@@ -98,6 +98,7 @@ const makeOptions = (
       serverInstanceId: 'server-1',
       auditLog: { tag: 'audit-log' },
       eventBus: { tag: 'event-bus' },
+      runDecisionStore: { tag: 'run-decision-store' },
     },
     app: {
       keys: { tag: 'keys' },
@@ -155,6 +156,8 @@ describe('composeMaintenanceContext', () => {
       groupStore: { tag: 'dish-group-store' },
       contextStore: { tag: 'dish-context-store' },
       auditLog: options.storage.auditLog,
+      // D-410 ruling 22, step 3b — the SAME store the gate and the answers write who decided into.
+      runDecisions: options.storage.runDecisionStore,
     });
 
     expect(maintenanceMocks.createCircuitBreakerStore).toHaveBeenCalledWith(

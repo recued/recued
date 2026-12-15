@@ -9,9 +9,10 @@ describe('Records saved browse settings', () => {
     expect(parseSavedDataViewDefinition(old)).toEqual(old);
     expect(parseSavedDataViewDefinition({ ...old, filters: {}, sort: 'id' })).toEqual(old);
     expect(sameSavedDataViewDefinition(old, { ...old, filters: {}, sort: 'id' })).toBe(true);
-    const first = { ...old, filters: { z: { op: 'eq' as const, value: false }, a: { op: 'gte' as const, value: 0 } }, sort: '-a' };
-    const second = { ...old, filters: { a: { op: 'gte' as const, value: 0 }, z: { op: 'eq' as const, value: false } }, sort: '-a' };
+    const first = { ...old, filters: { z: { op: 'eq' as const, value: false }, a: { op: 'gte' as const, value: 0 } }, sort: '-a', group_by: 'status' };
+    const second = { ...old, filters: { a: { op: 'gte' as const, value: 0 }, z: { op: 'eq' as const, value: false } }, sort: '-a', group_by: 'status' };
     expect(sameSavedDataViewDefinition(first, second)).toBe(true);
+    expect(sameSavedDataViewDefinition(first, { ...second, group_by: 'warehouse' })).toBe(false);
     expect(sameSavedDataViewDefinition(first, { ...second, sort: 'a' })).toBe(false);
     expect(parseRecordsViewSettings({ filters: { active: false, amount: 0, empty: { op: 'is_null' } } })).toEqual({ filters: {
       active: { op: 'eq', value: false }, amount: { op: 'eq', value: 0 }, empty: { op: 'is_null', value: true },
@@ -32,6 +33,7 @@ describe('Records saved browse settings', () => {
     { filters: { id: 'x' } }, { filters: { 'a.__proto__.b': 'x' } },
     { filters: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`field${i}`, 0])) },
     { sort: '' }, { sort: '--amount' }, { sort: 1 }, { sort: ['amount'] },
+    { group_by: 'id' }, { group_key: 'open' },
   ])('rejects unsupported or transient settings: %j', settings => {
     expect(parseSavedDataViewDefinition({ ...old, ...settings })).toBeNull();
   });

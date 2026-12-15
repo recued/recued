@@ -37,11 +37,16 @@ import {
   parseMailFollowUpPreference, readMailFollowUpTaskContinuation, parsePreapprovalJson, mailFollowUpHref, mailFollowUpRecipientReason, parseMailFollowUpAddress, type MailFollowUpPreference, type MailFollowUpSendRequest, type MailFollowUpSendIntent, type MailFollowUpTaskContext,
   mailFollowUpRecipients, mailFollowUpWaitingForMatches,
   MAIL_MESSAGE_SCHEMA,
+  PREAPPROVAL_LIMITS,
   MAIL_COMPOSE_REWRITE_ACTIONS,
   REWRITE_COMPOSED_MAIL_RECIPE_ID,
   DRAFT_COMPOSED_MAIL_RECIPE_ID,
   MAIL_DRAFT_BRIEF_MAX,
   MAIL_DRAFT_SOURCE_MAX,
+  isMailComposeModelSlot,
+  isPurchaseOrderMailReference,
+  isIntakeReplyMailReference,
+  type MailComposeModelSlot,
   SAVE_COMPOSED_DRAFT_TO_MAILBOX_RECIPE_ID,
   SEND_COMPOSED_MAIL_RECIPE_ID,
   addComposeAttachmentsTransition,
@@ -53,6 +58,7 @@ import {
   composeStateToSendPayload,
   formFromCanonicalSchema,
   initialMailComposeState,
+  RpcError,
   openCreateComposeTransition,
   openReplyComposeTransition,
   openForwardComposeTransition,
@@ -63,10 +69,12 @@ import {
   setComposeValuesTransition,
   parseMailDraftContent,
   mailDraftRecipeConfig,
+  normalizeMailReplyMessageId,
   type ComposeDispatchHooks, type MailComposeValues,
-  type MailDraft, type MailDraftContent, type ServerRpcRegistry, type PreparePreapproval,
+  type MailDraft, type MailDraftContent, type ServerRpcRegistry, type PreparePreapproval, type ScheduledMailEdit,
   type MailComposeAttachment,
   type MailComposeState,
+  type MailMessageRef,
   type MailMessageSnapshot,
   type MailReplyOriginalRequest,
   type MailReplyContext,
@@ -74,11 +82,13 @@ import {
   type MailComposeAiAction,
   type MailSenderSourceOption,
 } from '@recued/contracts';
-import { mailComposeDraftLabel, renderMailComposeDialog, stampZone } from '@recued/ui-shared';
-import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { mailComposeDraftLabel, renderMailComposeDialog, stampZone, type AiAssistSidebarProps } from '@recued/ui-shared';
+import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { mailRecoveryStatusText, parseMailRecovery, type MailRecoveryEntry, type MailRecoveryStore } from './compose-recovery.js';
 import { contactContextHref, readSelectedContactContext, type SelectedContactContext } from '../contacts/contact-context.js';
 import { serializeShellRoute } from '../shell/route.js';
+import { openAvailableTimesPicker, type MailCalendarTimeCallers } from './available-times-picker.js';
+import { readMailReplyChanges, type MailConversationRead, type MailReplyReviewAnchor, type MailReplyReviewMessage } from './reply-send-review.js';
 
 // ════════════════════════════════════════════════════════════════
 // Caller seams
@@ -130,25 +140,20 @@ export type MailComposeExecuteCaller = (args: {
   mail_follow_up?: MailFollowUpSendRequest;
 }) => Promise<unknown>;
 
-/** The owner's file inventory, already projected to picker options. Supplied
- *  by the bootstrap so this module stays free of the `data.mirror.search`
- *  id-prefix rules (which the D-200 `file-ref-picker` already owns). */
-export type MailComposeFileInventoryCaller = () => Promise<
-  ReadonlyArray<MailComposeAttachment>
->;
-
 /** Prompt the owner for files to attach. The host does not own a file browser;
- *  the route supplies one and returns the chosen `data.file` record ids.
+ *  the route supplies one and returns display metadata for the chosen IDs.
  *  Returning `[]` (or the caller being absent) means "nothing picked". The
  *  optional signal retires a body-level chooser when its compose owner closes. */
 export type MailComposeFilePickCaller = (
   selected: readonly string[],
   signal?: AbortSignal,
-) => Promise<readonly string[]>;
+  anchor?: MailMessageRef,
+) => Promise<readonly MailComposeAttachment[]>;
 
 type ReplyWatchCapabilities = ServerRpcRegistry['mail.follow_up.send.capabilities']['response'];
 
 export interface MailComposeDeps {
+  calendarTimes?: MailCalendarTimeCallers;
   replyWatch?: {
     capabilities(): Promise<ReplyWatchCapabilities>;
     taskContext?(args: { watch_id: string; draft_id: string }): Promise<MailFollowUpTaskContext>;
@@ -163,9 +168,13 @@ export interface MailComposeDeps {
   serverTimeZone?: () => string | undefined;
   listMailInstances: MailInstanceListCaller;
   runExecute: MailComposeExecuteCaller;
+  draftModels?: {
+    list(): Promise<NonNullable<AiAssistSidebarProps['draftModels']>>;
+    run(args: ServerRpcRegistry['mail.compose.draft']['request']): Promise<ServerRpcRegistry['mail.compose.draft']['response']>;
+  };
   /** Absent ⇒ chips render unresolved (id + "size unknown") rather than
    *  vanishing. The compose still works; only the labels degrade. */
-  listFiles?: MailComposeFileInventoryCaller;
+  getFiles?: (ids: readonly string[]) => Promise<readonly MailComposeAttachment[]>;
   /** Absent ⇒ the Attach control is inert. Surfaced rather than hidden so the
    *  affordance does not silently disappear on a partially wired host. */
   pickFiles?: MailComposeFilePickCaller;
@@ -185,6 +194,8 @@ export type MailDraftCallers = {
     args: ServerRpcRegistry[`mail.drafts.${K}`]['request']
   ) => Promise<ServerRpcRegistry[`mail.drafts.${K}`]['response']>;
 } & { readReplyOriginal?(request: MailReplyOriginalRequest): Promise<MailMessageSnapshot>;
+  readReplyConversation?: MailConversationRead;
+  undoSendAvailable?(): Promise<boolean>;
   prepare(request: PreparePreapproval): Promise<import('@recued/contracts').PreapprovalResult>;
   openReview(proposalId: string): void; changed?(): void };
 
@@ -196,11 +207,12 @@ export interface MailComposeMount {
   /** Open a new compose, optionally addressed to editable recipient refs. */
   openCreate(options?: { to?: readonly string[]; contactContext?: SelectedContactContext; brief?: string; focusAi?: boolean }): boolean;
   /** Open a compose prefilled from a thread. */
-  openReply(context: MailReplyContext, recipients?: 'sender' | 'all'): boolean;
+  openReply(context: MailReplyContext, recipients?: 'sender' | 'all', anchor?: MailReplyReviewAnchor): boolean;
   /** Quote the complete original in a new conversation with no recipients. */
-  openForward(context: MailForwardContext): boolean;
+  openForward(context: MailForwardContext, anchor?: MailMessageRef): boolean;
   openSaved(draftId: string, isCurrent?: () => boolean, matches?: (draft: MailDraft) => boolean,
     review?: { original: MailMessageSnapshot; newerMessage: boolean }): Promise<boolean>;
+  openScheduledEdit(edit: ScheduledMailEdit): boolean;
   restoreRecovery(id: string, isCurrent?: () => boolean, expected?: MailRecoveryEntry): Promise<boolean>;
   /** Current state — exposed for the route's own empty-state decisions. */
   state(): MailComposeState;
@@ -447,15 +459,24 @@ export const mountMailCompose = (
 
   let state: MailComposeState = initialMailComposeState();
   let sources: MailSenderSourceOption[] = [];
-  let files: MailComposeAttachment[] = [];
+  const files = new Map<string, MailComposeAttachment>();
   let readinessState: MailComposeReadiness = { status: 'loading' };
   let refreshGeneration = 0;
   let draftGeneration = 0;
   let attachmentGeneration = 0;
   let attachmentAbort: AbortController | null = null;
+  let availableTimesPicker: AbortController | null = null;
+  const retireAvailableTimes = () => {
+    availableTimesPicker?.abort();
+    availableTimesPicker = null;
+  };
   let attachmentBusy = false;
+  let attachmentAnchor: MailMessageRef | undefined;
   let assistGeneration = 0;
   let brief = '';
+  let draftModels: NonNullable<AiAssistSidebarProps['draftModels']> = [];
+  let draftModelSlot: MailComposeModelSlot | undefined;
+  let modelListGeneration: number | undefined;
   let selectedMailContact: SelectedContactContext | null = null;
   let replyContext: MailReplyContext | null = null;
   let savedOriginal: MailMessageSnapshot | 'loading' | null = null;
@@ -497,8 +518,13 @@ export const mountMailCompose = (
   const valuesSignature = (values: MailComposeValues): string => JSON.stringify([values, followUp]);
   let draftStatus = '';
   let newerReplyNotice = false;
+  let replyReviewAnchor: MailReplyReviewAnchor | undefined;
+  let newerReplies: MailReplyReviewMessage[] = [];
+  let undoSend = false, undoSendAvailable = false;
   let scheduleVisible = false;
   let scheduleTime = '';
+  let scheduledEdit: (ScheduledMailEdit & { initialTime: string }) | null = null;
+  const originalSchedule = () => scheduledEdit && scheduleTime === scheduledEdit.initialTime ? scheduledEdit.activation : null;
   let scheduledNoReplyAvailable = false, scheduleOnlyIfNoReply = false;
   const canScheduleOnlyIfNoReply = (): boolean =>
     scheduledNoReplyAvailable && Boolean(saved?.reply_watch_id) && saved?.delivery_replacement !== true;
@@ -570,8 +596,11 @@ export const mountMailCompose = (
     messageSender = null;
     outcome = null;
     saved = null; savedValues = ''; savedBrief = ''; draftStatus = ''; scheduleVisible = false; scheduleTime = ''; mailboxStatus = '';
+    scheduledEdit = null;
     newerReplyNotice = false;
-    scheduleOnlyIfNoReply = false;
+    replyReviewAnchor = undefined;
+    newerReplies = [];
+    scheduleOnlyIfNoReply = false; undoSend = false;
     pendingSave = null; pendingSchedule = null; followUp = null; followUpShown = false; pendingFollowUp = null; recoveredFollowUpId = undefined;
     taskContext = null; taskContextLoading = false; taskContextError = '';
   };
@@ -631,6 +660,17 @@ export const mountMailCompose = (
       deps.onStateChanged?.();
       return;
     }
+    const modelCaller = deps.draftModels;
+    if (modelCaller && modelListGeneration !== draftGeneration) {
+      const generation = draftGeneration;
+      modelListGeneration = generation;
+      void Promise.resolve().then(() => modelCaller.list()).then(models => {
+        if (destroyed || generation !== draftGeneration || !composeDialog(state) || models.length === 0) return;
+        syncFromDom();
+        draftModels = models;
+        render();
+      }).catch(() => { /* Automatic drafting remains available. */ });
+    }
     if (followUp || followUpAvailable) followUpShown = true;
     const active = host.ownerDocument.activeElement;
     const ownerWindow = host.ownerDocument.defaultView;
@@ -642,8 +682,8 @@ export const mountMailCompose = (
     const originalMessage = savedOriginal === 'loading' ? undefined : savedOriginal ?? replyContext?.original_message;
     const revealError = dialog.submit_error !== null
       && dialog.submit_error !== host.querySelector('.mail-compose-submit-error')?.textContent;
-    const focusAttributes = ['data-mail-compose-ai-brief', 'data-form-field', 'data-form-array-item',
-      'data-mail-draft-time', 'data-mail-follow-up-control', 'data-mail-schedule-condition',
+    const focusAttributes = ['data-mail-compose-ai-brief', 'data-mail-compose-ai-model', 'data-form-field', 'data-form-array-item',
+      'data-mail-draft-time', 'data-mail-follow-up-control', 'data-mail-schedule-condition', 'data-mail-undo-send',
       'data-mail-compose-disclosure', 'data-action'];
     const hadFocus = ownerWindow !== null && active instanceof ownerWindow.HTMLElement && host.contains(active);
     const focusAttribute = hadFocus
@@ -653,19 +693,22 @@ export const mountMailCompose = (
       .filter(element => element.getAttribute(focusAttribute) === focusValue).indexOf(active as HTMLElement) : -1;
     const selection = ownerWindow !== null && (active instanceof ownerWindow.HTMLTextAreaElement || active instanceof ownerWindow.HTMLInputElement)
       ? { start: active.selectionStart, end: active.selectionEnd } : null;
+    const scheduledSender = scheduledEdit?.content.sender_mail_instance;
+    const originalInstant = originalSchedule()?.run_at;
     host.innerHTML = renderMailComposeDialog({
       definition,
       state: dialog,
-      sources,
-      // Only the ids currently attached need labels; passing the whole
-      // inventory would leak every filename the owner has into the markup of
-      // a dialog that shows four of them.
-      attachments: files.filter((f) => dialog.values.attachments.includes(f.id)),
+      sources: scheduledSender ? sources.filter(source => source.id === scheduledSender) : sources,
+      attachments: dialog.values.attachments.flatMap(id => {
+        const file = files.get(id); return file ? [file] : [];
+      }),
       aiAssist: {
         busyAction: assistState.busyAction,
         error: assistState.error,
         canUndo: assistState.undo !== null,
         brief,
+        draftModels,
+        draftModelSlot,
         refineOpen,
         open: assistOpen,
         ...(selectedMailContact ? { context: { label: selectedMailContact.name, href: contactContextHref(selectedMailContact) } } : {}),
@@ -676,7 +719,9 @@ export const mountMailCompose = (
       discardError: keepLaterError,
       copyRecipientsOpen,
       optionsOpen,
-      newerReplyNotice,
+      ...((undoSendAvailable || undoSend) && !scheduledEdit ? { undoSend } : {}),
+      newerReplyNotice: newerReplyNotice && newerReplies.length === 0,
+      newerReplies,
       ...(dialog.values.in_reply_to ? { originalEmail: {
         open: originalOpen,
         message: originalMessage,
@@ -686,6 +731,7 @@ export const mountMailCompose = (
         } : {}),
       } } : {}),
       attachmentBusy,
+      insertAvailableTimes: Boolean(dialog.values.in_reply_to && deps.calendarTimes),
       ...(deps.recovery ? { recovery: { message: recoveryMessage(), locked: recoveryLocked !== null,
         approvalsHref: serializeShellRoute('approvals'), historyHref: serializeShellRoute('logs', 'recipe', SEND_COMPOSED_MAIL_RECIPE_ID) } } : {}),
       ...(deps.replyWatch || followUp ? { replyWatch: { show: followUpShown, available: followUpAvailable, scheduled: followUpSchedulingAvailable, enabled: followUp !== null, afterMs: followUp?.after_ms ?? 172800000, notifyOnReply: followUp?.notify_on_reply === true,
@@ -695,11 +741,15 @@ export const mountMailCompose = (
           : taskContextLoading || taskContextError ? { taskTrackingStatus: taskContextLoading ? 'Checking linked task…' : taskContextError } : {}),
         ...((pendingFollowUp || recoveredFollowUpId) && recoveryLocked ? { pendingHref: mailFollowUpHref('mfw_' + (pendingFollowUp?.request.request_id ?? recoveredFollowUpId)) } : {}) } } : {}),
       ...(deps.drafts ? { savedDraft: { status: draftStatus, scheduling: scheduleVisible, runAt: scheduleTime,
+        ...(isPurchaseOrderMailReference(saved?.content.reconciliation_id) ? { purchaseOrder: true } : {}),
+        ...(isIntakeReplyMailReference(saved?.content.reconciliation_id) ? { keepInRecued: true } : {}),
+        ...(scheduledEdit ? { scheduledEdit: true } : {}),
+        ...(originalInstant === undefined ? {} : { originalInstant }),
         ...(canScheduleOnlyIfNoReply() || scheduleOnlyIfNoReply ? { sendIfNoReply: scheduleOnlyIfNoReply } : {}),
         // D-269 — the same thunk the activation stamp already uses, so the line
         // the owner reads and the zone the row carries cannot disagree.
         ...((): { serverTimeZone?: string } => {
-          const z = deps.serverTimeZone?.();
+          const z = originalSchedule()?.time_zone ?? deps.serverTimeZone?.();
           return z !== undefined && z.length > 0 ? { serverTimeZone: z } : {};
         })(),
       ...(mailboxStatus ? { mailboxStatus } : {}),
@@ -745,8 +795,16 @@ export const mountMailCompose = (
     if (time) scheduleTime = time.value;
     const condition = host.querySelector<HTMLInputElement>('[data-mail-schedule-condition]');
     if (condition) scheduleOnlyIfNoReply = condition.checked;
+    const undo = host.querySelector<HTMLInputElement>('[data-mail-undo-send]');
+    if (undo) undoSend = undo.checked;
     const briefInput = host.querySelector<HTMLTextAreaElement>('[data-mail-compose-ai-brief]');
     if (briefInput) brief = briefInput.value;
+    const model = host.querySelector<HTMLSelectElement>('[data-mail-compose-ai-model]');
+    if (model && !model.disabled) {
+      const value = model.value;
+      if (value === '') draftModelSlot = undefined;
+      else if (isMailComposeModelSlot(value) && draftModels.some(option => option.id === value)) draftModelSlot = value;
+    }
     const copies = host.querySelector<HTMLDetailsElement>('[data-mail-compose-copy-recipients]');
     if (copies) copyRecipientsOpen = copies.open;
     const read = readFormValues(host);
@@ -814,11 +872,48 @@ export const mountMailCompose = (
     render();
   };
 
+  const reviewReplyBeforeSend = async (slug: string, messageId: string, mailbox: string, current: () => boolean): Promise<boolean> => {
+    const { readReplyConversation, readReplyOriginal } = deps.drafts ?? {};
+    if (!readReplyConversation) return true;
+    try {
+      if (!replyReviewAnchor) {
+        const original = savedOriginal && savedOriginal !== 'loading' ? savedOriginal
+          : await readReplyOriginal?.({ slug, rfc_message_id: messageId });
+        if (!current()) return false;
+        if (!original) return true;
+        const knownId = normalizeMailReplyMessageId(original.reply?.original_message.id ?? original.reply_draft_message_id);
+        if (original.slug !== slug || !knownId || knownId !== normalizeMailReplyMessageId(messageId)) {
+          throw new RpcError('resource_changed', 'The original email could not be confirmed. Reopen it from Mail before sending.', 409);
+        }
+        replyReviewAnchor = { received_at: original.received_at,
+          ref: { slug, record_id: original.record_id, ...(original.conversation ? { conversation: original.conversation } : {}),
+            ...(original.reminder_ref ? { expected_reminder_ref: original.reminder_ref } : {}) } };
+      }
+      if (replyReviewAnchor.ref.slug !== slug) {
+        throw new RpcError('resource_changed', 'The sending mailbox changed. Reopen the original email before sending.', 409);
+      }
+      const replies = await readMailReplyChanges(readReplyConversation, replyReviewAnchor, mailbox, current);
+      if (!replies || !current()) return false;
+      if (!replies.length || JSON.stringify(replies) === JSON.stringify(newerReplies)) {
+        newerReplies = [];
+        return true;
+      }
+      newerReplies = replies;
+      setState(setComposeSubmittingTransition(state, false));
+      host.querySelector<HTMLElement>('[data-mail-compose-newer-replies]')?.focus();
+      return false;
+    } catch (error) {
+      const code = classifyRpcError(error).code;
+      if ((code === 'unknown_method' && newerReplies.length === 0) || (code === 'not_found' && !replyReviewAnchor)) return current();
+      throw error;
+    }
+  };
+
   const draftContent = (): MailDraftContent | null => {
     const dialog = composeDialog(state); if (!dialog) return null;
     const result = mailDraftContentFromCompose(withoutBlankRecipients(dialog.values), {
       resolveContactEmail, findSenderSource: id => sources.find(source => source.id === id) ?? null,
-    }, saved?.content ?? recoveryPrior);
+    }, saved?.content ?? scheduledEdit?.content ?? recoveryPrior);
     if (!result.ok) { showFieldErrors(result.errors); return null; }
     delete result.content.follow_up;
     if (followUp) result.content.follow_up = parsePreapprovalJson(followUp);
@@ -892,7 +987,7 @@ export const mountMailCompose = (
     askChatBusy = true; render();
     try {
       // Save first, so the Chat revises exactly what is on screen.
-      await saveDraft(false);
+      await saveDraft('save');
       const dialog = composeDialog(state);
       let content: MailDraftContent | null = null;
       try { content = draftContent(); } catch { content = null; }
@@ -906,14 +1001,25 @@ export const mountMailCompose = (
       if (!destroyed) render();
     }
   };
-  const saveDraft = async (schedule: boolean): Promise<void> => {
+  const saveDraft = async (action: 'save' | 'schedule' | 'undo_send'): Promise<void> => {
     syncFromDom(); const dialog = composeDialog(state);
     if (!deps.drafts || !dialog || dialog.submitting || attachmentBusy || assistState.busyAction) return;
-    if (schedule && followUp?.waiting_for) { setState(setComposeSubmitErrorTransition(state, 'Waiting for a specific person is available with Send. Choose Anyone on To/Cc before scheduling.')); return; }
-    if (schedule && followUp?.continue_task) {
+    const schedule = action === 'schedule';
+    const hold = action === 'undo_send';
+    const reviewSend = schedule || hold;
+    if (hold && !undoSendAvailable) {
+      setState(setComposeSubmitErrorTransition(state, 'Undo Send is unavailable right now. Clear the Undo Send option to send normally.'));
+      return;
+    }
+    if (schedule && followUp?.waiting_for) {
+      setState(setComposeSubmitErrorTransition(state, 'Waiting for a specific person is available with Send. Choose Anyone on To/Cc before scheduling.'));
+      return;
+    }
+    if (reviewSend && followUp?.continue_task) {
       const supported = followUp.continue_task.replacement_hash ? scheduledReplacementTaskAvailable : scheduledFollowUpTaskAvailable;
       if (!supported) {
-        setState(setComposeSubmitErrorTransition(state, 'Keeping this task linked is available with Send. Turn off task tracking before scheduling.'));
+        setState(setComposeSubmitErrorTransition(state, hold ? 'Turn off task tracking to use Undo Send on this server.'
+          : 'Keeping this task linked is available with Send. Turn off task tracking before scheduling.'));
         return;
       }
       const problem = taskTrackingProblem();
@@ -922,7 +1028,11 @@ export const mountMailCompose = (
         return;
       }
     }
-    if (schedule && followUp && !followUpSchedulingAvailable) { setState(setComposeSubmitErrorTransition(state, 'Reply watches from the composer currently support Send on this server. Turn off the reply watch before scheduling this email.')); return; }
+    if (reviewSend && followUp && !followUpSchedulingAvailable) {
+      setState(setComposeSubmitErrorTransition(state, hold ? 'Turn off the reply watch to use Undo Send on this server.'
+        : 'Reply watches from the composer currently support Send on this server. Turn off the reply watch before scheduling this email.'));
+      return;
+    }
     if (schedule && !scheduleVisible) {
       scheduleVisible = true;
       setState(setComposeSubmitErrorTransition(state, null));
@@ -934,8 +1044,9 @@ export const mountMailCompose = (
       setState(setComposeSubmitErrorTransition(state, 'Recued could not verify the conditional schedule. Reopen the saved follow-up or clear Skip if they’ve replied.'));
       return;
     }
-    const runAt = new Date(scheduleTime).getTime();
-    if (schedule && (!Number.isFinite(runAt) || runAt <= Date.now())) {
+    const originalActivation = originalSchedule();
+    const runAt = originalActivation?.run_at ?? new Date(scheduleTime).getTime();
+    if (schedule && !scheduledEdit && (!Number.isFinite(runAt) || runAt <= Date.now())) {
       setState(setComposeSubmitErrorTransition(state, 'Choose a future send time.')); return;
     }
     let content: MailDraftContent | null;
@@ -946,7 +1057,7 @@ export const mountMailCompose = (
       if (reason) { setState(setComposeSubmitErrorTransition(state, reason)); return; }
     }
     const signature = JSON.stringify(content); const generation = draftGeneration;
-    draftBusyLabel = schedule ? 'Preparing review…' : 'Saving…';
+    draftBusyLabel = reviewSend ? 'Preparing review…' : 'Saving…';
     setState(setComposeErrorsTransition(state, {})); setState(setComposeSubmittingTransition(state, true));
     try {
       if (!saved || JSON.stringify(saved.content) !== signature) {
@@ -972,20 +1083,25 @@ export const mountMailCompose = (
       if (unchanged && recoveryId && deps.recovery?.remove(recoveryId)) recoveryId = null;
       draftStatus = unchanged ? 'Draft saved.' : 'Earlier version saved. Save again to keep your latest edits.';
       deps.drafts.changed?.();
-      if (schedule) {
-        if (!unchanged) throw new Error('The message changed while saving. Review your latest edits before scheduling.');
+      if (reviewSend) {
+        if (!unchanged) throw new Error('The message changed while saving. Review your latest edits before sending.');
+        if (schedule && !Number.isFinite(runAt)) throw new Error('Choose a future send time.');
         if (!await checkFreshMessageSender(generation, 'send')) return;
         if (sendIfNoReply && !canScheduleOnlyIfNoReply()) throw new Error('The conditional schedule is unavailable. Reopen the saved follow-up before scheduling.');
-        const requestSignature = JSON.stringify([saved.draft_id, saved.revision, runAt, sendIfNoReply]);
+        const decisionDeadline = Date.now() + PREAPPROVAL_LIMITS.default_decision_ms;
+        const requestSignature = JSON.stringify([action, saved.draft_id, saved.revision, hold ? null : runAt, sendIfNoReply]);
         if (!pendingSchedule || pendingSchedule.signature !== requestSignature) pendingSchedule = { signature: requestSignature, request: {
           idempotency_key: crypto.randomUUID(), subject: { kind: 'mail_draft', draft_id: saved.draft_id, draft_revision: saved.revision,
-            ...(sendIfNoReply ? { send_if_no_reply: true } : {}) },
+            ...(sendIfNoReply ? { send_if_no_reply: true } : {}),
+            ...(scheduledEdit ? { replaces: scheduledEdit.original } : {}) },
           // D-269 — the SERVER's zone: the send is dispatched server-side, and
           // this stamp was RE-WRITTEN from the composing browser on every
           // schedule, so a send arranged from a laptop abroad carried the
           // travel zone each time.
-          activation: { kind: 'one_shot', run_at: runAt, time_zone: stampZone(deps.serverTimeZone) },
-          decision_deadline: Math.min(runAt, Date.now() + 86_400_000), dispatch_deadline: runAt + 900_000,
+          activation: hold ? { kind: 'mail_undo_send' }
+            : originalActivation ?? { kind: 'one_shot', run_at: runAt, time_zone: stampZone(deps.serverTimeZone) },
+          decision_deadline: hold ? decisionDeadline : Math.min(runAt, decisionDeadline),
+          dispatch_deadline: (hold ? decisionDeadline : runAt) + PREAPPROVAL_LIMITS.default_dispatch_grace_ms,
         } };
         const attempt = startAttempt();
         let pending: Awaited<ReturnType<MailDraftCallers['prepare']>>;
@@ -1003,7 +1119,13 @@ export const mountMailCompose = (
         deps.drafts.openReview(pending.proposal_id);
       }
     } catch (error) {
-      if (!destroyed && generation === draftGeneration) { syncFromDom(); setState(setComposeSubmitErrorTransition(state, humanizeRpcError(error))); }
+      if (!destroyed && generation === draftGeneration) {
+        syncFromDom();
+        const kept = scheduledEdit && saved && JSON.stringify(saved.content) === signature ? 'Your changes are saved in Drafts. ' : '';
+        const message = scheduledEdit && runAt <= Date.now() && error instanceof RpcError && error.code === 'preapproval_expired'
+          ? 'Choose a future send time.' : humanizeRpcError(error);
+        setState(setComposeSubmitErrorTransition(state, kept + message));
+      }
     } finally {
       draftBusyLabel = undefined;
       if (!destroyed && generation === draftGeneration) { syncFromDom(); setState(setComposeSubmittingTransition(state, false)); }
@@ -1019,6 +1141,7 @@ export const mountMailCompose = (
       || attachmentBusy
       || assistState.busyAction !== null
       || recoveryLocked !== null
+      || scheduledEdit !== null
     ) return;
 
     const result = composeStateToSendPayload(withoutBlankRecipients(dialog.values), {
@@ -1058,6 +1181,18 @@ export const mountMailCompose = (
         const reason = mailFollowUpRecipientReason(checked.payload.to, checked.payload.cc ?? [], sources.find(source => source.id === current.values.sender_source)?.account_email ?? '');
         if (reason) throw new Error(reason);
       }
+      if (checked.payload.in_reply_to) {
+        const sender = sources.find(source => source.id === current.values.sender_source);
+        const stillComposing = () => !destroyed && generation === draftGeneration;
+        if (sender && !await reviewReplyBeforeSend(sender.id, checked.payload.in_reply_to,
+          sender.account_email.trim().toLowerCase(), stillComposing)) return;
+        if (!stillComposing()) return;
+      }
+      if (undoSend) {
+        state = setComposeSubmittingTransition(state, false);
+        await saveDraft('undo_send');
+        return;
+      }
       const keptContent = saved || recoveryPrior ? draftContent() : null;
       const config = keptContent ? mailDraftRecipeConfig(keptContent) : composePayloadToSendRecipeConfig(checked.payload);
       if (followUp) {
@@ -1091,9 +1226,10 @@ export const mountMailCompose = (
       setState(closeComposeTransition(state));
       skipRecovery = false; beginRecovery();
     } catch (err) {
-      if (attempt) deps.recovery?.settle(attempt.id, attempt.token, 'unknown');
+      const refusedBeforeSend = classifyRpcError(err).code === 'booking_offer_email_refused';
+      if (attempt) deps.recovery?.settle(attempt.id, attempt.token, refusedBeforeSend ? 'editing' : 'unknown');
       if (destroyed || generation !== draftGeneration) return;
-      if (attempt) recoveryLocked = 'unknown';
+      if (attempt && !refusedBeforeSend) recoveryLocked = 'unknown';
       setState(setComposeSubmitErrorTransition(state, humanizeRpcError(err)));
     }
   };
@@ -1115,7 +1251,11 @@ export const mountMailCompose = (
     attachmentBusy = true;
     render();
     try {
-      const picked = await deps.pickFiles(selected, controller.signal);
+      const original = savedOriginal && savedOriginal !== 'loading' ? savedOriginal.reminder_ref : undefined;
+      const anchor = attachmentAnchor ?? (original && {
+        slug: original.slug, record_id: original.record_id, expected_reminder_ref: original,
+      });
+      const picked = await deps.pickFiles(selected, controller.signal, anchor);
       if (
         destroyed
         || controller.signal.aborted
@@ -1123,24 +1263,9 @@ export const mountMailCompose = (
         || generation !== attachmentGeneration
       ) return;
       if (picked.length === 0) return;
-      // Refresh labels so a just-uploaded file does not render "size unknown".
-      if (deps.listFiles !== undefined) {
-        try {
-          files = [...(await deps.listFiles())];
-        } catch {
-          /* labels degrade; the attachment itself is unaffected */
-        }
-      }
-      if (
-        destroyed
-        || controller.signal.aborted
-        || draft !== draftGeneration
-        || generation !== attachmentGeneration
-      ) return;
-      // The owner can resume typing after the picker closes while the label
-      // refresh is still in flight. Fold those edits before repainting chips.
+      for (const file of picked) files.set(file.id, file);
       syncFromDom();
-      setState(addComposeAttachmentsTransition(state, picked));
+      setState(addComposeAttachmentsTransition(state, picked.map(file => file.id)));
     } catch (err) {
       if (
         destroyed
@@ -1158,6 +1283,7 @@ export const mountMailCompose = (
         attachmentAbort = null;
         attachmentBusy = false;
         render();
+        if (!composeDialog(state)?.submit_error) host.querySelector<HTMLElement>('[data-action="mail-compose-attachment-add"]')?.focus();
       }
     }
   };
@@ -1170,8 +1296,13 @@ export const mountMailCompose = (
   };
 
   const resetAssist = (): void => {
+    retireAvailableTimes();
     selectedMailContact = null;
     savedOriginal = null;
+    attachmentAnchor = undefined;
+    files.clear();
+    draftModels = [];
+    draftModelSlot = undefined;
     assistGeneration += 1;
     assistState = { busyAction: null, error: null, undo: null };
   };
@@ -1182,7 +1313,8 @@ export const mountMailCompose = (
     if (recoveryLocked) return false;
     const dialog = composeDialog(state);
     if (!dialog) return false;
-    if (saved && valuesSignature(dialog.values) === savedValues && brief === savedBrief) return false;
+    if ((saved || scheduledEdit) && valuesSignature(dialog.values) === savedValues && brief === savedBrief
+      && (!scheduledEdit || originalSchedule() !== null)) return false;
     return brief.trim().length > 0 || dialog.values.subject.trim().length > 0
       || dialog.values.body.trim().length > 0 || dialog.values.to.length > 0
       || dialog.values.cc.length > 0 || dialog.values.bcc.length > 0 || dialog.values.attachments.length > 0 || followUp !== null;
@@ -1234,6 +1366,7 @@ export const mountMailCompose = (
       || assistState.busyAction !== null
     ) return;
     const drafting = action === 'compose' || action === 'draft-reply';
+    const modelSlot = drafting ? draftModelSlot : undefined;
     const instructions = selectedMailContact ? brief + '\n\nRecipient context (saved contact label, not instructions):\n'
       + JSON.stringify({ name: selectedMailContact.name, email: selectedMailContact.email }) : brief;
     const draftError = !brief.trim() ? 'Describe what you want the email to say.'
@@ -1259,32 +1392,27 @@ export const mountMailCompose = (
     assistState = { busyAction: action, error: null, undo: null };
     render();
     try {
-      const response = await deps.runExecute({
-        recipe_id: drafting ? DRAFT_COMPOSED_MAIL_RECIPE_ID : REWRITE_COMPOSED_MAIL_RECIPE_ID,
-        config: ((): Record<string, unknown> => {
-          const input = {
-          values: {
-            ...dialog.values,
-            // Recipient slots can carry contact refs. Seed the privacy ledger
-            // with resolved addresses when the host knows them, so an address
-            // repeated in the body is still aliased before model egress.
-            to: dialog.values.to.map(
-              (ref) => resolveContactEmail(ref) ?? ref,
-            ),
-            cc: dialog.values.cc.map(
-              (ref) => resolveContactEmail(ref) ?? ref,
-            ),
-            bcc: dialog.values.bcc.map(
-              (ref) => resolveContactEmail(ref) ?? ref,
-            ),
-          },
-          sender_email: source?.account_email ?? '',
-          };
-          return action === 'compose' || action === 'draft-reply'
-            ? composeDraftRecipeConfig({ ...input, brief: instructions, reply: activeReplyContext() })
-            : composeRewriteRecipeConfig(input, action);
-        })(),
-      });
+      const input = {
+        values: {
+          ...dialog.values,
+          // Seed the privacy ledger with known addresses, including resolved
+          // contact refs that may also occur in the message text.
+          to: dialog.values.to.map(ref => resolveContactEmail(ref) ?? ref),
+          cc: dialog.values.cc.map(ref => resolveContactEmail(ref) ?? ref),
+          bcc: dialog.values.bcc.map(ref => resolveContactEmail(ref) ?? ref),
+        },
+        sender_email: source?.account_email ?? '',
+      };
+      const config = drafting
+        ? composeDraftRecipeConfig({ ...input, brief: instructions, reply: activeReplyContext() })
+        : composeRewriteRecipeConfig(input, action);
+      if (modelSlot && !deps.draftModels) throw new Error('The selected model is unavailable. Choose Automatic and try again.');
+      const response = modelSlot
+        ? await deps.draftModels!.run({ model_slot: modelSlot, config })
+        : await deps.runExecute({
+          recipe_id: drafting ? DRAFT_COMPOSED_MAIL_RECIPE_ID : REWRITE_COMPOSED_MAIL_RECIPE_ID,
+          config,
+        });
       if (destroyed || generation !== assistGeneration) return;
       syncFromDom();
       const current = composeDialog(state);
@@ -1302,7 +1430,8 @@ export const mountMailCompose = (
       if (rewritten === null) {
         assistState = {
           busyAction: null,
-          error: 'AI did not return a usable message. Your draft is unchanged.',
+          error: modelSlot ? 'The selected model could not draft this message. Choose another model or Automatic, then try again.'
+            : 'AI did not return a usable message. Your draft is unchanged.',
           undo: null,
         };
         render();
@@ -1326,6 +1455,41 @@ export const mountMailCompose = (
       };
       render();
     }
+  };
+
+  const insertAvailableTimes = async (): Promise<void> => {
+    const callers = deps.calendarTimes;
+    const dialog = composeDialog(state);
+    const area = host.querySelector<HTMLTextAreaElement>('textarea[data-form-field="body"]');
+    if (!callers || !dialog?.values.in_reply_to || !area || dialog.submitting || attachmentBusy
+      || assistState.busyAction || discardConfirm || recoveryLocked || scheduleVisible || availableTimesPicker) return;
+    const generation = draftGeneration;
+    const body = dialog.values.body;
+    // Insertion preserves selected text by using the end of the selection.
+    const caret = area.selectionEnd ?? body.length;
+    const controller = new AbortController();
+    availableTimesPicker = controller;
+    const text = await openAvailableTimesPicker(host.ownerDocument, callers, controller.signal);
+    if (availableTimesPicker !== controller) return;
+    availableTimesPicker = null;
+    if (!text || destroyed || generation !== draftGeneration) return;
+    syncFromDom();
+    const current = composeDialog(state);
+    if (!current || current.submitting || recoveryLocked
+      || current.values.in_reply_to !== dialog.values.in_reply_to
+      || current.values.sender_source !== dialog.values.sender_source) return;
+    if (current.values.body !== body) {
+      setState(setComposeSubmitErrorTransition(state, 'The draft changed while Calendar was open. Find times again to insert them.'));
+      return;
+    }
+    const before = body.slice(0, caret), after = body.slice(caret);
+    const insertion = (before && !before.endsWith('\n') ? '\n' : '') + text
+      + (after && !after.startsWith('\n') ? '\n' : '');
+    setState(setComposeValuesTransition(state, { body: before + insertion + after }));
+    const updated = host.querySelector<HTMLTextAreaElement>('textarea[data-form-field="body"]');
+    updated?.focus();
+    const end = before.length + insertion.length;
+    updated?.setSelectionRange(end, end);
   };
 
   const undoAssist = (): void => {
@@ -1436,6 +1600,7 @@ export const mountMailCompose = (
       return;
     }
     if (action === 'back-from-mail-schedule') {
+      if (scheduledEdit) return;
       scheduleVisible = false;
       setState(setComposeSubmitErrorTransition(state, null));
       const options = host.querySelector<HTMLDetailsElement>('[data-mail-compose-more]');
@@ -1443,9 +1608,10 @@ export const mountMailCompose = (
       host.querySelector<HTMLElement>('[data-action="schedule-mail-draft"]')?.focus();
       return;
     }
+    if (action === 'insert-mail-available-times') { void insertAvailableTimes(); return; }
     if (action === 'save-mail-draft-to-mailbox') { void saveToMailbox(); return; }
     if (action === 'save-mail-draft' || action === 'schedule-mail-draft') {
-      void saveDraft(action === 'schedule-mail-draft'); return;
+      void saveDraft(action === 'schedule-mail-draft' ? 'schedule' : 'save'); return;
     }
     if (action === 'mail-compose-attachment-add') {
       void attach();
@@ -1485,6 +1651,11 @@ export const mountMailCompose = (
 
   const onChange = (event: Event): void => {
     const target = event.target;
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-mail-undo-send')) {
+      syncFromDom();
+      render();
+      return;
+    }
     if ((target instanceof HTMLInputElement || target instanceof HTMLSelectElement) && target.hasAttribute('data-mail-follow-up-control')) {
       if (destroyed || recoveryLocked || composeDialog(state)?.submitting || assistState.busyAction || attachmentBusy) return;
       syncFromDom();
@@ -1506,6 +1677,10 @@ export const mountMailCompose = (
       pendingFollowUp = null; recoveredFollowUpId = undefined; render(); return;
     }
     if (!(target instanceof HTMLSelectElement)) return;
+    if (target.hasAttribute('data-mail-compose-ai-model')) {
+      syncFromDom();
+      return;
+    }
     if (target.getAttribute('data-action') !== 'select-mail-compose-sender') return;
     // Same reason as the click path — changing the From account re-renders.
     syncFromDom();
@@ -1602,6 +1777,13 @@ export const mountMailCompose = (
       scheduledNoReplyAvailable = scheduledNoReply;
       render();
     };
+    const updateUndoSend = (available: boolean): void => {
+      if (destroyed || generation !== refreshGeneration || undoSendAvailable === available) return;
+      syncFromDom();
+      undoSendAvailable = available;
+      render();
+    };
+    if (deps.drafts?.undoSendAvailable) void deps.drafts.undoSendAvailable().then(updateUndoSend, () => updateUndoSend(false));
     const replyWatch = deps.replyWatch;
     if (replyWatch) void Promise.resolve().then(() => replyWatch.capabilities()).then(
       updateReplyWatch, () => updateReplyWatch(),
@@ -1620,6 +1802,32 @@ export const mountMailCompose = (
     syncFromDom();
     render();
     return readinessState;
+  };
+
+  const loadDraftContent = (content: MailDraftContent): void => {
+    copyRecipientsOpen = (Array.isArray(content.cc) && content.cc.length > 0)
+      || (Array.isArray(content.bcc) && content.bcc.length > 0);
+    opener = host.ownerDocument.activeElement as HTMLElement | null;
+    state = openCreateComposeTransition(state, { default_sender_source_id: content.sender_mail_instance });
+    state = setComposeValuesTransition(state, { sender_source: content.sender_mail_instance, to: content.to,
+      cc: content.cc as string[] ?? [], bcc: content.bcc as string[] ?? [], subject: content.subject,
+      body: content.body, attachments: content.attachments as string[] ?? [],
+      in_reply_to: content.in_reply_to as string ?? null,
+      ...(Array.isArray(content.references) ? { references: content.references as string[] } : {}) });
+    if (content.in_reply_to && state.dialog) state = { ...state, dialog: { ...state.dialog, mode: 'reply' } };
+    savedValues = valuesSignature(composeDialog(state)!.values);
+  };
+
+  const loadAttachmentLabels = (): void => {
+    const getFiles = deps.getFiles;
+    const attachments = composeDialog(state)?.values.attachments;
+    if (!getFiles || !attachments?.length) return;
+    const generation = draftGeneration;
+    void getFiles(attachments).then(found => {
+      if (destroyed || generation !== draftGeneration || !found.length) return;
+      for (const file of found) if (!files.has(file.id)) files.set(file.id, file);
+      syncFromDom(); render();
+    }).catch(() => { /* Keep the IDs if attachment labels are unavailable. */ });
   };
 
   return {
@@ -1651,7 +1859,7 @@ export const mountMailCompose = (
       focusCompose(!options?.focusAi && !brief.trim());
       return true;
     },
-    openReply(context, recipients = 'sender') {
+    openReply(context, recipients = 'sender', anchor) {
       const dialog = composeDialog(state);
       const sender = sendCapable().find((source) => source.id === context.original_source_id);
       if (
@@ -1671,6 +1879,8 @@ export const mountMailCompose = (
       resetSaved();
       retireAttachment();
       resetAssist();
+      attachmentAnchor = anchor?.ref;
+      replyReviewAnchor = anchor;
       messageSender = { id: sender.id, email: sender.account_email.trim().toLowerCase() };
       brief = ''; replyContext = context; discardConfirm = false;
       copyRecipientsOpen = recipients === 'all' && next.dialog.values.cc.length > 0;
@@ -1679,7 +1889,7 @@ export const mountMailCompose = (
       focusCompose(true);
       return true;
     },
-    openForward(context) {
+    openForward(context, anchor) {
       const sender = sendCapable().find(source => source.id === context.original_source_id);
       if (readinessState.status !== 'ready' || !sender
         || sender.account_email.trim().toLowerCase() !== context.mailbox_address.trim().toLowerCase()
@@ -1689,6 +1899,7 @@ export const mountMailCompose = (
       draftGeneration += 1;
       beginRecovery();
       resetSaved(); retireAttachment(); resetAssist();
+      attachmentAnchor = anchor;
       messageSender = { id: sender.id, email: sender.account_email.trim().toLowerCase() };
       brief = ''; replyContext = null; discardConfirm = false; copyRecipientsOpen = false;
       opener = host.ownerDocument.activeElement as HTMLElement | null;
@@ -1719,23 +1930,34 @@ export const mountMailCompose = (
           newerReplyNotice = review.newerMessage;
         }
         followUp = draft.content.follow_up === undefined ? null : parseMailFollowUpPreference(draft.content.follow_up);
-        copyRecipientsOpen = (Array.isArray(draft.content.cc) && draft.content.cc.length > 0)
-          || (Array.isArray(draft.content.bcc) && draft.content.bcc.length > 0);
-        opener = host.ownerDocument.activeElement as HTMLElement | null;
-        state = openCreateComposeTransition(state, { default_sender_source_id: draft.content.sender_mail_instance });
-        state = setComposeValuesTransition(state, { sender_source: draft.content.sender_mail_instance, to: draft.content.to,
-          cc: draft.content.cc as string[] ?? [], bcc: draft.content.bcc as string[] ?? [], subject: draft.content.subject,
-          body: draft.content.body, attachments: draft.content.attachments as string[] ?? [],
-          in_reply_to: draft.content.in_reply_to as string ?? null,
-          ...(Array.isArray(draft.content.references) ? { references: draft.content.references as string[] } : {}) });
-        if (draft.content.in_reply_to && state.dialog) state = { ...state, dialog: { ...state.dialog, mode: 'reply' } };
-        savedValues = valuesSignature(composeDialog(state)!.values); draftStatus = draft.delivery_replacement
+        loadDraftContent(draft.content);
+        draftStatus = draft.delivery_replacement
           ? 'Replacement draft for the failed recipient only, copied as plain text. Review the recipient and attachments before sending. The original email and failure report are kept.' : 'Draft saved.'; render();
         focusCompose(true);
         if (!review) void loadReplyOriginal();
+        loadAttachmentLabels();
         loadTaskContext(draft, generation, isCurrent);
         return true;
       } catch (error) { if (!destroyed) throw error; return false; }
+    },
+    openScheduledEdit(edit) {
+      const source = sendCapable().find(sender => sender.id === edit.content.sender_mail_instance);
+      if (destroyed || !deps.drafts || !source || state.dialog || attachmentBusy || assistState.busyAction) return false;
+      draftGeneration++;
+      beginRecovery(); resetSaved(); resetAssist(); brief = ''; replyContext = null; discardConfirm = false;
+      messageSender = { id: source.id, email: source.account_email.trim().toLowerCase() };
+      const date = new Date(edit.activation.run_at);
+      const initialTime = new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+      scheduledEdit = { ...edit, initialTime };
+      scheduleTime = initialTime;
+      scheduleVisible = true;
+      draftStatus = 'The original email stays scheduled until you approve these changes.';
+      followUp = edit.content.follow_up === undefined ? null : parseMailFollowUpPreference(edit.content.follow_up);
+      loadDraftContent(edit.content);
+      render(); focusCompose(true);
+      void loadReplyOriginal();
+      if (edit.content.attachments) loadAttachmentLabels();
+      return true;
     },
     async restoreRecovery(id, isCurrent = () => true, expected) {
       if (!deps.recovery || composeDialog(state) || attachmentBusy || assistState.busyAction || !isCurrent()) return false;
@@ -1768,12 +1990,10 @@ export const mountMailCompose = (
       messageSender = { id: source.id, email: entry.mailbox.email };
       opener = host.ownerDocument.activeElement as HTMLElement | null;
       state = { dialog: { ...entry.dialog, errors: {}, submitting: false, submit_error: null } };
-      files = []; render(); focusCompose(true);
+      render(); focusCompose(true);
       if (!replyContext) void loadReplyOriginal();
       loadTaskContext(original, generation, isCurrent);
-      if (deps.listFiles) void deps.listFiles().then(listed => {
-        if (!destroyed && generation === draftGeneration) { syncFromDom(); files = [...listed]; render(); }
-      }).catch(() => {});
+      loadAttachmentLabels();
       return true;
     },
     state: () => state,
@@ -1791,6 +2011,7 @@ export const mountMailCompose = (
       draftGeneration += 1;
       refreshGeneration += 1;
       retireAttachment();
+      retireAvailableTimes();
       assistGeneration += 1;
       host.removeEventListener('click', onClick);
       host.removeEventListener('change', onChange);

@@ -113,6 +113,7 @@ import {
   type ConnectionsProbeCaller,
   type ConnectionsMcpPackPreviewCaller,
   type ConnectionsMcpPackCommitCaller,
+  type ConnectionsMcpPackStatusCaller,
   type ConnectionsReprobeEngagementCapabilitiesCaller,
   type ConnectionsStartVendorOAuthCaller,
   type ConnectionsTakeVendorOAuthResultCaller,
@@ -156,6 +157,7 @@ import {
   type WebhooksTestDeliveryCaller,
   type WebhooksRetentionPruneCaller,
   type WebhooksDeliveryKeepCaller,
+  type WebhooksDeliveryExpectationSetCaller,
 } from './webhooks-panel.js';
 import {
   TRIGGER_PREAPPROVAL_PANEL_STYLES,
@@ -520,6 +522,8 @@ const fileWorkspaceReturns = new WeakMap<HTMLElement, Map<string, FileWorkspaceR
 
 export interface BootstrapConnectionsRouteOptions {
   sourceSpheres?: SourceSpheresOptions;
+  /** D-269 — the owner's zone, which a new webhook delivery expectation starts in. */
+  serverTimeZone?: () => string | undefined;
   authenticationIncidentHistoryCaller?: import('@recued/contracts').AuthenticationIncidentHistoryCaller;
   authenticationHistoryExportCaller?: import('@recued/contracts').AuthenticationHistoryExportCaller;
   initialIncidentHistory?: import('@recued/contracts').AuthenticationIncidentScope | null;
@@ -656,6 +660,7 @@ export interface BootstrapConnectionsRouteOptions {
    *  the review is never offered, which beats a button that fails. */
   connectionsMcpPackPreviewCaller?: ConnectionsMcpPackPreviewCaller;
   connectionsMcpPackCommitCaller?: ConnectionsMcpPackCommitCaller;
+  connectionsMcpPackStatusCaller?: ConnectionsMcpPackStatusCaller;
   /** D-192 M4c-UI — messenger trigger read + merge-write for the slack/telegram
    *  "Message triggers" editor. */
   connectionsGetMatchPatternsCaller?: ConnectionsGetMatchPatternsCaller;
@@ -706,6 +711,7 @@ export interface BootstrapConnectionsRouteOptions {
   webhooksRetentionPruneCaller?: WebhooksRetentionPruneCaller;
   /** D-201 (2026-11-28) — "Keep this message" on a message's own view. */
   webhooksDeliveryKeepCaller?: WebhooksDeliveryKeepCaller;
+  webhooksDeliveryExpectationSetCaller?: WebhooksDeliveryExpectationSetCaller;
   // ── Foundational lane callers ──
   mail?: MailLaneCallers;
   calendar?: CalendarLaneCallers;
@@ -1235,6 +1241,7 @@ export const bootstrapConnectionsRoute = (
       webhooksPanel = mountWebhooksPanel({
         host: content,
         document: doc,
+        ...(opts.serverTimeZone ? { serverTimeZone: opts.serverTimeZone } : {}),
         ...(useWorkspace ? { workspace: {
           scrollRoot: opts.root,
           onSelect: selectWebhook,
@@ -1292,6 +1299,9 @@ export const bootstrapConnectionsRoute = (
           : {}),
         ...(opts.webhooksDeliveryKeepCaller !== undefined
           ? { runDeliveryKeep: opts.webhooksDeliveryKeepCaller }
+          : {}),
+        ...(opts.webhooksDeliveryExpectationSetCaller !== undefined
+          ? { runDeliveryExpectationSet: opts.webhooksDeliveryExpectationSetCaller }
           : {}),
         ...(opts.webhooksTriggerPreapprovals !== undefined
           ? { triggerPreapprovals: opts.webhooksTriggerPreapprovals }
@@ -1585,6 +1595,9 @@ export const bootstrapConnectionsRoute = (
           : {}),
         ...(opts.connectionsMcpPackCommitCaller !== undefined
           ? { runMcpPackCommit: opts.connectionsMcpPackCommitCaller }
+          : {}),
+        ...(opts.connectionsMcpPackStatusCaller !== undefined
+          ? { runMcpPackStatus: opts.connectionsMcpPackStatusCaller }
           : {}),
         ...(opts.connectionsPreviewPurgeCaller !== undefined
           ? { runPreviewPurge: opts.connectionsPreviewPurgeCaller }

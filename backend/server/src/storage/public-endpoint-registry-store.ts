@@ -39,16 +39,22 @@ import type Database from 'better-sqlite3';
 import {
   RECEPTION_ENDPOINT_KIND_SET,
   RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
+  isOutlookBookingCalendarRef,
+  outlookBookingCalendarKey,
+  parseSchedulingLinkSpecialHours,
   type AccessLogEntry,
   type EndpointSummary,
   type PacketDeclaration,
   type ReceptionAccessAction,
   type ReceptionAccessOutcome,
   type ReceptionEndpointKind,
+  type ReceptionEndpointSetCalendarCheckInput,
   type ReceptionEndpointsListFilter,
   type ReceptionPageConfig,
+  type SchedulingLinkAvailableWindowDefinition,
 } from '@recued/contracts';
 import { verifyBearerSecret } from '../ports/reception/token-primitives.js';
+import { createWorkingDayCalendarStore } from './working-day-calendar-store.js';
 
 // ────────────────────────────────────────────────────────────────
 // Row shapes
@@ -200,6 +206,16 @@ export interface PublicEndpointRegistryStore {
     | 'extended'
     | 'already_revoked'
     | 'not_found';
+  setSchedulingAvailability(input: ReceptionEndpointSetCalendarCheckInput):
+    | 'updated'
+    | 'unchanged'
+    | 'special_hours_changed'
+    | 'closure_calendar_changed'
+    | 'booking_intake_changed'
+    | 'booking_team_changed'
+    | 'already_revoked'
+    | 'not_found';
+  setIntakeDetailsEnabled(endpoint_id: string, enabled: boolean): 'updated' | 'unchanged' | 'already_revoked' | 'not_found';
   /** § A.3 endpoint.rotate_token — replace the stored HMAC with a new
    *  one. Returns the prior `revoked_at` so the rpc layer can reject
    *  rotations on revoked rows. */
@@ -306,6 +322,7 @@ export interface PublicEndpointRegistryStore {
 export const createPublicEndpointRegistryStore = (
   db: Database.Database,
 ): PublicEndpointRegistryStore => {
+  let closureCalendars: ReturnType<typeof createWorkingDayCalendarStore> | undefined;
   const insertStmt = db.prepare(`
     INSERT INTO public_endpoint_registry (
       endpoint_id, kind, enabled, packet_declaration, bearer_secret_hmac,
@@ -355,6 +372,19 @@ export const createPublicEndpointRegistryStore = (
            long_lived_acknowledged_at = @long_lived_acknowledged_at
      WHERE endpoint_id = @endpoint_id
        AND revoked_at IS NULL
+  `);
+
+  const setSchedulingAvailabilityStmt = db.prepare(`
+    UPDATE public_endpoint_registry
+       SET metadata_blob = @metadata
+     WHERE endpoint_id = @endpoint_id
+       AND kind = 'scheduling_link'
+       AND revoked_at IS NULL
+  `);
+
+  const setIntakeDetailsStmt = db.prepare(`
+    UPDATE public_endpoint_registry SET metadata_blob = @metadata
+     WHERE endpoint_id = @endpoint_id AND kind = 'intake_form' AND revoked_at IS NULL
   `);
 
   const rotateTokenStmt = db.prepare(`
@@ -480,6 +510,77 @@ export const createPublicEndpointRegistryStore = (
         long_lived_acknowledged_at: new_expires_at === null ? now : null,
       });
       return 'extended';
+    },
+
+    setSchedulingAvailability({ endpoint_id, check_local_calendar: checked, outlook_calendar: outlook,
+      one_booking_at_a_time: oneAtATime, special_hours, pre_appointment_form, closure_calendar, team }) {
+      return db.transaction(() => {
+        const row = selectByIdStmt.get({ endpoint_id }) as RegistryRow | undefined;
+        if (row?.kind !== 'scheduling_link') return 'not_found' as const;
+        if (row.revoked_at !== null) return 'already_revoked' as const;
+        const metadata = { ...parseMetadataBlob(row.metadata_blob) };
+        const previous = metadata.outlook_calendar;
+        const localChanged = checked !== undefined && (metadata.check_local_calendar === true) !== checked;
+        const outlookChanged = outlook === null ? previous !== undefined : outlook !== undefined
+          && (!isOutlookBookingCalendarRef(previous) || outlookBookingCalendarKey(outlook) !== outlookBookingCalendarKey(previous));
+        const limitChanged = oneAtATime !== undefined && (metadata.one_booking_at_a_time === true) !== oneAtATime;
+        const savedTeam = JSON.stringify(metadata.team ?? null);
+        const teamChanged = team !== undefined && JSON.stringify(team.value) !== savedTeam;
+        if (teamChanged && JSON.stringify(team.expected) !== savedTeam) return 'booking_team_changed' as const;
+        if (teamChanged) {
+          if (team.value === null) delete metadata.team;
+          else metadata.team = team.value;
+        }
+        let hoursChanged = false;
+        if (special_hours !== undefined) {
+          const availability = metadata.available_window_definition as SchedulingLinkAvailableWindowDefinition | undefined;
+          const current = parseSchedulingLinkSpecialHours(availability?.special_hours ?? []);
+          const saved = JSON.stringify(current);
+          hoursChanged = saved !== JSON.stringify(special_hours.dates);
+          if (hoursChanged && saved !== JSON.stringify(special_hours.expected_dates)) return 'special_hours_changed' as const;
+          if (hoursChanged) metadata.available_window_definition = { ...availability, special_hours: special_hours.dates };
+        }
+        const previousFormId = metadata.pre_appointment_form_id ?? null;
+        const formChanged = pre_appointment_form !== undefined && pre_appointment_form.form_id !== previousFormId;
+        if (formChanged && pre_appointment_form.expected_form_id !== previousFormId) return 'booking_intake_changed' as const;
+        const previousCalendarId = metadata.closure_calendar_id ?? null;
+        const selection = closure_calendar?.calendar;
+        const nextCalendarId = selection?.calendar_id ?? null;
+        const closureChanged = closure_calendar !== undefined && nextCalendarId !== previousCalendarId;
+        if (closureChanged) {
+          if (closure_calendar.expected_calendar_id !== previousCalendarId || selection
+            && (closureCalendars ??= createWorkingDayCalendarStore(db)).get(selection.calendar_id)?.revision !== selection.revision) {
+            return 'closure_calendar_changed' as const;
+          }
+          if (nextCalendarId === null) delete metadata.closure_calendar_id;
+          else metadata.closure_calendar_id = nextCalendarId;
+        }
+        if (!localChanged && !outlookChanged && !limitChanged && !hoursChanged && !formChanged && !closureChanged && !teamChanged) return 'unchanged' as const;
+        if (formChanged) {
+          if (pre_appointment_form.form_id === null) delete metadata.pre_appointment_form_id;
+          else metadata.pre_appointment_form_id = pre_appointment_form.form_id;
+        }
+        if (localChanged) metadata.check_local_calendar = checked;
+        if (limitChanged) metadata.one_booking_at_a_time = oneAtATime;
+        if (outlook === null) delete metadata.outlook_calendar;
+        else if (outlook !== undefined) metadata.outlook_calendar = outlook;
+        setSchedulingAvailabilityStmt.run({ endpoint_id, metadata: JSON.stringify(metadata) });
+        return 'updated' as const;
+      }).immediate();
+    },
+
+    setIntakeDetailsEnabled(endpoint_id, enabled) {
+      return db.transaction(() => {
+        const row = selectByIdStmt.get({ endpoint_id }) as RegistryRow | undefined;
+        if (row?.kind !== 'intake_form') return 'not_found' as const;
+        if (row.revoked_at !== null) return 'already_revoked' as const;
+        const metadata = { ...parseMetadataBlob(row.metadata_blob) };
+        if ((metadata.allow_additional_details === true) === enabled) return 'unchanged' as const;
+        if (enabled) metadata.allow_additional_details = true;
+        else delete metadata.allow_additional_details;
+        setIntakeDetailsStmt.run({ endpoint_id, metadata: JSON.stringify(metadata) });
+        return 'updated' as const;
+      }).immediate();
     },
 
     rotateToken({ endpoint_id, new_bearer_secret_hmac, now: _now }) {

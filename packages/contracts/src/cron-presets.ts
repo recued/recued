@@ -1,3 +1,5 @@
+import { readMonthlyWorkingDay } from './schedule-working-days.js';
+
 /** Cron preset catalog + display formatters.
  *
  *  Lives in contracts (not `@recued/scheduler`) because these are
@@ -40,18 +42,8 @@ export const CRON_PRESETS: Array<{ label: string; expression: string; group: str
   { label: 'Weekly Monday 9:00 AM', expression: '0 9 * * 1', group: 'Weekly' },
   { label: 'Weekly Friday 5:00 PM', expression: '0 17 * * 5', group: 'Weekly' },
   { label: 'Weekends Saturday 10:00 AM', expression: '0 10 * * 6', group: 'Weekly' },
-  // Monthly
-  //
-  // ⛔ There is no "last day" or "last weekday" preset, and one must not be
-  // added: `cronMatchesAt` implements standard 5-field cron (`*`, `*/n`,
-  // ranges, comma lists) with no `L` / `LW` / `#` extensions, so neither is
-  // expressible. This slot previously held `Last weekday 5:00 PM` carrying
-  // `0 17 * * 5` — byte-identical to `Weekly Friday 5:00 PM` above, so it
-  // fired every Friday. `describeCron` matches presets by expression and
-  // returns the FIRST hit, so anyone who picked it was already shown
-  // "Weekly Friday 5:00 PM"; the label was the only thing claiming monthly.
-  // 28 is the last day-of-month that exists in every month, February
-  // included — a higher number silently skips the short ones.
+  // Monthly fixed-date presets. The working-day picker is offered by hosts
+  // whose server supports the monthly FW and LW selectors.
   { label: '1st of month at 9:00 AM', expression: '0 9 1 * *', group: 'Monthly' },
   { label: '15th of month at 9:00 AM', expression: '0 9 15 * *', group: 'Monthly' },
   { label: '28th of month at 5:00 PM', expression: '0 17 28 * *', group: 'Monthly' },
@@ -116,6 +108,11 @@ export const describeCron = (expr: string): string => {
   const parts = expr.trim().split(/\s+/);
   if (parts.length !== 5) return expr;
   const [min, hour, dom, mon, dow] = parts;
+  const workingDay = readMonthlyWorkingDay(parts);
+  if (workingDay) {
+    const position = workingDay.position === 'first' ? 'First' : 'Last';
+    return `${position} working day of the month at ${formatTime12(Number(hour), min.padStart(2, '0'))}`;
+  }
 
   // Step patterns: */N
   if (min.startsWith('*/') && hour === '*' && dom === '*' && mon === '*') {

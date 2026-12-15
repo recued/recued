@@ -46,12 +46,25 @@ import {
 import { createWriteRuleStore, type WriteRuleStore } from '../storage/write-rule-store.js';
 import { createChainEvidenceStore, type ChainEvidenceStore } from '../storage/chain-evidence-store.js';
 import { createChainRuleStore, type ChainRuleStore } from '../storage/chain-rule-store.js';
+// D-410 slice 2 — which records each run nobody watched made or changed.
+import { createRunRecordLedgerStore, type RunRecordLedgerStore } from '../storage/run-record-ledger-store.js';
+import { createPayoutLedgerStore, type PayoutLedgerStore } from '../storage/payout-ledger-store.js';
+import { createOpProofStore, type OpProofStore } from '../storage/op-proof-store.js';
+import { createOwnerCheckEvidenceStore, type OwnerCheckEvidenceStore } from '../storage/owner-check-evidence-store.js';
+import { createOwnerCheckTestStore, type OwnerCheckTestStore } from '../storage/owner-check-test-store.js';
+import { createOwnerWordLedgerStore, type OwnerWordLedgerStore } from '../storage/owner-word-ledger-store.js';
+import { createAutomationGateLedgerStore, type AutomationGateLedgerStore } from '../storage/automation-gate-ledger-store.js';
+import { createRunDecisionStore, type RunDecisionStore } from '../storage/run-decision-store.js';
+import { createWorkflowStore, type WorkflowStore } from '../storage/workflow-store.js';
+import { createOwnerCheckPersonAskStore, type OwnerCheckPersonAskStore } from '../storage/owner-check-person-store.js';
 import { createBrowserPassStore, type BrowserPassStore } from '../storage/browser-pass-store.js';
 import { createTriggerPreapprovalStore, type TriggerPreapprovalStore } from '../storage/trigger-preapproval-store.js';
 import { createBrowserLoginStore, type BrowserLoginStore } from '../storage/browser-login-store.js';
 
 import type { ServerAccountStore } from '../account-store.js';
 import { createServerAccountStore } from '../account-store.js';
+import { createBrowserReminderPush, type BrowserReminderPush } from '../reminders/browser-reminder-push.js';
+import { createBrowserApprovalPush, type BrowserApprovalPush } from '../reminders/browser-approval-push.js';
 import { dirname, join } from 'node:path';
 import { createDiskRoomMonitor, DISK_ROOM_DEFAULT_FLOOR_BYTES, type DiskRoomMonitor } from '../storage/disk-room.js';
 import { openApplicationDatabase } from '../open-application-database.js';
@@ -238,6 +251,8 @@ export interface StorageContext {
   pairing: PairingManager | undefined;
   serverInstanceId: string;
   pairedInstances: PairedInstancesStore | undefined;
+  browserReminders?: BrowserReminderPush;
+  browserApprovals?: BrowserApprovalPush;
   recoveryKeyCheck: RecoveryKeyCheckStore | undefined;
   auditLog: AuditLogStore | undefined;
   /** Terminal lifecycle flush for every admitted audit append, including
@@ -294,6 +309,27 @@ export interface StorageContext {
   chainEvidenceStore: ChainEvidenceStore;
   /** D-348 slice 2 — what it teaches: suggestions, and the rules the owner accepted. */
   chainRuleStore: ChainRuleStore;
+  /** D-410 slice 2 — which records each run nobody watched made or changed, kept while each record exists. */
+  runRecordLedgerStore: RunRecordLedgerStore;
+  /** D-410 slice 8 — Recued's own ledger of payouts: each Pay out and Refund that went through, read back. */
+  payoutLedgerStore: PayoutLedgerStore;
+  /** D-410 slice 9, part 2 — each op's proof: its latest test, and whether it was withdrawn. */
+  opProofStore: OpProofStore;
+  /** D-410 ruling 16 — the evidence each of the owner's own checks vouched with, each piece once. */
+  ownerCheckEvidenceStore: OwnerCheckEvidenceStore;
+  /** D-410 ruling 16, part 3 — each of the owner's own checks' test: only a tested check vouches. */
+  ownerCheckTestStore: OwnerCheckTestStore;
+  /** D-410 slice 9, piece 3 — the actions that ran on the owner's word, by op, for the op's row on its pack's page. */
+  ownerWordLedgerStore: OwnerWordLedgerStore;
+  /** D-410 slice 10 — each AI automation's calls Recued's checks refused, and those that ran on the owner's word, for
+   *  its digest. */
+  automationGateLedgerStore: AutomationGateLedgerStore;
+  /** D-410 ruling 22, step 3a — who let each held action of a chain through, for the Automation pages. */
+  runDecisionStore: RunDecisionStore;
+  /** D-410 ruling 23, step 23b — the workflows runs are knots of: a record's, and an occurrence's of more than one knot. */
+  workflowStore: WorkflowStore;
+  /** D-410 ruling 16, part 5c — the asks a check whose evidence is a colleague's yes makes, and their answers. */
+  ownerCheckPersonAskStore: OwnerCheckPersonAskStore;
   /** D-335 slice F — passes for Browser Toolkit writes, and what their approvals teach. */
   browserPassStore: BrowserPassStore;
   /** D-341 slice B1 — the owner's standing pre-approvals on triggers. */
@@ -430,9 +466,22 @@ export const composeStorageContext = async (
   // THIS composer, never a hand-built store — an unwired sink is silence, and this
   // slice exists because that silence lasted.
   let emitRecordsChange: ((event: RecordsChangeNotice) => void) | undefined;
+  // D-410 slice 2 — before the Records store, which forgets a record's entries in the transaction that deletes it.
+  const runRecordLedgerStore = createRunRecordLedgerStore(db);
+  const payoutLedgerStore = createPayoutLedgerStore(db);
+  const opProofStore = createOpProofStore(db);
+  const ownerCheckEvidenceStore = createOwnerCheckEvidenceStore(db);
+  const ownerCheckTestStore = createOwnerCheckTestStore(db);
+  const ownerWordLedgerStore = createOwnerWordLedgerStore(db);
+  const automationGateLedgerStore = createAutomationGateLedgerStore(db);
+  const runDecisionStore = createRunDecisionStore(db);
+  const workflowStore = createWorkflowStore(db);
+  const ownerCheckPersonAskStore = createOwnerCheckPersonAskStore(db);
   const recordsStore = createRecordsStore(db, {
+    importUndoCodec: createPreapprovalCodec(() => getVaultKey?.() ?? null, 'Unlock Recued to use Records recovery.'),
     onImport: (event) => emitRecordsImportAudit?.(event),
     onChange: (event) => emitRecordsChange?.(event),
+    runLedger: runRecordLedgerStore,
   });
   const eventBus = createEventBus();
   emitRecordsChange = (event) => {
@@ -519,6 +568,17 @@ export const composeStorageContext = async (
 
   const { createPairedInstancesStore } = await import('../paired-instances-store.js');
   const pairedInstances = createPairedInstancesStore(db);
+  const browserPushOptions = {
+    db,
+    deviceIsPaired: (instance: string) => {
+      const paired = pairedInstances.get(instance);
+      return paired?.kind === 'webclient' && paired.revoked_at === null
+        && db.prepare(`SELECT 1 FROM client_tokens WHERE client_kind = 'webclient' AND revoked_at IS NULL
+          AND (CASE WHEN json_valid(metadata_blob) THEN json_extract(metadata_blob, '$.instance_id') END) = ? LIMIT 1`).get(instance) !== undefined;
+    },
+  };
+  const browserReminders = createBrowserReminderPush(browserPushOptions);
+  const browserApprovals = createBrowserApprovalPush(browserPushOptions);
 
   const { createRecoveryKeyCheckStore } = await import('../recovery-key-store.js');
   const recoveryKeyCheck = createRecoveryKeyCheckStore(db);
@@ -1113,6 +1173,16 @@ export const composeStorageContext = async (
     writeRuleStore,
     chainEvidenceStore,
     chainRuleStore,
+    runRecordLedgerStore,
+    payoutLedgerStore,
+    opProofStore,
+    ownerCheckEvidenceStore,
+    ownerCheckTestStore,
+    ownerWordLedgerStore,
+    automationGateLedgerStore,
+    runDecisionStore,
+    workflowStore,
+    ownerCheckPersonAskStore,
     browserPassStore,
     triggerPreapprovalStore,
     bodyNumbers,
@@ -1139,6 +1209,8 @@ export const composeStorageContext = async (
     statusProjectionStoreRef,
     ipBlockStoreRef,
     accountStore,
+    browserReminders,
+    browserApprovals,
     hostnameRegistryStore,
     publicAddress,
     serverTimeZoneStore,

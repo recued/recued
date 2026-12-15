@@ -235,7 +235,7 @@ export const collectFormValueRefs = (recipe: unknown): ReadonlyArray<string> =>
  *  the form substrate is a COMPILE ERROR here rather than a silent omission that
  *  would classify the new type as "no shape" and quietly stop checking it. */
 export const FORM_FIELD_VALUE_SHAPE: Readonly<
-  Record<IntakeFormVisitorFieldType, 'string' | 'number' | 'boolean' | 'array' | 'blob_ref'>
+  Record<IntakeFormVisitorFieldType, 'string' | 'number' | 'boolean' | 'array' | 'requested_items' | 'blob_ref'>
 > = {
   text: 'string',
   textarea: 'string',
@@ -245,6 +245,7 @@ export const FORM_FIELD_VALUE_SHAPE: Readonly<
   number: 'number',
   boolean: 'boolean',
   'array<text>': 'array',
+  requested_items: 'requested_items',
   // A `file` answer arrives as a blob reference id — a string on the wire, but
   // semantically a pointer into a drop_link companion, so a recipe expecting
   // prose from it is wrong even though `typeof` agrees.
@@ -294,6 +295,7 @@ export interface FormFieldContractFormView {
     readonly name: string;
     readonly type: string;
     readonly required?: boolean;
+    readonly show_for_request_type?: string;
   }>;
   /** `IntakeFormConfigFormDefinition.user_only_field_names` — fields the owner
    *  fills after the fact, which a visitor submission never carries. */
@@ -371,12 +373,14 @@ export const evaluateFormFieldContract = (
       });
       continue;
     }
-    if (want.required && have.required !== true) {
+    if (want.required && (have.required !== true || have.show_for_request_type !== undefined)) {
       record({
         code: 'field_optional_in_form',
         field_name: want.name,
         declared_required: true,
-        detail: `the recipe needs '${want.name}' on every submission but the form does not require it, so a visitor may leave it blank${suffix}`,
+        detail: have.show_for_request_type !== undefined
+          ? `the recipe needs '${want.name}' on every submission and the form asks it only for some request types${suffix}`
+          : `the recipe needs '${want.name}' on every submission but the form does not require it, so a visitor may leave it blank${suffix}`,
       });
     }
   }

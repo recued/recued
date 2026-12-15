@@ -36,17 +36,33 @@ import { canonicalRecipeDefinition, hashRecipe } from '@recued/recipes';
 import type { ExecuteHandlerDeps } from './execute-handler.js';
 import { handleExecute } from './execute-handler.js';
 import { requiredResumeBearerToolNames } from './recipe-resume-authority.js';
-import type { ExecuteRequest } from './types.js';
+import type { ExecuteRequest, ExecuteResponse } from './types.js';
+import type { PreflightRunSettled } from './preflight-resumer.js';
+import { finishResumedRun } from './resumed-run-finishers.js';
 import type { PeerAskOutboxStore } from './storage/peer-ask-outbox-store.js';
+
+/** What a continuation reads of its durable journal, and the claim that lets its answer continue the run ONCE: the hold
+ *  it is for, and `claimContinuation`'s first-wins fence. A peer question's outbox row is one (`PeerAskOutboxStore`);
+ *  D-410 ruling 16, part 5c's colleague's ask is another (`owner-check-person-store.ts`), held the same way. */
+export interface HoldContinuationJournal {
+  getDelivery(ref: string): {
+    readonly run_id: string;
+    readonly gated_step_id: string;
+    readonly checkpoint_id?: string;
+    readonly delivery?: unknown;
+  } | null;
+  claimContinuation: PeerAskOutboxStore['claimContinuation'];
+}
 
 export interface PeerHoldResumeDeps {
   readonly getExecuteDeps: () => ExecuteHandlerDeps | undefined;
   readonly auditLog: Pick<AuditLogStore, 'get' | 'append'>;
   readonly checkpoints: { listByRun(run_id: string): Promise<Checkpoint[]> };
-  readonly outbox?: Pick<
-    PeerAskOutboxStore,
-    'getDelivery' | 'claimContinuation'
-  >;
+  readonly outbox?: HoldContinuationJournal;
+  /** D-410 ruling 22, slice 1d — told how the continued run ended, when it ended rather than waiting again (a run that
+   *  waits again is told when that wait ends), as the owner's resumer tells its settlement: the colleague's sweep
+   *  tells the run's conversation. Absent: nobody is told, as before. */
+  readonly settled?: (settled: PreflightRunSettled) => void;
 }
 
 export type PeerHoldResumeOutcome =
@@ -483,6 +499,8 @@ export const resumePeerHold = async (
   } as ExecuteRequest;
 
   let reviewed: Awaited<ReturnType<NonNullable<ExecuteHandlerDeps['preapprovalRuntime']>['resume']>> | undefined;
+  // D-410 ruling 22, slice 1d — what the continued run returned, for whoever is told how it ended.
+  let response: ExecuteResponse | undefined;
   try {
     if (checkpoint.auto_run_qualification && !executeDeps.preapprovalDriver) {
       throw new Error('The automatic qualification driver is unavailable for this peer continuation.');
@@ -496,7 +514,7 @@ export const resumePeerHold = async (
       request.execution_source = reviewed.plan.origin.source;
       request.contract_snapshot = executeDeps.preapprovalRuntime!.resolveOrigin(reviewed.handle).contract_snapshot;
     }
-    await handleExecute(
+    response = await handleExecute(
       executeDeps,
       request,
       {
@@ -597,6 +615,25 @@ export const resumePeerHold = async (
         kind: 'skipped',
         reason: 'peer answer continuation retained its durable in_doubt claim marker',
       };
+    }
+  }
+  // D-410 ruling 22, slice 1d — the continued run's end, told when it ended rather than waiting again.
+  if (deps.settled !== undefined && response !== undefined && response.awaiting_approval !== true
+    && response.awaiting_peer !== true) {
+    try {
+      const finished = await finishResumedRun(checkpoint, request.config, response);
+      deps.settled({
+        execution_source: resumeAnchor.execution_source,
+        run_id: target.run_id,
+        tool_name: finished?.tool_name ?? resumeAnchor.recipe_id ?? 'recipe.run',
+        result: finished?.result ?? response,
+        ...(finished !== undefined
+          ? { state: finished.result.ok && finished.result.run_failed === undefined ? 'succeeded' as const : 'failed' as const }
+          : {}),
+        ts: Date.now(),
+      });
+    } catch {
+      // The run has ended and its outcome is durable; telling its conversation is advisory.
     }
   }
   return { kind: 'resumed' };

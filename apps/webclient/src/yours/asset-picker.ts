@@ -17,18 +17,53 @@ interface AssetPickerOptions {
   onInput?(): void;
 }
 
-/** One asset-backed adapter over the shared combobox. Searches the server's
- * inventory rather than the page that happened to be loaded by Yours. */
-export const mountAssetPicker = (parent: HTMLElement, options: AssetPickerOptions): AssetPicker => {
-  const doc = parent.ownerDocument;
+export const ensureYoursPickerStyles = (doc: Document): void => {
   if (!doc.head.querySelector('style[data-yours-asset-picker-styles]')) {
     const style = doc.createElement('style'); style.dataset.yoursAssetPickerStyles = '';
     style.textContent = RefPicker.REF_PICKER_STYLES + `
       [data-recued-yours] .ref-picker-input {padding-right:52px}
-      [data-recued-yours] .ref-picker-results {position:static;box-sizing:border-box;width:100%;max-height:240px}
+      [data-yours-inline-picker] .ref-picker-results {position:static;box-sizing:border-box;width:100%;max-height:240px}
     `;
     doc.head.append(style);
   }
+};
+
+export const keepInlinePickerActionsInPlace = (parent: HTMLElement, host: HTMLElement): (() => void) => {
+  const doc = parent.ownerDocument;
+  host.dataset.yoursInlinePicker = '';
+  // Hold the result list's height through a pointer gesture. Otherwise blur
+  // collapses the list and moves the buttons between pointerdown and click.
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+  const releaseActionPosition = () => {
+    clearTimeout(releaseTimer);
+    releaseTimer = setTimeout(() => { host.style.removeProperty('min-height'); }, 0);
+  };
+  const keepActionPosition = (event: Event) => {
+    const button = (event.target as Element | null)?.closest?.('button');
+    if (button && host.contains(doc.activeElement)) {
+      clearTimeout(releaseTimer); host.style.minHeight = `${host.getBoundingClientRect().height}px`;
+    }
+  };
+  parent.addEventListener('pointerdown', keepActionPosition, true);
+  parent.addEventListener('mousedown', keepActionPosition, true);
+  doc.addEventListener('pointerup', releaseActionPosition);
+  doc.addEventListener('pointercancel', releaseActionPosition);
+  doc.addEventListener('mouseup', releaseActionPosition);
+  return () => {
+    parent.removeEventListener('pointerdown', keepActionPosition, true);
+    parent.removeEventListener('mousedown', keepActionPosition, true);
+    doc.removeEventListener('pointerup', releaseActionPosition);
+    doc.removeEventListener('pointercancel', releaseActionPosition);
+    doc.removeEventListener('mouseup', releaseActionPosition);
+    clearTimeout(releaseTimer);
+  };
+};
+
+/** One asset-backed adapter over the shared combobox. Searches the server's
+ * inventory rather than the page that happened to be loaded by Yours. */
+export const mountAssetPicker = (parent: HTMLElement, options: AssetPickerOptions): AssetPicker => {
+  const doc = parent.ownerDocument;
+  ensureYoursPickerStyles(doc);
   const caption = doc.createElement('label'); caption.textContent = options.label; caption.htmlFor = `${options.id}-input`;
   const host = doc.createElement('div'); host.dataset.yoursAssetPicker = options.id;
   const status = doc.createElement('p'); status.className = 'yours-muted'; status.setAttribute('role', 'status'); status.hidden = true;
@@ -59,24 +94,7 @@ export const mountAssetPicker = (parent: HTMLElement, options: AssetPickerOption
     onChange: selection => { selectionChanged = true; status.hidden = true; options.onChange?.(selection); },
   });
   const onInput = () => options.onInput?.(); host.addEventListener('input', onInput);
-  // Blurring collapses the inline list. Reserve its height for the pointer
-  // gesture so Clear, Save and Cancel cannot move between down and click.
-  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
-  const releaseActionPosition = () => {
-    clearTimeout(releaseTimer);
-    releaseTimer = setTimeout(() => { host.style.removeProperty('min-height'); }, 0);
-  };
-  const keepActionPosition = (event: Event) => {
-    const button = (event.target as Element | null)?.closest?.('button');
-    if (button && host.contains(doc.activeElement)) {
-      clearTimeout(releaseTimer); host.style.minHeight = `${host.getBoundingClientRect().height}px`;
-    }
-  };
-  parent.addEventListener('pointerdown', keepActionPosition, true);
-  parent.addEventListener('mousedown', keepActionPosition, true);
-  doc.addEventListener('pointerup', releaseActionPosition);
-  doc.addEventListener('pointercancel', releaseActionPosition);
-  doc.addEventListener('mouseup', releaseActionPosition);
+  const releaseActions = keepInlinePickerActionsInPlace(parent, host);
   // Proposal references can be outside the current page. Resolve their label
   // without replacing a query or a selection the owner made in the meantime.
   if (initial && !initialAsset) void (async () => {
@@ -100,11 +118,7 @@ export const mountAssetPicker = (parent: HTMLElement, options: AssetPickerOption
     },
     destroy() {
       destroyed = true; handle.destroy(); host.removeEventListener('input', onInput);
-      parent.removeEventListener('pointerdown', keepActionPosition, true);
-      parent.removeEventListener('mousedown', keepActionPosition, true);
-      doc.removeEventListener('pointerup', releaseActionPosition);
-      doc.removeEventListener('pointercancel', releaseActionPosition);
-      doc.removeEventListener('mouseup', releaseActionPosition); clearTimeout(releaseTimer); known.clear();
+      releaseActions(); known.clear();
     },
   };
 };

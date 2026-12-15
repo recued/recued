@@ -25,6 +25,10 @@ const textOf = (entity: WorkEntity): { title: string; text: string } => {
   }
 };
 
+/** A work record as its owner reads it: a task's, project's or booking's title, a note's (else "Note"), a
+ *  commitment's statement, an asset's name. D-410 slice 4b — a run's page names the record that started it so. */
+export const workEntityTitle = (entity: WorkEntity): string => (entity._kind === 'asset' ? entity.name : textOf(entity).title);
+
 /** The same durable index as work.search. This paired-owner read never polls a
  * provider or filters the first loaded list page. Each kind can fail alone. */
 export const handleWorkEntitySearch = (

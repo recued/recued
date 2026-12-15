@@ -10,14 +10,46 @@ import type { MailCollection } from './collections/mail/mail-collection.js';
 import { createMailSendClaimStore } from './storage/mail-send-claim-store.js';
 import { preapprovalHash } from './preapproval-invocations.js';
 import { preapprovalMailAttemptId, supportsPreapprovalMailProof } from './preapproval-mail-attempt.js';
+import { readReviewedCalendarCreate, reviewedCalendarCreateProof, REVIEWED_GOOGLE_CALENDAR_CREATE,
+  type createPreapprovalCalendar } from './preapproval-calendar-create.js';
 
 export const createPreapprovalReconciliation = (deps: {
   db: Database.Database; repository: PreapprovalRepository; registry?: CollectionRegistry;
-  validateRead(plan: PreparedFutureExecution, member: PreparedInvocation): void;
+  validateRead(plan: PreparedFutureExecution, member: PreparedInvocation, calendarEventId?: string): void;
+  calendar?: ReturnType<typeof createPreapprovalCalendar>;
   now?: () => number;
 }) => {
   const now = deps.now ?? Date.now, active = new Set<string>();
   const claims = createMailSendClaimStore(deps.db);
+  type BoundedRead = <T>(request: (signal: AbortSignal) => Promise<T>) => Promise<T>;
+  const observe = async (attemptId: string, body: (read: BoundedRead) => Promise<PreapprovalReconcileResult>) => {
+    if (active.size >= 2 || active.has(attemptId)) throw new RpcError('preapproval_limit_exceeded', 'Wait for the current provider check to finish.', 409);
+    active.add(attemptId);
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending: Promise<unknown> | undefined;
+    const release = () => { active.delete(attemptId); };
+    const read: BoundedRead = async request => {
+      const io = request(abort.signal);
+      pending = io;
+      void io.then(() => { pending = undefined; }, () => { pending = undefined; });
+      return Promise.race([io, new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('Provider check timed out.'));
+          abort.abort();
+        }, 15_000);
+        timer.unref();
+      })]);
+    };
+    try { return await body(read); }
+    finally {
+      if (timer) clearTimeout(timer);
+      // A timed-out provider that ignores cancellation keeps its slot until
+      // the underlying request finishes.
+      if (pending) void pending.then(release, release);
+      else release();
+    }
+  };
   return async (request: PreapprovalReconcileRequest, responder: PreapprovalResponder): Promise<PreapprovalReconcileResult> => {
     const target = await deps.repository.reconciliationTarget(request.proposal_id, request.member_id, responder);
     const finish = async (status: PreapprovalReconcileResult['status'], message: string, evidenceId?: string) => {
@@ -28,6 +60,32 @@ export const createPreapprovalReconciliation = (deps: {
     };
     if (target.evidence) return finish('verified', 'This attempt already has verified outcome evidence.', target.evidence.evidence_id);
     const { member, plan } = target;
+    const calendar = member.ingredient_slug === 'calendar-create' ? readReviewedCalendarCreate(member.dispatch_snapshot) : undefined;
+    if (calendar && deps.calendar) {
+      const verification = deps.calendar.openVerification(calendar);
+      const proof = reviewedCalendarCreateProof(target.claim);
+      const guard = () => deps.db.transaction(() => {
+        target.assertCurrent();
+        deps.validateRead(plan, member, proof.event_id);
+        verification.assertCurrent();
+      }).immediate();
+      guard();
+      return observe(target.claim.attempt_id, async read => {
+        let match: Awaited<ReturnType<typeof verification.read>>;
+        try { match = await read(signal => verification.read(proof, guard, signal)); }
+        catch {
+          guard();
+          return finish('unavailable', 'Google Calendar could not finish the check. The outcome remains uncertain.');
+        }
+        guard();
+        if (!match) return finish('unknown', 'Google Calendar did not confirm the original event. The outcome remains uncertain.');
+        const evidence = await deps.repository.recordReconciliation({ ...target.claim, adapter: REVIEWED_GOOGLE_CALENDAR_CREATE,
+          outcome: 'succeeded', observed_at: now(),
+          evidence_digest: preapprovalHash({ proof, calendar, match, effect_hash: member.effect_hash, connection_id: member.connection_id }),
+          ...(match.event_url ? { calendar_event_url: match.event_url } : {}) }, guard);
+        return finish('verified', 'Google Calendar confirmed the event from this attempt.', evidence.evidence_id);
+      });
+    }
     if (member.ingredient_slug !== 'mail-send' || !supportsPreapprovalMailProof(member.input)) {
       return finish('unsupported', 'This operation has no supported provider proof. Its outcome remains uncertain.');
     }
@@ -41,11 +99,7 @@ export const createPreapprovalReconciliation = (deps: {
         || claim.subject !== payload.subject) throw new RpcError('preapproval_stale', 'The original mail claim changed while checking.', 409);
     }).immediate();
     guard();
-    if (active.size >= 2 || active.has(target.claim.attempt_id)) throw new RpcError('preapproval_limit_exceeded', 'Wait for the current provider check to finish.', 409);
-    active.add(target.claim.attempt_id);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let providerPending = false, providerRead: Promise<MailSentReconciliationResult> | undefined;
-    try {
+    return observe(target.claim.attempt_id, async read => {
       let proof: unknown, outcome: 'succeeded' | 'failed';
       if (claim.status === 'not_sent') {
         outcome = 'failed';proof = { kind: 'provider_rejected', revision: claim.revision };
@@ -57,15 +111,8 @@ export const createPreapprovalReconciliation = (deps: {
         const query = mailSentReconciliationQueryFor(claim, now());
         if (!collection?.lookupSentByReconciliationId || !query) return finish('unavailable', 'Provider evidence is unavailable. The outcome remains uncertain.');
         let result: MailSentReconciliationResult;
-        try {
-          providerPending = true;
-          providerRead = collection.lookupSentByReconciliationId(query).then(value => { providerPending = false;return value; }, error => {
-            providerPending = false;throw error;
-          });
-          result = await Promise.race([providerRead, new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new Error('Provider check timed out.')), 15_000);timer.unref();
-          })]);
-        } catch {
+        try { result = await read(() => collection.lookupSentByReconciliationId!(query)); }
+        catch {
           guard();return finish('unavailable', 'The provider check did not finish. The outcome remains uncertain.');
         }
         guard();
@@ -87,12 +134,6 @@ export const createPreapprovalReconciliation = (deps: {
           connection_id: member.connection_id, proof }), observed_at: now() }, guard);
       return finish('verified', outcome === 'succeeded' ? 'The original mail attempt is verified as sent.'
         : 'The original mail attempt is verified as not sent. Any remaining work needs a fresh review.', evidence.evidence_id);
-    } finally {
-      if (timer) clearTimeout(timer);
-      // The adapter has no cancellation API. A timed-out read keeps its slot
-      // until actual IO ends; retries cannot accumulate detached provider work.
-      if (providerPending && providerRead) void providerRead.then(() => active.delete(target.claim.attempt_id), () => active.delete(target.claim.attempt_id));
-      else active.delete(target.claim.attempt_id);
-    }
+    });
   };
 };

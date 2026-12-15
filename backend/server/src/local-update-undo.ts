@@ -4,11 +4,12 @@ import { inverseLocalUpdateCall, localUpdateInput } from './local-update-operati
  * store validators and CAS still apply to the newly approved operation. */
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { isCommit, isResourceReview, RpcError,
+import { isCommit, isResourceReview, RecordsContractError, RpcError,
   type LocalUpdateUndoReview, type LocalUpdateUndoDecision, type LocalUpdateUndoResult,
-  type ResourceReview } from '@recued/contracts';
+  type RecordsChangeReview, type RecordsChangeReviewRequest, type ResourceReview } from '@recued/contracts';
 import { recordChainUndo, tellChainRuleEndedByUndo, type ChainRuleEndedByUndo } from './chain-evidence.js';
 import type { ExecuteHandlerDeps } from './execute-handler.js';
+import { recordsPathValue } from './records/store.js';
 import type { PreapprovalOrigin } from './preapproval-model.js';
 import type { LocalUpdateInverse } from './local-update-undo-context.js';
 import type { LocalUpdateUndoStore } from './storage/local-update-undo-store.js';
@@ -94,18 +95,9 @@ export const createLocalUpdateUndo = (deps: {
   const linked = (id: string): boolean => Boolean(db.prepare('SELECT 1 FROM local_update_undo_links WHERE predecessor_receipt_id=?').get(id));
   const callFor = (inverse: LocalUpdateInverse): UndoCall => inverseLocalUpdateCall(inverse, execution.executorConfig.manifests);
   const dispatchInput = (saved: SealedReview): Record<string, unknown> => localUpdateInput(saved.call, saved.inverse);
-  const validate = (saved: SealedReview, checkResource = true): ResourceReview => {
-    store.assertAvailable(saved.receipt);
-    if (saved.epoch !== store.clock.snapshot().epoch || saved.public.expires_at <= now()) return conflict('This undo review expired. Request a new review.');
-    if (linked(saved.receipt.receipt_id)) return conflict('This change was already undone.');
-    const call = callFor(saved.inverse);
-    if (localMutationHash(call) !== localMutationHash(saved.call)) return conflict('The reverse operation changed. Request a new review.');
-    deps.validate(saved.origin, call);
-    if (!checkResource) return saved.public.resource_review;
-    const hooks = execution.executorConfig.resourceReview;
-    const fresh = hooks?.capture(call.slug, dispatchInput(saved));
+  const currentResourceReview = (inverse: LocalUpdateInverse, call: UndoCall): ResourceReview => {
+    const fresh = execution.executorConfig.resourceReview?.capture(call.slug, localUpdateInput(call, inverse));
     if (!isResourceReview(fresh)) return conflict('This change can no longer be undone safely. Nothing was changed.');
-    const inverse = saved.inverse;
     if (inverse.kind === 'records') {
       if (resourceReviewHash(fresh.resources) !== resourceReviewHash(inverse.resources)) {
         return conflict('A record changed or was replaced after the original update. No undo was applied.');
@@ -117,6 +109,17 @@ export const createLocalUpdateUndo = (deps: {
         return conflict('The calendar event changed or its calendar was replaced. No undo was applied.');
       }
     }
+    return fresh;
+  };
+  const validate = (saved: SealedReview, checkResource = true): ResourceReview => {
+    store.assertAvailable(saved.receipt);
+    if (saved.epoch !== store.clock.snapshot().epoch || saved.public.expires_at <= now()) return conflict('This undo review expired. Request a new review.');
+    if (linked(saved.receipt.receipt_id)) return conflict('This change was already undone.');
+    const call = callFor(saved.inverse);
+    if (localMutationHash(call) !== localMutationHash(saved.call)) return conflict('The reverse operation changed. Request a new review.');
+    deps.validate(saved.origin, call);
+    if (!checkResource) return saved.public.resource_review;
+    const fresh = currentResourceReview(saved.inverse, call);
     if (saved.public.resource_review.resources.length
       && resourceReviewHash(fresh.resources) !== resourceReviewHash(saved.public.resource_review.resources)) {
       return conflict('The reverse changes differ from your preview. Request a new review.');
@@ -160,6 +163,10 @@ export const createLocalUpdateUndo = (deps: {
       return made === undefined ? undefined : recordChainUndo(execution, { ...made, receipt_id: receipt.receipt_id });
     } catch { return undefined; /* a chain not reset by this undo is still undone */ }
   };
+  const undoFeedback = (receipt: LocalMutationReceipt): (() => void) | undefined => {
+    const ended = noteChainUndo(receipt);
+    return ended ? () => tellChainRuleEndedByUndo(execution, ended) : undefined;
+  };
   const requireOwner = (origin: PreapprovalOrigin): Extract<PreapprovalOrigin, { mode: 'owner' }> => {
     if (origin.mode !== 'owner' || origin.entry !== 'owner_ui') throw new RpcError('local_undo_owner_required', 'Open undo in your paired webclient.', 403);
     return origin;
@@ -174,19 +181,72 @@ export const createLocalUpdateUndo = (deps: {
       status: row.status === 'pending' || row.status === 'dispatching' || (row.status === 'completed' && !link) ? 'unknown' : row.status,
       ...(receipt && link ? { local_receipt: { receipt_id: receipt.receipt_id, kind: receipt.kind, committed_at: receipt.committed_at } } : {}) };
   };
+  const get = (receiptId: string, origin: PreapprovalOrigin): LocalUpdateUndoResult | null => {
+    const owner = requireOwner(origin);
+    // Prefer the committed link over a later decline of another old preview.
+    // This read grants no authority and needs no expired private values.
+    const row = db.prepare(`SELECT r.* FROM local_update_undo_reviews r
+      LEFT JOIN local_update_undo_links l ON l.undo_id=r.undo_id AND l.predecessor_receipt_id=r.predecessor_receipt_id
+      WHERE r.predecessor_receipt_id=? AND r.owner_id=? AND r.status<>'pending'
+      ORDER BY (l.undo_id IS NOT NULL) DESC,r.decided_at DESC,r.created_at DESC,r.undo_id DESC LIMIT 1`)
+      .get(receiptId, owner.owner_id) as UndoRow | undefined;
+    return row ? result(row) : null;
+  };
+  const readRecordChange = async (request: RecordsChangeReviewRequest, origin: PreapprovalOrigin): Promise<RecordsChangeReview> => {
+    const owner = requireOwner(origin);
+    const unavailable = () => new RpcError('records_change_unavailable',
+      'The review for this Records change is unavailable or has expired.', 404);
+    const change = execution.recordsStore?.getChange(request.owner, request.event_id);
+    if (change?.type !== 'record.updated') throw unavailable();
+    const receiptId = store.recordsReceipts([change.event_id]).get(change.event_id);
+    if (!receiptId) throw unavailable();
+    const { receipt, inverse } = await store.load(receiptId);
+    if (inverse.kind !== 'records' || inverse.records_event_id !== change.event_id
+      || inverse.binding.action !== 'update' || inverse.resources.length !== 1) throw unavailable();
+    const [resource] = inverse.resources;
+    const key = JSON.stringify([change.owner.publisher, change.owner.pack_slug, change.entity, change.id]);
+    if (!resource || resource.key !== key || resource.precondition.kind !== 'records_revision'
+      || resource.precondition.value !== change.revision || !resource.after) throw unavailable();
+
+    // The sealed inverse rehearsed the reverse in the original write's transaction.
+    // Its after-values were the originals and its before-values were the committed update.
+    const original = resource.after;
+    const fields = change.changed_fields.map(field => ({
+      field,
+      before: recordsPathValue(original, field).value ?? null,
+      after: recordsPathValue(resource.before, field).value ?? null,
+    }));
+    const undo = db.transaction((): RecordsChangeReview['undo'] => {
+      store.assertAvailable(receipt);
+      const prior = get(receiptId, owner);
+      if (prior?.status === 'completed') return { unavailable: 'This change was already undone.' };
+      if (prior?.status === 'unknown' || linked(receiptId)) return { receipt_id: receiptId, check_result: true };
+      try {
+        const call = callFor(inverse);
+        deps.validate(owner, call);
+        currentResourceReview(inverse, call);
+        return { receipt_id: receiptId };
+      } catch (error) {
+        if (error instanceof RpcError && error.code === 'resource_conflict') {
+          return { unavailable: 'The record changed or was replaced after this update.' };
+        }
+        if (error instanceof RecordsContractError && (error.code === 'records_not_ready' || error.code === 'records_stale_operation')) {
+          return { unavailable: 'The Records schema or write binding changed after this update.' };
+        }
+        if (error instanceof RpcError && ['local_undo_conflict', 'local_undo_unavailable', 'local_undo_authority_changed'].includes(error.code)) {
+          return { unavailable: error.message };
+        }
+        throw error;
+      }
+    }).immediate();
+    return { event_id: change.event_id, entity: change.entity, id: change.id, revision: change.revision, fields, undo };
+  };
   return {
+    undoFeedback,
     prune,
-    get(receiptId: string, origin: PreapprovalOrigin): LocalUpdateUndoResult | null {
-      const owner = requireOwner(origin);
-      // Prefer the committed link over a later decline of another old preview.
-      // This read grants no authority and needs no expired private values.
-      const row = db.prepare(`SELECT r.* FROM local_update_undo_reviews r
-        LEFT JOIN local_update_undo_links l ON l.undo_id=r.undo_id AND l.predecessor_receipt_id=r.predecessor_receipt_id
-        WHERE r.predecessor_receipt_id=? AND r.owner_id=? AND r.status<>'pending'
-        ORDER BY (l.undo_id IS NOT NULL) DESC,r.decided_at DESC,r.created_at DESC,r.undo_id DESC LIMIT 1`)
-        .get(receiptId, owner.owner_id) as UndoRow | undefined;
-      return row ? result(row) : null;
-    },
+    get,
+    readRecordChange,
+    reviewableRecordEvents: (eventIds: readonly string[]): ReadonlySet<string> => new Set(store.recordsReceipts(eventIds).keys()),
     async review(receiptId: string, origin: PreapprovalOrigin): Promise<LocalUpdateUndoReview> {
       const owner = requireOwner(origin);
       const material = await store.load(receiptId);
@@ -261,8 +321,7 @@ export const createLocalUpdateUndo = (deps: {
       if (!claim) return result(verifyClaim());
       const call = callFor(saved.inverse); // reconstruct Calendar undefined removals after decrypt
       // D-348 — a rule this undo ended, told only once the undo is kept.
-      let endedRule: ChainRuleEndedByUndo | undefined;
-      const tellEndedRule = (): void => { if (endedRule) tellChainRuleEndedByUndo(execution, endedRule); };
+      let notifyEndedRule: (() => void) | undefined;
       try {
         const review = saved.public.resource_review;
         await withLocalMutationScope({ record(connection, kind, actual) {
@@ -287,7 +346,7 @@ export const createLocalUpdateUndo = (deps: {
             review_hash: localMutationHash(review) });
           db.prepare('INSERT INTO local_update_undo_links VALUES(?,?,?)').run(saved.receipt.receipt_id, receipt.receipt_id, args.undo_id);
           db.prepare("UPDATE local_update_undo_reviews SET status='completed' WHERE undo_id=?").run(args.undo_id);
-          endedRule = noteChainUndo(saved.receipt);
+          notifyEndedRule = undoFeedback(saved.receipt);
         } }, () => withResourceReview(review, () => {
           if (saved.inverse.kind === 'records') {
             if (!execution.recordsStore) throw new RpcError('local_undo_unavailable', 'Records is unavailable.', 503);
@@ -302,11 +361,11 @@ export const createLocalUpdateUndo = (deps: {
         if (verifyClaim().status !== 'completed') throw new Error('The undo could not be confirmed. Check its result.');
       } catch (error) {
         const row = verifyClaim();
-        if (row.status === 'completed') { tellEndedRule(); return result(row); }
+        if (row.status === 'completed') { notifyEndedRule?.(); return result(row); }
         db.prepare("UPDATE local_update_undo_reviews SET status='failed' WHERE undo_id=? AND status='dispatching'").run(args.undo_id);
         throw error;
       }
-      tellEndedRule();
+      notifyEndedRule?.();
       return result(verifyClaim());
     },
   };

@@ -35,6 +35,10 @@ import {
   agentIdFromSource,
   sanitizeTimelineOriginFilter,
   timelineEntryKey,
+  CONTACT_INTERACTION_EVENT,
+  isContactInteractionKind,
+  type ContactInteraction,
+  type Episode,
   type Actor,
   type EnrichmentScope,
   type EnrichmentTopic,
@@ -49,6 +53,7 @@ import type { AuditEntry, AuditLogStore } from '@recued/storage';
 import { forgottenIds, openMemoryRedactionStore } from '../memory-revision.js';
 import type { AnnotationStore } from '../storage/annotation-store.js';
 import type { EnrichmentStore } from '../storage/enrichment-store.js';
+import type { ContactInteractionPage } from '../storage/proactive-history-store.js';
 import { contactAddressSet } from '../storage/contact-merge-graph.js';
 import {
   AUTHOR_DEFAULT_READ_GRANT_CHECKER,
@@ -123,6 +128,8 @@ export interface TimelineDeps {
    *  refused the feed itself: the aggregate is derived from the same records
    *  the entries come from, and must not become a side door around them. */
   rollupsForEntity?(collection: string, id: string): TimelineRollup[];
+  /** The paired webclient's private contact interactions. Undefined means unavailable. */
+  loadContactInteractions?(id: string, page: ContactInteractionPage): Episode[] | undefined;
 }
 
 /** Entry assembled internally during the merge — carries the stable
@@ -896,6 +903,23 @@ export const handleTimelineRequest = async (
     loadEnrichmentEntries(deps, collection, id, since, until, cursor, perSourceLimit, axis),
   ]);
 
+  const interactions = collection === 'contact' && !deps.gateMcpPrivate
+    ? deps.loadContactInteractions?.(id, { axis, since, until, cursor,
+      limit: originFilter === undefined || originActorPassesTimelineFilter('user_self', originFilter) ? perSourceLimit : 0 })
+    : undefined;
+  const interactionEntries: MergeEntry[] = (interactions ?? []).flatMap(episode => {
+    if (!isContactInteractionKind(episode.contact_interaction)) return [];
+    const payload: ContactInteraction = {
+      episode_id: episode.id, updated_at: episode.updated_at, kind: episode.contact_interaction,
+      occurred_at: episode.when.from, summary: episode.title,
+    };
+    return [{
+      rowId: episode.id,
+      entry: { ts: axis === 'event' ? episode.when.from : episode.created_at, source: 'episode',
+        kind: CONTACT_INTERACTION_EVENT, payload, origin_actor: 'user_self' },
+    }];
+  });
+
   // Cursor filter applies after fetch: the SQL paths apply
   // `ts <= cursor.last_ts`; the strict-less-than tiebreaker happens
   // here so we don't leak `(ts, key)` semantics into the SQL layer. The
@@ -908,6 +932,7 @@ export const handleTimelineRequest = async (
     ...typedLinks.entries,
     ...rawRecord.entries,
     ...enrichments.entries,
+    ...interactionEntries,
   ]
     .filter((m) => passesCursor(m, cursor))
     .sort(compareDesc);
@@ -934,7 +959,8 @@ export const handleTimelineRequest = async (
     || annotations.hadMore
     || typedLinks.hadMore
     || rawRecord.hadMore
-    || enrichments.hadMore;
+    || enrichments.hadMore
+    || interactionEntries.length === perSourceLimit;
   const page = laneMatched.slice(0, limit);
   const hasMore = sourcesHadMore || laneMatched.length > limit;
   // Cursor anchor. Normally the last RETURNED row, so the next page resumes
@@ -974,8 +1000,12 @@ export const handleTimelineRequest = async (
   // "what have I not billed Bob for" with "…in the last 30 days", which is a
   // different question wearing the same words.
   const rollups = deps.rollupsForEntity?.(collection, parsed.id);
-  const base = next_cursor !== undefined ? { entries, next_cursor } : { entries };
-  return rollups === undefined ? base : { ...base, rollups };
+  return {
+    entries,
+    ...(next_cursor !== undefined ? { next_cursor } : {}),
+    ...(interactions !== undefined ? { can_log_contact_interaction: true as const } : {}),
+    ...(rollups !== undefined ? { rollups } : {}),
+  };
 };
 
 /** Re-export so consumers (mcp-server.ts) can name the supplier

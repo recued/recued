@@ -1,6 +1,9 @@
 import { receptionInboxTargetAddress } from './navigation.js';
-import { QUOTE_COMPLETION_SCOPE_MAX, type QuoteCompletionPrepareResult, type QuoteCompletionSummary,
-  type QuoteSignoffSummary } from '@recued/contracts';
+import { QUOTE_COMPLETION_DELIVERABLE_LIMIT, QUOTE_COMPLETION_SCOPE_MAX, type QuoteCompletionDeliverable,
+  type QuoteCompletionPrepareResult, type QuoteCompletionSummary, type QuoteSignoffSummary,
+  type FileAttachmentSelection } from '@recued/contracts';
+import { openExistingFilePicker, type ChatFileListCaller } from '../chat/existing-file-picker.js';
+import type { FilePreviewCallers } from '../files/file-preview.js';
 import type { QuoteSignoffConn } from './quote-signoff-panel.js';
 import type { CustomerCompletionBoardState } from './customer-request-board-state.js';
 import { customerRequestExpiry, refreshCustomerRequestExpiries, customerPreviewExpired } from './customer-request-expiry.js';
@@ -11,6 +14,12 @@ import { guardCustomerHistoryInteraction } from './customer-history-interaction.
 import { keepCustomerReplySelection } from './customer-history-selection.js';
 import { customerRequestClock, type CustomerRequestClock } from './customer-request-clock.js';
 import { mountCustomerPreviewFreshness } from './customer-preview-freshness.js';
+import { formatReceptionInboxFileSize } from './inbox-model.js';
+
+export interface CompletionFileCallers {
+  list: ChatFileListCaller;
+  preview?: FilePreviewCallers;
+}
 
 const labels: Record<QuoteCompletionSummary['state'],string> = {
   draft: 'Draft', publishing: 'Publishing', waiting: 'Waiting for customer', accepted: 'Reply processed',
@@ -20,6 +29,7 @@ const labels: Record<QuoteCompletionSummary['state'],string> = {
 export const mountQuoteCompletionPanel = (opts: {
   document: Document; host: HTMLElement; conn: QuoteSignoffConn; onChanged: () => void;
   editorOnly?: boolean;reminders?: boolean;
+  fileCallers?: CompletionFileCallers;
   boardState?: CustomerCompletionBoardState; restoreFocus?: () => boolean;
   onBoardChange?: (interaction?: boolean) => void;
 }) => {
@@ -39,6 +49,10 @@ export const mountQuoteCompletionPanel = (opts: {
   const selectedLabel = add('p','',editor);
   const label = add('label','Delivered work shown to the customer',editor);
   const delivery = doc.createElement('textarea'); delivery.name = 'delivery_summary'; delivery.required = true; delivery.maxLength = QUOTE_COMPLETION_SCOPE_MAX; label.appendChild(delivery);
+  const fileGroup = add('fieldset','',editor); fileGroup.hidden = true;
+  add('legend','Deliverables (optional)',fileGroup);
+  const chosenFiles = add('ul','',fileGroup);
+  const chooseFiles = button('Attach saved files',fileGroup);
   const expiryLabel = add('label','Completion link life (days)',editor);
   const expiry = doc.createElement('input'); expiry.type = 'number'; expiry.min = '1'; expiry.max = '30'; expiry.step = '1'; expiry.value = '7'; expiry.required = true; expiryLabel.appendChild(expiry);
   add('p','Days are counted from preparation. Saved previews keep the deadline shown below.',editor);
@@ -62,8 +76,16 @@ export const mountQuoteCompletionPanel = (opts: {
   if (opts.editorOnly) [filterControls,loadMessage,history,pages].forEach(node => { node.hidden = true; });
   type Agreement = Pick<QuoteSignoffSummary,'signoff_id' | 'quote_label' | 'customer'>;
   let selected: Agreement | null = null; let prepared: QuoteCompletionPrepareResult | null = null;
+  type FileChoice = QuoteCompletionDeliverable | Pick<FileAttachmentSelection, 'file_id' | 'filename' | 'selection_revision'>;
+  let fileChoices: FileChoice[] = [];
+  let filesSupported: boolean | undefined;
+  let checkingFileSupport = false;
+  let picker: AbortController | undefined;
+  const fileSelections = () => fileChoices.map(file => 'selection_revision' in file
+    ? { file_id: file.file_id, selection_revision: file.selection_revision }
+    : { file_id: file.file_id, version_key: file.version_key, content_hash: file.content_hash });
   let savedDraft: { id: string; terms: string } | undefined;
-  const formSnapshot = () => JSON.stringify([selected?.signoff_id,delivery.value,expiry.value]);
+  const formSnapshot = () => JSON.stringify([selected?.signoff_id,delivery.value,expiry.value,fileSelections()]);
   let share: ReturnType<typeof mountCustomerLinkShare> | undefined; let returnFocus: (() => void) | undefined;
   let sharedRequestId: string | undefined;
   let sharedJobId: string | undefined;
@@ -87,10 +109,14 @@ export const mountQuoteCompletionPanel = (opts: {
   };
   history.addEventListener('click',saveReturn,true); history.addEventListener('focusin',saveReturn);
   history.addEventListener('toggle',() => opts.onBoardChange?.(),true);
-  const hasDraft = () => !!selected && (delivery.value.length > 0 || expiry.value !== '7' || prepared !== null);
+  const hasDraft = () => !!selected && (delivery.value.length > 0 || expiry.value !== '7' || fileChoices.length > 0 || prepared !== null);
   const canRecoverPublish = () => !!publishRecovery && publishRecovery.terms === formSnapshot()
     && (requestClocks.get(publishRecovery.id)?.() ?? Date.now()) < publishRecovery.expiresAt;
   const controls = () => {
+    fileGroup.hidden = !fileChoices.length && (!opts.fileCallers || filesSupported !== true);
+    chooseFiles.hidden = !opts.fileCallers || filesSupported !== true;
+    chooseFiles.disabled = busy || !!picker || fileChoices.length >= QUOTE_COMPLETION_DELIVERABLE_LIMIT;
+    chosenFiles.querySelectorAll('button').forEach(node => { node.disabled = busy || !!picker; });
     root.querySelectorAll<HTMLInputElement>('[data-completion-link-setting]').forEach(node => { node.disabled = busy; });
     [delivery,expiry,preview,close,discard,resumeLocal,recoverPublish,filter,refresh].forEach(node => { node.disabled = busy; });
     recoverPublish.hidden = prepared !== null || !canRecoverPublish();
@@ -101,12 +127,67 @@ export const mountQuoteCompletionPanel = (opts: {
   };
   const errorText = (error: unknown) => error instanceof Error ? error.message : 'The completion request could not be loaded. Try again.';
   const invalidate = () => { reviewFreshness?.dispose(); reviewFreshness = undefined; prepared = null; previewHost.replaceChildren(); };
+  const fileDescription = (file: FileChoice) => 'version_saved_at' in file
+    ? `${file.filename} · Version saved ${new Date(file.version_saved_at).toLocaleString()} · ${formatReceptionInboxFileSize(file.size_bytes)}`
+    : file.filename;
+  const renderDeliveredFiles = (host: HTMLElement, files?: QuoteCompletionDeliverable[]) => {
+    if (!files?.length) return;
+    const list = add('ul','',host);
+    list.setAttribute('aria-label','Deliverables shown to the customer');
+    for (const file of files) add('li',fileDescription(file),list);
+  };
+  const renderChoices = () => {
+    chosenFiles.replaceChildren();
+    chosenFiles.hidden = !fileChoices.length;
+    for (const file of fileChoices) {
+      const row = add('li',fileDescription(file) + ' ',chosenFiles);
+      const remove = button('Remove',row);
+      remove.setAttribute('aria-label',`Remove ${file.filename}`);
+      remove.addEventListener('click',() => {
+        fileChoices = fileChoices.filter(choice => choice.file_id !== file.file_id);
+        invalidate(); renderChoices(); controls();
+        (chooseFiles.hidden ? delivery : chooseFiles).focus();
+      });
+    }
+  };
+  chooseFiles.addEventListener('click', async () => {
+    if (disposed || busy || picker || !opts.fileCallers || filesSupported !== true) return;
+    const maxCount = QUOTE_COMPLETION_DELIVERABLE_LIMIT - fileChoices.length;
+    if (maxCount <= 0) return;
+    picker = new AbortController(); controls();
+    try {
+      const files = await openExistingFilePicker(doc,opts.fileCallers.list,fileChoices.map(file => file.file_id),
+        picker.signal,undefined,opts.fileCallers.preview,{ title: 'Choose deliverables',activeOnly: true,maxCount });
+      if (!disposed && files?.length) {
+        fileChoices = [...fileChoices, ...files];
+        invalidate(); renderChoices();
+      }
+    } catch (error) {
+      if (!disposed) message.textContent = errorText(error);
+    } finally {
+      picker = undefined;
+      if (!disposed) {
+        controls();
+        (chooseFiles.disabled ? preview : chooseFiles).focus();
+      }
+    }
+  });
   const invalidateTerms = (event: Event) => { if (event.target === delivery || event.target === expiry) { invalidate(); controls(); } };
   editor.addEventListener('input',invalidateTerms); editor.addEventListener('change',invalidateTerms);
   type Page = { cursor?: string; previous: Array<string | undefined> };
   let pendingPage: Page | undefined;
   const load = async (page: Page = pendingPage ?? { cursor,previous: [...previous] }, sourceControl?: HTMLButtonElement) => {
-    if (opts.editorOnly || disposed || !started) return;
+    if (disposed || !started) return;
+    if (opts.editorOnly) {
+      if (!opts.fileCallers || !selected || filesSupported !== undefined || checkingFileSupport) return;
+      checkingFileSupport = true;
+      try {
+        const result = await conn('reception.signoff.completion.list',{ signoff_id: selected.signoff_id,limit: 1 });
+        if (!disposed) { filesSupported = result.deliverables_supported === true; controls(); }
+      } catch { /* Selecting a file is optional; leaving the editor open preserves the draft. */ }
+      finally { checkingFileSupport = false; }
+      return;
+    }
     const previousActive = doc.activeElement;
     const source = sourceControl ?? [refresh,newer,older].find(node => node === previousActive);
     const current = ++generation; const queryFilter = filter.value as 'all' | 'review'; pendingPage = page; loading = true; controls();
@@ -120,6 +201,7 @@ export const mountQuoteCompletionPanel = (opts: {
     try {
       const result = await conn('reception.signoff.completion.list',{ limit: 50, ...(page.cursor ? { cursor: page.cursor } : {}), ...(queryFilter === 'review' ? { review_only: true } : {}) });
       if (disposed || current !== generation) return;
+      filesSupported = result.deliverables_supported === true;
       const readClock = Number.isSafeInteger(result.server_now) ? customerRequestClock(doc,result.server_now) : undefined;
       result.completions.forEach(reconcile);
       if (!await historyInteraction.ready() || disposed || current !== generation) return;
@@ -148,6 +230,7 @@ export const mountQuoteCompletionPanel = (opts: {
         }
         const details = doc.createElement('details'); details.setAttribute('data-completion-disclosure','terms'); card.appendChild(details); details.open = expanded.has(disclosureKey(details));
         add('summary','Completion offered to the customer',details); add('pre',entry.customer_preview,details);
+        renderDeliveredFiles(details,entry.deliverables);
         if (entry.availability !== 'current') add('p',`This request is ${entry.availability}. Prepare a new request before applying work changes.`,card);
         if (entry.owner_action) add('p',`Owner ${entry.owner_action.action === 'close' ? 'closed' : 'reopened'} the work on ${new Date(entry.owner_action.recorded_at).toISOString()}.`,card);
         if (entry.review === 'closed') add('p','Owner review ended without applying this completion. Review the run, or prepare a new request.',card);
@@ -217,6 +300,7 @@ export const mountQuoteCompletionPanel = (opts: {
       if (saved.completion.completion_id !== completionId || agreementId && saved.completion.signoff_id !== agreementId) throw new Error('This completion no longer matches the selected agreement. Refresh the job before continuing.');
       selected = saved.completion; delivery.value = saved.completion.delivery_summary; expiry.value = String(saved.expiry_days);
       returnFocus = onReturn; editor.hidden = false; describeSelection(); showPrepared(saved,rememberLink);
+      if (opts.editorOnly) void load();
     } catch (error) { if (!disposed) { message.textContent = errorText(error); if (keepPreview) { refreshFailed = true; reviewFreshness?.failed(); } } }
     finally { if (!disposed) { busy = false; controls(); if (ownsFocus()) focusCustomerWorkspace(refreshFailed && reviewFreshness ? reviewFreshness.element : prepared ? previewHost : message); } }
   };
@@ -228,7 +312,7 @@ export const mountQuoteCompletionPanel = (opts: {
       delivery.focus(); controls(); return;
     }
     started = true; root.hidden = false; selected = offer; returnFocus = onReturn; editor.hidden = false;
-    delivery.value = ''; expiry.value = '7'; invalidate(); savedDraft = undefined; describeSelection();
+    delivery.value = ''; expiry.value = '7'; fileChoices = []; renderChoices(); invalidate(); savedDraft = undefined; describeSelection();
     message.textContent = ''; delivery.focus(); controls(); void load();
   };
   close.addEventListener('click',() => { editor.hidden = true; message.textContent = hasDraft() ? 'Completion draft kept in this view. Resume it or discard it explicitly.' : ''; controls(); returnFocus?.(); });
@@ -240,15 +324,17 @@ export const mountQuoteCompletionPanel = (opts: {
   resumeLocal.addEventListener('click',() => { if (!busy && !disposed) { editor.hidden = false; controls(); delivery.focus(); } });
   discard.addEventListener('click',() => {
     if (busy || disposed) return;
-    selected = null; delivery.value = ''; expiry.value = '7'; invalidate(); savedDraft = undefined; publishRecovery = undefined; editor.hidden = true; controls();
+    selected = null; delivery.value = ''; expiry.value = '7'; fileChoices = []; renderChoices(); invalidate(); savedDraft = undefined; publishRecovery = undefined; editor.hidden = true; controls();
     message.textContent = 'Completion draft fields discarded. Prepared requests remain in completion history.'; returnFocus?.();
   });
   const showPrepared = (result: QuoteCompletionPrepareResult,rememberLink = false) => {
     publishRecovery = undefined;
     reviewFreshness?.dispose(); reviewFreshness = undefined;
+    fileChoices = result.completion.deliverables ?? []; renderChoices();
     prepared = result; savedDraft = { id: result.completion.completion_id, terms: formSnapshot() }; previewHost.replaceChildren(); add('h3','What the customer will see',previewHost);
     const clock = customerRequestClock(doc,result.preview_server_now); requestClocks.set(result.completion.completion_id,clock);
     previewHost.appendChild(customerRequestExpiry(doc,result.completion.expires_at,clock)); add('pre',result.customer_preview,previewHost);
+    renderDeliveredFiles(previewHost,result.completion.deliverables);
     add('p','Customer acceptance will queue closing the task for your review. A corrections request will queue reopening it.',previewHost);
     const keepLink = doc.createElement('input'); keepLink.type = 'checkbox'; keepLink.setAttribute('data-completion-link-setting','');
     keepLink.checked = rememberLink;
@@ -262,7 +348,7 @@ export const mountQuoteCompletionPanel = (opts: {
       try {
         const result = await conn('reception.signoff.completion.publish',{ completion_id: snapshot.completion.completion_id,preview_hash: snapshot.preview_hash,
           ...(opts.reminders && keepLink.checked ? { remember_link_for_reminders: true } : {}) });
-        if (disposed) return; invalidate(); delivery.value = ''; expiry.value = '7'; editor.hidden = true; selected = null; savedDraft = undefined;
+        if (disposed) return; invalidate(); delivery.value = ''; expiry.value = '7'; fileChoices = []; renderChoices(); editor.hidden = true; selected = null; savedDraft = undefined;
         share?.dispose(); sharedRequestId = result.completion.completion_id; sharedJobId = result.completion.root_signoff_id; share = mountCustomerLinkShare({ document: doc,host: shareHost,label: 'Customer completion link',heading: 'Completion link ready',
           url: result.share_url,expiresAt: result.completion.expires_at,now: requestClocks.get(result.completion.completion_id),
           customer: result.completion.customer,quoteLabel: result.completion.quote_label,
@@ -284,7 +370,9 @@ export const mountQuoteCompletionPanel = (opts: {
     const ownsFocus = focusOwner.capture();
     busy = true; publishRecovery = undefined; controls(); invalidate(); share?.checking(); let saved = false;
     try {
-      const result = await conn('reception.signoff.completion.prepare',{ signoff_id: selected.signoff_id,delivery_summary: delivery.value,expiry_days: Number(expiry.value) });
+      const result = await conn('reception.signoff.completion.prepare',{ signoff_id: selected.signoff_id,
+        delivery_summary: delivery.value,expiry_days: Number(expiry.value),
+        ...(fileChoices.length ? { deliverables: fileSelections() } : {}) });
       if (disposed) return; saved = true; showPrepared(result);
       message.textContent = 'Completion preview prepared. Earlier pending completion requests have been replaced. Review the saved delivery, then publish its link.'; await load();
     } catch (error) { if (!disposed) { message.textContent = errorText(error); await load(); } }
@@ -302,6 +390,6 @@ export const mountQuoteCompletionPanel = (opts: {
     },
     getBoardState: (): CustomerCompletionBoardState => ({ filter: displayedFilter,cursor,previous: [...previous],returnId,returnAction,
       expanded: restoring ? [...opts.boardState!.expanded] : [...history.querySelectorAll<HTMLDetailsElement>('details[open]')].map(disclosureKey) }),
-    hasUnsavedChanges: hasDraft, hasInFlightWork: () => busy,
-    dispose: () => { focusOwner.dispose(); disposed = true; generation++; historyInteraction.dispose(); reviewFreshness?.dispose(); share?.dispose(); root.remove(); } };
+    hasUnsavedChanges: hasDraft, hasInFlightWork: () => busy || !!picker,
+    dispose: () => { focusOwner.dispose(); disposed = true; picker?.abort(); generation++; historyInteraction.dispose(); reviewFreshness?.dispose(); share?.dispose(); root.remove(); } };
 };

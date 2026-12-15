@@ -62,6 +62,7 @@ import {
   type WebhookProfileRuntimeCapabilityView,
   type WebhookOwnerProfileSettings,
   type WebhookProfileDescriptor,
+  type WebhookDeliveryExpectationSetRequest,
 } from '@recued/contracts';
 
 import {
@@ -75,6 +76,7 @@ import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { focusListTarget, readListScroll, restoreListScroll, type ListScrollPosition } from '../shell/list-preview-continuity.js';
 // D-201 Slice 10AX — the owner's closing in the words Kitchen uses too.
 import { ownerClosedDoorClause } from './webhook-door-words.js';
+import { deliveryExpectationSummary, openWebhookDeliveryExpectation } from './webhook-delivery-expectation.js';
 
 export const WEBHOOKS_PANEL_ATTR = 'data-recued-webhooks-panel';
 export const WEBHOOKS_PANEL_NEW_ATTR = 'data-recued-webhooks-new';
@@ -276,6 +278,9 @@ export type WebhooksRetentionPruneCaller = (
 export type WebhooksDeliveryKeepCaller = (
   args: WebhookDeliveryKeepRequest,
 ) => Promise<WebhookDeliveryKeepResponse>;
+export type WebhooksDeliveryExpectationSetCaller = (
+  args: WebhookDeliveryExpectationSetRequest,
+) => Promise<{ ingress: WebhookIngressView }>;
 export type WebhooksDeliveryListCaller = (
   args: WebhookDeliveryListRequest,
 ) => Promise<WebhookDeliveryListResponse>;
@@ -322,6 +327,9 @@ export interface WebhooksPanelOptions {
   runRetentionPrune?: WebhooksRetentionPruneCaller;
   /** D-201 (2026-11-28) — "Keep this message" on a message's own view. Absent: not offered. */
   runDeliveryKeep?: WebhooksDeliveryKeepCaller;
+  runDeliveryExpectationSet?: WebhooksDeliveryExpectationSetCaller;
+  /** D-269 — the owner's zone, which a new delivery expectation starts in. */
+  serverTimeZone?: () => string | undefined;
   runDeliveryList?: WebhooksDeliveryListCaller;
   runDeliveryGet?: WebhooksDeliveryGetCaller;
   runDeliveryEventGet?: WebhooksDeliveryEventGetCaller;
@@ -359,6 +367,7 @@ interface DeliveryInspectorState {
   deliveries: Array<WebhookDeliveryListResponse['deliveries'][number]>;
   next_cursor: WebhookDeliveryListCursor | null;
   detail: WebhookDeliveryDetailView | null;
+  fromExpectation?: boolean;
   payloads: Map<string, WebhookDeliveryEventPayloadView>;
 }
 
@@ -1225,6 +1234,7 @@ export const mountWebhooksPanel = (
   let showCreate = false;
   let credentialIngressId: string | null = null;
   let ingresses: WebhookIngressView[] = [];
+  let expectationEditor: ReturnType<typeof openWebhookDeliveryExpectation> | null = null;
   const expandedConfigurations = new Set<string>();
   /** D-341 slice B2b — each card's "What it may do without asking", by ingress: kept across the
    *  repaints that rebuild every card (moved into the new one, open or not, mid-grant or not). */
@@ -1883,7 +1893,7 @@ export const mountWebhooksPanel = (
     });
   };
 
-  const loadDeliveryDetail = (ingressId: string, deliveryId: string): void => {
+  const loadDeliveryDetail = (ingressId: string, deliveryId: string, fromExpectation = false): void => {
     if (!canInspectDeliveries) return;
     void inspect(ingressId, async () => {
       const response = await options.runDeliveryGet!({
@@ -1898,9 +1908,90 @@ export const mountWebhooksPanel = (
       deliveryInspectors.set(ingressId, {
         ...state,
         detail: response.detail,
+        fromExpectation,
         payloads: new Map(),
       });
+    }).then(() => {
+      if (!fromExpectation || deliveryInspectors.get(ingressId)?.detail?.delivery.delivery_id !== deliveryId) return;
+      const card = renderedCard(ingressId);
+      const focused = doc.activeElement;
+      if (!card || !focused || !card.contains(focused)
+        || focused.getAttribute(WEBHOOKS_PANEL_ACTION_ATTR) !== 'expectation-receipt') return;
+      card.querySelector<HTMLElement>(`[${WEBHOOKS_PANEL_DELIVERIES_ATTR}] h4`)?.focus();
     });
+  };
+
+  const expectationSection = (ingress: WebhookIngressView): HTMLElement | null => {
+    const expectation = ingress.delivery_expectation;
+    const run = options.runDeliveryExpectationSet;
+    if (expectation === undefined || !run || (!expectation && !ingress.selected_event_types.length)) return null;
+    const section = doc.createElement('section');
+    section.setAttribute('aria-label', 'Expected delivery');
+    const actions = doc.createElement('div');
+    actions.className = 'wh-actions';
+    if (expectation) {
+      const [status, ...lines] = deliveryExpectationSummary(expectation);
+      const heading = doc.createElement('h4');
+      heading.textContent = status ?? '';
+      section.appendChild(heading);
+      for (const line of lines) {
+        const copy = doc.createElement('p');
+        copy.className = 'wh-copy';
+        copy.textContent = line;
+        section.appendChild(copy);
+      }
+      const delivery = expectation.receipt?.delivery_id;
+      if (delivery && canInspectDeliveries) {
+        const receipt = button(doc, 'Open delivery receipt', 'expectation-receipt');
+        receipt.disabled = busy;
+        receipt.addEventListener('click', () => {
+          if (busy || disposed || !root.contains(receipt)) return;
+          if (!deliveryInspectors.has(ingress.ingress_id)) {
+            deliveryInspectors.set(ingress.ingress_id, { deliveries: [], next_cursor: null, detail: null, payloads: new Map() });
+          }
+          rejectionInspector = null;
+          deadLetterInspector = null;
+          receipt.focus({ preventScroll: true });
+          loadDeliveryDetail(ingress.ingress_id, delivery, true);
+        });
+        actions.appendChild(receipt);
+      }
+      const refreshStatus = button(doc, 'Refresh expectation', 'expectation-refresh');
+      refreshStatus.disabled = busy;
+      refreshStatus.addEventListener('click', () => { void refresh(); });
+      actions.appendChild(refreshStatus);
+    }
+    const edit = button(doc, expectation ? 'Edit expectation' : 'Expect a delivery', 'expectation-edit');
+    edit.disabled = busy || !capabilityFor(ingress.profile_id);
+    edit.addEventListener('click', () => {
+      if (busy || disposed || expectationEditor || !root.contains(edit)) return;
+      const editor = openWebhookDeliveryExpectation({ document: doc, ingress, ...(options.serverTimeZone ? { serverTimeZone: options.serverTimeZone } : {}), save: async settings => {
+        if (busy || disposed) throw new Error('Wait for the current webhook operation to finish, then try again.');
+        busy = true;
+        mutationInFlight = true;
+        try {
+          const { ingress: updated } = await run({ ingress_id: ingress.ingress_id, expected_revision: expectation?.revision ?? null, settings });
+          if (disposed) return;
+          if (updated.ingress_id !== ingress.ingress_id || updated.delivery_expectation === undefined)
+            throw new Error('Recued could not confirm this webhook expectation. Refresh and check its status.');
+          ingresses = ingresses.map(row => row.ingress_id === ingress.ingress_id ? updated : row);
+        } finally {
+          busy = false;
+          mutationInFlight = false;
+        }
+      } });
+      expectationEditor = editor;
+      void editor.result.then(() => {
+        if (expectationEditor !== editor) return;
+        expectationEditor = null;
+        if (disposed) return;
+        render();
+        focusCardAction(ingress.ingress_id, 'expectation-edit');
+      });
+    });
+    actions.appendChild(edit);
+    section.appendChild(actions);
+    return section;
   };
 
   const loadDeliveryEvent = (
@@ -2160,18 +2251,24 @@ export const mountWebhooksPanel = (
 
     const head = doc.createElement('div');
     head.className = 'wh-card-head';
-    const title = doc.createElement('strong');
+    const title = doc.createElement('h4');
+    title.tabIndex = -1;
     title.textContent = state?.detail === null
       ? 'Messages that got through'
       : 'About this message';
     head.appendChild(title);
     const close = button(doc, 'Close', 'deliveries-close');
     close.disabled = busy;
-    close.addEventListener('click', () => {
+    const closeInspector = () => {
       deliveryInspectors.delete(ingress.ingress_id);
       render();
-      focusCardAction(ingress.ingress_id, 'deliveries');
-    });
+      if (state?.fromExpectation) {
+        renderedCard(ingress.ingress_id)?.querySelector<HTMLElement>(`[${WEBHOOKS_PANEL_ACTION_ATTR}="expectation-receipt"]`)?.focus();
+      } else {
+        focusCardAction(ingress.ingress_id, 'deliveries');
+      }
+    };
+    close.addEventListener('click', closeInspector);
     head.appendChild(close);
     inspector.appendChild(head);
 
@@ -2202,9 +2299,10 @@ export const mountWebhooksPanel = (
 
     if (state.detail !== null) {
       const inspectedDeliveryId = state.detail.delivery.delivery_id;
-      const back = button(doc, 'Back to the messages', 'deliveries-back');
+      const back = button(doc, state.fromExpectation ? 'Back to delivery expectation' : 'Back to the messages', 'deliveries-back');
       back.disabled = busy;
       back.addEventListener('click', () => {
+        if (state.fromExpectation) { closeInspector(); return; }
         const current = deliveryInspectors.get(ingress.ingress_id);
         if (current === undefined) return;
         deliveryInspectors.set(ingress.ingress_id, {
@@ -3292,6 +3390,8 @@ export const mountWebhooksPanel = (
     const status = doc.createElement('p'); status.className = 'wh-copy';
     status.textContent = `${ingress.environment} · ${ingress.health.status.replaceAll('_', ' ')} · Last delivery: ${ingress.health.last_delivery_at === null ? 'none' : new Date(ingress.health.last_delivery_at).toLocaleString()}`;
     card.appendChild(status);
+    const expectation = expectationSection(ingress);
+    if (expectation) card.appendChild(expectation);
     // D-201 Slice 10AQ (10AM findings 7 and 23) — setups left at the other
     // service, each named, where the webhook's state is read: they sat inside
     // the collapsed configuration, and a given-up one was easy to miss.
@@ -4092,6 +4192,7 @@ export const mountWebhooksPanel = (
 
   const needsAttention = (ingress: WebhookIngressView): boolean =>
     ingress.health.status !== 'healthy' || ingress.readiness.blockers.length > 0
+    || ingress.delivery_expectation?.status === 'missing'
     || (ingress.stray_endpoints_given_up ?? 0) > 0;
 
   const typingEditor = (scope: HTMLElement) => scope.querySelector?.<HTMLElement>(
@@ -4106,9 +4207,10 @@ export const mountWebhooksPanel = (
     node.getAttribute?.(WEBHOOK_ROSTER_ROW_ATTR) === ingressId);
 
   const selectWebhook = (ingressId: string | null): boolean => {
-    if (!workspace || disposed || showCreate || typingEditor(root)) return false;
+    if (!workspace || disposed || showCreate || typingEditor(root) || expectationEditor?.pending()) return false;
     const previous = selectedWebhook;
     if (previous === ingressId) return true;
+    expectationEditor?.close();
     selectedWebhook = ingressId;
     clearActionFocus();
     render();
@@ -4456,6 +4558,7 @@ export const mountWebhooksPanel = (
     dispose() {
       if (disposed) return;
       disposed = true;
+      expectationEditor?.close();
       oneTime = null;
       desktopWorkspace?.removeEventListener?.('change', onWorkspaceMediaChange);
       for (const item of preapprovalPanels.values()) item.panel?.dispose();

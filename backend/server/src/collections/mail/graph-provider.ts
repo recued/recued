@@ -65,6 +65,7 @@ import {
   type MailSentRepliesQuery,
   type MailSentRepliesResult,
   type MailSentReplyMatch,
+  type MailMoveFolder,
 } from '@recued/contracts';
 import { discardResponseBody, IngredientError, readBoundedResponseText, ResponseBodyTooLargeError } from '@recued/ingredients';
 import { looksLikeIcs } from '@recued/transforms';
@@ -95,6 +96,9 @@ import {
   type MailMoveDestination,
   type MailMutationResult,
   type MailProvider,
+  type MailDispatchBoundary,
+  type MailStoredMessage,
+  type MailStoredMessages,
   type MailSyncFailureKind,
   type MailSyncOutcomeListener,
   type MailSentAttachmentReconciliationQuery,
@@ -104,9 +108,11 @@ import {
   type OutgoingMessage,
   type ProviderHealth,
   type ProviderSyncCallback,
+  type ProviderSyncOptions,
   type SavedDraftMeta,
   type SentMessageMeta,
   normalizeRfcMessageId,
+  isOutlookMoveFolderId,
   mailContentId,
   mailUploadDeadlineMs,
   type OutgoingAttachment,
@@ -278,7 +284,53 @@ export const GRAPH_MESSAGE_SELECT = [
   'hasAttachments',
   'receivedDateTime',
   'body',
+  // D-413 slice 1 — a draft can change without its read or flag state: a recovery reads every draft again.
+  'isDraft',
 ].join(',');
+
+/** D-413 — what a delta walk asks for, and so what its link's later polls carry: a message's state, its date and whether
+ *  it is a draft, never its content. A delta link keeps the `$select` it was made with, so a link seeded with this hands
+ *  its polls only states: a message the mailbox holds whole takes its state from one, and any other is read whole by id
+ *  (`GRAPH_MESSAGE_SELECT`). Before, the seed walked every message whole, so a mailbox's first read downloaded all of it
+ *  twice. A link seeded before carries whole messages, which are taken as before (`carriesWhole`). */
+export const GRAPH_STATE_SELECT = ['id', 'isRead', 'flag', 'parentFolderId', 'isDraft', 'receivedDateTime'].join(',');
+
+/** Whether a delta change carries the message whole (a link seeded with `GRAPH_MESSAGE_SELECT`), or only its state. */
+const carriesWhole = (msg: GraphMessagePayload): boolean => 'subject' in msg || 'body' in msg || 'internetMessageId' in msg;
+
+/** D-413 slice 1 — a recovery compares its walk with what the mailbox holds. */
+const DAY_MS = 86_400_000;
+/** D-413 slice 2 — a first read lists a month at a time, 500 ids a page. */
+const GRAPH_FIRST_READ_SPAN_DAYS = 30;
+/** D-413 slice 3 — all mail is listed a month at a time back this far, then in one listing of everything older. */
+const GRAPH_ALL_MAIL_DATED_DAYS = 730;
+const GRAPH_ID_PAGE_SIZE = 500;
+/** D-413 — a listing's window by when Graph received the mail: from `from` (`null`: no lower date) to before `to`. Graph's
+ *  bounds are exact (ge, lt), so two windows that meet do not overlap. */
+const graphWindowFilter = (from: number | null, to: number): string => (from === null ? '' : `receivedDateTime ge ${new Date(from).toISOString()} and `)
+  + `receivedDateTime lt ${new Date(to).toISOString()}`;
+/** A Graph message id, as only Graph's own rows carry: one that is not (a Message-ID, say) is never asked about. */
+const GRAPH_MESSAGE_ID = /^[A-Za-z0-9+/=_-]{1,512}$/u;
+/** What one recovery's walk compares with, and what it saw and did. */
+interface GraphRecoveryCompare {
+  readonly storedMessages: MailStoredMessages;
+  /** Every id the walk named. */
+  readonly seen: Set<string>;
+  /** D-413 — where the mailbox's mail starts (`listingStart`): a message it does not hold from before it is passed over,
+   *  never read, as Gmail's recovery passes it over (§3.4). `null` for all mail; absent when the mailbox names none. */
+  readonly start?: number | null;
+  readonly tally: {
+    walked: number; unchanged: number; restated: number; read: number; checked: number; deleted: number; outside: number;
+  };
+}
+
+/** D-413 — whether Graph received a message before `start` (`null` or absent: all mail, nothing is before it). A message
+ *  with no date is kept: nothing says it is older. */
+const receivedBefore = (msg: GraphMessagePayload, start: number | null | undefined): boolean => {
+  if (start === null || start === undefined) return false;
+  const at = Date.parse(msg.receivedDateTime ?? '');
+  return Number.isFinite(at) && at < start;
+};
 
 /** D-127 P1.4 — Graph permission string that toggles outbound send.
  *  `sendCapable` flips true iff the user's granted-scope list contains
@@ -324,6 +376,8 @@ export interface GraphMessagePayload {
    *  `flagged` is "flagged" for our purposes: `complete` is a follow-up the
    *  user has already finished, which reads as done, not as pending. */
   flag?: { flagStatus?: 'notFlagged' | 'flagged' | 'complete' };
+  /** D-413 slice 1 — selected so a recovery reads a draft again rather than comparing its state alone. */
+  isDraft?: boolean;
   hasAttachments?: boolean;
   receivedDateTime?: string;
   sentDateTime?: string;
@@ -853,6 +907,22 @@ export const createGraphProvider = (
     };
   };
 
+  let verifiedInboxId: string | undefined;
+  let inboxLookup: Promise<string | undefined> | undefined;
+  const inboxFolderId = async (allowLookup: boolean): Promise<string | undefined> => {
+    if (verifiedInboxId !== undefined || !allowLookup) return verifiedInboxId;
+    if (inboxLookup === undefined) {
+      const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(8_000)]);
+      inboxLookup = getWithRetry<{ id?: unknown }>(`${GRAPH_API_BASE}/me/mailFolders/inbox?$select=id`, { signal })
+        .then(folder => {
+          if (!signal.aborted && typeof folder?.id === 'string' && folder.id.length > 0) verifiedInboxId = folder.id;
+          return verifiedInboxId;
+        })
+        .finally(() => { inboxLookup = undefined; });
+    }
+    return inboxLookup;
+  };
+
   /** D-315 §4.4, §7.4 — the direction of a message read again on its own.
    *  Graph names a message's folder by an opaque id; live sync knows the
    *  folder it reads, and a message read alone says nothing else. So the
@@ -867,8 +937,9 @@ export const createGraphProvider = (
       const found = new Map<string, MailMessageDirection>();
       let complete = true;
       for (const name of ['inbox', 'sentitems', 'outbox', 'drafts'] as const) {
-        const folder = await getWithRetry<{ id?: string }>(`${GRAPH_API_BASE}/me/mailFolders/${name}?$select=id`);
-        if (folder !== null && typeof folder.id === 'string') found.set(folder.id, graphMessageDirectionForFolder(name));
+        const id = name === 'inbox' ? await inboxFolderId(true)
+          : (await getWithRetry<{ id?: string }>(`${GRAPH_API_BASE}/me/mailFolders/${name}?$select=id`))?.id;
+        if (typeof id === 'string') found.set(id, graphMessageDirectionForFolder(name));
         else complete = false;
       }
       if (!complete) return found.get(folderId) ?? 'unknown';
@@ -942,54 +1013,149 @@ export const createGraphProvider = (
   // ── initial scan ────────────────────────────────────────────
   /** `signal` stops the scan between pages and messages by THROWING: a
    *  normal return tells the collection the backfill is complete. */
+  /** D-413 slice 2 — the ids a folder holds in a window, 500 a page: the listing a first read compares with what the
+   *  mailbox holds before it reads anything. Each page answered shows the mailbox is readable. */
+  const listGraphIds = async (
+    folder: string,
+    filter: string,
+    signal: AbortSignal,
+    onAccessVerified?: () => void,
+  ): Promise<string[]> => {
+    const ids: string[] = [];
+    let url: string | undefined = `${GRAPH_API_BASE}/me/mailFolders/${folder}/messages`
+      + `?$filter=${encodeURIComponent(filter)}&$top=${String(GRAPH_ID_PAGE_SIZE)}&$select=id`;
+    const pagination = new ProviderPaginationGuard('graph mail first read listing', { trustedBaseUrl: GRAPH_API_BASE });
+    while (url) {
+      throwIfStopped(signal);
+      const page: GraphListResponse<{ id?: unknown }> | null = await getWithRetry(pagination.claim(url), { signal });
+      if (!page) throw new Error(`graph initial scan could not fetch folder '${folder}'`);
+      const messages: unknown = page.value ?? [];
+      if (!Array.isArray(messages) || messages.some((m) => typeof (m as { id?: unknown } | null)?.id !== 'string')) {
+        throw new Error('graph initial scan returned an invalid message list');
+      }
+      for (const m of messages as Array<{ id: string }>) ids.push(m.id);
+      onAccessVerified?.();
+      url = readProviderStringContinuation(page['@odata.nextLink'], 'graph mail first read listing');
+    }
+    return ids;
+  };
+
   const runInitialScan = async (scanOpts: InitialScanOptions, signal: AbortSignal): Promise<void> => {
-    const since = new Date(nowOf() - scanOpts.backfill_days * 86400_000).toISOString();
+    const now = nowOf();
+    // D-413 slice 3 — from the mailbox's start (all mail: no lower date); a start's short scan, its days back.
+    const start = scanOpts.since !== undefined ? scanOpts.since : now - Math.max(1, scanOpts.backfill_days) * DAY_MS;
     const failures: unknown[] = [];
     let aborted = false;
-    for (const folder of folders()) {
-      if (aborted) break;
-      let url: string | undefined =
-        `${GRAPH_API_BASE}/me/mailFolders/${folder}/messages`
-        + `?$filter=${encodeURIComponent(`receivedDateTime ge ${since}`)}`
-        + '&$top=50'
-        + `&$select=${encodeURIComponent(GRAPH_MESSAGE_SELECT)}`;
-      const pagination = new ProviderPaginationGuard('graph mail initial scan', {
-        trustedBaseUrl: GRAPH_API_BASE,
-      });
-      while (url && !aborted) {
-        const page: GraphListResponse<GraphMessagePayload> | null =
-          await getWithRetry(pagination.claim(url), { signal });
-        if (!page) {
-          throw new Error(`graph initial scan could not fetch folder '${folder}'`);
+    const windowOf = graphWindowFilter;
+    // The month windows, newest first; all mail is listed so back `GRAPH_ALL_MAIL_DATED_DAYS`, then once with no lower
+    // date: everything older. Graph's bounds are exact (ge, lt), so the windows meet without overlapping.
+    const floor = start ?? now - GRAPH_ALL_MAIL_DATED_DAYS * DAY_MS;
+    const windows: string[] = [];
+    let edge = now + DAY_MS;
+    for (; edge > floor;) {
+      const from = Math.max(floor, edge - GRAPH_FIRST_READ_SPAN_DAYS * DAY_MS);
+      windows.push(windowOf(from, edge));
+      edge = from;
+    }
+    if (start === null) windows.push(windowOf(null, edge));
+    // D-413 slice 2 — list first: each folder's ids a month at a time, newest month first across the folders, and
+    // compare them with what the mailbox holds; then read only what it does not hold whole. Graph's listing carries
+    // whole messages, so a month mostly missing (a first read) is read by its pages of whole messages, passing over
+    // what is held, and a month with a few gaps (a restart) one message at a time: a resume lists ids again and goes
+    // straight to what is still missing.
+    let listed = 0;
+    let missingTotal = 0;
+    let read = 0;
+    let through: number | null = null;
+    const progress = (): void => {
+      try { scanOpts.onProgress?.({ listed, missing: missingTotal, read, through }); }
+      catch { /* progress is for showing, never a reason to stop */ }
+    };
+    const plan: Array<{ folder: string; filter: string; listed: number; missing: Set<string> }> = [];
+    // An id two listings both name is read once.
+    const seen = new Set<string>();
+    for (const filter of windows) {
+      for (const folder of folders()) {
+        const ids = (await listGraphIds(folder, filter, signal, scanOpts.onAccessVerified)).filter((id) => {
+          if (seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
+        const missing = new Set<string>();
+        for (let at = 0; at < ids.length; at += GRAPH_ID_PAGE_SIZE) {
+          const chunk = ids.slice(at, at + GRAPH_ID_PAGE_SIZE);
+          const held = scanOpts.storedMessages ? await storedOf(scanOpts.storedMessages, chunk) : new Map<string, MailStoredMessage>();
+          for (const id of chunk) if (held.get(id)?.complete !== true) missing.add(id);
         }
-        const messages = page.value ?? [];
-        if (!Array.isArray(messages)) throw new Error('graph initial scan returned an invalid message list');
-        scanOpts.onAccessVerified?.();
-        for (const msg of messages) {
-          if (msg['@removed']) continue;
-          // Outside the per-message catch, which would count a stop as one
-          // failed message and read on.
-          throwIfStopped(signal);
-          try {
-            const canonical = canonicalizeGraph(
-              msg,
-              await fetchGraphAttachmentParts(msg, signal),
-              graphMessageDirectionForFolder(folder),
-              await deliveryReportOf(msg, signal),
-            );
-            const cont = await scanOpts.onMessage(canonical);
-            lastSuccessfulSyncAt = nowOf();
-            if (!cont) { aborted = true; break; }
-          } catch (err) {
-            if (signal.aborted) throw new CollectionStoppedError();
-            markError(`graph canonicalize failed id=${msg.id}`, err);
-            failures.push(err);
-          }
-        }
-        url = readProviderStringContinuation(
-          page['@odata.nextLink'],
-          'graph mail initial scan',
+        listed += ids.length;
+        missingTotal += missing.size;
+        if (missing.size > 0) plan.push({ folder, filter, listed: ids.length, missing });
+      }
+    }
+    progress();
+    /** One whole message handed on, as before: false once the mailbox asked the read to stop. */
+    const deliver = async (folder: string, msg: GraphMessagePayload): Promise<boolean> => {
+      // Outside the per-message catch, which would count a stop as one failed message and read on.
+      throwIfStopped(signal);
+      try {
+        const canonical = canonicalizeGraph(
+          msg,
+          await fetchGraphAttachmentParts(msg, signal),
+          graphMessageDirectionForFolder(folder),
+          await deliveryReportOf(msg, signal),
         );
+        const cont = await scanOpts.onMessage(canonical);
+        lastSuccessfulSyncAt = nowOf();
+        // Not kept (the read was paused or stopped): it does not count.
+        if (!cont) return false;
+        read += 1;
+        const when = canonical.provider_received_at ?? canonical.received_at;
+        through = through === null ? when : Math.min(through, when);
+        progress();
+      } catch (err) {
+        if (signal.aborted) throw new CollectionStoppedError();
+        markError(`graph canonicalize failed id=${msg.id}`, err);
+        failures.push(err);
+      }
+      return true;
+    };
+    for (const month of plan) {
+      if (aborted) break;
+      throwIfStopped(signal);
+      if (month.missing.size * 2 >= month.listed) {
+        let url: string | undefined =
+          `${GRAPH_API_BASE}/me/mailFolders/${month.folder}/messages`
+          + `?$filter=${encodeURIComponent(month.filter)}`
+          + '&$top=50'
+          + `&$select=${encodeURIComponent(GRAPH_MESSAGE_SELECT)}`;
+        const pagination = new ProviderPaginationGuard('graph mail initial scan', { trustedBaseUrl: GRAPH_API_BASE });
+        while (url && !aborted && month.missing.size > 0) {
+          const page: GraphListResponse<GraphMessagePayload> | null = await getWithRetry(pagination.claim(url), { signal });
+          if (!page) throw new Error(`graph initial scan could not fetch folder '${month.folder}'`);
+          const messages = page.value ?? [];
+          if (!Array.isArray(messages)) throw new Error('graph initial scan returned an invalid message list');
+          for (const msg of messages) {
+            if (msg['@removed'] || !month.missing.delete(msg.id)) continue;
+            if (!(await deliver(month.folder, msg))) { aborted = true; break; }
+          }
+          url = readProviderStringContinuation(page['@odata.nextLink'], 'graph mail initial scan');
+        }
+        continue;
+      }
+      for (const id of month.missing) {
+        if (aborted) break;
+        throwIfStopped(signal);
+        let status: number | undefined;
+        const msg = await getWithRetry<GraphMessagePayload>(
+          `${GRAPH_API_BASE}/me/messages/${encodeURIComponent(id)}?$select=${encodeURIComponent(GRAPH_MESSAGE_SELECT)}`,
+          { onFailureStatus: (failed) => { status = failed; }, signal },
+        );
+        if (msg === null) {
+          // Gone since it was listed: nothing to read. Any other failure leaves the read unfinished.
+          if (status !== undefined) failures.push(new Error(`graph initial scan could not read id=${id} (${String(status)})`));
+          continue;
+        }
+        if (!(await deliver(month.folder, msg))) aborted = true;
       }
     }
     if (!aborted && failures.length > 0) {
@@ -1034,6 +1200,84 @@ export const createGraphProvider = (
     }
   };
 
+  // ── D-413 slice 1: a recovery compares with what the mailbox holds ──
+  /** What the mailbox holds of a page's ids; nothing when it cannot say, so each is read as before. */
+  const storedOf = async (
+    lookup: MailStoredMessages,
+    ids: readonly string[],
+  ): Promise<ReadonlyMap<string, MailStoredMessage>> => {
+    if (ids.length === 0) return new Map();
+    try {
+      return await lookup(ids);
+    } catch (err) {
+      opts.log?.('warn', 'graph could not tell which messages the mailbox holds; reading them as before', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return new Map();
+    }
+  };
+
+  /** A walked message the mailbox holds whole, by its state: the same read, flag and folder is nothing to do; another
+   *  state is handed on as a `state`, nothing read. A draft (its content can change without its state), a copy missing
+   *  its attachments, or a row that does not say its state is read as before. */
+  const compareWalked = (msg: GraphMessagePayload, held: MailStoredMessage | undefined): 'unchanged' | 'state' | 'read' => {
+    if (msg['@removed'] || msg.isDraft !== false || held?.complete !== true) return 'read';
+    if (typeof msg.parentFolderId !== 'string' || msg.parentFolderId.length === 0) return 'read';
+    if (held.is_read === undefined || held.is_flagged === undefined || held.folder === undefined) return 'read';
+    return held.is_read === (msg.isRead ?? false)
+      && held.is_flagged === (msg.flag?.flagStatus === 'flagged')
+      && held.folder === msg.parentFolderId
+      ? 'unchanged' : 'state';
+  };
+
+  /** A message's state as a walk shows it, handed on as `emitDeltaMessage` hands on a message: false, never a throw,
+   *  when the collection refused it. */
+  const emitState = async (msg: GraphMessagePayload, cb: ProviderSyncCallback, signal: AbortSignal): Promise<boolean> => {
+    try {
+      await cb({ kind: 'state', source_id: msg.id, state: {
+        source_id: msg.id,
+        is_read: msg.isRead ?? false,
+        is_flagged: msg.flag?.flagStatus === 'flagged',
+        folder_or_label: msg.parentFolderId ?? '',
+      } });
+      lastSuccessfulSyncAt = nowOf();
+      return true;
+    } catch (err) {
+      if (signal.aborted) return false;
+      outcomes.noteFailure('transient');
+      markError(`graph state failed id=${msg.id}`, err);
+      return false;
+    }
+  };
+
+  /** D-413 — a message read whole by id, for a change a state-only link handed on: `null` when it is gone (404); any
+   *  other failure throws, so the change is not acknowledged and the link stays. */
+  const readWhole = async (id: string, signal: AbortSignal): Promise<GraphMessagePayload | null> => {
+    let status: number | undefined;
+    const msg = await getWithRetry<GraphMessagePayload>(
+      `${GRAPH_API_BASE}/me/messages/${encodeURIComponent(id)}?$select=${encodeURIComponent(GRAPH_MESSAGE_SELECT)}`,
+      { onFailureStatus: (failed) => { status = failed; }, signal },
+    );
+    if (msg === null && status !== undefined) throw new Error(`graph could not read id=${id} (${String(status)})`);
+    return msg;
+  };
+
+  /** D-413 — a change taken whole: a removal, or a message its link carried whole, as before; one carried as a state
+   *  only is read whole by id first, and one gone since is nothing to take. False, never a throw, when it was not taken. */
+  const emitWhole = async (folder: string, msg: GraphMessagePayload, cb: ProviderSyncCallback, signal: AbortSignal): Promise<boolean> => {
+    if (msg['@removed'] || carriesWhole(msg)) return emitDeltaMessage(folder, msg, cb, signal);
+    let whole: GraphMessagePayload | null;
+    try {
+      whole = await readWhole(msg.id, signal);
+    } catch (err) {
+      if (signal.aborted) return false;
+      outcomes.noteFailure('transient');
+      markError(`graph read failed id=${msg.id}`, err);
+      return false;
+    }
+    return whole === null ? true : emitDeltaMessage(folder, whole, cb, signal);
+  };
+
   /** ⛔ Walks the folder's WHOLE change feed, page after page: `signal` stops
    *  it between pages and messages by throwing, so a stopped walk stores no
    *  delta link and the next start walks again from the start. */
@@ -1042,15 +1286,16 @@ export const createGraphProvider = (
     signal: AbortSignal,
     recoveryCallback?: ProviderSyncCallback,
     onAccessVerified?: () => void,
+    compare?: GraphRecoveryCompare,
   ): Promise<string> => {
     // Graph returns a deltaLink even for an empty delta. Seeding is a
-    // full current-state walk with no filters. The initial-scan path may
+    // full current-state walk with no filters, of states only (D-413: `GRAPH_STATE_SELECT`). The initial-scan path may
     // discard these values because its list walk follows immediately. Cursor
     // expiry passes a callback so the replacement baseline is replayed before
     // it is committed instead of silently skipping the gap.
     let url: string | undefined =
       `${GRAPH_API_BASE}/me/mailFolders/${folder}/messages/delta`
-      + `?$select=${encodeURIComponent(GRAPH_MESSAGE_SELECT)}`;
+      + `?$select=${encodeURIComponent(GRAPH_STATE_SELECT)}`;
     let terminalDeltaLink: string | undefined;
     let deliveryFailed = false;
     const pagination = new ProviderPaginationGuard('graph mail delta seed', {
@@ -1066,10 +1311,36 @@ export const createGraphProvider = (
       if (!Array.isArray(messages)) throw new Error('graph delta seed returned an invalid message list');
       onAccessVerified?.();
       if (recoveryCallback) {
+        // D-413 slice 1 — a recovery compares each message with what the mailbox holds, before reading anything.
+        const stored = compare
+          ? await storedOf(compare.storedMessages, messages.filter((m) => !m['@removed']).map((m) => m.id))
+          : new Map<string, MailStoredMessage>();
         for (const msg of messages) {
           throwIfStopped(signal);
-          if (!(await emitDeltaMessage(folder, msg, recoveryCallback, signal))) {
+          if (compare && !msg['@removed']) {
+            compare.seen.add(msg.id);
+            compare.tally.walked++;
+            const held = stored.get(msg.id);
+            // D-413 — not the mailbox's: it does not hold it, and it came before where the mailbox's mail starts.
+            if (held === undefined && receivedBefore(msg, compare.start)) {
+              compare.tally.outside++;
+              continue;
+            }
+            const verdict = compareWalked(msg, held);
+            if (verdict === 'unchanged') {
+              compare.tally.unchanged++;
+              continue;
+            }
+            if (verdict === 'state') {
+              if (await emitState(msg, recoveryCallback, signal)) compare.tally.restated++;
+              else deliveryFailed = true;
+              continue;
+            }
+          }
+          if (!(await emitWhole(folder, msg, recoveryCallback, signal))) {
             deliveryFailed = true;
+          } else if (compare && !msg['@removed']) {
+            compare.tally.read++;
           }
         }
       }
@@ -1101,12 +1372,59 @@ export const createGraphProvider = (
     return terminalDeltaLink;
   };
 
+  /** D-413 slice 1 — after a recovery's walk, a copy the mailbox holds of this folder that the walk did not name: moved
+   *  out, or deleted, while the folder's delta link was lost. Each is asked about by id: gone (404), or now in another
+   *  folder, it is deleted, as a delta's `@removed` deletes it; still here, it stays. The new delta link is already
+   *  kept, so a check that fails leaves its row for the next recovery rather than walking the folder again. */
+  const removeUnseen = async (
+    folder: string,
+    signal: AbortSignal,
+    cb: ProviderSyncCallback,
+    storedIds: NonNullable<ProviderSyncOptions['storedIds']>,
+    compare: GraphRecoveryCompare,
+  ): Promise<void> => {
+    let failure: number | undefined;
+    const box = await getWithRetry<{ id?: unknown }>(
+      `${GRAPH_API_BASE}/me/mailFolders/${encodeURIComponent(folder)}?$select=id`,
+      { treat404AsAbsent: false, onFailureStatus: (status) => { failure = status; }, signal },
+    );
+    if (!box || typeof box.id !== 'string' || box.id.length === 0) {
+      markError(`graph recovery could not name folder '${folder}' (${String(failure)}); copies it did not see stay`, null);
+      return;
+    }
+    const folderId = box.id;
+    const unseen = (await storedIds(0, nowOf() + DAY_MS, folderId))
+      .filter((id) => GRAPH_MESSAGE_ID.test(id) && !compare.seen.has(id));
+    for (const id of unseen) {
+      throwIfStopped(signal);
+      compare.tally.checked++;
+      let status: number | undefined;
+      const msg = await getWithRetry<GraphMessagePayload>(
+        `${GRAPH_API_BASE}/me/messages/${encodeURIComponent(id)}?$select=id,parentFolderId`,
+        { onFailureStatus: (failed) => { status = failed; }, signal },
+      );
+      if (msg === null && status !== undefined) {
+        markError(`graph recovery could not check id=${id} (${String(status)}); its row stays`, null);
+        continue;
+      }
+      if (msg !== null && msg.parentFolderId === folderId) continue;
+      try {
+        await cb({ kind: 'deleted', source_id: id });
+        compare.tally.deleted++;
+      } catch (err) {
+        if (signal.aborted) throw new CollectionStoppedError();
+        markError(`graph recovery delete failed id=${id}`, err);
+      }
+    }
+  };
+
   /** A stopped poll throws before it stores the folder's new delta link, so
    *  the next poll replays the range from the old one. */
   const runDeltaTick = async (
     folder: string,
     cb: ProviderSyncCallback,
     signal: AbortSignal,
+    syncOpts?: ProviderSyncOptions,
   ): Promise<void> => {
     let link = await opts.accountStore.get(deltaLinkKey(folder));
     if (!link) {
@@ -1142,7 +1460,18 @@ export const createGraphProvider = (
           });
           try {
             // Found by this walk, not as it arrived (D-318 §4.8, P22).
-            await seedDeltaLink(folder, signal, (event) => cb({ ...event, recovered: true }));
+            const recovering: ProviderSyncCallback = (event) => cb({ ...event, recovered: true });
+            // D-413 slice 1 — compared with what the mailbox holds, when it can say.
+            const compare: GraphRecoveryCompare | undefined = syncOpts?.storedMessages
+              ? { storedMessages: syncOpts.storedMessages, seen: new Set(), start: syncOpts.listingStart?.(),
+                tally: { walked: 0, unchanged: 0, restated: 0, read: 0, checked: 0, deleted: 0, outside: 0 } }
+              : undefined;
+            const started = nowOf();
+            await seedDeltaLink(folder, signal, recovering, undefined, compare);
+            if (compare) {
+              if (syncOpts?.storedIds) await removeUnseen(folder, signal, recovering, syncOpts.storedIds, compare);
+              opts.log?.('info', 'graph delta recovery done', { folder, ...compare.tally, elapsed_ms: nowOf() - started });
+            }
           } catch (err) {
             // A stop leaves the rejected cursor for the next poll to recover.
             if (signal.aborted) throw err;
@@ -1152,9 +1481,23 @@ export const createGraphProvider = (
         }
         return;
       }
-      for (const msg of page.value ?? []) {
+      // D-413 — a link seeded with states hands on states: a message the mailbox holds whole takes its state, and only
+      // what it does not hold (or a draft, or a copy missing its attachments) is read whole. A link seeded before
+      // carries whole messages, taken as before; so is every change when the mailbox cannot say what it holds.
+      const changes = page.value ?? [];
+      const statesOnly = changes.filter((m) => !m['@removed'] && !carriesWhole(m)).map((m) => m.id);
+      const held = statesOnly.length > 0 && syncOpts?.storedMessages ? await storedOf(syncOpts.storedMessages, statesOnly) : undefined;
+      for (const msg of changes) {
         throwIfStopped(signal);
-        if (!(await emitDeltaMessage(folder, msg, cb, signal))) deliveryFailed = true;
+        if (held !== undefined && !msg['@removed'] && !carriesWhole(msg)) {
+          const verdict = compareWalked(msg, held.get(msg.id));
+          if (verdict === 'unchanged') continue;
+          if (verdict === 'state') {
+            if (!(await emitState(msg, cb, signal))) deliveryFailed = true;
+            continue;
+          }
+        }
+        if (!(await emitWhole(folder, msg, cb, signal))) deliveryFailed = true;
       }
       const rawDeltaLink = readProviderStringContinuation(
         page['@odata.deltaLink'],
@@ -1266,15 +1609,19 @@ export const createGraphProvider = (
   const postWithRetry = async (
     url: string,
     body?: string,
+    beforePost?: () => void,
   ): ReturnType<HttpFetcher> => {
-    const post = async (token: string | undefined) => fetcher(url, {
-      method: 'POST',
-      headers: {
-        ...oauthAuthorizationHeaders(token),
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
-      ...(body !== undefined ? { body } : {}),
-    });
+    const post = async (token: string | undefined) => {
+      beforePost?.();
+      return fetcher(url, {
+        method: 'POST',
+        headers: {
+          ...oauthAuthorizationHeaders(token),
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body } : {}),
+      });
+    };
     let res = await post(await ensureToken(false));
     if (res.status === 401 && !opts.managedFetcher) {
       res = await post(await ensureToken(true));
@@ -1515,7 +1862,7 @@ export const createGraphProvider = (
     return { source_id: draft.id, saved_at: savedAt, replaced: false };
   };
 
-  const sendImpl = async (msg: OutgoingMessage): Promise<SentMessageMeta> => {
+  const sendImpl = async (msg: OutgoingMessage, boundary?: MailDispatchBoundary): Promise<SentMessageMeta> => {
     const sentAt = nowOf();
     // Step 1 only makes a DRAFT. Whatever goes wrong here — a refusal, a 5xx, a
     // dropped connection — nothing has been sent, so the send claim may start
@@ -1540,7 +1887,15 @@ export const createGraphProvider = (
 
     // Step 2 — send the draft. 202 Accepted with empty body on success.
     const draftUrl = `${GRAPH_API_BASE}/me/messages/${encodeURIComponent(draft.id)}`;
-    const sendRes = await postWithRetry(`${draftUrl}/send`);
+    let sendRes: Awaited<ReturnType<HttpFetcher>>;
+    try {
+      sendRes = await postWithRetry(`${draftUrl}/send`, undefined, boundary?.assertActive);
+    } catch (error) {
+      if (error instanceof IngredientError && error.details?.dispatch_blocked === true) {
+        await deleteWithRetry(draftUrl).catch(() => undefined);
+      }
+      throw error;
+    }
     if (!sendRes.ok) {
       const text = await sendRes.text().catch(() => '');
       // ⛔ A refusal (4xx) sent nothing and left step 1's draft in the
@@ -2036,6 +2391,61 @@ export const createGraphProvider = (
     'flag',
   );
 
+
+  const readMovePlacement: NonNullable<MailProvider['readMovePlacement']> = async id => {
+    const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(8_000)]);
+    const message = await getWithRetry<GraphMessagePayload>(
+      `${messageUrl(id)}?$select=id,parentFolderId,internetMessageId`, { signal },
+    );
+    if (message?.id !== id || !isOutlookMoveFolderId(message.parentFolderId)) return null;
+    const rfc = normalizeRfcMessageId(message.internetMessageId);
+    return { source_id: message.id, folder_id: message.parentFolderId, ...(rfc ? { rfc_message_id: rfc } : {}) };
+  };
+
+  const moveFolderSelect = '$select=id,displayName,childFolderCount,isHidden';
+  const moveFolderFrom = (row: unknown): MailMoveFolder | null => {
+    if (!row || typeof row !== 'object') throw new Error('Outlook returned an invalid folder.');
+    const folder = row as Record<string, unknown>;
+    if (folder.isHidden === true || typeof folder['@odata.type'] === 'string'
+      && folder['@odata.type'].toLowerCase().endsWith('mailsearchfolder')) return null;
+    if (!isOutlookMoveFolderId(folder.id) || typeof folder.displayName !== 'string' || !folder.displayName.trim()
+      || folder.displayName.length > 1024) throw new Error('Outlook returned an invalid folder.');
+    return { id: folder.id, name: folder.displayName, has_children: typeof folder.childFolderCount === 'number' && folder.childFolderCount > 0 };
+  };
+
+  const listMoveFolders = async (parentId?: string): Promise<MailMoveFolder[]> => {
+    const path = parentId === undefined ? 'mailFolders' : `mailFolders/${encodeURIComponent(parentId)}/childFolders`;
+    const base = `${GRAPH_API_BASE}/me/${path}`;
+    const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(12_000)]);
+    const pagination = new ProviderPaginationGuard('Outlook folder list', { trustedBaseUrl: GRAPH_API_BASE, maxPages: 25 });
+    const folders = new Map<string, MailMoveFolder>();
+    let url: string | undefined = `${base}?${moveFolderSelect}&$top=100`;
+    while (url) {
+      const claimed = pagination.claim(url);
+      if (new URL(claimed).pathname !== new URL(base).pathname) throw new Error('Outlook returned a continuation for another folder.');
+      const page: GraphListResponse<unknown> | null = await getWithRetry(claimed, { signal, treat404AsAbsent: false });
+      if (!page || !Array.isArray(page.value)) throw new Error('Outlook folders could not be read.');
+      for (const row of page.value) {
+        const folder = moveFolderFrom(row);
+        if (folder) folders.set(folder.id, folder);
+        if (folders.size > 2500) throw new Error('This folder level is too large to list.');
+      }
+      url = readProviderStringContinuation(page['@odata.nextLink'], 'Outlook folder list');
+    }
+    return [...folders.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  };
+
+  const getMoveFolder = async (id: string): Promise<MailMoveFolder | null> => {
+    const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(8_000)]);
+    let unavailable = false;
+    const row = await getWithRetry<unknown>(`${GRAPH_API_BASE}/me/mailFolders/${encodeURIComponent(id)}?${moveFolderSelect}`,
+      { signal, onFailureStatus: () => { unavailable = true; } });
+    if (unavailable) throw new Error('The Outlook folder could not be checked.');
+    if (row === null) return null;
+    const folder = moveFolderFrom(row);
+    return folder?.id === id ? folder : null;
+  };
+
   const moveImpl = async (args: {
     source_id: string;
     destination: MailMoveDestination;
@@ -2116,6 +2526,7 @@ export const createGraphProvider = (
     draftCapable: mutationCapable,
     ...(mutationCapable ? { saveDraft: saveDraftImpl } : {}),
     accountEmail,
+    inboxFolderId,
     fetchMessage,
 
     async connect() {
@@ -2149,7 +2560,7 @@ export const createGraphProvider = (
       });
     },
 
-    async startSync(cb) {
+    async startSync(cb, syncOpts) {
       const scheduler = opts.scheduler ?? defaultScheduler;
       const intervalMs = Math.max(1, opts.config().poll_seconds) * 1000;
       // ONE outcome per sweep, not per folder: a tick is the unit the user
@@ -2160,7 +2571,7 @@ export const createGraphProvider = (
       const tick = (signal?: AbortSignal): Promise<void> =>
         outcomes.run('poll', async () => {
           for (const folder of folders()) {
-            await runDeltaTick(folder, cb, signal ?? session);
+            await runDeltaTick(folder, cb, signal ?? session, syncOpts);
           }
         });
       // Fire an initial tick so tests + healthchecks don't wait on
@@ -2208,6 +2619,9 @@ export const createGraphProvider = (
           markMessage: markImpl,
           flagMessage: flagImpl,
           moveMessage: moveImpl,
+          readMovePlacement,
+          listMoveFolders,
+          getMoveFolder,
           deleteMessage: deleteImpl,
         }
       : {}),

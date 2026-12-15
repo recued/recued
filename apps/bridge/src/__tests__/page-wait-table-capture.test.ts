@@ -6,7 +6,7 @@
  *  command's budget, and a screenshot refuses before any tab moves and always
  *  puts the owner's tab back. */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { BridgeAction, BridgeCommand } from '@recued/contracts';
 
 import { buildActionExecutor, type BridgeBrowserApi } from '../actions/executor.js';
@@ -14,9 +14,12 @@ import { capturePage, measurePageArea, PAGE_SCREEN_STEP, restorePageScroll, wait
   type PageCaptureChrome } from '../actions/page-capture.js';
 import { scrollTarget, waitForQuiet } from '../actions/page-scroll.js';
 import { pageIdentity } from '../actions/page-tabs.js';
+import { encodeVideoFrame } from '../actions/page-video-frame.js';
+import { seekPageMedia } from '../actions/page-media.js';
 import { PAGE_TABLE_LIMITS, readPageTable } from '../actions/page-table.js';
 import { checkPageElement, readWaitRequest } from '../actions/page-wait.js';
 import { pageProblem } from '../actions/page-problems.js';
+import { pageSettleProbe } from '../actions/page-settle.js';
 
 const SITE = '*://app.example.com/*';
 const PAGE_GONE = 'The page has reloaded, gone to another address or closed since it was read: '
@@ -235,6 +238,65 @@ describe('read_table — one document, and only a well-formed answer', () => {
       args: [{ selector: '#deals' }, PAGE_TABLE_LIMITS] }]);
   });
 
+  it('checks the same document and address again when a table reports a pending update', async () => {
+    const reads: unknown[] = [];
+    const out = await run(browser({
+      executeInDocument: async (target, func, args) => {
+        reads.push({ target, func, args });
+        return { document_id: 'DOC7', result: reads.length === 1 ? { busy: table.url } : { outputs: table } };
+      },
+    }), command('read_table', { page: '7:DOC7', selector: '#deals' }, [...TABLE_KEYS, 'busy_wait_ms']));
+    expect(out).toMatchObject({ status: 'ok', outputs: { ...table, busy_wait_ms: expect.any(Number) } });
+    expect(out.outputs?.busy_wait_ms).toBeGreaterThan(0);
+    expect(reads).toEqual([
+      { target: { tab_id: 7, document_id: 'DOC7' }, func: readPageTable, args: [{ selector: '#deals' }, PAGE_TABLE_LIMITS] },
+      { target: { tab_id: 7, document_id: 'DOC7' }, func: readPageTable, args: [{ selector: '#deals' }, PAGE_TABLE_LIMITS, table.url] },
+    ]);
+  });
+
+  it('gives a dependent table time to change and then settle', async () => {
+    vi.useFakeTimers();
+    try {
+      const started = Date.now();
+      let capturedAt: number | undefined;
+      const pending = run(browser({
+        executeInDocument: async (target, func) => {
+          expect(target).toEqual({ tab_id: 7, document_id: 'DOC7' });
+          const elapsed = Date.now() - started;
+          if (func === pageSettleProbe) return { document_id: 'DOC7',
+            result: { quiet_ms: elapsed < 100 ? 2_000 : elapsed - 100, busy: false, animating: false } };
+          expect(func).toBe(readPageTable);
+          capturedAt = elapsed;
+          return { document_id: 'DOC7', result: { outputs: table } };
+        },
+      }), command('read_table', { page: '7:DOC7', selector: '#deals', settle_ms: 1_000 }, TABLE_KEYS));
+      await vi.advanceTimersByTimeAsync(499);
+      expect(capturedAt).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(101);
+      expect(await pending).toMatchObject({ status: 'ok', outputs: { ...table, page: '7:DOC7' } });
+      expect(capturedAt).toBe(500);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('fails without rows when the table remains busy until the command deadline', async () => {
+    const out = await run(browser({ executeInDocument: async () => ({ document_id: 'DOC7', result: { busy: table.url } }) }),
+      command('read_table', { page: '7:DOC7', selector: '#deals' }, TABLE_KEYS, 25));
+    expect(out).toMatchObject({ status: 'error', error: { detail: 'table_busy' } });
+    expect(out.outputs).toBeUndefined();
+  });
+
+  it.each([{ address_changed: true }, { outputs: { ...table, url: 'https://app.example.com/other' } }])
+    ('does not follow a different same-origin address while waiting for a busy table (%j)', async late => {
+      let reads = 0;
+      const out = await run(browser({
+        executeInDocument: async () => ({ document_id: 'DOC7', result: ++reads === 1 ? { busy: table.url } : late }),
+      }), command('read_table', { page: '7:DOC7' }, TABLE_KEYS));
+      expect(out).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
+      expect(out.outputs).toBeUndefined();
+    });
+
   it('passes a JSON-serializable passive table-window probe to Chrome', async () => {
     const plan = { scroll_scope: { selector: '#panel' }, enclosing: 0 };
     const table_window = { table_id: 1, scroll_id: 2, position: 0, limit: 180, first: 1, total: 12 };
@@ -249,6 +311,31 @@ describe('read_table — one document, and only a well-formed answer', () => {
     expect(out).toEqual({ status: 'ok', outputs: { page: '7:DOC7', ...table, table_window } });
   });
 
+  it('waits for the new table window without repeating the scroll', async () => {
+    const passive = { scroll_scope: { selector: '#panel' }, enclosing: 0 };
+    const advance = { table_id: 1, scroll_id: 2, position: 0 };
+    const oldWindow = { ...advance, limit: 180, first: 1, total: 12 };
+    const newWindow = { ...oldWindow, position: 90, first: 4 };
+    const newRows = [['Briar', '$20']];
+    let moves = 0, captures = 0;
+    const out = await run(browser({
+      executeInDocument: async (_target, func, args) => {
+        if (func === pageIdentity) return { document_id: 'DOC7', result: { url: table.url, title: table.title } };
+        if (func === waitForQuiet) return { document_id: 'DOC7', result: null };
+        expect(func).toBe(readPageTable);
+        if ((args[3] as { advance?: unknown }).advance) {
+          moves++;
+          return { document_id: 'DOC7', result: { outputs: { ...table, table_window: oldWindow } } };
+        }
+        return { document_id: 'DOC7', result: ++captures === 1 ? { busy: table.url }
+          : { outputs: { ...table, rows: newRows, table_window: newWindow } } };
+      },
+    }), command('scroll', { page: '7:DOC7', table_walk: { ...passive, advance } },
+      [...TABLE_KEYS, 'table_window', 'busy_wait_ms']));
+    expect(out).toMatchObject({ status: 'ok', outputs: { rows: newRows, table_window: newWindow } });
+    expect({ moves, captures }).toEqual({ moves: 1, captures: 2 });
+  });
+
   it.each([
     [{ missing: true }, 'No table on the page matches.'],
     [{ stale: true }, 'The page changed since it was inspected: inspect it again.'],
@@ -260,7 +347,7 @@ describe('read_table — one document, and only a well-formed answer', () => {
 
   it.each([
     { outputs: { ...table, rows: [['Acme', 1200]] } }, { outputs: { ...table, extra: true } },
-    { outputs: { ...table, columns: 'Deal' } }, { outputs: table, missing: true }, 'rows',
+    { outputs: { ...table, columns: 'Deal' } }, { outputs: table, missing: true }, { outputs: table, busy: table.url }, 'rows',
   ])('treats a malformed answer as no answer (%j)', async answer => {
     const out = await run(browser({ executeInDocument: async () => ({ document_id: 'DOC7', result: answer }) }),
       command('read_table', { page: '7:DOC7' }, TABLE_KEYS));
@@ -308,6 +395,85 @@ describe('screenshot_page — refuse before any tab moves, and always put the ow
     expect(await shoot(chrome)).toEqual({ status: 'ok', outputs: { page: '7:DOC7', url: 'https://app.example.com/deals',
       title: 'Deals', image: 'JPEG', mime_type: 'image/jpeg', width: 800, height: 600 } });
     expect(calls).toEqual(['measure', 'activate 7', 'measure', 'capture', 'activate 3']);
+  });
+
+  it('waits for loading images within an already visible capture area', async () => {
+    const crop = { x: 45, y: 50, width: 330, height: 120 };
+    const url = 'https://app.example.com/deals';
+    const state = { imageReady: false, paintsAfterLoad: 0 };
+    const { chrome } = fake({
+      executeInDocument: async (_target, func, args) => {
+        if (func === pageIdentity) return { document_id: 'DOC7', result: { url, title: 'Deals' } };
+        if (func === waitForPictures && JSON.stringify(args[0]) === JSON.stringify(crop)) {
+          state.imageReady = true;
+          return { document_id: 'DOC7', result: true };
+        }
+        if (func === waitForPaint && state.imageReady) state.paintsAfterLoad++;
+        return { document_id: 'DOC7', result: { outputs: { url, title: 'Deals', area: crop, viewport } } };
+      },
+      captureVisible: async () => {
+        if (!state.imageReady || !state.paintsAfterLoad) throw new Error('The pending image has not painted');
+        return 'data:image/png;base64,PNG';
+      },
+    });
+    expect(await shoot(chrome, { selector: '#photo' })).toMatchObject({ status: 'ok' });
+  });
+
+  it('binds a decoded frame to the selected document and checks the screenshot grant before releasing it', async () => {
+    const url = 'https://app.example.com/deals';
+    const outputs = { url, title: 'Deals', image: 'QUJD', mime_type: 'image/png', width: 480, height: 288,
+      video_frame: { source_url: 'https://app.example.com/recording.webm', time_seconds: 4 } };
+    const seen: unknown[] = [];
+    let allowedReads = 0;
+    const start = async (blocked: boolean, revoked: boolean) => {
+      seen.length = 0;
+      allowedReads = 0;
+      const { chrome, calls } = fake({
+        screenshotsAllowed: async () => !blocked && (++allowedReads === 1 || !revoked),
+        executeInDocument: async (target, func, args) => {
+          seen.push([target, func, args]);
+          return { document_id: 'DOC7', result: func === pageIdentity ? { url, title: 'Deals' } : { outputs } };
+        },
+      });
+      const outcome = await run(browser({ pageCapture: chrome, executeInDocument: chrome.executeInDocument }),
+        command('capture_video_frame', { page: '7:DOC7', selector: 'video#recording', format: 'png' }, [...SHOT_KEYS, 'video_frame']));
+      expect(calls).toEqual([]);
+      return outcome;
+    };
+    expect(await start(false, false)).toEqual({ status: 'ok', outputs: { page: '7:DOC7', ...outputs } });
+    expect(seen).toEqual([
+      [{ tab_id: 7, document_id: 'DOC7' }, pageIdentity, []],
+      [{ tab_id: 7, document_id: 'DOC7' }, encodeVideoFrame, [{ selector: 'video#recording' }, url, true, 1568, 2_000_000, false]],
+    ]);
+    expect(await start(true, false)).toMatchObject({ status: 'error', error: { code: 'capacity_gap_permission_missing' } });
+    expect(seen).toEqual([]);
+    expect(await start(false, true)).toMatchObject({ status: 'error', error: { code: 'capacity_gap_permission_missing' } });
+  });
+
+  it('seeks only with the screenshot grant and verifies the sampled frame against the seek', async () => {
+    const url = 'https://app.example.com/deals';
+    const sample = { source_url: 'https://app.example.com/recording.webm', time_seconds: 4 };
+    const seen: unknown[] = [];
+    const attempt = (allowed: boolean, time: number) => {
+      const { chrome } = fake({
+        screenshotsAllowed: async () => allowed,
+        executeInDocument: async (_target, func) => {
+          seen.push(func);
+          const result = func === pageIdentity ? { url } : func === seekPageMedia ? { outputs: { seeked_to: 4, paused: true } }
+            : { outputs: { url, image: 'QUJD', mime_type: 'image/png', width: 480, height: 288,
+              video_frame: { ...sample, time_seconds: time }, ocr_regions: 1 } };
+          return { document_id: 'DOC7', result };
+        },
+      });
+      return run(browser({ pageCapture: chrome, executeInDocument: chrome.executeInDocument }),
+        command('seek_video_frame_ocr', { page: '7:DOC7', selector: '#recording', format: 'png', sample },
+          [...SHOT_KEYS, 'video_frame', 'ocr_regions']));
+    };
+    expect(await attempt(false, 4)).toMatchObject({ status: 'error', error: { code: 'capacity_gap_permission_missing' } });
+    expect(seen).toEqual([]);
+    expect(await attempt(true, 4)).toMatchObject({ status: 'ok', outputs: { video_frame: sample } });
+    expect(seen).toEqual([pageIdentity, seekPageMedia, encodeVideoFrame]);
+    expect(await attempt(true, 4.3)).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
   });
 
   it('a tab already in front is pictured where it is: no tab moves', async () => {
@@ -494,11 +660,12 @@ describe('screenshot_page — a screen of a long page, and the page put back whe
       return t.chrome.executeInDocument(target, func, args);
     } };
     const api = browser({ executeInDocument: async () => null, pageCapture });
-    expect(await run(api, command('screenshot_page', { page: '7:DOC7', screen: 2 }, [...SHOT_KEYS, 'screen', 'screens'])))
-      .toMatchObject({ status: 'ok', outputs: { screen: 2, screens: 7 } });
+    expect(await run(api, command('screenshot_page', { page: '7:DOC7', screen: 2 }, [...SHOT_KEYS, 'screen', 'screens', 'viewport'])))
+      .toMatchObject({ status: 'ok', outputs: { screen: 2, screens: 7, viewport } });
     const older = await run(api, command('screenshot_page', { page: '7:DOC7' }, SHOT_KEYS));
     expect(older).toMatchObject({ status: 'ok' });
     expect(older.outputs).not.toHaveProperty('screens');
+    expect(older.outputs).not.toHaveProperty('viewport');
     expect(seen.map(s => s.screen)).toEqual([2, 2, null, null]);
     for (const screen of [0, -1, 1.5, 'next']) {
       expect(await run(api, command('screenshot_page', { page: '7:DOC7', screen }, [...SHOT_KEYS, 'screen', 'screens'])))

@@ -1,6 +1,6 @@
 import type { FileAttachmentSelection } from '@recued/contracts';
 import { renderActionIcon } from '@recued/ui-shared';
-import { renderFilePreviewBody, type FilePreviewCallers, type FilePreviewTarget } from '../files/file-preview.js';
+import { renderFilePreviewBody, type FilePreviewCallers, type FilePreviewPosition, type FilePreviewTarget } from '../files/file-preview.js';
 import { COLLECTION_RECORD_ID_ATTR } from './collection-explorer.js';
 import { FILE_BROWSER_DESKTOP_MEDIA } from './file-browser-toolbar.js';
 
@@ -9,7 +9,7 @@ const OPEN = 'data-saved-file-preview-open';
 export const SAVED_FILE_PREVIEW_SLOT_SELECTOR = `[${SLOT}]`;
 export const SAVED_FILE_PREVIEW_SLOT = `<div ${SLOT} hidden></div>`;
 
-type Selection = { file: FileAttachmentSelection; abort: AbortController };
+type Selection = { file: FileAttachmentSelection; abort: AbortController; readPosition?: () => FilePreviewPosition };
 const previewTarget = (file: FileAttachmentSelection): FilePreviewTarget => ({
   record_id: file.file_id, filename: file.filename, selection_revision: file.selection_revision,
 });
@@ -20,7 +20,7 @@ export const createSavedFilePreviewPane = (opts: {
   root: HTMLElement;
   actionAttr: string;
   callers: FilePreviewCallers;
-  openFullSize: (target: FilePreviewTarget, opener: HTMLElement) => void;
+  openFullSize: (target: FilePreviewTarget, opener: HTMLElement, position?: FilePreviewPosition) => void;
 }) => {
   const doc = opts.root.ownerDocument;
   const media = doc.defaultView?.matchMedia?.(FILE_BROWSER_DESKTOP_MEDIA);
@@ -93,7 +93,7 @@ export const createSavedFilePreviewPane = (opts: {
     if (pane.parentElement !== slot) slot.append(pane);
     markRow(row);
   };
-  const load = (owner: Selection) => {
+  const load = (owner: Selection, notice = '') => {
     const signal = owner.abort.signal;
     const isCurrent = () => selected === owner && !signal.aborted;
     const urls = new Set<string>();
@@ -106,17 +106,31 @@ export const createSavedFilePreviewPane = (opts: {
       status.textContent = '';
     };
     void renderFilePreviewBody({
-      doc, body, signal, isCurrent, onFailure: failed,
-      status: message => { if (isCurrent()) status.textContent = message; },
+      doc, body, signal, isCurrent, onFailure: failed, compact: true,
+      onPosition: read => { if (isCurrent()) owner.readPosition = read; },
+      status: message => { if (isCurrent()) status.textContent = message || notice; },
+      onPdfOcrSaved: (file, message) => {
+        if (isCurrent()) {
+          owner.abort.abort();
+          selected = { file, abort: new AbortController() };
+          body.replaceChildren();
+          status.textContent = message;
+          scroll.scrollTop = 0;
+          error.textContent = '';
+          heading.focus({ preventScroll: true });
+          load(selected, message);
+        }
+        opts.callers.onPdfOcrSaved?.(file);
+      },
       urlFor: (bytes, mime) => {
         const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
         urls.add(url);
         return url;
       },
-    }, previewTarget(owner.file), { preview: opts.callers.preview, read: opts.callers.read }).catch(failed);
+    }, previewTarget(owner.file), { preview: opts.callers.preview, ocr: opts.callers.ocr }).catch(failed);
   };
   expand.addEventListener('click', () => {
-    if (selected) opts.openFullSize(previewTarget(selected.file), expand);
+    if (selected) opts.openFullSize(previewTarget(selected.file), expand, selected.readPosition?.());
   });
   closeButton.addEventListener('click', () => close(true));
   const onBreakpointChange = () => {
@@ -160,8 +174,13 @@ export const createSavedFilePreviewPane = (opts: {
     handleKeyDown(event: KeyboardEvent): boolean {
       if (!selected || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return false;
       const target = event.target as Element | null;
-      if (event.key === 'Escape' && (target === markedRow || pane.contains(target))) close(true);
-      else if (event.key === 'ArrowRight' && target === markedRow) heading.focus({ preventScroll: true });
+      if (event.key === 'Escape' && (target === markedRow || pane.contains(target))) {
+        const tools = target?.closest<HTMLDetailsElement>('details.file-preview-tools[open]');
+        if (tools && pane.contains(tools)) {
+          tools.open = false;
+          tools.querySelector('summary')?.focus({ preventScroll: true });
+        } else close(true);
+      } else if (event.key === 'ArrowRight' && target === markedRow) heading.focus({ preventScroll: true });
       else if (event.key === 'ArrowLeft' && header.contains(target)) focusRow(selected.file.file_id);
       else return false;
       event.preventDefault();
@@ -195,29 +214,54 @@ export const SAVED_FILE_PREVIEW_STYLES = `
     display:flex; flex-direction:column; min-block-size:min(36dvh,280px); max-block-size:clamp(220px,calc(100dvh - 128px),720px);
     border:1px solid var(--border); border-radius:var(--wc-radius-lg,12px); background:var(--surface); overflow:hidden;
   }
-  .saved-file-preview header { display:flex; align-items:center; gap:8px; padding:12px; border-bottom:1px solid var(--border); }
+  .saved-file-preview > header { display:flex; align-items:center; gap:8px; padding:8px 12px; border-bottom:1px solid var(--border); }
   .saved-file-preview h2 { flex:1; min-width:0; margin:0; font-size:15px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-  .saved-file-preview header .data-button { flex:none; min-height:40px; white-space:nowrap; }
-  .saved-file-preview header .saved-file-preview-close { display:grid; place-items:center; width:40px; padding:0; }
+  .saved-file-preview > header .data-button { flex:none; min-height:36px; white-space:nowrap; }
+  .saved-file-preview > header .saved-file-preview-close { display:grid; place-items:center; width:36px; padding:0; }
   .saved-file-preview-close svg { width:16px; height:16px; }
-  .saved-file-preview-scroll { flex:1; min-height:0; min-width:0; overflow:auto; padding:16px; scrollbar-width:thin; }
+  .saved-file-preview-scroll { flex:1; min-height:0; min-width:0; overflow:auto; padding:12px; scrollbar-width:thin; scroll-padding-block-start:48px; }
   .saved-file-preview :is(h2,.saved-file-preview-scroll):focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .saved-file-preview-scroll > p { margin:0 0 10px; font-size:13px; color:var(--fg-muted); overflow-wrap:anywhere; }
   .saved-file-preview-scroll > [role="alert"] { color:var(--danger,var(--fg)); }
   .saved-file-preview-scroll > p:empty { margin:0; }
   .saved-file-preview [data-file-preview-body] img { display:block; max-width:100%; max-height:60dvh; object-fit:contain; margin:auto; }
   .saved-file-preview [data-file-preview-body] pre { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; font:13px/1.5 ui-monospace,monospace; }
+  .saved-file-preview .file-preview-toolbar {
+    position:sticky; inset-block-start:0; z-index:4; display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px;
+    padding-block:4px; background:var(--surface);
+  }
+  .saved-file-preview .file-preview-toolbar:has(> .file-preview-tools[open]) { position:static; }
+  .saved-file-preview .file-preview-toolbar > [role="alert"] { flex:1 1 100%; margin:0; color:var(--danger,var(--fg)); }
+  .saved-file-preview .file-preview-tools { min-width:0; max-width:100%; margin-inline-start:auto; }
+  .saved-file-preview .file-preview-tools[open] { flex-basis:100%; }
+  .saved-file-preview .file-preview-tools > summary {
+    box-sizing:border-box; width:max-content; max-width:100%; min-height:36px; margin-inline-start:auto; padding:5px 9px;
+    align-content:center; border:1px solid var(--border); border-radius:var(--wc-radius,9px); cursor:pointer; font-size:13px;
+  }
+  .saved-file-preview .file-preview-tools > summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .saved-file-preview .file-preview-tools[open] > summary { margin-bottom:8px; }
   .saved-file-preview .pdf-preview { font-size:13px; }
+  .saved-file-preview .pdf-preview > .file-preview-toolbar { margin-bottom:8px; }
   .saved-file-preview .pdf-preview .file-preview-controls { gap:6px; margin:0 0 8px; }
+  .saved-file-preview .file-preview-toolbar > .pdf-page-controls { margin:0; }
+  .saved-file-preview .pdf-page-controls input { width:4.75em; }
+  .saved-file-preview .pdf-page-announcement { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
   .saved-file-preview .pdf-preview .pdf-find label { flex-basis:9rem; min-width:0; }
   .saved-file-preview .pdf-preview [data-pdf-find-status] { margin:0 0 8px; }
-  .saved-file-preview .pdf-preview :is(button,input) { min-height:40px; }
+  .saved-file-preview .pdf-preview :is(button,input) { box-sizing:border-box; min-height:36px; }
   .saved-file-preview .pdf-preview button {
     padding:6px 10px; border:1px solid var(--border); border-radius:var(--wc-radius,9px);
     background:var(--surface); color:var(--fg); cursor:pointer;
   }
+  .saved-file-preview .pdf-preview .file-preview-icon-button { display:grid; place-items:center; width:36px; padding:0; }
+  .saved-file-preview .file-preview-icon-button svg { width:16px; height:16px; }
   .saved-file-preview .pdf-preview button:disabled { opacity:.55; cursor:default; }
   .saved-file-preview .file-preview-pdf-page { background:var(--surface-sunk); }
   .saved-file-preview canvas { display:block; }
+  .saved-file-preview .xlsx-preview { gap:8px; }
+  .saved-file-preview .xlsx-preview-controls { flex:1 1 13rem; min-width:0; }
+  .saved-file-preview .xlsx-preview-controls label { display:flex; flex:1; align-items:center; gap:8px; width:auto; }
+  .saved-file-preview .xlsx-preview-choice { flex:1; max-width:16rem; }
+  .saved-file-preview .xlsx-preview-controls select { min-height:36px; height:36px; padding-block:5px; }
 }
 `;

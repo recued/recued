@@ -92,6 +92,9 @@ export type ReceptionHighAssuranceAuditKind =
   | 'endpoint.disabled'
   | 'endpoint.revoked'
   | 'endpoint.extended'
+  | 'endpoint.calendar_check_updated'
+  | 'endpoint.intake_details_updated'
+  | 'endpoint.file_version_replaced'
   | 'endpoint.expired'
   | 'endpoint.token_rotated'
   | 'form_submission.received'
@@ -123,6 +126,9 @@ export const RECEPTION_HIGH_ASSURANCE_AUDIT_KINDS: ReadonlyArray<ReceptionHighAs
   'endpoint.disabled',
   'endpoint.revoked',
   'endpoint.extended',
+  'endpoint.calendar_check_updated',
+  'endpoint.intake_details_updated',
+  'endpoint.file_version_replaced',
   'endpoint.expired',
   'endpoint.token_rotated',
   'form_submission.received',
@@ -177,12 +183,28 @@ export const isReceptionHighAssuranceAuditKind = (
 export type ReceptionTableName =
   | 'public_endpoint_registry'
   | 'public_endpoint_access_log'
+  | 'reception_file_download_link'
+  | 'reception_file_download_set'
+  // 9e5a949857 — a reviewed copy of a note, shared through a download link (one row per link). Created with
+  // the rest in `ensureReceptionSchema`, so the closed inventory names it.
+  | 'reception_note_share'
+  | 'reception_file_download_set_member'
+  | 'reception_file_download_set_activity'
+  // 3a5f53c034 — a named recipient's emailed code and browser session for a download link
+  // (`reception-recipient-verification.ts`). Created with the rest in `ensureReceptionSchema`,
+  // so the closed inventory names them.
+  | 'reception_file_download_code'
+  | 'reception_file_download_session'
+  | 'reception_calendar_busy_link'
   | 'reception_form_definition'
   // D-200 Slice 6g.2 — exact local intake-form/recipe binding. Stores only
   // the compact content-addressed pair; no Seller or provider authority.
   | 'reception_intake_recipe_pair'
   | 'reception_form_submission'
   | 'reception_drop_blob_metadata'
+  | 'reception_document_requests'
+  | 'reception_document_validity'
+  | 'reception_document_checklists'
   | 'reception_approval_intent'
   | 'reception_status_projection'
   // D-149 P3 § Contract Tightening § Rate-limit substrate — the ninth
@@ -202,20 +224,36 @@ export type ReceptionTableName =
   // three-revision union carrying a form-definition cross-check and paid-checkout
   // claim configuration, none of which a read-only viewback recipe has, and it
   // holds ONE `contract_id` where D-207 §5.1c requires one per RECIPE.
-  | 'reception_lookup_recipe_pair';
+  | 'reception_lookup_recipe_pair'
+  // 09f285c548 — a new version of a received file, requested through Reception and
+  // reviewed by the owner (`reception-file-version-requests.ts`). Created with the rest
+  // in `ensureReceptionSchema`, so the closed inventory names it.
+  | 'reception_file_version_requests';
 
 export const RECEPTION_TABLES: ReadonlyArray<ReceptionTableName> = [
   'public_endpoint_registry',
   'public_endpoint_access_log',
+  'reception_file_download_link',
+  'reception_file_download_set',
+  'reception_note_share',
+  'reception_file_download_set_member',
+  'reception_file_download_set_activity',
+  'reception_file_download_code',
+  'reception_file_download_session',
+  'reception_calendar_busy_link',
   'reception_form_definition',
   'reception_intake_recipe_pair',
   'reception_form_submission',
   'reception_drop_blob_metadata',
+  'reception_document_requests',
+  'reception_document_validity',
+  'reception_document_checklists',
   'reception_approval_intent',
   'reception_status_projection',
   'reception_rate_limiter',
   'reception_ip_block_list',
   'reception_lookup_recipe_pair',
+  'reception_file_version_requests',
 ] as const;
 
 export const RECEPTION_TABLE_SET: ReadonlySet<ReceptionTableName> =

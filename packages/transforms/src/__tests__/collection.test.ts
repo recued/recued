@@ -272,6 +272,15 @@ describe('unique', () => {
     const r = unique({ array: deals, field: 'stage' }, c) as unknown[];
     expect(r).toHaveLength(2);
   });
+  it('keeps the first equivalent row for composite keys and reports conflicting or missing records', () => {
+    const first = { section: 'open', id: '1', tags: ['x', 'y'] };
+    const other = { section: 'closed', id: '1', tags: ['z'] };
+    const repeated = { tags: ['x', 'y'], id: '1', section: 'open' };
+    const keys = ['section', 'id'];
+    expect(unique({ array: [first, other, repeated], keys }, c)).toEqual([first, other]);
+    expect(() => unique({ array: [first, { ...repeated, tags: ['z'] }], keys }, c)).toThrow('conflicting records');
+    expect(() => unique({ array: [first, { id: '2' }], keys }, c)).toThrow('present on each record');
+  });
 });
 
 describe('flatten', () => {
@@ -281,6 +290,8 @@ describe('flatten', () => {
 
 describe('slice', () => {
   it('slices array', () => expect(slice({ array: [10, 20, 30, 40], start: 1, end: 3 }, c)).toEqual([20, 30]));
+  it('slices through the end when the end is omitted', () =>
+    expect(slice({ array: [10, 20, 30, 40], start: 1 }, c)).toEqual([20, 30, 40]));
   it('returns empty for null', () => expect(slice({ array: null, start: 0, end: 1 }, c)).toEqual([]));
 });
 

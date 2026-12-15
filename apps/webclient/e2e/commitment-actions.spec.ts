@@ -116,18 +116,41 @@ test('desktop New Commitment keeps the active contact search on resize and saves
   } finally { f.dispose(); }
 });
 
-test('copies the displayed commitment summary and exact deployment link without modifying records', async ({ page }) => {
-  await clipboard(page); const f = await boot(page);
+test('desktop More actions copies the exact commitment and keeps keyboard focus through resizing', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await clipboard(page); const f = await boot(page, '#data/commitment');
   try {
-    const saved = f.commitment(); await expect(reader(page)).toContainText(f.person.name!);
+    const row = page.locator('button[data-entity-id="promise-one"]');
+    await row.click();
+    const saved = f.commitment(), pane = reader(page);
+    await expect(pane).toContainText(f.person.name!);
     const value = async (label: string) => reader(page).locator('dt').filter({ hasText: new RegExp('^' + label + '$') }).locator('..').locator('dd').innerText();
-    const status = await reader(page).locator('[data-commitment-status]').innerText(), deadline = await value('Deadline');
-    await reader(page).getByRole('button', { name: 'Copy summary', exact: true }).focus(); await page.keyboard.press('Enter');
-    await expect(reader(page).locator('[data-work-copy-notice]')).toHaveText('Commitment summary copied.');
+    const status = await pane.locator('[data-commitment-status]').innerText(), deadline = await value('Deadline');
+    const more = pane.getByText('More actions', { exact: true });
+    const copySummary = pane.getByRole('button', { name: 'Copy summary', exact: true });
+    const copyLink = pane.getByRole('button', { name: 'Copy link', exact: true });
+    await expect(copySummary).toBeHidden();
+    await more.press('Enter');
+    await copySummary.press('Enter');
+    await expect(pane.locator('[data-work-copy-notice]')).toHaveText('Commitment summary copied.');
     expect((await copies(page))[0]).toBe(`${title}\nDirection: I owe\nSaved status: ${status}\nWith: ${f.person.name}\nDeadline: ${deadline}\nSource: Recued`);
-    await expect(reader(page).getByRole('button', { name: 'Copy summary', exact: true })).toBeFocused();
-    await reader(page).getByRole('button', { name: 'Copy link', exact: true }).click(); await expect(reader(page).locator('[data-work-copy-notice]')).toHaveText('Link copied.');
-    expect((await copies(page))[1]).toBe(link(page)); expect(f.commitment()).toEqual(saved); expect(f.writes).toEqual([]);
+    await expect(copySummary).toBeFocused();
+    await copyLink.click();
+    await expect(pane.locator('[data-work-copy-notice]')).toHaveText('Link copied.');
+    await expect(copyLink).toBeFocused();
+    expect((await copies(page))[1]).toBe(link(page));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(pane).toHaveAttribute('aria-modal', 'true');
+    await expect(copyLink).toBeFocused();
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await expect(pane).toHaveClass(/work-entity-reader--inline/);
+    await expect(copyLink).toBeFocused();
+    await copyLink.press('Escape');
+    await expect(more).toBeFocused();
+    await expect(copyLink).toBeHidden();
+    await more.press('Escape');
+    await expect(row).toBeFocused();
+    expect(f.commitment()).toEqual(saved); expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });
 

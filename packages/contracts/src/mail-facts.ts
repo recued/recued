@@ -1019,9 +1019,6 @@ export interface MailFactEmailSummary {
   readonly subject: string;
   /** The email's own date. */
   readonly at: number;
-  /** When the email, and its facts with it, may go (§5.3): its date plus the
-   *  days its mailbox keeps mail. Absent when the mailbox is gone. */
-  readonly goes_at?: number;
 }
 
 /** One row of the facts list: one fact (§6.4). */
@@ -1262,12 +1259,15 @@ export interface MailFactBackfillJob {
   readonly finished_at?: number;
 }
 
-/** `mail_fact.backfill.get`: the running or last job, and how far back mail
- *  is kept — the period a backfill can reach. */
+/** `mail_fact.backfill.get`: the running or last job, and how far back the
+ *  stored mail reaches — the periods a backfill offers. */
 export interface MailFactBackfillState {
   readonly job: MailFactBackfillJob | null;
-  /** The longest any mailbox keeps mail, in days. */
+  /** D-413 slice 4 — how many days back the oldest stored email is, a day at least (before: the longest any mailbox
+   *  kept mail, which since D-403 says nothing). A longer period is taken, and reads what there is. */
   readonly max_days: number;
+  /** D-413 slice 4 — the oldest stored email's date; absent when no mailbox holds any (and from an older server). */
+  readonly oldest_at?: number;
 }
 
 // ────────────────────────────────────────────────────────────────

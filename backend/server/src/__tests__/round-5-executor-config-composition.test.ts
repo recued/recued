@@ -151,6 +151,8 @@ const alwaysKernelKeys = [
   'customerRefundApply',
   'customerRefundCorrect',
   'customerInvoiceCredit',
+  // D-410 slice 3 — the AI automation service, as the payment services are.
+  'aiAutomationHand',
   'preapprovalRequest',
   'mailDraft',
   'kitchenDraftImport',

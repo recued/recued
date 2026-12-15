@@ -12,8 +12,10 @@ import type { DiscoverQuery } from './discover-model.js';
 import { makeUpdateVersionResolver } from './update-versions.js';
 import {
   DISCOVER_PANEL_STYLES,
+  DISCOVER_PANEL_SEARCH_ATTR,
   mountDiscoverPanel,
   type DiscoverBadge,
+  type DiscoverInstallOutcome,
   type DiscoverPanelMount,
 } from './discover-panel.js';
 import {
@@ -53,6 +55,12 @@ import {
   type MailTemplateInstallOutcome,
 } from '@recued/contracts';
 import { serializeShellRoute } from '../shell/route.js';
+import {
+  focusListTarget,
+  readListScroll,
+  restoreListScroll,
+  type ListScrollPosition,
+} from '../shell/list-preview-continuity.js';
 
 /** `recipe.installBySlug` caller (the registry result shape). */
 export type RecipeInstallBySlugCaller = (slug: string) => Promise<{
@@ -110,10 +118,18 @@ export type RecipePackInstallCaller = (args: {
   install_scope?: InstallGrantSelection;
 }) => Promise<{ result: { ok: boolean; failure?: { message?: string } } }>;
 
+export interface RecipeDiscoveryBrowseState {
+  query: DiscoverQuery;
+  filtersOpen: boolean;
+  focusedId: string | null;
+  scroll: ListScrollPosition;
+}
+
 export interface MountRecipeDiscoveryOptions {
   host: HTMLElement;
   document?: Document;
   scrollRoot?: HTMLElement;
+  initialBrowse?: RecipeDiscoveryBrowseState;
   installBySlug: RecipeInstallBySlugCaller;
   listInstalled: RecipeInstalledListCaller;
   /** Deps box (owner: "combine with the consent dialog + install missing
@@ -210,6 +226,7 @@ export const mountRecipeDiscovery = (
   dispose: () => void;
   panel: DiscoverPanelMount;
   dialog: RecipeInstallDialogMount | null;
+  captureBrowseState(): RecipeDiscoveryBrowseState;
   /** Return-visit refresh — re-run the current query + re-read roster versions. */
   refresh: () => void;
 } => {
@@ -218,6 +235,9 @@ export const mountRecipeDiscovery = (
     throw new Error('mountRecipeDiscovery: no document available — pass opts.document');
   }
   ensureDiscoverStyles(doc);
+  const scrollRoot = opts.scrollRoot ?? opts.host;
+  let filtersOpen = opts.initialBrowse?.filtersOpen ?? false;
+  let disposed = false;
 
   const fetchCatalog = opts.fetchCatalog
     ?? ((origin?: string) => fetchRecipeCatalog(origin !== undefined ? { origin } : {}));
@@ -247,6 +267,7 @@ export const mountRecipeDiscovery = (
 
   let recipeCatalog: CatalogRecipeRow[] = [];
   let packCatalog: CatalogPackRow[] = [];
+  let packCatalogLoaded = false;
   const initialInstallPending = opts.initialInstallRecipeId ?? null;
   const fetchBundleCatalog = async (): Promise<CatalogResult<CatalogRecipeRow>> => {
     const [recipesResult, packsResult] = await Promise.all([
@@ -259,6 +280,7 @@ export const mountRecipeDiscovery = (
     if (recipesResult.status === 'ok') {
       recipeCatalog = recipesResult.rows;
       packCatalog = packsResult.status === 'ok' ? packsResult.rows : [];
+      packCatalogLoaded = packsResult.status === 'ok';
     }
     return recipesResult;
   };
@@ -269,15 +291,11 @@ export const mountRecipeDiscovery = (
    *  once, on the first bundled-recipe install (or a deep-link install intent),
    *  not eagerly on every browse. In corpus mode it is already loaded, so this
    *  is a no-op. A failure is not memoised, so the next install retries. */
-  let bundleCorpusLoad: Promise<void> | null = null;
-  const ensureBundleCorpus = (): Promise<void> => {
-    if (recipeCatalog.length > 0) return Promise.resolve();
-    if (bundleCorpusLoad === null) {
-      bundleCorpusLoad = fetchBundleCatalog().then((r) => {
-        if (r.status !== 'ok') bundleCorpusLoad = null;
-      });
-    }
-    return bundleCorpusLoad;
+  let bundleCorpusLoad: Promise<CatalogResult<CatalogRecipeRow>> | null = null;
+  const ensureBundleCorpus = async (): Promise<void> => {
+    if (recipeCatalog.length > 0 && packCatalogLoaded) return;
+    bundleCorpusLoad ??= fetchBundleCatalog().finally(() => { bundleCorpusLoad = null; });
+    await bundleCorpusLoad;
   };
 
   /** Carrier membership, topped up from the per-pack install artifact.
@@ -304,18 +322,19 @@ export const mountRecipeDiscovery = (
     const candidate = packCatalog.find((p) => p.slug === slug);
     if (candidate === undefined) return parsed;
 
-    if (!carrierRefs.has(slug)) {
-      carrierRefs.set(slug, await fetchPackRecipeRefs(slug, opts.origin !== undefined ? { origin: opts.origin } : {}));
-    }
-    const refs = carrierRefs.get(slug) ?? [];
+    const refs = carrierRefs.get(slug)
+      ?? await fetchPackRecipeRefs(slug, opts.origin !== undefined ? { origin: opts.origin } : {});
     if (refs.length === 0) return parsed;
     // Re-run the SAME resolver against a catalog whose carrier now carries its
     // real membership — the ambiguity and identity checks still apply.
-    return resolveRecipeBundleInstallPack(
+    const resolved = resolveRecipeBundleInstallPack(
       row,
       recipeCatalog,
       packCatalog.map((p) => (p.slug === slug ? { ...p, recipe_refs: refs } : p)),
     );
+    if (resolved.status === 'resolved') carrierRefs.set(slug, refs);
+    else carrierRefs.delete(slug);
+    return resolved;
   };
 
   // Installed-version index — refreshed from `recipe.list`.
@@ -342,8 +361,24 @@ export const mountRecipeDiscovery = (
   let dialog: RecipeInstallDialogMount | null = null;
   let programDialog: CliGrantDialogMount | null = null;
 
+  /** The install, or `cancelled` when the owner cancelled it at the warning of
+   *  what the recipe would let an AI automation's records start (D-410 ruling
+   *  17): it was never sent. The install is called with no signal of its own, so
+   *  nothing else ends it as `aborted`. */
+  const installOrCancel = async (
+    recipeId: string,
+  ): Promise<Awaited<ReturnType<RecipeInstallBySlugCaller>>['result'] | 'cancelled'> => {
+    try {
+      return (await opts.installBySlug(recipeId)).result;
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === 'aborted') return 'cancelled';
+      throw error;
+    }
+  };
+
   const oneClickInstall = async (recipeId: string) => {
-    const { result } = await opts.installBySlug(recipeId);
+    const result = await installOrCancel(recipeId);
+    if (result === 'cancelled') return { ok: false, cancelled: true };
     if (result.ok) {
       void refreshInstalled();
       const notice = mailTemplateInstallNotice(result.mail_templates);
@@ -360,13 +395,15 @@ export const mountRecipeDiscovery = (
    *  couldn't find it). */
   const runRecipeInstall = async (
     row: CatalogRecipeRow,
-  ): Promise<{ ok: boolean; message?: string; handedOff?: boolean }> => {
+  ): Promise<DiscoverInstallOutcome> => {
+    if (disposed) return { ok: false, cancelled: true };
     if (row.recipe_bundle !== undefined) {
       // The key directly names the only legal install entry. Verify that
       // current catalog membership before handing off; never bypass the pack
       // when its row is absent, duplicated, malformed, or versioned behind a
       // current declaring recipe.
       const carrier = await bundleCarrierAsync(row);
+      if (disposed) return { ok: false, cancelled: true };
       if (carrier.status === 'resolved') {
         openPack(carrier.pack.slug);
         return { ok: true, handedOff: true };
@@ -388,6 +425,7 @@ export const mountRecipeDiscovery = (
         // and this also closes the mount-time load race (a click before the
         // roster loaded would else see every dep as unknown).
         await refreshRoster();
+        if (disposed) return { ok: false, cancelled: true };
         const resolved = resolveRecipeDeps(required, roster);
         // Only open the dialog when a dep is actually MISSING; an
         // all-installed-deps recipe stays one-click. When it opens, it discloses
@@ -412,6 +450,7 @@ export const mountRecipeDiscovery = (
   const panel = mountDiscoverPanel<CatalogRecipeRow>({
     host: opts.host,
     document: doc,
+    scrollRoot,
     spec: recipeSpec,
     fetchCatalog: fetchBundleCatalog,
     ...(searchFn !== undefined
@@ -432,6 +471,22 @@ export const mountRecipeDiscovery = (
     description: (r) => r.description,
     badges: recipeBadges,
     metaLine: recipeMeta,
+    compactFilters: true,
+    initialFiltersOpen: filtersOpen,
+    onFiltersOpenChange: open => { filtersOpen = open; },
+    ...(opts.initialBrowse === undefined ? {} : { initialQuery: opts.initialBrowse.query }),
+    previewFacts: (row) => {
+      const packs = recipeRequiredPacks(row);
+      return [
+        { label: 'Publisher', value: row.publisher_id },
+        { label: 'Version', value: 'v' + row.version },
+        ...(row.recipe_bundle === undefined ? [] : [{ label: 'Workflow pack', value: row.recipe_bundle }]),
+        ...(packs.length === 0 ? [] : [{
+          label: 'Required packs',
+          value: packs.map(pack => pack.pack_ref + (pack.min_version === undefined ? '' : ' v' + pack.min_version + '+')).join(', '),
+        }]),
+      ];
+    },
     // No `type` filter group — the column was dropped in migration 002 and is
     // absent from the catalog payload, so the facet never produced a value.
     filterGroups: [
@@ -500,17 +555,25 @@ export const mountRecipeDiscovery = (
       host: opts.host,
       document: doc,
       installPack: async (slug, requires, installScope) => {
-        const { result } = await installPack({
-          slug,
-          granted_permissions: requires,
-          ...(installScope !== undefined ? { install_scope: installScope } : {}),
-        });
+        let result: Awaited<ReturnType<RecipePackInstallCaller>>['result'];
+        try {
+          ({ result } = await installPack({
+            slug,
+            granted_permissions: requires,
+            ...(installScope !== undefined ? { install_scope: installScope } : {}),
+          }));
+        } catch (error) {
+          // D-410 ruling 17 — cancelled at the warning of what it would let an AI automation's records start.
+          if ((error as { code?: unknown } | null)?.code === 'aborted') return { ok: false, cancelled: true };
+          throw error;
+        }
         return result.ok
           ? { ok: true }
           : { ok: false, ...(result.failure?.message !== undefined ? { message: result.failure.message } : {}) };
       },
       installRecipe: async (recipeId) => {
-        const { result } = await opts.installBySlug(recipeId);
+        const result = await installOrCancel(recipeId);
+        if (result === 'cancelled') return { ok: false, cancelled: true };
         return result.ok ? { ok: true } : { ok: false, message: result.failure.message };
       },
       onInstalled: () => {
@@ -528,6 +591,28 @@ export const mountRecipeDiscovery = (
   }
 
   void refreshInstalled();
+
+  const initialBrowse = opts.initialBrowse;
+  if (initialBrowse !== undefined) {
+    const activeAtMount = doc.activeElement;
+    const restoreBrowse = () => {
+      if (disposed || doc.activeElement !== activeAtMount) return;
+      restoreListScroll(scrollRoot, initialBrowse.scroll);
+      if (initialBrowse.focusedId === null || !panel.focusAction(initialBrowse.focusedId)) {
+        focusListTarget(panel.controls.querySelector<HTMLElement>(`[${DISCOVER_PANEL_SEARCH_ATTR}]`));
+      }
+    };
+    void panel.whenLoaded().then(() => {
+      const view = doc.defaultView;
+      // Finish the browser's history scroll and let the restored results lay out
+      // before applying the catalogue's own scroll position and focus.
+      if (view?.requestAnimationFrame !== undefined) {
+        view.requestAnimationFrame(() => view.requestAnimationFrame(restoreBrowse));
+      } else {
+        restoreBrowse();
+      }
+    });
+  }
 
   if (initialInstallPending !== null) {
     const recipeId = initialInstallPending;
@@ -563,6 +648,15 @@ export const mountRecipeDiscovery = (
   return {
     panel,
     dialog,
+    captureBrowseState: () => {
+      const origin = panel.getPreviewOrigin();
+      return {
+        query: panel.getQuery(),
+        filtersOpen,
+        focusedId: origin?.id ?? null,
+        scroll: origin?.scroll ?? readListScroll(scrollRoot),
+      };
+    },
     /** A return visit to Discover — re-run the current query AND force-refresh
      *  the roster's catalogue versions, so an upgrade published upstream since
      *  the last visit (no local install/uninstall to trigger a broadcast) still
@@ -573,6 +667,7 @@ export const mountRecipeDiscovery = (
       void refreshInstalled(true);
     },
     dispose: () => {
+      disposed = true;
       for (const u of unsubs) {
         try {
           u();

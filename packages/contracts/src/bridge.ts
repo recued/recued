@@ -40,10 +40,16 @@ export const readBrowserClickPoint = (value: unknown): BrowserClickPoint | undef
   return { x, y };
 };
 
+export const BROWSER_AUXILIARY_BUTTONS = ['middle', 'right'] as const;
+export type BrowserAuxiliaryButton = typeof BROWSER_AUXILIARY_BUTTONS[number];
+
+export const readBrowserAuxiliaryButton = (value: unknown): BrowserAuxiliaryButton | undefined =>
+  value === 'middle' || value === 'right' ? value : undefined;
+
 export const BROWSER_CLICK_MODIFIERS = ['Control', 'Alt', 'Shift', 'Meta'] as const;
 export type BrowserClickModifier = typeof BROWSER_CLICK_MODIFIERS[number];
 
-/** The keys held for the duration of a click gesture. */
+/** The keys held for the duration of a browser gesture. */
 export const readBrowserClickModifiers = (value: unknown): readonly BrowserClickModifier[] | undefined => {
   if (!Array.isArray(value) || value.length === 0 || value.length > BROWSER_CLICK_MODIFIERS.length) return undefined;
   const held = new Set(value);
@@ -93,6 +99,8 @@ export type BridgeAction =
    *  Bridge runs against whichever tab matches the site, and checks only once.
    *  `apps/bridge/src/actions/page-wait.ts`. */
   | 'wait_for_element'
+  /** Wait for an observed native player's uninterrupted playback at normal speed. */
+  | 'wait_for_playback'
   /** D-335 slice H — one table in the document `args.page` names: a `<table>`
    *  or an ARIA table or grid, by `args.selector` or `args.ref`, else the first
    *  shown. `{ page, url, title, columns, rows, truncated }`: the text a person
@@ -116,15 +124,23 @@ export type BridgeAction =
    *  screenshots" in the side panel, never in the manifest's host permissions.
    *  Without it the Bridge refuses before any tab moves, naming the switch. */
   | 'screenshot_page'
+  /** Read the current decoded frame of one observed, paused video. Uses the
+   * screenshot grant and the existing document's access to its media. */
+  | 'capture_video_frame'
+  | 'capture_video_frame_ocr'
+  /** Seek one bound paused video and capture that position for local OCR. */
+  | 'seek_video_frame_ocr'
   /** D-335 slice J (2026-11-04) — sends the form an element is in, as pressing
    *  Enter in it would: its default button is clicked, else the form is
    *  submitted with its own handlers and checks. With `args.value`, types it into
    *  the element first, in the same script, so a page that rebuilds its form
    *  once the field has focus (Wikipedia's search does) is sent before it can.
    *  Named like a write by ref: `args.page` with `args.ref`, or `args.selector`.
-   *  `{ submitted, filled?, page, url, title, moved, challenge? }`, the page as
-   *  the tab shows it once it settles, as a click answers; `args.watch_ms` is
-   *  how long to watch for the page to move on, as for a click.
+   *  `submitted` records that the trusted native form submission proceeded. `submit_attempted`
+   *  records activation when the browser's submission is unconfirmed or blocked.
+   *  `form_dialog_closed` records a native dialog submission that closed its dialog.
+   *  `form_navigation_local` records a form navigation that committed in the same document. The answer includes `filled`
+   *  when it typed first and a view of the page after activation. `args.watch_ms` sets how long to observe it.
    *  `apps/bridge/src/actions/page-fields.ts`. */
   | 'submit'
   /** D-335 slice L (2026-11-04) — types `args.value` into a field that suggests as you type, then
@@ -210,8 +226,12 @@ export const BRIDGE_ACTIONS: ReadonlyArray<BridgeAction> = [
   'list_tabs',
   'open_tab',
   'wait_for_element',
+  'wait_for_playback',
   'read_table',
   'screenshot_page',
+  'capture_video_frame',
+  'capture_video_frame_ocr',
+  'seek_video_frame_ocr',
   'submit',
   'pick',
   'reread',
@@ -258,22 +278,35 @@ export const bridgeRunsAction = (
  *  write with no selector "requires selector argument". */
 export const bridgeRunsCommand = (
   profile: Pick<BridgeCapabilityProfile, 'supported_actions' | 'guarded_links' | 'structural_reads' | 'row_checks'
-    | 'card_rows' | 'settled_reads' | 'long_waits' | 'horizontal_scroll' | 'generated_download_wait' | 'double_click' | 'point_click'
-    | 'modified_click' | 'file_drop'
-    | 'text_paste'>,
+    | 'card_rows' | 'settled_reads' | 'settled_table_reads' | 'long_waits' | 'horizontal_scroll' | 'generated_download_wait' | 'double_click' | 'triple_click' | 'point_click' | 'point_wheel'
+    | 'modified_click' | 'middle_click' | 'right_click' | 'modified_wheel' | 'modified_drag' | 'file_drop'
+    | 'text_paste' | 'scroll_positioning' | 'controlled_region_read'>,
   action: BridgeAction,
   args: Record<string, unknown>,
 ): boolean => bridgeRunsAction(profile, action)
   && (action !== 'scroll' || !isHorizontalScrollDirection(args.to) || profile.horizontal_scroll === true)
+  && (action !== 'scroll' || args.percent === undefined && args.viewports === undefined
+    || profile.scroll_positioning === true && args.screen === undefined
+      && readBridgeScrollAmount(args.percent, args.viewports, args.to) !== undefined)
   && (args.download_wait_ms === undefined || action === 'click' && profile.generated_download_wait === true)
-  && (args.click_count === undefined || action === 'click' && args.click_count === 2 && profile.double_click === true)
+  && (args.click_count === undefined || action === 'click'
+    && (args.click_count === 2 && profile.double_click === true || args.click_count === 3 && profile.triple_click === true))
   && (args.click_point === undefined || action === 'click' && profile.point_click === true && readBrowserClickPoint(args.click_point) !== undefined)
+  && (args.click_button === undefined || action === 'click'
+    && (args.click_button === 'middle' && profile.middle_click === true || args.click_button === 'right' && profile.right_click === true)
+    && args.click_count === undefined && args.click_modifiers === undefined && args.navigation_guard === undefined && args.download_wait_ms === undefined)
+  && (args.wheel_point === undefined || action === 'wheel' && profile.point_wheel === true && readBrowserClickPoint(args.wheel_point) !== undefined)
+  && (args.wheel_modifiers === undefined || action === 'wheel' && profile.modified_wheel === true
+    && readBrowserClickModifiers(args.wheel_modifiers) !== undefined)
+  && (args.drag_modifiers === undefined || action === 'drag' && profile.modified_drag === true
+    && readBrowserClickModifiers(args.drag_modifiers) !== undefined)
   && (args.click_modifiers === undefined || action === 'click' && profile.modified_click === true
     && args.navigation_guard === undefined && readBrowserClickModifiers(args.click_modifiers) !== undefined)
   && (args.delivery === undefined
     || action === 'fill' && args.delivery === 'paste' && profile.text_paste === true
     || (action === 'upload_file' || action === 'upload_files') && args.delivery === 'drop' && profile.file_drop === true)
   && (args.navigation_guard === undefined || action === 'click' && profile.guarded_links === true)
+  && (args.controlled_by === undefined || action === 'wait_for_element' && profile.controlled_region_read === true)
   // D-402 slice G — a click or typing named by the row it sits in needs a Bridge that checks the row
   // again at the step: an older one drops the argument and acts on the element alone.
   && (args.within === undefined || (action === 'click' || action === 'fill' || action === 'submit') && profile.row_checks === true)
@@ -285,7 +318,8 @@ export const bridgeRunsCommand = (
   && (Math.max(Number(args.watch_ms ?? 0), Number(args.send_watch_ms ?? 0)) <= BRIDGE_SHORT_WAIT_MAX_MS || profile.long_waits === true)
   && (args.preserve_structure !== true || ['inspect', 'reread'].includes(action) && profile.structural_reads === true)
   // 2026-11-20 — a read asked to settle needs a Bridge that waits: an older one ignores the argument and reads at once.
-  && (args.settle_ms === undefined || ['inspect', 'reread'].includes(action) && profile.settled_reads === true)
+  && (args.settle_ms === undefined || (action === 'read_table' ? profile.settled_table_reads === true
+    : ['inspect', 'reread'].includes(action) && profile.settled_reads === true))
   && (action === 'inspect' || action === 'describe' || (args.page === undefined && args.ref === undefined)
     || bridgeRunsAction(profile, 'describe'));
 
@@ -306,7 +340,84 @@ export const BRIDGE_INSPECT_MAX_VALUE_CHARS = 2_000;
  *  bytes of JSON (`\u001f`), so 600,000 of them always fit. */
 export const BRIDGE_INSPECT_CEILING_CHARS = 600_000;
 /** The keys of an `inspect` answer. */
-export const BRIDGE_INSPECT_OUTPUT_KEYS = ['page', 'url', 'title', 'html', 'truncated', 'selector_matches', 'selected_index'] as const;
+export const BRIDGE_INSPECT_OUTPUT_KEYS = ['page', 'url', 'title', 'html', 'truncated', 'selector_matches', 'selected_index',
+  'document_response_status'] as const;
+export const BRIDGE_FORM_DATA_OUTPUT_KEYS = ['page', 'url', 'title', 'form_data', 'form_controls', 'control_name'] as const;
+export const BRIDGE_TRANSCRIPT_OUTPUT_KEYS = ['page', 'url', 'title', 'transcript'] as const;
+
+export interface BridgeMediaTranscript {
+  label?: string;
+  source?: string;
+  media_kind?: 'audio' | 'video';
+  paused?: boolean;
+  tracks: Array<{
+    label: string;
+    language: string;
+    kind: 'captions' | 'subtitles';
+    state: 'ready' | 'loading' | 'failed';
+    cue_count: number;
+  }>;
+  cues: Array<{ track: number; start_seconds: number; end_seconds: number | null; text: string }>;
+  from: number;
+  available_cues: number;
+  omitted_cues: number;
+  next_from?: number;
+  tracks_truncated: boolean;
+  complete: boolean;
+}
+
+export const isBridgeMediaTranscript = (value: unknown): value is BridgeMediaTranscript => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { label, source, media_kind, paused, tracks, cues, from, available_cues, omitted_cues,
+    next_from, tracks_truncated, complete } = value as BridgeMediaTranscript;
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+  if ((label !== undefined && typeof label !== 'string') || (source !== undefined && typeof source !== 'string')
+    || (media_kind !== undefined && media_kind !== 'audio' && media_kind !== 'video')
+    || (paused !== undefined && typeof paused !== 'boolean')
+    || typeof tracks_truncated !== 'boolean' || typeof complete !== 'boolean'
+    || !count(from) || !count(available_cues) || !count(omitted_cues)
+    || !Array.isArray(tracks) || tracks.length > 32 || !Array.isArray(cues)) return false;
+  if (!tracks.every(track => track && typeof track.label === 'string' && typeof track.language === 'string'
+    && (track.kind === 'captions' || track.kind === 'subtitles')
+    && ['ready', 'loading', 'failed'].includes(track.state) && count(track.cue_count))
+    || tracks.reduce((sum, track) => sum + track.cue_count, 0) !== available_cues) return false;
+  if (!cues.every(cue => cue && count(cue.track) && cue.track < tracks.length && typeof cue.text === 'string'
+    && Number.isFinite(cue.start_seconds) && (cue.end_seconds === null
+      || Number.isFinite(cue.end_seconds) && cue.end_seconds >= cue.start_seconds))) return false;
+  const end = Math.min(from, available_cues) + cues.length + omitted_cues;
+  if (end > available_cues || next_from !== (end < available_cues ? end : undefined) || next_from === from) return false;
+  return complete === (from === 0 && next_from === undefined && omitted_cues === 0 && !tracks_truncated
+    && tracks.length > 0 && tracks.every(track => track.state === 'ready'));
+};
+
+export interface BridgeFormData {
+  entries: Array<{ name: string; value: string }>;
+  complete: boolean;
+}
+export const isBridgeFormData = (value: unknown): value is BridgeFormData => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { entries, complete } = value as Record<string, unknown>;
+  return Object.keys(value).length === 2 && typeof complete === 'boolean' && Array.isArray(entries)
+    && entries.every(entry => entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+      && Object.keys(entry).length === 2 && typeof entry.name === 'string' && entry.name.length > 0 && typeof entry.value === 'string');
+};
+
+export interface BridgeFormControls {
+  items: Array<{ name: string; type: string; disabled: boolean; selector?: string }>;
+  complete: boolean;
+}
+export const isBridgeFormControls = (value: unknown): value is BridgeFormControls => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { items, complete } = value as Record<string, unknown>;
+  return Object.keys(value).length === 2 && typeof complete === 'boolean' && Array.isArray(items) && items.length <= 64
+    && items.every(item => item !== null && typeof item === 'object' && !Array.isArray(item)
+      && Object.keys(item).length === (item.selector === undefined ? 3 : 4)
+      && typeof item.name === 'string' && item.name.length > 0 && item.name.length <= 160
+      && typeof item.type === 'string' && item.type.length > 0 && item.type.length <= 32
+      && typeof item.disabled === 'boolean'
+      && (item.selector === undefined || typeof item.selector === 'string'
+        && item.selector.startsWith('#') && item.selector.length > 1 && item.selector.length <= 161));
+};
 /** The keys of a `describe` answer. */
 export const BRIDGE_DESCRIBE_OUTPUT_KEYS = ['page', 'url', 'title', 'role', 'label', 'protected'] as const;
 /** The keys of a `list_tabs` answer, and the most tabs it lists. */
@@ -325,30 +436,41 @@ export const BRIDGE_OPEN_OUTPUT_KEYS = ['page', 'url', 'title'] as const;
  *  Slice K adds `problem`: the text of an error message the click led to, one the page did not
  *  show before it (or, on a page it loaded, one a form's answer shows). `failed`: `args.fail`
  *  (`{ selector, text? }`, the step's `fail_when` on the page) showed while the Bridge watched.
- *  And `sent`: the element was a form's send button, so the click sent the form; with
- *  `args.send_watch_ms` the Bridge then watches that long for the page to move on, as for a
- *  sent form. A watch ends as soon as a CAPTCHA, a problem or the failure shows. */
+ *  `sent` records that a trusted native submit on the clicked control's form proceeded.
+ *  `submit_attempted` records activation when submission is unconfirmed or blocked.
+ *  `form_dialog_closed` records a native dialog submission that closed its dialog.
+ *  `form_navigation_local` records a form navigation that committed in the same document. Native
+ *  validation failures observed during the browser's submit default can supply `problem`. A prepared
+ *  submitter or an observed submit event can extend the watch with `args.send_watch_ms`.
+ *  A watch ends as soon as a CAPTCHA, a problem or the failure shows.
+ *  `opened_tabs` holds the readable tabs Chrome observed opening during the action.
+ *  `destination_tab` holds a readable existing tab that received the link navigation.
+ *  `frame_ready` confirms the requested readiness check inside the verified inline action document. */
 export const BRIDGE_CLICK_OUTPUT_KEYS = ['clicked', 'page', 'url', 'title', 'moved', 'challenge', 'problem', 'failed',
-  'sent', 'acted_on'] as const;
+  'sent', 'submit_attempted', 'form_dialog_closed', 'form_navigation_local', 'acted_on',
+  'opened_tabs', 'destination_tab', 'frame_ready'] as const;
 /** Optional private click output. The server stores the generated file before returning the click result. */
 export const BRIDGE_GENERATED_DOWNLOAD_KEY = 'generated_download';
 /** Optional private click output for a set of files, with one shared Bridge file byte budget. */
 export const BRIDGE_GENERATED_DOWNLOADS_KEY = 'generated_downloads';
-/** D-335 slice J — the keys of a `fill` answer: `filled`, and `challenge` when the page shows a
- *  CAPTCHA nobody has solved once the text is in (a sign-in form with one cannot be sent). */
-export const BRIDGE_FILL_OUTPUT_KEYS = ['filled', 'challenge', 'acted_on'] as const;
+/** A fill can confirm a selection already matched without dispatching an input event. */
+export const BRIDGE_FILL_OUTPUT_KEYS = ['filled', 'challenge', 'acted_on', 'selection_unchanged'] as const;
 export const BRIDGE_PASTE_OUTPUT_KEYS = ['pasted', 'challenge', 'acted_on'] as const;
 export const BRIDGE_TEXT_MAX_CHARS = 20_000;
-/** D-335 slice J — the keys of a `submit` answer: `submitted` (and `filled` when it typed first),
- *  and the page the tab shows once it settles, as a click answers (slice K: with `problem` and
- *  `failed`). */
-export const BRIDGE_SUBMIT_OUTPUT_KEYS = ['submitted', 'filled', 'page', 'url', 'title', 'moved', 'challenge', 'problem',
-  'failed', 'acted_on'] as const;
+/** A submit answer carries submission evidence and the view after activation.
+ *  An attempted submission may report a native activation validation failure in `problem`.
+ *  A response in a separate tab is carried in `opened_tabs`. */
+export const BRIDGE_SUBMIT_OUTPUT_KEYS = ['submitted', 'submit_attempted', 'form_dialog_closed', 'form_navigation_local',
+  'filled', 'page', 'url', 'title', 'moved', 'challenge', 'problem',
+  'failed', 'acted_on', 'opened_tabs', 'frame_ready'] as const;
 /** D-335 slice U — the keys of a `press` answer: `pressed` (the key as read), then as a click
- *  answers; `sent` when Enter sent the form, `selected_text` after a text selection shortcut,
- *  and `focused` for the observed label after Tab. */
+ *  answers, including the same form evidence. `problem` records observed validation
+ *  during native submit activation, `selected_text` after a text selection shortcut,
+ *  and `focused` for the observed label after Tab. An observed submit can extend the
+ *  watch with `args.send_watch_ms`. */
 export const BRIDGE_PRESS_OUTPUT_KEYS = ['pressed', 'page', 'url', 'title', 'moved', 'challenge', 'problem', 'failed',
-  'sent', 'acted_on', 'selected_text', 'focused'] as const;
+  'sent', 'submit_attempted', 'form_dialog_closed', 'form_navigation_local', 'acted_on', 'selected_text', 'focused',
+  'opened_tabs', 'destination_tab', 'frame_ready'] as const;
 
 /** D-335 slice W — `acted_on`, in a `click`, `fill`, `submit`, `press` or `pick` answer by page handle: the element
  *  acted on, as the Bridge read it just before (the page's address and title, its role and label as an ask names it,
@@ -393,6 +515,22 @@ export const BRIDGE_SCROLL_TO = ['next', 'previous', 'top', 'bottom', 'left', 'r
 export type BridgeScrollTo = typeof BRIDGE_SCROLL_TO[number];
 export const isHorizontalScrollDirection = (to: unknown): to is 'left' | 'right' => to === 'left' || to === 'right';
 
+export type BridgeScrollAmount =
+  | { percent: number; viewports?: never; to?: never }
+  | { percent?: never; viewports: number; to: 'next' | 'previous' };
+
+export const readBridgeScrollAmount = (percent: unknown, viewports: unknown, to: unknown): BridgeScrollAmount | undefined => {
+  if (typeof percent === 'number' && Number.isFinite(percent) && percent >= 0 && percent <= 100
+    && viewports === undefined && to === undefined) {
+    return { percent };
+  }
+  if (percent === undefined && typeof viewports === 'number' && Number.isFinite(viewports) && viewports > 0
+    && (to === undefined || to === 'next' || to === 'previous')) {
+    return { viewports, to: to ?? 'next' };
+  }
+  return undefined;
+};
+
 /** D-335 slice X — the keys of a `navigate`, `go_back` or `reload_page` answer: the page the tab
  *  then shows. */
 export const BRIDGE_NAVIGATE_OUTPUT_KEYS = ['page', 'url', 'title'] as const;
@@ -407,16 +545,26 @@ export const BRIDGE_WHEEL_MAX_PIXELS = 10_000;
 export interface BrowserWheelGesture {
   readonly direction: typeof BRIDGE_WHEEL_DIRECTIONS[number];
   readonly pixels: number;
+  readonly point?: BrowserClickPoint;
+  readonly modifiers?: readonly BrowserClickModifier[];
 }
 
-export const readBrowserWheelGesture = (direction: unknown, pixels: unknown): BrowserWheelGesture | undefined => {
+export const readBrowserWheelGesture = (
+  direction: unknown, pixels: unknown, point?: unknown, modifiers?: unknown,
+): BrowserWheelGesture | undefined => {
   if (!(BRIDGE_WHEEL_DIRECTIONS as readonly unknown[]).includes(direction)) return undefined;
   const distance = pixels === undefined ? BRIDGE_WHEEL_DEFAULT_PIXELS : pixels;
   if (typeof distance !== 'number' || !Number.isSafeInteger(distance) || distance < 1 || distance > BRIDGE_WHEEL_MAX_PIXELS) return undefined;
-  return { direction: direction as BrowserWheelGesture['direction'], pixels: distance };
+  const position = readBrowserClickPoint(point);
+  const held = readBrowserClickModifiers(modifiers);
+  if (point !== undefined && position === undefined || modifiers !== undefined && held === undefined) return undefined;
+  return { direction: direction as BrowserWheelGesture['direction'], pixels: distance,
+    ...(position !== undefined ? { point: position } : {}), ...(held !== undefined ? { modifiers: held } : {}) };
 };
 
-export const BRIDGE_DRAG_OUTPUT_KEYS = ['dropped', 'page', 'url', 'title', 'moved'] as const;
+export const BRIDGE_DRAG_OUTPUT_KEYS = [
+  'dropped', 'selected', 'resized', 'adjusted', 'dragged', 'drag_start_cancelled', 'page', 'url', 'title', 'moved',
+] as const;
 export const BRIDGE_SEEK_OUTPUT_KEYS = ['seeked_to', 'paused', 'acted_on'] as const;
 
 /** D-335 slice U — a key to press, with its modifiers, as a page's handlers see it in a
@@ -581,6 +729,7 @@ export const BRIDGE_WAIT_MAX_MS = 30_000;
  *  `args.problems`, for an error message the step before led to (`problem`, its text). A Bridge
  *  answers them only when asked. */
 export const BRIDGE_WAIT_OUTPUT_KEYS = ['page', 'url', 'title', 'found', 'waited_ms', 'failed', 'problem', 'match_counts'] as const;
+export const BRIDGE_PLAYBACK_WAIT_OUTPUT_KEYS = ['page', 'url', 'title', 'found', 'waited_ms', 'playback', 'playback_results', 'playback_checkpoint'] as const;
 /** D-335 slice H — the most rows one `read_table` answers. Its cells share
  *  inspect's budget: at most {@link BRIDGE_INSPECT_MAX_CHARS} characters in all,
  *  and at most {@link BRIDGE_INSPECT_MAX_VALUE_CHARS} in one cell. A table that
@@ -600,8 +749,162 @@ export const isBridgeTableSort = (value: unknown): value is BridgeTableSort => {
     && (direction === 'ascending' || direction === 'descending' || direction === 'other');
 };
 
-/** The keys of a `read_table` answer, including optional observed sort. */
-export const BRIDGE_TABLE_OUTPUT_KEYS = ['page', 'url', 'title', 'columns', 'rows', 'truncated', 'sort'] as const;
+/** Declared totals refer to the full table, including its header rows.
+ *  -1 is an explicitly unknown total. Index arrays parallel the returned
+ *  rows and columns. Text labels parallel their numeric indices, with null
+ *  entries where the observed position has no unambiguous label. */
+export interface BridgeTablePositions {
+  total_rows?: number;
+  total_columns?: number;
+  row_indices?: Array<number | null>;
+  column_indices?: number[];
+  row_index_texts?: Array<string | null>;
+  column_index_texts?: Array<string | null>;
+}
+
+export const isBridgeTablePositions = (value: unknown, rows: number, columns: number): value is BridgeTablePositions => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length === 0 || keys.some(key => !['total_rows', 'total_columns', 'row_indices', 'column_indices',
+    'row_index_texts', 'column_index_texts'].includes(key))) return false;
+  const { total_rows, total_columns, row_indices, column_indices, row_index_texts, column_index_texts } = value as Record<string, unknown>;
+  const total = (count: unknown): count is number => typeof count === 'number' && Number.isSafeInteger(count) && count >= -1;
+  const ordered = (indices: unknown, length: number, count: unknown, nullable: boolean): boolean => {
+    if (!Array.isArray(indices) || indices.length !== length) return false;
+    let last = 0;
+    return indices.every(index => {
+      if (nullable && index === null) return true;
+      if (!Number.isSafeInteger(index) || index <= last || total(count) && count >= 0 && index > count) return false;
+      last = index;
+      return true;
+    }) && last > 0;
+  };
+  const alignedText = (labels: unknown, indices: unknown, length: number): boolean =>
+    Array.isArray(indices) && Array.isArray(labels) && labels.length === length && labels.some(label => label !== null)
+    && labels.every((label, i) => label === null || typeof indices[i] === 'number' && typeof label === 'string'
+      && label.trim() !== '' && label.length <= BRIDGE_INSPECT_MAX_VALUE_CHARS);
+  return (total_rows === undefined || total(total_rows)) && (total_columns === undefined || total(total_columns))
+    && (row_indices === undefined || ordered(row_indices, rows, total_rows, true))
+    && (column_indices === undefined || ordered(column_indices, columns, total_columns, false))
+    && (row_index_texts === undefined || alignedText(row_index_texts, row_indices, rows))
+    && (column_index_texts === undefined || alignedText(column_index_texts, column_indices, columns));
+};
+
+/** The keys of a `read_table` answer, including optional observed metadata. */
+export const BRIDGE_TABLE_OUTPUT_KEYS = ['page', 'url', 'title', 'columns', 'rows', 'truncated', 'sort', 'display_order', 'positions', 'cell_headers', 'grid_cells', 'grid_scroll', 'busy_wait_ms', 'navigation_links', 'cell_links', 'cell_link_urls', 'cell_link_url_column'] as const;
+
+/** An observed link in a displayed cell. Positions are one-based within the returned rows and columns. */
+export interface BridgeTableCellLink {
+  readonly row: number;
+  readonly column: number;
+  readonly label: string;
+  readonly ref: string;
+}
+
+export const BRIDGE_TABLE_CELL_LINK_LIMITS = { links: 16, label_chars: 120, json_chars: 1_600 };
+export const BRIDGE_TABLE_CELL_URL_LIMITS = { links: 16, url_chars: 640, json_chars: 2_400 };
+
+export interface BridgeTableCellUrl {
+  readonly row: number;
+  readonly column: number;
+  readonly url: string;
+}
+
+/** The one witnessed navigation column has one address for every returned row. */
+export const isBridgeTableCellUrlColumn = (column: unknown, links: readonly BridgeTableCellUrl[], rows: number): column is number =>
+  Number.isSafeInteger(column) && rows > 0 && links.length === rows
+  && links.every((link, index) => link.row === index + 1 && link.column === column);
+
+export const isBridgeTableCellLinks = (value: unknown, rows: number, columns: number): value is BridgeTableCellLink[] => {
+  const limits = BRIDGE_TABLE_CELL_LINK_LIMITS;
+  if (!Array.isArray(value) || value.length < 1 || value.length > limits.links) return false;
+  const positions = new Set<string>();
+  const refs = new Set<string>();
+  for (const link of value) {
+    if (!link || typeof link !== 'object' || Array.isArray(link) || Object.keys(link).length !== 4
+      || !Number.isSafeInteger(link.row) || link.row < 1 || link.row > rows
+      || !Number.isSafeInteger(link.column) || link.column < 1 || link.column > columns
+      || typeof link.label !== 'string' || !link.label.trim() || link.label.length > limits.label_chars
+      || typeof link.ref !== 'string' || !/^e[1-9]\d{0,8}$/u.test(link.ref) || refs.has(link.ref)) return false;
+    const position = String(link.row) + ':' + String(link.column);
+    if (positions.has(position)) return false;
+    positions.add(position);
+    refs.add(link.ref);
+  }
+  return JSON.stringify(value).length <= limits.json_chars;
+};
+
+/** Addresses name one displayed cell in the returned rows and columns. */
+export const isBridgeTableCellUrls = (value: unknown, rows: number, columns: number): value is BridgeTableCellUrl[] => {
+  const limits = BRIDGE_TABLE_CELL_URL_LIMITS;
+  if (!Array.isArray(value) || !value.length || value.length > limits.links) return false;
+  let previous = 0;
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || Object.keys(entry).length !== 3
+      || !Number.isSafeInteger(entry.row) || entry.row < 1 || entry.row > rows
+      || !Number.isSafeInteger(entry.column) || entry.column < 1 || entry.column > columns
+      || typeof entry.url !== 'string' || entry.url.length > limits.url_chars) return false;
+    const position = (entry.row - 1) * columns + entry.column;
+    if (position <= previous) return false;
+    previous = position;
+    try {
+      const url = new URL(entry.url);
+      if (url.href !== entry.url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) return false;
+    } catch { return false; }
+  }
+  return JSON.stringify(value).length <= limits.json_chars;
+};
+
+export interface BridgeTableNavigationLink {
+  readonly label: string;
+  readonly url: string;
+}
+
+export const BRIDGE_TABLE_NAVIGATION_LIMITS = { links: 6, label_chars: 120, url_chars: 640, json_chars: 1_200 };
+
+export const isBridgeTableNavigationLinks = (value: unknown): value is BridgeTableNavigationLink[] => {
+  const limits = BRIDGE_TABLE_NAVIGATION_LIMITS;
+  if (!Array.isArray(value) || value.length < 1 || value.length > limits.links) return false;
+  const addresses = new Set<string>();
+  for (const link of value) {
+    if (!link || typeof link !== 'object' || Object.keys(link).length !== 2
+      || typeof link.label !== 'string' || !link.label.trim() || link.label.length > limits.label_chars
+      || typeof link.url !== 'string' || link.url.length > limits.url_chars || addresses.has(link.url)) return false;
+    try {
+      const url = new URL(link.url);
+      if (url.href !== link.url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) return false;
+    } catch { return false; }
+    addresses.add(link.url);
+  }
+  return JSON.stringify(value).length <= limits.json_chars;
+};
+/** A bounded read stopped while the page still declared the table busy. */
+export const BRIDGE_TABLE_BUSY_DETAIL = 'table_busy';
+export const BRIDGE_TABLE_NOT_FOUND_MESSAGE = 'No table on the page matches.';
+
+/** One cell's explicitly associated header labels. Row and column address
+ *  the returned arrays in order, starting at 1. */
+export interface BridgeTableCellHeaders {
+  row: number;
+  column: number;
+  headers: string[];
+}
+
+export const isBridgeTableCellHeaders = (value: unknown, rows: number, columns: number): value is BridgeTableCellHeaders[] => {
+  if (!Array.isArray(value) || !value.length) return false;
+  let last = 0;
+  return value.every(entry => {
+    if (!entry || typeof entry !== 'object' || Object.keys(entry).length !== 3) return false;
+    const { row, column, headers } = entry as BridgeTableCellHeaders;
+    if (!Number.isSafeInteger(row) || row < 1 || row > rows || !Number.isSafeInteger(column) || column < 1 || column > columns
+      || !Array.isArray(headers) || headers.length < 1 || headers.length > 16
+      || !headers.every(header => typeof header === 'string' && header.trim() !== '' && header.length <= BRIDGE_INSPECT_MAX_VALUE_CHARS + 1)) return false;
+    const position = (row - 1) * columns + column;
+    if (position <= last) return false;
+    last = position;
+    return true;
+  });
+};
 /** D-335 slice H — the longest side of a screenshot, in pixels. A larger capture
  *  is scaled down to it: about the most a model reads at full detail. */
 export const BRIDGE_SCREENSHOT_MAX_EDGE = 1568;
@@ -619,9 +922,44 @@ export const BRIDGE_DOWNLOAD_OUTPUT_KEYS = ['page', 'url', 'title', 'address', '
 export const BRIDGE_UPLOAD_OUTPUT_KEYS = ['attached', 'page', 'url', 'title'] as const;
 /** The keys of a `screenshot_page` answer. D-335 slice S — `screen` and `screens`: which screen of
  *  the page (or of the element) the picture shows, counted from 1 at its top, of how many. A Bridge
- *  before 0.0.8 answers neither, and the Bridge answers them only to a server that asks. */
+ *  before 0.0.8 answers neither, and the Bridge answers them only to a server that asks.
+ *  `viewport` measures the source in CSS pixels. `width` and `height` measure the encoded image. */
 export const BRIDGE_SCREENSHOT_OUTPUT_KEYS = ['page', 'url', 'title', 'image', 'mime_type', 'width', 'height',
-  'screen', 'screens'] as const;
+  'screen', 'screens', 'viewport', 'crop'] as const;
+
+/** A rectangle relative to the screenshot's captured area, in fractions of its width and height. */
+export interface BrowserScreenshotCrop {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export const readBrowserScreenshotCrop = (value: unknown): BrowserScreenshotCrop | undefined => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 4
+    || !['x', 'y', 'width', 'height'].every(key => Object.hasOwn(value, key))) return undefined;
+  const { x, y, width, height } = value as Record<string, unknown>;
+  const fraction = (part: unknown): part is number => typeof part === 'number' && part >= 0 && part <= 1;
+  if (!fraction(x) || !fraction(y) || !fraction(width) || !fraction(height)
+    || width === 0 || height === 0 || x + width > 1 || y + height > 1) return undefined;
+  return { x, y, width, height };
+};
+
+export const BRIDGE_VIDEO_FRAME_OUTPUT_KEYS = ['page', 'url', 'title', 'image', 'mime_type', 'width', 'height', 'video_frame'] as const;
+
+export interface BridgeVideoFrame {
+  source_url: string;
+  time_seconds: number;
+}
+
+export const isBridgeVideoFrame = (value: unknown): value is BridgeVideoFrame => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const frame = value as Record<string, unknown>;
+  if (Object.keys(frame).length !== 2 || typeof frame.source_url !== 'string' || frame.source_url.length > 8192
+    || typeof frame.time_seconds !== 'number' || !Number.isFinite(frame.time_seconds) || frame.time_seconds < 0) return false;
+  try { return ['http:', 'https:', 'blob:'].includes(new URL(frame.source_url).protocol); }
+  catch { return false; }
+};
 
 /** D-335 slice H — a picture in a step's output, by reference: the server keeps
  *  the bytes for {@link BROWSER_IMAGE_TTL_MS} and the output carries this. An
@@ -963,6 +1301,8 @@ export const BRIDGE_ALLOWED_CHROME_PERMISSIONS: ReadonlyArray<string> = [
   'notifications',
   'tabs',
   'scripting',
+  // Chrome supplies the selection only when the owner invokes the Notes action.
+  'contextMenus',
   // D-169 P1 § A.3 — `sidePanel` permission enables
   // `chrome.sidePanel.open` from the SW so the action-icon click
   // routes to the side-panel viewer (the bridge's primary user
@@ -998,12 +1338,22 @@ export const BRIDGE_PROHIBITED_CHROME_PERMISSIONS: ReadonlyArray<string> = [
 export interface BridgeCapabilityProfile {
   /** Supports scrolling left and right on a page or an observed panel. */
   horizontal_scroll?: boolean;
+  /** Supports vertical percentages and movement in full viewport heights. */
+  scroll_positioning?: boolean;
   /** Can wait for a document to generate a file after a click. */
   generated_download_wait?: boolean;
   /** Can deliver a double-click gesture in one document-bound command. */
   double_click?: boolean;
+  /** Can deliver a triple-click gesture in one document-bound command. */
+  triple_click?: boolean;
   point_click?: boolean;
+  /** Can wheel at an offset within the observed target. */
+  point_wheel?: boolean;
+  modified_wheel?: boolean;
   modified_click?: boolean;
+  middle_click?: boolean;
+  right_click?: boolean;
+  modified_drag?: boolean;
   /** Can deliver stored files to an observed drop area. */
   file_drop?: boolean;
   /** Delivers explicitly supplied text to a focused page target as a paste event. */
@@ -1012,6 +1362,8 @@ export interface BridgeCapabilityProfile {
   guarded_links?: boolean;
   /** Returns a sanitized region in the same injection that satisfies a shown-element wait. */
   wait_read?: boolean;
+  /** Can wait for and capture the current region bound to a control ref. */
+  controlled_region_read?: boolean;
   /** Preserves omitted element siblings for positional collection. */
   structural_reads?: boolean;
   /** D-402 slice G — checks, just before a click or typing named by the row it sits in (`within`), that
@@ -1033,6 +1385,8 @@ export interface BridgeCapabilityProfile {
    *  stopped changing, at most {@link BRIDGE_READ_SETTLE_MAX_MS}, and answers whether it had (`settled`). Older
    *  servers omit the argument, and an older Bridge is never sent it. */
   settled_reads?: boolean;
+  /** Can wait for content to settle before capturing a table after a changed selection. */
+  settled_table_reads?: boolean;
   /** 2026-11-20 (the owner: "go ahead", a wait at the Bridge) — a read (`inspect`, `reread`) asked to wait for a change
    *  (`wait_change_ms`) first waits until the page has changed since the Bridge last read it (a document it has not
    *  watched counts as changed) and then holds still, at most {@link BRIDGE_WAIT_CHANGE_MAX_MS}. Holding still is the
@@ -1215,6 +1569,17 @@ const parseChromeMatchPattern = (pattern: string): ChromeMatchPattern | null => 
  *  match (a silently-dead watch). */
 export const isValidChromeMatchPattern = (pattern: string): boolean =>
   parseChromeMatchPattern(pattern) !== null;
+
+/** An open can name a recorded redirect destination by its exact origin. */
+export const readBridgeLandingOrigin = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  try {
+    const url = new URL(value);
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
+      || url.hostname.includes('*') || url.pathname !== '/' || url.search || url.hash) return undefined;
+    return url.origin;
+  } catch { return undefined; }
+};
 
 const hostMatches = (pattern_host: string, granted_host: string): boolean => {
   if (pattern_host === granted_host) return true;

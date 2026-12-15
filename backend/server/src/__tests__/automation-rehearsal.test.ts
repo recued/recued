@@ -37,6 +37,16 @@ const runCrashChild = (child: string, root: string) => new Promise<{ status: num
 });
 
 afterEach(async () => { vi.restoreAllMocks(); for (const close of resourceFixtureDisposers.splice(0).reverse()) await close(); });
+it('D-410 ruling 17 — what a review\'s activation would apply is read first, only while that review is the one prepared', async () => {
+  const f = await rehearsalFixture('trigger'), { request, review } = await f.ready(), before = f.host.context(f.target).current;
+  const reviewed = await f.store.reviewed(f.target, review.review_id, f.check);
+  expect(reviewed).toEqual({ ...before!, enabled: true }); expect(reviewed).toEqual(review.after);
+  // Read, never written: the rule is as it was; another review applies nothing.
+  expect(f.host.context(f.target).current).toEqual(before); expect(await f.store.reviewed(f.target, 'another-review', f.check)).toBeUndefined();
+  const applied = await f.store.activate(request, f.actor, f.check); expect(applied.activated?.configuration).toEqual(reviewed);
+  // Activated, the review is spent: there is none left to apply.
+  expect(await f.store.reviewed(f.target, review.review_id, f.check)).toBeUndefined();
+});
 for (const kind of ['trigger', 'schedule', 'timer'] as const) {
   it('rehearses ' + kind + ' selection without writes, cursors, dispatch or provider calls', async () => {
     const f = await rehearsalFixture(kind), saved = await f.save();

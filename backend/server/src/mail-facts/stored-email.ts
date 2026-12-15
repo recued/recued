@@ -32,7 +32,7 @@ import {
   scopedMailAttachmentSourceId,
 } from '../collections/mail/mail-attachment-source-id.js';
 import type { MailCollection } from '../collections/mail/mail-collection.js';
-import { normalizeRfcMessageId, type CanonicalMessage } from '../collections/mail/provider.js';
+import { normalizeRfcMessageId, type CanonicalMessage, type MailMessageReader } from '../collections/mail/provider.js';
 import { materializeMailBody } from '../mail-body-read-handler.js';
 import type { BlobStore } from '../storage/blob-store.js';
 import { mailFactEnvelope, mailFactSourceEmail } from './mail-ingest.js';
@@ -179,21 +179,29 @@ const storedCopyEnvelope = (collection: MailCollection, record: CollectionRecord
   thread_id: hotString(record, 'thread_id'),
 });
 
-/** One stored email, read again from its provider when it can be. `null` when
- *  the mailbox has no such row. */
+/** One stored email, read again from its provider when it can be: through
+ *  `reader` when the caller keeps one for many (D-413, a backfill: IMAP signs
+ *  in once for them all), else with the provider's own `fetchMessage`. `null`
+ *  when the mailbox has no such row. */
 export const readStoredEmail = async (
   deps: StoredEmailDeps,
   collection: MailCollection,
   record_id: string,
+  reader?: Pick<MailMessageReader, 'fetchMessage'>,
 ): Promise<StoredEmail | null> => {
   const record = collection.get(record_id);
   if (record === null) return null;
 
   let fallback: StoredEmailFallback = 'unsupported';
-  const fetch = collection.provider.fetchMessage;
-  if (typeof fetch === 'function') {
+  const provider = collection.provider;
+  const fetch = reader !== undefined
+    ? (source_id: string) => reader.fetchMessage(source_id)
+    : typeof provider.fetchMessage === 'function'
+      ? (source_id: string) => provider.fetchMessage!(source_id)
+      : undefined;
+  if (fetch !== undefined) {
     try {
-      const message = await fetch.call(collection.provider, record.source_id);
+      const message = await fetch(record.source_id);
       const storedId = normalizeRfcMessageId(hotString(record, 'rfc_message_id'));
       const fetchedId = normalizeRfcMessageId(message?.rfc_message_id);
       // A Message-ID the stored email has must be the fetched message's too: a

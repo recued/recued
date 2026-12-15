@@ -7,6 +7,7 @@ import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import type { DataCollectionListCaller, DataCollectionListInstancesCaller } from './bootstrap-data-route.js';
 import { COLLECTION_OPEN_RECORD_ACTION, COLLECTION_RECORD_ID_ATTR } from './collection-explorer.js';
 import { CALENDAR_MONTH_STYLES, MONTH_DAY_ATTR, renderCalendarMonth } from './calendar-month.js';
+import type { CalendarNeedsReplyPosition } from './calendar-needs-reply.js';
 
 export const AGENDA_FOCUS = 'data-calendar-agenda-focus';
 export const AGENDA_SOURCE = 'data-calendar-agenda-source';
@@ -14,7 +15,7 @@ export const AGENDA_FIELD = 'data-calendar-agenda-field';
 export const AGENDA_ACTION = 'calendar-agenda-';
 export const CALENDAR_MONTH_WIDE_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
 export const CALENDAR_MONTH_WORKSPACE_ATTR = 'data-calendar-month-workspace';
-export const CALENDAR_MONTH_DAY_SCROLL_ATTR = 'data-calendar-month-day-scroll';
+export const CALENDAR_MONTH_PANE_SCROLL_ATTR = 'data-calendar-month-pane-scroll';
 const PAGE_SIZE = 100;
 const MAX_PAGES = 100;
 const searchText = (text: string): string => text.normalize('NFC').toLowerCase().replace(/\s+/gu, ' ').trim();
@@ -96,7 +97,8 @@ export interface CalendarAgendaPosition {
   key: string;
   scrollTop: number;
   sourcesOpen?: boolean;
-  dayScroll?: { day: string; scrollTop: number };
+  paneScroll?: { key: string; scrollTop: number };
+  invitation?: CalendarNeedsReplyPosition;
 }
 export interface CalendarAgendaPreferences {
   view?: 'agenda' | 'month';
@@ -151,7 +153,7 @@ export interface CalendarAgenda {
   refresh(options?: { silent?: boolean; sourcesOnly?: boolean }): Promise<void>;
   whenLoaded(): Promise<void>;
   selectSource(slug: string | null): void;
-  showDay(day: string, slug: string): void;
+  showDay(day: string, slug: string, options?: { refresh?: boolean }): void;
   selectedSource(): string | null | undefined;
   isToday(): boolean;
   record(slug: string, id: string): CollectionRecord | undefined;
@@ -173,6 +175,11 @@ export const createCalendarAgenda = (deps: {
   actionAttr: string; render(): void; onSources?(sources: CollectionInstanceRow[]): void;
   onViewChange?(): void; now?: () => number; timeZone?: string; initialSource?: string | null;
   newEventButton?(): string;
+  importEventsButton?(): string;
+  shareBusyTimesButton?(): string;
+  needsReplyButton?(): string;
+  linkedTimeButton?(): string;
+  savedOfflineHref?: string;
   createForm?(): string;
   onSearchEverywhere?(query: string): void;
   wideMonth?(): boolean;
@@ -187,6 +194,7 @@ export const createCalendarAgenda = (deps: {
   catch { view = 'agenda'; selectedDay = calendarDateIn(now(), zone); window = calendarAgendaWindow(selectedDay, zone); }
   let dateInput = selectedDay, pendingFocus: string | null = null;
   let query = (deps.continuity?.query ?? '').slice(0, 512), composing = false;
+  let tools: 'review' | 'more' | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
   let sources: AgendaSource[] = [];
   let selection: Set<string> | null = deps.initialSource !== undefined
@@ -352,8 +360,9 @@ export const createCalendarAgenda = (deps: {
       </span></button></li>`;
   };
   const render = (): string => {
-    const matches = matchingEvents(), selected = currentSelection(), searching = Boolean(searchText(query));
-    const splitMonth = view === 'month' && !searching && deps.wideMonth?.() === true;
+    const matches = matchingEvents(), selected = currentSelection();
+    const searchTerm = searchText(query), searching = Boolean(searchTerm);
+    const splitMonth = view === 'month' && deps.wideMonth?.() === true;
     const visible = sources.filter(source => selected.has(source.instance.slug));
     const missing = [...selected].filter(slug => !sources.some(source => source.instance.slug === slug));
     const incomplete = error !== undefined || missing.length > 0 || visible.some(source => source.error !== undefined || source.loading || !source.loaded);
@@ -366,18 +375,20 @@ export const createCalendarAgenda = (deps: {
     const searchStatus = !searching ? `Search event titles and locations in this ${scope}.`
       : loaded && !visible.length ? 'Select a calendar to search its events.'
       : `${matches.length} matching saved event${matches.length === 1 ? '' : 's'} in this ${scope}${!loaded || incomplete || waiting ? ' so far. Results may be incomplete.' : '.'}`;
+    const dayHeadingTag = splitMonth && searching ? 'h4' : 'h3';
+    const weekDayClass = view === 'agenda' ? ' calendar-agenda-week-day' : '';
     const renderDays = (days: readonly AgendaDay[], selectedDayOnly = false) => days.map(day => {
       const rows = matches.filter(event => event.start < day.before && event.end > day.from)
         .sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.start - b.start || a.key.localeCompare(b.key));
       const splitDay = splitMonth && selectedDayOnly;
       const dayHeading = `
-        <h3${selectedDayOnly || searching ? ` tabindex="-1" ${AGENDA_FOCUS}="${selectedDayOnly ? 'selected-day' : 'search-day:' + day.day}"` : ''}>${e(dateLabel(day.from, { weekday: 'long', month: 'short', day: 'numeric' }))}</h3>
+        <${dayHeadingTag}${selectedDayOnly || searching ? ` tabindex="-1" ${AGENDA_FOCUS}="${selectedDayOnly ? 'selected-day' : 'search-day:' + day.day}"` : ''}>${e(dateLabel(day.from, { weekday: 'long', month: 'short', day: 'numeric' }))}</${dayHeadingTag}>
         ${selectedDayOnly ? button('back-to-month', 'Back to month', splitDay ? 'chevron-left' : undefined) : ''}`;
       const dayEvents = rows.length ? `<ul>${rows.map(event => renderEvent(event, day)).join('')}</ul>`
         : `<p class="calendar-agenda-muted">${incomplete || waiting ? 'Events may still be missing.' : 'No saved events.'}</p>`;
-      return `<section class="calendar-agenda-day${splitDay ? ' calendar-month-day-panel' : ''}"${selectedDayOnly ? ' data-calendar-month-selection' : ''} aria-label="${e(dateLabel(day.from, { weekday: 'long', month: 'long', day: 'numeric' }))}">
+      return `<section class="calendar-agenda-day${weekDayClass}${splitDay ? ' calendar-month-day-panel' : ''}"${selectedDayOnly ? ' data-calendar-month-selection' : ''} aria-label="${e(dateLabel(day.from, { weekday: 'long', month: 'long', day: 'numeric' }))}">
         ${splitDay ? `<header class="calendar-month-day-header">${dayHeading}</header>
-          <div class="calendar-month-day-scroll" ${CALENDAR_MONTH_DAY_SCROLL_ATTR}="${e(day.day)}">${dayEvents}</div>`
+          <div class="calendar-month-day-scroll" ${CALENDAR_MONTH_PANE_SCROLL_ATTR}="${e(day.day)}">${dayEvents}</div>`
           : dayHeading + dayEvents}
       </section>`;
     }).join('');
@@ -397,47 +408,86 @@ export const createCalendarAgenda = (deps: {
         actionAttr: deps.actionAttr, actionPrefix: AGENDA_ACTION, focusAttr: AGENDA_FOCUS, sourceAttr: AGENDA_SOURCE,
         sourceLabels: new Map(sources.map(source => [source.instance.slug, sourceLabel(source.instance)])), dateLabel, timeLabel,
       });
-      if (searching) content += month;
-      else {
-        const dayAgenda = loaded && visible.length
-          ? renderDays(window.days.filter(day => day.day === selectedDay), true)
-          : splitMonth && content ? `<div class="calendar-month-day-panel calendar-month-day-status">${content}</div>` : content;
-        content = splitMonth ? `<div class="calendar-month-workspace" ${CALENDAR_MONTH_WORKSPACE_ATTR}>${month}${dayAgenda}</div>` : month + dayAgenda;
+      if (searching && !splitMonth) {
+        content += month;
+      } else {
+        if (searching) {
+          const paneKey = 'search:' + JSON.stringify([window.dateFrom, searchTerm]);
+          content = `<section class="calendar-month-day-panel calendar-month-search-panel" aria-label="Matching events">
+            <header class="calendar-month-day-header"><h3>Matching events</h3></header>
+            <div class="calendar-month-day-scroll" ${CALENDAR_MONTH_PANE_SCROLL_ATTR}="${e(paneKey)}">${content}</div>
+          </section>`;
+        } else if (loaded && visible.length) {
+          content = renderDays(window.days.filter(day => day.day === selectedDay), true);
+        } else if (splitMonth && content) {
+          content = `<div class="calendar-month-day-panel calendar-month-day-status">${content}</div>`;
+        }
+        content = splitMonth ? `<div class="calendar-month-workspace" ${CALENDAR_MONTH_WORKSPACE_ATTR}>${month}${content}</div>` : month + content;
       }
     }
+    const review = (deps.needsReplyButton?.() ?? '') + (deps.linkedTimeButton?.() ?? '');
+    const more = `${deps.importEventsButton?.() ?? ''}${deps.shareBusyTimesButton?.() ?? ''}${deps.savedOfflineHref
+      ? `<a class="data-button" ${AGENDA_FOCUS}="saved-offline" href="${e(deps.savedOfflineHref)}">Saved offline</a>` : ''}
+      <button type="button" class="data-button" ${deps.actionAttr}="${AGENDA_ACTION}refresh" ${AGENDA_FOCUS}="refresh"
+        ${loading ? 'aria-disabled="true" aria-busy="true"' : ''}>${loading ? 'Refreshing…' : 'Refresh'}</button>`;
+    const toggleTools = (kind: 'review' | 'more', label: string, name: string) =>
+      `<button type="button" class="data-button" ${deps.actionAttr}="${AGENDA_ACTION + kind}" ${AGENDA_FOCUS}="${kind}"
+        aria-label="${name}" aria-expanded="${tools === kind}" aria-controls="calendar-agenda-${kind}">${label}</button>`;
+    const toolPanel = (kind: 'review' | 'more', label: string, contents: string) => `<div class="calendar-agenda-tool-panel"
+      data-calendar-agenda-tools="${kind}" id="calendar-agenda-${kind}" role="group" aria-label="${label}"${tools === kind ? '' : ' hidden'}>${contents}</div>`;
     return `<section class="calendar-agenda" data-calendar-agenda aria-label="Calendar agenda">
-      <div class="calendar-agenda-heading"><div class="calendar-agenda-title"><h2>Calendar</h2><p class="calendar-agenda-range">${e(heading)}</p></div>
-        <div class="calendar-agenda-controls calendar-agenda-actions">${deps.newEventButton?.() ?? ''}<button type="button" class="data-button" ${deps.actionAttr}="${AGENDA_ACTION}refresh" ${AGENDA_FOCUS}="refresh"
-          ${loading ? 'aria-disabled="true" aria-busy="true"' : ''}>${loading ? 'Refreshing…' : 'Refresh'}</button></div></div>
+      <header class="calendar-agenda-heading">
+        <div class="calendar-agenda-title"><h2>Calendar</h2><p class="calendar-agenda-range">${e(heading)}</p></div>
+        <div class="calendar-agenda-top-tools">
+          <div class="calendar-agenda-controls calendar-agenda-view" role="group" aria-label="Calendar view">
+            ${(['agenda', 'month'] as const).map(mode => `<button type="button" class="data-button" data-calendar-view="${mode}"
+              ${deps.actionAttr}="${AGENDA_ACTION}view-${mode}" ${AGENDA_FOCUS}="view-${mode}" aria-pressed="${view === mode}">${mode === 'month' ? 'Month' : 'Agenda'}</button>`).join('')}
+          </div>
+          <div class="calendar-agenda-controls calendar-agenda-actions">
+            ${deps.newEventButton?.() ?? ''}
+            ${review ? toggleTools('review', 'Review', 'Calendar review') : ''}
+            ${toggleTools('more', 'More', 'More calendar actions')}
+          </div>
+        </div>
+      </header>
+      ${review ? toolPanel('review', 'Calendar review', review) : ''}
+      ${toolPanel('more', 'More calendar actions', more)}
       ${deps.createForm?.() ?? ''}
-      <div class="calendar-agenda-toolbar">
-      <div class="calendar-agenda-controls calendar-agenda-view" role="group" aria-label="Calendar view">
-        ${(['agenda', 'month'] as const).map(mode => `<button type="button" class="data-button" data-calendar-view="${mode}"
-          ${deps.actionAttr}="${AGENDA_ACTION}view-${mode}" ${AGENDA_FOCUS}="view-${mode}" aria-pressed="${view === mode}">${mode === 'month' ? 'Month' : 'Agenda'}</button>`).join('')}
+      <div class="calendar-agenda-navigation">
+        <div class="calendar-agenda-controls calendar-agenda-dates" role="group" aria-label="Agenda dates">
+          <div class="calendar-agenda-stepper">${button('previous', view === 'month' ? 'Previous month' : 'Previous week', 'chevron-left')}${button('today', 'Today')}${button('next', view === 'month' ? 'Next month' : 'Next week', 'chevron-right')}</div>
+          <input class="data-input" type="date" aria-label="${view === 'month' ? 'Selected date' : 'Agenda start date'}" ${AGENDA_FIELD}="date"
+            ${AGENDA_FOCUS}="date" value="${e(dateInput)}"${dateError ? ' aria-invalid="true"' : ''}>
+        </div>
+        <div class="calendar-agenda-search-controls">
+          <div class="calendar-agenda-search-field">
+            <input class="data-input" type="search" aria-label="Search this ${scope}" aria-describedby="calendar-search-status" placeholder="Search this ${scope}"
+              ${AGENDA_FIELD}="search" ${AGENDA_FOCUS}="search" value="${e(query)}" maxlength="512" autocomplete="off" spellcheck="false">
+            ${query ? button('clear-search', 'Clear search', 'close') : ''}
+          </div>
+          ${deps.onSearchEverywhere && query.trim() ? `<button type="button" class="data-button" ${deps.actionAttr}="${AGENDA_ACTION}search-everywhere"
+            ${AGENDA_FOCUS}="search-everywhere" aria-label="${e(`Search everywhere for ${query.trim()}`)}">Search everywhere</button>` : ''}
+        </div>
+        ${sources.length ? `<details class="calendar-agenda-sources" data-calendar-agenda-sources>
+          <summary ${AGENDA_FOCUS}="sources">Calendars (${visible.length} of ${sources.length})</summary>
+          <div class="calendar-agenda-source-controls">${button('all', 'Show all calendars')}</div>
+          <div class="calendar-agenda-source-list">${sources.map(renderSource).join('')}</div>
+        </details>` : ''}
+        <div class="calendar-agenda-context">
+          <p class="calendar-agenda-muted" id="calendar-search-status" role="status" aria-live="polite" aria-atomic="true"${searching ? '' : ' data-agenda-idle-search'}>${e(searchStatus)}</p>
+          <p class="calendar-agenda-muted calendar-agenda-zone" title="All-day events keep their calendar dates.">Times in ${e(zone)}</p>
+        </div>
       </div>
-      <div class="calendar-agenda-controls calendar-agenda-dates" role="group" aria-label="Agenda dates">
-        <div class="calendar-agenda-stepper">${button('previous', view === 'month' ? 'Previous month' : 'Previous week', 'chevron-left')}${button('today', 'Today')}${button('next', view === 'month' ? 'Next month' : 'Next week', 'chevron-right')}</div>
-        <label>${view === 'month' ? 'Selected date' : 'Starting'} <input class="data-input" type="date" aria-label="${view === 'month' ? 'Selected date' : 'Agenda start date'}" ${AGENDA_FIELD}="date"
-          ${AGENDA_FOCUS}="date" value="${e(dateInput)}"${dateError ? ' aria-invalid="true"' : ''}></label>
-      </div>
-      </div>
-      <div class="calendar-agenda-search"><div class="calendar-agenda-search-field"><label>Search this ${scope}
-        <input class="data-input" type="search" aria-label="Search this ${scope}" aria-describedby="calendar-search-status" placeholder="Title or location"
-          ${AGENDA_FIELD}="search" ${AGENDA_FOCUS}="search" value="${e(query)}" maxlength="512" autocomplete="off" spellcheck="false"></label>
-        ${query ? button('clear-search', 'Clear search', 'close') : ''}</div>
-        ${deps.onSearchEverywhere ? `<div class="calendar-agenda-search-actions"><button type="button" class="data-button" ${deps.actionAttr}="${AGENDA_ACTION}search-everywhere" ${AGENDA_FOCUS}="search-everywhere"
-          aria-label="${e(query.trim() ? `Search everywhere for ${query.trim()}` : 'Search everywhere')}"${query.trim() ? '' : ' disabled'}>Search everywhere</button></div>` : ''}
-        <p class="calendar-agenda-muted" id="calendar-search-status" role="status" aria-live="polite" aria-atomic="true">${e(searchStatus)}</p>
-      </div>
-      <p class="calendar-agenda-muted calendar-agenda-zone">Times shown in ${e(zone)}. All-day events keep their calendar dates.</p>
       ${dateError ? `<p role="alert">${e(dateError)}</p>` : ''}
       ${error ? `<p role="alert">${e(error)}</p>` : ''}
       ${missing.map(slug => `<p role="alert">Calendar ${e(slug)} is no longer available. Choose another calendar.</p>`).join('')}
       ${waiting && matches.length ? '<p role="status">Loading more calendars…</p>' : ''}
       ${visible.some(source => source.error) && matches.length ? '<p role="status">Some calendars could not be loaded. Events shown may be incomplete.</p>' : ''}
-      ${sources.length ? `<details data-calendar-agenda-sources><summary ${AGENDA_FOCUS}="sources">Calendars (${visible.length} of ${sources.length})</summary>
-        <div class="calendar-agenda-source-controls">${button('all', 'Show all calendars')}</div>
-        ${sources.map(renderSource).join('')}</details>` : ''}
+      ${visible.filter(({ instance }) => instance.adapter_type === 'ics_feed' && instance.auth_state === 'degraded').map(({ instance }) => {
+        const synced = instance.last_synced_at;
+        return `<p role="status">${e(sourceLabel(instance))} could not refresh. ${synced === null
+          ? 'Waiting for its first successful sync.' : `Last synced ${e(new Date(synced).toLocaleString())}.`}</p>`;
+      }).join('')}
       ${visible.filter(source => source.error).map(source => `<p role="alert">${e(sourceLabel(source.instance))}: ${e(source.error!)}
         <button type="button" class="data-button" ${deps.actionAttr}="${AGENDA_ACTION}retry" ${AGENDA_SOURCE}="${e(source.instance.slug)}"
           ${AGENDA_FOCUS}="${e('retry:' + source.instance.slug)}"${source.loading ? ' aria-disabled="true" aria-busy="true"' : ''}>${source.loading ? 'Reloading…' : 'Reload calendar'}</button></p>`).join('')}
@@ -458,10 +508,12 @@ export const createCalendarAgenda = (deps: {
     selectedSource,
     isToday: () => view === 'agenda' && window.day === calendarDateIn(now(), zone),
     record: (slug, id) => currentSelection().has(slug) ? events().find(event => event.slug === slug && event.record.record_id === id)?.record : undefined,
-    showDay: (day, slug) => {
+    showDay: (day, slug, options) => {
       // Reveal the newly created event even when the previous view had a text filter.
       clearTimeout(searchTimer); searchTimer = undefined; query = '';
+      const previous = window;
       selection = new Set([slug]); chooseDay(day);
+      if (options?.refresh && previous.from === window.from && previous.before === window.before) void refresh({ silent: true });
     },
     replace: (slug, record) => {
       const source = sources.find(source => source.instance.slug === slug);
@@ -472,7 +524,9 @@ export const createCalendarAgenda = (deps: {
     handleAction: (action, target, keyboardActivation) => {
       if (!action.startsWith(AGENDA_ACTION)) return false;
       const name = action.slice(AGENDA_ACTION.length);
-      if (name === 'search-everywhere') {
+      if (name === 'review' || name === 'more') {
+        tools = tools === name ? null : name; pendingFocus = name; paint();
+      } else if (name === 'search-everywhere') {
         if (query.trim()) deps.onSearchEverywhere?.(query.trim());
       } else if (name === 'clear-search') {
         clearTimeout(searchTimer); searchTimer = undefined; query = ''; remember(); pendingFocus = 'search'; deps.onViewChange?.(); paint();
@@ -538,7 +592,12 @@ export const createCalendarAgenda = (deps: {
       return false;
     },
     handleKeyDown: event => {
-      if ((event.target as HTMLElement | null)?.getAttribute?.(AGENDA_FIELD) === 'search') {
+      const target = event.target as HTMLElement | null;
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && tools
+        && (target?.getAttribute(AGENDA_FOCUS) === tools || target?.closest(`[data-calendar-agenda-tools="${tools}"]`))) {
+        event.preventDefault(); event.stopPropagation(); pendingFocus = tools; tools = null; paint(); return true;
+      }
+      if (target?.getAttribute?.(AGENDA_FIELD) === 'search') {
         if (event.isComposing || composing) return false;
         if (event.key === 'Escape' && query) {
           event.preventDefault(); event.stopPropagation(); clearTimeout(searchTimer); searchTimer = undefined;
@@ -574,51 +633,65 @@ export const createCalendarAgenda = (deps: {
 
 export const CALENDAR_AGENDA_STYLES = `
 ${CALENDAR_MONTH_STYLES}
-.calendar-agenda { display:flex; flex-direction:column; gap:12px; min-width:0; }
-.calendar-agenda-heading,.calendar-agenda-controls { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
-.calendar-agenda-heading { justify-content:space-between; gap:12px; }
-.calendar-agenda-title { flex:1 1 8.5rem; min-width:0; }
+.calendar-agenda { display:flex; flex-direction:column; gap:8px; min-width:0; }
+.calendar-agenda-heading,.calendar-agenda-top-tools,.calendar-agenda-controls { display:flex; align-items:center; flex-wrap:wrap; gap:8px; min-width:0; }
+.calendar-agenda-heading,.calendar-agenda-top-tools { justify-content:space-between; }
+.calendar-agenda-title { display:flex; align-items:baseline; flex-wrap:wrap; flex:1 1 12rem; gap:2px 10px; min-width:0; }
 .calendar-agenda-heading h2 { font-size:20px; font-weight:600; line-height:1.2; }
 .calendar-agenda-actions { justify-content:flex-end; }
 .calendar-agenda h2,.calendar-agenda h3,.calendar-agenda p { margin:0; }
-.calendar-agenda-range { margin-top:4px!important; font-size:12px; font-weight:500; color:var(--fg-muted); }
-.calendar-agenda-toolbar { display:flex; flex-wrap:wrap; align-items:end; gap:12px; min-width:0; }
-.calendar-agenda-view { padding:3px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface-sunk); gap:4px; }
+.calendar-agenda .calendar-agenda-range { font-size:12px; font-weight:500; color:var(--fg-muted); overflow-wrap:anywhere; }
+.calendar-agenda-tool-panel { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 10px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); }
+.calendar-agenda-tool-panel[hidden] { display:none; }
+.calendar-agenda .calendar-agenda-actions > [aria-expanded="true"] { color:var(--accent); border-color:var(--accent); }
+.calendar-agenda-navigation { display:flex; flex-wrap:wrap; align-items:start; gap:6px 8px; min-width:0; }
+.calendar-agenda-view { padding:2px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface-sunk); gap:2px; }
 .calendar-agenda .calendar-agenda-view > .data-button[data-calendar-view] { background:transparent; border-color:transparent; color:var(--fg-muted); }
 .calendar-agenda .calendar-agenda-view > .data-button[data-calendar-view]:hover { background:var(--surface); }
 .calendar-agenda .calendar-agenda-view > .data-button[data-calendar-view][aria-pressed="true"] { background:var(--surface); border-color:var(--border); color:var(--fg); }
-.calendar-agenda-dates { flex:1 1 29rem; min-width:0; justify-content:flex-end; align-items:end; }
-.calendar-agenda-stepper { display:flex; align-items:center; gap:4px; }
+.calendar-agenda-dates { flex:0 1 min(100%,19rem); flex-wrap:nowrap; gap:6px; }
+.calendar-agenda-stepper { display:flex; flex:none; align-items:center; gap:4px; }
 .calendar-agenda :is(.calendar-agenda-stepper,.calendar-agenda-search-field,.calendar-month-day-header) .data-button.calendar-agenda-icon-button { flex:none; width:var(--wc-control-h,44px); min-width:var(--wc-control-h,44px); padding:0; }
-.calendar-agenda-dates label { display:grid; flex:1 1 10rem; gap:4px; min-width:0; max-width:12.5rem; font-size:12px; color:var(--fg-muted); }
-.calendar-agenda-dates input { box-sizing:border-box; width:100%; min-width:0; min-height:var(--wc-control-h,44px); }
-.calendar-agenda-search { display:flex; flex-wrap:wrap; align-items:end; gap:8px; }
+.calendar-agenda-dates > .data-input[type="date"] { box-sizing:border-box; flex:1 1 8rem; width:auto; min-width:0; min-height:var(--wc-control-h,44px); }
+.calendar-agenda-search-controls { display:flex; flex:1 1 min(100%,14rem); flex-wrap:wrap; align-items:center; gap:6px; min-width:0; }
 .calendar-agenda-search-field { position:relative; flex:1 1 10rem; min-width:0; }
-.calendar-agenda-search label { display:grid; gap:4px; min-width:0; font-size:12px; color:var(--fg-muted); }
-.calendar-agenda-search input { width:100%; box-sizing:border-box; min-width:0; min-height:var(--wc-control-h,44px); }
-.calendar-agenda .calendar-agenda-search-field .data-input[type="search"] { padding-inline-end:calc(var(--wc-control-h,44px) + 4px); }
+.calendar-agenda-search-field input { width:100%; box-sizing:border-box; min-width:0; min-height:var(--wc-control-h,44px); }
+.calendar-agenda-search-field:has(button) .data-input[type="search"] { padding-inline-end:calc(var(--wc-control-h,44px) + 4px); }
 .calendar-agenda-search-field input::-webkit-search-cancel-button { appearance:none; -webkit-appearance:none; }
 .calendar-agenda .calendar-agenda-search-field .data-button.calendar-agenda-icon-button { position:absolute; inset-inline-end:0; bottom:0; z-index:1; border:0; background:transparent; }
-.calendar-agenda-search-actions { display:flex; flex-wrap:wrap; gap:8px; max-width:100%; }
-.calendar-agenda-search button { min-height:var(--wc-control-h,44px); }
-.calendar-agenda-search p { flex-basis:100%; font-size:12px; line-height:1.45; }
-.calendar-agenda .calendar-agenda-zone { font-size:12px; line-height:1.45; }
+.calendar-agenda-context { display:flex; flex:1 1 100%; flex-wrap:wrap; align-items:baseline; gap:4px 12px; min-width:0; }
+.calendar-agenda-context p { font-size:12px; line-height:1.35; }
+.calendar-agenda .calendar-agenda-zone { margin-inline-start:auto; }
+.calendar-agenda [data-agenda-idle-search] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
 .calendar-agenda-muted { color:var(--fg-muted); font-size:.875rem; overflow-wrap:anywhere; }
-.calendar-agenda-day { border-top:1px solid var(--border); padding-top:1rem; }
-.calendar-agenda-day h3 { font-size:1rem; margin-bottom:.65rem; }
-.calendar-agenda-day ul { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:.5rem; }
-.calendar-agenda-event { display:grid; grid-template-columns:minmax(7rem,11rem) minmax(0,1fr); gap:1rem;
+.calendar-agenda-day { border-top:1px solid var(--border); padding-top:8px; }
+.calendar-agenda-day h3 { font-size:14px; margin-bottom:6px; }
+.calendar-agenda-day ul { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:6px; }
+.calendar-agenda-event { display:grid; grid-template-columns:minmax(7rem,11rem) minmax(0,1fr); gap:12px;
   width:100%; text-align:left; background:var(--surface); color:var(--fg); border:1px solid var(--border);
-  border-radius:.6rem; padding:.85rem; font:inherit; cursor:pointer; overflow-wrap:anywhere; }
+  border-radius:.6rem; padding:8px 12px; font:inherit; line-height:1.35; cursor:pointer; overflow-wrap:anywhere; }
 .calendar-agenda-event:hover { border-color:var(--accent); }
 .calendar-agenda-event:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-.calendar-agenda-event-copy { display:flex; flex-direction:column; gap:.3rem; min-width:0; }
+.calendar-agenda-event-copy { display:flex; flex-direction:column; gap:3px; min-width:0; }
 .calendar-agenda-time { font-size:.875rem; }
-.calendar-agenda details { border-top:1px solid var(--border); padding-top:1rem; }
+.calendar-agenda details:not(.calendar-agenda-sources) { border-top:1px solid var(--border); padding-top:1rem; }
 .calendar-agenda summary { cursor:pointer; font-weight:600; }
+.calendar-agenda-sources { flex:0 0 auto; max-width:100%; min-width:0; }
+.calendar-agenda-sources[open] { flex:1 1 100%; padding-block-end:6px; border-block-end:1px solid var(--border); }
+.calendar-agenda-sources > summary {
+  display:flex; align-items:center; gap:6px; box-sizing:border-box; min-height:var(--wc-control-h,44px);
+  padding:0 var(--wc-pad-x,12px); border:1px solid var(--border-strong,var(--border));
+  border-radius:var(--wc-radius,9px); background:var(--surface); font-size:13px; list-style:none;
+}
+.calendar-agenda-sources > summary::-webkit-details-marker { display:none; }
+.calendar-agenda-sources > summary::before { content:""; border-block:4px solid transparent; border-inline-start:5px solid currentColor; }
+.calendar-agenda-sources[open] > summary { inline-size:fit-content; color:var(--accent); border-color:var(--accent); }
+.calendar-agenda-sources[open] > summary::before { transform:rotate(90deg); }
+.calendar-agenda-sources > summary:hover { background:var(--surface-sunk); }
 .calendar-agenda-source { padding:.6rem 0; display:flex; flex-direction:column; gap:.3rem; }
 .calendar-agenda-source label { display:flex; flex-direction:row; align-items:center; gap:.6rem; min-height:2.75rem; }
-.calendar-agenda-source-controls { padding-top:.75rem; }
+.calendar-agenda-source-controls { padding-top:8px; }
+.calendar-agenda-source-list { display:contents; }
 .calendar-month-workspace {
   display:grid; grid-template-columns:minmax(0,1fr) clamp(220px,29%,312px); align-items:start; gap:16px; min-width:0;
 }
@@ -634,13 +707,59 @@ ${CALENDAR_MONTH_STYLES}
 .calendar-month-day-panel .calendar-agenda-time, .calendar-month-day-panel .calendar-agenda-muted { font-size:12px; }
 .calendar-month-day-panel .calendar-agenda-event:focus-visible { outline-offset:-2px; }
 .calendar-agenda .calendar-month-day-status { padding:12px; }
-@media(max-width:600px) {
-  .calendar-agenda-event { grid-template-columns:minmax(0,1fr); gap:.4rem; }
+.calendar-month-search-panel .calendar-agenda-day { padding-top:12px; }
+.calendar-month-search-panel .calendar-agenda-day:first-child { border-top:0; padding-top:0; }
+.calendar-month-search-panel .calendar-agenda-day + .calendar-agenda-day { margin-top:12px; }
+.calendar-month-search-panel .calendar-agenda-day h4 { font-size:14px; margin:0 0 8px; }
+@media ${CALENDAR_MONTH_WIDE_MEDIA} {
+  .calendar-month-previews { min-height:0; }
+  .calendar-agenda-week-day {
+    display:grid; grid-template-columns:minmax(8.5rem,16%) minmax(0,1fr); align-items:start;
+    gap:16px; padding-block-start:12px; min-width:0;
+  }
+  .calendar-agenda-week-day > h3 {
+    position:sticky; inset-block-start:16px; margin:0; padding-block:8px;
+    font-size:14px; line-height:1.4; min-width:0; overflow-wrap:anywhere;
+  }
+  .calendar-agenda-week-day > p { padding-block:8px; }
+  .calendar-agenda [data-calendar-agenda-sources] { position:relative; }
+  .calendar-agenda [data-calendar-agenda-sources][open] > summary {
+    inline-size:fit-content; max-inline-size:calc(100% - 10rem);
+  }
+  .calendar-agenda [data-calendar-agenda-sources][open] > .calendar-agenda-source-controls {
+    position:absolute; inset-block-start:0; inset-inline-end:0; padding:0;
+  }
+  .calendar-agenda-source-list {
+    display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr));
+    gap:8px; margin-block-start:8px; min-width:0;
+  }
+  .calendar-agenda-source {
+    display:grid; grid-template-columns:minmax(0,1fr) minmax(0,2fr); align-items:center;
+    gap:4px 12px; padding:2px 10px; min-width:0; overflow-wrap:anywhere;
+    border:1px solid var(--border); border-radius:var(--wc-radius,8px);
+  }
+  .calendar-agenda-source label { min-height:var(--wc-control-h,40px); min-width:0; }
+  .calendar-agenda-source label > input { flex:none; }
+  .calendar-agenda-source > .calendar-agenda-muted { font-size:12px; line-height:1.4; text-align:end; }
+  .calendar-agenda-source:focus-within { border-color:var(--accent); }
 }
-@media(max-width:380px) {
-  .calendar-agenda-dates { justify-content:flex-start; }
-  .calendar-agenda-dates label { flex-basis:100%; max-width:none; }
-  .calendar-agenda-search-field { flex-basis:100%; }
-  .calendar-agenda-search-actions { width:100%; justify-content:flex-end; }
+@media(max-width:720px) {
+  .calendar-agenda { gap:6px; }
+  .calendar-agenda-heading { gap:4px; }
+  .calendar-agenda-title,.calendar-agenda-top-tools,.calendar-agenda-dates { flex:1 1 100%; }
+  .calendar-agenda-heading h2 { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  .calendar-agenda-top-tools,.calendar-agenda-actions,.calendar-agenda-navigation { gap:6px; --wc-pad-x:8px; }
+  .calendar-agenda-actions { justify-content:flex-start; }
+  .calendar-agenda-search-controls { flex-basis:8rem; }
+  .calendar-agenda-day { padding-block-start:6px; }
+  .calendar-agenda-day h3 { margin-block-end:4px; }
+  .calendar-agenda-event { grid-template-columns:minmax(0,7.25rem) minmax(0,1fr); gap:8px; padding:7px 9px; line-height:1.25; }
+  .calendar-agenda-event-copy { gap:2px; }
+  .calendar-agenda-time,.calendar-agenda-event-copy .calendar-agenda-muted { font-size:12px; }
+}
+@media(max-width:420px) {
+  /* Keep the labeled controls together when a phone viewport loses space to a scrollbar. */
+  .calendar-agenda-top-tools,.calendar-agenda-top-tools .calendar-agenda-actions { --wc-pad-x:5px; }
+  .calendar-agenda-top-tools .data-button { min-inline-size:var(--wc-control-h,44px); }
 }
 `;

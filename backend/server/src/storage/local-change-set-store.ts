@@ -16,11 +16,16 @@ export interface LocalChangeMaterial {
   schema_version: 1; request_id: string; request_hash: string; owner: Extract<PreapprovalOrigin, { mode: 'owner' }>; origin: PreapprovalOrigin;
   epoch: string; retained_until: number; public: LocalChangeSetReview; members: LocalChangeMember[];
   source?: { proposal_id: string; revision: number; snapshot_hash: string };
+  run_source_digest?: string;
 }
-export interface LocalChangeProof { member_id: string; binding: LocalMutationReceiptBinding }
+export interface LocalChangeProof {
+  member_id: string; binding: LocalMutationReceiptBinding;
+  run_predecessor?: { run_id: string; receipt_id: string };
+}
 export interface LocalChangeRow {
   change_set_id: string; request_id: string; request_hash: string; owner_id: string; credential_id: string;
-  source_proposal_id: string | null; undo_of: string | null; epoch: string; expires_at: number; retained_until: number;
+  source_proposal_id: string | null; undo_of: string | null; source_run_id: string | null;
+  epoch: string; expires_at: number; retained_until: number;
   review_hash: string; encrypted: string; proof_json: string;
   status: 'pending' | 'dispatching' | 'completed' | 'denied' | 'failed' | 'unknown';
   decision: 'approve' | 'deny' | null; decision_credential_id: string | null; worker_id: string | null;
@@ -29,7 +34,7 @@ export interface LocalChangeRow {
 export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpdateUndoStore, now: () => number) => {
   db.exec(`CREATE TABLE IF NOT EXISTS local_change_sets (
     change_set_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, request_hash TEXT NOT NULL,
-    owner_id TEXT NOT NULL, credential_id TEXT NOT NULL, source_proposal_id TEXT, undo_of TEXT,
+    owner_id TEXT NOT NULL, credential_id TEXT NOT NULL, source_proposal_id TEXT, undo_of TEXT, source_run_id TEXT,
     epoch TEXT NOT NULL, expires_at INTEGER NOT NULL, retained_until INTEGER NOT NULL, review_hash TEXT NOT NULL,
     encrypted TEXT NOT NULL, proof_json TEXT NOT NULL, status TEXT NOT NULL, decision TEXT,
     decision_credential_id TEXT, worker_id TEXT, created_at INTEGER NOT NULL, decided_at INTEGER,
@@ -42,7 +47,20 @@ export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpda
       original_set_id TEXT PRIMARY KEY,undo_set_id TEXT NOT NULL UNIQUE);
     CREATE TABLE IF NOT EXISTS local_update_undo_links (
       predecessor_receipt_id TEXT PRIMARY KEY,undo_receipt_id TEXT NOT NULL UNIQUE,undo_id TEXT NOT NULL UNIQUE);`);
+  const columns = db.prepare('PRAGMA table_info(local_change_sets)').all() as { name: string }[];
+  if (!columns.some(column => column.name === 'source_run_id')) {
+    db.exec('ALTER TABLE local_change_sets ADD COLUMN source_run_id TEXT');
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS local_change_sets_run ON local_change_sets(owner_id, source_run_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS local_change_sets_run_claim ON local_change_sets(owner_id, source_run_id)
+      WHERE source_run_id IS NOT NULL AND status IN ('dispatching', 'completed', 'unknown');`);
   const row = (id: string): LocalChangeRow | undefined => db.prepare('SELECT * FROM local_change_sets WHERE change_set_id=?').get(id) as LocalChangeRow | undefined;
+  const runUndo = (runId: string, ownerId: string, credentialId?: string): LocalChangeRow | undefined =>
+    db.prepare(`SELECT * FROM local_change_sets WHERE owner_id=? AND source_run_id=? AND
+      (status IN ('dispatching', 'completed', 'unknown') OR
+        (status='pending' AND credential_id=? AND epoch=? AND expires_at>?))
+      ORDER BY CASE WHEN status='pending' THEN 1 ELSE 0 END, created_at DESC, change_set_id DESC LIMIT 1`)
+      .get(ownerId, runId, credentialId ?? null, undo.clock.snapshot().epoch, now()) as LocalChangeRow | undefined;
   const prune = (): void => {
     undo.prune();
     db.prepare("UPDATE local_change_sets SET encrypted='' WHERE encrypted<>'' AND (retained_until<=? OR epoch<>?)")
@@ -55,12 +73,21 @@ export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpda
         .all(value.change_set_id) as { member_id: string; receipt_id: string }[];
       if (!Array.isArray(expected) || !expected.length || expected.length > LOCAL_CHANGE_SET_LIMITS.members || links.length !== expected.length
         || new Set(expected.map(item => item.member_id)).size !== expected.length) return null;
+      const reversing = Boolean(value.undo_of || value.source_run_id);
       const result = expected.map(item => {
         if (item.binding.owner_ref !== value.change_set_id || item.binding.identity_hash !== value.review_hash
           || item.binding.attempt_id !== value.change_set_id + ':' + item.member_id
-          || item.binding.owner !== (value.undo_of ? 'local_undo' : 'local_change_set')) throw new Error('Receipt binding changed');
+          || item.binding.owner !== (reversing ? 'local_undo' : 'local_change_set')) throw new Error('Receipt binding changed');
         const receipt = undo.journal.find(item.binding);
         if (!receipt || !links.some(link => link.member_id === item.member_id && link.receipt_id === receipt.receipt_id)) throw new Error('Receipt proof is unavailable');
+        if (value.source_run_id) {
+          const original = item.run_predecessor;
+          if (original?.run_id !== value.source_run_id || !db.prepare(`SELECT 1 FROM local_update_undo_links
+            WHERE predecessor_receipt_id=? AND undo_receipt_id=? AND undo_id=?`)
+            .get(original.receipt_id, receipt.receipt_id, value.change_set_id + ':' + item.member_id)) {
+            throw new Error('Run undo proof is unavailable');
+          }
+        }
         return { member_id: item.member_id, receipt };
       });
       if (value.undo_of) {
@@ -81,7 +108,7 @@ export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpda
   const inspect = (value: LocalChangeRow): LocalChangeSetInspection => {
     const proof = value.status === 'completed' ? receipts(value) : null;
     const undoId = db.prepare('SELECT undo_set_id FROM local_change_set_undos WHERE original_set_id=?').pluck().get(value.change_set_id) as string | undefined;
-    let available = value.status === 'completed' && proof !== null && !value.undo_of && !undoId;
+    let available = value.status === 'completed' && proof !== null && !value.undo_of && !value.source_run_id && !undoId;
     if (available) {
       try {
         for (const item of proof!) {
@@ -91,6 +118,7 @@ export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpda
       } catch { available = false; }
     }
     return { change_set_id: value.change_set_id, source_proposal_id: value.source_proposal_id, undo_of: value.undo_of,
+      ...(value.source_run_id ? { source_run_id: value.source_run_id } : {}),
       status: value.status === 'dispatching' || (value.status === 'completed' && !proof) ? 'unknown'
         : value.status === 'pending' && (value.expires_at <= now() || value.epoch !== undo.clock.snapshot().epoch) ? 'expired' : value.status,
       created_at: value.created_at, decided_at: value.decided_at,
@@ -98,5 +126,5 @@ export const createLocalChangeSetStore = (db: Database.Database, undo: LocalUpda
         kind: item.receipt.kind, committed_at: item.receipt.committed_at } })) ?? [],
       undo_available: available, undo_change_set_id: undoId ?? null };
   };
-  return { row, prune, receipts, inspect };
+  return { row, runUndo, prune, receipts, inspect };
 };

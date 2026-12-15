@@ -33,6 +33,7 @@
 
 import Database from 'better-sqlite3';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createQuotaTracker, type LLMConfig } from '@recued/llm';
 import type {
   Checkpoint,
   Commit,
@@ -58,6 +59,9 @@ import {
 
 import { createManifestRegistry } from '../manifest-loader.js';
 import { createRecipeStore } from '../recipe-store.js';
+import { createCollectionRegistry } from '../collections/registry.js';
+import { createLLMConfigManager, type LLMConfigManager } from '../llm-config.js';
+import { composeExecutorConfig, type ComposeExecutorConfigDeps } from '../composition/bin/wire-executor-config.js';
 import {
   _testing as executeTesting,
   handleExecute,
@@ -199,6 +203,7 @@ const noAiRecipe = (): RecipeDefinition => ({
 const runReal = async (
   recipe: RecipeDefinition,
   config: Record<string, unknown>,
+  scheduled?: { llmManager: LLMConfigManager; schedule_id: string },
 ): Promise<AuditEntry | undefined> => {
   const registry = createManifestRegistry('/nonexistent');
   registry.register(aiManifest());
@@ -219,21 +224,26 @@ const runReal = async (
     text: async () => JSON.stringify({ ok: true }),
   })) as unknown as typeof fetch;
   try {
+    // The provider does not read the fake configuration, but the real adapter
+    // still needs a matching path to execute.
+    const llmConfig: LLMConfig = { slot_1: {
+      provider: 'openai', model: 'test-model', api_key: 'fixture', speed: 'fast', supports_json: true,
+    } };
+    const executorConfig = scheduled ? await composeExecutorConfig({
+      manifests: registry, baseVault: {}, llmConfig, llmManager: scheduled.llmManager, llmQuota: createQuotaTracker(),
+      collectionRegistry: createCollectionRegistry(), serverInstanceId: 'token-usage-test',
+    } as ComposeExecutorConfigDeps) : { manifests: registry, llmConfig, runTokenUsage: createRunTokenUsageSink() };
     await handleExecute({
       recipeStore,
-      executorConfig: {
-        manifests: registry,
-        // Any truthy config: the adapter refuses with AI_LLM_UNAVAILABLE when
-        // none is resolvable, and `executeLLM` (mocked) never reads it.
-        llmConfig: { slot_1: { provider: 'openai-compatible', model: 'test-model' } },
-        runTokenUsage: createRunTokenUsageSink(),
-      },
+      executorConfig,
       baseVault: {},
       instanceId: 'token-usage-test',
       auditLog: log,
     } as unknown as ExecuteHandlerDeps, {
       recipe_id: recipe.recipe_id,
-      trigger_source: 'manual',
+      trigger_source: scheduled ? 'schedule' : 'manual',
+      ...(scheduled ? { execution_source: { channel: 'schedule', actor: 'system', schedule_id: scheduled.schedule_id,
+        cron: '0 9 * * *', source_recipe: recipe.recipe_id } } : {}),
       config,
     } as never);
   } finally {
@@ -244,6 +254,21 @@ const runReal = async (
 
 describe('D-250 § D — the wiring: a real run stamps what it spent', () => {
   beforeEach(() => { llmMocks.executeLLM.mockClear(); });
+
+  it('carries the scheduling identity through the engine to the daily budget', async () => {
+    const db = new Database(':memory:');
+    try {
+      const llmManager = createLLMConfigManager(db);
+      const recipe = aiForeachRecipe();
+      const entry = await runReal(recipe, { rows: [{ id: 'a' }, { id: 'b' }] }, { llmManager, schedule_id: 'morning-schedule' });
+      expect(entry?.commit_status).toBe('succeeded');
+      expect(entry?.total_usage?.total_tokens).toBe(300);
+      const { total, by_work } = llmManager.getUsageByWork(new Date().toISOString().slice(0, 10));
+      expect(total).toBe(300);
+      expect(by_work.tokens).toMatchObject({ recipe: 300, unattributed: 0 });
+      expect(by_work.schedules).toEqual([{ schedule_id: 'morning-schedule', recipe_id: recipe.recipe_id, tokens: 300 }]);
+    } finally { db.close(); }
+  });
 
   it('⛔⛔ THE JOIN — one AI call, and the anchor carries its tokens', async () => {
     const entry = await runReal(aiRecipe(), { rows: [{ id: 'a' }] });

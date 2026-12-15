@@ -39,6 +39,9 @@ describe('deliberate server-switch continuity', () => {
     expect(safeServerSwitchLandingHash('#automation/coming-up'))
       .toBe('#automation/coming-up');
     expect(serverSwitchLandingAreaLabel('#automation/coming-up')).toBe('Automation · Coming up');
+    // D-410 ruling 23, step 23e — a workflow belongs to its server; the target's open ones are where it lands.
+    expect(safeServerSwitchLandingHash('#automation/workflows/wf_1')).toBe('#automation/workflows');
+    expect(serverSwitchLandingAreaLabel('#automation/workflows')).toBe('Automation · Workflows');
     expect(safeServerSwitchLandingHash('#settings/source-record-id/detail'))
       .toBe('#settings');
     expect(safeServerSwitchLandingHash('#kitchen/recipe/recipe_1'))

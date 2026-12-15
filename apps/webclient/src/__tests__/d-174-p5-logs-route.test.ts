@@ -308,6 +308,7 @@ const mountRoute = (overrides: {
   onHashSync?: Parameters<typeof bootstrapLogsRoute>[0]['onHashSync'];
   subscribe?: LogsRouteSubscribe;
   stopAllowingCaller?: Parameters<typeof bootstrapLogsRoute>[0]['stopAllowingCaller'];
+  endTriggerPreapprovalCaller?: Parameters<typeof bootstrapLogsRoute>[0]['endTriggerPreapprovalCaller'];
 } = {}) => {
   const doc = makeFakeDocument();
   if (overrides.replaceState !== undefined || overrides.pushState !== undefined) {
@@ -356,6 +357,8 @@ const mountRoute = (overrides: {
       : {}),
     ...(overrides.subscribe !== undefined ? { subscribe: overrides.subscribe } : {}),
     ...(overrides.stopAllowingCaller !== undefined ? { stopAllowingCaller: overrides.stopAllowingCaller } : {}),
+    ...(overrides.endTriggerPreapprovalCaller !== undefined
+      ? { endTriggerPreapprovalCaller: overrides.endTriggerPreapprovalCaller } : {}),
   });
   return { doc, root, route, listCaller, getCaller };
 };
@@ -460,9 +463,6 @@ describe('D-174 P5 - Runs route', () => {
     expect(routeStyles).toMatch(/\.logs-button \{[\s\S]*?min-height: 36px;/);
     expect(routeStyles).toMatch(
       /\.logs-row-open \{[\s\S]*?min-width: 36px;[\s\S]*?min-height: 36px;/,
-    );
-    expect(routeStyles).toMatch(
-      /@media \(max-width: 860px\)[\s\S]*?\.logs-table td\.logs-cell-status,[\s\S]*?\.logs-table td\.logs-cell-policy \{[\s\S]*?display: flex;/,
     );
 
     // Opening a run surfaces those links in the detail pane.
@@ -849,7 +849,6 @@ describe('D-174 P5 - Runs route', () => {
     // Columnar table headers.
     expect(html).toContain('<th scope="col">Outcome</th>');
     expect(html).toContain('<th scope="col">Policy</th>');
-    expect(html).toContain('data-label="Outcome"');
 
     // Status chip is color-coded by tone — `ok` for succeeded, `off` (danger)
     // for failed — and carries the label, not a glyph.
@@ -982,6 +981,42 @@ describe('D-174 P5 - Runs route', () => {
       );
       expect(summary.recordWarnings, scenario.status).toEqual([]);
     }
+  });
+
+  it('D-410 ruling 16, part 5c-3 — a run held for a colleague\'s yes names them, and points to Approvals to stop waiting', () => {
+    const until = Date.UTC(2026, 11, 6, 9, 30);
+    const summary = projectRunOutcomeSummary({
+      ...runDetail('awaiting_peer', 'approval-requested', { errors: [] }),
+      waiting_for: {
+        ask_id: 'ask-person-1', run_id: 'run-1', ingredient_id: 'acme-payouts', operation_id: 'acme-payouts.payout.create',
+        check_id: 'boss', name: 'The boss\'s yes', from: ['boss@acme.test', 'cfo@acme.test'], details: [],
+        asked_at: NOW - 1_000, expires_at: until, delivered: ['boss@acme.test'],
+      },
+    });
+    expect(summary).toMatchObject({ tone: 'attention', title: 'Waiting for a colleague\'s yes',
+      detail: 'The run stopped to ask boss@acme.test or cfo@acme.test to approve its next action ("The boss\'s yes"). '
+        + 'Nothing else has run.',
+      action: { href: '#approvals', label: 'Open Approvals' } });
+    expect(summary.nextStep).toBe(`It carries on by itself when they answer, until ${new Date(until).toLocaleString(undefined,
+      { dateStyle: 'medium', timeStyle: 'short' })}; no answer by then refuses the action. To stop waiting, cancel it in `
+      + 'Approvals. You cannot answer in their place.');
+    // ⛔ Never "another Recued server": that is a peer's question, which this is not.
+    expect(`${summary.detail} ${summary.nextStep ?? ''}`).not.toContain('another Recued server');
+  });
+
+  it('a run held for a colleague whose reply could not be read says so, and what was read (2026-12-05)', () => {
+    const summary = projectRunOutcomeSummary({
+      ...runDetail('awaiting_peer', 'approval-requested', { errors: [] }),
+      waiting_for: {
+        ask_id: 'ask-person-1', run_id: 'run-1', ingredient_id: 'acme-payouts', operation_id: 'acme-payouts.payout.create',
+        check_id: 'boss', name: 'The boss\'s yes', from: ['boss@acme.test'], details: [],
+        asked_at: NOW - 1_000, expires_at: NOW + 3_600_000, delivered: ['boss@acme.test'],
+        unread_reply: { by: 'boss@acme.test', at: NOW - 500, text: 'Approve it, thanks' },
+      },
+    });
+    expect(summary.detail).toBe('The run stopped to ask boss@acme.test to approve its next action ("The boss\'s yes"). '
+      + 'Nothing else has run. The reply from boss@acme.test could not be read as an answer: “Approve it, thanks”; they can '
+      + 'reply again with just Approve or Do not approve.');
   });
 
   it('uses structured termination, permission, and CLI causes instead of a generic failed outcome', () => {
@@ -1382,6 +1417,30 @@ describe('D-174 P5 - Runs route', () => {
     rig.route.dispose();
   });
 
+  it('D-410 slice 2 — lists the records a run nobody watched made or changed, each linking to it, and nothing otherwise', async () => {
+    const withLedger = { ...runDetail('succeeded', 'allowed'), made_or_changed: [
+      { action: 'made', record: { kind: 'records', publisher: 'recued-core', pack_slug: 'invoice-book', entity: 'invoice', id: 'inv_3' },
+        operation_id: 'recued-core.invoice-book.invoice.create', run_id: 'run-1', run_kind: 'schedule', at: 1_000 },
+      { action: 'changed', record: { kind: 'op', catalog_slug: 'xero', resource: 'bill', id: 'B-7' },
+        operation_id: 'recued-core/xero.bill.update', run_id: 'run-1', run_kind: 'schedule', at: 1_000 },
+    ] };
+    const rig = mountRoute({ getCaller: vi.fn<RunsGetCaller>(async () => ({ run: withLedger as never })) });
+    await rig.route.whenLoaded();
+    await rig.route.openRun('run-1');
+    const html = rig.root.children[0]?.innerHTML ?? '';
+    expect(html).toContain('Records it made or changed while nobody watched:');
+    expect(html).toContain('Made: invoice inv_3 <a class="logs-inline-link" href="#data/records/recued-core/invoice-book/invoice/inv_3">Open it</a>');
+    // A vendor's record names itself; it has no page here.
+    expect(html).toMatch(/Changed: bill B-7<\/li>/u);
+    rig.route.dispose();
+
+    const plain = mountRoute({ getCaller: vi.fn<RunsGetCaller>(async () => ({ run: runDetail('succeeded', 'allowed') })) });
+    await plain.route.whenLoaded();
+    await plain.route.openRun('run-1');
+    expect(plain.root.children[0]?.innerHTML ?? '').not.toContain('data-run-made-or-changed');
+    plain.route.dispose();
+  });
+
   it('D-341 slice B1 — lists what ran without asking, a Records write included, and says nothing when nothing did', async () => {
     const withList = { ...runDetail('succeeded', 'allowed'), preapproved: [
       { preapproval_id: 'tpa_1', trigger_kind: 'webhook', op: 'recued-core.body-signals.daily_metric.batch', writes: 1 },
@@ -1470,6 +1529,142 @@ describe('D-174 P5 - Runs route', () => {
     expect(plain.root.children[0]?.innerHTML ?? '').toContain('End it under Contracts');
     expect(plain.root.children[0]?.innerHTML ?? '').not.toContain('data-recued-logs-action="stop-allowing"');
     plain.route.dispose();
+  });
+
+  it('D-410 slice 4b — a run an AI automation\'s record started names the record and the automation, each linked', async () => {
+    const record = { kind: 'work' as const, entity: 'task' as const, id: 't-1' };
+    const made = { action: 'made' as const, record, operation_id: 'work.create', run_id: 'case-1', run_kind: 'ai_automation' as const,
+      at: NOW - 60_000, dish_id: 'dsh_desk', recipe_id: 'front-desk' };
+    const run = { ...runDetail('succeeded', 'allowed'), started_by: { record, made, title: 'Call Ana back', automation_name: 'Front desk' },
+      preapproved: [{ preapproval_id: 'tpa_1', trigger_kind: 'event_trigger', op: 'work-entity-task-update', writes: 1 }] };
+    const rig = mountRoute({ getCaller: vi.fn<RunsGetCaller>(async () => ({ run })) });
+    await rig.route.whenLoaded();
+    await rig.route.openRun('run-1');
+    const html = rig.root.children[0]?.innerHTML ?? '';
+    const why = (shown: string): string => {
+      expect(shown).toContain('data-run-started-by>');
+      return shown.split('data-run-started-by>')[1]!.split('</div>')[0]!.replace(/\s+/gu, ' ').trim();
+    };
+    expect(why(html)).toBe('<p class="logs-detail-row">Started by the task “Call Ana back”, which your AI automation “Front desk” made.</p> '
+      + '<p class="logs-detail-row"><a class="logs-inline-link" href="#data/task/t-1" aria-label="Open the task “Call Ana back”">Open the task</a> '
+      + '<a class="logs-inline-link" href="#chat/cases/dsh_desk" aria-label="Open the cases of your AI automation “Front desk”">'
+      + 'Open the automation’s cases</a></p>');
+    // What started it, then what it did without asking.
+    expect(html.indexOf('data-run-started-by')).toBeGreaterThan(-1);
+    expect(html.indexOf('data-run-started-by')).toBeLessThan(html.indexOf('data-trigger-preapproved'));
+    rig.route.dispose();
+
+    // Its automation gone: no name, and no link to cases that would open nothing.
+    const gone = mountRoute({ getCaller: vi.fn<RunsGetCaller>(async () => ({ run: { ...run, started_by: { record, made } } })) });
+    await gone.route.whenLoaded();
+    await gone.route.openRun('run-1');
+    expect(why(gone.root.children[0]?.innerHTML ?? '')).toBe('<p class="logs-detail-row">Started by a task, which an AI automation made.</p> '
+      + '<p class="logs-detail-row"><a class="logs-inline-link" href="#data/task/t-1">Open the task</a></p>');
+    gone.route.dispose();
+
+    const plain = mountRoute({ getCaller: vi.fn<RunsGetCaller>(async () => ({ run: runDetail('succeeded', 'allowed') })) });
+    await plain.route.whenLoaded();
+    await plain.route.openRun('run-1');
+    expect(plain.root.children[0]?.innerHTML ?? '').not.toContain('data-run-started-by');
+    plain.route.dispose();
+  });
+
+  it('D-410 slice 4b — "Turn off Always allow" ends its trigger\'s pre-approval from the run\'s page, as Contracts does', async () => {
+    const run = { ...runDetail('succeeded', 'allowed'),
+      preapproved: [{ preapproval_id: 'tpa_1', trigger_kind: 'event_trigger', op: 'work-entity-task-update', writes: 2, ended: false }] };
+    let release!: () => void;
+    const endTriggerPreapprovalCaller = vi.fn(async (_args: { id: string }) => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return { preapproval: {} };
+    });
+    const rig = mountRoute({ getCaller: vi.fn<RunsGetCaller>(async () => ({ run })), endTriggerPreapprovalCaller });
+    await rig.route.whenLoaded();
+    await rig.route.openRun('run-1');
+    const html = (): string => rig.root.children[0]?.innerHTML ?? '';
+    const KEY = 'trigger:tpa_1';
+    const shell = rig.root.children[0]!;
+    expect(html()).toContain('It stays on until you end it.');
+    expect(html()).toContain(`data-recued-logs-action="stop-allowing" data-recued-logs-stop-allowing-key="${KEY}">Turn off Always allow</button>`);
+    expect(html()).not.toContain('End it under Contracts');
+    // Asked once more, in the Contracts page's words; Cancel puts it back.
+    clickStopAllowing(shell, 'stop-allowing', KEY);
+    expect(html()).toContain('Its trigger keeps running it. From now on it asks you before these changes.');
+    expect(html()).toContain(`data-recued-logs-action="stop-allowing-cancel" data-recued-logs-stop-allowing-key="${KEY}">Cancel</button>`);
+    clickStopAllowing(shell, 'stop-allowing-cancel', KEY);
+    expect(html()).not.toContain('From now on it asks you');
+    clickStopAllowing(shell, 'stop-allowing', KEY);
+    expect(endTriggerPreapprovalCaller).not.toHaveBeenCalled();
+    clickStopAllowing(shell, 'stop-allowing-confirm', KEY);
+    expect(html()).toContain('aria-busy="true">Working…</button>');
+    // A second click while it works sends nothing more.
+    clickStopAllowing(shell, 'stop-allowing-confirm', KEY);
+    expect(endTriggerPreapprovalCaller).toHaveBeenCalledTimes(1);
+    expect(endTriggerPreapprovalCaller).toHaveBeenCalledWith({ id: 'tpa_1' });
+    release();
+    await vi.waitFor(() => expect(html()).toContain(
+      `data-recued-logs-stop-allowing-note="${KEY}">Always allow is off. Its trigger keeps running it, and asks you before these changes.</p>`));
+    expect(html()).not.toContain('It stays on until you end it');
+    rig.route.dispose();
+
+    // A refusal says why, and the button is there to try again.
+    const refused = mountRoute({ getCaller: vi.fn<RunsGetCaller>(async () => ({ run })),
+      endTriggerPreapprovalCaller: vi.fn(async () => { throw new Error('collection.contract.revokeTriggerPreapproval: Recued is busy'); }) });
+    await refused.route.whenLoaded();
+    await refused.route.openRun('run-1');
+    clickStopAllowing(refused.root.children[0]!, 'stop-allowing', KEY);
+    clickStopAllowing(refused.root.children[0]!, 'stop-allowing-confirm', KEY);
+    await vi.waitFor(() => expect(refused.root.children[0]?.innerHTML ?? '').toContain('Recued could not end it: Recued is busy'));
+    expect(refused.root.children[0]?.innerHTML ?? '').toContain('Turn off Always allow</button>');
+    refused.route.dispose();
+
+    // Without the call, or for a trigger this client has no words for: where to end it instead.
+    const plain = mountRoute({ getCaller: vi.fn<RunsGetCaller>(async () => ({ run })) });
+    await plain.route.whenLoaded();
+    await plain.route.openRun('run-1');
+    expect(plain.root.children[0]?.innerHTML ?? '').toContain('End it under Contracts');
+    expect(plain.root.children[0]?.innerHTML ?? '').not.toContain('Turn off Always allow');
+    plain.route.dispose();
+    const newer = mountRoute({ endTriggerPreapprovalCaller: vi.fn(async () => ({})), getCaller: vi.fn<RunsGetCaller>(async () => ({
+      run: { ...run, preapproved: [{ ...run.preapproved[0]!, trigger_kind: 'satellite' }] } })) });
+    await newer.route.whenLoaded();
+    await newer.route.openRun('run-1');
+    expect(newer.root.children[0]?.innerHTML ?? '').toContain('End it under Contracts');
+    expect(newer.root.children[0]?.innerHTML ?? '').not.toContain('Turn off Always allow');
+    newer.route.dispose();
+  });
+
+  it('D-410 slice 4b — one turned off since says so; a server that does not say keeps the way to Contracts', async () => {
+    const write = { preapproval_id: 'tpa_1', trigger_kind: 'event_trigger', op: 'work-entity-task-update', writes: 1 };
+    const endTriggerPreapprovalCaller = vi.fn(async () => ({}));
+    const shown = async (ended: boolean | undefined, wired: boolean): Promise<string> => {
+      const rig = mountRoute({ ...(wired ? { endTriggerPreapprovalCaller } : {}),
+        getCaller: vi.fn<RunsGetCaller>(async () => ({ run: { ...runDetail('succeeded', 'allowed'),
+          preapproved: [{ ...write, ...(ended !== undefined ? { ended } : {}) }] } })) });
+      await rig.route.whenLoaded();
+      await rig.route.openRun('run-1');
+      // A confirm for one not offered (a page that has since changed) ends nothing.
+      clickStopAllowing(rig.root.children[0]!, 'stop-allowing', 'trigger:tpa_1');
+      clickStopAllowing(rig.root.children[0]!, 'stop-allowing-confirm', 'trigger:tpa_1');
+      await new Promise((resolve) => { setTimeout(resolve, 0); });
+      const html = rig.root.children[0]?.innerHTML ?? '';
+      rig.route.dispose();
+      return html.split('data-trigger-preapproved>')[1]!.split('</div>')[0]!;
+    };
+    for (const wired of [true, false]) {
+      const off = await shown(true, wired);
+      expect(off).toContain('<p class="logs-detail-row" data-trigger-preapproved-ended>You have turned it off since.</p>');
+      expect(off).not.toContain('stays on');
+      expect(off).not.toContain('Turn off Always allow');
+      expect(off).not.toContain('End it under Contracts');
+    }
+    // Its key is not offered either: a confirm for it would end nothing and say "off".
+    const older = await shown(undefined, true);
+    expect(older).toContain('End it under Contracts');
+    expect(older).not.toContain('Turn off Always allow');
+    expect(endTriggerPreapprovalCaller).not.toHaveBeenCalled();
+    // Still on: the same two clicks end it.
+    expect(await shown(false, true)).toContain('Always allow is off. Its trigger keeps running it');
+    expect(endTriggerPreapprovalCaller).toHaveBeenCalledWith({ id: 'tpa_1' });
   });
 
   it('opens an inbound #logs run_id on initial mount', async () => {
@@ -1844,7 +2039,7 @@ describe('D-181 slice 5b — Runs Active section', () => {
     });
   }
 
-  it('renders the execution.active list with lanes, a run Kill control, and queued Cancel/Promote controls', async () => {
+  it('renders lanes and labels live controls by what they do', async () => {
     const rig = mountActive();
     await rig.route.whenLoaded();
 
@@ -1862,18 +2057,17 @@ describe('D-181 slice 5b — Runs Active section', () => {
     // Lane occupancy + oldest-wait formatting.
     expect(html).toContain('Heavy work on your server 2/2');
     expect(html).toContain('oldest 12m');
-    // The run entry exposes a Kill button bound to its run_id; the queued call
-    // exposes Cancel + Promote bound to its queued_call_id.
+    // The stop action owns the run id. Both queue actions own the queued call id.
     expect(html).toContain('kill-run');
     expect(html).toContain('data-run-id="run-active-1"');
     expect(html).toContain(
-      'aria-label="Kill docs/normalize-document · parse (run-active-1)"',
+      'aria-label="Stop run docs/normalize-document · parse (run-active-1)"',
     );
     expect(html).toContain('cancel-call');
     expect(html).toContain('promote-call');
     expect(html).toContain('data-queued-call-id="call-7"');
     expect(html).toContain(
-      'aria-label="Promote media/transcode (call-7)"',
+      'aria-label="Move to front media/transcode (call-7)"',
     );
     expect(html).toContain(
       'aria-label="Cancel media/transcode (call-7)"',
@@ -1893,7 +2087,7 @@ describe('D-181 slice 5b — Runs Active section', () => {
     await rig.route.whenLoaded();
     const html = rig.html();
     expect(html).toContain('Normalize documents · Convert to text');
-    expect(html).toContain('aria-label="Kill Normalize documents · Convert to text (run-active-1)"');
+    expect(html).toContain('aria-label="Stop run Normalize documents · Convert to text (run-active-1)"');
     expect(html).toContain('One-off recipe “Transcode the clip” · Transcode media');
     expect(html).not.toContain('docs/normalize-document · parse');
     rig.route.dispose();
@@ -1965,10 +2159,10 @@ describe('D-181 slice 5b — Runs Active section', () => {
     expect(rig.route.inFlightWorkPrompt()).toBe(
       'A run action is still in progress. Leave Logs anyway?',
     );
-    expect(rig.html()).toContain('Killing…');
+    expect(rig.html()).toContain('Stopping…');
     expect(rig.html()).toContain(
       'data-run-id="run-active-1" '
-      + 'aria-label="Killing… docs/normalize-document · parse (run-active-1)" '
+      + 'aria-label="Stopping… docs/normalize-document · parse (run-active-1)" '
       + 'aria-disabled="true" aria-busy="true"',
     );
     expect(rig.html()).not.toContain(
@@ -2075,11 +2269,11 @@ describe('D-181 slice 5b — Runs Active section', () => {
     await rig.route.whenLoaded();
 
     const pendingPromote = rig.route.promoteCall('call-7');
-    expect(rig.html()).toContain('Promoting…');
+    expect(rig.html()).toContain('Moving…');
     expect(rig.html()).toContain(
       'data-recued-logs-action="promote-call" '
       + 'data-queued-call-id="call-7" '
-      + 'aria-label="Promoting… media/transcode (call-7)" '
+      + 'aria-label="Moving… media/transcode (call-7)" '
       + 'aria-disabled="true" '
       + 'aria-busy="true"',
     );
@@ -2113,8 +2307,8 @@ describe('D-181 slice 5b — Runs Active section', () => {
     expect(cancelRig.html()).toContain(
       'data-recued-logs-action="promote-call" '
       + 'data-queued-call-id="call-7" '
-      + 'aria-label="Promote media/transcode (call-7)" '
-      + 'aria-disabled="true">Promote',
+      + 'aria-label="Move to front media/transcode (call-7)" '
+      + 'aria-disabled="true">Move to front',
     );
     cancel.resolve({ status: 'already_dispatched' });
     await pendingCancel;
@@ -2325,34 +2519,21 @@ describe('R17 — Active peek-strip (default #logs view)', () => {
     rig.route.dispose();
   });
 
-  it('shows capped inline glance rows (no controls) + a manage link when short', async () => {
+  it('summarizes active and stalled work and links to the console', async () => {
     const rig = mountPeek([
       runEntry(),
-      runEntry({ run_id: 'run-active-2', recipe_id: 'r2' }),
+      runEntry({ run_id: 'run-active-2', recipe_id: 'r2', progress: { contract: 'silent', stalled: true } }),
     ]);
     await rig.route.whenLoaded();
     const html = rig.html();
     expect(html).toContain('2 active entries');
-    expect(html).toContain('logs-peek-row');
+    expect(html).toContain('1 stalled');
     // Glance-only — acting on a run happens in the console.
     expect(html).not.toContain('kill-run');
     expect(html).not.toContain('promote-call');
     // The manage link deep-links to the console.
     expect(html).toContain('Manage active work');
     expect(html).toContain('href="#logs/active"');
-    rig.route.dispose();
-  });
-
-  it('collapses to "N running ▸ manage" (no rows) beyond the cap', async () => {
-    const many = Array.from({ length: 5 }, (_, i) =>
-      runEntry({ run_id: `run-active-${i}`, recipe_id: `r-${i}` }));
-    const rig = mountPeek(many);
-    await rig.route.whenLoaded();
-    const html = rig.html();
-    expect(html).toContain('5 active entries');
-    expect(html).toContain('href="#logs/active"');
-    // Capped — no inline rows when busy, so History is never buried.
-    expect(html).not.toContain('logs-peek-row');
     rig.route.dispose();
   });
 
@@ -3052,6 +3233,13 @@ describe('D-237 P2 residual — the all-refused run is visible to a reader', () 
       expect(projectRunYieldNotice(y(1, 1))?.message).toContain(
         'The one thing this run touched failed.',
       );
+    });
+
+    it('explains why emails in a recipe loop were skipped', () => {
+      expect(projectRunYieldNotice({ ...y(2, 2), items_mail_paused: 2 })?.message)
+        .toBe('2 emails were skipped because a recipient has automated email paused in Contacts.');
+      expect(projectRunYieldNotice({ ...y(4, 2), items_mail_paused: 1 })?.message)
+        .toContain('One email was skipped because a recipient has automated email paused in Contacts.');
     });
 
     it('SKIPS a malformed tally rather than coercing it', () => {

@@ -19,6 +19,24 @@ for (const width of [280, 1280]) {
     await expect(page.locator('[data-preapproval-verify-status]')).toBeFocused();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
+  test(`verifies the Google event and restores the link after reload at ${width}px`, async ({ page }) => {
+    await open(page, width, 'calendar');
+    const verify = page.getByRole('button', { name: 'Verify calendar outcome' });
+    const event = page.getByRole('link', { name: 'Open event in Google Calendar' });
+    const continuation = page.getByRole('button', { name: 'Prepare continuation review' });
+    await expect(event).toHaveCount(0);
+    await expect(continuation).toHaveCount(0);
+    await verify.focus();
+    await verify.press('Enter');
+    await expect(page.locator('[data-preapproval-verify-status]')).toBeFocused();
+    await expect(event).toHaveAttribute('href', 'https://calendar.google.com/calendar/event?eid=ZXhhY3QtZXZlbnQ');
+    await expect(continuation).toBeVisible();
+    await expect(verify).toHaveCount(0);
+    await page.reload();
+    await expect(event).toBeVisible();
+    expect((await state(page)).calls.filter((item: { method: string }) => item.method !== 'preapproval.get'))
+      .toEqual([{ method: 'preapproval.reconcile', args: { proposal_id: 'pap_11111111-1111-4111-8111-111111111111', member_id: 'pam_44444444-4444-4444-8444-444444444444' } }]);
+  });
   for (const scenario of ['missing', 'ambiguous']) test(`retains ${scenario} uncertainty at ${width}px`, async ({ page }) => {
     await open(page, width, scenario);await page.getByRole('button', { name: 'Verify mail outcome' }).click();
     await expect(page.locator('[data-preapproval-verify-status]')).toContainText('remains uncertain');

@@ -92,6 +92,7 @@ import {
 } from '../connection-removal.js';
 import type { ConnectionsDeleteEffects } from './state.js';
 import { mcpPackBadge, type McpPackBadge, type McpPackStatusView } from './mcp-pack.js';
+import type { McpPackRecipeUse, McpPackToolChange } from '@recued/contracts';
 import type { McpPackReviewState } from './state.js';
 import {
   canApplyConnectionSetupGuideSuggestion,
@@ -483,7 +484,7 @@ const renderMcpPackBadge = (
     : `<button type="button" class="connections-mcp-pack-action"`
       + ` data-action="connections-mcp-pack-${e(badge.action)}"`
       + ` data-mcp-pack-action="${e(badge.action)}"`
-      + ` data-kind="${e(conn.kind)}" data-name="${e(conn.name)}">${e(mcpPackActionLabel(badge.action))}</button>`;
+      + ` data-kind="${e(conn.kind)}" data-name="${e(conn.name)}">${e(status.status === 'drifted' ? 'Review changed tools' : mcpPackActionLabel(badge.action))}</button>`;
   return `
     <div class="connections-mcp-pack" data-conn-mcp-pack="${e(connectionRowKey(conn.kind, conn.name))}" data-mcp-pack-tone="${e(badge.tone)}">
       <p class="connections-mcp-pack-heading"><span class="connections-mcp-pack-label">${e(badge.label)}</span></p>
@@ -507,6 +508,43 @@ const mcpPackActionLabel = (action: NonNullable<McpPackBadge['action']>): string
 export const MCP_PACK_INSTALL_SCOPE_HOST_ATTR =
   'data-recued-mcp-pack-install-scope';
 
+const renderMcpPackRecipeUses = (uses: McpPackRecipeUse[]): string => {
+  if (uses.length === 0) return '';
+  return `<ul>${uses.map(use => {
+    const steps = use.steps.map(step => {
+      const href = `#kitchen/recipe/${encodeURIComponent(use.recipe_id)}/step/${encodeURIComponent(step.step_id)}`;
+      return `<li><a href="${e(href)}">Open step ${e(step.step_id)}</a></li>`;
+    }).join('');
+    const schedules = use.schedules.map(schedule => {
+      const when = schedule.run_at === undefined
+        ? schedule.cron_expression : new Date(schedule.run_at).toLocaleString();
+      return `<li>Schedule <code>${e(schedule.schedule_id)}</code> · ${schedule.enabled ? 'Enabled' : 'Paused'}${when ? ` · ${e(when)}` : ''}</li>`;
+    }).join('');
+    return `<li><strong>${e(use.name)}</strong><ul>${steps}${schedules}</ul></li>`;
+  }).join('')}</ul>`;
+};
+
+const renderMcpPackToolChange = (change: McpPackToolChange, replacement: string | undefined): string => {
+  const fields = change.fields;
+  const fieldList = (label: string, names: string[]) => names.length === 0 ? ''
+    : `<li>${e(label)} — ${names.map(name => `<code>${e(name)}</code>`).join(', ')}</li>`;
+  const changes = fields ? [
+    fieldList('Added', fields.added.filter(name => !fields.now_required.includes(name))),
+    fieldList('Removed', fields.removed),
+    fieldList('Changed', fields.changed),
+    fieldList('Required now', fields.now_required),
+    fieldList('Optional now', fields.now_optional),
+  ].join('') : '';
+  const label = change.kind === 'changed' ? 'Input schema changed' : change.kind === 'added' ? 'Added' : 'Removed';
+  return `<li class="connections-review-row">
+    <strong><code>${e(change.tool)}</code></strong> · ${label}
+    ${changes ? `<ul>${changes}</ul>` : ''}
+    ${replacement && change.uses.length > 0 && change.kind === 'changed'
+      ? `<p>Operation ID after installing this update <code>${e(replacement)}</code></p>` : ''}
+    ${renderMcpPackRecipeUses(change.uses)}
+  </li>`;
+};
+
 /** D-225 Slice 2 — the generated-pack review screen.
  *
  *  The middle of the enrollment chain: `#connections → mcp → create → success`
@@ -526,10 +564,11 @@ export const MCP_PACK_INSTALL_SCOPE_HOST_ATTR =
 const renderMcpPackReview = (review: McpPackReviewState | null): string => {
   if (review === null) return '';
   const conn = e(review.connection.name);
-  const head = `<h3 class="connections-review-title">Tools published by “${conn}”</h3>`;
+  const head = `<h3 class="connections-review-title" tabindex="-1" data-mcp-pack-review-heading="">Tools published by “${conn}”</h3>`;
   if (review.loading) {
     return `<section class="connections-review" data-mcp-pack-review="${conn}">${head}
-      <p class="connections-review-note">Asking the server what it offers…</p></section>`;
+      <p class="connections-review-note" role="status">Asking the server what it offers…</p>
+      <button type="button" data-action="connections-mcp-pack-cancel">Cancel</button></section>`;
   }
   if (review.error !== null) {
     return `<section class="connections-review" data-mcp-pack-review="${conn}" data-review-state="error">${head}
@@ -540,6 +579,10 @@ const renderMcpPackReview = (review: McpPackReviewState | null): string => {
   }
   const view = review.view;
   if (view === null) return '';
+  const operationId = (segment: string) => `recued-local.${review.pack_slug}.${segment}`;
+  const toolChanges = review.changes?.tools ?? [];
+  const unresolved = review.changes?.unresolved ?? [];
+  const replacements = new Map(view.rows.map(row => [row.tool, operationId(row.op)]));
   const rows = view.rows.map((r) => {
     const claim = r.claim === undefined
       ? ''
@@ -556,6 +599,7 @@ const renderMcpPackReview = (review: McpPackReviewState | null): string => {
     return `<li class="connections-review-row" data-review-op="${e(r.op)}">
       <p class="connections-review-tool"><code>${e(r.tool)}</code></p>
       ${desc}${claim}
+      ${unresolved.length > 0 ? `<details><summary>Operation ID</summary><code>${e(operationId(r.op))}</code></details>` : ''}
       <p class="connections-review-tier">Held for approval — ${e(r.selected.risk)} / ${e(r.selected.approval)}</p>
       ${offer}
     </li>`;
@@ -570,6 +614,15 @@ const renderMcpPackReview = (review: McpPackReviewState | null): string => {
   return `
     <section class="connections-review" data-mcp-pack-review="${conn}" data-review-state="ready">
       ${head}
+      ${toolChanges.length > 0 ? `<section class="connections-review-changes">
+        <h4>Tool changes</h4>
+        <ul class="connections-review-list">${toolChanges.map(change => renderMcpPackToolChange(change, replacements.get(change.tool))).join('')}</ul>
+      </section>` : ''}
+      ${unresolved.length > 0 ? `<section class="connections-review-changes">
+        <h4>Recipe steps to repair</h4>
+        <p>These steps still call operations removed from the installed pack.</p>
+        ${renderMcpPackRecipeUses(unresolved)}
+      </section>` : ''}
       <p class="connections-review-summary">${e(view.summary)}</p>
       <ul class="connections-review-list">${rows}</ul>
       ${installScope}
@@ -4265,6 +4318,8 @@ ${REFERENCE_PROVENANCE_STYLES}
   border-top: 1px solid var(--border-subtle, rgba(127,127,127,0.18));
 }
 .connections-review-tool { margin: 0; font-size: 13px; }
+.connections-review-changes, .connections-review-row { overflow-wrap: anywhere; }
+.connections-review-changes ul ul { padding-inline-start: 1.25rem; }
 .connections-review-desc { margin: 2px 0 0; font-size: 12px; color: var(--fg-muted); }
 .connections-review-claim { margin: 2px 0 0; font-size: 12px; font-style: italic; color: var(--fg-muted); }
 .connections-review-tier { margin: 2px 0 0; font-size: 12px; font-weight: 600; }

@@ -23,7 +23,7 @@ const runResult = (name: string, chars: number, sidebar?: unknown[]) => {
 };
 
 /** Three page reads, then an answer: every fold prompt the turn sent, and the order of its main and fold calls. */
-const readThree = async (opts: { chars: number; input_token_budget?: number; sidebar?: (name: string) => unknown[] }) => {
+const readThree = async (opts: { chars: number; input_token_budget?: number; sidebar?: (name: string) => unknown[]; told?: true }) => {
   const folds: Array<Record<string, unknown>> = [];
   const order: string[] = [];
   let main = 0;
@@ -49,6 +49,7 @@ const readThree = async (opts: { chars: number; input_token_budget?: number; sid
       return { ok: true as const, result: runResult(name, opts.chars, opts.sidebar?.(name)) };
     },
     emit: () => undefined, now: () => 1_000,
+    ...(opts.told ? { onModelCall: () => { order.push('told'); } } : {}),
   } as never);
   expect(main).toBe(4);
   return { folds, order };
@@ -84,4 +85,17 @@ it('keeps a sidebar that is not a copy of the render', async () => {
   const since = folds.at(-1)!.tool_results_since as Since;
   expect(since.map((call) => (call.result.output.sidebar as Array<{ text: string }>)[0]!.text))
     .toEqual(['SIDEBAR-A of its own', 'SIDEBAR-B of its own', 'SIDEBAR-C of its own']);
+});
+
+it('says when each of its model calls starts, a fold\'s too (D-342 §68)', async () => {
+  // 2026-12-12 (the owner: "5 min for a call") — a call writes no row until it answers, and a stream waiting for a run's
+  //   suggestions counts a call in progress as their progress: a fold between rounds is one, as the closing one is.
+  const between = (await readThree({ chars: 35_000, input_token_budget: 128_000, told: true })).order;
+  const betweenCalls = between.filter((step) => step !== 'told');
+  expect(betweenCalls.slice(0, betweenCalls.lastIndexOf('main'))).toContain('fold');
+  expect(between).toEqual(betweenCalls.flatMap((step) => ['told', step]));
+  const closing = (await readThree({ chars: 2_000, told: true })).order;
+  const closingCalls = closing.filter((step) => step !== 'told');
+  expect(closingCalls.at(-1)).toBe('fold');
+  expect(closing).toEqual(closingCalls.flatMap((step) => ['told', step]));
 });

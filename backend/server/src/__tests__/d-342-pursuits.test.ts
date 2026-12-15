@@ -9,6 +9,7 @@ import { createAssetOccurrenceService, type AssetOccurrenceService } from '../si
 import { createYoursService } from '../situations/yours-service.js';
 import { createSituationStore } from '../storage/situation-store.js';
 import { createSphereStore, type SphereStore } from '../storage/sphere-store.js';
+import { buildChatTier1Handlers, type ChatToolHandlerDeps } from '../chat-tool-handlers.js';
 
 // D-342 slice 1 — the Pursuit type, the Pursuits/Assets split of Yours, and ending a pursuit.
 const owner: ExecutionSource = { channel: 'user', actor: 'user_self', user_id: 'owner', client_token_id: 'paired' };
@@ -30,7 +31,7 @@ const fixture = (spheres?: (db: Database.Database, work: ReturnType<typeof creat
   const pursuit = async (name: string, input: Record<string, unknown> = {}) =>
     (await command({ action: 'asset.create', class_id: PURSUIT_CLASS_ID, input: { name, ...input } })).id!;
   const names = async (input: YoursReadRequest) => (await service.snapshot(input)).assets.map(asset => asset.name).sort();
-  return { db, work, service, command, pursuit, names, advance: () => { time += 60_000; return time; } };
+  return { db, work, dispatchers, service, command, pursuit, names, advance: () => { time += 60_000; return time; } };
 };
 
 /** Two pursuits (one part of the other) beside two things: a passport whose expiry is
@@ -144,5 +145,22 @@ describe('D-342 §3 ending a pursuit', () => {
     expect(f.work.readAsset(f.spanish)!.status).toBe('active');
     await f.command({ action: 'asset.update', id: f.b1, patch: { status: 'active', attributes: { ended_as: null } } });
     expect(f.work.readAsset(f.b1)).toMatchObject({ status: 'active', attributes: { ended_as: null } });
+  });
+  it('ends one the owner asks their chat to end the same way: its part ends with it (2026-11-30)', async () => {
+    // The owner: "allow the pursuit to be ended on owner's request in chat too". The chat's work.update, the owner
+    // having approved it, through the same dispatcher and retirement walk as Yours's Let go.
+    const f = await seeded();
+    const update = buildChatTier1Handlers({ getWorkEntityCrudDeps: () => ({ store: f.work, resolver: createWorkEntityResolver(f.work), dispatchers: f.dispatchers }),
+      getOpAdmissionGate: () => ({ isFrozenByPause: () => false, isOpGranted: () => true }), now: () => Date.now() } as unknown as ChatToolHandlerDeps)['work.update']!;
+    const approved = { channel: 'internal_function_call', session_id: 'sess-1', owner_approved: true,
+      execution_source: { channel: 'chat', actor: 'user_self', chat_session_id: 'chat-1', user_id: 'owner' } } as never;
+    expect(await update({ kind: 'asset', id: f.spanish, ended_as: 'let_go' }, approved))
+      .toMatchObject({ ok: true, result: { fields: ['ended_as'], ended_with_it: ['B1 by December'] } });
+    expect(f.work.readAsset(f.spanish)).toMatchObject({ status: 'retired', attributes: { horizon: 'ongoing', ended_as: 'let_go' } });
+    const b1 = f.work.readAsset(f.b1)!;
+    expect(b1.status).toBe('retired'); expect(b1.attributes.ended_as).toBeUndefined();
+    // Brought back in Yours, as one ended there is.
+    await f.command({ action: 'asset.update', id: f.spanish, patch: { status: 'active', attributes: { ended_as: null } } });
+    expect(f.work.readAsset(f.spanish)).toMatchObject({ status: 'active', attributes: { ended_as: null } });
   });
 });

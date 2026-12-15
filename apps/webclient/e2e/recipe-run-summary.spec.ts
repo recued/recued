@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { installedRecipeOpener } from './helpers/recipes.js';
 
 type Surface = 'recipes' | 'packs';
 const openResult = async (page: Page, surface: Surface) => {
@@ -6,7 +7,7 @@ const openResult = async (page: Page, surface: Surface) => {
   if (surface === 'recipes') {
     await page.goto(`/full-app-harness.html?recipes=installed&recipe_default_run=1&${query}#recipes`);
     await page.waitForFunction(() => window.__app?.ready === true);
-    await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+    await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
     const root = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
     await root.locator('[data-recued-recipes-action="run-defaults"]').click();
     await expect(root.locator('[data-recued-run-summary]')).toBeVisible();

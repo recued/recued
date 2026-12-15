@@ -3,14 +3,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { DAY_MS, type CanonicalEvent, type CalendarOverlapRequest } from '@recued/contracts';
+import { DAY_MS, type BookingLifecycleState, type CanonicalEvent, type CalendarOverlapRequest } from '@recued/contracts';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import { createBlobStore } from '../../../storage/blob-store.js';
+import { createWorkEntityStore, ensureWorkEntitySchema } from '../../../storage/work-entity-store.js';
 import { createInstanceStore } from '../../instance-store.js';
 import { createCalendarCollection, type CalendarCollection } from '../calendar-collection.js';
 import { createLocalCalendarProvider, LOCAL_CALENDAR_CAPS } from '../local-provider.js';
-import { readCalendarOverlaps } from '../event-overlaps.js';
+import { readBookingCalendarConflicts, readCalendarAvailability, readCalendarOverlaps } from '../event-overlaps.js';
 
 const NOW = Date.parse('2026-11-01T09:00:00Z');
 const input: CalendarOverlapRequest = { start_at: NOW, end_at: NOW + 3_600_000, timezone: 'America/Los_Angeles', is_all_day: false };
@@ -18,8 +19,8 @@ let db: Database.Database, dir: string;
 let instances: ReturnType<typeof createInstanceStore>;
 let collections: Map<string, CalendarCollection>;
 const deps = () => ({ instances, getCollection: (slug: string) => collections.get(slug), now: () => NOW });
-const add = (slug: string, remote = false, backfill = true) => {
-  instances.upsert({ platform: 'calendar', slug, adapter_type: remote ? 'gcal' : 'local', config: {},
+const add = (slug: string, remote = false, backfill = true, adapter: 'gcal' | 'graph' = 'gcal') => {
+  instances.upsert({ platform: 'calendar', slug, adapter_type: remote ? adapter : 'local', config: {},
     caps: LOCAL_CALENDAR_CAPS, auth_state: 'healthy', last_synced_at: remote ? NOW : null });
   if (backfill) instances.markBackfillComplete('calendar', slug);
   const provider = createLocalCalendarProvider({ slug, now: () => NOW,
@@ -54,6 +55,35 @@ it('reads projected overlaps with exclusive boundaries, including events spannin
   expect(result.truncated).toBe(false); expect(reads).toHaveBeenCalledTimes(2); expect(full).not.toHaveBeenCalled();
 });
 
+it('reads only requested, current confirmed bookings with exclusive slot boundaries', () => {
+  ensureWorkEntitySchema(db);
+  const work = createWorkEntityStore(db);
+  work.registerSource({ id: 'recued.booking', top_tier_kind: 'booking', source_kind: 'builtin', source_label: 'Bookings', write_capable: true });
+  const book = (title: string, slot_start_at: number, slot_end_at: number, lifecycle_state: BookingLifecycleState = 'confirmed') =>
+    work.writeBooking({ title, source_id: 'recued.booking', slot_start_at, slot_end_at, lifecycle_state }, NOW);
+  const confirmed = book('Client appointment', NOW - 1_800_000, NOW + 1_800_000);
+  book('Previous appointment', NOW - 1_800_000, NOW);
+  book('Next appointment', input.end_at, input.end_at + 1_800_000);
+  book('Pending appointment', NOW, input.end_at, 'pending');
+  book('Completed appointment', NOW, input.end_at, 'completed');
+  const removed = book('Removed appointment', NOW, input.end_at);
+  work.deleteBooking(removed.id, { tombstone: true, now: NOW });
+  work.writeBooking({ title: 'Undated appointment', source_id: 'recued.booking' }, NOW);
+  const read = vi.fn(work.listConfirmedBookingOverlaps);
+  expect(readCalendarOverlaps(deps(), input, read).bookings).toBeUndefined();
+  expect(read).not.toHaveBeenCalled();
+
+  const request = { ...input, include_bookings: true };
+  expect(readCalendarOverlaps(deps(), request, read).bookings).toEqual({
+    status: 'checked', truncated: false, overlaps: [{
+      id: confirmed.id, title: confirmed.title, start_at: confirmed.slot_start_at, end_at: confirmed.slot_end_at,
+    }],
+  });
+  work.writeBooking({ ...confirmed, lifecycle_state: 'cancelled' }, NOW + 1);
+  expect(readCalendarOverlaps(deps(), request, read).bookings).toEqual({ status: 'checked', truncated: false, overlaps: [] });
+  expect(readCalendarOverlaps(deps(), request).bookings).toEqual({ status: 'unavailable' });
+});
+
 it('compares floating all-day dates on the draft clock across a 25-hour day', async () => {
   const first = Date.parse('2026-11-01T00:00:00Z');
   await seed('local', 'all-day', { is_all_day: true, start_at: first, end_at: first + DAY_MS });
@@ -77,6 +107,7 @@ it('merges duplicate copies, preserves different occurrences, and excludes every
   expect(before.events[0]!.calendars).toEqual(['On this server', 'work']);
   const exclude = { slug: 'local', source_id: 'self', expected_incarnation: instances.getIncarnation!('calendar', 'local')! };
   expect(readCalendarOverlaps(deps(), { ...input, exclude }).events.map(event => event.summary)).toEqual(['next-occurrence']);
+  expect(readCalendarAvailability(deps(), { ...input, exclude }).busy).toEqual([{ start_at: NOW + 1000, end_at: NOW + 2000 }]);
   expect(() => readCalendarOverlaps(deps(), { ...input, exclude: { ...exclude, expected_incarnation: 'replaced' } })).toThrow(/changed/);
   await seed('work', 'no-uid-1', { ical_uid: '' }); await seed('work', 'no-uid-2', { ical_uid: '' });
   expect(readCalendarOverlaps(deps(), { ...input, exclude }).events.map(event => event.summary)).toEqual(['no-uid-1', 'no-uid-2', 'next-occurrence']);
@@ -103,6 +134,43 @@ it('bounds dense calendars and declares that the displayed preview is incomplete
   for (let i = 0; i < 202; i++) await seed('local', `event-${i}`, { start_at: NOW + i });
   const result = readCalendarOverlaps(deps(), input);
   expect(result.events).toHaveLength(12); expect(result.truncated).toBe(true);
+  expect(readCalendarAvailability(deps(), input)).toMatchObject({ truncated: true, busy: [] });
+});
+
+it('merges every busy event beyond the preview length while preserving the remaining gap', async () => {
+  const halfHour = 30 * 60_000;
+  const request = { ...input, end_at: NOW + 16 * halfHour };
+  for (let index = 0; index < 13; index++) {
+    await seed('local', `busy-${index}`, { start_at: NOW + index * halfHour, end_at: NOW + (index + 1) * halfHour });
+  }
+  await seed('local', 'marked-free', { start_at: NOW + 13 * halfHour, end_at: request.end_at, availability: 'free' });
+  await seed('local', 'cancelled', { start_at: NOW + 13 * halfHour, end_at: request.end_at, status: 'cancelled' });
+  expect(readCalendarOverlaps(deps(), request)).toMatchObject({ truncated: true });
+  expect(readCalendarAvailability(deps(), request)).toEqual({
+    ...request, checked_at: NOW, sources: [{ slug: 'local', name: 'On this server', status: 'local', last_synced_at: null }],
+    truncated: false, busy: [{ start_at: NOW, end_at: NOW + 13 * halfHour }],
+  });
+});
+
+it('includes the full checked booking window only on request and closes a genuinely incomplete scan', async () => {
+  const fifteenMinutes = 15 * 60_000;
+  const request = { ...input, end_at: NOW + 16 * fifteenMinutes };
+  await seed('local', 'meeting', { end_at: NOW + fifteenMinutes });
+  const bookings = Array.from({ length: 13 }, (_, index) => ({
+    id: `booking-${index}`, title: 'Consultation',
+    start_at: NOW + (index + 1) * fifteenMinutes, end_at: NOW + (index + 2) * fifteenMinutes,
+  }));
+  const read = vi.fn(() => bookings);
+  expect(readCalendarAvailability(deps(), request, read).busy).toEqual([{ start_at: NOW, end_at: NOW + fifteenMinutes }]);
+  expect(read).not.toHaveBeenCalled();
+  const optedIn = { ...request, include_bookings: true };
+  expect(readCalendarOverlaps(deps(), optedIn, read).bookings).toMatchObject({ status: 'checked', truncated: true });
+  expect(readCalendarAvailability(deps(), optedIn, read)).toMatchObject({
+    bookings: { status: 'checked', truncated: false }, busy: [{ start_at: NOW, end_at: NOW + 14 * fifteenMinutes }],
+  });
+  expect(readCalendarAvailability(deps(), optedIn)).toMatchObject({ bookings: { status: 'unavailable' }, busy: [] });
+  expect(readCalendarAvailability(deps(), optedIn, () => Array.from({ length: 201 }, () => bookings[0]!)))
+    .toMatchObject({ bookings: { status: 'checked', truncated: true }, busy: [] });
 });
 
 it('rejects invalid, excessively broad, off-midnight and unknown-zone requests', () => {
@@ -110,4 +178,45 @@ it('rejects invalid, excessively broad, off-midnight and unknown-zone requests',
     { timezone: 'Invalid/Zone' }, { is_all_day: true }]) {
     expect(() => readCalendarOverlaps(deps(), { ...input, ...patch })).toThrow(/valid time range/);
   }
+});
+
+
+it('finds an Outlook conflict synced after confirmation and clears it when the saved occurrence moves', async () => {
+  const outlook = add('outlook', true, true, 'graph');
+  add('behind', true, false);
+  const missing = add('unreadable', true);
+  collections.delete('unreadable');
+  try {
+    ensureWorkEntitySchema(db);
+    const work = createWorkEntityStore(db);
+    work.registerSource({ id: 'recued.booking', top_tier_kind: 'booking', source_kind: 'builtin', source_label: 'Bookings', write_capable: true });
+    const start = NOW + 2 * DAY_MS, end = start + 3_600_000;
+    const booking = work.writeBooking({ title: 'Customer consultation', source_id: 'recued.booking',
+      lifecycle_state: 'confirmed', slot_start_at: start, slot_end_at: end }, NOW);
+    work.writeBooking({ title: 'Other enquiry', source_id: 'recued.booking',
+      lifecycle_state: 'pending', slot_start_at: start, slot_end_at: end }, NOW);
+    work.writeBooking({ title: 'Later appointment', source_id: 'recued.booking',
+      lifecycle_state: 'confirmed', slot_start_at: NOW + 14 * DAY_MS, slot_end_at: NOW + 15 * DAY_MS }, NOW);
+    const review = () => readBookingCalendarConflicts(deps(), { timezone: input.timezone }, work.listConfirmedBookingOverlaps);
+    expect(review()).toMatchObject({ bookings_checked: 1, conflicts: [], truncated: false });
+
+    await seed('local', 'handoff-at-end', { start_at: end, end_at: end + 1_800_000 });
+    await seed('outlook', 'Free time marker', { start_at: start, end_at: end, availability: 'free' });
+    await seed('outlook', 'Cancelled hold', { start_at: start, end_at: end, status: 'cancelled' });
+    await seed('outlook', 'Moved staff meeting', { start_at: start - 1_800_000, end_at: start + 1_800_000 });
+    const savedMeeting = outlook.table.get('Moved staff meeting')!;
+    const result = review();
+    expect(result.conflicts).toEqual([{
+      booking: { id: booking.id, title: booking.title, start_at: start, end_at: end },
+      events: [{ slug: 'outlook', record_id: savedMeeting.record_id, summary: 'Moved staff meeting',
+        start_at: start - 1_800_000, end_at: start + 1_800_000, is_all_day: false }],
+    }]);
+    expect(result.sources.map(source => [source.slug, source.status])).toEqual([
+      ['local', 'local'], ['outlook', 'synced'], ['behind', 'stale'], ['unreadable', 'unavailable'],
+    ]);
+
+    await seed('outlook', 'Moved staff meeting', { start_at: end, end_at: end + 1_800_000, updated_at: NOW + 2000 });
+    expect(review().conflicts).toEqual([]);
+    expect(work.readBooking(booking.id)).toEqual(booking);
+  } finally { collections.set('unreadable', missing); }
 });

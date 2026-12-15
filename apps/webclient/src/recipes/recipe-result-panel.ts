@@ -34,6 +34,7 @@
 
 
 import type {
+  RecipeOutputAction,
   RecipeRunnabilityEntry,
   ResolvedFilterDescriptor,
   ResolvedTableEditDescriptor,
@@ -405,6 +406,19 @@ ${REFERENCE_PROVENANCE_STYLES}
   position: sticky;
   top: 0;
   z-index: 2;
+}
+[${RECIPE_RESULT_HOST_ATTR}] > .recipes-button.recipes-result-fullscreen-exit { display: none; }
+[${RECIPE_RESULT_HOST_ATTR}]:fullscreen .recipes-result-header .recipes-result-fullscreen-toggle,
+[${RECIPE_RESULT_HOST_ATTR}]:fullscreen .recipes-result-header details:not(:has(.recipes-result-display-toggle)) {
+  display: none;
+}
+[${RECIPE_RESULT_HOST_ATTR}]:fullscreen > .recipes-button.recipes-result-fullscreen-exit {
+  display: inline-flex;
+  position: sticky;
+  inset-block-start: 0;
+  justify-self: end;
+  z-index: 3;
+  min-height: 44px;
 }
 /* More room means the board can breathe; the group headings stay sticky, so
    the bucket a row belongs to is readable however far down it sits. */
@@ -977,6 +991,7 @@ export const RECIPES_ROUTE_RESULT_SELECT_ROW_ATTR =
 export const RECIPES_ROUTE_RESULT_FILTER_ERROR_ATTR =
   'data-recued-recipes-result-filter-error';
 export const RECIPES_ROUTE_ACTION_ATTR = 'data-recued-recipes-action';
+export const RECIPES_ROUTE_MENU_ATTR = 'data-recued-recipes-menu';
 export const RECIPES_ROUTE_RESULT_ACTION_SELECT_ATTR =
   'data-recued-recipes-result-action-select';
 export const RECIPES_ROUTE_RESULT_FILE_MODE_ATTR =
@@ -1013,6 +1028,8 @@ export interface RecipesResultFilterState extends OutputFilterState {
  *  metrics, keeps audit-backed run facts, and supplies its own heading. */
 export interface RecipeResultPanelPresentation {
   readonly run_review_return?: RunReviewWorkspace;
+  /** The installed recipe page shows output beneath a compact receipt. */
+  readonly recipe_detail?: boolean;
   /** `undefined` = "Result" (Recipes default), `null` = no panel heading. */
   readonly heading?: string | null;
   /** Render recipe ids, origin, and source recipe. Default true. */
@@ -1035,15 +1052,7 @@ export type RenderedOutputSection = {
   source?: unknown;
 } & Record<string, unknown>;
 
-export type RecipeOutputAction = {
-  kind: 'recipe.run';
-  label: string;
-  recipe_id: string;
-  config?: Record<string, unknown>;
-  context?: Record<string, unknown>;
-  variant?: 'primary' | 'secondary' | 'danger';
-  confirm?: string;
-};
+export type { RecipeOutputAction } from '@recued/contracts';
 
 export type ResultFileArtifact = {
   record_id: string;
@@ -1257,6 +1266,9 @@ const normalizeResultAction = (
   if (row.confirm !== undefined && typeof row.confirm !== 'string') {
     return resultActionError(label, 'The confirmation message has to be text.');
   }
+  if (row.submit_label !== undefined && (typeof row.submit_label !== 'string' || !row.submit_label.trim())) {
+    return resultActionError(label, 'The submit button needs a label.');
+  }
   if (context !== undefined) {
     const reserved = Object.keys(context)
       .find((key) => RESULT_ACTION_RESERVED_CONTEXT_KEYS.has(key));
@@ -1296,6 +1308,7 @@ const normalizeResultAction = (
       ...(typeof row.confirm === 'string' && row.confirm.trim().length > 0
         ? { confirm: row.confirm.trim() }
         : {}),
+      ...(typeof row.submit_label === 'string' ? { submit_label: row.submit_label.trim() } : {}),
     },
   };
 };
@@ -2888,30 +2901,40 @@ export const renderRecipeResultPanel = (
   const runLink = reviewHref === null
     ? ''
     : `<a class="recipes-button recipes-result-run-link" ${RUN_REVIEW_LINK_ATTR}="" href="${e(reviewHref)}">${RUN_REVIEW_LABEL}</a>`;
+  const receipt = result === null ? '' : `
+    <div class="recipes-result-receipt" role="status" aria-live="polite" aria-atomic="true">
+      <p class="recipes-result-status">${e(status)}${renderName !== '' ? ` · ${e(renderName)}` : ''}${runMetrics}</p>
+      ${runFacts === null
+        ? ''
+        : `<p class="recipes-result-facts" ${RECIPES_ROUTE_RESULT_FACTS_ATTR}>${e(runFacts)}</p>`}
+      ${failureReason === null
+        ? ''
+        : `<p class="recipes-result-reason" ${RECIPES_ROUTE_RESULT_REASON_ATTR}>${e(failureReason)}</p>`}
+    </div>`;
+  const needs = result === null || failureReason === null ? '' : renderRunNeedsOffer(result);
+  const resultOptions = presentation.recipe_detail && (fullscreenControl || displayModeControl)
+    ? `<details class="recipes-library-actions" name="recipe-detail-actions" ${RECIPES_ROUTE_MENU_ATTR}="result-options">
+        <summary class="recipes-button">Result options</summary>
+        <div class="recipes-library-links">${fullscreenControl}${displayModeControl}</div>
+      </details>`
+    : fullscreenControl + displayModeControl;
+  const fullscreenExit = presentation.recipe_detail && fullscreenControl
+    ? `<button type="button" class="recipes-button recipes-result-fullscreen-exit"
+        ${RECIPES_ROUTE_ACTION_ATTR}="toggle-result-fullscreen">Exit fullscreen</button>`
+    : '';
+  const tools = runLink || returnControl || resultOptions
+    ? `<div class="recipes-result-tools">${runLink}${returnControl}${resultOptions}</div>` : '';
+  const header = presentation.recipe_detail
+    ? `<div class="recipes-result-header">
+        <div class="recipes-result-heading">${heading}${receipt}</div>${tools}
+      </div>${needs}${refusedNote}`
+    : heading + receipt + needs + refusedNote + tools;
   return `
     <section class="recipes-detail-section recipes-result-panel" ${RECIPE_RESULT_HOST_ATTR}${
     presentation.display_mode === true ? ` ${RESULT_DISPLAY_MODE_ATTR}` : ''}
       ${RECIPES_ROUTE_RESULT_PANEL_ATTR}="${panel === null ? '' : e(panel.render_recipe_id)}">
-      ${heading}
-      ${result !== null
-        ? `<div class="recipes-result-receipt" role="status" aria-live="polite" aria-atomic="true">
-            <p class="recipes-result-status">${e(status)}${renderName !== '' ? ` · ${e(renderName)}` : ''}${runMetrics}</p>
-            ${runFacts === null
-              ? ''
-              : `<p class="recipes-result-facts" ${RECIPES_ROUTE_RESULT_FACTS_ATTR}>${e(runFacts)}</p>`}
-            ${failureReason === null
-              ? ''
-              : `<p class="recipes-result-reason" ${RECIPES_ROUTE_RESULT_REASON_ATTR}>${e(failureReason)}</p>`}
-          </div>
-          ${failureReason === null ? '' : renderRunNeedsOffer(result)}`
-        : ''}
-      ${refusedNote}
-      <div class="recipes-result-tools">
-        ${runLink}
-        ${returnControl}
-        ${fullscreenControl}
-        ${displayModeControl}
-      </div>
+      ${header}
+      ${fullscreenExit}
       ${body}
       ${result === null ? '' : `<div class="recipes-result-details">
         ${renderRecipeRunSummary(result)}

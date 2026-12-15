@@ -2,6 +2,7 @@ import { createRecipeRegressionPanel } from '../kitchen/recipe-editor/recipe-reg
 import type { RecipeRegressionCaller } from '../kitchen/recipe-editor/recipe-regression-caller.js';
 import type { PackUpdateView, PackUpdateStage, PackUpdateTestResult, PackUpdateApply, PackUpdateRelease, PackRestoreStage } from '@recued/contracts';
 import type { PackUpdateCaller } from './pack-update-caller.js';
+import { recipesGainingAiAutomation, renderPackUpdateAiAutomation } from './pack-update-ai-automation.js';
 
 /** Stable DOM subtree inside the existing update dialog. Protection persists
  * server-side; closing the dialog drops only the local test/acknowledgement. */
@@ -157,6 +158,9 @@ export const createPackUpdatePanel = (options: { document: Document; packSlug: s
         for (const pack of current.candidate.packs!) list.append(node('li',`${pack.name}: version ${pack.installed_version} → ${pack.version}${pack.dependencies.length ? `. Requires ${pack.dependencies.join(', ')}.` : '.'}`));
         review.append(list);
       }
+      // D-410 slice 4a — a recipe the owner has that this lets be an AI automation: what switching over would change.
+      const aiAutomation = renderPackUpdateAiAutomation(doc,recipesGainingAiAutomation(current.candidate));
+      if (aiAutomation !== null) review.append(aiAutomation);
       for (const recipe of current.candidate.recipes) {
         const details = node('details'); details.append(node('summary',`Recipe changes: ${recipe.recipe_id}`));
         details.append(node('h4','Before')); json(details,recipe.before); details.append(node('h4','After')); json(details,recipe.after); review.append(details);
@@ -277,13 +281,22 @@ export const createPackUpdatePanel = (options: { document: Document; packSlug: s
   };
   const apply = async (): Promise<void> => {
     if (!canApply()) return;
+    // D-410 ruling 17 — the review as the owner left it, for an apply cancelled at the warning of what it would let an
+    // AI automation's records start: nothing was sent, so the acknowledgement stands, a retry stays one, and nothing
+    // failed.
+    const reviewed = acknowledged, prior = pendingApply;
     await perform(async () => {
       if (!pendingApply) pendingWasRestore = !!current?.candidate?.restore;
       pendingApply ??= { pack_slug: options.packSlug,expected_revision: current!.revision,
         review_id: current!.qualification!.review_id,request_id: crypto.randomUUID() };
       options.applying?.(true);
       try {
-        const value = await options.caller.apply(structuredClone(pendingApply)); if (disposed) return;
+        let value: Awaited<ReturnType<PackUpdateCaller['apply']>>;
+        try { value = await options.caller.apply(structuredClone(pendingApply)); } catch (cause) {
+          if ((cause as { code?: unknown } | null)?.code !== 'aborted') throw cause;
+          pendingApply = prior; acknowledged = reviewed; return;
+        }
+        if (disposed) return;
         pendingApply = undefined; accept(value);
         message = `${value.applied ? value.receipt.restored_release_id ? 'Restore completed.' : 'Dependency update completed.' : 'Recovered a completed update; a newer pack state is present.'} ${value.receipt.packs.length} packs committed together; receipt ${value.receipt.request_id}.`;
       } finally { options.applying?.(false); }

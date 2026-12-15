@@ -1184,7 +1184,7 @@ export const mountLearningPanel = (
       case 'pick':
         return `Typed “${step.value ?? ''}” into ${what} and picked “${step.pick ?? ''}”`;
       case 'click':
-        return `${step.count === 2 ? 'Double-clicked' : 'Clicked'} ${what}`;
+        return `${step.count === 3 ? 'Triple-clicked' : step.count === 2 ? 'Double-clicked' : 'Clicked'} ${what}`;
       case 'press':
         return `Pressed ${step.key ?? 'a key'} in ${what}`;
       case 'seek':

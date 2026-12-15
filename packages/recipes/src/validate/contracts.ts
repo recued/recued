@@ -458,6 +458,10 @@ const validateRecipeOutputAction = (
     add('error', 'recipe_output_action_confirm_shape', `${path}.confirm`,
       'recipe output action confirm must be a string if present');
   }
+  if (value.submit_label !== undefined && (typeof value.submit_label !== 'string' || !value.submit_label.trim())) {
+    add('error', 'recipe_output_action_submit_label', `${path}.submit_label`,
+      'recipe output action submit_label must be non-empty text if present');
+  }
   validateActionRecordValue(value.config, `${path}.config`, 'config', add);
   validateActionRecordValue(value.context, `${path}.context`, 'context', add);
   if (isRecord(value.context)) {

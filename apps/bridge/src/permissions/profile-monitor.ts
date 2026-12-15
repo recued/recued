@@ -46,15 +46,23 @@ export interface ChromePermissionsApi {
  *  bootstrap captures these once at boot + threads them through. */
 export interface BridgeCapabilityProfileSnapshot {
   horizontal_scroll?: boolean;
+  scroll_positioning?: boolean;
   generated_download_wait?: boolean;
   double_click?: boolean;
+  triple_click?: boolean;
   point_click?: boolean;
+  point_wheel?: boolean;
+  modified_wheel?: boolean;
   modified_click?: boolean;
+  middle_click?: boolean;
+  right_click?: boolean;
+  modified_drag?: boolean;
   file_drop?: boolean;
   text_paste?: boolean;
   dom_readiness?: boolean;
   guarded_links?: boolean;
   wait_read?: boolean;
+  controlled_region_read?: boolean;
   /** Preserves omitted element siblings for positional collection. */
   structural_reads?: boolean;
   /** D-402 slice G — checks a row named by its texts again at the step (`within`). */
@@ -65,6 +73,7 @@ export interface BridgeCapabilityProfileSnapshot {
   long_waits?: boolean;
   /** 2026-11-20 — a read asked to settle waits for the page to stop changing (`settle_ms`). */
   settled_reads?: boolean;
+  settled_table_reads?: boolean;
   /** 2026-11-20 — a read asked to wait for a change waits for the page to change, then settle (`wait_change_ms`). */
   settled_waits?: boolean;
   software_version: string;
@@ -117,19 +126,28 @@ export const buildCapabilityProfile = async (deps: {
   if (s.dom_documents !== undefined) profile.dom_documents = s.dom_documents;
   if (s.dom_readiness !== undefined) profile.dom_readiness = s.dom_readiness;
   if (s.horizontal_scroll !== undefined) profile.horizontal_scroll = s.horizontal_scroll;
+  if (s.scroll_positioning !== undefined) profile.scroll_positioning = s.scroll_positioning;
   if (s.generated_download_wait !== undefined) profile.generated_download_wait = s.generated_download_wait;
   if (s.double_click !== undefined) profile.double_click = s.double_click;
+  if (s.triple_click !== undefined) profile.triple_click = s.triple_click;
   if (s.point_click !== undefined) profile.point_click = s.point_click;
+  if (s.point_wheel !== undefined) profile.point_wheel = s.point_wheel;
+  if (s.modified_wheel !== undefined) profile.modified_wheel = s.modified_wheel;
+  if (s.middle_click !== undefined) profile.middle_click = s.middle_click;
+  if (s.right_click !== undefined) profile.right_click = s.right_click;
+  if (s.modified_drag !== undefined) profile.modified_drag = s.modified_drag;
   if (s.modified_click !== undefined) profile.modified_click = s.modified_click;
   if (s.file_drop !== undefined) profile.file_drop = s.file_drop;
   if (s.text_paste !== undefined) profile.text_paste = s.text_paste;
   if (s.guarded_links !== undefined) profile.guarded_links = s.guarded_links;
   if (s.wait_read !== undefined) profile.wait_read = s.wait_read;
+  if (s.controlled_region_read !== undefined) profile.controlled_region_read = s.controlled_region_read;
   if (s.structural_reads !== undefined) profile.structural_reads = s.structural_reads;
   if (s.row_checks !== undefined) profile.row_checks = s.row_checks;
   if (s.card_rows !== undefined) profile.card_rows = s.card_rows;
   if (s.long_waits !== undefined) profile.long_waits = s.long_waits;
   if (s.settled_reads !== undefined) profile.settled_reads = s.settled_reads;
+  if (s.settled_table_reads !== undefined) profile.settled_table_reads = s.settled_table_reads;
   if (s.settled_waits !== undefined) profile.settled_waits = s.settled_waits;
   return profile;
 };

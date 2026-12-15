@@ -54,7 +54,7 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
       db.exec('ALTER TABLE mail_drafts ADD COLUMN mailbox_copy_instance TEXT');
     }
   }
-  const principalKey = (principal: MailDraftPrincipal): string => preapprovalHash([principal.owner_id, principal.contract_id]);
+  const principalKey = (principal: Pick<MailDraftPrincipal, 'owner_id' | 'contract_id'>): string => preapprovalHash([principal.owner_id, principal.contract_id]);
   const authorize = (principal: MailDraftPrincipal): void => { codec.assertUnlocked(); principal.validate(); };
   const read = (id: string, principal: MailDraftPrincipal): Row => {
     authorize(principal);
@@ -68,6 +68,20 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
       { incarnation: row.incarnation, revision: row.revision, content_hash: row.content_hash, contract_id: row.contract_id })!;
     return { kind: identity.kind, key: identity.key, incarnation: identity.incarnation, revision: identity.revision,
       content_hash: identity.content_hash, until_phase: 'decision' };
+  };
+  const insert = (ownerId: string, contractId: string | null, key: string, hash: string, ciphertext: string): string => {
+    const timestamp = now();
+    const row: Row = { draft_id: `mad_${randomUUID()}`, incarnation: randomUUID(), revision: 1,
+      owner_id: ownerId, contract_id: contractId, principal: principalKey({ owner_id: ownerId, contract_id: contractId }),
+      idempotency_key: key, request_hash: hash, content_hash: hash, ciphertext,
+      created_at: timestamp, updated_at: timestamp, deleted_at: null,
+      mailbox_copy_id: null, mailbox_copy_instance: null };
+    db.prepare(`INSERT INTO mail_drafts (draft_id,incarnation,revision,owner_id,contract_id,principal,
+      idempotency_key,request_hash,content_hash,ciphertext,created_at,updated_at,deleted_at,mailbox_copy_id,mailbox_copy_instance)
+      VALUES(@draft_id,@incarnation,@revision,@owner_id,@contract_id,@principal,
+      @idempotency_key,@request_hash,@content_hash,@ciphertext,@created_at,@updated_at,@deleted_at,@mailbox_copy_id,@mailbox_copy_instance)`).run(row);
+    pin(row);
+    return row.draft_id;
   };
   const get = async (raw: unknown, principal: MailDraftPrincipal): Promise<MailDraft> => {
     const { draft_id } = parseMailDraftGet(raw); const row = read(draft_id, principal);
@@ -129,6 +143,18 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
       const row = read(draftId, principal); if (row.revision !== revision) stale();
       return db.transaction(() => pin(row)).immediate();
     },
+    async prepareUndoRestore(draft: MailDraft, ownerId: string): Promise<() => string> {
+      const hash = preapprovalHash(draft.content);
+      const ciphertext = await codec.seal(draft.content);
+      return () => {
+        if (!db.inTransaction) throw new Error('Draft restoration must commit with cancellation.');
+        codec.assertUnlocked();
+        const original = db.prepare(`SELECT 1 FROM mail_drafts WHERE draft_id=? AND owner_id=?
+          AND incarnation=? AND revision=? AND content_hash=? AND deleted_at IS NULL`)
+          .get(draft.draft_id, ownerId, draft.incarnation, draft.revision, hash);
+        return original ? draft.draft_id : insert(ownerId, null, randomUUID(), hash, ciphertext);
+      };
+    },
     async create(raw: unknown, principal: MailDraftPrincipal): Promise<MailDraft> {
       const request = parseMailDraftCreate(raw); authorize(principal);
       const key = principalKey(principal); const hash = preapprovalHash(request.content);
@@ -142,20 +168,7 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
       const ciphertext = await codec.seal(request.content);
       const id = db.transaction(() => {
         authorize(principal); const concurrent = prior(); if (concurrent) return reuse(concurrent);
-        const timestamp = now(); const row: Row = { draft_id: `mad_${randomUUID()}`, incarnation: randomUUID(), revision: 1,
-          owner_id: principal.owner_id, contract_id: principal.contract_id, principal: key, idempotency_key: request.idempotency_key,
-          request_hash: hash, content_hash: hash, ciphertext, created_at: timestamp, updated_at: timestamp, deleted_at: null,
-          mailbox_copy_id: null, mailbox_copy_instance: null };
-        // ⚠ COLUMNS NAMED EXPLICITLY since D-264. A bare `VALUES(...)` binds by
-        // POSITION against every column the table has, so the ALTER above would
-        // have broken this INSERT the moment it ran — on a fresh database as
-        // much as a migrated one. Naming them makes the next additive column a
-        // no-op here instead of a runtime failure.
-        db.prepare(`INSERT INTO mail_drafts (draft_id,incarnation,revision,owner_id,contract_id,principal,
-          idempotency_key,request_hash,content_hash,ciphertext,created_at,updated_at,deleted_at,mailbox_copy_id,mailbox_copy_instance)
-          VALUES(@draft_id,@incarnation,@revision,@owner_id,@contract_id,@principal,
-          @idempotency_key,@request_hash,@content_hash,@ciphertext,@created_at,@updated_at,@deleted_at,@mailbox_copy_id,@mailbox_copy_instance)`).run(row);
-        pin(row); return row.draft_id;
+        return insert(principal.owner_id, principal.contract_id, request.idempotency_key, hash, ciphertext);
       }).immediate();
       return get({ draft_id: id }, principal);
     },

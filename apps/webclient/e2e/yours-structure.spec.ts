@@ -4,6 +4,7 @@ import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 declare global { interface Window {
   __assetRelationshipWrites: import('@recued/contracts').YoursCommand[];
   __assetSetAttributes(id: string, attributes: import('@recued/contracts').Asset['attributes']): void;
+  __assetReplaceEvidenceFile(): void;
 } }
 
 installFullAppHooks();
@@ -176,14 +177,23 @@ const holdMenuRefresh = async (page: Page) => {
 const proposalRaces = async (page: Page, extra = '') => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_asset_filter_pages&yours_focus_corrections${extra}#yours/proposals`);
-  await expect(page.locator('[data-recued-yours]').getByRole('heading', { name: 'LG television', exact: true })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Proposal queue', exact: true }).getByRole('button', { name: 'LG television', exact: true })).toBeVisible();
 };
 const proposalCard = (page: Page, title: string) => page.locator('[data-recued-yours]').getByRole('article')
   .filter({ has: page.getByRole('heading', { name: title, exact: true }) }).last();
+const openProposalCard = async (page: Page, title: string) => {
+  const card = proposalCard(page, title);
+  if (!await card.isVisible()) {
+    const back = page.getByRole('button', { name: 'Back to proposals', exact: true });
+    if (await back.isVisible()) await back.click();
+    await page.getByRole('group', { name: 'Proposal queue', exact: true }).getByRole('button', { name: title, exact: true }).last().click();
+  }
+  return card;
+};
 const holdProposalEditor = async (page: Page, title = 'Review renewal reminders', action: 'Review change' | 'That’s wrong' = 'Review change') => {
+  const card = await openProposalCard(page, title);
   const before = await page.evaluate(() => window.__app.rpcCallCount('yours.read'));
   await page.evaluate(() => window.__app.holdRpcResponses?.('yours.read'));
-  const card = proposalCard(page, title);
   if (action === 'That’s wrong') await card.getByLabel(`More actions for ${title}`, { exact: true }).click();
   await card.getByRole('button', { name: action, exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('yours.read'))).toBe(before + 1);
@@ -197,7 +207,7 @@ const releaseProposalRead = async (page: Page, index = 0) => {
 
 test('A stale proposal load cannot replace a newer typed editor', async ({ page }) => {
   await proposalRaces(page); await holdProposalEditor(page);
-  await proposalCard(page, 'LG television').getByRole('button', { name: 'Review change', exact: true }).click();
+  await (await openProposalCard(page, 'LG television')).getByRole('button', { name: 'Review change', exact: true }).click();
   const form = page.locator('[data-yours-editor]'); const name = form.getByLabel('Name', { exact: true });
   await name.fill('My television draft'); await name.focus();
   await releaseProposalRead(page);
@@ -208,7 +218,7 @@ test('A stale proposal load cannot replace a newer typed editor', async ({ page 
 
 test('A stale correction load cannot reopen an editor after a newer Cancel', async ({ page }) => {
   await proposalRaces(page); await holdProposalEditor(page, 'Review passport', 'That’s wrong');
-  const action = proposalCard(page, 'LG television').getByRole('button', { name: 'Review change', exact: true }); await action.click();
+  const action = (await openProposalCard(page, 'LG television')).getByRole('button', { name: 'Review change', exact: true }); await action.click();
   const form = page.locator('[data-yours-editor]'); await form.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(form).toHaveCount(0); await expect(action).toBeFocused();
   await releaseProposalRead(page);
@@ -235,7 +245,7 @@ for (const order of ['older first', 'newer first'] as const) test(`The latest pr
 
 test('An obsolete proposal load error cannot disturb a newer draft', async ({ page }) => {
   await proposalRaces(page, '&yours_missing_rule'); await holdProposalEditor(page);
-  await proposalCard(page, 'LG television').getByRole('button', { name: 'Review change', exact: true }).click();
+  await (await openProposalCard(page, 'LG television')).getByRole('button', { name: 'Review change', exact: true }).click();
   const name = page.locator('[data-yours-editor]').getByLabel('Name', { exact: true }); await name.fill('Uninterrupted draft'); await name.focus();
   await releaseProposalRead(page);
   await expect(name).toHaveValue('Uninterrupted draft'); await expect(name).toBeFocused();
@@ -341,12 +351,13 @@ test.describe('Desktop Occasions', () => {
     await page.goto(`${HARNESS_URL}?yours=demo&contact_history&yours_occasion_workspace#yours/occasions`);
     const route = page.locator('[data-recued-yours]');
     const roster = route.getByRole('group', { name: 'Occasion list', exact: true });
-    const scope = route.getByLabel('Sphere on this page', { exact: true });
+    const scope = route.getByLabel('Sphere', { exact: true });
     await scope.selectOption('professional');
     const clinic = roster.getByRole('button', { name: 'Clinic follow-up', exact: true });
     await clinic.press('Enter');
     const preview = route.getByRole('region', { name: 'Occasion preview', exact: true });
     const edit = preview.getByRole('button', { name: 'Edit occasion', exact: true });
+    await preview.getByLabel('More actions for Clinic follow-up', { exact: true }).press('Enter');
     await edit.press('Enter');
 
     const form = route.locator('[data-yours-editor]');
@@ -408,7 +419,7 @@ test.describe('Desktop Occasions', () => {
     await page.goto(`${HARNESS_URL}?yours=demo&contact_history&yours_occasion_workspace#yours/occasions`);
     const route = page.locator('[data-recued-yours]');
     const roster = route.getByRole('group', { name: 'Occasion list', exact: true });
-    const scope = route.getByLabel('Sphere on this page', { exact: true });
+    const scope = route.getByLabel('Sphere', { exact: true });
     await scope.selectOption('professional');
     await expect(roster.getByRole('button', { name: 'Ana birthday', exact: true })).toHaveCount(0);
     const upcoming = roster.getByRole('region', { name: 'Upcoming', exact: true });
@@ -417,12 +428,14 @@ test.describe('Desktop Occasions', () => {
     await expect(roster.getByRole('region', { name: 'No upcoming date', exact: true }).getByRole('button', { name: 'Last year’s review', exact: true })).toBeAttached();
     const needsDate = roster.getByRole('region', { name: 'Needs a date', exact: true });
     const clinic = roster.getByRole('button', { name: 'Clinic follow-up', exact: true });
-    await needsDate.getByRole('button', { name: 'Clinic follow-up', exact: true }).click();
+    await route.getByRole('button', { name: 'Needs a date · 1', exact: true }).press('Enter');
+    await expect(clinic).toBeFocused();
+    await clinic.press('Enter');
     const preview = route.getByRole('region', { name: 'Occasion preview', exact: true });
     await expect(preview.getByText(/Last Nov 20, 2026/u)).toBeVisible();
     const date = preview.getByLabel('Date of the next one', { exact: true });
     const time = preview.getByLabel('Time (optional)', { exact: true });
-    const save = preview.getByRole('button', { name: 'Save', exact: true });
+    const save = preview.getByRole('button', { name: 'Save next date', exact: true });
     await expect(save).toBeInViewport({ ratio: 1 });
     await expect(time).toHaveValue('09:30');
     await date.fill('2027-03-11'); await time.fill('14:15');
@@ -456,17 +469,123 @@ test.describe('Desktop Occasions', () => {
 test.describe('Occasions on touch', () => {
   test.use({ viewport: { width: 1440, height: 800 }, hasTouch: true, timezoneId: 'America/Los_Angeles' });
 
-  test('Wide touch keeps the cards and their server pagination', async ({ page }) => {
+  test('Wide touch opens the date-ordered list even from an old page link and can end a follow-up', async ({ page }) => {
     await page.clock.setFixedTime(new Date('2026-11-24T18:00:00Z'));
-    await page.goto(`${HARNESS_URL}?yours=demo&yours_occasion_workspace#yours/occasions`);
+    await page.goto(`${HARNESS_URL}?yours=demo&yours_occasion_workspace#yours/occasions/page/2`);
     const route = page.locator('[data-recued-yours]');
-    const card = route.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Clinic follow-up', exact: true }) });
-    await expect(card.getByRole('button', { name: 'Edit occasion', exact: true })).toBeVisible();
-    await expect(card.getByLabel('Date of the next one', { exact: true })).toBeVisible();
-    await expect(route.getByRole('group', { name: 'Occasion list', exact: true })).toHaveCount(0);
-    await expect(route.getByRole('heading', { name: 'Permit renewal', exact: true })).toHaveCount(0);
-    await route.getByRole('navigation', { name: 'Pages', exact: true }).getByRole('link', { name: 'Next', exact: true }).click();
-    await expect(route.getByRole('heading', { name: 'Permit renewal', exact: true })).toBeVisible();
+    const roster = route.getByRole('group', { name: 'Occasion list', exact: true });
+    const upcoming = roster.getByRole('region', { name: 'Upcoming', exact: true });
+    await expect(upcoming.getByRole('button').first()).toHaveAccessibleName('Permit renewal');
+    await expect(upcoming.getByRole('button').first()).toBeInViewport({ ratio: 1 });
+
+    const clinic = roster.getByRole('button', { name: 'Clinic follow-up', exact: true });
+    await route.getByRole('button', { name: 'Needs a date · 1', exact: true }).tap();
+    await expect(clinic).toBeFocused();
+    await clinic.tap();
+    const preview = route.getByRole('region', { name: 'Occasion preview', exact: true });
+    await expect(roster).toBeHidden();
+    await expect(preview.getByLabel('Date of the next one', { exact: true })).toBeVisible();
+    await preview.getByRole('button', { name: 'No next one', exact: true }).tap();
+    await expect(preview.getByLabel('Date of the next one', { exact: true })).toHaveCount(0);
+    await preview.getByRole('button', { name: 'Back to occasions', exact: true }).tap();
+    await expect(roster.getByRole('region', { name: 'No upcoming date', exact: true }).getByRole('button', { name: 'Clinic follow-up', exact: true })).toBeFocused();
+    await expect(route.getByRole('button', { name: /Needs a date/u })).toHaveCount(0);
+  });
+});
+
+test.describe('Short phone Occasions', () => {
+  test.use({ viewport: { width: 390, height: 620 }, isMobile: true, hasTouch: true, locale: 'en-US', timezoneId: 'America/Los_Angeles' });
+
+  test('Both Back paths keep the exact list position and next-date draft, and retry saves the date and time', async ({ page }) => {
+    const dialogs: string[] = [];
+    page.on('dialog', async dialog => { dialogs.push(dialog.message()); await dialog.dismiss(); });
+    await page.clock.setFixedTime(new Date('2026-11-24T18:00:00Z'));
+    await page.goto(`${HARNESS_URL}?yours=demo&yours_occasion_workspace&yours_occasion_fail_next&settle_reads=1#yours/occasions`);
+    const route = page.locator('[data-recued-yours]');
+    const roster = route.getByRole('group', { name: 'Occasion list', exact: true });
+    const sphere = route.getByLabel('Sphere', { exact: true });
+    const preview = route.getByRole('region', { name: 'Occasion preview', exact: true });
+    const clinic = roster.getByRole('button', { name: 'Clinic follow-up', exact: true });
+    const heading = preview.getByRole('heading', { name: 'Clinic follow-up', exact: true });
+    const date = preview.getByLabel('Date of the next one', { exact: true });
+    const time = preview.getByLabel('Time (optional)', { exact: true });
+    const save = preview.getByRole('button', { name: 'Save next date', exact: true });
+    const scrollHost = page.locator('[data-recued-webclient-content]');
+    const writes = () => page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+
+    await sphere.selectOption('personal');
+    await expect(roster.getByText('No occasions match this sphere.', { exact: true })).toBeVisible();
+    await sphere.selectOption('professional');
+    await expect(roster.getByRole('button', { name: 'Permit renewal', exact: true })).toBeInViewport({ ratio: 1 });
+    await route.getByRole('button', { name: 'Needs a date · 1', exact: true }).tap();
+    await expect(clinic).toBeFocused();
+    const scroll = await scrollHost.evaluate(node => node.scrollTop);
+    expect(scroll).toBeGreaterThan(0);
+    await clinic.tap();
+    await expect(heading).toBeFocused();
+    await expect(save).toBeInViewport({ ratio: 1 });
+    await date.fill('2027-03-11'); await time.fill('14:15');
+
+    for (const back of [
+      () => page.goBack(),
+      () => route.getByRole('link', { name: 'Back to occasions', exact: true }).tap(),
+    ]) {
+      await preview.getByLabel('More actions for Clinic follow-up', { exact: true }).tap();
+      await preview.getByRole('link', { name: 'Open occasion', exact: true }).tap();
+      await expect(page).toHaveURL(/#yours\/occasions\/occasion\/clinic-follow-up$/u);
+      await expect(route.getByText('First clinic appointment', { exact: true })).toBeVisible();
+      await back();
+      await expect(heading).toBeFocused();
+      await expect(date).toHaveValue('2027-03-11');
+      await expect(time).toHaveValue('14:15');
+      await preview.getByRole('button', { name: 'Back to occasions', exact: true }).tap();
+      await expect(sphere).toHaveValue('professional');
+      await expect(clinic).toBeFocused();
+      await expect(scrollHost).toHaveJSProperty('scrollTop', scroll);
+      await clinic.tap();
+    }
+
+    expect(dialogs).toEqual([]);
+    expect(await writes()).toBe(0);
+    // Keyboard activation makes focus recovery observable in both touch engines.
+    await save.press('Enter');
+    const error = preview.getByRole('alert');
+    await expect(error).toHaveText('The next date could not be saved. Try again.');
+    await expect(error).toBeInViewport({ ratio: 1 });
+    await expect(date).toHaveValue('2027-03-11');
+    await expect(time).toHaveValue('14:15');
+    await expect(save).toBeFocused();
+    await save.tap();
+    await expect(preview.getByText(/Next Mar 11, 2027 at 14:15 PST · alert 30 minutes before.*in Appointments/u)).toBeVisible();
+    await preview.getByRole('button', { name: 'Back to occasions', exact: true }).tap();
+    await expect(roster.getByRole('region', { name: 'Upcoming', exact: true }).getByRole('button', { name: 'Clinic follow-up', exact: true })).toBeFocused();
+    await expect(clinic).toBeInViewport({ ratio: 1 });
+    expect(await writes()).toBe(2);
+  });
+
+  test('Calendar settings opens from the page menu and returns to it after cancel and save', async ({ page }) => {
+    await page.goto(`${HARNESS_URL}?yours=demo&yours_occasion_workspace&settle_reads=1#yours/occasions`);
+    const route = page.locator('[data-recued-yours]');
+    const menu = route.getByLabel('More actions for Occasions', { exact: true });
+    const settings = route.getByRole('button', { name: 'Calendar settings', exact: true });
+    const calendar = route.getByLabel('Calendar for occasions', { exact: true });
+    const writes = () => page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+    await menu.tap();
+    await settings.tap();
+    await expect(calendar).toBeFocused();
+    await expect(calendar).toHaveValue(JSON.stringify(['work', 'appointments']));
+    await route.getByRole('button', { name: 'Cancel', exact: true }).tap();
+    await expect(settings).toBeFocused();
+    expect(await writes()).toBe(0);
+
+    await settings.tap();
+    await calendar.selectOption({ label: 'Personal dates' });
+    await route.getByRole('button', { name: 'Save calendar', exact: true }).tap();
+    await expect(settings).toBeFocused();
+    expect(await writes()).toBe(1);
+    await settings.tap();
+    await expect(calendar).toHaveValue(JSON.stringify(['personal', 'personal-dates']));
+    await expect(route.getByText('Occasions you tick In my calendar go in Personal dates.', { exact: true })).toBeVisible();
   });
 });
 
@@ -488,20 +607,22 @@ test('A delayed proposal editor retains the activation origin when focus moves d
   expect(await page.evaluate(() => window.__assetRuleWrites)).toEqual([]);
 });
 
-test('A saved correction cannot transfer focus to a namesake proposal after removing its origin', async ({ page }) => {
+test('A saved correction returns to the queue without opening a namesake proposal', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${HARNESS_URL}?yours=demo&yours_focus_corrections#yours/proposals`);
   const route = page.locator('[data-recued-yours]');
-  const cards = route.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Review passport', exact: true }) });
-  await expect(cards).toHaveCount(2);
-  const target = cards.nth(1); await target.getByLabel('More actions for Review passport', { exact: true }).click();
+  const rows = route.getByRole('group', { name: 'Proposal queue', exact: true }).getByRole('button', { name: 'Review passport', exact: true });
+  await expect(rows).toHaveCount(2);
+  await route.locator('[data-yours-proposal-row="passport-review-b"]').click();
+  const target = route.locator('[data-yours-proposal="passport-review-b"]');
+  await target.getByLabel('More actions for Review passport', { exact: true }).click();
   await target.getByRole('button', { name: 'That’s wrong', exact: true }).click();
   const form = route.locator('[data-yours-editor]'); await form.getByLabel('Name', { exact: true }).fill('Corrected passport');
   const before = await page.evaluate(() => window.__app.rpcCallCount('yours.change'));
   await form.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(form).toHaveCount(0); await expect(cards).toHaveCount(1);
-  await expect(route.locator('[data-yours-heading]')).toBeFocused();
-  await expect(cards.locator('[data-yours-menu]')).toHaveJSProperty('open', false);
+  await expect(form).toHaveCount(0); await expect(rows).toHaveCount(1);
+  await expect(route.locator('[data-yours-proposal-row="passport-review-a"]')).toBeFocused();
+  await expect(route.getByRole('region', { name: 'Proposal preview', exact: true })).toBeHidden();
   expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(before + 1);
 });
 
@@ -767,6 +888,65 @@ test('Adding supporting evidence preserves the value and the explicit automatic-
   await expect(reading.getByRole('button', { name: 'Open evidence', exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__app.rpcCallCount('data.file.read'))).toBe(0);
   expect(await page.evaluate(() => window.__assetRelationshipWrites)).toMatchObject([{ action: 'asset.add_evidence', path: 'readings.odometer', evidence: { collection: 'file', id: expect.any(String) } }]);
+});
+
+test('Document evidence opens the cited version until the owner confirms the current one', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_file_details=ready#yours/asset/passport`);
+  const route = page.locator('[data-recued-yours]');
+  const reading = route.locator('[data-yours-reading="odometer"]');
+  const editor = route.locator('[data-yours-editor]');
+  await reading.getByLabel('More actions for Odometer reading', { exact: true }).click();
+  await reading.getByRole('button', { name: 'Add evidence', exact: true }).click();
+  await editor.getByLabel('Supporting file', { exact: true }).selectOption({ label: 'Passport receipt.txt' });
+  await editor.getByRole('button', { name: 'Add evidence', exact: true }).click();
+  await expect(reading.getByRole('button', { name: 'Open evidence', exact: true })).toBeVisible();
+
+  await page.evaluate(() => window.__assetReplaceEvidenceFile());
+  const dialog = page.getByRole('dialog', { name: 'File preview' });
+  const checkPreview = async (body: string) => {
+    await expect(dialog.locator('[data-file-preview-body]')).toHaveText(body);
+    await dialog.getByRole('button', { name: 'Close preview' }).click();
+    await expect(dialog).toBeHidden();
+  };
+  const openEvidence = reading.getByRole('button', { name: 'Open evidence', exact: true });
+  await openEvidence.click();
+  await checkPreview('Passport receipt');
+
+  const review = reading.getByRole('button', { name: 'Review document evidence' });
+  await review.click();
+  await expect(editor.getByRole('heading', { name: 'Review document evidence' })).toBeFocused();
+  await expect(editor).toContainText('The current file differs from the cited version.');
+  await editor.getByRole('button', { name: 'Open cited version' }).click();
+  await checkPreview('Passport receipt');
+  await editor.getByRole('button', { name: 'Open current version' }).click();
+  await checkPreview('Updated passport receipt');
+  await editor.getByRole('button', { name: 'Confirm current version', exact: true }).click();
+  await expect(editor).toBeHidden();
+  await expect(review).toBeFocused();
+  await openEvidence.click();
+  await checkPreview('Updated passport receipt');
+  await review.click();
+  await expect(editor).toContainText('The cited version is current.');
+  await expect(editor.getByRole('button', { name: 'Confirm current version' })).toBeHidden();
+});
+
+test('A citation with unknown version stays unconfirmed until reviewed', async ({ page }) => {
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_file_details=unconfirmed#yours/asset/passport`);
+  const route = page.locator('[data-recued-yours]');
+  const reading = route.locator('[data-yours-reading="odometer"]');
+  const editor = route.locator('[data-yours-editor]');
+  await expect(reading.getByText('Version unconfirmed')).toBeVisible();
+  await reading.getByRole('button', { name: 'Review document evidence' }).click();
+  await expect(editor.getByText('Version unconfirmed.', { exact: true })).toBeVisible();
+  await expect(editor.getByRole('button', { name: 'Open current version' })).toBeVisible();
+  await expect(editor.getByRole('button', { name: 'Open cited version' })).toHaveCount(0);
+  await editor.getByRole('button', { name: 'Confirm current version' }).click();
+  await expect(reading.getByText('Version unconfirmed')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toMatchObject([{
+    action: 'asset.add_evidence', replace_evidence: { collection: 'file', id: 'file:received:receipt' },
+    selection_revision: 'fixture-v1',
+  }]);
 });
 
 for (const mode of ['retry', 'mismatch']) test(`Evidence cannot cite a file before its identity is confirmed: ${mode}`, async ({ page }) => {

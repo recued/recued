@@ -8,6 +8,53 @@ const NOTIFY_TOAST_DISMISS = 'data-recued-notify-toast-dismiss';
 
 installFullAppHooks();
 
+test('a mailbox sync alert opens its account and the watch can be stopped there', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 730 });
+  await page.evaluate(() => {
+    const fixture = window as Window & {
+      __connectionsFixture?: (method: string, args: unknown) => Promise<unknown>;
+    };
+    const previous = fixture.__connectionsFixture;
+    const watch = { incarnation: 'work-account-fixture', enabled: false };
+    fixture.__connectionsFixture = async (method, args) => {
+      if (method === 'collection.mail.list') return { result: { instances: [
+        { platform: 'mail', slug: 'work', adapter_type: 'gmail', auth_state: 'healthy', last_synced_at: 1_700_000_000_000,
+          account_email: 'work@example.test', send_capable: false, sync_watch: { ...watch },
+          sync_status: { access_verified: true, initial_sync_complete: true } },
+        { platform: 'mail', slug: 'personal', adapter_type: 'imap', auth_state: 'healthy', last_synced_at: 1_700_000_000_000,
+          account_email: 'personal@example.test', send_capable: true },
+      ] } };
+      if (method === 'collection.mail.sync_watch.set') {
+        const input = args as { slug: string; incarnation: string; enabled: boolean };
+        if (input.slug !== 'work' || input.incarnation !== watch.incarnation)
+          return { error: { code: 'resource_changed', message: 'Mailbox changed.' } };
+        watch.enabled = input.enabled;
+        return { result: { ...watch } };
+      }
+      return previous?.(method, args);
+    };
+  });
+  await page.evaluate(() => window.__app.setHash('#connections/mail/work'));
+  const enable = page.getByRole('button', { name: 'Watch sync', exact: true });
+  const disable = page.getByRole('button', { name: 'Stop watching sync', exact: true });
+  await enable.click();
+  await expect(disable).toBeVisible();
+  await page.evaluate(() => window.__app.setHash('#connections/mail/personal'));
+  await expect(page.locator('[data-accounts-detail-heading]')).toContainText('personal');
+  await page.evaluate(() => window.__app.fireMessage({ type: 'server_event', event: {
+    kind: 'notification.notify', activity_id: 'mailbox-sync:watch-fixture',
+    title: 'Mailbox sign-in needs attention', text: 'work could not sign in.',
+    link_url: '#connections/mail/work', cursor: 1,
+  } }));
+  const alert = page.locator(`[${NOTIFY_TOAST}]`).filter({ hasText: 'Mailbox sign-in needs attention' });
+  await alert.getByRole('link', { name: 'Open', exact: true }).click();
+  await expect(page).toHaveURL(/#connections\/mail\/work$/);
+  await expect(page.locator('[data-accounts-detail-heading]')).toContainText('work');
+  await expect(page.getByRole('button', { name: 'Re-sync', exact: true })).toBeVisible();
+  await disable.click();
+  await expect(enable).toBeVisible();
+});
+
 test('D-325 reminder buttons survive the toast timer, answer independently, and dismissal records no answer', async ({ page }) => {
   await page.setViewportSize({ width: 280, height: 653 });
   await page.clock.install();

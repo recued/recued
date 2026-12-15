@@ -5,11 +5,14 @@ import { createSqliteGatedActionChangeClock, GATED_ACTION_TABLE, projectGatedAct
 import { createSqliteChatPlanStore } from '../storage/chat-plan-store.js';
 import { InFlightRegistry } from '../execution/in-flight-registry.js';
 import { LaneSemaphore } from '../execution/lane-semaphore.js';
-import { createInMemoryCollection, createCommitStore } from '@recued/storage';
+import { buildAuditEntry, createInMemoryCollection, createCommitStore } from '@recued/storage';
 import type { Commit } from '@recued/contracts';
 import { withResourceReview } from '../resource-review.js';
 import { handleExecute } from '../execute-handler.js';
 import { createPreflightResumer } from '../preflight-resumer.js';
+import { handleExecutionGet } from '../execution-feed-handler.js';
+import { makeRecordsRpcHandlers } from '../records-rpc-handler.js';
+import { ensureMemorySchema } from '../memory-schema.js';
 import { ordinaryLocalFixture } from './ordinary-local-mutations-fixture.js';
 import { resourceFixtureDisposers, recordStep, calendarStep, recordsManifest } from './preapproval-resources-fixture.js';
 
@@ -29,6 +32,64 @@ describe('ordinary version-reviewed local mutation receipts', () => {
     expect(commits).toHaveLength(1);
     expect(commits[0]).toMatchObject({ status: 'succeeded', local_receipt: { kind: kind === 'records' ? 'records' : 'local_calendar' } });
     expect(f.db.prepare('SELECT count(*) FROM local_mutation_receipts').pluck().get()).toBe(1);
+  });
+
+  it('shows the rows committed before a failed update and fences the links against replacement', async () => {
+    const f = await ordinaryLocalFixture();
+    ensureMemorySchema(f.db);
+    const runId = 'partial-records-run';
+    const hooks = f.local.forRun({
+      identity: { request_id: runId, source: f.origin.source, channel_session_id: 'user:realm', correlation_id: 'c', dispatch_depth: 0 },
+      store: f.execution.commitStore!, validate: () => undefined,
+    });
+    const create = (id: string, title: string) =>
+      f.records.execute({ binding: f.bindings.create, principal: 'owner', args: { id, values: { title } } });
+    const remove = (id: string, expected_revision: number) =>
+      f.records.ownerDelete({ owner: f.owner, entity: 'note', id, expected_version: 1, expected_revision, principal: 'owner' });
+    const update = (id: string, beforeDispatch?: () => void) => {
+      const input = { operation: 'update', args: { id, expected_version: 1, expected_revision: 0, set: { title: 'Reviewed ' + id } } };
+      const review = f.execution.executorConfig.resourceReview!.capture(recordsManifest.slug, input)!;
+      beforeDispatch?.();
+      return hooks.run({ slug: recordsManifest.slug, operation: review.operation, input, review },
+        () => withResourceReview(review, () => f.records.execute({ binding: f.bindings.update, args: input.args, principal: 'owner' })));
+    };
+    await update('a');
+    await update('b');
+    create('c', 'Original c');
+    await expect(update('c', () => remove('c', 0))).rejects.toMatchObject({ code: 'records_conflict' });
+    await f.execution.auditLog!.append(buildAuditEntry({
+      run_id: runId, recipe_id: f.recipe.recipe_id, recipe_hash: 'fixture-hash',
+      now: f.clock.now, duration_ms: 10, commit_status: 'failed', config_snapshot: {},
+      errors: [], trigger_url: null, trigger_source: 'manual', instance_id: 'test',
+    }));
+    const loadRun = async (fixture: typeof f) => (await handleExecutionGet({
+      db: fixture.db, auditLog: fixture.execution.auditLog!, checkpointStore: fixture.execution.checkpointStore!,
+      commitStore: fixture.execution.commitStore!, serverInstanceId: 'test', recordsUpdateOf: fixture.local.recordsUpdateOf,
+    }, { run_id: runId })).run;
+    const run = await loadRun(f);
+    expect(run.audit.status).toBe('failed');
+    const calls = run.gateway.per_call_trace;
+    expect(calls).toHaveLength(3);
+    expect(calls.find(call => call.verdict === 'failed')).not.toHaveProperty('records_update');
+    const changes = calls.flatMap(call => call.records_update ? [call.records_update] : [])
+      .sort((left, right) => left.id.localeCompare(right.id));
+    expect(changes).toEqual(['a', 'b'].map(id => ({
+      owner: f.owner, entity: 'note', id, incarnation: f.records.reviewSnapshot(f.owner, 'note', id)!.incarnation, changed_fields: ['title'],
+    })));
+
+    const get = makeRecordsRpcHandlers({ store: f.records })!.handlers['records.get'];
+    const client = { instance_id: 'paired', client_kind: 'webclient' } as Parameters<typeof get>[1];
+    const original = { owner: f.owner, entity: 'note', id: 'a', expected_incarnation: changes[0]!.incarnation };
+    expect(await get(original, client)).toMatchObject({
+      record: { title: 'Reviewed a' }, verified_incarnation: original.expected_incarnation,
+    });
+    remove('a', 1);
+    expect(await get(original, client)).toEqual({ record: null, diagnostics: null });
+    create('a', 'Replacement a');
+    expect(await get(original, client)).toEqual({ record: null, diagnostics: null });
+    expect(await get({ owner: f.owner, entity: 'note', id: 'a' }, client)).toMatchObject({ record: { title: 'Replacement a' } });
+    const reopened = await f.reopenOrdinary();
+    expect((await loadRun(reopened)).gateway.per_call_trace).toEqual(calls);
   });
 
   it('gives a consumed Chat action the same local proof without another dispatch', async () => {

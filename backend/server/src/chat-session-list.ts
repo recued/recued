@@ -1,7 +1,30 @@
 import { createHash } from 'node:crypto';
 import { RpcError, CHAT_SESSION_REFRESH_LIMIT, DEFAULT_CHAT_HISTORY_FILTERS, parseChatHistoryFilters, hasChatHistoryFilters, chatSessionMatchesFilters,
-  type ChatSessionListRequest, type ChatSessionListResult } from '@recued/contracts';
+  chatHistoryMessengerFilters, chatSessionMatchesCaseFilters, hasChatHistoryCaseFilters,
+  type ChatSessionAiAutomation, type ChatSessionAiCase, type ChatSessionListRequest, type ChatSessionListResult,
+  type ChatSessionSummary } from '@recued/contracts';
 import type { ChatRpcDeps } from './chat-handler.js';
+
+/** D-410 slice 4b — each case's Chat marked with its case, from what `ids` reads; a failed read marks none, since only
+ *  a case filter needs them whole (`readChatSessionPage` refuses there instead). */
+export const withAiCases = (
+  deps: Pick<ChatRpcDeps, 'aiCases'>, sessions: ChatSessionSummary[], ids?: readonly string[],
+): ChatSessionSummary[] => {
+  let cases: ReadonlyMap<string, ChatSessionAiCase> | undefined;
+  try { cases = deps.aiCases?.of(ids); } catch { return sessions; }
+  if (cases === undefined || cases.size === 0) return sessions;
+  return sessions.map(session => {
+    const ai_case = cases.get(session.id);
+    return ai_case ? { ...session, ai_case } : session;
+  });
+};
+
+/** D-410 slice 4b — what a list says of the case filters: this server keeps them, and the automations to pick from. */
+export const aiCaseListFeatures = (deps: Pick<ChatRpcDeps, 'aiCases'>): Pick<ChatSessionListResult, 'ai_case_filters_available' | 'ai_automations'> => {
+  let automations: readonly ChatSessionAiAutomation[] = [];
+  try { automations = deps.aiCases?.automations() ?? []; } catch { /* the filter offers every automation's cases alone */ }
+  return { ai_case_filters_available: true, ai_automations: automations };
+};
 
 export const parseSessionListRequest = (args: unknown): ChatSessionListRequest => {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new RpcError('bad_request', 'Provide a chat batch size.', 400);
@@ -31,13 +54,28 @@ export const readChatSessionPage = (deps: ChatRpcDeps, request: ChatSessionListR
   const bridge = deps.orchestrator.messengerBridge;
   let membership: { ids: string[]; exclude: boolean } | undefined;
   let statuses: ReturnType<NonNullable<typeof bridge>['sessionStatuses']> | undefined;
-  if (request.filters) {
+  const filters = request.filters;
+  // D-410 slice 4b — the Messenger filters read each chat's Messenger status, the case filters its case: each part
+  // keeps its own chats, and a chat must be kept by both.
+  const messengerFilters = filters && chatHistoryMessengerFilters(filters);
+  if (messengerFilters && hasChatHistoryFilters(messengerFilters)) {
     if (!bridge) throw new RpcError('unavailable', 'Current chat status is unavailable.', 503);
     try { statuses = bridge.allSessionStatuses(deps.messengerReceiveStatus); }
     catch { throw new RpcError('unavailable', 'Current chat status is unavailable.', 503); }
-    const exclude = request.filters.source === 'webclient' && request.filters.vendor === 'all' && !request.filters.needs_attention;
-    const ids = [...statuses].filter(([id, messenger]) => exclude || chatSessionMatchesFilters({ id, messenger }, request.filters!)).map(([id]) => id).sort();
+    const exclude = messengerFilters.source === 'webclient' && messengerFilters.vendor === 'all' && !messengerFilters.needs_attention;
+    const ids = [...statuses].filter(([id, messenger]) => exclude || chatSessionMatchesFilters({ id, messenger }, messengerFilters)).map(([id]) => id).sort();
     membership = { ids, exclude };
+  }
+  if (filters && hasChatHistoryCaseFilters(filters)) {
+    let cases: ReadonlyMap<string, ChatSessionAiCase>;
+    // A server with no AI automation has no case, so the filter keeps none; one whose cases cannot be read says so,
+    // rather than listing no chat as if none matched.
+    try { cases = deps.aiCases?.of() ?? new Map(); }
+    catch { throw new RpcError('unavailable', 'Which chats are AI automation cases is unavailable.', 503); }
+    const messenger = membership && { ...membership, ids: new Set(membership.ids) };
+    const ids = [...cases].filter(([id, ai_case]) => chatSessionMatchesCaseFilters({ ai_case }, filters)
+      && (messenger === undefined || messenger.ids.has(id) !== messenger.exclude)).map(([id]) => id).sort();
+    membership = { ids, exclude: false };
   }
   // Each explicit refresh owns one fresh projection, shared only within this
   // synchronous request. No status or membership survives into a later read.
@@ -59,11 +97,12 @@ export const readChatSessionPage = (deps: ChatRpcDeps, request: ChatSessionListR
     try { statuses ??= bridge.sessionStatuses(sessions.map(s => s.id), deps.messengerReceiveStatus, { requestedOnly: true }); available = true; }
     catch { available = false; }
   }
-  return { ...page, sessions: sessions.map(session => {
+  return { ...page, sessions: withAiCases(deps, sessions.map(session => {
     const messenger = statuses?.get(session.id); return messenger ? { ...session, messenger } : session;
-  }), ...(deps.sessionBusy ? { busy_session_ids: deps.sessionBusy.busySessionIds() } : {}),
+  }), sessions.map(session => session.id)), ...(deps.sessionBusy ? { busy_session_ids: deps.sessionBusy.busySessionIds() } : {}),
     ...(available !== undefined ? { messenger_status_available: available } : {}),
     history_filters_available: true, messenger_status_refresh_available: true, history_paging_available: true, history_refresh_available: true,
+    ...aiCaseListFeatures(deps),
     ...(membership ? { filter_membership: createHash('sha256').update(JSON.stringify(membership)).digest('hex') } : {}),
   };
 };

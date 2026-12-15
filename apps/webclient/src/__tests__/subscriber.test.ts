@@ -17,9 +17,15 @@ const sortUnique = (xs: readonly string[]): string[] => [...new Set(xs)].sort();
 describe('D-148 P4 — broadcast subscriber', () => {
   it('default subscription set covers live webclient consumers', () => {
     expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('approval');
+    // D-410 slice 4a — a case's Chat re-reads its case when the server says it changed.
+    expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('ai_automation.case_changed');
+    // D-410 slice 10 — Today's "Waiting to go" reads its list again when the server says what waits moved.
+    expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('ai_automation.waiting_changed');
     expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('cert.rotation_notice');
     expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('exposure_changed');
     expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('notification.ask');
+    // D-410 slice 10, part 3 — an ask listed with no notice anywhere: Approvals, the top bar and Reception read again.
+    expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('notification.ask_listed');
     expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('reception.endpoint_changed');
     // R2 build step 4c.4 — the #recipes route's runnability pills patch in
     // place from the carried snapshot (M-CHAT-1: listener lands with this).

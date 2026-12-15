@@ -30,6 +30,12 @@ import {
   type IntakeFormVisitorField,
 } from '@recued/contracts';
 
+/** The server-authored review inputs sealed with the submitted answers. */
+export type IntakeFormReviewSnapshot = Pick<IntakeFormConfig, 'display_name'> & {
+  readonly submission_processing_rule: Omit<IntakeFormConfig['submission_processing_rule'], 'request_type_targets'>;
+  readonly anti_spam: Pick<IntakeFormConfig['anti_spam'], 'honeypot_fields'>;
+};
+
 /** Minimal source view used to build the raw input. The substrate
  *  consumer rebuilds visitor-visible fields from this closed shape
  *  + drops anything outside it. */

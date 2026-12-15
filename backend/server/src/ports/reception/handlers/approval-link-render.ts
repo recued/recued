@@ -48,6 +48,23 @@ import { RECEPTION_PAGE_STYLE_SRC } from '../static-assets.js';
 
 export type ApprovalLinkFormValues = Partial<Record<'visitor_name' | 'visitor_email' | 'comment' | 'answer' | 'decision' | 'option_id', string>>;
 
+export interface CompletionDownloadLinks {
+  readonly label?: string;
+  readonly endpoint_id: string;
+  readonly bearer_secret: string;
+  readonly files: ReadonlyArray<{ number: number; filename: string }>;
+}
+
+const renderCompletionDownloads = (links: CompletionDownloadLinks | undefined): string => {
+  if (!links?.files.length) return '';
+  const path = `/reception/approve/${encodeURIComponent(links.endpoint_id)}/files/`;
+  const token = encodeURIComponent(links.bearer_secret);
+  const items = links.files.map(file =>
+    `<li><a href="${path}${file.number}?t=${token}" rel="noreferrer" download>${htmlEscape(file.filename)}</a></li>`).join('');
+  const label = htmlEscape(links.label ?? 'Delivered files');
+  return `<section aria-label="${label}"><h2>${label}</h2><ul>${items}</ul></section>`;
+};
+
 export interface ApprovalLinkRenderInput {
   readonly submitted?: ApprovalLinkFormValues;
   readonly error_message?: string;
@@ -56,6 +73,7 @@ export interface ApprovalLinkRenderInput {
   readonly display_name: string;
   /** The closed-list action_kind — drives the per-kind form body. */
   readonly completion?: boolean;
+  readonly completion_downloads?: CompletionDownloadLinks;
   readonly quote?: boolean;
   readonly action_kind: ApprovalLinkActionKind;
   /** Visitor-facing prompt (htmlEscape'd at emit time). */
@@ -259,6 +277,7 @@ ${renderFooter()}
  *  intent that has since been consumed. */
 export const renderApprovalLinkAlreadyConsumedHtml = (input: {
   display_name: string;
+  completion_downloads?: CompletionDownloadLinks;
 }): string => {
   return `${renderHead(`Already responded — ${input.display_name}`)}
 <body>
@@ -270,6 +289,7 @@ export const renderApprovalLinkAlreadyConsumedHtml = (input: {
 <p class="rcp-tagline">This approval link has already been used. If you need to update your response, please contact the sender.</p>
 </div>
 </div>
+${renderCompletionDownloads(input.completion_downloads)}
 ${renderFooter()}
 </div>
 </div>
@@ -279,7 +299,9 @@ ${renderFooter()}
 };
 
 export const renderApprovalLinkHtml = (input: ApprovalLinkRenderInput): string => {
-  const showTermsBesideResponse = (input.completion === true || input.quote === true) && input.context_summary.length > 0;
+  const showTermsBesideResponse = (input.completion === true || input.quote === true || !!input.completion_downloads)
+    && input.context_summary.length > 0;
+  const termsLabel = input.completion ? 'Agreement and delivered work' : input.quote ? 'Quote terms' : 'Purchase terms';
   const body = renderActionBody(input.action_kind, input.options, input.completion, input.quote, input.submitted);
   const identityFields = renderVisitorIdentityFields(input.visitor_field_constraints, input.submitted ?? {});
   const context = input.context_summary.length > 0 ? `<p class="rcp-context">${htmlEscape(input.context_summary)}</p>` : '';
@@ -310,8 +332,9 @@ ${showTermsBesideResponse ? '' : `${context}\n${expiry}`}
 </div>
 </div>
 ${showTermsBesideResponse ? `<div class="rcp-signoff-layout">
-<section class="rcp-signoff-terms" aria-label="${input.completion ? 'Agreement and delivered work' : 'Quote terms'}">
+<section class="rcp-signoff-terms" aria-label="${termsLabel}">
 ${context}
+${renderCompletionDownloads(input.completion_downloads)}
 ${expiry}
 </section>
 ${responseForm}
@@ -332,6 +355,7 @@ export const renderApprovalLinkSuccessHtml = (input: {
   display_name: string;
   success_message: string;
   response_summary?: {reference: string;decision: string};
+  completion_downloads?: CompletionDownloadLinks;
   /** D-149 § A.20.3 — pre-built Visitor Receipt from
    *  `resolveVisitorReceipt` (`null` ⇒ per-endpoint receipts disabled,
    *  no receipt block). */
@@ -349,6 +373,7 @@ ${input.response_summary ? `<p class="rcp-context">${htmlEscape(input.response_s
 </div>
 </div>
 ${renderVisitorReceiptBlock(input.receipt)}
+${renderCompletionDownloads(input.completion_downloads)}
 ${renderFooter()}
 </div>
 </div>

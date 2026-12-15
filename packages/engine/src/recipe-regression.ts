@@ -19,7 +19,7 @@ const canonical = (value: unknown): string => {
     .map(([key,item]) => JSON.stringify(key) + ':' + canonical(item)).join(',') + '}';
   return JSON.stringify(value);
 };
-const check = (assertion: RecipeRegressionAssertion, simulation: RecipeSimulationResult, index: number,
+export const checkRecipeRegressionAssertion = (assertion: RecipeRegressionAssertion, simulation: RecipeSimulationResult, index: number,
   retain: (value: unknown) => void): RecipeRegressionAssertionResult => {
   let actual: unknown, present = true;
   if (assertion.kind === 'run_status') actual = simulation.status;
@@ -42,7 +42,7 @@ const check = (assertion: RecipeRegressionAssertion, simulation: RecipeSimulatio
   return { index,passed,present,actual: present ? regressionJson(actual) : null,message };
 };
 const side = (simulation: RecipeSimulationResult, assertions: RecipeRegressionAssertion[],retain: (value: unknown) => void): RecipeRegressionSide => {
-  const results = assertions.map((assertion,index) => check(assertion,simulation,index,retain));
+  const results = assertions.map((assertion,index) => checkRecipeRegressionAssertion(assertion,simulation,index,retain));
   return { simulation, assertions: results, passed: results.every(result => result.passed) };
 };
 const changes = (baseline: RecipeSimulationResult, candidate: RecipeSimulationResult): RecipeRegressionStepChange[] => {

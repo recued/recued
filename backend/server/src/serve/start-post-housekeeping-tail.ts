@@ -42,6 +42,11 @@ export type PostHousekeepingTailStorageContext = Pick<
   | 'recuedPlanStore'
   // D-157 N.8 — the stale-checkpoint retention sweep's stores.
   | 'checkpointStore'
+  // D-410 ruling 23, step 23a — an expired approval's knot exit.
+  | 'runDecisionStore'
+  // D-410 ruling 23, step 23b — and the workflow its outcome names.
+  | 'workflowStore'
+  | 'commitStore'
   | 'auditLog'
   | 'drainAuditWrites'
   // D-240 slice 4 — the two readers the viewback stamp joins: a deferred
@@ -62,6 +67,8 @@ export type PostHousekeepingTailAppContext = Pick<
   | 'receptionManageCredentialStoreRef'
   // D-329 — an expired held write settles onto its chat card.
   | 'chatRunSettledSink'
+  // D-410 ruling 23, step 23a — an expired held run's run-outcome event.
+  | 'warehouseBus'
   // D-201 — the webhook delivery store, whose retention runs hourly from here.
   | 'webhookDeliveryStoreRef'
   // The engagement store, whose inbound ledger is compacted hourly from here.
@@ -102,6 +109,8 @@ export interface StartPostHousekeepingTailOptions {
     | undefined;
   /** Operation receipt authority for anchorless raw-op checkpoint retention. */
   readonly gatedActionStore?: GatedActionStore | undefined;
+  /** D-410 ruling 23, step 23c — each workflow's state (the execution context's), for the retention sweep. */
+  readonly workflowStates?: Pick<import('../workflow-states.js').WorkflowStates, 'knotEnded' | 'sweep'> | undefined;
   /** D-329 — the AI app's view of a raw-op hold, settled when the hold expires. */
   readonly mcpActionStore?: Pick<import('../mcp-action-store.js').McpActionStore, 'finish'> | undefined;
   /** D-178 slice 4b — on-boot update reconcile (commit / auto-revert +
@@ -147,6 +156,7 @@ export const startPostHousekeepingTail = (
     mcpRecipeCallbackTokenStore: options.app.chatInboundTokenStoreRef,
     checkpointStore: storage.checkpointStore,
     auditLog: storage.auditLog,
+    commitStore: storage.commitStore,
     ...(options.gatedActionStore !== undefined
       ? { gatedActionStore: options.gatedActionStore }
       : {}),
@@ -155,6 +165,13 @@ export const startPostHousekeepingTail = (
     ...(options.app.chatRunSettledSink !== undefined
       ? { chatRunSettledSink: options.app.chatRunSettledSink }
       : {}),
+    // D-410 ruling 23, step 23a — an expired approval ends its knot: its exit, and a held run's run-outcome event.
+    runDecisions: storage.runDecisionStore,
+    warehouseBus: options.app.warehouseBus,
+    // D-410 ruling 23, step 23b — and the workflow the expired run is a knot of, which its outcome names.
+    workflows: storage.workflowStore,
+    // D-410 ruling 23, step 23c — and its knot's end, and the hourly sweep of the workflows not ended.
+    ...(options.workflowStates !== undefined ? { workflowStates: options.workflowStates } : {}),
     executionCaseLifecycle: options.app.executionCaseLifecycle,
     // D-201 — the webhook delivery store's retention. ⛔ Its `prune` had no caller, so the 7- and 45-day
     // windows held only when the owner pruned by hand; passing the store HERE is what runs it.

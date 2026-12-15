@@ -7,26 +7,37 @@ import { createSavedViewSearch, savedViewSearchUncertain, savedViewSearchHref, s
 import { SEARCH_OPEN_SAVED_VIEW, SEARCH_REFRESH_SAVED_VIEWS, SEARCH_SAVED_VIEW_ID, SEARCH_SAVED_VIEW_FOCUS, SEARCH_SAVED_VIEW_GROUP } from './saved-view-search-view.js';
 import { createConnectionSearch, connectionSearchUncertain, type ConnectionSearchCallers } from '../connections/connection-search.js';
 import { SEARCH_OPEN_CONNECTION, SEARCH_REFRESH_CONNECTIONS, SEARCH_CONNECTION_KEY, SEARCH_CONNECTION_FOCUS, SEARCH_CONNECTION_GROUP } from '../connections/connection-search-view.js';
-import { createSelectionNotePicker } from './selection-note-picker.js';
-import { selectionNoteValues } from './selection-note.js';
+import { BRIDGE_NOTE_CLIP_HASH_PREFIX, normalizeBridgeNoteClip, type BridgeNoteClip } from '@recued/contracts';
+import { createSelectionNotePicker, type SelectionNoteDestination } from './selection-note-picker.js';
+import { bridgeClipNoteValues, selectionNoteValues } from './selection-note.js';
 import { reconcileNativeField } from '../shell/reconcile-native-field.js';
 import { focusListTarget } from '../shell/list-preview-continuity.js';
+import { openBookingIntakeResponse } from './booking-intake-response.js';
 import { createBookingReaderActions, bookingIdentity, requireSameBooking, type BookingReaderActionsView } from './booking-reader-actions.js';
+import { BOOKING_CALENDAR_CONFLICT_STYLES, createBookingCalendarConflicts, type BookingCalendarConflictsCaller } from './booking-calendar-conflicts.js';
 import { createBookingReaderContinuity, type BookingReaderPosition } from './booking-reader-continuity.js';
 import { createSearchRecordPreviewSurface } from './search-record-preview-surface.js';
 import { createCommitmentChat, createWorkRecordChat } from './commitment-chat.js';
 import { createCommitmentFollowUp } from './commitment-follow-up.js';
 import { createRefundCreditReview, REFUND_CREDIT_STYLES, type RefundCreditCallers } from './refund-credit-review.js';
 import { CUSTOMER_WATCH_ACTION, CUSTOMER_WATCH_STYLES, createCustomerDecisionWatchEditor, type CustomerDecisionWatchCallers } from './customer-decision-watch.js';
+import { DOCUMENT_EXPIRING_ACTION, DOCUMENT_UPLOAD_ACTION, DOCUMENT_UPLOAD_STYLES, createDocumentUploadDialog, type DocumentUploadCallers } from './document-upload-request.js';
+import { createDocumentExpiryDialog } from './document-expiry.js';
+import { createPurchaseRequestDialog, quoteFromSelection, type PurchaseRequestCallers } from '../reception/purchase-requests.js';
+import { DOCUMENT_CHECKLIST_ACTION, createDocumentChecklistDialog, type DocumentChecklistCallers } from './document-checklist.js';
+import { DOCUMENT_MONTHLY_BOARD_ACTION, DOCUMENT_MONTHLY_SETUP_ACTION, createMonthlyDocumentDialog, type MonthlyDocumentCallers } from './document-monthly.js';
+import { DOCUMENT_INTAKE_ITEM, DOCUMENT_INTAKE_OWNER, type DocumentUploadTarget } from '@recued/contracts';
 import { DECISION_WATCH_ENTITY, DECISION_WATCH_OWNER, type CustomerDecisionRef } from '@recued/contracts';
 import { refundWatchOrder } from '@recued/contracts';
 import { parseRecordLinkQuery, readExactRecordLink, EXACT_LINK_OPEN_ACTION, EXACT_LINK_RETRY_ACTION, EXACT_LINK_KEY_ATTR, type ExactRecordLinkState } from './exact-record-link.js';
 import { recordLink } from '../shell/record-link.js';
 import { createWorkLinkedFrom, verifyLinkedFromSource, WORK_LINKED_FROM_STYLES, type LinkedFromCaller } from './work-linked-from.js';
+import { createCalendarFollowUps } from './calendar-follow-ups.js';
+import { appendCalendarMeetingEntry, createCalendarMeetingNotes, focusCalendarMeetingEntry, type CalendarMeetingNoteCallers } from './calendar-meeting-notes.js';
 import { savedWorkAddress, savedWorkLinkMatches } from '@recued/contracts';
 import { createContactMergeRecovery, MERGE_RECOVERY_PREFIX, MERGE_RECOVERY_STYLES, type ContactMergeRecoveryCallers } from './contact-merge-recovery.js';
 import { DEFAULT_COMMITMENT_VIEW_FILTERS, parseCommitmentViewFilters, type CommitmentViewFilters } from '@recued/contracts';
-import { commitmentCounterpartyLabel, renderWorkEntityPageHeader, type WorkEntityCommitmentView, type WorkEntityTaskView, type TaskListLayout } from '@recued/ui-shared/work-entity-page';
+import { commitmentCounterpartyLabel, renderWorkEntityPageHeader, type WorkEntityCommitmentView, type WorkEntityTaskView, type WorkEntityListScopeLayout, type TaskListLayout, type NoteListLayout } from '@recued/ui-shared/work-entity-page';
 import { createMailDraftSearch } from '../mail/mail-draft-search.js';
 import { createMailFollowUpSearch, followUpResultHref } from '../mail/mail-follow-up-search.js';
 import { SEARCH_OPEN_FOLLOW_UP, SEARCH_MANAGE_FOLLOW_UP, SEARCH_MORE_FOLLOW_UPS, SEARCH_REFRESH_FOLLOW_UPS, SEARCH_FOLLOW_UP_ID, SEARCH_FOLLOW_UP_FILTER } from '../mail/mail-follow-up-search-view.js';
@@ -48,11 +59,16 @@ import { SEARCH_REVIEW_RUNS } from '../logs/run-search-review.js';
 import type { PromptBulkClient } from '../automation/prompt-bulk-controls.js';
 import { SEARCH_OPEN_PROMPT, SEARCH_REFRESH_PROMPTS, SEARCH_PROMPT_ID, SEARCH_PROMPT_REVISION, SEARCH_PROMPT_GROUP } from '../automation/prompt-search-view.js';
 import { SEARCH_OPEN_REMINDER_ACTION, SEARCH_MORE_REMINDERS_ACTION, SEARCH_REMINDER_ID_ATTR, SEARCH_REMINDER_STATUS_ATTR } from '../reminders/reminder-search-view.js';
-import { reminderDetailLink, isReminderState, type ReminderSearchStatus } from '@recued/contracts';
+import {
+  reminderDetailLink, isReminderState, type ReminderSearchStatus,
+  readReminderMailReference, REMINDER_FOLLOW_UP_MAIL_KEY,
+} from '@recued/contracts';
 import { createChatSearch, chatSearchKey, type ChatSearchCaller } from './chat-search.js';
 import { createAssetSearch, type AssetSearchCaller } from './asset-search.js';
 import { createNoteReaderContinuity, createTaskReaderContinuity, createCommitmentReaderContinuity } from './note-reader-continuity.js';
-import { renderTaskRepeat } from './task-repeat.js';
+import { openTaskRepeatCompletionUndo, openTaskRepeatReschedule, renderTaskRepeat } from './task-repeat.js';
+import { createTaskHandoffPanel, type TaskHandoffCallers } from './task-handoff.js';
+import { openTaskHandoffBatchDialog } from './task-handoff-batch-dialog.js';
 import { readingRecord, sameReadingIdentity, type ReadingEntity, type ReadingRecord, type ReaderStateStore, type SavedReaderState } from './reader-state.js';
 import { createNoteRelatedRecords, type NoteRelatedTarget } from './note-related-records.js';
 import { createCommitmentRelatedRecords, commitmentRelatedIdentity } from './commitment-related-records.js';
@@ -61,7 +77,11 @@ import { createNoteFind, NOTE_FIND_ACTION, TASK_FIND_ACTION } from './note-find.
 import { createWorkReaderNavigation, WORK_READER_ACTION, WORK_READER_FOCUS, WORK_READER_NAVIGATION_STYLES, type WorkReaderKind, type WorkReaderListOrigin, type WorkReaderScope } from './work-reader-navigation.js';
 import { createWorkReaderCopy, WORK_COPY_ACTION } from './work-reader-copy.js';
 import { copyText } from '../shell/copy-text.js';
-import { createNoteDraftCheckpoint, noteDraftOriginal, noteDraftMatchesOriginal, type NoteRecoveryStore } from './note-draft-recovery.js';
+import {
+  createNoteDraftCheckpoint, noteDraftOriginal, noteDraftMatchesOriginal, noteDraftSameIdentity,
+  type NoteRecoveryEntry, type NoteRecoveryStore, type NoteRecoveryTicket,
+} from './note-draft-recovery.js';
+import { createNoteConflictReview, localNoteRevision } from './note-conflict-review.js';
 import { NOTE_DRAFT_ACTION, NOTE_DRAFT_RECOVERY_STYLES, renderNoteDraftRecoveries } from './note-draft-recovery-ui.js';
 import { createWorkDraftCheckpoint, isWorkDraftKind, workDraftOriginal, workDraftMatchesOriginal, type WorkDraftKind, type WorkDraftEntity, type WorkRecoveryStores } from './work-draft-recovery.js';
 import { searchRecoveryDrafts, resolveRecoveryDraft, sameRecoveryDraft, SEARCH_OPEN_RECOVERY_DRAFT, SEARCH_REFRESH_RECOVERY_DRAFTS, SEARCH_RECOVERY_DRAFT_KEY, SEARCH_RECOVERY_DRAFT_TOKEN, type RecoveryDraftSearchState, type RecoveryDraftStores } from './recovery-draft-search.js';
@@ -77,9 +97,12 @@ import {
 } from './mail-reader-navigation.js';
 import { mailTaskValues } from './mail-task.js';
 import { createReaderPassage, readerPassageQuestion, READER_PASSAGE_STYLES, type ReaderPassage } from './reader-passage.js';
-import { calendarTaskValues } from './calendar-task.js';
+import { calendarTaskDeadlineEvent, calendarTaskValues } from './calendar-task.js';
+import { isReminderEventLead, readTaskEventDeadlineInput, type CalendarFollowUpRef, type ReminderEventReference } from '@recued/contracts';
 import { mailNoteValues, calendarNoteValues } from './source-note.js';
 import { noteTaskValues, sameNoteTaskRecord } from './note-task.js';
+import { createNoteTaskTracker, type NoteTaskTrackingCallers } from './note-task-tracker.js';
+import { openNoteChecklistCopy, type NoteChecklistStartCaller } from './note-checklist-start.js';
 import { contactFollowUpValues, requireFollowUpContact, type ContactFollowUpKind } from './contact-follow-up.js';
 import { contactDraftOrigin, noteDraftOrigin, mailDraftOrigin, calendarDraftOrigin, checkDraftOrigin, draftOriginNoun, draftOriginHash, type DraftOrigin, type CheckedDraftOrigin } from './draft-origin.js';
 import { taskNoteSource, workReaderLink, type TaskNoteSource, type WorkRecordLink } from './task-note-source.js';
@@ -87,9 +110,15 @@ import { createWorkLinkPreviewSurface, WORK_LINK_PREVIEW_STYLES } from './work-l
 import { createRecordLinkInsertSurface, RECORD_LINK_INSERT_STYLES } from './record-link-insert-surface.js';
 import { createWorkProjectPickers, createWorkTaskPickers } from './work-reference-picker.js';
 import { createWorkContactPickers } from './contact-reference-picker.js';
+import { newTaskChecklistStep, taskChecklistEdit, taskChecklistField } from './task-checklist.js';
+import { TASK_CHECKLIST_STEP_MAX, readNoteChecklist, taskChecklistDefinitions, type TaskChecklistEdit,
+  type TaskChecklistSetCheckedRequest, type TaskChecklistSetCheckedResponse } from '@recued/contracts';
+import { createContactRecipientGroups, type ContactRecipientGroupCallers } from './contact-recipient-groups.js';
 import { createWorkReferencePreviews } from './work-reference-preview.js';
 import type { RecentReferenceChoices } from './recent-reference-choices.js';
 import { createTaskBlockers, taskSourceStatus, type TaskBlockerFocus } from './task-blockers.js';
+import { createTaskDeadlineReview, taskDeadlineReviewInput, type TaskDeadlineCallers } from './task-deadline-review.js';
+import type { TaskDateBatchCallers } from './task-date-batch-undo.js';
 import type { TaskBlockerNavigation } from './task-blocker-navigation.js';
 import { TASK_BLOCKERS_STYLES } from '@recued/ui-shared';
 import type { MailMessageRef, MailMessageSnapshot, CalendarEventRef, CalendarEventSnapshot } from '@recued/contracts';
@@ -107,22 +136,43 @@ import { readSearchAssetReturn, saveSearchAssetReturn } from '../shell/search-as
 import { mountSpherePlacement, type SpherePlacementCallers } from '../yours/sphere-placement.js';
 import { canonicalizeEmail, isContactAnnualDate, isDateOnlyDue, isMailboxAddress, isMentionOnlyEmail } from '@recued/contracts';
 import { claimEndNamingInWords, memoryClaimSentence, type MemoryClaim, type MemoryClaimEnd, type MemoryClaimsEntry, type MemoryClaimsResult } from '@recued/contracts';
+import { openRecordsRelatedDialog, RECORDS_RELATED_OPEN_ACTION, type RecordsRelatedCallers } from './records-related-dialog.js';
+import { openRecordsFieldEdit, type RecordsFieldEditCallers } from './records-field-edit.js';
+import { openRecordsDuplicates, RECORDS_DUPLICATES_OPEN_ACTION, type RecordsDuplicateCallers } from './records-duplicates.js';
+import type { RecordsRecipeBatchScope } from '@recued/contracts';
 import { recordsRecordAddress,type RecordsRecordAddress } from './records-navigation.js';
 import { createRecordsImport, RECORDS_IMPORT_OPEN, RECORDS_IMPORT_RETRY, RECORDS_IMPORT_RECIPE_ATTR } from './records-import.js';
+import { RECORDS_IMPORT_UNDO, type RecordsImportUndoCallers } from './records-import-undo.js';
+import { openRecordsChangeReviewDialog, RECORDS_CHANGE_REVIEW_STYLES, type RecordsChangeReviewCallers } from './records-change-review.js';
+import { openRecordsHistoryDialog, type RecordsHistoryListCaller } from './records-history.js';
+import { openRecordsTrashDialog, type RecordsTrashCallers } from './records-trash.js';
 import { createSheetImportUploader, type SheetImportUploader, type WireSheetImportOptions } from '../recipes/spreadsheet-import/index.js';
+import { createSharedFileReview, SHARED_FILE_REVIEW_STYLES } from '../files/shared-file-review.js';
+import type { SharedFileActions } from '../files/save-shared-file.js';
+import type { SharedFileLaunch } from '../files/shared-file-draft.js';
+import { createSharedNoteReview } from './shared-note-review.js';
+import { parseSharedNoteLaunch, sharedNoteHash, type SharedNoteLaunch } from './shared-note-draft.js';
+import type { SharedNoteActions } from './save-shared-note.js';
 import type { MainDishSettings } from '../recipes/main-dish-settings.js';
 import type { HeldRunFollower } from '../held-run-follow.js';
 import { CONNECTION_NAME_REGEX } from '@recued/contracts';
 import { connectionsFileAuthenticationAddress } from '../connections/connections-navigation.js';
-import { openFilePreview, readStoredFileDownload, type FilePreviewCallers, type FilePreviewTarget } from '../files/file-preview.js';
+import { openFilePreview, readStoredFileDownload, type FilePreviewCallers, type FilePreviewPosition, type FilePreviewTarget } from '../files/file-preview.js';
 import { openFileChatPicker, type FileChatCallers } from '../chat/existing-file-picker.js';
+import { connectedPdfContextOf, type ConnectedPdfContext } from '@recued/contracts';
 import { cloudFileInstance, cloudFileRecord, cloudFileSourceId, cloudFileSourceSlug, SAVED_FILES_SLUG, savedFilesInstance } from './cloud-file-explorer.js';
 import { createSavedFileBrowser, savedFileRecord, renderSavedFileSearch, renderSavedFileFooter, type SavedFileListCaller } from './saved-file-browser.js';
 import { createSavedFilePreviewPane, SAVED_FILE_PREVIEW_SLOT, SAVED_FILE_PREVIEW_SLOT_SELECTOR, SAVED_FILE_PREVIEW_STYLES } from './saved-file-preview-pane.js';
-import { FILE_BROWSER_DESKTOP_MEDIA, FILE_BROWSER_TOOLBAR_STYLES, FILE_SOURCE_OPTIONS } from './file-browser-toolbar.js';
-import { createContactActivity, contactActivityMemory, CONTACT_ACTIVITY_STYLES } from './contact-activity.js';
+import { FILE_BROWSER_TOOLBAR_STYLES, FILE_SOURCE_OPTIONS, FILE_TOOL_FOCUS, FILE_TOOLS_OPTIONS } from './file-browser-toolbar.js';
+import { createContactActivity, contactActivityMemory, CONTACT_ACTIVITY_FOCUS, CONTACT_ACTIVITY_STYLES } from './contact-activity.js';
+import { CONTACT_INTERACTION_ID, CONTACT_INTERACTION_STYLES, EDIT_CONTACT_INTERACTION, LOG_CONTACT_INTERACTION,
+  REMOVE_CONTACT_INTERACTION, openContactInteractionDialog, renderContactInteractionActions, type ContactInteractionCaller } from './contact-interaction-dialog.js';
 import { createMailBulkActions, MAIL_BULK_FOCUS, MAIL_BULK_STYLES } from './mail-bulk-actions.js';
-import { createMailInbox, mailInboxMemory, defaultMailInboxFilters, mailInboxHasFilters, renderMailInboxControls, renderMailInboxFooter, MAIL_INBOX_STYLES, type MailInboxPosition } from './mail-inbox.js';
+import {
+  ALL_INBOXES_ACTION, ALL_INBOXES_FOCUS, ALL_INBOXES_HREF, ALL_INBOXES_STATUS, ALL_INBOXES_STYLES,
+  allInboxesRowKey, createAllMailInboxes, renderAllMailInboxes,
+} from './mail-all-inboxes.js';
+import { createMailInbox, mailInboxMemory, defaultMailInboxFilters, mailInboxHasFilters, renderMailInboxControls, renderMailInboxFooter, MAIL_INBOX_STYLES, type BrowsedMailRecord, type MailInboxPosition, type MailInboxScope } from './mail-inbox.js';
 import type { CloudFileSource } from '@recued/contracts';
 /** D-174 P5 - top-level Data route.
  *
@@ -132,6 +182,11 @@ import type { CloudFileSource } from '@recued/contracts';
  */
 
 import { renderFileLifecyclePanel, type FileLifecyclePanelState } from './file-lifecycle-panel.js';
+import { createActiveFileDownloadLinksDialog, createFileDownloadLinksDialog, createFileDownloadSetDialog, FILE_DOWNLOAD_LINKS_STYLES, type FileDownloadLinkCallers } from './file-download-links-dialog.js';
+import { createFileVersionCompareDialog, FILE_VERSION_COMPARE_STYLES, type FileVersionCompareCallers } from './file-version-compare-dialog.js';
+import { createFileVersionRequestDialog, FILE_VERSION_REQUEST_ACTION, type FileVersionRequestCallers } from './file-version-request-dialog.js';
+import { openCloudFileUpdate, type CloudFileUpdateCaller } from './cloud-file-update-dialog.js';
+import { createFileRecipeBatchDialog, FILE_RECIPE_BATCH_STYLES, type FileRecipeBatchCallers } from './file-recipe-batch-dialog.js';
 import { createFileBatchActions, FILE_BATCH_ACTION, FILE_BATCH_FOCUS, FILE_BATCH_STYLES } from './file-batch-actions.js';
 import type {
   FileLifecycleMutation,
@@ -144,7 +199,6 @@ import type {
   RecordsChangeQuery,
   SavedDataView,
   SavedDataViewDefinition,
-  SavedDataViewReview,
   SavedDataViewUpdateRequest,
   TaskViewFilters,
   CollectionSourceFreshness,
@@ -158,6 +212,7 @@ import type {
   ContactSourceHealth,
   ContactImportCandidate,
   ContactImportFilePlan,
+  ContactImportFileApplyChanges,
   ContactImportOccasionSelection,
   EnrichmentMeta,
   EnrichmentScope,
@@ -172,6 +227,7 @@ import type {
   FormResponseExportRpcRequest,
   FormResponseExportRpcResponse,
   FormResponseLifecycleState,
+  FormResponseFormChoice,
   FormResponseListCursor,
   FormResponseListItem,
   FormResponseListQuery,
@@ -218,6 +274,7 @@ import type {
   RecordsOwnerGetRequest,
   RecordsOwnerGetResponse,
   RecordsOwnerSearchRequest,
+  RecordsOwnerSearchResult,
   RecordsPackRef,
   RecordsPurgeRequest,
   RecordsRetentionPolicy,
@@ -255,6 +312,9 @@ import type {
   WorkEntityUpsertRpcResponse,
   WorkEntityTaskMarkDoneRpcRequest,
   WorkEntityTaskMarkDoneRpcResponse,
+  TaskCompletionEvidenceInput,
+  TaskHandoffCompletionReview,
+  TaskDeadlineApplyRequest,
   TimelineRollup,
 } from '@recued/contracts';
 import {
@@ -297,8 +357,30 @@ import {
 import { renderProjectOverview, PROJECT_OVERVIEW_STYLES, renderProjectLinkReview, type ProjectOverviewProps, type ProjectLinkReviewProps } from '@recued/ui-shared/work-entity-page';
 import type { ProjectViewMemory, ProjectViewState } from './project-view-state.js';
 import { projectAttentionIdentity, type ProjectAttentionCaller } from './project-attention.js';
+import { createProjectReplanDialog, type ProjectReplanCallers } from './project-replan-dialog.js';
+import { createProjectWorkHoldDialog, type ProjectWorkHoldCallers } from './project-work-hold-dialog.js';
+import { createProjectDatePlanDialog, type ProjectDatePlanCallers } from './project-date-plan-dialog.js';
+import { createProjectCloseoutDialog, type ProjectCloseoutCallers } from './project-closeout-dialog.js';
+import {
+  openWorkEntityFilesDialog, type NoteFilesCallers, type ProjectFilesCallers,
+  type WorkEntityFilesCallers, type WorkEntityFilesOwner,
+} from './work-entity-files-dialog.js';
+import { openProjectTimeDialog, parseProjectTimeHours, projectTimeHours, type ProjectTimeCaller } from './project-time-dialog.js';
+import { openProjectForecastDialog, type ProjectTimeEstimateCaller } from './project-time-forecast.js';
+import {
+  openLinkConversationToProject, openProjectConversationsDialog, type ProjectConversationCallers,
+} from './project-conversations-dialog.js';
+import type { ProjectConversationMailRef } from '@recued/contracts';
+import { openTaskMailUpdate, type TaskMailUpdateCaller } from './task-mail-update-dialog.js';
+import { openTaskCompletionEvidenceDialog } from './task-completion-evidence-dialog.js';
 import { createProjectWork, type ProjectWork, type ProjectItemsCaller } from './project-work.js';
 import { createProjectCopyDialog, PROJECT_COPY_STYLES, type ProjectCopyCallers } from './project-copy-dialog.js';
+import { createNoteAppendDialog, type NoteAppendCallers } from './note-append-dialog.js';
+import { createNoteVersionsDialog, NOTE_VERSIONS_STYLES, type NoteVersionCallers } from './note-versions-dialog.js';
+import type { NoteProcedureCallers } from './note-procedure-route.js';
+import { createNoteShareDialog, type NoteShareCallers } from './note-share-dialog.js';
+import { createNoteMarkdownImport, NOTE_MARKDOWN_IMPORT_STYLES, type NoteMarkdownImportCallers } from './note-markdown-import.js';
+import { createDeletedWorkSurface, DELETED_WORK_STYLES, renderDeleteWorkAction, type DeletedWorkCallers } from './deleted-work.js';
 import {
   ENTITY_DETAIL_PANEL_STYLES,
   FORM_RENDERER_STYLES,
@@ -372,6 +454,8 @@ import {
   type MailFactCallers,
 } from './mail-facts-surface.js';
 import { createCalendarEventSurface, CALENDAR_EVENT_ACTION_PREFIX, CALENDAR_EVENT_STYLES, type CalendarEventCallers } from './calendar-event-surface.js';
+import { offlineCalendarHref, offlineFilesHref } from './offline-copy-view.js';
+import type { OfflineFileSelection } from '../files/offline-file-transfer.js';
 import { createMailMessageSurface, MAIL_MESSAGE_STYLES, type MailMessageCallers } from './mail-message-surface.js';
 import { createMailReminders, MAIL_REMINDER_CREATE_HOST } from './mail-reminders.js';
 import { sameReminderMailReference, type ReminderMailReference } from '@recued/contracts';
@@ -383,6 +467,7 @@ import {
   REMINDERS_STYLES,
   REMINDER_READER_SCROLL_ATTR,
   type ReminderCallers,
+  type ReminderWorkReturnFocus,
 } from './reminders-surface.js';
 import { parseReminderLink } from '@recued/contracts';
 import type { MailFactEmailStatus } from '@recued/contracts';
@@ -406,6 +491,7 @@ import {
   MEMORY_DETAIL_HEADING_ATTR,
   MEMORY_EDIT_ACTION,
   MEMORY_EXPORT_ACTION,
+  MEMORY_TOOLS_ACTION,
   MEMORY_MORE_ACTION,
   MEMORY_FIELD_ATTR,
   MEMORY_CLAIM_ADD_ACTION,
@@ -456,6 +542,7 @@ import {
   renderCollectionInstanceBar,
   COLLECTION_SELECT_INSTANCE_ACTION,
   COLLECTION_OPEN_RECORD_ACTION,
+  COLLECTION_READER_LIST_ATTR,
   COLLECTION_RETRY_ACTION,
   COLLECTION_DETAIL_RETRY_ACTION,
   COLLECTION_DETAIL_CLOSE_ACTION,
@@ -468,15 +555,26 @@ import {
 } from './collection-explorer.js';
 import {
   createCalendarAgenda, calendarAgendaPreferences, calendarDateIn, CALENDAR_AGENDA_STYLES, AGENDA_FOCUS, AGENDA_SOURCE,
-  CALENDAR_MONTH_WIDE_MEDIA, CALENDAR_MONTH_WORKSPACE_ATTR, CALENDAR_MONTH_DAY_SCROLL_ATTR, type CalendarAgendaPosition,
+  CALENDAR_MONTH_WIDE_MEDIA, CALENDAR_MONTH_WORKSPACE_ATTR, CALENDAR_MONTH_PANE_SCROLL_ATTR, type CalendarAgendaPosition,
 } from './calendar-agenda.js';
+import {
+  createCalendarNeedsReply, NEEDS_REPLY_ACTION, NEEDS_REPLY_HEADING, NEEDS_REPLY_OPEN,
+  type CalendarNeedsReplyCaller, type CalendarNeedsReplyPosition,
+} from './calendar-needs-reply.js';
+import { createCalendarLinkedTimeDialog, CALENDAR_LINKED_TIME_ACTION, type CalendarLinkedTimeCallers } from './calendar-linked-time.js';
 import { createCalendarCreateSurface, CALENDAR_CREATE_STYLES, type CalendarCreateCallers } from './calendar-create-surface.js';
+import { CALENDAR_BUSY_SHARE_ACTION, createCalendarBusyShareDialog, type CalendarBusyShareCallers } from './calendar-busy-share-dialog.js';
+import { createCalendarImportDialog, type CalendarImportCallers } from './calendar-import-dialog.js';
 import { calendarTaskSeed, calendarTaskHref, canScheduleTask, sameCalendarTask, type CalendarTaskOrigin } from './calendar-task-draft.js';
+import { createTaskScheduledTime, verifyTaskCalendarBlock } from './task-scheduled-time.js';
+import { createTaskTimeSurface, type TaskTimeCallers } from './task-time.js';
 import { calendarMailSeed, type CalendarMailOrigin } from './calendar-mail.js';
 import { calendarEmailLinks, verifyLinkedCalendarEvent } from './calendar-email-links.js';
-import type { LinkedCalendarEvent } from '@recued/contracts';
+import { RESERVED_LOCAL_CALENDAR_SLUG, calendarMeetingEntryHref, calendarTaskIdentity, type LinkedCalendarEvent } from '@recued/contracts';
 import { calendarDuplicateSeed, type CalendarDuplicateOrigin } from './calendar-event-duplicate.js';
-import { calendarEventContextHref } from '../calendar/event-context.js';
+import { calendarEventContextHref, calendarFollowUpRef } from '../calendar/event-context.js';
+import { receptionPollAddress } from '../reception/navigation.js';
+import { formResponseFields, humanizeFieldName, renderFormResponseValue, renderFormResponseVisitorDetails } from '../reception/form-response-values.js';
 import type { CalendarRecoveryStore } from './calendar-draft-recovery.js';
 import { calendarRecoverySearchStore, type CalendarEditRecoveryStore } from './calendar-edit-recovery.js';
 import { mailRecoverySearchStore } from './mail-recovery-search.js';
@@ -486,6 +584,10 @@ import { REMINDER_RECOVERY_STYLES } from '../reminders/reminder-create-form.js';
 import type { MailRecoveryEntry } from '../mail/compose-recovery.js';
 import { REMINDER_CREATE_STYLES } from '../reminders/reminder-create-form.js';
 import { createWorkReminder, reminderRecordReference } from './work-reminder.js';
+import { createTaskReadyReminder } from './task-ready-reminder.js';
+import { isPendingTodoistTaskTitle } from '@recued/contracts';
+import { createTaskPendingTitleDialog, TASK_PENDING_TITLE_STYLES, type TaskPendingTitleCallers } from './task-pending-title-review.js';
+import { createTaskDuplicatesDialog, type TaskDuplicateCallers } from './task-duplicates-dialog.js';
 import { RECORD_REMINDER_HOST } from './record-reminders.js';
 import { sameReminderRecordReference } from '@recued/contracts';
 import type { TodayReminderNavigation } from '../today/reminder-navigation.js';
@@ -530,6 +632,7 @@ import {
   RECORDS_CANCEL_DELETE_ACTION,
   RECORDS_CANCEL_PURGE_ACTION,
   RECORDS_CANCEL_RETIRE_EVENT_ACTION,
+  RECORDS_CLOSE_GROUP_ACTION,
   RECORDS_CLOSE_RECORD_ACTION,
   RECORDS_CONFIRM_DELETE_ACTION,
   RECORDS_CONFIRM_PURGE_ACTION,
@@ -541,16 +644,23 @@ import {
   RECORDS_EXPORT_PACK_ACTION,
   RECORDS_EXPORT_PACK_CSV_ACTION,
   RECORDS_EVENT_ID_ATTR,
+  RECORDS_GROUP_KEY_ATTR,
   RECORDS_ID_ATTR,
   RECORDS_KIND_ATTR,
   RECORDS_MANAGEMENT_ATTR,
+  RECORDS_FILTERS_ATTR,
+  RECORDS_MOVE_TO_TRASH_ACTION,
   RECORDS_NAMESPACE_ATTR,
+  RECORDS_OPEN_GROUP_ACTION,
   RECORDS_OPEN_REFERENCE_ACTION,
   RECORDS_OPEN_RECORD_ACTION,
   RECORDS_PACK_PICKER_ACTION,
   RECORDS_PURGE_ACTION,
   RECORDS_PURGE_CONFIRMATION_ATTR,
   RECORDS_MARK_REVIEWED_ACTION,
+  RECORDS_SELECT_CHANGE_ACTION,
+  RECORDS_REVIEW_CHANGE_ACTION,
+  RECORDS_HISTORY_OPEN_ACTION,
   RECORDS_REFRESH_CHANGES_ACTION,
   RECORDS_REFRESH_OUTBOX_ACTION,
   RECORDS_RETIRE_EVENT_ACTION,
@@ -558,10 +668,16 @@ import {
   RECORDS_SELECT_NAMESPACE_ACTION,
   RECORDS_TOGGLE_CHANGES_ACTION,
   RECORDS_TOGGLE_OUTBOX_ACTION,
+  RECORDS_TRASH_OPEN_ACTION,
+  RECORDS_COMPACT_LIST_MEDIA,
   RECORDS_WIDE_DESKTOP_MEDIA,
   renderRecordsExplorer,
   type RecordsExplorerState,
 } from './records-explorer.js';
+import {
+  createRecordsRecipeBatchPanel, focusRecordsRecipeBatchControl, RECORDS_RECIPE_BATCH_FOCUS,
+  RECORDS_RECIPE_BATCH_PREFIX, type RecordsRecipeBatchCallers,
+} from './records-recipe-batch.js';
 import {
   initialRecordsBrowseState, parseRecordsViewDraft, recordsFilterOperators,
   recordsViewDraft, recordsViewHasDraft,
@@ -732,11 +848,19 @@ const COLLECTION_RAIL_TOGGLE_ACTION = 'toggle-collection-rail';
 const COLLECTION_RAIL_STORAGE_KEY = 'recued.data-collections-collapsed';
 const DATA_ROUTE_CONTACT_EMAIL_ATTR = 'data-contact-email';
 const DATA_ROUTE_FORM_RESPONSE_ID_ATTR = 'data-form-response-id';
+const FORM_RESPONSE_SEARCH_ATTR = 'data-form-response-search';
+const FORM_RESPONSE_EXPORT_MENU_ATTR = 'data-form-response-export-menu';
 const FORM_RESPONSE_READER_SCROLL_ATTR = 'data-form-response-reader-scroll';
+const FORM_RESPONSE_READER_ACTIONS = ':is(.data-form-response-reader-toolbar, .data-form-response-editor-footer)';
 const DATA_ROUTE_CONTACT_FIELD_ATTR = 'data-recued-data-contact-field';
 const DATA_ROUTE_CONTACT_SEARCH_ATTR = 'data-recued-data-contact-search';
 const DATA_DESKTOP_WORKSPACE_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
+const PROJECT_ACTIONS_MENU = 'details[data-project-actions]';
 const MEMORY_READER_FOCUS_SCOPES = ['.memory-reader-index', '.memory-detail'];
+const CONTACT_LIST_TOOLS_ATTR = 'data-recued-contact-list-tools';
+const CONTACT_LIST_PANEL_ATTR = 'data-recued-contact-list-panel';
+type ContactListPanel = 'filters' | 'more';
+const contactListPanelId = (panel: ContactListPanel): string => `recued-contact-list-${panel}`;
 const CONTACT_PREVIEW_ATTR = 'data-recued-contact-preview';
 const CONTACT_PREVIEW_ID = 'recued-data-contact-preview';
 const CONTACT_PREVIEW_HEADING_ID = 'recued-data-contact-preview-title';
@@ -778,6 +902,7 @@ export type DataTabId =
   | MirrorDataKind
   | 'records'
   | 'search'
+  | 'recently-deleted'
   | DataSingleCollectionTabId;
 
 export const DATA_OWN_IT_TABS: readonly DataOwnItTabId[] = [
@@ -829,6 +954,7 @@ const DATA_TABS: readonly DataTabId[] = [
   ...DATA_PROVENANCE_TABS,
   ...DATA_SHARED_TABS,
   ...DATA_RECORDS_TABS,
+  'recently-deleted',
   // 2026-08-28 — universal search. Last in the list because it is a FINDING
   // surface across the others rather than another lens onto one collection.
   'search',
@@ -851,6 +977,22 @@ const DATA_OWNED_CLUSTER: readonly DataTabId[] = [...DATA_OWN_IT_TABS, 'reminder
 export type WorkEntitySourceListCaller = () => Promise<{
   sources: ReadonlyArray<SourceRegistration>;
   task_repeat_available?: true;
+  task_checklist_available?: true;
+  task_time_available?: true;
+  task_date_batch_available?: true;
+  project_time_available?: true;
+  project_date_plan_available?: true;
+  project_time_budget_available?: true;
+  task_pending_title_review_available?: true;
+  task_calendar_blocks_available?: true;
+  booking_calendar_conflicts_available?: true;
+  deleted_work_available?: true;
+  note_versions_available?: true;
+  note_sharing_available?: true;
+  note_append_available?: true;
+  note_markdown_import_available?: true;
+  note_task_tracking_available?: true;
+  note_checklist_start_available?: true;
 }>;
 
 export type DataWorkEntityListCaller = (
@@ -894,8 +1036,10 @@ export type DataContactListCaller = (args: {
   rollups?: Record<string, TimelineRollup[]>;
 }>;
 export type DataContactGetCaller = (
-  args: { email: string },
-) => Promise<{ contact: ContactRecord | null; identifiers?: ContactAdditionalIdentifiers }>;
+  args: { email: string; include_mail_automation?: true },
+) => Promise<{ contact: ContactRecord | null; identifiers?: ContactAdditionalIdentifiers;
+  mail_automation?: import('@recued/contracts').ContactMailAutomationAddress[];
+  stop_list?: import('@recued/contracts').ContactStopListAddress[] }>;
 /** D-205 merge-review item 3 — every contribution behind a contact's fields, each
  *  stamped by the server with whether it WON its kind. Powers the per-source block
  *  on the detail page: what HubSpot said, what Google said, and which one the ladder
@@ -1009,15 +1153,13 @@ export type DataContactImportCandidatesCaller = (args: {
   total: number;
   mirrored: number;
 }>;
-/** D-205 #5c — the manual vCard / CSV import. `preview` derives the plan; `apply`
- *  re-parses the SAME bytes and re-derives it, so there is no server state between the
- *  two and the client cannot hand back a plan it edited. */
+/** Contact file imports preview the matches before applying selected updates. */
 export type DataContactImportFilePreviewCaller = (args: {
   text: string;
 }) => Promise<ContactImportFilePlan>;
 export type DataContactImportFileApplyCaller = (args: {
   text: string;
-  apply_changes: boolean;
+  apply_changes: ContactImportFileApplyChanges;
   occasions?: ReadonlyArray<ContactImportOccasionSelection>;
 }) => Promise<{
   added: number;
@@ -1128,13 +1270,14 @@ export type DataSharedListCaller = () => Promise<{ entries: SharedListEntry[] }>
 export type DataRecordsNamespaceListCaller = () => Promise<{
   namespaces: RecordsNamespaceView[];
   global_quota: RecordsGlobalQuotaSnapshot;
+  recently_deleted?: true;
 }>;
 export type DataRecordsKindListCaller = (
   args: { owner: RecordsPackRef },
 ) => Promise<{ kinds: RecordsKindSummary[] }>;
 export type DataRecordsSearchCaller = (
   args: RecordsOwnerSearchRequest,
-) => Promise<{ records: RecordsFriendlyRecord[]; next_cursor?: string; prev_cursor?: string }>;
+) => Promise<RecordsOwnerSearchResult>;
 export type DataRecordsGetCaller = (
   args: RecordsOwnerGetRequest,
 ) => Promise<RecordsOwnerGetResponse>;
@@ -1196,10 +1339,16 @@ export type DataFileReadCaller = (args: Parameters<FilePreviewCallers['read']>[0
   Promise<Awaited<ReturnType<FilePreviewCallers['read']>> & { size_bytes: number }>;
 
 export interface BootstrapDataRouteOptions {
+  sharedFiles?: SharedFileActions;
+  sharedFileLaunch?: SharedFileLaunch;
+  sharedNotes?: SharedNoteActions;
+  sharedNoteLaunch?: SharedNoteLaunch;
+  initialBridgeNoteClip?: { id: string; take: (id: string) => Promise<{ clip: BridgeNoteClip }> };
   todayReminderNavigation?: TodayReminderNavigation;
   taskBlockerNavigation?: TaskBlockerNavigation;
   /** Resolved by the saved-view host before any collection reads start. */
   savedView?: SavedDataView;
+  onSavedViewReviewed?: (view: SavedDataView) => void;
   /** Settings changes, including entering/leaving a detail or draft (null). */
   onViewChange?: (definition: SavedDataViewDefinition | null) => void;
   hideHeading?: boolean;
@@ -1223,24 +1372,60 @@ export interface BootstrapDataRouteOptions {
   readerStates?: ReaderStateStore;
   projectItemsCaller?: ProjectItemsCaller;
   projectAttentionCaller?: ProjectAttentionCaller;
+  projectCloseoutCallers?: ProjectCloseoutCallers;
+  projectWorkHoldCallers?: ProjectWorkHoldCallers;
+  projectReplanCallers?: ProjectReplanCallers;
+  projectDatePlanCallers?: ProjectDatePlanCallers;
+  projectFilesCallers?: ProjectFilesCallers;
+  projectConversationCallers?: ProjectConversationCallers;
+  taskMailUpdateCaller?: TaskMailUpdateCaller;
+  noteFilesCallers?: NoteFilesCallers;
+  projectTimeCaller?: ProjectTimeCaller;
+  projectTimeEstimateCaller?: ProjectTimeEstimateCaller;
+  taskDuplicateCallers?: TaskDuplicateCallers;
+  taskPendingTitleCallers?: TaskPendingTitleCallers;
+  taskTimeCallers?: TaskTimeCallers;
   projectCopyCallers?: ProjectCopyCallers;
+  noteVersionCallers?: NoteVersionCallers;
+  noteProceduresListCaller?: NoteProcedureCallers['list'];
+  intakeRepliesListCaller?: import('../reception/intake-reply-deadlines.js').IntakeReplyCallers['list'];
+  noteProcedureHref?: (noteId: string) => string;
+  noteShareCallers?: NoteShareCallers;
+  noteAppendCallers?: NoteAppendCallers;
+  noteTaskTrackingCallers?: NoteTaskTrackingCallers;
+  noteChecklistStartCaller?: NoteChecklistStartCaller;
+  noteMarkdownImportCallers?: NoteMarkdownImportCallers;
+  bookingCalendarConflictsCaller?: BookingCalendarConflictsCaller;
   projectViewMemory?: ProjectViewMemory;
   workEntityGetCaller?: DataWorkEntityGetCaller;
+  bookingIntakeResponseCaller?: (recordId: string) => Promise<import('@recued/contracts').ReceptionRecordOpenResult>;
   onOwnerRecordOpened?: (ref: import('@recued/contracts').SituationRef) => void;
   workEntityUpsertCaller?: DataWorkEntityUpsertCaller;
   taskMarkDoneCaller?: DataTaskMarkDoneCaller;
-  taskRepeatChangeCaller?: (args: import('@recued/contracts').TaskRepeatChangeRequest) => Promise<WorkEntityTaskMarkDoneRpcResponse>;
+  taskDeadlineCallers?: TaskDeadlineCallers;
+  taskDateBatchCallers?: TaskDateBatchCallers;
+  taskRepeatChangeCaller?: (args: import('@recued/contracts').TaskRepeatChangeRequest) => Promise<import('@recued/contracts').TaskRepeatChangeResult>;
+  taskChecklistSetCheckedCaller?: (args: TaskChecklistSetCheckedRequest) => Promise<TaskChecklistSetCheckedResponse>;
+  taskHandoffCallers?: TaskHandoffCallers;
   commitmentCloseCaller?: DataCommitmentCloseCaller;
   refundCreditCallers?: RefundCreditCallers;
   workEntityDeleteCaller?: DataWorkEntityDeleteCaller;
+  deletedWorkCallers?: DeletedWorkCallers;
   manageRescheduleLinkCaller?: DataManageRescheduleLinkCaller;
   contactListCaller?: DataContactListCaller;
+  contactRecipientGroupCallers?: ContactRecipientGroupCallers;
   contactGetCaller?: DataContactGetCaller;
-  contactHistoryCaller?: (id: string) => Promise<Pick<import('@recued/contracts').YoursSnapshot, 'episodes' | 'occasions'>>;
+  contactMailAutomationSetCaller?: (input: import('@recued/contracts').ContactMailAutomationSet) =>
+    Promise<import('@recued/contracts').ContactMailAutomationAddress>;
+  /** D-410 slice 12a, step 1 — the owner puts an address on the stop list, or takes it off (`contact.stop_list.set`). */
+  contactStopListSetCaller?: (input: import('@recued/contracts').ContactStopListSet) =>
+    Promise<import('@recued/contracts').ContactStopListAddress>;
+  contactHistoryCaller?: (id: string, excludeInteractions?: boolean) => Promise<Pick<import('@recued/contracts').YoursSnapshot, 'episodes' | 'occasions'>>;
   /** D-336 slice D — the notes whose claim names this contact (`memory.claims`). */
   contactClaimsCaller?: (contact: string) => Promise<MemoryClaimsResult & { more?: true }>;
   /** D-325 P44 — hide an episode cited on a contact's page (`yours.change` episode.hide). */
   contactEpisodeHideCaller?: (id: string) => Promise<unknown>;
+  contactInteractionChangeCaller?: ContactInteractionCaller;
   /** D-205 item 3 — the per-source value view on the contact detail page. Absent →
    *  the page renders exactly as it did before (winner + its provenance, no
    *  other-sources block). Not a floor for anything: it ADDS a reason to a value the
@@ -1316,9 +1501,18 @@ export interface BootstrapDataRouteOptions {
   openRun?: (id: string) => void;
   openPromptSchedule?: (selection: PromptSelection) => boolean;
   calendarEventCallers?: CalendarEventCallers;
+  calendarMeetingNoteCallers?: CalendarMeetingNoteCallers;
+  calendarNeedsReplyCaller?: CalendarNeedsReplyCaller;
+  calendarLinkedTimeCallers?: CalendarLinkedTimeCallers;
+  onRescheduleCalendarWithPoll?: Parameters<typeof createCalendarEventSurface>[0]['onRescheduleWithPoll'];
+  onSaveCalendarOffline?: Parameters<typeof createCalendarEventSurface>[0]['onSaveOffline'];
   calendarCreateCallers?: CalendarCreateCallers;
+  calendarImportCallers?: CalendarImportCallers;
+  calendarBusyShareCallers?: CalendarBusyShareCallers;
+  initialPollEvent?: import('@recued/contracts').AvailabilityPollEventDraft;
   mailMessageCallers?: MailMessageCallers;
   mailCompose?: import('../mail/mail-compose-host.js').MailComposeDeps;
+  purchaseRequestCallers?: PurchaseRequestCallers;
   /** Owner-only installed recipe discovery + manual execution for explicitly
    *  continuing one already accepted response. Both must be present for the
    *  detail affordance to render. */
@@ -1389,9 +1583,20 @@ export interface BootstrapDataRouteOptions {
   sharedListCaller?: DataSharedListCaller;
   recordsNamespaceListCaller?: DataRecordsNamespaceListCaller;
   customerDecisionWatches?: CustomerDecisionWatchCallers;
+  documentUploadCallers?: DocumentUploadCallers;
+  documentChecklistCallers?: DocumentChecklistCallers;
+  monthlyDocumentCallers?: MonthlyDocumentCallers;
   recordsKindListCaller?: DataRecordsKindListCaller;
   recordsSearchCaller?: DataRecordsSearchCaller;
   recordsGetCaller?: DataRecordsGetCaller;
+  recordsRecipeBatchCallers?: RecordsRecipeBatchCallers;
+  recordsFieldEditCallers?: RecordsFieldEditCallers;
+  recordsDuplicateCallers?: RecordsDuplicateCallers;
+  recordsImportUndoCallers?: RecordsImportUndoCallers;
+  recordsChangeReviewCallers?: RecordsChangeReviewCallers;
+  recordsHistoryListCaller?: RecordsHistoryListCaller;
+  recordsRelatedCallers?: RecordsRelatedCallers;
+  recordsTrashCallers?: RecordsTrashCallers;
   recordsDeleteCaller?: DataRecordsDeleteCaller;
   recordsRetentionListCaller?: DataRecordsRetentionListCaller;
   recordsExportCaller?: DataRecordsExportCaller;
@@ -1415,12 +1620,14 @@ export interface BootstrapDataRouteOptions {
   /** Owner-only return context supplied by Yours, scoped to this connection. */
   fileAttachmentReturn?: { assetId: string; assetName: string };
   filePreviewCallers?: FilePreviewCallers;
+  onKeepFileOffline?: (selection: OfflineFileSelection, signal: AbortSignal) => void;
   spheres?: SpherePlacementCallers;
   /** D-172 Half-A "open" — file-content read for the Files tab download. Absent
    *  → no download button (metadata-only drill-down). */
   fileReadCaller?: DataFileReadCaller;
   fileListCaller?: SavedFileListCaller;
   fileChatCallers?: FileChatCallers;
+  onAskConnectedPdf?: (context: ConnectedPdfContext) => void;
   onUseFileInChat?: (target: { file: import('@recued/contracts').FileAttachmentSelection; sessionId: string | null }) => void;
   onAskContact?: (context: SelectedContactContext) => void;
   onAskCommitment?: (record: PreparedRecordLink) => void;
@@ -1444,6 +1651,11 @@ export interface BootstrapDataRouteOptions {
   fileRenameCaller?: (args: FileRenameRequest) => Promise<FileLifecyclePreview>;
   fileMutateCaller?: (args: FileLifecycleMutation) => Promise<FileLifecyclePreview>;
   fileRestoreVersionCaller?: (args: FileRestoreVersionRequest) => Promise<FileLifecyclePreview>;
+  fileDownloadLinkCallers?: FileDownloadLinkCallers;
+  fileRecipeBatchCallers?: FileRecipeBatchCallers;
+  fileVersionCompareCallers?: FileVersionCompareCallers;
+  fileVersionRequestCallers?: FileVersionRequestCallers;
+  cloudFileUpdateCaller?: CloudFileUpdateCaller;
   subscribe?: BroadcastSubscriber['on'];
   /** Keep the shell router's cached hash aligned with successful in-page
    *  history writes, which do not emit hashchange. */
@@ -1458,9 +1670,13 @@ export interface BootstrapDataRouteOptions {
   /** Exact collection instance for an explorer record deep link. Without this
    * locator a multi-account Data tab cannot safely choose an instance. */
   initialCollectionSlug?: string;
+  initialAllMailInboxes?: true;
   initialMailReference?: ReminderMailReference;
   openReceivedReply?(ref: ReminderMailReference): void;
   initialEntityId?: string;
+  /** D-410 part 5d, step 4a — with a Files record (`#data/files/record/<slug>/<id>/preview`): open its preview once its
+   *  page is open, as a document search's hit does. */
+  initialFilePreview?: true;
   initialRecordsTarget?: RecordsRecordAddress;
   /** The address's third segment (`#data/<tab>/<entity>/<detail>`), for a tab
    *  with a third level: Mail facts is `#data/mail_fact/<view>/<detail>`. */
@@ -1583,10 +1799,18 @@ interface TimelineSnapshot {
  *  each field) from `contact.contributions`. A host that wires only some still
  *  renders the part it has, because they answer different questions and none is a
  *  precondition for another. */
+interface ContactListReturn {
+  hash: string;
+  email: string;
+  scrollTop: number;
+  fromPreview: boolean;
+}
+
 interface ContactDetailState {
   activity_html?: string;
+  activity_has_interactions?: boolean;
   work?: { busy?: ContactFollowUpKind | 'open'; preparation?: object; error?: string; created?: Extract<WorkEntity, { _kind: 'task' | 'note' }> };
-  previewReturn?: { hash: string; email: string; scrollTop: number };
+  listReturn?: ContactListReturn;
   from_search?: boolean;
   from_note?: boolean;
   from_task?: boolean;
@@ -1918,7 +2142,9 @@ const DATA_ROUTE_STYLES = `
 [${DATA_ROUTE_HOST_ATTR}] .data-collection-header { display:none; }
 [${DATA_ROUTE_HOST_ATTR}] .data-collection-header--list { display:grid; grid-template-columns:minmax(0,1fr) minmax(var(--wc-task-action-width,7.5rem),max-content); align-items:center; gap:8px; margin-bottom:12px; }
 [${DATA_ROUTE_HOST_ATTR}] .data-collection-header--list :is(.work-entity-page-create, .data-collection-create) { grid-column:2; width:100%; margin:0; min-height:var(--wc-control-h,40px); }
+[${DATA_ROUTE_HOST_ATTR}] .data-collection-header--list .work-entity-header-actions .work-entity-page-create { width:auto; }
 [${DATA_ROUTE_HOST_ATTR}] .data-collection-title { margin:0; font-size:20px; font-weight:600; }
+[${DATA_ROUTE_HOST_ATTR}] .data-collection-header--picker-only { display:none; grid-template-columns:minmax(0,1fr); }
 [${DATA_ROUTE_HOST_ATTR}] .data-collection-header--list .work-entity-page-create-disabled { grid-column:1 / -1; }
 [${DATA_ROUTE_HOST_ATTR}][data-compact-list-layout="true"] .data-lens-switch { margin-bottom: 8px; }
 [${DATA_ROUTE_HOST_ATTR}] button.data-button.data-collection-rail-toggle { display:none; }
@@ -2038,9 +2264,180 @@ const DATA_ROUTE_STYLES = `
   gap: 8px;
   margin: 10px 0;
 }
-[${DATA_ROUTE_HOST_ATTR}] .data-contact-list-tools { display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0; margin:0 0 12px; }
-[${DATA_ROUTE_HOST_ATTR}] .data-contact-list-tools > .data-input { flex:1 1 240px; min-width:0; width:auto; max-width:100%; }
-[${DATA_ROUTE_HOST_ATTR}] .data-contact-list-actions { display:flex; flex-wrap:wrap; gap:8px; }
+[${DATA_ROUTE_MIRROR_ATTR}="crm"] .data-crm-record-id { display:contents; }
+[${DATA_ROUTE_MIRROR_ATTR}="crm"] .data-crm-record-id > span { display:none; }
+@media ${DATA_DESKTOP_WORKSPACE_MEDIA} {
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] {
+    display:grid;
+    grid-template-columns:max-content minmax(0,1fr);
+    align-items:center;
+    gap:var(--wc-space-md,16px) var(--wc-space-lg,24px);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] [${DATA_ROUTE_MIRROR_ATTR}="crm"] > .data-section-title { margin:0; }
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] > .data-mirror-toolbar {
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    align-items:center;
+    justify-self:end;
+    width:min(100%,40rem);
+    margin:0;
+  }
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] .data-crm-record-id {
+    display:grid;
+    grid-template-columns:auto minmax(0,1fr);
+    align-items:center;
+    gap:var(--wc-space-sm,8px);
+  }
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] .data-crm-record-id > span {
+    display:block;
+    color:var(--muted);
+    font-size:var(--wc-font-small,12px);
+    font-weight:650;
+  }
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] .data-crm-record-id > .data-input {
+    width:100%;
+    min-width:0;
+  }
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] > :is(.memory-entity-detail-panel,[${DATA_ROUTE_UNAVAILABLE_ATTR}]) {
+    grid-column:1 / -1;
+  }
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] > [${DATA_ROUTE_UNAVAILABLE_ATTR}] { margin:0; }
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] > .memory-entity-detail-panel {
+    display:grid;
+    grid-template-columns:minmax(18rem,36%) minmax(0,1fr);
+    align-items:start;
+    gap:var(--wc-space-lg,24px);
+  }
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] > .memory-entity-detail-panel > .memory-entity-detail-context {
+    display:grid;
+    gap:12px;
+    min-width:0;
+    padding:12px;
+    border:1px solid var(--border);
+    border-radius:var(--wc-radius,9px);
+    background:var(--surface-subtle);
+    overflow-wrap:anywhere;
+  }
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] .memory-entity-detail-meta-list {
+    grid-template-columns:minmax(0,7rem) minmax(0,1fr);
+    gap:4px 8px;
+  }
+  [${DATA_ROUTE_MIRROR_ATTR}="crm"] > .memory-entity-detail-panel > .memory-entity-detail-timeline {
+    display:block;
+    min-width:0;
+    overflow-wrap:anywhere;
+  }
+}
+@media ${DATA_DESKTOP_WORKSPACE_MEDIA} {
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer--reader {
+    display:grid;
+    grid-template-columns:minmax(16rem,36%) minmax(0,1fr);
+    align-items:start;
+    gap:var(--wc-space-lg,24px);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-reader-list {
+    display:block;
+    box-sizing:border-box;
+    min-width:0;
+    max-block-size:max(8rem,calc(100dvh - var(--wc-header-height,64px) - var(--wc-connection-banner-h,0px) - 100px));
+    overflow:auto;
+    overscroll-behavior:contain;
+    scrollbar-gutter:stable;
+    scroll-padding-block:4px;
+    padding:4px;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-reader-list .col-explorer-row-btn { padding-block:var(--wc-space-sm,8px); }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-reader-list .col-explorer-row-summary { row-gap:0.125rem; }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-reader-list .col-explorer-row-btn[aria-current="true"] {
+    border-color:var(--accent);
+    background:var(--accent-subtle);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer--reader .col-explorer-detail {
+    min-width:0;
+    overflow-wrap:anywhere;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer--reader .col-explorer-detail-fields {
+    grid-template-columns:minmax(6rem,max-content) minmax(0,1fr);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-reader-value {
+    display:block;
+    padding:var(--wc-space-sm,8px) var(--wc-space-md,16px);
+    border:1px solid var(--border);
+    border-radius:var(--wc-radius,9px);
+    background:var(--surface-subtle);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-reader-value > pre {
+    margin:0;
+    font:inherit;
+    white-space:pre-wrap;
+    overflow-wrap:anywhere;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-shared-value > pre {
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:0.8125rem;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-detail-field.col-explorer-provenance-field { display:contents; }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-reader-summary {
+    display:block;
+    min-width:0;
+    color:var(--fg-muted);
+    font-size:0.8125rem;
+    overflow-wrap:anywhere;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-shared-preview {
+    overflow:hidden;
+    text-overflow:ellipsis;
+    white-space:nowrap;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-row-summary--stacked,
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-shared-fields,
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-link-collection-field { display:none; }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-link-endpoints {
+    display:grid;
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:var(--wc-space-md,16px);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-link-endpoint {
+    min-width:0;
+    padding:var(--wc-space-sm,8px) var(--wc-space-md,16px);
+    border:1px solid var(--border);
+    border-radius:var(--wc-radius,9px);
+    background:var(--surface-subtle);
+    overflow-wrap:anywhere;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-link-endpoint h3 { margin:0 0 4px; font-size:0.8125rem; font-weight:600; }
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-link-endpoint h3 span { margin-inline-start:0.25rem; color:var(--fg-muted); font-weight:500; }
+}
+@media ${DATA_DESKTOP_WORKSPACE_MEDIA} and (min-height:360px) {
+  [${DATA_ROUTE_HOST_ATTR}] .col-explorer-reader-list {
+    position:sticky;
+    inset-block-start:var(--wc-space-sm,8px);
+  }
+}
+[${CONTACT_LIST_TOOLS_ATTR}], .data-contact-list-controls { display:grid; gap:8px; min-width:0; }
+[${CONTACT_LIST_TOOLS_ATTR}] { align-items:start; margin-block-end:8px; }
+@media ${DATA_DESKTOP_WORKSPACE_MEDIA} {
+  [${CONTACT_LIST_TOOLS_ATTR}]:has(> .data-sources-strip) { grid-template-columns:minmax(0,1fr) minmax(14rem,30%); }
+  [${DATA_ROUTE_HOST_ATTR}] .data-sources-strip > .data-sources-summary { min-height:calc(var(--wc-control-h,40px) - 2px); }
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-searchbar { display:flex; gap:6px; min-width:0; }
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-searchbar > .data-input { flex:1 1 0; min-width:0; width:auto; }
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-list-toggle {
+  display:inline-flex; align-items:center; justify-content:center; gap:5px;
+  flex:none; min-height:var(--wc-control-h,40px); white-space:nowrap;
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-list-toggle[aria-expanded="true"],
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-list-toggle[data-filtered] {
+  border-color:var(--accent); background:var(--accent-subtle); color:var(--accent);
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-filter-value {
+  padding-inline-start:5px; border-inline-start:1px solid currentColor; font-size:11px; font-weight:650;
+}
+[${CONTACT_LIST_PANEL_ATTR}]:not([hidden]) {
+  display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px;
+  padding:8px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface-subtle);
+}
+[${CONTACT_LIST_PANEL_ATTR}] p { margin:0; color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
 [${DATA_ROUTE_HOST_ATTR}] .data-contact-workspace--preview {
   display:grid; grid-template-columns:minmax(0,1fr) minmax(16rem,32%);
   align-items:start; gap:var(--wc-space-lg,24px);
@@ -2049,17 +2446,12 @@ const DATA_ROUTE_STYLES = `
   display:grid; grid-template-columns:minmax(16rem, 36%) minmax(0, 1fr);
   align-items:start; gap:var(--wc-space-lg,24px); min-width:0;
 }
-[${DATA_ROUTE_HOST_ATTR}] .work-entity-task-workspace { --task-controls-columns:repeat(2,minmax(0,1fr)); }
 [${DATA_ROUTE_HOST_ATTR}] .work-entity-note-workspace { grid-template-columns:minmax(16rem,32%) minmax(0,1fr); }
 [${DATA_ROUTE_HOST_ATTR}] :is(.work-entity-note-workspace,.work-entity-commitment-workspace,.work-entity-booking-workspace) .work-entity-page-source-row { display:grid; gap:4px; margin-block-end:12px; }
 [${DATA_ROUTE_HOST_ATTR}] .work-entity-commitment-workspace .work-entity-commitment-filters { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
 [${DATA_ROUTE_HOST_ATTR}] .work-entity-booking-workspace .work-entity-list-search { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; }
 [${DATA_ROUTE_HOST_ATTR}] :is(.work-entity-commitment-workspace,.work-entity-booking-workspace) .work-entity-list-filter-label { display:grid; gap:4px; min-width:0; }
 [${DATA_ROUTE_HOST_ATTR}] :is(.work-entity-commitment-workspace,.work-entity-booking-workspace) .work-entity-list-filter { width:100%; min-width:0; }
-[${DATA_ROUTE_HOST_ATTR}] .work-entity-task-workspace .work-entity-task-search-row > .work-entity-list-search,
-[${DATA_ROUTE_HOST_ATTR}] .work-entity-task-workspace .work-entity-task-context > * { grid-column:1 / -1; }
-[${DATA_ROUTE_HOST_ATTR}] .work-entity-task-workspace .work-entity-task-filter-toggle { grid-column:1; }
-[${DATA_ROUTE_HOST_ATTR}] .work-entity-task-workspace .work-entity-task-sort { grid-column:2; }
 [${DATA_ROUTE_HOST_ATTR}] .work-entity-list-workspace .work-entity-list-row-button[aria-current="true"] {
   scroll-margin-block:var(--wc-space-md,16px);
 }
@@ -2115,6 +2507,10 @@ const DATA_ROUTE_STYLES = `
 [${CONTACT_PREVIEW_ATTR}] dt { color:var(--muted); font-size:var(--wc-font-small,12px); }
 [${CONTACT_PREVIEW_ATTR}] dd { margin:2px 0 0; font-size:var(--wc-font-body,14px); line-height:1.45; }
 [${DATA_ROUTE_HOST_ATTR}][data-compact-list-layout="true"]:not([data-task-list-layout="true"]) .data-sphere-picker { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:12px; font-size:12px; color:var(--muted); }
+[${DATA_ROUTE_HOST_ATTR}][data-compact-list-layout="true"] [${CONTACT_LIST_PANEL_ATTR}] .data-sphere-picker { margin:0; }
+[${DATA_ROUTE_HOST_ATTR}][data-compact-list-layout="true"]:not([data-task-list-layout="true"]) :is(.work-entity-commitment-filter-panel,.work-entity-project-filter-panel,.work-entity-booking-filter-panel) .data-sphere-picker {
+  display:grid; gap:4px; margin:0;
+}
 /* D-336 — on a phone the phrase moves down whole, never "matched" on one line and "by name" on the next. */
 [${DATA_ROUTE_HOST_ATTR}] .data-contact-relationship-match {
   white-space: nowrap;
@@ -2396,41 +2792,104 @@ const DATA_ROUTE_STYLES = `
 [${DATA_ROUTE_HOST_ATTR}] .data-row-button {
   cursor: pointer;
 }
-/* flow-20 — contact rows host a secondary "Timeline" control beside the
-   edit row button. */
+/* Preview stays at the end of the desktop row. */
 [${DATA_ROUTE_HOST_ATTR}] .data-contact-list li {
   display: flex;
   gap: 8px;
   align-items: stretch;
   min-width: 0;
 }
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-row-button {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 5px 14px;
-  align-items: center;
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-toolbar {
+  display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0; margin:0 0 12px;
 }
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; min-width:0; margin:0 0 16px; }
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list-header > .data-section-title { margin:0; font-size:20px; font-weight:600; line-height:1.2; }
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-exports { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; flex:0 1 20rem; min-width:0; max-width:100%; }
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-exports > .data-button { width:100%; min-width:0; min-height:var(--wc-control-h,44px); padding:0 12px; border-radius:var(--wc-radius,9px); font-weight:600; line-height:1.3; white-space:normal; overflow-wrap:anywhere; }
-@media (max-width:600px) {
-  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-exports { flex-basis:100%; }
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-toolbar .data-section-title {
+  margin:0 auto 0 0; font-size:20px; font-weight:600; line-height:1.2;
 }
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-row-title,
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-row-meta {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-toolbar :is(.data-button, [${FORM_RESPONSE_SEARCH_ATTR}]),
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-panel select {
+  min-height:var(--wc-control-h,40px); border-radius:var(--wc-radius,9px);
 }
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-row-meta,
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-row-subtle {
-  grid-column: 1;
-  margin-top: 0;
+[${DATA_ROUTE_HOST_ATTR}] [${FORM_RESPONSE_SEARCH_ATTR}] {
+  flex:0 1 20rem; min-width:10rem; max-width:100%; padding:0 10px;
+  border:1px solid var(--border); background:var(--surface); color:var(--fg); font:inherit; font-size:14px;
 }
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-pill {
-  grid-column: 2;
-  grid-row: 1 / span 2;
+[${DATA_ROUTE_HOST_ATTR}] [${FORM_RESPONSE_EXPORT_MENU_ATTR}] { position:relative; }
+[${DATA_ROUTE_HOST_ATTR}] [${FORM_RESPONSE_EXPORT_MENU_ATTR}] > summary {
+  display:flex; align-items:center; gap:7px; box-sizing:border-box; list-style:none; white-space:nowrap;
+}
+[${DATA_ROUTE_HOST_ATTR}] [${FORM_RESPONSE_EXPORT_MENU_ATTR}] > summary::-webkit-details-marker { display:none; }
+[${DATA_ROUTE_HOST_ATTR}] [${FORM_RESPONSE_EXPORT_MENU_ATTR}] > summary::after {
+  content:""; width:6px; height:6px; border-inline-end:1px solid; border-block-end:1px solid;
+  transform:translateY(-2px) rotate(45deg);
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-export-options {
+  position:absolute; z-index:5; inset-inline-end:0; inset-block-start:calc(100% + 4px);
+  display:grid; gap:4px; min-width:max-content; padding:4px;
+  border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface); box-shadow:var(--shadow);
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-export-options .data-button { text-align:start; }
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-panel {
+  display:flex; flex-wrap:wrap; gap:8px 12px; padding:12px; margin:0 0 12px;
+  border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface);
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-panel label {
+  display:grid; flex:1 1 9rem; max-width:18rem; min-width:0; gap:4px; color:var(--muted); font-size:13px;
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-panel select { min-width:0; width:100%; }
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-summary {
+  display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; margin:0 0 8px;
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-summary output { overflow-wrap:anywhere; }
+[${DATA_ROUTE_HOST_ATTR}] :is(.data-form-response-columns, .data-form-response-list .data-row-button) {
+  display:grid; grid-template-columns:minmax(0, 1.4fr) minmax(0, 1fr) minmax(5.5rem, .7fr) minmax(6rem, .75fr);
+  align-items:center; gap:3px 12px; padding-inline:12px;
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-columns {
+  padding-block:0 6px; border-inline:1px solid transparent; font-size:12px; font-weight:600; color:var(--muted);
+}
+/* Preserve the list's scroll extent when the desktop reader opens beside it. */
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-row-button { min-height:60px; padding-block:8px; }
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list :is(.data-row-title,.data-row-meta) {
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list :is(.data-row-meta,.data-row-subtle,.data-pill) { margin:0; }
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-pill { justify-self:start; }
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-added { font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-added-label {
+  position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-column-detail { display:none; }
+@container form-responses (max-width:620px) {
+  [${DATA_ROUTE_HOST_ATTR}] :is(.data-form-response-columns,.data-form-response-list .data-row-button) {
+    grid-template-columns:minmax(0,1fr) minmax(0,max-content);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-columns :is(.data-form-response-column-form,.data-form-response-column-added) { display:none; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-column-detail { display:inline; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-row-button {
+    grid-template-areas:"respondent status" "form added";
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-row-title { grid-area:respondent; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-row-meta { grid-area:form; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-list .data-pill { grid-area:status; justify-self:end; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-added { grid-area:added; text-align:end; }
+}
+@media ${COLLECTION_RAIL_COLLAPSE_MEDIA} {
+  [${DATA_ROUTE_HOST_ATTR}][${COLLECTION_RAIL_COLLAPSED_ATTR}="true"] .data-form-response-toolbar .data-section-title {
+    position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);
+  }
+}
+@media (max-width:640px) {
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-panel { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-panel label:only-child { grid-column:1 / -1; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-summary { justify-content:space-between; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-toolbar .data-section-title {
+    position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-toolbar > [${FORM_RESPONSE_SEARCH_ATTR}] { flex:1 1 0; min-width:0; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-toolbar :is(.data-button,[${FORM_RESPONSE_SEARCH_ATTR}]),
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-panel select { min-height:var(--wc-control-h,44px); }
+  [${DATA_ROUTE_HOST_ATTR}] [${FORM_RESPONSE_SEARCH_ATTR}],
+  [${DATA_ROUTE_HOST_ATTR}] .data-form-response-filter-panel select { font-size:16px; }
 }
 [${DATA_ROUTE_FORM_RESPONSE_DETAIL_ATTR}] .data-response-header {
   min-width: 0;
@@ -2613,8 +3072,7 @@ const DATA_ROUTE_STYLES = `
   white-space: pre-wrap;
   font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-workspace-list { min-width:0; }
-[${DATA_ROUTE_HOST_ATTR}] .data-form-response-workspace .data-form-response-exports { flex-basis:100%; }
+[${DATA_ROUTE_HOST_ATTR}] .data-form-response-workspace-list { min-width:0; container:form-responses / inline-size; }
 [${DATA_ROUTE_HOST_ATTR}] .data-form-response-workspace .data-row-button[aria-current="true"] {
   background:var(--accent-weak); box-shadow:inset 3px 0 var(--accent); scroll-margin-block:var(--wc-space-md,16px);
 }
@@ -2627,9 +3085,9 @@ const DATA_ROUTE_STYLES = `
   display:grid; gap:8px; flex-shrink:0; padding:12px 16px; border-bottom:1px solid var(--border);
 }
 .data-form-response-reader-main, .data-form-response-reader-actions { display:flex; flex-wrap:wrap; gap:8px; min-width:0; }
-.data-form-response-reader-main { justify-content:space-between; }
+.data-form-response-reader-main { align-items:center; justify-content:space-between; }
 .data-form-response-reader-actions { justify-content:flex-end; }
-.data-form-response-reader-toolbar .data-button { min-height:var(--wc-control-h,40px); }
+${FORM_RESPONSE_READER_ACTIONS} .data-button { min-height:var(--wc-control-h,40px); }
 .data-form-response-reader-body {
   display:grid; grid-auto-rows:max-content; align-content:start; gap:16px; min-width:0; min-height:0; overflow:auto; padding:16px;
 }
@@ -2639,7 +3097,26 @@ const DATA_ROUTE_STYLES = `
   grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr));
 }
 .data-form-response-reader-body .data-section-title { margin:0 0 8px; }
-.data-form-response-reader-body .data-response-editor .data-input { min-width:0; max-width:100%; box-sizing:border-box; }
+.data-form-response-reader .data-response-editor {
+  display:grid; grid-template-columns:minmax(0,3fr) minmax(0,2fr); align-items:start; gap:12px;
+}
+.data-form-response-reader .data-response-editor > :is(header, .data-response-editor-values) { grid-column:1/-1; }
+.data-form-response-reader .data-response-editor header .data-row-subtle { margin:0; }
+.data-form-response-reader .data-response-editor-field { display:grid; gap:4px; min-width:0; }
+.data-form-response-reader .data-response-editor-field > label { font-size:13px; font-weight:600; }
+.data-form-response-reader .data-response-editor .data-input { min-width:0; width:100%; box-sizing:border-box; }
+.data-form-response-reader .data-response-editor-values textarea {
+  resize:vertical; font:13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.data-form-response-reader .data-response-editor-field [aria-invalid="true"] { border-color:var(--danger); }
+.data-form-response-reader .data-response-save-error { margin:0; color:var(--danger); overflow-wrap:anywhere; }
+.data-form-response-editor-footer {
+  display:flex; flex:none; align-items:center; flex-wrap:wrap; gap:8px 12px;
+  padding:10px 16px; border-top:1px solid var(--border);
+}
+.data-form-response-editor-footer-actions {
+  display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; margin-inline-start:auto;
+}
 [${DATA_ROUTE_HOST_ATTR}] .data-contact-list .data-row-button {
   flex: 1;
 }
@@ -2647,8 +3124,9 @@ const DATA_ROUTE_STYLES = `
    list reads as a dense, intentional roster (not three bare lines). */
 [${DATA_ROUTE_HOST_ATTR}] .data-contact-row-button {
   display: flex;
-  gap: 11px;
+  gap: 10px;
   align-items: center;
+  padding-block: 7px;
 }
 [${DATA_ROUTE_HOST_ATTR}] .data-contact-avatar {
   flex: none;
@@ -2693,21 +3171,109 @@ const DATA_ROUTE_STYLES = `
 [${DATA_ROUTE_HOST_ATTR}] .data-contact-text {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  flex: 1;
+  gap: 2px;
   min-width: 0;
 }
-[${DATA_ROUTE_HOST_ATTR}] .data-contact-text .data-row-meta,
-[${DATA_ROUTE_HOST_ATTR}] .data-contact-text .data-row-subtle {
-  margin-top: 0;
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-identity {
+  display:flex; align-items:baseline; gap:8px; min-width:0;
 }
-[${DATA_ROUTE_HOST_ATTR}] .data-contact-text .data-row-title,
-[${DATA_ROUTE_HOST_ATTR}] .data-contact-text .data-row-meta,
-[${DATA_ROUTE_HOST_ATTR}] .data-contact-text .data-row-subtle {
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-text .data-row-meta { margin:0; }
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-company { color:var(--muted); font-size:12px; }
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-text :is(.data-row-title,.data-row-meta,.data-contact-company) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+[${DATA_ROUTE_HOST_ATTR}] .data-contact-list-origin { display:none; }
+@media ${DATA_DESKTOP_WORKSPACE_MEDIA} {
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-list-origin {
+    display:grid; flex:none; max-width:30%; margin:0;
+    text-align:end; overflow-wrap:anywhere;
+  }
+}
 /* D-205 #2 — the contact detail page. */
+[${DATA_ROUTE_HOST_ATTR}] :is(.data-contact-profile-workspace,.data-contact-profile,.data-contact-activity-fallback) {
+  display:contents;
+}
+@media ${DATA_DESKTOP_WORKSPACE_MEDIA} {
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace {
+    display:grid;
+    /* The flexible row lets the timeline grow independently of the profile and summaries. */
+    grid-template:
+      "profile activity" min-content
+      "profile timeline" auto
+      "context timeline" auto
+      ". timeline" 1fr
+      ". history" auto
+      / minmax(16rem,33%) minmax(0,1fr);
+    column-gap:var(--wc-space-lg,24px);
+    align-items:start;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile {
+    grid-area:profile;
+    display:block;
+    min-width:0;
+    padding:0 12px 12px;
+    border:1px solid var(--border);
+    border-radius:var(--wc-radius,9px);
+    background:var(--surface-subtle);
+    overflow-wrap:anywhere;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile .data-contact-fields {
+    grid-template-columns:minmax(0,5.5rem) minmax(0,1fr);
+    gap:4px 8px;
+    margin-block-end:12px;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace > [data-contact-activity] {
+    grid-area:activity;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace > .memory-entity-detail-panel {
+    display:contents;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace .memory-entity-detail-context {
+    display:grid;
+    grid-area:context;
+    min-width:0;
+    gap:12px;
+    margin-block-start:12px;
+    overflow-wrap:anywhere;
+  }
+  /* The contact title is already above the profile. Keep the nested heading
+     available to assistive technology so the card and timeline levels follow it. */
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace > [data-scope="contact"] .memory-entity-detail-header {
+    position:absolute;
+    inline-size:1px;
+    block-size:1px;
+    overflow:hidden;
+    clip-path:inset(50%);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace :is(.memory-entity-detail-timeline,.data-contact-activity-fallback) {
+    display:block;
+    grid-area:timeline;
+    min-width:0;
+    overflow-wrap:anywhere;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace > [data-contact-proactive-history] {
+    grid-area:history;
+    min-width:0;
+    overflow-wrap:anywhere;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace .contact-activity { gap:var(--wc-space-sm,8px); }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace .contact-activity-filters {
+    display:grid;
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:6px var(--wc-space-sm,8px);
+    margin:0;
+    padding:var(--wc-space-sm,8px);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace .contact-activity-filters .data-input {
+    width:100%;
+    min-width:0;
+    min-height:var(--wc-control-h,40px);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-contact-profile-workspace .contact-activity-buttons { grid-column:1 / -1; }
+}
 [${DATA_ROUTE_HOST_ATTR}] .data-contact-detail-header {
   display: flex;
   align-items: center;
@@ -2838,22 +3404,35 @@ const DATA_ROUTE_STYLES = `
 [${DATA_ROUTE_HOST_ATTR}] .data-sources-strip {
   border: 1px solid var(--border);
   border-radius: 8px;
-  background: var(--surface-sunk);
-  padding: 8px 12px;
-  margin: 0 0 12px;
+  background: var(--surface-subtle);
+  margin: 0;
   font-size: 13px;
 }
 [${DATA_ROUTE_HOST_ATTR}] .data-sources-summary {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto auto;
+  align-items:center;
+  gap:6px;
+  min-height:var(--wc-control-h,40px);
+  padding:0 10px;
+  list-style:none;
   cursor: pointer;
   font-weight: 650;
 }
+[${DATA_ROUTE_HOST_ATTR}] .data-sources-summary::-webkit-details-marker { display:none; }
+[${DATA_ROUTE_HOST_ATTR}] .data-sources-summary > span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+[${DATA_ROUTE_HOST_ATTR}] .data-sources-state { color:var(--muted); font-size:12px; font-weight:500; }
+[${DATA_ROUTE_HOST_ATTR}] .data-sources-strip[data-attention] .data-sources-state { color:var(--danger); font-weight:650; }
+[${DATA_ROUTE_HOST_ATTR}] .data-sources-chevron {
+  width:7px; height:7px; border-inline-end:1.5px solid currentColor; border-block-end:1.5px solid currentColor;
+  transform:rotate(45deg); margin:0 2px 4px;
+}
+[${DATA_ROUTE_HOST_ATTR}] .data-sources-strip[open] .data-sources-chevron { transform:rotate(225deg); margin-block:4px 0; }
+[${DATA_ROUTE_HOST_ATTR}] .data-sources-strip:not([open]) > .data-source-list { display:none; }
 [${DATA_ROUTE_HOST_ATTR}] .data-source-list {
   list-style: none;
-  margin: 10px 0 2px;
-  padding: 0;
+  margin: 0;
+  padding: 4px 10px 10px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3297,6 +3876,8 @@ const tabLabel = (tab: DataTabId): string => {
       return 'Mail facts';
     case 'reminder':
       return 'Reminders';
+    case 'recently-deleted':
+      return 'Recently deleted';
     case 'mail':
       return 'Mail';
     case 'calendar':
@@ -3422,11 +4003,26 @@ const allowEmptyRefArrays = (definition: FormDefinition): FormDefinition => ({
   ),
 });
 
+const projectTimeBudgetField: FormDefinition['fields'][number] = {
+  name: 'time_budget', label: 'Time budget (hours)', type: 'text', origin: 'canonical',
+  required: false, hidden: false, max_length: 18,
+  description: 'Optional. Enter hours or hours:minutes, such as 24:30.',
+};
+
+const parseProjectTimeBudget = (value: string): number => {
+  const minutes = parseProjectTimeHours(value);
+  if (minutes === null) throw new Error('Enter a positive time budget in hours or hours:minutes.');
+  return minutes;
+};
+
 const formDefinitionForKind = (
   kind: WorkEntityKind,
   source: SourceRegistration | undefined,
   mode?: 'create' | 'edit',
   taskRepeatAvailable = false,
+  taskChecklistAvailable = false,
+  taskEventDeadlineAvailable = false,
+  projectTimeBudgetAvailable = false,
 ): FormDefinition => {
   const schema = getCanonicalSchema(kind);
   const extension = sourceExtensionSchema(source);
@@ -3440,13 +4036,23 @@ const formDefinitionForKind = (
     : kind === 'commitment'
       ? { ...definition, fields: definition.fields.filter(field => field.name !== 'lifecycle_state') }
       : definition;
-  return allowEmptyRefArrays(kind === 'task' && source?.id === 'recued.task' && mode && taskRepeatAvailable
-    ? { ...editable, fields: [...editable.fields,
+  const recuedTaskEditor = kind === 'task' && source?.id === RECUED_BUILTIN_SOURCE_ID('task') && mode !== undefined;
+  const fields = [...editable.fields];
+  if (kind === 'project' && mode !== undefined && source?.id === RECUED_BUILTIN_SOURCE_ID('project') && projectTimeBudgetAvailable) {
+    fields.push(projectTimeBudgetField);
+  }
+  if (recuedTaskEditor && taskChecklistAvailable) fields.push(taskChecklistField);
+  if (kind === 'task' && mode === 'create' && taskEventDeadlineAvailable) fields.push({
+    name: 'event_deadline_minutes', label: 'Due before this event (minutes)', type: 'number', origin: 'canonical',
+    required: false, hidden: false, min: 1, integer: true,
+  });
+  if (recuedTaskEditor && taskRepeatAvailable) fields.push(
       { name: 'repeat_frequency', label: 'Repeat', type: 'enum', origin: 'canonical',
         required: false, hidden: false, enum_values: ['none', 'weekly', 'monthly'], default: 'none' },
       { name: 'repeat_mode', label: 'Create the next task', type: 'enum', origin: 'canonical',
         required: false, hidden: false, enum_values: ['on_schedule', 'after_completion'], default: 'on_schedule' },
-    ] } : editable);
+  );
+  return allowEmptyRefArrays({ ...editable, fields });
 };
 
 const initialValuesForKind = (kind: WorkEntityKind): Record<string, unknown> => {
@@ -3566,6 +4172,8 @@ const projectWorkEntityUpsert = (
   /** The values the edit dialog opened with — what an untouched date-time
    *  field keeps. Absent for a create. */
   original: Readonly<Record<string, unknown>> = {},
+  task?: Extract<WorkEntity, { _kind: 'task' }>,
+  deadlineEvent?: ReminderEventReference,
 ): WorkEntityUpsertRpcRequest => {
   if (state.dialog === null) {
     throw new Error('No item is open.');
@@ -3609,6 +4217,16 @@ const projectWorkEntityUpsert = (
       // A task's `null` means "not given", so removing its due date is a flag.
       if (dueOrCleared('due_at') === null) out.clear_due_at = true;
       else setIfDefined(out, 'due_at', dueOrCleared('due_at'));
+      if (definition.fields.some(field => field.name === 'event_deadline_minutes') && values.event_deadline_minutes != null) {
+        if (!deadlineEvent || !isReminderEventLead(values.event_deadline_minutes)) {
+          throw new Error('Choose a positive number of minutes before this event.');
+        }
+        if (state.dialog.source_id !== RECUED_BUILTIN_SOURCE_ID('task') || values.done === true
+          || out.due_at !== undefined || values.repeat_frequency === 'weekly' || values.repeat_frequency === 'monthly') {
+          throw new Error('For an event deadline, save an open, nonrepeating Recued task and leave the fixed due date blank.');
+        }
+        out.event_deadline = { event: deadlineEvent, lead_minutes: values.event_deadline_minutes };
+      }
       if (definition.fields.some(field => field.name === 'repeat_frequency')
         && (values.repeat_frequency === 'weekly' || values.repeat_frequency === 'monthly')) {
         if (out.clear_due_at || typeof (out.due_at ?? original.due_at) !== 'number' || values.done === true)
@@ -3630,6 +4248,9 @@ const projectWorkEntityUpsert = (
       setIfDefined(out, 'linked_mail_thread_id', nonEmptyString(values.linked_mail_thread));
       setParentProject();
       setIfDefined(out, 'blocks_task_ids', stringArrayValue(values.blocks_task));
+      if (definition.fields.includes(taskChecklistField)) {
+        setIfDefined(out, 'checklist_edit', taskChecklistEdit(values.checklist_steps, task));
+      }
       break;
     case 'note':
       setIfDefined(out, 'body', typeof values.body === 'string' ? values.body : undefined);
@@ -3661,6 +4282,11 @@ const projectWorkEntityUpsert = (
       setIfDefined(out, 'description', typeof values.description === 'string' ? values.description.trim() : undefined);
       setIfDefined(out, 'state', nonEmptyString(values.state));
       setIfPresent(out, 'target_completion_at', dueOrCleared('target_completion_at'));
+      if (definition.fields.includes(projectTimeBudgetField)) {
+        const budget = nonEmptyString(values.time_budget);
+        const previous = nonEmptyString(original.time_budget);
+        if (budget !== previous) out.time_budget_minutes = budget ? parseProjectTimeBudget(budget) : null;
+      }
       setIfDefined(out, 'related_contact_ids', stringArrayValue(values.related_contacts));
       setParentProject();
       break;
@@ -3877,26 +4503,35 @@ const DATA_TAB_GROUPS: readonly { label: string; tabs: readonly DataTabId[] }[] 
   { label: 'Records', tabs: DATA_RECORDS_TABS },
   { label: 'Find', tabs: DATA_SEARCH_TABS },
 ];
-const renderCollectionPicker = (active: DataTabId, locked = false): string => `
+const renderCollectionPicker = (active: DataTabId, locked: boolean, groups: typeof DATA_TAB_GROUPS): string => `
   <label class="data-collection-picker"><span class="data-collection-picker-label">Collection</span>
     <select ${DATA_ROUTE_COLLECTION_PICKER_ATTR} aria-label="Collection" aria-controls="${DATA_ROUTE_TAB_PANEL_ID}" ${locked ? 'disabled' : ''}>
-      ${DATA_TAB_GROUPS.map(group => `<optgroup label="${e(group.label)}">${group.tabs.map(tab =>
+      ${groups.map(group => `<optgroup label="${e(group.label)}">${group.tabs.map(tab =>
         `<option value="${e(tab)}" ${tab === active ? 'selected' : ''}>${e(tabLabel(tab))}</option>`).join('')}</optgroup>`).join('')}
     </select>
   </label>`;
 
 const renderDataSpherePicker = (value: string): string => `<label class="data-sphere-picker">Sphere (loaded records) <select data-data-sphere aria-label="Data sphere">${[['all', 'All spheres'], ['personal', 'Personal'], ['professional', 'Work'], ['unsorted', 'Unsorted']].map(([id, label]) => `<option value="${id}"${id === value ? ' selected' : ''}>${label}</option>`).join('')}</select></label>`;
 
-const renderTabs = (active: DataTabId, locked = false, vertical = false): string => `
+const renderTabs = (active: DataTabId, locked: boolean, vertical: boolean, groups: typeof DATA_TAB_GROUPS): string => `
   <div class="data-tab-groups" id="${DATA_ROUTE_TABLIST_ID}" ${DATA_ROUTE_TABLIST_ATTR} data-recued-scroll-rail
     role="tablist" aria-label="Data collections" aria-orientation="${vertical ? 'vertical' : 'horizontal'}">
-    ${DATA_TAB_GROUPS.map(group => renderTabGroup(group.label, group.tabs, active, locked)).join('')}
+    ${groups.map(group => renderTabGroup(group.label, group.tabs, active, locked)).join('')}
   </div>`;
 
+const WORK_LIST_HEADER_ACTIONS = {
+  'import-note-markdown': 'Import Markdown folder',
+  'check-booking-conflicts': 'Check calendar conflicts',
+};
+
 const renderCollectionHeader = (
-  active: DataTabId, locked: boolean, listHeader?: { kind: DataWorkEntityKind; can_create: boolean } | { kind: 'contact' },
+  active: DataTabId, locked: boolean, groups: typeof DATA_TAB_GROUPS,
+  listHeader?: { kind: DataWorkEntityKind; can_create: boolean } | { kind: 'contact' } | { kind: 'form_response' } | { kind: 'mail_fact' } | { kind: 'records' },
 ): string => {
-  const picker = renderCollectionPicker(active, locked);
+  const picker = renderCollectionPicker(active, locked, groups);
+  if (listHeader?.kind === 'form_response' || listHeader?.kind === 'mail_fact' || listHeader?.kind === 'records') {
+    return `<header class="data-collection-header data-collection-header--list data-collection-header--picker-only">${picker}</header>`;
+  }
   if (listHeader && listHeader.kind !== 'contact') return renderWorkEntityPageHeader(listHeader.kind, listHeader.can_create, picker,
     `data-collection-header data-collection-header--list data-collection-header--work data-collection-header--${listHeader.kind}`);
   if (listHeader?.kind === 'contact') return `<header class="data-collection-header data-collection-header--list data-collection-header--contact">
@@ -4546,20 +5181,31 @@ const renderContactDetailView = (
       ${renderContactProvenanceBlock(contact, state.contributions, state.contributions_failed, quickValues, state.quick_actions)}
       ${renderContactLinks(contact.platform_ids ?? [])}
     `;
-  const timeline = loading
-    ? '<p class="data-loading">Loading timeline...</p>'
-    : state.response === null
-      ? state.activity_html || `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>No timeline available for this contact yet.</p>`
-      : renderEntityDetailPanel({
-          ...deriveEntityDetailProps(state.response, 'contact', state.email, now),
-          ...(state.activity_html ? { timelineHtml: state.activity_html } : {}),
-          // D-336 slice I — a contact with no address goes by its name, never its placeholder.
-          ...(isMentionOnlyEmail(state.email) ? { targetLabel: contact?.name?.trim() || 'this contact' } : {}),
-          // The contact title is h2 and the visible Activity section is h3.
-          // Keep the shared panel below both instead of promoting its title
-          // back to h2 (and its child sections back to h3).
-          headingLevel: 4,
-        });
+  const timeline = loading || state.response === null
+    ? `<div class="data-contact-activity-fallback">${loading
+        ? '<p class="data-loading">Loading timeline...</p>'
+        : state.activity_html || `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>No timeline available for this contact yet.</p>`
+      }</div>`
+    : renderEntityDetailPanel({
+        ...deriveEntityDetailProps(state.response, 'contact', state.email, now),
+        groupSections: true,
+        ...(state.activity_html ? { timelineHtml: state.activity_html } : {}),
+        // D-336 slice I — a contact with no address goes by its name, never its placeholder.
+        ...(isMentionOnlyEmail(state.email) ? { targetLabel: contact?.name?.trim() || 'this contact' } : {}),
+        // The contact title is h2 and the Activity section is h3.
+        headingLevel: 4,
+      });
+  const historyEpisodes = state.history?.episodes.filter(row => !state.activity_has_interactions || !row.contact_interaction) ?? [];
+  const history = state.history === undefined ? '' : `
+    <section data-contact-proactive-history>
+      <h3 class="data-subsection-title">Occasions and recorded episodes</h3>
+      ${state.history_failed ? '<p role="status">This history could not be read. Reopen the contact to retry.</p>' : state.history === null ? '<p>Loading recorded history…</p>'
+        : `<ul>${state.history.occasions.map(row => `<li><a href="#yours/occasions/occasion/${e(encodeURIComponent(row.id))}">${e(row.title)}</a> · ${e(row.source_next_on ?? row.month_day)}</li>`).join('')}
+          ${historyEpisodes.map(row => `<li data-contact-episode="${e(row.id)}"><a href="#yours/episodes/episode/${e(encodeURIComponent(row.id))}">${e(row.title)}</a>${row.outcome === 'skipped' ? ' · skipped' : ''} · ${e(new Date(row.when.from).toLocaleDateString())}
+            <a href="#yours/episodes/episode/${e(encodeURIComponent(row.id))}/correct" aria-label="Correct ${e(row.title)}">Correct</a>
+            ${state.history_can_hide ? `<button type="button" ${DATA_ROUTE_ACTION_ATTR}="hide-contact-episode" data-episode-id="${e(row.id)}" aria-label="Hide ${e(row.title)}">Hide</button>` : ''}</li>`).join('')}</ul>
+          ${!state.history.occasions.length && !historyEpisodes.length ? '<p>No recorded occasions or episodes for this contact.</p>' : ''}`}
+    </section>`;
   return `
     <section ${DATA_ROUTE_CONTACT_DETAIL_ATTR}="${e(state.email)}">
       <div class="data-contact-toolbar">
@@ -4583,30 +5229,28 @@ const renderContactDetailView = (
       ${state.work?.created ? `<p data-contact-work-created role="status">${state.work.created._kind === 'task' ? 'Task' : 'Note'} created${state.work.created.title ? `: ${e(state.work.created.title)}` : '.'} <button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="contact-open-created" data-contact-quick-focus="open-created"${state.work.busy ? ' aria-disabled="true"' : ''}>${state.work.busy === 'open' ? 'Opening…' : `Open ${state.work.created._kind}`}</button></p>` : ''}
       ${state.mail?.error ? `<p class="data-contact-mail-error" role="alert">${e(state.mail.error)}</p>` : ''}
       ${state.mail?.notice ? `<p role="status">${e(state.mail.notice)}</p>` : ''}
-      <header class="data-contact-detail-header">
-        <span class="data-contact-avatar data-contact-avatar--lg" aria-hidden="true">${e(
-          contact !== null ? contactInitial(contact) : '@',
-        )}</span>
-        <span class="data-contact-detail-heading">
-          <h2 class="data-section-title" ${DATA_ROUTE_CONTACT_DETAIL_HEADING_ATTR} tabindex="-1">${e(heading)}</h2>
-          <span class="data-contact-primary-email"><span class="data-row-meta">${e(contactAddress(state.email))}</span>${renderContactValueActions(quickValues.find(value => value.key === 'email'), state.quick_actions, DATA_ROUTE_ACTION_ATTR)}</span>
-          ${contact !== null
-            ? `<span class="data-row-subtle">${e(contactSourceLabel(contact.source))} · ${e(String(contact.interaction_count))} interactions</span>`
-            : ''}
-        </span>
-      </header>
-      ${identity}
-      ${renderContactAdditionalIdentifiers(state.identifiers, quickValues, state.quick_actions, DATA_ROUTE_ACTION_ATTR)}
-      ${renderContactRelationships(state)}
-      <h3 class="data-subsection-title" data-contact-activity data-contact-quick-focus="activity-heading" tabindex="-1">Activity</h3>
-      ${timeline}
-      ${state.history !== undefined ? `<section data-contact-proactive-history><h3 class="data-subsection-title">Occasions and recorded episodes</h3>
-        ${state.history_failed ? '<p role="status">This history could not be read. Reopen the contact to retry.</p>' : state.history === null ? '<p>Loading recorded history…</p>'
-          : `<ul>${state.history.occasions.map(row => `<li><a href="#yours/occasions/occasion/${e(encodeURIComponent(row.id))}">${e(row.title)}</a> · ${e(row.source_next_on ?? row.month_day)}</li>`).join('')}
-            ${state.history.episodes.map(row => `<li data-contact-episode="${e(row.id)}"><a href="#yours/episodes/episode/${e(encodeURIComponent(row.id))}">${e(row.title)}</a>${row.outcome === 'skipped' ? ' · skipped' : ''} · ${e(new Date(row.when.from).toLocaleDateString())}
-              <a href="#yours/episodes/episode/${e(encodeURIComponent(row.id))}/correct" aria-label="Correct ${e(row.title)}">Correct</a>
-              ${state.history_can_hide ? `<button type="button" ${DATA_ROUTE_ACTION_ATTR}="hide-contact-episode" data-episode-id="${e(row.id)}" aria-label="Hide ${e(row.title)}">Hide</button>` : ''}</li>`).join('')}</ul>
-            ${!state.history.occasions.length && !state.history.episodes.length ? '<p>No recorded occasions or episodes for this contact.</p>' : ''}`}</section>` : ''}
+      <div class="data-contact-profile-workspace">
+        <div class="data-contact-profile">
+          <header class="data-contact-detail-header">
+            <span class="data-contact-avatar data-contact-avatar--lg" aria-hidden="true">${e(
+              contact !== null ? contactInitial(contact) : '@',
+            )}</span>
+            <span class="data-contact-detail-heading">
+              <h2 class="data-section-title" ${DATA_ROUTE_CONTACT_DETAIL_HEADING_ATTR} tabindex="-1">${e(heading)}</h2>
+              <span class="data-contact-primary-email"><span class="data-row-meta">${e(contactAddress(state.email))}</span>${renderContactValueActions(quickValues.find(value => value.key === 'email'), state.quick_actions, DATA_ROUTE_ACTION_ATTR)}</span>
+              ${contact !== null
+                ? `<span class="data-row-subtle">${e(contactSourceLabel(contact.source))} · ${e(String(contact.interaction_count))} interactions</span>`
+                : ''}
+            </span>
+          </header>
+          ${identity}
+          ${renderContactAdditionalIdentifiers(state.identifiers, quickValues, state.quick_actions, DATA_ROUTE_ACTION_ATTR)}
+          ${renderContactRelationships(state)}
+        </div>
+        <h3 class="data-subsection-title" data-contact-activity data-contact-quick-focus="activity-heading" tabindex="-1">Activity</h3>
+        ${timeline}
+        ${history}
+      </div>
     </section>
   `;
 };
@@ -4739,17 +5383,15 @@ const renderContactSourcesStrip = (
   // No contact Sources enrolled is not a problem to report — it is the default
   // state, and the list's own empty-state already points at Connections.
   if (sources.length === 0) return '';
-  const unhealthy = sources.filter((s) => s.degraded || s.stale).length;
+  const unhealthy = sources.filter(source => source.degraded || source.stale);
+  const label = unhealthy.length > 0 ? unhealthy.map(source => source.source_label).join(', ') : 'Contact sources';
+  const status = unhealthy.length > 0 ? `${unhealthy.length} of ${sources.length} need attention` : `${sources.length} healthy`;
   return `
-    <details class="data-sources-strip" ${DATA_ROUTE_CONTACT_SOURCES_ATTR}
-      ${unhealthy > 0 ? 'open' : ''}>
-      <summary class="data-sources-summary">
-        Contact sources
-        <span class="data-row-subtle">${e(
-          unhealthy > 0
-            ? `${unhealthy} of ${sources.length} need attention`
-            : `${sources.length} healthy`,
-        )}</span>
+    <details class="data-sources-strip" ${DATA_ROUTE_CONTACT_SOURCES_ATTR}${unhealthy.length > 0 ? ' data-attention' : ''}>
+      <summary class="data-sources-summary"${unhealthy.length > 0 ? ` aria-label="${e(`Contact sources, ${label}, ${status}`)}"` : ''}>
+        <span title="${e(label)}">${e(label)}</span>
+        <span class="data-sources-state">${e(status)}</span>
+        <span class="data-sources-chevron" aria-hidden="true"></span>
       </summary>
       <ul class="data-source-list" role="list">
         ${sources.map((s) => renderContactSourceRow(s, now)).join('')}
@@ -4800,6 +5442,7 @@ interface ContactImportState {
     name: string;
     plan: ContactImportFilePlan | null;
     apply_changes: boolean;
+    selected_updates: ReadonlySet<string>;
     occasions: Record<string, ContactImportOccasionSelection & { selected: boolean }>;
     busy: boolean;
     result: { added: number; changed: number; skipped: number; occasions_saved?: number; failures: ReadonlyArray<string> } | null;
@@ -4870,11 +5513,34 @@ const renderImportOverviewRow = (s: ContactSourceHealth): string => {
  *  So: the ADDs need no review (nothing to overwrite), agreement is a no-op, and the
  *  DISAGREEMENTS with what you can SEE today are the one thing that asks for your
  *  attention — opt-in, rendered `from → to`. */
+const importFileUpdates = (plan: ContactImportFilePlan | null) => plan?.review_revision
+  ? plan.changes.flatMap(change => change.revision ? [{ line: change.line, revision: change.revision }] : []) : [];
+
+const importOccasionOptions = (plan: ContactImportFilePlan, previous?: NonNullable<ContactImportState['file']>) =>
+  Object.fromEntries((plan.occasions ?? []).map(date => {
+    const prior = previous?.occasions[date.key];
+    const sameReview = previous?.plan?.review_revision === plan.review_revision
+      && prior?.expected_version === date.existing?.version && !date.unavailable;
+    const choice = sameReview && prior ? prior : { key: date.key, selected: false,
+      recurrence: date.existing?.recurrence ?? 'yearly', reminder_days: 7 as const,
+      ...(date.existing ? { expected_version: date.existing.version } : {}) };
+    return [date.key, choice];
+  }));
+
 const renderFileImportPanel = (state: ContactImportState): string => {
   const f = state.file;
   const plan = f?.plan ?? null;
   const applying = f?.busy === true && plan !== null;
   const selectedDates = Object.values(f?.occasions ?? {}).filter(date => date.selected).length;
+  const selectiveUpdates = plan?.review_revision !== undefined;
+  const selectedUpdates = selectiveUpdates ? f!.selected_updates.size : f?.apply_changes ? plan?.changes.length ?? 0 : 0;
+  const allUpdatesSelected = selectedUpdates > 0 && selectedUpdates === plan?.changes.length;
+  const contactsToImport = [
+    plan?.adds ? `${plan.adds} new` : '',
+    selectedUpdates ? `${selectedUpdates} change${selectedUpdates === 1 ? '' : 's'}` : '',
+  ].filter(Boolean).join(' and ');
+  const itemsToImport = [contactsToImport, selectedDates ? `${selectedDates} occasion${selectedDates === 1 ? '' : 's'}` : '']
+    .filter(Boolean).join(' · ');
   const summary = plan === null ? '' : e(
     `${f!.name} · ${plan.format.toUpperCase()} · ${plan.adds} new · ${
       plan.changes.length
@@ -4923,17 +5589,22 @@ const renderFileImportPanel = (state: ContactImportState): string => {
         : `
         <label class="data-file-import-changes-toggle">
           <input type="checkbox" ${DATA_ROUTE_ACTION_ATTR}="contact-import-file-toggle-changes"
-            ${f!.apply_changes ? 'checked' : ''} ${applying ? 'disabled' : ''} />
-          ${e(
-            `Also change ${plan.changes.length} contact${plan.changes.length === 1 ? '' : 's'} you already have`,
-          )}
+            ${allUpdatesSelected ? 'checked' : ''} ${applying ? 'disabled' : ''} />
+          ${selectiveUpdates ? 'Select all updates'
+            : e(`Also change ${plan.changes.length} contact${plan.changes.length === 1 ? '' : 's'} you already have`)}
         </label>
         <ul class="data-list" role="list">
           ${plan.changes
             .map(
               (c) => `
             <li class="data-row">
-              <span class="data-row-title">${e(c.name)}</span>
+              ${selectiveUpdates && c.revision ? `<label class="data-file-import-changes-toggle">
+                <input type="checkbox" data-contact-import-update="${e(c.revision)}"
+                  aria-label="Update ${e(c.name)} from ${plan.format === 'csv' ? 'row' : 'line'} ${c.line}"
+                  ${f!.selected_updates.has(c.revision) ? 'checked' : ''} ${applying ? 'disabled' : ''} />
+                ${e(c.name)}
+              </label><span class="data-row-subtle">${e(c.email)} · ${plan.format === 'csv' ? 'Row' : 'Line'} ${c.line}</span>`
+                : `<span class="data-row-title">${e(c.name)}</span>`}
               <span class="data-row-subtle">${e(
                 c.fields
                   .map((x) => `${x.field}: ${x.from.length > 0 ? x.from : '—'} → ${x.to}`)
@@ -4980,20 +5651,10 @@ const renderFileImportPanel = (state: ContactImportState): string => {
           ${DATA_ROUTE_ACTION_ATTR}="contact-import-file-apply"
           ${applying
             ? 'aria-disabled="true" aria-busy="true"'
-            : plan.adds === 0 && !(f!.apply_changes && plan.changes.length > 0) && selectedDates === 0
+            : plan.adds === 0 && selectedUpdates === 0 && selectedDates === 0
               ? 'disabled'
               : ''}>
-          ${e(
-            f!.busy
-              ? 'Importing…'
-              : plan.adds === 0 && !(f!.apply_changes && plan.changes.length) && selectedDates > 0
-                ? `Import ${selectedDates} occasion${selectedDates === 1 ? '' : 's'}`
-                : `Import ${plan.adds} new${
-                  f!.apply_changes && plan.changes.length > 0
-                    ? ` and ${plan.changes.length} change${plan.changes.length === 1 ? '' : 's'}`
-                    : ''
-                }${selectedDates ? ` · ${selectedDates} occasion${selectedDates === 1 ? '' : 's'}` : ''}`,
-          )}
+          ${e(applying ? 'Importing…' : itemsToImport ? `Import ${itemsToImport}` : 'Import contacts')}
         </button>
         <button type="button" class="data-button"
           ${DATA_ROUTE_ACTION_ATTR}="contact-import-file-clear"
@@ -5422,6 +6083,7 @@ const renderContactSurface = (
   total: number,
   loadingMore: boolean,
   search: string,
+  tools: { panel: ContactListPanel | null; spherePicker: string; sphereLabel: string; sphereNotice: string },
   dialog: ContactDialogState | null,
   discardGuardOpen: boolean,
   contactDetail: ContactDetailState | null,
@@ -5430,6 +6092,7 @@ const renderContactSurface = (
   contactScan: ContactScanState | null,
   canScan: boolean,
   canReviewMerges: boolean,
+  canManageRecipientGroups: boolean,
   contactSources: readonly ContactSourceHealth[],
   contactImport: ContactImportState | null,
   canImport: boolean,
@@ -5459,39 +6122,54 @@ const renderContactSurface = (
       now,
     )}${renderContactDialog(dialog, discardGuardOpen)}`;
   }
+  const moreAvailable = canManageRecipientGroups || canReviewMerges || canImport || canUploadFile;
+  const renderToggle = (panel: ContactListPanel, label: string, sphereLabel = ''): string => `
+    <button type="button" class="data-button data-contact-list-toggle" ${DATA_ROUTE_ACTION_ATTR}="toggle-contact-${panel}"
+      aria-expanded="${tools.panel === panel}" aria-controls="${contactListPanelId(panel)}"${sphereLabel
+        ? ` data-filtered aria-label="${e(`Filters, ${sphereLabel} sphere active`)}"` : ''}>
+      ${label}${sphereLabel ? ` <span class="data-contact-filter-value" aria-hidden="true">${e(sphereLabel)}</span>` : ''}
+    </button>`;
+  const toolbar = `
+    <div ${CONTACT_LIST_TOOLS_ATTR}>
+      <div class="data-contact-list-controls">
+        <div class="data-contact-searchbar">
+          <input type="search" class="data-input" ${DATA_ROUTE_CONTACT_SEARCH_ATTR}
+            value="${e(search)}" placeholder="Search contacts" aria-label="Search contacts" />
+          ${tools.spherePicker ? renderToggle('filters', 'Filters', tools.sphereLabel) : ''}
+          ${moreAvailable ? renderToggle('more', 'More') : ''}
+        </div>
+        ${tools.spherePicker ? `<div id="${contactListPanelId('filters')}" ${CONTACT_LIST_PANEL_ATTR}="filters"${tools.panel !== 'filters' ? ' hidden' : ''}>
+          ${tools.spherePicker}${tools.sphereNotice}
+        </div>` : ''}
+        ${moreAvailable ? `<div id="${contactListPanelId('more')}" ${CONTACT_LIST_PANEL_ATTR}="more"${tools.panel !== 'more' ? ' hidden' : ''}>
+          ${canManageRecipientGroups ? `<button type="button" class="data-button"
+              ${DATA_ROUTE_ACTION_ATTR}="open-contact-recipient-groups">Recipient groups</button>` : ''}
+          ${canReviewMerges ? `<button type="button" class="data-button"
+              ${DATA_ROUTE_ACTION_ATTR}="open-contact-scan">Find duplicates</button>` : ''}
+          ${canImport || canUploadFile ? `<button type="button" class="data-button"
+              ${DATA_ROUTE_ACTION_ATTR}="open-contact-import">Import</button>` : ''}
+        </div>` : ''}
+      </div>
+      ${renderContactSourcesStrip(contactSources, now)}
+    </div>`;
   const roster = `
-    <div class="data-contact-list-tools">
-      <input
-        type="search"
-        class="data-input"
-        ${DATA_ROUTE_CONTACT_SEARCH_ATTR}
-        value="${e(search)}"
-        placeholder="Name, email, phone, company or alias"
-        aria-label="Search contacts"
-      />
-      ${canReviewMerges || canImport || canUploadFile ? `<div class="data-contact-list-actions">
-        ${canReviewMerges
-          ? `<button type="button" class="data-button"
-              ${DATA_ROUTE_ACTION_ATTR}="open-contact-scan">Find duplicates</button>`
-          : ''}
-        ${canImport || canUploadFile
-          ? `<button type="button" class="data-button"
-              ${DATA_ROUTE_ACTION_ATTR}="open-contact-import">Import</button>`
-          : ''}
-      </div>` : ''}
-    </div>
     ${contacts.length === 0
-      ? search.trim().length > 0
-        ? `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>No contacts match your search.</p>`
-        : `<div ${DATA_ROUTE_UNAVAILABLE_ATTR}>
-            No contacts yet. Recued fills this in as it reads your mail and calendar — connect a source to get started, or add one with the New contact button above.
-            <div class="data-empty-actions">
-              <a class="data-button data-button--primary" href="#connections">Connect a source</a>
-            </div>
-          </div>`
+      ? tools.sphereLabel
+        ? `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>No loaded contacts match your filters.</p>`
+        : search.trim().length > 0
+          ? `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>No contacts match your search.</p>`
+          : `<div ${DATA_ROUTE_UNAVAILABLE_ATTR}>
+              No contacts yet. Recued fills this in as it reads your mail and calendar — connect a source to get started, or add one with the New contact button above.
+              <div class="data-empty-actions">
+                <a class="data-button data-button--primary" href="#connections">Connect a source</a>
+              </div>
+            </div>`
       : `<ul class="data-contact-list" role="list">
           ${contacts.map((contact) => {
             const selected = preview?.email === contact.email;
+            const name = contact.name?.trim();
+            const company = contact.company?.trim();
+            const address = contactAddress(contact.email);
             return `
             <li ${DATA_ROUTE_CONTACT_ROW_ATTR}="${e(contact.email)}"${selected ? ' data-preview-selected' : ''}>
               <button type="button" class="data-row-button data-contact-row-button"
@@ -5499,15 +6177,21 @@ const renderContactSurface = (
                 ${DATA_ROUTE_CONTACT_EMAIL_ATTR}="${e(contact.email)}">
                 <span class="data-contact-avatar" aria-hidden="true">${e(contactInitial(contact))}</span>
                 <span class="data-contact-text">
-                  <span class="data-row-title">${e(contactLabel(contact))}</span>
-                  <span class="data-row-meta">${e(contactAddress(contact.email))}${contact.company ? ` - ${e(contact.company)}` : ''}</span>
-                  <span class="data-row-subtle">${e(contactSourceLabel(contact.source))} - ${e(String(contact.interaction_count))} interactions</span>
+                  <span class="data-contact-identity">
+                    <span class="data-row-title">${e(name || address)}</span>
+                    ${company ? `<span class="data-contact-company" title="${e(company)}">${e(company)}</span>` : ''}
+                  </span>
+                  ${name && name !== address ? `<span class="data-row-meta" title="${e(address)}">${e(address)}</span>` : ''}
                   ${contactRollupChips(contactRollups?.[contact.email]).map((chip) => `
                     <span class="data-contact-rollup${chip.complete ? '' : ' data-contact-rollup--partial'}"
                       ${DATA_ROUTE_CONTACT_ROLLUP_ATTR}="${e(chip.label)}">
                       <span class="data-contact-rollup-label">${e(chip.label)}</span>
                       <span class="data-contact-rollup-value">${e(chip.text)}</span>
                     </span>`).join('')}
+                </span>
+                <span class="data-row-subtle data-contact-list-origin">
+                  <span>${e(contactSourceLabel(contact.source))}</span>
+                  <span>${e(String(contact.interaction_count))} ${contact.interaction_count === 1 ? 'interaction' : 'interactions'}</span>
                 </span>
               </button>
               ${previewEnabled && contact.merged_into === undefined ? `
@@ -5527,7 +6211,7 @@ const renderContactSurface = (
     })}`;
   return `
   <section>
-    ${renderContactSourcesStrip(contactSources, now)}
+    ${toolbar}
     ${preview ? `<div class="data-contact-workspace--preview">
       <div>${roster}</div>
       ${renderContactPreview(preview)}
@@ -5536,12 +6220,6 @@ const renderContactSurface = (
   </section>
 `;
 };
-
-interface FormResponseFieldView {
-  readonly name: string;
-  readonly label: string;
-  readonly value: unknown;
-}
 
 type FormResponseAutomationPickerState =
   | { readonly status: 'idle' }
@@ -5552,44 +6230,6 @@ type FormResponseAutomationPickerState =
       readonly matches: ReadonlyArray<FormResponseAutomationRunMatch>;
     };
 
-const humanizeFieldName = (name: string): string =>
-  name
-    .replace(/[_-]+/g, ' ')
-    .replace(/\b\w/g, (character) => character.toUpperCase());
-
-/** Rebuild the accepted response in the exact field order/labels frozen with
- * the submission. Any value absent from a legacy/malformed snapshot remains
- * visible at the end under a humanized key instead of being silently dropped. */
-const formResponseFields = (
-  response: FormResponse,
-): readonly FormResponseFieldView[] => {
-  const fields = response.definition_snapshot.fields;
-  const declared = Array.isArray(fields) ? fields : [];
-  const seen = new Set<string>();
-  const out: FormResponseFieldView[] = [];
-  for (const field of declared) {
-    if (field === null || typeof field !== 'object' || Array.isArray(field)) continue;
-    const record = field as Record<string, unknown>;
-    if (typeof record.name !== 'string' || record.name.trim().length === 0) continue;
-    const name = record.name;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    out.push({
-      name,
-      label:
-        typeof record.label === 'string' && record.label.trim().length > 0
-          ? record.label
-          : humanizeFieldName(name),
-      value: response.values[name],
-    });
-  }
-  for (const [name, value] of Object.entries(response.values)) {
-    if (seen.has(name)) continue;
-    out.push({ name, label: humanizeFieldName(name), value });
-  }
-  return out;
-};
-
 const formResponseVisitorLabel = (
   response: Pick<FormResponseListItem, 'visitor'>,
 ): string =>
@@ -5598,7 +6238,7 @@ const formResponseVisitorLabel = (
     : 'Anonymous visitor';
 
 const formResponseSourceLabel = (
-  response: FormResponse | FormResponseListItem,
+  response: FormResponse | FormResponseFormChoice,
 ): string => {
   const template = 'metadata' in response
     ? response.metadata.template_ref
@@ -5610,27 +6250,27 @@ const formResponseSourceLabel = (
   return humanizeFieldName(shortName ?? source);
 };
 
-const formatFormResponseTime = (timestamp: number): string => {
-  const date = new Date(timestamp);
-  return Number.isNaN(date.getTime()) ? String(timestamp) : date.toLocaleString();
-};
-
-const renderFormResponseTime = (timestamp: number): string => {
+const formResponseDate = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+const renderFormResponseTime = (timestamp: number, compact = false): string => {
   const date = new Date(timestamp);
   if (Number.isNaN(date.getTime())) return e(String(timestamp));
-  return `<time datetime="${e(date.toISOString())}">${e(date.toLocaleString())}</time>`;
+  const time = date.toLocaleString();
+  const label = compact ? formResponseDate.format(date) : time;
+  return `<time datetime="${e(date.toISOString())}"${compact ? ` title="${e(time)}"` : ''}>${e(label)}</time>`;
 };
 
-const renderFormResponseValue = (value: unknown): string => {
-  if (value === undefined || value === null || value === '') return '<span aria-label="No answer">—</span>';
-  if (typeof value === 'boolean') return e(value ? 'Yes' : 'No');
-  if (typeof value === 'string' || typeof value === 'number') return e(String(value));
-  try {
-    return `<pre>${e(JSON.stringify(value, null, 2))}</pre>`;
-  } catch {
-    return e(String(value));
-  }
-};
+type FormResponseListFilters = Readonly<{
+  email: string;
+  formId: string;
+  status: FormResponseLifecycleState | '';
+}>;
+
+const EMPTY_FORM_RESPONSE_FILTERS: FormResponseListFilters = { email: '', formId: '', status: '' };
+const hasFormResponseFilters = (filters: FormResponseListFilters): boolean =>
+  Boolean(filters.email.trim() || filters.formId || filters.status);
+const formResponseStatusLabel = (state: FormResponseLifecycleState): string =>
+  humanizeFieldName(state);
+
 
 const renderFormResponseAutomationPicker = (
   state: FormResponseAutomationPickerState,
@@ -5693,6 +6333,11 @@ interface FormResponseEditorDraft {
 }
 
 type FormResponseEditorControl = 'values' | 'email' | 'state' | 'save';
+type FormResponseEditorField = Exclude<FormResponseEditorControl, 'save'>;
+interface FormResponseSaveError {
+  message: string;
+  field?: FormResponseEditorField;
+}
 
 interface FormResponseEditorFocus {
   submissionId: string;
@@ -5744,7 +6389,7 @@ const renderFormResponseDetail = (
   canEdit: boolean,
   editorDraft: FormResponseEditorDraft | null,
   saving: boolean,
-  saveError: string | null,
+  saveError: FormResponseSaveError | null,
   discardGuardOpen: boolean,
   workspace?: { editorOpen: boolean },
 ): string => {
@@ -5789,13 +6434,13 @@ const renderFormResponseDetail = (
           ${DATA_ROUTE_FORM_RESPONSE_DETAIL_HEADING_ATTR}
           tabindex="-1"
         >${e(formResponseVisitorLabel(response))}</h2>
-        <span class="data-pill">${e(response.lifecycle_state.replace('_', ' '))}</span>
+        <span class="data-pill">${e(formResponseStatusLabel(response.lifecycle_state))}</span>
       </div>`;
   const form = `<div><dt>Form</dt><dd>${e(formResponseSourceLabel(response))}</dd></div>`;
   const source = `<div><dt>Form definition</dt><dd>${e(response.form_definition_id)}</dd></div>
     <div><dt>Endpoint</dt><dd>${e(response.endpoint_id)}</dd></div>`;
   const dates = `<div><dt>Submitted</dt><dd>${renderFormResponseTime(response.submitted_at)}</dd></div>
-    <div><dt>Accepted</dt><dd>${renderFormResponseTime(response.accepted_at)}</dd></div>`;
+    <div><dt>Added</dt><dd>${renderFormResponseTime(response.accepted_at)}</dd></div>`;
   const record = `<div><dt>Working record updated</dt><dd>${renderFormResponseTime(response.updated_at)}</dd></div>
     <div><dt>Reference</dt><dd>${e(response.submission_id)}</dd></div>`;
   const automate = `<a class="data-button${inline ? '' : ' data-button--primary'}"
@@ -5823,33 +6468,42 @@ const renderFormResponseDetail = (
             ${fields.map((field) => `
               <div class="data-response-field" data-form-response-field="${e(field.name)}">
                 <dt>${e(field.label)}</dt>
-                <dd>${renderFormResponseValue(field.value)}</dd>
+                <dd>${renderFormResponseValue(field)}</dd>
               </div>
             `).join('')}
           </dl>`}`;
-  const editor = editing ? `
-        <section class="data-response-editor">
-          <h3 class="data-section-title">Edit working record</h3>
-          <p class="data-row-subtle">This changes the owner-facing destination. The sealed Reception submission remains the original evidence.</p>
-          <label>Email
-            <input type="email" class="data-input" ${DATA_ROUTE_FORM_RESPONSE_EMAIL_ATTR}
-              value="${e(draft.email)}"${editorDisabled} />
-          </label>
-          <label>Lifecycle
-            <select class="data-input" ${DATA_ROUTE_FORM_RESPONSE_STATE_ATTR}${editorDisabled}>
-              ${FORM_RESPONSE_LIFECYCLE_STATES.map((state) =>
-                `<option value="${state}"${state === draft.lifecycle ? ' selected' : ''}>${e(state.replace('_', ' '))}</option>`
-              ).join('')}
-            </select>
-          </label>
-          <label>Answers (JSON)
-            <textarea class="data-input" rows="12" ${DATA_ROUTE_FORM_RESPONSE_VALUES_ATTR}${editorDisabled}>${e(draft.valuesText)}</textarea>
-          </label>
-          <button type="button" class="data-button data-button--primary"
+  const visitorDetails = renderFormResponseVisitorDetails(response.visitor_details);
+  const errorMarkup = saveError === null ? ''
+    : `<p id="data-form-response-save-error" class="data-response-save-error" role="alert">${e(saveError.message)}</p>`;
+  const invalid = (field: FormResponseEditorField) => saveError?.field === field
+    ? ' aria-invalid="true" aria-describedby="data-form-response-save-error"' : '';
+  const editorField = (field: FormResponseEditorField, label: string, control: string) => inline
+    ? `<div class="data-response-editor-field${field === 'values' ? ' data-response-editor-values' : ''}">
+        <label for="data-response-${field}">${label}</label>
+        ${saveError?.field === field ? errorMarkup : ''}
+        ${control}
+      </div>`
+    : `<label>${label}${control}</label>`;
+  const save = `<button type="button" class="data-button data-button--primary"
             ${DATA_ROUTE_ACTION_ATTR}="save-form-response"${saving
               ? ' aria-disabled="true" aria-busy="true"'
-              : ''}>${saving ? 'Saving…' : 'Save changes'}</button>
-          ${saveError === null ? '' : `<p role="alert">${e(saveError)}</p>`}
+              : ''}>${saving ? 'Saving…' : 'Save changes'}</button>`;
+  const editor = editing ? `
+        <section class="data-response-editor">
+          <header>
+            <h3 class="data-section-title">Edit working record</h3>
+            <p class="data-row-subtle">This changes the owner-facing destination. The sealed Reception submission remains the original evidence.</p>
+          </header>
+          ${editorField('email', 'Email', `<input type="email" id="data-response-email" class="data-input"
+            ${DATA_ROUTE_FORM_RESPONSE_EMAIL_ATTR} value="${e(draft.email)}"${invalid('email')}${editorDisabled} />`)}
+          ${editorField('state', 'Lifecycle', `<select id="data-response-state" class="data-input"
+            ${DATA_ROUTE_FORM_RESPONSE_STATE_ATTR}${invalid('state')}${editorDisabled}>
+            ${FORM_RESPONSE_LIFECYCLE_STATES.map((state) =>
+              `<option value="${state}"${state === draft.lifecycle ? ' selected' : ''}>${e(formResponseStatusLabel(state))}</option>`).join('')}
+          </select>`)}
+          ${editorField('values', 'Answers (JSON)', `<textarea id="data-response-values" class="data-input" rows="12"
+            ${DATA_ROUTE_FORM_RESPONSE_VALUES_ATTR}${invalid('values')}${editorDisabled}>${e(draft.valuesText)}</textarea>`)}
+          ${inline ? '' : save + errorMarkup}
         </section>` : '';
   const picker = renderFormResponseAutomationPicker(automationState);
   if (inline) {
@@ -5861,14 +6515,17 @@ const renderFormResponseDetail = (
       ${discardGuard}
       <div class="data-form-response-detail-content"${detailStateAttr}>
         <div class="data-form-response-reader-toolbar">
-          <div class="data-form-response-reader-main">${back}${edit}</div>
+          <div class="data-form-response-reader-main">${editing ? heading + back : back + edit}</div>
           ${editing ? '' : `<div class="data-form-response-reader-actions" role="group" aria-label="Automation">${run}${automate}</div>`}
         </div>
         <div class="data-form-response-reader-body" ${FORM_RESPONSE_READER_SCROLL_ATTR}="${e(JSON.stringify([response.submission_id, editing]))}">
-          ${heading}
-          ${editing ? editor : `<section>${answers}</section>${picker}
+          ${editing ? editor : `${heading}<section>${answers}</section>${visitorDetails}${picker}
             <section><h3 class="data-section-title">Record details</h3><dl class="data-response-meta">${form}${dates}${source}${record}</dl></section>`}
         </div>
+        ${editing ? `<footer class="data-form-response-editor-footer">
+          ${saveError?.field === undefined ? errorMarkup : ''}
+          <div class="data-form-response-editor-footer-actions">${edit}${save}</div>
+        </footer>` : ''}
       </div>
     </section>`;
   }
@@ -5883,9 +6540,86 @@ const renderFormResponseDetail = (
           </div>
           <div class="data-response-automation-actions">${automate}${run}</div>
         </div>
-        ${picker}${answers}${editor}
+        ${picker}${answers}${visitorDetails}${editor}
       </div>
     </section>`;
+};
+
+interface FormResponseListTools {
+  filters: FormResponseListFilters;
+  filtersOpen: boolean;
+  formChoices: readonly FormResponseFormChoice[] | null;
+  canList: boolean;
+  loading: boolean;
+  filtering: boolean;
+  listError: boolean;
+  canExport: boolean;
+  exportOpen: boolean;
+  exportingFormat: 'json' | 'csv' | null;
+}
+
+const renderFormResponseListTools = (
+  tools: FormResponseListTools,
+  count: number,
+  hasMore: boolean,
+  locked: boolean,
+): string => {
+  const { filters, filtersOpen, formChoices, canList, filtering, listError, canExport, exportOpen, exportingFormat } = tools;
+  const activeCount = Number(Boolean(filters.formId)) + Number(Boolean(filters.status));
+  const labels = new Map<string, number>();
+  for (const form of formChoices ?? []) {
+    const label = formResponseSourceLabel(form);
+    labels.set(label, (labels.get(label) ?? 0) + 1);
+  }
+  const forms = (formChoices ?? []).map((form) => {
+    const label = formResponseSourceLabel(form);
+    return {
+      id: form.form_definition_id,
+      label: (labels.get(label) ?? 0) > 1 ? `${label} (${form.form_definition_id})` : label,
+    };
+  }).sort((a, b) => a.label.localeCompare(b.label));
+  const formOption = forms.find((form) => form.id === filters.formId);
+  const option = (value: string, current: string, label: string): string =>
+    `<option value="${e(value)}"${value === current ? ' selected' : ''}>${e(label)}</option>`;
+  const disabled = locked ? ' disabled' : '';
+  return `
+    <header class="data-form-response-toolbar"${locked ? ' inert' : ''}>
+      <h2 class="data-section-title">Form responses</h2>
+      ${formChoices !== null ? `<input type="search" ${FORM_RESPONSE_SEARCH_ATTR} inputmode="email"
+        aria-label="Search respondent email" placeholder="Search email" value="${e(filters.email)}"
+        autocomplete="off" autocapitalize="none" spellcheck="false">` : ''}
+      ${canList ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="toggle-form-response-filters"
+        aria-expanded="${filtersOpen}" aria-controls="data-form-response-filters">
+        Filters${activeCount ? ` (${activeCount})` : ''}</button>` : ''}
+      ${canExport ? `<details ${FORM_RESPONSE_EXPORT_MENU_ATTR}${exportOpen ? ' open' : ''}>
+        <summary class="data-button">Export all</summary>
+        <div class="data-form-response-export-options">
+          ${(['json', 'csv'] as const).map((format) => `<button type="button" class="data-button" data-format="${format}"
+            ${DATA_ROUTE_ACTION_ATTR}="export-form-responses"${exportingFormat !== null || locked
+              ? ' aria-disabled="true"' : ''}${exportingFormat === format
+              ? ' aria-busy="true"' : ''}>${exportingFormat === format ? `Exporting ${format.toUpperCase()}…` : `Export ${format.toUpperCase()}`}</button>`).join('')}
+        </div>
+      </details>` : ''}
+    </header>
+    ${canList && filtersOpen ? `<div id="data-form-response-filters" class="data-form-response-filter-panel"${locked ? ' inert' : ''}>
+      ${formChoices !== null ? `<label>Form <select ${SHARED_ACTION_ATTR}="filter-form-response-form"${disabled}>
+        ${option('', filters.formId, 'All forms')}
+        ${forms.map((form) => option(form.id, filters.formId, form.label)).join('')}
+      </select></label>` : ''}
+      <label>Status <select ${SHARED_ACTION_ATTR}="filter-form-response-status"${disabled}>
+        ${option('', filters.status, 'All statuses')}
+        ${FORM_RESPONSE_LIFECYCLE_STATES.map((state) => option(state, filters.status, formResponseStatusLabel(state))).join('')}
+      </select></label>
+    </div>` : '<div id="data-form-response-filters" hidden></div>'}
+    ${hasFormResponseFilters(filters) || filtering ? `<div class="data-form-response-filter-summary"${locked ? ' inert' : ''}>
+      <output class="data-list-count">${filtering ? 'Updating responses…' : listError ? '' : ([
+        hasMore ? `${count} loaded` : `${count} ${count === 1 ? 'response' : 'responses'}`,
+        !filtersOpen && filters.formId && (formOption?.label ?? formResponseSourceLabel({ form_definition_id: filters.formId })),
+        !filtersOpen && filters.status && formResponseStatusLabel(filters.status),
+      ].filter(Boolean) as string[]).map(e).join(' · ')}</output>
+      ${hasFormResponseFilters(filters) ? `<button type="button" class="data-button"
+        ${DATA_ROUTE_ACTION_ATTR}="clear-form-response-filters">Clear all</button>` : ''}
+    </div>` : ''}`;
 };
 
 const renderFormResponseSurface = (
@@ -5901,10 +6635,9 @@ const renderFormResponseSurface = (
   canEdit: boolean,
   editorDraft: FormResponseEditorDraft | null,
   saving: boolean,
-  saveError: string | null,
+  saveError: FormResponseSaveError | null,
   discardGuardOpen: boolean,
-  canExport: boolean,
-  exportingFormat: 'json' | 'csv' | null,
+  listTools: FormResponseListTools,
   workspace?: { editorOpen: boolean },
 ): string => {
   let reader = '';
@@ -5939,39 +6672,36 @@ const renderFormResponseSurface = (
 
   const list = `
     <section class="data-form-response-workspace-list"${discardGuardOpen ? ' inert' : ''}>
-      <header class="data-form-response-list-header">
-        <h2 class="data-section-title">Form responses</h2>
-        ${canExport ? `<div class="data-form-response-exports">
-          <button type="button" class="data-button" data-format="json"
-            ${DATA_ROUTE_ACTION_ATTR}="export-form-responses"${exportingFormat === null && !saving
-              ? ''
-              : ' aria-disabled="true"'}${exportingFormat === 'json'
-              ? ' aria-busy="true"'
-              : ''}>${exportingFormat === 'json' ? 'Exporting JSON…' : 'Export JSON'}</button>
-          <button type="button" class="data-button" data-format="csv"
-            ${DATA_ROUTE_ACTION_ATTR}="export-form-responses"${exportingFormat === null && !saving
-              ? ''
-              : ' aria-disabled="true"'}${exportingFormat === 'csv'
-              ? ' aria-busy="true"'
-              : ''}>${exportingFormat === 'csv' ? 'Exporting CSV…' : 'Export CSV'}</button>
-        </div>` : ''}
-      </header>
       ${responses.length === 0
-        ? `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>No accepted form responses yet. New submissions stay in Reception Inbox until you approve them.</p>`
-        : `<ul class="data-form-response-list" role="list">
-            ${responses.map((response) => `
-              <li ${DATA_ROUTE_FORM_RESPONSE_ROW_ATTR}="${e(response.submission_id)}">
-                <button type="button" class="data-row-button"
-                  ${DATA_ROUTE_ACTION_ATTR}="open-form-response"
-                  ${DATA_ROUTE_FORM_RESPONSE_ID_ATTR}="${e(response.submission_id)}"${response.submission_id === detailId
-                    ? ' aria-current="true"' : ''}${saving ? ' aria-disabled="true"' : ''}>
-                  <span class="data-row-title">${e(formResponseVisitorLabel(response))}</span>
-                  <span class="data-row-meta">${e(formResponseSourceLabel(response))}</span>
-                  <span class="data-row-subtle">Accepted ${e(formatFormResponseTime(response.accepted_at))}</span>
-                  <span class="data-pill">${e(response.lifecycle_state.replace('_', ' '))}</span>
-                </button>
-              </li>
-            `).join('')}
+        ? listTools.loading || listTools.filtering ? ''
+          : listTools.listError ? `<button type="button" class="data-button"
+              ${DATA_ROUTE_ACTION_ATTR}="retry-form-response-list">Try again</button>`
+            : `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>${hasFormResponseFilters(listTools.filters)
+              ? 'No responses match your search and filters.'
+              : 'No accepted form responses yet. New submissions stay in Reception Inbox until you approve them.'}</p>`
+        : `<div class="data-form-response-columns" aria-hidden="true">
+            <span>Respondent<span class="data-form-response-column-detail"> / Form</span></span>
+            <span class="data-form-response-column-form">Form</span>
+            <span>Status<span class="data-form-response-column-detail"> / Added</span></span>
+            <span class="data-form-response-column-added">Added</span>
+          </div>
+          <ul class="data-form-response-list" role="list">
+            ${responses.map((response) => {
+              const visitor = e(formResponseVisitorLabel(response));
+              const form = e(formResponseSourceLabel(response));
+              return `
+                <li ${DATA_ROUTE_FORM_RESPONSE_ROW_ATTR}="${e(response.submission_id)}">
+                  <button type="button" class="data-row-button"
+                    ${DATA_ROUTE_ACTION_ATTR}="open-form-response"
+                    ${DATA_ROUTE_FORM_RESPONSE_ID_ATTR}="${e(response.submission_id)}"${response.submission_id === detailId
+                      ? ' aria-current="true"' : ''}${saving ? ' aria-disabled="true"' : ''}>
+                    <span class="data-row-title" title="${visitor}">${visitor}</span>
+                    <span class="data-row-meta" title="${form}">${form}</span>
+                    <span class="data-pill">${e(formResponseStatusLabel(response.lifecycle_state))}</span>
+                    <span class="data-row-subtle data-form-response-added"><span class="data-form-response-added-label">Added </span>${renderFormResponseTime(response.accepted_at, true)}</span>
+                  </button>
+                </li>`;
+            }).join('')}
           </ul>`}
       ${nextCursor === null ? '' : `
         <div class="data-list-footer" ${DATA_ROUTE_FORM_RESPONSE_LOAD_MORE_ATTR}>
@@ -5985,7 +6715,8 @@ const renderFormResponseSurface = (
         </div>`}
     </section>
   `;
-  return reader ? `<div class="data-form-response-workspace work-entity-list-workspace">${list}${reader}</div>` : list;
+  const tools = renderFormResponseListTools(listTools, responses.length, nextCursor !== null, saving || discardGuardOpen);
+  return tools + (reader ? `<div class="data-form-response-workspace work-entity-list-workspace">${list}${reader}</div>` : list);
 };
 
 /** Defensively read a timeline entry's enrichment-source payload. The
@@ -6113,16 +6844,15 @@ export const deriveEntityDetailProps = (
 
 const renderMirrorDrilldown = (
   snapshot: TimelineSnapshot | null,
-  kind: MirrorDataKind,
-  enteredId: string,
   now: number,
 ): string => {
   if (snapshot === null || snapshot.response === null) {
     return `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>No entity selected.</p>`;
   }
-  return renderEntityDetailPanel(
-    deriveEntityDetailProps(snapshot.response, mirrorCollection(kind), enteredId, now),
-  );
+  return renderEntityDetailPanel({
+    ...deriveEntityDetailProps(snapshot.response, mirrorCollection(snapshot.kind), snapshot.entity_id, now),
+    groupSections: snapshot.kind === 'crm',
+  });
 };
 
 /** D-192 file-SOURCE discoverability (Option A) — the Files-tab "Add a file
@@ -6141,14 +6871,14 @@ const renderFileSourceCta = (): string => {
   const links = FILE_VENDOR_DECLARATIONS
     .map(
       (v) =>
-        `<a class="data-button" ${DATA_ROUTE_FILE_SOURCE_LINK_ATTR}="${e(v.vendor)}" `
+        `<a class="data-button" ${DATA_ROUTE_FILE_SOURCE_LINK_ATTR}="${e(v.vendor)}" ${FILE_TOOL_FOCUS}="source-${e(v.vendor)}" `
         + `href="${e(serializeShellRoute('connections', 'others', 'enroll', v.vendor))}">`
-        + `${e(v.display_name)} →</a>`,
+        + `${e(v.display_name)}</a>`,
     )
     .join('\n        ');
   return `
     <div class="data-file-sources" ${DATA_ROUTE_FILE_SOURCES_ATTR}>
-      <span class="data-file-sources-label">Mirror file metadata from a cloud source — metadata only, bytes stay in place</span>
+      <span class="data-file-sources-label">Browse file names and details. Originals stay with the provider.</span>
       <div class="data-file-sources-links">
         ${links}
       </div>
@@ -6171,20 +6901,25 @@ const renderMirrorSurface = (
   // D-172 Half-A "open" — pre-rendered "Download file" control (files tab only,
   // when the file-read caller is wired + a file is selected). `''` otherwise.
   downloadFileControl: string,
-): string => `
+): string => {
+  const idInput = `<input
+    type="text"
+    class="data-input"
+    ${DATA_ROUTE_TIMELINE_ENTITY_ATTR}
+    value="${e(timelineEntityId)}"
+    placeholder="${e(`${mirrorCollection(kind)}:id`)}"
+    aria-label="${kind === 'crm' ? 'Record ID' : 'Entity'}"
+  />`;
+  const lookup = pickerShell ?? (kind === 'crm'
+    ? `<label class="data-crm-record-id"><span>Record ID</span>${idInput}</label>`
+    : idInput);
+  return `
   <section ${DATA_ROUTE_MIRROR_ATTR}="${e(kind)}">
     <h2 class="data-section-title">${e(tabLabel(kind))} <span class="data-pill">read-only</span></h2>
     ${uploadShell ?? ''}
     ${kind === 'files' ? renderFileSourceCta() : ''}
     <div class="data-mirror-toolbar">
-      ${pickerShell ?? `<input
-        type="text"
-        class="data-input"
-        ${DATA_ROUTE_TIMELINE_ENTITY_ATTR}
-        value="${e(timelineEntityId)}"
-        placeholder="${e(`${mirrorCollection(kind)}:id`)}"
-        aria-label="Entity"
-      />`}
+      ${lookup}
       <button type="button" class="data-button data-button--primary"
         ${DATA_ROUTE_ACTION_ATTR}="load-timeline"
         ${loadingTimeline
@@ -6192,9 +6927,10 @@ const renderMirrorSurface = (
           : ''}>${loadingTimeline ? 'Loading…' : 'Open timeline'}</button>
       ${downloadFileControl}
     </div>
-    ${renderMirrorDrilldown(timeline, kind, timelineEntityId, now)}
+    ${renderMirrorDrilldown(timeline, now)}
   </section>
-`;
+  `;
+};
 
 const canCreateWorkEntity = (state: WorkEntityPageState, sources: readonly SourceRegistration[]): boolean =>
   resolveCreateDialogSourceId(state.kind, state.selected_source_id, enabledSourcesForKind(sources, state.kind)) !== null;
@@ -6210,7 +6946,7 @@ const renderWorkEntitySurface = (
   bookingLifecycleFilter: BookingLifecycleState | 'all',
   taskViewFilters: TaskViewFilters,
   commitmentViewFilters: CommitmentViewFilters,
-  commitmentContactLabels: Readonly<Record<string, string>>,
+  listContactLabels: Readonly<Record<string, string>>,
   bookingDetailId: string | null,
   bookingDetail: WorkEntityGetRpcResponse | null,
   bookingDetailError: string | null,
@@ -6245,7 +6981,12 @@ const renderWorkEntitySurface = (
   headerExternal = false,
   workReaderInline = false,
   taskRepeatAvailable = false,
+  taskChecklistAvailable = false,
   projectLinkContextHtml?: string,
+  taskEventDeadlineAvailable = false,
+  projectTimeBudgetAvailable = false,
+  noteListLayout?: NoteListLayout,
+  scopedListLayout?: WorkEntityListScopeLayout,
 ): string => {
   const options = [...sourceOptionsForKind(duplicate?.from
     ? sources.map(source => source.sync_posture === 'read_through' ? { ...source, write_capable: false } : source)
@@ -6260,7 +7001,8 @@ const renderWorkEntitySurface = (
         (source) => source.id === activeSourceId,
       );
   const definition = formDefinitionForKind(state.kind, activeSource, state.dialog?.mode,
-    taskRepeatAvailable && !taskView?.entity.repeat_series && !taskView?.entity.done);
+    taskRepeatAvailable && !taskView?.entity.repeat_series && !taskView?.entity.done, taskChecklistAvailable,
+    taskEventDeadlineAvailable, projectTimeBudgetAvailable);
   const workEntityHistoryHtml = historyHtml;
   if (state.kind === 'project' && projectView) {
     return renderProjectOverview(projectView) + (projectView.editing && state.dialog
@@ -6273,7 +7015,7 @@ const renderWorkEntitySurface = (
     const html = !loadingBookingDetail && bookingDetailError === null && entity?._kind === 'booking'
       ? renderBookingDetail({
         booking: entity, actions: bookingActionsView, copy: bookingCopyView, chat: bookingChatView, close_label: bookingCloseLabel,
-        history: bookingDetail?.booking_history, inline: workReaderInline,
+        history: bookingDetail?.booking_history, intake: bookingDetail?.booking_intake, inline: workReaderInline,
         can_mint_manage_link: canMintManageLink,
         manage_link_busy: manageLinkBusy,
         ...(manageLinkNotice !== null ? { manage_link_notice: manageLinkNotice } : {}),
@@ -6323,11 +7065,13 @@ const renderWorkEntitySurface = (
     header_external: headerExternal,
     ...(projectLinkContextHtml ? { project_link_context_html: projectLinkContextHtml } : {}),
     ...(taskLayout ? { task_list_layout: taskLayout } : {}),
+    ...(noteListLayout ? { note_list_layout: noteListLayout } : {}),
+    ...(scopedListLayout ? { scoped_list_layout: scopedListLayout } : {}),
     ...(state.kind === 'task' ? { task_filters: taskViewFilters, task_repeat_available: taskRepeatAvailable } : {}),
-    ...(state.kind === 'commitment' ? { commitment_filters: commitmentViewFilters, counterparty_labels: commitmentContactLabels } : {}),
+    ...(state.kind === 'commitment' ? { commitment_filters: commitmentViewFilters, counterparty_labels: listContactLabels } : {}),
     ...(taskBulk ? { ...(taskBulk.kind === 'note' ? { note_selection: taskBulk.selection } : { task_selection: taskBulk.selection }), list_toolbar_html: taskBulk.html } : {}),
     ...(state.kind === 'booking'
-      ? { booking_lifecycle_filter: bookingLifecycleFilter }
+      ? { booking_lifecycle_filter: bookingLifecycleFilter, counterparty_labels: listContactLabels }
       : {}),
     ...(bookingReader ? { booking_reader: bookingReader } : {}),
     ...(openingEntityId !== null
@@ -6389,6 +7133,9 @@ const workEntityEditFieldMatches = (key: string, expected: unknown, actual: unkn
 };
 
 const confirmedWorkEntityField = (entity: WorkEntity, key: string, expected: unknown): boolean => {
+  if (key === 'checklist_edit' && entity._kind === 'task') {
+    return workEntityEditFieldMatches(key, (expected as TaskChecklistEdit).steps, taskChecklistDefinitions(entity.checklist));
+  }
   if (key === 'clear_parent_project') {
     return expected === true && (entity._kind === 'task' || entity._kind === 'project') && entity.parent_project_id == null;
   }
@@ -6396,6 +7143,9 @@ const confirmedWorkEntityField = (entity: WorkEntity, key: string, expected: unk
     const repeat = entity.repeat_series;
     return !!repeat && repeat.occurrence.task_id === entity.id && workEntityEditFieldMatches(key,
       expected, { frequency: repeat.frequency, mode: repeat.mode, time_zone: repeat.time_zone });
+  }
+  if (key === 'event_deadline' && entity._kind === 'task') {
+    return entity.due_at != null && workEntityEditFieldMatches(key, expected, readTaskEventDeadlineInput(entity.event_deadline));
   }
   return workEntityEditFieldMatches(key, expected, (entity as unknown as Record<string, unknown>)[key]);
 };
@@ -6465,6 +7215,7 @@ export const bootstrapDataRoute = (
     style.setAttribute(DATA_ROUTE_STYLES_MARKER, '');
     style.textContent = [
       DATA_ROUTE_STYLES,
+      SHARED_FILE_REVIEW_STYLES,
       CONTACT_QUICK_ACTION_STYLES,
       MERGE_RECOVERY_STYLES,
       FORM_RENDERER_STYLES,
@@ -6476,8 +7227,10 @@ export const bootstrapDataRoute = (
       NOTE_BULK_STYLES,
       FILE_BATCH_STYLES,
       MAIL_INBOX_STYLES,
+      ALL_INBOXES_STYLES,
       MAIL_BULK_STYLES,
       CONTACT_ACTIVITY_STYLES,
+      CONTACT_INTERACTION_STYLES,
       MAIL_READER_NAVIGATION_STYLES,
       WORK_READER_NAVIGATION_STYLES,
       PROJECT_OVERVIEW_STYLES,
@@ -6509,10 +7262,12 @@ export const bootstrapDataRoute = (
       DOCUMENT_SEARCH_STYLES,
       // D-221 — full-ref, schema-driven pack Records owner explorer.
       RECORDS_EXPLORER_STYLES,
+      RECORDS_CHANGE_REVIEW_STYLES,
       // D-315 §6 — Data → Received → Mail facts.
       MAIL_FACTS_STYLES,
       // D-324 — Data → Owned → Reminders.
       REMINDERS_STYLES,
+      DELETED_WORK_STYLES,
       CALENDAR_EVENT_STYLES,
       SOURCE_RECORD_COPY_STYLES,
       WORK_LINK_PREVIEW_STYLES,
@@ -6520,7 +7275,15 @@ export const bootstrapDataRoute = (
       RECORD_LINK_INSERT_STYLES,
       REFUND_CREDIT_STYLES,
       CUSTOMER_WATCH_STYLES,
+      DOCUMENT_UPLOAD_STYLES,
       PROJECT_COPY_STYLES,
+      NOTE_VERSIONS_STYLES,
+      NOTE_MARKDOWN_IMPORT_STYLES,
+      BOOKING_CALENDAR_CONFLICT_STYLES,
+      TASK_PENDING_TITLE_STYLES,
+      FILE_DOWNLOAD_LINKS_STYLES,
+      FILE_RECIPE_BATCH_STYLES,
+      FILE_VERSION_COMPARE_STYLES,
     ].join('\n');
     doc.head.appendChild(style);
   }
@@ -6544,9 +7307,11 @@ export const bootstrapDataRoute = (
   const isCollectionRailToggle = (element: Element | null | undefined): boolean =>
     element?.getAttribute?.(DATA_ROUTE_ACTION_ATTR) === COLLECTION_RAIL_TOGGLE_ACTION;
   const recordsDesktopBreakpoint = doc.defaultView?.matchMedia?.(RECORDS_WIDE_DESKTOP_MEDIA);
+  const recordsCompactBreakpoint = doc.defaultView?.matchMedia?.(RECORDS_COMPACT_LIST_MEDIA);
+  const recordsListLayout = (): 'desktop' | 'compact' | 'table' => recordsDesktopBreakpoint?.matches ? 'desktop'
+    : recordsCompactBreakpoint?.matches ? 'compact' : 'table';
   const mailReadingPaneBreakpoint = doc.defaultView?.matchMedia?.(MAIL_READING_PANE_MEDIA);
   const calendarMonthBreakpoint = doc.defaultView?.matchMedia?.(CALENDAR_MONTH_WIDE_MEDIA);
-  const fileBrowserBreakpoint = doc.defaultView?.matchMedia?.(FILE_BROWSER_DESKTOP_MEDIA);
   const contactPreviewBreakpoint = doc.defaultView?.matchMedia?.(DATA_DESKTOP_WORKSPACE_MEDIA);
   const workListReaderBreakpoint = doc.defaultView?.matchMedia?.(DATA_DESKTOP_WORKSPACE_MEDIA);
   const projectWorkspaceBreakpoint = doc.defaultView?.matchMedia?.(DATA_DESKTOP_WORKSPACE_MEDIA);
@@ -6577,6 +7342,7 @@ export const bootstrapDataRoute = (
   let projectRecipientMarkup = '';
   const memoryReaderBreakpoint = doc.defaultView?.matchMedia?.(DATA_DESKTOP_WORKSPACE_MEDIA);
   let recordsManagementOpen = false;
+  let recordsFiltersOpen = false;
   let collectionRailScrollTop = 0;
   let renderedCollectionTab: DataTabId | null = null;
   // A focus fallback must address the navigation that is actually visible:
@@ -6599,6 +7365,7 @@ export const bootstrapDataRoute = (
   let filePreviewAbort: AbortController | null = null;
   let fileDownloadAbort: AbortController | null = null;
   let filePreviewRecord: { id: string; slug: string | null; fromList?: boolean } | null = null;
+  let offlineFileVisit: { id: string; abort: AbortController } | null = null;
   let fileChatAbort: AbortController | null = null;
   let fileChatRecord: { id: string; slug: string | null } | null = null;
   // R18 — hydrate the initial tab from the `#data/<tab>` deep link (validated;
@@ -6619,7 +7386,7 @@ export const bootstrapDataRoute = (
   let memoryError: string | undefined;
   // D-198 Slice 2 — the owner CRUD sub-state (compose form / detail view /
   // inline delete-confirm). Orthogonal to the feed above; a view stack in the
-  // lens (detail > compose > list).
+  // lens. The selected detail stays beneath its editor.
   let memoryCompose: MemoryComposeState = {
     open: false,
     mode: 'create',
@@ -6638,9 +7405,13 @@ export const bootstrapDataRoute = (
     | null = null;
   let memoryDetail: MemoryDetailState | null = null;
   let memoryDetailOpenSeq = 0;
+  let memoryListReturnTop: number | undefined;
+  let memoryReaderEntriesTop: number | undefined;
   const clearMemoryDetail = (): void => {
     memoryDetailOpenSeq += 1;
     memoryDetail = null;
+    memoryListReturnTop = undefined;
+    memoryReaderEntriesTop = undefined;
   };
   let memoryEditOpeningId: string | null = null;
   let memoryEditOpenSeq = 0;
@@ -6662,6 +7433,7 @@ export const bootstrapDataRoute = (
   let memoryImportDiscardGuardOpen = false;
   // D-198 Slice 3 — a memory-native export walk is in flight.
   let memoryExporting = false;
+  let memoryToolsOpen = false;
   /** ⛔ The feed's `next_cursor`. `memory.list` has always returned one and this
    *  route dropped it, so the Memory lens showed the newest `DEFAULT_LIMIT`
    *  entries and gave the owner no way to reach the rest — while its own header
@@ -6687,6 +7459,11 @@ export const bootstrapDataRoute = (
     opts.initialTab !== undefined && isDataTab(opts.initialTab)
       ? opts.initialTab
       : 'contact';
+  const deletedWork = createDeletedWorkSurface({
+    callers: opts.deletedWorkCallers,
+    active: () => !disposed && activeLens === 'data' && activeTab === 'recently-deleted',
+    changed: () => render(),
+  });
   // D-315 §6 — Data → Received → Mail facts keeps its own state; the route
   // renders it in the tab panel, loads it, and forwards its actions.
   const mailFacts = createMailFactsSurface({
@@ -6710,7 +7487,7 @@ export const bootstrapDataRoute = (
   const captureReminderReturn = (): ReminderReturnPosition => ({
     scrollTop: workSearchScrollHost()?.scrollTop ?? 0, paneTop: reminderPane()?.scrollTop,
   });
-  let reminderWorkReturn: ({ hash: string; id: string; kind: 'task' | 'commitment'; recordId: string } & ReminderReturnPosition) | null = null;
+  let reminderWorkReturn: ({ hash: string; id: string; kind: 'task' | 'commitment'; recordId: string; focus: ReminderWorkReturnFocus } & ReminderReturnPosition) | null = null;
   let reminderMailReturn: ({ hash: string; id: string; slug: string; recordId: string } & ReminderReturnPosition) | null = null;
   const activeReminderMail = () => reminderMailReturn !== null && activeTab === 'mail'
     && explorerSelectedSlug === reminderMailReturn.slug && explorerDetail?.record_id === reminderMailReturn.recordId;
@@ -6741,7 +7518,7 @@ export const bootstrapDataRoute = (
     isActive: () => activeLens === 'data' && activeTab === 'reminder',
     ...(opts.workEntityGetCaller ? {
       readRecord: (ref: import('@recued/contracts').ReminderRecordReference) => opts.workEntityGetCaller!({ kind: ref.kind, id: ref.id }),
-      openRecord: (response: WorkEntityGetRpcResponse) => { void openReminderRecord(response); },
+      openRecord: (response: WorkEntityGetRpcResponse, focus: ReminderWorkReturnFocus) => { void openReminderRecord(response, focus); },
     } : {}),
     ...(opts.mailMessageCallers?.get && opts.collectionGetCaller ? {
       readMail: (ref: ReminderMailReference) => opts.mailMessageCallers!.get!({
@@ -6788,10 +7565,21 @@ export const bootstrapDataRoute = (
       } else if (doc.defaultView) doc.defaultView.location.hash = draftOriginHash(origin);
     },
     onTaskCancelled: origin => { if (doc.defaultView) doc.defaultView.location.hash = calendarTaskHref(origin); },
+    onPollCancelled: id => { if (doc.defaultView) doc.defaultView.location.hash = receptionPollAddress(id); },
     onTaskCreated: (result, origin) => {
       calendarTaskReturn = { origin, slug: result.slug, recordId: result.snapshot.record.record_id };
       calendarDuplicateReturn = null; calendarMailReturn = null;
       revealCreatedCalendarEvent(result);
+    },
+    onSeriesCreated: ({ slug, series, invitations_requested }) => {
+      const day = series.is_all_day ? new Date(series.start_at).toISOString().slice(0, 10)
+        : calendarDateIn(series.start_at, calendarAgenda.snapshot().zone);
+      calendarAgenda.showDay(day, slug);
+      calendarSeriesNotice = series.local ? 'Weekly series created on this server.' : invitations_requested
+        ? 'Weekly series created in Google Calendar. Guest invitations requested. Events appear as this calendar syncs.'
+        : 'Weekly series created in Google Calendar. Events appear as this calendar syncs.';
+      render();
+      routeRoot.querySelector<HTMLElement>('[data-calendar-series-notice]')?.focus({ preventScroll: true });
     },
     onCreated: async ({ slug, snapshot }, origin, mail) => {
       calendarTaskReturn = null;
@@ -6808,7 +7596,31 @@ export const bootstrapDataRoute = (
       revealCreatedCalendarEvent({ slug, snapshot });
     },
   });
-  let calendarDeletionNotice = '';
+  let calendarDeletionNotice = '', calendarSeriesNotice = '', calendarImportNotice = '';
+  const canImportCalendar = () => Boolean(opts.calendarImportCallers && explorerInstances.some(source =>
+    source.slug === RESERVED_LOCAL_CALENDAR_SLUG && source.adapter_type === 'local' && source.auth_state === 'healthy'
+    && 'create_event' in source.caps && source.caps.create_event === 'yes'));
+  const calendarImportDialog = createCalendarImportDialog(doc, opts.calendarImportCallers ? {
+    review: opts.calendarImportCallers.review,
+    apply: async args => {
+      opaqueMutationsInFlight++;
+      try { return await opts.calendarImportCallers!.apply(args); }
+      finally { opaqueMutationsInFlight--; }
+    },
+  } : undefined);
+  const calendarBusyShare = createCalendarBusyShareDialog(doc, opts.calendarBusyShareCallers ? {
+    ...opts.calendarBusyShareCallers,
+    create: async args => {
+      opaqueMutationsInFlight++;
+      try { return await opts.calendarBusyShareCallers!.create(args); }
+      finally { opaqueMutationsInFlight--; }
+    },
+    revoke: async id => {
+      opaqueMutationsInFlight++;
+      try { return await opts.calendarBusyShareCallers!.revoke(id); }
+      finally { opaqueMutationsInFlight--; }
+    },
+  } : undefined);
   const calendarAgenda = createCalendarAgenda({
     onSearchEverywhere: query => { void selectTab('search', false, undefined, false, query); },
     wideMonth: () => calendarMonthBreakpoint?.matches === true,
@@ -6821,24 +7633,49 @@ export const bootstrapDataRoute = (
     actionAttr: DATA_ROUTE_ACTION_ATTR,
     render: () => { if (activeLens === 'data' && activeTab === 'calendar' && explorerDetail === null) render(); },
     onSources: (sources) => { explorerInstances = sources; },
-    onViewChange: () => { calendarDeletionNotice = ''; pendingCalendarAgendaRestore = null; syncDataHash(); opts.onViewChange?.(currentView()); },
+    onViewChange: () => { calendarDeletionNotice = calendarSeriesNotice = calendarImportNotice = ''; pendingCalendarAgendaRestore = null; syncDataHash(); opts.onViewChange?.(currentView()); },
     newEventButton: () => calendarCreateSurface.available() && !calendarCreateSurface.isOpen()
       ? `<button type="button" class="data-button data-button--primary" ${DATA_ROUTE_ACTION_ATTR}="calendar-create-new" data-calendar-create-focus="new">New event</button>` : '',
+    importEventsButton: () => canImportCalendar() && !calendarCreateSurface.isOpen()
+      ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="calendar-import-events" ${AGENDA_FOCUS}="import-events">Import events</button>` : '',
+    ...(opts.calendarBusyShareCallers ? {
+      shareBusyTimesButton: () => calendarCreateSurface.isOpen() ? ''
+        : `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="${CALENDAR_BUSY_SHARE_ACTION}" ${AGENDA_FOCUS}="${CALENDAR_BUSY_SHARE_ACTION}">Share busy times…</button>`,
+    } : {}),
+    ...(opts.calendarNeedsReplyCaller && opts.collectionGetCaller && opts.calendarEventCallers?.get ? {
+      needsReplyButton: () => `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="${NEEDS_REPLY_OPEN}" ${AGENDA_FOCUS}="${NEEDS_REPLY_OPEN}">Needs reply</button>`,
+    } : {}),
+    ...(opts.calendarLinkedTimeCallers ? {
+      linkedTimeButton: () => calendarCreateSurface.isOpen() ? ''
+        : `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="${CALENDAR_LINKED_TIME_ACTION}" ${AGENDA_FOCUS}="${CALENDAR_LINKED_TIME_ACTION}">Linked time to review</button>`,
+    } : {}),
+    ...(opts.onSaveCalendarOffline ? { savedOfflineHref: offlineCalendarHref() } : {}),
     createForm: () => calendarEventSurface.renderRecoveries() + calendarCreateSurface.render(),
   });
+  const calendarNeedsReply = createCalendarNeedsReply({
+    list: opts.calendarNeedsReplyCaller, actionAttr: DATA_ROUTE_ACTION_ATTR,
+    zone: () => calendarAgenda.snapshot().zone,
+    current: () => !disposed && activeLens === 'data' && activeTab === 'calendar' && explorerDetail === null,
+    focused: () => doc.activeElement?.getAttribute(AGENDA_FOCUS) ?? null,
+    render: () => render(),
+  });
+  const calendarLinkedTime = createCalendarLinkedTimeDialog(doc, opts.calendarLinkedTimeCallers);
   let calendarInitialAddress = activeTab === 'calendar' && typeof opts.initialEntityId === 'string';
   let calendarAgendaReturn: CalendarAgendaPosition & { hash: string } | null = calendarContinuity.returnTo ?? null;
   let pendingCalendarAgendaRestore: CalendarAgendaPosition | null = null;
-  const readCalendarDayScroll = (): CalendarAgendaPosition['dayScroll'] => {
-    const pane = routeRoot.querySelector?.<HTMLElement>(`[${CALENDAR_MONTH_DAY_SCROLL_ATTR}]`);
-    const day = pane?.getAttribute(CALENDAR_MONTH_DAY_SCROLL_ATTR);
-    return pane && day ? { day, scrollTop: pane.scrollTop } : undefined;
+  const calendarMonthScrollPane = () => routeRoot.querySelector?.<HTMLElement>(`[${CALENDAR_MONTH_PANE_SCROLL_ATTR}]`);
+  const readCalendarMonthScroll = (): CalendarAgendaPosition['paneScroll'] => {
+    const pane = calendarMonthScrollPane();
+    const key = pane?.getAttribute(CALENDAR_MONTH_PANE_SCROLL_ATTR);
+    return pane && key ? { key, scrollTop: pane.scrollTop } : undefined;
   };
   const calendarEventSurface = createCalendarEventSurface({
     callers: opts.calendarEventCallers ?? {}, actionAttr: DATA_ROUTE_ACTION_ATTR, recovery: opts.calendarEditRecovery,
     ...(opts.now ? { now: opts.now } : {}),
     document: doc, onAsk: opts.onAskCalendarEvent, chatStatus: opts.recordChatStatus,
+    onSaveOffline: opts.onSaveCalendarOffline, onRescheduleWithPoll: opts.onRescheduleCalendarWithPoll,
     copyBlocked: () => sourceRecordCopy.busy(),
+    onOpenTimeBlockEvent: (...args) => openTimeBlockEvent(...args),
     ...(opts.mailMessageCallers?.get && opts.collectionGetCaller ? {
       onOpenEmail: (source: TaskNoteSource, ref: CalendarEventRef, snapshot: CalendarEventSnapshot, current: () => boolean) =>
         openCalendarSourceEmail(source, ref, snapshot, current),
@@ -6858,19 +7695,24 @@ export const bootstrapDataRoute = (
       onCreateNote: (ref: CalendarEventRef, snapshot: CalendarEventSnapshot, isCurrent: () => boolean) => openCalendarWorkDraft(ref, snapshot, isCurrent, 'note'),
     } : {}),
     render: () => render(),
-    onRemoved: (recordId, returnToAgenda) => {
+    onRemoved: (recordId, returnToAgenda, notice) => {
       explorerRecords = explorerRecords.filter(record => record.record_id !== recordId);
       if (explorerSelectedSlug) calendarAgenda.remove(explorerSelectedSlug, recordId);
       explorerLiveRefreshPending = true;
       if (returnToAgenda) {
-        calendarDeletionNotice = 'Event is no longer in this calendar.';
+        calendarDeletionNotice = notice ?? 'Event is no longer in this calendar.';
         closeExplorerDetail();
       }
     },
-    onSaved: (snapshot) => {
+    onSaved: (snapshot, cancelled) => {
       const event = snapshot.event;
       if (explorerSelectedSlug) calendarAgenda.replace(explorerSelectedSlug, snapshot.record);
       explorerRecords = explorerRecords.map(record => record.record_id === event.record_id ? snapshot.record : record);
+      if (cancelled?.length) {
+        const ids = new Set(cancelled);
+        if (explorerSelectedSlug) for (const id of ids) calendarAgenda.remove(explorerSelectedSlug, id);
+        explorerRecords = explorerRecords.filter(record => !ids.has(record.record_id));
+      }
       if (explorerDetail?.record?.record_id === event.record_id) explorerDetail = { ...explorerDetail, record: snapshot.record };
       explorerLiveRefreshPending = true;
     },
@@ -6879,9 +7721,13 @@ export const bootstrapDataRoute = (
     recovery: opts.reminderRecovery,
     changed: () => render(), ...(opts.now ? { now: opts.now } : {}),
     ...(opts.serverTimeZone ? { timeZone: opts.serverTimeZone } : {}) });
+  const mailPurchaseRequests = createPurchaseRequestDialog({
+    document: doc, callers: opts.purchaseRequestCallers, files: opts.fileListCaller, preview: opts.filePreviewCallers, mail: opts.mailCompose,
+  });
   const mailMessageSurface = createMailMessageSurface({
     openReceivedReply: opts.openReceivedReply,
     document: doc, root: routeRoot, callers: opts.mailMessageCallers ?? {}, files: opts.filePreviewCallers,
+    listFiles: opts.fileListCaller,
     now: opts.now, timeZone: opts.serverTimeZone,
     onSearchEverywhere: query => { void selectTab('search', false, undefined, false, query); },
     ...(opts.reminderCallers?.create && opts.reminderCallers.list ? {
@@ -6899,6 +7745,18 @@ export const bootstrapDataRoute = (
     ...(opts.workEntityUpsertCaller && opts.workEntitySourceListCaller
       ? { onCreateTask: (message: MailMessageSnapshot, isCurrent: () => boolean) => openMailWorkDraft(message, isCurrent),
         onCreateNote: (message: MailMessageSnapshot, isCurrent: () => boolean) => openMailWorkDraft(message, isCurrent, 'note') } : {}),
+    ...(opts.purchaseRequestCallers ? {
+      onPurchaseRequest: (origin, attachments, current) => mailPurchaseRequests.open({
+        origin, current: () => activeLens === 'data' && activeTab === 'mail' && current(),
+        quoteChoices: attachments.flatMap(file => file.selection_revision ? [quoteFromSelection({ ...file, selection_revision: file.selection_revision })] : []),
+      }),
+    } : {}),
+    ...(opts.taskMailUpdateCaller && opts.workEntityListCaller ? {
+      onAddTaskUpdate: (email: ReminderMailReference, subject: string, current: () => boolean) => addMailTaskUpdate(email, subject, current),
+    } : {}),
+    ...(opts.projectConversationCallers && opts.workEntitySearchCaller && opts.workEntityGetCaller ? {
+      onLinkProject: (email: ProjectConversationMailRef, current: () => boolean) => linkSelectedMailToProject(email, current),
+    } : {}),
     ...(calendarCreateSurface.available() ? {
       onExistingEvent: () => {
         if (!calendarCreateSurface.isOpen()) return false;
@@ -6922,27 +7780,51 @@ export const bootstrapDataRoute = (
       if (activeTab !== 'mail' || explorerSelectedSlug !== ref.slug) return;
       const update = (record: CollectionRecord): CollectionRecord => {
         if (record.record_id !== ref.record_id) return record;
-        if (record.hot_fields.is_read !== state.is_read || record.hot_fields.is_flagged !== state.is_flagged) explorerLiveRefreshPending = true;
-        return { ...record, hot_fields: { ...record.hot_fields, is_read: state.is_read, is_flagged: state.is_flagged } };
+        if (record.hot_fields.is_read !== state.is_read || record.hot_fields.is_flagged !== state.is_flagged
+          || state.folder !== undefined && record.hot_fields.folder !== state.folder) explorerLiveRefreshPending = true;
+        const hot_fields: CollectionRecord['hot_fields'] = { ...record.hot_fields, is_read: state.is_read, is_flagged: state.is_flagged,
+          ...(state.folder !== undefined ? { folder: state.folder } : {}) };
+        if (state.labels) {
+          const prior = Array.isArray(record.hot_fields.labels) ? record.hot_fields.labels : [];
+          if (prior.length !== state.labels.length || state.labels.some(label => !prior.includes(label))) explorerLiveRefreshPending = true;
+          if (state.labels.length) hot_fields['labels'] = state.labels;
+          else delete hot_fields['labels'];
+        }
+        return { ...record, hot_fields };
       };
       explorerRecords = explorerRecords.map(update);
       const checked = explorerRecords.find(record => record.record_id === ref.record_id);
       if (checked) mailInbox.reconcile(checked);
       if (explorerDetail?.record) explorerDetail = { ...explorerDetail, record: update(explorerDetail.record) };
     },
-    onStateChanged: (slug, record) => {
+    onSnoozeChanged: slug => {
+      if (activeLens !== 'data' || activeTab !== 'mail' || explorerSelectedSlug !== slug) return;
+      if (allInboxesSelected) allInboxesNeedsRefresh = true;
+      else void mailInbox.refresh(true);
+    },
+    onStateChanged: (slug, record, previousId = record.record_id) => {
       if (activeTab !== 'mail' || explorerSelectedSlug !== slug) return;
-      explorerRecords = explorerRecords.map(row => row.record_id === record.record_id ? record : row);
-      mailInbox.reconcile(record);
-      if (explorerDetail?.record?.record_id === record.record_id) explorerDetail = { ...explorerDetail, record };
+      const rekeyed = previousId !== record.record_id;
+      if (rekeyed && explorerRecords.some(row => row.record_id === previousId)) {
+        explorerRecords = explorerRecords.filter(row => row.record_id !== record.record_id);
+      }
+      explorerRecords = explorerRecords.map(row => row.record_id === previousId ? record : row);
+      if (allInboxesSelected) allInboxesNeedsRefresh = true;
+      if (explorerDetail?.record_id === previousId) explorerDetail = { ...explorerDetail, record_id: record.record_id, record };
       explorerLiveRefreshPending = true;
+      if (rekeyed) {
+        mailReaderNavigation.rekey(slug, previousId, record.record_id);
+        syncDataHash();
+      }
+      mailInbox.reconcile(record, previousId);
     },
     onSelectedRecord: (slug, record) => {
       if (activeTab === 'mail' && explorerSelectedSlug === slug && explorerDetail) {
         explorerDetail = { ...explorerDetail, record_id: record.record_id, record };
         explorerRecords = explorerRecords.map(row => {
           if (row.record_id !== record.record_id) return row;
-          if (row.hot_fields.is_read !== record.hot_fields.is_read || row.hot_fields.is_flagged !== record.hot_fields.is_flagged) explorerLiveRefreshPending = true;
+          if (row.hot_fields.is_read !== record.hot_fields.is_read || row.hot_fields.is_flagged !== record.hot_fields.is_flagged
+            || row.hot_fields.folder !== record.hot_fields.folder) explorerLiveRefreshPending = true;
           return { ...row, ...record, hot_fields: { ...row.hot_fields, ...record.hot_fields } };
         });
         const selected = explorerRecords.find(row => row.record_id === record.record_id);
@@ -7034,6 +7916,45 @@ export const bootstrapDataRoute = (
   });
   let sources: SourceRegistration[] = [];
   let taskRepeatAvailable = false;
+  let taskCalendarBlocksAvailable = false;
+  let taskTimeAvailable = false;
+  let taskDateBatchAvailable = false;
+  let projectTimeAvailable = false;
+  let projectDatePlanAvailable = false;
+  let projectTimeBudgetAvailable = false;
+  let taskChecklistAvailable = false;
+  let taskPendingTitleReviewAvailable = false;
+  const taskPendingTitleDialog = createTaskPendingTitleDialog(doc, opts.taskPendingTitleCallers);
+  const canReviewPendingTitle = (task: Extract<WorkEntity, { _kind: 'task' }>) => taskPendingTitleReviewAvailable
+    && opts.taskPendingTitleCallers !== undefined && isPendingTodoistTaskTitle(task)
+    && sources.some(source => source.id === task.source_id && source.source_kind === 'connection'
+      && source.top_tier_kind === 'task' && source.write_capable && source.sync_posture !== 'read_through');
+  let deletedWorkAvailable = false;
+  let noteVersionsAvailable = false;
+  let noteSharingAvailable = false;
+  let noteAppendAvailable = false;
+  const noteAppendDialog = createNoteAppendDialog(doc, opts.noteAppendCallers);
+  const noteVersionsDialog = createNoteVersionsDialog(doc, opts.noteVersionCallers);
+  const noteShareDialog = createNoteShareDialog(doc, opts.noteShareCallers);
+  let noteTaskTrackingAvailable = false;
+  const noteTaskTracker = createNoteTaskTracker(doc, opts.noteTaskTrackingCallers, () => { if (!disposed) render(); });
+  const currentTrackingNote = () => {
+    const note = workEntityDialogEntity;
+    return !disposed && noteTaskTrackingAvailable && activeLens === 'data' && activeTab === 'note' && noteMode === 'read'
+      && workEntityState.dialog?.mode === 'edit' && note?._kind === 'note'
+      && note.source_id === RECUED_BUILTIN_SOURCE_ID('note') && note.connection_id === undefined
+      && note.sync_state === 'live' && !note.pending_write && note.deleted_at == null ? note : null;
+  };
+  const noteConflictReview = createNoteConflictReview(doc, {
+    store: opts.noteRecovery, get: opts.workEntityGetCaller, write: opts.workEntityUpsertCaller,
+  });
+  let bookingCalendarConflictsAvailable = false;
+  const bookingCalendarConflicts = createBookingCalendarConflicts(doc, opts.bookingCalendarConflictsCaller);
+  const canCheckBookingConflicts = () => bookingCalendarConflictsAvailable && opts.bookingCalendarConflictsCaller !== undefined;
+  let noteMarkdownImportAvailable = false;
+  const noteMarkdownImport = createNoteMarkdownImport(doc, opts.noteMarkdownImportCallers);
+  const canImportNotes = () => noteMarkdownImportAvailable && !!opts.noteMarkdownImportCallers
+    && sources.some(source => source.id === RECUED_BUILTIN_SOURCE_ID('note') && source.write_capable && source.source_kind === 'builtin');
   let defaultsByKind: Partial<Record<WorkEntityKind, string>> = {};
   let workEntities: WorkEntity[] = [];
   // Bumped on each work-entity edit-dialog open; a fetch that resolves after a
@@ -7067,7 +7988,9 @@ export const bootstrapDataRoute = (
     && explorerSelectedSlug === sourceDetour.destination.collectionSlug && explorerDetail?.record_id === sourceDetour.destination.recordId ? sourceDetour : null;
   const activeMailWork = () => mailWorkReturn && activeTab === mailWorkReturn.kind
     && (mailWorkReturn.opening || workEntityState.dialog && (workEntityState.dialog.mode === 'create' || workEntityState.dialog.entity_id === mailWorkReturn.createdId)) ? mailWorkReturn : null;
-  type CalendarWorkOrigin = { kind: 'task' | 'note'; createdId?: string; hash: string; scrollTop: number; projectReturn: ProjectChildReturn | null; searchReturn: typeof workSearchReturn; attempted: boolean; opening?: boolean; focus?: string };
+  type CalendarWorkOrigin = { kind: 'task' | 'note'; createdId?: string; hash: string; scrollTop: number;
+    projectReturn: ProjectChildReturn | null; searchReturn: typeof workSearchReturn; attempted: boolean; opening?: boolean;
+    focus?: string; deadlineEvent?: ReminderEventReference; followUp?: CalendarFollowUpRef; entryHref?: string };
   let calendarWorkReturn: CalendarWorkOrigin | null = null;
   let pendingCalendarWorkRestore: { origin: CalendarWorkOrigin; navigation: number; recordId: string; slug: string } | null = null;
   const activeCalendarWork = () => calendarWorkReturn && activeTab === calendarWorkReturn.kind
@@ -7085,16 +8008,22 @@ export const bootstrapDataRoute = (
   const activeContactWork = () => contactWorkReturn && activeTab === contactWorkReturn.kind && relatedWorkReturn === contactWorkReturn.related
     && (contactWorkReturn.opening || workEntityState.dialog && (workEntityState.dialog.mode === 'create'
       || workEntityState.dialog.entity_id === contactWorkReturn.createdId)) ? contactWorkReturn : null;
-  type RecoveredDraftReturn = { origin: DraftOrigin; kind: 'task' | 'note'; draftId: string; sequence: number; navigation: number; busy: boolean; check: number; error?: string; prepared?: { checked: CheckedDraftOrigin; mailRecord?: CollectionRecord } };
+  type RecoveredDraftReturn = { origin: DraftOrigin; kind: 'task' | 'note'; draftId: string; sequence: number; navigation: number; busy: boolean; check: number; error?: string; deadlineEvent?: ReminderEventReference; prepared?: { checked: CheckedDraftOrigin; mailRecord?: CollectionRecord } };
   let recoveredDraftReturn: RecoveredDraftReturn | null = null;
+  const taskDeadlineEvent = () => activeCalendarWork()?.deadlineEvent ?? recoveredDraftReturn?.deadlineEvent;
   const activeRecoveredDraftReturn = () => recoveredDraftReturn && activeTab === recoveredDraftReturn.kind
     && workEntityState.dialog?.mode === 'create' && workEntityDialogOpenSeq === recoveredDraftReturn.sequence
     && navigationGeneration === recoveredDraftReturn.navigation
     && (activeTab === 'note' ? noteDraft.id() : workDrafts.task.id()) === recoveredDraftReturn.draftId ? recoveredDraftReturn : null;
+  const taskMeetingFollowUp = () => {
+    const origin = activeRecoveredDraftReturn()?.origin;
+    return activeCalendarWork()?.followUp ?? (origin?.kind === 'calendar' ? origin.followUp : undefined);
+  };
   let noteTaskCreated: { note: Extract<WorkEntity, { _kind: 'note' }>; task: Extract<WorkEntity, { _kind: 'task' }> } | null = null;
   type DuplicateContext = { original: DuplicateEntity; createdId?: string; attempted: boolean };
   let duplicateContext: DuplicateContext | null = null;
   let duplicatePreparing: number | null = null;
+  let noteCopyVisit: { abort: AbortController; current: () => boolean } | undefined;
   const activeDuplicate = () => duplicateContext && workEntityState.kind === duplicateContext.original._kind
     && workEntityState.dialog && (workEntityState.dialog.mode === 'create'
       || workEntityState.dialog.entity_id === duplicateContext.createdId) ? duplicateContext : null;
@@ -7106,18 +8035,139 @@ export const bootstrapDataRoute = (
     busy: duplicatePreparing === workEntityDialogOpenSeq,
     ...(activeDuplicate() ? { from: activeDuplicate()!.original.title || (workEntityState.kind === 'note' ? 'Untitled note' : 'Untitled task') } : {}),
   });
+  type ProjectListOrigin = {
+    hash: string; id: string; scrollTop: number;
+    query: string; sourceId: string | null; sphere: typeof dataSphere;
+  };
+  let projectListOrigin: ProjectListOrigin | null = null;
   let projectWork: ProjectWork | null = null;
   let projectViewLoad: Promise<void> | undefined;
   let projectInteraction = 0;
   let projectEditing = false;
+  let workFilesVisit: { abort: AbortController; current: () => boolean } | undefined;
+  let projectTimeVisit: { abort: AbortController; current: () => boolean; refreshForecast?: () => void } | undefined;
+  let projectConversationVisit: { abort: AbortController; current: () => boolean } | undefined;
+  let taskUpdateVisit: { abort: AbortController; current: () => boolean } | undefined;
+  const trackWorkMutation = <Args extends unknown[], Result>(call: (...args: Args) => Promise<Result>) =>
+    async (...args: Args): Promise<Result> => {
+      opaqueMutationsInFlight++;
+      try { return await call(...args); }
+      finally { opaqueMutationsInFlight--; }
+    };
+  const openWorkFiles = <Address>(
+    owner: WorkEntityFilesOwner<Address>, callers: WorkEntityFilesCallers<Address> | undefined,
+    target: HTMLElement, ownerCurrent: () => boolean, returnFocus: () => void,
+  ): void => {
+    const preview = opts.filePreviewCallers;
+    if (!preview || !callers || workFilesVisit || hasDataInFlightWork()) return;
+    const navigation = navigationGeneration;
+    const current = () => !disposed && activeLens === 'data' && navigationGeneration === navigation
+      && !pendingWorkEntityDialogOpen && ownerCurrent();
+    if (!current()) return;
+    const visit = { abort: new AbortController(), current };
+    workFilesVisit = visit;
+    target.focus({ preventScroll: true });
+    void openWorkEntityFilesDialog(doc, owner, {
+      preview, callers: { ...callers, attach: trackWorkMutation(callers.attach), detach: trackWorkMutation(callers.detach) },
+      ...(opts.fileListCaller ? { savedFiles: opts.fileListCaller } : {}),
+    }, visit.abort.signal).finally(() => {
+      if (workFilesVisit !== visit) return;
+      workFilesVisit = undefined;
+      if (current() && doc.activeElement === doc.body) returnFocus();
+    });
+  };
+  const addMailTaskUpdate = async (email: ReminderMailReference, subject: string, selected: () => boolean): Promise<string | null> => {
+    const add = opts.taskMailUpdateCaller, list = opts.workEntityListCaller;
+    if (!add || !list || taskUpdateVisit || hasDataInFlightWork()) return null;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'mail' && selected();
+    if (!current()) return null;
+    const visit = { abort: new AbortController(), current };
+    taskUpdateVisit = visit;
+    try {
+      return await openTaskMailUpdate(doc, email, subject, { add: trackWorkMutation(add), list, signal: visit.abort.signal });
+    } finally { if (taskUpdateVisit === visit) taskUpdateVisit = undefined; }
+  };
+  const linkSelectedMailToProject = async (email: ProjectConversationMailRef, selected: () => boolean): Promise<string | null> => {
+    const callers = opts.projectConversationCallers, search = opts.workEntitySearchCaller, get = opts.workEntityGetCaller;
+    if (!callers || !search || !get || projectConversationVisit || hasDataInFlightWork()) return null;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'mail' && selected();
+    if (!current()) return null;
+    const visit = { abort: new AbortController(), current };
+    projectConversationVisit = visit;
+    try {
+      return await openLinkConversationToProject(doc, email, {
+        search, get, link: trackWorkMutation(callers.link), signal: visit.abort.signal,
+      });
+    } finally { if (projectConversationVisit === visit) projectConversationVisit = undefined; }
+  };
+  const openProjectConversations = async (): Promise<void> => {
+    const work = projectWork, callers = opts.projectConversationCallers, conversation = opts.mailMessageCallers?.conversation;
+    if (!work || !callers || !conversation || !opts.collectionGetCaller || projectConversationVisit || hasDataInFlightWork()) return;
+    const navigation = navigationGeneration;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'project' && projectWork === work
+      && navigationGeneration === navigation && workEntityState.dialog?.entity_id === work.project.id
+      && !pendingWorkEntityDialogOpen && !projectEditing;
+    if (!current()) return;
+    const visit = { abort: new AbortController(), current };
+    projectConversationVisit = visit;
+    try {
+      const opened = await openProjectConversationsDialog(doc, work.project, {
+        callers: { ...callers, unlink: trackWorkMutation(callers.unlink) },
+        prepareOpen: async email => {
+          const [page, result] = await Promise.all([
+            conversation({ ...email, expected_incarnation: email.conversation.incarnation, expected_thread_id: email.conversation.thread_id }),
+            getExplorerRecord({ platform: 'mail', slug: email.slug, record_id: email.record_id }),
+          ]);
+          const record = result.record, single = email.conversation.single_message;
+          if (!record || page.slug !== email.slug || page.incarnation !== email.conversation.incarnation
+            || page.thread_id !== email.conversation.thread_id || page.anchor.record_id !== email.record_id
+            || record.record_id !== email.record_id || record.source_id !== page.anchor.source_id
+            || record.received_at !== page.anchor.received_at
+            || single && (record.source_id !== single.source_id || record.received_at !== single.received_at)) {
+            throw new Error('The linked conversation changed. Refresh the project’s conversations.');
+          }
+          return record;
+        },
+        signal: visit.abort.signal,
+      });
+      if (!current()) return;
+      if (!opened) { if (doc.activeElement === doc.body) focusProjectAttention('conversations'); return; }
+      const { email, record } = opened;
+      await selectTab('mail', false, email.slug, false, undefined, true);
+      if (disposed || navigationGeneration !== navigation + 1 || (activeTab as DataTabId) !== 'mail') return;
+      explorerSelectedSlug = email.slug; explorerDetail = { record_id: email.record_id, record, loading: false };
+      syncDataHash(true);
+      await mailMessageSurface.open(email);
+    } finally { if (projectConversationVisit === visit) projectConversationVisit = undefined; }
+  };
+  const projectTransfer = opts.projectCopyCallers?.transfer;
+  const contactRecipientGroups = createContactRecipientGroups(doc,
+    opts.contactRecipientGroupCallers && opts.contactListCaller && opts.contactGetCaller ? {
+      groups: opts.contactRecipientGroupCallers, contacts: opts.contactListCaller, contact: opts.contactGetCaller,
+      openMail: request => mailMessageSurface.openCreate(request),
+    } : undefined);
   const projectCopyDialog = createProjectCopyDialog(doc, opts.projectCopyCallers ? {
     source: opts.projectCopyCallers.source,
-    create: async args => {
-      opaqueMutationsInFlight++;
-      try { return await opts.projectCopyCallers!.create(args); }
-      finally { opaqueMutationsInFlight--; }
-    },
+    create: trackWorkMutation(opts.projectCopyCallers.create),
+    ...(projectTransfer ? { transfer: { ...projectTransfer, create: trackWorkMutation(projectTransfer.create) } } : {}),
   } : undefined);
+  const projectReplanDialog = createProjectReplanDialog(doc, opts.projectReplanCallers ? {
+    review: opts.projectReplanCallers.review,
+    apply: trackWorkMutation(opts.projectReplanCallers.apply),
+  } : undefined);
+  const projectWorkHoldDialog = createProjectWorkHoldDialog(doc, opts.projectWorkHoldCallers ? {
+    ...opts.projectWorkHoldCallers, apply: trackWorkMutation(opts.projectWorkHoldCallers.apply),
+  } : undefined);
+  const projectDatePlanDialog = createProjectDatePlanDialog(doc, opts.projectDatePlanCallers ? {
+    read: opts.projectDatePlanCallers.read,
+    save: trackWorkMutation(opts.projectDatePlanCallers.save),
+  } : undefined);
+  const projectCloseoutDialog = createProjectCloseoutDialog(doc, opts.projectCloseoutCallers ? {
+    ...opts.projectCloseoutCallers,
+    apply: trackWorkMutation(opts.projectCloseoutCallers.apply),
+  } : undefined);
+  const taskDeadlineDialog = createTaskDeadlineReview(doc, opts.taskDeadlineCallers);
+  const taskDuplicatesDialog = createTaskDuplicatesDialog(doc, opts.taskDuplicateCallers);
   type ProjectChildReturn = { attention?: true; focus?: string; kind: 'task' | 'note' | 'commitment'; id?: string; linking?: true; hash: string; scrollTop: number; page: WorkEntityPageState; entities: WorkEntity[]; total: number };
   let projectChildReturn: ProjectChildReturn | null = null;
   let pendingProjectRestore: { key: string; scrollTop: number } | null = null;
@@ -7130,6 +8180,7 @@ export const bootstrapDataRoute = (
   let commitmentDiscardToReader = false;
   let commitmentReader = createCommitmentReaderContinuity();
   let commitmentContactLabels: Record<string, string> = {};
+  let bookingContactLabels: Readonly<Record<string, string>> = {};
   const commitmentChat = createCommitmentChat({ get: opts.workEntityGetCaller,
     href: () => doc.defaultView?.location?.href ?? doc.URL ?? '', open: opts.onAskCommitment, status: opts.recordChatStatus,
     beforeLeave: () => mailMessageSurface.beforeLeave(), changed: () => { if (!disposed) render(); },
@@ -7250,6 +8301,23 @@ export const bootstrapDataRoute = (
     sources: () => opts.workEntitySourceListCaller!(),
     ...(opts.workEntitySearchCaller ? { search: opts.workEntitySearchCaller } : {}),
     ...(opts.workEntityGetCaller ? { get: (args: { kind: 'note'; id: string }) => opts.workEntityGetCaller!(args) } : {}) });
+  let bridgeClipReview = opts.initialBridgeNoteClip ? {
+    ...opts.initialBridgeNoteClip,
+    busy: false,
+    clip: undefined as BridgeNoteClip | undefined,
+    error: '',
+  } : undefined;
+  let bridgeClipCreateSequence: number | undefined;
+  const renderBridgeClipReview = (): string => {
+    if (!bridgeClipReview || workEntityState.dialog) return '';
+    const { busy, clip, error } = bridgeClipReview;
+    if (busy) return '<p role="status">Opening browser selection…</p>';
+    return `<section aria-label="Browser selection">
+      <p role="${error ? 'alert' : 'status'}">${e(error || 'A browser selection is ready to review.')}</p>
+      <button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="review-bridge-clip">${clip ? 'Choose a note' : error ? 'Retry' : 'Open selection'}</button>
+      <button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="discard-bridge-clip">Dismiss</button>
+    </section>`;
+  };
   const checkPassage = async (passage: ReaderPassage, current: () => boolean) => {
     const subject = passageSubject();
     if (!subject || subject.key !== passage.key || !current()) return null;
@@ -7366,6 +8434,10 @@ export const bootstrapDataRoute = (
   let noteDiscardToReader = false;
   let taskCompletionNotice: string | null = null;
   let taskCompletionPending: { id: string; sequence: number } | null = null;
+  let taskEvidenceOverlay: { abort: AbortController; current: () => boolean } | undefined;
+  let taskRepeatOverlay: { abort: AbortController; current: () => boolean } | undefined;
+  let taskEvidencePage: { sequence: number; loading: boolean; error?: string } | undefined;
+  let taskUpdatesPage: { sequence: number; loading: boolean; error?: string } | undefined;
   let workEntityDiscardGuardOpen = false;
   let workEntityDiscardReturnFocus:
     | { kind: 'close' | 'cancel' | 'field' | 'form'; field?: string }
@@ -7376,7 +8448,23 @@ export const bootstrapDataRoute = (
   let loadedBookingListScope: string | null = null;
   let taskViewFilters: TaskViewFilters = opts.savedView?.definition.tab === 'task'
     ? opts.savedView.definition.task_filters ?? DEFAULT_TASK_VIEW_FILTERS : DEFAULT_TASK_VIEW_FILTERS;
-  let taskFiltersOpen = taskViewFilters.completion !== 'all' || taskViewFilters.due !== 'all';
+  let taskFiltersOpen = false;
+  let taskSelectionOpen = false;
+  const focusTaskListToggle = (action: 'toggle-task-filters' | 'toggle-task-selection'): void => {
+    routeRoot.querySelector<HTMLElement>(`[data-action="${action}"]`)?.focus({ preventScroll: true });
+  };
+  let noteListPanel: NoteListLayout['panel'] = null;
+  const scopedFiltersOpen = { booking: false, commitment: false, project: false };
+  type ScopedWorkListKind = keyof typeof scopedFiltersOpen;
+  const isScopedWorkList = (kind: DataTabId | undefined): kind is ScopedWorkListKind =>
+    kind === 'booking' || kind === 'commitment' || kind === 'project';
+  let reopenCommitmentFilters = false;
+  const focusScopedWorkFilters = (kind: ScopedWorkListKind): void => {
+    focusListTarget(routeRoot.querySelector<HTMLElement>(`[data-action="toggle-${kind}-filters"]`));
+  };
+  const focusNoteListToggle = (panel: NonNullable<NoteListLayout['panel']>): void => {
+    routeRoot.querySelector<HTMLElement>(`[data-action="toggle-note-${panel}"]`)?.focus({ preventScroll: true });
+  };
   let commitmentViewFilters: CommitmentViewFilters = opts.savedView?.definition.tab === 'commitment'
     ? opts.savedView.definition.commitment_filters ?? DEFAULT_COMMITMENT_VIEW_FILTERS : DEFAULT_COMMITMENT_VIEW_FILTERS;
   let commitmentListFilter = { ...commitmentViewFilters };
@@ -7397,7 +8485,14 @@ export const bootstrapDataRoute = (
     ready: () => !loading && taskListSearch === workEntityState.search_query.trim(),
     get: opts.workEntityGetCaller, listSources: opts.workEntitySourceListCaller, search: opts.workEntitySearchCaller,
     complete: opts.taskMarkDoneCaller, update: opts.workEntityUpsertCaller,
+    ...(opts.taskDateBatchCallers ? { dateBatches: {
+      doc, callers: opts.taskDateBatchCallers,
+      available: () => taskDateBatchAvailable && activeLens === 'data' && activeTab === 'task',
+    } } : {}),
     contactList: opts.contactListCaller, contactGet: opts.contactGetCaller,
+    ...(opts.taskHandoffCallers?.batch && opts.contactListCaller ? {
+      handoff: (tasks, signal) => openTaskHandoffBatchDialog(doc, tasks, opts.taskHandoffCallers!.batch!, opts.contactListCaller!, signal),
+    } : {}),
     render: () => render(),
     selectionStarted: retireTaskListReads,
     begin: retireTaskListReads,
@@ -7432,7 +8527,7 @@ export const bootstrapDataRoute = (
     && activeTab === 'booking' && bookingListOrigin !== null && bookingDetailId !== null;
   type BookingReaderReturn = { parent: BookingReaderReturn | null; response: WorkEntityGetRpcResponse; hash: string;
     state: WorkEntityPageState; entities: WorkEntity[]; total: number; errors: typeof errors;
-    position: BookingReaderPosition; target: { kind: 'contact' | 'booking'; id: string };
+    labels: typeof bookingContactLabels; position: BookingReaderPosition; target: { kind: 'contact' | 'booking'; id: string };
     search: typeof workSearchReturn; lifecycle: typeof bookingLifecycleFilter; list: BookingListOrigin | null; scope: string | null };
   let bookingReaderReturn: BookingReaderReturn | null = null;
   const focusBooking = (key: string, reveal = false): void => {
@@ -7448,6 +8543,7 @@ export const bootstrapDataRoute = (
   });
   const bookingChat = createWorkRecordChat({ get: opts.workEntityGetCaller, href: () => doc.defaultView?.location?.href ?? doc.URL ?? '',
     open: opts.onAskBooking, status: opts.recordChatStatus, beforeLeave: () => mailMessageSurface.beforeLeave(), changed: () => { if (!disposed) render(); } });
+  let bookingIntakeRead: { controller: AbortController; current(): boolean } | undefined;
   let bookingManageLinkBusy = false;
   let bookingManageLinkNotice: { kind: 'ok' | 'error'; text: string } | null = null;
   const resetBookingManageLinkState = (): void => {
@@ -7481,6 +8577,9 @@ export const bootstrapDataRoute = (
   let pendingLoadedContactEmail: string | null = null;
   let contactSearch = opts.savedView?.definition.tab === 'contact' ? opts.savedView.definition.query : '';
   let contactPreviewSelection: { email: string; query: string } | null = null;
+  let contactListPanel: ContactListPanel | null = null;
+  let contactSourcesOpen = false;
+  let openContactSourceErrors = new Set<string>();
   let contactDialog: ContactDialogState | null = null;
   let contactDialogReturnFocus:
     | { kind: 'create' }
@@ -7494,6 +8593,11 @@ export const bootstrapDataRoute = (
   let formResponses: FormResponseListItem[] = [];
   let formResponseNextCursor: FormResponseListCursor | null = null;
   let formResponseListVersion = 0;
+  let formResponseFilters = EMPTY_FORM_RESPONSE_FILTERS;
+  let formResponseFormChoices: readonly FormResponseFormChoice[] | null = null;
+  let formResponseFiltersOpen = false;
+  let filteringFormResponses = false;
+  let formResponseHasLoadedMore = false;
   let loadingMoreFormResponses = false;
   let formResponseLoadMoreQueued = false;
   let pendingFormResponseLoadMoreFocus = false;
@@ -7522,7 +8626,7 @@ export const bootstrapDataRoute = (
     control: FormResponseEditorControl;
   } | null = null;
   let savingFormResponse = false;
-  let formResponseSaveError: string | null = null;
+  let formResponseSaveError: FormResponseSaveError | null = null;
   let exportingFormResponseFormat: 'json' | 'csv' | null = null;
   // Mutations without their own rendered busy state (deletes and the shared
   // run modal) still need to participate in the server-switch safety fence.
@@ -7541,6 +8645,12 @@ export const bootstrapDataRoute = (
   // flow-20 — contact drill-down timeline (own-it Contacts tab), separate
   // from the mirror-tab `timeline` above.
   let contactDetail: ContactDetailState | null = null;
+  let contactInteractionDialog: AbortController | undefined;
+  const closeContactInteraction = (): void => {
+    const dialog = contactInteractionDialog;
+    contactInteractionDialog = undefined;
+    dialog?.abort();
+  };
   const contactActivity = createContactActivity({
     call: opts.timelineCaller, now: opts.now ?? Date.now,
     memory: contactActivityMemory(opts.searchContinuityOwner ?? {}),
@@ -7553,15 +8663,15 @@ export const bootstrapDataRoute = (
         render();
       }
     },
-    renderEntries: (entries, heading) => renderTimelineSection(entries, (opts.now ?? Date.now)(), entry => {
+    renderEntries: (entries, heading, canChangeInteractions) => renderTimelineSection(entries, (opts.now ?? Date.now)(), entry => {
       const id = runIdFromTimelinePayload(entry.payload); return id !== null ? runHref(id) : null;
-    }, entry => summarizePayload(entry.payload), heading),
+    }, entry => summarizePayload(entry.payload), heading, canChangeInteractions ? renderContactInteractionActions : undefined),
   });
   const rememberContactActivity = (): void => {
     if (activeLens === 'data' && activeTab === 'contact' && contactDetail?.email === contactActivity.email())
       contactActivity.capture(routeRoot, workSearchScrollHost(), doc.activeElement);
   };
-  const suspendContactActivity = (): void => { rememberContactActivity(); contactActivity.close(); };
+  const suspendContactActivity = (): void => { closeContactInteraction(); rememberContactActivity(); contactActivity.close(); };
   let sphereControl: ReturnType<typeof mountSpherePlacement> | undefined;
   let dataSphere: 'all' | 'personal' | 'professional' | 'unsorted' = 'all';
   let facetKey = ''; let facetGeneration = 0; let facetsLoading = false; let facetError = '';
@@ -7589,6 +8699,9 @@ export const bootstrapDataRoute = (
       .find(button => button.getAttribute(DATA_ROUTE_CONTACT_EMAIL_ATTR) === email)?.focus({ preventScroll: true });
   };
   const contactPreviewElement = () => routeRoot.querySelector<HTMLElement>(`[${CONTACT_PREVIEW_ATTR}]`);
+  const focusContactTool = (action: string): void => {
+    focusListTarget(routeRoot.querySelector<HTMLElement>(`[${CONTACT_LIST_TOOLS_ATTR}] [${DATA_ROUTE_ACTION_ATTR}="${action}"]`));
+  };
   const focusContactList = (email: string, action = 'open-contact-detail'): void => {
     const buttons = Array.from(routeRoot.querySelectorAll<HTMLElement>(
       `[${DATA_ROUTE_CONTACT_EMAIL_ATTR}]`,
@@ -7655,7 +8768,14 @@ export const bootstrapDataRoute = (
   let fileLifecycle: FileLifecyclePanelState | undefined;
   let fileLifecycleGeneration = 0;
   let fileLifecycleNotice = "";
+  const fileDownloadLinks = createFileDownloadLinksDialog(doc, opts.fileDownloadLinkCallers);
+  const activeFileDownloadLinks = createActiveFileDownloadLinksDialog(doc, opts.fileDownloadLinkCallers);
+  const fileDownloadSet = createFileDownloadSetDialog(doc, opts.fileDownloadLinkCallers?.createSet);
+  const fileRecipeBatches = createFileRecipeBatchDialog(doc, opts.fileRecipeBatchCallers, opts.filePreviewCallers);
+  const fileVersionCompare = createFileVersionCompareDialog(doc, opts.fileVersionCompareCallers);
+  const fileVersionRequest = createFileVersionRequestDialog(doc, opts.fileVersionRequestCallers, opts.filePreviewCallers);
   let fileVersionUploadAbort: AbortController | undefined;
+  let cloudFileReview: { controller: AbortController; current: () => boolean } | undefined;
   let showArchivedFiles = false;
   let errors: DataLoadErrors = {};
   let loadGeneration = 0;
@@ -7666,6 +8786,46 @@ export const bootstrapDataRoute = (
     ...(opts.serverTimeZone ? { timeZone: opts.serverTimeZone } : {}), ...(opts.now ? { now: opts.now } : {}),
     changed: () => render(),
   });
+  const taskReadyReminder = createTaskReadyReminder(opts.reminderCallers?.taskReady, () => render());
+  let taskHandoff: { binding: string; panel: ReturnType<typeof createTaskHandoffPanel> } | undefined;
+  const mountTaskHandoff = () => {
+    const slot = routeRoot.querySelector('[data-task-handoff-slot]');
+    const entity = workEntityDialogEntity, callers = opts.taskHandoffCallers;
+    if (!slot || entity?._kind !== 'task' || !callers) {
+      taskHandoff?.panel.dispose();
+      taskHandoff = undefined;
+      return;
+    }
+    const binding = JSON.stringify([navigationGeneration, workEntityDialogOpenSeq, entity.id, entity.created_at, entity.done]);
+    if (taskHandoff?.binding !== binding) {
+      taskHandoff?.panel.dispose();
+      taskHandoff = { binding, panel: createTaskHandoffPanel(doc, entity.id, {
+        callers,
+        ...(opts.contactListCaller ? { contacts: opts.contactListCaller } : {}),
+        ...(entity.completion_evidence && opts.taskMarkDoneCaller ? {
+          reviewCompletion: (opener, handoff) => openTaskEvidence(opener, { handoff }),
+        } : {}),
+        accepted: contactId => {
+          const before = workEntityDialogEntity, get = opts.workEntityGetCaller;
+          if (!get || before?._kind !== 'task' || before.assigned_contact_id === contactId) return;
+          void get({ kind: 'task', id: entity.id }).then(reply => {
+            const task = reply.entity;
+            if (disposed || taskHandoff?.binding !== binding || workEntityDialogEntity !== before || taskMode !== 'read'
+              || task?._kind !== 'task' || task.id !== before.id || task.source_id !== before.source_id || task.created_at !== before.created_at) return;
+            workEntityDialogEntity = task;
+            workEntityState = openEditDialogTransition(workEntityState, task, getCanonicalSchema('task'));
+            workEntities = workEntities.map(row => row._kind === 'task' && row.id === task.id ? task : row);
+            bindWorkReading(task, taskReader, taskFind, true);
+            bindTaskRelated(task, { source_freshness: reply.source_freshness });
+            render(); captureWorkEntityDialogBaseline();
+            void taskRelated.load();
+            loadWorkEntityTimeline('task', task.id, workEntityDialogOpenSeq);
+          }).catch(() => {});
+        },
+      }) };
+    }
+    slot.replaceWith(taskHandoff.panel.host);
+  };
   const workReminderContext = (record: Extract<WorkEntity, { _kind: 'task' | 'commitment' }>) => {
     const navigation = navigationGeneration, sequence = workEntityDialogOpenSeq, reference = reminderRecordReference(record);
     return { visit: JSON.stringify([navigation, sequence]), current: () => {
@@ -7696,6 +8856,7 @@ export const bootstrapDataRoute = (
   let refreshTaskBlockers = false;
   const taskBlockerSources = new Map<string, import('@recued/contracts').WorkEntitySourceFreshness>();
   const taskBlockers = createTaskBlockers({ get: opts.workEntityGetCaller, sources: () => sources,
+    refreshCommitments: () => { if (!hasDataInFlightWork()) pendingLoadPromise = refreshActive(true); },
     ownerStatus: id => { const task = workEntities.find(entity => entity._kind === 'task' && entity.id === id);
       return task ? taskSourceStatus(task.source_id, taskBlockerSources.get(task.source_id), sources, Date.now()) : { current: false }; },
     canOpen: () => !workEntityState.dialog && !hasDataInFlightWork(),
@@ -7835,6 +8996,8 @@ export const bootstrapDataRoute = (
     commitmentFilters: CommitmentViewFilters; commitmentAppliedFilters: CommitmentViewFilters; commitmentAppliedSearch: string;
     listScrollTop?: number;
     linkedRecord?: { kind: 'contact' | 'project' | 'task'; id: string; key: string };
+    scheduledBlock?: LinkedCalendarEvent;
+    pinnedMail?: ReminderMailReference;
     todayReturn: ReturnType<TaskBlockerNavigation['snapshot']>; taskDependency?: string; source?: TaskNoteSource; workLink?: WorkRecordLink;
   };
   let relatedWorkReturn: RelatedWorkOrigin | null = null;
@@ -7865,6 +9028,25 @@ export const bootstrapDataRoute = (
     if (mode !== 'read') return null;
     return { kind: activeTab, id: entity.id };
   };
+  const canDeleteLocalWork = (entity: WorkEntity): boolean => {
+    if ((entity._kind !== 'task' && entity._kind !== 'note') || !deletedWorkAvailable || !opts.workEntityDeleteCaller
+      || entity.source_id !== RECUED_BUILTIN_SOURCE_ID(entity._kind) || entity.sync_state !== 'live'
+      || entity.deleted_at != null || entity.pending_write) return false;
+    if (entity._kind === 'task' && (entity.repeat_series || entity.source_extension_blob?.kind === 'recued_reminder')) return false;
+    return sources.some(source => source.id === entity.source_id && source.source_kind === 'builtin'
+      && source.write_capable && source.sync_posture !== 'read_through');
+  };
+  const followUpMailReference = (entity: WorkEntity | null | undefined, slug: string, recordId: string) => {
+    if (entity?._kind !== 'task') return undefined;
+    const ref = readReminderMailReference(entity.source_extension_blob?.[REMINDER_FOLLOW_UP_MAIL_KEY]);
+    return ref?.slug === slug && ref.record_id === recordId ? ref : undefined;
+  };
+  const readPinnedMailMessage = async (record: CollectionRecord | null, ref: ReminderMailReference): Promise<MailMessageSnapshot> => {
+    const get = opts.mailMessageCallers?.get;
+    if (!record || record.record_id !== ref.record_id || record.source_id !== ref.source_id || record.received_at !== ref.received_at || !get)
+      throw new Error('This email was removed or replaced. Open Mail to review the conversation.');
+    return get({ slug: ref.slug, record_id: ref.record_id, expected_reminder_ref: ref });
+  };
   const workLinkPreviews = createWorkLinkPreviewSurface({ root: routeRoot, document: doc,
     owner: () => {
       const active = activeWorkReader(), entity = workEntityDialogEntity;
@@ -7872,7 +9054,12 @@ export const bootstrapDataRoute = (
         ? { kind: entity._kind, binding: JSON.stringify([navigationGeneration, readingRecord(entity)]) } : null;
     },
     href: () => doc.defaultView?.location.href ?? doc.URL,
-    readers: { ...(opts.collectionGetCaller ? { source: opts.collectionGetCaller } : {}), ...(opts.contactGetCaller ? { contact: id => opts.contactGetCaller!({ email: id }) } : {}),
+    readers: { ...(opts.collectionGetCaller ? { source: async (args) => {
+      const ref = args.platform === 'mail' ? followUpMailReference(workEntityDialogEntity, args.slug, args.record_id) : undefined;
+      const result = await opts.collectionGetCaller!(args);
+      if (ref) await readPinnedMailMessage(result.record, ref);
+      return result;
+    } } : {}), ...(opts.contactGetCaller ? { contact: id => opts.contactGetCaller!({ email: id }) } : {}),
       ...(opts.workEntityGetCaller ? { work: (kind, id) => opts.workEntityGetCaller!({ kind, id }) } : {}) },
     blocked: () => hasDataInFlightWork() || pendingWorkEntityDialogOpen !== null,
     find: kind => {
@@ -7880,6 +9067,55 @@ export const bootstrapDataRoute = (
       if (trigger) (kind === 'note' ? noteFind : taskFind).handleAction(`${kind}-find-open`, trigger);
     },
     open: (kind, trigger, target) => { if ('id' in target) void openWorkRecordLink(kind, trigger, target); else void openWorkNoteSource(kind, trigger, target); },
+  });
+  const taskTimeTask = () => {
+    const entity = workEntityDialogEntity;
+    if (!taskTimeAvailable || disposed || activeLens !== 'data' || activeTab !== 'task' || taskMode !== 'read'
+      || entity?._kind !== 'task' || workEntityState.dialog?.entity_id !== entity.id || entity.source_id !== RECUED_BUILTIN_SOURCE_ID('task')
+      || entity.sync_state !== 'live' || entity.deleted_at != null || entity.pending_write) return null;
+    return { task_id: entity.id, task_created_at: entity.created_at, title: entity.title, sequence: workEntityDialogOpenSeq };
+  };
+  const taskTime = opts.taskTimeCallers ? createTaskTimeSurface({
+    root: routeRoot, callers: opts.taskTimeCallers, current: taskTimeTask,
+    blocked: () => hasDataInFlightWork() || pendingWorkEntityDialogOpen !== null,
+  }) : undefined;
+  const taskScheduledTime = createTaskScheduledTime({ root: routeRoot, call: opts.workEntityLinkedFromCaller,
+    owner: () => {
+      const entity = workEntityDialogEntity;
+      if (disposed || activeLens !== 'data' || activeWorkReader()?.kind !== 'task' || entity?._kind !== 'task'
+        || entity.deleted_at != null || entity.sync_state === 'tombstoned' || entity.sync_state === 'orphaned') return null;
+      return { task: calendarTaskIdentity(entity), visit: navigationGeneration };
+    },
+    blocked: () => hasDataInFlightWork() || pendingWorkEntityDialogOpen !== null,
+    open: async (trigger, row) => {
+      const source = taskNoteSource(serializeSourceRecordAddress({ tab: 'calendar', collectionSlug: row.slug, recordId: row.record_id }), doc.URL);
+      if (!source) throw new Error('This calendar block could not be opened.');
+      await openWorkNoteSource('task', trigger, source, { scheduledBlock: row });
+    },
+  });
+  const currentCalendarMeeting = () => {
+    if (disposed || activeLens !== 'data' || activeTab !== 'calendar' || !explorerDetail?.record) return null;
+    const current = calendarEventSurface.recentSnapshot();
+    if (!current || current.ref.slug !== explorerSelectedSlug || current.snapshot.record.record_id !== explorerDetail.record_id) return null;
+    const ref = calendarFollowUpRef(current.ref, current.snapshot);
+    return ref ? { ref, startAt: current.snapshot.event.start_at, visit: navigationGeneration } : null;
+  };
+  const calendarFollowUps = createCalendarFollowUps({
+    root: routeRoot, call: opts.workEntityLinkedFromCaller, current: currentCalendarMeeting,
+  });
+  const calendarMeetingNotes = createCalendarMeetingNotes({
+    root: routeRoot, current: currentCalendarMeeting,
+    callers: opts.workEntitySourceListCaller && opts.workEntitySearchCaller && opts.workEntityGetCaller && opts.workEntityUpsertCaller
+      ? opts.calendarMeetingNoteCallers : undefined,
+    blocked: () => hasDataInFlightWork() || pendingWorkEntityDialogOpen !== null,
+    pickNote: async current => {
+      const destination = await selectionNotePicker.open(current, { localOnly: true, existingOnly: true });
+      if (destination?.existing) {
+        const { id, created_at } = destination.existing.note;
+        return { id, created_at };
+      }
+    },
+    openNote: (...args) => openCalendarMeetingNote(...args),
   });
   const workLinkedFrom = createWorkLinkedFrom({ root: routeRoot,
     openCalendar: (trigger, row, target) => openLinkedCalendarEvent(trigger, row, target),
@@ -8184,7 +9420,11 @@ export const bootstrapDataRoute = (
   };
   const showWorkListReader = (): boolean => workListReaderBreakpoint?.matches === true
     && activeWorkReader() !== null && activeWorkListReader() !== undefined;
-  let pendingWorkReaderListReturn: { kind: WorkReaderKind | 'booking'; id: string; scrollTop: number } | null = null;
+  const activeProjectListOrigin = (): ProjectListOrigin | null =>
+    !disposed && activeLens === 'data' && activeTab === 'project' && !projectEditing
+      && projectListOrigin !== null && projectWork?.project.id === projectListOrigin.id
+      && workEntityState.dialog?.entity_id === projectListOrigin.id ? projectListOrigin : null;
+  let pendingWorkReaderListReturn: { kind: WorkReaderKind | 'booking' | 'project'; id: string; scrollTop: number; preserveScroll?: boolean } | null = null;
   const workReaderCopy = createWorkReaderCopy({
     current: () => {
       const booking = bookingDetail?.entity;
@@ -8436,13 +9676,46 @@ export const bootstrapDataRoute = (
     explorerRecords = savedFiles.snapshot().files.map(savedFileRecord);
     render();
   });
-  const savedFilePreviewPane = opts.fileListCaller && opts.filePreviewCallers ? createSavedFilePreviewPane({
-    root: routeRoot, actionAttr: DATA_ROUTE_ACTION_ATTR, callers: opts.filePreviewCallers,
-    openFullSize: (target, opener) => openListedFilePreview(target, opener),
+  const savedFilePreviewCallers: FilePreviewCallers | undefined = opts.filePreviewCallers && {
+    ...opts.filePreviewCallers,
+    onPdfOcrSaved: file => {
+      if (disposed || activeLens !== 'data' || activeTab !== 'files') return;
+      savedFiles.update(file);
+      if (explorerSelectedSlug === SAVED_FILES_SLUG && !savedFiles.snapshot().unsupported) {
+        explorerRecords = savedFiles.snapshot().files.map(savedFileRecord);
+      }
+      if (explorerDetail?.record_id === file.file_id) void loadFileUsage(undefined, true);
+      else render();
+    },
+  };
+  const savedFilePreviewPane = opts.fileListCaller && savedFilePreviewCallers ? createSavedFilePreviewPane({
+    root: routeRoot, actionAttr: DATA_ROUTE_ACTION_ATTR, callers: savedFilePreviewCallers,
+    openFullSize: (target, opener, position) => openListedFilePreview(target, opener, position),
   }) : null;
   let explorerDetail: CollectionExplorerDetailState | null = null;
   let pendingMailRestore: MailInboxPosition | undefined;
+  let allInboxesSelected = opts.initialAllMailInboxes === true;
+  let allInboxesReturn: { key: string; scrollTop: number } | undefined;
+  let allInboxesNeedsRefresh = false;
+  const viewingAllInboxes = () => allInboxesSelected && activeLens === 'data' && activeTab === 'mail' && explorerDetail === null;
+  const allMailInboxes = createAllMailInboxes(opts.mailMessageCallers?.allInboxes, () => {
+    if (!disposed && viewingAllInboxes()) render();
+  });
+  const leaveAllInboxes = () => {
+    allInboxesSelected = false;
+    allInboxesReturn = undefined;
+    allInboxesNeedsRefresh = false;
+    allMailInboxes.cancel();
+  };
+  const allInboxesChip = (active: boolean): string =>
+    `<a class="col-explorer-instance-chip all-inboxes-chip${active ? ' is-active' : ''}" href="${ALL_INBOXES_HREF}"${active ? ' aria-current="page"' : ''}>All inboxes</a>`;
   let mailListScrollOverride: number | undefined;
+  let mailFiltersOpen = false;
+  const setMailFiltersOpen = (open: boolean): void => {
+    mailFiltersOpen = open;
+    render();
+    routeRoot.querySelector<HTMLElement>('[data-recued-data-action="mail-inbox-filters"]')?.focus({ preventScroll: true });
+  };
   const mailInbox = createMailInbox(opts.collectionListCaller, () => {
     const view = mailInbox.snapshot();
     if (disposed || activeLens !== 'data' || activeTab !== 'mail' || view?.slug !== explorerSelectedSlug) return;
@@ -8452,11 +9725,17 @@ export const bootstrapDataRoute = (
       explorerErrorRetryable = explorerError !== undefined;
     }
     render();
-  }, mailInboxMemory(opts.searchContinuityOwner ?? {}));
+  }, mailInboxMemory(opts.searchContinuityOwner ?? {}),
+  opts.mailMessageCallers?.inboxList && opts.mailMessageCallers.snooze ? {
+    list: opts.mailMessageCallers.inboxList, change: opts.mailMessageCallers.snooze,
+    canRefresh: (): boolean => activeLens === 'data' && activeTab === 'mail' && explorerDetail === null
+      && !mailBulk.holdsList() && !mailInbox.snapshot()?.returning,
+  } : undefined, opts.mailMessageCallers?.labels);
   const mailBulk = createMailBulkActions({
     view: () => {
       const inbox = mailInbox.snapshot();
-      if (activeLens !== 'data' || activeTab !== 'mail' || explorerDetail || !inbox || inbox.slug !== explorerSelectedSlug) return null;
+      if (activeLens !== 'data' || activeTab !== 'mail' || explorerDetail || !inbox
+        || inbox.slug !== explorerSelectedSlug || inbox.filters.folder === 'snoozed') return null;
       return { scope: JSON.stringify([inbox.slug, inbox.filters, dataSphere]), slug: inbox.slug,
         records: inbox.records.filter(row => facetIncludes({ collection: 'mail', id: `${inbox.slug}:${row.record_id}` })),
         ready: inbox.pages > 0 && !inbox.loading && !inbox.error && !explorerLoading && !loading };
@@ -8498,6 +9777,18 @@ export const bootstrapDataRoute = (
         && state.query === savedFileQueryInput.trim() && state.archived === showArchivedFiles;
     },
     usage: opts.fileUsageCaller, mutate: opts.fileMutateCaller,
+    recipe: opts.fileRecipeBatchCallers ? fileRecipeBatches.openReview : undefined,
+    share: opts.fileDownloadLinkCallers?.createSet ? (files, current) => {
+      fileDownloadSet.open(files, current, () =>
+        routeRoot.querySelector<HTMLElement>(`[${FILE_BATCH_FOCUS}="share"]`)?.focus({ preventScroll: true }),
+      () => {
+        const navigation = navigationGeneration;
+        void browseSavedFiles('search').then(() => {
+          if (!disposed && navigationGeneration === navigation)
+            routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="file-saved-query"]`)?.focus();
+        });
+      });
+    } : undefined,
     changed: () => render(),
     confirmed: id => { savedFiles.remove(new Set([id])); explorerRecords = explorerRecords.filter(row => row.record_id !== id); },
   });
@@ -8537,6 +9828,19 @@ export const bootstrapDataRoute = (
     tab: DataTabId;
     recordId: string;
   } | null = null;
+  const collectionReaderList = (): HTMLElement | null =>
+    routeRoot.querySelector?.<HTMLElement>(`[${COLLECTION_READER_LIST_ATTR}]`) ?? null;
+  const selectedReaderRow = `[${COLLECTION_RECORD_ID_ATTR}][aria-current="true"]`;
+  const revealReaderRow = (list: HTMLElement, row: HTMLElement | null): void => {
+    if (!row) return;
+    const bounds = list.getBoundingClientRect();
+    const item = row.getBoundingClientRect();
+    if (item.top < bounds.top + 4) list.scrollTop += item.top - bounds.top - 4;
+    else if (item.bottom > bounds.bottom - 4) list.scrollTop += item.bottom - bounds.bottom + 4;
+  };
+  const collectionReaderFocusTarget = (): HTMLElement | null =>
+    routeRoot.querySelector<HTMLElement>(`[${COLLECTION_DETAIL_HEADING_ATTR}]`)
+    ?? routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${COLLECTION_DETAIL_CLOSE_ACTION}"]`);
   let initialExplorerSlug =
     typeof opts.initialCollectionSlug === 'string'
     && opts.initialCollectionSlug.trim().length > 0
@@ -8555,9 +9859,12 @@ export const bootstrapDataRoute = (
       : null;
 
   const resetExplorerState = (): void => {
+    fileVersionRequest.dispose();
     mailInbox.cancel(); pendingMailRestore = undefined;
+    leaveAllInboxes();
     savedFiles.reset(); savedFileQueryInput = ''; savedFileReturn = pendingSavedFileRestore = null;
     calendarAgenda.cancel();
+    calendarNeedsReply.close();
     calendarAgendaReturn = null; pendingCalendarAgendaRestore = null;
     calendarEventSurface.reset();
     resetMailReader();
@@ -8590,8 +9897,17 @@ export const bootstrapDataRoute = (
   // `collection.*`/`data.*` resolver that a recipe could accidentally share.
   let recordsSeq = 0;
   let pendingRecordsTarget = opts.initialRecordsTarget;
-  let recordsListReturn: { hash: string; id: string; firstId: string; scrollTop?: number; scrollLeft?: number } | null = null;
+  let recordsDetailIncarnation: string | undefined;
+  let recordsListReturn: {
+    hash: string;
+    id: string;
+    firstId: string;
+    scrollTop?: number;
+    scrollLeft?: number;
+    layout: ReturnType<typeof recordsListLayout>;
+  } | null = null;
   let recordsInspectorReadId: string | null = null;
+  let recordsChangesSeq = 0;
   let savedRecordsSelection = opts.savedView?.definition.tab === 'records'
     ? { owner: opts.savedView.definition.owner, entity: opts.savedView.definition.entity }
     : opts.initialRecordsTarget ? {owner:opts.initialRecordsTarget.owner,entity:opts.initialRecordsTarget.entity} : null;
@@ -8599,6 +9915,7 @@ export const bootstrapDataRoute = (
     ...initialRecordsBrowseState(opts.savedView?.definition.tab === 'records' ? {
       ...(opts.savedView.definition.filters ? { filters: opts.savedView.definition.filters } : {}),
       ...(opts.savedView.definition.sort ? { sort: opts.savedView.definition.sort } : {}),
+      ...(opts.savedView.definition.group_by ? { group_by: opts.savedView.definition.group_by } : {}),
     } : {}),
     namespaces: [],
     globalQuota: null,
@@ -8612,6 +9929,7 @@ export const bootstrapDataRoute = (
     outboxOpen: false,
     outboxRefreshing: false,
     changes: null,
+    selectedReviewEventIds: [],
     changesOpen: false,
     changesRefreshing: false,
     reviewMark: null,
@@ -8631,10 +9949,38 @@ export const bootstrapDataRoute = (
     purgeConfirmation: '',
     purging: false,
     canDelete: opts.recordsDeleteCaller !== undefined,
+    canReviewChanges: opts.recordsChangeReviewCallers !== undefined,
     canExport: opts.recordsExportCaller !== undefined,
     canRetireEvents: opts.recordsOutboxRetireCaller !== undefined,
     canPurge: opts.recordsPurgeCaller !== undefined,
   };
+  let recordsFieldEditVisit: { abort: AbortController; current(): boolean; pending(): boolean } | undefined;
+  let recordsDuplicateVisit: typeof recordsFieldEditVisit;
+  const canReviewDuplicates = () => !!opts.recordsDuplicateCallers && recordsState.selectedNamespace?.state.state === 'ready'
+    && recordsState.kinds.some(kind => kind.kind === recordsState.selectedKind && kind.can_review_duplicates);
+  const editableRecordsFields = (scope: RecordsRecipeBatchScope) => {
+    const ns = recordsState.selectedNamespace;
+    if (!opts.recordsFieldEditCallers || ns?.state.state !== 'ready' || recordsState.selectedKind !== scope.entity
+      || recordsOwnerKey(ns.owner) !== recordsOwnerKey(scope.owner)) return [];
+    return ns.schema.entities[scope.entity]?.fields.filter(field => field.owner_editable === true && field.kind === 'string') ?? [];
+  };
+  const recordsRecipeBatch = createRecordsRecipeBatchPanel({
+    callers: opts.recordsRecipeBatchCallers,
+    window: doc.defaultView,
+    hasRecord: id => recordsState.records.some(row => row.id === id),
+    edit: {
+      available: scope => editableRecordsFields(scope).length > 0,
+      open: (scope, ids) => { void editSelectedRecords(scope, ids); },
+    },
+    paint: focus => {
+      if (disposed) return;
+      render();
+      focusRecordsRecipeBatchControl(routeRoot, focus, true);
+    },
+  });
+  let recordsTrashVisit: { abort: AbortController; current(): boolean; pending(): boolean } | undefined;
+  let recordsChangeReviewVisit: { abort: AbortController; current(): boolean; pending(): boolean } | undefined;
+  let recordsRelatedVisit: { abort: AbortController; current(): boolean; pending(): boolean } | undefined;
   const currentDecisionRef = (): CustomerDecisionRef | null => {
     const { selectedNamespace, selectedKind, detail } = recordsState;
     if (disposed || activeLens !== 'data' || activeTab !== 'records' || !detail || recordsInspectorReadId !== null
@@ -8645,6 +9991,56 @@ export const bootstrapDataRoute = (
   const customerDecisionWatch = createCustomerDecisionWatchEditor({
     document: doc, callers: opts.customerDecisionWatches, current: currentDecisionRef,
     restoreFocus: () => routeRoot.querySelector<HTMLElement>(`[data-action="${CUSTOMER_WATCH_ACTION}"]`)?.focus({ preventScroll: true }),
+  });
+  const inDocumentIntake = () => {
+    const namespace = recordsState.selectedNamespace;
+    return !disposed && activeLens === 'data' && activeTab === 'records'
+      && namespace?.owner.publisher === DOCUMENT_INTAKE_OWNER.publisher
+      && namespace.owner.pack_slug === DOCUMENT_INTAKE_OWNER.pack_slug && namespace.state.state === 'ready';
+  };
+  const currentDocumentIntakeTarget = (kind: string): DocumentUploadTarget | null => {
+    const { selectedKind, detail, detailIncarnation } = recordsState;
+    if (!inDocumentIntake() || recordsInspectorReadId !== null || selectedKind !== kind || !detail || !detailIncarnation) return null;
+    return { id: detail.id, incarnation: detailIncarnation };
+  };
+  const currentDocumentUploadTarget = (): DocumentUploadTarget | null =>
+    recordsState.detail?.status === 'missing' || recordsState.detail?.status === 'proposed'
+      || recordsState.detail?.status === 'received' && typeof recordsState.detail.file_ref === 'string'
+      ? currentDocumentIntakeTarget(DOCUMENT_INTAKE_ITEM) : null;
+  const documentChecklistDialog = createDocumentChecklistDialog({
+    document: doc, callers: opts.documentChecklistCallers, current: () => currentDocumentIntakeTarget('request'),
+    restoreFocus: () => routeRoot.querySelector<HTMLElement>(`[data-action="${DOCUMENT_CHECKLIST_ACTION}"]`)?.focus({ preventScroll: true }),
+  });
+  const monthlyDocumentDialog = createMonthlyDocumentDialog({
+    document: doc, callers: opts.monthlyDocumentCallers, current: inDocumentIntake,
+    openRecord: (kind, target) => {
+      void selectRecordsKind(kind).then(async () => {
+        if (!inDocumentIntake() || recordsState.selectedKind !== kind) return;
+        await openRecordsRecord(target.id, undefined, target.incarnation);
+        const opened = currentDocumentIntakeTarget(kind);
+        if (opened?.id === target.id && opened.incarnation === target.incarnation) {
+          syncDataHash(true);
+          focusRecordsDetailHeading();
+        }
+      });
+    },
+    restoreFocus: action => routeRoot.querySelector<HTMLElement>(`[data-action="${action}"]`)?.focus({ preventScroll: true }),
+  });
+  const documentUploadDialog = createDocumentUploadDialog({
+    document: doc, callers: opts.documentUploadCallers, files: opts.filePreviewCallers, savedFiles: opts.fileListCaller,
+    current: currentDocumentUploadTarget,
+    restoreFocus: () => routeRoot.querySelector<HTMLElement>(`[data-action="${DOCUMENT_UPLOAD_ACTION}"]`)?.focus({ preventScroll: true }),
+    received: target => {
+      void openRecordsRecord(target.id, undefined, target.incarnation).then(() => {
+        if (!disposed && activeLens === 'data' && activeTab === 'records'
+          && recordsState.detail?.id === target.id) focusRecordsDetailHeading();
+      });
+    },
+  });
+  const documentExpiryDialog = createDocumentExpiryDialog({
+    document: doc, list: opts.documentUploadCallers?.expiring, current: inDocumentIntake,
+    openDocument: visit => documentUploadDialog.open(visit),
+    restoreFocus: () => routeRoot.querySelector<HTMLElement>(`[data-action="${DOCUMENT_EXPIRING_ACTION}"]`)?.focus({ preventScroll: true }),
   });
   const recordsImport = createRecordsImport({
     document: doc, mount: doc.body ?? opts.root,
@@ -8657,6 +10053,9 @@ export const bootstrapDataRoute = (
     configGet: opts.sheetImportSettings?.get,
     configSet: opts.sheetImportSettings?.set,
     followHeldRun: opts.followHeldRun,
+    undo: opts.recordsImportUndoCallers,
+    returnUndoFocus: () => (routeRoot.querySelector<HTMLElement>(`[data-action="${RECORDS_IMPORT_UNDO}"]`)
+      ?? routeRoot.querySelector<HTMLElement>(`[data-action="${RECORDS_IMPORT_OPEN}"]`))?.focus(),
     changed: () => render(),
     refresh: async () => {
       await loadRecords(undefined, true);
@@ -8674,6 +10073,7 @@ export const bootstrapDataRoute = (
     `${owner.publisher}/${owner.pack_slug}`;
   const resetRecordsState = (): void => {
     recordsSeq += 1;
+    recordsChangesSeq += 1;
     recordsListReturn = null;
     recordsInspectorReadId = null;
     recordsState = {
@@ -8690,6 +10090,7 @@ export const bootstrapDataRoute = (
       outboxOpen: false,
       outboxRefreshing: false,
       changes: null,
+      selectedReviewEventIds: [],
       changesOpen: false,
       changesRefreshing: false,
       reviewMark: null,
@@ -8709,6 +10110,7 @@ export const bootstrapDataRoute = (
       purgeConfirmation: '',
       purging: false,
       canDelete: opts.recordsDeleteCaller !== undefined,
+      canReviewChanges: opts.recordsChangeReviewCallers !== undefined,
       canExport: opts.recordsExportCaller !== undefined,
       canRetireEvents: opts.recordsOutboxRetireCaller !== undefined,
       canPurge: opts.recordsPurgeCaller !== undefined,
@@ -8726,6 +10128,7 @@ export const bootstrapDataRoute = (
     namespace: string | null;
     eventId: string | null;
     filterIndex: string | null;
+    groupKey: string | null;
   }
   const activeRecordsFocusIdentity = (): RecordsFocusIdentity | null => {
     const active = doc.activeElement as HTMLElement | null | undefined;
@@ -8741,6 +10144,7 @@ export const bootstrapDataRoute = (
       namespace: active.getAttribute(RECORDS_NAMESPACE_ATTR),
       eventId: active.getAttribute(RECORDS_EVENT_ID_ATTR),
       filterIndex: active.getAttribute('data-records-filter-index'),
+      groupKey: active.getAttribute(RECORDS_GROUP_KEY_ATTR),
     };
   };
   const focusRecordsIdentity = (identity: RecordsFocusIdentity | null, reveal = true): boolean => {
@@ -8759,7 +10163,8 @@ export const bootstrapDataRoute = (
       && (identity.eventId === null
         || candidate.getAttribute(RECORDS_EVENT_ID_ATTR) === identity.eventId)
       && (identity.filterIndex === null
-        || candidate.getAttribute('data-records-filter-index') === identity.filterIndex));
+        || candidate.getAttribute('data-records-filter-index') === identity.filterIndex)
+      && (identity.groupKey === null || candidate.getAttribute(RECORDS_GROUP_KEY_ATTR) === identity.groupKey));
     target?.focus?.({ preventScroll: true });
     if (reveal) target?.scrollIntoView?.({ block: 'nearest' });
     return target !== undefined;
@@ -8836,7 +10241,7 @@ export const bootstrapDataRoute = (
   };
 
   const recordsInFlightOwnerAction = (): string | null => {
-    if (recordsState.deleting) return RECORDS_CONFIRM_DELETE_ACTION;
+    if (recordsState.deleting) return recordsState.deletingToTrash ? RECORDS_MOVE_TO_TRASH_ACTION : RECORDS_CONFIRM_DELETE_ACTION;
     if (recordsState.retiringEventBusy) {
       return RECORDS_CONFIRM_RETIRE_EVENT_ACTION;
     }
@@ -8850,22 +10255,17 @@ export const bootstrapDataRoute = (
     return null;
   };
   const hasRecordsInFlightWork = (): boolean =>
-    recordsImport.hasInFlightWork() || recordsInFlightOwnerAction() !== null;
+    recordsImport.hasInFlightWork() || recordsTrashVisit?.pending() === true
+    || recordsChangeReviewVisit?.pending() === true || recordsRelatedVisit?.pending() === true
+    || recordsFieldEditVisit?.pending() === true || recordsDuplicateVisit?.pending() === true || recordsInFlightOwnerAction() !== null;
   const focusRecordsInFlightOwner = (): void => {
     if (recordsImport.hasInFlightWork()) { recordsImport.focus(); return; }
     const action = recordsInFlightOwnerAction();
     if (action !== null) focusRecordsAction(action);
   };
   const focusRecordsPack = (): void => {
-    const picker = routeRoot.querySelector?.<HTMLElement>(`[${SHARED_ACTION_ATTR}="${RECORDS_PACK_PICKER_ACTION}"]`);
-    if (picker) {
-      picker.focus({ preventScroll: true });
-      return;
-    }
-    const namespace = recordsState.selectedNamespace;
-    if (namespace !== null) {
-      focusRecordsAction(RECORDS_SELECT_NAMESPACE_ACTION, RECORDS_NAMESPACE_ATTR, recordsOwnerKey(namespace.owner));
-    }
+    routeRoot.querySelector?.<HTMLElement>(`[${SHARED_ACTION_ATTR}="${RECORDS_PACK_PICKER_ACTION}"]`)
+      ?.focus?.({ preventScroll: true });
   };
   const focusRecordsListReturn = (recordId: string, reveal = true): void => {
     if (focusRecordsAction(RECORDS_OPEN_RECORD_ACTION, RECORDS_ID_ATTR, recordId, reveal)) return;
@@ -8926,6 +10326,26 @@ export const bootstrapDataRoute = (
   // leave it (or on route dispose).
   const UPLOAD_WIDGET_ID = 'data-file-upload';
   let uploadWidget: Upload.UploadHandle | null = null;
+  const sharedFileReview = opts.sharedFiles && createSharedFileReview({
+    document: doc,
+    actions: opts.sharedFiles,
+    launch: opts.sharedFileLaunch,
+    onSaved: () => { if (activeLens === 'data' && activeTab === 'files') startRefresh(); },
+  });
+
+  const onNotesTab = (): boolean => activeLens === 'data' && activeTab === 'note';
+  const sharedNoteReview = opts.sharedNotes && createSharedNoteReview({
+    document: doc,
+    actions: opts.sharedNotes,
+    launch: opts.sharedNoteLaunch,
+    onCloseLaunch: () => {
+      const hash = dataHistory.current().hash;
+      if (onNotesTab() && parseSharedNoteLaunch(hash) && doc.defaultView?.location.hash === hash) {
+        dataHistory.navigate(dataAddress('#data/note', undefined), { intent: 'replace' });
+      }
+    },
+    onSaved: () => { if (onNotesTab()) startRefresh(); },
+  });
 
   const uploadDepsReady = (): boolean =>
     opts.uploadCreateCaller !== undefined &&
@@ -9027,9 +10447,23 @@ export const bootstrapDataRoute = (
 
   // bar (when the read caller is wired — the explorer renders it only in the
   // detail view).
-  const renderExplorerTab = (tab: DataTabId): string => {
+  const renderExplorerTab = (tab: DataTabId, mailScope: MailInboxScope): string => {
+    if (tab === 'mail' && viewingAllInboxes()) {
+      const state = allMailInboxes.snapshot();
+      const labels = new Map(state.page?.sources.map(source => [source.slug, source.account] as const));
+      const picker = renderCollectionInstanceBar(
+        explorerInstances, null, DATA_ROUTE_ACTION_ATTR, labels, false, 'Mailboxes', allInboxesChip(true),
+      );
+      return renderAllMailInboxes(state, DATA_ROUTE_ACTION_ATTR, picker,
+        (slug, id) => facetIncludes({ collection: 'mail', id: `${slug}:${id}` }));
+    }
     if (tab === 'calendar' && explorerDetail === null
-      && (explorerError === undefined || pendingExplorerVerificationRecordId === null)) return `${calendarDeletionNotice ? `<p role="status" data-calendar-deletion-notice>${e(calendarDeletionNotice)}</p>` : ''}${calendarAgenda.render()}`;
+      && (explorerError === undefined || pendingExplorerVerificationRecordId === null)) {
+      if (calendarNeedsReply.isOpen()) return calendarNeedsReply.render();
+      return `${calendarDeletionNotice ? `<p role="status" data-calendar-deletion-notice>${e(calendarDeletionNotice)}</p>` : ''}
+        ${calendarImportNotice ? `<p role="status" tabindex="-1" ${AGENDA_FOCUS}="import-notice" data-calendar-import-notice>${e(calendarImportNotice)}</p>` : ''}
+        ${calendarSeriesNotice ? `<p role="status" tabindex="-1" data-calendar-series-notice>${e(calendarSeriesNotice)}</p>` : ''}${calendarAgenda.render()}`;
+    }
     const downloadControl =
       tab === 'files' && opts.fileReadCaller !== undefined
         ? `<button type="button" class="data-button" ${DATA_ROUTE_DOWNLOAD_FILE_ATTR}
@@ -9095,6 +10529,10 @@ export const bootstrapDataRoute = (
       ? renderFileLifecyclePanel(fileLifecycle, DATA_ROUTE_ACTION_ATTR, !!opts.fileRenameCaller, {
           upload: uploadDepsReady(), restore: !!opts.fileRestoreVersionCaller,
           preview: !!opts.filePreviewCallers, download: !!opts.fileReadCaller,
+          downloadLinks: explorerSelectedSlug === SAVED_FILES_SLUG && !!opts.fileDownloadLinkCallers,
+          compareVersions: explorerSelectedSlug === SAVED_FILES_SLUG && !!opts.fileVersionCompareCallers,
+          requestVersion: explorerSelectedSlug === SAVED_FILES_SLUG && !!opts.fileVersionRequestCallers,
+          checkOriginal: explorerSelectedSlug === SAVED_FILES_SLUG && !!opts.cloudFileUpdateCaller,
         }) : '';
     // A connected source's file, or one in a folder Recued watches, goes into
     // Chat as a copy: it is imported first.
@@ -9103,8 +10541,12 @@ export const bootstrapDataRoute = (
     const useInChat = tab === 'files' && detail?.record != null && (/^file:[0-9a-f]{32}$/.test(detail.record_id) || importChatFile)
       && opts.fileChatCallers && opts.onUseFileInChat
       ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="file-use-in-chat">${importChatFile ? 'Import and use in Chat' : 'Use in Chat'}</button>` : '';
+    const askInChat = tab === 'files' && opts.onAskConnectedPdf && typeof detail?.record?.hot_fields.connected_pdf_revision === 'string'
+      ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="file-ask-in-chat">Ask about this file</button>` : '';
     const previewControl = tab === 'files' && detail?.record != null && opts.filePreviewCallers
       ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="file-preview">Preview file</button>` : '';
+    const offlineFileControl = tab === 'files' && opts.onKeepFileOffline && savedOfflineFileSelection(detail?.record)
+      ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="file-keep-offline">Keep offline</button>` : '';
     // D-315 §6 — an email's two mail-fact actions; none on a security notice.
     const mailStatus = collectionName === 'mail' && detail?.record != null && explorerSelectedSlug !== null
       ? mailFactStatusFor(explorerSelectedSlug, detail.record_id)
@@ -9116,17 +10558,23 @@ export const bootstrapDataRoute = (
           : ''}${mailStatus.fact_count > 0 && opts.mailFactCallers?.listFacts !== undefined
           ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="mail-fact-show-email">Facts from this email (${mailStatus.fact_count})</button>`
           : ''}`;
+    const mailReaderActions = collectionName === 'mail' && mailReadingPaneBreakpoint?.matches && mailMessageSurface.hasSnapshot()
+      ? mailFactControls : '';
     const followWork = collectionName === 'mail' && !opts.mailMessageCallers?.get && detail?.record != null && explorerSelectedSlug !== null
       ? `<a class="data-button" href="${e(mailWorkFollowHref({ slug: explorerSelectedSlug, record_id: detail.record_id }))}">Follow this work</a>` : '';
     const detailControls = (activeReminderMail() ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="mail-reminder-back">Back to reminder</button>` : '')
-      + (tab === 'mail' && detail ? mailReaderNavigation.render(DATA_ROUTE_ACTION_ATTR) : '') + previewControl + (downloadControl !== '' ? downloadControl + lifecycleControl : rescheduleControl + lifecycleControl) + useInChat + mailFactControls + followWork;
+      + (tab === 'mail' && detail ? mailReaderNavigation.render(DATA_ROUTE_ACTION_ATTR) : '') + previewControl + offlineFileControl
+      + (downloadControl !== '' ? downloadControl + lifecycleControl : rescheduleControl + lifecycleControl) + askInChat + useInChat
+      + (mailReaderActions ? '' : mailFactControls) + followWork;
     const detailActions = tab === 'files' && detailControls !== ''
       ? `<div class="data-file-actions">${detailControls}</div>${lifecyclePanel}` : detailControls;
-    const desktopFiles = tab === 'files' && fileBrowserBreakpoint?.matches === true;
     const browsingSavedFiles = tab === 'files' && explorerSelectedSlug === SAVED_FILES_SLUG && opts.fileListCaller !== undefined;
     const savedFileSnapshot = savedFiles.snapshot();
     const savedFileState = { ...savedFileSnapshot, loading: savedFileSnapshot.loading || explorerLoading };
     const mailState = tab === 'mail' && mailInbox.snapshot()?.slug === explorerSelectedSlug ? mailInbox.snapshot() : null;
+    const mailBrowse = mailState !== null && detail === null;
+    const mailAllLink = tab === 'mail' && !detail && opts.savedView === undefined && opts.mailMessageCallers?.allInboxes
+      && explorerInstances.some(instance => instance.mail_all_inboxes_available) ? allInboxesChip(false) : '';
     const fileInstanceLabels = tab === 'files' ? new Map([
       [SAVED_FILES_SLUG, 'Saved files'], ...cloudSources.map(source => [cloudFileSourceSlug(source.source_id), source.label] as const),
       // Use the same provider labels as Connections.
@@ -9138,21 +10586,27 @@ export const bootstrapDataRoute = (
     ]) : undefined;
     const explorer = renderCollectionExplorer({
       collection: collectionName,
+      ...(mailAllLink && !mailBrowse ? { additionalInstanceHtml: mailAllLink } : {}),
       ...(tab === 'files' && opts.filePreviewCallers ? { rowOpenAction: 'file-open-preview',
         rowSecondaryHtml: (record: CollectionRecord) => `<button type="button" class="col-explorer-file-details" ${DATA_ROUTE_ACTION_ATTR}="file-open-details" data-file-details-id="${e(record.record_id)}" aria-label="Details for ${e(String(record.hot_fields.filename ?? 'file'))}" title="File details"${fileBatch.busy() ? ' disabled' : ''}>Details</button>` } : {}),
       ...(browsingSavedFiles && !savedFileState.unsupported && fileBatch.enabled()
         ? { rowControlHtml: (record: CollectionRecord) => fileBatch.checkbox(record.record_id), disabled: fileBatch.busy() } : {}),
       ...(mailState && !detail && mailBulk.enabled()
         ? { rowControlHtml: (record: CollectionRecord) => mailBulk.checkbox(record), disabled: mailBulk.busy() } : {}),
+      ...(mailState?.filters.folder === 'snoozed' && !detail ? {
+        rowControlHtml: (record: BrowsedMailRecord) => record.snooze_scope
+          ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="mail-inbox-return" data-snoozed-record="${e(record.record_id)}"${mailState.loading || mailState.returning ? ' disabled' : ''}>${mailState.returning === record.record_id ? 'Returning…' : 'Return now'}</button>` : '',
+      } : {}),
       instances: explorerInstances,
       instanceLabels: fileInstanceLabels,
-      hideInstanceBar: desktopFiles,
+      hideInstanceBar: tab === 'files' || mailBrowse,
       selectedSlug: explorerSelectedSlug,
       records: (tab === 'calendar' || tab === 'mail') && explorerSelectedSlug ? explorerRecords.filter(row => facetIncludes({ collection: tab, id: `${explorerSelectedSlug}:${row.record_id}` })) : explorerRecords,
       detail,
       loading: mailState ? mailState.pages === 0 && (mailState.loading || explorerLoading || loading)
         : browsingSavedFiles && !savedFileState.unsupported ? savedFileState.loading : explorerLoading || loading,
       ...(mailState ? { emptyCopy: mailState.error && mailState.pages === 0 ? 'Saved messages have not been loaded.'
+        : mailState.filters.folder === 'snoozed' ? 'No snoozed conversations match these filters.'
         : mailInboxHasFilters(mailState.filters) ? 'No saved messages match these filters.' : 'No saved messages in this mailbox.' } : {}),
       ...(browsingSavedFiles && !savedFileState.unsupported ? { emptyCopy: savedFileState.pages === 0 && savedFileState.error
         ? 'Saved files have not been loaded.' : savedFileState.query ? 'No saved files match this filename.' : 'No saved files yet.' } : {}),
@@ -9177,7 +10631,7 @@ export const bootstrapDataRoute = (
             detailTimelineHtml: (calendarEventSurface.hasSnapshot() ? '' : calendarEventSurface.render()) + detailTimelineHtml }
         : detailTimelineHtml !== '' ? { detailTimelineHtml } : {}),
       ...(collectionName === 'mail' && detail?.record != null
-        ? { ...(mailMessageSurface.hasSnapshot() ? { detailBodyHtml: calendarCreateSurface.render({ kind: 'mail', slug: mailMessageSurface.recentSnapshot()?.slug ?? explorerSelectedSlug ?? '', recordId: mailMessageSurface.recentSnapshot()?.record_id ?? detail.record_id }) + mailMessageSurface.render() } : {}),
+        ? { ...(mailMessageSurface.hasSnapshot() ? { detailBodyHtml: calendarCreateSurface.render({ kind: 'mail', slug: mailMessageSurface.recentSnapshot()?.slug ?? explorerSelectedSlug ?? '', recordId: mailMessageSurface.recentSnapshot()?.record_id ?? detail.record_id }) + mailMessageSurface.render(mailReaderActions) } : {}),
             detailTimelineHtml: (mailMessageSurface.hasSnapshot() ? '' : mailMessageSurface.render()) + detailTimelineHtml }
         : {}),
       // Provenance collections (annotation / link) are single global collections
@@ -9192,26 +10646,57 @@ export const bootstrapDataRoute = (
     if (tab === 'mail' && mailState && !detail) {
       const drafts = opts.mailCompose?.drafts
         ? `<a class="data-button" href="${e(serializeShellRoute('mail', 'drafts', mailState.slug))}">Drafts</a>` : '';
-      const views = drafts || replyWatches ? `<nav class="mail-inbox-views" aria-label="Mailbox navigation">${drafts}${replyWatches}</nav>` : '';
-      return `${views}${renderMailInboxControls(mailState, DATA_ROUTE_ACTION_ATTR, mailBulk.busy())}${mailBulk.render()}${explorer}${renderMailInboxFooter(mailState, DATA_ROUTE_ACTION_ATTR, mailBulk.busy())}`;
+      const mailboxes = renderCollectionInstanceBar(
+        explorerInstances, mailState.slug, DATA_ROUTE_ACTION_ATTR, undefined, mailBulk.busy(), 'Mailboxes', mailAllLink,
+      );
+      const controls = renderMailInboxControls(mailState, DATA_ROUTE_ACTION_ATTR, {
+        ...mailScope,
+        mailboxesHtml: mailboxes || `<p class="mail-inbox-account">${e(mailState.slug)}</p>`,
+        linksHtml: drafts || replyWatches ? `<nav class="mail-inbox-views" aria-label="Mailbox navigation">${drafts}${replyWatches}</nav>` : '',
+        selectionHtml: mailBulk.renderToggle(),
+        filtersOpen: mailFiltersOpen,
+        disabled: mailBulk.busy(),
+      });
+      return `${controls}${mailBulk.render()}${explorer}${renderMailInboxFooter(mailState, DATA_ROUTE_ACTION_ATTR, mailBulk.busy())}`;
     }
     if (tab !== 'files') return (replyWatches ? `<p>${replyWatches}</p>` : '') + explorer;
-    const uploadShell = uploadDepsReady()
-      ? Upload.renderUploadWidget({ widgetId: UPLOAD_WIDGET_ID, ...(desktopFiles ? { promptText: 'Upload file' } : {}) })
-      : '';
-    const archiveToggle = opts.fileUsageCaller && explorerSelectedSlug === SAVED_FILES_SLUG
-      ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="file-toggle-archived" aria-pressed="${showArchivedFiles}"${fileBatch.busy() ? ' disabled' : ''}>${showArchivedFiles ? 'Show current files' : 'Show archived files'}</button>` : '';
-    const fileSourceCta = renderFileSourceCta();
-    const fileSourcePicker = desktopFiles && !detail
-      ? renderCollectionInstanceBar(explorerInstances, explorerSelectedSlug, DATA_ROUTE_ACTION_ATTR, fileInstanceLabels, fileBatch.busy(), 'File sources') : '';
+    const uploadShell = uploadDepsReady() ? Upload.renderUploadWidget({ widgetId: UPLOAD_WIDGET_ID, promptText: 'Upload file' }) : '';
+    const batchLocked = fileBatch.busy() ? ' disabled' : '';
+    const fileView = opts.fileUsageCaller && explorerSelectedSlug === SAVED_FILES_SLUG
+      ? `<div class="file-browser-view" role="group" aria-label="File view">
+          <button type="button" class="file-browser-view-button" ${DATA_ROUTE_ACTION_ATTR}="file-show-current" aria-label="Show current files"
+            aria-pressed="${!showArchivedFiles}"${batchLocked}>Current</button>
+          <button type="button" class="file-browser-view-button" ${DATA_ROUTE_ACTION_ATTR}="file-show-archived" aria-label="Show archived files"
+            aria-pressed="${showArchivedFiles}"${batchLocked}>Archived</button>
+        </div>` : '';
+    const savedOfflineLink = opts.onKeepFileOffline && explorerSelectedSlug === SAVED_FILES_SLUG
+      ? `<a class="data-button" href="${offlineFilesHref()}" ${FILE_TOOL_FOCUS}="offline">Saved offline</a>` : '';
+    const activeLinksControl = opts.fileDownloadLinkCallers && explorerSelectedSlug === SAVED_FILES_SLUG && !detail
+      ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="file-active-download-links" ${FILE_TOOL_FOCUS}="links"${batchLocked}>Active download links</button>` : '';
+    const fileRecipeHistory = opts.fileRecipeBatchCallers && browsingSavedFiles && !detail
+      ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="file-recipe-batches" ${FILE_TOOL_FOCUS}="batches"${batchLocked}>Recipe batches</button>` : '';
+    const fileSourcePicker = detail ? ''
+      : renderCollectionInstanceBar(explorerInstances, explorerSelectedSlug, DATA_ROUTE_ACTION_ATTR, fileInstanceLabels, fileBatch.busy(), 'File sources');
     const selectedFileSource = explorerInstances.find(instance => instance.slug === explorerSelectedSlug);
-    const fileSourceLabel = selectedFileSource ? fileInstanceLabels?.get(selectedFileSource.slug) ?? selectedFileSource.slug : '';
-    const fileToolbar = desktopFiles ? `<div class="file-browser-toolbar" role="group" aria-label="File actions">
-      <div class="file-browser-sources">${fileSourcePicker || (fileSourceLabel ? `<span class="file-browser-source-label">${e(fileSourceLabel)}</span>` : '')}</div>
-      ${archiveToggle}
-      <details data-file-source-options><summary class="data-button">Connect a source</summary>${fileSourceCta}</details>
+    const sourceLabel = selectedFileSource ? fileInstanceLabels?.get(selectedFileSource.slug) ?? selectedFileSource.slug : 'Files';
+    const fileToolbar = `<div class="file-browser-toolbar" role="group" aria-label="File actions">
+      <div class="file-browser-sources">${fileSourcePicker || `<span class="file-browser-source-label${explorerSelectedSlug === SAVED_FILES_SLUG
+        ? ' file-browser-source-label--saved' : ''}">${e(sourceLabel)}</span>`}</div>
+      ${fileView}
+      <details data-file-tools>
+        <summary class="data-button" aria-label="More file actions" ${FILE_TOOL_FOCUS}="more">
+          <span class="file-browser-more-label">More</span><span class="file-browser-more-symbol" aria-hidden="true">…</span>
+        </summary>
+        <div class="file-browser-tools-panel">
+          <details data-file-source-options>
+            <summary class="data-button" ${FILE_TOOL_FOCUS}="connect">Connect a source</summary>
+            ${renderFileSourceCta()}
+          </details>
+          ${savedOfflineLink}${activeLinksControl}${fileRecipeHistory}
+        </div>
+      </details>
       ${uploadShell}
-    </div>` : '';
+    </div>`;
     const cloudSource = cloudSources.find(source => cloudFileSourceSlug(source.source_id) === explorerSelectedSlug);
     const cloudBrowse = cloudSource ? `<p role="status">${cloudSource.last_synced_at === null
       ? 'This source has not finished syncing yet.'
@@ -9224,19 +10709,19 @@ export const bootstrapDataRoute = (
         <button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="file-cloud-search">Search files</button></div>` : ''}` : '';
     const savedControls = browsingSavedFiles && !detail
       ? renderSavedFileSearch(savedFileState, savedFileQueryInput, DATA_ROUTE_ACTION_ATTR, fileBatch.busy())
-        + (savedFileState.unsupported ? '' : fileBatch.render(desktopFiles)) : '';
-    const results = `${desktopFiles && savedControls ? `<div class="saved-file-controls">${savedControls}</div>` : savedControls}
+        + (savedFileState.unsupported ? '' : fileBatch.render()) : '';
+    const results = `${savedControls ? `<div class="saved-file-controls">${savedControls}</div>` : ''}
       ${documentSearchReturn ? `<p><button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="${DOCUMENT_SEARCH_ACTION}back">← Back to search</button></p>` : ''}${explorer}
       ${browsingSavedFiles && !detail ? renderSavedFileFooter(savedFileState, DATA_ROUTE_ACTION_ATTR, savedFileState.pages > 0 || explorerRecords.length > 0, fileBatch.busy()) : ''}`;
     const previewWorkspace = browsingSavedFiles && !detail && !savedFileState.unsupported && savedFilePreviewPane;
-    return `<section ${DATA_ROUTE_MIRROR_ATTR}="files"${desktopFiles ? ' class="files-desktop"' : ''}>
+    return `<section ${DATA_ROUTE_MIRROR_ATTR}="files" class="files-workspace">
+      ${sharedFileReview ? '<div data-shared-file-review></div>' : ''}
       ${opts.fileAttachmentReturn ? `<aside data-yours-file-return><p>Upload a file, then return to attach it to ${e(opts.fileAttachmentReturn.assetName)}.</p>
         <a class="data-button" href="#yours/asset/${e(encodeURIComponent(opts.fileAttachmentReturn.assetId))}/view/files">Return to ${e(opts.fileAttachmentReturn.assetName)}</a></aside>` : ''}
       ${cloudSourcesError ? `<p role="alert">${e(cloudSourcesError)}
         <button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="file-cloud-refresh">Reload file sources</button></p>` : ''}
-      ${desktopFiles ? fileToolbar : archiveToggle}
+      ${fileToolbar}
       ${fileLifecycleNotice ? `<p role="status" data-file-lifecycle-notice tabindex="-1">${e(fileLifecycleNotice)}</p>` : ''}
-      ${desktopFiles ? '' : uploadShell + fileSourceCta}
       ${cloudBrowse}
       ${previewWorkspace ? `<div class="saved-file-results"><div class="saved-file-results-list">${results}</div>${SAVED_FILE_PREVIEW_SLOT}</div>` : results}
       ${cloudBrowseError ? `<p role="alert">${e(cloudBrowseError)}</p>` : ''}
@@ -9332,11 +10817,13 @@ export const bootstrapDataRoute = (
   const currentView = (includeWorkReader = false): SavedDataViewDefinition | null => {
     // Archived-file browsing is transient and has no saved-view representation.
     if (activeLens === 'data' && activeTab === 'files' && showArchivedFiles) return null;
+    // Saved Form responses views open the collection without a search or filter.
+    if (activeLens === 'data' && isReceivedTab(activeTab) && hasFormResponseFilters(formResponseFilters)) return null;
     if (activeLens === 'memory') {
       if (memoryDetail !== null || memoryCompose.open || memoryImport.open) return null;
       return { tab: 'memory', origin: memoryOriginFilter };
     }
-    const readingWork = includeWorkReader && activeWorkReader() !== null;
+    const readingWork = includeWorkReader && (activeWorkReader() !== null || activeProjectListOrigin() !== null);
     if (calendarCreateSurface.isOpen() || contactDialog !== null || !readingWork && workEntityState.dialog !== null
       || contactImport !== null || contactScan !== null || !readingWork && currentDeepLinkEntity() !== undefined) return null;
     if (activeTab === 'contact') return { tab: activeTab, query: contactSearch };
@@ -9347,7 +10834,7 @@ export const bootstrapDataRoute = (
       ...(Object.keys(followUpSearch.state().filters).length ? { follow_up_filters: { ...followUpSearch.state().filters } } : {}),
       ...(Object.keys(runSearch.state().filters ?? {}).length ? { run_filters: runSearch.state().filters } : {}) };
     if (activeTab === 'calendar') {
-      if (calendarAgenda.snapshot().query.trim()) return null;
+      if (calendarNeedsReply.isOpen() || calendarAgenda.snapshot().query.trim()) return null;
       const slug = calendarAgenda.selectedSource();
       return calendarAgenda.isToday() && slug !== undefined ? { tab: activeTab, collection_slug: slug } : null;
     }
@@ -9375,15 +10862,63 @@ export const bootstrapDataRoute = (
   };
 
   const render = (): void => {
+    if (workFilesVisit && !workFilesVisit.current()) workFilesVisit.abort.abort();
+    if (noteCopyVisit && !noteCopyVisit.current()) noteCopyVisit.abort.abort();
+    if (recordsTrashVisit && !recordsTrashVisit.current()) recordsTrashVisit.abort.abort();
+    if (recordsChangeReviewVisit && !recordsChangeReviewVisit.current()) recordsChangeReviewVisit.abort.abort();
+    if (recordsRelatedVisit && !recordsRelatedVisit.current()) recordsRelatedVisit.abort.abort();
+    if (recordsFieldEditVisit && !recordsFieldEditVisit.current()) recordsFieldEditVisit.abort.abort();
+    if (recordsDuplicateVisit && !recordsDuplicateVisit.current()) recordsDuplicateVisit.abort.abort();
+    if (projectTimeVisit && !projectTimeVisit.current()) projectTimeVisit.abort.abort();
+    if (projectConversationVisit && !projectConversationVisit.current()) projectConversationVisit.abort.abort();
+    if (taskUpdateVisit && !taskUpdateVisit.current()) taskUpdateVisit.abort.abort();
+    if (taskEvidenceOverlay && !taskEvidenceOverlay.current()) taskEvidenceOverlay.abort.abort();
+    if (taskRepeatOverlay && !taskRepeatOverlay.current()) taskRepeatOverlay.abort.abort();
+    const recordsBatchNamespace = recordsState.selectedNamespace;
+    const recordsBatchKind = recordsState.selectedKind;
+    recordsRecipeBatch.sync(!disposed && activeLens === 'data' && activeTab === 'records' && recordsBatchNamespace && recordsBatchKind
+      ? { owner: recordsBatchNamespace.owner, entity: recordsBatchKind } : null);
+    const focusedRecordsBatch = doc.activeElement?.getAttribute?.(RECORDS_RECIPE_BATCH_FOCUS);
+    contactRecipientGroups.sync();
+    taskReadyReminder.sync();
     refundCreditReview.sync();
     customerDecisionWatch.sync();
+    documentExpiryDialog.sync();
+    documentUploadDialog.sync();
+    documentChecklistDialog.sync();
+    monthlyDocumentDialog.sync();
+    mailPurchaseRequests.sync();
     projectCopyDialog.sync();
+    projectCloseoutDialog.sync();
+    projectReplanDialog.sync();
+    projectWorkHoldDialog.sync();
+    projectDatePlanDialog.sync();
+    calendarImportDialog.sync();
+    calendarBusyShare.sync();
+    taskDeadlineDialog.sync();
+    taskDuplicatesDialog.sync();
+    taskPendingTitleDialog.sync();
+    noteVersionsDialog.sync();
+    noteShareDialog.sync();
+    noteAppendDialog.sync();
+    noteTaskTracker.sync(currentTrackingNote());
+    noteConflictReview.sync();
+    noteMarkdownImport.sync();
+    bookingCalendarConflicts.sync();
+    calendarLinkedTime.sync();
+    fileDownloadLinks.sync();
+    activeFileDownloadLinks.sync();
+    fileDownloadSet.sync();
+    fileRecipeBatches.sync();
+    fileVersionCompare.sync();
+    if (cloudFileReview && !cloudFileReview.current()) cloudFileReview.controller.abort();
     if (!disposed && activeLens === 'data' && activeTab === 'booking' && !loadingBookingDetail && bookingDetail?.entity?._kind === 'booking' && workEntityState.dialog === null) {
       const entity = bookingDetail.entity, response = bookingDetail, seq = bookingDetailSeq, navigation = navigationGeneration, dialog = workEntityDialogOpenSeq;
       bookingReader.bind(bookingIdentity(entity));
       bookingActions.bind(response, JSON.stringify([seq, navigation, dialog]), () => !disposed && activeLens === 'data' && activeTab === 'booking'
         && bookingDetail === response && bookingDetailSeq === seq && navigationGeneration === navigation && workEntityDialogOpenSeq === dialog && workEntityState.dialog === null);
     } else bookingActions.reset();
+    if (bookingIntakeRead && !bookingIntakeRead.current()) bookingIntakeRead.controller.abort();
     workLinkedFrom.captureFocus();
     const workLinkPreviewFocus = workLinkPreviews.captureFocus();
     const recordLinkInsertFocus = recordLinkInsert.captureFocus();
@@ -9431,16 +10966,31 @@ export const bootstrapDataRoute = (
     const documentFocus = pendingDocumentSearchFocus ?? doc.activeElement?.getAttribute?.(DOCUMENT_SEARCH_FOCUS);
     pendingDocumentSearchFocus = null;
     const recordsFocus = activeLens === 'data' && activeTab === 'records' ? activeRecordsFocusIdentity() : null;
+    const deletedWorkFocus = activeLens === 'data' && activeTab === 'recently-deleted'
+      ? deletedWork.captureFocus(doc.activeElement) : null;
     const recordsManagement = routeRoot.querySelector?.<HTMLDetailsElement>(`details[${RECORDS_MANAGEMENT_ATTR}]`);
     if (recordsManagement) recordsManagementOpen = recordsManagement.open;
-    const recordsInspector = activeLens === 'data' && activeTab === 'records' && recordsDesktopBreakpoint?.matches && recordsListReturn !== null;
+    const recordsFilters = routeRoot.querySelector?.<HTMLDetailsElement>(`details[${RECORDS_FILTERS_ATTR}]`);
+    if (recordsFilters) recordsFiltersOpen = recordsFilters.open;
+    const recordsActive = activeLens === 'data' && activeTab === 'records';
+    const recordsInspector = recordsActive && recordsDesktopBreakpoint?.matches && recordsListReturn !== null;
+    const recordsFocusMovesToDetail = recordsActive && !recordsInspector && recordsState.detail !== null
+      && doc.activeElement?.closest?.(`.records-inspector-workspace, [${RECORDS_FILTERS_ATTR}]`) != null;
+    const recordsKindRail = recordsActive ? routeRoot.querySelector?.<HTMLElement>('.records-kind-nav') : null;
+    const recordsKindScrollLeft = recordsKindRail?.scrollLeft;
+    const recordsPreviousKind = recordsKindRail?.querySelector('[aria-selected="true"]')?.getAttribute(RECORDS_KIND_ATTR);
     const priorRecordsIndex = recordsInspector ? routeRoot.querySelector?.<HTMLElement>('.records-inspector-list') : null;
     const recordsScrollTop = priorRecordsIndex ? workSearchScrollHost()?.scrollTop : undefined;
     const recordsIndexScroll = priorRecordsIndex?.scrollTop;
-    const recordsHeadingFocused = recordsInspector && doc.activeElement?.id === 'records-detail-title';
+    const recordsHeadingFocused = recordsActive && doc.activeElement?.id === 'records-detail-title';
     let searchFocusFallback = false;
     let agendaFocusFallback = false;
     const savedFileListVisible = activeLens === 'data' && activeTab === 'files' && explorerSelectedSlug === SAVED_FILES_SLUG && explorerDetail === null && opts.fileListCaller !== undefined;
+    const allInboxesVisible = viewingAllInboxes();
+    const allInboxesFocused = allInboxesVisible && doc.activeElement?.closest?.('[data-all-inboxes]') ? doc.activeElement : null;
+    const allInboxesFocusKey = allInboxesFocused?.getAttribute(ALL_INBOXES_FOCUS);
+    const allInboxesActionFocus = allInboxesFocused?.getAttribute(DATA_ROUTE_ACTION_ATTR);
+    const allInboxesScrollTop = allInboxesVisible && routeRoot.querySelector('[data-all-inboxes]') ? workSearchScrollHost()?.scrollTop : undefined;
     const mailListVisible = activeLens === 'data' && activeTab === 'mail' && explorerDetail === null;
     const mailFieldFocus = mailListVisible ? doc.activeElement?.getAttribute?.('data-mail-inbox-field') : null;
     const mailActionFocus = mailListVisible ? doc.activeElement?.getAttribute?.(DATA_ROUTE_ACTION_ATTR) : null;
@@ -9457,10 +11007,24 @@ export const bootstrapDataRoute = (
     const agendaSelection = agendaSearch ? { start: agendaSearch.selectionStart, end: agendaSearch.selectionEnd, direction: agendaSearch.selectionDirection } : null;
     const agendaSourcesOpen = agendaVisible
       ? routeRoot.querySelector?.<HTMLDetailsElement>('details[data-calendar-agenda-sources]')?.open : undefined;
+    const pendingAgendaPosition = pendingCalendarAgendaRestore;
+    const pendingPaneScroll = pendingAgendaPosition?.paneScroll;
+    if (agendaVisible && pendingAgendaPosition && pendingPaneScroll?.key.startsWith('search:')) {
+      const pane = calendarMonthScrollPane();
+      if (pane?.getAttribute(CALENDAR_MONTH_PANE_SCROLL_ATTR) === pendingPaneScroll.key) {
+        const host = workSearchScrollHost();
+        const moved = (element: Element, top: number) =>
+          Math.abs(element.scrollTop - Math.min(top, element.scrollHeight - element.clientHeight)) > 1;
+        const movedFocus = doc.activeElement && doc.activeElement !== doc.body && agendaFocus !== pendingAgendaPosition.key;
+        if (moved(pane, pendingPaneScroll.scrollTop) || (host && moved(host, pendingAgendaPosition.scrollTop)) || movedFocus) {
+          pendingCalendarAgendaRestore = null;
+        }
+      }
+    }
     const agendaScroll = agendaVisible ? pendingCalendarAgendaRestore?.scrollTop
       ?? (renderedActiveTab === 'calendar' && routeRoot.querySelector?.('[data-calendar-agenda]') ? workSearchScrollHost()?.scrollTop : undefined) : undefined;
-    const agendaDayScroll = agendaVisible ? pendingCalendarAgendaRestore?.dayScroll ?? readCalendarDayScroll() : undefined;
-    const focusedDayAgenda = agendaVisible && doc.activeElement?.closest?.('[data-calendar-month-selection]') != null;
+    const agendaPaneScroll = agendaVisible ? pendingCalendarAgendaRestore?.paneScroll ?? readCalendarMonthScroll() : undefined;
+    const focusedDayAgenda = agendaVisible && doc.activeElement?.closest?.('.calendar-agenda-day') != null;
     const hadSplitMonth = focusedDayAgenda && routeRoot.querySelector?.(`[${CALENDAR_MONTH_WORKSPACE_ATTR}]`) != null;
     const mailScrollTop = activeLens === 'data' && activeTab === 'mail' && renderedActiveTab === 'mail'
       && routeRoot.querySelector?.('.data-mail-conversation') ? workSearchScrollHost()?.scrollTop : undefined;
@@ -9470,6 +11034,9 @@ export const bootstrapDataRoute = (
     const projectAbout = projectRead ? routeRoot.querySelector?.<HTMLDetailsElement>('[data-project-attention-about]') : null;
     const projectAttentionAboutOpen = projectAbout?.open === true
       && projectAbout.closest('[data-project-overview]')?.getAttribute('data-project-overview') === projectWork?.project.id;
+    const projectActions = projectRead ? routeRoot.querySelector?.<HTMLDetailsElement>(PROJECT_ACTIONS_MENU) : null;
+    const projectActionsOpen = projectActions?.open === true
+      && projectActions.closest('[data-project-overview]')?.getAttribute('data-project-overview') === projectWork?.project.id;
     const projectRecipientHadFocus = projectRecipientDialog?.contains(doc.activeElement) === true;
     const projectFocus = projectRead ? pendingProjectRestore?.key
       ?? doc.activeElement?.closest?.('[data-project-focus]')?.getAttribute('data-project-focus') : undefined;
@@ -9498,6 +11065,7 @@ export const bootstrapDataRoute = (
       ? contactActivity.capture(routeRoot, workSearchScrollHost(), doc.activeElement) : undefined;
     noteReader.capture(routeRoot);
     taskReader.capture(routeRoot);
+    const handoffFocus = taskHandoff?.panel.host.contains(doc.activeElement) ? doc.activeElement as HTMLElement : undefined;
     commitmentReader.capture(routeRoot); bookingReader.capture(routeRoot, workSearchScrollHost());
     noteFind.capture(); taskFind.capture();
     mailMessageSurface.captureFind();
@@ -9512,9 +11080,23 @@ export const bootstrapDataRoute = (
       && !(activeTab === 'project' && projectWork !== null) ? activeTab : undefined;
     const compactWorkEntityLayout = workListKind !== undefined;
     const compactTaskLayout = compactWorkEntityLayout && activeTab === 'task';
+    const taskSelectionAvailable = compactTaskLayout && workListOpen
+      && taskViewFilters.completion !== 'paused_repeats' && taskBulk.enabled();
+    const compactNoteLayout = workListKind === 'note' && !desktopProjectLink;
+    const scopedWorkListKind = isScopedWorkList(workListKind) && !(workListKind === 'commitment' && projectChildReturn?.linking)
+      ? workListKind : undefined;
     const compactContactLayout = activeLens === 'data' && activeTab === 'contact' && contactDetail === null && contactScan === null && contactImport === null;
+    const previousContactSources = routeRoot.querySelector<HTMLDetailsElement>(`[${DATA_ROUTE_CONTACT_SOURCES_ATTR}]`);
+    if (activeTab !== 'contact') {
+      contactSourcesOpen = false;
+      openContactSourceErrors.clear();
+    } else if (previousContactSources) {
+      contactSourcesOpen = previousContactSources.open;
+      openContactSourceErrors = new Set(Array.from(previousContactSources.querySelectorAll<HTMLElement>('[data-source-id]:has(.data-source-detail[open])'),
+        row => row.getAttribute('data-source-id') ?? ''));
+    }
     routeRoot.setAttribute('data-task-list-layout', String(compactTaskLayout));
-    routeRoot.setAttribute('data-compact-list-layout', String(compactWorkEntityLayout || compactContactLayout));
+    routeRoot.setAttribute('data-compact-list-layout', String(compactWorkEntityLayout || compactContactLayout || activeLens === 'data' && activeTab === 'mail_fact'));
     const canFacet = !projectWork && !spheresUnsupported && opts.spheres?.readMany && activeLens === 'data' && (isWorkEntityTab(activeTab) || ['contact', 'calendar', 'mail'].includes(activeTab));
     // A filter over no loaded records filters nothing, so it shows once there are
     // records (or while a chosen sphere needs a way back to all).
@@ -9522,6 +11104,7 @@ export const bootstrapDataRoute = (
     if (canFacet) {
       const refs = isWorkEntityTab(activeTab) ? workEntities.map(row => ({ collection: row._kind, id: row.id }))
         : activeTab === 'contact' ? contacts.map(row => ({ collection: 'contact', id: row.contact_id ?? row.email }))
+        : allInboxesVisible ? (allMailInboxes.snapshot().page?.rows ?? []).map(row => ({ collection: 'mail', id: `${row.slug}:${row.record_id}` }))
         : explorerSelectedSlug ? explorerRecords.map(row => ({ collection: activeTab, id: `${explorerSelectedSlug}:${row.record_id}` })) : [];
       facetHasRecords = refs.length > 0;
       const key = JSON.stringify([activeTab, refs]);
@@ -9538,8 +11121,24 @@ export const bootstrapDataRoute = (
           .finally(() => { if (!disposed && generation === facetGeneration) { facetsLoading = false; if (dataSphere !== 'all' || facetError || spheresUnsupported) render(); } });
       }
     }
+    const showDataSphere = canFacet && (facetHasRecords || dataSphere !== 'all');
+    const sphereFilterHtml = showDataSphere ? renderDataSpherePicker(dataSphere) : '';
+    const sphereLabel = dataSphere === 'all' ? '' : dataSphere === 'personal' ? 'Personal' : dataSphere === 'professional' ? 'Work' : 'Unsorted';
+    const sphereScopeNotice = showDataSphere
+      ? `${dataSphere === 'all' ? '' : '<p>This filter applies to loaded records. Load more to find further matches.</p>'}
+        ${facetsLoading && dataSphere !== 'all' ? '<p role="status">Reading sphere placements…</p>' : ''}`
+      : '';
+    const sphereErrorNotice = showDataSphere && facetError ? `<p role="status">${e(facetError)}</p>` : '';
+    const sphereNotice = sphereScopeNotice + sphereErrorNotice;
+    const mailOwnsSphereFilter = mailListVisible && !allInboxesVisible
+      && explorerSelectedSlug !== null && mailInbox.snapshot()?.slug === explorerSelectedSlug;
     if (filePreviewRecord && (activeLens !== 'data' || activeTab !== 'files' || (filePreviewRecord.fromList ? explorerDetail !== null : explorerDetail?.record_id !== filePreviewRecord.id)
       || explorerSelectedSlug !== filePreviewRecord.slug)) { filePreviewAbort?.abort(); filePreviewRecord = null; }
+    if (offlineFileVisit && (activeLens !== 'data' || activeTab !== 'files' || explorerSelectedSlug !== SAVED_FILES_SLUG
+      || explorerDetail?.record_id !== offlineFileVisit.id)) {
+      offlineFileVisit.abort.abort();
+      offlineFileVisit = null;
+    }
     if (fileChatRecord && (activeLens !== 'data' || activeTab !== 'files' || explorerDetail?.record_id !== fileChatRecord.id
       || explorerSelectedSlug !== fileChatRecord.slug)) {
       fileChatAbort?.abort(); fileChatRecord = null;
@@ -9561,6 +11160,7 @@ export const bootstrapDataRoute = (
     const memoryIndexScrollTop = activeLens === 'memory' && memoryDetail !== null
       ? routeRoot.querySelector?.('.memory-reader-entries')?.scrollTop
       : undefined;
+    if (memoryIndexScrollTop !== undefined) memoryReaderEntriesTop = memoryIndexScrollTop;
     const workDraftFocus = activeLens === 'data' && renderedActiveTab === activeTab && isWorkDraftKind(activeTab)
       ? activeElement?.getAttribute?.('data-work-draft-focus') : null;
     const workDraftSelection = workDraftFocus && activeElement?.tagName === 'TEXTAREA'
@@ -9614,11 +11214,10 @@ export const bootstrapDataRoute = (
     const focusedTaskBulk = renderedActiveTab === 'task' ? activeElement?.getAttribute?.(TASK_BULK_FOCUS) ?? null : null;
     const focusedNoteBulk = renderedActiveTab === 'note' ? activeElement?.getAttribute?.(NOTE_BULK_FOCUS) ?? null : null;
     const focusedFileBatch = renderedActiveTab === 'files' ? activeElement?.getAttribute?.(FILE_BATCH_FOCUS) ?? null : null;
-    const fileSourceOptionsBefore = renderedActiveTab === 'files'
-      ? routeRoot.querySelector<HTMLDetailsElement>(FILE_SOURCE_OPTIONS) : null;
-    const focusedFileSource = renderedActiveTab === 'files'
-      ? activeElement?.getAttribute?.(DATA_ROUTE_FILE_SOURCE_LINK_ATTR) ?? null : null;
-    const focusedFileSourceOptions = activeElement?.tagName === 'SUMMARY' && activeElement.parentElement === fileSourceOptionsBefore;
+    const fileToolsBefore = renderedActiveTab === 'files'
+      ? routeRoot.querySelector<HTMLDetailsElement>(FILE_TOOLS_OPTIONS) : null;
+    const fileSourcesOpen = fileToolsBefore?.querySelector<HTMLDetailsElement>(FILE_SOURCE_OPTIONS)?.open ?? false;
+    const focusedFileTool = renderedActiveTab === 'files' ? activeElement?.getAttribute?.(FILE_TOOL_FOCUS) ?? null : null;
     const focusedFileUpload = renderedActiveTab === 'files' && activeElement?.closest?.(`[${Upload.UPLOAD_SHELL_ATTR}="${UPLOAD_WIDGET_ID}"]`)
       ? [Upload.UPLOAD_INPUT_ATTR, Upload.UPLOAD_CANCEL_ATTR].find(attr => activeElement.hasAttribute(attr)) : undefined;
     const reminderScrollTop = activeLens === 'data' && activeTab === 'reminder' && renderedActiveTab === 'reminder'
@@ -9637,7 +11236,7 @@ export const bootstrapDataRoute = (
       : activeElement?.getAttribute?.('data-file-lifecycle') === '' ? 'panel'
       : activeElement?.getAttribute?.('data-file-lifecycle-notice') === '' ? 'notice'
       : fileAction && (fileAction.startsWith('file-version-') || fileAction.startsWith('file-update-')
-        || ['file-usage', 'file-archive', 'file-restore', 'file-delete', 'file-delete-confirm', 'file-delete-cancel', 'file-toggle-archived', 'file-rename', 'file-rename-input', 'file-rename-save', 'file-rename-cancel'].includes(fileAction))
+        || ['file-usage', 'file-archive', 'file-restore', 'file-delete', 'file-delete-confirm', 'file-delete-cancel', 'file-show-current', 'file-show-archived', 'file-rename', 'file-rename-input', 'file-rename-save', 'file-rename-cancel'].includes(fileAction))
         ? fileAction : null;
     const filenameSelection = focusedFileLifecycleKey === 'file-rename-input'
       ? { start: (activeElement as HTMLInputElement).selectionStart, end: (activeElement as HTMLInputElement).selectionEnd } : null;
@@ -9822,13 +11421,21 @@ export const bootstrapDataRoute = (
       && (formResponseDetailId === null || showFormResponseWorkspace())
       && routeRoot.querySelector?.('.data-form-response-workspace-list');
     const formResponseListScroll = formResponseListRepaint ? workSearchScrollHost()?.scrollTop : undefined;
+    const formResponseSearch = formResponseListRepaint && activeElement?.hasAttribute?.(FORM_RESPONSE_SEARCH_ATTR)
+      ? activeElement as HTMLInputElement : null;
+    const formResponseExportMenu = formResponseListRepaint
+      ? routeRoot.querySelector<HTMLDetailsElement>(`[${FORM_RESPONSE_EXPORT_MENU_ATTR}]`) : null;
+    const focusedFormResponseExportMenu = Boolean(formResponseExportMenu && activeElement === formResponseExportMenu.querySelector('summary'));
+    const focusedFormResponseFilterAction = formResponseListRepaint
+      && activeElement?.closest?.('.data-form-response-toolbar, .data-form-response-filter-panel')
+      ? activeElement.getAttribute(DATA_ROUTE_ACTION_ATTR) ?? activeElement.getAttribute(SHARED_ACTION_ATTR) : null;
     const previousFormResponsePane = showFormResponseWorkspace() ? formResponsePane() : undefined;
     const formResponsePaneKey = previousFormResponsePane?.getAttribute(FORM_RESPONSE_READER_SCROLL_ATTR);
     const formResponsePaneTop = previousFormResponsePane?.scrollTop;
     const focusedFormResponseRowId = formResponseListRepaint && activeElement?.getAttribute?.(DATA_ROUTE_ACTION_ATTR) === 'open-form-response'
       ? activeElement.getAttribute(DATA_ROUTE_FORM_RESPONSE_ID_ATTR) : null;
-    const focusedFormResponseToolbarAction = showFormResponseWorkspace()
-      && activeElement?.closest?.('.data-form-response-reader-toolbar')
+    const focusedFormResponseReaderAction = showFormResponseWorkspace()
+      && activeElement?.closest?.(FORM_RESPONSE_READER_ACTIONS)
       && activeElement.closest(`[${DATA_ROUTE_FORM_RESPONSE_DETAIL_ATTR}]`)?.getAttribute(DATA_ROUTE_FORM_RESPONSE_DETAIL_ATTR) === formResponseDetailId
       ? activeElement.getAttribute(DATA_ROUTE_ACTION_ATTR) : null;
     const focusedFormResponseEditorControl =
@@ -10013,7 +11620,10 @@ export const bootstrapDataRoute = (
       && !activeElement.hasAttribute?.('data-commitment-focus') && activeElement.tagName !== 'SUMMARY'
       ? { id: activeElement.closest('.work-entity-commitment-reader')?.getAttribute('data-commitment-id'), action: activeElement.getAttribute?.(SHARED_ACTION_ATTR),
           status: activeElement.hasAttribute?.('data-commitment-status'), notice: activeElement.hasAttribute?.('data-commitment-notice') } : null;
-    const focusedTaskFilterToggle = activeElement?.getAttribute?.(SHARED_ACTION_ATTR) === 'toggle-task-filters';
+    const focusedTaskToggle = renderedActiveTab === 'task' ? activeElement?.getAttribute?.(SHARED_ACTION_ATTR) : null;
+    const focusedNoteToggle = renderedActiveTab === 'note' ? activeElement?.getAttribute?.(SHARED_ACTION_ATTR) : null;
+    const focusedScopeToggle = isScopedWorkList(renderedActiveTab)
+      && activeElement?.getAttribute?.(SHARED_ACTION_ATTR) === `toggle-${renderedActiveTab}-filters` ? renderedActiveTab : null;
     const focusedWorkFilter = activeLens === 'data' && (activeTab === 'task' || activeTab === 'commitment' || activeTab === 'booking')
       && renderedActiveTab === activeTab
       && activeElement?.getAttribute?.(SHARED_ACTION_ATTR)?.startsWith(`filter-${activeTab}-`)
@@ -10142,6 +11752,13 @@ export const bootstrapDataRoute = (
       && activeElement?.hasAttribute?.(COLLECTION_DETAIL_HEADING_ATTR) === true
         ? explorerDetail?.record_id ?? null
         : null;
+    const previousReaderList = activeLens === 'data' && isSingleCollectionTab(activeTab)
+      && renderedActiveTab === activeTab && workListReaderBreakpoint?.matches ? collectionReaderList() : null;
+    const readerListTop = previousReaderList?.scrollTop;
+    const previousReaderId = previousReaderList?.querySelector(selectedReaderRow)
+      ?.getAttribute(COLLECTION_RECORD_ID_ATTR);
+    const focusedReaderRow = previousReaderList?.contains(activeElement ?? null)
+      ? activeElement?.getAttribute?.(COLLECTION_RECORD_ID_ATTR) : null;
     if (pendingExplorerRecordFocus !== null) {
       const stillOwnedByRow =
         renderedActiveTab === pendingExplorerRecordFocus.tab
@@ -10161,10 +11778,14 @@ export const bootstrapDataRoute = (
       : [];
     const contactPreviewEnabled = compactContactLayout && contactDialog === null && contactPreviewBreakpoint?.matches === true;
     const previousContactPreview = compactContactLayout ? contactPreviewElement() : null;
-    const contactListScrollTop = compactContactLayout && (previousContactPreview || contactPreviewSelection)
+    const contactListScrollTop = compactContactLayout && (previousContactPreview || contactPreviewSelection || previousContactSources?.open)
       ? workSearchScrollHost()?.scrollTop : undefined;
     const focusedInContactPreview = previousContactPreview?.contains(activeElement ?? null) === true;
     const focusedContactAction = activeElement?.getAttribute?.(DATA_ROUTE_ACTION_ATTR);
+    const focusedContactTool = activeElement?.closest?.(`[${CONTACT_LIST_TOOLS_ATTR}]`) ? focusedContactAction : null;
+    const focusedContactSource = previousContactSources?.contains(activeElement ?? null)
+      ? activeElement?.closest?.('[data-source-id]')?.getAttribute('data-source-id') ?? null
+      : undefined;
     const focusedContactRow = compactContactLayout
       ? activeElement?.closest?.(`[${DATA_ROUTE_CONTACT_ROW_ATTR}]`) : null;
     const contactPreviewFocusEmail = focusedInContactPreview
@@ -10182,15 +11803,21 @@ export const bootstrapDataRoute = (
           contactTotal,
           loadingMoreContacts,
           contactSearch,
+          { panel: contactListPanel, spherePicker: sphereFilterHtml, sphereLabel, sphereNotice },
           contactDialog,
           contactDiscardGuardOpen,
           contactDetail ? { ...contactDetail, quick_actions: { ...contactDetail.quick_actions, copy_blocked: sourceRecordCopy.busy() },
-            ...(contactActivity.email() === contactDetail.email ? { activity_html: contactActivity.render(contactDetail.response ? 5 : 4) } : {}) } : null,
+            ...(contactActivity.email() === contactDetail.email ? {
+              activity_html: contactActivity.render(contactDetail.response ? 5 : 4,
+                !!opts.contactInteractionChangeCaller && !!contactDetail.contact?.contact_id && contactDetail.contact.merged_into === undefined),
+              activity_has_interactions: contactActivity.canLogInteraction(),
+            } : {}) } : null,
           loadingContactDetail,
           openingContactEditEmail,
           contactScan,
           opts.contactMergeScanNowCaller !== undefined,
           canReviewMerges,
+          contactRecipientGroups.available(),
           contactSources,
           contactImport,
           canImport,
@@ -10219,14 +11846,28 @@ export const bootstrapDataRoute = (
             savingFormResponse,
             formResponseSaveError,
             formResponseDiscard !== null,
-            opts.formResponseExportCaller !== undefined,
-            exportingFormResponseFormat,
+            {
+              filters: formResponseFilters,
+              filtersOpen: formResponseFiltersOpen,
+              formChoices: formResponseFormChoices,
+              canList: opts.formResponseListCaller !== undefined,
+              loading,
+              filtering: filteringFormResponses,
+              listError: errors.form_responses !== undefined,
+              canExport: opts.formResponseExportCaller !== undefined,
+              exportOpen: formResponseExportMenu?.open === true,
+              exportingFormat: exportingFormResponseFormat,
+            },
             showFormResponseWorkspace() ? { editorOpen: formResponseEditorOpen } : undefined,
           )
       : isWorkEntityTab(activeTab)
-        ? (activeTab === 'note' && opts.noteRecovery ? `<style>${NOTE_DRAFT_RECOVERY_STYLES}</style>${workEntityState.dialog ? '' : noteDraftPanel()}` : '') + workDraftSurface() + renderWorkEntitySurface(
+        ? (activeTab === 'note'
+          ? (sharedNoteReview ? '<div data-shared-note-review></div>' : '') + renderBridgeClipReview()
+          : '') + (activeTab === 'note' && opts.noteRecovery ? `<style>${NOTE_DRAFT_RECOVERY_STYLES}</style>${workEntityState.dialog ? '' : noteDraftPanel()}` : '') + workDraftSurface() + renderWorkEntitySurface(
             workEntityState,
-            sources,
+            activeTab === 'note' && workEntityState.dialog?.mode === 'create' && bridgeClipCreateSequence === workEntityDialogOpenSeq
+              ? sources.filter(source => source.id === workEntityState.dialog?.source_id)
+              : sources,
             defaultsByKind,
             workEntities.filter(row => facetIncludes({ collection: row._kind, id: row.id })),
             workEntityTotal,
@@ -10237,7 +11878,7 @@ export const bootstrapDataRoute = (
             bookingLifecycleFilter,
             taskViewFilters,
             commitmentViewFilters,
-            commitmentContactLabels,
+            activeTab === 'booking' ? bookingContactLabels : commitmentContactLabels,
             bookingDetailId,
             bookingDetail,
             bookingDetailError,
@@ -10303,11 +11944,22 @@ export const bootstrapDataRoute = (
               if (activeTab !== 'note' || entity?._kind !== 'note'
                 || workEntityState.dialog?.mode !== 'edit' || workEntityState.dialog.entity_id !== entity.id) return undefined;
               const copy = workReaderCopy.state();
+              const taskTracking = noteTaskTracker.view(canEditNote(entity) && sources.some(source =>
+                source.id === RECUED_BUILTIN_SOURCE_ID('task') && source.source_kind === 'builtin'
+                && source.write_capable && source.sync_posture !== 'read_through'));
               return { entity, mode: noteMode, can_edit: canEditNote(entity), related: noteRelated.view(), duplicate: duplicateControls(), format: noteReader.format(), find: noteFind.state(), navigation_html: workReaderNavigation.render(),
+                version_history: canViewNoteVersions(entity),
+                procedure_href: entity.source_id === RECUED_BUILTIN_SOURCE_ID('note') && entity.connection_id === undefined
+                  && canEditNote(entity) ? opts.noteProcedureHref?.(entity.id) : undefined,
+                can_share_copy: canShareNote(entity),
+                can_append: canAppendNote(entity),
+                can_open_files: !!opts.noteFilesCallers && !!opts.filePreviewCallers && entity.deleted_at == null,
+                delete_html: canDeleteLocalWork(entity) ? renderDeleteWorkAction('note', hasDataInFlightWork() || pendingWorkEntityDialogOpen !== null) : undefined,
                 task: { can_create: Boolean(opts.workEntityGetCaller && opts.workEntitySourceListCaller && opts.workEntityUpsertCaller),
                   busy: noteTaskPreparing?.note === entity && noteTaskPreparing.sequence === workEntityDialogOpenSeq ? noteTaskPreparing.action : undefined,
                   disabled: hasDataInFlightWork() || pendingWorkEntityDialogOpen !== null || noteCopying || workReaderCopy.busy(),
                   created: noteTaskCreated && sameNoteTaskRecord(noteTaskCreated.note, entity) ? { title: noteTaskCreated.task.title } : undefined },
+                ...(taskTracking ? { task_tracking: taskTracking } : {}),
                 copy, copying: noteCopying, opening: pendingWorkEntityDialogOpen?.id === entity.id,
                 notice: copy?.notice ?? noteNotice };
             })(),
@@ -10334,7 +11986,7 @@ export const bootstrapDataRoute = (
               : workEntityState.dialog?.entity_id && opts.taskBlockerNavigation?.owns(workEntityState.dialog.entity_id) ? 'Back to Today'
               : activeCalendarWork() ? 'Back to event' : activeMailWork() ? 'Back to email' : activeDuplicate() ? `Back to original ${workEntityState.kind}` : projectChildReturn?.linking ? `Back to ${projectChildReturn.kind === 'task' ? 'tasks' : projectChildReturn.kind === 'note' ? 'notes' : 'commitments'}` : projectChildReturn ? 'Back to project' : exactSearchReturn ? 'Back to search' : workSearchReturn ? 'Back to search' : undefined,
             projectOverviewProps(projectAttentionAboutOpen),
-            activeTab === 'task' && workListOpen && taskViewFilters.completion !== 'paused_repeats' && taskBulk.enabled()
+            taskSelectionAvailable && taskSelectionOpen
               ? { selection: taskBulk.selection(), html: taskBulk.render() }
               : activeTab === 'note' && workListOpen && noteBulk.enabled() ? { kind: 'note', selection: noteBulk.selection(), html: noteBulk.render() } : undefined,
             projectLinkReview,
@@ -10342,14 +11994,29 @@ export const bootstrapDataRoute = (
             (() => {
               const entity = workEntityDialogEntity;
               if (activeTab !== 'task' || entity?._kind !== 'task' || workEntityState.dialog?.mode !== 'edit' || workEntityState.dialog.entity_id !== entity.id) return undefined;
-              const dependencies = taskRelated.dependencies();
+              const dependencies = taskRelated.dependencies(entity.commitment_blockers);
+              const expandedActivity = routeRoot.querySelector?.('details[data-task-section="activity"][open]')
+                ?.closest('.work-entity-task-reader')?.getAttribute('data-task-id') === entity.id;
               return { entity, mode: taskMode, can_edit: canEditTask(entity), related: taskRelated.view(), notice: taskNotice, find: taskFind.state(), navigation_html: workReaderNavigation.render(),
+                activity_open: expandedActivity, completion_file_preview: Boolean(opts.filePreviewCallers),
+                completion_page: taskEvidencePage?.sequence === workEntityDialogOpenSeq ? taskEvidencePage : undefined,
+                updates_page: taskUpdatesPage?.sequence === workEntityDialogOpenSeq ? taskUpdatesPage : undefined,
+                review_pending_title: taskMode === 'read' && canReviewPendingTitle(entity),
+                review_duplicates: taskMode === 'read' && !!opts.taskDuplicateCallers && entity.deleted_at == null
+                  && (entity.sync_state === 'live' || entity.sync_state === 'stale_unreachable'),
                 reply_watch_html: taskMode === 'read' ? taskReplyWatchSlot(mailFollowUpTaskRef(entity)) : undefined,
+                delete_html: canDeleteLocalWork(entity) ? renderDeleteWorkAction('task', hasDataInFlightWork() || pendingWorkEntityDialogOpen !== null) : undefined,
                 repeat_html: taskMode === 'read' && entity.repeat_series
                   ? renderTaskRepeat(entity.repeat_series, Boolean(opts.taskRepeatChangeCaller),
                     workEntityState.dialog.submitting || pendingWorkEntityDialogOpen !== null)
                   : undefined,
+                can_change_checklist: canChangeTaskChecklist(entity) && !hasDataInFlightWork() && pendingWorkEntityDialogOpen === null,
                 reminder_html: taskMode === 'read' ? workReminder.render(entity, workReminderContext(entity)) : undefined,
+                handoff_html: taskMode === 'read' && opts.taskHandoffCallers && entity.source_id === RECUED_BUILTIN_SOURCE_ID('task')
+                  && entity.sync_state === 'live' && entity.deleted_at == null && !entity.pending_write ? '<div data-task-handoff-slot></div>' : undefined,
+                ready_reminder_html: taskMode === 'read' ? taskReadyReminder.render(entity, workReminderContext(entity), hasDataInFlightWork()) : undefined,
+                scheduled_time: taskCalendarBlocksAvailable && Boolean(opts.workEntityLinkedFromCaller && opts.calendarEventCallers?.get),
+                time_worked: Boolean(taskTime && taskTimeTask()),
                 calendar: { available: taskMode === 'read' && calendarCreateSurface.available() && Boolean(opts.workEntityGetCaller) && canScheduleTask(entity),
                   busy: taskCalendarPreparing?.id === entity.id && taskCalendarPreparing.navigation === navigationGeneration && taskCalendarPreparing.sequence === workEntityDialogOpenSeq },
                 copy: workReaderCopy.state(),
@@ -10357,15 +12024,39 @@ export const bootstrapDataRoute = (
                 opening: pendingWorkEntityDialogOpen?.id === entity.id && pendingWorkEntityDialogOpen.intent !== 'read' };
             })(),
             compactTaskLayout ? {
-              scope_filter_html: canFacet && (facetHasRecords || dataSphere !== 'all') ? renderDataSpherePicker(dataSphere) : '',
-              scope_label: dataSphere === 'all' ? '' : `${dataSphere === 'personal' ? 'Personal' : dataSphere === 'professional' ? 'Work' : 'Unsorted'} (loaded records)`,
+              scope_filter_html: sphereFilterHtml,
+              scope_label: sphereLabel ? `${sphereLabel} (loaded records)` : '',
               active_scope_filters: Number(dataSphere !== 'all'),
               filters_open: taskFiltersOpen,
+              ...(taskSelectionAvailable ? { selection_toggle: { open: taskSelectionOpen, busy: taskBulk.busy() } } : {}),
             } : undefined,
             compactWorkEntityLayout,
             inlineWorkReader || inlineBookingReader,
             taskRepeatAvailable,
+            taskChecklistAvailable,
             projectLinkContextHtml,
+            !!taskDeadlineEvent(),
+            projectTimeBudgetAvailable,
+            compactNoteLayout ? {
+              panel: noteListPanel,
+              sphere_filter_html: sphereFilterHtml,
+              sphere_label: showDataSphere ? sphereLabel : '',
+              filter_notice_html: sphereNotice,
+              more_html: workEntityState.dialog === null && canImportNotes()
+                ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="import-note-markdown">${WORK_LIST_HEADER_ACTIONS['import-note-markdown']}</button>` : '',
+            } : undefined,
+            scopedWorkListKind ? {
+              filters_open: scopedFiltersOpen[scopedWorkListKind],
+              sphere_filter_html: sphereFilterHtml,
+              sphere_label: showDataSphere && sphereLabel ? `${sphereLabel} (loaded records)` : '',
+              filter_notice_html: sphereScopeNotice,
+              secondary_action_html: scopedWorkListKind === 'booking' && workEntityState.dialog === null && canCheckBookingConflicts()
+                ? `<button type="button" class="data-button work-entity-booking-calendar-conflicts" ${DATA_ROUTE_ACTION_ATTR}="check-booking-conflicts"
+                    aria-label="${WORK_LIST_HEADER_ACTIONS['check-booking-conflicts']}">
+                    <span class="work-entity-booking-conflicts-full">${WORK_LIST_HEADER_ACTIONS['check-booking-conflicts']}</span>
+                    <span class="work-entity-booking-conflicts-short">Conflicts</span>
+                  </button>` : undefined,
+            } : undefined,
           )
         : activeTab === 'search'
           ? renderUniversalSearch({
@@ -10434,18 +12125,34 @@ export const bootstrapDataRoute = (
               actionAttr: DATA_ROUTE_ACTION_ATTR,
             }, (opts.now ?? Date.now)())
         : activeTab === 'mail_fact'
-          ? mailFacts.render()
+          ? mailFacts.render(usesCollectionPicker())
         : activeTab === 'reminder'
           ? remindersSurface.render()
+        : activeTab === 'recently-deleted'
+          ? deletedWork.render()
         : activeTab === 'records'
           ? renderRecordsExplorer({ ...recordsState, importBusy: recordsImport.hasInFlightWork(),
-              canWatchCustomer: !!opts.customerDecisionWatches && currentDecisionRef() !== null }, recordsImport.render(), {
+              canWatchCustomer: !!opts.customerDecisionWatches && currentDecisionRef() !== null,
+              canRequestDocumentUpload: !!opts.documentUploadCallers && currentDocumentUploadTarget() !== null,
+              canBrowseDocumentExpiry: !!opts.documentUploadCallers?.expiring && inDocumentIntake(),
+              canShareDocumentChecklist: !!opts.documentChecklistCallers && currentDocumentIntakeTarget('request') !== null,
+              canBrowseMonthlyDocuments: !!opts.monthlyDocumentCallers && inDocumentIntake(),
+              canSetUpMonthlyDocuments: !!opts.monthlyDocumentCallers && currentDocumentIntakeTarget('request') !== null }, recordsImport.render(), {
               desktop: recordsDesktopBreakpoint?.matches === true,
+              compact: recordsCompactBreakpoint?.matches === true,
+              pickerVisible: usesCollectionPicker(),
+              filtersOpen: recordsFiltersOpen,
               managementOpen: recordsManagementOpen,
-              ...(recordsInspector ? { inspector: { pendingId: recordsInspectorReadId ?? undefined } } : {}),
+              duplicateReview: canReviewDuplicates(),
+              recipeBatch: recordsRecipeBatch.view(recordsBatchNamespace?.state.state === 'ready'
+                && !recordsState.loading && recordsState.records.length > 0
+                && (recordsState.groupCounts === null || recordsState.selectedGroup !== null)),
+              ...(recordsInspector ? { inspector: {
+                pendingId: recordsInspectorReadId ?? undefined,
+              } } : {}),
             })
         : isExplorerTab(activeTab) || isSingleCollectionTab(activeTab)
-          ? renderExplorerTab(activeTab)
+          ? renderExplorerTab(activeTab, { sphereFilterHtml, sphereLabel: showDataSphere ? sphereLabel : '', sphereNoticeHtml: sphereNotice })
         : // Only `crm` remains a `data.timeline` raw-id drill-down — mail /
           // calendar / files / webhook browse via the explorer, annotation /
           // link via the single-collection explorer. `crm` has no local
@@ -10480,6 +12187,8 @@ export const bootstrapDataRoute = (
           composeDiscardGuard: memoryComposeDiscardGuardOpen,
           detail: memoryDetail,
           desktopReader: memoryReaderBreakpoint?.matches === true,
+          canOpen: opts.memoryGetCaller !== undefined,
+          toolsOpen: memoryToolsOpen,
           importPanel: memoryImport,
           importDiscardGuard: memoryImportDiscardGuardOpen,
           ...(memoryFilteringOrigin !== null
@@ -10582,13 +12291,19 @@ export const bootstrapDataRoute = (
             verificationItemReady,
           );
     const collectionNavigationLocked = savingFormResponse || formResponseDiscard !== null
-      || hasRecordsInFlightWork() || contactRecovery.busy() || fileBatch.busy();
+      || hasRecordsInFlightWork() || contactRecovery.busy() || fileBatch.busy() || deletedWork.isRestoring();
+    const collectionGroups = deletedWorkAvailable || activeTab === 'recently-deleted'
+      ? DATA_TAB_GROUPS.map(group => group.tabs === DATA_OWNED_CLUSTER
+        ? { ...group, tabs: [...group.tabs, 'recently-deleted' as const] } : group)
+      : DATA_TAB_GROUPS;
     const railToggle = activeLens === 'data' ? `<button type="button" class="data-button data-collection-rail-toggle"
       ${DATA_ROUTE_ACTION_ATTR}="${COLLECTION_RAIL_TOGGLE_ACTION}" aria-expanded="${!collectionsCollapsed}"
       aria-controls="${DATA_ROUTE_TABLIST_ID}">${collectionRailToggleLabel()}</button>` : '';
     const toolbarInHeader = usesDesktopToolbar();
+    const compactFactReader = activeLens === 'data' && activeTab === 'mail_fact' && usesCollectionPicker() && mailFacts.isPageReader();
     const lensSwitcher = renderLensSwitcher(activeLens, DATA_ROUTE_ACTION_ATTR,
-      memoryExporting || memoryFilteringOrigin !== null || hasRecordsInFlightWork() || contactRecovery.busy() || fileBatch.busy());
+      memoryExporting || memoryFilteringOrigin !== null || hasRecordsInFlightWork() || contactRecovery.busy() || fileBatch.busy()
+      || deletedWork.isRestoring());
     const inlineToolbar = toolbarInHeader ? '' : lensSwitcher + railToggle;
     const collectionToolbar = activeLens === 'data'
       ? `<div class="data-collection-toolbar" data-inline-data-toolbar>${inlineToolbar}</div>`
@@ -10612,19 +12327,20 @@ export const bootstrapDataRoute = (
         ? `<p><button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="return-recent-source-search">Back to search</button></p>` : ''}
       ${activeTab !== 'booking' && !projectChildReturn && workSearchReturn && workEntityState.dialog === null
         ? `<p><button type="button" ${DATA_ROUTE_ACTION_ATTR}="return-work-search">Back to search</button></p>` : ''}
-      ${collectionToolbar}
+      ${compactFactReader ? '' : collectionToolbar}
       <div class="data-collection-workspace${activeLens === 'data' ? ' data-collection-workspace--split' : ''}">
-      ${activeLens === 'memory' ? '' : renderTabs(activeTab, collectionNavigationLocked, collectionRailBreakpoint?.matches === true)}
+      ${activeLens === 'memory' ? '' : renderTabs(activeTab, collectionNavigationLocked, collectionRailBreakpoint?.matches === true, collectionGroups)}
       <div class="data-collection-content">
-      ${activeLens === 'memory' ? '' : renderCollectionHeader(activeTab, collectionNavigationLocked,
+      ${activeLens === 'memory' || compactFactReader ? '' : renderCollectionHeader(activeTab, collectionNavigationLocked, collectionGroups,
         workListKind ? { kind: workListKind, can_create: canCreateWorkEntity(workEntityState, sources) }
-          : compactContactLayout ? { kind: 'contact' } : undefined)}
-      ${loading && activeLens !== 'memory' && activeTab !== 'calendar' ? '<p class="data-loading">Loading data...</p>' : ''}
+          : compactContactLayout ? { kind: 'contact' }
+            : isReceivedTab(activeTab) ? { kind: 'form_response' }
+              : activeTab === 'mail_fact' || activeTab === 'records' ? { kind: activeTab } : undefined)}
+      ${loading && activeLens !== 'memory' && activeTab !== 'calendar' && activeTab !== 'recently-deleted' ? '<p class="data-loading">Loading data...</p>' : ''}
       ${renderErrors(activeLens === 'data' && activeTab === 'contact' && contactDetail && contactActivity.enabled() ? { ...errors, timeline: undefined } : errors)}
       ${activeLens === 'data' && activeTab === 'commitment' && !workEntityState.dialog && commitmentNotice ? `<p role="status">${e(commitmentNotice)}</p>` : ''}
-      ${canFacet && (facetHasRecords || dataSphere !== 'all') ? `${compactTaskLayout ? '' : renderDataSpherePicker(dataSphere)}
-        ${dataSphere === 'all' ? '' : '<p>This filter applies to loaded records. Load more to find further matches.</p>'}
-        ${facetsLoading && dataSphere !== 'all' ? '<p role="status">Reading sphere placements…</p>' : ''}${facetError ? `<p role="status">${e(facetError)}</p>` : ''}` : ''}
+      ${compactNoteLayout || mailOwnsSphereFilter || activeTab === 'contact' ? ''
+        : scopedWorkListKind ? sphereErrorNotice : (compactTaskLayout ? '' : sphereFilterHtml) + sphereNotice}
       ${activeLens === 'memory'
         ? lensBody
         : `<div ${DATA_ROUTE_TAB_PANEL_ATTR} id="${DATA_ROUTE_TAB_PANEL_ID}"
@@ -10641,7 +12357,8 @@ export const bootstrapDataRoute = (
     const picker = routeRoot.querySelector<HTMLSelectElement>(`[${DATA_ROUTE_COLLECTION_PICKER_ATTR}]`);
     const reminderHost = workReminder.preservedHost() ?? mailReminders.preservedHost();
     const previewSlot = savedFilePreviewPane?.preservedSlot();
-    const preserved = reminderHost?.isConnected ? reminderHost : previewSlot?.isConnected ? previewSlot : crmSearch ?? picker;
+    const preserved = reminderHost?.isConnected ? reminderHost
+      : previewSlot?.isConnected ? previewSlot : crmSearch ?? formResponseSearch ?? picker;
     const previousCollectionRail = routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_TABLIST_ATTR}]`);
     if (previousCollectionRail && !usesCollectionPicker()) collectionRailScrollTop = previousCollectionRail.scrollTop;
     readerPassage.captureFocus();
@@ -10655,17 +12372,28 @@ export const bootstrapDataRoute = (
         ? `[${reminderHost?.hasAttribute(MAIL_REMINDER_CREATE_HOST) ? MAIL_REMINDER_CREATE_HOST : RECORD_REMINDER_HOST}]`
         : preserved === previewSlot ? SAVED_FILE_PREVIEW_SLOT_SELECTOR
         : preserved === crmSearch ? `[${DATA_ROUTE_ACTION_ATTR}="contact-import-search"]`
+        : preserved === formResponseSearch ? `[${FORM_RESPONSE_SEARCH_ATTR}]`
         : `[${DATA_ROUTE_COLLECTION_PICKER_ATTR}]`);
       if (nextControl && reconcileNativeField(routeRoot, nextRoot, preserved, nextControl)) {
         if (preserved === crmSearch && crmSearch.value !== (nextControl as HTMLInputElement).value) {
           crmSearch.value = (nextControl as HTMLInputElement).value;
         }
+        if (preserved === formResponseSearch && formResponseSearch.value !== (nextControl as HTMLInputElement).value) {
+          formResponseSearch.value = (nextControl as HTMLInputElement).value;
+        }
         if (preserved === picker && picker) {
+          const nextPicker = nextControl as HTMLSelectElement;
+          const nextOptions = Array.from(nextPicker.options ?? []);
+          if (picker.options && (picker.options.length !== nextOptions.length
+            || nextOptions.some((option, index) => option.value !== picker.options[index]?.value))) {
+            picker.replaceChildren(...Array.from(nextPicker.children));
+          }
           if (picker.value !== activeTab) picker.value = activeTab;
-          picker.disabled = (nextControl as HTMLSelectElement).disabled;
+          picker.disabled = nextPicker.disabled;
         }
       } else routeRoot.innerHTML = markup;
     } else routeRoot.innerHTML = markup;
+    focusRecordsRecipeBatchControl(routeRoot, focusedRecordsBatch);
     syncDesktopToolbar(toolbarInHeader ? lensSwitcher : '', toolbarInHeader ? railToggle : '');
     if (desktopProjectLink) {
       const header = routeRoot.querySelector<HTMLElement>('.work-entity-project-link-header');
@@ -10679,8 +12407,10 @@ export const bootstrapDataRoute = (
     layoutCommitmentFields();
     if (activeLens === 'memory' && memoryDetail !== null) {
       const index = routeRoot.querySelector?.<HTMLElement>('.memory-reader-entries');
-      if (index && memoryIndexScrollTop !== undefined) index.scrollTop = memoryIndexScrollTop;
-      else index?.querySelector?.('.memory-row.is-selected')?.scrollIntoView?.({ block: 'nearest' });
+      if (index && memoryReaderEntriesTop !== undefined) index.scrollTop = memoryReaderEntriesTop;
+      if (memoryIndexScrollTop === undefined) {
+        index?.querySelector?.('.memory-row.is-selected')?.scrollIntoView?.({ block: 'nearest' });
+      }
       if (memoryReaderFocusScope && activeElement) {
         const scope = routeRoot.querySelector?.(memoryReaderFocusScope);
         const target = findMemoryReaderFocus(scope, activeElement);
@@ -10694,6 +12424,22 @@ export const bootstrapDataRoute = (
       }
     }
     savedFilePreviewPane?.restore(activeElement ?? null);
+    if (compactContactLayout) {
+      const sources = routeRoot.querySelector<HTMLDetailsElement>(`[${DATA_ROUTE_CONTACT_SOURCES_ATTR}]`);
+      if (sources) {
+        sources.open = contactSourcesOpen;
+        let summary = sources.querySelector<HTMLElement>('.data-sources-summary');
+        for (const source of sources.querySelectorAll<HTMLElement>('[data-source-id]')) {
+          const id = source.getAttribute('data-source-id') ?? '';
+          const details = source.querySelector<HTMLDetailsElement>('.data-source-detail');
+          if (!details) continue;
+          details.open = openContactSourceErrors.has(id);
+          if (id === focusedContactSource) summary = details.querySelector('summary');
+        }
+        if (focusedContactSource !== undefined) focusListTarget(summary);
+      }
+      if (focusedContactTool && contactDialog === null) focusContactTool(focusedContactTool);
+    }
     if (contactListScrollTop !== undefined) {
       const host = workSearchScrollHost();
       if (host) host.scrollTop = contactListScrollTop;
@@ -10744,8 +12490,14 @@ export const bootstrapDataRoute = (
     workLinkPreviews.mount();
     recordLinkInsert.mount(); searchRecordPreviews.mount();
     workLinkedFrom.mount();
+    calendarMeetingNotes.mount();
+    calendarFollowUps.mount();
+    taskScheduledTime.mount();
+    taskTime?.mount();
+    mountTaskHandoff();
     noteReader.restore(routeRoot);
-    taskReader.restore(routeRoot, { pending: pendingWorkEntityDialogOpen?.kind === 'task' || workReminder.initialReadPending() });
+    taskReader.restore(routeRoot, { pending: pendingWorkEntityDialogOpen?.kind === 'task' || workReminder.initialReadPending() || taskReadyReminder.initialReadPending() });
+    if (handoffFocus?.isConnected && doc.activeElement === doc.body) handoffFocus.focus({ preventScroll: true });
     commitmentReader.restore(routeRoot); bookingReader.restore(routeRoot, workSearchScrollHost());
     if (workListScrollTop !== undefined) {
       // Reopening the reader's sections restores its full height before the list scroll is applied.
@@ -10782,38 +12534,68 @@ export const bootstrapDataRoute = (
       const host = workSearchScrollHost();
       if (host) host.scrollTop = recordsScrollTop;
     }
+    if (recordsActive) {
+      const rail = routeRoot.querySelector?.<HTMLElement>('.records-kind-nav');
+      if (rail && rail.scrollWidth > rail.clientWidth) {
+        if (recordsPreviousKind === recordsState.selectedKind && recordsKindScrollLeft !== undefined) {
+          rail.scrollLeft = recordsKindScrollLeft;
+        } else {
+          const selected = rail.querySelector('[aria-selected="true"]')?.getBoundingClientRect();
+          const bounds = rail.getBoundingClientRect();
+          if (selected && selected.right > bounds.right) rail.scrollLeft += selected.right - bounds.right;
+          else if (selected && selected.left < bounds.left) rail.scrollLeft -= bounds.left - selected.left;
+        }
+      }
+    }
     if (recordsFocus) focusRecordsIdentity(recordsFocus, recordsIndexScroll === undefined);
-    if (recordsHeadingFocused) routeRoot.querySelector?.<HTMLElement>('#records-detail-title')?.focus({ preventScroll: true });
+    if (recordsFocusMovesToDetail) focusRecordsDetailHeading();
+    else if (recordsHeadingFocused) routeRoot.querySelector?.<HTMLElement>('#records-detail-title')?.focus({ preventScroll: true });
     if (agendaVisible) {
       const disclosure = routeRoot.querySelector?.<HTMLDetailsElement>('details[data-calendar-agenda-sources]');
       if (disclosure) disclosure.open = pendingCalendarAgendaRestore?.sourcesOpen ?? agendaSourcesOpen ?? false;
-      if (agendaDayScroll) {
-        const pane = routeRoot.querySelector<HTMLElement>(`[${CALENDAR_MONTH_DAY_SCROLL_ATTR}]`);
-        if (pane?.getAttribute(CALENDAR_MONTH_DAY_SCROLL_ATTR) === agendaDayScroll.day) pane.scrollTop = agendaDayScroll.scrollTop;
-      }
-      const requestedFocus = calendarAgenda.takeFocus();
+      const monthPane = calendarMonthScrollPane();
+      const paneKey = monthPane?.getAttribute(CALENDAR_MONTH_PANE_SCROLL_ATTR);
+      if (monthPane && agendaPaneScroll && agendaPaneScroll.key === paneKey) monthPane.scrollTop = agendaPaneScroll.scrollTop;
+      const requestedFocus = calendarNeedsReply.isOpen() ? calendarNeedsReply.takeFocus() : calendarAgenda.takeFocus();
       const key = requestedFocus ?? pendingCalendarAgendaRestore?.key ?? agendaFocus;
       if (key) {
         const controls = [...routeRoot.querySelectorAll<HTMLElement>(`[${AGENDA_FOCUS}]`)];
-        const target = controls.find(control => control.getAttribute(AGENDA_FOCUS) === key);
+        const matching = controls.find(control => control.getAttribute(AGENDA_FOCUS) === key);
+        // A successful retry removes its button. Keep focus with the source controls.
+        const retryFocusKey = !matching && key.startsWith('retry:') && calendarMonthBreakpoint?.matches
+          ? disclosure?.open ? 'source:' + key.slice('retry:'.length) : 'sources'
+          : null;
+        const retryFocus = retryFocusKey ? controls.find(control => control.getAttribute(AGENDA_FOCUS) === retryFocusKey) : undefined;
+        const target = matching ?? retryFocus;
         if (target || !pendingCalendarAgendaRestore || !calendarAgenda.isBusy()) {
           const splitMonth = routeRoot.querySelector(`[${CALENDAR_MONTH_WORKSPACE_ATTR}]`) !== null;
           agendaFocusFallback = target === undefined || requestedFocus !== null || (focusedDayAgenda && hadSplitMonth !== splitMonth);
-          if (requestedFocus !== null && target && splitMonth) {
+          const restoringSearchResult = pendingCalendarAgendaRestore !== null && target?.closest('.calendar-agenda-day') != null
+            && (paneKey?.startsWith('search:') || agendaPaneScroll?.key.startsWith('search:'));
+          if (target && (retryFocus !== undefined || (requestedFocus !== null && splitMonth) || restoringSearchResult)) {
             const host = workSearchScrollHost();
             if (host && agendaScroll !== undefined) host.scrollTop = agendaScroll;
+            const targetPane = monthPane?.contains(target) ? monthPane : null;
+            const paneRect = targetPane?.getBoundingClientRect();
+            if (targetPane && paneRect && requestedFocus?.startsWith('search-day:')) {
+              const padding = Number.parseFloat(doc.defaultView?.getComputedStyle?.(targetPane).paddingTop ?? '0');
+              targetPane.scrollTop += target.getBoundingClientRect().top - paneRect.top - padding;
+            }
             const viewport = host?.getBoundingClientRect(), rect = target.getBoundingClientRect();
-            // A visible date stays in place. Arrow navigation can still reveal an offscreen date.
-            agendaFocusFallback = rect.top < Math.max(0, viewport?.top ?? 0)
-              || rect.bottom > Math.min(viewport?.bottom ?? Infinity, doc.defaultView?.innerHeight ?? Infinity);
+            // Reveal an offscreen target while keeping visible controls where they were.
+            agendaFocusFallback = rect.top < Math.max(0, viewport?.top ?? 0, paneRect?.top ?? 0)
+              || rect.bottom > Math.min(viewport?.bottom ?? Infinity, paneRect?.bottom ?? Infinity, doc.defaultView?.innerHeight ?? Infinity);
           }
-          const fallback = calendarAgenda.snapshot().query.trim() ? 'search' : 'date';
+          const fallback = calendarNeedsReply.isOpen() ? NEEDS_REPLY_HEADING : calendarAgenda.snapshot().query.trim() ? 'search' : 'date';
           const focused = target ?? controls.find(control => control.getAttribute(AGENDA_FOCUS) === fallback);
           focused?.focus({ preventScroll: !agendaFocusFallback });
           if (target?.getAttribute(AGENDA_FOCUS) === 'search' && agendaSelection && agendaSelection.start !== null && agendaSelection.end !== null) {
             (target as HTMLInputElement).setSelectionRange(agendaSelection.start, agendaSelection.end, agendaSelection.direction ?? undefined);
           }
-          pendingCalendarAgendaRestore = null;
+          // A partial read can temporarily shorten the results and clamp scrollTop.
+          if (!paneKey?.startsWith('search:') || pendingCalendarAgendaRestore?.paneScroll?.key !== paneKey || !calendarAgenda.isBusy()) {
+            pendingCalendarAgendaRestore = null;
+          }
         }
       }
     }
@@ -10953,7 +12735,13 @@ export const bootstrapDataRoute = (
         : commitmentFocused.action ? reader?.querySelector<HTMLElement>(`[data-action="${commitmentFocused.action}"]`) : null;
       (target ?? reader?.querySelector<HTMLElement>('[data-commitment-status]'))?.focus?.({ preventScroll: true });
     }
-    if (focusedTaskFilterToggle && activeTab === 'task') routeRoot.querySelector<HTMLElement>('[data-action="toggle-task-filters"]')?.focus?.({ preventScroll: true });
+    if (compactTaskLayout && (focusedTaskToggle === 'toggle-task-filters' || focusedTaskToggle === 'toggle-task-selection')) {
+      focusTaskListToggle(focusedTaskToggle);
+    }
+    if (compactNoteLayout && (focusedNoteToggle === 'toggle-note-filters' || focusedNoteToggle === 'toggle-note-more')) {
+      focusNoteListToggle(focusedNoteToggle === 'toggle-note-filters' ? 'filters' : 'more');
+    }
+    if (scopedWorkListKind && focusedScopeToggle === scopedWorkListKind) focusScopedWorkFilters(scopedWorkListKind);
     if (focusedWorkFilter !== null && activeLens === 'data') {
       routeRoot.querySelector<HTMLElement>(`select[${SHARED_ACTION_ATTR}="${focusedWorkFilter}"]`)
         ?.focus?.({ preventScroll: true });
@@ -11039,7 +12827,7 @@ export const bootstrapDataRoute = (
       const origin = pendingWorkReaderListReturn; pendingWorkReaderListReturn = null;
       const host = workSearchScrollHost(); if (host) host.scrollTop = origin.scrollTop;
       workEntityDialogReturnFocus = { mode: 'edit', kind: origin.kind, id: origin.id };
-      focusWorkEntityDialogReturnTarget();
+      focusWorkEntityDialogReturnTarget(origin.kind === 'project' || origin.preserveScroll === true);
     }
     if (
       focusedWorkEntityDialogSubmit
@@ -11131,9 +12919,9 @@ export const bootstrapDataRoute = (
         pane.scrollTop = formResponsePaneTop;
       }
       if (focusedFormResponseRowId) formResponseRow(focusedFormResponseRowId)?.focus?.({ preventScroll: true });
-      if (focusedFormResponseToolbarAction) {
-        Array.from(routeRoot.querySelectorAll?.<HTMLElement>('.data-form-response-reader-toolbar button') ?? [])
-          .find(button => button.getAttribute(DATA_ROUTE_ACTION_ATTR) === focusedFormResponseToolbarAction)?.focus({ preventScroll: true });
+      if (focusedFormResponseReaderAction) {
+        Array.from(routeRoot.querySelectorAll?.<HTMLElement>(`${FORM_RESPONSE_READER_ACTIONS} button`) ?? [])
+          .find(button => button.getAttribute(DATA_ROUTE_ACTION_ATTR) === focusedFormResponseReaderAction)?.focus({ preventScroll: true });
       }
     }
     if (
@@ -11213,6 +13001,17 @@ export const bootstrapDataRoute = (
         pendingFormResponseEditorFocus !== null
         && replacement !== null
       ) {
+        if (formResponseSaveError?.field === formResponseEditorFocus.control) {
+          const pane = formResponsePane();
+          const field = pane && replacement.closest?.('.data-response-editor-field');
+          if (pane && field) {
+            const paneBox = pane.getBoundingClientRect();
+            const fieldTop = field.getBoundingClientRect().top;
+            if (fieldTop < paneBox.top || replacement.getBoundingClientRect().top >= paneBox.bottom) {
+              pane.scrollTop += fieldTop - paneBox.top;
+            }
+          }
+        }
         pendingFormResponseEditorFocus = null;
       } else if (
         pendingFormResponseEditorFocus !== null
@@ -11228,6 +13027,16 @@ export const bootstrapDataRoute = (
         ) as HTMLElement | null;
         fallback?.focus?.({ preventScroll: true });
         pendingFormResponseEditorFocus = null;
+      }
+    }
+    if (formResponseListRepaint) {
+      if (focusedFormResponseFilterAction !== null) {
+        focusListTarget(routeRoot.querySelector<HTMLElement>(
+          `[${DATA_ROUTE_ACTION_ATTR}="${focusedFormResponseFilterAction}"], [${SHARED_ACTION_ATTR}="${focusedFormResponseFilterAction}"]`,
+        ));
+      }
+      if (focusedFormResponseExportMenu) {
+        focusListTarget(routeRoot.querySelector<HTMLElement>(`[${FORM_RESPONSE_EXPORT_MENU_ATTR}] > summary`));
       }
     }
     if (
@@ -11420,6 +13229,21 @@ export const bootstrapDataRoute = (
       ) as HTMLElement | null;
       replacement?.focus?.({ preventScroll: true });
     }
+    if (activeLens === 'data' && isSingleCollectionTab(activeTab) && workListReaderBreakpoint?.matches) {
+      const list = collectionReaderList();
+      if (list) {
+        if (readerListTop !== undefined) list.scrollTop = readerListTop;
+        const selected = list.querySelector<HTMLElement>(selectedReaderRow);
+        if (previousReaderId !== selected?.getAttribute(COLLECTION_RECORD_ID_ATTR)) {
+          revealReaderRow(list, selected);
+        }
+        if (focusedReaderRow != null && pendingExplorerRecordFocus === null) {
+          const replacement = Array.from(list.querySelectorAll<HTMLElement>(`[${COLLECTION_RECORD_ID_ATTR}]`))
+            .find(row => row.getAttribute(COLLECTION_RECORD_ID_ATTR) === focusedReaderRow);
+          focusListTarget(replacement ?? selected ?? collectionReaderFocusTarget());
+        }
+      }
+    }
     if (
       pendingExplorerRecordFocus !== null
       && pendingExplorerRecordFocus.tab === activeTab
@@ -11434,6 +13258,9 @@ export const bootstrapDataRoute = (
         )
       ) as HTMLElement | null;
       target?.focus?.({ preventScroll: true });
+      if (isSingleCollectionTab(activeTab) && workListReaderBreakpoint?.matches) {
+        target?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
     }
     if (pendingContactLoadMoreFocus) {
       const loadMore = routeRoot.querySelector?.(
@@ -11522,6 +13349,7 @@ export const bootstrapDataRoute = (
     if (activeLens === 'data' && activeTab === 'note') noteBulk.restoreFocus(routeRoot, focusedNoteBulk);
     noteBulk.mount(routeRoot);
     if (activeLens === 'data' && activeTab === 'files') fileBatch.restoreFocus(routeRoot, focusedFileBatch);
+    if (deletedWorkFocus !== null) deletedWork.restoreFocus(routeRoot, deletedWorkFocus);
     if (activeLens === 'data' && activeTab === 'mail_fact') {
       mailFacts.restoreFocus(routeRoot, focusedMailFactsKey, mailFactsViewport, !loading);
     }
@@ -11591,14 +13419,19 @@ export const bootstrapDataRoute = (
     if (blockerFocus && !workEntityState.dialog && !pendingWorkEntityDialogOpen) taskBlockers.focus(blockerFocus);
     // Attach (or rewire) the Files-tab upload widget (no-op elsewhere).
     mountUploadWidget();
+    sharedFileReview?.attach(routeRoot.querySelector('[data-shared-file-review]'));
+    sharedNoteReview?.attach(routeRoot.querySelector('[data-shared-note-review]'));
     if (activeLens === 'data' && activeTab === 'files') {
-      const sourceOptions = routeRoot.querySelector<HTMLDetailsElement>(FILE_SOURCE_OPTIONS);
-      if (sourceOptions) sourceOptions.open = fileSourceOptionsBefore?.open ?? (focusedFileSource !== null);
-      if (focusedFileSource !== null || focusedFileSourceOptions) {
-        const links = [...routeRoot.querySelectorAll<HTMLElement>(`[${DATA_ROUTE_FILE_SOURCE_LINK_ATTR}]`)];
-        const link = links.find(item => item.getAttribute(DATA_ROUTE_FILE_SOURCE_LINK_ATTR) === focusedFileSource);
-        const trigger = sourceOptions?.querySelector<HTMLElement>('summary');
-        (sourceOptions && !sourceOptions.open ? trigger : link ?? trigger ?? links[0])?.focus({ preventScroll: true });
+      const tools = routeRoot.querySelector<HTMLDetailsElement>(FILE_TOOLS_OPTIONS);
+      if (tools) {
+        tools.open = fileToolsBefore?.open ?? false;
+        const sources = tools.querySelector<HTMLDetailsElement>(FILE_SOURCE_OPTIONS);
+        if (sources) sources.open = tools.open && fileSourcesOpen;
+        if (focusedFileTool !== null) {
+          const control = Array.from(tools.querySelectorAll<HTMLElement>(`[${FILE_TOOL_FOCUS}]`))
+            .find(item => item.getAttribute(FILE_TOOL_FOCUS) === focusedFileTool);
+          control?.focus({ preventScroll: true });
+        }
       }
       if (focusedFileUpload) {
         const upload = routeRoot.querySelector<HTMLElement>(`[${Upload.UPLOAD_SHELL_ATTR}="${UPLOAD_WIDGET_ID}"]`);
@@ -11657,12 +13490,14 @@ export const bootstrapDataRoute = (
     }
     const projectRecipientOpen = syncProjectRecipientDialog(projectFocus);
     if (projectRead) {
+      const actions = projectActionsOpen ? routeRoot.querySelector<HTMLDetailsElement>(PROJECT_ACTIONS_MENU) : null;
+      if (actions) actions.open = true;
       const target = !projectRecipientOpen && projectFocus ? Array.from(routeRoot.querySelectorAll<HTMLElement>('[data-project-focus]:not(:disabled)')).find(node => node.getAttribute('data-project-focus') === projectFocus)
         ?? (projectRecipientHadFocus ? routeRoot.querySelector<HTMLElement>('[data-project-focus="project-mail"]') : null)
         ?? (projectFocus.startsWith('attention-item:') ? routeRoot.querySelector<HTMLElement>('[data-project-focus="attention-list"]') : null)
         ?? (projectFocus.startsWith('task-action:') ? routeRoot.querySelector<HTMLElement>('[data-project-focus="task-status"]') : null)
         ?? routeRoot.querySelector<HTMLElement>('[data-project-focus="heading"]') : undefined;
-      target?.focus({ preventScroll: true });
+      focusProjectControl(target);
       if (target?.hasAttribute('data-project-search-input') && projectSearchSelection?.start != null && projectSearchSelection.end != null)
         (target as HTMLInputElement).setSelectionRange(projectSearchSelection.start, projectSearchSelection.end);
       const host = workSearchScrollHost();
@@ -11675,7 +13510,19 @@ export const bootstrapDataRoute = (
       const host = workSearchScrollHost();
       if (host) host.scrollTop = mailScrollTop;
     }
-    if (mailListVisible) {
+    if (allInboxesVisible) {
+      const key = allInboxesReturn?.key ?? allInboxesFocusKey;
+      const action = allInboxesActionFocus?.startsWith(ALL_INBOXES_ACTION) ? allInboxesActionFocus : null;
+      const focus = key ? [...routeRoot.querySelectorAll<HTMLElement>(`[${ALL_INBOXES_FOCUS}]`)]
+        .find(row => row.getAttribute(ALL_INBOXES_FOCUS) === key)
+        : action ? routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${action}"]`) : null;
+      if (key || action) (focus ?? routeRoot.querySelector<HTMLElement>(`[${ALL_INBOXES_STATUS}]`))?.focus({ preventScroll: true });
+      const top = allInboxesReturn?.scrollTop ?? allInboxesScrollTop;
+      const host = workSearchScrollHost();
+      if (host && top !== undefined) host.scrollTop = top;
+      allInboxesReturn = undefined;
+    }
+    if (mailListVisible && !allInboxesVisible) {
       const origin = pendingMailRestore ?? (mailRowFocus ? mailInbox.position() : undefined);
       const rows = [...routeRoot.querySelectorAll<HTMLElement>(`[${COLLECTION_RECORD_ID_ATTR}]`)];
       if (origin && (!mailInbox.snapshot()?.loading || (mailInbox.snapshot()?.pages ?? 0) > 0)) {
@@ -11782,6 +13629,22 @@ export const bootstrapDataRoute = (
       if (disposed || generation !== loadGeneration) return;
       sources = [...response.sources];
       taskRepeatAvailable = response.task_repeat_available === true;
+      taskCalendarBlocksAvailable = response.task_calendar_blocks_available === true;
+      taskTimeAvailable = response.task_time_available === true;
+      taskDateBatchAvailable = response.task_date_batch_available === true;
+      if (taskDateBatchAvailable && activeTab === 'task') void taskBulk.refreshDateReceipt();
+      projectTimeAvailable = response.project_time_available === true;
+      projectDatePlanAvailable = response.project_date_plan_available === true;
+      projectTimeBudgetAvailable = response.project_time_budget_available === true;
+      bookingCalendarConflictsAvailable = response.booking_calendar_conflicts_available === true;
+      taskChecklistAvailable = response.task_checklist_available === true && opts.taskChecklistSetCheckedCaller !== undefined;
+      taskPendingTitleReviewAvailable = response.task_pending_title_review_available === true;
+      deletedWorkAvailable = opts.deletedWorkCallers !== undefined && response.deleted_work_available === true;
+      noteVersionsAvailable = response.note_versions_available === true;
+      noteSharingAvailable = response.note_sharing_available === true;
+      noteAppendAvailable = response.note_append_available === true;
+      noteTaskTrackingAvailable = response.note_task_tracking_available === true;
+      noteMarkdownImportAvailable = response.note_markdown_import_available === true;
       if (!taskRepeatAvailable && taskViewFilters.completion === 'paused_repeats') {
         taskViewFilters = { ...taskViewFilters, completion: 'all' };
         taskListFilter = resolveTaskListFilter(taskViewFilters, (opts.now ?? Date.now)());
@@ -11808,6 +13671,7 @@ export const bootstrapDataRoute = (
     }
     if (workEntityState.kind === 'task') {
       request.task_filter = taskListFilter;
+      if (request.source_id === undefined) request.collapse_task_duplicates = true;
       if (taskListSearch.length > 0) request.search = taskListSearch;
     }
     if (workEntityState.kind === 'commitment') {
@@ -11851,11 +13715,15 @@ export const bootstrapDataRoute = (
       const response = await opts.workEntityListCaller(workEntityListRequest(0));
       if (disposed || generation !== loadGeneration) return;
       workEntities = [...response.entities];
-      if (bookingScope !== null) loadedBookingListScope = bookingScope;
+      if (bookingScope !== null) {
+        loadedBookingListScope = bookingScope;
+        bookingContactLabels = response.counterparty_labels ?? {};
+      } else if (response.counterparty_labels) {
+        commitmentContactLabels = { ...commitmentContactLabels, ...response.counterparty_labels };
+      }
       taskBlockerSources.clear(); for (const fresh of response.source_freshness ?? []) taskBlockerSources.set(fresh.source_id, fresh);
       refreshTaskBlockers = true;
       workEntityTotal = response.total;
-      if (response.counterparty_labels) commitmentContactLabels = { ...commitmentContactLabels, ...response.counterparty_labels };
     } catch (err) {
       if (disposed || generation !== loadGeneration) return;
       // A batch has already installed confirmed note rows. Keep that evidence
@@ -11895,7 +13763,10 @@ export const bootstrapDataRoute = (
       workEntities = [...workEntities, ...response.entities];
       for (const fresh of response.source_freshness ?? []) taskBlockerSources.set(fresh.source_id, fresh);
       workEntityTotal = response.total;
-      if (response.counterparty_labels) commitmentContactLabels = { ...commitmentContactLabels, ...response.counterparty_labels };
+      if (response.counterparty_labels) {
+        if (activeTab === 'booking') bookingContactLabels = { ...bookingContactLabels, ...response.counterparty_labels };
+        else commitmentContactLabels = { ...commitmentContactLabels, ...response.counterparty_labels };
+      }
       if (errors.work_entities !== undefined) {
         errors = { ...errors };
         delete errors.work_entities;
@@ -12014,54 +13885,58 @@ export const bootstrapDataRoute = (
     }
   };
 
+  const formResponseQuery = (): FormResponseListQuery => ({
+    limit: DEFAULT_LIMIT,
+    ...(formResponseFilters.email.trim() ? { search_email: formResponseFilters.email.trim() } : {}),
+    ...(formResponseFilters.formId ? { form_definition_id: formResponseFilters.formId } : {}),
+    ...(formResponseFilters.status ? { lifecycle_states: [formResponseFilters.status] } : {}),
+  });
+
   const refreshFormResponses = async (
     nextErrors: DataLoadErrors,
     generation: number,
   ): Promise<void> => {
-    if (opts.formResponseListCaller === undefined) {
-      formResponses = [];
-      formResponseNextCursor = null;
-      nextErrors.form_responses = 'Recued cannot list answers here.';
-      return;
-    }
+    loadingMoreFormResponses = false;
     const version = formResponseListVersion;
+    const isCurrent = () => !disposed && generation === loadGeneration && version === formResponseListVersion;
     try {
-      const response = await opts.formResponseListCaller({ limit: DEFAULT_LIMIT });
-      if (disposed || generation !== loadGeneration || version !== formResponseListVersion) return;
+      if (opts.formResponseListCaller === undefined) throw new Error('Recued cannot list answers here.');
+      const query = formResponseQuery();
+      const response = await opts.formResponseListCaller({
+        ...query,
+        ...(formResponseFormChoices === null || query.search_email === undefined ? { include_form_choices: true } : {}),
+      });
+      if (!isCurrent()) return;
+      formResponseFormChoices = response.form_choices ?? formResponseFormChoices;
       formResponses = [...response.responses];
       formResponseNextCursor = response.next_cursor ?? null;
+      formResponseHasLoadedMore = false;
     } catch (err) {
-      if (disposed || generation !== loadGeneration || version !== formResponseListVersion) return;
+      if (!isCurrent()) return;
       if (!formResponseListOrigin) { formResponses = []; formResponseNextCursor = null; }
       nextErrors.form_responses = errMessage(err);
+    } finally {
+      if (isCurrent()) filteringFormResponses = false;
     }
   };
 
   const loadMoreFormResponses = async (): Promise<void> => {
     if (opts.formResponseListCaller === undefined) return;
-    if (!isReceivedTab(activeTab)) return;
-    if (loadingMoreFormResponses || formResponseNextCursor === null) return;
+    if (activeLens !== 'data' || !isReceivedTab(activeTab)) return;
+    if (filteringFormResponses || loadingMoreFormResponses || formResponseNextCursor === null) return;
     const generation = loadGeneration;
-    const cursor = formResponseNextCursor;
+    const query = { ...formResponseQuery(), before: formResponseNextCursor };
+    const known = new Set(formResponses.map((row) => row.submission_id));
     loadingMoreFormResponses = true;
     render();
     try {
-      const response = await opts.formResponseListCaller({
-        limit: DEFAULT_LIMIT,
-        before: cursor,
-      });
+      const response = await opts.formResponseListCaller(query);
       if (disposed || generation !== loadGeneration) return;
-      const known = new Set(formResponses.map((row) => row.submission_id));
-      pendingLoadedFormResponseIds = pendingFormResponseLoadMoreFocus
-        ? response.responses
-            .filter((row) => !known.has(row.submission_id))
-            .map((row) => row.submission_id)
-        : [];
-      formResponses = [
-        ...formResponses,
-        ...response.responses.filter((row) => !known.has(row.submission_id)),
-      ];
+      const added = response.responses.filter((row) => !known.has(row.submission_id));
+      pendingLoadedFormResponseIds = pendingFormResponseLoadMoreFocus ? added.map((row) => row.submission_id) : [];
+      formResponses = [...formResponses, ...added];
       formResponseNextCursor = response.next_cursor ?? null;
+      formResponseHasLoadedMore = true;
       if (errors.form_responses !== undefined) {
         errors = { ...errors };
         delete errors.form_responses;
@@ -12201,7 +14076,8 @@ export const bootstrapDataRoute = (
     }
     try {
       if (platform === 'mail') {
-        await mailInbox.select(slug);
+        const instance = explorerInstances.find(row => row.slug === slug);
+        await mailInbox.select(slug, instance?.adapter_type === 'gmail', instance?.mail_snooze_available === true);
         if (disposed || seq !== explorerSeq) return;
         explorerRecords = [...(mailInbox.snapshot()?.records ?? [])];
         explorerError = mailInbox.snapshot()?.pages === 0 ? mailInbox.snapshot()?.error : undefined;
@@ -12500,6 +14376,11 @@ export const bootstrapDataRoute = (
         instances = [savedFilesInstance, ...instances.filter((i) => i.slug !== SAVED_FILES_SLUG)];
       }
       explorerInstances = instances.filter((i) => i.platform === platform);
+      if (tab === 'mail' && viewingAllInboxes()) {
+        explorerSelectedSlug = null;
+        explorerRecords = [];
+        return;
+      }
       const preferredSlug = requestedSlug ?? previouslySelectedSlug;
       const verificationRecordId =
         activeTab === pendingExplorerVerificationTab
@@ -12576,6 +14457,7 @@ export const bootstrapDataRoute = (
     mailBulk.reset();
     resetMailReader();
     mailInbox.cancel(); pendingMailRestore = undefined;
+    leaveAllInboxes();
     savedFiles.reset(); savedFileQueryInput = ''; savedFileReturn = pendingSavedFileRestore = null;
     cloudFileQuery = cloudFileQueryInput = ''; cloudFileCursor = undefined; cloudBrowseError = '';
     explorerSelectedSlug = slug;
@@ -12658,25 +14540,39 @@ export const bootstrapDataRoute = (
   ): Promise<void> => {
     let loadedRecord: CollectionRecord | null = null;
     let pinnedMessage: MailMessageSnapshot | undefined;
+    let scheduledSnapshot: CalendarEventSnapshot | undefined;
     try {
       const { record } = await caller({ platform, slug, record_id });
       if (disposed || seq !== explorerSeq) return;
-      const pinnedMail = platform === 'mail' && opts.initialMailReference?.slug === slug
-        && opts.initialMailReference.record_id === record_id ? opts.initialMailReference : undefined;
+      const origin = relatedWorkReturn;
+      const linkedSource = origin?.source;
+      const linked = linkedSource?.tab === tab && linkedSource.collectionSlug === slug && linkedSource.recordId === record_id;
+      let pinnedMail: ReminderMailReference | undefined;
+      if (platform === 'mail') {
+        pinnedMail = linked ? origin?.pinnedMail ?? followUpMailReference(origin?.entity, slug, record_id) : undefined;
+        if (!pinnedMail && opts.initialMailReference?.slug === slug && opts.initialMailReference.record_id === record_id)
+          pinnedMail = opts.initialMailReference;
+      }
       if (pinnedMail) {
-        if (!record || record.source_id !== pinnedMail.source_id || record.received_at !== pinnedMail.received_at || !opts.mailMessageCallers?.get)
-          throw new Error('This reply was removed or replaced. Open Mail to review the conversation.');
-        pinnedMessage = await opts.mailMessageCallers.get({ slug, record_id, expected_reminder_ref: pinnedMail });
+        pinnedMessage = await readPinnedMailMessage(record, pinnedMail);
         if (disposed || seq !== explorerSeq) return;
       }
-      const linkedSource = relatedWorkReturn?.source;
-      if (record && linkedSource?.tab === tab && linkedSource.collectionSlug === slug && linkedSource.recordId === record_id
-        && record.record_id !== record_id) throw new Error('The linked record could not be confirmed. Try again.');
-      explorerDetail = { record_id, loading: false, record };
+      if (record && linked && record.record_id !== record_id) throw new Error('The linked record could not be confirmed. Try again.');
+      const block = linked ? relatedWorkReturn?.scheduledBlock : undefined;
+      if (block) {
+        if (!record || record.source_id !== block.source_id || record.received_at !== block.received_at || !opts.calendarEventCallers?.get) {
+          throw new Error('This calendar block changed or was removed. Return to the task to check its scheduled time.');
+        }
+        scheduledSnapshot = await opts.calendarEventCallers.get({ slug, source_id: block.source_id });
+        if (disposed || seq !== explorerSeq) return;
+        verifyTaskCalendarBlock(block, scheduledSnapshot);
+      }
+      loadedRecord = scheduledSnapshot?.record ?? record;
+      explorerDetail = { record_id, loading: false, record: loadedRecord };
       explorerDetailRetryable = false;
       explorerDetailRetrying = false;
-      loadedRecord = record;
-      if (platform === 'calendar' && record !== null) void calendarEventSurface.open({ slug, source_id: record.source_id }, record.record_id);
+      if (platform === 'calendar' && loadedRecord !== null) void calendarEventSurface.open({ slug, source_id: loadedRecord.source_id }, loadedRecord.record_id,
+        scheduledSnapshot, block ? snapshot => verifyTaskCalendarBlock(block, snapshot) : undefined);
       if (platform === 'mail' && record !== null) void mailMessageSurface.open({ slug, record_id: record.record_id,
         ...(pinnedMail ? { expected_reminder_ref: pinnedMail } : {}) }, pinnedMessage);
       // The verification handoff has found its exact item. From here on,
@@ -12722,24 +14618,36 @@ export const bootstrapDataRoute = (
     }
   };
 
-  /** Open one record's detail (lazy `collection.get`). */
-  const openCalendarAgendaEvent = async (slug: string, recordId: string, key: string): Promise<void> => {
-    if (activeLens !== 'data' || activeTab !== 'calendar' || !calendarAgenda.record(slug, recordId)) return;
-    if (!calendarCreateSurface.beforeLeave(() => { void openCalendarAgendaEvent(slug, recordId, key); })) return;
+  const openCalendarNeedsReply = (): void => {
+    if (activeLens !== 'data' || activeTab !== 'calendar' || explorerDetail !== null || calendarNeedsReply.isOpen()
+      || !opts.calendarNeedsReplyCaller) return;
+    if (!calendarCreateSurface.beforeLeave(openCalendarNeedsReply)) return;
     loadGeneration += 1; loading = false;
     calendarAgenda.cancel();
+    pendingCalendarAgendaRestore = null;
+    pendingLoadPromise = calendarNeedsReply.show();
+  };
+
+  /** Open one record's detail (lazy `collection.get`). */
+  const openCalendarAgendaEvent = async (slug: string, recordId: string, key: string, invitation?: CalendarNeedsReplyPosition): Promise<void> => {
+    const inList = invitation ? calendarNeedsReply.select(recordId)?.item.slug === slug : calendarAgenda.record(slug, recordId);
+    if (activeLens !== 'data' || activeTab !== 'calendar' || explorerDetail !== null || !inList) return;
+    if (!calendarCreateSurface.beforeLeave(() => { void openCalendarAgendaEvent(slug, recordId, key, invitation); })) return;
+    loadGeneration += 1; loading = false;
+    calendarAgenda.cancel();
+    calendarNeedsReply.pause();
     calendarAgendaReturn = { key, scrollTop: workSearchScrollHost()?.scrollTop ?? 0, hash: dataHistory.current().hash,
       sourcesOpen: routeRoot.querySelector<HTMLDetailsElement>('details[data-calendar-agenda-sources]')?.open ?? false,
-      dayScroll: readCalendarDayScroll() };
+      paneScroll: readCalendarMonthScroll(), ...(invitation ? { invitation } : {}) };
     calendarContinuity.returnTo = calendarAgendaReturn;
     explorerCollection = 'calendar';
     explorerInstances = calendarAgenda.snapshot().sources.map(source => source.instance);
     explorerSelectedSlug = slug;
     explorerRecords = calendarAgenda.snapshot().sources.find(source => source.instance.slug === slug)?.records ?? [];
-    await openExplorerRecord(recordId);
+    await openExplorerRecord(recordId, Boolean(invitation));
   };
 
-  const openExplorerRecord = async (record_id: string): Promise<void> => {
+  const openExplorerRecord = async (record_id: string, focusDetail = false): Promise<void> => {
     if (mailBulk.busy()) { focusMailBatch(); return; }
     if (!beforeLeaveFileRename()) return;
     if (fileBatch.busy()) { focusFileBatch(); return; }
@@ -12749,6 +14657,8 @@ export const bootstrapDataRoute = (
     if (!calendarEventSurface.beforeLeave(() => { void openExplorerRecord(record_id); })) return;
     if (sourceDetour && (activeTab !== sourceDetour.destination.tab || explorerSelectedSlug !== sourceDetour.destination.collectionSlug || record_id !== sourceDetour.destination.recordId)) sourceDetour = null;
     calendarDeletionNotice = '';
+    calendarSeriesNotice = '';
+    calendarImportNotice = '';
     calendarEventSurface.reset();
     mailBulk.reset();
     const mailVisit = activeTab === 'mail' && explorerDetail !== null && explorerSelectedSlug !== null
@@ -12769,6 +14679,7 @@ export const bootstrapDataRoute = (
         details: (doc.activeElement as HTMLElement | null)?.getAttribute('data-file-details-id') === record_id };
       savedFiles.cancel(); explorerLoading = false;
     }
+    fileVersionRequest.dispose();
     fileLifecycle = undefined; fileLifecycleGeneration++; fileLifecycleNotice = '';
     retireRunVerificationForDifferentItem(activeTab, record_id);
     pendingRescheduleOpenFocusId = null;
@@ -12776,10 +14687,11 @@ export const bootstrapDataRoute = (
     explorerDetailRetrying = false;
     pendingExplorerDetailRetryFocus = null;
     const activeElement = doc.activeElement as HTMLElement | null | undefined;
+    if (focusDetail) activeElement?.blur();
     pendingExplorerRecordFocus =
       renderedActiveTab === activeTab
-      && activeElement?.getAttribute?.(DATA_ROUTE_ACTION_ATTR) !== MAIL_READER_OPEN_ACTION
-      && (activeElement?.getAttribute?.(COLLECTION_RECORD_ID_ATTR) ?? activeElement?.getAttribute?.('data-file-details-id')) === record_id
+      && (focusDetail || (activeElement?.getAttribute?.(DATA_ROUTE_ACTION_ATTR) !== MAIL_READER_OPEN_ACTION
+        && (activeElement?.getAttribute?.(COLLECTION_RECORD_ID_ATTR) ?? activeElement?.getAttribute?.('data-file-details-id')) === record_id))
         ? { tab: activeTab, recordId: record_id }
         : null;
     if (isSingleCollectionTab(activeTab)) {
@@ -12853,6 +14765,7 @@ export const bootstrapDataRoute = (
   };
 
   const closeExplorerDetail = (alreadyNavigated = false): void => {
+    fileVersionRequest.dispose();
     if (activeSourceDetour()) { returnToSourceDetour(alreadyNavigated); return; }
     if (!beforeLeaveFileRename()) return;
     if (!calendarCreateSurface.beforeLeave(() => closeExplorerDetail(alreadyNavigated))) return;
@@ -12861,6 +14774,8 @@ export const bootstrapDataRoute = (
     if (recentSourceReturn?.record.kind === activeTab) { returnToRecentSourceSearch(alreadyNavigated); return; }
     if (!mailMessageSurface.beforeLeave()) return;
     if (!calendarEventSurface.beforeLeave(() => closeExplorerDetail(alreadyNavigated))) return;
+    const invitation = calendarAgendaReturn?.invitation;
+    const returnToInvitations = invitation && invitation.item.record_id === explorerDetail?.record_id && opts.calendarNeedsReplyCaller;
     calendarEventSurface.reset();
     resetMailReader();
     if (activeTab === 'mail') pendingMailRestore = mailInbox.position();
@@ -12889,12 +14804,28 @@ export const bootstrapDataRoute = (
     if (activeTab === 'calendar') {
       const origin = calendarAgendaReturn;
       calendarAgendaReturn = null;
-      pendingCalendarAgendaRestore = origin ?? { key: 'date', scrollTop: 0 };
+      pendingCalendarAgendaRestore = returnToInvitations ? null : origin ?? { key: 'date', scrollTop: 0 };
       explorerSelectedSlug = null; explorerRecords = []; explorerLoading = false; loading = false;
       if (alreadyNavigated && origin) dataHistory.adopt(dataAddress(origin.hash, undefined));
       else syncDataHash();
       explorerLiveRefreshPending = false;
-      pendingLoadPromise = calendarAgenda.refresh({ silent: true });
+      if (returnToInvitations) pendingLoadPromise = calendarNeedsReply.show(invitation);
+      else {
+        calendarNeedsReply.close();
+        pendingLoadPromise = calendarAgenda.refresh({ silent: true });
+      }
+      return;
+    }
+    if (viewingAllInboxes()) {
+      const needsRefresh = allInboxesNeedsRefresh || explorerLiveRefreshPending;
+      allInboxesNeedsRefresh = false;
+      explorerSelectedSlug = null;
+      pendingMailRestore = undefined;
+      explorerLiveRefreshPending = false;
+      if (alreadyNavigated) dataHistory.adopt(dataAddress(ALL_INBOXES_HREF, undefined));
+      else syncDataHash();
+      render();
+      allMailInboxes.resume(needsRefresh);
       return;
     }
     if (activeTab === 'mail' && alreadyNavigated) {
@@ -12924,6 +14855,9 @@ export const bootstrapDataRoute = (
           ) ?? null;
       const tab = collectionNavigationTarget(activeTab);
       (row ?? source ?? tab)?.focus?.({ preventScroll: true });
+      if (isSingleCollectionTab(activeTab) && workListReaderBreakpoint?.matches) {
+        row?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
     }
     syncDataHash(); // back to the list → `#data/<tab>`
     if (explorerLiveRefreshPending) {
@@ -12932,11 +14866,25 @@ export const bootstrapDataRoute = (
     }
   };
 
-  const validatedRecordsView = (namespace: RecordsNamespaceView, kind: string) => {
+  const recordsPageQuery = (namespace: RecordsNamespaceView, kind: string, cursor?: string): RecordsOwnerSearchRequest => {
     const entity = namespace.schema.entities[kind];
     if (entity === undefined) throw new Error('That kind of record is gone.');
     parseRecordsViewDraft(recordsViewDraft(recordsState.view), entity);
-    return recordsState.view;
+    return {
+      owner: namespace.owner, entity: kind, ...recordsState.view, include_orphaned: true, limit: DEFAULT_LIMIT,
+      ...(recordsState.selectedGroup ? { group_key: recordsState.selectedGroup.key } : {}),
+      ...(cursor === undefined ? {} : { cursor }),
+    };
+  };
+
+  const acceptRecordsPage = (response: RecordsOwnerSearchResult, page = 1): void => {
+    const groupBy = recordsState.view.group_by;
+    const groupCounts = groupBy && response.group_counts?.group_by === groupBy ? response.group_counts : null;
+    const groupingUnavailable = groupBy !== undefined && groupCounts === null;
+    const error = groupingUnavailable ? 'Grouping is unavailable on this server. Update the server or ungroup the view.' : undefined;
+    if (recordsState.selectedGroup && error) throw new Error(error);
+    recordsState = { ...recordsState, records: response.records, page, loading: false, error, groupCounts,
+      nextCursor: response.next_cursor ?? null, prevCursor: response.prev_cursor ?? null };
   };
 
   const loadRecordsPage = async (cursor?: string, page = 1): Promise<void> => {
@@ -12954,12 +14902,9 @@ export const bootstrapDataRoute = (
     render();
     focusRecordsIdentity(focus);
     try {
-      const response = await caller({ owner: namespace.owner, entity: kind,
-        ...validatedRecordsView(namespace, kind), include_orphaned: true, limit: DEFAULT_LIMIT,
-        ...(cursor === undefined ? {} : { cursor }) });
+      const response = await caller(recordsPageQuery(namespace, kind, cursor));
       if (disposed || seq !== recordsSeq) return;
-      recordsState = { ...recordsState, records: response.records, page, loading: false,
-        nextCursor: response.next_cursor ?? null, prevCursor: response.prev_cursor ?? null };
+      acceptRecordsPage(response, page);
     } catch (error) {
       if (disposed || seq !== recordsSeq) return;
       // Keep the last successful page and its handles for retry. Refresh results
@@ -12977,15 +14922,21 @@ export const bootstrapDataRoute = (
     const entity = recordsState.selectedNamespace?.schema.entities[recordsState.selectedKind ?? ''];
     if (!entity) return;
     try {
-      const view = action === 'reset' ? {} : action === 'clear-filters'
-        ? (recordsState.view.sort === undefined ? {} : { sort: recordsState.view.sort })
-        : parseRecordsViewDraft(recordsState.viewDraft, entity);
+      const { filters: _filters, ...withoutFilters } = recordsState.view;
+      const view = action === 'reset' ? {}
+        : action === 'clear-filters' ? withoutFilters : parseRecordsViewDraft(recordsState.viewDraft, entity);
       const viewDraft = recordsViewDraft(view);
-      // Clearing filters must neither apply nor discard an unfinished sort edit.
-      if (action === 'clear-filters') viewDraft.sort = recordsState.viewDraft.sort;
+      if (action === 'clear-filters') {
+        viewDraft.sort = recordsState.viewDraft.sort;
+        viewDraft.groupBy = recordsState.viewDraft.groupBy;
+      }
       if (activeRecordsAction()?.startsWith('records-filter-')
-        || activeRecordsAction() === 'records-clear-filters') focusRecordsAction('records-apply-view');
-      recordsState = { ...recordsState, view, viewDraft };
+        || activeRecordsAction() === 'records-clear-filters') {
+        const filters = routeRoot.querySelector?.<HTMLDetailsElement>(`details[${RECORDS_FILTERS_ATTR}]`);
+        if (filters?.open) focusRecordsAction('records-apply-view');
+        else filters?.querySelector('summary')?.focus();
+      }
+      recordsState = { ...recordsState, view, viewDraft, groupCounts: null, selectedGroup: null };
       pendingLoadPromise = loadRecordsPage();
     } catch (error) {
       const focus = activeRecordsFocusIdentity();
@@ -12997,10 +14948,11 @@ export const bootstrapDataRoute = (
 
   const changeRecordsViewDraft = (target: HTMLInputElement | HTMLSelectElement): boolean => {
     const action = target.getAttribute('data-action');
-    if (activeTab !== 'records' || !['records-filter-field', 'records-filter-op', 'records-filter-value', 'records-view-sort'].includes(action ?? '')) return false;
+    if (activeTab !== 'records' || !['records-filter-field', 'records-filter-op', 'records-filter-value', 'records-view-sort', 'records-view-group'].includes(action ?? '')) return false;
     if (recordsState.loading || hasRecordsInFlightWork()) return true;
     const draft = recordsState.viewDraft;
     if (action === 'records-view-sort') recordsState = { ...recordsState, viewDraft: { ...draft, sort: target.value } };
+    else if (action === 'records-view-group') recordsState = { ...recordsState, viewDraft: { ...draft, groupBy: target.value } };
     else {
       const index = Number(target.getAttribute('data-records-filter-index'));
       const row = draft.filters[index];
@@ -13028,6 +14980,12 @@ export const bootstrapDataRoute = (
         if (pending || !available) button?.setAttribute('aria-disabled', 'true');
         else button?.removeAttribute('aria-disabled');
       }
+      for (const button of routeRoot.querySelectorAll(
+        `[data-action="${RECORDS_OPEN_GROUP_ACTION}"],[data-action="${RECORDS_CLOSE_GROUP_ACTION}"]`,
+      )) {
+        if (pending) button.setAttribute('aria-disabled', 'true');
+        else button.removeAttribute('aria-disabled');
+      }
       opts.onViewChange?.(currentView());
     }
     else {
@@ -13046,6 +15004,7 @@ export const bootstrapDataRoute = (
     const kindsCaller = opts.recordsKindListCaller;
     const searchCaller = opts.recordsSearchCaller;
     const seq = ++recordsSeq;
+    recordsChangesSeq += 1;
     recordsListReturn = null;
     recordsInspectorReadId = null;
     if (opts.savedView !== undefined) {
@@ -13058,10 +15017,12 @@ export const bootstrapDataRoute = (
       selectedKind: null,
       kinds: [],
       records: [],
+      groupCounts: null,
       detail: null,
       diagnostics: null,
       outbox: null,
       changes: null,
+      selectedReviewEventIds: [],
       changesOpen: false,
       changesRefreshing: false,
       reviewMark: null,
@@ -13094,6 +15055,7 @@ export const bootstrapDataRoute = (
       return;
     }
     try {
+      const bound = reviewBindingFor(namespace.owner, preferredKind ?? null);
       const [kindResponse, retentionResponse, outboxResponse, changesResponse] = await Promise.all([
         kindsCaller({ owner: namespace.owner }),
         opts.recordsRetentionListCaller?.({ owner: namespace.owner })
@@ -13105,12 +15067,8 @@ export const bootstrapDataRoute = (
         // refresh, post-mark) is a control INSIDE that panel — so the feature
         // was reachable only from itself. Loading here, beside the outbox, is
         // what gives the collapsed summary something to count.
-        opts.recordsChangesListCaller?.({
-          owner: namespace.owner,
-          limit: 50,
-          ...(reviewMarkFor(namespace.owner) === null
-            ? {} : { after: reviewMarkFor(namespace.owner)!.reviewed_through }),
-        }).catch(() => null) ?? Promise.resolve(null),
+        opts.recordsChangesListCaller?.(recordsChangesQuery(namespace.owner, bound))
+          .catch(() => null) ?? Promise.resolve(null),
       ]);
       if (disposed || seq !== recordsSeq) return;
       // The store normally includes zero-row schema kinds. Merge defensively so
@@ -13125,6 +15083,8 @@ export const bootstrapDataRoute = (
       const selectedKind = preferredKind && kinds.some((kind) => kind.kind === preferredKind)
         ? preferredKind
         : kinds[0]?.kind ?? null;
+      const currentBound = reviewBindingFor(namespace.owner, selectedKind);
+      const sameBinding = bound?.id === currentBound?.id;
       if (opts.savedView !== undefined) savedRecordsSelection = { owner: namespace.owner, entity: selectedKind };
       recordsState = {
         ...recordsState,
@@ -13133,25 +15093,16 @@ export const bootstrapDataRoute = (
         selectedKind,
         retention: retentionResponse.policies,
         outbox: outboxResponse,
-        changes: changesResponse,
-        reviewMark: reviewMarkFor(namespace.owner),
-        canMarkReviewed: reviewBindingFor(namespace.owner) !== null
-          && opts.recordsMarkReviewedCaller !== undefined,
+        ...recordsChangesState(sameBinding ? changesResponse : null, currentBound),
       };
+      if (!sameBinding) void refreshRecordsChanges();
       if (selectedKind === null) {
         recordsState = { ...recordsState, loading: false };
         return;
       }
-      const result = await searchCaller({
-        owner: namespace.owner,
-        entity: selectedKind,
-        ...validatedRecordsView(namespace, selectedKind),
-        include_orphaned: true,
-        limit: DEFAULT_LIMIT,
-      });
+      const result = await searchCaller(recordsPageQuery(namespace, selectedKind));
       if (disposed || seq !== recordsSeq) return;
-      recordsState = { ...recordsState, records: result.records, loading: false,
-        nextCursor: result.next_cursor ?? null, prevCursor: result.prev_cursor ?? null };
+      acceptRecordsPage(result);
     } catch (error) {
       if (disposed || seq !== recordsSeq) return;
       recordsState = {
@@ -13194,6 +15145,7 @@ export const bootstrapDataRoute = (
         ...recordsState,
         namespaces: response.namespaces,
         globalQuota: response.global_quota,
+        canTrash: response.recently_deleted === true && opts.recordsTrashCallers !== undefined,
         selectedNamespace: selected,
         loading: selected !== null,
       };
@@ -13203,7 +15155,7 @@ export const bootstrapDataRoute = (
         void recordsImport.load(null);
         recordsState = { ...recordsState, records: [], kinds: [], selectedKind: null, detail: null,
           diagnostics: null, outbox: null, outboxOpen: false, retention: {}, loading: false,
-          changes: null, changesOpen: false, reviewMark: null, canMarkReviewed: false,
+          changes: null, selectedReviewEventIds: [], changesOpen: false, reviewMark: null, canMarkReviewed: false,
           ...(previous === undefined ? {} : { error: 'The Pack you picked is gone. Choose another one to carry on.' }) };
         return;
       }
@@ -13217,7 +15169,10 @@ export const bootstrapDataRoute = (
       if(disposed || recordsSeq!==namespaceSeq)return;
       if (pendingRecordsTarget && recordsState.selectedKind !== pendingRecordsTarget.entity) { recordsState={...recordsState,selectedKind:null,records:[],loading:false,error:'The requested Records kind is unavailable.'}; }
       if (pendingRecordsTarget && recordsState.selectedKind === pendingRecordsTarget.entity) {
-        const target=pendingRecordsTarget;pendingRecordsTarget=undefined;await openRecordsRecord(target.id);if(!disposed && recordsState.detail?.id===target.id)focusRecordsDetailHeading();
+        const target = pendingRecordsTarget;
+        pendingRecordsTarget = undefined;
+        await openRecordsRecord(target.id, undefined, target.expected_incarnation);
+        if (!disposed && recordsState.detail?.id === target.id) focusRecordsDetailHeading();
       }
     } catch (error) {
       if (disposed || seq !== recordsSeq) return;
@@ -13253,7 +15208,7 @@ export const bootstrapDataRoute = (
       || (selectedKey === key && recordsState.error === undefined)
     ) return;
     const leavingDetail = recordsState.detail !== null;
-    if (recordsDesktopBreakpoint?.matches && activeRecordsAction() === RECORDS_SELECT_NAMESPACE_ACTION) focusRecordsPack();
+    if (activeRecordsAction() === RECORDS_SELECT_NAMESPACE_ACTION) focusRecordsPack();
     recordsState = {
       ...recordsState,
       loadingNamespaceKey: key,
@@ -13281,6 +15236,7 @@ export const bootstrapDataRoute = (
     if (
       recordsState.loadingNamespaceKey !== null
       || recordsState.loadingKind !== null
+      || recordsState.markingReviewed
       || namespace === null
       || caller === undefined
       || !recordsState.kinds.some((entry) => entry.kind === kind)
@@ -13291,6 +15247,7 @@ export const bootstrapDataRoute = (
     recordsListReturn = null;
     recordsInspectorReadId = null;
     const seq = ++recordsSeq;
+    const previousReviewViewId = recordsReviewBinding()?.id;
     const focusedControl = activeRecordsFocusIdentity();
     recordsState = {
       ...recordsState,
@@ -13304,19 +15261,13 @@ export const bootstrapDataRoute = (
       error: undefined,
       deletePending: false,
     };
+    refreshChangedReviewBinding(previousReviewViewId);
     render();
     focusRecordsIdentity(focusedControl);
     try {
-      const result = await caller({
-        owner: namespace.owner,
-        entity: kind,
-        ...validatedRecordsView(namespace, kind),
-        include_orphaned: true,
-        limit: DEFAULT_LIMIT,
-      });
+      const result = await caller(recordsPageQuery(namespace, kind));
       if (disposed || seq !== recordsSeq) return;
-      recordsState = { ...recordsState, records: result.records, loading: false,
-        nextCursor: result.next_cursor ?? null, prevCursor: result.prev_cursor ?? null };
+      acceptRecordsPage(result);
     } catch (error) {
       if (disposed || seq !== recordsSeq) return;
       recordsState = {
@@ -13333,7 +15284,9 @@ export const bootstrapDataRoute = (
     focusRecordsIdentity(settledFocus);
   };
 
-  const openRecordsRecord = async (id: string, activation?: 'pointer' | 'keyboard'): Promise<void> => {
+  const openRecordsRecord = async (
+    id: string, activation?: 'pointer' | 'keyboard', expectedIncarnation?: string,
+  ): Promise<void> => {
     const namespace = recordsState.selectedNamespace;
     const entity = recordsState.selectedKind;
     const caller = opts.recordsGetCaller;
@@ -13349,10 +15302,9 @@ export const bootstrapDataRoute = (
     }
     const origin = fromList && recordsListReturn === null && recordsState.detail === null ? {
       hash: dataHistory.current().hash, id, firstId: id,
-      ...(inspect ? {
-        scrollTop: workSearchScrollHost()?.scrollTop,
-        scrollLeft: routeRoot.querySelector?.('.records-table-scroll')?.scrollLeft,
-      } : {}),
+      layout: recordsListLayout(),
+      scrollTop: workSearchScrollHost()?.scrollTop,
+      scrollLeft: routeRoot.querySelector?.('.records-table-scroll')?.scrollLeft,
     } : null;
     if (inspect) {
       recordsListReturn ??= origin;
@@ -13366,14 +15318,28 @@ export const bootstrapDataRoute = (
     }
     let confirmed = false;
     try {
-      const { record, diagnostics } = await caller({ owner: namespace.owner, entity, id });
+      const { record, diagnostics, verified_incarnation, history_available, related_records_available, made_or_changed } = await caller({
+        owner: namespace.owner, entity, id,
+        ...(expectedIncarnation === undefined ? {} : { expected_incarnation: expectedIncarnation }),
+      });
       if (disposed || seq !== recordsSeq) return;
+      if (expectedIncarnation !== undefined && record !== null
+        && (verified_incarnation !== expectedIncarnation || record.id !== id || record._record.entity !== entity)) {
+        throw new Error('This server could not verify the record from this run.');
+      }
       confirmed = record !== null;
+      if (confirmed || !inspect) recordsDetailIncarnation = confirmed ? expectedIncarnation : undefined;
       recordsState = {
         ...recordsState,
-        ...(record !== null || !inspect ? { detail: record, diagnostics } : {}),
+        ...(record !== null || !inspect ? { detail: record, diagnostics, detailIncarnation: verified_incarnation,
+          canReadHistory: history_available === true && opts.recordsHistoryListCaller !== undefined,
+          canReadRelated: related_records_available === true && !!opts.recordsRelatedCallers && !!opts.recordsSearchCaller
+            && namespace.state.state === 'ready',
+          // D-410 slice 2 — which runs nobody watched made or changed it, set with the record it belongs to.
+          madeOrChanged: made_or_changed ?? [] } : {}),
         loading: false,
-        ...(record === null ? { error: 'This record no longer exists.' } : {}),
+        ...(record === null ? { error: expectedIncarnation === undefined
+          ? 'This record no longer exists.' : 'The record from this run was removed or replaced.' } : {}),
       };
     } catch (error) {
       if (disposed || seq !== recordsSeq) return;
@@ -13419,35 +15385,98 @@ export const bootstrapDataRoute = (
       else dataHistory.navigate(address, { intent: 'replace' });
     }
     render();
-    if (origin?.scrollTop !== undefined) {
+    const restorePosition = origin?.layout === recordsListLayout() && origin.scrollTop !== undefined;
+    if (restorePosition) {
       const host = workSearchScrollHost();
-      if (host) host.scrollTop = origin.scrollTop;
-    }
-    if (recordId !== undefined) focusRecordsListReturn(recordId,
-      origin?.scrollTop === undefined || recordId !== origin.firstId || !recordsDesktopBreakpoint?.matches);
-    if (origin?.scrollLeft !== undefined) {
+      if (host && origin.scrollTop !== undefined) host.scrollTop = origin.scrollTop;
       const table = routeRoot.querySelector?.('.records-table-scroll');
-      if (table) table.scrollLeft = origin.scrollLeft;
+      if (table && origin.scrollLeft !== undefined) table.scrollLeft = origin.scrollLeft;
     }
+    if (recordId !== undefined) focusRecordsListReturn(recordId, !restorePosition || recordId !== origin.firstId);
   };
 
-  const confirmRecordsDelete = async (): Promise<void> => {
+  const openDuplicateReview = async (trigger: HTMLElement): Promise<void> => {
+    const { selectedNamespace, selectedKind } = recordsState;
+    const callers = opts.recordsDuplicateCallers;
+    if (!selectedNamespace || !selectedKind || !callers || !canReviewDuplicates() || recordsDuplicateVisit || hasRecordsInFlightWork()) return;
+    const owner = selectedNamespace.owner;
+    const navigation = navigationGeneration;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'records'
+      && navigation === navigationGeneration && recordsState.selectedKind === selectedKind
+      && recordsState.selectedNamespace !== null && recordsOwnerKey(recordsState.selectedNamespace.owner) === recordsOwnerKey(owner)
+      && recordsState.selectedNamespace.activation_generation === selectedNamespace.activation_generation;
+    const abort = new AbortController();
+    trigger.focus({ preventScroll: true });
+    const dialog = openRecordsDuplicates(doc, { owner, entity: selectedKind }, {
+      ...callers, merge: trackWorkMutation(callers.merge), undo: trackWorkMutation(callers.undo),
+    }, abort.signal);
+    const visit = { abort, current, pending: dialog.pending };
+    recordsDuplicateVisit = visit;
+    const attempted = await dialog.result;
+    if (recordsDuplicateVisit !== visit) return;
+    recordsDuplicateVisit = undefined;
+    if (!current()) return;
+    if (attempted) {
+      await loadRecords(undefined, true);
+      if (!disposed && navigation === navigationGeneration) render();
+    }
+    if (current() && doc.activeElement === doc.body) focusRecordsAction(RECORDS_DUPLICATES_OPEN_ACTION);
+  };
+
+  const openRecordsTrash = async (trigger: HTMLElement): Promise<void> => {
+    const namespace = recordsState.selectedNamespace;
+    const entity = recordsState.selectedKind;
+    const callers = opts.recordsTrashCallers;
+    if (!namespace || !entity || !callers || !recordsState.canTrash || recordsTrashVisit || hasRecordsInFlightWork()) return;
+    const owner = namespace.owner;
+    const ownerKey = recordsOwnerKey(owner);
+    const navigation = navigationGeneration;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'records'
+      && navigation === navigationGeneration && recordsState.selectedKind === entity
+      && recordsState.selectedNamespace !== null && recordsOwnerKey(recordsState.selectedNamespace.owner) === ownerKey;
+    if (!current()) return;
+    const abort = new AbortController();
+    trigger.focus({ preventScroll: true });
+    const dialog = openRecordsTrashDialog(doc, { owner, entity }, {
+      list: callers.list, restore: trackWorkMutation(callers.restore), purge: trackWorkMutation(callers.purge),
+    }, abort.signal);
+    const visit = { abort, current, pending: dialog.pending };
+    recordsTrashVisit = visit;
+    const result = await dialog.result;
+    if (recordsTrashVisit !== visit) return;
+    recordsTrashVisit = undefined;
+    if (!current()) return;
+    if (result === null) {
+      if (doc.activeElement === doc.body) focusRecordsAction(RECORDS_TRASH_OPEN_ACTION);
+      return;
+    }
+    await loadRecords(undefined, true);
+    if (current()) await openRecordsRecord(result.id, 'keyboard', result.incarnation);
+  };
+
+  const isRecordsDeleteControl = (action: string | null) =>
+    action === RECORDS_CONFIRM_DELETE_ACTION || action === RECORDS_CANCEL_DELETE_ACTION || action === RECORDS_MOVE_TO_TRASH_ACTION;
+
+  const confirmRecordsDelete = async (moveToTrash: boolean): Promise<void> => {
     const namespace = recordsState.selectedNamespace;
     const entity = recordsState.selectedKind;
     const record = recordsState.detail;
-    const caller = opts.recordsDeleteCaller;
+    const incarnation = recordsState.detailIncarnation;
+    const trash = opts.recordsTrashCallers;
+    const caller = moveToTrash
+      ? trash && recordsState.canTrash && incarnation
+        ? (args: RecordsOwnerDeleteRequest) => trash.move({ ...args, expected_incarnation: incarnation }) : undefined
+      : opts.recordsDeleteCaller;
     if (
       namespace === null || entity === null || record === null
       || caller === undefined || recordsState.deleting
     ) return;
     const carriedAction = activeRecordsAction();
-    const carryFocus =
-      carriedAction === RECORDS_CONFIRM_DELETE_ACTION
-      || carriedAction === RECORDS_CANCEL_DELETE_ACTION;
+    const carryFocus = isRecordsDeleteControl(carriedAction);
     let deleted = false;
     let settledAction: string | null = null;
     const seq = ++recordsSeq;
-    recordsState = { ...recordsState, deleting: true, error: undefined };
+    recordsState = { ...recordsState, deleting: true, deletingToTrash: moveToTrash, error: undefined };
     render();
     if (carryFocus) focusRecordsAction(carriedAction);
     try {
@@ -13457,15 +15486,11 @@ export const bootstrapDataRoute = (
         id: record.id,
         expected_version: record._record.version,
         expected_revision: record._record.revision,
+        ...(incarnation ? { expected_incarnation: incarnation } : {}),
       });
       if (disposed || seq !== recordsSeq) return;
       const activeAction = activeRecordsAction();
-      if (
-        activeAction === RECORDS_CONFIRM_DELETE_ACTION
-        || activeAction === RECORDS_CANCEL_DELETE_ACTION
-      ) {
-        settledAction = activeAction;
-      }
+      if (isRecordsDeleteControl(activeAction)) settledAction = activeAction;
       recordsState = {
         ...recordsState,
         records: recordsState.records.filter((entry) => entry.id !== record.id),
@@ -13482,12 +15507,7 @@ export const bootstrapDataRoute = (
     } catch (error) {
       if (disposed || seq !== recordsSeq) return;
       const activeAction = activeRecordsAction();
-      if (
-        activeAction === RECORDS_CONFIRM_DELETE_ACTION
-        || activeAction === RECORDS_CANCEL_DELETE_ACTION
-      ) {
-        settledAction = activeAction;
-      }
+      if (isRecordsDeleteControl(activeAction)) settledAction = activeAction;
       recordsState = {
         ...recordsState,
         deleting: false,
@@ -13499,7 +15519,7 @@ export const bootstrapDataRoute = (
       if (deleted) {
         focusRecordsListReturn(record.id);
       } else if (!focusRecordsAction(settledAction)) {
-        focusRecordsAction(RECORDS_CONFIRM_DELETE_ACTION);
+        focusRecordsAction(moveToTrash ? RECORDS_MOVE_TO_TRASH_ACTION : RECORDS_CONFIRM_DELETE_ACTION);
       }
     }
   };
@@ -13607,7 +15627,7 @@ export const bootstrapDataRoute = (
    *  clicking through the namespace nav has changes to read and nowhere to
    *  record that they were read. Both halves are derived here, together, so the
    *  panel can never offer a "Mark reviewed" button with no view behind it. */
-  const reviewBindingFor = (owner: RecordsPackRef): SavedDataView | null => {
+  const reviewBindingFor = (owner: RecordsPackRef, kind: string | null): SavedDataView | null => {
     const view = savedViewBinding;
     // ⛔ `savedViewLinked` TOO, not just the binding. `detachSavedView` clears
     // the LINK and leaves `savedViewBinding` populated, so reading the binding
@@ -13615,57 +15635,192 @@ export const bootstrapDataRoute = (
     // unbound — the one act that says "stop associating this with that view".
     if (view === undefined || !savedViewLinked) return null;
     const definition = view.definition;
-    if (definition.tab !== 'records' || definition.owner === null) return null;
+    if (definition.tab !== 'records' || definition.owner === null || kind === null || definition.entity !== kind) return null;
     return recordsOwnerKey(definition.owner) === recordsOwnerKey(owner) ? view : null;
   };
-  const reviewMarkFor = (owner: RecordsPackRef): SavedDataViewReview | null =>
-    reviewBindingFor(owner)?.review ?? null;
   const recordsReviewBinding = (): SavedDataView | null => {
     const namespace = recordsState.selectedNamespace;
-    return namespace === null ? null : reviewBindingFor(namespace.owner);
+    return namespace === null ? null : reviewBindingFor(namespace.owner, recordsState.selectedKind);
+  };
+  const recordsChangesQuery = (owner: RecordsPackRef, view: SavedDataView | null): RecordsChangeQuery => ({
+    owner,
+    limit: 50,
+    ...(view?.definition.tab === 'records' && view.definition.entity !== null
+      ? { review_view_id: view.id, entity: view.definition.entity } : {}),
+    // Older servers still use the caller's cursor.
+    ...(view?.review === undefined ? {} : { after: view.review.reviewed_through }),
+  });
+  const recordsChangesState = (changes: RecordsChangeFeed | null, bound: SavedDataView | null) => {
+    const reviewed = changes?.review_view;
+    const canMarkReviewed = bound !== null && opts.recordsMarkReviewedCaller !== undefined
+      && (reviewed === undefined || reviewed.id === bound.id);
+    const pendingIds = new Set(changes?.changes.map(change => change.event_id));
+    return {
+      changes,
+      canMarkReviewed,
+      reviewMark: (reviewed === undefined ? bound?.review : reviewed.review) ?? null,
+      selectedReviewEventIds: canMarkReviewed && reviewed !== undefined
+        ? recordsState.selectedReviewEventIds.filter(id => pendingIds.has(id)) : [],
+    };
+  };
+  const refreshChangedReviewBinding = (previousId: string | undefined): void => {
+    if (previousId === recordsReviewBinding()?.id) return;
+    recordsChangesSeq += 1;
+    recordsState = {
+      ...recordsState, changes: null, canMarkReviewed: false, reviewMark: null, selectedReviewEventIds: [],
+      changesRefreshing: false, markingReviewed: false,
+    };
+    void refreshRecordsChanges();
   };
 
   const refreshRecordsChanges = async (): Promise<void> => {
     const namespace = recordsState.selectedNamespace;
     const caller = opts.recordsChangesListCaller;
-    if (namespace === null || caller === undefined || recordsState.changesRefreshing) return;
+    if (namespace === null || caller === undefined || recordsState.changesRefreshing || recordsState.markingReviewed) return;
     const bound = recordsReviewBinding();
+    const seq = ++recordsChangesSeq;
     const initialFocus = activeRecordsFocusIdentity();
     recordsState = { ...recordsState, changesRefreshing: true, error: undefined };
     render();
     focusRecordsIdentity(initialFocus);
     try {
-      const changes = await caller({
-        owner: namespace.owner,
-        limit: 50,
-        // ⛔ Read from the MARK, never from "recently". An unmarked view shows
-        // its most recent page; a marked one shows only what came after.
-        ...(bound?.review === undefined ? {} : { after: bound.review.reviewed_through }),
-      });
-      if (disposed || recordsState.selectedNamespace === null
-        || recordsOwnerKey(recordsState.selectedNamespace.owner) !== recordsOwnerKey(namespace.owner)) return;
+      const changes = await caller(recordsChangesQuery(namespace.owner, bound));
+      if (disposed || seq !== recordsChangesSeq) return;
       recordsState = {
         ...recordsState,
-        changes,
+        ...recordsChangesState(changes, bound),
         changesRefreshing: false,
-        reviewMark: bound?.review ?? null,
-        canMarkReviewed: bound !== null && opts.recordsMarkReviewedCaller !== undefined,
         error: undefined,
       };
     } catch (error) {
-      if (disposed || recordsState.selectedNamespace === null
-        || recordsOwnerKey(recordsState.selectedNamespace.owner) !== recordsOwnerKey(namespace.owner)) return;
+      if (disposed || seq !== recordsChangesSeq) return;
       recordsState = { ...recordsState, changesRefreshing: false, error: humanizeRpcError(error) };
     }
     render();
+    if (initialFocus?.action === RECORDS_MARK_REVIEWED_ACTION && recordsState.changes?.next === undefined
+      && activeRecordsAction() === RECORDS_MARK_REVIEWED_ACTION) focusRecordsAction(RECORDS_REFRESH_CHANGES_ACTION);
+  };
+
+  const openRecordsChangeReview = async (trigger: HTMLElement): Promise<void> => {
+    const eventId = trigger.getAttribute(RECORDS_EVENT_ID_ATTR);
+    const namespace = recordsState.selectedNamespace, callers = opts.recordsChangeReviewCallers;
+    const change = recordsState.changes?.changes.find(row => row.event_id === eventId && row.review_available === true);
+    if (!change || !namespace || !callers || recordsChangeReviewVisit || recordsState.loading
+      || recordsOwnerKey(namespace.owner) !== recordsOwnerKey(change.owner) || hasRecordsInFlightWork()) return;
+    const kind = recordsState.selectedKind, viewId = recordsReviewBinding()?.id, navigation = navigationGeneration;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'records' && navigation === navigationGeneration
+      && recordsState.selectedKind === kind && recordsReviewBinding()?.id === viewId && recordsState.selectedNamespace !== null
+      && recordsOwnerKey(recordsState.selectedNamespace.owner) === recordsOwnerKey(namespace.owner);
+    if (!current()) return;
+    const abort = new AbortController();
+    trigger.focus({ preventScroll: true });
+    const dialog = openRecordsChangeReviewDialog(doc, change, callers, abort.signal);
+    const visit = { abort, current, pending: dialog.pending };
+    recordsChangeReviewVisit = visit;
+    const undone = await dialog.result;
+    if (recordsChangeReviewVisit !== visit) return;
+    recordsChangeReviewVisit = undefined;
+    if (!current()) return;
+    if (!focusRecordsAction(RECORDS_REVIEW_CHANGE_ACTION, RECORDS_EVENT_ID_ATTR, change.event_id)) focusRecordsChangesSummary();
+    if (!undone) return;
+    if (kind === change.entity && recordsState.detail?.id === change.id) {
+      await openRecordsRecord(change.id, undefined, recordsDetailIncarnation);
+    } else if (kind === change.entity && recordsState.detail === null) {
+      await loadRecordsPage();
+    }
+    if (current()) {
+      await refreshRecordsChanges();
+      if (current() && doc.activeElement === doc.body
+        && !focusRecordsAction(RECORDS_REVIEW_CHANGE_ACTION, RECORDS_EVENT_ID_ATTR, change.event_id)) focusRecordsChangesSummary();
+    }
+  };
+
+  const editSelectedRecords = async (scope: RecordsRecipeBatchScope, ids: string[]): Promise<void> => {
+    const callers = opts.recordsFieldEditCallers;
+    const fields = editableRecordsFields(scope);
+    const namespace = recordsState.selectedNamespace;
+    if (!callers || !namespace || !fields.length || !ids.length || recordsState.loading
+      || recordsFieldEditVisit || hasRecordsInFlightWork()) return;
+    const navigation = navigationGeneration;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'records'
+      && navigation === navigationGeneration && recordsState.selectedNamespace?.activation_generation === namespace.activation_generation
+      && editableRecordsFields(scope).length > 0;
+    if (!current()) return;
+    const abort = new AbortController();
+    const dialog = openRecordsFieldEdit(doc, scope.owner, scope.entity, fields, ids, callers, abort.signal);
+    const visit = { abort, current, pending: dialog.pending };
+    recordsFieldEditVisit = visit;
+    const attempted = await dialog.result;
+    if (recordsFieldEditVisit !== visit) return;
+    recordsFieldEditVisit = undefined;
+    if (current() && attempted) await loadRecordsPage();
+    if (current()) {
+      render();
+      focusRecordsRecipeBatchControl(routeRoot, recordsRecipeBatch.view(true)?.selecting ? 'edit-field' : 'select');
+    }
+  };
+
+  const openRecordsRelated = async (trigger: HTMLElement): Promise<void> => {
+    const { selectedNamespace, selectedKind, detail, detailIncarnation } = recordsState;
+    const { recordsRelatedCallers: callers, recordsSearchCaller: search, recordsGetCaller: get } = opts;
+    if (!selectedNamespace || !selectedKind || !detail || !detailIncarnation || !callers || !search || !get
+      || !recordsState.canReadRelated || recordsRelatedVisit || recordsState.loading || hasRecordsInFlightWork()) return;
+    const row = { owner: selectedNamespace.owner, entity: selectedKind, id: detail.id, expected_incarnation: detailIncarnation };
+    const ownerKey = recordsOwnerKey(row.owner), navigation = navigationGeneration;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'records' && navigation === navigationGeneration
+      && recordsState.selectedNamespace !== null && recordsOwnerKey(recordsState.selectedNamespace.owner) === ownerKey
+      && recordsState.selectedKind === row.entity && recordsState.detail?.id === row.id
+      && recordsState.detailIncarnation === row.expected_incarnation;
+    if (!current()) return;
+    const abort = new AbortController();
+    trigger.focus({ preventScroll: true });
+    const dialog = openRecordsRelatedDialog(doc, row, { callers, search, get, namespaces: recordsState.namespaces }, abort.signal);
+    const visit = { abort, current, pending: dialog.pending };
+    recordsRelatedVisit = visit;
+    await dialog.result;
+    if (recordsRelatedVisit !== visit) return;
+    recordsRelatedVisit = undefined;
+    if (current() && !focusRecordsAction(RECORDS_RELATED_OPEN_ACTION)) focusRecordsDetailHeading();
+  };
+
+  const openRecordsHistory = async (trigger: HTMLElement): Promise<void> => {
+    const { selectedNamespace, selectedKind, detail, detailIncarnation } = recordsState;
+    const list = opts.recordsHistoryListCaller;
+    if (!selectedNamespace || !selectedKind || !detail || !detailIncarnation || !list || !recordsState.canReadHistory
+      || recordsChangeReviewVisit || recordsState.loading || hasRecordsInFlightWork()) return;
+    const owner = selectedNamespace.owner;
+    const ownerKey = recordsOwnerKey(owner);
+    const ref = { owner, entity: selectedKind, id: detail.id, expected_incarnation: detailIncarnation };
+    const navigation = navigationGeneration;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'records' && navigation === navigationGeneration
+      && recordsState.selectedNamespace !== null && recordsOwnerKey(recordsState.selectedNamespace.owner) === ownerKey
+      && recordsState.selectedKind === selectedKind && recordsState.detail?.id === ref.id
+      && recordsState.detailIncarnation === ref.expected_incarnation;
+    if (!current()) return;
+    const abort = new AbortController();
+    trigger.focus({ preventScroll: true });
+    const dialog = openRecordsHistoryDialog(doc, ref, list, opts.recordsChangeReviewCallers, abort.signal);
+    const visit = { abort, current, pending: dialog.pending };
+    recordsChangeReviewVisit = visit;
+    const undone = await dialog.result;
+    if (recordsChangeReviewVisit !== visit) return;
+    recordsChangeReviewVisit = undefined;
+    if (!current()) return;
+    if (undone) {
+      await openRecordsRecord(ref.id, undefined, ref.expected_incarnation);
+      if (current()) await refreshRecordsChanges();
+    }
+    if (current() && !focusRecordsAction(RECORDS_HISTORY_OPEN_ACTION)) focusRecordsDetailHeading();
   };
 
   const markRecordsReviewed = async (): Promise<void> => {
     const caller = opts.recordsMarkReviewedCaller;
     const bound = recordsReviewBinding();
-    const next = recordsState.changes?.next;
-    if (caller === undefined || bound === null || next === undefined
-      || recordsState.markingReviewed) return;
+    const feed = recordsState.changes;
+    if (caller === undefined || bound === null || feed?.next === undefined || !recordsState.canMarkReviewed
+      || recordsState.markingReviewed || recordsState.changesRefreshing) return;
+    const seq = ++recordsChangesSeq;
+    const selected = new Set(recordsState.selectedReviewEventIds);
     recordsState = { ...recordsState, markingReviewed: true, error: undefined };
     render();
     try {
@@ -13673,15 +15828,29 @@ export const bootstrapDataRoute = (
       // that landed while the owner was reading is NOT reviewed, and stamping a
       // server clock here would bury it unseen.
       const { view } = await caller({
-        id: bound.id, expected_revision: bound.revision, review: next,
+        id: bound.id,
+        expected_revision: Math.max(bound.revision, feed.review_view?.revision ?? 0),
+        ...(selected.size > 0 ? { review_event_ids: [...selected] } : { review: feed.next }),
       });
-      if (disposed) return;
+      if (disposed || seq !== recordsChangesSeq) return;
       savedViewBinding = view;
-      recordsState = { ...recordsState, markingReviewed: false, reviewMark: view.review ?? null };
-      render();
+      // Keep confirmed reviews off screen if the follow-up read fails.
+      const pending = selected.size === 0 ? [] : feed.changes.filter(change => !selected.has(change.event_id));
+      const last = pending.at(-1);
+      recordsState = {
+        ...recordsState,
+        changes: {
+          ...feed, changes: pending, next: last && { at: last.created_at, event_id: last.event_id },
+          review_view: feed.review_view && { id: view.id, revision: view.revision, review: view.review },
+        },
+        selectedReviewEventIds: [],
+        markingReviewed: false,
+        reviewMark: view.review ?? null,
+      };
+      opts.onSavedViewReviewed?.(view);
       await refreshRecordsChanges();
     } catch (error) {
-      if (disposed) return;
+      if (disposed || seq !== recordsChangesSeq) return;
       recordsState = { ...recordsState, markingReviewed: false, error: humanizeRpcError(error) };
       render();
     }
@@ -13875,6 +16044,8 @@ export const bootstrapDataRoute = (
   ): Promise<void> => {
     const generation = ++loadGeneration;
     workLinkedFrom.refresh();
+    calendarFollowUps.refresh();
+    calendarMeetingNotes.refresh();
     if (activeTab === 'commitment') {
       commitmentListFilter = { ...commitmentViewFilters };
       commitmentListSearch = workEntityState.search_query.trim();
@@ -13931,8 +16102,13 @@ export const bootstrapDataRoute = (
       await refreshSources(nextErrors, generation);
       await refreshWorkEntities(nextErrors, generation, silent && activeTab === 'note' && noteBulk.holdsList());
       if (!disposed && generation === loadGeneration && activeTab === 'project' && projectWork && !projectEditing && !projectCopyDialog.isOpen()
+        && !projectCloseoutDialog.isOpen() && !projectReplanDialog.isOpen() && !projectDatePlanDialog.isOpen() && !projectWorkHoldDialog.isOpen()
         && workEntityState.dialog?.entity_id === projectWork.project.id) {
-        await openEditWorkEntityDialog('project', projectWork.project.id, 'read', true);
+        if (projectTimeVisit) {
+          projectTimeVisit.refreshForecast?.();
+        } else {
+          await openEditWorkEntityDialog('project', projectWork.project.id, 'read', true);
+        }
       }
     } else if (activeTab === 'search') {
       const resume = initialSearchResume; initialSearchResume = undefined;
@@ -13943,10 +16119,16 @@ export const bootstrapDataRoute = (
       if (explorerDetail !== null && explorerSelectedSlug !== null && opts.collectionGetCaller) {
         await readExplorerRecord('calendar', 'calendar', explorerSelectedSlug, explorerDetail.record_id,
           ++explorerSeq, opts.collectionGetCaller);
+      } else if (calendarNeedsReply.isOpen()) {
+        await calendarNeedsReply.refresh();
       } else {
         await refreshCalendarAgenda(silent, explorerScope?.tab === 'calendar' ? explorerScope.slug : undefined,
           addressPending);
       }
+    } else if (viewingAllInboxes()) {
+      await Promise.all([loadExplorer('mail'), allMailInboxes.refresh()]);
+    } else if (activeTab === 'mail' && allInboxesSelected && explorerDetail && explorerSelectedSlug !== null && opts.collectionGetCaller) {
+      await readExplorerRecord('mail', 'mail', explorerSelectedSlug, explorerDetail.record_id, ++explorerSeq, opts.collectionGetCaller);
     } else if (activeTab === 'records') {
       await loadRecords();
     } else if (activeTab === 'mail_fact') {
@@ -13955,6 +16137,8 @@ export const bootstrapDataRoute = (
     } else if (activeTab === 'reminder') {
       // D-324 — so does the Reminders tab.
       await remindersSurface.refresh(silent);
+    } else if (activeTab === 'recently-deleted') {
+      await deletedWork.refresh(silent);
     } else if (isExplorerTab(activeTab) || isSingleCollectionTab(activeTab)) {
       // D-198 Slice 5 — the explorer owns its own async guard (`explorerSeq`) +
       // error state; the outer generation guard below still gates the paint.
@@ -13992,7 +16176,7 @@ export const bootstrapDataRoute = (
     schedule(stillCurrent: () => boolean): void;
     cancel(): void;
   }
-  const createDebouncedRefresh = (delayMs: number): DebouncedRefresh => {
+  const createDebouncedRefresh = (delayMs: number, silent = false): DebouncedRefresh => {
     let timer: ReturnType<typeof setTimeout> | null = null;
     let settleScheduled: (() => void) | null = null;
     let scheduleGeneration = 0;
@@ -14014,7 +16198,8 @@ export const bootstrapDataRoute = (
         // A response for an older query must not repaint during the debounce gap.
         loadGeneration += 1;
         if (delayMs <= 0) {
-          startRefresh();
+          if (silent) pendingLoadPromise = refreshActive(true);
+          else startRefresh();
           return;
         }
         let settle!: () => void;
@@ -14033,7 +16218,7 @@ export const bootstrapDataRoute = (
             settle();
             return;
           }
-          const refresh = refreshActive();
+          const refresh = refreshActive(silent);
           pendingLoadPromise = refresh;
           void refresh.then(settle, settle);
         }, delayMs);
@@ -14049,6 +16234,33 @@ export const bootstrapDataRoute = (
   );
   const taskSearchRefresh = createDebouncedRefresh(opts.taskSearchDebounceMs ?? 180);
   const commitmentSearchRefresh = createDebouncedRefresh(180);
+  const formResponseSearchRefresh = createDebouncedRefresh(180, true);
+
+  const applyFormResponseFilters = (filters: FormResponseListFilters, debounce = false): void => {
+    const previous = formResponseFilters;
+    formResponseFilters = filters;
+    if (previous.formId === filters.formId && previous.status === filters.status
+      && previous.email.trim().toLowerCase() === filters.email.trim().toLowerCase()) return;
+    formResponses = [];
+    formResponseNextCursor = null;
+    formResponseHasLoadedMore = false;
+    loadingMoreFormResponses = false;
+    pendingFormResponseLoadMoreFocus = false;
+    pendingLoadedFormResponseIds = [];
+    filteringFormResponses = true;
+    if (errors.form_responses !== undefined) {
+      errors = { ...errors };
+      delete errors.form_responses;
+    }
+    opts.onViewChange?.(currentView());
+    if (debounce) {
+      formResponseSearchRefresh.schedule(() => activeLens === 'data' && isReceivedTab(activeTab));
+    } else {
+      formResponseSearchRefresh.cancel();
+      pendingLoadPromise = refreshActive(true);
+    }
+    render();
+  };
 
   /** ⚠ ITS OWN TIMER, NOT `createDebouncedRefresh`. That helper debounces the
    *  route's whole-page `startRefresh()`, which re-reads every lens; this loader
@@ -14576,13 +16788,9 @@ export const bootstrapDataRoute = (
   /** D-315 §6 — Mail facts has a third level: `#data/mail_fact/<view>` (a
    *  view is a sideways move, so switching one replaces the entry), then a
    *  detail inside a view (a deeper place, so opening one pushes). */
-  const mailFactLevels = () => {
-    const [view, detail] = mailFacts.addressSegments();
-    return [
-      ...(view !== undefined ? [hierarchicalLevel(`data-mail-fact-view:${view}`, view)] : []),
-      ...(detail !== undefined ? [hierarchicalLevel(`data-detail:${detail}`, detail)] : []),
-    ];
-  };
+  const mailFactLevels = () => mailFacts.addressSegments().map((segment, index) =>
+    hierarchicalLevel(index === 0 ? `data-mail-fact-view:${segment}` : `data-detail:${segment}`, segment));
+
   const dataAddress = (
     hash: string,
     deepLinkEntity: string | undefined,
@@ -14617,8 +16825,14 @@ export const bootstrapDataRoute = (
         ? serializeShellRoute('data', 'memory')
         : activeTab === 'records' && opts.initialRecordsTarget
         ? recordsRecordAddress(opts.initialRecordsTarget)
+        : viewingAllInboxes()
+        ? ALL_INBOXES_HREF
         : activeTab === 'mail_fact'
         ? serializeShellRoute('data', activeTab, ...mailFacts.addressSegments())
+        : activeTab === 'note' && opts.sharedNoteLaunch
+        ? sharedNoteHash(opts.sharedNoteLaunch)
+        : activeTab === 'note' && opts.initialBridgeNoteClip
+        ? BRIDGE_NOTE_CLIP_HASH_PREFIX + opts.initialBridgeNoteClip.id
         : serializeShellRoute('data', activeTab, initialDataEntity),
       initialDataEntity,
     ),
@@ -14646,7 +16860,12 @@ export const bootstrapDataRoute = (
       activeLens === 'memory'
         ? serializeShellRoute('data', 'memory')
         : activeTab === 'records' && recordsState.selectedNamespace && recordsState.selectedKind && recordsState.detail
-          ? recordsRecordAddress({owner:recordsState.selectedNamespace.owner,entity:recordsState.selectedKind,id:recordsState.detail.id})
+          ? recordsRecordAddress({
+              owner: recordsState.selectedNamespace.owner, entity: recordsState.selectedKind, id: recordsState.detail.id,
+              expected_incarnation: recordsDetailIncarnation,
+            })
+        : viewingAllInboxes()
+          ? ALL_INBOXES_HREF
         : activeTab === 'mail_fact'
           ? serializeShellRoute('data', activeTab, ...mailFacts.addressSegments())
         : exactSourceRecordTab !== null
@@ -14740,6 +16959,7 @@ export const bootstrapDataRoute = (
     deferLoad = false,
   ): Promise<void> => {
     if (workReminder.block()) return;
+    if (deletedWork.isRestoring()) return;
     if (contactRecovery.busy()) return;
     if (projectLinkReviewProps()?.busy) { focusWorkEntityDialog(); return; }
     if (fileBatch.busy()) { focusFileBatch(); return; }
@@ -14794,6 +17014,7 @@ export const bootstrapDataRoute = (
       documentSearchReturn = null; documentSearchOpening = null;
       workSearchReturn = null; contactSearchReturn = null; pendingContactSearchRestore = null;
       projectWork?.dispose(); projectWork = null; projectChildReturn = null; pendingProjectRestore = null;
+      projectListOrigin = null; scopedFiltersOpen.project = false; scopedFiltersOpen.booking = false;
     }
     navigationGeneration += 1;
     if (preserveWorkSearch) universalSearchNavigation = navigationGeneration;
@@ -14807,11 +17028,28 @@ export const bootstrapDataRoute = (
     workEntityDialogReturnFocus = null;
     loadingWorkEntityDetail = false;
     cancelContactEditOpen();
+    if (tab !== activeTab) {
+      taskSelectionOpen = false;
+      contactListPanel = null;
+      if (!preserveWorkSearch) {
+        scopedFiltersOpen.commitment = false;
+        reopenCommitmentFilters = false;
+      }
+    }
     taskBulk.reset();
     noteBulk.reset();
     mailBulk.reset();
-    if (tab !== activeTab) rememberContactActivity();
+    if (tab !== activeTab) { closeContactInteraction(); rememberContactActivity(); }
     sourceDetour = null; pendingSourceRestore = null;
+    if (isReceivedTab(activeTab) && tab !== activeTab) {
+      formResponseSearchRefresh.cancel();
+      formResponseFilters = EMPTY_FORM_RESPONSE_FILTERS;
+      formResponseFiltersOpen = false;
+      filteringFormResponses = false;
+      formResponses = [];
+      formResponseNextCursor = null;
+      formResponseHasLoadedMore = false;
+    }
     activeTab = tab;
     contactDialog = null;
     contactDialogReturnFocus = null;
@@ -14831,7 +17069,7 @@ export const bootstrapDataRoute = (
     bookingDetailSeq += 1;
     bookingDetailId = null;
     bookingListOrigin = null;
-    loadedBookingListScope = null;
+    loadedBookingListScope = null; bookingContactLabels = {};
     bookingDetail = null;
     bookingDetailError = null;
     loadingBookingDetail = false;
@@ -15062,21 +17300,29 @@ export const bootstrapDataRoute = (
   };
   const previewCurrentFile = (): void => {
     const fileId = explorerDetail?.record_id;
-    if (!fileId || activeTab !== 'files' || !opts.filePreviewCallers) return;
+    if (!fileId || activeTab !== 'files' || !savedFilePreviewCallers) return;
     filePreviewAbort?.abort(); const abort = new AbortController(); filePreviewAbort = abort;
     filePreviewRecord = { id: fileId, slug: explorerSelectedSlug };
-    void openFilePreview(doc, { record_id: fileId }, opts.filePreviewCallers, abort.signal).finally(() => {
+    void openFilePreview(doc, { record_id: fileId }, savedFilePreviewCallers, abort.signal).finally(() => {
       if (filePreviewAbort === abort) { filePreviewAbort = null; filePreviewRecord = null; }
     });
   };
-  const openListedFilePreview = (target: FilePreviewTarget, opener: HTMLElement): void => {
-    if (!opts.filePreviewCallers) return;
+  const savedOfflineFileSelection = (record: CollectionRecord | null | undefined): OfflineFileSelection | undefined => {
+    if (explorerSelectedSlug !== SAVED_FILES_SLUG || !record || !/^file:[0-9a-f]{32}$/.test(record.record_id)) return;
+    const { filename, mime_type, content_hash, size } = record.hot_fields;
+    if (typeof filename !== 'string' || typeof mime_type !== 'string' || typeof content_hash !== 'string'
+      || !/^[a-f0-9]{64}$/.test(content_hash) || typeof size !== 'number') return;
+    // The detail's version may have changed on another device since it loaded.
+    return { record_id: record.record_id, filename, mime_type, content_hash, size_bytes: size };
+  };
+  const openListedFilePreview = (target: FilePreviewTarget, opener: HTMLElement, position?: FilePreviewPosition): void => {
+    if (!savedFilePreviewCallers) return;
     filePreviewAbort?.abort(); const abort = new AbortController(); filePreviewAbort = abort;
     const visit = { id: target.record_id, slug: explorerSelectedSlug, fromList: true };
     filePreviewRecord = visit;
     // WebKit pointer clicks need explicit focus for the viewer's return target.
     opener.focus({ preventScroll: true });
-    void openFilePreview(doc, target, opts.filePreviewCallers, abort.signal).finally(() => {
+    void openFilePreview(doc, target, savedFilePreviewCallers, abort.signal, position).finally(() => {
       if (filePreviewAbort !== abort) return;
       if (target.selection_revision && filePreviewRecord === visit && !opener.isConnected && doc.activeElement === doc.body) {
         savedFilePreviewPane?.focusRow(target.record_id);
@@ -15175,6 +17421,7 @@ export const bootstrapDataRoute = (
     discardRelatedWorkReturn();
     workSearchReturn = null; contactSearchReturn = null; pendingContactSearchRestore = null;
     projectWork?.dispose(); projectWork = null; projectChildReturn = null; pendingProjectRestore = null;
+    projectListOrigin = null; scopedFiltersOpen.project = false; scopedFiltersOpen.booking = false;
     pendingWorkSearchRestore = null;
     navigationGeneration += 1;
     retireRunVerification();
@@ -15183,7 +17430,11 @@ export const bootstrapDataRoute = (
     workEntityDialogReturnFocus = null;
     loadingWorkEntityDetail = false;
     cancelContactEditOpen();
-    if (lens === 'memory') closeFormResponseRunModal();
+    if (lens === 'memory') {
+      closeFormResponseRunModal();
+      formResponseSearchRefresh.cancel();
+    }
+    taskSelectionOpen = false;
     taskBulk.reset();
     noteBulk.reset();
     mailBulk.reset();
@@ -15457,32 +17708,30 @@ export const bootstrapDataRoute = (
     guard?.scrollIntoView?.({ block: 'nearest' });
   };
 
-  /** The row's form-opening button: Edit on your note, Replace (D-198 §12) on
-   *  an agent's. One query per action, so it needs no selector-list support. */
-  const memoryRowFormAction = (memoryId: string): HTMLElement | null => {
+  const memoryEntryAction = (action: string, memoryId: string): HTMLElement | null => {
     const queryable = routeRoot as unknown as {
       querySelectorAll?: (selector: string) => ArrayLike<HTMLElement>;
     };
-    return [MEMORY_EDIT_ACTION, MEMORY_REPLACE_ACTION]
-      .flatMap((action) => Array.from(queryable.querySelectorAll?.(
-        `[${DATA_ROUTE_ACTION_ATTR}="${action}"]`,
-      ) ?? []))
+    return Array.from(queryable.querySelectorAll?.(`[${DATA_ROUTE_ACTION_ATTR}="${action}"]`) ?? [])
       .find((candidate) => candidate.getAttribute(MEMORY_ROW_ID_ATTR) === memoryId) ?? null;
   };
+  const memoryRowFormAction = (memoryId: string): HTMLElement | null =>
+    memoryEntryAction(MEMORY_EDIT_ACTION, memoryId) ?? memoryEntryAction(MEMORY_REPLACE_ACTION, memoryId);
 
   const focusMemoryComposeReturnTarget = (
     origin: typeof memoryComposeReturnFocus,
   ): void => {
-    if (origin === null) return;
+    if (origin === null || activeLens !== 'memory' || memoryCompose.open || memoryImport.open) return;
     const queryable = routeRoot as unknown as {
       querySelector?: (selector: string) => HTMLElement | null;
       querySelectorAll?: (selector: string) => ArrayLike<HTMLElement>;
     };
     const edit = origin.kind === 'edit' ? memoryRowFormAction(origin.memoryId) : null;
+    const row = origin.kind === 'edit' && memoryDetail === null ? memoryEntryAction(MEMORY_OPEN_ACTION, origin.memoryId) : null;
     const add = queryable.querySelector?.(
       `[${DATA_ROUTE_ACTION_ATTR}="${MEMORY_ADD_ACTION}"]`,
     ) ?? null;
-    const target = edit ?? add ?? lensButton('memory');
+    const target = edit ?? row ?? add ?? lensButton('memory');
     target?.focus?.({ preventScroll: true });
     target?.scrollIntoView?.({ block: 'nearest' });
   };
@@ -15614,7 +17863,11 @@ export const bootstrapDataRoute = (
       memoryEditOpeningId = null;
       memoryEditError = null;
       memoryComposeReturnFocus = { kind: 'edit', memoryId: memory_id };
-      clearMemoryDetail();
+      if (memoryDetail?.memory_id === memory_id) {
+        memoryDetail = { memory_id, loading: false, entry };
+      } else {
+        clearMemoryDetail();
+      }
       render();
       captureMemoryComposeBaseline();
       focusMemoryComposeField('kind');
@@ -15698,11 +17951,17 @@ export const bootstrapDataRoute = (
       const returnFocus = replacedBy !== undefined
         ? { kind: 'edit' as const, memoryId: replacedBy }
         : memoryComposeReturnFocus;
+      const returnTop = memoryListReturnTop;
+      clearMemoryDetail();
       memoryCompose = { open: false, mode: 'create', kind: '', summary: '', body: '', submitting: false };
       retireMemoryComposeDraft();
       pendingLoadPromise = refreshActive();
       await pendingLoadPromise;
-      if (!disposed) focusMemoryComposeReturnTarget(returnFocus);
+      if (!disposed && activeLens === 'memory' && memoryDetail === null) {
+        const scrollHost = workSearchScrollHost();
+        if (scrollHost && returnTop !== undefined) scrollHost.scrollTop = returnTop;
+        focusMemoryComposeReturnTarget(returnFocus);
+      }
     } catch (err) {
       if (disposed) return;
       // An older server has no `memory.replace` and says so: it never saves an
@@ -15737,38 +17996,15 @@ export const bootstrapDataRoute = (
   };
 
   const focusMemoryDetailReturnTarget = (memoryId: string | null): void => {
-    const queryable = routeRoot as unknown as {
-      querySelector?: (selector: string) => HTMLElement | null;
-      querySelectorAll?: (selector: string) => ArrayLike<HTMLElement>;
-    };
-    const view = memoryId === null
-      ? null
-      : Array.from(queryable.querySelectorAll?.(
-          `[${DATA_ROUTE_ACTION_ATTR}="${MEMORY_OPEN_ACTION}"]`,
-        ) ?? []).find(
-          (candidate) => candidate.getAttribute(MEMORY_ROW_ID_ATTR) === memoryId,
-        ) ?? null;
+    const view = memoryId === null ? null : memoryEntryAction(MEMORY_OPEN_ACTION, memoryId);
     if (focusListTarget(view)) view?.scrollIntoView?.({ block: 'nearest' });
     else focusMemoryOriginFilter(memoryOriginFilter);
   };
 
-  /** Open the detail view; lazy-loads the full body via `memory.get`. */
-  const openMemoryDetail = async (memory_id: string): Promise<void> => {
-    if (
-      memoryDetail?.memory_id === memory_id
-      && memoryDetail.loading
-    ) {
-      focusMemoryDetailHeading();
-      return;
-    }
+  const readMemoryDetail = async (memory_id: string): Promise<void> => {
     const getCaller = opts.memoryGetCaller;
     if (getCaller === undefined) return;
     const seq = ++memoryDetailOpenSeq;
-    memoryPendingDeleteId = undefined;
-    dropMemoryDeleteCheck();
-    memoryDetail = { memory_id, loading: true };
-    render();
-    focusMemoryDetailHeading();
     try {
       const entry = await getCaller({ memory_id });
       if (
@@ -15776,6 +18012,7 @@ export const bootstrapDataRoute = (
         || seq !== memoryDetailOpenSeq
         || memoryDetail?.memory_id !== memory_id
       ) return;
+      if (entry?.memory_id !== memory_id) throw new Error('This memory could not be confirmed. Try reading it again.');
       memoryDetail = { memory_id, loading: false, entry };
       render();
     } catch (err) {
@@ -15789,30 +18026,45 @@ export const bootstrapDataRoute = (
     }
   };
 
+  // Audit records can open for their provenance and actions even without a body.
+  const openMemoryDetail = async (memory_id: string): Promise<void> => {
+    if (opts.memoryGetCaller === undefined || memoryDeletingId !== null
+      || memoryEditOpeningId !== null || memoryRestoringId !== null) return;
+    if (memoryDetail?.memory_id === memory_id && memoryDetail.loading) {
+      focusMemoryDetailHeading();
+      return;
+    }
+    if (memoryDetail === null) memoryListReturnTop = workSearchScrollHost()?.scrollTop;
+    memoryToolsOpen = false;
+    memoryPendingDeleteId = undefined;
+    dropMemoryDeleteCheck();
+    memoryDetail = { memory_id, loading: true };
+    render();
+    focusMemoryDetailHeading();
+    await readMemoryDetail(memory_id);
+  };
+
   const closeMemoryDetail = (): void => {
     if (memoryDeletingId !== null) {
       focusMemoryDeleteConfirm(memoryDeletingId);
       return;
     }
+    if (memoryEditOpeningId !== null || memoryRestoringId !== null) return;
     const returnId = memoryDetail?.memory_id ?? null;
+    const returnTop = memoryListReturnTop;
     clearMemoryDetail();
     memoryPendingDeleteId = undefined;
     dropMemoryDeleteCheck();
     render();
+    const scrollHost = workSearchScrollHost();
+    if (scrollHost && returnTop !== undefined) scrollHost.scrollTop = returnTop;
     focusMemoryDetailReturnTarget(returnId);
   };
 
   const focusMemoryRowAction = (action: string, memoryId: string): void => {
-    const queryable = routeRoot as unknown as {
-      querySelectorAll?: (selector: string) => ArrayLike<HTMLElement>;
-    };
-    const target = Array.from(queryable.querySelectorAll?.(
-      `[${DATA_ROUTE_ACTION_ATTR}="${action}"]`,
-    ) ?? []).find(
-      (candidate) => candidate.getAttribute(MEMORY_ROW_ID_ATTR) === memoryId,
-    ) ?? null;
-    target?.focus?.({ preventScroll: true });
-    target?.scrollIntoView?.({ block: 'nearest' });
+    const target = memoryEntryAction(action, memoryId);
+    if (focusListTarget(target)) target?.scrollIntoView?.({ block: 'nearest' });
+    else if (memoryDetail?.memory_id === memoryId) focusMemoryDetailHeading();
   };
 
   const focusMemoryDeleteConfirm = (memoryId: string): void => {
@@ -15981,15 +18233,16 @@ export const bootstrapDataRoute = (
     try {
       await caller({ memory_id });
       if (disposed) return;
-      memoryRestoringId = null;
       pendingLoadPromise = refreshActive();
-      await pendingLoadPromise;
+      await Promise.all([pendingLoadPromise,
+        memoryDetail?.memory_id === memory_id ? readMemoryDetail(memory_id) : undefined]);
+      if (disposed) return;
+      memoryRestoringId = null;
+      render();
       // Land on the act that undoes this one.
-      if (!disposed) {
-        focusMemoryRowAction(action === MEMORY_REVOKE_ACTION
-          ? MEMORY_UNREVOKE_ACTION
-          : action === MEMORY_UNREVOKE_ACTION ? MEMORY_REVOKE_ACTION : MEMORY_DELETE_ACTION, memory_id);
-      }
+      focusMemoryRowAction(action === MEMORY_REVOKE_ACTION
+        ? MEMORY_UNREVOKE_ACTION
+        : action === MEMORY_UNREVOKE_ACTION ? MEMORY_REVOKE_ACTION : MEMORY_DELETE_ACTION, memory_id);
     } catch (err) {
       if (disposed) return;
       memoryRestoringId = null;
@@ -16243,6 +18496,7 @@ export const bootstrapDataRoute = (
     }
     const EXPORT_PAGE_SIZE = 200;
     const EXPORT_MAX_PAGES = 200; // hard walk cap (≤ 40k entries) — never loops
+    memoryToolsOpen = true;
     memoryExporting = true;
     memoryError = undefined;
     render();
@@ -16316,9 +18570,11 @@ export const bootstrapDataRoute = (
   };
   const captureWorkDraft = (): void => {
     const kind = workDraftEditing(), dialog = workEntityState.dialog;
-    if (kind && dialog && !dialog.submitting) workDrafts[kind].capture(dialog.source_id, {
-      ...dialog.values, ...(kind === 'task' && taskDueShortcutAnchor !== undefined ? { due_at: taskDueShortcutAnchor } : {}),
-    });
+    if (kind && dialog && !dialog.submitting) {
+      const values: Record<string, unknown> = { ...dialog.values, ...(kind === 'task' && taskDueShortcutAnchor !== undefined ? { due_at: taskDueShortcutAnchor } : {}) };
+      if (kind === 'task' && values.event_deadline_minutes == null) delete values.event_deadline_minutes;
+      workDrafts[kind].capture(dialog.source_id, values);
+    }
   };
   const workDraftPanel = (kind: WorkDraftKind, entityId?: string): string => renderWorkDraftRecoveries({
     kind, entries: opts.workRecovery?.[kind]?.list().filter(entry => entry.id !== workDrafts[kind].id()
@@ -16380,6 +18636,14 @@ export const bootstrapDataRoute = (
     workDraftBusy = entry.id; workDraftNotice = null; render();
     let resumed = false, opened = false;
     try {
+      let deadlineEvent: ReminderEventReference | undefined;
+      if (kind === 'task' && !entry.original && entry.values.event_deadline_minutes != null) {
+        if (entry.origin?.kind !== 'calendar') throw new Error('Open the original event before using this draft’s deadline.');
+        const checked = await checkDraftOrigin(entry.origin, { calendar: opts.calendarEventCallers?.get });
+        if (!stillHere() || workEntityDialogOpenSeq !== openSequence) return;
+        deadlineEvent = checked.kind === 'calendar' ? calendarTaskDeadlineEvent(checked.snapshot) : undefined;
+        if (!deadlineEvent) throw new Error('The event deadline can’t be confirmed. Your recovery copy is still here.');
+      }
       if (entry.original) {
         // A failed fresh read must never leave an older dialog entity eligible
         // to approve restoration of this draft.
@@ -16407,6 +18671,9 @@ export const bootstrapDataRoute = (
         openCreateWorkEntityDialog(entry.sourceId); opened = true;
       }
       if (!stillHere() || !workEntityState.dialog || workEntityState.dialog.source_id !== entry.sourceId) return;
+      if (kind === 'task' && entry.origin && entry.original === null) recoveredDraftReturn = {
+        origin: entry.origin, kind, draftId: entry.id, sequence: workEntityDialogOpenSeq, navigation, busy: false, check: 0, deadlineEvent,
+      };
       const fields = new Set(activeWorkEntityDefinition().fields.map(field => field.name));
       if (Object.keys(entry.values).some(key => !fields.has(key))) {
         throw new Error('Some draft fields are no longer available in this editor. Review the draft and copy the fields you want to keep.');
@@ -16414,12 +18681,12 @@ export const bootstrapDataRoute = (
       workDrafts[kind].begin(entry.sourceId, workEntityState.dialog.values, entry.original, entry);
       workEntityState = setDialogValuesTransition(workEntityState, { ...workEntityState.dialog.values, ...entry.values });
       if (kind === 'task') { taskDetailsOpen = true; taskDueShortcutAnchor = typeof entry.values.due_at === 'number' ? entry.values.due_at : undefined; }
-      if (kind === 'task' && entry.origin && entry.original === null) recoveredDraftReturn = { origin: entry.origin, kind, draftId: entry.id, sequence: workEntityDialogOpenSeq, navigation, busy: false, check: 0 };
       resumed = true;
     } catch (error) {
       if (!stillHere()) return;
       if (opened && workEntityDialogOpenSeq === openSequence + 1) {
         workDrafts[kind].suspend(); workEntityState = closeDialogTransition(workEntityState);
+        recoveredDraftReturn = null;
         workEntityDialogBaseline = null; if (kind === 'project') projectEditing = false;
         syncDataHash();
       }
@@ -16529,6 +18796,38 @@ export const bootstrapDataRoute = (
       : row?.querySelector<HTMLElement>('[data-note-draft-notice]') ?? row?.querySelector<HTMLElement>('button:not(:disabled)');
     (target ?? routeRoot.querySelector?.<HTMLElement>('[data-action="open-create-work-entity-dialog"]'))?.focus({ preventScroll: true });
   };
+  const reviewNoteDraft = (draft: NoteRecoveryEntry, note: Extract<WorkEntity, { _kind: 'note' }>, revision: string): void => {
+    const { original } = draft;
+    if (!original) return;
+    const navigation = navigationGeneration, sequence = workEntityDialogOpenSeq;
+    const here = () => !disposed && navigation === navigationGeneration && activeLens === 'data' && activeTab === 'note';
+    const current = () => here() && sequence === workEntityDialogOpenSeq && noteMode === 'read'
+      && workEntityDialogEntity?._kind === 'note' && noteDraftSameIdentity(original, workEntityDialogEntity);
+    noteConflictReview.open({
+      draft, original, saved: { note, revision }, current, editable: canEditNote,
+      focus: () => focusNoteDraft(draft.id, 'resume'),
+      onSaved: (saved, copy, cleared) => {
+        pendingLoadPromise = (async () => {
+          await openEditWorkEntityDialog('note', saved.id, 'read', true, saved);
+          if (!here() || activeWorkReader()?.id !== saved.id) return;
+          const message = copy ? 'Draft saved as a new note.' : 'Resolved note saved.';
+          noteNotice = { kind: 'ok', text: cleared ? message : `${message} A recovery copy is still available.` };
+          render();
+          focusNoteNotice();
+          await refreshActive(true);
+        })();
+      },
+    });
+  };
+  // A revision conflict is a refusal before the write. Restore only the draft
+  // belonging to that attempt so transport losses still require confirmation.
+  const keepRejectedNoteDraft = (ticket: NoteRecoveryTicket): boolean => {
+    if (!opts.noteRecovery || !noteDraft.flush()) return false;
+    const saved = opts.noteRecovery.get(ticket.id);
+    if (!saved || saved.attempt !== ticket.attempt || saved.revision !== ticket.revision || saved.status !== 'pending') return false;
+    const { attempt: _attempt, savedId: _savedId, ...draft } = saved;
+    return opts.noteRecovery.save({ ...draft, status: 'editing', revision: draft.revision + 1, updatedAt: Date.now() });
+  };
   const handleNoteDraftAction = async (action: string, target: HTMLElement | string): Promise<void> => {
     if (disposed || activeLens !== 'data' || activeTab !== 'note' || !opts.noteRecovery || noteDraftBusy) return;
     const id = typeof target === 'string' ? target : target.closest('[data-note-draft-id]')?.getAttribute('data-note-draft-id');
@@ -16540,7 +18839,7 @@ export const bootstrapDataRoute = (
       if (!opts.noteRecovery.remove(entry.id)) noteDraftNotice = { id: entry.id, text: 'The recovery copy could not be discarded. Try again.' };
       noteDraftDiscard = null; render(); focusNoteDraft(entry.id); return;
     }
-    if (action !== 'open' && action !== 'resume' || action === 'resume' && entry.status !== 'editing') return;
+    if (action !== 'open' && action !== 'resume' || action === 'resume' && entry.status !== 'editing' || hasDataInFlightWork()) return;
     if (workEntityState.dialog && noteMode === 'edit') {
       noteDraftNotice = { id: entry.id, text: 'Close the note editor before opening another draft.' }; render(); focusNoteDraft(entry.id); return;
     }
@@ -16555,16 +18854,23 @@ export const bootstrapDataRoute = (
       && activeTab === 'note' && activeLens === 'data' && opts.noteRecovery?.get(entry.id)?.revision === entry.revision;
     noteDraftBusy = entry.id; noteDraftNotice = null; render();
     let resumed = false;
+    let base = entry.original;
+    let conflict: { note: Extract<WorkEntity, { _kind: 'note' }>; revision: string } | undefined;
     try {
       if (entry.original) {
         await openEditWorkEntityDialog('note', entry.original.id, 'edit');
         if (!stillHere() || workEntityDialogOpenSeq !== openSequence + 1) return;
         const saved = workEntityDialogEntity;
         if (saved?._kind !== 'note' || noteMode !== 'edit' || !canEditNote(saved)) throw new Error('This note cannot be reopened for editing. Your recovery copy is still here.');
-        if (!noteDraftMatchesOriginal(entry.original, saved)) {
+        if (!noteDraftMatchesOriginal(entry.original, saved, noteWriteRevision)) {
           noteMode = 'read'; noteDraft.suspend();
+          if (noteWriteRevision && noteDraftSameIdentity(entry.original, saved)) {
+            conflict = { note: saved, revision: noteWriteRevision };
+            return;
+          }
           throw new Error('The saved note changed since this draft began. Review the saved note and copy the draft text you want to keep.');
         }
+        base = noteDraftOriginal(saved, noteWriteRevision);
       } else {
         if (!opts.workEntitySourceListCaller || !opts.workEntityUpsertCaller) throw new Error('The note source cannot be checked. Your recovery copy is still here.');
         const registered = await opts.workEntitySourceListCaller();
@@ -16576,8 +18882,8 @@ export const bootstrapDataRoute = (
         openCreateWorkEntityDialog(entry.sourceId);
       }
       if (!stillHere() || !workEntityState.dialog || workEntityState.dialog.source_id !== entry.sourceId) return;
-      noteWriteRevision = entry.original?.editRevision;
-      noteDraft.begin(entry.sourceId, workEntityState.dialog.values, entry.original, entry);
+      noteWriteRevision = base?.editRevision;
+      noteDraft.begin(entry.sourceId, workEntityState.dialog.values, base, { ...entry, original: base });
       workEntityState = setDialogValuesTransition(workEntityState, { ...workEntityState.dialog.values, ...entry.values });
       if (entry.origin && entry.original === null) recoveredDraftReturn = { origin: entry.origin, kind: 'note', draftId: entry.id, sequence: workEntityDialogOpenSeq, navigation, busy: false, check: 0 };
       noteDetailsOpen = true; resumed = true;
@@ -16587,7 +18893,12 @@ export const bootstrapDataRoute = (
     } finally {
       if (resume === noteDraftResumeSequence) {
         noteDraftBusy = null;
-        if (!disposed && navigation === navigationGeneration) { render(); if (resumed) focusWorkEntityDialog(); else focusNoteDraft(entry.id); }
+        if (!disposed && navigation === navigationGeneration) {
+          render();
+          if (resumed) focusWorkEntityDialog();
+          else if (conflict && stillHere()) reviewNoteDraft(entry, conflict.note, conflict.revision);
+          else focusNoteDraft(entry.id);
+        }
       }
     }
   };
@@ -16603,7 +18914,7 @@ export const bootstrapDataRoute = (
         );
     const task = workEntityDialogEntity?._kind === 'task' ? workEntityDialogEntity : null;
     return formDefinitionForKind(workEntityState.kind, activeSource, workEntityState.dialog?.mode,
-      taskRepeatAvailable && !task?.repeat_series && !task?.done);
+      taskRepeatAvailable && !task?.repeat_series && !task?.done, taskChecklistAvailable, !!taskDeadlineEvent(), projectTimeBudgetAvailable);
   };
 
   const focusWorkEntityDialog = (): void => {
@@ -16653,7 +18964,7 @@ export const bootstrapDataRoute = (
     target?.scrollIntoView?.({ block: 'nearest' });
   };
 
-  const focusWorkEntityDialogReturnTarget = (): void => {
+  const focusWorkEntityDialogReturnTarget = (preserveScroll = false): void => {
     if (taskBlockerReturn && !workEntityState.dialog) {
       const origin = taskBlockerReturn; taskBlockerReturn = null;
       if (taskBlockers.focus(origin)) { workEntityDialogReturnFocus = null; return; }
@@ -16687,7 +18998,7 @@ export const bootstrapDataRoute = (
     const tab = origin.kind === 'asset' ? null : collectionNavigationTarget(origin.kind);
     const target = exact ?? search ?? tab;
     target?.focus?.({ preventScroll: true });
-    target?.scrollIntoView?.({ block: 'nearest' });
+    if (!preserveScroll || exact === null) target?.scrollIntoView?.({ block: 'nearest' });
   };
 
   const captureWorkEntityDialogBaseline = (): void => {
@@ -16703,6 +19014,9 @@ export const bootstrapDataRoute = (
   };
 
   const retireWorkEntityDialogDraft = (): void => {
+    taskEvidenceOverlay?.abort.abort();
+    taskRepeatOverlay?.abort.abort();
+    taskEvidencePage = undefined;
     flushWorkReading();
     recoveredDraftReturn = null;
     workReaderCopy.reset();
@@ -16804,11 +19118,11 @@ export const bootstrapDataRoute = (
         !== workEntityDialogBaseline;
   };
 
-  const openReminderRecord = async (response: WorkEntityGetRpcResponse): Promise<void> => {
+  const openReminderRecord = async (response: WorkEntityGetRpcResponse, focus: ReminderWorkReturnFocus): Promise<void> => {
     const record = response.entity, id = remindersSurface.detailId();
     if (disposed || activeTab !== 'reminder' || !id || !record || (record._kind !== 'task' && record._kind !== 'commitment')
       || hasDataInFlightWork() || !remindersSurface.beforeLeave()) return;
-    const origin = { hash: dataHistory.current().hash, id, kind: record._kind, recordId: record.id, ...captureReminderReturn() };
+    const origin = { hash: dataHistory.current().hash, id, kind: record._kind, recordId: record.id, focus, ...captureReminderReturn() };
     const previous = navigationGeneration;
     await selectTab(record._kind, false, undefined, false, undefined, true);
     if (disposed || navigationGeneration !== previous + 1 || (activeTab as DataTabId) !== record._kind) return;
@@ -16834,7 +19148,7 @@ export const bootstrapDataRoute = (
     await mailMessageSurface.open({ slug: ref.slug, record_id: ref.record_id, expected_reminder_ref: ref }, message);
     if (!disposed && activeReminderMail()) render();
   };
-  const restoreReminderReturn = (position: ReminderReturnPosition, target: 'linked-mail' | 'linked-record'): void => {
+  const restoreReminderReturn = (position: ReminderReturnPosition, target: 'linked-mail' | ReminderWorkReturnFocus): void => {
     render();
     const host = workSearchScrollHost(); if (host) host.scrollTop = position.scrollTop;
     const pane = reminderPane(); if (pane && position.paneTop !== undefined) pane.scrollTop = position.paneTop;
@@ -16862,7 +19176,7 @@ export const bootstrapDataRoute = (
     workEntityState = closeDialogTransition(workEntityState); retireWorkEntityDialogDraft();
     activeTab = 'reminder'; loading = false;
     if (alreadyNavigated) dataHistory.adopt(dataAddress(origin.hash, origin.id)); else syncDataHash();
-    restoreReminderReturn(origin, 'linked-record');
+    restoreReminderReturn(origin, origin.focus);
     return true;
   };
   const closeWorkEntityDialog = (discardChanges = false, returnToNote = false, returnToCommitment = false, returnToTask = false,
@@ -16874,7 +19188,7 @@ export const bootstrapDataRoute = (
       workEntityState.dialog === null
       || workEntityState.dialog.submitting === true
     ) return;
-    if (activeTab === 'commitment' && showWorkListReader() && !mailMessageSurface.beforeLeave()) return;
+    if (activeTab === 'commitment' && activeWorkReader() && !mailMessageSurface.beforeLeave()) return;
     if (workEntityDiscardGuardOpen && !discardChanges) {
       closeWorkEntityDiscardGuard();
       return;
@@ -16954,8 +19268,14 @@ export const bootstrapDataRoute = (
       returnToRelatedWork(); return;
     }
     const listReader = activeWorkListReader();
-    const readerReturn = listReader ? { kind: listReader.kind, id: commitmentListReturn?.focusId ?? listReader.id, scrollTop: workSearchScrollHost()?.scrollTop ?? 0 }
-      : workSearchReturn ? null : workReaderNavigation.returnPosition();
+    const projectOrigin = activeProjectListOrigin();
+    const openingPosition = workSearchReturn ? null : workReaderNavigation.returnPosition();
+    const returnToCommitmentList = listReader?.kind === 'commitment';
+    const openingScrollTop = returnToCommitmentList && !commitmentListReturn ? openingPosition?.scrollTop : undefined;
+    const readerReturn = listReader
+      ? { kind: listReader.kind, id: commitmentListReturn?.focusId ?? listReader.id,
+          scrollTop: openingScrollTop ?? workSearchScrollHost()?.scrollTop ?? 0 }
+      : projectOrigin ? { kind: 'project' as const, id: projectOrigin.id, scrollTop: projectOrigin.scrollTop } : openingPosition;
     workEntityState = closeDialogTransition(workEntityState);
     retireWorkEntityDialogDraft();
     if (blockerToday && opts.taskBlockerNavigation?.back(blockerToday)) return;
@@ -16977,10 +19297,15 @@ export const bootstrapDataRoute = (
       void openEditWorkEntityDialog('project', projectWork.project.id, 'read', true);
       return;
     }
-    if (activeTab === 'project') { projectWork?.dispose(); projectWork = null; }
+    if (activeTab === 'project') {
+      projectWork?.dispose(); projectWork = null; projectListOrigin = null;
+      if (projectOrigin && !spheresUnsupported) dataSphere = projectOrigin.sphere;
+    }
     if (exactSearchReturn) { returnToExactLinkSearch(); return; }
     if (workSearchReturn) { returnToWorkSearch(); return; }
     pendingWorkReaderListReturn = readerReturn;
+    if (returnToCommitmentList && reopenCommitmentFilters) scopedFiltersOpen.commitment = true;
+    if (returnToCommitmentList) reopenCommitmentFilters = false;
     if (commitmentListReturn) commitmentNotice = commitmentListReturn.notice;
     syncDataHash();
     render();
@@ -17011,6 +19336,7 @@ export const bootstrapDataRoute = (
     noteTaskReturn = null;
     duplicatePreparing = null;
     taskBlockerReturn = null;
+    taskSelectionOpen = false;
     taskBulk.reset();
     noteBulk.reset();
     mailBulk.reset();
@@ -17139,6 +19465,7 @@ export const bootstrapDataRoute = (
   };
 
   const restoreLinkedSourceFocus = (key: string): void => {
+    if (key === 'meeting-note') { calendarMeetingNotes.focus(); return; }
     ([...routeRoot.querySelectorAll<HTMLElement>('[data-source-linked-focus]')]
       .find(control => control.getAttribute('data-source-linked-focus') === key)
       ?? routeRoot.querySelector<HTMLElement>('[data-source-linked-from] summary'))?.focus({ preventScroll: true });
@@ -17246,6 +19573,27 @@ export const bootstrapDataRoute = (
     const source = taskNoteSource(serializeSourceRecordAddress({ tab: 'calendar', collectionSlug: row.slug, recordId: row.record_id }), doc.URL)!;
     await enterSourceVisit({ kind: 'calendar', source, ref: { slug: row.slug, source_id: row.source_id }, record: snapshot.record, snapshot, linkedFrom: { row, target } }, trigger);
   };
+  const openTimeBlockEvent: NonNullable<Parameters<typeof createCalendarEventSurface>[0]['onOpenTimeBlockEvent']> =
+    async (target, focusKey, current) => {
+      const get = opts.calendarEventCallers?.get;
+      if (!get || !current() || activeTab !== 'calendar') return;
+      const navigation = navigationGeneration;
+      const ref = { slug: target.slug, source_id: target.source_id };
+      const snapshot = await get(ref);
+      if (!current() || navigationGeneration !== navigation) return;
+      if (snapshot.incarnation !== target.incarnation || snapshot.record.received_at !== target.received_at
+        || snapshot.event.record_id !== target.record_id || snapshot.event.source_id !== target.source_id
+        || snapshot.event.calendar_id !== target.calendar_id || snapshot.event.status === 'cancelled') {
+        throw new Error('This linked calendar event is no longer available. Refresh the calendar.');
+      }
+      const source = taskNoteSource(serializeSourceRecordAddress({
+        tab: 'calendar', collectionSlug: target.slug, recordId: target.record_id,
+      }), doc.URL);
+      if (!source) return;
+      await enterSourceVisit({ kind: 'calendar', source, ref, record: snapshot.record, snapshot },
+        routeRoot.querySelector<HTMLElement>(`[data-calendar-event-focus="${focusKey}"]`));
+    };
+
   const openCalendarSourceEmail = async (source: TaskNoteSource, ref: CalendarEventRef, snapshot: CalendarEventSnapshot, isCurrent: () => boolean): Promise<void> => {
     if (!isCurrent() || activeTab !== 'calendar' || !opts.mailMessageCallers?.get || !opts.calendarEventCallers?.get) return;
     const navigation = navigationGeneration;
@@ -17309,14 +19657,18 @@ export const bootstrapDataRoute = (
     const sourceId = resolveCreateDialogSourceId(kind, null, writable);
     if (!sourceId) throw new Error(`No writable ${kind} Source is available. Check Connections in Settings, then try again.`);
     const values = kind === 'task' ? calendarTaskValues(ref, snapshot, doc.defaultView!.location.href) : calendarNoteValues(ref, snapshot, doc.defaultView!.location.href);
+    const followUp = kind === 'task' ? calendarFollowUpRef(ref, snapshot) : undefined;
     syncDataHash();
     const origin: CalendarWorkOrigin = { kind, hash: dataHistory.current().hash, scrollTop: workSearchScrollHost()?.scrollTop ?? 0,
-      projectReturn: projectChildReturn, searchReturn: workSearchReturn, attempted: false };
+      projectReturn: projectChildReturn, searchReturn: workSearchReturn, attempted: false,
+      deadlineEvent: kind === 'task' ? calendarTaskDeadlineEvent(snapshot) : undefined, followUp };
     loadGeneration++; navigationGeneration++; explorerSeq++;
     calendarAgenda.cancel(); timelineLoadGeneration++; loadingTimeline = false; loading = false; explorerLoading = false;
     sources = [...registered.sources]; activeTab = kind; workEntityState = selectKindTransition(workEntityState, kind);
     projectChildReturn = null; workEntities = []; workEntityTotal = 0;
-    syncDataHash(true); openCreateWorkEntityDialog(sourceId); calendarWorkReturn = origin; if (kind === 'note') noteDraft.setOrigin(calendarDraftOrigin(ref, snapshot)); else workDrafts.task.setOrigin(calendarDraftOrigin(ref, snapshot));
+    syncDataHash(true); openCreateWorkEntityDialog(sourceId); calendarWorkReturn = origin;
+    if (kind === 'note') noteDraft.setOrigin(calendarDraftOrigin(ref, snapshot));
+    else workDrafts.task.setOrigin(calendarDraftOrigin(ref, snapshot, followUp));
     workEntityState = setDialogValuesTransition(workEntityState, { ...workEntityState.dialog!.values, ...values });
     if (kind === 'note') { noteDraft.capture(sourceId, workEntityState.dialog!.values); noteDraft.flush(); }
     else { captureWorkDraft(); workDrafts.task.flush(); } render(); focusWorkEntityDialog();
@@ -17417,6 +19769,80 @@ export const bootstrapDataRoute = (
     return true;
   };
 
+  const prepareSelectionNoteEditor = async (destination: SelectionNoteDestination, origin?: DraftOrigin): Promise<boolean> => {
+    sources = destination.sources;
+    const navigation = navigationGeneration;
+    if (destination.existing) {
+      const { note, revision } = destination.existing;
+      await openEditWorkEntityDialog('note', note.id, 'edit', false, { _kind: 'note', ...note });
+      if (disposed || navigation !== navigationGeneration || !workEntityState.dialog
+        || noteMode !== 'edit' || workEntityDialogEntity?._kind !== 'note' || workEntityDialogEntity.id !== note.id) return false;
+      noteWriteRevision = revision;
+      noteDraft.begin(destination.sourceId, workEntityState.dialog.values, { ...noteDraftOriginal(note), editRevision: revision });
+    } else {
+      openCreateWorkEntityDialog(destination.sourceId);
+      if (workEntityState.dialog?.mode !== 'create') return false;
+      if (origin) noteDraft.setOrigin(origin);
+    }
+    return true;
+  };
+
+  const populateSelectionNoteEditor = (destination: SelectionNoteDestination, values: { title?: string; body: string }): void => {
+    if (!workEntityState.dialog) return;
+    workEntityState = setDialogValuesTransition(workEntityState, { ...workEntityState.dialog.values, ...values });
+    noteDraft.capture(destination.sourceId, workEntityState.dialog!.values); noteDraft.flush(); render(); focusWorkEntityDialog();
+    const target = routeRoot.querySelector<HTMLInputElement | HTMLTextAreaElement>(destination.existing ? '[data-form-field="body"]' : '[data-form-field="title"]');
+    target?.focus({ preventScroll: true });
+    if (destination.existing && target) { target.setSelectionRange(target.value.length, target.value.length); target.scrollTop = target.scrollHeight; }
+    else target?.select();
+  };
+
+  const openCalendarMeetingNote: Parameters<typeof createCalendarMeetingNotes>[0]['openNote'] = async (opened, intent, ref, current) => {
+    const registered = await opts.workEntitySourceListCaller!();
+    if (!current() || hasDataInFlightWork()) return;
+    const note = { ...opened.note, _kind: 'note' as const };
+    const revision = localNoteRevision(note, opened.revision);
+    if (!revision) throw new Error('The linked Recued note is no longer available.');
+    const body = intent === 'add' ? appendCalendarMeetingEntry(note.body, ref, opened.meeting) : undefined;
+    // A Calendar detour returns to this exact occurrence and its actions.
+    syncDataHash();
+    const origin: CalendarWorkOrigin = {
+      kind: 'note', createdId: note.id, hash: dataHistory.current().hash, scrollTop: workSearchScrollHost()?.scrollTop ?? 0,
+      projectReturn: projectChildReturn, searchReturn: workSearchReturn, attempted: false, opening: true, focus: 'meeting-note',
+      entryHref: intent === 'note' ? undefined : calendarMeetingEntryHref(ref),
+    };
+    loadGeneration++; navigationGeneration++; explorerSeq++;
+    calendarAgenda.cancel(); timelineLoadGeneration++; loadingTimeline = false; loading = false; explorerLoading = false;
+    const visit = navigationGeneration;
+    activeTab = 'note'; workEntityState = selectKindTransition(workEntityState, 'note');
+    workEntities = []; workEntityTotal = 0; projectChildReturn = null; workSearchReturn = null;
+    calendarWorkReturn = origin;
+    const rows = [...registered.sources];
+    sources = rows;
+    dataHistory.navigate(dataAddress(serializeShellRoute('data', 'note', note.id), note.id), { intent: 'push' });
+    if (body !== undefined) {
+      const destination = { sources: rows, sourceId: note.source_id, existing: { note, revision } };
+      if (await prepareSelectionNoteEditor(destination) && calendarWorkReturn === origin && visit === navigationGeneration) {
+        origin.opening = false;
+        populateSelectionNoteEditor(destination, { body });
+        return;
+      }
+    } else {
+      await openEditWorkEntityDialog('note', note.id, 'read', false, note);
+      if (calendarWorkReturn === origin && visit === navigationGeneration) {
+        origin.opening = false;
+        if (origin.entryHref) noteReader.setFormat('formatted');
+        render();
+        if (origin.entryHref && !focusCalendarMeetingEntry(routeRoot, note.body, origin.entryHref)) {
+          noteReader.setFormat('plain'); render();
+          focusCalendarMeetingEntry(routeRoot, note.body, origin.entryHref);
+        }
+        return;
+      }
+    }
+    if (!disposed && calendarWorkReturn === origin && visit === navigationGeneration) returnToCalendarWorkOrigin();
+  };
+
   const openSelectionNoteDraft = async (passage: ReaderPassage, current: () => boolean): Promise<void> => {
     if (hasDataInFlightWork() || !opts.workEntitySourceListCaller || !opts.workEntityGetCaller || !opts.workEntityUpsertCaller || !mailMessageSurface.beforeLeave()) return;
     const view = capturePassageView();
@@ -17431,25 +19857,68 @@ export const bootstrapDataRoute = (
     else origin.mail = { kind: 'note', hash: origin.hash, scrollTop: view.scrollTop, indexScroll: mailMessageSurface.captureScroll(routeRoot),
       projectReturn: projectChildReturn, searchReturn: workSearchReturn, attempted: false };
     loadGeneration++; navigationGeneration++; explorerSeq++; timelineLoadGeneration++; loadingTimeline = false; loading = false; explorerLoading = false;
-    sources = [...destination.sources]; activeTab = 'note'; workEntityState = selectKindTransition(workEntityState, 'note');
+    activeTab = 'note'; workEntityState = selectKindTransition(workEntityState, 'note');
     workEntities = []; workEntityTotal = 0; projectChildReturn = null; syncDataHash(true);
-    const navigation = navigationGeneration;
-    if (destination.existing) {
-      await openEditWorkEntityDialog('note', destination.existing.note.id, 'edit', false, { _kind: 'note', ...destination.existing.note });
-      if (disposed || navigation !== navigationGeneration || !workEntityState.dialog || noteMode !== 'edit' || workEntityDialogEntity?._kind !== 'note') return;
-      noteWriteRevision = destination.existing.revision;
-      noteDraft.begin(destination.sourceId, workEntityState.dialog.values, { ...noteDraftOriginal(destination.existing.note), editRevision: noteWriteRevision });
-    } else {
-      openCreateWorkEntityDialog(destination.sourceId); if (!workEntityState.dialog) return;
-      noteDraft.setOrigin(subject.origin);
-    }
+    if (!await prepareSelectionNoteEditor(destination, subject.origin)) return;
     selectionNoteReturn = origin;
-    workEntityState = setDialogValuesTransition(workEntityState, { ...workEntityState.dialog!.values, ...values });
-    noteDraft.capture(destination.sourceId, workEntityState.dialog!.values); noteDraft.flush(); render(); focusWorkEntityDialog();
-    const target = routeRoot.querySelector<HTMLInputElement | HTMLTextAreaElement>(destination.existing ? '[data-form-field="body"]' : '[data-form-field="title"]');
-    target?.focus({ preventScroll: true });
-    if (destination.existing && target) { target.setSelectionRange(target.value.length, target.value.length); target.scrollTop = target.scrollHeight; }
-    else target?.select();
+    populateSelectionNoteEditor(destination, values);
+  };
+
+  const discardBridgeNoteClip = (): void => {
+    const visit = bridgeClipReview;
+    if (!visit) return;
+    bridgeClipReview = undefined;
+    if (dataHistory.current().hash === BRIDGE_NOTE_CLIP_HASH_PREFIX + visit.id) {
+      dataHistory.navigate(dataAddress('#data/note', undefined), { intent: 'replace' });
+    }
+  };
+
+  const reviewBridgeNoteClip = async (): Promise<void> => {
+    const visit = bridgeClipReview;
+    if (!visit || visit.busy || workEntityState.dialog || hasDataInFlightWork()) return;
+    if (!opts.workEntitySourceListCaller || !opts.workEntityUpsertCaller) {
+      visit.error = 'Note editing is unavailable.';
+      render();
+      return;
+    }
+    const navigation = navigationGeneration;
+    const editorSequence = workEntityDialogOpenSeq;
+    const onNotes = () => !disposed && bridgeClipReview === visit && activeLens === 'data'
+      && activeTab === 'note' && navigation === navigationGeneration;
+    const current = () => onNotes() && editorSequence === workEntityDialogOpenSeq && !workEntityState.dialog;
+    visit.busy = true;
+    visit.error = '';
+    render();
+    try {
+      if (!visit.clip) {
+        const result = await visit.take(visit.id);
+        visit.clip = normalizeBridgeNoteClip(result.clip);
+        if (!visit.clip) throw new Error('The browser selection could not be read.');
+      }
+      if (!current()) return;
+      const destination = await selectionNotePicker.open(current, { localOnly: true });
+      if (!current()) return;
+      if (!destination) { discardBridgeNoteClip(); render(); return; }
+      const values = bridgeClipNoteValues(visit.clip, destination.existing?.note);
+      // Retire the one-use URL before the editor opens its normal note address.
+      if (dataHistory.current().hash === BRIDGE_NOTE_CLIP_HASH_PREFIX + visit.id) {
+        dataHistory.navigate(dataAddress('#data/note', undefined), { intent: 'replace' });
+      }
+      if (!await prepareSelectionNoteEditor(destination)) throw new Error('The note editor could not open.');
+      if (!onNotes()) return;
+      if (!destination.existing) bridgeClipCreateSequence = workEntityDialogOpenSeq;
+      discardBridgeNoteClip();
+      populateSelectionNoteEditor(destination, values);
+    } catch (error) {
+      if (onNotes()) {
+        visit.error = visit.clip
+          ? humanizeRpcError(error)
+          : 'Could not open this selection. Check that this webclient is connected to the same server as Bridge. If it expired, select the passage again.';
+      }
+    } finally {
+      visit.busy = false;
+      if (onNotes()) render();
+    }
   };
 
   const returnToSelectionNoteOrigin = (alreadyNavigated = false, afterLeave = false, discarded = false): boolean => {
@@ -17688,6 +20157,30 @@ export const bootstrapDataRoute = (
   const canCopyProject = (entity: Extract<WorkEntity, { _kind: 'project' }>): boolean =>
     !!opts.projectCopyCallers && !projectEditing && entity.source_id === RECUED_BUILTIN_SOURCE_ID('project') && canEditProject(entity);
 
+  const canReplanProject = (entity: Extract<WorkEntity, { _kind: 'project' }>): boolean =>
+    opts.projectReplanCallers !== undefined && !projectEditing && canEditProject(entity)
+    && entity.source_id === RECUED_BUILTIN_SOURCE_ID('project') && entity.target_completion_at !== undefined
+    && (entity.state === 'active' || entity.state === 'paused');
+
+  const canCompareProjectDates = (entity: Extract<WorkEntity, { _kind: 'project' }>): boolean =>
+    projectDatePlanAvailable && !!opts.projectDatePlanCallers && !!opts.workEntityGetCaller && !projectEditing
+    && entity.source_id === RECUED_BUILTIN_SOURCE_ID('project') && entity.sync_state === 'live'
+    && entity.deleted_at == null && !entity.pending_write;
+
+  const canHoldProjectWork = (entity: Extract<WorkEntity, { _kind: 'project' }>): boolean =>
+    !!opts.projectWorkHoldCallers && !projectEditing && canEditProject(entity)
+    && entity.source_id === RECUED_BUILTIN_SOURCE_ID('project') && (entity.state === 'active' || entity.state === 'paused');
+
+  const canCloseoutProject = (entity: Extract<WorkEntity, { _kind: 'project' }>): boolean =>
+    !!opts.projectCloseoutCallers && !!opts.workEntityGetCaller && !projectEditing
+    && entity.source_id === RECUED_BUILTIN_SOURCE_ID('project') && entity.sync_state === 'live'
+    && entity.deleted_at == null && !entity.pending_write && entity.work_hold_at === undefined
+    && (entity.state === 'completed' || entity.state === 'archived' || canEditProject(entity));
+
+  const canOpenProjectTime = (entity: Extract<WorkEntity, { _kind: 'project' }>): boolean =>
+    projectTimeAvailable && !!opts.projectTimeCaller && !!opts.workEntityGetCaller && !projectEditing
+    && entity.source_id === RECUED_BUILTIN_SOURCE_ID('project') && entity.sync_state === 'live' && entity.deleted_at == null;
+
   const projectCreateSource = (kind: 'task' | 'note' | 'commitment'): string | null =>
     opts.workEntityUpsertCaller && opts.workEntityGetCaller
       ? resolveCreateDialogSourceId(kind, null, enabledSourcesForKind(sources, kind)) : null;
@@ -17710,6 +20203,14 @@ export const bootstrapDataRoute = (
         task_feedback: projectWork.taskActions.feedback() } : {}),
       now: (opts.now ?? Date.now)(),
       can_edit: canEditProject(projectWork.project), can_copy: canCopyProject(projectWork.project), can_create_task: projectCreateSource('task') !== null,
+      can_closeout: canCloseoutProject(projectWork.project), can_replan: canReplanProject(projectWork.project),
+      can_hold_work: canHoldProjectWork(projectWork.project),
+      can_compare_dates: canCompareProjectDates(projectWork.project),
+      can_open_files: !!opts.projectFilesCallers && !!opts.filePreviewCallers && !projectEditing,
+      can_open_conversations: !!opts.projectConversationCallers && !!opts.mailMessageCallers?.conversation && !!opts.collectionGetCaller && !projectEditing,
+      can_open_time: canOpenProjectTime(projectWork.project),
+      can_open_forecast: !!opts.projectTimeEstimateCaller && canOpenProjectTime(projectWork.project),
+      time_budget: canOpenProjectTime(projectWork.project) ? projectWork.timeBudget : undefined,
       can_create_note: projectCreateSource('note') !== null, can_create_commitment: projectCreateSource('commitment') !== null,
       can_link_task: canLinkProjectWork('task'), can_link_note: canLinkProjectWork('note'),
       can_link_commitment: canLinkProjectWork('commitment'), commitment_status: projectWork.commitmentStatus,
@@ -17754,16 +20255,34 @@ export const bootstrapDataRoute = (
     return true;
   };
 
+  const focusProjectControl = (control: HTMLElement | undefined | null): void => {
+    const actions = control?.matches?.('button') ? control.closest<HTMLDetailsElement>(PROJECT_ACTIONS_MENU) : null;
+    if (actions) actions.open = true;
+    control?.focus({ preventScroll: true });
+  };
+
   const focusProjectAttention = (key: string, reveal = false): void => {
     const control = Array.from(routeRoot.querySelectorAll<HTMLElement>('[data-project-focus]')).find(node => node.getAttribute('data-project-focus') === key);
-    control?.focus({ preventScroll: true });
+    focusProjectControl(control);
     if (reveal) control?.scrollIntoView?.({ block: 'nearest' });
   };
+  const openProjectReplan = (): void => {
+    const project = projectWork?.project;
+    if (!project || hasDataInFlightWork() || pendingWorkEntityDialogOpen || !canReplanProject(project)) return;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'project'
+      && projectWork?.project.id === project.id && projectWork.project.created_at === project.created_at
+      && workEntityState.dialog?.entity_id === project.id && !projectEditing;
+    projectReplanDialog.open(project, current, () => {
+      pendingLoadPromise = openEditWorkEntityDialog('project', project.id, 'read', true)
+        .then(() => { if (current()) focusProjectAttention('replan'); });
+    });
+  };
   const selectProjectAttentionCopy = (): void => { const input = routeRoot.querySelector<HTMLTextAreaElement>('#project-attention-copy-value'); input?.focus({ preventScroll: true }); input?.select(); input?.scrollIntoView({ block: 'nearest' }); };
-  const openProjectAttentionItem = async (kind: 'task' | 'commitment', id: string, response: WorkEntityGetRpcResponse, key: string): Promise<void> => {
+  const openVerifiedProjectItem = async (kind: 'task' | 'commitment', id: string, response: WorkEntityGetRpcResponse,
+    focus: string, attention = false): Promise<void> => {
     const overview = projectWork;
     if (!overview || activeLens !== 'data' || activeTab !== 'project' || projectEditing || pendingWorkEntityDialogOpen || hasDataInFlightWork()) return;
-    projectChildReturn = { attention: true, focus: 'attention-item:' + key, kind, id, hash: dataHistory.current().hash,
+    projectChildReturn = { ...(attention ? { attention: true as const } : {}), focus, kind, id, hash: dataHistory.current().hash,
       scrollTop: workSearchScrollHost()?.scrollTop ?? 0, page: workEntityState, entities: [...workEntities], total: workEntityTotal };
     const origin = projectChildReturn, prior = navigationGeneration;
     await selectTab(kind, false, undefined, true, undefined, true);
@@ -17896,12 +20415,26 @@ export const bootstrapDataRoute = (
   const canEditTask = (entity: Extract<WorkEntity, { _kind: 'task' }>): boolean => Boolean(opts.workEntityGetCaller && opts.workEntityUpsertCaller
     && opts.workEntitySourceListCaller && entity.sync_state === 'live' && entity.deleted_at == null && !entity.pending_write
     && sources.some(source => source.id === entity.source_id && source.top_tier_kind === 'task' && source.write_capable && source.sync_posture !== 'read_through'));
+  const canChangeTaskChecklist = (task: Extract<WorkEntity, { _kind: 'task' }>): boolean =>
+    taskChecklistAvailable && task.source_id === RECUED_BUILTIN_SOURCE_ID('task') && canEditTask(task);
 
   const canEditNote = (entity: Extract<WorkEntity, { _kind: 'note' }>): boolean =>
     opts.workEntityUpsertCaller !== undefined && opts.workEntityGetCaller !== undefined
     && entity.sync_state === 'live' && entity.deleted_at == null && !entity.pending_write
     && sources.some(source => source.id === entity.source_id && source.top_tier_kind === 'note'
       && source.write_capable && source.sync_posture !== 'read_through');
+
+  const canViewNoteVersions = (entity: Extract<WorkEntity, { _kind: 'note' }>): boolean =>
+    opts.noteVersionCallers !== undefined && noteVersionsAvailable && entity.source_id === RECUED_BUILTIN_SOURCE_ID('note')
+    && entity.connection_id === undefined && canEditNote(entity);
+
+  const canShareNote = (entity: Extract<WorkEntity, { _kind: 'note' }>): boolean =>
+    !!opts.noteShareCallers && noteSharingAvailable && entity.source_id === RECUED_BUILTIN_SOURCE_ID('note')
+    && entity.connection_id === undefined && canEditNote(entity);
+
+  const canAppendNote = (entity: Extract<WorkEntity, { _kind: 'note' }>): boolean =>
+    !!opts.noteAppendCallers && noteAppendAvailable && !!opts.workEntitySourceListCaller && !!opts.workEntitySearchCaller
+    && entity.source_id === RECUED_BUILTIN_SOURCE_ID('note') && entity.connection_id === undefined && canEditNote(entity);
 
   const canLinkSelectedProjectWork = (entity: WorkEntity): boolean =>
     (entity._kind === 'task' || entity._kind === 'note')
@@ -18026,6 +20559,13 @@ export const bootstrapDataRoute = (
     }).catch(() => { /* An unavailable timeline is omitted. */ });
   };
 
+  const revealNoteReaderAction = (selector: string): HTMLElement | null => {
+    const action = routeRoot.querySelector<HTMLElement>(`.work-entity-note-reader ${selector}`);
+    const disclosure = action?.closest<HTMLDetailsElement>('details[data-note-section="actions"]');
+    if (disclosure) disclosure.open = true;
+    return action;
+  };
+
   const focusNoteNotice = (): void => {
     const notice = routeRoot.querySelector<HTMLElement>('[data-note-notice]');
     notice?.focus({ preventScroll: true }); notice?.scrollIntoView({ block: 'nearest' });
@@ -18041,7 +20581,7 @@ export const bootstrapDataRoute = (
       && activeTab === 'note' && noteMode === 'read' && workEntityState.dialog?.mode === 'edit'
       && workEntityState.dialog.entity_id === entity.id;
     noteCopying = true; noteNotice = undefined; render();
-    routeRoot.querySelector<HTMLElement>('[data-action="copy-note-text"]')?.focus({ preventScroll: true });
+    revealNoteReaderAction('[data-action="copy-note-text"]')?.focus({ preventScroll: true });
     let copied = false;
     try {
       const clipboard = doc.defaultView?.navigator?.clipboard;
@@ -18218,13 +20758,17 @@ export const bootstrapDataRoute = (
     return origin;
   };
 
-  const openWorkNoteSource = async (kind: 'task' | 'note', link: HTMLElement, source: TaskNoteSource): Promise<void> => {
+  const openWorkNoteSource = async (kind: 'task' | 'note', link: HTMLElement, source: TaskNoteSource,
+    read: { scheduledBlock?: LinkedCalendarEvent; pinnedMail?: ReminderMailReference } = {},
+  ): Promise<void> => {
     const entity = workEntityDialogEntity;
     if (disposed || activeLens !== 'data' || activeTab !== kind || (kind === 'task' ? taskMode : noteMode) !== 'read' || entity?._kind !== kind
       || workEntityState.dialog?.mode !== 'edit' || pendingWorkEntityDialogOpen || workEntityDiscardGuardOpen || hasDataInFlightWork()) return;
     link.focus({ preventScroll: true });
     if (kind === 'note') { noteReader.capture(routeRoot); noteFind.capture(); } else { taskReader.capture(routeRoot); taskFind.capture(); }
     const origin = pushRelatedReader(entity); origin.source = source;
+    origin.scheduledBlock = read.scheduledBlock;
+    origin.pinnedMail = read.pinnedMail;
     const navigation = navigationGeneration;
     const switching = selectTab(source.tab, false, undefined, true, undefined, true, true);
     if (navigation === navigationGeneration) { returnToRelatedWork(); return; }
@@ -18271,6 +20815,38 @@ export const bootstrapDataRoute = (
     }
     return !disposed && navigationGeneration === visit && relatedWorkReturn === origin
       && (activeTab as DataTabId) === target.tab && (target.tab === 'booking' ? bookingDetailId === target.id : workEntityState.dialog?.entity_id === target.id);
+  };
+
+  const appendNoteToNote = async (note: Extract<WorkEntity, { _kind: 'note' }>): Promise<void> => {
+    const navigation = navigationGeneration, sequence = workEntityDialogOpenSeq;
+    const current = () => !disposed && navigation === navigationGeneration && sequence === workEntityDialogOpenSeq
+      && activeLens === 'data' && activeWorkReader()?.kind === 'note'
+      && workEntityDialogEntity?._kind === 'note' && workEntityDialogEntity.id === note.id
+      && workEntityDialogEntity.created_at === note.created_at;
+    const focus = () => revealNoteReaderAction('[data-note-focus="append-note"]');
+    const selected = await selectionNotePicker.open(current, { localOnly: true, existingOnly: true, excludeNoteId: note.id });
+    if (!current()) return;
+    const destination = selected?.existing?.note;
+    if (!destination || hasDataInFlightWork()) { focus()?.focus({ preventScroll: true }); return; }
+    const result = await noteAppendDialog.open({
+      source: { note_id: note.id, note_created_at: note.created_at },
+      destination: { note_id: destination.id, note_created_at: destination.created_at },
+    }, current);
+    if (!current()) return;
+    const trigger = focus();
+    if (!result) { trigger?.focus({ preventScroll: true }); return; }
+    if (!trigger) return;
+    const opened = await openWorkRecordLink('note', trigger, {
+      tab: 'note', id: result.note_id, hash: serializeShellRoute('data', 'note', result.note_id),
+    }, ({ entity }) => {
+      if (entity?._kind !== 'note' || entity.id !== destination.id || entity.created_at !== destination.created_at
+        || entity.source_id !== destination.source_id || entity.deleted_at != null) {
+        throw new Error('The append was saved. The destination note could not be reopened.');
+      }
+    });
+    if (!opened || disposed || activeWorkReader()?.id !== result.note_id) return;
+    noteNotice = { kind: 'ok', text: 'Section appended.' };
+    render(); focusNoteNotice();
   };
 
   const openWorkRelatedRecord = async (kind: 'note' | 'task' | 'commitment', key: string): Promise<void> => {
@@ -18335,7 +20911,45 @@ export const bootstrapDataRoute = (
       const target = writable.find(source => source.id === original.source_id)?.id
         ?? resolveCreateDialogSourceId(original._kind, null, writable);
       if (!target) throw new Error(`No writable Source is available for a new ${original._kind}. Check Connections in Settings.`);
-      openCreateWorkEntityDialog(target, response.entity);
+      const source = response.entity;
+      if (source._kind === 'note' && opts.noteChecklistStartCaller && registered.note_checklist_start_available
+        && writable.some(candidate => candidate.id === RECUED_BUILTIN_SOURCE_ID('note') && candidate.source_kind === 'builtin')) {
+        const revision = localNoteRevision(source, response.note_edit_revision);
+        const steps = revision ? readNoteChecklist(source.body) : [];
+        if (revision && steps.length) {
+          const abort = new AbortController();
+          const visit = { abort, current: stillHere };
+          noteCopyVisit = visit;
+          const canCreateTasks = duplicateDestinations(sources, 'task').some(candidate =>
+            candidate.id === RECUED_BUILTIN_SOURCE_ID('task') && candidate.source_kind === 'builtin');
+          let copy: Awaited<ReturnType<typeof openNoteChecklistCopy>>;
+          try {
+            copy = await openNoteChecklistCopy(doc, { note: source, revision, steps, canCreateTasks,
+              start: trackWorkMutation(opts.noteChecklistStartCaller), signal: abort.signal });
+          } finally {
+            if (noteCopyVisit === visit) noteCopyVisit = undefined;
+          }
+          if (!stillHere()) return;
+          if (!copy) {
+            duplicatePreparing = null;
+            render();
+            routeRoot.querySelector<HTMLButtonElement>('[data-action="duplicate-work-entity"]')?.focus({ preventScroll: true });
+            return;
+          }
+          if (copy.kind === 'checklist') {
+            const note = copy.saved.note;
+            duplicateContext = { original: source, createdId: note.id, attempted: true };
+            await openEditWorkEntityDialog('note', note.id, 'read', false, { ...note, _kind: 'note' });
+            if (!disposed && workEntityDialogEntity?._kind === 'note' && workEntityDialogEntity.id === note.id) {
+              noteReader.setFormat('formatted');
+              render(); focusWorkEntityDialog();
+              await refreshActive(true);
+            }
+            return;
+          }
+        }
+      }
+      openCreateWorkEntityDialog(target, source);
     } catch (error) {
       if (stillHere()) { duplicatePreparing = null; report(errMessage(error)); }
     } finally {
@@ -18352,8 +20966,10 @@ export const bootstrapDataRoute = (
     // Recovery data never enters here as a confirmed entity.
     confirmed?: WorkEntity,
     confirmedFreshness?: WorkEntityGetRpcResponse['source_freshness'],
-    listOrigin?: WorkReaderListOrigin,
+    origin?: WorkReaderListOrigin | ProjectListOrigin,
   ): Promise<void> => {
+    const listOrigin = origin && 'scope' in origin ? origin : undefined;
+    const projectOrigin = origin && 'id' in origin ? origin : undefined;
     flushWorkReading();
     if (taskBlockerReturn && (kind !== 'task' || id !== taskBlockerReturn.dependency)) taskBlockerReturn = null;
     opts.taskBlockerNavigation?.route(serializeShellRoute('data', kind, id));
@@ -18365,6 +20981,7 @@ export const bootstrapDataRoute = (
     if (kind !== mailWorkReturn?.kind || id !== mailWorkReturn?.createdId) mailWorkReturn = null;
     if (kind !== calendarWorkReturn?.kind || id !== calendarWorkReturn?.createdId) calendarWorkReturn = null;
     if (duplicateContext && (kind !== duplicateContext.original._kind || id !== duplicateContext.createdId)) duplicateContext = null;
+    taskSelectionOpen = false;
     taskBulk.reset();
     noteBulk.reset();
     mailBulk.reset();
@@ -18385,6 +21002,9 @@ export const bootstrapDataRoute = (
     const seq = ++workEntityDialogOpenSeq;
     const listGeneration = loadGeneration;
     const listStillCurrent = () => {
+      if (projectOrigin) return listGeneration === loadGeneration && workEntityState.dialog === null
+        && workEntityState.search_query === projectOrigin.query && workEntityState.selected_source_id === projectOrigin.sourceId
+        && dataSphere === projectOrigin.sphere;
       if (!listOrigin) return true;
       const scope = workReaderScope();
       return scope?.generation === listOrigin.scope.generation && scope.key === listOrigin.scope.key
@@ -18420,6 +21040,7 @@ export const bootstrapDataRoute = (
     let entity: WorkEntity | null = confirmed ??
       workEntities.find((row) => row._kind === kind && row.id === id) ?? null;
     let openedFreshness: WorkEntityGetRpcResponse['source_freshness'] = confirmedFreshness;
+    let openedNoteRevision: string | undefined;
     if (!confirmed && opts.workEntityGetCaller !== undefined) {
       try {
         const [response, registered] = await Promise.all([
@@ -18434,8 +21055,17 @@ export const bootstrapDataRoute = (
         if (disposed || seq !== workEntityDialogOpenSeq || activeTab !== kind) return;
         entity = response.entity;
         openedFreshness = response.source_freshness;
+        if (entity?._kind === 'note') openedNoteRevision = localNoteRevision(entity, response.note_edit_revision);
         if (response.counterparty_labels) commitmentContactLabels = { ...commitmentContactLabels, ...response.counterparty_labels };
-        if (registered) sources = [...registered.sources];
+        if (registered) {
+          sources = [...registered.sources];
+          taskPendingTitleReviewAvailable = registered.task_pending_title_review_available === true;
+          noteVersionsAvailable = registered.note_versions_available === true;
+          noteSharingAvailable = registered.note_sharing_available === true;
+          noteAppendAvailable = registered.note_append_available === true;
+          noteTaskTrackingAvailable = registered.note_task_tracking_available === true;
+          noteMarkdownImportAvailable = registered.note_markdown_import_available === true;
+        }
       } catch (err) {
         if (disposed || seq !== workEntityDialogOpenSeq) return;
         finishFailedRead();
@@ -18467,13 +21097,17 @@ export const bootstrapDataRoute = (
       if (!preserveFocus) focusWorkEntityDialogReturnTarget();
       return;
     }
-    if (listOrigin && workEntityState.selected_source_id !== null && entity.source_id !== workEntityState.selected_source_id) {
+    if (origin && workEntityState.selected_source_id !== null && entity.source_id !== workEntityState.selected_source_id) {
       finishFailedRead();
-      errors = { ...errors, work_entities: `This ${listOrigin.scope.kind} is no longer in the selected source. Refresh the list to see current results.` };
+      errors = { ...errors, work_entities: `This ${kind} is no longer in the selected source. Refresh the list to see current results.` };
       render(); focusWorkEntityDialogReturnTarget(); return;
     }
     if (taskBeingRead && noteIntent !== 'read' && (entity.source_id !== taskBeingRead.source_id || entity.source_record_id !== taskBeingRead.source_record_id || entity.created_at !== taskBeingRead.created_at)) {
       pendingWorkEntityDialogOpen = null; loadingWorkEntityDetail = false; taskNotice = 'This task changed identity. Close and reopen it before editing.'; render(); return;
+    }
+    if (entity._kind === 'commitment' && listOrigin && workEntityState.dialog === null) {
+      reopenCommitmentFilters = scopedFiltersOpen.commitment;
+      scopedFiltersOpen.commitment = false;
     }
     workEntityState = openEditDialogTransition(
       workEntityState,
@@ -18507,8 +21141,10 @@ export const bootstrapDataRoute = (
       // upsert contract use `related_contact_ids`.
       if (workEntityState.dialog) workEntityState = setDialogValuesTransition(workEntityState, {
         ...workEntityState.dialog.values, related_contacts: [...entity.related_contact_ids],
+        ...(entity.time_budget_minutes !== undefined ? { time_budget: projectTimeHours(entity.time_budget_minutes) } : {}),
       });
       if (!projectWork || projectAttentionIdentity(projectWork.project) !== projectAttentionIdentity(entity)) {
+        projectListOrigin = projectOrigin ?? null;
         projectWork?.dispose();
         projectWork = createProjectWork(entity, opts.projectItemsCaller, () => {
           if (!disposed && activeTab === 'project' && !projectEditing) render();
@@ -18519,7 +21155,7 @@ export const bootstrapDataRoute = (
           active: () => !disposed && activeLens === 'data' && activeTab === 'project' && !projectEditing && projectWork?.project.id === entity.id,
           blocked: () => hasDataInFlightWork() || pendingWorkEntityDialogOpen !== null || projectWork?.taskActions.busy() === true || projectWork?.communication?.busy() === true,
           beforeLeave: () => mailMessageSurface.beforeLeave(),
-          open: (kind, item, response, key) => openProjectAttentionItem(kind, item.id, response, key),
+          open: (kind, item, response, key) => openVerifiedProjectItem(kind, item.id, response, 'attention-item:' + key, true),
           write: value => copyText(doc, value), focus: focusProjectAttention,
           focused: key => doc.activeElement?.getAttribute('data-project-focus') === key,
           selectFallback: selectProjectAttentionCopy,
@@ -18532,6 +21168,9 @@ export const bootstrapDataRoute = (
             || projectWork?.attention?.busy() === true,
           beforeLeave: () => mailMessageSurface.beforeLeave(), href: () => doc.defaultView?.location?.href ?? doc.URL ?? '',
           focus: focusProjectAttention, focused: key => doc.activeElement?.getAttribute('data-project-focus') === key,
+        }, opts.projectTimeCaller && {
+          read: opts.projectTimeCaller,
+          available: () => projectTimeBudgetAvailable && canOpenProjectTime(projectWork?.project ?? entity),
         });
       } else projectWork.project = entity;
       projectWork.freshness = openedFreshness;
@@ -18561,7 +21200,8 @@ export const bootstrapDataRoute = (
     render();
     captureWorkEntityDialogBaseline();
     if (kind === 'note' && noteMode === 'edit' && entity._kind === 'note' && workEntityState.dialog) {
-      noteDraft.begin(entity.source_id, workEntityState.dialog.values, noteDraftOriginal(entity));
+      noteWriteRevision = openedNoteRevision;
+      noteDraft.begin(entity.source_id, workEntityState.dialog.values, noteDraftOriginal(entity, openedNoteRevision));
     }
     if (isWorkDraftKind(kind) && isWorkDraftKind(entity._kind) && (kind === 'task' && taskMode === 'edit' || projectEditing)) beginWorkDraft(entity as WorkDraftEntity);
     if (kind === 'note' && noteNotice?.kind === 'error') focusNoteNotice();
@@ -18581,7 +21221,11 @@ export const bootstrapDataRoute = (
           if (focus && focus !== 'heading') return;
           pendingProjectRestore = { key: saved.focus, scrollTop: saved.top }; render();
         });
-      } else { void projectWork.load('task', true); void projectWork.load('note', true); void projectWork.load('commitment', true); void projectWork.attention?.refresh(); }
+      } else {
+        void projectWork.load('task', true); void projectWork.load('note', true); void projectWork.load('commitment', true);
+        void projectWork.attention?.refresh();
+        void projectWork.refreshTimeBudget();
+      }
     }
   };
 
@@ -18590,7 +21234,7 @@ export const bootstrapDataRoute = (
     bookingReader.capture(routeRoot, workSearchScrollHost());
     return { parent: bookingReaderReturn, response: bookingDetail, hash: dataHistory.current().hash,
       state: workEntityState, entities: [...workEntities], total: workEntityTotal, errors: { ...errors },
-      position: { ...bookingReader.snapshot(), focus }, target, search: workSearchReturn, lifecycle: bookingLifecycleFilter,
+      labels: bookingContactLabels, position: { ...bookingReader.snapshot(), focus }, target, search: workSearchReturn, lifecycle: bookingLifecycleFilter,
       list: bookingListOrigin, scope: loadedBookingListScope };
   };
   const openBookingCustomer = async (contact: ContactRecord): Promise<void> => {
@@ -18627,7 +21271,7 @@ export const bootstrapDataRoute = (
     bookingReaderReturn = origin.parent; activeTab = 'booking';
     workEntityState = origin.state; workEntities = origin.entities; workEntityTotal = origin.total; errors = { ...origin.errors };
     workSearchReturn = origin.search; bookingLifecycleFilter = origin.lifecycle;
-    bookingListOrigin = origin.list; loadedBookingListScope = origin.scope;
+    bookingListOrigin = origin.list; loadedBookingListScope = origin.scope; bookingContactLabels = origin.labels;
     loading = false; loadingMoreWorkEntities = false;
     bookingActions.reset(); bookingReader.reset();
     bookingDetailId = expected.id; bookingDetail = null; bookingDetailError = null; loadingBookingDetail = true;
@@ -18758,7 +21402,9 @@ export const bootstrapDataRoute = (
     resetBookingManageLinkState();
     workEntityState = closeDialogTransition(workEntityState);
     retireWorkEntityDialogDraft();
-    if (list && id !== null) pendingWorkReaderListReturn = { kind: 'booking', id, scrollTop: listTop ?? list.scrollTop };
+    if (list && id !== null) pendingWorkReaderListReturn = {
+      kind: 'booking', id, scrollTop: listTop ?? list.scrollTop, preserveScroll: listTop === undefined,
+    };
     if (list && alreadyNavigated) dataHistory.adopt(dataAddress(list.hash, undefined)); else syncDataHash();
     render();
     return true;
@@ -18922,7 +21568,10 @@ export const bootstrapDataRoute = (
     syncWorkEntityDialogFromDom();
     if (workEntityState.dialog === null) return;
     const current = workEntityState.dialog.values[field];
-    const next = Array.isArray(current) ? [...current, ''] : [''];
+    const checklist = field === taskChecklistField.name && activeWorkEntityDefinition().fields.includes(taskChecklistField);
+    if (checklist && Array.isArray(current) && current.length >= TASK_CHECKLIST_STEP_MAX) return;
+    const item = checklist ? newTaskChecklistStep() : '';
+    const next = Array.isArray(current) ? [...current, item] : [item];
     const addedIndex = next.length - 1;
     setWorkEntityDialogValues({
       ...workEntityState.dialog.values,
@@ -19023,7 +21672,7 @@ export const bootstrapDataRoute = (
     } finally { opaqueMutationsInFlight -= 1; }
   };
 
-  const changeTaskCompletion = async (done: boolean): Promise<void> => {
+  const changeTaskCompletion = async (done: boolean, evidence?: TaskCompletionEvidenceInput): Promise<void> => {
     const dialog = workEntityState.dialog;
     const opened = workEntityDialogEntity;
     const markDone = opts.taskMarkDoneCaller;
@@ -19031,10 +21680,14 @@ export const bootstrapDataRoute = (
     const listSources = opts.workEntitySourceListCaller;
     if (disposed || activeLens !== 'data' || activeTab !== 'task' || dialog?.mode !== 'edit'
       || dialog.submitting || workEntityDiscardGuardOpen || opened?._kind !== 'task'
-      || opened.id !== dialog.entity_id || opened.done === done || !markDone || !get || !listSources) return;
+      || opened.id !== dialog.entity_id || (!evidence && opened.done === done) || !markDone || !get || !listSources) {
+      if (evidence) throw new Error('Reopen the task before recording evidence.');
+      return;
+    }
     if (hasUnsavedWorkEntityDialog()) {
-      workEntityState = setDialogSubmitErrorTransition(workEntityState,
-        'Save or discard your edits before changing task completion.');
+      const message = 'Save or discard your edits before changing task completion.';
+      if (evidence) throw new Error(message);
+      workEntityState = setDialogSubmitErrorTransition(workEntityState, message);
       render();
       focusTaskCompletionError();
       return;
@@ -19069,12 +21722,12 @@ export const bootstrapDataRoute = (
       if (entity.pending_write) {
         throw new Error('This task has a change waiting for its source. Close and reopen it to check before trying again.');
       }
-      const result = await markDone({ id: opened.id, done });
+      const result = await markDone({ id: opened.id, done, ...(evidence ? { evidence } : {}) });
       if (!stillHere()) return;
       if (result.entity.pending_write) {
         throw new Error('Your change is saved in Recued, but the source has not confirmed it yet. Close and reopen the task to check before trying again.');
       }
-      if (!sameTask(result.entity) || result.entity.done !== done) {
+      if (!sameTask(result.entity) || (evidence ? result.completion_evidence_id !== evidence.request_id : result.entity.done !== done)) {
         throw new Error('The server did not confirm the change. Close and reopen the task to check it.');
       }
       workEntityDialogEntity = result.entity;
@@ -19085,19 +21738,21 @@ export const bootstrapDataRoute = (
         ...workEntityState.dialog!.values,
         ...sourceExtensionValuesFromEntity(activeWorkEntityDefinition(), result.entity),
       });
-      taskCompletionNotice = done ? 'Task completed.' : 'Task reopened.';
+      taskCompletionNotice = evidence && !result.entity.done ? 'Earlier completion evidence saved. Task is open.'
+        : done ? 'Task completed.' : 'Task reopened.';
       if (taskMode === 'edit') beginWorkDraft(result.entity);
       render();
       captureWorkEntityDialogBaseline();
-      routeRoot.querySelector<HTMLElement>('[data-task-completion-status]')?.focus?.({ preventScroll: true });
+      if (!evidence) routeRoot.querySelector<HTMLElement>('[data-task-completion-status]')?.focus?.({ preventScroll: true });
       // Retire older list reads immediately. A failed list refresh cannot
       // undo the confirmed completion displayed by this editor.
       pendingLoadPromise = refreshActive(true);
-      await pendingLoadPromise;
+      if (!evidence) await pendingLoadPromise;
     } catch (error) {
       if (!stillHere()) return;
       if (taskCompletionPending === mutation) taskCompletionPending = null;
       workEntityState = setDialogSubmittingTransition(workEntityState, false);
+      if (evidence) throw error;
       workEntityState = setDialogSubmitErrorTransition(workEntityState, errMessage(error));
       render();
       focusTaskCompletionError();
@@ -19105,6 +21760,115 @@ export const bootstrapDataRoute = (
       if (taskCompletionPending === mutation) taskCompletionPending = null;
       opaqueMutationsInFlight -= 1;
       if (stillHere()) render();
+    }
+  };
+
+  const currentTaskEvidence = () => {
+    const task = workEntityDialogEntity;
+    const sequence = workEntityDialogOpenSeq;
+    const current = (): boolean => !disposed && activeLens === 'data' && activeTab === 'task' && taskMode === 'read'
+      && sequence === workEntityDialogOpenSeq && workEntityState.dialog?.entity_id === task?.id
+      && pendingWorkEntityDialogOpen === null;
+    return task?._kind === 'task' && task.completion_evidence && current() ? { task, sequence, current } : undefined;
+  };
+
+  const openTaskEvidence = (opener: HTMLElement, { entryId, handoff }: {
+    entryId?: string; handoff?: TaskHandoffCompletionReview & { note: string };
+  } = {}): void => {
+    const context = currentTaskEvidence();
+    if (!context || taskEvidenceOverlay || hasDataInFlightWork()) return;
+    const { task, current } = context;
+    const history = task.completion_evidence!;
+    if (handoff && handoff.task_created_at !== task.created_at) return;
+    const file = entryId === undefined ? undefined : history.entries.find(entry => entry.id === entryId)?.file;
+    const preview = opts.filePreviewCallers;
+    if (entryId !== undefined ? !file?.target || !preview
+      : task.done || task.source_id !== RECUED_BUILTIN_SOURCE_ID('task') || !canEditTask(task)
+        || task.repeat_series?.occurrence.status === 'skipped' || !opts.taskMarkDoneCaller) return;
+    const visit = { abort: new AbortController(), current };
+    taskEvidenceOverlay = visit;
+    opener.focus({ preventScroll: true });
+    const signal = visit.abort.signal;
+    const opened = file?.target && preview
+      ? openFilePreview(doc, { ...file.target, filename: file.filename }, preview, signal)
+      : openTaskCompletionEvidenceDialog(doc, {
+          title: task.title,
+          ...(handoff ? { initialNote: handoff.note } : {}),
+          listFiles: history.files_available ? opts.fileListCaller : undefined,
+          previewFiles: preview,
+          save: draft => changeTaskCompletion(true, {
+            ...draft, task_created_at: task.created_at, expected_updated_at: handoff?.expected_updated_at ?? task.updated_at,
+          }),
+        }, signal);
+    void opened.then(saved => {
+      if (!current() || signal.aborted) return;
+      if (saved) {
+        const activity = routeRoot.querySelector<HTMLDetailsElement>('details[data-task-section="activity"]');
+        if (activity) activity.open = true;
+        routeRoot.querySelector<HTMLElement>('[data-task-completion-status]')?.focus({ preventScroll: true });
+      } else if (!opener.isConnected && doc.activeElement === doc.body) {
+        const fallback = Array.from(routeRoot.querySelectorAll<HTMLElement>('[data-task-completion-id]'))
+          .find(control => control.dataset.taskCompletionId === entryId)
+          ?? routeRoot.querySelector<HTMLElement>(handoff ? '[data-handoff-action="review-completion"]' : '[data-action="complete-task-with-evidence"]');
+        fallback?.focus({ preventScroll: true });
+      }
+    }).finally(() => { if (taskEvidenceOverlay === visit) taskEvidenceOverlay = undefined; });
+  };
+
+  const loadTaskUpdates = async (): Promise<void> => {
+    const task = workEntityDialogEntity, get = opts.workEntityGetCaller, sequence = workEntityDialogOpenSeq;
+    const current = () => !disposed && activeLens === 'data' && activeWorkReader()?.kind === 'task'
+      && sequence === workEntityDialogOpenSeq && !pendingWorkEntityDialogOpen;
+    const history = task?._kind === 'task' ? task.updates : undefined;
+    if (!history?.next_before || task?._kind !== 'task' || !get || !current() || hasDataInFlightWork()
+      || taskUpdatesPage?.sequence === sequence && taskUpdatesPage.loading) return;
+    const page: NonNullable<typeof taskUpdatesPage> = { sequence, loading: true };
+    taskUpdatesPage = page; render();
+    try {
+      const { entity } = await get({ kind: 'task', id: task.id, task_updates_before: history.next_before });
+      if (!current() || workEntityDialogEntity !== task) return;
+      if (entity?._kind !== 'task' || entity.id !== task.id || entity.created_at !== task.created_at
+        || entity.source_id !== task.source_id || !entity.updates) throw new Error('Reopen the task to see its updates.');
+      workEntityDialogEntity = { ...task, updates: { ...entity.updates, entries: [...history.entries, ...entity.updates.entries] } };
+    } catch (error) { if (current()) page.error = errMessage(error); }
+    finally {
+      page.loading = false;
+      if (current()) {
+        const restore = doc.activeElement === doc.body || (doc.activeElement as HTMLElement | null)?.dataset.taskFocus === 'more-updates';
+        render();
+        if (restore) (routeRoot.querySelector<HTMLElement>('[data-task-focus="more-updates"]')
+          ?? routeRoot.querySelector<HTMLElement>('[aria-label="Updates"] button:last-of-type'))?.focus({ preventScroll: true });
+      }
+    }
+  };
+
+  const loadTaskCompletionHistory = async (): Promise<void> => {
+    const context = currentTaskEvidence();
+    const history = context?.task.completion_evidence;
+    const before = history?.next_before;
+    const get = opts.workEntityGetCaller;
+    if (!context || !history || before === undefined || !get || hasDataInFlightWork()
+      || (taskEvidencePage?.sequence === context.sequence && taskEvidencePage.loading)) return;
+    const { task, sequence, current } = context;
+    const page: NonNullable<typeof taskEvidencePage> = { sequence, loading: true };
+    taskEvidencePage = page;
+    render();
+    try {
+      const { entity } = await get({ kind: 'task', id: task.id, task_completion_before: before });
+      if (!current() || workEntityDialogEntity !== task) return;
+      if (entity?._kind !== 'task' || entity.id !== task.id || entity.created_at !== task.created_at
+        || entity.source_id !== task.source_id || !entity.completion_evidence) throw new Error('Reopen the task to view its completions.');
+      workEntityDialogEntity = { ...task, completion_evidence: {
+        ...entity.completion_evidence, entries: [...history.entries, ...entity.completion_evidence.entries],
+      } };
+    } catch (error) { if (current()) page.error = errMessage(error); }
+    finally {
+      page.loading = false;
+      if (current()) {
+        render();
+        (routeRoot.querySelector<HTMLElement>('[data-action="load-task-completion-history"]')
+          ?? routeRoot.querySelector<HTMLElement>('details[data-task-section="activity"] summary'))?.focus({ preventScroll: true });
+      }
     }
   };
 
@@ -19118,39 +21882,98 @@ export const bootstrapDataRoute = (
       || pendingWorkEntityDialogOpen || hasDataInFlightWork()) return;
     const repeat = opened.repeat_series;
     if (action === 'skip' && (opened.done || opened.deleted_at != null || repeat.occurrence.status !== 'open')) return;
+    if (action === 'reschedule' && !repeat.can_reschedule) return;
+    if (action === 'undo_completion' && !repeat.can_review_completion_undo) return;
     const seq = workEntityDialogOpenSeq;
-    const current = () => !disposed && activeLens === 'data' && activeTab === 'task'
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'task' && taskMode === 'read'
       && workEntityDialogOpenSeq === seq && workEntityState.dialog?.entity_id === opened.id;
+    const visit = action === 'reschedule' || action === 'undo_completion' ? { abort: new AbortController(), current } : undefined;
+    if (visit) taskRepeatOverlay = visit;
     workEntityState = setDialogSubmittingTransition(workEntityState, true);
     workEntityState = setDialogSubmitErrorTransition(workEntityState, null);
     taskNotice = undefined;
     opaqueMutationsInFlight++;
-    render();
+    if (!visit) render();
     let changed = false;
+    let cancelled = false;
     try {
-      const { entity } = await change({ id: opened.id, action, expected_revision: repeat.revision });
+      const result = action === 'reschedule' ? await openTaskRepeatReschedule(doc, repeat, change, visit?.abort.signal)
+        : action === 'undo_completion' ? await openTaskRepeatCompletionUndo(doc, repeat, change, visit?.abort.signal)
+        : await change({ id: opened.id, action, expected_revision: repeat.revision });
+      if (!result) { cancelled = true; return; }
       if (!current()) return;
+      const { entity } = result;
       const updated = entity.repeat_series;
       if (entity._kind !== 'task' || entity.id !== opened.id || entity.source_id !== opened.source_id
         || entity.source_record_id !== opened.source_record_id || entity.created_at !== opened.created_at
-        || updated?.series_id !== repeat.series_id || updated.occurrence.task_id !== opened.id
-        || (action === 'skip' ? updated.occurrence.status !== 'skipped' : updated.paused !== (action === 'pause'))) {
+        || updated?.series_id !== repeat.series_id || updated.occurrence.task_id !== opened.id) {
+        throw new Error('The server did not confirm the change. Reopen the task to check the repeat schedule.');
+      }
+      const confirmed = action === 'reschedule' ? updated.revision > repeat.revision
+        : action === 'undo_completion' ? !entity.done && updated.occurrence.status === 'open'
+          && updated.head_task_id === entity.id && updated.revision > repeat.revision
+        : action === 'skip' ? updated.occurrence.status === 'skipped' : updated.paused === (action === 'pause');
+      if (!confirmed) {
         throw new Error('The server did not confirm the change. Reopen the task to check the repeat schedule.');
       }
       workEntityDialogEntity = entity;
       taskCompletionNotice = null;
-      taskNotice = action === 'pause' ? 'Repeat paused.' : action === 'resume' ? 'Repeat resumed.' : 'Task occurrence skipped.';
+      taskNotice = action === 'reschedule' ? 'Repeat schedule updated.'
+        : action === 'undo_completion' ? 'Completion undone.'
+        : action === 'pause' ? 'Repeat paused.' : action === 'resume' ? 'Repeat resumed.' : 'Task occurrence skipped.';
       changed = true;
     } catch (error) {
       if (current()) workEntityState = setDialogSubmitErrorTransition(workEntityState, errMessage(error));
     } finally {
+      if (visit && taskRepeatOverlay === visit) taskRepeatOverlay = undefined;
       opaqueMutationsInFlight--;
       if (current()) {
         workEntityState = setDialogSubmittingTransition(workEntityState, false);
+        if (!cancelled) {
+          render();
+          if (changed) {
+            routeRoot.querySelector<HTMLElement>(action === 'pause' || action === 'resume'
+              ? '[data-task-focus="repeat-state"]' : '[data-task-section="repeat"] summary')
+              ?.focus({ preventScroll: true });
+            pendingLoadPromise = refreshActive(true);
+          } else focusTaskCompletionError();
+        }
+      }
+    }
+  };
+
+  const changeTaskChecklist = async (stepId: string, checked: boolean): Promise<void> => {
+    const opened = workEntityDialogEntity;
+    const call = opts.taskChecklistSetCheckedCaller;
+    if (disposed || activeLens !== 'data' || activeTab !== 'task' || taskMode !== 'read' || !call
+      || opened?._kind !== 'task' || !canChangeTaskChecklist(opened) || workEntityState.dialog?.entity_id !== opened.id
+      || !opened.checklist?.steps.some(step => step.id === stepId) || pendingWorkEntityDialogOpen || hasDataInFlightWork()) return;
+    const sequence = workEntityDialogOpenSeq;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'task' && taskMode === 'read'
+      && workEntityDialogOpenSeq === sequence && workEntityState.dialog?.entity_id === opened.id;
+    workEntityState = setDialogSubmittingTransition(workEntityState, true);
+    workEntityState = setDialogSubmitErrorTransition(workEntityState, null);
+    render();
+    let saved = false;
+    try {
+      const { entity } = await call({ id: opened.id, step_id: stepId, checked });
+      if (!current()) return;
+      if (entity._kind !== 'task' || entity.id !== opened.id || entity.source_id !== opened.source_id
+        || entity.created_at !== opened.created_at || entity.source_record_id !== opened.source_record_id
+        || entity.sync_state !== 'live' || entity.deleted_at != null
+        || entity.checklist?.steps.find(step => step.id === stepId)?.checked !== checked) {
+        throw new Error('The server did not confirm this step. Reopen the task to review the checklist.');
+      }
+      workEntityDialogEntity = entity;
+      saved = true;
+    } catch (error) {
+      if (current()) workEntityState = setDialogSubmitErrorTransition(workEntityState, errMessage(error));
+    } finally {
+      if (current()) {
+        workEntityState = setDialogSubmittingTransition(workEntityState, false);
         render();
-        if (changed) {
-          routeRoot.querySelector<HTMLElement>(action === 'skip' ? '[data-task-section="repeat"] summary' : '[data-task-focus="repeat-state"]')
-            ?.focus({ preventScroll: true });
+        if (saved) {
+          routeRoot.querySelector<HTMLElement>(`[data-task-checklist-step="${stepId}"]`)?.focus({ preventScroll: true });
           pendingLoadPromise = refreshActive(true);
         } else focusTaskCompletionError();
       }
@@ -19250,7 +22073,14 @@ export const bootstrapDataRoute = (
         definition,
         { ...(workEntityState.dialog.mode === 'edit' ? workEntityDialogOriginal : {}),
           ...(taskDueShortcutAnchor !== undefined ? { due_at: taskDueShortcutAnchor } : {}) },
+        editingTask ?? undefined,
+        taskDeadlineEvent(),
       );
+      if (request.kind === 'task' && workEntityState.dialog.mode === 'create'
+        && workEntityState.dialog.source_id === RECUED_BUILTIN_SOURCE_ID('task')) {
+        const followUp = taskMeetingFollowUp();
+        if (followUp) request = { ...request, calendar_follow_up: followUp };
+      }
       if (editingEntity) {
         const patch = request as unknown as Record<string, unknown>;
         for (const key of Object.keys(patch)) {
@@ -19272,6 +22102,26 @@ export const bootstrapDataRoute = (
     workEntityState = setDialogSubmittingTransition(workEntityState, true);
     workEntityState = setDialogSubmitErrorTransition(workEntityState, null);
     const noteSourceId = workEntityState.dialog!.source_id;
+    const deadlineInput = opts.taskDeadlineCallers && taskDeadlineReviewInput(editingTask, request);
+    let deadlineReview: TaskDeadlineApplyRequest | null | undefined;
+    if (deadlineInput) {
+      const current = () => !disposed && activeLens === 'data' && workEntityDialogOpenSeq === submittedSequence
+        && workEntityState.dialog?.entity_id === deadlineInput.request.task_id;
+      render();
+      try {
+        deadlineReview = await taskDeadlineDialog.prepare(deadlineInput, current);
+      } catch (error) {
+        if (!current()) return;
+        workEntityState = setDialogSubmittingTransition(workEntityState, false);
+        workEntityState = setDialogSubmitErrorTransition(workEntityState, errMessage(error));
+        render(); focusTaskCompletionError(); return;
+      }
+      if (!current()) return;
+      if (deadlineReview === null) {
+        workEntityState = setDialogSubmittingTransition(workEntityState, false);
+        render(); focusWorkEntityDialogField('due_at'); return;
+      }
+    }
     if (submittedContactWork) {
       render();
       try {
@@ -19300,8 +22150,10 @@ export const bootstrapDataRoute = (
       if (submittedContactWork) submittedContactWork.attempted = true;
       if (submittedDuplicate) submittedDuplicate.attempted = true;
       if (submittedFollowUpWork) submittedFollowUpWork.attempted = true;
-      const result = unchanged
-        ? { entity: editingEntity } : await opts.workEntityUpsertCaller(request.kind === 'note' && noteRevisionAtSave ? { ...request, expected_revision: noteRevisionAtSave } : request);
+      const result = deadlineReview && opts.taskDeadlineCallers
+        ? await opts.taskDeadlineCallers.apply(deadlineReview)
+        : unchanged ? { entity: editingEntity }
+          : await opts.workEntityUpsertCaller(request.kind === 'note' && noteRevisionAtSave ? { ...request, expected_revision: noteRevisionAtSave } : request);
       if (submittedDuplicate) {
         const saved = result.entity;
         if (!isDuplicateEntity(saved) || saved._kind !== request.kind || !saved.id
@@ -19445,7 +22297,10 @@ export const bootstrapDataRoute = (
         workEntityDialogEntity = saved;
         workEntityState = openEditDialogTransition(workEntityState, saved, getCanonicalSchema('task'));
         workEntityDialogOriginal = { ...workEntityState.dialog!.values };
-        taskMode = 'read'; taskDetailsOpen = false; taskNotice = unchanged ? 'No changes to save.' : 'Task saved.';
+        taskMode = 'read'; taskDetailsOpen = false;
+        const moved = 'moved_count' in result ? result.moved_count : 0;
+        taskNotice = moved ? `Task saved. Updated ${moved} dependent ${moved === 1 ? 'deadline' : 'deadlines'}.`
+          : unchanged ? 'No changes to save.' : 'Task saved.';
         taskFind.open(saved.id); bindTaskRelated(saved); workDrafts.task.suspend();
         const sequence = ++workEntityDialogOpenSeq;
         syncDataHash(); render(); captureWorkEntityDialogBaseline();
@@ -19474,7 +22329,10 @@ export const bootstrapDataRoute = (
         noteMode = 'read'; noteCopying = false; noteCopySequence += 1; noteDetailsOpen = false;
         noteNotice = { kind: 'ok', text: unchanged ? 'No changes to save.' : 'Note saved.' };
         const sequence = ++workEntityDialogOpenSeq;
-        syncDataHash(); render(); captureWorkEntityDialogBaseline(); focusNoteNotice();
+        const meetingEntry = activeCalendarWork()?.entryHref;
+        if (meetingEntry) noteReader.setFormat('formatted');
+        syncDataHash(); render(); captureWorkEntityDialogBaseline();
+        if (!meetingEntry || !focusCalendarMeetingEntry(routeRoot, saved.body, meetingEntry)) focusNoteNotice();
         loadWorkEntityTimeline('note', saved.id, sequence);
         pendingLoadPromise = refreshActive(true);
         return;
@@ -19521,13 +22379,25 @@ export const bootstrapDataRoute = (
       }
       if (!disposed) focusWorkEntityDialogReturnTarget();
     } catch (err) {
+      if (editingNote && noteRevisionAtSave && !submittedSelectionNote && noteTicket && !disposed
+        && submittedSequence === workEntityDialogOpenSeq && classifyRpcError(err).code === 'conflict'
+        && keepRejectedNoteDraft(noteTicket)) {
+        noteDraft.suspend();
+        noteMode = 'read';
+        workEntityState = setDialogSubmittingTransition(workEntityState, false);
+        await handleNoteDraftAction('resume', noteTicket.id);
+        return;
+      }
       noteDraft.settle(noteTicket, false);
       if (workDraftKind) workDrafts[workDraftKind].settle(workTicket, false);
       if (disposed || (editingTask || editingNote || editingCommitment || submittedProject || workTicket || submittedDuplicate || submittedFollowUpWork || submittedContactWork) && (submittedSequence !== workEntityDialogOpenSeq || submittedProject && submittedProject !== projectWork)) return;
       workEntityState = setDialogSubmittingTransition(workEntityState, false);
+      const failure = deadlineReview ? classifyRpcError(err) : undefined;
       workEntityState = setDialogSubmitErrorTransition(
         workEntityState,
-        errMessage(err),
+        failure?.kind === 'in_doubt' || failure?.code === 'timeout'
+          ? `${failure.copy} Reopen the task to check the saved dates before trying again.`
+          : errMessage(err),
       );
       render();
       if (workEntityState.kind === 'task' || workEntityState.kind === 'note' || workEntityState.kind === 'commitment') focusTaskCompletionError();
@@ -19537,20 +22407,28 @@ export const bootstrapDataRoute = (
   const deleteWorkEntity = async (
     kind: WorkEntityKind,
     id: string,
+    recoverable?: WorkEntityDeleteRpcRequest['recoverable'],
   ): Promise<void> => {
     if (opts.workEntityDeleteCaller === undefined) {
       errors = { ...errors, work_entities: 'You cannot delete items here.' };
       render();
       return;
     }
+    const navigation = navigationGeneration;
+    const dialog = workEntityState.dialog;
+    let failed = false;
     opaqueMutationsInFlight += 1;
     try {
-      await opts.workEntityDeleteCaller({ kind, id });
+      const result = await opts.workEntityDeleteCaller({ kind, id, ...(recoverable ? { recoverable } : {}) });
+      if (disposed || navigation !== navigationGeneration) return;
+      if (recoverable && (result?.ok !== true || result.id !== id || !result.tombstoned)) {
+        throw new Error('Recued could not confirm the deletion. Try again to check it.');
+      }
       // If the edit dialog for the just-deleted entity is open, close it (and
       // drop its now-dangling id from the URL) so nothing addresses a gone row.
       if (
-        workEntityState.dialog?.mode === 'edit'
-        && workEntityState.dialog.entity_id === id
+        dialog?.mode === 'edit' && workEntityState.kind === kind
+        && workEntityState.dialog === dialog && dialog.entity_id === id
       ) {
         workEntityState = closeDialogTransition(workEntityState);
         retireWorkEntityDialogDraft();
@@ -19569,10 +22447,12 @@ export const bootstrapDataRoute = (
       pendingLoadPromise = refreshActive();
       await pendingLoadPromise;
     } catch (err) {
+      if (disposed || navigation !== navigationGeneration) return;
       errors = { ...errors, work_entities: errMessage(err) };
-      render();
+      failed = true;
     } finally {
       opaqueMutationsInFlight -= 1;
+      if (failed) render();
     }
   };
 
@@ -20438,16 +23318,37 @@ export const bootstrapDataRoute = (
     if (host && scrollTop !== undefined) host.scrollTop = scrollTop;
     if (returnId !== null) {
       const row = formResponseRow(returnId);
-      (row ?? collectionNavigationTarget('form_response'))?.focus?.({ preventScroll: true });
+      if (row) focusListTarget(row);
+      else {
+        const search = routeRoot.querySelector<HTMLElement>(`[${FORM_RESPONSE_SEARCH_ATTR}]`);
+        (search ?? collectionNavigationTarget('form_response'))?.focus?.();
+      }
     }
     return true;
   };
 
   const updateFormResponseList = (id: string, response: FormResponse | null): void => {
     formResponseListVersion += 1;
-    formResponses = response === null ? formResponses.filter(row => row.submission_id !== id)
-      : formResponses.map(row => row.submission_id === id ? { ...row, visitor: response.visitor,
-        updated_at: response.updated_at, lifecycle_state: response.lifecycle_state, state_changed_at: response.state_changed_at } : row);
+    if (filteringFormResponses) {
+      formResponseSearchRefresh.cancel();
+      pendingLoadPromise = refreshActive(true);
+      return;
+    }
+    const { email, status } = formResponseFilters;
+    const matches = response !== null
+      && (!status || response.lifecycle_state === status)
+      && (!email.trim() || response.visitor.email?.toLowerCase().includes(email.trim().toLowerCase()));
+    if (!matches || response === null) {
+      formResponses = formResponses.filter((row) => row.submission_id !== id);
+    } else {
+      formResponses = formResponses.map((row) => row.submission_id === id ? {
+        ...row,
+        visitor: response.visitor,
+        updated_at: response.updated_at,
+        lifecycle_state: response.lifecycle_state,
+        state_changed_at: response.state_changed_at,
+      } : row);
+    }
   };
 
   const saveFormResponse = async (): Promise<void> => {
@@ -20483,9 +23384,10 @@ export const bootstrapDataRoute = (
       }
       values = parsed as Record<string, unknown>;
     } catch (error) {
-      formResponseSaveError = error instanceof Error
-        ? error.message
-        : 'Recued could not read those answers. Check the JSON.';
+      formResponseSaveError = {
+        message: error instanceof Error ? error.message : 'Recued could not read those answers. Check the JSON.',
+        field: 'values',
+      };
       pendingFormResponseEditorFocus = {
         submissionId: anchor.submission_id,
         control: 'values',
@@ -20494,7 +23396,7 @@ export const bootstrapDataRoute = (
       return;
     }
     if (!FORM_RESPONSE_LIFECYCLE_STATES.includes(stateControl.value as FormResponseLifecycleState)) {
-      formResponseSaveError = 'Pick one of the states offered.';
+      formResponseSaveError = { message: 'Pick one of the states offered.', field: 'state' };
       pendingFormResponseEditorFocus = {
         submissionId: anchor.submission_id,
         control: 'state',
@@ -20530,7 +23432,7 @@ export const bootstrapDataRoute = (
         ? null
         : formResponseEditorDraftFrom(response);
       captureFormResponseEditorBaseline();
-      if (response === null) formResponseSaveError = 'That answer is gone.';
+      if (response === null) formResponseSaveError = { message: 'That answer is gone.' };
       if (formResponseListOrigin) updateFormResponseList(anchor.submission_id, response);
       else {
         pendingLoadPromise = refreshActive(true);
@@ -20538,7 +23440,7 @@ export const bootstrapDataRoute = (
       }
     } catch (error) {
       if (disposed || formResponseDetail !== anchor) return;
-      formResponseSaveError = errMessage(error);
+      formResponseSaveError = { message: errMessage(error) };
       // One of the two narrow mutations may have succeeded. Re-read so the
       // page never pretends the pre-save snapshot is still authoritative.
       pendingFormResponseEditorFocus = {
@@ -20549,7 +23451,7 @@ export const bootstrapDataRoute = (
       ownerSequence = formResponseDetailSeq;
       await reload;
       if (!disposed && ownerSequence === formResponseDetailSeq) {
-        formResponseSaveError = errMessage(error);
+        formResponseSaveError = { message: errMessage(error) };
         if (formResponseListOrigin && formResponseDetailError === null) updateFormResponseList(anchor.submission_id, formResponseDetail);
       }
     } finally {
@@ -20725,7 +23627,12 @@ export const bootstrapDataRoute = (
   // screen — that block is the reason the page exists, and it is exactly the case
   // where a user is most likely to be asking "where did this value come from?".
   // So both are settled, not raced, and each failure is reported in its own slot.
-  const openContactDetail = async (email: string, focusHeading = false, confirmed?: Extract<NoteRelatedTarget, { kind: 'contact' }>): Promise<void> => {
+  const openContactDetail = async (
+    email: string,
+    focusHeading = false,
+    confirmed?: Extract<NoteRelatedTarget, { kind: 'contact' }>,
+    origin?: ContactListReturn,
+  ): Promise<void> => {
     const trimmed = email.trim();
     if (trimmed.length === 0) return;
     if (!mailMessageSurface.beforeLeave()) return;
@@ -20733,13 +23640,7 @@ export const bootstrapDataRoute = (
     suspendContactActivity();
     cancelContactEditOpen();
     const activeElement = doc.activeElement as HTMLElement | null | undefined;
-    const priorPreviewReturn = contactDetail?.email === trimmed ? contactDetail.previewReturn : undefined;
-    const previewReturn = priorPreviewReturn
-      ?? (contactPreviewSelection?.email === trimmed
-        && activeElement?.getAttribute?.(DATA_ROUTE_ACTION_ATTR) === 'open-contact-detail'
-        && contactPreviewElement()?.contains(activeElement)
-        ? { hash: dataHistory.current().hash, email: trimmed, scrollTop: workSearchScrollHost()?.scrollTop ?? 0 }
-        : undefined);
+    const listReturn = origin ?? (contactDetail?.email === trimmed ? contactDetail.listReturn : undefined);
     pendingContactDetailFocusEmail =
       focusHeading || renderedActiveTab === 'contact'
       && activeTab === 'contact'
@@ -20756,7 +23657,7 @@ export const bootstrapDataRoute = (
     const navigation = navigationGeneration;
     const pendingDetail: ContactDetailState = {
       email: trimmed,
-      ...(previewReturn ? { previewReturn } : {}),
+      ...(listReturn ? { listReturn } : {}),
       from_search: contactSearchReturn?.email === trimmed || contactSearchReturn?.lookupId === trimmed
         || contactSearchReturn?.lookupId !== undefined && confirmed?.contact.contact_id === contactSearchReturn.lookupId || recentSourceReturn?.record.kind === 'contact',
       from_note: relatedWorkReturn?.entity._kind === 'note',
@@ -20786,20 +23687,29 @@ export const bootstrapDataRoute = (
     // `contact.get` — the list record carries the projection (and its
     // provenance) too, since both come off the same `rowToRecord` mapper.
     const fetchContact = async (): Promise<
-      { ok: true; contact: ContactRecord | null; identifiers?: ContactAdditionalIdentifiers } | { ok: false; message: string }
+      ({ ok: true } & Awaited<ReturnType<DataContactGetCaller>>) | { ok: false; message: string }
     > => {
-      if (confirmed) return { ok: true, contact: confirmed.contact, ...(confirmed.identifiers ? { identifiers: confirmed.identifiers } : {}) };
+      const fallback = confirmed ? { ok: true as const, contact: confirmed.contact,
+        ...(confirmed.identifiers ? { identifiers: confirmed.identifiers } : {}) } : undefined;
+      // The settings each address has on the page: its pause and, D-410 slice 12a, its place on the stop list.
+      const addressSettings = opts.contactMailAutomationSetCaller !== undefined || opts.contactStopListSetCaller !== undefined;
+      if (fallback && !addressSettings) return fallback;
       if (opts.contactGetCaller === undefined) {
-        return {
+        return fallback ?? {
           ok: true,
           contact: contacts.find((c) => c.email === trimmed) ?? null,
         };
       }
       try {
-        const result = await opts.contactGetCaller({ email: trimmed });
+        const result = await opts.contactGetCaller({ email: trimmed,
+          ...(addressSettings ? { include_mail_automation: true } : {}) });
+        if (fallback) {
+          return { ...fallback, ...(result.mail_automation ? { mail_automation: result.mail_automation } : {}),
+            ...(result.stop_list ? { stop_list: result.stop_list } : {}) };
+        }
         return { ok: true, ...result };
       } catch (err) {
-        return { ok: false, message: errMessage(err) };
+        return fallback ?? { ok: false, message: errMessage(err) };
       }
     };
     const fetchTimeline = async (): Promise<
@@ -20859,7 +23769,7 @@ export const bootstrapDataRoute = (
         // by the mutable address could open a different person after a change.
         void openContactDetail(byId.email, focusHeading, { kind: 'contact', contact: byId,
           ...(contactResult.ok && contactResult.identifiers ? { identifiers: contactResult.identifiers } : {}), identity: JSON.stringify([byId.contact_id, byId.created_at]) });
-      } else void openContactDetail(byId.email);
+      } else void openContactDetail(byId.email, focusHeading, undefined, listReturn);
       return;
     }
     // D-336 slice R — and an address with no contact of its own that is a contact's second one,
@@ -20868,7 +23778,10 @@ export const bootstrapDataRoute = (
       && opts.contactResolveCaller !== undefined) {
       const owner = await opts.contactResolveCaller({ email: trimmed }).then((found) => found.contact ?? null, () => null);
       if (disposed || navigation !== navigationGeneration || contactDetail !== pendingDetail) return;
-      if (owner?.email && owner.email !== trimmed && owner.merged_into === undefined) { void openContactDetail(owner.email); return; }
+      if (owner?.email && owner.email !== trimmed && owner.merged_into === undefined) {
+        void openContactDetail(owner.email, focusHeading, undefined, listReturn);
+        return;
+      }
     }
 
     const nextErrors: DataLoadErrors = { ...errors };
@@ -20877,7 +23790,7 @@ export const bootstrapDataRoute = (
     if (!contributionsResult.ok) nextErrors.contact_contributions = contributionsResult.message;
     contactDetail = {
       email: trimmed,
-      ...(previewReturn ? { previewReturn } : {}),
+      ...(listReturn ? { listReturn } : {}),
       from_search: contactSearchReturn?.email === trimmed || contactSearchReturn?.lookupId === trimmed
         || contactSearchReturn?.lookupId !== undefined && confirmed?.contact.contact_id === contactSearchReturn.lookupId || recentSourceReturn?.record.kind === 'contact',
       from_note: relatedWorkReturn?.entity._kind === 'note',
@@ -20891,6 +23804,14 @@ export const bootstrapDataRoute = (
       ...(opts.mailCompose && contactResult.ok && contactResult.contact
         && contactResult.contact.merged_into === undefined && isMailboxAddress(trimmed) && !isMentionOnlyEmail(trimmed) ? { mail: { opening: false } } : {}),
       ...(contactResult.ok && contactResult.identifiers ? { identifiers: contactResult.identifiers } : {}),
+      ...((() => {
+        const mailAutomation = contactResult.ok && contactResult.mail_automation && opts.contactMailAutomationSetCaller
+          ? { addresses: contactResult.mail_automation } : undefined;
+        const stopList = contactResult.ok && contactResult.stop_list && opts.contactStopListSetCaller
+          ? { addresses: contactResult.stop_list } : undefined;
+        return mailAutomation !== undefined || stopList !== undefined
+          ? { quick_actions: { ...(mailAutomation ? { mailAutomation } : {}), ...(stopList ? { stopList } : {}) } } : {};
+      })()),
       response: timelineResult.ok ? timelineResult.response : null,
       contributions: contributionsResult.ok ? contributionsResult.contributions : [],
       contributions_failed: !contributionsResult.ok,
@@ -20920,7 +23841,7 @@ export const bootstrapDataRoute = (
         if (action && active && !active.isConnected && !active.hasAttribute('data-contact-quick-focus')) routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${CSS.escape(action)}"]`
           + (email ? `[${DATA_ROUTE_CONTACT_EMAIL_ATTR}="${CSS.escape(email)}"]` : ''))?.focus({ preventScroll: true });
       };
-      void opts.contactHistoryCaller(current.contact!.contact_id ?? current.contact!.email).then(history => {
+      void opts.contactHistoryCaller(current.contact!.contact_id ?? current.contact!.email, contactActivity.canLogInteraction()).then(history => {
         if (disposed || contactDetail !== current) return; current.history = history; if (activeTab === 'contact') paintKeepingFocus();
       }).catch(error => { if (!disposed && contactDetail === current) {
         if (classifyRpcError(error).code === 'unknown_method') delete current.history; else current.history_failed = true; if (activeTab === 'contact') paintKeepingFocus(); } });
@@ -20951,6 +23872,79 @@ export const bootstrapDataRoute = (
       });
     }
   };
+  const changeContactMailAutomation = async (key: string): Promise<void> => {
+    const current = contactDetail, contact = current?.contact, automation = current?.quick_actions?.mailAutomation;
+    const change = opts.contactMailAutomationSetCaller;
+    if (!current || !contact || !automation || !change || automation.pending || loadingContactDetail
+      || contactDialog !== null || activeLens !== 'data' || activeTab !== 'contact') return;
+    const value = contactQuickValues(contact, current.identifiers, current.email)
+      .find(item => item.kind === 'email' && item.key === key);
+    const setting = value && automation.addresses.find(row => row.email === canonicalizeEmail(value.value));
+    if (!setting) return;
+    const contactRef = contact.contact_id ?? contact.email;
+    const paused = !setting.paused;
+    const isCurrent = () => !disposed && contactDetail === current && activeLens === 'data' && activeTab === 'contact';
+    automation.pending = setting.email;
+    delete automation.feedback;
+    routeRoot.querySelector<HTMLElement>(`[data-contact-quick-focus="automation-${key}"]`)?.focus({ preventScroll: true });
+    render();
+    try {
+      const revised = await change({ contact: contactRef, email: setting.email, paused, expected_revision: setting.revision });
+      if (!isCurrent()) return;
+      automation.addresses = automation.addresses.map(row => row.email === revised.email ? revised : row);
+    } catch (err) {
+      if (!isCurrent()) return;
+      const fresh = await opts.contactGetCaller?.({ email: contactRef, include_mail_automation: true }).catch(() => undefined);
+      if (!isCurrent()) return;
+      if (fresh?.mail_automation) automation.addresses = fresh.mail_automation;
+      if (fresh?.mail_automation?.find(row => row.email === setting.email)?.paused !== paused) {
+        automation.feedback = { email: setting.email, text: errMessage(err) };
+        return;
+      }
+    } finally {
+      delete automation.pending;
+      if (isCurrent() && contactDialog === null) render();
+    }
+  };
+
+  /** D-410 slice 12a, step 1 — the owner puts an address on the stop list or takes it off, against the revision the page
+   *  read. Refused, the page reads the list again: a change made elsewhere is shown as it is, and the reason only when
+   *  the address is not where the owner asked. */
+  const changeContactStopList = async (key: string): Promise<void> => {
+    const current = contactDetail, contact = current?.contact, stopList = current?.quick_actions?.stopList;
+    const change = opts.contactStopListSetCaller;
+    if (!current || !contact || !stopList || !change || stopList.pending || loadingContactDetail
+      || contactDialog !== null || activeLens !== 'data' || activeTab !== 'contact') return;
+    const value = contactQuickValues(contact, current.identifiers, current.email)
+      .find(item => item.kind === 'email' && item.key === key);
+    const listing = value && stopList.addresses.find(row => row.email === canonicalizeEmail(value.value));
+    if (!listing) return;
+    const contactRef = contact.contact_id ?? contact.email;
+    const listed = listing.entry === undefined;
+    const isCurrent = () => !disposed && contactDetail === current && activeLens === 'data' && activeTab === 'contact';
+    stopList.pending = listing.email;
+    delete stopList.feedback;
+    routeRoot.querySelector<HTMLElement>(`[data-contact-quick-focus="stop-list-${key}"]`)?.focus({ preventScroll: true });
+    render();
+    try {
+      const revised = await change({ contact: contactRef, email: listing.email, listed, expected_revision: listing.revision });
+      if (!isCurrent()) return;
+      stopList.addresses = stopList.addresses.map(row => row.email === revised.email ? revised : row);
+    } catch (err) {
+      if (!isCurrent()) return;
+      const fresh = await opts.contactGetCaller?.({ email: contactRef, include_mail_automation: true }).catch(() => undefined);
+      if (!isCurrent()) return;
+      if (fresh?.stop_list) stopList.addresses = fresh.stop_list;
+      if ((fresh?.stop_list?.find(row => row.email === listing.email)?.entry !== undefined) !== listed) {
+        stopList.feedback = { email: listing.email, text: errMessage(err) };
+        return;
+      }
+    } finally {
+      delete stopList.pending;
+      if (isCurrent() && contactDialog === null) render();
+    }
+  };
+
   const copyContactValue = async (key: string): Promise<void> => {
     const current = contactDetail;
     if (!current?.contact || loadingContactDetail || contactDialog !== null || activeTab !== 'contact') return;
@@ -21075,6 +24069,34 @@ export const bootstrapDataRoute = (
       focusRelationshipLink(memory_id);
     }
   };
+  const openContactInteraction = async (action: string, trigger: HTMLElement): Promise<void> => {
+    const detail = contactDetail, contact = detail?.contact, change = opts.contactInteractionChangeCaller;
+    if (!detail || !contact?.contact_id || contact.merged_into !== undefined || !change || contactInteractionDialog
+      || loadingContactDetail || contactDialog || activeLens !== 'data' || activeTab !== 'contact'
+      || contactActivity.email() !== detail.email || !contactActivity.canLogInteraction()) return;
+    const interaction = action === LOG_CONTACT_INTERACTION ? undefined
+      : contactActivity.interaction(trigger.getAttribute(CONTACT_INTERACTION_ID) ?? '');
+    if (action !== LOG_CONTACT_INTERACTION && !interaction) return;
+    const removal = action === REMOVE_CONTACT_INTERACTION && interaction;
+    const controller = new AbortController();
+    contactInteractionDialog = controller;
+    trigger.focus({ preventScroll: true });
+    const focusKey = trigger.getAttribute(CONTACT_ACTIVITY_FOCUS);
+    const options = { contactId: contact.contact_id, contactName: contactLabel(contact), change, now: opts.now ?? Date.now };
+    try {
+      const changed = await openContactInteractionDialog(doc,
+        removal ? { ...options, interaction: removal, remove: true }
+          : { ...options, ...(interaction ? { interaction } : {}), remove: false }, controller.signal);
+      if (disposed || contactInteractionDialog !== controller || contactDetail !== detail || activeTab !== 'contact') return;
+      const controls = [...routeRoot.querySelectorAll<HTMLElement>(`[${CONTACT_ACTIVITY_FOCUS}]`)];
+      const focus = changed && removal ? 'interaction-log' : focusKey;
+      controls.find(node => node.getAttribute(CONTACT_ACTIVITY_FOCUS) === focus)?.focus();
+      if (changed) void contactActivity.refresh(removal ? 'Interaction removed.' : interaction ? 'Changes saved.' : 'Interaction logged.');
+    } finally {
+      if (contactInteractionDialog === controller) contactInteractionDialog = undefined;
+    }
+  };
+
   /** D-325 P44 — Hide where an episode is cited: it leaves this page and every list,
    * and is named under Memory exclusions in Yours → Episodes, where it can come back. */
   const hideContactEpisode = async (id: string): Promise<void> => {
@@ -21082,7 +24104,7 @@ export const bootstrapDataRoute = (
     if (!current?.contact || !opts.contactEpisodeHideCaller || !opts.contactHistoryCaller) return;
     try {
       await opts.contactEpisodeHideCaller(id);
-      const history = await opts.contactHistoryCaller(current.contact.contact_id ?? current.contact.email);
+      const history = await opts.contactHistoryCaller(current.contact.contact_id ?? current.contact.email, contactActivity.canLogInteraction());
       if (disposed || contactDetail !== current) return;
       current.history = history; render();
       routeRoot.querySelector<HTMLElement>('[data-contact-proactive-history] h3')?.setAttribute('tabindex', '-1');
@@ -21151,7 +24173,7 @@ export const bootstrapDataRoute = (
       explorerRecords = savedFiles.snapshot().files.map(savedFileRecord);
     }
   };
-  const loadFileUsage = async (error?: string): Promise<void> => {
+  const loadFileUsage = async (error?: string, refreshVersion = false): Promise<void> => {
     const fileId = explorerDetail?.record_id;
     if (!fileId || !opts.fileUsageCaller || activeTab !== 'files') return;
     const generation = ++fileLifecycleGeneration;
@@ -21166,6 +24188,7 @@ export const bootstrapDataRoute = (
         error: previous?.rename && preview.can_rename === false ? 'This file is no longer saved in your library. You can copy your draft name or cancel.' : error,
         ...(previous?.rename ? { rename: { ...previous.rename, revision: preview.revision, original: preview.filename } } : {}) };
       if (previous?.rename) updateFileName(preview);
+      if (refreshVersion) applyFileVersionPreview(preview);
     } catch (failure) {
       if (disposed || generation !== fileLifecycleGeneration || activeTab !== 'files' || explorerDetail?.record_id !== fileId) return;
       fileLifecycle = retained?.rename
@@ -21338,6 +24361,39 @@ export const bootstrapDataRoute = (
           render();
         }
       } catch { /* The confirmed version stays visible. */ }
+    }
+  };
+  const checkOriginalFile = async (state: FileLifecyclePanelState, trigger: HTMLElement): Promise<void> => {
+    const call = opts.cloudFileUpdateCaller, usage = opts.fileUsageCaller;
+    const history = state.preview?.version_history;
+    if (!call || !usage || !history || !state.preview?.can_check_original || cloudFileReview || hasDataInFlightWork()) return;
+    const id = state.fileId, navigation = navigationGeneration;
+    const current = () => !disposed && activeLens === 'data' && activeTab === 'files' && navigationGeneration === navigation
+      && explorerSelectedSlug === SAVED_FILES_SLUG && explorerDetail?.record_id === id && fileLifecycle?.fileId === id;
+    if (!current()) return;
+    const review = { controller: new AbortController(), current };
+    cloudFileReview = review;
+    trigger.focus({ preventScroll: true });
+    try {
+      const result = await openCloudFileUpdate(doc, {
+        recordId: id, revision: history.revision, signal: review.controller.signal,
+        call: args => args.action === 'save' ? trackWorkMutation(call)(args) : call(args),
+      });
+      if (!current()) return;
+      if (result?.state === 'saved') {
+        await writeFileVersion(fileLifecycle!, 'upload-version', () => usage({ record_id: id }),
+          preview => preview.version_history?.current_version_key === result.version_key
+            || !!preview.version_history?.older.some(row => row.version_key === result.version_key), 'New file version saved.');
+      } else if (result?.state === 'current') {
+        fileLifecycleNotice = 'Already up to date.';
+        fileLifecycle = { ...fileLifecycle!, updateMode: undefined, error: undefined };
+        render();
+        routeRoot.querySelector<HTMLElement>('[data-file-lifecycle-notice]')?.focus({ preventScroll: true });
+      } else if (doc.activeElement === doc.body) {
+        routeRoot.querySelector<HTMLElement>('[data-action="file-update-check-original"]')?.focus({ preventScroll: true });
+      }
+    } finally {
+      if (cloudFileReview === review) cloudFileReview = undefined;
     }
   };
   const uploadFileVersion = async (file: File): Promise<void> => {
@@ -21536,7 +24592,7 @@ export const bootstrapDataRoute = (
     suspendContactActivity();
     if (recentSourceReturn?.record.kind === 'contact') { returnToRecentSourceSearch(); return; }
     if (contactSearchReturn) { returnToContactSearch(); return; }
-    const previewReturn = contactDetail.previewReturn;
+    const listReturn = contactDetail.listReturn;
     const activeElement = doc.activeElement as HTMLElement | null | undefined;
     const returnEmail =
       activeElement?.getAttribute?.(DATA_ROUTE_ACTION_ATTR)
@@ -21552,13 +24608,13 @@ export const bootstrapDataRoute = (
     // an error banner over a list that is fine.
     const { timeline: _t, contact_detail: _d, ...rest } = errors;
     errors = rest;
-    if (alreadyNavigated && previewReturn) dataHistory.adopt(dataAddress(previewReturn.hash, undefined));
+    if (alreadyNavigated && listReturn) dataHistory.adopt(dataAddress(listReturn.hash, undefined));
     else syncDataHash();
     render();
-    if (previewReturn) {
+    if (listReturn) {
       const host = workSearchScrollHost();
-      if (host) host.scrollTop = previewReturn.scrollTop;
-      focusContactList(previewReturn.email, CONTACT_PREVIEW_ACTION);
+      if (host) host.scrollTop = listReturn.scrollTop;
+      focusContactList(listReturn.email, listReturn.fromPreview ? CONTACT_PREVIEW_ACTION : undefined);
     } else if (returnEmail !== null) focusContactList(returnEmail);
   };
 
@@ -21716,19 +24772,22 @@ export const bootstrapDataRoute = (
     await refreshContactSources(loadGeneration);
   };
 
+  const clearContactImportError = (): void => {
+    const { contact_import: _cleared, ...rest } = errors;
+    errors = rest;
+  };
+
   const closeContactImport = (): void => {
     if (contactImport === null || contactImportMutationPending()) return;
     contactImport = null;
     contactImportSeq += 1;
-    const { contact_import: _cleared, ...rest } = errors;
-    errors = rest;
+    clearContactImportError();
     syncDataHash();
     render();
+    if (contactListPanel === 'more') focusContactTool('open-contact-import');
   };
 
-  /** D-205 #5c — read the picked file and PREVIEW it. The bytes are held in state so
-   *  `apply` re-sends the SAME text the plan was derived from — there is no server
-   *  state between the two rpcs, and the client cannot hand back a plan it edited. */
+  /** Hold the file text so apply can verify the same reviewed import. */
   const previewImportFile = async (file: File): Promise<void> => {
     const caller = opts.contactImportFilePreviewCaller;
     if (
@@ -21737,6 +24796,7 @@ export const bootstrapDataRoute = (
       || contactImportMutationPending()
     ) return;
     const previewSeq = ++contactImportFilePreviewSeq;
+    clearContactImportError();
     contactImport = {
       ...contactImport,
       file: {
@@ -21747,6 +24807,7 @@ export const bootstrapDataRoute = (
         // values landing at the TOP of the ladder, where the user's live CRM could
         // never correct them. Opting IN is the whole point of the review.
         apply_changes: false,
+        selected_updates: new Set(),
         occasions: {},
         busy: true,
         result: null,
@@ -21763,7 +24824,7 @@ export const bootstrapDataRoute = (
       ) return;
       contactImport = {
         ...contactImport,
-        file: { ...contactImport.file, text, plan, busy: false, occasions: Object.fromEntries((plan.occasions ?? []).map(date => [date.key, { key: date.key, selected: false, recurrence: date.existing?.recurrence ?? 'yearly', reminder_days: 7, ...(date.existing ? { expected_version: date.existing.version } : {}) }])) },
+        file: { ...contactImport.file, text, plan, busy: false, occasions: importOccasionOptions(plan) },
       };
     } catch (err) {
       if (
@@ -21787,11 +24848,16 @@ export const bootstrapDataRoute = (
       || currentFile.busy
       || currentFile.plan === null
     ) return;
-    const { text, apply_changes } = currentFile;
+    const { text, plan } = currentFile;
+    const apply_changes: ContactImportFileApplyChanges = plan.review_revision
+      ? { review_revision: plan.review_revision,
+          selected: importFileUpdates(plan).filter(update => currentFile.selected_updates.has(update.revision)) }
+      : currentFile.apply_changes;
     // Keep an exact owner identity as well as locking the visible controls. If
     // another route transition replaces the import state programmatically, the
     // old response must not graft its receipt onto that newer view.
     const applyingFile = { ...currentFile, busy: true };
+    clearContactImportError();
     contactImport = { ...contactImport, file: applyingFile };
     render();
     try {
@@ -21813,10 +24879,33 @@ export const bootstrapDataRoute = (
       render();
     } catch (err) {
       if (disposed || contactImport?.file !== applyingFile) return;
-      contactImport = { ...contactImport, file: { ...contactImport.file, busy: false } };
-      errors = { ...errors, contact_import: errMessage(err) };
+      let file = { ...applyingFile, busy: false };
+      let message = errMessage(err);
+      const preview = opts.contactImportFilePreviewCaller;
+      if (typeof apply_changes !== 'boolean' && classifyRpcError(err).code === 'resource_changed' && preview) {
+        try {
+          const fresh = await preview({ text });
+          if (disposed || contactImport?.file !== applyingFile) return;
+          const selected_updates = new Set(importFileUpdates(fresh).map(update => update.revision)
+            .filter(revision => currentFile.selected_updates.has(revision)));
+          file = { ...file, plan: fresh, apply_changes: false, selected_updates, occasions: importOccasionOptions(fresh, currentFile) };
+        } catch (refreshError) {
+          if (disposed || contactImport?.file !== applyingFile) return;
+          message = `${message} ${errMessage(refreshError)}`;
+        }
+      }
+      contactImport = { ...contactImport, file };
+      errors = { ...errors, contact_import: message };
       render();
     }
+  };
+
+  const setImportApplyChanges = (on: boolean): void => {
+    const file = contactImport?.file;
+    if (!contactImport || !file?.plan || contactImportFileApplyPending()) return;
+    contactImport = { ...contactImport, file: { ...file, apply_changes: !file.plan.review_revision && on,
+      selected_updates: new Set(on ? importFileUpdates(file.plan).map(update => update.revision) : []) } };
+    render();
   };
 
   const promoteSelectedContacts = async (): Promise<void> => {
@@ -21884,6 +24973,7 @@ export const bootstrapDataRoute = (
     errors = rest;
     syncDataHash();
     render();
+    if (contactListPanel === 'more') focusContactTool('open-contact-scan');
   };
 
   /** Run the detector now. Progress arrives out-of-band on the
@@ -22098,10 +25188,32 @@ export const bootstrapDataRoute = (
   const focusProjectTaskStatus = (): void => {
     routeRoot.querySelector<HTMLElement>('[data-project-focus="task-status"]')?.focus({ preventScroll: true });
   };
+  const closeFileTools = (tools: HTMLDetailsElement, restoreFocus = false): void => {
+    const sources = tools.querySelector<HTMLDetailsElement>(FILE_SOURCE_OPTIONS);
+    if (sources) sources.open = false;
+    tools.open = false;
+    if (restoreFocus) tools.querySelector('summary')?.focus({ preventScroll: true });
+  };
+
   const onClick = (ev: Event): void => {
-    if (activeTab === 'files' && fileBrowserBreakpoint?.matches) {
-      const sourceOptions = routeRoot.querySelector<HTMLDetailsElement>(`${FILE_SOURCE_OPTIONS}[open]`);
-      if (sourceOptions && !sourceOptions.contains(ev.target as Node)) sourceOptions.open = false;
+    if (activeLens === 'data' && activeTab === 'recently-deleted' && deletedWork.handleClick(ev)) return;
+    if (activeLens === 'data' && activeTab === 'files') {
+      const tools = routeRoot.querySelector<HTMLDetailsElement>(`${FILE_TOOLS_OPTIONS}[open]`);
+      if (tools) {
+        if (!tools.contains(ev.target as Node)) closeFileTools(tools);
+        else if ((ev.target as HTMLElement | null)?.closest?.('summary')?.parentElement === tools) {
+          const sources = tools.querySelector<HTMLDetailsElement>(`${FILE_SOURCE_OPTIONS}[open]`);
+          if (sources) sources.open = false;
+        }
+      }
+    }
+    if (activeTab === 'project' && projectWorkspaceBreakpoint?.matches) {
+      const actions = routeRoot.querySelector<HTMLDetailsElement>(`${PROJECT_ACTIONS_MENU}[open]`);
+      if (actions && !actions.contains(ev.target as Node)) actions.open = false;
+    }
+    if (activeLens === 'data' && isReceivedTab(activeTab)) {
+      const menu = routeRoot.querySelector<HTMLDetailsElement>(`[${FORM_RESPONSE_EXPORT_MENU_ATTR}][open]`);
+      if (menu && !menu.contains(ev.target as Node)) menu.open = false;
     }
     if (searchWriting() && (ev.target as Element | null)?.closest?.('button, a, summary')) {
       ev.preventDefault(); return;
@@ -22114,9 +25226,9 @@ export const bootstrapDataRoute = (
       && (ev.target as Element | null)?.closest?.('button, a, [data-action], [data-data-route-action]')) {
       ev.preventDefault(); workReminder.block(); return;
     }
-    if (workLinkedFrom.handleClick(ev) || recordLinkInsert.handleClick(ev) || workLinkPreviews.handleClick(ev)) return;
+    if (taskTime?.handleClick(ev) || taskScheduledTime.handleClick(ev) || workLinkedFrom.handleClick(ev) || recordLinkInsert.handleClick(ev) || workLinkPreviews.handleClick(ev)) return;
     if (activeLens === 'data' && activeTab === 'mail_fact') mailFacts.rememberLink(ev as MouseEvent, routeRoot);
-    const noteLink = (ev.target as HTMLElement | null)?.closest?.<HTMLAnchorElement>('a[data-task-note-link],a[data-note-note-link],a[data-task-repeat-link]');
+    const noteLink = (ev.target as HTMLElement | null)?.closest?.<HTMLAnchorElement>('a[data-task-note-link],a[data-note-note-link],a[data-task-repeat-link],a[data-task-commitment-link]');
     if (noteLink && (activeTab === 'task' && taskMode === 'read' || activeTab === 'note' && noteMode === 'read')) {
       const click = ev as MouseEvent;
       const source = workReaderLink(noteLink.getAttribute('href') ?? '', doc.defaultView?.location.href ?? '');
@@ -22134,6 +25246,11 @@ export const bootstrapDataRoute = (
     rememberContactActivity();
     const batchTarget = targetWithAttr(ev, DATA_ROUTE_ACTION_ATTR) ?? targetWithAttr(ev, SHARED_ACTION_ATTR);
     const batchAction = batchTarget?.getAttribute(DATA_ROUTE_ACTION_ATTR) ?? batchTarget?.getAttribute(SHARED_ACTION_ATTR);
+    if (batchTarget && activeLens === 'data' && activeTab === 'records'
+      && batchAction?.startsWith(RECORDS_RECIPE_BATCH_PREFIX)) {
+      recordsRecipeBatch.click(batchAction.slice(RECORDS_RECIPE_BATCH_PREFIX.length), batchTarget);
+      return;
+    }
     if (batchAction === 'mail-reminder-back') { ev.preventDefault(); returnToMailReminder(); return; }
     if (batchTarget && (batchAction?.startsWith('record-reminders-') || batchAction?.startsWith('reminders-'))
       && (ev.target as Element | null)?.closest?.('[data-work-linked-reminders]')) {
@@ -22149,6 +25266,9 @@ export const bootstrapDataRoute = (
         && (!hasDataInFlightWork() || workReminder.pending()) && (activeTab === 'task' && taskMode === 'read' || activeTab === 'commitment' && commitmentMode === 'read');
       if (record && (record._kind === 'task' || record._kind === 'commitment')) void workReminder.open(record, current);
       return;
+    }
+    if (batchTarget && (batchAction === LOG_CONTACT_INTERACTION || batchAction === EDIT_CONTACT_INTERACTION || batchAction === REMOVE_CONTACT_INTERACTION)) {
+      ev.preventDefault(); void openContactInteraction(batchAction, batchTarget); return;
     }
     if (activeLens === 'data' && activeTab === 'contact' && contactDetail && batchAction?.startsWith('contact-activity-')) {
       batchTarget?.focus({ preventScroll: true }); contactActivity.handleAction(batchAction); return;
@@ -22166,18 +25286,58 @@ export const bootstrapDataRoute = (
       batchTarget?.focus({ preventScroll: true }); mailBulk.handleAction(batchAction); return;
     }
     if (mailBulk.busy()) { ev.preventDefault(); focusMailBatch(); return; }
+    if (viewingAllInboxes() && batchTarget && batchAction?.startsWith(ALL_INBOXES_ACTION)) {
+      const action = batchAction.slice(ALL_INBOXES_ACTION.length);
+      if (action === 'open') {
+        const click = ev as MouseEvent;
+        if (click.ctrlKey || click.metaKey || click.shiftKey || click.altKey) return;
+        const key = batchTarget.getAttribute(ALL_INBOXES_FOCUS);
+        const row = allMailInboxes.snapshot().page?.rows.find(row => allInboxesRowKey(row.slug, row.record_id) === key);
+        if (!row || !key) return;
+        ev.preventDefault();
+        allInboxesReturn = { key, scrollTop: workSearchScrollHost()?.scrollTop ?? 0 };
+        allMailInboxes.cancel();
+        explorerSelectedSlug = row.slug;
+        explorerRecords = [];
+        void openExplorerRecord(row.record_id, true);
+      } else {
+        batchTarget.focus({ preventScroll: true });
+        if (action === 'unread') void allMailInboxes.toggleUnread();
+        else if (action === 'more') void allMailInboxes.more();
+        else if (action === 'refresh') {
+          pendingLoadPromise = explorerInstances.length === 0 && explorerError
+            ? refreshActive() : allMailInboxes.refresh();
+        }
+      }
+      return;
+    }
     if (activeLens === 'data' && activeTab === 'mail' && explorerDetail === null && batchAction?.startsWith('mail-inbox-')) {
+      if (batchAction === 'mail-inbox-filters') { setMailFiltersOpen(!mailFiltersOpen); return; }
       batchTarget?.focus({ preventScroll: true });
       if (batchAction !== 'mail-inbox-more') mailBulk.reset();
-      if (batchAction === 'mail-inbox-reset') { mailListScrollOverride = 0; void mailInbox.filter(defaultMailInboxFilters()); }
+      if (batchAction === 'mail-inbox-reset') {
+        mailListScrollOverride = 0;
+        if (dataSphere !== 'all') { dataSphere = 'all'; facetKey = ''; }
+        void mailInbox.filter(defaultMailInboxFilters());
+      }
       else if (batchAction === 'mail-inbox-more') void mailInbox.more();
       else if (batchAction === 'mail-inbox-retry') void mailInbox.retry();
-      else if (batchAction === 'mail-inbox-refresh') void mailInbox.refresh();
+      else if (batchAction === 'mail-inbox-refresh') {
+        void mailInbox.refresh();
+        void mailInbox.refreshLabels();
+      }
+      else if (batchAction === 'mail-inbox-return' && batchTarget?.getAttribute('disabled') === null) {
+        const navigation = navigationGeneration;
+        void mailInbox.returnNow(batchTarget.getAttribute('data-snoozed-record') ?? '').then(() => {
+          if (!disposed && navigationGeneration === navigation && explorerDetail === null)
+            routeRoot.querySelector<HTMLElement>('[data-mail-inbox-status]')?.focus({ preventScroll: true });
+        });
+      }
       return;
     }
     if (activeLens === 'data' && activeTab === 'files' && explorerSelectedSlug === SAVED_FILES_SLUG
       && batchAction?.startsWith(FILE_BATCH_ACTION)) {
-      if (fileBrowserBreakpoint?.matches) batchTarget?.focus({ preventScroll: true });
+      batchTarget?.focus({ preventScroll: true });
       fileBatch.handleAction(batchAction); return;
     }
     if (fileBatch.busy()) { ev.preventDefault(); focusFileBatch(); return; }
@@ -22236,9 +25396,94 @@ export const bootstrapDataRoute = (
     if (taskBulk.busy()) { focusTaskBatch(); return; }
     if (noteBulk.busy()) { focusNoteBatch(); return; }
     if (contactRecovery.busy()) return;
-    if (activeLens === 'data' && activeTab === 'task' && action === 'toggle-task-filters') {
-      taskFiltersOpen = !taskFiltersOpen; render();
-      routeRoot.querySelector<HTMLElement>('[data-action="toggle-task-filters"]')?.focus?.({ preventScroll: true });
+    if (action === 'check-booking-conflicts') {
+      const navigation = navigationGeneration;
+      const current = () => !disposed && navigation === navigationGeneration && activeLens === 'data'
+        && activeTab === 'booking' && workEntityState.dialog === null && canCheckBookingConflicts();
+      if (current() && !hasDataInFlightWork()) {
+        bookingCalendarConflicts.open(current, () =>
+          routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="check-booking-conflicts"]`)?.focus());
+      }
+      return;
+    }
+    if (action === 'import-note-markdown') {
+      const navigation = navigationGeneration;
+      const current = () => !disposed && navigation === navigationGeneration && activeLens === 'data'
+        && activeTab === 'note' && workEntityState.dialog === null && canImportNotes();
+      if (current() && !hasDataInFlightWork()) {
+        noteListPanel = null;
+        render();
+        focusNoteListToggle('more');
+        noteMarkdownImport.open(current, () => focusNoteListToggle('more'), () => { void refreshActive(true); });
+      }
+      return;
+    }
+    if (action === CALENDAR_BUSY_SHARE_ACTION) {
+      const navigation = navigationGeneration;
+      const current = () => !disposed && navigationGeneration === navigation && activeLens === 'data'
+        && activeTab === 'calendar' && explorerDetail === null && !calendarNeedsReply.isOpen() && !calendarCreateSurface.isOpen();
+      if (current() && !hasDataInFlightWork()) {
+        target.focus({ preventScroll: true });
+        calendarBusyShare.open(calendarAgenda.snapshot().zone, current,
+          () => routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${CALENDAR_BUSY_SHARE_ACTION}"]`)?.focus());
+      }
+      return;
+    }
+    if (action === CALENDAR_LINKED_TIME_ACTION) {
+      const navigation = navigationGeneration;
+      const current = () => !disposed && navigation === navigationGeneration && activeLens === 'data'
+        && activeTab === 'calendar' && explorerDetail === null && !calendarNeedsReply.isOpen() && !calendarCreateSurface.isOpen();
+      if (current() && !hasDataInFlightWork()) {
+        target.focus({ preventScroll: true });
+        calendarLinkedTime.open(
+          current,
+          () => { void calendarAgenda.refresh({ silent: true }); },
+          () => routeRoot.querySelector<HTMLElement>(`[${AGENDA_FOCUS}="${CALENDAR_LINKED_TIME_ACTION}"]`)?.focus({ preventScroll: true }),
+        );
+      }
+      return;
+    }
+    if (action === 'calendar-import-events') {
+      const navigation = navigationGeneration;
+      const current = () => !disposed && navigation === navigationGeneration && activeLens === 'data'
+        && activeTab === 'calendar' && explorerDetail === null && !calendarNeedsReply.isOpen();
+      if (current() && canImportCalendar() && !calendarCreateSurface.isOpen() && !hasDataInFlightWork()) {
+        target.focus({ preventScroll: true });
+        calendarImportDialog.open(calendarAgenda.snapshot().zone, current, ({ added, updated, first }) => {
+          const day = calendarDateIn(first.start_at, first.is_all_day ? 'UTC' : calendarAgenda.snapshot().zone);
+          calendarAgenda.showDay(day, RESERVED_LOCAL_CALENDAR_SLUG, { refresh: true });
+          calendarImportNotice = [
+            added ? `${added} ${added === 1 ? 'event' : 'events'} added to your Recued calendar.` : '',
+            updated ? `${updated} ${updated === 1 ? 'event' : 'events'} updated on your Recued calendar.` : '',
+          ].filter(Boolean).join(' ');
+          render();
+          routeRoot.querySelector<HTMLElement>('[data-calendar-import-notice]')?.focus({ preventScroll: true });
+        });
+      }
+      return;
+    }
+    if (activeLens === 'data' && activeTab === 'note' && (action === 'toggle-note-filters' || action === 'toggle-note-more')) {
+      const panel = action === 'toggle-note-filters' ? 'filters' : 'more';
+      noteListPanel = noteListPanel === panel ? null : panel;
+      render();
+      focusNoteListToggle(panel);
+      return;
+    }
+    if (activeLens === 'data' && isScopedWorkList(activeTab) && action === `toggle-${activeTab}-filters`) {
+      if (activeTab === 'commitment') reopenCommitmentFilters = false;
+      scopedFiltersOpen[activeTab] = !scopedFiltersOpen[activeTab];
+      render();
+      focusScopedWorkFilters(activeTab);
+      return;
+    }
+    if (activeLens === 'data' && activeTab === 'task' && (action === 'toggle-task-filters' || action === 'toggle-task-selection')) {
+      if (action === 'toggle-task-filters') taskFiltersOpen = !taskFiltersOpen;
+      else {
+        if (taskSelectionOpen) taskBulk.reset();
+        taskSelectionOpen = !taskSelectionOpen;
+      }
+      render();
+      focusTaskListToggle(action);
       return;
     }
     if (activeLens === 'data' && activeTab === 'contact' && contactScan && action.startsWith(MERGE_RECOVERY_PREFIX)) {
@@ -22464,6 +25709,14 @@ export const bootstrapDataRoute = (
       closeMemoryDetail();
       return;
     }
+    if (action === MEMORY_TOOLS_ACTION) {
+      if (!memoryExporting && memoryFilteringOrigin === null) {
+        memoryToolsOpen = !memoryToolsOpen;
+        render();
+        focusMemoryImportAction(MEMORY_TOOLS_ACTION);
+      }
+      return;
+    }
     if (action === MEMORY_EXPORT_ACTION) {
       void exportMemory();
       return;
@@ -22536,9 +25789,28 @@ export const bootstrapDataRoute = (
       if (!recordsNavigationLocked && !recordsState.loading) customerDecisionWatch.open();
       return;
     }
-    if (action === RECORDS_IMPORT_OPEN || action === RECORDS_IMPORT_RETRY) {
+    if (action === DOCUMENT_UPLOAD_ACTION) {
+      if (!recordsNavigationLocked && !recordsState.loading) documentUploadDialog.open();
+      return;
+    }
+    if (action === DOCUMENT_EXPIRING_ACTION) {
+      if (!recordsNavigationLocked && !recordsState.loading) documentExpiryDialog.open();
+      return;
+    }
+    if (action === DOCUMENT_CHECKLIST_ACTION) {
+      if (!recordsNavigationLocked && !recordsState.loading) documentChecklistDialog.open();
+      return;
+    }
+    if (action === DOCUMENT_MONTHLY_BOARD_ACTION || action === DOCUMENT_MONTHLY_SETUP_ACTION) {
+      if (recordsNavigationLocked || recordsState.loading) return;
+      const target = action === DOCUMENT_MONTHLY_SETUP_ACTION ? currentDocumentIntakeTarget('request') : undefined;
+      if (target !== null) monthlyDocumentDialog.open(action, target);
+      return;
+    }
+    if (action === RECORDS_IMPORT_OPEN || action === RECORDS_IMPORT_RETRY || action === RECORDS_IMPORT_UNDO) {
       if (recordsNavigationLocked || recordsState.loading) return;
       if (action === RECORDS_IMPORT_RETRY) void recordsImport.retry();
+      else if (action === RECORDS_IMPORT_UNDO) recordsImport.openUndo();
       else recordsImport.open(target.getAttribute(RECORDS_IMPORT_RECIPE_ATTR) ?? '');
       return;
     }
@@ -22559,6 +25831,26 @@ export const bootstrapDataRoute = (
       ev.preventDefault();
       if (!recordsNavigationLocked) applyRecordsView(action === 'records-reset-view' ? 'reset'
         : action === 'records-clear-filters' ? 'clear-filters' : 'apply');
+      return;
+    }
+    if (action === RECORDS_OPEN_GROUP_ACTION || action === RECORDS_CLOSE_GROUP_ACTION) {
+      if (recordsNavigationLocked || recordsState.loading || recordsViewHasDraft(recordsState) || hasRecordsInFlightWork()) return;
+      const groups = recordsState.groupCounts?.groups ?? [];
+      if (action === RECORDS_OPEN_GROUP_ACTION) {
+        const key = target.getAttribute(RECORDS_GROUP_KEY_ATTR);
+        const group = groups.find(group => JSON.stringify(group.key) === key);
+        if (!group || recordsState.selectedGroup) return;
+        recordsState = { ...recordsState, selectedGroup: { key: group.key } };
+        pendingLoadPromise = loadRecordsPage();
+        focusRecordsAction(RECORDS_CLOSE_GROUP_ACTION);
+      } else if (recordsState.selectedGroup) {
+        const previous = JSON.stringify(recordsState.selectedGroup.key);
+        recordsState = { ...recordsState, selectedGroup: null };
+        pendingLoadPromise = loadRecordsPage();
+        if (!focusRecordsAction(RECORDS_OPEN_GROUP_ACTION, RECORDS_GROUP_KEY_ATTR, previous)) {
+          focusRecordsAction('records-first-page');
+        }
+      }
       return;
     }
     if (action === 'records-next-page' || action === 'records-prev-page' || action === 'records-first-page') {
@@ -22586,6 +25878,10 @@ export const bootstrapDataRoute = (
       if (id !== null) void openRecordsRecord(id, (ev as MouseEvent).detail > 0 ? 'pointer' : 'keyboard');
       return;
     }
+    if (action === RECORDS_RELATED_OPEN_ACTION) {
+      if (!recordsNavigationLocked) void openRecordsRelated(target);
+      return;
+    }
     if (action === RECORDS_OPEN_REFERENCE_ACTION) {
       if (recordsNavigationLocked) return;
       const kind = target.getAttribute(RECORDS_KIND_ATTR);
@@ -22602,7 +25898,7 @@ export const bootstrapDataRoute = (
       if (recordsNavigationLocked) return;
       recordsState = { ...recordsState, deletePending: true, error: undefined };
       render();
-      focusRecordsAction(RECORDS_CONFIRM_DELETE_ACTION);
+      if (!focusRecordsAction(RECORDS_MOVE_TO_TRASH_ACTION)) focusRecordsAction(RECORDS_CONFIRM_DELETE_ACTION);
       return;
     }
     if (action === RECORDS_CANCEL_DELETE_ACTION) {
@@ -22612,9 +25908,17 @@ export const bootstrapDataRoute = (
       focusRecordsAction(RECORDS_DELETE_RECORD_ACTION);
       return;
     }
-    if (action === RECORDS_CONFIRM_DELETE_ACTION) {
+    if (action === RECORDS_CONFIRM_DELETE_ACTION || action === RECORDS_MOVE_TO_TRASH_ACTION) {
       if (recordsState.retiringEventBusy || recordsState.purging) return;
-      void confirmRecordsDelete();
+      void confirmRecordsDelete(action === RECORDS_MOVE_TO_TRASH_ACTION);
+      return;
+    }
+    if (action === RECORDS_DUPLICATES_OPEN_ACTION) {
+      if (!recordsNavigationLocked && !recordsState.loading) void openDuplicateReview(target);
+      return;
+    }
+    if (action === RECORDS_TRASH_OPEN_ACTION) {
+      if (!recordsNavigationLocked && !recordsState.loading) void openRecordsTrash(target);
       return;
     }
     if (action === RECORDS_EXPORT_PACK_ACTION) {
@@ -22637,14 +25941,24 @@ export const bootstrapDataRoute = (
       if (recordsState.selectedKind !== null) void exportRecords('csv', recordsState.selectedKind);
       return;
     }
+    if (action === RECORDS_HISTORY_OPEN_ACTION) {
+      ev.preventDefault();
+      if (!recordsNavigationLocked) void openRecordsHistory(target);
+      return;
+    }
+    if (action === RECORDS_REVIEW_CHANGE_ACTION) {
+      ev.preventDefault();
+      if (!recordsNavigationLocked) void openRecordsChangeReview(target);
+      return;
+    }
     if (action === RECORDS_REFRESH_CHANGES_ACTION) {
       if (recordsNavigationLocked) return;
-      void refreshRecordsChanges();
+      pendingLoadPromise = refreshRecordsChanges();
       return;
     }
     if (action === RECORDS_MARK_REVIEWED_ACTION) {
       if (recordsNavigationLocked) return;
-      void markRecordsReviewed();
+      pendingLoadPromise = markRecordsReviewed();
       return;
     }
     if (action === RECORDS_TOGGLE_CHANGES_ACTION) {
@@ -22752,6 +26066,23 @@ export const bootstrapDataRoute = (
     // deferred continuation can't reinterpret the click under a tab the user
     // switched to meanwhile. The record detail is set synchronously (the button
     // paints at once); the async `collection.get` is `explorerSeq`-guarded.
+    if (action.startsWith(NEEDS_REPLY_ACTION)) {
+      if (action === NEEDS_REPLY_OPEN) openCalendarNeedsReply();
+      else if (activeLens === 'data' && activeTab === 'calendar' && explorerDetail === null && calendarNeedsReply.isOpen()) {
+        const choice = action.slice(NEEDS_REPLY_ACTION.length);
+        if (choice === 'back') {
+          calendarNeedsReply.close();
+          pendingCalendarAgendaRestore = { key: NEEDS_REPLY_OPEN, scrollTop: 0 };
+          pendingLoadPromise = refreshCalendarAgenda(true);
+        } else if (choice === 'refresh') pendingLoadPromise = calendarNeedsReply.refresh();
+        else if (choice === 'more') pendingLoadPromise = calendarNeedsReply.more();
+        else if (choice === 'review') {
+          const selected = calendarNeedsReply.select(target.getAttribute('data-calendar-invitation-id') ?? '');
+          if (selected) void openCalendarAgendaEvent(selected.item.slug, selected.item.record_id, NEEDS_REPLY_HEADING, selected.position);
+        }
+      }
+      return;
+    }
     if (action === COLLECTION_RETRY_ACTION) {
       void retryExplorer();
       return;
@@ -22762,7 +26093,7 @@ export const bootstrapDataRoute = (
     }
     if (action === COLLECTION_SELECT_INSTANCE_ACTION) {
       const slug = target.getAttribute(COLLECTION_INSTANCE_SLUG_ATTR);
-      if (activeTab === 'files' && fileBrowserBreakpoint?.matches) target.focus({ preventScroll: true });
+      if (activeTab === 'files') target.focus({ preventScroll: true });
       if (slug !== null) void selectExplorerInstance(slug);
       return;
     }
@@ -22772,11 +26103,19 @@ export const bootstrapDataRoute = (
       return;
     }
     if (action === 'file-open-details') {
-      const id = target.getAttribute('data-file-details-id'); if (id) void openExplorerRecord(id); return;
+      const id = target.getAttribute('data-file-details-id');
+      if (id) {
+        target.focus({ preventScroll: true });
+        void openExplorerRecord(id);
+      }
+      return;
     }
     if (action === COLLECTION_OPEN_RECORD_ACTION) {
       const recordId = target.getAttribute(COLLECTION_RECORD_ID_ATTR);
-      if (activeTab === 'mail') target.focus({ preventScroll: true });
+      if (activeTab === 'mail' || (isSingleCollectionTab(activeTab) && workListReaderBreakpoint?.matches)) {
+        target.focus({ preventScroll: true });
+      }
+      if (isSingleCollectionTab(activeTab) && explorerDetail?.record_id === recordId) return;
       const agendaSource = target.getAttribute(AGENDA_SOURCE), agendaKey = target.getAttribute(AGENDA_FOCUS);
       if (activeTab === 'calendar' && explorerDetail === null && agendaSource && agendaKey && recordId) {
         void openCalendarAgendaEvent(agendaSource, recordId, agendaKey);
@@ -22784,6 +26123,7 @@ export const bootstrapDataRoute = (
       return;
     }
     if (action === COLLECTION_DETAIL_CLOSE_ACTION) {
+      if (isSingleCollectionTab(activeTab) && workListReaderBreakpoint?.matches) target.focus({ preventScroll: true });
       closeExplorerDetail();
       return;
     }
@@ -23407,6 +26747,16 @@ export const bootstrapDataRoute = (
       if (key) void copyContactValue(key);
       return;
     }
+    if (action === 'change-contact-mail-automation') {
+      const key = target.getAttribute('data-contact-quick-key');
+      if (key) void changeContactMailAutomation(key);
+      return;
+    }
+    if (action === 'change-contact-stop-list') {
+      const key = target.getAttribute('data-contact-quick-key');
+      if (key) void changeContactStopList(key);
+      return;
+    }
     if (action === 'download-contact-vcard') { downloadContact(); return; }
     if (action === 'chat-about-contact') {
       const contact = contactDetail?.contact;
@@ -23432,6 +26782,21 @@ export const bootstrapDataRoute = (
       if (contactDetail?.work) { delete contactDetail.work.preparation; delete contactDetail.work.busy; }
       const email = target.getAttribute(DATA_ROUTE_CONTACT_EMAIL_ATTR);
       if (email !== null) void openContactEmail(email);
+      return;
+    }
+    if (action === 'toggle-contact-filters' || action === 'toggle-contact-more') {
+      const panel = action === 'toggle-contact-filters' ? 'filters' : 'more';
+      contactListPanel = contactListPanel === panel ? null : panel;
+      render();
+      focusContactTool(action);
+      return;
+    }
+    if (action === 'open-contact-recipient-groups') {
+      const navigation = navigationGeneration;
+      contactRecipientGroups.open(() => !disposed && activeLens === 'data' && activeTab === 'contact'
+        && navigation === navigationGeneration && contactDialog === null && contactDetail === null
+        && contactScan === null && contactImport === null,
+      () => focusContactTool('open-contact-recipient-groups'));
       return;
     }
     if (action === 'hide-contact-episode') {
@@ -23463,8 +26828,14 @@ export const bootstrapDataRoute = (
     }
     if (action === 'open-contact-detail') {
       const email = target.getAttribute(DATA_ROUTE_CONTACT_EMAIL_ATTR);
-      if (target.closest?.(`[${CONTACT_PREVIEW_ATTR}]`)) focusListTarget(target);
-      if (email !== null) void openContactDetail(email);
+      if (email === null) return;
+      const fromPreview = target.closest?.(`[${CONTACT_PREVIEW_ATTR}]`) != null;
+      const fromList = fromPreview || target.closest?.(`[${DATA_ROUTE_CONTACT_ROW_ATTR}]`) != null;
+      const origin = fromList
+        ? { hash: dataHistory.current().hash, email, scrollTop: workSearchScrollHost()?.scrollTop ?? 0, fromPreview }
+        : undefined;
+      if (fromList) focusListTarget(target);
+      void openContactDetail(email, fromList, undefined, origin);
       return;
     }
     if (action === 'load-more-contacts') {
@@ -23484,11 +26855,28 @@ export const bootstrapDataRoute = (
       });
       return;
     }
+    if (activeLens === 'data' && isReceivedTab(activeTab)) {
+      if (action === 'toggle-form-response-filters') {
+        formResponseFiltersOpen = !formResponseFiltersOpen;
+        render();
+        focusListTarget(routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="toggle-form-response-filters"]`));
+        return;
+      }
+      if (action === 'clear-form-response-filters') {
+        applyFormResponseFilters(EMPTY_FORM_RESPONSE_FILTERS);
+        focusListTarget(routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="toggle-form-response-filters"]`));
+        return;
+      }
+      if (action === 'retry-form-response-list') {
+        pendingLoadPromise = refreshActive();
+        return;
+      }
+    }
     if (action === 'open-form-response') {
       const submissionId = target.getAttribute(DATA_ROUTE_FORM_RESPONSE_ID_ATTR);
       if (!submissionId || savingFormResponse || formResponseRunModal) return;
       if (formResponseDiscard) { focusFormResponseDiscardGuard(); return; }
-      const fromList = activeLens === 'data' && activeTab === 'form_response' && workListReaderBreakpoint?.matches === true
+      const fromList = activeLens === 'data' && isReceivedTab(activeTab)
         && target.closest?.('.data-form-response-workspace-list') != null;
       if (fromList) {
         if (submissionId === formResponseDetailId && loadingFormResponseDetail) return;
@@ -23497,7 +26885,7 @@ export const bootstrapDataRoute = (
           return;
         }
         if (hasUnsavedFormResponseEditor()) { showFormResponseDiscardGuard({ kind: 'row', id: submissionId }); return; }
-        target.focus({ preventScroll: true });
+        focusListTarget(target);
       }
       void openFormResponse(submissionId, fromList);
       return;
@@ -23572,7 +26960,7 @@ export const bootstrapDataRoute = (
       return;
     }
     if (action === 'load-more-form-responses') {
-      if (formResponseLoadMoreQueued || loadingMoreFormResponses || savingFormResponse || formResponseDiscard) return;
+      if (formResponseLoadMoreQueued || loadingMoreFormResponses || savingFormResponse || formResponseDiscard || filteringFormResponses) return;
       formResponseLoadMoreQueued = true;
       if (doc.activeElement === target && isReceivedTab(activeTab)) {
         pendingFormResponseLoadMoreFocus = true;
@@ -23637,12 +27025,8 @@ export const bootstrapDataRoute = (
       return;
     }
     if (action === 'contact-import-file-toggle-changes') {
-      if (contactImport?.file == null || contactImportFileApplyPending()) return;
-      contactImport = {
-        ...contactImport,
-        file: { ...contactImport.file, apply_changes: !contactImport.file.apply_changes },
-      };
-      render();
+      setImportApplyChanges((target as HTMLInputElement).checked);
+      routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="contact-import-file-toggle-changes"]`)?.focus();
       return;
     }
     if (action === 'contact-import-file-clear') {
@@ -23794,6 +27178,25 @@ export const bootstrapDataRoute = (
     if (action === 'file-preview') {
       previewCurrentFile(); return;
     }
+    if (action === 'file-keep-offline') {
+      const selection = savedOfflineFileSelection(explorerDetail?.record);
+      if (activeTab === 'files' && opts.onKeepFileOffline && selection) {
+        offlineFileVisit?.abort.abort();
+        const abort = new AbortController();
+        offlineFileVisit = { id: selection.record_id, abort };
+        target.focus({ preventScroll: true });
+        opts.onKeepFileOffline(selection, abort.signal);
+      }
+      return;
+    }
+    if (action === 'file-ask-in-chat') {
+      const record = explorerDetail?.record;
+      if (activeTab !== 'files' || !record) return;
+      const context = connectedPdfContextOf({ recordId: record.record_id, selectionRevision: record.hot_fields.connected_pdf_revision,
+        name: String(record.hot_fields.filename ?? '').replace(/[\u0000-\u001f\u007f]/gu, ' ').trim().slice(0, 512) || 'Connected PDF' });
+      if (context) opts.onAskConnectedPdf?.(context);
+      return;
+    }
     if (action === 'file-use-in-chat') {
       const fileId = explorerDetail?.record_id;
       if (!fileId || activeTab !== 'files' || !opts.fileChatCallers || !opts.onUseFileInChat) return;
@@ -23804,6 +27207,44 @@ export const bootstrapDataRoute = (
       }).finally(() => {
         if (fileChatAbort === abort) { fileChatAbort = null; fileChatRecord = null; }
       });
+      return;
+    }
+    if (action === 'file-recipe-batches') {
+      const tools = target.closest<HTMLDetailsElement>(FILE_TOOLS_OPTIONS);
+      if (tools) closeFileTools(tools, true);
+      fileRecipeBatches.openHistory(() => !disposed && activeLens === 'data' && activeTab === 'files'
+        && explorerSelectedSlug === SAVED_FILES_SLUG && explorerDetail === null);
+      return;
+    }
+    if (action === 'file-active-download-links') {
+      if (fileBatch.busy()) return;
+      const current = () => !disposed && activeLens === 'data' && activeTab === 'files'
+        && explorerSelectedSlug === SAVED_FILES_SLUG && explorerDetail === null;
+      const tools = target.closest<HTMLDetailsElement>(FILE_TOOLS_OPTIONS);
+      if (tools) closeFileTools(tools, true);
+      activeFileDownloadLinks.open(current, () =>
+        routeRoot.querySelector<HTMLElement>(`${FILE_TOOLS_OPTIONS} > summary`)?.focus({ preventScroll: true }),
+      id => { void openExplorerRecord(id, true); });
+      return;
+    }
+    if (action === 'file-download-links') {
+      const fileId = fileLifecycle?.fileId;
+      const history = fileLifecycle?.preview?.version_history;
+      if (!fileId || !history || fileLifecycle?.busy) return;
+      const current = () => !disposed && activeLens === 'data' && activeTab === 'files'
+        && explorerSelectedSlug === SAVED_FILES_SLUG && explorerDetail?.record_id === fileId;
+      fileDownloadLinks.open(fileId, history, current, () =>
+        routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="file-download-links"]`)?.focus());
+      return;
+    }
+    if (action === 'file-compare-versions') {
+      const fileId = fileLifecycle?.fileId;
+      const history = fileLifecycle?.preview?.version_history;
+      if (!fileId || !history || fileLifecycle?.busy || fileLifecycle?.rename || fileLifecycle?.updateMode) return;
+      const current = () => !disposed && activeLens === 'data' && activeTab === 'files'
+        && explorerSelectedSlug === SAVED_FILES_SLUG && explorerDetail?.record_id === fileId;
+      fileVersionCompare.open(fileId, history, current, () =>
+        routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="file-compare-versions"]`)?.focus());
       return;
     }
     if (action === 'file-rename' && fileLifecycle?.preview?.can_rename && !fileLifecycle.busy && opts.fileRenameCaller) {
@@ -23842,6 +27283,23 @@ export const bootstrapDataRoute = (
       }, target);
       else if (action === 'file-version-download' && version) pendingLoadPromise = downloadFile(version.file_id);
       else if (action === 'file-version-history') { fileLifecycle = { ...current, historyOpen: !current.historyOpen }; render(); }
+      else if (action === FILE_VERSION_REQUEST_ACTION && current.preview.can_request_version && opts.fileUsageCaller) {
+        const id = current.fileId;
+        const currentFile = () => !disposed && activeLens === 'data' && activeTab === 'files'
+          && explorerSelectedSlug === SAVED_FILES_SLUG && explorerDetail?.record_id === id;
+        fileVersionRequest.open(id, {
+          current: currentFile,
+          restoreFocus: () => routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${FILE_VERSION_REQUEST_ACTION}"]`)?.focus(),
+          accepted: versionKey => {
+            const state = fileLifecycle;
+            if (!currentFile() || !state || state.fileId !== id) return;
+            pendingLoadPromise = writeFileVersion(state, 'upload-version', () => opts.fileUsageCaller!({ record_id: id }),
+              preview => preview.version_history?.current_version_key === versionKey
+                || !!preview.version_history?.older.some(row => row.version_key === versionKey), 'New file version saved.');
+          },
+        });
+      }
+      else if (action === 'file-update-check-original') { pendingLoadPromise = checkOriginalFile(current, target); }
       else if (action === 'file-update-open' || action === 'file-update-add' || action === 'file-update-replace' || action === 'file-update-cancel') {
         const mode = action === 'file-update-open' ? 'choose' : action === 'file-update-add' ? 'add_version'
           : action === 'file-update-replace' ? 'replace_current' : undefined;
@@ -23849,17 +27307,19 @@ export const bootstrapDataRoute = (
         fileLifecycle = { ...current, updateMode: mode, error: undefined, confirmDelete: false, versionDelete: undefined };
         render();
         const focusAction = mode === 'choose' ? 'file-update-add' : mode ? 'file-update-input' : 'file-update-open';
-        routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${focusAction}"]`)?.focus();
+        (routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${focusAction}"]`)
+          ?? routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${FILE_VERSION_REQUEST_ACTION}"]`))?.focus();
       }
       return;
     }
     if (action === 'file-usage') { if (!fileLifecycle?.busy) pendingLoadPromise = loadFileUsage(); return; }
-    if (action === 'file-toggle-archived') {
-      if (!beforeLeaveFileRename()) return;
-      if (fileBrowserBreakpoint?.matches) target.focus({ preventScroll: true });
+    if (action === 'file-show-current' || action === 'file-show-archived') {
+      const archived = action === 'file-show-archived';
+      if (archived === showArchivedFiles || !beforeLeaveFileRename()) return;
+      target.focus({ preventScroll: true });
       fileBatch.reset();
       savedFiles.cancel();
-      showArchivedFiles = !showArchivedFiles; fileLifecycle = undefined; fileLifecycleGeneration++;
+      showArchivedFiles = archived; fileLifecycle = undefined; fileLifecycleGeneration++;
       pendingLoadPromise = loadExplorer('files').then(() => { if (!disposed) render(); }); return;
     }
     if (action === 'file-delete' || action === 'file-delete-cancel') {
@@ -23920,6 +27380,71 @@ export const bootstrapDataRoute = (
       if (projectWork && canEditProject(projectWork.project)) void openEditWorkEntityDialog('project', projectWork.project.id, 'edit');
       return;
     }
+    if (action === 'project-replan') {
+      openProjectReplan();
+      return;
+    }
+    if (action === 'project-work-hold') {
+      const project = projectWork?.project;
+      if (!project || hasDataInFlightWork() || pendingWorkEntityDialogOpen || !canHoldProjectWork(project)) return;
+      const current = () => !disposed && activeLens === 'data' && activeTab === 'project'
+        && projectWork?.project.id === project.id && projectWork.project.created_at === project.created_at
+        && workEntityState.dialog?.entity_id === project.id && !projectEditing;
+      target.focus({ preventScroll: true });
+      projectWorkHoldDialog.open(project, current, {
+        canReplan: canReplanProject(project),
+        restoreFocus: () => focusProjectAttention('work-hold'),
+        finished: (_receipt, replan) => {
+          pendingLoadPromise = openEditWorkEntityDialog('project', project.id, 'read', true).then(() => {
+            if (!current()) return;
+            if (replan) openProjectReplan(); else focusProjectAttention('work-hold');
+          });
+        },
+      });
+      return;
+    }
+    if (action === 'project-compare-dates') {
+      const project = projectWork?.project;
+      const get = opts.workEntityGetCaller;
+      if (!project || !get || hasDataInFlightWork() || pendingWorkEntityDialogOpen || !canCompareProjectDates(project)) return;
+      const current = () => !disposed && activeLens === 'data' && activeTab === 'project'
+        && projectWork?.project.id === project.id && projectWork.project.created_at === project.created_at
+        && workEntityState.dialog?.entity_id === project.id && !projectEditing;
+      projectDatePlanDialog.open({
+        project, current,
+        readTask: async change => {
+          const result = await get({ kind: 'task', id: change.task_id });
+          const task = result.entity;
+          if (task?._kind !== 'task' || task.id !== change.task_id || task.created_at !== change.task_created_at
+            || task.source_id !== RECUED_BUILTIN_SOURCE_ID('task') || task.sync_state !== 'live' || task.deleted_at != null || task.pending_write) {
+            throw new Error('This task changed. Reopen the comparison to check the current plan.');
+          }
+          return result;
+        },
+        openTask: (change, result) => { void openVerifiedProjectItem('task', change.task_id, result, 'compare-dates'); },
+        restoreFocus: () => focusProjectAttention('compare-dates'),
+      });
+      return;
+    }
+    if (action === 'project-closeout') {
+      const original = projectWork;
+      if (!original || hasDataInFlightWork() || pendingWorkEntityDialogOpen || !canCloseoutProject(original.project)
+        || !opts.workEntityGetCaller || !mailMessageSurface.beforeLeave()) return;
+      const current = () => !disposed && activeLens === 'data' && activeTab === 'project' && projectWork === original
+        && workEntityState.dialog?.entity_id === original.project.id && !projectEditing;
+      projectCloseoutDialog.open({
+        project: original.project,
+        current,
+        listProjects: opts.workEntityListCaller,
+        get: opts.workEntityGetCaller,
+        openItem: (item, response) => { void openVerifiedProjectItem(item.kind, item.id, response, 'closeout'); },
+        completed: () => {
+          pendingLoadPromise = openEditWorkEntityDialog('project', original.project.id, 'read', true);
+        },
+        restoreFocus: () => focusProjectAttention('closeout'),
+      });
+      return;
+    }
     if (action === 'project-copy') {
       const original = projectWork;
       if (!original || hasDataInFlightWork() || !canCopyProject(original.project)) return;
@@ -23931,6 +27456,58 @@ export const bootstrapDataRoute = (
           if (!disposed && activeTab === 'project' && projectWork?.project.id === result.project_id) await refreshActive(true);
         })();
       }, () => focusProjectAttention('copy-project'));
+      return;
+    }
+    if (action === 'project-conversations-open') {
+      void openProjectConversations();
+      return;
+    }
+    if (action === 'project-files-open') {
+      const work = projectWork;
+      if (work) openWorkFiles({
+        kind: 'project', title: work.project.title,
+        address: { project_id: work.project.id, project_created_at: work.project.created_at },
+      }, opts.projectFilesCallers, target, () => activeTab === 'project' && projectWork === work
+        && workEntityState.dialog?.entity_id === work.project.id && !projectEditing, () => focusProjectAttention('files'));
+      return;
+    }
+    if (action === 'project-time-open' || action === 'project-time-forecast') {
+      const work = projectWork;
+      const read = opts.projectTimeCaller, get = opts.workEntityGetCaller, estimate = opts.projectTimeEstimateCaller;
+      const forecast = action === 'project-time-forecast';
+      if (!work || !read || !get || projectTimeVisit || hasDataInFlightWork() || !canOpenProjectTime(work.project)
+        || forecast && (!estimate || !work.timeBudget?.totals?.forecast)) return;
+      const navigation = navigationGeneration;
+      const current = () => !disposed && activeLens === 'data' && activeTab === 'project' && projectWork === work
+        && workEntityState.dialog?.entity_id === work.project.id && !pendingWorkEntityDialogOpen && !projectEditing
+        && navigationGeneration === navigation;
+      if (!current()) return;
+      const visit = { abort: new AbortController(), current, refreshForecast: undefined as (() => void) | undefined };
+      projectTimeVisit = visit;
+      target.focus({ preventScroll: true });
+      const signal = visit.abort.signal;
+      const panel = forecast && estimate
+        ? openProjectForecastDialog(doc, work.project, {
+          read, get, estimate: trackWorkMutation(estimate), signal,
+          updated: result => { if (current()) work.adoptTimeBudget(result); },
+        })
+        : { result: openProjectTimeDialog(doc, work.project, { read, get, now: (opts.now ?? Date.now)(), signal }) };
+      if ('refreshForecast' in panel) visit.refreshForecast = panel.refreshForecast;
+      const focus = forecast ? 'time-forecast' : 'logged-time';
+      void panel.result.then(response => {
+        if (projectTimeVisit !== visit) return;
+        projectTimeVisit = undefined;
+        if (!current()) return;
+        if (response?.entity?._kind === 'task') return openVerifiedProjectItem('task', response.entity.id, response, focus);
+        if (doc.activeElement === doc.body) focusProjectAttention(focus);
+      });
+      return;
+    }
+    if (action === 'project-time-budget-retry') {
+      if (projectWork && activeTab === 'project' && canOpenProjectTime(projectWork.project)) {
+        focusProjectAttention('logged-time');
+        void projectWork.refreshTimeBudget();
+      }
       return;
     }
     if (action === 'project-work-link-existing') {
@@ -23983,6 +27560,8 @@ export const bootstrapDataRoute = (
     }
     if (action.startsWith(NOTE_DRAFT_ACTION)) { void handleNoteDraftAction(action.slice(NOTE_DRAFT_ACTION.length), target); return; }
     if (action.startsWith(WORK_DRAFT_ACTION)) { void handleWorkDraftAction(action.slice(WORK_DRAFT_ACTION.length), target); return; }
+    if (action === 'review-bridge-clip') { void reviewBridgeNoteClip(); return; }
+    if (action === 'discard-bridge-clip') { discardBridgeNoteClip(); render(); return; }
     if (action === 'open-create-work-entity-dialog') {
       openCreateWorkEntityDialog();
       return;
@@ -23994,6 +27573,14 @@ export const bootstrapDataRoute = (
       const id = target.getAttribute('data-entity-id');
       if (kind !== null && id !== null && isWorkEntityTab(kind as DataTabId)) {
         const scrollTop = workSearchScrollHost()?.scrollTop ?? 0;
+        if (kind === 'project' && activeLens === 'data' && activeTab === 'project' && !workEntityState.dialog
+          && target.closest('.work-entity-project-directory')) {
+          void openEditWorkEntityDialog(kind, id, 'read', false, undefined, undefined, {
+            hash: dataHistory.current().hash, id, scrollTop, query: workEntityState.search_query,
+            sourceId: workEntityState.selected_source_id, sphere: dataSphere,
+          });
+          return;
+        }
         if ((kind === 'task' || kind === 'note' || kind === 'commitment') && target.closest(`.work-entity-list-view[data-kind="${kind}"]`)) {
           if ((workEntityState.dialog && !showWorkListReader()) || hasDataInFlightWork()) return;
           if (workListReaderBreakpoint?.matches && !workSearchReturn && !exactSearchReturn) {
@@ -24010,6 +27597,7 @@ export const bootstrapDataRoute = (
               return;
             }
           }
+          if (kind === 'commitment' && !workEntityState.dialog) workReaderNavigation.start(kind, id, scrollTop);
         }
         if ((kind === 'task' || kind === 'note') && !workEntityState.dialog) workReaderNavigation.start(kind, id, scrollTop);
         void openEditWorkEntityDialog(kind as WorkEntityKind, id);
@@ -24020,8 +27608,8 @@ export const bootstrapDataRoute = (
       const kind = target.getAttribute('data-kind');
       const id = target.getAttribute('data-entity-id');
       if (kind !== 'booking' || id === null) return;
-      const fromList = activeLens === 'data' && activeTab === 'booking' && workListReaderBreakpoint?.matches
-        && target.closest('.work-entity-list-view[data-kind="booking"]');
+      const fromList = activeLens === 'data' && activeTab === 'booking'
+        && target.closest?.('.work-entity-list-view[data-kind="booking"]');
       if (!fromList) { void openBookingDetail(id); return; }
       if (workEntityState.dialog || pendingWorkEntityDialogOpen || hasDataInFlightWork() || loading
         || loadedBookingListScope !== bookingListScope() || !mailMessageSurface.beforeLeave()) return;
@@ -24043,7 +27631,31 @@ export const bootstrapDataRoute = (
       if (id !== null) void openEditWorkEntityDialog('booking', id);
       return;
     }
+    if (action === 'booking-open-intake-response') {
+      const intake = bookingDetail?.booking_intake;
+      const read = opts.bookingIntakeResponseCaller;
+      const entity = bookingDetail?.entity;
+      if (!read || bookingIntakeRead || !intake?.response_id || entity?._kind !== 'booking'
+        || activeLens !== 'data' || activeTab !== 'booking') return;
+      const identity = bookingIdentity(entity);
+      const visit = {
+        controller: new AbortController(),
+        current: () => !disposed && activeLens === 'data' && activeTab === 'booking'
+          && bookingDetail?.entity?._kind === 'booking' && bookingIdentity(bookingDetail.entity) === identity
+          && bookingDetail.booking_intake?.response_id === intake.response_id,
+      };
+      target.focus({ preventScroll: true });
+      bookingIntakeRead = visit;
+      void openBookingIntakeResponse(doc, intake, read, visit.controller.signal, opts.filePreviewCallers)
+        .finally(() => {
+          if (bookingIntakeRead !== visit) return;
+          bookingIntakeRead = undefined;
+          if (visit.current() && doc.activeElement === doc.body) focusBooking('intake', true);
+        });
+      return;
+    }
     if (action === 'copy-booking-manage-link') {
+      target.focus({ preventScroll: true });
       void copyBookingManageLink();
       return;
     }
@@ -24072,12 +27684,39 @@ export const bootstrapDataRoute = (
     }
     if (action.startsWith(WORK_COPY_ACTION)) {
       const reading = activeWorkReader();
-      if (reading && target.closest?.(`.work-entity-${reading.kind}-reader`)
-        || activeTab === 'booking' && !workEntityState.dialog && target.closest?.('.work-entity-booking-detail')) workReaderCopy.handle(action);
+      if (activeTab === 'booking' && !workEntityState.dialog && target.closest?.('.work-entity-booking-detail')) {
+        target.focus({ preventScroll: true });
+        workReaderCopy.handle(action);
+      } else if (reading && target.closest?.(`.work-entity-${reading.kind}-reader`)) {
+        if (target.closest?.('details[data-commitment-section="actions"]')) target.focus({ preventScroll: true });
+        workReaderCopy.handle(action);
+      }
       return;
     }
     if (action === 'create-note-task' || action === 'open-note-created-task') {
       target.focus({ preventScroll: true }); void prepareNoteTask(action === 'create-note-task' ? 'create' : 'open'); return;
+    }
+    if (action === 'refresh-note-task-status') {
+      noteTaskTracker.refresh(); render(); return;
+    }
+    if (action === 'track-note-tasks') {
+      const note = currentTrackingNote(), navigation = navigationGeneration;
+      if (!note || !canEditNote(note) || pendingWorkEntityDialogOpen || hasDataInFlightWork()) return;
+      target.focus({ preventScroll: true });
+      const reviewing = () => navigation === navigationGeneration && currentTrackingNote()?.id === note.id
+        && currentTrackingNote()?.created_at === note.created_at;
+      void noteTaskTracker.open().then(result => {
+        if (!result || !reviewing()) return;
+        pendingLoadPromise = (async () => {
+          await openEditWorkEntityDialog('note', note.id, 'read', true, { ...result.note, _kind: 'note' });
+          if (!reviewing()) return;
+          noteNotice = { kind: 'ok', text: result.task_count === 1 ? '1 checklist item linked to a task.'
+            : `${result.task_count} checklist items linked to tasks.` };
+          render(); focusNoteNotice();
+          await refreshActive(true);
+        })();
+      });
+      return;
     }
     if (action === 'copy-note-text') { void copyNoteText(); return; }
     if (action === 'chat-about-booking') {
@@ -24120,6 +27759,51 @@ export const bootstrapDataRoute = (
     if (action === 'open-note-related') { void openWorkRelatedRecord('note', target.getAttribute('data-note-related-key') ?? ''); return; }
     if (action === 'open-task-related') { void openWorkRelatedRecord('task', target.getAttribute('data-task-related-key') ?? ''); return; }
     if (action === 'retry-task-related' && activeTab === 'task' && taskMode === 'read' && !workEntityState.dialog?.submitting) { taskRelated.retry(target.getAttribute('data-task-related-key') ?? ''); return; }
+    if (action === 'review-task-pending-title') {
+      const task = workEntityDialogEntity;
+      if (task?._kind !== 'task' || !canReviewPendingTitle(task) || hasDataInFlightWork() || pendingWorkEntityDialogOpen) return;
+      const sequence = workEntityDialogOpenSeq, navigation = navigationGeneration;
+      const inReader = () => !disposed && activeLens === 'data' && activeTab === 'task' && taskMode === 'read'
+        && navigation === navigationGeneration && workEntityDialogEntity?._kind === 'task'
+        && workEntityDialogEntity.id === task.id && workEntityDialogEntity.created_at === task.created_at;
+      taskPendingTitleDialog.open({
+        taskId: task.id, current: () => inReader() && sequence === workEntityDialogOpenSeq,
+        restoreFocus: () => routeRoot.querySelector<HTMLElement>('[data-task-focus="review-pending-title"]')?.focus({ preventScroll: true }),
+        accepted: result => {
+          pendingLoadPromise = (async () => {
+            await openEditWorkEntityDialog('task', task.id, 'read', true, result.entity);
+            if (!inReader()) return;
+            taskNotice = 'Todoist title accepted.';
+            render();
+            routeRoot.querySelector<HTMLElement>('[data-task-notice]')?.focus({ preventScroll: true });
+            await refreshActive(true);
+          })();
+        },
+      });
+      return;
+    }
+    if (action === 'task-review-duplicates') {
+      const task = workEntityDialogEntity;
+      if (task?._kind !== 'task' || hasDataInFlightWork() || pendingWorkEntityDialogOpen) return;
+      const sequence = workEntityDialogOpenSeq, navigation = navigationGeneration;
+      const current = () => !disposed && activeLens === 'data' && activeTab === 'task' && taskMode === 'read'
+        && sequence === workEntityDialogOpenSeq && navigation === navigationGeneration
+        && workEntityState.dialog?.entity_id === task.id;
+      taskDuplicatesDialog.open({
+        taskId: task.id,
+        current,
+        changed: () => { if (current()) pendingLoadPromise = refreshActive(true); },
+        restoreFocus: () => routeRoot.querySelector<HTMLElement>('[data-task-focus="review-duplicates"]')?.focus({ preventScroll: true }),
+      });
+      return;
+    }
+    if (action.startsWith('task-ready-reminder-')) {
+      if (!hasDataInFlightWork() && target.getAttribute('aria-disabled') !== 'true') {
+        target.focus({ preventScroll: true });
+        taskReadyReminder.handle(action);
+      }
+      return;
+    }
     if ((action === 'more-task-related' || action === 'refresh-task-dependencies') && activeTab === 'task' && taskMode === 'read'
       && !pendingWorkEntityDialogOpen && !hasDataInFlightWork() && !workEntityState.dialog?.submitting) {
       if (target.getAttribute('aria-disabled') === 'true') return;
@@ -24132,10 +27816,13 @@ export const bootstrapDataRoute = (
       return;
     }
     if (action === 'schedule-task-calendar') { void scheduleTaskCalendar(); return; }
-    if (action === 'task-repeat-pause' || action === 'task-repeat-resume' || action === 'task-repeat-skip') {
+    if (action === 'task-repeat-reschedule' || action === 'task-repeat-undo-completion'
+      || action === 'task-repeat-pause' || action === 'task-repeat-resume' || action === 'task-repeat-skip') {
       if (target.getAttribute('aria-disabled') === 'true') return;
       target.focus({ preventScroll: true });
-      void changeTaskRepeat(action === 'task-repeat-pause' ? 'pause' : action === 'task-repeat-resume' ? 'resume' : 'skip');
+      void changeTaskRepeat(action === 'task-repeat-reschedule' ? 'reschedule'
+        : action === 'task-repeat-undo-completion' ? 'undo_completion'
+        : action === 'task-repeat-pause' ? 'pause' : action === 'task-repeat-resume' ? 'resume' : 'skip');
       return;
     }
     if (action === 'edit-task') {
@@ -24148,6 +27835,16 @@ export const bootstrapDataRoute = (
     if (action === 'more-note-related' && activeTab === 'note' && noteMode === 'read') { noteRelated.more(); return; }
     if (action === 'return-note-related') { returnToRelatedWork(); return; }
     if (action === 'duplicate-work-entity') { void duplicateWorkEntity(); return; }
+    if (action === 'delete-local-work') {
+      const entity = workEntityDialogEntity;
+      const active = activeWorkReader();
+      if (!entity || !active || active.id !== entity.id || active.kind !== entity._kind
+        || !canDeleteLocalWork(entity) || hasDataInFlightWork() || pendingWorkEntityDialogOpen) return;
+      if (doc.defaultView?.confirm?.(`Delete this ${active.kind}? You can restore it from Recently deleted.`)) {
+        void deleteWorkEntity(active.kind, entity.id, { created_at: entity.created_at, updated_at: entity.updated_at });
+      }
+      return;
+    }
     if (action.startsWith(NOTE_FIND_ACTION) && noteFind.handleAction(action, target)) return;
     if (activeTab === 'task' && taskMode === 'read' && action.startsWith(TASK_FIND_ACTION)) {
       if (action === 'task-find-everywhere' && (hasDataInFlightWork() || workEntityState.dialog?.submitting || pendingWorkEntityDialogOpen)) return;
@@ -24196,6 +27893,59 @@ export const bootstrapDataRoute = (
       if (workEntityDialogEntity?._kind === 'note' && !pendingWorkEntityDialogOpen) {
         void openEditWorkEntityDialog('note', workEntityDialogEntity.id, action === 'edit-note-details' ? 'details' : 'edit');
       }
+      return;
+    }
+    if (action === 'note-files-open') {
+      const note = workEntityDialogEntity;
+      if (note?._kind !== 'note' || note.deleted_at != null) return;
+      openWorkFiles({
+        kind: 'note', title: note.title?.trim() || 'Note',
+        address: { note_id: note.id, note_created_at: note.created_at },
+      }, opts.noteFilesCallers, target, () => activeTab === 'note' && noteMode === 'read'
+        && workEntityDialogEntity?._kind === 'note' && workEntityDialogEntity.id === note.id
+        && workEntityDialogEntity.created_at === note.created_at && workEntityDialogEntity.deleted_at == null,
+      () => routeRoot.querySelector<HTMLElement>('[data-note-focus="files"]')?.focus({ preventScroll: true }));
+      return;
+    }
+    if (action === 'append-note-to-note') {
+      const note = workEntityDialogEntity;
+      if (note?._kind !== 'note' || noteMode !== 'read' || !canAppendNote(note)
+        || hasDataInFlightWork() || pendingWorkEntityDialogOpen || workEntityDiscardGuardOpen) return;
+      void appendNoteToNote(note);
+      return;
+    }
+    if (action === 'share-note-copy') {
+      const note = workEntityDialogEntity;
+      if (note?._kind !== 'note' || noteMode !== 'read' || !canShareNote(note)
+        || pendingWorkEntityDialogOpen || hasDataInFlightWork()) return;
+      const navigation = navigationGeneration;
+      const current = () => !disposed && navigation === navigationGeneration && activeLens === 'data'
+        && activeTab === 'note' && noteMode === 'read' && workEntityDialogEntity?._kind === 'note'
+        && workEntityDialogEntity.id === note.id && workEntityDialogEntity.created_at === note.created_at
+        && canShareNote(workEntityDialogEntity);
+      noteShareDialog.open({ note_id: note.id, note_created_at: note.created_at }, current,
+        () => revealNoteReaderAction('[data-note-focus="share-copy"]')?.focus({ preventScroll: true }));
+      return;
+    }
+    if (action === 'open-note-versions') {
+      const note = workEntityDialogEntity;
+      if (note?._kind !== 'note' || noteMode !== 'read' || !canViewNoteVersions(note)
+        || pendingWorkEntityDialogOpen || hasDataInFlightWork()) return;
+      const navigation = navigationGeneration;
+      const current = () => !disposed && navigation === navigationGeneration && activeLens === 'data'
+        && activeTab === 'note' && noteMode === 'read'
+        && workEntityDialogEntity?._kind === 'note' && workEntityDialogEntity.id === note.id
+        && workEntityDialogEntity.created_at === note.created_at && canViewNoteVersions(workEntityDialogEntity);
+      noteVersionsDialog.open(note.id, current, result => {
+        pendingLoadPromise = (async () => {
+          await openEditWorkEntityDialog('note', note.id, 'read', true, result.entity);
+          if (!current()) return;
+          noteNotice = { kind: 'ok', text: result.restored ? 'Note version restored.' : 'This version matches the current note.' };
+          render();
+          focusNoteNotice();
+          await refreshActive(true);
+        })();
+      }, () => revealNoteReaderAction('[data-note-focus="version-history"]')?.focus({ preventScroll: true }));
       return;
     }
     if (action === 'toggle-note-details') {
@@ -24292,7 +28042,25 @@ export const bootstrapDataRoute = (
       pendingLoadPromise = changeTaskCompletion(action === 'complete-work-entity-task');
       return;
     }
+    if (action === 'complete-task-with-evidence' || action === 'open-task-completion-file') {
+      const entry = target.getAttribute('data-task-completion-id');
+      if (action === 'complete-task-with-evidence' || entry) openTaskEvidence(target, { entryId: entry ?? undefined });
+      return;
+    }
+    if (action === 'open-task-update-email') {
+      const task = workEntityDialogEntity, id = target.dataset.taskUpdateId;
+      const email = task?._kind === 'task' ? task.updates?.entries.find(entry => entry.id === id)?.email : undefined;
+      const ref = readReminderMailReference(email?.ref);
+      if (ref) {
+        const source = taskNoteSource(serializeSourceRecordAddress({ tab: 'mail', collectionSlug: ref.slug, recordId: ref.record_id }), doc.URL);
+        if (source) void openWorkNoteSource('task', target, source, { pinnedMail: ref });
+      }
+      return;
+    }
+    if (action === 'load-task-updates') { void loadTaskUpdates(); return; }
+    if (action === 'load-task-completion-history') { void loadTaskCompletionHistory(); return; }
     if (action === 'fulfill-work-entity-commitment' || action === 'cancel-work-entity-commitment') {
+      if (target.closest?.('details[data-commitment-section="actions"]')) target.focus({ preventScroll: true });
       pendingLoadPromise = changeCommitmentLifecycle(action === 'fulfill-work-entity-commitment' ? 'fulfill' : 'cancel');
       return;
     }
@@ -24321,6 +28089,10 @@ export const bootstrapDataRoute = (
     if (target && activeTab === 'task' && taskMode === 'read' && typeof target.hasAttribute === 'function' && taskFind.handleInput(target)) return;
     if (target && activeLens === 'data' && activeTab === 'mail' && mailMessageSurface.handleInput(target)) return;
     if (target === null) return;
+    if (activeLens === 'data' && isReceivedTab(activeTab) && target.hasAttribute?.(FORM_RESPONSE_SEARCH_ATTR)) {
+      applyFormResponseFilters({ ...formResponseFilters, email: target.value }, true);
+      return;
+    }
     if (target.getAttribute?.(DATA_ROUTE_ACTION_ATTR) === 'file-rename-input' && fileLifecycle?.rename && !fileLifecycle.busy) {
       fileLifecycle.rename.value = target.value;
       const save = routeRoot.querySelector<HTMLButtonElement>(`[${DATA_ROUTE_ACTION_ATTR}="file-rename-save"]`);
@@ -24627,6 +28399,28 @@ export const bootstrapDataRoute = (
     if (fileBatch.busy()) { render(); focusFileBatch(); return; }
     const target = ev.target as HTMLInputElement | HTMLSelectElement | null;
     if (target === null || typeof target.getAttribute !== 'function') return;
+    if (target.getAttribute(SHARED_ACTION_ATTR) === RECORDS_SELECT_CHANGE_ACTION) {
+      const id = target.getAttribute(RECORDS_EVENT_ID_ATTR);
+      if (activeLens !== 'data' || activeTab !== 'records' || id === null || target.disabled
+        || recordsState.markingReviewed || recordsState.changesRefreshing
+        || !recordsState.canMarkReviewed || recordsState.changes?.review_view === undefined
+        || !recordsState.changes.changes.some(change => change.event_id === id)) return;
+      const selected = new Set(recordsState.selectedReviewEventIds);
+      if ((target as HTMLInputElement).checked) selected.add(id); else selected.delete(id);
+      recordsState = { ...recordsState, selectedReviewEventIds: [...selected] };
+      render();
+      return;
+    }
+    if (activeLens === 'data' && activeTab === 'records'
+      && target.getAttribute(SHARED_ACTION_ATTR) === `${RECORDS_RECIPE_BATCH_PREFIX}choice`) {
+      recordsRecipeBatch.choose(target.value);
+      return;
+    }
+    const checklistStep = target.getAttribute('data-task-checklist-step');
+    if (checklistStep !== null) {
+      pendingLoadPromise = changeTaskChecklist(checklistStep, (target as HTMLInputElement).checked);
+      return;
+    }
     if (target.getAttribute(DATA_ROUTE_ACTION_ATTR) === 'file-update-input') {
       const file = (target as HTMLInputElement).files?.[0];
       if (file) pendingLoadPromise = uploadFileVersion(file);
@@ -24704,12 +28498,33 @@ export const bootstrapDataRoute = (
       if (mailField === 'status' && ['all', 'unread', 'starred'].includes(target.value)) filters.status = target.value as typeof filters.status;
       else if (mailField === 'direction' && ['all', 'received', 'sent'].includes(target.value)) filters.direction = target.value as typeof filters.direction;
       else if (mailField === 'attachments') filters.attachments = (target as HTMLInputElement).checked;
+      else if (mailField === 'folder' && view.supportsInbox) {
+        delete filters.label; delete filters.folder;
+        if (target.value.startsWith('label:')) {
+          const label = view.labels?.labels.find(row => row.id === target.value.slice('label:'.length));
+          if (!label || !view.labels) return;
+          filters.label = { id: label.id, incarnation: view.labels.incarnation };
+        } else if (target.value === 'INBOX' || target.value === 'snoozed' && view.supportsSnooze) filters.folder = target.value;
+        else if (target.value !== 'all') return;
+      }
       else return;
       mailBulk.reset(); pendingMailRestore = undefined; mailListScrollOverride = 0;
       void mailInbox.filter(filters); return;
     }
     if (activeTab === 'calendar' && calendarAgenda.handleChange(target)) return;
     if ((activeTab === 'calendar' || activeTab === 'mail') && calendarCreateSurface.handleInput(target as HTMLElement, true)) return;
+    const importUpdate = target.getAttribute('data-contact-import-update');
+    if (importUpdate && contactImport?.file?.plan && !contactImportFileApplyPending()) {
+      const file = contactImport.file;
+      if (!importFileUpdates(file.plan).some(update => update.revision === importUpdate)) return;
+      const selected_updates = new Set(file.selected_updates);
+      if ((target as unknown as HTMLInputElement).checked) selected_updates.add(importUpdate);
+      else selected_updates.delete(importUpdate);
+      contactImport = { ...contactImport, file: { ...file, selected_updates } };
+      render();
+      routeRoot.querySelector<HTMLElement>(`[data-contact-import-update="${importUpdate}"]`)?.focus({ preventScroll: true });
+      return;
+    }
     const importDateKey = target.getAttribute('data-contact-import-date');
     const importDateField = target.getAttribute('data-contact-import-date-field');
     if (importDateKey && importDateField && contactImport?.file && !contactImportFileApplyPending()) {
@@ -24805,6 +28620,22 @@ export const bootstrapDataRoute = (
       startRefresh();
       return;
     }
+    if (activeLens === 'data' && isReceivedTab(activeTab)) {
+      if (action === 'filter-form-response-form') {
+        const formId = target.value;
+        if (formId === '' || formResponseFormChoices?.some((form) => form.form_definition_id === formId)) {
+          applyFormResponseFilters({ ...formResponseFilters, formId });
+        }
+        return;
+      }
+      if (action === 'filter-form-response-status') {
+        const status = target.value as FormResponseListFilters['status'];
+        if (status === '' || FORM_RESPONSE_LIFECYCLE_STATES.includes(status)) {
+          applyFormResponseFilters({ ...formResponseFilters, status });
+        }
+        return;
+      }
+    }
     if (action === 'filter-booking-lifecycle' && activeTab === 'booking') {
       if (showBookingListReader() && (hasDataInFlightWork() || !mailMessageSurface.beforeLeave())) { render(); return; }
       const next = target.value;
@@ -24838,6 +28669,29 @@ export const bootstrapDataRoute = (
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'data' && isReceivedTab(activeTab)) {
+      const menu = (ev.target as HTMLElement | null)?.closest?.<HTMLDetailsElement>(`[${FORM_RESPONSE_EXPORT_MENU_ATTR}][open]`);
+      if (menu) {
+        menu.open = false;
+        focusListTarget(menu.querySelector('summary'));
+        ev.preventDefault(); ev.stopPropagation(); return;
+      }
+    }
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'memory' && memoryToolsOpen
+      && !memoryExporting && (ev.target as HTMLElement | null)?.closest?.('.memory-tools')) {
+      memoryToolsOpen = false;
+      render();
+      focusMemoryImportAction(MEMORY_TOOLS_ACTION);
+      ev.preventDefault(); ev.stopPropagation(); return;
+    }
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeTab === 'project') {
+      const actions = (ev.target as HTMLElement | null)?.closest?.<HTMLDetailsElement>(`${PROJECT_ACTIONS_MENU}[open]`);
+      if (actions) {
+        actions.open = false;
+        actions.querySelector('summary')?.focus({ preventScroll: true });
+        ev.preventDefault(); ev.stopPropagation(); return;
+      }
+    }
     if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'data' && activeTab === 'mail_fact'
       && mailFacts.closeReaderFromKeyboard(ev.target as Element | null)) {
       ev.preventDefault(); ev.stopPropagation(); return;
@@ -24855,23 +28709,39 @@ export const bootstrapDataRoute = (
       ev.preventDefault(); ev.stopPropagation(); return;
     }
     if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && showBookingListReader() && !workEntityState.dialog
-      && (ev.target as HTMLElement | null)?.closest?.('.work-entity-booking-detail, .work-entity-booking-workspace [aria-current="true"]')
-      && closeBookingDetail()) {
-      ev.preventDefault(); ev.stopPropagation(); return;
+      && (ev.target as HTMLElement | null)?.closest?.('.work-entity-booking-detail, .work-entity-booking-workspace [aria-current="true"]')) {
+      const tools = (ev.target as HTMLElement | null)?.closest?.<HTMLDetailsElement>('details[data-booking-tools][open]');
+      if (tools) {
+        tools.open = false;
+        tools.querySelector('summary')?.focus({ preventScroll: true });
+      }
+      if (tools || closeBookingDetail()) { ev.preventDefault(); ev.stopPropagation(); return; }
     }
-    if (ev.key === 'Escape' && !ev.isComposing && activeTab === 'files') {
-      const sourceOptions = (ev.target as HTMLElement | null)?.closest?.<HTMLDetailsElement>(`${FILE_SOURCE_OPTIONS}[open]`);
-      if (sourceOptions) {
-        sourceOptions.open = false;
-        sourceOptions.querySelector<HTMLElement>('summary')?.focus({ preventScroll: true });
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'data' && activeTab === 'files') {
+      const tools = (ev.target as HTMLElement | null)?.closest?.<HTMLDetailsElement>(`${FILE_TOOLS_OPTIONS}[open]`);
+      if (tools) {
+        const sources = tools.querySelector<HTMLDetailsElement>(`${FILE_SOURCE_OPTIONS}[open]`);
+        if (sources) {
+          sources.open = false;
+          sources.querySelector('summary')?.focus({ preventScroll: true });
+        } else closeFileTools(tools, true);
         ev.preventDefault(); ev.stopPropagation(); return;
       }
     }
     if (savedFilePreviewPane?.handleKeyDown(ev)) return;
-    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'data' && activeTab === 'records'
-      && recordsListReturn !== null && !hasRecordsInFlightWork()
-      && (ev.target as HTMLElement | null)?.closest?.('.records-inspector-workspace')) {
-      ev.preventDefault(); ev.stopPropagation(); closeRecordsRecord(); return;
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'data' && activeTab === 'records') {
+      const target = ev.target as HTMLElement | null;
+      const disclosure = target?.closest?.<HTMLDetailsElement>(
+        `details[${RECORDS_FILTERS_ATTR}][open], details[${RECORDS_MANAGEMENT_ATTR}][open]`,
+      );
+      if (disclosure) {
+        disclosure.open = false;
+        disclosure.querySelector('summary')?.focus();
+        ev.preventDefault(); ev.stopPropagation(); return;
+      }
+      if (recordsListReturn !== null && !hasRecordsInFlightWork() && target?.closest?.('.records-inspector-workspace')) {
+        ev.preventDefault(); ev.stopPropagation(); closeRecordsRecord(); return;
+      }
     }
     if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && contactPreviewSelection && contactDialog === null) {
       const target = ev.target as HTMLElement | null;
@@ -24884,10 +28754,42 @@ export const bootstrapDataRoute = (
         return;
       }
     }
-    if (ev.key === 'Escape' && !ev.isComposing && activeTab === 'task' && taskFiltersOpen
-      && (ev.target as HTMLElement | null)?.closest?.('#work-entity-task-filter-panel')) {
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && contactListPanel && contactDialog === null
+      && (ev.target as HTMLElement | null)?.closest?.(`[${CONTACT_LIST_PANEL_ATTR}], .data-contact-list-toggle`)) {
+      const action = `toggle-contact-${contactListPanel}`;
+      ev.preventDefault(); ev.stopPropagation();
+      contactListPanel = null;
+      render();
+      focusContactTool(action);
+      return;
+    }
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'data' && activeTab === 'note'
+      && (ev.target as HTMLElement | null)?.closest?.('#note-bulk-links:not([hidden])')) {
+      ev.preventDefault(); ev.stopPropagation(); noteBulk.handleAction('note-bulk-links'); return;
+    }
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'data' && activeTab === 'note'
+      && noteListPanel && (ev.target as HTMLElement | null)?.closest?.('.work-entity-note-tools')) {
+      const panel = noteListPanel;
+      ev.preventDefault(); ev.stopPropagation();
+      noteListPanel = null; render(); focusNoteListToggle(panel);
+      return;
+    }
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'data'
+      && isScopedWorkList(activeTab) && scopedFiltersOpen[activeTab]
+      && (ev.target as HTMLElement | null)?.closest?.(`.work-entity-${activeTab}-list-tools`)) {
+      ev.preventDefault(); ev.stopPropagation();
+      scopedFiltersOpen[activeTab] = false;
+      render(); focusScopedWorkFilters(activeTab);
+      return;
+    }
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'data' && activeTab === 'mail' && mailFiltersOpen
+      && (ev.target as HTMLElement | null)?.closest?.('#mail-inbox-filters, [data-recued-data-action="mail-inbox-filters"]')) {
+      ev.preventDefault(); ev.stopPropagation(); setMailFiltersOpen(false); return;
+    }
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !ev.isComposing && activeLens === 'data' && activeTab === 'task' && taskFiltersOpen
+      && (ev.target as HTMLElement | null)?.closest?.('#work-entity-task-filter-panel, [data-action="toggle-task-filters"]')) {
       ev.preventDefault(); ev.stopPropagation(); taskFiltersOpen = false; render();
-      routeRoot.querySelector<HTMLElement>('[data-action="toggle-task-filters"]')?.focus?.({ preventScroll: true });
+      focusTaskListToggle('toggle-task-filters');
       return;
     }
     if (ev.key === 'Escape' && !ev.isComposing && activeLens === 'data' && activeTab === 'commitment' && commitmentMode === 'read'
@@ -25034,7 +28936,12 @@ export const bootstrapDataRoute = (
       const target = ev.target as HTMLElement | null;
       if (ev.key === 'Escape' && !ev.defaultPrevented && target
         && (overlay.contains(target) || target.matches?.('.work-entity-list-row-button[aria-current="true"]'))) {
-        ev.preventDefault(); ev.stopPropagation(); closeWorkEntityDialog();
+        ev.preventDefault(); ev.stopPropagation();
+        const actions = target.closest?.<HTMLDetailsElement>('details[data-commitment-section="actions"][open]');
+        if (actions) {
+          actions.open = false;
+          actions.querySelector('summary')?.focus({ preventScroll: true });
+        } else closeWorkEntityDialog();
       }
       return;
     }
@@ -25165,11 +29072,22 @@ export const bootstrapDataRoute = (
       || isCollectionRailToggle(element);
   };
   let collectionNavigationHasFocus = false;
+  let readerListHasFocus = false;
   const onCollectionFocusIn = (event: FocusEvent): void => {
+    const focused = event.target as HTMLElement | null;
+    // WebKit can focus the page container before delivering a click on a link in More.
+    if (activeLens === 'data' && activeTab === 'files' && focused && focused.tabIndex >= 0) {
+      const tools = routeRoot.querySelector<HTMLDetailsElement>(`${FILE_TOOLS_OPTIONS}[open]`);
+      if (tools && !tools.contains(focused)) closeFileTools(tools);
+    }
+    readerListHasFocus = (event.target as HTMLElement | null)
+      ?.closest?.(`[${COLLECTION_READER_LIST_ATTR}]`) != null;
     collectionNavigationHasFocus = isCollectionNavigation(event.target);
     if (collectionNavigationHasFocus) revealCollectionTab(event.target as HTMLElement);
   };
   const onCollectionFocusOut = (event: FocusEvent): void => {
+    if ((event.target as HTMLElement | null)?.closest?.(`[${COLLECTION_READER_LIST_ATTR}]`)
+      && (workListReaderBreakpoint?.matches || event.relatedTarget !== null)) readerListHasFocus = false;
     if (!isCollectionNavigation(event.target)) return;
     const element = event.target as HTMLElement;
     // Browsers can blur the now-hidden control before the media-query event.
@@ -25220,20 +29138,8 @@ export const bootstrapDataRoute = (
       ?.setAttribute('aria-orientation', collectionRailBreakpoint?.matches ? 'vertical' : 'horizontal');
     revealCollectionTab(collectionNavigationTarget(activeTab));
   };
-  const onRecordsDesktopBreakpointChange = (): void => {
-    if (disposed || activeLens !== 'data' || activeTab !== 'records') return;
-    const focus = activeRecordsFocusIdentity();
-    const focusInInspector = doc.activeElement?.closest?.('.records-inspector-workspace, .records-view-controls') != null;
-    if (recordsDesktopBreakpoint?.matches && doc.activeElement?.closest?.(
-      '.records-pack-summary, .records-export-actions, .records-import, .records-changes, .records-outbox, .records-kind-toolbar',
-    )) recordsManagementOpen = true;
-    render();
-    if (focus?.action === RECORDS_PACK_PICKER_ACTION || focus?.action === RECORDS_SELECT_NAMESPACE_ACTION) {
-      focusRecordsPack();
-    } else if (!recordsDesktopBreakpoint?.matches && focusInInspector && recordsState.detail !== null
-      && !routeRoot.querySelector?.('.records-detail')?.contains(doc.activeElement)) {
-      focusRecordsDetailHeading();
-    }
+  const onRecordsLayoutChange = (): void => {
+    if (!disposed && activeLens === 'data' && activeTab === 'records') render();
   };
   const onMailReadingPaneBreakpointChange = (): void => {
     if (!disposed && activeLens === 'data' && activeTab === 'mail' && explorerDetail !== null) render();
@@ -25242,22 +29148,30 @@ export const bootstrapDataRoute = (
     if (!disposed && activeLens === 'data' && activeTab === 'calendar' && explorerDetail === null
       && routeRoot.querySelector?.('[data-calendar-month]')) render();
   };
-  const onFileBrowserBreakpointChange = (): void => {
-    if (!disposed && activeLens === 'data' && activeTab === 'files') render();
-  };
   const onContactPreviewBreakpointChange = (): void => {
     if (!disposed && activeLens === 'data' && activeTab === 'contact' && contactDetail === null
       && contactDialog === null && contactScan === null && contactImport === null) render();
   };
   const onWorkListReaderBreakpointChange = (): void => {
     if (!disposed && activeLens === 'data') layoutCommitmentFields();
+    if (!disposed && activeLens === 'data' && isSingleCollectionTab(activeTab) && explorerDetail !== null) {
+      const list = collectionReaderList();
+      if (list && workListReaderBreakpoint?.matches) {
+        revealReaderRow(list, list.querySelector<HTMLElement>(selectedReaderRow));
+      } else if (readerListHasFocus && (doc.activeElement === null || doc.activeElement === doc.body
+        || list?.contains(doc.activeElement))) {
+        const target = collectionReaderFocusTarget();
+        if (focusListTarget(target)) target?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
+      return;
+    }
     if (!disposed && activeLens === 'data' && activeTab === 'mail_fact') {
       mailFacts.workspaceChanged(doc.activeElement);
       return;
     }
     if (!disposed && activeLens === 'data' && activeTab === 'form_response' && formResponseListOrigin && formResponseDetailId !== null) {
       const active = doc.activeElement as HTMLElement | null;
-      const listFocus = active?.closest?.('.data-form-response-workspace-list');
+      const listFocus = active?.closest?.('.data-form-response-workspace-list, .data-form-response-toolbar, .data-form-response-filter-panel');
       if (workListReaderBreakpoint?.matches && (formResponseEditorControlFrom(active) || hasUnsavedFormResponseEditor())) {
         formResponseEditorOpen = true;
       }
@@ -25289,8 +29203,14 @@ export const bootstrapDataRoute = (
     if (disposed || !activeWorkReader() || !activeWorkListReader()) return;
     const restoreModalFocus = !workListReaderBreakpoint?.matches
       && doc.activeElement?.closest?.('.work-entity-list-workspace .work-entity-page-body') != null;
+    const revealCommitmentFocus = activeTab === 'commitment'
+      && doc.activeElement?.closest?.('.work-entity-commitment-reader') != null;
     render();
     if (restoreModalFocus) focusWorkEntityDialog();
+    else if (revealCommitmentFocus) {
+      const active = doc.activeElement;
+      if (active?.closest?.('.work-entity-commitment-reader')) active.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
   };
   const onProjectWorkspaceBreakpointChange = (): void => {
     if (disposed || activeLens !== 'data') return;
@@ -25323,20 +29243,31 @@ export const bootstrapDataRoute = (
   collectionCollapseBreakpoint?.addEventListener?.('change', onCollectionBreakpointChange);
   collectionRailBreakpoint?.addEventListener?.('change', onCollectionRailBreakpointChange);
   desktopToolbarBreakpoint?.addEventListener?.('change', onDesktopToolbarBreakpointChange);
-  recordsDesktopBreakpoint?.addEventListener?.('change', onRecordsDesktopBreakpointChange);
+  recordsDesktopBreakpoint?.addEventListener?.('change', onRecordsLayoutChange);
+  recordsCompactBreakpoint?.addEventListener?.('change', onRecordsLayoutChange);
   mailReadingPaneBreakpoint?.addEventListener?.('change', onMailReadingPaneBreakpointChange);
   calendarMonthBreakpoint?.addEventListener?.('change', onCalendarMonthBreakpointChange);
-  fileBrowserBreakpoint?.addEventListener?.('change', onFileBrowserBreakpointChange);
   contactPreviewBreakpoint?.addEventListener?.('change', onContactPreviewBreakpointChange);
   workListReaderBreakpoint?.addEventListener?.('change', onWorkListReaderBreakpointChange);
   projectWorkspaceBreakpoint?.addEventListener?.('change', onProjectWorkspaceBreakpointChange);
   memoryReaderBreakpoint?.addEventListener?.('change', onMemoryReaderBreakpointChange);
 
   startRefresh();
+  // Work tabs learn the capability from their regular source read. Other
+  // Data entry points can discover Recently deleted alongside their own load.
+  if (opts.deletedWorkCallers && opts.workEntitySourceListCaller && !isWorkEntityTab(activeTab)) {
+    const navigation = navigationGeneration;
+    void opts.workEntitySourceListCaller().then(response => {
+      if (disposed || response.deleted_work_available !== true || deletedWorkAvailable) return;
+      deletedWorkAvailable = true;
+      if (activeLens === 'data' && navigation === navigationGeneration) render();
+    }).catch(() => { /* The collection can still be opened from a work tab. */ });
+  }
   // Bind the queued open to the route the user actually requested. Ordinary
   // same-tab refreshes may finish first, but a tab/lens navigation retires the
   // old address instead of applying its record id to the new surface.
   const initialDeepLinkNavigationGeneration = navigationGeneration;
+  const initialWorkDialogSequence = workEntityDialogOpenSeq;
   const initialDeepLinkTab = activeTab;
   const initialDeepLinkLens = activeLens;
 
@@ -25345,6 +29276,22 @@ export const bootstrapDataRoute = (
   // view; work-entity tabs hydrate the tab only (detail = modal edit, not a
   // timeline yet). Chained onto `pendingLoadPromise` so `whenLoaded()` awaits it.
   const initialEntityId = opts.initialEntityId;
+  const initialPollEvent = opts.initialPollEvent;
+  if (bridgeClipReview && initialDeepLinkTab === 'note' && initialDeepLinkLens === 'data') {
+    void pendingLoadPromise.then(() => {
+      if (!disposed && navigationGeneration === initialDeepLinkNavigationGeneration && activeTab === 'note') {
+        void reviewBridgeNoteClip();
+      }
+    });
+  }
+  if (initialPollEvent && initialDeepLinkTab === 'calendar' && initialDeepLinkLens === 'data' && !initialEntityId) {
+    pendingLoadPromise = pendingLoadPromise.then(() => {
+      if (!disposed && navigationGeneration === initialDeepLinkNavigationGeneration
+        && activeTab === 'calendar' && activeLens === 'data' && explorerDetail === null) {
+        calendarCreateSurface.openFromPoll(initialPollEvent);
+      }
+    });
+  }
   if (initialEntityId !== undefined && initialEntityId.length > 0) {
     pendingLoadPromise = pendingLoadPromise.then(() => {
       if (
@@ -25373,6 +29320,14 @@ export const bootstrapDataRoute = (
       // it in the loaded list). Runs after the initial load, so the records /
       // auto-selected instance are ready; an unknown id shows "no longer exists".
       if (isExplorerTab(activeTab) || isSingleCollectionTab(activeTab)) {
+        // D-410 part 5d, step 4a — a stored file opened to read it: its preview too, once its page is open.
+        if (opts.initialFilePreview === true && activeTab === 'files') {
+          return openExplorerRecord(initialEntityId).then(() => {
+            if (!disposed && activeTab === 'files' && explorerDetail?.record_id === initialEntityId && explorerDetail.record) {
+              previewCurrentFile();
+            }
+          });
+        }
         return openExplorerRecord(initialEntityId);
       }
       // Only the crm drill-down still opens a `data.timeline` from the deep link.
@@ -25385,6 +29340,9 @@ export const bootstrapDataRoute = (
       // URL. A missing / unfetchable id surfaces an error there (not a false
       // selection), so the un-openable-id drop is no longer needed.
       if (isWorkEntityTab(activeTab)) {
+        // Resuming a draft can open an editor before the list loads, even
+        // for the same note and URL. Keep the user's newer choice.
+        if (workEntityDialogOpenSeq !== initialWorkDialogSequence) return undefined;
         return activeTab === 'booking'
           ? openBookingDetail(initialEntityId)
           : openEditWorkEntityDialog(activeTab, initialEntityId);
@@ -25411,7 +29369,7 @@ export const bootstrapDataRoute = (
   let liveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   const runLiveRefresh = (): void => {
     if (disposed) return;
-    if (activeLens === 'data' && activeTab === 'contact' && contactDetail && contactActivity.holdsList()) return;
+    if (activeLens === 'data' && activeTab === 'contact' && contactDetail && (contactInteractionDialog || contactActivity.holdsList())) return;
     // A late upload/warehouse notification must not dismiss a record the
     // owner just opened, or erase the selection captured by the Run palette.
     if (activeLens === 'data' && (isExplorerTab(activeTab) || isSingleCollectionTab(activeTab))
@@ -25419,7 +29377,12 @@ export const bootstrapDataRoute = (
       // Incoming Note/task links update independently of the retained message
       // or event. Keep the source reader, filters and Find state mounted.
       if (activeTab === 'mail' || activeTab === 'calendar') workLinkedFrom.refresh();
+      if (activeTab === 'calendar') { calendarFollowUps.refresh(); calendarMeetingNotes.refresh(); }
       explorerLiveRefreshPending = true;
+      return;
+    }
+    if (viewingAllInboxes()) {
+      if (allMailInboxes.canRefreshLive() && !doc.activeElement?.closest?.('[data-all-inboxes]')) void allMailInboxes.refresh();
       return;
     }
     if (activeLens === 'data' && activeTab === 'mail' && explorerSelectedSlug) {
@@ -25450,16 +29413,17 @@ export const bootstrapDataRoute = (
     if (activeLens === 'data' && activeTab === 'booking' && workListReaderBreakpoint?.matches
       && (bookingListOrigin !== null || loadingMoreWorkEntities || workEntities.length > DEFAULT_LIMIT
         || doc.activeElement?.closest?.('.work-entity-list-view[data-kind="booking"]'))) return;
-    if (activeLens === 'data' && activeTab === 'form_response' && workListReaderBreakpoint?.matches
-      && (formResponseListOrigin || loadingMoreFormResponses || formResponses.length > DEFAULT_LIMIT
-        || doc.activeElement?.closest?.('.data-form-response-list'))) return;
+    if (activeLens === 'data' && isReceivedTab(activeTab)
+      && (formResponseListOrigin || filteringFormResponses || loadingMoreFormResponses || formResponseHasLoadedMore
+        || doc.activeElement?.closest?.('.data-form-response-list, .data-form-response-toolbar, .data-form-response-filter-panel'))) return;
     if (activeLens === 'data' && activeTab === 'mail_fact' && mailFacts.isBusy()) return;
     // D-324 — nor a time being changed or a cancel waiting for its answer.
     if (activeLens === 'data' && activeTab === 'reminder' && remindersSurface.isBusy()) return;
+    if (activeLens === 'data' && activeTab === 'recently-deleted' && deletedWork.holdsList()) return;
     if (activeLens === 'data' && activeTab === 'project' && projectWork
       && (projectWork.taskActions.holdsList() || Object.values(projectWork.sections).some(section => section.loading))) return;
     if (activeLens === 'data' && activeTab === 'records'
-      && (recordsState.loading || recordsState.page > 1 || recordsViewHasDraft(recordsState)
+      && (recordsChangeReviewVisit || recordsState.loading || recordsState.page > 1 || recordsViewHasDraft(recordsState)
         || recordsState.detail !== null || recordsListReturn !== null || recordsState.purgePending || recordsState.outboxOpen
         || hasRecordsInFlightWork()
         || (doc.activeElement as HTMLElement | null)?.closest?.('.records-view-controls, .records-pagination') != null)) return;
@@ -25486,6 +29450,12 @@ export const bootstrapDataRoute = (
     liveUnsubscribers.push(
       opts.subscribe('warehouse', scheduleLiveRefresh),
       opts.subscribe('memory', scheduleLiveRefresh),
+      opts.subscribe('records', (event) => {
+        if (activeLens === 'data' && activeTab === 'project' && projectWork?.project.time_budget_minutes !== undefined
+          && event.publisher === 'recued-core' && event.pack_slug === 'billable-hours' && event.entity === 'entry') {
+          scheduleLiveRefresh();
+        }
+      }),
       // D-324 — a reminder rang: the list moves it to the ones rung. A reminder
       // writes no warehouse event, so this notification is the only signal.
       opts.subscribe('notification.notify', (event) => {
@@ -25570,7 +29540,10 @@ export const bootstrapDataRoute = (
 
   // Recently opened controls can render during startup, before this declaration.
   function hasDataInFlightWork(): boolean {
-    return searchWriting() || contactRecovery.busy() || taskBulk.busy() || noteBulk.busy() || mailBulk.busy() || fileBatch.busy() || projectWork?.taskActions.busy() === true || opaqueMutationsInFlight > 0
+    return searchWriting() || contactRecovery.busy() || taskBulk.busy() || noteBulk.busy() || mailBulk.busy() || !!mailInbox.snapshot()?.returning || fileBatch.busy() || projectWork?.taskActions.busy() === true || opaqueMutationsInFlight > 0
+    || deletedWork.isRestoring()
+    || calendarLinkedTime.pending()
+    || noteAppendDialog.pending() || noteVersionsDialog.pending() || noteShareDialog.pending() || noteConflictReview.pending() || noteMarkdownImport.pending() || taskPendingTitleDialog.pending() || taskTime?.writing() === true
     || workEntityState.dialog?.submitting === true
     || contactDialog?.submitting === true
     || contactDialog?.merging === true
@@ -25596,6 +29569,8 @@ export const bootstrapDataRoute = (
     // D-324 — a reminder being moved or cancelled.
     || remindersSurface.hasInFlightWork()
     || workReminder.pending()
+    || taskReadyReminder.hasInFlightWork()
+    || taskHandoff?.panel.pending() === true
     || calendarEventSurface.hasInFlightWork()
     || calendarCreateSurface.hasInFlightWork()
     || mailMessageSurface.hasInFlightWork();
@@ -25633,8 +29608,19 @@ export const bootstrapDataRoute = (
       }
       return selected ? { label: selected.label, objects: [selected] } : null;
     },
-    bindSavedView: (view) => { savedViewBinding = view; savedViewLinked = true; syncDataHash(); },
-    detachSavedView: () => { savedViewLinked = false; syncDataHash(); },
+    bindSavedView: (view) => {
+      const previousId = recordsReviewBinding()?.id;
+      savedViewBinding = view;
+      savedViewLinked = true;
+      syncDataHash();
+      refreshChangedReviewBinding(previousId);
+    },
+    detachSavedView: () => {
+      const previousId = recordsReviewBinding()?.id;
+      savedViewLinked = false;
+      syncDataHash();
+      refreshChangedReviewBinding(previousId);
+    },
     getRecoveryContextFreshness: () => {
       const unavailable = activeLens === 'memory'
         ? memoryLoading || memoryError !== undefined
@@ -25740,13 +29726,17 @@ export const bootstrapDataRoute = (
       if (!disposed && activeLens === 'data' && mailWorkReturn?.hash === hash && returnToMailWorkOrigin(true)) return true;
       if (!disposed && activeLens === 'data' && calendarWorkReturn?.hash === hash && returnToCalendarWorkOrigin(true)) return true;
       if (!disposed && activeLens === 'data' && relatedWorkReturn?.hash === hash && returnToRelatedWork(true)) return true;
+      if (activeProjectListOrigin()?.hash === hash && !hasDataInFlightWork() && !mailMessageSurface.hasUnsavedChanges()) {
+        dataHistory.adopt(dataAddress(hash, undefined));
+        closeWorkEntityDialog(); return true;
+      }
       const listHash = activeWorkListReader()?.hash;
       if (!disposed && activeLens === 'data' && !workSearchReturn && activeWorkReader() && (listHash || workReaderNavigation.returnPosition())
         && !hasDataInFlightWork()) {
         const view = currentView(true);
         const parent = listHash ?? (savedViewLinked && savedViewBinding !== undefined && view !== null && sameSavedDataViewDefinition(view, savedViewBinding.definition)
           ? serializeShellRoute('views', savedViewBinding.id) : serializeShellRoute('data', activeTab));
-        if (hash === parent) {
+        if (hash === parent && (activeTab !== 'commitment' || !mailMessageSurface.hasUnsavedChanges())) {
           dataHistory.adopt(dataAddress(hash, undefined));
           closeWorkEntityDialog(); return true;
         }
@@ -25771,11 +29761,11 @@ export const bootstrapDataRoute = (
         return true;
       }
       if (!disposed && activeLens === 'data' && activeTab === 'mail' && explorerDetail !== null
-        && hash === (mailInbox.position()?.hash ?? '#data/mail') && !hasDataInFlightWork()) {
+        && hash === (allInboxesSelected ? ALL_INBOXES_HREF : mailInbox.position()?.hash ?? '#data/mail') && !hasDataInFlightWork()) {
         if (!mailMessageSurface.beforeLeave()) return false;
         closeExplorerDetail(true); return true;
       }
-      if (!disposed && activeLens === 'data' && activeTab === 'contact' && contactDetail?.previewReturn?.hash === hash
+      if (!disposed && activeLens === 'data' && activeTab === 'contact' && contactDetail?.listReturn?.hash === hash
         && contactDialog === null && openingContactEditEmail === null && !hasDataInFlightWork() && mailMessageSurface.beforeLeave()) {
         closeContactDetail(true);
         return true;
@@ -25831,11 +29821,7 @@ export const bootstrapDataRoute = (
     promoteImport: promoteSelectedContacts,
     previewImportFile,
     applyImportFile,
-    setImportApplyChanges: (on: boolean): void => {
-      if (contactImport?.file == null || contactImportFileApplyPending()) return;
-      contactImport = { ...contactImport, file: { ...contactImport.file, apply_changes: on } };
-      render();
-    },
+    setImportApplyChanges,
     contactImport: () => contactImport,
     dispose: () => {
       sphereControl?.dispose();
@@ -25856,16 +29842,43 @@ export const bootstrapDataRoute = (
           top: workSearchScrollHost()?.scrollTop ?? 0, focus: doc.activeElement?.getAttribute('data-project-focus') ?? 'heading' };
       }
       flushWorkReading();
-      rememberContactActivity(); contactActivity.dispose();
+      closeContactInteraction(); rememberContactActivity(); contactActivity.dispose();
       flushEditorDrafts(); noteDraft.suspend(); suspendWorkDrafts();
       disposed = true;
       releaseProjectRecipientDialog();
       recentWorkPanel.reset(); pinnedWorkPanel.reset(); recordPins.reset(); sourceRecordCopy.reset();
       workReaderCopy.reset();
-      workLinkPreviews.dispose(); recordLinkInsert.dispose(); searchRecordPreviews.dispose(); workLinkedFrom.dispose();
+      taskScheduledTime.dispose(); taskTime?.dispose(); calendarFollowUps.dispose(); calendarMeetingNotes.dispose(); workLinkPreviews.dispose(); recordLinkInsert.dispose(); searchRecordPreviews.dispose(); workLinkedFrom.dispose();
       refundCreditReview.dispose();
       customerDecisionWatch.dispose();
+      recordsRecipeBatch.dispose();
+      documentExpiryDialog.dispose();
+      documentUploadDialog.dispose();
+      documentChecklistDialog.dispose();
+      monthlyDocumentDialog.dispose();
       projectCopyDialog.dispose();
+      projectCloseoutDialog.dispose();
+      projectReplanDialog.dispose();
+      projectWorkHoldDialog.dispose();
+      projectDatePlanDialog.dispose();
+      calendarImportDialog.dispose();
+      calendarBusyShare.dispose();
+      taskDeadlineDialog.dispose();
+      noteVersionsDialog.dispose();
+      noteShareDialog.dispose();
+      noteAppendDialog.dispose();
+      noteTaskTracker.dispose();
+      noteConflictReview.dispose();
+      noteMarkdownImport.dispose();
+      bookingCalendarConflicts.dispose();
+      fileDownloadLinks.dispose();
+      activeFileDownloadLinks.dispose();
+      fileDownloadSet.dispose();
+      fileRecipeBatches.dispose();
+      fileVersionCompare.dispose();
+      fileVersionRequest.dispose();
+      cloudFileReview?.controller.abort();
+      bookingIntakeRead?.controller.abort();
       noteRelated.reset(); commitmentRelated.reset(); commitmentChat.reset(); bookingActions.reset(); bookingReader.reset(); bookingChat.reset(); bookingReaderReturn = null; discardRelatedWorkReturn();
       noteFind.reset(); taskFind.reset();
       workReaderNavigation.reset(); pendingWorkReaderListReturn = null;
@@ -25879,24 +29892,42 @@ export const bootstrapDataRoute = (
       mailReaderNavigation.reset();
       mailBulk.dispose();
       mailInbox.dispose();
+      allMailInboxes.cancel();
       fileBatch.dispose();
       remindersSurface.dispose();
       workReminder.dispose();
+      taskHandoff?.panel.dispose();
+      taskDuplicatesDialog.dispose();
+      taskPendingTitleDialog.dispose();
+      taskHandoff = undefined;
       mailReminders.dispose();
       taskBulk.dispose();
       noteBulk.dispose();
       calendarAgenda.dispose();
+      calendarNeedsReply.close();
+      calendarLinkedTime.dispose();
       calendarCreateSurface.dispose();
       calendarEventSurface.dispose();
+      contactRecipientGroups.dispose();
+      mailPurchaseRequests.dispose();
       mailMessageSurface.dispose();
       selectionNotePicker.reset();
       readerPassage.dispose();
       projectWork?.dispose();
+      workFilesVisit?.abort.abort();
+      noteCopyVisit?.abort.abort();
+      projectTimeVisit?.abort.abort();
+      projectConversationVisit?.abort.abort();
+      taskUpdateVisit?.abort.abort();
+      taskEvidenceOverlay?.abort.abort();
+      taskRepeatOverlay?.abort.abort();
       fileChatAbort?.abort(); filePreviewAbort?.abort(); fileDownloadAbort?.abort();
+      offlineFileVisit?.abort.abort();
       contactSearchRefresh.cancel();
       bookingSearchRefresh.cancel();
       taskSearchRefresh.cancel();
       commitmentSearchRefresh.cancel();
+      formResponseSearchRefresh.cancel();
       if (liveRefreshTimer !== null) {
         clearTimeout(liveRefreshTimer);
         liveRefreshTimer = null;
@@ -25904,6 +29935,11 @@ export const bootstrapDataRoute = (
       for (const off of liveUnsubscribers.splice(0)) off();
       closeFormResponseRunModal();
       recordsImport.destroy();
+      recordsTrashVisit?.abort.abort();
+      recordsChangeReviewVisit?.abort.abort();
+      recordsRelatedVisit?.abort.abort();
+      recordsFieldEditVisit?.abort.abort();
+      recordsDuplicateVisit?.abort.abort();
       workReferencePreviews.reset();
       workContactPickers.reset();
       workProjectPickers.reset();
@@ -25912,6 +29948,8 @@ export const bootstrapDataRoute = (
       taskReplyWatches.dispose();
       fileVersionUploadAbort?.abort();
       disposeUploadWidget();
+      sharedFileReview?.dispose();
+      sharedNoteReview?.dispose();
       routeRoot.removeEventListener('click', onClick);
       desktopToolbar?.lens.removeEventListener('click', onClick);
       desktopToolbar?.rail.removeEventListener('click', onClick);
@@ -25949,10 +29987,10 @@ export const bootstrapDataRoute = (
       collectionCollapseBreakpoint?.removeEventListener?.('change', onCollectionBreakpointChange);
       collectionRailBreakpoint?.removeEventListener?.('change', onCollectionRailBreakpointChange);
       desktopToolbarBreakpoint?.removeEventListener?.('change', onDesktopToolbarBreakpointChange);
-      recordsDesktopBreakpoint?.removeEventListener?.('change', onRecordsDesktopBreakpointChange);
+      recordsDesktopBreakpoint?.removeEventListener?.('change', onRecordsLayoutChange);
+      recordsCompactBreakpoint?.removeEventListener?.('change', onRecordsLayoutChange);
       mailReadingPaneBreakpoint?.removeEventListener?.('change', onMailReadingPaneBreakpointChange);
       calendarMonthBreakpoint?.removeEventListener?.('change', onCalendarMonthBreakpointChange);
-      fileBrowserBreakpoint?.removeEventListener?.('change', onFileBrowserBreakpointChange);
       contactPreviewBreakpoint?.removeEventListener?.('change', onContactPreviewBreakpointChange);
       workListReaderBreakpoint?.removeEventListener?.('change', onWorkListReaderBreakpointChange);
       projectWorkspaceBreakpoint?.removeEventListener?.('change', onProjectWorkspaceBreakpointChange);

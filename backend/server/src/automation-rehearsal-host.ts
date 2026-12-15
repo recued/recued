@@ -4,7 +4,7 @@ import { RpcError, AUTO_RUN_SERVER_FLOOR_MS, cronZoneFor, type EventTrigger, typ
 import { createAutoRunScheduler, MIN_CRON_INTERVAL_MS, validateCronInterval } from '@recued/scheduler';
 import { isValidPattern, type WarehouseEvent } from '@recued/warehouse-events';
 import type { ScheduleHandlerDeps } from './schedule-handler.js';
-import { updateSchedule } from './schedule-handler.js';
+import { readScheduleWorkingDayClosures, updateSchedule } from './schedule-handler.js';
 import type { TriggersRpcDeps } from './triggers/handler.js';
 import { triggerPreapprovalMaterial } from './triggers/store.js';
 import type { AutoRunRpcDeps } from './auto-run-handler.js';
@@ -51,7 +51,8 @@ export const createAutomationRehearsalHost = (deps: AutomationRehearsalHostDeps)
       filter: trigger.filter as Record<string, string | number | boolean> ?? null, fields: trigger.fields ?? null,
       watch_interval_ms: trigger.watch_interval_ms ?? null };
     if (schedule) current = { kind: 'schedule', enabled: preapprovalLogicalEnabled(deps.db, lifecycleKind(target), target.id, schedule.enabled),
-      cron_expression: schedule.cron_expression, missed_policy: schedule.missed_policy ?? 'auto' };
+      cron_expression: schedule.cron_expression, missed_policy: schedule.missed_policy ?? 'auto',
+      ...(schedule.working_day_closed_dates ? { working_day_closed_dates: schedule.working_day_closed_dates } : {}) };
     if (timer) current = { kind: 'timer', enabled: deps.timers.settingsStore.ownerEnabled(target.id), reset_circuit: false };
     const publisher = trigger?.publisher_id ?? schedule?.publisher_id ?? dish?.publisher_id;
     let reason: string | undefined;
@@ -91,6 +92,7 @@ export const createAutomationRehearsalHost = (deps: AutomationRehearsalHostDeps)
       }
     }
     if (candidate.kind === 'schedule') {
+      readScheduleWorkingDayClosures(candidate.working_day_closed_dates, candidate.cron_expression);
       const check = validateCronInterval(candidate.cron_expression, deps.schedules.cronFloorMs ?? MIN_CRON_INTERVAL_MS);
       if (!check.valid) throw new RpcError('invalid_cron', check.error ?? 'Invalid cron expression.', 400);
     }
@@ -125,7 +127,7 @@ export const createAutomationRehearsalHost = (deps: AutomationRehearsalHostDeps)
       if (clock.running) return answer('skip', 'The fixture has an overlapping run.');
       if (configuration.kind === 'schedule') {
         const schedule = { ...live.schedule!, ...configuration, last_run_at: clock.last_run_at,
-          missed_answer: undefined };
+          recurrence_effective_at: undefined, missed_answer: undefined };
         const selection = selectRecurringScheduleTick(schedule, clock.at, live.time_zone);
         if (selection === 'regular' && clock.last_run_at !== null && Math.floor(clock.last_run_at / 60_000) === Math.floor(clock.at / 60_000)) return answer('skip', 'This fixture already fired in the current cron minute.');
         if (selection === 'regular' || selection === 'fire') return answer('start', selection === 'regular' ? 'The clock matches a regular cron occurrence.' : 'The missed-run policy selects a catch-up.');
@@ -154,7 +156,8 @@ export const createAutomationRehearsalHost = (deps: AutomationRehearsalHostDeps)
         filter: candidate.filter, fields: candidate.fields, watch_interval_ms: candidate.watch_interval_ms });
       else if (candidate.kind === 'schedule') {
         const { eventBus: _eventBus, auditLog: _audit, ...quiet } = deps.schedules;
-        updateSchedule(quiet, target.id, { enabled: candidate.enabled, cron_expression: candidate.cron_expression, missed_policy: candidate.missed_policy });
+        updateSchedule(quiet, target.id, { enabled: candidate.enabled, cron_expression: candidate.cron_expression,
+          working_day_closed_dates: candidate.working_day_closed_dates, missed_policy: candidate.missed_policy });
       } else {
         if (live.current?.enabled !== candidate.enabled) deps.timers.settingsStore.setEnabled(target.id, live.recipe_id!, candidate.enabled);
         if (candidate.reset_circuit) deps.timers.circuitStore.clear(target.id);

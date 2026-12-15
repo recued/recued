@@ -324,14 +324,11 @@ describe('Phase D e2e — mail collection', () => {
     expect(list.records.length).toBe(1);
   });
 
-  it('runRetention is callable through the handler', async () => {
+  it('D-413 slice 5 — a mailbox\'s retention is refused through the handler: mail goes by a purge, in Storage', async () => {
     w = await mkWorld();
     const deps: CollectionHandlerDeps = { registry: w.registry };
-    const res = await handleCollectionRunRetention(deps, {
-      platform: 'mail', slug: 'work',
-    });
-    expect(typeof res.pruned).toBe('number');
-    expect(typeof res.bytes_freed).toBe('number');
+    await expect(handleCollectionRunRetention(deps, { platform: 'mail', slug: 'work' }))
+      .rejects.toMatchObject({ code: 'failed_precondition' });
   });
 });
 

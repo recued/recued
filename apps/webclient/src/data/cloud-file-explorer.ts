@@ -40,5 +40,6 @@ export const cloudFileRecord = (file: CloudFileSelection, sourceId: string): Col
     ...(file.mtime !== undefined ? { mtime: file.mtime } : {}),
     ...(file.export_as ? { saves_as: file.export_as.filename } : {}),
     ...(file.unavailable_reason ? { import_unavailable: file.unavailable_reason } : {}),
+    ...(file.can_ask_in_chat ? { connected_pdf_revision: file.selection_revision } : {}),
   },
 });

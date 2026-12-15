@@ -21,7 +21,7 @@
  *  attempt still tries to supersede rather than starting a fresh chain of
  *  copies.
  */
-import { RpcError, normalizeMailSend } from '@recued/contracts';
+import { RpcError, isIntakeReplyMailReference, isPurchaseOrderMailReference, normalizeMailSend } from '@recued/contracts';
 import type { MailDraftPrincipal, MailDraftStore } from '../../storage/mail-drafts.js';
 import type { CollectionRegistry } from '../registry.js';
 import type { MailCollection } from './mail-collection.js';
@@ -52,6 +52,12 @@ export const handleMailDraftSaveToMailbox = async (
   // authority over this draft before its content can leave Recued.
   const draft = await deps.drafts.get({ draft_id }, principal);
   const content = normalizeMailSend(draft.content);
+  if (isPurchaseOrderMailReference(content.reconciliation_id)) {
+    throw new RpcError('bad_request', 'Review and send this purchase order in Recued Mail.', 400);
+  }
+  if (isIntakeReplyMailReference(content.reconciliation_id)) {
+    throw new RpcError('bad_request', 'Send this reply in Recued Mail to record it on the request.', 400);
+  }
   const slug = content.instance;
 
   const collection = deps.registry.get('mail', slug) as MailCollection | undefined;

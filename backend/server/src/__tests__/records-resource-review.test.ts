@@ -99,6 +99,7 @@ describe('Records uses the shared resource review and its existing atomic revisi
     try {
       setup(db);
       db.exec('DROP TRIGGER core_records_resource_incarnation');
+      db.exec('DROP TRIGGER task_time_entry_project_release');
       db.exec('ALTER TABLE core_records DROP COLUMN resource_incarnation');
       const exec = db.exec.bind(db);
       const intercepted = vi.spyOn(db, 'exec').mockImplementation(sql => {

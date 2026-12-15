@@ -32,6 +32,18 @@ import { handleExecute } from '../execute-handler.js';
 import { reconcileMcpAction } from '../mcp-server.js';
 import type { McpActionRecord } from '../mcp-action-store.js';
 import { isMirroredCollection } from '../collections/mirrored-collection.js';
+import { createLocalBookingCalendarReader, createOutlookBookingCalendarReader } from '../collections/calendar/booking-availability.js';
+import { createWorkingDayCalendarStore } from '../storage/working-day-calendar-store.js';
+import { sendBookingHostNotice } from '../ports/reception/notify-booking-host.js';
+import { createProcedureAcknowledgments, type ProcedureAcknowledgments } from '../procedure-acknowledgments.js';
+import { RECIPIENT_CODE_MINUTES, type ReceptionRecipient } from '../reception-recipient-verification.js';
+import { withRunAbortContext } from '../execution/run-abort-context.js';
+import type { MailCollection } from '../collections/mail/mail-collection.js';
+import { isServerPausedIn } from '../server-state.js';
+import { overlapsSchedulingSlot, type SchedulingCalendarEventsReader } from '../ports/reception/scheduling-calendar-reader.js';
+import type { CalendarCollection } from '../collections/calendar/calendar-collection.js';
+import { createSessionSignupCalendarSource } from '../collections/calendar/session-signup-events.js';
+import { DEFAULT_LOCAL_CALENDAR_SLUG } from '../collections/calendar/local-provider.js';
 import {
   isVerifiedWebclientBundlePresent,
   resolveServedWebclientBundleDir,
@@ -68,6 +80,7 @@ export interface ComposeIngressRpcContextOptions {
     | 'schedulingFormNonceStoreRef'
     | 'intakeRecipePairStoreRef'
     | 'intakeFormSubmissionStoreRef'
+    | 'formResponseStoreRef'
     | 'intakeFormNonceStoreRef'
     | 'dropBlobStoreRef'
     | 'dropLinkNonceStoreRef'
@@ -131,7 +144,7 @@ export interface ComposeIngressRpcContextOptions {
   readonly collection?: Pick<
     CollectionContext,
     'inboundFileCollection' | 'collectionRegistry'
-  >;
+  > & Partial<Pick<CollectionContext, 'calendarStack' | 'mailStack'>>;
   readonly execution: Pick<
     ExecutionContext,
     // D-207 slice 1c — the two contract stores the reception door is minted into.
@@ -282,6 +295,40 @@ export const composeIngressRpcContext = async (
   const resolveRecipeOpRisk: ((opId: string) => string | undefined) | undefined =
     composeRecipeOpRiskResolver(executeDeps);
 
+  const closureCalendars = storage.db && collection?.collectionRegistry ? createWorkingDayCalendarStore(storage.db) : undefined;
+  const registry = collection?.collectionRegistry;
+  const bookingHosts = storage.workEntityStoreRef?.receptionBookingHosts;
+  const teamMailboxes = () => (registry?.list() ?? []).flatMap(source =>
+    source.platform === 'mail' && 'sendCapable' in source && source.sendCapable === true
+      && 'send' in source && typeof source.send === 'function' ? [source.slug] : []);
+  const outlookBookingReader = registry && collection?.calendarStack
+    ? createOutlookBookingCalendarReader(collection.calendarStack.instances,
+      slug => registry.get('calendar', slug) as CalendarCollection | undefined) : undefined;
+  const localBookingReader = registry ? createLocalBookingCalendarReader(() =>
+    registry.get('calendar', DEFAULT_LOCAL_CALENDAR_SLUG) as CalendarCollection | undefined) : undefined;
+  if (bookingHosts && outlookBookingReader) {
+    bookingHosts.configureAvailability((host, slot, timeZone, checkLocal) => {
+      const window = { window_start: slot.start_at, window_end: slot.end_at, timezone: timeZone };
+      const outlook = outlookBookingReader.listOutlookComplete(host.calendar, window, 512);
+      const local = checkLocal ? localBookingReader?.list(window) : [];
+      return !!outlook && !!local && !overlapsSchedulingSlot(outlook, slot) && !overlapsSchedulingSlot(local, slot);
+    });
+  }
+  if (bookingHosts && registry && storage.db) {
+    const database = storage.db;
+    const senderReady = (sender: string) => !isServerPausedIn(database) && teamMailboxes().includes(sender);
+    backgroundServices.registerInterval({
+      name: 'reception-booking-host-notices', intervalMs: 10_000, fireImmediate: true,
+      tick: () => bookingHosts.deliver({
+        now: Date.now,
+        senderReady,
+        send: (notice, current) => sendBookingHostNotice(registry, notice, () => current() && senderReady(notice.sender)),
+      }),
+    });
+  }
+  const listHostBookings: SchedulingCalendarEventsReader['listHostBookings'] = bookingHosts
+    ? (host, bounds) => bookingHosts.listBusy(host, { start_at: bounds.window_start, end_at: bounds.window_end }, bounds.exclude_booking_id)
+    : undefined;
   const receptionBundle = await composeReceptionSubstrate({
     // WatchSource reception push source — verified mutation arrivals
     // emit `data.reception.<kind>.request.created` on the one bus.
@@ -310,6 +357,8 @@ export const composeIngressRpcContext = async (
     statusProjectionStore: storage.statusProjectionStoreRef,
     statusEntitySourceReader,
     workEntityStore: storage.workEntityStoreRef,
+    ...(storage.workEntityStoreRef && outlookBookingReader ? { bookingCoverWork: storage.workEntityStoreRef } : {}),
+    readReceptionBooking: storage.workEntityStoreRef?.readBooking,
     // D-207 slice 3c — what the reception RUNNER opens an order against when a paired
     // recipe's config names an offer; also the rpc handler's offer read.
     sellerOfferStore: app.sellerStoreRef,
@@ -321,7 +370,28 @@ export const composeIngressRpcContext = async (
     ...(fireReceptionWorkflow ? { fireReceptionWorkflow } : {}),
     ipBlockStore: storage.ipBlockStoreRef,
     schedulingFormNonceStore: storage.schedulingFormNonceStoreRef,
+    ...(localBookingReader ? {
+      schedulingCalendarReader: {
+        ...localBookingReader,
+        ...(closureCalendars ? { listClosureCalendars: closureCalendars.list, readClosureCalendar: closureCalendars.get } : {}),
+        ...(storage.workEntityStoreRef
+          ? { listLinkBookings: storage.workEntityStoreRef.listReceptionBookingBusy,
+              listUnassignedLinkBookings: storage.workEntityStoreRef.listUnassignedReceptionBookingBusy }
+          : {}),
+        ...outlookBookingReader,
+        ...(bookingHosts ? {
+          assignedHost: (id: string) => bookingHosts.assignment(id)?.host ?? null,
+          listHostBookings,
+          ...(outlookBookingReader && storage.db ? { teamMailboxes } : {}),
+        } : {}),
+      },
+    } : {}),
+    ...(collection?.calendarStack ? {
+      sessionSignupCalendar: createSessionSignupCalendarSource(collection.calendarStack.instances,
+        slug => collection.collectionRegistry.get('calendar', slug) as CalendarCollection | undefined),
+    } : {}),
     intakeFormSubmissionStore: storage.intakeFormSubmissionStoreRef,
+    formResponseStore: storage.formResponseStoreRef,
     intakeRecipePairStore: storage.intakeRecipePairStoreRef,
     recipeStore: storage.recipeStore,
     recordsStore: storage.recordsStore,
@@ -355,6 +425,55 @@ export const composeIngressRpcContext = async (
     ...(dropAttachFileDeps ? { attachFileDeps: dropAttachFileDeps } : {}),
     ...(app.contactStoreRef ? { contactStore: app.contactStoreRef } : {}),
   });
+
+  const procedureAcknowledgments: ProcedureAcknowledgments | undefined = (() => {
+    const db = storage.db, work = storage.workEntityStoreRef, stack = collection?.mailStack;
+    if (!db || !work || !stack || !registry || !receptionBundle) return undefined;
+    const getMailbox = (slug: string) => registry.get('mail', slug) as MailCollection | undefined;
+    const senderIdentity = (slug: string) => {
+      const instance = stack.instances.get('mail', slug);
+      const incarnation = stack.instances.getIncarnation?.('mail', slug);
+      const mailbox = getMailbox(slug);
+      if (!instance || !incarnation || !mailbox?.sendCapable
+        || instance.auth_state === 'expired' || instance.auth_state === 'unauthorized') return null;
+      return JSON.stringify([incarnation, instance.adapter_type, mailbox.accountEmail]);
+    };
+    const deliverMail = async (recipient: ReceptionRecipient, message: { subject: string; body_text: string },
+      check: () => void, attemptId?: string) => {
+      const mailbox = getMailbox(recipient.sender);
+      if (!mailbox?.sendCapable) throw new Error('The sending mailbox is unavailable.');
+      await withRunAbortContext({ unattended_mail: true }, () => mailbox.send({
+        ...message, to: [recipient.email], self_addressed: true, redact_audit_recipients: true,
+        ...(attemptId ? { reconciliation_id: 'procedure-invitation:' + attemptId, recheck_before_provider_dispatch: true }
+          : { verification_code: true }),
+        before_dispatch: () => {
+          if (getMailbox(recipient.sender) !== mailbox) throw new Error('The sending mailbox changed.');
+          check();
+        },
+      }));
+    };
+    const service = createProcedureAcknowledgments({
+      db, procedures: work.noteProcedures, getPepper: receptionBundle.receptionPortDeps.getPepper,
+      getShareBaseUrl: receptionBundle.receptionRpcDeps.getShareBaseUrl, now: receptionBundle.receptionPortDeps.now,
+      isPaused: () => isServerPausedIn(db) || app.isVaultUnlocked?.() === false,
+      mailer: {
+        senderIdentity,
+        senders: () => teamMailboxes().flatMap(slug => senderIdentity(slug)
+          ? [{ slug, email: getMailbox(slug)!.accountEmail || slug }] : []),
+        sendCode: (recipient, code, check) => deliverMail(recipient, {
+          subject: 'Your Recued verification code',
+          body_text: `Your verification code is ${code}. It expires within ${RECIPIENT_CODE_MINUTES} minutes.`,
+        }, check),
+        sendInvitation: (recipient, url, attempt, check) => deliverMail(recipient, {
+          subject: 'Please acknowledge an approved procedure',
+          body_text: `You’ve been asked to acknowledge an approved procedure. Use this link to verify your email and read the approved copy.\n\n${url}`,
+        }, check, attempt),
+      },
+    });
+    backgroundServices.registerInterval({ name: 'procedure-acknowledgment-invitations', intervalMs: 10_000,
+      fireImmediate: true, tick: service.deliver });
+    return service;
+  })();
 
   const mcpHttpBundle = composeMcpHttpTransport({
     executeDeps: execution.executeDeps,
@@ -537,7 +656,8 @@ export const composeIngressRpcContext = async (
     tlsDomainStore,
     tlsDomainRpcDeps,
     receptionRpcDeps: receptionBundle?.receptionRpcDeps,
-    receptionPortDeps: receptionBundle?.receptionPortDeps,
+    receptionPortDeps: receptionBundle ? { ...receptionBundle.receptionPortDeps,
+      ...(procedureAcknowledgments ? { procedureAcknowledgments } : {}) } : undefined,
     mcpHttpDeps: mcpHttpBundle?.mcpHttpDeps,
     localMcpDeps: mcpHttpBundle?.localMcpDeps,
     llmGatewayDeps,

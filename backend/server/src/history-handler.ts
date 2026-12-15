@@ -33,6 +33,9 @@
 
 import type {
   Actor,
+  AiAutomationAskKind,
+  Checkpoint,
+  GridDecision,
   HandlerSlice,
   ServerPendingAsk,
   ServerRecentExecution,
@@ -43,17 +46,26 @@ import type {
 // D-161 P3 — actor-lane default + wire-input sanitizer for the aggregate
 // "Recent activity" feed (`execution.recent`).
 import {
+  AI_AUTOMATION_LEAD_ASK_KIND,
+  AI_AUTOMATION_NOTIFY_FIRST_ASK_KIND,
+  AI_AUTOMATION_REPLY_TOOL,
+  aiAutomationAskKind,
+  aiAutomationOf,
   BROWSER_SECRET_ASK_KIND,
   BROWSER_SECRET_MAX_CHARS,
   PREAPPROVAL_NOTIFICATION_HANDLER,
   readBrowserSecretPrompt,
+  tier1CallTitle,
   TIMELINE_DEFAULT_ORIGIN_ACTORS,
   provenanceAttributionFromSource,
-  sanitizeTimelineOriginFilter,
+  sanitizeTimelineOriginFilter, AI_AUTOMATION_ORDER_ASK_KIND, parseAiAutomationOrderAskPayload,
 } from '@recued/contracts';
 import type { AuditLogStore } from '@recued/storage';
-import { isPreflightApprovalKind, preflightAskHolds, type planApproval } from '@recued/gateway';
+import {
+  isHeldBatchAsk, isPreflightApprovalKind, PREFLIGHT_HANDLER_KIND, preflightAskHolds, type planApproval,
+} from '@recued/gateway';
 import type { PendingAsk } from '@recued/notification';
+import { readRecordedAskRows } from './ask-card-held-op-details.js';
 import { PAUSED_APPROVAL_ANSWERS, PAUSED_APPROVAL_REFUSAL } from './pause-approval.js';
 
 import type { WsClient } from './ws-server.js';
@@ -104,6 +116,15 @@ export interface HistoryDeps {
   /** D-336 slice N — the card in Chat of a held chat write's ask, or null
    *  (`createAskChatPlanFinder`). Absent ⇒ no ask carries `chat_plan`. */
   findAskChatPlan?: (ask: PendingAsk) => Promise<ServerPendingAsk['chat_plan'] | null>;
+  /** D-410 slice 4a, part 2 — an AI automation's held call's case, and why it asks, or null
+   *  (`createAskAiAutomationFinder`). Absent ⇒ no ask carries `ai_automation`. */
+  findAskAiAutomation?: (ask: PendingAsk) => Promise<ServerPendingAsk['ai_automation'] | null>;
+  /** D-410 slice 10, part 3 — a held batch's calls' cases, or null (`createHeldBatchCallsFinder`). Absent ⇒ no ask
+   *  carries `held_batch`. */
+  findHeldBatchCalls?: (ask: PendingAsk) => Promise<ServerPendingAsk['held_batch'] | null>;
+  /** D-410 ruling 19 — the AI's advice on an ask, for an action the owner switched it on for, or null
+   *  (`OwnerAskAdvisor.adviceOf`). Absent ⇒ no ask carries `advice`. */
+  askAdviceOf?: (ask: PendingAsk) => ServerPendingAsk['advice'] | null;
   /** D-188 — is this ask an approval the owner's pause holds back until Resume
    *  (`pause-approval.ts askWaitsForResume`)? Absent ⇒ no ask carries `paused`. */
   askWaitsForResume?: (ask: PendingAsk) => Promise<boolean>;
@@ -311,6 +332,39 @@ export const handlePendingAsks = async (
       }
     }))
     : undefined;
+  // D-410 slice 4a, part 2 — and an AI automation's held call's case: one read for a preflight ask (part 5b, step 4: or
+  // a lead's), none for the rest. One that cannot be read costs only its own case.
+  const automations = deps.findAskAiAutomation !== undefined
+    ? await Promise.all(sorted.map(async (p) => {
+      try {
+        return await deps.findAskAiAutomation!(p);
+      } catch {
+        return null;
+      }
+    }))
+    : undefined;
+  // D-410 ruling 19 — and the AI's advice on each, one stored read for an ask that has some. One that cannot be read
+  // is shown without it.
+  // D-410 slice 10, part 3 — and a held batch's calls' cases: reads for a held batch only. One that cannot be read
+  // costs only its own list.
+  const heldBatches = deps.findHeldBatchCalls !== undefined
+    ? await Promise.all(sorted.map(async (p) => {
+      try {
+        return await deps.findHeldBatchCalls!(p);
+      } catch {
+        return null;
+      }
+    }))
+    : null;
+  const advice = deps.askAdviceOf !== undefined
+    ? sorted.map((p) => {
+      try {
+        return deps.askAdviceOf!(p);
+      } catch {
+        return null;
+      }
+    })
+    : undefined;
   // D-188 — and whether each waits for Resume: no read at all while the server runs, one for a
   // preflight ask while it is paused. One that cannot be read is shown as it was.
   const waits = deps.askWaitsForResume !== undefined
@@ -356,6 +410,12 @@ export const handlePendingAsks = async (
       ...actionNameOf(deps, p),
       // And the held chat write's card in Chat, for the same reason.
       ...(chatPlans?.[i] ? { chat_plan: chatPlans[i]! } : {}),
+      // D-410 slice 4a, part 2 — and an AI automation's held call's case and why it asks, for the same reason.
+      ...(automations?.[i] ? { ai_automation: automations[i]! } : {}),
+      // D-410 slice 10, part 3 — and a held batch's calls' cases, for the same reason.
+      ...(heldBatches?.[i] ? { held_batch: heldBatches[i]! } : {}),
+      // D-410 ruling 19 — and the AI's advice on it, for the same reason.
+      ...(advice?.[i] ? { advice: advice[i]! } : {}),
       // D-335 slice Z — and what a secret ask asks for, so its card takes the value in a field of its
       // own: named here for the same reason again.
       ...secretPromptOf(p),
@@ -374,18 +434,22 @@ export const handlePendingAsks = async (
 };
 
 /** D-336 slice N — the card in Chat of a held chat write (D-329), for its ask: the plan its
- *  hold's run belongs to, while it still waits on that run. A preflight ask from anywhere else
+ *  hold's run belongs to, while it still waits on that run. D-410 slice 10 — and for the notice of a call held for its
+ *  time, that call's card. A preflight ask from anywhere else
  *  (a recipe run, an AI app over MCP) has no plan, so no card. `changeable` when that card can
  *  change the call before the yes: it takes a change to some argument (`editable_args`), and
  *  the reviewed arguments could be read, which the card needs. */
 export const createAskChatPlanFinder = (
   plans: Pick<planApproval.PlanApprovalStore, 'findByHoldRun'>,
 ) => async (ask: PendingAsk): Promise<ServerPendingAsk['chat_plan'] | null> => {
+  // D-410 slice 10 — the notice of a call held for its time leads to that call's card, which can change it before it
+  // goes, with Go ahead now (§4.1: "or opens a reply to edit it, by its link").
+  const notice = ask.handler_kind === AI_AUTOMATION_NOTIFY_FIRST_ASK_KIND;
   // D-177 §N.15.9 (1c-b) — a round's one approval of several of the chat's own writes is their
   // group's card: found by its first hold.
-  const [first, ...more] = preflightAskHolds(ask);
-  const run_id = first?.run_id;
-  if (!isPreflightApprovalKind(ask.handler_kind) || run_id === undefined) return null;
+  const [first, ...more] = notice ? [] : preflightAskHolds(ask);
+  const run_id = notice ? noticeHoldRun(ask) : isPreflightApprovalKind(ask.handler_kind) ? first?.run_id : undefined;
+  if (run_id === undefined) return null;
   // A lapsed hold's plan is cancelled, so it no longer waits either.
   const plan = await plans.findByHoldRun?.(run_id);
   if (plan === undefined || plan.status !== 'proposed') return null;
@@ -394,6 +458,253 @@ export const createAskChatPlanFinder = (
     && (plan.editable_args?.length ?? 0) > 0 && plan.args !== null && typeof plan.args === 'object';
   return { session_id: plan.session_id, plan_id: plan.plan_id, ...(changeable ? { changeable: true } : {}) };
 };
+
+/** D-410 slice 10 — the hold's run the notice of a call held for its time tells of: its payload's, as
+ *  `ai-automation/notify-first.ts` raises it, read defensively (stored JSON). */
+const noticeHoldRun = (ask: PendingAsk): string | undefined => {
+  const run_id: unknown = ask.handler_payload.hold_run_id;
+  return typeof run_id === 'string' && run_id !== '' ? run_id : undefined;
+};
+
+/** D-410 slice 4a, part 2 — what an AI automation's held call's ask is read from: its hold, its case, and (for its
+ *  kind) the automation's log and the automation's name. */
+export interface AskAiAutomationDeps {
+  readonly getCheckpoint: (checkpoint_id: string) => Promise<Checkpoint | null>;
+  readonly caseOf: (case_id: string) => {
+    readonly chat_session_id: string | null; readonly life: { readonly handed_over: boolean };
+  } | null;
+  /** The log's entry for the held write the ask answers (`AiAutomationStore.actionByHold`). Absent: no kind. */
+  readonly actionByHold?: (hold_run_id: string) => {
+    readonly case_id: string; readonly tool_name: string; readonly grid?: GridDecision;
+  } | null;
+  /** The automation's dish's name, as its owner named it. */
+  readonly automationName?: (automation_id: string) => string | undefined;
+  /** D-410 slice 4b — a Chat's title as the owner knows it now: the case's name on its ask. Absent: not named. */
+  readonly chatTitleOf?: (chat_session_id: string) => string | undefined;
+  /** D-410 slice 10 — a call held for its time, kept as an item (`AiAutomationStore.notifyItem`): its notice's case,
+   *  hold and time. Absent: a notice is shown as any ask. */
+  readonly notifyItem?: (hold_run_id: string) => {
+    readonly case_id: string; readonly checkpoint_id: string; readonly ask_id: string | null; readonly due_at: number | null;
+  } | null;
+}
+
+/** The deps as the server composes them (`compose-listeners.ts`), its AI automation read when an ask is (it is composed
+ *  after the history's deps). The automation's name is its dish's, as the owner named it; a recipe's only dish goes by
+ *  the recipe's name (D-319). */
+export const aiAutomationAskDeps = (deps: {
+  readonly getCheckpoint: AskAiAutomationDeps['getCheckpoint'];
+  readonly service: () => {
+    caseOf(case_id: string): ReturnType<AskAiAutomationDeps['caseOf']>;
+    actionByHold(hold_run_id: string): ReturnType<NonNullable<AskAiAutomationDeps['actionByHold']>>;
+    notifyItem(hold_run_id: string): ReturnType<NonNullable<AskAiAutomationDeps['notifyItem']>>;
+  } | undefined;
+  readonly dishOf: (dish_id: string) => { readonly name: string; readonly recipe_id: string } | null | undefined;
+  readonly recipeNameOf: (recipe_id: string) => string | undefined;
+  readonly chatTitleOf?: (chat_session_id: string) => string | undefined;
+}): AskAiAutomationDeps => ({
+  getCheckpoint: deps.getCheckpoint,
+  ...(deps.chatTitleOf !== undefined ? { chatTitleOf: deps.chatTitleOf } : {}),
+  caseOf: (case_id) => deps.service()?.caseOf(case_id) ?? null,
+  actionByHold: (hold_run_id) => deps.service()?.actionByHold(hold_run_id) ?? null,
+  notifyItem: (hold_run_id) => deps.service()?.notifyItem(hold_run_id) ?? null,
+  automationName: (dish_id) => {
+    const dish = deps.dishOf(dish_id);
+    if (dish === null || dish === undefined) return undefined;
+    return dish.name !== '' ? dish.name : deps.recipeNameOf(dish.recipe_id);
+  },
+});
+
+/** The case an ask's held call was made in, and the held write it answers (the hold's run). */
+const readAskAiAutomation = async (deps: AskAiAutomationDeps, ask: PendingAsk): Promise<{
+  readonly found: NonNullable<ServerPendingAsk['ai_automation']>; readonly hold_run_id: string;
+} | null> => {
+  if (ask.handler_kind !== PREFLIGHT_HANDLER_KIND || ask.handler_payload.batch_id !== undefined) return null;
+  // A call's own ask names one hold: a round's gathered approval is another kind, turned away above.
+  const [hold] = preflightAskHolds(ask);
+  if (hold?.checkpoint_id === undefined) return null;
+  const checkpoint = await deps.getCheckpoint(hold.checkpoint_id);
+  const case_id = aiAutomationOf(checkpoint?.raw_op?.execution_source)?.case_id;
+  const why = readRecordedAskRows(checkpoint?.preflight_context?.ai_automation_rows);
+  if (checkpoint === null || case_id === undefined || why.length === 0) return null;
+  const held = deps.caseOf(case_id);
+  if (held === null) return null;
+  const chat_session_id = held.chat_session_id ?? checkpoint.raw_op?.tier1_session_id;
+  // Slice 4a, part 2's last step — its kind, as the automation's log decided the call: never in a case the owner
+  // holds, where the AI only drafts, and only for the log's entry of this held write in this case.
+  const action = held.life.handed_over ? null : deps.actionByHold?.(checkpoint.run_id) ?? null;
+  const kind: AiAutomationAskKind | undefined = action !== null && action.case_id === case_id && action.grid !== undefined
+    ? aiAutomationAskKind(action.grid, {
+      tool: action.tool_name,
+      ...withWords(tier1CallTitle(action.tool_name, {})),
+      ...withName(deps.automationName?.(action.grid.automation_id)),
+    })
+    : undefined;
+  // Slice 4b — the case by its Chat's name as it is now, and the record the call acts on (§17.1).
+  const case_title = chat_session_id !== undefined && chat_session_id !== '' ? chatTitle(deps, chat_session_id) : undefined;
+  const record = askRecordOf(checkpoint);
+  return {
+    found: {
+      case_id,
+      ...(chat_session_id !== undefined && chat_session_id !== '' ? { chat_session_id } : {}),
+      ...(held.life.handed_over ? { handed_over: true as const } : {}),
+      why,
+      ...(kind !== undefined ? { kind } : {}),
+      ...(case_title !== undefined ? { case_title } : {}),
+      ...(record !== undefined ? { record } : {}),
+    },
+    hold_run_id: checkpoint.run_id,
+  };
+};
+
+/** D-410 slice 4b — a Chat's title, on one line, or undefined when it has none or cannot be read: a name is display
+ *  only, and never costs the ask. */
+const chatTitle = (deps: AskAiAutomationDeps, chat_session_id: string): string | undefined => {
+  try {
+    const title = deps.chatTitleOf?.(chat_session_id)?.replace(/\s+/gu, ' ').trim();
+    return title !== undefined && title !== '' ? title : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** D-410 slice 4b — the record an AI automation's held call acts on, as its host wrote it into the call (§17.1): a
+ *  reply's is the email it answers (`answers`, the case's, never the model's). Read defensively: stored JSON. A task
+ *  names none; it makes its record only once approved. */
+const askRecordOf = (checkpoint: Checkpoint): NonNullable<ServerPendingAsk['ai_automation']>['record'] => {
+  if (checkpoint.raw_op?.tier1_tool !== AI_AUTOMATION_REPLY_TOOL) return undefined;
+  const args: unknown = checkpoint.raw_op.op_args;
+  const answers: unknown = args !== null && typeof args === 'object' ? (args as { answers?: unknown }).answers : undefined;
+  if (answers === null || typeof answers !== 'object') return undefined;
+  const { slug, record_id } = answers as { slug?: unknown; record_id?: unknown };
+  return typeof slug === 'string' && slug !== '' && typeof record_id === 'string' && record_id !== ''
+    ? { kind: 'email', slug, record_id } : undefined;
+};
+const withWords = (toolWords: string | undefined): { toolWords?: string } => toolWords !== undefined ? { toolWords } : {};
+const withName = (automationName: string | undefined): { automationName?: string } =>
+  automationName !== undefined ? { automationName } : {};
+
+/** D-410 slice 4a, part 2 — an AI automation's held call, for its ask (§7, §15.5, §17.1): the case it was made in, as
+ *  the hold recorded it (its source's case, the Chat it was made in, why it asks), whether the owner holds that case
+ *  already, and the call's kind. Null for an approval of several, which lists no one call's reasons, for a call
+ *  outside a case, and for a case that is no longer there: there is nothing left to take over.
+ *  D-410 part 5b, step 4 — and a lead's ask (`readLeadAskAiAutomation`); slice 10, the notice of a call held for its
+ *  time (`readNoticeAiAutomation`). */
+export const createAskAiAutomationFinder = (deps: AskAiAutomationDeps) =>
+  async (ask: PendingAsk): Promise<ServerPendingAsk['ai_automation'] | null> =>
+    ask.handler_kind === AI_AUTOMATION_LEAD_ASK_KIND
+      ? readLeadAskAiAutomation(deps, ask)
+      : ask.handler_kind === AI_AUTOMATION_NOTIFY_FIRST_ASK_KIND
+        ? readNoticeAiAutomation(deps, ask)
+        : ask.handler_kind === AI_AUTOMATION_ORDER_ASK_KIND
+          ? readOrderAskAiAutomation(deps, ask)
+          : (await readAskAiAutomation(deps, ask))?.found ?? null;
+
+/** D-410 slice 10, part 3 — a batch an AI automation held past its limits (§17.1), for its card: each call's case as
+ *  the case stands now (its Chat and that Chat's title), by the call's number in the ask's text, read from the call's
+ *  hold as an ask of one call's is (`readAskAiAutomation`). A call whose hold or case is no longer there is left out;
+ *  with none left, none. Its members are stored JSON, read defensively. */
+export const createHeldBatchCallsFinder = (deps: AskAiAutomationDeps) =>
+  async (ask: PendingAsk): Promise<ServerPendingAsk['held_batch'] | null> => {
+    if (!isHeldBatchAsk(ask)) return null;
+    const members: unknown = ask.handler_payload.members;
+    if (!Array.isArray(members)) return null;
+    const calls: Array<NonNullable<ServerPendingAsk['held_batch']>['calls'][number]> = [];
+    for (const [index, member] of members.entries()) {
+      const checkpoint_id: unknown = member !== null && typeof member === 'object'
+        ? (member as { checkpoint_id?: unknown }).checkpoint_id : undefined;
+      if (typeof checkpoint_id !== 'string' || checkpoint_id === '') continue;
+      const checkpoint = await deps.getCheckpoint(checkpoint_id);
+      const case_id = aiAutomationOf(checkpoint?.raw_op?.execution_source)?.case_id;
+      if (checkpoint === null || case_id === undefined) continue;
+      const held = deps.caseOf(case_id);
+      if (held === null) continue;
+      const chat_session_id = held.chat_session_id ?? checkpoint.raw_op?.tier1_session_id;
+      const case_title = chat_session_id !== undefined && chat_session_id !== '' ? chatTitle(deps, chat_session_id) : undefined;
+      calls.push({
+        n: index + 1,
+        case_id,
+        ...(chat_session_id !== undefined && chat_session_id !== '' ? { chat_session_id } : {}),
+        ...(case_title !== undefined ? { case_title } : {}),
+      });
+    }
+    return calls.length > 0 ? { calls } : null;
+  };
+
+/** D-410 slice 10 — the notice of a call held for its time (§4.1, §15.5), for its card: the case its item keeps, as the
+ *  case stands now (its Chat and that Chat's title, whether the owner holds it), the record its call acts on, and when
+ *  it goes. It asks for no yes: no reasons and no kind, so approving every ask of one kind never reaches it. Its time is
+ *  the item's only for the notice the item sent (an item's time starts as its notice goes out). Null for an item no
+ *  longer kept (a deleted automation's) and for a case that is no longer there: it is shown as any ask, with its Stop. */
+const readNoticeAiAutomation = async (deps: AskAiAutomationDeps, ask: PendingAsk): Promise<ServerPendingAsk['ai_automation'] | null> => {
+  const hold_run_id = noticeHoldRun(ask);
+  const item = hold_run_id === undefined ? null : deps.notifyItem?.(hold_run_id) ?? null;
+  if (item === null) return null;
+  const held = deps.caseOf(item.case_id);
+  if (held === null) return null;
+  const checkpoint = await deps.getCheckpoint(item.checkpoint_id);
+  const chat_session_id = held.chat_session_id ?? checkpoint?.raw_op?.tier1_session_id;
+  const case_title = chat_session_id !== undefined && chat_session_id !== '' ? chatTitle(deps, chat_session_id) : undefined;
+  const record = checkpoint === null ? undefined : askRecordOf(checkpoint);
+  return {
+    case_id: item.case_id,
+    ...(chat_session_id !== undefined && chat_session_id !== '' ? { chat_session_id } : {}),
+    ...(held.life.handed_over ? { handed_over: true as const } : {}),
+    why: [],
+    ...(case_title !== undefined ? { case_title } : {}),
+    ...(record !== undefined ? { record } : {}),
+    notify_first: item.ask_id === ask.ask_id && item.due_at !== null ? { goes_at: item.due_at } : {},
+  };
+};
+
+/** D-410 part 5b, step 4 — a lead's ask (§7.3), for its card: the case it asks about, as the case stands now (its Chat
+ *  and that Chat's title, whether the owner holds it), so the card names the case, links its Chat and offers Take over
+ *  as a held call's does. It holds no call: no reasons, no kind and no record. The case is the one its payload names
+ *  (`ai-automation/lead.ts`), read defensively: stored JSON. Null for a case that is no longer there, whose answer does
+ *  nothing (a deleted automation's). */
+/** D-410 part 5d, step 4a — an order's ask (§7.6), for its card: the case it asks about, as the case stands now (whether
+ *  the owner holds it), and a send's document, which the card links to its page in the app, where it is read before
+ *  the yes. It holds no call: no reasons and no kind. Its case has no Chat, and its card no Take over. The payload is
+ *  the order work's (`ai-automation/paid-documents.ts`), read defensively: stored JSON. Null for a case that is no
+ *  longer there. */
+const readOrderAskAiAutomation = (deps: AskAiAutomationDeps, ask: PendingAsk): ServerPendingAsk['ai_automation'] | null => {
+  const payload = parseAiAutomationOrderAskPayload(ask.handler_payload);
+  if (payload === null) return null;
+  const held = deps.caseOf(payload.case_id);
+  if (held === null) return null;
+  return {
+    case_id: payload.case_id,
+    ...(held.life.handed_over ? { handed_over: true as const } : {}),
+    order: true,
+    why: [],
+    ...(payload.artifact_ref !== undefined ? { record: { kind: 'file' as const, record_id: payload.artifact_ref } } : {}),
+  };
+};
+
+const readLeadAskAiAutomation = (deps: AskAiAutomationDeps, ask: PendingAsk): ServerPendingAsk['ai_automation'] | null => {
+  const case_id: unknown = ask.handler_payload.case_id;
+  if (typeof case_id !== 'string' || case_id === '') return null;
+  const held = deps.caseOf(case_id);
+  if (held === null) return null;
+  const chat_session_id = held.chat_session_id ?? '';
+  const case_title = chat_session_id !== '' ? chatTitle(deps, chat_session_id) : undefined;
+  return {
+    case_id,
+    ...(chat_session_id !== '' ? { chat_session_id } : {}),
+    ...(held.life.handed_over ? { handed_over: true as const } : {}),
+    lead: true,
+    why: [],
+    ...(case_title !== undefined ? { case_title } : {}),
+  };
+};
+
+/** D-410 slice 4a, part 2's last step — an ask's kind and the held write it answers, read as its card's kind is, so
+ *  approving every ask of one kind approves what the owner was shown (`ai_automation.asks.approve`). Null for an ask
+ *  that has no kind. */
+export const createAskKindReader = (deps: AskAiAutomationDeps) =>
+  async (ask: PendingAsk): Promise<{ readonly kind: AiAutomationAskKind; readonly hold_run_id: string } | null> => {
+    const read = await readAskAiAutomation(deps, ask);
+    return read?.found.kind !== undefined ? { kind: read.found.kind, hold_run_id: read.hold_run_id } : null;
+  };
 
 /** D-335 slice Z — `{ secret_prompt }` for an ask for a browser step's secret, else nothing. */
 const secretPromptOf = (ask: PendingAsk): { secret_prompt?: NonNullable<ServerPendingAsk['secret_prompt']> } => {

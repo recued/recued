@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { collectFormValueRefs, collectWholeFormRecordRefs, resolveDeep } from '@recued/contracts';
+import { IngredientError } from '@recued/ingredients';
 import type { IngredientExecutor, ExecutionContext } from '../types.js';
 import { runStep, MAX_CONTEXT_BYTES } from '../step-runner.js';
 
@@ -344,12 +345,13 @@ describe('a foreach reports how many items it refused', () => {
    *  item written" identical at every surface above the step output. Three
    *  defects shipped in one pack that way, each reporting success having written
    *  nothing. */
-  const mk = async (outcomes: ReadonlyArray<'ok' | 'fail'>) => {
+  const mk = async (outcomes: ReadonlyArray<'ok' | 'fail' | 'paused'>) => {
     const ctx = mkCtx();
     (ctx.stores.step as Record<string, unknown>).arr = outcomes.map((o, i) => ({ id: String(i), o }));
     ctx.ingredientExecutor = async (_slug, input) => {
       const resolved = resolveDeep(input, ctx.stores) as { o?: string };
       if (resolved.o === 'fail') throw new Error('records_invalid');
+      if (resolved.o === 'paused') throw new IngredientError('MAIL_AUTOMATION_PAUSED', 'Automated email is paused.');
       return { ok: true };
     };
     return runStep({
@@ -369,6 +371,11 @@ describe('a foreach reports how many items it refused', () => {
     // …and the step itself still succeeds, which is the point: the tally is the
     // ONLY thing that distinguishes this run from one that wrote both.
     expect(log.error).toBeNull();
+  });
+
+  it('counts paused emails separately within the total failures', async () => {
+    expect((await mk(['paused', 'paused'])).foreach).toEqual({ items: 2, failed: 2, mail_paused: 2 });
+    expect((await mk(['paused', 'fail'])).foreach).toEqual({ items: 2, failed: 2, mail_paused: 1 });
   });
 
   it('reports zero failures on a clean run, and a clean EMPTY one', async () => {

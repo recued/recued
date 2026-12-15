@@ -82,7 +82,10 @@ import type {
   ChatPlanExecutionReceipt,
   ChatPlanProposal,
   ChatPlanRecord,
+  ChatPlanRevisionRequest,
+  ChatPlanRevisionResult,
   ChatPlanStatus,
+  ChatPlanWithdrawal,
   ToolEntry,
 } from '@recued/contracts';
 
@@ -311,6 +314,11 @@ export interface PlanApprovalStore {
     status: 'approved' | 'cancelled',
     resolved_at: number,
   ): MaybePromise<ChatPlanProposal | undefined>;
+  /** Cancel the exact pending proposal and store the owner's correction together. */
+  requestRevision?(
+    input: ChatPlanRevisionRequest,
+    resolved_at: number,
+  ): MaybePromise<{ result: ChatPlanRevisionResult; changed: boolean }>;
   /** Durable recovery list for `chat.session.get`. Optional for narrow test
    * stores; production provides it. */
   listForSession?(
@@ -343,8 +351,15 @@ export interface PlanApprovalStore {
    * `hold.lapsed_at`. A plan already resolved, or held by another run, is returned as it is. */
   lapseHold?(plan_id: string, run_id: string, lapsed_at: number): MaybePromise<ChatPlanProposal | undefined>;
   /** D-343 — a newer version was proposed before the hold was answered: cancel the still-proposed
-   * plan and stamp `hold.replaced_at`. A plan already resolved, or held by another run, is returned as it is. */
-  replaceHold?(plan_id: string, run_id: string, replaced_at: number): MaybePromise<ChatPlanProposal | undefined>;
+   * plan and stamp `hold.replaced_at`. A plan already resolved, or held by another run, is returned as it is.
+   * D-410 slice 4a — `withdrawn`: an AI automation withdrew it instead, and why (`hold.withdrawn`). */
+  replaceHold?(
+    plan_id: string, run_id: string, replaced_at: number, withdrawn?: ChatPlanWithdrawal,
+  ): MaybePromise<ChatPlanProposal | undefined>;
+  /** D-410 slice 10 — nobody stopped the hold in its time (Notify first, §4.1), so it went: a still-proposed plan
+   * held by `run_id` becomes `approved`, since it ran, and gets `hold.unstopped_at`; one its dispatch approved first
+   * gets the stamp alone. Any other (cancelled, held by another run, stamped already) is returned as it is. */
+  goUnstopped?(plan_id: string, run_id: string, went_at: number): MaybePromise<ChatPlanProposal | undefined>;
   /** D-336 slice E — the owner changed a held proposal's arguments while approving it: `args`
    * (and `args_hash`) become what runs. Only a still-proposed plan held by `run_id` changes;
    * `undefined` for any other, which is left as it is. Its `memory_conflicts` were found for
@@ -416,7 +431,8 @@ export interface SynchronousPlanApprovalStore extends PlanApprovalStore {
   findByHoldRun(run_id: string): ChatPlanProposal | undefined;
   setHoldGroup(plan_id: string, run_id: string, group: string): ChatPlanProposal | undefined;
   lapseHold(plan_id: string, run_id: string, lapsed_at: number): ChatPlanProposal | undefined;
-  replaceHold(plan_id: string, run_id: string, replaced_at: number): ChatPlanProposal | undefined;
+  replaceHold(plan_id: string, run_id: string, replaced_at: number, withdrawn?: ChatPlanWithdrawal): ChatPlanProposal | undefined;
+  goUnstopped(plan_id: string, run_id: string, went_at: number): ChatPlanProposal | undefined;
   editHeld(plan_id: string, run_id: string, args: Record<string, unknown>): ChatPlanProposal | undefined;
   findPendingHeld(
     session_id: string,
@@ -620,12 +636,35 @@ export const createPlanApprovalStore = (): SynchronousPlanApprovalStore => {
     plan_id: string,
     run_id: string,
     replaced_at: number,
+    withdrawn?: ChatPlanWithdrawal,
   ): ChatPlanProposal | undefined => {
     const existing = byPlanId.get(plan_id);
     if (!existing) return undefined;
     if (existing.status !== 'proposed' || existing.hold?.run_id !== run_id) return existing;
     const next: ChatPlanProposal = { ...existing, status: 'cancelled', resolved_at: replaced_at,
-      hold: { run_id, replaced_at, ...(existing.hold.group !== undefined ? { group: existing.hold.group } : {}) } };
+      hold: {
+        run_id, replaced_at, ...(withdrawn !== undefined ? { withdrawn } : {}),
+        ...(existing.hold.group !== undefined ? { group: existing.hold.group } : {}),
+      } };
+    byPlanId.set(plan_id, next);
+    return next;
+  };
+
+  const goUnstopped = (
+    plan_id: string,
+    run_id: string,
+    went_at: number,
+  ): ChatPlanProposal | undefined => {
+    const existing = byPlanId.get(plan_id);
+    if (!existing) return undefined;
+    if ((existing.status !== 'proposed' && existing.status !== 'approved') || existing.hold?.run_id !== run_id
+      || existing.hold.unstopped_at !== undefined) return existing;
+    const next: ChatPlanProposal = {
+      ...existing,
+      status: 'approved',
+      ...(existing.status === 'proposed' ? { resolved_at: went_at } : {}),
+      hold: { ...existing.hold, unstopped_at: went_at },
+    };
     byPlanId.set(plan_id, next);
     return next;
   };
@@ -764,6 +803,7 @@ export const createPlanApprovalStore = (): SynchronousPlanApprovalStore => {
     setHoldGroup,
     lapseHold,
     replaceHold,
+    goUnstopped,
     editHeld,
     findPendingHeld,
     answerMessageId: (plan_id: string): string | undefined => messageIdByPlanId.get(plan_id),

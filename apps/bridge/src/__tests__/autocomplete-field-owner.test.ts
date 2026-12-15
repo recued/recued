@@ -48,12 +48,14 @@ const fixture = () => {
   other.contents = 'keep these notes';
   let candidates = [original, other];
   let selectorTargets = [original];
+  const suggestionLists: object[] = [];
   const doc = {
     documentElement: { hasAttribute: (name: string) => name === 'data-recued-owner-surface' && ownerSurface },
     body: { querySelectorAll: () => [] },
     activeElement: other,
     querySelector: () => selectorTargets[0] ?? null,
-    querySelectorAll(selector: string) { return selector === 'dialog:modal, [aria-modal="true"]' ? modals
+    querySelectorAll(selector: string) { return selector === PICK_RULES.lists ? suggestionLists
+      : selector === 'dialog:modal, [aria-modal="true"]' ? modals
       : selector === '#company' ? selectorTargets : selector === 'input' || selector === '*' ? candidates : []; },
     getElementById: () => null,
   };
@@ -65,7 +67,7 @@ const fixture = () => {
   vi.stubGlobal('InputEvent', Event);
   vi.stubGlobal('KeyboardEvent', Event);
   vi.stubGlobal('recuedPageRefs', refs);
-  return { url, original, other, writes, events, focuses, refs,
+  return { url, original, other, writes, events, focuses, refs, suggestionLists,
     markOwnerSurface() { ownerSurface = true; },
     showModal(containing = false) {
       const modal = { checkVisibility: () => true };
@@ -85,6 +87,49 @@ const fixture = () => {
     },
   };
 };
+
+const suggestionPopup = (left: number) => {
+  const list = {
+    visible: false,
+    innerText: 'Acme Corp',
+    checkVisibility: () => list.visible,
+    getAttribute: () => null,
+    contains: () => false,
+    getBoundingClientRect: () => ({ top: 30, left, right: left + 100, bottom: 50, width: 100, height: 20 }),
+    querySelectorAll: (): object[] => [option],
+  };
+  const option = {
+    innerText: 'Acme Corp',
+    checkVisibility: () => list.visible,
+    getAttribute: () => null,
+    closest: () => list,
+    querySelectorAll: () => [],
+  };
+  return { list, option };
+};
+
+describe('autocomplete popup ownership', () => {
+  it.each(['ariaControlsElements', 'ariaOwnsElements', 'ariaActiveDescendantElement'] as const)
+    ('waits for the popup linked by %s when another list opens first', relation => {
+      const page = fixture();
+      const linked = suggestionPopup(500);
+      const nearby = suggestionPopup(0);
+      page.suggestionLists.push(linked.list, nearby.list);
+      Object.defineProperty(page.original, relation, {
+        value: relation === 'ariaActiveDescendantElement' ? linked.option : [linked.list],
+      });
+      notePickLists('', 'e2', PICK_RULES);
+      nearby.list.visible = true;
+
+      expect(findPickOption('', 'e2', 'Acme Corp', PICK_RULES)).toEqual({ no_list: true });
+
+      linked.list.visible = true;
+      const found = findPickOption('', 'e2', 'Acme Corp', PICK_RULES);
+      expect(found).toMatchObject({ label: 'Acme Corp' });
+      expect('found' in found && page.refs.byRef.get(found.found)).toBe(linked.option);
+    });
+});
+
 type Page = ReturnType<typeof fixture>;
 type Hook = (page: Page, script: string, at: number, cancel: { signalled: boolean }) => void;
 const runPick = async (page: Page, options: { selector?: boolean; noteAnswer?: unknown; loseKeyReply?: boolean; after?: Hook } = {}) => {

@@ -75,6 +75,7 @@ export const makeUploadHandlers = (
         service.finalize({
           scope_key: requireScopeKey(ctx),
           upload_id: args.upload_id,
+          ...(args.markdown_import !== undefined ? { markdown_import: args.markdown_import } : {}),
         }),
       'upload.delete': async (args, ctx) =>
         service.delete({

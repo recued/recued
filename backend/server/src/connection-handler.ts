@@ -1,5 +1,7 @@
 import { encodeAuthForStorage, decodeAuthFromStorage } from './connection-auth-storage.js';
 import { mcpConnectionFetch, normalizeMcpConnectionTrust } from './mcp-connection-trust.js';
+import { mcpProbeHealthJson, readMcpToolObservation } from './mcp-tool-observation.js';
+import { buildMcpPackChangeReview, type McpPackChangeSources } from './mcp-pack-change-review.js';
 export { encodeAuthForStorage, decodeAuthFromStorage } from './connection-auth-storage.js';
 import { resolveConnectionOAuthApp,assertConnectionOAuthAppCurrent } from './connection-saved-oauth-app.js';
 import type { OAuthAppConfigStore } from './oauth-app-config-store.js';
@@ -92,6 +94,7 @@ import {
   MESSENGER_PROBE_TOKEN_PLACEHOLDER,
   vendorHasEngagement,
   effectiveConnectionHealth,
+  GENERATED_PACK_PUBLISHER,
   diagnosePeerBinding,
   MCP_PEER_CONTRACT_CONFIG_KEY,
   MCP_PEER_ADMISSION_CONFIG_KEY,
@@ -193,6 +196,7 @@ import {
   mcpMintedHashesFromCatalog,
   mcpPackManifest,
   mcpPackReviewRows,
+  mcpToolDescriptorFingerprint,
   mcpToolsDriftFromHashes,
   subtractReflectedMcpTools,
 } from '@recued/ingredient-authoring';
@@ -288,6 +292,7 @@ export interface ConnectionRpcDeps {
    *  the manifest registry's whole surface. Absent ⇒ the badge reports
    *  `unknown` rather than a false all-clear. */
   getInstalledCatalog?: (slug: string) => IngredientManifest | null;
+  mcpPackChangeSources?: McpPackChangeSources;
   /** D-294 — the Access and audience an INSTALLED generated pack holds now, so its re-review
    *  starts there rather than at a first install's defaults. `null` when the pack is not
    *  installed. Absent ⇒ the review starts at the defaults, as before. */
@@ -3661,8 +3666,13 @@ const probeConnection = async (
   // the provider may already have retired the one it replaced.
   const cutShort = stop?.aborted === true;
   if (cutShort) probedGrantedScopes = undefined;
+  const mintable = !cutShort && kind === 'mcp' && health.status === 'ok' && capturedDescriptors !== undefined
+    ? mintableMcpDescriptors(deps, currentBeforeWrite, capturedDescriptors) : undefined;
+  const mintableHashes = mintable?.dropped.length
+    ? mintable.kept.map(mcpToolDescriptorFingerprint).sort() : health.tool_hashes;
   const healthJsonFor = (row: ConnectionRow): string | undefined =>
-    cutShort ? row.health_json : JSON.stringify(health);
+    cutShort ? row.health_json
+      : kind === 'mcp' ? mcpProbeHealthJson(row.health_json, health, mintableHashes) : JSON.stringify(health);
   if (nativeRenewed) {
     const latest = deps.store.get(kind, name)!;
     deps.store.upsert({ ...latest, health_json: healthJsonFor(latest),
@@ -3792,16 +3802,17 @@ export const handleMcpPackStatus = async (
     return { pack_slug, status: 'no_pack', added: 0, removed: 0 };
   }
 
-  let health: { tool_hashes?: unknown; last_probed_at?: unknown } = {};
+  let health: { tool_hashes?: unknown; last_probed_at?: unknown } | null = null;
   try {
-    health = JSON.parse(existing.health_json ?? '{}') as typeof health;
+    health = JSON.parse(existing.health_json ?? 'null') as ConnectionHealth | null;
   } catch {
-    health = {};
+    // Older rows may lack a valid health snapshot.
   }
-  const current = health.tool_hashes;
-  const last_probed_at = typeof health.last_probed_at === 'number'
+  const observation = readMcpToolObservation(existing.health_json);
+  const current = observation?.hashes ?? health?.tool_hashes;
+  const last_probed_at = observation?.observed_at ?? (typeof health?.last_probed_at === 'number'
     ? health.last_probed_at
-    : undefined;
+    : undefined);
   if (!Array.isArray(current) || current.some((h) => typeof h !== 'string')) {
     return {
       pack_slug,
@@ -3822,6 +3833,18 @@ export const handleMcpPackStatus = async (
     removed: drift.removed.length,
     ...(last_probed_at !== undefined ? { last_probed_at } : {}),
   };
+};
+
+const mintableMcpDescriptors = (
+  deps: ConnectionRpcDeps,
+  row: ConnectionRow | null,
+  descriptors: McpToolDescriptor[],
+) => {
+  const config = row ? parseStoredConfig(row.config_json) : {};
+  const raw = config[MCP_PEER_CONTRACT_CONFIG_KEY];
+  const peerContractId = typeof raw === 'string' ? raw.trim() : '';
+  const exposed = peerContractId ? deps.exposedToolNamesForPeerContract?.(peerContractId) ?? [] : [];
+  return subtractReflectedMcpTools(descriptors, exposed);
 };
 
 /** D-225 auto-mint — probe an mcp connection and hand back the tools this
@@ -3854,20 +3877,8 @@ const probeMintableDescriptors = async (
         + `(status '${health.status}'${health.last_error ? `: ${health.last_error}` : ''})`,
     );
   }
-  const row = deps.store.get(connection.kind, connection.name);
-  const peerContractId = (() => {
-    if (!row) return '';
-    const cfg = parseStoredConfig(row.config_json);
-    const raw = cfg[MCP_PEER_CONTRACT_CONFIG_KEY];
-    return typeof raw === 'string' ? raw.trim() : '';
-  })();
-  // No bound peer contract ⇒ an ordinary third-party MCP server ⇒ nothing of
-  // ours can be coming back through it ⇒ nothing to subtract.
-  const exposed = peerContractId === ''
-    ? []
-    : deps.exposedToolNamesForPeerContract?.(peerContractId) ?? [];
-  const subtraction = subtractReflectedMcpTools(descriptors, exposed);
-  return { descriptors: subtraction.kept, dropped: subtraction.dropped };
+  const { kept, dropped } = mintableMcpDescriptors(deps, deps.store.get(connection.kind, connection.name), descriptors);
+  return { descriptors: kept, dropped };
 };
 
 /** D-228 slice 3 — install a generated pack AND carry the owner's existing
@@ -4122,6 +4133,7 @@ export const handleMcpPackPreview = async (
   pack_slug: string;
   connection: { kind: string; name: string };
   rows: McpPackReviewRow[];
+  changes?: import('@recued/contracts').McpPackChangeReview;
   /** D-225 auto-mint — tools the loopback diff removed because they are this
    *  server's own, coming back through the peer. Named so the review screen can
    *  say why a tool the peer advertises is not on the form. */
@@ -4146,10 +4158,13 @@ export const handleMcpPackPreview = async (
   );
   const packSlug = await mcpGeneratedPackSlug({ kind, name });
   const current = deps.currentGeneratedPackChoices?.(packSlug) ?? null;
+  const catalog = deps.getInstalledCatalog?.(packSlug);
   return {
     pack_slug: packSlug,
     connection: { kind, name },
     rows: await mcpPackReviewRows(descriptors),
+    ...(catalog?.author === GENERATED_PACK_PUBLISHER
+      ? { changes: buildMcpPackChangeReview(catalog, descriptors, deps.mcpPackChangeSources) } : {}),
     ...(dropped.length > 0 ? { reflected_dropped: dropped.map((d) => d.name) } : {}),
     ...(current?.access !== undefined ? { current_access: current.access } : {}),
     ...(current !== null ? { current_audience: current.audience } : {}),

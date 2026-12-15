@@ -46,7 +46,18 @@ export const focusRunReviewReturn = (opts: {
       try { await opts.whenLoaded?.(); } catch { /* The route may show a read error. */ }
       if (cancelled || !opts.isCurrent()) return;
       const active = doc.activeElement;
-      if (active && active !== doc.body && active.isConnected) return;
+      const hasFocusOwner = active && active !== doc.body && active.isConnected;
+      // WebKit may place focus on the shell content root when its return link is clicked.
+      if (workspace.surface === 'recipes' && (!hasFocusOwner || active === opts.root)) {
+        const runHref = normalizeShellHash(opts.fromHash);
+        const reviewLink = Array.from(opts.root.querySelectorAll?.<HTMLElement>(`a[${RUN_REVIEW_LINK_ATTR}]`) ?? [])
+          .find(link => link.getAttribute('href') === runHref);
+        if (reviewLink) {
+          reviewLink.focus({ preventScroll: true });
+          return;
+        }
+      }
+      if (hasFocusOwner) return;
       const target = (workspace.surface === 'recipes'
         ? opts.root.querySelector<HTMLElement>('[data-recued-recipes-detail-heading]') : null)
         ?? opts.root.querySelector<HTMLElement>('h1, h2, [role="heading"]');

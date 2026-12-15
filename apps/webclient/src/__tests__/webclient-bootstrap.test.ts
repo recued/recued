@@ -86,6 +86,12 @@ import {
   RECIPE_EDITOR_TRIGGER_FORM_ID_ATTR,
 } from '../kitchen/recipe-editor/recipe-editor-route.js';
 import { SERVER_PILL_HOST_ATTR } from '../shell/server-pill-host.js';
+import { SETUP_ROW_ATTR } from '../setup/bootstrap-setup-route.js';
+// D-410 slice 10, part 4 — the messages an AI automation's Notify first cells wait for, on its settings.
+import {
+  AI_AUTOMATION_NOTIFY_ACTION_ATTR, AI_AUTOMATION_NOTIFY_MESSAGE_ATTR, AI_AUTOMATION_SETTINGS_ATTR,
+} from '../automation/ai-automation-settings.js';
+import { serializeAiAutomationLogAddress } from '../shell/route.js';
 import { SERVER_SWITCH_CONTINUITY_SESSION_KEY, peekServerSwitchArrival } from '../shell/server-switch-continuity.js';
 import { createFoundationalOAuthReloadStore } from '../connections/foundational-oauth-reload.js';
 import {
@@ -217,6 +223,7 @@ import {
   INACTIVE_PROFILE_RECOVERY_REVIEW_SESSION_KEY,
 } from '../attention/inactive-profile-recovery.js';
 import {
+  CHAT_ROUTE_HISTORY_LANDING_ATTR,
   CHAT_ROUTE_INPUT_ATTR,
   CHAT_ROUTE_PLAN_CONTINUE_ATTR,
   CHAT_ROUTE_PLAN_TARGET_ATTR,
@@ -1304,8 +1311,10 @@ describe('D-148 § A.4 — bootstrapWebclient: pair-state hydration', () => {
       const navigator = blocked === 'clipboard'
         ? Object.defineProperty({}, 'clipboard', { get: denied }) : { clipboard };
       if (blocked === 'platform') Object.defineProperty(navigator, 'platform', { get: denied });
+      // A browser window always has indexedDB, so startup's offline check
+      // reaches Navigator too.
       const view = blocked === 'navigator'
-        ? Object.defineProperty({}, 'navigator', { get: denied }) : { navigator };
+        ? Object.defineProperty({ indexedDB: {} }, 'navigator', { get: denied }) : { navigator, indexedDB: {} };
       (fixture.fakeDoc as { defaultView?: unknown }).defaultView = view;
 
       const handle = await bootstrapWebclient(fixture.opts);
@@ -3711,6 +3720,16 @@ describe('D-148 § A.4 — bootstrapWebclient: route discriminator', () => {
     await handle.dispose();
   });
 
+  it('D-410 ruling 16, part 5c-3 — Approvals asks the server for the runs waiting for a colleague', async () => {
+    // ⛔ The bootstrap is what hands the route its callers: the route's own test supplies them itself.
+    const fixture = buildOpts();
+    fixture.hashSource.setHash('#approvals');
+    const handle = await bootstrapWebclient(fixture.opts);
+    await vi.waitFor(() => expect(fixture.transportControls.sendCalls().some((m) => !!m && typeof m === 'object'
+      && 'method' in m && (m as { method?: unknown }).method === 'collection.operation.listPersonWaits')).toBe(true));
+    await handle.dispose();
+  });
+
   it('flipping #reception → #approvals → #reception re-mounts via the discriminator', async () => {
     const fixture = buildOpts();
     const handle = await bootstrapWebclient(fixture.opts);
@@ -5733,6 +5752,10 @@ describe('Data → Kitchen accepted-response automation handoff', () => {
       )?.getAttribute(RECIPE_EDITOR_FORM_RESPONSE_READER_ATTR),
     ).toBe('ready');
     findChildByAttr(fixture.root, RECIPE_EDITOR_SAVE_ATTR)?.click();
+    // D-410 ruling 17 — a save is previewed first; with nothing to warn of, it goes.
+    await flush();
+    answerAllRpc(fixture.transportControls, 'ai_automation.record_starts.preview', { automations: [] }, new Set());
+    await flush();
     const saveCall = fixture.transportControls.sendCalls().find(
       (call) =>
         call !== null
@@ -5791,6 +5814,9 @@ describe('Data → Kitchen accepted-response automation handoff', () => {
     await flush();
 
     findChildByAttr(fixture.root, RECIPE_EDITOR_SAVE_ATTR)!.click();
+    await flush();
+    // D-410 ruling 17 — a save is previewed first; with nothing to warn of, it goes.
+    answerAllRpc(fixture.transportControls, 'ai_automation.record_starts.preview', { automations: [] }, new Set());
     await flush();
     const saveCall = rpcCalls('recipe.save')[0]!;
     fixture.hashSource.setHash('#packs');
@@ -15766,3 +15792,561 @@ describe('D-402 slice F5 — "Stop allowing" in the chat, as the app wires it', 
     await handle.dispose();
   });
 });
+
+describe('D-410 slice 4b — "Turn off Always allow" on a run\'s page, as the app wires it', () => {
+  it('a run its trigger\'s pre-approval let through ends it with the call Contracts makes, and says so', async () => {
+    const fixture = buildOpts();
+    fixture.hashSource.setHash('#logs/run-1');
+    const handle = await bootstrapWebclient(fixture.opts);
+    await flush();
+    const rpcCalls = (): Array<{ method?: unknown; request_id?: unknown; args?: unknown }> =>
+      fixture.transportControls.sendCalls().filter((call): call is { method?: unknown; request_id?: unknown; args?: unknown } =>
+        call !== null && typeof call === 'object' && (call as { type?: unknown }).type === 'rpc');
+    const answer = async (method: string, result: unknown): Promise<void> => {
+      const call = rpcCalls().find((one) => one.method === method);
+      expect(typeof call?.request_id, method).toBe('string');
+      fixture.transportControls.fireMessage({ type: 'rpc_result', request_id: call!.request_id, result });
+      await flush();
+    };
+    const origin = { actor: 'contracted_user', label: 'contracted_user', channel: 'mcp', attribution: { kind: 'agent',
+      origin_actor: 'contracted_user', agent_id: 'agent-1', contract_id: 'contract-1', label: 'agent agent-1' } };
+    await answer('execution.list', { runs: [] });
+    await answer('execution.get', { run: {
+      audit: { run_id: 'run-1', recipe_id: 'follow-up', recipe_hash: 'hash-1', started_at: 1_000, finished_at: 2_000,
+        duration_ms: 1_000, status: 'succeeded', origin, trigger_source: 'event_trigger', instance_id: 'server-1', errors: [] },
+      approvals: { checkpoints: [] }, errors: [], links: [],
+      gateway: { policy_result: 'allowed', per_call_trace: [] },
+      preapproved: [{ preapproval_id: 'tpa_1', trigger_kind: 'event_trigger', op: 'work-entity-task-update', writes: 1, ended: false }],
+    } });
+    const logs = findChildByAttr(routeContentRoot(fixture.root), LOGS_ROUTE_HOST_ATTR)!;
+    expect(logs.innerHTML).toContain('Turn off Always allow</button>');
+    const click = (action: string): void => logs.fireAttributeClick({
+      'data-recued-logs-action': action, 'data-recued-logs-stop-allowing-key': 'trigger:tpa_1' });
+    click('stop-allowing');
+    click('stop-allowing-confirm');
+    await flush();
+    const revoke = rpcCalls().find((call) => call.method === 'collection.contract.revokeTriggerPreapproval');
+    expect(revoke?.args).toEqual({ id: 'tpa_1' });
+    fixture.transportControls.fireMessage({ type: 'rpc_result', request_id: revoke!.request_id, result: { preapproval: {
+      id: 'tpa_1', trigger: { kind: 'event_trigger', trigger_id: 't-1' }, recipe_id: 'follow-up', recipe_sha256: 'hash-1',
+      writes: ['work-entity-task-update'], max_per_run: 5, uses: 1, created_at: 500, revoked_at: 3_000, state: 'revoked' } } });
+    await flush();
+    expect(logs.innerHTML).toContain('Always allow is off. Its trigger keeps running it, and asks you before these changes.');
+    await handle.dispose();
+  });
+});
+
+describe('D-410 slice 4a — an AI automation on the Automation page, through the real bootstrap', () => {
+  // ⚠ Through the REAL bootstrap and the REAL Automation route: where an AI automation's AI may run
+  // (`server.getLLMConfig`) and what switching one back would reopen (`collection.contract.triggerPreapprovalChoices`)
+  // are read by callers the composition root hands the page. A page test with stubs supplies them itself, so it
+  // cannot see one missing (`d-410-slice-4a-automation-line.test.ts` pins the page; this pins the wiring).
+  const SETTINGS = { switched_over: true, grid: { preset: 'balanced' }, model_source_id: 'slot_1' };
+  const DESK = {
+    dish_id: 'dsh_desk', recipe_id: 'support-desk', publisher_id: 'recued-core', name: '', is_default: true,
+    config_overlay: {}, enabled: true, created_at: 1_000, ai_automation: SETTINGS,
+  };
+  const TRIGGER = {
+    trigger_id: 'trg_desk', recipe_id: 'support-desk', publisher_id: 'recued-core', pattern: 'data.mail.**',
+    enabled: true, origin: 'user', created_at: 1_000, last_fired_at: null, last_error: null, dish_id: 'dsh_desk',
+  };
+
+  it('reads where its AI may run, reads its pre-approvals on Switch back, and switches it back keeping its settings', async () => {
+    const fixture = buildOpts();
+    const handle = await bootstrapWebclient(fixture.opts);
+    await flush();
+    const before = fixture.transportControls.sendCalls().length;
+    fixture.hashSource.setHash('#automation');
+    for (let i = 0; i < 4; i += 1) await flush();
+
+    // The page's reads: the dish and its trigger, every other read refused (the page tolerates each failing; the
+    // recipes among them, so the block shows for the setting the dish holds).
+    const answered = new Set<string>();
+    answerAllRpc(fixture.transportControls, 'dishes.list', { dishes: [DESK], last_runs: {} }, answered);
+    answerAllRpc(fixture.transportControls, 'triggers.list', { triggers: [TRIGGER] }, answered);
+    for (const call of fixture.transportControls.sendCalls().slice(before)) {
+      const row = call as { type?: unknown; request_id?: unknown };
+      if (row?.type !== 'rpc' || typeof row.request_id !== 'string' || answered.has(row.request_id)) continue;
+      answered.add(row.request_id);
+      fixture.transportControls.fireMessage({
+        type: 'rpc_result', request_id: row.request_id, error: { code: 'unavailable', message: 'not part of this test' },
+      });
+    }
+    for (let i = 0; i < 8; i += 1) await flush();
+
+    const sentAfter = (method: string, from: number) => fixture.transportControls.sendCalls().slice(from)
+      .filter((call) => (call as { method?: unknown })?.method === method) as Array<{ request_id: string; args?: unknown }>;
+    // The recipe list starts after the dishes arrive. While it is pending, a public reply automation
+    // could still have the same saved settings as this mail desk. Wait for its declaration.
+    const recipes = sentAfter('recipe.list', before).find(call => !answered.has(call.request_id));
+    expect(recipes).toBeDefined();
+    expect(sentAfter('server.getLLMConfig', before)).toEqual([]);
+    fixture.transportControls.fireMessage({
+      type: 'rpc_result', request_id: recipes!.request_id, error: { code: 'unavailable', message: 'Recipe list unavailable' },
+    });
+    for (let i = 0; i < 4; i += 1) await flush();
+
+    // Once the read fails, the saved settings still let the owner choose the model or switch back.
+    expect(sentAfter('server.getLLMConfig', before).length).toBeGreaterThan(0);
+    answerAllRpc(fixture.transportControls, 'server.getLLMConfig', {
+      config: { slot_1: { provider: 'anthropic', model: 'claude-fast', has_key: true } },
+    }, answered);
+    for (let i = 0; i < 4; i += 1) await flush();
+    const routeRoot = findChildByAttr(fixture.root, 'data-recued-automation-route');
+    expect(routeRoot).not.toBeNull();
+    const html = subtreeInnerHtml(fixture.root);
+    expect(html).toContain('data-recued-ai-automation="dsh_desk"');
+    expect(html).toContain('<option value="slot_1" selected>Your key: ');
+    expect(html).toContain('Customers&#39; emails go to anthropic (claude-fast), on your own key.');
+
+    // Switch back reads what its trigger's pre-approvals would let it do again.
+    const atSwitchBack = fixture.transportControls.sendCalls().length;
+    routeRoot!.fireAttributeClick({ 'data-recued-automation-action': 'ai-switch-back:dish', 'data-rule-id': 'dsh_desk' });
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(sentAfter('collection.contract.triggerPreapprovalChoices', atSwitchBack).map((call) => call.args))
+      .toEqual([{ trigger: { kind: 'event_trigger', trigger_id: 'trg_desk' } }]);
+    answerAllRpc(fixture.transportControls, 'collection.contract.triggerPreapprovalChoices', {
+      recipes: [{
+        recipe_id: 'support-desk', recipe_name: 'Support desk', ai_steps: [], writes: [],
+        preapprovals: [{
+          id: 'tpa_1', trigger: { kind: 'event_trigger', trigger_id: 'trg_desk' }, recipe_id: 'support-desk',
+          recipe_sha256: 'h', writes: ['*'], max_per_run: 1, uses: 2, created_at: 1, state: 'live',
+          recipe_name: 'Support desk', write_labels: ['Add a task'], ai_steps: [],
+          description: 'Adds a task without asking, once a run.',
+        }],
+      }],
+    }, answered);
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(subtreeInnerHtml(fixture.root)).toContain('Adds a task without asking, once a run.');
+
+    // Confirmed, the dish's whole setting goes back with only "switched over" moved.
+    routeRoot!.fireAttributeClick({ 'data-recued-automation-action': 'ai-switch-back-confirm:dish', 'data-rule-id': 'dsh_desk' });
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(sentAfter('dishes.update', atSwitchBack).map((call) => call.args))
+      .toEqual([{ dish_id: 'dsh_desk', ai_automation: { ...SETTINGS, switched_over: false } }]);
+    await handle.dispose();
+  });
+
+  it('ruling 17 — a rule switched on asks the server first what it would let an automation\'s records start', async () => {
+    // ⚠ The warning stands in front of the connection the composition root makes (`withRecordStartsWarning`), so the
+    // change of every screen meets it. A page test hands the page its own callers, so it cannot see the warning gone.
+    const FOLLOW = {
+      trigger_id: 'trg_follow', recipe_id: 'follow-up', publisher_id: 'local', pattern: 'data.work.task.item.created',
+      enabled: false, origin: 'user', created_at: 1_000, last_fired_at: null, last_error: null,
+    };
+    const fixture = buildOpts();
+    const handle = await bootstrapWebclient(fixture.opts);
+    await flush();
+    const before = fixture.transportControls.sendCalls().length;
+    fixture.hashSource.setHash('#automation');
+    for (let i = 0; i < 4; i += 1) await flush();
+    const answered = new Set<string>();
+    answerAllRpc(fixture.transportControls, 'dishes.list', { dishes: [DESK], last_runs: {} }, answered);
+    answerAllRpc(fixture.transportControls, 'triggers.list', { triggers: [TRIGGER, FOLLOW] }, answered);
+    for (const call of fixture.transportControls.sendCalls().slice(before)) {
+      const row = call as { type?: unknown; request_id?: unknown };
+      if (row?.type !== 'rpc' || typeof row.request_id !== 'string' || answered.has(row.request_id)) continue;
+      answered.add(row.request_id);
+      fixture.transportControls.fireMessage({
+        type: 'rpc_result', request_id: row.request_id, error: { code: 'unavailable', message: 'not part of this test' },
+      });
+    }
+    for (let i = 0; i < 8; i += 1) await flush();
+    const routeRoot = findChildByAttr(fixture.root, 'data-recued-automation-route');
+    expect(routeRoot).not.toBeNull();
+
+    const at = fixture.transportControls.sendCalls().length;
+    const sent = () => fixture.transportControls.sendCalls().slice(at)
+      .map((call) => call as { method?: unknown; args?: unknown })
+      .filter((call) => call.method === 'ai_automation.record_starts.preview' || call.method === 'triggers.update')
+      .map((call) => [call.method, call.args]);
+    const resumed = { trigger_id: 'trg_follow', enabled: true };
+    routeRoot!.fireAttributeClick({ 'data-recued-automation-action': 'toggle:event_trigger:on', 'data-rule-id': 'trg_follow' });
+    for (let i = 0; i < 4; i += 1) await flush();
+    // Asked first, and nothing changed while it is asked.
+    expect(sent()).toEqual([['ai_automation.record_starts.preview', { method: 'triggers.update', request: resumed }]]);
+    // Nothing to warn of: the change goes as the page sent it.
+    answerAllRpc(fixture.transportControls, 'ai_automation.record_starts.preview', { automations: [] }, answered);
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(sent()).toEqual([
+      ['ai_automation.record_starts.preview', { method: 'triggers.update', request: resumed }],
+      ['triggers.update', resumed],
+    ]);
+    await handle.dispose();
+  });
+
+  it('Switch on of a recipe that declares one, on its Recipes page, reads where its AI may run before the form opens', async () => {
+    const fixture = buildOpts();
+    // The settings form mounts on the document's body, which this fake document only has when a test gives it one.
+    const body = makeFakeElement('body');
+    (fixture.fakeDoc as unknown as { body: FakeElement }).body = body;
+    fixture.hashSource.setHash('#recipes/support-desk');
+    const handle = await bootstrapWebclient(fixture.opts);
+    type Call = { type: 'rpc'; request_id: string; method: string; args?: Record<string, unknown> };
+    const calls = (): Call[] => fixture.transportControls.sendCalls().filter(
+      (c): c is Call => c !== null && typeof c === 'object' && (c as { type?: unknown }).type === 'rpc',
+    );
+    const answered = new Set<string>();
+    const reply = (call: Call, answer: { result: unknown } | { error: { code: string; message: string } }): void => {
+      answered.add(call.request_id);
+      fixture.transportControls.fireMessage({ type: 'rpc_result', request_id: call.request_id, ...answer });
+    };
+    const declaring = {
+      recipe_id: 'support-desk', publisher_id: 'recued-core', version: 1, recipe_hash: 'hash-desk', source: 'pair-sync',
+      installed_at: 0,
+      recipe: {
+        recipe_id: 'support-desk', version: 1, ttl: 60, auto_run: { interval_ms: 60_000 },
+        metadata: { name: 'Support desk', description: '', author: 'test', supported_platforms: [], ai_automation: { version: 1 } },
+        variables: {}, output: { sidebar: [] },
+      },
+    };
+    const answerRounds = async (rounds: number): Promise<void> => {
+      for (let round = 0; round < rounds; round += 1) {
+        for (const call of calls()) {
+          if (answered.has(call.request_id)) continue;
+          const args = call.args ?? {};
+          if (call.method === 'recipe.list' && args.limit !== undefined) {
+            reply(call, { result: { recipes: [declaring], next_cursor: null, total: 1 } });
+          } else if (call.method === 'dishes.list') {
+            reply(call, { result: { dishes: [], last_runs: {} } });
+          } else if (call.method === 'dishes.defaults') {
+            reply(call, { result: { config_overlay: {} } });
+          } else if (call.method === 'server.getLLMConfig') {
+            reply(call, { result: { config: { slot_1: { provider: 'anthropic', model: 'claude-fast', has_key: true } } } });
+          } else {
+            reply(call, { error: { code: 'not_configured', message: 'not part of this test' } });
+          }
+        }
+        await flush();
+        await flush();
+      }
+    };
+    await answerRounds(10);
+    const routeRoot = findChildByAttr(fixture.root, 'data-recued-recipes-route');
+    expect(routeRoot).not.toBeNull();
+    expect(subtreeInnerHtml(fixture.root)).toContain('data-recued-running-as-action="switch-on"');
+
+    const atClick = calls().length;
+    routeRoot!.fireAttributeClick({
+      'data-recued-running-as-action': 'switch-on',
+      'data-recued-running-as-recipe': 'support-desk',
+    });
+    await answerRounds(6);
+    const after = calls().slice(atClick).map((call) => call.method);
+    // Switch on reads what the recipe starts from, then where its AI may run, through the app's own connection.
+    expect(after).toContain('dishes.defaults');
+    expect(after.indexOf('server.getLLMConfig')).toBeGreaterThan(after.indexOf('dishes.defaults'));
+    // And the form asks it, with what was read.
+    const form = subtreeInnerHtml(body);
+    expect(form).toContain('Where its AI runs');
+    expect(form).toContain('<option value="slot_1">Your key: ');
+    await handle.dispose();
+  });
+});
+
+describe('D-410 slice 4b — an AI automation\'s two links, as the app opens them (§17.2 item 6)', () => {
+  // ⚠ Through the REAL bootstrap: each address is read where the app reads every address, and the route it mounts
+  // sends what the address asked for.
+  const sent = (fixture: ReturnType<typeof buildOpts>, method: string): Array<{ args?: unknown }> =>
+    fixture.transportControls.sendCalls().filter((call) =>
+      (call as { type?: unknown; method?: unknown })?.type === 'rpc' && (call as { method?: unknown }).method === method) as Array<{ args?: unknown }>;
+
+  it('#chat/cases/<id> opens the Chats list showing that automation\'s cases alone', async () => {
+    const fixture = buildOpts();
+    fixture.hashSource.setHash('#chat/cases/dsh_desk');
+    const handle = await bootstrapWebclient(fixture.opts);
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(handle.activeRoute()).toBe('chat');
+    const lists = sent(fixture, 'chat.sessions.list').map((call) => (call.args as { filters?: unknown } | undefined)?.filters);
+    expect(lists.length).toBeGreaterThan(0);
+    expect(lists.every((filters) => (filters as { automation?: unknown } | undefined)?.automation === 'dsh_desk')).toBe(true);
+    // The list, not a new chat: its one case is offered to carry on, and no chat is opened.
+    answerAllRpc(fixture.transportControls, 'chat.sessions.list', {
+      sessions: [{
+        id: 'chat_case', title: 'Late parcel', created_at: 1_000, last_active_at: 2_000, message_count: 2, archived: false,
+        picker_state: { current: 'self' }, model_routing: { current: 'byok', provider: 'local', overridden: false },
+      }],
+      ai_case_filters_available: true,
+      ai_automations: [{ automation_id: 'dsh_desk', name: 'Front desk' }],
+    }, new Set<string>());
+    for (let i = 0; i < 8; i += 1) await flush();
+    expect(findChildByAttr(fixture.root, CHAT_ROUTE_HISTORY_LANDING_ATTR)).not.toBeNull();
+    expect(sent(fixture, 'chat.session.get')).toEqual([]);
+    await handle.dispose();
+  });
+
+  /** The dish's recipe as the server lists it: it declares an email automation's (`ai_automation: { version: 1 }`). */
+  const SUPPORT_DESK_ENTRY = {
+    recipe_id: 'support-desk', publisher_id: 'recued-core', version: 1, recipe_hash: 'hash-support-desk', source: 'bundled',
+    installed_at: 0,
+    recipe: {
+      recipe_id: 'support-desk', version: 1, ttl: 60,
+      metadata: { name: 'Support desk', description: 'd', author: 'a', supported_platforms: [], ai_automation: { version: 1 } },
+      variables: {}, prefetch_steps: [], steps: [], output: { sidebar: [] },
+    },
+  };
+
+  it('#automation/dishes/<id>/log opens the dish\'s page and reads its AI automation\'s log', async () => {
+    const fixture = buildOpts();
+    const handle = await bootstrapWebclient(fixture.opts);
+    await flush();
+    const before = fixture.transportControls.sendCalls().length;
+    fixture.hashSource.setHash('#automation/dishes/dsh_desk/log');
+    for (let i = 0; i < 4; i += 1) await flush();
+    // The dish, switched over; every other read refused (the page tolerates each one failing).
+    const answered = new Set<string>();
+    answerAllRpc(fixture.transportControls, 'dishes.list', {
+      dishes: [{
+        dish_id: 'dsh_desk', recipe_id: 'support-desk', publisher_id: 'recued-core', name: '', is_default: true,
+        config_overlay: {}, enabled: true, created_at: 1_000,
+        ai_automation: { switched_over: true, grid: { preset: 'balanced' }, model_source_id: 'free_pool' },
+      }],
+      last_runs: {},
+    }, answered);
+    for (const call of fixture.transportControls.sendCalls().slice(before)) {
+      const row = call as { type?: unknown; request_id?: unknown };
+      if (row?.type !== 'rpc' || typeof row.request_id !== 'string' || answered.has(row.request_id)) continue;
+      answered.add(row.request_id);
+      fixture.transportControls.fireMessage({
+        type: 'rpc_result', request_id: row.request_id, error: { code: 'unavailable', message: 'not part of this test' },
+      });
+    }
+    for (let i = 0; i < 4; i += 1) await flush();
+    // D-410 part 5d, step 4c — its recipe, read once the dish is in: the parts of its page that differ between an email
+    // and a paid-documents automation wait for it. This one declares an email automation's.
+    answerAllRpc(fixture.transportControls, 'recipe.list', { recipes: [SUPPORT_DESK_ENTRY] }, answered);
+    for (let i = 0; i < 8; i += 1) await flush();
+    expect(handle.activeRoute()).toBe('automation');
+    expect(sent(fixture, 'ai_automation.log.list').map((call) => call.args)).toEqual([{ automation_id: 'dsh_desk' }]);
+    // D-410 slice 4b — and its What it does, through the app's own connection.
+    expect(sent(fixture, 'ai_automation.what_it_does').map((call) => call.args)).toEqual([{ automation_id: 'dsh_desk' }]);
+    // D-410 slice 7, part 3 — and what it has learned.
+    expect(sent(fixture, 'ai_automation.learned.list').map((call) => call.args)).toEqual([{ automation_id: 'dsh_desk' }]);
+    // D-410 slice 9 (ruling 27) — and, beside its grid's choices, what each preset would have done.
+    expect(sent(fixture, 'ai_automation.rehearsal.presets').map((call) => call.args)).toEqual([{ automation_id: 'dsh_desk' }]);
+    await handle.dispose();
+  });
+
+  it('D-410 slice 10 — #automation/dishes/<id>/log/<kind>/<span>/<at>, a digest\'s link, reads only what it counted; its '
+    + '"Show its whole log" reads all of it', async () => {
+    const fixture = buildOpts();
+    const handle = await bootstrapWebclient(fixture.opts);
+    await flush();
+    const answered = new Set<string>();
+    /** Opens `hash` as the app opens every address, the server answering the dish and its recipe and refusing the page's
+     *  every other read (the page tolerates each one failing). */
+    const open = async (hash: string) => {
+      const before = fixture.transportControls.sendCalls().length;
+      fixture.hashSource.setHash(hash);
+      for (let i = 0; i < 4; i += 1) await flush();
+      answerAllRpc(fixture.transportControls, 'dishes.list', {
+        dishes: [{
+          dish_id: 'dsh_desk', recipe_id: 'support-desk', publisher_id: 'recued-core', name: '', is_default: true,
+          config_overlay: {}, enabled: true, created_at: 1_000,
+          ai_automation: { switched_over: true, grid: { preset: 'balanced' }, model_source_id: 'free_pool' },
+        }],
+        last_runs: {},
+      }, answered);
+      for (const call of fixture.transportControls.sendCalls().slice(before)) {
+        const row = call as { type?: unknown; request_id?: unknown };
+        if (row?.type !== 'rpc' || typeof row.request_id !== 'string' || answered.has(row.request_id)) continue;
+        answered.add(row.request_id);
+        fixture.transportControls.fireMessage({
+          type: 'rpc_result', request_id: row.request_id, error: { code: 'unavailable', message: 'not part of this test' },
+        });
+      }
+      for (let i = 0; i < 4; i += 1) await flush();
+      answerAllRpc(fixture.transportControls, 'recipe.list', { recipes: [SUPPORT_DESK_ENTRY] }, answered);
+      for (let i = 0; i < 8; i += 1) await flush();
+    };
+    const counted = { kind: 'refused', span: 'week', at: 1_800_000_000_000 };
+    await open('#automation/dishes/dsh_desk/log/refused/week/1800000000000');
+    expect(handle.activeRoute()).toBe('automation');
+    expect(sent(fixture, 'ai_automation.log.list').map((call) => call.args)).toEqual([{ automation_id: 'dsh_desk', counted }]);
+    // Its line's "Show its whole log", whose address the log builds so (`ai-automation-log.test.ts` reads it on the
+    // link): the page made again, reading all of its log.
+    await open(serializeAiAutomationLogAddress('dsh_desk'));
+    expect(sent(fixture, 'ai_automation.log.list').map((call) => call.args))
+      .toEqual([{ automation_id: 'dsh_desk', counted }, { automation_id: 'dsh_desk' }]);
+    await handle.dispose();
+  });
+
+  it('#automation/dishes/<id>/settings opens the dish\'s page, its settings reading what each preset would have done (D-410 slice 9)', async () => {
+    const fixture = buildOpts();
+    const handle = await bootstrapWebclient(fixture.opts);
+    await flush();
+    const before = fixture.transportControls.sendCalls().length;
+    fixture.hashSource.setHash('#automation/dishes/dsh_desk/settings');
+    for (let i = 0; i < 4; i += 1) await flush();
+    const answered = new Set<string>();
+    answerAllRpc(fixture.transportControls, 'dishes.list', {
+      dishes: [{
+        dish_id: 'dsh_desk', recipe_id: 'support-desk', publisher_id: 'recued-core', name: '', is_default: true,
+        config_overlay: {}, enabled: true, created_at: 1_000,
+        ai_automation: { switched_over: true, grid: { preset: 'balanced' }, model_source_id: 'free_pool' },
+      }],
+      last_runs: {},
+    }, answered);
+    for (const call of fixture.transportControls.sendCalls().slice(before)) {
+      const row = call as { type?: unknown; request_id?: unknown };
+      if (row?.type !== 'rpc' || typeof row.request_id !== 'string' || answered.has(row.request_id)) continue;
+      answered.add(row.request_id);
+      fixture.transportControls.fireMessage({
+        type: 'rpc_result', request_id: row.request_id, error: { code: 'unavailable', message: 'not part of this test' },
+      });
+    }
+    for (let i = 0; i < 4; i += 1) await flush();
+    // D-410 part 5d, step 4c — its recipe, read once the dish is in: the parts of its page that differ between an email
+    // and a paid-documents automation wait for it. This one declares an email automation's.
+    answerAllRpc(fixture.transportControls, 'recipe.list', { recipes: [SUPPORT_DESK_ENTRY] }, answered);
+    for (let i = 0; i < 8; i += 1) await flush();
+    expect(handle.activeRoute()).toBe('automation');
+    expect(sent(fixture, 'ai_automation.rehearsal.presets').map((call) => call.args)).toEqual([{ automation_id: 'dsh_desk' }]);
+    // D-410 slice 10, part 4 — and its busiest hour and day, which its limits follow; and the messages a Notify first
+    // cell waits for, asked with nothing (on the wire as `{}`).
+    expect(sent(fixture, 'ai_automation.limits.history').map((call) => call.args)).toEqual([{ automation_id: 'dsh_desk' }]);
+    expect(sent(fixture, 'ai_automation.notify_first.messages').map((call) => call.args)).toEqual([{}]);
+    // D-410 slice 12b, its fourth part — and the mailboxes its invoice reminders may go from, for its setting.
+    expect(sent(fixture, 'ai_automation.invoice_reminders.mailboxes').map((call) => call.args)).toEqual([{ automation_id: 'dsh_desk' }]);
+    await handle.dispose();
+  });
+
+  it('#automation/dishes/<id>/settings turns on the message its Notify first cells wait for as Today does, through the '
+    + 'app\'s own connection, and reads it again (D-410 slice 10, part 4)', async () => {
+    const fixture = buildOpts();
+    // This fake keeps the page's markup as text, so its settings, placed into a slot in it, are never in its tree: they
+    // are found among the elements the app made. A repaint leaves what it drew before, so the newest of each is the one
+    // shown.
+    const made: FakeElement[] = [];
+    const create = fixture.fakeDoc.createElement.bind(fixture.fakeDoc) as (tag: string) => FakeElement;
+    (fixture.fakeDoc as { createElement: unknown }).createElement = (tag: string): FakeElement => {
+      const element = create(tag);
+      made.push(element);
+      return element;
+    };
+    const newest = (attr: string, value: string): FakeElement | undefined => {
+      const host = made.filter((element) => element.getAttribute(AI_AUTOMATION_SETTINGS_ATTR) === 'dsh_desk').at(-1);
+      return host === undefined ? undefined
+        : findChildrenByAttr(host, attr).filter((element) => element.getAttribute(attr) === value).at(-1);
+    };
+    const handle = await bootstrapWebclient(fixture.opts);
+    await flush();
+    const before = fixture.transportControls.sendCalls().length;
+    fixture.hashSource.setHash('#automation/dishes/dsh_desk/settings');
+    for (let i = 0; i < 4; i += 1) await flush();
+    const answered = new Set<string>();
+    // Custom: its Normal changes of records Notify first, in "Your day" as Recued times them, and its Important ones in
+    // Close the day, as the owner timed them.
+    const cells = {
+      routine: ['auto', 'auto', 'auto', 'ask_until_learned', 'ask_every_time'],
+      normal: ['auto', 'auto', 'notify_first', 'ask_every_time', 'ask_every_time'],
+      important: ['auto', 'auto', 'notify_first', 'ask_every_time', 'ask_every_time'],
+      critical: ['ask_every_time', 'ask_every_time', 'ask_every_time', 'ask_every_time', 'ask_every_time'],
+    };
+    answerAllRpc(fixture.transportControls, 'dishes.list', {
+      dishes: [{
+        dish_id: 'dsh_desk', recipe_id: 'support-desk', publisher_id: 'recued-core', name: '', is_default: true,
+        config_overlay: {}, enabled: true, created_at: 1_000,
+        ai_automation: {
+          switched_over: true, grid: { preset: 'custom', cells, notify_first: { timings: { 'important.3': 'close_the_day' } } },
+          model_source_id: 'free_pool',
+        },
+      }],
+      last_runs: {},
+    }, answered);
+    for (const call of fixture.transportControls.sendCalls().slice(before)) {
+      const row = call as { type?: unknown; request_id?: unknown };
+      if (row?.type !== 'rpc' || typeof row.request_id !== 'string' || answered.has(row.request_id)) continue;
+      answered.add(row.request_id);
+      fixture.transportControls.fireMessage({
+        type: 'rpc_result', request_id: row.request_id, error: { code: 'unavailable', message: 'not part of this test' },
+      });
+    }
+    for (let i = 0; i < 4; i += 1) await flush();
+    answerAllRpc(fixture.transportControls, 'recipe.list', { recipes: [SUPPORT_DESK_ENTRY] }, answered);
+    for (let i = 0; i < 8; i += 1) await flush();
+    // Its settings, made once its recipe says it is an email automation, read the messages.
+    const close = { on: false, reaches: true, time: '21:00', brings: [] };
+    const off = { your_day: { on: false, reaches: true, time: '07:30', brings: ['agenda'] }, close_the_day: close };
+    answerAllRpc(fixture.transportControls, 'ai_automation.notify_first.messages', off, answered);
+    for (let i = 0; i < 8; i += 1) await flush();
+    const line = newest(AI_AUTOMATION_NOTIFY_MESSAGE_ATTR, 'your_day');
+    expect(line).not.toBeUndefined();
+    expect(subtreeText(line!)).toContain('Your day is off, so what waits for it asks you instead.');
+    newest(AI_AUTOMATION_NOTIFY_ACTION_ATTR, 'turn-on:your_day')!.click();
+    await flush();
+    expect(sent(fixture, 'yours.change')).toEqual([]);
+    newest(AI_AUTOMATION_NOTIFY_ACTION_ATTR, 'turn-on-keep')!.click();
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(sent(fixture, 'yours.change').map((call) => call.args))
+      .toEqual([{ action: 'stream.update', stream: 'daily', settings: { enabled: true } }]);
+    answerAllRpc(fixture.transportControls, 'yours.change', { ok: true }, answered);
+    for (let i = 0; i < 8; i += 1) await flush();
+    // Read again once it is on.
+    expect(sent(fixture, 'ai_automation.notify_first.messages')).toHaveLength(2);
+    answerAllRpc(fixture.transportControls, 'ai_automation.notify_first.messages',
+      { ...off, your_day: { ...off.your_day, on: true } }, answered);
+    for (let i = 0; i < 8; i += 1) await flush();
+    expect(subtreeText(newest(AI_AUTOMATION_NOTIFY_MESSAGE_ATTR, 'your_day')!)).toBe('Your day is on, at 07:30.');
+    // Close the day, as Today's own setting turns it on.
+    newest(AI_AUTOMATION_NOTIFY_ACTION_ATTR, 'turn-on:close_the_day')!.click();
+    await flush();
+    newest(AI_AUTOMATION_NOTIFY_ACTION_ATTR, 'turn-on-keep')!.click();
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(sent(fixture, 'yours.change').map((call) => call.args)).toEqual([
+      { action: 'stream.update', stream: 'daily', settings: { enabled: true } },
+      { action: 'close_day.update', settings: { enabled: true } },
+    ]);
+    answerAllRpc(fixture.transportControls, 'yours.change', { ok: true }, answered);
+    for (let i = 0; i < 8; i += 1) await flush();
+    answerAllRpc(fixture.transportControls, 'ai_automation.notify_first.messages',
+      { your_day: { ...off.your_day, on: true }, close_the_day: { ...close, on: true } }, answered);
+    for (let i = 0; i < 8; i += 1) await flush();
+    expect(subtreeText(newest(AI_AUTOMATION_NOTIFY_MESSAGE_ATTR, 'close_the_day')!)).toBe('Close the day is on, at 21:00.');
+    await handle.dispose();
+  });
+
+  it('#contracts reads what every AI automation has learned through the app\'s own connection (D-410 slice 7, part 3)', async () => {
+    const fixture = buildOpts();
+    const handle = await bootstrapWebclient(fixture.opts);
+    await flush();
+    fixture.hashSource.setHash('#contracts');
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(handle.activeRoute()).toBe('contracts');
+    // The list page shows once its contracts are read; beside the chains' rules, what was learned.
+    answerAllRpc(fixture.transportControls, 'collection.contract.listContracts',
+      { contracts: [], next_cursor: null, total: 0 }, new Set<string>());
+    for (let i = 0; i < 8; i += 1) await flush();
+    // Every automation's, asked with none named, as the chains' rules beside them are read.
+    expect(sent(fixture, 'collection.contract.listChainRules').length).toBeGreaterThan(0);
+    expect(sent(fixture, 'ai_automation.learned.list').map((call) => call.args)).toEqual([{}]);
+    await handle.dispose();
+  });
+
+  it('#setup reads each AI automation\'s line through the app\'s own connection, and links each to its page', async () => {
+    const fixture = buildOpts();
+    const handle = await bootstrapWebclient(fixture.opts);
+    await flush();
+    fixture.hashSource.setHash('#setup');
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(handle.activeRoute()).toBe('setup');
+    // Asked with nothing, which goes on the wire as `{}` (the server takes both).
+    expect(sent(fixture, 'ai_automation.setup').map((call) => call.args)).toEqual([{}]);
+    answerAllRpc(fixture.transportControls, 'ai_automation.setup', {
+      automations: [{
+        recipe_id: 'support-desk', automation_id: 'dsh_desk', name: 'Front desk', state: 'todo',
+        text: '“Front desk” is switched on, in rehearsal.',
+        gaps: [{ key: 'model', text: 'Where its AI runs is not chosen, so no email is handed to it.' }],
+      }],
+    }, new Set<string>());
+    for (let i = 0; i < 8; i += 1) await flush();
+    const row = findChildByAttrValue(fixture.root, SETUP_ROW_ATTR, 'automation:dsh_desk');
+    expect(row).not.toBeNull();
+    expect(subtreeText(row!)).toContain('Where its AI runs is not chosen, so no email is handed to it.');
+    const anchors = (node: FakeElement): FakeElement[] =>
+      [...(node.tagName === 'A' ? [node] : []), ...node.childList.flatMap(anchors)];
+    expect(anchors(row!).map((link) => link.getAttribute('href'))).toEqual(['#automation/dishes/dsh_desk']);
+    await handle.dispose();
+  });
+});
+

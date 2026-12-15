@@ -47,6 +47,7 @@ import { collectionOAuthBinding, collectionOAuthSourceName } from '../../collect
 import { RpcError } from '@recued/contracts';
 import type {
   CalendarCollectionCaps,
+  CalendarFeedPreview,
   CollectionAuthState,
   CollectionInstanceRow,
 } from '@recued/contracts';
@@ -69,6 +70,7 @@ import {
   type OAuthProviderConfig,
 } from '../mail/oauth.js';
 import type { CalendarProviderKind } from './provider.js';
+import { CALENDAR_FEED_CAPS, calendarFeedUrl, type CalendarFeedReader } from './feed-provider.js';
 
 /** Slug grammar — matches file-adapter's `SLUG_RE`. */
 const SLUG_RE = /^[a-z0-9][a-z0-9\-_]{0,63}$/;
@@ -79,6 +81,7 @@ const SLUG_RE = /^[a-z0-9][a-z0-9\-_]{0,63}$/;
  *  the adapter's `getAccountValue` to `caldav.<slug>.<key>`, so the
  *  adapter reads it back through `getAccountValue('password')`. */
 const caldavPasswordKey = (slug: string): string => `caldav.${slug}.password`;
+const feedUrlKey = (slug: string): string => `ics_feed.${slug}.url`;
 
 /** Purge every shared-account-store key under `prefix`. Returns `true` when it
  *  enumerated (the store exposed `getAll` — the production ServerAccountStore),
@@ -104,6 +107,7 @@ const OAUTH_ADAPTERS: readonly CalendarProviderKind[] = ['gcal', 'graph'];
 const ADAPTER_KINDS: readonly CalendarProviderKind[] = ['gcal', 'graph', 'caldav'];
 
 export interface CalendarEnrollDeps {
+  readCalendarFeed?: CalendarFeedReader;
   authenticationChange?: import('../../collection-authentication-service.js').CollectionAuthenticationLifecycle;
   /** How long `collection.calendar.resync` waits for the restarted calendar to
    *  catch up (`RESYNC_WAIT_MS`). Tests change it. */
@@ -751,11 +755,59 @@ export const handleCalendarEnrollBasic = async (
 // list
 // ────────────────────────────────────────────────────────────────
 
+const requireFeedReader = (deps: CalendarEnrollDeps): CalendarFeedReader => {
+  if (!deps.readCalendarFeed || !deps.adapters.get('ics_feed'))
+    throw new RpcError('not_configured', 'Calendar feed subscriptions are unavailable on this server.', 503);
+  return deps.readCalendarFeed;
+};
+
+export const handleCalendarFeedPreview = async (
+  deps: CalendarEnrollDeps, args: { url?: unknown },
+): Promise<CalendarFeedPreview> => {
+  const snapshot = await requireFeedReader(deps)(calendarFeedUrl(args?.url), '');
+  const now = deps.now?.() ?? Date.now();
+  return { events: snapshot.events.filter(({ event }) => event.end_at >= now).slice(0, 5)
+    .map(({ event: { summary, start_at, end_at, timezone, is_all_day } }) => ({ summary, start_at, end_at, timezone, is_all_day })) };
+};
+
+export const handleCalendarFeedEnroll = async (
+  deps: CalendarEnrollDeps, args: { slug?: unknown; url?: unknown },
+): Promise<{ slug: string; caps: CalendarCollectionCaps }> => {
+  const read = requireFeedReader(deps);
+  const slug = requireSlug(args?.slug);
+  refuseReservedSlug('collection.calendar.feed.enroll', slug);
+  const url = calendarFeedUrl(args?.url);
+  const key = feedUrlKey(slug);
+  return withCollectionAuthenticationLock(deps.instances.authenticationLocks, 'calendar:' + slug, async () => {
+    const existing = deps.instances.get('calendar', slug);
+    if (existing) {
+      if (existing.adapter_type !== 'ics_feed' || await deps.accountStore.get(key) !== url)
+        throw new RpcError('conflict', 'A calendar with this name is already connected.', 409);
+      await deps.onEnrolled?.(toRow('ics_feed', CALENDAR_FEED_CAPS, existing.auth_state, slug, existing.last_synced_at));
+      return { slug, caps: CALENDAR_FEED_CAPS };
+    }
+    await read(url, slug);
+    await deps.accountStore.set(key, url);
+    try {
+      deps.instances.upsert({
+        platform: 'calendar', slug, adapter_type: 'ics_feed', config: { native_write_enabled: false },
+        caps: CALENDAR_FEED_CAPS, auth_state: 'healthy', last_synced_at: null,
+      });
+    } catch (error) {
+      await deps.accountStore.delete(key).catch(() => undefined);
+      throw error;
+    }
+    await deps.onEnrolled?.(toRow('ics_feed', CALENDAR_FEED_CAPS, 'healthy', slug, null));
+    return { slug, caps: CALENDAR_FEED_CAPS };
+  });
+};
+
 export const handleCalendarList = async (
   deps: CalendarEnrollDeps,
-): Promise<{ instances: CollectionInstanceRow[] }> => {
+): Promise<{ instances: CollectionInstanceRow[]; feed_subscriptions_supported?: true }> => {
   const rows = deps.instances.list('calendar');
   return {
+    ...(deps.readCalendarFeed && deps.adapters.get('ics_feed') ? { feed_subscriptions_supported: true as const } : {}),
     instances: rows.map((r) => ({ ...toRow(
       r.adapter_type as CalendarProviderKind,
       r.caps as CalendarCollectionCaps,
@@ -885,6 +937,8 @@ const deleteCalendar = async (deps: CalendarEnrollDeps, slug: string): Promise<{
   if (existing.adapter_type === 'caldav') {
     const swept = await purgeAccountStorePrefix(deps.accountStore, `caldav.${slug}.`);
     if (!swept) await deps.accountStore.delete(caldavPasswordKey(slug));
+  } else if (existing.adapter_type === 'ics_feed') {
+    await deps.accountStore.delete(feedUrlKey(slug));
   } else if (collectionOAuthBinding(existing.config) !== undefined) {
     await purgeBorrowedOAuthCursors(existing, deps.accountStore);
   }
@@ -937,32 +991,24 @@ export const handleCalendarResync = async (
     }
     let caps: CalendarCollectionCaps = existing.caps as CalendarCollectionCaps;
     let auth_state: CollectionAuthState = existing.auth_state;
-    try {
-      caps = await probeCalendarAdapter(factory, {
-        slug,
-        config: existing.config,
-        getAccountValue: async (key) =>
-          deps.accountStore.get(`${existing.adapter_type}.${slug}.${key}`),
-      });
-      auth_state = 'healthy';
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/auth|credential|token|401|403/i.test(msg)) {
-        auth_state = 'expired';
-      } else {
-        auth_state = 'degraded';
+    if (existing.adapter_type !== 'ics_feed') {
+      try {
+        caps = await probeCalendarAdapter(factory, {
+          slug,
+          config: existing.config,
+          getAccountValue: async (key) =>
+            deps.accountStore.get(`${existing.adapter_type}.${slug}.${key}`),
+        });
+        auth_state = 'healthy';
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        auth_state = /auth|credential|token|401|403/i.test(msg) ? 'expired' : 'degraded';
       }
+      deps.instances.upsert({
+        platform: 'calendar', slug, adapter_type: existing.adapter_type, config: existing.config,
+        caps, auth_state, last_synced_at: existing.last_synced_at,
+      });
     }
-
-    deps.instances.upsert({
-      platform: 'calendar',
-      slug,
-      adapter_type: existing.adapter_type,
-      config: existing.config,
-      caps,
-      auth_state,
-      last_synced_at: existing.last_synced_at,
-    });
 
     // A stop that fails has already taken the calendar out of service, and the
     // stack logs why: the restart below rebuilds it either way.

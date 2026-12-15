@@ -93,7 +93,7 @@ describe('RunModal D-195 action review and status semantics', () => {
     expect(html).toContain(RUN_MODAL_IDENTITY_ATTR);
     expect(html).toContain('Target recipe: <code>reply-action</code>');
     expect(html).toContain('Publisher: <code>recued-core</code>');
-    expect(html).toContain('<details class="run-modal-advanced" open>');
+    expect(html).toMatch(/<details class="run-modal-advanced"[^>]*\sopen(?:\s|=|>)/);
     expect(html).toContain('&quot;tone&quot;: &quot;warm&quot;');
     expect(html).toContain(RUN_MODAL_CONTEXT_ATTR);
     expect(html).toContain('&quot;entity_id&quot;: 42');

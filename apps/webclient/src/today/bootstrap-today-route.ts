@@ -17,10 +17,14 @@ import { reconcileNativeField as renderAroundDueField } from '../shell/reconcile
  *  paints into the shared container leaves itself behind and the next route
  *  renders underneath it (the defect `bootstrap-stats-route` records). */
 import type { SituationDismissal, SourceRegistration } from '@recued/contracts';
-import { TASK_BLOCKERS_STYLES } from '@recued/ui-shared';
+import { e, TASK_BLOCKERS_STYLES } from '@recued/ui-shared';
 import { createTaskBlockers } from '../data/task-blockers.js';
 import type { TaskBlockerNavigation } from '../data/task-blocker-navigation.js';
-import { renderToday, TODAY_CLOSE_DAY_ACTION, TODAY_CREATE_ACTION, TODAY_DESKTOP_MEDIA, TODAY_OCCASION_NEXT_NONE, TODAY_OCCASION_NEXT_SAVE, TODAY_STREAM_ACTION, TODAY_VIEW_STYLES } from '../data/today-view.js';
+import {
+  renderToday, TODAY_CLOSE_DAY_ACTION, TODAY_CREATE_ACTION, TODAY_DESKTOP_MEDIA,
+  TODAY_OCCASION_NEXT_NONE, TODAY_OCCASION_NEXT_SAVE, TODAY_STREAM_ACTION,
+  TODAY_TASK_DUE_DISCLOSURE_ACTION, TODAY_VIEW_STYLES,
+} from '../data/today-view.js';
 import { openStreamDialog, STREAM_PANEL_STYLES } from './stream-panel.js';
 import type { TodaySphereFilter } from '../data/today-view.js';
 import {
@@ -29,8 +33,19 @@ import {
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { createTodayReminders, TODAY_REMINDER_FOCUS } from './reminders.js';
 import type { TodayReminderNavigation } from './reminder-navigation.js';
+import type { TodayRecordNavigation } from './record-navigation.js';
 import { createTodayFollowUps } from './follow-ups.js';
+import { followUpResultHref } from '../mail/mail-follow-up-search.js';
 import { createTodayCustomerDecisionReviews } from './customer-decision-reviews.js';
+import {
+  createTodayRetainerReminders, RETAINER_REMINDER_DISMISS, RETAINER_REMINDER_OPEN, RETAINER_REMINDER_REFRESH,
+  type TodayRetainerCallers,
+} from './retainer-reminders.js';
+import { createTodayTimeReview, TODAY_TIME_REVIEW_ACTION, TODAY_TIME_REVIEW_RETRY, type TodayTimeReviewCallers } from './time-review.js';
+import {
+  createTodayWaitingToGo, TODAY_WAITING_HEADING_ATTR, TODAY_WAITING_REFRESH, TODAY_WAITING_STOP, TODAY_WAITING_STOP_ALL,
+  TODAY_WAITING_STYLES, type TodayWaitingCallers,
+} from './waiting-to-go.js';
 import { CUSTOMER_WATCH_STYLES, type CustomerDecisionWatchCallers } from '../data/customer-decision-watch.js';
 import { createTaskReplyWatchSlots } from '../mail/task-reply-watch.js';
 
@@ -48,7 +63,12 @@ const OCCASION_NEXT_FIELDS = ['data-today-occasion-next-on', 'data-today-occasio
 
 export interface BootstrapTodayRouteOptions {
   reminderNavigation?: TodayReminderNavigation;
+  recordNavigation?: TodayRecordNavigation;
   customerDecisionWatches?: Pick<CustomerDecisionWatchCallers, 'reviews' | 'change'>;
+  taskTimeReview?: TodayTimeReviewCallers;
+  retainers?: TodayRetainerCallers;
+  /** D-410 slice 10 — what waits to go, and Stop through each one's notice. Absent ⇒ no such section. */
+  waiting?: TodayWaitingCallers;
   taskBlockerNavigation?: TaskBlockerNavigation;
   container: HTMLElement;
   callers: TodayCallers;
@@ -95,6 +115,7 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
         ${TASK_BLOCKERS_STYLES}
         ${STREAM_PANEL_STYLES}
         ${CUSTOMER_WATCH_STYLES}
+        ${TODAY_WAITING_STYLES}
         [${TODAY_ROUTE_HOST_ATTR}] { max-width: var(--wc-content-max, 1080px); margin: 0 auto; padding: var(--wc-page-pad, 24px); }
         [${TODAY_ROUTE_HOST_ATTR}] .today-view { max-width: none; margin-top: 0; }
       `;
@@ -118,21 +139,56 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
   let pending: Promise<void> = Promise.resolve();
   const returnOrigin = opts.taskBlockerNavigation?.restoreToday();
   const reminderOrigin = opts.reminderNavigation?.restoreToday();
-  let reminderRestorePending = reminderOrigin !== undefined;
+  const recordOrigin = opts.recordNavigation?.restoreToday();
+  const origin = recordOrigin ?? reminderOrigin ?? returnOrigin;
+  let reminderRestorePending = !recordOrigin && reminderOrigin !== undefined;
+  let recordRestorePending = recordOrigin !== undefined;
   let interaction = 0;
-  let restorePending = returnOrigin !== undefined;
-  let sourcesOpen: boolean | undefined = reminderOrigin?.sourcesOpen ?? returnOrigin?.sourcesOpen;
-  let sphereFilter: TodaySphereFilter = reminderOrigin?.sphere ?? returnOrigin?.sphere ?? 'all';
+  let restorePending = !recordOrigin && returnOrigin !== undefined;
+  let sourcesOpen: boolean | undefined = origin?.sourcesOpen;
+  let onHoldOpen = recordOrigin?.onHoldOpen;
+  let sphereFilter: TodaySphereFilter = origin?.sphere ?? 'all';
   let dependencySources: readonly SourceRegistration[] = [];
   let deferredViewPaint = false;
+  const desktopLayout = doc.defaultView?.matchMedia?.(TODAY_DESKTOP_MEDIA);
+  const dueChoicesOpen = new Set(recordOrigin?.dueChoices);
   const taskBlockers = createTaskBlockers({ get: opts.callers.workEntityGetCaller, sources: () => dependencySources,
-    initialExpanded: reminderOrigin?.expanded ?? returnOrigin?.expanded,
+    refreshCommitments: () => { if (!controller.edit() && !controller.busy() && !controller.refreshing()) pending = load(); },
+    openIssue: () => controller.edit() || controller.busy() ? 'Finish or cancel the current change before opening a dependency.' : undefined,
+    initialExpanded: origin?.expanded,
     open: async target => {
-      if (controller.edit() || controller.busy()) throw new Error('Finish or cancel the current change before opening a dependency.');
       if (opts.taskBlockerNavigation) opts.taskBlockerNavigation.open({ ...target, expanded: taskBlockers.expanded(), sphere: sphereFilter,
-        sourcesOpen, scrollTop: opts.container.scrollTop });
+        sourcesOpen: currentSourcesOpen(), scrollTop: opts.container.scrollTop });
       else if (doc.defaultView) doc.defaultView.location.hash = `#data/task/${encodeURIComponent(target.dependency)}`;
     } });
+
+  const currentSourcesOpen = () => root.querySelector<HTMLDetailsElement>('.today-sources')?.open ?? sourcesOpen;
+  const onHoldSelector = 'details[data-today-group="on_hold"]';
+  const currentOnHoldOpen = () => root.querySelector<HTMLDetailsElement>(onHoldSelector)?.open ?? onHoldOpen;
+  const arrangeToday = (
+    phoneStatus = root.querySelector<HTMLElement>('.today-phone-status'),
+    active = doc.activeElement as HTMLElement | null,
+  ): void => {
+    const desktop = desktopLayout?.matches === true;
+    const attention = root.querySelector<HTMLElement>('.today-attention');
+    const later = root.querySelector<HTMLElement>('.today-later');
+    if (attention && later) {
+      // The agenda leads when only upcoming work remains. On desktop the side column follows it in tab order.
+      const agendaFirst = desktop || later.hasAttribute('data-today-upcoming-lead');
+      if (agendaFirst && attention.previousElementSibling !== later) later.after(attention);
+      if (!agendaFirst && attention.nextElementSibling !== later) later.before(attention);
+    }
+    if (phoneStatus) {
+      const reminderPanel = root.querySelector('[data-today-reminders]');
+      if (reminderPanel) {
+        if (phoneStatus.parentElement !== reminderPanel) reminderPanel.append(phoneStatus);
+      } else {
+        const overview = root.querySelector('.today-overview');
+        if (phoneStatus.parentElement !== overview) overview?.prepend(phoneStatus);
+      }
+    }
+    if (active?.isConnected && doc.activeElement !== active) active.focus({ preventScroll: true });
+  };
 
   const render = (): void => {
     if (disposed) return;
@@ -140,7 +196,8 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     const replyWatchFocus = taskReplyWatches.captureFocus();
     // Preserve the sources disclosure across a repaint — the snapshot changing
     // is not a reason to collapse something the owner opened.
-    sourcesOpen = root.querySelector?.<HTMLDetailsElement>('.today-sources')?.open ?? sourcesOpen;
+    sourcesOpen = currentSourcesOpen();
+    onHoldOpen = currentOnHoldOpen();
     // Most paints replace the DOM, so restore the focused control by identity.
     // An open date field and its ancestry stay connected instead: native
     // partial values and the active segment cannot be reconstructed from text.
@@ -160,11 +217,15 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     // to a stable landmark rather than nothing.
     const active = doc.activeElement as HTMLElement | null | undefined;
     const held = active?.closest?.(`[${TODAY_ROUTE_HOST_ATTR}]`) != null ? active : null;
+    const heldFollowUp = followUps.capture(root, held);
     const heldHref = held?.getAttribute('href');
     const heldAction = held?.getAttribute(TODAY_ROUTE_ACTION_ATTR);
     const heldTaskKey = held?.getAttribute('data-today-task');
-    const heldRefresh = heldAction === 'refresh-today';
-    const heldSources = held?.tagName === 'SUMMARY';
+    const heldPageAction = heldAction === 'refresh-today' || heldAction === TODAY_STREAM_ACTION || heldAction === TODAY_CLOSE_DAY_ACTION
+      || heldAction === TODAY_TIME_REVIEW_ACTION || heldAction === TODAY_TIME_REVIEW_RETRY;
+    const heldDisclosure = held?.tagName === 'SUMMARY' ? held.parentElement : null;
+    const heldSources = heldDisclosure?.classList.contains('today-sources');
+    const heldOnHold = heldDisclosure?.matches(onHoldSelector);
     const heldNotice = held?.hasAttribute('data-today-task-notice') === true;
     const heldError = held?.hasAttribute('data-today-task-error') === true;
     const heldReminderKey = held?.getAttribute(TODAY_REMINDER_FOCUS);
@@ -178,14 +239,18 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       TODAY_ROUTE_ACTION_ATTR,
       sourcesOpen,
       opts.callers.openCreateOverlay !== undefined && reminders.canClaimEmpty() && followUps.canClaimEmpty()
-        && (!showCustomerReviews || customerReviews.canClaimEmpty()),
+        && timeReview.canClaimEmpty() && waiting.canClaimEmpty()
+        && (!showCustomerReviews || customerReviews.canClaimEmpty() && retainers.canClaimEmpty()),
       {
         canComplete: opts.callers.taskMarkDoneCaller !== undefined,
         canReschedule: opts.callers.workEntityUpsertCaller !== undefined,
+        dueChoicesOpen,
+        onHoldOpen,
         edit: controller.edit(),
         notice: controller.notice(),
         error: controller.error(),
         canCloseCommitment: opts.callers.commitmentCloseCaller !== undefined,
+        canAcknowledgeRenewal: opts.callers.occurrenceAcknowledgeCaller !== undefined,
         commitmentBusy: controller.busy(),
         canDismissSituation: opts.callers.situationChangeCaller !== undefined,
         canCloseDay: opts.callers.closeDayCaller !== undefined,
@@ -196,8 +261,11 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
         canAnswerOccasionNext: opts.callers.occasionNextCaller !== undefined,
       },
       sphereFilter,
-      (showCustomerReviews ? customerReviews.render(TODAY_ROUTE_ACTION_ATTR, expandedReviews) : '')
-        + followUps.render(TODAY_ROUTE_ACTION_ATTR) + reminders.render(TODAY_ROUTE_ACTION_ATTR),
+      // D-410 slice 10 — what goes unless the owner stops it comes first, in every sphere.
+      waiting.render(TODAY_ROUTE_ACTION_ATTR) + timeReview.render(TODAY_ROUTE_ACTION_ATTR)
+        + (showCustomerReviews ? customerReviews.render(TODAY_ROUTE_ACTION_ATTR, expandedReviews) + retainers.render(TODAY_ROUTE_ACTION_ATTR) : '')
+        + followUps.render(TODAY_ROUTE_ACTION_ATTR, desktopLayout?.matches) + reminders.render(TODAY_ROUTE_ACTION_ATTR),
+      renderAttentionSummary(),
     );
     const due = root.querySelector<HTMLInputElement>(`[${TODAY_ROUTE_ACTION_ATTR}="today-task-due"]`);
     deferredViewPaint = false;
@@ -228,11 +296,13 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
         if (updated) updated.textContent = 'Finish or cancel rescheduling to show the latest results.';
       }
     } else root.innerHTML = html;
+    arrangeToday();
     taskBlockers.mount(root);
     taskReplyWatches.mount(root);
     if (taskReplyWatches.focus(replyWatchFocus)) return;
     if (blockerFocus) { taskBlockers.focus(blockerFocus); return; }
     if (reminders.restoreFocus(root, heldReminderKey)) return;
+    if (followUps.restoreFocus(root, heldFollowUp)) return;
     if (reminderRestorePending && reminderOrigin && controller.snapshot()?.complete && reminders.current()) {
       reminderRestorePending = false;
       if (!held && interaction === 0) {
@@ -245,6 +315,24 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     if (restorePending && returnOrigin && controller.snapshot()?.complete) {
       restorePending = false;
       if (!held) { taskBlockers.focus(returnOrigin); opts.container.scrollTop = returnOrigin.scrollTop; }
+    }
+    // The agenda is ready independently of background attention panels. Wait for
+    // Reply watches only when returning to one of its draft links.
+    if (recordRestorePending && recordOrigin && controller.snapshot()?.complete && !controller.refreshing()
+      && (recordOrigin.row !== undefined || !followUps.loading())) {
+      recordRestorePending = false;
+      if (!held && interaction === 0) {
+        const row = recordOrigin.row === undefined ? root
+          : Array.from(root.querySelectorAll<HTMLElement>('[data-today-item]')).find(item => item.dataset.todayItem === recordOrigin.row);
+        const link = Array.from(row?.querySelectorAll<HTMLAnchorElement>('a') ?? [])
+          .find(anchor => anchor.getAttribute('href') === recordOrigin.href && anchor.getClientRects().length > 0);
+        opts.container.scrollTop = recordOrigin.scrollTop;
+        (link ?? root.querySelector<HTMLElement>('[data-today-sphere]'))?.focus({ preventScroll: true });
+        if (link) {
+          const rect = link.getBoundingClientRect(), bounds = opts.container.getBoundingClientRect();
+          if (rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1) link.scrollIntoView({ block: 'nearest' });
+        }
+      }
     }
     if (held === null) return;
     if (held === due && doc.activeElement === due) return;
@@ -261,13 +349,23 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     } else if (held.hasAttribute('data-today-sphere')) {
       root.querySelector<HTMLSelectElement>('[data-today-sphere]')?.focus();
     } else if (heldHref !== null && heldHref !== undefined) {
-      (find('a', (el) => el.getAttribute('href') === heldHref) ?? refresh())
+      (find('a', el => el.getAttribute('href') === heldHref && el.getClientRects().length > 0) ?? refresh())
         ?.focus?.({ preventScroll: true });
-    } else if (heldAction === 'today-follow-ups-refresh') {
-      root.querySelector<HTMLElement>(`[${TODAY_ROUTE_ACTION_ATTR}="today-follow-ups-refresh"]`)?.focus({ preventScroll: true });
-    } else if (heldRefresh || heldSources) {
-      root.querySelector?.<HTMLElement>(heldRefresh ? '.today-refresh' : '.today-sources summary')
-        ?.focus?.({ preventScroll: true });
+    } else if (heldAction?.startsWith('today-attention-')) {
+      (find('.today-attention-summary button', el => el.getAttribute(TODAY_ROUTE_ACTION_ATTR) === heldAction) ?? refresh())
+        ?.focus({ preventScroll: true });
+    } else if (heldAction === TODAY_WAITING_STOP || heldAction === TODAY_WAITING_STOP_ALL || heldAction === TODAY_WAITING_REFRESH) {
+      // D-410 slice 10 — the same button while it is there; once what it stopped has left, the section's heading.
+      const askId = held.getAttribute('data-ask-id');
+      (find(`[${TODAY_ROUTE_ACTION_ATTR}]`, el => el.getAttribute(TODAY_ROUTE_ACTION_ATTR) === heldAction
+        && el.getAttribute('data-ask-id') === askId)
+        ?? root.querySelector<HTMLElement>(`[${TODAY_WAITING_HEADING_ATTR}]`) ?? refresh())?.focus({ preventScroll: true });
+    } else if (heldPageAction) {
+      (find(`[${TODAY_ROUTE_ACTION_ATTR}]`, el => el.getAttribute(TODAY_ROUTE_ACTION_ATTR) === heldAction) ?? refresh())
+        ?.focus({ preventScroll: true });
+    } else if (heldSources || heldOnHold) {
+      root.querySelector<HTMLElement>(heldSources ? '.today-sources > summary' : `${onHoldSelector} > summary`)
+        ?.focus({ preventScroll: true });
     } else if (heldAction?.startsWith('today-task-') === true || heldAction?.startsWith('today-commitment-') === true) {
       (find(`[${TODAY_ROUTE_ACTION_ATTR}]`, (el) =>
         el.getAttribute(TODAY_ROUTE_ACTION_ATTR) === heldAction
@@ -297,35 +395,82 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     actionAttr: TODAY_ROUTE_ACTION_ATTR,
     errMessage,
   });
-  const reminderLayout = opts.callers.reminderCallers?.list ? doc.defaultView?.matchMedia?.(TODAY_DESKTOP_MEDIA) : undefined;
+  const setDueChoices = (toggle: Element, open: boolean): void => {
+    const task = toggle.getAttribute('data-today-task');
+    if (!task) return;
+    if (open) dueChoicesOpen.add(task);
+    else dueChoicesOpen.delete(task);
+    toggle.setAttribute('aria-expanded', String(open));
+  };
+  const dueToggleFor = (control: Element | null | undefined): Element | null => {
+    const toggle = control?.closest?.('.task-due-actions')?.previousElementSibling;
+    return toggle?.getAttribute(TODAY_ROUTE_ACTION_ATTR) === TODAY_TASK_DUE_DISCLOSURE_ACTION ? toggle : null;
+  };
+  const onAgendaLayout = (): void => { arrangeToday(); };
   const reminders = createTodayReminders({ callers: opts.callers.reminderCallers,
     now: opts.now ?? Date.now,
+    openEvent: href => { if (doc.defaultView) doc.defaultView.location.hash = href; },
     changed: render, blocked: () => controller.edit() !== null || controller.busy(),
-    compact: () => reminderLayout?.matches === true, initialActions: reminderOrigin?.reminderActions,
+    compact: () => desktopLayout?.matches === true, initialActions: recordOrigin?.reminderActions ?? reminderOrigin?.reminderActions,
   });
   const onReminderLayout = (): void => {
     const panel = root.querySelector<HTMLElement>('[data-today-reminders]');
     if (!panel) return;
+    const phoneStatus = root.querySelector<HTMLElement>('.today-phone-status');
     const active = doc.activeElement;
     const held = panel.contains(active) ? active?.getAttribute(TODAY_REMINDER_FOCUS) : undefined;
-    if (held && reminderLayout?.matches) {
+    if (held && desktopLayout?.matches) {
       const row = active?.closest('.today-reminder-action-panel')?.closest('[data-today-reminder-row]');
       const id = row?.getAttribute('data-today-reminder-row');
       if (id) reminders.showActions(id);
     }
     // Replace the reminder panel in place to keep focus in neighboring panels.
     panel.outerHTML = reminders.render(TODAY_ROUTE_ACTION_ATTR);
+    arrangeToday(phoneStatus, active as HTMLElement | null);
     if (held && reminders.restoreFocus(root, held)) (doc.activeElement as HTMLElement | null)?.scrollIntoView?.({ block: 'nearest' });
   };
   const followUps = createTodayFollowUps({ list: opts.callers.followUpListCaller, now: opts.now ?? Date.now, changed: render });
+  const onFollowUpLayout = (): void => {
+    const panel = root.querySelector<HTMLElement>('[data-today-follow-ups]');
+    if (!panel) return;
+    const held = followUps.capture(panel, doc.activeElement);
+    panel.outerHTML = followUps.render(TODAY_ROUTE_ACTION_ATTR, desktopLayout?.matches);
+    if (followUps.restoreFocus(root, held)) doc.activeElement?.scrollIntoView?.({ block: 'nearest' });
+  };
   const customerReviews = createTodayCustomerDecisionReviews({ callers: opts.customerDecisionWatches, changed: render });
+  const retainers = createTodayRetainerReminders(doc, opts.retainers, render, id => {
+    const review = Array.from(root.querySelectorAll<HTMLElement>(`[${TODAY_ROUTE_ACTION_ATTR}="${RETAINER_REMINDER_OPEN}"]`))
+      .find(row => row.getAttribute('data-retainer-engagement') === id);
+    (review ?? root.querySelector<HTMLElement>('.today-refresh'))?.focus({ preventScroll: true });
+  });
+  const timeReview = createTodayTimeReview({ doc, callers: opts.taskTimeReview, changed: render,
+    restoreFocus: () => (root.querySelector<HTMLElement>(`[${TODAY_ROUTE_ACTION_ATTR}="${TODAY_TIME_REVIEW_ACTION}"]`)
+      ?? root.querySelector<HTMLElement>('.today-refresh'))?.focus({ preventScroll: true }),
+  });
+  const waiting = createTodayWaitingToGo({ callers: opts.waiting, now: opts.now ?? Date.now, changed: render });
+
+  const renderAttentionSummary = (): string => {
+    const due = reminders.dueNow();
+    const drafts = followUps.readyDrafts();
+    const shortcut = (action: string, label: string) =>
+      `<button type="button" class="today-action" ${TODAY_ROUTE_ACTION_ATTR}="today-attention-${action}">${label}</button>`;
+    const draft = drafts[0];
+    const shortcuts = [
+      waiting.canClaimEmpty() ? '' : shortcut('waiting', 'Waiting to go'),
+      due.length ? shortcut('reminders', `${due.length} reminder${due.length === 1 ? '' : 's'} due`) : '',
+      drafts.length > 1 ? shortcut('drafts', `${drafts.length} drafts ready`)
+        : draft ? `<a class="today-action" data-today-attention-draft href="${e(followUpResultHref(draft))}"
+            aria-label="Review ready draft for ${e(draft.subject)}">1 draft ready</a>` : '',
+    ].join('');
+    return shortcuts ? `<aside class="today-attention-summary" aria-label="Attention shortcuts"><h3>Attention</h3>${shortcuts}</aside>` : '';
+  };
 
   const load = async (): Promise<void> => {
     const mine = ++generation;
     taskBlockers.refresh();
     await Promise.all([controller.load(() => !disposed && mine === generation).then(() => {
       if (!disposed && mine === generation) render();
-    }), reminders.load(), followUps.load(), customerReviews.load()]);
+    }), reminders.load(), followUps.load(), customerReviews.load(), timeReview.load(), retainers.load(), waiting.load()]);
     if (disposed || mine !== generation) return;
     render();
     // Drain AFTER the paint, never during — a broadcast that arrived mid-read
@@ -345,18 +490,27 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     });
   };
   const onClick = (ev: Event): void => {
+    const click = ev as MouseEvent;
+    const ordinary = !ev.defaultPrevented && !click.ctrlKey && !click.metaKey && !click.shiftKey && !click.altKey && !click.button;
+    const link = (ev.target as HTMLElement | null)?.closest<HTMLAnchorElement>('a[href^="#"]');
+    const row = link?.closest<HTMLElement>('[data-today-item]');
+    const href = link?.getAttribute('href');
+    if (ordinary && href && (row || link?.hasAttribute('data-today-attention-draft'))) {
+      opts.recordNavigation?.remember({ href, row: row?.dataset.todayItem, sphere: sphereFilter,
+        sourcesOpen: currentSourcesOpen(), scrollTop: opts.container.scrollTop, expanded: taskBlockers.expanded(),
+        dueChoices: [...dueChoicesOpen], onHoldOpen: currentOnHoldOpen(), reminderActions: reminders.expandedActions() });
+    }
     const target = (ev.target as HTMLElement | null)
       ?.closest?.(`[${TODAY_ROUTE_ACTION_ATTR}]`) as HTMLElement | null;
     const action = target?.getAttribute(TODAY_ROUTE_ACTION_ATTR);
     if (!action) return;
     if (action === 'today-reminder-open') {
-      const click = ev as MouseEvent;
-      if (click.ctrlKey || click.metaKey || click.shiftKey || click.altKey || click.button && click.button !== 0) return;
+      if (!ordinary) return;
       ev.preventDefault();
       const id = target?.getAttribute('data-today-reminder-id'), href = target?.getAttribute('href');
       if (!id || !href || !reminders.beforeOpen()) return;
       if (opts.reminderNavigation) opts.reminderNavigation.open({ id, focus: `open:${id}`, scrollTop: opts.container.scrollTop,
-        sphere: sphereFilter, sourcesOpen, expanded: taskBlockers.expanded(), reminderActions: reminders.expandedActions() });
+        sphere: sphereFilter, sourcesOpen: currentSourcesOpen(), expanded: taskBlockers.expanded(), reminderActions: reminders.expandedActions() });
       else if (doc.defaultView) doc.defaultView.location.hash = href;
       return;
     }
@@ -366,8 +520,43 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       target.focus?.({ preventScroll: true });
     }
     if (reminders.handle(action, target?.getAttribute('data-today-reminder-id') ?? '', target?.getAttribute('data-today-reminder-preset') ?? undefined)) return;
+    // D-410 slice 10 — a Stop goes whatever else is busy here: what it stops goes at its time otherwise.
+    if (action === TODAY_WAITING_STOP || action === TODAY_WAITING_STOP_ALL) {
+      const askId = target?.getAttribute('data-ask-id');
+      if (askId) void waiting.stop(askId, action === TODAY_WAITING_STOP_ALL);
+      return;
+    }
+    if (action === TODAY_WAITING_REFRESH) { void waiting.load(); return; }
+    if (action === 'today-attention-waiting' || action === 'today-attention-reminders' || action === 'today-attention-drafts') {
+      if (action === 'today-attention-waiting') root.querySelector<HTMLElement>(`[${TODAY_WAITING_HEADING_ATTR}]`)?.focus({ preventScroll: true });
+      else if (action === 'today-attention-reminders') {
+        const first = reminders.dueNow()[0];
+        reminders.restoreFocus(root, first ? `open:${first.reminder_id}` : 'heading');
+      } else {
+        const draft = followUps.readyDrafts()[0];
+        if (draft) followUps.restoreFocus(root, { row: draft.id, control: 'draft' });
+      }
+      (doc.activeElement as HTMLElement | null)?.scrollIntoView?.({ block: 'nearest' });
+      return;
+    }
+    if (action === TODAY_TASK_DUE_DISCLOSURE_ACTION && target) {
+      setDueChoices(target, target.getAttribute('aria-expanded') !== 'true');
+      return;
+    }
     if (reminders.busy()) return;
+    const dueToggle = dueToggleFor(target);
+    if (dueToggle) setDueChoices(dueToggle, true);
     if (action === 'today-follow-ups-refresh') { if (!followUps.loading()) void followUps.load(); return; }
+    if (action === TODAY_TIME_REVIEW_ACTION) { void timeReview.open(); return; }
+    if (action === TODAY_TIME_REVIEW_RETRY) { void timeReview.load(); return; }
+    if (action === RETAINER_REMINDER_REFRESH) { void retainers.load(); return; }
+    if (action === RETAINER_REMINDER_OPEN || action === RETAINER_REMINDER_DISMISS) {
+      const id = target?.getAttribute('data-retainer-engagement');
+      if (!id || controller.edit() || controller.busy() || timeReview.writing()) return;
+      if (action === RETAINER_REMINDER_OPEN) retainers.open(id);
+      else void retainers.dismiss(id);
+      return;
+    }
     if (action === 'today-customer-reviews-refresh') { void customerReviews.load(); return; }
     if (action === 'today-customer-review-done') {
       const id = target?.getAttribute('data-review-id');
@@ -467,7 +656,10 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
   root.addEventListener('click', onClick);
   root.addEventListener('input', onInput);
   root.addEventListener('keydown', onKeyDown);
-  reminderLayout?.addEventListener('change', onReminderLayout);
+  onAgendaLayout();
+  desktopLayout?.addEventListener('change', onAgendaLayout);
+  desktopLayout?.addEventListener('change', onReminderLayout);
+  desktopLayout?.addEventListener('change', onFollowUpLayout);
   const interacted = () => { interaction++; };
   root.addEventListener('pointerdown', interacted);
   root.addEventListener('keydown', interacted);
@@ -507,8 +699,11 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     if (controller.refreshing()) controller.queueLiveRefresh();
     else pending = load();
   };
+  // D-410 slice 10 — what waits to go moved: only its list is read again.
+  const onWaiting = (): void => { if (!disposed) void waiting.load(); };
   const unsubscribers = opts.subscribe === undefined ? []
-    : [opts.subscribe('warehouse', onLive), opts.subscribe('memory', onLive), opts.subscribe('notification.notify', onLive)];
+    : [opts.subscribe('warehouse', onLive), opts.subscribe('memory', onLive), opts.subscribe('notification.notify', onLive),
+      opts.subscribe('ai_automation.waiting_changed', onWaiting)];
 
   render();
   pending = load();
@@ -521,9 +716,14 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       taskBlockers.dispose();
       taskReplyWatches.dispose();
       reminders.dispose();
-      reminderLayout?.removeEventListener('change', onReminderLayout);
+      desktopLayout?.removeEventListener('change', onAgendaLayout);
+      desktopLayout?.removeEventListener('change', onReminderLayout);
+      desktopLayout?.removeEventListener('change', onFollowUpLayout);
       followUps.dispose();
       customerReviews.dispose();
+      timeReview.dispose();
+      retainers.dispose();
+      waiting.dispose();
       for (const off of unsubscribers) off();
       root.removeEventListener('click', onClick);
       root.removeEventListener('input', onInput);
@@ -534,7 +734,9 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       root.remove();
     },
     // A task write in flight must retain its owner across a route change.
-    hasInFlightWork: () => controller.busy() || reminders.busy() || customerReviews.busy() || streamDialog?.panel.hasInFlightWork() === true,
+    hasInFlightWork: () => controller.busy() || reminders.busy() || customerReviews.busy() || timeReview.writing() || retainers.busy()
+      || waiting.busy()
+      || streamDialog?.panel.hasInFlightWork() === true,
     // ⛔ ALWAYS STARTS A NEW READ — it does NOT skip while one is running.
     // Superseding is the point: `load()` takes a fresh generation, so the
     // in-flight read is retired and can no longer repaint rows the newer one

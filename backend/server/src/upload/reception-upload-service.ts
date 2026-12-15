@@ -235,6 +235,7 @@ export interface CreateReceptionUploadServiceOptions {
   /** Registry — loads the per-endpoint `DropLinkConfig` (size cap / allowlist /
    *  visitor-field requirements / daily cap / `link_kind`) at create + finalize. */
   readonly getStore: () => PublicEndpointRegistryStore;
+  readonly canReceiveDocumentUpload?: (endpoint_id: string) => boolean;
   /** The shared single-use form-nonce store (same instance the GET render +
    *  single-POST use) — `create` consumes the nonce as the admission gate. */
   readonly getDropLinkNonceStore: () => DropLinkNonceStore;
@@ -431,7 +432,7 @@ export const createReceptionUploadService = (
     // `storage_path` = the CAS hash, exactly as the single-POST path stores it.
     const admitted = admitDropBlob({
       registry: getStore(), drops: dropBlobStore, now: nowOf(),
-      authorize: visitor.authorize ?? (() => true),
+      authorize: () => (visitor.authorize?.() ?? true) && options.canReceiveDocumentUpload?.(endpoint_id) !== false,
       input: {
         blob_id,
         endpoint_id,
@@ -507,7 +508,7 @@ export const createReceptionUploadService = (
   return {
     async create(input) {
       const now = input.now ?? nowOf();
-      const config = loadConfig(input.endpoint_id);
+      const config = options.canReceiveDocumentUpload?.(input.endpoint_id) === false ? null : loadConfig(input.endpoint_id);
       if (!config) return { status: 'rejected', reason: 'not_configured' };
 
       // Per-endpoint daily cap — counts COMPLETED uploads (the store's

@@ -39,7 +39,7 @@
  *  Tests pass a hand-built `Record<IngredientKind, Adapter>` directly. */
 
 import type { IngredientKind, IngredientManifest, StepMeta } from '@recued/contracts';
-import { copyResolvedInputFields, isKernelManifest, isLockedInputKey } from '@recued/contracts';
+import { copyResolvedInputFields, isKernelManifest, isLockedInputKey, markResolvedInputFields } from '@recued/contracts';
 import { hashStepPiiFields, restoreHashTokens } from '@recued/transforms';
 import { IngredientError, type IngredientExecutor, type ManifestLoader, type ResolvedCall } from './types.js';
 import {
@@ -98,6 +98,16 @@ export const mergeManifestStepInput = (
     ...overrides,
   };
   copyResolvedInputFields(overrides, merged);
+  // ⛔⛔ A CATALOG GATEWAY'S DISPATCH IS VALUES, NEVER TEMPLATES. Everything it sets is concrete: the op's args, which the
+  // step runner and prefetch resolved before the gateway read them and the raw-op door takes literal from its caller;
+  // a next page's cursor, as the vendor returned it; and the binding's own method, path and static fields. A ref pass
+  // over them resolved each arg a SECOND time, so a `{{…}}` inside a value ran against the run's own stores: a
+  // customer's email passed to a CRM's create sent the run's settings, its context and earlier steps' outputs in its
+  // place (D-410 part 5b found it), and a chat or MCP caller's literal `{{…}}` was erased (that run has no stores). A
+  // path template's placeholders are the connection adapter's, filled from the args of the same name, never a
+  // namespace's: 52 shipped ops name one `{{account}}`, `{{item}}` or `{{context}}`, which the pass rewrote. Only a
+  // manifest default the dispatch does not set is still resolved here.
+  if (opts.trustedSurfaceDispatch) markResolvedInputFields(merged, Object.keys(overrides));
   return merged;
 };
 

@@ -243,6 +243,8 @@ describe('startPostAppCollectionExecutionRuntime', () => {
     expect(bridgeMocks.composeExecutionContext).toHaveBeenCalledWith({
       ...options.execution,
       collection,
+      // D-410 ruling 23, step 23c — the server's settings, for the owner's quiet period before a workflow stalls.
+      runtimeConfig: options.collection.runtimeConfig,
     });
   });
 

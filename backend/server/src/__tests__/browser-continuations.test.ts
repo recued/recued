@@ -42,6 +42,25 @@ it('looks up a requested route afresh after the same document changes fragments'
   expect(cache.resolve('owner', detail)).toEqual({ page, url: detail, moved: false });
 });
 
+it('keeps table observation evidence by exact document, address and caller turn', () => {
+  let now = 0;
+  const cache = createBrowserContinuations(() => now);
+  const page = 'bridge:A:7:PAGE1', url = 'https://example.org/results/1';
+  const columns = ['Record', 'Name'];
+  cache.observe('owner/turn1', { page, url }, undefined, true);
+  cache.recordTableRead('owner/turn1', page, url, columns);
+  expect(cache.observedTable('owner/turn1', page, url)).toEqual(columns);
+  expect(cache.observedTable('owner/turn2', page, url)).toBeUndefined();
+  expect(cache.observedTable('owner/turn1', page, 'https://example.org/results/2')).toBeUndefined();
+  cache.observe('owner/turn1', { page: 'bridge:A:7:PAGE2', url: 'https://example.org/results/2' }, undefined, true);
+  expect(cache.observedTable('owner/turn1', page, url)).toEqual(columns);
+  cache.observe('owner/turn1', { page: 'bridge:A:7:RELOADED', url }, undefined, true);
+  expect(cache.observedTable('owner/turn1', page, url)).toBeUndefined();
+  cache.observe('owner/turn1', { page: 'bridge:A:7:PAGE2', url: 'https://example.org/results/2' }, undefined, true);
+  now = 10 * 60_000;
+  expect(cache.observedTable('owner/turn1', page, url)).toBeUndefined();
+});
+
 it('continues a read on the navigated document and rejects URL/ref batches before an earlier fill', async () => {
   const url = 'https://example.org/app/';
   const dispatch = vi.fn(async (request: DispatchRequest): Promise<DispatchOutcome> => ({

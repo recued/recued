@@ -172,6 +172,7 @@ export const createReminderTriage = (deps: Deps) => {
   };
   return {
     render,
+    canSelect: (): boolean => available() && deps.rows().some(personal),
     renderSelection: (r: ReminderView, compact = false): string => available() && personal(r) ? `<label class="reminders-triage-select">
       <input type="checkbox" ${deps.fieldAttr}="triage-select" data-reminder-id="${e(r.reminder_id)}" ${focus(`select:${r.reminder_id}`)} aria-label="${e(`Select reminder: ${r.text}`)}" ${selected.has(r.reminder_id) ? 'checked' : ''} ${writing ? 'disabled' : ''}>${compact ? '' : 'Select'}</label>` : '',
     handleChange: (target: HTMLElement): boolean => {

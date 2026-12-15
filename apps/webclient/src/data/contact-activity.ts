@@ -1,6 +1,7 @@
-import { decodeTimelineCursor, originActorPassesTimelineFilter, type Actor, type TimelineEntry, type TimelineRequest, type TimelineResponse } from '@recued/contracts';
+import { decodeTimelineCursor, originActorPassesTimelineFilter, readContactInteraction, type Actor, type TimelineEntry, type TimelineRequest, type TimelineResponse } from '@recued/contracts';
 import { e } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { LOG_CONTACT_INTERACTION } from './contact-interaction-dialog.js';
 
 export const CONTACT_ACTIVITY_PAGE_SIZE = 50;
 export const CONTACT_ACTIVITY_FOCUS = 'data-contact-activity-focus';
@@ -58,11 +59,12 @@ export const createContactActivity = (deps: {
   changed: () => void;
   now: () => number;
   memory: Memory;
-  renderEntries: (entries: readonly TimelineEntry[], heading: 4 | 5) => string;
+  renderEntries: (entries: readonly TimelineEntry[], heading: 4 | 5, canChangeInteractions: boolean) => string;
   firstPage?: (email: string, response: TimelineResponse) => void;
 }) => {
   type View = { email: string; filters: Filters; draft: Filters; query: ReturnType<typeof queryFor>; key: string;
     entries: TimelineEntry[]; pages: number; cursor?: string; loading: boolean; error?: string; validation?: string;
+    canLogInteraction: boolean; interactionNotice?: string;
     failed?: { append: boolean; target: number }; restore?: Position };
   let view: View | null = null, generation = 0, disposed = false;
   let pending = Promise.resolve(), focusRequest: { from: string; to: string } | undefined;
@@ -86,7 +88,10 @@ export const createContactActivity = (deps: {
         const response = seed ?? await deps.call(request); seed = undefined;
         if (!current()) return;
         validatePage(response, request);
-        if (pages === 0 && !filtered(owner.filters)) deps.firstPage?.(owner.email, response);
+        if (pages === 0) {
+          owner.canLogInteraction = response.can_log_contact_interaction === true;
+          if (!filtered(owner.filters)) deps.firstPage?.(owner.email, response);
+        }
         entries.push(...response.entries); pages++; cursor = response.next_cursor;
         if (publish) { owner.entries = [...entries]; owner.pages = pages; owner.cursor = cursor; paint(); }
       } while (cursor && pages < target);
@@ -102,7 +107,8 @@ export const createContactActivity = (deps: {
     generation++; const saved = deps.memory.get(email), filters = saved?.filters ?? defaults(deps.now());
     const query = queryFor(filters, deps.now());
     view = { email, filters: { ...filters }, draft: { ...(saved?.draft ?? filters) }, query, key: JSON.stringify([email, query]),
-      entries: [], pages: 0, loading: false, restore: saved?.position };
+      entries: [], pages: 0, loading: false, restore: saved?.position,
+      canLogInteraction: seed?.can_log_contact_interaction === true };
     focusRequest = undefined;
     if (error && !filtered(filters)) {
       view.error = error; view.failed = { append: false, target: saved?.pages ?? 1 }; paint(); return pending = Promise.resolve();
@@ -122,11 +128,21 @@ export const createContactActivity = (deps: {
   };
   const focusAttr = (key: string) => `${CONTACT_ACTIVITY_FOCUS}="${e(key)}"`;
   const button = (action: string, label: string, blocked = false) => `<button type="button" class="data-button" data-action="contact-activity-${action}" ${focusAttr(action)}${blocked ? ' aria-disabled="true"' : ''}>${e(label)}</button>`;
-  const render = (heading: 4 | 5 = 5): string => {
+  const refresh = (interactionNotice?: string): Promise<void> => {
+    if (!view || disposed) return pending;
+    if (interactionNotice) view.interactionNotice = interactionNotice;
+    view.query = queryFor(view.filters, deps.now());
+    view.key = JSON.stringify([view.email, view.query]);
+    return pending = load(false, Math.max(1, view.pages));
+  };
+  const render = (heading: 4 | 5 = 5, canChangeInteractions = false): string => {
     if (!view || !deps.call) return '';
+    const canLog = canChangeInteractions && view.canLogInteraction;
     const state = view, f = state.draft;
     const options = (values: readonly (readonly [string, string])[], selected: string) => values.map(([value, label]) => `<option value="${value}"${value === selected ? ' selected' : ''}>${e(label)}</option>`).join('');
     return `<div class="contact-activity" data-contact-activity-scope="${e(state.key)}">
+      ${canLog ? `<div><button type="button" class="data-button" data-action="${LOG_CONTACT_INTERACTION}" ${focusAttr('interaction-log')}>Log interaction</button></div>` : ''}
+      ${state.interactionNotice ? `<p role="status">${e(state.interactionNotice)}</p>` : ''}
       <fieldset class="contact-activity-filters"><legend>Filter activity</legend>
         <label>Date range <select class="data-input" data-contact-activity-field="range" ${focusAttr('range')}>${options([['all', 'All time'], ['week', 'Last 7 days'], ['month', 'Last 30 days'], ['custom', 'Custom dates']], f.range)}</select></label>
         <label>Who acted <select class="data-input" data-contact-activity-field="actor" ${focusAttr('actor')}>${options([['all', 'Everyone'], ['user_self', 'You'], ['system', 'Recued'], ['contracted_user', 'Contracted agents'], ['anonymous', 'Visitors']], f.actor)}</select></label>
@@ -136,7 +152,7 @@ export const createContactActivity = (deps: {
       ${state.validation ? `<p role="alert">${e(state.validation)}</p>` : ''}
       <p role="status" tabindex="-1" ${focusAttr('status')}>${state.loading ? `${state.pages ? `${state.entries.length} events shown. ` : ''}Loading activity…` : state.pages ? `${state.entries.length} event${state.entries.length === 1 ? '' : 's'} shown.${state.cursor ? ' Older activity is available.' : ''}` : 'Activity has not been loaded.'}${JSON.stringify(f) !== JSON.stringify(state.filters) ? ' Filters have unapplied changes.' : ''}</p>
       ${state.error ? `<p role="alert">Activity could not be ${state.failed?.append ? 'extended' : 'refreshed'}. ${e(state.error)}${state.pages ? ' Previously loaded activity remains below.' : ''}</p>${button('retry', state.loading ? 'Retrying activity…' : 'Retry activity', state.loading)}` : ''}
-      ${state.entries.length ? deps.renderEntries(state.entries, heading) : state.pages && !state.loading && !state.error ? `<h${heading} class="memory-entity-detail-section-title">Timeline</h${heading}><p>${state.cursor ? 'No matching activity in the pages checked so far. Load older activity to continue.' : filtered(state.filters) ? 'No activity matches these filters.' : 'No timeline events yet.'}</p>` : ''}
+      ${state.entries.length ? deps.renderEntries(state.entries, heading, canLog) : state.pages && !state.loading && !state.error ? `<h${heading} class="memory-entity-detail-section-title">Timeline</h${heading}><p>${state.cursor ? 'No matching activity in the pages checked so far. Load older activity to continue.' : filtered(state.filters) ? 'No activity matches these filters.' : 'No timeline events yet.'}</p>` : ''}
       ${state.cursor && !state.error ? button('older', state.loading ? 'Loading older activity…' : 'Load older activity', state.loading) : ''}
     </div>`;
   };
@@ -169,7 +185,9 @@ export const createContactActivity = (deps: {
     if (key) {
       const control = key.startsWith('entry:') ? rows[Number(key.slice(6))]
         : [...area.querySelectorAll<HTMLElement>(`[${CONTACT_ACTIVITY_FOCUS}]`)].find(node => node.getAttribute(CONTACT_ACTIVITY_FOCUS) === key);
-      control?.focus({ preventScroll: true });
+      (control ?? (key.startsWith('interaction-')
+        ? area.querySelector<HTMLElement>(`[${CONTACT_ACTIVITY_FOCUS}="interaction-log"]`)
+        : undefined))?.focus({ preventScroll: true });
     }
     if (position) {
       if (position.offset !== undefined && area.getBoundingClientRect && host.getBoundingClientRect) {
@@ -182,7 +200,12 @@ export const createContactActivity = (deps: {
   return {
     enabled: () => !!deps.call,
     email: () => view?.email,
-    open, apply, render, capture, restore,
+    open, apply, render, capture, restore, refresh,
+    canLogInteraction: () => view?.canLogInteraction === true,
+    interaction: (id: string) => {
+      const entry = view?.entries.find(row => readContactInteraction(row)?.episode_id === id);
+      return entry ? readContactInteraction(entry) : undefined;
+    },
     snapshot: () => view,
     whenLoaded: () => pending,
     holdsList: () => !!view && (view.loading || view.pages > 1 || filtered(view.filters) || !!view.error || JSON.stringify(view.draft) !== JSON.stringify(view.filters)),
@@ -202,7 +225,7 @@ export const createContactActivity = (deps: {
       if (command === 'apply' || command === 'reset') void apply(command === 'reset');
       else if (command === 'older' && !view.loading && view.cursor) pending = load(true, view.pages + 1, undefined, 'older');
       else if (command === 'retry' && !view.loading && view.failed) pending = load(view.failed.append, view.failed.target, undefined, 'retry');
-      else if (command === 'refresh' && !view.loading) { view.query = queryFor(view.filters, deps.now()); view.key = JSON.stringify([view.email, view.query]); pending = load(false, Math.max(1, view.pages)); }
+      else if (command === 'refresh' && !view.loading) void refresh();
       return true;
     },
     dispose() { disposed = true; generation++; view = null; },

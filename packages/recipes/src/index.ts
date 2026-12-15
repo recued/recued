@@ -149,6 +149,7 @@ export {
   DEFAULT_AUTHORED_RECIPE_CHAT_EXPOSED,
   isRecipeChatExposed,
   deriveRecipeRequiresKinds,
+  deriveTier2ArgSchema,
   formatTier2ToolName,
   buildTier2ToolEntry,
   buildTier2Catalog,

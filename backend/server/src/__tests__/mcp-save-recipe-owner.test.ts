@@ -3,10 +3,14 @@
  *  recued_saveRecipe should be /local and visible in the webclient for owner to manage, so there's no hidden recipes
  *  (other than recued kernel recipes)"*, then publisher `kitchen`, the one Kitchen edits in place.
  *
- *  Before, from the owner's local stdio client (the only caller this tool admits), the save took its publisher from
+ *  Before, from a call with no token id (the only kind this tool admits), the save took its publisher from
  *  the agent (`recued-core` was listed as Recued's own), stored a recipe marked `metadata.author: 'recued'` that no
  *  list showed while it still ran by id, and replaced whatever held the id. Each case below runs the real handler
- *  over a real recipe store. */
+ *  over a real recipe store.
+ *
+ *  ⛔ 2026-12-05 (D-410 ruling 17): no door makes that call. Every caller past the bearer check carries a token id,
+ *  and the door refuses this write for a token id whatever the owner set (`d-410-slice-4c-mcp-save-closed.test.ts`
+ *  pins it), so these cases hold what the save does once it runs, not who can run it. */
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,7 +32,7 @@ const recipe = (id: string, author = 'someone', template = 'hi'): RecipeDefiniti
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-/** The owner's local stdio client when `token` is absent; a remote app's token otherwise. */
+/** A call with no token id when `token` is absent (no door makes one: see above); a remote app's token otherwise. */
 const server = (token?: string) => {
   const dir = mkdtempSync(join(tmpdir(), 'mcp-save-owner-'));
   dirs.push(dir);

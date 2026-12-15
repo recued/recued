@@ -1,6 +1,16 @@
 import { ensureWorkBodyLinkSchema, registerWorkBodyLinkFunction, workBodyLinkOwners, type WorkBodyLinkQuery } from './work-entity-body-links.js';
 import { NoteEditConflictError, noteEditRevision } from '../note-edit-revision.js';
+import { createProjectDatePlanStore, ensureProjectDatePlanSchema, type ProjectDatePlanStore } from './project-date-plan-store.js';
 import { createTaskRepeatStore, ensureTaskRepeatSchema, type TaskRepeatStore } from './task-repeats.js';
+import { editTaskChecklist } from './task-checklist.js';
+import { createTaskDuplicateStore, ensureTaskDuplicateSchema, TASK_DUPLICATE_TABLE } from './task-duplicates.js';
+import { createNoteVersionStore, ensureNoteVersionSchema, noteHasLocalHistory, type NoteVersionFiles } from './note-version-store.js';
+import { createNoteProcedureStore, ensureNoteProcedureSchema, type NoteProcedureStore } from './note-procedure-store.js';
+import { ensureAssetLoanSchema, settleAssetLoanOnStatusChange } from './asset-loan-store.js';
+import { ensureAssetServiceVisitSchema } from './asset-service-visit-store.js';
+import { ensureAssetContentsCheckSchema } from './asset-contents-check-store.js';
+import { ensureAssetInventorySchema } from './asset-inventory-store.js';
+import { createAssetReadingHistory, ensureAssetReadingCorrections } from './asset-reading-history.js';
 /** D-145 PA1 — Canonical work entity storage (`task` / `note` /
  *  `commitment` / `project`) + Source registry + note access ledger.
  *
@@ -30,7 +40,11 @@ import {
   type FtsWordCheck,
 } from '@recued/fts';
 import type Database from 'better-sqlite3';
-import type { AssetWriterDeliveryOutcome, TaskRepeatOptions } from '@recued/contracts';
+import type { AssetWriterDeliveryOutcome, TaskChecklist, TaskChecklistEdit, TaskChecklistSetCheckedRequest, TaskEventDeadline, TaskRepeatOptions } from '@recued/contracts';
+import type { CalendarFollowUpTask } from '@recued/contracts';
+import type { StoredCalendarFollowUp } from '../collections/calendar/meeting-follow-ups.js';
+import type { ProjectReplanResult, ProjectCloseoutAddress, StoredProjectCloseout } from '@recued/contracts';
+import type { ServerRpcRegistry } from '@recued/contracts';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJsonString, canonicalRecipeDefinition } from '@recued/recipes';
 import { readAssetTypeSearchTerms } from '../asset-search-terms.js';
@@ -45,7 +59,7 @@ import {
 } from '../work-entity-searchable-text.js';
 import {
   ASSET_SOURCE_RANKS, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, AssetValidationError, validateAsset, canonicalJSONStringify,
-  type Asset, type AssetContributionKind, type AssetFactSource, type AssetPatch, type AssetWriteSource, type AssetCondition, type AssetReading, type AssetAttributeReadingCommand, type AssetAddEvidenceCommand,
+  type Asset, type AssetContributionKind, type AssetEvidence, type AssetFactSource, type AssetPatch, type AssetWriteSource, type AssetCondition, type AssetReading, type AssetAttributeReadingCommand, type AssetAddEvidenceCommand,
   CONFLICT_POLICIES,
   COMMITMENT_AMOUNT_REGEX,
   COMMITMENT_CURRENCY_REGEX,
@@ -75,16 +89,27 @@ import {
   TASK_STATE_MAX,
   parseTaskListFilter,
   parseCommitmentViewFilters,
+  RECUED_BUILTIN_SOURCE_ID,
+  RpcError,
+  type AvailabilityRawCalendarEvent,
+  type DeletedWorkCursor,
+  type DeletedWorkEntry,
+  type DeletedWorkKind,
+  type DeletedWorkPage,
+  type DeletedWorkRestoreRequest,
   type CommitmentViewFilters,
   calendarDayMs,
   localDayAsDateOnly,
   type TaskListFilter,
+  type TaskCommitmentBlocker,
   WORK_ENTITY_KINDS,
   WORK_ENTITY_KIND_SET,
   BOOKING_DEFAULT_LIFECYCLE_STATE,
   BOOKING_LIFECYCLE_STATE_SET,
   BOOKING_TITLE_MAX,
+  isSchedulingLinkTeam,
   type Booking,
+  type CalendarBookingOverlap,
   type BookingHistorySummary,
   type BookingLifecycleState,
   type Commitment,
@@ -97,6 +122,9 @@ import {
   type ConflictPolicy,
   type MonetaryValue,
   type Note,
+  type NoteVersionList,
+  type NoteVersionPreview,
+  type NoteVersionRestoreRequest,
   type NoteAccessKind,
   type NoteAccessLedgerEntry,
   type Project,
@@ -110,11 +138,18 @@ import {
   type WorkEntityPendingWrite,
   type TaskPriority,
   type WorkEntity,
+  type WorkEntityDeleteRpcRequest,
   type WorkEntityKind,
+  ledgerWorkKeyPrefix,
 } from '@recued/contracts';
 
 import { contactAddressSet } from './contact-merge-graph.js';
 import { createDataRepairLedger } from './data-repair-ledger.js';
+import { createCalendarMeetingNoteLinks, ensureCalendarMeetingNoteSchema } from './calendar-meeting-note-links.js';
+import { ensureRunRecordLedgerSchema, RUN_RECORD_LEDGER_TABLE, RUN_RECORD_START_TABLE } from './run-record-ledger-store.js';
+import { createWorkingDayCalendarStore } from './working-day-calendar-store.js';
+import { createReceptionBookingHostStore, RECEPTION_BOOKING_HOST_TABLE, type ReceptionBookingHostStore } from './reception-booking-host-store.js';
+import { bookingOverlapsClosedDates } from '../reception-closure-calendars.js';
 
 // ────────────────────────────────────────────────────────────────
 // Table names — exported for tests + downstream housekeeping refs.
@@ -127,6 +162,10 @@ export const COMMITMENT_TABLE = 'data_commitment';
 export const PROJECT_TABLE = 'data_project';
 export const BOOKING_TABLE = 'data_booking';
 export const ASSET_TABLE = 'data_asset';
+const CONFIRMED_BOOKING_AVAILABILITY_WHERE = `lifecycle_state = 'confirmed' AND deleted_at IS NULL
+  AND sync_state IN ('live', 'stale_unreachable') AND slot_end_at IS NOT NULL`;
+const hasSqliteTable = (db: Database.Database, name: string): boolean =>
+  db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
 const CLASS_UPDATE_ASSET_WHERE = `class_id IS NOT NULL AND class_id<>'' AND status IN ('active','lent')
   AND deleted_at IS NULL AND sync_state IN ('live','stale_unreachable')`;
 const WALKABLE_ASSET_WHERE = "deleted_at IS NULL AND sync_state IN ('live','stale_unreachable')";
@@ -304,7 +343,6 @@ const registerWorkEntitySqlFunctions = (db: Database.Database): void => {
 };
 
 export const ensureWorkEntitySchema = (db: Database.Database): void => {
-  ensureTaskRepeatSchema(db);
   registerWorkEntitySqlFunctions(db);
   // Foreign-key enforcement matches existing stores' assumption.
   db.exec(`
@@ -395,8 +433,13 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
       linked_mail_thread_id    TEXT,
       parent_project_id        TEXT,
       blocks_task_ids          TEXT NOT NULL DEFAULT '[]',
+      checklist                TEXT,
+      event_deadline           TEXT,
+      calendar_follow_up      TEXT,
+      pursuit_ids              TEXT,
       state                    TEXT,
       progress                 INTEGER,
+      deletion_id              TEXT,
       ${SOURCE_ROW_IDENTITY_DDL}
     );
     CREATE INDEX IF NOT EXISTS idx_task_done_due
@@ -431,6 +474,7 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
       WHERE linked_mail_thread_id IS NOT NULL;
     ${sourceRowIdentityIndexes('task', TASK_TABLE)}
   `);
+  ensureTaskRepeatSchema(db);
 
   // CREATE IF NOT EXISTS leaves older timestamp-only indexes unchanged. Upgrade
   // under one writer lock, including the shape check, so another schema opener
@@ -444,19 +488,35 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
       CREATE INDEX idx_task_updated_at ON ${TASK_TABLE} (updated_at DESC, id ASC)`);
   }).immediate();
 
-  // D-179 fork (a) — `state` + `progress` on a table that pre-dates
-  // them. Same swallow-duplicate-column idiom as the PA11 ALTER above.
+  // Add task fields to databases created before they were introduced.
   for (const ddl of [
     `ALTER TABLE ${TASK_TABLE} ADD COLUMN state TEXT`,
     `ALTER TABLE ${TASK_TABLE} ADD COLUMN progress INTEGER`,
+    `ALTER TABLE ${TASK_TABLE} ADD COLUMN checklist TEXT`,
+    `ALTER TABLE ${TASK_TABLE} ADD COLUMN event_deadline TEXT`,
+    `ALTER TABLE ${TASK_TABLE} ADD COLUMN calendar_follow_up TEXT`,
+    `ALTER TABLE ${TASK_TABLE} ADD COLUMN pursuit_ids TEXT`,
   ]) {
     try {
       db.exec(ddl);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (!/duplicate column name: (state|progress)/i.test(msg)) throw err;
+      if (!/duplicate column name: (state|progress|checklist|event_deadline|calendar_follow_up|pursuit_ids)$/i.test(msg)) throw err;
     }
   }
+  // 2026-12-06 (D-342 §37) — a task's pursuits, a JSON list. A database that kept one pursuit a task (§35's
+  // `pursuit_id`, never released) keeps it as the list's one.
+  if ((db.prepare(`PRAGMA table_info(${TASK_TABLE})`).all() as Array<{ name: string }>).some(column => column.name === 'pursuit_id')) {
+    db.exec(`UPDATE ${TASK_TABLE} SET pursuit_ids = json_array(pursuit_id) WHERE pursuit_id IS NOT NULL AND pursuit_ids IS NULL`);
+  }
+  // A pursuit's tasks, for its page, its History and when it was last done.
+  db.exec(`DROP INDEX IF EXISTS idx_task_pursuit;
+    CREATE INDEX IF NOT EXISTS idx_task_pursuits ON ${TASK_TABLE} (id) WHERE pursuit_ids IS NOT NULL`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_task_event_deadline ON ${TASK_TABLE} (id)
+    WHERE event_deadline IS NOT NULL AND done = 0 AND deleted_at IS NULL AND sync_state = 'live'`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_task_calendar_follow_up ON ${TASK_TABLE} (
+     json_extract(calendar_follow_up, '$.event.series_key'), json_extract(calendar_follow_up, '$.meeting.start_at') DESC, id)
+    WHERE calendar_follow_up IS NOT NULL AND done = 0 AND deleted_at IS NULL AND sync_state = 'live'`);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS ${NOTE_TABLE} (
@@ -470,11 +530,29 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
       related_calendar_event_ids  TEXT NOT NULL DEFAULT '[]',
       related_mail_thread_ids     TEXT NOT NULL DEFAULT '[]',
       related_project_ids         TEXT NOT NULL DEFAULT '[]',
+      deletion_id                 TEXT,
       ${SOURCE_ROW_IDENTITY_DDL}
     );
     CREATE INDEX IF NOT EXISTS idx_note_last_user_action
       ON ${NOTE_TABLE} (last_user_action_at DESC, id ASC);
     ${sourceRowIdentityIndexes('note', NOTE_TABLE)}
+  `);
+  ensureNoteVersionSchema(db, NOTE_TABLE);
+  ensureNoteProcedureSchema(db, NOTE_TABLE);
+  ensureCalendarMeetingNoteSchema(db, NOTE_TABLE);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS data_note_share_receipts (
+      request_id TEXT PRIMARY KEY,
+      note_id TEXT NOT NULL REFERENCES ${NOTE_TABLE}(id) ON DELETE CASCADE,
+      request_hash TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_note_share_receipts_note ON data_note_share_receipts(note_id);
+    CREATE TABLE IF NOT EXISTS data_note_checklist_receipts (
+      request_id TEXT PRIMARY KEY,
+      note_id TEXT REFERENCES ${NOTE_TABLE}(id) ON DELETE SET NULL,
+      request_hash TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_note_checklist_receipts_note ON data_note_checklist_receipts(note_id);
   `);
 
   // Stable note paging added an id tie-breaker. Upgrade the old timestamp-only
@@ -486,6 +564,16 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
       && keys[1]?.name === 'id' && keys[1].desc === 0) return;
     db.exec(`DROP INDEX IF EXISTS idx_note_last_user_action;
       CREATE INDEX idx_note_last_user_action ON ${NOTE_TABLE} (last_user_action_at DESC, id ASC)`);
+  }).immediate();
+
+  db.transaction(() => {
+    for (const [kind, table] of [['task', TASK_TABLE], ['note', NOTE_TABLE]] as const) {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = 'deletion_id'").get(table)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN deletion_id TEXT`);
+      }
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_${kind}_deleted_work ON ${table} (deleted_at DESC, id DESC)
+        WHERE source_id = '${RECUED_BUILTIN_SOURCE_ID(kind)}' AND sync_state = 'tombstoned' AND deleted_at IS NOT NULL`);
+    }
   }).immediate();
 
   db.exec(`
@@ -558,9 +646,11 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
       created_at            INTEGER NOT NULL,
       updated_at            INTEGER NOT NULL,
       target_completion_at  INTEGER,
+      time_budget_minutes   INTEGER,
       last_activity_at      INTEGER NOT NULL,
       related_contact_ids   TEXT NOT NULL DEFAULT '[]',
       parent_project_id     TEXT,
+      work_hold_at          INTEGER,
       ${SOURCE_ROW_IDENTITY_DDL}
     );
     CREATE INDEX IF NOT EXISTS idx_project_state_activity
@@ -586,8 +676,47 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
       ON ${PROJECT_TABLE} (last_activity_at DESC);
     CREATE INDEX IF NOT EXISTS idx_project_parent
       ON ${PROJECT_TABLE} (parent_project_id);
+    CREATE TABLE IF NOT EXISTS project_replan_receipts (
+      request_id TEXT PRIMARY KEY,
+      request_hash TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      target_completion_at INTEGER NOT NULL,
+      task_count INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_project_replan_project ON project_replan_receipts(project_id);
+    CREATE TRIGGER IF NOT EXISTS delete_project_replans
+      AFTER DELETE ON ${PROJECT_TABLE}
+      BEGIN
+        DELETE FROM project_replan_receipts WHERE project_id = OLD.id;
+      END;
+    CREATE TABLE IF NOT EXISTS project_closeout_receipts (
+      request_id TEXT PRIMARY KEY,
+      request_hash TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      project_created_at INTEGER NOT NULL,
+      closed_at INTEGER NOT NULL,
+      record_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_project_closeout_history
+      ON project_closeout_receipts(project_id, project_created_at, closed_at DESC);
+    CREATE TRIGGER IF NOT EXISTS delete_project_closeouts
+      AFTER DELETE ON ${PROJECT_TABLE}
+      BEGIN
+        DELETE FROM project_closeout_receipts WHERE project_id = OLD.id;
+      END;
     ${sourceRowIdentityIndexes('project', PROJECT_TABLE)}
   `);
+  ensureProjectDatePlanSchema(db);
+  try {
+    db.exec(`ALTER TABLE ${PROJECT_TABLE} ADD COLUMN time_budget_minutes INTEGER`);
+  } catch (err) {
+    if (!(err instanceof Error) || !/duplicate column name: time_budget_minutes/i.test(err.message)) throw err;
+  }
+  try {
+    db.exec(`ALTER TABLE ${PROJECT_TABLE} ADD COLUMN work_hold_at INTEGER`);
+  } catch (err) {
+    if (!(err instanceof Error) || !/duplicate column name: work_hold_at/i.test(err.message)) throw err;
+  }
 
   // D-210 — `booking`, the mutable business entity for a reservation.
   //
@@ -634,6 +763,7 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
       monetary_currency         TEXT,
       counterparty_contact_id   TEXT,
       reception_record_id       TEXT,
+      reception_endpoint_id     TEXT,
       ${SOURCE_ROW_IDENTITY_DDL},
       CHECK (
         (monetary_amount IS NULL AND monetary_currency IS NULL)
@@ -720,6 +850,11 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
       asset_id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at INTEGER NOT NULL
     );
   `);
+  ensureAssetLoanSchema(db);
+  ensureAssetServiceVisitSchema(db);
+  ensureAssetContentsCheckSchema(db);
+  ensureAssetInventorySchema(db);
+  ensureAssetReadingCorrections(db);
 
   // D-192 P4 — `source_version_token` (conditional-write precondition,
   // vendor version value VERBATIM) + `pending_write_blob` (dirty-write
@@ -762,12 +897,12 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
   // table). A pre-existing row cannot violate both-or-neither — it has
   // NULL for both — and every write goes through `writeBooking`, which
   // resolves the pair together. Fresh DBs get the CHECK from the CREATE.
-  for (const column of ['slot_start_at INTEGER', 'slot_end_at INTEGER']) {
+  for (const column of ['slot_start_at INTEGER', 'slot_end_at INTEGER', 'reception_endpoint_id TEXT']) {
     try {
       db.exec(`ALTER TABLE ${BOOKING_TABLE} ADD COLUMN ${column}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (!/duplicate column name: (slot_start_at|slot_end_at)/i.test(msg)) throw err;
+      if (!/duplicate column name: (slot_start_at|slot_end_at|reception_endpoint_id)/i.test(msg)) throw err;
     }
   }
 
@@ -779,10 +914,17 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
   // "What is booked, and when" is the primary business query now that the
   // booking owns its slot and the calendar is not there to answer it.
   // Partial: an un-timed booking is never a row this index is asked about.
+  // The end-time index lets availability checks skip bookings that already ended.
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_booking_slot_start
       ON ${BOOKING_TABLE} (slot_start_at)
       WHERE slot_start_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_booking_confirmed_end
+      ON ${BOOKING_TABLE} (lifecycle_state, slot_end_at, id)
+      WHERE ${CONFIRMED_BOOKING_AVAILABILITY_WHERE};
+    CREATE INDEX IF NOT EXISTS idx_booking_confirmed_reception_endpoint
+      ON ${BOOKING_TABLE} (reception_endpoint_id, slot_end_at)
+      WHERE reception_endpoint_id IS NOT NULL AND ${CONFIRMED_BOOKING_AVAILABILITY_WHERE};
   `);
 
   // D-187 Sources half — the `work_entity_default_source` table is DROPPED
@@ -872,6 +1014,34 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
   }
 
   ensureWorkBodyLinkSchema(db);
+  ensureTaskDuplicateSchema(db);
+  // D-410 slice 4b — a work record an AI automation made is in the ledger of what runs nobody watched made, kept while
+  // the record exists (§8, §15.6): deleting its row forgets its entries, in the same statement, whoever deletes it. A
+  // tombstone keeps the row (it can be restored), and so its entries.
+  ensureRunRecordLedgerSchema(db);
+  for (const [kind, table] of Object.entries(TABLE_FOR_KIND) as Array<[WorkEntityKind, string]>) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS forget_run_ledger_${kind} AFTER DELETE ON ${table}
+      BEGIN
+        DELETE FROM ${RUN_RECORD_LEDGER_TABLE} WHERE record_key = '${ledgerWorkKeyPrefix(kind)}' || OLD.id;
+      END;`);
+    // And the runs its events started (§17.1). A trigger of its own: an existing database keeps the body each trigger
+    // was made with (`IF NOT EXISTS`), so a body never changes; a new one is added.
+    db.exec(`CREATE TRIGGER IF NOT EXISTS forget_run_start_${kind} AFTER DELETE ON ${table}
+      BEGIN
+        DELETE FROM ${RUN_RECORD_START_TABLE} WHERE record_key = '${ledgerWorkKeyPrefix(kind)}' || OLD.id;
+      END;`);
+    // A start is kept only while its record is: a fire can wait (in the queue, or for the pre-approval clock), and a
+    // start kept for a record deleted outright meanwhile would have nothing left to forget it. `RAISE(IGNORE)` skips
+    // the row; the insert goes on. ⚠ This trigger is on the starts' table and names this one, so rebuilding this table
+    // (copy, drop, rename) fails until the trigger is dropped first; the next open makes it again.
+    const prefix = ledgerWorkKeyPrefix(kind);
+    db.exec(`CREATE TRIGGER IF NOT EXISTS keep_run_start_${kind} BEFORE INSERT ON ${RUN_RECORD_START_TABLE}
+      WHEN substr(NEW.record_key, 1, ${prefix.length}) = '${prefix}'
+        AND NOT EXISTS (SELECT 1 FROM ${table} WHERE id = substr(NEW.record_key, ${prefix.length + 1}))
+      BEGIN
+        SELECT RAISE(IGNORE);
+      END;`);
+  }
   repairWorkEntityTextDates(db, Date.now());
   reindexAssetSearchText(db, Date.now());
 };
@@ -1237,10 +1407,18 @@ const resolveSourceIdentity = (
 
 export interface TaskWriteInput extends WorkEntitySourceIdentityInput {
   id?: string;
+  checklist_edit?: TaskChecklistEdit;
   title: string;
   body?: string;
   done?: boolean;
   due_at?: number;
+  /** Host-only clock rule. Null converts the deadline to a fixed date (or clears it). */
+  eventDeadline?: TaskEventDeadline | null;
+  /** Host-only provenance, verified against the saved calendar. */
+  calendarFollowUp?: StoredCalendarFollowUp;
+  /** 2026-12-06 (D-342 §35, §37) — the pursuits the task is for, checked by the writer that sets them. Undefined keeps
+   *  the row's own, so a write that does not name them (a repeat, a sync, a deadline) never drops them; null clears them. */
+  pursuitIds?: readonly string[] | null;
   priority?: TaskPriority;
   completed_at?: number;
   assigned_contact_id?: string;
@@ -1359,6 +1537,8 @@ export interface ProjectWriteInput extends WorkEntitySourceIdentityInput {
   description?: string;
   state?: ProjectState;
   target_completion_at?: number;
+  /** Omit to preserve the budget of an existing project. */
+  time_budget_minutes?: number | null;
   last_activity_at?: number;
   related_contact_ids?: readonly string[];
   parent_project_id?: string;
@@ -1390,6 +1570,7 @@ export interface WorkEntityListQuery {
    *  assets of this class, `except` every other one, an unclassified asset included. */
   asset_class?: { id: string; match: 'only' | 'except' };
   task_filter?: TaskListFilter;
+  collapse_task_duplicates?: boolean;
   commitment_filter?: CommitmentViewFilters;
   /** Server-internal, never from the wire: the zone a DATE-ONLY due's day is
    *  read in by `task_filter` (`due-day.ts`). The filter's own bounds are
@@ -1484,6 +1665,7 @@ const normalizeListQuery = (q?: WorkEntityListQuery, searchLimit = 200): Normali
     booking_lifecycle_states,
     commitment_lifecycle_states,
     task_filter,
+    collapse_task_duplicates: q?.collapse_task_duplicates === true,
     commitment_filter,
     time_zone: q?.time_zone,
     excluded_source_ids: q?.excluded_source_ids ?? [],
@@ -1532,6 +1714,20 @@ const buildListWhere = (
   const placeholders = q.sync_states.map(() => '?').join(', ');
   clauses.push(`sync_state IN (${placeholders})`);
   params.push(...q.sync_states);
+  const collapseDuplicates = taskFilters && q.collapse_task_duplicates && !q.source_id && !q.include_deleted && !q.parent_project_id;
+  const pairedTaskVisibility = collapseDuplicates ? `related_task.deleted_at IS NULL AND related_task.sync_state IN (${placeholders})
+    AND EXISTS (SELECT 1 FROM ${SOURCE_REGISTRY_TABLE} AS source
+      WHERE source.id = related_task.source_id AND source.sync_posture <> 'read_through')`
+    + (q.excluded_source_ids.length > 0 ? ` AND related_task.source_id NOT IN (${q.excluded_source_ids.map(() => '?').join(', ')})` : '') : '';
+  const pairedTaskParams = collapseDuplicates ? [...q.sync_states, ...q.excluded_source_ids] : [];
+  if (collapseDuplicates) {
+    // Fall back to the second task if the chosen record leaves the visible
+    // sources. Apply the same projection before both paging and counting.
+    clauses.push(`NOT EXISTS (SELECT 1 FROM ${TASK_DUPLICATE_TABLE} AS pair
+      JOIN ${TASK_TABLE} AS related_task ON related_task.id = pair.primary_id
+      WHERE pair.secondary_id = ${TASK_TABLE}.id AND ${pairedTaskVisibility})`);
+    params.push(...pairedTaskParams);
+  }
   if (q.source_id) {
     clauses.push('source_id = ?');
     params.push(q.source_id);
@@ -1592,8 +1788,13 @@ const buildListWhere = (
   }
   if ((taskFilters || noteFilters) && q.search.length > 0) {
     const pattern = `%${escapeLike(q.search.toLowerCase())}%`;
-    clauses.push(`(js_lower(title) LIKE ? ESCAPE '\\' OR js_lower(COALESCE(body, '')) LIKE ? ESCAPE '\\')`);
+    const alias = collapseDuplicates ? ` OR EXISTS (SELECT 1 FROM ${TASK_DUPLICATE_TABLE} AS pair
+      JOIN ${TASK_TABLE} AS related_task ON related_task.id = pair.secondary_id
+      WHERE pair.primary_id = ${TASK_TABLE}.id AND ${pairedTaskVisibility}
+        AND (js_lower(related_task.title) LIKE ? ESCAPE '\\' OR js_lower(COALESCE(related_task.body, '')) LIKE ? ESCAPE '\\'))` : '';
+    clauses.push(`(js_lower(title) LIKE ? ESCAPE '\\' OR js_lower(COALESCE(body, '')) LIKE ? ESCAPE '\\'${alias})`);
     params.push(pattern, pattern);
+    if (collapseDuplicates) params.push(...pairedTaskParams, pattern, pattern);
   }
   if (q.task_filter !== null) {
     if (!taskFilters) throw new WorkEntityValidationError('task_filter requires tasks', 'task_filter');
@@ -1779,7 +1980,12 @@ interface TaskRow extends SourceRowIdentityRow {
   parent_calendar_event_id: string | null;
   linked_mail_thread_id: string | null;
   parent_project_id: string | null;
+  held_project_title?: string | null;
   blocks_task_ids: string;
+  checklist: string | null;
+  event_deadline: string | null;
+  calendar_follow_up: string | null;
+  pursuit_ids?: string | null;
   state: string | null;
   progress: number | null;
 }
@@ -1795,6 +2001,9 @@ const rowToTask = (row: TaskRow): Task => {
     ...projectSourceRowIdentity(row),
   };
   if (row.body !== null) t.body = row.body;
+  if (row.checklist != null) t.checklist = JSON.parse(row.checklist) as TaskChecklist;
+  if (row.event_deadline != null) t.event_deadline = JSON.parse(row.event_deadline) as TaskEventDeadline;
+  if (row.calendar_follow_up != null) t.calendar_follow_up = (JSON.parse(row.calendar_follow_up) as StoredCalendarFollowUp).event;
   if (row.due_at !== null) t.due_at = row.due_at;
   if (row.priority !== null) t.priority = row.priority;
   if (row.completed_at !== null) t.completed_at = row.completed_at;
@@ -1803,6 +2012,10 @@ const rowToTask = (row: TaskRow): Task => {
     t.parent_calendar_event_id = row.parent_calendar_event_id;
   if (row.linked_mail_thread_id !== null) t.linked_mail_thread_id = row.linked_mail_thread_id;
   if (row.parent_project_id !== null) t.parent_project_id = row.parent_project_id;
+  if (row.parent_project_id !== null && row.held_project_title != null) {
+    t.project_work_hold = { project_id: row.parent_project_id, title: row.held_project_title };
+  }
+  if (row.pursuit_ids != null) { const ids = parseStringArray(row.pursuit_ids); if (ids.length) t.pursuit_ids = ids; }
   if (row.state !== null) t.state = row.state;
   if (row.progress !== null) t.progress = row.progress;
   return t;
@@ -1904,9 +2117,11 @@ interface ProjectRow extends SourceRowIdentityRow {
   title: string;
   description: string | null;
   state: ProjectState;
+  work_hold_at: number | null;
   created_at: number;
   updated_at: number;
   target_completion_at: number | null;
+  time_budget_minutes: number | null;
   last_activity_at: number;
   related_contact_ids: string;
   parent_project_id: string | null;
@@ -1924,9 +2139,23 @@ const rowToProject = (row: ProjectRow): Project => {
     ...projectSourceRowIdentity(row),
   };
   if (row.description !== null) p.description = row.description;
+  if (row.work_hold_at != null) p.work_hold_at = row.work_hold_at;
   if (row.target_completion_at !== null) p.target_completion_at = row.target_completion_at;
+  if (row.time_budget_minutes != null) p.time_budget_minutes = row.time_budget_minutes;
   if (row.parent_project_id !== null) p.parent_project_id = row.parent_project_id;
   return p;
+};
+
+/** Run after both schemas are ready so existing confirmed bookings count immediately. */
+export const backfillReceptionBookingLinkAssociations = (db: Database.Database): void => {
+  db.exec(`
+    UPDATE ${BOOKING_TABLE} AS booking
+       SET reception_endpoint_id = submission.endpoint_id
+      FROM reception_form_submission AS submission
+     WHERE booking.reception_endpoint_id IS NULL
+       AND booking.reception_record_id = submission.submission_id
+       AND submission.slot_start_at IS NOT NULL
+  `);
 };
 
 interface BookingRow extends SourceRowIdentityRow {
@@ -1942,6 +2171,7 @@ interface BookingRow extends SourceRowIdentityRow {
   monetary_currency: string | null;
   counterparty_contact_id: string | null;
   reception_record_id: string | null;
+  reception_endpoint_id: string | null;
 }
 
 const rowToBooking = (row: BookingRow): Booking => {
@@ -2412,6 +2642,10 @@ const validateCommitmentInput = (input: CommitmentWriteInput): void => {
 const validateProjectInput = (input: ProjectWriteInput): void => {
   validateText('title', input.title, PROJECT_TITLE_MAX, true);
   validateDateField('target_completion_at', input.target_completion_at);
+  if (input.time_budget_minutes != null
+    && (!Number.isSafeInteger(input.time_budget_minutes) || input.time_budget_minutes < 1)) {
+    throw new WorkEntityValidationError('Choose a positive time budget in whole minutes.', 'time_budget_minutes');
+  }
   if (input.state !== undefined && !PROJECT_STATE_SET.has(input.state)) {
     throw new WorkEntityValidationError(`unknown state '${input.state}'`, 'state');
   }
@@ -2473,7 +2707,7 @@ export interface WorkEntityStore {
    * it would be refused, with nothing written. */
   dryRun<T>(write: () => T): T;
   recordAttributeReading(input: AssetAttributeReadingCommand, source: AssetWriteSource, now?: number): Asset;
-  addAssetEvidence(input: AssetAddEvidenceCommand, verifyAttachment: () => void, now?: number): Asset;
+  addAssetEvidence(input: AssetAddEvidenceCommand, retainAttachment: (assetId: string) => AssetEvidence, now?: number): Asset;
   ensureAsset(input: AssetWriteInput & { id: string }, now?: number): { asset: Asset; created: boolean };
   readAsset(id: string): Asset | null;
   /** Raw point-read equivalents, including deleted/unavailable rows and explicit
@@ -2488,11 +2722,16 @@ export interface WorkEntityStore {
   /** True only while both owner projection readers retain their native behavior. */
   hasDefaultAssetProjection(): boolean;
   listAssets(query?: WorkEntityListQuery): Asset[];
+  /** Visible assets with open loans, in return-date order with undated loans last. */
+  listAssetIdsOnLoan(query?: Pick<WorkEntityListQuery, 'search' | 'asset_class'>): string[];
   /** Lazy raw attention candidates in ordinary list order, grouped by 200.
    * Consume synchronously and close before awaiting; false requests scan fallback.
    * Replacement listByKind implementations retain their existing scan. */
   assetCandidates(query?: Pick<WorkEntityListQuery, 'search' | 'asset_class'>): Generator<{ assets: Asset[] }, boolean, void> | undefined;
   listAssetChildren(id: string): Asset[];
+  /** 2026-12-06 (D-342 §35, §37) — the live tasks for any of these pursuits (`pursuit_ids`), done or not, the latest
+   *  changed first. */
+  listPursuitTasks(ids: readonly string[]): Task[];
   countAssets(query?: WorkEntityListQuery): number;
   /** D-325 §15.7 amendment — the assets whose reminders reach the household: those
    *  the asset list shows whose audience is `household`, their own or else a live
@@ -2543,6 +2782,7 @@ export interface WorkEntityStore {
   /** Latest actual sample known at an owner action, independent of retention
    * windows used by trend queries. Never substitutes a later reading. */
   assetReadingAt(asset_id: string, field: string, at: number): AssetReading | null;
+  readingCorrections: Pick<ReturnType<typeof createAssetReadingHistory>, 'list' | 'review' | 'apply'>;
   pendingAssetRetirements(): Array<{ asset_id: string; status: Asset['status']; created_at: number }>;
   acknowledgeAssetRetirement(asset_id: string): void;
   /** Metadata-only relationship aggregate for one resolved contact. The caller
@@ -2557,7 +2797,19 @@ export interface WorkEntityStore {
   }): WorkEntityContactRelationshipSummary;
   // ── tasks ──────────────────────────────────────────────────────
   listBodyLinkOwners(query: WorkBodyLinkQuery): Array<{ kind: 'task' | 'note'; id: string }>;
+  listDeletedWork(before: DeletedWorkCursor | undefined, limit: number): DeletedWorkPage;
+  moveWorkToDeleted(kind: DeletedWorkKind, id: string, version: NonNullable<WorkEntityDeleteRpcRequest['recoverable']>,
+    now?: number): Extract<WorkEntity, { _kind: DeletedWorkKind }> | null;
+  restoreDeletedWork(request: DeletedWorkRestoreRequest, now?: number): {
+    entity: Extract<WorkEntity, { _kind: DeletedWorkKind }>;
+    prior: Extract<WorkEntity, { _kind: DeletedWorkKind }>;
+  } | null;
   writeTask(input: TaskWriteInput, now?: number): Task;
+  listTaskEventDeadlines(after: string, limit: number): Task[];
+  listCalendarFollowUps(current: StoredCalendarFollowUp, limit: number, offset: number): CalendarFollowUpTask[];
+  calendarMeetingNotes: ReturnType<typeof createCalendarMeetingNoteLinks>;
+  reconcileTaskEventDeadline(expected: Task, status: TaskEventDeadline['status'], dueAt: number | undefined, now?: number): { before: Task; task: Task } | null;
+  setTaskChecklistChecked(input: TaskChecklistSetCheckedRequest, now?: number): { before: Task; task: Task };
   taskRepeats: TaskRepeatStore;
   /** Atomic create-if-absent for a caller-derived stable local task id. The
    * existing row is returned unchanged; callers verify their idempotency
@@ -2567,7 +2819,11 @@ export interface WorkEntityStore {
     now?: number,
   ): { task: Task; created: boolean };
   readTask(id: string): Task | null;
+  taskDuplicates: ReturnType<typeof createTaskDuplicateStore>;
   listTasks(query?: WorkEntityListQuery): Task[];
+  listLocalTaskDependents(projectId: string, taskId: string): Task[];
+  writeTaskDeadlineReview(prepare: () => Array<{ before: Task; input: TaskWriteInput }>, now?: number):
+    Array<{ before: Task; after: Task }>;
   findTask(predicate: (t: Task) => boolean, query?: WorkEntityListQuery): Task | null;
   deleteTask(id: string, opts?: { tombstone?: boolean; now?: number }): boolean;
   countTasks(query?: WorkEntityListQuery): number;
@@ -2594,9 +2850,38 @@ export interface WorkEntityStore {
   }): Task[];
   // ── notes ──────────────────────────────────────────────────────
   writeNote(input: NoteWriteInput, now?: number): Note;
+  writeNoteTasks(prepare: () => {
+    prior: Note;
+    body: string;
+    tasks: Array<TaskWriteInput & { id: string }>;
+  }, now?: number): { prior: Note; note: Note; tasks: Task[] };
+  createNoteChecklist(requestId: string, requestHash: string, prepare: (noteId: string) => {
+    title: string;
+    body: string;
+    tasks: Array<TaskWriteInput & { id: string }>;
+  }, now?: number): { note: Note; tasks: Task[]; created: boolean };
+  listNoteVersions(id: string): NoteVersionList;
+  bindNoteVersionFiles(files: NoteVersionFiles): void;
+  previewNoteVersion(id: string, version: number): NoteVersionPreview;
+  restoreNoteVersion(input: NoteVersionRestoreRequest, now?: number): { note: Note; prior: Note; restored: boolean };
+  readonly noteProcedures: NoteProcedureStore;
+  appendSharedNote(input: ServerRpcRegistry['work_entity.note.shared_append']['request'], now?: number): {
+    result: ServerRpcRegistry['work_entity.note.shared_append']['response'];
+    written?: { before: Note; after: Note };
+  };
+  appendSavedNote(input: { note_id: string; request_id: string; request_hash: string }, prepare: () => {
+    destination: Note; section: string; attachFiles: () => void;
+  }, now?: number): { before: Note; after: Note } | undefined;
   /** Atomic create-if-absent for a caller-derived stable local note id — the
    *  store half of an idempotent create (see `ensureTask`). */
   ensureNote(input: NoteWriteInput & { id: string }, now?: number): { note: Note; created: boolean };
+  listMarkdownImportOrigins(folder: string): Array<{ id: string; path: string; digest: string }>;
+  writeImportedNotes<T>(prepare: () => {
+    inputs: Array<NoteWriteInput & { id: string }>;
+    updates: Array<{ prior: Note; body: string; source_extension_blob: Record<string, unknown> }>;
+    result: T;
+    afterWrite?: (notes: readonly Note[]) => void;
+  }, now?: number): { notes: Note[]; updated: Array<{ prior: Note; note: Note }>; result: T };
   readNote(id: string): Note | null;
   listNotes(query?: WorkEntityListQuery): Note[];
   findNote(predicate: (n: Note) => boolean, query?: WorkEntityListQuery): Note | null;
@@ -2627,6 +2912,7 @@ export interface WorkEntityStore {
   ): { commitment: Commitment; created: boolean };
   readCommitment(id: string): Commitment | null;
   listCommitments(query?: WorkEntityListQuery): Commitment[];
+  listTaskCommitmentBlockers(taskIds: readonly string[]): Map<string, TaskCommitmentBlocker[]>;
   findCommitment(
     predicate: (c: Commitment) => boolean,
     query?: WorkEntityListQuery,
@@ -2635,11 +2921,23 @@ export interface WorkEntityStore {
   countCommitments(query?: WorkEntityListQuery): number;
   // ── bookings (D-210) ───────────────────────────────────────────
   writeBooking(input: BookingWriteInput, now?: number): Booking;
+  readonly receptionBookingHosts: Pick<ReceptionBookingHostStore,
+    'assignment' | 'listBusy' | 'configureAvailability' | 'free' | 'transfer' | 'deliver'>;
+  listUnassignedReceptionBookingBusy(input: Parameters<WorkEntityStore['listReceptionBookingBusy']>[0]): AvailabilityRawCalendarEvent[];
   /** Atomic create-if-absent for a caller-derived stable local booking id
    *  (see `ensureTask`). */
   ensureBooking(input: BookingWriteInput & { id: string }, now?: number): { booking: Booking; created: boolean };
   readBooking(id: string): Booking | null;
   listBookings(query?: WorkEntityListQuery): Booking[];
+  listConfirmedBookingOverlaps(startAt: number, endAt: number, limit: number): CalendarBookingOverlap[];
+  listReceptionBookingBusy(input: {
+    endpoint_id: string;
+    window_start: number;
+    window_end: number;
+    exclude_booking_id?: string;
+  }): AvailabilityRawCalendarEvent[];
+  listReceptionConfirmedBookings(input: Parameters<WorkEntityStore['listReceptionBookingBusy']>[0]):
+    Array<AvailabilityRawCalendarEvent & { booking_id: string; title: string }>;
   findBooking(
     predicate: (b: Booking) => boolean,
     query?: WorkEntityListQuery,
@@ -2694,12 +2992,36 @@ export interface WorkEntityStore {
   countByKind(kind: WorkEntityKind, query?: WorkEntityListQuery): number;
   /** Synchronous local reads sharing one SQLite snapshot; never call a provider. */
   readSnapshot<T>(read: () => T): T;
+  projectDatePlans: ProjectDatePlanStore;
+  changeProjectWorkHold(project: Project, action: 'hold' | 'resume', at: number): Project;
   writeProjectCopy(requestId: string, requestHash: string, prepare: (projectId: string) => {
     project: ProjectWriteInput;
     tasks: TaskWriteInput[];
+    linkedTask?: Task;
   }, now?: number): {
     result: { project_id: string; task_count: number };
-    created?: { project: Project; tasks: Task[] };
+    created?: { project: Project; tasks: Task[]; link?: { before: Task; after: Task } };
+  };
+  writeProjectReplan(requestId: string, requestHash: string, prepare: () => {
+    project: Project;
+    target: number;
+    tasks: Array<{ before: Task; due_at: number }>;
+  }, now?: number): {
+    result: ProjectReplanResult;
+    writes?: { before: Project; after: Project; tasks: Array<{ before: Task; after: Task }> };
+  };
+  hasProjectCloseout(address: ProjectCloseoutAddress): boolean;
+  readProjectCloseout(address: ProjectCloseoutAddress, id?: string): {
+    record: StoredProjectCloseout;
+    previous_id?: string;
+  } | null;
+  writeProjectCloseout(requestId: string, requestHash: string, prepare: () => {
+    project: Project;
+    tasks: Task[];
+    record: StoredProjectCloseout;
+  }): {
+    receipt: StoredProjectCloseout['receipt'];
+    writes?: { before: Project; after: Project; tasks: Array<{ before: Task; after: Task }> };
   };
   /** Generic by-kind list across all Sources (or one when
    *  `query.source_id` is set). Returns rows tagged with `_kind`. */
@@ -3106,9 +3428,19 @@ export const createWorkEntityStore = (
       id = parent.belongs_to;
     }
   };
-  const saveAssetReading = (id: string, field: string, reading: AssetReading): void => {
-    db.prepare(`INSERT INTO asset_reading_history(asset_id,field,as_of,value) VALUES(?,?,?,?)
-      ON CONFLICT(asset_id,field,as_of) DO UPDATE SET value=excluded.value`).run(id, field, reading.as_of, JSON.stringify(reading));
+  const readingCorrections = createAssetReadingHistory(db, {
+    readAsset,
+    canWrite: asset => {
+      const source = getSource(asset.source_id);
+      return asset.sync_state === 'live' && source?.source_kind === 'builtin' && source.write_capable === true;
+    },
+    persist: (asset, now) => persistAsset(asset, asset, now),
+  });
+  const saveAssetReading = (asset: Asset, field: string, reading: AssetReading): void => {
+    const source = asset.field_sources[`readings.${field}`];
+    db.prepare(`INSERT INTO asset_reading_history(asset_id,field,as_of,value,fact_source) VALUES(?,?,?,?,?)
+      ON CONFLICT(asset_id,field,as_of) DO UPDATE SET value=excluded.value,fact_source=excluded.fact_source`)
+      .run(asset.id, field, reading.as_of, JSON.stringify(reading), source ? JSON.stringify(source) : null);
   };
   const writeAsset: WorkEntityStore['writeAsset'] = (input, now = Date.now(), options = {}) => db.transaction(() => {
     consumeScheduledLocalAuthority(db);
@@ -3183,6 +3515,8 @@ export const createWorkEntityStore = (
           (draft[name] as Record<string, unknown>)[field] = null; continue;
         }
         const value = name === 'observations' && raw !== null ? { ...raw as AssetCondition, source: source.ref } : raw;
+        if (name === 'readings' && value && readingCorrections.markedIncorrect(draft.id, field, value as AssetReading))
+          throw new AssetValidationError('This reading is marked incorrect. Restore it in Reading history to use it again.', path);
         if (stamp(path, draft[name][field], value) || manualSample) {
           (draft[name] as Record<string, unknown>)[field] = structuredClone(value);
           // Every explicit manual sample, including an identical sample or
@@ -3214,10 +3548,15 @@ export const createWorkEntityStore = (
     }
     if (held.length) throw new AssetFieldHeldError(held);
     validateAsset(draft); checkAssetParent(draft);
+    if (existing && existing.status !== draft.status) settleAssetLoanOnStatusChange(db, draft, now);
     if (existing && JSON.stringify(existing) === JSON.stringify(draft)) return existing;
     const written = persistAsset(draft, { ...existing, ...input }, now);
     for (const [field, reading] of Object.entries(written.readings)) {
-      if (reading && JSON.stringify(existing?.readings[field]) !== JSON.stringify(reading)) saveAssetReading(written.id, field, reading);
+      const sourcePath = `readings.${field}`;
+      if (reading && (JSON.stringify(existing?.readings[field]) !== JSON.stringify(reading)
+        || JSON.stringify(existing?.field_sources[sourcePath]) !== JSON.stringify(written.field_sources[sourcePath]))) {
+        saveAssetReading(written, field, reading);
+      }
     }
     if (['sold', 'lost', 'retired'].includes(written.status) && existing?.status !== written.status) {
       db.prepare(`INSERT INTO asset_retirement_job(asset_id,status,created_at) VALUES(?,?,?)
@@ -3257,28 +3596,33 @@ export const createWorkEntityStore = (
       readings: { [input.field]: reading },
       attribute_reading_revision: { field: input.field, revision } }, now);
   })();
-  const addAssetEvidence: WorkEntityStore['addAssetEvidence'] = (input, verifyAttachment, now = Date.now()) => db.transaction(() => {
+  const addAssetEvidence: WorkEntityStore['addAssetEvidence'] = (input, retainAttachment, now = Date.now()) => db.transaction(() => {
     if (typeof input.path !== 'string' || !/^(readings|observations)\.[a-z][a-z0-9_]{0,63}$/u.test(input.path)
       || input.evidence?.collection !== 'file' || typeof input.evidence.id !== 'string' || !input.evidence.id.startsWith('file:')) throw new AssetValidationError('Choose a saved observation and an attached file');
     const [group, field] = input.path.split('.') as ['readings' | 'observations', string];
     const asset = readAsset(input.id); const registered = asset && getSource(asset.source_id);
     if (!asset || asset.deleted_at != null || asset.sync_state !== 'live' || !['active', 'lent'].includes(asset.status) || !registered?.write_capable || registered.source_kind !== 'builtin') throw new AssetValidationError('Choose an active local asset');
-    verifyAttachment();
     const value = asset[group][field]; const source = asset.field_sources[input.path] ?? null;
-    if (!value || !input.expected?.value) throw new AssetValidationError('Record the observation before adding evidence');
-    const citation = { collection: 'file', id: input.evidence.id };
+    if (!value || !Array.isArray(input.expected?.value?.evidence)) throw new AssetValidationError('Record the observation before adding evidence');
+    const changed = 'This observation changed. Refresh and review it before saving evidence.';
+    if (canonicalJSONStringify(source) !== canonicalJSONStringify(input.expected.source)) throw new AssetValidationError(changed);
     const evidence = [...input.expected.value.evidence];
-    if (!evidence.some(row => canonicalJSONStringify(row) === canonicalJSONStringify(citation))) evidence.push(citation);
+    const previous = input.replace_evidence;
+    const key = (row: AssetEvidence) => canonicalJSONStringify(row);
+    const slot = previous === undefined ? evidence.length : evidence.findIndex(row => key(row) === key(previous));
+    if (previous !== undefined && (previous?.collection !== 'file' || slot < 0)) throw new AssetValidationError(changed);
+    const citation = { ...previous, ...retainAttachment(asset.id) };
+    if (previous !== undefined) evidence.splice(slot, 1);
+    if (!evidence.some(row => key(row) === key(citation))) evidence.splice(slot, 0, citation);
     const next = { ...input.expected.value, evidence };
-    if (canonicalJSONStringify(source) !== canonicalJSONStringify(input.expected.source)) throw new AssetValidationError('This observation changed. Refresh and review it before adding evidence.');
     if (canonicalJSONStringify(value) === canonicalJSONStringify(next)) return asset;
-    if (canonicalJSONStringify(value) !== canonicalJSONStringify(input.expected.value)) throw new AssetValidationError('This observation changed. Refresh and review it before adding evidence.');
+    if (canonicalJSONStringify(value) !== canonicalJSONStringify(input.expected.value)) throw new AssetValidationError(changed);
     const draft = structuredClone(asset); draft[group][field]!.evidence = evidence;
     validateAsset(draft);
     const written = persistAsset(draft, asset, now);
-    if (group === 'readings') saveAssetReading(asset.id, field, written.readings[field]!);
+    if (group === 'readings') saveAssetReading(written, field, written.readings[field]!);
     return written;
-  })();
+  }).immediate();
   const projectAssetEffective = (id: string, read: WorkEntityStore['readAsset'], canReadParent: (parent: Asset) => boolean = () => true): Asset | null => {
     const resolve = (key: string, seen: Set<string>): Asset | null => {
       const own = read(key);
@@ -3368,6 +3712,13 @@ export const createWorkEntityStore = (
     return (db.prepare(`SELECT * FROM ${ASSET_TABLE} ${where.sql} ORDER BY updated_at DESC,id ASC LIMIT ? OFFSET ?`)
       .all(...where.params, norm.limit, norm.offset) as AssetRow[]).map(rowToAsset);
   };
+  const listAssetIdsOnLoan: WorkEntityStore['listAssetIdsOnLoan'] = query => {
+    const { where } = assetListWhere(query);
+    return db.prepare(`SELECT loan.asset_id FROM asset_loan loan WHERE loan.closed_at IS NULL
+        AND EXISTS (SELECT 1 FROM ${ASSET_TABLE} ${where.sql} AND id=loan.asset_id AND status='lent')
+        ORDER BY loan.due_on IS NULL, loan.due_on, loan.asset_id`)
+      .pluck().all(...where.params) as string[];
+  };
   function assetCandidates(this: Pick<WorkEntityStore, 'listByKind'>,
     query?: Pick<WorkEntityListQuery, 'search' | 'asset_class'>): ReturnType<WorkEntityStore['assetCandidates']> {
     if (this?.listByKind !== listByKind) return undefined;
@@ -3421,15 +3772,27 @@ export const createWorkEntityStore = (
       .all(...where.params, limit) as Array<{ id: string; name: string; total: number }>;
     return { assets: rows.map(({ id, name }) => ({ id, name })), total: rows[0]?.total ?? 0 };
   };
+  const hasFileVersionBindings = () => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_attachment_bindings'").get();
   const deleteAsset: WorkEntityStore['deleteAsset'] = (id, options) => db.transaction(() => {
     const now = options?.now ?? Date.now();
     const result = options?.tombstone
       ? db.prepare(`UPDATE ${ASSET_TABLE} SET deleted_at=?,sync_state='tombstoned',updated_at=? WHERE id=?`).run(now, now, id)
       : db.prepare(`DELETE FROM ${ASSET_TABLE} WHERE id=?`).run(id);
     if (!result.changes) return false;
+    db.prepare('DELETE FROM asset_contents_check WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_loan WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_loan_reservation WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_lending_block WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_lending_pause WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_repair_hold WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_service_visit_correction WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_service_visit WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_service_appointment WHERE asset_id=?').run(id);
     db.prepare('DELETE FROM asset_observation_delivery WHERE binding_id IN (SELECT id FROM asset_observation_binding WHERE asset_id=?)').run(id);
     db.prepare('DELETE FROM asset_observation_binding WHERE asset_id=?').run(id);
     db.prepare('DELETE FROM asset_reading_history WHERE asset_id=?').run(id);
+    db.prepare('DELETE FROM asset_reading_correction WHERE asset_id=?').run(id);
+    if (hasFileVersionBindings()) db.prepare("DELETE FROM file_attachment_bindings WHERE kind='asset_evidence' AND owner_id=?").run(id);
     db.prepare('DELETE FROM asset_observation_handoff WHERE asset_id=?').run(id);
     db.prepare('DELETE FROM asset_retirement_job WHERE asset_id=?').run(id);
     db.prepare(`UPDATE ${ASSET_TABLE} SET belongs_to=NULL,updated_at=?,data_blob=json_remove(data_blob,'$.field_sources.belongs_to') WHERE belongs_to=?`).run(now, id);
@@ -3485,7 +3848,18 @@ export const createWorkEntityStore = (
     db.prepare('DELETE FROM asset_observation_binding WHERE asset_id=?').run(from);
     db.prepare('UPDATE OR IGNORE asset_reading_history SET asset_id=? WHERE asset_id=?').run(to, from);
     db.prepare('DELETE FROM asset_reading_history WHERE asset_id=?').run(from);
+    db.prepare('UPDATE asset_reading_correction SET asset_id=? WHERE asset_id=?').run(to, from);
     db.prepare('UPDATE asset_observation_handoff SET asset_id=? WHERE asset_id=?').run(to, from);
+    // A moved reading can still cite bytes even after the retired duplicate is deleted.
+    if (hasFileVersionBindings()) db.prepare(`INSERT OR IGNORE INTO file_attachment_bindings (kind,owner_id,session_id,version_id)
+      SELECT b.kind,?,b.session_id,b.version_id FROM file_attachment_bindings b
+      WHERE b.kind='asset_evidence' AND b.owner_id=? AND EXISTS (
+        SELECT 1 FROM (
+          SELECT value FROM asset_reading_history WHERE asset_id=?
+          UNION ALL SELECT value FROM asset_reading_correction WHERE asset_id=? AND restored_at IS NULL
+        ) h, json_each(h.value, '$.evidence') e
+        WHERE json_extract(e.value, '$.collection')='file' AND json_extract(e.value, '$.id')=b.version_id
+      )`).run(to, from, to, to);
   })();
   type ObservationBindingRow = Omit<AssetObservationBinding, 'fields' | 'enabled' | 'recipe_hash'> & { fields: string; enabled: number; recipe_hash: string | null };
   const observationBinding = ({ recipe_hash, ...row }: ObservationBindingRow): AssetObservationBinding =>
@@ -3574,6 +3948,7 @@ export const createWorkEntityStore = (
       (candidate[kind] as Record<string, unknown>)[field] = value;
       validateAsset(candidate);
       const settled = (outcome: AssetWriterDeliveryOutcome): void => { deliveries.push({ path, observation_at: value.as_of, outcome }); };
+      if (kind === 'readings' && readingCorrections.markedIncorrect(asset.id, field, value as AssetReading)) { settled('marked_incorrect'); continue; }
       const handoff = draft.field_sources[path]?.kind === 'owner' ? draft.automatic_updates?.[path] : undefined;
       if (draft.field_sources[path] && ASSET_SOURCE_RANKS[draft.field_sources[path]!.kind] > ASSET_SOURCE_RANKS.observation && handoff === undefined) { settled(draft.field_sources[path]!.kind === 'owner' ? 'manual_priority' : 'protected_source'); continue; }
       if (handoff !== undefined && value.as_of <= handoff) { settled('before_handoff'); continue; }
@@ -3611,7 +3986,7 @@ export const createWorkEntityStore = (
     // update timestamp or publishing a revision. Older contradictory readings
     // are still rejected after a fresh confirmation.
     const written = persistAsset(draft, asset, changed_fields.length ? now : asset.updated_at);
-    for (const field of readingsToSave) saveAssetReading(written.id, field, written.readings[field]!);
+    for (const field of readingsToSave) saveAssetReading(written, field, written.readings[field]!);
     saveDeliveries();
     if (!changed_fields.length) return { asset: written, changed_fields };
     return { asset: written, changed_fields, prior: asset };
@@ -3738,19 +4113,28 @@ export const createWorkEntityStore = (
     db.prepare('SELECT * FROM asset_retirement_job ORDER BY created_at,asset_id').all() as ReturnType<WorkEntityStore['pendingAssetRetirements']>;
   const acknowledgeAssetRetirement: WorkEntityStore['acknowledgeAssetRetirement'] = id => { db.prepare('DELETE FROM asset_retirement_job WHERE asset_id=?').run(id); };
 
-  const writeTaskRow: WorkEntityStore['writeTask'] = (input, now = Date.now()) => {
+  const writeTaskRowOnce = (input: TaskWriteInput, now: number): Task => {
     validateTaskInput(input);
     const id = input.id ?? newId();
     const created_at = input.created_at ?? now;
     const updated_at = input.updated_at ?? now;
     const sri = resolveSourceIdentity(input, now, internal, 'task');
     const completed_at = input.completed_at ?? (input.done ? now : undefined);
+    let checklist: TaskChecklist | undefined;
+    if (input.checklist_edit !== undefined) {
+      const before = readTask(id);
+      if (sri.source_id !== RECUED_BUILTIN_SOURCE_ID('task') || sri.sync_state !== 'live' || sri.deleted_at != null
+        || (before && (before.source_id !== sri.source_id || before.sync_state !== 'live' || before.deleted_at != null || before.pending_write))) {
+        throw new RpcError('bad_request', 'Checklists are available on live Recued tasks.', 400);
+      }
+      checklist = editTaskChecklist(before?.checklist, input.checklist_edit);
+    }
     db.prepare(
       `INSERT INTO ${TASK_TABLE}
          (id, title, body, done, due_at, priority, created_at, updated_at,
           completed_at, assigned_contact_id, parent_calendar_event_id,
           linked_mail_thread_id, parent_project_id, blocks_task_ids,
-          state, progress,
+          state, progress, checklist, event_deadline, calendar_follow_up, pursuit_ids,
           source_id, source_record_id, connection_id, source_updated_at,
           last_seen_at, deleted_at, sync_state, conflict_policy,
           source_record_hash, source_extension_blob, source_version_token)
@@ -3758,7 +4142,7 @@ export const createWorkEntityStore = (
          (@id, @title, @body, @done, @due_at, @priority, @created_at, @updated_at,
           @completed_at, @assigned_contact_id, @parent_calendar_event_id,
           @linked_mail_thread_id, @parent_project_id, @blocks_task_ids,
-          @state, @progress,
+          @state, @progress, @checklist, @event_deadline, @calendar_follow_up, @pursuit_ids,
           @source_id, @source_record_id, @connection_id, @source_updated_at,
           @last_seen_at, @deleted_at, @sync_state, @conflict_policy,
           @source_record_hash, @source_extension_blob, @source_version_token)
@@ -3777,6 +4161,18 @@ export const createWorkEntityStore = (
          blocks_task_ids = excluded.blocks_task_ids,
          state = excluded.state,
          progress = excluded.progress,
+         checklist = COALESCE(excluded.checklist, ${TASK_TABLE}.checklist),
+         event_deadline = CASE
+           WHEN @event_deadline IS NOT NULL THEN excluded.event_deadline
+           WHEN @clear_event_deadline = 1 OR ${TASK_TABLE}.due_at IS NOT excluded.due_at
+             OR ${TASK_TABLE}.source_id IS NOT excluded.source_id THEN NULL
+           ELSE ${TASK_TABLE}.event_deadline
+         END,
+         calendar_follow_up = CASE
+           WHEN ${TASK_TABLE}.source_id IS NOT excluded.source_id THEN NULL
+           ELSE COALESCE(excluded.calendar_follow_up, ${TASK_TABLE}.calendar_follow_up)
+         END,
+         pursuit_ids = CASE WHEN @clear_pursuits = 1 THEN NULL ELSE COALESCE(excluded.pursuit_ids, ${TASK_TABLE}.pursuit_ids) END,
          source_id = excluded.source_id,
          source_record_id = excluded.source_record_id,
          connection_id = excluded.connection_id,
@@ -3805,6 +4201,13 @@ export const createWorkEntityStore = (
       blocks_task_ids: stringifyArray(input.blocks_task_ids),
       state: input.state ?? null,
       progress: input.progress ?? null,
+      checklist: checklist === undefined ? null : JSON.stringify(checklist),
+      event_deadline: input.eventDeadline ? JSON.stringify(input.eventDeadline) : null,
+      clear_event_deadline: input.eventDeadline === null ? 1 : 0,
+      calendar_follow_up: input.calendarFollowUp ? JSON.stringify(input.calendarFollowUp) : null,
+      // The writer that sets them checks and dedupes them (`taskPursuitIds`).
+      pursuit_ids: input.pursuitIds?.length ? JSON.stringify([...input.pursuitIds]) : null,
+      clear_pursuits: input.pursuitIds === null || input.pursuitIds?.length === 0 ? 1 : 0,
       source_id: sri.source_id,
       source_record_id: sri.source_record_id,
       connection_id: sri.connection_id,
@@ -3822,13 +4225,83 @@ export const createWorkEntityStore = (
     indexWorkEntity('task', written);
     return written;
   };
+  const writeTaskRowWithChecklist = db.transaction(writeTaskRowOnce);
+  const writeTaskRow: WorkEntityStore['writeTask'] = (input, now = Date.now()) => input.checklist_edit === undefined
+    ? writeTaskRowOnce(input, now) : writeTaskRowWithChecklist.immediate(input, now);
 
+  const taskWithProjectHold = `SELECT ${TASK_TABLE}.*,
+    (SELECT p.title FROM ${PROJECT_TABLE} p
+      WHERE p.id = ${TASK_TABLE}.parent_project_id AND p.source_id = '${RECUED_BUILTIN_SOURCE_ID('project')}'
+        AND p.state = 'paused' AND p.work_hold_at IS NOT NULL AND p.sync_state = 'live' AND p.deleted_at IS NULL
+        AND ${TASK_TABLE}.source_id = '${RECUED_BUILTIN_SOURCE_ID('task')}' AND ${TASK_TABLE}.done = 0) AS held_project_title
+    FROM ${TASK_TABLE}`;
+  const listPursuitTasks: WorkEntityStore['listPursuitTasks'] = (ids) => ids.length === 0 ? [] : (db.prepare(
+    `${taskWithProjectHold} WHERE pursuit_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(${TASK_TABLE}.pursuit_ids) AS j
+       WHERE j.value IN (${ids.map(() => '?').join(',')})) AND deleted_at IS NULL AND sync_state = 'live'
+     ORDER BY updated_at DESC, id`).all(...ids) as TaskRow[]).map(rowToTask);
   const readTask: WorkEntityStore['readTask'] = (id) => {
-    const row = db.prepare(`SELECT * FROM ${TASK_TABLE} WHERE id = ?`).get(id) as
+    const row = db.prepare(`${taskWithProjectHold} WHERE id = ?`).get(id) as
       | TaskRow
       | undefined;
     return row ? rowToTask(row) : null;
   };
+
+  const listTaskEventDeadlines: WorkEntityStore['listTaskEventDeadlines'] = (after, limit) =>
+    (db.prepare(`SELECT * FROM ${TASK_TABLE} WHERE id > ? AND event_deadline IS NOT NULL
+      AND source_id = ? AND done = 0 AND deleted_at IS NULL AND sync_state = 'live' AND pending_write_blob IS NULL
+      AND json_extract(event_deadline, '$.status') = 'following' ORDER BY id LIMIT ?`)
+      .all(after, RECUED_BUILTIN_SOURCE_ID('task'), limit) as TaskRow[]).map(rowToTask);
+
+  const followUps = db.prepare(`SELECT id, title, due_at, calendar_follow_up FROM ${TASK_TABLE}
+    WHERE calendar_follow_up IS NOT NULL AND source_id = ? AND done = 0
+      AND deleted_at IS NULL AND sync_state = 'live' AND pending_write_blob IS NULL
+      AND json_extract(calendar_follow_up, '$.event.series_key') = ?
+      AND json_extract(calendar_follow_up, '$.meeting.start_at') < ?
+      AND json_extract(calendar_follow_up, '$.event.source_id') != ?
+    ORDER BY json_extract(calendar_follow_up, '$.meeting.start_at') DESC, id LIMIT ? OFFSET ?`);
+  const listCalendarFollowUps: WorkEntityStore['listCalendarFollowUps'] = (current, limit, offset) =>
+    (followUps.all(RECUED_BUILTIN_SOURCE_ID('task'), current.event.series_key, current.meeting.start_at,
+      current.event.source_id, limit, offset) as Array<Pick<TaskRow, 'id' | 'title' | 'due_at'> & { calendar_follow_up: string }>)
+      .map(row => ({
+        id: row.id, title: row.title,
+        ...(row.due_at !== null ? { due_at: row.due_at } : {}),
+        meeting: (JSON.parse(row.calendar_follow_up) as StoredCalendarFollowUp).meeting,
+      }));
+
+  const reconcileTaskEventDeadline = db.transaction((expected: Task, status: TaskEventDeadline['status'], dueAt: number | undefined,
+    now = Date.now()): { before: Task; task: Task } | null => {
+    const before = readTask(expected.id);
+    const deadline = before?.event_deadline;
+    if (!before || before.done || before.deleted_at != null || before.pending_write || before.sync_state !== 'live'
+      || before.source_id !== RECUED_BUILTIN_SOURCE_ID('task') || before.created_at !== expected.created_at
+      || before.due_at !== expected.due_at || deadline?.status !== 'following'
+      || JSON.stringify(deadline) !== JSON.stringify(expected.event_deadline)) return null;
+    const due = dueAt ?? before.due_at;
+    if (due === before.due_at && status === deadline.status) return null;
+    db.prepare(`UPDATE ${TASK_TABLE} SET due_at = ?, event_deadline = ?, updated_at = ? WHERE id = ?`)
+      .run(due ?? null, JSON.stringify({ ...deadline, status }), Math.max(now, before.updated_at + 1), before.id);
+    return { before, task: readTask(before.id)! };
+  });
+
+  const setChecklistChecked = db.transaction((input: TaskChecklistSetCheckedRequest, now: number) => {
+    const before = readTask(input.id);
+    if (!before || before.source_id !== RECUED_BUILTIN_SOURCE_ID('task') || before.sync_state !== 'live'
+      || before.deleted_at != null || before.pending_write) {
+      throw new RpcError('not_found', 'This Recued task is unavailable.', 404);
+    }
+    const checklist = before.checklist;
+    const step = checklist?.steps.find(item => item.id === input.step_id);
+    if (!checklist || !step) throw new RpcError('not_found', 'This checklist step is unavailable. Reopen the task to check its steps.', 404);
+    if (step.checked === input.checked) return { before, task: before };
+    const updated = { ...checklist, steps: checklist.steps.map(item => item.id === step.id ? { ...item, checked: input.checked } : item) };
+    db.prepare(`UPDATE ${TASK_TABLE} SET checklist = ?, updated_at = ? WHERE id = ?`)
+      .run(JSON.stringify(updated), now, input.id);
+    const task = { ...before, checklist: updated, updated_at: now };
+    indexWorkEntity('task', task);
+    return { before, task };
+  });
+  const setTaskChecklistChecked: WorkEntityStore['setTaskChecklistChecked'] = (input, now = Date.now()) =>
+    setChecklistChecked.immediate(input, now);
 
   const ensureTask: WorkEntityStore['ensureTask'] = (input, now = Date.now()) => {
     validateTaskInput(input);
@@ -3857,7 +4330,7 @@ export const createWorkEntityStore = (
         + 'CASE WHEN done = 1 THEN completed_at END DESC, updated_at DESC, id ASC';
     const rows = db
       .prepare(
-        `SELECT * FROM ${TASK_TABLE} ${where.sql}
+        `${taskWithProjectHold} ${where.sql}
          ORDER BY ${order} LIMIT ? OFFSET ?`,
       )
       .all(...where.params, norm.limit, norm.offset) as TaskRow[];
@@ -3953,10 +4426,10 @@ export const createWorkEntityStore = (
       const result = db
         .prepare(
           `UPDATE ${TASK_TABLE}
-           SET sync_state = 'tombstoned', deleted_at = ?, updated_at = ?
+           SET sync_state = 'tombstoned', deleted_at = ?, updated_at = ?, deletion_id = ?
            WHERE id = ?`,
         )
-        .run(now, now, id);
+        .run(now, now, randomUUID(), id);
       return result.changes > 0;
     }
     const result = db.prepare(`DELETE FROM ${TASK_TABLE} WHERE id = ?`).run(id);
@@ -3970,6 +4443,20 @@ export const createWorkEntityStore = (
   const taskRepeats = createTaskRepeatStore(db, { read: readTask, write: writeTaskRow, remove: deleteTask });
   const writeTask: WorkEntityStore['writeTask'] = (input, now = Date.now()) =>
     input.repeat === undefined ? taskRepeats.writeOccurrence(input, now) : taskRepeats.write(input, now);
+
+  const taskDependents = db.prepare(`SELECT task.* FROM ${TASK_TABLE} AS task
+    WHERE task.parent_project_id = ? AND task.done = 0 AND task.source_id = ?
+      AND task.sync_state = 'live' AND task.deleted_at IS NULL AND task.pending_write_blob IS NULL
+      AND task.due_at IS NOT NULL AND task.id != ?
+      AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(task.blocks_task_ids)
+        THEN task.blocks_task_ids ELSE '[]' END) AS blocker WHERE blocker.value = ?)
+    ORDER BY task.due_at, task.id`);
+  const listLocalTaskDependents: WorkEntityStore['listLocalTaskDependents'] = (projectId, taskId) =>
+    (taskDependents.all(projectId, RECUED_BUILTIN_SOURCE_ID('task'), taskId, taskId) as TaskRow[]).map(rowToTask);
+
+  // Recheck the reviewed snapshot and commit all selected dates under one writer lock.
+  const writeTaskDeadlineReview: WorkEntityStore['writeTaskDeadlineReview'] = (prepare, now = Date.now()) =>
+    db.transaction(() => prepare().map(({ before, input }) => ({ before, after: writeTask(input, now) }))).immediate();
 
   const countTasks: WorkEntityStore['countTasks'] = (q) => {
     const norm = normalizeListQuery(q, 2000);
@@ -4154,11 +4641,13 @@ export const createWorkEntityStore = (
   };
 
   // ── notes ───────────────────────────────────────────────────────
+  const noteVersions = createNoteVersionStore(db);
+  let noteVersionFiles: NoteVersionFiles | undefined;
   const writeNote: WorkEntityStore['writeNote'] = (input, now = Date.now()) => db.transaction(() => {
     validateNoteInput(input);
+    const previous = input.id ? readNote(input.id) : null;
     if (input.expected_revision !== undefined) {
-      const current = input.id ? readNote(input.id) : null;
-      if (!current || !/^[a-f0-9]{64}$/u.test(input.expected_revision) || noteEditRevision(current) !== input.expected_revision) throw new NoteEditConflictError();
+      if (!previous || !/^[a-f0-9]{64}$/u.test(input.expected_revision) || noteEditRevision(previous) !== input.expected_revision) throw new NoteEditConflictError();
     }
     const id = input.id ?? newId();
     const created_at = input.created_at ?? now;
@@ -4224,6 +4713,10 @@ export const createWorkEntityStore = (
     });
     const written = readNote(id);
     if (!written) throw new Error(`writeNote: row ${id} missing post-insert`);
+    if (previous && noteHasLocalHistory(previous) && noteHasLocalHistory(written)
+      && (previous.title !== written.title || previous.body !== written.body)) {
+      noteVersions.capture(previous, noteVersionFiles);
+    }
     indexWorkEntity('note', written);
     return written;
   }).immediate();
@@ -4234,6 +4727,83 @@ export const createWorkEntityStore = (
       | undefined;
     return row ? rowToNote(row) : null;
   };
+
+  const requireVersionedNote = (id: string): Note => {
+    const note = readNote(id);
+    if (!note || !noteHasLocalHistory(note)) throw new RpcError('not_found', 'Version history is unavailable for this note.', 404);
+    return note;
+  };
+  const listNoteVersions = db.transaction((id: string): NoteVersionList =>
+    noteVersions.list(requireVersionedNote(id).id));
+  const previewNoteVersion = db.transaction((id: string, version: number): NoteVersionPreview =>
+    noteVersions.plan(requireVersionedNote(id), version, noteVersionFiles).preview);
+  const restoreNoteVersion = db.transaction((input: NoteVersionRestoreRequest, now = Date.now()) => {
+    const prior = requireVersionedNote(input.id);
+    const { preview: { saved, expected_revision }, attachments } = noteVersions.plan(prior, input.version, noteVersionFiles);
+    if (expected_revision !== input.expected_revision) {
+      throw new RpcError('resource_changed', 'This note changed. Review the current version before restoring.', 409);
+    }
+    if (input.restore_attachments && (!attachments || attachments.changes.some(change => change.state === 'unavailable'))) {
+      throw new RpcError('resource_changed', 'Some attachments from this version are unavailable. Review the version to restore its text.', 409);
+    }
+    const textChanged = (prior.title ?? null) !== saved.title || prior.body !== saved.body;
+    const restoreFiles = input.restore_attachments && attachments?.changes.length ? attachments : undefined;
+    if (!textChanged && !restoreFiles) return { note: prior, prior, restored: false };
+    if (!textChanged) noteVersions.capture(prior, noteVersionFiles);
+    const note = writeNote({
+      ...prior, title: saved.title ?? undefined, body: saved.body,
+      expected_revision: noteEditRevision(prior), updated_at: now, last_user_action_at: now,
+    }, now);
+    restoreFiles?.apply();
+    return { note, prior, restored: true };
+  });
+
+  const readNoteAppendReceipt = db.prepare<[string], { request_hash: string }>(
+    'SELECT request_hash FROM data_note_share_receipts WHERE request_id = ?',
+  );
+  const writeNoteAppendReceipt = db.prepare('INSERT INTO data_note_share_receipts (request_id, note_id, request_hash) VALUES (?, ?, ?)');
+  const appendNoteBody = (before: Note, body: string, now: number): Note => {
+    const separator = !before.body || before.body.endsWith('\n\n') ? '' : before.body.endsWith('\n') ? '\n' : '\n\n';
+    return writeNote({ ...before, body: before.body + separator + body, expected_revision: noteEditRevision(before),
+      updated_at: now, last_user_action_at: now }, now);
+  };
+  const appendSharedNote: WorkEntityStore['appendSharedNote'] = ({ id, request_id, expected_revision, body }, now = Date.now()) =>
+    db.transaction(() => {
+      const result = { id, request_id };
+      const hash = createHash('sha256').update(JSON.stringify([id, expected_revision, body])).digest('hex');
+      const receipt = readNoteAppendReceipt.get(request_id);
+      if (receipt) {
+        if (receipt.request_hash !== hash) throw new RpcError('resource_changed', 'This share already belongs to a saved append.', 409);
+        return { result: { ...result, state: 'appended' as const } };
+      }
+      const before = readNote(id);
+      const source = before && getSource(before.source_id);
+      if (!before || !noteHasLocalHistory(before) || source?.source_kind !== 'builtin'
+        || !source.write_capable || source.sync_posture === 'read_through') {
+        return { result: { ...result, state: 'note_unavailable' as const } };
+      }
+      if (noteEditRevision(before) !== expected_revision) return { result: { ...result, state: 'note_changed' as const } };
+      const after = appendNoteBody(before, body, now);
+      writeNoteAppendReceipt.run(request_id, id, hash);
+      return { result: { ...result, state: 'appended' as const }, written: { before, after } };
+    }).immediate();
+
+  const appendSavedNote: WorkEntityStore['appendSavedNote'] = ({ note_id, request_id, request_hash }, prepare, now = Date.now()) =>
+    db.transaction(() => {
+      // Shared web captures use UUIDs directly. Saved-note appends bind a
+      // separate receipt to the two notes and the chosen file versions.
+      const key = `saved-note-append:${request_id}`;
+      const receipt = readNoteAppendReceipt.get(key);
+      if (receipt) {
+        if (receipt.request_hash !== request_hash) throw new RpcError('resource_changed', 'This request already belongs to a saved append.', 409);
+        return undefined;
+      }
+      const { destination: before, section, attachFiles } = prepare();
+      const after = appendNoteBody(before, section, now);
+      attachFiles();
+      writeNoteAppendReceipt.run(key, note_id, request_hash);
+      return { before, after };
+    }).immediate();
 
   const listNotes: WorkEntityStore['listNotes'] = (q) => {
     const norm = normalizeListQuery(q);
@@ -4260,10 +4830,10 @@ export const createWorkEntityStore = (
       const result = db
         .prepare(
           `UPDATE ${NOTE_TABLE}
-           SET sync_state = 'tombstoned', deleted_at = ?, updated_at = ?
+           SET sync_state = 'tombstoned', deleted_at = ?, updated_at = ?, deletion_id = ?
            WHERE id = ?`,
         )
-        .run(now, now, id);
+        .run(now, now, randomUUID(), id);
       return result.changes > 0;
     }
     // Hard delete cascades by clearing the ledger first to satisfy FK.
@@ -4275,6 +4845,95 @@ export const createWorkEntityStore = (
     ftsDeleteRecord(db, WORK_ENTITY_FTS_TABLE, workEntityFtsKey('note', id));
     return result.changes > 0;
   };
+
+  const deletedWorkTables = { task: TASK_TABLE, note: NOTE_TABLE };
+  const localWorkScope = (kind: DeletedWorkKind): string => `
+    w.source_id = '${RECUED_BUILTIN_SOURCE_ID(kind)}' AND w.pending_write_blob IS NULL
+    AND EXISTS (SELECT 1 FROM ${SOURCE_REGISTRY_TABLE} s WHERE s.id = w.source_id
+      AND s.source_kind = 'builtin' AND s.top_tier_kind = '${kind}' AND s.write_capable = 1 AND s.sync_posture = 'records')
+    ${kind === 'task' ? `AND NOT EXISTS (SELECT 1 FROM task_repeat_occurrences r WHERE r.task_id = w.id)
+      AND NOT EXISTS (SELECT 1 FROM task_repeat_completion_undo u WHERE u.next_task_id = w.id AND u.undone_review_revision IS NOT NULL)
+      AND (CASE WHEN json_valid(w.source_extension_blob) THEN json_extract(w.source_extension_blob, '$.kind') END)
+        IS NOT 'recued_reminder'` : ''}`;
+  // Older tombstones already have a deletion time and never had a deletion ID.
+  // Save their derived ID on restore so a retry can confirm the same decision.
+  const deletionId = "COALESCE(w.deletion_id, 'legacy:' || w.deleted_at)";
+  const deletedWorkSelect = (kind: DeletedWorkKind): string => `
+    SELECT '${kind}' AS kind, w.id, w.title, w.deleted_at, ${deletionId} AS deletion_id
+      FROM ${deletedWorkTables[kind]} w
+     WHERE w.sync_state = 'tombstoned' AND w.deleted_at IS NOT NULL AND ${localWorkScope(kind)}`;
+  const listDeletedWorkStmt = db.prepare(`
+    SELECT * FROM (${deletedWorkSelect('task')} UNION ALL ${deletedWorkSelect('note')})
+     WHERE @deleted_at IS NULL OR (deleted_at, kind, id) < (@deleted_at, @kind, @id)
+     ORDER BY deleted_at DESC, kind DESC, id DESC LIMIT @limit`);
+  const listDeletedWork: WorkEntityStore['listDeletedWork'] = (before, limit) => {
+    const items = listDeletedWorkStmt.all({
+      limit: limit + 1, deleted_at: before?.deleted_at ?? null, kind: before?.kind ?? null, id: before?.id ?? null,
+    }) as DeletedWorkEntry[];
+    if (items.length <= limit) return { items, next: null };
+    items.pop();
+    const { deleted_at, kind, id } = items[items.length - 1]!;
+    return { items, next: { deleted_at, kind, id } };
+  };
+  const restoreWorkStatements = (kind: DeletedWorkKind) => ({
+    check: db.prepare(`
+      SELECT w.sync_state, w.deleted_at, ${deletionId} AS deletion_id FROM ${deletedWorkTables[kind]} w
+       WHERE w.id = ? AND ${localWorkScope(kind)}`),
+    apply: db.prepare(`
+      UPDATE ${deletedWorkTables[kind]} SET sync_state = 'live', deleted_at = NULL,
+        deletion_id = @deletion_id, updated_at = MAX(updated_at + 1, @now)
+        ${kind === 'note' ? ', last_user_action_at = MAX(last_user_action_at, @now)' : ''}
+       WHERE id = @id`),
+  });
+  const restoreWork = { task: restoreWorkStatements('task'), note: restoreWorkStatements('note') };
+  const readRestorableWork = (kind: DeletedWorkKind, id: string): Extract<WorkEntity, { _kind: DeletedWorkKind }> => {
+    if (kind === 'task') {
+      const task = readTask(id);
+      if (task) return { _kind: 'task', ...task };
+    } else {
+      const note = readNote(id);
+      if (note) return { _kind: 'note', ...note };
+    }
+    throw new RpcError('not_found', 'This record is unavailable to restore.', 404);
+  };
+  const applyDeletedWorkRestore = db.transaction((request: DeletedWorkRestoreRequest, now: number) => {
+    const { kind, id, deletion_id } = request;
+    const statements = restoreWork[kind];
+    const row = statements.check.get(id) as { sync_state: string; deleted_at: number | null; deletion_id: string | null } | undefined;
+    if (!row) throw new RpcError('not_found', 'This record is unavailable to restore.', 404);
+    if (row.deletion_id !== deletion_id) {
+      throw new RpcError('resource_changed', 'This deletion changed. Refresh the list before restoring it.', 409);
+    }
+    if (row.sync_state === 'live' && row.deleted_at === null) return null;
+    if (row.sync_state !== 'tombstoned' || row.deleted_at === null) {
+      throw new RpcError('not_found', 'This record is unavailable to restore.', 404);
+    }
+    const prior = readRestorableWork(kind, id);
+    statements.apply.run({ id, deletion_id, now });
+    const entity = readRestorableWork(kind, id);
+    indexWorkEntity(kind, entity);
+    return { prior, entity };
+  });
+  const restoreDeletedWork: WorkEntityStore['restoreDeletedWork'] = (request, now = Date.now()) =>
+    applyDeletedWorkRestore.immediate(request, now);
+
+  const applyMoveToDeleted = db.transaction((kind: DeletedWorkKind, id: string,
+    version: NonNullable<WorkEntityDeleteRpcRequest['recoverable']>, now: number) => {
+    if (!restoreWork[kind].check.get(id)) {
+      throw new RpcError('resource_changed', 'This record changed. Reopen it before deleting it.', 409);
+    }
+    const prior = readRestorableWork(kind, id);
+    if (prior.created_at === version.created_at && prior.sync_state === 'tombstoned' && prior.deleted_at != null) return null;
+    if (prior.sync_state !== 'live' || prior.deleted_at != null
+      || prior.created_at !== version.created_at || prior.updated_at !== version.updated_at) {
+      throw new RpcError('resource_changed', 'This record changed. Reopen it before deleting it.', 409);
+    }
+    const remove = kind === 'task' ? deleteTask : deleteNote;
+    remove(id, { tombstone: true, now: Math.max(now, prior.updated_at) });
+    return prior;
+  });
+  const moveWorkToDeleted: WorkEntityStore['moveWorkToDeleted'] = (kind, id, version, now = Date.now()) =>
+    applyMoveToDeleted.immediate(kind, id, version, now);
 
   const countNotes: WorkEntityStore['countNotes'] = (q) => {
     const norm = normalizeListQuery(q);
@@ -4504,6 +5163,31 @@ export const createWorkEntityStore = (
     return rows.map(rowToCommitment);
   };
 
+  const taskCommitmentBlockers = db.prepare(`
+    SELECT DISTINCT link.value AS task_id, commitment.id, commitment.statement,
+      CASE WHEN commitment.sync_state = 'live' AND commitment.pending_write_blob IS NULL
+        THEN commitment.lifecycle_state ELSE 'unconfirmed' END AS state
+    FROM ${COMMITMENT_TABLE} AS commitment
+    JOIN json_each(CASE WHEN json_valid(commitment.blocks_task_ids)
+      THEN commitment.blocks_task_ids ELSE '[]' END) AS link
+    WHERE commitment.source_id = ? AND commitment.deleted_at IS NULL AND commitment.sync_state != 'tombstoned'
+      AND typeof(link.key) = 'integer' AND link.type = 'text' AND link.value IN (SELECT value FROM json_each(?))
+    ORDER BY commitment.promised_for_at IS NULL, commitment.promised_for_at, commitment.id
+  `);
+  const listTaskCommitmentBlockers: WorkEntityStore['listTaskCommitmentBlockers'] = (taskIds) => {
+    const byTask = new Map<string, TaskCommitmentBlocker[]>();
+    if (!taskIds.length) return byTask;
+    const rows = taskCommitmentBlockers.all(
+      RECUED_BUILTIN_SOURCE_ID('commitment'), JSON.stringify(taskIds),
+    ) as (TaskCommitmentBlocker & { task_id: string })[];
+    for (const { task_id, ...blocker } of rows) {
+      const list = byTask.get(task_id);
+      if (list) list.push(blocker);
+      else byTask.set(task_id, [blocker]);
+    }
+    return byTask;
+  };
+
   const findCommitment: WorkEntityStore['findCommitment'] = (predicate, q) => {
     for (const c of listCommitments(q)) {
       if (predicate(c)) return c;
@@ -4541,7 +5225,53 @@ export const createWorkEntityStore = (
   };
 
   // ── bookings (D-210) ────────────────────────────────────────────
-  const writeBooking: WorkEntityStore['writeBooking'] = (input, now = Date.now()) => {
+  const receptionBookingHosts = createReceptionBookingHostStore(db);
+  const bookingById = db.prepare(`SELECT * FROM ${BOOKING_TABLE} WHERE id = ?`);
+  const receptionBookingIntervals = db.prepare(`
+    SELECT id AS booking_id, title, slot_start_at AS start_at, slot_end_at AS end_at
+      FROM ${BOOKING_TABLE}
+     WHERE reception_endpoint_id = @endpoint_id AND reception_endpoint_id IS NOT NULL
+       AND ${CONFIRMED_BOOKING_AVAILABILITY_WHERE}
+       AND slot_start_at < @window_end AND slot_end_at > @window_start
+       AND slot_end_at > slot_start_at AND id IS NOT @exclude_booking_id
+       AND (@unassigned_only = 0 OR NOT EXISTS (
+         SELECT 1 FROM ${RECEPTION_BOOKING_HOST_TABLE} WHERE booking_id = ${BOOKING_TABLE}.id
+       ))
+     LIMIT @limit
+  `);
+  const listReceptionConfirmedBookings: WorkEntityStore['listReceptionConfirmedBookings'] = input =>
+    receptionBookingIntervals.all({ ...input, exclude_booking_id: input.exclude_booking_id ?? null, limit: -1, unassigned_only: 0 }) as
+      ReturnType<WorkEntityStore['listReceptionConfirmedBookings']>;
+  const listReceptionBookingBusy: WorkEntityStore['listReceptionBookingBusy'] = input =>
+    listReceptionConfirmedBookings(input).map(({ start_at, end_at }) => ({ start_at, end_at }));
+  const listUnassignedReceptionBookingBusy: WorkEntityStore['listUnassignedReceptionBookingBusy'] = input => {
+    const rows = receptionBookingIntervals.all({ ...input, exclude_booking_id: input.exclude_booking_id ?? null, limit: -1, unassigned_only: 1 }) as AvailabilityRawCalendarEvent[];
+    return rows.map(({ start_at, end_at }) => ({ start_at, end_at }));
+  };
+
+  const receptionEndpointForBooking = (recordId: string | null): string | null => {
+    if (recordId === null || !hasSqliteTable(db, 'reception_form_submission')) return null;
+    const row = db.prepare(`
+      SELECT endpoint_id FROM reception_form_submission WHERE submission_id = ? AND slot_start_at IS NOT NULL
+    `).get(recordId) as { endpoint_id: string } | undefined;
+    return row?.endpoint_id ?? null;
+  };
+
+  const readReceptionBookingSettings = (endpointId: string) => {
+    if (!hasSqliteTable(db, 'public_endpoint_registry')) return undefined;
+    return db.prepare(`
+      SELECT json_type(metadata_blob, '$.one_booking_at_a_time') = 'true' AS single_booking,
+             json_extract(metadata_blob, '$.closure_calendar_id') AS closure_calendar_id,
+             json_extract(metadata_blob, '$.available_window_definition.tz') AS time_zone,
+             json_extract(metadata_blob, '$.team') AS team,
+             json_type(metadata_blob, '$.check_local_calendar') = 'true' AS check_local
+        FROM public_endpoint_registry
+       WHERE endpoint_id = ? AND kind = 'scheduling_link' AND json_valid(metadata_blob)
+    `).get(endpointId) as { single_booking: number | null; closure_calendar_id: unknown; time_zone: unknown; team: string | null; check_local: number | null } | undefined;
+  };
+  let closureCalendars: ReturnType<typeof createWorkingDayCalendarStore> | undefined;
+
+  const writeBookingAtomically = db.transaction((input: BookingWriteInput, now: number): Booking => {
     validateBookingInput(input);
     const id = input.id ?? newId();
     const created_at = input.created_at ?? now;
@@ -4567,12 +5297,60 @@ export const createWorkEntityStore = (
     if (slotStart !== null && slotEnd !== null && slotEnd <= slotStart) {
       throw new Error('writeBooking: slot_end_at must be after slot_start_at');
     }
+    const before = input.id === undefined ? undefined : bookingById.get(id) as BookingRow | undefined;
+    const reception_record_id = before?.reception_record_id ?? input.reception_record_id ?? null;
+    const reception_endpoint_id = before?.reception_endpoint_id ?? receptionEndpointForBooking(reception_record_id);
+    const assigned = receptionBookingHosts.assignment(id);
+    let hostSelection = assigned;
+    if (assigned && lifecycle_state === 'confirmed' && (slotStart === null || slotEnd === null)) {
+      throw new RpcError('booking_slot_conflict', 'Choose a time for the assigned teammate.', 409);
+    }
+    const keepsConfirmedTime = before?.lifecycle_state === 'confirmed' && before.deleted_at === null
+      && (before.sync_state === 'live' || before.sync_state === 'stale_unreachable')
+      && before.slot_start_at === slotStart && before.slot_end_at === slotEnd
+      && before.reception_endpoint_id === reception_endpoint_id;
+    if (reception_endpoint_id !== null && lifecycle_state === 'confirmed' && slotStart !== null && slotEnd !== null
+      && sri.deleted_at === null && (sri.sync_state === 'live' || sri.sync_state === 'stale_unreachable')
+      && !keepsConfirmedTime) {
+      const settings = readReceptionBookingSettings(reception_endpoint_id);
+      if (settings && settings.closure_calendar_id !== null) {
+        const { closure_calendar_id, time_zone } = settings;
+        const calendar = typeof closure_calendar_id === 'string'
+          ? (closureCalendars ??= createWorkingDayCalendarStore(db)).get(closure_calendar_id) : null;
+        if (!calendar || typeof time_zone !== 'string') {
+          throw new RpcError('resource_changed', 'The booking link’s closure calendar is unavailable. Check its Special hours.', 409);
+        }
+        if (bookingOverlapsClosedDates(calendar.closed_dates, { start_at: slotStart, end_at: slotEnd }, time_zone)) {
+          throw new RpcError('booking_slot_conflict', 'This booking link is closed on the selected date. Choose another time.', 409);
+        }
+      }
+      const team: unknown = settings?.team == null ? null : JSON.parse(settings.team);
+      const slot = { start_at: slotStart, end_at: slotEnd };
+      const timeZone = typeof settings?.time_zone === 'string' ? settings.time_zone : assigned?.time_zone ?? 'UTC';
+      // Existing bookings without a host must keep their time when a link adopts a team.
+      if ((assigned || team !== null || settings?.single_booking) && receptionBookingIntervals.get({
+        endpoint_id: reception_endpoint_id, window_start: slotStart, window_end: slotEnd, exclude_booking_id: id,
+        limit: 1, unassigned_only: assigned || team !== null ? 1 : 0,
+      })) {
+        throw new RpcError('booking_slot_conflict', 'This scheduling link already has a confirmed booking at that time. Choose another time.', 409);
+      }
+      if (assigned) {
+        if (!receptionBookingHosts.free(assigned.host, slot, timeZone, settings?.check_local === 1, id)) {
+          throw new RpcError('booking_slot_conflict', 'The assigned teammate is unavailable at that time. Choose another time.', 409);
+        }
+      } else if (team !== null) {
+        if (!isSchedulingLinkTeam(team)) throw new RpcError('resource_changed', 'Check the booking link’s saved team.', 409);
+        const host = receptionBookingHosts.pick(team.hosts, slot, timeZone, settings?.check_local === 1);
+        if (!host) throw new RpcError('booking_slot_conflict', 'No teammate is available at that time. Choose another time.', 409);
+        hostSelection = { host, sender: team.sender_mail_instance, time_zone: timeZone };
+      }
+    }
     db.prepare(
       `INSERT INTO ${BOOKING_TABLE}
          (id, title, lifecycle_state, state_changed_at,
           created_at, updated_at, slot_start_at, slot_end_at,
           monetary_amount, monetary_currency, counterparty_contact_id,
-          reception_record_id,
+          reception_record_id, reception_endpoint_id,
           source_id, source_record_id, connection_id, source_updated_at,
           last_seen_at, deleted_at, sync_state, conflict_policy,
           source_record_hash, source_extension_blob, source_version_token)
@@ -4580,7 +5358,7 @@ export const createWorkEntityStore = (
          (@id, @title, @lifecycle_state, @state_changed_at,
           @created_at, @updated_at, @slot_start_at, @slot_end_at,
           @monetary_amount, @monetary_currency, @counterparty_contact_id,
-          @reception_record_id,
+          @reception_record_id, @reception_endpoint_id,
           @source_id, @source_record_id, @connection_id, @source_updated_at,
           @last_seen_at, @deleted_at, @sync_state, @conflict_policy,
           @source_record_hash, @source_extension_blob, @source_version_token)
@@ -4601,6 +5379,7 @@ export const createWorkEntityStore = (
          -- worse than absent, so the column is write-once HERE, not merely by
          -- convention in one caller. (No backticks: inside a template literal.)
          reception_record_id = COALESCE(reception_record_id, excluded.reception_record_id),
+         reception_endpoint_id = COALESCE(reception_endpoint_id, excluded.reception_endpoint_id),
          updated_at = excluded.updated_at,
          source_id = excluded.source_id,
          source_record_id = excluded.source_record_id,
@@ -4624,7 +5403,8 @@ export const createWorkEntityStore = (
       monetary_amount,
       monetary_currency,
       counterparty_contact_id: input.counterparty_contact_id ?? null,
-      reception_record_id: input.reception_record_id ?? null,
+      reception_record_id,
+      reception_endpoint_id,
       source_id: sri.source_id,
       source_record_id: sri.source_record_id,
       connection_id: sri.connection_id,
@@ -4637,17 +5417,34 @@ export const createWorkEntityStore = (
       source_extension_blob: sri.source_extension_blob,
       source_version_token: sri.source_version_token,
     });
+    if (hostSelection) {
+      if (!assigned) receptionBookingHosts.save(id, hostSelection);
+      if (lifecycle_state === 'confirmed' && !keepsConfirmedTime
+        && slotStart !== null && slotEnd !== null && sri.deleted_at === null
+        && (sri.sync_state === 'live' || sri.sync_state === 'stale_unreachable')) {
+        receptionBookingHosts.enqueue(id, assigned ? 'moved' : 'confirmed', { start_at: slotStart, end_at: slotEnd }, now);
+      } else if (lifecycle_state === 'cancelled' && before?.lifecycle_state === 'confirmed'
+        && before.slot_start_at !== null && before.slot_end_at !== null) {
+        receptionBookingHosts.enqueue(id, 'cancelled', { start_at: before.slot_start_at, end_at: before.slot_end_at }, now);
+      }
+    }
     const written = readBooking(id);
     if (!written) throw new Error(`writeBooking: row ${id} missing post-insert`);
     indexWorkEntity('booking', written);
     return written;
-  };
+  });
+  const writeBooking: WorkEntityStore['writeBooking'] = (input, now = Date.now()) =>
+    writeBookingAtomically.immediate(input, now);
 
+  const projectBooking = (row: BookingRow): Booking => {
+    const booking = rowToBooking(row);
+    const assigned = receptionBookingHosts.assignment(booking.id);
+    if (assigned) booking.assigned_host = { name: assigned.host.name, notice: receptionBookingHosts.noticeFor(booking.id) };
+    return booking;
+  };
   const readBooking: WorkEntityStore['readBooking'] = (id) => {
-    const row = db.prepare(`SELECT * FROM ${BOOKING_TABLE} WHERE id = ?`).get(id) as
-      | BookingRow
-      | undefined;
-    return row ? rowToBooking(row) : null;
+    const row = bookingById.get(id) as BookingRow | undefined;
+    return row ? projectBooking(row) : null;
   };
 
   const listBookings: WorkEntityStore['listBookings'] = (q) => {
@@ -4663,7 +5460,7 @@ export const createWorkEntityStore = (
          ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
       )
       .all(...where.params, norm.limit, norm.offset) as BookingRow[];
-    return rows.map(rowToBooking);
+    return rows.map(projectBooking);
   };
 
   const findBooking: WorkEntityStore['findBooking'] = (predicate, q) => {
@@ -4672,6 +5469,13 @@ export const createWorkEntityStore = (
     }
     return null;
   };
+
+  const listConfirmedBookingOverlaps: WorkEntityStore['listConfirmedBookingOverlaps'] = (startAt, endAt, limit) =>
+    db.prepare(`SELECT id, title, slot_start_at AS start_at, slot_end_at AS end_at
+      FROM ${BOOKING_TABLE}
+      WHERE ${CONFIRMED_BOOKING_AVAILABILITY_WHERE}
+        AND slot_start_at < ? AND slot_end_at > ? AND slot_end_at > slot_start_at
+      ORDER BY slot_end_at, id LIMIT ?`).all(endAt, startAt, limit) as CalendarBookingOverlap[];
 
   const deleteBooking: WorkEntityStore['deleteBooking'] = (id, opts) => {
     if (opts?.tombstone) {
@@ -4778,17 +5582,25 @@ export const createWorkEntityStore = (
       checkProjectHierarchyDepth(db, input.parent_project_id, id);
     }
     const sri = resolveSourceIdentity(input, now, internal, 'project');
+    // Resume owns the deadline-reminder changes that clear the hold.
+    if (input.id && (input.state !== 'paused' || sri.source_id !== RECUED_BUILTIN_SOURCE_ID('project'))
+      && db.prepare(`SELECT 1 FROM ${PROJECT_TABLE} WHERE id=? AND work_hold_at IS NOT NULL`).get(id)) {
+      throw new WorkEntityValidationError('Resume project work before changing its state.', 'state');
+    }
+    if (input.time_budget_minutes !== undefined && sri.source_id !== RECUED_BUILTIN_SOURCE_ID('project')) {
+      throw new WorkEntityValidationError('Time budgets are available for Recued projects.', 'time_budget_minutes');
+    }
     db.prepare(
       `INSERT INTO ${PROJECT_TABLE}
          (id, title, description, state, created_at, updated_at,
-          target_completion_at, last_activity_at, related_contact_ids,
+          target_completion_at, time_budget_minutes, last_activity_at, related_contact_ids,
           parent_project_id,
           source_id, source_record_id, connection_id, source_updated_at,
           last_seen_at, deleted_at, sync_state, conflict_policy,
           source_record_hash, source_extension_blob, source_version_token)
        VALUES
          (@id, @title, @description, @state, @created_at, @updated_at,
-          @target_completion_at, @last_activity_at, @related_contact_ids,
+          @target_completion_at, @time_budget_minutes, @last_activity_at, @related_contact_ids,
           @parent_project_id,
           @source_id, @source_record_id, @connection_id, @source_updated_at,
           @last_seen_at, @deleted_at, @sync_state, @conflict_policy,
@@ -4799,6 +5611,10 @@ export const createWorkEntityStore = (
          state = excluded.state,
          updated_at = excluded.updated_at,
          target_completion_at = excluded.target_completion_at,
+         time_budget_minutes = CASE
+           WHEN @write_time_budget OR ${PROJECT_TABLE}.source_id IS NOT excluded.source_id THEN excluded.time_budget_minutes
+           ELSE ${PROJECT_TABLE}.time_budget_minutes
+         END,
          last_activity_at = excluded.last_activity_at,
          related_contact_ids = excluded.related_contact_ids,
          parent_project_id = excluded.parent_project_id,
@@ -4821,6 +5637,8 @@ export const createWorkEntityStore = (
       created_at,
       updated_at,
       target_completion_at: input.target_completion_at ?? null,
+      time_budget_minutes: input.time_budget_minutes ?? null,
+      write_time_budget: input.time_budget_minutes === undefined ? 0 : 1,
       last_activity_at,
       related_contact_ids: stringifyArray(input.related_contact_ids),
       parent_project_id: input.parent_project_id ?? null,
@@ -4847,6 +5665,16 @@ export const createWorkEntityStore = (
       | ProjectRow
       | undefined;
     return row ? rowToProject(row) : null;
+  };
+
+  const changeProjectWorkHold: WorkEntityStore['changeProjectWorkHold'] = (project, action, at) => {
+    if (!db.inTransaction) throw new Error('Project holds require a transaction with the deadline reminders.');
+    const setHold = db.prepare(`UPDATE ${PROJECT_TABLE} SET work_hold_at=? WHERE id=? AND created_at=?`);
+    if (action === 'resume') setHold.run(null, project.id, project.created_at);
+    const after = writeProject({ ...project, state: action === 'hold' ? 'paused' : 'active', updated_at: at, last_activity_at: at }, at);
+    if (action === 'resume') return after;
+    setHold.run(at, project.id, project.created_at);
+    return { ...after, work_hold_at: at };
   };
 
   const listProjects: WorkEntityStore['listProjects'] = (q) => {
@@ -5023,6 +5851,73 @@ export const createWorkEntityStore = (
     return apply.immediate();
   };
 
+  // A folder's cross-links become visible with all of their targets and FTS rows.
+  const listMarkdownImportOrigins: WorkEntityStore['listMarkdownImportOrigins'] = folder =>
+    db.prepare(`
+      SELECT id, json_extract(source_extension_blob, '$.markdown_import.path') AS path,
+        json_extract(source_extension_blob, '$.markdown_import.digest') AS digest
+      FROM ${NOTE_TABLE}
+      WHERE source_id = ? AND id GLOB 'note-import-*'
+        AND CASE WHEN json_valid(source_extension_blob) THEN
+          json_extract(source_extension_blob, '$.markdown_import.folder') = ?
+          AND json_type(source_extension_blob, '$.markdown_import.path') = 'text'
+          AND json_type(source_extension_blob, '$.markdown_import.digest') = 'text' END
+      ORDER BY id
+    `).all(RECUED_BUILTIN_SOURCE_ID('note'), folder) as Array<{ id: string; path: string; digest: string }>;
+
+  const writeImportedNotes: WorkEntityStore['writeImportedNotes'] = (prepare, now = Date.now()) => db.transaction(() => {
+    const { inputs, updates, result, afterWrite } = prepare();
+    const notes = inputs.map(input => {
+      const saved = ensureNote(input, now);
+      if (!saved.created) throw new RpcError('resource_changed', 'An import destination changed. Review the folder again.', 409);
+      return saved.note;
+    });
+    const updated = updates.map(({ prior, body, source_extension_blob }) => ({
+      prior,
+      note: writeNote({
+        ...prior, body, source_extension_blob, expected_revision: noteEditRevision(prior),
+        updated_at: now, last_user_action_at: now,
+      }, now),
+    }));
+    afterWrite?.([...notes, ...updated.map(row => row.note)]);
+    return { notes, updated, result };
+  }).immediate();
+
+  const insertNoteTasks = (tasks: Array<TaskWriteInput & { id: string }>, now: number): Task[] => tasks.map(input => {
+    const saved = ensureTask(input, now);
+    if (!saved.created) throw new RpcError('resource_changed', 'A checklist task changed before saving. Review the note again.', 409);
+    return saved.task;
+  });
+
+  const writeNoteTasks: WorkEntityStore['writeNoteTasks'] = (prepare, now = Date.now()) => db.transaction(() => {
+    const { prior, body, tasks } = prepare();
+    if (!tasks.length) return { prior, note: prior, tasks: [] };
+    const written = insertNoteTasks(tasks, now);
+    const note = writeNote({ ...prior, body, expected_revision: noteEditRevision(prior), updated_at: now, last_user_action_at: now }, now);
+    return { prior, note, tasks: written };
+  }).immediate();
+
+  const createNoteChecklist: WorkEntityStore['createNoteChecklist'] = (requestId, requestHash, prepare, now = Date.now()) =>
+    db.transaction(() => {
+      const receipt = db.prepare<[string], { note_id: string | null; request_hash: string }>(
+        'SELECT note_id, request_hash FROM data_note_checklist_receipts WHERE request_id = ?',
+      ).get(requestId);
+      if (receipt) {
+        if (receipt.request_hash !== requestHash) throw new RpcError('resource_changed', 'This request already started another checklist.', 409);
+        const note = receipt.note_id ? readNote(receipt.note_id) : null;
+        if (!note || !noteHasLocalHistory(note)) throw new RpcError('not_found', 'The checklist created by this request is unavailable.', 404);
+        return { note, tasks: [], created: false };
+      }
+      const id = newId();
+      const { title, body, tasks } = prepare(id);
+      const saved = ensureNote({ id, source_id: RECUED_BUILTIN_SOURCE_ID('note'), title, body }, now);
+      if (!saved.created) throw new RpcError('resource_changed', 'The checklist destination changed. Try again.', 409);
+      const written = insertNoteTasks(tasks, now);
+      db.prepare('INSERT INTO data_note_checklist_receipts (request_id, note_id, request_hash) VALUES (?, ?, ?)')
+        .run(requestId, id, requestHash);
+      return { note: saved.note, tasks: written, created: true };
+    }).immediate();
+
   const ensureCommitment: WorkEntityStore['ensureCommitment'] = (input, now = Date.now()) => {
     validateCommitmentInput(input);
     if (input.id.length === 0) throw new WorkEntityValidationError('id is required', 'id');
@@ -5057,10 +5952,80 @@ export const createWorkEntityStore = (
       const plan = prepare(projectId);
       const project = writeProject({ ...plan.project, id: projectId }, now);
       const tasks = plan.tasks.map(input => writeTask(input, now));
+      const before = plan.linkedTask;
+      const link = before ? {
+        before, after: writeTask({ ...before, parent_project_id: project.id, updated_at: now }, now),
+      } : undefined;
       const result = { project_id: project.id, task_count: tasks.length };
       db.prepare('INSERT INTO project_copy_receipts VALUES (?,?,?,?)')
         .run(requestId, requestHash, project.id, tasks.length);
-      return { result, created: { project, tasks } };
+      return { result, created: { project, tasks, link } };
+    }).immediate();
+
+  const writeProjectReplan: WorkEntityStore['writeProjectReplan'] = (requestId, requestHash, prepare, now = Date.now()) =>
+    db.transaction(() => {
+      const prior = db.prepare(`SELECT request_hash, project_id, target_completion_at, task_count
+        FROM project_replan_receipts WHERE request_id = ?`).get(requestId) as
+        (ProjectReplanResult & { request_hash: string }) | undefined;
+      if (prior) {
+        const { request_hash, ...result } = prior;
+        if (request_hash !== requestHash) throw new RpcError('resource_changed', 'This save request was already used. Review the current dates again.', 409);
+        return { result };
+      }
+      const { project, target, tasks } = prepare();
+      const after = writeProject({ ...project, target_completion_at: target, updated_at: now, last_activity_at: now }, now);
+      const moved = tasks.map(({ before, due_at }) => ({
+        before, after: writeTask({ ...before, due_at, updated_at: now }, now),
+      }));
+      const result = { project_id: project.id, target_completion_at: target, task_count: moved.length };
+      db.prepare(`INSERT INTO project_replan_receipts
+        (request_id, request_hash, project_id, target_completion_at, task_count) VALUES (?, ?, ?, ?, ?)`)
+        .run(requestId, requestHash, result.project_id, result.target_completion_at, result.task_count);
+      return { result, writes: { before: project, after, tasks: moved } };
+    }).immediate();
+
+  const hasProjectCloseout: WorkEntityStore['hasProjectCloseout'] = address =>
+    db.prepare('SELECT 1 FROM project_closeout_receipts WHERE project_id=? AND project_created_at=? LIMIT 1')
+      .get(address.project_id, address.project_created_at) !== undefined;
+
+  const readProjectCloseout: WorkEntityStore['readProjectCloseout'] = (address, id) => {
+    const row = db.prepare(`
+      SELECT rowid,closed_at,record_json FROM project_closeout_receipts
+      WHERE project_id=? AND project_created_at=? ${id === undefined ? '' : 'AND request_id=?'}
+      ORDER BY closed_at DESC,rowid DESC LIMIT 1
+    `).get(address.project_id, address.project_created_at, ...(id === undefined ? [] : [id])) as
+      { rowid: number; closed_at: number; record_json: string } | undefined;
+    if (!row) return null;
+    const previous = db.prepare(`
+      SELECT request_id FROM project_closeout_receipts
+      WHERE project_id=? AND project_created_at=? AND (closed_at<? OR (closed_at=? AND rowid<?))
+      ORDER BY closed_at DESC,rowid DESC LIMIT 1
+    `).get(address.project_id, address.project_created_at, row.closed_at, row.closed_at, row.rowid) as
+      { request_id: string } | undefined;
+    const record = JSON.parse(row.record_json) as StoredProjectCloseout;
+    return { record, ...(previous ? { previous_id: previous.request_id } : {}) };
+  };
+
+  const writeProjectCloseout: WorkEntityStore['writeProjectCloseout'] = (requestId, requestHash, prepare) =>
+    db.transaction(() => {
+      const prior = db.prepare('SELECT request_hash,record_json FROM project_closeout_receipts WHERE request_id=?')
+        .get(requestId) as { request_hash: string; record_json: string } | undefined;
+      if (prior) {
+        if (prior.request_hash !== requestHash) throw new WorkEntityValidationError('This closeout request was already used.');
+        const saved = JSON.parse(prior.record_json) as StoredProjectCloseout;
+        return { receipt: saved.receipt };
+      }
+      const { project, tasks, record } = prepare();
+      const { closed_at: at, destination } = record.receipt;
+      const after = writeProject({ ...project, state: 'completed', updated_at: at, last_activity_at: at }, at);
+      const moved = tasks.map(before => {
+        if (!destination) throw new WorkEntityValidationError('Choose a destination for the tasks being moved.');
+        return { before, after: writeTask({ ...before, parent_project_id: destination.id, updated_at: at }, at) };
+      });
+      db.prepare(`INSERT INTO project_closeout_receipts
+        (request_id,request_hash,project_id,project_created_at,closed_at,record_json) VALUES (?,?,?,?,?,?)`)
+        .run(requestId, requestHash, project.id, project.created_at, at, JSON.stringify(record));
+      return { receipt: record.receipt, writes: { before: project, after, tasks: moved } };
     }).immediate();
 
   const ensureBooking: WorkEntityStore['ensureBooking'] = (input, now = Date.now()) => {
@@ -5075,11 +6040,22 @@ export const createWorkEntityStore = (
   };
   const store: WorkEntityStore = {
     listBodyLinkOwners: query => workBodyLinkOwners(db, query),
+    listDeletedWork,
+    moveWorkToDeleted,
+    restoreDeletedWork,
     summarizeContactRelationships,
     writeTask,
+    listTaskEventDeadlines,
+    listCalendarFollowUps,
+    calendarMeetingNotes: createCalendarMeetingNoteLinks(db),
+    reconcileTaskEventDeadline: reconcileTaskEventDeadline.immediate,
+    setTaskChecklistChecked,
+    listLocalTaskDependents,
+    writeTaskDeadlineReview,
     taskRepeats,
     ensureTask,
     readTask,
+    taskDuplicates: createTaskDuplicateStore(db, { readTask, getSource, findCrossSourceTaskCandidates }),
     listTasks,
     findTask,
     deleteTask,
@@ -5087,7 +6063,18 @@ export const createWorkEntityStore = (
     walkByTaskId,
     findCrossSourceTaskCandidates,
     writeNote,
+    listNoteVersions,
+    bindNoteVersionFiles: files => { noteVersionFiles = files; },
+    previewNoteVersion,
+    restoreNoteVersion: restoreNoteVersion.immediate,
+    noteProcedures: createNoteProcedureStore(db, readNote),
+    appendSharedNote,
+    appendSavedNote,
     ensureNote,
+    listMarkdownImportOrigins,
+    writeImportedNotes,
+    writeNoteTasks,
+    createNoteChecklist,
     readNote,
     listNotes,
     findNote,
@@ -5100,19 +6087,27 @@ export const createWorkEntityStore = (
     ensureCommitment,
     readCommitment,
     listCommitments,
+    listTaskCommitmentBlockers,
     findCommitment,
     deleteCommitment,
     countCommitments,
     writeAsset, ensureAsset, dryRun, readAsset, readAssets, readAssetEffective, readAssetsEffective,
     hasDefaultAssetProjection() { return this.readAssetEffective === readAssetEffective && this.readAssetsEffective === readAssetsEffective; },
-    listAssets, assetCandidates, countAssets, listHouseholdAssets, listAssetsWithHolder, deleteAsset, walkByAssetId, walkAssetsForClassUpdates, walkAssetsForEvidenceRefresh,
+    listAssets, listAssetIdsOnLoan, assetCandidates, countAssets, listHouseholdAssets, listAssetsWithHolder, deleteAsset, walkByAssetId, walkAssetsForClassUpdates, walkAssetsForEvidenceRefresh,
     listAssetChildren: id => (db.prepare(`SELECT * FROM ${ASSET_TABLE} WHERE belongs_to=? AND deleted_at IS NULL ORDER BY id`).all(id) as AssetRow[]).map(rowToAsset),
+    listPursuitTasks,
     bindAssetObservations, moveAssetObservations, listAssetObservationBindings, listAssetObservationBindingsForAssets, allowAssetAutomaticUpdates, assetObservationHandoffs, writeAssetObservations, assetReadingHistory, assetReadingHistories, withAssetReadingHistories, assetReadingAt, recordAttributeReading, addAssetEvidence,
+    readingCorrections,
     pendingAssetRetirements, acknowledgeAssetRetirement,
     writeBooking,
+    receptionBookingHosts,
     ensureBooking,
     readBooking,
     listBookings,
+    listConfirmedBookingOverlaps,
+    listReceptionBookingBusy,
+    listUnassignedReceptionBookingBusy,
+    listReceptionConfirmedBookings,
     findBooking,
     deleteBooking,
     countBookings,
@@ -5134,7 +6129,13 @@ export const createWorkEntityStore = (
     readBySourceIdentity,
     countByKind,
     readSnapshot: read => db.transaction(read).deferred(),
+    projectDatePlans: createProjectDatePlanStore(db),
+    changeProjectWorkHold,
     writeProjectCopy,
+    writeProjectReplan,
+    hasProjectCloseout,
+    readProjectCloseout,
+    writeProjectCloseout,
     listByKind,
     listRecordIdentitiesForSource,
     searchIdsByText,

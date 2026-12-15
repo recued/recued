@@ -39,6 +39,16 @@ export const WAITED_CALLS_CONTEXT_LEAD =
   + 'did run, after its wait. Their results are not shown here.';
 
 const stateText = (call: ChatToolCallRecord): string | null => {
+  // D-410 ruling 22 — a call that waited for a colleague: their wait, their no or their silence, never the owner's.
+  if (call.colleague !== undefined) {
+    const check = `"${call.colleague.name}"`;
+    if (call.state === 'held') return `still waiting for a colleague's approval (${check})`;
+    if (call.state === 'failed' && call.denied === true) {
+      return call.colleague.answer === 'withdrawn' ? `did not run, the owner stopped waiting for ${check}`
+        : `did not run, the colleague asked for ${check} said no`;
+    }
+    if (call.state === 'failed' && call.expired === true) return `did not run, no answer came in time for ${check}`;
+  }
   switch (call.state) {
     case 'held': return 'still waiting';
     case 'succeeded': return 'went ahead and finished';

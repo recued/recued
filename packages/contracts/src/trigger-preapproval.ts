@@ -27,6 +27,7 @@ import {
   RECIPIENT_SOURCES, isRecipientSource, type WriteRecipients,
 } from './ai-decided-writes.js';
 import { executionSourceContractId, type ExecutionSource } from './commits.js';
+import { aiAutomationOf } from './ai-automation-grid.js';
 import { OWNER_CONTRACT_ID } from './contract-definition.js';
 import { tier1CallTitle } from './grant-switch-guide.js';
 import type { RiskTier } from './ingredient.js';
@@ -398,6 +399,9 @@ export const triggeredRunOf = (source: ExecutionSource | undefined): TriggeredRu
   }
   if (source.channel === 'reactive') {
     if (source.actor !== 'system' || !owners) return undefined;
+    // D-410 slice 1a — a run inside an AI automation is no trigger's to pre-approve: its grid's cell
+    // decides, and no standing permission stands in for it (§15.2), so none is matched or offered.
+    if (aiAutomationOf(source) !== undefined) return undefined;
     if (isId(source.trigger_id)) return { trigger: { kind: 'event_trigger', trigger_id: source.trigger_id } };
     // Only a timer's own tick: a dish another reactive run carried names no auto-run.
     return source.event_kind === 'auto_run_tick' && isId(source.dish_id)

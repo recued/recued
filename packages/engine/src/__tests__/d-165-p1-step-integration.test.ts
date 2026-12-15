@@ -174,6 +174,31 @@ describe('D-165 P1 — catalog-form step routes through the gateway', () => {
     expect(executorCalls).toHaveLength(0);
   });
 
+  it('checks live arguments against the recovered approval before dispatch', async () => {
+    const { ctx, executorCalls } = makeCtx({ allowed: ['email.compose'] });
+    ctx.resumeFrom = {
+      gated_step_id: 'send',
+      approval_recovery: true,
+      approved_target: {
+        ingredient_slug: 'hubspot-catalog', operation_id: 'recued-core/hubspot.email.compose', connection_name: 'my-hubspot',
+      },
+    };
+    const values = ctx.stores.step as Record<string, unknown>;
+    values.send = { input: { 'body.subject': 'Reviewed subject' } };
+    ctx.stores.config!.subject = 'Changed subject';
+    const result = await runStep({
+      id: 'send',
+      ingredient: 'hubspot-catalog',
+      connection: '{{config.hs}}',
+      input: { operation: 'email.compose', args: { 'body.subject': '{{config.subject}}' } },
+    }, ctx);
+    expect(result.error).toMatchObject({
+      code: 'RECIPE_VALIDATION_FAILED',
+      message: expect.stringContaining('arguments changed'),
+    });
+    expect(executorCalls).toEqual([]);
+  });
+
   it('threads ingredient_version into catalog manifest lookup', async () => {
     const { ctx, executorCalls } = makeCtx({ allowed: ['deal.read'] });
     const lookups: Array<{ slug: string; version: number | undefined }> = [];

@@ -309,6 +309,31 @@ describe('a quoted word of a hidden value in a tool\'s own words reads as its al
     expect(sent).toContain('No email holds \\"renewal\\".');
   });
 
+  it('preserves literal cells in serialized browser data while masking links and quoted prose', async () => {
+    const { send } = world([]);
+    const id = 'ED9Z';
+    const link = 'https://reports.example/editions/' + id;
+    const archive = 'https://archive.example/record';
+    const value = JSON.stringify({ rows: [[id, 180, null, link, archive]], note: 'The lookup quoted "' + id + '".' })
+      .replace(archive, '\\u0068' + archive.slice(1));
+    const observation = { kind: 'string', data_ref: 'data:34e13a20-e08e-45f1-a24e-29b202b4c14a', value };
+    const result = {
+      recipe_id: 'act-on-web-page',
+      output: { render: [{ type: 'json', data: { url: link, data: [observation] } }] },
+    };
+    const tool = { ...call('recued-core/act-on-web-page', {}, result), tier: 2 };
+    const { packet, sent } = await send({ user_message: 'Compare the captured rows.', prior_tool_calls: [tool] });
+    const [scanned] = packet.prior_tool_calls as [{ result: typeof result }];
+    const { data } = scanned.result.output.render[0]!;
+    expect(data.url).toMatch(/^pii\.Url\d+$/u);
+    expect(sent).not.toContain(link);
+    expect(sent).not.toContain(archive);
+    expect(JSON.parse(data.data[0]!.value)).toEqual({
+      rows: [[id, 180, null, data.url, expect.stringMatching(/^pii\.Url\d+$/u)]],
+      note: 'The lookup quoted "' + data.url + '".',
+    });
+  });
+
   it('names a closest spelling that is a word of a known name, and keeps what the owner typed', async () => {
     const { send } = world([ORLA]);
     const { sent } = await send({

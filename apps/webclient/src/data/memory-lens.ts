@@ -1,6 +1,6 @@
 /** D-198 Memory lens — the transparent, origin-tagged memory feed rendered
  *  inside `#data` under the Data | Memory lens switch, plus (Slice 2) the
- *  owner CRUD surface: an "Add memory" compose form, per-row edit / delete for
+ *  owner CRUD surface: an "Add memory" compose form, reader actions for
  *  your OWN (`user_self`) entries, and a detail view that lazy-loads the full
  *  body via `memory.get`.
  *
@@ -133,6 +133,7 @@ export const MEMORY_IMPORT_DISCARD_KEEP_ATTR =
 export const MEMORY_IMPORT_DISCARD_COMMIT_ATTR =
   'data-recued-memory-import-discard-commit';
 export const MEMORY_EXPORT_ACTION = 'memory-export';
+export const MEMORY_TOOLS_ACTION = 'memory-tools';
 export const MEMORY_ROW_ID_ATTR = 'data-memory-id';
 export const MEMORY_FIELD_ATTR = 'data-memory-field';
 // D-336 slice E — the relationship beside a note's summary.
@@ -317,6 +318,8 @@ export interface MemoryLensProps {
   /** Slice 2 — the open detail view (absent = the feed list). */
   detail?: MemoryDetailState | null;
   desktopReader?: boolean;
+  canOpen?: boolean;
+  toolsOpen?: boolean;
   /** Slice 3 — the open import panel (absent/closed = the feed list). */
   importPanel?: MemoryImportState;
   /** Local review shown before populated import JSON is discarded. */
@@ -390,16 +393,16 @@ const formatBytes = (bytes: number): string => {
 
 type MemoryActionTarget = Pick<
   MemoryListEntry,
-  'memory_id' | 'origin_actor' | 'kind' | 'summary'
+  'memory_id' | 'origin_actor' | 'kind' | 'summary' | 'redacted'
 > & {
   body_preview?: string;
   body?: string;
 };
 
 const memoryActionSubject = (entry: MemoryActionTarget): string => {
-  const visible = entry.summary?.trim()
+  const visible = !entry.redacted && (entry.summary?.trim()
     || entry.body_preview?.trim()
-    || entry.body?.trim()
+    || entry.body?.trim())
     || `${ORIGIN_LABEL[entry.origin_actor] ?? String(entry.origin_actor)} ${entry.kind}`;
   const compact = visible.replace(/\s+/g, ' ');
   return compact.length > 80 ? `${compact.slice(0, 79)}…` : compact;
@@ -449,7 +452,7 @@ export const MEMORY_CLAIM_LINE_END_ATTR = 'data-memory-claim-end-is';
  *  the same record or the same words (§9), so a name never matches the contact of that name
  *  in code: the owner sees which it is and links it. Each says what it is, never by colour
  *  alone. */
-const claimLineEnd = (end: MemoryClaimEnd): string => {
+const claimLineEnd = (end: MemoryClaimEnd, link: boolean): string => {
   if ('text' in end) {
     return `<span class="memory-claim-tag memory-claim-tag--words" ${MEMORY_CLAIM_LINE_END_ATTR}="words">“${e(end.text)}”`
       + '<span class="memory-claim-tag-kind">not linked</span></span>';
@@ -458,15 +461,16 @@ const claimLineEnd = (end: MemoryClaimEnd): string => {
   if ('asset_id' in end) {
     // D-336 (spec §45) — a thing's tag opens its page in Yours, which reads a thing by the id it
     // keeps for it: a claim's qualified id holds it when the thing is Recued's own.
-    const local = localAssetIdOf(end.asset_id);
+    const local = link ? localAssetIdOf(end.asset_id) : undefined;
     const [open, close] = local === undefined ? ['<span', '</span>'] : ['<a', '</a>'];
     return `${open} class="memory-claim-tag memory-claim-tag--record" ${MEMORY_CLAIM_LINE_END_ATTR}="asset"`
       + `${local === undefined ? '' : ` href="${e(serializeShellRoute('yours', 'asset', local))}"`}>${e(end.name)}`
       + `<span class="memory-claim-tag-kind">thing you own</span>${close}`;
   }
   // A contact's tag opens its page, by the contact's id, which the page looks up (D-325).
-  return `<a class="memory-claim-tag memory-claim-tag--record" ${MEMORY_CLAIM_LINE_END_ATTR}="contact" `
-    + `href="${e(serializeShellRoute('data', 'contact', end.contact_id))}">${e(end.name)}<span class="memory-claim-tag-kind">contact</span></a>`;
+  const contact = link ? 'a' : 'span';
+  return `<${contact} class="memory-claim-tag memory-claim-tag--record" ${MEMORY_CLAIM_LINE_END_ATTR}="contact"`
+    + `${link ? ` href="${e(serializeShellRoute('data', 'contact', end.contact_id))}"` : ''}>${e(end.name)}<span class="memory-claim-tag-kind">contact</span></${contact}>`;
 };
 
 /** The id the Yours page reads a thing by, from the qualified id a claim stores: only a thing
@@ -481,11 +485,12 @@ const localAssetIdOf = (id: string): string | undefined => {
 };
 
 /** D-336 slice T — a note's relationship under its summary, in the list and the detail. */
-const claimLine = (entry: Pick<MemoryListEntry, 'claim'>): string =>
-  entry.claim === undefined
-    ? ''
-    : `<p class="memory-row-claim" ${MEMORY_CLAIM_LINE_ATTR}>${claimLineEnd(entry.claim.subject)} `
-      + `<span class="memory-claim-relation">${e(entry.claim.relation)}</span> ${claimLineEnd(entry.claim.object)}</p>`;
+const claimLine = (entry: Pick<MemoryListEntry, 'claim'>, link = true): string => {
+  if (entry.claim === undefined) return '';
+  const tag = link ? 'p' : 'span';
+  return `<${tag} class="memory-row-claim" ${MEMORY_CLAIM_LINE_ATTR}>${claimLineEnd(entry.claim.subject, link)} `
+    + `<span class="memory-claim-relation">${e(entry.claim.relation)}</span> ${claimLineEnd(entry.claim.object, link)}</${tag}>`;
+};
 
 /** D-336 slice T — under the detail's relationship, how to link a name in words, for a note the
  *  owner can change: their own by Edit, an AI's by Replace, which keeps its relationship. Only
@@ -621,7 +626,7 @@ const renderFilterChip = (
         : ''}</button>`;
 };
 
-/** The inline Delete / Hide-from-AI confirm, in a row or the detail view (`btnClass`).
+/** The selected entry’s Delete or Hide from AI confirmation.
  *
  *  D-198 §13 — on an agent's note an agent has saved twice or more (`deleteSaves`), it
  *  asks whether to mark it wrong instead, and its buttons say what each does: Mark it
@@ -629,7 +634,6 @@ const renderFilterChip = (
 const renderRemoveConfirm = (
   entry: MemoryListEntry | MemoryGetResponse,
   act: RemoveAct,
-  btnClass: 'memory-row-btn' | 'memory-btn',
   actionAttr: string,
   deletingId: string | undefined,
   deleteError: string | undefined,
@@ -641,7 +645,7 @@ const renderRemoveConfirm = (
   const deleting = deletingId === entry.memory_id;
   const saves = deleteSaves !== undefined && isRevocableEntry(entry) ? deleteSaves : undefined;
   const markWrong = saves !== undefined
-    ? `<button type="button" class="${btnClass}"
+    ? `<button type="button" class="memory-btn"
           ${actionAttr}="${MEMORY_REVOKE_ACTION}" ${idAttr}${deleting || locked
             ? ' aria-disabled="true"'
             : ''} aria-label="${actionName('Mark it wrong')}">Mark it wrong</button>`
@@ -651,7 +655,7 @@ const renderRemoveConfirm = (
     ? `<span class="memory-row-confirm-question">${e(memoryDeleteSavesPrompt(saves))}</span>`
     : e(act.prompt);
   return `<span class="memory-row-confirm">${prompt}
-        ${markWrong}<button type="button" class="${btnClass} ${btnClass}--danger"
+        ${markWrong}<button type="button" class="memory-btn memory-btn--danger"
           ${actionAttr}="${MEMORY_DELETE_CONFIRM_ACTION}" ${idAttr}${deleting
             ? ' aria-disabled="true" aria-busy="true"'
             : locked
@@ -661,7 +665,7 @@ const renderRemoveConfirm = (
               : saves !== undefined ? act.aria : `Confirm ${act.verb} ${act.noun}`)}">${deleting
                 ? act.progress
                 : saves !== undefined ? act.button : 'Confirm'}</button>
-        <button type="button" class="${btnClass}"
+        <button type="button" class="memory-btn"
           ${actionAttr}="${MEMORY_DELETE_CANCEL_ACTION}" ${idAttr}${deleting || locked
             ? ' aria-disabled="true"'
             : ''} aria-label="${actionName(`Cancel ${act.verb} ${act.noun}`)}">Cancel</button>
@@ -687,195 +691,82 @@ const renderMemoryRunLink = (
     })
   : '';
 
-/** The per-row action foot: the audit run link, a "View" affordance for rows
- *  carrying a full body, and — when writes are wired (§3) — Edit + Delete on the
- *  memories the owner WROTE, Replace + Delete on an agent's note (§12/§13), and
- *  Hide from AI on the record of a run, the owner's own runs included
- *  (`removeActFor`). All destructive actions are an inline two-step confirm. A row
- *  that is ALREADY removed keeps its run link, Restore on an agent's forget, and
- *  Delete on a note hidden before Delete existed. */
-const renderRowFoot = (
-  entry: MemoryListEntry,
-  actionAttr: string,
-  runHref: (id: string) => string,
-  pendingDeleteId: string | undefined,
-  deletingId: string | undefined,
-  deleteError: string | undefined,
-  openingEditId: string | undefined,
-  editError: { memoryId: string; message: string } | undefined,
-  canWrite: boolean,
-  locked: boolean,
-  restoringId: string | undefined,
-  restoreError: { memoryId: string; message: string } | undefined,
-  checkingDeleteId: string | undefined,
-  deleteSaves: MemoryDeleteSaves | undefined,
-  selected: boolean,
-): string => {
-  const isOwn = isOwnMemoryEntry(entry);
-  const isRedacted = entry.redacted === true;
-  const idAttr = `${MEMORY_ROW_ID_ATTR}="${e(entry.memory_id)}"`;
-  const actionName = (label: string): string => memoryActionName(label, entry);
-  const act = removeActFor(entry);
-  const confirmRemove = (): string =>
-    renderRemoveConfirm(entry, act, 'memory-row-btn', actionAttr, deletingId, deleteError, locked, deleteSaves);
-  const removeButton = (held: boolean): string => {
-    const checking = checkingDeleteId === entry.memory_id;
-    return `<button type="button" class="memory-row-btn memory-row-btn--danger" ${actionAttr}="${MEMORY_DELETE_ACTION}" ${idAttr}${checking
-      ? ' aria-disabled="true" aria-busy="true"'
-      : held || locked
-        ? ' aria-disabled="true"'
-        : ''} aria-label="${actionName(checking ? `Checking… ${act.noun}` : act.aria)}">${checking ? 'Checking…' : act.button}</button>`;
-  };
+const renderMemoryActions = (entry: MemoryGetResponse, props: MemoryLensProps): string => {
+  const { actionAttr, runHref, deletingId, deleteError, deleteSaves, editError, restoreError } = props;
+  const id = entry.memory_id;
+  const locked = props.deletingId !== undefined || props.restoringId !== undefined || props.openingEditId !== undefined;
+  const opening = props.openingEditId === id;
+  const restoring = props.restoringId === id;
+  const idAttr = `${MEMORY_ROW_ID_ATTR}="${e(id)}"`;
+  const button = (action: string, label: string, accessibleName = label, busy = false, danger = false) =>
+    `<button type="button" class="memory-btn${danger ? ' memory-btn--danger' : ''}" ${actionAttr}="${action}" ${idAttr}
+        aria-label="${memoryActionName(accessibleName, entry)}"${busy || locked ? ' aria-disabled="true"' : ''}${busy ? ' aria-busy="true"' : ''}>${e(label)}</button>`;
   const runLink = renderMemoryRunLink(entry, actionAttr, runHref, locked);
-  if (isRedacted) {
-    // D-198 §10 — an entry an AGENT forgot can be restored; the owner's own
-    // redaction cannot (nothing left to act on).
-    const restoring = restoringId === entry.memory_id;
-    const restore = canWrite && entry.forgotten_by !== undefined
-      ? `<button type="button" class="memory-row-btn" ${actionAttr}="${MEMORY_RESTORE_ACTION}" ${idAttr}${restoring
-        ? ' aria-disabled="true" aria-busy="true"'
-        : locked
-          ? ' aria-disabled="true"'
-          : ''} aria-label="${actionName(restoring ? 'Restoring… memory' : 'Restore memory')}">${restoring ? 'Restoring…' : 'Restore'}</button>${
-        restoreError?.memoryId === entry.memory_id
-          ? `<span class="memory-row-restore-error" role="alert">${e(restoreError.message)}</span>`
-          : ''}`
-      : '';
-    // §13 — a note hidden before Delete existed still has its text on the server.
-    const erase = canWrite && isHiddenNoteStillOnServer(entry)
-      ? (pendingDeleteId === entry.memory_id ? confirmRemove() : removeButton(false))
-      : '';
-    const inner = `${runLink}${restore}${erase}`;
-    return inner.length > 0 ? `<div class="memory-row-foot">${inner}</div>` : '';
+  if (!props.canWrite) return runLink;
+  const act = removeActFor(entry);
+  if (props.pendingDeleteId === id) {
+    return renderRemoveConfirm(entry, act, actionAttr, deletingId, deleteError, locked, deleteSaves);
   }
-  const openBtn =
-    entry.has_body === true
-      ? `<button type="button" class="memory-row-btn" ${actionAttr}="${MEMORY_OPEN_ACTION}" ${idAttr}${locked
-        ? ' aria-disabled="true"'
-        : ''}${selected ? ' aria-current="true"' : ''} aria-label="${actionName('View memory')}">View</button>`
-      : '';
-  let controls = '';
-  if (canWrite) {
-    if (pendingDeleteId === entry.memory_id) {
-      controls = confirmRemove();
-    } else if (isOwn) {
-      const openingEdit = openingEditId === entry.memory_id;
-      controls = `<button type="button" class="memory-row-btn"
-          ${actionAttr}="${MEMORY_EDIT_ACTION}" ${idAttr}${openingEdit
-            ? ' aria-disabled="true" aria-busy="true"'
-            : locked
-              ? ' aria-disabled="true"'
-            : ''} aria-label="${actionName(openingEdit ? 'Opening… memory' : 'Edit memory')}">${openingEdit ? 'Opening…' : 'Edit'}</button>
-        ${removeButton(openingEdit)}
-        ${editError?.memoryId === entry.memory_id
-          ? `<span class="memory-row-edit-error" role="alert">${e(editError.message)}</span>`
-          : ''}`;
-    } else {
-      // Others' rows, and the record of any run (yours too), cannot be edited (§3).
-      // An agent's note can be replaced with your own version (§12), which opens
-      // the form the way Edit does, or deleted (§13); a run is hidden from AI.
-      const replaceable = isReplaceableEntry(entry);
-      const openingReplace = replaceable && openingEditId === entry.memory_id;
-      const replace = replaceable
-        ? `<button type="button" class="memory-row-btn"
-          ${actionAttr}="${MEMORY_REPLACE_ACTION}" ${idAttr}${openingReplace
-            ? ' aria-disabled="true" aria-busy="true"'
-            : locked
-              ? ' aria-disabled="true"'
-            : ''} aria-label="${actionName(openingReplace ? 'Opening… memory' : 'Replace memory')}">${openingReplace ? 'Opening…' : 'Replace'}</button>`
-        : '';
-      // §13 — Revoke a live, current agent note; Un-revoke one you revoked. One click
-      // each, sharing Restore's in-flight slot.
-      const isRevoked = entry.revoked_at !== undefined;
-      const toggle = isRevoked || replaceable
-        ? (() => {
-            const busy = restoringId === entry.memory_id;
-            const [action, label, progress] = isRevoked
-              ? [MEMORY_UNREVOKE_ACTION, 'Un-revoke', 'Un-revoking…']
-              : [MEMORY_REVOKE_ACTION, 'Revoke', 'Revoking…'];
-            return `<button type="button" class="memory-row-btn" ${actionAttr}="${action}" ${idAttr}${busy
-              ? ' aria-disabled="true" aria-busy="true"'
-              : openingReplace || locked
-                ? ' aria-disabled="true"'
-                : ''} aria-label="${actionName(busy ? `${progress} memory` : `${label} memory`)}">${busy ? progress : label}</button>${
-              restoreError?.memoryId === entry.memory_id
-                ? `<span class="memory-row-restore-error" role="alert">${e(restoreError.message)}</span>`
-                : ''}`;
-          })()
-        : '';
-      controls = `${replace}${toggle}${removeButton(openingReplace)}${
-        replaceable && editError?.memoryId === entry.memory_id
-          ? `<span class="memory-row-edit-error" role="alert">${e(editError.message)}</span>`
-          : ''}`;
-    }
+
+  const checking = props.checkingDeleteId === id;
+  const remove = button(MEMORY_DELETE_ACTION, checking ? 'Checking…' : act.button,
+    checking ? `Checking… ${act.noun}` : act.aria, checking, true);
+  const actionError = restoreError?.memoryId === id
+    ? `<span class="memory-row-restore-error" role="alert">${e(restoreError.message)}</span>` : '';
+  if (entry.redacted) {
+    // An agent's forget is reversible. A legacy hidden note can still be erased.
+    const restore = entry.forgotten_by !== undefined && entry.deleted_at === undefined
+      ? button(MEMORY_RESTORE_ACTION, restoring ? 'Restoring…' : 'Restore',
+        restoring ? 'Restoring… memory' : 'Restore memory', restoring) : '';
+    return `${runLink}${restore}${isHiddenNoteStillOnServer(entry) ? remove : ''}${actionError}`;
   }
-  const inner = `${runLink}${openBtn}${controls}`;
-  return inner.length > 0 ? `<div class="memory-row-foot">${inner}</div>` : '';
+
+  const own = isOwnMemoryEntry(entry);
+  const replaceable = isReplaceableEntry(entry);
+  const edit = own || replaceable ? button(own ? MEMORY_EDIT_ACTION : MEMORY_REPLACE_ACTION,
+    opening ? 'Opening…' : own ? 'Edit' : 'Replace',
+    opening ? 'Opening… memory' : own ? 'Edit memory' : 'Replace memory', opening) : '';
+  const revoked = entry.revoked_at !== undefined;
+  const revokeLabel = revoked ? 'Un-revoke' : 'Revoke';
+  const revoke = !own && (revoked || replaceable)
+    ? button(revoked ? MEMORY_UNREVOKE_ACTION : MEMORY_REVOKE_ACTION,
+      restoring ? (revoked ? 'Un-revoking…' : 'Revoking…') : revokeLabel, `${revokeLabel} memory`, restoring) : '';
+  return `${runLink}${edit}${revoke}${remove}${editError?.memoryId === id
+    ? `<span class="memory-row-edit-error" role="alert">${e(editError.message)}</span>` : ''}${actionError}`;
 };
 
 const renderRow = (
   entry: MemoryListEntry,
-  now: number,
-  actionAttr: string,
-  runHref: (id: string) => string,
-  pendingDeleteId: string | undefined,
-  deletingId: string | undefined,
-  deleteError: string | undefined,
-  openingEditId: string | undefined,
-  editError: { memoryId: string; message: string } | undefined,
-  canWrite: boolean,
+  props: MemoryLensProps,
   locked: boolean,
-  restoringId: string | undefined,
-  restoreError: { memoryId: string; message: string } | undefined,
-  checkingDeleteId: string | undefined,
-  deleteSaves: MemoryDeleteSaves | undefined,
   selected: boolean,
 ): string => {
-  const summary = entry.summary ?? '';
-  const bodyPreview = entry.body_preview ?? '';
-  // The summary (the author's short label) leads; the body preview rides below
-  // when a distinct summary occupies the title. A row with only a body shows
-  // that body as the primary line (no summary to headline it).
-  const primary = summary.length > 0 ? summary : bodyPreview;
-  const secondary = summary.length > 0 && bodyPreview.length > 0 ? bodyPreview : '';
-  const isRedacted = entry.redacted === true;
-  const size = !isRedacted && entry.size_bytes !== undefined ? formatBytes(entry.size_bytes) : '';
-  const when = formatRelativeTime(entry.event_at ?? entry.ts, now);
-  // A redacted row still displays (transparency, §3) — origin / kind / time
-  // stay; its content is replaced with a muted "Redacted" marker.
-  const bodyLines = isRedacted
-    ? `<p class="memory-row-redacted">${e(removedNote(entry, now))}</p>`
-    : `${primary ? `<p class="memory-row-title">${e(primary)}</p>` : ''}${
-        secondary ? `<p class="memory-row-preview">${e(secondary)}</p>` : ''}${claimLine(entry)}${revisionNote(entry)}${revokedNote(entry, now)}${contradictsNote(entry)}`;
-  return `<li class="memory-row${isRedacted ? ' is-redacted' : ''}${selected ? ' is-selected' : ''}" data-origin="${e(entry.origin_actor)}">
-    <div class="memory-row-head">
+  const canOpen = props.canOpen !== false;
+  const summary = entry.summary?.trim();
+  const preview = entry.redacted ? removedNote(entry, props.now) : summary ? entry.body_preview?.trim() : undefined;
+  const title = !entry.redacted && (summary || entry.body_preview?.trim()) || memoryActionSubject(entry);
+  const when = formatRelativeTime(entry.event_at ?? entry.ts, props.now);
+  const content = `<span class="memory-row-copy">
+      <span class="memory-row-title">${e(title)}</span>
+      ${preview && preview !== title ? `<span class="memory-row-preview${entry.redacted ? ' memory-row-redacted' : ''}">${e(preview)}</span>` : ''}
+      ${entry.redacted ? '' : claimLine(entry, false)}
+    </span>
+    <span class="memory-row-head">
       ${renderMemoryOrigin(entry)}
       <span class="memory-row-kind">${e(entry.kind)}</span>
-      ${size ? `<span class="memory-row-size">${e(size)}</span>` : ''}
-      <span class="memory-row-time">${e(when)}</span>
-    </div>
-    ${bodyLines}
-    ${renderRowFoot(
-      entry,
-      actionAttr,
-      runHref,
-      pendingDeleteId,
-      deletingId,
-      deleteError,
-      openingEditId,
-      editError,
-      canWrite,
-      locked,
-      restoringId,
-      restoreError,
-      checkingDeleteId,
-      deleteSaves,
-      selected,
-    )}
+      ${when ? `<span class="memory-row-time">${e(when)}</span>` : ''}
+    </span>`;
+  return `<li class="memory-row${entry.redacted ? ' is-redacted' : ''}${selected ? ' is-selected' : ''}" data-origin="${e(entry.origin_actor)}">
+    ${canOpen
+      ? `<button type="button" class="memory-row-open" ${props.actionAttr}="${MEMORY_OPEN_ACTION}"
+        ${MEMORY_ROW_ID_ATTR}="${e(entry.memory_id)}" aria-label="${memoryActionName('View memory', entry)}"${locked
+          ? ' aria-disabled="true"' : ''}${selected ? ' aria-current="true"' : ''}>${content}</button>`
+      : `<div class="memory-row-static">${content}</div>${renderMemoryRunLink(entry, props.actionAttr, props.runHref, locked)}`}
+    ${entry.redacted ? '' : `${revisionNote(entry)}${revokedNote(entry, props.now)}${entry.contradicts?.length
+      ? `<p class="memory-row-revision">Contradicts another entry</p>` : ''}`}
   </li>`;
 };
 
-/** D-336 slice E — what a relationship is for, said where the owner adds one. */
 export const MEMORY_CLAIM_HINT =
   'Also say the fact as a relationship, such as Mia, daughter of, Dana. Then it matches however it was worded.';
 
@@ -1138,99 +1029,50 @@ const renderImportPanel = (
 };
 
 /** The detail view — full body (lazy `memory.get`), + Edit/Delete for own rows. */
-const renderDetail = (
-  detail: MemoryDetailState,
-  props: MemoryLensProps,
-  inline: boolean,
-): string => {
-  const { actionAttr, canWrite, checkingDeleteId, deleteError, deleteSaves, deletingId,
-    editError, now, openingEditId, pendingDeleteId, runHref } = props;
-  const back = `<button type="button" class="memory-btn" ${actionAttr}="${MEMORY_DETAIL_CLOSE_ACTION}">${inline ? 'Close reader' : '← Back'}</button>`;
-  let title = 'Memory detail';
-  let body: string;
+const renderDetail = (detail: MemoryDetailState, props: MemoryLensProps, inline: boolean): string => {
+  const entry = detail.entry;
+  const title = entry && !entry.redacted ? entry.summary?.trim() || memoryActionSubject(entry) : 'Memory detail';
+  const busy = props.deletingId !== undefined || props.restoringId !== undefined || props.openingEditId !== undefined;
+  const back = `<button type="button" class="memory-btn memory-reader-close" ${props.actionAttr}="${MEMORY_DETAIL_CLOSE_ACTION}"${busy
+    ? ' aria-disabled="true"' : ''}>${inline ? 'Close reader' : '← Back'}</button>`;
+  const actions = entry ? renderMemoryActions(entry, props) : '';
+  const metadata = entry ? `<div class="memory-detail-head">
+      ${renderMemoryOrigin(entry)}
+      <span class="memory-row-kind">${e(entry.kind)}</span>
+      <span class="memory-row-time">${e(formatRelativeTime(entry.event_at ?? entry.ts, props.now))}</span>
+      ${!entry.redacted && entry.size_bytes !== undefined ? `<span class="memory-row-size">${e(formatBytes(entry.size_bytes))}</span>` : ''}
+    </div>` : '';
+  let content: string;
   if (detail.error !== undefined) {
-    body = `<p class="memory-lens-error" role="alert">${e(detail.error)}</p>`;
-  } else if (detail.loading || detail.entry === undefined) {
-    body = `<p class="memory-lens-loading">Loading memory…</p>`;
+    content = `<div class="memory-detail-error">
+      <p class="memory-lens-error" role="alert">${e(detail.error)}</p>
+      <button type="button" class="memory-btn" ${props.actionAttr}="${MEMORY_OPEN_ACTION}"
+        ${MEMORY_ROW_ID_ATTR}="${e(detail.memory_id)}">Retry reading memory</button>
+    </div>`;
+  } else if (!entry) {
+    content = '<p class="memory-lens-loading" role="status">Loading memory…</p>';
+  } else if (entry.redacted) {
+    content = `<p class="memory-row-redacted">${e(removedNote(entry, props.now))}</p>`;
   } else {
-    const entry = detail.entry;
-    const when = formatRelativeTime(entry.event_at ?? entry.ts, now);
-    const isOwn = isOwnMemoryEntry(entry);
-    const isRedacted = entry.redacted === true;
-    const readerTitle = inline && !isRedacted ? entry.summary?.trim() : undefined;
-    if (readerTitle) title = readerTitle;
-    const idAttr = `${MEMORY_ROW_ID_ATTR}="${e(entry.memory_id)}"`;
-    const actionName = (label: string): string => memoryActionName(label, entry);
-    const act = removeActFor(entry);
-    let controls = '';
-    if (canWrite && !isRedacted) {
-      if (pendingDeleteId === entry.memory_id) {
-        controls = renderRemoveConfirm(entry, act, 'memory-btn', actionAttr, deletingId, deleteError, false, deleteSaves);
-      } else if (isOwn) {
-        const openingEdit = openingEditId === entry.memory_id;
-        controls = `<button type="button" class="memory-btn"
-             ${actionAttr}="${MEMORY_EDIT_ACTION}" ${idAttr}${openingEdit
-               ? ' aria-disabled="true" aria-busy="true"'
-               : ''} aria-label="${actionName(openingEdit ? 'Opening… memory' : 'Edit memory')}">${openingEdit ? 'Opening…' : 'Edit'}</button>
-           <button type="button" class="memory-btn memory-btn--danger"
-             ${actionAttr}="${MEMORY_DELETE_ACTION}" ${idAttr}${openingEdit
-               ? ' aria-disabled="true"'
-               : ''} aria-label="${actionName('Delete memory')}">Delete</button>
-           ${editError?.memoryId === entry.memory_id
-             ? `<span class="memory-row-edit-error" role="alert">${e(editError.message)}</span>`
-             : ''}`;
-      } else {
-        // Others' rows, and the record of any run, cannot be edited (§3): an
-        // agent's note can be replaced (§12) or deleted (§13); a run is hidden.
-        const replaceable = isReplaceableEntry(entry);
-        const openingReplace = replaceable && openingEditId === entry.memory_id;
-        const replace = replaceable
-          ? `<button type="button" class="memory-btn"
-             ${actionAttr}="${MEMORY_REPLACE_ACTION}" ${idAttr}${openingReplace
-               ? ' aria-disabled="true" aria-busy="true"'
-               : ''} aria-label="${actionName(openingReplace ? 'Opening… memory' : 'Replace memory')}">${openingReplace ? 'Opening…' : 'Replace'}</button>`
-          : '';
-        const isRevoked = entry.revoked_at !== undefined;
-        const toggle = isRevoked || replaceable
-          ? `<button type="button" class="memory-btn" ${actionAttr}="${isRevoked ? MEMORY_UNREVOKE_ACTION : MEMORY_REVOKE_ACTION}" ${idAttr}${openingReplace
-            ? ' aria-disabled="true"'
-            : ''} aria-label="${actionName(isRevoked ? 'Un-revoke memory' : 'Revoke memory')}">${isRevoked ? 'Un-revoke' : 'Revoke'}</button>`
-          : '';
-        const checking = checkingDeleteId === entry.memory_id;
-        controls = `${replace}${toggle}<button type="button" class="memory-btn memory-btn--danger" ${actionAttr}="${MEMORY_DELETE_ACTION}" ${idAttr}${checking
-          ? ' aria-disabled="true" aria-busy="true"'
-          : openingReplace
-            ? ' aria-disabled="true"'
-            : ''} aria-label="${actionName(checking ? `Checking… ${act.noun}` : act.aria)}">${checking ? 'Checking…' : act.button}</button>${
-          replaceable && editError?.memoryId === entry.memory_id
-            ? `<span class="memory-row-edit-error" role="alert">${e(editError.message)}</span>`
-            : ''}`;
-      }
-    }
-    // D-336 slice T — how a name in words in its relationship is linked, where it can be changed.
-    const change = !canWrite || isRedacted ? undefined : isOwn ? 'Edit' as const : isReplaceableEntry(entry) ? 'Replace' as const : undefined;
-    const content = isRedacted
-      ? `<p class="memory-row-redacted">${e(removedNote(entry, now))}</p>`
-      : `${entry.summary !== undefined && !readerTitle ? `<p class="memory-detail-summary">${e(entry.summary)}</p>` : ''}${
-          claimLine(entry)}${claimSwitchHint(entry.claim, change)}${
-          entry.body !== undefined
-            ? `<pre class="memory-detail-body">${e(entry.body)}</pre>`
-            : '<p class="memory-lens-empty">This entry has no body.</p>'}${revisionNote(entry)}${revokedNote(entry, now)}${contradictsNote(entry)}`;
-    body = `<div class="memory-detail-head">
-        ${renderMemoryOrigin(entry)}
-        <span class="memory-row-kind">${e(entry.kind)}</span>
-        <span class="memory-row-time">${e(when)}</span>
-      </div>
-      ${content}
-      ${inline ? renderMemoryRunLink(entry, actionAttr, runHref) : ''}
-      ${controls ? `<footer class="memory-detail-actions">${controls}</footer>` : ''}`;
+    const change = props.canWrite && isOwnMemoryEntry(entry) ? 'Edit'
+      : props.canWrite && isReplaceableEntry(entry) ? 'Replace' : undefined;
+    content = `${claimLine(entry)}${claimSwitchHint(entry.claim, change)}${
+      entry.body !== undefined
+        ? `<pre class="memory-detail-body">${e(entry.body)}</pre>`
+        : ''}${revisionNote(entry)}${revokedNote(entry, props.now)}${contradictsNote(entry)}`;
   }
-  const heading = `<h3 class="memory-detail-title" ${MEMORY_DETAIL_HEADING_ATTR} tabindex="-1">${e(title)}</h3>`;
   return `<section class="memory-detail" aria-label="Memory detail">
-    ${inline
-      ? `<header class="memory-reader-header">${heading}${back}</header>`
-      : `<div class="memory-detail-bar">${back}</div>${heading}`}
-    ${body}
+    <header class="memory-reader-header">
+      <div class="memory-reader-titlebar">
+        <h3 class="memory-detail-title" ${MEMORY_DETAIL_HEADING_ATTR} tabindex="-1">${e(title)}</h3>
+        ${back}
+      </div>
+      <div class="memory-reader-toolbar">
+        ${metadata}
+        ${actions ? `<div role="group" aria-label="Memory actions" class="memory-detail-actions">${actions}</div>` : ''}
+      </div>
+    </header>
+    ${content}
   </section>`;
 };
 
@@ -1276,9 +1118,6 @@ export const renderMemoryLens = (props: MemoryLensProps): string => {
   // The reader owns entry actions while the index stays available for navigation.
   const canWrite = props.canWrite === true && !inline;
 
-  if (detail !== null && !inline) {
-    return renderMemoryLensFrame(renderDetail(detail, props, false));
-  }
   if (compose !== undefined && compose.open) {
     return renderMemoryLensFrame(renderComposeForm(
       compose,
@@ -1293,10 +1132,14 @@ export const renderMemoryLens = (props: MemoryLensProps): string => {
       props.importDiscardGuard === true,
     ));
   }
+  if (detail !== null && !inline) {
+    return renderMemoryLensFrame(renderDetail(detail, props, false));
+  }
 
   const exporting = props.exporting === true;
   const filteringOrigin = props.filteringOrigin ?? null;
   const listLocked = exporting || filteringOrigin !== null;
+  const readerLocked = props.deletingId !== undefined || props.openingEditId !== undefined || props.restoringId !== undefined;
   const chips = MEMORY_ORIGIN_FILTERS.map((f) =>
     renderFilterChip(
       f,
@@ -1307,17 +1150,18 @@ export const renderMemoryLens = (props: MemoryLensProps): string => {
     ),
   ).join('');
   const tools = canWrite
-    ? `<div class="memory-lens-actions">
-        <button type="button" class="memory-btn"
-          ${props.actionAttr}="${MEMORY_EXPORT_ACTION}"${exporting
-            ? ' aria-disabled="true" aria-busy="true"'
-            : listLocked
-              ? ' aria-disabled="true"'
-            : ''}>${exporting ? 'Exporting…' : 'Export'}</button>
-        <button type="button" class="memory-btn"
-          ${props.actionAttr}="${MEMORY_IMPORT_ACTION}"${listLocked
-            ? ' aria-disabled="true"'
-            : ''}>Import</button>
+    ? `<div class="memory-tools">
+        <button type="button" class="memory-btn memory-tools-trigger" ${props.actionAttr}="${MEMORY_TOOLS_ACTION}"
+          aria-expanded="${props.toolsOpen === true}" aria-controls="memory-tools-options"${listLocked
+            ? ' aria-disabled="true"' : ''}>Memory tools</button>
+        <div id="memory-tools-options" class="memory-lens-actions"${props.toolsOpen === true ? '' : ' hidden'}>
+          <button type="button" class="memory-btn"
+            ${props.actionAttr}="${MEMORY_IMPORT_ACTION}"${listLocked ? ' aria-disabled="true"' : ''}>Import</button>
+          <button type="button" class="memory-btn"
+            ${props.actionAttr}="${MEMORY_EXPORT_ACTION}"${exporting
+              ? ' aria-disabled="true" aria-busy="true"'
+              : listLocked ? ' aria-disabled="true"' : ''}>${exporting ? 'Exporting…' : 'Export'}</button>
+        </div>
       </div>`
     : '';
   const addBtn = canWrite
@@ -1341,26 +1185,7 @@ export const renderMemoryLens = (props: MemoryLensProps): string => {
     } yet.</p>`;
   } else {
     body = `${error}<ul class="memory-list" role="list">${props.entries
-      .map((entry) =>
-        renderRow(
-          entry,
-          props.now,
-          props.actionAttr,
-          props.runHref,
-          props.pendingDeleteId,
-          props.deletingId,
-          props.deleteError,
-          props.openingEditId,
-          props.editError,
-          canWrite,
-          listLocked,
-          props.restoringId,
-          props.restoreError,
-          props.checkingDeleteId,
-          props.deleteSaves,
-          inline && detail.memory_id === entry.memory_id,
-        ),
-      )
+      .map(entry => renderRow(entry, props, listLocked || readerLocked, inline && detail.memory_id === entry.memory_id))
       .join('')}</ul>${
       // ⚠ Rendered only when the SERVER said there is more. Showing the button
       // unconditionally would invite a click that returns nothing, which reads
@@ -1409,13 +1234,25 @@ export const MEMORY_LENS_STYLES = `
 .memory-lens-header > .memory-btn { min-width:var(--wc-task-action-width,7.5rem); }
 .memory-lens-header > .memory-btn, .memory-lens-actions > .memory-btn { min-height:var(--wc-control-h,44px); padding:0 12px; border-radius:var(--wc-radius,9px); font-weight:600; }
 .memory-lens-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; min-width: 0; }
-.memory-filter-chips { display: flex; flex-wrap: wrap; gap: 0.375rem; min-width: 0; }
+.memory-filter-chips { display: flex; flex-wrap: wrap; gap: 0.25rem; min-width: 0; }
 .memory-filter-chips > .memory-filter-chip { min-height:var(--wc-control-h,44px); }
-.memory-lens-actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: 0.375rem; min-width: 0; }
+.memory-tools { position:relative; margin-inline-start:auto; }
+.memory-lens-actions {
+  position:absolute; inset-block-start:calc(100% + 4px); inset-inline-end:0; z-index:2; min-width:8rem;
+  display:grid; gap:4px; padding:4px; border:1px solid var(--border); border-radius:var(--wc-radius,9px);
+  background:var(--surface); box-shadow:0 4px 12px rgb(0 0 0 / 12%);
+}
+.memory-lens-actions[hidden] { display:none; }
+.memory-lens-actions .memory-btn { justify-content:start; }
+.memory-tools-trigger { gap:8px; }
+.memory-tools-trigger::after {
+  content:""; width:0.35rem; height:0.35rem; border:solid currentColor; border-width:0 1px 1px 0;
+  transform:translateY(-1px) rotate(45deg);
+}
 .memory-import-result { margin: 0; font-size: 0.8125rem; color: var(--fg-muted); overflow-wrap: anywhere; }
 .memory-filter-chip {
   box-sizing: border-box; min-height: 36px; display: inline-flex; align-items: center; justify-content: center;
-  font: inherit; font-size: 0.8125rem; padding: 0.25rem 0.625rem; border-radius: 999px;
+  font: inherit; font-size: 0.8125rem; padding: 0.25rem 0.5rem; border-radius: 999px;
   border: 1px solid var(--border); background: transparent; color: var(--fg-muted);
   cursor: pointer;
 }
@@ -1423,8 +1260,25 @@ export const MEMORY_LENS_STYLES = `
   background:var(--accent-weak); border-color:var(--accent); color:var(--accent); font-weight:600;
 }
 .memory-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
-.memory-row { min-width: 0; border: 1px solid var(--border); border-radius: 0.5rem; padding: 0.625rem 0.75rem; }
-.memory-row-head { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; min-width: 0; }
+.memory-row { min-width: 0; border: 1px solid var(--border); border-radius: var(--wc-radius,9px); }
+.memory-row-open, .memory-row-static {
+  display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; gap:4px 12px;
+  box-sizing:border-box; width:100%; min-width:0; min-height:52px; padding:8px 12px;
+}
+.memory-row-open {
+  text-align:start; font:inherit; color:inherit; background:transparent; border:0; border-radius:inherit; cursor:pointer;
+}
+.memory-row-open:hover { background:var(--surface-sunk); }
+.memory-row-open:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+.memory-row-open::after {
+  content:""; width:6px; height:6px; margin-inline-end:3px; transform:rotate(-45deg);
+  border-inline-end:1px solid var(--fg-muted); border-block-end:1px solid var(--fg-muted);
+}
+.memory-row-open:dir(rtl)::after { transform:rotate(45deg); }
+.memory-row-static { grid-template-columns:minmax(0,1fr) auto; }
+.memory-row-static + .memory-row-run-link { margin:0 12px 8px; }
+.memory-row-copy { display:grid; gap:2px; min-width:0; }
+.memory-row-head { display:flex; align-items:center; flex-wrap:wrap; gap:3px 8px; min-width:0; max-inline-size:18rem; }
 .memory-origin-chip {
   font-size: 0.6875rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em;
   padding: 0.125rem 0.5rem; border-radius: 0.375rem; background: var(--surface-sunk);
@@ -1434,28 +1288,28 @@ export const MEMORY_LENS_STYLES = `
 .memory-origin-contracted_user { background: #fef3c7; color: #92400e; }
 .memory-row-kind { min-width: 0; font-size: 0.8125rem; color: var(--fg-muted); overflow-wrap: anywhere; }
 .memory-row-size { font-size: 0.75rem; color: var(--fg-muted); }
-.memory-row-time { font-size: 0.75rem; color: var(--fg-muted); margin-left: auto; }
-.memory-row-title { margin: 0.375rem 0 0; font-size: 0.875rem; font-weight: 500; color: var(--fg-strong); overflow-wrap: anywhere; }
+.memory-row-time { font-size: 0.75rem; color: var(--fg-muted); }
+.memory-row-title { font-size:0.875rem; font-weight:600; color:var(--fg-strong); overflow-wrap:anywhere; }
 .memory-row-preview {
-  margin: 0.25rem 0 0; font-size: 0.8125rem; color: var(--fg-muted);
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere;
+  margin:0; font-size:0.8125rem; color:var(--fg-muted);
+  display:-webkit-box; -webkit-line-clamp:1; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere;
 }
-.memory-row-foot { margin-top: 0.375rem; display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; min-width: 0; }
+.memory-row > .memory-row-revision { margin:0 12px 8px; }
 .memory-row-run-link {
   box-sizing: border-box; min-height: 36px; display: inline-flex; align-items: center;
   font-size: 0.8125rem; padding: 0.1875rem 0.625rem; border: 1px solid var(--border-strong);
   border-radius: 0.375rem; background: var(--surface); color: var(--accent); text-decoration: none;
 }
 .memory-row-run-link:hover { background: var(--surface-sunk); text-decoration: none; }
-.memory-row-btn, .memory-btn {
+.memory-btn {
   box-sizing: border-box; min-height: 36px; display: inline-flex; align-items: center; justify-content: center;
   font: inherit; font-size: 0.8125rem; padding: 0.1875rem 0.625rem; border-radius: 0.375rem;
   border: 1px solid var(--border-strong); background: var(--surface); color: var(--fg-strong); cursor: pointer;
 }
-.memory-row-btn:hover, .memory-btn:hover { background: var(--surface-sunk); }
+.memory-btn:hover { background: var(--surface-sunk); }
 .memory-btn--primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .memory-btn--primary:hover { filter: brightness(0.95); background: var(--accent); }
-.memory-row-btn--danger, .memory-btn--danger { color: var(--danger); border-color: var(--danger); }
+.memory-btn--danger { color: var(--danger); border-color: var(--danger); }
 .memory-row-confirm { max-width: 100%; min-width: 0; font-size: 0.8125rem; color: var(--fg-muted); display: inline-flex; align-items: center; gap: 0.375rem; flex-wrap: wrap; overflow-wrap: anywhere; }
 .memory-row-confirm-question { min-width: 0; flex-basis: 100%; }
 .memory-row-delete-error { min-width: 0; flex-basis: 100%; color: var(--danger); overflow-wrap: anywhere; }
@@ -1479,7 +1333,8 @@ export const MEMORY_LENS_STYLES = `
   border: 1px solid var(--border-strong); background: var(--surface); color: var(--fg);
 }
 .memory-textarea { resize: vertical; min-height: 5rem; }
-.memory-compose-actions, .memory-detail-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; justify-content: flex-end; min-width: 0; }
+.memory-compose-actions, .memory-detail-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; min-width: 0; }
+.memory-compose-actions { justify-content: flex-end; }
 .memory-compose-error { color: var(--danger); font-size: 0.8125rem; margin: 0; overflow-wrap: anywhere; }
 .memory-claim { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; margin: 0; padding: 0.625rem; border: 1px solid var(--border-strong); border-radius: 0.5rem; }
 .memory-claim > legend { padding: 0 0.25rem; }
@@ -1561,10 +1416,8 @@ ${MEMORY_CLAIM_TAKES_STYLES}
 [${MEMORY_IMPORT_DISCARD_GUARD_ATTR}] h3,
 [${MEMORY_IMPORT_DISCARD_GUARD_ATTR}] p { margin: 0; }
 .memory-import-discard-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.memory-detail-bar { margin-bottom: 0.25rem; }
-.memory-detail-title { margin: 0; font-size: 1rem; color: var(--fg-strong); }
+.memory-detail-title { margin:0; min-width:0; font-size:1.125rem; line-height:1.4; color:var(--fg-strong); overflow-wrap:anywhere; }
 .memory-detail-head { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; min-width: 0; }
-.memory-detail-summary { margin: 0; font-size: 0.9375rem; font-weight: 600; color: var(--fg-strong); overflow-wrap: anywhere; }
 .memory-detail-body {
   box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; margin: 0; font: inherit; font-size: 0.875rem; white-space: pre-wrap; overflow-wrap: anywhere;
   background: var(--surface-sunk); border-radius: 0.5rem; padding: 0.75rem; color: var(--fg);
@@ -1588,15 +1441,20 @@ ${MEMORY_CLAIM_TAKES_STYLES}
   border-radius: var(--wc-radius, 9px); background: var(--surface);
 }
 .memory-reader-header {
-  display: flex; align-items: start; justify-content: space-between; gap: 0.75rem;
-  border-bottom: 1px solid var(--border); padding-block-end: 0.75rem;
+  display:grid; gap:8px; min-width:0; border-bottom:1px solid var(--border); padding-block-end:10px;
 }
-.memory-reader-header > .memory-btn { flex: none; }
-.memory-reader-header .memory-detail-title {
-  align-self: center; min-width: 0; font-size: 1.125rem; line-height: 1.4; overflow-wrap: anywhere;
+.memory-reader-titlebar, .memory-reader-toolbar {
+  display:flex; align-items:center; justify-content:space-between; gap:8px 12px; min-width:0;
 }
+.memory-reader-close { flex:none; }
+.memory-reader-toolbar { flex-wrap:wrap; }
+.memory-detail-actions { align-items:center; }
+.memory-detail-error { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.memory-detail-error p { margin:0; }
 .memory-reader-workspace .memory-detail-body { max-inline-size: 76ch; line-height: 1.6; }
-.memory-reader-workspace .memory-detail > .memory-row-run-link { align-self: start; }
+.memory-reader-index .memory-row-open { grid-template-columns:minmax(0,1fr) auto; }
+.memory-reader-index .memory-row-head { grid-column:1; grid-row:2; }
+.memory-reader-index .memory-row-open::after { grid-column:2; grid-row:1 / span 2; }
 @media (min-height: 600px) {
   .memory-reader-index {
     position: sticky; inset-block-start: var(--wc-space-md, 16px);
@@ -1607,10 +1465,9 @@ ${MEMORY_CLAIM_TAKES_STYLES}
 @media (max-width: 640px) {
   /* A finger's height on a phone. ⛔ 36px. */
   .data-lens-btn { min-height: 44px; }
-}
-@media (max-width: 520px) {
-  .memory-lens-controls { align-items: stretch; flex-direction: column; }
-  .memory-lens-actions { margin-left: 0; }
-  .memory-lens-actions .memory-btn { flex: 1 1 auto; }
+  .memory-detail-actions > :is(button, a), .memory-reader-close { min-height:44px; }
+  .memory-row-open { grid-template-columns:minmax(0,1fr) auto; }
+  .memory-row-head { grid-column:1; grid-row:2; }
+  .memory-row-open::after { grid-column:2; grid-row:1 / span 2; }
 }
 `;

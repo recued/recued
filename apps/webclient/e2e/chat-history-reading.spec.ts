@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
-import { openChatHistory } from './helpers/chat-history.js';
+import { chatHistoryFilterToggle, openChatHistory, openChatHistoryFilters } from './helpers/chat-history.js';
 import { CONNECTION_BANNER } from './helpers/full-app.js';
 
 const url = () => `${HARNESS_ORIGIN}/full-app-harness.html?chat_search=1`;
@@ -91,16 +91,16 @@ test('desktop Chat keeps Send above the connection banner in a short window', as
   expect(Math.abs(bannerTop - after.paneBottom - before.clearance)).toBeLessThanOrEqual(1);
   expect(after.paneMismatch).toBeLessThanOrEqual(1);
   expect(after.workspaceScroll).toBe(0);
-  const hit = await send.evaluate(button => {
+  const canClickSend = () => send.evaluate(button => {
     const box = button.getBoundingClientRect();
     return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
   });
-  expect(hit).toBe(true);
+  expect(await canClickSend()).toBe(true);
 
   await page.setViewportSize({ width: 1280, height: 390 });
   await send.scrollIntoViewIfNeeded();
   await expect(send).toBeInViewport({ ratio: 1 });
-  expect((await desktopChatLayout(page)).workspaceScroll).toBeGreaterThan(0);
+  await expect.poll(canClickSend).toBe(true);
 });
 
 test('an ordinary open reaches the latest reply, and returning restores the visible message and draft', async ({ page }) => {
@@ -138,7 +138,7 @@ test('Latest uses bounded reads and keeps the older window and phone draft throu
 });
 
 test('phone search exposes message hits before many chat titles and explains collapsed active filters', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.setViewportSize({ width: 390, height: 620 });
   await page.addInitScript(() => {
     Object.assign(window, { __connectionsFixture: async (method: string) => {
       if (method === 'chat.sessions.list') return { result: { history_filters_available: true, messenger_status_available: true,
@@ -150,16 +150,28 @@ test('phone search exposes message hits before many chat titles and explains col
     } });
   });
   await page.goto(`${HARNESS_ORIGIN}/full-app-harness.html#chat/new`); await ready(page); await openChatHistory(page);
-  const panel = page.locator('.chat-history-filter-panel'); const summary = panel.locator('summary');
-  await expect(panel).not.toHaveAttribute('open'); await summary.click();
-  await page.locator('[data-chat-history-filter="source"]').selectOption('webclient'); await summary.click();
-  await expect(summary).toHaveText('Filters · Webclient');
-  await page.getByRole('button', { name: 'Clear active filters', exact: true }).click(); await expect(summary).toHaveText('Filters');
-  await summary.focus();
+  const filters = chatHistoryFilterToggle(page);
+  const active = page.locator('[data-chat-history-active-summary]');
+  const browse = page.locator('.chat-history-browse');
+  await expect(filters).toHaveAttribute('aria-expanded', 'false');
+  expect(await browse.evaluate(element => {
+    element.scrollTop = 350;
+    return element.scrollTop;
+  })).toBeGreaterThan(0);
+  await openChatHistoryFilters(page);
+  const panel = page.getByRole('dialog', { name: 'Chat filters', exact: true });
+  await panel.getByRole('combobox', { name: 'Chats from', exact: true }).selectOption('webclient');
+  await panel.getByRole('button', { name: 'Close', exact: true }).press('Enter');
+  await expect(filters).toBeFocused();
+  await expect(filters).toHaveAttribute('aria-expanded', 'false');
+  await expect(active).toHaveText('Webclient');
+  await expect(page.locator('[data-recued-chat-route-session-row="title-0"]')).toBeInViewport({ ratio: 1 });
+  await page.getByRole('button', { name: 'Clear active filters', exact: true }).click();
+  await expect(active).toBeHidden();
   await page.evaluate(() => window.__app.fireMessage({ type: 'server_event', event: {
     kind: 'chat.session_changed', session_id: 'title-0', field: 'busy', value: true, cursor: 1,
   } }));
-  await expect(summary).toBeFocused();
+  await expect(filters).toBeFocused();
   await page.getByRole('searchbox', { name: 'Search chats and messages' }).fill('needle');
   const hit = page.locator('[data-recued-chat-history-message="match"]');
   await expect(hit).toBeInViewport(); await expect(hit.locator('mark')).toHaveText(['Needle', 'needle']);

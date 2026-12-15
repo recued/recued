@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
 import type Database from 'better-sqlite3';
 import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -34,6 +34,30 @@ const directories: string[] = [];
 const sockets = new Set<WebSocket>();
 const children = new Set<ChildProcess>();
 const providers = new Set<ReturnType<typeof createServer>>();
+/** The provider a case's server writes to, which answers by how many of that case's requests it has seen. Its port is
+ *  one of the many a full sweep opens and closes, so a request from elsewhere can reach it; counted, it was taken for
+ *  the case's write, and the write itself got the answer meant for a later one (2026-12-11, a9af00466a: a reply lost on
+ *  purpose read `succeeded`; one request sent to the port first reproduces it). So the case's base URL carries a
+ *  random path of its own, kept on every request its server sends (`composeApiUrl`); any other request is refused,
+ *  never counted, and named in `strays`. A request sent twice by the server still counts twice. */
+const caseProvider = async (answer: (count: number, response: ServerResponse) => void) => {
+  const own = `/${randomUUID()}`;
+  const received: string[] = [];
+  const strays: string[] = [];
+  const provider = createServer(async (request, response) => {
+    for await (const _bytes of request) { /* consume the controlled write */ }
+    const url = request.url ?? '';
+    if (!url.startsWith(`${own}/`)) {
+      strays.push(`${request.method ?? '?'} ${url}`); response.statusCode = 404; response.end(); return;
+    }
+    received.push(url.slice(own.length));
+    answer(received.length, response);
+  });
+  providers.add(provider); await new Promise<void>(done => provider.listen(0, '127.0.0.1', done));
+  const address = provider.address();
+  if (!address || typeof address === 'string') throw new Error('No local provider address');
+  return { url: `http://127.0.0.1:${address.port}${own}`, received, strays };
+};
 type Exit = { code: number | null; signal: NodeJS.Signals | null };
 type Running = { child: ChildProcess; socket: WebSocket; closed: Promise<Exit>; log: () => string };
 class RpcFailure extends Error {
@@ -58,23 +82,17 @@ const rpc = <T>(socket: WebSocket, method: string, args: unknown = {}): Promise<
 });
 
 it('recovers an unfinished provider write across repeated server boots without resending it', async () => {
-  const received: string[] = [];
-  const provider = createServer(async (request, response) => {
-    for await (const _bytes of request) { /* consume the controlled write */ }
-    received.push(request.url!);
+  const { url, received, strays } = await caseProvider((count, response) => {
     // Keep the original attempt unfinished. Subsequent newly reviewed writes
     // use the same transport and receive an ordinary successful response.
-    if (received.length === 1) return;
+    if (count === 1) return;
     response.setHeader('content-type', 'application/json'); response.end('{"delivered":true}');
   });
-  providers.add(provider); await new Promise<void>(done => provider.listen(0, '127.0.0.1', done));
-  const address = provider.address();
-  if (!address || typeof address === 'string') throw new Error('No local provider address');
-  const fixture = await reviewedRealm(`http://127.0.0.1:${address.port}`);
+  const fixture = await reviewedRealm(url);
   const first = await fixture.start(); await fixture.enroll(first);
   const pending = await fixture.prepare(first, 90_000);
   await rpc(first.socket, 'preapproval.decide', pending.decision);
-  await vi.waitFor(() => expect(received).toEqual(['/reviewed']), { timeout: 180_000, interval: 25 });
+  await vi.waitFor(() => expect(received, JSON.stringify({ strays })).toEqual(['/reviewed']), { timeout: 180_000, interval: 25 });
   const original = await fixture.get(first, pending.proposal);
   expect(original.execution_status).toBe('running');
   expect(original.members).toHaveLength(1);
@@ -368,19 +386,12 @@ describe('online restore over real server restart', () => {
   }, 660_000);
 
   it('invalidates restored approvals, preserves uncertain effects and executes only newly reviewed work', async () => {
-    const received: string[] = [];
-    const provider = createServer(async (request, response) => {
-      for await (const _bytes of request) { /* consume the controlled write */ }
-      received.push(request.url!);
+    const { url: providerUrl, received, strays } = await caseProvider((count, response) => {
       // The first write reaches the provider, whose reply is lost. The real
       // transport must retain that uncertainty rather than claiming success.
-      if (received.length === 1) { response.destroy(); return; }
+      if (count === 1) { response.destroy(); return; }
       response.setHeader('content-type', 'application/json'); response.end('{"delivered":true}');
     });
-    providers.add(provider); await new Promise<void>(done => provider.listen(0, '127.0.0.1', done));
-    const address = provider.address();
-    if (!address || typeof address === 'string') throw new Error('No local provider address');
-    const providerUrl = `http://127.0.0.1:${address.port}`;
     const fixture = await reviewedRealm(providerUrl);
     const first = await fixture.start(); await fixture.enroll(first);
     const { get, prepare } = fixture;
@@ -394,7 +405,8 @@ describe('online restore over real server restart', () => {
     let original!: PreapprovalInspection;
     await vi.waitFor(async () => {
       original = await get(first, uncertain.proposal);
-      expect(original.execution_status).toBe('in_doubt');
+      expect(original.execution_status, JSON.stringify({ received, strays, members: original.members }))
+        .toBe('in_doubt');
     }, { timeout: 180_000, interval: 500 });
     expect(received).toEqual(['/reviewed']);
     expect(original.members).toHaveLength(1);

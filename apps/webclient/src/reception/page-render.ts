@@ -78,6 +78,7 @@
  *
  *  Spec: D-149 § A.9 (Settings UX) + § A.20.1-A.20.6. */
 
+import { intakeReplySettingsHref } from '@recued/contracts';
 import { e, timeAgo } from '@recued/ui-shared/template';
 import {
   actionBar,
@@ -87,6 +88,7 @@ import {
   emptyHint,
   inlineHint,
   panel,
+  select,
   statusDot,
   type BadgeTone,
   type StatusTone,
@@ -110,12 +112,25 @@ import {
   type AbuseInboxRowModel,
   type AbuseInboxSubviewModel,
 } from './abuse-inbox.js';
-import type {
-  ViewAsVisitorModel,
-  ViewAsVisitorPanelModel,
+import {
+  attachIntakePreviewChooser,
+  INTAKE_PREVIEW_REQUEST_TYPE_FIELD,
+  type ViewAsVisitorModel,
+  type ViewAsVisitorPanelModel,
 } from './view-as-visitor.js';
 import { createActionDispatcher } from '@recued/ui-shared/action-dispatcher';
-import { isReceptionPairableKind } from '@recued/contracts';
+import {
+  isOutlookBookingCalendarRef,
+  isReceptionPairableKind,
+  isSchedulingLinkTeam,
+  parseSchedulingLinkSpecialHours,
+  type SchedulingLinkAvailableWindowDefinition,
+} from '@recued/contracts';
+import { openBookingTeamDialog } from './booking-team-dialog.js';
+import { openBookingCoverDialog } from './booking-cover-dialog.js';
+import { openBookingSpecialHoursDialog } from './booking-special-hours-dialog.js';
+import { openBookingWaitlistDialog } from './booking-waitlist-dialog.js';
+import { buildOutlookBookingCalendarField, parseOutlookBookingCalendarValue, readIntakeFormCopySource } from './authoring.js';
 import type {
   ReceptionPageShell,
   ReceptionPageShellError,
@@ -124,7 +139,8 @@ import type {
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { reconcileNativeField } from '../shell/reconcile-native-field.js';
 import { trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
-import { RECEPTION_ENDPOINT_WORKSPACE_STYLES } from './endpoint-workspace-styles.js';
+import { RECEPTION_ENDPOINT_WORKSPACE_STYLES, RECEPTION_SCHEDULING_DESKTOP_MEDIA } from './endpoint-workspace-styles.js';
+import { receptionSectionAddress } from './navigation.js';
 
 // ════════════════════════════════════════════════════════════════
 // Hash-link affordance
@@ -167,6 +183,15 @@ export const RECEPTION_PAGE_ACTIONS = [
   'reception-close-detail',
   'reception-enable',
   'reception-disable',
+  'reception-set-intake-details',
+  'reception-set-calendar-check',
+  'reception-set-booking-limit',
+  'reception-booking-team',
+  'reception-booking-cover',
+  'reception-special-hours',
+  'reception-booking-waitlist',
+  'reception-set-outlook-calendar',
+  'reception-set-booking-intake',
   'reception-preview-as-visitor',
   'reception-close-view-as-visitor',
   'reception-open-abuse-inbox',
@@ -176,6 +201,7 @@ export const RECEPTION_PAGE_ACTIONS = [
   //    dispatch payload, a date, or an irreversible-action confirm ──
   'reception-launch-wizard',
   'reception-new-endpoint',
+  'reception-duplicate-form',
   'reception-edit-page',
   'reception-pair-intake-recipe',
   'reception-extend',
@@ -200,6 +226,15 @@ export const RECEPTION_PAGE_NATIVE_ACTIONS = [
   'reception-close-detail',
   'reception-enable',
   'reception-disable',
+  'reception-set-intake-details',
+  'reception-set-calendar-check',
+  'reception-set-booking-limit',
+  'reception-booking-team',
+  'reception-booking-cover',
+  'reception-special-hours',
+  'reception-booking-waitlist',
+  'reception-set-outlook-calendar',
+  'reception-set-booking-intake',
   'reception-preview-as-visitor',
   'reception-close-view-as-visitor',
   'reception-open-abuse-inbox',
@@ -333,6 +368,11 @@ const renderApprovalsCountBadge = (count: number): string => {
   return `<span class="reception-nav-badge" ${RECEPTION_APPROVALS_COUNT_ATTR}="${count}" aria-label="${e(label)}" title="${e(label)}">${count}</span>`;
 };
 
+const renderSchedulingDisclosure = (key: 'manage' | 'tools' | 'packet', label: string, body: string): string =>
+  `<details class="reception-scheduling-disclosure" data-reception-scheduling-disclosure="${key}">
+    <summary>${e(label)}</summary>${body}
+  </details>`;
+
 /** The top status band. Once the page is loaded the spine already
  *  projected the serving / exposure posture into `page.status_header` —
  *  render straight off it. Before load there is only the out-of-band
@@ -347,6 +387,7 @@ const renderApprovalsCountBadge = (count: number): string => {
 const renderStatusHeader = (
   state: ReceptionPageShellState,
   pendingAsksCount: number,
+  compact = false,
 ): string => {
   const header = state.page?.status_header;
   const serving = header
@@ -386,28 +427,29 @@ const renderStatusHeader = (
   // route (the D-158 ask inbox); it sits before Settings as the more
   // actionable "what's waiting on me" entry. N.9 — a count badge
   // ("N awaiting you") rides inside the link when `pendingAsksCount > 0`.
+  const links = `
+    <a class="reception-status-nav-link reception-compose-link" ${RECEPTION_COMPOSE_LINK_ATTR} data-action="reception-open-templates" href="#" role="button">+ New</a>
+    <a class="reception-status-nav-link" data-recued-approvals-link href="#approvals">Approvals${renderApprovalsCountBadge(pendingAsksCount)}</a>
+    <a class="reception-status-nav-link" data-recued-settings-link href="#settings">Settings</a>`;
+  const refresh = button({ label: 'Refresh', size: 'xs', action: 'reception-refresh' });
+  const emergency = button({ label: 'Emergency disable all', size: 'xs', variant: 'danger-text', action: 'reception-emergency-disable-all' });
+  const status = badge({ label, tone: serving ? 'ok' : 'off' });
+  if (compact) return `<div class="reception-scheduling-status">
+    ${status}${baseUrlBlock}
+    <div class="reception-scheduling-status-actions">${refresh}${emergency}
+      ${renderSchedulingDisclosure('tools', 'Endpoint tools', `<div class="reception-scheduling-actions">${links}</div>`)}
+    </div>
+  </div>`;
+
   return `
     <header class="reception-status-header">
       <div class="reception-status-line">
         ${statusDot(serving ? 'ok' : 'off')}
         <h2 class="reception-status-title">Endpoints</h2>
-        ${badge({ label, tone: serving ? 'ok' : 'off' })}
+        ${status}
         ${counts}
         <span class="reception-status-spacer"></span>
-        <a class="reception-status-nav-link reception-compose-link" ${RECEPTION_COMPOSE_LINK_ATTR} data-action="reception-open-templates" href="#" role="button">+ New</a>
-        <a class="reception-status-nav-link" data-recued-approvals-link href="#approvals">Approvals${renderApprovalsCountBadge(pendingAsksCount)}</a>
-        <a class="reception-status-nav-link" data-recued-settings-link href="#settings">Settings</a>
-        ${button({
-          label: 'Refresh',
-          size: 'xs',
-          action: 'reception-refresh',
-        })}
-        ${button({
-          label: 'Emergency disable all',
-          size: 'xs',
-          variant: 'danger-text',
-          action: 'reception-emergency-disable-all',
-        })}
+        ${links}${refresh}${emergency}
       </div>
       ${baseUrlBlock}
       <a class="reception-compose-fab" ${RECEPTION_COMPOSE_FAB_ATTR} data-action="reception-open-templates" href="#" role="button" aria-label="New endpoint" title="New endpoint">+</a>
@@ -749,7 +791,7 @@ const ACCESS_LOG_COLUMNS: ReadonlyArray<TableColumn<ReceptionAccessLogRow & { _n
   },
 ];
 
-const renderShareCards = (detail: ReceptionEndpointDetailModel): string => {
+const renderShareCards = (detail: ReceptionEndpointDetailModel, schedulingDesktop: boolean): string => {
   if (!isReceptionEndpointKindAvailable(detail.row.kind)) {
     return panel({
       tone: 'neutral',
@@ -772,7 +814,9 @@ const renderShareCards = (detail: ReceptionEndpointDetailModel): string => {
     return panel({
       tone: 'neutral',
       compact: true,
-      body: canRotate
+      body: canRotate && schedulingDesktop
+        ? inlineHint('The share URL appears once when you create or rotate the token. For a fresh URL, choose Rotate token under Manage link.')
+        : canRotate
         ? `
         ${inlineHint('The share URL is shown once at create / rotate and never again. Rotate the token to mint a fresh one.')}
         ${button({
@@ -805,10 +849,103 @@ const renderShareCards = (detail: ReceptionEndpointDetailModel): string => {
   `;
 };
 
-const renderDetailView = (detail: ReceptionEndpointDetailModel, now: number): string => {
+const renderBookingIntakeSetting = (
+  detail: ReceptionEndpointDetailModel,
+  forms: NonNullable<ReceptionPageShellState['booking_intake_forms']>,
+  busy: boolean,
+  schedulingDesktop: boolean,
+): string => {
+  const selected = typeof detail.metadata.pre_appointment_form_id === 'string' ? detail.metadata.pre_appointment_form_id : '';
+  const choices = [{ label: 'No form', value: '' }, ...forms.map(form => ({ label: form.name, value: form.endpoint_id }))];
+  if (selected && !choices.some(option => option.value === selected)) {
+    choices.push({ label: 'Selected form is unavailable', value: selected });
+  }
+  const field = `<label>Pre-appointment form
+      ${select({ ariaLabel: 'Pre-appointment form', data: { 'booking-intake-form': '' },
+        options: choices.map(option => ({ ...option, selected: option.value === selected })) })}
+    </label>`;
+  const help = '<p class="reception-row-meta">New bookings get a private link that opens once the appointment is confirmed.</p>';
+  const save = button({ label: 'Save pre-appointment form', size: 'xs', disabled: busy,
+    action: 'reception-set-booking-intake', data: { 'endpoint-id': detail.row.endpoint_id } });
+  return `<div class="reception-detail-section">
+    ${schedulingDesktop ? `<div class="reception-scheduling-selector">${field}${save}</div>${help}` : field + help + save}
+  </div>`;
+};
+
+const renderBookingAvailability = (
+  detail: ReceptionEndpointDetailModel,
+  state: ReceptionPageShellState,
+  schedulingDesktop: boolean,
+): string => {
+  const row = detail.row;
+  if (row.kind !== 'scheduling_link' || row.status === 'revoked') return '';
+  const calendarCheck = detail.metadata.check_local_calendar === true;
+  const oneAtATime = detail.metadata.one_booking_at_a_time === true;
+  const team = isSchedulingLinkTeam(detail.metadata.team) ? detail.metadata.team : null;
+  const canSetUpTeam = (state.booking_team_mailboxes?.length ?? 0) > 0 && state.outlook_booking_calendars?.some(calendar => calendar.available);
+  const selectedOutlook = detail.metadata.outlook_calendar;
+  const outlook = buildOutlookBookingCalendarField(state.outlook_booking_calendars,
+    isOutlookBookingCalendarRef(selectedOutlook) ? selectedOutlook : undefined);
+  if (!(state.local_calendar_booking_supported || state.one_booking_at_a_time_supported
+    || state.special_hours_supported || state.booking_waitlist_supported || outlook || state.booking_team_mailboxes)) return '';
+  const data = { 'endpoint-id': row.endpoint_id };
+  const commands = [
+    state.booking_team_mailboxes !== undefined ? `<div>
+      ${team ? `<p class="reception-row-meta">Booking team · ${e(team.hosts.map(host => host.name).join(', '))}</p>` : ''}
+      ${team || canSetUpTeam ? button({
+        label: team ? 'Edit booking team' : 'Set up booking team', size: 'xs', disabled: state.loading,
+        action: 'reception-booking-team', data,
+      }) : '<p class="reception-row-meta">Connect an Outlook calendar and a mailbox with send permission to offer team bookings.</p>'}
+      ${team && state.booking_cover_supported ? button({
+        label: 'Cover a staff absence', size: 'xs', disabled: state.loading, action: 'reception-booking-cover', data,
+      }) : ''}
+    </div>` : '',
+    state.special_hours_supported ? button({
+      label: 'Special hours', size: 'xs', disabled: state.loading, action: 'reception-special-hours', data,
+    }) : '',
+    state.booking_waitlist_supported ? button({
+      label: 'Waitlist', size: 'xs', disabled: state.loading, action: 'reception-booking-waitlist', data,
+    }) : '',
+  ].join('');
+  const setting = (help: string, control: string): string => {
+    const body = `<p class="reception-row-meta">${e(help)}</p>${control}`;
+    return schedulingDesktop ? `<div class="reception-scheduling-rule">${body}</div>` : body;
+  };
+  return `<div class="reception-detail-section">
+    <h4 class="reception-subhead">Availability</h4>
+    ${schedulingDesktop && commands ? `<div class="reception-scheduling-availability-actions">${commands}</div>` : commands}
+    ${state.local_calendar_booking_supported ? setting(
+      'Hide times that overlap events in your local Recued calendar.',
+      button({
+        label: calendarCheck ? 'Turn off Calendar check' : 'Check my Recued calendar',
+        size: 'xs', disabled: state.loading, action: 'reception-set-calendar-check',
+        data: { ...data, checked: String(!calendarCheck) },
+      }),
+    ) : ''}
+    ${state.one_booking_at_a_time_supported && !team ? setting(
+      'Confirmed bookings from this link block overlapping appointments when one booking at a time is on.',
+      button({
+        label: oneAtATime ? 'Allow overlapping bookings' : 'Enable one booking at a time',
+        size: 'xs', disabled: state.loading, action: 'reception-set-booking-limit',
+        data: { ...data, checked: String(!oneAtATime) },
+      }),
+    ) : ''}
+    ${outlook && !team ? `<div${schedulingDesktop ? ' class="reception-scheduling-selector reception-scheduling-outlook"' : ''}>
+      <label>${e(outlook.label)}
+        ${select({ ariaLabel: outlook.label, data: { 'booking-outlook-calendar': '' },
+          options: outlook.options.map(option => ({ ...option, selected: option.value === outlook.value })) })}
+      </label>
+      ${button({ label: 'Save Outlook calendar', size: 'xs', disabled: state.loading, action: 'reception-set-outlook-calendar', data })}
+    </div>` : ''}
+  </div>`;
+};
+
+const renderDetailView = (detail: ReceptionEndpointDetailModel, now: number, state: ReceptionPageShellState, schedulingStatus?: string): string => {
   const row = detail.row;
   const pkt = detail.packet_declaration;
+  const schedulingDesktop = schedulingStatus !== undefined;
   const visitorShareAvailable = isReceptionEndpointKindAvailable(row.kind);
+  const visitorUpdates = detail.metadata.allow_additional_details === true;
   const fieldsVisible =
     pkt.fields_visible_override !== undefined
       ? pkt.fields_visible_override.map((f) => e(f)).join(', ')
@@ -822,68 +959,91 @@ const renderDetailView = (detail: ReceptionEndpointDetailModel, now: number): st
           extraClass: 'reception-access-log',
         })
       : emptyHint({ message: 'No access-log entries for this endpoint yet.' });
+  const data = { 'endpoint-id': row.endpoint_id };
+  const visitor = !row.is_singleton && row.status === 'active' && visitorShareAvailable
+    ? button({ label: 'View as visitor', size: 'xs', action: 'reception-preview-as-visitor', data }) : '';
+  const controls: string[] = [];
+  if (!row.is_singleton) {
+    if (row.status === 'active') {
+      controls.push(button({ label: 'Disable', size: 'xs', action: 'reception-disable', data }));
+      if (visitor && !schedulingDesktop) controls.push(visitor);
+    }
+    if (row.status === 'disabled') controls.push(button({ label: 'Enable', size: 'xs', variant: 'primary', action: 'reception-enable', data }));
+    if (visitorShareAvailable && (row.status === 'active' || (schedulingDesktop && row.status !== 'revoked'))) {
+      controls.push(button({ label: 'Rotate token', size: 'xs', action: 'reception-rotate-token', data }));
+    }
+    if (row.status === 'active' || row.status === 'expired') {
+      controls.push(button({ label: 'Extend', size: 'xs', ...(row.status === 'expired' ? { variant: 'primary' } : {}),
+        action: 'reception-extend', data }));
+    }
+    if (row.status !== 'revoked') controls.push(button({ label: 'Revoke', size: 'xs', variant: 'danger-text', action: 'reception-revoke', data }));
+    if (row.kind === 'intake_form' && readIntakeFormCopySource(detail.metadata) !== null) {
+      controls.push(button({ label: 'Duplicate form', size: 'xs', disabled: state.loading, action: 'reception-duplicate-form', data }));
+    }
+  }
+  const actions = actionBar({ gap: 4, bordered: !schedulingDesktop, children: controls });
+  const availability = renderBookingAvailability(detail, state, schedulingDesktop);
+  const intake = row.kind === 'scheduling_link' && row.status !== 'revoked' && state.booking_intake_forms
+    ? renderBookingIntakeSetting(detail, state.booking_intake_forms, state.loading, schedulingDesktop) : '';
+  const meta = `<div class="reception-detail-meta">
+    <span class="reception-row-meta">${e(row.expiry_label)}</span>
+    <span class="reception-row-meta">Created ${e(timeAgo(row.created_at, now))}</span>
+    <span class="reception-row-meta">${row.audit_count} ${row.audit_count === 1 ? 'access' : 'accesses'}</span>
+    <span class="reception-row-meta">${detail.distinct_source_ip_count} distinct ${detail.distinct_source_ip_count === 1 ? 'source IP' : 'source IPs'}</span>
+  </div>`;
+  const packet = `<div class="reception-detail-section">
+    <h4 class="reception-subhead">Packet declaration</h4>
+    <p class="reception-row-meta">
+      Packet kind <code class="reception-mono">${e(pkt.packet_kind)}</code>
+      · source <code class="reception-mono">${e(pkt.source_query_ref.kind)}</code>
+    </p>
+    <p class="reception-row-meta">Visible fields: ${fieldsVisible}</p>
+  </div>`;
+  const share = `<div class="reception-detail-section">
+    <h4 class="reception-subhead">Share cards</h4>
+    ${renderShareCards(detail, schedulingDesktop)}
+  </div>`;
+  const safety = renderSafetyLabels(row);
+  const name = schedulingDesktop && typeof detail.metadata.display_name === 'string' ? detail.metadata.display_name.trim() : '';
+  const title = row.is_singleton ? 'Reception page' : name || row.endpoint_id;
   return `
-    <div class="reception-detail">
+    <div class="reception-detail${schedulingDesktop ? ' reception-scheduling-detail' : ''}" ${dataAttrs({ 'detail-endpoint-id': row.endpoint_id })}>
       <div class="reception-detail-head">
         ${button({ label: '← Back to Reception', size: 'xs', action: 'reception-close-detail' })}
-        <h3 class="reception-detail-title" tabindex="-1">${e(row.is_singleton ? 'Reception page' : row.endpoint_id)}</h3>
+        <h3 class="reception-detail-title" tabindex="-1">${e(title)}</h3>
         ${badge({ label: statusLabel(row.status), tone: statusBadgeTone(row.status) })}
+        ${schedulingDesktop ? visitor : ''}
+        ${schedulingDesktop && controls.length ? renderSchedulingDisclosure('manage', 'Manage link', actions) : ''}
       </div>
-      ${renderSafetyLabels(row)}
-      <div class="reception-detail-meta">
-        <span class="reception-row-meta">${e(row.expiry_label)}</span>
-        <span class="reception-row-meta">Created ${e(timeAgo(row.created_at, now))}</span>
-        <span class="reception-row-meta">${row.audit_count} ${row.audit_count === 1 ? 'access' : 'accesses'}</span>
-        <span class="reception-row-meta">${detail.distinct_source_ip_count} distinct ${detail.distinct_source_ip_count === 1 ? 'source IP' : 'source IPs'}</span>
-      </div>
-      ${
-        !row.is_singleton
-          ? actionBar({
-              gap: 4,
-              bordered: true,
-              children:
-                row.status === 'active'
-                  ? [
-                      button({ label: 'Disable', size: 'xs', action: 'reception-disable', data: { 'endpoint-id': row.endpoint_id } }),
-                      ...(visitorShareAvailable
-                        ? [
-                            button({ label: 'View as visitor', size: 'xs', action: 'reception-preview-as-visitor', data: { 'endpoint-id': row.endpoint_id } }),
-                            button({ label: 'Rotate token', size: 'xs', action: 'reception-rotate-token', data: { 'endpoint-id': row.endpoint_id } }),
-                          ]
-                        : []),
-                      button({ label: 'Extend', size: 'xs', action: 'reception-extend', data: { 'endpoint-id': row.endpoint_id } }),
-                      button({ label: 'Revoke', size: 'xs', variant: 'danger-text', action: 'reception-revoke', data: { 'endpoint-id': row.endpoint_id } }),
-                    ]
-                  : row.status === 'disabled'
-                    ? [
-                        button({ label: 'Enable', size: 'xs', variant: 'primary', action: 'reception-enable', data: { 'endpoint-id': row.endpoint_id } }),
-                        button({ label: 'Revoke', size: 'xs', variant: 'danger-text', action: 'reception-revoke', data: { 'endpoint-id': row.endpoint_id } }),
-                      ]
-                    : row.status === 'expired'
-                      ? [
-                          button({ label: 'Extend', size: 'xs', variant: 'primary', action: 'reception-extend', data: { 'endpoint-id': row.endpoint_id } }),
-                          button({ label: 'Revoke', size: 'xs', variant: 'danger-text', action: 'reception-revoke', data: { 'endpoint-id': row.endpoint_id } }),
-                        ]
-                      : [],
-            })
-          : ''
-      }
-      <div class="reception-detail-section">
-        <h4 class="reception-subhead">Packet declaration</h4>
-        <p class="reception-row-meta">
-          Packet kind <code class="reception-mono">${e(pkt.packet_kind)}</code>
-          · source <code class="reception-mono">${e(pkt.source_query_ref.kind)}</code>
-        </p>
-        <p class="reception-row-meta">Visible fields: ${fieldsVisible}</p>
-      </div>
-      <div class="reception-detail-section">
-        <h4 class="reception-subhead">Share cards</h4>
-        ${renderShareCards(detail)}
-      </div>
+      ${schedulingDesktop ? `
+        <div class="reception-scheduling-identity">
+          <span>Scheduling link${title === row.endpoint_id ? '' : ` · ${e(row.endpoint_id)}`}</span>${safety}
+        </div>
+        ${schedulingStatus}
+        <div class="reception-scheduling-columns${availability ? ' reception-scheduling-columns--with-availability' : ''}">
+          ${availability}
+          <div class="reception-scheduling-intake-share">${intake}${share}</div>
+        </div>`
+        : safety + meta + (row.is_singleton ? '' : actions)}
+      ${row.kind === 'intake_form' && row.status !== 'revoked' ? `
+        <div class="reception-detail-section">
+          <a href="${e(intakeReplySettingsHref(row.endpoint_id))}">Reply deadline</a>
+        </div>` : ''}
+      ${row.kind === 'intake_form' && row.status !== 'revoked' && state.intake_details_supported ? `
+        <div class="reception-detail-section">
+          <h4 class="reception-subhead">Visitor updates</h4>
+          <p class="reception-row-meta">When enabled, each receipt offers a private link for one text update within seven days.</p>
+          ${button({ label: visitorUpdates ? 'Turn off visitor updates' : 'Allow visitor updates',
+            size: 'xs', disabled: state.loading, action: 'reception-set-intake-details',
+            data: { 'endpoint-id': row.endpoint_id, checked: String(!visitorUpdates) } })}
+        </div>` : ''}
+      ${schedulingDesktop ? '' : availability + intake + packet + share}
       <div class="reception-detail-section">
         <h4 class="reception-subhead">Access log</h4>
+        ${schedulingDesktop ? meta : ''}
         ${accessRows.length > 0 ? `<div class="reception-access-log-scroll" role="region" aria-label="Endpoint access log" tabindex="0">${accessTable}</div>` : accessTable}
       </div>
+      ${schedulingDesktop ? renderSchedulingDisclosure('packet', 'Technical details', packet) : ''}
     </div>
   `;
 };
@@ -943,6 +1103,7 @@ export const renderViewAsVisitorView = (vav: ViewAsVisitorModel, closeAction = '
   // forms), never the live DOM. `e()` escapes it for the `srcdoc`
   // attribute.
   const freshnessTone = vav.preview_is_fresh ? 'info' : 'warn';
+  const requestTypes = vav.intake_request_types;
   return `
     <div class="reception-vav">
       <div class="reception-vav-top">
@@ -964,6 +1125,13 @@ export const renderViewAsVisitorView = (vav: ViewAsVisitorModel, closeAction = '
         })}</div>` : ''}
         <div class="reception-vav-preview">
           <h4 class="reception-subhead">Server-rendered visitor page</h4>
+          ${requestTypes ? `<label class="reception-form-field">
+            Preview request type
+            <select class="reception-form-select" data-field-control="select" data-field-key="${INTAKE_PREVIEW_REQUEST_TYPE_FIELD}">
+              <option value=""${requestTypes.selected === undefined ? ' selected' : ''}>Opening question</option>
+              ${requestTypes.values.map(option => `<option value="${e(option.value)}"${option.value === requestTypes.selected ? ' selected' : ''}>${e(option.label)}</option>`).join('')}
+            </select>
+          </label>` : ''}
           <iframe
             class="reception-vav-frame"
             sandbox=""
@@ -987,6 +1155,8 @@ export const renderViewAsVisitorView = (vav: ViewAsVisitorModel, closeAction = '
 
 /** Render options for `renderReceptionPage`. */
 export interface RenderReceptionPageOptions {
+  /** Use the scheduling-link workspace on wide, fine-pointer desktops. */
+  schedulingDesktop?: boolean;
   /** When true, the singleton's "Edit page" button + the section's
    *  `reception_page` create button are rendered disabled with a tooltip
    *  — the route's page-config cache has not yet completed its first
@@ -1017,6 +1187,8 @@ export const renderReceptionPage = (
   const view = resolveReceptionActiveView(state);
   const editPageGated = opts.editPageGated ?? false;
   const pendingAsksCount = opts.pendingAsksCount ?? 0;
+  const schedulingDesktop = opts.schedulingDesktop === true && view === 'detail'
+    && state.detail?.row.kind === 'scheduling_link';
   const loading = state.loading
     ? '<div class="reception-loading-bar" role="status" aria-label="Working…"></div>'
     : '';
@@ -1034,7 +1206,8 @@ export const renderReceptionPage = (
   if (view === 'view_as_visitor' && state.view_as_visitor !== null) {
     body = renderViewAsVisitorView(state.view_as_visitor);
   } else if (view === 'detail' && state.detail !== null) {
-    body = renderDetailView(state.detail, now);
+    body = renderDetailView(state.detail, now, state,
+      schedulingDesktop ? renderStatusHeader(state, pendingAsksCount, true) : undefined);
   } else if (view === 'list' && state.page !== null) {
     body = renderListView(state.page, state, now, editPageGated);
   } else {
@@ -1058,7 +1231,7 @@ export const renderReceptionPage = (
   return `
     <div class="reception-page" ${dataAttrs({ view })}>
       ${loading}
-      ${renderStatusHeader(state, pendingAsksCount)}
+      ${schedulingDesktop ? '' : renderStatusHeader(state, pendingAsksCount)}
       ${error}
       <div class="reception-body">${body}</div>
     </div>
@@ -1077,6 +1250,7 @@ export interface ReceptionPageViewOptions {
   /** The page shell — the mount subscribes to it + drives the
    *  mount-native actions off it (`RECEPTION_PAGE_NATIVE_ACTIONS`). */
   shell: ReceptionPageShell;
+  bookingOfferMail?: import('./booking-offer-mail.js').BookingOfferMail;
   /** Handler for the host-forwarded actions — `rotate-token` /
    *  `create-from-preview`'s one-shot results, the authoring / wizard
    *  composed payloads, `extend`'s date, the `revoke` /
@@ -1136,6 +1310,17 @@ interface VisitorPreviewOrigin {
   ownsFocus: () => boolean;
 }
 
+const schedulingDisclosureSelector = 'details[data-reception-scheduling-disclosure]';
+const schedulingSelectAttributes = ['data-booking-outlook-calendar', 'data-booking-intake-form'] as const;
+const defaultSelectValue = (select: HTMLSelectElement): string =>
+  Array.from(select.options).find(option => option.defaultSelected)?.value ?? select.options[0]?.value ?? '';
+const inventoryHash = receptionSectionAddress('endpoints').hash;
+
+interface SchedulingInventoryPosition {
+  id: string;
+  scrollTop: number;
+}
+
 /** Mount the Reception page into a host element — the `mountServerPill`
  *  shape. Subscribes to the shell, re-renders on every state change, and
  *  installs a delegated `data-action` dispatcher: the mount-native
@@ -1158,12 +1343,33 @@ export const mountReceptionPage = (
   let lastHtml = '';
   const doc = host.ownerDocument;
   const focusOwner = doc ? trackCustomerWorkspaceFocus(doc) : null;
+  const schedulingDesktop = doc?.defaultView?.matchMedia?.(RECEPTION_SCHEDULING_DESKTOP_MEDIA);
+  const view = doc?.defaultView;
+  const pageScroller = () => host.closest?.('[data-recued-webclient-content]') ?? doc?.scrollingElement ?? null;
   let detailFocus: { id: string; current: () => boolean } | null = null;
+  let inventoryReturn: (SchedulingInventoryPosition & { opened: boolean }) | null = null;
+  const savedPosition = view?.location?.hash === inventoryHash
+    ? view.history?.state?.recuedSchedulingInventory as Partial<SchedulingInventoryPosition> | undefined : undefined;
+  let browserReturn = typeof savedPosition?.id === 'string' && typeof savedPosition.scrollTop === 'number'
+    && Number.isFinite(savedPosition.scrollTop) ? { id: savedPosition.id, scrollTop: savedPosition.scrollTop } : null;
+  let renderedDetailId: string | undefined;
+  const schedulingDisclosures = new Map<string, boolean>();
+  const schedulingChoices = new Map<string, { value: string; saved: string }>();
   let previewOrigin: VisitorPreviewOrigin | null = null;
   let renderedPreview: ViewAsVisitorModel | null = null;
+  let specialHoursEditor: { endpointId: string; abort: AbortController } | null = null;
+  let teamEditor: { endpointId: string; abort: AbortController } | null = null;
+  let coverEditor: { endpointId: string; abort: AbortController } | null = null;
+  let waitlistEditor: { endpointId: string; abort: AbortController } | null = null;
   const findAction = (action: string, endpointId?: string): HTMLElement | undefined =>
     Array.from(host.querySelectorAll?.<HTMLElement>('[data-action]') ?? []).find(el =>
       el.dataset.action === action && el.dataset.endpointId === endpointId && !el.matches(':disabled'));
+
+  const restoreInventory = (origin: SchedulingInventoryPosition, focus: boolean): void => {
+    const scroller = pageScroller();
+    if (scroller) scroller.scrollTop = origin.scrollTop;
+    if (focus) findAction('reception-open-detail', origin.id)?.focus({ preventScroll: true });
+  };
 
   const restorePreviewOrigin = (origin: VisitorPreviewOrigin): void => {
     const target = findAction('reception-preview-as-visitor', origin.endpointId)
@@ -1185,15 +1391,49 @@ export const mountReceptionPage = (
   const render = (): void => {
     if (disposed) return;
     const state = shell.getState();
+    if (teamEditor && (state.detail_endpoint_id !== teamEditor.endpointId || state.detail?.row.status === 'revoked')) {
+      teamEditor.abort.abort();
+      teamEditor = null;
+    }
+    if (coverEditor && (state.detail_endpoint_id !== coverEditor.endpointId || state.detail?.row.status === 'revoked')) {
+      coverEditor.abort.abort();
+      coverEditor = null;
+    }
+    if (specialHoursEditor && state.detail_endpoint_id !== specialHoursEditor.endpointId) {
+      specialHoursEditor.abort.abort();
+      specialHoursEditor = null;
+    }
+    if (waitlistEditor && (state.detail_endpoint_id !== waitlistEditor.endpointId || state.detail?.row.status === 'revoked')) {
+      waitlistEditor.abort.abort();
+      waitlistEditor = null;
+    }
     const preview = state.view_as_visitor;
     const html = renderReceptionPage(state, now(), {
       editPageGated: gateEditPage(),
       pendingAsksCount: resolvePendingAsksCount(),
+      schedulingDesktop: schedulingDesktop?.matches,
     });
     if (html === lastHtml) return;
     const active = doc?.activeElement as HTMLElement | null;
-    const previous = active && host.contains(active) ? { action: active.dataset.action, id: active.dataset.endpointId } : null;
-    const focusedDetail = active && host.contains(active) && active.matches('.reception-detail-title') ? active.textContent : null;
+    const focused = active && host.contains(active) ? active : null;
+    const previous = focused ? { action: focused.dataset.action, id: focused.dataset.endpointId } : null;
+    const endpointId = state.detail?.row.endpoint_id;
+    const sameDetail = endpointId !== undefined && endpointId === renderedDetailId;
+    const focusedDetail = sameDetail && focused?.matches('.reception-detail-title');
+    const focusedDisclosure = focused?.matches('summary') ? focused.parentElement?.dataset.receptionSchedulingDisclosure : undefined;
+    const focusedChoice = schedulingSelectAttributes.find(attribute => focused?.hasAttribute(attribute));
+    if (!sameDetail) {
+      schedulingDisclosures.clear();
+      schedulingChoices.clear();
+    } else if (state.detail?.row.kind === 'scheduling_link') {
+      for (const disclosure of host.querySelectorAll?.<HTMLDetailsElement>(schedulingDisclosureSelector) ?? []) {
+        schedulingDisclosures.set(disclosure.dataset.receptionSchedulingDisclosure!, disclosure.open);
+      }
+      for (const attribute of schedulingSelectAttributes) {
+        const select = host.querySelector?.<HTMLSelectElement>(`select[${attribute}]`);
+        if (select) schedulingChoices.set(attribute, { value: select.value, saved: defaultSelectValue(select) });
+      }
+    }
     const revealPreview = preview !== null && preview !== renderedPreview && previewOrigin !== null
       && (previewOrigin.ownsFocus() || previous?.action === 'reception-preview-as-visitor' && previous.id === previewOrigin.endpointId);
     const mountedPreview = preview !== null && preview === renderedPreview
@@ -1206,7 +1446,18 @@ export const mountReceptionPage = (
       if (!nextPreview || !reconcileNativeField(host, next, mountedPreview, nextPreview)) host.innerHTML = html;
     } else host.innerHTML = html;
     renderedPreview = preview;
+    renderedDetailId = endpointId;
     lastHtml = html;
+    for (const disclosure of host.querySelectorAll?.<HTMLDetailsElement>(schedulingDisclosureSelector) ?? []) {
+      disclosure.open = schedulingDisclosures.get(disclosure.dataset.receptionSchedulingDisclosure!) === true;
+    }
+    for (const [attribute, choice] of schedulingChoices) {
+      const select = host.querySelector?.<HTMLSelectElement>(`select[${attribute}]`);
+      if (select && choice.saved === defaultSelectValue(select)
+        && Array.from(select.options).some(option => option.value === choice.value && !option.disabled)) {
+        select.value = choice.value;
+      }
+    }
     if (state.loading) {
       for (const control of host.querySelectorAll?.<HTMLButtonElement>('button[data-action]') ?? []) {
         if (['reception-refresh', 'reception-enable', 'reception-disable'].includes(control.dataset.action ?? '')) control.disabled = true;
@@ -1217,10 +1468,40 @@ export const mountReceptionPage = (
     }
     if (previous?.action && !detailFocus) findAction(previous.action, previous.id)?.focus({ preventScroll: true });
     const heading = host.querySelector?.<HTMLElement>('.reception-detail-title');
-    if (focusedDetail !== null && heading?.textContent === focusedDetail) heading.focus({ preventScroll: true });
+    if (focusedDetail) heading?.focus({ preventScroll: true });
+    if (sameDetail && focusedDisclosure) {
+      const disclosure = Array.from(host.querySelectorAll?.<HTMLDetailsElement>(schedulingDisclosureSelector) ?? [])
+        .find(node => node.dataset.receptionSchedulingDisclosure === focusedDisclosure);
+      (disclosure?.querySelector('summary') ?? heading)?.focus({ preventScroll: true });
+    }
+    if (sameDetail && focusedChoice) {
+      (host.querySelector?.<HTMLElement>(`select[${focusedChoice}]`) ?? heading)?.focus({ preventScroll: true });
+    }
+    if (inventoryReturn && endpointId === inventoryReturn.id) inventoryReturn.opened = true;
+    if (inventoryReturn?.opened && state.detail_endpoint_id === null && endpointId === undefined) {
+      const origin = inventoryReturn;
+      inventoryReturn = null;
+      restoreInventory(origin, !!focused || !active || active === doc?.body);
+    }
+    if (browserReturn && state.detail_endpoint_id === null && endpointId === undefined
+      && findAction('reception-open-detail', browserReturn.id)) {
+      const origin = browserReturn;
+      const ownsFocus = focusOwner?.capture();
+      browserReturn = null;
+      // The route host is attached after its initial render on browser Back.
+      view?.requestAnimationFrame?.(() => {
+        if (!disposed && view.location.hash === inventoryHash) restoreInventory(origin, ownsFocus?.() === true);
+      });
+    }
     if (detailFocus && state.detail?.row.endpoint_id === detailFocus.id) {
       const requested = detailFocus; detailFocus = null;
-      if (requested.current()) host.querySelector<HTMLElement>('.reception-detail-title')?.focus({ preventScroll: true });
+      if (requested.current()) {
+        if (schedulingDesktop?.matches && state.detail.row.kind === 'scheduling_link') {
+          const scroller = pageScroller();
+          if (scroller) scroller.scrollTop = 0;
+        }
+        heading?.focus({ preventScroll: true });
+      }
     }
     if (revealPreview) {
       const review = host.querySelector<HTMLElement>('.reception-vav');
@@ -1255,6 +1536,16 @@ export const mountReceptionPage = (
     'reception-open-detail': (d: DOMStringMap) => {
       if (!d.endpointId) return;
       if (previewOrigin !== null) closeVisitorPreview();
+      const fromDesktopSchedulingRow = schedulingDesktop?.matches && shell.getState().page?.sections.some(section =>
+        section.kind === 'scheduling_link' && section.rows.some(row => row.endpoint_id === d.endpointId));
+      inventoryReturn = fromDesktopSchedulingRow
+        ? { id: d.endpointId, scrollTop: pageScroller()?.scrollTop ?? 0, opened: false } : null;
+      if (inventoryReturn && view?.location?.hash === inventoryHash && view.history) {
+        const { id, scrollTop } = inventoryReturn;
+        try {
+          view.history.replaceState({ ...view.history.state, recuedSchedulingInventory: { id, scrollTop } }, '');
+        } catch { /* Embedded browsers can deny History writes. */ }
+      }
       detailFocus = { id: d.endpointId, current: focusOwner?.capture() ?? (() => false) };
       // R19 Slice 4 — routed detail: navigate to the deep link (a durable,
       // shareable URL); the re-mounted spine reconciles the detail open from
@@ -1285,9 +1576,126 @@ export const mountReceptionPage = (
     'reception-disable': (d: DOMStringMap) => {
       if (d.endpointId) runAction(() => shell.disableEndpoint(d.endpointId!), 'reception-disable', d.endpointId, 'reception-enable');
     },
+    'reception-set-intake-details': (d: DOMStringMap) => {
+      const id = d.endpointId;
+      const setEnabled = shell.setIntakeDetailsEnabled;
+      if (!id || !setEnabled) return;
+      runAction(() => setEnabled(id, d.checked === 'true'), 'reception-set-intake-details', id);
+    },
+    'reception-set-calendar-check': (d: DOMStringMap) => {
+      const id = d.endpointId;
+      const setCalendarCheck = shell.setSchedulingCalendarCheck;
+      if (!id || !setCalendarCheck) return;
+      runAction(() => setCalendarCheck(id, d.checked === 'true'), 'reception-set-calendar-check', id);
+    },
+    'reception-set-booking-limit': (d: DOMStringMap) => {
+      const id = d.endpointId;
+      const setLimit = shell.setOneBookingAtATime;
+      if (!id || !setLimit) return;
+      runAction(() => setLimit(id, d.checked === 'true'), 'reception-set-booking-limit', id);
+    },
+    'reception-booking-team': (d: DOMStringMap) => {
+      const id = d.endpointId;
+      const state = shell.getState();
+      const detail = state.detail;
+      const save = shell.setSchedulingTeam;
+      if (!id || detail?.row.endpoint_id !== id || detail.row.kind !== 'scheduling_link'
+        || detail.row.status === 'revoked' || state.loading || teamEditor || !save || !doc) return;
+      const editor = { endpointId: id, abort: new AbortController() };
+      teamEditor = editor;
+      findAction('reception-booking-team', id)?.focus({ preventScroll: true });
+      void openBookingTeamDialog(doc, {
+        team: isSchedulingLinkTeam(detail.metadata.team) ? detail.metadata.team : null,
+        calendars: state.outlook_booking_calendars ?? [], mailboxes: state.booking_team_mailboxes ?? [],
+        save: input => save(id, input), signal: editor.abort.signal,
+      }).finally(() => {
+        if (teamEditor !== editor) return;
+        teamEditor = null;
+        if (!disposed) findAction('reception-booking-team', id)?.focus({ preventScroll: true });
+      });
+    },
+    'reception-booking-cover': (d: DOMStringMap) => {
+      const id = d.endpointId;
+      const state = shell.getState();
+      const detail = state.detail;
+      const callers = shell.bookingCover;
+      if (!id || detail?.row.endpoint_id !== id || detail.row.kind !== 'scheduling_link' || !callers || !doc
+        || detail.row.status === 'revoked' || state.loading || coverEditor || !state.booking_cover_supported) return;
+      const config = detail.metadata.available_window_definition as SchedulingLinkAvailableWindowDefinition | undefined;
+      if (typeof config?.tz !== 'string' || !isSchedulingLinkTeam(detail.metadata.team)) return;
+      const editor = { endpointId: id, abort: new AbortController() };
+      coverEditor = editor;
+      findAction('reception-booking-cover', id)?.focus({ preventScroll: true });
+      void openBookingCoverDialog(doc, { endpointId: id, hosts: detail.metadata.team.hosts,
+        timeZone: config.tz, callers, signal: editor.abort.signal }).finally(() => {
+        if (coverEditor !== editor) return;
+        coverEditor = null;
+        if (!disposed) findAction('reception-booking-cover', id)?.focus({ preventScroll: true });
+      });
+    },
+    'reception-special-hours': (d: DOMStringMap) => {
+      const id = d.endpointId;
+      const state = shell.getState();
+      const detail = state.detail;
+      const save = shell.setSchedulingSpecialHours;
+      if (!id || detail?.row.endpoint_id !== id || detail.row.kind !== 'scheduling_link'
+        || detail.row.status === 'revoked' || state.loading || specialHoursEditor || !save || !doc) return;
+      const config = detail.metadata.available_window_definition as SchedulingLinkAvailableWindowDefinition | undefined;
+      if (typeof config?.tz !== 'string') return;
+      const dates = parseSchedulingLinkSpecialHours(config.special_hours ?? []);
+      if (!dates) return;
+      const calendarId = typeof detail.metadata.closure_calendar_id === 'string' ? detail.metadata.closure_calendar_id : null;
+      const editor = { endpointId: id, abort: new AbortController() };
+      specialHoursEditor = editor;
+      findAction('reception-special-hours', id)?.focus({ preventScroll: true });
+      void openBookingSpecialHoursDialog(doc, { timeZone: config.tz, dates, calendarId, closureCalendars: state.booking_closure_calendars,
+        save: input => save(id, input), signal: editor.abort.signal }).finally(() => {
+        if (specialHoursEditor !== editor) return;
+        specialHoursEditor = null;
+        if (!disposed) findAction('reception-special-hours', id)?.focus({ preventScroll: true });
+      });
+    },
+    'reception-set-booking-intake': (d: DOMStringMap) => {
+      const id = d.endpointId;
+      const detail = shell.getState().detail;
+      const save = shell.setBookingIntakeForm;
+      const input = host.querySelector<HTMLSelectElement>('[data-booking-intake-form]');
+      if (!id || !save || !input || detail?.row.endpoint_id !== id || detail.row.kind !== 'scheduling_link') return;
+      const saved = detail.metadata.pre_appointment_form_id;
+      const expected_form_id = typeof saved === 'string' ? saved : null;
+      const form_id = input.value || null;
+      if (form_id === expected_form_id) return;
+      runAction(() => save(id, { form_id, expected_form_id }), 'reception-set-booking-intake', id);
+    },
+    'reception-set-outlook-calendar': (d: DOMStringMap) => {
+      const id = d.endpointId;
+      const setCalendar = shell.setSchedulingOutlookCalendar;
+      const input = host.querySelector<HTMLSelectElement>('[data-booking-outlook-calendar]');
+      if (!id || !setCalendar || !input || shell.getState().detail?.row.endpoint_id !== id) return;
+      const calendar = parseOutlookBookingCalendarValue(input.value);
+      if (input.value && !calendar) return;
+      runAction(() => setCalendar(id, calendar), 'reception-set-outlook-calendar', id);
+    },
+    'reception-booking-waitlist': (d: DOMStringMap) => {
+      const id = d.endpointId;
+      const detail = shell.getState().detail;
+      const calls = shell.bookingWaitlist;
+      if (!doc || !calls || !id || detail?.row.endpoint_id !== id || detail.row.kind !== 'scheduling_link'
+        || detail.row.status === 'revoked' || waitlistEditor) return;
+      const editor = { endpointId: id, abort: new AbortController() };
+      waitlistEditor = editor;
+      findAction('reception-booking-waitlist', id)?.focus({ preventScroll: true });
+      void openBookingWaitlistDialog(doc, id, calls, editor.abort.signal, opts.bookingOfferMail).then(async draft => {
+        if (waitlistEditor !== editor) return;
+        waitlistEditor = null;
+        if (!disposed) findAction('reception-booking-waitlist', id)?.focus({ preventScroll: true });
+        if (draft) await opts.bookingOfferMail?.open(draft, () => !disposed && !editor.abort.signal.aborted
+          && shell.getState().detail?.row.endpoint_id === id);
+      });
+    },
     'reception-preview-as-visitor': (d: DOMStringMap) => {
       if (!d.endpointId || previewOrigin !== null) return;
-      const scroller = host.closest?.('[data-recued-webclient-content]') ?? doc?.scrollingElement ?? null;
+      const scroller = pageScroller();
       const origin: VisitorPreviewOrigin = { endpointId: d.endpointId, scroller,
         scrollTop: scroller?.scrollTop ?? 0, ownsFocus: () => false };
       previewOrigin = origin;
@@ -1315,6 +1723,7 @@ export const mountReceptionPage = (
     },
     'reception-launch-wizard': forward('reception-launch-wizard'),
     'reception-new-endpoint': forward('reception-new-endpoint'),
+    'reception-duplicate-form': forward('reception-duplicate-form'),
     'reception-edit-page': forward('reception-edit-page'),
     'reception-pair-intake-recipe': forward('reception-pair-intake-recipe'),
     'reception-extend': forward('reception-extend'),
@@ -1328,7 +1737,11 @@ export const mountReceptionPage = (
     root: host,
     handlers,
   });
+  const detachIntakePreview = attachIntakePreviewChooser(host, selected => {
+    if (previewOrigin) swallow(shell.previewEndpointAsVisitor(previewOrigin.endpointId, selected));
+  });
   const unsubscribe = shell.subscribe(render);
+  schedulingDesktop?.addEventListener?.('change', render);
   render();
 
   return {
@@ -1336,10 +1749,20 @@ export const mountReceptionPage = (
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      teamEditor?.abort.abort();
+      teamEditor = null;
+      coverEditor?.abort.abort();
+      coverEditor = null;
+      specialHoursEditor?.abort.abort();
+      specialHoursEditor = null;
+      waitlistEditor?.abort.abort();
+      waitlistEditor = null;
+      schedulingDesktop?.removeEventListener?.('change', render);
       unsubscribe();
       if (previewOrigin !== null) closeVisitorPreview();
       focusOwner?.dispose();
       detachDispatcher();
+      detachIntakePreview();
       host.innerHTML = '';
     },
   };

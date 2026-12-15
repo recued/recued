@@ -2,6 +2,7 @@
  *  page that showed it, by the element that holds it or by its row's label, which stays when the value
  *  changes; and the values a chat reply set apart. */
 import { describe, expect, it } from 'vitest';
+import { isCanonicalOpStep } from '@recued/contracts';
 import type { BrowserPlanCallWithSteps } from '../bridges/browser-flow-record.js';
 import { findValueInRead, readShows } from '../bridges/html-selector.js';
 import { answerValuesOf } from '../answer-values.js';
@@ -14,12 +15,19 @@ const ARTICLE = `<h1 id="firstHeading"><span class="mw-page-title-main">Python (
 <ul><li><span class="score">345 points</span></li><li><span class="score">120 points</span></li></ul>`;
 
 describe('D-402 slice B2b — a value in a read', () => {
-  it('in a row of a table or a definition: its row\'s label, which stays when the value changes', () => {
+  it('reads a table row by its label, which stays when the value changes', () => {
     expect(findValueInRead(ARTICLE, '20 February 1991')).toEqual({ find: 'First appeared', text: '20 February 1991; 33 years ago' });
     expect(findValueInRead(ARTICLE, 'Guido van Rossum')).toEqual({ find: 'Designed by', text: 'Guido van Rossum' });
     // 2026-11-20 — a label the page shows more than once is no `find`: a find answers every line that holds it,
     // whatever its case, so "Points" would read "345 points" and "120 points" too. The element alone instead.
     expect(findValueInRead(ARTICLE, '345')).toEqual({ selector: 'dd', text: '345' });
+  });
+
+  it('reads the value of a definition when its term is on a separate line', () => {
+    const html = '<dl id="configuration"><dt>Region</dt><dd id="selected-region">North ridge</dd>'
+      + '<dt>Dispatch frequency</dt><dd>Every six hours</dd></dl><dl><dt>Status</dt><dd>Ready</dd></dl>';
+    expect(findValueInRead(html, 'North ridge')).toEqual({ selector: '#selected-region', text: 'North ridge' });
+    expect(findValueInRead(html, 'Every six hours')).toEqual({ selector: '#configuration', text: 'Every six hours' });
   });
 
   it('a row label other rows hold too (ranks "1." and "11."): the value\'s own element, first of its kind (task B)', () => {
@@ -71,6 +79,21 @@ describe('D-402 slice B2b — a value in a read', () => {
     expect(answerValuesOf('The page is a list of quotes.')).toEqual([]);
   });
 
+  it('keeps literal quotes inside a quoted answer value', () => {
+    const reply = String.raw`The first story listed is "Build: \"use the new path\"" and it has 290 points.`;
+    expect(answerValuesOf(reply)).toEqual(['Build: "use the new path"', '290 points']);
+    expect(answerValuesOf('The first story listed is “Build: "use the new path"” and it has 290 points.'))
+      .toEqual(['Build: "use the new path"', '290 points']);
+  });
+
+  it('takes string values from a JSON report, including arrays and fenced replies', () => {
+    const report = { 'Base fare': '$31.50', stops: [{ name: 'North terminal' }, { name: 'South depot' }],
+      fees: [{ label: 'Service fee', amount: '$4.00' }], confirmed: true, count: 2, unlisted: null };
+    const expected = ['$31.50', 'North terminal', 'South depot', 'Service fee', '$4.00'];
+    expect(answerValuesOf(JSON.stringify(report))).toEqual(expected);
+    expect(answerValuesOf('\x60\x60\x60json\n' + JSON.stringify(report, null, 2) + '\n\x60\x60\x60')).toEqual(expected);
+  });
+
   it('a value the page shows in several places: the place that reads it lastingly, not the deepest (slice B4)', () => {
     // An article's infobox names its designer; the links at the page's foot name him again, deeper down.
     const PAGE = '<table class="infobox"><tbody><tr><th>Designed by</th><td><a href="/wiki/G">Guido van Rossum</a></td></tr></tbody></table>'
@@ -95,7 +118,7 @@ describe('D-402 slice B2b — a value in a read', () => {
   it('a value with nothing lasting to read it by, under a heading: the section, by its heading (slice B4)', () => {
     const SEE_ALSO = '<h2 id="See_also">See also</h2><div class="div-col"><ul><li><a href="/wiki/A">Women in computing</a></li>'
       + '<li><a href="/wiki/B">Women in STEM fields</a></li></ul></div><h2 id="Notes">Notes</h2><ul><li><a href="/wiki/C">Other</a></li></ul>';
-    expect(findValueInRead(SEE_ALSO, 'Women in STEM fields')).toEqual({ find: 'See also', text: 'Women in STEM fields' });
+    expect(findValueInRead(SEE_ALSO, 'Women in STEM fields')).toEqual({ find: '#See_also', text: 'Women in STEM fields' });
   });
 
   it('a chat reply\'s values: a table\'s cells but not its header, a list item after its label, bold and quoted text', () => {
@@ -109,6 +132,8 @@ describe('D-402 slice B2b — a value in a read', () => {
     const REQUEST = 'Who said the second quote on that page, and what are its tags?';
     expect(answerValuesOf('The second quote on the page was said by C.S. Lewis. Its tags are: books, inspirational, reading, and tea.',
       REQUEST)).toEqual(['C.S. Lewis', 'books, inspirational, reading, and tea']);
+    expect(answerValuesOf('The second quote is by C.S. Lewis. Its tags are: books, inspirational, reading, tea.',
+      REQUEST)).toEqual(['C.S. Lewis', 'books, inspirational, reading, tea']);
     expect(answerValuesOf('It was written by C. S. Lewis.')).toEqual(['C. S. Lewis']);
     expect(answerValuesOf('Its price is 3.50.')).toEqual(['3.50']);
     // A sentence that ends on a letter is no initial: nothing, as before.
@@ -213,6 +238,55 @@ describe('D-402 slice B2b — the compiler reads the answer out', () => {
       // The search page as it was before the search: by its address.
       { url: SEARCH, do: 'read', selector: 'p.hint', form: 'text' },
     ]);
+  });
+
+  it('keeps a returned result from the document that was live before the next action', () => {
+    const search = 'https://shop.example.com/search';
+    const quote = 'https://shop.example.com/quote';
+    const nextPage = 'https://shop.example.com/locations';
+    const quoteDoc = 'bridge:work:3:D2';
+    const nextDoc = 'bridge:work:3:D3';
+    const reply = '{"checkout":{"total":"$23.40"}}';
+    const calls = (complete: boolean, observation = quoteDoc, truncated = !complete): BrowserPlanCallWithSteps[] => [
+      read(search, '<button id="quote">View quote</button>', 'inspect'),
+      { ...read(quote, '<p id="total">Total $23.40</p>', 'first', quoteDoc),
+        recipe_id: 'act-on-web-page', args: { page, steps: [{ do: 'click', selector: '#quote' }, { do: 'read', form: 'outline' }] },
+        acted: [{ do: 'click', url: search, title: 'Search', position: 1, at: 2,
+          element: { role: 'button', label: 'View quote', selector: '#quote' } }],
+        results: [{ step_id: 'act', result: { page: quoteDoc, url: quote, tabs: [{ page: observation, url: quote, reads: [
+          { step: 2, outline: 'Total $23.40', read_state: { source: 'bridge_read', complete, loading: false, truncated,
+            scope: { kind: 'page', form: 'outline' } } },
+        ] }] } }], reads: [{ page: quoteDoc, url: quote, html: '<p id="total">Total $23.40</p>', position: 2 }] },
+      { ...read(nextPage, '<table id="locations"><tr><td>North Terminal</td></tr></table>', 'second', nextDoc),
+        recipe_id: 'act-on-web-page', args: { page: quoteDoc, steps: [
+          { do: 'click', selector: '#locations-link' }, { do: 'table', selector: '#locations' },
+        ] },
+        acted: [{ do: 'click', url: quote, title: 'Quote', position: 1, at: 3,
+          element: { role: 'link', label: 'Locations', selector: '#locations-link' } }],
+      },
+    ];
+    const steps = (plan: BrowserPlanCallWithSteps[]) => compilePlan({
+      by: 'chat', calls: plan, reply, answer: [{ value: '$23.40' }],
+    }).recipe.steps.flatMap(step => isCanonicalOpStep(step) && step.op === 'core.dom.act' && Array.isArray(step.args?.steps) ? step.args.steps : []);
+    const recoversTotal = expect.objectContaining({ do: 'read', selector: '#total' });
+    const retained = steps(calls(true));
+    const readsBeforeNavigation = (replay: ReturnType<typeof steps>) => {
+      expect(replay.filter(step => step.do === 'read' && step.selector === '#total')).toHaveLength(1);
+      expect(replay.findIndex(step => step.do === 'read' && step.selector === '#total'))
+        .toBeLessThan(replay.findIndex(step => step.selector === '#locations-link'));
+    };
+    readsBeforeNavigation(retained);
+    expect(retained).toContainEqual(expect.objectContaining({ do: 'read', form: 'outline' }));
+    expect(retained).toContainEqual(expect.objectContaining({ do: 'table', selector: '#locations' }));
+    readsBeforeNavigation(steps(calls(false, quoteDoc, false)));
+    const repeatedSnapshot = calls(true);
+    repeatedSnapshot[2]!.reads!.push({ ...repeatedSnapshot[1]!.reads![0]!, position: 1 });
+    readsBeforeNavigation(steps(repeatedSnapshot));
+    const withoutPosition = calls(true);
+    delete withoutPosition[1]!.reads![0]!.position;
+    readsBeforeNavigation(steps(withoutPosition));
+    expect(steps(calls(false))).toContainEqual(recoversTotal);
+    expect(steps(calls(true, nextDoc))).toContainEqual(recoversTotal);
   });
 });
 

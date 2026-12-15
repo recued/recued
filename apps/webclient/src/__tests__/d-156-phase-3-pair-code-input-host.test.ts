@@ -973,7 +973,7 @@ describe('mountPairCodeInputHost — deeplink seed', () => {
     expect(fake.getHtml()).toContain(
       'Changing servers also clears any pairing code.',
     );
-    expect(fake.getHtml()).not.toContain('Type its address');
+    expect(fake.getHtml()).toContain('The server address is set.');
     expect(fake.getHtml()).toMatch(
       new RegExp(
         `id="${PAIR_CODE_INPUT_SERVER_URL_ID}"[\\s\\S]*?readonly[\\s\\S]*?aria-describedby="webclient-pair-code-input-secure-resume-notice"`,
@@ -1799,7 +1799,7 @@ describe('mountPairCodeInputHost — guided reauthorization', () => {
     );
     expect(html).not.toContain('another tab is reconnecting');
     expect(html).not.toContain('Waiting for other tab');
-    expect(html).not.toContain('Make a new one');
+    expect(html).not.toContain('Create a recovery key');
     expect(html).not.toContain('Restore a backup');
     expect(fake.getServerFocus()).toHaveBeenCalledOnce();
     expect(fake.getBootPendingRemove()).toHaveBeenCalledWith(
@@ -1831,7 +1831,7 @@ describe('mountPairCodeInputHost — guided reauthorization', () => {
     expect(html).not.toContain(PAIR_CODE_INPUT_RECOVERY_HELP_ATTR);
     expect(html).toContain('value="https://alice.recued.cloud:8443"');
     expect(html).toContain('(only the first time this server is paired)');
-    expect(html).not.toContain('Make a new one');
+    expect(html).not.toContain('Create a recovery key');
     expect(html).not.toContain('Restore a backup');
     expect(fake.getSubmitBtn()?.textContent).toContain(
       'Reconnect this browser',
@@ -1880,7 +1880,7 @@ describe('mountPairCodeInputHost — guided reauthorization', () => {
       'An earlier setup stopped before everything was saved here.',
     );
     expect(html).toContain('Nothing on your server was deleted.');
-    expect(html).not.toContain('Make a new one');
+    expect(html).not.toContain('Create a recovery key');
     expect(html).not.toContain('Restore a backup');
     expect(html).not.toContain(
       "Your server will not take the sign-in saved in this browser any more",
@@ -3555,10 +3555,10 @@ describe('mountPairCodeInputHost — generate mode (R26.4 first-run recovery key
 
   it('defaults to enter mode (the existing grid + hint render)', () => {
     const { fake } = mountGenerate();
-    expect(fake.getHtml()).toContain('Every pair confirms this key');
+    expect(fake.getHtml()).toContain('Paste all 24 words into any box');
     // The mode toggle is present with both options.
-    expect(fake.getHtml()).toContain('I have a recovery key');
-    expect(fake.getHtml()).toContain('Make a new one');
+    expect(fake.getHtml()).toContain('Use a recovery key');
+    expect(fake.getHtml()).toContain('Create a recovery key');
   });
 
   it('switching to generate mode shows the Generate CTA (start stage)', () => {
@@ -3682,7 +3682,7 @@ describe('mountPairCodeInputHost — generate mode (R26.4 first-run recovery key
     expect(status?.dataset.error).toBe('recovery_key_invalid');
     expect(status?.textContent).toBe(PAIR_CODE_INPUT_GENERATE_ALREADY_ENROLLED_COPY);
     // Flipped to enter mode (the enter-grid hint is back) …
-    expect(fake.getHtml()).toContain('Every pair confirms this key');
+    expect(fake.getHtml()).toContain('Paste all 24 words into any box');
     // … and the obsolete generated phrase is gone from the grid.
     expect(recoveryValuesFromHtml(fake.getHtml()).every((v) => v === '')).toBe(true);
     expect(fake.getHtml()).not.toContain(

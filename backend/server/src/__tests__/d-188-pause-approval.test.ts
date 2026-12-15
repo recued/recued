@@ -64,4 +64,10 @@ describe('D-177 §N.15.9 — a round\'s gathered approval waits for Resume too',
   it('running, it is answered as ever', async () => {
     expect(await createPausedAnswerRefusal({ isPaused: () => false })(GATHERED, 'approve')).toBeUndefined();
   });
+
+  it('D-410 slice 10, part 3 — a held batch, paused, takes Hold, which lets none of its calls go, never Release', async () => {
+    const refuse = createPausedAnswerRefusal({ isPaused: () => true });
+    expect(await refuse(GATHERED, 'release')).toEqual({ code: 'server_paused', message: PAUSED_APPROVAL_REFUSAL });
+    expect(await refuse(GATHERED, 'hold')).toBeUndefined();
+  });
 });

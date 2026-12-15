@@ -6,7 +6,7 @@
  *  arithmetic, the words, and the seams the page builds them in. */
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { WHO_ADULT_BMI, bodyMassIndex, bodyNumbersText, staleWords } from '../yours/body-numbers-text.js';
+import { WHO_ADULT_BMI, bodyMassIndex, bodyNumbersDefaults, bodyNumbersText, staleWords } from '../yours/body-numbers-text.js';
 import { assetFieldName, readingDayDate } from '../yours/reading-words.js';
 
 describe('D-339 slice 14 — BMI from a height and a weight', () => {
@@ -101,8 +101,17 @@ describe('⛔ D-339 slice 14 — the seams for what has probably changed', () =>
   it('notes it under the reading on the page, from the server\'s list for this Body', () => {
     expect(route).toMatch(/const stale = snapshot\?\.reading_staleness\?\.asset_id === asset\.id \? snapshot\.reading_staleness\.readings\.find\(row => row\.field === name\) : undefined;\s+if \(reading && stale\) \{ const note = el\('p', staleWords\(stale, new Date\(\)\), item\);/u);
   });
-  it('starts it unticked in Ask with the numbers: the weight, the BMI from it, the height, each body measure', () => {
-    expect(route).toMatch(/include: \{ age: true, height: !staleOf\('height'\), weight: !staleOf\('weight'\), bmi: !staleOf\('weight'\), gender: true,\s+\.\.\.Object\.fromEntries\(BODY_MEASURE_FIELDS\.map\(field => \[field, !staleOf\(field\)\]\)\), goals: true, ranges: !ranges\.some\(range => range\.due\) \}/u);
+  it('leaves changed readings and the BMI from an old weight unticked when Ask opens', () => {
+    const stale = ['height', 'weight', 'body_fat', 'waist'].map(field => ({ field }));
+    expect(bodyNumbersDefaults(stale, [])).toEqual({
+      age: true, gender: true, height: false, weight: false, bmi: false,
+      body_fat: false, lean_body_mass: true, muscle_mass: true, waist: false,
+      goals: true, ranges: true,
+    });
+    expect(bodyNumbersDefaults([{ field: 'muscle_mass' }, { field: 'lean_body_mass' }], [])).toMatchObject({
+      height: true, weight: true, bmi: true,
+      body_fat: true, lean_body_mass: false, muscle_mass: false, waist: true,
+    });
   });
 });
 

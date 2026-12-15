@@ -6,6 +6,7 @@ import { ACCESS_REPAIR_IDS as ids, installAccessRepairFixture } from './fixtures
 const origin = process.env.CONNECTIONS_UX_ORIGIN ?? HARNESS_ORIGIN;
 const route = (page: Page) => page.locator('[data-recued-connections-route]');
 const activate = async (control: Locator) => { await control.focus(); await expect(control).toBeFocused(); await control.press('Enter'); };
+const nextControl = (page: Page) => page.context().browser()?.browserType().name() === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
 const shortcuts = (page: Page) => route(page).locator('[data-access-repair-shortcut]').filter({ visible: true });
 const requests = (page: Page) => page.evaluate(() => window.__accessRepairFixture.requests.filter(r => r.method === 'collection.connection.managedOAuth').map(r => r.args));
 const go = async (page: Page, source: 'summary' | 'history' | 'bulk', { expand = true, native = false } = {}) => {
@@ -26,7 +27,9 @@ const go = async (page: Page, source: 'summary' | 'history' | 'bulk', { expand =
     const account = panel.locator('[data-bulk-access-account="' + ids.group + '"]');
     await account.focus(); await account.press('Space');
     await activate(panel.locator('[data-bulk-access-action="review"]'));
-    await expect(panel.locator('[data-bulk-access-action="run"]')).toBeFocused();
+    // Review leaves focus on its summary ("1 account ready, …"), not on Run, which is the next keyboard stop.
+    await expect(panel.locator('[data-bulk-access-action="summary"]')).toBeFocused();
+    await page.keyboard.press(nextControl(page)); await expect(panel.locator('[data-bulk-access-action="run"]')).toBeFocused();
     await activate(panel.locator('[data-bulk-access-action="run"]'));
     await expect(panel).toHaveAttribute('data-bulk-access', 'finished');
     await expect(panel.locator('[data-access-repair-shortcut]')).toHaveCount(native ? 2 : 4);
@@ -106,7 +109,10 @@ for (const viewport of [{ name: 'desktop', width: 1280, height: 900 }, { name: '
         const calls = await page.evaluate(start => window.__accessRepairFixture.requests.slice(start), before);
         expect(calls[0]).toEqual({ method: 'collection.connection.managedOAuth', args: { action: 'authentication_access_status', id: saved.id } });
         // `yours.read`: the Source spheres panel (D-325) reads each source's default when Connections opens.
-        const localReads = new Set(['collection.mail.list', 'collection.calendar.list', 'collection.connection.list', 'server.getOAuthAppConfig', 'yours.read']);
+        // `collection.mail.checker_pin.get`: each IMAP mailbox's sender check (D-410 ruling 28), read from this server's
+        // own store after the mail list, never from a provider.
+        const localReads = new Set(['collection.mail.list', 'collection.calendar.list', 'collection.connection.list', 'server.getOAuthAppConfig', 'yours.read',
+          'collection.mail.checker_pin.get']);
         expect(calls.filter(call => !localReads.has(call.method)
           && !(call.method === 'packs.reconnect_later' && call.args.action === 'list')
           && !(call.method === 'collection.connection.managedOAuth' && (

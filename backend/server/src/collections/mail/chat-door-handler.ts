@@ -363,10 +363,10 @@ export const handleMailChatDoorCheck = async (
         text: 'It cannot send mail, and Recued answers from it. Connect it with sending allowed.',
       });
     } else if (deps.mail?.instances.get('mail', chatSlug)?.backfill_complete !== true) {
+      // D-413 ruling 5 — mail that arrives after a first sync began is new, so a request is answered meanwhile.
       checks.push({
-        kind: 'chat_mailbox', slug: chatSlug, status: 'unknown',
-        text: 'Its first sync is still running, and an email that arrives before it ends is not answered. '
-          + 'Check again in a few minutes.',
+        kind: 'chat_mailbox', slug: chatSlug, status: 'pass',
+        text: 'It can send. Its first sync is still bringing in older mail, and an email that arrives meanwhile is answered.',
       });
     } else {
       checks.push({ kind: 'chat_mailbox', slug: chatSlug, status: 'pass', text: 'It can send, and its first sync is done.' });

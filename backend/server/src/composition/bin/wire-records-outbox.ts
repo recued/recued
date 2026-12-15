@@ -1,4 +1,4 @@
-import type { ExecutionSource } from '@recued/contracts';
+import type { ExecutionSource, RecordsWatcherAttempt } from '@recued/contracts';
 import { canonicalHash, recordsCatalogSlug } from '@recued/ingredient-authoring';
 
 import { handleExecute, type ExecuteHandlerDeps } from '../../execute-handler.js';
@@ -15,6 +15,8 @@ import {
 } from '../../records/index.js';
 import type { BackgroundServiceRegistry } from './wire-background-services.js';
 import { isRunRefusedForNow } from '../../pause-approval.js';
+import { executeResponseAuditRunId } from '../../types.js';
+import { joinWorkflow } from '../../workflow-knots.js';
 
 export interface ComposeRecordsOutboxInput {
   recordsStore: RecordsStore;
@@ -128,27 +130,39 @@ export const composeRecordsOutbox = (input: ComposeRecordsOutboxInput): void => 
       deliver: async ({ event, subscriber, mutation_context }) => {
         const namespace = input.recordsStore.getNamespace(event.owner);
         let result: Awaited<ReturnType<typeof handleExecute>>;
+        const watched = {
+          type: event.type,
+          event_id: event.event_id,
+          pack_ref: `${event.owner.publisher}/${event.owner.pack_slug}`,
+          pack_version: namespace?.state.state === 'ready'
+            ? namespace.state.version
+            : undefined,
+          kind: event.entity,
+          id: event.id,
+          revision: event.revision,
+          changed_fields: event.changed_fields,
+          cause: event.cause,
+        };
+        const { executeDeps } = input;
         try {
-          result = await handleExecute(input.executeDeps, {
+          result = await handleExecute(executeDeps, {
             recipe_id: subscriber.recipe_id,
             trigger_source: 'event_trigger',
             execution_source: REACTIVE_SYSTEM,
-            context: {
-              event: {
-                type: event.type,
-                event_id: event.event_id,
-                pack_ref: `${event.owner.publisher}/${event.owner.pack_slug}`,
-                pack_version: namespace?.state.state === 'ready'
-                  ? namespace.state.version
-                  : undefined,
-                kind: event.entity,
-                id: event.id,
-                revision: event.revision,
-                changed_fields: event.changed_fields,
-                cause: event.cause,
-              },
+            context: { event: watched },
+          }, {
+            records_event: mutation_context,
+            // D-410 ruling 23, step 23b — the run joins the workflow of the row whose change started it.
+            onRunMinted: (run_id: string) => {
+              const knot = joinWorkflow({
+                ...(executeDeps.workflows !== undefined ? { workflows: executeDeps.workflows } : {}),
+                ...(executeDeps.dishStore !== undefined ? { dishes: executeDeps.dishStore } : {}),
+                ...(executeDeps.dishGroupStore !== undefined ? { groups: executeDeps.dishGroupStore } : {}),
+              }, { run_id, recipe_id: subscriber.recipe_id, event: watched, given: watched });
+              // D-410 ruling 23, step 23d — and withdraws an earlier version's held run of the same automation.
+              if (knot !== undefined) void executeDeps.workflowStates?.knotJoined(knot);
             },
-          }, { records_event: mutation_context });
+          });
         } catch (error) {
           // The server refused the run because it is restarting: `admit` read
           // the same signal an instant before, and the drain began between the
@@ -156,16 +170,18 @@ export const composeRecordsOutbox = (input: ComposeRecordsOutboxInput): void => 
           if (isRunRefusedForNow(error)) throw new RecordsOutboxStopping();
           throw error;
         }
-        if (!result.success && !result.trigger_skipped) {
-          const first = result.errors[0] as { code?: string; message?: string } | undefined;
-          // The restart stopped the run (its drain kills what is still running
-          // once the grace is up): the server going away, not the watcher
-          // failing. An owner's own kill outside a stop still counts.
-          if ((result.run_terminated === 'killed' || first?.code === 'run_killed') && stopping()) {
-            throw new RecordsOutboxStopping();
-          }
-          throw new Error(first?.message ?? 'Records watcher execution failed');
+        if (result.trigger_skipped) return { attempt: { outcome: 'skipped' } };
+        const run_id = executeResponseAuditRunId(result);
+        const auditLink = run_id === undefined ? {} : { run_id };
+        if (result.success) return { attempt: { outcome: 'succeeded', ...auditLink } };
+        const first = result.errors[0] as { code?: string; message?: string } | undefined;
+        // A restart can stop a run after its grace period. Leave its delivery pending.
+        if ((result.run_terminated === 'killed' || first?.code === 'run_killed') && stopping()) {
+          throw new RecordsOutboxStopping();
         }
+        const outcome: RecordsWatcherAttempt['outcome'] = result.awaiting_approval ? 'awaiting_approval'
+          : result.awaiting_peer ? 'awaiting_peer' : 'failed';
+        return { attempt: { outcome, ...auditLink }, error: first?.message || 'Records watcher execution failed' };
       },
     }).then(() => undefined).catch((error) => {
       // A pass a stop ended is not a failed drain.

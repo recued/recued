@@ -24,7 +24,7 @@ const run = async (mode: Mode, fault: Fault = 'none') => {
     click() { clicks.push(this.row); },
   });
   const original = control(); let shown = [original];
-  const doc = Object.assign(new EventTarget(), { title: 'Form', documentElement: { hasAttribute: () => false },
+  const doc = Object.assign(new EventTarget(), { URL: url, title: 'Form', documentElement: { hasAttribute: () => false },
     defaultView: { getComputedStyle: () => ({ getPropertyValue: () => '' }) },
     querySelectorAll: (selector: string) => selector === 'button' ? shown : [],
     querySelector: () => shown[0] ?? null, getElementById: () => null });

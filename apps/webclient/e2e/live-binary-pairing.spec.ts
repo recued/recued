@@ -246,7 +246,7 @@ test.describe(`the packaged binary, launched ${launched}`, () => {
 
     // Enrolled realm ⇒ the owner proves it with the existing key. 'enter' is the
     // default mode; clicking is idempotent and keeps this honest if that changes.
-    const enterTab = page.getByRole('button', { name: 'I have a recovery key' });
+    const enterTab = page.getByRole('button', { name: /^(I have a recovery key|Use a recovery key)$/ });
     if (await enterTab.isVisible()) await enterTab.click();
 
     // ⛔ Fill, never read back, never log. The values are a live recovery key.

@@ -1,9 +1,9 @@
 import {mountCustomerWorkHarness} from './customer-work-harness.js';
 import { createAccountContactFixture,type AccountContactFixtureControls } from './customer-account-contacts-fixture.js';
-import type { CustomerAccountContactDefaultsSetInput } from '@recued/contracts';
+import type { CustomerAccountContactDefaultsSetInput, CustomerAccountWork, CustomerAccountWorkJob } from '@recued/contracts';
 /** Production jobs, account editor, statement viewer and Mail composer. Server
  * tests cover real SQLite, encrypted selections and final dispatch validation. */
-import { customerAccountPaymentReminderLines,type CustomerAccountPaymentReminder,type CustomerAccountPaymentReminderSetInput,customerAccountStatementLines,type CustomerAccount,type CustomerAccountSaveInput,type CustomerAccountStatement,
+import { RpcError,customerAccountPaymentReminderLines,type CustomerAccountPaymentReminder,type CustomerAccountPaymentReminderSetInput,customerAccountStatementLines,type CustomerAccount,type CustomerAccountSaveInput,type CustomerAccountStatement,
   type CustomerJob,type CustomerJobPaymentStatement,type QuoteSignoffSummary,type MailDraft,type MailDraftContent } from '@recued/contracts';
 import { mountCustomerJobsPanel,type CustomerJobsConn } from '../../src/reception/customer-jobs-panel.js';
 import type { MailComposeDeps } from '../../src/mail/mail-compose-host.js';
@@ -57,6 +57,8 @@ const dueReminder = () => {
     sender_mail_instance: 'work',recipient_email: 'morgan@example.test',notified_at: null,drafted_at: null,delivery: 'not_prepared' });board.update();
 };
 let contactSenderMode = 'normal';
+let workFailure: 'timeout' | 'resource_changed' | undefined;
+let completionReplyRecorded = false;
 const contacts = createAccountContactFixture(NOW,id(100),account_id => accounts.some(account => account.account_id === account_id));
 const conn = (async (method: string,payload?: unknown) => {
   record(method,payload);await defer(method);
@@ -105,6 +107,28 @@ const conn = (async (method: string,payload?: unknown) => {
   if (method === 'reception.accounts.contact.get') return contacts.get(String(input.account_id));
   if (method === 'reception.accounts.contact.set') return contacts.set(payload as CustomerAccountContactDefaultsSetInput);
   if (method === 'reception.accounts.get') return clone(accounts.find(row => row.account_id === input.account_id)!);
+  if (method === 'reception.accounts.work') {
+    if (workFailure) {
+      const code = workFailure;
+      workFailure = undefined;
+      throw new RpcError(code, code === 'timeout' ? 'Fixture timed out' : 'The linked jobs changed. Refresh Open work.',
+        code === 'timeout' ? 504 : 409);
+    }
+    const account = accounts.find(row => row.account_id === input.account_id)!;
+    const report: CustomerAccountWork = {
+      account_id: account.account_id,customer: account.customer,linked_job_count: account.job_ids.length,unavailable_job_count: 0,
+      jobs: jobs.filter(row => account.job_ids.includes(row.job_id)).map((row): CustomerAccountWorkJob => {
+        const job = { job_id: row.job_id, quote_label: row.quote_label, quote_reference: row.quote_reference };
+        if (row.job_id === id(1)) return { ...job, group: 'needs_action', next: { kind: 'review_signoff', target_id: id(301) },
+          milestone: { title: 'Scope change reply recorded', recorded_at: NOW } };
+        if (completionReplyRecorded) return { ...job, group: 'needs_action', next: { kind: 'review_completion', target_id: id(303) },
+          milestone: { title: 'Completion reply recorded', recorded_at: NOW } };
+        return { ...job, group: 'waiting_customer', next: { kind: 'view_completion', target_id: id(302) },
+          milestone: { title: 'Completion request prepared', recorded_at: NOW } };
+      }),
+    };
+    return report;
+  }
   if (method === 'reception.accounts.save') {
     if (failSave) throw new Error('The account changed. Refresh and review its saved selection.');const fields = payload as CustomerAccountSaveInput;
     const current = accounts.find(row => row.account_id === fields.account_id);if ((current?.revision ?? 0) !== fields.expected_revision) throw new Error('The account changed. Refresh its saved selection.');
@@ -140,6 +164,8 @@ const mail: MailComposeDeps = {
 const board = mountCustomerWorkHarness({ host: document.getElementById('root')!,document,conn,reminders: { mail,now: () => NOW } });
 export interface CustomerAccountsFixture extends AccountContactFixtureControls {
   contactSenderMode(mode: 'normal' | 'missing' | 'read_only'): void;
+  failWork(code: 'timeout' | 'resource_changed'): void;
+  recordCompletionReply(): void;
   otherStatement(): void;
   calls: typeof calls;update(): void;dispose(): void;hasUnsavedChanges(): boolean;hasInFlightWork(): boolean;
   reminderDue(): void;reminderFail(): void;settle(): void;uncertainReminder(): void;manyReminders(): void;
@@ -147,6 +173,7 @@ export interface CustomerAccountsFixture extends AccountContactFixtureControls {
 }
 declare global { interface Window { __customerAccounts: CustomerAccountsFixture } }
 window.__customerAccounts = { calls,...contacts.controls,contactSenderMode: mode => { contactSenderMode = mode; },otherStatement: () => { accounts[1]!.job_ids=[id(3)];revision++; },reminderDue: dueReminder,reminderFail: () => { reminderFails = true; },settle: () => { settled = true;revision++;board.update(); },uncertainReminder: () => { dueReminder();reminders.get(id(100))!.delivery = 'uncertain';board.update(); },
+  failWork: code => { workFailure = code; },recordCompletionReply: () => { completionReplyRecorded = true; },
   manyReminders: () => { dueReminder();for (let n = 102;n < 162;n++) { const account = { ...clone(accounts[0]!),account_id: id(n),customer: 'Account '+n };accounts.push(account);reminders.set(account.account_id,{ ...describeReminder(id(100)),account_id: account.account_id }); }board.update(); },update: board.update,dispose: board.dispose,hasUnsavedChanges: board.hasUnsavedChanges,hasInFlightWork: board.hasInFlightWork,
   hold: method => { hold = method; },pending: () => !!pending,release: () => { pending?.();pending = undefined; },change: () => { revision++; },
   failSave: () => { failSave = true; },failList: value => { failList = value; },failStatement: () => { failStatement = true; },invalid: () => { invalidStatement = true; },

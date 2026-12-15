@@ -167,10 +167,12 @@ const settle = async (): Promise<void> => {
 
 describe('D-215 slice 3 — the dishes section exists as a fourth token', () => {
   it('is registered in AUTOMATION_SECTION_TOKENS after the original three', () => {
-    // The deep-link vocabulary. D-319 §5.4 put the page's two views first:
-    // the lists by kind are no longer tabs, but their links still land.
+    // The deep-link vocabulary. D-319 §5.4 put the page's views first (D-410
+    // ruling 22, step 3c added Done as the third): the lists by kind are no
+    // longer tabs, but their links still land.
+    // D-410 ruling 23, step 23e added the records' workflows last, reached by link only.
     expect(AUTOMATION_SECTION_TOKENS).toEqual([
-      'all', 'coming-up', 'auto-run', 'triggers', 'schedules', 'dishes',
+      'all', 'coming-up', 'done', 'auto-run', 'triggers', 'schedules', 'dishes', 'workflows',
     ]);
   });
 });
@@ -697,6 +699,24 @@ describe('D-215 slice 5 — the dish detail, and the RETIRED case', () => {
     const html = rig.host.innerHTML;
     expect(html).toContain('Retired dish');
     expect(html).toContain('No runs recorded');
+  });
+
+  it('D-410 ruling 22, step 3b — a run says who let its held actions through; one that held nothing says nothing', async () => {
+    const rig = await openDetail({
+      dishesHistoryCaller: async () => ({
+        runs: [
+          runRow({ run_id: 'r-held', decisions: [
+            { decision_id: 'd1', chain_id: 'r-held', at: 1, by: 'colleague', verdict: 'let_through',
+              colleague: { name: 'The boss\'s yes', answer: 'yes', by: 'boss@acme.test' } },
+            { decision_id: 'd2', chain_id: 'r-held', at: 2, by: 'owner', verdict: 'let_through', via: 'ui' },
+          ] }),
+          runRow({ run_id: 'r-plain' }),
+        ],
+      }),
+    });
+    const html = rig.host.innerHTML;
+    expect(html).toContain('data-recued-dish-run-decisions="r-held"><span>boss@acme.test said yes, you approved</span>');
+    expect(html).not.toContain('data-recued-dish-run-decisions="r-plain"');
   });
 
   it('surfaces a failed run\'s error in the history', async () => {

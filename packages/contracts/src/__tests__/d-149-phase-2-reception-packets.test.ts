@@ -283,6 +283,7 @@ describe('D-149 P2 — per-kind closed-list constants', () => {
       'datetime',
       'enum',
       'array<text>',
+      'requested_items',
       'file',
     ]);
     for (const forbidden of ['ref', 'password', 'signature', 'trusted_html']) {

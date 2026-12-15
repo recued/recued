@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
-import { MCP_RESERVED_RPC_PREFIXES, type RecipeRegressionRead, type RecipeRegressionRun } from '@recued/contracts';
+import { MCP_RESERVED_RPC_PREFIXES, type RecipeModelComparisonReview, type RecipeRegressionRead, type RecipeRegressionRun } from '@recued/contracts';
+import { createQuotaTracker, type LLMConfig, type LLMMessage } from '@recued/llm';
 import { startServer } from '../server.js';
 import { regressionFixture,regressionRequest,regressionRecipe } from './recipe-regression-fixture.js';
 interface Reply { request_id: string; result?: unknown; error?: { code: string; message: string } }
@@ -53,3 +54,120 @@ it('runs saved suites through actual paired RPC with no provider or recipe-execu
     expect(f.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('core_records','commits','preapproval_executions','recipes')").all()).toEqual([]);
   } finally { for (const socket of sockets) socket.terminate(); await server.close(); f.close(); }
 },20000);
+
+it('compares only the reviewed extraction on two pinned sources and meters each response', async () => {
+  const f = regressionFixture();
+  const slot = { provider: 'openai' as const, api_key: 'fixture-slot-key', model: 'usual-model', supports_json: true };
+  let config: LLMConfig = {
+    slot_1: slot,
+    slot_2: { ...slot, model: 'unselected-model' },
+    free_pool: [{ type: 'api', id: 'candidate', provider: 'openai', api_key: 'fixture-pool-key', model: 'candidate-model',
+      speed: 'quality', supports_json: true, enabled: true }],
+  };
+  let paused = false, pauseOnCall = false, overBudget = false;
+  const sent: Array<{ model: string; messages: LLMMessage[]; }> = [];
+  const credits: number[] = [];
+  const quota = createQuotaTracker();
+  const server = await startServer(0, {
+    clientTokens: f.clients, recipeRegressionDeps: {
+      store: f.store, clientTokens: f.clients,
+      modelComparison: {
+        config: () => config, recipeTitle: () => 'Extract order details', quota,
+        tabProbe: async () => new Set(), isPaused: () => paused, isOverBudget: () => overBudget,
+        reportUsage: usage => { credits.push(usage.total_tokens); },
+        adapters: () => ({
+          provider: 'openai',
+          async complete(source, messages) {
+            sent.push({ model: source.model, messages: structuredClone(messages) });
+            if (pauseOnCall) paused = true;
+            return { text: source.model === 'usual-model'
+              ? '{"order_number":"PO-12","requested_date":"Tuesday"}'
+              : '{"order_number":"PO-12","delivery":"Wednesday"}',
+            usage: { input_tokens: 25, output_tokens: 9, total_tokens: 34, answered_model: source.model } };
+          },
+        }),
+      },
+    },
+  });
+  const sockets: WebSocket[] = [];
+  const connect = async (id: string) => {
+    const token = await f.clients.issue({ client_kind: 'webclient', metadata: { instance_id: id } });
+    return new Promise<WebSocket>((resolve, reject) => {
+      const client = new WebSocket(`ws://127.0.0.1:${server.port}/ws?token=${encodeURIComponent(token.token_id + '.' + token.bearer)}`);
+      sockets.push(client); client.once('open', () => resolve(client)); client.once('error', reject);
+    });
+  };
+  try {
+    const owner = await connect('owner'), other = await connect('other');
+    const request = regressionRequest();
+    request.suite.baseline.steps = [
+      { id: 'mail', ingredient: 'mail-search', input: { query: 'fixture' } },
+      { id: 'extract', op: 'core.ai.extract', args: {
+        'llm.data': '{{step.mail.body}}', 'llm.fields': ['order_number', 'requested_date'], 'llm.context': 'Use the requested delivery date.',
+      } },
+      { id: 'save', ingredient: 'mail-send', input: { subject: 'Do not execute' } },
+    ];
+    request.suite.cases = [{ id: 'example', name: 'Order request', sample: {
+      mocks: { mail: { result: { body: 'Please deliver PO-12 on Tuesday.' } } },
+    }, assertions: [
+      { kind: 'run_status', expected: 'passed' },
+      { kind: 'value', phase: 'sequential', step_id: 'extract', field: 'output', path: ['order_number'], expected: 'PO-12' },
+      { kind: 'value', phase: 'sequential', step_id: 'extract', field: 'output', path: ['requested_date'], expected: 'Tuesday' },
+    ] }];
+    const saved = await rpc(owner, 'recipe.regression.save', request);
+    expect(saved.error).toBeUndefined();
+    const catalog = await rpc(owner, 'recipe.modelComparison.catalog', undefined);
+    expect(catalog).toMatchObject({ result: { recipes: [{ recipe_id: request.recipe_id, title: 'Extract order details' }],
+      models: [{ id: 'slot_1' }, { id: 'slot_2' }, { id: 'pool:candidate' }] } });
+    expect(JSON.stringify(catalog)).not.toContain('fixture-slot-key');
+
+    const wanted = { recipe_id: request.recipe_id, revision: 1, case_id: 'example', step_id: 'extract', models: ['slot_1', 'pool:candidate'] };
+    const preview = async () => {
+      const reply = await rpc(owner, 'recipe.modelComparison.preview', wanted);
+      expect(reply.error).toBeUndefined();
+      return reply.result as RecipeModelComparisonReview;
+    };
+    const stale = await preview();
+    expect(sent).toHaveLength(0);
+    expect(stale.sample).toContain('Please deliver PO-12 on Tuesday.');
+    expect(await rpc(other, 'recipe.modelComparison.run', { review_id: stale.review_id }))
+      .toMatchObject({ error: { code: 'resource_changed' } });
+    config = { ...config, slot_1: { ...slot, model: 'changed-after-review' } };
+    expect(await rpc(owner, 'recipe.modelComparison.run', { review_id: stale.review_id }))
+      .toMatchObject({ error: { code: 'resource_changed' } });
+    expect(sent).toHaveLength(0);
+    config = { ...config, slot_1: slot };
+    const review = await preview();
+    const result = await rpc(owner, 'recipe.modelComparison.run', { review_id: review.review_id });
+    expect(result).toMatchObject({ result: { sides: [
+      { source: { model: 'usual-model' }, checks: [true, true], validation_errors: [], usage: { total_tokens: 34 } },
+      { source: { model: 'candidate-model' }, checks: [true, false],
+        validation_errors: ['Missing field requested_date', 'Unexpected field delivery'], usage: { total_tokens: 34 } },
+    ] } });
+    const messages = [{ role: 'system', content: review.instructions }, { role: 'user', content: review.sample }];
+    expect(sent).toEqual([{ model: 'usual-model', messages }, { model: 'candidate-model', messages }]);
+    expect(credits).toEqual([34, 34]);
+    expect(quota.tokensToday('slot_1')).toBe(34);
+    expect(quota.tokensToday('candidate')).toBe(34);
+    expect(await rpc(owner, 'recipe.modelComparison.run', { review_id: review.review_id }))
+      .toMatchObject({ error: { code: 'resource_changed' } });
+
+    const budget = await preview();
+    overBudget = true;
+    expect(await rpc(owner, 'recipe.modelComparison.run', { review_id: budget.review_id })).toMatchObject({
+      result: { sides: [{ error: expect.stringContaining('daily AI budget') }, { error: expect.stringContaining('daily AI budget') }] },
+    });
+    expect(sent).toHaveLength(2);
+    overBudget = false;
+
+    const stop = await preview();
+    pauseOnCall = true;
+    expect(await rpc(owner, 'recipe.modelComparison.run', { review_id: stop.review_id }))
+      .toMatchObject({ error: { code: 'server_paused' } });
+    expect(sent.map(request => request.model)).toEqual(['usual-model', 'candidate-model', 'usual-model']);
+  } finally {
+    for (const socket of sockets) socket.terminate();
+    await server.close();
+    f.close();
+  }
+}, 20000);

@@ -12,10 +12,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import Database from 'better-sqlite3';
+import type { MailAttachmentVersionRequest, MailConversationAttachmentsRequest } from '@recued/contracts';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getMailMessageAttachments } from '../collections/mail/message-attachments.js';
+import { getMailMessageAttachments, mailAttachmentVersion, mailConversationAttachments } from '../collections/mail/message-attachments.js';
 import { makeFileReadRpcHandlers } from '../file-read-rpc-handler.js';
 import type { WsClient } from '../ws-server.js';
 
@@ -29,6 +30,7 @@ import type {
   CanonicalMessage,
   InboundMailAttachmentPart,
   MailProvider,
+  OutgoingMessage,
   ProviderSyncCallback,
   ProviderSyncEvent,
 } from '../collections/mail/provider.js';
@@ -98,15 +100,16 @@ const world = (options: { readonly failUnlink?: boolean } = {}) => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const mailbox = (slug: string, scan: CanonicalMessage[] = []) => {
+  const mailbox = (slug: string, scan: CanonicalMessage[] = [], sendCapable = false) => {
     /** The attachments each upsert handed its hook (D-315). */
     const upserted: string[][] = [];
+    const sent: OutgoingMessage[] = [];
     instances.upsert({
       platform: 'mail', slug, adapter_type: 'imap', config: {}, caps: {}, auth_state: 'healthy', last_synced_at: null,
     } as never);
     let sync: ProviderSyncCallback | null = null;
     const provider: MailProvider = {
-      kind: 'imap', slug, sendCapable: false, mutationCapable: false, accountEmail: `${slug}@example.com`,
+      kind: 'imap', slug, sendCapable, mutationCapable: false, accountEmail: `${slug}@example.com`,
       async connect() {},
       async close() {},
       async initialScan(opts) { for (const message of scan) if (!(await opts.onMessage(message))) break; },
@@ -115,12 +118,17 @@ const world = (options: { readonly failUnlink?: boolean } = {}) => {
         return async () => { sync = null; };
       },
       health: () => ({ last_successful_sync_at: 0, error_count_24h: 0, pending_queue_size: 0 }),
+      ...(sendCapable ? { async send(message: OutgoingMessage) {
+        sent.push(message);
+        return { source_id: 'sent', message_id: '<sent@example.com>', sent_at: NOW, thread_id: 't-7' };
+      } } : {}),
     };
     const collection = createMailCollection({
       db, blobs, bus, slug, provider, instances, now: () => NOW,
       gate: createStorageGate({ quota: QUOTA, reservePct: 10, surface: `collection:mail:${slug}` }),
       config: () => ({ backfill_days: 30, retention_days: 365, quota_bytes: QUOTA }),
       inboundAttachmentDeps: () => ({ fileIngestor: files, attach: attachFile, attachDeps }),
+      ...(sendCapable ? { fileReadDeps: () => ({ registry, blobs }) } : {}),
       onMessageUpserted: (_message, ctx) => { upserted.push(ctx.attachments.map((attachment) => attachment.file_id)); },
     });
     registry.register(collection);
@@ -128,6 +136,7 @@ const world = (options: { readonly failUnlink?: boolean } = {}) => {
     return {
       collection,
       upserted,
+      sent,
       /** A restart's re-scan or a flag change: the email listed again. */
       push: (event: ProviderSyncEvent) => sync!(event),
       row: () => collection.list({ platform: 'mail', slug, limit: 10 }).find((row) => row.source_id === UID)!,
@@ -156,6 +165,79 @@ const world = (options: { readonly failUnlink?: boolean } = {}) => {
 describe('saved attachments in the owner mail reader', () => {
   const deps = (w: ReturnType<typeof world>) => ({ registry: w.registry, annotations: w.annotations, blobs: w.blobs,
     getIncarnation: (slug: string) => w.instances.getIncarnation!('mail', slug) });
+  it('sends the selected older proposal even if the linked file has changed since it was attached', async () => {
+    const w = world();
+    const oldBytes = '%PDF-1.4 original proposal';
+    const earlier = email([{ ...part(oldBytes), filename: 'proposal.pdf' }], { from: 'first@example.com', received_at: NOW - 120_000 });
+    const later = email([{ ...part('%PDF-1.4 second proposal'), filename: 'proposal.pdf' }],
+      { source_id: '8@INBOX', from: 'second@example.com' });
+    const work = w.mailbox('work', [earlier, later], true);
+    await work.collection.sync.start();
+    const latest = work.collection.list({ platform: 'mail', slug: 'work', limit: 5 }).find(row => row.source_id === later.source_id)!;
+    const anchor = { slug: 'work', record_id: latest.record_id };
+    const call = (input: MailConversationAttachmentsRequest) => mailConversationAttachments(deps(w), input);
+    const page = await call({ action: 'list', anchor });
+    if (page.action !== 'list') throw new Error('Expected a conversation attachment page.');
+    expect(page.items).toHaveLength(2);
+    const selected = page.items.find(item => item.from === earlier.from)!;
+    expect(selected).toMatchObject({ record_id: work.row().record_id, filename: 'proposal.pdf', received_at: earlier.received_at });
+    expect(page.items.find(item => item.from === later.from)).toMatchObject({ filename: 'proposal.pdf', received_at: later.received_at });
+    expect(w.files.get(selected.version_id!)).toBeNull();
+
+    const pick: MailConversationAttachmentsRequest = { action: 'retain', anchor: { ...anchor, conversation: page.scope },
+      selections: [{ record_id: selected.record_id, file_id: selected.file_id, content_hash: selected.content_hash!,
+        selection_revision: selected.selection_revision! }] };
+    const pinned = await call(pick);
+    expect(await call(pick)).toEqual(pinned);
+    if (pinned.action !== 'retain') throw new Error('Expected a retained file version.');
+    const exact = pinned.files[0]!.file_id;
+    expect(exact).toBe(selected.version_id);
+    expect(exact).not.toBe(selected.file_id);
+
+    const source = w.files.get(selected.file_id)!;
+    const changed = await w.files.ingest({ bytes: Buffer.from('%PDF-1.4 replacement proposal'), filename: 'proposal.pdf',
+      mime_type: 'application/pdf', origin: 'mail_attachment', source_id: source.source_id });
+    expect(changed.record_id).toBe(source.record_id);
+    expect(changed.blob_hash).not.toBe(source.blob_hash);
+    const send = () => work.collection.send({ to: ['recipient@example.org'], subject: 'Re: Proposal', body_text: 'Here it is.',
+      in_reply_to: '<later@example.com>', attachments: [exact] });
+    await send();
+    expect(work.sent[0]?.attachments).toEqual([expect.objectContaining({
+      filename: 'proposal.pdf', mime_type: 'application/pdf', bytes_b64: Buffer.from(oldBytes).toString('base64'),
+    })]);
+
+    const delete_scope = { kind: 'version', version_id: exact } as const;
+    const impact = w.files.attachmentLifecycle!.preview(source.record_id, delete_scope);
+    expect(impact.retained_for_mail).toBe(true);
+    w.files.mutateLifecycle!({ record_id: source.record_id, action: 'delete', revision: impact.revision, delete_scope });
+    await expect(send()).rejects.toMatchObject({ code: 'MAIL_SEND_ATTACHMENT_UNRESOLVABLE' });
+    expect(work.sent).toHaveLength(1);
+  });
+
+  it('refuses an attachment selected outside the conversation or changed during selection', async () => {
+    const w = world();
+    const work = w.mailbox('work', [email([part('selected proposal')]),
+      email([part('other thread')], { source_id: '9@INBOX', thread_id: 'unrelated' })]);
+    await work.collection.sync.start();
+    const call = (input: MailConversationAttachmentsRequest) => mailConversationAttachments(deps(w), input);
+    const anchor = { slug: 'work', record_id: work.row().record_id };
+    const outside = work.collection.list({ platform: 'mail', slug: 'work', limit: 5 }).find(row => row.record_id !== anchor.record_id)!;
+    const page = await call({ action: 'list', anchor });
+    const other = await call({ action: 'list', anchor: { ...anchor, record_id: outside.record_id } });
+    if (page.action !== 'list' || other.action !== 'list') throw new Error('Expected conversation attachment pages.');
+    const [selected] = page.items, [unrelated] = other.items;
+    const source = (item: typeof selected) => ({ record_id: item!.record_id, file_id: item!.file_id,
+      content_hash: item!.content_hash!, selection_revision: item!.selection_revision! });
+    const retain = (selections: ReturnType<typeof source>[]) =>
+      call({ action: 'retain', anchor: { ...anchor, conversation: page.scope }, selections });
+    await expect(retain([source(selected), source(unrelated)])).rejects.toMatchObject({ code: 'resource_changed' });
+    const file = w.files.get(selected!.file_id)!;
+    const link = w.annotations.outboundLinksSync!('mail', anchor.record_id).find(row => row.to_id === file.record_id)!;
+    vi.spyOn(w.blobs, 'has').mockImplementationOnce(async () => { await w.annotations.deleteLink(link._id); return true; });
+    await expect(retain([source(selected)])).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(w.files.get(selected!.version_id!)).toBeNull();
+  });
+
   it('lists only this mailbox’s linked files and opens them through the existing preview without sending or fetching mail', async () => {
     const w = world(), work = w.mailbox('work', [email([part('%PDF-1.4 work')])]), home = w.mailbox('home', [email([part('%PDF-1.4 home')])]);
     await work.collection.sync.start(); await home.collection.sync.start();
@@ -250,6 +332,77 @@ describe('saved attachments in the owner mail reader', () => {
     expect(result.items).toHaveLength(100); expect(result.truncated).toBe(true);
     const withoutLinks = await getMailMessageAttachments({ ...deps(w), annotations: undefined }, { slug: 'work', record_id: work.row().record_id });
     expect(withoutLinks.items).toEqual([]); expect(withoutLinks.warnings).toContain('Attachment links could not be checked.');
+  });
+
+  const versionFixture = async () => {
+    const w = world();
+    const work = w.mailbox('work', [email([{ ...part('Revised terms'), filename: 'Agreement revised.pdf' }])]);
+    const home = w.mailbox('home', [email([part('Other mailbox attachment')])]);
+    await work.collection.sync.start();
+    await home.collection.sync.start();
+    const mail = await getMailMessageAttachments(deps(w), { slug: 'work', record_id: work.row().record_id });
+    const attachment = mail.items[0]!;
+    const destination = await w.files.ingest({ bytes: Buffer.from('Original terms'), filename: 'Agreement.pdf',
+      mime_type: 'application/pdf', origin: 'webclient_upload', source_id: 'original-agreement' });
+    const life = w.files.attachmentLifecycle!;
+    const source = { slug: mail.slug, record_id: mail.record_id, expected_incarnation: mail.incarnation,
+      file_id: attachment.file_id, content_hash: attachment.content_hash!, selection_revision: attachment.selection_revision! };
+    const call = (input: MailAttachmentVersionRequest) => mailAttachmentVersion(deps(w), input);
+    const reviewRequest = { action: 'review', source, destination: {
+      record_id: destination.record_id, selection_revision: life.selection(destination.record_id).selection_revision,
+    } } as const;
+    const review = await call(reviewRequest);
+    if (review.action !== 'review') throw new Error('Expected a version review.');
+    const save = { action: 'save', source, destination: { record_id: destination.record_id, revision: review.revision } } as const;
+    return { w, life, call, mail, review, reviewRequest, save, attachment, destination, home };
+  };
+
+  it('uses retained bytes for one new version, preserving the original mail and the previous library version', async () => {
+    const { w, life, call, mail, review, reviewRequest, save, attachment, destination, home } = await versionFixture();
+    expect(mail.can_save_as_version).toBe(true);
+    expect(review).toMatchObject({ attachment: { filename: 'Agreement revised.pdf' },
+      destination: { filename: 'Agreement.pdf' } });
+    const other = life.selection(scopedFile('home', home.row().record_id));
+    expect(life.listSelections({ version_destinations: true }).files.map(file => file.file_id)).toEqual([destination.record_id]);
+    await expect(call({ ...reviewRequest, destination: { record_id: other.file_id, selection_revision: other.selection_revision } }))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+    await expect(call({ ...reviewRequest, source: { ...save.source, file_id: other.file_id,
+      content_hash: w.files.get(other.file_id)!.blob_hash!, selection_revision: other.selection_revision } }))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+
+    const get = vi.spyOn(w.blobs, 'get'), put = vi.spyOn(w.blobs, 'put');
+    const [first, repeated] = await Promise.all([call(save), call(save)]);
+    expect(repeated).toEqual(first);
+    expect(first).toMatchObject({ action: 'save', record_id: destination.record_id });
+    const history = life.preview(destination.record_id).version_history!;
+    expect(history.current_content_hash).toBe(attachment.content_hash);
+    expect(history.current.filename).toBe(attachment.filename);
+    expect(history.older).toHaveLength(1);
+    expect(history.older[0]).toMatchObject({ filename: 'Agreement.pdf', can_restore: true });
+    expect(get).not.toHaveBeenCalled(); expect(put).not.toHaveBeenCalled();
+    expect(await w.bytesOf(destination.record_id)).toBe('Revised terms');
+    expect(await w.bytesOf(history.older[0]!.file_id)).toBe('Original terms');
+    expect(await w.bytesOf(attachment.file_id)).toBe('Revised terms');
+    expect((await getMailMessageAttachments(deps(w), { slug: mail.slug, record_id: mail.record_id })).items).toEqual(mail.items);
+    expect(w.files.get(destination.record_id)?.hot_fields.origin).toBe('mail_attachment_version');
+  });
+
+  it.each(['attachment link', 'destination'] as const)('refuses a reviewed write if the %s changes during the byte check', async changed => {
+    const { w, life, call, mail, save, attachment, destination } = await versionFixture();
+    vi.spyOn(w.blobs, 'has').mockImplementationOnce(async () => {
+      if (changed === 'attachment link') {
+        const link = w.annotations.outboundLinksSync!('mail', mail.record_id).find(item => item.to_id === attachment.file_id)!;
+        await w.annotations.deleteLink(link._id);
+      } else {
+        w.files.renameLifecycle!({ record_id: destination.record_id, filename: 'Agreement renamed.pdf',
+          revision: life.preview(destination.record_id).revision });
+      }
+      return true;
+    });
+    await expect(call(save)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(await w.bytesOf(destination.record_id)).toBe('Original terms');
+    expect(life.preview(destination.record_id).version_history?.older).toEqual([]);
+    expect(w.db.prepare('SELECT count(*) FROM collection_file_attachment_leases').pluck().get()).toBe(0);
   });
 });
 

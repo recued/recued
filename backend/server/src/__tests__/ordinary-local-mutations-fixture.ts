@@ -72,7 +72,7 @@ export const ordinaryLocalFixture = async (previous?: Parameters<typeof resource
     const proposal = (await plans.listPending(session_id))[0]!;
     if (!proposal) throw new Error('Expected a Chat approval');
     await plans.resolve(proposal.plan_id, 'approved', f.clock.now);
-    return { plans, store, session_id, proposal, dispatch, invoke, events, chatKey, authority };
+    return { plans, store, session_id, proposal, dispatch, invoke, events, chatKey, authority, orchestrator };
   };
   return { ...f, hold, recover, local, chat,
     reopenOrdinary: async () => { await f.close(); return ordinaryLocalFixture({ dir: f.dir, clock: f.clock, token: f.token }); } };

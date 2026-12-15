@@ -22,8 +22,8 @@ export const BROWSER_TRIAL_WAIT_MS = 5 * 60_000;
 export const BROWSER_TRIAL_MAX_TEXT_CHARS = 4_000;
 
 /** What a change does, as its ask names it. */
-import { BRIDGE_UPLOAD_MAX_FILES, readBrowserClickPoint, readBrowserClickModifiers,
-  type BrowserClickPoint, type BrowserClickModifier } from './bridge.js';
+import { BRIDGE_UPLOAD_MAX_FILES, readBrowserAuxiliaryButton, readBrowserClickPoint, readBrowserClickModifiers,
+  type BrowserAuxiliaryButton, type BrowserClickPoint, type BrowserClickModifier } from './bridge.js';
 
 export type BrowserTrialAction =
   | 'type' | 'pick' | 'click' | 'drag' | 'press' | 'wheel' | 'seek' | 'submit' | 'upload' | 'back' | 'reload' | 'close';
@@ -49,8 +49,11 @@ export interface BrowserTrialPrompt {
   readonly delivery?: 'drop' | 'paste';
   /** The live label of a drag's destination. */
   readonly destination?: string;
-  /** The click step sends a double-click gesture. */
-  readonly click_count?: 2;
+  readonly drag_selection?: { readonly from: BrowserClickPoint; readonly to: BrowserClickPoint };
+  readonly drag_modifiers?: readonly BrowserClickModifier[];
+  /** The click step sends a single multi-click gesture. */
+  readonly click_count?: 2 | 3;
+  readonly click_button?: BrowserAuxiliaryButton;
   readonly click_point?: BrowserClickPoint;
   readonly click_modifiers?: readonly BrowserClickModifier[];
   /** Playback timestamp for a native media seek. */
@@ -79,10 +82,17 @@ export const readBrowserTrialPrompt = (payload: unknown): BrowserTrialPrompt | u
     || typeof p.step !== 'number' || typeof p.of !== 'number' || typeof p.expires_at !== 'number') return undefined;
   const at = p.at_seconds;
   if (p.action === 'seek' && (typeof at !== 'number' || !Number.isFinite(at) || at < 0)) return undefined;
+  const button = readBrowserAuxiliaryButton(p.click_button);
+  if (p.click_button !== undefined && (p.action !== 'click' || button === undefined)) return undefined;
+  const dragModifiers = readBrowserClickModifiers(p.drag_modifiers);
+  if (p.drag_modifiers !== undefined && (p.action !== 'drag' || dragModifiers === undefined)) return undefined;
   const point = readBrowserClickPoint(p.click_point);
   if (p.click_point !== undefined && (p.action !== 'click' || point === undefined)) return undefined;
   const modifiers = readBrowserClickModifiers(p.click_modifiers);
   if (p.click_modifiers !== undefined && (p.action !== 'click' || modifiers === undefined)) return undefined;
+  const drag = p.drag_selection as { from?: unknown; to?: unknown } | undefined;
+  const from = readBrowserClickPoint(drag?.from), to = readBrowserClickPoint(drag?.to);
+  if (p.drag_selection !== undefined && (p.action !== 'drag' || !from || !to)) return undefined;
   const element = p.element !== null && typeof p.element === 'object' && !Array.isArray(p.element)
     && typeof (p.element as Record<string, unknown>).role === 'string' && typeof (p.element as Record<string, unknown>).label === 'string'
     ? { role: (p.element as { role: string }).role, label: (p.element as { label: string }).label } : undefined;
@@ -97,7 +107,10 @@ export const readBrowserTrialPrompt = (payload: unknown): BrowserTrialPrompt | u
     ...(p.action === 'upload' && p.delivery === 'drop' ? { delivery: 'drop' as const } : {}),
     ...(p.action === 'type' && p.delivery === 'paste' ? { delivery: 'paste' as const } : {}),
     ...(typeof p.destination === 'string' ? { destination: p.destination } : {}),
-    ...(p.action === 'click' && p.click_count === 2 ? { click_count: 2 as const } : {}),
+    ...(from && to ? { drag_selection: { from, to } } : {}),
+    ...(p.action === 'click' && (p.click_count === 2 || p.click_count === 3) ? { click_count: p.click_count } : {}),
+    ...(button !== undefined ? { click_button: button } : {}),
+    ...(dragModifiers !== undefined ? { drag_modifiers: dragModifiers } : {}),
     ...(point !== undefined ? { click_point: point } : {}),
     ...(modifiers !== undefined ? { click_modifiers: modifiers } : {}),
     ...(p.action === 'click' && typeof p.download_wait === 'number' && Number.isFinite(p.download_wait) && p.download_wait > 0
@@ -117,14 +130,20 @@ export const browserTrialSentence = (prompt: BrowserTrialPrompt): string => {
       : `${prompt.delivery === 'paste' ? 'Paste' : 'Type'} “${prompt.text ?? ''}” into ${element}${sends}${where}.`;
     case 'pick': return `Type “${prompt.text ?? ''}” into ${element} and pick its suggestion${sends}${where}.`;
     case 'click': {
-      const verb = prompt.click_count === 2 ? 'Double-click' : 'Click';
+      const verb = prompt.click_button === 'right' ? 'Right-click'
+        : prompt.click_button === 'middle' ? 'Middle-click' : prompt.click_count === 3 ? 'Triple-click' : prompt.click_count === 2 ? 'Double-click' : 'Click';
       const point = prompt.click_point;
       const at = point === undefined ? '' : ` at (${point.x}, ${point.y}) CSS pixels from its top-left`;
       const held = prompt.click_modifiers ? ` while holding ${prompt.click_modifiers.join(' + ')}` : '';
       return prompt.download_wait === undefined ? `${verb} ${element}${at}${where}${held}.`
         : `${verb} ${element}${at}${where}${held} and wait up to ${prompt.download_wait} seconds to save its generated download.`;
     }
-    case 'drag': return `Drag ${element} onto ${prompt.destination ?? 'the drop target'}${where}.`;
+    case 'drag': {
+      const range = prompt.drag_selection;
+      const held = prompt.drag_modifiers ? ` while holding ${prompt.drag_modifiers.join(' + ')}` : '';
+      return range ? `Drag within ${element} from (${range.from.x}, ${range.from.y}) to (${range.to.x}, ${range.to.y})${where}${held}.`
+        : `Drag ${element} onto ${prompt.destination ?? 'the drop target'}${where}${held}.`;
+    }
     case 'press': return `Press ${prompt.text ?? 'a key'} in ${element}${where}.`;
     case 'wheel': return `Use the mouse wheel ${prompt.text ?? 'once'} over ${element}${where}.`;
     case 'seek': return `Seek ${element} to ${prompt.at_seconds} seconds${where}.`;

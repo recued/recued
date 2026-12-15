@@ -8,7 +8,7 @@ import {
   type MailFollowUpTaskRef, type MailFollowUpTaskSet, type MailFollowUpTaskView, type MailFollowUpTaskLinks, type MailFollowUpTaskCreate,
   readMailFollowUpTaskContinuation, type MailFollowUpTaskContinuation, type MailFollowUpTaskContext, type WorkEntity,
   readMailFollowUpWaitingFor, mailFollowUpWaitingForMatches, parsePreapprovalJson,
-  type CollectionRecord, type MailDraft, type MailFollowUp, type MailFollowUpCursor, type MailFollowUpStart, type MailFollowUpReschedule, type MailFollowUpReplyNotification, type MailFollowUpReplyPreparation, type MailFollowUpReplyTarget, type PreapprovalMailFollowUpStop, type ReminderMailReference,
+  type CollectionRecord, type MailDraft, type MailFollowUp, type MailFollowUpCursor, type MailFollowUpStart, type MailFollowUpReschedule, type MailFollowUpReplyNotification, type MailFollowUpAutomationFollowUp, type MailFollowUpReplyPreparation, type MailFollowUpReplyTarget, type PreapprovalMailFollowUpStop, type ReminderMailReference,
 } from '@recued/contracts';
 import type { Collection } from './collections/types.js';
 import { followUpHash, followUpConflict, type MailFollowUpStore, type StoredMailFollowUp } from './storage/mail-follow-up-store.js';
@@ -31,6 +31,8 @@ const reviewSend = (reason: string): ScheduledFollowUpStop => ({
   outcome: { kind: 'review' }, message: `${reason} The follow-up was held for review.`,
 });
 const unfinished = (watch: MailFollowUp) => ['waiting', 'needs_attention', 'draft_ready'].includes(watch.state);
+/** D-410 slice 12a — why a watch with several recipients and nobody chosen is not given to the AI automation (ruling 29). */
+const AUTOMATION_ONE_PERSON = 'Its AI automation follows up one person: choose who this watch waits for.';
 const object = (raw: unknown): Record<string, unknown> => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new RpcError('bad_request', 'Reply watch arguments are required.', 400);
   return raw as Record<string, unknown>;
@@ -65,6 +67,14 @@ export const createMailFollowUpService = (deps: {
   readReplacement?(ref: ReminderMailReference, recipient: string, current: () => void): Promise<MailReplacementSource>;
   now?: () => number; canRun?: () => boolean;
   tasks?: { read(id: string): Promise<MailFollowUpTaskRead>; current(id: string): MailFollowUpTaskRead; create?: MailFollowUpTaskWriter };
+  /** D-410 slice 12a — does the mailbox's AI automation hold this watch, following it up itself (ruling 29)? Only then
+   *  does a watch given to it make no draft of its own. Absent, or false: the watch keeps its reminder and draft. */
+  automationHolds?(watch: MailFollowUp): boolean;
+  /** D-410 slice 12a — the AI automation that would follow up a watch on this mailbox, by name (ruling 29). */
+  automationFor?(mailbox_slug: string): { name: string } | undefined;
+  /** D-410 slice 12a — the email in the thread is an AI automation's own reply, known by Recued's send claim and never by
+   *  its headers alone: its follow-up of a watch given to it is not the owner writing again. */
+  automationSent?(row: CollectionRecord): boolean;
 }) => {
   const now = deps.now ?? Date.now, locks = new Map<string, Promise<MailFollowUp>>();
   const seed = (ref: ReminderMailReference) => {
@@ -254,7 +264,10 @@ export const createMailFollowUpService = (deps: {
         if (delivery.failure) return await transition('delivery_failed', 'A permanent delivery failure was reported. Follow-up preparation has stopped. Task status is unchanged.', { delivery_failure: delivery.failure });
         if (value.watch.delivery_failure) return transition('needs_attention', 'The delivery report changed or is no longer available. Review Mail before following up.');
         if (reply) return await transition('replied', 'A recipient replied in the synced conversation.', { ...automatic, reply_record_id: reply.record_id, reply_ref: replyIdentity(value, reply) });
-        if (rows.some(row => row.hot_fields.direction === 'outbound' && address(row.hot_fields.from) === selection!.account)) return transition('superseded', 'You sent another email in this conversation. Start a new watch from that email.');
+        if (rows.some(row => row.hot_fields.direction === 'outbound' && address(row.hot_fields.from) === selection!.account
+          // D-410 slice 12a — its AI automation's follow-up is not the owner writing again: the watch it was given goes on,
+          // and still sees the reply (ruling 29).
+          && !(value.watch.automation_follows_up === true && deps.automationSent?.(row) === true))) return transition('superseded', 'You sent another email in this conversation. Start a new watch from that email.');
         if (rows.some(row => knownParticipantReply(value, row) && storedReplyAutomation(row.hot_fields.reply_automation) === 'unknown'))
           return transition('needs_attention', 'A reply’s automatic-mail status could not be verified. Review the conversation or resync this mailbox before following up.', automaticCount !== value.watch.automatic_reply_count ? automatic : {});
         if (rows.some(row => row.hot_fields.direction !== 'outbound' && !harmlessReply(value, row))) return transition('needs_attention', 'Other or unclassified messages arrived. Review the conversation before following up.');
@@ -264,6 +277,11 @@ export const createMailFollowUpService = (deps: {
         const changedCounts = { ...(otherCount !== value.watch.other_reply_count && value.watch.waiting_for ? other : {}),
           ...(automaticCount !== value.watch.automatic_reply_count ? automatic : {}) };
         if (now() < value.watch.check_at) return transition('waiting', waitingDetail, changedCounts);
+        // D-410 slice 12a — a watch its AI automation holds is followed up by it (ruling 29): no draft of its own. One the
+        // automation does not hold (switched off, its setting off, or no case of its own) keeps the draft below.
+        if (value.watch.automation_follows_up === true && deps.automationHolds?.(value.watch) === true) {
+          return transition('waiting', 'Its AI automation follows it up.', changedCounts);
+        }
         const health = selection.box.health(), fresh = deriveCollectionSourceFreshness(health, now());
         if (fresh.stale || health.last_indexed_at < value.watch.check_at) return transition('needs_attention', value.watch.draft_id
           ? 'The mailbox sync needs attention. Check the conversation before using the saved follow-up draft.'
@@ -309,12 +327,15 @@ export const createMailFollowUpService = (deps: {
       if (typeof creation !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(creation) || !Number.isSafeInteger(at)) throw new RpcError('bad_request', 'Choose a valid check time and save request.', 400);
       if (args.notify_on_reply !== undefined && typeof args.notify_on_reply !== 'boolean') throw new RpcError('bad_request', 'Choose whether to notify you when a reply arrives.', 400);
       if (args.prepare_in_chat !== undefined && typeof args.prepare_in_chat !== 'boolean') throw new RpcError('bad_request', 'Choose whether to prepare a reply in Chat.', 400);
+      if (args.automation_follows_up !== undefined && typeof args.automation_follows_up !== 'boolean') throw new RpcError('bad_request', 'Choose whether its AI automation follows it up.', 400);
       const waitingFor = args.waiting_for === undefined ? undefined : readMailFollowUpWaitingFor(args.waiting_for);
       if (waitingFor === null) throw new RpcError('bad_request', 'Choose a To or Cc recipient to wait for.', 400);
       const id = `mfw_${creation}`, originalKey = args.notify_on_reply === true ? [ref, at, true] : [ref, at];
       // D-408 slice 4 — only a watch that prepares replies adds to its key, so every earlier save request keeps its hash.
       const preparedKey = args.prepare_in_chat === true ? [originalKey, 'prepare_in_chat'] : originalKey;
-      const key = waitingFor ? [preparedKey, waitingFor] : preparedKey, hash = followUpHash(continuation ? [key, continuation] : key);
+      // D-410 slice 12a — likewise only a watch given to its AI automation (ruling 29).
+      const followedKey = args.automation_follows_up === true ? [preparedKey, 'automation_follows_up'] : preparedKey;
+      const key = waitingFor ? [followedKey, waitingFor] : followedKey, hash = followUpHash(continuation ? [key, continuation] : key);
       return lockedTogether(continuation ? [id, continuation.watch_id] : [id], async () => {
         const reuse = async (prior: StoredMailFollowUp): Promise<MailFollowUp> => {
           if (!finalize) return prior.watch;
@@ -325,6 +346,9 @@ export const createMailFollowUpService = (deps: {
         if (!verifiedSent && (at as number) <= now() || (at as number) > now() + 366 * 86400000) throw new RpcError('bad_request', 'Choose a future check time within the next year.', 400);
         if (deps.canRun?.() === false) throw new RpcError('unavailable', 'Resume and unlock Recued before starting a reply watch.', 409);
         const selected = seed(ref), rows = readThread(selected);
+        // D-410 slice 12a — its AI automation follows up one person (ruling 29): with several recipients, the owner says whom
+        // the watch waits for, or nothing would follow it up.
+        if (args.automation_follows_up === true && !waitingFor && selected.recipients.length !== 1) throw new RpcError('bad_request', AUTOMATION_ONE_PERSON, 400);
         if (waitingFor && !mailFollowUpWaitingForMatches(waitingFor, selected.recipients)) throw new RpcError('resource_changed', 'The To or Cc recipients changed. Review Waiting for before starting this watch.', 409);
         if (verifiedSent) {
           const existing = await deps.store.thread(selected.key);
@@ -340,7 +364,8 @@ export const createMailFollowUpService = (deps: {
         });
         if (waitingFor) content.follow_up = parsePreapprovalJson({ after_ms: 172800000, waiting_for: waitingFor });
         const stored: StoredMailFollowUp = {
-          watch: { id, revision: 1, mail_ref: ref, subject: selected.subject, check_at: at as number, state: 'waiting', created_at: now(), updated_at: now(), ...(args.notify_on_reply === true ? { notify_on_reply: true } : {}), ...(args.prepare_in_chat === true ? { prepare_in_chat: true } : {}), ...(waitingFor ? { waiting_for: waitingFor } : {}) },
+          watch: { id, revision: 1, mail_ref: ref, subject: selected.subject, check_at: at as number, state: 'waiting', created_at: now(), updated_at: now(), ...(args.notify_on_reply === true ? { notify_on_reply: true } : {}), ...(args.prepare_in_chat === true ? { prepare_in_chat: true } : {}),
+            ...(args.automation_follows_up === true ? { automation_follows_up: true } : {}), ...(waitingFor ? { waiting_for: waitingFor } : {}) },
           thread_key: selected.key, thread_id: selected.thread, seed_hash: selected.fingerprint, creation_hash: hash, mailbox_address: selected.account, recipients: selected.recipients, draft_content: content, owner_token_id: token
         };
         const proof = () => { authorized(); if (deps.canRun?.() === false) throw new RpcError('unavailable', 'Reply checks are paused.', 409); if (seed(ref).fingerprint !== selected.fingerprint || !verifiedSent && readThread(seed(ref)).some(row => row.record_id !== ref.record_id && row.received_at >= ref.received_at)) followUpConflict(); };
@@ -590,7 +615,13 @@ export const createMailFollowUpService = (deps: {
     },
     async get(raw: unknown) {
       const ref = refOf(object(raw).mail_ref);
-      try { const selected = seed(ref), existing = await deps.store.thread(selected.key); return { eligible: true, watch: existing?.watch ?? null, recipients: selected.recipients.slice().sort() }; }
+      try {
+        const selected = seed(ref), existing = await deps.store.thread(selected.key);
+        // D-410 slice 12a — and the automation that would follow it up, if one would (ruling 29). One that cannot be read is none.
+        let automation: { name: string } | undefined;
+        try { automation = deps.automationFor?.(ref.slug); } catch { automation = undefined; }
+        return { eligible: true, watch: existing?.watch ?? null, recipients: selected.recipients.slice().sort(), ...(automation ? { automation } : {}) };
+      }
       catch (error) { if (error instanceof RpcError && ['resource_changed', 'unavailable'].includes(error.code)) return { eligible: false, reason: error.message, watch: null }; throw error; }
     },
     start: (raw: MailFollowUpStart, token: string, authorized?: () => void) => start(raw, token, authorized),
@@ -632,6 +663,24 @@ export const createMailFollowUpService = (deps: {
         if (value.watch.revision !== revision || enabled && !unfinished(value.watch)) followUpConflict();
         const next: StoredMailFollowUp = { ...value, ...(enabled && ownerTokenId ? { reply_preparation_owner_token_id: ownerTokenId } : {}),
           watch: { ...value.watch, prepare_in_chat: enabled, revision: value.watch.revision + 1, updated_at: now() } };
+        await deps.store.put(next, value.watch.revision, authorized); return next.watch;
+      });
+    },
+    /** D-410 slice 12a — give this watch to its mailbox's AI automation to follow up, or take it back (ruling 29). Taken
+     *  back, its automation's case ends and this watch drafts its own follow-up again at its check time; given, the
+     *  automation opens its case on it. Only a watch still waiting is given, and only one that waits for one person. */
+    async setAutomationFollowUp(raw: MailFollowUpAutomationFollowUp, authorized: () => void = () => {}): Promise<MailFollowUp> {
+      const args = object(raw), id = idOf(args.id), revision = args.expected_revision, enabled = args.enabled;
+      if (!Number.isSafeInteger(revision) || (revision as number) < 1 || typeof enabled !== 'boolean')
+        throw new RpcError('bad_request', 'Choose whether its AI automation follows up this watch.', 400);
+      return locked(id, async () => {
+        const value = await requireWatch(id);
+        if ((value.watch.automation_follows_up ?? false) === enabled) return value.watch;
+        if (value.watch.revision !== revision || enabled && !unfinished(value.watch)) followUpConflict();
+        if (enabled && !value.watch.waiting_for && value.recipients.length !== 1) throw new RpcError('bad_request', AUTOMATION_ONE_PERSON, 400);
+        const { automation_follows_up: _given, ...rest } = value.watch;
+        const next: StoredMailFollowUp = { ...value,
+          watch: { ...rest, ...(enabled ? { automation_follows_up: true } : {}), revision: value.watch.revision + 1, updated_at: now() } };
         await deps.store.put(next, value.watch.revision, authorized); return next.watch;
       });
     },

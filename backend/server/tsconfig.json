@@ -8,7 +8,7 @@
     // used by @recued/crypto which we re-type-check via the paths
     // alias. Node 20+ provides the runtime (globalThis.crypto); this
     // is types-only, no runtime effect.
-    "lib": ["ES2022", "DOM"]
+    "lib": ["ES2023", "DOM"]
   },
   "include": ["src",
     // The docs corpus ships as DATA, not a `.ts` module — see

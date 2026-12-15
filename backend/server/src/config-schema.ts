@@ -21,6 +21,7 @@ import {
   type ServerRpcRegistry,
   type ServerLlmSourceLastCall,
   type ServerLlmUsageSource,
+  type ServerLlmUsageByWork,
 } from '@recued/contracts';
 import {
   RUNTIME_SCHEMA,
@@ -53,6 +54,30 @@ import {
   resolveLlmSystemPrompt,
 } from './llm-system-prompt.js';
 import type { WsClient } from './ws-server.js';
+import type { ScheduleHandlerDeps } from './schedule-handler.js';
+
+type UsageSchedules = {
+  schedules: Pick<ScheduleHandlerDeps, 'store' | 'dishStore' | 'serverTimeZone'>;
+  recipeName(recipeId: string): string | undefined;
+};
+
+const describeUsageSchedule = (
+  row: ServerLlmUsageByWork['schedules'][number],
+  context: UsageSchedules,
+): ServerLlmUsageByWork['schedules'][number] => {
+  const recipe_name = context.recipeName(row.recipe_id);
+  const current = context.schedules.store.get(row.schedule_id);
+  const named = { ...row, ...(recipe_name ? { recipe_name } : {}) };
+  if (current?.recipe_id !== row.recipe_id) return named;
+  const dish_name = current.dish_id ? context.schedules.dishStore?.get(current.dish_id)?.name : undefined;
+  const time_zone = current.time_zone ?? context.schedules.serverTimeZone?.();
+  return { ...named, schedule: {
+    cron_expression: current.cron_expression,
+    ...(time_zone ? { time_zone } : {}),
+    ...(dish_name ? { dish_name } : {}),
+    ...(current.run_at !== undefined ? { run_at: current.run_at } : {}),
+  } };
+};
 
 /** Narrow an untrusted wire value onto the closed surface list. Derived from
  *  the one const, so a third surface cannot be accepted here without existing. */
@@ -306,6 +331,7 @@ export const makeConfigHandlers = (
   llmManager: LLMConfigManager | undefined,
   runtimeConfig: RuntimeConfigStore | undefined,
   probe?: ConfigSchemaDeps['probe'],
+  usageSchedules?: UsageSchedules,
 ): HandlerSlice<ServerRpcRegistry, ConfigMethods, WsClient> | undefined => {
   if (!llmManager) return undefined;
   const deps: ConfigSchemaDeps = { llmManager, runtimeConfig, ...(probe ? { probe } : {}) };
@@ -379,7 +405,7 @@ export const makeConfigHandlers = (
           // name typed against it would be accepted and silently lost.
           return {
             config: redactLLMConfig(llmManager.getConfig()),
-            supports: { slot_provider_name: true, pool_entry_drafts: true },
+            supports: { slot_provider_name: true, pool_entry_drafts: true, mail_compose_model_slots: true },
           };
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
@@ -554,7 +580,7 @@ export const makeConfigHandlers = (
       // cutoff and the transcription cap all decided whether a call could
       // proceed, and nothing showed the number they decided on — so an owner
       // could be refused with no way to tell a spent budget from a bad key.
-      'server.getLLMUsage': async () => {
+      'server.getLLMUsage': async (_args, client) => {
         const quota = deps.probe?.quota;
         if (!quota) {
           throw new RpcError(
@@ -668,6 +694,10 @@ export const makeConfigHandlers = (
         }
 
         const budget = llmManager.getBudget();
+        const day = quota.currentDay();
+        // The named schedules are private to the paired owner webclient.
+        const work = client?.client_kind === 'webclient' && client.client_token_id && (client.token_instance_id ?? client.instance_id)
+          ? llmManager.getUsageByWork(day) : undefined;
         return {
           // ⛔ `currentDay()`, NOT `snapshot().daily_reset_at`. The snapshot's
           // key is the day the buckets were last WRITTEN on and stays stale
@@ -675,9 +705,12 @@ export const makeConfigHandlers = (
           // 0 the moment the UTC day rolls. Labelling today's (correctly
           // empty) numbers with yesterday's date is the exact disagreement
           // this field exists to prevent.
-          day: quota.currentDay(),
+          day,
           sources,
-          server_tokens_today: llmManager.getUsage(),
+          server_tokens_today: work?.total ?? llmManager.getUsage(),
+          ...(work ? { by_work: usageSchedules
+            ? { ...work.by_work, schedules: work.by_work.schedules.map(row => describeUsageSchedule(row, usageSchedules)) }
+            : work.by_work } : {}),
           ...(budget > 0 ? { server_budget_tokens: budget } : {}),
         };
       },

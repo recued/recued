@@ -282,7 +282,8 @@ describe('pack-discovery config', () => {
     // Navigate mode — the action affordance opens the detail (install lives
     // there); state is NOT optimistically flipped by the click.
     await panel.clickInstall('sales-pack');
-    expect(onSelect).toHaveBeenCalledWith('sales-pack');
+    // The seam passes no opener; a real click passes its button (discover-panel.test.ts).
+    expect(onSelect).toHaveBeenCalledWith('sales-pack', undefined);
     expect(panel.getInstallState('sales-pack')).toBe('update');
     // A card-body click navigates too.
     panel.clickSelect('foundation');

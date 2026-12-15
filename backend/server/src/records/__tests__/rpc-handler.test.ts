@@ -1,9 +1,10 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import type {
-  RecordsExecutionBinding,
-  RecordsPackRef,
-  RecordsSchemaSnapshot,
+import {
+  SERVER_RPC_METHODS,
+  type RecordsExecutionBinding,
+  type RecordsPackRef,
+  type RecordsSchemaSnapshot,
 } from '@recued/contracts';
 import { makeRecordsRpcHandlers } from '../../records-rpc-handler.js';
 import { bundledPackName, resolveBundledPackManifest } from '../../bundled-pack-source.js';
@@ -85,11 +86,10 @@ describe('the Records pack list names each pack the way the owner knows it', () 
 describe('D-221 Records owner rpc', () => {
   it('refuses an unpaired client on EVERY method, not just the one the surface is named for', async () => {
     // The whole surface is owner-only: it deletes rows, purges namespaces,
-    // repairs accounting, and raises global quota. Proving the gate on one
-    // read method leaves the fifteen that matter most resting on a convention.
+    // repairs accounting, raises global quota, and queues reviewed recipes.
     const db = new Database(':memory:');
     const slice = makeRecordsRpcHandlers({ store: createRecordsStore(db) })!;
-    expect(slice.methods).toHaveLength(21);
+    expect([...slice.methods].sort()).toEqual(SERVER_RPC_METHODS.filter(method => method.startsWith('records.')).sort());
     for (const method of slice.methods) {
       await expect(
         (slice.handlers[method] as (args: unknown, client: WsClient) => Promise<unknown>)(
@@ -150,6 +150,47 @@ describe('D-221 Records owner rpc', () => {
     expect((await handlers['records.search'](query(), paired)).records.map(row => row.id)).toEqual(['job-8', 'job-6']);
     expect(views.get(saved.id)).toEqual(saved);
     expect(saved.definition).not.toHaveProperty('cursor');
+  });
+
+  it('counts every filtered row before pagination and intersects the chosen group with the saved filters', async () => {
+    const db = new Database(':memory:'); dbs.push(db);
+    const store = createRecordsStore(db);
+    store.installNamespace({
+      owner, version: 1, storage_schema_hash: 'a'.repeat(64),
+      declaration_hash: 'b'.repeat(64), artifact_digest: 'artifact-counts',
+      schema, bindings: { create: binding('create') },
+    });
+    for (const [index, [title, status]] of [
+      ['Current first', 'open'], ['Current waiting', 'waiting'], ['Current second', 'open'],
+      ['Current unset', ''], ['Current literal null', 'null'],
+      ['Archived open', 'open'], ['Current excluded', 'hidden'],
+    ].entries()) {
+      store.execute({ binding: binding('create'), principal: 'user_self',
+        args: { id: `job-${index}`, values: { title, status } } });
+    }
+    const search = makeRecordsRpcHandlers({ store })!.handlers['records.search'];
+    const query = {
+      owner, entity: 'job', group_by: 'status', limit: 1,
+      filters: { title: { op: 'prefix', value: 'Current' }, status: { op: 'in', value: ['open', 'waiting', '', 'null'] } },
+    };
+    const overview = await search(query, paired);
+    expect(overview.records).toHaveLength(1);
+    expect(overview.group_counts).toEqual({ group_by: 'status', complete: true, groups: [
+      { key: 'null', count: 1 }, { key: 'open', count: 2 }, { key: 'waiting', count: 1 }, { key: null, count: 1 },
+    ] });
+    const first = await search({ ...query, group_key: 'open' }, paired);
+    expect(first.records.map(row => row.id)).toEqual(['job-0']);
+    expect(first.next_cursor).toBeTruthy();
+    const next = await search({ ...query, group_key: 'open', cursor: first.next_cursor }, paired);
+    expect(next.records.map(row => row.id)).toEqual(['job-2']);
+    expect(next.next_cursor).toBeUndefined();
+    expect(next.group_counts).toEqual(overview.group_counts);
+    await expect(search({ ...query, group_key: 'waiting', cursor: first.next_cursor }, paired))
+      .rejects.toMatchObject({ code: 'records_cursor_invalid' });
+    expect((await search({ ...query, group_key: null }, paired)).records.map(row => row.id)).toEqual(['job-3']);
+    expect((await search({ ...query, group_key: 'hidden' }, paired)).records).toEqual([]);
+    await expect(search({ ...query, group_by: 'id' }, paired)).rejects.toMatchObject({ code: 'records_invalid' });
+    await expect(search({ ...query, group_by: 'title' }, paired)).rejects.toMatchObject({ code: 'records_invalid' });
   });
 
   it('serves the change feed and round-trips its cursor over the wire', async () => {

@@ -36,7 +36,7 @@ for (const action of ['approve', 'reject'] as const) {
   test(`Inbox ${action} glyph submits once for the selected item`, async ({ page }) => {
     await open(page, 'reception=pending');
     const row = page.locator('[data-recued-reception-inbox-row="hold-reception-1"]');
-    await expect(row).toBeVisible();
+    await row.press('Enter');
     const button = page.locator(`[data-recued-reception-inbox-decision="${action}"]`);
     await expect(button).toHaveText(action === 'approve' ? 'Approve' : 'Reject');
     await hold(page, `reception.inbox.${action}`);
@@ -48,12 +48,13 @@ for (const action of ['approve', 'reject'] as const) {
     expect(await calls(page, `reception.inbox.${action === 'approve' ? 'reject' : 'approve'}`)).toBe(0);
     expect(await release(page, `reception.inbox.${action}`)).toBe(1);
     await expect(row).toHaveCount(0);
-    await expect(page.locator('[data-recued-reception-inbox-row="hold-reception-2"]')).toBeVisible();
+    await expect(page.locator('[data-recued-reception-inbox-detail-heading="hold-reception-2"]')).toBeVisible();
   });
 }
 
 test('destination Retry glyph recovers the inventory without changing the selected destination', async ({ page }) => {
   await open(page, 'reception=pending&reception_destination_response=fail-once-slow-retry&hold_rpc=work_entity.source.list');
+  await page.locator('[data-recued-reception-inbox-row="hold-reception-1"]').press('Enter');
   const picker = page.getByRole('combobox', { name: 'Destination' });
   await expect(picker).toBeVisible();
   const selectedDestination = await picker.inputValue();

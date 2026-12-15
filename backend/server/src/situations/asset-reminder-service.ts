@@ -15,7 +15,7 @@ import { handleWorkEntityCommitmentClose } from '../work-entity-crud-handler.js'
 import type { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
 import type { AssetOccurrenceService } from './asset-occurrence-service.js';
 import { assetOccurrenceClock } from './asset-interval-cycle.js';
-import { assetRenewal } from './asset-rule-timing.js';
+import { assetRenewal, assetRuleReadings } from './asset-rule-timing.js';
 import { ruleStatement } from './rule-titles.js';
 import { reachesPhone } from './reminder-destinations.js';
 import { releasedAtStop, settleWithin, STOP_GRACE_MS } from '../lifecycle/settle-within.js';
@@ -84,10 +84,30 @@ export interface AssetReminderService {
   streamReminders(options?: { namesPrivate?: boolean; day?: string }): StreamReminder[];
   /** D-340 slice 3 — sends them inside the stream: one ask delivery whose messenger and email copies
    *  are the stream's message (`lead`), each reminder with its buttons, to the channels it goes to;
-   *  the app's cards and a Browser Bridge as before. Null when nothing can carry them. */
+   *  the app's cards and a Browser Bridge as before. Null when nothing can carry them.
+   *  D-410 slice 10 — `carried`: the stream's other asks (Notify first's notices, §4.1), after the
+   *  reminders and numbered after them, in the same delivery; never a reminder's. With no reminders
+   *  they go alone, under the same lead. At most 20 asks in all, as any delivery. */
   sendWithStream(input: { reminders: readonly StreamReminder[]; lead: AskDeliveryLead;
-    channels: readonly NotificationDeliveryChannel[] | null }): Promise<StreamReminderDelivery | null>;
+    channels: readonly NotificationDeliveryChannel[] | null;
+    carried?: readonly AskDeliveryInput['asks'][number][] }): Promise<StreamReminderDelivery | null>;
+  /** D-410 slice 10 — the channels a stream's delivery to `channels` reaches besides the app and a Browser Bridge,
+   *  `sendWithStream`'s lead channels: where what it carries reaches the owner (§4.1). None while nothing can send. Read
+   *  while the vault is locked too: a stream waits out the lock, and so does what it carries (§4.1). */
+  streamLeadChannels(channels: readonly NotificationDeliveryChannel[] | null): Promise<NotificationDeliveryChannel[]>;
 }
+
+const channelOf = (destination: AskDeliveryDestination): string => destination.channel === 'ui' ? 'in_app' : destination.channel;
+/** D-340 slice 3 — where a stream's delivery to `channels` goes: the stream's own channels, with its text; the app's
+ *  cards where the stream goes to the app; and a Browser Bridge, which shows each reminder on the desktop as it always
+ *  has. Its lead channels are the stream's own besides the app. */
+const streamDestinationsOf = (destinations: readonly AskDeliveryDestination[], channels: readonly NotificationDeliveryChannel[] | null) => {
+  const wanted = (destination: AskDeliveryDestination): boolean => channels === null || channels.includes(channelOf(destination) as NotificationDeliveryChannel);
+  const going = destinations.filter(destination => destination.channel === 'bridge' || wanted(destination));
+  const lead_channels = [...new Set(going.filter(destination => destination.channel !== 'ui' && destination.channel !== 'bridge')
+    .map(channelOf))] as NotificationDeliveryChannel[];
+  return { destinations: going, lead_channels };
+};
 
 export const createAssetReminderService = (deps: AssetReminderServiceDeps): AssetReminderService => {
   const now = deps.now ?? Date.now;
@@ -126,7 +146,7 @@ export const createAssetReminderService = (deps: AssetReminderServiceDeps): Asse
     const commitment = row.commitment_id ? deps.work.readCommitment(row.commitment_id) : null;
     if (row.commitment_id && (!commitment || commitment.deleted_at != null || commitment.lifecycle_state !== 'pending')) return null;
     const clock = assetOccurrenceClock({ asset, rule, row, now: now(), timeZone: deps.timeZone(),
-      ...(rule.when.kind === 'objective' ? { readings: deps.work.assetReadingHistory(asset.id, rule.when.field) } : {}) });
+      readings: assetRuleReadings(deps.work, asset.id, rule) });
     if (!clock) return null;
     // WorkEntity date-only anchors are stored at UTC midnight. Converting that
     // instant into the owner's zone would silently move a west-coast due date.
@@ -211,7 +231,8 @@ export const createAssetReminderService = (deps: AssetReminderServiceDeps): Asse
       : mode === 'confirm_stop' ? `Stop reminders for ${ruleStatement(item.rule, item.asset.name)}? This is a safety, legal or travel clock. Its obligation stays open.`
       : mode === 'later_choice' ? `The next reminder for ${item.rule.title} is in a week. Choose tomorrow or a month instead, or open the item in Yours to pick a day and time.`
       : `${ruleStatement(item.rule, item.asset.name)}. ${fact}.${item.due ? ` Due ${item.due}.` : ' No deadline can be established yet.'}${mode !== 'action' ? ''
-        : assetRenewal(item.asset, item.rule) ? ' Once renewed, enter the new date in Recued.' : ' Mark it done in Recued.'}`;
+        : assetRenewal(item.asset, item.rule) ? ' Once renewed, enter the new date in Recued.'
+          : clock.kind === 'interval' && clock.mileage ? ' Log the service date and odometer in Yours.' : ' Mark it done in Recued.'}`;
     const base = publicBaseUrl?.();
     return { ask_id, message: { title, text, ...(base ? { link_url: `${base.replace(/\/$/, '')}/${route}` } : {}) },
       ui_link_url: route, options: options(mode, item), handler: { kind: ASSET_REMINDER_HANDLER,
@@ -341,6 +362,8 @@ export const createAssetReminderService = (deps: AssetReminderServiceDeps): Asse
         if (points.replacements(row.group_id).length) continue;
         points.activate(row.group_id, now());
         await notifier.prepareAskBundle(row.plan.delivery);
+        // D-410 slice 10 — what the stream carried for its other parts is theirs to carry again: closed, not sent.
+        for (const ask_id of row.plan.carried ?? []) await notifier.cancelAsk(ask_id);
         // prepare performs no provider I/O. Re-read AFTER every await before
         // releasing. Closed bundle members keep their original item numbers.
         for (const point of row.plan.points) {
@@ -396,48 +419,56 @@ export const createAssetReminderService = (deps: AssetReminderServiceDeps): Asse
     .slice(0, 20).map(({ item, key, skipped }) => ({ occurrence_id: item.row.id, point_key: key, skipped_keys: skipped,
       ask: ask(item, mintAskId(), modeOf(item), options.namesPrivate === true) }));
   const sendWithStream: AssetReminderService['sendWithStream'] = async input => {
-    if (!notifier || stopped || deps.isVaultUnlocked?.() === false || !input.reminders.length) return null;
+    const carried = input.carried ?? [];
+    if (!notifier || stopped || deps.isVaultUnlocked?.() === false || (!input.reminders.length && !carried.length)) return null;
     // Read again: a reminder answered, moved or ended since the stream read it changes what its
     // message lists, and its numbers have to match the buttons.
     const still = due().filter(candidate => streamCarries(candidate.item));
     if (input.reminders.some(reminder => !still.some(candidate => candidate.item.row.id === reminder.occurrence_id && candidate.key === reminder.point_key)))
       return { stale: true };
     const owner = await notifier.getReminderDestinations();
-    const channelOf = (destination: AskDeliveryDestination): string => destination.channel === 'ui' ? 'in_app' : destination.channel;
-    const wanted = (destination: AskDeliveryDestination): boolean => input.channels === null || input.channels.includes(channelOf(destination) as NotificationDeliveryChannel);
-    // The stream's own channels, with its text; the app's cards where the stream goes to the app; and a
-    // Browser Bridge, which shows each reminder on the desktop as it always has.
-    const destinations = owner.destinations.filter(destination => destination.channel === 'bridge' || wanted(destination));
+    const { destinations, lead_channels } = streamDestinationsOf(owner.destinations, input.channels);
     if (!destinations.length) return null;
-    const lead_channels = [...new Set(destinations.filter(destination => destination.channel !== 'ui' && destination.channel !== 'bridge')
-      .map(channelOf))] as NotificationDeliveryChannel[];
     const setUp = new Set<string>(['in_app', ...owner.destinations.filter(destination => destination.channel !== 'ui' && destination.channel !== 'bridge').map(channelOf),
       ...owner.issues.map(issue => issue.channel)]);
     const other_channels = ((input.channels ?? [...setUp]) as readonly string[]).filter(channel => !(lead_channels as readonly string[]).includes(channel)) as NotificationDeliveryChannel[];
     const group_id = randomUUID();
-    const plan: OccurrenceReminderPlan = { delivery: { group_id, asks: input.reminders.map(reminder => reminder.ask), destinations, lead: input.lead },
-      points: input.reminders.map(reminder => ({ occurrence_id: reminder.occurrence_id, point_key: reminder.point_key, on: today(),
-        ask_id: reminder.ask.ask_id, skipped_keys: reminder.skipped_keys })) };
-    deps.db.transaction(() => {
-      points.reserve(plan, now());
-      for (const reminder of input.reminders) {
-        const item = context(reminder.occurrence_id)!;
-        if (!item.row.commitment_id && !item.row.question) reminders.ensureClock({ text: reminder.ask.message.text, at: now(), time_zone: deps.timeZone(),
-          origin: {}, clock: { occurrence_id: reminder.occurrence_id, point_key: reminder.point_key, ask_id: reminder.ask.ask_id } }, now());
-        const later = points.control(reminder.occurrence_id).later_until;
-        if (later !== null && later <= now()) points.clearLater(reminder.occurrence_id, later);
-      }
-    })();
-    // Released at once: the stream goes at its time, and quiet hours already held it.
-    points.activate(group_id, now());
-    await notifier.prepareAskBundle(plan.delivery);
-    points.ready(group_id, today(), now());
-    await notifier.releaseAskBundle(group_id);
-    points.released(group_id, now());
+    const delivery: AskDeliveryInput = { group_id, asks: [...input.reminders.map(reminder => reminder.ask), ...carried], destinations, lead: input.lead };
+    if (!input.reminders.length) {
+      // D-410 slice 10 — no reminders to keep: what it carries is its parts' to keep, and theirs to finish after a
+      // restart. Released at once, as below.
+      await notifier.prepareAskBundle(delivery);
+      await notifier.releaseAskBundle(group_id);
+    } else {
+      const plan: OccurrenceReminderPlan = { delivery,
+        points: input.reminders.map(reminder => ({ occurrence_id: reminder.occurrence_id, point_key: reminder.point_key, on: today(),
+          ask_id: reminder.ask.ask_id, skipped_keys: reminder.skipped_keys })),
+        ...(carried.length ? { carried: carried.map(ask => ask.ask_id) } : {}) };
+      deps.db.transaction(() => {
+        points.reserve(plan, now());
+        for (const reminder of input.reminders) {
+          const item = context(reminder.occurrence_id)!;
+          if (!item.row.commitment_id && !item.row.question) reminders.ensureClock({ text: reminder.ask.message.text, at: now(), time_zone: deps.timeZone(),
+            origin: {}, clock: { occurrence_id: reminder.occurrence_id, point_key: reminder.point_key, ask_id: reminder.ask.ask_id } }, now());
+          const later = points.control(reminder.occurrence_id).later_until;
+          if (later !== null && later <= now()) points.clearLater(reminder.occurrence_id, later);
+        }
+      })();
+      // Released at once: the stream goes at its time, and quiet hours already held it.
+      points.activate(group_id, now());
+      await notifier.prepareAskBundle(plan.delivery);
+      points.ready(group_id, today(), now());
+      await notifier.releaseAskBundle(group_id);
+      points.released(group_id, now());
+    }
     const group = await notifier.getAskDelivery(group_id);
     const delivered = lead_channels.filter(channel => group?.attempts.some(attempt => attempt.result?.outcome === 'delivered'
       && destinations.some(destination => destination.id === attempt.destination_id && channelOf(destination) === channel)));
     return { group_id, lead_channels, delivered, other_channels };
+  };
+  const streamLeadChannels: AssetReminderService['streamLeadChannels'] = async channels => {
+    if (!notifier || stopped) return [];
+    return streamDestinationsOf((await notifier.getReminderDestinations()).destinations, channels).lead_channels;
   };
   /** ⛔ A STOP ENDS A PASS AT ITS NEXT STEP (`stop`), never inside one. Every
    *  step is one the next pass repeats or finishes: a plan reserved but not
@@ -518,7 +549,7 @@ export const createAssetReminderService = (deps: AssetReminderServiceDeps): Asse
       block.registerAskHandler('asset-clock-phone-enrollment', async () => {});
       block.registerReminderReconciler({ beforeRecovery: reconcileClosedAsks, beforeAnswer, householdWithheld });
     },
-    withdraw, reconcileClosedAsks, tick, streamReminders, sendWithStream,
+    withdraw, reconcileClosedAsks, tick, streamReminders, sendWithStream, streamLeadChannels,
     /** ⛔ BOUNDED: a drain step awaits this, with 5 s, and a pass sends through
      *  every channel (a messenger 30 s, an email longer) while the process
      *  exits right after the drain anyway. What a stop cuts short the next pass

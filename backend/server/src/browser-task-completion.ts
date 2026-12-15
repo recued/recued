@@ -1,8 +1,101 @@
-import type { AIOutput } from '@recued/contracts';
+import { BRIDGE_TABLE_NAVIGATION_LIMITS, type AIOutput, type ToolCall } from '@recued/contracts';
+import { browserPageOwner } from './bridges/browser-routing.js';
 
 const MAX_ITEMS = 10;
 const MAX_QUOTE = 240;
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const address = (value: unknown) => {
+  if (typeof value !== 'string' || value.length > BRIDGE_TABLE_NAVIGATION_LIMITS.url_chars) return;
+  try {
+    const parsed = new URL(value);
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password && !parsed.hash) return parsed;
+  } catch { /* A continuation needs a real observed document address. */ }
+};
+
+/** Recognize an overall choice anchored to one requested listing. Explicit
+ * limits on the compared records leave the decision with the model. */
+export function requestedListingComparison(request: string): string | undefined {
+  if (request.length > 2_400) return;
+  const urls = /https?:\/\/[^\s<>"')\]]+/giu;
+  const [first, second] = request.match(urls) ?? [];
+  if (!first || second) return;
+  const task = request.replace(urls, ' ');
+  if (/\b(?:only|just|solely|among|these|those|without|first|second|last|top \d+|page \d+|(?:current|this|visible|shown)\s+(?:page|listing|rows?|results?)|(?:do not|don't|never)\s+(?:follow|open|visit|browse|navigate|read))\b/iu.test(task)) return;
+  if (!/\b(?:find|identify|determine|choose|which|what)\b[^.!?\r\n]{0,180}\bthe\s+(?:overall\s+)?(?:cheapest|lowest|highest|least expensive|most expensive|minimum|maximum|earliest|latest)\b/iu.test(task)) return;
+  return address(first)?.href;
+}
+
+type ListingComparisonRead = { call: ToolCall; url: string } | { call: ToolCall; listing: string; rows: string[] };
+
+/** Continue an observed listing or its remaining linked rows using the exact
+ * captured addresses and the same browser's ordinary admission path. */
+export function nextListingComparisonRead(packet: string, listings: ReadonlySet<string>,
+  attemptedRows: ReadonlySet<string> = new Set()): ListingComparisonRead | undefined {
+  let context: unknown;
+  try { context = JSON.parse(packet); } catch { return; }
+  if (!object(context)) return;
+  const tables = context.browser_table_inputs, browser = context.browser_context;
+  const tools = context.available_tools;
+  if (!object(tables) || !object(browser) || !Array.isArray(browser.pages) || !Array.isArray(tools)) return;
+  const available = tools.find(tool => object(tool) && typeof tool.recipe_slug === 'string'
+    && /^(recued-core|kitchen)\/act-on-web-page$/u.test(tool.recipe_slug));
+  if (!object(available) || typeof available.recipe_slug !== 'string') return;
+  const call = (source: URL, ownerPage: unknown, step: Record<string, unknown>): ToolCall | undefined => {
+    try {
+      const owner = browserPageOwner(ownerPage);
+      if (!owner) return;
+      const candidates = (browser.pages as unknown[]).filter(item => object(item) && address(item.url)?.origin === source.origin
+        && browserPageOwner(item.document_handle ?? item.page)?.bridge_id === owner.bridge_id);
+      // A detail can replace its listing in the same tab. An observed
+      // current page on that browser can still route the exact URL read.
+      const current = candidates.find(item => object(item) && (item.document_handle ?? item.page) === ownerPage) ?? candidates[0];
+      if (object(current)) return { tool: String(available.recipe_slug),
+        args: { page: current.document_handle ?? current.page, steps: [step] } };
+    } catch { /* The observed document must identify one browser. */ }
+  };
+
+  const groups = Array.isArray(tables.unread_row_links) ? tables.unread_row_links : [];
+  for (const group of groups) {
+    if (!object(group) || !object(group.read) || !keys(group.read, ['do', 'urls', 'form'])
+      || group.read.do !== 'read' || group.read.form !== 'text' || !Array.isArray(group.read.urls)
+      || group.read.urls.length < 1 || group.read.urls.length > 12 || group.remaining !== group.read.urls.length) continue;
+    const previous = address(group.preceding_listing), source = address(group.source_url);
+    if (!previous || !source || !listings.has(previous.href) || source.origin !== previous.origin) continue;
+    const urls = group.read.urls.map(value => address(value));
+    if (!urls.every((url): url is URL => url !== undefined && url.origin === source.origin && !attemptedRows.has(url.href))
+      || new Set(urls.map(url => url.href)).size !== urls.length) continue;
+    const follow = call(source, group.source_page, group.read);
+    if (follow) return { call: follow, listing: source.href, rows: urls.map(url => url.href) };
+  }
+
+  if (!Array.isArray(tables.unread_links) || tables.unread_links.length !== 1) return;
+  const [link] = tables.unread_links;
+  if (!object(link) || !object(link.read)) return;
+  const step = link.read;
+  if (!keys(step, ['do', 'url', 'form']) || step.do !== 'read' || step.form !== 'outline') return;
+  const source = address(link.source_url), next = address(step.url);
+  if (!source || !next || !listings.has(source.href) || listings.has(next.href) || source.origin !== next.origin) return;
+  const follow = call(source, link.source_page, step);
+  if (follow) return { call: follow, url: next.href };
+}
+
+/** The fitted packet supplies the observed follow-up, and the model decides
+ * whether the requested comparison needs it. */
+export function browserComparisonCoverageReview(packet: string): string | undefined {
+  let context: unknown;
+  try { context = JSON.parse(packet); } catch { return; }
+  if (!object(context)) return;
+  const tables = context.browser_table_inputs, recovery = context.browser_recovery;
+  const pending = [
+    object(tables) && Array.isArray(tables.unread_row_links) && tables.unread_row_links.length
+      ? 'The listing tables establish their displayed fields. For requested values still unverified, open the linked detail sources in this turn using the read steps in browser_table_inputs.unread_row_links. Combine those reads in Act when the batch fits.' : '',
+    object(recovery) && recovery.state === 'listing_continuation_available' && object(recovery.next_call)
+      ? 'A comparison covering the whole listing needs the observed next page. Use browser_recovery.next_call before choosing a result for that scope.' : '',
+  ].filter(Boolean);
+  if (pending.length) return 'Review the comparison against the scope the user asked for. ' + pending.join(' ')
+    + ' The original request covers these reads when they are needed for the comparison. Follow the existing browser permissions. Answer from verified values and report any remaining coverage limit.';
+}
 const keys = (value: Record<string, unknown>, allowed: readonly string[]) => Object.keys(value).every(key => allowed.includes(key));
 const text = (value: unknown, min = 1): value is string => typeof value === 'string' && value.trim().length >= min && value.length <= MAX_QUOTE;
 const normalized = (value: string) => value.replace(/\s+/gu, ' ').trim();

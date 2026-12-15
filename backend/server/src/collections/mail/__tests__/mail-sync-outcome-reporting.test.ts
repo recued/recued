@@ -348,8 +348,10 @@ describe('MailCollection sync-outcome reporting', () => {
     expect(harness.collection.lastInboundSyncAt).toBe(START_TIME + 2);
     report!({ phase: 'poll', ok: false, failure: 'transient', at: START_TIME + 3 });
     expect(harness.collection.lastInboundSyncAt).toBeNull();
+    expect(harness.instances.get('mail', SLUG)).toMatchObject({ auth_state: 'degraded', last_synced_at: START_TIME + 1 });
     report!({ phase: 'poll', ok: true, at: START_TIME + 4 });
     expect(harness.collection.lastInboundSyncAt).toBe(START_TIME + 4);
+    expect(harness.instances.get('mail', SLUG)).toMatchObject({ auth_state: 'healthy', last_synced_at: START_TIME + 4 });
     await harness.collection.sync.stop();
     report!({ phase: 'poll', ok: true, at: START_TIME + 5 });
     expect(harness.collection.lastInboundSyncAt).toBeNull();

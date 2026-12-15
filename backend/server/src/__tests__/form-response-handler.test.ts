@@ -134,6 +134,42 @@ describe('form_response owner read RPC', () => {
     });
   });
 
+  it('applies literal respondent email, form, and status filters before keyset paging', async () => {
+    for (const [id, offset, form, email, state] of [
+      ['match-older', 10, 'workshop', 'Amélie+%tag@example.test', 'in_review'],
+      ['match-newer', 11, 'workshop', 'AMÉLIE+%tag@example.test', 'in_review'],
+      ['wrong-form', 12, 'project', 'Amélie+%tag@example.test', 'in_review'],
+      ['wrong-status', 13, 'workshop', 'Amélie+%tag@example.test', 'declined'],
+      ['without-percent', 14, 'workshop', 'Amélie+anytag@example.test', 'in_review'],
+      ['answer-only', 15, 'workshop', 'another@example.test', 'in_review'],
+    ] as const) {
+      deps.store.accept({
+        ...input(id, offset),
+        form_definition_id: form,
+        visitor: { email },
+        values: { topic: 'Amélie+%tag@example.test' },
+        metadata: { template_ref: `foundation:intake/${form}` },
+      });
+      deps.store.setLifecycleState(id, state, BASE_TIME + 1000 + offset);
+    }
+
+    const query = {
+      limit: 1, search_email: '  ÉLIE+%TAG  ', form_definition_id: 'workshop',
+      lifecycle_states: ['in_review'] as const,
+    };
+    const first = await handleFormResponseList(deps, { ...query, include_form_choices: true });
+    expect(first.responses.map((row) => row.submission_id)).toEqual(['match-newer']);
+    expect(first.form_choices).toEqual([
+      { form_definition_id: 'form-a', template_ref: 'foundation:intake/free-form' },
+      { form_definition_id: 'form-b', template_ref: 'foundation:intake/free-form' },
+      { form_definition_id: 'project', template_ref: 'foundation:intake/project' },
+      { form_definition_id: 'workshop', template_ref: 'foundation:intake/workshop' },
+    ]);
+    const last = await handleFormResponseList(deps, { ...query, before: first.next_cursor });
+    expect(last.responses.map((row) => row.submission_id)).toEqual(['match-older']);
+    expect(last.next_cursor).toBeUndefined();
+  });
+
   it('projects only the declared visitor email into list summaries', async () => {
     deps.store.accept({
       ...input('sub-extra-visitor', 10),
@@ -153,6 +189,9 @@ describe('form_response owner read RPC', () => {
       handleFormResponseList(deps, 'not-an-object' as never),
     ).rejects.toMatchObject({ code: 'bad_request' });
     await expect(handleFormResponseList(deps, { limit: 500 })).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    await expect(handleFormResponseList(deps, { search_email: 42 as never })).rejects.toMatchObject({
       code: 'bad_request',
     });
     await expect(
@@ -186,6 +225,11 @@ describe('form_response owner read RPC', () => {
       'form_response.set_state',
       'form_response.update',
       'form_response.export',
+      'form_response.batch.list',
+      'form_response.batch.preview',
+      'form_response.batch.start',
+      'form_response.batch.retry',
+      'form_response.batch.stop',
     ]);
   });
 

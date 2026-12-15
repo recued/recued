@@ -19,6 +19,9 @@
  *
  *  Spec: D-182 §7.2; decisions-log D-182 amendment (F1 RESOLVED). */
 
+import { aiAutomationRunDecisionOf } from './ai-automation-order.js';
+import type { ExecutionSource } from './commits.js';
+
 /** The owner's principal key (the "Self (you)" row of the §7.2 grid). The owner
  *  is D-177 `user_self`; their cli reachability bit lives under this principal,
  *  one row among the door/agent contracts. NB: this equals the `user_self` actor
@@ -55,6 +58,9 @@ export interface CliReachabilityExecutionSource {
    *  Required alongside `schedule × system` before owner reachability applies;
    *  a partial source cannot promote a bare system actor. */
   source_recipe?: string;
+  /** D-410 — an AI automation's source context; only a run its automation decided at its case reads as the owner's
+   *  (`aiAutomationRunDecisionOf`). */
+  ai_automation?: unknown;
 }
 
 /** Map an execution source to its reachability PRINCIPAL (the §7.2 grid row key).
@@ -73,9 +79,14 @@ export interface CliReachabilityExecutionSource {
  *       principal. D-215 deliberately keeps owner automation contract-free; the
  *       schedule inherits only the owner's pre-authored cli ACCESS row, while the
  *       independent risk/approval gate still decides whether the op holds;
- *    4. else (any other actor with no contract — `contracted_user` / `anonymous`
- *       / reactive or housekeeping `system`) → `null`, and the resolver DENIES
- *       (fail-closed; the unwired increment never widens reachability).
+ *    4. else a run an AI automation decided at its case (D-410 slice 11: a
+ *       decision on its source, which only the host sets) → the owner principal,
+ *       inherited as a schedule inherits it; the case's decision still decides
+ *       whether the op holds;
+ *    5. else (any other actor with no contract — `contracted_user` / `anonymous`
+ *       / reactive or housekeeping `system`, an AI automation's turn included) →
+ *       `null`, and the resolver DENIES (fail-closed; the unwired increment never
+ *       widens reachability).
  *
  *  A `contracted_user` can never reach branch 2 — the engine sets `actor` from the
  *  execution source, an agent can't forge `user_self`, and a contracted run always
@@ -95,5 +106,11 @@ export const cliPrincipalFromExecutionSource = (
   ) {
     return CLI_REACHABILITY_OWNER_PRINCIPAL;
   }
+  // D-410 slice 11 — a run an AI automation decided at its case: D-200's own recipe on the owner's yes or the grid's,
+  // which no model steers (`situations/access.ts`). As a schedule does, it inherits only the owner's own row for the
+  // program; whether the call holds is still the case's decision (`aiAutomationRunDecisionCovers`). A turn, which
+  // carries no decision, stays at `null`. Without it D-200's PDF was refused, so no paid document was ever made
+  // (found by slice 11, driven live).
+  if (aiAutomationRunDecisionOf(src as ExecutionSource) !== undefined) return CLI_REACHABILITY_OWNER_PRINCIPAL;
   return null;
 };

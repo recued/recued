@@ -1,15 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { QUOTE_COMPLETION_SCOPE_MAX, QUOTE_COMPLETION_STATES, QUOTE_SIGNOFF_CONTEXT_MAX,
+import { QUOTE_COMPLETION_DELIVERABLE_LIMIT, QUOTE_COMPLETION_SCOPE_MAX, QUOTE_COMPLETION_STATES, QUOTE_SIGNOFF_CONTEXT_MAX,
   validateApprovalLinkConfig, type ApprovalLinkConfig, type QuoteCompletionSummary,
   type QuoteCompletionPrepareInput, type QuoteCompletionListInput, type QuoteCompletionListResult,
   type QuoteCompletionReviewInput, type QuoteCompletionReviewResult,
-  type QuoteCompletionReceiptEntry } from '@recued/contracts';
+  type QuoteCompletionReceiptEntry, type QuoteCompletionDeliverable } from '@recued/contracts';
+import type { QuoteCompletionFiles } from './quote-completion-files.js';
 import { QuoteSignoffError, type QuoteSignoffService } from './quote-signoff-service.js';
 import type { WorkEntityStore } from './storage/work-entity-store.js';
 
 type Base = ReturnType<QuoteSignoffService['completionBase']>;
-interface Plan extends Base { delivery_summary: string; customer_preview: string; expiry_days: number }
+interface Plan extends Base {
+  delivery_summary: string;
+  customer_preview: string;
+  expiry_days: number;
+  deliverables?: QuoteCompletionDeliverable[];
+}
 interface Row {
   completion_id: string; signoff_id: string; root_signoff_id: string;
   plan_json: string; plan_hash: string; state: QuoteCompletionSummary['state'];
@@ -27,6 +33,7 @@ const idValid = (value: unknown): value is string => typeof value === 'string'
 export const createQuoteCompletionService = (deps: {
   db: Database.Database; signoffs: QuoteSignoffService;
   work: Pick<WorkEntityStore, 'readTask' | 'writeTask'>; now: () => number;
+  files?: QuoteCompletionFiles;
 }) => {
   deps.db.exec(`CREATE TABLE IF NOT EXISTS ${TABLE} (
     completion_id TEXT PRIMARY KEY, signoff_id TEXT NOT NULL, root_signoff_id TEXT NOT NULL,
@@ -75,21 +82,31 @@ export const createQuoteCompletionService = (deps: {
     if (current !== 'current') throw new QuoteSignoffError(`quote_completion_${current}`,
       'The agreement, task or completion request has changed or expired. Preview a new completion request.');
   };
+  const filesAvailable = (plan: Plan): boolean =>
+    !plan.deliverables?.some(file => !deps.files?.available(file));
+  const requireFiles = (plan: Plan): void => {
+    if (!filesAvailable(plan)) throw new QuoteSignoffError('quote_completion_file_unavailable',
+      'A reviewed deliverable is unavailable. Choose an available file and prepare a new preview.');
+  };
   const summary = (row: Row): QuoteCompletionSummary => {
     const plan = planOf(row);
+    const current = availability(row);
     return { completion_id: row.completion_id, signoff_id: row.signoff_id, root_signoff_id: row.root_signoff_id,
       business_name: plan.business_name, customer: plan.customer, quote_label: plan.quote_label,
       agreed_scope: plan.agreed_scope, delivery_summary: plan.delivery_summary, customer_preview: plan.customer_preview,
-      state: row.state, availability: availability(row), created_at: row.created_at, expires_at: row.expires_at,
+      ...(plan.deliverables ? { deliverables: plan.deliverables } : {}),
+      state: row.state, availability: current === 'current' && row.state === 'waiting' && !filesAvailable(plan) ? 'unavailable' : current,
+      created_at: row.created_at, expires_at: row.expires_at,
       endpoint_id: row.endpoint_id,
       response: { decision: row.responded_at === null ? 'not_recorded' : 'unavailable',
         received_at: row.received_at, recorded_at: row.responded_at },
       owner_action: row.reviewed_at === null ? null : { action: row.state === 'closed' ? 'close' : 'reopen', recorded_at: row.reviewed_at } };
   };
-  const approvalConfig = (id: string): ApprovalLinkConfig => {
-    const row = load(id); const plan = planOf(row);
+  const approvalConfigFor = (id: string, plan: Plan): ApprovalLinkConfig => {
     const config: ApprovalLinkConfig = { display_name: plan.business_name, action_kind: 'approve_wording',
-      prompt: 'Do you accept completion of the work described below, or request corrections?',
+      prompt: plan.deliverables?.length
+        ? 'Do you accept the delivered work and files shown here, or request corrections?'
+        : 'Do you accept completion of the work described below, or request corrections?',
       context_raw: { summary: plan.customer_preview }, visitor_field_constraints: { name: 'optional', email: 'optional' },
       expiry_days: plan.expiry_days, on_action: { target_id: id, on_approve_action: 'quote_completion' },
       success_message: 'Your completion response has been recorded. The business will review it before closing or reopening the work.' };
@@ -97,11 +114,26 @@ export const createQuoteCompletionService = (deps: {
     if (failures.length) throw invalid(failures[0]!.detail);
     return config;
   };
+  const deliverablesForLink = (config: ApprovalLinkConfig, endpoint: string) => {
+    if (config.on_action.on_approve_action !== 'quote_completion') return [];
+    try {
+      const row = load(config.on_action.target_id);
+      if (row.endpoint_id !== endpoint || deps.now() >= row.expires_at
+        || !['waiting', 'accepted', 'corrections_requested', 'closed', 'reopened'].includes(row.state)) return [];
+      const plan = planOf(row);
+      if (!plan.deliverables?.length || JSON.stringify(config) !== JSON.stringify(approvalConfigFor(row.completion_id, plan))) return [];
+      requireCurrent(row);
+      const available = plan.deliverables.flatMap((file, index) => deps.files?.available(file) ? [{ file, number: index + 1 }] : []);
+      return row.state === 'waiting' && available.length !== plan.deliverables.length ? [] : available;
+    } catch { return []; }
+  };
   const reviewInput = (row: Row): QuoteCompletionReviewInput => {
     const plan = planOf(row);
     const close = row.state === 'accepted' || row.state === 'closed';
     return { completion_id: row.completion_id, expected_plan_hash: digest({ plan_hash: row.plan_hash, response_hash: row.response_hash }),
-      summary: `${plan.customer_preview}\n\nCustomer ${close ? 'accepted completion' : 'requested corrections'}.\n`
+      summary: plan.customer_preview
+        + (plan.deliverables?.length ? `\n\nDeliverables offered:\n${plan.deliverables.map(file => file.filename).join('\n')}` : '')
+        + `\n\nCustomer ${close ? 'accepted completion' : 'requested corrections'}.\n`
         + `${close ? 'Close' : 'Reopen'} local task: ${plan.task.title}.\n`
         + (close ? '' : 'Read the customer’s corrections in Customer sign-offs before approving this review.\n')
         + 'This review records the owner action. Payment and invoice balances are recorded separately.' };
@@ -120,14 +152,23 @@ export const createQuoteCompletionService = (deps: {
       }
       const expiry = input.expiry_days ?? 7;
       if (!Number.isSafeInteger(expiry) || expiry < 1 || expiry > 30) throw invalid('Link lifetime must be 1–30 days.');
+      const selections = input.deliverables;
+      if (selections !== undefined && (!Array.isArray(selections) || selections.length > QUOTE_COMPLETION_DELIVERABLE_LIMIT)) {
+        throw invalid(`Choose up to ${QUOTE_COMPLETION_DELIVERABLE_LIMIT} deliverables.`);
+      }
+      if (selections?.length && !deps.files?.configured()) {
+        throw new QuoteSignoffError('quote_completion_files_unavailable', 'Saved deliverables are unavailable on this server.', 503);
+      }
       return deps.db.transaction(() => {
         const base = deps.signoffs.completionBase(input.signoff_id);
+        const deliverables = selections?.length ? deps.files!.capture(selections) : undefined;
         const delivery = input.delivery_summary.trim();
         const preview = `Completion for quote ${base.quote_reference || base.quote_label} — ${base.customer}\n\n`
           + `Agreed scope:\n${base.agreed_scope}\n\nDelivered work:\n${delivery}\n\n`
           + 'Accepting confirms the described delivery. Payment is recorded separately.';
         if (preview.length > QUOTE_SIGNOFF_CONTEXT_MAX) throw invalid('The agreement and delivery summary are too long to show completely.');
-        const plan: Plan = { ...base, delivery_summary: delivery, customer_preview: preview, expiry_days: expiry };
+        const plan: Plan = { ...base, delivery_summary: delivery, customer_preview: preview, expiry_days: expiry,
+          ...(deliverables ? { deliverables } : {}) };
         // A newer attempt replaces pending requests only; completed attempts remain historical evidence.
         deps.db.prepare(`UPDATE ${TABLE} SET state='superseded' WHERE root_signoff_id=?
           AND state IN ('draft','publishing','waiting','accepted','corrections_requested')`).run(base.root_signoff_id);
@@ -147,11 +188,18 @@ export const createQuoteCompletionService = (deps: {
       return row ? { completion: summary(row), expected_hash: row.response_hash,
         snapshot: readResponse(row.endpoint_id) } : null;
     },
-    approvalConfig,
+    approvalConfig(id: string): ApprovalLinkConfig {
+      return approvalConfigFor(id, planOf(load(id)));
+    },
+    deliverablesForLink,
+    async stageDeliverable(file: QuoteCompletionDeliverable) {
+      return deps.files?.stage(file) ?? null;
+    },
     reservePublish(id: string): void {
       deps.db.transaction(() => {
         const row = load(id); requireCurrent(row);
         if (row.state !== 'draft') throw new QuoteSignoffError('quote_completion_already_published', 'Preview a new completion request before publishing again.');
+        requireFiles(planOf(row));
         deps.db.prepare(`UPDATE ${TABLE} SET state='publishing' WHERE completion_id=?`).run(id);
       }).immediate();
     },
@@ -159,6 +207,7 @@ export const createQuoteCompletionService = (deps: {
       deps.db.transaction(() => {
         const row = load(id); requireCurrent(row);
         if (row.state !== 'publishing') throw new QuoteSignoffError('quote_completion_superseded', 'The completion changed while publishing.');
+        requireFiles(planOf(row));
         deps.db.prepare(`UPDATE ${TABLE} SET endpoint_id=?,state='waiting' WHERE completion_id=?`).run(endpoint,id);
       }).immediate();
     },
@@ -177,7 +226,9 @@ export const createQuoteCompletionService = (deps: {
       try {
         const row = load(id);
         if (row.state !== 'waiting' || row.endpoint_id !== endpoint) return 'This completion request is no longer available. Ask the business for a new link.';
-        if (config && JSON.stringify(config) !== JSON.stringify(approvalConfig(id))) return 'The completion request no longer matches its saved delivery summary.';
+        const plan = planOf(row);
+        if (config && JSON.stringify(config) !== JSON.stringify(approvalConfigFor(id, plan))) return 'The completion request no longer matches its saved delivery summary.';
+        if (!filesAvailable(plan)) return 'A deliverable is no longer available. Ask the business for a new completion link.';
         requireCurrent(row); return null;
       } catch { return 'The work or completion request has changed or expired. Ask the business for a new link.'; }
     },
@@ -201,6 +252,22 @@ export const createQuoteCompletionService = (deps: {
           .run(outcome === 'approve' ? 'accepted' : 'corrections_requested',intent,responseHash,receivedAt,deps.now(),id);
         return reviewInput(load(id));
       }).immediate();
+    },
+    billingEvidence(jobId: string, id: string): string {
+      const row = load(id);
+      const plan = planOf(row);
+      const latest = deps.db.prepare(`SELECT completion_id FROM ${TABLE} WHERE root_signoff_id=?
+        ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(jobId) as { completion_id: string } | undefined;
+      if (row.root_signoff_id !== jobId || latest?.completion_id !== id || row.state !== 'closed'
+        || row.response_hash !== digest('approve')) {
+        throw new QuoteSignoffError('customer_balance_completion_needed', 'Review the customer’s acceptance of the current completion before issuing the balance.');
+      }
+      const base = deps.signoffs.completionBase(row.signoff_id);
+      if (!base.task.done || base.task.source_extension_blob?.quote_completion_id !== row.completion_id
+        || base.agreement_hash !== plan.agreement_hash || base.task_revision !== plan.task_revision + 1) {
+        throw new QuoteSignoffError('customer_balance_completion_changed', 'The work changed after completion review. Review a current completion before issuing the balance.');
+      }
+      return digest({ id, plan_hash: row.plan_hash, reviewed_at: row.reviewed_at, task_revision: base.task_revision });
     },
     review(input: QuoteCompletionReviewInput): QuoteCompletionReviewResult {
       return deps.db.transaction(() => {
@@ -245,7 +312,8 @@ export const createQuoteCompletionService = (deps: {
           ORDER BY created_at DESC,completion_id LIMIT ?`).all(...values,limit+1) as Row[];
         const page = rows.slice(0,limit); const last = page.at(-1);
         return { result: { completions: page.map(summary), ...(rows.length > limit && last ? {
-          next_cursor: Buffer.from(JSON.stringify({ query,at: last.created_at,id: last.completion_id })).toString('base64url') } : {}) },
+          next_cursor: Buffer.from(JSON.stringify({ query,at: last.created_at,id: last.completion_id })).toString('base64url') } : {}),
+          ...(deps.files?.configured() ? { deliverables_supported: true as const } : {}) },
           responses: page.map(row => ({ expected_hash: row.response_hash,snapshot: readResponse(row.endpoint_id) })) };
       })();
     },
@@ -258,8 +326,8 @@ export const createQuoteCompletionService = (deps: {
         if (rows.length > 100) throw new QuoteSignoffError('quote_completion_history_unavailable', 'The completion history is too long to export completely.');
         return { entries: rows.map(row => {
           const entry = summary(row);
-          const { availability: _availability, review: _review, endpoint_id: _endpoint, ...saved } = entry;
-          return saved;
+          const { availability: _availability, review: _review, endpoint_id: _endpoint, deliverables, ...saved } = entry;
+          return { ...saved, ...(deliverables ? { deliverables: deliverables.map(({ file_id: _id, ...file }) => file) } : {}) };
         }), responses: rows.map(row => ({ endpoint_id: row.endpoint_id,expected_hash: row.response_hash,snapshot: readResponse(row.endpoint_id) })) };
       })();
     },

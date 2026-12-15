@@ -513,3 +513,99 @@ export const mergeWriteRecipients = (a: WriteRecipients, b: WriteRecipients): Wr
   sources: RECIPIENT_SOURCES.filter((source) => a.sources.includes(source) || b.sources.includes(source)),
   fixed: [...new Set([...a.fixed, ...b.fixed])].sort(),
 });
+
+// ── D-410 ruling 18 — what an AI's reading reaches in a check's recipe ──────────────────────────────────────────
+// The owner (2026-12-05): *"agree, write ruling 18, case 2 can vouch"*. Only values read by rule vouch (D-410 §3.8),
+// so a check's recipe is read for what each AI step's reading reaches, not for where the step sits: the values an
+// output shows (it decides them), only which record a read fetched or whether a step ran (it selects), or nothing the
+// output shows.
+
+/** How far an AI's reading reaches one step's output: it decides values in it (`decided`), or it only chose which
+ *  record a read fetched, or whether the step ran (`selected`). */
+export type AiOutputReach = 'decided' | 'selected';
+
+/** A reference Recued cannot name a step by (`{{step}}`, `step.{{…}}`): it may be any step. */
+const UNNAMED_STEP_REF = /\{\{\s*step\s*\}\}|\bstep\.\s*\{\{/;
+
+/** The fields of a read that say what it reads: whatever an AI's reading reaches there, the read's output is still its
+ *  system's. An AI's reading anywhere else in it (its connection, say) picks the system itself (fail closed). */
+const READ_SELECTING_FIELDS: ReadonlySet<string> = new Set(['args', 'input', 'foreach']);
+
+const strongerReach = (a: AiOutputReach | undefined, b: AiOutputReach | undefined): AiOutputReach | undefined =>
+  a === 'decided' || b === 'decided' ? 'decided' : a ?? b;
+
+/** Every name a reference may give a step: each step's id, and each field a `defaults` step publishes as a step of its
+ *  own. */
+export const referableStepIds = (recipe: StepsOf): Set<string> => new Set(stepsOf(recipe).map((step) => step.id as string));
+
+/** How far an AI's reading reaches what `value` refers to, given each step's (`reach`): each `step.<id>` it names,
+ *  braced or bare, in its keys too (a key can be a reference). One Recued cannot place (a step that is none of the
+ *  recipe's, a reference with no step's name) may be any step, so it takes the strongest any step has. */
+export const aiOutputReachOf = (
+  value: unknown,
+  reach: ReadonlyMap<string, AiOutputReach>,
+  stepIds: ReadonlySet<string>,
+): AiOutputReach | undefined => {
+  let got: AiOutputReach | undefined;
+  const strongest = (): AiOutputReach | undefined => [...reach.values()].reduce(strongerReach, undefined);
+  const text = (s: string): void => {
+    for (const match of s.matchAll(STEP_REF)) {
+      got = strongerReach(got, stepIds.has(match[1]!) ? reach.get(match[1]!) : strongest());
+    }
+    if (UNNAMED_STEP_REF.test(s)) got = strongerReach(got, strongest());
+  };
+  const walk = (v: unknown): void => {
+    if (typeof v === 'string') text(v);
+    else if (Array.isArray(v)) for (const item of v) walk(item);
+    else if (v !== null && typeof v === 'object') {
+      for (const [key, item] of Object.entries(v)) {
+        text(key);
+        walk(item);
+      }
+    }
+  };
+  walk(value);
+  return got;
+};
+
+/** How far an AI's reading reaches each step's output, by step id (D-410 ruling 18, the four places of §3.8). An AI
+ *  step decides what it returns. A read's output is its system's: an AI's reading in what it reads (its arguments, its
+ *  loop) or in its condition only selects (cases 2 and 4), and anywhere else picks the system it reads (decided). Any
+ *  other step computes its output from what it refers to: it carries that reach, whatever the reach (case 1 when an
+ *  AI decided a value it used); one whose condition alone reads an AI's output only ran or did not (case 4). Coarse by
+ *  intent: a step that mixes one decided value into its output is decided as a whole. `reads` are the steps whose
+ *  action only reads a system. ⚠ A read is taken to return its system's values, so a vendor that echoes an argument
+ *  back would pass the AI's value through; a check's record path (`record_at`) normally steps past such an echo. */
+export const aiOutputReachOfSteps = (
+  recipe: StepsOf,
+  aiSteps: ReadonlySet<string>,
+  reads: ReadonlySet<string>,
+): Map<string, AiOutputReach> => {
+  const steps = stepsOf(recipe);
+  const stepIds = new Set(steps.map((step) => step.id as string));
+  const reach = new Map<string, AiOutputReach>();
+  for (const id of aiSteps) reach.set(id, 'decided');
+  // Only ever grows, so it settles: a step read before the one it refers to is read again.
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const step of steps) {
+      const id = step.id as string;
+      if (aiSteps.has(id)) continue;
+      const read = reads.has(id);
+      let next: AiOutputReach | undefined;
+      for (const [key, value] of Object.entries(step)) {
+        if (key === 'id') continue;
+        const got = aiOutputReachOf(value, reach, stepIds);
+        if (got === undefined) continue;
+        const selects = CONDITION_FIELDS.has(key) || (read && READ_SELECTING_FIELDS.has(key));
+        next = strongerReach(next, selects ? 'selected' : got);
+      }
+      const grown = strongerReach(reach.get(id), next);
+      if (grown !== undefined && grown !== reach.get(id)) {
+        reach.set(id, grown);
+        changed = true;
+      }
+    }
+  }
+  return reach;
+};

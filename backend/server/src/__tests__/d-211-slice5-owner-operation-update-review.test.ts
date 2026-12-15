@@ -229,4 +229,24 @@ describe('reviewOwnerOperationsForPackUpdate', () => {
       incoming: { risk: 'write' },
     }]);
   });
+
+  it('D-410 slice 1b — declaring terms on an op asks again about the owner\'s rank for it, a choice like the others', () => {
+    const prior = composition([operation('deal.read', 'read', 'never'), operation('deal.update', 'write', 'ask')]);
+    const spec = opSpecs(prior).get('recued-core/acme.deal.update');
+    if (spec === undefined) throw new Error('missing deal.update');
+    store.put(OWNER_OPERATION_SCOPE, ['acme', spec.operation_id], { rank: 2, op_hash: operationSpecHash(spec) });
+    // Unchanged, the rank is not asked about again.
+    expect(reviewOwnerOperationsForPackUpdate(store, pack(prior))).toEqual([]);
+    const declared = composition([operation('deal.read', 'read', 'never'), {
+      ...operation('deal.update', 'write', 'ask'), args: ['id'],
+      terms: [{ term: 'change_record', record: { from: [{ arg: 'id' }] } }],
+    }]);
+    expect(reviewOwnerOperationsForPackUpdate(store, pack(declared))).toEqual([{
+      ingredient_id: 'acme',
+      operation_id: spec.operation_id,
+      change: 'changed',
+      owner_policy: { rank: 2 },
+      incoming: { risk: 'write', approval: 'ask' },
+    }]);
+  });
 });

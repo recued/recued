@@ -6,14 +6,25 @@
  *  on the screen and chat's "My reminders" word a time, refuse a passed one and
  *  say what happened in the same words. */
 
-import { RpcError, isReminderState, readReminderRecordReference, readReminderMailReference, REMINDER_TRIAGE_MAX, type ReminderTriageAction } from '@recued/contracts';
-import type { HandlerSlice, ServerRpcRegistry, ReminderListPageInput } from '@recued/contracts';
+import { RpcError, isReminderState, readReminderRecordReference, readReminderMailReference, isLocalTaskReminderReference, isReminderLeadMinutes,
+  readReminderEventReference, isReminderEventLead, REMINDER_TRIAGE_MAX, type ReminderTriageAction } from '@recued/contracts';
+import type { HandlerSlice, ServerRpcRegistry, ReminderListPageInput, TaskReadyReminderReference } from '@recued/contracts';
 
 import type { WsClient } from '../ws-server.js';
 import { ReminderInputError, type ReminderDispatchers } from './reminder-service.js';
 import { ReminderCreationConflictError, ReminderLimitError } from '../storage/reminder-store.js';
+import type { TaskReadyReminders } from './task-ready-reminders.js';
+import type { ReminderFollowUps } from './reminder-follow-ups.js';
 
-type ReminderMethods = 'reminder.triage.preview' | 'reminder.triage.apply' | 'reminder.create' | 'reminder.list' | 'reminder.get' | 'reminder.update' | 'reminder.cancel';
+type ReminderMethods = 'reminder.triage.preview' | 'reminder.triage.apply' | 'reminder.create' | 'reminder.create_for_event' | 'reminder.create_if_task_open' | 'reminder.create_for_task_deadline'
+  | 'reminder.list' | 'reminder.get' | 'reminder.follow_up.create' | 'reminder.update' | 'reminder.cancel'
+  | 'reminder.task_ready.get' | 'reminder.task_ready.set';
+
+export interface ReminderRpcDeps {
+  dispatchers: ReminderDispatchers;
+  taskReady?: TaskReadyReminders;
+  followUps?: ReminderFollowUps;
+}
 
 /** The owner's webclient only, as the Data screens' other rpc are: never a
  *  Bridge, the CLI or MCP. */
@@ -70,6 +81,11 @@ const object = (value: unknown): Record<string, unknown> => {
   return value as Record<string, unknown>;
 };
 const validToken = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+const taskReference = (value: unknown): TaskReadyReminderReference => {
+  const ref = readReminderRecordReference(value);
+  if (ref?.kind !== 'task') throw new RpcError('bad_request', 'Choose a valid saved task.');
+  return { ...ref, kind: 'task' };
+};
 const triageAction = (value: unknown): ReminderTriageAction => {
   const row = object(value);
   if (row.kind === 'cancel') return { kind: 'cancel' };
@@ -89,12 +105,35 @@ const asRpcError = (err: unknown): never => {
 };
 
 export const makeReminderHandlers = (
-  deps: { dispatchers: ReminderDispatchers } | undefined,
+  deps: ReminderRpcDeps | undefined,
 ): HandlerSlice<ServerRpcRegistry, ReminderMethods, WsClient> | undefined => {
   if (!deps) return undefined;
-  const { dispatchers } = deps;
+  const { dispatchers, taskReady, followUps } = deps;
+  const create = async (args: unknown, client: WsClient, onlyIfTaskOpen = false) => {
+    requireClient(client);
+    const input = object(args);
+    if (typeof input.text !== 'string') throw new RpcError('bad_request', 'An alarm needs words to say.');
+    if (typeof input.at !== 'number' || !Number.isFinite(input.at)) throw new RpcError('bad_request', 'An alarm needs a valid time.');
+    if (typeof input.creation_id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(input.creation_id)) {
+      throw new RpcError('bad_request', 'An alarm needs a stable creation ID.');
+    }
+    const record_ref = input.record_ref === undefined ? undefined : readReminderRecordReference(input.record_ref);
+    if (input.record_ref !== undefined && !record_ref) throw new RpcError('bad_request', 'Choose a valid saved task or commitment for this reminder.');
+    const mail_ref = input.mail_ref === undefined ? undefined : readReminderMailReference(input.mail_ref);
+    if (input.mail_ref !== undefined && !mail_ref || mail_ref && record_ref) {
+      throw new RpcError('bad_request', 'Choose one valid saved email or work record for this reminder.');
+    }
+    if (input.only_if_task_open !== undefined && (!onlyIfTaskOpen || input.only_if_task_open !== true)) {
+      throw new RpcError('bad_request', 'Choose the task reminder action to set this delivery condition.');
+    }
+    return dispatchers.reminderCreate({ text: input.text, at: input.at, ...(record_ref ? { record_ref } : {}),
+      ...(mail_ref ? { mail_ref } : {}), ...(onlyIfTaskOpen ? { only_if_task_open: true } : {}),
+      creation_id: JSON.stringify([client.instance_id, input.creation_id]), origin: { channel: 'manual' } }).catch(asRpcError);
+  };
   return {
-    methods: ['reminder.triage.preview', 'reminder.triage.apply', 'reminder.create', 'reminder.list', 'reminder.get', 'reminder.update', 'reminder.cancel'],
+    methods: ['reminder.triage.preview', 'reminder.triage.apply', 'reminder.create', 'reminder.create_for_event', 'reminder.create_if_task_open', 'reminder.create_for_task_deadline',
+      'reminder.list', 'reminder.get', 'reminder.follow_up.create', 'reminder.update', 'reminder.cancel',
+      'reminder.task_ready.get', 'reminder.task_ready.set'],
     handlers: {
       'reminder.triage.preview': async (args, client) => {
         requireClient(client);
@@ -119,22 +158,32 @@ export const makeReminderHandlers = (
           throw new RpcError('bad_request', 'Select each reminder once.');
         return dispatchers.reminderTriageApply({ request_id: JSON.stringify([client.instance_id, raw.request_id]), action, items: checked });
       },
-      'reminder.create': async (args, client) => {
+      'reminder.create': (args, client) => create(args, client),
+      'reminder.create_if_task_open': (args, client) => create(args, client, true),
+      'reminder.create_for_task_deadline': async (args, client) => {
         requireClient(client);
-        const input = args as { text?: unknown; at?: unknown; creation_id?: unknown; record_ref?: unknown; mail_ref?: unknown } | null | undefined;
-        if (typeof input?.text !== 'string') throw new RpcError('bad_request', 'An alarm needs words to say.');
-        if (typeof input.at !== 'number' || !Number.isFinite(input.at)) throw new RpcError('bad_request', 'An alarm needs a valid time.');
-        if (typeof input.creation_id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(input.creation_id)) {
-          throw new RpcError('bad_request', 'An alarm needs a stable creation ID.');
+        if (!dispatchers.reminderCreateForTaskDeadline) throw new RpcError('not_configured', 'Task deadline reminders are unavailable on this server.', 501);
+        const raw = object(args), record_ref = readReminderRecordReference(raw.record_ref);
+        if (!isLocalTaskReminderReference(record_ref) || !isReminderLeadMinutes(raw.lead_minutes)
+          || !validToken(raw.creation_id) || typeof raw.text !== 'string'
+          || Object.keys(raw).some(key => !['record_ref', 'lead_minutes', 'creation_id', 'text'].includes(key))) {
+          throw new RpcError('bad_request', 'Choose a saved Recued task, a message and a positive number of minutes before the deadline.');
         }
-        const record_ref = input.record_ref === undefined ? undefined : readReminderRecordReference(input.record_ref);
-        if (input.record_ref !== undefined && !record_ref) throw new RpcError('bad_request', 'Choose a valid saved task or commitment for this reminder.');
-        const mail_ref = input.mail_ref === undefined ? undefined : readReminderMailReference(input.mail_ref);
-        if (input.mail_ref !== undefined && !mail_ref || mail_ref && record_ref)
-          throw new RpcError('bad_request', 'Choose one valid saved email or work record for this reminder.');
-        return dispatchers.reminderCreate({ text: input.text, at: input.at, ...(record_ref ? { record_ref } : {}),
-          ...(mail_ref ? { mail_ref } : {}),
-          creation_id: JSON.stringify([client.instance_id, input.creation_id]), origin: { channel: 'manual' } }).catch(asRpcError);
+        return dispatchers.reminderCreateForTaskDeadline({ record_ref, text: raw.text, lead_minutes: raw.lead_minutes,
+          creation_id: JSON.stringify([client.instance_id, raw.creation_id]) }).catch(asRpcError);
+      },
+      'reminder.create_for_event': async (args, client) => {
+        requireClient(client);
+        if (!dispatchers.reminderCreateForEvent) throw new RpcError('not_configured', 'Calendar reminders are unavailable on this server.', 501);
+        const raw = object(args);
+        const event = readReminderEventReference(raw.event);
+        if (!event || !isReminderEventLead(raw.lead_minutes) || !validToken(raw.creation_id) || typeof raw.text !== 'string') {
+          throw new RpcError('bad_request', 'Choose a saved event, a message and a positive number of minutes before it.');
+        }
+        return dispatchers.reminderCreateForEvent({
+          event, text: raw.text, lead_minutes: raw.lead_minutes,
+          creation_id: JSON.stringify([client.instance_id, raw.creation_id]),
+        }).catch(asRpcError);
       },
       'reminder.list': async (args, client) => {
         requireClient(client);
@@ -149,13 +198,40 @@ export const makeReminderHandlers = (
         requireClient(client);
         const reminder_id = requireId(args, 'reminder.get');
         if (reminder_id.length > 128) throw new RpcError('bad_request', 'The reminder ID is too long.');
-        return dispatchers.reminderGet({ reminder_id });
+        const result = await dispatchers.reminderGet({ reminder_id });
+        if (!result.reminder) return result;
+        const follow_up = followUps?.status(result.reminder);
+        return follow_up ? { reminder: { ...result.reminder, follow_up } } : result;
+      },
+      'reminder.follow_up.create': async (args, client) => {
+        requireClient(client);
+        if (!followUps) throw new RpcError('not_configured', 'Reminder follow-up tasks are unavailable.', 501);
+        if (!validToken(args?.reminder_id)) throw new RpcError('bad_request', 'Choose a valid reminder.');
+        return followUps.create(args);
+      },
+      'reminder.task_ready.get': async (args, client) => {
+        requireClient(client);
+        if (!taskReady) throw new RpcError('not_configured', 'Task readiness reminders are unavailable.', 501);
+        return taskReady.get(taskReference(object(args).record_ref));
+      },
+      'reminder.task_ready.set': async (args, client) => {
+        requireClient(client);
+        if (!taskReady) throw new RpcError('not_configured', 'Task readiness reminders are unavailable.', 501);
+        const raw = object(args);
+        const record_ref = taskReference(raw.record_ref);
+        if (raw.action === 'arm' && (raw.expected_watch_id === null || validToken(raw.expected_watch_id))) {
+          return taskReady.set({ record_ref, action: 'arm', expected_watch_id: raw.expected_watch_id });
+        }
+        if (raw.action === 'cancel' && validToken(raw.watch_id)) {
+          return taskReady.set({ record_ref, action: 'cancel', watch_id: raw.watch_id });
+        }
+        throw new RpcError('bad_request', 'Choose a valid task reminder action.');
       },
       'reminder.update': async (args, client) => {
         requireClient(client);
         const reminder_id = requireId(args, 'reminder.update');
-        const input = args as { text?: unknown; at?: unknown };
-        const patch: { reminder_id: string; text?: string; at?: number } = { reminder_id };
+        const input = object(args);
+        const patch: Parameters<ReminderDispatchers['reminderUpdate']>[0] = { reminder_id };
         if (input.text !== undefined) {
           if (typeof input.text !== 'string') throw new RpcError('bad_request', 'A reminder needs words to say.');
           patch.text = input.text;
@@ -164,7 +240,12 @@ export const makeReminderHandlers = (
           if (typeof input.at !== 'number' || !Number.isFinite(input.at)) throw new RpcError('bad_request', 'A reminder needs a valid time.');
           patch.at = input.at;
         }
-        if (patch.text === undefined && patch.at === undefined) {
+        if (input.lead_minutes !== undefined) {
+          if (patch.at !== undefined || !isReminderEventLead(input.lead_minutes))
+            throw new RpcError('bad_request', 'Choose a positive number of minutes before the event.');
+          patch.lead_minutes = input.lead_minutes;
+        }
+        if (patch.text === undefined && patch.at === undefined && patch.lead_minutes === undefined) {
           throw new RpcError('bad_request', 'reminder.update: give a new text, a new time, or both');
         }
         return dispatchers.reminderUpdate(patch).catch(asRpcError);

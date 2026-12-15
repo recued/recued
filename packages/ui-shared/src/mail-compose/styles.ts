@@ -128,6 +128,18 @@ export const MAIL_COMPOSE_STYLES = `
 .mail-compose-original-content p { margin: 0; }
 .mail-compose-original-body { white-space: pre-wrap; }
 .mail-compose-original-content button { justify-self: start; }
+.mail-compose-newer-replies {
+  padding: 12px;
+  margin-block-end: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.mail-compose-newer-replies h3 { margin: 0 0 8px; font-size: 14px; }
+.mail-compose-newer-replies ul { margin: 0; padding-inline-start: 18px; }
+.mail-compose-newer-replies li + li { margin-block-start: 8px; }
+.mail-compose-newer-replies time { display: block; color: var(--fg-muted); font-size: 12px; }
+.mail-compose-newer-replies p { margin: 4px 0 0; }
 .mail-compose-copy-recipients { border: 1px solid var(--border); border-radius: 6px; padding: 0 10px; }
 .mail-compose-copy-recipients summary { padding: 10px 0; color: var(--fg-muted); font-size: 13px; cursor: pointer; }
 .mail-compose-copy-recipients[open] { padding-bottom: 12px; }
@@ -223,6 +235,7 @@ export const MAIL_COMPOSE_STYLES = `
 .mail-compose-actions > button,
 .mail-compose-more-content > button,
 .mail-compose-attachment-add,
+.mail-compose-times-action,
 .mail-compose-ai-action {
   padding: 6px 12px;
   min-height: 36px;
@@ -237,6 +250,8 @@ export const MAIL_COMPOSE_STYLES = `
   border-color: var(--rx-accent, var(--accent));
   color: var(--on-accent);
 }
+.mail-compose-times-action { align-self: start; min-height: 44px; }
+.mail-compose-times-action[disabled],
 .mail-compose-actions > button[disabled],
 .mail-compose-more-content > button[disabled],
 .mail-compose-ai-action[disabled] {
@@ -268,6 +283,8 @@ export const MAIL_COMPOSE_STYLES = `
 
 .mail-compose-ai-brief-label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 .mail-compose-ai-brief-label textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 96px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: inherit; font: inherit; }
+.mail-compose-ai-model { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; }
+.mail-compose-ai-model select { flex: 1; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: inherit; font: inherit; }
 .mail-compose-ai-assist > .mail-compose-ai-action { width: 100%; margin: 8px 0; }
 .mail-compose-discard { padding: 12px 16px; border-bottom: 1px solid var(--border); }
 .mail-compose-discard p { margin: 0 0 8px; }

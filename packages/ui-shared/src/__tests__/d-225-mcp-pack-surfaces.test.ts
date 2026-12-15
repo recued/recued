@@ -54,7 +54,7 @@ describe('D-225 — the drift badge', () => {
     // noise and an owner would learn to ignore the one that matters.
     const badge = mcpPackBadge(status({ status: 'current' }));
     expect(badge.tone).toBe('ok');
-    expect(badge.action).toBeUndefined();
+    expect(badge.action).toBe('review');
   });
 
   it('reports drift with counts and offers a re-review', () => {

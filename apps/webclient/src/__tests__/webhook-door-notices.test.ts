@@ -237,7 +237,7 @@ describe('withWebhookDoorNotices — the app\'s one connection tells every door 
 
   it('lists exactly the rpcs the server returns door changes from', () => {
     expect([...DISH_WEBHOOK_DOOR_RPCS].sort()).toEqual([
-      'auto_run.update', 'collection.connection.delete', 'dishes.create', 'dishes.delete', 'dishes.update',
+      'auto_run.update', 'collection.connection.delete', 'dish_groups.editor.change', 'dishes.create', 'dishes.delete', 'dishes.update',
       // D-320 phase 3 (3b) — a door follows its pack's connections too.
       'packs.connections.add', 'packs.connections.add_many', 'packs.connections.remove', 'packs.connections.set_default',
       'schedules.create', 'triggers.create',

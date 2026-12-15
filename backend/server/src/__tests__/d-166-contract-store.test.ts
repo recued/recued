@@ -182,6 +182,8 @@ describe('createContractStore — seedSchema', () => {
       // D-220 Slice B — pack-shipped intake templates ('installed_p' < 'installed_r').
       ['composite_keys', 'installed_reception_template'],
       ['composite_keys', 'override'],
+      // D-410 ruling 16 — one row per check of the owner's own ('owner_op' < 'owner_operation').
+      ['composite_keys', 'owner_op_check'],
       ['composite_keys', 'owner_operation'],
       // D-321 — one owner location per cli catalog's program ('owner_tool_p' < 'owner_tool_v').
       ['composite_keys', 'owner_tool_path'],

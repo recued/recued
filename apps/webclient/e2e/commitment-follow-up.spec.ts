@@ -37,7 +37,9 @@ test('saving a desktop commitment follow-up restores the selected promise and it
     const other = page.locator('button[data-entity-id="promise-two"]');
     const search = page.getByRole('searchbox', { name: 'Search commitments', exact: true });
     const status = page.getByRole('combobox', { name: 'Commitment status', exact: true });
+    const filters = page.getByRole('button', { name: 'Commitment filters', exact: true });
     await expect(other).toBeVisible();
+    await filters.click();
     await status.selectOption('open');
     await search.fill('revised'); await expect(other).toHaveCount(0);
     await selected.click();
@@ -49,7 +51,7 @@ test('saving a desktop commitment follow-up restores the selected promise and it
     await discard(page);
     await expect(action(page)).toBeFocused();
     await expect(selected).toHaveAttribute('aria-current', 'true');
-    await expect(status).toHaveValue('open');
+    await expect(filters).toHaveAccessibleDescription('Open');
     await expect(search).toHaveValue('revised');
     await expect(page).toHaveURL(/#data\/commitment\/promise-one$/);
     expect(f.executions).toEqual([]);

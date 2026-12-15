@@ -79,7 +79,9 @@ interface FakeElement {
   getAttribute(k: string): string | null;
   hasAttribute(k: string): boolean;
   appendChild(el: FakeElement): FakeElement;
+  insertBefore(el: FakeElement, before: FakeElement | null): FakeElement;
   removeChild(el: FakeElement): FakeElement;
+  contains(other: unknown): boolean;
   readonly firstChild: FakeElement | null;
   remove(): void;
   addEventListener(name: string, fn: (ev: unknown) => void): void;
@@ -120,12 +122,29 @@ const makeFakeElement = (tagName: string): FakeElement => {
       next.parent = el;
       return next;
     },
+    // The Packs surface places the list line, alerts and worklists with
+    // insertBefore, and keeps focus where contains says it was.
+    insertBefore: (next, before) => {
+      if (next === before) return next;
+      next.parent?.removeChild(next);
+      const index = before == null ? children.length : children.indexOf(before);
+      if (index < 0) throw new Error('insertBefore: not a child');
+      children.splice(index, 0, next);
+      next.parent = el;
+      return next;
+    },
     removeChild: (target) => {
       const idx = children.indexOf(target);
       if (idx < 0) throw new Error('removeChild: not a child');
       children.splice(idx, 1);
       target.parent = null;
       return target;
+    },
+    contains: (other) => {
+      for (let node = other as FakeElement | null | undefined; node != null; node = node.parent) {
+        if (node === el) return true;
+      }
+      return false;
     },
     get firstChild() {
       return children[0] ?? null;

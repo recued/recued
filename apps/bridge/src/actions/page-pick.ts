@@ -9,10 +9,10 @@
  *     around it, so a list that showed for the typing is told from one that was always there, and a
  *     field that recorded its pick from one that only holds text.
  *  2. The typing, as `fill` does (`fillPageField`).
- *  3. {@link findPickOption}, again until the suggestion shows: the field's own list (the one its
- *     `aria-controls` or `aria-owns` names, or the one its `aria-activedescendant` is in), else a list
- *     that showed just below or above the field since the note; then the option whose text is the
- *     one wanted. The noted field has a ref even when named by selector; guarded retries rebind
+ *  3. {@link findPickOption}, again until the suggestion shows: the field's own list (resolved
+ *     from its ARIA relationships), else a list that showed just below or above the field since
+ *     the note; then the option whose text is the one wanted. The noted field has a ref even
+ *     when named by selector; guarded retries rebind
  *     only a unique matching replacement. Focus alone never selects another field. When no list
  *     shows within a second, {@link typeWithKeys} types the text again a key at a time, for a picker
  *     that reads keys rather than the value.
@@ -128,20 +128,25 @@ export const findPickOption = (selector: string, ref: string | null | undefined,
     return text.length > rules.quote ? `${text.slice(0, rules.quote - 1)}…` : text;
   };
 
-  // 1. The field's own list, by ARIA: its controls or owns, its combobox's, its active option's list.
-  const ids = new Set<string>();
-  for (const owner of [field, field.closest('[role="combobox"]')]) {
-    for (const attribute of ['aria-controls', 'aria-owns']) {
-      for (const id of (owner?.getAttribute(attribute) ?? '').split(/\s+/)) if (id !== '') ids.add(id);
+  // The element relationships also cover popups assigned by JavaScript without an ID.
+  const linked = new Set<Element>();
+  for (const owner of new Set([field, field.closest('[role="combobox"]')])) {
+    if (owner === null) continue;
+    for (const [attribute, reflected] of [
+      ['aria-controls', owner.ariaControlsElements],
+      ['aria-owns', owner.ariaOwnsElements],
+    ] as const) {
+      const targets = reflected?.length ? reflected : (owner.getAttribute(attribute)?.match(/\S+/g) ?? []).map(byId);
+      for (const target of targets) if (target) linked.add(target);
     }
   }
-  const linked = [...ids].map((id) => byId(id)).filter((element): element is HTMLElement => element !== null);
-  const active = field.getAttribute('aria-activedescendant');
-  const activeList = active ? byId(active)?.closest('[role="listbox"], [role="menu"], [role="grid"], [role="tree"]') : null;
-  if (activeList) linked.push(activeList as HTMLElement);
-  let lists: Element[] = linked.filter(shown);
-  // 2. Else a list that showed just below or above the field since the note, beside it.
-  if (lists.length === 0) {
+  const activeId = field.getAttribute('aria-activedescendant');
+  const active = field.ariaActiveDescendantElement ?? (activeId ? byId(activeId) : null);
+  const activeList = active?.closest('[role="listbox"], [role="menu"], [role="grid"], [role="tree"]');
+  if (activeList) linked.add(activeList);
+  let lists = [...linked].filter(shown);
+  // A linked popup can still be loading. Only look near the field when no popup is linked.
+  if (linked.size === 0) {
     const box = field.getBoundingClientRect();
     lists = [...new Set(scopes.flatMap((scope) => [...scope.querySelectorAll(rules.lists)]))].filter((element) => {
       if (!shown(element) || element.contains(field)) return false;

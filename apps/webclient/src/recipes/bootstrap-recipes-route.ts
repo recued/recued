@@ -19,6 +19,8 @@
  *  in a recipe's context would falsely read as recipe-local.
  */
 
+// D-410 slice 4a — whether a recipe declares an AI automation, whose dish asks where its AI runs.
+import { aiAutomationUsesModel, recipeAiAutomationWorks } from '@recued/contracts';
 import {
   CALLER_PREAPPROVAL_PANEL_STYLES,
   mountCallerPreapprovalPanel,
@@ -39,6 +41,7 @@ import type {
   RecipeRunnabilityEntry,
   RunnabilityStatus,
   Dish,
+  DishListRow,
   DishLastRun,
   RecipeDefinition,
   RunProgramNeed,
@@ -126,7 +129,6 @@ import {
   outputFilterPageConfig,
   outputFilterSearchConfig,
   readWidgetValue,
-  renderRecipeCard,
   renderProvenance,
   renderVariableWidget,
   missingPackRefsFromRunnability,
@@ -214,6 +216,7 @@ import {
   RECIPES_ROUTE_RESULT_GRID_ROW_ATTR,
   RECIPES_ROUTE_RESULT_SELECT_ATTR,
   RECIPES_ROUTE_RESULT_SELECT_ROW_ATTR,
+  RECIPES_ROUTE_MENU_ATTR,
   RECIPE_RESULT_PANEL_STYLES,
   copyRecipeResultValue,
   RECIPE_RESULT_HOST_ATTR,
@@ -296,6 +299,7 @@ import {
   renderConnectionSetupOffer,
 } from '../shell/connection-setup-offer.js';
 import { programNeedsFromError, renderRunNeedList } from '../shell/run-needs-offer.js';
+import { RUN_REVIEW_LINK_ATTR } from '../logs/run-review.js';
 import {
   LIST_PREVIEW_STYLES,
   focusListTarget,
@@ -325,7 +329,7 @@ export const RECIPES_ROUTE_RECIPE_SUMMARY_ATTR =
 // never mount thousands of hidden cards.
 export const RECIPES_ROUTE_FILTERS_ATTR = 'data-recued-recipes-filters';
 export const RECIPES_ROUTE_SEARCH_ATTR = 'data-recued-recipes-search';
-export const RECIPES_ROUTE_FILTER_CHIP_ATTR = 'data-recued-recipes-filter-chip';
+export const RECIPES_ROUTE_FILTER_ATTR = 'data-recued-recipes-filter';
 export const RECIPES_ROUTE_NO_MATCHES_ATTR = 'data-recued-recipes-no-matches';
 export const RECIPES_ROUTE_COUNT_ATTR = 'data-recued-recipes-count';
 export const RECIPES_ROUTE_PAGER_ATTR = 'data-recued-recipes-pager';
@@ -541,7 +545,7 @@ export type RecipesPacksListCaller = () => Promise<{
 /** D-215 slice 3 — `dishes.list` for the detail's Dishes section, including
  *  the last-outcome map the server resolves in one audit scan. */
 export type RecipesDishesListCaller = () => Promise<{
-  dishes: Dish[];
+  dishes: DishListRow[];
   last_runs?: Record<string, DishLastRun>;
 }>;
 /** D-319 — switching a recipe on: a dish with its settings. The recipe's
@@ -552,6 +556,8 @@ export type RecipesDishesCreateCaller = (args: {
   name?: string;
   config_overlay?: Record<string, unknown>;
   enabled?: boolean;
+  /** D-410 slice 4a — a dish of a recipe that declares support, switched on where its AI runs. */
+  ai_automation?: Record<string, unknown>;
 }) => Promise<{ dish: Dish }>;
 /** D-319 — a dish's switch (every trigger, schedule and timer of it), its
  *  settings (in place, from its next run), its name, and "Make this the main
@@ -577,9 +583,7 @@ export type RecipesRecipeConnectionsCaller = (args: {
   recipe_id: string;
 }) => Promise<{ slots: ReadonlyArray<ConnectionLineSlot> }>;
 
-export type RecipesSchedulesListCaller = () => Promise<{
-  schedules: ServerSchedule[];
-}>;
+export type RecipesSchedulesListCaller = RunModal.RunModalSchedulesListCaller;
 export type RecipesTriggersListCaller = () => Promise<{
   triggers: EventTrigger[];
 }>;
@@ -595,25 +599,9 @@ export type RecipesAutoRunUpdateCaller = (args: {
 /** Per-recipe schedule callers, threaded into the shared Run | Schedule
  *  modal so the detail's [Schedule] opens straight onto a working Schedule
  *  tab (quick-schedule via the L1 run modal — R24). All soft. */
-export type RecipesSchedulesCreateCaller = (args: {
-  recipe_id: string;
-  publisher_id?: string;
-  /** D-215 slice 5 — absent ⇒ `'recurring'`, the pre-slice-5 shape. */
-  mode?: 'recurring' | 'one_shot';
-  cron_expression?: string;
-  /** D-215 slice 5 — one-shot fire time, epoch ms. */
-  run_at?: number;
-  /** D-319 — the dish it runs as, with the dish's settings. Absent ⇒ the
-   *  recipe's main dish. */
-  dish_id?: string;
-}) => Promise<{ schedule: ServerSchedule }>;
-export type RecipesSchedulesUpdateCaller = (args: {
-  schedule_id: string;
-  enabled?: boolean;
-}) => Promise<{ schedule: ServerSchedule }>;
-export type RecipesSchedulesDeleteCaller = (args: {
-  schedule_id: string;
-}) => Promise<{ deleted: true }>;
+export type RecipesSchedulesCreateCaller = RunModal.RunModalSchedulesCreateCaller;
+export type RecipesSchedulesUpdateCaller = RunModal.RunModalSchedulesUpdateCaller;
+export type RecipesSchedulesDeleteCaller = RunModal.RunModalSchedulesDeleteCaller;
 export type RecipesPackRecipeRefsCaller = (
   slug: string,
 ) => Promise<Array<{ slug: string; version: number }>>;
@@ -726,6 +714,9 @@ export interface BootstrapRecipesRouteOptions {
   dishesListCaller?: RecipesDishesListCaller;
   /** D-319 — Switch on, Save settings, + Add another. Absent ⇒ none is offered. */
   dishesCreateCaller?: RecipesDishesCreateCaller;
+  /** D-410 slice 4a — where an AI automation's AI may run, read as a dish of a recipe that declares support is made
+   *  (`aiAutomationModelChoices`). Absent, or a read that fails ⇒ the form asks none, and the dish starts with none. */
+  aiAutomationModels?: () => Promise<ReadonlyArray<import('../automation/ai-automation-line.js').AiAutomationModelChoice>>;
   /** D-319 — a dish's switch, Settings and "Make this the main one". */
   dishesUpdateCaller?: RecipesDishesUpdateCaller;
   /** D-319 — Remove a dish. */
@@ -737,6 +728,7 @@ export interface BootstrapRecipesRouteOptions {
    *  without the rpc) ⇒ no lines; the dish's choice is left as it is. */
   recipeConnectionsCaller?: RecipesRecipeConnectionsCaller;
   schedulesListCaller?: RecipesSchedulesListCaller;
+  workingDaySchedulePreview?: RunModal.RunModalWorkingDayPreviewCaller;
   schedulesCreateCaller?: RecipesSchedulesCreateCaller;
   schedulesUpdateCaller?: RecipesSchedulesUpdateCaller;
   schedulesDeleteCaller?: RecipesSchedulesDeleteCaller;
@@ -780,6 +772,7 @@ export interface BootstrapRecipesRouteOptions {
    *  private-mirror hosts that already own the catalog transport. */
   packRecipeRefsCaller?: RecipesPackRecipeRefsCaller;
   initialRecipeId?: string;
+  initialRunReviewReturn?: RecipeRunReviewSnapshot;
   /** Keep the shell router's cached hash aligned with in-page detail history
    *  writes, which emit no hashchange. */
   onHashSync?: (hash: string) => void;
@@ -829,6 +822,11 @@ const withoutRenderedRecipe = (
   return next;
 };
 
+export interface RecipeRunReviewSnapshot {
+  readonly panel: RecipesResultPanelSnapshot;
+  readonly scroll: ReturnType<typeof readListScroll>;
+}
+
 export interface RecipesRoute {
   getRunPageContext(): RunPageContext | null;
   getRecipes(): ReadonlyArray<ServerRecipeListEntry>;
@@ -841,6 +839,7 @@ export interface RecipesRoute {
    *  run modal (test-facing). */
   sheetImport(): SheetImportHandle | null;
   resultPanel(): RecipesResultPanelSnapshot | null;
+  captureRunReviewResult(recipeId: string, runId: string): RecipeRunReviewSnapshot | undefined;
   /** D-222 test/host seam over currently rendered output filters. */
   resultFilterKeys(): ReadonlyArray<string>;
   /** Editable-grid section keys currently rendered (test-facing). */
@@ -896,12 +895,6 @@ const RECIPES_ROUTE_STYLES = `
   margin: 0 auto;
   padding: 16px;
   color: var(--fg);
-}
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-header {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  margin-bottom: 14px;
 }
 [${RECIPES_ROUTE_HOST_ATTR}] .recipes-title {
   margin: 0;
@@ -981,58 +974,93 @@ const RECIPES_ROUTE_STYLES = `
   cursor: not-allowed;
   opacity: .65;
 }
-/* ── Installed-recipes search + filter chips ─────────────────────── */
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-library-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-block-end: 10px;
+}
+.recipes-library-actions { position: relative; }
+.recipes-library-actions > summary,
+.recipes-row-menu > summary { list-style: none; }
+.recipes-library-actions > summary::-webkit-details-marker,
+.recipes-row-menu > summary::-webkit-details-marker { display: none; }
+.recipes-library-actions > summary::after,
+.recipes-row-menu > summary::after { content: "▾"; color: var(--muted); }
+.recipes-library-links {
+  position: absolute;
+  z-index: 2;
+  inset-inline-end: 0;
+  inset-block-start: calc(100% + 4px);
+  display: grid;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--wc-radius, 9px);
+  background: var(--surface);
+}
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-library-links > a {
+  display: flex;
+  align-items: center;
+  min-height: var(--wc-control-h, 44px);
+  padding-inline: 10px;
+}
 [${RECIPES_ROUTE_FILTERS_ATTR}] {
   display: grid;
-  gap: 8px;
-  margin-bottom: 12px;
+  grid-template-columns: minmax(0, 1fr) minmax(9rem, 13rem);
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--wc-radius-lg, 12px);
 }
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-search {
+[${RECIPES_ROUTE_FILTERS_ATTR}]:has(select[${RECIPES_ROUTE_FILTER_ATTR}="pack"]) {
+  grid-template-columns: minmax(0, 1fr) minmax(9rem, 13rem) minmax(10rem, 16rem);
+}
+.recipes-filter-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+[${RECIPES_ROUTE_HOST_ATTR}] :is(.recipes-search, .recipes-filter-field select) {
   box-sizing: border-box;
   width: 100%;
-  max-width: 360px;
+  min-width: 0;
+  min-height: var(--wc-control-h, 44px);
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--wc-radius, 9px);
+  background: var(--surface);
+  color: var(--fg);
   font: inherit;
   font-size: 13px;
-  color: var(--fg);
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--wc-radius, 6px);
-  padding: 7px 10px;
 }
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-search::placeholder {
-  color: var(--fg-subtle);
+.recipes-filter-field select {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-search:focus-visible {
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-search::placeholder { color: var(--fg-subtle); }
+[${RECIPES_ROUTE_HOST_ATTR}] :is(.recipes-search, .recipes-filter-field select):focus-visible {
   outline: none;
   border-color: var(--accent);
   box-shadow: var(--wc-ring);
 }
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-chip-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+@media (max-width: 600px) {
+  [${RECIPES_ROUTE_FILTERS_ATTR}],
+  [${RECIPES_ROUTE_FILTERS_ATTR}]:has(select[${RECIPES_ROUTE_FILTER_ATTR}="pack"]) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  [${RECIPES_ROUTE_FILTERS_ATTR}]:has(select[${RECIPES_ROUTE_FILTER_ATTR}="pack"]) .recipes-search { grid-column: 1 / -1; }
 }
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-chip {
-  min-height: 36px;
-  padding: 5px 11px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--fg-muted);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-  transition: border-color 90ms ease, background 90ms ease, color 90ms ease;
-}
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-chip:hover {
-  border-color: var(--border-strong);
-  color: var(--fg);
-}
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-chip--active {
-  border-color: var(--accent);
-  background: var(--accent-weak);
-  color: var(--fg);
-  font-weight: 600;
+@media (max-width: 360px) {
+  [${RECIPES_ROUTE_FILTERS_ATTR}]:not(:has(select[${RECIPES_ROUTE_FILTER_ATTR}="pack"])) > * { grid-column: 1 / -1; }
 }
 [${RECIPES_ROUTE_NO_MATCHES_ATTR}] {
   margin: 0 0 12px;
@@ -1044,31 +1072,47 @@ const RECIPES_ROUTE_STYLES = `
   font-size: 13px;
   color: var(--fg-muted);
 }
+.recipes-results-toolbar {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 6px 0;
+  border-block-end: 1px solid var(--border);
+  background: var(--surface);
+}
+.recipes-results-toolbar .recipes-refresh { justify-self: end; }
 [${RECIPES_ROUTE_COUNT_ATTR}] {
+  color: var(--muted);
   font-size: 12px;
-  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
 }
 [${RECIPES_ROUTE_PAGER_ATTR}] {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
-  margin-top: 4px;
+  gap: 6px 10px;
+  color: var(--muted);
   font-size: 12px;
-  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+[${RECIPES_ROUTE_HOST_ATTR}] :is(.recipes-results-toolbar, .recipes-library-header, .recipes-row-actions) .recipes-button {
+  min-height: var(--wc-control-h, 44px);
+}
+@media (max-width: 600px) {
+  .recipes-results-toolbar { grid-template-columns: minmax(0, 1fr) auto; }
+  .recipes-results-toolbar > nav { grid-column: 1 / -1; }
 }
 [${RECIPES_ROUTE_SECTION_ATTR}] {
   display: grid;
   min-width: 0;
   max-width: 100%;
-  gap: 10px;
-  margin: 14px 0;
-}
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-section-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
+  gap: 6px;
+  margin: 6px 0 14px;
 }
 [${RECIPES_ROUTE_HOST_ATTR}] .recipes-section-copy,
 [${RECIPES_ROUTE_UNAVAILABLE_ATTR}],
@@ -1089,16 +1133,63 @@ const RECIPES_ROUTE_STYLES = `
   background: var(--surface-subtle);
   padding: 10px 12px;
 }
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-card-grid {
-  display: grid;
+.recipes-compact-list {
   min-width: 0;
-  max-width: 100%;
-  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
-  gap: 12px;
-  /* Each card sizes to its own content — a verbose card no longer
-     stretches every sibling in its row to match. */
-  align-items: start;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--wc-radius-lg, 12px);
+  list-style: none;
 }
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-compact-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 12px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 0;
+  cursor: auto;
+}
+.recipes-compact-row + .recipes-compact-row { border-block-start: 1px solid var(--border); }
+.recipes-compact-row:first-child { border-start-start-radius: var(--wc-radius-lg, 12px); border-start-end-radius: var(--wc-radius-lg, 12px); }
+.recipes-compact-row:last-child { border-end-start-radius: var(--wc-radius-lg, 12px); border-end-end-radius: var(--wc-radius-lg, 12px); }
+.recipes-row-identity { min-width: 0; }
+.recipes-row-title {
+  display: block;
+  max-width: 100%;
+  box-sizing: border-box;
+  min-height: var(--wc-control-h, 44px);
+  padding: 4px 0;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-weight: 650;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  scroll-margin-block-start: 112px;
+}
+.recipes-row-title:hover { text-decoration: underline; }
+.recipes-row-title:focus-visible { outline: 2px solid var(--accent); }
+.recipes-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 8px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.recipes-row-meta > * { min-width: 0; max-width: 100%; }
+.recipes-row-actions { display: flex; align-items: start; gap: 6px; }
+.recipes-row-menu[open] { display: grid; gap: 4px; }
+.recipes-compact-row > :is([${RECIPES_ROUTE_RUNNABILITY_ATTR}], [${RECIPES_ROUTE_PII_ATTR}]) { grid-column: 1 / -1; }
 [${RECIPES_ROUTE_RECIPE_CARD_ATTR}] {
   box-sizing: border-box;
   min-width: 0;
@@ -1122,25 +1213,19 @@ const RECIPES_ROUTE_STYLES = `
   box-shadow: var(--wc-ring);
 }
 [${RECIPES_ROUTE_HOST_ATTR}] > [${RECIPES_WORKSPACE_ATTR}] {
-  --recipes-pane-height: clamp(19rem, calc(100dvh - var(--wc-header-height, 64px) - var(--wc-connection-banner-h, 0px) - 12rem), 48rem);
+  --recipes-pane-height: clamp(12rem, calc(100dvh - var(--wc-header-height, 64px) - var(--wc-connection-banner-h, 0px) - 14.5rem), 48rem);
   grid-template-columns: minmax(18rem, 38%) minmax(0, 1fr);
   align-items: start;
-  gap: var(--wc-space-lg, 24px);
+  gap: 6px var(--wc-space-lg, 24px);
 }
-.recipes-workspace-index {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-  max-height: var(--recipes-pane-height);
+[${RECIPES_WORKSPACE_ATTR}] > :is(.recipes-results-toolbar, [${RECIPES_ROUTE_NO_MATCHES_ATTR}], [${RECIPES_ROUTE_UNAVAILABLE_ATTR}]) {
+  grid-column: 1 / -1;
 }
-.recipes-workspace-index > :not([${RECIPES_WORKSPACE_LIST_ATTR}]) { flex: none; }
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-workspace-index .recipes-search { max-width: none; }
-.recipes-workspace-index [${RECIPES_ROUTE_COUNT_ATTR}] { color: var(--fg-muted); }
 [${RECIPES_WORKSPACE_LIST_ATTR}] {
   display: grid;
   align-content: start;
   min-height: 0;
+  max-height: var(--recipes-pane-height);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -1222,26 +1307,6 @@ const RECIPES_ROUTE_STYLES = `
 .recipes-preview-header > .recipes-button,
 .recipes-preview-actions > .recipes-button { min-height: var(--wc-control-h, 40px); }
 .recipes-preview-empty { margin: 0; padding: 24px 16px; color: var(--fg-muted); }
-[${RECIPES_ROUTE_RECIPE_CARD_ATTR}] .recipe-card {
-  border: 0;
-  padding: 0;
-  background: transparent;
-}
-@media (max-width: 560px) {
-  [${RECIPES_ROUTE_HOST_ATTR}] .recipes-chip,
-  [${RECIPES_ROUTE_PAGER_ATTR}] .recipes-button {
-    min-height: 44px;
-  }
-}
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-card-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--muted);
-}
 [${RECIPES_ROUTE_FROM_PACK_ATTR}] {
   color: var(--fg-muted);
   font-size: 12px;
@@ -1341,11 +1406,6 @@ const RECIPES_ROUTE_STYLES = `
   color: var(--muted);
   overflow-wrap: anywhere;
 }
-@media (max-width: 720px) {
-  [${RECIPES_ROUTE_HOST_ATTR}] .recipes-header {
-    display: grid;
-  }
-}
 [${RECIPES_ROUTE_HOST_ATTR}] .recipe-card {
   display: flex;
   min-width: 0;
@@ -1397,14 +1457,6 @@ const RECIPES_ROUTE_STYLES = `
 [${RECIPES_ROUTE_HOST_ATTR}] .recipe-card-badge--manual {
   background: var(--surface-sunk);
 }
-/* The marketplace blurb + discovery tags + channel/enrichment pills are
-   detail-level — the management card is name + badges + provenance + the
-   actionable pills (R24: description moves OFF the card -> detail). */
-[${RECIPES_ROUTE_RECIPE_CARD_ATTR}] .recipe-card-description,
-[${RECIPES_ROUTE_RECIPE_CARD_ATTR}] .recipe-card-tags,
-[${RECIPES_ROUTE_RECIPE_CARD_ATTR}] .recipe-card-pills {
-  display: none;
-}
 [${RECIPES_ROUTE_HOST_ATTR}] .recipe-card-footer {
   display: flex;
   min-width: 0;
@@ -1419,7 +1471,7 @@ const RECIPES_ROUTE_STYLES = `
   font-size: 0.75rem;
 }
 [${RECIPES_ROUTE_HOST_ATTR}] .recipe-card-footer > *,
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-card-meta > * {
+ .recipes-card-meta > * {
   min-width: 0;
   max-width: 100%;
   overflow-wrap: anywhere;
@@ -1437,7 +1489,7 @@ const RECIPES_ROUTE_STYLES = `
   display: grid;
   min-width: 0;
   max-width: 100%;
-  gap: 16px;
+  gap: 8px;
 }
 [${RECIPES_ROUTE_DETAIL_ATTR}] > * {
   min-width: 0;
@@ -1462,16 +1514,46 @@ const RECIPES_ROUTE_STYLES = `
   background: var(--surface);
 }
 [${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-main > .recipes-detail-header {
-  gap: 12px;
+  gap: 8px;
 }
 [${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-main > .recipes-result-panel {
-  gap: 12px;
+  gap: 10px;
 }
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-main > .recipes-result-panel > h2 {
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-result-heading > h2 {
   font-size: 16px;
 }
-[${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-main > .recipes-result-panel .recipes-result-tools > .recipes-button {
+[${RECIPES_ROUTE_HOST_ATTR}] :is(.recipes-detail-identity, .recipes-result-header) {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-identity > div,
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-result-heading {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-identity > div { flex: 1 1 11ch; }
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-result-heading { flex: 1 1 14ch; }
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-result-header .recipes-result-tools { gap: 6px; }
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-identity summary,
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-result-header :is(summary, .recipes-result-tools > .recipes-button) {
+  box-sizing: border-box;
   min-height: 44px;
+}
+[${RECIPES_ROUTE_HOST_ATTR}] :is(.recipes-detail-identity, .recipes-result-header) .recipes-library-links {
+  gap: 3px;
+}
+[${RECIPES_ROUTE_HOST_ATTR}] :is(.recipes-detail-identity, .recipes-result-header) .recipes-library-links > .recipes-button {
+  justify-content: flex-start;
+  min-height: 44px;
+  border: 0;
+}
+[${RECIPES_ROUTE_HOST_ATTR}] :is(.recipes-detail-identity, .recipes-result-header) .recipes-library-links > .recipes-button:hover {
+  background: var(--surface-subtle);
 }
 [${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-workspace .recipes-actions {
   margin: 0;
@@ -2036,39 +2118,42 @@ const renderSourceErrors = (errors: RecipesLoadErrors): string => {
   `).join('');
 };
 
-const RECIPE_TRIGGER_CHIPS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: '__all__', label: 'All' },
+const RECIPE_TRIGGER_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: 'All types' },
   { value: 'alert', label: 'Alert' },
   { value: 'reactive', label: 'Reactive' },
   { value: 'url', label: 'On page' },
   { value: 'manual', label: 'Manual' },
 ];
 
-/** Pack chips group the installed recipes by every pack each one is attached
+/** Pack options group the installed recipes by every pack each one is attached
  *  to — the owning `metadata.recipe_bundle` AND its `depends_on` packs, both
  *  keyed as `<publisher>.<pack>` (see `recipe-pack-provenance.ts` for why
  *  reading `depends_on` alone loses every pack-owned recipe). Only a recipe
- *  attached to NO pack falls under the separate "Standalone" chip. Most-used
- *  packs first, capped. */
-const topRecipePacks = (
+ *  attached to NO pack falls under the separate "Standalone" option. Most-used packs first. */
+const recipePackOptions = (
   recipes: ReadonlyArray<ServerRecipeListEntry>,
 ): ReadonlyArray<{ value: string; label: string }> => {
-  const freq = new Map<string, { count: number; label: string }>();
+  const freq = new Map<string, { count: number; label: string; publisher: string }>();
+  const countByLabel = new Map<string, number>();
   for (const entry of recipes) {
-    // Both provenance fields, one key space — a pack-owned recipe that
-    // declares no `depends_on` (every Records pack member) still chips.
     for (const ref of recipePackRefs(entry.recipe)) {
-      const prev = freq.get(ref.pack_ref);
-      freq.set(ref.pack_ref, {
-        count: (prev?.count ?? 0) + 1,
-        label: packSlugLabel(ref.pack),
-      });
+      const previous = freq.get(ref.pack_ref);
+      if (previous) {
+        previous.count += 1;
+      } else {
+        const label = packSlugLabel(ref.pack);
+        freq.set(ref.pack_ref, { count: 1, label, publisher: ref.publisher });
+        countByLabel.set(label, (countByLabel.get(label) ?? 0) + 1);
+      }
     }
   }
   return [...freq.entries()]
     .sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]))
-    .slice(0, 8)
-    .map(([pack_ref, { label }]) => ({ value: pack_ref, label }));
+    .map(([value, { label, publisher }]) => ({
+      value,
+      label: (countByLabel.get(label) ?? 0) > 1 ? `${label} · ${publisher}` : label,
+    }));
 };
 
 /** Delta 3 — the "from pack X" provenance label. Links to the dedicated
@@ -2129,108 +2214,102 @@ const recipeMatchesListFilter = (
     : packs.some((ref) => ref.pack_ref === filter.pack);
 };
 
-const renderFilterChip = (
+const renderRecipeFilter = (
   kind: 'trigger' | 'pack',
-  value: string,
   label: string,
-  filter: RecipeListFilter,
+  options: ReadonlyArray<{ value: string; label: string }>,
+  selected: string | null,
 ): string => {
-  const current = kind === 'pack' ? filter.pack : filter.trigger;
-  const active = current === null ? value === '__all__' : current === value;
-  return `<button type="button" class="recipes-chip${active ? ' recipes-chip--active' : ''}" ${RECIPES_ROUTE_ACTION_ATTR}="filter-set" ${RECIPES_ROUTE_FILTER_CHIP_ATTR} data-filter-kind="${e(kind)}" data-filter-value="${e(value)}" aria-pressed="${String(active)}">${e(label)}</button>`;
+  const choices = selected !== null && !options.some(option => option.value === selected)
+    ? [...options, { value: selected, label: selected }]
+    : options;
+  return `<label class="recipes-filter-field"><span>${label}</span>
+    <select ${RECIPES_ROUTE_FILTER_ATTR}="${kind}">
+      ${choices.map(option => `<option value="${e(option.value)}"${option.value === (selected ?? '') ? ' selected' : ''}>${e(option.label)}</option>`).join('')}
+    </select>
+  </label>`;
 };
 
-/** Search box + filter-chip rows for the installed-recipes section. */
 const renderRecipeFilters = (
   recipes: ReadonlyArray<ServerRecipeListEntry>,
   filter: RecipeListFilter,
 ): string => {
-  const packChips = topRecipePacks(recipes);
-  const hasStandalone = recipes.some((entry) => recipeIsStandalone(entry.recipe));
-  return `
-    <div ${RECIPES_ROUTE_FILTERS_ATTR}>
-      <input type="search" class="recipes-search" ${RECIPES_ROUTE_SEARCH_ATTR}
-        value="${e(filter.query)}" placeholder="Search Recipes…" aria-label="Search installed recipes">
-      <div class="recipes-chip-row" role="group" aria-label="Filter by type">
-        ${RECIPE_TRIGGER_CHIPS.map((c) => renderFilterChip('trigger', c.value, c.label, filter)).join('')}
-      </div>
-      ${packChips.length > 0
-        ? `<div class="recipes-chip-row" role="group" aria-label="Filter by pack">
-            ${renderFilterChip('pack', '__all__', 'All', filter)}
-            ${packChips.map((c) => renderFilterChip('pack', c.value, c.label, filter)).join('')}
-            ${hasStandalone ? renderFilterChip('pack', '__standalone__', 'Standalone', filter) : ''}
-          </div>`
-        : ''}
-    </div>
-  `;
+  const packs = recipePackOptions(recipes);
+  const hasPackFilter = packs.length !== 0 || filter.pack !== null;
+  const packOptions = [{ value: '', label: 'All packs' }, ...packs];
+  if (hasPackFilter && recipes.some(entry => recipeIsStandalone(entry.recipe))) {
+    packOptions.push({ value: '__standalone__', label: 'Standalone' });
+  }
+  return `<div ${RECIPES_ROUTE_FILTERS_ATTR}>
+    <input type="search" class="recipes-search" ${RECIPES_ROUTE_SEARCH_ATTR}
+      value="${e(filter.query)}" placeholder="Search recipes" aria-label="Search installed recipes">
+    ${renderRecipeFilter('trigger', 'Type', RECIPE_TRIGGER_OPTIONS, filter.trigger)}
+    ${hasPackFilter ? renderRecipeFilter('pack', 'Pack', packOptions, filter.pack) : ''}
+  </div>`;
 };
 
-const renderRecipeActions = (
+const renderOpenRecipe = (entry: ServerRecipeListEntry, label: string, className = 'recipes-button'): string => {
+  const id = e(entry.recipe_id);
+  return `<button type="button" class="${className}"
+    ${RECIPES_ROUTE_RECIPE_OPEN_ATTR}="${id}"
+    ${RECIPES_ROUTE_ACTION_ATTR}="open-recipe"
+    ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${id}"
+    aria-label="Open ${e(recipeDisplayName(entry))} details">${e(label)}</button>`;
+};
+
+const renderPrimaryRecipeAction = (
   entry: ServerRecipeListEntry,
   readiness: RecipeRunnabilityEntry | undefined,
 ): string => {
   const name = e(recipeDisplayName(entry));
   const id = e(entry.recipe_id);
   const missingPacks = readiness === undefined ? [] : missingPackRefsFromRunnability(readiness);
-  return `
-    <button type="button" class="recipes-button"
-      ${RECIPES_ROUTE_RECIPE_OPEN_ATTR}="${id}"
-      ${RECIPES_ROUTE_ACTION_ATTR}="open-recipe"
+  return classifyRecipeAction(entry.recipe) === 'manual'
+    ? `<button type="button" class="recipes-button recipes-button--primary"
+      ${RECIPES_ROUTE_RUN_BUTTON_ATTR}="${id}"
+      ${RECIPES_ROUTE_ACTION_ATTR}="open-run"
       ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${id}"
-      aria-label="Open ${name} details">Open</button>
-    ${classifyRecipeAction(entry.recipe) === 'manual'
-      ? `<button type="button" class="recipes-button recipes-button--primary"
-        ${RECIPES_ROUTE_RUN_BUTTON_ATTR}="${id}"
-        ${RECIPES_ROUTE_ACTION_ATTR}="open-run"
-        ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${id}"
-        aria-label="Run ${name}"${missingPackRunAttrs(missingPacks)}>
-        ${renderActionLabel('play', 'Run')}
-      </button>`
-      : `<a class="recipes-button recipes-button--primary"
-        href="${e(serializeShellRoute('automation', entry.recipe_id))}"
-        aria-label="Manage automation for ${name}"
-        ${RECIPES_ROUTE_AUTOMATION_LINK_ATTR}>Manage</a>`}`;
+      aria-label="Run ${name}"${missingPackRunAttrs(missingPacks)}>
+      ${renderActionLabel('play', 'Run')}
+    </button>`
+    : `<a class="recipes-button recipes-button--primary"
+      href="${e(serializeShellRoute('automation', entry.recipe_id))}"
+      aria-label="Manage automation for ${name}"
+      ${RECIPES_ROUTE_AUTOMATION_LINK_ATTR}>Manage</a>`;
 };
 
-/** The slim management card (R24): name + trigger badge + "from pack X" +
- *  runnability / PII pills + actions. Card body/Space opens a read-only preview;
- *  Enter or the explicit Open action enters durable detail. */
-const renderRecipeListCard = (
+const renderCompactRecipeRow = (
   entry: ServerRecipeListEntry,
-  catalog: ReadonlyArray<ToolCatalogEntryView>,
   runnability: ReadonlyMap<string, RecipeRunnabilityEntry> | null,
   pii: ReadonlyMap<string, RecipePiiPostureSummary> | null,
 ): string => {
   const name = recipeDisplayName(entry);
-  const searchText = recipeListSearchText(entry);
+  const id = e(entry.recipe_id);
+  const trigger = deriveTriggerKind(entry);
+  const triggerLabel = RECIPE_TRIGGER_OPTIONS.find(option => option.value === trigger)?.label ?? trigger;
   const packs = recipePackRefs(entry.recipe);
-  const targetRunnability = runnability?.get(entry.recipe_id);
-  return `
-    <div ${RECIPES_ROUTE_RECIPE_CARD_ATTR}="${e(entry.recipe_id)}"
-      ${RECIPES_ROUTE_ACTION_ATTR}="preview-recipe"
-      ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}"
-      ${RECIPES_ROUTE_RECIPE_TRIGGER_ATTR}="${e(deriveTriggerKind(entry))}"
-      ${RECIPES_ROUTE_RECIPE_PACKS_ATTR}="${e(packs.map((ref) => ref.pack_ref).join(' '))}"
-      ${RECIPES_ROUTE_RECIPE_SEARCH_ATTR}="${e(searchText)}"
-      role="group" tabindex="0"
-      aria-label="${e(name)}. Space to preview; Enter to open details.">
-      ${renderRecipeCard(projectRecipeCardState(entry, catalog))}
-      <div class="recipes-card-meta">
-        ${renderFromPack(packs)}
-      </div>
-      ${renderRunnabilityLine(targetRunnability)}
-      ${renderPiiLine(pii?.get(entry.recipe_id))}
-      <div class="recipes-actions">
+  const readiness = runnability?.get(entry.recipe_id);
+  return `<li class="recipes-compact-row" ${RECIPES_ROUTE_RECIPE_CARD_ATTR}="${id}"
+    ${RECIPES_ROUTE_RECIPE_TRIGGER_ATTR}="${e(trigger)}"
+    ${RECIPES_ROUTE_RECIPE_PACKS_ATTR}="${e(packs.map(ref => ref.pack_ref).join(' '))}"
+    ${RECIPES_ROUTE_RECIPE_SEARCH_ATTR}="${e(recipeListSearchText(entry))}">
+    <div class="recipes-row-identity">
+      ${renderOpenRecipe(entry, name, 'recipes-row-title')}
+      <div class="recipes-row-meta"><span>${e(triggerLabel)}</span>${renderFromPack(packs)}</div>
+    </div>
+    <div class="recipes-row-actions">
+      ${renderPrimaryRecipeAction(entry, readiness)}
+      <details class="recipes-row-menu" name="installed-recipe-actions" ${RECIPES_ROUTE_MENU_ATTR}="recipe:${id}">
+        <summary class="recipes-button" aria-label="More actions for ${e(name)}">More</summary>
         <button type="button" class="recipes-button"
           ${RECIPES_ROUTE_ACTION_ATTR}="preview-recipe"
-          ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}"
-          aria-label="Preview ${e(name)}">
-          Preview
-        </button>
-        ${renderRecipeActions(entry, targetRunnability)}
-      </div>
+          ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${id}"
+          aria-label="Preview ${e(name)}">Preview</button>
+      </details>
     </div>
-  `;
+    ${renderRunnabilityLine(readiness)}
+    ${renderPiiLine(pii?.get(entry.recipe_id))}
+  </li>`;
 };
 
 const installedRecipePage = (
@@ -2294,42 +2373,48 @@ const renderRecipeWorkspacePreview = (
         <dt>AI data</dt><dd>${renderPiiLine(pii?.get(entry.recipe_id)) || 'Not checked'}</dd>
       </dl>
     </div>
-    <div class="recipes-actions recipes-preview-actions">${renderRecipeActions(entry, readiness)}</div>
+    <div class="recipes-actions recipes-preview-actions">${renderOpenRecipe(entry, 'Open')}${renderPrimaryRecipeAction(entry, readiness)}</div>
   </section>`;
 };
 
-const renderRecipeSection = ({ recipes, catalog, runnability, pii, filter, page, workspace, previewId }: {
-  recipes: ReadonlyArray<ServerRecipeListEntry>;
-  catalog: ReadonlyArray<ToolCatalogEntryView>;
+const renderRecipeSection = ({ recipes, runnability, pii, page, workspace, previewId, loading }: {
+  recipes: readonly ServerRecipeListEntry[];
   runnability: ReadonlyMap<string, RecipeRunnabilityEntry> | null;
   pii: ReadonlyMap<string, RecipePiiPostureSummary> | null;
-  filter: RecipeListFilter;
   page: ReturnType<typeof installedRecipePage>;
   workspace: boolean;
   previewId: string | undefined;
+  loading: boolean;
 }): string => {
-  if (recipes.length === 0) {
-    return `<p ${RECIPES_ROUTE_UNAVAILABLE_ATTR}>No recipes installed yet — install a pack from <a class="recipes-inline-link" href="#packs">Packs</a> to get started.</p>`;
-  }
   const visibleStart = page.count === 0 ? 0 : page.start + 1;
   const visibleEnd = page.start + page.entries.length;
   const tabStop = previewId ?? page.entries[0]?.recipe_id;
   return `
-    ${renderRecipeFilters(recipes, filter)}
-    <p ${RECIPES_ROUTE_NO_MATCHES_ATTR}${page.count === 0 ? '' : ' hidden'}>No installed recipes match your search.</p>
-    <div class="recipes-list-count" ${RECIPES_ROUTE_COUNT_ATTR} aria-live="polite">Showing ${visibleStart}–${visibleEnd} of ${page.count} recipe${page.count === 1 ? '' : 's'}</div>
-    ${workspace
-      ? `<div ${RECIPES_WORKSPACE_LIST_ATTR} role="group" aria-label="Installed recipe list">
-          ${page.entries.map(entry => renderRecipeWorkspaceRow(entry, entry.recipe_id === previewId, entry.recipe_id === tabStop)).join('')}
-        </div>`
-      : `<div class="recipes-card-grid">${page.entries.map(entry => renderRecipeListCard(entry, catalog, runnability, pii)).join('')}</div>`}
-    ${page.total > 1
-      ? `<nav class="recipes-pager" ${RECIPES_ROUTE_PAGER_ATTR} aria-label="Installed recipes pages">
-          <button type="button" class="recipes-button" ${RECIPES_ROUTE_ACTION_ATTR}="recipe-page" ${RECIPES_ROUTE_PAGER_CONTROL_ATTR}="previous" data-page="${page.number - 1}"${page.number === 1 ? ' disabled' : ''}>‹ Previous</button>
+    <div class="recipes-results-toolbar">
+      <span class="recipes-list-count" ${RECIPES_ROUTE_COUNT_ATTR} aria-live="polite">${page.count === 0
+        ? '0 recipes' : `Showing ${visibleStart}–${visibleEnd} of ${page.count} recipe${page.count === 1 ? '' : 's'}`}</span>
+      <button type="button" class="recipes-button recipes-refresh"
+        ${RECIPES_ROUTE_ACTION_ATTR}="refresh"
+        aria-disabled="${String(loading)}" aria-busy="${String(loading)}">
+        ${renderActionLabel('refresh', loading ? 'Refreshing…' : 'Refresh')}
+      </button>
+      ${page.total > 1
+        ? `<nav class="recipes-pager" ${RECIPES_ROUTE_PAGER_ATTR} aria-label="Installed recipes pages">
+          <button type="button" class="recipes-button" ${RECIPES_ROUTE_ACTION_ATTR}="recipe-page" ${RECIPES_ROUTE_PAGER_CONTROL_ATTR}="previous" data-page="${page.number - 1}"${page.number === 1 ? ' disabled' : ''}>Previous</button>
           <span>Page ${page.number} of ${page.total}</span>
-          <button type="button" class="recipes-button" ${RECIPES_ROUTE_ACTION_ATTR}="recipe-page" ${RECIPES_ROUTE_PAGER_CONTROL_ATTR}="next" data-page="${page.number + 1}"${page.number === page.total ? ' disabled' : ''}>Next ›</button>
-        </nav>`
-      : ''}
+          <button type="button" class="recipes-button" ${RECIPES_ROUTE_ACTION_ATTR}="recipe-page" ${RECIPES_ROUTE_PAGER_CONTROL_ATTR}="next" data-page="${page.number + 1}"${page.number === page.total ? ' disabled' : ''}>Next</button>
+        </nav>` : ''}
+    </div>
+    ${recipes.length === 0
+      ? (loading ? '' : `<p ${RECIPES_ROUTE_UNAVAILABLE_ATTR}>No recipes installed yet — install a pack from <a class="recipes-inline-link" href="#packs">Packs</a> to get started.</p>`)
+      : `<p ${RECIPES_ROUTE_NO_MATCHES_ATTR}${page.count === 0 ? '' : ' hidden'}>No installed recipes match your search.</p>
+        ${workspace
+          ? `<div ${RECIPES_WORKSPACE_LIST_ATTR} role="group" aria-label="Installed recipe list">
+              ${page.entries.map(entry => renderRecipeWorkspaceRow(entry, entry.recipe_id === previewId, entry.recipe_id === tabStop)).join('')}
+            </div>`
+          : `<ul class="recipes-compact-list" aria-label="Installed recipes">
+            ${page.entries.map(entry => renderCompactRecipeRow(entry, runnability, pii)).join('')}
+          </ul>`}`}
   `;
 };
 
@@ -2340,7 +2425,7 @@ interface RecipesAutomationData {
   /** D-215 slice 3 — this recipe's standing dishes. `null` = the caller is
    *  absent or its read failed (the section stays quiet); `[]` = the read
    *  succeeded and there are none (the section says so). */
-  dishes: Dish[] | null;
+  dishes: DishListRow[] | null;
   /** D-215 slice 3 — dish_id → newest run. A dish that has NEVER run is
    *  absent, and an omitted server field normalises to `{}` here, so
    *  "unknown" and "never run" render identically rather than as failure. */
@@ -2792,12 +2877,28 @@ const renderRecipeDetail = (
       <div class="recipes-detail-workspace">
         <div class="recipes-detail-main">
           <header class="recipes-detail-header">
-            <h1 class="recipes-detail-title"
-              ${RECIPES_ROUTE_DETAIL_HEADING_ATTR}="${e(entry.recipe_id)}" tabindex="-1">
-              <span class="recipes-detail-name">${e(name)}</span>
-              <span class="recipe-card-badge recipe-card-badge--${e(triggerKind)}">${e(triggerKind)}</span>
-            </h1>
-            <p class="recipes-detail-meta">v${entry.version} · ${e(entry.publisher_id)}${fromPack !== '' ? ` · ${fromPack}` : ''} · ${renderPackageSource(entry)}</p>
+            <div class="recipes-detail-identity">
+              <div>
+                <h1 class="recipes-detail-title"
+                  ${RECIPES_ROUTE_DETAIL_HEADING_ATTR}="${e(entry.recipe_id)}" tabindex="-1">
+                  <span class="recipes-detail-name">${e(name)}</span>
+                </h1>
+                <p class="recipes-detail-meta">v${entry.version} · ${e(entry.publisher_id)}${fromPack !== '' ? ` · ${fromPack}` : ''} · ${renderPackageSource(entry)}
+                  <span class="recipe-card-badge recipe-card-badge--${e(triggerKind)}">${e(triggerKind)}</span>
+                </p>
+              </div>
+              <details class="recipes-library-actions" name="recipe-detail-actions" ${RECIPES_ROUTE_MENU_ATTR}="detail:${e(entry.recipe_id)}">
+                <summary class="recipes-button">Recipe actions</summary>
+                <div class="recipes-library-links">
+                  ${isManual ? `<button type="button" class="recipes-button"
+                    ${RECIPES_ROUTE_ACTION_ATTR}="open-schedule"
+                    ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}">${renderActionLabel('schedule', 'Schedule')}</button>` : ''}
+                  <a class="recipes-button"
+                    href="${serializeShellRoute('kitchen', 'recipe', entry.recipe_id)}"
+                    ${RECIPES_ROUTE_EDIT_LINK_ATTR}>Edit in Kitchen</a>
+                </div>
+              </details>
+            </div>
             ${readiness.length === 0 ? '' : `<div class="recipes-detail-readiness">${readiness}</div>`}
             <div class="recipes-actions">
               ${isManual ? `<button type="button" class="recipes-button recipes-button--primary"
@@ -2812,10 +2913,7 @@ const renderRecipeDetail = (
               <button type="button" class="recipes-button"
                 ${RECIPES_ROUTE_ACTION_ATTR}="jump-to-setup"
                 ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}"
-                aria-controls="${RECIPES_ROUTE_SETUP_ID}">Recipe setup</button>
-              <button type="button" class="recipes-button"
-                ${RECIPES_ROUTE_ACTION_ATTR}="open-schedule"
-                ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}">${renderActionLabel('schedule', 'Schedule')}</button>` : ''}
+                aria-controls="${RECIPES_ROUTE_SETUP_ID}">Recipe setup</button>` : ''}
               ${actionKind === 'autorun' && autoRun?.preapproval
                 ? `<a class="recipes-button" href="${e(preapprovalHref(autoRun.preapproval.proposal_id))}">Look at this run</a>`
                 : actionKind === 'autorun' && canPreapprove && autoRun?.lifecycle_revision !== undefined && !autoRun.auto_disabled
@@ -2824,9 +2922,6 @@ const renderRecipeDetail = (
               ${isManual ? '' : `<a class="recipes-button recipes-button--primary"
                 href="${serializeShellRoute('automation', entry.recipe_id)}"
                 ${RECIPES_ROUTE_AUTOMATION_LINK_ATTR}>Manage automation</a>`}
-              <a class="recipes-button"
-                href="${serializeShellRoute('kitchen', 'recipe', entry.recipe_id)}"
-                ${RECIPES_ROUTE_EDIT_LINK_ATTR}>Edit in Kitchen</a>
             </div>
             ${isManual && defaultRunOffer !== null
               ? defaultRunOffer.kind === 'packs'
@@ -2845,7 +2940,7 @@ const renderRecipeDetail = (
             resultFilterStates,
             resultGridStates,
             recordRefPickers,
-            { display_mode: displayMode, run_review_return: { surface: 'recipes', recipeId: entry.recipe_id } },
+            { recipe_detail: true, display_mode: displayMode, run_review_return: { surface: 'recipes', recipeId: entry.recipe_id } },
             selectStates,
           )}
         </div>
@@ -2948,6 +3043,20 @@ export const bootstrapRecipesRoute = (
     const list = workspaceList();
     if (list) restoreListScroll(list, { top: 0, left: 0 });
   };
+  const revealRecipePageStart = (): void => {
+    const section = routeRoot.querySelector?.<HTMLElement>(`[${RECIPES_ROUTE_SECTION_ATTR}="recipes"]`);
+    const sectionTop = section?.getBoundingClientRect?.().top;
+    const viewportTop = scrollRoot.getBoundingClientRect?.().top;
+    const position = readListScroll(scrollRoot);
+    if (sectionTop === undefined || viewportTop === undefined || position === undefined) return;
+    const offset = sectionTop - viewportTop - scrollRoot.clientTop;
+    if (offset < 0) restoreListScroll(scrollRoot, { ...position, top: Math.max(0, position.top + offset) });
+  };
+  const listMenu = (id: string): HTMLDetailsElement | undefined =>
+    Array.from(routeRoot.querySelectorAll?.<HTMLDetailsElement>(`details[${RECIPES_ROUTE_MENU_ATTR}]`) ?? [])
+      .find(menu => menu.getAttribute(RECIPES_ROUTE_MENU_ATTR) === id);
+  const recipeFilterControl = (kind: string): HTMLSelectElement | null | undefined =>
+    routeRoot.querySelector?.<HTMLSelectElement>(`select[${RECIPES_ROUTE_FILTER_ATTR}="${kind}"]`);
   const rememberedList = readListContinuity<RecipeListFilter>(
     doc,
     RECIPES_LIST_CONTINUITY_KEY,
@@ -3122,7 +3231,10 @@ export const bootstrapRecipesRoute = (
   let recipePreapprovals: { readonly recipe_id: string; readonly host: HTMLElement; readonly mount: CallerPreapprovalPanelMount } | null = null;
   let recipePreapprovalsShownFor: string | null = null;
   let autoRunErrors = new Map<string, string>();
-  let resultPanel: RecipesResultPanelSnapshot | null = null;
+  const reviewedResult = opts.initialRunReviewReturn?.panel.route_recipe_id === selectedRecipeId
+    ? opts.initialRunReviewReturn : undefined;
+  let resultPanel: RecipesResultPanelSnapshot | null = reviewedResult?.panel ?? null;
+  let pendingRunReviewScroll = reviewedResult?.scroll;
   let paintedResultPanel: RecipesResultPanelSnapshot | null = null;
   // D-display-mode P1/P2 — this device keeps its board current on its own.
   // Per-device because prefs are stored per instance: the owner's laptop and
@@ -3146,6 +3258,7 @@ export const bootstrapRecipesRoute = (
   let resultFileVerified = new Set<string>();
   let resultFileGeneration = 0;
   let listPreview: ListPreviewMount | null = null;
+  let previewReturn: { id: string; scroll: ReturnType<typeof readListScroll> } | null = null;
   const resultObjectUrls = new Map<
     string,
     ReturnType<typeof globalThis.setTimeout>
@@ -3195,13 +3308,8 @@ export const bootstrapRecipesRoute = (
     if (active?.hasAttribute?.(RECIPES_ROUTE_SEARCH_ATTR) === true) {
       return { kind: 'search', id: null };
     }
-    if (active?.hasAttribute?.(RECIPES_ROUTE_FILTER_CHIP_ATTR) === true) {
-      const kind = active.getAttribute('data-filter-kind');
-      const value = active.getAttribute('data-filter-value');
-      return kind === null || value === null
-        ? null
-        : { kind: 'filter', id: `${kind}\u0000${value}` };
-    }
+    const filter = active?.getAttribute?.(RECIPES_ROUTE_FILTER_ATTR);
+    if (filter === 'trigger' || filter === 'pack') return { kind: 'filter', id: filter };
     const pager = active?.getAttribute?.(RECIPES_ROUTE_PAGER_CONTROL_ATTR) ?? null;
     if (pager === 'previous' || pager === 'next') {
       return { kind: 'pager', id: pager };
@@ -3317,9 +3425,36 @@ export const bootstrapRecipesRoute = (
   const render = (): void => {
     if (disposed) return;
     const activeElement = doc.activeElement as HTMLElement | null | undefined;
+    const sameDetail = selectedRecipeId !== null
+      && routeRoot.querySelector?.(`[${RECIPES_ROUTE_DETAIL_ATTR}]`)
+        ?.getAttribute(RECIPES_ROUTE_DETAIL_ATTR) === selectedRecipeId;
+    const previousDetailScroll = sameDetail ? readListScroll(scrollRoot) : undefined;
+    const focusedRunReview = sameDetail && paintedResultPanel === resultPanel
+      && activeElement?.hasAttribute?.(RUN_REVIEW_LINK_ATTR)
+      ? activeElement.getAttribute('href') : null;
     const previousIndex = workspaceList();
     const previousIndexScroll = previousIndex ? readListScroll(previousIndex) : undefined;
-    const previousPageScroll = previousIndex ? readListScroll(scrollRoot) : undefined;
+    const previousPageScroll = routeRoot.querySelector?.(`[${RECIPES_ROUTE_SECTION_ATTR}="recipes"]`)
+      ? readListScroll(scrollRoot) : undefined;
+    const openMenuId = routeRoot.querySelector?.(`details[${RECIPES_ROUTE_MENU_ATTR}][open]`)
+      ?.getAttribute(RECIPES_ROUTE_MENU_ATTR);
+    const focusedMenuId = activeElement?.closest?.(`details[${RECIPES_ROUTE_MENU_ATTR}]`)
+      ?.getAttribute(RECIPES_ROUTE_MENU_ATTR);
+    const focusedMenuHref = focusedMenuId ? activeElement?.getAttribute('href') : null;
+    const focusedMenuAction = focusedMenuId ? activeElement?.getAttribute(RECIPES_ROUTE_ACTION_ATTR) : null;
+    const restoreOpenMenu = (): void => {
+      const menu = openMenuId ? listMenu(openMenuId) : undefined;
+      if (menu) menu.open = true;
+    };
+    const restoreMenuFocus = (): boolean => {
+      if (!focusedMenuId) return false;
+      const menu = listMenu(focusedMenuId);
+      const item = menu?.open ? Array.from(menu.querySelectorAll<HTMLElement>('a, button')).find(control =>
+        (focusedMenuHref && control.getAttribute('href') === focusedMenuHref)
+        || (focusedMenuAction && control.getAttribute(RECIPES_ROUTE_ACTION_ATTR) === focusedMenuAction)) : null;
+      const recipeId = focusedMenuId.startsWith('recipe:') ? focusedMenuId.slice('recipe:'.length) : null;
+      return focusListTarget(item ?? menu?.querySelector('summary') ?? (recipeId === null ? null : listFocusTarget(recipeId)));
+    };
     const previousPreview = workspacePreview();
     const previousPreviewId = previousPreview?.getAttribute(RECIPES_ROUTE_RECIPE_ID_ATTR) ?? null;
     const previousPreviewBody = previousPreview?.querySelector<HTMLElement>('.recipes-preview-body');
@@ -3415,14 +3550,7 @@ export const bootstrapRecipesRoute = (
           end: focusedSearch.selectionEnd,
           direction: focusedSearch.selectionDirection,
         };
-    const focusedFilterChip = activeElement?.hasAttribute?.(
-      RECIPES_ROUTE_FILTER_CHIP_ATTR,
-    ) === true
-      ? {
-          kind: activeElement.getAttribute('data-filter-kind'),
-          value: activeElement.getAttribute('data-filter-value'),
-        }
-      : null;
+    const focusedFilter = activeElement?.getAttribute?.(RECIPES_ROUTE_FILTER_ATTR);
     const focusedPagerDirectionRaw = activeElement?.getAttribute?.(
       RECIPES_ROUTE_PAGER_CONTROL_ATTR,
     );
@@ -3491,6 +3619,7 @@ export const bootstrapRecipesRoute = (
         definitionFor(selected),
       );
       paintedResultPanel = shownPanel;
+      restoreOpenMenu();
       mountFilePreviews();
       resultActions = resultActionRegistry.actions;
       resultFiles = resultActionRegistry.files;
@@ -3516,6 +3645,9 @@ export const bootstrapRecipesRoute = (
         });
       }
       placeRecipePreapprovals(selected.recipe_id, recipePreapprovalsShownBefore);
+      const reviewedScroll = shownPanel === reviewedResult?.panel ? pendingRunReviewScroll : undefined;
+      restoreListScroll(scrollRoot, reviewedScroll ?? previousDetailScroll);
+      pendingRunReviewScroll = undefined;
       if (focusedInRecipePreapprovals !== null && recipePreapprovals?.host.contains?.(focusedInRecipePreapprovals) === true) {
         focusedInRecipePreapprovals.focus?.({ preventScroll: true });
         return;
@@ -3529,6 +3661,11 @@ export const bootstrapRecipesRoute = (
       if (restoreResultFilterActionFocus(routeRoot, focusedResultFilterAction)) {
         return;
       }
+      if (focusedRunReview !== null) {
+        const link = routeRoot.querySelector?.<HTMLElement>(`[${RUN_REVIEW_LINK_ATTR}]`);
+        if (link?.getAttribute('href') === focusedRunReview && focusListTarget(link)) return;
+      }
+      if (restoreMenuFocus()) return;
       if (pendingDishFocus !== null) {
         const made = Array.from(routeRoot.querySelectorAll?.(
           `[${RUNNING_AS_DISH_ATTR}="${pendingDishFocus}"][role="switch"]`,
@@ -3655,31 +3792,28 @@ export const bootstrapRecipesRoute = (
       workspaceRecipeId = preview?.recipe_id ?? null;
     }
     const list = renderRecipeSection({
-      recipes, catalog, runnability, pii, filter: recipeFilter, page, workspace, previewId: preview?.recipe_id,
+      recipes, runnability, pii, page, workspace, previewId: preview?.recipe_id, loading,
     });
-    const heading = '<h2 class="recipes-section-title">Installed recipes</h2>';
     routeRoot.innerHTML = `
-      <header class="recipes-header">
+      <header class="recipes-library-header">
         <h1 class="recipes-title" ${RECIPES_ROUTE_HEADING_ATTR} tabindex="-1">Recipes</h1>
+        <details class="recipes-library-actions" name="installed-recipe-actions" ${RECIPES_ROUTE_MENU_ATTR}="library">
+          <summary class="recipes-button">Library actions</summary>
+          <div class="recipes-library-links">
+            <a class="recipes-inline-link" href="${serializeShellRoute('kitchen')}" ${RECIPES_ROUTE_KITCHEN_LINK_ATTR}>Author in Kitchen</a>
+            <a class="recipes-inline-link" href="#packs">Manage packs</a>
+          </div>
+        </details>
       </header>
-      <div class="recipes-actions">
-        <button type="button" class="recipes-button"
-          ${RECIPES_ROUTE_ACTION_ATTR}="refresh"
-          aria-disabled="${String(loading)}" aria-busy="${String(loading)}">
-          ${renderActionLabel('refresh', loading ? 'Refreshing…' : 'Refresh')}
-        </button>
-        <a class="recipes-inline-link" href="${serializeShellRoute('kitchen')}" ${RECIPES_ROUTE_KITCHEN_LINK_ATTR}>Author in Kitchen</a>
-        <a class="recipes-inline-link" href="#packs">Manage packs</a>
-      </div>
-      ${loading ? '<p class="recipes-section-copy">Loading recipes...</p>' : ''}
+      ${recipes.length > 0 ? renderRecipeFilters(recipes, recipeFilter) : ''}
+      ${loading ? '<p class="recipes-section-copy" role="status">Loading recipes…</p>' : ''}
       ${renderSourceErrors(errors)}
       <section ${RECIPES_ROUTE_SECTION_ATTR}="recipes"${workspace ? ` ${RECIPES_WORKSPACE_ATTR}` : ''}>
-        ${workspace
-          ? `<div class="recipes-workspace-index">${heading}${list}</div>
-             ${renderRecipeWorkspacePreview(preview, runnability, pii, page.entries.length > 0)}`
-          : `${heading}<p class="recipes-section-copy">Run a manual recipe, or open any recipe to inspect what it does and manage how it activates.</p>${list}`}
+        ${list}
+        ${workspace ? renderRecipeWorkspacePreview(preview, runnability, pii, page.entries.length > 0) : ''}
       </section>
     `;
+    restoreOpenMenu();
     const listFocusRecipeId = pendingListCardFocusRecipeId
       ?? focusedListCardRecipeId;
     if (listFocusRecipeId !== null) {
@@ -3727,22 +3861,11 @@ export const bootstrapRecipesRoute = (
           focusedSearchSelection.direction ?? undefined,
         );
       }
-    } else if (
-      focusedFilterChip !== null
-      && focusedFilterChip.kind !== null
-      && focusedFilterChip.value !== null
-    ) {
-      const chip = routeRoot.querySelector?.(
-        `[${RECIPES_ROUTE_FILTER_CHIP_ATTR}]`
-        + `[data-filter-kind="${focusedFilterChip.kind}"]`
-        + `[data-filter-value="${focusedFilterChip.value}"]`,
-      ) as HTMLElement | null | undefined;
-      if (
-        chip?.getAttribute?.('data-filter-kind') === focusedFilterChip.kind
-        && chip.getAttribute('data-filter-value') === focusedFilterChip.value
-      ) {
-        chip.focus?.({ preventScroll: true });
-      }
+    } else if (focusedFilter === 'trigger' || focusedFilter === 'pack') {
+      (recipeFilterControl(focusedFilter) ?? routeRoot.querySelector?.<HTMLElement>(`[${RECIPES_ROUTE_SEARCH_ATTR}]`))
+        ?.focus({ preventScroll: true });
+    } else if (focusedMenuId) {
+      restoreMenuFocus();
     } else if (focusedPagerDirection !== null) {
       const findEnabledPagerControl = (
         direction: 'previous' | 'next',
@@ -3780,14 +3903,8 @@ export const bootstrapRecipesRoute = (
         target = routeRoot.querySelector?.(
           `[${RECIPES_ROUTE_SEARCH_ATTR}]`,
         ) as HTMLElement | null;
-      } else if (pending.kind === 'filter' && pending.id !== null) {
-        const [kind, value] = pending.id.split('\u0000', 2);
-        target = Array.from(routeRoot.querySelectorAll?.(
-          `[${RECIPES_ROUTE_FILTER_CHIP_ATTR}]`,
-        ) ?? []).find((candidate) =>
-          candidate.getAttribute('data-filter-kind') === kind
-          && candidate.getAttribute('data-filter-value') === value,
-        ) as HTMLElement | undefined ?? null;
+      } else if (pending.kind === 'filter' && (pending.id === 'trigger' || pending.id === 'pack')) {
+        target = recipeFilterControl(pending.id) ?? null;
       } else if (
         pending.kind === 'pager'
         && (pending.id === 'previous' || pending.id === 'next')
@@ -4215,6 +4332,7 @@ export const bootstrapRecipesRoute = (
     }
     if (listPreview === null) return;
     rememberRecipeList(recipeId);
+    previewReturn = { id: recipeId, scroll: readListScroll(scrollRoot) };
     const actionKind = classifyRecipeAction(entry.recipe);
     const packRefs = recipePackRefs(entry.recipe);
     const runState = runnability?.get(recipeId);
@@ -4371,7 +4489,17 @@ export const bootstrapRecipesRoute = (
     host: opts.root,
     document: doc,
     scrollRoot,
-    onOpen: (recipeId) => openRecipe(recipeId),
+    onOpen: (recipeId) => {
+      previewReturn = null;
+      openRecipe(recipeId);
+    },
+    restoreOnClose: () => {
+      const origin = previewReturn;
+      previewReturn = null;
+      if (origin === null) return;
+      restoreListScroll(scrollRoot, origin.scroll);
+      focusListTarget(listMenu(`recipe:${origin.id}`)?.querySelector('summary') ?? listFocusTarget(origin.id));
+    },
   });
 
   /** D-222 §2.3 — the five defaulted-primitive-only recipes have no first-
@@ -4596,6 +4724,7 @@ export const bootstrapRecipesRoute = (
       ...(opts.schedulesListCaller !== undefined
         ? { schedulesList: opts.schedulesListCaller }
         : {}),
+      ...(opts.workingDaySchedulePreview ? { workingDaySchedulePreview: opts.workingDaySchedulePreview } : {}),
       ...(opts.schedulesCreateCaller !== undefined
         ? { schedulesCreate: opts.schedulesCreateCaller }
         : {}),
@@ -4812,6 +4941,10 @@ export const bootstrapRecipesRoute = (
     const connectionSlots = opts.recipeConnectionsCaller === undefined
       ? undefined
       : await opts.recipeConnectionsCaller({ recipe_id }).then((read) => read.slots, () => undefined);
+    // D-410 slice 4a — a recipe that declares an AI automation asks where its AI runs; a read that fails asks none.
+    const aiModels = mode !== 'settings' && opts.aiAutomationModels !== undefined && aiAutomationUsesModel(recipeAiAutomationWorks(entry.recipe))
+      ? await opts.aiAutomationModels().then((choices) => choices, () => undefined)
+      : undefined;
     // Left, or another form opened, meanwhile.
     if (disposed || dishFormHandle !== null) return;
     const recordRefSearch = recordRefSearchFor(entry.recipe);
@@ -4833,6 +4966,7 @@ export const bootstrapRecipesRoute = (
       ...(opts.mailboxCallers !== undefined ? { mailboxes: opts.mailboxCallers } : {}),
       ...(opts.browserCallers !== undefined ? { browsers: opts.browserCallers } : {}),
       ...(connectionSlots !== undefined ? { connectionSlots } : {}),
+      ...(aiModels !== undefined ? { aiModels } : {}),
       onCreated: (made, scheduleError) => {
         pendingDishFocus = made.dish_id;
         if (scheduleError !== null && !disposed) {
@@ -5490,33 +5624,15 @@ export const bootstrapRecipesRoute = (
       void ensureCarrierRefs(true);
       return;
     }
-    if (action === 'filter-set') {
-      const kind = target.getAttribute('data-filter-kind');
-      const raw = target.getAttribute('data-filter-value') ?? '__all__';
-      const next = raw === '__all__' ? null : raw;
-      // Single-select per dimension; clicking the active chip clears it.
-      if (kind === 'pack') {
-        recipeFilter = { ...recipeFilter, pack: recipeFilter.pack === next ? null : next };
-      } else {
-        recipeFilter = { ...recipeFilter, trigger: recipeFilter.trigger === next ? null : next };
-      }
-      recipePage = 1;
-      resetWorkspaceScroll();
-      rememberRecipeList();
-      render();
-      return;
-    }
     if (action === 'recipe-page') {
       const nextPage = Number(target.getAttribute('data-page'));
-      if (Number.isInteger(nextPage) && nextPage > 0) {
+      if (!target.hasAttribute?.('disabled') && Number.isInteger(nextPage) && nextPage > 0 && nextPage !== recipePage) {
+        target.focus?.({ preventScroll: true });
         recipePage = nextPage;
         resetWorkspaceScroll();
-        rememberRecipeList();
         render();
-        if (workspaceList() === null) {
-          const section = routeRoot.querySelector?.<HTMLElement>(`[${RECIPES_ROUTE_SECTION_ATTR}="recipes"]`);
-          section?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
-        }
+        revealRecipePageStart();
+        rememberRecipeList();
       }
       return;
     }
@@ -5527,7 +5643,9 @@ export const bootstrapRecipesRoute = (
     }
     if (action === 'preview-recipe') {
       const recipeId = target.getAttribute(RECIPES_ROUTE_RECIPE_ID_ATTR);
-      if (recipeId !== null) previewRecipe(recipeId, target);
+      const menu = target.closest?.<HTMLDetailsElement>(`details[${RECIPES_ROUTE_MENU_ATTR}]`);
+      if (menu) menu.open = false;
+      if (recipeId !== null) previewRecipe(recipeId, menu?.querySelector('summary') ?? target);
       return;
     }
     if (action === 'close-workspace-preview') {
@@ -5639,6 +5757,7 @@ export const bootstrapRecipesRoute = (
       // control saying something the device is not doing.
       const setter = opts.displayPrefsSetCaller;
       if (setter === undefined) return;
+      focusListTarget(target);
       const next = !displayMode;
       displayMode = next;
       render();
@@ -5652,7 +5771,15 @@ export const bootstrapRecipesRoute = (
       // needs a live user activation, and awaiting anything first spends it —
       // the request then rejects and the panel silently never enlarges.
       const host = target.closest?.(`[${RECIPE_RESULT_HOST_ATTR}]`) ?? null;
-      if (host !== null) void toggleResultFullscreen(host, domFullscreenApi(doc));
+      if (host === null) return;
+      const api = domFullscreenApi(doc);
+      const menu = host.querySelector?.<HTMLDetailsElement>('.recipes-result-header details');
+      const summary = menu?.querySelector<HTMLElement>('summary');
+      if (menu) menu.open = false;
+      if (api.current() !== host) focusListTarget(summary);
+      void toggleResultFullscreen(host, api).then(outcome => {
+        if (outcome === 'exited') focusListTarget(summary);
+      });
       return;
     }
     if (action === 'toggle-auto-run:on' || action === 'toggle-auto-run:off') {
@@ -5738,11 +5865,30 @@ export const bootstrapRecipesRoute = (
     // Run-modal inputs are owned by the shared RunModal's own delegation.
   };
 
+  const onFilterChange = (ev: Event): void => {
+    const select = ev.target as HTMLSelectElement | null;
+    const kind = select?.getAttribute?.(RECIPES_ROUTE_FILTER_ATTR);
+    if (kind !== 'trigger' && kind !== 'pack') return;
+    recipeFilter = { ...recipeFilter, [kind]: select?.value || null };
+    recipePage = 1;
+    resetWorkspaceScroll();
+    render();
+    revealRecipePageStart();
+    rememberRecipeList();
+  };
+
   const onKeyDown = (ev: Event): void => {
     const event = ev as KeyboardEvent;
     const target = event.target as HTMLElement | null;
     if (target === null || typeof target.closest !== 'function' || event.defaultPrevented || event.isComposing) return;
     const index = workspaceList();
+    const menu = target.closest<HTMLDetailsElement>(`details[${RECIPES_ROUTE_MENU_ATTR}][open]`);
+    if (event.key === 'Escape' && menu) {
+      menu.open = false;
+      menu.querySelector('summary')?.focus();
+      event.preventDefault();
+      return;
+    }
     if (event.key === 'Escape' && workspaceRecipeId !== null
       && (index?.contains(target) || workspacePreview()?.contains(target))) {
       event.preventDefault();
@@ -5752,12 +5898,11 @@ export const bootstrapRecipesRoute = (
     const card = target.closest(
       `[${RECIPES_ROUTE_RECIPE_CARD_ATTR}]`,
     ) as HTMLElement | null;
-    // Buttons/links keep their native keyboard contract. This branch is only
-    // the focusable card body: Space previews, Enter enters durable detail.
-    if (card === null || card !== target) return;
+    // The desktop index owns its row shortcuts. Compact row controls use native activation.
+    if (card === null || card !== target || !index?.contains(card)) return;
     const recipeId = card.getAttribute(RECIPES_ROUTE_RECIPE_CARD_ATTR);
     if (recipeId === null) return;
-    if (index?.contains(card) && !event.altKey && !event.ctrlKey && !event.metaKey
+    if (!event.altKey && !event.ctrlKey && !event.metaKey
       && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault();
       const next = (event.key === 'ArrowDown' ? card.nextElementSibling : card.previousElementSibling) as HTMLElement | null;
@@ -5777,7 +5922,10 @@ export const bootstrapRecipesRoute = (
   // the document on every change.
   const onFullscreenChange = (): void => {
     const host = routeRoot.querySelector?.(`[${RECIPE_RESULT_HOST_ATTR}]`) ?? null;
-    if (host !== null) syncResultFullscreenChrome(routeRoot, host, domFullscreenApi(doc));
+    if (host === null) return;
+    const api = domFullscreenApi(doc);
+    syncResultFullscreenChrome(routeRoot, host, api);
+    if (api.current() === host) focusListTarget(host.querySelector<HTMLElement>('.recipes-result-fullscreen-exit'));
   };
   // ⚠ `doc` and not the global: this route mounts headless in tests against a
   // fake document, and a bare `document` reference throws before a single
@@ -5800,6 +5948,7 @@ export const bootstrapRecipesRoute = (
 
   routeRoot.addEventListener('click', onClick);
   routeRoot.addEventListener('input', onInput);
+  routeRoot.addEventListener('change', onFilterChange);
   routeRoot.addEventListener('keydown', onKeyDown);
   desktopMedia?.addEventListener?.('change', onDesktopMediaChange);
 
@@ -5859,6 +6008,7 @@ export const bootstrapRecipesRoute = (
     );
   }
 
+  if (resultPanel !== null) resetResultFilterStates(resultPanel.result);
   startRefresh();
 
   return {
@@ -5890,6 +6040,15 @@ export const bootstrapRecipesRoute = (
       selectedRecipeId !== null && resultPanel?.route_recipe_id === selectedRecipeId
         ? resultPanel
         : null,
+    captureRunReviewResult: (recipeId, runId) => {
+      const panel = resultPanel;
+      if (disposed || panel === null || panel !== paintedResultPanel
+        || selectedRecipeId !== recipeId || panel.route_recipe_id !== recipeId
+        || panel.result.run_id !== runId || panel.result.awaiting_approval === true) return undefined;
+      // The panel holds the server response. Unsaved edits stay in the view's
+      // editor state and are discarded only after the leave guard accepts.
+      return { panel, scroll: readListScroll(scrollRoot) };
+    },
     resultFilterKeys: () => [...resultFilterStates.keys()],
     resultGridKeys: () => {
       const panel = resultPanel;
@@ -5961,6 +6120,7 @@ export const bootstrapRecipesRoute = (
       resultObjectUrls.clear();
       routeRoot.removeEventListener('click', onClick);
       routeRoot.removeEventListener('input', onInput);
+      routeRoot.removeEventListener('change', onFilterChange);
       routeRoot.removeEventListener('keydown', onKeyDown);
       desktopMedia?.removeEventListener?.('change', onDesktopMediaChange);
       // ⛔ The one listener not on routeRoot. Discarding the root drops the

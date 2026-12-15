@@ -127,8 +127,7 @@ export interface StoragePurgePreview {
   bytes?: number;
   oldest_at?: number;
   newest_at?: number;
-  /** Items from before the cutoff that stay: a file something still uses, a calendar row that stands
-   *  for its whole series. Absent when none do. */
+  /** Items from before the cutoff that stay, including owner-kept runs. Absent when none do. */
   kept?: number;
   /** Received files from before the cutoff that stay because Recued holds their only copy: the owner
    *  uploaded them, was sent them through a drop link, or a tool made them (the owner, 2026-11-27,
@@ -164,6 +163,8 @@ export interface StoragePurgeRunResult {
   /** Items left because something else still points at them (a Records row another row restricts, a
    *  file a conversation took up or a read held while the purge ran). */
   blocked: number;
+  /** Runs before the cutoff kept out of deletion by an owner's keep. */
+  kept?: number;
   /** Bytes freed inside the database file, where the kind accounts them; a received file's, on the disk. */
   bytes_freed?: number;
   /** A mailbox's purge: the attachments deleted with its messages, those left because a conversation

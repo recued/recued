@@ -1698,6 +1698,7 @@ describe('D-201 Slices 1 / 5A / 5B2B / 7D / 7E / 8A / 8G webhook control-plane R
       'webhook.ingress.registration.reconcile',
       'webhook.ingress.enable',
       'webhook.ingress.disable',
+      'webhook.delivery.expectation.set',
       'webhook.ingress.door.set',
       'webhook.ingress.strays.dismiss',
       'webhook.ingress.test.deliver',

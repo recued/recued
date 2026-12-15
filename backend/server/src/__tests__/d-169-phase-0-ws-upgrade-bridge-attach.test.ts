@@ -352,6 +352,19 @@ describe('D-169 P0 follow-on - WS upgrade bridgeRegistry.attach', () => {
     expect(bridgeRegistry.list()).toEqual([]);
   });
 
+  it('hands off a selected passage between a paired Bridge and webclient over the owner socket', async () => {
+    const { ws: bridge } = await connectStructured('bridge', 'Research bridge', 'research-bridge-device');
+    const { ws: webclient } = await connectStructured('webclient', 'Research browser', 'research-webclient-device');
+    const clip = { text: 'Two-year warranty.', title: 'Supplier terms', url: 'https://supplier.example/terms' };
+    const staged = await rpcCall(bridge, 'stage-selection', 'bridge.noteClip.stage', clip);
+    expect(staged.error).toBeUndefined();
+    expect(staged.result).toEqual({ id: expect.stringMatching(/^[a-f0-9]{32}$/u) });
+    const { id } = staged.result as { id: string };
+    const opened = await rpcCall(webclient, 'take-selection', 'bridge.noteClip.take', { id });
+    expect(opened.error).toBeUndefined();
+    expect(opened.result).toEqual({ clip });
+  });
+
   it('does not attach a structured client_kind=cli upgrade', async () => {
     const { ws } = await connectStructured('cli', 'CLI');
     expect(ws.readyState).toBe(WebSocket.OPEN);

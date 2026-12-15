@@ -45,16 +45,24 @@
 
 import type {
   Checkpoint,
+  Commit,
   ConnectionOperationProfile,
   ConnectionRow,
   IngredientManifest,
   OperationSpec,
   RecipeDefinition,
 } from '@recued/contracts';
+import Database from 'better-sqlite3';
 import type { ConnectionAdapterStore } from '@recued/ingredients';
-import type { PreflightAskContext } from '@recued/gateway';
+import { createPreflightAnswerHandler, PREFLIGHT_HANDLER_KIND, type PreflightAskContext } from '@recued/gateway';
+import {
+  createAskStore, createNotificationBlock, createNotificationSettingsStore, createUiChannel,
+  type PendingAsk, type NotificationSettings,
+} from '@recued/notification';
 import {
   createAuditLogStore,
+  createCheckpointStore,
+  createCommitStore,
   createInMemoryCollection,
   type ActivityEntry,
   type AuditEntry,
@@ -71,6 +79,15 @@ import { createPreflightResumer } from '../preflight-resumer.js';
 import { createManifestRegistry } from '../manifest-loader.js';
 import { createRecipeStore } from '../recipe-store.js';
 import { createInMemoryConnectionOperationProfileStore } from '../connection-operation-profile.js';
+import { createConnectionStore } from '../storage/connection-store.js';
+import { createSQLiteCollection } from '../sqlite-collection.js';
+import { createGatedActionStore, type GatedActionRecord } from '../gated-action-store.js';
+import { createCheckpointRetention } from '../checkpoint-retention.js';
+import { createApprovalRecovery } from '../approval-recovery.js';
+import { makeExecutionFeedHandlers } from '../execution-feed-handler.js';
+import { ensureMemorySchema } from '../memory-schema.js';
+import { sweepAwaitingCheckpoints } from '../preflight-boot-sweep.js';
+import type { WsClient } from '../ws-server.js';
 
 const CATALOG_SLUG = 'pub/cat';
 // `OP_KEY` is the operation map KEY the recipe step names (`input.operation`);
@@ -305,6 +322,163 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+});
+
+const DAY = 86_400_000;
+const owner: WsClient = { instance_id: 'owner-client' } as WsClient;
+
+const recoveryFixture = async (db: Database.Database) => {
+  const recipe = driftRecipe('approval-recovery-fixture');
+  const manifest = catalogManifest();
+  manifest.output = {};
+  manifest.operations!.create_ticket = { operation_id: 'pub/cat.create_ticket', risk_tier: 'write', approval: 'always' };
+  manifest.operations![OP_KEY] = { operation_id: OP_ID, risk_tier: 'write', approval: 'always' };
+  manifest.surfaces!.api!.executes.create_ticket = { kind: 'rest', method: 'POST', path_template: '/tickets' };
+  manifest.surfaces!.api!.executes[OP_KEY] = { kind: 'rest', method: 'POST', path_template: '/notify' };
+  recipe.steps = [
+    { id: 'create_ticket', ingredient: CATALOG_SLUG, connection: CONN_A, input: { operation: 'create_ticket' } },
+    { id: GATED_STEP, ingredient: CATALOG_SLUG, connection: CONN_A, input: {
+      operation: OP_KEY, args: { 'body.ticket_id': '{{step.create_ticket.result.id}}' },
+    } },
+  ];
+  const { deps } = setup(recipe, { [CONN_A]: { allowed_operations: ['create_ticket', OP_KEY] } });
+  const connection = (await connectionRowStore().get('api', CONN_A))!;
+  const connections = createConnectionStore(db);
+  connections.upsert(connection);
+  deps.connectionStore = connections;
+  deps.executorConfig.connectionStore = connections;
+  deps.executorConfig.manifests.register(manifest);
+  const audit = createAuditLogStore(createSQLiteCollection<AuditEntry>(db, 'audit_entries'),
+    createSQLiteCollection<ActivityEntry>(db, 'activities'));
+  ensureMemorySchema(db);
+  const checkpoints = createCheckpointStore(createSQLiteCollection<Checkpoint>(db, 'checkpoints'));
+  const commits = createCommitStore(createSQLiteCollection<Commit>(db, 'commits'));
+  const actions = createGatedActionStore(createSQLiteCollection<GatedActionRecord>(db, 'actions'));
+  const asks = createAskStore(createSQLiteCollection<PendingAsk>(db, 'pending_asks'));
+  let at = Date.now();
+  const now = () => at;
+  const notifier = createNotificationBlock({
+    askStore: asks, channels: [createUiChannel({ busSink: () => {} })],
+    settingsStore: createNotificationSettingsStore(createInMemoryCollection<NotificationSettings>()),
+    now,
+  });
+  Object.assign(deps, {
+    auditLog: audit, checkpointStore: checkpoints, commitStore: commits, gatedActionStore: actions, preflightNotifier: notifier,
+  });
+  const resumer = createPreflightResumer({ auditLog: audit, getExecuteDeps: () => deps, gatedActionStore: actions });
+  notifier.registerAskHandler(PREFLIGHT_HANDLER_KIND, createPreflightAnswerHandler({ checkpointStore: checkpoints, resumer }));
+  const recovery = createApprovalRecovery({ auditLog: audit, checkpointStore: checkpoints, actions, notifier, execute: deps, now });
+  const { handlers } = makeExecutionFeedHandlers({
+    db, auditLog: audit, checkpointStore: checkpoints, commitStore: commits, gatedActionStore: actions,
+    approvalRecovery: recovery, serverInstanceId: 'server-test-1',
+  })!;
+  const request = (run_id: string) => handlers['execution.approval.request_again']({ run_id }, owner);
+  const detail = async (run_id: string) => (await handlers['execution.get']({ run_id }, owner)).run;
+  const answer = (ask_id: string) => notifier.submitAnswer({ ask_id, option: 'approve', via: 'ui' });
+  const retention = createCheckpointRetention({
+    checkpointStore: checkpoints, auditLog: audit, commitStore: commits, gatedActionStore: actions,
+    askHooks: notifier, config: () => ({ staleAfterDays: 1 }), now,
+  });
+  const advance = (ms: number) => { at += ms; };
+  fetchMock.mockResolvedValue(jsonResponse({ id: 'ticket-17' }));
+  const started = await handleExecute(deps, {
+    recipe_id: recipe.recipe_id, trigger_source: 'manual',
+    execution_source: { channel: 'user', actor: 'user_self', user_id: 'owner', client_token_id: 'owner-client' },
+  });
+  expect(started.errors).toEqual([]);
+  const [checkpoint] = await checkpoints.list();
+  expect(checkpoint?.gated_step_id).toBe('create_ticket');
+  const originalId = checkpoint!.run_id;
+  const firstAsk = (await audit.get(originalId))!.ask_id!;
+  await answer(firstAsk);
+  const held = (await audit.get(originalId))!;
+  expect(held).toMatchObject({ commit_status: 'awaiting_approval', checkpoint_id: expect.any(String), ask_id: expect.any(String) });
+  expect(held.ask_id).not.toBe(firstAsk);
+  expect((await checkpoints.get(held.checkpoint_id!))?.step_state[GATED_STEP])
+    .toEqual({ input: { 'body.ticket_id': 'ticket-17' } });
+  expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/tickets']);
+  advance(DAY + 1_000);
+  expect(await retention.run()).toMatchObject({ expired: 1, failed: 0, recoverable_run_ids: [originalId] });
+  expect(await notifier.getAsk(held.ask_id!)).toMatchObject({ status: 'handled' });
+  expect((await actions.getByCheckpoint(held.checkpoint_id!))?.status).toBe('cancelled');
+  expect(await detail(originalId)).toMatchObject({
+    audit: { status: 'failed' },
+    approval_recovery: { state: 'available', step_id: GATED_STEP },
+  });
+  return { request, detail, answer, originalId, held, notifier, actions, audit, checkpoints, retention, advance, deps, connections, connection };
+};
+
+describe('expired recipe approval recovery', () => {
+  it('asks once on concurrent requests, resumes with the original ticket, and keeps both run outcomes', async () => {
+    const db = new Database(':memory:');
+    try {
+      const f = await recoveryFixture(db);
+      await f.answer(f.held.ask_id!);
+      const [continued, repeated] = await Promise.all([f.request(f.originalId), f.request(f.originalId)]);
+      expect(repeated).toEqual(continued);
+      expect(continued.ask_id).toBeDefined();
+      expect(continued.ask_id).not.toBe(f.held.ask_id);
+      expect(await f.notifier.listUnresolvedAsks()).toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await Promise.all([f.answer(continued.ask_id!), f.answer(continued.ask_id!)]);
+      expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/tickets', '/notify']);
+      expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({ ticket_id: 'ticket-17' });
+      expect(await f.detail(f.originalId)).toMatchObject({
+        audit: { status: 'failed' },
+        approval_recovery: { state: 'requested', run_id: continued.run_id },
+        errors: [expect.objectContaining({ code: 'RECIPE_APPROVAL_TIMEOUT' })],
+      });
+      expect(await f.detail(continued.run_id)).toMatchObject({
+        audit: { status: 'succeeded' }, recovered_from_run_id: f.originalId,
+      });
+      await expect(f.request(f.originalId)).resolves.toEqual({ run_id: continued.run_id });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('repairs interrupted publication and refuses the saved action if its account changes', async () => {
+    const db = new Database(':memory:');
+    try {
+      const f = await recoveryFixture(db);
+      const ask = vi.spyOn(f.notifier, 'ask').mockRejectedValueOnce(new Error('notification store unavailable'));
+      await expect(f.request(f.originalId)).rejects.toThrow('notification store unavailable');
+      expect(await f.notifier.listUnresolvedAsks()).toEqual([]);
+      await sweepAwaitingCheckpoints({
+        checkpointStore: f.checkpoints, auditLog: f.audit, notifier: f.notifier, gatedActionStore: f.actions,
+        listUnresolvedAsks: () => f.notifier.listUnresolvedAsks(),
+      });
+      const continued = await f.request(f.originalId);
+      expect(continued.ask_id).toBeDefined();
+      expect(await f.notifier.listUnresolvedAsks()).toHaveLength(1);
+      expect(ask).toHaveBeenCalledTimes(2);
+      f.connections.upsert({ ...f.connection, config_json: JSON.stringify({ base_url: 'https://other.example.test' }) });
+      await f.answer(continued.ask_id!);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(await f.detail(continued.run_id)).toMatchObject({
+        audit: { status: 'failed' },
+        errors: [expect.objectContaining({ message: expect.stringContaining('changed after recovery was requested') })],
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('removes unused saved state after its recovery window and leaves the timeout record', async () => {
+    const db = new Database(':memory:');
+    try {
+      const f = await recoveryFixture(db);
+      f.advance(DAY);
+      await expect(f.request(f.originalId)).rejects.toMatchObject({ status: 409 });
+      expect(await f.retention.run()).toMatchObject({ garbage_collected: 1 });
+      expect(await f.checkpoints.list()).toEqual([]);
+      expect(await f.detail(f.originalId)).not.toHaveProperty('approval_recovery');
+      expect((await f.detail(f.originalId)).audit.status).toBe('failed');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe('D-165 op-identity binding — backend connection-drift E2E', () => {

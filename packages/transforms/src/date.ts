@@ -118,6 +118,22 @@ export const date_add: TransformFn = (p, ctx) => {
   return Number.isNaN(next.getTime()) ? null : next.toISOString();
 };
 
+/** Closest occurrence of an ISO day on a fixed-day schedule within inclusive bounds. */
+export const date_align: TransformFn = (p) => {
+  const day = typeof p.date === 'string' ? calendarDayMs(p.date) : null;
+  const min = p.min === undefined ? -Infinity : typeof p.min === 'string' ? calendarDayMs(p.min) : null;
+  const max = p.max === undefined ? Infinity : typeof p.max === 'string' ? calendarDayMs(p.max) : null;
+  const interval = finiteNumber(p.interval_days);
+  if (day === null || min === null || max === null || min > max || interval === null
+    || !Number.isSafeInteger(interval) || interval < 1) return null;
+  const period = interval * DAY_MS;
+  const aligned = day < min ? day + Math.ceil((min - day) / period) * period
+    : day > max ? day + Math.floor((max - day) / period) * period : day;
+  if (aligned < min || aligned > max || !Number.isFinite(new Date(aligned).getTime())) return null;
+  const result = new Date(aligned).toISOString().slice(0, 10);
+  return calendarDayMs(result) === aligned ? result : null;
+};
+
 /** Parses a date input (ISO string, unix-ms number, or any value the
  *  JS `Date` constructor accepts) into unix-ms. Returns null when the
  *  input is unparseable. Matches `Date.parse()` semantics — the
@@ -185,6 +201,7 @@ export const is_future: TransformFn = (p, ctx) => {
 };
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 /** The zone a step names in `time_zone`: `''` when it names none, `null` when
  *  it names one the platform does not know — a typo, or a Windows name such as
@@ -199,13 +216,14 @@ const zoneParam = (v: unknown): string | null => {
 interface WallClock {
   readonly year: number; readonly month: number; readonly day: number;
   readonly hour: number; readonly minute: number; readonly second: number;
+  readonly weekday: number;
 }
 
 const utcWallClock = (ms: number): WallClock => {
   const d = new Date(ms);
   return {
     year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(),
-    hour: d.getUTCHours(), minute: d.getUTCMinutes(), second: d.getUTCSeconds(),
+    hour: d.getUTCHours(), minute: d.getUTCMinutes(), second: d.getUTCSeconds(), weekday: d.getUTCDay(),
   };
 };
 
@@ -217,7 +235,7 @@ const wallClockAt = (ms: number, zone: string): WallClock => {
   const d = new Date(ms);
   return {
     year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(),
-    hour: d.getHours(), minute: d.getMinutes(), second: d.getSeconds(),
+    hour: d.getHours(), minute: d.getMinutes(), second: d.getSeconds(), weekday: d.getDay(),
   };
 };
 
@@ -231,7 +249,8 @@ const formatWallClock = (c: WallClock, fmt: string): string =>
     .replace('DD', pad2(c.day))
     .replace('HH', pad2(c.hour))
     .replace('mm', pad2(c.minute))
-    .replace('ss', pad2(c.second));
+    .replace('ss', pad2(c.second))
+    .replace('dddd', WEEKDAYS[c.weekday]);
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/u;
 

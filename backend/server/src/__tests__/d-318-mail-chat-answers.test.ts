@@ -45,6 +45,7 @@ import {
   MAIL_CHAT_ANSWER_KEEP_MS,
   MAIL_CHAT_ANSWER_RETRY_MS,
   mailChatAnswerBody,
+  MAIL_CHAT_DRAFT_THREAD_HELD_LINE,
   mailChatAnswerReferences,
   mailChatAnswerSubject,
   sendAfterContinuation,
@@ -991,6 +992,37 @@ describe('the answer’s text', () => {
       .toBe('(In Recued with this answer: chart.png.)');
     expect(mailChatAnswerBody({ content: '  ' }, null)).toBe('');
     expect(mailChatAnswerSubject(`ask: ${'x'.repeat(2_000)}`).length).toBeLessThanOrEqual(900);
+  });
+
+  // D-412 (the owner: "Email door lookups: yes and reply draft too") — a reply draft's answer says where to review and
+  //   save it: in the conversation in Recued, since an emailed "Save" would be a new request on this door.
+  it('ends a reply draft with where to review and save it, in the conversation in Recued', () => {
+    const draft = { slug: 'gmail', record_id: 'mail:1', from: 'Anna Keller <anna@example.com>', subject: 'Lease renewal',
+      received_at: 30, original_message_id: '<offer@example.test>', conversation: { thread_id: 'T', incarnation: 'enrolled:gmail' } };
+    expect(mailChatAnswerBody({ content: 'Two years works for me.', mail_reply_draft: draft, session_id: 'mail:chat:c1' },
+      'https://home.example/')).toBe('Two years works for me.\n\nA reply to “Lease renewal” from Anna Keller <anna@example.com>. '
+      + 'To review and send it, open this conversation in Recued and choose Save as reply draft: '
+      + 'https://home.example/#chat/session/mail%3Achat%3Ac1');
+    // Not a reply draft: nothing added.
+    expect(mailChatAnswerBody({ content: 'Done.', session_id: 'mail:chat:c1' }, 'https://home.example/')).toBe('Done.');
+  });
+
+  // D-410 slice 3 — one worker per thread (§7, §15.4): an email one of the owner's AI automations works gets no reply
+  //   draft by email; the answer says where its case is.
+  it('offers no reply draft for an email an AI automation works, and says why', () => {
+    const draft = { slug: 'gmail', record_id: 'mail:1', from: 'Anna Keller <anna@example.com>', subject: 'Lease renewal',
+      received_at: 30, original_message_id: '<offer@example.test>', conversation: { thread_id: 'T', incarnation: 'enrolled:gmail' } };
+    const asked: Array<{ slug: string; record_id: string }> = [];
+    const held = (ref: { slug: string; record_id: string }) => { asked.push(ref); return ref.record_id === 'mail:1'; };
+    expect(mailChatAnswerBody({ content: 'Two years works for me.', mail_reply_draft: draft, session_id: 'mail:chat:c1' },
+      'https://home.example/', held)).toBe(`Two years works for me.${MAIL_CHAT_DRAFT_THREAD_HELD_LINE}`);
+    expect(asked).toEqual([{ slug: 'gmail', record_id: 'mail:1' }]);
+    // Another email's draft is offered as before.
+    expect(mailChatAnswerBody({ content: 'Fine.', mail_reply_draft: { ...draft, record_id: 'mail:2' }, session_id: 'mail:chat:c1' },
+      'https://home.example/', held)).toContain('choose Save as reply draft');
+    // An answer with no draft does not ask.
+    expect(mailChatAnswerBody({ content: 'Done.', session_id: 'mail:chat:c1' }, 'https://home.example/', held)).toBe('Done.');
+    expect(asked).toHaveLength(2);
   });
 });
 

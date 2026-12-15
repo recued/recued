@@ -19,18 +19,33 @@
  *  instance — no cloud sync (D-097/D-102).
  */
 
+import type { RunDecisionStore } from './storage/run-decision-store.js';
 import {
+  AI_AUTOMATION_AUTO_SET_BY_SWITCH,
+  AI_AUTOMATION_PRICE_SOURCE_SET_BY_TRY,
+  aiAutomationKeepingAuto,
+  aiAutomationKeepingPriceSource,
+  type AiAutomationAuto,
   DISH_ID_PREFIX,
   DISH_GROUP_ID_PREFIX,
+  isWorkflowEntry,
+  newDishAiAutomation,
+  parseDishAiAutomation,
   RpcError,
   type Dish,
+  type DishAiAutomation,
   type DishGroup,
   type DishLastRun,
+  type DishListRow,
   type DishRunRow,
   type DishWebhookDoorChange,
+  type AiAutomationPriceSource,
+  type WorkflowEntry,
   type HandlerSlice,
+  type RecipeDefinition,
   type ServerRpcRegistry,
 } from '@recued/contracts';
+import { canonicalJsonString } from '@recued/recipes';
 import { estimateSize, type StorageGate } from '@recued/storage-gate';
 import type { AuditLogStore } from '@recued/storage';
 import type { DishStore } from './dish-store.js';
@@ -40,12 +55,17 @@ import type { DishAutomation } from './dish-automation.js';
 import type { UnattendedSettingsGate } from './unattended-settings-gate.js';
 import type { WsClient } from './ws-server.js';
 import { readConnectionChoices } from './run-connection-choice.js';
+import { changeDishGroupInEditor, readDishGroupEditor } from './dish-group-editor.js';
 
 export interface DishHandlerDeps {
   store: DishStore;
+  /** D-410 ruling 22, step 3b — who let each held action of a run through: `dishes.history` hands each run's to the
+   *  dish's History. Absent ⇒ its rows carry none. */
+  runDecisions?: Pick<RunDecisionStore, 'forChains'>;
   /** D-179 P3 — dish groups. Absent ⇒ `dish_groups.*` and dish
    *  `group_id` bindings fail closed (`not_configured`). */
   groupStore?: DishGroupStore;
+  groupRecipeOf?: (recipe_id: string) => RecipeDefinition | null;
   /** Continuity snapshots — cleared on dish delete so a re-minted
    *  dish never inherits a dead instance's prior-run state. */
   contextStore?: DishContextStore;
@@ -98,7 +118,45 @@ export interface DishHandlerDeps {
   browserSettingsOf?: (recipe_id: string) => { readonly keys: readonly string[]; readonly variables: Readonly<Record<string, unknown>> } | null;
   /** D-402 slice H3c — the browsers paired now, by lasting id (routing's `listBrowsers`). Late-bound. */
   pairedBrowsers?: () => ReadonlyArray<{ readonly browser_id: string }>;
+  /** D-410 slice 3 — does the recipe declare D-410 support (`recipeDeclaresAiAutomation`)? A new dish of one starts
+   *  as an AI automation, switched over (ruling 15); a dish of any other recipe is refused one. Late-bound by the
+   *  websocket server. Absent ⇒ no recipe does. */
+  recipeAiAutomation?: (recipe_id: string) => boolean;
+  /** A Discord recipe may run by hand. Background intake needs a separate grant for its channel. */
+  recipeDiscordMessages?: (recipe_id: string) => boolean;
+  /** D-410 slice 3 — a dish deleted takes its AI automation's cases with it (D-403). Late-bound. */
+  forgetAiAutomation?: (dish_id: string) => void;
+  /** D-410 slice 10, part 4 — a save switched an AI automation back to today's rules while its Auto was on: Auto went off
+   *  with it, so its learned rules end as Turn off Auto ends them (ruling 24). Late-bound. */
+  aiAutomationAutoEnded?: (dish_id: string) => void;
 }
+
+/** D-410 slice 3 — a dish's AI automation from a caller: refused for a recipe that does not declare support, and
+ *  read through the contracts' closed parse. D-410 part 5e — its price source kept as the dish holds it (`stored`): set
+ *  only by trying it (`setDishPriceSource`), never by a save. */
+const requireDishAiAutomation = (
+  deps: DishHandlerDeps, recipe_id: string, value: unknown, stored: DishAiAutomation | undefined,
+): DishAiAutomation => {
+  if (deps.recipeAiAutomation?.(recipe_id) !== true) {
+    throw new RpcError('bad_request', 'This recipe does not support an AI automation.', 400);
+  }
+  const parsed = parseDishAiAutomation(value);
+  if (!parsed.ok) throw new RpcError('bad_request', parsed.reason, 400);
+  const kept = aiAutomationKeepingPriceSource(parsed.value, stored);
+  if (kept === null) throw new RpcError('bad_request', AI_AUTOMATION_PRICE_SOURCE_SET_BY_TRY, 400);
+  // D-410 slice 10, part 4 — and its Auto as the dish holds it: set only by Auto's switch, ended by Turn off Auto, and
+  // gone when the save switches it back to today's rules.
+  const withAuto = aiAutomationKeepingAuto(kept, stored);
+  if (withAuto === null) throw new RpcError('bad_request', AI_AUTOMATION_AUTO_SET_BY_SWITCH, 400);
+  if (!deps.recipeDiscordMessages?.(recipe_id)) {
+    if (withAuto.discord_channel_id) throw new RpcError('bad_request', 'This recipe does not read Discord messages.', 400);
+    return withAuto;
+  }
+  const { discord_since: _untrusted, discord_channel_id, ...rest } = withAuto;
+  if (!withAuto.switched_over || !discord_channel_id) return { ...rest, switched_over: false };
+  const since = stored?.switched_over && stored.discord_channel_id === discord_channel_id ? stored.discord_since : undefined;
+  return { ...withAuto, discord_since: since ?? deps.now?.() ?? Date.now() };
+};
 
 /** D-320 §3.4 — a dish's `connections`: connection names by slot, checked against
  *  the recipe's lists. `null` or `{}` is no choice: the dish takes the default. */
@@ -251,10 +309,21 @@ const checkAdmission = (
 export const listDishes = async (
   deps: DishHandlerDeps,
   query: { recipe_id?: string },
-): Promise<{ dishes: Dish[]; last_runs?: Record<string, DishLastRun> }> => {
-  const dishes = query.recipe_id
+): Promise<{ dishes: DishListRow[]; last_runs?: Record<string, DishLastRun> }> => {
+  const rows = query.recipe_id
     ? deps.store.listByRecipe(query.recipe_id)
     : deps.store.list();
+  const groupOverlays = new Map<string, Record<string, unknown>>();
+  const dishes = rows.map(dish => {
+    if (!dish.group_id || !deps.groupStore) return dish;
+    let overlay = groupOverlays.get(dish.group_id);
+    if (!overlay) {
+      overlay = deps.groupStore.get(dish.group_id)?.config_overlay ?? {};
+      groupOverlays.set(dish.group_id, overlay);
+    }
+    const inherited = Object.entries(overlay).filter(([key]) => !Object.hasOwn(dish.config_overlay, key));
+    return inherited.length ? { ...dish, inherited_config: Object.fromEntries(inherited) } : dish;
+  });
   // D-215 slice 3 — the last-outcome cell, resolved in ONE audit scan for
   // the whole page rather than per row. Absent audit store ⇒ the field is
   // omitted entirely; the surface treats "no map" and "not in the map"
@@ -299,6 +368,13 @@ export const dishHistory = async (
     ? Math.max(0, Math.trunc(query.limit))
     : DISH_HISTORY_DEFAULT_LIMIT;
   const entries = await deps.auditLog.listByDish(dish_id, limit);
+  // D-410 ruling 22, step 3b — who decided, for the page in one read. A read that fails leaves the history as it was.
+  let decisions: ReadonlyMap<string, DishRunRow['decisions']> = new Map();
+  try {
+    decisions = deps.runDecisions?.forChains(entries.map((entry) => entry.run_id)) ?? decisions;
+  } catch {
+    // History without its decisions is still the history.
+  }
   return {
     runs: entries.map((entry) => ({
       run_id: entry.run_id,
@@ -311,6 +387,7 @@ export const dishHistory = async (
       config: entry.config_snapshot !== undefined && entry.config_snapshot !== null
         ? { ...entry.config_snapshot }
         : null,
+      ...(decisions.get(entry.run_id) !== undefined ? { decisions: decisions.get(entry.run_id)! } : {}),
     })),
   };
 };
@@ -344,6 +421,7 @@ export const createDish = (
     enabled?: unknown;
     group_id?: unknown;
     connections?: unknown;
+    ai_automation?: unknown;
   },
   opts: { readonly switchOn?: boolean } = {},
 ): { dish: Dish; webhook_doors?: DishWebhookDoorChange[] } => {
@@ -376,6 +454,15 @@ export const createDish = (
   const connections = body.connections !== undefined
     ? requireDishConnections(deps, recipe_id, body.connections)
     : undefined;
+  // D-410 slice 3 — a new dish of a recipe that declares support starts as an AI automation, switched over, with no
+  // model chosen (ruling 15): nothing is handed until the owner chooses where its AI runs (ruling 14).
+  const ai_automation = body.ai_automation !== undefined
+    ? requireDishAiAutomation(deps, recipe_id, body.ai_automation, undefined)
+    : deps.recipeDiscordMessages?.(recipe_id) ? { ...newDishAiAutomation(), switched_over: false }
+    : deps.recipeAiAutomation?.(recipe_id) === true ? newDishAiAutomation() : undefined;
+  if (ai_automation?.discord_channel_id && ai_automation.discord_channel_id !== config_overlay.channel_id) {
+    throw new RpcError('bad_request', 'Confirm the same Discord channel as the one in the dish settings.', 400);
+  }
   // What `created` turns on: the switch, and only for a dish made on.
   const dish_id = generateDishId();
   if ((opts.switchOn ?? enabled) && enabled) {
@@ -398,6 +485,7 @@ export const createDish = (
     enabled,
     ...(group_id !== undefined ? { group_id } : {}),
     ...(connections !== undefined ? { connections } : {}),
+    ...(ai_automation !== undefined ? { ai_automation } : {}),
     created_at: now,
   }, now);
   deps.automation?.created(dish, { switchOn: opts.switchOn ?? enabled });
@@ -504,6 +592,13 @@ export const useBrowserInstead = (
   return { dish: updateDish(deps, dish_id, { config_overlay }).dish, moved };
 };
 
+/** D-410 ruling 23, step 23b — a workflow entry as a caller sends it: `record` or `occurrence`, or `null` for none. */
+const requireWorkflowEntry = (value: unknown): WorkflowEntry | undefined => {
+  if (value === null) return undefined;
+  if (isWorkflowEntry(value)) return value;
+  throw new RpcError('bad_request', 'workflow_entry must be "record", "occurrence" or null', 400);
+};
+
 export const updateDish = (
   deps: DishHandlerDeps,
   dish_id: string,
@@ -514,6 +609,8 @@ export const updateDish = (
     group_id?: unknown;
     main?: unknown;
     connections?: unknown;
+    ai_automation?: unknown;
+    workflow_entry?: unknown;
   },
 ): { dish: Dish; webhook_doors?: DishWebhookDoorChange[] } => {
   const existing = deps.store.get(dish_id);
@@ -564,6 +661,22 @@ export const updateDish = (
     if (connections === undefined) delete updated.connections;
     else updated.connections = connections;
   }
+  // D-410 slice 3 — replaces the dish's AI automation: switched over or back (its settings kept), its grid, model,
+  // voice, knowledge set and lists.
+  if (body.ai_automation !== undefined) {
+    updated.ai_automation = requireDishAiAutomation(deps, existing.recipe_id, body.ai_automation, existing.ai_automation);
+  }
+  // Editing the manual run's channel never moves an existing grant to another channel.
+  if (updated.ai_automation?.discord_channel_id && updated.config_overlay.channel_id !== updated.ai_automation.discord_channel_id) {
+    const { discord_channel_id: _id, discord_since: _since, ...rest } = updated.ai_automation;
+    updated.ai_automation = { ...rest, switched_over: false };
+  }
+  // D-410 ruling 23, step 23b — where the workflow of the dish on its own starts; `null` follows its trigger again.
+  if (body.workflow_entry !== undefined) {
+    const entry = requireWorkflowEntry(body.workflow_entry);
+    if (entry === undefined) delete updated.workflow_entry;
+    else updated.workflow_entry = entry;
+  }
 
   // Switched on, or its settings saved while on.
   if (updated.enabled && (body.enabled === true || body.config_overlay !== undefined || body.group_id !== undefined)) {
@@ -575,6 +688,10 @@ export const updateDish = (
   checkAdmission(deps, projected, 'update', now);
   deps.store.set(updated);
   const stored = body.main === true ? deps.store.setMain(dish_id) ?? updated : updated;
+  // D-410 slice 10, part 4 — switched back to today's rules with Auto on: Auto went off with it.
+  if (existing.ai_automation?.auto !== undefined && updated.ai_automation?.auto === undefined) {
+    deps.aiAutomationAutoEnded?.(dish_id);
+  }
 
   // A switch re-makes the recipe's rows before writing them, so settings
   // changed in the same call are followed by it too.
@@ -590,6 +707,41 @@ export const updateDish = (
     dish: stored,
     ...(mainSettingsMoved ? movedWebhookDoors(deps, stored.recipe_id) : {}),
   };
+};
+
+/** D-410 part 5e, step 1 — keep an AI automation's price source, proven and tried by the caller, or take it away
+ *  (null) (§3.9): the one write that sets it. Null: no such dish, or none with an AI automation. */
+export const setDishPriceSource = (
+  deps: DishHandlerDeps, dish_id: string, source: AiAutomationPriceSource | null,
+): Dish | null => {
+  const existing = deps.store.get(dish_id);
+  if (!existing || existing.ai_automation === undefined) return null;
+  const { price_source: _was, ...sales } = existing.ai_automation.sales ?? {};
+  const nextSales = source === null ? sales : { ...sales, price_source: source };
+  const { sales: _sales, ...rest } = existing.ai_automation;
+  const updated: Dish = {
+    ...existing,
+    ai_automation: Object.keys(nextSales).length > 0 ? { ...rest, sales: nextSales } : rest,
+  };
+  const now = deps.now?.() ?? Date.now();
+  checkAdmission(deps, Math.max(0, estimateSize(updated) - estimateSize(existing)), 'update', now);
+  deps.store.set(updated);
+  deps.automation?.touched();
+  return updated;
+};
+
+/** D-410 slice 10, part 4 — keep an AI automation's Auto, or take it away (null): only Auto's switch, after its review,
+ *  and Turn off Auto write it; a save keeps it as it is. Null: no such dish with an AI automation. */
+export const setDishAuto = (deps: DishHandlerDeps, dish_id: string, auto: AiAutomationAuto | null): Dish | null => {
+  const existing = deps.store.get(dish_id);
+  if (!existing || existing.ai_automation === undefined) return null;
+  const { auto: _was, ...rest } = existing.ai_automation;
+  const updated: Dish = { ...existing, ai_automation: auto === null ? rest : { ...rest, auto: { on_at: auto.on_at } } };
+  const now = deps.now?.() ?? Date.now();
+  checkAdmission(deps, Math.max(0, estimateSize(updated) - estimateSize(existing)), 'update', now);
+  deps.store.set(updated);
+  deps.automation?.touched();
+  return updated;
 };
 
 /** D-319 — remove a dish: its triggers and schedules go with it, and its
@@ -608,6 +760,7 @@ export const deleteDish = (
     throw new RpcError('not_found', `Dish '${dish_id}' not found`, 404);
   }
   deps.contextStore?.clear(dish_id);
+  deps.forgetAiAutomation?.(dish_id);
   if (existing.is_default) {
     const next = deps.store.listByRecipe(existing.recipe_id)
       .sort((a, b) => a.created_at - b.created_at || (a.dish_id < b.dish_id ? -1 : 1))[0];
@@ -635,9 +788,10 @@ const requireGroupStore = (deps: DishHandlerDeps): DishGroupStore => {
 
 export const listDishGroups = (
   deps: DishHandlerDeps,
-): { groups: { group: DishGroup; member_dish_ids: string[] }[] } => {
+): { groups: { group: DishGroup; member_dish_ids: string[] }[]; editor_available?: true } => {
   const groupStore = requireGroupStore(deps);
   return {
+    ...(deps.groupRecipeOf ? { editor_available: true } : {}),
     groups: groupStore.list().map((group) => ({
       group,
       member_dish_ids: deps.store.listByGroup(group.group_id).map((d) => d.dish_id),
@@ -647,7 +801,7 @@ export const listDishGroups = (
 
 export const createDishGroup = (
   deps: DishHandlerDeps,
-  body: { name?: unknown; config_overlay?: unknown },
+  body: { name?: unknown; config_overlay?: unknown; request_id?: unknown },
 ): { group: DishGroup } => {
   const groupStore = requireGroupStore(deps);
   if (typeof body.name !== 'string' || body.name.length === 0) {
@@ -656,9 +810,22 @@ export const createDishGroup = (
   const config_overlay = body.config_overlay === undefined
     ? {}
     : requireOverlay(body.config_overlay, 'config_overlay');
+  let id = generateGroupId();
+  if (body.request_id !== undefined) {
+    if (typeof body.request_id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.request_id)) {
+      throw new RpcError('bad_request', 'Invalid dish group request ID.', 400);
+    }
+    id = `${DISH_GROUP_ID_PREFIX}request_${body.request_id}`;
+    const existing = groupStore.get(id);
+    if (existing) {
+      if (existing.name === body.name
+        && canonicalJsonString(existing.config_overlay) === canonicalJsonString(config_overlay)) return { group: existing };
+      throw new RpcError('conflict', 'This group creation request was already used. Refresh the group list.', 409);
+    }
+  }
   const now = deps.now?.() ?? Date.now();
   const group: DishGroup = {
-    group_id: generateGroupId(),
+    group_id: id,
     name: body.name,
     config_overlay,
     created_at: now,
@@ -671,7 +838,7 @@ export const createDishGroup = (
 export const updateDishGroup = (
   deps: DishHandlerDeps,
   group_id: string,
-  body: { name?: unknown; config_overlay?: unknown },
+  body: { name?: unknown; config_overlay?: unknown; workflow_entry?: unknown },
 ): { group: DishGroup } => {
   const groupStore = requireGroupStore(deps);
   const existing = groupStore.get(group_id);
@@ -688,6 +855,12 @@ export const updateDishGroup = (
       ? { config_overlay: requireOverlay(body.config_overlay, 'config_overlay') }
       : {}),
   };
+  // D-410 ruling 23, step 23b — where the group's workflow starts; `null` follows its recipes' triggers again.
+  if (body.workflow_entry !== undefined) {
+    const entry = requireWorkflowEntry(body.workflow_entry);
+    if (entry === undefined) delete updated.workflow_entry;
+    else updated.workflow_entry = entry;
+  }
   const now = deps.now?.() ?? Date.now();
   const projected = Math.max(0, estimateSize(updated) - estimateSize(existing));
   checkAdmission(deps, projected, 'group update', now);
@@ -750,17 +923,25 @@ export type DishMethods =
   | 'dish_groups.list'
   | 'dish_groups.create'
   | 'dish_groups.update'
+  | 'dish_groups.editor.get'
+  | 'dish_groups.editor.change'
   | 'dish_groups.delete';
 
 export const makeDishHandlers = (
   deps: DishHandlerDeps | undefined,
 ): HandlerSlice<ServerRpcRegistry, DishMethods, WsClient> | undefined => {
   if (!deps) return undefined;
+  const requireGroupEditor = (client: WsClient) => {
+    if (!client.instance_id || client.client_kind !== 'webclient') {
+      throw new RpcError('unauthorized', 'Editing dish groups requires a paired webclient.', 401);
+    }
+  };
   return {
     methods: [
       'dishes.list', 'dishes.create', 'dishes.update', 'dishes.use_browser', 'dishes.delete',
       'dishes.history', 'dishes.defaults',
-      'dish_groups.list', 'dish_groups.create', 'dish_groups.update', 'dish_groups.delete',
+      'dish_groups.list', 'dish_groups.create', 'dish_groups.update', 'dish_groups.editor.get',
+      'dish_groups.editor.change', 'dish_groups.delete',
     ],
     handlers: {
       'dishes.list': async (args) =>
@@ -789,6 +970,18 @@ export const makeDishHandlers = (
           throw new RpcError('bad_request', 'group_id is required', 400);
         }
         return updateDishGroup(deps, args.group_id, args);
+      },
+      'dish_groups.editor.get': async (args, client) => {
+        requireGroupEditor(client);
+        return readDishGroupEditor(deps, args?.group_id);
+      },
+      'dish_groups.editor.change': async (args, client) => {
+        requireGroupEditor(client);
+        return changeDishGroupInEditor(deps, args, {
+          group: (id, config_overlay) => updateDishGroup(deps, id, { config_overlay }),
+          dish: (id, patch) => updateDish(deps, id, patch),
+          workflow: (id, workflow_entry) => { updateDishGroup(deps, id, { workflow_entry }); },
+        });
       },
       'dish_groups.delete': async (args) => {
         if (!args.group_id || typeof args.group_id !== 'string') {

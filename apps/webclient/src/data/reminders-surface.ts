@@ -1,9 +1,8 @@
 /**
  * D-324 — Data → Owned → Reminders.
  *
- * The owner's reminders still to ring, soonest first, each with its time on the
- * clock it was set on: edit its words and time, or cancel it. The ones rung or
- * cancelled in the last 30 days sit below, folded. A reminder is set in chat
+ * The owner's waiting reminders are grouped by scheduled day. Recent history
+ * shows reminders finished in the last 30 days. A reminder is set in chat
  * ("remind me tomorrow at 3pm to call the dentist") or with the "Remind me"
  * recipe; this list is where the owner sees and changes them (D-324 P2).
  *
@@ -16,15 +15,14 @@
  *   - focus: `captureFocus()` before a repaint, `restoreFocus()` after, by a
  *     stable key each control carries (`REMINDERS_FOCUS_ATTR`).
  *
- * ⚠ A NEW TIME IS READ ON THE REMINDER'S OWN CLOCK, not the browser's. The list
- * words each time in the zone it was set in (`time_zone`), so the field edits
- * that same wall clock; read on a travelling browser's clock it would move the
- * reminder by the difference.
+ * The queue groups times on the owner's clock. The detail and its editor use
+ * the reminder's original clock (`time_zone`) so it can be rescheduled on the
+ * same wall clock it was set on.
  */
 
 import {
-  REMINDER_TEXT_MAX,
-  formatReminderWhen,
+  REMINDER_TEXT_MAX, TASK_TITLE_MAX,
+  formatReminderDay, formatReminderWhen,
   type ReminderGetResult,
   zonedWallClockToEpochMs,
   type ReminderCancelResult,
@@ -35,8 +33,14 @@ import {
   type ReminderSearchStatus, isReminderState, type ReminderCreateRequest, type ReminderRecordReference, type WorkEntityGetRpcResponse,
   type ReminderMailReference, type MailMessageSnapshot, sameReminderMailReference,
   readReminderRecordReference, sameReminderRecordReference,
+  isReminderLeadMinutes, reminderEventIssueText, reminderEventLeadText, reminderLeadText, reminderTaskDeadlineIssueText,
+  type ReminderTaskDeadlineCreateRequest,
+  type CalendarEventRef, type CalendarEventSnapshot,
+  type ReminderFollowUpCreateRequest, type ReminderFollowUpCreateResult,
 } from '@recued/contracts';
 import { e, stampZone } from '@recued/ui-shared';
+import type { TaskReadyReminderCallers } from './task-ready-reminder.js';
+import { confirmedReminderEventHref } from '../calendar/event-context.js';
 
 import { reminderWallClockValue, reminderTimePreset, formatReminderTimePreview, REMINDER_TIME_PRESETS, type ReminderTimePreset } from '../reminders/reminder-time.js';
 import { mountReminderCreateForm } from '../reminders/reminder-create-form.js';
@@ -44,7 +48,7 @@ import { renderReminderRecoveries } from '../reminders/reminder-recovery-view.js
 import type { ReminderDraftEntry, ReminderRecoveryStore } from '../reminders/reminder-draft-recovery.js';
 import { createReminderTriage, type ReminderTriageCallers } from '../reminders/reminder-triage.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
-import { REMINDER_STATUS_LABELS, validateReminderSearchPage } from '../reminders/reminder-search.js';
+import { reminderStatusLabel, reminderStatusOptions, validateReminderSearchPage } from '../reminders/reminder-search.js';
 import { matchesReminderRecord } from './work-reminder.js';
 
 export const REMINDERS_HOST_ATTR = 'data-recued-reminders';
@@ -55,14 +59,19 @@ const REMINDER_REVIEW_SCROLL_ATTR = 'data-reminder-review-scroll';
 export const REMINDERS_FIELD_ATTR = 'data-recued-reminders-field';
 /** Every action this tab handles starts with this. */
 export const REMINDERS_ACTION_PREFIX = 'reminders-';
+const relativeLead = (reminder: ReminderView) => reminder.task_deadline_lead_minutes ?? reminder.event_anchor?.lead_minutes;
 
 /** Every reminder rpc the tab calls; an absent one hides what needs it. */
 export interface ReminderCallers extends ReminderTriageCallers {
   readonly get?: (args: { reminder_id: string }) => Promise<ReminderGetResult>;
+  readonly createFollowUp?: (args: ReminderFollowUpCreateRequest) => Promise<ReminderFollowUpCreateResult>;
+  readonly getEvent?: (args: CalendarEventRef) => Promise<CalendarEventSnapshot>;
   readonly list?: (args: ReminderListRequest) => Promise<ReminderListResult>;
   readonly create?: (args: ReminderCreateRequest) => Promise<ReminderCreateResult>;
-  readonly update?: (args: { reminder_id: string; at?: number; text?: string }) => Promise<ReminderUpdateResult>;
+  readonly createForTaskDeadline?: (args: ReminderTaskDeadlineCreateRequest) => Promise<ReminderCreateResult>;
+  readonly update?: (args: { reminder_id: string; at?: number; text?: string; lead_minutes?: number }) => Promise<ReminderUpdateResult>;
   readonly cancel?: (args: { reminder_id: string }) => Promise<ReminderCancelResult>;
+  readonly taskReady?: TaskReadyReminderCallers;
 }
 
 export interface RemindersSurfaceDeps {
@@ -83,7 +92,7 @@ export interface RemindersSurfaceDeps {
   readonly timeZone?: () => string | undefined;
   readonly now?: () => number;
   readonly readRecord?: (ref: ReminderRecordReference) => Promise<WorkEntityGetRpcResponse>;
-  readonly openRecord?: (response: WorkEntityGetRpcResponse) => void;
+  readonly openRecord?: (response: WorkEntityGetRpcResponse, focus: ReminderWorkReturnFocus) => void;
   readonly readMail?: (ref: ReminderMailReference) => Promise<MailMessageSnapshot>;
   readonly openMail?: (message: MailMessageSnapshot, ref: ReminderMailReference, current: () => boolean) => void | Promise<void>;
   readonly isActive?: () => boolean;
@@ -122,6 +131,8 @@ export interface RemindersSurface {
 
 export { reminderWallClockValue } from '../reminders/reminder-time.js';
 
+export type ReminderWorkReturnFocus = 'linked-record' | 'linked-follow-up';
+
 const zoneOf = (reminder: ReminderView): string => reminder.time_zone ?? 'UTC';
 
 interface ReminderDetail { id: string; reminder: ReminderView | null; loaded: boolean; loading: boolean; error: string | null }
@@ -144,10 +155,10 @@ interface State {
   working: string | null;
   /** What the last save or cancellation did, in the server's words. */
   notice: { text: string; tone: 'ok' | 'bad' } | null;
-  historyOpen: boolean;
   matchedCount: number;
   nextCursor: ReminderListCursor | null;
   paging: boolean | null;
+  taskOpenConditionSupported: boolean;
   moreLoading: boolean;
   moreError: string | null;
   filterError: string | null;
@@ -157,6 +168,7 @@ interface State {
 }
 
 interface ReminderFilters { query: string; status: ReminderSearchStatus; range: 'all' | 'today' | 'week' | 'custom'; from: string; through: string }
+type ReminderListView = 'waiting' | 'history';
 const PAGE_SIZE = 50;
 
 export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSurface => {
@@ -182,8 +194,8 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
   let state: State = {
     detail: deps.initialId ? { id: deps.initialId, reminder: null, loaded: false, loading: false, error: null } : null,
     reminders: [], delivered: [], count: 0, loaded: false, loading: false, error: null,
-    editing: null, confirming: null, working: null, notice: null, historyOpen: false,
-    matchedCount: 0, nextCursor: null, paging: null, moreLoading: false, moreError: null, filterError: null,
+    editing: null, confirming: null, working: null, notice: null,
+    matchedCount: 0, nextCursor: null, paging: null, taskOpenConditionSupported: false, moreLoading: false, moreError: null, filterError: null,
     draft: initialFilters(), applied: initialFilters(), creating: false,
   };
   let pending: Promise<void> = Promise.resolve();
@@ -192,7 +204,11 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
   let linkedRecordRead = 0;
   let linkedRecordBusy = false;
   let linkedRecordError: string | undefined;
+  let followUpDraft: { id: string; initialTitle: string; title: string; dueOn: string; error?: string } | null = null;
   let listReader = false;
+  let view: ReminderListView = 'waiting';
+  let filtersOpen = false;
+  let selecting = false;
   const showWorkspace = () => listReader && deps.desktopWorkspace?.() === true;
   let listNeedsRefresh = false;
   let loadedGoal = PAGE_SIZE;
@@ -294,6 +310,7 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
       listNeedsRefresh = false;
       state = { ...state, reminders, delivered, count: latest.count, matchedCount: latest.page?.matched_count ?? latest.count,
         nextCursor: latest.page?.next_cursor ?? null, paging: latest.page !== undefined,
+        taskOpenConditionSupported: latest.task_open_condition_supported === true,
         loaded: true, loading: false, moreLoading: false, error: null,
         editing: canEdit ? editing : null,
         confirming: state.confirming && (listReader && state.detail?.id === state.confirming
@@ -376,12 +393,14 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
   const dirtyEdit = (): boolean => state.editing !== null
     && (state.editing.value !== state.editing.initialValue || state.editing.text !== state.editing.initialText
       || state.editing.choice !== undefined && state.editing.choice.at !== state.editing.initialAt);
+  const dirtyFollowUp = (): boolean => followUpDraft !== null
+    && (followUpDraft.initialTitle !== followUpDraft.title || followUpDraft.dueOn !== '' || followUpDraft.error !== undefined);
   const retireAgain = (): void => {
     if (again && state.notice === again.notice) state = { ...state, notice: null };
     again = null;
   };
   const leaveAllowed = (): boolean => {
-    if (state.working !== null || triage.writing() || createForm?.pending() || createForm?.hasDraft() || dirtyEdit()) {
+    if (state.working !== null || triage.writing() || createForm?.pending() || createForm?.hasDraft() || dirtyEdit() || dirtyFollowUp()) {
       state = { ...state, notice: { tone: 'bad', text: state.working !== null || triage.writing() || createForm?.pending()
         ? 'Your reminder is still being saved. Wait for the result before leaving or changing the list.'
         : 'Save or discard your reminder changes before leaving or changing the list.' } };
@@ -395,13 +414,15 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
   const beforeLeave = (): boolean => {
     if (!leaveAllowed()) return false;
     retireAgain();
+    followUpDraft = null;
     linkedRecordRead++; linkedRecordBusy = false; linkedRecordError = undefined;
     return true;
   };
-  const open = (id: string | null, syncAddress = true, fromList = false): boolean => {
+  const open = (id: string | null, syncAddress = true, fromList = false, nextView = view): boolean => {
     if (disposed) return false;
-    if ((state.detail?.id ?? null) === id) {
-      if (fromList && !state.editing && !state.confirming && !state.creating && state.working === null) {
+    const changingView = view !== nextView;
+    if ((state.detail?.id ?? null) === id && !changingView) {
+      if (fromList && !state.editing && !followUpDraft && !state.confirming && !state.creating && state.working === null) {
         pendingFocus = { key: 'detail' };
         deps.render();
       }
@@ -409,19 +430,23 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     }
     if (!beforeLeave()) return false;
     triage.reset();
+    if (changingView) selecting = false;
+    view = nextView;
     const oldId = state.detail?.id;
     const returningToList = id === null && listReader;
-    const keepList = returningToList || fromList;
+    const keepList = returningToList || fromList || changingView;
     if (!keepList) seq++;
     detailSeq++;
     listReader = id !== null && fromList;
     state = { ...state, detail: id === null ? null : { id, reminder: null, loaded: false, loading: false, error: null },
       ...(keepList ? {} : { loading: false, moreLoading: false }), editing: null, confirming: null, notice: null };
     const listed = oldId && state.reminders.some(row => row.reminder_id === oldId);
-    const returnFocus = returningToList && oldId ? `open:${oldId}` : !listNeedsRefresh && listed ? `row:${oldId}` : 'query';
+    const listFocus = view === 'history' ? 'history' : 'query';
+    const returnFocus = changingView ? view : returningToList && oldId ? `open:${oldId}`
+      : !listNeedsRefresh && listed ? `row:${oldId}` : listFocus;
     pendingFocus = { key: id === null ? returnFocus : 'detail',
-      ...(id === null ? { fallback: listed ? [`row:${oldId}`, 'query'] : 'query' } : {}) };
-    if (syncAddress) deps.onAddressChange?.();
+      ...(id === null ? { fallback: listed ? [`row:${oldId}`, listFocus] : listFocus } : {}) };
+    if (syncAddress && (!changingView || oldId)) deps.onAddressChange?.();
     deps.render();
     if (id !== null) detailPending = readDetail(false);
     else if (!state.loading && !state.moreLoading && (!state.loaded || listNeedsRefresh)) { listNeedsRefresh = false; void load(state.loaded); }
@@ -459,7 +484,7 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     pendingFocus = { key: 'query' };
     void load(false);
   };
-  const openCreate = (target: HTMLElement, initial?: { text: string; focus: boolean; returnFocus: string; record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference }, restored?: ReminderDraftEntry): boolean => {
+  const openCreate = (target: HTMLElement, initial?: { text: string; focus: boolean; returnFocus: string; record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference; only_if_task_open?: true }, restored?: ReminderDraftEntry): boolean => {
     if (!callers.create) return false;
     if (state.creating) { createForm?.open(); return false; }
     if (!beforeLeave()) return false;
@@ -468,6 +493,7 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     if (!createHost) {
       createHost = doc.createElement('div');
       createForm = mountReminderCreateForm({ host: createHost, create: callers.create, now, desktopSplit: true,
+        ...(callers.createForTaskDeadline ? { createForTaskDeadline: callers.createForTaskDeadline } : {}),
         ...(deps.recovery ? { recovery: deps.recovery } : {}),
         ...(deps.timeZone ? { timeZone: deps.timeZone } : {}),
         onClose: (result, keptId) => {
@@ -492,8 +518,7 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
               matchedCount: Math.max(0, state.matchedCount + (!known && matches(row) ? 1 : known && !matches(row) ? -1 : 0)),
               notice: { tone: 'ok', text: `${terminal ? 'Reminder history' : 'Reminder set'}: ${row.text}. ${result.confirmation}` } };
           }
-          const returnFocus = createReturnFocus.startsWith('again:') && !state.detail && !state.historyOpen && state.applied.status === 'pending' ? 'history' : createReturnFocus;
-          pendingFocus = ownsFocus ? { key: result ? 'notice' : returnFocus, fallback: ['create', 'detail', 'history', 'query'] } : null;
+          pendingFocus = ownsFocus ? { key: result ? 'notice' : createReturnFocus, fallback: ['detail', view, 'create'] } : null;
           deps.render();
           if (result) void load(true);
         },
@@ -521,7 +546,7 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
   const recoveries = () => deps.recoveryList === false || state.creating ? '' : renderReminderRecoveries({ store: deps.recovery, actionAttr: deps.actionAttr,
     currentId: createForm?.id?.(), confirming: recoveryDiscard, error: recoveryError, disabled: state.working !== null || Boolean(createForm?.hasDraft()) || dirtyEdit() });
   const reusable = (row: ReminderView | null | undefined): row is ReminderView => !!row
-    && (row.state === 'delivered' || row.state === 'cancelled') && row.managed_by !== 'clock';
+    && (row.state === 'delivered' || row.state === 'cancelled' || row.state === 'skipped') && row.managed_by !== 'clock' && !relativeLead(row);
   const remindAgain = (id: string, target: HTMLElement): void => {
     if (again || !callers.create || !callers.get) return;
     const shown = find(id) ?? state.delivered.find(row => row.reminder_id === id);
@@ -543,7 +568,8 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
         const ownsFocus = active == null || active === target.ownerDocument.body || key === `again:${id}` || key === 'notice';
         again = null; pendingFocus = null;
         openCreate(target, { text: reminder.text, focus: ownsFocus, returnFocus: `again:${id}`,
-          ...(reminder.record_ref ? { record_ref: reminder.record_ref } : {}), ...(reminder.mail_ref ? { mail_ref: reminder.mail_ref } : {}) });
+          ...(reminder.record_ref ? { record_ref: reminder.record_ref } : {}), ...(reminder.mail_ref ? { mail_ref: reminder.mail_ref } : {}),
+          ...(reminder.only_if_task_open ? { only_if_task_open: true } : {}) });
       } catch (error) {
         if (current()) {
           state = { ...state, notice: { tone: 'bad', text: humanizeRpcError(error) } };
@@ -565,21 +591,29 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     };
     const listed = state.reminders.some(row => row.reminder_id === id);
     const fallback = nearbyFocus(id);
-    const patch: { reminder_id: string; text?: string; at?: number } = { reminder_id: id };
+    const patch: Parameters<NonNullable<ReminderCallers['update']>>[0] = { reminder_id: id };
     if (editing.text !== editing.initialText) {
       const text = editing.text.replace(/\s+/gu, ' ').trim();
       if (!text) { fail('text', 'Enter what this reminder should say.'); return; }
       if (text.length > REMINDER_TEXT_MAX) { fail('text', `Keep the reminder within ${REMINDER_TEXT_MAX} characters.`); return; }
       if (text !== editing.initialText) patch.text = text;
     }
-    if (editing.choice !== undefined || editing.value !== editing.initialValue) {
+    if (relativeLead(reminder)) {
+      if (editing.value !== editing.initialValue) {
+        const lead = Number(editing.value);
+        if (!isReminderLeadMinutes(lead)) {
+          fail('at', `Enter a positive number of minutes before the ${reminder.event_anchor ? 'event' : 'deadline'}.`); return;
+        }
+        patch.lead_minutes = lead;
+      }
+    } else if (editing.choice !== undefined || editing.value !== editing.initialValue) {
       const at = editing.choice?.at ?? zonedWallClockToEpochMs(editing.value, editing.zone);
       if (at === null || reminderWallClockValue(at, editing.zone) !== editing.value) {
         fail('at', 'Pick a valid day and time on this reminder’s clock.'); return;
       }
       if (at !== editing.initialAt) patch.at = at;
     }
-    if (patch.text === undefined && patch.at === undefined) {
+    if (patch.text === undefined && patch.at === undefined && patch.lead_minutes === undefined) {
       state = { ...state, editing: null, notice: { text: 'No changes to save.', tone: 'ok' } };
       pendingFocus = { key: `edit:${id}` }; deps.render();
       return;
@@ -710,6 +744,11 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
               ${focus(`text:${id}`)}${state.editing.errorField === 'text' ? ' aria-invalid="true"' : ''}${busy ? ' disabled' : ''}>${e(state.editing.text)}</textarea>
           </label>
           <div class="reminders-edit-timing">
+            ${relativeLead(reminder) ? `<label class="reminders-field">
+              <span>Minutes before the ${reminder.event_anchor ? 'event' : 'deadline'}</span><input type="number" min="1" step="1" inputmode="numeric"
+                ${REMINDERS_FIELD_ATTR}="at" data-reminder-id="${e(id)}" value="${e(state.editing.value)}"
+                ${focus(`at:${id}`)}${state.editing.errorField === 'at' ? ' aria-invalid="true"' : ''}${busy ? ' disabled' : ''}>
+            </label>` : `
             <label class="reminders-field">
               <span>When${otherClock ? ` <span class="reminders-subtle">(${e(zone)} time)</span>` : ''}</span>
               <input type="datetime-local" ${REMINDERS_FIELD_ATTR}="at" data-reminder-id="${e(id)}"
@@ -721,6 +760,7 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
             </div>
             <p class="reminders-subtle" data-reminder-time-preview role="status">${e(previewText(state.editing))}</p>
             <p class="reminders-subtle">${e(zone)} time. Presets use the time you choose them. Save to apply the selected time.</p>
+            `}
             ${state.editing.error !== null ? `<p class="reminders-error" role="alert">${e(state.editing.error)}</p>` : ''}
           </div>
           ${pinEditButtons ? '' : `<div class="reminders-buttons">${renderEditButtons(id)}</div>`}
@@ -746,25 +786,38 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     : `<div class="reminders-buttons"><button type="button" class="data-button" ${act('reminders-again', reminder.reminder_id)}
       ${focus(`again:${reminder.reminder_id}`)}${again || state.working !== null || createForm?.pending() ? ' disabled' : ''}${again?.id === reminder.reminder_id ? ' aria-busy="true"' : ''}>${again?.id === reminder.reminder_id ? 'Checking reminder…' : 'Remind again'}</button></div>`;
 
-  const renderOpenRow = (reminder: ReminderView, showState: boolean): string => `
-    <button type="button" class="reminders-open-row" ${act('reminders-open', reminder.reminder_id)} ${focus(`open:${reminder.reminder_id}`)}
-      aria-label="Open reminder: ${e(reminder.text)}"${state.detail?.id === reminder.reminder_id ? ' aria-current="true"' : ''}>
-      <span class="reminders-row-time">
-        <span class="reminders-when">${e(reminder.when)}</span>
-        ${showState ? `<span class="reminders-state">${REMINDER_STATUS_LABELS[reminder.state]}</span>` : ''}
+  const renderRowCopy = (reminder: ReminderView, when: string, showState: boolean, showManaged: boolean): string => `
+    <span class="reminders-row-copy">
+      <span class="reminders-row-message">
+        <span class="reminders-text">${e(reminder.text)}</span>
+        ${showManaged && reminder.managed_by === 'clock' ? '<span class="reminders-subtle">Managed in Yours</span>' : ''}
+        ${reminder.event_issue ? `<span class="reminders-subtle">${e(reminderEventIssueText(reminder.event_issue))}</span>` : ''}
+        ${reminder.task_deadline_issue ? `<span class="reminders-subtle">${e(reminderTaskDeadlineIssueText(reminder.task_deadline_issue))}</span>` : ''}
       </span>
-      <span class="reminders-text">${e(reminder.text)}</span>
+      <span class="reminders-row-time">
+        <span class="reminders-when">${e(when)}</span>
+        ${showState ? `<span class="reminders-state">${e(reminderStatusLabel(reminder))}</span>` : ''}
+      </span>
+    </span>`;
+  const renderOpenRow = (reminder: ReminderView, when: string, showState: boolean): string => {
+    const copy = renderRowCopy(reminder, when, showState, true);
+    const description = showState ? `${when} · ${reminderStatusLabel(reminder)}` : when;
+    return `<button type="button" class="reminders-open-row" ${act('reminders-open', reminder.reminder_id)} ${focus(`open:${reminder.reminder_id}`)}
+      aria-label="Open reminder: ${e(reminder.text)}" aria-description="${e(description)}"${state.detail?.id === reminder.reminder_id ? ' aria-current="true"' : ''}>
+      ${copy}
     </button>`;
+  };
 
-  const renderUpcoming = (desktop: boolean, inline: boolean): string => {
-    if (callers.list === undefined) {
-      return '<p class="reminders-empty">This server cannot list reminders yet. Update it to see them here.</p>';
-    }
-    if (state.error !== null && !state.loaded) {
-      return `<p class="reminders-error" role="alert">${e(state.error)}
-        <button type="button" class="data-button" ${act('reminders-retry')} ${focus('retry')}>Try again</button></p>`;
-    }
-    if (!state.loaded) return '<p class="reminders-empty">Loading reminders…</p>';
+  const renderListLoading = (): string => {
+    if (!callers.list) return '<p class="reminders-empty">This server cannot list reminders yet. Update it to see them here.</p>';
+    if (state.loaded) return '';
+    if (state.error !== null) return `<p class="reminders-error" role="alert">${e(state.error)}
+      <button type="button" class="data-button" ${act('reminders-retry')} ${focus('retry')}>Try again</button></p>`;
+    return '<p class="reminders-empty" role="status">Loading reminders…</p>';
+  };
+  const renderUpcoming = (): string => {
+    const loading = renderListLoading();
+    if (loading) return loading;
     if (state.reminders.length === 0) {
       return state.applied.status !== 'pending' ? '<p class="reminders-empty">No reminders match these filters. Finished reminders are kept for 30 days.</p>'
         : state.applied.query || state.applied.range !== 'all' ? '<p class="reminders-empty">No waiting reminders match these filters.</p>'
@@ -772,65 +825,163 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
         : '<p class="reminders-empty">No reminders waiting. Ask chat to set one: “remind me tomorrow at 3pm to call the dentist”.</p>';
     }
     const showState = state.applied.status !== 'pending';
-    const showOpen = showState || state.applied.query || state.applied.range !== 'all';
+    // Legacy list results can predate exact lookup. Keep their inline actions.
+    const canOpen = Boolean(callers.get) && state.paging !== false;
+    const zone = filterZone(), instant = now(), today = day(instant, zone);
+    const clock = new Intl.DateTimeFormat('en-US', { timeZone: zone, hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+    let previousDay = '';
+    const rows = state.reminders.map(reminder => {
+      const date = day(reminder.at, zone);
+      let heading = '';
+      if (date !== previousDay) {
+        previousDay = date;
+        const label = e(formatReminderDay(Date.parse(`${date}T00:00:00Z`), zone, instant));
+        heading = `<li class="reminders-day-heading" role="presentation"><h3>${date === today ? `Today <span>${label}</span>` : label}</h3></li>`;
+      }
+      const when = clock.format(reminder.at).replace(/[  ]/gu, ' ');
+      return `${heading}
+        <li class="reminders-row" data-reminder-id="${e(reminder.reminder_id)}" tabindex="-1" ${focus(`row:${reminder.reminder_id}`)}>
+          ${selecting ? triage.renderSelection(reminder, true) : ''}
+          ${canOpen ? renderOpenRow(reminder, when, showState)
+            : renderRowCopy(reminder, when, showState, false) + renderActions(reminder)}
+        </li>`;
+    }).join('');
     return `
-      <ol class="reminders-list" aria-label="${state.applied.status === 'pending' ? 'Reminders still to ring' : 'Matching reminders'}">
-        ${state.reminders.map((reminder) => `
-          <li class="reminders-row" data-reminder-id="${e(reminder.reminder_id)}" tabindex="-1" ${focus(`row:${reminder.reminder_id}`)}>
-            ${triage.renderSelection(reminder, inline)}
-            ${desktop ? renderOpenRow(reminder, showState) : `<div class="reminders-when">${e(reminder.when)}${showState ? `<span class="reminders-subtle">${e(zoneOf(reminder))}</span>` : ''}</div>
-              <div class="reminders-text">${e(reminder.text)}</div>
-              ${showState ? `<div class="reminders-state">${REMINDER_STATUS_LABELS[reminder.state]}</div>` : ''}
-              ${showOpen ? `<button type="button" class="data-button" ${act('reminders-open', reminder.reminder_id)} ${focus(`open:${reminder.reminder_id}`)}>Open reminder</button>` : ''}`}
-            ${inline ? '' : renderActions(reminder)}
-          </li>`).join('')}
-      </ol>
-      <p class="reminders-subtle">${state.paging ? `Showing ${state.reminders.length} of ${state.matchedCount} matching reminders · ${state.count} waiting in all.`
-        : state.count > state.reminders.length ? `Showing the first ${state.reminders.length} of ${state.count}.` : `${state.count} waiting.`}</p>
-      ${state.moreError ? `<p role="alert" class="reminders-error">${e(state.moreError)}</p>` : ''}
-      ${state.nextCursor ? `<button type="button" class="data-button" ${act('reminders-more')} ${focus('more')}
-        ${state.moreLoading ? 'aria-disabled="true" aria-busy="true"' : ''}>${state.moreLoading ? 'Loading…' : state.moreError ? 'Retry loading more' : 'Load more'}</button>` : ''}`;
+      <ol class="reminders-list reminders-queue" role="list" aria-label="${showState ? 'Matching reminders' : 'Reminders still to ring'}">${rows}</ol>
+      <div class="reminders-list-footer">
+        <p class="reminders-subtle">${state.paging ? `Showing ${state.reminders.length} of ${state.matchedCount} matching reminders · ${state.count} waiting in all.`
+          : state.count > state.reminders.length ? `Showing the first ${state.reminders.length} of ${state.count}.` : `${state.count} waiting.`}</p>
+        ${state.moreError ? `<p role="alert" class="reminders-error">${e(state.moreError)}</p>` : ''}
+        ${state.nextCursor ? `<button type="button" class="data-button" ${act('reminders-more')} ${focus('more')}
+          ${state.moreLoading ? 'aria-disabled="true" aria-busy="true"' : ''}>${state.moreLoading ? 'Loading…' : state.moreError ? 'Retry loading more' : 'Load more'}</button>` : ''}
+      </div>`;
   };
 
-  const renderFilters = (compact: boolean): string => `
-    <form class="reminders-filters" data-reminders-search aria-label="Find reminders">
-      <div class="reminders-filter-fields">
-      <label>Search reminders <input class="data-input" type="search" maxlength="200" ${REMINDERS_FIELD_ATTR}="query" ${focus('query')} value="${e(state.draft.query)}" ${state.paging === false ? 'disabled' : ''}></label>
-      <label>Status <select class="data-select" ${REMINDERS_FIELD_ATTR}="status" ${focus('status')}>
-        ${Object.entries(REMINDER_STATUS_LABELS).map(([value, label]) => `<option value="${value}"${state.draft.status === value ? ' selected' : ''}>${label}</option>`).join('')}
-      </select></label>
-      <label>Dates <select class="data-select" ${REMINDERS_FIELD_ATTR}="range" ${focus('range')} ${state.paging === false ? 'disabled' : ''}>
-        ${([['all', 'All dates'], ['today', 'Today'], ['week', 'Next 7 days'], ['custom', 'Choose dates']] as const)
-          .map(([value, label]) => `<option value="${value}"${state.draft.range === value ? ' selected' : ''}>${label}</option>`).join('')}
-      </select></label>
-      </div>
-      ${state.draft.range === 'custom' ? `<div class="reminders-date-range"><label>From <input class="data-input" type="date" ${REMINDERS_FIELD_ATTR}="from" ${focus('from')} value="${e(state.draft.from)}"></label>
-        <label>Through <input class="data-input" type="date" ${REMINDERS_FIELD_ATTR}="through" ${focus('through')} value="${e(state.draft.through)}"></label></div>` : ''}
-      <div class="reminders-filter-actions"><button type="submit" class="data-button" ${focus('apply')} ${state.paging === false ? 'disabled' : ''}>Apply filters</button>
-        <button type="button" class="data-button" ${act('reminders-clear')} ${focus('clear')}>Clear filters</button></div>
-      <p class="reminders-subtle">Dates use ${e(filterZone())} and match the scheduled time. History includes the last 30 days.${compact ? '' : ' Apply filters to search the selected status.'}</p>
-      ${state.paging === false ? '<p class="reminders-subtle">Update the server to search and load all waiting reminders.</p>' : ''}
-      ${state.filterError ? `<p role="alert" class="reminders-error">${e(state.filterError)}</p>` : ''}
-    </form>`;
-
-  const renderHistory = (desktop: boolean, inline: boolean): string => {
-    if (state.delivered.length === 0 || state.applied.status !== 'pending') return '';
+  const renderFilters = (): string => {
+    if (!callers.list) return '';
+    const limited = state.paging === false ? 'disabled' : '';
+    const status = reminderStatusOptions(state.applied.status, state.taskOpenConditionSupported).find(([value]) => value === state.applied.status)?.[1];
+    const ranges = [['all', 'All dates'], ['today', 'Today'], ['week', 'Next 7 days'], ['custom', 'Choose dates']] as const;
+    const dateFilter = state.applied.range === 'custom' ? `${state.applied.from} to ${state.applied.through}`
+      : ranges.find(([value]) => value === state.applied.range)?.[1];
+    const filterSummary = [state.applied.status !== 'pending' ? status : '', state.applied.range !== 'all' ? dateFilter : ''].filter(Boolean).join(' · ');
     return `
-      <details class="reminders-history" ${state.historyOpen ? 'open' : ''}>
-        <summary ${act('reminders-history-toggle')} ${focus('history')}>Rung or cancelled in the last 30 days (${state.delivered.length})</summary>
-        <ol class="reminders-list reminders-past">
-          ${state.delivered.map((reminder) => `
+      <form class="reminders-filters" data-reminders-search aria-label="Find reminders">
+        <div class="reminders-search-bar">
+          <input class="data-input" type="search" aria-label="Search reminders" placeholder="Search reminders" maxlength="200"
+            ${REMINDERS_FIELD_ATTR}="query" ${focus('query')} value="${e(state.draft.query)}" ${limited}>
+          ${filtersOpen ? '' : `<button type="submit" class="data-button" ${focus('apply')} ${limited}>Search</button>`}
+          <button type="button" class="data-button" ${act('reminders-filter-options')} ${focus('filters')}
+            aria-expanded="${filtersOpen}" ${limited}>Filters</button>
+        </div>
+        ${filtersOpen ? `<div class="reminders-filter-options">
+          <div class="reminders-filter-fields">
+            <label>Status <select class="data-select" ${REMINDERS_FIELD_ATTR}="status" ${focus('status')} ${limited}>
+              ${reminderStatusOptions(state.draft.status, state.taskOpenConditionSupported).map(([value, label]) => `<option value="${value}"${state.draft.status === value ? ' selected' : ''}>${label}</option>`).join('')}
+            </select></label>
+            <label>Dates <select class="data-select" ${REMINDERS_FIELD_ATTR}="range" ${focus('range')} ${limited}>
+              ${ranges.map(([value, label]) => `<option value="${value}"${state.draft.range === value ? ' selected' : ''}>${label}</option>`).join('')}
+            </select></label>
+            ${state.draft.range === 'custom' ? `<label>From <input class="data-input" type="date" ${REMINDERS_FIELD_ATTR}="from" ${focus('from')} value="${e(state.draft.from)}" ${limited}></label>
+              <label>Through <input class="data-input" type="date" ${REMINDERS_FIELD_ATTR}="through" ${focus('through')} value="${e(state.draft.through)}" ${limited}></label>` : ''}
+          </div>
+          <p class="reminders-subtle">Dates match the scheduled time in ${e(filterZone())}.</p>
+          <div class="reminders-buttons">
+            <button type="submit" class="data-button" ${focus('apply')} ${limited}>Apply filters</button>
+            <button type="button" class="data-button" ${act('reminders-clear')} ${focus('clear')}>Clear filters</button>
+          </div>
+        </div>` : ''}
+        ${filterSummary ? `<p class="reminders-subtle">Filters applied · ${e(filterSummary)}</p>` : ''}
+        ${state.paging === false ? '<p class="reminders-subtle">Update the server to search and load all waiting reminders.</p>' : ''}
+        ${state.filterError ? `<p role="alert" class="reminders-error">${e(state.filterError)}</p>` : ''}
+      </form>`;
+  };
+
+  const renderHistory = (inline: boolean): string => {
+    if (!state.delivered.length) return renderListLoading()
+      || '<p class="reminders-empty">No reminders finished in the last 30 days.</p>';
+    return `
+      <section class="reminders-history">
+        <p class="reminders-subtle">Latest reminders finished in the last 30 days</p>
+        <ol class="reminders-list reminders-past" role="list" aria-label="Recent history">
+          ${state.delivered.map(reminder => `
             <li class="reminders-row" data-reminder-id="${e(reminder.reminder_id)}" data-state="${e(reminder.state)}">
-              ${desktop ? renderOpenRow(reminder, true) : `<div class="reminders-when">${e(reminder.when)}</div>
-                <div class="reminders-text">${e(reminder.text)}</div>
-                <div class="reminders-state">${reminder.state === 'cancelled' ? 'Cancelled' : 'Rang'}</div>`}
+              ${callers.get ? renderOpenRow(reminder, reminder.when, true) : renderRowCopy(reminder, reminder.when, true, true)}
               ${inline ? '' : renderAgain(reminder)}
             </li>`).join('')}
         </ol>
-      </details>`;
+      </section>`;
   };
 
   const renderNotice = (): string => `<p class="reminders-notice" data-tone="${state.notice?.tone ?? 'ok'}" role="status" aria-live="polite" tabindex="-1" ${focus('notice')}>${e(state.notice?.text ?? '')}</p>`;
+  const saveFollowUp = async (): Promise<void> => {
+    const draft = followUpDraft, detail = state.detail, create = callers.createFollowUp;
+    if (!draft || !create || !detail?.reminder || detail.id !== draft.id || state.working !== null || triage.writing()) return;
+    const title = draft.title.trim();
+    if (!title || title.length > TASK_TITLE_MAX) {
+      draft.error = `Enter a task title of up to ${TASK_TITLE_MAX} characters.`;
+      pendingFocus = { key: 'follow-up-title' };
+      deps.render();
+      return;
+    }
+    detailSeq++;
+    state = { ...state, working: draft.id, notice: null, detail: { ...detail, loading: false } };
+    draft.error = undefined;
+    pendingFocus = { key: 'follow-up-save', from: ['follow-up-title', 'follow-up-date', 'follow-up-save'] };
+    deps.render();
+    const current = () => !disposed && followUpDraft === draft && state.detail?.id === draft.id;
+    try {
+      const out = await create({ reminder_id: draft.id, title, ...(draft.dueOn ? { due_on: draft.dueOn } : {}) });
+      if (!current()) return;
+      const task = readReminderRecordReference(out.task);
+      if (task?.kind !== 'task') throw new Error('The task could not be confirmed. Try again or reopen this reminder.');
+      followUpDraft = null;
+      state = { ...state, detail: { ...detail, error: null,
+        reminder: { ...detail.reminder, follow_up: { status: 'linked', task: { ...task, kind: 'task' } } } },
+        working: null, notice: { tone: 'ok', text: 'Follow-up task ready.' } };
+      pendingFocus = { key: 'linked-follow-up', from: ['follow-up-save'], fallback: 'notice' };
+    } catch (error) {
+      if (!current()) return;
+      draft.error = humanizeRpcError(error);
+      state = { ...state, working: null };
+    }
+    deps.render();
+  };
+  const renderFollowUp = (reminder: ReminderView): string => {
+    const followUp = reminder.follow_up;
+    if (followUpDraft?.id === reminder.reminder_id) {
+      const { title, dueOn, error } = followUpDraft;
+      const busy = state.working === reminder.reminder_id;
+      return `<form class="reminders-edit" aria-label="Follow-up task draft" data-reminders-follow-up ${busy ? 'aria-busy="true"' : ''}>
+        <label class="reminders-field reminders-message">
+          <span>Task title</span><input type="text" required maxlength="${TASK_TITLE_MAX}" ${REMINDERS_FIELD_ATTR}="follow-up-title"
+            value="${e(title)}" ${focus('follow-up-title')} ${busy ? 'readonly' : ''}>
+        </label>
+        <label class="reminders-field">
+          <span>Due date (optional)</span><input type="date" min="0001-01-01" max="9999-12-31" ${REMINDERS_FIELD_ATTR}="follow-up-date"
+            value="${e(dueOn)}" ${focus('follow-up-date')} ${busy ? 'readonly' : ''}>
+        </label>
+        ${error ? `<p class="reminders-error" role="alert">${e(error)}</p>` : ''}
+        <div class="reminders-buttons">
+          <button type="submit" class="data-button data-button--primary" ${focus('follow-up-save')} ${busy ? 'aria-disabled="true"' : ''}>${busy ? 'Saving…' : 'Save task'}</button>
+          <button type="button" class="data-button" ${act('reminders-follow-up-cancel')} ${focus('follow-up-cancel')} ${busy ? 'disabled' : ''}>Cancel</button>
+        </div>
+      </form>`;
+    }
+    if (followUp?.status === 'linked' && deps.readRecord && deps.openRecord) return `<section aria-label="Follow-up task">
+      <button type="button" class="data-button" ${act('reminders-open-follow-up')} ${focus('linked-follow-up')}${linkedRecordBusy ? ' aria-disabled="true" aria-busy="true"' : ''}>Open task</button>
+      ${linkedRecordError ? `<p role="alert">${e(linkedRecordError)}</p>` : ''}
+    </section>`;
+    if (followUp?.status === 'removed') return '<p class="reminders-subtle">The follow-up task was removed.</p>';
+    if (followUp?.status !== 'available' || !callers.createFollowUp || !deps.readRecord || !deps.openRecord) return '';
+    return `<div class="reminders-buttons"><button type="button" class="data-button" ${act('reminders-follow-up-start')} ${focus('follow-up-start')}>Create follow-up task</button></div>`;
+  };
+  const updateFollowUpField = (field: string | null, target: HTMLElement): boolean => {
+    if (field !== 'follow-up-title' && field !== 'follow-up-date') return false;
+    if (state.working === null && followUpDraft)
+      followUpDraft[field === 'follow-up-title' ? 'title' : 'dueOn'] = (target as HTMLInputElement).value;
+    return true;
+  };
   const renderDetail = (detail: ReminderDetail, inline = false): string => {
     const reminder = detail.reminder;
     const toolbar = `<div class="${inline ? 'reminders-reader-toolbar' : 'data-contact-toolbar'}">
@@ -846,9 +997,19 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     const body = `${detail.error ? `<p class="reminders-error" role="alert">${e(detail.error)} <button type="button" class="data-button" ${act('reminders-retry')} ${focus('retry')}>Try again</button></p>` : ''}
       ${reminder ? `<article class="reminders-detail" data-reminder-id="${e(detail.id)}" data-state="${e(reminder.state)}">
         ${inline ? '' : `<p class="reminders-detail-text">${e(reminder.text)}</p>`}
-        <dl class="reminders-detail-meta"><div><dt>Scheduled for</dt><dd>${e(reminder.when)}<span class="reminders-subtle">${e(zoneOf(reminder))}</span></dd></div>
-          <div><dt>Status</dt><dd>${reminder.state === 'pending' ? 'Waiting to ring' : reminder.state === 'delivered' ? 'Rang' : 'Cancelled'}${reminder.delivered_at !== null ? `<span class="reminders-subtle">${e(formatReminderWhen(reminder.delivered_at, zoneOf(reminder), now()))}</span>` : ''}</dd></div></dl>
+        <dl class="reminders-detail-meta"><div><dt>${reminder.event_issue === 'unconfirmed' || reminder.task_deadline_issue ? 'Last scheduled time' : 'Scheduled for'}</dt><dd>${e(reminder.when)}<span class="reminders-subtle">${e(zoneOf(reminder))}</span></dd></div>
+          <div><dt>Status</dt><dd>${reminder.state === 'pending' ? reminder.event_issue === 'unconfirmed' || reminder.task_deadline_issue ? 'On hold' : 'Waiting to ring' : e(reminderStatusLabel(reminder))}${reminder.delivered_at !== null ? `<span class="reminders-subtle">${e(formatReminderWhen(reminder.delivered_at, zoneOf(reminder), now()))}</span>` : ''}</dd></div>
+          ${reminder.task_deadline_lead_minutes ? `<div><dt>Timing</dt><dd>${e(reminderLeadText(reminder.task_deadline_lead_minutes, 'deadline'))}</dd></div>` : ''}
+          ${reminder.only_if_task_open ? '<div><dt>Delivery condition</dt><dd>Only if this task is still open</dd></div>' : ''}</dl>
+        ${reminder.task_deadline_issue ? `<p role="status">${e(reminderTaskDeadlineIssueText(reminder.task_deadline_issue))}</p>` : ''}
+        ${renderFollowUp(reminder)}
         ${inline ? actions : ''}
+        ${reminder.event_anchor ? `<section aria-label="Linked event">
+          <p>${e(reminderEventLeadText(reminder.event_anchor.lead_minutes))}</p>
+          ${reminder.event_issue ? `<p role="status">${e(reminderEventIssueText(reminder.event_issue))}</p>` : ''}
+          ${callers.getEvent ? `<button type="button" class="data-button" ${act('reminders-open-event')} ${focus('linked-event')}${linkedRecordBusy ? ' aria-disabled="true" aria-busy="true"' : ''}>${linkedRecordBusy ? 'Checking event…' : 'Open calendar event'}</button>` : ''}
+          ${linkedRecordError ? `<p role="alert">${e(linkedRecordError)}</p>` : ''}
+        </section>` : ''}
         ${reminder.record_ref && deps.readRecord && deps.openRecord ? `<section aria-label="Linked record">
           <button type="button" class="data-button" ${act('reminders-open-record')} ${focus('linked-record')}${linkedRecordBusy ? ' aria-disabled="true" aria-busy="true"' : ''}>${linkedRecordBusy ? 'Checking record…' : `Open ${e(reminder.record_ref.kind)}`}</button>
           ${linkedRecordError ? `<p role="alert">${e(linkedRecordError)}</p>` : ''}
@@ -872,14 +1033,14 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     const detail = state.detail;
     if (detail && !showWorkspace()) return renderDetail(detail);
     const desktop = deps.desktopWorkspace?.() === true;
-    const reviewPane = desktop ? triage.render({ reviewScrollAttr: REMINDER_REVIEW_SCROLL_ATTR }) : '';
+    const reviewPane = desktop && selecting ? triage.render({ reviewScrollAttr: REMINDER_REVIEW_SCROLL_ATTR }) : '';
     const reader = detail ? renderDetail(detail, true) : '';
     const side = reviewPane && reader ? `<div class="reminders-review-and-reader">${reviewPane}${reader}</div>` : reviewPane || reader;
-    const inline = side !== '';
-    const canOpenRows = desktop && callers.get !== undefined;
-    const list = `${state.error !== null && state.loaded ? `<p class="reminders-error" role="alert">${e(state.error)}</p>` : ''}
-        ${renderFilters(inline)}${reviewPane ? '' : triage.render({ compact: inline })}
-        ${renderUpcoming(canOpenRows, inline && canOpenRows)}${renderHistory(canOpenRows, inline && canOpenRows)}`;
+    const list = `${state.error !== null && (state.loaded || view === 'history' && state.delivered.length)
+      ? `<p class="reminders-error" role="alert">${e(state.error)}</p>` : ''}
+      ${view === 'waiting'
+        ? `${renderFilters()}${selecting && !reviewPane ? triage.render({ compact: Boolean(side) }) : ''}${renderUpcoming()}`
+        : renderHistory(Boolean(reader))}`;
     return `<section class="reminders" ${REMINDERS_HOST_ATTR}>
         <header class="reminders-header">
           <h2 class="data-section-title">Reminders</h2>
@@ -889,7 +1050,14 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
           ${callers.create ? `<button type="button" class="data-button data-button--primary" ${act('reminders-create')} ${focus('create')}>New reminder</button>` : ''}
           </div>
         </header>
-        ${detail ? '' : '<p class="reminders-intro">Each reminder rings once, at its time, on every channel you set up.</p>'}
+        <div class="reminders-view-bar">
+          <div class="reminders-views" role="group" aria-label="Reminder views">
+            <button type="button" class="reminders-view" aria-pressed="${view === 'waiting'}" ${act('reminders-view-waiting')} ${focus('waiting')}>Waiting</button>
+            <button type="button" class="reminders-view" aria-pressed="${view === 'history'}" ${act('reminders-view-history')} ${focus('history')}>Recent history</button>
+          </div>
+          ${view === 'waiting' && (selecting || triage.canSelect()) ? `<button type="button" class="data-button reminders-select-mode"
+            aria-pressed="${selecting}" ${act('reminders-select-mode')} ${focus('select-mode')}>Select</button>` : ''}
+        </div>
         <div data-reminders-create-slot></div>
         ${recoveries()}
         ${detail ? '' : renderNotice()}
@@ -922,7 +1090,25 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
       }
       if (!action.startsWith(REMINDERS_ACTION_PREFIX)) return false;
       if (disposed) return true;
-      if (action !== 'reminders-open-record' && action !== 'reminders-open-mail') { linkedRecordRead++; linkedRecordBusy = false; linkedRecordError = undefined; }
+      if (action !== 'reminders-open-record' && action !== 'reminders-open-follow-up' && action !== 'reminders-open-mail' && action !== 'reminders-open-event') {
+        linkedRecordRead++; linkedRecordBusy = false; linkedRecordError = undefined;
+      }
+      if (action === 'reminders-open-event') {
+        const detail = state.detail, ref = detail?.reminder?.event_anchor, get = callers.getEvent;
+        const view = target.ownerDocument.defaultView;
+        if (!detail || !ref || !get || !view || linkedRecordBusy || !beforeLeave()) return true;
+        const mine = ++linkedRecordRead;
+        linkedRecordBusy = true; linkedRecordError = undefined; deps.render();
+        const current = () => !disposed && mine === linkedRecordRead && state.detail === detail && deps.isActive?.() !== false;
+        void (async () => {
+          try {
+            const href = await confirmedReminderEventHref(ref, get);
+            if (current() && leaveAllowed()) view.location.hash = href;
+          } catch (cause) { if (current()) linkedRecordError = humanizeRpcError(cause); }
+          finally { if (current()) { linkedRecordBusy = false; deps.render(); } }
+        })();
+        return true;
+      }
       if (action === 'reminders-open-mail') {
         const detail = state.detail, ref = detail?.reminder?.mail_ref;
         if (!detail || !ref || !deps.readMail || !deps.openMail || linkedRecordBusy || !beforeLeave()) return true;
@@ -941,8 +1127,10 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
         })();
         return true;
       }
-      if (action === 'reminders-open-record') {
-        const detail = state.detail, ref = readReminderRecordReference(detail?.reminder?.record_ref);
+      if (action === 'reminders-open-record' || action === 'reminders-open-follow-up') {
+        const followUp = action === 'reminders-open-follow-up';
+        const detail = state.detail, link = detail?.reminder?.follow_up;
+        const ref = readReminderRecordReference(followUp ? link?.status === 'linked' ? link.task : undefined : detail?.reminder?.record_ref);
         if (!detail || !ref || !deps.readRecord || !deps.openRecord || linkedRecordBusy || !beforeLeave()) return true;
         const mine = ++linkedRecordRead;
         linkedRecordBusy = true; linkedRecordError = undefined; deps.render();
@@ -954,19 +1142,39 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
             if (!matchesReminderRecord(ref, response.entity)) throw new Error('The linked record was removed or replaced. It cannot be opened from this reminder.');
             linkedRecordBusy = false;
             if (!beforeLeave()) return;
-            deps.openRecord!(response);
+            deps.openRecord!(response, followUp ? 'linked-follow-up' : 'linked-record');
           } catch (error) { if (current()) linkedRecordError = humanizeRpcError(error); }
           finally { if (current()) { linkedRecordBusy = false; deps.render(); } }
         })();
         return true;
       }
-      if (triage.handleAction(action)) return true;
+      if (selecting && triage.handleAction(action)) return true;
       if (triage.writing()) { beforeLeave(); return true; }
+      if (action === 'reminders-follow-up-start') {
+        const detail = state.detail;
+        if (state.working === null && !detail?.loading && detail?.reminder?.follow_up?.status === 'available' && beforeLeave()) {
+          const title = detail.reminder.text.trim().replace(/\s+/gu, ' ').slice(0, TASK_TITLE_MAX).replace(/[\uD800-\uDBFF]$/u, '').trimEnd();
+          followUpDraft = { id: detail.id, initialTitle: title, title, dueOn: '' };
+          state = { ...state, notice: null };
+          pendingFocus = { key: 'follow-up-title' };
+          deps.render();
+        }
+        return true;
+      }
+      if (action === 'reminders-follow-up-cancel') {
+        if (state.working === null && followUpDraft) {
+          followUpDraft = null;
+          state = { ...state, notice: null };
+          pendingFocus = { key: 'follow-up-start', fallback: ['linked-follow-up', 'detail'] };
+          deps.render();
+        }
+        return true;
+      }
       const id = target.getAttribute('data-reminder-id') ?? '';
       if (action === 'reminders-back') { if (!deps.onBack?.()) open(null); return true; }
       if (action === 'reminders-open') {
         if (find(id) || state.delivered.some(row => row.reminder_id === id)) {
-          open(id, true, deps.desktopWorkspace?.() === true && target.classList?.contains('reminders-open-row'));
+          open(id, true, target.classList?.contains('reminders-open-row'));
         }
         return true;
       }
@@ -978,9 +1186,24 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
         if (!state.loading && !state.moreLoading && !state.detail?.loading && beforeLeave()) { triage.reset(); void refreshCurrent(false); }
         return true;
       }
-      if (action === 'reminders-history-toggle') {
-        // The browser opens or shuts it; the state keeps it so across repaints.
-        state = { ...state, historyOpen: !state.historyOpen };
+      if (action === 'reminders-view-waiting' || action === 'reminders-view-history') {
+        const nextView = action === 'reminders-view-history' ? 'history' : 'waiting';
+        if (nextView !== view) open(null, true, false, nextView);
+        return true;
+      }
+      if (action === 'reminders-select-mode') {
+        if (view === 'waiting' && (selecting || triage.canSelect()) && beforeLeave()) {
+          triage.reset();
+          selecting = !selecting;
+          pendingFocus = { key: 'select-mode', fallback: 'waiting' };
+          deps.render();
+        }
+        return true;
+      }
+      if (action === 'reminders-filter-options') {
+        filtersOpen = !filtersOpen;
+        pendingFocus = { key: 'filters' };
+        deps.render();
         return true;
       }
       retireAgain();
@@ -994,7 +1217,7 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
       const reminder = find(id);
       if (action === 'reminders-time-preset') {
         const preset = REMINDER_TIME_PRESETS.find(value => value.key === target.getAttribute('data-reminder-time-preset'));
-        if (!preset || !editing || editing.id !== id || reminder?.state !== 'pending' || reminder.managed_by === 'clock') return true;
+        if (!preset || !editing || editing.id !== id || reminder?.state !== 'pending' || reminder.managed_by === 'clock' || relativeLead(reminder)) return true;
         try {
           const choice = reminderTimePreset(preset.key, now(), editing.zone);
           state = { ...state, editing: { ...editing, value: choice.value, choice: { preset: preset.key, at: choice.at }, error: null, errorField: undefined } };
@@ -1005,7 +1228,8 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
       }
       if (action === 'reminders-edit' || action === 'reminders-cancel') triage.reset();
       if (action === 'reminders-edit' && reminder !== undefined && reminder.managed_by !== 'clock' && reminder.state === 'pending') {
-        const initialValue = reminderWallClockValue(reminder.at, zoneOf(reminder));
+        const lead = relativeLead(reminder);
+        const initialValue = lead ? String(lead) : reminderWallClockValue(reminder.at, zoneOf(reminder));
         state = {
           ...state, confirming: null, notice: null,
           editing: { id, value: initialValue, initialValue, initialAt: reminder.at, text: reminder.text, initialText: reminder.text,
@@ -1037,6 +1261,7 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     handleInput: (target) => {
       if (target.getAttribute(REMINDERS_FIELD_ATTR) === 'triage-at') return triage.handleChange(target);
       const field = target.getAttribute(REMINDERS_FIELD_ATTR);
+      if (updateFollowUpField(field, target)) return true;
       if (field === 'query' || field === 'from' || field === 'through') {
         state = { ...state, draft: { ...state.draft, [field]: (target as HTMLInputElement).value } }; return true;
       }
@@ -1054,8 +1279,9 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     },
 
     handleChange: (target) => {
-      if (triage.handleChange(target)) return true;
+      if (selecting && triage.handleChange(target)) return true;
       const field = target.getAttribute(REMINDERS_FIELD_ATTR);
+      if (updateFollowUpField(field, target)) return true;
       if (field === 'status') {
         const status = (target as HTMLSelectElement).value;
         if (status === 'all' || isReminderState(status)) state = { ...state, draft: { ...state.draft, status } };
@@ -1082,14 +1308,14 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     },
 
     isBusy: () => triage.isBusy() || again !== null || linkedRecordBusy || state.detail?.loading === true || state.loading || state.moreLoading || state.working !== null || state.editing !== null || state.confirming !== null
-      || createForm?.hasDraft() === true || JSON.stringify(state.draft) !== JSON.stringify(state.applied),
+      || followUpDraft !== null || createForm?.hasDraft() === true || JSON.stringify(state.draft) !== JSON.stringify(state.applied),
     beforeLeave,
     whenLoaded: () => Promise.all([again !== null ? againPending : state.detail ? detailPending : pending,
       ...(listReader ? [pending] : []), triage.whenSettled()]).then(() => undefined),
 
     hasUnsavedChanges: () => {
       const editing = state.editing;
-      if (createForm?.hasDraft()) return true;
+      if (createForm?.hasDraft() || dirtyFollowUp()) return true;
       if (editing === null) return false;
       const reminder = find(editing.id);
       return reminder !== undefined && dirtyEdit();
@@ -1118,6 +1344,8 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
       const reviewLayoutChanged = hadReviewPane !== (reviewList !== null);
       const searchForm = root.querySelector?.<HTMLFormElement>('[data-reminders-search]');
       if (searchForm) searchForm.onsubmit = event => { event.preventDefault(); applyFilters(); };
+      const followUpForm = root.querySelector?.<HTMLFormElement>('[data-reminders-follow-up]');
+      if (followUpForm) followUpForm.onsubmit = event => { event.preventDefault(); void saveFollowUp(); };
       const createSlot = root.querySelector?.('[data-reminders-create-slot]');
       if (state.creating && createHost && createSlot && createHost.parentNode !== createSlot) createSlot.appendChild(createHost);
       if (createFocus?.isConnected) { createFocus.focus({ preventScroll: true }); createFocus = null; return; }
@@ -1175,30 +1403,39 @@ export const REMINDERS_STYLES = `
 [${REMINDERS_HOST_ATTR}] .reminders-header > .data-section-title { margin:0; font-size:20px; font-weight:600; line-height:1.2; }
 [${REMINDERS_HOST_ATTR}] .reminders-header-actions { display:flex; flex-wrap:wrap; gap:8px; min-width:0; }
 [${REMINDERS_HOST_ATTR}] .reminders-header-actions > .data-button--primary { min-width:var(--wc-task-action-width,7.5rem); }
-[${REMINDERS_HOST_ATTR}] .reminders-filters { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:12px; min-width:0; margin:16px 0; }
-[${REMINDERS_HOST_ATTR}] .reminders-filter-fields { display:grid; grid-template-columns:minmax(0,1fr) repeat(2,minmax(0,10rem)); gap:12px; min-width:0; }
-[${REMINDERS_HOST_ATTR}] .reminders-filters label { display:flex; flex-direction:column; gap:6px; min-width:0; font-size:12px; font-weight:600; line-height:1.4; color:var(--muted); }
-[${REMINDERS_HOST_ATTR}] .reminders-filters :is(input,select) { box-sizing:border-box; width:100%; min-width:0; max-width:100%; min-height:var(--wc-control-h,44px); padding:0 10px; border-radius:var(--wc-radius,9px); font-weight:400; }
-[${REMINDERS_HOST_ATTR}] .reminders-date-range { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); grid-column:1 / -1; gap:12px; min-width:0; }
-[${REMINDERS_HOST_ATTR}] .reminders-filter-actions { display:flex; gap:8px; grid-column:2; grid-row:1; min-width:0; }
-[${REMINDERS_HOST_ATTR}] .reminders-header-actions > .data-button,
-[${REMINDERS_HOST_ATTR}] .reminders-filter-actions > .data-button { min-height:var(--wc-control-h,44px); padding:0 12px; border-radius:var(--wc-radius,9px); font-weight:600; }
-[${REMINDERS_HOST_ATTR}] .reminders-filters > p { grid-column:1 / -1; margin:0; }
-@media(max-width:1100px) {
-  [${REMINDERS_HOST_ATTR}] .reminders-filters { grid-template-columns:minmax(0,1fr); }
-  [${REMINDERS_HOST_ATTR}] .reminders-filter-actions { grid-column:1; grid-row:auto; justify-content:flex-end; }
+[${REMINDERS_HOST_ATTR}] .reminders-view-bar {
+  display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0 8px;
+  border-bottom:1px solid var(--border); margin:0 0 12px;
 }
-@media(max-width:600px) {
-  [${REMINDERS_HOST_ATTR}] .reminders-filter-fields { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  [${REMINDERS_HOST_ATTR}] .reminders-filter-fields > label:first-child { grid-column:1 / -1; }
-  [${REMINDERS_HOST_ATTR}] .reminders-filter-actions > .data-button { flex:1; }
+[${REMINDERS_HOST_ATTR}] .reminders-views { display:flex; gap:4px; }
+[${REMINDERS_HOST_ATTR}] .reminders-view {
+  min-height:44px; padding:0 10px; border:0; border-bottom:2px solid transparent; background:transparent;
+  color:var(--muted); font:inherit; font-size:14px; font-weight:600; white-space:nowrap; cursor:pointer;
 }
-@media(max-width:380px) {
-  [${REMINDERS_HOST_ATTR}] .reminders-header-actions { width:100%; }
-  [${REMINDERS_HOST_ATTR}] .reminders-header-actions > .data-button { flex:1; }
-  [${REMINDERS_HOST_ATTR}] .reminders-filter-fields,
-  [${REMINDERS_HOST_ATTR}] .reminders-date-range { grid-template-columns:minmax(0,1fr); }
+[${REMINDERS_HOST_ATTR}] .reminders-view:hover { color:var(--fg); background:var(--surface-subtle); }
+[${REMINDERS_HOST_ATTR}] .reminders-view[aria-pressed="true"] { border-bottom-color:var(--accent); color:var(--fg); }
+[${REMINDERS_HOST_ATTR}] .reminders-select-mode[aria-pressed="true"],
+[${REMINDERS_HOST_ATTR}] .reminders-search-bar > button[aria-expanded="true"] { background:var(--accent-weak); border-color:var(--accent); }
+[${REMINDERS_HOST_ATTR}] .reminders-filters { display:grid; gap:8px; min-width:0; margin:0 0 12px; }
+[${REMINDERS_HOST_ATTR}] .reminders-search-bar { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:8px; min-width:0; }
+[${REMINDERS_HOST_ATTR}] .reminders-filter-options {
+  display:grid; gap:10px; box-sizing:border-box; width:min(100%,32rem); padding:12px; min-width:0;
+  border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface);
 }
+[${REMINDERS_HOST_ATTR}] .reminders-filter-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; min-width:0; }
+[${REMINDERS_HOST_ATTR}] .reminders-filters label {
+  display:grid; gap:4px; min-width:0; font-size:12px; font-weight:600; line-height:1.4; color:var(--muted);
+}
+[${REMINDERS_HOST_ATTR}] .reminders-filters :is(input,select) {
+  box-sizing:border-box; width:100%; min-width:0; max-width:100%; min-height:var(--wc-control-h,44px); padding:0 10px;
+  border-radius:var(--wc-radius,9px); font-weight:400;
+}
+[${REMINDERS_HOST_ATTR}] :is(.reminders-header-actions,.reminders-filters) .data-button,
+[${REMINDERS_HOST_ATTR}] .reminders-select-mode {
+  min-height:var(--wc-control-h,44px); padding:0 10px; border-radius:var(--wc-radius,9px); font-weight:600;
+}
+[${REMINDERS_HOST_ATTR}] .reminders-select-mode { margin:2px 0; }
+[${REMINDERS_HOST_ATTR}] .reminders-filters > p { margin:0; }
 [${REMINDERS_HOST_ATTR}] { min-width: 0; }
 [${REMINDERS_HOST_ATTR}] .reminders-detail { display:grid; gap:20px; max-width:48rem; padding:24px; border:1px solid var(--border); border-radius:12px; background:var(--surface); min-width:0; }
 [${REMINDERS_HOST_ATTR}] .reminders-detail-text { margin:0; font-size:20px; line-height:1.5; overflow-wrap:anywhere; }
@@ -1206,7 +1443,6 @@ export const REMINDERS_STYLES = `
 [${REMINDERS_HOST_ATTR}] .reminders-detail-meta div { display:grid; gap:4px; min-width:0; }
 [${REMINDERS_HOST_ATTR}] .reminders-detail-meta dt { color:var(--muted); font-size:12px; }
 [${REMINDERS_HOST_ATTR}] .reminders-detail-meta dd { display:grid; gap:4px; margin:0; font-size:14px; overflow-wrap:anywhere; }
-[${REMINDERS_HOST_ATTR}] .reminders-intro { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
 [${REMINDERS_HOST_ATTR}] .reminders-notice { margin: 0 0 8px; font-size: 13px; min-height: 0; }
 [${REMINDERS_HOST_ATTR}] .reminders-notice:empty { display: none; }
 [${REMINDERS_HOST_ATTR}] .reminders-notice[data-tone="bad"] { color: var(--danger); }
@@ -1228,6 +1464,14 @@ export const REMINDERS_STYLES = `
 [${REMINDERS_HOST_ATTR}] .reminders-when { font-weight: 600; overflow-wrap: anywhere; }
 [${REMINDERS_HOST_ATTR}] .reminders-text { overflow-wrap: anywhere; min-width: 0; }
 [${REMINDERS_HOST_ATTR}] .reminders-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+[data-task-section="timing"] [data-work-linked-reminders] .reminders-row,
+.work-entity-commitment-reader.work-entity-reader--inline [data-work-linked-reminders] .reminders-row {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); align-items: start;
+}
+[data-task-section="timing"] [data-work-linked-reminders] .reminders-row > .reminders-buttons,
+.work-entity-commitment-reader.work-entity-reader--inline [data-work-linked-reminders] .reminders-row > .reminders-buttons {
+  grid-column: 1 / -1;
+}
 [${REMINDERS_HOST_ATTR}] .reminders-edit,
 [${REMINDERS_HOST_ATTR}] .reminders-confirm { display: grid; gap: 6px; grid-column: 1 / -1; font-size: 13px; }
 [${REMINDERS_HOST_ATTR}] .reminders-edit-timing { display:contents; }
@@ -1242,33 +1486,56 @@ export const REMINDERS_STYLES = `
 [${REMINDERS_HOST_ATTR}] .reminders-subtle { margin: 0; font-size: 12px; color: var(--muted); }
 [${REMINDERS_HOST_ATTR}] .reminders-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; color: var(--danger); font-size: 13px; }
 [${REMINDERS_HOST_ATTR}] .reminders-empty { color: var(--muted); max-width: 60ch; }
-[${REMINDERS_HOST_ATTR}] .reminders-history { margin-top: 16px; }
-[${REMINDERS_HOST_ATTR}] .reminders-history summary { cursor: pointer; font-size: 13px; margin-bottom: 8px; }
-[${REMINDERS_HOST_ATTR}] .reminders-past .reminders-row { color: var(--muted); }
-[${REMINDERS_HOST_ATTR}] .reminders-state { font-size: 12px; font-weight: 600; }
+[${REMINDERS_HOST_ATTR}] .reminders-history { display:grid; gap:8px; }
+[${REMINDERS_HOST_ATTR}] .reminders-day-heading { margin:8px 0 0; }
+[${REMINDERS_HOST_ATTR}] .reminders-day-heading:first-child { margin-top:0; }
+[${REMINDERS_HOST_ATTR}] .reminders-day-heading h3 { margin:0; font-size:13px; line-height:1.5; font-weight:650; }
+[${REMINDERS_HOST_ATTR}] .reminders-day-heading h3 span { margin-inline-start:6px; color:var(--muted); font-weight:400; }
+[${REMINDERS_HOST_ATTR}] .reminders-list-footer { display:grid; justify-items:start; gap:8px; margin-top:12px; }
+[${REMINDERS_HOST_ATTR}] :is(.reminders-queue,.reminders-past) .reminders-row {
+  grid-template-columns:minmax(0,1fr); padding:0; gap:0;
+}
+[${REMINDERS_HOST_ATTR}] .reminders-queue .reminders-row:has(> .reminders-triage-select) { grid-template-columns:auto minmax(0,1fr); }
+[${REMINDERS_HOST_ATTR}] .reminders-queue .reminders-triage-select { grid-column:1; justify-content:center; align-self:stretch; min-width:44px; }
+[${REMINDERS_HOST_ATTR}] .reminders-row > .reminders-row-copy { padding:10px 12px; }
+[${REMINDERS_HOST_ATTR}] :is(.reminders-queue,.reminders-past) .reminders-row > .reminders-buttons { padding:0 12px 8px; }
+[${REMINDERS_HOST_ATTR}] .reminders-queue .reminders-row > :is(.reminders-buttons,.reminders-managed) { grid-column:1 / -1; }
+[${REMINDERS_HOST_ATTR}] .reminders-queue .reminders-row > .reminders-managed { padding:0 12px 8px; }
+[${REMINDERS_HOST_ATTR}] .reminders-queue .reminders-row > :is(.reminders-edit,.reminders-confirm) { padding:10px 12px; }
 [${REMINDERS_HOST_ATTR}] .reminders-open-row {
-  display:grid; grid-column:1 / span 2; grid-template-columns:minmax(0,14em) minmax(0,1fr); align-items:center;
-  gap:6px 16px; width:100%; min-width:0; min-height:44px; padding:8px 10px; border:0; border-radius:6px;
+  display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:12px; width:100%; min-width:0;
+  min-height:48px; padding:8px 12px; border:0; border-radius:7px;
   background:transparent; color:inherit; font:inherit; text-align:start; cursor:pointer;
 }
-[${REMINDERS_HOST_ATTR}] .reminders-row-time { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 10px; min-width:0; }
+[${REMINDERS_HOST_ATTR}] .reminders-open-row::after {
+  content:""; width:7px; height:7px; margin-inline-end:3px; transform:rotate(-45deg);
+  border-inline-end:1px solid var(--muted); border-block-end:1px solid var(--muted);
+}
+[${REMINDERS_HOST_ATTR}] .reminders-open-row:dir(rtl)::after { transform:rotate(45deg); }
 [${REMINDERS_HOST_ATTR}] .reminders-open-row:hover { background:var(--surface-subtle); }
 [${REMINDERS_HOST_ATTR}] .reminders-open-row[aria-current="true"] { background:var(--accent-weak); box-shadow:inset 3px 0 var(--accent); }
+[${REMINDERS_HOST_ATTR}] :is(.reminders-open-row,.reminders-view):focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+[${REMINDERS_HOST_ATTR}] .reminders-row-copy {
+  display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:2px 16px; min-width:0;
+}
+[${REMINDERS_HOST_ATTR}] .reminders-row-message { display:grid; gap:2px; min-width:0; font-size:14px; font-weight:600; }
+[${REMINDERS_HOST_ATTR}] .reminders-row-message .reminders-subtle { font-weight:400; overflow-wrap:anywhere; }
+[${REMINDERS_HOST_ATTR}] .reminders-row-time { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 10px; min-width:0; color:var(--muted); font-size:12px; }
+[${REMINDERS_HOST_ATTR}] .reminders-row-time .reminders-when { font-weight:400; font-variant-numeric:tabular-nums; }
+[${REMINDERS_HOST_ATTR}] .reminders-state { font-size:12px; font-weight:600; }
+[${REMINDERS_HOST_ATTR}] .reminders-past .reminders-row-copy,
+[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-row-copy { grid-template-columns:minmax(0,1fr); }
+@media (min-width:721px) {
+  [${REMINDERS_HOST_ATTR}] .reminders-past .reminders-row:has(> .reminders-buttons) { grid-template-columns:minmax(0,1fr) auto; }
+  [${REMINDERS_HOST_ATTR}] .reminders-past .reminders-row > .reminders-buttons { padding:0 8px 0 0; }
+}
+@media (max-width:600px) {
+  [${REMINDERS_HOST_ATTR}] .reminders-row-copy { grid-template-columns:minmax(0,1fr); }
+}
 [${REMINDERS_HOST_ATTR}] .reminders-workspace {
   display:grid; grid-template-columns:minmax(17rem,38%) minmax(0,1fr); align-items:start; gap:var(--wc-space-lg,24px); min-width:0;
 }
 [${REMINDERS_HOST_ATTR}] .reminders-workspace-list { min-width:0; }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-filters { grid-template-columns:minmax(0,1fr); margin-block-start:0; }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-filter-fields { grid-template-columns:repeat(2,minmax(0,1fr)); }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-filter-fields > label:first-child { grid-column:1 / -1; }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-filter-actions { grid-column:1; grid-row:auto; }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-filter-actions > .data-button { flex:1; }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-triage--compact { padding:0; border:0; }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-row { grid-template-columns:auto minmax(0,1fr); gap:4px; padding:4px; }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-open-row { grid-column:1 / -1; grid-template-columns:minmax(0,1fr); }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-triage-select { grid-column:1; justify-content:center; align-self:stretch; min-width:44px; }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-triage-select + .reminders-open-row { grid-column:2; }
-[${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-when { font-size:12px; color:var(--muted); }
 [${REMINDERS_HOST_ATTR}] .reminders-triage--pane {
   display:block; position:sticky; top:var(--wc-space-md,16px); margin:0; padding:0;
   border-radius:var(--wc-radius,9px); background:var(--surface);

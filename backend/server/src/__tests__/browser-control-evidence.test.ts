@@ -23,6 +23,17 @@ it('names the native operation, exact option values and current checked state', 
     { ref: 'e4', kind: 'radio', group: 'priority', checked: false },
   ] });
 });
+it('identifies the exact live date range after native validation', () => {
+  const html = '<input type="date" ref="e1" data-recued-native-form data-recued-user-invalid="true"'
+    + ' aria-label="Reservation" min="2027-05-01" max="2027-05-31" data-recued-invalid-reasons="range-overflow">'
+    + '<input type="date" ref="e2" value="2027-06-07" max="2027-08-31">'
+    + '<input type="date" ref="e3" max="2027-02-29" data-recued-user-invalid="true" data-recued-invalid-reasons="range-overflow">';
+  const result = evidence(html);
+  expect(isBrowserControlEvidence(result)).toBe(true);
+  expect(result?.items).toEqual([{ ref: 'e1', kind: 'date', label: 'Reservation', native: true, disabled: false,
+    form_owned: true, action: { do: 'type' }, value_kind: 'iso_date',
+    date_range: { min: '2027-05-01', max: '2027-05-31', violation: 'range_overflow' } }]);
+});
 it('keeps the authored label separate from a value derived from the option body', () => {
   const html = '<select ref="e1" aria-label="Dispatch lane"><option label="North depot" selected>Route record</option>'
     + '<option label="South depot" value="S04">Route record</option></select>';
@@ -31,6 +42,16 @@ it('keeps the authored label separate from a value derived from the option body'
     { label: 'South depot', value: 'S04', selected: false, disabled: false },
   ]);
   expect(outlinePage(html).text).toContain('= "North depot": North depot | South depot');
+});
+it('uses captured native names for selects independently of their IDs', () => {
+  const html = '<label for="lane">Dispatch lane</label>'
+    + '<select id="lane" ref="e1" data-recued-native-label="Dispatch lane"><option>North</option></select>'
+    + '<select id="lane" ref="e2" data-recued-native-label="Receiving lane"><option>South</option></select>'
+    + '<select id="lane" ref="e3" name="reserve" data-recued-native-label=""><option>East</option></select>'
+    + '<select id="lane" ref="e4" aria-label="Priority lane" data-recued-native-label="Road lane"><option>West</option></select>';
+  expect(evidence(html)?.items.map(({ ref, label }) => [ref, label])).toEqual([
+    ['e1', 'Dispatch lane'], ['e2', 'Receiving lane'], ['e3', 'reserve'], ['e4', 'Priority lane'],
+  ]);
 });
 it('omits hidden values and structural placeholders and marks incomplete choices', () => {
   const html = '<select ref="e1" multiple aria-label="Tags"><option selected>A &amp; B</option>'
@@ -63,14 +84,29 @@ it('does not confuse a native option with a background tab named Work', () => {
   expect(findControl(outlinePage(html, page).controls, 'Category')).toMatchObject({ ref: 'e1' });
   expect(evidence(html)!.items.map(item => item.ref)).not.toContain('e8');
 });
+it('keeps reflected popup links within the active native modal', () => {
+  const html = '<div role="listbox" data-recued-popup-key="popup-1"><div ref="e1" role="option">Background</div></div>'
+    + '<dialog modal><input ref="e2" role="combobox" aria-label="Destination" data-recued-combobox-popups="popup-1 popup-2">'
+    + '<div role="listbox" data-recued-popup-key="popup-2"><div ref="e3" role="option">Receiving</div>'
+    + '<div ref="e4" role="option" data-recued-inert>Unavailable</div></div></dialog>';
+  expect(evidence(html)).toMatchObject({ scope: 'dialog', items: [
+    { ref: 'e2', label: 'Destination' },
+    { ref: 'e3', label: 'Receiving', owner_ref: 'e2' },
+  ] });
+  const controls = outlinePage(html, page).controls;
+  expect(findControl(controls, 'Background')).toHaveProperty('none');
+  expect(findControl(controls, 'Unavailable')).toHaveProperty('none');
+});
 it('custom widgets use click/read and retain mixed or unknown state', () => {
   const html = '<div role="checkbox" ref="e1" aria-checked="mixed">Tasks</div>'
-    + '<div role="switch" ref="e2">Alerts</div><div role="combobox" ref="e3" aria-expanded="false">Category</div>';
+    + '<div role="switch" ref="e2">Alerts</div><div role="combobox" ref="e3" aria-expanded="false">Category</div>'
+    + '<div role="switch" ref="e4" aria-checked="mixed">Reminders</div>';
   const result = evidence(html)!;
   expect(result.items[0]).toMatchObject({ checked: 'mixed', native: false, action: { do: 'click' }, follow_up: { do: 'read' } });
   expect(result.items[1]).not.toHaveProperty('checked');
   expect(result.items[2]).toMatchObject({ expanded: false });
   expect(result.items[2]).not.toHaveProperty('options');
+  expect(result.items[3]).toMatchObject({ label: 'Reminders', checked: false });
   expect(isBrowserControlEvidence({ ...result, items: [{ ...result.items[0], action: { do: 'type' }, value_kind: 'true_or_false' }] })).toBe(false);
 });
 it('bounds choices and observations and supplies no actionable state while loading', () => {

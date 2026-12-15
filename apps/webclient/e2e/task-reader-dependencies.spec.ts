@@ -18,6 +18,49 @@ const boot = async (page: Page, prepare?: (fixture: Fixture) => void, hash = '#d
 };
 const back = (page: Page) => reader(page).getByRole('button', { name: 'Back to task', exact: true });
 
+test('sets a readiness reminder from a commitment-only task and returns after fulfilling the promise', async ({ page }) => {
+  const f = await installTaskReaderFixture(page, { taskReadyReminders: true });
+  try {
+    f.seedCommitment('promise-one', { direction: 'inbound', statement: 'Deliver final artwork', blocks_task_ids: ['task-one'] });
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/task/task-one`);
+    await expect(summary(page)).toHaveText('Waiting on 1 commitment');
+    await dependencies(page).getByRole('button', { name: 'Remind me when this is ready', exact: true }).click();
+    await expect(dependencies(page).getByText('Reminder set', { exact: true })).toBeVisible();
+
+    const link = dependencies(page).getByRole('link', { name: 'Deliver final artwork', exact: true });
+    await link.focus();
+    await link.press('Enter');
+    const commitment = page.locator('.work-entity-commitment-reader');
+    await expect(commitment.getByText('Deliver final artwork', { exact: true })).toBeVisible();
+    await commitment.getByRole('button', { name: 'Mark fulfilled', exact: true }).click();
+    await expect.poll(() => f.commitment().lifecycle_state).toBe('fulfilled');
+    await commitment.getByRole('button', { name: 'Back to task', exact: true }).click();
+    await expect(summary(page)).toHaveText('Dependencies complete');
+    await expect(dependencies(page)).toContainText('Commitment · Fulfilled');
+    await expect(link).toBeFocused();
+  } finally { f.dispose(); }
+});
+
+test('sets and stops a persistent readiness reminder from the task dependency section', async ({ page }) => {
+  const f = await installTaskReaderFixture(page, { taskReadyReminders: true });
+  try {
+    f.update({ blocks_task_ids: ['task-two'] });
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/task/task-one`);
+    const arm = dependencies(page).getByRole('button', { name: 'Remind me when this is ready', exact: true });
+    const stop = dependencies(page).getByRole('button', { name: 'Stop reminder', exact: true });
+    await arm.click();
+    await expect(dependencies(page).getByText('Reminder set', { exact: true })).toBeVisible();
+    await expect(stop).toBeFocused();
+    await page.reload();
+    await expect(dependencies(page).getByText('Reminder set', { exact: true })).toBeVisible();
+    await stop.click();
+    await expect(arm).toBeFocused();
+    await page.reload();
+    await expect(arm).toBeVisible();
+    expect(f.writes).toEqual([]);
+  } finally { f.dispose(); }
+});
+
 test('reads named dependencies and confirmed status without writes or duplicate references', async ({ page }, info) => {
   const f = await boot(page, f => {
     f.update({ blocks_task_ids: ['task-two', 'task-two', 'finished'] });

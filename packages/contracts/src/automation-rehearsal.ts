@@ -1,4 +1,5 @@
 /** Saved dispatch-selection scenarios. Neither a result nor an activation authorizes a run. */
+import { readWorkingDayClosedDates } from './schedule-working-days.js';
 import { RpcError } from './rpc/types.js';
 import { regressionJson, type RegressionJson } from './recipe-regression.js';
 
@@ -7,7 +8,7 @@ export const AUTOMATION_REHEARSAL_LIMITS = Object.freeze({ cases: 40, document_b
 export type RehearsalTarget = { kind: 'trigger' | 'schedule' | 'timer'; id: string };
 export type RehearsalConfiguration =
   | { kind: 'trigger'; enabled: boolean; pattern: string; filter: Record<string, string | number | boolean> | null; fields: string[] | null; watch_interval_ms: number | null }
-  | { kind: 'schedule'; enabled: boolean; cron_expression: string; missed_policy: 'auto' | 'ask' | 'skip' | 'catch_up' }
+  | { kind: 'schedule'; enabled: boolean; cron_expression: string; working_day_closed_dates?: string[]; missed_policy: 'auto' | 'ask' | 'skip' | 'catch_up' }
   | { kind: 'timer'; enabled: boolean; reset_circuit: boolean };
 export type RehearsalVerdict = 'start' | 'skip' | 'ask';
 export interface RehearsalCase {
@@ -66,7 +67,7 @@ export const parseRehearsalTarget = (raw: unknown): RehearsalTarget => {
   return { kind: value.kind, id: rehearsalText(value.id, 'an existing automation id') };
 };
 export const parseRehearsalConfiguration = (raw: unknown): RehearsalConfiguration => {
-  const value = rehearsalObject(raw, ['kind', 'enabled', 'pattern', 'filter', 'fields', 'watch_interval_ms', 'cron_expression', 'missed_policy', 'reset_circuit']);
+  const value = rehearsalObject(raw, ['kind', 'enabled', 'pattern', 'filter', 'fields', 'watch_interval_ms', 'cron_expression', 'working_day_closed_dates', 'missed_policy', 'reset_circuit']);
   const enabled = boolean(value.enabled);
   if (value.kind === 'timer') {
     rehearsalObject(raw, ['kind', 'enabled', 'reset_circuit']);
@@ -75,9 +76,15 @@ export const parseRehearsalConfiguration = (raw: unknown): RehearsalConfiguratio
     return { kind: 'timer', enabled, reset_circuit };
   }
   if (value.kind === 'schedule') {
-    rehearsalObject(raw, ['kind', 'enabled', 'cron_expression', 'missed_policy']);
+    rehearsalObject(raw, ['kind', 'enabled', 'cron_expression', 'working_day_closed_dates', 'missed_policy']);
     if (!['auto', 'ask', 'skip', 'catch_up'].includes(String(value.missed_policy))) throw new RpcError('bad_request', 'Choose a missed-run policy.', 400);
+    let dates: string[] | undefined;
+    if (value.working_day_closed_dates !== undefined) {
+      try { dates = readWorkingDayClosedDates(value.working_day_closed_dates); }
+      catch (err) { throw new RpcError('bad_request', err instanceof Error ? err.message : 'Choose valid closed dates.', 400); }
+    }
     return { kind: 'schedule', enabled, cron_expression: rehearsalText(value.cron_expression, 'a cron expression'),
+      ...(dates ? { working_day_closed_dates: dates } : {}),
       missed_policy: value.missed_policy as 'auto' | 'ask' | 'skip' | 'catch_up' };
   }
   if (value.kind !== 'trigger') throw new RpcError('bad_request', 'Unknown automation configuration.', 400);

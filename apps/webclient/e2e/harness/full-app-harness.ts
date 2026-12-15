@@ -67,7 +67,7 @@ import { nextStepsChatFixture, nextStepsRpc } from './next-steps-fixture.js';
 import { setupRpc } from './setup-fixture.js';
 import { localUpdateUndoDemoReply } from './local-update-undo.js';
 import { localChangesDemoReply } from './local-change-sets.js';
-import { recordsBrowseGetReply, recordsBrowseReply } from './records-browse.js';
+import { recordsBrowseChangesReply, recordsBrowseGetReply, recordsBrowseReply } from './records-browse.js';
 import { recordsImportReply } from './records-import.js';
 import { chatHistorySearchReply } from './chat-history-search.js';
 import { todayDemoReply, todayEmptyDemoReply } from './today-view.js';
@@ -1805,6 +1805,8 @@ const buildFakeTransport = (
           },
           { key: 'amount', slot: 'dec1', kind: 'decimal', required: true },
           { key: 'parent', slot: 'r1', kind: 'ref', required: false },
+          ...(searchParams.get('records_browse') === '1'
+            ? [{ key: 'status', slot: 's3' as const, kind: 'string' as const, required: true }] : []),
         ],
       },
       ...(recordsNavigationDemo
@@ -2763,11 +2765,21 @@ const buildFakeTransport = (
         if (rpc.method === 'server.getLLMUsage') {
           // This read participates in the AI page's initial load. Leaving it
           // unanswered times out the connection and blocks later mutations.
+          const workDemo = new URLSearchParams(location.search).has('ai_budget_breakdown');
           result = {
             day: new Date(FIXED_NOW).toISOString().slice(0, 10),
             sources: [],
-            server_tokens_today: 0,
+            server_tokens_today: workDemo ? 400 : 0,
             server_budget_tokens: aiBudget,
+            ...(workDemo ? { by_work: {
+              tokens: { chat: 30, scheduled_prompt: 20, recipe: 320, housekeeping: 10, unattributed: 20 },
+              schedules: [
+                { schedule_id: 'schedule-e2e-2', recipe_id: 'weekly-report', recipe_name: 'Weekly report', tokens: 270,
+                  schedule: { cron_expression: '0 16 * * 5' } },
+                { schedule_id: 'schedule-e2e-1', recipe_id: 'daily-brief', recipe_name: 'Daily brief', tokens: 35,
+                  schedule: { cron_expression: '0 9 * * *' } },
+              ],
+            } } : {}),
           } satisfies ServerLlmUsageResponse;
         }
         if (rpc.method === 'housekeeping.cache.clear') {
@@ -3953,7 +3965,9 @@ const buildFakeTransport = (
         // spec on "Loading Records…" from 988d9ceda on. The feed carries the
         // same event the outbox reports: a record changed whether or not its
         // notification was delivered. Past the reviewer's mark, nothing is new.
-        if (recordsDemo && rpc.method === 'records.changes.list') {
+        if (recordsDemo && rpc.method === 'records.changes.list' && searchParams.get('records_review') === '1') {
+          result = recordsBrowseChangesReply(rpc.args as Parameters<typeof recordsBrowseChangesReply>[0]);
+        } else if (recordsDemo && rpc.method === 'records.changes.list') {
           const change = {
             event_id: 'event-job-1',
             type: recordsDemoEventType,
@@ -8054,6 +8068,13 @@ const buildFakeTransport = (
         }
         // Opt-in per-test fixture for populated customer-work journeys. The
         // normal harness and production transport have no override.
+        if (rpc.method.startsWith('form_response.batch.')) error = { code: 'unknown_method', message: 'Response batches are unavailable in this fixture.' };
+        if (rpc.method.startsWith('reception.intake_details.')) error = { code: 'unknown_method', message: 'Visitor updates are unavailable in this fixture.' };
+        if (rpc.method.startsWith('reception.intake_replies.')) error = { code: 'unknown_method', message: 'Intake replies are unavailable in this fixture.' };
+        if (rpc.method === 'work_entity.note.procedures.list' && result === undefined && error === undefined) {
+          result = { items: [], more: false };
+        }
+        if (rpc.method.startsWith('records.recipe_batch.')) error = { code: 'unknown_method', message: 'Records batches are unavailable in this fixture.' };
         const receptionFixture=(window as Window & {__receptionFixture?: (method:string,args:unknown)=>Promise<{result?:unknown;error?:{code:string;message:string}}|undefined>}).__receptionFixture;
         if(receptionFixture){const receptionReply=await receptionFixture(rpc.method,rpc.args);if(receptionReply){result=receptionReply.result;error=receptionReply.error;}}
         // Empty baselines for Today and exact-record reminder reads. Populated
@@ -8068,8 +8089,23 @@ const buildFakeTransport = (
         // Unwired task-watch attachments behave like an older server. Journeys
         // that use them override this with the real owner handlers below.
         if (rpc.method.startsWith('mail.follow_up.task.')) error = { code: 'unknown_method', message: 'Task reply-watch links are not enabled in this fixture.' };
+        if (rpc.method.startsWith('reminder.task_ready.')) error = { code: 'unknown_method', message: 'Task readiness reminders are not enabled in this fixture.' };
+        if (rpc.method.startsWith('work_entity.task.deadlines.')) error = { code: 'unknown_method', message: 'Deadline review is not enabled in this fixture.' };
+        if (rpc.method === 'work_entity.task.time.pending') error = { code: 'unknown_method', message: 'Time review is not enabled in this fixture.' };
         // D-408 slice 3 — a record's lasting Chat behaves like an older server here: "Chat about this" opens a new Chat.
         if (rpc.method.startsWith('record_chat.')) error = { code: 'unknown_method', message: 'Record Chats are not enabled in this fixture.' };
+        // D-410 ruling 17 — the warning before a change behaves like an older server here, so every change goes at once.
+        // Left unanswered, it would hold every rule or dish switched on. `record-starts-warning.spec.ts` answers it
+        // through `__connectionsFixture` below.
+        if (rpc.method === 'ai_automation.record_starts.preview') error = { code: 'unknown_method', message: 'The warning before a change is not enabled in this fixture.' };
+        // D-410 slice 4b — the Set up page's line for each AI automation, as a server with none has them. Left
+        // unanswered, its summary said "Checking…" for good (setup.spec.ts, since 7ea3aa41c7).
+        if (rpc.method === 'ai_automation.setup' && result === undefined && error === undefined) result = { automations: [] };
+        // D-410 ruling 28 — each IMAP mailbox's sender check, as a server with none pinned answers it. Left unanswered, it
+        // was pending for good, so every test saw only a mailbox page before it lands (a fixture answers its own).
+        if (rpc.method === 'collection.mail.checker_pin.get' && result === undefined && error === undefined) result = { mailboxes: [] };
+        if (rpc.method === 'collection.calendar.event.availability') error = { code: 'unknown_method', message: 'Calendar availability is unavailable in this fixture.' };
+        if (rpc.method === 'collection.mail.labels.list') error = { code: 'unknown_method', message: 'Gmail labels are unavailable in this fixture.' };
         const connectionsFixture = (window as Window & { __connectionsFixture?: (method: string, args: unknown) => Promise<{ result?: unknown; error?: { code: string; message: string } } | undefined> }).__connectionsFixture;
         if (connectionsFixture) { const reply = await connectionsFixture(rpc.method, rpc.args); if (reply) { result = reply.result; error = reply.error; } }
         // An opt-in persisted anchor lets result-navigation tests reach a real
@@ -9349,15 +9385,6 @@ const recoveryOwnerHeartbeatMs =
   && requestedRecoveryOwnerHeartbeatMs > 0
     ? requestedRecoveryOwnerHeartbeatMs
     : undefined;
-const requestedPairResponseDelayMs = Number.parseInt(
-  searchParams.get('pair_response_delay_ms') ?? '',
-  10,
-);
-const pairResponseDelayMs =
-  Number.isFinite(requestedPairResponseDelayMs)
-  && requestedPairResponseDelayMs > 0
-    ? Math.min(requestedPairResponseDelayMs, 5_000)
-    : 0;
 const interruptedPairTransitionJourney =
   multiTabTransitionJourney
   && searchParams.get('fail_pair_once') === '1';
@@ -9872,10 +9899,6 @@ const installRecoveryPairFetch = (
     // queues contain only resolvers; no recovery words or pairing data.
     if (holdPairResponse) {
       await new Promise<void>((resolve) => { heldPairResponses.push(resolve); });
-    } else if (pairResponseDelayMs > 0) {
-      await new Promise<void>((resolve) => {
-        window.setTimeout(resolve, pairResponseDelayMs);
-      });
     }
     const requestedTakeoverFailures = Number.parseInt(
       searchParams.get('fail_takeover_attempts')

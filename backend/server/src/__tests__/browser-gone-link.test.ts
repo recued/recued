@@ -71,6 +71,12 @@ it('a link on a page its tab has left is followed by its address, in that tab, a
   expect(said.some((text) => text.includes('Trail, page 13 of 15'))).toBe(true);
 });
 
+it('a stale retry link cannot issue a navigation to its source address', async () => {
+  const { dispatch, settled } = await zd(`<a ref="e7" href="${site}/12">Try again</a>`);
+  expect(navigations(dispatch)).toEqual([]);
+  expect('error' in settled ? String((settled.error as Error).message) : '').toContain('list the tabs for its current page handle');
+});
+
 it('nothing is followed for a button, a link to another site, or a tab the browser no longer shows', async () => {
   for (const [puffin, tabs] of [
     ['<button ref="e7">Puffin</button>', undefined],

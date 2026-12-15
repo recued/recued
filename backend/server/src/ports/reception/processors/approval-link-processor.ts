@@ -237,6 +237,13 @@ export const createApprovalLinkSubmissionProcessor = (
           budget -= 1;
           continue;
         }
+        if (config.on_action.on_approve_action === 'purchase_request') {
+          // The purchase reads the decision on the consumed intent directly.
+          deps.intentStore.markProcessed({ intent_id: row.intent_id, outcome: 'processed' });
+          processed += 1;
+          budget -= 1;
+          continue;
+        }
         // A mark_resolved / fire_recipe row whose effect seam isn't wired
         // can't drain — skip it WITHOUT spending budget or
         // decrypting (it'd never make progress), so a leading run of such

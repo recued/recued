@@ -85,7 +85,7 @@ export const createOrdinaryLocalMutationReceipts = (db: Database.Database, now: 
         db.prepare(`INSERT INTO ordinary_local_mutation_attempts VALUES(
           @attempt_id,@owner,@owner_ref,@owner_hash,@source_hash,@epoch,@operation,@kind,@review_hash,@action_ref,@action_hash)`).run(row);
       }).immediate();
-      return { record(connection, actualKind, review) {
+      return { record(connection, actualKind, review, recordsUpdate) {
         if (connection !== db || !db.inTransaction) throw new Error('The local mutation and receipt must share their database transaction.');
         assertCurrent();
         if (actualKind !== kind || localMutationHash(review) !== row.review_hash) {
@@ -100,7 +100,7 @@ export const createOrdinaryLocalMutationReceipts = (db: Database.Database, now: 
         }
         const completed = input.validate();
         if (completed !== undefined) throw new Error('Local mutation authority checks must finish synchronously.');
-        journal.record(bindingFor(row));
+        journal.record(bindingFor(row), row.owner === 'ordinary_commit' ? recordsUpdate : undefined);
       } };
     },
     /** One direct reviewed action can inherit its own Commit's proof. A

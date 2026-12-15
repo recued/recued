@@ -39,3 +39,52 @@ for(const kind of ['list','edit-account','edit-jobs','contact','save','statement
  }
  await expect.poll(()=>page.evaluate(()=>typeof (window as any).__financeWorkspace.release)).toBe('function');const close=await accountFocus(page);await releaseFinance(page);await ready!();await expect(close).toBeFocused();await close.click();await expect(page.locator('[data-recued-account-menu-trigger]')).toBeFocused();
 });
+
+for (const profile of [
+  { name: 'desktop', width: 1280, hasTouch: false },
+  { name: 'phone', width: 390, hasTouch: true },
+]) {
+  test.describe(profile.name, () => {
+    test.use({ viewport: { width: profile.width, height: 620 }, hasTouch: profile.hasTouch, isMobile: profile.hasTouch });
+
+    test('opens the eight-invoice comparison with Review in reach and preserves the draft on Back', async ({ page }) => {
+      await goFinance(page, '#reception/accounts', 'correction_comparison=1');
+      const payments = await openAccountPayments(page);
+      await payments.getByRole('button', { name: 'Correct account payment account-payment-1', exact: true }).click();
+      const editor = payments.getByRole('region', { name: 'Account payment correction', exact: true });
+      const edit = editor.getByRole('form', { name: 'Correct customer account payment' });
+      const prepare = edit.getByRole('button', { name: 'Preview account payment correction', exact: true });
+      await expect(prepare).toBeEnabled();
+      const total = edit.getByLabel('Correct account payment total', { exact: true });
+      const first = edit.getByLabel('INV-1 · Correct allocation', { exact: true });
+      const second = edit.getByLabel('INV-2 · Correct allocation', { exact: true });
+      const reason = edit.getByLabel('Reason for account payment correction', { exact: true });
+      await expect(first).toHaveAccessibleDescription('Allocated 20.0000 GBP · Outstanding 100.0000');
+      await total.fill('130.0000');
+      await first.fill('10.0000');
+      await second.fill('0');
+      await reason.fill('Correct invoice 1 and remove the duplicate allocation for invoice 2.');
+      await prepare.click();
+
+      const review = editor.getByRole('region', { name: 'Payment correction review' });
+      await expect(review.getByRole('heading', { name: 'Review payment correction' })).toBeFocused();
+      await expect(review.getByRole('button', { name: 'Review account payment correction', exact: true })).toBeInViewport({ ratio: 0.98 });
+      await expect(review.getByText('160.0000 GBP', { exact: true })).toBeVisible();
+      await expect(review.getByText('130.0000 GBP', { exact: true })).toBeVisible();
+      await expect(review.getByRole('listitem').filter({ hasText: 'INV-1' })).toContainText('100.0000 → 110.0000 GBP');
+      await expect(review.getByRole('listitem').filter({ hasText: 'INV-2' })).toContainText('Removed');
+      await expect(review.getByText('Unchanged invoices (6)', { exact: true })).toBeVisible();
+      await expect(review.getByText('INV-8', { exact: true })).toBeHidden();
+
+      await review.getByRole('button', { name: 'Back to Edit' }).click();
+      await expect(editor.getByRole('heading', { name: 'Correct account payment — Morgan Studio' })).toBeFocused();
+      await expect(total).toHaveValue('130.0000');
+      await expect(first).toHaveValue('10.0000');
+      await expect(second).toHaveValue('0');
+      await expect(reason).toHaveValue('Correct invoice 1 and remove the duplicate allocation for invoice 2.');
+      const requests = (await financeState(page)).calls.filter(call => call.method === 'reception.accounts.payment.correction.prepare');
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.args).toMatchObject({ expected_receipt_hash: 'a'.repeat(64), amount: '130.0000' });
+    });
+  });
+}

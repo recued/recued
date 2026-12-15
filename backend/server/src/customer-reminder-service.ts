@@ -73,11 +73,28 @@ export const createCustomerReminderService = <T extends CustomerReminderRequest>
     && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)
     ? value : invalid(deps.kind === 'account_payment' ? 'A saved customer account reference is required.' : 'A customer sign-off reference is required.');
 
-  deps.db.exec(`CREATE TABLE IF NOT EXISTS ${target.table} (
-    ${target.idColumn} TEXT PRIMARY KEY REFERENCES ${target.requestTable}(${target.idColumn}),
+  // A payment follow-up is an invoice's, by the id Customer jobs gave it: a sign-off's, or a job's balance invoice's,
+  // which is no sign-off's (`quote_signoff_balance_invoices.target_id`). So its table names no sign-off: `set` reads
+  // the invoice before it writes, and refuses an id that is neither.
+  const columns = `${target.idColumn},revision,due_at,settings_ciphertext,notified_at,drafted_at,last_draft_reference`;
+  const tableSql = (table: string) => `CREATE TABLE IF NOT EXISTS ${table} (
+    ${target.idColumn} TEXT PRIMARY KEY${deps.kind === 'payment' ? '' : ` REFERENCES ${target.requestTable}(${target.idColumn})`},
     revision INTEGER NOT NULL, due_at INTEGER,
     settings_ciphertext TEXT NOT NULL, notified_at INTEGER, drafted_at INTEGER, last_draft_reference TEXT
-  ); CREATE INDEX IF NOT EXISTS ${target.table}_due ON ${target.table}(due_at,${target.idColumn});`);
+  )`;
+  deps.db.exec(tableSql(target.table));
+  // A table made before a balance invoice could be followed up took only a sign-off's id, and saving a balance's
+  // follow-up failed its foreign key. Rebuilt once, in one transaction, its rows as they were.
+  if (deps.kind === 'payment' && deps.db.prepare(`PRAGMA foreign_key_list(${target.table})`).all().length > 0) {
+    deps.db.transaction(() => {
+      deps.db.exec(`DROP TABLE IF EXISTS ${target.table}_rebuild`);
+      deps.db.exec(tableSql(`${target.table}_rebuild`));
+      deps.db.exec(`INSERT INTO ${target.table}_rebuild (${columns}) SELECT ${columns} FROM ${target.table}`);
+      deps.db.exec(`DROP TABLE ${target.table}`);
+      deps.db.exec(`ALTER TABLE ${target.table}_rebuild RENAME TO ${target.table}`);
+    })();
+  }
+  deps.db.exec(`CREATE INDEX IF NOT EXISTS ${target.table}_due ON ${target.table}(due_at,${target.idColumn});`);
   const claims = createMailSendClaimStore(deps.db);
   const read = (requestId: string) => deps.db.prepare(`SELECT ${target.idColumn} AS request_id,* FROM ${target.table} WHERE ${target.idColumn}=?`)
     .get(requestId) as Row | undefined;
@@ -216,7 +233,11 @@ export const createCustomerReminderService = <T extends CustomerReminderRequest>
           anchor = { due_at: value.due_at, request_id: id(value[target.idColumn]) };
         } catch { invalid('Invalid follow-up page. Start from the first page.'); }
       }
-      const rows = deps.db.prepare(`SELECT r.${target.idColumn} AS request_id,r.* FROM ${target.table} r JOIN ${target.requestTable} s USING(${target.idColumn})
+      // A balance invoice's follow-up is read with its job's sign-off, whose release issued it.
+      const request = deps.kind === 'payment' && jobArchiveTableExists(deps.db,'quote_signoff_balance_invoices')
+        ? `ON s.${target.idColumn}=COALESCE((SELECT b.job_id FROM quote_signoff_balance_invoices b WHERE b.target_id=r.${target.idColumn}),r.${target.idColumn})`
+        : `USING(${target.idColumn})`;
+      const rows = deps.db.prepare(`SELECT r.${target.idColumn} AS request_id,r.* FROM ${target.table} r JOIN ${target.requestTable} s ${request}
         WHERE r.due_at IS NOT NULL AND ${deps.kind === 'account_payment' ? '1=1' : paymentKind ? "s.state='released'" : "s.state='waiting' AND s.expires_at>?"}
         ${anchor ? `AND (r.due_at>? OR (r.due_at=? AND r.${target.idColumn}>?))` : ''}
         ORDER BY r.due_at,r.${target.idColumn} LIMIT ?`).all(...(paymentKind ? [] : [deps.now()]),

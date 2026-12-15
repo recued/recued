@@ -25,6 +25,8 @@
 
 import { assertPreapprovalOrdinaryRun, currentPreapprovalIo } from '../../preapproval-io-context.js';
 import { captureProviderHandoffFence } from '../../execution/provider-handoff.js';
+import { currentRunAbortContext } from '../../execution/run-abort-context.js';
+import { createContactMailAutomationStore } from '../../storage/contact-mail-automation-store.js';
 import { PREAPPROVAL_MAIL_PREFIX } from '../../preapproval-mail-attempt.js';
 import { readConfinedTempBytes } from '../../execution/run-scratch.js';
 import { createHash } from 'node:crypto';
@@ -46,8 +48,11 @@ import type {
 } from '@recued/contracts';
 import {
   MAIL_SEND_AUDIT_RECIPIENT_REDACTION_THRESHOLD,
+  isMailboxAddress,
   mailAccountCapabilities,
+  mailRecipientInvalidReason,
   mailRecipientUnsafeReason,
+  parseAddress,
 } from '@recued/contracts';
 import { icsInviteKey } from '@recued/transforms';
 import {
@@ -57,6 +62,7 @@ import {
 import {
   isMailReconciliationId,
   isGuardedCustomerMailReference,
+  isPurchaseOrderMailReference,
   isMailSendClaimDelivered,
   isTempFileRef,
   type TempFileRef,
@@ -80,9 +86,10 @@ import type {
   AttachFileDeps,
   AttachFileResult,
 } from '../file/attach-file.js';
-import type {
-  DataFileRecord,
-  InboundFileIngestInput,
+import {
+  sanitizeFileDisplayName,
+  type DataFileRecord,
+  type InboundFileIngestInput,
 } from '../file/inbound-file-collection.js';
 import { createBackfillAuditRecorder } from '../../triggers/backfill-audit.js';
 // `classifyOAuthStatus` is shared with the providers so the token-endpoint
@@ -90,6 +97,10 @@ import { createBackfillAuditRecorder } from '../../triggers/backfill-audit.js';
 import {
   classifyOAuthFailure,
   type MailMutationResult,
+  type InitialScanProgress,
+  type MailStoredIds,
+  type MailStoredMessage,
+  type MailStoredMessages,
   type MailSyncOutcome,
   type SavedDraftMeta,
 } from './provider.js';
@@ -141,17 +152,19 @@ import {
   legacyMailAttachmentSourceId,
   mailAttachmentFileId,
   mailRecordIdHeldByAnotherMailbox,
+  parseMailAttachmentSourceId,
   scopedMailAttachmentSourceId,
 } from './mail-attachment-source-id.js';
 import { settleWithin, STOP_GRACE_MS } from '../../lifecycle/settle-within.js';
+import { createMailInboxSnooze, type MailInboxSnooze } from './inbox-snooze.js';
 
 export interface MailCollectionConfig {
-  /** Number of days to backfill on first boot. */
+  /** Number of days to backfill on first boot. D-413 slice 3: a mailbox with a stored start (`history_from`) lists
+   *  from it instead; this is then the news window (D-315) alone. */
   backfill_days: number;
-  /** Age-based retention window. Mail default per spec is 365 days. */
-  retention_days: number;
-  /** Forwarded to the Phase B gate registration in bin.ts. */
-  quota_bytes: number;
+  /** D-413 slice 3 — where the mailbox's history starts (its year setting): a date (unix-ms), or `'all'` for all mail.
+   *  Absent on a mailbox enrolled before slice 3, which keeps its window of `backfill_days` counted back from now. */
+  history_from?: number | 'all';
 }
 
 export interface MailInboundFileIngestor {
@@ -203,11 +216,11 @@ export interface MailUpsertContext {
   /** The mailbox's first backfill had finished when this row landed, so a
    *  first sighting now is mail that arrived, not mail the backfill found. */
   readonly backfill_complete: boolean;
+  /** D-413 ruling 5 — the backfill is still running, but the provider received this mail after it began: a
+   *  first sighting is mail that arrived, as if the backfill were done. */
+  readonly received_during_first_read?: true;
   /** The configured backfill window, in days. */
   readonly backfill_days: number;
-  /** How long the mailbox keeps mail, in days: mail older than this was
-   *  pruned, so a first sighting of it is mail found again, never news. */
-  readonly retention_days?: number;
   /** D-403 — fetched again after the owner moved the start date back: Recued held this message before,
    *  and the owner's purge deleted its copy. Never news, and its people were counted when it first came
    *  (`backfill_complete` is false for it). */
@@ -224,8 +237,9 @@ export interface MailStoredContext {
   readonly slug: string;
   readonly record_id: string;
   readonly backfill_complete: boolean;
+  /** D-413 ruling 5 — received after the mailbox's first read began, while it runs (`MailUpsertContext`). */
+  readonly received_during_first_read?: true;
   readonly backfill_days: number;
-  readonly retention_days?: number;
   /** D-318 step 6 — the provider found it by a recovery scan (its change
    *  cursor had expired), not as it arrived (`ProviderSyncEvent.recovered`). */
   readonly recovered?: true;
@@ -283,6 +297,10 @@ export interface CreateMailCollectionOptions {
    *  mailbox it landed in: a yes marks the row (`MAIL_CHAT_CONVERSATION_FIELD`).
    *  A throw marks nothing. */
   isChatConversation?: (msg: CanonicalMessage, receiver: MailReceiver) => boolean;
+  /** D-410 slice 3 — the sender's mail authentication, worked out as each message is stored, while its headers are
+   *  here (they are not kept), with the checker pinned to the mailbox it landed in (§2). Its answer is stored on the
+   *  row (`MAIL_SENDER_CHECK_FIELD`); a throw or undefined stores nothing. */
+  senderCheck?: (msg: CanonicalMessage, receiver: MailReceiver) => 'pass' | 'fail' | 'unknown' | undefined;
   /** D-315 — rows a delete path removed: a provider-side delete, the
    *  collection's `delete`, or retention (age or storage pressure). Called
    *  once the rows are gone; what was derived from them goes too (a mail
@@ -338,8 +356,8 @@ export { MAIL_SEND_ATTACHMENT_MAX_BYTES, MAIL_SEND_ATTACHMENT_OVERSIZE_WARNING }
  *  folder a Gmail message is "in", and `folder` is a filterable hot field —
  *  the disagreement would surface as a recipe's list query intermittently
  *  missing a message depending on how it was last touched. */
-/** A failed first backfill is tried again after a minute, then twice as long
- *  each time, up to an hour. */
+/** A failed first backfill, or a start whose sign-in failed (D-413), is tried
+ *  again after a minute, then twice as long each time, up to an hour. */
 export const MAIL_FIRST_SCAN_RETRY_MS = 60_000;
 export const MAIL_FIRST_SCAN_RETRY_MAX_MS = 3_600_000;
 
@@ -460,10 +478,40 @@ export const mailFtsText = (record: CollectionRecord): string => {
  *  leaves marked rows out (`conversation-mail.ts`). Absent on every other row. */
 export const MAIL_CHAT_CONVERSATION_FIELD = 'mail_chat';
 
+/** D-410 slice 3 — the sender's mail authentication as the mailbox's own receiving server stamped it, read when the
+ *  message was stored (`senderCheck`): `v1:pass`, `v1:fail` or `v1:unknown` (no stamp from that server, or one that
+ *  did not decide). Headers are not stored, so this is the only record of it. Read through `storedSenderCheck`. */
+export const MAIL_SENDER_CHECK_FIELD = 'sender_check';
+
+/** The stored check, or `unknown` for a row stored before it, or by a mailbox with no check. */
+export const storedSenderCheck = (value: unknown): 'pass' | 'fail' | 'unknown' =>
+  value === 'v1:pass' ? 'pass' : value === 'v1:fail' ? 'fail' : 'unknown';
+
 /** Hot fields that classify a message rather than describe it: their first
  *  appearance on a message stored before them is not an update, or every
  *  re-listed message would wake every `updated` trigger once. */
-const CLASSIFYING_HOT_FIELDS: ReadonlySet<string> = new Set([MAIL_CHAT_CONVERSATION_FIELD, 'reply_automation', 'delivery_report', 'delivery_report_original_id', 'delivery_report_unverified']);
+const CLASSIFYING_HOT_FIELDS: ReadonlySet<string> = new Set([MAIL_CHAT_CONVERSATION_FIELD, MAIL_SENDER_CHECK_FIELD, 'reply_automation', 'delivery_report', 'delivery_report_original_id', 'delivery_report_unverified', 'reply_to_kind']);
+
+/** D-410 slice 10 — the addresses a plain reading finds in an address header, bare and lower-cased. A display name
+ *  holding an `@` adds one more, which only ever makes the header read as naming someone else. */
+const HEADER_ADDRESS = /[^\s<>,;:"'()[\]@]+@[^\s<>,;:"'()[\]@]+/gu;
+const headerAddresses = (value: string): string[] =>
+  [...value.matchAll(HEADER_ADDRESS)].map((match) => match[0].toLowerCase());
+
+/** D-410 slice 10 — whom an email asks its replies to go to (§3.3), stored as it arrives, since its headers are not
+ *  kept: `v1:from` when it names no Reply-To, or one naming only its From; `v1:other` for anything else, a Reply-To
+ *  Recued cannot read included. An AI automation's reply to it is a Reply only at `v1:from`. */
+export const mailReplyToClass = (msg: Pick<CanonicalMessage, 'from' | 'headers'>): 'v1:from' | 'v1:other' => {
+  const header = msg.headers?.['reply-to'];
+  if (header === undefined || header.trim().length === 0) return 'v1:from';
+  const from = headerAddresses(msg.from ?? '');
+  const named = headerAddresses(header);
+  return from.length === 1 && named.length > 0 && named.every((address) => address === from[0]) ? 'v1:from' : 'v1:other';
+};
+
+/** D-410 slice 10 — the stored Reply-To class, or `unknown` for an email stored before Recued read it. */
+export const storedReplyTo = (value: unknown): 'from' | 'other' | 'unknown' =>
+  value === 'v1:from' ? 'from' : value === 'v1:other' ? 'other' : 'unknown';
 
 /** D-124 — what changed between a message's stored row and the row it
  *  becomes: its hot fields by name, and `body` and `received_at`. Nothing,
@@ -501,6 +549,9 @@ export const buildRecord = (
     direction: resolveMailMessageDirection(msg, accountEmail),
     // Retain only the classification; raw headers remain in memory.
     reply_automation: msg.reply_automation === 'automatic' ? 'v1:automatic' : msg.reply_automation === 'unmarked' ? 'v1:unmarked' : 'v1:unknown',
+    // D-410 slice 10 — whom it asks its replies to go to: only the classification, as for `reply_automation`. Not
+    // `reply_to`, which would read as an address.
+    reply_to_kind: mailReplyToClass(msg),
     is_read: msg.is_read,
     // D-239 — mirrored so `mail-flag` has a field to write and the next
     // sync has the same field to confirm. Both halves shipped together;
@@ -623,6 +674,10 @@ export interface MailSendInput {
   /** Trusted host assertion after asynchronous account/attachment reads.
    * Wire and recipe inputs never populate this callback. */
   before_dispatch?: () => void;
+  /** Trusted callers can also rerun their assertion inside the final provider handoff. */
+  recheck_before_provider_dispatch?: true;
+  /** Server-only, short-lived inbox verification with no reconciliation claim. */
+  verification_code?: true;
   /** D-158 amendment 2026-10-18 — a notification addressed to the sending
    *  mailbox itself: the owner's one-address setup, where the mailbox Recued
    *  sends from is the one they read. It lifts the self-loop refusal for a send
@@ -679,6 +734,7 @@ type ResolvedAttachment = OutgoingAttachment & { blob_hash: string; run_scoped?:
  *  underlying provider's fields so the picker / sender-resolution
  *  paths can read them without reaching through the provider. */
 export interface MailCollection extends Collection {
+  readonly inboxSnooze?: MailInboxSnooze;
   /** D-403 slice 4 — the owner's purge of the copies from before `cutoff` (`Collection.pruneBefore`). */
   pruneBefore(cutoff: number): Promise<CollectionPruneResult>;
   /** Latest successful inbound poll for this live collection, cleared on stop or failure. */
@@ -686,6 +742,13 @@ export interface MailCollection extends Collection {
   /** A mailbox read succeeded in this live collection. Separate from the
    * durable sync clock: fetching a page does not refresh stored mail. */
   readonly mailboxAccessVerified: boolean;
+  /** D-413 slice 2 — the mailbox's first read while it runs or is paused; `null` once it is done. */
+  firstRead(): import('@recued/contracts').MailFirstRead | null;
+  /** D-413 slice 2 — pause the first read (it stops before its next email; mail that arrives keeps coming in), or
+   *  resume it: it lists again and reads only what is still missing. */
+  setFirstReadPaused(paused: boolean): Promise<void>;
+  /** D-413 slice 4 — the date of the oldest email the mailbox holds, `null` when it holds none. */
+  oldestStoredAt(): number | null;
   /** Settles once the sync started last has caught up with the mailbox — its
    *  scan and then a poll or catch-up succeeded — or recorded a failure, or
    *  stopped. `null` until a sync starts: one deferred while the vault is locked
@@ -835,6 +898,7 @@ export const createMailCollection = (
    *  written to a different database than the one the send is recorded in is a fence
    *  that can silently be absent. */
   const claims = createMailSendClaimStore(db);
+  const mailAutomation = createContactMailAutomationStore(db);
 
   const table: CollectionTable = createCollectionTable({
     db,
@@ -843,6 +907,19 @@ export const createMailCollection = (
     onBytesChanged: (delta) => { gate.addUsed(delta); },
     ftsTextFor: mailFtsText,
   });
+  const getIncarnation = () => opts.instances?.getIncarnation?.('mail', slug) ?? null;
+  const inboxSnooze = (() => {
+    const kind = provider.kind;
+    if (kind !== 'gmail' && (kind !== 'graph' || !provider.inboxFolderId)) return undefined;
+    const incarnation = getIncarnation();
+    return incarnation ? createMailInboxSnooze({ db, table, slug, incarnation, provider: kind, getIncarnation, now: nowOf }) : undefined;
+  })();
+  // The first saved copy and the return must survive a restart together, before emitting the new-mail event.
+  const storeMessage = inboxSnooze ? db.transaction((record: CollectionRecord, arrivedAt?: number) => {
+    const previous = table.upsert(record);
+    if (!previous) inboxSnooze.onArrival(record, arrivedAt);
+    return previous;
+  }).immediate : table.upsert;
   // ⛔ THE ONE COLLECTION THAT COUNTS BY ADDRESS. `countFrom` backs the chat
   // short-circuit for "how many emails from <Name>?", which answers WITHOUT an
   // LLM call — so it is on a user-visible latency path, over a collection
@@ -872,7 +949,9 @@ export const createMailCollection = (
     slug,
     auditLog: opts.auditLog,
     now: () => nowOf(),
-    config: () => ({ retentionDays: opts.config().retention_days }),
+    // D-413 slice 5 — nothing deletes mail by age (D-403): only the owner's purge by date, in Storage
+    // (`pruneBefore`, which this serves). Retention is off, as a watched folder's is.
+    config: () => ({ retentionDays: 0 }),
     onPruned: (record_ids) => notifyRemoved(record_ids),
     ...(opts.onBeforeRetention ? { beforePrune: cutoff => opts.onBeforeRetention!(slug, cutoff) } : {}),
   });
@@ -891,11 +970,22 @@ export const createMailCollection = (
   let startInFlight: Promise<void> | null = null;
   let syncGeneration = 0;
   let closed = false;
-  /** A first backfill that failed is tried again later (see `retryFirstScan`). */
+  /** A first backfill that failed, or a start whose sign-in failed (D-413), is tried again later (see `retryStart`). */
   let scanRetry: ReturnType<typeof setTimeout> | null = null;
   /** The provider's word on its last failed attempt: `'auth'` when the
    *  credential was refused. */
   let lastProviderFailure: MailSyncFailureKind | undefined;
+  /** D-413 slice 2 — the latest first read's own outcome (phase `initial_scan`). Live sync runs beside a first read,
+   *  so a poll's failure meanwhile is not the read's. */
+  let lastScanFailure: MailSyncFailureKind | undefined;
+  /** D-413 slice 2 — how far the first read running (or paused) has come, and when it began. */
+  let firstReadProgress: InitialScanProgress | null = null;
+  let firstReadStartedAt = 0;
+  /** How far back the first read has come, kept across its restarts (a pause, a retry), so the mailbox does not
+   *  forget it while a restarted read lists again. */
+  let firstReadThrough: number | null = null;
+  /** The last read stopped for the owner's pause; a resume starts it again. */
+  let readEndedPaused = false;
   let mailboxAccessVerified = false;
   /** See `MailCollection.caughtUp`; `markCaughtUp` settles it. */
   let caughtUp: Promise<void> | null = null;
@@ -937,6 +1027,7 @@ export const createMailCollection = (
   // deferred path in `compose.ts` explicitly keeps `send` working while
   // sealed), which is why "deferred, never synced" is represented by a NULL
   // `last_synced_at` rather than by a non-healthy `auth_state`.
+  let lastSyncClockWriteAt: number | undefined;
   const reportSyncOutcome = (
     auth_state: CollectionAuthState,
     last_synced_at?: number,
@@ -951,7 +1042,12 @@ export const createMailCollection = (
       bumpError('mail updateAuthState failed', err);
     }
     // A failed read ends the wait too: a Re-sync answers with the failure.
-    if (auth_state !== 'healthy') markCaughtUp();
+    if (auth_state !== 'healthy') {
+      // The first successful read after a failure must record recovery even
+      // when it lands inside the healthy write throttle.
+      lastSyncClockWriteAt = undefined;
+      markCaughtUp();
+    }
   };
 
   /** An expired credential and a flaky network need DIFFERENT things from the
@@ -997,6 +1093,7 @@ export const createMailCollection = (
    *  longer looks stale). Both run through the same throttle as message ingest,
    *  so a 30 s poll loop costs at most one row write a minute. */
   const onProviderOutcome = (outcome: MailSyncOutcome): void => {
+    if (outcome.phase === 'initial_scan') lastScanFailure = outcome.ok ? undefined : (outcome.failure ?? 'transient');
     if (outcome.ok) {
       lastProviderFailure = undefined;
       touchSyncClock(outcome.at);
@@ -1021,7 +1118,6 @@ export const createMailCollection = (
    *  thousands of redundant writes for no added truth; a minute's granularity is
    *  far finer than any surface that renders this ("synced 2 minutes ago"). */
   const SYNC_CLOCK_WRITE_INTERVAL_MS = 60_000;
-  let lastSyncClockWriteAt = 0;
 
   /** Advance the durable sync clock, at most once per interval. Reports
    *  `'healthy'` alongside it: evidence that a fetch worked — a message landing,
@@ -1032,7 +1128,7 @@ export const createMailCollection = (
    *  passes nothing and takes the current clock. */
   const touchSyncClock = (at?: number): void => {
     const now = at ?? nowOf();
-    if (now - lastSyncClockWriteAt < SYNC_CLOCK_WRITE_INTERVAL_MS) return;
+    if (lastSyncClockWriteAt !== undefined && now - lastSyncClockWriteAt < SYNC_CLOCK_WRITE_INTERVAL_MS) return;
     lastSyncClockWriteAt = now;
     reportSyncOutcome('healthy', now);
   };
@@ -1044,6 +1140,35 @@ export const createMailCollection = (
     if (!store) return [];
     return (await store.outboundLinks('mail', mailRecordId))
       .filter((link) => link.role === 'attachment' && link.to_collection === 'file');
+  };
+
+  /** 2026-12-01 — the attachment files an email links now, each with its bytes' hash and name, for a part to find the
+   *  file that already stands for it. Unreadable links or files leave it out: the part is then stored as before. */
+  const linkedAttachmentFiles = async (
+    deps: MailInboundAttachmentDeps,
+    mailRecordId: string,
+  ): Promise<Array<{ file_id: string; content_hash: string; filename: string; media_class?: string; claimed: boolean }>> => {
+    try {
+      const files = deps.attachDeps.registry?.get('file', deps.attachDeps.fileSlug ?? DATA_FILE_RECEIVED_SLUG);
+      if (!files) return [];
+      const out: Array<{ file_id: string; content_hash: string; filename: string; media_class?: string; claimed: boolean }> = [];
+      for (const link of await attachmentLinksOf(deps, mailRecordId)) {
+        const file = files.get(link.to_id);
+        const hot = file?.hot_fields;
+        if (!hot || hot.origin !== 'mail_attachment' || typeof hot.content_hash !== 'string' || typeof hot.filename !== 'string') continue;
+        out.push({
+          file_id: link.to_id,
+          content_hash: hot.content_hash,
+          filename: hot.filename,
+          ...(typeof hot.media_class === 'string' ? { media_class: hot.media_class } : {}),
+          claimed: false,
+        });
+      }
+      return out;
+    } catch (err) {
+      bumpError(`mail attachment files unreadable for ${mailRecordId}`, err);
+      return [];
+    }
   };
 
   const attachmentFileStored = (deps: MailInboundAttachmentDeps, file_id: string): boolean => {
@@ -1064,6 +1189,8 @@ export const createMailCollection = (
     shouldContinue: () => boolean,
     /** D-403 — its message was fetched again after the owner moved the start date back: its files start no trigger. */
     relisted = false,
+    /** D-413 ruling 5 — its message arrived after the mailbox's first read began: its files are news, not the drain's. */
+    receivedDuringRead = false,
   ): Promise<MailUpsertAttachment[]> => {
     const materialized: MailUpsertAttachment[] = [];
     const attachments = msg.attachments ?? [];
@@ -1098,6 +1225,14 @@ export const createMailCollection = (
       if (!shouldContinue()) return materialized;
     }
 
+    // 2026-12-01 — a Gmail attachment's file was named by its `attachmentId`, and Gmail answers each read of a message
+    // with new ones (two reads of one message, 2026-12-01): every read again (a recovery, a restart's listing, a label
+    // change) stored each attachment again, a new file beside the old, starting the received-file triggers again. A part
+    // is now named by its part number, which holds. Until an email is read again under it, a file the email already
+    // links with the same bytes and name stands for the part: the change stores no copy and unlinks no file.
+    const earlier = provider.kind === 'gmail' && existed ? await linkedAttachmentFiles(deps, mailRecordId) : [];
+    if (!shouldContinue()) return materialized;
+
     // D-315 slice 7 — one invite starts one run. Google sends an invite twice in
     // one email, inline and as `invite.ics`, and IMAP keeps both: each copy
     // stored is a received file, and each would start every invite recipe — two
@@ -1119,6 +1254,24 @@ export const createMailCollection = (
         const legacyLinks = links.filter((link) => link.to_id === legacyFileId);
         const keepLegacy = !imap
           || (!shared && legacyLinks.length > 0 && attachmentFileStored(deps, legacyFileId));
+        if (earlier.length > 0 && keepLegacy && !earlier.some((file) => file.file_id === legacyFileId)) {
+          const hash = createHash('sha256').update(bytes).digest('hex');
+          const name = sanitizeFileDisplayName(part.filename);
+          const standing = earlier.find((file) => !file.claimed && file.content_hash === hash && file.filename === name);
+          if (standing) {
+            standing.claimed = true;
+            materialized.push({
+              file_id: standing.file_id,
+              filename: part.filename,
+              mime_type: mimeType,
+              ...(part.disposition !== undefined ? { disposition: part.disposition } : {}),
+              ...(part.content_id !== undefined ? { content_id: part.content_id } : {}),
+              ...(standing.media_class !== undefined ? { media_class: standing.media_class } : {}),
+              content_hash: standing.content_hash,
+            });
+            continue;
+          }
+        }
         const fileRecord = await deps.fileIngestor.ingest({
           bytes,
           filename: part.filename,
@@ -1131,7 +1284,8 @@ export const createMailCollection = (
           // with its mailbox: a trigger saw that file, and would run twice.
           // ⚠ An attachment first stored late — its email landed, the fetch
           // failed — still tells the trigger: no trigger has seen it yet.
-          ...(!backfillComplete() || relisted || repeatedInvite || (existed && !keepLegacy && attachmentFileStored(deps, legacyFileId))
+          ...((!backfillComplete() && !receivedDuringRead) || relisted || repeatedInvite
+            || (existed && !keepLegacy && attachmentFileStored(deps, legacyFileId))
             ? { in_drain: true } : {}),
           now: nowOf(),
         });
@@ -1191,6 +1345,27 @@ export const createMailCollection = (
     }
   };
 
+  /** D-413 ruling 5 — when this mailbox's first read began (`config.first_read_started_at`), while it runs. */
+  const firstReadBeganAt = (): number | undefined => {
+    try {
+      const at = (opts.instances?.get('mail', slug)?.config as Record<string, unknown> | undefined)?.first_read_started_at;
+      return typeof at === 'number' && Number.isFinite(at) ? at : undefined;
+    } catch (err) {
+      bumpError('mail first read start read failed', err);
+      return undefined;
+    }
+  };
+  /** D-413 ruling 5 (the owner, 2026-12-02: "received after the read began counts as new") — mail its provider
+   *  received after this mailbox's first read began is news while the read still runs, as it is once the read is
+   *  done; mail from before is the read's. By the provider's own date (`provider_received_at`, which Gmail, Outlook and
+   *  IMAP all give), so an old email moved in meanwhile stays old. Without it, it is the read's: a Date header can say
+   *  anything, a future one included. */
+  const receivedDuringFirstRead = (msg: CanonicalMessage): boolean => {
+    if (provider.kind === 'smtp' || msg.provider_received_at === undefined || backfillComplete()) return false;
+    const began = firstReadBeganAt();
+    return began !== undefined && msg.provider_received_at >= began;
+  };
+
   /** The days a start lists. The first scan covers the whole window. After it,
    *  a provider that resumes from its cursor (`resumesFromCursor`) is caught up
    *  by its first poll, so a restart lists only the days since this mailbox last
@@ -1237,6 +1412,22 @@ export const createMailCollection = (
     relistCache = { at, value };
     return value;
   };
+  /** D-413 slice 2 — the owner paused the first read (`config.first_read_paused`). Read from the mailbox's row, so a
+   *  pause takes effect on a read already running; held as briefly as the start date. */
+  let pausedCache: { at: number; value: boolean } | undefined;
+  const firstReadPaused = (): boolean => {
+    const at = nowOf();
+    if (pausedCache && at - pausedCache.at < SYNC_FROM_TTL_MS) return pausedCache.value;
+    let value: boolean;
+    try {
+      value = (opts.instances?.get('mail', slug)?.config as Record<string, unknown> | undefined)?.first_read_paused === true;
+    } catch (err) {
+      bumpError('mail first read pause read failed', err);
+      value = pausedCache?.value ?? false;
+    }
+    pausedCache = { at, value };
+    return value;
+  };
   /** A copy fetched again after the start date moved back: Recued held it before the purge took it. */
   const fetchedAgain = (receivedAt: number): boolean => {
     const pending = relist();
@@ -1247,6 +1438,22 @@ export const createMailCollection = (
     const days = opts.config().backfill_days;
     const from = syncFrom();
     return from === undefined ? days : Math.max(1, Math.min(days, Math.ceil(Math.max(0, nowOf() - from) / DAY_MS)));
+  };
+  /** D-413 slice 1 — the earliest date the mailbox lists, to the millisecond: its window, never before its sync start
+   *  date. `listingDays` rounds up to whole days for a `newer_than:` listing; a recovery lists from this instead, since
+   *  a copy from between the two is not stored again (`upsertMessage`) and would be read in full at every recovery. */
+  const listingStart = (): number | null => {
+    const start = historyStart();
+    const from = syncFrom();
+    return from === undefined ? start : Math.max(start ?? 0, from);
+  };
+  /** D-413 slice 3 — where the mailbox's history starts: its stored start (a date, or `null` for all mail), or, for a
+   *  mailbox enrolled before slice 3, its window of `backfill_days` counted back from now. */
+  const historyStart = (): number | null => {
+    const stored = opts.config().history_from;
+    if (stored === 'all') return null;
+    if (typeof stored === 'number' && Number.isFinite(stored) && stored > 0) return stored;
+    return nowOf() - opts.config().backfill_days * DAY_MS;
   };
 
   const scanDays = (): number => {
@@ -1266,6 +1473,64 @@ export const createMailCollection = (
     return Math.min(window, missedDays + MAIL_RESTART_SCAN_SLACK_DAYS);
   };
 
+  /** 2026-12-01 — what this mailbox holds of the messages a listing named (`MailStoredMessages`): each one's labels,
+   *  and whether it is whole. An email that showed attachments with none of them stored (their fetch failed) is not:
+   *  the provider reads it in full again, the retry a full listing always was. Where no link store is wired, whether
+   *  any was stored cannot be told, and such an email is read in full as before. */
+  const storedMessages: MailStoredMessages = async (sourceIds) => {
+    const held = new Map<string, MailStoredMessage>();
+    const deps = opts.inboundAttachmentDeps?.();
+    for (const source_id of sourceIds) {
+      const row = table.get(mailRecordIdForSource(source_id));
+      if (row === null) continue;
+      const labels = Array.isArray(row.hot_fields.labels)
+        ? row.hot_fields.labels.filter((label): label is string => typeof label === 'string')
+        : [];
+      let complete = true;
+      if (row.hot_fields.has_attachments === true && deps) {
+        try { complete = (await attachmentLinksOf(deps, row.record_id)).length > 0; }
+        catch (err) {
+          bumpError(`mail attachment links unreadable for ${source_id}`, err);
+          complete = false;
+        }
+      }
+      const hot = row.hot_fields;
+      held.set(source_id, {
+        labels,
+        complete,
+        // D-413 slice 1 — what Outlook compares by, and what a renumbered IMAP folder is matched by.
+        ...(typeof hot.is_read === 'boolean' ? { is_read: hot.is_read } : {}),
+        ...(typeof hot.is_flagged === 'boolean' ? { is_flagged: hot.is_flagged } : {}),
+        ...(typeof hot.folder === 'string' ? { folder: hot.folder } : {}),
+        ...(typeof hot.rfc_message_id === 'string' ? { rfc_message_id: hot.rfc_message_id } : {}),
+      });
+    }
+    return held;
+  };
+
+  /** D-413 slice 1 — the copies this mailbox holds that were received in `[from, to)`, by `source_id`: what a recovery
+   *  checks one by one when its listing did not name them. Read in full, newest first, before anything changes. */
+  const storedIds: MailStoredIds = async (from, to, folder) => {
+    const ids: string[] = [];
+    let before: { received_at: number; record_id: string } | undefined;
+    for (;;) {
+      const rows = table.list({
+        platform: 'mail',
+        slug,
+        since: from,
+        until: to,
+        limit: MAX_LIST_LIMIT,
+        ...(folder !== undefined ? { filters: { folder } } : {}),
+        ...(before ? { before } : {}),
+      });
+      for (const row of rows) ids.push(row.source_id);
+      const last = rows.at(-1);
+      if (rows.length < MAX_LIST_LIMIT || !last) break;
+      before = { received_at: last.received_at, record_id: last.record_id };
+    }
+    return ids;
+  };
+
   const upsertMessage = async (
     msg: CanonicalMessage,
     shouldContinue: () => boolean,
@@ -1279,6 +1544,9 @@ export const createMailCollection = (
     if (from !== undefined && record.received_at < from && table.get(record.record_id) === null) return;
     // D-403 — one the owner's purge took, fetched again now the start date moved back: never news.
     const relisted = provider.kind !== 'smtp' && fetchedAgain(record.received_at);
+    // D-413 ruling 5 — received after the first read began: news although that read still runs.
+    const fresh = !relisted && receivedDuringFirstRead(msg);
+    const freshly = fresh ? { received_during_first_read: true } as const : undefined;
     if (provider.kind === 'smtp') {
       record.hot_fields.local_sent_copy = true;
       record.hot_fields.smtp_submission_status = 'accepted';
@@ -1290,6 +1558,12 @@ export const createMailCollection = (
       }
     } catch (err) {
       bumpError(`mail chat conversation check failed for ${msg.source_id}`, err);
+    }
+    try {
+      const check = opts.senderCheck?.(msg, { provider_kind: provider.kind, account_email: provider.accountEmail });
+      if (check !== undefined) record.hot_fields[MAIL_SENDER_CHECK_FIELD] = `v1:${check}`;
+    } catch (err) {
+      bumpError(`mail sender check failed for ${msg.source_id}`, err);
     }
     const assertActive = (): void => {
       if (!shouldContinue()) {
@@ -1307,7 +1581,7 @@ export const createMailCollection = (
       // resolved stale callback would let the provider move its replay cursor
       // past a row this generation never committed.
       assertActive();
-      const prev = table.upsert(record);
+      const prev = storeMessage(record, msg.provider_received_at);
       const moving = Symbol(record.record_id);
       upserting.set(moving, record.record_id);
       try {
@@ -1316,8 +1590,8 @@ export const createMailCollection = (
           // reads every stored message again, and each would otherwise wake
           // every `updated` trigger and re-run the enrichment cascade.
           const changed = mailChangedFields(prev, record);
-          if (changed.length > 0) emitter.updated(record.record_id, prev.hot_fields, changed);
-        } else emitter.created(record.record_id, relisted ? { in_drain: true } : undefined);
+          if (changed.length > 0) emitter.updated(record.record_id, prev.hot_fields, changed, freshly);
+        } else emitter.created(record.record_id, relisted ? { in_drain: true } : freshly);
         // D-315 — news is news from the moment the row lands: the upsert hook
         // runs after the attachments' awaits, and a stop in between would make a
         // replay see the row as old.
@@ -1328,8 +1602,8 @@ export const createMailCollection = (
               record_id: record.record_id,
               backfill_complete: backfillComplete() && !relisted,
               ...(relisted ? { relisted: true as const } : {}),
+              ...(fresh ? { received_during_first_read: true as const } : {}),
               backfill_days: opts.config().backfill_days,
-              retention_days: opts.config().retention_days,
               ...(recovered ? { recovered: true as const } : {}),
               provider_kind: opts.provider.kind,
               account_email: provider.accountEmail,
@@ -1345,7 +1619,7 @@ export const createMailCollection = (
         // old one. Throttled, because this runs once per ingested message and a
         // 30-day backfill is thousands of them.
         if (provider.kind !== 'smtp') touchSyncClock();
-        const attachments = await materializeInboundAttachments(msg, record.record_id, prev !== null, shouldContinue, relisted);
+        const attachments = await materializeInboundAttachments(msg, record.record_id, prev !== null, shouldContinue, relisted, fresh);
         // The row may already be durable here; rejecting still matters because a
         // provider that outlived stop must not persist a newer checkpoint. Replay
         // is idempotent and will converge attachments/hooks under the next owner.
@@ -1370,8 +1644,8 @@ export const createMailCollection = (
               // Only a first sighting asks: nothing reads it otherwise.
               backfill_complete: firstSeen ? backfillComplete() && !relisted : true,
               ...(relisted && firstSeen ? { relisted: true as const } : {}),
+              ...(fresh && firstSeen ? { received_during_first_read: true as const } : {}),
               backfill_days: opts.config().backfill_days,
-              retention_days: opts.config().retention_days,
               attachments,
             });
           } catch (err) { bumpError(`mail onMessageUpserted hook failed for ${msg.source_id}`, err); }
@@ -1465,11 +1739,84 @@ export const createMailCollection = (
       reconcileFolder(event.folder);
       return;
     }
+    if (event.kind === 'state') {
+      // D-413 slice 1 — a recovery's listings showed a stored message with other labels: the provider's word, folded
+      // in as a verified mutation is (its body, size and dates untouched). One no longer here stays gone.
+      if (!event.state) throw new Error(`mail sync state '${event.source_id}' is missing its state`);
+      applyVerifiedMutation(mailRecordIdForSource(event.source_id), event.state);
+      return;
+    }
     if (!event.message) {
       bumpError(`sync event ${event.kind} missing message`, null);
       throw new Error(`mail sync event '${event.source_id}' is missing its message payload`);
     }
     await upsertMessage(event.message, shouldContinue, event.recovered === true);
+  };
+
+  /** D-413 slice 2 — the first read as the owner sees it: how far back it has come, what is left and about how long
+   *  that takes, at the provider's pace (Gmail's) or the pace it has read at so far. `null` once the mailbox has read
+   *  its window. */
+  const firstReadStatus = (): import('@recued/contracts').MailFirstRead | null => {
+    if (provider.kind === 'smtp' || (backfillComplete() && relist() === undefined)) return null;
+    const progress = firstReadProgress;
+    const paused = firstReadPaused();
+    const read = progress?.read ?? 0;
+    const total = progress ? progress.missing : null;
+    let perMinute = progress?.per_minute;
+    if (perMinute === undefined && progress && progress.read >= 5) {
+      const minutes = (nowOf() - firstReadStartedAt) / 60_000;
+      if (minutes > 0) perMinute = progress.read / minutes;
+    }
+    const eta_ms = paused || total === null || perMinute === undefined || perMinute <= 0
+      ? null
+      : Math.round((Math.max(0, total - read) / perMinute) * 60_000);
+    return { through: firstReadThrough, read, total, eta_ms, paused };
+  };
+
+  /** D-413 slice 2 — a paused read stops before its next email. A resumed one starts again (a stop, then a start):
+   *  it lists the window again and reads only what is still missing. */
+  const setFirstReadPaused = async (paused: boolean): Promise<void> => {
+    if (!opts.instances?.updateFirstReadPaused) throw new Error('mail first read pause is unavailable');
+    const readsWindow = (): boolean => !backfillComplete() || relist() !== undefined;
+    // Nothing to pause once the mailbox has read its window: a pause kept would hold its next re-list.
+    if (paused && !readsWindow()) return;
+    opts.instances.updateFirstReadPaused('mail', slug, paused);
+    pausedCache = undefined;
+    // A paused read is not tried again on a timer: it waits for the owner.
+    if (paused) { clearScanRetry(); return; }
+    const restart = (): void => {
+      if (closed || firstReadPaused() || !readsWindow()) return;
+      // The stop clears a retry still pending.
+      void sync.stop()
+        .then(() => sync.start())
+        .catch((err: unknown) => { bumpError('mail first read resume failed', err); });
+    };
+    const running = startInFlight;
+    if (running) {
+      // A read still running goes on by itself; one already stopping for the pause starts again once it has stopped.
+      void running.then(() => { if (readEndedPaused) restart(); }, () => {});
+      return;
+    }
+    if (closed || !readsWindow()) return;
+    restart();
+  };
+
+  const relinkMovedOutlookAttachments = (previousId: string, nextId: string): void => {
+    const attachmentDeps = opts.inboundAttachmentDeps?.()?.attachDeps;
+    const store = attachmentDeps?.annotationDeps.store;
+    if (!store?.outboundLinksSync || !store.linkSync) return;
+    const files = attachmentDeps?.registry.get('file', attachmentDeps.fileSlug ?? DATA_FILE_RECEIVED_SLUG);
+    const attachment = (link: Link) => link.role === 'attachment' && link.to_collection === 'file';
+    const linked = new Set(store.outboundLinksSync('mail', nextId).filter(attachment).map(link => link.to_id));
+    for (const link of store.outboundLinksSync('mail', previousId).filter(attachment)) {
+      if (linked.has(link.to_id)) continue;
+      const file = files?.get(link.to_id);
+      if (!file) continue;
+      const source = file.hot_fields.origin === 'mail_attachment' ? parseMailAttachmentSourceId(file.source_id) : null;
+      if (source?.slug && source.slug !== slug) continue;
+      store.linkSync({ ...link, from_id: nextId, event_at: link.event_at ?? link.created_at });
+      linked.add(link.to_id);
+    }
   };
 
   /** D-239 — reflect a provider-VERIFIED mutation into the warehouse row.
@@ -1536,6 +1883,10 @@ export const createMailCollection = (
     // way; the ordering is purely about never dropping the last reference.
     table.upsert(next);
     if (nextRecordId !== record_id) {
+      if (provider.kind === 'graph') {
+        try { relinkMovedOutlookAttachments(record_id, nextRecordId); }
+        catch (err) { bumpError(`mail attachment links could not follow ${record_id}`, err); }
+      }
       table.delete(record_id);
       // An upsert still writing it follows it (D-315).
       for (const [moving, id] of upserting) if (id === record_id) upserting.set(moving, nextRecordId);
@@ -1561,24 +1912,33 @@ export const createMailCollection = (
    *  trigger fires until a restart's scan succeeds. The live loop still runs;
    *  the scan is tried again by starting over — stop, then start, so it never
    *  runs beside the live loop — waiting twice as long each time, up to an
-   *  hour. A stop in between cancels it: the next start scans anyway. */
+   *  hour. A stop in between cancels it: the next start scans anyway.
+   *  D-413 — a start whose sign-in failed (`'connect'`) is tried again the same way, whatever the mailbox has read:
+   *  nothing ran, live sync included, and nothing else tries again before the server restarts. Live (2026-12-05), a
+   *  blip as the history setting restarted an IMAP mailbox left it stopped, its page saying it was bringing in mail. A
+   *  paused read does not hold that one: live sync runs while a read is paused. */
   /** A refused credential is not tried again on a timer: repeated failed
    *  sign-ins can lock an account, and signing in again starts a scan. */
   const credentialRefused = (err: unknown): boolean =>
     classifySyncFailure(err) === 'expired' || lastProviderFailure === 'auth';
 
-  const retryFirstScan = (generation: number): void => {
+  const retryStart = (generation: number, cause: 'read' | 'connect'): void => {
     clearScanRetry();
     const delay = scanRetryMs;
     scanRetryMs = Math.min(scanRetryMs * 2, MAIL_FIRST_SCAN_RETRY_MAX_MS);
     scanRetry = setTimeout(() => {
       scanRetry = null;
       if (!isCurrentGeneration(generation)) return;
+      // D-413 slice 2 — paused since: the read waits for the owner's resume, not this timer.
+      if (cause === 'read' && firstReadPaused()) return;
       void sync.stop()
         .then(() => sync.start())
         .catch((err: unknown) => {
-          bumpError('mail first backfill retry failed', err);
-          if (!closed && (!backfillComplete() || relist() !== undefined) && !credentialRefused(err)) retryFirstScan(syncGeneration);
+          bumpError(cause === 'read' ? 'mail first backfill retry failed' : 'mail start retry failed', err);
+          // A sign-in that failed again already has its next try (`runSyncStart`).
+          if (closed || scanRetry !== null || credentialRefused(err)) return;
+          if (cause === 'connect') retryStart(syncGeneration, 'connect');
+          else if ((!backfillComplete() || relist() !== undefined) && !firstReadPaused()) retryStart(syncGeneration, 'read');
         });
     }, delay);
     scanRetry.unref?.();
@@ -1624,6 +1984,8 @@ export const createMailCollection = (
       // Report BEFORE rethrowing. `startLive` catches this and only logs, so
       // this write is the sole durable trace the caller ever sees.
       reportSyncOutcome(classifySyncFailure(err));
+      // D-413 — tried again, as a failed read is (`retryStart`); a refused credential needs signing in again.
+      if (!credentialRefused(err)) retryStart(generation, 'connect');
       throw err;
     }
     if (!shouldContinue()) return;
@@ -1641,18 +2003,83 @@ export const createMailCollection = (
     });
     // D-403 — the re-list this listing serves; cleared once it is done, and only that one. A start reads
     // the start date and the re-list fresh: the owner may have moved the date back just before it.
-    syncFromCache = undefined; relistCache = undefined;
+    syncFromCache = undefined; relistCache = undefined; pausedCache = undefined;
     const relisting = relist();
+
+    const startLive = async (): Promise<void> => {
+      try {
+        const stop = await provider.startSync((event) =>
+          onSyncEvent(event, shouldContinue), { storedMessages, storedIds, listingStart });
+        if (!shouldContinue()) {
+          try { await stop(); } catch { /* stale start teardown */ }
+          return;
+        }
+        stopSync = stop;
+        state = 'connected';
+        lastIndexedAt = nowOf();
+        // A provider that reports no outcomes has caught up as far as can be told.
+        if (stopOutcomes === undefined) markCaughtUp();
+        // Deliberately do not report healthy here: installing a listener is not
+        // proof that an inbound fetch succeeded. Message/outcome evidence owns it.
+      } catch (err) {
+        if (!shouldContinue()) return;
+        state = 'error';
+        bumpError('mail startSync failed', err);
+        reportSyncOutcome(classifySyncFailure(err));
+      }
+    };
+
+    // D-413 slice 2 — a first read, or a re-list, reads the whole window, which can take a day. Live sync starts as
+    // soon as the read has shown the mailbox readable (a listing page answered, after the provider took its change
+    // position), so the mail that keeps arriving comes in meanwhile, and its first poll is a real read. A start's
+    // short scan still runs before live sync, as before. `start()` still settles once the read ends, so what waits
+    // on a mailbox's first scan still waits for it.
+    // D-413 ruling 5 — the first read's start, kept across its restarts (a pause, a retry, a server restart) until
+    // it is done: mail received after it is news while the read runs.
+    if (!backfillComplete() && firstReadBeganAt() === undefined) {
+      try { opts.instances?.updateFirstReadStartedAt?.('mail', slug, nowOf()); }
+      catch (err) { bumpError('mail first read start write failed', err); }
+    }
+    const readsWindow = !backfillComplete() || relisting !== undefined;
+    // Only a provider whose live loop is safe beside its read says so (`liveBesideFirstRead`); any other starts live
+    // sync once the read has ended, as before.
+    const liveBeside = readsWindow && provider.liveBesideFirstRead === true;
+    let live: Promise<void> | undefined;
+    const goLive = (): void => {
+      if (liveBeside && live === undefined && shouldContinue()) live = startLive();
+    };
+    let pausedDuringRead = false;
+    readEndedPaused = false;
+    firstReadProgress = null;
+    firstReadStartedAt = nowOf();
+    lastScanFailure = undefined;
     try {
       await provider.initialScan({
         backfill_days: scanDays(),
+        // D-413 slice 3 — a first read or a re-list reads from the mailbox's start (all mail, when that is its
+        // setting); a start's short scan, the days since it last synced.
+        ...(readsWindow ? { since: listingStart() } : {}),
+        storedMessages,
         onAccessVerified: () => {
           if (!shouldContinue()) return;
           mailboxAccessVerified = true;
           reportSyncOutcome('healthy');
+          goLive();
+        },
+        onProgress: (progress) => {
+          if (!shouldContinue()) return;
+          firstReadProgress = progress;
+          if (progress.through !== null) {
+            firstReadThrough = firstReadThrough === null ? progress.through : Math.min(firstReadThrough, progress.through);
+          }
         },
         onMessage: async (msg) => {
           if (!shouldContinue()) return false;
+          // D-413 slice 2 — paused: stop before this email; what is read stays read.
+          if (readsWindow && firstReadPaused()) {
+            pausedDuringRead = true;
+            return false;
+          }
           try {
             await upsertMessage(msg, shouldContinue);
           } catch (err) {
@@ -1664,11 +2091,25 @@ export const createMailCollection = (
           return true;
         },
       });
+      if (live !== undefined) await live;
       if (!shouldContinue()) return;
-      if (lastProviderFailure !== undefined) throw new Error('mail initial scan reported a failed attempt');
+      if (pausedDuringRead) {
+        // Not done, and not failed: the read waits for the owner to resume it. Live sync runs meanwhile (below).
+        readEndedPaused = true;
+        await backfillRecorder.finish('partial');
+        if (!shouldContinue()) return;
+        if (live === undefined) await startLive();
+        return;
+      }
+      if (lastScanFailure !== undefined) throw new Error('mail initial scan reported a failed attempt');
       // The provider cursor is now stable; this write is idempotent on restart.
       try { opts.instances?.markBackfillComplete('mail', slug); }
       catch (err) { bumpError('mail markBackfillComplete failed', err); }
+      // The read is done: what arrives is news by the backfill state alone.
+      if (firstReadBeganAt() !== undefined) {
+        try { opts.instances?.updateFirstReadStartedAt?.('mail', slug, null); }
+        catch (err) { bumpError('mail first read start clear failed', err); }
+      }
       // The window was listed from the earlier start date: a later start lists only what it missed.
       if (relisting !== undefined) {
         try {
@@ -1678,40 +2119,38 @@ export const createMailCollection = (
         } catch (err) { bumpError('mail re-list clear failed', err); }
       }
       scanRetryMs = opts.firstScanRetryMs ?? MAIL_FIRST_SCAN_RETRY_MS;
+      firstReadProgress = null;
+      firstReadThrough = null;
+      // Paused as its last email was read: the read is done, and a pause kept would hold the next re-list.
+      if (firstReadPaused()) {
+        try { opts.instances?.updateFirstReadPaused?.('mail', slug, false); pausedCache = undefined; }
+        catch (err) { bumpError('mail first read pause clear failed', err); }
+      }
       await backfillRecorder.finish();
     } catch (err) {
       if (!shouldContinue()) return;
       bumpError('mail initialScan failed', err);
       await backfillRecorder.finish('failed');
       reportSyncOutcome(classifySyncFailure(err));
+      if (live !== undefined) await live;
+      if (!shouldContinue()) return;
       if (credentialRefused(err)) {
         state = 'error';
+        // D-413 slice 2 — live sync started during this read: a refused credential is not tried again on every poll
+        // (repeated failed sign-ins can lock an account), so it stops, as a refused first read always left it.
+        if (live !== undefined && stopSync) {
+          const stop = stopSync;
+          stopSync = undefined;
+          try { await stop(); } catch (stopErr) { bumpError('mail stopSync failed', stopErr); }
+        }
         return;
       }
-      if (!backfillComplete() || relisting !== undefined) retryFirstScan(generation);
+      // A paused read is not tried again on a timer: it waits for the owner.
+      if ((!backfillComplete() || relisting !== undefined) && !firstReadPaused()) retryStart(generation, 'read');
     }
     if (!shouldContinue()) return;
-
-    try {
-      const stop = await provider.startSync((event) =>
-        onSyncEvent(event, shouldContinue));
-      if (!shouldContinue()) {
-        try { await stop(); } catch { /* stale start teardown */ }
-        return;
-      }
-      stopSync = stop;
-      state = 'connected';
-      lastIndexedAt = nowOf();
-      // A provider that reports no outcomes has caught up as far as can be told.
-      if (stopOutcomes === undefined) markCaughtUp();
-      // Deliberately do not report healthy here: installing a listener is not
-      // proof that an inbound fetch succeeded. Message/outcome evidence owns it.
-    } catch (err) {
-      if (!shouldContinue()) return;
-      state = 'error';
-      bumpError('mail startSync failed', err);
-      reportSyncOutcome(classifySyncFailure(err));
-    }
+    // A short scan, or a read that never showed the mailbox readable: live sync after it, as before.
+    if (live === undefined) await startLive();
   };
 
   const sync: CollectionSyncAdapter = {
@@ -1806,6 +2245,7 @@ export const createMailCollection = (
     };
   };
 
+  /** D-413 slice 5 — deletes nothing: retention is off for mail (`retention_disabled`). */
   const runRetention = async (): Promise<CollectionPruneResult> => retention.run();
 
   // D-127 P1.6 — outbound send. Capability check + sender ≠ to
@@ -1927,18 +2367,50 @@ export const createMailCollection = (
     // checked here for every caller; one address per entry stays that input
     // contract's rule. No audit row: it records the recipients, the very values
     // refused here.
+    const unattended = currentRunAbortContext()?.unattended_mail === true;
+    const verification = args.verification_code === true && unattended && args.redact_audit_recipients === true
+      && typeof args.before_dispatch === 'function';
+    const envelope = { to: args.to, cc: args.cc, bcc: args.bcc };
+    const automatedRecipients = new Set<string>();
     for (const [field, recipients] of [
       ['to', args.to], ['cc', args.cc ?? []], ['bcc', args.bcc ?? []],
       ['reply_to', args.reply_to === undefined ? [] : [args.reply_to]],
     ] as const) {
+      const automated = unattended && field !== 'reply_to';
+      const parsed: string[] = [];
       recipients.forEach((recipient, index) => {
-        const problem = mailRecipientUnsafeReason(recipient);
+        const problem = automated ? mailRecipientInvalidReason(recipient) : mailRecipientUnsafeReason(recipient);
+        const email = automated && problem === null ? parseAddress(recipient)?.email : undefined;
         if (problem !== null) {
           throw new IngredientError('BAD_INPUT',
             `mail-send: ${field === 'reply_to' ? field : `${field}[${index}]`} ${problem}`, { slug, field });
         }
+        if (automated) {
+          if (!email || !isMailboxAddress(email)) {
+            throw new IngredientError('BAD_INPUT', `mail-send: ${field}[${index}] must identify one mailbox address`, { slug, field });
+          }
+          parsed.push(email);
+          automatedRecipients.add(email);
+        }
       });
+      // Use the validated mailbox as the provider envelope too. A provider's
+      // header parser must not turn a checked entry into a different address.
+      if (automated && args[field] !== undefined) envelope[field] = parsed;
     }
+    const assertAutomatedRecipientsAllowed = (): void => {
+      for (const email of automatedRecipients) {
+        if (mailAutomation.read(email).paused) {
+          const recipient = args.redact_audit_recipients ? 'a recipient' : email;
+          throw new IngredientError('MAIL_AUTOMATION_PAUSED',
+            `Email skipped. Automated email is paused for ${recipient} in Contacts.`,
+            { slug, not_sent: true, dispatch_blocked: true });
+        }
+      }
+    };
+    const beforeDispatch = (): void => {
+      assertAutomatedRecipientsAllowed();
+      args.before_dispatch?.();
+    };
     const assertHandoff = captureProviderHandoffFence();
     const reviewed = currentPreapprovalIo();
     if (typeof args.reconciliation_id === 'string' && args.reconciliation_id.startsWith(PREAPPROVAL_MAIL_PREFIX)) {
@@ -1948,6 +2420,9 @@ export const createMailCollection = (
     reviewed?.validateMail(slug, args);
     // The prefix identifies mail tied to a live customer request. Every path
     // through the collection must carry the host guard, including direct calls.
+    if (isPurchaseOrderMailReference(reconciliationId) && typeof args.before_dispatch !== 'function') {
+      throw new IngredientError('BAD_INPUT', 'Send this order from its approved purchase request.', { slug });
+    }
     if (isGuardedCustomerMailReference(reconciliationId)
       && typeof args.before_dispatch !== 'function') {
       throw new IngredientError('BAD_INPUT', 'Customer email requires the live receipt or request guard. Review it in Reception.', { slug });
@@ -2021,10 +2496,12 @@ export const createMailCollection = (
         detail.recipients = recipients;
       }
       if (extras.warnings && extras.warnings.length > 0) {
-        detail.warnings = extras.warnings;
+        detail.warnings = verification ? extras.warnings.map(({ code }) => ({ code, message: 'Verification email warning.' }))
+          : extras.warnings;
       }
       if (extras.error) {
-        detail.error = extras.error;
+        detail.error = verification ? { code: extras.error.code, message: 'Verification email could not be confirmed.' }
+          : extras.error;
       }
       // D-127 follow-on — engine-supplied step identity. Both fields are
       // optional in the audit detail shape; direct rpc callers (no
@@ -2036,6 +2513,11 @@ export const createMailCollection = (
         detail.step_id = args.step_id;
       }
       return detail;
+    };
+    const auditPausedMail = (error: unknown): Promise<void> | undefined => {
+      if (error instanceof IngredientError && error.code === 'MAIL_AUTOMATION_PAUSED') {
+        return emitAudit(buildDetail(false, '', { error: { code: error.code, message: error.message } }));
+      }
     };
 
     if (reconciliationId !== undefined
@@ -2076,7 +2558,7 @@ export const createMailCollection = (
     // one-address setup, not a recipe mailing itself by mistake — as is the
     // email chat door's answer to an email the owner wrote to themselves.
     const ownNotification = args.self_addressed === true && args.to.length === 1
-      && !args.cc?.length && !args.bcc?.length && reconciliationId !== undefined;
+      && !args.cc?.length && !args.bcc?.length && (reconciliationId !== undefined || verification);
     if (senderAddress.length > 0 && !ownNotification) {
       for (const recipient of args.to) {
         const bare = extractAddress(recipient);
@@ -2295,7 +2777,12 @@ export const createMailCollection = (
     // delivered mail to the customer. Deleting the claim on a throw would let a
     // retry double-send, which is the exact bug this substrate exists to prevent.
     let claimRevision: number | null = null;
-    args.before_dispatch?.();
+    try {
+      beforeDispatch();
+    } catch (error) {
+      await auditPausedMail(error);
+      throw error;
+    }
     if (reconciliationId !== undefined) {
       const recipients = [...args.to, ...(args.cc ?? []), ...(args.bcc ?? [])];
       // ⛔ Refuse rather than under-prove. The reconciliation query matches ONE
@@ -2405,20 +2892,19 @@ export const createMailCollection = (
       if (provider.kind !== 'smtp') await reviewed?.beforeMailProvider(slug, args);
       assertPreapprovalOrdinaryRun();
       assertHandoff();
-      args.before_dispatch?.();
+      beforeDispatch();
       assertHandoff();
     }
     catch (error) {
       if (reconciliationId !== undefined && claimRevision !== null) {
         claims.markNotSent({ reconciliation_id: reconciliationId, expected_revision: claimRevision, now: nowOf() });
       }
+      await auditPausedMail(error);
       throw error;
     }
     try {
       const outgoing = {
-        to: args.to,
-        cc: args.cc,
-        bcc: args.bcc,
+        ...envelope,
         subject: args.subject,
         body_text: args.body_text,
         body_html: args.body_html,
@@ -2439,14 +2925,13 @@ export const createMailCollection = (
           }
           : {}),
       };
-      meta = provider.kind === 'smtp'
-        ? await provider.send(outgoing, {
-            ...(reviewed ? { revalidate: () => reviewed.beforeMailProvider(slug, args) } : {}),
-            assertActive() {
-              assertPreapprovalOrdinaryRun(); assertHandoff(); args.before_dispatch?.(); assertHandoff();
-            },
-          })
-        : await provider.send(outgoing);
+      const boundary = provider.kind === 'smtp' || unattended ? {
+        ...(provider.kind === 'smtp' && reviewed ? { revalidate: () => reviewed.beforeMailProvider(slug, args) } : {}),
+        assertActive: provider.kind === 'smtp' || verification || args.recheck_before_provider_dispatch === true
+          ? () => { assertPreapprovalOrdinaryRun(); assertHandoff(); beforeDispatch(); assertHandoff(); }
+          : assertAutomatedRecipientsAllowed,
+      } : undefined;
+      meta = boundary ? await provider.send(outgoing, boundary) : await provider.send(outgoing);
     } catch (err) {
       // ⛔ THE CLAIM SURVIVES THIS. A `provider.send` that THROWS does not mean the
       // mail did not go out — an SMTP timeout after the server accepted the message
@@ -2474,7 +2959,7 @@ export const createMailCollection = (
       const code = err instanceof IngredientError ? err.code : 'UNKNOWN';
       const message = err instanceof Error ? err.message : String(err);
       await emitAudit(buildDetail(false, '', { error: { code, message } }));
-      const blockedLocally = provider.kind === 'smtp' && err instanceof IngredientError && err.details?.dispatch_blocked === true;
+      const blockedLocally = err instanceof IngredientError && err.details?.dispatch_blocked === true;
       if (reviewed && !blockedLocally) throw new IngredientError('ACTION_DELIVERY_UNCERTAIN',
         'The reviewed mail provider did not confirm delivery. Check this attempt before sending again.', { slug });
       throw err;
@@ -2587,6 +3072,8 @@ export const createMailCollection = (
     gate,
     sync,
     get mailboxAccessVerified() { return mailboxAccessVerified; },
+    firstRead: firstReadStatus,
+    setFirstReadPaused,
     get lastInboundSyncAt() { return lastInboundSyncAt; },
     get caughtUp() { return caughtUp; },
     async settledSends() { await Promise.allSettled([...smtpSends]); },
@@ -2615,11 +3102,13 @@ export const createMailCollection = (
       return removed;
     },
     get: (record_id) => table.get(record_id),
+    ...(inboxSnooze ? { inboxSnooze } : {}),
     findReplyOriginal: messageId => {
       const [first, duplicate] = table.findByHotFieldIn(MAIL_RFC_MESSAGE_ID_HOT_FIELD, [messageId]);
       return duplicate ? null : first ?? null;
     },
     list: (query: CollectionListQuery) => table.list(query),
+    oldestStoredAt: () => table.oldestReceivedAt(),
     search: (query: CollectionSearchQuery): CollectionSearchMatch[] => table.search(query),
     checkSpelling: (query: string) => table.checkSpelling(query),
     // ⛔ MUST BE FORWARDED HERE, NOT JUST ON THE TABLE. The chat handler iterates

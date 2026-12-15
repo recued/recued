@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
-import { parsePreapprovalJson, type MailDraftContent } from '@recued/contracts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MAIL_UNDO_SEND_MS, parsePreapprovalJson, type MailDraftContent } from '@recued/contracts';
 import { createMailScheduledFollowUpFixture, prepareLinkedFollowUpDraft } from './fixtures/mail-scheduled-follow-up-fixture.js';
+import { createContactMailAutomationStore } from '../storage/contact-mail-automation-store.js';
+import { createScheduleStore } from '../schedule-store.js';
+import { createScheduler } from '../scheduler.js';
 
 const fixtures: Awaited<ReturnType<typeof createMailScheduledFollowUpFixture>>[] = [];
 afterEach(() => { for (const f of fixtures.splice(0)) f.dispose(); });
@@ -9,7 +12,128 @@ const fixture = async (tasks = false) => { const f = await createMailScheduledFo
 const content = (): MailDraftContent => ({ sender_mail_instance: 'work', to: ['alex@example.test'], cc: ['copy@example.test'],
   subject: 'Scheduled renewal', body: 'Please confirm the revised renewal.', body_format: 'text', follow_up: { after_ms: 2 * 86400000, notify_on_reply: true } });
 
+describe('Undo Send for manually reviewed mail', () => {
+  const prepareUndoSend = async (f: Awaited<ReturnType<typeof fixture>>, draftContent: MailDraftContent) => {
+    const draft = await f.handlers['mail.drafts.create']({ idempotency_key: randomUUID(), content: draftContent }, f.client);
+    const prepared = await f.handlers['preapproval.prepare']({
+      ...f.request(draft), activation: { kind: 'mail_undo_send' },
+    }, f.client);
+    return { draft, prepared };
+  };
+
+  it('starts the hold at approval and atomically restores the exact reviewed draft when Undo wins', async () => {
+    const f = await fixture();
+    const message = { ...content(), in_reply_to: '<original@example.test>', references: ['<original@example.test>'] };
+    const { draft, prepared } = await prepareUndoSend(f, message);
+    const locator = { proposal_id: prepared.proposal_id };
+    expect((await f.handlers['preapproval.get'](locator, f.client)).mail_undo_send).toBeUndefined();
+    f.time(f.now() + 60_000);
+    const sendAt = f.now() + MAIL_UNDO_SEND_MS;
+    await f.decide(prepared.proposal_id);
+    expect(await f.handlers['preapproval.get'](locator, f.client)).toMatchObject({
+      execution_status: 'active', mail_undo_send: { send_at: sendAt },
+    });
+    f.time(sendAt - 1);
+    await f.tick();
+    expect(f.attempts).toHaveLength(0);
+
+    await f.drafts.update({ draft_id: draft.draft_id, expected_revision: draft.revision,
+      content: { ...message, body: 'A newer unsent edit' } }, f.principal);
+    const undo = () => f.handlers['preapproval.undo_mail'](locator, f.client);
+    const [restored, replay] = await Promise.all([undo(), undo()]);
+    expect(restored).toEqual(replay);
+    expect(restored.draft_id).not.toBe(draft.draft_id);
+    const saved = await f.drafts.get(restored, f.principal);
+    expect(saved.content).toEqual(draft.content);
+    expect((await f.drafts.get({ draft_id: draft.draft_id }, f.principal)).content.body).toBe('A newer unsent edit');
+    expect(await f.handlers['preapproval.get'](locator, f.client)).toMatchObject({
+      execution_status: 'cancelled', mail_undo_send: restored,
+    });
+    expect((await f.drafts.list({}, f.principal)).drafts).toHaveLength(2);
+    f.time(sendAt + 1);
+    await f.tick();
+    expect(f.attempts).toHaveLength(0);
+    expect(f.deliveries).toHaveLength(0);
+    expect(f.sendStore.activeIds()).toHaveLength(0);
+  });
+
+  it('wakes the scheduler at the hold deadline and sends once when dispatch wins against Undo', async () => {
+    const f = await fixture();
+    const waitingFor = { address: 'alex@example.test', recipients: ['alex@example.test', 'copy@example.test'] };
+    const { prepared } = await prepareUndoSend(f, { ...content(), follow_up: { after_ms: 3600000, waiting_for: waitingFor } });
+    const locator = { proposal_id: prepared.proposal_id };
+    const review = await f.handlers['preapproval.review'](locator, f.client);
+    const sendAt = f.now() + MAIL_UNDO_SEND_MS;
+    const scheduler = createScheduler({ store: createScheduleStore(f.db), executeDeps: f.execution, now: f.now });
+    f.execution.refreshReviewedScheduleWake = scheduler.refreshReviewedWake;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      scheduler.start();
+      await scheduler.settled?.();
+      await f.handlers['preapproval.decide']({ ...locator, expected_revision: review.revision, review_digest: review.review_digest,
+        challenge: review.challenge, decision: 'approve', request_id: randomUUID() }, f.client);
+
+      let undo: Promise<unknown> | undefined;
+      f.beforeProvider(() => {
+        undo = f.handlers['preapproval.undo_mail'](locator, f.client).catch(error => error);
+      });
+      f.time(sendAt - 1);
+      await vi.advanceTimersByTimeAsync(MAIL_UNDO_SEND_MS - 1);
+      expect(f.attempts).toHaveLength(0);
+      f.time(sendAt);
+      await vi.advanceTimersByTimeAsync(1);
+      await scheduler.settled?.();
+
+      expect(undo).toBeDefined();
+      expect(await undo).toMatchObject({ code: 'preapproval_already_claimed' });
+      await scheduler.tick();
+      expect(f.deliveries).toHaveLength(1);
+      expect(f.deliveries[0]!.message.subject).toBe(content().subject);
+      expect(await f.handlers['preapproval.get'](locator, f.client)).toMatchObject({ execution_status: 'succeeded' });
+      expect((await f.drafts.list({}, f.principal)).drafts).toHaveLength(1);
+      const [watchId] = f.sendStore.activeIds();
+      expect(await f.send().get(watchId!)).toMatchObject({ state: 'awaiting_sync', waiting_for: waitingFor });
+    } finally {
+      await scheduler.stop();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('reply watches from reviewed scheduled email', () => {
+  it('skips an approved message if a blind recipient is paused during the delivery check', async () => {
+    const f = await fixture(), plannedAt = f.now() + 86400000;
+    const pauses = createContactMailAutomationStore(f.db);
+    const address = 'private@example.test';
+    const { prepared } = await f.prepare({ ...content(), bcc: ['Private recipient <PRIVATE@example.test>'] }, plannedAt);
+    await f.decide(prepared.proposal_id);
+    f.beforeProvider(() => { pauses.change(address, true, 0); });
+    f.time(plannedAt);
+    await f.tick();
+    expect(f.attempts).toHaveLength(1);
+    expect(f.deliveries).toEqual([]);
+    const inspection = await f.storage.repository.inspect(prepared.proposal_id);
+    expect(inspection.members).toEqual(expect.arrayContaining([expect.objectContaining({
+      op_id: 'core.mail.send', mail_follow_up_stop: { kind: 'recipient_paused' },
+      status_message: expect.stringContaining(address),
+    })]));
+    const activities = await f.execution.auditLog!.listActivities();
+    expect(activities.filter(activity => activity.action === 'mail_send').map(activity => JSON.parse(activity.detail!)))
+      .toContainEqual(expect.objectContaining({ success: false, error: {
+        code: 'MAIL_AUTOMATION_PAUSED', message: expect.stringContaining(address),
+      } }));
+    const [intentId] = f.sendStore.activeIds();
+    expect(await f.send().get(intentId)).toMatchObject({ state: 'not_sent', detail: expect.stringContaining(address) });
+    expect((await f.service.list()).watches).toEqual([]);
+    expect(createScheduleStore(f.db).list()).toEqual(expect.arrayContaining([expect.objectContaining({
+      enabled: false, next_run_at: null, last_status: 'skipped',
+      last_error: expect.stringContaining('paused for a recipient in Contacts'),
+    })]));
+    pauses.change(address, false, 1);
+    await f.tick();
+    expect(f.deliveries).toEqual([]);
+  });
+
   it('reviews the interval, keeps the accepted copy after draft edits/deletion, and measures from a delayed actual send across restart', async () => {
     const f = await fixture(), plannedAt = f.now() + 86400000;
     const { draft, prepared } = await f.prepare(content(), plannedAt);

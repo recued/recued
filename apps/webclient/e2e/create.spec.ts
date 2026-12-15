@@ -1,3 +1,4 @@
+import { taskIdFromIdempotencyKey } from '@recued/contracts';
 import { expect, test } from '@playwright/test';
 import {
   CHAT_COMPOSER_ACTION, CREATE_OVERLAY, DRAWER_ACTION, DRAWER_OPEN,
@@ -469,4 +470,136 @@ test('every Create target COMPLETES a commit and the confirmation names it', asy
     await expect(confirmation).toContainText(label);
     await expect(page.locator('[data-recued-create-overlay]')).not.toContainText('Committing');
   }
+});
+
+test('keeps an unsent task for manual retry or discard across reconnect', async ({ page }) => {
+  const staged: Array<Record<string, unknown>> = [];
+  await page.exposeFunction('__quickTaskManualRpc', (method: string, args: Record<string, unknown>) => {
+    if (method !== 'work_entity.upsert' || args.kind !== 'task') return undefined;
+    staged.push(args);
+    const id = taskIdFromIdempotencyKey(String(args.idempotency_key));
+    return { result: { entity: { _kind: 'task', id, source_id: 'recued.task', sync_state: 'live', ...args } } };
+  });
+  await page.addInitScript(() => {
+    const browser = window as unknown as { __quickTaskManualRpc: unknown; __connectionsFixture: unknown };
+    browser.__connectionsFixture = browser.__quickTaskManualRpc;
+  });
+  await page.goto(`${HARNESS_URL}?task-save=manual`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+
+  await page.locator(`[${DRAWER_TOGGLE}]`).click();
+  await page.locator(`[${DRAWER_ACTION}="create"]`).click();
+  const overlay = page.locator(`[${CREATE_OVERLAY}]`);
+  await overlay.getByRole('button', { name: 'Task', exact: true }).click();
+  const title = overlay.getByRole('textbox', { name: 'Title', exact: true });
+  const commit = () => overlay.getByRole('button', { name: 'Commit Task', exact: true });
+  const disconnect = () => page.evaluate(() => {
+    window.__app.setServerAvailable(false);
+    window.__app.fireState('reconnecting');
+  });
+  const reconnect = () => page.evaluate(() => {
+    window.__app.setServerAvailable(true);
+    window.__app.fireState('connected');
+  });
+
+  await title.fill('Call Sam');
+  await disconnect();
+  await commit().press('Enter');
+  await expect(overlay.getByRole('alert')).toContainText('from this device');
+  await expect(title).toHaveValue('Call Sam');
+  await expect(overlay.getByRole('button', { name: 'Retry save' })).toBeFocused();
+  await reconnect();
+  await expect(overlay.getByRole('button', { name: 'Retry save' })).toBeVisible();
+  expect(staged).toHaveLength(0);
+  await title.fill('Call Sam about renewal');
+  await overlay.getByRole('button', { name: 'Retry save' }).click();
+  await expect(overlay.locator('[data-recued-compose-confirmation]')).toContainText('Call Sam about renewal');
+  expect(staged).toHaveLength(1);
+
+  await title.fill('Discard this task');
+  await disconnect();
+  await commit().press('Enter');
+  await expect(overlay.getByRole('button', { name: 'Discard draft' })).toBeVisible();
+  await overlay.getByRole('button', { name: 'Discard draft' }).press('Enter');
+  await expect(title).toHaveValue('');
+  await expect(title).toBeFocused();
+  await reconnect();
+  await overlay.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.locator(`[${DRAWER_TOGGLE}]`).click();
+  await page.locator(`[${DRAWER_ACTION}="create"]`).click();
+  await overlay.getByRole('button', { name: 'Task', exact: true }).click();
+  await expect(title).toHaveValue('');
+  expect(staged).toHaveLength(1);
+});
+
+test('checks the original task after a lost reply and retries only on request', async ({ page }) => {
+  const writes: Array<Record<string, unknown>> = [];
+  const reads: string[] = [];
+  const saved = new Map<string, Record<string, unknown>>();
+  let lose: 'saved' | 'missing' | null = 'saved';
+  await page.exposeFunction('__quickTaskLostRpc', (method: string, args: Record<string, unknown>) => {
+    if (method === 'work_entity.get' && args.kind === 'task') {
+      reads.push(String(args.id));
+      return { result: { entity: saved.get(String(args.id)) ?? null } };
+    }
+    if (method !== 'work_entity.upsert' || args.kind !== 'task') return undefined;
+    writes.push(args);
+    const id = taskIdFromIdempotencyKey(String(args.idempotency_key));
+    if (!id) throw new Error('Missing task save key');
+    const entity = { ...args, _kind: 'task', id, source_id: 'recued.task', sync_state: 'live' };
+    if (lose !== 'missing') saved.set(id, entity);
+    if (!lose) return { result: { entity } };
+    lose = null;
+    return { error: { code: 'connection_lost', message: 'The reply was lost.' } };
+  });
+  await page.addInitScript(() => {
+    const browser = window as unknown as { __quickTaskLostRpc: unknown; __connectionsFixture: unknown };
+    browser.__connectionsFixture = browser.__quickTaskLostRpc;
+  });
+  await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple&task-save=check&chat=session#chat/session/chat_1`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const open = async () => {
+    await page.locator(`[${DRAWER_TOGGLE}]`).click();
+    await page.locator(`[${DRAWER_ACTION}="create"]`).click();
+  };
+  await page.locator(`[${CHAT_COMPOSER_ACTION}="create"]`).click();
+  const overlay = page.locator(`[${CREATE_OVERLAY}]`);
+  await overlay.getByRole('button', { name: 'Task', exact: true }).click();
+  const title = overlay.getByRole('textbox', { name: 'Title', exact: true });
+  const body = overlay.getByRole('textbox', { name: 'Body', exact: true });
+  const commit = () => overlay.getByRole('button', { name: 'Commit Task', exact: true });
+  const check = () => overlay.getByRole('button', { name: 'Check save', exact: true });
+
+  await title.fill('An already saved task');
+  await body.fill('Keep these details.');
+  await commit().click();
+  await expect(overlay.getByRole('status')).toHaveText('Save unconfirmed');
+  await expect(check()).toBeVisible();
+  expect(writes).toHaveLength(1);
+  expect(reads).toEqual([]);
+  await page.reload();
+  await page.waitForFunction(() => window.__app?.ready === true);
+  await open();
+  await expect(title).toHaveValue('An already saved task');
+  await expect(body).toHaveValue('Keep these details.');
+  await expect(title).toHaveAttribute('readonly');
+  await expect(check()).toBeVisible();
+  expect(writes).toHaveLength(1);
+  await check().press('Enter');
+  await expect(overlay.locator('[data-recued-compose-confirmation]')).toContainText('An already saved task');
+  expect(reads).toEqual([taskIdFromIdempotencyKey(String(writes[0]?.idempotency_key))]);
+  expect(writes).toHaveLength(1);
+
+  lose = 'missing';
+  await title.fill('Retry the original');
+  await body.fill('The same body');
+  await commit().click();
+  await check().click();
+  await expect(overlay.getByRole('alert')).toContainText('No saved task was found');
+  expect(writes).toHaveLength(2);
+  await overlay.getByRole('button', { name: 'Retry save' }).click();
+  await expect(overlay.locator('[data-recued-compose-confirmation]')).toContainText('Retry the original');
+  expect(writes).toHaveLength(3);
+  expect(writes[2]).toEqual(writes[1]);
+  expect(saved.size).toBe(2);
 });

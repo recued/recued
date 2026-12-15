@@ -574,7 +574,6 @@ describe('D-315 slice 3, live — what the screens read', () => {
           slug: 'work',
           record_id: mailRecordId('g2'),
           from: 'pkginfo@ups.com',
-          goes_at: delivered!.email!.at + 365 * DAY,
         },
         thing: { variables: { state: 'delivered' } },
         of_email: { index: 1, count: 1 },

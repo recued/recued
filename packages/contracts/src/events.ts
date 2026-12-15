@@ -120,6 +120,26 @@ export type ServerEvent =
       cursor: number;
     }
   | {
+      /** D-410 slice 4a — an AI automation's case changed (§15.5): its rank, where it stands in its playbook, whether
+       *  it is handed over, or its log. Ids only: a client showing the case reads it again (`ai_automation.case.get`). */
+      kind: 'ai_automation.case_changed';
+      case_id: string;
+      /** The automation's dish. */
+      automation_id: string;
+      /** The case's Chat, once it has one. */
+      chat_session_id?: string;
+      cursor: number;
+    }
+  | {
+      /** D-410 slice 10 — what waits to go changed (§4.1, §15.5, §17.1): a call an AI automation holds for its time was
+       *  kept, its notice went out, it moved (going, gone, stopped, withdrawn, or asking instead), or it went with its
+       *  automation. Ids only: Today reads the list again (`ai_automation.waiting.list`). */
+      kind: 'ai_automation.waiting_changed';
+      /** The automation's dish. */
+      automation_id: string;
+      cursor: number;
+    }
+  | {
       kind: 'approval';
       /** `pending` = newly-requested approval; `resolved` = first-write-
        *  wins resolution recorded. Drives the Attention counter +
@@ -420,6 +440,25 @@ export type ServerEvent =
        *  the channel layer (a second close on an already-closed card
        *  is a no-op). */
       kind: 'notification.ask_closed';
+      ask_id: string;
+      /** D-410 ruling 23, step 23f — why it closed when nobody answered it and the owner is to be told ("Replaced by a
+       *  newer version."): the in-app surfaces say it where the ask was. Absent for an answer, and from an older server. */
+      note?: string;
+      cursor: number;
+    }
+  | {
+      /** D-410 ruling 19 — the AI's advice on an open ask was read, or could not be: the in-app card reads the list
+       *  again, which carries it (`ServerPendingAsk.advice`). A messenger's or an email's ask was sent with its text
+       *  fixed when it was raised, so only the in-app card shows it. */
+      kind: 'notification.ask_advice';
+      ask_id: string;
+      cursor: number;
+    }
+  | {
+      /** D-410 slice 10, part 3 — an ask raised to be listed only (`AskExtras.listed_only`): kept, and listed in
+       *  Approvals, the top bar's count and Reception, with no notice anywhere. The app's lists read again, as on
+       *  `notification.ask`; no Bridge names this kind, so none shows it. It closes with `notification.ask_closed`. */
+      kind: 'notification.ask_listed';
       ask_id: string;
       cursor: number;
     }
@@ -740,6 +779,10 @@ export type ServerEvent =
        *  the ask every approval channel shows and runs it at once, with no message to send.
        *  An older client ignores it and still offers "Continue in Chat", which re-proposes. */
       held?: true;
+      /** D-410 slice 10 — its hold's run (`ChatPlanProposal.hold.run_id`), beside `held`: a case's view lists the calls
+       *  held for their time by it (`AiAutomationCaseView.waiting`), so the card of one says when it goes unless the owner
+       *  stops it. An older client ignores it and shows the card as any held write's. */
+      hold_run_id?: string;
       /** D-329 — how the owner knows the records `args` names (`ChatPlanProposal.value_labels`).
        *  An older client ignores it and shows the ids. */
       value_labels?: import('./ask-detail-label.js').ApprovalValueLabels;
@@ -1108,6 +1151,8 @@ export type ServerEvent =
         | 'disable'
         | 'revoke'
         | 'extend'
+        | 'calendar_check'
+        | 'intake_details'
         | 'rotate_token'
         | 'pair_bind'
         | 'pair_configure'
@@ -1419,6 +1464,8 @@ export type BroadcastEventKind = ServerEvent['kind'];
  *  for tests that need to enumerate every kind. Kept alphabetised
  *  for diffability; order doesn't matter functionally. */
 export const ALL_BROADCAST_EVENT_KINDS = [
+  'ai_automation.case_changed',
+  'ai_automation.waiting_changed',
   'approval',
   'automation_rule_changed',
   'cert.rotation_notice',
@@ -1457,7 +1504,9 @@ export const ALL_BROADCAST_EVENT_KINDS = [
   'merge_scan_progress',
   'notification',
   'notification.ask',
+  'notification.ask_advice',
   'notification.ask_closed',
+  'notification.ask_listed',
   'notification.bridge_mode_changed',
   'notification.notify',
   'pack_installed',

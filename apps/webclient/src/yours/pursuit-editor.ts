@@ -1,14 +1,21 @@
-import { readBodyGoal, type Asset, type AssetPatch } from '@recued/contracts';
+import { PURSUIT_DAY_WORDS, PURSUIT_DAYS, PURSUIT_HOW_OFTEN_CHOICES, PURSUIT_OFF, readBodyGoal, type Asset, type AssetPatch, type PursuitHowOftenChoice } from '@recued/contracts';
 import { assetFieldName, nameInSentence } from './reading-words.js';
 import { yoursChoice, yoursInput, yoursNode } from './yours-view.js';
 import { yoursFieldError } from './yours-field-errors.js';
-import { PursuitFieldError, pursuitDraft, pursuitPartChoices, pursuitPatch, type PursuitDraft } from './pursuits.js';
+import { PURSUIT_DAYS_EXPECT, PURSUIT_HOW_OFTEN_WORDS, PURSUIT_PLACE_MAX, PursuitFieldError, pursuitDraft, pursuitPartChoices, pursuitPatch, type PursuitDraft } from './pursuits.js';
+
+/** The full name of each day, as a box's label reads to a screen reader. */
+const DAY_NAMES = { mon: 'Monday', tue: 'Tuesday', wed: 'Wednesday', thu: 'Thursday', fri: 'Friday', sat: 'Saturday', sun: 'Sunday' } as const;
 
 /** D-342 §3 — the Pursuit form, to add one (no `own`) or edit it. `read` refuses at the field
  * it cannot save, as the other Yours editors do. "Ask me in the evening" is what Close the day
- * (D-343 slice 4) lists in its evening message. */
+ * (D-343 slice 4) lists in its evening message. 2026-12-05 — Days of week (`days`) only for a
+ * server that goes by them (`YoursSnapshot.pursuit_days`): an older one would store them unread. 2026-12-08 (D-342 §47) — How
+ * often's Off and Milestone ideas only for one that reads them (`YoursSnapshot.pursuit_off`), for the same reason. 2026-12-11
+ * (D-342 §56) — Counts as, a total or a best, only for one that reads it (`YoursSnapshot.pursuit_target_kinds`), or for a
+ * pursuit already a best. */
 export const mountPursuitEditor = (host: HTMLFormElement, own: Asset | undefined, pursuits: readonly Asset[],
-  options: { partOf?: string; parentName?: string; changed: () => void }) => {
+  options: { partOf?: string; parentName?: string; changed: () => void; days?: boolean; off?: boolean; kinds?: boolean }) => {
   const draft = pursuitDraft(own, options.partOf); const { changed } = options;
   host.dataset.yoursPursuitEditor = '';
   yoursNode(host, 'p', 'yours-muted', 'Something you are working toward, from a goal for this year to a habit for life. Nothing here sends reminders.');
@@ -22,6 +29,11 @@ export const mountPursuitEditor = (host: HTMLFormElement, own: Asset | undefined
     return entry;
   };
   const why = area(direction, 'Why (optional)', 'pursuit-why', draft.why);
+  // 2026-12-08 (D-342 §48; the owner: "if the activity is horse back riding in user's own mansion stable with forest, that two
+  //   hour gap is fillable") — where they do it, kept as a thing's place, which every server with pursuits gives the morning.
+  const placeField = yoursInput(direction, 'Where you do it (optional)', 'pursuit-place', draft.place, changed);
+  placeField.maxLength = PURSUIT_PLACE_MAX;
+  yoursNode(direction, 'small', 'yours-muted', 'Such as at home, or a riding school 40 minutes away: your morning suggestions can then allow for the way there.');
   const update = yoursNode(host, 'div', 'yours-pursuit-update');
   const where = area(update, 'Where I am (optional)', 'pursuit-where', draft.where_i_am);
   yoursNode(update, 'small', 'yours-muted', 'Where you are with it now, such as “Ran 15 km on 6 November 2026”. A new note replaces the last one.');
@@ -30,10 +42,20 @@ export const mountPursuitEditor = (host: HTMLFormElement, own: Asset | undefined
   const progress = yoursInput(row, 'Progress (optional)', 'pursuit-progress', draft.progress, changed, 'number'); progress.step = 'any';
   const unit = yoursInput(row, 'Counted in', 'pursuit-unit', draft.unit, changed);
   const counted = yoursNode(count, 'small', 'yours-muted', 'A number and what it counts, such as 12 books. Each update is kept with its time.');
+  // 2026-12-02 — the number it works toward, in the same unit ("12 of 21.1 km").
+  const towardRow = yoursNode(count, 'div', 'yours-pursuit-progress');
+  const toward = yoursInput(towardRow, 'Working toward (optional)', 'pursuit-toward', draft.target, changed);
+  toward.inputMode = 'decimal';
+  const towardNote = yoursNode(count, 'small', 'yours-muted', 'The number you are working toward, in the same unit, such as 21.1.');
+  // 2026-12-11 (D-342 §56; the owner: "so now we have two patterns: total, best?") — whether that number adds up over
+  //   time or is one best effort, which way it goes read from where the progress started.
+  const kindRow = options.kinds === true || draft.target_kind === 'best' ? yoursNode(count, 'div', 'yours-pursuit-progress') : undefined;
+  const kind = kindRow ? yoursChoice(kindRow, 'Counts as', 'pursuit-target-kind', [['total', 'A total: it adds up, such as hours or books'],
+    ['best', 'A best: one effort, such as the longest run or the fastest time']], draft.target_kind, changed) : undefined;
   // D-339 slice 15 — a goal on a Body takes its progress from the Body's reading, so there is none to type.
   const goal = own ? readBodyGoal(own.settings) : undefined;
   if (goal) {
-    row.hidden = true; counted.hidden = true;
+    row.hidden = true; counted.hidden = true; towardRow.hidden = true; towardNote.hidden = true; if (kindRow) kindRow.hidden = true;
     yoursNode(count, 'small', 'yours-muted', `Its progress is the Body's ${nameInSentence(assetFieldName(goal.reading))}, so there is none to type. `
       + 'Change its number with Change goal.').dataset.yoursPursuitGoalNote = '';
   }
@@ -43,8 +65,35 @@ export const mountPursuitEditor = (host: HTMLFormElement, own: Asset | undefined
   const preferences = yoursNode(settings, 'div', 'yours-pursuit-preferences');
   const privacy = yoursInput(preferences, 'Private', 'pursuit-private', '', changed, 'checkbox'); privacy.checked = draft.private;
   yoursNode(preferences, 'small', 'yours-muted', 'A message that mentions it calls it only “a reminder in Yours”.');
+  // 2026-11-30 — How often Recued brings it up, and what to expect of each choice.
+  // 2026-12-08 (D-342 §47) — and Off, for a server that reads it, or for a pursuit already Off.
+  const howOftenChoices = PURSUIT_HOW_OFTEN_CHOICES.filter((value) => value !== PURSUIT_OFF || options.off === true || draft.how_often === PURSUIT_OFF);
+  const howOften = yoursChoice(preferences, 'How often', 'pursuit-how-often',
+    howOftenChoices.map((value): [string, string] => [value, PURSUIT_HOW_OFTEN_WORDS[value].choice]), draft.how_often, changed);
+  const whatToExpect = yoursNode(preferences, 'small', 'yours-muted', PURSUIT_HOW_OFTEN_WORDS[draft.how_often].expect);
+  whatToExpect.dataset.yoursPursuitHowOften = '';
+  const howOftenValue = (): PursuitHowOftenChoice => (howOftenChoices as readonly string[]).includes(howOften.value) ? howOften.value as PursuitHowOftenChoice : 'weekly';
+  howOften.addEventListener('change', () => { whatToExpect.textContent = PURSUIT_HOW_OFTEN_WORDS[howOftenValue()].expect; });
+  // 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat?") — the days of the week it
+  //   comes up on, a box each, every day ticked when none are set.
+  //   Not drawn at all for an older server: a hidden box would still be read, and a `display` rule beats `hidden`.
+  const daysField = options.days === true ? yoursNode(preferences, 'fieldset', 'yours-pursuit-days') : undefined;
+  if (daysField) yoursNode(daysField, 'legend', '', 'Days of week');
+  const dayBoxes = !daysField ? [] : PURSUIT_DAYS.map((day) => {
+    const box = yoursInput(daysField, PURSUIT_DAY_WORDS[day], `pursuit-day-${day}`, day, changed, 'checkbox');
+    box.setAttribute('aria-label', DAY_NAMES[day]); box.checked = draft.days.includes(day);
+    return box;
+  });
+  if (daysField) yoursNode(daysField, 'small', 'yours-muted', PURSUIT_DAYS_EXPECT);
   const evening = yoursInput(preferences, 'Ask me in the evening', 'pursuit-evening', '', changed, 'checkbox'); evening.checked = draft.evening;
   yoursNode(preferences, 'small', 'yours-muted', 'Close the day lists it in its evening message, so you can say how it went.');
+  // 2026-12-08 (D-342 §47; the owner: "as long as user is able to take it off") — whether the morning may suggest a
+  //   milestone for it, only for a server that reads it.
+  const ideas = options.off === true ? yoursInput(preferences, 'Milestone ideas', 'pursuit-milestone-ideas', '', changed, 'checkbox') : undefined;
+  if (ideas) {
+    ideas.checked = draft.milestone_ideas;
+    yoursNode(preferences, 'small', 'yours-muted', 'A season apart, your morning suggestions can offer a milestone to look into, such as an exam by a date. Untick it for none.');
+  }
   const household = yoursInput(preferences, 'Shared with your household', 'pursuit-household', '', changed, 'checkbox'); household.checked = draft.household;
   const doc = host.ownerDocument;
   const view = doc.defaultView;
@@ -64,11 +113,16 @@ export const mountPursuitEditor = (host: HTMLFormElement, own: Asset | undefined
     });
   }
   const controls: Record<keyof PursuitDraft, HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement> = {
-    name, horizon, why, where_i_am: where, progress, unit, target_on: target, part_of: partOf, private: privacy, household, evening };
+    name, horizon, why, where_i_am: where, progress, unit, target_on: target, target: toward, target_kind: kind ?? toward, part_of: partOf, private: privacy, household, evening,
+    how_often: howOften, days: dayBoxes[0] ?? howOften, milestone_ideas: ideas ?? howOften, place: placeField };
   return { read(now: number): AssetPatch {
     const value: PursuitDraft = { name: name.value, horizon: horizon.value, why: why.value, where_i_am: where.value, progress: progress.value,
-      unit: unit.value, target_on: target.value, part_of: partOf.value, private: privacy.checked, household: household.checked,
-      evening: evening.checked };
+      unit: unit.value, target_on: target.value, target: toward.value, target_kind: !kind ? draft.target_kind : kind.value === 'best' ? 'best' : 'total',
+      part_of: partOf.value, private: privacy.checked, household: household.checked,
+      evening: evening.checked, how_often: howOftenValue(),
+      // Unoffered, they stay as saved, so a save sends none.
+      days: daysField ? PURSUIT_DAYS.filter((_, i) => dayBoxes[i]!.checked) : draft.days,
+      milestone_ideas: ideas ? ideas.checked : draft.milestone_ideas, place: placeField.value };
     try { return pursuitPatch(value, own, now); }
     catch (error) { if (error instanceof PursuitFieldError) yoursFieldError(controls[error.field], error.message); throw error; }
   } };

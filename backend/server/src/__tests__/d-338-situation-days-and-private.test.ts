@@ -189,7 +189,8 @@ describe('D-343 (the owner, 2026-11-14) — the chat can open a day for closing 
     const turn = await closing()({ time: '2026-10-20', close: true }, { execution_source: owner, time_zone: LA } as never) as { ok: true; result: Record<string, unknown> };
     expect(matched(turn.result)).toEqual(['Tuesday call']);
     expect(turn.result.pursuits).toEqual([{ title: 'Learn guitar', ref: { collection: 'asset', id: 'p1' } }]);
-    expect(turn.result.how_to_close).toContain('To close 2026-10-20 with the user: 1. If they did not mention every item in this result, first ask');
+    // D-343 ruling 24 (2026-11-30) — ask once, then record, leaving out what is still not mentioned.
+    expect(turn.result.how_to_close).toContain('To close 2026-10-20 with the user: 1. If they did not mention every item in this result, ask once about the ones they left out');
     expect(turn.result.how_to_close).toContain('one episode.record call with day 2026-10-20');
     // Without it, the read is as it was.
     expect(((await closing()({ time: '2026-10-20' }, { execution_source: owner, time_zone: LA } as never)) as { result: Record<string, unknown> }).result.how_to_close).toBeUndefined();

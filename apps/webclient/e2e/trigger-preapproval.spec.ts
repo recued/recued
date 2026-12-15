@@ -244,6 +244,8 @@ test('a form\'s held submission offers "Say yes, and always allow this form", se
   await row.focus();
   await page.keyboard.press('Enter');
   const always = page.getByRole('button', { name: 'Say yes, and always allow this form', exact: true });
+  await expect(always).toBeHidden();
+  await page.locator('summary').filter({ hasText: 'Allow future requests' }).click();
   await expect(always).toBeVisible();
   // It replaced the session's offer: no "from now on (…)" bounds beside it.
   await expect(page.getByRole('button', { name: /allow this form from now on/u })).toHaveCount(0);
@@ -255,8 +257,7 @@ test('a form\'s held submission offers "Say yes, and always allow this form", se
       .map((call) => call.args));
   expect(approved).toEqual([{ hold_id: 'hold-reception-1', allow: true, edits: {} }]);
   // The other hold's ask offers nothing of the kind.
-  await page.locator('[data-recued-reception-inbox-row="hold-reception-2"]').focus();
-  await page.keyboard.press('Enter');
+  await expect(page.locator('[data-recued-reception-inbox-detail-heading="hold-reception-2"]')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Say yes, and always allow this form', exact: true })).toHaveCount(0);
   expect(errors).toEqual([]);
 });

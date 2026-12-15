@@ -81,7 +81,7 @@
  *  Spec: D-172 § A.5 / N.3 / I-1 / I-2; D-149
  *  § A.5.4 / N.6 / I-9 / Must Hold I-12. */
 
-import { canonicalizeEmail, type DropLinkConfig } from '@recued/contracts';
+import { canonicalizeEmail, isDocumentUploadEndpoint, isFileVersionRequestEndpoint, type DropLinkConfig, type EndpointSummary } from '@recued/contracts';
 import type {
   FireReceptionWorkflow,
   ReceptionDrainResult,
@@ -140,6 +140,7 @@ export interface DropLinkMaterializeNotice {
 }
 
 export interface DropLinkProcessorDeps {
+  readonly stageDocumentRequest?: (row: DropBlobSummary, now: number) => boolean;
   readonly registryStore: DropLinkDrainRegistry;
   readonly dropBlobStore: DropLinkDrainStore;
   /** Lazily-resolved drop-PII AEAD key. Throws `not_configured` (503)
@@ -243,7 +244,7 @@ export const createDropLinkSubmissionProcessor = (
         }
 
         try {
-          const outcome = await processBlob(deps, endpoint.endpoint_id, config, row, now, resolveKey);
+          const outcome = await processBlob(deps, endpoint, config, row, now, resolveKey);
           if (outcome === 'vault_pending') {
             // Vault locked mid-tick — abort the remaining rows; they stay
             // `pending` for the next cycle after unlock.
@@ -302,16 +303,16 @@ const buildDropBody = (visitorName: string, description: string): string => {
  *  standing-instruction (D3 / A.7). Default (absent / false) = REVIEW. */
 const processBlob = async (
   deps: DropLinkProcessorDeps,
-  endpoint_id: string,
+  endpoint: EndpointSummary,
   config: DropLinkConfig,
   row: DropBlobSummary,
   now: number,
   resolveKey: () => Uint8Array | null,
-): Promise<DropBlobOutcome> =>
-  // D-210 Phase C — REVIEW IS THE ONLY PATH. `on_upload.auto_accept` was
-  // retired (owner ruling, 2026-07-18) with the intake + approval_link flags,
-  // so every upload holds at the D-157 gate and is reviewed in the inbox.
-  processReviewBlob(deps, endpoint_id, config, row, now, resolveKey);
+): Promise<DropBlobOutcome> => {
+  if (deps.stageDocumentRequest?.(row, now)) return 'processed';
+  if (isDocumentUploadEndpoint(endpoint) || isFileVersionRequestEndpoint(endpoint)) return 'dispatch_pending';
+  return processReviewBlob(deps, endpoint.endpoint_id, config, row, now, resolveKey);
+};
 
 /** D-173 P5 § A.7 — REVIEW (the default). Ingest the upload into
  *  `data.file.received` (the drop's artifact — review needs the file record to

@@ -126,6 +126,9 @@ export interface ChainRuleStore {
    *  and its count starts again from now, so it is not offered again until three runs after. Undefined when no rule
    *  was live (the count starts again all the same). */
   endForTurnOff(key_hash: string, now: number): { readonly rule_id: string; readonly uses_remaining: number } | undefined;
+  /** D-410 slice 1c — a call of this key was refused at the record it settles: its count starts again from now, as a
+   *  failed check resets it (Q4), and no rule ends (a refusal changes nothing the owner approved). */
+  resetForRefusal(key_hash: string, now: number): void;
   /** Told after each change to a rule, so Live control's list of them stays current (the server
    *  fans it as `contract.chain_rule_changed`). A listener that throws changes nothing. */
   onChange(listener: (change: ChainRuleChange) => void): () => void;
@@ -636,6 +639,10 @@ export const createChainRuleStore = (
 
     noteRuleCall(call_id, rule_id, now) {
       insertRuleCall.run(call_id, rule_id, now);
+    },
+
+    resetForRefusal(key_hash, now) {
+      insertReset.run(key_hash, now);
     },
 
     ruleOfCall: (call_id) => (ruleCallRow.get(call_id) as { rule_id?: string } | undefined)?.rule_id,

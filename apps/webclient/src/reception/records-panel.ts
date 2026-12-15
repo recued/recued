@@ -53,6 +53,7 @@ import type {
 import { escapeHtml, renderActionLabel } from '@recued/ui-shared';
 import type { Conn } from '@recued/contracts';
 import type { ServerRpcRegistry } from '@recued/contracts';
+import { openFilePreview } from '../files/file-preview.js';
 
 import {
   buildReceptionRecordsModel,
@@ -66,7 +67,7 @@ import {
 /** Narrowed to the two reads this panel owns. The wider route conn satisfies it by
  *  contravariance — no shim, and no bootstrap edit to pass a caller through. */
 export type ReceptionRecordsConn = Conn<
-  Pick<ServerRpcRegistry, 'reception.record.list' | 'reception.record.open'>
+  Pick<ServerRpcRegistry, 'reception.record.list' | 'reception.record.open' | 'data.file.attachments.preview' | 'data.file.read'>
 >;
 
 export const RECEPTION_RECORDS_ROOT_ATTR = 'data-recued-reception-records';
@@ -84,6 +85,7 @@ export const RECEPTION_RECORDS_DETAILS_TOGGLE_ATTR = 'data-recued-reception-reco
 export const RECEPTION_RECORDS_DETAILS_RETRY_ATTR = 'data-recued-reception-records-details-retry';
 /** The opened record's block under its row; its value is the record id. */
 export const RECEPTION_RECORDS_DETAILS_ATTR = 'data-recued-reception-records-details';
+const ATTACHMENT_PREVIEW_ATTR = 'data-recued-reception-record-attachment';
 
 /** ⛔ The copy for a row that resolved to nothing. Exported because it is the ONE sentence this
  *  whole surface exists to be able to say, and a test should pin it rather than a class name.
@@ -230,7 +232,10 @@ const renderDetails = (record_id: string, details: RecordDetails): string => {
   const reply = result.visitor_email === null
     ? '<p class="reception-records-note">They left no email address.</p>'
     : `<p class="reception-records-reply"><a href="mailto:${escapeHtml(encodeURIComponent(result.visitor_email))}">Write to ${escapeHtml(result.visitor_email)}</a></p>`;
-  return `<div class="reception-records-details" id="${domId}" ${RECEPTION_RECORDS_DETAILS_ATTR}="${id}">${answers}${reply}</div>`;
+  const attachment = result.attachment
+    ? `<button type="button" class="reception-records-details-button" ${ATTACHMENT_PREVIEW_ATTR}="${id}">Preview ${escapeHtml(result.attachment.filename)}</button>`
+    : '';
+  return `<div class="reception-records-details" id="${domId}" ${RECEPTION_RECORDS_DETAILS_ATTR}="${id}">${answers}${attachment}${reply}</div>`;
 };
 
 const renderRow = (row: ReceptionRecordRowModel, details: RecordDetails | undefined): string => {
@@ -629,6 +634,21 @@ export const mountReceptionRecordsPanel = (
     if (retryId !== null) {
       if (details.get(retryId)?.state === 'loading') return;
       void openDetails(retryId, true);
+      return;
+    }
+    const recordId = target.getAttribute(ATTACHMENT_PREVIEW_ATTR);
+    if (recordId !== null) {
+      const state = details.get(recordId);
+      const file = state?.state === 'open' ? state.result.attachment : undefined;
+      if (file) {
+        void openFilePreview(doc, {
+          record_id: file.file_id, filename: file.filename,
+          ...(file.selection_revision ? { selection_revision: file.selection_revision } : {}),
+        }, {
+          preview: args => opts.conn('data.file.attachments.preview', args),
+          read: args => opts.conn('data.file.read', args),
+        });
+      }
       return;
     }
     const nextKind = target.getAttribute(RECEPTION_RECORDS_KIND_ATTR);

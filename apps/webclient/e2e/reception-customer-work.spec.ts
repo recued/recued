@@ -1,7 +1,7 @@
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { installCustomerWorkFixture } from './fixtures/customer-work.js';
 const BASE = `${HARNESS_ORIGIN}/full-app-harness.html`;
 const pane = (page: Page) => page.locator('[data-recued-webclient-content]');
@@ -34,7 +34,7 @@ test('keeps a fifty-job board compact and separates working navigation from setu
     await expect(first.locator('button,a,summary')).toHaveCount(2);
     await expect(first).toContainText('Due 2026-10-10');
     await expect(page.getByRole('navigation', { name: 'Customer work', exact: true })).toBeVisible();
-    await expect(page.locator('[data-recued-reception-route-tabs] a')).toHaveText(['Inbox', 'Customer work', 'Records', 'Manage']);
+    await expect(page.locator('[data-recued-reception-route-tabs] a')).toHaveText(['Inbox', 'Replies due', 'Customer work', 'Records', 'Manage']);
     expect((await first.boundingBox())!.y).toBeLessThan(700);
     expect((await calls(page)).some(c => c.method === 'execute' || c.method.endsWith('.reminders.list'))).toBe(false);
 });
@@ -48,6 +48,35 @@ test('hydrates the exact job on reload and gives an honest missing-job state', a
     await go(page, '#reception/jobs/missing/billing');
     await expect(page.getByText('This job is unavailable.', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: /Record payment/ })).toHaveCount(0);
+});
+test('keeps the job action and purchase controls in reach with a populated purchase list', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await page.goto(`${BASE}?jobs=6&job-purchases=8&journey=verification#reception/jobs/job-1/overview`);
+    const purchases = page.getByRole('region', { name: 'Purchase requests', exact: true });
+    const manage = purchases.getByRole('button', { name: 'Manage purchases…', exact: true });
+    const more = purchases.getByText('5 more purchase requests', { exact: true });
+    const payment = page.getByText('Payment', { exact: true });
+    await expect(purchases.getByText('Awaiting approval', { exact: true })).toBeVisible();
+    await expect(payment).toBeInViewport({ ratio: 1 });
+    await expect(manage).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole('button', { name: 'Request completion', exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(purchases.getByText('Supplier 4', { exact: true })).toBeHidden();
+    await more.click();
+    await expect(purchases.getByText('Supplier 8', { exact: true })).toBeVisible();
+    await more.focus();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(more).toBeFocused();
+    await expect(purchases.getByText('Supplier 8', { exact: true })).toBeVisible();
+    expect((await purchases.boundingBox())!.y).toBeGreaterThan((await payment.boundingBox())!.y);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+    await manage.click();
+    const dialog = page.getByRole('dialog', { name: 'Purchase requests', exact: true });
+    await expect(dialog.getByRole('heading', { name: 'Drawings 1', exact: true })).toBeVisible();
+    await expect(dialog.getByRole('list', { name: 'Purchase requests', exact: true }).getByRole('listitem')).toHaveCount(8);
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(manage).toBeFocused();
+    const jobsRead = new Set((await calls(page)).filter(c => c.method === 'reception.jobs.purchase.list').map(c => c.args.job_id));
+    expect([...jobsRead]).toEqual(['job-1']);
 });
 test('native Back restores the captured board page, row and scroll position', async ({ page }) => {
     await go(page);
@@ -199,5 +228,53 @@ for (const action of ['archive', 'restore'] as const) {
         expect((await calls(page)).filter(c => c.method === method)).toHaveLength(1);
         await review.locator('[data-recued-server-switcher-switch-cancel]').click();
         await expect(office).toBeFocused();
+    });
+}
+
+for (const profile of [
+    { name: 'desktop', viewport: { width: 1280, height: 620 }, touch: false },
+    { name: 'phone', viewport: { width: 390, height: 620 }, touch: true },
+]) {
+    test.describe(profile.name, () => {
+        test.use({ viewport: profile.viewport, hasTouch: profile.touch, isMobile: profile.touch });
+        test('shows a refused archive beside Recheck and leads with the refreshed blocker', async ({ page }) => {
+            await page.goto(BASE + '?jobs=6&journey=verification&closeout=stale#reception/jobs/job-1/closeout');
+            const closeout = page.getByRole('region', { name: 'Job closeout', exact: true });
+            const decision = closeout.getByRole('complementary', { name: 'Closeout decision', exact: true });
+            const status = decision.getByRole('status');
+            const confirm = decision.getByRole('checkbox');
+            const archive = decision.getByRole('button', { name: 'Archive job', exact: true });
+            const recheck = decision.getByRole('button', { name: 'Recheck closeout', exact: true });
+            const activate = (control: Locator) => profile.touch ? control.tap() : control.click();
+            await expect(status).toHaveText('This job is ready for your closeout review.');
+            await expect(archive).toBeDisabled();
+            await expect(closeout.getByRole('table', { name: 'Job invoices', exact: true }).locator('tbody tr')).toHaveCount(8);
+            await confirm.check();
+            await activate(archive);
+            await expect(status).toHaveText('This job changed. Recheck closeout before archiving.');
+            await expect(status).toBeInViewport({ ratio: 1 });
+            // A 44 px button can sit a fraction of a pixel outside the viewport after scroll rounding.
+            await expect(recheck).toBeInViewport({ ratio: 0.98 });
+            await expect(recheck).toBeFocused();
+            await expect(confirm).not.toBeChecked();
+            await expect(confirm).toBeDisabled();
+            await expect(archive).toBeDisabled();
+            await expect(closeout.getByRole('region', { name: 'Balances' })).toContainText('0.0000 GBP');
+            const writes = async () => (await calls(page)).filter(call => call.method === 'reception.jobs.archive');
+            expect(await writes()).toEqual([{
+                method: 'reception.jobs.archive',
+                args: { job_id: 'job-1', expected_revision: 0, expected_snapshot_hash: 'a'.repeat(64), confirmed: true },
+            }]);
+            await activate(recheck);
+            const blockers = closeout.getByRole('region', { name: 'Before you archive', exact: true });
+            await expect(blockers.getByRole('heading')).toBeFocused();
+            const reviewInvoice = blockers.getByRole('link', { name: 'Review invoice INV-M08', exact: true });
+            await expect(reviewInvoice).toBeInViewport({ ratio: 1 });
+            await expect(blockers.getByRole('link', { name: /^Review invoice/u })).toHaveCount(1);
+            await expect(closeout.getByRole('table', { name: 'Job invoices' }).getByRole('link', { name: 'INV-M01', exact: true })).toBeVisible();
+            await expect(closeout.getByRole('region', { name: 'Balances' })).toContainText('35.0000 GBP');
+            await expect(archive).toBeDisabled();
+            expect(await writes()).toHaveLength(1);
+        });
     });
 }

@@ -85,6 +85,8 @@ import type {
   WebclientServerProfile,
 } from '@recued/contracts';
 
+import { mountBrowserPushPanel } from './browser-reminder-panel.js';
+import type { BrowserPushDevice } from '../runtime/browser-reminder-device.js';
 import {
   CLEAR_THIS_BROWSER_PANEL_STYLES,
   mountClearThisBrowserPanel,
@@ -368,6 +370,7 @@ import {
   type ArchiveUploadFn,
 } from './archive-backup-panel.js';
 import { mountRemoteBackups, type RemoteBackupsPorts } from './remote-backups-panel.js';
+import type { ArchiveNoteRecoveryPorts } from './archive-note-recovery-panel.js';
 import type { ArchiveImportReceiptController } from './archive-import-receipt.js';
 import { serializeShellRoute } from '../shell/route.js';
 import type { ClearThisBrowserResult } from '../auth/clear-this-browser.js';
@@ -547,6 +550,7 @@ export interface BootstrapSettingsRouteOptions {
   /** R26.4 M1 — `server.archive.import` rpc caller (dry-run preview + the Q2
    *  realm-gated destructive restore). See `archiveExportCaller` for the gate. */
   archiveImportCaller?: ArchiveImportCaller;
+  archiveNoteRecovery?: ArchiveNoteRecoveryPorts;
   archiveImportReceipt?: ArchiveImportReceiptController;
   archiveRemoteBackups?: RemoteBackupsPorts;
   /** R26.4 M1 — `passport.export` rpc caller forwarded to the unified surface's
@@ -705,6 +709,8 @@ export interface BootstrapSettingsRouteOptions {
   serverTimeZoneGetCaller?: ServerTimeZoneGetCaller;
   serverTimeZoneSetCaller?: ServerTimeZoneSetCaller;
   notificationsDescribeCaller?: NotificationsDescribeCaller;
+  browserReminderDevice?: BrowserPushDevice;
+  browserApprovalDevice?: BrowserPushDevice;
   /** D-163 Slice C — `notifications.set_channel` rpc caller forwarded
    *  to the Notifications section's panel for per-row toggle.
    *  Production wires `(args) => conn('notifications.set_channel', args)`;
@@ -765,6 +771,7 @@ export interface BootstrapSettingsRouteOptions {
   aiModelsGetLlmPromptsCaller?: AiModelsLlmPromptsGetCaller;
   aiModelsSetLlmPromptCaller?: AiModelsLlmPromptSetCaller;
   aiModelsProbeLlmSourceCaller?: AiModelsProbeSourceCaller;
+  aiModelsModelComparison?: import('./recipe-model-comparison-panel.js').RecipeModelComparisonPorts;
   /** D-174 D14 — scalar config schema (`server.getConfigSchema` /
    *  `server.setConfigField`) for `llm.budget`. */
   aiModelsGetConfigSchemaCaller?: AiModelsConfigSchemaGetCaller;
@@ -1915,6 +1922,7 @@ export const bootstrapSettingsRoute = (
       },
       runStatus: opts.archiveStatusCaller as ArchiveStatusCaller,
       runImport: opts.archiveImportCaller as ArchiveImportCaller,
+      ...(opts.archiveNoteRecovery === undefined ? {} : { noteRecovery: opts.archiveNoteRecovery }),
       ...(archiveRemote === null ? {} : { remoteTarget: () => archiveRemote!.target() }),
       ...(opts.archiveImportReceipt === undefined ? {} : { importReceipt: opts.archiveImportReceipt }),
       ...(opts.archiveRemoteBackups === undefined ? {} : { restoreReadiness: {
@@ -1965,6 +1973,7 @@ export const bootstrapSettingsRoute = (
     || opts.aiModelsGetLlmPromptsCaller !== undefined
     || opts.aiModelsSetLlmPromptCaller !== undefined
     || opts.aiModelsProbeLlmSourceCaller !== undefined
+    || opts.aiModelsModelComparison !== undefined
     || opts.aiModelsGetConfigSchemaCaller !== undefined
     || opts.aiModelsSetConfigFieldCaller !== undefined
     || opts.aiModelsHousekeepingConfigReadCaller !== undefined
@@ -2055,6 +2064,7 @@ export const bootstrapSettingsRoute = (
       ...(opts.aiModelsProbeLlmSourceCaller !== undefined
         ? { runProbeLlmSource: opts.aiModelsProbeLlmSourceCaller }
         : {}),
+      modelComparison: opts.aiModelsModelComparison,
       ...(opts.aiModelsSetLlmPromptCaller !== undefined
         ? { runSetLlmPrompt: opts.aiModelsSetLlmPromptCaller }
         : {}),
@@ -2617,6 +2627,8 @@ export const bootstrapSettingsRoute = (
   // per D-158 P2b-ii, channel-specific settings per § O-2) can append
   // into the same section host under the same gate.
   let notifications: NotificationsPanelMount | null = null;
+  let disposeBrowserReminders: (() => void) | undefined;
+  let disposeBrowserApprovals: (() => void) | undefined;
   let connectDevice: ConnectDevicePanelMount | null = null;
 
   // ⛔ ONE WRAPPED CALLER, HANDED TO BOTH PANELS. The check from outside is the
@@ -2700,6 +2712,9 @@ export const bootstrapSettingsRoute = (
       // the panel on the mount + retry + post-toggle-refresh cadence.
       ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
     });
+
+    if (opts.browserReminderDevice) disposeBrowserReminders = mountBrowserPushPanel(notifSection, opts.browserReminderDevice, 'reminder');
+    if (opts.browserApprovalDevice) disposeBrowserApprovals = mountBrowserPushPanel(notifSection, opts.browserApprovalDevice, 'approval');
 
     // D-269 step 2 — the per-kind reminder policy. ⛔ Shipped without this, so
     // the offset D-269 set out to stop being a constant WAS one the owner could
@@ -3498,6 +3513,7 @@ export const bootstrapSettingsRoute = (
     id: string,
     behaviour: { scroll: boolean },
   ): void => {
+    if (id !== 'ai-models') aiModels?.closeModelComparison();
     for (const sv of subviews) {
       sv.section.setAttribute(
         SETTINGS_ROUTE_ACTIVE_ATTR,
@@ -3744,6 +3760,8 @@ export const bootstrapSettingsRoute = (
       if (quietHours !== null) quietHours.dispose();
       situationDelivery?.dispose();
       agendaDelivery?.dispose();
+      disposeBrowserReminders?.();
+      disposeBrowserApprovals?.();
       closeDayDelivery?.dispose();
       householdDelivery?.dispose();
       lastTime?.dispose();

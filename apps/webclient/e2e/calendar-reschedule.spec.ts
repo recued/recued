@@ -24,6 +24,28 @@ const search = async (page: Page) => {
   await expect(results(page)).toContainText('suggested time');
 };
 
+test('keeps the first desktop suggestion in view with coverage warnings and returns focus to Start', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const f = await boot(page);
+  try {
+    await page.getByRole('button', { name: 'Find another time', exact: true }).click();
+    await search(page);
+    const first = results(page).getByRole('button').first();
+    await expect(results(page).getByText(/sync is incomplete/)).toBeInViewport({ ratio: 0.95 });
+    await expect(results(page).getByText(/could not be checked/)).toBeInViewport({ ratio: 0.95 });
+    await expect(first).toBeInViewport({ ratio: 0.95 });
+    await expect.poll(() => first.evaluate(button => {
+      const bounds = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+    })).toBe(true);
+    await first.click();
+    await expect(field(page, 'start')).toBeFocused();
+    await expect(field(page, 'start')).toHaveValue('2026-10-28T09:00');
+    await expect(finder(page)).toHaveCount(0);
+    expect(f.writes).toEqual([]);
+  } finally { await f.dispose(); }
+});
+
 test('excludes the event and its duplicate, preserves edits and fractional duration, and saves only after review', async ({ page }, info) => {
   await page.setViewportSize({ width: 390, height: 844 }); await page.emulateMedia({ colorScheme: 'dark' });
   const f = await boot(page), original = f.get();

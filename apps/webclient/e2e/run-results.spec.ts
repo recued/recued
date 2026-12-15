@@ -1,9 +1,10 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { RunAnchorStatus, RunDetail, ServerExecuteResponse } from '@recued/contracts';
 import {
-  DATA_DETAIL_HEADING, HARNESS_URL, SHARED_PROVENANCE, SHARED_REFERENCE_ID,
+  DATA_DETAIL_HEADING, FIXED_NOW, HARNESS_URL, SHARED_PROVENANCE, SHARED_REFERENCE_ID,
   installFullAppHooks,
 } from './helpers/full-app.js';
+import { installedRecipeOpener } from './helpers/recipes.js';
 
 /** Run-result journeys cover Packs, Recipes, and verification through Logs, Data, and Chat. */
 const DATA_VERIFICATION_ACTION =
@@ -74,7 +75,7 @@ test('copyable run results stay usable across Packs and Recipes', async ({ page,
       + '&recipe_result=copyable#recipes',
   );
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator(
     '[data-recued-recipes-detail="autorun-live-1"]',
   );
@@ -148,7 +149,7 @@ test('JSON run results stay operable and contained across Packs and Recipes', as
       + '&recipe_result=json#recipes',
   );
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator(
     '[data-recued-recipes-detail="autorun-live-1"]',
   );
@@ -246,7 +247,7 @@ test('record-field run results stay readable and contained across Packs and Reci
       + '&recipe_result=record-fields#recipes',
   );
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator(
     '[data-recued-recipes-detail="autorun-live-1"]',
   );
@@ -355,7 +356,7 @@ test('AI-analysis run results stay structured and contained across Packs and Rec
       + '&recipe_result=ai-analysis#recipes',
   );
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator(
     '[data-recued-recipes-detail="autorun-live-1"]',
   );
@@ -463,7 +464,7 @@ test('link-button run results stay safe and usable across Packs and Recipes', as
       + '&recipe_result=link-buttons#recipes',
   );
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator(
     '[data-recued-recipes-detail="autorun-live-1"]',
   );
@@ -576,7 +577,7 @@ test('file-artifact run results keep exact identity contained across Packs and R
       + '&recipe_result=file-artifact#recipes',
   );
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator(
     '[data-recued-recipes-detail="autorun-live-1"]',
   );
@@ -624,6 +625,27 @@ test('file-artifact run results keep exact identity contained across Packs and R
   await recipePreview.focus();
   await expect(recipePreview).toBeFocused();
 });
+
+for (const width of [360, 1280]) {
+  test(`Run review can open the recorded item from the outcome without scrolling at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 620 });
+    await page.goto(`${HARNESS_URL}?settle_reads=1&journey=verification&logs_summary=1#logs/run-verify`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+
+    const outcome = page.getByRole('region', { name: 'Run outcome' });
+    const name = 'Check before running it again';
+    const verify = outcome.getByRole('link', { name, exact: true });
+    await expect(page.getByRole('link', { name, exact: true })).toHaveCount(1);
+    await expect(verify).toBeInViewport({ ratio: 1 });
+    const bounds = (await verify.boundingBox())!;
+    // A pointer hit confirms the action is usable at the opening scroll position.
+    await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await expect(page.locator(`[${DATA_DETAIL_HEADING}]`)).toHaveText('Customer review');
+    await page.getByRole('link', { name: 'Back to run outcome', exact: true }).click();
+    await expect(outcome).toBeFocused();
+    expect(await page.evaluate(() => window.__app.rpcCallCount('execute'))).toBe(0);
+  });
+}
 
 test('an uncertain run lands on its exact record with readable dark-theme next steps', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
@@ -774,9 +796,12 @@ const handoffBackLabel = (surface: RunHandoffSurface) => surface === 'recipes' ?
 
 /** Page-local, reloadable recorded anchors. The normal transport and harness
  * stay unchanged; navigation must never create a new execution or decision. */
-const installRunHandoffFixture = async (page: Page, status: RunAnchorStatus = 'succeeded') => {
-  await page.addInitScript(({ status }) => {
-    const now = 1_700_000_000_000;
+const installRunHandoffFixture = async (
+  page: Page,
+  status: RunAnchorStatus = 'succeeded',
+  links: RunDetail['links'] = [{ entity_id: 'calendar:event-1', kind: 'execution.write', ts: FIXED_NOW - 2_500 }],
+) => {
+  await page.addInitScript(({ status, links, now }) => {
     const run = (runId: string): RunDetail => ({
       audit: { run_id: runId, recipe_id: 'calendar/schedule-review', recipe_hash: 'handoff-hash',
         started_at: now - 4_000, finished_at: now - 2_000, duration_ms: 2_000, status,
@@ -784,7 +809,7 @@ const installRunHandoffFixture = async (page: Page, status: RunAnchorStatus = 's
         trigger_source: 'manual', instance_id: 'handoff-server', errors: [],
         run_yield: { steps_run: 1, steps_skipped: 0, items_total: 1, items_failed: 0 } },
       approvals: { checkpoints: [], outcome: 'allow' }, errors: [],
-      links: [{ entity_id: 'calendar:event-1', kind: 'execution.write', ts: now - 2_500 }],
+      links,
       gateway: { policy_result: 'allowed', per_call_trace: [] },
     });
     window.__connectionsFixture = async (method, raw) => {
@@ -799,8 +824,45 @@ const installRunHandoffFixture = async (page: Page, status: RunAnchorStatus = 's
         : { error: { code: 'not_found', message: 'This recorded run was not found.' } };
       return undefined;
     };
-  }, { status });
+  }, { status, links, now: FIXED_NOW });
 };
+
+test('Run review leads to the full recorded item list when a run touched several items', async ({ page }) => {
+  await installRunHandoffFixture(page, 'in_doubt', [
+    { entity_id: 'calendar:event-1', kind: 'execution.write', ts: FIXED_NOW - 2_500 },
+    { entity_id: 'mail:message-1', kind: 'execution.action', ts: FIXED_NOW - 2_600 },
+  ]);
+  await page.setViewportSize({ width: 360, height: 620 });
+  await page.goto(`${HARNESS_URL}?settle_reads=1&journey=verification#logs/original-run`);
+  const outcome = page.getByRole('region', { name: 'Run outcome' });
+  const review = outcome.getByRole('button', { name: 'Review recorded items', exact: true });
+  await expect(review).toBeInViewport({ ratio: 1 });
+  await expect(outcome.getByRole('link', { name: 'Check before running it again' })).toHaveCount(0);
+
+  const records = page.getByRole('region', { name: 'Recorded items', exact: true });
+  const heading = records.getByRole('heading', { name: 'Recorded items', exact: true });
+  await review.press('Enter');
+  await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport({ ratio: 1 });
+  await expect(page).toHaveURL(/#logs\/original-run$/);
+  await expect(records.getByRole('listitem')).toHaveCount(2);
+  await expect(records.getByRole('link', { name: 'Check before running it again', exact: true })).toHaveCount(2);
+  await expect(records).toContainText('Data will check connected sources before opening this record.');
+  const recordTop = (await records.boundingBox())!.y;
+  const factsTop = (await page.locator('.logs-run-context').boundingBox())!.y;
+  expect(recordTop).toBeLessThan(factsTop);
+
+  const before = await page.evaluate(() => window.__app.rpcCallCount('execution.list'));
+  await page.evaluate(() => window.__app.fireMessage({
+    type: 'server_event', event: {
+      kind: 'session_lifecycle', session_id: 'session-verification',
+      state: 'closed', prev_state: 'active', cursor: 400,
+    },
+  }));
+  await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('execution.list'))).toBeGreaterThan(before);
+  await expect(page.locator('[data-recued-logs-route]')).toHaveAttribute('data-recued-logs-history-loading', 'false');
+  await expect(heading).toBeFocused();
+});
 
 const assertHandoffDidNotDecide = async (page: Page) => {
   for (const method of ['approval.resolve', 'preapproval.decide', 'preapproval.continue', 'local_undo.decide', 'chat.plan.approve', 'chat.send']) {

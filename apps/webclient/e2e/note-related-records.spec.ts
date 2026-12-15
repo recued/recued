@@ -32,6 +32,7 @@ test('the desktop Notes workspace restores the formatted note and its filtered l
     await selected.click();
     const pane = page.getByRole('region', { name: 'Linked note', exact: true });
     await expect(pane).toBeVisible();
+    await page.getByRole('button', { name: 'Note filters', exact: true }).click();
     await source.selectOption('recued.note');
     await query.fill('Linked');
     await expect(page.locator('.work-entity-list-row-button[data-kind="note"]')).toHaveCount(1);

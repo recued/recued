@@ -63,6 +63,7 @@ import {
 import type {
   CalendarRecordHotFields,
   CalendarRecordStat,
+  CalendarNeedsReplyCursor,
   CanonicalEvent,
 } from '@recued/contracts';
 
@@ -131,7 +132,8 @@ export class CalendarTableError extends Error {
  *  from the event's `updated_at`, rotates `prior_payload`, and writes
  *  the hot-field columns from the event fields. */
 export interface CalendarUpsertInput {
-  expected_version?: string;
+  /** Null requires an absent row, including when restoring a verified event after retention. */
+  expected_version?: string | null;
   event: CanonicalEvent;
   /** Size of the description body in bytes (UTF-8). Used for the
    *  inline-vs-CAS decision; also summed into the row's `size_bytes`
@@ -240,6 +242,7 @@ export interface CalendarListQuery {
    *  stored occurrence of a series. How a recipe finds the event an emailed
    *  invite is about, wherever its time has moved. */
   ical_uid?: string;
+  recurring_event_id?: string;
   /** Filter on event status. */
   status?: CanonicalEvent['status'];
   /** `'start_at'` (ascending) is the natural order for look-aheads;
@@ -309,10 +312,16 @@ export interface CalendarCollectionTable {
    *  queries — plus each row's `source_id`, the id every write op
    *  (`calendar-update` / `-delete` / `-rsvp`) takes. */
   list(query: CalendarListQuery): CalendarListRow[];
+  /** Busy hot fields with their exact Data addresses. Free and cancelled rows do not use the limit. */
+  listBusy(query: CalendarListQuery): Array<CalendarListRow & { record_id: string }>;
   /** Same filter shape as `list`, but returns full row snapshots
    *  (current + prior payloads + inline body + etag), so a reader gets
    *  `prior` without a second round-trip per event. */
   listSnapshots(query: CalendarListQuery): CalendarRowSnapshot[];
+  /** Upcoming saved events with a pending guest. The caller verifies which guest owns the reply. */
+  invitationCandidates(query: {
+    now: number; today: number; after?: CalendarNeedsReplyCursor;
+  }): Iterable<{ record_id: string; event: CanonicalEvent }>;
   /** Indexed explicit links to one mailbox-qualified email, newest changes first. */
   listMailLinks(target: import('@recued/contracts').SavedWorkAddress, limit: number): CalendarRowSnapshot[];
   /** FTS5 search over summary + description + location. */
@@ -779,7 +788,7 @@ export const createCalendarTable = (
     const event = kept_ical_uid === null || input.event.ical_uid === kept_ical_uid
       ? input.event : { ...input.event, ical_uid: kept_ical_uid };
     const prior = priorRow ? rowToSnapshot(priorRow) : null;
-    if (input.expected_version !== undefined && prior?.resource_version !== input.expected_version) {
+    if (input.expected_version !== undefined && (prior?.resource_version ?? null) !== input.expected_version) {
       resourceConflict('The local calendar event changed after review.');
     }
 
@@ -853,7 +862,7 @@ export const createCalendarTable = (
       if (reversed) inverse = { kind: 'local_calendar', slug, source_id: event.source_id, ...reversed,
         binding: resource.binding, version: (getByIdStmt.get(record_id) as Row).resource_version, key: resource.key };
     }
-    recordReviewedMutation('calendar-update', event, input.expected_version, inverse);
+    recordReviewedMutation('calendar-update', event, input.expected_version ?? undefined, inverse);
     reportDelta(input.size_bytes - (prior?.size_bytes ?? 0));
     return prior;
   };
@@ -909,9 +918,11 @@ export const createCalendarTable = (
   };
 
   const buildListQuery = (
-    query: CalendarListQuery,
+    query: CalendarListQuery, busyOnly = false,
   ): { sql: string; params: unknown[] } => {
-    const where: string[] = [];
+    const where: string[] = busyOnly
+      ? ["status <> 'cancelled'", "COALESCE(json_extract(record_payload, '$.availability'), 'busy') <> 'free'"]
+      : [];
     const params: unknown[] = [];
     if (query.start_since !== undefined) {
       where.push('start_at >= ?');
@@ -941,6 +952,10 @@ export const createCalendarTable = (
       where.push('ical_uid = ?');
       params.push(query.ical_uid);
     }
+    if (query.recurring_event_id !== undefined) {
+      where.push("json_extract(record_payload, '$.recurring_event_id') = ?");
+      params.push(query.recurring_event_id);
+    }
     if (query.status !== undefined) {
       where.push('status = ?');
       params.push(query.status);
@@ -966,6 +981,29 @@ export const createCalendarTable = (
     const { sql, params } = buildListQuery(query);
     const rows = db.prepare(sql).all(...params) as Row[];
     return rows.map((row) => ({ ...rowHotFields(row), source_id: row.source_id }));
+  };
+
+  const invitations = db.prepare(`
+    SELECT record_id, record_payload FROM ${tableName}
+    WHERE end_at > @earliest
+      AND end_at > CASE WHEN is_all_day = 1 THEN @today ELSE @now END
+      AND status <> 'cancelled' AND organizer IS NOT NULL
+      AND (start_at, record_id) > (@after_start, @after_id)
+      AND EXISTS (
+        SELECT 1 FROM json_each(record_payload, '$.attendees') AS guest
+        WHERE CASE WHEN guest.type = 'object' THEN json_extract(guest.value, '$.response_status') END = 'needs_action'
+      )
+    ORDER BY start_at, record_id`);
+  const invitationCandidates: CalendarCollectionTable['invitationCandidates'] = function* ({ now, today, after }) {
+    const rows = invitations.iterate({ now, today, earliest: Math.min(now, today),
+      after_start: after?.start_at ?? -8.64e15, after_id: after?.record_id ?? '' }) as Iterable<Pick<Row, 'record_id' | 'record_payload'>>;
+    for (const row of rows) yield { record_id: row.record_id, event: JSON.parse(row.record_payload) as CanonicalEvent };
+  };
+
+  const listBusy: CalendarCollectionTable['listBusy'] = (query) => {
+    const { sql, params } = buildListQuery(query, true);
+    const rows = db.prepare(sql).all(...params) as Row[];
+    return rows.map((row) => ({ ...rowHotFields(row), source_id: row.source_id, record_id: row.record_id }));
   };
 
   const listSnapshots = (query: CalendarListQuery): CalendarRowSnapshot[] => {
@@ -1214,7 +1252,9 @@ export const createCalendarTable = (
     situationLines,
     stat,
     list,
+    listBusy,
     listSnapshots,
+    invitationCandidates,
     listMailLinks: (target, limit) => mailLinks.list(target, limit).map(row => rowToSnapshot(row as Row)),
     search,
     checkSpelling: (query: string): FtsWordCheck[] => checkQuerySpelling(db, ftsName, query),

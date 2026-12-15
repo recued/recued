@@ -51,8 +51,11 @@ import type {
   CollectionAuthState,
   CollectionInstanceRow,
   FileCollectionCaps,
+  MailboxSyncWatch,
 } from '@recued/contracts';
+import type { MailboxSyncWatchStore } from '../../mailbox-sync-alerts.js';
 import type { CollectionInstanceStore } from '../instance-store.js';
+import { mailHistoryOf, parseMailHistoryStart } from './history.js';
 import {
   defaultHttpFetcher,
   readOAuthAppId,
@@ -117,6 +120,7 @@ const imapSmtpPasswordKey = (slug: string): string => `imap.${slug}.smtp_passwor
 const smtpPasswordKey = (slug: string): string => `smtp.${slug}.password`;
 
 export interface MailEnrollDeps {
+  syncWatch?: Pick<MailboxSyncWatchStore, 'read' | 'set'>;
   verifySmtp?: (config: import('./smtp.js').SmtpConfig) => Promise<void>;
   /** Read/login-only credential verification seam. Production uses IMAP EXAMINE and SMTP VERIFY. */
   verifyPasswords?: (config: Record<string, unknown>, passwords: { password?: string; smtp_password?: string }) => Promise<void>;
@@ -161,18 +165,23 @@ export interface MailEnrollDeps {
   /** First successful mailbox read in the running mirror. Durable sync
    * activity also verifies access when no live mirror is available. */
   mailboxAccessVerified?: (slug: string) => boolean | undefined;
+  /** D-413 slice 2 — the running mailbox's first read, while it runs or is paused. */
+  firstRead?: (slug: string) => import('@recued/contracts').MailFirstRead | null | undefined;
+  /** D-413 slice 2 — pause or resume a running mailbox's first read; false when no mailbox runs under `slug`. */
+  setFirstReadPaused?: (slug: string, paused: boolean) => Promise<boolean>;
   now?: () => number;
 }
 
 /** Attach a broker-backed API account without exchanging or copying vendor tokens. */
 export const handleMailEnrollManagedOAuth = async (deps: MailEnrollDeps, args: {
   provider?: unknown; account_slug?: unknown; connection_name?: unknown;
-  send_enabled?: unknown; mutation_enabled?: unknown; backfill_days?: unknown;
+  send_enabled?: unknown; mutation_enabled?: unknown; backfill_days?: unknown; history_from?: unknown;
 }): Promise<{ slug: string; account_email: string; permission_state: 'unknown' | 'reported' }> => {
   const provider = requireOAuthAdapter(args.provider);
   const slug = requireSlug(args.account_slug);
   const name = requireString(args.connection_name, 'connection_name');
   const backfill = optionalPositiveInt(args.backfill_days, 'backfill_days');
+  const historyFrom = historyFromOf(args, deps.now?.() ?? Date.now());
   for (const key of ['send_enabled', 'mutation_enabled'] as const) {
     if (args[key] !== undefined && typeof args[key] !== 'boolean') throw new RpcError('bad_request', `${key} must be a boolean`);
   }
@@ -199,6 +208,7 @@ export const handleMailEnrollManagedOAuth = async (deps: MailEnrollDeps, args: {
     // keys disjoint even if an owner names an account 'managed-mail-work'.
     config: { account_slug: `managed-mail:${slug}`, account_email: email, managed_oauth: transport.binding,
       ...(backfill !== undefined ? { backfill_days: backfill } : {}),
+      history_from: historyFrom,
       managed_send_enabled: args.send_enabled === true, managed_mutation_enabled: args.mutation_enabled === true },
     caps: PLACEHOLDER_MAIL_CAPS, auth_state: 'healthy', last_synced_at: null });
   try { await deps.onEnrolled?.(toRow(provider, stored.auth_state, slug, null)); }
@@ -308,6 +318,8 @@ export interface EnrollImapInput {
    *  Surface for parity — IMAP rows treat them as opaque pass-through
    *  values stored on `config_json`. */
   backfill_days?: unknown;
+  /** D-413 slice 3 — where the mailbox's history starts: a date (unix-ms), or `'all'`. */
+  history_from?: unknown;
   retention_days?: unknown;
   quota_bytes?: unknown;
 }
@@ -341,6 +353,21 @@ const parseSmtpBlock = (raw: unknown): ParsedSmtpBlock | undefined => {
   }
   if (o.from !== undefined) out.from = requireString(o.from, 'smtp.from');
   return out;
+};
+
+/** D-413 slice 3 (ruling 4) — a year of mail, when setup names no start. */
+export const DEFAULT_MAIL_HISTORY_DAYS = 365;
+const HISTORY_DAY_MS = 86_400_000;
+
+/** D-413 slice 3 — where a new mailbox's history starts: the setup's choice (`history_from`: a date, or `'all'`), else
+ *  an older caller's `backfill_days` counted back from now, else a year (ruling 4). Stored as a date, it stays put: a
+ *  window counted back from now slid forward every day, and since D-403 nothing ages out. A default changed later
+ *  moves no mailbox enrolled with one stored. */
+const historyFromOf = (args: { history_from?: unknown; backfill_days?: unknown }, now: number): number | 'all' => {
+  const chosen = parseMailHistoryStart(args.history_from, now);
+  if (chosen !== undefined) return chosen;
+  const days = optionalPositiveInt(args.backfill_days, 'backfill_days');
+  return now - (days ?? DEFAULT_MAIL_HISTORY_DAYS) * HISTORY_DAY_MS;
 };
 
 const optionalPositiveInt = (
@@ -409,10 +436,11 @@ export const handleMailEnrollImap = async (
   }
   const backfill = optionalPositiveInt(args.backfill_days, 'backfill_days');
   if (backfill !== undefined) config.backfill_days = backfill;
-  const retention = optionalPositiveInt(args.retention_days, 'retention_days');
-  if (retention !== undefined) config.retention_days = retention;
-  const quota = optionalPositiveInt(args.quota_bytes, 'quota_bytes');
-  if (quota !== undefined) config.quota_bytes = quota;
+  config.history_from = historyFromOf(args, deps.now?.() ?? Date.now());
+  // D-413 slice 5 — `retention_days` is retired for mail: an older caller may still send it (a self-hosted server has
+  // no deploy order), and it is taken and left unread.
+  // D-413 ruling 7 — `quota_bytes` is retired for mail as `retention_days` is: nothing read it since D-403 (the
+  // mailbox's gate takes what the disk allows), so an older caller's is taken and left unread.
 
   const stored = deps.instances.upsert({
     platform: 'mail',
@@ -506,6 +534,8 @@ export interface EnrollOAuthInput {
   redirect_uri?: unknown;
   /** Optional config knobs surfaced for parity with the IMAP path. */
   backfill_days?: unknown;
+  /** D-413 slice 3 — where the mailbox's history starts: a date (unix-ms), or `'all'`. */
+  history_from?: unknown;
   retention_days?: unknown;
   quota_bytes?: unknown;
   poll_seconds?: unknown;
@@ -742,10 +772,11 @@ export const handleMailEnrollOAuth = async (
   };
   const backfill = optionalPositiveInt(args.backfill_days, 'backfill_days');
   if (backfill !== undefined) config.backfill_days = backfill;
-  const retention = optionalPositiveInt(args.retention_days, 'retention_days');
-  if (retention !== undefined) config.retention_days = retention;
-  const quota = optionalPositiveInt(args.quota_bytes, 'quota_bytes');
-  if (quota !== undefined) config.quota_bytes = quota;
+  config.history_from = historyFromOf(args, deps.now?.() ?? Date.now());
+  // D-413 slice 5 — `retention_days` is retired for mail: an older caller may still send it (a self-hosted server has
+  // no deploy order), and it is taken and left unread.
+  // D-413 ruling 7 — `quota_bytes` is retired for mail as `retention_days` is: nothing read it since D-403 (the
+  // mailbox's gate takes what the disk allows), so an older caller's is taken and left unread.
   const poll = optionalPositiveInt(args.poll_seconds, 'poll_seconds');
   if (poll !== undefined) config.poll_seconds = poll;
   if (Array.isArray(args.label_filter)) {
@@ -818,6 +849,8 @@ export interface MailInstanceRow extends CollectionInstanceRow {
   receive_capable: boolean;
   sent_lookup_capable: boolean;
   sync_status: import('@recued/contracts').MailSyncStatus;
+  sync_watch?: MailboxSyncWatch;
+  receive_incarnation?: string;
   managed_connection_name?: string;
   permission_state?: 'unknown';
   /** True iff the underlying provider is configured to send. For direct OAuth
@@ -888,6 +921,7 @@ export const handleMailList = async (
   deps: MailEnrollDeps,
 ): Promise<{ instances: MailInstanceRow[] }> => {
   const rows = deps.instances.list('mail');
+  const now = deps.now?.() ?? Date.now();
   const out: MailInstanceRow[] = [];
   for (const r of rows) {
     const adapter = r.adapter_type as MailAdapterType;
@@ -895,6 +929,12 @@ export const handleMailList = async (
     const capabilities = mailAccountCapabilities(adapter);
     const accessVerified = capabilities.receive_capable
       && (deps.mailboxAccessVerified?.(r.slug) === true || r.last_synced_at !== null);
+    const syncWatch = capabilities.receive_capable ? deps.syncWatch?.read(r.slug) : undefined;
+    // D-413 slice 3 — also while it brings in older mail after its first read (a re-list); the mailbox answers null
+    // once it has read its window.
+    const firstRead = capabilities.receive_capable ? deps.firstRead?.(r.slug) ?? null : null;
+    const history = capabilities.receive_capable ? mailHistoryOf(r.config as Record<string, unknown>, now) : undefined;
+    const incarnation = capabilities.receive_capable ? deps.instances.getIncarnation?.('mail', r.slug) : undefined;
     out.push({
       slug: r.slug,
       platform: 'mail',
@@ -905,7 +945,11 @@ export const handleMailList = async (
       sync_status: {
         access_verified: accessVerified,
         initial_sync_complete: r.backfill_complete && accessVerified,
+        ...(firstRead ? { first_read: firstRead } : {}),
+        ...(history ? { history } : {}),
       },
+      ...(syncWatch ? { sync_watch: syncWatch } : {}),
+      ...(incarnation ? { receive_incarnation: incarnation } : {}),
       send_capable,
       ...capabilities,
       draft_capable: deps.draftCapable?.(r.slug) ?? false,

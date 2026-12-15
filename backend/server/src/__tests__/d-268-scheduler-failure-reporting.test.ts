@@ -54,7 +54,7 @@ type Outcome =
   | { ok: true }
   | { ok: false; code?: string }
   | { held: true }
-  | { refusal: { items: number; failed: number } };
+  | { refusal: { items: number; failed: number; mail_paused?: number } };
 
 /** Fires `outcomes.length` consecutive cron minutes, feeding one outcome each,
  *  and returns every notice the scheduler handed out. */
@@ -189,6 +189,16 @@ describe('D-268 cron failure reporting', () => {
     const after = store.get('s1')!;
     expect(after.consecutive_failures).toBe(0);
     expect(after.enabled).toBe(true);
+  });
+
+  it('keeps the schedule armed when a whole mail loop is paused', async () => {
+    const paused = { refusal: { items: 2, failed: 2, mail_paused: 2 } };
+    const { notices } = await drive([{ ok: false, code: 'NETWORK_ERROR' }, paused, paused], 2);
+    expect(titles(notices)).toEqual(['pub/renewal-notice failed']);
+    expect(store.get('s1')).toMatchObject({
+      enabled: true, consecutive_failures: 1, last_status: 'skipped',
+      last_error: expect.stringContaining('paused for the recipients in Contacts'),
+    });
   });
 
   it('a successful run clears an episode silently', async () => {

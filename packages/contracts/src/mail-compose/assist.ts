@@ -13,6 +13,11 @@ export const DRAFT_COMPOSED_MAIL_RECIPE_ID = 'draft-composed-mail';
 export const MAIL_DRAFT_BRIEF_MAX = 8_000;
 export const MAIL_DRAFT_SOURCE_MAX = 65_536;
 
+export type MailComposeModelSlot = 'slot_1' | 'slot_2';
+
+export const isMailComposeModelSlot = (value: unknown): value is MailComposeModelSlot =>
+  value === 'slot_1' || value === 'slot_2';
+
 /** Only text and privacy seeds enter the model; routing stays with the host. */
 export const composeDraftRecipeConfig = (input: ComposeRewriteRecipeInput & {
   brief: string;

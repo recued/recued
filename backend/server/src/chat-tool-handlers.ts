@@ -18,6 +18,8 @@ import {
   assetTypeAttributesText,
   assetTypeExtraAttributes,
   assetTypeIssueText,
+  pursuitRelativeTimeText,
+  pursuitTargetText,
   assetTypeIssues,
   assetTypeNeedsHolder,
   describeAssetType,
@@ -26,7 +28,10 @@ import {
   type AssetTypes,
   type AssetTypeWords,
 } from './situations/asset-types.js';
+import { pursuitBestNotBeaten, pursuitReachedTargetKept } from './situations/pursuit-pace.js';
 import { calendarChatUpdateInput } from './collections/calendar/chat-update-input.js';
+import type { CalendarUpdateCheck } from './collections/calendar/calendar-dispatcher.js';
+import { eventWhenWords } from './chat-rolling-brief.js';
 /** D-137 Trio #A — Chat tool handler wiring.
  *
  *  Bridges the `InternalToolRegistry` to the server's live warehouse
@@ -120,7 +125,6 @@ import {
   cronZoneFor,
   executionSourceContractId,
   ownerApprovesCallsOf,
-  isDelegatedMcpToken,
   isOwnersOwnCall,
   neededSwitchRefusalSentence,
   readRefusalSentence,
@@ -153,6 +157,8 @@ import {
   type ReadableCollection,
   type RecipeDefinition,
   type RecipeError,
+  RpcError,
+  UNDECLARED_CONFIG_ARGUMENT,
   type ScopeSearchResult,
   type ScopeSearchSourceId,
   type ScopeSearchCandidate,
@@ -170,6 +176,21 @@ import {
   preapprovalCallerOf,
   RUN_LET_THROUGH_STOPPABLE,
   stopAllowingSummary,
+  PURSUIT_CLASS_ID,
+  PURSUIT_ENDINGS,
+  PURSUIT_HOW_OFTEN,
+  PURSUIT_HOW_OFTEN_CHOICES,
+  PURSUIT_OFF,
+  type PursuitEnding,
+  type PursuitHowOften,
+  type PursuitHowOftenChoice,
+  pursuitHowOften,
+  isPursuitDays,
+  PURSUIT_DAYS,
+  PURSUIT_DAY_WORDS,
+  pursuitDays,
+  pursuitDaysWords,
+  type PursuitDay,
 } from '@recued/contracts';
 import { recordMade } from './claim-link.js';
 import {
@@ -215,7 +236,8 @@ import {
   runCancellationMessage,
 } from './run-result-agent-projection.js';
 import {
-  askAfterWaiting, conversationCarriesOn, HELD_CARRIES_ON_MESSAGE, notAskedYetMessage, noteWaitingInTurn,
+  askAfterWaiting, conversationCarriesOn, HELD_CARRIES_ON_MESSAGE, HELD_FOR_COLLEAGUE_CARRIES_ON_MESSAGE,
+  notAskedYetMessage, noteWaitingInTurn,
 } from './chat-carries-on.js';
 import {
   deferToRound,
@@ -232,7 +254,7 @@ import { RUN_INGREDIENT_RECIPE } from './run-ingredient-recipe.js';
 import { createMailReadHandler } from './mail-read-tool.js';
 import { LINKED_MAIL_LAST_ANSWER_STATE_KEY, LINKED_MAIL_THREADS_STATE_KEY, type ReadLinkedMailThreads } from './chat-linked-mail.js';
 import { checkContactWrite, contactAskLabels, createContactWriteHandler } from './contact-write-tool.js';
-import { checkEpisodeRecord, createEpisodeRecordHandler } from './episode-record-tool.js';
+import { checkEpisodeRecord, createEpisodeRecordHandler, episodeRecordAsk } from './episode-record-tool.js';
 import { crmChangeRefusal, crmContactChangeCheck } from './named-in-part.js';
 import { mailEvidenceMetadata } from './mail-evidence.js';
 import { mailboxAddressOf } from './mail-senders.js';
@@ -338,8 +360,10 @@ import {
   runCanonicalSearchFanout,
   type CanonicalOpToolDescriptor,
 } from './canonical-op-tool-catalog.js';
-import { buildCanonicalOpRecipe, CANONICAL_OP_CONNECTION_VAR, formatTier2ToolName } from '@recued/recipes';
-import { CANONICAL_OP_TOOL_PREFIX } from '@recued/contracts';
+import { buildCanonicalOpRecipe, CANONICAL_OP_CONNECTION_VAR, deriveTier2ArgSchema, formatTier2ToolName } from '@recued/recipes';
+import { aiAutomationOf, CANONICAL_OP_TOOL_PREFIX } from '@recued/contracts';
+// D-410 slice 1c — a call refused at the record it settles, as a fix under the owner's answer.
+import { isOpTermRefusal, parseOpId, type ChatFix, type RunNeed } from '@recued/contracts';
 import {
   dispatchRawOp,
   type RawOpDispatchDeps,
@@ -386,6 +410,8 @@ export type ChatRecipeExecutor = (
  *  stores wired after the chat orchestrator (enrichment, the enrichment-
  *  visibility resolver, the executor composite) are picked up live. */
 export interface ChatToolHandlerDeps {
+  /** Re-read the exact connected PDF selection and connection lineage. */
+  selectConnectedPdf?: (recordId: string) => import('@recued/contracts').CloudFileSelection | undefined;
   /** D-335 slice AG — whether the conversation's "Don't ask about browser actions" is on: then a
    *  Browser Toolkit read that opens its page asks nothing, and runs beside the round's other reads.
    *  Absent ⇒ such a read takes its turn among the round's calls that may ask. */
@@ -424,6 +450,13 @@ export interface ChatToolHandlerDeps {
    *  clock, which is how a staleness assertion becomes a flake. */
   now?: () => number;
   getSituationAccess?: () => import('./situations/access.js').SituationAccess | undefined;
+  /** D-410 slice 4a — whether an AI automation's case holds this email: one of the messages handed to it. Its turn
+   *  reads that email past the sphere fence, which refuses every other read of its source; absent, it reads none.
+   *  Late-bound: the automation is composed after the chat. */
+  aiAutomationCaseHolds?: (
+    automation: { readonly automation_id: string; readonly case_id: string },
+    ref: { readonly slug: string; readonly record_id: string },
+  ) => boolean;
   /** D-343 slice 1 — the occasions made in Yours, for `work.update` of an occasion. Late-bound:
    *  Yours is composed after the chat. */
   getOccasions?: () => ChatOccasions | undefined;
@@ -865,6 +898,22 @@ export const wrapRecipeRunResult = (
       ...runAddress,
     };
   }
+  // D-410 ruling 22, slice 1d — a run held for a colleague's yes: held, never failed, and only the colleague answers it.
+  if (result.awaiting_peer === true && result.waiting_for_colleague !== undefined) {
+    const colleague = result.waiting_for_colleague;
+    return {
+      ok: true,
+      result: {
+        ...(projected as unknown as Record<string, unknown>),
+        status: 'awaiting_colleague',
+        message: heldForColleagueChatMessage(colleague.name),
+        waits_until: new Date(colleague.until).toISOString(),
+        ...(conversationCarriesOn(conversation) ? { after_approval: HELD_FOR_COLLEAGUE_CARRIES_ON_MESSAGE } : {}),
+      },
+      run_held: { kind: 'colleague', colleague: colleague.name },
+      ...runAddress,
+    };
+  }
   // D-182 — a genuinely FAILED run (returned errors, NOT held for approval) carries
   // a user-facing failure line the chat broadcast renders as an ERROR activity row.
   // The model-facing result stays `ok: true` (the projected shape) — the tuned
@@ -884,11 +933,34 @@ export const wrapRecipeRunResult = (
         : {}),
     };
   }
-  return { ok: true, result: projected, ...runAddress };
+  // D-410 slice 1c — a run that went through with items refused at their record offers each record, as a failed run
+  // offers what it needed (§17.1).
+  const records = recordFixesOf(result.run_needs);
+  return { ok: true, result: projected, ...runAddress, ...(records.length > 0 ? { fixes: records } : {}) };
 };
 
 const errMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
+
+/** D-410 slice 1c — the records a run's calls were refused at, as fixes under the owner's chat answer (§17.1). A run
+ *  that failed offers every need it has already; a run that went through with items refused, and a vendor-neutral
+ *  call's run, offer these. */
+const recordFixesOf = (needs: readonly RunNeed[] | undefined): ChatFix[] =>
+  (needs ?? []).filter((need) => need.kind === 'record').map((need) => ({ kind: 'run_need' as const, need }));
+
+/** D-410 slice 1c — a direct call refused at the record it settles (§3.4, 11 and 12; §17.2 1). The model reads its
+ *  cause and fix as the call's error, as before; the owner also gets the record under the answer, as a run's need,
+ *  with its pack for a vendor's record. A link to the record, never a way to make the call anyway. */
+const refusedAtRecord = (err: unknown, opId: string): ChatDispatchResult | null => {
+  const refusal = (err as { op_term_refusal?: unknown } | null)?.op_term_refusal;
+  if (!isOpTermRefusal(refusal)) return null;
+  // A Records record names its pack by its own slug; a Records pack's op is also offered under its generated
+  // `records-<hash>` id, which no page knows.
+  const parsed = parseOpId(opId);
+  const pack_slug = refusal.record.in_records?.pack_slug ?? (parsed?.tier === 'pack' ? parsed.pack : undefined);
+  const need: RunNeed = { kind: 'record', step_id: opId, refusal, ...(pack_slug !== undefined ? { pack_slug } : {}) };
+  return { ok: false, reason: 'execution_error', detail: errMessage(err), fixes: [{ kind: 'run_need', need }] };
+};
 
 /** A run or a schedule that threw. D-323 — a `pack_not_installed` refusal keeps
  *  its packs as data beside its sentence, so chat can offer them under its
@@ -898,6 +970,26 @@ const refusalOf = (error: unknown): ChatDispatchResult => {
   return missing_packs.length > 0
     ? { ok: false, reason: 'execution_error', detail: errMessage(error), missing_packs }
     : executionError(errMessage(error));
+};
+
+/** The execution boundary has already rejected these input keys before running
+ *  recipe steps. Give a chat caller the public argument names, including when
+ *  index mode showed only the recipe summary. Overlay errors need owner repair. */
+const recipeWireArgumentRefusal = (error: unknown, recipe: RecipeDefinition): ChatDispatchResult | undefined => {
+  if (!(error instanceof RpcError) || error.code !== UNDECLARED_CONFIG_ARGUMENT) return undefined;
+  const { undeclared, declared } = error.details ?? {};
+  if (!Array.isArray(undeclared) || !undeclared.length || !Array.isArray(declared)
+    || !undeclared.every(issue => issue?.origin === 'wire' && typeof issue.key === 'string')) return undefined;
+  const schema = deriveTier2ArgSchema(recipe);
+  const allowed = Object.keys(asObject(schema.properties) ?? {}).filter(key => declared.includes(key));
+  const describe = (keys: readonly string[]) => keys.map(key => JSON.stringify(key)).join(', ');
+  const rejected = describe(undeclared.map(issue => issue.key));
+  const accepted = allowed.length ? `This recipe accepts ${describe(allowed)}. ` : 'This recipe has no caller-supplied configuration keys. ';
+  const requiredNames = schema.required;
+  const required = Array.isArray(requiredNames) ? allowed.filter(key => requiredNames.includes(key)) : [];
+  return invalidArgs(`The recipe refused ${rejected} before running any steps. `
+    + accepted + (required.length ? `Required arguments are ${describe(required)}. ` : '')
+    + 'Use the exact argument names or look up the recipe with tools.search for its argument schema.');
 };
 
 /** D-137 P2 § A.4 Codex P2 fold — clamp merged fan-out candidates to
@@ -1067,7 +1159,7 @@ const mcpPrivateRejection = (
  *  is out of this fence's jurisdiction (`memory` / enrichment topics / sidecars keep their
  *  own gates — see `read-collection-grant.ts`). */
 export const isCollectionReadGrantedForDispatch = (
-  deps: ChatToolHandlerDeps,
+  deps: Pick<ChatToolHandlerDeps, 'getReadGrantResolver'>,
   ctx: ChatDispatchContext,
   collection: ReadableCollection,
 ): boolean => {
@@ -2432,10 +2524,19 @@ export const MEMORY_READ_OP_ID = 'core.memory.read';
  *  gates the whole pool read per §3's separate-server-per-product curation. */
 export type AiToolGrantGate = Pick<OpAdmissionGate, 'isOpGranted' | 'isOwnerGoverned'>;
 /** A scheduled prompt retains system provenance while using current owner
- * grants. Ordinary recipe and housekeeping system sources stay excluded. */
+ * grants. Ordinary recipe and housekeeping system sources stay excluded.
+ * D-410 slice 3 — so does an AI automation's turn, the owner's dish: its dispatch runs only the tools on
+ * `AI_AUTOMATION_TURN_TOOLS` and the case's own attached email (`aiAutomationTurnAdmitsCall`), refused before any
+ * handler, so a tool that reads the owner's data never reaches this check for it.
+ * ⛔ The turn is the owner's by provenance: the host builds it from the dish, with no contract
+ * (`aiAutomationTurnSource`). Never ask the gate: `isOwnerGoverned` is false for every reactive system source, contract
+ * or none (the owner's is derived for chat and scheduled prompts only, and a spelled owner sentinel is fenced). Asked,
+ * as it was until 2026-12-02 (slice 4a), it refused the turn's only write, `work.create`, at its own check, before
+ * the owner was asked; its unit test had stubbed the gate to say yes. A turn under any contract is not the owner's. */
 export const isAiToolPrincipal = (gate: AiToolGrantGate, source: ExecutionSource): boolean =>
   source.actor === 'user_self' || source.actor === 'contracted_user'
-  || source.channel === 'schedule' && source.prompt_schedule !== undefined && gate.isOwnerGoverned(source);
+  || source.channel === 'schedule' && source.prompt_schedule !== undefined && gate.isOwnerGoverned(source)
+  || aiAutomationOf(source) !== undefined && executionSourceContractId(source) === undefined;
 
 /** D-346 follow-up (2026-11-08) — an AI tool's write refused because a switch it needs
  *  (`entryKey`) is off for its caller. The owner's own call reads which switch and where to
@@ -5126,7 +5227,7 @@ const dispatchTier2Once =
       const wrapped = wrapRecipeRunResult(result, undefined, ctx.execution_source);
       return markGathered(wrapped, ctx, heldRunOnceAsked(wrapped, result, ctx.execution_source));
     } catch (e) {
-      return refusalOf(e);
+      return (ctx.channel === 'internal_function_call' ? recipeWireArgumentRefusal(e, recipe) : undefined) ?? refusalOf(e);
     }
   };
 
@@ -5300,7 +5401,7 @@ export interface CalendarWriteDeps {
     slug: string;
     source_id: string;
     patch: Record<string, unknown>;
-  }) => void;
+  }) => void | CalendarUpdateCheck;
   /** D-336 (spec §48) — the calendar on an account a create naming none goes on: its main
    *  one, or its only writable one; throws the refusal. Absent ⇒ the local calendar's. */
   readonly defaultCalendar?: (input: { slug: string }) => Promise<string>;
@@ -5991,6 +6092,15 @@ const createWorkUpdateHandler =
       // A task's `null` means "not given", so its removal is a flag.
       put('clear_due_at', 'clear_due_at', true);
     }
+    // 2026-12-06 (D-342 §35, §37) — the pursuits a task is a step toward, or none.
+    const pursuitList = pursuitIdsArg(args);
+    if (pursuitList !== undefined || args.clear_pursuits === true) {
+      if (kind !== 'task') return noPlace(pursuitList !== undefined ? 'pursuit_ids' : 'clear_pursuits', ': only a task is a step toward a pursuit');
+      if (pursuitList !== undefined && args.clear_pursuits === true) return invalidArgs('work.update: send `pursuit_ids` or `clear_pursuits`, not both');
+      if (args.clear_pursuits === true) put('clear_pursuits', 'clear_pursuits', true);
+      else if (pursuitList !== null) put('pursuit_ids', 'pursuit_ids', pursuitList);
+      else return invalidArgs('work.update: `pursuit_ids` lists the ids of pursuits');
+    }
     // A project's target is a DAY, so it is asked for as one — no time for the
     // model to invent, no zone to guess — and stored as its UTC midnight, the
     // due-day convention. A project's `null` removes it.
@@ -6049,7 +6159,7 @@ const createWorkUpdateHandler =
     // owner's approval card, dispatch, alter nothing and report success.
     if (!marksDone && changed.length === 0) {
       return invalidArgs(
-        'work.update: send at least one field to change (done / title / body / state / due_at / clear_due_at / '
+        'work.update: send at least one field to change (done / title / body / state / due_at / clear_due_at / pursuit_ids / clear_pursuits / '
           + 'target_completion_at / clear_target_completion_at / promised_for_at / clear_promised_for_at)',
       );
     }
@@ -6234,11 +6344,17 @@ const createCalendarUpdateHandler =
 
     // D-329 — a check makes the write's own checks, its calendar's included: the event is
     // there, and the change leaves it ending after it starts.
-    if (check) {
-      try { cal.checkCalendarUpdate?.({ slug, source_id: sourceId, patch }); }
-      catch (e) { return invalidArgs(`calendar.update: ${e instanceof Error ? e.message : String(e)}`); }
-      return WOULD_RUN;
+    // 2026-12-07 (the owner: "go ahead with A") — and an update the event already has is refused, before the owner is asked
+    //   and before a run calls the calendar (`calendarUpdateChanges`). A run whose check throws leaves the refusal to the
+    //   calendar's own call, as before.
+    let checked: void | CalendarUpdateCheck;
+    try { checked = cal.checkCalendarUpdate?.({ slug, source_id: sourceId, patch }); }
+    catch (e) {
+      if (check) return invalidArgs(`calendar.update: ${e instanceof Error ? e.message : String(e)}`);
+      checked = undefined;
     }
+    if (checked && checked.changes.length === 0) return invalidArgs(calendarAlreadySo(checked.event, patch, ctx.time_zone));
+    if (check) return WOULD_RUN;
     try {
       const { source_id, deleted } = await cal.calendarUpdate({ slug, source_id: sourceId, patch });
       return {
@@ -6259,6 +6375,23 @@ const createCalendarUpdateHandler =
       );
     }
   };
+
+/** 2026-12-07 (the owner: "go ahead with A") — why an update the event already has is refused, before the owner is asked.
+ *  In the §36 season the strength session moved to Friday at 16:00 on Thursday, by an evening's close, was moved there
+ *  again on three later evenings: each time a new approval card for nothing. Told only "the event already says that, so
+ *  nothing would change", the turn that had repeated it moved Friday's session to Saturday instead 2 of 8 times, reading
+ *  the old request's "today … tomorrow" from the day it was in (replayed, Qwen); named and timed, the same 2 of 8; told
+ *  the move asked for is already made, and not to move another event in its place unless the user asks for that now,
+ *  1 of 24 (as captured, with no refusal, 2 of 24 moved it to Saturday and 16 of 24 made the same move again). A private
+ *  event is not named. ⚠ Model-facing — see `chat-prompt-optimization-log.md`. */
+const calendarAlreadySo = (event: CalendarUpdateCheck['event'], patch: Record<string, unknown>, timeZone: string | undefined): string => {
+  const moved = patch.start_at !== undefined || patch.end_at !== undefined;
+  const title = event.marked_private !== true && typeof event.summary === 'string' && event.summary.trim() !== ''
+    ? `“${event.summary.trim()}”` : 'The event';
+  const change = moved ? 'move' : 'change';
+  return `calendar.update: ${title} already ${moved ? eventWhenWords(event, timeZone) : 'says that'}, as you sent: the ${change} asked `
+    + `for is already made, so nothing would change. Do not ${change} another event in its place unless the user asks for that now.`;
+};
 
 const WORK_CREATE_KINDS = ['task', 'note', 'commitment', 'project'] as const;
 type WorkCreateKind = (typeof WORK_CREATE_KINDS)[number];
@@ -6379,6 +6512,13 @@ const workCreate = async (
   } else if (args.due_at !== undefined && args.due_at !== null) {
     return invalidArgs('work.create: `due_at` is the day "YYYY-MM-DD", or the day and time on the user\'s clock "YYYY-MM-DDTHH:mm"');
   }
+  // 2026-12-06 (D-342 §35, §37) — the pursuits a task is a step toward.
+  const pursuitList = pursuitIdsArg(args);
+  if (pursuitList !== undefined) {
+    if (kind !== 'task') return invalidArgs(`work.create: a ${kind} has no \`pursuit_ids\`: only a task is a step toward a pursuit`);
+    if (pursuitList === null) return invalidArgs('work.create: `pursuit_ids` lists the ids of pursuits');
+    put('pursuit_ids', 'pursuit_ids', pursuitList);
+  }
   // A project's target is a DAY — asked for as one, stored as its UTC midnight.
   if (args.target_completion_at !== undefined) {
     if (kind !== 'project') return wrongKindDate('work.create', 'target_completion_at', 'project', kind);
@@ -6457,8 +6597,92 @@ const workCreate = async (
 const CHAT_ASSET_TYPE_WORDS: AssetTypeWords = {
   holder: '`holder_email`, the email address of the person it belongs to', describe: 'work.type',
 };
-const ASSET_CREATE_ARGS: ReadonlySet<string> = new Set(['kind', 'type', 'title', 'dates', 'readings', 'holder_email', 'attributes', 'place', 'belongs_to', 'body']);
-const ASSET_UPDATE_ARGS: ReadonlySet<string> = new Set(['kind', 'id', 'title', 'body', 'dates', 'readings', 'conditions', 'attributes', 'place', 'belongs_to']);
+const ASSET_CREATE_ARGS: ReadonlySet<string> = new Set(['kind', 'type', 'title', 'dates', 'readings', 'holder_email', 'attributes', 'place', 'belongs_to', 'body', 'how_often',
+  'days', 'evening', 'private', 'milestone', 'milestone_ideas']);
+const ASSET_UPDATE_ARGS: ReadonlySet<string> = new Set(['kind', 'id', 'title', 'body', 'dates', 'readings', 'conditions', 'attributes', 'place', 'belongs_to', 'ended_as', 'how_often',
+  'days', 'evening', 'private', 'milestone', 'milestone_ideas', 'end_pause']);
+/** How a pursuit's ending reads to the owner, as Yours names it (D-342 ruling 8). */
+const PURSUIT_ENDING_WORDS: Readonly<Record<PursuitEnding, string>> = { reached: 'Reached', let_go: 'Let go' };
+const isPursuitEnding = (value: unknown): value is PursuitEnding => (PURSUIT_ENDINGS as readonly unknown[]).includes(value);
+/** 2026-12-01 (the owner: "can pursuits be created via chat? if it can then the how often should be able to change,
+ *  otherwise if webclient is the only way to create a pursuit, then how often will stay at webclient") — a pursuit's
+ *  How often as Yours names its choices. The chat proposes a pursuit (D-342 slice 4), so it sets How often too: when it
+ *  creates one, and after, on the owner's own yes (`aiWriteSource`), as it ends one. */
+// 2026-12-08 (D-342 §50; the owner: "go with the chat slice") — and Off (§47), which the chat sets too, on the owner's yes.
+const PURSUIT_HOW_OFTEN_WORDS: Readonly<Record<PursuitHowOftenChoice, string>> = { daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly', off: 'Off' };
+const isPursuitHowOften = (value: unknown): value is PursuitHowOftenChoice => (PURSUIT_HOW_OFTEN_CHOICES as readonly unknown[]).includes(value);
+/** Why a call may not set a pursuit's How often, if it may not: a value that is not a choice, or a call the owner does not
+ *  answer themselves (a chat under a contract, whose approvals are its own). A check asks whose call it is; a run, whether
+ *  the owner said yes. */
+const howOftenRefusal = (tool: string, value: unknown, ctx: ChatDispatchContext, check: boolean): string | undefined => {
+  if (!isPursuitHowOften(value)) return `${tool}: \`how_often\` is \`daily\`, \`weekly\`, \`monthly\` or \`off\``;
+  if (check ? !ownersCall(ctx) : !ownerApproved(ctx)) {
+    return `${tool}: only the user sets how often a pursuit comes up, with their own yes, and this conversation's approvals are its own. `
+      + 'Leave `how_often` out, and tell the user they can set How often on the pursuit in Yours';
+  }
+  return undefined;
+};
+/** 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat? so there's no concern of
+ *  weekend or every x day?") — why a call may not set a pursuit's Days of week (`settings.days`), if it may not: a value
+ *  that is not one or more days of the week, none twice, or a call the owner does not answer themselves, as How often. */
+const daysRefusal = (tool: string, value: unknown, ctx: ChatDispatchContext, check: boolean): string | undefined => {
+  if (!isPursuitDays(value)) {
+    return `${tool}: \`days\` is a list of one or more days of the week, none twice, each ${PURSUIT_DAYS.map((day) => `\`${day}\``).join(', ')}, `
+      + 'such as ["sat","sun"]';
+  }
+  if (check ? !ownersCall(ctx) : !ownerApproved(ctx)) {
+    return `${tool}: only the user sets which days a pursuit comes up on, with their own yes, and this conversation's approvals are its own. `
+      + 'Leave `days` out, and tell the user they can set Days of week on the pursuit in Yours';
+  }
+  return undefined;
+};
+/** A pursuit's Days of week as it is saved: Monday first, and none (`undefined`) for all seven, which is every day. */
+const savedDays = (days: readonly PursuitDay[]): PursuitDay[] | undefined =>
+  PURSUIT_DAYS.length === new Set(days).size ? undefined : PURSUIT_DAYS.filter((day) => days.includes(day));
+/** 2026-12-02 (the owner: "go ahead with all those still open items") — a pursuit's two switches as Yours names them,
+ *  Ask me in the evening (`settings.evening`) and Private (`settings.sensitive`), which the chat sets as it sets How often:
+ *  when it creates one, and after, on the owner's own yes. */
+// 2026-12-06 (D-342 §39) — and Milestone (`settings.milestone`): a dated checkpoint on the path of the pursuit it is part of.
+const PURSUIT_SWITCHES = { evening: { setting: 'evening', words: 'Ask me in the evening' }, private: { setting: 'sensitive', words: 'Private' },
+  milestone: { setting: 'milestone', words: 'Milestone' },
+  // 2026-12-08 (D-342 §50) — and Milestone ideas (§47), on when unset.
+  milestone_ideas: { setting: 'milestone_ideas', words: 'Milestone ideas', on_by_default: true } } as const;
+type PursuitSwitch = keyof typeof PURSUIT_SWITCHES;
+/** How the owner's card shows each value. */
+const PURSUIT_SWITCH_WORDS: Readonly<Record<PursuitSwitch, Readonly<Record<'true' | 'false', string>>>> = {
+  evening: { true: 'Ask me in the evening', false: 'Not asked in the evening' }, private: { true: 'Private', false: 'Not private' },
+  milestone: { true: 'A milestone: a date on the path', false: 'Not a milestone' },
+  milestone_ideas: { true: 'Milestone ideas', false: 'No milestone ideas' },
+};
+const pursuitSwitchRefusal = (tool: string, name: PursuitSwitch, value: unknown, ctx: ChatDispatchContext, check: boolean): string | undefined => {
+  if (typeof value !== 'boolean') return `${tool}: \`${name}\` is \`true\` or \`false\``;
+  if (check ? !ownersCall(ctx) : !ownerApproved(ctx)) {
+    return `${tool}: only the user sets ${PURSUIT_SWITCHES[name].words} on a pursuit, with their own yes, and this conversation's approvals are its own. `
+      + `Leave \`${name}\` out, and tell the user they can set ${PURSUIT_SWITCHES[name].words} on the pursuit in Yours`;
+  }
+  return undefined;
+};
+/** What ends with a pursuit: the parts its retirement walks (`retireAsset`), each live one whose retirement
+ *  is `part`, and their own. */
+/** 2026-12-06 (D-342 §37) — the pursuits a task call names: `pursuit_ids`, or a lone `pursuit_id` as one; `undefined` for
+ *  none named, `null` for a list that is no list of ids. */
+const pursuitIdsArg = (args: Record<string, unknown>): string[] | null | undefined => {
+  const raw = args.pursuit_ids ?? (args.pursuit_id ?? undefined);
+  if (raw === undefined || raw === null) return undefined;
+  const list = (Array.isArray(raw) ? raw : [raw]).map((id) => (typeof id === 'string' ? id.trim() : ''));
+  return list.length > 0 && list.every((id) => id.length > 0) ? list : null;
+};
+const partsEndingWith = (store: Pick<WorkEntityCrudRpcDeps['store'], 'listAssetChildren'>, asset: Asset): Asset[] => {
+  const parts: Asset[] = []; const seen = new Set([asset.id]);
+  const walk = (id: string): void => {
+    for (const child of store.listAssetChildren(id)) {
+      if (seen.has(child.id) || child.deleted_at != null || !['active', 'lent'].includes(child.status) || child.retirement !== 'part') continue;
+      seen.add(child.id); parts.push(child); walk(child.id);
+    }
+  };
+  walk(asset.id);
+  return parts;
+};
 /** How much of what the user said about a thing the AI may keep on it. */
 const ASSET_ATTRIBUTES_MAX = 20;
 const ASSET_ATTRIBUTE_TEXT_MAX = 500;
@@ -6703,7 +6927,7 @@ const createAssetFromChat = async (
   const other = Object.keys(args).filter((name) => !ASSET_CREATE_ARGS.has(name) && args[name] !== undefined);
   if (other.length > 0) {
     return invalidArgs(
-      `work.create: an asset takes \`type\`, \`title\`, \`dates\`, \`readings\`, \`holder_email\`, \`attributes\`, \`place\`, \`belongs_to\` and \`body\`, not ${other.map((name) => `\`${name}\``).join(', ')}`,
+      `work.create: an asset takes \`type\`, \`title\`, \`dates\`, \`readings\`, \`holder_email\`, \`attributes\`, \`place\`, \`belongs_to\`, \`body\` and, for a pursuit, \`how_often\`, \`days\`, \`evening\`, \`private\` and \`milestone_ideas\`, not ${other.map((name) => `\`${name}\``).join(', ')}.${ownerSettingsHint(other)}`,
     );
   }
   const title = typeof args.title === 'string' ? args.title.trim() : '';
@@ -6723,6 +6947,31 @@ const createAssetFromChat = async (
   if (typeId !== undefined && !type) {
     return invalidArgs(`work.create: ${unknownAssetTypeText(typeId, types, 'work.type')}`);
   }
+  // 2026-12-01 — a pursuit it creates comes up as often as the user asked, on their own yes (`howOftenRefusal`).
+  if (args.how_often !== undefined) {
+    if (type?.id !== PURSUIT_CLASS_ID) return invalidArgs('work.create: `how_often` is for a pursuit, with `type` `pursuit`');
+    const refused = howOftenRefusal('work.create', args.how_often, ctx, check);
+    if (refused !== undefined) return invalidArgs(refused);
+  }
+  const howOften = isPursuitHowOften(args.how_often) ? args.how_often : undefined;
+  // 2026-12-05 — and on the days of the week the user asked for, on their own yes (`daysRefusal`); all seven is every day,
+  //   saved as none.
+  if (args.days !== undefined) {
+    if (type?.id !== PURSUIT_CLASS_ID) return invalidArgs('work.create: `days` is for a pursuit, with `type` `pursuit`');
+    const refused = daysRefusal('work.create', args.days, ctx, check);
+    if (refused !== undefined) return invalidArgs(refused);
+  }
+  const days = isPursuitDays(args.days) ? savedDays(args.days) : undefined;
+  // 2026-12-02 — and Ask me in the evening and Private, as the user asked, on their own yes (`pursuitSwitchRefusal`).
+  const switches: Record<string, boolean> = {};
+  for (const name of Object.keys(PURSUIT_SWITCHES) as PursuitSwitch[]) {
+    if (args[name] === undefined) continue;
+    if (type?.id !== PURSUIT_CLASS_ID) return invalidArgs(`work.create: \`${name}\` is for a pursuit, with \`type\` \`pursuit\``);
+    const refused = pursuitSwitchRefusal('work.create', name, args[name], ctx, check);
+    if (refused !== undefined) return invalidArgs(refused);
+    switches[PURSUIT_SWITCHES[name].setting] = args[name] as boolean;
+  }
+  const settings = { ...(howOften !== undefined ? { how_often: howOften } : {}), ...(days !== undefined ? { days } : {}), ...switches };
   const dates: Record<string, string> = {};
   if (args.dates !== undefined) {
     if (args.dates === null || typeof args.dates !== 'object' || Array.isArray(args.dates)) {
@@ -6768,13 +7017,21 @@ const createAssetFromChat = async (
         ...(holder !== undefined ? { holder_contact: holder } : {}),
       });
       if (issues) return invalidArgs(`work.create: ${assetTypeIssueText(type, issues, CHAT_ASSET_TYPE_WORDS)}`);
+      // 2026-12-02 — a pursuit's target is a number and what it counts, in the unit of the progress it is given.
+      const progress = givenReadings.progress;
+      const target = pursuitTargetText(type.id, attributes, isPlainObject(progress) && typeof progress.unit === 'string' ? progress.unit : undefined);
+      if (target) return invalidArgs(`work.create: ${target}`);
+      // 2026-12-12 (D-342 §65) — no time relative to today in its name or words: they are read on later days.
+      const relative = pursuitRelativeTimeText(type.id, title, attributes, assetDateAt(deps.now?.() ?? Date.now(), ctx.time_zone ?? 'UTC'));
+      if (relative) return invalidArgs(`work.create: ${relative}`);
       readings = assetReadingsArg('work.create', givenReadings, (field) => assetReadingUnit(field, undefined, type.rules),
         deps.now?.() ?? Date.now(), ctx.time_zone);
     }
     const fields = ['title', ...(type ? ['type'] : []), ...(Object.keys(dates).length > 0 ? ['dates'] : []),
       ...(Object.keys(readings).length > 0 ? ['readings'] : []), ...(holder !== undefined ? ['holder_email'] : []),
       ...(args.attributes !== undefined ? ['attributes'] : []), ...(note !== undefined ? ['body'] : []), ...(place !== undefined ? ['place'] : []),
-      ...(parent !== undefined ? ['belongs_to'] : [])];
+      ...(parent !== undefined ? ['belongs_to'] : []), ...(howOften !== undefined ? ['how_often'] : []), ...(days !== undefined ? ['days'] : []),
+      ...(Object.keys(PURSUIT_SWITCHES) as PursuitSwitch[]).filter((name) => typeof args[name] === 'boolean')];
     const { asset } = await crud.dispatchers.assetCreate({
       name: title,
       ...(type ? { class_id: type.id } : {}),
@@ -6784,6 +7041,7 @@ const createAssetFromChat = async (
       ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
       ...(place !== undefined ? { anchors: [{ kind: 'place' as const, name: place }] } : {}),
       ...(parent !== undefined ? { belongs_to: parent } : {}),
+      ...(Object.keys(settings).length > 0 ? { settings } : {}),
       source: { kind: 'extracted', ref: aiAssetSourceRef(ctx) },
       ...(ctx.execution_source ? { origin_execution_source: ctx.execution_source } : {}),
     }, assetAiWrite(ctx, check));
@@ -6817,6 +7075,16 @@ const createAssetFromChat = async (
  *  field or replaces what an AI wrote, and is refused where the owner set the value
  *  (`assetHeldText`). The dispatcher's strict write makes that refusal, so a check
  *  makes it before the owner is asked. */
+/** 2026-11-30 (D-342 §24, the owner: "yea build how often, it is a better way for user to see what to expect from
+ *  model") — a refusal of a name that looks like one of a pursuit's settings names the arguments that set them.
+ *  2026-12-01 — `how_often`, which the chat sets on the owner's yes (`howOftenRefusal`): a wrong name for it ("frequency")
+ *  is pointed at the right one. 2026-12-02 (the owner: "go ahead with all those still open items") — and `evening` and
+ *  `private` (`pursuitSwitchRefusal`), which were Yours's alone and are set the same way now. */
+const OWNER_SETTING_NAME = /setting|often|frequen|evening|private|sensitive|remind|week|idea|milestone/iu;
+const ownerSettingsHint = (names: readonly string[]): string => (names.some((name) => OWNER_SETTING_NAME.test(name))
+  ? ' A pursuit\'s How often is `how_often`, its Days of week `days` (such as ["sat","sun"]), its Ask me in the evening `evening` (`true` or `false`), '
+    + 'its Private `private` (`true` or `false`), and its Milestone ideas `milestone_ideas` (`true` or `false`).'
+  : '');
 const updateAssetFromChat = async (
   deps: ChatToolHandlerDeps,
   args: Record<string, unknown>,
@@ -6828,7 +7096,7 @@ const updateAssetFromChat = async (
   const other = Object.keys(args).filter((name) => !ASSET_UPDATE_ARGS.has(name) && args[name] !== undefined);
   if (other.length > 0) {
     return invalidArgs(
-      `work.update: an asset takes \`title\`, \`body\`, \`dates\`, \`readings\`, \`conditions\`, \`attributes\`, \`place\` and \`belongs_to\`, not ${other.map((name) => `\`${name}\``).join(', ')}`,
+      `work.update: an asset takes \`title\`, \`body\`, \`dates\`, \`readings\`, \`conditions\`, \`attributes\`, \`place\`, \`belongs_to\` and, for a pursuit, \`ended_as\`, \`how_often\`, \`days\`, \`evening\`, \`private\`, \`milestone_ideas\` and \`end_pause\`, not ${other.map((name) => `\`${name}\``).join(', ')}.${ownerSettingsHint(other)}`,
     );
   }
   const id = typeof args.id === 'string' ? args.id.trim() : '';
@@ -6865,7 +7133,32 @@ const updateAssetFromChat = async (
     // D-342 — a type that names its attributes (a pursuit) keeps the user's words under them, as
     // a create of one does; one the thing already has stays its own.
     const unnamed = assetTypeExtraAttributes(prior.class_id, attributes, (name) => prior.attributes[name] != null);
-    if (unnamed.length > 0) throw new AssetArgRefusal(`work.update: ${assetTypeAttributesText(prior.class_id!, unnamed)}`);
+    if (unnamed.length > 0) {
+      throw new AssetArgRefusal(`work.update: ${assetTypeAttributesText(prior.class_id!, unnamed)}${prior.class_id === PURSUIT_CLASS_ID ? ownerSettingsHint(unnamed) : ''}`);
+    }
+    // 2026-12-02 — a pursuit's target is a number and what it counts, in its progress's unit (a new one's, if this sends one).
+    const newProgress = isPlainObject(args.readings) ? args.readings.progress : undefined;
+    const target = pursuitTargetText(prior.class_id, attributes,
+      isPlainObject(newProgress) && typeof newProgress.unit === 'string' ? newProgress.unit : prior.readings.progress?.unit);
+    if (target) throw new AssetArgRefusal(`work.update: ${target}`);
+    // 2026-12-12 (D-342 §65) — nor in the name or the words a change writes.
+    const relative = pursuitRelativeTimeText(prior.class_id, args.title, attributes, assetDateAt(deps.now?.() ?? Date.now(), ctx.time_zone ?? 'UTC'));
+    if (relative) throw new AssetArgRefusal(`work.update: ${relative}`);
+    // 2026-12-11 (D-342 §56 slice 4, decision 3) — a best's progress changes only when beaten, in its way: a slower time or a
+    //   lighter lift is the day's record, not its progress. Read with the change's own target and kind.
+    if (prior.class_id === PURSUIT_CLASS_ID && isPlainObject(newProgress) && typeof newProgress.value === 'number' && typeof newProgress.unit === 'string') {
+      const notBeaten = pursuitBestNotBeaten({ ...prior, attributes: { ...prior.attributes, ...attributes } },
+        { value: newProgress.value, unit: newProgress.unit }, crud.store.assetReadingHistory(prior.id, 'progress', 10_000));
+      if (notBeaten) throw new AssetArgRefusal(`work.update: ${notBeaten}`);
+    }
+    // 2026-12-12 (D-342 §61) — a reached target stays on file while they keep on with it: a change that takes it or its kind
+    //   off is refused, a new target replaces it. Read with the progress this change sends.
+    if (prior.class_id === PURSUIT_CLASS_ID) {
+      const next = isPlainObject(newProgress) && typeof newProgress.value === 'number' && typeof newProgress.unit === 'string'
+        ? { value: newProgress.value, unit: newProgress.unit, as_of: prior.readings.progress?.as_of ?? 0, evidence: [] } as AssetReading : undefined;
+      const kept = pursuitReachedTargetKept(prior, attributes, () => crud.store.assetReadingHistory(prior.id, 'progress', 10_000), next);
+      if (kept) throw new AssetArgRefusal(`work.update: ${kept}`);
+    }
     if (Object.keys(attributes).length > 0) patch.attributes = attributes;
     const place = assetPlaceArg('work.update', args.place);
     if (place !== undefined) {
@@ -6928,10 +7221,93 @@ const updateAssetFromChat = async (
       patch.observations = observations;
       fields.push('conditions');
     }
+    // 2026-12-01 (the owner: "can pursuits be created via chat? if it can then the how often should be able to change") —
+    //   How often, set as Yours sets it, on the owner's own yes (`howOftenRefusal`). Never to what it already is: the
+    //   owner would be asked to approve a change that changes nothing.
+    if (args.how_often !== undefined) {
+      if (prior.class_id !== PURSUIT_CLASS_ID) throw new AssetArgRefusal(`work.update: \`how_often\` is for a pursuit, and \`${prior.name}\` is not one`);
+      const refused = howOftenRefusal('work.update', args.how_often, ctx, check);
+      if (refused !== undefined) throw new AssetArgRefusal(refused);
+      const howOften = args.how_often as PursuitHowOftenChoice;
+      if (pursuitHowOften(prior.settings) === howOften) {
+        throw new AssetArgRefusal(`work.update: \`${prior.name}\` ${howOften === PURSUIT_OFF ? 'is already Off'
+          : `already comes up ${PURSUIT_HOW_OFTEN_WORDS[howOften].toLowerCase()}`}`);
+      }
+      patch.settings = { how_often: howOften };
+      fields.push('how_often');
+    }
+    // 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat?") — the days of the week it
+    //   comes up on, set as Yours sets them, on the owner's own yes (`daysRefusal`). All seven is every day, saved as none;
+    //   never to what they already are.
+    if (args.days !== undefined) {
+      if (prior.class_id !== PURSUIT_CLASS_ID) throw new AssetArgRefusal(`work.update: \`days\` is for a pursuit, and \`${prior.name}\` is not one`);
+      const refused = daysRefusal('work.update', args.days, ctx, check);
+      if (refused !== undefined) throw new AssetArgRefusal(refused);
+      const days = savedDays(args.days as readonly PursuitDay[]);
+      const before = pursuitDays(prior.settings);
+      if (pursuitDaysWords(before) === pursuitDaysWords(days ?? PURSUIT_DAYS)) {
+        throw new AssetArgRefusal(`work.update: \`${prior.name}\` already comes up ${days === undefined ? 'every day' : `on ${pursuitDaysWords(before)}`}`);
+      }
+      patch.settings = { ...patch.settings, days: days ?? null };
+      fields.push('days');
+    }
+    // 2026-12-02 (the owner: "go ahead with all those still open items") — Ask me in the evening and Private, set as
+    //   Yours sets them, on the owner's own yes (`pursuitSwitchRefusal`). Never to what it already is.
+    for (const name of Object.keys(PURSUIT_SWITCHES) as PursuitSwitch[]) {
+      if (args[name] === undefined) continue;
+      if (prior.class_id !== PURSUIT_CLASS_ID) throw new AssetArgRefusal(`work.update: \`${name}\` is for a pursuit, and \`${prior.name}\` is not one`);
+      const refused = pursuitSwitchRefusal('work.update', name, args[name], ctx, check);
+      if (refused !== undefined) throw new AssetArgRefusal(refused);
+      const { setting, words } = PURSUIT_SWITCHES[name];
+      // One on when unset (Milestone ideas) is on unless it is false.
+      const now = 'on_by_default' in PURSUIT_SWITCHES[name] ? prior.settings[setting] !== false : prior.settings[setting] === true;
+      if (now === args[name]) {
+        throw new AssetArgRefusal(`work.update: \`${prior.name}\` already has ${words} ${args[name] ? 'on' : 'off'}`);
+      }
+      patch.settings = { ...patch.settings, [setting]: args[name] as boolean };
+      fields.push(name);
+    }
+    // 2026-12-11 (D-342 §52; the owner: "yes do the pause lift") — a pause ended before its day, on the owner's own yes, as
+    //   Yours ends it: lifted now (`settings.pause_lifted_at`). Live, asked to bring a paused Spanish back, the chat had no
+    //   way: it said it would (2 of 4) with the pause still on, or recorded a session never done (2 of 4), which replaced
+    //   the no. Only a paused pursuit; one that is Off comes back by its How often.
+    if (args.end_pause !== undefined) {
+      if (prior.class_id !== PURSUIT_CLASS_ID) throw new AssetArgRefusal(`work.update: \`end_pause\` is for a pursuit, and \`${prior.name}\` is not one`);
+      if (args.end_pause !== true) throw new AssetArgRefusal('work.update: `end_pause` is `true`, to bring a paused pursuit back now');
+      if (check ? !ownersCall(ctx) : !ownerApproved(ctx)) {
+        throw new AssetArgRefusal('work.update: only the user ends a pause, with their own yes, and this conversation\'s approvals are its own. '
+          + 'Leave `end_pause` out, and tell the user they can end it on the pursuit in Yours');
+      }
+      if (deps.getClosingRecords?.()?.pausedUntil(prior.id) === undefined) {
+        throw new AssetArgRefusal(`work.update: \`${prior.name}\` is not paused${pursuitHowOften(prior.settings) === PURSUIT_OFF
+          ? ': its How often is Off, and `how_often` brings it back' : ''}`);
+      }
+      patch.settings = { ...patch.settings, pause_lifted_at: deps.now?.() ?? Date.now() };
+      fields.push('end_pause');
+    }
+    // 2026-11-30 (the owner: "allow the pursuit to be ended on owner's request in chat too") — ended as Yours ends one
+    //   (D-342 ruling 8): retired, keeping Reached or Let go; its parts end with it. Alone, so what the owner approves is
+    //   the ending and nothing else, and only with the owner's own yes: an ending is theirs (D-343 ruling 16's one
+    //   exception, `aiWriteSource`), so a conversation whose approvals are its own cannot make one.
+    let endedWith: Asset[] = [];
+    if (args.ended_as !== undefined) {
+      if (prior.class_id !== PURSUIT_CLASS_ID) throw new AssetArgRefusal(`work.update: \`ended_as\` ends a pursuit, and \`${prior.name}\` is not one`);
+      if (!isPursuitEnding(args.ended_as)) throw new AssetArgRefusal('work.update: `ended_as` is `reached` or `let_go`');
+      if (prior.status !== 'active' && prior.status !== 'lent') throw new AssetArgRefusal(`work.update: \`${prior.name}\` has already ended`);
+      if (fields.length > 0) throw new AssetArgRefusal('work.update: send `ended_as` alone; make any other change to the pursuit first');
+      if (check ? !ownersCall(ctx) : !ownerApproved(ctx)) {
+        throw new AssetArgRefusal('work.update: only the user ends a pursuit, with their own yes, and this conversation\'s approvals are its own. '
+          + 'Tell the user they can end it in Yours (Let go or Reached)');
+      }
+      endedWith = partsEndingWith(crud.store, prior);
+      patch.status = 'retired';
+      patch.attributes = { ended_as: args.ended_as };
+      fields.push('ended_as');
+    }
     // Same reasoning as the other kinds: an empty change would be put to the owner,
     // change nothing and report success.
     if (fields.length === 0) {
-      throw new AssetArgRefusal('work.update: send at least one change to the asset (title / body / dates / readings / conditions / attributes / place / belongs_to)');
+      throw new AssetArgRefusal('work.update: send at least one change to the asset (title / body / dates / readings / conditions / attributes / place / belongs_to / how_often / days / evening / private / milestone_ideas / end_pause)');
     }
     const { asset } = await crud.dispatchers.assetUpdate({
       ...patch,
@@ -6944,8 +7320,15 @@ const updateAssetFromChat = async (
         ? invalidArgs(`work.update: \`${prior.name}\` already says that, so nothing would change`)
         : WOULD_RUN;
     }
-    return { ok: true, result: { updated: true, kind: 'asset', id, fields, ...(paused.length > 0 ? { note: `A device or recipe reported `
-      + `${listedNames(paused)}. The user's entry now stands, and pauses it until they allow its automatic updates in Yours. Say so.` } : {}) } };
+    // 2026-12-07 (D-343 §10.44; the owner: "go ahead", to "The reply after an ending can name the wrong pursuit") — an ending
+    //   names the pursuit it ended: once ended, it leaves the pursuits a turn lists, and the turn after the owner's yes, whose
+    //   only trace of it was this result's id, said ""Learn piano" has been marked as reached" when Spanish was (the year on
+    //   D-343 §10.40, 1 of 7 endings). A private one as a close names it, as `episode.record`'s `counts_toward` does.
+    return { ok: true, result: { updated: true, kind: 'asset', id,
+      ...(args.ended_as !== undefined ? { name: prior.settings.sensitive === true ? 'Pursuit in Yours' : prior.name } : {}),
+      fields, ...(paused.length > 0 ? { note: `A device or recipe reported `
+      + `${listedNames(paused)}. The user's entry now stands, and pauses it until they allow its automatic updates in Yours. Say so.` } : {}),
+      ...(endedWith.length > 0 ? { ended_with_it: endedWith.map((part) => part.name) } : {}) } };
   } catch (e) {
     return assetWriteRefusal('work.update', e, ctx)
       ?? executionError(`work.update failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -7036,6 +7419,27 @@ export const workAskLabels = async (deps: ChatToolHandlerDeps, raw: unknown): Pr
   };
   label('id', args.kind);
   if (args.kind === 'asset') label('belongs_to', 'asset');
+  // 2026-12-01 — a pursuit's How often in Yours's words ("How often: Weekly").
+  if (args.kind === 'asset' && isPursuitHowOften(args.how_often)) labels.how_often = { [args.how_often]: PURSUIT_HOW_OFTEN_WORDS[args.how_often] };
+  // 2026-12-05 — its Days of week, each day as Yours names it ("Sat", "Sun").
+  if (args.kind === 'asset' && isPursuitDays(args.days)) labels.days = Object.fromEntries(args.days.map((day) => [day, PURSUIT_DAY_WORDS[day]]));
+  // 2026-12-02 — and its Ask me in the evening and Private, as Yours says them.
+  for (const name of Object.keys(PURSUIT_SWITCHES) as PursuitSwitch[]) {
+    const value = args[name];
+    if (args.kind === 'asset' && typeof value === 'boolean') labels[name] = { [String(value)]: PURSUIT_SWITCH_WORDS[name][value ? 'true' : 'false'] };
+  }
+  // 2026-12-11 (D-342 §52) — and a pause ended now.
+  if (args.kind === 'asset' && args.end_pause === true) labels.end_pause = { true: 'End the pause: back now' };
+  // 2026-11-30 — a pursuit's ending in Yours's words, with the parts that end with it: Yours asks first when it has any.
+  if (args.kind === 'asset' && isPursuitEnding(args.ended_as)) {
+    let parts: Asset[] = [];
+    try {
+      if (typeof args.id === 'string') parts = partsEndingWith(crud.store, crud.dispatchers.assetToUpdate(args.id));
+    } catch { /* the ending's words alone; the write refuses a row it cannot find */ }
+    const named = parts.length > 3 ? `${parts.slice(0, 3).map((part) => part.name).join(', ')} and ${parts.length - 3} more` : parts.map((part) => part.name).join(', ');
+    labels.ended_as = { [args.ended_as]: PURSUIT_ENDING_WORDS[args.ended_as]
+      + (parts.length > 0 ? ` (${named} ${parts.length === 1 ? 'is part of it and ends' : 'are part of it and end'} with it)` : '') };
+  }
   return Object.keys(labels).length > 0 ? labels : undefined;
 };
 /** D-329 — how the owner knows the event a held `calendar.update` changes: its title and
@@ -7104,7 +7508,13 @@ const createWorkTypeHandler =
         ...shape,
         // D-342 slice 4 — a type that names attributes (a pursuit) keeps the user's words under them,
         // with any time in them as the date it means (ruling 10): they are read on later days.
-        note: `Add one with work.create: kind "asset", type "${type.id}", its title${assetTypeNeedsHolder(type) ? ', holder_email' : ''} and dates under these names as YYYY-MM-DD${shape.attributes ? ', and attributes under these names, in the user\'s words' : ''}. Leave out a date the user did not give.${shape.attributes ? ' Write any time in the title or attributes as the date it means, with its year, never "next year" or "this morning": they are read on later days.' : ''}`,
+        // 2026-12-12 (D-342 §58; the owner: "go ahead") — and a type with a horizon (a pursuit) is told what a date the user
+        //   gave is: a deadline its last day, a time with no day none. Told only to leave out a date the user did not give, the
+        //   live chat gave "a half marathon in spring 2027" a day 1 of 3 (2 of 3 in slice 3) and "the B2 Spanish exam in June
+        //   2027" 2027-06-01 3 of 3. Replayed on those create rounds, 6 answers an arm: a day 3 of 6 and 6 of 6 before, 0 and 1
+        //   of 6 with this; "by Christmas" and "on 11 April" kept 6 of 6 either way, "this year" 31 December 6 of 6 (4 of 6
+        //   before). Without its quoted examples it read "in June" as a deadline, 2027-06-30 (3 of 6 with a day).
+        note: `Add one with work.create: kind "asset", type "${type.id}", its title${assetTypeNeedsHolder(type) ? ', holder_email' : ''} and dates under these names as YYYY-MM-DD${shape.attributes ? ', and attributes under these names, in the user\'s words' : ''}. Leave out a date the user did not give${shape.attributes !== undefined && Object.hasOwn(shape.attributes, 'horizon') ? ': a deadline ("by Christmas", "this year") is its last day; a time with no day ("in spring 2027", "in June") stays in `horizon` alone' : ''}.${shape.attributes ? ' Write any time in the title or attributes as the date it means, with its year, never "next year" or "this morning": they are read on later days.' : ''}`,
       },
     };
   };
@@ -7523,13 +7933,17 @@ const createRecipeStopAllowingHandler = (deps: ChatToolHandlerDeps): Tier1Handle
 export const SCHEDULE_RECIPE_OP_ID = 'core.schedule.recipe';
 
 /** Why `recipe.schedule` is refused for this dispatch, or `undefined` when it is
- *  admitted. Two sources may schedule, both the owner:
- *    - the owner's chat and messenger turns, governed by the owner's contract,
- *      while it holds `core.schedule.recipe` (granted unless the owner revoked it);
- *    - the owner's own local MCP client (stdio / canonical CLI). It is
- *      contract-less with the owner's full trust (`resolveTrustCeiling`), and the
- *      one MCP source that is not a door (`isDelegatedMcpToken`). Like every op on
- *      that connection, no grant applies to it (owner, 2026-10-05: "cli: allows").
+ *  admitted. Only the owner's chat and messenger turns may schedule, governed by the
+ *  owner's contract while it holds `core.schedule.recipe` (granted unless the owner
+ *  revoked it).
+ *
+ *  ⛔ 2026-12-05 — the owner retired 2026-10-05's "cli: allows", which let the owner's
+ *  own local MCP client schedule too. Its route was the MCP source with no token (the
+ *  stdio sentinel), and since D-411 slice 5 no door makes one: every MCP caller carries
+ *  a token and is an AI app, and an AI app cannot schedule recipes. The wire no longer
+ *  offers the tool (`MCP_WIRE_HIDDEN_REGISTRY_TOOLS`). An MCP source that reaches this
+ *  anyway is refused below with every other door: no MCP source is owner-governed
+ *  (`resolveGrantGoverningContractId` reads only chat and messenger as the owner's).
  *
  *  ⛔ Every other source is refused, whatever it holds. A schedule arms the
  *  OWNER's automation: its runs fire later on the system channel, which no
@@ -7550,11 +7964,8 @@ const recipeScheduleRefusal = (
   if (gate === undefined || source === undefined) {
     return 'recipe.schedule is not available here (nothing was scheduled)';
   }
-  // Positively the owner's local client: anything else on the mcp channel is a
-  // door (fail closed by construction — the sentinel is the only way in).
-  if (source.channel === 'mcp' && !isDelegatedMcpToken(source.mcp_token_id)) return undefined;
   if (source.channel === 'schedule' || !gate.isOwnerGoverned(source)) {
-    return "recipe.schedule is only for the owner's own chat and local MCP client (nothing was scheduled)";
+    return "recipe.schedule is only for the owner's own chat (nothing was scheduled)";
   }
   if (!gate.isOpGranted(source, SCHEDULE_RECIPE_OP_ID)) {
     return neededSwitchRefusalSentence("'recipe.schedule'", SCHEDULE_RECIPE_OP_ID, isOwnersOwnCall(source));
@@ -7717,11 +8128,14 @@ const createPromptScheduleHandler = (deps: ChatToolHandlerDeps,
   const args = asObject(raw);
   if (!args) return invalidArgs('args must be an object');
   const source = ctx.execution_source, gate = deps.getOpAdmissionGate?.();
-  const localMcp = source?.channel === 'mcp' && !isDelegatedMcpToken(source.mcp_token_id);
+  // Only the owner's own chat and messenger turns, under the Scheduled prompts grant. ⛔ 2026-12-05 — the owner's
+  // local MCP client could too, by the MCP source with no token (the stdio sentinel). No door has made that source
+  // since D-411 slice 5: every MCP caller carries a token and is an AI app, so the route was refused to every caller,
+  // and it went as `recipe.schedule`'s did (`recipeScheduleRefusal`). The MCP wire no longer lists these tools
+  // (`MCP_WIRE_HIDDEN_REGISTRY_TOOLS`).
   const ownerChat = source && (source.channel === 'chat' || source.channel === 'messenger') && source.actor === 'user_self';
-  if (!source || !gate || (!localMcp && (!ownerChat || !gate.isOwnerGoverned(source)))
-    || (!localMcp && !gate.isOpGranted(source, 'core.schedule.prompt'))) {
-    return { ok: false, reason: 'classification_blocked', detail: 'Scheduled prompts require your own chat or local MCP client and the Scheduled prompts grant.' };
+  if (!source || !gate || !ownerChat || !gate.isOwnerGoverned(source) || !gate.isOpGranted(source, 'core.schedule.prompt')) {
+    return { ok: false, reason: 'classification_blocked', detail: 'Scheduled prompts require your own chat and the Scheduled prompts grant.' };
   }
   const service = deps.getPromptSchedules?.();
   if (!service) return executionError('Scheduled prompts are unavailable.');
@@ -7730,14 +8144,15 @@ const createPromptScheduleHandler = (deps: ChatToolHandlerDeps,
     let result;
     if (action === 'run_prompt') {
       // D-338 §13 — a chat's call arrives with its turn's zone (`withTurnZone`, before the
-      // hold), so one without a zone is an external MCP client's, which keeps its own clock.
+      // hold), and its approved run keeps it; a call that still has none is told to name one.
       if (typeof args.time_zone !== 'string' || args.time_zone.trim() === '') {
-        return invalidArgs('An external MCP client must supply time_zone, an IANA zone such as America/New_York.');
+        return invalidArgs('time_zone is required: an IANA zone such as America/New_York.');
       }
-      const id = typeof args.creation_id === 'string' ? args.creation_id
-        : ctx.turn_id ? `tool:${ctx.turn_id}:${JSON.stringify(args)}` : undefined;
-      if (!id) return invalidArgs('An external MCP client must supply a stable creation_id.');
-      result = await service.create(args, createHash('sha256').update(id).digest('hex'), check);
+      // One schedule per call, however often it runs (its check, its approval): keyed by its
+      // turn and its arguments. ⛔ 2026-12-05 — `creation_id`, which an MCP client sent in
+      // place of a turn, went with that client's route.
+      if (!ctx.turn_id) return executionError('Nothing was scheduled: the call came without its conversation turn.');
+      result = await service.create(args, createHash('sha256').update(`tool:${ctx.turn_id}:${JSON.stringify(args)}`).digest('hex'), check);
     } else if (action === 'update') result = await service.update(args, check);
     else result = await service.control(action, args, check);
     return check ? WOULD_RUN : { ok: true, result: result ? { ...result,
@@ -7839,7 +8254,16 @@ const wrapSphereFence = (handlers: Record<string, Tier1Handler>, deps: ChatToolH
       try { before = signature(); }
       catch (error) { return { ok: true, result: { refused: true, hint: error instanceof Error ? error.message : 'These records are not available for this contract.' } }; }
     }
-    if (['contact.search', 'contact.read', 'mail.search', 'mail.read', 'document.read', 'document.search', 'calendar.search', 'memory.search', 'enrichment.search', 'deal.search', 'account.search', 'file.search'].includes(tool)) {
+    // D-410 slice 4a — an AI automation's turn reads its case's own email, by its exact mailbox and id: its dispatch
+    // admits only an email attached to the turn (`aiAutomationTurnAdmitsCall`), and its case must hold it. Every other
+    // read of its source is refused below, since it reads nothing else of the owner's (§6, §15.1).
+    const automation = tool === 'mail.read' ? aiAutomationOf(ctx.execution_source) : undefined;
+    const case_id = automation?.case_id;
+    const caseOwnEmail = automation !== undefined && case_id !== undefined && raw !== null && typeof raw === 'object'
+      && typeof (raw as { slug?: unknown }).slug === 'string' && typeof (raw as { record_id?: unknown }).record_id === 'string'
+      && deps.aiAutomationCaseHolds?.({ automation_id: automation.automation_id, case_id },
+        raw as { slug: string; record_id: string }) === true;
+    if (!caseOwnEmail && ['contact.search', 'contact.read', 'mail.search', 'mail.read', 'document.read', 'document.search', 'calendar.search', 'memory.search', 'enrichment.search', 'deal.search', 'account.search', 'file.search'].includes(tool)) {
       if (access) {
         try { if (createReadScope(access, ctx.execution_source).limited) return { ok: true, result: { refused: true, hint: SPHERE_READ_REFUSAL } }; }
         catch (error) { return { ok: true, result: { refused: true, hint: error instanceof Error ? error.message : 'These records are not available for this contract.' } }; }
@@ -7876,9 +8300,8 @@ export const wrapEmptyResults = (
  *  channel-isolation guard + `getByName` shape stay verbatim. */
 /** D-225 § 9.5.1 — the chat catalog's raw catalog-op source.
  *
- *  Byte-identical rows to the door's, from the shared `rawOpToolEntries` — a raw
- *  op describing itself differently to chat than to the door would be one op
- *  wearing two faces while the owner's single grant covers both.
+ *  The callable definitions come from the shared `rawOpToolEntries` projection.
+ *  Chat also reads the installed MCP binding when it looks up a native tool name.
  *
  *  🔑 Emitting an entry is VISIBILITY, not authority. What a chat caller may
  *  actually invoke is still the contract's per-op grant, and whether a given
@@ -8037,7 +8460,7 @@ export const createChatRawOpSource = (
   // canonical op dispatches its RESOLVED vendor op, which the gate judges inside
   // the run, and its visibility was already decided by the connection's operation
   // profile in the builder.
-  if (!gate) return [...rawOpToolEntriesFrom(universe), ...canonical];
+  if (!gate) return [...rawOpToolEntriesFrom(universe, { includeMcpBinding: true }), ...canonical];
   // ⛔ An ABSENT source DENIES. `TurnContext.source` is optional ("only for bare
   // test harnesses"), so a missing one is reachable — and `isOpGranted` returns
   // TRUE when no contract governs, so passing a synthesised or undefined source
@@ -8045,7 +8468,7 @@ export const createChatRawOpSource = (
   // one. Fail closed instead: no source, no derived catalog.
   if (!source) return [];
   return [
-    ...rawOpToolEntriesFrom(visibleRawOps(universe, (opId) => gate.isOpGranted(source, opId))),
+    ...rawOpToolEntriesFrom(visibleRawOps(universe, (opId) => gate.isOpGranted(source, opId)), { includeMcpBinding: true }),
     ...canonical,
   ];
 };
@@ -8068,7 +8491,7 @@ export const createChatRawOpTurnedOffSource = (
     ? buildRecipeOpCoverage(recipeStore, buildPackOpResolution(scan, getManifest))
     : undefined;
   const universe = buildRawOpToolDescriptors(scan, getManifest, coverage);
-  return rawOpToolEntriesFrom(universe.filter((descriptor) => !gate.isOpGranted(source, descriptor.opId)));
+  return rawOpToolEntriesFrom(universe.filter((descriptor) => !gate.isOpGranted(source, descriptor.opId)), { includeMcpBinding: true });
 };
 
 /** D-225 § 9.5.1 step 2b — invoke a raw catalog op from chat.
@@ -8172,11 +8595,14 @@ const dispatchChatCanonicalOp = async (
     // owner's chat records its late result, and the email door its follow-up
     // (D-318 audit). A recipe run's dispatch carries the same (`wrapRecipeRunResult`).
     const run_id = executeResponseAuditRunId(response);
+    const records = recordFixesOf(response.run_needs);
     const held: ChatDispatchResult = {
       ok: true,
       result: response as unknown as Record<string, unknown>,
       ...(response.awaiting_approval === true ? { run_held: { kind: 'approval' as const } } : {}),
       ...(run_id !== undefined ? { run_id } : {}),
+      // D-410 slice 1c — a call its record refused: the record, under the owner's answer (§17.1).
+      ...(records.length > 0 ? { fixes: records } : {}),
     };
     return markGathered(held, ctx, (approval_channels) => ({
       ...held, result: { ...response, approval_channels: [...approval_channels] } as unknown as Record<string, unknown>,
@@ -8200,7 +8626,7 @@ const dispatchChatCanonicalOp = async (
 
 export const createChatRawOpDispatch = (
   deps: ChatToolHandlerDeps,
-): ChatRawOpDispatch => async (toolName, args, ctx) => {
+): ChatRawOpDispatch => async (toolName, args, ctx, options) => {
   // D-255 — one hook, two derived families. Routed by prefix here rather than by a
   // second hook in chat-orchestrator, so the catalog lookup, the dispatch seam and
   // the audit path stay single.
@@ -8247,6 +8673,8 @@ export const createChatRawOpDispatch = (
       } : {}),
       // D-348 slice 5 — the request this turn is part of, for the rule the owner accepted for it.
       ...chainRequestOfTurn(ctx, toolName),
+      // D-410 part 5c, step 3b — a case's booking call's mark, from the case's own tool alone.
+      ...(options?.stepOptions !== undefined ? { stepOptions: options.stepOptions } : {}),
     });
     // D-329 — kept for its round's approval, it is told where that went once it is out.
     if (outcome.kind === 'held' && outcome.gathered === true) {
@@ -8255,7 +8683,7 @@ export const createChatRawOpDispatch = (
     }
     return projectRawOpOutcome(outcome, ctx.execution_source);
   } catch (e) {
-    return executionError(errMessage(e));
+    return refusedAtRecord(e, opId) ?? executionError(errMessage(e));
   }
 };
 
@@ -8283,6 +8711,22 @@ export const projectRawOpOutcome = (
     case 'result':
       return { ok: true, result: outcome.result };
     case 'held': {
+      // D-410 ruling 22 — held for a colleague's yes: the owner has nothing to approve, and only the colleague answers.
+      if (outcome.colleague !== undefined) {
+        return {
+          ok: true,
+          run_held: { kind: 'colleague', colleague: outcome.colleague.name },
+          run_id: outcome.run_id,
+          result: {
+            status: 'awaiting_colleague',
+            op: outcome.op_id,
+            message: heldForColleagueChatMessage(outcome.colleague.name),
+            waits_until: new Date(outcome.colleague.until).toISOString(),
+            ...(outcome.colleague.undelivered !== undefined ? { email: HELD_FOR_COLLEAGUE_NOT_EMAILED } : {}),
+            ...(conversationCarriesOn(conversation) ? { after_approval: HELD_FOR_COLLEAGUE_CARRIES_ON_MESSAGE } : {}),
+          },
+        };
+      }
       // D-329 — where else the owner answers it, as a held run says: the conversation's own
       // channel first, when the request goes there.
       const elsewhere = approvalElsewhereMessage(outcome.approval_channels ?? [], approvalChannelOf(conversation));
@@ -8324,6 +8768,9 @@ export type ChatRawOpDispatch = (
   toolName: string,
   args: unknown,
   ctx: ChatDispatchContext,
+  /** D-410 part 5c, step 3b — set by a case's booking tool alone: the options its call runs with
+   *  (`aiAutomationCaseBookingOptions`). The model's own calls never carry any. */
+  options?: { readonly stepOptions?: import('@recued/contracts').StepOptions },
 ) => Promise<ChatDispatchResult>;
 
 /** The held-run message. Expected-outcome framing + do-NOT-resend + tell-the-
@@ -8331,6 +8778,16 @@ export type ChatRawOpDispatch = (
 const HELD_FOR_APPROVAL_CHAT_MESSAGE =
   'This operation is held for the owner\'s approval. Do NOT resend it — tell the '
   + 'user it is waiting for them to approve.';
+
+/** D-410 ruling 22 — the held-for-a-colleague message: only the colleague answers, so the model neither resends it nor
+ *  asks the owner to approve it. ⚠ Model-facing string — see `chat-prompt-optimization-log.md`. */
+export const heldForColleagueChatMessage = (name: string): string =>
+  `This operation is held until a colleague approves it: the owner's check "${name}" asked them by email. Do NOT `
+  + 'resend it, and do not ask the user to approve it: only that colleague can. Tell the user it is waiting for '
+  + `"${name}".`;
+
+/** D-410 ruling 22 — beside it when the colleague's email could not go yet. ⚠ Model-facing string. */
+export const HELD_FOR_COLLEAGUE_NOT_EMAILED = 'The email to the colleague could not be sent yet; Recued tries again each minute.';
 
 export const buildChatToolRegistryInputs = (deps: ChatToolHandlerDeps) => ({
   tier1Handlers: buildChatTier1Handlers(deps),
@@ -8343,6 +8800,7 @@ export const buildChatToolRegistryInputs = (deps: ChatToolHandlerDeps) => ({
     'memory.write': checkedBy(createMemoryWriteHandler, deps),
     'memory.forget': checkedBy(createMemoryForgetHandler, deps),
     'contact.write': (args: unknown, ctx: ChatDispatchContext) => checkContactWrite(deps, args, ctx),
+    // 2026-11-30 — and a record that says nothing of a pursuit its evening asked about.
     'episode.record': (args: unknown, ctx: ChatDispatchContext) => checkEpisodeRecord(deps, args, ctx),
     'recipe.stop': checkedBy(createRecipeStopHandler, deps),
     'recipe.schedule': checkedBy(createRecipeScheduleHandler, deps),
@@ -8358,7 +8816,7 @@ export const buildChatToolRegistryInputs = (deps: ChatToolHandlerDeps) => ({
     'work.create': (args: unknown) => workAskLabels(deps, args),
     'work.update': (args: unknown) => workAskLabels(deps, args),
     // D-343 — the tasks a day's record ticks off, by their own names, for its ask.
-    'episode.record': async (args: unknown) => {
+    'episode.record': async (args: unknown, ctx: ChatDispatchContext) => {
       const store = deps.getWorkEntityCrudDeps?.()?.store;
       const records = args !== null && typeof args === 'object' ? (args as { records?: unknown }).records : undefined;
       const named: Record<string, string> = {};
@@ -8384,7 +8842,16 @@ export const buildChatToolRegistryInputs = (deps: ChatToolHandlerDeps) => ({
         earlier = Object.fromEntries(kept.filter((record) => record.ref === undefined || !cited.has(`${record.ref.collection}\u0000${record.ref.id}`))
           .map((record, n) => [String(n), `${record.title}${record.outcome === 'skipped' ? ' (skipped)' : ''}`]));
       } catch { earlier = {}; }
-      const labels = { ...(Object.keys(named).length > 0 ? { item: named } : {}), ...(Object.keys(earlier).length > 0 ? { recorded_before: earlier } : {}) };
+      // 2026-11-30 — the pursuits the day counts toward, linked by name too ("Counts toward"), and those its evening asked
+      // about that it has no record of (its `left_out`, "Left out"): the owner sees both before saying yes.
+      let toward: Record<string, string> = {}; let leftOut: Record<string, string> = {};
+      try {
+        const ask = await episodeRecordAsk(deps, args, ctx);
+        toward = Object.fromEntries((ask?.counts_toward ?? []).map((pursuit) => [pursuit.id, pursuit.name]));
+        leftOut = Object.fromEntries((ask?.left_out ?? []).map((pursuit) => [pursuit.id, pursuit.name]));
+      } catch { toward = {}; leftOut = {}; }
+      const labels = { ...(Object.keys(named).length > 0 ? { item: named } : {}), ...(Object.keys(earlier).length > 0 ? { recorded_before: earlier } : {}),
+        ...(Object.keys(toward).length > 0 ? { counts_toward: toward } : {}), ...(Object.keys(leftOut).length > 0 ? { left_out: leftOut } : {}) };
       return Object.keys(labels).length > 0 ? labels : undefined;
     },
     'calendar.update': (args: unknown, ctx: ChatDispatchContext) => calendarAskLabels(deps, args, ctx),

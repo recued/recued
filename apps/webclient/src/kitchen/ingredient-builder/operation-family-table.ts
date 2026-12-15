@@ -85,6 +85,7 @@ import { PRIMITIVE_STYLES } from '@recued/ui-shared/primitives';
 // `ingredient.install`'s `install_scope`. cli drafts yield a `null` model (cli
 // authority is the §7.2 per-contract reachability bit) and render no picker.
 import {
+  INSTALL_GRANT_PICKER_ATTR,
   INSTALL_GRANT_PICKER_STYLES,
   installGrantModelFromReviewFamilies,
   renderInstallGrantPicker,
@@ -114,6 +115,8 @@ export const INGREDIENT_BUILDER_REMOVE_ROW_ATTR =
   'data-recued-ingredient-operation-remove';
 export const INGREDIENT_BUILDER_ENTITY_TABLE_ATTR =
   'data-recued-ingredient-entity-field-table';
+const INGREDIENT_BUILDER_PINNED_FIELD_HEADINGS_ATTR =
+  'data-recued-ingredient-pinned-field-headings';
 export const INGREDIENT_BUILDER_ENTITY_ROW_ATTR =
   'data-recued-ingredient-entity-field-row';
 export const INGREDIENT_BUILDER_ENTITY_FIELD_ATTR =
@@ -135,8 +138,11 @@ export const INGREDIENT_BUILDER_REVIEW_STATUS_ATTR =
   'data-recued-ingredient-builder-review-status';
 export const INGREDIENT_BUILDER_REVIEW_ISSUE_ATTR =
   'data-recued-ingredient-builder-review-issue';
+const REVIEW_ISSUES_FOCUS_FIELD = 'review-issues';
+const MORE_REVIEW_ISSUES_FOCUS_FIELD = 'more-review-issues';
 export const INGREDIENT_BUILDER_FIELD_PRIVACY_ATTR =
   'data-recued-ingredient-builder-field-privacy';
+const CHECKED_PRIVACY_FOCUS_FIELD = 'checked-privacy';
 export const INGREDIENT_BUILDER_SLUG_ATTR =
   'data-recued-ingredient-builder-slug';
 export const INGREDIENT_BUILDER_TITLE_ATTR =
@@ -184,6 +190,7 @@ export const INGREDIENT_BUILDER_SERVICE_KIND_ATTR =
   'data-recued-ingredient-builder-service-kind';
 export const INGREDIENT_BUILDER_PACK_DESCRIPTION_ATTR =
   'data-recued-ingredient-builder-pack-description';
+const PACK_DESCRIPTION_TOGGLE_FOCUS_FIELD = 'pack-description-toggle';
 export const INGREDIENT_BUILDER_PACK_TAGS_ATTR =
   'data-recued-ingredient-builder-pack-tags';
 export const INGREDIENT_BUILDER_PACK_DEPENDENCIES_ATTR =
@@ -220,6 +227,8 @@ export const INGREDIENT_BUILDER_INSTALL_ATTR =
   'data-recued-ingredient-install';
 export const INGREDIENT_BUILDER_INSTALL_STATUS_ATTR =
   'data-recued-ingredient-install-status';
+const INGREDIENT_BUILDER_PINNED_INSTALL_FOOTER_ATTR =
+  'data-recued-ingredient-pinned-install-footer';
 export const INGREDIENT_BUILDER_INSTALL_WARNING_ATTR =
   'data-recued-ingredient-install-warning';
 
@@ -496,6 +505,8 @@ interface IngredientBuilderState {
    *  add/remove and binding-shape repaints must not collapse the panel the
    *  author is actively using. Reset on draft switch; pruned on row removal. */
   opAdvancedOpen: Map<string, boolean>;
+  checkedPrivacyOpen: boolean;
+  packDescriptionExpanded: boolean;
   /** UI-only — bumped by every markDirty. A save captures the epoch at
    *  dispatch; if edits landed while the save/decompose was in flight, the
    *  completion must NOT report the draft clean ('Saved') — those keystrokes
@@ -577,6 +588,11 @@ export interface IngredientBuilderRoute {
   buildDraftBody(): CompositionIngredient;
 }
 
+const PACK_EDITOR_COMPACT_WIDTH = 1100;
+const PACK_EDITOR_DESKTOP_MEDIA = `(width > ${PACK_EDITOR_COMPACT_WIDTH}px) and (hover: hover) and (pointer: fine)`;
+const PACK_EDITOR_TOPBAR_INSET = 12;
+const PACK_EDITOR_INSTALL_FOOTER_INSET = 8;
+
 export const INGREDIENT_BUILDER_STYLES = `
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] {
   box-sizing: border-box;
@@ -587,7 +603,7 @@ export const INGREDIENT_BUILDER_STYLES = `
 }
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-topbar {
   position: sticky;
-  top: 12px;
+  top: ${PACK_EDITOR_TOPBAR_INSET}px;
   z-index: 5;
   display: grid;
   grid-template-columns: minmax(180px, 0.55fr) minmax(420px, 1.45fr) auto;
@@ -671,6 +687,36 @@ export const INGREDIENT_BUILDER_STYLES = `
   margin: 0 0 0 auto;
   font-size: 12px;
   color: var(--fg-muted);
+}
+[${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-list-toolbar { display: contents; }
+@media ${PACK_EDITOR_DESKTOP_MEDIA} {
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] {
+    --ingredient-builder-list-inset: calc(var(--ingredient-builder-topbar-height) + ${PACK_EDITOR_TOPBAR_INSET + 6}px);
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-list-toolbar {
+    position: sticky;
+    inset-block-start: var(--ingredient-builder-list-inset);
+    z-index: 3;
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+    align-items: center;
+    gap: 12px;
+    background: var(--surface);
+    box-shadow: 0 1px 0 var(--border);
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-list-toolbar[data-counts-match] .ingredient-builder-section-meta {
+    display: none;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-list-toolbar > .ingredient-builder-search {
+    flex-wrap: nowrap;
+    min-width: 0;
+    padding: 0;
+    background: transparent;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-list-toolbar .ingredient-builder-search p {
+    margin: 0;
+    max-inline-size: 16rem;
+  }
 }
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-identity-card {
   display: grid;
@@ -1057,6 +1103,32 @@ export const INGREDIENT_BUILDER_STYLES = `
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-field-grid .span-full {
   grid-column: 1 / -1;
 }
+@media ${PACK_EDITOR_DESKTOP_MEDIA} {
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-arg-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-op-fields {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-op-fields > .ingredient-builder-field {
+    min-width: 0;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-op-fields > :not(.span-full) {
+    grid-column: span 2;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-op-fields > .ingredient-builder-op-name-field {
+    grid-column: span 5;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-op-fields > .ingredient-builder-op-kind-field {
+    grid-column: span 3;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-op-fields > .ingredient-builder-op-binding-field {
+    grid-column: span 6;
+  }
+}
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-field-checkbox {
   display: inline-flex;
   gap: 8px;
@@ -1123,6 +1195,78 @@ export const INGREDIENT_BUILDER_STYLES = `
 [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-extras-cell {
   padding: 0 8px 10px;
 }
+@media ${PACK_EDITOR_DESKTOP_MEDIA} {
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] [${INGREDIENT_BUILDER_PINNED_FIELD_HEADINGS_ATTR}] {
+    /* Let the heading stick to the workspace when the table fits its frame. */
+    overflow: clip;
+    min-inline-size: 0;
+  }
+  [${INGREDIENT_BUILDER_PINNED_FIELD_HEADINGS_ATTR}] thead {
+    position: sticky;
+    inset-block-start: calc(var(--ingredient-builder-list-inset) + var(--ingredient-builder-field-toolbar-height));
+    z-index: 2;
+  }
+  [${INGREDIENT_BUILDER_PINNED_FIELD_HEADINGS_ATTR}] th {
+    position: static;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] {
+    --ingredient-builder-optional-column-width: 3.5%;
+    --ingredient-builder-reviewed-column-width: 6.7%;
+    --ingredient-builder-remove-column-width: 5.8%;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-checkbox-heading,
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .review-cell {
+    text-align: center;
+    padding-inline: 2px;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-remove-cell {
+    text-align: center;
+    padding-inline: 0;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] [${INGREDIENT_BUILDER_ENTITY_REMOVE_ROW_ATTR}] {
+    padding-inline: 3px;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-extras-cell {
+    padding-block-end: 3px;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-extras-cell > .ingredient-builder-panel {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-extras-cell > .ingredient-builder-panel > summary {
+    display: flex;
+    align-items: center;
+    inline-size: max-content;
+    min-block-size: 24px;
+    padding: 0 6px 0 0;
+    border: 0;
+    border-radius: 4px;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-extras-cell summary:hover {
+    background: var(--surface-sunk);
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-extras-cell .ingredient-builder-section-header {
+    gap: 6px;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-extras-cell summary .ingredient-builder-section-header::before {
+    border: 0;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-extras-cell summary h2 {
+    color: var(--fg-muted);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-extras-cell summary .ingredient-builder-section-meta {
+    display: none;
+  }
+  [${INGREDIENT_BUILDER_ENTITY_TABLE_ATTR}] .ingredient-builder-entity-extras-cell .ingredient-builder-panel-body {
+    margin-block-start: 4px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+  }
+}
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-empty-cell {
   padding: 16px;
 }
@@ -1178,6 +1322,14 @@ export const INGREDIENT_BUILDER_STYLES = `
   gap: 8px;
   font-size: 13px;
 }
+@media ${PACK_EDITOR_DESKTOP_MEDIA} {
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-overview:has(+ .ingredient-builder-checked-privacy) {
+    margin-block-end: 0;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-checked-privacy > summary {
+    padding-block: 7px;
+  }
+}
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-draft-picker {
   display: flex;
   flex-wrap: wrap;
@@ -1187,6 +1339,10 @@ export const INGREDIENT_BUILDER_STYLES = `
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-draft-picker .ingredient-builder-field {
   flex: 1 1 220px;
   min-width: 180px;
+}
+/* Keep long draft labels inside the native WebKit select. */
+[${INGREDIENT_BUILDER_ROUTE_ATTR}] [${INGREDIENT_BUILDER_DRAFT_PICKER_ATTR}] {
+  overflow: hidden;
 }
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-draft-actions {
   display: flex;
@@ -1215,6 +1371,36 @@ export const INGREDIENT_BUILDER_STYLES = `
   color: var(--danger);
   font-size: 12px;
 }
+@media ${PACK_EDITOR_DESKTOP_MEDIA} {
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-topbar {
+    grid-template-columns: minmax(140px, 0.55fr) minmax(0, 2fr) minmax(0, 1.35fr);
+    align-items: center;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-header :is(.ingredient-builder-eyebrow, .ingredient-builder-subtitle) {
+    display: none;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-draft-picker {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px 12px;
+    min-width: 0;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-draft-picker > .ingredient-builder-field {
+    min-width: 0;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-draft-actions {
+    flex-wrap: nowrap;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-draft-actions > button {
+    white-space: nowrap;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-draft-error {
+    grid-column: 1 / -1;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-status-line {
+    gap: 4px 10px;
+  }
+}
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-workflow {
   position: sticky;
   top: 88px;
@@ -1233,6 +1419,50 @@ export const INGREDIENT_BUILDER_STYLES = `
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 12px;
   align-items: end;
+}
+[${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-description-heading {
+  display: contents;
+}
+@media ${PACK_EDITOR_DESKTOP_MEDIA} {
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-description-field:has(> textarea) {
+    grid-column: 1 / -1;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-description-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-description-toggle {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    color: var(--accent);
+    cursor: pointer;
+    font: inherit;
+    font-size: 12px;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-description-toggle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-description-field > textarea {
+    font-family: inherit;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-description-field > :is(input, textarea) {
+    scroll-margin-block-start: calc(var(--ingredient-builder-topbar-height, 0px) + 16px);
+    scroll-margin-block-end: 8px;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-http-setup {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-http-setup > .ingredient-builder-field {
+    min-width: 0;
+    grid-column: span 3;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-http-setup > .ingredient-builder-setup-wide-field {
+    grid-column: span 6;
+  }
 }
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-meta-popover {
   position: relative;
@@ -1326,7 +1556,7 @@ export const INGREDIENT_BUILDER_STYLES = `
   flex-basis: 100%;
   color: var(--danger);
 }
-@media (max-width: 1100px) {
+@media (max-width: ${PACK_EDITOR_COMPACT_WIDTH}px) {
   [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-topbar {
     position: static;
     grid-template-columns: minmax(160px, 0.7fr) minmax(360px, 1.3fr);
@@ -1468,6 +1698,17 @@ export const INGREDIENT_BUILDER_STYLES = `
   margin-bottom: 16px;
   scroll-margin-top: 120px;
 }
+@media ${PACK_EDITOR_DESKTOP_MEDIA} {
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-review-host:has(> .ingredient-builder-more-review-issues) > .ingredient-builder-review-detail {
+    gap: 4px;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-more-review-issues {
+    margin-block-start: 4px;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-more-review-issues > summary {
+    padding-block: 7px;
+  }
+}
 [${INGREDIENT_BUILDER_REVIEW_ISSUE_ATTR}] {
   box-sizing: border-box;
   min-width: 0;
@@ -1503,6 +1744,63 @@ export const INGREDIENT_BUILDER_STYLES = `
   position: static;
   max-height: none;
   overflow: visible;
+}
+[${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-publish-preview {
+  display: contents;
+}
+[${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-install-footer {
+  display: contents;
+}
+[${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-publish-preview > h2 {
+  display: none;
+}
+@media ${PACK_EDITOR_DESKTOP_MEDIA} {
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-section-view:not([hidden]):has(> .ingredient-builder-publish-preview) {
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+    column-gap: 16px;
+    align-items: start;
+  }
+  [${INGREDIENT_BUILDER_SECTION_VIEW_ATTR}="publish"] > :is(.ingredient-builder-section-intro, .ingredient-builder-workflow) {
+    grid-column: 1 / -1;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-section-view > .ingredient-builder-publish-preview {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    padding: 16px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    overflow-wrap: anywhere;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-section-view > .ingredient-builder-publish-preview > h2 {
+    display: block;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-section-view > .ingredient-builder-publish-preview .ingredient-builder-preview-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-section-view > .ingredient-builder-publish-preview [${INGREDIENT_BUILDER_PREVIEW_ATTR}] {
+    grid-column: 1 / -1;
+    justify-self: start;
+    width: auto;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-install-footer:has(> [${INGREDIENT_BUILDER_INSTALL_ATTR}]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max-content;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-sunk);
+    overflow-wrap: anywhere;
+  }
+  [${INGREDIENT_BUILDER_ROUTE_ATTR}] [${INGREDIENT_BUILDER_PINNED_INSTALL_FOOTER_ATTR}] {
+    position: sticky;
+    inset-block-end: ${PACK_EDITOR_INSTALL_FOOTER_INSET}px;
+    z-index: 2;
+  }
 }
 /* Visually-hidden live region for outcome announcements. */
 [${INGREDIENT_BUILDER_ROUTE_ATTR}] .ingredient-builder-sr-announcer {
@@ -1944,6 +2242,11 @@ const operationExtraJsonText = (op: Record<string, unknown>): string => {
   if (Array.isArray(op.produces_media)) extra.produces_media = op.produces_media;
   if (op.request_schema !== undefined) extra.request_schema = op.request_schema;
   if (op.response_schema !== undefined) extra.response_schema = op.response_schema;
+  // D-410 slice 1b (§15.7) — three op fields with no dedicated input, kept through a save: the op's terms, the arg
+  // that carries a platform record's id (D-254) and whether a call spends (D-282). They were dropped before.
+  if (Array.isArray(op.terms)) extra.terms = op.terms;
+  if (typeof op.record_id_arg === 'string') extra.record_id_arg = op.record_id_arg;
+  if (typeof op.spends_per_call === 'boolean') extra.spends_per_call = op.spends_per_call;
   return JSON.stringify(extra);
 };
 
@@ -2225,6 +2528,8 @@ const stateFromBody = (
     activeSection: 'overview' as const,
     opCardOpen: new Map<string, boolean>(),
     opAdvancedOpen: new Map<string, boolean>(),
+    checkedPrivacyOpen: false,
+    packDescriptionExpanded: false,
     editEpoch: 0,
     installInputEpoch: 0,
     cleanEpoch: 0,
@@ -2669,12 +2974,15 @@ const operationArgsForRow = (row: OperationFamilyRowDraft): OperationArgEntry[] 
  *  always-present `op`/`ingredient`/`risk`/`approval`/`bind`. The save merges the
  *  dedicated draft inputs over the raw extra-JSON escape hatch, then keeps only
  *  these columns — arbitrary extra-JSON keys are dropped, matching the legacy
- *  two-step projection. The last five (idempotency / media / schemas) have no
- *  dedicated input and arrive ONLY through extra-JSON. */
+ *  two-step projection. The last eight (idempotency / media / schemas, and since
+ *  D-410 slice 1b terms / record_id_arg / spends_per_call) have no dedicated
+ *  input and arrive ONLY through extra-JSON. */
 const PACK_OP_CARRIED_COLUMNS = [
   'args', 'description', 'required_scopes', 'editable_args', 'result_path', 'pagination',
   'timeout_ms', 'cache_ttl_ms', 'idempotency', 'accepts_media', 'produces_media',
   'request_schema', 'response_schema',
+  // D-410 slice 1b (§15.7) — extra-JSON only, like the five above.
+  'terms', 'record_id_arg', 'spends_per_call',
 ] as const;
 
 /** Build one Table-B `PackOperationRow` directly from an op-row draft (one hop;
@@ -2992,12 +3300,13 @@ const appendSectionIntro = (
   host: HTMLElement,
   title: string,
   description: string,
-): void => {
+): HTMLElement => {
   const intro = doc.createElement('div');
   intro.className = 'ingredient-builder-section-intro';
-  appendText(doc, intro, 'h2', title);
+  const heading = appendText(doc, intro, 'h2', title);
   appendText(doc, intro, 'p', description);
   host.appendChild(intro);
+  return heading;
 };
 
 const appendPanelSummary = (
@@ -3005,7 +3314,7 @@ const appendPanelSummary = (
   panel: HTMLElement,
   title: string,
   meta: string,
-): void => {
+): HTMLElement => {
   const summary = doc.createElement('summary');
   const header = doc.createElement('div');
   header.className = 'ingredient-builder-section-header';
@@ -3016,6 +3325,7 @@ const appendPanelSummary = (
   }
   summary.appendChild(header);
   panel.appendChild(summary);
+  return summary;
 };
 
 const addAdvancedField = (
@@ -3109,6 +3419,7 @@ const makeOperationAdvancedSelect = <T extends string>(
 
 interface OperationArgumentFocusTargets {
   keyInputs: HTMLInputElement[];
+  heading?: HTMLElement;
   addButton?: HTMLButtonElement;
 }
 
@@ -3130,10 +3441,10 @@ const renderOperationArgsSubsection = (
   section.className = 'ingredient-builder-advanced-subsection';
   section.setAttribute('role', 'group');
   section.setAttribute('aria-label', `Arguments for operation ${operationLabel}`);
-  const label = doc.createElement('div');
-  label.className = 'ingredient-builder-subsection-label';
-  label.textContent = 'Arguments';
-  section.appendChild(label);
+  const heading = doc.createElement('div');
+  heading.className = 'ingredient-builder-arg-heading';
+  appendText(doc, heading, 'div', 'Arguments').className = 'ingredient-builder-subsection-label';
+  section.appendChild(heading);
 
   const list = doc.createElement('div');
   list.className = 'ingredient-builder-arg-list';
@@ -3243,6 +3554,7 @@ const renderOperationArgsSubsection = (
   });
   add.setAttribute(INGREDIENT_BUILDER_OPERATION_ARG_ADD_ATTR, entry.id);
   add.setAttribute('aria-label', `Add argument to operation ${operationLabel}`);
+  focusTargets.heading = heading;
   focusTargets.addButton = add;
   section.appendChild(add);
 
@@ -3530,18 +3842,17 @@ const primaryBindingField = (
   }
 };
 
-/** A labeled field cell for the operation card body: a `<label>` over the
- *  given control. `wide` spans the whole responsive grid. */
+/** A labeled field cell for the operation card body. */
 const addCardField = (
   doc: Document,
   grid: HTMLElement,
   labelText: string,
   child: HTMLElement,
-  wide = false,
+  layoutClass?: string,
 ): void => {
   const field = doc.createElement('div');
-  field.className = wide
-    ? 'ingredient-builder-field span-full'
+  field.className = layoutClass
+    ? `ingredient-builder-field ${layoutClass}`
     : 'ingredient-builder-field';
   const label = doc.createElement('label');
   label.textContent = labelText;
@@ -3678,7 +3989,7 @@ const renderOperationCard = (
   body.className = 'ingredient-builder-op-card-body';
 
   const grid = doc.createElement('div');
-  grid.className = 'ingredient-builder-field-grid';
+  grid.className = 'ingredient-builder-field-grid ingredient-builder-op-fields';
 
   const familyInput = makeTextInput(doc, entry.family, 'family', (next) => {
     entry.family = next;
@@ -3688,7 +3999,7 @@ const renderOperationCard = (
   addCardField(doc, grid, 'Operation', makeTextInput(doc, entry.operation, 'operation', (next) => {
     entry.operation = next;
     markDirty(state);
-  }));
+  }), 'ingredient-builder-op-name-field');
   addCardField(doc, grid, 'Verb', makeTextInput(doc, entry.verb, 'verb', (next) => {
     entry.verb = next;
     markDirty(state);
@@ -3704,10 +4015,11 @@ const renderOperationCard = (
       rerenderOperationField(entry.id, 'bindingKind');
     },
   );
-  addCardField(doc, grid, 'Kind', bindingKindSelect);
+  addCardField(doc, grid, 'Kind', bindingKindSelect, 'ingredient-builder-op-kind-field');
 
   const primary = primaryBindingField(entry);
-  const primaryControl = WIDE_PRIMARY_FIELDS.has(primary.field)
+  const wideBinding = WIDE_PRIMARY_FIELDS.has(primary.field);
+  const primaryControl = wideBinding
     ? makeTextareaWithAttr(doc, primary.value, INGREDIENT_BUILDER_FIELD_ATTR, primary.field, (next) => {
         primary.set(next);
         markDirty(state);
@@ -3716,7 +4028,9 @@ const renderOperationCard = (
         primary.set(next);
         markDirty(state);
       });
-  addCardField(doc, grid, 'Binding', primaryControl, WIDE_PRIMARY_FIELDS.has(primary.field));
+  addCardField(doc, grid, 'Binding', primaryControl, wideBinding
+    ? 'span-full'
+    : 'ingredient-builder-op-binding-field');
 
   addCardField(doc, grid, 'Risk', makeSelect(doc, entry.risk_tier, RISK_TIERS, 'risk', (next) => {
     entry.risk_tier = next;
@@ -3998,13 +4312,18 @@ const appendEntityExtrasRow = (
 
 /** Column widths + headers for an entity-group field table — shared so every
  *  per-entity group renders an aligned table. */
-const ENTITY_FIELD_COL_WIDTHS = [
-  '11%', '18%', '10%', '14%', '6%', '10%', '12%', '11%', '5%', '5%',
-] as const;
-const ENTITY_FIELD_HEADERS = [
-  'Entity', 'Field path', 'Type', 'Maps to', 'Opt', 'Applies', 'PII tag',
-  'Source', 'Reviewed', '',
-] as const;
+const ENTITY_FIELD_COLUMNS: ReadonlyArray<{ label: string; width: string; checkbox?: true }> = [
+  { label: 'Entity', width: '11%' },
+  { label: 'Field path', width: '18%' },
+  { label: 'Type', width: '10%' },
+  { label: 'Maps to', width: '14%' },
+  { label: 'Opt', width: 'var(--ingredient-builder-optional-column-width, 6%)', checkbox: true },
+  { label: 'Applies', width: '10%' },
+  { label: 'PII tag', width: '12%' },
+  { label: 'Source', width: '11%' },
+  { label: 'Reviewed', width: 'var(--ingredient-builder-reviewed-column-width, 5%)', checkbox: true },
+  { label: '', width: 'var(--ingredient-builder-remove-column-width, 5%)' },
+];
 
 /** One field row (the main `<tr>` + its per-field Advanced extras row).
  *  Removal is identity-based (`indexOf`) so it stays correct regardless of
@@ -4102,6 +4421,7 @@ const appendEntityFieldRow = (
   reviewedCheckbox.setAttribute('aria-label', `Reviewed for data field ${fieldNumber}`);
 
   const removeCell = doc.createElement('td');
+  removeCell.className = 'ingredient-builder-entity-remove-cell';
   const remove = makeButton(
     doc,
     'Remove',
@@ -4199,17 +4519,18 @@ const renderEntityGroup = (
   const table = doc.createElement('table');
   table.setAttribute('aria-label', `${group.name} data fields`);
   const colgroup = doc.createElement('colgroup');
-  for (const width of ENTITY_FIELD_COL_WIDTHS) {
-    const col = doc.createElement('col');
-    col.setAttribute('style', `width: ${width}`);
-    colgroup.appendChild(col);
-  }
-  table.appendChild(colgroup);
   const thead = doc.createElement('thead');
   const headerRow = doc.createElement('tr');
-  for (const label of ENTITY_FIELD_HEADERS) appendText(doc, headerRow, 'th', label);
+  for (const { label, width, checkbox } of ENTITY_FIELD_COLUMNS) {
+    const col = doc.createElement('col');
+    col.style.width = width;
+    colgroup.appendChild(col);
+
+    const heading = appendText(doc, headerRow, 'th', label);
+    if (checkbox) heading.className = 'ingredient-builder-checkbox-heading';
+  }
   thead.appendChild(headerRow);
-  table.appendChild(thead);
+  table.append(colgroup, thead);
   const tbody = doc.createElement('tbody');
   for (const entry of group.rows) {
     appendEntityFieldRow(
@@ -4370,50 +4691,127 @@ const visibleReviewIssues = (
   return fromReview.length > 0 ? fromReview : state.reviewIssues;
 };
 
-/** Review detail, split by concern: `privacy` (the PII chips — Overview-only
- *  context) vs `issues` (validation failures — host-level under the topbar so
- *  they're visible from every section). */
-const renderReviewDetail = (
+const renderCheckedPrivacy = (
   doc: Document,
   state: IngredientBuilderState,
   host: HTMLElement,
-  mode: 'privacy' | 'issues',
-): void => {
+  overviewHeading: HTMLElement,
+): ((desktopLayout: boolean) => HTMLElement | undefined) | undefined => {
   const review = state.review;
-  const issues = visibleReviewIssues(state);
-
-  if (mode === 'privacy') {
-    if (review === undefined) return;
-    const detail = doc.createElement('div');
-    detail.className = 'ingredient-builder-review-detail';
-    if (review.field_privacy.length === 0) {
-      const empty = doc.createElement('span');
-      empty.setAttribute(INGREDIENT_BUILDER_FIELD_PRIVACY_ATTR, '');
-      empty.textContent = 'No PII tags';
-      detail.appendChild(empty);
-    } else {
-      for (const entry of review.field_privacy) {
-        const item = doc.createElement('span');
-        item.setAttribute(INGREDIENT_BUILDER_FIELD_PRIVACY_ATTR, entry.privacy_kind);
-        item.textContent = `${entry.path}: ${entry.privacy_kind}`;
-        detail.appendChild(item);
-      }
-    }
-    host.appendChild(detail);
-    return;
-  }
-
-  if (issues.length === 0) return;
+  if (review === undefined) return;
   const detail = doc.createElement('div');
   detail.className = 'ingredient-builder-review-detail';
-  for (const issue of issues) {
+  host.appendChild(detail);
+  const count = review.field_privacy.length;
+  if (count === 0) {
+    const empty = appendText(doc, detail, 'span', 'No PII tags');
+    empty.setAttribute(INGREDIENT_BUILDER_FIELD_PRIVACY_ATTR, '');
+    return;
+  }
+  for (const entry of review.field_privacy) {
+    const item = appendText(doc, detail, 'span', `${entry.path}: ${entry.privacy_kind}`);
+    item.setAttribute(INGREDIENT_BUILDER_FIELD_PRIVACY_ATTR, entry.privacy_kind);
+  }
+
+  const panel = doc.createElement('details');
+  panel.className = 'ingredient-builder-panel ingredient-builder-checked-privacy';
+  if (state.checkedPrivacyOpen) panel.setAttribute('open', '');
+  const summary = appendPanelSummary(doc, panel, 'Checked PII fields', plural(count, 'tag'));
+  summary.setAttribute(INGREDIENT_BUILDER_FOCUS_FIELD_ATTR, CHECKED_PRIVACY_FOCUS_FIELD);
+  // Capture activation before an asynchronous review repaint can replace the panel.
+  summary.addEventListener('click', () => { state.checkedPrivacyOpen = !panel.open; });
+  panel.addEventListener('toggle', () => {
+    if (panel.isConnected) state.checkedPrivacyOpen = panel.open;
+  });
+  const body = doc.createElement('div');
+  body.className = 'ingredient-builder-panel-body';
+  panel.appendChild(body);
+
+  return (desktopLayout) => {
+    if ((panel.parentNode === host) === desktopLayout) return undefined;
+    if (desktopLayout) {
+      body.appendChild(detail);
+      host.appendChild(panel);
+      return undefined;
+    }
+    const hadFocus = doc.activeElement === summary;
+    host.appendChild(detail);
+    panel.remove();
+    if (!hadFocus) return undefined;
+    overviewHeading.focus({ preventScroll: true });
+    return overviewHeading;
+  };
+};
+
+interface ReviewIssuesDisclosure {
+  issues: readonly AuthoringValidationIssue[];
+  open: boolean;
+}
+
+const REVIEW_ISSUE_PREVIEW_COUNT = 2;
+const REVIEW_ISSUE_PRIORITY: Record<AuthoringValidationIssue['severity'], number> = {
+  error: 0,
+  warn: 1,
+  info: 2,
+};
+
+const renderReviewIssues = (
+  doc: Document,
+  host: HTMLElement,
+  disclosure: ReviewIssuesDisclosure,
+): ((desktopLayout: boolean) => HTMLElement | undefined) | undefined => {
+  host.setAttribute('role', 'region');
+  host.setAttribute('aria-label', 'Validation issues');
+  host.setAttribute('tabindex', '-1');
+  host.setAttribute(INGREDIENT_BUILDER_FOCUS_FIELD_ATTR, REVIEW_ISSUES_FOCUS_FIELD);
+  const detail = doc.createElement('div');
+  detail.className = 'ingredient-builder-review-detail';
+  const rows = disclosure.issues.map((issue) => {
     const item = doc.createElement('div');
     item.setAttribute(INGREDIENT_BUILDER_REVIEW_ISSUE_ATTR, issue.code);
     item.setAttribute('data-severity', issue.severity);
     item.textContent = issueText(issue);
     detail.appendChild(item);
-  }
+    return { item, severity: issue.severity };
+  });
   host.appendChild(detail);
+  if (rows.length <= REVIEW_ISSUE_PREVIEW_COUNT) return;
+
+  const prioritized = [...rows].sort((a, b) => REVIEW_ISSUE_PRIORITY[a.severity] - REVIEW_ISSUE_PRIORITY[b.severity]);
+  const panel = doc.createElement('details');
+  panel.className = 'ingredient-builder-panel ingredient-builder-more-review-issues';
+  if (disclosure.open) panel.setAttribute('open', '');
+  const remaining = rows.length - REVIEW_ISSUE_PREVIEW_COUNT;
+  const summary = appendPanelSummary(doc, panel, plural(remaining, 'more issue'), '');
+  summary.setAttribute(INGREDIENT_BUILDER_FOCUS_FIELD_ATTR, MORE_REVIEW_ISSUES_FOCUS_FIELD);
+  // Capture activation before a queued review result can repaint this panel.
+  summary.addEventListener('click', () => { disclosure.open = !panel.open; });
+  panel.addEventListener('toggle', () => {
+    if (panel.isConnected) disclosure.open = panel.open;
+  });
+  const body = doc.createElement('div');
+  body.className = 'ingredient-builder-panel-body';
+  const extra = doc.createElement('div');
+  extra.className = 'ingredient-builder-review-detail';
+  body.appendChild(extra);
+  panel.appendChild(body);
+
+  return (desktopLayout) => {
+    const mounted = panel.parentNode === host;
+    if (mounted === desktopLayout) return undefined;
+    if (desktopLayout) {
+      for (const { item } of prioritized.slice(0, REVIEW_ISSUE_PREVIEW_COUNT)) detail.appendChild(item);
+      for (const { item } of prioritized.slice(REVIEW_ISSUE_PREVIEW_COUNT)) extra.appendChild(item);
+      host.appendChild(panel);
+      return undefined;
+    }
+    const hadFocus = doc.activeElement === summary;
+    for (const { item } of rows) detail.appendChild(item);
+    panel.remove();
+    if (!hadFocus) return undefined;
+    host.focus({ preventScroll: true });
+    return host;
+  };
 };
 
 const errorMessage = (error: unknown): string =>
@@ -4683,6 +5081,92 @@ const renderDraftPicker = (
   return { dirtyCue: dirty, saveBtn: save, refreshBtn: refresh, newBtn };
 };
 
+const renderPackDescription = (
+  doc: Document,
+  state: IngredientBuilderState,
+  grid: HTMLElement,
+): ((desktopLayout: boolean) => HTMLElement | undefined) => {
+  const field = doc.createElement('div');
+  field.className = 'ingredient-builder-field ingredient-builder-description-field';
+  const heading = doc.createElement('div');
+  heading.className = 'ingredient-builder-description-heading';
+  field.appendChild(heading);
+  const id = 'ingredient-builder-pack-description';
+  appendText(doc, heading, 'label', 'Description').setAttribute('for', id);
+
+  const update = (value: string): void => {
+    state.packDescription = value;
+    markInstallDirty(state);
+  };
+  // The two controls edit the same single-paragraph value. The expanded control wraps it.
+  const initialText = state.packDescription.replace(/\r\n?|\n/g, ' ');
+  const input = makeTextInputWithAttr(doc, initialText, INGREDIENT_BUILDER_PACK_DESCRIPTION_ATTR, '', update);
+  const expandedInput = makeTextareaWithAttr(
+    doc, initialText, INGREDIENT_BUILDER_PACK_DESCRIPTION_ATTR, '', (next) => {
+      const value = next.replace(/\n/g, ' ');
+      if (value !== next) {
+        const { selectionStart, selectionEnd, selectionDirection } = expandedInput;
+        expandedInput.value = value;
+        expandedInput.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+      }
+      update(value);
+    },
+  );
+  expandedInput.rows = 4;
+  for (const control of [input, expandedInput]) {
+    control.setAttribute('id', id);
+    control.setAttribute('aria-label', 'Description');
+  }
+  field.appendChild(input);
+  grid.appendChild(field);
+  let editor: HTMLInputElement | HTMLTextAreaElement = input;
+
+  const toggle = doc.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'ingredient-builder-description-toggle';
+  toggle.setAttribute('aria-controls', id);
+  toggle.setAttribute(INGREDIENT_BUILDER_FOCUS_FIELD_ATTR, PACK_DESCRIPTION_TOGGLE_FOCUS_FIELD);
+  const place = (desktopLayout: boolean, fromToggle = false): HTMLElement | undefined => {
+    const expanded = desktopLayout && state.packDescriptionExpanded;
+    const next = expanded ? expandedInput : input;
+    const shouldFocus = fromToggle
+      || (!desktopLayout && doc.activeElement === toggle)
+      || (next !== editor && doc.activeElement === editor);
+    if (desktopLayout) {
+      if (toggle.parentNode !== heading) heading.appendChild(toggle);
+      const action = expanded ? 'Collapse' : 'Expand';
+      toggle.textContent = action;
+      toggle.setAttribute('aria-label', `${action} description`);
+      toggle.setAttribute('aria-expanded', String(expanded));
+    } else if (toggle.parentNode === heading) {
+      toggle.remove();
+    }
+    if (next !== editor) {
+      const { selectionStart, selectionEnd, selectionDirection } = editor;
+      next.value = editor.value;
+      editor.remove();
+      field.appendChild(next);
+      editor = next;
+      if (selectionStart !== null && selectionEnd !== null) {
+        editor.setSelectionRange(selectionStart, selectionEnd, selectionDirection ?? undefined);
+      }
+    }
+    if (!shouldFocus) return undefined;
+    editor.focus({ preventScroll: true });
+    return editor;
+  };
+  toggle.addEventListener('click', () => {
+    state.packDescriptionExpanded = !state.packDescriptionExpanded;
+    place(true, true)?.scrollIntoView?.({ block: 'nearest' });
+  });
+  return place;
+};
+
+interface PackSettingsRenderRefs {
+  authModel?: HTMLSelectElement;
+  placeDescription?: ReturnType<typeof renderPackDescription>;
+}
+
 const renderPackSettings = (
   doc: Document,
   state: IngredientBuilderState,
@@ -4690,8 +5174,8 @@ const renderPackSettings = (
   rerender: () => void,
   target: 'setup' | 'publish',
   rerenderSetting?: (field: 'authModel') => void,
-): { authModel?: HTMLSelectElement } => {
-  const focusTargets: { authModel?: HTMLSelectElement } = {};
+): PackSettingsRenderRefs => {
+  const refs: PackSettingsRenderRefs = {};
   appendSectionIntro(
     doc,
     host,
@@ -4702,9 +5186,11 @@ const renderPackSettings = (
   );
   const grid = doc.createElement('div');
   grid.className = 'ingredient-builder-pack-grid ingredient-builder-card';
-  const addField = (labelText: string, child: HTMLElement): void => {
+  const addField = (labelText: string, child: HTMLElement, wide = false): void => {
     const field = doc.createElement('div');
-    field.className = 'ingredient-builder-field';
+    field.className = wide
+      ? 'ingredient-builder-field ingredient-builder-setup-wide-field'
+      : 'ingredient-builder-field';
     const label = doc.createElement('label');
     label.textContent = labelText;
     if (child.getAttribute('aria-label') === null) {
@@ -4745,7 +5231,7 @@ const renderPackSettings = (
           else rerenderSetting('authModel');
         },
       );
-      focusTargets.authModel = authSelect;
+      refs.authModel = authSelect;
       addField('Auth model', authSelect);
     }
     if (state.ingredientKind === 'cli') {
@@ -4773,6 +5259,7 @@ const renderPackSettings = (
       // api (`recued_injected`) connector config — base URL + the connection-KIND
       // these ops authenticate through + the catalog dialects. The secret auth
       // config itself is the D-125 connection record's job, not the pack.
+      grid.className += ' ingredient-builder-http-setup';
       addField('Base URL', makeTextInputWithAttr(
         doc,
         state.httpBase,
@@ -4782,7 +5269,7 @@ const renderPackSettings = (
           state.httpBase = next;
           markDirty(state);
         },
-      ));
+      ), true);
       addField('Connection', makeTextInputWithAttr(
         doc,
         state.connection,
@@ -4802,7 +5289,7 @@ const renderPackSettings = (
           state.httpResultPath = next;
           markDirty(state);
         },
-      ));
+      ), true);
       addField('Search style', makeSelectWithAttr(
         doc,
         state.httpSearchStyle,
@@ -4827,7 +5314,7 @@ const renderPackSettings = (
       ));
     }
     host.appendChild(grid);
-    return focusTargets;
+    return refs;
   }
 
   // target === 'publish' — the marketplace / install metadata. The editor always
@@ -4906,16 +5393,7 @@ const renderPackSettings = (
     },
   ));
 
-  addField('Description', makeTextInputWithAttr(
-    doc,
-    state.packDescription,
-    INGREDIENT_BUILDER_PACK_DESCRIPTION_ATTR,
-    '',
-    (next) => {
-      state.packDescription = next;
-      markInstallDirty(state);
-    },
-  ));
+  refs.placeDescription = renderPackDescription(doc, state, grid);
 
   addField('Tags', makeTextInputWithAttr(
     doc,
@@ -4940,7 +5418,7 @@ const renderPackSettings = (
   ));
 
   host.appendChild(grid);
-  return focusTargets;
+  return refs;
 };
 
 const renderPreviewDetail = (
@@ -5029,10 +5507,15 @@ const renderWorkflow = (
 ): {
   previewBtn: HTMLButtonElement;
   installBtn: HTMLButtonElement;
+  installFooter: HTMLElement;
+  placePreview: (desktop: boolean) => HTMLElement | undefined;
 } => {
   const section = doc.createElement('section');
   section.className = 'ingredient-builder-workflow';
-  appendText(doc, section, 'h2', 'Publish');
+  const workflowHeading = appendText(doc, section, 'h2', 'Publish');
+  const previewSection = doc.createElement('section');
+  previewSection.className = 'ingredient-builder-publish-preview';
+  appendText(doc, previewSection, 'h2', 'Preview');
   const previewStatus = doc.createElement('div');
   previewStatus.className = 'ingredient-builder-workflow-status';
   previewStatus.setAttribute(INGREDIENT_BUILDER_PREVIEW_STATUS_ATTR, '');
@@ -5115,7 +5598,7 @@ const renderWorkflow = (
   const argsLabel = doc.createElement('label');
   argsLabel.textContent = 'Preview args';
   argsField.appendChild(argsLabel);
-  argsField.appendChild(makeTextInputWithAttr(
+  const argsInput = makeTextInputWithAttr(
     doc,
     state.previewArgsText,
     INGREDIENT_BUILDER_PREVIEW_ARGS_ATTR,
@@ -5124,7 +5607,8 @@ const renderWorkflow = (
       state.previewArgsText = next;
       clearRenderedPreview();
     },
-  ));
+  );
+  argsField.appendChild(argsInput);
   controls.appendChild(argsField);
 
   const preview = makeButton(
@@ -5163,10 +5647,10 @@ const renderWorkflow = (
   } else if (blocked !== null) install.title = blocked;
   install.setAttribute(INGREDIENT_BUILDER_INSTALL_ATTR, '');
   controls.appendChild(install);
-  section.appendChild(controls);
-
-  section.appendChild(previewStatus);
-  previewDetail = renderPreviewDetail(doc, state, section);
+  previewSection.appendChild(controls);
+  previewSection.appendChild(previewStatus);
+  previewDetail = renderPreviewDetail(doc, state, previewSection);
+  section.appendChild(previewSection);
 
   const installStatus = doc.createElement('div');
   installStatus.className = 'ingredient-builder-workflow-status';
@@ -5176,11 +5660,37 @@ const renderWorkflow = (
     installInFlight,
     installBelongsToCurrentDraft,
   );
-  section.appendChild(installStatus);
+  const installFooter = doc.createElement('footer');
+  installFooter.className = 'ingredient-builder-install-footer';
+  installFooter.appendChild(installStatus);
+  section.appendChild(installFooter);
   renderInstallDetail(doc, state, section);
 
   host.appendChild(section);
-  return { previewBtn: preview, installBtn: install };
+  const placePreview = (desktop: boolean): HTMLElement | undefined => {
+    const destination = desktop ? host : section;
+    if (previewSection.parentNode === destination) return undefined;
+    const active = doc.activeElement as HTMLElement | null;
+    const focused = active && (active === install || previewSection.contains(active)) ? active : undefined;
+    const selection = focused === argsInput
+      ? [argsInput.selectionStart, argsInput.selectionEnd, argsInput.selectionDirection] as const
+      : undefined;
+
+    if (desktop) {
+      installFooter.appendChild(install);
+      host.insertBefore(previewSection, section);
+    } else {
+      controls.appendChild(install);
+      section.insertBefore(previewSection, installFooter);
+    }
+    workflowHeading.textContent = desktop ? 'Install' : 'Publish';
+    focused?.focus({ preventScroll: true });
+    if (selection && selection[0] !== null && selection[1] !== null) {
+      argsInput.setSelectionRange(selection[0], selection[1], selection[2] ?? undefined);
+    }
+    return focused;
+  };
+  return { previewBtn: preview, installBtn: install, installFooter, placePreview };
 };
 
 /** D-333 — what replaces Install once the pack is installed and has left Kitchen. Returns
@@ -5288,6 +5798,7 @@ export const bootstrapIngredientBuilderRoute = (
     );
   }
   injectStyles(doc);
+  const desktop = doc.defaultView?.matchMedia?.(PACK_EDITOR_DESKTOP_MEDIA);
 
   const focusDocument = doc as Partial<Pick<Document, 'activeElement' | 'body'>>;
   const activeBeforeMount = focusDocument.activeElement ?? null;
@@ -5310,7 +5821,30 @@ export const bootstrapIngredientBuilderRoute = (
   let nextFieldId = state.entityFields.length;
   let operationSearch = '';
   let fieldSearch = '';
-  const appendSearch = (parent: HTMLElement, kind: 'operations' | 'fields'): void => {
+  const listActions: Array<{ list: HTMLElement; header: HTMLElement; add: HTMLButtonElement }> = [];
+  const placeListActions = (): void => {
+    // Move Add to keep keyboard order aligned with the layout. The search input stays connected.
+    for (const { list, header, add } of listActions) {
+      const destination = desktop?.matches ? list : header;
+      if (add.parentNode === destination) continue;
+      const focused = doc.activeElement === add;
+      destination.appendChild(add);
+      if (focused) add.focus({ preventScroll: true });
+    }
+  };
+  const prependListToolbar = (
+    parent: HTMLElement,
+    kind: 'operations' | 'fields',
+    title: string,
+    total: number,
+    add: HTMLButtonElement,
+  ): HTMLElement => {
+    const label = kind === 'operations' ? 'operation' : 'field';
+    const list = doc.createElement('div'); list.className = 'ingredient-builder-list-toolbar';
+    const header = appendSectionHeader(doc, list, title, plural(total, label));
+    const rowCount = kind === 'operations' ? state.rows.length : state.entityFields.length;
+    if (total === rowCount) list.setAttribute('data-counts-match', '');
+    listActions.push({ list, header, add });
     const toolbar = doc.createElement('div'); toolbar.className = 'ingredient-builder-search';
     const search = doc.createElement('input'); search.type = 'search';
     search.value = kind === 'operations' ? operationSearch : fieldSearch;
@@ -5327,8 +5861,9 @@ export const bootstrapIngredientBuilderRoute = (
     toolbar.appendChild(clear);
     const count = doc.createElement('p'); count.setAttribute('role', 'status');
     toolbar.appendChild(count);
-    if (typeof parent.insertBefore === 'function') parent.insertBefore(toolbar, parent.children[1] ?? null);
-    else parent.appendChild(toolbar);
+    list.appendChild(toolbar);
+    if (typeof parent.insertBefore === 'function') parent.insertBefore(list, parent.children[0] ?? null);
+    else parent.appendChild(list);
     const filter = (): void => {
       const query = search.value.trim().toLowerCase();
       const rows = kind === 'operations' ? state.rows : state.entityFields;
@@ -5355,7 +5890,6 @@ export const bootstrapIngredientBuilderRoute = (
         if (shown) group.style.removeProperty('display'); else group.style.setProperty('display', 'none');
       }
       clear.hidden = search.value.length === 0;
-      const label = kind === 'operations' ? 'operation' : 'field';
       count.textContent = query
         ? `${matches.size} of ${plural(rows.length, label)}${matches.size ? '' : ' · Try a different search'}`
         : plural(rows.length, label);
@@ -5369,6 +5903,7 @@ export const bootstrapIngredientBuilderRoute = (
       if (event.key === 'Escape' && search.value) { event.preventDefault(); event.stopPropagation(); clear.click(); }
     });
     filter();
+    return list;
   };
   let disposed = false;
   /** True while a save→decompose chain is in flight (saveStage can't carry
@@ -5447,6 +5982,10 @@ export const bootstrapIngredientBuilderRoute = (
   const host = doc.createElement('section');
   host.setAttribute(INGREDIENT_BUILDER_ROUTE_ATTR, '');
   options.root.appendChild(host);
+  const sectionScrollPositions = new Map<SectionId, number>();
+  const workspaceScroller = (): Element | null =>
+    host.closest?.('[data-recued-webclient-content]') ?? doc.scrollingElement;
+  const sectionScroller = (): Element | null => desktop?.matches ? workspaceScroller() : null;
 
   // Screen-reader outcome announcer — one PERSISTENT visually-hidden live
   // region (a per-render node born with its text set announces nothing, and
@@ -5477,6 +6016,7 @@ export const bootstrapIngredientBuilderRoute = (
     occurrence: number;
     selectionStart: number | null;
     selectionEnd: number | null;
+    selectionDirection: HTMLInputElement['selectionDirection'];
   };
 
   const editorFields = (fieldKey: string): HTMLElement[] => {
@@ -5507,6 +6047,7 @@ export const bootstrapIngredientBuilderRoute = (
     const selection = element as unknown as {
       selectionStart?: number | null;
       selectionEnd?: number | null;
+      selectionDirection?: HTMLInputElement['selectionDirection'];
     };
     return {
       fieldKey,
@@ -5517,6 +6058,7 @@ export const bootstrapIngredientBuilderRoute = (
       selectionEnd: typeof selection.selectionEnd === 'number'
         ? selection.selectionEnd
         : null,
+      selectionDirection: selection.selectionDirection ?? null,
     };
   };
 
@@ -5531,6 +6073,7 @@ export const bootstrapIngredientBuilderRoute = (
         (target as HTMLInputElement | HTMLTextAreaElement).setSelectionRange?.(
           focus.selectionStart,
           focus.selectionEnd,
+          focus.selectionDirection ?? undefined,
         );
       } catch {
         // Selects and non-text inputs have no caret to restore.
@@ -5544,6 +6087,96 @@ export const bootstrapIngredientBuilderRoute = (
   // validation-issues panel rendered right under it.
   let topbarEl: HTMLElement | undefined;
   let issuesPanel: HTMLElement | undefined;
+  let fieldToolbarEl: HTMLElement | undefined;
+  let fieldTableWraps: HTMLElement[] = [];
+  let installFooterEl: HTMLElement | undefined;
+  let placePublishPreview: ReturnType<typeof renderWorkflow>['placePreview'] | undefined;
+  let placePublishDescription: PackSettingsRenderRefs['placeDescription'];
+  let placeCheckedPrivacy: ReturnType<typeof renderCheckedPrivacy>;
+  let reviewIssuesDisclosure: ReviewIssuesDisclosure | undefined;
+  let placeReviewIssues: ReturnType<typeof renderReviewIssues>;
+
+  const measureEditorLayout = (): void => {
+    const topbarHeight = topbarEl?.offsetHeight;
+    const fieldToolbarHeight = fieldToolbarEl?.getBoundingClientRect?.().height ?? 0;
+    const canPin = desktop?.matches === true && fieldToolbarHeight > 0;
+    const tableFits = fieldTableWraps.map(wrap => [
+      wrap, canPin && wrap.clientWidth > 0 && wrap.scrollWidth <= wrap.clientWidth,
+    ] as const);
+    const footerHeight = installFooterEl?.offsetHeight ?? 0;
+    const footerFits = desktop?.matches === true && footerHeight > 0
+      && footerHeight + (topbarHeight ?? 0) + PACK_EDITOR_TOPBAR_INSET + PACK_EDITOR_INSTALL_FOOTER_INSET
+        < (workspaceScroller()?.clientHeight ?? 0);
+
+    if (topbarHeight) host.style?.setProperty('--ingredient-builder-topbar-height', `${topbarHeight}px`);
+    if (canPin) {
+      host.style?.setProperty('--ingredient-builder-field-toolbar-height', `${fieldToolbarHeight}px`);
+    }
+    for (const [wrap, fits] of tableFits) {
+      wrap.toggleAttribute?.(INGREDIENT_BUILDER_PINNED_FIELD_HEADINGS_ATTR, fits);
+    }
+    installFooterEl?.toggleAttribute?.(INGREDIENT_BUILDER_PINNED_INSTALL_FOOTER_ATTR, footerFits);
+    const focused = doc.activeElement as HTMLElement | null;
+    if (footerFits && focused?.closest?.(`[${INSTALL_GRANT_PICKER_ATTR}]`)) revealEditorFocus(focused);
+  };
+  const editorLayoutObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(measureEditorLayout)
+    : undefined;
+
+  const syncDesktopLayout = (): void => {
+    placeListActions();
+    const desktopLayout = desktop?.matches === true;
+    let focused = placePublishPreview?.(desktopLayout);
+    focused = placePublishDescription?.(desktopLayout) ?? focused;
+    focused = placeCheckedPrivacy?.(desktopLayout) ?? focused;
+    focused = placeReviewIssues?.(desktopLayout) ?? focused;
+    for (const { arguments: { heading, addButton } } of renderedOperationFocusTargets.values()) {
+      const destination = desktopLayout ? heading : heading?.parentElement;
+      if (!addButton || !destination || addButton.parentNode === destination) continue;
+      const hadFocus = doc.activeElement === addButton;
+      destination.appendChild(addButton);
+      if (hadFocus) {
+        focused = addButton;
+        addButton.focus({ preventScroll: true });
+      }
+    }
+    measureEditorLayout();
+    if (focused) {
+      focused.scrollIntoView?.({ block: 'nearest' });
+      const scroller = workspaceScroller();
+      const overlap = (topbarEl?.getBoundingClientRect().bottom ?? 0) - focused.getBoundingClientRect().top;
+      if (overlap > 0 && scroller) scroller.scrollTop -= overlap + 4;
+    }
+  };
+
+  const revealEditorFocus = (target: HTMLElement | null): void => {
+    if (!desktop?.matches || !target) return;
+    const toolbar = listActions.find(({ list }) => list.parentElement?.contains(target))?.list;
+    const inGrantPicker = target.closest?.(`[${INSTALL_GRANT_PICKER_ATTR}]`) != null;
+    if (!inGrantPicker && (!toolbar || toolbar.contains(target))) return;
+    // Check after the browser has scrolled the newly focused control into view.
+    doc.defaultView?.requestAnimationFrame(() => {
+      const scroller = sectionScroller();
+      if (disposed || !scroller || !topbarEl || doc.activeElement !== target) return;
+      const fieldHead = target.closest<HTMLTableElement>(
+        `[${INGREDIENT_BUILDER_PINNED_FIELD_HEADINGS_ATTR}] > table`,
+      )?.tHead;
+      const visibleTop = Math.max(
+        topbarEl.getBoundingClientRect().bottom,
+        toolbar?.getBoundingClientRect().bottom ?? 0,
+        fieldHead?.getBoundingClientRect().bottom ?? 0,
+      );
+      const bounds = target.getBoundingClientRect();
+      const overlap = visibleTop - bounds.top;
+      if (overlap > 0) {
+        scroller.scrollTop -= overlap + 4;
+      } else if (inGrantPicker && installFooterEl?.hasAttribute(INGREDIENT_BUILDER_PINNED_INSTALL_FOOTER_ATTR)) {
+        const footerOverlap = bounds.bottom - installFooterEl.getBoundingClientRect().top;
+        if (footerOverlap > 0) scroller.scrollTop += footerOverlap + 4;
+      }
+    });
+  };
+  const onEditorFocus = (event: FocusEvent): void => revealEditorFocus(event.target as HTMLElement | null);
 
   /** Bring freshly rendered validation issues into view — Save sits in the
    *  sticky topbar while the user may be scrolled deep in any section. Same
@@ -5555,7 +6188,7 @@ export const bootstrapIngredientBuilderRoute = (
     if (issuesPanel === undefined) return;
     const barHeight = topbarEl?.offsetHeight;
     if (typeof barHeight === 'number' && barHeight > 0) {
-      issuesPanel.style?.setProperty?.('scroll-margin-top', `${barHeight + 12}px`);
+      issuesPanel.style?.setProperty?.('scroll-margin-top', `${barHeight + PACK_EDITOR_TOPBAR_INSET}px`);
     }
     issuesPanel.scrollIntoView?.({ block: 'start' });
   };
@@ -5592,6 +6225,10 @@ export const bootstrapIngredientBuilderRoute = (
     }
     if (next.basePack === undefined) delete state.basePack;
     else state.basePack = next.basePack;
+    if (draftId === undefined || draftId !== state.draftId) {
+      state.checkedPrivacyOpen = false;
+      state.packDescriptionExpanded = false;
+    }
     if (next.draftId === undefined) delete state.draftId;
     else state.draftId = next.draftId;
     state.title = next.title;
@@ -5631,6 +6268,9 @@ export const bootstrapIngredientBuilderRoute = (
     // Per-card open overrides belong to the OLD draft's rows — reset.
     state.opCardOpen = new Map();
     state.opAdvancedOpen = new Map();
+    sectionScrollPositions.clear();
+    const scroller = sectionScroller();
+    if (scroller) scroller.scrollTop = 0;
     // The applied body IS the clean baseline — nothing user-authored yet.
     state.cleanEpoch = state.editEpoch;
     state.installInputEpoch = next.installInputEpoch;
@@ -6109,6 +6749,19 @@ export const bootstrapIngredientBuilderRoute = (
     rerender();
   };
 
+  const selectSection = (id: SectionId): void => {
+    if (state.activeSection === id) return;
+    const scroller = sectionScroller();
+    if (scroller) sectionScrollPositions.set(state.activeSection, scroller.scrollTop);
+    state.activeSection = id;
+    rerender();
+    const tab = host.querySelector?.<HTMLElement>(
+      `[${INGREDIENT_BUILDER_SECTION_NAV_ATTR}="${id}"]`,
+    );
+    tab?.focus?.({ preventScroll: true });
+    if (scroller) scroller.scrollTop = sectionScrollPositions.get(id) ?? 0;
+  };
+
   const rerender = (): void => {
     if (disposed) return;
     const activeBeforeRender = (
@@ -6156,7 +6809,11 @@ export const bootstrapIngredientBuilderRoute = (
     previewBtn = undefined;
     installBtn = undefined;
     installedLink = undefined;
+    installFooterEl = undefined;
+    placePublishPreview = undefined;
+    editorLayoutObserver?.disconnect();
     clearChildren(content);
+    listActions.length = 0;
     renderedOperationFocusTargets = new Map();
     renderedEntityFieldFocusTargets = new Map();
 
@@ -6201,20 +6858,9 @@ export const bootstrapIngredientBuilderRoute = (
     nav.setAttribute('aria-label', 'Parts of the Pack editor');
     nav.setAttribute('role', 'tablist');
     nav.setAttribute('aria-orientation', 'horizontal');
-    const focusSectionTab = (id: SectionId): void => {
-      const next = host.querySelector?.(
-        `[${INGREDIENT_BUILDER_SECTION_NAV_ATTR}="${id}"]`,
-      ) as { focus?: (options?: FocusOptions) => void } | null | undefined;
-      next?.focus?.({ preventScroll: true });
-    };
     for (const [sectionIndex, entry] of SECTIONS.entries()) {
       const active = state.activeSection === entry.id;
-      const tab = makeButton(doc, entry.label, 'secondary', 'sm', () => {
-        if (state.activeSection === entry.id) return;
-        state.activeSection = entry.id;
-        rerender();
-        focusSectionTab(entry.id);
-      });
+      const tab = makeButton(doc, entry.label, 'secondary', 'sm', () => selectSection(entry.id));
       tab.className += active
         ? ' ingredient-builder-nav-tab ingredient-builder-nav-tab--active'
         : ' ingredient-builder-nav-tab';
@@ -6235,10 +6881,7 @@ export const bootstrapIngredientBuilderRoute = (
         if (key === 'End') nextIndex = SECTIONS.length - 1;
         if (nextIndex === null) return;
         event.preventDefault();
-        const nextSection = SECTIONS[nextIndex]!;
-        state.activeSection = nextSection.id;
-        rerender();
-        focusSectionTab(nextSection.id);
+        selectSection(SECTIONS[nextIndex]!.id);
       });
       if (active) tab.setAttribute('aria-current', 'page');
       nav.appendChild(tab);
@@ -6273,15 +6916,22 @@ export const bootstrapIngredientBuilderRoute = (
     // Validation issues — host-level, right under the sticky topbar, so a
     // failed save is REASONS-visible from whichever section the user saved in
     // (they used to render inside the Overview view only, invisible from the
-    // other four sections). Gate and renderer share visibleReviewIssues, so a
-    // non-empty panel is guaranteed whenever this renders.
+    // other four sections). The disclosure follows the current review report
+    // through rerenders and starts collapsed for a new set of messages.
+    const issues = visibleReviewIssues(state);
     issuesPanel = undefined;
-    if (visibleReviewIssues(state).length > 0) {
+    placeReviewIssues = undefined;
+    if (issues.length > 0) {
+      if (reviewIssuesDisclosure?.issues !== issues) {
+        reviewIssuesDisclosure = { issues, open: false };
+      }
       const issuesHost = doc.createElement('div');
       issuesHost.className = 'ingredient-builder-review-host';
-      renderReviewDetail(doc, state, issuesHost, 'issues');
+      placeReviewIssues = renderReviewIssues(doc, issuesHost, reviewIssuesDisclosure);
       content.appendChild(issuesHost);
       issuesPanel = issuesHost;
+    } else {
+      reviewIssuesDisclosure = undefined;
     }
 
     // One container per section; inactive views render but carry `is-hidden`.
@@ -6301,11 +6951,16 @@ export const bootstrapIngredientBuilderRoute = (
 
     // ── Overview — identity (title / slug) + metrics + review detail.
     const overview = view('overview');
-    appendSectionIntro(
+    const overviewHeading = appendSectionIntro(
       doc,
       overview,
       'Draft overview',
       'Name the Pack, and see at a glance how ready its operations, fields, privacy and connections are.',
+    );
+    overviewHeading.setAttribute('tabindex', '-1');
+    overviewHeading.setAttribute(
+      INGREDIENT_BUILDER_FOCUS_FIELD_ATTR,
+      ingredientBuilderFocusFieldKey(INGREDIENT_BUILDER_SECTION_VIEW_ATTR, 'overview'),
     );
     const identity = doc.createElement('div');
     identity.className = 'ingredient-builder-card ingredient-builder-identity-card';
@@ -6348,7 +7003,7 @@ export const bootstrapIngredientBuilderRoute = (
     overview.appendChild(identity);
 
     renderEditorOverview(doc, state, overview);
-    renderReviewDetail(doc, state, overview, 'privacy');
+    placeCheckedPrivacy = renderCheckedPrivacy(doc, state, overview, overviewHeading);
 
     // ── Setup — the connector. renderPackSettings('setup') owns it all: auth
     //    model + (api: base URL / connection / dialects | cli: binary + probe).
@@ -6371,12 +7026,6 @@ export const bootstrapIngredientBuilderRoute = (
     );
     const operations = doc.createElement('section');
     operations.className = 'ingredient-builder-editor-section ingredient-builder-card';
-    const operationsHeader = appendSectionHeader(
-      doc,
-      operations,
-      'Operation families',
-      plural(authoredOperationRows(state.rows).length, 'operation'),
-    );
     const add = makeButton(doc, 'Add operation', 'secondary', 'sm', () => {
       operationSearch = '';
       const id = `row-${nextRowId}`;
@@ -6387,7 +7036,6 @@ export const bootstrapIngredientBuilderRoute = (
       rerender();
     });
     add.setAttribute(INGREDIENT_BUILDER_ADD_ROW_ATTR, '');
-    operationsHeader.appendChild(add);
     renderTable(
       doc,
       state,
@@ -6398,7 +7046,7 @@ export const bootstrapIngredientBuilderRoute = (
       rerenderOperationField,
       rerenderOperationArgument,
     );
-    appendSearch(operations, 'operations');
+    prependListToolbar(operations, 'operations', 'Operation families', authoredOperationRows(state.rows).length, add);
     operationsView.appendChild(operations);
 
     // ── Data fields — entity schema.
@@ -6411,12 +7059,6 @@ export const bootstrapIngredientBuilderRoute = (
     );
     const entitySection = doc.createElement('section');
     entitySection.className = 'ingredient-builder-editor-section ingredient-builder-card';
-    const entityHeader = appendSectionHeader(
-      doc,
-      entitySection,
-      'Entity fields',
-      plural(state.entityFields.length, 'field'),
-    );
     const addField = makeButton(doc, 'Add field', 'secondary', 'sm', () => {
       fieldSearch = '';
       const id = `field-${nextFieldId}`;
@@ -6428,7 +7070,6 @@ export const bootstrapIngredientBuilderRoute = (
     });
     addField.setAttribute(INGREDIENT_BUILDER_ENTITY_ADD_ROW_ATTR, '');
     addEntityFieldBtn = addField;
-    entityHeader.appendChild(addField);
     renderEntityFieldTable(
       doc,
       state,
@@ -6438,12 +7079,16 @@ export const bootstrapIngredientBuilderRoute = (
       removeEntityField,
       rerenderEntityField,
     );
-    appendSearch(entitySection, 'fields');
+    fieldToolbarEl = prependListToolbar(entitySection, 'fields', 'Entity fields', state.entityFields.length, addField);
     dataView.appendChild(entitySection);
+    fieldTableWraps = Array.from(entitySection.querySelectorAll?.<HTMLElement>('.ingredient-builder-table-wrap') ?? []);
+    editorLayoutObserver?.observe(topbar);
+    editorLayoutObserver?.observe(fieldToolbarEl);
+    for (const wrap of fieldTableWraps) editorLayoutObserver?.observe(wrap);
 
     // ── Publish — pack metadata + (once validated) preview / install.
     const publishView = view('publish');
-    renderPackSettings(doc, state, publishView, rerender, 'publish');
+    placePublishDescription = renderPackSettings(doc, state, publishView, rerender, 'publish').placeDescription;
     if (isInstalledAndDone(state)) {
       installedLink = renderInstalledDone(doc, state, publishView);
     } else if (!isWorkflowReady(state)) {
@@ -6484,7 +7129,13 @@ export const bootstrapIngredientBuilderRoute = (
       );
       previewBtn = workflowRefs.previewBtn;
       installBtn = workflowRefs.installBtn;
+      installFooterEl = workflowRefs.installFooter;
+      placePublishPreview = workflowRefs.placePreview;
+      editorLayoutObserver?.observe(installFooterEl);
+      const scroller = workspaceScroller();
+      if (scroller) editorLayoutObserver?.observe(scroller);
     }
+    syncDesktopLayout();
     if (restoreHeadingFocus) {
       routeHeading.focus({ preventScroll: true });
     }
@@ -6514,7 +7165,20 @@ export const bootstrapIngredientBuilderRoute = (
       pendingWorkflowFocus = null;
       installedLink.focus({ preventScroll: true });
     }
-    if (restoreActiveField !== null) restoreFieldFocus(restoreActiveField);
+    if (restoreActiveField !== null && !restoreFieldFocus(restoreActiveField)) {
+      if (restoreActiveField.fieldKey === CHECKED_PRIVACY_FOCUS_FIELD) {
+        overviewHeading.focus({ preventScroll: true });
+      } else if (restoreActiveField.fieldKey === PACK_DESCRIPTION_TOGGLE_FOCUS_FIELD) {
+        editorFields(ingredientBuilderFocusFieldKey(INGREDIENT_BUILDER_PACK_DESCRIPTION_ATTR, ''))[0]
+          ?.focus({ preventScroll: true });
+      } else if (restoreActiveField.fieldKey === MORE_REVIEW_ISSUES_FOCUS_FIELD
+          || restoreActiveField.fieldKey === REVIEW_ISSUES_FOCUS_FIELD) {
+        const target = issuesPanel ?? host.querySelector?.<HTMLElement>(
+          `[${INGREDIENT_BUILDER_SECTION_NAV_ATTR}="${state.activeSection}"]`,
+        );
+        target?.focus({ preventScroll: true });
+      }
+    }
     if (pendingAddedOperationFocusId !== null) {
       const id = pendingAddedOperationFocusId;
       pendingAddedOperationFocusId = null;
@@ -6572,6 +7236,8 @@ export const bootstrapIngredientBuilderRoute = (
   };
 
   rerender();
+  host.addEventListener?.('focusin', onEditorFocus);
+  desktop?.addEventListener?.('change', syncDesktopLayout);
   if (focusHeadingOnMount) {
     routeHeading?.focus?.({ preventScroll: true });
   }
@@ -6626,6 +7292,9 @@ export const bootstrapIngredientBuilderRoute = (
       if (typeof docEvents.removeEventListener === 'function') {
         docEvents.removeEventListener('keydown', onKeydown as EventListener);
       }
+      host.removeEventListener?.('focusin', onEditorFocus);
+      editorLayoutObserver?.disconnect();
+      desktop?.removeEventListener?.('change', syncDesktopLayout);
       topbarSyncByState.delete(state);
       host.remove();
     },

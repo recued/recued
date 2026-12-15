@@ -50,6 +50,9 @@ import type { WebhookProfileId } from './webhook-profiles.js';
 // (also type-only), so a value import either way would be a runtime cycle.
 // Both are erased, so this is a type-level reference only.
 import type { HttpUploadSpec } from './op-model.js';
+import type { ActionRank } from './ai-automation-grid.js';
+import { termLiftReason, termThatAsksEveryTime, type EveryTimeLiftReason, type OpTermDeclaration } from './op-terms.js';
+import { TRIPWIRE_LIFT_REASON, tripwireStanding } from './op-tripwires.js';
 
 /** Catalog operations reuse the existing four-tier `RiskTier` ladder —
  *  `read` < `write` < `admin` < `destructive`. Aliased (not redefined) so
@@ -83,8 +86,16 @@ export interface AuthorizationProvenance {
    *  an outbound send and reports `review_send`, with `ingredient_slug` already
    *  distinguishing it precisely. ⛔ Nothing reports `review_send` since D-177 §N.15.6
    *  (2026-11-10) removed the send lift; it stays a member so a hold stored before
-   *  then still reads back with its provenance. */
-  readonly lift_reason?: 'review_send' | 'review_commitment' | 'review_quote_signoff' | 'review_approval_workflow' | 'review_customer_payment' | 'quality';
+   *  then still reads back with its provenance.
+   *  D-410 slice 1a earned a seventh member, `ai_automation_cell`: an AI automation's grid asked, and
+   *  inside an AI automation nothing stands in for an ask (§15.2). It is not a review of the op, so
+   *  it could not report one of those. Its edits beyond the three: the review lists
+   *  (`reviewedEachTime`, `standingClosureAdmits`, `resolveQualityGateDecision`).
+   *  D-410 slice 1b earned seven more, one for each term that asks every time (`TERM_LIFT_REASONS`,
+   *  `op-terms.ts`), and slice 2 one more, a standing tripwire's in a run nobody watches (`money_tripwire`,
+   *  `op-tripwires.ts`); both are read everywhere through `isEveryTimeLiftReason`, so a term added there needs no edit
+   *  here. */
+  readonly lift_reason?: 'review_send' | 'review_commitment' | 'review_quote_signoff' | 'review_approval_workflow' | 'review_customer_payment' | 'quality' | 'ai_automation_cell' | EveryTimeLiftReason;
 }
 
 /** D-201 Slice 6B3 — the complete portable declaration for provider resource
@@ -754,6 +765,11 @@ export interface OperationSpec {
    *  scenes for read-tier REST operations, merges records at the effective
    *  result_path, and emits `pages_fetched` / `truncated` audit metadata. */
   pagination?: OperationPaginationSpec;
+  /** D-410 slice 1b — what the op does, as Recued's terms (`op-terms.ts`), each with the arguments or fields that fill
+   *  its pieces. Lowered verbatim from the authored row. A term that asks every time asks everywhere, the owner's chat
+   *  included, until the owner lifts it (§11 Q16); inside an AI automation the terms rank the action (§3.4). Absent:
+   *  the op declares none, and rule 6 ranks it (§3.4). */
+  terms?: readonly OpTermDeclaration[];
 }
 
 /** D-177 — one catalog operation's AUTHORITY-BEARING arg paths: the
@@ -2701,6 +2717,9 @@ export interface CatalogOperationResolution {
    *  a hand-stored / pre-validation row. The owner RPC rejects this state;
    *  runtime clamping remains the fail-closed backstop. */
   approval_clamped_from?: OperationApproval;
+  /** D-410 slice 1a — set by the catalog gateway on a call inside an AI automation: the grid decision that decided
+   *  it in place of the ceiling, so every audit row of the call keeps it (§8). Never set by the resolvers. */
+  readonly grid?: import('./ai-automation-grid.js').GridDecision;
 }
 
 // The strictness rank is the CANONICAL `RISK_TIER_RANK` (ingredient.ts,
@@ -2804,6 +2823,12 @@ export const clampToFloor = (
 export interface OwnerOverridePolicy {
   risk?: OperationRiskTier;
   approval?: OperationApproval;
+  /** D-410 slice 1b — the owner's own action rank for the op, read only by an AI automation's grid (§3.4, 9): a field of
+   *  its own, since moving `risk` would change which checks run. */
+  rank?: ActionRank;
+  /** D-410 slice 9 — the owner's lift, which the gate reads per call, after the record checks (`op-lift.ts`): the
+   *  resolver itself never reads it, since whether it opens a call depends on the call. */
+  lift?: import('./op-lift.js').OwnerOpLift;
 }
 
 /** Base approval for an operation BEFORE the per-connection profile
@@ -2875,7 +2900,20 @@ interface OperationAuthorizationSource {
  *    5. Trust-ceiling relax, then source `approval_defaults[op]` stricter-wins
  *       — both UNCHANGED by D-211, applied after the base.
  *    6. Verdict: `never` → admit; `ask` / `always` → ask. */
-const resolveOperationPolicyAgainstSource = (args: {
+/** D-410 slice 2 — what the tripwire reads at a call (§3.5; §3.4, 6). Every caller of the resolver passes both, so the
+ *  gate and its two predictors agree. */
+interface TripwireCallContext {
+  /** The call is in a run nobody watches (`runNobodyWatches`), where a standing tripwire asks every time. */
+  unwatched?: boolean;
+  /** The op's terms as the gate reads them (`operationTermsOf`): its pack's, or Recued's for its own Records ops.
+   *  Absent: the installed op's own, so a Records op Recued declared reads as undeclared, which only asks more. */
+  operation_terms?: readonly OpTermDeclaration[];
+  /** D-410 slice 9 — the owner's lift opened this call (`decidePayoutLift`, at the gate after its record checks): its
+   *  term no longer asks every time, and the op's own rules decide. Only the gate sets it, per call. */
+  term_lifted?: boolean;
+}
+
+const resolveOperationPolicyBeforeTerms = (args: {
   operations: Record<string, OperationSpec>;
   operation_id: string;
   source: OperationAuthorizationSource | null;
@@ -2902,7 +2940,7 @@ const resolveOperationPolicyAgainstSource = (args: {
    *  everywhere else: a door, an AI app, the owner's unattended automation. An owner's own
    *  below-floor value is never honored by this. Absent ⇒ the floor applies. */
   honor_authored_never?: boolean;
-}): CatalogOperationResolution => {
+} & TripwireCallContext): CatalogOperationResolution => {
   const op = args.operations[args.operation_id];
   if (!op) {
     return {
@@ -3067,6 +3105,73 @@ const resolveOperationPolicyAgainstSource = (args: {
   };
 };
 
+/** D-410 slice 1b — a term that asks every time asks everywhere, whoever runs the op and at any ceiling, the owner's
+ *  chat included (§11 Q16), until the owner lifts it (§3.4, 9; the lifts are a later slice). A pure tightening, as the
+ *  gate's reviews are: an `admit` or an `ask` becomes an `ask` carrying the term's lift reason, which no standing
+ *  permission stands in for (`reviewedEachTime`); a `deny` stands. Here, at the one resolver every pack op and its two
+ *  predictors share, so none of them can disagree. D-410 slice 8: read as the gate reads them (`operation_terms`, from
+ *  `operationTermsOf`), so Recued's own declarations for its vendor packs' payouts ask too; the installed op's own
+ *  when a caller passes none. */
+const liftForTermThatAsksEveryTime = (
+  resolution: CatalogOperationResolution,
+  op: OperationSpec | undefined,
+  operationTerms: readonly OpTermDeclaration[] | undefined,
+): CatalogOperationResolution => {
+  if (resolution.verdict === 'deny') return resolution;
+  const term = termThatAsksEveryTime(operationTerms ?? op?.terms);
+  const lift_reason = term === undefined ? undefined : termLiftReason(term);
+  if (lift_reason === undefined) return resolution;
+  return {
+    ...resolution,
+    verdict: 'ask',
+    approval: resolution.approval === 'always' ? 'always' : 'ask',
+    authorization_provenance: { ...resolution.authorization_provenance, lift_reason },
+  };
+};
+
+/** D-410 slice 2 — a standing tripwire asks every time in a run nobody watches, with nothing standing in (§3.4, 6;
+ *  §11 Q11): an `admit` or an `ask` becomes an `ask` carrying `money_tripwire`. A term that already asks every time
+ *  keeps its own, the more specific reason; a `deny` stands; a watched run is untouched, as today. */
+const liftForTripwire = (
+  resolution: CatalogOperationResolution,
+  args: { readonly operations: Record<string, OperationSpec>; readonly operation_id: string;
+    readonly owner_override?: OwnerOverridePolicy } & TripwireCallContext,
+): CatalogOperationResolution => {
+  if (resolution.verdict === 'deny' || args.unwatched !== true) return resolution;
+  if (resolution.authorization_provenance.lift_reason !== undefined) return resolution;
+  const spec = args.operations[args.operation_id];
+  const terms = args.operation_terms ?? spec?.terms;
+  // The stricter of the declared tier and the resolved one: a read, which is never flagged, only when both are. The
+  // owner's lowering of a write's risk does not clear a flag (the owner's rank does, §3.4, 9).
+  const declared = spec?.risk_tier;
+  const risk = resolution.effective_risk_tier === 'read' && (declared === undefined || declared === 'read') ? 'read'
+    : declared !== undefined && declared !== 'read' ? declared : resolution.effective_risk_tier;
+  const standing = tripwireStanding({
+    operation: args.operation_id,
+    ...(spec !== undefined ? { spec } : {}),
+    ...(terms !== undefined ? { terms } : {}),
+    ...(args.owner_override?.rank !== undefined ? { ownerRank: args.owner_override.rank } : {}),
+    risk,
+  });
+  if (!standing.stands) return resolution;
+  return {
+    ...resolution,
+    verdict: 'ask',
+    approval: resolution.approval === 'always' ? 'always' : 'ask',
+    authorization_provenance: { ...resolution.authorization_provenance, lift_reason: TRIPWIRE_LIFT_REASON },
+  };
+};
+
+const resolveOperationPolicyAgainstSource = (
+  args: Parameters<typeof resolveOperationPolicyBeforeTerms>[0],
+): CatalogOperationResolution => {
+  const before = resolveOperationPolicyBeforeTerms(args);
+  // D-410 slice 9 — a call the owner's lift opened: its term's asking every time is taken away, nothing else.
+  const terms = args.term_lifted === true ? before
+    : liftForTermThatAsksEveryTime(before, args.operations[args.operation_id], args.operation_terms);
+  return liftForTripwire(terms, args);
+};
+
 /** Resolve one catalog operation against the local per-connection profile
  *  — the heart of D-165 P0 (Invariant 1). The connection-keyed authorization
  *  source (the `http` / `connection` / `mcp` kinds' preflight `authorized`
@@ -3104,7 +3209,7 @@ export const resolveCatalogOperationPolicy = (args: {
    *  everywhere else: a door, an AI app, the owner's unattended automation. An owner's own
    *  below-floor value is never honored by this. Absent ⇒ the floor applies. */
   honor_authored_never?: boolean;
-}): CatalogOperationResolution =>
+} & TripwireCallContext): CatalogOperationResolution =>
   resolveOperationPolicyAgainstSource({
     operations: args.operations,
     operation_id: args.operation_id,
@@ -3118,6 +3223,10 @@ export const resolveCatalogOperationPolicy = (args: {
     ...(args.ceiling !== undefined ? { ceiling: args.ceiling } : {}),
     ...(args.owner_override !== undefined ? { owner_override: args.owner_override } : {}),
     ...(args.honor_authored_never === true ? { honor_authored_never: true } : {}),
+    ...(args.unwatched === true ? { unwatched: true } : {}),
+    ...(args.operation_terms !== undefined ? { operation_terms: args.operation_terms } : {}),
+    // D-410 slice 9 — a call the owner's lift opened (the gate's, per call).
+    ...(args.term_lifted === true ? { term_lifted: true } : {}),
   });
 
 /** D-182 §7.2 — resolve one `cli` catalog operation against the per-contract
@@ -3162,7 +3271,7 @@ export const resolveCliReachabilityPolicy = (args: {
    *  everywhere else: a door, an AI app, the owner's unattended automation. An owner's own
    *  below-floor value is never honored by this. Absent ⇒ the floor applies. */
   honor_authored_never?: boolean;
-}): CatalogOperationResolution =>
+} & TripwireCallContext): CatalogOperationResolution =>
   resolveOperationPolicyAgainstSource({
     operations: args.operations,
     operation_id: args.operation_id,
@@ -3177,6 +3286,10 @@ export const resolveCliReachabilityPolicy = (args: {
     ...(args.ceiling !== undefined ? { ceiling: args.ceiling } : {}),
     ...(args.owner_override !== undefined ? { owner_override: args.owner_override } : {}),
     ...(args.honor_authored_never === true ? { honor_authored_never: true } : {}),
+    ...(args.unwatched === true ? { unwatched: true } : {}),
+    ...(args.operation_terms !== undefined ? { operation_terms: args.operation_terms } : {}),
+    // D-410 slice 9 — a call the owner's lift opened (the gate's, per call).
+    ...(args.term_lifted === true ? { term_lifted: true } : {}),
   });
 
 /** D-187 policy-matrix retirement (slice 3) — the op-risk APPROVAL base for a
@@ -3408,7 +3521,51 @@ export interface GatewayCallAudit {
     template?: string;
     reason?: PathScopeCheck['reason'];
   };
+  /** D-410 slice 1a — inside an AI automation, the grid decision that decided this call: both ranks, the term
+   *  (none before slice 1b), the cell and the pieces that decided it (§8). Absent outside every AI automation. */
+  grid?: import('./ai-automation-grid.js').GridDecision;
+  /** D-410 slice 1c — the call contradicted the record it settles and was refused before anything was asked: its
+   *  cause, the record (its kind, id and the read that returned it) and the fix (§8: a refusal's row keeps its record,
+   *  which a refused pack op's never did). Whoever made the call: the run, chat or app is the row's own caller. */
+  refusal?: import('./op-term-checks.js').OpTermRefusal;
+  /** D-410 slice 1c — the run a refused call was in, set on a refusal's row only: a chat-started run's origin unit
+   *  names its turn, not the run (§17.2 2: a refusal's row keeps its record, run, case and check). */
+  run_id?: string;
+  /** D-410 ruling 22, step 3a — the chain the call belongs to, on every row: its run, or the hold id of a call of the
+   *  owner's own conversation. Who let its held actions through is kept by it (`RunDecision`). */
+  chain_id?: string;
+  /** D-410 slice 6 — inside an AI automation, why a read outside its reach was refused (§6); set with
+   *  `failure_mode: 'outside_reach'` only. */
+  reach_refusal?: import('./ai-automation-reach.js').AiAutomationReachRefusal;
+  /** D-410 slice 6 — a lookup of the sender's own records: how many records it found that were not the sender's, which
+   *  the gate kept from the turn (§6). Set on a lookup's success row only. */
+  reach_dropped?: number;
+  /** D-410 slice 8 — a Pay out or Refund that went through, read back from the vendor (§3.6): `paid` as checked,
+   *  `failed` (the vendor shows it paid nothing), `differs` (it paid another amount, currency, payee or record than
+   *  Recued checked, each named), or `unread` (it could not be read back). Set on its success row only. */
+  payout?: {
+    readonly status: import('./payout-ledger.js').PayoutStatus;
+    readonly differs?: readonly import('./payout-ledger.js').PayoutDifference[];
+  };
+  /** D-410 slice 9 — the owner's lift on this op, read for this call (§3.4, 9; §8): whether it opened it, as known or
+   *  vouched for, and on evidence or on the owner's word, which the log and the digest say; or why it did not. */
+  lift?: GatewayLiftAudit;
+  /** D-410 ruling 16 — what the owner's own checks did for this call (§3.8; §8): the Recued checks it was passed over
+   *  for, and each of the owner's checks that ran. */
+  owner_checks?: import('./owner-checks.js').GatewayOwnerChecksAudit;
 }
+
+/** D-410 slice 9 — what the owner's lift did for one call, as its audit rows keep it. */
+export type GatewayLiftAudit =
+  | {
+      readonly opened: true;
+      readonly as: import('./op-lift.js').OpLiftLevel;
+      readonly on: import('./op-lift.js').OpLiftBasis;
+      readonly because: string;
+      /** D-410 ruling 22, step 3a — the checks Recued's AI confirmed it for (ruling 20), when they asked: its yes, kept. */
+      readonly ai_confirmed?: readonly string[];
+    }
+  | { readonly opened: false; readonly because: string };
 
 /** The constant `source` provenance every D-165 gateway audit row carries
  *  (spec § Audit / § P0). Mirrors the `connection.<kind>` →

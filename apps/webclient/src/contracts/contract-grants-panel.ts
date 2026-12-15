@@ -618,6 +618,8 @@ export interface MountContractGrantsPanelOptions {
 export interface ContractGrantsPanelMount {
   /** The Ops tab content (op-kind entries). Kept alive across tab switches. */
   readonly opsRoot: HTMLElement;
+  /** Hosts the filter and contract actions available while reviewing Ops. */
+  readonly opsToolbar: HTMLElement;
   /** The Entities tab content (collection + topic entries). */
   readonly entitiesRoot: HTMLElement;
   /** D-247 — the Recipes tab content: `recipe.*` entries, one per installed
@@ -784,12 +786,15 @@ export const mountContractGrantsPanel = (
   const opsRoot = doc.createElement('div');
   opsRoot.setAttribute(CONTRACT_GRANTS_HOST_ATTR, '');
   opsRoot.setAttribute('data-grant-view', 'ops');
+  const opsToolbar = doc.createElement('div');
+  opsToolbar.className = 'cg-ops-toolbar';
+  opsRoot.appendChild(opsToolbar);
   const opsSidebar = doc.createElement('div');
   opsSidebar.className = 'cg-grant-sidebar';
   opsRoot.appendChild(opsSidebar);
   const opsResults = doc.createElement('div');
   opsResults.className = 'cg-filter-results';
-  const operationFilter = mountFilter(opsSidebar, opsResults, {
+  const operationFilter = mountFilter(opsToolbar, opsResults, {
     label: 'Find an operation', noun: 'operations',
     inputAttr: CONTRACT_GRANTS_OP_FILTER_ATTR, statusAttr: CONTRACT_GRANTS_OP_FILTER_STATUS_ATTR,
   });
@@ -814,6 +819,17 @@ export const mountContractGrantsPanel = (
   opsSidebar.appendChild(opsNavigation);
   const opsOverview = doc.createElement('div');
   opsOverview.className = 'cg-grant-overview';
+  const opsStatus = doc.createElement('div');
+  opsStatus.className = 'cg-ops-status';
+  opsOverview.appendChild(opsStatus);
+  const opsGuide = doc.createElement('details');
+  opsGuide.className = 'cg-ops-guide';
+  const opsGuideSummary = doc.createElement('summary');
+  opsGuideSummary.textContent = 'How grants work';
+  opsGuide.appendChild(opsGuideSummary);
+  const opsGuideBody = doc.createElement('div');
+  opsGuide.appendChild(opsGuideBody);
+  opsOverview.appendChild(opsGuide);
   opsSidebar.appendChild(opsOverview);
   opsRoot.appendChild(opsResults);
   const entitiesRoot = doc.createElement('div');
@@ -1256,11 +1272,11 @@ export const mountContractGrantsPanel = (
             const section = entry.group === CONTRACT_GRANTS_AI_TOOLS_GROUP ? CONTRACT_GRANTS_AI_TOOLS_GROUP : KIND_TITLE.op;
             registerOpsTarget(section, subName);
           }
-          if (entry.group === CONTRACT_GRANTS_AI_TOOLS_GROUP) {
-            appendLine(sub, CONTRACT_GRANTS_AI_TOOLS_NOTE_ATTR, 'cg-ai-tools-note', CONTRACT_GRANTS_AI_TOOLS_NOTE);
-            if (opts.keyKeepsItsTools === true) {
-              appendLine(sub, CONTRACT_GRANTS_OLDER_KEY_NOTE_ATTR, 'cg-ai-tools-note', CONTRACT_GRANTS_OLDER_KEY_NOTE);
-            }
+          if (entry.group === CONTRACT_GRANTS_AI_TOOLS_GROUP && opts.keyKeepsItsTools === true) {
+            const note = doc.createElement('p');
+            note.className = 'cg-ai-tools-note';
+            note.textContent = 'This key keeps its original AI tools.';
+            sub.appendChild(note);
           }
           group.appendChild(sub);
           groupBody = sub;
@@ -1307,7 +1323,7 @@ export const mountContractGrantsPanel = (
     const filterOperations = root === opsResults;
     const recipeView = root === recipesResults;
     const filterRecipes = recipeView && recipesUseSidebar();
-    const overview = filterOperations ? opsOverview : recipeView ? recipesOverview : root;
+    const overview = filterOperations ? opsStatus : recipeView ? recipesOverview : root;
     if (overview !== root) clearChildren(overview);
 
     const allScoped = entriesOfKinds(kinds);
@@ -1315,6 +1331,8 @@ export const mountContractGrantsPanel = (
     if (filterOperations) {
       scoped = allScoped.filter((entry) => entry.kind !== 'op' || operationMatchesFilter(entry));
       operationFilter.updateStatus(allScoped.length, scoped.length);
+      opsGuide.hidden = allScoped.length === 0;
+      clearChildren(opsGuideBody);
     }
     if (filterRecipes) {
       const query = recipeFilter.query;
@@ -1358,7 +1376,13 @@ export const mountContractGrantsPanel = (
     overview.appendChild(summary);
 
     if (axisNote !== undefined) {
-      appendLine(overview, CONTRACT_GRANTS_AXIS_NOTE_ATTR, 'cg-axis-note', axisNote);
+      appendLine(filterOperations ? opsGuideBody : overview, CONTRACT_GRANTS_AXIS_NOTE_ATTR, 'cg-axis-note', axisNote);
+      if (filterOperations && allScoped.some((entry) => entry.kind === 'op' && entry.group === CONTRACT_GRANTS_AI_TOOLS_GROUP)) {
+        appendLine(opsGuideBody, CONTRACT_GRANTS_AI_TOOLS_NOTE_ATTR, 'cg-axis-note', CONTRACT_GRANTS_AI_TOOLS_NOTE);
+        if (opts.keyKeepsItsTools === true) {
+          appendLine(opsGuideBody, CONTRACT_GRANTS_OLDER_KEY_NOTE_ATTR, 'cg-axis-note', CONTRACT_GRANTS_OLDER_KEY_NOTE);
+        }
+      }
       // D-402 — the Ops and Recipes tabs hold the browser tools, which bring the job tools with them.
       if (agreementGivesJobTools()) {
         appendLine(overview, CONTRACT_GRANTS_JOB_TOOLS_NOTE_ATTR, 'cg-axis-note', CONTRACT_GRANTS_JOB_TOOLS_NOTE);
@@ -1736,6 +1760,7 @@ export const mountContractGrantsPanel = (
 
   return {
     opsRoot,
+    opsToolbar,
     entitiesRoot,
     recipesRoot,
     getState: () => state.phase,

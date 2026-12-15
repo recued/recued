@@ -41,6 +41,7 @@ export const createGoogleAdapter = (): LLMAdapter => ({
       body,
       options.timeout_ms,
       options.signal,
+      options.dispatcher,
     );
 
     const finishReason = extractGoogleFinishReason(response);

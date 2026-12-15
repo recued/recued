@@ -88,6 +88,10 @@ export interface WarehouseEvent {
    *  say so; this does. The dispatcher suppresses its fan-out as it does the
    *  drain's own events — the bus still carries it. */
   in_drain?: true;
+  /** D-413 ruling 5 (2026-12-02) — a record of mail its provider received after its mailbox's first read began,
+   *  published while that read still runs: news, as it would be once the read is done. The dispatcher lets it fan
+   *  out although its source is still in its first backfill; mail from before the read began stays the backfill's. */
+  received_during_first_read?: true;
 }
 
 /** Path convention: `data.{platform}.{slug}.{entity_type}.{event_kind}` —

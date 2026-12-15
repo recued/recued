@@ -14,7 +14,8 @@
  *     cancelled (close-broadcast clears the prompt on every channel),
  *     the run anchor is retired `'failed'` with a
  *     `RECIPE_APPROVAL_TIMEOUT` error ("Re-run the recipe to try
- *     again"), and the checkpoint is deleted. This is product policy
+ *     again"), and the original checkpoint is deleted. Eligible owner
+ *     holds stage a separate, time-limited continuation. This is product policy
  *     against an approval clicked months later firing into a changed
  *     world — NOT a technical timeout (D-157 TR-7 / D-158 I-5): the
  *     window is measured in days and configurable; `0` disables the
@@ -51,13 +52,16 @@
  *  Spec: D-157 § N.8 SHOULD/MAY + D-158
  *  staleness guard (P3 / O-5). */
 
-import { isGatedActionTerminal, isHeldRunAnchorStatus } from '@recued/contracts';
+import {
+  AI_AUTOMATION_NOTIFY_FIRST_LONGEST_WAIT_MS, isGatedActionTerminal, isHeldRunAnchorStatus, OWNER_CHECK_PERSON_HOURS_MAX,
+} from '@recued/contracts';
 import type { Checkpoint, RecipeError } from '@recued/contracts';
 import {
   buildAuditEntry,
   type AuditEntry,
   type AuditLogStore,
   type CheckpointStore,
+  type CommitStore,
 } from '@recued/storage';
 import { preflightAskHoldsCheckpoint } from '@recued/gateway';
 import { browserTrials } from './bridges/browser-trials.js';
@@ -65,12 +69,20 @@ import type { GatedActionRecord, GatedActionStore } from './gated-action-store.j
 import type { McpActionStore } from './mcp-action-store.js';
 import { runAsklessCheckpointDecision } from './checkpoint-decisions.js';
 import { carriedFromPausedRun } from './execution/paused-run-carry.js';
+import { stageApprovalRecovery } from './approval-recovery.js';
 
 /** Fixed grace for the garbage-collection half — generous against any
  *  crash-window or in-flight pause write (checkpoint → raise → anchor
  *  append all happen within one request). NOT the staleness guard's
  *  knob: garbage rows are unconsumable regardless of approval policy. */
 export const GARBAGE_GRACE_MS = 24 * 3_600_000;
+
+/** D-410 ruling 22 — a colleague's hold older than the longest a check may wait, and a day: its ask was lost. */
+export const COLLEAGUE_HOLD_OUTLIVED_MS = OWNER_CHECK_PERSON_HOURS_MAX * 3_600_000 + GARBAGE_GRACE_MS;
+
+/** D-410 slice 10 — a hold for its time (Notify first) older than the longest an item waits, and a day: its item was
+ *  lost. */
+export const NOTIFY_FIRST_HOLD_OUTLIVED_MS = AI_AUTOMATION_NOTIFY_FIRST_LONGEST_WAIT_MS + GARBAGE_GRACE_MS;
 
 export interface CheckpointRetentionConfig {
   /** Days an `awaiting_approval` checkpoint may sit unanswered before
@@ -121,6 +133,7 @@ export interface CheckpointRetentionAskHooks {
 export interface CheckpointRetentionDeps {
   checkpointStore: CheckpointStore;
   auditLog: AuditLogStore;
+  commitStore?: Pick<CommitStore, 'listByRun'> | undefined;
   /** Raw-op checkpoints intentionally have no run anchor. Their operation
    * receipt is therefore the liveness/terminal authority for retention. */
   gatedActionStore?: Pick<
@@ -153,6 +166,7 @@ export interface CheckpointRetentionResult {
   /** Awaiting runs the staleness guard expired (ask cancelled, anchor
    *  retired `'failed'`/`RECIPE_APPROVAL_TIMEOUT`, checkpoint deleted). */
   expired: number;
+  recoverable_run_ids?: string[];
   /** Orphaned / terminal / superseded rows deleted past the grace. */
   garbage_collected: number;
   /** Rows left for the answer path: the ask is `answered` (a real
@@ -190,6 +204,7 @@ export const createCheckpointRetention = (
     checkpoint: Checkpoint,
     staleAfterDays: number,
     nowMs: number,
+    recovery?: Record<string, unknown>,
   ): AuditEntry => {
     const staleError: RecipeError = {
       error_id: `preflight-stale-${nowMs.toString(36)}-${checkpoint.run_id}`,
@@ -197,8 +212,8 @@ export const createCheckpointRetention = (
       message:
         `Preflight approval at step '${checkpoint.gated_step_id}' was not `
           + `answered within ${staleAfterDays} day${staleAfterDays === 1 ? '' : 's'} `
-          + `— the staleness guard expired the paused run. Re-run the recipe `
-          + `to try again.`,
+          + (recovery ? '— the approval expired before the held action started.'
+            : '— the staleness guard expired the paused run. Re-run the recipe to try again.'),
       severity: 'error',
       source: {
         // D-182 §8 — this builder runs ONLY for a recipe checkpoint (a raw-op
@@ -214,6 +229,7 @@ export const createCheckpointRetention = (
         checkpoint_id: checkpoint.checkpoint_id,
         ...(anchor.ask_id !== undefined ? { ask_id: anchor.ask_id } : {}),
         stale_after_days: staleAfterDays,
+        ...recovery,
       },
       timestamp: new Date(nowMs).toISOString(),
       retryable: false,
@@ -351,6 +367,13 @@ export const createCheckpointRetention = (
       failed: 0,
       duration_ms: 0,
     };
+    const recordRecipeExpiry = (runId: string, error: RecipeError): void => {
+      result.expired++;
+      const recoveryDeadline = error.details?.recovery_expires_at;
+      if (typeof recoveryDeadline === 'number' && recoveryDeadline > start) {
+        (result.recoverable_run_ids ??= []).push(runId);
+      }
+    };
 
     let checkpoints: Checkpoint[];
     try {
@@ -375,6 +398,65 @@ export const createCheckpointRetention = (
         continue;
       }
 
+      // D-410 ruling 22 — a call held for a colleague's yes lives as long as their ask: it lapses, and the colleague's
+      // sweep continues the call, which ends the hold. Only one that outlived the longest wait and a day's grace (its
+      // ask lost) is cleared here, as an approval that expired.
+      if (checkpoint.raw_op?.waiting_for === 'colleague') {
+        if (age < COLLEAGUE_HOLD_OUTLIVED_MS) continue;
+        try {
+          await deps.checkpointStore.delete(checkpoint.checkpoint_id);
+          result.expired++;
+        } catch (e) {
+          console.warn(`[checkpoint-retention] a colleague's hold was not cleared (${checkpoint.checkpoint_id}): `
+            + (e instanceof Error ? e.message : String(e)));
+          result.failed++;
+          continue;
+        }
+        try {
+          await deps.onRawOpExpired?.(checkpoint);
+        } catch {
+          // The expiry is already durable; telling the chat is advisory.
+        }
+        continue;
+      }
+      // D-410 slice 10 — a call held for its time (Notify first): its automation lets it go, or has it ask. While it
+      // waits for its time its receipt points at no ask, and only one that outlived the longest wait and a day's grace
+      // (its item lost) is cleared here, its receipt with it, as an approval nobody answered. One that asks instead is
+      // any raw hold, below.
+      if (checkpoint.raw_op?.waiting_for === 'notify_first' && deps.gatedActionStore !== undefined) {
+        try {
+          const action = await deps.gatedActionStore.getByCheckpoint(checkpoint.checkpoint_id);
+          if (action === null || action.current_ask_id === undefined) {
+            if (age < NOTIFY_FIRST_HOLD_OUTLIVED_MS) continue;
+            // A go has claimed it: the go settles it.
+            if (action?.status === 'dispatching') {
+              result.deferred++;
+              continue;
+            }
+            if (action !== null && !isGatedActionTerminal(action.status)) {
+              await deps.gatedActionStore.finish(action.action_ref, {
+                status: 'cancelled',
+                status_message: 'Its time never came: what it waited on was lost, and nothing ran.',
+                result: { code: 'RECIPE_APPROVAL_TIMEOUT', checkpoint_id: checkpoint.checkpoint_id, op_id: checkpoint.raw_op.op_id },
+                observed: { items: 1, succeeded: 0, failed: 0 },
+              });
+            }
+            await deps.checkpointStore.delete(checkpoint.checkpoint_id);
+            result.expired++;
+            try {
+              await deps.onRawOpExpired?.(checkpoint);
+            } catch {
+              // The expiry is already durable; telling the chat is advisory.
+            }
+            continue;
+          }
+        } catch (e) {
+          console.warn(`[checkpoint-retention] a hold for its time was not cleared (${checkpoint.checkpoint_id}): `
+            + (e instanceof Error ? e.message : String(e)));
+          result.failed++;
+          continue;
+        }
+      }
       // A recipe-less raw operation deliberately has no AuditEntry anchor.
       // Its exact operation receipt plus notification ask are the lifecycle
       // authorities; classifying `anchor === null` as generic garbage would
@@ -545,7 +627,6 @@ export const createCheckpointRetention = (
             result.deferred++;
             return;
           }
-          const age = start - checkpoint.created_at;
           let anchor: AuditEntry | null;
           try {
             anchor = await deps.auditLog.get(checkpoint.run_id);
@@ -557,6 +638,9 @@ export const createCheckpointRetention = (
             result.failed++;
             return;
           }
+          const activatedAt = checkpoint.approval_recovery && anchor?.checkpoint_id === checkpoint.checkpoint_id
+            ? anchor.started_at : checkpoint.created_at;
+          const age = start - activatedAt;
 
           // Crash recovery for the only split durability window in recipe expiry:
           // audit append succeeded, receipt settlement or checkpoint delete did
@@ -568,7 +652,7 @@ export const createCheckpointRetention = (
               try {
                 await settleExpiredGatedAction(checkpoint, priorTimeout);
                 await deps.checkpointStore.delete(checkpoint.checkpoint_id);
-                result.expired++;
+                recordRecipeExpiry(checkpoint.run_id, priorTimeout);
                 try {
                   await deps.onExpired?.(anchor);
                 } catch {
@@ -741,11 +825,13 @@ export const createCheckpointRetention = (
               result.deferred++;
               return;
             }
+            const recovery = await stageApprovalRecovery(deps, anchor, checkpoint, gatedAction, start);
             const terminalEntry = buildExpiryEntry(
               anchor,
               checkpoint,
               cfg.staleAfterDays as number,
               start,
+              recovery,
             );
             await deps.auditLog.append(terminalEntry);
             await settleExpiredGatedAction(
@@ -754,7 +840,7 @@ export const createCheckpointRetention = (
               gatedAction,
             );
             await deps.checkpointStore.delete(checkpoint.checkpoint_id);
-            result.expired++;
+            recordRecipeExpiry(checkpoint.run_id, terminalEntry.errors![0]!);
             // D-402 slice C (§8.3) — a trial that expired at its hold: its saved test hears it ended.
             if (checkpoint.trial === true) browserTrials.endedAtHold(checkpoint.run_id);
             try {

@@ -519,7 +519,7 @@ describe('D-341 — the plan store keeps the card\'s label with its hold', () =>
     expect((await plans.get('plan-1'))!.hold).toEqual({ run_id: 'run-1', always_allow: ALWAYS, always_allow_note: ALWAYS_NOTE });
     // A card re-sent to a conversation that missed it (`planProposedEventOf`) offers it too.
     expect(planProposedEventOf((await plans.get('plan-1'))!))
-      .toMatchObject({ held: true, always_allow: ALWAYS, always_allow_note: ALWAYS_NOTE });
+      .toMatchObject({ held: true, hold_run_id: 'run-1', always_allow: ALWAYS, always_allow_note: ALWAYS_NOTE });
     expect((await plans.unlinkHold!('plan-1', 'run-1'))!.hold).toBeUndefined();
     expect(db.prepare('SELECT hold_always_allow, hold_always_allow_note FROM chat_plans').get())
       .toEqual({ hold_always_allow: null, hold_always_allow_note: null });
@@ -532,5 +532,64 @@ describe('D-341 — the plan store keeps the card\'s label with its hold', () =>
     ensureChatSchema(db);
     const columns = (db.prepare('PRAGMA table_info(chat_plans)').all() as Array<{ name: string }>).map((c) => c.name);
     expect(columns).toEqual(expect.arrayContaining(['hold_always_allow', 'hold_always_allow_note']));
+  });
+});
+
+describe('D-410 slice 1a — inside an AI automation, its cell decides the chat\'s Tier-1 writes', () => {
+  /** A run the host started for an automation's dish. `auto_on`: the owner switched Auto on; without it the automation
+   *  rehearses, and every action ranked 2 or more asks (slice 4a). */
+  const automation = (grid: Record<string, unknown>, auto_on?: true) => (_session_id: string, _turn_id: string): ExecutionSource => ({
+    channel: 'reactive', actor: 'system', event_kind: 'mail.received', source_recipe: 'recued-core/desk',
+    ai_automation: { automation_id: 'dsh_desk', incident_rank: 'routine', grid, ...(auto_on ? { auto_on } : {}) },
+  }) as ExecutionSource;
+  /** A note: it declares no terms, so it ranks 4 (§3.4, 6). A task the owner alone sees creates inside Recued (rank 2). */
+  const NOTE = { kind: 'note', title: 'Gas bill paid by card' };
+
+  it('an asking cell holds the write and offers nothing standing; the decision is logged', async () => {
+    const f = fixture();
+    const held = await f.dispatch('turn-1', automation({ preset: 'balanced' }, true), NOTE);
+    expect(held).toMatchObject({ ok: false, reason: 'awaiting_approval' });
+    expect(f.calls).toHaveLength(0);
+    const [ask] = await f.open();
+    expect(ask!.options.map((option) => option.label)).toEqual(['Approve', 'Deny']);
+    const [row] = await f.activities('ai_automation_grid');
+    expect(JSON.parse(row!.detail ?? '{}')).toMatchObject({
+      verdict: 'ask', grid: { automation_id: 'dsh_desk', incident_rank: 'routine', action_rank: 4, cell: 'ask_until_learned' },
+    });
+  });
+
+  it('a Not allowed cell refuses it before any ask; the same write from a scheduled prompt is held as before', async () => {
+    const f = fixture();
+    const routine = ['auto', 'auto', 'auto', 'not_allowed', 'ask_every_time'];
+    const cells = { routine, normal: routine, important: routine, critical: routine };
+    const refused = await f.dispatch('turn-1', automation({ preset: 'custom', cells }), NOTE);
+    expect(refused).toMatchObject({ ok: false, reason: 'channel_denied' });
+    expect((refused as { detail?: string }).detail).toContain('cell: Not allowed, from Custom');
+    expect(await f.open()).toHaveLength(0);
+    expect(f.calls).toHaveLength(0);
+    expect(await f.dispatch('turn-2', scheduled('ps_1:3:100'), NOTE)).toMatchObject({ ok: false, reason: 'awaiting_approval' });
+  });
+
+  it('D-410 slice 4a — a task only the owner sees ranks 2; in rehearsal its Auto cell asks, with Auto on it runs', async () => {
+    const f = fixture();
+    // Ranked by the kernel op the tool runs (`tier1ToolTerms`): creating a task inside Recued, rank 2.
+    const held = await f.dispatch('turn-1', automation({ preset: 'balanced' }));
+    expect(held).toMatchObject({ ok: false, reason: 'awaiting_approval' });
+    expect(f.calls).toHaveLength(0);
+    const [row] = await f.activities('ai_automation_grid');
+    const decided = JSON.parse(row!.detail ?? '{}') as { verdict: string; grid: Record<string, unknown> };
+    expect(decided).toMatchObject({
+      verdict: 'ask',
+      grid: { action_rank: 2, cell: 'auto', action: 'ask', rehearsal: true, by_preset: { balanced: 'auto' } },
+    });
+    // Each preset's cell, so the log compares them with no model call (§15.5).
+    expect(Object.keys(decided.grid.by_preset as object).sort()).toEqual(['balanced', 'cautious', 'hands_off']);
+
+    // The owner switched Auto on: the same cell runs another task, and nothing more is asked. (The same task would be
+    // the ask still out for it: approving that later would run it twice.)
+    const ran = await f.dispatch('turn-2', automation({ preset: 'balanced' }, true), { kind: 'task', title: 'Pay the water bill' });
+    expect(ran).toMatchObject({ ok: true });
+    expect(f.calls).toHaveLength(1);
+    expect(await f.open()).toHaveLength(1);
   });
 });

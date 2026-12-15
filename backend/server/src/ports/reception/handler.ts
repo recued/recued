@@ -49,16 +49,26 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  RECEPTION_AVAILABILITY_POLL_PATH,
+  RECEPTION_FORM_CORRECTION_PATH,
+  RECEPTION_INTAKE_DETAILS_PATH,
   RECEPTION_EVENT_PLATFORM,
+  RECEPTION_FILE_DOWNLOAD_PATH,
+  RECEPTION_PROCEDURE_ACKNOWLEDGMENT_PATH,
+  RECEPTION_CALENDAR_BUSY_PATH,
+  RECEPTION_TASK_HANDOFF_PATH,
   RECEPTION_IP_BLOCKED_REJECTION_REASON,
   RECEPTION_PAGE_SINGLETON_ENDPOINT_ID,
   RECEPTION_PAGE_STATIC_PATH_PREFIX,
+  QUOTE_COMPLETION_DELIVERABLE_LIMIT,
+  isDocumentChecklistEndpoint,
   RpcError,
   type ReceptionAccessAction,
   type ReceptionAccessOutcome,
   type ReceptionEndpointKind,
   type TrustFooterDeploymentMode,
 } from '@recued/contracts';
+import { checklistHref, serveDocumentChecklist } from './handlers/document-checklist.js';
 import type { WarehouseEventBus } from '@recued/warehouse-events';
 import { receptionSourceKey } from '../../watch/source-registry.js';
 import { writeJson } from '../common/respond.js';
@@ -76,10 +86,12 @@ import { RECEPTION_KIND_HANDLERS } from './handlers/index.js';
 import { createReceptionPagePacketHandler } from './handlers/reception-page.js';
 import {
   createSchedulingLinkPacketHandler,
-  type SchedulingCalendarEventsReader,
   type SchedulingFormNonceStore,
 } from './handlers/scheduling-link.js';
+import type { SchedulingCalendarEventsReader } from './scheduling-calendar-reader.js';
 import { createSchedulingLinkBookHandler } from './handlers/scheduling-link-book.js';
+import { createBookingWaitlistHandlers, RECEPTION_BOOKING_OFFER_ACCESS_ID } from './handlers/booking-waitlist.js';
+import { RECEPTION_BOOKING_OFFER_PATH, type ReceptionBookingWaitlist } from '../../reception-booking-waitlist.js';
 import {
   createIntakeFormPacketHandler,
   createIntakeFormSubmitHandler,
@@ -88,6 +100,9 @@ import {
   type IntakeFormTurnedAwayEvent,
   type ResolveIntakeFormRecipePair,
 } from './handlers/intake-form.js';
+import { CHOOSE_INTAKE_REQUEST_TYPE_PARAM, INTAKE_DRAFT_PARAM, SAVE_INTAKE_DRAFT_PARAM } from './handlers/intake-form-render.js';
+import type { IntakeDraftStore } from '../../storage/reception-intake-drafts.js';
+import type { IntakeAttachmentStorage } from './handlers/intake-form-attachment.js';
 import {
   createDropLinkPacketHandler,
   createDropLinkUploadHandler,
@@ -132,7 +147,25 @@ import {
   createReceptionLookupHandler,
   parseLookupSecretFromPath,
 } from './handlers/lookup.js';
+import { createBookingIntakeHandler } from './handlers/booking-intake.js';
+import { RECEPTION_BOOKING_INTAKE_ACCESS_ID, RECEPTION_BOOKING_INTAKE_PATH, type ReceptionBookingIntake } from './booking-intake.js';
 import { RECEPTION_LOOKUP_PATH } from './handlers/visitor-lookup-mint.js';
+import type { CalendarBusyShares } from '../../calendar-busy-share.js';
+import { createCalendarBusyHandler, RECEPTION_CALENDAR_BUSY_ACCESS_ID } from './handlers/calendar-busy.js';
+import type { FileDownloadLinks } from '../../file-download-links.js';
+import { createFileDownloadHandler, RECEPTION_FILE_DOWNLOAD_ACCESS_ID } from './handlers/file-download.js';
+import type { ProcedureAcknowledgments } from '../../procedure-acknowledgments.js';
+import { createProcedureAcknowledgmentHandler, RECEPTION_PROCEDURE_ACKNOWLEDGMENT_ACCESS_ID } from './handlers/procedure-acknowledgment.js';
+import { createQuoteCompletionDownloadHandler, type QuoteCompletionLinkFiles } from './handlers/quote-completion-download.js';
+import type { TaskHandoffs } from '../../task-handoffs.js';
+import { createTaskHandoffHandler, RECEPTION_TASK_HANDOFF_ACCESS_ID } from './handlers/task-handoff.js';
+import type { FormResponseCorrections } from '../../form-response-corrections.js';
+import { createFormCorrectionHandler, RECEPTION_FORM_CORRECTION_ACCESS_ID } from './handlers/form-correction.js';
+import { createIntakeDetailsHandler, RECEPTION_INTAKE_DETAILS_ACCESS_ID } from './handlers/intake-details.js';
+import type { ReceptionAvailabilityPolls } from '../../reception-availability-poll.js';
+import { createAvailabilityPollHandler, RECEPTION_POLL_ACCESS_ID } from './handlers/availability-poll.js';
+import { RECEPTION_SESSION_SIGNUP_PATH, type ReceptionSessionSignups } from '../../reception-session-signup.js';
+import { createSessionSignupHandler, RECEPTION_SESSION_SIGNUP_ACCESS_ID } from './handlers/session-signup.js';
 
 /** D-149 § A.2 — canonical Reception health-probe path. */
 export const RECEPTION_HEALTH_PATH = '/reception/_health' as const;
@@ -161,6 +194,16 @@ const ENDPOINT_KIND_TO_PACKET_KIND: Record<ReceptionEndpointKind, ReceptionPacke
 };
 
 export interface ReceptionPortHandlerDeps {
+  readonly fileDownloadLinks?: FileDownloadLinks;
+  readonly procedureAcknowledgments?: ProcedureAcknowledgments;
+  readonly calendarBusyShares?: CalendarBusyShares;
+  readonly taskHandoffs?: TaskHandoffs;
+  readonly availabilityPolls?: ReceptionAvailabilityPolls;
+  readonly sessionSignups?: ReceptionSessionSignups;
+  readonly bookingWaitlist?: ReceptionBookingWaitlist;
+  readonly formCorrections?: FormResponseCorrections;
+  readonly intakeDetails?: import('../../reception-intake-details.js').IntakeDetails;
+  readonly bookingIntake?: ReceptionBookingIntake;
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getCache: () => ReceptionRegistryCache;
   readonly getRateLimiter: () => ReceptionRateLimiter;
@@ -193,6 +236,8 @@ export interface ReceptionPortHandlerDeps {
    *  503 stub. */
   readonly getIntakeFormSubmissionStore?: () => FormSubmissionStore;
   readonly getIntakeFormNonceStore?: () => IntakeFormNonceStore;
+  readonly intakeFormDrafts?: IntakeDraftStore;
+  readonly intakeAttachmentStorage?: IntakeAttachmentStorage;
   /** D-200 Slice 6g.2 — optional source-checked pair resolver. Absent keeps
    * the generic D-149 intake path; stale configured pairs fail closed. */
   readonly resolveIntakeFormRecipePair?: ResolveIntakeFormRecipePair;
@@ -220,6 +265,8 @@ export interface ReceptionPortHandlerDeps {
    *  Drop-PII key derives from the reception sub-DEK via
    *  `deriveDropBlobPiiKeyFromSubDek`. */
   readonly getDropBlobStore?: () => DropBlobStore;
+  readonly canReceiveDocumentUpload?: (endpoint_id: string) => boolean;
+  readonly documentChecklists?: Parameters<typeof serveDocumentChecklist>[0]['uploads'];
   /** D-172 P1 — unified CAS for uploaded file bytes. */
   readonly getBlobStore?: () => import('../../storage/blob-store.js').BlobStore;
   readonly getDropLinkNonceStore?: () => DropLinkNonceStore;
@@ -246,6 +293,9 @@ export interface ReceptionPortHandlerDeps {
   readonly getApprovalLinkNonceStore?: () => ApprovalLinkNonceStore;
   readonly getApprovalIntentPiiKey?: () => Uint8Array;
   readonly checkQuoteCompletionLink?: (config: import('@recued/contracts').ApprovalLinkConfig, endpointId: string) => string | null;
+  readonly getQuoteCompletionFiles?: () => QuoteCompletionLinkFiles;
+  readonly getPurchaseReviewFiles?: () => QuoteCompletionLinkFiles;
+  readonly checkPurchaseReviewLink?: (config: import('@recued/contracts').ApprovalLinkConfig, endpointId: string) => string | null;
   readonly checkQuoteSignoffLink?: (config: import('@recued/contracts').ApprovalLinkConfig, endpointId: string) => string | null;
   /** D-149 P9 § A.5.6 — status_link dependencies. Both are required
    *  for the kind's GET render (HTML + JSON polling) to be live; when
@@ -317,9 +367,7 @@ const parsePath = (
   endpoint_id: string | null;
   action: string | null;
   /** Path segments AFTER the first action segment. Empty for every kind
-   *  except the drop_link resumable sub-tree (`…/uploads/<upload_id>[/…]`),
-   *  which the dispatcher parses further (D-172 step 5a). Other kinds keep
-   *  consulting `action` alone, so their routing is unchanged. */
+   *  except the resumable drop and completion download subroutes. */
   action_rest: readonly string[];
 } | null => {
   // The bare `/reception/` or `/reception` route maps to `reception_page`
@@ -388,8 +436,7 @@ const extractBearer = (req: IncomingMessage, url: URL): string | null => {
   return null;
 };
 
-/** Redact `?t=` from the URL the access log writes. Per § A.16
- *  visitor PII contract: tokens never appear in the operational log. */
+/** Keep the public bearer and private resume token out of the access log. */
 const redactUrl = (rawUrl: string): string => {
   const idx = rawUrl.indexOf('?');
   if (idx < 0) return rawUrl;
@@ -397,6 +444,7 @@ const redactUrl = (rawUrl: string): string => {
   const query = rawUrl.slice(idx + 1);
   const params = new URLSearchParams(query);
   params.delete('t');
+  params.delete(INTAKE_DRAFT_PARAM);
   const out = params.toString();
   return out.length === 0 ? path : `${path}?${out}`;
 };
@@ -460,7 +508,8 @@ const writeGoneResponse = (
   res: ServerResponse,
   route: NonNullable<ReturnType<typeof parsePath>>,
 ): void => {
-  const isPageVisit = req.method === 'GET' && route.action === null && route.action_rest.length === 0;
+  const isPageVisit = req.method === 'GET' && route.action_rest.length === 0
+    && (route.action === null || route.kind === 'drop_link' && route.action === 'checklist');
   const isApprovalRequest = route.kind === 'approval_link' && (req.method === 'GET' || req.method === 'POST');
   const acceptsHtml = req.headers.accept?.split(',').some(value => {
     const [media, ...parameters] = value.trim().split(';');
@@ -555,6 +604,7 @@ export const createReceptionPortHandler = (
           runReschedule: (input) => deps.getReceptionManageRescheduleRunner!().run(input),
           now: deps.now,
           trustForwardedProto: deps.trustForwardedFor === true,
+          ...(deps.bookingWaitlist ? { bookingHolds: deps.bookingWaitlist.busy } : {}),
         })
       : null;
 
@@ -573,12 +623,28 @@ export const createReceptionPortHandler = (
         getCalendarReader: deps.getSchedulingCalendarReader!,
         getFormNonceStore: deps.getSchedulingFormNonceStore!,
         now: deps.now,
+        ...(deps.bookingWaitlist ? { waitlist: deps.bookingWaitlist } : {}),
         ...(deps.receptionDeploymentMode !== undefined
           ? { receptionDeploymentMode: deps.receptionDeploymentMode }
           : {}),
       })
     : null;
 
+  const emitMutationArrival = (
+    kind: ReceptionEndpointKind, action: ReceptionAccessAction, endpointId: string | null, at: number,
+  ): void => {
+    if (!deps.warehouseBus || action === 'view') return;
+    try {
+      deps.warehouseBus.emit({
+        platform: RECEPTION_EVENT_PLATFORM, slug: kind,
+        entity_type: 'request', event_kind: 'created', record_id: randomUUID(), at,
+        record: { endpoint_id: endpointId, kind, action },
+      });
+      deps.markSourceEvent?.(receptionSourceKey(kind), at);
+    } catch {
+      // The access log and request handling are independent of watch subscribers.
+    }
+  };
   const schedulingBookHandler =
     schedulingDepsReady &&
     deps.getIntakeFormSubmissionPiiKey !== undefined &&
@@ -594,6 +660,9 @@ export const createReceptionPortHandler = (
           getFormSubmissionPiiKey: deps.getIntakeFormSubmissionPiiKey,
           auditLog: deps.auditLog,
           now: deps.now,
+          ...(deps.bookingWaitlist ? { waitlist: deps.bookingWaitlist } : {}),
+          bookingIntakePath: deps.bookingIntake?.issue,
+          onWaitlistBooking: (id, at) => emitMutationArrival('scheduling_link', 'submit', id, at),
           ...(deps.receptionDeploymentMode !== undefined
             ? { receptionDeploymentMode: deps.receptionDeploymentMode }
             : {}),
@@ -603,6 +672,13 @@ export const createReceptionPortHandler = (
             : {}),
         })
       : null;
+  const bookingWaitlistHandlers = deps.bookingWaitlist && schedulingBookHandler && deps.getSchedulingFormNonceStore
+    ? createBookingWaitlistHandlers({
+        waitlist: deps.bookingWaitlist, getStore: deps.getStore, getPepper: deps.getPepper,
+        getFormNonceStore: deps.getSchedulingFormNonceStore, book: schedulingBookHandler,
+        trustProxy: deps.trustForwardedFor === true, now: deps.now,
+      })
+    : null;
 
   // D-149 P6 § A.5.3 — intake_form GET render + POST submit handlers.
   // Both are deps-bound when the substrate-side stores are wired. When
@@ -638,6 +714,10 @@ export const createReceptionPortHandler = (
     ? createIntakeFormPacketHandler({
         getStore: deps.getStore,
         getFormNonceStore: deps.getIntakeFormNonceStore!,
+        canReceiveAttachment: deps.intakeAttachmentStorage !== undefined && intakeFormPostReady,
+        ...(intakeFormPostReady && deps.intakeFormDrafts
+          ? { draftAccess: { store: deps.intakeFormDrafts, getPepper: deps.getPepper } }
+          : {}),
         now: deps.now,
         ...(resolvePublicIntakeFormRecipePair
           ? { resolveRecipePair: resolvePublicIntakeFormRecipePair }
@@ -656,8 +736,11 @@ export const createReceptionPortHandler = (
         getSubmissionStore: deps.getIntakeFormSubmissionStore!,
         getFormNonceStore: deps.getIntakeFormNonceStore!,
         getFormSubmissionPiiKey: deps.getIntakeFormSubmissionPiiKey!,
+        ...(deps.intakeFormDrafts ? { drafts: deps.intakeFormDrafts } : {}),
+        ...(deps.intakeAttachmentStorage ? { attachmentStorage: deps.intakeAttachmentStorage } : {}),
         auditLog: deps.auditLog!,
         now: deps.now,
+        ...(deps.intakeDetails ? { issueIntakeDetails: deps.intakeDetails.issue } : {}),
         ...(resolvePublicIntakeFormRecipePair
           ? { resolveRecipePair: resolvePublicIntakeFormRecipePair }
           : {}),
@@ -715,6 +798,7 @@ export const createReceptionPortHandler = (
   const dropLinkGetHandler = dropLinkGetReady
     ? createDropLinkPacketHandler({
         getStore: deps.getStore,
+        ...(deps.canReceiveDocumentUpload ? { canReceiveDocumentUpload: deps.canReceiveDocumentUpload } : {}),
         getDropLinkNonceStore: deps.getDropLinkNonceStore!,
         now: deps.now,
         ...(deps.receptionDeploymentMode !== undefined
@@ -726,6 +810,7 @@ export const createReceptionPortHandler = (
   const dropLinkUploadHandler = dropLinkPostReady
     ? createDropLinkUploadHandler({
         getStore: deps.getStore,
+        ...(deps.canReceiveDocumentUpload ? { canReceiveDocumentUpload: deps.canReceiveDocumentUpload } : {}),
         getPepper: deps.getPepper,
         trustForwardedProto: deps.trustForwardedFor === true,
         getDropBlobStore: deps.getDropBlobStore!,
@@ -774,10 +859,21 @@ export const createReceptionPortHandler = (
     approvalLinkGetReady &&
     deps.getApprovalIntentPiiKey !== undefined &&
     deps.auditLog !== undefined;
+  const completionDownloadHandler = deps.getQuoteCompletionFiles || deps.getPurchaseReviewFiles ? createQuoteCompletionDownloadHandler({
+    ...(deps.getQuoteCompletionFiles ? { getQuoteCompletionFiles: deps.getQuoteCompletionFiles } : {}),
+    ...(deps.getPurchaseReviewFiles ? { getPurchaseReviewFiles: deps.getPurchaseReviewFiles } : {}),
+    getStore: deps.getStore,
+    getPepper: deps.getPepper,
+    now: deps.now,
+    isPaused: () => deps.isPaused?.() === true,
+  }) : null;
 
   const approvalLinkGetHandler = approvalLinkGetReady
     ? createApprovalLinkPacketHandler({
+        ...(deps.getPurchaseReviewFiles ? { getPurchaseReviewFiles: deps.getPurchaseReviewFiles } : {}),
+        ...(deps.checkPurchaseReviewLink ? { checkPurchaseReviewLink: deps.checkPurchaseReviewLink } : {}),
         ...(deps.checkQuoteCompletionLink ? { checkQuoteCompletionLink: deps.checkQuoteCompletionLink } : {}),
+        ...(deps.getQuoteCompletionFiles ? { getQuoteCompletionFiles: deps.getQuoteCompletionFiles } : {}),
         ...(deps.checkQuoteSignoffLink ? { checkQuoteSignoffLink: deps.checkQuoteSignoffLink } : {}),
         getStore: deps.getStore,
         getApprovalIntentStore: deps.getApprovalIntentStore!,
@@ -791,7 +887,10 @@ export const createReceptionPortHandler = (
 
   const approvalLinkConsumeHandler = approvalLinkPostReady
     ? createApprovalLinkConsumeHandler({
+        ...(deps.getPurchaseReviewFiles ? { getPurchaseReviewFiles: deps.getPurchaseReviewFiles } : {}),
+        ...(deps.checkPurchaseReviewLink ? { checkPurchaseReviewLink: deps.checkPurchaseReviewLink } : {}),
         ...(deps.checkQuoteCompletionLink ? { checkQuoteCompletionLink: deps.checkQuoteCompletionLink } : {}),
+        ...(deps.getQuoteCompletionFiles ? { getQuoteCompletionFiles: deps.getQuoteCompletionFiles } : {}),
         ...(deps.checkQuoteSignoffLink ? { checkQuoteSignoffLink: deps.checkQuoteSignoffLink } : {}),
         getStore: deps.getStore,
         getPepper: deps.getPepper,
@@ -826,6 +925,76 @@ export const createReceptionPortHandler = (
       })
     : null;
 
+  const pollHandler = deps.availabilityPolls
+    ? createAvailabilityPollHandler(deps.availabilityPolls, deps.now, deps.trustForwardedFor === true)
+    : null;
+  const sessionSignupHandler = deps.sessionSignups
+    ? createSessionSignupHandler(deps.sessionSignups, deps.trustForwardedFor === true)
+    : null;
+  const formCorrectionHandler = deps.formCorrections
+    ? createFormCorrectionHandler(deps.formCorrections, deps.now, deps.trustForwardedFor === true, deps.intakeAttachmentStorage)
+    : null;
+  const intakeDetailsHandler = deps.intakeDetails
+    ? createIntakeDetailsHandler(deps.intakeDetails, deps.now, deps.trustForwardedFor === true)
+    : null;
+  const calendarBusyHandler = deps.calendarBusyShares ? createCalendarBusyHandler(deps.calendarBusyShares, id => {
+    const now = deps.now();
+    const rate = deps.getRateLimiter().consumePostVerify({ endpoint_id: id, endpoint_kind: 'status_link', now });
+    return rate.ok ? undefined : Math.max(1, Math.ceil((rate.retry_after_at - now) / 1000));
+  }) : null;
+  const fileDownloadHandler = deps.fileDownloadLinks ? createFileDownloadHandler(deps.fileDownloadLinks, {
+    trustProxy: deps.trustForwardedFor === true,
+    isPaused: () => deps.isPaused?.() === true,
+    retryAfterSeconds: linkId => {
+      const now = deps.now();
+      // Apply Reception's file-transfer budget to each download link.
+      const rate = deps.getRateLimiter().consumePostVerify({ endpoint_id: linkId, endpoint_kind: 'drop_link', now });
+      return rate.ok ? undefined : Math.max(1, Math.ceil((rate.retry_after_at - now) / 1000));
+    },
+  }) : null;
+  const procedureAcknowledgmentHandler = deps.procedureAcknowledgments
+    ? createProcedureAcknowledgmentHandler(deps.procedureAcknowledgments, {
+      now: deps.now,
+      trustProxy: deps.trustForwardedFor === true,
+      isPaused: () => deps.isPaused?.() === true,
+      retryAfterSeconds: id => {
+        const now = deps.now();
+        const rate = deps.getRateLimiter().consumePostVerify({ endpoint_id: id, endpoint_kind: 'approval_link', now });
+        return rate.ok ? undefined : Math.max(1, Math.ceil((rate.retry_after_at - now) / 1000));
+      },
+    }) : null;
+  const taskHandoffHandler = deps.taskHandoffs ? createTaskHandoffHandler(deps.taskHandoffs, {
+    now: deps.now,
+    trustProxy: deps.trustForwardedFor === true,
+    isPaused: () => deps.isPaused?.() === true,
+    retryAfterSeconds: id => {
+      const now = deps.now();
+      const rate = deps.getRateLimiter().consumePostVerify({ endpoint_id: id, endpoint_kind: 'approval_link', now });
+      return rate.ok ? undefined : Math.max(1, Math.ceil((rate.retry_after_at - now) / 1000));
+    },
+  }) : null;
+  const bookingIntakeHandler = deps.bookingIntake && intakeFormGetHandler && intakeFormSubmitHandler
+    ? createBookingIntakeHandler({
+        intake: deps.bookingIntake, get: intakeFormGetHandler, submit: intakeFormSubmitHandler,
+        sourceIpHash: (req, endpointId) => hashSourceIpEndpointScoped(
+          clientIp(req, deps.trustForwardedFor === true), endpointId, deps.getPepper(),
+        ),
+      })
+    : null;
+  const credentialDoors = [
+    { path: RECEPTION_BOOKING_INTAKE_PATH, handler: bookingIntakeHandler, accessId: RECEPTION_BOOKING_INTAKE_ACCESS_ID },
+    { path: RECEPTION_MANAGE_PATH, handler: manageHandler, accessId: RECEPTION_MANAGE_ENDPOINT_ID },
+    { path: RECEPTION_AVAILABILITY_POLL_PATH, handler: pollHandler, accessId: RECEPTION_POLL_ACCESS_ID },
+    { path: RECEPTION_SESSION_SIGNUP_PATH, handler: sessionSignupHandler, accessId: RECEPTION_SESSION_SIGNUP_ACCESS_ID },
+    { path: RECEPTION_BOOKING_OFFER_PATH, handler: bookingWaitlistHandlers?.claim, accessId: RECEPTION_BOOKING_OFFER_ACCESS_ID },
+    { path: RECEPTION_FORM_CORRECTION_PATH, handler: formCorrectionHandler, accessId: RECEPTION_FORM_CORRECTION_ACCESS_ID },
+    { path: RECEPTION_INTAKE_DETAILS_PATH, handler: intakeDetailsHandler, accessId: RECEPTION_INTAKE_DETAILS_ACCESS_ID },
+    { path: RECEPTION_CALENDAR_BUSY_PATH, handler: calendarBusyHandler, accessId: RECEPTION_CALENDAR_BUSY_ACCESS_ID },
+    { path: RECEPTION_FILE_DOWNLOAD_PATH, handler: fileDownloadHandler, accessId: RECEPTION_FILE_DOWNLOAD_ACCESS_ID },
+    { path: RECEPTION_PROCEDURE_ACKNOWLEDGMENT_PATH, handler: procedureAcknowledgmentHandler, accessId: RECEPTION_PROCEDURE_ACKNOWLEDGMENT_ACCESS_ID },
+    { path: RECEPTION_TASK_HANDOFF_PATH, handler: taskHandoffHandler, accessId: RECEPTION_TASK_HANDOFF_ACCESS_ID },
+  ];
+
   return async (req, res) => {
     const rawUrl = req.url ?? '/';
     const [pathname] = rawUrl.split('?');
@@ -838,17 +1007,13 @@ export const createReceptionPortHandler = (
       return;
     }
     const isSellerClaimPath = pathname === RECEPTION_SELLER_CLAIM_PATH;
-    // D-210 Appendix B — `/reception/manage[/<secret>]` also carries a
-    // short-lived credential (the reschedule link). Anchored on `/` so it never
-    // swallows a hypothetical future `/reception/manage-*` sibling.
-    const isManagePath =
-      pathname === RECEPTION_MANAGE_PATH || pathname.startsWith(`${RECEPTION_MANAGE_PATH}/`);
+    const credentialDoor = credentialDoors.find(({ path }) => pathname === path || pathname.startsWith(`${path}/`));
     // D-240 — the viewback URL carries its credential in the PATH too, so it
     // takes the same no-store / no-referrer posture, and takes it here so an
     // outer gate rejecting before the handler still answers with it.
     const isLookupPath =
       pathname === RECEPTION_LOOKUP_PATH || pathname.startsWith(`${RECEPTION_LOOKUP_PATH}/`);
-    if (isSellerClaimPath || isManagePath || isLookupPath) {
+    if (isSellerClaimPath || isLookupPath || credentialDoor) {
       // This URL carries a short-lived claim credential. Keep the sensitive
       // response posture even when an outer gate rejects before the HTML
       // handler runs (including the server-pause gate immediately below).
@@ -950,21 +1115,16 @@ export const createReceptionPortHandler = (
       return;
     }
 
-    // D-210 Appendix B — the manage/reschedule link is a dedicated single-use
-    // credential surface (like `/reception/claim`), deliberately outside the
-    // ReceptionEndpointKind registry. Same gate order as the claim path: IP
-    // block → rate-limit → handler → access log. The URL carries the secret, so
-    // it runs BEFORE `parsePath` (it is not one of the six kinds). The handler
-    // returns the `{ action_taken, outcome }` the access log records, so a probe
-    // hammering spent/invalid links surfaces as `rejected` in the Abuse Inbox.
-    if (isManagePath) {
-      if (!manageHandler) {
+    // Apply IP blocking and rate limits before looking up the credential.
+    if (credentialDoor) {
+      const { path, handler, accessId } = credentialDoor;
+      if (!handler) {
         writeJson(res, 404, { error: { code: 'not_found' } });
         return;
       }
-      let managePepper: Buffer;
+      let pepper: Buffer;
       try {
-        managePepper = deps.getPepper();
+        pepper = deps.getPepper();
       } catch (err) {
         if (err instanceof RpcError) {
           writeJson(res, err.status ?? 503, { error: { code: err.code } });
@@ -972,62 +1132,58 @@ export const createReceptionPortHandler = (
         }
         throw err;
       }
-      const manageIp = clientIp(req, deps.trustForwardedFor === true);
-      const manageRateKey = hashSourceIpServerWide(manageIp, managePepper);
-      const manageSourceHash = hashSourceIpEndpointScoped(
-        manageIp,
-        RECEPTION_MANAGE_ENDPOINT_ID,
-        managePepper,
+      const ip = clientIp(req, deps.trustForwardedFor === true);
+      const rateKey = hashSourceIpServerWide(ip, pepper);
+      const sourceHash = hashSourceIpEndpointScoped(
+        ip,
+        accessId,
+        pepper,
       );
-      const manageNow = deps.now();
-      // The manage credential is in the PATH (`/reception/manage/<secret>`), not
-      // the `?t=` query `redactUrl` masks — so redact the path explicitly, else
-      // the live single-use link would sit in the access log in plaintext. The
-      // access log only needs "a manage request happened"; the secret is noise.
-      const manageUrlPathRedacted = `${RECEPTION_MANAGE_PATH}/<redacted>`;
-      if (isIpBlocked(deps, RECEPTION_MANAGE_ENDPOINT_ID, manageSourceHash)) {
+      const now = deps.now();
+      const safePath = `${path}/<redacted>`;
+      if (isIpBlocked(deps, accessId, sourceHash)) {
         writeAccessLog(deps, {
-          endpoint_id: RECEPTION_MANAGE_ENDPOINT_ID,
-          accessed_at: manageNow,
-          source_ip_hash: manageSourceHash,
+          endpoint_id: accessId,
+          accessed_at: now,
+          source_ip_hash: sourceHash,
           action_taken: 'reject',
           outcome: 'rejected',
-          url_path_redacted: manageUrlPathRedacted,
+          url_path_redacted: safePath,
           metadata: { rejection_reason: RECEPTION_IP_BLOCKED_REJECTION_REASON },
         });
         writeJson(res, 403, { error: { code: 'forbidden' } });
         return;
       }
-      const manageRate = deps.getRateLimiter().consumePreVerify({
-        source_ip_hash: manageRateKey,
+      const rate = deps.getRateLimiter().consumePreVerify({
+        source_ip_hash: rateKey,
         endpoint_kind: 'reception_page',
-        now: manageNow,
+        now,
       });
-      if (!manageRate.ok) {
+      if (!rate.ok) {
         writeAccessLog(deps, {
-          endpoint_id: RECEPTION_MANAGE_ENDPOINT_ID,
-          accessed_at: manageNow,
-          source_ip_hash: manageSourceHash,
+          endpoint_id: accessId,
+          accessed_at: now,
+          source_ip_hash: sourceHash,
           action_taken: 'rate_limited',
           outcome: 'rate_limited',
-          url_path_redacted: manageUrlPathRedacted,
+          url_path_redacted: safePath,
         });
         const retryAfterSeconds = Math.max(
           1,
-          Math.ceil((manageRate.retry_after_at - manageNow) / 1000),
+          Math.ceil((rate.retry_after_at - now) / 1000),
         );
         res.setHeader('Retry-After', String(retryAfterSeconds));
         writeJson(res, 429, { error: { code: 'rate_limited' } });
         return;
       }
-      const manageResult = await manageHandler(req, res);
+      const result = await handler(req, res);
       writeAccessLog(deps, {
-        endpoint_id: RECEPTION_MANAGE_ENDPOINT_ID,
-        accessed_at: manageNow,
-        source_ip_hash: manageSourceHash,
-        action_taken: manageResult.action_taken,
-        outcome: manageResult.outcome,
-        url_path_redacted: manageUrlPathRedacted,
+        endpoint_id: accessId,
+        accessed_at: now,
+        source_ip_hash: sourceHash,
+        action_taken: result.action_taken,
+        outcome: result.outcome,
+        url_path_redacted: safePath,
       });
       return;
     }
@@ -1308,6 +1464,10 @@ export const createReceptionPortHandler = (
         : null;
     const isResumableUpload = uploadRoute !== null;
     const isResumableAdmission = uploadRoute?.op === 'create' || uploadRoute?.op === 'nonce';
+    const checklistRoute = route.kind === 'drop_link' && route.action === 'checklist' && !route.action_rest.length;
+    const completionFileRoute = route.kind === 'approval_link' && route.action === 'files' && req.method === 'GET'
+      && route.action_rest.length === 1 && /^[1-9][0-9]?$/.test(route.action_rest[0]!)
+      && Number(route.action_rest[0]) <= QUOTE_COMPLETION_DELIVERABLE_LIMIT;
 
     // Per Must Hold I-10 — pre-verify rate limit FIRST. Resumable chunk/probe/
     // finalize/delete bypass it (upload_id capability + disk caps); admission runs
@@ -1316,6 +1476,7 @@ export const createReceptionPortHandler = (
       const preVerify = deps.getRateLimiter().consumePreVerify({
         source_ip_hash: rate_limit_ip_key,
         endpoint_kind: route.kind,
+        ...(checklistRoute ? { fileTransfer: 'checklist' } : completionFileRoute ? { fileTransfer: 'completion-files' } : {}),
         now,
       });
       if (!preVerify.ok) {
@@ -1337,7 +1498,8 @@ export const createReceptionPortHandler = (
     // Token presentation (approval_link uses form-field at POST time;
     // P8 wires the form parse. At P3 the approval-link GET surface
     // still rejects token-less requests at the handler skeleton).
-    const bearer = extractBearer(req, new URL(rawUrl, 'http://x'));
+    const endpointUrl = new URL(rawUrl, 'http://x');
+    const bearer = extractBearer(req, endpointUrl);
     if (!bearer) {
       writeAccessLog(deps, {
         endpoint_id: route.endpoint_id,
@@ -1473,7 +1635,7 @@ export const createReceptionPortHandler = (
     // 60 of the 50/day budget. The single-POST + every other kind still consume.
     if (!isResumableUpload) {
       const postVerify = deps.getRateLimiter().consumePostVerify({
-        endpoint_id: route.endpoint_id,
+        endpoint_id: completionFileRoute ? `${route.endpoint_id}:files` : route.endpoint_id,
         endpoint_kind: route.kind,
         now,
       });
@@ -1496,8 +1658,11 @@ export const createReceptionPortHandler = (
     // Write the access-log row + dispatch to per-kind handler. The
     // per-kind handler is responsible for any further auditing (e.g.,
     // approval-link consumption emits a separate D-120 signed row).
+    const viewingIntake = route.kind === 'intake_form'
+      && (endpointUrl.searchParams.get(SAVE_INTAKE_DRAFT_PARAM) === '1'
+        || endpointUrl.searchParams.get(CHOOSE_INTAKE_REQUEST_TYPE_PARAM) === '1');
     const action_taken: ReceptionAccessAction =
-      req.method === 'GET'
+      req.method === 'GET' || viewingIntake
         ? 'view'
         : route.kind === 'drop_link'
           ? 'upload'
@@ -1533,24 +1698,8 @@ export const createReceptionPortHandler = (
     // rings the doorbell (codex MEDIUM fold), while a 503-degraded
     // substrate still does (governance sees requests arriving while the
     // drain is down; the visitor's 503 is retriable).
-    const emitVerifiedMutationArrival = (): void => {
-      if (!deps.warehouseBus || action_taken === 'view') return;
-      try {
-        deps.warehouseBus.emit({
-          platform: RECEPTION_EVENT_PLATFORM,
-          slug: route.kind,
-          entity_type: 'request',
-          event_kind: 'created',
-          record_id: randomUUID(),
-          at: now,
-          record: { endpoint_id: route.endpoint_id, kind: route.kind, action: action_taken },
-        });
-        deps.markSourceEvent?.(receptionSourceKey(route.kind), now);
-      } catch {
-        // A bus-subscriber throw must never fail a visitor request —
-        // same best-effort posture as the access log.
-      }
-    };
+    const emitVerifiedMutationArrival = (endpointId = route.endpoint_id): void =>
+      emitMutationArrival(route.kind, action_taken, endpointId, now);
 
     const ctx: ReceptionEndpointContext = {
       endpoint_id: route.endpoint_id,
@@ -1558,14 +1707,12 @@ export const createReceptionPortHandler = (
       ...(cached.summary.expires_at !== null ? { expires_at: cached.summary.expires_at } : {}),
     };
 
-    // D-149 P5 § A.5.2 — scheduling_link gets a per-action dispatch.
-    // GET → slot-picker render; POST `/book` → booking submission.
-    // Other actions on `/reception/scheduling/<id>/<verb>` fall through
-    // to a 404 since the substrate ships only the single `book` verb
-    // at P5. When deps aren't yet wired we fall back to the kind-
-    // registry 503 stub so the substrate stays observably degraded
-    // rather than partially-live.
+    // Scheduling links serve availability, booking submissions and opt-in waitlists.
     if (route.kind === 'scheduling_link') {
+      if (req.method === 'POST' && route.action === 'waitlist' && route.action_rest.length === 0 && bookingWaitlistHandlers) {
+        await bookingWaitlistHandlers.join(req, res, route.endpoint_id);
+        return;
+      }
       if (req.method === 'POST' && route.action === 'book') {
         emitVerifiedMutationArrival();
         if (schedulingBookHandler) {
@@ -1636,6 +1783,27 @@ export const createReceptionPortHandler = (
     // matches). When deps aren't yet wired we fall back to the kind-
     // registry 503 stub.
     if (route.kind === 'drop_link') {
+      if (isDocumentChecklistEndpoint(cached.summary)) {
+        if (route.action === null && req.method === 'GET') {
+          res.statusCode = 303;
+          res.setHeader('Location', checklistHref(route.endpoint_id, bearer));
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Referrer-Policy', 'no-referrer');
+          res.end();
+        } else if (!checklistRoute) {
+          writeJson(res, 404, { error: { code: 'not_found' } });
+        } else if (deps.documentChecklists && deps.getDropLinkNonceStore && dropLinkUploadHandler) {
+          await serveDocumentChecklist({
+            req, res, endpoint: { ...ctx, endpoint_id: route.endpoint_id }, bearer, url: endpointUrl,
+            uploads: deps.documentChecklists, upload: dropLinkUploadHandler,
+            authority: deps, nonces: deps.getDropLinkNonceStore(), trustProxy: deps.trustForwardedFor === true,
+            uploadStarted: emitVerifiedMutationArrival,
+          });
+        } else {
+          writeJson(res, 503, { error: { code: 'not_configured' } });
+        }
+        return;
+      }
       // D-172 step 5a — resumable upload sub-tree
       // (`/reception/drop/<id>/uploads…`). Intercepted before the single-POST
       // 404 below. `uploadRoute` is non-null only when the upload service is
@@ -1682,11 +1850,15 @@ export const createReceptionPortHandler = (
     }
 
     // D-149 P8 § A.5.5 — approval_link gets per-method dispatch. GET
-    // → consent form render; POST → single-use consume. No verb
-    // segment — both flow through `/reception/approve/<endpoint_id>`.
+    // → consent form render; POST → single-use consume. Completion files
+    // use the same visitor authority under `…/<endpoint_id>/files/<number>`.
     // When deps aren't yet wired we fall back to the kind-registry
     // 503 stub.
     if (route.kind === 'approval_link') {
+      if (completionFileRoute && completionDownloadHandler) {
+        await completionDownloadHandler(req, res, route.endpoint_id, Number(route.action_rest[0]));
+        return;
+      }
       if (route.action !== null) {
         writeJson(res, 404, { error: { code: 'not_found' } });
         return;

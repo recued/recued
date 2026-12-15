@@ -131,8 +131,22 @@ export interface MountAsksPanelOptions {
     phase: AsksPanelState;
     asks: ReadonlyArray<ServerPendingAsk>;
     listError: string | null;
+    /** D-410 ruling 23, step 23f — asks shown here that closed unanswered with a reason for the owner, newest first. */
+    closed: ReadonlyArray<ClosedAsk>;
   }) => void;
 }
+
+/** D-410 ruling 23, step 23f — an ask this list showed that closed with no answer and a reason the owner is told
+ *  (`notification.ask_closed`'s `note`: "Replaced by a newer version."): it left the list, and the page says why. */
+export interface ClosedAsk {
+  readonly ask_id: string;
+  /** Its title, else the first line of its text. */
+  readonly title: string;
+  readonly note: string;
+}
+
+/** The most closed asks kept to say why: the newest. */
+const CLOSED_ASKS_KEPT = 3;
 
 export interface AsksPanelMount {
   /** Current panel state — primary surface for tests + host introspection. */
@@ -159,6 +173,12 @@ export interface AsksPanelMount {
   submitAnswer(askId: string, optionId: string, note?: string): Promise<void>;
   /** An answer write has been issued and has not acknowledged yet. */
   hasInFlightWork(): boolean;
+  /** D-410 slice 4a, part 2 — asks the server withdrew (a case taken over), kept out of the list as an answered ask
+   *  is: until a list read no longer returns them, so a read that fails or answers late cannot bring them back. */
+  retire(askIds: ReadonlyArray<string>): void;
+  /** D-410 ruling 23, step 23f — the asks that closed while shown, with why, newest first; and the owner's Dismiss. */
+  getClosed(): ReadonlyArray<ClosedAsk>;
+  dismissClosed(): void;
   /** Tear down the panel DOM + remove the broadcast subscription.
    *  Idempotent. */
   dispose(): void;
@@ -241,12 +261,25 @@ export const mountAsksPanel = (
     root.appendChild(line);
   };
 
+  // D-410 ruling 23, step 23f — asks that closed while shown, with the reason the owner is told.
+  let closed: ReadonlyArray<ClosedAsk> = [];
   const notifyChange = (): void => {
     opts.onChange?.({
       phase: state.phase,
       asks: state.asks,
       listError: state.listError,
+      closed,
     });
+  };
+  /** An ask shown here closed with a reason (`note`): kept to say why, the newest few. One not shown says nothing. */
+  const noteClosed = (event: { readonly ask_id?: unknown; readonly note?: unknown }): void => {
+    const note = typeof event.note === 'string' ? event.note.trim() : '';
+    const ask = note === '' ? undefined : state.asks.find((candidate) => candidate.ask_id === event.ask_id);
+    if (ask === undefined) return;
+    const title = ask.title?.trim() || ask.text.split('\n')[0]?.trim() || 'An approval';
+    closed = [{ ask_id: ask.ask_id, title, note }, ...closed.filter((entry) => entry.ask_id !== ask.ask_id)]
+      .slice(0, CLOSED_ASKS_KEPT);
+    notifyChange();
   };
 
   const render = (): void => {
@@ -416,10 +449,34 @@ export const mountAsksPanel = (
         void doRefresh();
       }),
     );
+    // D-410 slice 10, part 3 — an ask listed with no notice anywhere is read the same way.
     unsubscribes.push(
-      opts.subscribe('notification.ask_closed', () => {
+      opts.subscribe('notification.ask_listed', () => {
         if (disposed) return;
         void doRefresh();
+      }),
+    );
+    unsubscribes.push(
+      opts.subscribe('notification.ask_closed', (event) => {
+        if (disposed) return;
+        noteClosed(event);
+        void doRefresh();
+      }),
+    );
+    // D-410 ruling 19 — the AI's advice on an open ask was read: the list carries it.
+    unsubscribes.push(
+      opts.subscribe('notification.ask_advice', () => {
+        if (disposed) return;
+        void doRefresh();
+      }),
+    );
+    // D-410 part 5b — an ask in an AI automation's case shows the case as it stands: whose it is, its Chat. A case taken
+    // over in its Chat with nothing waiting in it closes no ask, so only its own change says so: re-read the list when an
+    // ask listed is in that case. Any other case's change, on every email an automation answers, reads nothing.
+    unsubscribes.push(
+      opts.subscribe('ai_automation.case_changed', (event) => {
+        if (disposed) return;
+        if (state.asks.some((ask) => ask.ai_automation?.case_id === event.case_id)) void doRefresh();
       }),
     );
   }
@@ -442,6 +499,19 @@ export const mountAsksPanel = (
       await doRefresh();
     },
     hasInFlightWork: () => answersInFlight > 0,
+    retire: (askIds) => {
+      if (disposed || askIds.length === 0) return;
+      for (const id of askIds) acknowledgedAskIds.add(id);
+      state = { ...state, asks: state.asks.filter((ask) => !acknowledgedAskIds.has(ask.ask_id)) };
+      render();
+      notifyChange();
+    },
+    getClosed: () => closed,
+    dismissClosed: () => {
+      if (closed.length === 0) return;
+      closed = [];
+      notifyChange();
+    },
     dispose: () => {
       if (disposed) return;
       disposed = true;

@@ -44,6 +44,7 @@ import {
 } from '../composition/bin/wire-inbound-email-answer.js';
 import { createMailFactAnnouncer } from '../mail-facts/announcer.js';
 import { createMailChatDoorStore, type MailChatDoorStore } from '../storage/mail-chat-door-store.js';
+import { createMailCheckerPinStore, type MailCheckerPinStore } from '../storage/mail-checker-pin-store.js';
 import { createMailChatSentProof, type MailChatSentProof } from '../mail-chat-door/sent-proof.js';
 import { createMailChatConversations, type MailChatConversations } from '../mail-chat-door/conversations.js';
 import {
@@ -105,6 +106,10 @@ import type { WorkEntitySourceWriteExecutor } from '../work-entity-write-executo
 import type { GateRegistry } from '../storage-gates.js';
 import { createWatcherDispatcher } from '../watchers/index.js';
 import { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
+import { createCalendarReminderReader } from '../reminders/calendar-event-reminders.js';
+import { readCalendarFollowUp } from '../collections/calendar/meeting-follow-ups.js';
+import { createServiceAppointmentCalendar } from '../collections/calendar/service-appointments.js';
+import { createTaskEventDeadlineReconciler } from '../work-entity-task-event-deadlines.js';
 import { createAssetOccurrenceService, type AssetOccurrenceService } from '../situations/asset-occurrence-service.js';
 import { createOwnerCompletionWriter } from '../situations/owner-completion.js';
 import { createConditionReminderLookup, createReminderDateGuard, createRenewalFulfillGuard } from '../situations/renewal-guard.js';
@@ -274,6 +279,7 @@ export interface CollectionContext extends ConnectionNotificationBundle {
    *  closed. */
   uploadStagingRegistry: UploadStagingRegistry | undefined;
   calendarStack: CalendarStack | undefined;
+  taskEventDeadlines?: ReturnType<typeof createTaskEventDeadlineReconciler>;
   mailStack: MailStack | undefined;
   /** D-315 — the one mail-fact writer: the ingest's, and a backfill's (§6.3).
    *  Undefined on a dbless boot. */
@@ -291,6 +297,10 @@ export interface CollectionContext extends ConnectionNotificationBundle {
    *  ONE store per server: the mail stack, the trigger dispatcher and the rpc
    *  read this one. Undefined on a dbless boot. */
   mailChatDoor: MailChatDoorStore | undefined;
+  /** D-410 ruling 28 — each IMAP mailbox's pinned checker: the mail stack settles a pin as its email lands and reads it
+   *  for every IMAP sender; the rpc starts and forgets one; an AI automation leaves the pin's email alone. Undefined on a
+   *  dbless boot. */
+  mailCheckerPins: MailCheckerPinStore | undefined;
   /** D-318 step 2 — proof (a): each message in the chat mailbox checked against
    *  the owner's own Sent record. The mail stack records them as they land; the
    *  listeners' composition binds the owner's notice and starts the checks,
@@ -592,6 +602,7 @@ export const composeCollectionContext = (
 
   const emailAnswerHook = createLateEmailAnswerHook();
   const mailChatDoor = db !== undefined ? createMailChatDoorStore(db) : undefined;
+  const mailCheckerPins = db !== undefined ? createMailCheckerPinStore(db) : undefined;
   const mailChatConversations = db !== undefined ? createMailChatConversations(db) : undefined;
   // D-318 audit — every reader of the owner's mail that lists the mail tables
   // (housekeeping producers, the contact backfill, the CRM twin join) leaves out
@@ -681,7 +692,14 @@ export const composeCollectionContext = (
     // Step 4 — and its files recorded once stored, so its turn carries them.
     ...(mailChatProof ? { chatFilesHook: mailChatProof.onMessageUpserted } : {}),
     // The audit — a deleted mailbox is forgotten by the door.
-    onMailboxDeleted: (slug: string) => { mailChatDoor?.forgetMailbox(slug); episodeRuntime?.forgetSource(slug); },
+    onMailboxDeleted: (slug: string) => {
+      mailChatDoor?.forgetMailbox(slug);
+      // D-410 ruling 28 — and its pin: a mailbox added again under the name is pinned again.
+      mailCheckerPins?.forgetMailbox(slug);
+      episodeRuntime?.forgetSource(slug);
+    },
+    // D-410 ruling 28 — each IMAP mailbox's senders checked by the checker its owner pinned.
+    ...(mailCheckerPins ? { checkerPins: mailCheckerPins } : {}),
     gateRegistry,
     ...(accountStore ? { accountStore } : {}),
     isVaultUnlocked,
@@ -840,9 +858,12 @@ export const composeCollectionContext = (
     if (!table) { table = createCalendarTable({ db, slug: collection.slug }); situationCalendars.set(collection.slug, table); }
     return { slug: collection.slug, table };
   }) : [];
+  const calendarTaskTiming = calendarStack ? createCalendarReminderReader(calendarStack) : undefined;
   const workEntityDispatchers = workEntityStore
     ? createWorkEntityDispatchers({
         store: workEntityStore,
+        ...(calendarTaskTiming ? { calendarTaskTiming } : {}),
+        ...(calendarStack ? { calendarFollowUp: ref => readCalendarFollowUp(calendarStack, ref) } : {}),
         ...(db ? { ownerCompletionWrite: createOwnerCompletionWriter(db, workEntityStore),
           commitmentFulfillGuard: createRenewalFulfillGuard(db, workEntityStore),
           aiAssetDateGuard: createReminderDateGuard(db, workEntityStore),
@@ -867,9 +888,13 @@ export const composeCollectionContext = (
           : {}),
       })
     : undefined;
+  const taskEventDeadlines = workEntityStore && workEntityDispatchers && calendarTaskTiming
+    ? createTaskEventDeadlineReconciler({ work: workEntityStore, calendar: calendarTaskTiming, apply: workEntityDispatchers.reconcileTaskEventDeadline })
+    : undefined;
   if (db && workEntityStore && workEntityDispatchers && situationStore) {
     assetOccurrences = createAssetOccurrenceService({ db, work: workEntityStore, dispatchers: workEntityDispatchers,
       timeZone: serverTimeZone, isVaultUnlocked: () => keys === undefined || keys.state() === 'unlocked',
+      ...(calendarStack ? { serviceCalendar: createServiceAppointmentCalendar(calendarStack, serverTimeZone) } : {}),
       withdraw: async id => { assetReminders?.withdraw(id); },
       emitRule: async input => { situationStore.save(ruleSituation(input), { source: `asset-rule:${input.occurrence.id}` }, Date.now()); },
       cycleEnded: occurrence => { resolveRuleSituation(situationStore, occurrence.id, `asset-rule:${occurrence.id}`, Date.now()); },
@@ -1012,7 +1037,9 @@ export const composeCollectionContext = (
     ? createYoursService({ db, work: workEntityStore, dispatchers: workEntityDispatchers, situations: situationStore,
       occurrences: assetOccurrences, ...(assetReminders ? { reminders: assetReminders } : {}), ...(spheres ? { spheres } : {}),
       ...(options.mailFactStore ? { mailFacts: options.mailFactStore } : {}), ...(annotationDeps ? { annotations: annotationDeps.store } : {}),
+      ...(inboundFileCollection?.attachmentLifecycle ? { fileEvidence: inboundFileCollection.attachmentLifecycle } : {}),
       ...(episodeRuntime ? { episodeRuntime } : {}),
+      ...(contactStore ? { contacts: contactStore } : {}),
       ...(proactiveLearning ? { learning: proactiveLearning } : {}),
       sphereSources: () => [...collectionRegistry.list().filter(row => row.platform === 'mail' || row.platform === 'calendar').map(row => ({ source: `${row.platform}:${row.slug}`, name: `${row.platform}: ${row.slug}` })),
         ...workEntityStore.listSources().map(row => ({ source: `work:${row.id}`, name: row.id }))],
@@ -1033,6 +1060,9 @@ export const composeCollectionContext = (
       ...(options.bodyNumbers ? { bodyNumbers: () => options.bodyNumbers!.forChats() } : {}),
       ...(options.openNoticeConversation ? { openNoticeConversation: options.openNoticeConversation } : {}),
       ...(options.recordsStore ? { readingDays: createAssetReadingDays(options.recordsStore) } : {}),
+      // 2026-12-11 (D-342 §53) — a pause started on a pursuit's page is kept in the closing records the chat writes to, made
+      //   below this service: read when a pause is started.
+      ...(options.closingRecordsRef ? { closingRecords: () => options.closingRecordsRef!.current } : {}),
       isVaultUnlocked, timeZone: serverTimeZone }) : undefined;
   // D-343 slice 1 — the chat changes an occasion as Yours' "Save occasion" does. Only the owner's
   // own call reaches here (`OCCASION_UPDATE_OP_ID`, which no contract grants), and the change it
@@ -1264,6 +1294,7 @@ export const composeCollectionContext = (
     mailFactTriggerRoom,
     emailAnswerHook,
     mailChatDoor,
+    mailCheckerPins,
     mailChatProof,
     mailChatConversations,
     mailChatConversationMail,
@@ -1278,6 +1309,7 @@ export const composeCollectionContext = (
     notificationHandler,
     channelDispatchers,
     workEntityDispatchers,
+    ...(taskEventDeadlines ? { taskEventDeadlines } : {}),
     ...(assetOccurrences ? { assetOccurrences } : {}),
     ...(assetReminders ? { assetReminders } : {}),
     ...(yours ? { yours } : {}),

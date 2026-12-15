@@ -112,9 +112,20 @@ const isFilterKey = (value: string | null): value is FilterKey =>
 /** The template filter's value for facts no template read. */
 const STANDARDS_ONLY = '__standards__';
 const PAGE_EMAILS = 50;
+const MAIL_FACTS_MORE_FILTERS = 'mail-facts-more-filters';
+
+interface MailFactsFocus {
+  readonly key: string;
+  readonly selection?: {
+    readonly start: number;
+    readonly end: number;
+    readonly direction: HTMLInputElement['selectionDirection'];
+  };
+}
 
 export interface MailFactsSurface {
-  render(): string;
+  render(collectionPickerVisible?: boolean): string;
+  isPageReader(): boolean;
   /** Load the view. `silent` keeps what is shown until the new page lands. */
   refresh(silent?: boolean): Promise<void>;
   /** A click on an action starting with `mail-facts-`; true when handled. */
@@ -137,9 +148,9 @@ export interface MailFactsSurface {
   hasUnsavedChanges(): boolean;
   /** A save, a switch or a start is under way. */
   hasInFlightWork(): boolean;
-  captureFocus(active: Element | null | undefined): string | null;
+  captureFocus(active: Element | null | undefined): MailFactsFocus | null;
   captureViewport(root: ParentNode): MailFactsViewport | null;
-  restoreFocus(root: ParentNode, key: string | null, viewport?: MailFactsViewport | null, layoutReady?: boolean): void;
+  restoreFocus(root: ParentNode, focus: MailFactsFocus | null, viewport?: MailFactsViewport | null, layoutReady?: boolean): void;
   rememberLink(event: MouseEvent, root: ParentNode): void;
   closeReaderFromKeyboard(target: Element | null): boolean;
   workspaceChanged(active: Element | null): void;
@@ -159,23 +170,15 @@ const typeSpec = (type: string, owned: readonly MailFactTypeSpec[]): MailFactTyp
 const typeName = (type: string, owned: readonly MailFactTypeSpec[]): string =>
   typeSpec(type, owned)?.name ?? humanize(type.replace(/^custom_/, ''));
 
-const dateTime = (ms: number): string => {
+const compactDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+const dateTime = (ms: number, compact = false): string => {
   const date = new Date(ms);
   if (!Number.isFinite(date.getTime())) return '';
   try {
-    return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+    return compact ? compactDate.format(date)
+      : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
   } catch {
     return date.toISOString();
-  }
-};
-
-const dateOnly = (ms: number): string => {
-  const date = new Date(ms);
-  if (!Number.isFinite(date.getTime())) return '';
-  try {
-    return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(date);
-  } catch {
-    return date.toISOString().slice(0, 10);
   }
 };
 
@@ -270,6 +273,9 @@ interface MailFactsVisit {
   readonly facts: FactsState;
   readonly pages: number;
   readonly selectedId: string | null;
+  readonly filtersOpen: boolean;
+  readonly readerEntry: boolean;
+  readonly listViewport: MailFactsViewport | null;
   readonly openData: ReadonlySet<string>;
   readonly viewport: MailFactsViewport | null;
   readonly focus: string;
@@ -281,6 +287,7 @@ const mailFactsVisits = new WeakMap<Document, WeakMap<object, Map<number, MailFa
 let mailFactsVisitSequence = 0;
 const MAIL_FACTS_VISIT_LIMIT = 8;
 const HISTORY_VISIT_KEY = 'recuedMailFactsVisit';
+const TOP_OF_FACTS: MailFactsViewport = { pageTop: 0, listTop: 0, reader: null };
 
 const mailFactsHistory = (navigation: NonNullable<MailFactsSurfaceDeps['navigation']>) => {
   const { document, owner } = navigation;
@@ -331,24 +338,29 @@ const rememberMailFactsVisit = (
   }
 };
 
-const select = (
-  key: FilterKey,
-  label: string,
-  current: string | undefined,
-  options: readonly (readonly [value: string, label: string])[],
-): string => `
+interface FactFilter {
+  readonly key: FilterKey;
+  readonly label: string;
+  readonly options: readonly (readonly [value: string, label: string])[];
+}
+
+const renderFilter = ({ key, label, options }: FactFilter, filters: Filters): string => `
   <label class="mail-facts-filter">
     <span>${e(label)}</span>
     <select ${MAIL_FACTS_FILTER_ATTR}="${key}" ${MAIL_FACTS_FOCUS_ATTR}="filter:${key}">
       <option value="">Any</option>
       ${options.map(([value, text]) =>
-        `<option value="${e(value)}"${value === current ? ' selected' : ''}>${e(text)}</option>`).join('')}
+        `<option value="${e(value)}"${value === filters[key] ? ' selected' : ''}>${e(text)}</option>`).join('')}
     </select>
   </label>`;
 
 const unique = (values: readonly string[]): string[] => [...new Set(values)];
 
-const renderFilters = (state: FactsState): string => {
+const renderFactCount = (state: FactsState): string => state.rows.length > 0 || state.next !== null
+  ? `<span class="data-list-count" role="status" tabindex="-1" ${MAIL_FACTS_FOCUS_ATTR}="list-count">${state.rows.length} ${state.rows.length === 1 ? 'fact' : 'facts'} shown</span>`
+  : '';
+
+const renderFilters = (state: FactsState, actionAttr: string, open: boolean): string => {
   const chosen = state.filters.type !== undefined ? typeSpec(state.filters.type, state.types) : undefined;
   const every: readonly MailFactTypeSpec[] = [...(MAIL_FACT_BUILTIN_TYPES as readonly MailFactTypeSpec[]), ...state.types];
   const types = every.map((spec) => [spec.id, spec.name] as const);
@@ -357,21 +369,41 @@ const renderFilters = (state: FactsState): string => {
   const templates = state.templates
     .filter((template) => chosen === undefined || template.type === chosen.id)
     .map((template) => [template.template_id, template.name] as const);
+  const primary: FactFilter[] = [
+    { key: 'type', label: 'Type', options: types },
+    { key: 'state', label: 'State', options: states.map((value) => [value, humanize(value)]) },
+  ];
+  const more: FactFilter[] = [
+    ...(notices.length > 0 ? [{ key: 'notice', label: 'Notice', options: notices.map((value) => [value, humanize(value)] as const) } as const] : []),
+    { key: 'template', label: 'Read by', options: [[STANDARDS_ONLY, 'Standard markup only'], ...templates] },
+    { key: 'complete', label: 'Values', options: [['yes', 'All required read'], ['no', 'Some missing']] },
+    { key: 'paired', label: 'Pairing', options: [['paired', 'Paired'], ['unpaired', 'Unpaired']] },
+    { key: 'runs', label: 'Recipes', options: [['yes', 'Started a recipe'], ['no', 'Started none']] },
+  ];
+  const applied = [...primary, ...more].flatMap(({ key, label, options }) => {
+    const value = state.filters[key];
+    if (value === undefined) return [];
+    const choice = options.find(([candidate]) => candidate === value);
+    return [`<li>${e(label)}: ${e(choice?.[1] ?? 'Unavailable')}</li>`];
+  });
+  const moreApplied = more.filter(({ key }) => state.filters[key] !== undefined).length;
+  const count = renderFactCount(state);
   return `
     <div class="mail-facts-filters" role="group" aria-label="Filter facts">
-      ${select('type', 'Type', state.filters.type, types)}
-      ${select('state', 'State', state.filters.state, states.map((s) => [s, humanize(s)] as const))}
-      ${notices.length > 0
-        ? select('notice', 'Notice', state.filters.notice, notices.map((n) => [n, humanize(n)] as const))
-        : ''}
-      ${select('template', 'Read by', state.filters.template, [
-        [STANDARDS_ONLY, 'Standard markup only'],
-        ...templates,
-      ])}
-      ${select('complete', 'Values', state.filters.complete, [['yes', 'All required read'], ['no', 'Some missing']])}
-      ${select('paired', 'Pairing', state.filters.paired, [['paired', 'Paired'], ['unpaired', 'Unpaired']])}
-      ${select('runs', 'Recipes', state.filters.runs, [['yes', 'Started a recipe'], ['no', 'Started none']])}
-    </div>`;
+      ${primary.map((filter) => renderFilter(filter, state.filters)).join('')}
+      <button type="button" class="data-button" ${actionAttr}="mail-facts-toggle-filters"
+        ${MAIL_FACTS_FOCUS_ATTR}="more-filters" aria-controls="${MAIL_FACTS_MORE_FILTERS}" aria-expanded="${open}">More filters${moreApplied > 0 ? ` (${moreApplied})` : ''}</button>
+    </div>
+    ${open
+      ? `<div class="mail-facts-more-filters" id="${MAIL_FACTS_MORE_FILTERS}" role="group" aria-label="More fact filters">
+          ${more.map((filter) => renderFilter(filter, state.filters)).join('')}
+        </div>`
+      : `<div id="${MAIL_FACTS_MORE_FILTERS}" hidden></div>`}
+    ${count || applied.length > 0 ? `<div class="mail-facts-list-summary">
+      ${count}
+      ${applied.length > 0 ? `<ul class="mail-facts-applied-filters" role="list" aria-label="Applied filters">${applied.join('')}</ul>
+        <button type="button" class="data-button" ${actionAttr}="mail-facts-clear-filters">Clear filters</button>` : ''}
+    </div>` : ''}`;
 };
 
 const renderValues = (row: MailFactRow, owned: readonly MailFactTypeSpec[]): string => {
@@ -507,10 +539,7 @@ const renderMail = (row: MailFactRow): string => {
     <a class="mail-facts-subject" href="${e(href)}" ${MAIL_FACTS_FOCUS_ATTR}="mail:${e(row.fact.fact_id)}">${e(email.subject.length > 0 ? email.subject : '(no subject)')}</a>
     <span class="mail-facts-from">${e(email.from)}</span>
     <span class="mail-facts-subtle">${e(dateTime(email.at))}</span>
-    ${place}
-    ${email.goes_at !== undefined
-      ? `<span class="mail-facts-subtle mail-facts-goes">Goes with its email after ${e(dateOnly(email.goes_at))}</span>`
-      : ''}`;
+    ${place}`;
 };
 
 const renderRuns = (row: MailFactRow): string => {
@@ -537,72 +566,53 @@ const renderRuns = (row: MailFactRow): string => {
     </ul>`;
 };
 
-const renderRow = (
-  row: MailFactRow,
-  templates: readonly MailTemplate[],
-  owned: readonly MailFactTypeSpec[],
-  actionAttr: string,
-  openData: ReadonlySet<string>,
-): string => `
-  <li class="mail-facts-row" tabindex="-1" ${MAIL_FACTS_FOCUS_ATTR}="row:${e(row.fact.fact_id)}" ${MAIL_FACTS_ROW_ATTR}="${e(row.fact.fact_id)}"${unpaired(row) ? ' data-unpaired="true"' : ''}${waitingForAi(row) ? ' data-ai="waiting"' : ''}>
-    <div class="mail-facts-cell mail-facts-cell-mail">
-      <span class="mail-facts-cell-label">Matched mail</span>
-      ${renderMail(row)}
-    </div>
-    <div class="mail-facts-cell mail-facts-cell-fact">
-      <span class="mail-facts-cell-label">Fact</span>
-      <div class="mail-facts-heading">
-        <span class="data-pill">${e(typeName(row.fact.type, owned))}</span>
-        ${renderFactStatus(row)}
-      </div>
-      ${renderFactValues(row, templates, owned)}
-      ${renderRawData(row, actionAttr, openData.has(row.fact.fact_id), 'Data')}
-    </div>
-    <div class="mail-facts-cell mail-facts-cell-runs">
-      <span class="mail-facts-cell-label">Triggered recipes</span>
-      ${renderRuns(row)}
-    </div>
-  </li>`;
-
 const renderCompactRow = (row: MailFactRow, state: FactsState, actionAttr: string, selected: boolean): string => {
   const id = e(row.fact.fact_id);
   const status = factState(row);
-  const statusLabel = typeof status === 'string' ? humanize(status) : waitingForAi(row) ? 'Reading with AI' : unpaired(row) ? 'Unpaired' : '';
+  const statusLabel = waitingForAi(row) ? 'Reading with AI' : unpaired(row) ? 'Unpaired'
+    : typeof status === 'string' ? humanize(status) : '';
   const subject = row.email === null ? 'Email unavailable' : row.email.subject || '(no subject)';
-  return `<li class="mail-facts-compact-row" ${MAIL_FACTS_ROW_ATTR}="${id}">
+  const at = row.email?.at ?? row.fact.email_at;
+  return `<li class="mail-facts-compact-row" ${MAIL_FACTS_ROW_ATTR}="${id}"${unpaired(row) ? ' data-unpaired="true"' : ''}${waitingForAi(row) ? ' data-ai="waiting"' : ''}>
     <button type="button" class="mail-facts-row-button" ${actionAttr}="mail-facts-open-fact" data-fact-id="${id}"
-      ${MAIL_FACTS_FOCUS_ATTR}="row:${id}"${selected ? ' aria-current="true"' : ''}${state.updating ? ' aria-disabled="true"' : ''}>
+      ${MAIL_FACTS_FOCUS_ATTR}="row:${id}"${selected ? ' aria-current="true"' : ''}${state.loading || state.loadingMore ? ' aria-disabled="true"' : ''}>
       <span class="mail-facts-compact-summary">
         <span class="mail-facts-compact-subject" title="${e(subject)}">${e(subject)}</span>
         ${statusLabel ? `<span class="data-pill" title="${e(statusLabel)}">${e(statusLabel)}</span>` : ''}
       </span>
       <span class="mail-facts-compact-meta mail-facts-subtle">
         <span>${e(typeName(row.fact.type, state.types))}</span>
-        <span>${e(dateTime(row.email?.at ?? row.fact.email_at))}</span>
+        <span title="${e(dateTime(at))}">${e(dateTime(at, true))}</span>
       </span>
     </button>
   </li>`;
 };
 
-const renderFactReader = (row: MailFactRow, state: FactsState, actionAttr: string, openData: ReadonlySet<string>): string => {
+const renderFactReader = (
+  row: MailFactRow, state: FactsState, actionAttr: string, openData: ReadonlySet<string>, inline: boolean,
+): string => {
   const id = e(row.fact.fact_id);
-  return `<section class="mail-facts-reader work-entity-reader--inline" aria-label="Fact details">
+  const title = inline ? 'h3' : 'h2';
+  const heading = inline ? 'h4' : 'h3';
+  return `<section class="mail-facts-reader ${inline ? 'work-entity-reader--inline' : 'mail-facts-reader--page'}" aria-label="Fact details">
     <header class="mail-facts-reader-header">
-      <h3 tabindex="-1" ${MAIL_FACTS_FOCUS_ATTR}="reader:${id}">${e(typeName(row.fact.type, state.types))}</h3>
-      <button type="button" class="data-button" ${actionAttr}="mail-facts-close-fact" ${MAIL_FACTS_FOCUS_ATTR}="close-fact">Close fact</button>
+      <${title} tabindex="-1" ${MAIL_FACTS_FOCUS_ATTR}="reader:${id}">${e(typeName(row.fact.type, state.types))}</${title}>
+      <button type="button" class="data-button" ${actionAttr}="mail-facts-close-fact" ${MAIL_FACTS_FOCUS_ATTR}="close-fact">${inline ? 'Close fact' : 'Back to facts'}</button>
     </header>
     <div class="mail-facts-reader-body" ${MAIL_FACT_READER_ATTR}="${id}">
-      <section class="mail-facts-reader-section">
-        <h4>Extracted values</h4>
-        <div class="mail-facts-heading">${renderFactStatus(row)}</div>
-        ${renderFactValues(row, state.templates, state.types)}
-      </section>
-      <section class="mail-facts-reader-section">
-        <h4>Source email</h4>
-        ${renderMail(row)}
-      </section>
-      <section class="mail-facts-reader-section">
-        <h4>Triggered recipes</h4>
+      <div class="mail-facts-reader-overview">
+        <section class="mail-facts-reader-section">
+          <${heading}>Extracted values</${heading}>
+          <div class="mail-facts-heading">${renderFactStatus(row)}</div>
+          ${renderFactValues(row, state.templates, state.types)}
+        </section>
+        <section class="mail-facts-reader-section">
+          <${heading}>Source email</${heading}>
+          ${renderMail(row)}
+        </section>
+      </div>
+      <section class="mail-facts-reader-section mail-facts-reader-runs">
+        <${heading}>Triggered recipes</${heading}>
         ${renderRuns(row)}
       </section>
       ${renderRawData(row, actionAttr, openData.has(row.fact.fact_id), 'Raw data')}
@@ -627,7 +637,9 @@ const renderFacts = (
   actionAttr: string,
   available: boolean,
   openData: ReadonlySet<string>,
-  workspace?: { readonly selectedId: string | null },
+  selected: MailFactRow | undefined,
+  desktop: boolean,
+  filtersOpen: boolean,
 ): string => {
   if (!available) {
     return `<p class="mail-facts-subtle">This server cannot list mail facts.</p>`;
@@ -640,24 +652,16 @@ const renderFacts = (
           : hasFilters(state)
           ? 'No facts match.'
           : 'No facts yet. Recued reads them from saved mail, including your first sync: parcels, orders, bills and bookings that senders mark up in a standard way, requests you mail to your own +tag address, and anything a template of yours reads.'}</p>`
-      : `
-        ${workspace === undefined ? `<div class="mail-facts-columns" aria-hidden="true">
-          <span>Matched mail</span><span>Fact</span><span>Triggered recipes</span>
-        </div>` : ''}
-        <ul class="mail-facts-list" role="list">
-          ${state.rows.map((row) => workspace === undefined
-            ? renderRow(row, state.templates, state.types, actionAttr, openData)
-            : renderCompactRow(row, state, actionAttr, row.fact.fact_id === workspace.selectedId)).join('')}
+      : `<ul class="mail-facts-list" role="list">
+          ${state.rows.map((row) => renderCompactRow(row, state, actionAttr, row === selected)).join('')}
         </ul>`;
-  const footer = state.next !== null || state.rows.length > 0
-    ? `<div class="data-list-footer">
-        <span class="data-list-count" role="status" tabindex="-1" ${MAIL_FACTS_FOCUS_ATTR}="list-count">${state.rows.length} ${state.rows.length === 1 ? 'fact' : 'facts'} shown</span>
-        ${state.next !== null ? `<button type="button" class="data-button" ${actionAttr}="mail-facts-load-more"
-          ${MAIL_FACTS_FOCUS_ATTR}="load-more"${state.loadingMore || state.loading || (state.error !== null && state.failedPage === null) ? ' aria-disabled="true"' : ''}${state.loadingMore ? ' aria-busy="true"' : ''}>
-          ${state.loadingMore ? 'Loading…' : 'Load more'}
-        </button>` : ''}
-      </div>` : '';
-  const selected = workspace === undefined ? undefined : state.rows.find((row) => row.fact.fact_id === workspace.selectedId);
+  const footer = state.next === null ? '' : `<div class="data-list-footer">
+    <button type="button" class="data-button" ${actionAttr}="mail-facts-load-more"
+      ${MAIL_FACTS_FOCUS_ATTR}="load-more"${state.loadingMore || state.loading || (state.error !== null && state.failedPage === null) ? ' aria-disabled="true"' : ''}${state.loadingMore ? ' aria-busy="true"' : ''}>
+      ${state.loadingMore ? 'Loading…' : 'Load more'}
+    </button>
+  </div>`;
+  const list = body + footer;
   return `
     ${state.thing !== null
       ? `<div class="mail-facts-email-filter" data-mail-facts-thing="${e(state.thing)}">
@@ -673,20 +677,21 @@ const renderFacts = (
           <button type="button" class="data-button" ${actionAttr}="mail-facts-show-all"
             ${MAIL_FACTS_FOCUS_ATTR}="show-all">Show all facts</button>
         </div>`
-      : renderFilters(state)}
+      : renderFilters(state, actionAttr, filtersOpen)}
+    ${state.thing !== null || state.email !== null ? renderFactCount(state) : ''}
     ${state.error !== null
       ? `<p class="mail-facts-error" role="alert">${e(state.error)}
           <button type="button" class="data-button" ${actionAttr}="mail-facts-retry" ${MAIL_FACTS_FOCUS_ATTR}="retry"${state.loading || state.loadingMore ? ' aria-disabled="true" aria-busy="true"' : ''}>${state.loading || state.loadingMore ? 'Retrying…' : 'Try again'}</button></p>`
       : ''}
     ${state.loaded && state.updating ? '<p class="mail-facts-subtle" aria-live="polite">Updating…</p>' : ''}
-    ${workspace !== undefined && state.rows.length > 0
+    ${desktop && state.rows.length > 0
       ? `<div class="mail-facts-workspace work-entity-list-workspace">
-          <div class="mail-facts-workspace-list">${body}${footer}</div>
+          <div class="mail-facts-workspace-list">${list}</div>
           ${selected === undefined
             ? '<p class="mail-facts-reader-empty work-entity-reader--inline">Select a fact to review it.</p>'
-            : renderFactReader(selected, state, actionAttr, openData)}
+            : renderFactReader(selected, state, actionAttr, openData, true)}
         </div>`
-      : `${body}${footer}`}`;
+      : list}`;
 };
 
 // ── The surface ─────────────────────────────────────────────────────────────
@@ -735,6 +740,11 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
   let seq = 0;
   let pages = visit?.pages ?? 0;
   let selectedId = visit?.selectedId ?? null;
+  let filtersOpen = visit?.filtersOpen ?? false;
+  let readerEntry = visit?.readerEntry ?? false;
+  let listViewport = visit?.listViewport ?? null;
+  let pendingViewport: MailFactsViewport | null = null;
+  let closingReader = false;
   let returning = visit;
   let skipInitialRead = visit !== undefined && !visit.facts.loading;
   let disposed = false;
@@ -742,9 +752,8 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
   /** Read replies can redirect only a control that still owns this view's focus. */
   let pendingReadFocus: { key: string; from: readonly string[]; view: MailFactView } | null = null;
   const pageFocusKey = (rows: readonly MailFactRow[], next: MailFactRowsCursor | null): string => {
-    if (desktop() && rows[0]) return `row:${rows[0].fact.fact_id}`;
-    const mail = rows.find(row => row.email !== null);
-    return mail !== undefined ? `mail:${mail.fact.fact_id}` : next !== null ? 'load-more' : 'list-count';
+    const first = rows[0];
+    return first !== undefined ? `row:${first.fact.fact_id}` : next !== null ? 'load-more' : 'list-count';
   };
   /** The facts whose Data the owner opened: kept open across live refreshes. */
   const openData = new Set(visit?.openData);
@@ -761,10 +770,61 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
     };
   };
 
-  const closeReader = (): boolean => {
-    if (selectedId === null) return false;
-    pendingFocus = `row:${selectedId}`;
+  const viewportAt = (target: Element | null): MailFactsViewport | null => {
+    const root = target?.closest?.(`[${MAIL_FACTS_HOST_ATTR}="facts"]`)?.parentElement;
+    return root ? captureViewport(root) : null;
+  };
+
+  const rememberVisit = (focus: string, viewport: MailFactsViewport | null): void => {
+    rememberMailFactsVisit(deps.navigation, {
+      facts: { ...facts, loadingMore: false }, pages, selectedId, filtersOpen,
+      readerEntry, listViewport, openData: new Set(openData), viewport, focus,
+    });
+  };
+
+  const browser = deps.navigation?.document.defaultView;
+  const openFact = (id: string, target: HTMLElement): void => {
+    const inline = desktop();
+    const origin = inline ? null : viewportAt(target);
+    if (!inline) rememberVisit(`row:${id}`, origin);
+    selectedId = id;
+    pendingFocus = `reader:${id}`;
+    if (!inline) {
+      listViewport = origin;
+      pendingViewport = TOP_OF_FACTS;
+      // The extra address level gives the phone reader a native Back target.
+      // The fact and its originating list live in this document's history.
+      if (browser && typeof browser.history?.pushState === 'function') {
+        const parent = browser.location.hash;
+        readerEntry = true;
+        deps.onAddressChange();
+        readerEntry = browser.location.hash !== parent;
+        if (readerEntry) rememberVisit(pendingFocus, TOP_OF_FACTS);
+      }
+    }
+    deps.render();
+  };
+
+  const clearReader = (): boolean => {
+    const hadAddress = readerEntry;
     selectedId = null;
+    readerEntry = false;
+    listViewport = null;
+    return hadAddress;
+  };
+
+  const closeReader = (target: Element | null): boolean => {
+    if (selectedId === null) return false;
+    if (closingReader) return true;
+    if (readerEntry && browser && readMailFactsVisit(deps.navigation)?.readerEntry === true) {
+      rememberVisit(`reader:${selectedId}`, viewportAt(target));
+      closingReader = true;
+      browser.history.back();
+      return true;
+    }
+    pendingFocus = `row:${selectedId}`;
+    pendingViewport = listViewport;
+    if (clearReader()) deps.onAddressChange();
     deps.render();
     return true;
   };
@@ -773,12 +833,14 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
     callers,
     actionAttr: deps.actionAttr,
     render: () => deps.render(),
+    desktopWorkspace: desktop,
     onAddressChange: () => deps.onAddressChange(),
     focus: (key) => { pendingFocus = key; },
   });
 
   const makeTemplateFrom = async (email: MailFactEmailRef): Promise<void> => {
     view = 'templates';
+    clearReader();
     await templates.openFromEmail(email);
   };
 
@@ -824,7 +886,9 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
         templates: named,
         types: owned,
       };
-      if (selectedId !== null && !page.rows.some(row => row.fact.fact_id === selectedId)) selectedId = null;
+      if (selectedId !== null && !page.rows.some(row => row.fact.fact_id === selectedId) && clearReader()) {
+        deps.onAddressChange();
+      }
       pages = 1;
       if (retry) pendingReadFocus = { key: pageFocusKey(page.rows, facts.next), from: ['retry'], view: 'facts' };
     } catch (error) {
@@ -867,6 +931,7 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
 
   const switchView = (next: MailFactView): void => {
     if (next === view) return;
+    clearReader();
     view = next;
     pendingFocus = `view:${next}`;
     deps.onAddressChange();
@@ -878,22 +943,26 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
     <div class="mail-facts-views" role="group" aria-label="Mail facts views">
       ${MAIL_FACT_VIEWS.map((candidate) => `
         <button type="button" class="data-button" ${deps.actionAttr}="mail-facts-view" data-view="${candidate}"
-          ${MAIL_FACTS_FOCUS_ATTR}="view:${candidate}" aria-pressed="${candidate === view ? 'true' : 'false'}">${VIEW_WORDS[candidate]}</button>`).join('')}
+          ${MAIL_FACTS_FOCUS_ATTR}="view:${candidate}" aria-pressed="${candidate === view ? 'true' : 'false'}"${candidate === 'senders'
+            ? ` aria-label="${VIEW_WORDS.senders}"` : ''}>${candidate === 'senders' ? 'Senders' : VIEW_WORDS[candidate]}</button>`).join('')}
     </div>`;
 
   return {
-    render: () => {
-      const workspace = view === 'facts' && desktop() ? { selectedId } : undefined;
+    isPageReader: () => view === 'facts' && selectedId !== null && !desktop(),
+
+    render: (collectionPickerVisible = false) => {
+      const inline = desktop();
+      const selected = view === 'facts' && selectedId !== null
+        ? facts.rows.find(row => row.fact.fact_id === selectedId) : undefined;
       return `<section class="mail-facts" ${MAIL_FACTS_HOST_ATTR}="${view}">
-        <header class="mail-facts-header">
-          <h2 class="data-section-title">Mail facts</h2>
-          ${workspace === undefined ? '' : renderViews()}
-        </header>
-        ${workspace === undefined ? renderViews() : ''}
-        ${view === 'facts'
-          ? `${workspace === undefined ? '<p class="mail-facts-intro">What Recued read from your mail: each fact, the email it came from, and the recipes it started.</p>' : ''}
-            ${renderFacts(facts, deps.actionAttr, callers.listFacts !== undefined, openData, workspace)}`
-          : view === 'templates' ? templates.render() : senders.render()}
+        ${!inline && selected !== undefined ? renderFactReader(selected, facts, deps.actionAttr, openData, false)
+          : `<header class="mail-facts-header">
+              <h2 class="data-section-title${collectionPickerVisible ? ' mail-facts-title--sr' : ''}">Mail facts</h2>
+              ${view === 'facts' ? renderViews() : ''}
+            </header>
+            ${view === 'facts'
+              ? renderFacts(facts, deps.actionAttr, callers.listFacts !== undefined, openData, selected, inline, filtersOpen)
+              : renderViews() + (view === 'templates' ? templates.render() : senders.render())}`}
       </section>`;
     },
 
@@ -916,13 +985,20 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
         senders.handleAction(action, target);
       } else if (action === 'mail-facts-open-fact') {
         const id = target.getAttribute('data-fact-id');
-        if (desktop() && id !== null && !facts.updating && facts.rows.some(row => row.fact.fact_id === id)) {
-          selectedId = id;
-          pendingFocus = `reader:${id}`;
-          deps.render();
+        if (id !== null && !facts.loading && !facts.loadingMore && facts.rows.some(row => row.fact.fact_id === id)) {
+          openFact(id, target);
         }
       } else if (action === 'mail-facts-close-fact') {
-        closeReader();
+        closeReader(target);
+      } else if (action === 'mail-facts-toggle-filters') {
+        filtersOpen = !filtersOpen;
+        pendingFocus = 'more-filters';
+        deps.render();
+      } else if (action === 'mail-facts-clear-filters') {
+        facts = { ...facts, filters: {} };
+        if (clearReader()) deps.onAddressChange();
+        pendingFocus = 'filter:type';
+        void loadFacts(false);
       } else if (action === 'mail-facts-data-toggle') {
         // The browser opens or shuts it; the set keeps it so across repaints.
         const id = target.getAttribute('data-fact-id') ?? '';
@@ -938,9 +1014,8 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
       } else if (action === 'mail-facts-show-all') {
         const wasThing = facts.thing !== null;
         facts = { ...facts, email: null, thing: null, rows: [], next: null, loaded: false };
-        selectedId = null;
         pendingFocus = 'filter:type';
-        if (wasThing) deps.onAddressChange();
+        if (clearReader() || wasThing) deps.onAddressChange();
         void loadFacts(false);
       }
       return true;
@@ -965,7 +1040,7 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
         }
       }
       facts = { ...facts, filters: next };
-      selectedId = null;
+      if (clearReader()) deps.onAddressChange();
       pendingFocus = `filter:${key}`;
       void loadFacts(false);
       return true;
@@ -973,8 +1048,11 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
 
     handleInput: (target) => view === 'templates' && templates.handleInput(target),
 
-    addressSegments: () => (view === 'templates' ? [view, ...templates.addressSegments()]
-      : view === 'facts' && facts.thing !== null ? ['thing', facts.thing] : [view]),
+    addressSegments: () => {
+      if (view === 'templates') return [view, ...templates.addressSegments()];
+      const entry = view === 'facts' && facts.thing !== null ? ['thing', facts.thing] : [view];
+      return readerEntry ? [...entry, 'review'] : entry;
+    },
 
     openAddress: (segments) => {
       if (visit !== undefined) return;
@@ -997,7 +1075,7 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
 
     showEmail: async (email, subject) => {
       view = 'facts';
-      selectedId = null;
+      clearReader();
       pendingFocus = 'show-all';
       facts = {
         ...facts,
@@ -1014,26 +1092,35 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
     isBusy: () =>
       view === 'templates'
         ? templates.isBusy()
-        : view === 'senders' ? senders.isBusy() : facts.loading || facts.loadingMore || facts.failedPage !== null || pages > 1,
+        : view === 'senders' ? senders.isBusy()
+        : selectedId !== null || facts.loading || facts.loadingMore || facts.failedPage !== null || pages > 1,
 
     hasUnsavedChanges: () => templates.hasUnsavedChanges(),
 
     hasInFlightWork: () => templates.hasInFlightWork() || senders.hasInFlightWork(),
 
     captureFocus: (active) => {
-      const key = (active as HTMLElement | null | undefined)?.getAttribute?.(MAIL_FACTS_FOCUS_ATTR);
-      return typeof key === 'string' && key.length > 0 ? key : null;
+      const field = active as HTMLInputElement | null | undefined;
+      const key = field?.getAttribute?.(MAIL_FACTS_FOCUS_ATTR);
+      if (!key) return null;
+      const start = field?.selectionStart;
+      const end = field?.selectionEnd;
+      return key.startsWith('ed:') && typeof start === 'number' && typeof end === 'number'
+        ? { key, selection: { start, end, direction: field?.selectionDirection ?? null } }
+        : { key };
     },
 
     captureViewport,
 
-    restoreFocus: (root, key, viewport = null, layoutReady = true) => {
+    restoreFocus: (root, focus, viewport = null, layoutReady = true) => {
       if (disposed) return;
       // Data's initial loading paint has different toolbar height. Apply the
       // saved offset after the normal layout has settled.
       const arrival = layoutReady ? returning : undefined;
       if (arrival) returning = undefined;
-      const position = arrival?.viewport ?? viewport;
+      const transition = pendingViewport;
+      pendingViewport = null;
+      const position = arrival?.viewport ?? transition ?? viewport;
       const list = root.querySelector?.('.mail-facts-workspace-list .mail-facts-list');
       if (list) {
         if (pendingFocus?.startsWith('filter:')) list.scrollTop = 0;
@@ -1045,6 +1132,7 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
       if (scrollHost && position?.pageTop !== undefined) scrollHost.scrollTop = position.pageTop;
       const request = pendingReadFocus;
       pendingReadFocus = null;
+      const key = focus?.key ?? null;
       const readOwned = request !== null && request.view === view && key !== null && request.from.includes(key);
       const wanted = arrival?.focus ?? pendingFocus ?? (readOwned ? request.key : key);
       if (wanted === null) return;
@@ -1060,8 +1148,15 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
       if (found !== null && found !== undefined) {
         // Putting focus back after a repaint must not move the page; moving it
         // somewhere new (the box a clicked value opens) must bring it into view.
-        if (arrival || pendingFocus === null && !readOwned) focusListTarget(found);
+        const listLayoutChanged = position !== null && wanted.startsWith('row:')
+          && (position.listTop === undefined) !== (list == null);
+        if (!listLayoutChanged && (arrival || transition || pendingFocus === null && !readOwned)) focusListTarget(found);
         else found.focus?.({ preventScroll: false });
+        const field = found as HTMLInputElement;
+        if (wanted === key && focus?.selection !== undefined && typeof field.selectionStart === 'number') {
+          const { start, end, direction } = focus.selection;
+          field.setSelectionRange(start, end, direction ?? undefined);
+        }
         pendingFocus = null;
       } else if (pendingFocus !== null && !facts.loading && !facts.loadingMore) {
         pendingFocus = null;
@@ -1074,20 +1169,22 @@ export const createMailFactsSurface = (deps: MailFactsSurfaceDeps): MailFactsSur
       const anchor = (event.target as Element | null)?.closest?.('a[href]');
       const focus = anchor?.getAttribute(MAIL_FACTS_FOCUS_ATTR);
       if (!focus || !(focus.startsWith('mail:') || focus.startsWith('run:'))) return;
-      rememberMailFactsVisit(deps.navigation, {
-        facts: { ...facts, loadingMore: false },
-        pages, selectedId, openData: new Set(openData), viewport: captureViewport(root), focus,
-      });
+      rememberVisit(focus, captureViewport(root));
     },
 
-    closeReaderFromKeyboard: (target) => desktop()
-      && target?.closest?.('.mail-facts-reader, .mail-facts-row-button[aria-current="true"]') != null && closeReader(),
+    closeReaderFromKeyboard: (target) =>
+      target?.closest?.('.mail-facts-reader, .mail-facts-row-button[aria-current="true"]') != null && closeReader(target),
 
     workspaceChanged: (active) => {
+      if (view === 'templates') {
+        templates.workspaceChanged(active);
+        return;
+      }
       if (view !== 'facts') return;
-      if (desktop()) {
-        const focusedRow = active?.closest?.(`[${MAIL_FACTS_ROW_ATTR}]`)?.getAttribute(MAIL_FACTS_ROW_ATTR);
-        if (focusedRow != null) selectedId = focusedRow;
+      if (!desktop() && selectedId !== null) {
+        listViewport ??= viewportAt(active);
+        pendingViewport = TOP_OF_FACTS;
+        if (!active?.closest?.('.mail-facts-reader')) pendingFocus = `reader:${selectedId}`;
       }
       deps.render();
     },
@@ -1107,27 +1204,42 @@ export const MAIL_FACTS_STYLES = `
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-header { margin:0 0 12px; min-width:0; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-header > .data-section-title { margin:0; font-size:20px; font-weight:600; line-height:1.2; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-intro { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-filters {
-  display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; min-width:0; margin:0 0 16px;
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-title--sr {
+  position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);
 }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-filters {
+  display:grid; grid-template-columns:repeat(2,minmax(0,14rem)) max-content; align-items:end; gap:8px; margin:0 0 8px;
+}
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-more-filters {
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr)); gap:8px 12px;
+  padding:12px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); margin:0 0 8px;
+  background:var(--surface);
+}
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-filters > .data-button {
+  min-height:var(--wc-control-h,44px); border-radius:var(--wc-radius,9px); font-weight:600;
+}
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-filters > .data-button[aria-expanded="true"] {
+  border-color:var(--accent); color:var(--accent); background:var(--accent-weak);
+}
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-list-summary {
+  display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px; margin:0 0 8px;
+}
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-applied-filters {
+  display:flex; flex-wrap:wrap; gap:4px 6px; min-width:0; margin:0; padding:0; list-style:none;
+  color:var(--muted); font-size:12px;
+}
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-applied-filters > li {
+  padding:2px 8px; border-radius:999px; background:var(--surface-sunk); overflow-wrap:anywhere;
+}
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-list-summary .data-button { min-height:var(--wc-control-h,40px); }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-filter { display:grid; gap:6px; min-width:0; font-size:12px; font-weight:600; line-height:1.4; color:var(--muted); }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-filter select { box-sizing:border-box; width:100%; min-width:0; max-width:100%; min-height:var(--wc-control-h,44px); padding:0 10px; border:1px solid var(--border-strong); border-radius:var(--wc-radius,9px); font:inherit; font-size:13px; font-weight:400; color:var(--fg); background:var(--surface); }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-email-filter {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0 0 12px; font-size: 13px;
 }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-email-filter strong { overflow-wrap: anywhere; }
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-columns {
-  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px;
-  padding: 0 10px 4px; font-size: 12px; font-weight: 600; color: var(--muted);
-}
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-row {
-  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px;
-  border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 10px; min-width: 0;
-}
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-row[data-unpaired="true"] { border-style: dashed; }
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-cell { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-cell-label { display: none; font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-list { display:grid; gap:8px; margin:0; padding:0; list-style:none; }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-compact-row[data-unpaired="true"] .mail-facts-row-button { border-style:dashed; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-subject { font-weight: 600; overflow-wrap: anywhere; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-subject,
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-runs a { color: var(--accent); text-decoration: none; }
@@ -1186,8 +1298,7 @@ export const MAIL_FACTS_STYLES = `
 }
 [${MAIL_FACTS_HOST_ATTR}="facts"] .mail-facts-header .mail-facts-views { margin:0; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-workspace {
-  /* Reserve room for the Data heading, collection controls, and filters. */
-  --mail-facts-pane-height:clamp(16rem, calc(100dvh - var(--wc-header-height,64px) - var(--wc-connection-banner-h,0px) - 23.5rem), 42rem);
+  --mail-facts-pane-height:clamp(15rem, calc(100dvh - var(--wc-header-height,64px) - var(--wc-connection-banner-h,0px) - 12.5rem), 52rem);
 }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-workspace-list {
   display:flex; flex-direction:column; min-width:0; max-height:var(--mail-facts-pane-height);
@@ -1209,7 +1320,9 @@ export const MAIL_FACTS_STYLES = `
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-compact-summary { display:grid; grid-template-columns:minmax(0,1fr) fit-content(45%); align-items:center; gap:8px; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-compact-summary > * { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-compact-subject { font-weight:600; }
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-compact-meta { display:flex; flex-wrap:wrap; gap:1px 8px; overflow-wrap:anywhere; }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-compact-meta { display:flex; justify-content:space-between; gap:8px; min-width:0; }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-compact-meta > :first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-compact-meta > :last-child { flex-shrink:0; font-variant-numeric:tabular-nums; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-workspace > .mail-facts-reader {
   display:flex; flex-direction:column; max-height:var(--mail-facts-pane-height); overflow:hidden; background:var(--surface);
 }
@@ -1218,28 +1331,34 @@ export const MAIL_FACTS_STYLES = `
   display:flex; align-items:center; justify-content:space-between; gap:12px; flex-shrink:0;
   padding:12px 16px; border-bottom:1px solid var(--border);
 }
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-header h3 { margin:0; font-size:18px; min-width:0; overflow-wrap:anywhere; }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-header :is(h2,h3) { margin:0; font-size:18px; min-width:0; overflow-wrap:anywhere; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-header .data-button { flex-shrink:0; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-body {
   display:grid; grid-auto-rows:max-content; gap:16px; padding:16px; min-height:0; min-width:0; overflow:auto; scrollbar-width:thin;
 }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-overview {
+  display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,1fr); align-items:start; gap:12px 16px;
+}
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-section { display:grid; gap:4px; min-width:0; overflow-wrap:anywhere; }
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-section + .mail-facts-reader-section { padding-top:12px; border-top:1px solid var(--border); }
-[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-section h4 { margin:0; font-size:14px; }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-runs { padding-top:12px; border-top:1px solid var(--border); }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader--page {
+  min-width:0; border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface);
+}
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader--page .mail-facts-reader-body { overflow:visible; }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader--page .mail-facts-reader-overview { grid-template-columns:minmax(0,1fr); }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader--page .mail-facts-reader-header :is(h2,h3,.data-button) { min-width:0; overflow-wrap:anywhere; }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-header .data-button { min-height:var(--wc-control-h,40px); }
+[${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader-section :is(h3,h4) { margin:0; font-size:14px; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader .mail-facts-heading:empty { display:none; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader .mail-facts-heading .mail-facts-notice { margin:0; padding:1px 8px; border-radius:999px; }
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader .mail-facts-data pre { max-height:none; overflow:visible; }
 ${MAIL_FACT_TEMPLATES_STYLES(MAIL_FACTS_HOST_ATTR)}
 [${MAIL_FACTS_HOST_ATTR}] .mail-facts-subjects { margin: 0; padding-left: 18px; font-size: 13px; overflow-wrap: anywhere; }
-@media (max-width: 720px) {
-  [${MAIL_FACTS_HOST_ATTR}] .mail-facts-columns { display: none; }
-  [${MAIL_FACTS_HOST_ATTR}] .mail-facts-row { grid-template-columns: minmax(0, 1fr); gap: 12px; }
-  [${MAIL_FACTS_HOST_ATTR}] .mail-facts-cell-label { display: block; }
-}
-@media (max-width:1100px) {
-  [${MAIL_FACTS_HOST_ATTR}] .mail-facts-filters { grid-template-columns:repeat(2,minmax(0,1fr)); }
-}
-@media (max-width:380px) {
-  [${MAIL_FACTS_HOST_ATTR}] .mail-facts-filters { grid-template-columns:minmax(0,1fr); }
+@media (max-width:640px) {
+  [${MAIL_FACTS_HOST_ATTR}="facts"] .mail-facts-header { margin-bottom:8px; }
+  [${MAIL_FACTS_HOST_ATTR}] .mail-facts-filters { grid-template-columns:repeat(2,minmax(0,1fr)) max-content; }
+  [${MAIL_FACTS_HOST_ATTR}] .mail-facts-filter select { font-size:16px; padding-inline:8px; }
+  [${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader--page .mail-facts-reader-header,
+  [${MAIL_FACTS_HOST_ATTR}] .mail-facts-reader--page .mail-facts-reader-body { padding:12px; }
 }
 `;

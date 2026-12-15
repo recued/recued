@@ -34,8 +34,9 @@ import { parseMailWorkReadRequest } from './mail-work-fresh-read.js';
 import { parseStoredBrief } from './chat-rolling-brief.js';
 import { parseMailWorkEvidence } from './mail-work-evidence.js';
 import { parseChatSearchCursor, searchChatHistory } from './chat-history-search.js';
-import { parseSessionListRequest, readChatSessionPage } from './chat-session-list.js';
+import { aiCaseListFeatures, parseSessionListRequest, readChatSessionPage, withAiCases } from './chat-session-list.js';
 import { parseChatDeliveryListRequest } from './chat-delivery-read.js';
+import { conversationChangesPage, parseConversationChangesCursor } from './chat-conversation-changes.js';
 import { createListPager, readListPageRequest, type ListPager } from './list-pager.js';
 import type { ChatHintStore } from './storage/chat-hint-store.js';
 import {
@@ -70,7 +71,10 @@ import {
   validateConnectionMcpAnnotationInput,
   validateInboundTokenChatModeUpdate,
   validateMcpInboundTokenInput,
-  type ChatEgressPacket,
+  type ChatEgressInputSummary,
+  type ChatEgressListResult,
+  type ChatEgressReadResult,
+  type ChatSessionChangesResult,
   type ChatTurnAcceptance,
   type ChatMessengerReceiveState,
   CHAT_MESSENGER_STATUS_BATCH,
@@ -85,6 +89,8 @@ import {
   type ChatModelSourceId,
   type ChatPickerTarget,
   type ChatPlanProposal,
+  type ChatPlanRevisionResult,
+  CHAT_PLAN_REVISION_NOTE_MAX,
   type ChatPlanRecord,
   type ChatSession,
   type ChatSessionBranchRequest,
@@ -98,6 +104,8 @@ import {
   type ChatHistoryCursor,
   type ChatSessionGetRequest,
   type ChatSessionSummary,
+  type ChatSessionAiAutomation,
+  type ChatSessionAiCase,
   type ChatSessionListRequest,
   type ChatSessionListResult,
   type ConnectionMcpAnnotationState,
@@ -140,6 +148,15 @@ import type {
   ExecutionSpanAnchorStore,
 } from './storage/execution-span-anchor-store.js';
 import type { RunCarryOnResult, RunCarryOnSessions } from './run-carry-on.js';
+import type { ChatSavedDraftContent } from '@recued/contracts';
+
+/** D-410 slice 4b — the Chats that are AI automation cases, as the Chat list reads them. */
+export interface ChatAiCases {
+  /** Each case's Chat, with its automation and whether the owner holds it: every case's, or those among the ids. */
+  readonly of: (chat_session_ids?: readonly string[]) => ReadonlyMap<string, ChatSessionAiCase>;
+  /** The automations with cases, by name, for the list's filter. */
+  readonly automations: () => readonly ChatSessionAiAutomation[];
+}
 
 export interface ChatRpcDeps {
   store: ChatStore;
@@ -161,6 +178,9 @@ export interface ChatRpcDeps {
   pickedCalendar?: (ref: ChatCalendarRefInput) => ChatCalendarRef | null;
   /** Late-bound to the actual receive supervisor; never inferred from sends. */
   messengerReceiveStatus?: (vendor: string) => ChatMessengerReceiveState;
+  /** D-410 slice 4b — the Chats that are AI automation cases, for the list's marks and its case filters. Absent: no AI
+   *  automation is composed here, so no Chat is a case, and a case filter keeps none. */
+  aiCases?: ChatAiCases;
   /** D-137 W2.3 § A.1.1 + § A.10 — Mary's per-connection MCP tool
    *  annotation store. When absent, the `chat.connection_mcp.*` rpcs
    *  throw `not_configured` (501) rather than fall back to a default. */
@@ -379,18 +399,21 @@ type ChatMethods =
   | 'chat.sessions.list'
   | 'chat.messages.search'
   | 'chat.session.get'
+  | 'chat.session.changes'
   | 'chat.session.create'
   | 'chat.session.branch'
   | 'chat.session.rename'
   | 'chat.session.delete'
   | 'chat.session.mark_seen'
   | 'chat.session.export'
+  | 'chat.egress.list'
   | 'chat.egress.get'
   | 'chat.deliveries.list'
   | 'chat.delivery.retry'
   | 'chat.delivery.skip'
   | 'chat.messenger.connect'
   | 'chat.messenger.status'
+  | 'chat.schedule.event_follow_up'
   | 'chat.schedules.list'
   | 'chat.schedule.create'
   | 'chat.schedule.update'
@@ -408,14 +431,20 @@ type ChatMethods =
   | 'chat.schedule.skip_next'
   | 'chat.schedule.undo_skip'
   | 'chat.turns.list'
+  | 'chat.draft.get'
+  | 'chat.draft.save'
+  | 'chat.draft.discard'
   | 'chat.turn.withdraw'
   | 'chat.turn.cancel'
   | 'chat.turn.retry'
   | 'chat.send'
+  | 'chat.send_read_only'
+  | 'chat.send_revision'
   | 'chat.data_diagnosis.resolve'
   | 'chat.plans.pending.list'
   | 'chat.plan.approve'
   | 'chat.plan.cancel'
+  | 'chat.plan.request_revision'
   | 'chat.execution.feedback'
   | 'chat.execution.feedback.retract'
   | 'chat.execution.diagnostics'
@@ -630,9 +659,10 @@ export const handleSessionsList = (
   // Both the WebSocket server and the webclient encode an omitted payload as
   // {}. It remains the legacy full-list call; only nonempty requests opt in.
   const emptyArgs = args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).length === 0;
+  const sendFeatures = deps.orchestrator.turnQueue ? { read_only_send_available: true as const } : {};
   if (args !== undefined && !emptyArgs) {
     const request = parseSessionListRequest(args);
-    if (deps.store.listSessionsPage) return readChatSessionPage(deps, request);
+    if (deps.store.listSessionsPage) return { ...readChatSessionPage(deps, request), ...sendFeatures };
   }
   let sessions = deps.store.listSessions();
   const bridge = deps.orchestrator.messengerBridge;
@@ -652,9 +682,12 @@ export const handleSessionsList = (
   // a turn"; the field missing entirely is "this server cannot tell you",
   // which is what an older one says by saying nothing. Collapsing them would
   // put the client back to inferring, which is the whole reason this exists.
-  return deps.sessionBusy === undefined
-    ? { sessions, ...messengerStatus, history_filters_available: true, messenger_status_refresh_available: true }
-    : { sessions, busy_session_ids: deps.sessionBusy.busySessionIds(), ...messengerStatus, history_filters_available: true, messenger_status_refresh_available: true };
+  return {
+    // D-410 slice 4b — every case's Chat marked, as message search filters this whole list.
+    sessions: withAiCases(deps, sessions), ...messengerStatus, ...sendFeatures,
+    ...(deps.sessionBusy ? { busy_session_ids: deps.sessionBusy.busySessionIds() } : {}),
+    history_filters_available: true, messenger_status_refresh_available: true, ...aiCaseListFeatures(deps),
+  };
 };
 
 export const handleMessengerStatus = (deps: ChatRpcDeps, args: ChatMessengerStatusRequest): ChatMessengerStatusResult => {
@@ -691,6 +724,7 @@ export const handleSessionGet = async (
     newest_cursor?: ChatHistoryCursor;
     quoted_replies_available?: boolean;
     branching_available?: true;
+    question_revision_available?: true;
   }
 > => {
   const safe = ensureRecordArgs('chat.session.get', args);
@@ -758,7 +792,8 @@ export const handleSessionGet = async (
   // stating: here the un-windowed read IS the complete answer.
   const capabilities = {
     quoted_replies_available: true,
-    ...(deps.store.branchSession && deps.store.canBranchFromSession?.(session) ? { branching_available: true as const } : {}),
+    ...(deps.store.branchSession && deps.store.canBranchFromSession?.(session)
+      ? { branching_available: true as const, question_revision_available: true as const } : {}),
   };
   return page === null
     ? { ...session, messages, plans, ...capabilities }
@@ -842,28 +877,90 @@ export const handlePlansPendingList = async (
   };
 };
 
-/** D-167 transparency — read back the aliased model-bound packets actually
- *  sent for an assistant message (the "what we sent to the LLM" surface, one
- *  per AI call). Lazy: the webclient calls this on expand, not in the message
- *  list. Empty array when nothing was captured (no AI call / pre-egress turn). */
-export const handleEgressGet = async (
-  deps: ChatRpcDeps,
-  args: { session_id: string; message_id: string },
-): Promise<{ packets: ChatEgressPacket[] }> => {
-  const safe = ensureRecordArgs('chat.egress.get', args);
-  const session_id = ensureNonEmptyString(
-    'chat.egress.get',
-    'session_id',
-    safe.session_id,
-  );
-  const message_id = ensureNonEmptyString(
-    'chat.egress.get',
-    'message_id',
-    safe.message_id,
-  );
+const canReadModelInputs = (client?: WsClient): boolean =>
+  client?.client_kind === 'webclient' && Boolean(client.client_token_id && (client.token_instance_id ?? client.instance_id));
+
+const handleSessionChanges = async (deps: ChatRpcDeps, args: unknown): Promise<ChatSessionChangesResult> => {
+  const method = 'chat.session.changes';
+  const safe = ensureRecordArgs(method, args);
+  const sessionId = ensureNonEmptyString(method, 'session_id', safe.session_id);
+  const before = parseConversationChangesCursor(safe.before);
+  ensureSession(deps, sessionId);
+  const plans = deps.planApprovalStore;
+  const calls = deps.store.toolCalls;
+  if (!plans?.listForSession || !calls) {
+    throw new RpcError('not_configured', 'Conversation changes are unavailable on this server.', 501);
+  }
+  const history = await plans.listForSession(sessionId);
+  return conversationChangesPage(sessionId, history, calls.listConfirmedLocalChanges(sessionId), before);
+};
+
+const requireModelInputsOwner = (client?: WsClient): void => {
+  if (!canReadModelInputs(client)) {
+    throw new RpcError('unauthorized', 'Open model inputs in your paired webclient.', 403);
+  }
+};
+
+const egressTarget = (deps: ChatRpcDeps, method: string, args: unknown) => {
+  const safe = ensureRecordArgs(method, args);
+  const session_id = ensureNonEmptyString(method, 'session_id', safe.session_id);
+  const message_id = ensureNonEmptyString(method, 'message_id', safe.message_id);
   ensureSession(deps, session_id);
-  const packets = await deps.store.getEgress(session_id, message_id);
-  return { packets };
+  return { session_id, message_id, safe };
+};
+
+const handleEgressList = (deps: ChatRpcDeps, args: unknown): ChatEgressListResult => {
+  const { session_id, message_id } = egressTarget(deps, 'chat.egress.list', args);
+  return { calls: deps.store.listEgress(session_id, message_id) };
+};
+
+const egressInputSummary = (capture: string): ChatEgressInputSummary | undefined => {
+  try {
+    const prompt = JSON.parse(capture)?.['llm.prompt'];
+    if (typeof prompt !== 'string') return undefined;
+    const body = JSON.parse(prompt);
+    if (!body || typeof body.user_message !== 'string') return undefined;
+    return {
+      earlier_messages: Array.isArray(body.chat_tail) ? body.chat_tail.length : 0,
+      tool_entries: Array.isArray(body.prior_tool_calls) ? body.prior_tool_calls.length : 0,
+      recalled_entries: Array.isArray(body.recall_context) ? body.recall_context.length : 0,
+      prefetched_entries: Array.isArray(body.prefetch_context) ? body.prefetch_context.length : 0,
+    };
+  } catch {
+    return undefined;
+  }
+};
+
+/** A selected capture is served in text pages so a large tool result or media
+ * reference cannot take over the chat RPC socket or the browser's layout. */
+const EGRESS_TEXT_PAGE = 64 * 1024;
+
+const egressIndex = (raw: unknown): number => {
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new RpcError('bad_request', 'Invalid model input position.', 400);
+  }
+  return raw;
+};
+
+export const handleEgressGet = async (deps: ChatRpcDeps, args: unknown): Promise<ChatEgressReadResult> => {
+  const { session_id, message_id, safe } = egressTarget(deps, 'chat.egress.get', args);
+  if (safe.call_index === undefined && safe.offset === undefined) {
+    return { packets: await deps.store.getEgress(session_id, message_id) };
+  }
+  const callIndex = egressIndex(safe.call_index);
+  const offset = safe.offset === undefined ? 0 : egressIndex(safe.offset);
+  const [packet] = await deps.store.getEgress(session_id, message_id, callIndex);
+  if (!packet) return { packets: [] };
+  if (offset > packet.prompt.length) throw new RpcError('bad_request', 'Invalid model input position.', 400);
+  let end = Math.min(offset + EGRESS_TEXT_PAGE, packet.prompt.length);
+  const last = packet.prompt.charCodeAt(end - 1);
+  if (end < packet.prompt.length && last >= 0xd800 && last <= 0xdbff) end -= 1;
+  const summary = offset === 0 ? egressInputSummary(packet.prompt) : undefined;
+  return {
+    packets: [{ ...packet, prompt: packet.prompt.slice(offset, end) }],
+    ...(summary ? { summary } : {}),
+    ...(end < packet.prompt.length ? { next_offset: end } : {}),
+  };
 };
 
 export const handleSessionCreate = async (
@@ -915,19 +1012,20 @@ export const handleSessionBranch = async (
   const safe = ensureRecordArgs(method, args);
   const session_id = ensureNonEmptyString(method, 'session_id', safe.session_id);
   const message_id = ensureNonEmptyString(method, 'message_id', safe.message_id);
-  const creation_id = safe.creation_id;
+  const { creation_id, kind } = safe;
   if (session_id.length > 512 || message_id.length > 512 || typeof creation_id !== 'string'
+    || (kind !== undefined && kind !== 'question')
     || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(creation_id)) {
-    throw new RpcError('bad_request', 'Invalid answer or branch creation ID.', 400);
+    throw new RpcError('bad_request', 'Invalid chat message or branch creation ID.', 400);
   }
   if (!deps.store.branchSession) throw new RpcError('not_configured', 'Chat branching is unavailable.', 501);
   try {
-    const branch = await deps.store.branchSession({ session_id, message_id, creation_id }, deps.now?.());
-    if (branch.created) {
-      await safeLogActivity(deps.auditLog, 'chat_session_created', branch.session_id,
-        JSON.stringify({ branched_from: { session_id, message_id } }));
+    const origin = { session_id, message_id, ...(kind === 'question' ? { kind } as const : {}) };
+    const { created, ...branch } = await deps.store.branchSession({ ...origin, creation_id }, deps.now?.());
+    if (created) {
+      await safeLogActivity(deps.auditLog, 'chat_session_created', branch.session_id, JSON.stringify({ branched_from: origin }));
     }
-    return { session_id: branch.session_id };
+    return branch;
   } catch (error) {
     if (error instanceof ChatVaultLockedError) {
       throw new RpcError('vault_locked', 'Unlock the server vault to branch this chat.', 409);
@@ -1055,6 +1153,51 @@ export const handleSessionExport = async (
   };
 };
 
+const requireDraftWebclient = (client: WsClient | undefined): void => {
+  if (!client?.instance_id || client.client_kind !== 'webclient') {
+    throw new RpcError('unauthorized', 'Saved Chat drafts require a paired webclient.', 401);
+  }
+};
+
+const draftRevisionOf = (value: unknown): string => {
+  if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)) {
+    throw new RpcError('bad_request', 'Invalid saved draft revision.', 400);
+  }
+  return value;
+};
+
+const savedDraftContentOf = (method: string, input: unknown): ChatSavedDraftContent => {
+  const { text, record_context, reply_to_message_id, read_only, revision_of_plan_id } = ensureRecordArgs(method, input);
+  if (typeof text !== 'string'
+    || (read_only !== undefined && typeof read_only !== 'boolean')
+    || (revision_of_plan_id !== undefined && (typeof revision_of_plan_id !== 'string' || !revision_of_plan_id.trim() || revision_of_plan_id.length > 512))
+    || (record_context !== undefined && (typeof record_context !== 'string' || !record_context || record_context.length > 70_000))
+    || (reply_to_message_id !== undefined && (typeof reply_to_message_id !== 'string'
+      || !reply_to_message_id.trim() || reply_to_message_id.length > 512))
+    || (!text.trim() && record_context === undefined && reply_to_message_id === undefined)) {
+    throw new RpcError('bad_request', 'A draft needs text, selected records, or a reply target.', 400);
+  }
+  const content = { text, ...(record_context !== undefined ? { record_context } : {}),
+    ...(revision_of_plan_id !== undefined ? { revision_of_plan_id } : {}),
+    ...(reply_to_message_id !== undefined ? { reply_to_message_id } : {}),
+    ...(read_only !== undefined ? { read_only } : {}) };
+  if (Buffer.byteLength(JSON.stringify(content), 'utf8') > 1024 * 1024) {
+    throw new RpcError('bad_request', 'This Chat draft is too large to save.', 400);
+  }
+  return content;
+};
+
+const savedDraftRequest = (deps: ChatRpcDeps, method: string, args: unknown, client: WsClient | undefined) => {
+  requireDraftWebclient(client);
+  const store = deps.store.savedDrafts;
+  if (!store || !deps.orchestrator.turnQueue) throw new RpcError('not_configured', 'Saved Chat drafts are unavailable.', 501);
+  const safe = ensureRecordArgs(method, args);
+  const sessionId = ensureNonEmptyString(method, 'session_id', safe.session_id);
+  if (sessionId.length > 512) throw new RpcError('bad_request', 'Invalid conversation ID.', 400);
+  ensureSession(deps, sessionId);
+  return { store, sessionId, safe };
+};
+
 export const handleSend = async (
   deps: ChatRpcDeps,
   args: {
@@ -1064,6 +1207,7 @@ export const handleSend = async (
     attachments?: Array<{ file_id: string; media_class: string; selection_revision?: string }>;
     submission_id?: string;
     queue_generation?: string;
+    saved_draft_revision?: string;
     repeat?: boolean;
     reply_to_message_id?: string;
     picker_state: { current: string };
@@ -1073,6 +1217,7 @@ export const handleSend = async (
     /** Optional lineage from the webclient's explicit verify-before-retry
      * handoff. The server validates the named action before accepting it. */
     retry_of_plan_id?: string;
+    revision_of_plan_id?: string;
     /** Optional explicit continuation of a prior same-session turn. This is a
      * conversational edge only; it carries no dispatch or approval authority. */
     continuation_of_turn_id?: string;
@@ -1086,6 +1231,7 @@ export const handleSend = async (
     /** D-406 (Q4) — calendar events the owner picked for this message (`chat-calendar-refs.ts`). */
     calendar_refs?: unknown;
   },
+  readOnlyMessage = false,
 ): Promise<ChatTurnAcceptance & {
   turn_id: string;
   data_diagnosis?: ChatDataDiagnosisContext;
@@ -1102,6 +1248,23 @@ export const handleSend = async (
   if ((submission_id?.length ?? 0) > 128 || (safe.repeat !== undefined && typeof safe.repeat !== 'boolean')
     || (safe.read_only !== undefined && typeof safe.read_only !== 'boolean')) {
     throw new RpcError('bad_request', 'Invalid conversation submission.', 400);
+  }
+  if (readOnlyMessage && !deps.orchestrator.turnQueue) {
+    throw new RpcError('not_configured', 'Read-only sending is unavailable.', 501);
+  }
+  const draftRevision = safe.saved_draft_revision === undefined ? undefined : draftRevisionOf(safe.saved_draft_revision);
+  if (draftRevision !== undefined) {
+    if (!submission_id) throw new RpcError('bad_request', 'A saved draft send needs a submission ID.', 400);
+    if (!deps.store.savedDrafts || !deps.orchestrator.turnQueue) {
+      throw new RpcError('not_configured', 'Saved Chat drafts are unavailable.', 501);
+    }
+    const draft = await deps.store.savedDrafts.get(session_id);
+    if (draft?.revision === draftRevision && draft.read_only === true && !readOnlyMessage && safe.read_only !== false) {
+      throw new RpcError('bad_request', 'Use a current webclient to send this read-only draft.', 400);
+    }
+    if (draft?.revision === draftRevision && draft.revision_of_plan_id && safe.revision_of_plan_id !== draft.revision_of_plan_id) {
+      throw new RpcError('bad_request', 'Open the saved correction in a current webclient to send it for revision.', 400);
+    }
   }
   const mail_work = safe.mail_work === undefined ? undefined : parseMailWorkReadRequest(safe.mail_work);
   const queue_generation = safe.queue_generation === undefined ? undefined
@@ -1290,8 +1453,20 @@ export const handleSend = async (
       400,
     );
   }
+  const readOnly = readOnlyMessage || safe.read_only === true || mail_work !== undefined;
+  const revisionOf = safe.revision_of_plan_id === undefined ? undefined
+    : ensureNonEmptyString('chat.send', 'revision_of_plan_id', safe.revision_of_plan_id);
+  if (revisionOf !== undefined) {
+    const plans = deps.planApprovalStore;
+    if (!plans?.listForSession) throw new RpcError('not_configured', 'Chat revision history is unavailable.', 501);
+    const origin = (await plans.listForSession(session_id)).find(record => record.plan.plan_id === revisionOf);
+    if (safe.retry_of_plan_id !== undefined || safe.data_diagnosis !== undefined || mail_work !== undefined
+      || !origin?.revision_note || origin.plan.status !== 'cancelled' || !origin.payload_available) {
+      throw new RpcError('bad_request', 'Open the rejected proposal in this Chat to send its correction.', 400);
+    }
+  }
   // A retry exists to run a write again; a read-only turn could never run it.
-  if (safe.retry_of_plan_id !== undefined && (safe.read_only === true || mail_work !== undefined)) {
+  if (safe.retry_of_plan_id !== undefined && readOnly) {
     throw new RpcError(
       'bad_request',
       'chat.send: a read-only turn cannot also request a retry',
@@ -1452,6 +1627,7 @@ export const handleSend = async (
       .runTurn({
         ...(submission_id ? { submission_id } : {}),
         ...(queue_generation ? { queue_generation } : {}),
+        ...(draftRevision ? { saved_draft_revision: draftRevision } : {}),
         ...(safe.repeat === true ? { repeat: true } : {}),
         ...(reply_to_message_id ? { reply_to_message_id } : {}),
         session_id,
@@ -1468,8 +1644,10 @@ export const handleSend = async (
           ? { continuation_of_turn_id }
           : {}),
         ...(retry_of_plan_id ? { retry_of_plan_id } : {}),
+        ...(revisionOf !== undefined ? { revision_of_plan_id: revisionOf } : {}),
         ...(data_diagnosis ? { data_diagnosis } : {}),
-        ...((safe.read_only === true || mail_work !== undefined) ? { read_only: true } : {}),
+        ...(readOnly ? { read_only: true } : {}),
+        ...(readOnlyMessage ? { read_only_message: true } : {}),
         ...(mail_work ? { mail_work } : {}),
         on_accepted: (ack) => {
           acceptedTurnId = ack.turn_id;
@@ -1872,6 +2050,13 @@ const resolvePlanRpc = async (
       400,
     );
   }
+  await announcePlanResolution(deps, resolved, next_status);
+  return { plan: resolved };
+};
+
+const announcePlanResolution = async (
+  deps: ChatRpcDeps, resolved: ChatPlanProposal, next_status: 'approved' | 'cancelled',
+): Promise<void> => {
   // Audit + broadcast. Audit failures are best-effort; broadcast
   // failures are best-effort. Neither aborts the rpc — the rpc itself
   // succeeded.
@@ -1880,7 +2065,7 @@ const resolvePlanRpc = async (
     next_status === 'approved' ? 'chat_plan_approved' : 'chat_plan_cancelled',
     `${resolved.session_id}:${resolved.turn_id}:${resolved.tool}`,
     JSON.stringify({
-      plan_id,
+      plan_id: resolved.plan_id,
       tier: resolved.tier,
       classification: resolved.classification,
     }),
@@ -1908,7 +2093,31 @@ const resolvePlanRpc = async (
       // be rolled back or surfaced as failed because compilation was unavailable.
     }
   }
-  return { plan: resolved };
+};
+
+export const handlePlanRequestRevision = async (
+  deps: ChatRpcDeps,
+  args: unknown,
+): Promise<ChatPlanRevisionResult> => {
+  const method = 'chat.plan.request_revision';
+  const input = ensureRecordArgs(method, args);
+  const plan_id = ensureNonEmptyString(method, 'plan_id', input.plan_id);
+  const session_id = ensureNonEmptyString(method, 'session_id', input.session_id);
+  const args_hash = ensureNonEmptyString(method, 'args_hash', input.args_hash);
+  const correction = typeof input.correction === 'string' ? input.correction.trim() : '';
+  if (!correction || correction.length > CHAT_PLAN_REVISION_NOTE_MAX) {
+    throw new RpcError('bad_request', `Enter a correction of up to ${CHAT_PLAN_REVISION_NOTE_MAX} characters.`, 400);
+  }
+  const store = deps.planApprovalStore;
+  if (!store?.requestRevision) throw new RpcError('not_configured', 'Chat revisions are unavailable on this server.', 501);
+  try {
+    const { result, changed } = await store.requestRevision({ plan_id, session_id, args_hash, correction }, (deps.now ?? Date.now)());
+    if (changed && result.outcome === 'requested') await announcePlanResolution(deps, result.record.plan, 'cancelled');
+    return result;
+  } catch (error) {
+    if (error instanceof ChatVaultLockedError) throw new RpcError('vault_locked', 'Unlock the server vault to save the correction.', 409);
+    throw error;
+  }
 };
 
 export const handlePlanApprove = async (
@@ -3687,14 +3896,17 @@ export const makeChatHandlers = (
       'chat.sessions.list',
       'chat.messages.search',
       'chat.session.get',
+      'chat.session.changes',
       'chat.session.create',
       'chat.session.branch',
       'chat.session.rename',
       'chat.session.delete',
       'chat.session.export',
+      'chat.egress.list',
       'chat.egress.get',
       'chat.deliveries.list', 'chat.delivery.retry', 'chat.delivery.skip', 'chat.messenger.connect',
       'chat.messenger.status',
+      'chat.schedule.event_follow_up',
       'chat.schedules.list',
       'chat.schedule.create',
       'chat.schedule.update',
@@ -3712,14 +3924,20 @@ export const makeChatHandlers = (
       'chat.schedule.skip_next',
       'chat.schedule.undo_skip',
       'chat.turns.list',
+      'chat.draft.get',
+      'chat.draft.save',
+      'chat.draft.discard',
       'chat.turn.withdraw',
       'chat.turn.cancel',
       'chat.turn.retry',
       'chat.send',
+      'chat.send_read_only',
+      'chat.send_revision',
       'chat.data_diagnosis.resolve',
       'chat.plans.pending.list',
       'chat.plan.approve',
       'chat.plan.cancel',
+      'chat.plan.request_revision',
       'chat.execution.feedback',
       'chat.execution.feedback.retract',
       'chat.execution.diagnostics',
@@ -3760,6 +3978,12 @@ export const makeChatHandlers = (
       'chat.inbound_token.tool_catalog',
     ],
     handlers: {
+      'chat.schedule.event_follow_up': async (args, client) => {
+        if (!client?.instance_id) throw new RpcError('unauthorized', 'Calendar follow-up prompts require a paired client.', 401);
+        const service = deps.orchestrator.promptSchedules;
+        if (!service) throw new RpcError('not_configured', 'Scheduled prompts are unavailable.', 501);
+        return service.forEvent(args);
+      },
       'chat.schedules.list': async (args, client) => {
         if (!client?.instance_id) throw new RpcError('unauthorized', 'Scheduled prompts require a paired client.', 401);
         return handlePromptSchedule(deps, 'list', args);
@@ -3837,8 +4061,17 @@ export const makeChatHandlers = (
       },
       'chat.session.mark_seen': async (args: unknown) =>
         handleSessionMarkSeen(deps, args as { session_id: string }),
-      'chat.session.get': async (args) =>
-        handleSessionGet(deps, args),
+      'chat.session.get': async (args, client) => {
+        const session = await handleSessionGet(deps, args);
+        return canReadModelInputs(client) ? { ...session, model_inputs_available: true,
+          ...(deps.planApprovalStore?.listForSession && deps.store.toolCalls ? { changes_available: true } : {}) } : session;
+      },
+      'chat.session.changes': async (args, client) => {
+        if (!canReadModelInputs(client)) {
+          throw new RpcError('unauthorized', 'Open conversation changes in your paired webclient.', 403);
+        }
+        return handleSessionChanges(deps, args);
+      },
       'chat.session.create': async (args) =>
         handleSessionCreate(deps, args as { title?: string } | void),
       'chat.session.branch': async (args, client) => {
@@ -3855,8 +4088,14 @@ export const makeChatHandlers = (
         handleSessionDelete(deps, args as { session_id: string }),
       'chat.session.export': async (args) =>
         handleSessionExport(deps, args as { session_id: string }),
-      'chat.egress.get': async (args) =>
-        handleEgressGet(deps, args as { session_id: string; message_id: string }),
+      'chat.egress.list': async (args, client) => {
+        requireModelInputsOwner(client);
+        return handleEgressList(deps, args);
+      },
+      'chat.egress.get': async (args, client) => {
+        requireModelInputsOwner(client);
+        return handleEgressGet(deps, args);
+      },
       'chat.deliveries.list': async (args, client) => {
         if (!client?.instance_id) throw new RpcError('unauthorized', 'Delivery status requires a paired client.', 401);
         return handleChatDelivery(deps, 'list', args) as Promise<import('@recued/contracts').ChatDeliverySnapshot>;
@@ -3881,6 +4120,29 @@ export const makeChatHandlers = (
         if (!client?.instance_id) throw new RpcError('unauthorized', 'Conversation queue requires a paired client.', 401);
         return handleChatQueue(deps, 'list', args) as Promise<import('@recued/contracts').ChatTurnQueueSnapshot>;
       },
+      'chat.draft.get': async (args, client) => {
+        const { store, sessionId } = savedDraftRequest(deps, 'chat.draft.get', args, client);
+        return { draft: await store.get(sessionId) };
+      },
+      'chat.draft.save': async (args, client) => {
+        const method = 'chat.draft.save';
+        const { store, sessionId, safe } = savedDraftRequest(deps, method, args, client);
+        const expected = safe.expected_revision === null ? null : draftRevisionOf(safe.expected_revision);
+        const content = savedDraftContentOf(method, safe.content);
+        if (expected !== null && content.read_only === undefined) {
+          const previous = await store.get(sessionId);
+          if (previous?.revision === expected && previous.read_only === true) content.read_only = true;
+        }
+        const result = await store.save(sessionId, expected, content, deps.now?.());
+        if (result.status === 'applied') safeBroadcast(deps.broadcast, 'composer_draft', sessionId, true);
+        return result;
+      },
+      'chat.draft.discard': async (args, client) => {
+        const { store, sessionId, safe } = savedDraftRequest(deps, 'chat.draft.discard', args, client);
+        const result = await store.discard(sessionId, draftRevisionOf(safe.expected_revision));
+        if (result.status === 'applied') safeBroadcast(deps.broadcast, 'composer_draft', sessionId, true);
+        return result;
+      },
       'chat.turn.withdraw': async (args, client) => {
         if (!client?.instance_id) throw new RpcError('unauthorized', 'Withdrawal requires a paired client.', 401);
         return handleChatQueue(deps, 'withdraw', args) as Promise<import('@recued/contracts').ChatWithdrawnDraft>;
@@ -3893,11 +4155,21 @@ export const makeChatHandlers = (
         if (!client?.instance_id) throw new RpcError('unauthorized', 'Conversation queue requires a paired client.', 401);
         return handleChatQueue(deps, 'retry', args) as Promise<ChatTurnAcceptance>;
       },
-      'chat.send': async (args) =>
-        handleSend(
-          deps,
-          args as Parameters<typeof handleSend>[1],
-        ),
+      'chat.send': async (args, client) => {
+        if (args?.saved_draft_revision !== undefined) requireDraftWebclient(client);
+        return handleSend(deps, args as Parameters<typeof handleSend>[1]);
+      },
+      'chat.send_read_only': async (args, client) => {
+        if (!client?.instance_id || client.client_kind !== 'webclient') {
+          throw new RpcError('unauthorized', 'Read-only sending requires a paired webclient.', 401);
+        }
+        return handleSend(deps, args as Parameters<typeof handleSend>[1], true);
+      },
+      'chat.send_revision': async (args, client) => {
+        requireDraftWebclient(client);
+        ensureNonEmptyString('chat.send_revision', 'revision_of_plan_id', args?.revision_of_plan_id);
+        return handleSend(deps, args as Parameters<typeof handleSend>[1], args?.read_only === true);
+      },
       'chat.data_diagnosis.resolve': async (args) =>
         handleDataDiagnosisResolve(
           deps,
@@ -3907,6 +4179,10 @@ export const makeChatHandlers = (
         handlePlansPendingList(deps),
       'chat.plan.approve': async (args) => handlePlanApprove(deps, args),
       'chat.plan.cancel': async (args) => handlePlanCancel(deps, args),
+      'chat.plan.request_revision': async (args, client) => {
+        if (!client.instance_id) throw new RpcError('unauthorized', 'A paired client is required to request a Chat revision.', 401);
+        return handlePlanRequestRevision(deps, args);
+      },
       'chat.execution.feedback': async (args) =>
         handleExecutionCaseFeedback(deps, args),
       'chat.execution.feedback.retract': async (args) =>

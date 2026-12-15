@@ -49,12 +49,31 @@ export interface CanonicalOpToolDescriptor {
   alias: string;
   verb: string;
   description: string;
+  /** 2026-12-01 — its title (MCP `annotations.title`, the Claude directory's 5.E): {@link canonicalOpToolTitle}. */
+  title: string;
   inputSchema: unknown;
   classification: 'read' | 'write' | 'unknown';
   /** the bound connections this alias can resolve against, for the description and
    *  for the caller's own pre-check. NOT part of the identity. */
   connections: readonly string[];
 }
+
+/** 2026-12-01 — a canonical op's title: what it does to which record, in the words the AI tools' titles use
+ *  ("Add a contact", "Search deals"), and that it acts in an app the owner connected. */
+export const canonicalOpToolTitle = (alias: string, verb: string): string => {
+  const noun = alias.replace(/_/gu, ' ');
+  const one = `${/^[aeiou]/iu.test(noun) ? 'an' : 'a'} ${noun}`;
+  const many = /[^aeiou]y$/iu.test(noun)
+    ? `${noun.slice(0, -1)}ies`
+    : /(s|x|z|ch|sh)$/iu.test(noun) ? `${noun}es` : `${noun}s`;
+  const what = verb === 'search' ? `Search ${many}`
+    : verb === 'read' ? `Read ${one}`
+    : verb === 'create' ? `Add ${one}`
+    : verb === 'update' ? `Change ${one}`
+    : verb === 'delete' ? `Delete ${one}`
+    : `${verb.charAt(0).toUpperCase()}${verb.slice(1)} ${one}`;
+  return `${what} in a connected app`;
+};
 
 const aliasOf = (entry: ConnectionVendorEntity): string | undefined =>
   entry.crm_alias ?? entry.acct_alias;
@@ -210,6 +229,7 @@ export const buildCanonicalOpToolDescriptors = (input: {
         alias,
         verb,
         classification: ingredientRiskToGrantClassification(risk),
+        title: canonicalOpToolTitle(alias, verb),
         description:
           `Canonical ${alias} ${verb} — resolves to the vendor operation of the `
           + `named connection at dispatch. Available connections: `

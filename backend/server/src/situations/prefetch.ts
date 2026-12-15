@@ -8,6 +8,7 @@ import { ASSET_PROJECTION_CITATION_GUIDANCE, ASSET_COMPARISON_READ_GUIDANCE } fr
 import { PEOPLE_HINT } from '../chat-people-hint.js';
 import { situationPrefetchSourceCapture } from './prefetch-source-citations.js';
 import { situationText } from './query.js';
+import { isMessengerOwnerVerified } from '../messenger-owner-turn.js';
 
 export const SITUATION_PREFETCH_MIDDLEWARE_ID = 'situation-prefetch';
 /** A guard against a lookup that never ends, not a latency target: a missed lookup
@@ -16,6 +17,22 @@ export const SITUATION_PREFETCH_MIDDLEWARE_ID = 'situation-prefetch';
  * on every turn at background priority (about 420 ms; 90 ms at normal priority). */
 export const SITUATION_PREFETCH_BUDGET_MS = 2_000;
 export const SITUATION_PREFETCH_MAX_BYTES = SITUATION_CONTEXT_MAX_BYTES;
+/** 2026-11-30 — the most of the owner's pursuits a turn is shown (`renderPursuitsBlock`). */
+export const PREFETCH_PURSUITS_SHOWN = 12;
+/** 2026-11-30 (the owner: "a pursuit or any kind, is actually just a tool call away, from any where and whenever", then
+ *  "go ahead and do all three") — the owner's pursuits, each with its ref, so a record of something they did toward one
+ *  counts toward it. Measured before it (the anytime replay, 30 runs): what the message did not name ("Went for a 5k"
+ *  for a half marathon, "scales" for the piano, "Duolingo" for Spanish) was recorded toward nothing 12 times in 12,
+ *  even after the model searched; the lookup brings only what the words match. A private one is marked so.
+ *  ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+export const PURSUITS_BLOCK_HEADER = 'Their pursuits, each with its ref: when they say they did or skipped something toward one, '
+  + 'its episode.record record gives that ref as `pursuit` (a 10 km ride for a cycling pursuit, an hour of flashcards for a language).';
+export const renderPursuitsBlock = (rows: readonly Record<string, unknown>[], total: number): string => rows.length === 0 ? '' : [PURSUITS_BLOCK_HEADER,
+  ...rows.map((row) => {
+    const ref = row.ref as { collection?: unknown; id?: unknown } | undefined;
+    return `- ${String((row.what as { value?: unknown } | undefined)?.value ?? '')} ${JSON.stringify({ collection: ref?.collection, id: ref?.id })}${row.private === true ? ' (private)' : ''}`;
+  }),
+  ...(total > rows.length ? [`And ${String(total - rows.length)} more: situation.query with close: true lists them all for a day.`] : [])].join('\n');
 const stripMarkers = (value: unknown): unknown => Array.isArray(value) ? value.map(stripMarkers)
   : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== '__entity').map(([key, item]) => [key, stripMarkers(item)])) : value;
 type PrefetchRow = SituationItem & { cluster_id: string; ambiguous?: boolean; citation_source?: Record<string, unknown> } & Record<string, unknown>;
@@ -148,11 +165,25 @@ export const createSituationPrefetch = (deps: {
 }): Middleware => ({
   id: SITUATION_PREFETCH_MIDDLEWARE_ID,
   async prompt(ctx: TurnContext): Promise<void> {
-    if (ctx.source?.channel !== 'chat') return;
+    // The app's chat, and since D-412 slice 3 a messenger turn whose message came from the connection's enrolled owner
+    //   (the owner: "enrolled sender only for now"). 2026-11-30 this was tried for the owner's messenger chat and nothing
+    //   arrived: a messenger turn was not aliased (D-213 §5), and the egress drops every lookup part on a turn it does not
+    //   alias, on purpose. D-412 slice 2 aliased it.
+    if (ctx.source?.channel !== 'chat' && !(ctx.source?.channel === 'messenger' && isMessengerOwnerVerified(ctx.state))) return;
     const access = deps.getAccess(); if (!access) return;
     const measure = deps.measure ?? access.measure;
     const message = [...ctx.history].reverse().find(entry => entry.role === 'user')?.text;
     if (!message?.trim()) return;
+    // 2026-11-30 — the owner's pursuits, whatever the message matches: the owner's own sources only (`closingPursuits`).
+    try {
+      const pursuits = access.closingPursuits?.(ctx.source) ?? [];
+      if (pursuits.length > 0) {
+        // A situation item's closed shape (`chat-pii-source.ts`): the chat refuses a row that is not one.
+        const rows = pursuits.slice(0, PREFETCH_PURSUITS_SHOWN).map(pursuit => ({ ref: pursuit.ref, kind: 'pursuit',
+          what: { value: pursuit.title, verdict: 'unknown', basis: 'declared', evidence: [pursuit.ref] }, ...(pursuit.private ? { private: true } : {}) }));
+        ctx.prompt.contribute({ role: 'entity', entity: 'situation_item', payload: rows, render: shown => renderPursuitsBlock(shown, pursuits.length) });
+      }
+    } catch { /* the turn goes on without them, as before */ }
     const controller = new AbortController();
     const started = performance.now();
     const budget = Math.max(1, Math.min(SITUATION_PREFETCH_BUDGET_MS, deps.budget_ms ?? SITUATION_PREFETCH_BUDGET_MS));

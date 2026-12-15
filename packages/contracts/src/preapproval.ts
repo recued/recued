@@ -1,6 +1,7 @@
 /** D-261: a proposal is a locator for owner review, never an execution permit.
  * Public methods deliberately contain no origin, grant or approved input. */
 import { RpcError } from './rpc/types.js';
+import type { MailDraftContent } from './mail-drafts.js';
 
 export const PREAPPROVAL_PROTOCOL_VERSION = 1 as const;
 export const PREAPPROVAL_NOTIFICATION_HANDLER = 'preapproval.review.v1' as const;
@@ -32,17 +33,29 @@ export type PreapprovalErrorCode = (typeof PREAPPROVAL_ERROR_CODES)[number];
 
 export type PreapprovalJson = null | boolean | number | string
   | PreapprovalJson[] | { [key: string]: PreapprovalJson };
+export const MAIL_UNDO_SEND_MS = 20_000;
+
 export type PreapprovalActivation =
   | { kind: 'one_shot'; run_at: number; time_zone: string }
+  | { kind: 'mail_undo_send' }
   | { kind: 'next_schedule'; schedule_id: string; expected_revision: number }
   /** D-319 — the next run of one dish's auto-run timer. */
   | { kind: 'next_auto_run'; recipe_id: string; publisher_id: string; dish_id: string; expected_revision: number }
   | { kind: 'next_trigger'; trigger_id: string; expected_revision: number };
+export interface ScheduledMailReplacement {
+  proposal_id: string;
+  expected_execution_revision: number;
+}
+export interface ScheduledMailEdit {
+  original: ScheduledMailReplacement;
+  activation: Extract<PreapprovalActivation, { kind: 'one_shot' }>;
+  content: MailDraftContent;
+}
 export interface PreparePreapproval {
   idempotency_key: string;
   subject:
     | { kind: 'recipe'; recipe_id: string; publisher_id: string; config: Record<string, PreapprovalJson> }
-    | { kind: 'mail_draft'; draft_id: string; draft_revision: number; send_if_no_reply?: true };
+    | { kind: 'mail_draft'; draft_id: string; draft_revision: number; send_if_no_reply?: true; replaces?: ScheduledMailReplacement };
   activation: PreapprovalActivation;
   decision_deadline: number;
   dispatch_deadline: number;
@@ -120,7 +133,8 @@ export interface PreapprovalRevokeRequest {
   expected_revision: number;
   request_id: string;
 }
-export interface PreapprovalListRequest { cursor?: string; limit?: number }
+export type PreapprovalHistoryView = 'recent' | 'needs_checking';
+export interface PreapprovalListRequest { cursor?: string; limit?: number; history?: PreapprovalHistoryView }
 
 /** A path is structural. Equal args never collapse two loop/child calls. */
 export type PreapprovalInvocationPath = Array<
@@ -202,7 +216,9 @@ export interface PreapprovalReview extends PreapprovalResult {
 }
 export interface PreapprovalMemberOutcome {
   /** Present only for retained, supported private attempts on this server. */
-  provider_verification?: 'mail';
+  provider_verification?: 'mail' | 'calendar';
+  /** Provider link from a positive observation of the original create attempt. */
+  verified_calendar_event_url?: string;
   local_receipt?: import('./resource-review.js').LocalMutationReceiptSummary;
   mail_follow_up_stop?: PreapprovalMailFollowUpStop;
   member_id: string;
@@ -218,6 +234,7 @@ export interface PreapprovalMemberOutcome {
 }
 export type PreapprovalMailFollowUpStop =
   | { kind: 'reply'; reply_ref: import('./reminder.js').ReminderMailReference }
+  | { kind: 'recipient_paused' }
   | { kind: 'review' };
 /** A locator only. Outcomes and provider evidence are always host-derived. */
 export interface PreapprovalReconcileRequest { proposal_id: string; member_id: string }
@@ -228,8 +245,32 @@ export interface PreapprovalReconcileResult {
   evidence_id?: string;
   inspection: PreapprovalInspection;
 }
+
+export const safeGoogleCalendarEventUrl = (value: unknown): string | undefined => {
+  if (typeof value !== 'string' || value.length > 4_096) return;
+  try {
+    const url = new URL(value);
+    if ((url.origin !== 'https://calendar.google.com' && url.origin !== 'https://www.google.com')
+      || url.username || url.password || url.pathname !== '/calendar/event') return;
+    const id = url.searchParams.get('eid');
+    if (id && /^[A-Za-z0-9_+\/=-]+$/.test(id)) {
+      return `https://calendar.google.com/calendar/event?eid=${encodeURIComponent(id)}`;
+    }
+  } catch { /* Provider links can be unavailable or malformed. */ }
+};
 export interface PreapprovalInspection extends PreapprovalResult {
+  /** Display name for a list row. Full reviewed inputs stay in the individual review. */
+  run_title?: string;
+  mail_undo_send?: { send_at: number; server_now: number } | { draft_id: string };
   recovery?: { eligible: boolean; reason: string | null; successor_proposal_id: string | null };
+  /** Individual owner detail for an approved, unclaimed one-time email. */
+  scheduled_mail_edit?: ScheduledMailEdit;
+  scheduled_mail_replacement?: {
+    original_proposal_id: string;
+    original_status: PreapprovalExecutionStatus | null;
+    original_pending: boolean;
+    draft_id: string;
+  };
   retired_review?: { at: number; recipe_name: string };
   /** Full immutable material for an individual owner's get. List pages omit
    * it. No challenge is minted by inspecting an accepted execution. */
@@ -242,6 +283,15 @@ export interface PreapprovalInspection extends PreapprovalResult {
   created_at: number;
   updated_at: number;
 }
+
+/** Reconciliation can settle an operation without rewriting the original run's receipt. */
+export const preapprovalNeedsChecking = (run: Pick<PreapprovalInspection, 'execution_status' | 'members' | 'coverage'>): boolean => {
+  const uncertain = run.members.filter(member => member.status === 'in_doubt'
+    || (run.execution_status === 'in_doubt' && member.status === 'dispatching'));
+  if (run.execution_status === 'in_doubt' && (uncertain.length === 0 || run.coverage === 'partial')) return true;
+  return uncertain.some(member => member.reconciled_outcome === null && member.local_receipt === undefined);
+};
+
 export interface PreapprovalCapabilities {
   protocol_version: typeof PREAPPROVAL_PROTOCOL_VERSION;
   activation_kinds: PreapprovalActivation['kind'][];
@@ -249,6 +299,7 @@ export interface PreapprovalCapabilities {
   child_calls: string[];
   decision_channels: Array<'webclient' | 'telegram'>;
   limits: PreapprovalLimits;
+  reviewed_run_history?: true;
 }
 
 const bad = (): never => { throw new RpcError('bad_request', 'Invalid pre-approval request.', 400); };
@@ -312,6 +363,10 @@ export const parsePreapprovalActivation = (value: unknown): PreapprovalActivatio
     try { new Intl.DateTimeFormat('en', { timeZone: time_zone }); } catch { return bad(); }
     return { kind, run_at: integer(row.run_at), time_zone };
   }
+  if (kind === 'mail_undo_send') {
+    closed(value, ['kind']);
+    return { kind };
+  }
   if (kind === 'next_schedule') {
     const row = closed(value, ['kind', 'schedule_id', 'expected_revision']);
     return { kind, schedule_id: string(row.schedule_id), expected_revision: integer(row.expected_revision) };
@@ -337,14 +392,22 @@ export const parsePreparePreapproval = (value: unknown): PreparePreapproval => {
     if (new TextEncoder().encode(JSON.stringify(config)).byteLength > PREAPPROVAL_LIMITS.plan_bytes) return bad();
     parsedSubject = { kind: 'recipe', recipe_id: string(subject.recipe_id), publisher_id: string(subject.publisher_id), config };
   } else if (subject.kind === 'mail_draft') {
-    closed(subject, ['kind', 'draft_id', 'draft_revision'], ['send_if_no_reply']);
+    closed(subject, ['kind', 'draft_id', 'draft_revision'], ['send_if_no_reply', 'replaces']);
     if (subject.send_if_no_reply !== undefined && subject.send_if_no_reply !== true) return bad();
+    const replaces = subject.replaces === undefined ? undefined
+      : closed(subject.replaces, ['proposal_id', 'expected_execution_revision']);
     parsedSubject = { kind: 'mail_draft', draft_id: string(subject.draft_id), draft_revision: integer(subject.draft_revision),
-      ...(subject.send_if_no_reply === true ? { send_if_no_reply: true } : {}) };
+      ...(subject.send_if_no_reply === true ? { send_if_no_reply: true } : {}),
+      ...(replaces ? { replaces: { proposal_id: parsePreapprovalId(replaces.proposal_id, 'pap'),
+        expected_execution_revision: integer(replaces.expected_execution_revision) } } : {}) };
   } else return bad();
   const decision_deadline = integer(row.decision_deadline);
   const dispatch_deadline = integer(row.dispatch_deadline);
   const activation = parsePreapprovalActivation(row.activation);
+  if (parsedSubject.kind === 'mail_draft' && parsedSubject.replaces
+    && (parsedSubject.send_if_no_reply || activation.kind !== 'one_shot')) return bad();
+  if (activation.kind === 'mail_undo_send' && (parsedSubject.kind !== 'mail_draft'
+    || parsedSubject.send_if_no_reply || dispatch_deadline - decision_deadline < MAIL_UNDO_SEND_MS)) return bad();
   if (decision_deadline >= dispatch_deadline || (activation.kind === 'one_shot'
     && (decision_deadline > activation.run_at || activation.run_at >= dispatch_deadline))) return bad();
   return { idempotency_key: string(row.idempotency_key, 128), subject: parsedSubject,
@@ -386,9 +449,14 @@ export const parsePreapprovalRevoke = (value: unknown): PreapprovalRevokeRequest
   return { grant_id: parsePreapprovalId(row.grant_id, 'pag'),
     expected_revision: integer(row.expected_revision), request_id: string(row.request_id, 128) };
 };
-export const parsePreapprovalList = (value: unknown): Required<PreapprovalListRequest> => {
-  const row = closed(value ?? {}, [], ['cursor', 'limit']);
+export const parsePreapprovalList = (value: unknown): {
+  cursor: string; limit: number; history?: PreapprovalHistoryView;
+} => {
+  const row = closed(value ?? {}, [], ['cursor', 'limit', 'history']);
   const limit = row.limit === undefined ? PREAPPROVAL_LIMITS.list_default : integer(row.limit);
   if (limit < 1 || limit > PREAPPROVAL_LIMITS.list_max) return bad();
-  return { cursor: row.cursor === undefined ? '' : parsePreapprovalId(row.cursor, 'pap'), limit };
+  const history = row.history;
+  if (history !== undefined && history !== 'recent' && history !== 'needs_checking') return bad();
+  return { cursor: row.cursor === undefined ? '' : parsePreapprovalId(row.cursor, 'pap'), limit,
+    ...(history !== undefined ? { history } : {}) };
 };

@@ -17,8 +17,8 @@
  *  Each answers with exactly one key, the reviewed executor's acknowledgement
  *  shape, so a caller can tell a confirmed answer from a malformed one. */
 
-import type { BrowserClickModifier, BrowserClickPoint, BrowserClickRefusal } from '@recued/contracts';
-import type { PageInteractionWorld } from './page-inspect.js';
+import type { BrowserAuxiliaryButton, BrowserClickModifier, BrowserClickPoint, BrowserClickRefusal } from '@recued/contracts';
+import type { PageDatePointFocus, PageFormReceipt, PageInteractionWorld } from './page-inspect.js';
 
 export type PageFieldAnswer =
   | { outputs: Record<string, unknown> }
@@ -29,6 +29,7 @@ export type PageFieldAnswer =
   | { uncertain: true }
   | { partial_clicks: 1 | 2 }
   | { linked_download: string }
+  | { auxiliary_link: string }
   /** The ref names no element on this page any more; nothing was done. */
   | { stale: true }
   /** D-402 slice G (§4 rule 4) — the selector names this many elements: which one is not said, so
@@ -76,12 +77,30 @@ export const readPageField = (selector: string, expectedUrl?: string, page: Docu
     return { protected: true };
   }
   if (tag === 'select') {
-    return { outputs: { text: [...(element as HTMLSelectElement).selectedOptions]
+    const list = element as HTMLSelectElement;
+    const button = list.firstElementChild;
+    const view = list.ownerDocument.defaultView;
+    if (button?.localName === 'button' && !list.multiple && list.size <= 1
+      && view?.getComputedStyle(list).appearance === 'base-select'
+      && list.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+      && !button.closest('[aria-hidden="true"], [data-recued-owner-surface]')
+      && !button.querySelector('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [data-recued-owner-surface]')) {
+      const style = view.getComputedStyle(button);
+      // The native button normally uses display:contents in this appearance.
+      if (button.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+        || style.display === 'contents' && style.visibility === 'visible' && style.contentVisibility !== 'hidden') {
+        const text = (button as HTMLElement).innerText.replace(/\s+/g, ' ').trim();
+        if (text) return { outputs: { text } };
+      }
+    }
+    return { outputs: { text: [...list.selectedOptions]
       .map(option => option.label || option.text).join('\n') } };
   }
   if (field.type === 'checkbox' || field.type === 'radio') return { outputs: { text: String(field.checked) } };
   return { outputs: { text: field.value } };
 };
+
+export type PageActionAddress = string | { url: string; frame_token: string };
 
 /** Types `value` into the element the way a person would, then confirms the
  *  element holds it. An input or textarea takes the value; a list takes the
@@ -98,14 +117,18 @@ export const readPageField = (selector: string, expectedUrl?: string, page: Docu
  *
  *  D-335 slice J — with `submit`, it then sends the form the field is in, as pressing Enter there
  *  would, in this same script and so before the page can do anything about the field's focus
- *  (Wikipedia rebuilds its search form once the box has focus). The answer is then
- *  `{ submitted: true }`, or why the form was not sent. */
-export const fillPageField = async (selector: string, value = '', expectedUrl?: string, ref?: string | null,
+ *  (Wikipedia rebuilds its search form once the box has focus). The answer records
+ *  the form activation and whether the browser let the submit proceed after propagation. */
+export const fillPageField = async (selector: string, value = '', address?: PageActionAddress, ref?: string | null,
   submit?: boolean | null, rowTexts?: string[] | null, rowCard?: string | null, delivery?: 'paste' | null): Promise<PageFieldAnswer> => {
+  const inline = typeof address === 'object' ? address : undefined;
+  const expectedUrl = inline?.url ?? (typeof address === 'string' ? address : undefined);
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
   if (document.documentElement.hasAttribute('data-recued-owner-surface')
     || (expectedUrl != null && location.href !== expectedUrl)) return { blocked: true };
-  const marked = (globalThis as typeof globalThis & { recuedPageRefs?: { byRef: Map<string, Element> } }).recuedPageRefs;
+  const marked = (globalThis as typeof globalThis & {
+    recuedPageRefs?: { byRef: Map<string, Element>; print?: (element: Element) => Record<string, string> };
+  }).recuedPageRefs;
   // D-402 slice G (§4 rule 4) — a selector that names several fields types into none of them. Counted as a
   // read shows them, which leaves out what is aria-hidden or not drawn (`page-inspect.ts`): a selector
   // worked out from a read names one of those; of several in the page, the one it shows is the one meant.
@@ -120,6 +143,8 @@ export const fillPageField = async (selector: string, value = '', expectedUrl?: 
   if (ref != null && !found?.isConnected) return { stale: true };
   const element = found as HTMLElement | null;
   if (!element) return { missing: true };
+  const frameBinding = inline ? (globalThis as PageInteractionWorld).recuedFrameTarget : undefined;
+  if (inline && !frameBinding?.claim(inline.frame_token, element)) return { stale: true };
   const inertOf = (globalThis as PageInteractionWorld).recuedInertOf
     ?? ((node: Element) => node.closest('[inert], dialog:modal')?.hasAttribute('inert') === true);
   if (inertOf(element)) return { not_applied: 'This field is in an inactive (inert) part of the page.' };
@@ -136,8 +161,8 @@ export const fillPageField = async (selector: string, value = '', expectedUrl?: 
     }
     return false;
   };
-  const modalBlocks = () => [...document.querySelectorAll('dialog:modal, [aria-modal="true"]')]
-    .some(modal => modal.checkVisibility({ checkVisibilityCSS: true }) && !within(modal, element));
+  const modalBlocks = (target: Element = element) => [...document.querySelectorAll('dialog:modal, [aria-modal="true"]')]
+    .some(modal => modal.checkVisibility({ checkVisibilityCSS: true }) && !within(modal, target));
   if (modalBlocks()) {
     return { not_applied: 'An open dialog blocks this field. Use the control inside the active dialog.' };
   }
@@ -161,25 +186,61 @@ export const fillPageField = async (selector: string, value = '', expectedUrl?: 
   // ⛔ The same sending as `submitPageForm`'s, written out again: an injected function can use
   // nothing declared outside it.
   const send = (from: Element): PageFieldAnswer => {
-    const SEND_BUTTON = 'button:not([type]), button[type="submit"], input[type="submit"], input[type="image"]';
-    const form = from instanceof HTMLFormElement ? from : (from as HTMLInputElement).form ?? from.closest('form');
+    if (frameBinding && !frameBinding.current(from)) return { uncertain: true };
+    const owner = (from as HTMLInputElement).form;
+    const form = from instanceof HTMLFormElement ? from : owner === undefined ? from.closest('form') : owner;
     if (!form) return { not_applied: 'It is in no form, so there is nothing to send.' };
-    const button = (from.matches(SEND_BUTTON) ? from : [...form.elements].find(item => item.matches(SEND_BUTTON))) as
-      HTMLButtonElement | HTMLInputElement | undefined;
+    const root = Node.prototype.getRootNode.call(form) as Node & ParentNode;
+    const isSubmitter = (element: Element): element is HTMLButtonElement | HTMLInputElement => {
+      const control = element as HTMLButtonElement | HTMLInputElement;
+      return control.form === form && (control.localName === 'button' && control.type === 'submit'
+        || control.localName === 'input' && (control.type === 'submit' || control.type === 'image'));
+    };
+    // The browser's default includes image submitters omitted from form.elements.
+    const button = isSubmitter(from) ? from : [...root.querySelectorAll('button:default, input:default')].find(isSubmitter);
+    const controls = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')!.get!.call(form) as HTMLFormControlsCollection;
     if (button?.matches(':disabled')) return { not_applied: 'Its send button is disabled, so it was not sent.' };
     if (button && inertOf(button)) return { not_applied: 'Its send button is in an inactive (inert) part of the page.' };
-    if (!form.noValidate && !button?.formNoValidate && !form.checkValidity()) {
-      const invalid = form.querySelector(':invalid') as HTMLInputElement | null;
-      const named = invalid?.getAttribute('aria-label') || invalid?.getAttribute('name') || invalid?.id || 'a field';
-      return { not_applied: `The form was not sent: ${named}: ${invalid?.validationMessage || 'is not valid'}` };
+    let preflight = true;
+    let receipt: PageFormReceipt | undefined;
+    let finish: (() => PageFormReceipt | undefined) | undefined;
+    let problem: string | undefined;
+    let activation: Event | undefined;
+    const observeClick = (event: Event) => {
+      if (event.target === button) activation ??= event;
+    };
+    const invalid = (event: Event) => {
+      // Chromium validates the click's submit default after click propagation.
+      if (!preflight && button && (!activation || activation.eventPhase !== Event.NONE || activation.defaultPrevented)) return;
+      const field = event.target as HTMLInputElement | null;
+      if (!event.isTrusted || problem !== undefined || !field
+        || field.form !== form && !Array.prototype.includes.call(controls, field)) return;
+      const name = field.getAttribute('aria-label') || field.getAttribute('name') || field.id || 'a field';
+      problem = `The form was not sent: ${name.slice(0, 100)}: ${(field.validationMessage || 'is not valid').slice(0, 200)}`;
+    };
+    root.addEventListener('invalid', invalid, true);
+    try {
+      if (!Element.prototype.hasAttribute.call(form, 'novalidate') && !button?.formNoValidate
+        && !HTMLFormElement.prototype.checkValidity.call(form)) {
+        return { not_applied: problem ?? 'The form was not sent: a field: is not valid' };
+      }
+      preflight = false;
+      finish = (globalThis as PageInteractionWorld).recuedObserveFormSubmission?.(form, 'submitted');
+      if (button) {
+        root.addEventListener('click', observeClick, true);
+        button.click();
+      } else HTMLFormElement.prototype.requestSubmit.call(form);
+    } finally {
+      root.removeEventListener('invalid', invalid, true);
+      root.removeEventListener('click', observeClick, true);
+      receipt = finish?.();
     }
-    if (button) button.click();
-    else if (typeof form.requestSubmit === 'function') form.requestSubmit();
-    else form.submit();
-    return { outputs: { submitted: true } };
+    return { outputs: { ...(receipt ?? { submit_attempted: true }),
+      ...(problem && !receipt?.submitted && !receipt?.form_dialog_closed ? { problem } : {}) } };
   };
   const filled = { outputs: { filled: true } };
   const done = (from: Element = element): PageFieldAnswer => (submit === true ? send(from) : filled);
+  const selectionUnchanged = (): PageFieldAnswer => submit === true ? done() : { outputs: { filled: true, selection_unchanged: true } };
   const tag = element.localName;
   const field = element as HTMLInputElement;
 
@@ -239,15 +300,88 @@ export const fillPageField = async (selector: string, value = '', expectedUrl?: 
 
   if (tag === 'select') {
     const list = element as HTMLSelectElement;
+    const view = list.ownerDocument.defaultView ?? window;
+    const custom = view.getComputedStyle(list).appearance === 'base-select'
+      && view.getComputedStyle(list, '::picker(select)').appearance === 'base-select';
+    // Keep this name resolution in sync with the separately injected inspectPage.
+    const richOptionName = (option: HTMLOptionElement): string => {
+      const view = option.ownerDocument.defaultView ?? window;
+      const compact = (value: string | null | undefined) => (value ?? '').replace(/\s+/g, ' ').trim();
+      const hiddenBox = (style: CSSStyleDeclaration) => style.display === 'none' || style.contentVisibility === 'hidden';
+      const hiddenText = (style: CSSStyleDeclaration) => style.visibility === 'hidden' || style.visibility === 'collapse';
+      const isHiddenReference = (source: Element): boolean => {
+        if (hiddenText(view.getComputedStyle(source))) return true;
+        for (let at: Element | null = source; at; at = at.parentElement) {
+          if (at.getAttribute('aria-hidden') === 'true' || hiddenBox(view.getComputedStyle(at))) return true;
+        }
+        return false;
+      };
+      const contents = (source: Element, referenced = false): string | undefined => {
+        if (source.closest('[data-recued-owner-surface]')) return '';
+        const includeHidden = referenced && isHiddenReference(source);
+        let text = '', visited = 0;
+        const add = (part: string) => { text += part.slice(0, 4_097 - text.length); };
+        const collect = (node: Node, visibleText = true): void => {
+          visited++;
+          if (node.nodeType === Node.TEXT_NODE) {
+            if (visibleText) add(node.nodeValue ?? '');
+            return;
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          const part = node as HTMLElement;
+          if (!includeHidden && part.getAttribute('aria-hidden') === 'true' || part.isContentEditable
+            || part.matches('input, textarea, select, script, style, template, iframe, [data-recued-owner-surface]')) return;
+          // The closed picker has no painted rows. Use the descendants' CSS
+          // rather than asking whether the option currently has a box.
+          const style = includeHidden ? undefined : view.getComputedStyle(part);
+          if (style && hiddenBox(style)) return;
+          const visible = !style || !hiddenText(style);
+          if (visible) {
+            const given = (referenced || part !== source) && compact(part.getAttribute('aria-label'));
+            const svgTitle = part.localName === 'svg' && !part.matches('[role="none"], [role="presentation"]')
+              ? part.querySelector(':scope > title')?.textContent : null;
+            const alternative = given || svgTitle || (part.localName === 'img' ? part.getAttribute('alt') ?? '' : undefined);
+            if (alternative !== undefined) {
+              add(' ');
+              add(alternative);
+              add(' ');
+              return;
+            }
+          }
+          if (part !== source) add(' ');
+          for (const child of part.childNodes) {
+            if (visited >= 256 || text.length > 4_096) break;
+            collect(child, visible);
+          }
+          if (part !== source) add(' ');
+        };
+        collect(source);
+        return visited >= 256 || text.length > 4_096 ? undefined : compact(text);
+      };
+      // The reflected getter resolves literal IDREFs and current element references.
+      const sources = option.ariaLabelledByElements;
+      if (sources?.length && sources.length <= 16) {
+        const names = sources.map(source => contents(source, true));
+        const referencedName = names.every(name => name !== undefined) ? compact(names.join(' ')) : '';
+        if (referencedName) return referencedName;
+      }
+      const authored = compact(option.getAttribute('aria-label'));
+      if (authored) return authored;
+      const first = option.firstChild;
+      if (first?.nodeType === Node.TEXT_NODE && first === option.lastChild) return compact(option.label || option.text);
+      return contents(option) || compact(option.getAttribute('title'));
+    };
+    const optionName = (option: HTMLOptionElement) => (custom ? richOptionName(option) : option.label || option.text).trim();
     const options = [...list.options];
     const wanted = list.multiple ? value.split('\n').filter(line => line.trim() !== '') : [value];
-    const chosen: HTMLOptionElement[] = [];
+    const chosen = new Map<HTMLOptionElement, { value: string; name?: string; text?: string }>();
     for (const line of wanted) {
       const byValue = options.filter(option => option.value === line);
       const label = line.trim();
-      const byLabel = byValue.length ? byValue : options.filter(option => (option.label || option.text).trim() === label);
-      // Older recipes could have copied the option body from a captured list.
-      const matches = byLabel.length ? byLabel : options.filter(option => option.text.trim() === label);
+      const byName = byValue.length ? [] : options.filter(option => optionName(option) === label);
+      const preferred = byValue.length ? byValue : byName;
+      // Consider old option-body text only after checking current names across the list.
+      const matches = preferred.length ? preferred : options.filter(option => option.text.trim() === label);
       if (matches.length !== 1) return { not_applied: matches.length ? 'Several options match; use a unique option value.' : 'No option in the list matches the value.' };
       const option = matches[0]!;
       const group = option.closest<HTMLOptGroupElement>('optgroup');
@@ -257,16 +391,27 @@ export const fillPageField = async (selector: string, value = '', expectedUrl?: 
           || getComputedStyle(node).display === 'none' || ['hidden', 'collapse'].includes(getComputedStyle(node).visibility))) {
         return { not_applied: 'That option is hidden or disabled.' };
       }
-      chosen.push(option);
+      chosen.set(option, { ...chosen.get(option), value: option.value,
+        ...(byValue.length ? {} : byName.length ? { name: label } : { text: label }) });
     }
-    if (options.every(option => option.selected === chosen.includes(option))) return done();
-    for (const option of options) option.selected = chosen.includes(option);
+    if (options.every(option => option.selected === chosen.has(option))) return selectionUnchanged();
+    for (const option of options) option.selected = chosen.has(option);
     list.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     list.dispatchEvent(new Event('change', { bubbles: true }));
     await new Promise(resolve => setTimeout(resolve, 0));
     if (!list.isConnected) return { uncertain: true };
-    if (!options.every(option => option.selected === chosen.includes(option))) {
-      return { not_applied: 'The page did not keep the requested selected options. Inspect the list before trying again.' };
+    // The change handler may replace options while leaving the select connected.
+    // Verify the live selection against the values and labels observed before the write.
+    const live = [...list.selectedOptions];
+    const mismatch = { not_applied: 'The page did not keep the requested selected options. Inspect the list before trying again.' };
+    if (live.length !== chosen.size) return mismatch;
+    for (const [original, { value: expectedValue, name, text }] of chosen) {
+      const exact = live.findIndex(option => option === original && option.value === expectedValue);
+      const at = exact >= 0 ? exact : live.findIndex(option => option.value === expectedValue
+        && (name === undefined || optionName(option) === name)
+        && (text === undefined || option.text.trim() === text));
+      if (at < 0) return mismatch;
+      live.splice(at, 1);
     }
     return done();
   }
@@ -279,10 +424,12 @@ export const fillPageField = async (selector: string, value = '', expectedUrl?: 
     }
     if (field.indeterminate) return { not_applied: 'This checkbox has a mixed state. Inspect its choices and use a click followed by a read.' };
     // A click is how a person ticks it, so the page's own handlers run.
-    if (field.checked !== (wanted === 'true')) field.click();
+    const changed = field.checked !== (wanted === 'true');
+    if (changed) field.click();
     await new Promise(resolve => setTimeout(resolve, 0));
     if (!field.isConnected) return { uncertain: true };
-    return field.checked === (wanted === 'true') ? done() : { not_applied: 'The page did not change the checkbox or radio button.' };
+    if (field.checked !== (wanted === 'true')) return { not_applied: 'The page did not change the checkbox or radio button.' };
+    return changed ? done() : selectionUnchanged();
   }
 
   if (tag === 'input' || tag === 'textarea') {
@@ -301,19 +448,125 @@ export const fillPageField = async (selector: string, value = '', expectedUrl?: 
     const own = Object.getOwnPropertyDescriptor(
       tag === 'textarea' ? (view?.HTMLTextAreaElement ?? HTMLTextAreaElement).prototype
         : (view?.HTMLInputElement ?? HTMLInputElement).prototype, 'value')?.set;
+    const pickerType = () => tag === 'input' && (field.type === 'color' || field.type === 'range') ? field.type : undefined;
+    const picker = pickerType();
+    const requested = picker ? value.trim() : value;
+    const isNativeDate = () => tag === 'input' && field.type === 'date';
+    const calendarValue = (): string | undefined => {
+      if (value === '') return '';
+      // A date input's Date representation uses the UTC calendar day.
+      // Match the clock before letting Chrome validate the calendar portion.
+      const utcTimestamp = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?Z$/u.exec(value);
+      const probe = field.ownerDocument.createElement('input');
+      probe.type = 'date';
+      probe.value = utcTimestamp?.[1] ?? value;
+      return probe.value || undefined;
+    };
+    const wasDate = isNativeDate();
+    let date = wasDate ? calendarValue() : undefined;
+    const dateFormat = { not_applied: 'Use a calendar date in YYYY-MM-DD format.' };
+    if (wasDate && date === undefined) return dateFormat;
+    const colorValue = (): string | undefined => {
+      const probe = field.ownerDocument.createElement('input');
+      probe.type = 'color';
+      probe.toggleAttribute('alpha', field.hasAttribute('alpha'));
+      const space = field.getAttribute('colorspace');
+      if (space !== null) probe.setAttribute('colorspace', space);
+      const fallback = probe.value;
+      probe.value = requested;
+      if (probe.value !== fallback || /^#000000$/i.test(requested)) return probe.value;
+
+      // A color input also returns opaque black for an unsupported value.
+      // Check that black was intended with a second native parser. A legacy
+      // color input only supports six-digit hex, already handled above.
+      probe.value = 'rebeccapurple';
+      if (probe.value === fallback) return undefined;
+      probe.style.color = requested;
+      if (!probe.style.color || /\bcurrentcolor\b/i.test(probe.style.color)) return undefined;
+      const canvas = field.ownerDocument.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      const context = canvas.getContext('2d');
+      if (!context) return undefined;
+      context.fillStyle = '#ff00ff';
+      context.fillStyle = requested;
+      if (context.fillStyle === '#ff00ff') return undefined;
+      probe.value = context.fillStyle;
+      return probe.value === fallback ? fallback : undefined;
+    };
+    const color = picker === 'color' ? colorValue() : undefined;
+    if (picker === 'color' && color === undefined) return { not_applied: 'Use an explicit color accepted by this picker, such as #336699.' };
+    const rangeAttributes = ['min', 'max', 'step', 'value'];
+    let rangeValue: number | undefined;
+    if (picker === 'range') {
+      const number = field.ownerDocument.createElement('input');
+      number.type = 'number';
+      number.value = requested;
+      rangeValue = number.valueAsNumber;
+      if (!Number.isFinite(rangeValue)) return { not_applied: 'A slider takes a finite number.' };
+      // Let Chrome check the actual step base and limits without changing the live field.
+      const range = field.ownerDocument.createElement('input');
+      range.type = 'range';
+      for (const name of rangeAttributes) {
+        const constraint = field.getAttribute(name);
+        if (constraint !== null) range.setAttribute(name, constraint);
+      }
+      range.value = requested;
+      if (range.valueAsNumber !== rangeValue) {
+        return { not_applied: `This slider would set ${range.value}. Choose a value within its bounds and aligned with its step.` };
+      }
+    }
+    const pickerConfiguration = () => JSON.stringify(picker === 'range' ? rangeAttributes.map(name => field.getAttribute(name))
+      : [field.hasAttribute('alpha'), field.getAttribute('colorspace')]);
+    const initialConfiguration = picker ? pickerConfiguration() : undefined;
+    const keptPickerValue = (control: HTMLInputElement) => control.type === picker
+      && (rangeValue === undefined ? control.value === color : control.valueAsNumber === rangeValue);
     // A person clicks into a field before typing.
     field.focus();
     if (!field.isConnected) return { uncertain: true };
     if (inertOf(field)) return { not_applied: 'This field is in an inactive (inert) part of the page.' };
     if (readOnly()) return { not_applied: 'This field is read-only.' };
+    if (picker !== pickerType() || picker && (initialConfiguration !== pickerConfiguration()
+      || field.matches(':disabled, [aria-disabled="true"]') || modalBlocks())) {
+      const label = picker === 'range' || field.type === 'range' ? 'slider' : 'color picker';
+      return { not_applied: `The ${label} changed before the edit. Inspect it before trying again.` };
+    }
+    if (isNativeDate()) {
+      date ??= calendarValue();
+      if (date === undefined) return dateFormat;
+    } else if (wasDate) {
+      return { not_applied: 'The date field changed before the edit. Inspect it before trying again.' };
+    }
     const before = field.value;
+    if (picker && keptPickerValue(field)) return done();
     const originalType = field.type;
+    const fieldId = field.id;
+    const root = field.getRootNode() as Document | ShadowRoot;
+    const address = field.ownerDocument.URL;
+    const form = field.form;
+    const formId = form?.id;
+    const declaredAction = form?.getAttribute('action');
+    const formIdentity = (owner: HTMLFormElement) =>
+      JSON.stringify([owner.id, owner.action, owner.method, owner.enctype, owner.target, owner.noValidate]);
+    const formBefore = form && formIdentity(form);
+    const nameAttributes = ['id', 'name', 'aria-label', 'aria-labelledby', 'placeholder', 'title'];
+    const identityAttributes = [...nameAttributes, 'role', 'autocomplete'];
+    const labelsOf = (control: HTMLInputElement) => Array.from(control.labels ?? [], label => label.textContent?.trim() ?? '');
+    const identityOf = (control: HTMLInputElement) => {
+      const printed = marked?.print?.(control);
+      return JSON.stringify([control.type, identityAttributes.map(attr => control.getAttribute(attr)), labelsOf(control),
+        printed?.label, printed?.labelledBy, printed?.row, printed?.links]);
+    };
+    const identity = identityOf(field);
+    const addressed = ref == null || nameAttributes.some(attr => field.getAttribute(attr)?.trim()) || labelsOf(field).some(Boolean);
     const textEdit = takesTextLength();
     const clearing = textEdit && value === '';
     const edit = { bubbles: true, composed: true, inputType: clearing ? 'deleteContentBackward' : 'insertText',
       data: clearing ? null : value };
-    let replacement = value;
+    let replacement = date ?? requested;
+    let applied = value;
     let handled = false;
+    const pickerMismatch = { not_applied: picker === 'range' ? 'The page did not keep the requested slider value.'
+      : 'The page did not keep the requested color.' };
     if (textEdit) {
       // Email supports selecting its contents but exposes no selection offsets.
       if (field.selectionStart === null) field.select();
@@ -321,7 +574,7 @@ export const fillPageField = async (selector: string, value = '', expectedUrl?: 
       // A mask or editor can own the replacement by canceling the default edit.
       handled = !field.dispatchEvent(new Input('beforeinput', { ...edit, cancelable: true }));
     }
-    if (!field.isConnected) return { uncertain: true };
+    if (!field.isConnected && !handled) return { uncertain: true };
     if (!handled) {
       if (field.type !== originalType || field.matches(':disabled') || inertOf(field) || readOnly()) {
         return { not_applied: 'The field stopped accepting edits.' };
@@ -338,15 +591,44 @@ export const fillPageField = async (selector: string, value = '', expectedUrl?: 
       }
       if (own) own.call(field, replacement);
       else field.value = replacement;
-      field.dispatchEvent(new Input('input', { ...edit, data: clearing ? null : replacement }));
+      applied = field.value;
+      if (picker) {
+        if (!keptPickerValue(field)) return pickerMismatch;
+        field.dispatchEvent(new (view?.Event ?? Event)('input', { bubbles: true, composed: true }));
+      } else field.dispatchEvent(new Input('input', { ...edit, data: clearing ? null : replacement }));
       field.dispatchEvent(new Event('change', { bubbles: true }));
     }
     // A framework commits after the input event, so read back once it has.
     await new Promise(resolve => setTimeout(resolve, 0));
-    // The default edit may already have been copied into a rebuilt form by its input listener.
-    // A canceled edit that removed its field leaves no value we can verify here.
-    if (handled && !field.isConnected) return { uncertain: true };
-    // A number or date field empties text it cannot parse.
+    if (!field.isConnected) {
+      // A removed input still holds its value. Confirm the unique live field
+      // through a read-only lookup.
+      if (!addressed || field.ownerDocument.URL !== address || field.ownerDocument.defaultView !== view) return { uncertain: true };
+      const candidates = Array.from(root.querySelectorAll(ref == null ? selector : tag), node => node as HTMLInputElement)
+        .filter(candidate => candidate.localName === tag && candidate.namespaceURI === field.namespaceURI && candidate.isConnected
+          && candidate.closest('[aria-hidden="true"]') === null && candidate.checkVisibility({ checkVisibilityCSS: true })
+          && (candidate.form === form || formId && !form?.isConnected && candidate.form !== null && formIdentity(candidate.form) === formBefore));
+      // A label with a duplicate target id can appear on only the first
+      // candidate even though the page has offered two replacements.
+      if (fieldId && candidates.filter(candidate => candidate.id === fieldId).length > 1) return { uncertain: true };
+      const replacements = candidates.filter(candidate => identityOf(candidate) === identity);
+      if (replacements.length !== 1) return { uncertain: true };
+      const live = replacements[0]!;
+      if (picker ? !keptPickerValue(live) : live.value !== (date ?? applied)) {
+        return { not_applied: 'The rebuilt field did not keep the requested value.' };
+      }
+      if (replacement.trim() !== '' && applied === '') return { not_applied: 'The field emptied the value. Check its format.' };
+      if (submit === true && (!form || live.form !== form || formIdentity(form) !== formBefore || form.getAttribute('action') !== declaredAction
+        || live.matches(':disabled, [aria-disabled="true"]') || inertOf(live) || modalBlocks(live))) {
+        return { not_applied: 'The form changed while the field was edited. Inspect it before submitting.' };
+      }
+      return done(live);
+    }
+    if (picker) return keptPickerValue(field) ? done() : pickerMismatch;
+    if (date !== undefined && (!isNativeDate() || field.value !== date)) {
+      return { not_applied: 'The page did not keep the requested date.' };
+    }
+    // A native input can empty text it cannot parse.
     if (replacement.trim() !== '' && field.value === '') return { not_applied: 'The field emptied the value. Check its format.' };
     if (before !== replacement && field.value === before) {
       return { not_applied: handled ? 'The page declined the edit and kept the previous value.'
@@ -397,9 +679,11 @@ export const fillPageField = async (selector: string, value = '', expectedUrl?: 
  *  element is a send button, that one; a form with none is submitted with its handlers and
  *  checks. A form the browser would not send (a required field empty, a value in the wrong
  *  format) is not sent, and the answer names the field. `ref`, when given, names the element
- *  instead of `selector`. Answers `{ submitted: true }` once it is sent; what the page does next
- *  is the page's. */
-export const submitPageForm = (selector: string, expectedUrl?: string, ref?: string | null): PageFieldAnswer => {
+ *  instead of `selector`. Observe the outcome of the trusted submit event after
+ *  site handlers have had the opportunity to cancel the browser's default. */
+export const submitPageForm = (selector: string, address?: PageActionAddress, ref?: string | null): PageFieldAnswer => {
+  const inline = typeof address === 'object' ? address : undefined;
+  const expectedUrl = inline?.url ?? (typeof address === 'string' ? address : undefined);
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
   if (document.documentElement.hasAttribute('data-recued-owner-surface')
     || (expectedUrl != null && location.href !== expectedUrl)) return { blocked: true };
@@ -417,25 +701,62 @@ export const submitPageForm = (selector: string, expectedUrl?: string, ref?: str
   const found = ref == null ? bySelector : marked?.byRef.get(ref) ?? null;
   if (ref != null && !found?.isConnected) return { stale: true };
   if (!found) return { missing: true };
+  const frameBinding = inline ? (globalThis as PageInteractionWorld).recuedFrameTarget : undefined;
+  if (inline && !frameBinding?.claim(inline.frame_token, found)) return { stale: true };
   const inertOf = (globalThis as PageInteractionWorld).recuedInertOf
     ?? ((node: Element) => node.closest('[inert], dialog:modal')?.hasAttribute('inert') === true);
   if (inertOf(found)) return { not_applied: 'The form target is in an inactive (inert) part of the page.' };
-  const SEND_BUTTON = 'button:not([type]), button[type="submit"], input[type="submit"], input[type="image"]';
-  const form = found instanceof HTMLFormElement ? found : (found as HTMLInputElement).form ?? found.closest('form');
+  const owner = (found as HTMLInputElement).form;
+  const form = found instanceof HTMLFormElement ? found : owner === undefined ? found.closest('form') : owner;
   if (!form) return { not_applied: 'It is in no form, so there is nothing to send.' };
-  const button = (found.matches(SEND_BUTTON) ? found : [...form.elements].find(item => item.matches(SEND_BUTTON))) as
-    HTMLButtonElement | HTMLInputElement | undefined;
+  const root = Node.prototype.getRootNode.call(form) as Node & ParentNode;
+  const isSubmitter = (element: Element): element is HTMLButtonElement | HTMLInputElement => {
+    const control = element as HTMLButtonElement | HTMLInputElement;
+    return control.form === form && (control.localName === 'button' && control.type === 'submit'
+      || control.localName === 'input' && (control.type === 'submit' || control.type === 'image'));
+  };
+  // The browser's default includes image submitters omitted from form.elements.
+  const button = isSubmitter(found) ? found : [...root.querySelectorAll('button:default, input:default')].find(isSubmitter);
+  const controls = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')!.get!.call(form) as HTMLFormControlsCollection;
   if (button?.matches(':disabled')) return { not_applied: 'Its send button is disabled, so it was not sent.' };
   if (button && inertOf(button)) return { not_applied: 'Its send button is in an inactive (inert) part of the page.' };
-  if (!form.noValidate && !button?.formNoValidate && !form.checkValidity()) {
-    const invalid = form.querySelector(':invalid') as HTMLInputElement | null;
-    const named = invalid?.getAttribute('aria-label') || invalid?.getAttribute('name') || invalid?.id || 'a field';
-    return { not_applied: `The form was not sent: ${named}: ${invalid?.validationMessage || 'is not valid'}` };
+  // Capture at the form's own root, including a shadow root, before site handlers.
+  let preflight = true;
+  let receipt: PageFormReceipt | undefined;
+  let finish: (() => PageFormReceipt | undefined) | undefined;
+  let problem: string | undefined;
+  let activation: Event | undefined;
+  const observeClick = (event: Event) => {
+    if (event.target === button) activation ??= event;
+  };
+  const invalid = (event: Event) => {
+    // Chromium validates the click's submit default after click propagation.
+    if (!preflight && button && (!activation || activation.eventPhase !== Event.NONE || activation.defaultPrevented)) return;
+    const field = event.target as HTMLInputElement | null;
+    if (!event.isTrusted || problem !== undefined || !field
+      || field.form !== form && !Array.prototype.includes.call(controls, field)) return;
+    const name = field.getAttribute('aria-label') || field.getAttribute('name') || field.id || 'a field';
+    problem = `The form was not sent: ${name.slice(0, 100)}: ${(field.validationMessage || 'is not valid').slice(0, 200)}`;
+  };
+  root.addEventListener('invalid', invalid, true);
+  try {
+    if (!Element.prototype.hasAttribute.call(form, 'novalidate') && !button?.formNoValidate
+      && !HTMLFormElement.prototype.checkValidity.call(form)) {
+      return { not_applied: problem ?? 'The form was not sent: a field: is not valid' };
+    }
+    preflight = false;
+    finish = (globalThis as PageInteractionWorld).recuedObserveFormSubmission?.(form, 'submitted');
+    if (button) {
+      root.addEventListener('click', observeClick, true);
+      button.click();
+    } else HTMLFormElement.prototype.requestSubmit.call(form);
+  } finally {
+    root.removeEventListener('invalid', invalid, true);
+    root.removeEventListener('click', observeClick, true);
+    receipt = finish?.();
   }
-  if (button) button.click();
-  else if (typeof form.requestSubmit === 'function') form.requestSubmit();
-  else form.submit();
-  return { outputs: { submitted: true } };
+  return { outputs: { ...(receipt ?? { submit_attempted: true }),
+    ...(problem && !receipt?.submitted && !receipt?.form_dialog_closed ? { problem } : {}) } };
 };
 
 /** Clicks the element the way a person would, and answers once the click is
@@ -464,18 +785,29 @@ export const submitPageForm = (selector: string, expectedUrl?: string, ref?: str
  *  as a person waits for the banner they want to come round; then it clicks, or answers what still covers
  *  it. A dialog over it is answered or closed first, so it is refused at once, as before. An element the
  *  page takes away meanwhile is `stale`, for the executor to find again (`page-rebind.ts`). */
-export const clickPageElement = async (selector: string, expectedUrl?: string, ref?: string | null,
+export const clickPageElement = async (selector: string, address?: PageActionAddress, ref?: string | null,
   waitMs?: number | null, expectedHref?: string | null, rowTexts?: string[] | null, rowCard?: string | null,
   downloadMaxBytes?: number | null, downloadWaitMs?: number | null, downloadMaxFiles?: number | null,
-  clickCount?: 2 | null, point?: BrowserClickPoint | null,
-  modifiers?: readonly BrowserClickModifier[] | null, hover?: boolean | null): Promise<PageFieldAnswer> => {
+  clickCount?: 2 | 3 | null, point?: BrowserClickPoint | null,
+  modifiers?: readonly BrowserClickModifier[] | null, hover?: boolean | null, button?: BrowserAuxiliaryButton | null): Promise<PageFieldAnswer> => {
+  const inline = typeof address === 'object' ? address : undefined;
+  const expectedUrl = inline?.url ?? (typeof address === 'string' ? address : undefined);
+  const initialUrl = location.href;
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
   if (document.documentElement.hasAttribute('data-recued-owner-surface')
-    || (expectedUrl != null && location.href !== expectedUrl)) return { blocked: true };
+    || (expectedUrl != null && initialUrl !== expectedUrl)) return { blocked: true };
+  const auxiliary = button != null;
+  const contextMenu = button === 'right';
   const world = globalThis as PageInteractionWorld;
-  const observedButton = ref == null ? undefined : world.recuedScrollButtons?.byRef.get(ref);
-  if (observedButton && (hover || clickCount === 2 || point != null || modifiers != null || expectedHref != null)) {
-    return { not_applied: 'Use a single unmodified click on the observed scroll button.' };
+  const scrollButtons = world.recuedScrollButtons;
+  const observedButton = ref == null ? undefined : scrollButtons?.byRef.get(ref);
+  const observedMarker = ref == null ? undefined : world.recuedScrollMarkers?.byRef.get(ref);
+  const observedScrollControl = observedButton ?? observedMarker;
+  if (observedButton && point != null) return {
+    not_applied: 'Use the point on the scroller itself, or click the generated button directly by ref.',
+  };
+  if (observedScrollControl && (auxiliary || hover || clickCount != null || point != null || modifiers != null || expectedHref != null)) {
+    return { not_applied: 'Use a single unmodified click on the observed scroll control.' };
   }
   const marked = (globalThis as typeof globalThis & { recuedPageRefs?: { byRef: Map<string, Element>;
     byElement?: WeakMap<Element, string>;
@@ -491,17 +823,29 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
     if (shown.length > 1 || (shown.length === 0 && all.length > 1)) return { several: shown.length > 1 ? shown.length : all.length };
     bySelector = shown[0] ?? all[0] ?? null;
   }
-  const found = ref == null ? bySelector : observedButton?.host ?? marked?.byRef.get(ref) ?? null;
+  const found = ref == null ? bySelector : observedButton?.host ?? observedMarker?.scroller ?? marked?.byRef.get(ref) ?? null;
   if (ref != null && !found?.isConnected) return { stale: true };
   if (!found) return { missing: true };
   const target = found as HTMLElement;
-  const liveButton = () => {
-    const live = world.recuedScrollButtons?.read(target);
-    return observedButton === undefined || live?.direction === observedButton.direction && live.label === observedButton.label ? live : undefined;
-  };
+  const frameBinding = inline ? world.recuedFrameTarget : undefined;
+  if (inline && !frameBinding?.claim(inline.frame_token, target)) return { stale: true };
+  const liveButtons = (at?: { x: number; y: number }) => scrollButtons?.read(target, at) ?? [];
+  const liveButton = () => observedButton && scrollButtons?.resolve?.(observedButton);
   if (observedButton && !liveButton()) return { stale: true };
-  const svgLink = target.localName === 'a' && target.namespaceURI === 'http://www.w3.org/2000/svg'
-    && target.hasAttribute('href');
+  const readMarker = (owner: Element, x: number, y: number) => {
+    if (observedMarker?.column) {
+      const live = world.recuedScrollMarkers?.resolve(observedMarker);
+      return live?.owner === owner && live.x === x && live.y === y ? live : undefined;
+    }
+    const markers = world.recuedScrollMarkers;
+    const column = !observedMarker ? markers?.readColumn?.(owner, { x, y }) : undefined;
+    const live = column ?? markers?.read(owner, x, y);
+    return !observedMarker || live?.scroller === observedMarker.scroller && live.label === observedMarker.label ? live : undefined;
+  };
+  const liveMarker = () => observedMarker?.column ? world.recuedScrollMarkers?.resolve(observedMarker)
+    : observedMarker && readMarker(observedMarker.owner, observedMarker.x, observedMarker.y);
+  if (observedMarker && !liveMarker()) return { stale: true };
+  const svgLink = target.localName === 'a' && target.namespaceURI === 'http://www.w3.org/2000/svg' && target.matches(':any-link');
   const inertOf = (globalThis as PageInteractionWorld).recuedInertOf
     ?? ((node: Element) => node.closest('[inert], dialog:modal')?.hasAttribute('inert') === true);
   if (inertOf(target)) return { not_applied: 'This control is in an inactive (inert) part of the page.' };
@@ -530,10 +874,11 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
   const linkHref = (): string | undefined => {
     if (!svgLink) return (target as HTMLAnchorElement).href;
     const anchor = found as SVGAElement;
-    if (!anchor.hasAttribute('href')) return undefined;
+    if (!anchor.matches(':any-link')) return undefined;
     try { return new URL(anchor.href.animVal, anchor.baseURI).href; } catch { return undefined; }
   };
   const guarded = (): boolean => {
+    if (frameBinding && !frameBinding.current(target)) return false;
     if (inertOf(target)) return false;
     // A label can be retargeted after the read. Activate only the choice it represented.
     if (choice && (!target.isConnected || (target as HTMLLabelElement).control !== choice.control
@@ -547,14 +892,16 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
       && ['', '_self'].includes(target.getAttribute('target') ?? ''));
   };
   if (!guarded()) return { stale: true };
-  if (!hover && target.matches(':disabled')) return { not_applied: 'It is disabled, so it was not clicked.' };
+  if (!hover && !contextMenu && target.matches(':disabled')) return { not_applied: 'It is disabled, so it was not clicked.' };
   // D-335 slice R — an element in a frame from this site is measured and pressed in its frame's
   // window, and one in a web component through the component's shadow root: what is on top at a
   // point is looked for down through components, and "inside" crosses their boundaries.
   const doc = target.ownerDocument;
   const win = (doc.defaultView ?? window) as Window & typeof globalThis;
+  const hasSummary = (details: Element) => Array.from(details.children)
+    .some(child => child.localName === 'summary' && child.namespaceURI === 'http://www.w3.org/1999/xhtml');
   const disclosure = target.localName === 'details' && target.namespaceURI === 'http://www.w3.org/1999/xhtml'
-    && target.querySelector(':scope > summary') === null ? target as HTMLDetailsElement : undefined;
+    && !hasSummary(target) ? target as HTMLDetailsElement : undefined;
   if (ref != null && marked?.seen?.get(target)?.defaultDisclosure === 'true' && disclosure === undefined) return { stale: true };
   if (disclosure && point != null) return { not_applied: 'The browser disclosure has no separate summary box for a click position.' };
   const disclosureUrl = doc.URL;
@@ -563,42 +910,88 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
   const currentDisclosure = () => disclosure === undefined || disclosure.isConnected && disclosure.ownerDocument === doc
     && doc.URL === disclosureUrl && location.href === disclosurePage && disclosure.getAttribute('name') === disclosureName
     && !document.documentElement.hasAttribute('data-recued-owner-surface')
-    && disclosure.querySelector(':scope > summary') === null && disclosure.closest('[aria-disabled="true"]') === null
+    && !hasSummary(disclosure) && disclosure.closest('[aria-disabled="true"]') === null
     && disclosure.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && !inertOf(disclosure);
   if (!currentDisclosure()) return { not_applied: 'The browser disclosure is not available for activation.' };
-  const doubleClick = clickCount === 2;
-  const needsHit = point != null || modifiers != null || observedButton !== undefined;
+  const multiClick = clickCount != null;
+  const gestureName = clickCount === 3 ? 'triple-click' : 'double-click';
+  const needsHit = auxiliary || point != null || modifiers != null || observedScrollControl !== undefined;
   const navigation = (win as Window & { navigation?: EventTarget }).navigation;
   const capture = (globalThis as PageInteractionWorld).recuedCaptureDownloads;
   if (downloadWaitMs != null && (!navigation || downloadMaxBytes == null)
     || downloadMaxBytes != null && !capture) {
     return { not_applied: 'The browser cannot capture a generated download from this page, so it was not clicked.' };
   }
-  type GestureRefusal = { uncertain: true } | { partial_clicks: 1 | 2 };
-  const clickWithDownload = async (dispatch: () => void | Promise<GestureRefusal | undefined>): Promise<PageFieldAnswer> => {
+  let formSubmission: PageFormReceipt | undefined;
+  let formProblem: string | undefined;
+  const observeFormEvents = <T>(hit: Element, dispatch: () => T): T => {
+    const native = hit.closest('button, input, select, textarea, label');
+    const control = (native?.localName === 'label' ? (native as HTMLLabelElement).control : native) as HTMLInputElement | null;
+    const form = control?.form ?? hit.closest('form');
+    if (!form) return dispatch();
+    const root = Node.prototype.getRootNode.call(form);
+    // A label's default forwards a separate click to the submitter.
+    const activationTarget = native?.localName === 'label' ? control : hit;
+    let activation: Event | undefined;
+    const observeClick = (event: Event) => {
+      if (event.target === activationTarget) activation ??= event;
+    };
+    const invalid = (event: Event) => {
+      // Check the form's native submit default after click propagation.
+      if (!activation || activation.eventPhase !== Event.NONE || activation.defaultPrevented
+        || control?.type !== 'submit' && control?.type !== 'image') return;
+      const field = event.target as HTMLInputElement | null;
+      if (!event.isTrusted || formProblem !== undefined || !field) return;
+      // A form-associated custom element can validate without a public .form property.
+      if (field.form !== form) {
+        const controls = Object.getOwnPropertyDescriptor(win.HTMLFormElement.prototype, 'elements')!.get!.call(form) as HTMLFormControlsCollection;
+        if (!Array.prototype.includes.call(controls, field)) return;
+      }
+      const name = field.getAttribute('aria-label') || field.getAttribute('name') || field.id || 'a field';
+      formProblem = `The form was not sent: ${name.slice(0, 100)}: ${(field.validationMessage || 'is not valid').slice(0, 200)}`;
+    };
+    const finish = world.recuedObserveFormSubmission?.(form, 'sent');
+    if (control?.localName === 'button' || control?.localName === 'input') {
+      root.addEventListener('click', observeClick, true);
+      root.addEventListener('invalid', invalid, true);
+    }
+    try { return dispatch(); }
+    finally {
+      root.removeEventListener('invalid', invalid, true);
+      root.removeEventListener('click', observeClick, true);
+      const receipt = finish?.();
+      if (receipt?.sent || receipt?.form_dialog_closed) {
+        const previous = formSubmission?.form_outcome_watch;
+        if (previous !== undefined) world.recuedFormOutcomes?.pending.get(previous)?.release();
+        formSubmission = receipt;
+      } else formSubmission ??= receipt;
+    }
+  };
+  const clickWithDownload = async (dispatch: () => void | PageFieldAnswer | Promise<void | PageFieldAnswer>): Promise<PageFieldAnswer> => {
     const perform = () => {
       const result = dispatch();
-      const clicked = { outputs: { clicked: true } };
-      return result ? result.then(refusal => refusal ?? clicked) : clicked;
+      const clicked = () => ({ outputs: { clicked: true, ...(formSubmission ?? (formProblem ? { problem: formProblem } : {})) } });
+      return result instanceof Promise ? result.then(answer => answer ?? clicked()) : result ?? clicked();
     };
     if (downloadMaxBytes == null) return perform();
     return capture!(target, { maxBytes: downloadMaxBytes, maxFiles: downloadMaxFiles,
-      waitMs: downloadWaitMs, linked: !doubleClick }, perform);
+      waitMs: downloadWaitMs, linked: !multiClick }, perform);
   };
   // An area is a native link with no layout box of its own. Focus must land
   // on the area before activation, which requires a live rendered image map.
   if (target.localName === 'area') {
     if (hover) return { not_applied: 'The image map area has no pointer box.' };
+    if (auxiliary) return { not_applied: `The image map area has no pointer box for a ${button}-click.` };
     if (point != null) return { not_applied: 'The image map area has no box for a click position.' };
     if (modifiers != null) return { not_applied: 'This image map area does not support pointer modifiers.' };
-    if (doubleClick) return { not_applied: 'This image map area does not support a pointer double-click.' };
+    if (multiClick) return { not_applied: `This image map area does not support a pointer ${gestureName}.` };
     if (!target.hasAttribute('href')) return { not_applied: 'The image map area has no link.' };
     target.focus();
     if (!target.isConnected || expectedUrl != null && location.href !== expectedUrl || !guarded()) return { uncertain: true };
     if (!target.matches(':focus')) return { not_applied: 'The image map area is not available for activation.' };
     const moved = rowChanged();
     if (moved !== undefined) return { row_changed: moved };
-    return clickWithDownload(() => target.click());
+    return clickWithDownload(() => observeFormEvents(target, () => target.click()));
   }
   const shadowOf = (element: Element): ShadowRoot | null => {
     try {
@@ -650,28 +1043,61 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
   let box = target.getBoundingClientRect();
   if (!svgLink && (box.width <= 0 || box.height <= 0)) {
     if (hover) return { not_applied: 'The pointer target has no visible box.' };
+    if (auxiliary) return { not_applied: `This target has no visible box for a ${button}-click.` };
     if (point != null) return { not_applied: 'This target has no visible box for a click position.' };
     if (modifiers != null) return { not_applied: 'This target has no visible box for a click with modifiers.' };
     if (disclosure) return { not_applied: 'The browser disclosure has no visible box.' };
-    if (doubleClick) return { not_applied: 'This target has no visible box for a double-click.' };
+    if (multiClick) return { not_applied: `This target has no visible box for a ${gestureName}.` };
     if (!guarded()) return { stale: true };
     const moved = rowChanged();
     if (moved !== undefined) return { row_changed: moved };
     // An SVG element has no click(); the event is what a person's click sends.
-    return clickWithDownload(() => {
+    return clickWithDownload(() => observeFormEvents(target, () => {
       if (typeof target.click === 'function') target.click();
       else target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
-    });
+    }));
   }
   const covering = (over: Element | null): over is Element => over !== null && !within(target, over) && !within(over, target);
+  // A navigation card can expose a pointer-transparent semantic link above
+  // its own visible content. Require the link and its immediate click owner
+  // to declare the same literal same-origin navigation before using the hit.
+  const sharedNavigation = (hit: Element | null): string | undefined => {
+    if (!hit || hover || needsHit || multiClick || disclosure || expectedHref != null) return;
+    const owner = target.parentElement;
+    if (!owner?.contains(hit) || !(target instanceof win.HTMLElement) || !target.matches('[role="link"]:not(a, area, button, input)')
+      || target.closest('form, [aria-disabled="true"], [inert]') || inertOf(hit)
+      || win.getComputedStyle(target).pointerEvents !== 'none'
+      || !target.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return;
+    const receiverAction = hit.closest('a:any-link, area[href], button, input, select, textarea, label, summary, '
+      + 'dialog, [role], [tabindex], [contenteditable]:not([contenteditable="false"]), [onclick], '
+      + '[onmousedown], [onpointerdown], [onmouseup], [onpointerup], [aria-disabled="true"], [inert], [popover]');
+    if (receiverAction !== owner) return;
+    const handler = target.getAttribute('onclick')?.trim();
+    if (!handler || handler.length > 512 || handler !== owner.getAttribute('onclick')?.trim()) return;
+    const literal = /^(?:window\.)?location\.href\s*=\s*(["'])([^"'\\\s]+)\1;?$/u.exec(handler)?.[2];
+    if (!literal) return;
+    try {
+      const href = new URL(literal, doc.baseURI);
+      if (/^https?:$/u.test(href.protocol) && href.origin === win.location.origin && !href.username && !href.password) return href.href;
+    } catch { /* The observed statement supplies no usable destination. */ }
+  };
   const hitAt = (bounds: DOMRect) => {
     const x = Math.min(Math.max(bounds.left + bounds.width / 2, 0), win.innerWidth - 1);
     const y = Math.min(Math.max(bounds.top + bounds.height / 2, 0), win.innerHeight - 1);
     return { x, y, hit: topAt(doc, x, y) };
   };
   const hitTarget = (bounds: DOMRect) => {
+    if (observedMarker) {
+      const live = liveMarker();
+      const { x, y } = live ?? observedMarker;
+      return { x, y, hit: live ? topAt(doc, x, y) : null };
+    }
     if (observedButton) {
       const button = liveButton();
+      if (button?.hitPoint) {
+        const { x, y } = button.hitPoint;
+        return { x, y, hit: topAt(doc, x, y) };
+      }
       return button ? hitAt(button.rect) : { x: 0, y: 0, hit: null };
     }
     if (point != null) {
@@ -715,7 +1141,7 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
       if (over && over !== holder && !within(holder, over)) return over;
     }
   };
-  type HitPoint = { x: number; y: number; hit: Element | null; alternate?: true };
+  type HitPoint = { x: number; y: number; hit: Element | null; alternate?: true; navigationHref?: string };
   const blockingDialog = (cover: Element): boolean => {
     const dialog = cover.closest(DIALOG);
     return dialog !== null && !within(dialog, target);
@@ -741,7 +1167,8 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
   const aim = (): HitPoint | { cover: Element } => {
     const block = disclosure ? 'start' : 'center';
     box = target.getBoundingClientRect();
-    if (box.top < 0 || box.left < 0 || box.bottom > win.innerHeight || box.right > win.innerWidth) {
+    // Generated scroll controls have their own live hit point, even when their scroller is offscreen.
+    if (!observedScrollControl && (box.top < 0 || box.left < 0 || box.bottom > win.innerHeight || box.right > win.innerWidth)) {
       target.scrollIntoView({ block, inline: 'center' });
       box = target.getBoundingClientRect();
     }
@@ -756,7 +1183,7 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
     }
     box = target.getBoundingClientRect();
     let { x, y, hit } = hitTarget(box);
-    if (covering(hit)) {
+    if (!observedScrollControl && covering(hit)) {
       // D-347 follow-up (2026-11-08) — what covers an element at an edge of the window (a banner kept
       // there, an advertisement anchored to the bottom) is often off it once the element is in the
       // middle: an upload button under an "Advertisement" was refused three times in one head-to-head
@@ -767,19 +1194,83 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
       ({ x, y, hit } = hitTarget(box));
     }
     // Nothing in the pages around its frames is over the frame where it is pressed.
-    const cover = covering(hit) ? hit : coveringFrame(x, y);
-    if (cover === undefined) return { x, y, hit };
-    return (point != null || observedButton || disclosure || blockingDialog(cover) ? undefined : exposedPoint()) ?? { cover };
+    const navigationHref = covering(hit) ? sharedNavigation(hit) : undefined;
+    const cover = covering(hit) && navigationHref === undefined ? hit : coveringFrame(x, y);
+    if (cover === undefined) return { x, y, hit, navigationHref };
+    return (point != null || observedScrollControl || disclosure || blockingDialog(cover) ? undefined : exposedPoint()) ?? { cover };
   };
   // D-347 follow-up 18 — covered by something other than a dialog it is not in: waited for, up to `waitMs`.
   const begun = Date.now();
   const until = begun + Math.max(0, Number(waitMs ?? 0) || 0);
+  const vignetteHash = '#google_vignette';
+  const centerHit = () => topAt(document, window.innerWidth / 2, window.innerHeight / 2);
+  const vignetteCovers = (cover: Element): boolean => window === window.top && cover.ownerDocument === document
+    && location.hash === vignetteHash && cover.localName === 'iframe' && centerHit() === cover;
+  let traversedVignette = false;
+  const leaveVignette = async (cover: Element): Promise<(() => boolean) | undefined> => {
+    // Traverse only to the exact predecessor in this document, once per click.
+    const deadline = Math.min(until, Date.now() + 1_000);
+    if (traversedVignette || Date.now() >= deadline || !vignetteCovers(cover) || expectedUrl == null || doc !== document
+      || inline || hover || needsHit || multiClick || disclosure || downloadMaxBytes != null || expectedHref != null) return;
+    type Entry = { index: number; key: string; url: string | null; sameDocument: boolean };
+    const history = navigation as (EventTarget & {
+      currentEntry: Entry | null;
+      entries(): Entry[];
+      traverseTo(key: string): { committed: Promise<Entry>; finished: Promise<Entry> };
+    }) | undefined;
+    const current = history?.currentEntry;
+    const coveredUrl = location.href;
+    const underlyingUrl = coveredUrl.slice(0, -vignetteHash.length);
+    if (!history || !current || current.url !== coveredUrl
+      || initialUrl !== coveredUrl && initialUrl !== underlyingUrl) return;
+    const previous = history.entries()[current.index - 1];
+    if (!previous?.sameDocument || previous.url !== underlyingUrl) return;
+
+    traversedVignette = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const { committed, finished } = history.traverseTo(previous.key);
+      const reached = await Promise.race([
+        Promise.all([committed, finished]).then(([, entry]) => entry.key === previous.key),
+        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); }),
+      ]);
+      if (!reached) return;
+    } catch {
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    // The same-document traversal can finish before the ad's frame stops receiving hits.
+    const atPredecessor = () => location.href === underlyingUrl && history.currentEntry?.key === previous.key;
+    while (atPredecessor() && centerHit() === cover && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return atPredecessor() ? atPredecessor : undefined;
+  };
   let spot = aim();
-  while ('cover' in spot && Date.now() < until) {
-    if (blockingDialog(spot.cover)) break;
+  while ('cover' in spot) {
+    if (vignetteCovers(spot.cover)) {
+      // A vignette can keep covering the target until its own history entry is left.
+      const previousPrint = JSON.stringify(marked?.print?.(target));
+      const atPredecessor = await leaveVignette(spot.cover);
+      if (!atPredecessor) break;
+      if (!target.isConnected || target.ownerDocument !== document || document.documentElement.hasAttribute('data-recued-owner-surface')
+        || (ref == null ? !target.matches(selector) : marked?.byRef.get(ref) !== target)
+        || !guarded() || target.matches(':disabled, [aria-disabled="true"]')
+        || previousPrint !== JSON.stringify(marked?.print?.(target))) {
+        return { not_applied: 'The page or control changed while the ad closed, so it was not clicked.' };
+      }
+      spot = aim();
+      if (!atPredecessor() || !('cover' in spot) && !within(target, spot.hit)) {
+        return { not_applied: 'The target has no open hit point after the ad closed.' };
+      }
+      break;
+    }
+    if (Date.now() >= until || blockingDialog(spot.cover)) break;
     await new Promise((resolve) => setTimeout(resolve, 100));
     if (!target.isConnected) return { stale: true };
-    if (target.matches(':disabled')) return { not_applied: 'It is disabled, so it was not clicked.' };
+    if (!contextMenu && target.matches(':disabled')) return { not_applied: 'It is disabled, so it was not clicked.' };
     spot = aim();
   }
   if ('cover' in spot) return covered(spot.cover, Date.now() - begun >= 1_000 ? Date.now() - begun : 0);
@@ -787,6 +1278,7 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
   if (point != null && !within(target, spot.hit)) {
     return { not_applied: 'The requested click position is outside the visible target.' };
   }
+  if (auxiliary && !within(target, spot.hit)) return { not_applied: `No visible part of this target could be ${button}-clicked.` };
   if (modifiers != null && !within(target, spot.hit)) {
     return { not_applied: 'No visible part of this target could be clicked with modifiers.' };
   }
@@ -794,19 +1286,124 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
     return { not_applied: 'No visible part of the browser disclosure summary could be clicked.' };
   }
   if (svgLink && !within(target, spot.hit)) return { not_applied: 'No visible part of this SVG link could be clicked.' };
-  if (doubleClick && !within(target, spot.hit)) return { not_applied: 'No visible part of this target could be double-clicked.' };
+  if (multiClick && !within(target, spot.hit)) return { not_applied: `No visible part of this target could be ${gestureName}ed.` };
   if (!guarded()) return { stale: true };
   const moved = rowChanged();
   if (moved !== undefined) return { row_changed: moved };
-  const { x, y, hit } = spot;
-  const receiver = hit && within(target, hit) ? hit : target;
-  const buttonAtPoint = () => {
-    const button = liveButton();
-    return button && x >= button.rect.left && x < button.rect.right && y >= button.rect.top && y < button.rect.bottom
-      && topAt(doc, x, y) === target ? button : undefined;
+  const { x, y, hit, navigationHref } = spot;
+  const receiver = hit && (within(target, hit) || navigationHref !== undefined) ? hit : target;
+  const backdropAtPoint = () => {
+    if (point == null || hover || multiClick || modifiers != null || !(receiver instanceof win.HTMLDialogElement)
+      || !receiver.matches(':modal') || (receiver as HTMLDialogElement & { closedBy?: string }).closedBy !== 'any'
+      || typeof receiver.requestClose !== 'function'
+      || topAt(doc, x, y) !== receiver) return;
+    const box = receiver.getBoundingClientRect();
+    if (x < box.left || x >= box.right || y < box.top || y >= box.bottom) return receiver;
   };
-  const scrollButton = !hover && !doubleClick && modifiers == null && hit === target && (observedButton || point != null)
+  const backdrop = backdropAtPoint();
+  let backdropClose: Promise<undefined> | undefined;
+  let dismissedDialog = false;
+  const date = point != null && receiver instanceof win.HTMLInputElement && receiver.type === 'date' ? receiver : undefined;
+  const dateSegmentAtPoint = (field: HTMLInputElement): PageDatePointFocus['segment'] => {
+    // Chromium retargets its date subfields to the input. Use the default
+    // locale layout only when its geometry can be bounded from the host.
+    const style = win.getComputedStyle(field);
+    if (!/(?:Chrome|Chromium)\/\d+/.test(win.navigator.userAgent) || !/^\d{4}-\d{2}-\d{2}$/.test(field.value)
+      || style.appearance !== 'auto' || style.writingMode !== 'horizontal-tb' || style.direction !== 'ltr'
+      || style.textIndent !== '0px' || style.textTransform !== 'none' || Number(style.zoom || 1) !== 1
+      || !['0px', 'normal'].includes(style.letterSpacing) || !['0px', 'normal'].includes(style.wordSpacing)
+      || style.fontVariantNumeric !== 'normal' || style.fontFeatureSettings !== 'normal'
+      || style.fontVariationSettings !== 'normal') return;
+    const root = field.getRootNode() as Document | ShadowRoot;
+    const visited = new Set<CSSStyleSheet>();
+    const customRules = (rules: CSSRuleList): boolean => [...rules].some(rule => {
+      if (rule instanceof win.CSSStyleRule && /::-webkit-(?:datetime-edit|calendar-picker-indicator|inner-spin-button)/i.test(rule.selectorText)) return true;
+      if (rule instanceof win.CSSImportRule && rule.styleSheet) return customSheet(rule.styleSheet);
+      return 'cssRules' in rule && customRules((rule as CSSGroupingRule).cssRules);
+    });
+    const customSheet = (sheet: CSSStyleSheet): boolean => {
+      if (visited.has(sheet) || sheet.disabled || sheet.media.mediaText && !win.matchMedia(sheet.media.mediaText).matches) return false;
+      visited.add(sheet);
+      try { return customRules(sheet.cssRules); }
+      catch { return true; }
+    };
+    if ([...root.styleSheets, ...root.adoptedStyleSheets].some(customSheet)) return;
+    const box = field.getBoundingClientRect();
+    if (Math.abs(box.width - field.offsetWidth) > 0.6 || Math.abs(box.height - field.offsetHeight) > 0.6) return;
+    for (let at: Element | null = field; at; at = at.assignedSlot ?? at.parentElement ?? (at.getRootNode() as ShadowRoot).host ?? null) {
+      const css = win.getComputedStyle(at);
+      if (css.transform !== 'none' || css.rotate !== 'none' || css.scale !== 'none' || Number(css.zoom || 1) !== 1) return;
+    }
+    const locale = (world as typeof world & { chrome?: { i18n?: { getUILanguage?: () => string } } }).chrome
+      ?.i18n?.getUILanguage?.() || win.navigator.language;
+    const format = new win.Intl.DateTimeFormat(locale, {
+      year: 'numeric', month: '2-digit', day: '2-digit', calendar: 'gregory', timeZone: 'UTC',
+    });
+    const parts = format.formatToParts(new win.Date(field.value + 'T00:00:00Z'));
+    if (parts.length !== 5 || parts.some(({ type, value }) => type === 'literal' ? !/^[ /.\-]+$/.test(value) : !/^\d{2,4}$/.test(value))) return;
+    const canvas = doc.createElement('canvas').getContext('2d');
+    if (!canvas || !style.font || doc.fonts.status !== 'loaded') return;
+    canvas.font = style.font;
+    canvas.fontKerning = style.fontKerning as CanvasFontKerning;
+    const fontSize = Number.parseFloat(style.fontSize);
+    const boxTop = Number.parseFloat(style.borderTopWidth) + Number.parseFloat(style.paddingTop);
+    const boxBottom = box.height - Number.parseFloat(style.borderBottomWidth) - Number.parseFloat(style.paddingBottom);
+    if (boxBottom <= boxTop || Math.abs(y - box.top - (boxTop + boxBottom) / 2) > Math.min(fontSize / 2, (boxBottom - boxTop) / 2 - 1)) return;
+    const left = Number.parseFloat(style.borderLeftWidth) + Number.parseFloat(style.paddingLeft);
+    const right = box.width - Number.parseFloat(style.borderRightWidth) - Number.parseFloat(style.paddingRight);
+    const runs = parts.map(({ type, value }) => ({ type, width: canvas.measureText(value).width + (type === 'literal' ? 0 : 2) }));
+    // A clipped edit or a hit near a separator is ambiguous. The standard
+    // subfields have one CSS pixel of inline padding on each side.
+    if (left + runs.reduce((total, part) => total + part.width, 0) + fontSize * 2 > right) return;
+    let start = left;
+    for (const { type, width } of runs) {
+      const local = x - box.left - start;
+      if ((type === 'month' || type === 'day' || type === 'year') && local >= 2 && local <= width - 2) return type;
+      start += width;
+    }
+  };
+  const rememberDatePoint = (field: HTMLInputElement) => {
+    const points = world.recuedDatePointFocus ??= new WeakMap();
+    points.get(field)?.lifetime.abort();
+    const lifetime = new win.AbortController();
+    const evidence = { value: field.value, min: field.min, max: field.max, step: field.step,
+      segment: dateSegmentAtPoint(field), lifetime };
+    points.set(field, evidence);
+    const clear = () => {
+      if (points.get(field) === evidence) points.delete(field);
+      lifetime.abort();
+    };
+    field.addEventListener('blur', clear, { signal: lifetime.signal, once: true });
+    for (const type of ['pointerdown', 'keydown']) field.addEventListener(type, event => {
+      if (event.isTrusted) clear();
+    }, { signal: lifetime.signal, capture: true });
+  };
+  const buttonAtPoint = () => {
+    if (topAt(doc, x, y) !== target) return;
+    return liveButtons({ x, y }).find(button =>
+      (!observedButton || button.direction === observedButton.direction && button.label === observedButton.label)
+      && x >= button.rect.left && x < button.rect.right && y >= button.rect.top && y < button.rect.bottom);
+  };
+  const scrollButton = !hover && !multiClick && modifiers == null && hit === target && (observedButton || point != null)
     ? buttonAtPoint() : undefined;
+  const markerAtPoint = () => topAt(doc, x, y) === receiver ? readMarker(receiver, x, y) : undefined;
+  const scrollMarker = !hover && !multiClick && modifiers == null && hit === receiver && (observedMarker || point != null)
+    ? markerAtPoint() : undefined;
+  if (observedMarker && !scrollMarker) return { not_applied: 'The observed scroll marker is no longer visible at its position.' };
+  const nearestScroll = () => {
+    // A detached element lets us check the Web IDL option without scrolling anything.
+    let supported = false;
+    const options: ScrollIntoViewOptions & { readonly container: 'nearest' } = {
+      behavior: 'instant', block: 'start', inline: 'start',
+      get container(): 'nearest' { supported = true; return 'nearest'; },
+    };
+    doc.createElement('div').scrollIntoView(options);
+    return supported ? options : undefined;
+  };
+  const markerScrollOptions = scrollMarker && !scrollMarker.column ? nearestScroll() : undefined;
+  if (scrollMarker && !scrollMarker.column && !markerScrollOptions) {
+    return { not_applied: 'This browser cannot scope the marker jump to its scroll container.' };
+  }
   if (observedButton && !scrollButton) return { not_applied: 'The observed scroll button is no longer visible at its position.' };
   if (scrollButton && !scrollButton.enabled) return { not_applied: 'The scroller is already at the end in that direction.' };
   const sameScrollButton = () => {
@@ -815,37 +1412,51 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
   };
   const scrollOffset = () => scrollButton?.horizontal ? target.scrollLeft : target.scrollTop;
   const originalOffset = scrollOffset();
-  const receiverEnabled = () => !receiver.matches(':disabled, [aria-disabled="true"]')
+  const markerLeft = scrollMarker?.scroller.scrollLeft, markerTop = scrollMarker?.scroller.scrollTop;
+  const sameMarker = () => {
+    const live = markerAtPoint();
+    return live?.scroller === scrollMarker?.scroller && live?.label === scrollMarker?.label
+      && live?.column?.horizontal === scrollMarker?.column?.horizontal && live?.column?.offset === scrollMarker?.column?.offset;
+  };
+  const receiverAvailable = () => !receiver.matches('[aria-disabled="true"]')
     && !target.matches('[aria-disabled="true"]') && !inertOf(receiver);
-  if (needsHit && !receiverEnabled()) return { not_applied: point != null
+  const receiverEnabled = () => receiverAvailable() && !receiver.matches(':disabled');
+  const canHit = () => contextMenu ? receiverAvailable() : receiverEnabled();
+  if (needsHit && !canHit()) return { not_applied: point != null
     ? 'The requested click position is on an inactive control.' : 'The click would land on an inactive control.' };
   const startUrl = doc.URL, startPageUrl = location.href;
   const hitsReceiver = () => {
     const aimed = point != null ? hitTarget(target.getBoundingClientRect()) : { x, y, hit: topAt(doc, x, y) };
-    return receiver.isConnected && within(target, receiver) && (!needsHit || receiverEnabled())
-      && !target.matches(':disabled') && aimed.x === x && aimed.y === y && aimed.hit === receiver && !coveringFrame(x, y);
+    return receiver.isConnected && (within(target, receiver)
+        || navigationHref !== undefined && sharedNavigation(receiver) === navigationHref) && (!needsHit || canHit())
+      && (contextMenu || !target.matches(':disabled')) && aimed.x === x && aimed.y === y
+      && aimed.hit === receiver && !coveringFrame(x, y);
   };
   const at = { composed: true, view: win, clientX: x, clientY: y, screenX: win.screenX + x,
     screenY: win.screenY + y, button: 0,
     ctrlKey: modifiers?.includes('Control') === true, altKey: modifiers?.includes('Alt') === true,
     shiftKey: modifiers?.includes('Shift') === true, metaKey: modifiers?.includes('Meta') === true };
-  const pointer = (type: string, buttons: number, bubbles = true) => receiver.dispatchEvent(new win.PointerEvent(type,
-    { ...at, bubbles, cancelable: bubbles, buttons, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
-  const mouse = (type: string, buttons: number, detail: number, bubbles = true) => receiver.dispatchEvent(new win.MouseEvent(type,
-    { ...at, bubbles, cancelable: bubbles, buttons, detail }));
-  const activateClick = (detail: 1 | 2, wasOpen: boolean | undefined) => {
-    const clicked = receiver.dispatchEvent(new win.PointerEvent('click', {
+  const pointer = (type: string, buttons: number, bubbles = true, button = 0) => receiver.dispatchEvent(new win.PointerEvent(type,
+    { ...at, bubbles, cancelable: bubbles, button, buttons, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+  const mouse = (type: string, buttons: number, detail: number, bubbles = true, button = 0) => receiver.dispatchEvent(new win.MouseEvent(type,
+    { ...at, bubbles, cancelable: bubbles, button, buttons, detail }));
+  const activateClick = (detail: 1 | 2 | 3, wasOpen: boolean | undefined) => observeFormEvents(receiver, () => {
+    const init = {
       ...at, bubbles: true, cancelable: true, buttons: 0, detail, pointerId: 1, pointerType: 'mouse',
       clientX: Math.floor(at.clientX), clientY: Math.floor(at.clientY),
       screenX: Math.floor(at.screenX), screenY: Math.floor(at.screenY),
-    }));
+    };
+    // Chrome retargets a marker's click to the originating element. A
+    // synthetic pointer click on a link would also run its hyperlink default.
+    const event = scrollMarker && receiver.closest('a[href]') ? new win.Event('click', init) : new win.PointerEvent('click', init);
+    const clicked = receiver.dispatchEvent(event);
     if (clicked && disclosure && currentDisclosure() && hitsReceiver() && disclosure.open === wasOpen) {
       // Chromium's built-in summary is inside user-agent UI. Setting the
       // host's open state uses the native toggle event and details grouping.
       disclosure.open = !wasOpen;
     }
     return clicked;
-  };
+  });
   const caretAtPoint = (px: number, py: number) => {
     const shadowRoots: ShadowRoot[] = [];
     for (let root = receiver.getRootNode(); root instanceof win.ShadowRoot; root = root.host.getRootNode()) {
@@ -853,12 +1464,12 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
     }
     return doc.caretPositionFromPoint?.(px, py, { shadowRoots });
   };
-  const selectAtPoint = (wordSelection: boolean, stillCurrent: () => boolean) => {
+  const selectAtPoint = (detail: 1 | 2 | 3, stillCurrent: () => boolean) => {
     if (at.ctrlKey || at.altKey || at.metaKey
       || receiver.closest('select, button, summary, img, video, audio')) return;
     const field = receiver.closest<HTMLInputElement | HTMLTextAreaElement>('input, textarea');
-    if (at.shiftKey && doubleClick) return;
-    if ((!field && doubleClick && !wordSelection) || !stillCurrent()) return;
+    if (at.shiftKey && multiClick) return;
+    if ((!field && multiClick && detail === 1) || !stillCurrent()) return;
     const caret = caretAtPoint(x, y);
     const wordsOf = (text: string) => new win.Intl.Segmenter(undefined, { granularity: 'word' }).segment(text);
     if (field) {
@@ -870,8 +1481,13 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
         const anchor = field.selectionDirection === 'backward' ? field.selectionEnd! : field.selectionStart;
         field.setSelectionRange(Math.min(anchor, caret.offset), Math.max(anchor, caret.offset),
           caret.offset < anchor ? 'backward' : 'forward');
-      } else if (!wordSelection) field.setSelectionRange(caret.offset, caret.offset);
-      else {
+      } else if (detail === 1) field.setSelectionRange(caret.offset, caret.offset);
+      else if (detail === 3) {
+        const value = field.value;
+        const start = value.slice(0, caret.offset).lastIndexOf('\n') + 1;
+        const newline = value.indexOf('\n', caret.offset);
+        field.setSelectionRange(start, newline === -1 ? value.length : newline + 1);
+      } else {
         const part = wordsOf(field.value).containing(Math.min(caret.offset, field.value.length - 1));
         if (part) field.setSelectionRange(part.index, part.index + part.segment.length);
       }
@@ -882,7 +1498,7 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
     const offset = caret?.offset ?? legacy?.startOffset;
     if (!node || offset === undefined || !within(receiver, node)) return;
     const textNode = node instanceof win.Text ? node : undefined;
-    if (!textNode && (wordSelection || !(node instanceof win.HTMLElement) || !node.isContentEditable)) return;
+    if (!textNode && (detail !== 1 || !(node instanceof win.HTMLElement) || !node.isContentEditable)) return;
     const elementAt = (part: Node) => part instanceof win.Element ? part : part.parentElement;
     const editorOf = (part: Node): HTMLElement | null => {
       const leaf = elementAt(part);
@@ -909,29 +1525,62 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
         && node.childNodes.item(offset - 1) === previous && node.childNodes.item(offset) === next);
     const startSelection = () => node.dispatchEvent(new win.Event('selectstart', { bubbles: true, cancelable: true }))
       && sameCaret();
-    const selectRange = (range: Range) => {
+    const sameRange = (range: Range) => {
       const { startContainer, startOffset, endContainer, endOffset } = range;
       const text = range.toString();
-      if (startSelection() && startContainer.getRootNode() === tree && endContainer.getRootNode() === tree
+      return () => startContainer.getRootNode() === tree && endContainer.getRootNode() === tree
         && range.startContainer === startContainer && range.startOffset === startOffset
         && range.endContainer === endContainer && range.endOffset === endOffset && range.toString() === text
-        && (!atomic || win.getComputedStyle(atomic).userSelect === 'all')) {
-        selection.setBaseAndExtent(startContainer, startOffset, endContainer, endOffset);
+        && (!atomic || win.getComputedStyle(atomic).userSelect === 'all');
+    };
+    const selectRange = (range: Range) => {
+      const unchanged = sameRange(range);
+      if (startSelection() && unchanged()) {
+        selection.setBaseAndExtent(range.startContainer, range.startOffset, range.endContainer, range.endOffset);
       }
+    };
+    const atomicRange = () => {
+      if (!atomic || atomic.getRootNode() !== tree) return;
+      // Use the first and last rendered text runs of the selectable block.
+      const bounds = doc.createRange();
+      const walker = doc.createTreeWalker(atomic, win.NodeFilter.SHOW_TEXT, {
+        acceptNode: leaf => {
+          if (!leaf.nodeValue || !leaf.parentElement) return win.NodeFilter.FILTER_REJECT;
+          const style = win.getComputedStyle(leaf.parentElement);
+          if (style.userSelect === 'none' || style.visibility !== 'visible') return win.NodeFilter.FILTER_REJECT;
+          bounds.selectNodeContents(leaf);
+          return [...bounds.getClientRects()].some(rect => rect.width > 0 && rect.height > 0)
+            ? win.NodeFilter.FILTER_ACCEPT : win.NodeFilter.FILTER_REJECT;
+        },
+      });
+      const first = walker.firstChild();
+      walker.currentNode = atomic;
+      const last = walker.lastChild();
+      if (!first || !last) return;
+      bounds.setStart(first, 0);
+      bounds.setEnd(last, last.nodeValue!.length);
+      return bounds;
     };
     if (at.shiftKey) {
       const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
       const editor = editorOf(node);
-      if (atomic || !anchorNode || anchorNode.getRootNode() !== tree || editorOf(anchorNode) !== editor
-        || (!editor && receiver.closest('a[href], area[href]'))) return;
-      if (startSelection() && anchorNode.isConnected && editorOf(node) === editor && editorOf(anchorNode) === editor
+      if (!anchorNode || anchorNode.getRootNode() !== tree || editorOf(anchorNode) !== editor
+        || (!editor && receiver.closest('a:any-link, area[href]'))) return;
+      const bounds = atomicRange();
+      if (atomic && !bounds) return;
+      const unchanged = bounds && sameRange(bounds);
+      const toEnd = bounds?.comparePoint(anchorNode, anchorOffset) === -1;
+      if (startSelection() && (!unchanged || unchanged()) && anchorNode.isConnected
+        && editorOf(node) === editor && editorOf(anchorNode) === editor
         && selection.anchorNode === anchorNode && selection.anchorOffset === anchorOffset
         && selection.focusNode === focusNode && selection.focusOffset === focusOffset) {
-        selection.setBaseAndExtent(anchorNode, anchorOffset, node, offset);
+        const head = bounds ? toEnd ? bounds.endContainer : bounds.startContainer : node;
+        const headOffset = bounds ? toEnd ? bounds.endOffset : bounds.startOffset : offset;
+        if (editorOf(head) === editor) selection.setBaseAndExtent(anchorNode, anchorOffset, head, headOffset);
       }
       return;
     }
-    if (!wordSelection) {
+    if (detail === 1) {
       if (!selection.isCollapsed && selection.rangeCount === 1
         && [...selection.getRangeAt(0).getClientRects()].some(rect => x >= rect.left && x < rect.right
           && y >= rect.top && y < rect.bottom)) {
@@ -950,31 +1599,22 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
       }
     }
     if (atomic) {
-      if (atomic.getRootNode() !== tree) return;
-      // Keep the range inside the selectable block. Its first and last
-      // rendered runs supply the same text endpoints as a mouse selection.
-      const bounds = doc.createRange();
-      const walker = doc.createTreeWalker(atomic, win.NodeFilter.SHOW_TEXT, {
-        acceptNode: leaf => {
-          if (!leaf.nodeValue || !leaf.parentElement) return win.NodeFilter.FILTER_REJECT;
-          const style = win.getComputedStyle(leaf.parentElement);
-          if (style.userSelect === 'none' || style.visibility !== 'visible') return win.NodeFilter.FILTER_REJECT;
-          bounds.selectNodeContents(leaf);
-          return [...bounds.getClientRects()].some(rect => rect.width > 0 && rect.height > 0)
-            ? win.NodeFilter.FILTER_ACCEPT : win.NodeFilter.FILTER_REJECT;
-        },
-      });
-      const first = walker.firstChild();
-      walker.currentNode = atomic;
-      const last = walker.lastChild();
-      if (first && last) {
-        bounds.setStart(first, 0);
-        bounds.setEnd(last, last.nodeValue!.length);
-        selectRange(bounds);
-      }
+      const bounds = atomicRange();
+      if (bounds) selectRange(bounds);
       return;
     }
     if (!textNode) return;
+    if (detail === 3) {
+      // Chromium expands a detached block range to the rendered paragraph.
+      const paragraph: Range & { expand?: (unit: 'block') => void } = doc.createRange();
+      paragraph.setStart(node, offset);
+      paragraph.collapse(true);
+      paragraph.expand?.('block');
+      const editor = editorOf(node);
+      if (!paragraph.collapsed && paragraph.startContainer.getRootNode() === tree && paragraph.endContainer.getRootNode() === tree
+        && editorOf(paragraph.startContainer) === editor && editorOf(paragraph.endContainer) === editor) selectRange(paragraph);
+      return;
+    }
     const words = wordsOf(textNode.data);
     const wordRange = doc.createRange();
     for (const word of [words.containing(offset), words.containing(offset - 1)]) {
@@ -1084,7 +1724,12 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
     for (const node of composedAncestors(field)) {
       roots.add(node.getRootNode() as Document | ShadowRoot);
       const css = win.getComputedStyle(node);
-      if (css.transform !== 'none' || css.rotate !== 'none' || css.scale !== 'none' || css.perspective !== 'none') return;
+      if (css.rotate !== 'none' || css.perspective !== 'none'
+        || css.scale !== 'none' && !css.scale.split(/\s+/).every(value => parseFloat(value) > 0)) return;
+      if (css.transform !== 'none') {
+        const matrix = new win.DOMMatrixReadOnly(css.transform);
+        if (!matrix.is2D || matrix.a <= 0 || matrix.d <= 0 || matrix.b !== 0 || matrix.c !== 0) return;
+      }
     }
     const seen = new Set<CSSStyleSheet>();
     const mayOverrideSpinner = (sheet: CSSStyleSheet | null): boolean => {
@@ -1217,9 +1862,39 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
     const center = thumb / 2 + (reversed ? 1 - current : current) * travel;
     // A press on the thumb begins a drag without jumping the value.
     if (Math.abs(position - center) < thumb / 2) return;
-    const ratio = Math.min(1, Math.max(0, (position - thumb / 2) / travel));
+    const trackPosition = Math.min(travel, Math.max(0, position - thumb / 2));
+    const ratio = trackPosition / travel;
     const fraction = reversed ? 1 - ratio : ratio;
-    input.valueAsNumber = (1 - fraction) * min + fraction * max;
+    let value = (1 - fraction) * min + fraction * max;
+    const ticks = input.list;
+    if (ticks) {
+      // Both pointer entry points use the native step conversion before
+      // comparing enabled tick marks with the local pointer position.
+      const range = doc.createElement('input');
+      range.type = 'range';
+      for (const name of ['min', 'max', 'step', 'value']) {
+        const attribute = input.getAttribute(name);
+        if (attribute !== null) range.setAttribute(name, attribute);
+      }
+      range.valueAsNumber = value;
+      const stepValue = range.valueAsNumber;
+      let closest: number | undefined;
+      for (const option of ticks.options) {
+        if (option.matches(':disabled')) continue;
+        const tick = readNumber(option.value, NaN);
+        if (!Number.isFinite(tick) || tick < min || tick > max) continue;
+        range.valueAsNumber = tick;
+        if (range.valueAsNumber !== tick) continue;
+        if (closest === undefined || Math.abs(tick - stepValue) < Math.abs(closest - stepValue)
+          || Math.abs(tick - stepValue) === Math.abs(closest - stepValue) && tick < closest) closest = tick;
+      }
+      if (closest !== undefined) {
+        const tickFraction = (closest / 2 - min / 2) / (max / 2 - min / 2);
+        const tickPosition = (reversed ? 1 - tickFraction : tickFraction) * travel;
+        if (Math.abs(tickPosition - trackPosition) <= 5) value = closest;
+      }
+    }
+    input.valueAsNumber = value;
     if (input.value === before) return;
     input.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
     return () => {
@@ -1270,7 +1945,41 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
       dismissedPopover ||= !popup.matches(':popover-open');
     }
   };
-  const pressAndRelease = (detail: 1 | 2, afterMouseDown?: () => void | (() => void)) => {
+  const shiftScrollbar = modifiers?.length === 1 && at.shiftKey;
+  const scrollbarControls = point != null && !hover && !auxiliary && !multiClick && (!modifiers?.length || shiftScrollbar) && downloadWaitMs == null
+    && !scrollButton && !scrollMarker && !backdrop ? world.recuedPageScrollbars : undefined;
+  const scrollbar = scrollbarControls?.at(receiver, x, y);
+  let pressedMarker: PageInteractionWorld['recuedMarkerFocus'];
+  const focusScrollMarker = (current: () => boolean) => {
+    if (scrollMarker && world.recuedScrollMarkers?.focus?.(scrollMarker, current, { pointer: true })) {
+      pressedMarker = world.recuedMarkerFocus;
+    }
+  };
+  const focusOnPress = (blurOnly = false) => {
+    if (!blurOnly && scrollMarker) {
+      focusScrollMarker(canPress);
+      return;
+    }
+    if (!blurOnly && scrollButton) {
+      scrollButtons?.focus(scrollButton, canPress, true);
+      return;
+    }
+    const focusable = blurOnly ? null : backdrop ?? (scrollbar ? receiver
+      : receiver.closest('a:any-link, area[href], button, input, select, textarea, summary, iframe, [tabindex], '
+        + '[contenteditable]:not([contenteditable="false"])'));
+    if (focusable !== null && typeof (focusable as HTMLElement).focus === 'function' && !focusable.matches(':disabled')) {
+      const control = focusable as HTMLElement;
+      // Pointer focus retains the browser's indicator policy for fields that
+      // accept keyboard input and hosts that forward focus to another control.
+      const useBrowserIndicator = control.isContentEditable || control.matches('select, textarea, iframe')
+        || control instanceof win.HTMLInputElement && !/^(?:button|checkbox|image|radio|range|reset|submit)$/.test(control.type)
+        || 'editContext' in control && control.editContext != null || shadowOf(control)?.delegatesFocus;
+      control.focus({ preventScroll: true, ...(useBrowserIndicator ? {} : { focusVisible: false }) });
+    } else if (doc.activeElement !== null && typeof (doc.activeElement as HTMLElement).blur === 'function') {
+      (doc.activeElement as HTMLElement).blur();
+    }
+  };
+  const pressAndRelease = (detail: 1 | 2 | 3, afterMouseDown?: () => void | (() => void)) => observeFormEvents(receiver, () => {
     // As in Chromium, cancelling pointerdown suppresses compatibility mouse
     // down/up events while still allowing the click.
     const rangeBefore = range?.value;
@@ -1281,26 +1990,38 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
     let finishSelection: (() => void) | undefined;
     let finishTextSelection: void | (() => void) = undefined;
     if (mouseDown) {
-      const focusable = scrollButton ? target : receiver.closest('a[href], area[href], button, input, select, textarea, summary, iframe, [tabindex], '
-        + '[contenteditable]:not([contenteditable="false"])');
-      if (focusable !== null && typeof (focusable as HTMLElement).focus === 'function' && !focusable.matches(':disabled')) {
-        (focusable as HTMLElement).focus({ preventScroll: true });
-      } else if (doc.activeElement !== null && typeof (doc.activeElement as HTMLElement).blur === 'function') {
-        (doc.activeElement as HTMLElement).blur();
-      }
-      finishTextSelection = afterMouseDown?.();
       if (range && rangeBefore !== undefined) finishSelection = moveRangeAtPoint(range, rangeBefore);
-      else if (number && numberBefore !== undefined) finishSelection = spinNumber(number, numberBefore);
-      else finishSelection = selectListboxOption();
+      if (!range || canPress() && guarded() && hitsReceiver() && receiverEnabled()) focusOnPress();
+      finishTextSelection = afterMouseDown?.();
+      if (!range) {
+        if (number && numberBefore !== undefined) finishSelection = spinNumber(number, numberBefore);
+        else finishSelection = selectListboxOption();
+      }
     }
     lightDismiss(popoversBefore);
+    if (mouseDown && backdrop && canPress() && backdropAtPoint() === backdrop) {
+      // The pointer target is the modal's backdrop, retargeted to the
+      // dialog. Use its close request so the page can veto the dismissal.
+      backdropClose = new Promise(resolve => {
+        const finish = () => {
+          win.clearTimeout(timeout);
+          backdrop.removeEventListener('close', finish);
+          resolve(undefined);
+        };
+        const timeout = win.setTimeout(finish, 250);
+        backdrop.addEventListener('close', finish, { once: true });
+        backdrop.requestClose();
+        dismissedDialog = !backdrop.open;
+        if (!dismissedDialog) finish();
+      });
+    }
     pointer('pointerup', 0);
     if (pressed && mouse('mouseup', 0, detail)) {
       finishTextSelection?.();
       finishSelection?.();
     }
     return mouseDown;
-  };
+  });
   const gesture = () => {
     const meaning = marked?.print ? JSON.stringify(marked.print(target)) : undefined;
     let navigating = false;
@@ -1316,7 +2037,7 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
       try {
         if (!current()) return { uncertain: true };
         const firstOpen = disclosure?.open;
-        const firstPress = pressAndRelease(1, () => selectAtPoint(false, current));
+        const firstPress = pressAndRelease(1, () => selectAtPoint(1, current));
         if (!current()) return { uncertain: true };
         activateClick(1, firstOpen);
         // Let click handlers settle their DOM changes before the second press.
@@ -1324,12 +2045,20 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
         if (!current()) return { partial_clicks: 1 };
         const secondOpen = disclosure?.open;
         pressAndRelease(2, () => {
-          if (firstPress) selectAtPoint(true, current);
+          if (firstPress) selectAtPoint(2, current);
         });
         if (!current()) return { partial_clicks: 1 };
         activateClick(2, secondOpen);
         if (!current()) return { partial_clicks: 2 };
         mouse('dblclick', 0, 2);
+        if (clickCount === 3) {
+          await new Promise<void>(resolve => setTimeout(resolve, 0));
+          if (!current()) return { partial_clicks: 2 };
+          const thirdOpen = disclosure?.open;
+          pressAndRelease(3, () => selectAtPoint(3, current));
+          if (!current()) return { partial_clicks: 2 };
+          activateClick(3, thirdOpen);
+        }
         return undefined;
       } finally {
         navigation?.removeEventListener('navigate', onNavigate);
@@ -1340,7 +2069,299 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
   const currentPage = () => doc.URL === startUrl && location.href === startPageUrl
     && !document.documentElement.hasAttribute('data-recued-owner-surface');
   const canPress = () => guarded() && currentDisclosure() && currentPage() && (!scrollButton || sameScrollButton()?.enabled === true)
-    && ((!needsHit && !spot.alternate && !disclosure) || hitsReceiver() && rowChanged() === undefined);
+    && (!scrollMarker || sameMarker())
+    && ((!needsHit && !spot.alternate && !disclosure && navigationHref === undefined) || hitsReceiver() && rowChanged() === undefined);
+  const pointerDeliveryUncertain = async (): Promise<PageFieldAnswer> => {
+    if (location.hash === vignetteHash) {
+      const cover = topAt(doc, x, y);
+      if (cover && covering(cover)) await leaveVignette(cover);
+    }
+    // A pointer handler may already have changed the application. Even if the ad is gone,
+    // leave the delivery uncertain so the caller verifies the page before any further write.
+    return { uncertain: true };
+  };
+  const auxiliaryClick = (nativeControl = false): PageFieldAnswer => {
+    const middle = button === 'middle';
+    const code = middle ? 1 : 2;
+    const buttons = middle ? 4 : 2;
+    const link = middle ? composedAncestors(receiver).find(node => node.matches('a:any-link')) : undefined;
+    const address = (): string | undefined => {
+      if (!link?.isConnected || !link.matches('a:any-link') || link.hasAttribute('download')) return;
+      try {
+        const raw = link instanceof win.SVGAElement ? link.href.animVal : (link as HTMLAnchorElement).href;
+        const url = new URL(raw, link.baseURI);
+        if (/^https?:$/.test(url.protocol) && !url.username && !url.password) return url.href;
+      } catch { /* An unavailable address has no background-tab default. */ }
+    };
+    const before = address();
+    const disabledMenu = () => contextMenu && (receiver.matches(':disabled')
+      || composedAncestors(receiver).some(node => node.matches(':disabled:not(fieldset)')));
+    const startedDisabled = disabledMenu();
+    // Chrome exposes contextmenu and auxclick from the media panel to the page.
+    const pressed = !nativeControl && pointer('pointerdown', buttons, true, code);
+    const skipMouse = startedDisabled || disabledMenu();
+    const mouseDown = pressed && !skipMouse && canPress();
+    const mouseDefault = mouseDown ? mouse('mousedown', buttons, 1, true, code) : pressed && skipMouse;
+    // Chromium can deliver a page context menu on a disabled control.
+    // Only an uncanceled press runs the focus default before that menu.
+    if (contextMenu && mouseDefault && canPress()) focusOnPress(skipMouse || disabledMenu());
+    const menu = contextMenu && canPress();
+    if (menu) {
+      receiver.dispatchEvent(new win.PointerEvent('contextmenu', {
+        ...at, button: code, buttons, detail: 0, bubbles: true, cancelable: true,
+        pointerId: 1, pointerType: 'mouse', isPrimary: true,
+      }));
+    }
+    if (!nativeControl && receiver.isConnected && currentPage()) {
+      pointer('pointerup', 0, true, code);
+      if (mouseDown && !disabledMenu() && receiver.isConnected && currentPage()) mouse('mouseup', 0, 1, true, code);
+    }
+    if (!canPress()) return menu ? { outputs: { clicked: true } } : { uncertain: true };
+    if (!middle && !menu) return { uncertain: true };
+    const allowed = receiver.dispatchEvent(new win.PointerEvent('auxclick', {
+      ...at, button: code, buttons: 0, detail: 1, bubbles: true, cancelable: true,
+      pointerId: 1, pointerType: 'mouse', isPrimary: true,
+    }));
+    if (!allowed || before === undefined) return { outputs: { clicked: true } };
+    // Chromium does not follow a scripted auxiliary click. Return the
+    // unchanged address so the worker can apply the guarded tab default.
+    return canPress() && address() === before ? { auxiliary_link: before } : { uncertain: true };
+  };
+  const ordinaryMediaClick = !auxiliary && !multiClick && !modifiers?.length;
+  if (point != null && receiver === target && target instanceof win.HTMLMediaElement && target.controls
+    && !hover && (ordinaryMediaClick || target instanceof win.HTMLVideoElement)) {
+    const media = target;
+    const audio = media instanceof win.HTMLAudioElement;
+    const player = audio ? 'audio' : 'video';
+    type Control = { part: 'play' } | { part: 'mute' } | { part: 'timeline'; time: number }
+      | { part: 'volume'; volume: number } | { part: 'chrome-controls' };
+    const controlAtPoint = (): Control | undefined => {
+      const root = media.getRootNode();
+      if (!(root instanceof win.Document || root instanceof win.ShadowRoot) || !canPress()) return;
+      const path: string[] = [];
+      for (let node: Element | null = media; node; node = node.parentElement) {
+        const parent = node.parentNode as (Document | Element | ShadowRoot) | null;
+        if (!parent) return;
+        path.unshift(':nth-child(' + (Array.prototype.indexOf.call(parent.children, node) + 1) + ')');
+      }
+      const selector = path[0] + ':not(* > *)' + path.slice(1).map(part => ' > ' + part).join('');
+      if (root.querySelector(selector) !== media) return;
+      // Re-enabling pointer hits for measurement would override inherited
+      // or layered author rules on the browser's parts. Decline the probe
+      // when those declarations cannot be ruled out.
+      const read = new Set<CSSStyleSheet>();
+      let authorVisibility = false;
+      let authorBarLayout = false;
+      let authorPointerEvents = false;
+      const affected = ['all', 'animation', 'transform', 'rotate', 'scale',
+        'direction', 'writing-mode', 'appearance', '-webkit-appearance', 'clip-path'];
+      const useSheet = (sheet: CSSStyleSheet): boolean => {
+        if (read.has(sheet) || sheet.disabled || sheet.media.mediaText && !win.matchMedia(sheet.media.mediaText).matches) return true;
+        read.add(sheet);
+        try { return [...sheet.cssRules].every(useRule); }
+        catch { return false; }
+      };
+      const useRule = (rule: CSSRule): boolean => {
+        if (rule instanceof win.CSSImportRule) return !rule.styleSheet || useSheet(rule.styleSheet);
+        if (rule instanceof win.CSSStyleRule && rule.selectorText.includes('::-webkit-media-controls')) {
+          if (affected.some(property => rule.style.getPropertyValue(property))) return false;
+          if (rule.style.getPropertyValue('pointer-events')) authorPointerEvents = true;
+          if (rule.style.getPropertyValue('visibility')) {
+            authorVisibility = true;
+            // Hiding the volume slider alone does not change the rest of the button bar.
+            if (rule.selectorText.split(',').some(selector => selector.includes('::-webkit-media-controls')
+              && !selector.includes('::-webkit-media-controls-volume-slider'))) authorBarLayout = true;
+          }
+          if (rule.style.getPropertyValue('position') || rule.style.getPropertyValue('overflow')
+            || rule.style.getPropertyValue('overflow-x') || rule.style.getPropertyValue('overflow-y')) authorBarLayout = true;
+        }
+        if (rule instanceof win.CSSMediaRule && !win.matchMedia(rule.conditionText).matches) return true;
+        return !('cssRules' in rule) || [...(rule as CSSGroupingRule).cssRules].every(useRule);
+      };
+      if (![...root.styleSheets, ...root.adoptedStyleSheets].every(useSheet)) return;
+      const bounds = media.getBoundingClientRect();
+      const onRow = (px: number) => root.elementsFromPoint(px, y).includes(media);
+      const fullRow = bounds.left >= 0 && bounds.right <= win.innerWidth
+        && onRow(bounds.left + 1) && onRow(bounds.right - 1);
+      const sheets = [...root.adoptedStyleSheets];
+      const probe = new win.CSSStyleSheet();
+      const hostOff = selector + '{pointer-events:none!important}';
+      const hostHidden = selector + '{visibility:hidden!important}';
+      const pseudo = (part: string) => ':where(' + selector + ')::-webkit-media-controls-' + part;
+      const reveal = (parts: readonly string[], style = '') => hostHidden
+        + '@layer {' + parts.map(pseudo).join(',') + '{visibility:visible;' + style + '}}';
+      const allow = (part: string, clip = '') => part === 'volume-slider' ? reveal([part], clip)
+        : hostOff + '@layer {' + pseudo(part) + '{pointer-events:auto;' + clip + '}}';
+      const transformed = () => composedAncestors(media).some(node => {
+        const style = win.getComputedStyle(node);
+        return [style.transform, style.rotate, style.scale, style.perspective, style.offsetPath].some(value => value !== 'none');
+      });
+      const nativeControl: Control = { part: 'chrome-controls' };
+      const buttonBarAtPoint = (): Control | undefined => {
+        if (audio || authorBarLayout || transformed()) return;
+        probe.replaceSync(hostHidden);
+        if (win.getComputedStyle(media).visibility !== 'hidden' || root.elementFromPoint(x, y) === media) return;
+        probe.replaceSync(reveal(['panel'], 'clip-path:inset(0) content-box!important;'));
+        if (root.elementFromPoint(x, y) !== media) return;
+
+        // The outer panel also covers the picture. Its visible buttons are
+        // clipped to a separate row that spans the panel's content box.
+        probe.replaceSync(hostHidden);
+        const left = Math.max(0, bounds.left), right = Math.min(win.innerWidth, bounds.right);
+        const spacing = Math.max(2, 12 * (media.currentCSSZoom || 1));
+        const samples: number[] = [];
+        for (let px = left + Math.min(spacing / 2, (right - left) / 2); px < right; px += spacing) {
+          if (!onRow(px)) samples.push(px);
+        }
+        probe.replaceSync(reveal(['play-button', 'mute-button', 'fullscreen-button', 'toggle-closed-captions-button']));
+        if (samples.some(onRow)) return nativeControl;
+      };
+      try {
+        // User-agent shadow nodes are retargeted to the media host. Mask
+        // pointer hits, then expose each candidate part individually. The
+        // author can still hide parts or override their pointer behavior.
+        root.adoptedStyleSheets = [...sheets, probe];
+        if (authorPointerEvents) return buttonBarAtPoint();
+        probe.replaceSync(hostOff);
+        if (root.elementFromPoint(x, y) === media) return buttonBarAtPoint();
+        const parts = ['play-button', 'mute-button', 'timeline', 'volume-slider'] as const;
+        const hits = parts.filter(part => {
+          if (part === 'volume-slider') {
+            if (authorVisibility) return false;
+            // During collapse the slider can still have width after Chrome has disabled its hits.
+            // Mask by visibility here so the probe leaves its native pointer-events in force.
+            probe.replaceSync(hostHidden);
+            if (root.elementFromPoint(x, y) === media) return false;
+          }
+          probe.replaceSync(allow(part));
+          return root.elementFromPoint(x, y) === media;
+        });
+        if (hits.length !== 1) return buttonBarAtPoint();
+        if (!ordinaryMediaClick) return nativeControl;
+        const part = hits[0]!;
+        if (part === 'play-button') return { part: 'play' };
+        if (part === 'mute-button') return { part: 'mute' };
+        if (!fullRow || part === 'timeline' && (!Number.isFinite(media.duration) || media.duration <= 0)) return nativeControl;
+
+        const style = win.getComputedStyle(media);
+        if (style.writingMode !== 'horizontal-tb' || style.direction !== 'ltr' || transformed()) return nativeControl;
+        // Clip the hit probe to the actual track's horizontal content box.
+        // This excludes padding even when the control is resized by the page.
+        probe.replaceSync(allow(part, 'clip-path:inset(-1000px 0) content-box!important;'));
+        if (onRow(bounds.left) || onRow(bounds.right - 0.01)) return nativeControl;
+        let inside: number | undefined = onRow(x) ? x : undefined;
+        for (let index = 1; inside === undefined && index < 16; index++) {
+          const sample = bounds.left + bounds.width * index / 16;
+          if (onRow(sample)) inside = sample;
+        }
+        if (inside === undefined) return nativeControl;
+        const boundary = (outside: number, inside: number) => {
+          for (let pass = 0; pass < 16 && Math.abs(outside - inside) > 0.01; pass++) {
+            const midpoint = (outside + inside) / 2;
+            if (onRow(midpoint)) inside = midpoint;
+            else outside = midpoint;
+          }
+          return (outside + inside) / 2;
+        };
+        // Chromium maps the range over the travel of its 12 CSS pixel thumb.
+        const halfThumb = 6 * (media.currentCSSZoom || 1);
+        const left = boundary(bounds.left, inside);
+        const right = boundary(bounds.right, inside);
+        const volumeSlider = part === 'volume-slider';
+        // Blink stores slider bounds in 1/64 px layout units and floors the input point.
+        const start = (volumeSlider ? Math.round(left * 64) / 64 : left) + halfThumb;
+        const end = (volumeSlider ? Math.round(right * 64) / 64 : right) - halfThumb;
+        if (end <= start) return nativeControl;
+        const pointX = volumeSlider ? Math.floor(x * 64) / 64 : x;
+        const proportion = Math.max(0, Math.min(1, (pointX - start) / (end - start)));
+        return volumeSlider ? { part: 'volume', volume: proportion }
+          : { part: 'timeline', time: proportion * media.duration };
+      } catch {
+        return;
+      } finally {
+        root.adoptedStyleSheets = sheets;
+      }
+    };
+    const initialControl = controlAtPoint();
+    if (initialControl?.part === 'chrome-controls' && !audio) {
+      if (auxiliary) return auxiliaryClick(true);
+      return { not_applied: "This point is on Chrome's native video controls. Choose a supported media control or a point on the video surface." };
+    }
+    if (initialControl?.part === 'chrome-controls' || !initialControl && audio) {
+      return { not_applied: 'This point does not identify a supported native audio control.' };
+    }
+    if (initialControl) return clickWithDownload(() => {
+      let control = initialControl;
+      const source = media.currentSrc;
+      const available = () => canPress() && media.controls && media.currentSrc === source;
+      if (!media.matches(':focus')) {
+        media.focus({ preventScroll: true });
+        if (!available()) return { uncertain: true };
+        const focusedControl = controlAtPoint();
+        if (!focusedControl || focusedControl.part !== control.part) return { uncertain: true };
+        control = focusedControl;
+      }
+      if (!available()) return { stale: true };
+      const clicked: PageFieldAnswer = { outputs: { clicked: true } };
+      if (control.part === 'mute') {
+        const muted = !media.muted;
+        media.muted = muted;
+        return media.muted === muted ? clicked : { uncertain: true };
+      }
+      if (control.part === 'volume') {
+        const { volume } = control;
+        // The native slider shows zero while muted, and an unchanged thumb emits no input.
+        if (volume === (media.muted ? 0 : media.volume)) return clicked;
+        // Chrome delivers the slider input before its default action changes the player.
+        media.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
+        if (!available()) return { uncertain: true };
+        media.volume = volume;
+        media.muted = false;
+        return media.volume === volume && !media.muted ? clicked : { uncertain: true };
+      }
+      if (control.part === 'play') {
+        if (!media.paused) {
+          media.pause();
+          return media.paused ? clicked : { uncertain: true };
+        }
+        return new Promise<PageFieldAnswer>(resolve => {
+          const timeout = win.setTimeout(() => resolve({ uncertain: true }), 3_000);
+          media.play().then(() => {
+            win.clearTimeout(timeout);
+            resolve(available() && !media.paused ? clicked : { uncertain: true });
+          }, (error: unknown) => {
+            win.clearTimeout(timeout);
+            resolve(error instanceof win.DOMException && error.name === 'NotAllowedError' && available()
+              ? { not_applied: `Chrome refused ${player} playback under its autoplay policy.` } : { uncertain: true });
+          });
+        });
+      }
+      const { time } = control;
+      const ranges = media.seekable;
+      if (!Array.from({ length: ranges.length }, (_, i) => i).some(i => time >= ranges.start(i) && time <= ranges.end(i))) {
+        return { not_applied: `The point on the ${player} timeline is outside its current seekable ranges.` };
+      }
+      if (media.currentTime === time && !media.seeking) return clicked;
+      return new Promise<PageFieldAnswer>(resolve => {
+        const finish = (answer: PageFieldAnswer) => {
+          win.clearTimeout(timeout);
+          media.removeEventListener('seeked', settled);
+          resolve(answer);
+        };
+        const settled = (event: Event) => {
+          if (!event.isTrusted || media.seeking) return;
+          finish(available() && Math.abs(media.currentTime - time) <= (media.paused ? 0.02 : 0.1)
+            ? clicked : { uncertain: true });
+        };
+        const timeout = win.setTimeout(() => finish({ uncertain: true }), 3_000);
+        media.addEventListener('seeked', settled);
+        try {
+          media.currentTime = time;
+          media.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
+        } catch { finish({ uncertain: true }); }
+      });
+    });
+  }
   const positions = world.recuedMousePositions ??= new WeakMap();
   const position = positions.get(doc);
   const previous = position?.target.isConnected && position.target.ownerDocument === doc ? position.target : null;
@@ -1374,9 +2395,140 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
     pointer('pointermove', 0);
     mouse('mousemove', 0, 0);
   }
-  if (hover) return currentPage() ? { outputs: { hovered: true } } : { uncertain: true };
-  if (!canPress()) return { uncertain: true };
-  if (doubleClick) return gesture();
+  if (hover) {
+    if (!currentPage()) return { uncertain: true };
+    type Invoker = HTMLElement & { interestForElement?: Element | null };
+    const Interest = (win as typeof win & {
+      InterestEvent?: new (type: string, init: { source: HTMLElement; cancelable: boolean }) => Event;
+    }).InterestEvent;
+    const source = Interest && composedAncestors(receiver).find((node): node is Invoker =>
+      node instanceof win.HTMLElement && (node as Invoker).interestForElement != null);
+    const destination = source && source.interestForElement;
+    if (Interest && source && destination && win.CSS.supports('selector(:interest-source)')) {
+      const interests = world.recuedHoverInterest ??= new WeakMap();
+      const owners = world.recuedInterestTargets ??= new WeakMap();
+      const popup = destination instanceof win.HTMLElement && destination.popover !== null ? destination : undefined;
+      const isOpen = () => popup?.matches(':popover-open') === true;
+      const valid = () => currentPage() && !doc.documentElement.hasAttribute('data-recued-owner-surface')
+        && source.isConnected && source.ownerDocument === doc && !source.matches(':disabled')
+        && destination.isConnected && destination.ownerDocument === doc && (!popup || popup.popover !== null)
+        && source.interestForElement === destination && !inertOf(source) && !inertOf(destination);
+      const delay = (phase: 'start' | 'end') => {
+        const value = win.getComputedStyle(source).getPropertyValue('interest-delay-' + phase);
+        if (value === 'normal') return 500;
+        const ms = parseFloat(value) * (value.endsWith('ms') ? 1 : 1000);
+        return ms >= 0 && ms <= 2_147_483_647 ? ms : undefined;
+      };
+      const enterDelay = delay('start');
+      if (enterDelay !== undefined && valid() && receiverEnabled() && hitsReceiver()
+        && !interests.has(source) && (!isOpen() || owners.has(destination))) {
+        const lifetime = new win.AbortController();
+        const options = { capture: true, signal: lifetime.signal };
+        interests.set(source, lifetime);
+        let opening = 0, closing = 0, releasing = false;
+        const tracked = { release: (cancelable: boolean): boolean => {
+          if (releasing) return false;
+          if (ownsInterest() && valid() && !nativeInterest()) {
+            releasing = true;
+            try {
+              if (!destination.dispatchEvent(new Interest('loseinterest', { source, cancelable }))) return false;
+            } finally {
+              releasing = false;
+            }
+          }
+          retire();
+          return true;
+        } };
+        const ownsInterest = () => owners.get(destination) === tracked;
+        const retire = () => {
+          win.clearTimeout(opening);
+          win.clearTimeout(closing);
+          if (interests.get(source) === lifetime) interests.delete(source);
+          if (ownsInterest()) owners.delete(destination);
+          lifetime.abort();
+        };
+        const belongs = (node: Element | null) => composedAncestors(node).includes(source);
+        const nativeInterest = () => source.matches(':interest-source') || destination.matches(':interest-target');
+        const mayGainInterest = () => {
+          const position = positions.get(doc);
+          if (lifetime.signal.aborted || !position || !valid() || nativeInterest()) return false;
+          const hit = topAt(doc, position.x, position.y);
+          return hit === position.target && belongs(hit) && !inertOf(hit) && !coveringFrame(position.x, position.y);
+        };
+        const move = (event: PointerEvent) => {
+          if (event.pointerType !== 'mouse') return;
+          if (!valid() || nativeInterest()) return retire();
+          const other = event.type === 'pointerout' ? event.relatedTarget : event.target;
+          const path = other instanceof win.Element ? composedAncestors(other) : [];
+          if (path.includes(source) || ownsInterest() && path.includes(destination)) {
+            win.clearTimeout(closing);
+            closing = 0;
+            return;
+          }
+          if (!ownsInterest()) return retire();
+          const leaveDelay = delay('end');
+          if (closing || leaveDelay === undefined) return;
+          closing = win.setTimeout(() => {
+            closing = 0;
+            if (!valid() || nativeInterest() || !ownsInterest()) return retire();
+            const hasFocusOrPointer = () => source.matches(':focus-within') || destination.matches(':hover, :focus-within');
+            if (!hasFocusOrPointer() && tracked.release(true) && valid() && !nativeInterest()
+              && !owners.has(destination) && !hasFocusOrPointer() && popup?.matches(':popover-open')) popup.hidePopover();
+          }, leaveDelay);
+        };
+        doc.addEventListener('pointerout', move, options);
+        doc.addEventListener('pointerover', move, options);
+        win.addEventListener('pagehide', retire, options);
+        popup?.addEventListener('beforetoggle', event => {
+          if ((event as ToggleEvent).newState === 'closed' && ownsInterest() && !releasing) tracked.release(false);
+        }, options);
+        popup?.addEventListener('toggle', () => {
+          if (!isOpen() && ownsInterest()) retire();
+        }, options);
+        opening = win.setTimeout(() => {
+          if (!mayGainInterest()) return retire();
+          const previous = owners.get(destination);
+          if (previous) {
+            if (!previous.release(true) || owners.has(destination) || !mayGainInterest()) return retire();
+            if (popup?.matches(':popover-open')) popup.hidePopover();
+          } else if (isOpen()) return retire();
+          if (!mayGainInterest() || !destination.dispatchEvent(new Interest('interest', { source, cancelable: true }))
+            || !mayGainInterest() || owners.has(destination)) return retire();
+          // The destination may handle interest itself. Let the browser open
+          // declarative popovers with the source set for focus and anchoring.
+          owners.set(destination, tracked);
+          if (!popup) return;
+          try {
+            if (!isOpen()) (popup.showPopover as (options: { source: HTMLElement }) => void)({ source });
+          } finally {
+            if (!isOpen()) retire();
+          }
+        }, enterDelay);
+      }
+    }
+    return { outputs: { hovered: true } };
+  }
+  if (!canPress()) return pointerDeliveryUncertain();
+  if (auxiliary) return auxiliaryClick();
+  if (multiClick) return gesture();
+  if (scrollbar && scrollbarControls) {
+    return clickWithDownload(async () => {
+      let movement: Promise<boolean> | undefined;
+      pressAndRelease(1, () => {
+        if (!canPress() || !hitsReceiver() || rowChanged() !== undefined) return;
+        const live = scrollbarControls.at(receiver, x, y);
+        if (!live || live.axis !== scrollbar.axis || live.part !== scrollbar.part || live.offset !== scrollbar.offset
+          || live.part === 'thumb') return;
+        const center = shiftScrollbar && !win.navigator.platform.startsWith('Mac');
+        const next = center ? live.centeredOffset : live.offset + (live.part === 'after' ? live.pageStep : -live.pageStep);
+        const offset = Math.max(live.minimum, Math.min(live.maximum, next));
+        if (offset !== live.offset) movement = scrollbarControls.move(receiver, live.axis, offset);
+      });
+      // Scrollbar activation consumes the primary click. Keep the browser's
+      // own scroll and scrollend events from the scroll operation.
+      return (!movement || await movement) && canPress() ? undefined : { uncertain: true };
+    });
+  }
   const search = point != null && !at.ctrlKey && !at.altKey && !at.shiftKey && !at.metaKey
     && receiver instanceof win.HTMLInputElement && receiver.type === 'search' ? receiver : undefined;
   const searchClearHit = (field: HTMLInputElement) => {
@@ -1416,29 +2568,77 @@ export const clickPageElement = async (selector: string, expectedUrl?: string, r
     return false;
   };
   const query = search && searchClearHit(search) ? search.value : undefined;
-  pressAndRelease(1, () => {
-    if (query === undefined) return selectAtPoint(false, () => canPress() && hitsReceiver());
+  const pressed = pressAndRelease(1, () => {
+    if (query === undefined && !backdrop) return selectAtPoint(1, () => canPress() && hitsReceiver());
   });
-  if (!canPress()) return { uncertain: true };
+  if (dismissedDialog ? !currentPage() || !receiver.isConnected : !canPress()) return pointerDeliveryUncertain();
   // The click, whose default action follows a link, submits a form or ticks a box.
   return clickWithDownload(() => {
+    delete world.recuedPendingActivation;
+    const control = doc === document && !scrollButton && !scrollMarker && downloadWaitMs == null
+      && modifiers == null ? receiver.closest<HTMLElement>('button, input:is([type="button"], [type="submit"], [type="image"])') : null;
+    const liveStatuses = () => [...doc.querySelectorAll<HTMLElement>(
+      '[role="status"]:not([aria-live="off"]), [aria-live="polite"], [aria-live="assertive"]')]
+      .filter(region => !region.closest('[aria-hidden="true"]') && region.checkVisibility({ checkVisibilityCSS: true }));
+    const statusText = (region: HTMLElement) => region.innerText?.trim().slice(0, 256) ?? '';
+    const before = control?.matches(':enabled') ? new Map(liveStatuses().map(region => [region, statusText(region)])) : undefined;
     const clicked = activateClick(1, wasOpen);
+    if (before && control?.isConnected && control.matches(':disabled') && doc.URL === startUrl
+      && liveStatuses().some(region => {
+        const text = statusText(region);
+        return text !== '' && before.get(region) !== text;
+      })) {
+      // A new visible live update and a disabled submitter can signal work on
+      // a loaded document. Save the exact control for a passive settled read.
+      world.recuedPendingActivation = { control, url: location.href, started: performance.now() };
+    }
+    if (backdropClose) return backdropClose;
+    if (pressed && date?.type === 'date' && canPress()
+      && (date.getRootNode() as Document | ShadowRoot).activeElement === date) rememberDatePoint(date);
     const settled = dismissedPopover ? new Promise<undefined>(resolve => win.setTimeout(resolve, 0, undefined)) : undefined;
-    if (clicked && scrollButton && canPress() && scrollOffset() === originalOffset) {
-      const live = sameScrollButton();
-      if (live) {
-        // Emit the ordinary click first and give page handlers their veto.
-        // Chromium does not expose a DOM click target for this generated control.
-        target.scrollBy(live.horizontal ? { left: live.delta, behavior: 'instant' }
-          : { top: live.delta, behavior: 'instant' });
+    if (scrollButton) {
+      if (clicked && canPress() && scrollOffset() === originalOffset) {
+        const live = sameScrollButton();
+        if (live) {
+          // Emit the ordinary click first and give page handlers their veto.
+          // Chromium does not expose a DOM click target for this generated control.
+          target.scrollBy(live.horizontal ? { left: live.delta, behavior: 'instant' }
+            : { top: live.delta, behavior: 'instant' });
+        }
       }
+      if (scrollOffset() !== originalOffset) {
+        return scrollButtons?.settleFocus(scrollButton, () => currentPage() && guarded()) ?? settled;
+      }
+    }
+    let markerActivated = false;
+    if (clicked && scrollMarker && canPress() && scrollMarker.scroller.scrollLeft === markerLeft
+      && scrollMarker.scroller.scrollTop === markerTop) {
+      markerActivated = true;
+      const { column, scroller, owner } = scrollMarker;
+      if (column) scroller.scrollTo(column.horizontal ? { left: column.offset, behavior: 'instant' }
+        : { top: column.offset, behavior: 'instant' });
+      else owner.scrollIntoView(markerScrollOptions);
+      // An accepted activation refocuses the marker after scrolling, even
+      // if mousedown was canceled or a click handler moved focus elsewhere.
+      if (!pressedMarker || world.recuedMarkerFocus !== pressedMarker) {
+        focusScrollMarker(() => currentPage() && guarded() && owner.isConnected && scroller.isConnected
+          && owner.ownerDocument === doc && scroller.ownerDocument === doc);
+      }
+    }
+    const markerFocus = pressedMarker;
+    if (markerFocus && world.recuedMarkerFocus === markerFocus && currentPage()) {
+      const { scroller } = markerFocus.marker;
+      markerFocus.left = scroller.scrollLeft;
+      markerFocus.top = scroller.scrollTop;
+      markerFocus.activated = markerActivated;
+      if (markerActivated) return world.recuedScrollMarkers?.settleFocus(() => currentPage() && guarded()) ?? settled;
     }
     if (!clicked || !search || query === undefined || search.value !== query || !searchClearHit(search)) return settled;
     const focused = search.matches(':focus');
     const sameSearch = () => search.isConnected && search.ownerDocument === doc && currentPage() && search.type === 'search';
-    const changes = world.recuedDeferredTextChanges ??= new WeakSet();
+    const changes = world.recuedDeferredTextChanges ??= new WeakMap();
     if (focused && !changes.has(search)) {
-      changes.add(search);
+      changes.set(search, query);
       const watch = new win.AbortController();
       const clear = () => {
         changes.delete(search);

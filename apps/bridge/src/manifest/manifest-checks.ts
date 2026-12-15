@@ -6,7 +6,8 @@
  *  every PR, not at build time only.
  *
  *  Allowed permissions per spec § A.3.4:
- *    storage / alarms / offscreen / notifications / tabs / scripting
+ *    storage / alarms / offscreen / notifications / tabs / scripting /
+ *    contextMenus / sidePanel
  *
  *  Prohibited per spec § A.3.4 (closed list):
  *    cookies / webRequest / webRequestBlocking / history / bookmarks /

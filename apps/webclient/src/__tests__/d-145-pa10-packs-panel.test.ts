@@ -855,7 +855,8 @@ describe('D-145 PA10 follow-on — install dialog', () => {
             ingredient_id: 'recued-core/acme',
             operation_id: 'recued-core/acme.deal.archive',
             change: 'removed',
-            owner_policy: { approval: 'always' },
+            // D-410 slice 1b — the owner's rank for an AI automation's grid is a choice on the row too.
+            owner_policy: { approval: 'always', rank: 2 },
           },
         ],
       }),
@@ -878,6 +879,7 @@ describe('D-145 PA10 follow-on — install dialog', () => {
     const copy = collectTextContent(review!);
     expect(copy).toContain('Rules that apply everywhere');
     expect(copy).toContain('Owner risk: admin');
+    expect(copy).toContain('Owner rank: 2');
     expect(copy).toContain('Pack approval: ask');
     expect(copy).toContain('your rule for it is kept but does nothing');
     expect(findByAttr(host, PACKS_DIALOG_INSTALL_BTN_ATTR)?.textContent).toBe('Update');

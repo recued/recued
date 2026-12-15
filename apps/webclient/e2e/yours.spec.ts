@@ -1,6 +1,8 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks, DRAWER_TOGGLE, DRAWER_ACTION } from './helpers/full-app.js';
 import { openChatHistory } from './helpers/chat-history.js';
+import { installCalendarEventFixture } from './helpers/calendar-event-fixture.js';
+import { installAssetReservationsFixture } from './helpers/asset-reservations-fixture.js';
 
 type BodyNumbersCall = { method: string; args: Record<string, unknown> };
 
@@ -26,6 +28,487 @@ const captureAssetChatCalls = (page: Page) => page.evaluate(() => {
 });
 
 installFullAppHooks();
+
+test('Yours links a service appointment and follows the exact saved Calendar event', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 550 });
+  await installCalendarEventFixture(page);
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_service_appointments#yours/asset/kitchen-boiler/view/activity`);
+  await page.evaluate(() => window.__calendarEvent.changeSavedTitle('Annual boiler service'));
+  const route = page.locator('[data-recued-yours]');
+  const services = route.getByRole('region', { name: 'Service history', exact: true });
+  const link = services.getByRole('button', { name: 'Link appointment', exact: true });
+  const due = services.getByText('Next service due');
+  await expect(due).toContainText('Oct 21, 2026');
+  await link.click();
+  const editor = route.locator('[data-yours-editor]');
+  const search = editor.getByRole('combobox', { name: 'Find a Calendar event' });
+  await expect(search).toBeFocused();
+  await search.fill('annual boiler');
+  await expect(editor.getByRole('option', { name: /Annual boiler service/ })).toBeVisible();
+  await search.press('ArrowDown');
+  await search.press('Enter');
+  await editor.getByRole('button', { name: 'Link appointment', exact: true }).click();
+  const change = services.getByRole('button', { name: 'Change appointment', exact: true });
+  await expect(change).toBeFocused();
+  await expect(services.getByText(/^Booked for/)).toContainText('Annual boiler service');
+  await change.click();
+  await expect(editor.getByRole('option', { name: /Annual boiler service/ })).toBeVisible();
+  await editor.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(change).toBeFocused();
+  await services.getByRole('link', { name: 'Open appointment', exact: true }).click();
+  await expect(page.locator('.calendar-event').getByRole('heading', { name: 'Annual boiler service', exact: true })).toBeVisible();
+  await page.goBack();
+  await expect(services.getByRole('link', { name: 'Open appointment', exact: true })).toBeVisible();
+
+  await page.evaluate(() => {
+    window.__calendarEvent.moveSavedEvent(Date.parse('2026-11-05T16:00:00Z'));
+    window.__app.fireMessage({ type: 'server_event', event: { kind: 'warehouse', collection: 'calendar', op: 'update',
+      id: 'cal:local:event-1', cursor: Date.now() } });
+  });
+  await expect(services.getByText(/^Booked for/)).toContainText('Nov 5, 2026');
+  await expect(due).toContainText('Oct 21, 2026');
+  await page.evaluate(() => {
+    window.__calendarEvent.setStatus('cancelled');
+    window.__app.fireMessage({ type: 'server_event', event: { kind: 'warehouse', collection: 'calendar', op: 'update',
+      id: 'cal:local:event-1', cursor: Date.now() + 10_000 } });
+  });
+  await expect(services.getByText('Appointment cancelled. Rebooking needed.')).toBeVisible();
+  await expect(services.getByRole('link', { name: 'Open appointment', exact: true })).toHaveCount(0);
+  await change.click();
+  await editor.getByRole('button', { name: 'Unlink appointment', exact: true }).click();
+  await expect(link).toBeFocused();
+  await expect(due).toContainText('Oct 21, 2026');
+});
+
+test('Yours adds a mileage limit and logs the odometer for the next service cycle', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 550 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_service_mileage#yours/asset/service-van/view/rules`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Edit rule', exact: true }).click();
+  const editor = route.locator('[data-yours-editor]');
+  await editor.getByRole('checkbox', { name: 'Also due by mileage', exact: true }).check();
+  await editor.getByLabel('Mileage interval', { exact: true }).fill('1000');
+  await editor.getByLabel('Odometer at last service', { exact: true }).fill('10000');
+  await editor.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  const saved = await page.evaluate(() => window.__assetRuleWrites.at(-1));
+  expect(saved).toMatchObject({ action: 'rule.save', rule: { when: {
+    kind: 'interval', field: 'last_serviced_on', every: { amount: 12, unit: 'months' },
+    mileage: { every: 1_000, unit: 'mi', last_service: { on: '2026-01-03', value: 10_000 } },
+  } } });
+  await assetSection(route, 'Activity');
+  const services = route.getByRole('region', { name: 'Service history', exact: true });
+  await expect(services.getByText('Mileage limit reached', { exact: true })).toBeVisible();
+  await expect(services.getByText(/Mileage limit · 11,000 mi/)).toBeVisible();
+
+  const log = route.getByRole('button', { name: 'Log service', exact: true });
+  await log.click();
+  await editor.getByLabel('Work performed', { exact: true }).fill('Completed scheduled service');
+  const odometer = editor.getByLabel('Odometer at service', { exact: true });
+  await expect(odometer).toHaveAttribute('required', '');
+  await odometer.fill('11120');
+  const submit = editor.getByRole('button', { name: 'Save service', exact: true });
+  await expect(submit).toBeInViewport({ ratio: 1 });
+  await submit.click();
+  await expect(log).toBeFocused();
+  await expect(services.getByText('Odometer · 11,120 mi', { exact: true })).toBeVisible();
+  await expect(services.getByText(/Mileage limit · 12,120 mi/)).toBeVisible();
+  await expect(services.getByText('Next service due')).toContainText('Oct 17, 2027');
+});
+
+test('Yours logs and corrects a service cost alongside its due date and saved receipt', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 550 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_service_visits&yours_file_pages#yours/asset/kitchen-boiler/view/activity`);
+  const route = page.locator('[data-recued-yours]');
+  const log = route.getByRole('button', { name: 'Log service', exact: true });
+  await log.click();
+  const editor = route.locator('[data-yours-editor]');
+  const date = editor.getByLabel('Service date', { exact: true });
+  await expect(date).toBeFocused();
+  await date.fill('2026-10-12');
+  await editor.getByLabel('Work performed', { exact: true }).fill('Cleaned burner and replaced seals.');
+  const amount = editor.getByLabel('Service cost (optional)', { exact: true });
+  const currency = editor.getByLabel('Currency code', { exact: true });
+  const save = editor.getByRole('button', { name: 'Save service', exact: true });
+  await currency.fill('usd');
+  for (const invalid of ['1,000', '100.005']) {
+    await amount.fill(invalid);
+    await save.click();
+    await expect(amount).toBeFocused();
+    await expect(amount).toHaveAttribute('aria-invalid', 'true');
+  }
+  await amount.fill('100.05');
+  const choose = editor.getByRole('button', { name: 'Choose receipt from Files' });
+  await choose.click();
+  const files = page.getByRole('dialog', { name: 'Choose a service receipt', exact: true });
+  await files.getByLabel('Search file names').fill('Boiler certificate');
+  await files.getByRole('radio', { name: /Boiler certificate.txt/ }).check();
+  await files.getByRole('button', { name: 'Use this file' }).click();
+  await expect(choose).toBeFocused();
+  await expect(editor.getByText('Boiler certificate.txt', { exact: true })).toBeVisible();
+  await save.click();
+  await expect(log).toBeFocused();
+  await expect(route.getByText('Cleaned burner and replaced seals.', { exact: true })).toBeVisible();
+  await expect(route.getByText('Next service due')).toContainText('Oct 12, 2027');
+  await expect(route.getByText('Recorded service costs · 100.05 USD', { exact: true })).toBeVisible();
+  const correct = route.getByRole('button', { name: 'Correct visit', exact: true });
+  await correct.click();
+  await expect(date).toBeFocused();
+  await expect(date).toHaveValue('2026-10-12');
+  await expect(amount).toHaveValue('100.05');
+  await expect(currency).toHaveValue('USD');
+  await date.fill('2026-10-08');
+  await editor.getByLabel('Work performed', { exact: true }).fill('Replaced seals and tested the boiler.');
+  await amount.fill('95');
+  const writesBeforeReview = await page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+  const review = editor.getByRole('button', { name: 'Review correction', exact: true });
+  await review.click();
+  await expect(editor.getByText('Service boiler · Oct 12, 2027 → Oct 8, 2027', { exact: true })).toBeVisible();
+  await expect(editor.getByText('Service cost · 100.05 USD → 95.00 USD', { exact: true })).toBeVisible();
+  await amount.fill('94.50');
+  await expect(editor.getByRole('button', { name: 'Save correction', exact: true })).toHaveCount(0);
+  await review.click();
+  await expect(editor.getByText('Service cost · 100.05 USD → 94.50 USD', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(writesBeforeReview);
+  await editor.getByRole('button', { name: 'Save correction', exact: true }).click();
+  await expect(correct).toBeFocused();
+  await expect(route.getByText('Next service due')).toContainText('Oct 8, 2027');
+  await expect(route.getByText('Recorded service costs · 94.50 USD', { exact: true })).toBeVisible();
+  await expect(route.getByText('Cost · 94.50 USD', { exact: true })).toBeVisible();
+  await expect(route.getByText('Replaced seals and tested the boiler.', { exact: true })).toBeVisible();
+  await route.getByText('Last correction', { exact: true }).click();
+  await expect(route.getByText('Cleaned burner and replaced seals.', { exact: true })).toBeVisible();
+  await expect(route.getByText('Previous cost · 100.05 USD', { exact: true })).toBeVisible();
+  await route.getByRole('button', { name: 'Open receipt · Boiler certificate.txt', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'File preview' })).toContainText('Boiler certificate.txt');
+});
+
+test('Yours lending filters active loans and keeps the updated date in the original loan after return', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_lending#yours/asset/projector`);
+  const route = page.locator('[data-recued-yours]');
+  const lending = route.getByRole('region', { name: 'Lending', exact: true });
+  const lend = lending.getByRole('button', { name: 'Lend', exact: true });
+  const recordReturn = lending.getByRole('button', { name: 'Record return', exact: true });
+  const editor = route.locator('[data-yours-editor]');
+  const borrower = editor.getByRole('combobox', { name: 'Borrower' });
+  const choose = async (name: string) => {
+    await lend.click();
+    await expect(borrower).toBeFocused();
+    await borrower.fill(name);
+    const match = editor.getByRole('option', { name: new RegExp(name, 'i') });
+    await expect(match).toBeVisible();
+    await borrower.press('ArrowDown');
+    await borrower.press('Enter');
+    await expect(borrower).toHaveValue(name);
+  };
+  await choose('Ana');
+  await editor.getByLabel('Due back (optional)', { exact: true }).fill('2026-11-06');
+  await editor.getByRole('button', { name: 'Lend', exact: true }).click();
+  await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
+  await expect(lending.getByText(/Due back Nov 6/)).toBeVisible();
+  await expect(recordReturn).toBeFocused();
+  const back = route.getByRole('link', { name: 'Back to assets', exact: true });
+  await back.click();
+  await showAssetFilters(route);
+  await route.getByLabel('Show assets', { exact: true }).selectOption('on_loan');
+  await expect(page).toHaveURL(/#yours\/assets\/filter\/on_loan$/);
+  const projector = route.locator('[data-yours-asset="projector"]');
+  await expect(projector).toContainText('Lent to Ana · Due back Nov 6, 2026');
+  await projector.getByRole('link', { name: 'Projector', exact: true }).click();
+
+  const change = lending.getByRole('button', { name: 'Change return date', exact: true });
+  await change.click();
+  const dueBack = editor.getByLabel('Due back (optional)', { exact: true });
+  await expect(dueBack).toBeFocused();
+  await expect(dueBack).toHaveValue('2026-11-06');
+  await dueBack.fill('2026-11-13');
+  await editor.getByRole('button', { name: 'Save return date', exact: true }).click();
+  await expect(change).toBeFocused();
+  await back.click();
+  await expect(projector).toContainText('Lent to Ana · Due back Nov 13, 2026');
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const projectorRow = projector.getByRole('button', { name: 'Projector', exact: true });
+  await expect(projectorRow.getByText('Lent to Ana', { exact: true })).toBeVisible();
+  await expect(projectorRow.getByText('Due back Nov 13, 2026')).toBeVisible();
+  await projectorRow.click();
+  await expect(assetPreview(route)).toContainText('Lent to Ana · Due back Nov 13, 2026');
+  await openPreviewAsset(route).click();
+  await recordReturn.press('Enter');
+  await expect(lend).toBeFocused();
+  await lending.getByText('Loan history', { exact: true }).click();
+  await expect(lending.getByRole('listitem')).toHaveCount(1);
+  await expect(lending.getByRole('listitem')).toContainText(/Lent to Ana on Oct 17, 2026.*Due back Nov 13, 2026.*Returned on/);
+  await back.click();
+  await expect(page).toHaveURL(/#yours\/assets\/filter\/on_loan$/);
+  await expect(projector).toHaveCount(0);
+  await expect(route.getByText('No matching loans.', { exact: true })).toBeVisible();
+
+  await page.goBack();
+  await choose('Mira');
+  await editor.getByRole('button', { name: 'Lend', exact: true }).click();
+  await expect(lending.getByText('Lent to Mira', { exact: true })).toBeVisible();
+  if (!await lending.locator('details').evaluate((node: HTMLDetailsElement) => node.open)) {
+    await lending.getByText('Loan history', { exact: true }).click();
+  }
+  await expect(lending.getByRole('listitem')).toContainText(/Lent to Ana.*Returned on/);
+});
+
+test('Yours reserves an asset, changes pickup, and checks out through Lending', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixture = await installAssetReservationsFixture(page);
+  try {
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+    const lending = page.getByRole('region', { name: 'Lending', exact: true });
+    const reserve = lending.getByRole('button', { name: 'Reserve', exact: true });
+    const editor = page.locator('[data-yours-editor]');
+    const borrower = editor.getByRole('combobox', { name: 'Borrower' });
+    const pickup = editor.getByLabel('Pickup date', { exact: true });
+    const due = editor.getByLabel('Return date', { exact: true });
+    const createReservation = async (name: string, start: string, end: string) => {
+      await reserve.click();
+      await borrower.fill(name);
+      await editor.getByRole('option', { name: new RegExp(name) }).click();
+      await pickup.fill(start);
+      await due.fill(end);
+      await editor.getByRole('button', { name: 'Reserve asset', exact: true }).click();
+    };
+    await createReservation('Ana', '2026-10-19', '2026-10-21');
+    const reserved = lending.getByRole('listitem').filter({ hasText: 'Reserved for Ana' });
+    await expect(reserved).toContainText('Oct 19, 2026 to Oct 21, 2026');
+    await expect(lending.getByRole('button', { name: 'Lend', exact: true })).toBeVisible();
+    await expect(reserved.getByRole('button', { name: 'Check out', exact: true })).toHaveCount(0);
+    await page.reload();
+    await reserved.getByRole('button', { name: 'Change reservation', exact: true }).click();
+    await expect(borrower).toHaveValue('Ana');
+    await pickup.fill('2026-10-17');
+    await editor.getByRole('button', { name: 'Save reservation', exact: true }).click();
+    await reserved.getByRole('button', { name: 'Check out', exact: true }).click();
+    await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
+    await expect(lending.getByText('Due back Oct 21, 2026', { exact: true })).toBeVisible();
+    await expect(reserved).toHaveCount(0);
+
+    await createReservation('Mira', '2026-10-22', '2026-10-23');
+    const next = lending.getByRole('listitem').filter({ hasText: 'Reserved for Mira' });
+    await next.getByRole('button', { name: 'Cancel reservation', exact: true }).click();
+    await expect(next).toHaveCount(0);
+    await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
+  } finally { fixture.dispose(); }
+});
+
+test('Yours reviews and reserves kit parts from lending date search, then checks them out and back in', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 590 });
+  const fixture = await installAssetReservationsFixture(page, { kit: true, availability: true });
+  try {
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/assets/search/Projector/lending/2026-10-17~2026-10-19`);
+    await page.getByRole('button', { name: 'Reserve Projector for these dates', exact: true }).click();
+    const editor = page.locator('[data-yours-editor]');
+    await editor.getByRole('combobox', { name: 'Borrower' }).fill('Ana');
+    await editor.getByRole('option', { name: /Ana/ }).click();
+    await expect(editor.getByRole('button', { name: 'Reserve asset', exact: true })).toBeEnabled();
+    await editor.getByRole('checkbox', { name: 'Include kit parts' }).check();
+    await editor.getByRole('button', { name: 'Review kit', exact: true }).click();
+    await expect(editor.getByRole('heading', { name: 'Kit parts', exact: true })).toBeFocused();
+    await expect(editor.getByRole('listitem').filter({ hasText: 'Travel case' })).toContainText('reserved');
+    await expect(editor.getByRole('button', { name: 'Reserve kit', exact: true })).toHaveCount(0);
+
+    fixture.releaseKitPart();
+    await editor.getByRole('button', { name: 'Review kit again', exact: true }).click();
+    await expect(editor.getByRole('listitem').filter({ hasText: 'Travel case' })).toContainText('Available');
+    const save = editor.getByRole('button', { name: 'Reserve kit', exact: true });
+    await save.click();
+    await expect(editor.getByRole('alert')).toContainText('reservation reply was lost');
+    await save.click();
+    await expect(editor).toHaveCount(0);
+
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+    const lending = page.getByRole('region', { name: 'Lending', exact: true });
+    await expect(lending.getByRole('listitem').filter({ hasText: 'Reserved for Ana' })).toContainText('Includes Travel case');
+    await lending.getByRole('button', { name: 'Check out', exact: true }).click();
+    await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector-case`);
+    await expect(lending).toContainText('On loan with Projector');
+    await expect(lending.getByRole('button', { name: 'Lend', exact: true })).toHaveCount(0);
+
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+    await lending.getByRole('button', { name: 'Record return', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Return kit', exact: true });
+    await dialog.getByRole('group', { name: 'Travel case', exact: true }).getByRole('radio', { name: 'Found' }).check();
+    await dialog.getByRole('button', { name: 'Record return', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector-case`);
+    await expect(lending.getByRole('button', { name: 'Lend', exact: true })).toBeVisible();
+  } finally { fixture.dispose(); }
+});
+
+test('Yours reviews lending blocks and transfers the current loan to the next reservation', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 590 });
+  const fixture = await installAssetReservationsFixture(page, { transfer: true });
+  try {
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+    const lending = page.getByRole('region', { name: 'Lending', exact: true });
+    const review = lending.getByRole('button', { name: 'Review transfer', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Transfer loan', exact: true });
+    const record = dialog.getByRole('button', { name: 'Record transfer', exact: true });
+    await review.click();
+    await expect(dialog).toContainText('Repair shop');
+    await expect(record).toBeDisabled();
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    expect(fixture.transferRequests).toEqual([]);
+
+    await lending.getByRole('button', { name: 'Clear block', exact: true }).click();
+    await expect(lending.getByText('Repair shop', { exact: true })).toHaveCount(0);
+    await review.click();
+    await expect(dialog.getByText('Ana', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('Mira', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('Oct 20, 2026', { exact: true })).toBeVisible();
+    await expect(record).toBeInViewport();
+    await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeInViewport();
+    await record.click();
+    await dialog.getByRole('button', { name: 'Retry transfer', exact: true }).click();
+    await expect(lending.getByText('Lent to Mira', { exact: true })).toBeVisible();
+    expect(fixture.transferRequests).toHaveLength(2);
+    expect(fixture.transferRequests[1]).toEqual(fixture.transferRequests[0]);
+
+    await lending.getByText('Loan history', { exact: true }).click();
+    await expect(lending.getByRole('listitem').filter({ hasText: 'Lent to Ana' })).toContainText('Transferred to Mira');
+    const saved = fixture.readProjectorLoans()!;
+    expect(saved.history).toMatchObject([{ id: 'loan:projector-outgoing', transfer_to: { id: saved.current?.id } }]);
+    expect(saved.reservations?.entries).toEqual([]);
+  } finally { fixture.dispose(); }
+});
+
+test('Yours moves a reservation after an availability conflict and retries a lost reply', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 590 });
+  const fixture = await installAssetReservationsFixture(page, { move: true });
+  try {
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+    const lending = page.getByRole('region', { name: 'Lending', exact: true });
+    await lending.getByRole('button', { name: 'Move to another asset', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Move reservation', exact: true });
+    const move = dialog.getByRole('button', { name: 'Move reservation', exact: true });
+    await expect(dialog).toContainText('Mira · Oct 20, 2026 to Oct 21, 2026');
+    await expect(move).toBeDisabled();
+    await expect(move).toBeInViewport();
+    await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeInViewport();
+    const search = dialog.getByRole('searchbox', { name: 'Search available assets' });
+    await search.fill('Projector');
+    await dialog.getByRole('button', { name: 'Search', exact: true }).click();
+    const spare = dialog.getByRole('radio', { name: 'Projector spare · Available', exact: true });
+    await spare.check();
+    await expect(dialog.getByRole('radio', { name: /Microphone|Projector conference|^Projector ·/ })).toHaveCount(0);
+    fixture.bookSpare();
+    await move.click();
+    await expect(dialog.getByRole('status')).toContainText('This asset is reserved');
+    await expect(spare).toHaveCount(0);
+    await expect(move).toBeDisabled();
+    expect(fixture.readProjectorLoans()!.reservations!.entries).toHaveLength(1);
+
+    await dialog.getByRole('radio', { name: 'Projector short throw · Due back Oct 19, 2026 before pickup' }).check();
+    await move.click();
+    await expect(search).toBeDisabled();
+    await dialog.getByRole('button', { name: 'Retry move', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText('Reservation moved to Projector short throw.', { exact: true })).toBeVisible();
+    await expect(lending.getByText('Reserved for Mira', { exact: true })).toHaveCount(0);
+    expect(fixture.moveRequests).toHaveLength(2);
+    expect(fixture.moveRequests[1]).toEqual(fixture.moveRequests[0]);
+    expect(fixture.moveRequests[0]).toMatchObject({ reservation_id: 'reserve:projector-mira-move', target_asset_id: 'projector-loan' });
+
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector-loan`);
+    const moved = lending.getByRole('listitem').filter({ hasText: 'Reserved for Mira' });
+    await expect(moved).toContainText('Oct 20, 2026 to Oct 21, 2026');
+  } finally { fixture.dispose(); }
+});
+
+test('Yours compares lending dates and carries the exact dates into a reservation', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 590 });
+  const fixture = await installAssetReservationsFixture(page, { availability: true });
+  try {
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/assets`);
+    const route = page.locator('[data-recued-yours]');
+    await route.getByRole('searchbox', { name: 'Find assets' }).fill('Projector');
+    await route.getByRole('button', { name: 'Check lending dates' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Check lending dates' });
+    const dates = { pickup_on: '2026-10-20', due_on: '2026-10-22' };
+    await dialog.getByLabel('Pickup date').fill(dates.pickup_on);
+    await dialog.getByLabel('Return date').fill(dates.due_on);
+    await dialog.getByRole('button', { name: 'Check availability' }).click();
+    await expect(page).toHaveURL(/#yours\/assets\/search\/Projector\/lending\/2026-10-20~2026-10-22$/);
+    await expect(route.getByText('1 available · 1 due back before pickup · 1 unavailable')).toBeVisible();
+    await expect(route.locator('[data-yours-asset] h3')).toHaveText(['Projector', 'Projector short throw', 'Projector conference']);
+    await expect(route.getByText('Due back Oct 19, 2026 before pickup')).toBeVisible();
+    await expect(route.getByText(/reserved from 2026-10-20 through 2026-10-21/)).toBeVisible();
+    await expect(route.getByRole('button', { name: 'Reserve Projector conference for these dates' })).toHaveCount(0);
+
+    const editor = page.locator('[data-yours-editor]');
+    const borrower = editor.getByRole('combobox', { name: 'Borrower' });
+    await route.getByRole('button', { name: 'Reserve Projector for these dates', exact: true }).click();
+    await expect(editor.getByLabel('Pickup date')).toHaveValue(dates.pickup_on);
+    await expect(editor.getByLabel('Return date')).toHaveValue(dates.due_on);
+    await borrower.fill('Ana');
+    await editor.getByRole('option', { name: /Ana/ }).click();
+    fixture.reserveProjector(dates);
+    await editor.getByRole('button', { name: 'Reserve asset', exact: true }).click();
+    await expect(route.getByRole('alert')).toContainText('This asset is reserved');
+    await expect(editor.getByLabel('Pickup date')).toHaveValue(dates.pickup_on);
+    await expect(borrower).toHaveValue('Ana');
+
+    page.once('dialog', dialog => dialog.accept());
+    await editor.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await route.getByRole('button', { name: 'Reserve Projector short throw for these dates' }).click();
+    await expect(editor.getByLabel('Return date')).toHaveValue(dates.due_on);
+    await borrower.fill('Ana');
+    await editor.getByRole('option', { name: /Ana/ }).click();
+    await editor.getByRole('button', { name: 'Reserve asset', exact: true }).click();
+    await expect(route.getByText('0 available · 0 due back before pickup · 3 unavailable')).toBeVisible();
+
+    await route.getByRole('button', { name: 'Clear lending dates' }).click();
+    await expect(page).toHaveURL(/#yours\/assets\/search\/Projector$/);
+    await expect(route.getByRole('button', { name: 'Check lending dates' })).toBeVisible();
+  } finally { fixture.dispose(); }
+});
+
+test('Yours blocks lending dates from a service appointment after reviewing the affected reservation', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixture = await installAssetReservationsFixture(page, { serviceAppointment: true });
+  try {
+    await page.goto(`${HARNESS_URL}?yours=demo#yours/asset/projector`);
+    const lending = page.getByRole('region', { name: 'Lending', exact: true });
+    const reservation = lending.getByRole('listitem').filter({ hasText: 'Reserved for Ana' });
+    const checkout = reservation.getByRole('button', { name: 'Check out', exact: true });
+    await expect(checkout).toBeEnabled();
+    await lending.getByRole('button', { name: 'Block dates', exact: true }).click();
+    const modal = page.getByRole('dialog', { name: 'Block lending dates', exact: true });
+    await modal.getByRole('combobox', { name: 'Use dates from a service appointment', exact: true })
+      .selectOption({ label: 'Projector repair · Oct 17, 2026 through Oct 19, 2026' });
+    await expect(modal.getByLabel('First blocked day', { exact: true })).toHaveValue('2026-10-17');
+    await expect(modal.getByLabel('Last blocked day', { exact: true })).toHaveValue('2026-10-19');
+    await modal.getByLabel('Reason (optional)', { exact: true }).fill('Repair shop');
+    await modal.getByRole('button', { name: 'Review dates', exact: true }).click();
+    await expect(modal.getByRole('region', { name: 'Affected bookings', exact: true })).toContainText('Reserved for Ana');
+    await modal.getByRole('button', { name: 'Save blocked dates', exact: true }).click();
+    await expect(reservation).toContainText('Change the reservation before checkout');
+    await expect(checkout).toBeDisabled();
+
+    await page.reload();
+    const block = lending.getByRole('listitem').filter({ hasText: 'Repair shop' });
+    await block.getByRole('button', { name: 'Edit blocked dates', exact: true }).click();
+    const editor = page.getByRole('dialog', { name: 'Edit blocked dates', exact: true });
+    await editor.getByLabel('First blocked day', { exact: true }).fill('2026-10-20');
+    await editor.getByLabel('Last blocked day', { exact: true }).fill('2026-10-21');
+    await editor.getByRole('button', { name: 'Review dates', exact: true }).click();
+    await expect(editor.getByRole('region', { name: 'Affected bookings', exact: true })).toContainText('No existing loans or reservations overlap');
+    await editor.getByRole('button', { name: 'Save blocked dates', exact: true }).click();
+    await expect(checkout).toBeEnabled();
+    await expect(block).toContainText('Oct 20, 2026 through Oct 21, 2026');
+    await block.getByRole('button', { name: 'Clear block', exact: true }).click();
+    await expect(block).toHaveCount(0);
+    await checkout.click();
+    await expect(lending.getByText('Lent to Ana', { exact: true })).toBeVisible();
+  } finally { fixture.dispose(); }
+});
 
 const showAssetFilters = async (route: Locator) => {
   const filters = route.locator('[data-yours-disclosure="Filters"]');
@@ -131,10 +614,12 @@ test('Asset cards name missing facts without treating a missing deadline as a cl
   await expect(card).not.toContainText('All clear');
 });
 
-test('Asset cards distinguish unconfigured inactive and unavailable sources', async ({ page }) => {
+test('Asset rows keep inactive rules and unavailable sources visible', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${HARNESS_URL}?yours=summaries#yours/assets`);
-  await expect(page.locator('[data-yours-asset="card-empty"]')).toContainText('No active rules.');
+  const quiet = page.locator('[data-yours-asset="card-empty"]');
+  await expect(quiet).toContainText('Active');
+  await expect(quiet.locator('[data-yours-asset-summary]')).toHaveCount(0);
   await expect(page.locator('[data-yours-asset="card-retired"]')).toContainText('Rules inactive for this asset.');
   const stale = page.locator('[data-yours-asset="card-stale"]');
   await expect(stale).toContainText('Source unavailable; these facts may be out of date.');
@@ -174,7 +659,7 @@ test('The desktop asset preview reports unavailable summaries from an older serv
 test('Asset cards fit a narrow phone without clipping missing facts or due dates', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 320, height: 740 });
   await page.goto(`${HARNESS_URL}?yours=summaries#yours/assets`);
-  const route = page.locator('[data-recued-yours]'); await expect(route.locator('[data-yours-asset-summary]')).toHaveCount(6);
+  const route = page.locator('[data-recued-yours]'); await expect(route.locator('[data-yours-asset]')).toHaveCount(6);
   await expect(route.locator('[data-yours-asset-workspace]')).toHaveCount(0);
   expect(await route.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath('asset-cards-mobile.png'), fullPage: true });
@@ -192,30 +677,75 @@ test.describe('Asset card dates follow the owner snapshot', () => {
   });
 });
 
+test.describe('Short phone Assets directory', () => {
+  test.use({ viewport: { width: 360, height: 620 }, isMobile: true, hasTouch: true });
+
+  test('Assets reveals the first row after paging and restores the filtered page on both Back paths', async ({ page }) => {
+    const term = 'Workshop / meter #';
+    const firstPage = `#yours/assets/filter/missing_facts/sphere/professional/search/${encodeURIComponent(term)}`;
+    const secondPage = firstPage + '/page/2';
+    await page.goto(`${HARNESS_URL}?yours=summaries&yours_asset_filter_pages&yours_asset_spheres&settle_reads=1${firstPage}`);
+    const route = page.locator('[data-recued-yours]');
+    const rows = route.locator('[data-yours-asset]');
+    const next = route.getByRole('link', { name: 'Next', exact: true });
+    await expect(route.locator('[data-yours-asset-count]')).toHaveText('55 matching assets');
+    await expect(rows).toHaveCount(50);
+    await expect(next).toBeInViewport({ ratio: 1 });
+    await next.press('Enter');
+    await expect.poll(() => new URL(page.url()).hash).toBe(secondPage);
+    await expect(rows).toHaveCount(5);
+    const first = rows.first().locator('[data-yours-asset-name]');
+    await expect(first).toBeFocused();
+    await expect(first).toBeInViewport({ ratio: 1 });
+
+    const row = route.locator('[data-yours-asset="filter-missing-01"]');
+    const name = row.getByRole('link', { name: 'Workshop / meter #01', exact: true });
+    const scroller = page.locator('[data-recued-webclient-content]');
+    await name.scrollIntoViewIfNeeded();
+    const scroll = await scroller.evaluate(node => node.scrollTop);
+    expect(scroll).toBeGreaterThan(0);
+    for (const back of ['asset link', 'browser Back']) {
+      await name.tap();
+      await expect(route.getByRole('button', { name: 'Edit asset', exact: true })).toBeVisible();
+      if (back === 'asset link') await route.getByRole('link', { name: 'Back to assets', exact: true }).tap();
+      else await page.goBack();
+
+      await expect.poll(() => new URL(page.url()).hash).toBe(secondPage);
+      await expect(rows).toHaveCount(5);
+      await expect(route.getByLabel('Find assets', { exact: true })).toHaveValue(term);
+      await expect(route.getByLabel('Show assets', { exact: true })).toHaveValue('missing_facts');
+      await expect(route.getByLabel('Asset sphere', { exact: true })).toHaveValue('professional');
+      await expect(name).toBeFocused();
+      await expect(name).toBeInViewport({ ratio: 1 });
+      await expect(scroller).toHaveJSProperty('scrollTop', scroll);
+    }
+  });
+});
+
 test('Desktop Assets keeps the selected preview through Refresh and restores the exact filtered row on Back', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 620 });
   const search = 'Workshop / meter #';
-  const address = `#yours/assets/filter/missing_facts/sphere/professional/search/${encodeURIComponent(search)}/page/2`;
+  const address = `#yours/assets/filter/missing_facts/sphere/professional/search/${encodeURIComponent(search)}`;
   const url = `${HARNESS_URL}?yours=summaries&yours_asset_filter_pages&yours_asset_spheres${address}`;
   await page.goto(url);
   const route = page.locator('[data-recued-yours]');
   const roster = route.getByRole('group', { name: 'Asset list' });
   const preview = assetPreview(route);
-  await expect(roster.getByRole('button')).toHaveCount(5);
-  const earlier = assetRowButton(route, 'filter-missing-01');
-  const chosen = assetRowButton(route, 'filter-missing-00');
+  await expect(roster.getByRole('button')).toHaveCount(50);
+  const earlier = assetRowButton(route, 'filter-missing-16');
+  const chosen = assetRowButton(route, 'filter-missing-15');
   await earlier.scrollIntoViewIfNeeded();
   await earlier.press('Enter');
-  await expect(preview.getByRole('heading', { name: 'Workshop / meter #01' })).toBeVisible();
+  await expect(preview.getByRole('heading', { name: 'Workshop / meter #16' })).toBeVisible();
   await page.evaluate(() => {
-    window.__assetSummaries.find(row => row.asset_id === 'filter-missing-00')!.open_tasks = 6;
+    window.__assetSummaries.find(row => row.asset_id === 'filter-missing-15')!.open_tasks = 6;
     window.__app.holdRpcResponses?.('yours.read');
   });
   await route.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(route.getByRole('button', { name: 'Refreshing…', exact: true })).toBeDisabled();
   await earlier.press('ArrowDown');
   await expect(chosen).toBeFocused();
-  await expect(preview.getByRole('heading', { name: 'Workshop / meter #00' })).toBeVisible();
+  await expect(preview.getByRole('heading', { name: 'Workshop / meter #15' })).toBeVisible();
   expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('yours.read'))).toBe(1);
   await expect(preview).toContainText('6 open tasks');
   await expect(chosen).toBeFocused();
@@ -229,7 +759,7 @@ test('Desktop Assets keeps the selected preview through Refresh and restores the
   const scroll = await readScroll();
   expect(scroll.list).toBeGreaterThan(0);
   await openPreviewAsset(route).press('Enter');
-  await expect(page).toHaveURL(/#yours\/asset\/filter-missing-00$/u);
+  await expect(page).toHaveURL(/#yours\/asset\/filter-missing-15$/u);
   await expect.poll(() => page.evaluate(() => window.__app.releaseRpcResponses?.('yours.read'))).toBe(1);
   await expect(route.getByRole('button', { name: 'Edit asset', exact: true })).toBeVisible();
   await page.goBack();
@@ -240,7 +770,7 @@ test('Desktop Assets keeps the selected preview through Refresh and restores the
   await expect(route.getByLabel('Asset sphere', { exact: true })).toHaveValue('professional');
   await expect(chosen).toBeFocused();
   await expect(chosen).toHaveAttribute('aria-current', 'true');
-  await expect(preview.getByRole('heading', { name: 'Workshop / meter #00' })).toBeVisible();
+  await expect(preview.getByRole('heading', { name: 'Workshop / meter #15' })).toBeVisible();
   await expect.poll(readScroll).toEqual(scroll);
   await preview.getByRole('button', { name: 'Close preview', exact: true }).press('Escape');
   await expect(chosen).toBeFocused();
@@ -755,7 +1285,7 @@ test('An open task proof can close names the +done address to forward the proof 
   await expect(page.locator('[data-yours-proof-addresses]')).toHaveCount(0);
 });
 
-async function openBodyNumbers(page: Page, withModels: boolean) {
+async function openBodyNumbers(page: Page, withModels: boolean, weight: 'current' | 'stale' = 'current') {
   await page.addInitScript(({ withModels }) => {
     const now = Date.now();
     const calls: BodyNumbersCall[] = [];
@@ -792,11 +1322,27 @@ async function openBodyNumbers(page: Page, withModels: boolean) {
     };
     (window as Window & { __connectionsFixture?: typeof fixture }).__connectionsFixture = fixture;
   }, { withModels });
-  await page.goto(`${HARNESS_URL}?yours=demo&yours_body_review#yours/asset/sample-body`);
+  const stale = weight === 'stale' ? '&yours_body_stale_weight' : '';
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_body_review${stale}#yours/asset/sample-body`);
   const opener = page.getByRole('button', { name: 'Ask with the numbers: choose what goes to Chat', exact: true });
   await opener.click();
   return { opener, form: page.locator('[data-yours-ask-numbers]') };
 }
+
+test('Body message leaves out an old weight and BMI until the owner enters a new weight', async ({ page }) => {
+  const { form } = await openBodyNumbers(page, true, 'stale');
+  const message = form.getByRole('textbox', { name: 'The message', exact: true });
+  const weight = form.getByRole('checkbox', { name: 'Include the weight' });
+  const bmi = form.getByRole('checkbox', { name: 'Include the BMI' });
+  await expect(weight).not.toBeChecked();
+  await expect(bmi).not.toBeChecked();
+  await expect(message).toHaveValue(/^About: .*height 169 cm$/m);
+
+  await form.getByRole('spinbutton', { name: 'Weight today (kg)' }).fill('66.2');
+  await expect(weight).toBeChecked();
+  await expect(bmi).toBeChecked();
+  await expect(message).toHaveValue(/^About: .*weight 66\.2 kg .*BMI 23\.2/m);
+});
 
 test('Body message review keeps the draft and destination through resize and a refused send', async ({ page }) => {
   const desktop = { width: 1440, height: 800 };
@@ -1724,6 +2270,7 @@ test('Today and Data filter loaded records by their server-derived sphere', asyn
   await today.getByLabel('Today sphere', { exact: true }).selectOption('professional'); await expect(title).toHaveCount(0);
   await today.getByLabel('Today sphere', { exact: true }).selectOption('personal'); await expect(title).toBeVisible();
   await page.evaluate(() => { location.hash = '#data/commitment'; });
+  await page.getByRole('button', { name: 'Commitment filters', exact: true }).click();
   const filter = page.getByLabel('Data sphere', { exact: true }); await expect(filter).toBeVisible();
   await filter.selectOption('professional'); await expect(page.getByText('Renew · Ana’s passport', { exact: true })).toHaveCount(0);
   await filter.selectOption('personal'); await expect(page.getByText('Renew · Ana’s passport', { exact: true })).toBeVisible(); await expect(filter).toBeFocused();
@@ -1737,6 +2284,7 @@ test('Data offers the sphere filter over loaded records only', async ({ page }) 
     await expect(page.getByLabel('Data sphere', { exact: true })).toHaveCount(0);
   }
   await page.goto(`${HARNESS_URL}?yours=demo&settle_reads=1#data/commitment`);
+  await page.getByRole('button', { name: 'Commitment filters', exact: true }).click();
   await expect(page.getByLabel('Data sphere', { exact: true })).toBeVisible();
 });
 test('Connections places a source in Personal or Work on the lane that holds it', async ({ page }) => {
@@ -1759,13 +2307,18 @@ test('Learning proposals have working edits and annual tasks are reviewed in Con
   await page.setViewportSize({ width: 320, height: 740 }); await page.goto(`${HARNESS_URL}?yours=demo&learning=1&contracts=paged#yours/proposals`);
   let route = page.locator('[data-recued-yours]');
   const ranking = route.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Review passport ranking', exact: true }) });
+  await route.getByRole('button', { name: 'Review passport ranking', exact: true }).click();
   await ranking.getByRole('button', { name: 'Review change', exact: true }).click();
   let form = page.locator('[data-yours-editor]'); await form.getByLabel('Ranking factor (0.5 to 1.5)', { exact: true }).fill('1.4'); await form.getByRole('button', { name: 'Save', exact: true }).click();
   await ranking.getByRole('button', { name: 'Review change', exact: true }).click(); await expect(form.getByLabel('Ranking factor (0.5 to 1.5)', { exact: true })).toHaveValue('1.4');
   await form.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await route.getByRole('button', { name: 'Back to proposals', exact: true }).click();
+  await route.getByRole('button', { name: 'Relate trips to travel documents', exact: true }).click();
   const relation = route.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Relate trips to travel documents', exact: true }) });
   await relation.getByRole('button', { name: 'Review change', exact: true }).click();
   await form.getByLabel('Related asset class', { exact: true }).selectOption('passport'); await form.getByRole('button', { name: 'Save', exact: true }).click();
+  await route.getByRole('button', { name: 'Back to proposals', exact: true }).click();
+  await route.getByRole('button', { name: 'An annual task? · Buy flowers', exact: true }).click();
   await route.getByRole('link', { name: 'Review standing task in Contracts', exact: true }).click();
   const panel = page.locator('[data-standing-tasks]'); await expect(panel.getByRole('heading', { name: 'An annual task? · Buy flowers', exact: true })).toBeVisible();
   await panel.getByRole('button', { name: 'Edit annual task', exact: true }).click();
@@ -1774,7 +2327,8 @@ test('Learning proposals have working edits and annual tasks are reviewed in Con
   await panel.getByRole('button', { name: 'Cancel edit', exact: true }).click();
   await panel.getByRole('button', { name: 'Accept annual task', exact: true }).click(); await expect(panel).toBeHidden();
   await page.evaluate(() => { location.hash = '#yours/occasions'; }); route = page.locator('[data-recued-yours]');
-  await expect(route.getByRole('heading', { name: 'Arrange flowers', exact: true })).toBeVisible();
+  await route.locator('[data-yours-occasion-row="accepted-habit"]').click();
+  await expect(route.getByRole('region', { name: 'Occasion preview', exact: true }).getByRole('heading', { name: 'Arrange flowers', exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 test('A server without Yours leaves the new sections out instead of reporting errors', async ({ page }) => {
@@ -1933,24 +2487,30 @@ test('A typed search is not an unsaved change when leaving Yours', async ({ page
   await expect(route).toHaveCount(0); expect(dialogs).toEqual([]);
 });
 test('Episodes lists stored episodes only and keeps a cited derived episode only after an owner correction', async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 740 }); await page.goto(`${HARNESS_URL}?yours=demo#yours/episodes`);
-  let route = page.locator('[data-recued-yours]'); await expect(route.locator('summary').filter({ hasText: /^Memory exclusions$/u })).toBeVisible();
-  await route.locator('[data-yours-disclosure="Last time in your overview"]>summary').click();
-  await expect(route.getByRole('button', { name: 'Accept this rate', exact: true })).toBeDisabled();
+  await page.setViewportSize({ width: 320, height: 740 }); await page.goto(`${HARNESS_URL}?yours=demo&contact_history=1#yours/episodes`);
+  const route = page.locator('[data-recued-yours]');
+  await expect(route.getByRole('group', { name: 'Episode timeline', exact: true }).getByRole('button', { name: 'Museum afternoon', exact: true })).toBeVisible();
   // P44 — never a derived lifelog: the list shows nothing assembled, and never asks for it.
   await expect(route.getByText('Assembled for this view.', { exact: false })).toHaveCount(0);
   expect(await page.evaluate(() => (globalThis as { __yoursDerivedListReads?: number }).__yoursDerivedListReads ?? 0)).toBe(0);
-  await page.evaluate(() => { location.hash = '#yours/episodes/episode/vegas-episode'; }); route = page.locator('[data-recued-yours]');
+  await route.getByRole('link', { name: 'Memory settings', exact: true }).click();
+  await expect(route.locator('summary').filter({ hasText: /^Memory exclusions$/u })).toBeVisible();
+  await route.locator('[data-yours-disclosure="Last time in your overview"]>summary').click();
+  await expect(route.getByRole('button', { name: 'Accept this rate', exact: true })).toBeDisabled();
+  await page.evaluate(() => { location.hash = '#yours/episodes/episode/vegas-episode'; });
   await expect(route.getByText('Assembled for this view.', { exact: false })).toBeVisible();
   await route.getByRole('button', { name: 'Correct or annotate', exact: true }).click(); const form = page.locator('[data-yours-editor]');
   await form.getByLabel('Notes', { exact: true }).fill('We visited the museum that afternoon.'); await form.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(route.getByText('We visited the museum that afternoon.', { exact: true })).toBeVisible();
   await expect(route.getByText('Assembled for this view.', { exact: false })).toHaveCount(0);
+  await route.getByRole('link', { name: 'Memory settings', exact: true }).click();
   await route.locator('[data-yours-disclosure="Memory exclusions"]>summary').click();
   await route.getByLabel('Person to exclude', { exact: true }).selectOption('ana'); await route.getByRole('button', { name: 'Add exclusion', exact: true }).click();
   await expect(route.getByRole('heading', { name: 'Person: Ana', exact: true })).toBeVisible();
   await route.getByRole('button', { name: 'Remove exclusion', exact: true }).click(); await expect(route.getByRole('heading', { name: 'Person: Ana', exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.goBack();
+  await expect(route.getByText('We visited the museum that afternoon.', { exact: true })).toBeVisible();
   await route.getByLabel('More actions for Las Vegas trip', { exact: true }).click();
   await route.getByRole('button', { name: 'Delete and stop suggesting', exact: true }).click(); await expect(route.getByRole('heading', { name: 'Las Vegas trip', exact: true })).toHaveCount(0);
 });
@@ -1975,8 +2535,11 @@ test('An annual occasion keeps its date notice and offers an editable habit with
   let form = page.locator('[data-yours-editor]'); await form.getByLabel('Name', { exact: true }).fill('Ana birthday');
   await form.getByLabel('Annual date (MM-DD)', { exact: true }).fill('10-24'); await form.getByLabel('Person', { exact: true }).selectOption('ana');
   await form.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(route.getByText('Notice · 1 week before; on the day', { exact: true })).toBeVisible();
-  await route.getByRole('button', { name: 'Add habit', exact: true }).click(); form = page.locator('[data-yours-editor]');
+  await route.getByRole('group', { name: 'Occasion list', exact: true }).getByRole('button', { name: 'Ana birthday', exact: true }).click();
+  const preview = route.getByRole('region', { name: 'Occasion preview', exact: true });
+  await expect(preview.getByText('Notice · 1 week before; on the day', { exact: true })).toBeVisible();
+  await preview.getByLabel('More actions for Ana birthday', { exact: true }).click();
+  await preview.getByRole('button', { name: 'Add habit', exact: true }).click(); form = page.locator('[data-yours-editor]');
   await form.getByLabel('Title', { exact: true }).fill('Buy flowers'); await form.getByLabel('Due before the occasion (blank for the occasion date)', { exact: true }).fill('2');
   await form.getByLabel('Remind before the due date', { exact: true }).fill('1 week');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -1993,10 +2556,13 @@ test('Yours has six working tabs, Classes within Assets, and same-route addresse
   await expect(nav.getByRole('link')).toHaveCount(6);
   await expect(route.getByRole('heading', { name: 'Ana’s passport' })).toBeVisible();
   await nav.getByRole('link', { name: 'Proposals', exact: true }).click();
+  await route.getByLabel('More actions for Proposals', { exact: true }).click();
+  await route.getByRole('button', { name: 'What is read', exact: true }).click();
   await expect(route.locator('summary').filter({ hasText: /^What is read$/u })).toBeVisible();
   await route.getByRole('button', { name: 'LG television', exact: true }).click();
   await expect(route.getByRole('heading', { name: 'LG television' })).toBeVisible();
   await nav.getByRole('link', { name: 'Assets', exact: true }).click();
+  await route.locator('summary[aria-label="More actions for Assets"]').click();
   await route.getByRole('link', { name: 'Classes', exact: true }).click();
   await expect(route.getByRole('heading', { name: 'Passport · v1' })).toBeVisible();
   await nav.getByRole('link', { name: 'Occasions', exact: true }).click();
@@ -2159,6 +2725,7 @@ test('An occasion shows its suggestions and history, and an episode cited there 
   await cited('museum').getByRole('button', { name: 'Hide', exact: true }).click();
   await expect(cited('museum')).toHaveCount(0); await expect(cited('dinner')).toBeVisible();
   await page.evaluate(() => { location.hash = '#yours/episodes'; });
+  await route.getByRole('link', { name: 'Memory settings', exact: true }).click();
   await route.locator('[data-yours-disclosure="Memory exclusions"]>summary').click();
   await expect(route.getByText('Episode: Museum afternoon', { exact: true })).toBeVisible();
   await expect(route.getByText(/^Episode: /u)).toHaveCount(1);
@@ -2172,19 +2739,21 @@ test('An occasion shows its suggestions and history, and an episode cited there 
 });
 
 // D-325 §15.7 — "last time" is switched in Settings → Privacy → Learning, which links to
-// the people, places and dates it never brings up at the top of Yours → Episodes.
+// the people, places and dates it never brings up in Episodes' Memory settings.
 test('Settings → Privacy → Learning turns last time on and off and links to what it never brings up', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&yours_last_time_asked=1&yours_last_time_ready=1#settings/privacy`);
   const panel = page.locator('[data-last-time]'); const state = panel.locator('[data-last-time-state]');
   await expect(state).toHaveText('Recued is asking whether to allow it. Answer in the bell, or here.');
-  await expect(panel.getByRole('link', { name: 'People, places and dates it never brings up', exact: true })).toHaveAttribute('href', '#yours/episodes');
+  const exclusions = panel.getByRole('link', { name: 'People, places and dates it never brings up', exact: true });
+  await expect(exclusions).toHaveAttribute('href', '#yours/episodes/settings/exclusions');
   await panel.getByRole('button', { name: 'Allow last time', exact: true }).focus(); await page.keyboard.press('Enter');
   await expect(state).toHaveText('On. Your overview may offer flowers.'); await expect(panel.getByRole('status')).toHaveText('Last time is on.');
   await panel.getByRole('button', { name: 'Turn last time off', exact: true }).focus(); await page.keyboard.press('Enter');
   await expect(state).toHaveText('Off. Recued does not ask again.');
   await expect(panel.getByRole('button', { name: 'Allow last time', exact: true })).toBeFocused();
-  await page.evaluate(() => { location.hash = '#yours/episodes'; });
+  await exclusions.click();
   const recall = page.locator('[data-recued-yours]');
+  await expect(recall.getByLabel('Person to exclude', { exact: true })).toBeVisible();
   await recall.locator('[data-yours-disclosure="Last time in your overview"]>summary').click();
   await expect(recall.getByText('Off. A kind of offer reaches your overview only after at least five scored candidates', { exact: false })).toBeVisible();
   await expect(recall.getByRole('button', { name: 'Allow last time', exact: true })).toBeVisible();
@@ -2524,10 +3093,10 @@ test('Due says each task’s deadline in words, and a renewal asks for its new d
   // §15.7 (2026-10-24) — a passport's renewal is done by its new date: Done alone kept the old one.
   const date = route.getByLabel('New expiry date', { exact: true });
   await expect(date).toHaveAttribute('min', '2027-04-18');
-  await route.getByRole('button', { name: 'Done', exact: true }).click();
+  await preview.getByRole('button', { name: 'Save renewal', exact: true }).click();
   await expect(preview.getByRole('alert')).toHaveText('Enter a date after 2027-04-17');
   await date.fill('2037-04-17');
-  await route.getByRole('button', { name: 'Done', exact: true }).click();
+  await preview.getByRole('button', { name: 'Save renewal', exact: true }).click();
   await expect(route.getByRole('heading', { name: 'Renew · Ana’s passport' })).toHaveCount(0);
   expect(await page.evaluate(() => window.__occurrenceRenewals)).toEqual([
     { action: 'occurrence.renewed', id: 'passport-occurrence', on: '' }, { action: 'occurrence.renewed', id: 'passport-occurrence', on: '2037-04-17' }]);
@@ -2580,6 +3149,7 @@ test.describe('Desktop Due', () => {
     const again = preview.getByLabel('Remind me again on', { exact: true });
     const refresh = route.getByRole('button', { name: 'Refresh', exact: true });
     await expiry.fill('2037-04-17');
+    await preview.locator('summary').filter({ hasText: /^Remind me again$/u }).click();
     await again.fill('2026-11-25T09:00');
     await refresh.click();
     await expect(refresh).toBeEnabled();
@@ -2596,7 +3166,7 @@ test.describe('Desktop Due', () => {
 
     await page.evaluate(() => window.__app.holdRpcResponses?.('yours.read'));
     await refresh.click();
-    const done = preview.getByRole('button', { name: 'Done', exact: true });
+    const done = preview.getByRole('button', { name: 'Save renewal', exact: true });
     await done.press('Enter');
     expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('yours.read'))).toBe(1);
     await expect(preview.getByRole('alert')).toHaveText('The new date could not be saved. Try again.');
@@ -2607,6 +3177,64 @@ test.describe('Desktop Due', () => {
     await expect.poll(() => page.evaluate(() => window.__app.releaseRpcResponses?.('yours.read'))).toBe(1);
     await expect(renewal).toHaveCount(0);
     await expect(route.locator('[data-yours-due-row="boiler-date"]')).toBeFocused();
+  });
+});
+
+test.describe('Short phone Due queue', () => {
+  test.use({ viewport: { width: 360, height: 620 }, isMobile: true, hasTouch: true, timezoneId: 'America/Los_Angeles' });
+
+  test('Due restores the filtered review, drafts and exact row after opening the linked asset', async ({ page }) => {
+    const dialogs: string[] = [];
+    page.on('dialog', async dialog => { dialogs.push(dialog.message()); await dialog.dismiss(); });
+    await page.clock.setFixedTime(new Date('2026-11-25T06:30:00Z'));
+    await page.goto(`${HARNESS_URL}?yours=demo&yours_due_queue&yours_due_queue_extended&settle_reads=1#yours/occurrences`);
+    const route = page.locator('[data-recued-yours]');
+    const queue = route.getByRole('group', { name: 'Due queue', exact: true });
+    const preview = route.getByRole('region', { name: 'Due preview', exact: true });
+    const sphere = route.getByLabel('Sphere on this page', { exact: true });
+    const count = route.locator('[data-yours-due-count]');
+    await expect(count).toHaveText('17 items');
+    await expect(queue.getByRole('region', { name: 'Overdue', exact: true }).getByRole('button', { name: 'Inspect the meter' })).toBeInViewport({ ratio: 1 });
+    await expect(queue.getByRole('region', { name: 'Today', exact: true }).getByRole('button', { name: 'Check gate tonight' })).toHaveCount(1);
+    await expect(queue.getByRole('region', { name: 'No date', exact: true }).getByRole('button', { name: 'When was the boiler serviced?' })).toHaveCount(1);
+    await expect(route.getByRole('link', { name: 'Choose a phone channel', exact: true })).toHaveAttribute('href', '#settings/notifications');
+    await sphere.selectOption('personal');
+    await expect(queue.getByText('No items match this sphere.', { exact: true })).toBeVisible();
+    await sphere.selectOption('professional');
+    await expect(count).toHaveText('12 items');
+
+    const passport = queue.locator('[data-yours-due-row="passport-occurrence"]');
+    const scrollHost = page.locator('[data-recued-webclient-content]');
+    await passport.scrollIntoViewIfNeeded();
+    const queueScroll = await scrollHost.evaluate(node => node.scrollTop);
+    expect(queueScroll).toBeGreaterThan(0);
+    await passport.tap();
+    await expect(preview.getByRole('heading', { name: 'Renew · Ana’s passport', exact: true })).toBeFocused();
+    await expect(preview.getByRole('button', { name: 'Save renewal', exact: true })).toBeInViewport({ ratio: 1 });
+    const expiry = preview.getByLabel('New expiry date', { exact: true });
+    const reminder = preview.locator('summary').filter({ hasText: /^Remind me again$/u });
+    const again = preview.getByLabel('Remind me again on', { exact: true });
+    await expect(again).toBeHidden();
+    await expiry.fill('2037-04-17');
+    await reminder.tap();
+    await again.fill('2026-11-25T09:00');
+    await preview.getByRole('link', { name: 'Open asset', exact: true }).tap();
+    await expect(page).toHaveURL(/#yours\/asset\/passport$/u);
+    await expect(route.getByRole('button', { name: 'Edit asset', exact: true })).toBeVisible();
+    await page.goBack();
+    await expect(preview).toHaveAttribute('data-yours-due-preview', 'passport-occurrence');
+    await expect(expiry).toHaveValue('2037-04-17');
+    await expect(again).toBeVisible();
+    await expect(again).toHaveValue('2026-11-25T09:00');
+    await preview.getByRole('button', { name: 'Back to Due', exact: true }).tap();
+    await expect(sphere).toHaveValue('professional');
+    await expect(scrollHost).toHaveJSProperty('scrollTop', queueScroll);
+    await expect(passport).toBeFocused();
+    await passport.tap();
+    await expect(expiry).toHaveValue('2037-04-17');
+    await expect(again).toHaveValue('2026-11-25T09:00');
+    expect(dialogs).toEqual([]);
+    expect(await page.evaluate(() => window.__occurrenceRenewals)).toEqual([]);
   });
 });
 
@@ -2689,6 +3317,8 @@ test('Desktop Proposals reconciles a partial acceptance within its visible group
   const likely = queue.getByRole('region', { name: 'Likely assets', exact: true });
   const other = queue.getByRole('region', { name: 'Other proposals and questions', exact: true });
   const bulk = likely.getByRole('button', { name: 'Accept all 3 proposals', exact: true });
+  await expect(bulk).toBeHidden();
+  await likely.getByLabel('More actions for Likely assets', { exact: true }).click();
   await expect(bulk).toBeVisible();
   await page.evaluate(() => window.__app.holdRpcResponses?.('yours.read'));
   await bulk.press('Enter');
@@ -2723,6 +3353,10 @@ test('Desktop Proposals keeps a service draft through Refresh and a narrower vie
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(route.getByRole('group', { name: 'Proposal queue' })).toHaveCount(0);
   await expect(date).toHaveValue('2026-10-12'); await expect(reading).toHaveValue('150');
+  await route.getByRole('button', { name: 'Back to proposals', exact: true }).click();
+  await expect(service).toBeFocused();
+  await service.press('Enter');
+  await expect(date).toHaveValue('2026-10-12'); await expect(reading).toHaveValue('150');
   await page.setViewportSize({ width: 1280, height: 720 });
   await expect(service).toHaveAttribute('aria-current', 'true');
   const receipt = route.locator('[data-yours-proposal-row="receipt"]');
@@ -2735,6 +3369,57 @@ test('Desktop Proposals keeps a service draft through Refresh and a narrower vie
   await expect(receipt).toHaveAttribute('aria-current', 'true');
   await service.press('Enter');
   await expect(reading).toHaveValue('120');
+});
+
+test.describe('Short phone Proposals queue', () => {
+  test.use({ viewport: { width: 360, height: 620 }, isMobile: true, hasTouch: true });
+
+  test('Proposals paging and evidence return preserve the exact filtered queue position', async ({ page }) => {
+    const fixture = `${HARNESS_URL}?yours=demo&yours_proposal_pages&yours_rule_fields&settle_reads=1`;
+    const address = '#yours/proposals/kind/asset';
+    const nextPage = address + '/page/2';
+    await page.goto(fixture + address);
+    const route = page.locator('[data-recued-yours]');
+    const queue = route.getByRole('group', { name: 'Proposal queue', exact: true });
+    const pane = route.getByRole('region', { name: 'Proposal preview', exact: true });
+    const sphere = route.getByLabel('Sphere on this page', { exact: true });
+    const kind = route.getByLabel('Proposal kind', { exact: true });
+    await expect(route.locator('[data-yours-proposal-count]')).toHaveText('60 proposals');
+    await sphere.selectOption('unsorted');
+    await expect(route.locator('[data-yours-proposal-count]')).toHaveText('50 proposals on this page');
+    const next = route.getByRole('link', { name: 'Next', exact: true });
+    await expect(next).toBeInViewport({ ratio: 1 });
+    await next.tap();
+    await expect.poll(() => new URL(page.url()).hash).toBe(nextPage);
+    await expect(route.locator('[data-yours-proposal-count]')).toHaveText('10 proposals on this page');
+    await expect(queue.getByRole('button', { name: 'Workshop purchase 50', exact: true })).toBeFocused();
+
+    const target = queue.getByRole('button', { name: 'Workshop purchase 56', exact: true });
+    const scroller = page.locator('[data-recued-webclient-content]');
+    await target.scrollIntoViewIfNeeded();
+    const scroll = await scroller.evaluate(node => node.scrollTop);
+    expect(scroll).toBeGreaterThan(0);
+    await target.tap();
+    await expect(pane.getByRole('heading', { name: 'Workshop purchase 56', exact: true })).toBeFocused();
+    await expect(pane.getByRole('button', { name: 'Add asset', exact: true })).toBeInViewport({ ratio: 1 });
+    await pane.getByRole('link', { name: 'Open source record', exact: true }).tap();
+    await expect.poll(() => new URL(page.url()).hash).toMatch(/^#data\//u);
+    await page.goBack();
+    await expect(pane).toHaveAttribute('data-yours-proposal-preview-pane', 'receipt-56');
+    await pane.getByRole('button', { name: 'Back to proposals', exact: true }).tap();
+    await expect.poll(() => new URL(page.url()).hash).toBe(nextPage);
+    await expect(kind).toHaveValue('asset');
+    await expect(sphere).toHaveValue('unsorted');
+    await expect(scroller).toHaveJSProperty('scrollTop', scroll);
+    await expect(target).toBeFocused();
+
+    await page.goto(fixture + '#yours/proposals/kind/rule');
+    await expect(queue.getByRole('button', { name: 'Review issue-date check', exact: true })).toBeVisible();
+    await sphere.selectOption('personal');
+    await expect(queue.getByText('No proposals match this sphere.', { exact: true })).toBeVisible();
+    await sphere.selectOption('');
+    await expect(queue.getByRole('button', { name: 'Review issue-date check', exact: true })).toBeVisible();
+  });
 });
 
 test('sphere chips on assets, occurrences, occasions and episodes can be changed, reset and filtered', async ({ page }) => {
@@ -2753,7 +3438,7 @@ test('sphere chips on assets, occurrences, occasions and episodes can be changed
     await chip.getByRole('button', { name: 'Change', exact: true }).click(); await expect(chip.locator('summary')).toHaveText('Work'); await expect(chip).toContainText('Placement: placed by you');
     if (!(await chip.evaluate(node => (node as HTMLDetailsElement).open))) await chip.locator('summary').click();
     await chip.getByRole('button', { name: 'Reset', exact: true }).click(); await expect(chip.locator('summary')).toContainText('Unsorted');
-    const filterLabel = tab === 'assets' ? 'Asset sphere' : 'Sphere on this page';
+    const filterLabel = tab === 'assets' ? 'Asset sphere' : tab === 'occasions' ? 'Sphere' : 'Sphere on this page';
     if (tab === 'assets') await showAssetFilters(route);
     await route.getByLabel(filterLabel, { exact: true }).selectOption('professional'); await expect(card).not.toBeVisible();
     if (previewRow) await expect(previewRow).toHaveCount(0);
@@ -2764,7 +3449,7 @@ test('sphere chips on assets, occurrences, occasions and episodes can be changed
   }
 });
 
-test('Today shows Coming up and attached situation values, and Done on a renewal only acknowledges it', async ({ page }) => {
+test('Today shows Coming up and attached situation values, and acknowledges a renewal', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo#today`);
   const today = page.locator('[data-today-view]'); const coming = today.locator('[data-today-group="coming_up"]');
   await expect(coming.getByRole('link', { name: 'Renew · Ana’s passport', exact: true })).toHaveAttribute('href', '#yours/asset/passport');
@@ -2777,9 +3462,8 @@ test('Today shows Coming up and attached situation values, and Done on a renewal
   await expect(today.locator('[data-today-proposals]')).toContainText('LG television');
   await expect(today.locator('[data-today-unmatched]')).toContainText('Unmatched replies');
   await expect(today.getByRole('link', { name: 'Connect a phone channel' })).toHaveAttribute('href', '#connections');
-  await coming.getByRole('button', { name: 'Done: Renew · Ana’s passport', exact: true }).click();
-  // §15.7 (2026-10-24) — a press does not renew a passport: Done acknowledges its reminder, and
-  // the task stays open until its new date is entered.
+  await coming.getByRole('button', { name: 'Acknowledge Renew · Ana’s passport', exact: true }).click();
+  // §15.7 — the renewal stays open until its new date is entered.
   await expect(today.locator('[data-today-task-notice]')).toHaveText(
     'Noted. It stays open until its new date is entered under Yours → Due, and Today shows it again at its next reminder.');
   await expect(coming.getByRole('link', { name: 'Renew · Ana’s passport', exact: true })).toHaveCount(0);
@@ -3817,7 +4501,7 @@ test('Proposal kind filters survive their route and leave the underlying proposa
   await page.goto(`${HARNESS_URL}?yours=demo#yours/proposals`);
   const route = page.locator('[data-recued-yours]'); await route.getByLabel('Proposal kind', { exact: true }).selectOption('rule');
   await expect(page).toHaveURL(/#yours\/proposals\/kind\/rule$/);
-  await expect(route.getByLabel('Proposal kind', { exact: true })).toHaveValue('rule'); await expect(route.getByText('No proposals waiting.', { exact: true })).toBeVisible();
+  await expect(route.getByLabel('Proposal kind', { exact: true })).toHaveValue('rule'); await expect(route.getByText('No proposals match this kind.', { exact: true })).toBeVisible();
   await route.getByLabel('Proposal kind', { exact: true }).selectOption('');
   await expect(route.getByRole('button', { name: 'LG television', exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(0);

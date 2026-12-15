@@ -59,8 +59,11 @@ import {
   PACKS_SURFACE_DETAIL_ATTR,
   PACKS_SURFACE_STYLES,
   mountPacksSurface,
+  PACKS_SURFACE_MANAGE_ATTR,
   type PacksSurfaceMount,
 } from './packs-surface.js';
+// D-410 slice 10 — how many of the owner's own settings stand apart from Recued's proposals, first in the list.
+import { PACKS_OWNER_SETTINGS_ATTR, createOwnerSettingsLine, type OwnerSettingsCountCaller } from './owner-settings-line.js';
 import { mountPackDiscovery, type PackNeed } from '../discover/pack-discovery.js';
 import { serializeChatAnswerAddress, serializeShellRoute, type ChatAnswerAddress } from '../shell/route.js';
 import { DISCOVER_PANEL_STYLES } from '../discover/discover-panel.js';
@@ -115,8 +118,11 @@ import {
   type OwnerOperationDeleteCaller,
   type OwnerOperationInventoryCaller,
   type OwnerOperationListCaller,
+  type OwnerOperationProofsCaller,
+  type OwnerOperationProveCaller,
   type OwnerOperationUpsertCaller,
 } from '../settings/owner-operation-controls.js';
+import type { OwnerChecksRpc } from '../settings/owner-check-controls.js';
 // R3 — the contract-grant callers the Access panel needs, including the cli
 // reachability list/set pair (the SAME `cli.reachability.*` rpcs the retired
 // roster-wide grid used) and the contracts list, which has a dedicated option
@@ -183,6 +189,18 @@ const PACKS_ROUTE_CHROME_STYLES = `
   gap: 6px;
   margin-bottom: 22px;
 }
+[data-packs-catalogue] .packs-route-header {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px 12px; margin-block-end: 12px;
+}
+[data-packs-catalogue] .packs-route-section { margin-block-start: 0; }
+.packs-catalogue-attention {
+  display: grid; gap: 8px; min-width: 0;
+}
+.packs-catalogue-attention:not(:has(> :not(:empty))),
+.packs-catalogue-attention > [${PACKS_ROUTE_NEEDS_ATTR}]:empty { display: none; }
+.packs-catalogue-attention > * { min-width: 0; }
+.packs-catalogue-attention .reconnect-worklist-disclosure { margin: 0; }
 [${PACKS_ROUTE_HOST_ATTR}] .packs-route-title {
   margin: 0;
   overflow-wrap: anywhere;
@@ -223,6 +241,21 @@ const PACKS_ROUTE_CHROME_STYLES = `
   background: var(--surface-subtle);
   color: var(--muted);
   font-size: 13px;
+  overflow-wrap: anywhere;
+}
+/* D-410 slice 10 — how many of the owner's own settings stand apart from Recued's proposals, first in the list. */
+[${PACKS_OWNER_SETTINGS_ATTR}] {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
 /* D-321 C4 / S8 — the per-pack "Needs attention". */
@@ -345,6 +378,14 @@ export interface BootstrapPacksRouteOptions {
   ownerOperationListCaller?: OwnerOperationListCaller;
   ownerOperationUpsertCaller?: OwnerOperationUpsertCaller;
   ownerOperationDeleteCaller?: OwnerOperationDeleteCaller;
+  /** D-410 slice 9, part 3 — an op's checks: tested against one record, and the proofs kept. */
+  ownerOperationProveCaller?: OwnerOperationProveCaller;
+  ownerOperationProofsCaller?: OwnerOperationProofsCaller;
+  /** D-410 ruling 16, part 4 — the owner's own checks on an op. */
+  ownerChecksRpc?: OwnerChecksRpc;
+  /** D-410 slice 10 — `collection.operation.countOwnerSettings`: how many of the owner's own settings stand apart from
+   *  Recued's proposals, said first in the list. */
+  ownerSettingsCountCaller?: OwnerSettingsCountCaller;
   /** `collection.contract.listContracts` — the Access panel's contract rows.
    *  Dedicated (rather than only riding {@link localToolsContractsCaller})
    *  because the local-tools copy gates on a DIFFERENT feature flag — a host
@@ -379,6 +420,7 @@ export interface BootstrapPacksRouteOptions {
   recordRefSearchCaller?: PackAppRecordRefSearchCaller;
   /** Opens the shared Run | Schedule modal for a pack operation. Owned HERE
    *  rather than in the panel so one-modal-at-a-time holds for the route. */
+  openMonthlyRetainers?: (trigger: HTMLElement) => void;
   openRunModal?: (
     entry: import('@recued/contracts').ServerRecipeListEntry,
     /** `later` rides a result that arrives after the modal closed — a held run
@@ -389,7 +431,7 @@ export interface BootstrapPacksRouteOptions {
     ) => void,
     /** A row action's `config` / `context`, so "Open" on a row opens the target
      *  recipe already filled with that row's id. */
-    prefill?: { config?: Record<string, unknown>; context?: Record<string, unknown> },
+    prefill?: Pick<import('@recued/contracts').RecipeOutputAction, 'config' | 'context' | 'submit_label'>,
   ) => void;
   /** R22 list→detail — the `#packs/<slug>` deep-link segment. Opens that pack's
    *  DETAIL view on mount; the panel keeps the hierarchical address aligned as
@@ -523,6 +565,8 @@ export const bootstrapPacksRoute = (
   subtitle.textContent =
     'Install capabilities, review their access, and keep local tools ready.';
   header.appendChild(subtitle);
+  const headerActions = doc.createElement('div');
+  header.appendChild(headerActions);
   routeRoot.appendChild(header);
 
   // ── The install-time cli grant dialog ────────────────────────────────
@@ -605,11 +649,19 @@ export const bootstrapPacksRoute = (
   let packsSurface: PacksSurfaceMount | null = null;
   // D-321 C4 / S8 — each installed pack that needs the owner, one line each, as
   // its list badges say it: needs update, a program that stops its actions, a
-  // connection missing or turned down. First on the page, over the sign-in
-  // worklist, which is named for what it holds here.
+  // connection missing or turned down. Share the catalogue's attention area
+  // with sign-in problems and keep the worklists above a selected pack.
+  const packsHost = doc.createElement('div');
+  const listAlerts = doc.createElement('div');
+  listAlerts.className = 'packs-catalogue-attention';
+  const managementContent = doc.createElement('div');
+  managementContent.className = 'packs-catalogue-health';
   const needsHost = doc.createElement('div');
   needsHost.setAttribute(PACKS_ROUTE_NEEDS_ATTR, '');
-  packsSection.appendChild(needsHost);
+  const signInsHost = doc.createElement('div');
+  signInsHost.className = 'packs-route-sign-ins';
+  let showingCatalogue = false;
+  let authenticationNeedsReview = opts.initialWorklistReturn !== undefined;
   let needsOpen = false;
   /** D-321 W2 — the latest needs, for a pack page's "Packs it uses". */
   let latestNeeds: readonly PackNeed[] = [];
@@ -649,24 +701,48 @@ export const bootstrapPacksRoute = (
   };
   const worklist = opts.reconnectWorklistCaller || opts.authenticationRepairsCaller ? createReconnectWorklistPanel({ document: doc,
     attentionLabel: 'Sign-ins and permissions',
+    onAttentionChange: (needsAttention) => {
+      authenticationNeedsReview = needsAttention;
+      placeWorklists();
+    },
     ...(opts.reconnectWorklistCaller ? { call: opts.reconnectWorklistCaller } : {}),
     ...(opts.authenticationRepairsCaller ? { repairs: opts.authenticationRepairsCaller } : {}),
     ...(opts.authenticationAccessCaller ? { verify: opts.authenticationAccessCaller } : {}),
     ...(opts.onWorklistReconnect ? { onReconnect: opts.onWorklistReconnect } : {}),
     ...(opts.initialWorklistReturn ? { returned: opts.initialWorklistReturn } : {}) }) : null;
-  if (worklist) {
-    const host = doc.createElement('div');
-    host.className = 'packs-route-sign-ins';
-    packsSection.appendChild(host);
-    worklist.mount(host);
+  function placeWorklists(): void {
+    const place = (host: HTMLElement, parent: HTMLElement): void => {
+      if (host.parentElement === parent) return;
+      const focused = doc!.activeElement as HTMLElement | null;
+      const ownedFocus = focused !== null && host.contains(focused);
+      if (parent === managementContent && host.parentElement === listAlerts
+        && host.querySelector<HTMLDetailsElement>('details')?.open) {
+        const manage = headerActions.querySelector<HTMLButtonElement>(`[${PACKS_SURFACE_MANAGE_ATTR}]`);
+        if (manage?.getAttribute('aria-expanded') === 'false') manage.click();
+      }
+      parent.insertBefore(host, parent === packsSection && packsHost.parentElement === parent ? packsHost : null);
+      if (ownedFocus) focused?.focus({ preventScroll: true });
+    };
+    place(needsHost, showingCatalogue ? listAlerts : packsSection);
+    if (worklist) place(signInsHost, showingCatalogue
+      ? authenticationNeedsReview ? listAlerts : managementContent
+      : packsSection);
   }
   const worklistUnsubs = opts.subscribe && worklist ? [
     opts.subscribe('pack_installed', () => { void worklist.refresh(); }),
     opts.subscribe('pack_uninstalled', () => { void worklist.refresh(); }),
   ] : [];
+  // D-410 slice 10 — how many of the owner's own settings stand apart from Recued's proposals: first in the list, where
+  // the owner sets them, read again each time the list shows once more, and when a pack is installed, updated or
+  // removed (an update can set a lift or a check aside; a removed pack's settings count nothing).
+  const ownerSettings = opts.ownerSettingsCountCaller !== undefined && opts.packsListCaller !== undefined
+    ? createOwnerSettingsLine(doc, opts.ownerSettingsCountCaller) : null;
+  const ownerSettingsUnsubs = opts.subscribe && ownerSettings ? [
+    opts.subscribe('pack_installed', () => { void ownerSettings.refresh(); }),
+    opts.subscribe('pack_uninstalled', () => { void ownerSettings.refresh(); }),
+  ] : [];
   if (opts.packsListCaller !== undefined) {
     const packsListCaller = opts.packsListCaller;
-    const packsHost = doc.createElement('div');
     packsSection.appendChild(packsHost);
     const initialPackAddress = opts.initialPackSlug === undefined
       ? packsListAddress()
@@ -827,6 +903,7 @@ export const bootstrapPacksRoute = (
           // The app view owns the result lifecycle: a task's returned output
           // replaces the launcher with a receipt/detail, and returning from a
           // successful write refreshes the open browse view.
+          ...(opts.openMonthlyRetainers ? { openMonthlyRetainers: opts.openMonthlyRetainers } : {}),
           ...(opts.openRunModal !== undefined
             ? { openRunModal: opts.openRunModal }
             : {}),
@@ -851,6 +928,13 @@ export const bootstrapPacksRoute = (
           ...(opts.ownerOperationDeleteCaller !== undefined
             ? { runOwnerOperationDelete: opts.ownerOperationDeleteCaller }
             : {}),
+          ...(opts.ownerOperationProveCaller !== undefined
+            ? { runOwnerOperationProve: opts.ownerOperationProveCaller }
+            : {}),
+          ...(opts.ownerOperationProofsCaller !== undefined
+            ? { runOwnerOperationProofs: opts.ownerOperationProofsCaller }
+            : {}),
+          ...(opts.ownerChecksRpc !== undefined ? { runOwnerChecks: opts.ownerChecksRpc } : {}),
           ...(opts.localToolsListCaller !== undefined
             ? { runCliReachabilityList: opts.localToolsListCaller }
             : {}),
@@ -884,10 +968,25 @@ export const bootstrapPacksRoute = (
       ...(opts.initialPackSlug !== undefined
         ? { initialSlug: opts.initialPackSlug }
         : {}),
-      onNavigate: syncPacksHash,
+      // Back on the list, its count is read again: the owner may have changed a setting on the pack's page.
+      onNavigate: (slug) => {
+        syncPacksHash(slug);
+        if (slug === null) void ownerSettings?.refresh();
+      },
       // The Add-by-slug/URL affordance needs a resolve-capable host.
       enableAdd: opts.packsResolveCaller !== undefined,
+      headerActions,
+      listAlerts,
+      ...(worklist ? { managementContent } : {}),
+      onCatalogueChange: (showing) => {
+        showingCatalogue = showing;
+        routeRoot.toggleAttribute?.('data-packs-catalogue', showing);
+        subtitle.hidden = showing;
+        placeWorklists();
+      },
+      ...(ownerSettings !== null ? { listLine: ownerSettings.element } : {}),
     });
+    void ownerSettings?.refresh();
   } else {
     appendUnavailable(
       doc,
@@ -896,6 +995,8 @@ export const bootstrapPacksRoute = (
     );
   }
   routeRoot.appendChild(packsSection);
+  placeWorklists();
+  worklist?.mount(signInsHost);
 
   // No second section — the roster-wide "Local tools" grid is retired (header
   // note). Per-pack cli reachability lives in the detail's ACCESS section; the
@@ -970,6 +1071,7 @@ export const bootstrapPacksRoute = (
       if (disposed) return;
       disposed = true;
       worklist?.dispose(); for (const unsubscribe of worklistUnsubs) unsubscribe();
+      ownerSettings?.dispose(); for (const unsubscribe of ownerSettingsUnsubs) unsubscribe();
       // Reverse of construction: Packs surface → cli grant dialog. The surface
       // owns BOTH the browse list + the detail panel, so disposing it tears both
       // down (don't also dispose `packs` — double-dispose).

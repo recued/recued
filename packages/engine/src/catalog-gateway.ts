@@ -96,6 +96,101 @@ import {
   recordsPrincipalFromExecutionSource,
   CONNECTION_NOT_ADMITTED_DETAIL,
   chainMayStandIn,
+  aiAutomationOf,
+  authorAlwaysOf,
+  gridAdmission,
+  operationTermsOf,
+  // D-410 slice 12e, its fourth part — the terms that hold for this call.
+  termsForCall,
+  // D-410 slice 2 — the tripwires, read as the gate reads an op; and the ledger of what a run nobody watched made.
+  operationTripwireOf,
+  runNobodyWatches,
+  ledgerStampsFor,
+  // D-410 slice 6 — reach at the gate: an AI automation reads only its reach, and the sender's own records.
+  AI_AUTOMATION_REACH_REFUSALS,
+  aiAutomationTurnReachOf,
+  decideAiAutomationRead,
+  senderRecordsOnly,
+  type AiAutomationReadDecision,
+  reviewedEachTime,
+  RISK_TIER_RANK,
+  type AdmissionDecision,
+  // D-410 slice 1c — the checks Recued writes for an op's terms, against the record a call settles.
+  checkCallAgainstRecord,
+  argAtPath,
+  recipeCodeForRpcRefusal,
+  termsCheckedAgainstRecords,
+  // D-410 part 5c — Make a booking's time must be free.
+  bookingFreeTimePlan,
+  bookingFreeTimeRefusal,
+  bookingTermRecord,
+  recuedBookingFreeTime,
+  type OpTermDeclaration,
+  type OpTermRefusal,
+  // D-410 slice 8 — Recued's own ledger of payouts.
+  payeeKeyOf,
+  payeeLabelOf,
+  payoutDifferences,
+  payoutFactsOf,
+  payoutReadBackArgs,
+  payoutReadBackOf,
+  payoutStillPays,
+  aiAutomationAskRows,
+  payoutSumsPieces,
+  payoutTermsOf,
+  type OpReadBack,
+  type PayoutLedgerEntry,
+  // D-410 slice 12a, step 1 — the stop list holds outreach back (Purpose, §3.2).
+  stopListRefusalOf,
+  // D-410 slice 9 — the owner's two lifts.
+  counterpartyOf,
+  decidePayoutLift,
+  opLiftChecksOf,
+  opLiftTermsHash,
+  ownerLiftHolds,
+  settlesLedgerRefOf,
+  type GatewayLiftAudit,
+  type OpLiftLevel,
+  type OwnerOpLift,
+  type PayoutLedgerTerm,
+  type PayoutLiftFacts,
+  // D-410 ruling 16 — the owner's own checks.
+  causesOfRecuedRecordChecks,
+  checkCallAgainstRecordPast,
+  ownerCheckCannotVerdict,
+  ownerCheckCompares,
+  ownerCheckDefinitionHash,
+  recuedRecordChecksOfTerms,
+  ownerCheckMadeByRunVerdict,
+  ownerCheckNoLedgerVerdict,
+  ownerCheckRefusal,
+  ownerCheckSourceKey,
+  ownerCheckUnreadableRowVerdict,
+  ownerCheckUsedVerdict,
+  ownerCheckVerdict,
+  readLedgerRefOf,
+  readOwnerChecks,
+  recuedRecordCheckOf,
+  type GatewayOwnerChecksAudit,
+  type OpTermRefusalCause,
+  type OwnerCheck,
+  type OwnerCheckRead,
+  type OwnerCheckSourceRead,
+  type OwnerCheckVerdict,
+  // D-410 ruling 16, part 5c — a colleague's yes.
+  isOneOfAddresses,
+  OWNER_CHECK_PERSON_HOURS,
+  ownerCheckPersonCannotAskVerdict,
+  ownerCheckPersonDeclinedVerdict,
+  ownerCheckPersonExpiredVerdict,
+  ownerCheckPersonWithdrawnVerdict,
+  ownerCheckPersonActionRows,
+  type OwnerCheckPersonAnswer,
+  type OwnerCheckPersonHold,
+  type OwnerCheckAiConfirmation,
+  ownerCheckRecordOf,
+  ownerCheckChains,
+  ownerCheckFallsThrough,
 } from '@recued/contracts';
 // D-217 § 9.8 — the walk's plan lives in `@recued/ingredients` (the sequencer
 // that drives it is the connection adapter). engine → ingredients is the
@@ -352,8 +447,12 @@ const auditBase = (
   ...(call.surface_kind ? { surface_kind: call.surface_kind } : {}),
   ...(ctx.recipe?.recipe_id ? { recipe_id: ctx.recipe.recipe_id } : {}),
   ...(stepMeta?.step_id ? { step_id: stepMeta.step_id } : {}),
+  // D-410 ruling 22, step 3a — its chain, on every row: who let its held actions through is kept by it.
+  ...((ctx.run_id ?? ctx.ownerCheckHoldId) !== undefined ? { chain_id: (ctx.run_id ?? ctx.ownerCheckHoldId)! } : {}),
   ...auditSourceFields(ctx),
   ...(canonicalArgHashHex !== undefined ? { canonical_arg_hash: canonicalArgHashHex } : {}),
+  // D-410 slice 1a — inside an AI automation, the grid decision that decided this call (§8).
+  ...(resolution.grid !== undefined ? { grid: resolution.grid } : {}),
 });
 
 /** A thrown gateway error that keeps its own step code. The step runner reads
@@ -2442,6 +2541,682 @@ const PLATFORM_RECORD_FAILURE_MODES: Readonly<Record<PlatformRecordIdError['code
   PLATFORM_ID_CONNECTION_REQUIRED: 'platform_record_connection_required',
 };
 
+/** D-410 slice 1c — what a check read returned: the record, none, or why Recued could not read it. A read that asks
+ *  first, is not granted, or fails is unreadable, never empty: the check cannot vouch for what it did not read. */
+type CheckRead = { readonly found: true; readonly record: unknown } | { readonly found: false } | { readonly unreadable: string };
+
+/** D-410 slice 1c — one of the pack's own reads, made by Recued to check a call (§3.4, 10): fresh (a cached read once
+ *  answered a check-then-write with an earlier run's view, `steps.ts`), through the same gate and connection as any
+ *  read, so it needs the same grant, and kept apart from the run's own reads (the learner never counts it as a record
+ *  the run found). */
+/** D-410 slice 8 — the options of each read Recued makes itself to check a call, marked here and nowhere else, so no
+ *  recipe or model can pass a read off as one. Such a read is not the AI's: what it returns never reaches the turn,
+ *  only the comparison (§3.4, 10). So an AI automation's own gates, its reach (§6) and its grid with its pause, do not
+ *  hold it, as they would hold a read its turn made: they hold the call being checked. */
+const TERM_CHECK_READS = new WeakSet<object>();
+
+/** D-410 part 5c, step 3b — A CASE'S BOOKING, DECIDED AT ITS CASE (`case.book`; the owner's ruling, 2026-12-08:
+ *  *"Through the grid"*). Its automation's grid decided the call where its case made it: its cell, its terms, its
+ *  rehearsal and its limits, and the owner's answer when it asked. The host that ran it marks the options of the one
+ *  call it decided, by its op and the hash of its arguments, and nothing else marks them: the options are this
+ *  module's own objects, so no recipe or model can pass a call off as one. Here the mark answers the gate's own cell
+ *  for that call alone, so it is not asked twice. What only the app's op carries still stands: a refusal (a pause, the
+ *  case held), and the owner's and its pack's own word for the op (their rank, their "ask every time", a review its
+ *  lift needs, a tripwire), which asks once more (§3.4, 7). */
+const CASE_BOOKINGS = new WeakMap<object, { readonly operation_id: string; readonly args_hash: string | undefined }>();
+
+/** The options a case's booking call runs with, marked for that call: its op (`<publisher>/<pack>.<op>`), and its
+ *  arguments as they are sent. */
+export const aiAutomationCaseBookingOptions = (call: {
+  readonly operation_id: string; readonly args: Record<string, unknown>;
+}): StepOptions => {
+  const options: StepOptions = { cache: 'fresh' };
+  CASE_BOOKINGS.set(options, { operation_id: call.operation_id, args_hash: auditCanonicalArgHash(call.args, undefined) });
+  return options;
+};
+
+/** Whether these options mark this very call as a case's booking its automation decided. */
+const caseBookingDecided = (
+  options: StepOptions | undefined, operation_id: string, args: Record<string, unknown>,
+): boolean => {
+  const marked = options === undefined ? undefined : CASE_BOOKINGS.get(options);
+  if (marked === undefined || marked.operation_id !== operation_id) return false;
+  const args_hash = auditCanonicalArgHash(args, undefined);
+  return args_hash !== undefined && marked.args_hash === args_hash;
+};
+
+const readForTermCheck = async (
+  ctx: ExecutionContext, manifest: IngredientManifest, slug: string, connectionName: string,
+  readKey: string, readArgs: Record<string, unknown>, stepMeta: StepMeta | undefined,
+): Promise<CheckRead> => {
+  if (manifest.operations?.[readKey]?.risk_tier !== 'read') {
+    return { unreadable: `'${readKey}' is not one of its pack's reads` };
+  }
+  try {
+    const options: StepOptions = { cache: 'fresh' };
+    TERM_CHECK_READS.add(options);
+    const record = await runCatalogOperationInner(
+      ctx, manifest, slug, { operation: readKey, args: readArgs, connection: connectionName }, connectionName,
+      undefined, options, stepMeta,
+    );
+    return record === undefined || record === null ? { found: false }
+      : { found: true, record: bookingTermRecord(manifest.operations[readKey].operation_id, record) };
+  } catch (error) {
+    if (error instanceof PreflightRequiredSignal || isPreflightRequiredSignal(error)) {
+      return { unreadable: `reading it asks first ('${readKey}')` };
+    }
+    const code = error !== null && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+    const status = error !== null && typeof error === 'object' ? (error as { status?: unknown }).status : undefined;
+    // D-410 slice 8 — a vendor's 404 reaches here as the connection adapter's `API_NOT_FOUND`: there is no such record.
+    if (code === 'NOT_FOUND' || code === 'API_NOT_FOUND' || status === 404
+      || (typeof code === 'string' && recipeCodeForRpcRefusal(code, status) === 'NOT_FOUND')) return { found: false };
+    return { unreadable: error instanceof Error && error.message.length > 0 ? error.message : String(error) };
+  }
+};
+
+/** D-410 slice 1c — the call's arguments a read is made with, by the author's map (read argument → call argument). */
+const checkReadArgs = (map: Readonly<Record<string, string>>, args: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(map).flatMap(([readArg, callArg]) => {
+    const value = argAtPath(args, callArg);
+    return value === undefined ? [] : [[readArg, value]];
+  }));
+
+/** D-410 part 5c — MAKE A BOOKING'S TIME IS FREE (§7.5). Before a booking is made or moved, the vendor's free times for
+ *  the time asked are read fresh, through the pack's own read, as the record checks read theirs, and a time not among
+ *  them is refused before any cell or ask, whoever calls. A move's event type is the booking's, read before the call by
+ *  its Prepared elsewhere. A call that books past the free times on purpose (Acuity's `admin`) is not checked for the
+ *  owner, and refused for an AI automation. A pack whose own terms replaced Recued's Make a booking is not checked. */
+const refusalByFreeTime = async (
+  ctx: ExecutionContext, manifest: IngredientManifest, slug: string, connectionName: string, operationId: string,
+  terms: readonly OpTermDeclaration[] | undefined, args: Record<string, unknown>, stepMeta: StepMeta | undefined,
+  preparedReads: ReadonlyMap<OpTermDeclaration, unknown>,
+): Promise<OpTermRefusal | undefined> => {
+  const read = recuedBookingFreeTime(operationId);
+  const declaration = (terms ?? []).find((each) => each.term === 'make_booking');
+  if (read === undefined || declaration === undefined) return undefined;
+  const plan = bookingFreeTimePlan({
+    read, args, now: Date.now(), automation: aiAutomationOf(ctx.execution_source) !== undefined,
+    ...(preparedReads.has(declaration) ? { prepared: preparedReads.get(declaration) } : {}),
+  });
+  if ('skip' in plan) return undefined;
+  if ('refusal' in plan) return plan.refusal;
+  const listed = await readForTermCheck(ctx, manifest, slug, connectionName, read.op, { ...plan.args }, stepMeta);
+  return bookingFreeTimeRefusal({ read, at: plan.at, listed });
+};
+
+/** D-410 slice 1c — the first refusal the op's terms give this call, or undefined when it contradicts no record. Each
+ *  term with a Settles read reads its record, and its Prepared elsewhere read when it declares one, then Recued's own
+ *  comparisons decide (`checkCallAgainstRecord`). */
+const refusalAgainstRecords = async (
+  ctx: ExecutionContext, manifest: IngredientManifest, slug: string, connectionName: string,
+  checked: readonly OpTermDeclaration[], args: Record<string, unknown>, stepMeta: StepMeta | undefined,
+  prepared_reads?: Map<OpTermDeclaration, unknown>,
+  caseCounterparty?: string,
+  /** D-410 ruling 16 — the refusals of Recued's checks the owner turned off or put their own in place of (§3.8), each
+   *  kept in `passedOver` instead of refusing. */
+  off: ReadonlySet<OpTermRefusalCause> = new Set(),
+  passedOver: OpTermRefusal[] = [],
+): Promise<OpTermRefusal | undefined> => {
+  for (const declaration of checked) {
+    const read = declaration.settles!.read!;
+    const prepared = declaration.prepared_elsewhere === undefined ? undefined
+      : await readForTermCheck(ctx, manifest, slug, connectionName, declaration.prepared_elsewhere.op,
+        checkReadArgs(declaration.prepared_elsewhere.args, args), stepMeta);
+    // The roles the call does not carry come from that read: when it cannot be read, nothing can be compared.
+    if (prepared !== undefined && !('record' in prepared)) {
+      const refusal = checkCallAgainstRecord({ declaration, args,
+        settled: { unreadable: 'unreadable' in prepared ? prepared.unreadable : 'what the call is for was not found' } });
+      if (refusal !== undefined) return refusal;
+      continue;
+    }
+    // D-410 slice 8 — kept for the ledger of payouts, which reads a payout's payee and amount from it after the call.
+    if (prepared !== undefined && 'record' in prepared) prepared_reads?.set(declaration, prepared.record);
+    const settled = await readForTermCheck(ctx, manifest, slug, connectionName, read.op, checkReadArgs(read.args, args), stepMeta);
+    const past = checkCallAgainstRecordPast({
+      declaration, args, settled,
+      // D-410 slice 8 (rule 11) — in a case, a record acted on for a person must be the case's sender's.
+      ...(caseCounterparty !== undefined && declaration.counterparty?.kind === 'person' ? { caseCounterparty } : {}),
+      ...(prepared !== undefined && 'record' in prepared ? { prepared: prepared.record } : {}),
+    }, off);
+    passedOver.push(...past.passedOver.map((refusal) => withRecordsPlace(refusal, manifest)));
+    if (past.refusal !== undefined) return withRecordsPlace(past.refusal, manifest);
+  }
+  return undefined;
+};
+
+/** D-410 ruling 16 — THE OWNER'S OWN CHECKS, for one call (§3.8): each read from its source, fresh, through the gate as
+ *  Recued's own check reads are (`readForTermCheck`, on the source's pack and connection), and compared by Recued. The
+ *  first that does not vouch refuses the call, before any ask (§3.4, 11). A piece of evidence a run nobody watched made
+ *  or changed vouches for nothing, and one another action used is refused here, before the owner is asked; it is bound
+ *  to this action only just before the action runs (`evidence`). A row that cannot be read as a check refuses. */
+const refusalByOwnerChecks = async (
+  ctx: ExecutionContext, manifest: IngredientManifest, slug: string, connectionName: string, operation_id: string,
+  checks: { readonly checks: readonly OwnerCheck[]; readonly unreadable: readonly string[] },
+  terms: readonly OpTermDeclaration[] | undefined, args: Record<string, unknown>, stepMeta: StepMeta | undefined,
+  action: string,
+  ran: Array<{ check_id: string; name?: string; kind?: 'op' | 'mail_fact' | 'recipe' | 'person'; passed: boolean;
+    evidence_id?: string; tested?: true }>,
+  evidence: Array<{ source: string; evidence_id: string; check: OwnerCheck }>,
+  /** D-410 ruling 16, part 5c — the colleague's yes the call waits for, when no check refused it: the caller holds it. */
+  held: OwnerCheckPersonHold[],
+  /** D-410 ruling 18 — each check that vouched, with what it read, for the AI's second confirmation. */
+  vouched: Array<{ readonly check: OwnerCheck; readonly record?: unknown }> = [],
+): Promise<OpTermRefusal | undefined> => {
+  // D-410 ruling 16, part 3 — whether a check's test stands for its definition as it is now: only then does it vouch.
+  const tested = (check: OwnerCheck): boolean => {
+    try { return ctx.ownerCheckTested?.(slug, operation_id, check.check_id, ownerCheckDefinitionHash(check)) === true; } catch { return false; }
+  };
+  const from = (terms ?? []).map((declaration) => declaration.settles?.from).find((source) => source !== undefined);
+  const recordValue = from !== undefined && 'arg' in from ? argAtPath(args, from.arg) : undefined;
+  const record_id = typeof recordValue === 'string' || typeof recordValue === 'number' ? String(recordValue) : undefined;
+  const refuse = (check: OwnerCheck, verdict: Extract<OwnerCheckVerdict, { passed: false }>): OpTermRefusal =>
+    ownerCheckRefusal({ check, verdict, terms, ...(record_id !== undefined ? { record_id } : {}) });
+  for (const check_id of checks.unreadable) {
+    ran.push({ check_id, passed: false });
+    return refuse({ check_id, name: check_id, ingredient_id: slug, operation_id, terms_hash: '' },
+      ownerCheckUnreadableRowVerdict(check_id));
+  }
+  // D-410 ruling 16, part 2 — whom the call is for, so nobody vouches for an action toward themselves.
+  const counterparty = (terms ?? []).flatMap((declaration) => (declaration.counterparty?.from ?? [])
+    .flatMap((from) => ('arg' in from ? [argAtPath(args, from.arg)] : [])))
+    .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number').map(String);
+  // D-410 ruling 21 — the owner's checks as fallback chains (`ownerCheckChains`): one that cannot be read as a chain
+  // refuses, as a row that cannot be read as a check does.
+  const { chains, broken } = ownerCheckChains(checks.checks);
+  for (const check_id of broken) {
+    ran.push({ check_id, passed: false });
+    return refuse({ check_id, name: check_id, ingredient_id: slug, operation_id, terms_hash: '' },
+      ownerCheckUnreadableRowVerdict(check_id));
+  }
+  /** One check that reads, read and compared: its verdict, kept in `ran`, and on a pass its evidence and record. */
+  const judge = async (
+    check: OwnerCheck, source: Exclude<NonNullable<OwnerCheck['source']>, { kind: 'person' }>,
+  ): Promise<OwnerCheckVerdict> => {
+    // D-410 ruling 16, part 2 — evidence that is not a pack's read (a mail fact) is read by the host, each piece with
+    // why it cannot vouch if it cannot. The newest piece that matches the call, can vouch and no other action used,
+    // vouches; when none does, the first reason met is the refusal.
+    if (source.kind !== 'op') {
+      const key = ownerCheckSourceKey(source, '');
+      let read: OwnerCheckSourceRead;
+      try {
+        read = ctx.readOwnerCheckSource === undefined
+          ? { unreadable: source.kind === 'mail_fact' ? 'this server reads no mail facts' : 'this server runs no recipe for a check' }
+          : await ctx.readOwnerCheckSource({ source, args, counterparty, compares: ownerCheckCompares(check) });
+      } catch (error) {
+        read = { unreadable: error instanceof Error && error.message.length > 0 ? error.message : String(error) };
+      }
+      let verdict: OwnerCheckVerdict | undefined;
+      let first: Extract<OwnerCheckVerdict, { passed: false }> | undefined;
+      let vouchedRecord: unknown;
+      if ('unreadable' in read) verdict = ownerCheckVerdict({ check, args, read, now: Date.now() });
+      else {
+        for (const piece of read.pieces) {
+          if (piece.cannot !== undefined) { first ??= ownerCheckCannotVerdict(check, piece.cannot); continue; }
+          const matched = ownerCheckVerdict({ check, args, read: { found: true, record: piece.record }, now: Date.now(),
+            ...(piece.evidence_id !== undefined ? { evidence_id: piece.evidence_id } : {}) });
+          if (!matched.passed) { first ??= matched; continue; }
+          // D-410 ruling 16, part 5 — a piece names itself (a mail fact), or the check's path into its record does (a
+          // recipe's output). A check that may vouch at every read names none, and is bound to nothing.
+          const evidenceId = piece.evidence_id ?? matched.evidence_id;
+          if (evidenceId === undefined) { verdict = matched; vouchedRecord = piece.record; break; }
+          if (ctx.ownerCheckEvidence === undefined) { first ??= ownerCheckNoLedgerVerdict(check); continue; }
+          let used = true;
+          try { used = ctx.ownerCheckEvidence.usedByAnother({ source: key, evidence_id: evidenceId, action }); } catch { used = true; }
+          if (used) { first ??= ownerCheckUsedVerdict(check); continue; }
+          verdict = matched;
+          vouchedRecord = piece.record;
+          evidence.push({ source: key, evidence_id: evidenceId, check });
+          break;
+        }
+        verdict ??= first ?? ownerCheckVerdict({ check, args, read: { found: false }, now: Date.now() });
+      }
+      ran.push({ check_id: check.check_id, name: check.name, ...(check.source !== undefined ? { kind: check.source.kind } : {}),
+      passed: verdict.passed,
+        ...(verdict.passed && verdict.evidence_id !== undefined ? { evidence_id: verdict.evidence_id } : {}),
+        ...(verdict.passed && tested(check) ? { tested: true as const } : {}) });
+      if (verdict.passed) {
+        const shown = ownerCheckRecordOf(check, vouchedRecord);
+        vouched.push({ check, ...(shown !== undefined ? { record: shown } : {}) });
+      }
+      return verdict;
+    }
+    const sourceManifest = source.ingredient_id === slug ? manifest : ctx.manifestGetter?.(source.ingredient_id) ?? null;
+    const connection = source.connection ?? (source.ingredient_id === slug ? connectionName : '');
+    const read: OwnerCheckRead = sourceManifest === null
+      ? { unreadable: `its source, ${source.ingredient_id}, is not installed` }
+      : await readForTermCheck(ctx, sourceManifest, source.ingredient_id, connection, source.operation,
+        checkReadArgs(source.args, args), stepMeta);
+    let verdict: OwnerCheckVerdict = ownerCheckVerdict({ check, args, read, now: Date.now() });
+    if (verdict.passed && verdict.evidence_id !== undefined) {
+      const key = ownerCheckSourceKey(source, connection);
+      // Nothing Recued made vouches: a record a run nobody watched made or changed, as the record ledger keys it.
+      const ref = sourceManifest === null ? undefined
+        : readLedgerRefOf({ manifest: sourceManifest, readOp: source.operation, id: verdict.evidence_id,
+          ...(connection.length > 0 ? { connection } : {}) });
+      let madeByRun = false;
+      try { madeByRun = ref !== undefined && ctx.recordFromUnwatchedRun?.(ref) === true; } catch { madeByRun = true; }
+      if (madeByRun) verdict = ownerCheckMadeByRunVerdict(check);
+      else if (ctx.ownerCheckEvidence === undefined) verdict = ownerCheckNoLedgerVerdict(check);
+      else {
+        let used = true;
+        try { used = ctx.ownerCheckEvidence.usedByAnother({ source: key, evidence_id: verdict.evidence_id, action }); } catch { used = true; }
+        if (used) verdict = ownerCheckUsedVerdict(check);
+        else evidence.push({ source: key, evidence_id: verdict.evidence_id, check });
+      }
+    }
+    ran.push({ check_id: check.check_id, name: check.name, ...(check.source !== undefined ? { kind: check.source.kind } : {}),
+      passed: verdict.passed,
+      ...(verdict.passed && verdict.evidence_id !== undefined ? { evidence_id: verdict.evidence_id } : {}),
+      ...(verdict.passed && tested(check) ? { tested: true as const } : {}) });
+    if (verdict.passed) {
+      const shown = 'record' in read ? ownerCheckRecordOf(check, read.record) : undefined;
+      vouched.push({ check, ...(shown !== undefined ? { record: shown } : {}) });
+    }
+    return verdict;
+  };
+  // D-410 ruling 16, part 5c — a colleague's yes is asked for last: a call another check refuses is never put to them.
+  const persons: OwnerCheck[] = [];
+  for (const chain of chains) {
+    let fell: { readonly check: OwnerCheck; readonly verdict: Extract<OwnerCheckVerdict, { passed: false }> } | undefined;
+    let settled = false;
+    for (const check of chain) {
+      const source = check.source;
+      // Recued's checks turned off, with nothing in their place: nothing to read.
+      if (source === undefined) { settled = true; break; }
+      if (source.kind === 'person') { persons.push(check); settled = true; break; }
+      const verdict = await judge(check, source);
+      if (verdict.passed) { settled = true; break; }
+      // D-410 ruling 21 — only nothing found, or nothing read, falls through to the chain's next check; evidence that
+      // is there and does not vouch ends the chain, before any weaker evidence is tried.
+      if (!ownerCheckFallsThrough(verdict)) return refuse(check, verdict);
+      fell ??= { check, verdict };
+    }
+    // Nothing in the chain vouched: refused for its first check's reason.
+    if (!settled && fell !== undefined) return refuse(fell.check, fell.verdict);
+  }
+  // D-410 ruling 16, part 5c — A COLLEAGUE'S YES (§3.8): the host keeps their answers, by the action they are for. A
+  // yes vouches for this action, once; a no refuses it, as no answer in time does; none yet holds the call, which waits
+  // for it as for a peer's answer. ⛔ Only in a run: a call outside one has no step to come back to, so it is refused.
+  for (const check of persons) {
+    const source = check.source;
+    if (source?.kind !== 'person') continue;
+    const hours = source.within_hours ?? OWNER_CHECK_PERSON_HOURS;
+    let verdict: OwnerCheckVerdict;
+    // D-410 ruling 22 — a run, or a call outside one that keeps a hold's id (the owner's own chat call), can wait.
+    if (ctx.ownerCheckPersons === undefined || (ctx.run_id === undefined && ctx.ownerCheckHoldId === undefined)) {
+      verdict = ownerCheckPersonCannotAskVerdict(check);
+    }
+    else {
+      let answer: OwnerCheckPersonAnswer | undefined;
+      let unreadable: string | undefined;
+      try {
+        answer = ctx.ownerCheckPersons.answer({ ingredient_id: slug, operation_id, connection_name: connectionName,
+          check_id: check.check_id, action });
+      } catch (error) {
+        unreadable = error instanceof Error && error.message.length > 0 ? error.message : String(error);
+      }
+      if (answer === undefined) {
+        verdict = ownerCheckVerdict({ check, args, read: { unreadable: unreadable ?? 'its answers could not be read' }, now: Date.now() });
+      } else if (answer.state === 'none' || answer.state === 'pending') {
+        held.push({ ingredient_id: slug, operation_id, connection_name: connectionName, check_id: check.check_id,
+          name: check.name, from: [...source.from], within_hours: hours, action, counterparty: [...counterparty],
+          // Part 5c-2 — the action in words for the colleague's email: only what its terms name.
+          details: ownerCheckPersonActionRows({ terms, args, pack: manifest.name, operation: operation_id,
+            connection: connectionName }) });
+        return undefined;
+      } else if (answer.state === 'no') verdict = ownerCheckPersonDeclinedVerdict(check);
+      else if (answer.state === 'expired') verdict = ownerCheckPersonExpiredVerdict(check, hours);
+      // Part 5c-3 — the owner stopped waiting: refused, never answered in the colleague's place.
+      else if (answer.state === 'withdrawn') verdict = ownerCheckPersonWithdrawnVerdict(check);
+      // The host records only an answer from one of the people named, never one the action is for; the gate keeps its
+      // own word on both, as it does for a mail fact.
+      else if (!isOneOfAddresses(answer.by, source.from)) {
+        verdict = ownerCheckCannotVerdict(check, 'it was answered by someone it does not name');
+      } else if (counterparty.some((party) => isOneOfAddresses(party, [answer.by]))) {
+        verdict = ownerCheckCannotVerdict(check, 'the one who answered is the one this action is for');
+      } else if (ctx.ownerCheckEvidence === undefined) verdict = ownerCheckNoLedgerVerdict(check);
+      else {
+        const key = ownerCheckSourceKey(source, connectionName);
+        let used = true;
+        try { used = ctx.ownerCheckEvidence.usedByAnother({ source: key, evidence_id: answer.ask_id, action }); } catch { used = true; }
+        if (used) verdict = ownerCheckUsedVerdict(check);
+        else {
+          verdict = { passed: true, evidence_id: answer.ask_id };
+          evidence.push({ source: key, evidence_id: answer.ask_id, check });
+        }
+      }
+    }
+    ran.push({ check_id: check.check_id, name: check.name, ...(check.source !== undefined ? { kind: check.source.kind } : {}),
+      passed: verdict.passed,
+      ...(verdict.passed && verdict.evidence_id !== undefined ? { evidence_id: verdict.evidence_id } : {}),
+      ...(verdict.passed && tested(check) ? { tested: true as const } : {}) });
+    if (!verdict.passed) return refuse(check, verdict);
+    vouched.push({ check });
+  }
+  return undefined;
+};
+
+/** D-410 slice 8 — where the ledger of payouts says a refusal's record was read, when its pack declares no read-back. */
+const PAYOUT_LEDGER_READ = 'recued.payouts';
+
+/** D-410 slice 8 — does the vendor now show an earlier payout paid nothing (§3.4, 12)? Read again fresh through its
+ *  pack's read-back; one that cannot be read again is taken as still paying. */
+const paidNothingSince = async (
+  ctx: ExecutionContext, manifest: IngredientManifest, slug: string, connectionName: string,
+  readBack: OpReadBack | undefined, entry: PayoutLedgerEntry, stepMeta: StepMeta | undefined,
+): Promise<boolean> => {
+  if (readBack === undefined || entry.read_back_args === undefined || entry.read_back_op !== readBack.op) return false;
+  const again = await readForTermCheck(ctx, manifest, slug, connectionName, readBack.op, { ...entry.read_back_args }, stepMeta);
+  return 'record' in again && payoutReadBackOf(readBack, again.record).failed;
+};
+
+/** D-410 slice 8 — ONE PAYOUT PER RECORD (§3.6; §3.4, 10-12). A Pay out naming a record its vendor cannot show (no
+ *  Settles read: Stripe's `transfer_group`, Adyen's `reference`) is checked against Recued's own ledger of payouts:
+ *  refused when Recued paid that record to that payee already. Each earlier payout is read again at the vendor first,
+ *  so one that failed, was returned or was reversed since leaves the record open, and the same call then goes through.
+ *  A ledger that cannot be read vouches for nothing: refused as unreadable. */
+const refusalAgainstPayouts = async (
+  ctx: ExecutionContext, manifest: IngredientManifest, slug: string, connectionName: string,
+  terms: readonly OpTermDeclaration[] | undefined, args: Record<string, unknown>, stepMeta: StepMeta | undefined,
+): Promise<OpTermRefusal | undefined> => {
+  const ledger = ctx.payoutLedger;
+  if (ledger === undefined) return undefined;
+  for (const declaration of terms ?? []) {
+    if (declaration.term !== 'pay_out' || declaration.settles === undefined || declaration.settles.read !== undefined) continue;
+    const facts = payoutFactsOf(declaration, args);
+    if (facts?.settles === undefined) continue;
+    const { kind, id } = facts.settles;
+    const read_op = declaration.read_back?.op ?? PAYOUT_LEDGER_READ;
+    const payee_key = payeeKeyOf(facts.payee);
+    let earlier: readonly PayoutLedgerEntry[];
+    try {
+      earlier = ledger.forRecord({ catalog_slug: slug, connection: connectionName, settles_kind: kind, settles_id: id,
+        ...(payee_key !== undefined ? { payee_key } : {}) });
+    } catch (error) {
+      return { cause: 'record_unreadable', term: 'pay_out', record: { kind, id, read_op },
+        words: `Recued could not read its own payouts to check this ${kind}: ${error instanceof Error ? error.message : String(error)}.`,
+        fix: 'Try again once Recued\'s storage answers.' };
+    }
+    for (const entry of earlier.filter(payoutStillPays)) {
+      if (await paidNothingSince(ctx, manifest, slug, connectionName, declaration.read_back, entry, stepMeta)) {
+        try { ledger.markFailed(entry.payout_id); } catch { /* read again next time */ }
+        continue;
+      }
+      return { cause: 'already_done', term: 'pay_out', record: { kind, id, read_op },
+        words: `Recued has paid this ${kind} to this payee already.`,
+        fix: `If that payout failed or was returned, it is read again at the vendor each time this is tried. To pay more, name a new ${kind} for the difference.` };
+    }
+  }
+  return undefined;
+};
+
+/** D-410 slice 8 — each Pay out and Refund that went through, read back from the vendor and kept in Recued's own
+ *  ledger (§3.6): what it paid, compared with what Recued checked (the call's arguments, and the Prepared elsewhere
+ *  read the record checks made). Never throws: the money has moved. The first one's outcome goes on the audit row. */
+const keepPayouts = async (
+  ctx: ExecutionContext, manifest: IngredientManifest, slug: string, connectionName: string,
+  terms: readonly OpTermDeclaration[] | undefined, args: Record<string, unknown>, returned: unknown,
+  prepared_reads: ReadonlyMap<OpTermDeclaration, unknown>, stepMeta: StepMeta | undefined, operation_id: string,
+  approvedByOwner = false,
+): Promise<GatewayCallAudit['payout']> => {
+  const ledger = ctx.payoutLedger;
+  if (ledger === undefined) return undefined;
+  let outcome: GatewayCallAudit['payout'];
+  for (const declaration of payoutTermsOf(terms)) {
+    try {
+      const facts = payoutFactsOf(declaration, args, prepared_reads.get(declaration));
+      if (facts === undefined) continue;
+      const readBack = declaration.read_back;
+      const readArgs = readBack === undefined ? undefined : payoutReadBackArgs(readBack, args, returned);
+      const read = readBack === undefined || readArgs === undefined ? undefined
+        : await readForTermCheck(ctx, manifest, slug, connectionName, readBack.op, { ...readArgs }, stepMeta);
+      const paid = readBack !== undefined && read !== undefined && 'record' in read ? payoutReadBackOf(readBack, read.record) : undefined;
+      const differs = paid === undefined ? [] : payoutDifferences(facts, paid);
+      const status = paid === undefined ? 'unread' : paid.failed ? 'failed' : differs.length > 0 ? 'differs' : 'paid';
+      // What the vendor paid is what the ledger counts, when it says: a refund that names no amount refunds what is left.
+      const amount = paid?.amount_minor ?? facts.amount_minor;
+      const currency = paid?.currency ?? facts.currency;
+      const payee_key = payeeKeyOf(facts.payee);
+      const payee_label = payeeLabelOf(facts.payee);
+      const turn = (ctx.execution_source as { ai_automation?: { automation_id?: unknown; case_id?: unknown } } | undefined)?.ai_automation;
+      const text = (value: unknown): string | undefined => (typeof value === 'string' && value.length > 0 ? value : undefined);
+      const automation_id = text(turn?.automation_id), case_id = text(turn?.case_id);
+      ledger.record({
+        operation_id, catalog_slug: slug, connection: connectionName, term: facts.term,
+        ...(payee_key !== undefined ? { payee_key } : {}),
+        ...(payee_label !== undefined ? { payee_label } : {}),
+        ...(amount !== undefined ? { amount_minor: amount.toString() } : {}),
+        ...(currency !== undefined ? { currency } : {}),
+        ...(facts.settles !== undefined ? { settles_kind: facts.settles.kind, settles_id: facts.settles.id } : {}),
+        status,
+        ...(differs.length > 0 ? { differs } : {}),
+        ...(readBack !== undefined && readArgs !== undefined ? { read_back_op: readBack.op, read_back_args: readArgs } : {}),
+        ...(ctx.run_id !== undefined ? { run_id: ctx.run_id } : {}),
+        ...(automation_id !== undefined ? { automation_id } : {}),
+        ...(case_id !== undefined ? { case_id } : {}),
+        actor: String(ctx.actor ?? ctx.execution_source?.actor ?? 'unknown'),
+        channel: String(ctx.execution_source?.channel ?? 'unknown'),
+        // D-410 slice 9 — an ask the owner answered: what the first lift knows a payee by (§3.6).
+        ...(approvedByOwner ? { approved_by_owner: true } : {}),
+      });
+      outcome ??= { status, ...(differs.length > 0 ? { differs } : {}) };
+    } catch { /* the ledger never fails a call that went out */ }
+  }
+  return outcome;
+};
+
+/** D-410 slice 9 — a payee's payment settings changed through Recued (§3.6: "payment details changed since the last
+ *  approved payout"): each Change payment settings term of a call that went through, for whom its Counterparty names,
+ *  and whether the owner approved it. Recued keeps that it happened, never the details. Never throws. */
+const keepPayeeChanges = (
+  ctx: ExecutionContext, slug: string, connectionName: string, terms: readonly OpTermDeclaration[] | undefined,
+  args: Record<string, unknown>, prepared_reads: ReadonlyMap<OpTermDeclaration, unknown>, operation_id: string,
+  byOwner: boolean,
+): void => {
+  const changed = ctx.payoutLedger?.payeeChanged;
+  if (changed === undefined) return;
+  for (const declaration of terms ?? []) {
+    if (declaration.term !== 'change_payment_settings') continue;
+    try {
+      const payee_key = payeeKeyOf(counterpartyOf(declaration, args, prepared_reads.get(declaration)));
+      if (payee_key === undefined) continue;
+      changed.call(ctx.payoutLedger, {
+        catalog_slug: slug, connection: connectionName, payee_key, operation_id, by_owner: byOwner,
+        ...(ctx.run_id !== undefined ? { run_id: ctx.run_id } : {}),
+      });
+    } catch { /* the ledger never fails a call that went through */ }
+  }
+};
+
+/** D-410 ruling 18 — THE AI'S SECOND CONFIRMATION (§3.8), for a call the owner's lift would open: each check that
+ *  vouched and that the owner asked it to confirm, in the order they ran. The first no, or the first with no answer at
+ *  all (no AI here, none reached, the owner's choice of 2026-12-05: "Ask you"), in words for the owner's ask; undefined
+ *  when every one confirmed, or none was asked to. Its yes adds nothing. */
+const aiConfirmationWithheld = async (
+  ctx: ExecutionContext, manifest: IngredientManifest, slug: string, operation_id: string, operationKey: string,
+  args: Record<string, unknown>, vouched: ReadonlyArray<{ readonly check: OwnerCheck; readonly record?: unknown }>,
+  /** D-410 ruling 22, step 3a — told the name of each check the AI confirmed, so its yes is kept with the lift. */
+  confirmed: string[] = [],
+): Promise<string | undefined> => {
+  const asked = vouched.filter((entry) => entry.check.ai_confirm !== undefined);
+  if (asked.length === 0) return undefined;
+  const spec = manifest.operations?.[operationKey] as { description?: unknown } | undefined;
+  const description = typeof spec?.description === 'string' ? spec.description : undefined;
+  // The email the run started from, by its trigger's event: its sender wrote it.
+  const payload = (ctx.stores?.context as { event?: { payload?: { slug?: unknown; record_id?: unknown } } } | undefined)
+    ?.event?.payload;
+  const email = typeof payload?.slug === 'string' && payload.slug !== '' && typeof payload.record_id === 'string'
+    && payload.record_id !== '' ? { slug: payload.slug, record_id: payload.record_id } : undefined;
+  for (const { check, record } of asked) {
+    let answer: OwnerCheckAiConfirmation;
+    if (ctx.ownerCheckAiConfirm === undefined) answer = { confirmed: false, because: 'this server has no AI to confirm it' };
+    else {
+      try {
+        answer = await ctx.ownerCheckAiConfirm({
+          check: { check_id: check.check_id, name: check.name,
+            ...(check.ai_confirm?.watch_for !== undefined ? { watch_for: check.ai_confirm.watch_for } : {}) },
+          action: { ingredient_id: slug, operation_id, ...(description !== undefined ? { description } : {}), args },
+          ...(record !== undefined ? { record } : {}),
+          ...(email !== undefined ? { email } : {}),
+        });
+      } catch {
+        answer = { confirmed: false, because: 'the AI could not be reached' };
+      }
+    }
+    if (answer?.confirmed !== true) {
+      const because = typeof (answer as { because?: unknown } | undefined)?.because === 'string'
+        ? (answer as { because: string }).because : 'it did not confirm the call';
+      return `Recued's AI did not confirm "${check.name}": ${because}.`;
+    }
+    confirmed.push(check.name);
+  }
+  return undefined;
+};
+
+/** D-410 slice 9 — THE OWNER'S LIFT, for one call (§3.4, 9; §3.6; ruling 11). A Pay out or Refund the owner lifted
+ *  stops asking every time for a call the lift opens: known (a payee they approved a payout to before, unchanged since,
+ *  for a record no run nobody watched made or changed, within the most they approved over a day and over 30 days), or,
+ *  on the second lift, vouched for by its record, read fresh from the vendor just before. Read after the refusals, for a
+ *  call still asking for its term alone. Undefined when the op has no lift to read for this call. */
+const ownerLiftFor = (
+  ctx: ExecutionContext, manifest: IngredientManifest, slug: string, connectionName: string, operation_id: string,
+  lift: OwnerOpLift | undefined, resolution: CatalogOperationResolution,
+  terms: readonly OpTermDeclaration[] | undefined, args: Record<string, unknown>,
+  prepared_reads: ReadonlyMap<OpTermDeclaration, unknown>, checked: readonly OpTermDeclaration[],
+  /** D-410 ruling 16 — the call runs on the owner's word: one of Recued's checks was passed over with no tested check
+   *  of the owner's in its place, or a check of the owner's own not yet tested let it through (§3.8); whether every
+   *  Recued check the op makes was replaced by a tested check of the owner's that vouched (part 3), so Recued's own
+   *  proof is not needed; and whether its record no longer vouches for its payee, since the payee check was passed
+   *  over. */
+  ownerChecks: { readonly onOwnerWord: boolean; readonly recuedCovered: boolean; readonly payeeUnchecked: boolean }
+    = { onOwnerWord: false, recuedCovered: false, payeeUnchecked: false },
+): GatewayLiftAudit | undefined => {
+  if (lift === undefined || resolution.verdict === 'deny') return undefined;
+  const reason = resolution.authorization_provenance.lift_reason;
+  if (reason !== 'term_pay_out' && reason !== 'term_refund') return undefined;
+  const found = opLiftChecksOf(terms);
+  if ('unavailable' in found) return { opened: false, because: found.unavailable.words };
+  // D-410 slice 9, part 2 — proven while its proof stands (`opProven`, the host's proofs): a lift chosen on evidence
+  // holds only then, and an action runs on evidence only then.
+  const terms_hash = opLiftTermsHash(terms);
+  let proven = false;
+  try { proven = ctx.opProven?.(slug, operation_id, terms_hash) === true; } catch { proven = false; }
+  // D-410 ruling 16, part 3 — or every Recued check it makes stands in tested checks of the owner's that vouched.
+  if (ownerChecks.recuedCovered) proven = true;
+  // D-410 ruling 16 — a call that ran past a check, or on one of the owner's own not yet tested, is on the owner's word.
+  if (ownerChecks.onOwnerWord) proven = false;
+  const holds = ownerLiftHolds(lift, { terms_hash, proven });
+  if (!holds.holds) return { opened: false, because: holds.because };
+  const automation = aiAutomationOf(ctx.execution_source);
+  const now = Date.now();
+  let opened: { readonly as: OpLiftLevel; readonly because: string } | undefined;
+  for (const declaration of payoutTermsOf(terms)) {
+    const facts = payoutFactsOf(declaration, args, prepared_reads.get(declaration));
+    const payee_key = payeeKeyOf(facts?.payee);
+    // A record it reads must be one no run nobody watched made or changed. The host's ledger says; without it, or
+    // when it cannot say, the record clears nothing.
+    let fromUnwatched = false;
+    if (declaration.settles?.read !== undefined) {
+      const ref = facts?.settles === undefined ? undefined
+        : settlesLedgerRefOf({ manifest, declaration, id: facts.settles.id, connection: connectionName });
+      try { fromUnwatched = ref === undefined || ctx.recordFromUnwatchedRun?.(ref) !== false; } catch { fromUnwatched = true; }
+    }
+    let ledgerFacts: PayoutLiftFacts | undefined;
+    if (payee_key !== undefined && facts?.currency !== undefined && ctx.payoutLedger?.liftFacts !== undefined) {
+      try {
+        ledgerFacts = ctx.payoutLedger.liftFacts({
+          term: declaration.term as PayoutLedgerTerm, catalog_slug: slug, connection: connectionName, payee_key,
+          currency: facts.currency, ...(automation !== undefined ? { automation_id: automation.automation_id } : {}), now,
+        });
+      } catch { ledgerFacts = undefined; }
+    }
+    const decision = decidePayoutLift(lift.level, {
+      term: declaration.term as PayoutLedgerTerm,
+      record: declaration.settles?.record ?? found.checks.record,
+      // A record whose payee check was passed over vouches for no payee (§3.8).
+      record_checked: checked.includes(declaration) && !ownerChecks.payeeUnchecked,
+      record_from_unwatched_run: fromUnwatched,
+      ...(payee_key !== undefined ? { payee_key } : {}),
+      ...(facts?.amount_minor !== undefined ? { amount_minor: facts.amount_minor } : {}),
+      ...(facts?.currency !== undefined ? { currency: facts.currency } : {}),
+      ...(ledgerFacts !== undefined ? { facts: ledgerFacts } : {}),
+    });
+    if (!decision.opens) return { opened: false, because: decision.because };
+    // An op paying two ways opens as the weaker of the two: vouched for, when either was.
+    if (opened === undefined || decision.as === 'vouched') opened = { as: decision.as, because: decision.because };
+  }
+  return opened === undefined ? undefined : { opened: true, as: opened.as, on: holds.on, because: opened.because };
+};
+
+/** D-410 slice 8, part 3 — the sums a Pay out or Refund inside an AI automation shows on its ask (§3.6; §17.2: "the
+ *  ranks, term, cell and sums on an ask ... go in rows the host writes, and in its text"): what was paid to its payee,
+ *  by its automation and in its case, over the last 24 hours and the last 30 days, as grid pieces, which the ask's
+ *  rows show (`aiAutomationAskRows`). Never decides anything, and never blocks a call: sums that cannot be read are
+ *  not shown. */
+const payoutSumsPiecesFor = (
+  ctx: ExecutionContext, terms: readonly OpTermDeclaration[] | undefined, args: Record<string, unknown>,
+  prepared_reads: ReadonlyMap<OpTermDeclaration, unknown>,
+  automation: { readonly automation_id?: string; readonly case_id?: string } | undefined,
+): string[] => {
+  const ledger = ctx.payoutLedger;
+  const declaration = payoutTermsOf(terms)[0];
+  if (ledger?.sums === undefined || automation === undefined || declaration === undefined) return [];
+  try {
+    const facts = payoutFactsOf(declaration, args, prepared_reads.get(declaration));
+    if (facts === undefined) return [];
+    const now = Date.now();
+    const payee_key = payeeKeyOf(facts.payee);
+    return payoutSumsPieces(facts.term, {
+      ...(payee_key !== undefined ? { payee: ledger.sums({ term: facts.term, payee_key }, now) } : {}),
+      ...(automation.automation_id !== undefined ? { automation: ledger.sums({ term: facts.term, automation_id: automation.automation_id }, now) } : {}),
+      ...(automation.case_id !== undefined ? { case: ledger.sums({ term: facts.term, case_id: automation.case_id }, now) } : {}),
+    });
+  } catch {
+    return [];
+  }
+};
+
+/** D-410 slice 8 — the case a call that acts on a record for a person is held to, and its sender (§3.4, 11: someone
+ *  else's order is refused before any ask): inside an AI automation's case, the host's (`aiAutomationCaseSender`), and
+ *  only once the sender's mail passed its sender check (§2). Slice 11 — and in a run that is no case's turn, the case
+ *  whose record started it (ruling 17; `aiAutomationRunCase`), on the same terms: a rule the owner set on a new task runs
+ *  for the stranger whose message made the task, so it is held as the case's own call is. Undefined outside a case, for
+ *  a case whose sender did not pass, when no checked term's counterparty is a person (a business account is no case's
+ *  sender), or when the host cannot say: such a call is checked as before, and asks. */
+const caseHeldTo = async (
+  ctx: ExecutionContext, checked: readonly OpTermDeclaration[],
+): Promise<{ readonly case_id: string; readonly sender: string } | undefined> => {
+  if (!checked.some((declaration) => declaration.counterparty?.kind === 'person')) return undefined;
+  const named = (sender: unknown): sender is string => typeof sender === 'string' && sender.trim() !== '';
+  const turn = aiAutomationOf(ctx.execution_source) as { readonly case_id?: unknown; readonly sender_passed?: unknown } | undefined;
+  try {
+    if (turn !== undefined) {
+      if (typeof turn.case_id !== 'string' || turn.sender_passed !== true) return undefined;
+      const sender = await ctx.aiAutomationCaseSender?.(turn.case_id);
+      return named(sender) ? { case_id: turn.case_id, sender } : undefined;
+    }
+    if (typeof ctx.run_id !== 'string' || ctx.run_id === '') return undefined;
+    const started = await ctx.aiAutomationRunCase?.(ctx.run_id);
+    return started !== undefined && named(started.sender) ? { case_id: started.case_id, sender: started.sender } : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** D-410 slice 1c — where the refused record is in Data, when the read that returned it is one of Recued's own
+ *  Records: the refusal's way back links there (§17.1). A vendor's record is fixed in the vendor's app. */
+const withRecordsPlace = (refusal: OpTermRefusal, manifest: IngredientManifest): OpTermRefusal => {
+  const binding = manifest.surfaces?.records?.executes?.[refusal.record.read_op];
+  if (!isRecordsExecutionBinding(binding)) return refusal;
+  return {
+    ...refusal,
+    record: {
+      ...refusal.record,
+      in_records: { publisher: binding.owner.publisher, pack_slug: binding.owner.pack_slug, entity: binding.entity },
+    },
+  };
+};
+
 /** Route a catalog-form ingredient call through the D-165 P0 gateway.
  *  Returns the executed call's result on `admit`; throws on `deny` (step
  *  fails) or `ask` (`PreflightRequiredSignal` → engine pause).
@@ -2508,6 +3283,30 @@ const catalogRecordIds = (result: unknown, path: readonly string[]): string[] =>
   const rows = path.length > 0 ? at(result, path) : result;
   const records = Array.isArray(rows) ? rows : [path.length > 0 ? at(result, path.slice(0, 1)) : result];
   return records.map(idOf).filter((id): id is string => id !== undefined);
+};
+
+/** D-410 slice 6 — a lookup's result with only the sender's own records at its records path (§6): a list filtered,
+ *  a single record kept only when it is the sender's. A result whose records path holds nothing is returned as it is:
+ *  it found no record. The rest of the result (a cursor, a count) is the vendor's, not a record. */
+const keepSenderRecords = (
+  result: unknown, path: readonly string[], read: Extract<AiAutomationReadDecision, { verdict: 'lookup' }>,
+): { result: unknown; dropped: number } => {
+  const replaced = (node: unknown, segments: readonly string[]): { node: unknown; dropped: number } => {
+    if (segments.length === 0) {
+      if (Array.isArray(node)) {
+        const kept = senderRecordsOnly(node, read.lookup, read.sender);
+        return { node: kept, dropped: node.length - kept.length };
+      }
+      if (node === null || node === undefined) return { node, dropped: 0 };
+      return senderRecordsOnly([node], read.lookup, read.sender).length === 1 ? { node, dropped: 0 } : { node: null, dropped: 1 };
+    }
+    if (node === null || typeof node !== 'object' || Array.isArray(node)) return { node, dropped: 0 };
+    const [head, ...rest] = segments;
+    const inner = replaced((node as Record<string, unknown>)[head!], rest);
+    return { node: { ...(node as Record<string, unknown>), [head!]: inner.node }, dropped: inner.dropped };
+  };
+  const out = replaced(result, path);
+  return { result: out.node, dropped: out.dropped };
 };
 
 const runCatalogOperationInner = async (
@@ -2735,6 +3534,42 @@ const runCatalogOperationInner = async (
   // Slice 4d.4. The tighten layer only ever restricts. An absent scan seam
   // leaves both layers unapplied; an absent actor skips only the legacy
   // actor-scoped tightening while the global owner row still resolves.
+  // D-410 slice 2 — a standing tripwire asks every time in a run nobody watches (§3.4, 6), read against the op's terms
+  // as the gate reads them, so Recued's own declarations for its Records ops answer theirs.
+  // D-410 slice 12e, its fourth part — all of them as an owner's check or lift was stamped with them (`opLiftTermsHash`),
+  // and this call decided by those that hold for it (`termsForCall`): Rental Book's contract update is Accept or sign
+  // only for a call that ends the tenancy.
+  const declaredTerms = operationTermsOf(manifest, call.operation_id);
+  const operationTerms = termsForCall(declaredTerms, originalArgs);
+  // D-410 ruling 16 — the evidence the owner's checks vouched with, bound to this action just before it runs; and the action, as a run's
+  // step tried again is the same one (a call with no run is one action each time it reaches the gate).
+  const ownerEvidence: Array<{ source: string; evidence_id: string; check: OwnerCheck }> = [];
+  let ownerCheckActionKey: string | undefined;
+  // D-410 ruling 22 — or a call held outside a run, by its hold's id: the same at every try, as a run's step is.
+  const ownerCheckAction = (): string => ownerCheckActionKey ??= (ctx.run_id ?? ctx.ownerCheckHoldId) !== undefined
+    ? [ctx.run_id ?? ctx.ownerCheckHoldId, stepMeta?.step_id ?? '', slug, call.operation_id, auditArgHash].join('|')
+    : `call|${globalThis.crypto.randomUUID()}`;
+  let ownerChecksAudit: GatewayOwnerChecksAudit | undefined;
+  const tripwireContext = {
+    ...(runNobodyWatches(ctx.execution_source) ? { unwatched: true } : {}),
+    ...(operationTerms !== undefined ? { operation_terms: operationTerms } : {}),
+  };
+  // D-410 slice 2 — in a run nobody watches, what a call that succeeded made or changed, for the ledger (§8, §15.6).
+  // After the call, never before: a call that failed made nothing. The host's throw changes no call.
+  const stampLedger = (args: unknown, result: unknown): void => {
+    if (ctx.recordLedger === undefined || !runNobodyWatches(ctx.execution_source)) return;
+    try {
+      const stamps = ledgerStampsFor({
+        manifest, operation: call.operation_id, args, result,
+        ...(operationTerms !== undefined ? { terms: operationTerms } : {}),
+        connection: connectionName,
+      });
+      if (stamps.length > 0) ctx.recordLedger(stamps);
+    } catch { /* the ledger never fails a call */ }
+  };
+  // D-410 slice 9 — set once the owner's lift opened this call (below, after the record checks): the resolver then takes
+  // away its term's asking every time, and nothing else.
+  let termLifted = false;
   const resolveBase = (
     candidate: OwnerOverridePolicy | undefined,
   ): CatalogOperationResolution => (
@@ -2750,6 +3585,8 @@ const runCatalogOperationInner = async (
           ...(manifest.default_policy ? { default_policy: manifest.default_policy } : {}),
           ...(candidate !== undefined ? { owner_override: candidate } : {}),
           ...(honorAuthoredNever ? { honor_authored_never: true } : {}),
+          ...tripwireContext,
+          ...(termLifted ? { term_lifted: true } : {}),
         })
       : resolveCatalogOperationPolicy({
           operations: manifest.operations ?? {},
@@ -2763,14 +3600,285 @@ const runCatalogOperationInner = async (
           ...(manifest.default_policy ? { default_policy: manifest.default_policy } : {}),
           ...(candidate !== undefined ? { owner_override: candidate } : {}),
           ...(honorAuthoredNever ? { honor_authored_never: true } : {}),
+          ...tripwireContext,
+          ...(termLifted ? { term_lifted: true } : {}),
         })
   );
   const resolveWithOwnerOverride = (
     candidate: OwnerOverridePolicy | undefined,
   ): CatalogOperationResolution => applyCatalogOverrideTightening(ctx, resolveBase(candidate), slug);
   // Kept apart so a refusal can say whether a rule on the Contracts page made it.
-  const baseResolution = resolveBase(ownerOverride);
-  const resolution = applyCatalogOverrideTightening(ctx, baseResolution, slug);
+  let baseResolution = resolveBase(ownerOverride);
+  let tightenedResolution = applyCatalogOverrideTightening(ctx, baseResolution, slug);
+  // D-410 slice 9 — what the owner's lift did for this call, for its audit rows (§8).
+  let liftAudit: GatewayLiftAudit | undefined;
+  /** D-410 ruling 18 — why the AI's second confirmation kept the lift closed, for the owner's ask. */
+  let aiWithheldReason: string | undefined;
+
+  // D-410 slice 1c — REFUSE BEFORE ASKING (§3.4, 11). A call that contradicts the record it settles (the wrong payee,
+  // more than is due, settled already, a condition the record fails) is refused here: before any cell, ask, standing
+  // permission or learning, whoever makes it, the owner's chat included. The record is read fresh each time, so the
+  // same call goes through once the owner fixes the record (rule 12), and no "do it anyway" exists. An op whose terms
+  // declare no Settles read is not checked; a call the access check already refused is not read for.
+  // D-410 slice 8 — the Prepared elsewhere reads the checks made, for the ledger of payouts after the call.
+  const preparedReads = new Map<OpTermDeclaration, unknown>();
+  if (tightenedResolution.verdict !== 'deny') {
+    const checked = termsCheckedAgainstRecords(operationTerms);
+    // D-410 ruling 16 — THE OWNER'S OWN CHECKS for this op (§3.8), read only for a call no access rule denied, and the
+    // Recued checks they turned off or stand in for, which hold only for the terms they were written for: a pack update
+    // brings Recued's checks back. A read Recued makes to check another call runs none of them (one check's source
+    // could be another's op, and back).
+    const ownerChecks = stepOptions !== undefined && TERM_CHECK_READS.has(stepOptions)
+      ? { checks: [], unreadable: [] }
+      : readOwnerChecks({ scan: ctx.contractScan, ingredient_id: slug, operation_id: qualifiedOpId });
+    const termsNow = opLiftTermsHash(declaredTerms);
+    const recuedChecksOff = causesOfRecuedRecordChecks(ownerChecks.checks
+      .filter((check) => check.terms_hash === termsNow).flatMap((check) => check.replaces ?? []));
+    // What Recued's checks the owner turned off would have refused, which this call ran past.
+    const passedOver: OpTermRefusal[] = [];
+    // D-410 slice 8 — and a Pay out naming a record its vendor cannot show is checked against Recued's own ledger of
+    // payouts: one record, paid once (§3.6).
+    const heldTo = checked.length > 0 ? await caseHeldTo(ctx, checked) : undefined;
+    let refusal = checked.length > 0
+      ? await refusalAgainstRecords(ctx, manifest, slug, connectionName, checked, originalArgs, stepMeta, preparedReads,
+        heldTo?.sender, recuedChecksOff, passedOver)
+      : undefined;
+    // D-410 part 5c — and a booking's time must be one of the vendor's free times (§7.5).
+    refusal ??= await refusalByFreeTime(ctx, manifest, slug, connectionName, qualifiedOpId, operationTerms, originalArgs,
+      stepMeta, preparedReads);
+    // D-410 slice 12a, step 1 — THE STOP LIST HOLDS (Purpose, §3.2): a message the op's terms declare outreach never goes
+    // to anyone on the owner's stop list, whoever sends it. Read after the record checks, so a counterparty their Prepared
+    // read names is known; a gate given no stop list refuses outreach rather than send it unchecked.
+    refusal ??= stopListRefusalOf(operationTerms, originalArgs, ctx.outreachStopListed,
+      (declaration) => preparedReads.get(declaration));
+    if (refusal === undefined) {
+      const ledgerRefusal = await refusalAgainstPayouts(ctx, manifest, slug, connectionName, operationTerms, originalArgs, stepMeta);
+      if (ledgerRefusal !== undefined && recuedChecksOff.has(ledgerRefusal.cause) && recuedRecordCheckOf(ledgerRefusal.cause) !== undefined) {
+        passedOver.push(ledgerRefusal);
+      } else refusal = ledgerRefusal;
+    }
+    // D-410 ruling 16 — then the owner's own checks (§3.8), which only a call no Recued check refused reaches.
+    const ran: Array<{ check_id: string; name?: string; kind?: 'op' | 'mail_fact' | 'recipe' | 'person'; passed: boolean;
+      evidence_id?: string; tested?: true }> = [];
+    const personHeld: OwnerCheckPersonHold[] = [];
+    // D-410 ruling 18 — each check that vouched, with what it read: the AI's second confirmation reads them.
+    const vouched: Array<{ readonly check: OwnerCheck; readonly record?: unknown }> = [];
+    if (refusal === undefined && (ownerChecks.checks.length > 0 || ownerChecks.unreadable.length > 0)) {
+      refusal = await refusalByOwnerChecks(ctx, manifest, slug, connectionName, qualifiedOpId, ownerChecks, operationTerms,
+        originalArgs, stepMeta, ownerCheckAction(), ran, ownerEvidence, personHeld, vouched);
+    }
+    // D-410 ruling 16, part 3 — on evidence or on the owner's word. A Recued check passed over counts as checked only
+    // where a tested check of the owner's that vouched stands in its place; a check of the owner's not yet tested that
+    // let the call through leaves it on the owner's word.
+    const testedInPlaceOf = (family: string): boolean => ownerChecks.checks.some((check) => check.source !== undefined
+      && check.terms_hash === termsNow && (check.replaces ?? []).some((replaced) => replaced === family)
+      && ran.some((done) => done.check_id === check.check_id && done.passed && done.tested === true));
+    const uncovered = passedOver.some((over) => {
+      const family = recuedRecordCheckOf(over.cause);
+      return family === undefined || !testedInPlaceOf(family);
+    });
+    const onOwnerWord = uncovered || ran.some((done) => done.passed && done.tested !== true);
+    // The Recued checks that need the op's proof are those that read the vendor's record; one payout per record,
+    // checked against Recued's own ledger, compares with Recued's own store and needs none.
+    const families = recuedRecordChecksOfTerms(checked);
+    const recuedCovered = families.length === 0 ? ran.some((done) => done.passed && done.tested === true)
+      : families.every(testedInPlaceOf);
+    if (passedOver.length > 0 || ran.length > 0) {
+      ownerChecksAudit = {
+        ...(passedOver.length > 0 ? { passed_over: passedOver.map((over) => ({ check: recuedRecordCheckOf(over.cause)!, cause: over.cause })) } : {}),
+        ...(ran.length > 0 ? { ran } : {}),
+        ...(onOwnerWord ? { on_owner_word: true as const } : {}),
+      };
+    }
+    if (refusal !== undefined) {
+      emitGatewayAudit(ctx, {
+        ...auditBase(slug, call, tightenedResolution, ctx, stepMeta, auditArgHash),
+        outcome: 'failed',
+        failure_mode: 'term_refused',
+        refusal,
+        // Its run, which a chat-started run's origin unit (its turn) does not name (§17.2 2).
+        ...(ctx.run_id !== undefined ? { run_id: ctx.run_id } : {}),
+        ...(ownerChecksAudit !== undefined ? { owner_checks: ownerChecksAudit } : {}),
+      });
+      // A refusal teaches nothing: it resets the learning of the request or recipe this call was in (D-348 Q4).
+      try {
+        ctx.chainRules?.refused?.({ slug, operation_id: call.operation_id, connection_name: connectionName });
+      } catch {
+        /* resetting the count is best effort: the refusal stands either way */
+      }
+      // D-410 slice 11 — a record not the sender's, in a case or in a run its record started: the case moves on the no
+      // (ruling 12: it surfaces and is handed over).
+      if (refusal.cause === 'not_the_cases' && heldTo !== undefined) {
+        try {
+          ctx.aiAutomationCaseRefused?.(heldTo.case_id, refusal);
+        } catch {
+          /* the case moving is best effort: the refusal stands either way */
+        }
+      }
+      throw Object.assign(codedError(`${refusal.words} ${refusal.fix}`, 'REFUSED_BY_RECORD'), { op_term_refusal: refusal });
+    }
+    // D-410 ruling 16, part 5c — A CALL WAITING FOR A COLLEAGUE'S YES IS HELD HERE, before the lift: their yes is
+    // evidence the lift reads, and nothing past this point runs without it. The engine ends the run `awaiting_peer`
+    // (never the owner's ask); on their answer the step re-runs, unapproved, and this gate reads it.
+    const waitingFor = personHeld[0];
+    if (waitingFor !== undefined) {
+      throw new PreflightRequiredSignal(
+        `catalog operation '${qualifiedOpId}' waits for "${waitingFor.name}" on connection '${connectionName}'`,
+        { person_approval: waitingFor },
+      );
+    }
+    // D-410 slice 9 — THE OWNER'S LIFT (§3.4, 9; §3.6): read only now, so only a call that agrees with its record gets
+    // this far. A call it opens no longer asks every time; the op's own rules decide it from here.
+    // D-410 slice 12e, its fourth part — with every term, as the lift was stamped with them: one a call does not hold
+    // for can only keep it closed.
+    liftAudit = ownerLiftFor(ctx, manifest, slug, connectionName, qualifiedOpId, ownerOverride?.lift, tightenedResolution,
+      declaredTerms, originalArgs, preparedReads, checked, {
+        onOwnerWord: ownerChecksAudit?.on_owner_word === true,
+        recuedCovered,
+        payeeUnchecked: passedOver.some((over) => over.cause === 'not_its_counterparty' || over.cause === 'not_the_cases'),
+      });
+    // D-410 ruling 18 — the AI's second confirmation, asked only now, for a call the lift would open (any other call
+    // asks the owner anyway): its no, or no answer at all, keeps the lift closed, so the call asks the owner instead.
+    if (liftAudit?.opened === true) {
+      const confirmedBy: string[] = [];
+      const withheld = await aiConfirmationWithheld(ctx, manifest, slug, qualifiedOpId, call.operation_id, originalArgs, vouched,
+        confirmedBy);
+      if (withheld !== undefined) {
+        liftAudit = { opened: false, because: withheld };
+        aiWithheldReason = withheld;
+      } else if (confirmedBy.length > 0) {
+        // D-410 ruling 22, step 3a — its yes, kept with the lift it let open.
+        liftAudit = { ...liftAudit, ai_confirmed: confirmedBy };
+      }
+    }
+    if (liftAudit?.opened === true) {
+      termLifted = true;
+      baseResolution = resolveBase(ownerOverride);
+      tightenedResolution = applyCatalogOverrideTightening(ctx, baseResolution, slug);
+    }
+  }
+
+  // D-410 slice 6 — REACH AT THE GATE (§6). Inside an AI automation a read goes only within the automation's reach:
+  // data the owner granted by name as it is, a lookup of the sender's own records pointed at the case's sender (who
+  // must have passed the sender check), and nothing else. Refused, never asked: only the owner widens a reach. The
+  // gate decides this, not the AI. A write is the grid's below. A lookup is read only through a vendor's API, where
+  // its records are filtered; on any other surface it is refused. D-410 part 5c, step 3a — and, where the automation
+  // books, its app's read of free times, which names no event and no person, so the reach stays limited.
+  // D-410 slice 8 — a read Recued makes itself to check a call: no AI automation's gate holds it (`TERM_CHECK_READS`).
+  const termCheckRead = stepOptions !== undefined && TERM_CHECK_READS.has(stepOptions);
+  const reachRead = await (async (): Promise<AiAutomationReadDecision | undefined> => {
+    if (termCheckRead || tightenedResolution.verdict === 'deny' || tightenedResolution.effective_risk_tier !== 'read') return undefined;
+    const turn = aiAutomationTurnReachOf(ctx.execution_source);
+    if (turn === undefined) return undefined;
+    const looksUp = turn.reach.lookups?.includes(qualifiedOpId) === true;
+    let sender: string | undefined;
+    if (looksUp && turn.sender_passed && turn.case_id !== undefined) {
+      try { sender = await ctx.aiAutomationCaseSender?.(turn.case_id); } catch { sender = undefined; }
+    }
+    const decided = decideAiAutomationRead({
+      operation_id: qualifiedOpId, reach: turn.reach, sender_passed: turn.sender_passed,
+      ...(sender !== undefined ? { sender } : {}),
+      // D-410 part 5c, step 3a — where it books: that app's free times are read, and nothing else of it.
+      ...(turn.booking !== undefined ? { booking: turn.booking } : {}),
+    });
+    return decided.verdict === 'lookup' && call.surface_kind !== 'api'
+      ? { verdict: 'refused', cause: 'not_a_sender_lookup' } : decided;
+  })();
+  if (reachRead?.verdict === 'refused') {
+    emitGatewayAudit(ctx, {
+      ...auditBase(slug, call, tightenedResolution, ctx, stepMeta, auditArgHash),
+      outcome: 'failed',
+      failure_mode: 'outside_reach',
+      reach_refusal: reachRead.cause,
+      ...(ctx.run_id !== undefined ? { run_id: ctx.run_id } : {}),
+    });
+    throw codedError(AI_AUTOMATION_REACH_REFUSALS[reachRead.cause], 'OUTSIDE_AUTOMATION_REACH');
+  }
+
+  // D-410 slice 1a — inside an AI automation, the cell decides this op in place of the trust ceiling, every standing
+  // permission and the learner (§15.2), and the owner's own rulings still come first (§5): D-211's `always`, and the
+  // D-166 rows read as the owner's own ("You"), since an automation runs as `system`, a caller those rows are never
+  // offered for. A refusal the resolution found stands. Outside every AI automation nothing here changes.
+  const gridded = ((): { readonly resolution: CatalogOperationResolution; readonly refusal?: AdmissionDecision } | undefined => {
+    if (termCheckRead || aiAutomationOf(ctx.execution_source) === undefined || tightenedResolution.verdict === 'deny') return undefined;
+    const asOwner = ctx.actor === 'user_self'
+      ? tightenedResolution
+      : applyCatalogOverrideTightening({ ...ctx, actor: 'user_self' }, baseResolution, slug);
+    if (asOwner.verdict === 'deny') return { resolution: asOwner };
+    const ownerAlwaysAsks = ownerOverride?.approval === 'always' ? 'Always ask, set for this op'
+      : (asOwner.approval === 'always' && tightenedResolution.approval !== 'always')
+        || (asOwner.verdict === 'ask' && tightenedResolution.verdict === 'admit')
+        ? 'Always ask, for You' : undefined;
+    const base: AdmissionDecision = tightenedResolution.verdict === 'admit'
+      ? { verdict: 'admit', authorization_provenance: tightenedResolution.authorization_provenance }
+      : {
+          verdict: 'ask', risk_tier: tightenedResolution.effective_risk_tier as RiskTier, detail: '',
+          authorization_provenance: tightenedResolution.authorization_provenance,
+        };
+    // The rank reads the op's own tier, or the owner's when it is stricter (as the kernel gate does).
+    const effective = tightenedResolution.effective_risk_tier as RiskTier;
+    const risk: RiskTier = declaredRisk !== undefined
+      && (RISK_TIER_RANK[declaredRisk] ?? 0) > (RISK_TIER_RANK[effective] ?? 0) ? declaredRisk as RiskTier : effective;
+    // ⚠ For the automation the call runs inside: read with no automation, the automation's own pause was never seen
+    // here, only Pause AI. D-410 slice 4a — and its case, which the owner may hold (ruling 15).
+    const automation = aiAutomationOf(ctx.execution_source);
+    const paused = ctx.aiAutomationPaused?.(automation?.automation_id);
+    // D-410 slice 10, part 4 — and its Auto, as its dish holds it now: Turn off Auto holds a turn already running.
+    const autoOn = ctx.aiAutomationAutoOn?.(automation?.automation_id);
+    const held = automation?.case_id !== undefined ? ctx.aiAutomationCaseHeld?.(automation.case_id) : undefined;
+    // D-410 slice 1b — the op's own terms (or, on Recued's Records store, its binding's), the owner's rank for it, and
+    // the pack's own `always` above the floor (§3.4, 9; §3.6).
+    const spec = manifest.operations?.[call.operation_id];
+    const decision = gridAdmission({
+      source: ctx.execution_source, op: qualifiedOpId, risk, args: originalArgs, base,
+      terms: operationTerms ?? [],
+      ...(ownerOverride?.rank !== undefined ? { ownerRank: ownerOverride.rank } : {}),
+      // D-410 slice 2 — a standing tripwire ranks it 5 (§3.4, 6).
+      tripwire: operationTripwireOf(manifest, call.operation_id, ownerOverride?.rank, risk),
+      authorAlways: authorAlwaysOf(spec, effective, ownerOverride?.approval),
+      // D-410 slice 9 — a call the owner's lift opened: its cell decides it, as for any op that does not ask every time.
+      ...(termLifted ? { termLifted: true } : {}),
+      ...(ownerAlwaysAsks !== undefined ? { ownerAlwaysAsks } : {}),
+      ...(paused !== undefined ? { paused } : {}),
+      ...(autoOn !== undefined ? { autoOn } : {}),
+      ...(held !== undefined ? { held } : {}),
+    });
+    if (decision === undefined) return undefined;
+    // D-410 part 5c, step 3b — a case's booking its automation's grid decided at its case: the cell's ask is answered
+    // there, once. The owner's and the pack's own word for the app's op asks again; a refusal stands.
+    if (decision.verdict === 'ask' && caseBookingDecided(stepOptions, qualifiedOpId, originalArgs)
+      && ownerAlwaysAsks === undefined && ownerOverride?.rank === undefined
+      && authorAlwaysOf(spec, effective, ownerOverride?.approval) !== true
+      && operationTripwireOf(manifest, call.operation_id, ownerOverride?.rank, risk)?.stands !== true
+      && !(tightenedResolution.verdict === 'ask' && reviewedEachTime(tightenedResolution.authorization_provenance.lift_reason))) {
+      return { resolution: { ...tightenedResolution, verdict: 'admit', ...(decision.grid !== undefined ? { grid: decision.grid } : {}) } };
+    }
+    // D-410 slice 8, part 3 — and, for a Pay out or Refund, the sums its ask shows (§3.6, §17.2).
+    const sumsPieces = decision.grid === undefined ? []
+      : payoutSumsPiecesFor(ctx, operationTerms, originalArgs, preparedReads, automation);
+    const grid = decision.grid === undefined || sumsPieces.length === 0 ? decision.grid
+      : { ...decision.grid, pieces: [...decision.grid.pieces, ...sumsPieces] };
+    if (decision.verdict === 'deny') return { resolution: { ...tightenedResolution, ...(grid ? { grid } : {}) }, refusal: decision };
+    if (decision.verdict === 'admit') return { resolution: { ...tightenedResolution, verdict: 'admit', ...(grid ? { grid } : {}) } };
+    return {
+      resolution: {
+        ...tightenedResolution, verdict: 'ask', authorization_provenance: decision.authorization_provenance,
+        ...(grid ? { grid } : {}),
+      },
+    };
+  })();
+  const resolution: CatalogOperationResolution = gridded?.resolution ?? tightenedResolution;
+
+  // D-410 slice 1a — the cell is Not allowed, or a pause holds the automation (slice 4a: or the owner holds its case):
+  // audited like any refusal, in the words the grid gave, before anything is asked.
+  if (gridded?.refusal !== undefined && gridded.refusal.verdict === 'deny') {
+    emitGatewayAudit(ctx, {
+      ...auditBase(slug, call, resolution, ctx, stepMeta, auditArgHash),
+      outcome: 'failed',
+      failure_mode: gridded.refusal.code,
+    });
+    throw codedError(gridded.refusal.detail, 'NOT_AUTHORIZED');
+  }
 
   // D-211 Slice 2 — offer a standing ruling only when simulating that exact
   // write proves the label truthful after provider deny, trust relaxation, and
@@ -2778,7 +3886,9 @@ const runCatalogOperationInner = async (
   // never offered.
   const declaredOp = manifest.operations?.[call.operation_id];
   let ownerOverrideOffer: PreflightOverrideOffer | undefined;
-  if (resolution.verdict === 'ask') {
+  // D-410 slice 1a — never inside an AI automation: there its cell decides, and an owner's "never ask" stands in for
+  // nothing (§15.2), so the offer would promise what it cannot do.
+  if (resolution.verdict === 'ask' && gridded === undefined) {
     // D-339 slice 12a — never for a read its op holds at `always` (a Body's numbers): "Never ask for
     // this op again" wrote an override for every caller, AI apps too, past the hold that is the point.
     // Who may read it without asking is the owner's per-caller answer (`ctx.heldReads`).
@@ -2926,6 +4036,12 @@ const runCatalogOperationInner = async (
       });
     }
     throw error;
+  }
+
+  // D-410 slice 6 — a lookup of the sender's own records takes the query Recued writes from the sender; the model's
+  // own query, whatever it named, is dropped (§6, §15.4).
+  if (reachRead?.verdict === 'lookup') {
+    effectiveArgs = { ...effectiveArgs, [reachRead.lookup.query_arg]: reachRead.lookup.query(reachRead.sender) };
   }
 
   auditArgHash = auditCanonicalArgHash(
@@ -3239,6 +4355,9 @@ const runCatalogOperationInner = async (
         // twice and the word "Reason:" promised an explanation that never
         // came. The ask names the operation and what its tier means; a
         // `reason` is for a policy decision that has something to ADD.
+        // D-410 ruling 18 — which a lift the AI's second confirmation kept
+        // closed has: why the owner is asked after all.
+        ...(aiWithheldReason !== undefined ? { reason: aiWithheldReason } : {}),
         // op-identity binding — the resolved triple the host persists on
         // `Checkpoint.approved_target` for resume-time re-verification.
         ingredient_slug: slug,
@@ -3283,6 +4402,12 @@ const runCatalogOperationInner = async (
           ? { approval_clamped_from: resolution.approval_clamped_from }
           : {}),
         authorization_provenance: resolution.authorization_provenance,
+        // D-410 slice 8 — inside an AI automation, the rows its ask shows (its case, the action and its rank, its grid,
+        // a payout's sums), which the host records on the hold: a pack op held here says why it asks.
+        ...(resolution.grid !== undefined && aiAutomationOf(ctx.execution_source) !== undefined
+          ? { ai_automation_rows: aiAutomationAskRows(resolution.grid,
+            { inCase: aiAutomationOf(ctx.execution_source)?.case_id !== undefined }) }
+          : {}),
       },
     );
   };
@@ -3303,6 +4428,9 @@ const runCatalogOperationInner = async (
       resolution.operation_id,
       call.connection_name,
     );
+  if (ctx.resumeFrom?.approval_recovery && stepMeta?.step_id === ctx.resumeFrom.gated_step_id && !resumeApproved) {
+    throw codedError('The held operation or its account changed after approval was requested.', 'RECIPE_VALIDATION_FAILED');
+  }
 
   // D-177 catalog-gate loop — set when the ask-branch matched a live session
   // grant: the dispatch is grant-admitted and the gate CONSUMES one use at the
@@ -3355,6 +4483,9 @@ const runCatalogOperationInner = async (
       ctx.catalogSessionGrants !== undefined
       && hashes !== undefined
       && isSessionGrantableTier(resolution.effective_risk_tier)
+      // A review the owner gives each time, and an AI automation's cell asking (D-410 slice 1a, §15.2), take no
+      // session grant. This gate made no review lift before D-410, so nothing it held before is affected.
+      && !reviewedEachTime(resolution.authorization_provenance.lift_reason)
     ) {
       // D-177 catalog open mode — the fire's recomputed projection hash,
       // computed BEFORE the lookup so an `'open'` grant can be matched (the
@@ -3582,7 +4713,8 @@ const runCatalogOperationInner = async (
   // stub executors don't strip.)
   const surfaceMeta: StepMeta | undefined = stepMeta
     ? { ...stepMeta, surface_dispatch: true, surface_operation_key: call.operation_id,
-      surface_risk_tier: resolution.effective_risk_tier as RiskTier }
+      surface_risk_tier: resolution.effective_risk_tier as RiskTier,
+      ...(binding?.kind === 'mcp' ? { surface_mcp_binding: binding } : {}) }
     : stepMeta;
   let providerSurfaceMeta = surfaceMeta;
 
@@ -3726,6 +4858,30 @@ const runCatalogOperationInner = async (
     if (!consumed) raiseCatalogAsk();
   }
 
+  // D-410 ruling 16 — EACH PIECE OF EVIDENCE VOUCHES ONCE (§3.8): bound to this action now, after every grant,
+  // approval and ask, just before it runs. Another action that took it since this call was checked refuses it here.
+  for (const piece of ownerEvidence) {
+    let claimed = false;
+    try {
+      claimed = ctx.ownerCheckEvidence?.claim({ source: piece.source, evidence_id: piece.evidence_id, action: ownerCheckAction(),
+        ingredient_id: slug, operation_id: qualifiedOpId, check_id: piece.check.check_id }) === true;
+    } catch { claimed = false; }
+    if (claimed) continue;
+    const from = (operationTerms ?? []).map((declaration) => declaration.settles?.from).find((source) => source !== undefined);
+    const recordValue = from !== undefined && 'arg' in from ? argAtPath(originalArgs, from.arg) : undefined;
+    const refusal = ownerCheckRefusal({ check: piece.check, verdict: ownerCheckUsedVerdict(piece.check), terms: operationTerms,
+      ...(typeof recordValue === 'string' || typeof recordValue === 'number' ? { record_id: String(recordValue) } : {}) });
+    emitGatewayAudit(ctx, {
+      ...auditBase(slug, call, resolution, ctx, stepMeta, auditArgHash),
+      outcome: 'failed',
+      failure_mode: 'term_refused',
+      refusal,
+      ...(ctx.run_id !== undefined ? { run_id: ctx.run_id } : {}),
+      ...(ownerChecksAudit !== undefined ? { owner_checks: ownerChecksAudit } : {}),
+    });
+    throw Object.assign(codedError(`${refusal.words} ${refusal.fix}`, 'REFUSED_BY_RECORD'), { op_term_refusal: refusal });
+  }
+
   // D-196 direct-MCP usage admission. This host hook is deliberately after
   // every catalog grant/approval check and grant consumption, but before the
   // first CLI/API dispatch action. A usage denial throws and crosses no
@@ -3823,6 +4979,7 @@ const runCatalogOperationInner = async (
         duration_ms: Date.now() - started,
         ...(read.pages_fetched !== undefined ? { pages_fetched: read.pages_fetched } : {}),
       });
+      stampLedger(effectiveArgs, read.result);
       return read.result;
     }
     const operationBound = op?.operation_bound_webhook;
@@ -3920,6 +5077,7 @@ const runCatalogOperationInner = async (
         outcome: 'success',
         duration_ms: Date.now() - started,
       });
+      stampLedger(effectiveArgs, result);
       return result;
     }
 
@@ -3991,17 +5149,35 @@ const runCatalogOperationInner = async (
         ? { code: adapted.error_code }
         : {});
     }
-    const projectedResult = operationBoundDispatch === undefined
+    const dispatchedResult = operationBoundDispatch === undefined
       ? adapted.result
       : await operationBoundDispatch.projectResult(adapted.result);
     throwIfRunKilled(ctx);
+    // D-410 slice 6 — a lookup returns the sender's own records only: one whose declared customer field is not the
+    // sender's address never reaches the turn (§6).
+    const sendersOnly = reachRead?.verdict === 'lookup'
+      ? keepSenderRecords(dispatchedResult, resolveCatalogRecordsPath(manifest, call.operation_id), reachRead)
+      : undefined;
+    const projectedResult = sendersOnly?.result ?? dispatchedResult;
+    // D-410 slice 8 — a Pay out or Refund that went through is read back and kept in Recued's own ledger (§3.6).
+    const payout = ctx.payoutLedger === undefined ? undefined
+      : await keepPayouts(ctx, manifest, slug, connectionName, operationTerms, effectiveArgs, dispatchedResult, preparedReads,
+        stepMeta, resolution.operation_id, resumeApproved || reviewedApproved);
+    // D-410 slice 9 — and a payee whose payment settings it changed, for the lifts (§3.6).
+    keepPayeeChanges(ctx, slug, connectionName, operationTerms, effectiveArgs, preparedReads, resolution.operation_id,
+      resumeApproved || reviewedApproved);
     emitGatewayAudit(ctx, {
       ...auditBase(slug, call, resolution, ctx, stepMeta, auditArgHash),
       outcome: 'success',
       duration_ms: Date.now() - started,
       ...(adapted.pages_fetched !== undefined ? { pages_fetched: adapted.pages_fetched } : {}),
       ...(adapted.truncated ? { truncated: true } : {}),
+      ...(sendersOnly !== undefined ? { reach_dropped: sendersOnly.dropped } : {}),
+      ...(payout !== undefined ? { payout } : {}),
+      ...(liftAudit !== undefined ? { lift: liftAudit } : {}),
+      ...(ownerChecksAudit !== undefined ? { owner_checks: ownerChecksAudit } : {}),
     });
+    stampLedger(effectiveArgs, projectedResult);
     return projectedResult;
   } catch (e) {
     // A preflight pause raised downstream (e.g. the commit gateway around

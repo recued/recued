@@ -7,6 +7,8 @@
  *  server.
  */
 
+import { DONE_PAGE_SPAN_MS, WORKFLOW_QUIET_DEFAULT_HOURS } from '@recued/contracts';
+import { listDoneChains } from './done-chains.js';
 import { preapprovalCallerName } from './caller-preapproval-rpc.js';
 import type Database from 'better-sqlite3';
 import {
@@ -53,6 +55,9 @@ import {
   type RunProvenanceLink,
   type RunAnchorStatus,
   type ServerRpcRegistry,
+  // D-410 slice 1c — a run's refused items.
+  isOpTermRefusal,
+  RUN_REFUSALS_MAX,
 } from '@recued/contracts';
 import type {
   AuditEntry,
@@ -73,16 +78,52 @@ import {
   type GatedActionStore,
 } from './gated-action-store.js';
 import { recipeRunFactsFromAuditEntry } from './recipe-run-facts.js';
+import { ownerEntryRefusal, prepareRunRetry, type RetryRecipeReader } from './execution-retry.js';
 import type { SettledRunResults } from './settled-run-results.js';
+import { personWaitOf } from './storage/owner-check-person-store.js';
+import type { ApprovalRecovery } from './approval-recovery.js';
+import type { OrdinaryLocalMutations } from './ordinary-local-mutations.js';
+import { canKeepRun, createKeptRuns, type KeptRuns } from './storage/kept-runs.js';
 
 export interface ExecutionFeedRpcDeps {
+  failedRunTests?: Pick<import('./storage/schedule-failure-tests.js').ScheduleFailureTests, 'hasRun'>;
+  /** D-410 ruling 16, part 5c-3 — the colleague a held run waits for, for its page in Logs. */
+  personWaits?: Pick<import('./storage/owner-check-person-store.js').OwnerCheckPersonAskStore, 'waitingFor'>;
+  /** D-410 ruling 22, step 3a — who let each held action of a chain through (`execution.decisions.get`). Absent: none
+   *  kept here, so a chain has none. */
+  runDecisions?: Pick<import('./storage/run-decision-store.js').RunDecisionStore,
+    'forChain' | 'forChains' | 'chainsEndingIn' | 'keptBefore' | 'exitsFor' | 'exitsEndingIn'>;
+  /** D-410 ruling 22, step 3c — the clock Done's first page ends at. Absent ⇒ `Date.now`. */
+  now?: () => number;
+  /** D-410 ruling 23, step 23c — each workflow's state: Needs you's stalled ones, and the owner's Close. Absent: none
+   *  is kept here, so nothing is stalled. */
+  workflowStates?: Pick<import('./workflow-states.js').WorkflowStates, 'stalled' | 'close' | 'quietAfterMs'>;
+  /** D-410 ruling 23, step 23e — a workflow's own page and the open ones (`workflow-views.ts`). Absent: none kept. */
+  workflowViews?: import('./workflow-views.js').WorkflowViews;
+  /** D-410 ruling 23, step 23d — replay a branch of a record's workflow (`workflow-replay.ts`). Absent: refused. */
+  replayWorkflowBranch?: (input: { workflow_id: string; branch_id: string }) =>
+    Promise<{ readonly run_id: string } | { readonly refused: import('./workflow-replay.js').ReplayRefusal }>;
+  /** D-410 slice 2 — which records a run nobody watched made or changed, for its page in Logs (§8, §17). D-410 slice
+   *  4b — and the record whose event started it (`startOf`). */
+  runLedger?: Pick<import('./storage/run-record-ledger-store.js').RunRecordLedgerStore, 'forRun'>
+    & Partial<Pick<import('./storage/run-record-ledger-store.js').RunRecordLedgerStore, 'startOf'>>;
+  /** D-410 slice 4b — a work record as its owner reads it (a task's title), while it is kept here, and whether it is
+   *  deleted since (Data would not open it). */
+  workRecordOf?: (entity: import('@recued/contracts').WorkEntityKind, id: string) =>
+    { readonly title?: string; readonly deleted?: true } | undefined;
+  /** D-410 slice 4b — an AI automation as its owner knows it (`aiAutomationNameOf`). */
+  aiAutomationNameOf?: (dish_id: string) => string | undefined;
   db: Database.Database;
+  keptRuns?: KeptRuns;
   auditLog: AuditLogStore;
   checkpointStore: CheckpointStore;
   commitStore: CommitStore;
+  recordsUpdateOf?: OrdinaryLocalMutations['recordsUpdateOf'];
   serverInstanceId: string;
   recipeNameOf?: (recipeId: string) => string | null | undefined;
+  retryRecipeOf?: RetryRecipeReader;
   gatedActionStore?: GatedActionStore;
+  approvalRecovery?: ApprovalRecovery;
   /** What an owner's page-started run answered once its approval let it
    *  finish. Absent ⇒ `execution.get` never carries a `result`. */
   settledRunResults?: SettledRunResults;
@@ -99,6 +140,7 @@ interface ValidatedExecutionListQuery {
   origin?: readonly Actor[];
   recipe_id?: string;
   trigger_source?: string;
+  kept_only?: boolean;
   since?: number;
   until?: number;
   limit: number;
@@ -260,6 +302,10 @@ const validateListQuery = (raw: ExecutionListQuery): ValidatedExecutionListQuery
     'trigger_source',
   );
   const cursor = optionalCursor('execution.list', args.cursor);
+  if (args.kept_only !== undefined && typeof args.kept_only !== 'boolean') {
+    throw new RpcError('bad_request', 'execution.list: kept_only must be a boolean', 400);
+  }
+  if (args.kept_only === true) out.kept_only = true;
   if (status) out.status = status;
   if (origin) out.origin = origin;
   if (recipeId) out.recipe_id = recipeId;
@@ -319,6 +365,7 @@ const policyResultFromCommits = (
 
 const projectGatewayTrace = (
   commits: readonly Commit[],
+  recordsUpdateOf?: ExecutionFeedRpcDeps['recordsUpdateOf'],
 ): RunGatewayCallTraceEntry[] =>
   commits.map((commit) => {
     const row: RunGatewayCallTraceEntry = {
@@ -336,6 +383,10 @@ const projectGatewayTrace = (
     if (isLocalMutationReceiptSummary(commit.local_receipt)) row.local_receipt = {
       receipt_id: commit.local_receipt.receipt_id, kind: commit.local_receipt.kind, committed_at: commit.local_receipt.committed_at,
     };
+    if (row.local_receipt?.kind === 'records') {
+      const update = recordsUpdateOf?.(commit);
+      if (update !== undefined) row.records_update = update;
+    }
     if (commit.trigger_preapproval !== undefined) row.trigger_preapproval = { id: commit.trigger_preapproval.id };
     return row;
   });
@@ -411,6 +462,20 @@ const feedYield = (value: AuditEntry['run_yield']): AuditEntry['run_yield'] => {
   return {
     steps_run: value.steps_run, steps_skipped: value.steps_skipped,
     items_total: value.items_total, items_failed: value.items_failed,
+    ...(value.items_mail_paused !== undefined && Number.isSafeInteger(value.items_mail_paused)
+      && value.items_mail_paused > 0 && value.items_mail_paused <= value.items_failed
+      ? { items_mail_paused: value.items_mail_paused } : {}),
+    // D-410 slice 1c — refused at their record, counted apart ("2 of 40 refused"), with each one's record (§8).
+    ...(value.items_refused !== undefined && Number.isSafeInteger(value.items_refused)
+      && value.items_refused > 0 && value.items_refused <= value.items_failed
+      ? {
+          items_refused: value.items_refused,
+          ...(Array.isArray(value.refusals)
+            ? { refusals: value.refusals.filter((one) => typeof one?.step_id === 'string' && Number.isSafeInteger(one.index)
+              && isOpTermRefusal(one.refusal)).slice(0, RUN_REFUSALS_MAX) }
+            : {}),
+        }
+      : {}),
     ...(value.stopped_at === null || typeof value.stopped_at === 'string'
       ? { stopped_at: value.stopped_at } : {}),
   };
@@ -554,6 +619,8 @@ export const handleExecutionList = async (
 ): Promise<ExecutionListResponse> => {
   const query = validateListQuery(raw);
   const source = makeServerExportSource(exportDeps(deps));
+  const kept = query.kept_only ? deps.keptRuns : undefined;
+  if (query.kept_only && !kept) throw new RpcError('not_configured', 'Kept runs are unavailable.', 503);
   const wanted = query.limit + 1;
   const matches: AuditEntry[] = [];
   let scanCursor = query.cursor;
@@ -562,13 +629,14 @@ export const handleExecutionList = async (
 
   while (matches.length < wanted && !exhausted) {
     const pageSize = Math.max(Math.min(MAX_LIMIT, wanted * 4), wanted);
-    const page = await source.fetchEntries({
+    const options = {
       ...(query.since !== undefined ? { since: query.since } : {}),
       ...(query.until !== undefined ? { until: query.until } : {}),
       ...(query.recipe_id !== undefined ? { recipe_id: query.recipe_id } : {}),
       page_size: pageSize,
       ...(scanCursor ? { cursor: scanCursor } : {}),
-    });
+    };
+    const page = kept ? kept.page(options) : await source.fetchEntries(options);
     if (page.length === 0) break;
     for (const entry of page) {
       if (matchesListFilter(entry, query)) {
@@ -604,7 +672,7 @@ export const handleExecutionList = async (
       commitsByRun.get(entry.run_id) ?? [],
     ),
   );
-  const response: ExecutionListResponse = { runs };
+  const response: ExecutionListResponse = { runs, ...(deps.keptRuns ? { can_keep_runs: true } : {}) };
   if (matches.length > query.limit && pageEntries.length > 0) {
     response.next_cursor = cursorFromEntry(pageEntries[pageEntries.length - 1]!);
   }
@@ -667,6 +735,7 @@ export const handleExecutionSearch = async (
 export const handleExecutionGet = async (
   deps: ExecutionFeedRpcDeps,
   raw: ExecutionGetRequest,
+  client?: WsClient,
 ): Promise<ExecutionGetResponse> => {
   const runId = requireRunId('execution.get', raw);
   const entry = await deps.auditLog.get(runId);
@@ -674,14 +743,22 @@ export const handleExecutionGet = async (
     throw new RpcError('not_found', `execution.get: run '${runId}' not found`, 404);
   }
   const source = makeServerExportSource(exportDeps(deps));
-  const [linkRows, checkpoints, commits] = await Promise.all([
+  const [linkRows, checkpoints, commits, approvalRecovery] = await Promise.all([
     source.fetchLinks([runId]),
     deps.checkpointStore.listByRun(runId),
     deps.commitStore.listByRun(runId),
+    deps.approvalRecovery?.inspect(entry),
   ]);
   const approvalOutcome = deriveApprovalOutcome(entry.output_string);
   const detail: RunDetail = {
     audit: projectAuditSummary(entry),
+    ...(deps.keptRuns && client?.client_kind === 'webclient' && canKeepRun(entry)
+      ? { kept_at: deps.keptRuns.get(runId) } : {}),
+    ...(approvalRecovery ? { approval_recovery: approvalRecovery } : {}),
+    ...(entry.recovered_from_run_id ? { recovered_from_run_id: entry.recovered_from_run_id } : {}),
+    ...(deps.failedRunTests?.hasRun(runId, entry.recipe_id) ? { failed_run_test_available: true } : {}),
+    ...(!commits.length && !checkpoints.length && ownerEntryRefusal(entry, client)
+      && prepareRunRetry(entry, deps.retryRecipeOf) ? { prepare_retry_available: true } : {}),
     approvals: {
       // D-182 §8 — the recipe-run approval feed lists recipe checkpoints only.
       // A raw-op door checkpoint is recipe-less + anchorless (it has no
@@ -698,9 +775,33 @@ export const handleExecutionGet = async (
     links: projectLinks(linkRows),
     gateway: {
       policy_result: policyResultFromCommits(entry, commits),
-      per_call_trace: projectGatewayTrace(commits),
+      per_call_trace: projectGatewayTrace(commits, deps.recordsUpdateOf),
     },
   };
+  // D-410 slice 2 — which records it made or changed, when nobody watched it (§8, §17): what the record's page names
+  // it by. Each entry is kept while its record exists, so a record deleted since is no longer listed.
+  const madeOrChanged = deps.runLedger?.forRun(runId) ?? [];
+  if (madeOrChanged.length > 0) detail.made_or_changed = madeOrChanged;
+  // D-410 slice 4b — the record whose event started it, when an AI automation made the record (§17.1): its Why names
+  // the record and the automation.
+  const start = deps.runLedger?.startOf?.(runId);
+  if (start?.made?.run_kind === 'ai_automation') {
+    const shown = start.record.kind === 'work' ? deps.workRecordOf?.(start.record.entity, start.record.id) : undefined;
+    const title = shown?.title;
+    const automation_name = start.made.dish_id !== undefined ? deps.aiAutomationNameOf?.(start.made.dish_id) : undefined;
+    detail.started_by = {
+      record: start.record, made: start.made,
+      ...(title !== undefined && title.trim() !== '' ? { title } : {}),
+      ...(automation_name !== undefined ? { automation_name } : {}),
+      ...(shown?.deleted === true ? { deleted: true } : {}),
+    };
+  }
+  // D-410 ruling 16, part 5c-3 — the colleague a held run waits for: its page names them and the check, never a peer
+  // server's question, which holds the same way.
+  if (entry.commit_status === 'awaiting_peer') {
+    const waits = deps.personWaits?.waitingFor(runId);
+    if (waits !== undefined) detail.waiting_for = personWaitOf(waits);
+  }
   // D-341 slice B1 — what the run made without asking, from the pre-approvals' own record: a
   // Records write runs through no commit, so the trace above cannot show it.
   const preapproved = deps.triggerPreapprovals?.runWrites(runId) ?? [];
@@ -716,11 +817,14 @@ export const handleExecutionGet = async (
           ...(held.run_id !== undefined ? { this_run: true } : {}),
         };
       }
+      const row = deps.triggerPreapprovals!.get(write.preapproval_id);
       return {
         preapproval_id: write.preapproval_id,
-        trigger_kind: deps.triggerPreapprovals!.get(write.preapproval_id)?.trigger.kind ?? 'unknown',
+        trigger_kind: row?.trigger.kind ?? 'unknown',
         op: write.op,
         writes: write.uses,
+        // D-410 slice 4b — whether the owner has turned it off since, so its page offers to turn off only one still on.
+        ...(row !== undefined ? { ended: row.revoked_at !== undefined } : {}),
       };
     });
   }
@@ -897,18 +1001,40 @@ type ExecutionFeedMethods =
   | 'execution.list'
   | 'execution.search'
   | 'execution.get'
+  | 'execution.decisions.get'
+  | 'execution.done.list'
+  | 'execution.workflows.stalled'
+  | 'execution.workflows.close'
+  | 'execution.workflows.replay'
+  | 'execution.workflows.get'
+  | 'execution.workflows.list'
+  | 'execution.keep'
+  | 'execution.approval.request_again'
+  | 'execution.retry.prepare'
   | 'execution.action.get'
   | 'execution.action.list';
 
 export const makeExecutionFeedHandlers = (
-  deps: ExecutionFeedRpcDeps | undefined,
+  input: ExecutionFeedRpcDeps | undefined,
 ): HandlerSlice<ServerRpcRegistry, ExecutionFeedMethods, WsClient> | undefined => {
-  if (!deps) return undefined;
+  if (!input) return undefined;
+  const keptRuns = input.keptRuns ?? createKeptRuns(input.db);
+  const deps = { ...input, keptRuns };
   return {
     methods: [
       'execution.list',
       'execution.search',
       'execution.get',
+      'execution.decisions.get',
+      'execution.done.list',
+      'execution.workflows.stalled',
+      'execution.workflows.close',
+      'execution.workflows.replay',
+      'execution.workflows.get',
+      'execution.workflows.list',
+      'execution.keep',
+      'execution.approval.request_again',
+      'execution.retry.prepare',
       'execution.action.get',
       'execution.action.list',
     ],
@@ -923,7 +1049,107 @@ export const makeExecutionFeedHandlers = (
       },
       'execution.get': async (args, client) => {
         requireRegisteredClient(client);
-        return handleExecutionGet(deps, args as ExecutionGetRequest);
+        return handleExecutionGet(deps, args as ExecutionGetRequest, client);
+      },
+      // D-410 ruling 22, step 3a — a chain's decisions, oldest first: a run's, or a held call's by its hold id.
+      'execution.decisions.get': async (args, client) => {
+        requireRegisteredClient(client);
+        const run_id = requireRunId('execution.decisions.get', args);
+        return { decisions: deps.runDecisions?.forChain(run_id) ?? [] };
+      },
+      // D-410 ruling 22, step 3c — Automation's Done: the chains that finished in the seven days before `before`.
+      'execution.done.list': async (args, client) => {
+        requireRegisteredClient(client);
+        const asked = (args as { before?: unknown } | undefined)?.before;
+        if (asked !== undefined && (typeof asked !== 'number' || !Number.isFinite(asked))) {
+          throw new RpcError('bad_request', 'execution.done.list: before must be a time.', 400);
+        }
+        const before = asked ?? (deps.now ?? Date.now)();
+        if (deps.runDecisions === undefined) {
+          return { chains: [], from: before - DONE_PAGE_SPAN_MS, before, total: 0, older: false };
+        }
+        // D-410 ruling 23, step 23e — each chain with the workflow it is a knot of, so Done shows one entry per workflow.
+        const views = deps.workflowViews;
+        return listDoneChains({ runDecisions: deps.runDecisions, ...(deps.auditLog !== undefined ? { auditLog: deps.auditLog } : {}),
+          ...(views?.chainWorkflows !== undefined ? { workflowsOf: (ids: readonly string[]) => views.chainWorkflows(ids) } : {}) },
+          { before });
+      },
+      // D-410 ruling 23, step 23c — Needs you's stalled workflows, due now, with the owner's quiet period.
+      'execution.workflows.stalled': async (_args, client) => {
+        requireRegisteredClient(client);
+        const states = deps.workflowStates;
+        if (states === undefined) return { workflows: [], quiet_after_hours: WORKFLOW_QUIET_DEFAULT_HOURS };
+        return { workflows: states.stalled(), quiet_after_hours: states.quietAfterMs() / 3_600_000 };
+      },
+      // D-410 ruling 23, step 23c — the owner's Close of a stalled workflow.
+      'execution.workflows.close': async (args, client) => {
+        requireRegisteredClient(client);
+        const workflow_id = (args as { workflow_id?: unknown } | undefined)?.workflow_id;
+        if (typeof workflow_id !== 'string' || workflow_id.length === 0) {
+          throw new RpcError('bad_request', 'execution.workflows.close: workflow_id is required.', 400);
+        }
+        const result = deps.workflowStates?.close(workflow_id) ?? { refused: 'not_found' as const };
+        if ('closed' in result) return { workflow: result.closed };
+        if (result.refused === 'not_found') throw new RpcError('not_found', 'This workflow is gone.', 404);
+        throw new RpcError('conflict', 'This workflow is no longer stalled: something in it moved since.', 409);
+      },
+      // D-410 ruling 23, step 23e — a workflow's own page; null for one not kept.
+      'execution.workflows.get': async (args, client) => {
+        requireRegisteredClient(client);
+        const workflow_id = (args as { workflow_id?: unknown } | undefined)?.workflow_id;
+        if (typeof workflow_id !== 'string' || workflow_id.length === 0) {
+          throw new RpcError('bad_request', 'execution.workflows.get: workflow_id is required.', 400);
+        }
+        return { workflow: deps.workflowViews !== undefined ? await deps.workflowViews.get(workflow_id) : null };
+      },
+      // D-410 ruling 23, step 23e — the records' workflows not ended, for the overview.
+      'execution.workflows.list': async (_args, client) => {
+        requireRegisteredClient(client);
+        return { workflows: deps.workflowViews !== undefined ? await deps.workflowViews.list() : [] };
+      },
+      // D-410 ruling 23, step 23d — replay a branch from what it was given ("Use this version").
+      'execution.workflows.replay': async (args, client) => {
+        requireRegisteredClient(client);
+        const { workflow_id, branch_id } = (args ?? {}) as { workflow_id?: unknown; branch_id?: unknown };
+        if (typeof workflow_id !== 'string' || workflow_id === '' || typeof branch_id !== 'string' || branch_id === '') {
+          throw new RpcError('bad_request', 'execution.workflows.replay: workflow_id and branch_id are required.', 400);
+        }
+        if (deps.replayWorkflowBranch === undefined) throw new RpcError('not_configured', 'Replaying is unavailable here.', 503);
+        const result = await deps.replayWorkflowBranch({ workflow_id, branch_id });
+        if ('run_id' in result) return { run_id: result.run_id };
+        switch (result.refused) {
+          case 'not_found': throw new RpcError('not_found', 'This workflow or its branch is gone.', 404);
+          case 'no_record': throw new RpcError('conflict', 'Only a workflow that follows a record can be replayed.', 409);
+          case 'nothing_kept': throw new RpcError('conflict', 'Nothing this branch was given is kept, so it cannot be replayed.', 409);
+          case 'record_gone': throw new RpcError('conflict', 'What this workflow follows is gone, so it cannot be replayed.', 409);
+        }
+      },
+      'execution.keep': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'Open Logs in your paired webclient to keep a run.', 403);
+        const run_id = requireRunId('execution.keep', args);
+        if (typeof args.keep !== 'boolean') throw new RpcError('bad_request', 'Choose whether to keep this run.', 400);
+        return { run_id, kept_at: keptRuns.change(run_id, args.keep) };
+      },
+      'execution.approval.request_again': async (args, client) => {
+        requireRegisteredClient(client);
+        const runId = requireRunId('execution.approval.request_again', args);
+        if (!deps.approvalRecovery) throw new RpcError('not_configured', 'Approval recovery is unavailable on this server.', 503);
+        const original = await deps.auditLog.get(runId);
+        if (!original) throw new RpcError('not_found', 'The original run is no longer available.', 404);
+        return deps.approvalRecovery.request(original);
+      },
+      'execution.retry.prepare': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'Open Logs in your paired webclient to prepare a retry.', 403);
+        const runId = requireRunId('execution.retry.prepare', args);
+        const entry = await deps.auditLog.get(runId);
+        if (!entry) throw new RpcError('not_found', 'The original run is no longer available.', 404);
+        if (!ownerEntryRefusal(entry, client)) throw new RpcError('run_retry_unavailable', 'This run is unavailable for a prepared retry.', 409);
+        const [checkpoints, commits] = await Promise.all([deps.checkpointStore.listByRun(runId), deps.commitStore.listByRun(runId)]);
+        const prepared = !checkpoints.length && !commits.length && prepareRunRetry(entry, deps.retryRecipeOf);
+        if (!prepared) throw new RpcError('run_retry_unavailable', 'The previous inputs could not be used. Open the installed recipe to review its current settings.', 409);
+        return prepared;
       },
       'execution.action.get': async (args, client) => {
         requireRegisteredClient(client);

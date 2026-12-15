@@ -12,8 +12,8 @@ const suite = async (page: Page,assertOutput = false) => {
   await panel.getByRole('button',{ name: 'Save test version',exact: true }).click();
   await expect(panel.locator('[data-regression-status]')).toContainText('Saved test version 1.');
 };
-const draft = async (page: Page) => {
-  await input(page).fill('[1,2]'); await input(page).press('Tab');
+const draft = async (page: Page, sample = '[1,2]') => {
+  await input(page).fill(sample); await input(page).press('Tab');
   const panel = page.locator('[data-recipe-release]'); await panel.getByRole('button',{ name: 'Start reviewed releases',exact: true }).click();
   await expect(panel.locator('[data-release-status]')).toContainText('Saved release draft 1.'); return panel;
 };
@@ -23,6 +23,216 @@ const review = async (page: Page) => {
   await panel.getByRole('button',{ name: 'Review activation',exact: true }).click(); await expect(panel.locator('[data-release-review]')).toBeVisible(); return panel;
 };
 const activeInput = (page: Page) => page.evaluate(() => JSON.parse(sessionStorage.getItem('recued-release-browser')!).view.active.recipe.steps[0].input);
+
+test('keeps keyboard focus on the release change when its comparison reflows', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await open(page);
+  await suite(page);
+  await draft(page);
+  const panel = await review(page);
+  const heading = panel.getByRole('heading', { name: 'Review draft 1 before activation', exact: true });
+  await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport({ ratio: 1 });
+  const active = panel.getByRole('group', { name: 'steps · Active recipe', exact: true });
+  const saved = panel.getByRole('group', { name: 'steps · Saved draft', exact: true });
+  const compact = panel.getByRole('group', { name: 'steps comparison', exact: true });
+
+  expect(JSON.parse((await active.textContent())!)[0].input).toEqual([]);
+  expect(JSON.parse((await saved.textContent())!)[0].input).toEqual([1, 2]);
+  await active.focus();
+  await page.keyboard.press('Tab');
+  await expect(saved).toBeFocused();
+
+  await page.setViewportSize({ width: 390, height: 720 });
+  await expect(compact).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await expect(active).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(saved).toBeFocused();
+});
+
+test('completes an activation review without taking focus back from the editor', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await open(page, 'hold-prepare');
+  await suite(page);
+  const panel = await draft(page);
+  const status = panel.locator('[data-release-status]');
+  await panel.getByRole('button', { name: 'Test saved draft', exact: true }).click();
+  await expect(status).toContainText('Saved draft passed.');
+  await panel.getByRole('button', { name: 'Review activation', exact: true }).click();
+  await expect(status).toBeFocused();
+
+  const name = page.locator('[data-recued-recipe-editor-recipe-name]');
+  await name.focus();
+  await page.evaluate(() => window.dispatchEvent(new Event('release-fixture-complete-prepare')));
+  await expect(panel.getByRole('heading', { name: 'Review draft 1 before activation', exact: true })).toBeVisible();
+  await expect(name).toBeFocused();
+});
+
+test('reveals the failed release check and preserves focus on delayed results and resize', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await open(page, 'hold-test');
+  const tests = page.locator('[data-recipe-regression]');
+  await tests.locator('summary').first().click();
+  const caseName = tests.getByRole('textbox', { name: 'Case name', exact: true });
+  await caseName.fill('Working sample');
+  await tests.getByRole('button', { name: 'Add case', exact: true }).click();
+  await caseName.fill('Empty result');
+  await tests.getByRole('button', { name: 'Add check', exact: true }).click();
+  await tests.getByRole('textbox', { name: 'Expected value (JSON)', exact: true }).fill('0');
+  await tests.getByRole('button', { name: 'Save test version', exact: true }).click();
+  await expect(tests.locator('[data-regression-status]')).toContainText('Saved test version 1.');
+
+  const panel = await draft(page);
+  const status = panel.locator('[data-release-status]');
+  const result = panel.locator('[data-release-results]');
+  const heading = result.getByRole('heading', { name: '1 passed, 1 failed', exact: true });
+  const failedCheck = result.getByText(/^Check \d+: /);
+  const testDraft = panel.getByRole('button', { name: 'Test saved draft', exact: true });
+  const finishTest = () => page.evaluate(() => window.dispatchEvent(new Event('release-fixture-complete-test')));
+  await testDraft.click();
+  await expect(status).toBeFocused();
+  const name = page.locator('[data-recued-recipe-editor-recipe-name]');
+  await name.focus();
+  await finishTest();
+  await expect(heading).toBeVisible();
+  await expect(name).toBeFocused();
+
+  await testDraft.click();
+  await expect(status).toBeFocused();
+  await finishTest();
+  await expect(heading).toBeFocused();
+  await expect(failedCheck).toBeInViewport();
+  await expect(panel.getByRole('button', { name: 'Review activation', exact: true })).toBeDisabled();
+
+  const passedGroup = result.getByText('1 passed case', { exact: true });
+  const passingCase = result.getByText('Working sample: passed', { exact: true });
+  await expect(passedGroup.locator('..')).toHaveJSProperty('open', false);
+  await passedGroup.click();
+  await passingCase.focus();
+  await page.setViewportSize({ width: 390, height: 740 });
+  await expect(passedGroup).toHaveCount(0);
+  await expect(passingCase).toBeFocused();
+  await expect(result.locator(':scope > details > summary')).toHaveText(['Working sample: passed', 'Empty result: failed']);
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(passedGroup).toBeVisible();
+  await expect(passingCase).toBeFocused();
+});
+
+test('keeps the focused disclosure and action reachable as the release footer reflows', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await open(page);
+  await suite(page);
+  const sample = Array.from({ length: 32 }, (_, index) => index + 1);
+  await draft(page, JSON.stringify(sample));
+  const panel = await review(page);
+  const activate = panel.getByRole('button', { name: 'Activate reviewed draft', exact: true });
+  await expect(activate).toBeInViewport({ ratio: 1 });
+
+  const fullDraft = panel.getByText('Full saved draft', { exact: true });
+  await fullDraft.evaluate(summary => {
+    const footer = summary.closest('[data-release-review]')!.querySelector('.recipe-editor-release-footer')!;
+    const scrollport = summary.closest('[data-recued-webclient-content]') ?? document.scrollingElement!;
+    scrollport.scrollTop += summary.getBoundingClientRect().top - footer.getBoundingClientRect().top - 8;
+    (summary as HTMLElement).focus({ preventScroll: true });
+  });
+  await expect(fullDraft).toBeFocused();
+  await expect.poll(() => fullDraft.evaluate(summary => {
+    const box = summary.getBoundingClientRect();
+    return summary.contains(document.elementFromPoint(box.left + 8, box.top + box.height / 2));
+  })).toBe(true);
+  await page.keyboard.press('Enter');
+  await expect(fullDraft.locator('..')).toHaveAttribute('open', '');
+
+  await activate.focus();
+  await page.setViewportSize({ width: 1280, height: 360 });
+  await expect(activate).toBeFocused();
+  await expect(activate).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Enter');
+  await expect(panel.locator('[data-release-status]')).toContainText('Activated release 2.');
+  expect(await activeInput(page)).toEqual(sample);
+});
+
+test('D-410 ruling 17 — an activation cancelled at the warning leaves the review as it was; Activate then activates', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await open(page, 'cancelled-activation');
+  await suite(page);
+  await draft(page);
+  const panel = await review(page);
+  const status = panel.locator('[data-release-status]');
+  const before = { text: await status.textContent(), state: await status.getAttribute('data-state') };
+  await panel.getByRole('button', { name: 'Activate reviewed draft', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('release-fixture-cancelled'))).toBe('true');
+  // Nothing failed and nothing is to retry: the same line, the same review and button, the recipe as it was.
+  await expect(status).toHaveAttribute('data-state', before.state!);
+  await expect(status).toHaveText(before.text!);
+  await expect(status).toHaveAttribute('role', 'status');
+  await expect(panel.locator('[data-release-review]')).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Retry activation', exact: true })).toHaveCount(0);
+  expect(await activeInput(page)).toEqual([]);
+  await panel.getByRole('button', { name: 'Activate reviewed draft', exact: true }).click();
+  await expect(status).toContainText('Activated release 2.');
+  expect(await activeInput(page)).toEqual([1, 2]);
+});
+
+test('resolves newly missing live schedule settings and re-reviews without rerunning draft tests', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, 'schedule-impact');
+  await suite(page);
+  const panel = await draft(page);
+  await review(page);
+  const activate = panel.getByRole('button', { name: 'Activate reviewed draft', exact: true });
+  const reviewAgain = panel.getByRole('button', { name: 'Review activation', exact: true });
+  await expect(activate).toBeEnabled();
+
+  await page.evaluate(() => sessionStorage.setItem('release-fixture-board-missing', 'true'));
+  await activate.click();
+  await expect(panel.getByRole('alert')).toContainText('Review activation again');
+  await expect(reviewAgain).toBeEnabled();
+  await reviewAgain.click();
+  const schedule = panel.getByRole('link', { name: /Client digest · Monday at 8:30 AM/ });
+  await expect(schedule).toHaveAttribute('href', '#automation/schedules/monday-client-digest');
+  await expect(panel.getByText('Needs Board.', { exact: true })).toBeVisible();
+  await expect(activate).toBeDisabled();
+  expect(await activeInput(page)).toEqual([]);
+
+  await page.evaluate(() => sessionStorage.removeItem('release-fixture-board-missing'));
+  await reviewAgain.click();
+  await expect(schedule).toHaveCount(0);
+  await activate.click();
+  await expect(panel.locator('[data-release-status]')).toContainText('Activated release 2.');
+  expect(await activeInput(page)).toEqual([1, 2]);
+});
+
+test('shows the affected caller step after a stale review and blocks activation until it is fixed', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, 'caller-impact');
+  await suite(page);
+  const panel = await draft(page);
+  await review(page);
+  const activate = panel.getByRole('button', { name: 'Activate reviewed draft', exact: true });
+  const reviewAgain = panel.getByRole('button', { name: 'Review activation', exact: true });
+  await expect(activate).toBeEnabled();
+
+  await page.evaluate(() => sessionStorage.setItem('release-fixture-caller-stale', 'true'));
+  await activate.click();
+  await expect(panel.getByRole('alert')).toContainText('Review activation again to see the affected steps');
+  await reviewAgain.click();
+  const caller = panel.getByRole('link', { name: 'Weekly project review', exact: true });
+  await expect(caller).toHaveAttribute('href', '#kitchen/recipe/weekly-project-review');
+  await expect(panel.getByText('Run step “load_project”', { exact: true })).toBeVisible();
+  await expect(panel.getByText('Needs workspace_id.', { exact: true })).toBeVisible();
+  await expect(panel.getByText('Still passes removed input project_id.', { exact: true })).toBeVisible();
+  await expect(activate).toBeDisabled();
+  expect(await activeInput(page)).toEqual([]);
+
+  await page.evaluate(() => sessionStorage.removeItem('release-fixture-caller-stale'));
+  await reviewAgain.click();
+  await expect(caller).toHaveCount(0);
+  await activate.click();
+  await expect(panel.locator('[data-release-status]')).toContainText('Activated release 2.');
+});
+
 for (const width of [280,1280]) {
   // D-201 Slice 10BD (10AY findings 12 and 13) — a release draft kept without
   // `variables`: compared as written with the editor's copy, which has them

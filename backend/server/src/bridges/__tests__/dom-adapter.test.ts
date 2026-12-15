@@ -1,6 +1,7 @@
 /** D-169 P0 - DOM-ingredient bridge runner consumer adapter tests. */
 
 import { describe, expect, it, vi } from 'vitest';
+import { BRIDGE_CLICK_OUTPUT_KEYS, BRIDGE_FILL_OUTPUT_KEYS, BRIDGE_PRESS_OUTPUT_KEYS, BRIDGE_TABLE_OUTPUT_KEYS } from '@recued/contracts';
 import type {
   BridgeErrorCode,
   BridgeResult,
@@ -576,8 +577,7 @@ describe('D-169 P0 - bridge DOM adapter dispatch', () => {
     expect(requestAt(dispatch, 0)).toMatchObject({
       action: 'fill',
       args: { selector: '#subject', value: '12345' },
-      // D-335 slice J — and a CAPTCHA the page then shows.
-      expects_output_keys: ['filled', 'challenge', 'acted_on'],
+      expects_output_keys: [...BRIDGE_FILL_OUTPUT_KEYS],
     });
   });
 
@@ -614,7 +614,7 @@ describe('D-169 P0 - bridge DOM adapter dispatch', () => {
     expect(requestAt(dispatch, 0)).toMatchObject({
       action: 'click',
       args: { selector: '#send' },
-      expects_output_keys: ['clicked', 'page', 'url', 'title', 'moved', 'challenge', 'problem', 'failed', 'sent', 'acted_on'],
+      expects_output_keys: BRIDGE_CLICK_OUTPUT_KEYS,
     });
   });
 
@@ -672,7 +672,7 @@ describe('D-335 - core.dom.inspect', () => {
     expect(requests(dispatch)).toEqual([expect.objectContaining({
       // D-335 slice P — and how much to read: HTML goes to a model as it is, so 40,000 as before.
       action: 'inspect', args: { page: '7:ABC123', ref: 'e3', max_chars: 40_000, max_value_chars: 2_000 },
-      expects_output_keys: ['page', 'url', 'title', 'html', 'truncated', 'selector_matches', 'selected_index'],
+      expects_output_keys: ['page', 'url', 'title', 'html', 'truncated', 'selector_matches', 'selected_index', 'document_response_status'],
       ingredient: expect.objectContaining({ slug: INSPECT, domain_allowlist: [TARGET_A] }),
     })]);
   });
@@ -724,7 +724,7 @@ describe('D-335 - core.dom.click and core.dom.write by ref', () => {
     await expect(adapter(click.call({ target: TARGET_A, page: '7:ABC123', ref: 'e3' }))).resolves.toEqual({ clicked: 1,
       page_observation: { state: 'unavailable', requested_page: '7:ABC123', reason: 'missing_html' } });
     expect(requests(dispatch)).toEqual([expect.objectContaining({ action: 'click', args: { page: '7:ABC123', ref: 'e3' },
-      expects_output_keys: ['clicked', 'page', 'url', 'title', 'moved', 'challenge', 'problem', 'failed', 'sent', 'acted_on'] })]);
+      expects_output_keys: BRIDGE_CLICK_OUTPUT_KEYS })]);
   });
 
   it('slice J — a CAPTCHA the page shows after a click or typing is in the step\'s output; whether it moved is not', async () => {
@@ -758,8 +758,7 @@ describe('D-335 - core.dom.click and core.dom.write by ref', () => {
       .resolves.toEqual({ pressed: 'Enter', sent: true, moved: true, ...landed,
         page_observation: { state: 'unavailable', requested_page: landed.page, reason: 'missing_html' } });
     expect(requests(dispatch)).toEqual([expect.objectContaining({ action: 'press', args: { page: '7:ABC123', ref: 'e3', key: 'Enter' },
-      expects_output_keys: ['pressed', 'page', 'url', 'title', 'moved', 'challenge', 'problem', 'failed', 'sent', 'acted_on',
-        'selected_text', 'focused'] })]);
+      expects_output_keys: BRIDGE_PRESS_OUTPUT_KEYS })]);
   });
 
   it('slice U — a key by selector, as Press a key on a web page passes body for a shortcut of the whole page', async () => {
@@ -925,7 +924,33 @@ describe('D-335 slice H - core.dom.wait, core.dom.table and core.dom.screenshot'
       data_hint: expect.any(Object),
       data_columns: [{ field: 'Deal', label: 'Deal' }], data_fields: [{ field: 'Deal', types: ['string'] }] });
     expect(requests(dispatch)).toEqual([expect.objectContaining({ action: 'read_table', args: { page: PAGE, selector: '#deals' },
-      expects_output_keys: ['page', 'url', 'title', 'columns', 'rows', 'truncated', 'sort'] })]);
+      expects_output_keys: [...BRIDGE_TABLE_OUTPUT_KEYS] })]);
+  });
+
+  it('keeps the grid available when the additional declared cells would exhaust the read budget', async () => {
+    const rows = Array.from({ length: 20 }, (_, index) => [`Batch ${index + 1} ${'ready '.repeat(150).trim()}`]);
+    const cell_headers = rows.map((_, index) => ({ row: index + 1, column: 1, headers: ['Release schedule '.repeat(55).trim()] }));
+    const answer = { page: PAGE, url: 'https://app.example.com/deals', title: 'Deals', columns: ['Deal'], rows,
+      truncated: false, cell_headers };
+    const { adapter } = setupAdapter({ manifest: table.manifest, dispatch: async () => completed(okResult(answer)) });
+    const result = await adapter(table.call({ target: TARGET_A, page: PAGE, selector: '#deals' }));
+    expect(result).toMatchObject({ ...answer, data_source_complete: true, data_hint: { select_step: { select: ['Deal'] } } });
+    expect(result).not.toHaveProperty('declared_cells');
+  });
+
+  it('keeps declared cell headers when optional link evidence would exhaust the read budget', async () => {
+    const rows = Array.from({ length: 20 }, () => ['Available '.repeat(88).trim()]);
+    const headers = ['Layout '.repeat(78).trim()];
+    const cell_headers = rows.map((_, index) => ({ row: index + 1, column: 1, headers }));
+    const cell_links = rows.slice(0, 12).map((_, index) => ({
+      row: index + 1, column: 1, label: 'Show trip details '.repeat(4).trim(), ref: `e${index + 1}`,
+    }));
+    const answer = { page: PAGE, url: 'https://app.example.com/deals', title: 'Deals', columns: ['Deal'], rows,
+      truncated: false, cell_headers, cell_links };
+    const { adapter } = setupAdapter({ manifest: table.manifest, dispatch: async () => completed(okResult(answer)) });
+    const result = await adapter(table.call({ target: TARGET_A, page: PAGE, selector: '#deals' }));
+    expect(result).toMatchObject({ rows, declared_cells: rows.map(([value]) => ({ headers, value })) });
+    expect(result).not.toHaveProperty('cell_links');
   });
 
   it.each([
@@ -944,12 +969,76 @@ describe('D-335 slice H - core.dom.wait, core.dom.table and core.dom.screenshot'
       page: PAGE, url: 'https://app.example.com/deals', title: 'Deals', image: picture, mime_type: 'image/jpeg', width: 800, height: 600 })) });
     const output = await adapter(shot.call({ target: TARGET_A, page: PAGE, ref: 'e4' })) as Record<string, unknown>;
     expect(requests(dispatch)).toEqual([expect.objectContaining({ action: 'screenshot_page', args: { page: PAGE, ref: 'e4' },
-      expects_output_keys: ['page', 'url', 'title', 'image', 'mime_type', 'width', 'height', 'screen', 'screens'] })]);
+      expects_output_keys: ['page', 'url', 'title', 'image', 'mime_type', 'width', 'height', 'screen', 'screens', 'viewport', 'crop'] })]);
     expect(output).toEqual({ page: PAGE, url: 'https://app.example.com/deals', title: 'Deals', width: 800, height: 600,
       image: { type: 'image', image_id: expect.stringMatching(/^[\w-]{8,64}$/), mime_type: 'image/jpeg', width: 800, height: 600 } });
     // The output holds no picture; the store does.
     expect(JSON.stringify(output)).not.toContain(picture);
     expect(images.get((output.image as { image_id: string }).image_id)).toEqual({ mime_type: 'image/jpeg', data: picture, width: 800, height: 600 });
+  });
+
+  it('renders an explicit element screenshot and refuses it without a scope', async () => {
+    const picture = { page: PAGE, url: 'https://app.example.com/deals', title: 'Deals', image: 'QUJD',
+      mime_type: 'image/jpeg', width: 320, height: 180 };
+    const { adapter, dispatch } = setupAdapter({ manifest: shot.manifest,
+      dispatch: async () => completed(okResult(picture)) });
+    const input = { target: TARGET_A, page: PAGE, capture: 'element' };
+    await expectIngredientCode(() => adapter(shot.call(input)), 'DOM_SELECTOR_MISSING');
+    expect(dispatch).not.toHaveBeenCalled();
+    await expect(adapter(shot.call({ ...input, ref: 'e4' }))).resolves.toMatchObject({ width: 320, height: 180 });
+    expect(requests(dispatch)).toEqual([expect.objectContaining({ action: 'screenshot_page', args: { page: PAGE, ref: 'e4' } })]);
+  });
+
+  it('validates a screenshot crop and requires the requested crop receipt', async () => {
+    const crop = { x: 0.25, y: 0.5, width: 0.5, height: 0.25 };
+    const input = { target: TARGET_A, page: PAGE, crop };
+    const picture = { page: PAGE, url: 'https://app.example.com/deals', title: 'Deals', image: 'QUJD',
+      mime_type: 'image/jpeg', width: 400, height: 150 };
+    const { adapter, dispatch } = setupAdapter({ manifest: shot.manifest,
+      dispatch: async () => completed(okResult({ ...picture, crop })) });
+    await expectIngredientCode(() => adapter(shot.call({ ...input, crop: { ...crop, y: 0.8 } })), 'DOM_SELECTOR_MISSING');
+    expect(requests(dispatch)).toHaveLength(0);
+    await expect(adapter(shot.call(input))).resolves.toMatchObject({ crop, width: 400, height: 150 });
+    expect(requests(dispatch)).toEqual([expect.objectContaining({ action: 'screenshot_page', args: { page: PAGE, crop } })]);
+    for (const receipt of [{}, { crop: { ...crop, x: 0.1 } }]) {
+      const unconfirmed = setupAdapter({ manifest: shot.manifest, dispatch: async () => completed(okResult({ ...picture, ...receipt })) });
+      await expectIngredientCode(() => unconfirmed.adapter(shot.call(input)), 'ROLE_RESTRICTION');
+    }
+  });
+
+  it('dispatches a decoded frame by capability and requires its position receipt', async () => {
+    const url = 'https://app.example.com/deals';
+    const position = { source_url: 'https://app.example.com/briefing.webm', time_seconds: 4 };
+    const payload = { page: PAGE, url, title: 'Deals', image: 'QUJD', mime_type: 'image/jpeg', width: 480, height: 288 };
+    const input = { target: TARGET_A, page: PAGE, selector: '#briefing', capture: 'video_frame' };
+    const { adapter, dispatch } = setupAdapter({ manifest: shot.manifest,
+      dispatch: async () => completed(okResult({ ...payload, video_frame: position })) });
+    await expect(adapter(shot.call(input))).resolves.toMatchObject({
+      video_frame: position, image: { type: 'image', mime_type: 'image/jpeg', width: 480, height: 288 },
+    });
+    expect(requests(dispatch)).toEqual([expect.objectContaining({
+      action: 'capture_video_frame', args: { page: PAGE, selector: '#briefing' },
+      expects_output_keys: expect.arrayContaining(['video_frame']),
+    })]);
+    const plain = setupAdapter({ manifest: shot.manifest, dispatch: async () => completed(okResult(payload)) });
+    await expectIngredientCode(() => plain.adapter(shot.call(input)), 'INGREDIENT_ADAPTER_ALL_FAILED');
+    await expectIngredientCode(() => adapter(shot.call({ ...input, screen: 2 })), 'DOM_SELECTOR_MISSING');
+    expect(requests(dispatch)).toHaveLength(1);
+  });
+
+  it('requires a preparation receipt for a frame saved for OCR', async () => {
+    const url = 'https://app.example.com/deals';
+    const payload = { page: PAGE, url, title: 'Deals', image: 'QUJD', mime_type: 'image/jpeg', width: 480, height: 288,
+      video_frame: { source_url: 'https://app.example.com/briefing.webm', time_seconds: 4 } };
+    const input = { target: TARGET_A, page: PAGE, selector: '#briefing', capture: 'video_frame_ocr' };
+    const { adapter, dispatch } = setupAdapter({ manifest: shot.manifest,
+      dispatch: async () => completed(okResult({ ...payload, ocr_regions: 2 })) });
+    await expect(adapter(shot.call(input))).resolves.toMatchObject({ video_frame: payload.video_frame, ocr_regions: 2 });
+    expect(requests(dispatch)).toEqual([expect.objectContaining({
+      action: 'capture_video_frame_ocr', expects_output_keys: expect.arrayContaining(['video_frame', 'ocr_regions']),
+    })]);
+    const beforeOcr = setupAdapter({ manifest: shot.manifest, dispatch: async () => completed(okResult(payload)) });
+    await expectIngredientCode(() => beforeOcr.adapter(shot.call(input)), 'INGREDIENT_ADAPTER_ALL_FAILED');
   });
 
   it.each([
@@ -1121,7 +1210,8 @@ describe('D-169 P0 - DOM adapter idempotency keys', () => {
     const unavailable = vi.fn((): never => { throw new Error('A provider hook must not run without reviewed metadata'); });
     const scope: PreapprovalIoContext = { prepareDomCommand: unavailable, aiSlot: unavailable,
       coversAiFileAsk: unavailable, readAiFile: unavailable, readHttpFile: unavailable, beforeAiProvider: unavailable,
-      beforeCliProvider: unavailable, validateProvider: unavailable, beforeProvider: unavailable,
+      recheckAiProvider: unavailable, markAiProviderEntered: unavailable, beforeCliProvider: unavailable,
+      validateProvider: unavailable, beforeProvider: unavailable, recheckProvider: unavailable,
       coversMailAttachmentAsks: unavailable, validateMail: unavailable, readMailAttachment: unavailable,
       fileAccess: unavailable, beforeMailProvider: unavailable };
     const { adapter, dispatch } = setupAdapter();

@@ -8,16 +8,40 @@ const uncertain = (db: Database.Database,reference: string) => {
   return Boolean(claim && !['sent','confirmed','reconciled','not_sent','released'].includes(claim.status));
 };
 /** An account follow-up owns linked invoices until paused, including after Send.
- * Historical reservations also fence invoices while an email outcome is unknown. */
+ * Historical reservations also fence invoices while an email outcome is unknown.
+ * A job's balance invoice has an id of its own, no sign-off's: its account is its job's, whose statement lists it. */
 export const accountReminderOwnsInvoice = (db: Database.Database,signoffId: string): boolean => {
   if (!exists(db,'customer_account_payment_reminders')) return false;
+  const balance = exists(db,'quote_signoff_balance_invoices')
+    ? db.prepare('SELECT job_id FROM quote_signoff_balance_invoices WHERE target_id=?').get(signoffId) as { job_id: string } | undefined
+    : undefined;
   if (db.prepare(`SELECT 1 FROM quote_signoffs s
     JOIN customer_account_jobs j ON j.job_id=COALESCE(json_extract(s.plan_json,'$.addition.root_signoff_id'),s.signoff_id)
     JOIN customer_account_payment_reminders r ON r.account_id=j.account_id
-    WHERE s.signoff_id=? AND r.due_at IS NOT NULL LIMIT 1`).get(signoffId)) return true;
+    WHERE s.signoff_id=? AND r.due_at IS NOT NULL LIMIT 1`).get(balance?.job_id ?? signoffId)) return true;
   const reserved = db.prepare('SELECT reference FROM customer_account_payment_reminder_invoices WHERE signoff_id=?')
     .all(signoffId) as Array<{ reference: string }>;
   return reserved.some(row => uncertain(db,row.reference));
+};
+/** D-410 slice 12b (the owner, 2026-12-12: "yes") — an Invoice Book invoice whose payment follow-up is the owner's, in
+ * Reception → Customer jobs. Each invoice a job issues is `quote_signoff_<id>`, by its own id there: the job's, an
+ * addition's, or its balance's (an id of its own). Its own payment reminder has a date (scheduled, due or sent, until
+ * paused) or an earlier one's email outcome is unknown; or its job's account follow-up owns it. The AI automation's
+ * payment reminders leave such an invoice to that follow-up. */
+export const customerFollowUpOwnsInvoice = (db: Database.Database,invoiceId: string): boolean => {
+  if (!invoiceId.startsWith('quote_signoff_')) return false;
+  const id = invoiceId.slice('quote_signoff_'.length);
+  if (accountReminderOwnsInvoice(db,id)) return true;
+  // A balance's account is its job's (above). Its job's earlier account email whose outcome is unknown, about the
+  // job's other invoices, holds it too: another email about that job waits until it is known.
+  const balance = exists(db,'quote_signoff_balance_invoices')
+    ? db.prepare('SELECT job_id FROM quote_signoff_balance_invoices WHERE target_id=?').get(id) as { job_id: string } | undefined
+    : undefined;
+  if (balance !== undefined && accountReminderOwnsInvoice(db,balance.job_id)) return true;
+  if (!exists(db,'quote_payment_reminders')) return false;
+  const own = db.prepare('SELECT due_at,last_draft_reference FROM quote_payment_reminders WHERE signoff_id=?').get(id) as
+    { due_at: number | null;last_draft_reference: string | null } | undefined;
+  return own !== undefined && (own.due_at !== null || (own.last_draft_reference !== null && uncertain(db,own.last_draft_reference)));
 };
 export const assertNoUncertainInvoiceReminders = (db: Database.Database,signoffIds: string[],except?: string): void => {
   if (!signoffIds.length) return;

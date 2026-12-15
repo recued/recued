@@ -184,10 +184,31 @@ const LIVE_DRIVES_ASKED_FOR = process.env.RECUED_LIVE_DRIVES === '1';
  *  pages they were recorded on, so they prove the work on the day they run and gate nothing; a site that
  *  redeploys turns them red with no commit (practice.expandtesting.com, 2026-11-22: J and M).
  *    - The replay of the benchmark's tasks made into recipes (slice B4): `npm run test:d402-replay`.
- *    - The conversion rate, a measurement, not a test: `npm run measure:d402-conversion`. */
+ *    - The conversion rate, a measurement, not a test: `npm run measure:d402-conversion`.
+ *  And D-413's IMAP first read that fails partway after a restart, on the dev fixture, kept out of the sweep by the
+ *  owner, 2026-12-11: "outside of the suite so that it won't be used on the full-sweep":
+ *  `npm run test:d413-imap-restart`.
+ *  And D-410 slice 11, the AI automation driven live on the owner's real model (dev.env's Qwen), its outside world
+ *  scripted (the owner, 2026-12-11: "isnt mock is enough for the live drive after all we are testing the procedures?"):
+ *  what a model does with a message changes with no commit, so it proves the day it runs. `npm run test:d410-live`.
+ *  And its slice 12a, the follow-ups on the owner's watched emails driven live the same way (§12 slice 12a, step 3):
+ *  `npm run test:d410-outreach-live`. And its slice 12b, getting paid driven live the same way, the test's clock moved to
+ *  each reminder's time (§12 slice 12b, its fifth part): `npm run test:d410-getting-paid-live`. And its slice 12c, errands
+ *  on a renewal driven live the same way (§12 slice 12c, its fifth part): `npm run test:d410-errands-live`. And its
+ *  slice 12e, a tenant's request driven live the same way (its fifth part): `npm run test:d410-tenants-live`. And its
+ *  slice 12g, a comment's case's turn on the owner's YouTube channel driven live the same way (its second part, its third
+ *  step): `npm run test:d410-comments-live`. */
 const STANDALONE_DRIVES: Readonly<Record<string, string>> = {
   'backend/server/src/__tests__/d-402-benchmark-replay-standalone.test.ts': 'RECUED_D402_REPLAY',
   'backend/server/src/__tests__/d-402-conversion-rate-standalone.test.ts': 'D402_MEASURE',
+  'backend/server/src/collections/mail/__tests__/d-413-imap-restart-read-fails-standalone.test.ts': 'RECUED_D413_IMAP_RESTART',
+  'backend/server/src/__tests__/d-410-slice-11-live-standalone.test.ts': 'RECUED_D410_LIVE',
+  'backend/server/src/__tests__/d-410-slice-12a-live-standalone.test.ts': 'RECUED_D410_OUTREACH_LIVE',
+  'backend/server/src/__tests__/d-410-slice-12b-live-standalone.test.ts': 'RECUED_D410_GETTING_PAID_LIVE',
+  'backend/server/src/__tests__/d-410-slice-12c-live-standalone.test.ts': 'RECUED_D410_ERRANDS_LIVE',
+  'backend/server/src/__tests__/d-410-slice-12e-live-standalone.test.ts': 'RECUED_D410_TENANTS_LIVE',
+  'backend/server/src/__tests__/d-410-slice-12f-live-standalone.test.ts': 'RECUED_D410_HIRING_LIVE',
+  'backend/server/src/__tests__/d-410-slice-12g-live-standalone.test.ts': 'RECUED_D410_COMMENTS_LIVE',
 };
 const STANDALONE_LEFT_OUT = Object.entries(STANDALONE_DRIVES)
   .filter(([, variable]) => process.env[variable] !== '1').map(([file]) => file);

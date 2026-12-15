@@ -5,11 +5,15 @@ export const BROWSER_COLLECT_MAX_ITEMS = 500;
 export const BROWSER_COLLECT_MAX_SECONDS = 120;
 export const BROWSER_COLLECT_MAX_CHARS = 40_000;
 export const BROWSER_COLLECT_VALUE_CHARS = 2_000;
+export const BROWSER_COLLECT_MAX_SELECTOR_ALTERNATIVES = 4;
 export const BROWSER_COLLECT_KEYS = ['items', 'fields', 'next', 'max_pages', 'max_items', 'max_seconds', 'dedupe_by', 'where'] as const;
+export const BROWSER_COLLECT_ATTRIBUTES = ['href', 'src', 'title', 'alt', 'value', 'aria-label', 'name', 'id', 'min', 'max'] as const;
 
 export interface BrowserCollectField {
   readonly selector: string;
-  readonly attribute?: 'href' | 'src' | 'title' | 'alt' | 'value' | 'aria-label' | 'name' | 'id';
+  /** Within the nearest earlier sibling of the item that has selector matches. */
+  readonly from?: 'preceding_sibling';
+  readonly attribute?: typeof BROWSER_COLLECT_ATTRIBUTES[number];
   readonly many?: boolean;
   readonly required?: boolean;
 }
@@ -50,7 +54,7 @@ export type BrowserCollectSelector = readonly (readonly BrowserCollectSelectorPa
  * descendant/child combinators, comma alternatives, :scope and sibling positions
  * (:nth-child/:nth-of-type, their last variants, first/last/only). Other syntax
  * is rejected before any browser command, rather than partially interpreted. */
-export const parseBrowserCollectSelector = (value: unknown): BrowserCollectSelector | undefined => {
+const readCollectSelector = (value: unknown): BrowserCollectSelectorPart[][] | { alternativeCount: number } | undefined => {
   if (typeof value !== 'string' || value.length > 256 || value.trim() === '' || value.includes('\\')) return undefined;
   const groups: BrowserCollectSelectorPart[][] = [];
   let parts: BrowserCollectSelectorPart[] = [], token = '', bracket = false, parentheses = false, quote = '', relation: 'descendant' | 'child' = 'descendant';
@@ -116,7 +120,7 @@ export const parseBrowserCollectSelector = (value: unknown): BrowserCollectSelec
     if (!bracket && !parentheses && (character === ',' || character === '>' || /\s/.test(character))) {
       if (!flush()) return undefined;
       if (character === ',') {
-        if (needsToken || parts.length === 0 || groups.length >= 3) return undefined;
+        if (needsToken || parts.length === 0) return undefined;
         groups.push(parts); parts = []; relation = 'descendant'; needsToken = true;
       } else if (character === '>') {
         if (needsToken || parts.length === 0) return undefined;
@@ -127,12 +131,26 @@ export const parseBrowserCollectSelector = (value: unknown): BrowserCollectSelec
     token += character;
   }
   if (bracket || parentheses || quote !== '' || !flush() || needsToken || parts.length === 0) return undefined;
-  groups.push(parts); return groups;
+  groups.push(parts);
+  return groups.length <= BROWSER_COLLECT_MAX_SELECTOR_ALTERNATIVES ? groups : { alternativeCount: groups.length };
 };
 
-/** Positional matching needs a negotiated snapshot of the original siblings. */
+export const parseBrowserCollectSelector = (value: unknown): BrowserCollectSelector | undefined => {
+  const parsed = readCollectSelector(value);
+  return Array.isArray(parsed) ? parsed : undefined;
+};
+
+const selectorProblem = (value: unknown, message: string): string | undefined => {
+  const parsed = readCollectSelector(value);
+  if (Array.isArray(parsed)) return;
+  if (parsed) return `${message} The selector has ${parsed.alternativeCount} comma-separated alternatives. Use at most ${BROWSER_COLLECT_MAX_SELECTOR_ALTERNATIVES} observed selectors.`;
+  return message + ' Use tag, .class, #id, [attribute], spaces, >, :scope, or :nth-child/:nth-of-type with an integer, odd/even or An+B.';
+};
+
+/** Positional matching and preceding-sibling fields need the original sibling structure. */
 export const browserCollectNeedsStructure = (spec: BrowserCollectSpec): boolean =>
-  [spec.items, ...Object.values(spec.fields).map(field => field.selector),
+  Object.values(spec.fields).some(field => field.from === 'preceding_sibling')
+  || [spec.items, ...Object.values(spec.fields).map(field => field.selector),
     ...(spec.next && 'selector' in spec.next ? [spec.next.selector] : [])]
     .some(selector => parseBrowserCollectSelector(selector)?.some(group => group.some(part => part.positions?.length)));
 
@@ -140,7 +158,6 @@ const record = (value: unknown): value is Record<string, unknown> => value !== n
 const extra = (value: Record<string, unknown>, keys: readonly string[]) => Object.keys(value).some(key => !keys.includes(key));
 const bounded = (value: unknown, limit: number): value is number => Number.isInteger(value) && (value as number) > 0 && (value as number) <= limit;
 const text = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '' && value.length <= 256;
-const ATTRIBUTES = ['href', 'src', 'title', 'alt', 'value', 'aria-label', 'name', 'id'];
 
 /** Caller corrections, not page evidence. Values are never echoed, except finite numeric bounds. */
 export interface BrowserCollectViolation {
@@ -166,8 +183,8 @@ export const parseBrowserCollectSpec = (value: Record<string, unknown>):
       ...(limits ? { expected_type: 'integer', min: limits.min, max: limits.max,
         ...(typeof limits.value === 'number' && Number.isFinite(limits.value) ? { received: limits.value } : {}) } : {}) });
   };
-  const selectorHelp = 'Use tag, .class, #id, [attribute], spaces, >, :scope or :nth-child/:nth-of-type (integer, odd/even or An+B); other CSS is unsupported.';
-  if (!parseBrowserCollectSelector(value.items)) invalid('items', `items needs a selector over cleaned HTML. ${selectorHelp}`);
+  const itemsError = selectorProblem(value.items, 'items needs a selector over cleaned HTML.');
+  if (itemsError) invalid('items', itemsError);
   const validFields = record(value.fields) && Object.keys(value.fields).length > 0 && Object.keys(value.fields).length <= 8;
   if (!validFields) invalid('fields', 'fields needs 1 to 8 named fields');
   const fields: Record<string, BrowserCollectField> = {};
@@ -176,15 +193,20 @@ export const parseBrowserCollectSpec = (value: Record<string, unknown>):
       invalid('fields', `invalid field name ${name.slice(0, 40)}`); continue;
     }
     const field = typeof raw === 'string' ? { selector: raw } : raw;
-    if (!record(field) || extra(field, ['selector', 'attribute', 'many', 'required'])) {
-      invalid(`fields.${name}`, `field ${name} needs a selector, with optional attribute, many or required`); continue;
+    if (!record(field) || extra(field, ['selector', 'from', 'attribute', 'many', 'required'])) {
+      invalid(`fields.${name}`, `field ${name} needs a selector, with optional from, attribute, many or required`); continue;
     }
-    if (!parseBrowserCollectSelector(field.selector)) {
-      invalid(`fields.${name}.selector`, `field ${name} has an unsupported selector. ${selectorHelp}`); continue;
+    const selectorError = selectorProblem(field.selector, `field ${name} has an unsupported selector.`);
+    if (selectorError) {
+      invalid(`fields.${name}.selector`, selectorError); continue;
     }
-    if (field.attribute !== undefined && (typeof field.attribute !== 'string' || !ATTRIBUTES.includes(field.attribute))) invalid(`fields.${name}.attribute`, `field ${name} names an unsupported attribute`);
+    if (field.attribute !== undefined && !BROWSER_COLLECT_ATTRIBUTES.some(attribute => attribute === field.attribute))
+      invalid(`fields.${name}.attribute`, `field ${name} names an unsupported attribute`);
+    if (field.from !== undefined && field.from !== 'preceding_sibling')
+      invalid(`fields.${name}.from`, `field ${name} from must be preceding_sibling when supplied`);
     for (const key of ['many', 'required']) if (field[key] !== undefined && typeof field[key] !== 'boolean') invalid(`fields.${name}.${key}`, `field ${name}.${key} is true or false`);
-    fields[name] = { selector: String(field.selector).trim(), ...(field.attribute !== undefined ? { attribute: field.attribute as BrowserCollectField['attribute'] } : {}),
+    fields[name] = { selector: String(field.selector).trim(), ...(field.from === 'preceding_sibling' ? { from: field.from } : {}),
+      ...(field.attribute !== undefined ? { attribute: field.attribute as BrowserCollectField['attribute'] } : {}),
       ...(field.many !== undefined ? { many: field.many as boolean } : {}), ...(field.required !== undefined ? { required: field.required as boolean } : {}) };
   }
   // 2026-11-21 (D-402, benchmark task I, live) — a bound written above its maximum is read at the maximum, and the collection
@@ -217,8 +239,11 @@ export const parseBrowserCollectSpec = (value: Record<string, unknown>):
     else if (value.next.text !== undefined) {
       if (!text(value.next.text)) invalid('next.text', 'next.text names the next-page link');
       else next = { text: value.next.text.trim() };
-    } else if (!parseBrowserCollectSelector(value.next.selector)) invalid('next.selector', `next.selector needs a selector over cleaned HTML. ${selectorHelp}`);
-    else next = { selector: String(value.next.selector).trim() };
+    } else {
+      const selectorError = selectorProblem(value.next.selector, 'next.selector needs a selector over cleaned HTML.');
+      if (selectorError) invalid('next.selector', selectorError);
+      else next = { selector: String(value.next.selector).trim() };
+    }
   }
   if (typeof value.max_pages === 'number' && value.max_pages > 1 && value.next === undefined) invalid('next', 'next is required when max_pages is greater than 1');
   let dedupe: string[] | undefined;

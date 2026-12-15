@@ -170,6 +170,14 @@ export interface PreflightSignalDetails {
   approval_clamped_from?: OperationApproval;
   /** D-209 §1.7 — authorization posture before review/quality lifts. */
   authorization_provenance?: AuthorizationProvenance;
+  /** D-410 slice 8 — inside an AI automation, the rows its ask shows: its case, the action and its rank, its grid, the
+   *  sums of a payout (`aiAutomationAskRows`). The host records them on the hold
+   *  (`PreflightCheckpointContext.ai_automation_rows`), so a pack op held at the catalog gate says why it asks. */
+  ai_automation_rows?: ReadonlyArray<{ readonly label: string; readonly value: string }>;
+  /** D-410 ruling 16, part 5c — the call waits for a colleague's yes, not the owner's: the one field the engine DOES
+   *  branch on. It ends the run with `awaiting_peer`, never `awaiting_approval`, so no host path offers the owner an
+   *  answer that is not theirs to give (D-234: the owner can only cancel or wait on such a hold). */
+  person_approval?: import('./owner-checks.js').OwnerCheckPersonHold;
 }
 
 /** Thrown from inside an `ingredientExecutor` when a boundary-crossing
@@ -227,6 +235,8 @@ export class PreflightRequiredSignal extends Error {
   readonly owner_override_offer?: PreflightOverrideOffer;
   readonly approval_clamped_from?: OperationApproval;
   readonly authorization_provenance?: AuthorizationProvenance;
+  readonly ai_automation_rows?: PreflightSignalDetails['ai_automation_rows'];
+  readonly person_approval?: PreflightSignalDetails['person_approval'];
 
   /** ⚠⚠ **This copies field-by-field, so a new member of
    *  `PreflightSignalDetails` is SILENTLY ABSENT on the instance until it is
@@ -278,6 +288,12 @@ export class PreflightRequiredSignal extends Error {
     }
     if (details?.authorization_provenance !== undefined) {
       this.authorization_provenance = details.authorization_provenance;
+    }
+    if (details?.ai_automation_rows !== undefined) {
+      this.ai_automation_rows = details.ai_automation_rows;
+    }
+    if (details?.person_approval !== undefined) {
+      this.person_approval = details.person_approval;
     }
   }
 }

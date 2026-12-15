@@ -66,6 +66,15 @@ import {
   type TrustCeiling,
 } from '@recued/contracts';
 import { describeCatalogAuthority } from '@recued/engine';
+// D-410 slice 1a — inside an AI automation, its cell decides as the run's gates decide it.
+import {
+  authorAlwaysOf, gridAdmission, operationTermsOf, RISK_TIER_RANK, termsAStepMayCall, type ActionRank,
+  type AdmissionDecision, type OpTermDeclaration,
+} from '@recued/contracts';
+// D-410 slice 2 — the tripwires, as the catalog gate reads them.
+import {
+  TRIPWIRE_LIFT_REASON, operationTripwireOf, runNobodyWatches, tripwireStanding, type TripwireStanding,
+} from '@recued/contracts';
 import type { PackOpResolution } from '@recued/recipes';
 import { recipeAiDecidedWrites, recipeOwnerOnlyWrites } from './trigger-preapproval-ops.js';
 
@@ -97,8 +106,8 @@ export type RecipeAskVerdict =
   /** It asks every time it runs, whatever was approved ahead. */
   | 'still';
 
-/** Why a step asks every time. */
-export type RecipeStillAsks = 'destructive' | 'reviewed' | 'always' | 'upload' | 'refused' | 'unread';
+/** Why a step asks every time. `cell`: D-410 slice 1a, its AI automation's grid asks. */
+export type RecipeStillAsks = 'destructive' | 'reviewed' | 'always' | 'upload' | 'refused' | 'unread' | 'cell' | 'money_flag';
 
 /** Each reason in the owner's words: D-341's for a trigger's page (`recipeStepWrites`), and the rest. */
 export const RECIPE_STILL_ASKS_SAID: Readonly<Record<RecipeStillAsks, string>> = {
@@ -108,6 +117,9 @@ export const RECIPE_STILL_ASKS_SAID: Readonly<Record<RecipeStillAsks, string>> =
   upload: 'It puts one of your files into a page.',
   refused: 'It can\'t run from here.',
   unread: 'What it does is only known when it runs.',
+  cell: 'Your AI automation asks you first.',
+  // D-410 slice 2 — a tripwire's flag, in a run nobody watches (§3.5; §3.4, 6).
+  money_flag: 'Recued flagged it as one that may move money, so it asks every time when nobody watches.',
 };
 
 export interface RecipeStepAsk {
@@ -155,9 +167,45 @@ const UNREAD: GateAnswer = { verdict: 'still', reason: 'unread' };
 const asked = (risk: string, provenance: AuthorizationProvenance | undefined): GateAnswer => {
   const how = { risk_tier: risk, ...(provenance?.pre_lift_approval !== undefined ? { pre_lift_approval: provenance.pre_lift_approval } : {}) };
   if (risk === 'destructive') return { verdict: 'still', reason: 'destructive', ...how };
+  if (provenance?.lift_reason === TRIPWIRE_LIFT_REASON) return { verdict: 'still', reason: 'money_flag', ...how };
   if (provenance?.lift_reason !== undefined) return { verdict: 'still', reason: 'reviewed', ...how };
   return provenance?.pre_lift_approval === 'never' || provenance?.pre_lift_approval === 'ask'
     ? { verdict: 'ahead', ...how } : { verdict: 'still', reason: 'always', ...how };
+};
+
+/** D-410 slice 1a — inside an AI automation its cell decides, as the run's gates decide it (`gridAdmission`), in place
+ *  of the ceiling and every standing permission: nothing is approved ahead there, so an ask is `still`. Undefined
+ *  outside every AI automation. Arguments are not known before the run, so the rank reads the op's terms and risk, a
+ *  task or a calendar event ranking as one that may reach others. */
+const gridAnswer = (
+  source: ExecutionSource, op: string, declared: RiskTier, base: AdmissionDecision, operation_id?: string,
+  // D-410 slice 1b — what the gates read beside it: the op's terms (a pack op's; a kernel op's are derived), the owner's
+  // rank for it, and the pack's own `always` above the floor.
+  facts: { readonly terms?: readonly OpTermDeclaration[]; readonly ownerRank?: ActionRank; readonly authorAlways?: boolean;
+    /** D-410 slice 2 — a pack op's tripwire, as the catalog gate reads it. */
+    readonly tripwire?: TripwireStanding } = {},
+): GateAnswer | undefined => {
+  const risk: RiskTier = base.verdict === 'ask' && (RISK_TIER_RANK[base.risk_tier] ?? 0) > (RISK_TIER_RANK[declared] ?? 0)
+    ? base.risk_tier : declared;
+  const decision = gridAdmission({
+    source, op, risk, base,
+    ...(facts.terms !== undefined ? { terms: facts.terms } : {}),
+    ...(facts.ownerRank !== undefined ? { ownerRank: facts.ownerRank } : {}),
+    ...(facts.authorAlways === true ? { authorAlways: true } : {}),
+    ...(facts.tripwire !== undefined ? { tripwire: facts.tripwire } : {}),
+  });
+  if (decision === undefined) return undefined;
+  const named = operation_id !== undefined ? { operation_id } : {};
+  if (decision.verdict === 'admit') return { ...NEVER, ...named };
+  if (decision.verdict === 'deny') return { verdict: 'still', reason: 'refused', ...named };
+  const lift = decision.authorization_provenance.lift_reason;
+  const reason: RecipeStillAsks = risk === 'destructive' ? 'destructive'
+    : lift === TRIPWIRE_LIFT_REASON ? 'money_flag'
+    : lift !== undefined && lift !== 'ai_automation_cell' ? 'reviewed'
+      : decision.owner_override?.approval === 'always' ? 'always' : 'cell';
+  return {
+    verdict: 'still', reason, risk_tier: risk, pre_lift_approval: decision.authorization_provenance.pre_lift_approval, ...named,
+  };
 };
 
 /** The run's own gate, for a simple ingredient of this tier, as `source`, with the owner's ruling. */
@@ -169,6 +217,9 @@ const gateAnswer = (
     slug, risk_tier, ceiling: ceiling ?? resolveTrustCeiling(source), source,
     ...(owner_override !== undefined ? { owner_override } : {}),
   });
+  const inside = gridAnswer(source, slug, risk_tier, decision, undefined,
+    owner_override?.rank !== undefined ? { ownerRank: owner_override.rank } : {});
+  if (inside !== undefined) return inside;
   return decision.verdict === 'admit' ? NEVER
     : decision.verdict === 'deny' ? { verdict: 'still', reason: 'refused' }
       : asked(decision.risk_tier, decision.authorization_provenance);
@@ -188,9 +239,16 @@ const specAnswer = (
   lookups: RecipeAskLookups,
   manifest?: IngredientManifest,
   ceiling?: TrustCeiling,
+  /** D-410 slice 12e, its fourth part — the step's own arguments, templates and all; absent, not known. */
+  stepArgs?: unknown,
 ): GateAnswer => {
   if (spec === undefined) return UNREAD;
   const owner_override = lookups.ownerRuling?.(catalog_slug, spec.operation_id ?? operation);
+  // D-410 slice 2 — as the catalog gate reads it: the op's terms (Recued's own for its Records ops), and whether the run
+  // is one nobody watches, where a standing tripwire asks every time. D-410 slice 12e, its fourth part — those that may
+  // hold for this step (`termsAStepMayCall`), as the gate takes those that hold for its call.
+  const operation_terms = termsAStepMayCall(manifest !== undefined ? operationTermsOf(manifest, operation) : spec.terms,
+    stepArgs);
   const resolution = resolveCatalogOperationPolicy({
     operations: { [operation]: spec },
     operation_id: operation,
@@ -200,7 +258,28 @@ const specAnswer = (
     ...(manifest?.default_policy !== undefined ? { default_policy: manifest.default_policy } : {}),
     ...(owner_override !== undefined ? { owner_override } : {}),
     ...(honorsAuthoredNever(source) ? { honor_authored_never: true } : {}),
+    ...(runNobodyWatches(source) ? { unwatched: true } : {}),
+    ...(operation_terms !== undefined ? { operation_terms } : {}),
   });
+  // D-410 slice 1a — inside an AI automation its cell decides, before any held read could stand in.
+  if (resolution.verdict !== 'deny') {
+    const base: AdmissionDecision = resolution.verdict === 'admit'
+      ? { verdict: 'admit', authorization_provenance: resolution.authorization_provenance }
+      : {
+          verdict: 'ask', risk_tier: resolution.effective_risk_tier as RiskTier, detail: '',
+          authorization_provenance: resolution.authorization_provenance,
+        };
+    const inside = gridAnswer(source, spec.operation_id ?? operation, spec.risk_tier as RiskTier, base, resolution.operation_id, {
+      terms: operation_terms ?? [],
+      ...(owner_override?.rank !== undefined ? { ownerRank: owner_override.rank } : {}),
+      tripwire: manifest !== undefined
+        ? operationTripwireOf(manifest, operation, owner_override?.rank)
+        : tripwireStanding({ operation, spec, ...(spec.terms !== undefined ? { terms: spec.terms } : {}),
+          ...(owner_override?.rank !== undefined ? { ownerRank: owner_override.rank } : {}) }),
+      authorAlways: authorAlwaysOf(spec, resolution.effective_risk_tier as RiskTier, owner_override?.approval),
+    });
+    if (inside !== undefined) return inside;
+  }
   // D-339 slice 12a — as the catalog gate does: a read its op holds at its own `always` asks nothing
   // when the caller may make it without asking (the owner's chats on "Allow" for a Body's numbers).
   const provenance = resolution.authorization_provenance;
@@ -335,8 +414,11 @@ const classifyStep = (
   if (!isRecord(step)) return [{ ...at, ...UNREAD }];
   if (typeof step.transform === 'string' || typeof step.guard === 'string') return [{ ...at, verdict: 'never' }];
   /** A catalog operation's step, then the steps of the recipe it runs. */
-  const catalogStep = (catalog_slug: string, operation: string, manifest: IngredientManifest | undefined): RecipeStepAsk[] => {
-    const answer = specAnswer(catalog_slug, operation, catalogSpec(manifest, operation), source, lookups, manifest, ceiling);
+  const catalogStep = (
+    catalog_slug: string, operation: string, manifest: IngredientManifest | undefined, stepArgs: unknown,
+  ): RecipeStepAsk[] => {
+    const answer = specAnswer(catalog_slug, operation, catalogSpec(manifest, operation), source, lookups, manifest, ceiling,
+      stepArgs);
     const own: RecipeStepAsk = { ...at, verdict: answer.verdict, ...(answer.reason !== undefined ? { reason: answer.reason } : {}), ...gateHow(answer),
       slug: catalog_slug, ...(answer.operation_id !== undefined ? { operation_id: answer.operation_id } : {}),
       ...(asksAi(catalog_slug, lookups) ? { ai: true as const } : {}) };
@@ -363,7 +445,8 @@ const classifyStep = (
     }
     const binding = lookups.packOps().get(parsed.pack_ref);
     if (binding === undefined || !binding.operations.has(parsed.operation)) return [{ ...at, ...UNREAD }];
-    return catalogStep(binding.catalog_slug, parsed.operation, lookups.getManifest(binding.catalog_slug) ?? undefined);
+    return catalogStep(binding.catalog_slug, parsed.operation, lookups.getManifest(binding.catalog_slug) ?? undefined,
+      step.args);
   }
   if (typeof step.ingredient === 'string') {
     const input = isRecord(step.input) ? step.input : undefined;
@@ -381,7 +464,7 @@ const classifyStep = (
     const operation = input?.operation;
     if (manifest.operations !== undefined && Object.keys(manifest.operations).length > 0) {
       if (typeof operation !== 'string' || operation.includes('{{')) return [{ ...at, ...UNREAD, slug: manifest.slug ?? step.ingredient }];
-      return catalogStep(manifest.slug ?? step.ingredient, operation, manifest);
+      return catalogStep(manifest.slug ?? step.ingredient, operation, manifest, input?.args);
     }
     if (manifest.risk_tier === undefined) return [{ ...at, ...UNREAD, slug: step.ingredient }];
     const answer = gateAnswer(step.ingredient, manifest.risk_tier, source, lookups, ceiling);

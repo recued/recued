@@ -10,6 +10,8 @@ export interface ClientDateTimeOptions {
   includeSeconds?: boolean;
   /** Make the viewer's zone explicit. Defaults to true. */
   includeTimeZone?: boolean;
+  /** Name the day of the week, as a booking's time does. Defaults to false. */
+  includeWeekday?: boolean;
   /** Copy for null / undefined values. */
   emptyText?: string;
   /** Copy for values that cannot be parsed as an instant. */
@@ -43,6 +45,7 @@ export const formatClientDateTime = (
     minute: '2-digit',
     ...(options.includeSeconds === false ? {} : { second: '2-digit' }),
     ...(options.includeTimeZone === false ? {} : { timeZoneName: 'short' }),
+    ...(options.includeWeekday === true ? { weekday: 'short' } : {}),
     ...(options.timeZone === undefined ? {} : { timeZone: options.timeZone }),
   };
 

@@ -30,7 +30,7 @@
 
 import type Database from 'better-sqlite3';
 import { withLocalMutationScope } from '../../local-mutation-context.js';
-import { afterLocalCommit, type PreparedLocalWrite } from '../../local-transaction.js';
+import { afterLocalCommit, commitLocalTransaction, type PreparedLocalWrite } from '../../local-transaction.js';
 import { Buffer } from 'node:buffer';
 import type { StorageGate } from '@recued/storage-gate';
 import type { AuditLogStore } from '@recued/storage';
@@ -79,6 +79,7 @@ import { inviteUidFromExchangeId } from './exchange-invite-uid.js';
 import { calendarSyncFailureOf } from './provider.js';
 import { settleWithin, STOP_GRACE_MS } from '../../lifecycle/settle-within.js';
 import type {
+  CalendarFeedSnapshot,
   CalendarProvider,
   CalendarSeriesSnapshot,
   CalendarSnapshot,
@@ -142,7 +143,7 @@ export interface CalendarCollection extends Collection {
   /** Host lifecycle fence without running aggregate health queries. */
   readonly stopped?: boolean;
   /** Host-only: prepare asynchronous body storage before a shared commit. */
-  prepareVerifiedUpsert?(payload: ProviderEventPayload, expected_version: string): Promise<PreparedLocalWrite>;
+  prepareVerifiedUpsert?(payload: ProviderEventPayload, expected_version: string | null): Promise<PreparedLocalWrite>;
   prepareVerifiedDelete?(source_id: string, expected_version: string): PreparedLocalWrite;
   /** Settles once the sync started last has caught up with the calendar — its
    *  scan and first poll are done, either of them failing — or has stopped.
@@ -160,7 +161,8 @@ export interface CalendarCollection extends Collection {
    *  on `create`/`update`/`rsvp` to keep "remote-wins, verified-then-
    *  reflected" intact. The optional host fence is rechecked after async body
    *  storage and at commit, so a retired connection cannot mirror its reply. */
-  applyVerifiedUpsert(payload: ProviderEventPayload, expected_version?: string, shouldContinue?: () => boolean): Promise<void>;
+  applyVerifiedUpsert(payload: ProviderEventPayload, expected_version?: string | null, shouldContinue?: () => boolean,
+    onStored?: (db: Database.Database, row: CalendarRowSnapshot) => void): Promise<void>;
   /** Apply a verified delete — drops the row + emits warehouse
    *  events. Used by the dispatcher on `delete`. */
   applyVerifiedDelete(source_id: string, expected_version?: string): void;
@@ -383,7 +385,7 @@ export const createCalendarCollection = (
     try {
       const row = instances.get('calendar', slug);
       if (row === null) return;
-      if (row.auth_state === 'healthy' && now - lastSyncClockWriteAt < SYNC_CLOCK_WRITE_INTERVAL_MS) return;
+      if (provider.kind !== 'ics_feed' && row.auth_state === 'healthy' && now - lastSyncClockWriteAt < SYNC_CLOCK_WRITE_INTERVAL_MS) return;
       instances.updateAuthState('calendar', slug, { auth_state: 'healthy', last_synced_at: now });
       lastSyncClockWriteAt = now;
     } catch (err) {
@@ -412,13 +414,17 @@ export const createCalendarCollection = (
     if (closed) return;
     if (outcome.ok) touchSyncClock(outcome.at);
     else if (outcome.failure === 'auth') markCredentialRejected();
+    else if (provider.kind === 'ics_feed') {
+      try { opts.instances?.updateAuthState('calendar', slug, { auth_state: 'degraded' }); }
+      catch (err) { bumpError('calendar feed sync status write failed', err); }
+    }
     markCaughtUp();
   });
 
   const prepareUpsert = async (
     payload: ProviderEventPayload,
     shouldContinue: () => boolean = () => true,
-    expected_version?: string,
+    expected_version?: string | null,
   ): Promise<() => void> => {
     const assertActive = (): void => {
       if (!shouldContinue()) {
@@ -451,7 +457,8 @@ export const createCalendarCollection = (
           // `updated` trigger. A correction is no change to the event either:
           // the provider's copy is the same, read differently now; nor is a
           // series rule or a private marking Recued newly reads.
-          const changed = calendarEventChanges(prev.event, payload.event);
+          const changed = calendarEventChanges(prev.event, payload.event)
+            .filter(key => key !== 'availability' || prev.event.availability !== undefined);
           if (changed.length > 0 && payload.correction !== true && !calendarRuleLearned(prev.event, payload.event, changed)
             && !calendarMarkingLearned(prev.event, payload.event, changed)) {
             emitter.updated(recordId, prev.hot as unknown as Record<string, unknown>, changed);
@@ -473,7 +480,7 @@ export const createCalendarCollection = (
   };
 
   const upsertPayload = async (payload: ProviderEventPayload, shouldContinue?: () => boolean,
-    expected_version?: string): Promise<void> => { (await prepareUpsert(payload, shouldContinue, expected_version))(); };
+    expected_version?: string | null): Promise<void> => { (await prepareUpsert(payload, shouldContinue, expected_version))(); };
 
   const deleteSource = (source_id: string, expected_version?: string): void => {
     const result = table.delete(source_id, expected_version);
@@ -507,6 +514,23 @@ export const createCalendarCollection = (
     for (const source_id of stale) deleteSource(source_id);
   };
 
+  const applyFeedSnapshot = async (
+    snapshot: CalendarFeedSnapshot, shouldContinue: () => boolean,
+  ): Promise<void> => {
+    const events = snapshot.events.filter(payload => !beforeSyncStart(payload));
+    const writes: Array<() => void> = [];
+    for (const payload of events) writes.push(await prepareUpsert(payload, shouldContinue));
+    if (!shouldContinue()) throw new Error('calendar sync generation is no longer active');
+    commitLocalTransaction(db, () => {
+      for (const write of writes) write();
+      reconcileRows({
+        calendar_id: snapshot.calendar_id,
+        window: { start: -8.64e15, end: 8.64e15 },
+        keep: events.map(payload => payload.event.source_id),
+      });
+    });
+  };
+
   const onSyncEvent = async (
     event: CalendarSyncEvent,
     shouldContinue: () => boolean,
@@ -528,6 +552,11 @@ export const createCalendarCollection = (
         reconcileRows(event.calendar);
         return;
       }
+      if (event.kind === 'feed_snapshot') {
+        if (!event.feed_snapshot) throw new Error('Calendar feed refresh is missing its snapshot.');
+        await applyFeedSnapshot(event.feed_snapshot, shouldContinue);
+        return;
+      }
       if (!event.payload) {
         bumpError(`calendar sync ${event.kind} event missing payload`, null);
         throw new Error(
@@ -540,7 +569,7 @@ export const createCalendarCollection = (
       // A resolved callback is an acknowledgement to cursor-bearing providers.
       // Keep the collection diagnostic but reject so gcal/Graph/CalDAV retain
       // the event's checkpoint and retry it instead of silently skipping it.
-      if (event.payload !== undefined || event.kind === 'deleted' || event.kind === 'series' || event.kind === 'calendar') {
+      if (event.payload !== undefined || event.kind === 'deleted' || event.kind === 'series' || event.kind === 'calendar' || event.kind === 'feed_snapshot') {
         bumpError(`calendar sync ingest failed for ${event.source_id}`, err);
       }
       throw err;
@@ -668,6 +697,10 @@ export const createCalendarCollection = (
         onCalendar: async (calendar) => {
           if (!isCurrentGeneration(generation)) return;
           reconcileRows(calendar);
+        },
+        onFeedSnapshot: async (snapshot) => {
+          await applyFeedSnapshot(snapshot, () => isCurrentGeneration(generation));
+          for (const payload of snapshot.events) backfillRecorder.recordImport(payload.event.start_at);
         },
       });
       if (!isCurrentGeneration(generation)) return;
@@ -814,8 +847,15 @@ export const createCalendarCollection = (
 
   const runRetention = async (): Promise<CollectionPruneResult> => retention.run();
 
-  const applyVerifiedUpsert = async (payload: ProviderEventPayload, expected_version?: string, shouldContinue?: () => boolean): Promise<void> => {
-    await upsertPayload(payload, shouldContinue ? () => !closed && shouldContinue() : undefined, expected_version);
+  const applyVerifiedUpsert: CalendarCollection['applyVerifiedUpsert'] = async (payload, expectedVersion, shouldContinue, onStored) => {
+    const apply = await prepareUpsert(payload, shouldContinue ? () => !closed && shouldContinue() : undefined, expectedVersion);
+    if (!onStored) { apply(); return; }
+    commitLocalTransaction(db, () => {
+      apply();
+      const row = table.get(payload.event.source_id);
+      if (!row) throw new Error('The verified calendar event could not be stored.');
+      onStored(db, row);
+    });
   };
   const applyVerifiedDelete = (source_id: string, expected_version?: string): void => {
     deleteSource(source_id, expected_version);

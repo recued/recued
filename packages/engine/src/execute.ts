@@ -524,7 +524,9 @@ const executeRecipeInner = async (ctx: ExecutionContext): Promise<ExecutionResul
     });
     let log: StepLog;
     try {
-      log = await executeStep(step);
+      log = ctx.resumeFrom?.approval_recovery && ctx.resumeFrom.gated_step_id === stepId
+        ? await runStep(step, ctx)
+        : await executeStep(step);
     } catch (e) {
       return pauseExecution(ctx, recipe_hash, logs, start, stepId, e);
     }
@@ -672,6 +674,36 @@ const pauseExecution = (
         ...(piiSnapshot !== undefined ? { pii_ledgers: piiSnapshot } : {}),
         exchange_ref: e.exchange_ref,
         spec: e.spec,
+      },
+    };
+  }
+  // D-410 ruling 16, part 5c — A CALL HELD FOR A COLLEAGUE'S YES ENDS THE RUN AS A PEER'S QUESTION DOES. The gate
+  // raises it as the preflight signal it already raises, so every catch between it and here re-throws it unchanged;
+  // this is the one place that tells the two apart. ⛔ Never `awaiting_approval`: every consumer of that goes on to
+  // raise or pair the OWNER's ask, and the owner answering here would be the owner's word, not the check (§3.8).
+  if (isPreflightRequiredSignal(e) && e.person_approval !== undefined) {
+    fireProgress(ctx, { type: 'focus_update', phase: 'done', step_id: null });
+    const piiSnapshot = ctx.piiLedgerStore?.serialize();
+    return {
+      recipe_id: recipe.recipe_id,
+      recipe_hash,
+      success: false,
+      output: emptyOutput(),
+      steps: logs,
+      errors: [],
+      duration_ms: Date.now() - start,
+      validation_issues: [],
+      awaiting_peer: {
+        gated_step_id: stepId,
+        ...(phase !== 'sequential' ? { execution_phase: phase } : {}),
+        ...(ctx.stores.trigger ? { trigger_state: structuredClone(ctx.stores.trigger) } : {}),
+        ...(phase === 'prefetch' ? { prefetch_completed: [...ctx.prefetchCompleted ?? []] } : {}),
+        step_state: structuredClone(ctx.stores.step as Record<string, unknown>),
+        ...(e.foreach_progress !== undefined
+          ? { foreach_progress: structuredClone(e.foreach_progress) }
+          : {}),
+        ...(piiSnapshot !== undefined ? { pii_ledgers: piiSnapshot } : {}),
+        person: e.person_approval,
       },
     };
   }
@@ -1487,7 +1519,9 @@ const buildCachedStepRunner = async (
     //   - `acceptable` → (default) replay only an unexpired entry.
     // A step's own `cache` wins; else a read the run makes before a write is
     // fresh (`step-seed.ts`); else the default.
-    const freshness = step.cache ?? (ctx.readFreshSteps?.has(stepId) ? 'fresh' : 'acceptable');
+    // D-410 ruling 16, part 5 — a check's evidence run reads everything fresh, above a step's own `cache`.
+    const freshness = ctx.allReadsFresh === true ? 'fresh'
+      : step.cache ?? (ctx.readFreshSteps?.has(stepId) ? 'fresh' : 'acceptable');
 
     // `fresh` bypasses the cache before any lookup — matches L1 and the
     // `CacheFreshness` contract ("Cache is neither read nor written").

@@ -1,6 +1,7 @@
 /** D-265. Admission is a short SQLite transaction; payload encryption happens
  * before it. No model/network work runs in a transaction. */
 import { createFileAttachmentLifecycle } from './file-attachment-lifecycle.js';
+import { takeChatSavedDraftRevision } from './chat-saved-draft-store.js';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { ChatQueuedTurnStatus, ChatTurnAcceptance, ChatTurnQueueSnapshot, ChatWithdrawnDraft, ChatMessageAttachment } from '@recued/contracts';
@@ -49,6 +50,7 @@ const comparisonForCommand = (command: QueuedChatCommand): string => canonical(c
     // request with the same message are one turn to duplicate protection:
     // a duplicate only suppresses a run, it never grants authority. Otherwise
     // re-sending a finished investigation's text would start an ordinary turn.
+    // The explicit composer choice, read_only_message, is part of the intent.
     .filter(([name]) => name !== 'queue_generation' && name !== 'read_only' && name !== 'mail_work')
     // Legacy provenance is displayed to the owner; it does not create a new turn.
     .map(([name, value]) => [name, name === 'attachments' && Array.isArray(value)
@@ -60,10 +62,12 @@ export const isChatQueueTerminal = terminal;
 // Fail closed for native ingress and structured actions: a text composer cannot
 // faithfully restore their deferred ingestion or execution context.
 const composerInputKeys = new Set(['session_id', 'message', 'picker_state', 'model_pref', 'time_zone',
-  'attachments', 'reply_to_message_id', 'model_routing_snapshot', 'delivery_thread_id', 'queue_generation']);
+  'attachments', 'reply_to_message_id', 'model_routing_snapshot', 'delivery_thread_id', 'queue_generation',
+  'read_only', 'read_only_message', 'revision_of_plan_id']);
 const composerDraft = (command: QueuedChatCommand): Omit<ChatWithdrawnDraft, 'turn_id'> | null => {
   if (command.family !== 'chat' || command.native_receipt || command.comparison
     || command.input.session_id !== command.session_id || command.input.message !== command.message
+    || (command.input.read_only === true && command.input.read_only_message !== true)
     || Object.keys(command.input).some(key => !composerInputKeys.has(key))) return null;
   const attachments: NonNullable<ChatWithdrawnDraft['attachments']> = [];
   if (command.input.attachments !== undefined) {
@@ -74,9 +78,12 @@ const composerDraft = (command: QueuedChatCommand): Omit<ChatWithdrawnDraft, 'tu
     }
   }
   const reply = command.input.reply_to_message_id;
-  if (reply !== undefined && typeof reply !== 'string') return null;
+  const revision = command.input.revision_of_plan_id;
+  if (reply !== undefined && typeof reply !== 'string' || revision !== undefined && typeof revision !== 'string') return null;
   return { session_id: command.session_id, message: command.message,
-    ...(attachments.length ? { attachments } : {}), ...(reply ? { reply_to_message_id: reply } : {}) };
+    ...(attachments.length ? { attachments } : {}), ...(reply ? { reply_to_message_id: reply } : {}),
+    ...(command.input.read_only_message === true ? { read_only: true } : {}),
+    ...(revision ? { revision_of_plan_id: revision } : {}) };
 };
 
 export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKeyProvider) => {
@@ -174,7 +181,7 @@ export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKey
     JSON.parse(await decodeChatContentFromStorage(row.payload,
       { session_id: row.session_id, message_id: `queue:${row.turn_id}` }, getKey)) as QueuedChatCommand;
   const admit = async (command: QueuedChatCommand, submission: string, repeat = false,
-    beforeInsert?: (turn_id: string) => undefined): Promise<ChatTurnAcceptance> => {
+    beforeInsert?: (turn_id: string) => undefined, savedDraftRevision?: string): Promise<ChatTurnAcceptance> => {
     const admittedGeneration = generation(command.session_id);
     if (command.input.queue_generation !== undefined && command.input.queue_generation !== admittedGeneration) {
       throw new RpcError('bad_request', 'The conversation changed. Reopen it before sending.', 400);
@@ -193,7 +200,7 @@ export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKey
     const fingerprint = digest(comparisonForCommand(frozen));
     const request = { ...command, comparison: undefined, input: Object.fromEntries(Object.entries(command.input)
       .filter(([name]) => !['model_routing_snapshot', 'delivery_thread_id'].includes(name))) };
-    const requestFingerprint = digest(`${repeat ? 'repeat' : 'send'}:${canonical(request)}`);
+    const requestFingerprint = digest(`${repeat ? 'repeat' : 'send'}:${canonical(request)}${savedDraftRevision ? `:draft:${savedDraftRevision}` : ''}`);
     const turn_id = randomUUID();
     const payload = await encodeChatContentForStorage(body,
       { session_id: command.session_id, message_id: `queue:${turn_id}` }, getKey);
@@ -228,6 +235,11 @@ export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKey
       if (replay) {
         if (replay.fingerprint !== requestFingerprint) throw new RpcError('bad_request', 'Submission ID was already used for a different message.', 400);
         return { turn_id: replay.turn_id, status: get(replay.turn_id)!.status, disposition: 'replayed' };
+      }
+      // An acknowledged revision can only be used once. Roll back its removal
+      // with the turn if any of the remaining admission checks fail.
+      if (savedDraftRevision && !takeChatSavedDraftRevision(db, command.session_id, savedDraftRevision)) {
+        throw new RpcError('conflict', 'The saved draft changed. Review drafts before sending.', 409);
       }
       const count = db.prepare('SELECT COUNT(*) AS n FROM chat_turn_submissions WHERE session_id = ?')
         .get(command.session_id) as { n: number };
@@ -303,6 +315,7 @@ export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKey
         turn_id: row.turn_id, session_id, position: row.position, status: row.status,
         message: command?.message.slice(0, 1000) ?? 'Message unavailable',
         created_at: row.created_at, duplicate_count: row.duplicate_count,
+        ...(command?.input.read_only_message === true ? { read_only: true as const } : {}),
         ...(row.failure_reason === 'attachment_deleted' ? { failure_reason: 'attachment_deleted' as const } : {}),
         ...((row.status === 'queued' || row.status === 'withdrawn') && command && composerDraft(command)
           ? { withdraw_to_edit_available: true } : {}),
@@ -340,16 +353,24 @@ export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKey
       return { ...draft, ...(draft.attachments ? { attachments: draft.attachments.map(files.describe) } : {}), turn_id: turn };
     }).immediate();
   };
-  const claim = (family: string | string[], worker: { id: string; pid: number; started_at: number }): QueueRow | undefined => db.transaction(() => {
-    const families = typeof family === 'string' ? [family] : family;
-    if (families.length === 0) return undefined;
-    const next = db.prepare(`SELECT q.* FROM chat_turn_queue q WHERE q.family IN (${families.map(() => '?').join(',')}) AND q.status = 'queued'
+  /** The next turn of `families` that could start now: its session runs nothing, and none of its turns is before it. */
+  const nextStartable = (families: readonly string[]): QueueRow | undefined => (families.length === 0 ? undefined
+    : db.prepare(`SELECT q.* FROM chat_turn_queue q WHERE q.family IN (${families.map(() => '?').join(',')}) AND q.status = 'queued'
       ${files.configured() ? 'AND q.attachments_indexed=1' : ''}
       AND NOT EXISTS (SELECT 1 FROM chat_turn_queue active WHERE active.session_id = q.session_id
         AND active.status IN ('running', 'cancelling'))
       AND NOT EXISTS (SELECT 1 FROM chat_turn_queue prior WHERE prior.session_id = q.session_id
         AND prior.status = 'queued' AND prior.position < q.position)
-      ORDER BY q.position LIMIT 1`).get(...families) as QueueRow | undefined;
+      ORDER BY q.position LIMIT 1`).get(...families) as QueueRow | undefined);
+  /** D-342 §70 — whether a turn of `families` waits only for a slot. */
+  const startableWaiting = (families: readonly string[]): boolean => nextStartable(families) !== undefined;
+  /** D-342 §70 — how many turns of `families` (the owner's messages) are queued in a session. */
+  const queuedIn = (session: string, families: readonly string[]): number => (families.length === 0 ? 0
+    : (db.prepare(`SELECT COUNT(*) AS n FROM chat_turn_queue WHERE session_id = ? AND status = 'queued'
+      AND family IN (${families.map(() => '?').join(',')})`).get(session, ...families) as { n: number }).n);
+  const claim = (family: string | string[], worker: { id: string; pid: number; started_at: number }): QueueRow | undefined => db.transaction(() => {
+    const families = typeof family === 'string' ? [family] : family;
+    const next = nextStartable(families);
     if (!next) return undefined;
     db.prepare(`UPDATE chat_turn_queue SET status = 'running', worker_id = ?, worker_pid = ?, worker_started_at = ? WHERE turn_id = ?`)
       .run(worker.id, worker.pid, worker.started_at, next.turn_id);
@@ -434,7 +455,7 @@ export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKey
   };
   const needsAttachmentIndexing = (): boolean => files.configured()
     && !!db.prepare('SELECT 1 FROM chat_turn_queue WHERE attachments_indexed=0 LIMIT 1').get();
-  return { admit, get, read, snapshot, claim, following, fold, settle, cancel, withdraw, recover, nativeSession, generation, indexLegacyAttachments, needsAttachmentIndexing };
+  return { admit, get, read, snapshot, claim, startableWaiting, queuedIn, following, fold, settle, cancel, withdraw, recover, nativeSession, generation, indexLegacyAttachments, needsAttachmentIndexing };
 };
 
 export type ChatTurnQueueStore = ReturnType<typeof createChatTurnQueueStore>;

@@ -2,17 +2,17 @@
  * controls call decide; navigation, selection and refresh cannot approve. */
 import type { Conn, PreapprovalDecision, PreapprovalDecisionRequest, PreapprovalInspection,
   PreapprovalContinuationRequest, PreapprovalMailFollowUpStop, PreapprovalReview, ReminderMailReference, ServerPendingAsk, ServerRpcRegistry } from '@recued/contracts';
-import { serializeShellRoute } from '../shell/route.js';
-import { renderResourceReview, parsePreapprovalContinuation, PREAPPROVAL_LIMITS } from '@recued/contracts';
+import { renderResourceReview, parsePreapprovalContinuation, PREAPPROVAL_LIMITS, RpcError, safeGoogleCalendarEventUrl } from '@recued/contracts';
 import { localUpdateUndoControl, hasLocalUpdateUndoWork } from './local-update-undo.js';
 import { localChangesHref } from './local-change-sets-route.js';
 import { createApprovalReviewLayout } from './review-layout.js';
 import { hasLocalUpdateResources, type LocalChangeSetPrepare } from '@recued/contracts';
-import { stampZone } from '@recued/ui-shared';
+import { FORM_RENDERER_STYLES, MAIL_COMPOSE_STYLES, stampZone } from '@recued/ui-shared';
+import { mountMailCompose, type MailComposeDeps, type MailComposeMount } from '../mail/mail-compose-host.js';
 import { RUN_REVIEW_LABEL, RUN_REVIEW_LINK_ATTR, runReviewHref } from '../logs/run-review.js';
+import { mountReviewedRuns, preapprovalHref, rememberReviewedRun, reviewedRunsBackLink } from './reviewed-runs.js';
 
-export const preapprovalHref = (proposalId?: string): string =>
-  serializeShellRoute('approvals', 'preapproval', proposalId);
+export { preapprovalHref } from './reviewed-runs.js';
 
 /** Remove the approval on an already pre-approved rule, from the surface the
  *  owner armed it on — no trip through the review page.
@@ -58,18 +58,25 @@ export const renderPreapprovalAsk = (doc: Document, ask: ServerPendingAsk): HTML
 
 export const bootstrapPreapprovalRoute = (opts: {
   root: HTMLElement; document?: Document; proposalId?: string; call: Conn<ServerRpcRegistry>; now?: () => number;
+  historyOwner?: object;
   serverTimeZone?: () => string | undefined;
   openReceivedReply?(ref: ReminderMailReference): void;
+  mailCompose?: MailComposeDeps;
 }) => {
   const doc = opts.document ?? document; const now = opts.now ?? Date.now;
+  const { proposalId } = opts;
+  const historyOwner = opts.historyOwner ?? opts.call;
+  if (!proposalId) return mountReviewedRuns({ root: opts.root, document: doc, owner: historyOwner, call: opts.call });
+
   const host = doc.createElement('section'); host.setAttribute('data-recued-preapproval-route', '');
   opts.root.append(host);
   let disposed = false, busy = false, writing = false, generation = 0;
+  let composer: MailComposeMount | null = null;
+  let openingComposer = false;
   let acknowledged = '';
   type ReviewMaterial = Omit<PreapprovalReview, 'challenge' | 'challenge_expires_at'>
     & Partial<Pick<PreapprovalReview, 'challenge' | 'challenge_expires_at'>>;
   let error = '', review: ReviewMaterial | null = null, inspection: PreapprovalInspection | null = null;
-  let entries: PreapprovalInspection[] = [], nextCursor: string | null = null;
   let selection = new Set<string>();
   let pendingDecision: PreapprovalDecisionRequest | null = null;
   let pendingRevoke: { grant_id: string; expected_revision: number; request_id: string } | null = null;
@@ -86,6 +93,18 @@ export const bootstrapPreapprovalRoute = (opts: {
   let pendingVerification: string | null = null;
   let loaded: Promise<void> = Promise.resolve();
   let renderedExpired = false;
+  let undoSendDeadline: number | null = null;
+  let pollingUndoSend = false;
+  const acceptInspection = (next: PreapprovalInspection): void => {
+    inspection = next;
+    rememberReviewedRun(historyOwner, doc.defaultView, next);
+    const pending = next.mail_undo_send;
+    undoSendDeadline = pending && 'send_at' in pending ? now() + Math.max(0, pending.send_at - pending.server_now) : null;
+  };
+  const undoSendStatus = (): string => {
+    const seconds = Math.ceil(((undoSendDeadline ?? now()) - now()) / 1_000);
+    return seconds > 0 ? `Sending in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}` : 'Waiting to send';
+  };
   const node = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): HTMLElementTagNameMap[K] => {
     const value = doc.createElement(tag); if (text !== undefined) value.textContent = text; return value;
   };
@@ -99,8 +118,14 @@ export const bootstrapPreapprovalRoute = (opts: {
     value.setAttribute(RUN_REVIEW_LINK_ATTR, '');
     return value;
   };
-  const status = (value: string): string => value.replaceAll('_', ' ');
-  const stopLabel = (stop: PreapprovalMailFollowUpStop): string => stop.kind === 'reply' ? 'Skipped' : 'Needs review';
+  const status = (value: string): string => {
+    if (value === 'schedule_mailbox_sync_skipped') return 'Skipped because the mailbox did not meet the sync requirement.';
+    if (value === 'preapproval_mail_replaced') return 'Replaced by an approved edit.';
+    return value.replaceAll('_', ' ');
+  };
+  const reviewChanged = (cause: unknown): boolean => cause instanceof RpcError
+    && ['preapproval_stale', 'preapproval_expired'].includes(cause.code);
+  const stopLabel = (stop: PreapprovalMailFollowUpStop): string => stop.kind === 'review' ? 'Needs review' : 'Skipped';
   const mailStop = (value: PreapprovalInspection) => value.members.find(member => member.mail_follow_up_stop)?.mail_follow_up_stop;
   const date = (value: number, zone?: string): string => new Date(value).toLocaleString(undefined,
     zone ? { timeZone: zone, timeZoneName: 'short' } : { timeZoneName: 'short' });
@@ -118,10 +143,28 @@ export const bootstrapPreapprovalRoute = (opts: {
   const refreshControl = node('button', 'Refresh'); refreshControl.type = 'button';
   refreshControl.className = 'approval-review-button'; refreshControl.dataset.reviewFocus = 'Refresh';
   refreshControl.onclick = () => { if (!disposed && !busy) void refresh(); };
-  const loadMoreControl = button('Load more', () => { if (nextCursor) void refresh(nextCursor); });
   const frame = createApprovalReviewLayout(doc, host, {
-    title: opts.proposalId ? 'Run you have looked at' : 'Runs you have looked at', view: 'runs', refresh: refreshControl,
+    title: 'Run you have looked at', view: 'runs', refresh: refreshControl,
   });
+  const backToHistory = reviewedRunsBackLink(doc, historyOwner, proposalId);
+  const openComposer = async (open: (compose: MailComposeMount) => boolean | Promise<boolean>, unavailable: string): Promise<void> => {
+    if (!opts.mailCompose || openingComposer || composer?.state().dialog) return;
+    openingComposer = true;
+    try {
+      if (!composer) {
+        const style = node('style', FORM_RENDERER_STYLES + MAIL_COMPOSE_STYLES);
+        const dialogHost = node('div');
+        host.append(style, dialogHost);
+        composer = mountMailCompose(dialogHost, opts.mailCompose);
+      }
+      await composer.refresh();
+      if (!disposed && !await open(composer)) throw new Error(unavailable);
+    } catch (cause) {
+      if (!disposed) { error = cause instanceof Error ? cause.message : unavailable; render(); }
+    } finally {
+      openingComposer = false;
+    }
+  };
   const progress = node('p', 'Checking your request…'); progress.tabIndex = -1;
   progress.setAttribute('role', 'status'); progress.dataset.preapprovalProgress = '';
   const syncChildren = (target: HTMLElement, children: Node[]): void => {
@@ -157,8 +200,7 @@ export const bootstrapPreapprovalRoute = (opts: {
       content: { append: (...items: Node[]) => queued.content.push(...items) },
       actions: { append: (...items: Node[]) => queued.actions.push(...items) },
     };
-    frame.heading.textContent = opts.proposalId
-      ? review?.recipe.display_name ?? inspection?.retired_review?.recipe_name ?? 'Run you have looked at' : 'Runs you have looked at';
+    frame.heading.textContent = review?.recipe.display_name ?? inspection?.retired_review?.recipe_name ?? 'Run you have looked at';
     refreshControl.textContent = busy ? 'Loading…' : 'Refresh';
     refreshControl.setAttribute('aria-disabled', String(busy));
     refreshControl.setAttribute('aria-busy', String(busy));
@@ -168,33 +210,54 @@ export const bootstrapPreapprovalRoute = (opts: {
     if (acknowledged) { const saved = node('p', acknowledged); saved.setAttribute('role', 'status'); layout.summary.append(saved); }
     try {
       if (error) { const message = node('p', error); message.setAttribute('role', 'alert'); layout.summary.append(message); }
-      if (!opts.proposalId) {
-        if (!busy && entries.length === 0 && !error) layout.content.append(node('p', 'You have not looked at any runs yet.'));
-        const list = node('ul'); list.className = 'approval-review-list';
-        for (const entry of entries) {
-          const item = node('li');
-          const open = link(`${entry.members[0]?.label ?? 'Execution'} · ${entry.members.length} operations`, preapprovalHref(entry.proposal_id));
-          open.setAttribute('data-preapproval-entry', '');
-          const stopped = mailStop(entry);
-          item.append(open, node('p', `${stopped ? stopLabel(stopped) : status(entry.execution_status)} · Requested ${date(entry.created_at)}`));
-          list.append(item);
+      layout.content.append(backToHistory);
+      const replacement = inspection?.scheduled_mail_replacement;
+      const undoSend = inspection?.mail_undo_send;
+      if (undoSend) {
+        const openDraft = (id: string): void => {
+          void openComposer(compose => compose.openSaved(id, () => !disposed), 'Open the restored message from Drafts.');
+        };
+        if ('draft_id' in undoSend) {
+          if (opts.mailCompose) layout.summary.append(button('Open draft', () => openDraft(undoSend.draft_id)));
+        } else {
+          layout.summary.append(button('Undo Send', () => {
+            let draftId: string | undefined;
+            void mutate(async () => {
+              try { draftId = (await opts.call('preapproval.undo_mail', { proposal_id: opts.proposalId! })).draft_id; }
+              catch (cause) {
+                await load().catch(() => {});
+                throw cause;
+              }
+            }, 'Send undone. Draft saved.').then(() => { if (!disposed && draftId) openDraft(draftId); });
+          }, false, 'primary'));
         }
-        layout.content.append(list);
-        loadMoreControl.setAttribute('aria-disabled', String(busy));
-        loadMoreControl.setAttribute('aria-busy', String(busy));
-        if (nextCursor) layout.content.append(loadMoreControl);
-        return;
       }
-      layout.content.append(link('Every run you have looked at', preapprovalHref()));
       if (inspection) {
         const stopped = mailStop(inspection);
-        const state = node('p', `Execution: ${stopped ? stopLabel(stopped) : status(inspection.execution_status)}`);
-        state.setAttribute('role', 'status');
-        state.setAttribute('data-review-status', stopped ? stopped.kind === 'reply' ? 'skipped' : 'needs_review' : inspection.execution_status);
+        const waiting = undoSend && 'send_at' in undoSend;
+        const state = node('p', undoSend ? waiting ? undoSendStatus() : 'Send undone. Draft saved.'
+          : `Execution: ${stopped ? stopLabel(stopped) : status(inspection.execution_status)}`);
+        state.setAttribute('role', waiting ? 'timer' : 'status');
+        if (waiting) state.dataset.mailUndoCountdown = '';
+        state.setAttribute('data-review-status', stopped ? stopped.kind === 'review' ? 'needs_review' : 'skipped' : inspection.execution_status);
         layout.summary.append(state);
-        if (inspection.status_reason && !stopped) layout.summary.append(node('p', status(inspection.status_reason)));
+        if (inspection.status_reason && !stopped && !undoSend) layout.summary.append(node('p', status(inspection.status_reason)));
         if (inspection.decision) layout.summary.append(node('p', `Owner decision: ${status(inspection.decision.decision)} · ${date(inspection.decision.decided_at)}`));
         if (inspection.retired_review) layout.summary.append(node('p', `This stopped being valid on ${date(inspection.retired_review.at)}. The decision and operation outcomes remain available.`));
+        if (replacement && inspection.status !== 'approved') {
+          layout.summary.append(link('Original scheduled email', preapprovalHref(replacement.original_proposal_id)));
+          if (inspection.status === 'awaiting_owner' && replacement.original_pending) {
+            layout.summary.append(node('p', 'The original email stays scheduled until you approve these changes.'));
+          } else if (!replacement.original_pending) {
+            const original = replacement.original_status;
+            const state = original === 'succeeded' ? 'Sent' : original === 'running' ? 'Sending'
+              : original === 'in_doubt' ? 'Delivery needs checking' : original ? status(original) : 'Unavailable';
+            layout.summary.append(node('p', `Original email: ${state}. Your changes are saved in Drafts.`));
+            if (opts.mailCompose) layout.actions.append(button('Open saved draft', () => {
+              void openComposer(compose => compose.openSaved(replacement.draft_id, () => !disposed), 'The edited draft could not be opened.');
+            }));
+          }
+        }
       }
       if (review) {
         if (review.continuation) {
@@ -222,9 +285,9 @@ export const bootstrapPreapprovalRoute = (opts: {
         const who = review.requested_through;
         layout.summary.append(node('p', `Asked for through ${who.display_name}${who.credential_label ? ` · ${who.credential_label}` : ''}`));
         if (who.contract_id) layout.summary.append(node('p', `Contract: ${who.contract_id}`));
-        layout.summary.append(node('p', review.scheduled_for !== null ? `Scheduled for ${date(review.scheduled_for, review.time_zone)}`
+        if (review.activation.kind !== 'mail_undo_send') layout.summary.append(node('p', review.scheduled_for !== null ? `Scheduled for ${date(review.scheduled_for, review.time_zone)}`
           : `Applies to the ${status(review.activation.kind)} occurrence.`));
-        if (review.activation.kind !== 'one_shot') layout.summary.append(node('p',
+        if (review.activation.kind !== 'one_shot' && review.activation.kind !== 'mail_undo_send') layout.summary.append(node('p',
           'This says yes to the next run only. Later runs still ask you as usual.'));
         if (inspection?.status === 'awaiting_owner' && review.activation.kind === 'one_shot' && !review.continuation
           && review.coverage === 'complete' && review.selected_member_ids.length === review.members.length
@@ -310,14 +373,39 @@ export const bootstrapPreapprovalRoute = (opts: {
               pendingDecision = { proposal_id: review.proposal_id, expected_revision: review.revision,
                 review_digest: review.review_digest, challenge: review.challenge, decision, request_id: crypto.randomUUID() };
             }
-            void mutate(async () => { await opts.call('preapproval.decide', pendingDecision!); }, 'Your decision was saved. Refresh to load its current status.');
+            void mutate(async () => {
+              try { await opts.call('preapproval.decide', pendingDecision!); }
+              catch (cause) {
+                if (replacement && (reviewChanged(cause) || cause instanceof RpcError && cause.code === 'preapproval_invalid_proof')) {
+                  await load().catch(() => {});
+                }
+                throw cause;
+              }
+            }, 'Your decision was saved. Refresh to load its current status.');
           };
-          layout.actions.append(button(review.activation.kind === 'one_shot' || review.activation.kind === 'next_schedule'
-            ? 'Say yes and schedule it' : 'Say yes and set it up', () => decide('approve'), dirty || expired, 'primary'),
+          const approveLabel = replacement ? 'Approve and replace scheduled email'
+            : review.activation.kind === 'mail_undo_send' ? 'Approve send'
+            : review.activation.kind === 'one_shot' || review.activation.kind === 'next_schedule'
+              ? 'Say yes and schedule it' : 'Say yes and set it up';
+          layout.actions.append(button(approveLabel, () => decide('approve'),
+            dirty || expired || replacement?.original_pending === false, 'primary'),
           button('Decline', () => decide('deny'), dirty || expired), button('Cancel action', () => decide('cancel'), dirty || expired));
         }
       }
-      if (inspection?.grant?.status === 'active') layout.actions.append(button('Take back this yes', () => { void mutate(async () => {
+      if (inspection?.scheduled_mail_edit && opts.mailCompose) {
+        layout.actions.append(button('Edit scheduled email', () => {
+          void openComposer(async compose => {
+            const latest = await opts.call('preapproval.get', { proposal_id: opts.proposalId! });
+            if (disposed) return false;
+            if (!latest.scheduled_mail_edit) {
+              inspection = latest; review = latest.reviewed ?? null;
+              throw new Error('This email is no longer waiting to send. Check its status here.');
+            }
+            return compose.openScheduledEdit(latest.scheduled_mail_edit);
+          }, 'Reconnect the original sending mailbox to edit this email.');
+        }));
+      }
+      if (inspection?.grant?.status === 'active' && review?.activation.kind !== 'mail_undo_send') layout.actions.append(button('Take back this yes', () => { void mutate(async () => {
         const grant = inspection!.grant!;
         if (!pendingRevoke || pendingRevoke.grant_id !== grant.grant_id || pendingRevoke.expected_revision !== grant.revision) {
           pendingRevoke = { grant_id: grant.grant_id, expected_revision: grant.revision, request_id: crypto.randomUUID() };
@@ -334,8 +422,19 @@ export const bootstrapPreapprovalRoute = (opts: {
             row.append(button('Open received reply', () => opts.openReceivedReply?.(stopped.reply_ref)));
           }
           if (member.reconciled_outcome) row.append(doc.createTextNode(' · Verified outcome: ' + status(member.reconciled_outcome)));
-          if (member.status === 'in_doubt' && !member.reconciled_outcome && member.provider_verification === 'mail' && !inspection.retired_review) {
-            const verify = button('Verify mail outcome', () => {
+          const calendar = member.provider_verification === 'calendar';
+          if (calendar && member.reconciled_outcome === 'succeeded' && !inspection.retired_review) {
+            const url = safeGoogleCalendarEventUrl(member.verified_calendar_event_url);
+            if (url) {
+              const open = node('a', 'Open event in Google Calendar');
+              open.href = url;
+              open.target = '_blank';
+              open.rel = 'noopener noreferrer';
+              row.append(open);
+            }
+          }
+          if (member.status === 'in_doubt' && !member.reconciled_outcome && member.provider_verification && !inspection.retired_review) {
+            const verify = button(calendar ? 'Verify calendar outcome' : 'Verify mail outcome', () => {
               // Safari does not focus a clicked button. Own this explicit action
               // before repainting so the verification-status handoff can follow it.
               verify.focus({ preventScroll: true });
@@ -346,8 +445,10 @@ export const bootstrapPreapprovalRoute = (opts: {
             verify.dataset.preapprovalVerifyFocus = member.member_id;
             row.append(verify);
           }
-          if (member.status === 'in_doubt' && member.op_id === 'core.mail.send') {
-            const notice = node('span', pendingVerification === member.member_id ? 'Checking the original attempt…' : verificationMessages.get(member.member_id) ?? 'Verification does not send mail or resume this run.');
+          if (member.status === 'in_doubt' && (member.op_id === 'core.mail.send' || calendar && !inspection.retired_review)) {
+            const detail = calendar ? member.reconciled_outcome === 'succeeded' ? 'Google Calendar confirmed the original event.'
+              : 'Check the original calendar for this event.' : 'Verification does not send mail or resume this run.';
+            const notice = node('span', pendingVerification === member.member_id ? 'Checking the original attempt…' : verificationMessages.get(member.member_id) ?? detail);
             notice.setAttribute('role', 'status');notice.tabIndex = -1;notice.dataset.preapprovalVerifyStatus = member.member_id;
             notice.dataset.preapprovalVerifyFocus = member.member_id;row.append(notice);
           }
@@ -447,43 +548,39 @@ export const bootstrapPreapprovalRoute = (opts: {
     const { challenge: _challenge, challenge_expires_at: _expires, ...material } = value;
     return JSON.stringify(material);
   };
-  const load = async (cursor?: string): Promise<void> => {
+  const load = async (): Promise<void> => {
     const current = ++generation;
-    if (opts.proposalId) {
-      const state = await opts.call('preapproval.get', { proposal_id: opts.proposalId });
-      if (disposed || current !== generation) return;
-      const material = state.status === 'awaiting_owner' ? await opts.call('preapproval.review', { proposal_id: opts.proposalId }) : state.reviewed ?? null;
-      if (disposed || current !== generation) return;
-      const sameContext = reviewContext(review) === reviewContext(material);
-      inspection = state; review = material;
-      if (!sameContext) {
-        pendingDecision = null;
-        selection = new Set(material?.members.filter(member => member.parent_member_id === null
-          && material.selected_member_ids.includes(member.member_id)).map(member => member.member_id) ?? []);
+    let state = await opts.call('preapproval.get', { proposal_id: proposalId });
+    if (disposed || current !== generation) return;
+    let material: ReviewMaterial | null = state.reviewed ?? null;
+    if (state.status === 'awaiting_owner') {
+      try { material = await opts.call('preapproval.review', { proposal_id: proposalId }); }
+      catch (cause) {
+        if (!state.scheduled_mail_replacement || !reviewChanged(cause)) throw cause;
+        if (disposed || current !== generation) return;
+        state = await opts.call('preapproval.get', { proposal_id: proposalId });
+        material = state.reviewed ?? null;
       }
-      if (!state.recovery?.eligible || state.recovery.successor_proposal_id) {
-        continuationForm = null; continuationInput = null; continuationSubmit = null;
-        continuationTime = ''; continuationBaseline = ''; pendingContinuation = null;
-      }
-    } else {
-      const page = await opts.call('preapproval.list', cursor ? { cursor } : {});
-      if (disposed || current !== generation) return;
-      entries = cursor ? [...entries, ...page.proposals] : page.proposals; nextCursor = page.next_cursor;
+    }
+    if (disposed || current !== generation) return;
+    const sameContext = reviewContext(review) === reviewContext(material);
+    acceptInspection(state); review = material;
+    if (!sameContext) {
+      pendingDecision = null;
+      selection = new Set(material?.members.filter(member => member.parent_member_id === null
+        && material.selected_member_ids.includes(member.member_id)).map(member => member.member_id) ?? []);
+    }
+    if (!state.recovery?.eligible || state.recovery.successor_proposal_id) {
+      continuationForm = null; continuationInput = null; continuationSubmit = null;
+      continuationTime = ''; continuationBaseline = ''; pendingContinuation = null;
     }
     acknowledged = '';
   };
-  const refresh = async (cursor?: string): Promise<void> => {
+  const refresh = async (): Promise<void> => {
     if (disposed || busy) return;
-    const previousCount = entries.length;
     busy = true; error = ''; render();
-    try { await load(cursor); } catch (cause) { error = cause instanceof Error ? cause.message : 'Recued could not load this.'; }
-    finally {
-      const ownsPaginationFocus = doc.activeElement === loadMoreControl;
-      busy = false; render();
-      if (!disposed && ownsPaginationFocus && !loadMoreControl.isConnected) {
-        (host.querySelectorAll<HTMLElement>('[data-preapproval-entry]')[previousCount] ?? refreshControl).focus({ preventScroll: true });
-      }
-    }
+    try { await load(); } catch (cause) { error = cause instanceof Error ? cause.message : 'Recued could not load this.'; }
+    finally { busy = false; render(); }
   };
   const mutate = async (
     action: () => Promise<void | (() => void)>,
@@ -519,13 +616,28 @@ export const bootstrapPreapprovalRoute = (opts: {
   const timer = setInterval(() => {
     if (review?.challenge_expires_at && inspection?.status === 'awaiting_owner' && !busy && !renderedExpired
       && now() >= Math.min(review.challenge_expires_at, review.decision_deadline)) render();
+    const proposalId = opts.proposalId;
+    if (!proposalId || review?.activation.kind !== 'mail_undo_send') return;
+    const countdown = host.querySelector('[data-mail-undo-countdown]');
+    if (countdown) countdown.textContent = undoSendStatus();
+    if (busy || pollingUndoSend || (inspection?.execution_status !== 'running'
+      && (undoSendDeadline === null || now() < undoSendDeadline))) return;
+    pollingUndoSend = true;
+    const current = generation;
+    void opts.call('preapproval.get', { proposal_id: proposalId }).then(next => {
+      if (disposed || busy || current !== generation || next.updated_at === inspection?.updated_at
+        && next.execution_status === inspection.execution_status) return;
+      acceptInspection(next);
+      review = next.reviewed ?? null;
+      render();
+    }, () => {}).finally(() => { pollingUndoSend = false; });
   }, 1_000);
   return { refresh: () => { loaded = refresh(); return loaded; }, whenLoaded: () => loaded,
-    hasInFlightWork: () => writing || hasUndoWork(),
+    hasInFlightWork: () => writing || hasUndoWork() || composer?.hasInFlightWork() === true,
     inFlightWorkPrompt: () => hasUndoWork() ? 'An undo action is still in progress. Leave this page anyway?'
       : writing ? 'Your review request is still in progress. Leave this page anyway?' : null,
-    hasUnsavedChanges: () => changedSelection() || continuationTime !== continuationBaseline,
-    unsavedChangesPrompt: () => 'Discard the changes to this run review?',
-    dispose() { disposed = true; generation++; clearInterval(timer); undoControls.clear(); host.remove(); },
+    hasUnsavedChanges: () => composer?.hasUnsavedChanges() === true || changedSelection() || continuationTime !== continuationBaseline,
+    unsavedChangesPrompt: () => composer?.state().dialog ? 'Discard your unsaved email changes?' : 'Discard the changes to this run review?',
+    dispose() { disposed = true; generation++; clearInterval(timer); undoControls.clear(); composer?.destroy(); host.remove(); },
   };
 };

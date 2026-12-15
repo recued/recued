@@ -16,6 +16,8 @@
  */
 
 import { isMessengerSourceVendor } from './messenger-vendors.js';
+import { isAiAutomationSourceContext } from './ai-automation-grid.js';
+import { isEveryTimeLiftReason } from './op-terms.js';
 import { isLocalMutationReceiptSummary } from './resource-review.js';
 // Type-only: `ingredient-catalog`'s own import of this module is type-only too,
 // so no runtime cycle materialises.
@@ -489,6 +491,11 @@ export type ExecutionSource =
        *  `event_kind` `auto_run_tick`), set by the scheduler: what that auto-run's own pre-approval
        *  names. A timer is one dish's (D-319). Absent on every other reactive run. */
       dish_id?: string;
+      /** D-410 slice 1a — the AI automation this run is inside, set by the host that starts the
+       *  automation's work and never taken from a caller (§15.1). Inside one, its grid's cell decides
+       *  in place of the trust ceiling, every standing permission and the learner. Nothing sets it yet,
+       *  so no run carries it. Read it through `aiAutomationOf`. */
+      ai_automation?: import('./ai-automation-grid.js').AiAutomationSourceContext;
     }
   | {
       channel: 'housekeeping';
@@ -590,7 +597,8 @@ export const isExecutionSource = (value: unknown): value is ExecutionSource => {
         && isString(v.source_recipe)
         && isOptString(v.contract_id)
         && isOptString(v.trigger_id)
-        && isOptString(v.dish_id);
+        && isOptString(v.dish_id)
+        && (v.ai_automation === undefined || isAiAutomationSourceContext(v.ai_automation));
     case 'housekeeping':
       return actor === 'system'
         && isString(v.cycle_id)
@@ -850,10 +858,14 @@ export const standingClosureAdmits = (
    *  shipped recipes name `core.work-entity.commitment.propose`, so this had
    *  never fired in production — it would have gone live the moment anyone
    *  bound a door recipe that proposes commitments. */
-  lift_reason: 'review_send' | 'review_commitment' | 'review_quote_signoff' | 'review_approval_workflow' | 'review_customer_payment' | 'quality' | undefined,
+  lift_reason: import('./ingredient-catalog.js').AuthorizationProvenance['lift_reason'],
 ): boolean => {
   if (snapshot === undefined || operation_id === undefined) return false;
   if (lift_reason === 'review_commitment' || lift_reason === 'review_quote_signoff' || lift_reason === 'review_approval_workflow' || lift_reason === 'review_customer_payment') return false;
+  // D-410 slice 1a — an AI automation's cell asked: no standing permission stands in for it.
+  if (lift_reason === 'ai_automation_cell') return false;
+  // D-410 slice 1b — nor for a term that asks every time.
+  if (isEveryTimeLiftReason(lift_reason)) return false;
   const closure = snapshot.standing_closure_operation_ids;
   if (closure === undefined) return false;
   if (risk_tier === undefined || !STANDING_CLOSURE_RISK_TIERS.includes(risk_tier)) {
@@ -1025,6 +1037,10 @@ export interface Commit {
    *  asking, by its id: an undo of the write's change ends that rule (§7.8). Absent on every write
    *  that asked, or that another permission let through. */
   chain_rule?: { id: string };
+  /** D-410 slice 1a — inside an AI automation, the grid decision that let this write through: both
+   *  ranks, the term (none before slice 1b), the cell and the pieces that decided it, which a later
+   *  slice shows as its Why (§8, §17.3). Absent on every write outside an AI automation. */
+  grid?: import('./ai-automation-grid.js').GridDecision;
   // ────────────────────────────────────────────────────────────────
   // D-177 P1b — canonical action identity, stamped at canonicalization.
   // Computed from the RESOLVED-minus-vault payload (post-`{{config.*}}`/

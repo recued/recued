@@ -1,26 +1,33 @@
 import { CUSTOMER_JOB_WORKSPACE_STYLES } from './customer-job-workspace-styles.js';
 import { customerInvoiceRecordAddress } from '../data/records-navigation.js';
+import { createProjectCopyDialog, PROJECT_COPY_STYLES } from '../data/project-copy-dialog.js';
 import { focusCustomerWorkspace } from './customer-workspace-focus.js';
 import { receptionCustomerJobAddress,receptionSignoffAddress,receptionInboxTargetAddress,type CustomerJobTab } from './navigation.js';
 import { mountCustomerReceivablesAging,type CustomerReceivablesAgingConn } from './customer-receivables-aging.js';
 import { mountCustomerJobTimeline,type CustomerJobTimelineConn } from './customer-job-timeline.js';
 import { mountCustomerJobCloseout,type CustomerJobCloseoutConn } from './customer-job-closeout.js';
 import { customerRefundBalanceLines } from '@recued/contracts';
+import { stampZone } from '@recued/ui-shared';
 import { CUSTOMER_JOB_FILTERS, QUOTE_SIGNOFF_SEARCH_MAX, type Conn, type ServerRpcRegistry,
-  type CustomerJob, type CustomerJobArchiveFilter, type CustomerJobFilter, type CustomerJobsListResult } from '@recued/contracts';
+  type CustomerJob, type CustomerJobArchiveFilter, type CustomerJobFilter, type CustomerJobsListResult, type PurchaseRequest } from '@recued/contracts';
 import type { QuoteSignoffConn } from './quote-signoff-panel.js';
 import { mountQuoteCompletionReminders,type QuoteCompletionReminderOptions } from './quote-completion-reminders.js';
 import { mountQuotePaymentReminders } from './quote-payment-reminders.js';
-import { mountQuoteCompletionPanel } from './quote-completion-panel.js';
+import { mountQuoteCompletionPanel, type CompletionFileCallers } from './quote-completion-panel.js';
 import { appendCustomerCorrections } from './customer-completion-corrections.js';
 import { guardCustomerHistoryInteraction } from './customer-history-interaction.js';
 import { mountCustomerAccountsPanel,type CustomerAccountsConn } from './customer-accounts-panel.js';
 import { mountCustomerJobPaymentStatement } from './customer-job-payment-statement.js';
 import { mountCustomerPaymentHistory } from './customer-payment-history.js';
 import { mountQuoteSignoffReceipt } from './quote-signoff-receipt.js';
+import { createCustomerJobBalanceDialog, type CustomerJobBalanceConn } from './customer-job-balance-dialog.js';
+import { createPurchaseRequestDialog, purchaseState, type PurchaseRequestCallers, type PurchaseRequestOptions } from './purchase-requests.js';
+import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { canRecordSignoffPayment,createQuoteSignoffPayment,type QuoteSignoffPaymentOptions } from './quote-signoff-payment.js';
 
-export type CustomerJobsConn = CustomerReceivablesAgingConn & CustomerJobTimelineConn & CustomerJobCloseoutConn & CustomerAccountsConn & QuoteSignoffConn & Conn<Pick<ServerRpcRegistry,'reception.jobs.list' | 'reception.jobs.payment.statement' | 'reception.jobs.payment.statement.draft'>>;
+export type CustomerJobsConn = CustomerJobBalanceConn & CustomerReceivablesAgingConn & CustomerJobTimelineConn & CustomerJobCloseoutConn & CustomerAccountsConn & QuoteSignoffConn & Conn<Pick<ServerRpcRegistry,
+  'reception.jobs.list' | 'reception.jobs.payment.statement' | 'reception.jobs.payment.statement.draft'
+  | 'reception.jobs.project.start' | 'work_entity.list' | 'work_entity.project.copy.source'>>;
 const filters: Record<CustomerJobFilter,string> = { all: 'All jobs',waiting_customer: 'Waiting on the customer',
   owner_review: 'Needs owner review',in_progress: 'Work in progress',corrections: 'Corrections requested',
   complete: 'Work complete',unpaid: 'Unpaid balance',overdue: 'Overdue payment',needs_attention: 'Needs attention' };
@@ -28,14 +35,19 @@ const workLabels: Record<CustomerJob['work'],string> = { not_released: 'Work not
 
 export interface CustomerJobsBoardState { search: string;filter: CustomerJobFilter;archive: CustomerJobArchiveFilter;cursor?: string;previous: Array<string | undefined> }
 export interface CustomerJobsPanelOptions { host: HTMLElement;document: Document;conn: CustomerJobsConn;payment?: QuoteSignoffPaymentOptions;reminders?: QuoteCompletionReminderOptions;
+  completionFiles?: CompletionFileCallers;
+  purchases?: Omit<PurchaseRequestOptions, 'document' | 'changed'>;
   jobId?: string;tab?: CustomerJobTab;workspace?: 'accounts' | 'receivables';initialState?: CustomerJobsBoardState;
-  onJobLoaded?: (job: CustomerJob) => void;onOpenJob?: (id: string,tab: CustomerJobTab) => void;onCloseWorkspace?: () => void;onBoardStateChanged?: () => void }
+  /** Returns the primary link already shown in the workspace header, if any. */
+  onJobLoaded?: (job: CustomerJob) => string | void;onOpenJob?: (id: string,tab: CustomerJobTab) => void;onCloseWorkspace?: () => void;onBoardStateChanged?: () => void }
 export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
   const { document: doc,conn } = opts;
   const root = doc.createElement('section');root.setAttribute('data-customer-jobs','');if(opts.jobId)root.setAttribute('data-job-detail','');opts.host.appendChild(root);
   const add = (tag: string,text: string,host: HTMLElement = root) => { const node = doc.createElement(tag);node.textContent = text;host.appendChild(node);return node; };
   const button = (text: string,host: HTMLElement = root) => { const node = doc.createElement('button');node.type = 'button';node.textContent = text;host.appendChild(node);return node; };
   const link = (text: string,href: string,host: HTMLElement) => { const node = add('a',text,host);node.setAttribute('href',href);return node; };
+  const projectDialog = createProjectCopyDialog(doc);
+  if (opts.jobId) add('style', PROJECT_COPY_STYLES);
   const focusKey = (node: HTMLElement) => node.getAttribute('data-job-action') ?? node.getAttribute('href')
     ?? (node.tagName === 'SUMMARY' ? 'disclosure:'+(node.closest('[data-job-disclosure]')?.getAttribute('data-job-disclosure') ?? 'scope') : null);
   add('style',`[data-customer-jobs]{display:grid;gap:18px;max-width:1100px}
@@ -113,7 +125,8 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
   let closeout: ReturnType<typeof mountCustomerJobCloseout> | null = null;
   let displayedQuery = { ...query };let hasLoaded = false;
   const changed = () => { if (!disposed) { void load();reminders?.update();paymentReminders?.update();accounts.update(); } };
-  const completions = mountQuoteCompletionPanel({ document: doc,host: root,conn,editorOnly: true,reminders: !!opts.reminders,onChanged: changed });
+  const completions = mountQuoteCompletionPanel({ document: doc,host: root,conn,editorOnly: true,reminders: !!opts.reminders,onChanged: changed,
+    ...(opts.completionFiles ? { fileCallers: opts.completionFiles } : {}) });
   const reminders = opts.reminders ? mountQuoteCompletionReminders({ ...opts.reminders,autoLoad: false,editorOnly: true,host: root,document: doc,conn,
     canReviewEmail: (): boolean => !closeout?.isOpen() && !aging?.isOpen() && !timeline?.isOpen() && !accounts.hasOpenEmail() && !accounts.hasInFlightWork() && !paymentReminders?.hasOpenEmail() && !paymentReminders?.hasInFlightWork() && !paymentHistory.hasOpenEmail() && !paymentHistory.hasInFlightWork() && !paymentStatement.hasOpenEmail() && !paymentStatement.hasInFlightWork() }) : null;
   const paymentReminders = opts.reminders ? mountQuotePaymentReminders({ ...opts.reminders,autoLoad: false,editorOnly: true,host: root,document: doc,conn,
@@ -143,10 +156,16 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
       }
       submit.focus();
     } });
+  const balanceInvoice = createCustomerJobBalanceDialog(doc, conn);
   const payment = opts.payment ? createQuoteSignoffPayment({ ...opts.payment,document: doc,host: root,
     readOffer: async id => (await conn('reception.signoff.list',{ signoff_id: id })).signoffs.find(entry => entry.signoff_id === id),
+    readStage: async id => {
+      const history = await conn('reception.signoff.payment.history', { signoff_id: id, limit: 1 });
+      return { state: 'released', invoice_id: history.invoice_id, invoice_ref: history.invoice_ref,
+        currency: history.currency, amount: history.total, follow_up: { invoice: history.invoice } };
+    },
     onChanged: changed,onMessage: text => { message.hidden=false;message.textContent = text; } }) : null;
-  const inFlight = (): boolean => aging?.hasInFlightWork() === true || timeline?.hasInFlightWork() === true || closeout?.hasInFlightWork() === true || accounts.hasInFlightWork() || paymentStatement.hasInFlightWork() || paymentHistory.hasInFlightWork() || completions.hasInFlightWork() || payment?.hasInFlightWork() === true || reminders?.hasInFlightWork() === true || paymentReminders?.hasInFlightWork() === true;
+  const inFlight = (): boolean => purchases?.hasInFlightWork() === true || balanceInvoice.isOpen() || projectDialog.isOpen() || aging?.hasInFlightWork() === true || timeline?.hasInFlightWork() === true || closeout?.hasInFlightWork() === true || accounts.hasInFlightWork() || paymentStatement.hasInFlightWork() || paymentHistory.hasInFlightWork() || completions.hasInFlightWork() || payment?.hasInFlightWork() === true || reminders?.hasInFlightWork() === true || paymentReminders?.hasInFlightWork() === true;
   // Keep board actions from replacing a source and its return to the captured report.
   const boardBusy = (): boolean => inFlight() || aging?.hasOpenSource() === true;
   const controls = () => {
@@ -208,18 +227,104 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
     jobLink('Open job','overview').setAttribute('data-job-open',job.job_id);
     const next=job.needs_owner_review ? link('Review reply',receptionInboxTargetAddress(reviewTarget(job)),actions)
       : job.waiting_customer ? link('View request',receptionSignoffAddress(job.offer.signoff_id),actions)
+      : job.billing?.can_issue_balance && !job.archive?.archived_at ? jobLink('Review balance invoice', 'billing')
       : jobLink(job.payment.overdue ? 'Review payment' : job.corrections ? 'Review corrections' : 'View activity',job.payment.overdue ? 'billing' : 'activity');
     next.className = 'job-primary-action';
   };
-  const renderDetail = (job: CustomerJob) => {
-    opts.onJobLoaded?.(job);
-    const card = add('article','',list);card.setAttribute('data-job-id',job.job_id);
-    add('h3','Agreement and current status',card);
-    const archived = job.archive?.archived_at != null;
-    if (archived) add('p',job.archive?.needs_review ? 'Archived job changed — restore and review it.' : 'Archived job',card);
-    if (job.quote_reference) add('p',`Quote ${job.quote_reference}`,card);
-    if (job.agreed_total !== null) add('p',`Agreed total: ${job.agreed_total} ${job.currency}`,card);
-    const statuses = add('div','',card);statuses.className = 'job-statuses';
+  const createPurchaseOverview = (callers: PurchaseRequestCallers, dialog: ReturnType<typeof createPurchaseRequestDialog>, job: CustomerJob) => {
+    const section = doc.createElement('section');
+    section.className = 'job-overview-purchases';
+    section.setAttribute('aria-label', 'Purchase requests');
+    const title = add('div', '', section);
+    title.className = 'job-overview-heading';
+    add('h3', 'Purchase requests', title);
+    const manage = button('Manage purchases…', title);
+    manage.setAttribute('data-job-action', 'purchases');
+    let jobLabel = job.quote_label;
+    const current = () => !disposed && list.contains(section);
+    manage.addEventListener('click', () => {
+      if (!current() || manage.hidden || boardBusy()) return;
+      manage.focus();
+      dialog.open({ job: { id: job.job_id, label: jobLabel }, current: () => current() && !manage.hidden });
+    });
+    const status = add('p', 'Loading purchase requests…', section);
+    status.setAttribute('role', 'status');
+    const announce = (message: string) => {
+      if (status.textContent !== message) status.textContent = message;
+    };
+    const preview = add('ul', '', section);
+    preview.setAttribute('role', 'list');
+    preview.hidden = true;
+    const more = doc.createElement('details');
+    more.setAttribute('data-job-disclosure', 'purchases');
+    more.hidden = true;
+    section.append(more);
+    const summary = add('summary', '', more);
+    const remaining = add('ul', '', more);
+    remaining.setAttribute('role', 'list');
+    const pageNote = add('p', '', more);
+    const appendRow = (row: PurchaseRequest, host: HTMLElement) => {
+      const item = add('li', '', host);
+      add('strong', row.supplier, item);
+      add('span', row.amount + ' ' + row.currency, item).className = 'job-purchase-amount';
+      add('span', purchaseState[row.state], item).className = 'job-purchase-state';
+    };
+    const setMoreVisible = (visible: boolean) => {
+      const focused = doc.activeElement === summary;
+      more.hidden = !visible;
+      if (!visible && focused) {
+        if (manage.hidden) focusCustomerWorkspace(board);
+        else manage.focus();
+      }
+    };
+    let purchaseLoad = 0;
+    const read = async () => {
+      const reading = ++purchaseLoad;
+      try {
+        const page = await callers.list({ job_id: job.job_id });
+        if (!current() || reading !== purchaseLoad) return;
+        const visibleCount = 3;
+        const extraCount = Math.max(0, page.requests.length - visibleCount);
+        announce(page.requests.length ? '' : 'No purchase requests for this job.');
+        preview.replaceChildren();
+        remaining.replaceChildren();
+        for (const [index, row] of page.requests.entries()) appendRow(row, index < visibleCount ? preview : remaining);
+        preview.hidden = !page.requests.length;
+        summary.textContent = `${extraCount} more purchase ${extraCount === 1 ? 'request' : 'requests'}`;
+        pageNote.textContent = page.next ? `Showing the first ${page.requests.length} purchase requests.` : '';
+        setMoreVisible(extraCount > 0);
+      } catch (error) {
+        if (!current() || reading !== purchaseLoad) return;
+        announce(humanizeRpcError(error));
+        preview.hidden = true;
+        setMoreVisible(false);
+      }
+    };
+    return {
+      jobId: job.job_id,
+      read,
+      show(host: HTMLElement, latest: CustomerJob) {
+        jobLabel = latest.quote_label;
+        manage.hidden = latest.archive?.archived_at != null;
+        host.append(section);
+        void read();
+      },
+    };
+  };
+  let purchaseOverview: ReturnType<typeof createPurchaseOverview> | undefined;
+  const purchases = opts.purchases ? createPurchaseRequestDialog({ document: doc, ...opts.purchases,
+    changed: id => { if (purchaseOverview?.jobId === id) void purchaseOverview.read(); } }) : undefined;
+  const renderOverview = (job: CustomerJob, card: HTMLElement, archived: boolean, primaryHref: string | void) => {
+    card.setAttribute('data-job-overview', '');
+    const status = add('section', '', card);
+    status.className = 'job-overview-status';
+    const statusHeading = add('div', '', status);
+    statusHeading.className = 'job-overview-heading';
+    add('h3', 'Job status', statusHeading);
+    if (archived) {
+      add('p', job.archive?.needs_review ? 'Archived job changed — restore and review it.' : 'Archived job', status).className = 'job-overview-warning';
+    }
+    const statuses = add('div','',status);statuses.className = 'job-statuses';
     const work = add('div','',statuses);add('strong','Work',work);add('p',workLabels[job.work],work);
     if (job.agreement?.follow_up?.task.availability === 'current') add('p',job.agreement.follow_up.task.title,work);
     const reply = add('div','',statuses);add('strong','Customer reply',reply);
@@ -255,21 +360,73 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
         : job.payment.refund_due && job.payment.refund_due !== '0.0000' ? 'Refund owed to customer'
         : job.payment.amount_refunded && job.payment.amount_refunded !== '0.0000' && job.payment.outstanding === '0.0000' ? 'Balance settled after recorded refund'
         : job.payment.status === 'credited' ? 'Balance cleared with invoice credits'
-        : job.payment.status === 'paid' ? 'Recorded paid in full'
+        : job.payment.status === 'paid' ? (job.billing && job.billing.unbilled_total !== '0.0000' ? 'Issued invoices paid' : 'Recorded paid in full')
           : `${job.payment.outstanding} ${job.currency} outstanding${job.payment.overdue ? ' · overdue' : ''}`,balance);
     if (job.payment.amount_paid !== null) add('p',`Recorded paid: ${job.payment.amount_paid} ${job.currency}`,balance);
     if (job.payment.amount_credited) add('p',`Recorded credits: ${job.payment.amount_credited} ${job.currency}`,balance);
     if (job.payment.amount_refund_credited!==undefined && job.payment.outstanding!==null) add('p',`Customer still owes: ${job.payment.outstanding} ${job.currency}`,balance);
     customerRefundBalanceLines(job.payment,job.currency).forEach(line=>add('p',line,balance));
-    if (job.needs_attention) add('p',job.payment.refund_due && job.payment.refund_due !== '0.0000' ? 'A refund is owed. Record it after returning the money to the customer.' : 'This job needs attention. Review unavailable records or ended reviews before continuing.',card);
-    const scope = add('details','',card);scope.setAttribute('data-job-disclosure','scope');add('summary',job.agreed_scope === null ? 'Offered scope' : 'Agreed scope',scope);add('pre',job.agreed_scope ?? job.offer.scope,scope);
-    const actions = add('div','',card);actions.className = 'job-actions';
-    if (job.needs_owner_review) link('Review in Reception Inbox',receptionInboxTargetAddress(reviewTarget(job)),actions);
-    if (job.offer.release_review === 'closed' || job.completion?.review === 'closed' && job.completion.owner_action === null) link('Review in Runs','#logs',actions);
-    if (job.agreement?.task_id && job.agreement.follow_up?.task.availability === 'current') link('Open task',`#data/task/${encodeURIComponent(job.agreement.task_id)}`,actions);
+    if (job.needs_attention) add('p',job.payment.refund_due && job.payment.refund_due !== '0.0000' ? 'A refund is owed. Record it after returning the money to the customer.' : 'This job needs attention. Review unavailable records or ended reviews before continuing.',status).className = 'job-overview-warning';
+    const actions = add('div', '', status);
+    actions.className = 'job-actions';
+    if (job.needs_owner_review) {
+      const href = receptionInboxTargetAddress(reviewTarget(job));
+      if (href !== primaryHref) link('Review in Reception Inbox', href, actions);
+    }
+    if (job.agreement?.task_id && job.agreement.follow_up?.task.availability === 'current') {
+      const href = `#data/task/${encodeURIComponent(job.agreement.task_id)}`;
+      if (href !== primaryHref) link('Open task', href, actions);
+    }
+    const projectLink = (id: string, host: HTMLElement) => {
+      const action = link('Open project', `#data/project/${encodeURIComponent(id)}`, host);
+      action.setAttribute('data-job-action', 'project');
+      action.tabIndex = 0;
+      return action;
+    };
+    const project = job.project;
+    if (project?.state === 'linked') {
+      projectLink(project.project_id, actions).setAttribute('title', project.title);
+    } else if (project?.state === 'ready' && !archived) {
+      const start = button('Start project', actions);
+      start.setAttribute('data-job-action', 'project');
+      const currentAction = () => list.querySelector<HTMLElement>('[data-job-action="project"]');
+      start.addEventListener('click', () => {
+        if (disposed || boardBusy() || closeout?.isOpen() || aging?.isOpen() || timeline?.isOpen() || !canReviewJob()) return;
+        start.focus();
+        projectDialog.openJob({
+          jobId: job.job_id, revision: project.revision, title: job.quote_label, taskTitle: project.task_title,
+          completionOpen: job.completion_matches_agreement && job.completion?.availability === 'current'
+            && ['draft', 'publishing', 'waiting', 'accepted', 'corrections_requested'].includes(job.completion.state),
+          listProjects: args => conn('work_entity.list', args),
+          source: args => conn('work_entity.project.copy.source', args),
+          create: args => conn('reception.jobs.project.start', args),
+          refreshJob: () => {
+            currentAction()?.focus();
+            void load();
+          },
+        }, stampZone(opts.payment?.serverTimeZone), () => !disposed,
+        result => {
+          const current = currentAction();
+          if (current?.parentElement) {
+            const opened = projectLink(result.project_id, current.parentElement);
+            current.replaceWith(opened);
+            opened.focus();
+            // WebKit can restore native dialog focus after the command returns.
+            doc.defaultView?.requestAnimationFrame(() => {
+              if (!disposed && doc.activeElement === doc.body) currentAction()?.focus();
+            });
+          }
+          void load();
+        }, () => currentAction()?.focus());
+      });
+    } else if (project?.state === 'unavailable') {
+      add('p', 'The linked project is unavailable.', actions).setAttribute('data-job-action', 'project');
+    }
     if (!archived && job.can_request_completion && job.agreement) {
       const draft = job.completion_matches_agreement && job.completion?.state === 'draft' && job.completion.availability === 'current' ? job.completion : undefined;
-      const request = button(draft ? 'Resume completion preview' : 'Request completion',actions);request.setAttribute('data-job-action','completion');
+      const request = button(draft ? 'Resume completion preview' : 'Request completion', statusHeading);
+      request.setAttribute('data-job-action', 'completion');
+      request.classList.toggle('job-overview-primary', !job.needs_owner_review);
       request.addEventListener('click',() => {
         if (disposed || boardBusy() || closeout?.isOpen() || aging?.isOpen() || timeline?.isOpen()) return;
         const onReturn = () => {
@@ -282,6 +439,31 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
         controls();
       });
     }
+    if (!actions.children.length) actions.remove();
+    const agreement = add('details', '', status);
+    agreement.setAttribute('data-job-disclosure', 'scope');
+    add('summary', 'Agreement details', agreement);
+    const agreementBody = add('div', '', agreement);
+    agreementBody.className = 'job-agreement-details';
+    const facts = [job.quote_reference ? `Quote ${job.quote_reference}` : '', job.agreed_total === null ? '' : `Agreed total: ${job.agreed_total} ${job.currency}`].filter(Boolean);
+    if (facts.length) add('p', facts.join(' · '), agreementBody).className = 'job-agreement-facts';
+    const scope = add('div', '', agreementBody);
+    add('h4', job.agreed_scope === null ? 'Offered scope' : 'Agreed scope', scope);
+    add('pre', job.agreed_scope ?? job.offer.scope, scope);
+    const references = add('div', '', agreementBody);
+    references.className = 'job-actions';
+    const receipt = button('View sign-off receipt',references);receipt.setAttribute('data-job-receipt-open',job.job_id);receipt.setAttribute('data-job-action','receipt');
+    receipt.addEventListener('click',() => { if (!disposed && !boardBusy() && !aging?.isOpen() && !timeline?.isOpen() && !closeout?.isOpen()) { timelineReceiptReturn = undefined;receiptReturnJob = job.job_id;void receipts.open((job.agreement ?? job.offer).signoff_id); } });
+    const signoffHref = receptionSignoffAddress(job.offer.signoff_id);
+    if (signoffHref !== primaryHref) link('View sign-off request', signoffHref, references);
+
+    const callers = opts.purchases?.callers;
+    if (purchases && callers) {
+      purchaseOverview ??= createPurchaseOverview(callers, purchases, job);
+      purchaseOverview.show(card, job);
+    }
+  };
+  const renderFollowups = (job: CustomerJob, actions: HTMLElement, archived: boolean) => {
     if (!archived && reminders && job.completion_matches_agreement && job.completion?.state === 'waiting'
       && job.completion.availability === 'current' && job.completion.response.decision === 'not_recorded') {
       const follow = button('Follow up on completion',actions);follow.setAttribute('data-job-action',`completion-follow-up:${job.completion.completion_id}`);
@@ -301,6 +483,10 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
         (replacement ?? submit).focus();
       }); });
     }
+    if (!actions.children.length) add('p','No unanswered completion request or open invoice needs a follow-up. Offer follow-ups are available beside the sign-off request.',actions);
+  };
+  const renderBilling = (job: CustomerJob, actions: HTMLElement, archived: boolean) => {
+    actions.classList.add('job-billing-list');
     if (!archived && payment) for (const invoice of job.invoices) if (canRecordSignoffPayment(invoice)) {
       const pay = button(`Record payment — ${invoice.invoice_ref}`,actions);
       pay.setAttribute('data-job-action',`payment:${invoice.signoff_id}`);
@@ -329,50 +515,55 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
         (replacement ?? submit).focus();
       }); });
     }
-    const viewTimeline = button('View job timeline',actions);viewTimeline.setAttribute('data-job-action','timeline');
-    viewTimeline.addEventListener('click',() => {
-      if (disposed || boardBusy()) return;
-      if (!canTimeline()) { message.textContent = 'Save or close your job, account, payment or email edits before opening a timeline.';return; }
-      timelineJob = job.job_id;void timeline?.open(job.job_id,() => {
-        const replacement = [...list.querySelectorAll<HTMLElement>('[data-job-action=timeline]')].find(node => node.closest('[data-job-id]')?.getAttribute('data-job-id') === job.job_id);
-        (replacement ?? submit).focus();
-      });
-    });
-    const reviewCloseout = button(archived ? 'Review archived job' : 'Review closeout',actions);reviewCloseout.setAttribute('data-job-action','closeout');
-    reviewCloseout.addEventListener('click',() => {
-      if (disposed || boardBusy()) return;
-      if (!canCloseout()) { message.textContent = 'Save or close your job, account, payment or email edits before reviewing closeout.';return; }
-      void closeout?.open(job.job_id,() => {
-        const replacement = [...list.querySelectorAll<HTMLElement>('[data-job-action=closeout]')].find(node => node.closest('[data-job-id]')?.getAttribute('data-job-id') === job.job_id);
-        (replacement ?? submit).focus();
-      });
-    });
-    const receipt = button('View sign-off receipt',actions);receipt.setAttribute('data-job-receipt-open',job.job_id);receipt.setAttribute('data-job-action','receipt');
-    receipt.addEventListener('click',() => { if (!disposed && !boardBusy() && !aging?.isOpen() && !timeline?.isOpen() && !closeout?.isOpen()) { timelineReceiptReturn = undefined;receiptReturnJob = job.job_id;void receipts.open((job.agreement ?? job.offer).signoff_id); } });
-    link('View sign-off request',receptionSignoffAddress(job.offer.signoff_id),actions);
-    const tab = opts.tab ?? 'overview';
-    const allowed = (node: Element) => {
-      const action = node.getAttribute('data-job-action') ?? '';
-      if (tab === 'billing') return action.startsWith('payment:') || action.startsWith('payment-history:') || action.startsWith('billing-') || action === 'payment-statement';
-      if (tab === 'followups') return action.includes('follow-up:');
-      if (tab !== 'overview') return false;
-      return action === 'completion' || action === 'receipt' || node.getAttribute('href')?.startsWith('#data/task/') || node.getAttribute('href')?.startsWith('#reception/inbox/') || node.getAttribute('href')?.startsWith('#reception/signoffs/');
-    };
-    for (const node of [...actions.children]) if (!allowed(node)) node.remove();
-    if (tab !== 'overview') for (const node of [...card.children]) if (node !== actions) (node as HTMLElement).hidden = true;
-    if (tab === 'billing') {
-      actions.classList.add('job-billing-list');
-      for (const invoice of job.invoices) {
-        const group = add('div','',actions);group.className = 'job-invoice';add('h3',invoice.invoice_ref,group);
-        const balance = invoice.follow_up?.invoice;
-        add('p',balance?.availability === 'current' ? `${balance.outstanding} ${invoice.currency} outstanding · ${dueLabel(invoice)}` : 'Balance needs review',group);
-        const tools = add('div','',group);tools.className = 'job-actions';
-        if(invoice.invoice_id)link('Open invoice record',customerInvoiceRecordAddress(invoice.invoice_id),tools);
-        for (const node of [...actions.children]) if (node.getAttribute('data-job-action')?.endsWith(':'+invoice.signoff_id)) tools.appendChild(node);
+    if (job.billing) {
+      const progress = add('section', '', actions);
+      progress.className = 'job-invoice';
+      add('h3', 'Billing schedule', progress);
+      add('p', `Agreed ${job.agreed_total} ${job.currency} · Invoiced ${job.billing.invoiced_total} ${job.currency} · Still to invoice ${job.billing.unbilled_total} ${job.currency}`, progress);
+      if (job.billing.unbilled_total !== '0.0000' && !job.billing.can_issue_balance) {
+        add('p', 'The balance can be issued after you review the customer’s completion acceptance.', progress);
       }
-      if (!job.invoices.length) add('p','No invoice has been released for this job.',actions);
+      if (!archived && job.billing.can_issue_balance && job.completion) {
+        const completion_id = job.completion.completion_id;
+        const issue = button('Issue balance invoice', progress);
+        issue.addEventListener('click', () => {
+          if (disposed || boardBusy() || !canReviewJob()) return;
+          balanceInvoice.open({ job_id: job.job_id, completion_id }, result => {
+            void load().then(() => {
+              if (disposed) return;
+              message.hidden = false; message.textContent = `Balance invoice ${result.invoice_ref} issued.`;
+              focusCustomerWorkspace(message);
+            });
+          }, () => { if (!disposed) controls(); });
+          controls();
+        });
+      }
     }
-    if (tab === 'followups' && !actions.children.length) add('p','No unanswered completion request or open invoice needs a follow-up. Offer follow-ups are available beside the sign-off request.',actions);
+    for (const invoice of job.invoices) {
+      const group = add('div','',actions);group.className = 'job-invoice';
+      add('h3', invoice.billing_stage === 'deposit' ? `Deposit invoice · ${invoice.invoice_ref}`
+        : invoice.billing_stage === 'balance' ? `Balance invoice · ${invoice.invoice_ref}` : invoice.invoice_ref, group);
+      const balance = invoice.follow_up?.invoice;
+      add('p',balance?.availability === 'current' ? `${balance.outstanding} ${invoice.currency} outstanding · ${dueLabel(invoice)}` : 'Balance needs review',group);
+      const tools = add('div','',group);tools.className = 'job-actions';
+      if(invoice.invoice_id)link('Open invoice record',customerInvoiceRecordAddress(invoice.invoice_id),tools);
+      for (const node of [...actions.children]) if (node.getAttribute('data-job-action')?.endsWith(':'+invoice.signoff_id)) tools.appendChild(node);
+    }
+    if (!job.invoices.length) add('p','No invoice has been released for this job.',actions);
+  };
+  const renderDetail = (job: CustomerJob) => {
+    const primaryHref = opts.onJobLoaded?.(job);
+    const tab = opts.tab ?? 'overview';
+    const archived = job.archive?.archived_at != null;
+    const card = add('article', '', list);
+    card.setAttribute('data-job-id', job.job_id);
+    if (tab === 'overview') renderOverview(job, card, archived, primaryHref);
+    if (tab === 'billing' || tab === 'followups') {
+      const actions = add('div', '', card);
+      actions.className = 'job-actions';
+      if (tab === 'billing') renderBilling(job, actions, archived);
+      else renderFollowups(job, actions, archived);
+    }
     list.hidden = tab === 'activity' || tab === 'closeout';
     heading.textContent = `${job.quote_label} — ${job.customer}`;
     if (!initialViewOpened) {
@@ -403,12 +594,13 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
       page = { cursor: desired.cursor,previous: [...desired.previous] };pending = undefined;nextCursor = result.next_cursor;
       retryJob.hidden=true;capturedAt = result.captured_at;displayedQuery = savedQuery;hasLoaded = true;list.replaceChildren();
       for (const job of result.jobs) { if (opts.jobId) renderDetail(job);else renderSummary(job); }
+      purchases?.sync();
       for (const details of list.querySelectorAll<HTMLDetailsElement>('details')) {
         details.open = expanded.has(disclosureKey(details));
       }
       if (focused && focusJob && action) {
         const replacement = [...list.querySelectorAll<HTMLElement>('button,a,summary')].find(node =>
-          node.closest('[data-job-id]')?.getAttribute('data-job-id') === focusJob && focusKey(node) === action);
+          node.closest('[data-job-id]')?.getAttribute('data-job-id') === focusJob && focusKey(node) === action && !node.closest('[hidden]'));
         if(replacement)replacement.focus();else if(opts.jobId)focusCustomerWorkspace(board);else submit.focus();
       }
       if (!result.jobs.length) { add('p',opts.jobId ? 'This job is unavailable. Return to Jobs and refresh.' : result.scan_limited && result.next_cursor
@@ -437,6 +629,6 @@ export const mountCustomerJobsPanel = (opts: CustomerJobsPanelOptions) => {
   if (opts.workspace === 'accounts') void accounts.open(opts.onCloseWorkspace);
   else if (opts.workspace === 'receivables') void aging?.open(opts.onCloseWorkspace ?? (()=>{}));
   else void load();
-  return { suspend:()=>{generation++;loading=false;pending=undefined;query={...displayedQuery};search.value=query.search;filter.value=query.filter;archiveFilter.value=query.archive;controls();},getBoardState: (): CustomerJobsBoardState => ({ ...(hasLoaded?displayedQuery:query),cursor: page.cursor,previous: [...page.previous] }),update: changed,hasUnsavedChanges: () => payment?.hasUnsavedChanges() === true || accounts.hasOpenEmail() || paymentStatement.hasOpenEmail() || paymentHistory.hasOpenEmail() || closeout?.hasUnsavedChanges() === true || accounts.hasUnsavedChanges() || paymentStatement.hasUnsavedChanges() || paymentHistory.hasUnsavedChanges() || completions.hasUnsavedChanges() || reminders?.hasUnsavedChanges() === true || paymentReminders?.hasUnsavedChanges() === true,hasInFlightWork: inFlight,
-    dispose: () => { disposed = true;generation++;historyInteraction.dispose();clearInterval(interval);aging?.dispose();timeline?.dispose();closeout?.dispose();accounts.dispose();paymentStatement.dispose();paymentHistory.dispose();completions.dispose();reminders?.dispose();paymentReminders?.dispose();receipts.dispose();payment?.dispose();root.remove(); } };
+  return { suspend:()=>{generation++;loading=false;pending=undefined;query={...displayedQuery};search.value=query.search;filter.value=query.filter;archiveFilter.value=query.archive;controls();},getBoardState: (): CustomerJobsBoardState => ({ ...(hasLoaded?displayedQuery:query),cursor: page.cursor,previous: [...page.previous] }),update: changed,hasUnsavedChanges: () => purchases?.hasUnsavedChanges() === true || payment?.hasUnsavedChanges() === true || accounts.hasOpenEmail() || paymentStatement.hasOpenEmail() || paymentHistory.hasOpenEmail() || closeout?.hasUnsavedChanges() === true || accounts.hasUnsavedChanges() || paymentStatement.hasUnsavedChanges() || paymentHistory.hasUnsavedChanges() || completions.hasUnsavedChanges() || reminders?.hasUnsavedChanges() === true || paymentReminders?.hasUnsavedChanges() === true,hasInFlightWork: inFlight,
+    dispose: () => { disposed = true;generation++;purchases?.dispose();balanceInvoice.dispose();projectDialog.dispose();historyInteraction.dispose();clearInterval(interval);aging?.dispose();timeline?.dispose();closeout?.dispose();accounts.dispose();paymentStatement.dispose();paymentHistory.dispose();completions.dispose();reminders?.dispose();paymentReminders?.dispose();receipts.dispose();payment?.dispose();root.remove(); } };
 };

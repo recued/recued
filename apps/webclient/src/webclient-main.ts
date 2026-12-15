@@ -111,6 +111,9 @@ import { createBrowserWebclientTransport } from './realtime/browser-transport.js
 import { WebclientReauthRequiredError } from './realtime/ws-client.js';
 import { registerServiceWorker } from './runtime/service-worker.js';
 import {
+  prepareBrowserPushClick, retireOldBrowserPushRegistrations, serviceWorkerOf,
+} from './runtime/browser-reminder-device.js';
+import {
   buildIndexedDbKeyValue,
   runIndexedDbStoreRequest,
 } from './storage/indexed-db-key-value.js';
@@ -437,6 +440,11 @@ const main = async (): Promise<void> => {
     WEBCLIENT_LOCAL_STORE_NAME,
   );
   const localStore = createIndexedDbWebclientLocalStore(localKeyValue);
+  const browserPushClick = await prepareBrowserPushClick(window, localStore);
+  const serviceWorker = serviceWorkerOf(window);
+  if (serviceWorker) {
+    void retireOldBrowserPushRegistrations(new URL('./', location.href), serviceWorker, localStore).catch(() => {});
+  }
   const tokenStore = wrapTokenStoreWithReauthMapping(
     buildResealingTokenStore(db, localStore),
   );
@@ -640,6 +648,7 @@ const main = async (): Promise<void> => {
     // switcher — the one server control that keeps working when the paired
     // server does not answer.
     profileStore: localStore,
+    browserPushClick,
     tokenStore,
     transport,
     handleRef,

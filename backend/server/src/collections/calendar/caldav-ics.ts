@@ -62,9 +62,9 @@ interface MutableComponent {
   children: MutableComponent[];
 }
 
-/** Read an iCalendar object into its lines and components. Never throws; a
- *  line it cannot read is kept, to be written back as it came. */
-export const parseIcsDoc = (input: string): IcsDoc => {
+/** Read an iCalendar object into its lines and components. The default
+ *  reader preserves unreadable lines for CalDAV write-back. */
+export const parseIcsDoc = (input: string, requireComplete = false): IcsDoc => {
   const grouped: string[][] = [];
   for (const physical of input.split(/\r\n|\n|\r/)) {
     if ((physical.startsWith(' ') || physical.startsWith('\t')) && grouped.length > 0) {
@@ -82,8 +82,12 @@ export const parseIcsDoc = (input: string): IcsDoc => {
   const stack: MutableComponent[] = [];
   lines.forEach((line, index) => {
     const prop = line.prop;
-    if (prop === null) return;
+    if (prop === null) {
+      if (requireComplete) throw new Error('Calendar contains an unreadable property.');
+      return;
+    }
     if (prop.name === 'BEGIN') {
+      if (requireComplete && stack.length >= 16) throw new Error('Calendar components are nested too deeply.');
       const component: MutableComponent = { name: prop.value.trim().toUpperCase(), begin: index, end: -1, props: [], children: [] };
       const parent = stack[stack.length - 1];
       if (parent) parent.children.push(component);
@@ -94,14 +98,17 @@ export const parseIcsDoc = (input: string): IcsDoc => {
     if (prop.name === 'END') {
       const name = prop.value.trim().toUpperCase();
       const at = stack.map((c) => c.name).lastIndexOf(name);
+      if (requireComplete && (at < 0 || at !== stack.length - 1)) throw new Error('Calendar components are not closed in order.');
       if (at < 0) return;
       // An inner component this END skipped past ends here too.
       for (let k = at; k < stack.length; k += 1) stack[k]!.end = index;
       stack.length = at;
       return;
     }
+    if (requireComplete && stack.length === 0) throw new Error('Calendar properties are outside their component.');
     stack[stack.length - 1]?.props.push(index);
   });
+  if (requireComplete && stack.length > 0) throw new Error('Calendar components are incomplete.');
   for (const unclosed of stack) unclosed.end = lines.length;
   return { lines, roots };
 };

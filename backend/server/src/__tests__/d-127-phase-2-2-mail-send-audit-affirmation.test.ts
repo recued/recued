@@ -167,8 +167,6 @@ const newHarness = (): Harness => {
   const { provider } = mkProvider('work');
   const config: MailCollectionConfig = {
     backfill_days: 30,
-    retention_days: 365,
-    quota_bytes: 100 * 1024 * 1024,
   };
   const collection = createMailCollection({
     db, blobs, gate, bus, slug: 'work',

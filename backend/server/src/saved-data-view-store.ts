@@ -8,11 +8,19 @@ import {
   parseSavedDataViewDefinition, parseSavedDataViewAlertSettings, parseRecordsChangeCursor,
   sameSavedDataViewDefinition, sameSavedDataViewReviewScope,
   savedDataViewSupportsAlerts, savedDataViewSupportsReview, type SavedDataView,
+  type RecordsChangeCursor,
   type SavedDataViewCreateRequest, type SavedDataViewRenameRequest,
   type SavedDataViewDeleteRequest, type SavedDataViewUpdateRequest,
   type SavedDataViewRetiredResolveRequest, type SavedDataViewCreateOnceRequest, type SavedDataViewCreation,
 } from '@recued/contracts';
 import { createSavedDataViewAlertStore, type SavedDataViewAlertStore, type SavedDataViewMatchReader } from './saved-data-view-alert-store.js';
+import { RECORDS_TABLES } from './records/store.js';
+
+const alertQuery = (definition: SavedDataViewDefinition): SavedDataViewDefinition => {
+  if (definition.tab !== 'records') return definition;
+  const { group_by: _groupBy, ...query } = definition;
+  return query;
+};
 
 export interface SavedDataViewStore {
   alerts: SavedDataViewAlertStore;
@@ -78,7 +86,59 @@ export const createSavedDataViewStore = (
   db.exec(`CREATE TABLE IF NOT EXISTS saved_data_views (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS saved_data_view_creations (
       request_id TEXT PRIMARY KEY NOT NULL, view_id TEXT NOT NULL, request_hash TEXT NOT NULL
-    )`);
+    );
+    CREATE TABLE IF NOT EXISTS saved_records_view_reviews (
+      view_id TEXT NOT NULL REFERENCES saved_data_views(id) ON DELETE CASCADE,
+      event_id TEXT NOT NULL,
+      event_at INTEGER NOT NULL,
+      PRIMARY KEY (view_id, event_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS saved_records_view_reviews_event_idx ON saved_records_view_reviews(event_id)`);
+  // Records is initialized first on the server. Standalone saved view stores
+  // can operate on other Data views with no Records tables.
+  const hasRecords = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(RECORDS_TABLES.outbox);
+  if (hasRecords) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS saved_records_view_reviews_delete_event
+      AFTER DELETE ON ${RECORDS_TABLES.outbox}
+      BEGIN
+        DELETE FROM saved_records_view_reviews WHERE event_id=OLD.event_id;
+      END`);
+  }
+  const clearSelectedReviews = (id: string): void => {
+    db.prepare('DELETE FROM saved_records_view_reviews WHERE view_id=?').run(id);
+  };
+  const pruneSelectedReviews = (id: string, through: RecordsChangeCursor): void => {
+    db.prepare(`DELETE FROM saved_records_view_reviews
+      WHERE view_id=? AND (event_at < ? OR (event_at = ? AND event_id <= ?))`)
+      .run(id, through.at, through.at, through.event_id);
+  };
+  const copySelectedReviews = (from: string, to: string): void => {
+    db.prepare(`INSERT OR IGNORE INTO saved_records_view_reviews (view_id,event_id,event_at)
+      SELECT ?,event_id,event_at FROM saved_records_view_reviews WHERE view_id=?`).run(to, from);
+  };
+  const markSelectedReviews = (view: SavedDataView, eventIds: unknown): void => {
+    const definition = view.definition;
+    if (definition.tab !== 'records' || definition.owner === null || definition.entity === null) {
+      throw new RpcError('bad_request', 'Only a Records view with a pack and kind selected can be marked reviewed.', 400);
+    }
+    if (!hasRecords) throw new RpcError('not_configured', 'Records review is unavailable on this server.', 503);
+    if (!Array.isArray(eventIds) || eventIds.length === 0 || eventIds.length > 500
+      || eventIds.some(id => typeof id !== 'string' || id.length === 0 || id.length > 200)) {
+      throw new RpcError('bad_request', 'Select between 1 and 500 Records changes to review.', 400);
+    }
+    const lookup = db.prepare(`SELECT created_at FROM ${RECORDS_TABLES.outbox}
+      WHERE event_id=? AND publisher=? AND pack_slug=? AND kind=?`);
+    const insert = db.prepare('INSERT OR IGNORE INTO saved_records_view_reviews (view_id,event_id,event_at) VALUES (?,?,?)');
+    for (const id of new Set<string>(eventIds)) {
+      const event = lookup.get(id, definition.owner.publisher, definition.owner.pack_slug, definition.entity) as
+        { created_at: number } | undefined;
+      if (event === undefined) {
+        throw new RpcError('conflict', 'A selected change is no longer available in this view. Check again before reviewing it.', 409);
+      }
+      insert.run(view.id, id, event.created_at);
+    }
+    if (view.review !== undefined) pruneSelectedReviews(view.id, view.review.reviewed_through);
+  };
   const alerts = createSavedDataViewAlertStore(db, { task: options.readTasks, records: options.readRecords }, options.now);
   /** Any row, a retired one included — the resolve path needs it; everything else asks
    *  `get`, to which a retired view no longer exists. */
@@ -194,6 +254,15 @@ export const createSavedDataViewStore = (
       readCreation(requestKey(request), creationHash(creationInput(request)))),
     update: db.transaction((request: SavedDataViewUpdateRequest) => {
       const view = current(request);
+      if (Object.hasOwn(request, 'review_event_ids')) {
+        if (['definition', 'alert', 'review', 'hidden'].some(key => Object.hasOwn(request, key))) {
+          throw new RpcError('bad_request', 'Save selected reviews separately from other view settings.', 400);
+        }
+        markSelectedReviews(view, request.review_event_ids);
+        const updated = { ...view, revision: view.revision + 1, updated_at: Date.now() };
+        write(updated);
+        return updated;
+      }
       if (!Object.hasOwn(request, 'definition') && !Object.hasOwn(request, 'alert')
         && !Object.hasOwn(request, 'review') && !Object.hasOwn(request, 'hidden')) {
         throw new RpcError('bad_request',
@@ -204,6 +273,8 @@ export const createSavedDataViewStore = (
         ? parseSavedDataViewDefinition(request.definition) : view.definition;
       if (definition === null) throw new RpcError('bad_request', 'Invalid saved view settings.', 400);
       const updated: SavedDataView = { ...view, definition, revision: view.revision + 1, updated_at: Date.now() };
+      const sameReviewScope = sameSavedDataViewReviewScope(view.definition, definition);
+      if (!sameReviewScope || request.review === null) clearSelectedReviews(view.id);
       if (Object.hasOwn(request, 'alert')) {
         const settings = parseSavedDataViewAlertSettings(request.alert);
         if (settings === null) throw new RpcError('bad_request', 'Invalid alert settings.', 400);
@@ -211,7 +282,7 @@ export const createSavedDataViewStore = (
       } else if (!savedDataViewSupportsAlerts(definition)) {
         delete updated.alert;
         alerts.clear(view.id);
-      } else if (view.alert?.enabled && !sameSavedDataViewDefinition(view.definition, definition)) {
+      } else if (view.alert?.enabled && !sameSavedDataViewDefinition(alertQuery(view.definition), alertQuery(definition))) {
         updated.alert = alerts.configure(updated, view.alert);
       }
       // P2/F2 review mark. Mirrors the alert block above and inherits its
@@ -228,9 +299,10 @@ export const createSavedDataViewStore = (
           const cursor = parseRecordsChangeCursor(request.review);
           if (cursor === null) throw new RpcError('bad_request', 'Invalid review mark.', 400);
           updated.review = { reviewed_through: cursor, reviewed_at: Date.now() };
+          pruneSelectedReviews(view.id, cursor);
         }
       } else if (!savedDataViewSupportsReview(definition)
-        || !sameSavedDataViewReviewScope(view.definition, definition)) {
+        || !sameReviewScope) {
         // ⛔ DROP IT RATHER THAN CARRY IT. Repointing the view at another pack
         // or entity leaves the stored cursor addressing a stream it was never
         // taken from, and a stale mark there does not merely mislead — it makes
@@ -268,10 +340,8 @@ export const createSavedDataViewStore = (
       write(updated);
       return updated;
     }),
-    /** ⛔ IN-PLACE, NOT REPLACE-CLEAN — see `pack-saved-views.ts`. Pack-owned
-     *  fields are re-asserted; `hidden`, `alert`, `review` and `created_at` are
-     *  carried across untouched, because they are the owner's answer to a view
-     *  and a reinstall is not a question. */
+    /** Reassert pack-owned fields in place. Preserve the owner's settings
+     *  and keep reviews when the Records scope stays the same. */
     syncPackViews: db.transaction((
       pack: SavedDataViewPackRef,
       views: ReadonlyArray<{ id: string; name: string; definition: SavedDataViewDefinition }>,
@@ -300,6 +370,11 @@ export const createSavedDataViewStore = (
           continue;
         }
         existing.delete(declared.id);
+        const keepReview = sameSavedDataViewReviewScope(prior.definition, declared.definition);
+        if (!keepReview) {
+          delete prior.review;
+          clearSelectedReviews(prior.id);
+        }
         // D-300 — a view an earlier update retired, shipped again under its old name:
         // it comes back as the owner left it, alert included.
         if (prior.retired !== undefined) {
@@ -331,7 +406,8 @@ export const createSavedDataViewStore = (
       for (const [staleId, stale] of existing) {
         alerts.clear(staleId);
         if (stale.retired !== undefined) continue;
-        const setUp = stale.hidden === true || stale.alert?.enabled === true || stale.review !== undefined;
+        const setUp = stale.hidden === true || stale.alert?.enabled === true || stale.review !== undefined
+          || db.prepare('SELECT 1 FROM saved_records_view_reviews WHERE view_id=? LIMIT 1').get(staleId) !== undefined;
         if (!setUp) {
           db.prepare('DELETE FROM saved_data_views WHERE id = ?').run(staleId);
           continue;
@@ -381,6 +457,7 @@ export const createSavedDataViewStore = (
         } else {
           write(kept, true);
         }
+        copySelectedReviews(view.id, kept.id);
         remove();
         return kept;
       }
@@ -399,9 +476,11 @@ export const createSavedDataViewStore = (
       }
       // ⛔ The mark is a cursor into ONE stream; carried to another it would make the feed
       // silently skip everything before it. Same rule as `update`.
-      if (view.review !== undefined && savedDataViewSupportsReview(target.definition)
+      if (savedDataViewSupportsReview(target.definition)
         && sameSavedDataViewReviewScope(view.definition, target.definition)) {
-        updated.review = view.review;
+        if (view.review !== undefined) updated.review = view.review;
+        copySelectedReviews(view.id, target.id);
+        if (updated.review !== undefined) pruneSelectedReviews(target.id, updated.review.reviewed_through);
       }
       write(updated);
       remove();

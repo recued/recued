@@ -3,10 +3,12 @@ import { rmSync,writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { INSTALL_MANIFEST_MARKER_HEADER,type BulkPackManifest,type ValueHint } from '@recued/contracts';
 import { packUpdatePlanFixture } from './pack-update-plan-fixture.js';
+import { packUpdateFixture } from './pack-update-fixture.js';
 import { regressionRecipe,regressionSuite } from './recipe-regression-fixture.js';
 import { recordPackInventory,getInstalledPack } from '../pack-inventory.js';
 import { handlePacksInstall,preparePackUpdate } from '../pack-install-handler.js';
 import { writePackUpdateGroup } from '../pack-update-plan.js';
+import { packUpdateApplyWrites } from '../pack-update-handler.js';
 import { recordsManifestReviewHash } from '../records/index.js';
 import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
 import { createPackUpdateStore } from '../storage/pack-update-store.js';
@@ -277,4 +279,45 @@ it.each(['missing','membership','composition','cycle','floor'] as const)('holds 
   if (reason === 'floor') f.dependency.min_recued_version = '999.1.1';
   f.putDependency(); await expect(f.stage()).rejects.toThrow();
   expect(f.updates.managed(f.manifest.slug)).toBe(false);
+});
+
+// D-410 ruling 17 — what the warning before a reviewed group's apply reads: the recipes the apply would write, each
+// under the publisher it is written as, read as the apply reads its request and plan, with nothing written; none where
+// it writes nothing. Who tested it, and whether that holds, are the apply's own checks: a warning may name an apply that
+// then fails, never miss one that goes.
+it('reads the recipes a reviewed group apply would write, and none where the apply writes nothing',async () => {
+  const f = await fixture();
+  // The pack it needs is another publisher's, as its recipe is: each recipe is written under its own.
+  f.dependency.publisher = 'ledger-maker'; f.putDependency();
+  f.recipes.save(f.dependencyActive,f.dependency.publisher,'pair-sync',1,f.dependency.slug);
+  recordPackInventory(f.contracts,{ pack_slug: f.dependency.slug,publisher: f.dependency.publisher,pack_version: 1,contents: [],installed_at: 1 });
+  const stage = f.request(); await f.stage(stage);
+  const view = await f.qualify(), installed = f.contracts.get('installed_pack',[f.dependency.slug]);
+  const request = { pack_slug: f.manifest.slug,expected_revision: view.revision,review_id: view.qualification!.review_id,request_id: crypto.randomUUID() };
+  const written = [{ publisher_id: 'ledger-maker',recipe: f.dependencyCandidate },
+    ...f.candidates.map(recipe => ({ publisher_id: 'recued-core',recipe }))];
+  expect(await packUpdateApplyWrites(f.updates,request)).toEqual(written);
+  expect(f.recipes.get(f.dependencyActive.recipe_id)).toEqual(f.dependencyActive);
+  expect(f.contracts.get('installed_pack',[f.dependency.slug])).toEqual(installed);
+  // A request the apply refuses, as its rpc reads it, or a plan it would not apply.
+  for (const refused of [{ ...request,expected_revision: view.revision + 1 },{ ...request,review_id: 'another-review' },
+    { ...request,request_id: stage.request_id },{ ...request,pack_slug: 'no-such-pack' },{ ...request,expected_revision: -1 },
+    { ...request,request_id: 'not an id' },{ ...request,note: 'more' }]) {
+    await expect(packUpdateApplyWrites(f.updates,refused)).resolves.toBeUndefined();
+  }
+  // Applied, under each recipe's own publisher: the same request answers its receipt, and another finds no test.
+  expect((await f.apply(request)).applied).toBe(true);
+  expect(f.recipes.getStored(f.dependencyActive.recipe_id)!.publisher_id).toBe('ledger-maker');
+  await expect(packUpdateApplyWrites(f.updates,request)).resolves.toBeUndefined();
+  await expect(packUpdateApplyWrites(f.updates,{ ...request,request_id: crypto.randomUUID() })).resolves.toBeUndefined();
+});
+it('names a reviewed group apply its own checks then refuse, and none for a plan of one pack',async () => {
+  const f = await fixture(), request = await f.ready();
+  f.advance(900_001); f.client.actor = 'other';
+  expect(await packUpdateApplyWrites(f.updates,request)).toHaveLength(3);
+  await expect(f.apply(request)).rejects.toThrow();
+  const single = await packUpdateFixture(); cleanups.push(single.close); await single.stage();
+  const view = await single.qualify(); expect(view.qualification).not.toBeNull();
+  expect(await packUpdateApplyWrites(single.updates,{ pack_slug: single.manifest.slug,expected_revision: view.revision,
+    review_id: view.qualification!.review_id,request_id: crypto.randomUUID() })).toBeUndefined();
 });

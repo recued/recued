@@ -10,8 +10,12 @@ export const openChatHistory = async (page: Page): Promise<void> => {
   await expect(history).toBeVisible();
 };
 
+export const chatHistoryFilterToggle = (page: Page) => page
+  .locator('[data-recued-chat-route-session-list]').getByRole('button', { name: 'Filters', exact: true });
+
 export const openChatHistoryFilters = async (page: Page): Promise<void> => {
   await openChatHistory(page);
-  const panel = page.locator('.chat-history-filter-panel');
-  if (await panel.getAttribute('open') === null) await panel.locator('summary').click();
+  const toggle = chatHistoryFilterToggle(page);
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+  await expect(page.getByRole('dialog', { name: 'Chat filters', exact: true })).toBeVisible();
 };

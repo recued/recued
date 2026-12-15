@@ -57,7 +57,8 @@ export const RECEPTION_MANAGE_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
  *
  *  - `manage` — owner-minted, single-use, WRITE (D-210 Appendix B reschedule).
  *  - `lookup` — submit-minted, repeatable, READ (D-240 submitter viewback). */
-export const RECEPTION_CREDENTIAL_PURPOSES = ['manage', 'lookup'] as const;
+export const RECEPTION_CREDENTIAL_PURPOSES = ['manage', 'lookup', 'booking_intake'] as const;
+export const BOOKING_INTAKE_LINK_TTL_MS = 366 * 24 * 60 * 60 * 1000;
 export type ReceptionCredentialPurpose = (typeof RECEPTION_CREDENTIAL_PURPOSES)[number];
 
 export const isReceptionCredentialPurpose = (
@@ -78,6 +79,7 @@ export const RECEPTION_CREDENTIAL_MAX_TTL_MS_BY_PURPOSE: Readonly<
 > = {
   manage: RECEPTION_MANAGE_MAX_TTL_MS,
   lookup: VISITOR_LOOKUP_MAX_TTL_MS,
+  booking_intake: BOOKING_INTAKE_LINK_TTL_MS,
 };
 
 const MANAGE_SECRET_BYTES = 32;

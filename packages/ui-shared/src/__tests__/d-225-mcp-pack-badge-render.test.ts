@@ -65,8 +65,7 @@ describe('D-225 — the badge reaches the connection detail', () => {
     const html = renderConnectionsPage(withStatus({ status: 'current' }));
     expect(html).toContain('data-mcp-pack-tone="ok"');
     expect(html).not.toContain('data-mcp-pack-tone="attention"');
-    // No action to take when it is up to date.
-    expect(html).not.toContain('data-mcp-pack-action');
+    expect(html).toContain('data-mcp-pack-action="review"');
   });
 
   it('offers to generate when there is no pack', () => {

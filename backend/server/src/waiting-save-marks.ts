@@ -39,7 +39,7 @@ export const planProposedEventOf = (plan: ChatPlanProposal): BroadcastChatEvent 
   args: plan.args,
   args_hash: plan.args_hash,
   created_at: plan.created_at,
-  ...(plan.hold !== undefined ? { held: true as const } : {}),
+  ...(plan.hold !== undefined ? { held: true as const, hold_run_id: plan.hold.run_id } : {}),
   ...(plan.value_labels !== undefined ? { value_labels: plan.value_labels } : {}),
   ...(plan.hold !== undefined && plan.editable_args !== undefined ? { editable_args: plan.editable_args } : {}),
   ...(plan.memory_conflicts !== undefined ? { memory_conflicts: plan.memory_conflicts } : {}),

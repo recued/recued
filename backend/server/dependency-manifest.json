@@ -54,6 +54,12 @@
       "sea": "inlined",
       "why": "Static-import-only, so safe to bundle in both. Bundling it also removes its whole closure (iconv-lite, libmime, libqp, html-to-text) from the sidecar."
     },
+    "@zone-eu/mailsplit": {
+      "reached_by": "static-import",
+      "esm": "inlined",
+      "sea": "inlined",
+      "why": "Splits a raw Gmail message into its MIME parts (gmailPayloadFromRaw), so a sync takes attachments from the message it has read instead of reading it again in full. Static-import-only; mailparser and imapflow already carry the same version, so bundling it in both adds nothing new."
+    },
     "@iarna/toml": {
       "reached_by": "static-import",
       "esm": "inlined",

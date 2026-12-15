@@ -20,6 +20,10 @@ export interface OccurrenceReminderPoint {
 export interface OccurrenceReminderPlan {
   delivery: AskDeliveryInput;
   points: OccurrenceReminderPoint[];
+  /** D-410 slice 10 — the asks of the daily stream's other parts that ride its delivery after the reminders' (Notify
+   *  first's notices, §4.1), by id: never a point's. A restart that replays the plan closes them rather than sending
+   *  them, since the part that carried them carries its items again. */
+  carried?: string[];
 }
 export interface StoredOccurrenceReminderPlan {
   group_id: string;
@@ -164,10 +168,13 @@ export const createOccurrenceReminderStore = (db: Database.Database): Occurrence
         if (canonical(existing.plan) !== canonical(input)) throw new Error('Reminder plan id is already in use');
         return existing;
       }
-      if (!input.points.length || input.points.length !== input.delivery.asks.length
+      // One question per occurrence, and the stream's other asks named as such: every ask is exactly one of them.
+      const carried = input.carried ?? [];
+      if (!input.points.length || input.points.length + carried.length !== input.delivery.asks.length
         || new Set(input.points.map(item => item.occurrence_id)).size !== input.points.length
-        || new Set(input.points.map(item => item.ask_id)).size !== input.points.length
-        || input.points.some(item => !input.delivery.asks.some(ask => ask.ask_id === item.ask_id))) {
+        || new Set([...input.points.map(item => item.ask_id), ...carried]).size !== input.points.length + carried.length
+        || input.points.some(item => !input.delivery.asks.some(ask => ask.ask_id === item.ask_id))
+        || carried.some(ask_id => !input.delivery.asks.some(ask => ask.ask_id === ask_id))) {
         throw new Error('A reminder plan needs one question per occurrence');
       }
       for (const item of input.points) {

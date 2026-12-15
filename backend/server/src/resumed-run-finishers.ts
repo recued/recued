@@ -25,7 +25,7 @@ import type { ChatDispatchResult, Checkpoint } from '@recued/contracts';
 import { projectRunResultForAgent } from './run-result-agent-projection.js';
 import type { ExecuteResponse } from './types.js';
 import { DOCUMENT_READ_RECIPE_ID } from './document-read-recipe.js';
-import { PREVIEW_CONVERSION_RECIPE_PREFIX } from './file-preview-conversion-guard.js';
+import { CONNECTED_PDF_RECIPE_PREFIX, PREVIEW_CONVERSION_RECIPE_PREFIX } from './file-preview-conversion-guard.js';
 
 export interface ResumedRunFinisher {
   /** The tool the caller invoked, which names the owner-chat result row. */
@@ -95,6 +95,10 @@ const withheldReaderFinisher = (
   checkpoint: Pick<Checkpoint, 'recipe_id' | 'recipe_snapshot'>,
   config: Record<string, unknown> | undefined,
 ): ResumedRunFinisher | undefined => {
+  if (checkpoint.recipe_id?.startsWith(CONNECTED_PDF_RECIPE_PREFIX) && checkpoint.recipe_snapshot !== undefined) {
+    return { tool_name: 'document.read', finish: async () => ({ ok: true, result: { status: 'unavailable',
+      hint: 'This PDF selection expired. Open the original in Files and select it again.' } }) };
+  }
   if (checkpoint.recipe_id?.startsWith(PREVIEW_CONVERSION_RECIPE_PREFIX) && checkpoint.recipe_snapshot !== undefined) {
     return { tool_name: 'file.preview', finish: async () => ({ ok: true, result: { status: 'unavailable',
       hint: 'This temporary conversion is no longer available in the preview. Open the file and convert it again.' } }) };

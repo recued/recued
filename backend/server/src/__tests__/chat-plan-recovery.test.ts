@@ -27,6 +27,41 @@ const seedSession = (
   return chat;
 };
 
+it('rejects only the reviewed proposal and keeps its correction encrypted for exact retries', async () => {
+  const db = new Database(':memory:');
+  const getKey = () => new Uint8Array(32).fill(42);
+  try {
+    ensureChatSchema(db);
+    seedSession(db, getKey);
+    const plans = createSqliteChatPlanStore(db, getKey);
+    const plan = proposal();
+    await plans.put(plan);
+    const correction = 'Use the customer billing address.';
+    const input = { plan_id: plan.plan_id, session_id: plan.session_id, args_hash: plan.args_hash, correction };
+    expect((await plans.requestRevision!({ ...input, args_hash: 'changed-payload' }, 2_000)).result).toEqual({ outcome: 'changed' });
+    expect((await plans.get(plan.plan_id))?.status).toBe('proposed');
+    expect(await plans.requestRevision!(input, 2_001)).toMatchObject({
+      changed: true, result: { outcome: 'requested', record: { revision_note: correction, plan: { status: 'cancelled', resolved_at: 2_001 } } },
+    });
+    const row = db.prepare('SELECT revision_note_encrypted FROM chat_plans').get() as { revision_note_encrypted: string };
+    expect(row.revision_note_encrypted).toBeTruthy();
+    expect(row.revision_note_encrypted).not.toContain(correction);
+    const reopened = createSqliteChatPlanStore(db, getKey);
+    expect((await reopened.listForSession!(sessionId))[0]).toMatchObject({ revision_note: correction, plan: { status: 'cancelled' } });
+    expect(await reopened.requestRevision!(input, 3_000)).toMatchObject({ changed: false, result: { outcome: 'requested' } });
+    expect((await reopened.requestRevision!({ ...input, correction: 'Different correction' }, 3_001)).result)
+      .toEqual({ outcome: 'already_resolved', status: 'cancelled' });
+    expect((await reopened.resolve(plan.plan_id, 'approved', 3_002))?.status).toBe('cancelled');
+
+    const competing = proposal({ plan_id: 'competing-plan' });
+    await plans.put(competing);
+    await plans.resolve(competing.plan_id, 'approved', 4_000);
+    expect((await plans.requestRevision!({ ...input, plan_id: competing.plan_id }, 4_001)).result)
+      .toEqual({ outcome: 'already_resolved', status: 'approved' });
+    expect((await plans.listForSession!(sessionId)).find(record => record.plan.plan_id === competing.plan_id)?.revision_note).toBeUndefined();
+  } finally { db.close(); }
+});
+
 const proposal = (
   overrides: Partial<ChatPlanProposal> = {},
 ): ChatPlanProposal => {

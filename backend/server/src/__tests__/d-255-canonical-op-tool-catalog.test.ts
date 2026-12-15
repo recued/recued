@@ -10,7 +10,7 @@
 import { describe, expect, it } from 'vitest';
 import { CANONICAL_OP_TOOL_PREFIX } from '@recued/contracts';
 
-import { buildCanonicalOpToolDescriptors } from '../canonical-op-tool-catalog.js';
+import { buildCanonicalOpToolDescriptors, canonicalOpToolTitle } from '../canonical-op-tool-catalog.js';
 import type { ConnectionVendorEntity } from '@recued/contracts';
 
 /** A synthetic accounting vendor. ⛔ REQUIRED FOR A NON-VACUOUS TEST: the shipped
@@ -214,5 +214,37 @@ describe('⛔ canonical search is SUPPRESSED where Tier-1 fans out wider', () =>
       registry: ACCT_REGISTRY,
     });
     expect(withAcct.map((d) => d.opId)).toContain('invoice.search');
+  });
+});
+
+/** 2026-12-01 (the owner: "do ... MCP tool labels for the Claude directory") — the
+ *  directory's policy 5.E asks every tool for a `title`. A canonical tool's says
+ *  what it does to which record, in the AI tools' words, and that it acts in a
+ *  connected app. */
+describe('a canonical tool is titled in the owner\'s words', () => {
+  it('says what each verb does to the record, and where', () => {
+    const titles = new Map(build([{ name: 'c', vendor: 'hubspot' }]).map((d) => [d.opId, d.title]));
+    expect(titles.get('contact.read')).toBe('Read a contact in a connected app');
+    expect(titles.get('contact.create')).toBe('Add a contact in a connected app');
+    expect(titles.get('contact.update')).toBe('Change a contact in a connected app');
+    expect(titles.get('contact.delete')).toBe('Delete a contact in a connected app');
+    expect(titles.get('account.read')).toBe('Read an account in a connected app');
+  });
+
+  it('names a search by its plural, with the right article and ending', () => {
+    expect(canonicalOpToolTitle('deal', 'search')).toBe('Search deals in a connected app');
+    expect(canonicalOpToolTitle('company', 'search')).toBe('Search companies in a connected app');
+    expect(canonicalOpToolTitle('tax', 'search')).toBe('Search taxes in a connected app');
+    expect(canonicalOpToolTitle('credit_note', 'search')).toBe('Search credit notes in a connected app');
+    expect(canonicalOpToolTitle('invoice', 'read')).toBe('Read an invoice in a connected app');
+  });
+
+  it('titles the accounting family too', () => {
+    const titles = buildCanonicalOpToolDescriptors({
+      boundConnections: [{ name: 'books', vendor: 'ledgerco' }],
+      registry: ACCT_REGISTRY,
+    }).map((d) => d.title);
+    expect(titles).toContain('Read an invoice in a connected app');
+    expect(titles.every((title) => title.endsWith(' in a connected app'))).toBe(true);
   });
 });

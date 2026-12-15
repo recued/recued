@@ -43,6 +43,8 @@ import type { BackupHealth } from './backup-health.js';
 import type { BackupIntegrity } from './backup-integrity.js';
 import type { BackupWatchdog } from './backup-watchdog.js';
 import type { RestoreDrills } from './restore-drills.js';
+import type { ArchiveNoteRecovery } from './archive-note-recovery.js';
+import type { WorkEntityStore } from '../storage/work-entity-store.js';
 import type { ArchiveBackupCapability, UnattendedBackups, ArchiveOperationGate } from './unattended-backups.js';
 import type { ClientKind } from '../pairing/client-tokens.js';
 import {
@@ -164,6 +166,8 @@ export interface ArchiveRpcDeps {
   remoteBackups?: RemoteBackups;
   unattendedBackups?: UnattendedBackups;
   restoreDrills?: RestoreDrills;
+  noteRecovery?: ArchiveNoteRecovery;
+  fileRecovery?: import('./archive-file-recovery.js').FileRecoveryDestination;
   backupHealth?: BackupHealth;
   backupIntegrity?: BackupIntegrity;
   backupWatchdog?: BackupWatchdog;
@@ -237,10 +241,17 @@ export type ArchiveMethods =
   | 'server.archive.drill.start'
   | 'server.archive.drill.cancel'
   | 'server.archive.drill.cleanup'
+  | 'server.archive.notes.open'
+  | 'server.archive.notes.search'
+  | 'server.archive.notes.preview'
+  | 'server.archive.notes.recover'
+  | 'server.archive.notes.close'
+  | 'server.archive.files.search' | 'server.archive.files.recover'
   | 'server.archive.backup.retrieve';
 
 export const makeArchiveHandlers = (
   deps: ArchiveRpcDeps | undefined,
+  work?: Pick<WorkEntityStore, 'ensureNote'>,
 ): ArchiveHandler => {
   if (!deps) return { slice: undefined, getJob: () => null, pruneExpired: () => { /* no deps */ } };
 
@@ -491,6 +502,17 @@ export const makeArchiveHandlers = (
     return resolved;
   };
 
+  const requireNoteRecovery = (ctx: WsClient) => {
+    const instanceId = resolveGatedClientInstanceId(ctx);
+    if (!ctx.client_token_id || !instanceId) {
+      throw new RpcError('unauthorized', 'Pair this device to recover an item from a backup.', 403);
+    }
+    if (!deps.noteRecovery || !work) {
+      throw new RpcError('not_configured', 'Note recovery is unavailable on this server.', 503);
+    }
+    return { instanceId, service: deps.noteRecovery, work };
+  };
+
   const handleImport = async (
     args: {
       path?: unknown;
@@ -685,7 +707,9 @@ export const makeArchiveHandlers = (
       'server.archive.destinations', 'server.archive.backups', 'server.archive.backup.check', 'server.archive.backup.retrieve',
       'server.archive.unattended.get', 'server.archive.unattended.save', 'server.archive.drills', 'server.archive.drill.start',
       'server.archive.drill.cancel', 'server.archive.drill.cleanup', 'server.archive.health.get', 'server.archive.health.save',
-      'server.archive.integrity.get', 'server.archive.integrity.save', 'server.archive.watchdog.get', 'server.archive.watchdog.save', 'server.archive.watchdog.drill.start', 'server.archive.watchdog.drill.update'],
+      'server.archive.integrity.get', 'server.archive.integrity.save', 'server.archive.watchdog.get', 'server.archive.watchdog.save', 'server.archive.watchdog.drill.start', 'server.archive.watchdog.drill.update',
+      'server.archive.notes.open', 'server.archive.notes.search', 'server.archive.notes.preview', 'server.archive.notes.recover', 'server.archive.notes.close',
+      'server.archive.files.search', 'server.archive.files.recover'],
     handlers: {
       'server.archive.export': async (args) =>
         handleExport(args as Parameters<typeof handleExport>[0]),
@@ -744,6 +768,39 @@ export const makeArchiveHandlers = (
       'server.archive.drill.cleanup': async args => {
         if (!deps.restoreDrills) throw new RpcError('not_configured', 'Recovery drills are unavailable.', 503);
         return deps.restoreDrills.retryCleanup(args);
+      },
+      'server.archive.notes.open': async (args, ctx) => {
+        const { instanceId, service } = requireNoteRecovery(ctx);
+        if (typeof args?.path !== 'string' || args.path.length === 0) {
+          throw new RpcError('bad_request', 'Choose a backup file.', 400);
+        }
+        return service.open(instanceId, resolveImportPath(args.path), requireRecoveryKey(args.recoveryKey),
+          args.include_files === true && deps.fileRecovery !== undefined);
+      },
+      'server.archive.notes.search': async (args, ctx) => {
+        const { instanceId, service } = requireNoteRecovery(ctx);
+        return service.search(instanceId, args);
+      },
+      'server.archive.notes.preview': async (args, ctx) => {
+        const { instanceId, service } = requireNoteRecovery(ctx);
+        return service.preview(instanceId, args);
+      },
+      'server.archive.notes.recover': async (args, ctx) => {
+        const { instanceId, service, work } = requireNoteRecovery(ctx);
+        return service.recover(instanceId, args, work);
+      },
+      'server.archive.notes.close': async (args, ctx) => {
+        const { instanceId, service } = requireNoteRecovery(ctx);
+        return service.close(instanceId, args?.session_id);
+      },
+      'server.archive.files.search': async (args, ctx) => {
+        const { instanceId, service } = requireNoteRecovery(ctx);
+        return service.searchFiles(instanceId, args);
+      },
+      'server.archive.files.recover': async (args, ctx) => {
+        const { instanceId, service } = requireNoteRecovery(ctx);
+        if (!deps.fileRecovery) throw new RpcError('not_configured', 'File recovery is unavailable on this server.', 503);
+        return service.recoverFile(instanceId, args, deps.fileRecovery);
       },
       'server.archive.unattended.get': async () => {
         if (!deps.unattendedBackups) throw new RpcError('not_configured', 'Unattended backups are unavailable.', 503);

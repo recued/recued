@@ -29,11 +29,15 @@ import {
   REMINDER_HISTORY_MS,
   reminderDetailLink,
   reminderDeliveryText,
+  type Reminder,
 } from '@recued/contracts';
 
 import { reminderRevision } from './reminder-revision.js';
+import { checkCalendarReminderBeforeDelivery, refreshCalendarReminder, type CalendarReminderReader } from './calendar-event-reminders.js';
 import { releasedAtStop, settleWithin, STOP_GRACE_MS } from '../lifecycle/settle-within.js';
 import type { ReminderStore } from '../storage/reminder-store.js';
+import { checkReminderTask, type ReminderTaskReader } from './task-open-reminder.js';
+import { refreshTaskDeadlineReminder } from './task-deadline-reminders.js';
 
 /** How often the service checks. A reminder rings at most this late. */
 export const REMINDER_DELIVERY_INTERVAL_MS = 60_000;
@@ -48,8 +52,14 @@ export interface ReminderMessage {
   ui_link_url: string;
 }
 
+export type ReminderDeliveryCandidate = () => Promise<'delivered' | 'failed' | null>;
+
 export interface ReminderDeliveryDeps {
   store: ReminderStore;
+  calendar?: CalendarReminderReader;
+  readTask?: ReminderTaskReader;
+  onTimedReminder?: (reminder: Reminder, at: number) => void;
+  taskReady?: { candidates(at: number, limit: number): ReminderDeliveryCandidate[] };
   /** Sends one reminder on every channel the owner set up, and says which took it. */
   send: (message: ReminderMessage) => Promise<{ delivered_to: readonly string[] }>;
   /** D-269 — is the owner's quiet window active at `at`? Held reminders wait for
@@ -67,7 +77,7 @@ export interface ReminderDeliveryDeps {
 }
 
 export interface ReminderDeliveryResult {
-  /** Reminders whose time had come. */
+  /** Reminders found eligible for this check. */
   due: number;
   delivered: number;
   /** Tried, and no channel took it: still pending. */
@@ -92,44 +102,82 @@ export const createReminderDelivery = (deps: ReminderDeliveryDeps): ReminderDeli
   const now = deps.now ?? Date.now;
   let running: Promise<ReminderDeliveryResult> | undefined;
   const stopping = new AbortController();
+  const active = () => !stopping.signal.aborted && deps.isVaultUnlocked?.() !== false && deps.isPaused?.() !== true;
+
+  const sendTimed = async (candidate: Reminder, current: number): ReturnType<ReminderDeliveryCandidate> => {
+    let reminder = candidate;
+    if (candidate.event_anchor) {
+      if (!deps.calendar || !active() || deps.isQuiet(now())) return null;
+      const confirmed = await checkCalendarReminderBeforeDelivery(deps.store, deps.calendar, candidate, now, active);
+      current = now();
+      if (!confirmed || confirmed.at > current || !active() || deps.isQuiet(current)) return null;
+      reminder = confirmed;
+    }
+    // A preceding send may have given the owner time to edit this reminder or complete its task.
+    if (reminder.task_deadline_lead_minutes) {
+      current = now();
+      if (!active() || deps.isQuiet(current)) return null;
+      const confirmed = refreshTaskDeadlineReminder(deps.store, deps.readTask, reminder, current);
+      if (confirmed?.state !== 'pending' || confirmed.task_deadline_issue || confirmed.at > current) return null;
+      reminder = confirmed;
+    }
+    const revision = reminderRevision(reminder);
+    if (reminder.only_if_task_open && !reminder.task_deadline_lead_minutes) {
+      current = now();
+      if (reminder.at > current || !active() || deps.isQuiet(current)) return null;
+      const check = checkReminderTask(reminder, deps.readTask);
+      if (check !== 'open') {
+        if (check !== 'unconfirmed') deps.store.markSkipped(reminder.reminder_id, current, revision, check);
+        return null;
+      }
+    }
+    if (!deps.store.recordAttempt(reminder.reminder_id, current, revision)) return null;
+    deps.onTimedReminder?.(reminder, current);
+    let deliveredTo: readonly string[] = [];
+    try {
+      const baseUrl = deps.publicBaseUrl?.();
+      const link = reminderDetailLink(reminder.reminder_id);
+      const result = await deps.send({
+        title: 'Reminder',
+        text: reminderDeliveryText(reminder, current),
+        ...(baseUrl ? { link_url: `${baseUrl.replace(/\/$/, '')}/${link}` } : {}),
+        ui_link_url: link,
+      });
+      deliveredTo = result.delivered_to;
+    } catch { /* Leave it pending for the next check. */ }
+    // A send that ends after a stop can still be marked while the store is open.
+    return deliveredTo.length > 0 && deps.store.markDelivered(reminder.reminder_id, now(), deliveredTo) ? 'delivered' : 'failed';
+  };
 
   const check = async (result: ReminderDeliveryResult): Promise<ReminderDeliveryResult> => {
     const current = now();
     result.pruned = deps.store.prune(current - REMINDER_HISTORY_MS);
+    if (deps.calendar && active()) {
+      for (const row of deps.store.pendingEvents()) refreshCalendarReminder(deps.store, deps.calendar, row, current);
+    }
+    if (active()) {
+      for (const row of deps.store.pendingTaskDeadlines()) refreshTaskDeadlineReminder(deps.store, deps.readTask, row, current);
+    }
     const due = deps.store.listDue(current, REMINDER_DELIVERY_BATCH);
     result.due = due.length;
-    if (due.length === 0) return result;
+    if (due.length === 0 && !deps.taskReady) return result;
     if (deps.isQuiet(current) || deps.isVaultUnlocked?.() === false || deps.isPaused?.() === true) {
       result.held = due.length;
       return result;
     }
-    for (const reminder of due) {
+    const ready = deps.taskReady?.candidates(current, REMINDER_DELIVERY_BATCH) ?? [];
+    // When both queues are busy, each gets space in the bounded send batch.
+    const timed = due.slice(0, REMINDER_DELIVERY_BATCH - Math.min(ready.length, Math.floor(REMINDER_DELIVERY_BATCH / 2)));
+    const candidates = [
+      ...timed.map(reminder => () => sendTimed(reminder, current)),
+      ...ready.slice(0, REMINDER_DELIVERY_BATCH - timed.length),
+    ];
+    result.due = candidates.length;
+    for (const candidate of candidates) {
       // A stop sends nothing more: the rest stay pending (the module header).
       if (stopping.signal.aborted) break;
-      // A queued reminder may have been moved, reworded or cancelled while a
-      // preceding channel send waited. Never send that earlier snapshot.
-      if (!deps.store.recordAttempt(reminder.reminder_id, current, reminderRevision(reminder))) continue;
-      let delivered_to: readonly string[] = [];
-      try {
-        const baseUrl = deps.publicBaseUrl?.();
-        const reminderLink = reminderDetailLink(reminder.reminder_id);
-        ({ delivered_to } = await deps.send({
-          title: 'Reminder',
-          text: reminderDeliveryText(reminder, current),
-          ...(baseUrl ? { link_url: `${baseUrl.replace(/\/$/, '')}/${reminderLink}` } : {}),
-          ui_link_url: reminderLink,
-        }));
-      } catch {
-        delivered_to = [];
-      }
-      // A send that ends after a stop is still marked here when the store is
-      // open; when it is not, the reminder stays pending and rings once more
-      // after the restart — the at-least-once rule.
-      if (delivered_to.length > 0 && deps.store.markDelivered(reminder.reminder_id, now(), delivered_to)) {
-        result.delivered += 1;
-      } else {
-        result.failed += 1;
-      }
+      const outcome = await candidate();
+      if (outcome) result[outcome] += 1;
     }
     return result;
   };

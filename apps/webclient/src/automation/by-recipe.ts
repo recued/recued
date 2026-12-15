@@ -16,6 +16,8 @@ import type { Dish } from '@recued/contracts';
 import { e, formatClientDateTime, type DishStatus } from '@recued/ui-shared';
 import { NOT_INSTALLED_TEXT } from '../recipes/running-as.js';
 import { serializeShellRoute } from '../shell/route.js';
+// D-410 slice 4a, part 2 — an AI automation's block under its dish's line.
+import { AI_AUTOMATION_LINE_STYLES, renderAiAutomationLine, type AiAutomationLineView } from './ai-automation-line.js';
 
 /** A control's action (`toggle:dish:on`, `configure:dish`, `detail:dish`,
  *  `switch-on:recipe`, `chip:<filter>`). Shared with the page's delegated
@@ -29,6 +31,7 @@ export const AUTOMATION_RECIPE_GROUP_ATTR = 'data-recued-automation-recipe';
 export const AUTOMATION_DISH_LINE_ATTR = 'data-recued-automation-dish';
 /** A filter chip. Value = the filter. */
 export const AUTOMATION_CHIP_ATTR = 'data-recued-automation-chip';
+export const AUTOMATION_OVERVIEW_MENU_ATTR = 'data-recued-automation-overview-menu';
 /** The note on a recipe whose pack is not installed. Value = recipe_id. */
 export const AUTOMATION_NOT_INSTALLED_ATTR = 'data-recued-automation-not-installed';
 /** The "Coming up" list. */
@@ -58,6 +61,8 @@ export interface ByRecipeDishLine {
   /** Its triggers, schedules and timer, as the page renders a rule row. */
   readonly rows: readonly string[];
   readonly busy: boolean;
+  /** D-410 slice 4a — its AI automation, when its recipe declares support (`ai-automation-line.ts`). */
+  readonly aiAutomation?: AiAutomationLineView;
 }
 
 export interface ByRecipeGroup {
@@ -111,41 +116,67 @@ export const renderChips = (
   counts: Readonly<Record<AutomationChip, number>>,
   active: AutomationChip | null,
   showCounts = true,
-): string => `
+  /** D-410 ruling 22, step 3c — a link beside the filters, outside their group (the overview's "Waiting on others"). */
+  trailing?: string,
+): string => {
+  const group = `
   <div class="automation-chips" role="group" aria-label="Show only">
     ${AUTOMATION_CHIPS.map((chip) => `<button type="button" class="automation-chip"
       ${AUTOMATION_ACTION_ATTR}="chip:${chip}" ${AUTOMATION_CHIP_ATTR}="${chip}"
       aria-pressed="${active === chip ? 'true' : 'false'}">${e(CHIP_LABEL[chip])}${showCounts ? ` <span class="automation-chip-count">${counts[chip]}</span>` : ''}</button>`).join('')}
   </div>`;
+  return trailing === undefined ? group : `<div class="automation-chips-row">${group}${trailing}</div>`;
+};
 
 const button = (action: string, id: string, label: string, extra = ''): string =>
   `<button type="button" class="automation-button" ${AUTOMATION_ACTION_ATTR}="${e(action)}"
     ${AUTOMATION_RULE_ID_ATTR}="${e(id)}"${extra}>${e(label)}</button>`;
 
+/** Native disclosures keep the secondary commands keyboard-accessible beside their rule. */
+export const renderOverviewMenu = (
+  key: string,
+  label: string,
+  items: string,
+  appearance: 'plain' | 'primary' | 'row' = 'plain',
+): string => items === '' ? '' : `
+  <details name="automation-overview-actions" ${AUTOMATION_OVERVIEW_MENU_ATTR}="${e(key)}">
+    <summary class="automation-button${appearance === 'primary' ? ' automation-button--primary' : ''}"
+      ${appearance === 'row' ? `aria-label="${e(label)}" title="${e(label)}"` : ''}>
+      ${appearance === 'row' ? '<span aria-hidden="true">⋯</span>' : e(label)}
+    </summary>
+    <div class="automation-menu-items">${items}</div>
+  </details>`;
+
 const renderLine = (view: ByRecipeView, recipeName: string, line: ByRecipeDishLine): string => {
   const { dish, status } = line;
   const called = line.name ?? recipeName;
   const busyAttrs = line.busy ? ' aria-disabled="true" aria-busy="true"' : '';
-  const statusChip = status.kind === 'failing' || status.kind === 'waiting' || line.needsYou
-    ? `<span class="automation-dish-status automation-dish-status--${e(chipOf(line))}">${e(CHIP_LABEL[chipOf(line)])}</span>`
-    : '';
+  const chip = chipOf(line);
+  const actions = (view.can.switchDish
+    ? button(`toggle:dish:${dish.enabled ? 'off' : 'on'}`, dish.dish_id,
+      line.busy ? 'Switching…' : dish.enabled ? 'On' : 'Off',
+      ` role="switch" aria-checked="${dish.enabled ? 'true' : 'false'}" aria-label="${e(called)}"${busyAttrs}`)
+    : '') + (view.can.settings
+    ? button('configure:dish', dish.dish_id, 'Settings', ` aria-label="${e(`Settings of ${called}`)}"${busyAttrs}`)
+    : '');
   return `<li ${AUTOMATION_DISH_LINE_ATTR}="${e(dish.dish_id)}" data-status="${e(status.kind)}">
     <div class="automation-dish-line">
-      <span class="automation-dish-dot automation-dish-dot--${e(status.kind)}" aria-hidden="true"></span>
-      ${line.name !== null ? `<span class="automation-dish-name">${e(line.name)}</span>` : ''}
-      ${dish.is_default && line.name !== null ? '<span class="automation-dish-main">Main</span>' : ''}
-      ${statusChip}
-      <span class="automation-dish-starts">${e(line.startsLine)}</span>
-      <span class="automation-dish-last">${e(line.lastRun)}</span>
-      <span class="automation-dish-actions">
-        ${view.can.switchDish
-          ? button(`toggle:dish:${dish.enabled ? 'off' : 'on'}`, dish.dish_id,
-            line.busy ? 'Switching…' : dish.enabled ? 'On' : 'Off',
-            ` role="switch" aria-checked="${dish.enabled ? 'true' : 'false'}" aria-label="${e(called)}"${busyAttrs}`)
-          : ''}
-        ${view.can.settings ? button('configure:dish', dish.dish_id, 'Settings', ` aria-label="${e(`Settings of ${called}`)}"${busyAttrs}`) : ''}
+      <div class="automation-dish-copy">
+        <div class="automation-overview-row-title">
+          <span class="automation-dish-dot automation-dish-dot--${e(status.kind)}" aria-hidden="true"></span>
+          ${line.name !== null ? `<strong class="automation-dish-name">${e(line.name)}</strong>` : ''}
+          ${dish.is_default && line.name !== null ? '<span class="automation-dish-main">Main</span>' : ''}
+          <span class="automation-dish-status automation-dish-status--${chip}">${CHIP_LABEL[chip]}</span>
+        </div>
+        <div class="automation-dish-timing">
+          <span>${e(line.startsLine)}</span>
+          <span>${e(line.lastRun)}</span>
+        </div>
+      </div>
+      <div class="automation-overview-row-actions">
         ${button('detail:dish', dish.dish_id, 'Details', ` aria-label="${e(`Details of ${called}`)}"`)}
-      </span>
+        ${renderOverviewMenu(`rule:dish:${dish.dish_id}`, `Actions for ${called}`, actions, 'row')}
+      </div>
     </div>
     ${status.kind === 'failing'
       ? `<p class="automation-dish-reason">${e(status.reason)}${status.stopped && view.can.switchDish
@@ -155,6 +186,7 @@ const renderLine = (view: ByRecipeView, recipeName: string, line: ByRecipeDishLi
           ` aria-label="${e(`Start ${called} again`)}"${busyAttrs}`)}`
         : ''}</p>`
       : ''}
+    ${line.aiAutomation !== undefined ? renderAiAutomationLine(line.aiAutomation) : ''}
     ${line.rows.length > 0 ? `<ul class="automation-list automation-dish-rows">${line.rows.join('')}</ul>` : ''}
   </li>`;
 };
@@ -173,8 +205,8 @@ export const renderByRecipe = (view: ByRecipeView): string => {
     const summary = group.lines.length < 2 ? '' : [on > 0 ? `${on} on` : '', off > 0 ? `${off} off` : '']
       .filter((part) => part !== '').join(' · ');
     return `<section class="automation-recipe" ${AUTOMATION_RECIPE_GROUP_ATTR}="${e(group.recipe_id)}">
-      <h3 class="automation-recipe-title"><a href="${e(group.href)}">${e(group.name)}</a>${summary !== ''
-        ? ` <span class="automation-recipe-summary">· ${e(summary)}</span>` : ''}</h3>
+      <h2 class="automation-recipe-title"><a href="${e(group.href)}">${e(group.name)}</a>${summary !== ''
+        ? ` <span class="automation-recipe-summary">· ${e(summary)}</span>` : ''}</h2>
       ${lines.length > 0 ? `<ul class="automation-dishes">${lines.map((line) => renderLine(view, group.name, line)).join('')}</ul>` : ''}
       ${notSwitchedOn
         ? `<div class="automation-not-on">
@@ -292,18 +324,25 @@ export const BY_RECIPE_STYLES = `
   color: var(--fg); padding: 5px 10px; font: inherit; font-size: 13px; cursor: pointer; min-height: 32px;
 }
 .automation-chip[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-weak); color: var(--accent); }
+.automation-chips-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; margin: 14px 0 12px; }
+.automation-chips-row > .automation-chips { margin: 0; }
 .automation-chip-count { color: var(--fg-muted); margin-left: 2px; }
 /* A finger's height on a phone. ⛔ 32px. */
 @media (max-width: 640px) {
   .automation-chip { min-height: 44px; }
 }
-.automation-recipe { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 18px 20px; margin: 0 0 12px; min-width: 0; }
-.automation-recipe-title { margin: 0 0 12px; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.automation-recipe { border: 1px solid var(--border); border-radius: var(--wc-radius-lg, 12px); background: var(--surface); padding: 0 14px 6px; margin: 0 0 10px; min-width: 0; }
+.automation-recipe-title { margin: 0; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
 .automation-recipe-title a { color: inherit; text-decoration: none; }
 .automation-recipe-title a:hover { text-decoration: underline; }
 .automation-recipe-summary { color: var(--fg-muted); font-weight: 400; font-size: 13px; }
-.automation-dishes { list-style: none; margin: 0; padding: 0; display: grid; gap: 16px; }
-.automation-dish-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
+.automation-dishes { list-style: none; margin: 0; padding: 0; }
+.automation-dish-line {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px;
+  padding: 8px 0; border-top: 1px solid var(--border); min-width: 0;
+}
+.automation-dish-copy { display: grid; gap: 3px; min-width: 0; }
+.automation-overview-row-title { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; margin: 0; min-width: 0; font-size: 13px; }
 .automation-dish-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
 .automation-dish-dot--off { background: var(--border-strong, var(--border)); }
 .automation-dish-dot--failing { background: var(--danger); }
@@ -312,11 +351,11 @@ export const BY_RECIPE_STYLES = `
   border: 1px solid var(--border); border-radius: 999px; padding: 0 7px; font-size: 11px; color: var(--fg-muted);
 }
 .automation-dish-status--failing { border-color: var(--danger); color: var(--danger); }
-.automation-dish-starts, .automation-dish-last { font-size: 12px; color: var(--fg-muted); overflow-wrap: anywhere; }
-.automation-dish-actions { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
-.automation-dish-actions [role="switch"][aria-checked="true"] { border-color: var(--accent); color: var(--accent); }
+.automation-dish-timing {
+  display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: 12px; color: var(--fg-muted); overflow-wrap: anywhere;
+}
 .automation-dish-reason { margin: 2px 0 0 16px; font-size: 12px; color: var(--danger); }
-.automation-dish-rows { margin: 12px 0 0 16px; }
+.automation-dish-rows { margin: 0 0 0 12px; }
 .automation-not-on { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 13px; color: var(--fg-muted); }
 .automation-coming-up { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .automation-coming-up li { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: baseline; font-size: 13px; padding: 16px 20px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
@@ -346,8 +385,7 @@ export const BY_RECIPE_STYLES = `
 .automation-agenda-actions a { display: inline-flex; align-items: center; min-height: var(--wc-control-h, 40px); overflow-wrap: anywhere; }
 @media (max-width: 640px) {
   .automation-coming-up-actions a { min-height: 44px; }
-  .automation-recipe { padding: 16px; }
-  .automation-dish-actions { width: 100%; margin-left: 0; }
+  .automation-recipe { padding-inline: 10px; }
   .automation-dish-rows { margin-left: 0; }
 }
-`;
+${AI_AUTOMATION_LINE_STYLES}`;

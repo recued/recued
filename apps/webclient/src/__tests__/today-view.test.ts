@@ -98,12 +98,13 @@ describe('D-340 slice 4 — the day\'s AI suggestions at the top of Today', () =
       omitted: 0, ambiguous: [] }, occurrences: [], proposal_count: 0, newest_proposal: null, unmatched_replies: [], phone_ready: true,
       ...(suggestions ? { suggestions } : {}) }) }, now);
 
-  it('draws them above what holds, as written, with "Talk it over" opening their conversation', async () => {
+  it('draws them above due work and what holds, with "Talk it over" opening their conversation', async () => {
     const html = renderToday(await load({ text: 'Leave at 06:40 <early>.\nBring the gym bag.', session_id: 'agenda suggestions/1', day: '2026-09-08' }), false, 'data-action');
     const block = html.slice(html.indexOf('data-today-suggestions'), html.indexOf('</section>', html.indexOf('data-today-suggestions')));
     expect(block).toContain('<h3 id="today-suggestions-title">Suggestions</h3>');
     expect(block).toContain('Leave at 06:40 &lt;early&gt;.\nBring the gym bag.');
     expect(block).toContain('<a href="#chat/session/agenda%20suggestions%2F1" data-today-suggestions-talk>Talk it over</a>');
+    expect(html.indexOf('data-today-suggestions')).toBeLessThan(html.indexOf('data-today-item="task:t1"'));
     expect(html.indexOf('data-today-suggestions')).toBeLessThan(html.indexOf('data-today-states'));
   });
 
@@ -126,10 +127,10 @@ describe('Today projection', () => {
     expect(snapshot.items).toHaveLength(1);
     expect(snapshot.items[0]).toMatchObject({ group: 'coming_up', commitmentId: 'renew', href: '#yours/asset/passport' });
     const html = renderToday(snapshot, false, 'data-action', false, false, { canComplete: false, canReschedule: false, edit: null, notice: null, canCloseCommitment: true });
-    expect(html).toContain('Coming up'); expect(html).toContain('Done: renew · Ana’s passport'); expect(html).not.toContain('last-done-question');
+    expect(html).toContain('Coming up'); expect(html).toContain('Mark fulfilled renew · Ana’s passport'); expect(html).not.toContain('last-done-question');
     expect(html).toContain('2 proposals and questions wait'); expect(html).toContain('LG television'); expect(html).toContain('Unmatched replies'); expect(html).toContain('#connections');
   });
-  it('lets Done acknowledge a renewal, and leaves one acknowledged out until its next reminder (§15.7, 2026-10-24)', async () => {
+  it('offers acknowledgement for renewals and omits acknowledged items until their next reminder', async () => {
     const coming = commitment('renew', before + 30 * 86_400_000); const near = commitment('renew-near', now + 3_600_000);
     const occurrence = (entity: WorkEntity, patch: Partial<ProactiveToday['occurrences'][number]>): ProactiveToday['occurrences'][number] => ({ id: `occ-${entity.id}`,
       asset_id: 'passport', asset_name: 'Ana’s passport', question: false, reminders_started: true, commitment: entity as Extract<WorkEntity, { _kind: 'commitment' }>, ...patch });
@@ -138,6 +139,11 @@ describe('Today projection', () => {
     const renewal = { field: 'expires_on', current: '2027-04-17' };
     const shown = await loadToday({ ...readers([coming, near]), proactiveTodayCaller: async () => proactive([occurrence(coming, { renewal }), occurrence(near, { renewal })]) }, now);
     expect(shown.items.map(item => [item.commitmentId, item.renewalOccurrenceId])).toEqual([['renew-near', 'occ-renew-near'], ['renew', 'occ-renew']]);
+    const actions = { canComplete: false, canReschedule: false, edit: null, notice: null, canCloseCommitment: true };
+    expect(renderToday(shown, false, 'data-action', false, false, { ...actions, canAcknowledgeRenewal: true }))
+      .toContain('aria-label="Acknowledge renew · Ana’s passport"');
+    expect(renderToday(shown, false, 'data-action', false, false, actions))
+      .toContain('aria-label="Mark fulfilled renew · Ana’s passport"');
     // Acknowledged, both leave Today: the one Coming up, and the one due within the window.
     const quiet = await loadToday({ ...readers([coming, near]), proactiveTodayCaller: async () => proactive([
       occurrence(coming, { renewal, acknowledged: true }), occurrence(near, { renewal, acknowledged: true })]) }, now);

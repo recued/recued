@@ -188,8 +188,12 @@ describe('D-403 — received files from before a date', () => {
     expect(createReceivedFilesPurge({ db: f.db, files: () => f.files, usage: () => undefined }).available()).toBe(false);
   });
 
-  it('says for every origin whether its original stays elsewhere: only an upload, a drop and a tool\'s output are the only copy', () => {
+  it('protects owner-managed library versions, uploads, recovered files, drops and tool outputs from bulk copy purges', () => {
+    // `archive_recovery` (47886a88f5): a file the owner chose to bring back from one of Recued's own encrypted
+    // backups. Like an upload, it is deleted one at a time, never by date. `reception_drop_version` (09f285c548): a
+    // new version of a received file that a guest sent through Reception, so like the drop itself the only copy.
     expect(Object.entries(FILE_ORIGIN_COPY).filter(([, where]) => where === 'only_copy').map(([origin]) => origin).sort())
-      .toEqual(['reception_drop', 'tool_output', 'webclient_upload']);
+      .toEqual(['archive_recovery', 'mail_attachment_version', 'reception_drop', 'reception_drop_version', 'tool_output',
+        'webclient_upload']);
   });
 });

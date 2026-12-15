@@ -3,6 +3,82 @@ const open = async (page: Page, width: number, scenario = '', extra = '&seed=1')
   await page.setViewportSize({ width, height: 900 }); await page.goto('/automation-rehearsal-harness.html?scenario=' + scenario + extra);
 };
 const fixture = (page: Page) => page.evaluate(() => JSON.parse(sessionStorage.getItem('automation-rehearsal-fixture')!));
+
+test('pauses one CRM deal, reopens the saved pause and resumes it from the rule', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.install({ time: new Date('2026-12-01T12:00:00Z') });
+  await page.goto('/automation-rehearsal-harness.html?route=1&scenario=crm-trace');
+  const pauseSection = page.getByText('Pause for a deal', { exact: true });
+  const panel = page.locator('[data-automation-deal-pauses]');
+  await pauseSection.click();
+  await panel.getByRole('searchbox', { name: 'Deal name' }).fill('Acme');
+  await panel.getByRole('button', { name: 'Find deals' }).click();
+  await panel.getByLabel('Synced deal').selectOption({ label: 'Acme renewal · Business CRM' });
+  const apply = panel.getByRole('button', { name: 'Pause for this deal' });
+  await expect(apply).toBeDisabled();
+  await panel.getByLabel('Resume at').fill('2026-12-04T15:30');
+  await apply.click();
+  const resume = panel.getByRole('button', { name: 'Resume now for Acme renewal' });
+  await expect(resume).toBeVisible();
+  await page.reload();
+  await pauseSection.click();
+  await expect(resume).toBeVisible();
+
+  await page.getByText('Trace next change', { exact: true }).click();
+  const trace = page.locator('[data-automation-trace]');
+  await trace.getByRole('searchbox', { name: 'Deal name' }).fill('Acme');
+  await trace.getByRole('button', { name: 'Find deals' }).click();
+  await trace.getByLabel('Synced deal').selectOption({ label: 'Acme renewal · Business CRM' });
+  await trace.getByRole('button', { name: 'Start trace' }).click();
+  await expect(trace.getByRole('status')).toContainText('Waiting for the next synced change');
+  await page.evaluate(() => dispatchEvent(new CustomEvent('trace-deal-change', { detail: true })));
+  await expect(trace.getByRole('status')).toHaveText('Skipped because this automation was paused for the deal.');
+  await resume.click();
+  await expect(panel.getByText('This deal can start the rule on its next qualifying change.')).toBeVisible();
+  await expect(resume).toHaveCount(0);
+});
+
+test('traces a deal change on its rule and uses the exact change in Rehearsal', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/automation-rehearsal-harness.html?route=1&scenario=crm-trace');
+  await page.getByText('Trace next change', { exact: true }).click();
+  const trace = page.locator('[data-automation-trace]');
+  const chooseDeal = async () => {
+    await trace.getByRole('searchbox', { name: 'Deal name' }).fill('Acme');
+    await trace.getByRole('button', { name: 'Find deals' }).click();
+    await trace.getByLabel('Synced deal').selectOption({ label: 'Acme renewal · Business CRM' });
+    await trace.getByLabel('Observation window').selectOption('8h');
+    await trace.getByRole('button', { name: 'Start trace', exact: true }).click();
+    await expect(trace.getByRole('status')).toContainText('Waiting for the next synced change');
+  };
+  const deliver = (qualifies: boolean) => page.evaluate(value =>
+    dispatchEvent(new CustomEvent('trace-deal-change', { detail: value })), qualifies);
+
+  await chooseDeal();
+  await deliver(false);
+  await expect(trace.getByRole('status')).toHaveText('Skipped because stage stayed the same.');
+  await expect(trace.getByText('Changed fields · amount', { exact: true })).toBeVisible();
+  await trace.getByRole('button', { name: 'Use in Rehearsal' }).click();
+  const rehearsal = page.locator('[data-automation-rehearsal]');
+  const captured = rehearsal.getByRole('heading', { name: 'Captured change · Acme renewal · event scenario', exact: true });
+  await expect(captured).toBeFocused();
+  await expect(rehearsal.getByLabel('Expected result for Captured change · Acme renewal')).toHaveValue('skip');
+  await rehearsal.getByRole('button', { name: 'Save scenario version', exact: true }).click();
+  await rehearsal.getByRole('button', { name: 'Test saved configuration', exact: true }).click();
+  await expect(rehearsal.getByText('1 passed · 0 failed', { exact: true })).toBeVisible();
+  const recorded = await fixture(page);
+  expect(recorded.calls.find((item: { method: string }) => item.method === 'automation.trace.start').args.window).toBe('8h');
+  expect(recorded.view.draft.document.cases[0].input.event).toMatchObject({
+    record_id: 'hubspot_deal_business_123', changed_fields: ['amount'],
+    prev: { stage: 'lead', amount: 200 }, record: { stage: 'lead', amount: 250 },
+  });
+
+  await trace.getByRole('button', { name: 'Clear trace' }).click();
+  await chooseDeal();
+  await deliver(true);
+  await expect(trace.getByRole('link', { name: 'Open run' })).toHaveAttribute('href', '#logs/fixture-crm-run');
+});
+
 const runAndReview = async (page: Page) => {
   await page.getByRole('button', { name: 'Test saved configuration', exact: true }).click();
   await page.getByRole('button', { name: 'Review configuration activation', exact: true }).click();
@@ -205,6 +281,18 @@ for (const width of [280]) {
     await expect(page.getByRole('status')).toContainText('1 failed'); await expect(page.getByRole('button', { name: 'Review configuration activation' })).toHaveCount(0);
     await page.getByLabel('Rehearsal title').fill('Unfinished edits'); await expect(page.getByRole('button', { name: 'Test saved configuration' })).toBeDisabled();
     await page.evaluate(() => dispatchEvent(new Event('query-rehearsal-work'))); await expect(page.locator('body')).toHaveAttribute('data-unsaved', 'true');
+  });
+  test(`an activation cancelled in the warning before it leaves the review as it was, saying nothing, at ${width}px`, async ({ page }) => {
+    await open(page, width, 'cancelled-activation'); await runAndReview(page);
+    const activate = page.getByRole('button', { name: 'Activate reviewed configuration' }); await activate.click();
+    // Nothing failed and nothing is pending: no alert, the review still open, and nothing applied.
+    await expect(activate).toBeEnabled(); await expect(page.getByRole('alert')).toBeEmpty();
+    await expect(page.locator('body')).not.toContainText('Activation reply pending');
+    expect((await fixture(page)).applied).toBe(0);
+    // Activated after all: one application, of a request of its own.
+    await activate.click(); await expect(page.getByRole('status')).toContainText('Committed configuration revision 1');
+    const state = await fixture(page), calls = state.calls.filter((item: { method: string }) => item.method === 'automation.rehearsal.activate');
+    expect(state.applied).toBe(1); expect(calls).toHaveLength(2); expect(calls[0].args.request_id).not.toBe(calls[1].args.request_id);
   });
   test(`recovers a lost activation reply without applying twice at ${width}px`, async ({ page }) => {
     await open(page, width, 'lost-activation'); await runAndReview(page); await page.getByRole('button', { name: 'Activate reviewed configuration' }).click();

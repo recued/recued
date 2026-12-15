@@ -79,6 +79,8 @@ export const startPostAppCollectionExecutionRuntime = async (
   const execution = await composeExecutionContext({
     ...options.execution,
     collection,
+    // D-410 ruling 23, step 23c — the owner's quiet period before a workflow whose knots all went through stalls.
+    runtimeConfig: options.collection.runtimeConfig,
   });
 
   // Supervision feature — late-bind the cli executor onto the daemon supervisor

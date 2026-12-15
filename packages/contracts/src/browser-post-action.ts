@@ -3,6 +3,7 @@ import { isBrowserControlEvidence, type BrowserControlEvidence } from './browser
 import { isBrowserFieldEvidence, type BrowserFieldEvidence } from './browser-field-evidence.js';
 import { isBrowserExtractionTargets, type BrowserExtractionTargets } from './browser-extraction.js';
 import { isBrowserInteractionTargets, type BrowserInteractionTargets } from './browser-interactions.js';
+import { BROWSER_ACT_MAX_WAIT_SECONDS } from './browser-act.js';
 
 export interface BrowserCurrentView {
   page: string; url?: string; title?: string; outline: string; read_state: BrowserReadState;
@@ -79,6 +80,8 @@ export const isBrowserActionTarget = (value: unknown): value is BrowserActionTar
 };
 export interface BrowserPostActionState {
   target?: BrowserActionTarget;
+  /** One visible region controlled by the acknowledged target on this document. */
+  controlled_region_ref?: string;
   after_step: number;
   action_status: 'acknowledged' | 'refused' | 'uncertain';
   /** Actual latest predicate outcome; unknown when its result was not observed.
@@ -88,9 +91,10 @@ export interface BrowserPostActionState {
   before_page: string;
   current_page?: string;
   transition: 'same_document' | 'new_document' | 'unknown';
+  file_links_absent_before?: true;
   view_status: 'fresh' | 'unavailable';
   view?: BrowserCurrentView;
-  reason?: 'delivery_uncertain' | 'page_loading' | 'page_closed' | 'read_failed' | 'not_fresh' | 'cancelled';
+  reason?: 'delivery_uncertain' | 'document_unavailable' | 'page_loading' | 'page_closed' | 'read_failed' | 'not_fresh' | 'cancelled';
 }
 export const BROWSER_POST_ACTION_CHARS = 5_000;
 const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -111,20 +115,23 @@ export const isBrowserCurrentView = (v: unknown): v is BrowserCurrentView => obj
   && (v.omitted === undefined || Array.isArray(v.omitted) && v.omitted.length > 0 && v.omitted.length <= 4
     && v.omitted.every((key, index, all) => typeof key === 'string' && ['control_evidence', 'field_evidence', 'extraction_targets', 'interaction_targets'].includes(key)
       && all.indexOf(key) === index && v[key] === undefined));
+const checkTimeout = (milliseconds: unknown): boolean => typeof milliseconds === 'number'
+  && milliseconds > 0 && milliseconds <= BROWSER_ACT_MAX_WAIT_SECONDS * 1_000;
+
 export const isBrowserConditionFailure = (v: unknown): v is BrowserConditionFailure => object(v)
   && keys(v, ['step', 'status', 'kind', 'selector', 'selector_truncated', 'until', 'text', 'text_truncated', 'timeout_ms', 'waited_ms', 'match_state', 'match_counts'])
   && step(v.step) && v.status === 'failed' && v.kind === 'condition_not_met' && text(v.selector, 1_000)
   && (v.selector_truncated === undefined || v.selector_truncated === true && typeof v.selector === 'string' && v.selector.length === 1_000)
   && ['shown', 'gone'].includes(String(v.until)) && (v.text === undefined || text(v.text, 256))
   && (v.text_truncated === undefined || v.text_truncated === true && typeof v.text === 'string' && v.text.length === 256)
-  && typeof v.timeout_ms === 'number' && Number.isFinite(v.timeout_ms) && v.timeout_ms > 0 && Number(v.timeout_ms) <= 10_000
+  && checkTimeout(v.timeout_ms)
   && (v.waited_ms === undefined || Number.isSafeInteger(v.waited_ms) && Number(v.waited_ms) >= 0 && Number(v.waited_ms) <= 120_000)
   && (v.match_counts === undefined ? v.match_state === 'unknown'
     : isBrowserConditionMatchCounts(v.match_counts) && v.match_state === browserConditionMatchState(v.match_counts)
       && (v.until === 'shown' ? v.match_counts.text_matched === 0 : v.match_counts.text_matched > 0));
 export const isBrowserReadinessFailure = (v: unknown): v is BrowserReadinessFailure => object(v)
   && keys(v, ['step', 'status', 'kind', 'timeout_ms']) && step(v.step) && v.status === 'failed' && v.kind === 'readiness_not_established'
-  && typeof v.timeout_ms === 'number' && Number.isFinite(v.timeout_ms) && v.timeout_ms > 0 && v.timeout_ms <= 10_000;
+  && checkTimeout(v.timeout_ms);
 export const isBrowserFailureObservation = (v: unknown): v is BrowserFailureObservation => object(v)
   && keys(v, ['step', 'diagnostic_only', 'current_page', 'view_status', 'view', 'reason'])
   && step(v.step) && v.diagnostic_only === true && text(v.current_page, 512) && !/^https?:/i.test(v.current_page)
@@ -132,20 +139,28 @@ export const isBrowserFailureObservation = (v: unknown): v is BrowserFailureObse
     : v.view_status === 'unavailable' && v.view === undefined && ['read_failed', 'not_fresh', 'cancelled'].includes(String(v.reason)))
   && JSON.stringify(v).length <= BROWSER_POST_ACTION_CHARS;
 export const isBrowserPostActionState = (v: unknown): v is BrowserPostActionState => {
-  if (!object(v) || !keys(v, ['target', 'after_step', 'action_status', 'check_status', 'application_outcome', 'before_page', 'current_page', 'transition', 'view_status', 'view', 'reason'])
+  if (!object(v) || !keys(v, ['target', 'controlled_region_ref', 'after_step', 'action_status', 'check_status', 'application_outcome', 'before_page', 'current_page', 'transition', 'view_status', 'view', 'reason', 'file_links_absent_before'])
     || v.target !== undefined && !isBrowserActionTarget(v.target)
     || !Number.isSafeInteger(v.after_step) || Number(v.after_step) < 1 || Number(v.after_step) > 20
     || !['acknowledged', 'refused', 'uncertain'].includes(String(v.action_status))
     || !['passed', 'failed', 'unknown', 'not_requested'].includes(String(v.check_status)) || v.application_outcome !== 'unverified'
     || !text(v.before_page, 512) || /^https?:/i.test(v.before_page)
     || v.current_page !== undefined && (!text(v.current_page, 512) || /^https?:/i.test(v.current_page))
-    || !['same_document', 'new_document', 'unknown'].includes(String(v.transition))) return false;
-  if (v.view_status === 'unavailable') return v.view === undefined
-    && ['delivery_uncertain', 'page_loading', 'page_closed', 'read_failed', 'not_fresh', 'cancelled'].includes(String(v.reason))
+    || !['same_document', 'new_document', 'unknown'].includes(String(v.transition))
+    || v.file_links_absent_before !== undefined && (v.file_links_absent_before !== true || v.transition !== 'same_document'
+      || v.action_status !== 'acknowledged' || v.before_page !== v.current_page)) return false;
+  if (v.view_status === 'unavailable') return v.view === undefined && v.controlled_region_ref === undefined
+    && (v.reason === 'document_unavailable'
+      ? v.action_status === 'refused' && v.transition === 'unknown' && v.current_page === undefined
+      : ['delivery_uncertain', 'page_loading', 'page_closed', 'read_failed', 'not_fresh', 'cancelled'].includes(String(v.reason)))
     && JSON.stringify(v).length <= BROWSER_POST_ACTION_CHARS;
   const view = v.view;
   return v.view_status === 'fresh' && v.reason === undefined && v.action_status !== 'uncertain'
     && isBrowserCurrentView(view) && view.page === v.current_page
+    && (v.controlled_region_ref === undefined || v.action_status === 'acknowledged' && v.check_status === 'failed'
+      && v.transition === 'same_document' && isBrowserActionTarget(v.target)
+      && typeof v.controlled_region_ref === 'string' && /^e[1-9]\d{0,8}$/u.test(v.controlled_region_ref)
+      && v.controlled_region_ref !== v.target.ref && view.read_state.loading === false && view.read_state.scope.kind === 'page')
     && (v.transition === 'same_document' ? view.page === v.before_page : v.transition === 'new_document' && view.page !== v.before_page)
     && JSON.stringify(v).length <= BROWSER_POST_ACTION_CHARS;
 };

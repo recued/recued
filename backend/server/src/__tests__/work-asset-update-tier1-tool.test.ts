@@ -345,7 +345,7 @@ describe('work.update — a thing the user owns', () => {
     const f = harness();
     const bike = await f.aisAsset({ title: 'Road bike' });
     for (const [args, says] of [
-      [{ done: true }, 'an asset takes `title`, `body`, `dates`, `readings`, `conditions`, `attributes`, `place` and `belongs_to`, not `done`'],
+      [{ done: true }, 'an asset takes `title`, `body`, `dates`, `readings`, `conditions`, `attributes`, `place`, `belongs_to` and, for a pursuit, `ended_as`, `how_often`, `days`, `evening`, `private`, `milestone_ideas` and `end_pause`, not `done`'],
       [{}, 'send at least one change to the asset'],
       [{ attributes: { colour: null } }, '`Road bike` has no attribute `colour` to remove'],
       [{ title: ' ' }, '`title` is the asset\'s new name'],

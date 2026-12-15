@@ -45,6 +45,9 @@ export type FileOrigin =
   | 'reception_drop'
   | 'messenger_media'
   | 'mail_attachment'
+  // The owner added a retained email attachment to an independent library file.
+  | 'mail_attachment_version'
+  | 'reception_drop_version'
   // Document-toolkit — a deterministic local tool (docling / pandoc) wrote this
   // file as the captured output of a granted cli op (`CliOutputCaptureSpec`).
   // The bytes are content-addressed in the CAS; the producing op was already
@@ -63,6 +66,7 @@ export type FileOrigin =
   // the CAS sweep honest about owner-pushed uploads vs. the reception-drop
   // (`reception_drop`) open-visitor path that shares the same upload substrate.
   | 'webclient_upload'
+  | 'archive_recovery'
   // D-106 follow-up — a copy of a file in a folder Recued watches, made when the
   // owner brought it into Chat from the Files tab (`folder-file-attachments.ts`).
   // The owner's own file, from her own disk; later edits in the folder leave the
@@ -88,9 +92,12 @@ export const FILE_ORIGIN_COPY: Readonly<Record<FileOrigin, 'elsewhere' | 'only_c
   reception_drop: 'only_copy',
   messenger_media: 'elsewhere',
   mail_attachment: 'elsewhere',
+  mail_attachment_version: 'only_copy',
+  reception_drop_version: 'only_copy',
   tool_output: 'only_copy',
   connection_download: 'elsewhere',
   webclient_upload: 'only_copy',
+  archive_recovery: 'only_copy',
   watched_folder: 'elsewhere',
   browser_download: 'elsewhere',
   http_download: 'elsewhere',
@@ -112,6 +119,7 @@ export interface DataFileHotFields extends Record<string, unknown> {
   origin: FileOrigin;
   scan_status: FileScanStatus;
   media_class: FileMediaClass;
+  document_request_upload?: true;
   cloud_capture?: FileCloudCapture;
   /** Set when the owner updates or restores the saved library copy. */
   library_version_key?: string;
@@ -144,6 +152,8 @@ export interface InboundFileIngestInput {
   size_bytes?: number;
   origin: FileOrigin;
   source_id: string;
+  /** Server-assigned when a one-time Reception link targets a checklist row. */
+  document_request_upload?: true;
   /** Server-captured source metadata, never supplied by the attachment picker. */
   cloud_capture?: FileCloudCapture;
   /** See `DataFileHotFields.ai_enrichment`. Re-ingesting the same record
@@ -160,6 +170,8 @@ export interface InboundFileIngestInput {
 /** Bytes must already be in CAS. Synchronous publication can join a receipt transaction. */
 export type StoredFileIngestInput = Omit<InboundFileIngestInput, 'bytes' | 'src_path' | 'storage_ref'> & {
   storage_ref: FileStorageRef;
+  /** Keep a review upload as a source copy outside the active file library. */
+  archive_on_ingest?: true;
 };
 
 export interface InboundFileCollection extends Collection {
@@ -168,7 +180,12 @@ export interface InboundFileCollection extends Collection {
   renameLifecycle?(input: FileRenameRequest): FileLifecycleResult;
   updateLibraryFile?(target: FileVersionUpdateTarget, upload: {
     upload_id: string; filename: string; mime_type: string; content_hash: string; size_bytes: number;
+    origin?: 'tool_output' | 'connection_download'; cloud_capture?: FileCloudCapture;
   }, recordReceipt: () => void): Promise<void>;
+  addLibraryVersionFromAttachment?(target: Omit<FileVersionUpdateTarget, 'mode'>, source: {
+    file_id: string; content_hash: string; version_key: string; verify(): DataFileRecord;
+    origin?: 'reception_drop_version'; recordReceipt?: () => void;
+  }): Promise<void>;
   restoreLibraryVersion?(input: FileRestoreVersionRequest): Promise<FileLifecyclePreview>;
   ingest(input: InboundFileIngestInput): Promise<DataFileRecord>;
   /** A receipt can wrap publication in its transaction; events fire after commit. */
@@ -236,6 +253,19 @@ export const inboundFileRecordId = (
   origin: FileOrigin,
   source_id: string,
 ): string => `file:${sha256Hex(`${origin}:${source_id}`).slice(0, 32)}`;
+
+export const markdownImportFileSourceId = (key: string, contentHash: string): string =>
+  `markdown-folder:${key}:${contentHash}`;
+
+/** An original intake or mail record must continue to name its received bytes. */
+export const isOriginalInboundFile = (file: DataFileRecord): boolean =>
+  file.hot_fields.origin === 'mail_attachment' || file.hot_fields.origin === 'reception_drop'
+  || inboundFileRecordId('mail_attachment', file.source_id) === file.record_id
+  || inboundFileRecordId('reception_drop', file.source_id) === file.record_id;
+
+export const acceptsAttachmentVersion = (file: DataFileRecord): boolean =>
+  file.storage_ref.kind === 'cas' && file.hot_fields.archived !== 1
+  && !isOriginalInboundFile(file);
 
 /** The canonical `data.file.received` record_id shape minted by
  *  `inboundFileRecordId` — `file:` + 32 lowercase hex chars. Used to tell a
@@ -362,7 +392,7 @@ export const createInboundFileCollection = (
     slug,
     onBytesChanged: (delta) => { gate.addUsed(delta); },
   });
-  const attachmentLifecycle = createFileAttachmentLifecycle(db);
+  const attachmentLifecycle = createFileAttachmentLifecycle(db, nowOf);
   db.exec(`UPDATE ${quoteSqliteIdent(table.tableName)} SET hot_fields=json_set(hot_fields,'$.archived',0)
     WHERE json_extract(hot_fields,'$.archived') IS NULL`);
   attachmentLifecycle.register(slug, table.tableName);
@@ -430,10 +460,10 @@ export const createInboundFileCollection = (
       UPDATE preapproval_resource_identity SET present=0, content_hash='', revision=revision+1
       WHERE kind='file_source' AND key='${slug.replaceAll("'", "''")}:' || OLD.record_id AND present=1;
     END`);
-  const upsertWithRef = (record: CollectionRecord, storage_ref: FileStorageRef): CollectionRecord | null => {
+  const upsertWithRef = (record: CollectionRecord, storage_ref: FileStorageRef, archiveOnCreate = false): CollectionRecord | null => {
     if (attachmentLifecycle.version(record.record_id)) throw new Error('Retained attachment versions are immutable.');
     const stored = normalizeRecordForStorage(record, storage_ref);
-    stored.hot_fields.archived = table.get(record.record_id)?.hot_fields.archived ?? 0;
+    stored.hot_fields.archived = table.get(record.record_id)?.hot_fields.archived ?? (archiveOnCreate ? 1 : 0);
     const tx = db.transaction(() => {
       synchronizePreapprovalIdentity(db, 'file_source', `${slug}:${record.record_id}`,
         filePreapprovalMaterial({ ...stored, storage_ref }));
@@ -550,6 +580,7 @@ export const createInboundFileCollection = (
     const keptVerdict = prior !== null && prior.hot_fields.content_hash === content_hash
       ? prior.hot_fields.scan_status as FileScanStatus | undefined
       : undefined;
+    const archiveOnCreate = input.archive_on_ingest === true && !prior;
     const record: DataFileRecord = {
       record_id,
       received_at: prior?.received_at ?? stamp,
@@ -562,6 +593,8 @@ export const createInboundFileCollection = (
         origin: input.origin,
         scan_status: input.scan_status ?? keptVerdict ?? 'unscanned',
         media_class: mediaClassForMimeType(input.mime_type),
+        ...(input.document_request_upload ? { document_request_upload: true as const } : {}),
+        ...(archiveOnCreate ? { archived: 1 as const } : {}),
         ...(input.cloud_capture ? { cloud_capture: input.cloud_capture } : {}),
         ...(input.ai_enrichment === 'opt_out' ? { ai_enrichment: 'opt_out' as const } : {}),
       },
@@ -573,7 +606,7 @@ export const createInboundFileCollection = (
 
     const publication: { previous: CollectionRecord | null; written: boolean } = { previous: null, written: false };
     const publish = (): DataFileRecord => {
-      publication.previous = upsertWithRef(record, storage_ref); publication.written = true;
+      publication.previous = upsertWithRef(record, storage_ref, archiveOnCreate); publication.written = true;
       return hydrate(table.get(record_id))!;
     };
     let result: DataFileRecord;
@@ -726,6 +759,22 @@ export const createInboundFileCollection = (
     return result;
   };
 
+  const newLibraryContent = (current: DataFileRecord, incoming: {
+    filename: string; mime_type: string; content_hash: string; size_bytes: number; cloud_capture?: FileCloudCapture;
+  }, versionKey: string, origin: FileOrigin, scanStatus: FileScanStatus): DataFileRecord => {
+    const stamp = Math.max(nowOf(), current.modified_at + 1);
+    const ref: FileStorageRef = { kind: 'cas', blob_hash: incoming.content_hash };
+    const hot_fields: DataFileHotFields = {
+      filename: sanitizeFileDisplayName(incoming.filename), mime_type: incoming.mime_type,
+      size: incoming.size_bytes, content_hash: incoming.content_hash, origin,
+      media_class: mediaClassForMimeType(incoming.mime_type), scan_status: scanStatus,
+      library_version_key: versionKey, library_version_at: stamp,
+      ...(incoming.cloud_capture ? { cloud_capture: incoming.cloud_capture } : {}),
+      ...(current.hot_fields.ai_enrichment === 'opt_out' ? { ai_enrichment: 'opt_out' } : {}),
+    };
+    return { ...current, modified_at: stamp, size_bytes: incoming.size_bytes, hot_fields, storage_ref: ref, blob_hash: ref.blob_hash };
+  };
+
   return {
     platform: 'file',
     slug,
@@ -738,19 +787,35 @@ export const createInboundFileCollection = (
       const release = attachmentLifecycle.leaseBlob(target.record_id, upload.content_hash);
       try {
         if (!await blobs.has(upload.content_hash)) throw new RpcError('file_not_found', 'The uploaded file is unavailable. Upload it again.', 404);
-        changeLibraryFile(target, target.mode, current => {
-          const stamp = Math.max(nowOf(), current.modified_at + 1);
-          const ref: FileStorageRef = { kind: 'cas', blob_hash: upload.content_hash };
-          const hot_fields: DataFileHotFields = {
-            filename: sanitizeFileDisplayName(upload.filename), mime_type: upload.mime_type,
-            size: upload.size_bytes, content_hash: upload.content_hash, origin: 'webclient_upload',
-            media_class: mediaClassForMimeType(upload.mime_type),
-            scan_status: current.hot_fields.content_hash === upload.content_hash ? current.hot_fields.scan_status : 'unscanned',
-            library_version_key: sha256Hex(`library-upload:${upload.upload_id}`), library_version_at: stamp,
-            ...(current.hot_fields.ai_enrichment === 'opt_out' ? { ai_enrichment: 'opt_out' } : {}),
-          };
-          return { ...current, modified_at: stamp, size_bytes: upload.size_bytes, hot_fields, storage_ref: ref, blob_hash: ref.blob_hash };
-        }, recordReceipt);
+        changeLibraryFile(target, target.mode, current => newLibraryContent(current, upload,
+          sha256Hex(`library-upload:${upload.upload_id}`), upload.origin ?? 'webclient_upload',
+          current.hot_fields.content_hash === upload.content_hash ? current.hot_fields.scan_status : 'unscanned'), recordReceipt);
+      } finally { release(); }
+    },
+    async addLibraryVersionFromAttachment(target, source) {
+      const saved = () => attachmentLifecycle.findLibraryVersion(target.record_id, source.version_key, source.content_hash);
+      if (saved()) return;
+      source.verify();
+      const release = attachmentLifecycle.lease(source.file_id, source.content_hash);
+      try {
+        const available = await blobs.has(source.content_hash);
+        if (saved()) return;
+        if (!available) throw new RpcError('resource_changed', 'The saved attachment is unavailable. Refresh attachments and review again.', 409);
+        try {
+          changeLibraryFile(target, 'add_version', current => {
+            if (current.record_id === source.file_id || !acceptsAttachmentVersion(current))
+              throw new RpcError('resource_changed', 'This library file is no longer available for a new version. Choose a file again.', 409);
+            const { hot_fields, size_bytes } = source.verify();
+            const verdict = current.hot_fields.content_hash === source.content_hash && current.hot_fields.scan_status === 'flagged'
+              ? 'flagged' : hot_fields.scan_status;
+            const next = newLibraryContent(current, { filename: hot_fields.filename, mime_type: hot_fields.mime_type,
+              content_hash: source.content_hash, size_bytes }, source.version_key, source.origin ?? 'mail_attachment_version', verdict);
+            if (hot_fields.ai_enrichment === 'opt_out') next.hot_fields.ai_enrichment = 'opt_out';
+            return next;
+          }, source.recordReceipt);
+        } catch (error) {
+          if (!saved()) throw error;
+        }
       } finally { release(); }
     },
     async restoreLibraryVersion(input) {

@@ -20,8 +20,10 @@
  *  is watched when it is held (`watchHeldRunsIn`), and found again when it settles
  *  (`createWatchedRunSettlement`). Spec: D-337. */
 import {
+  isAiAutomationTurnSource,
   MAIL_CHAT_DOOR_VENDOR,
   truncateUtf8,
+  type AiAutomationTurnSource,
   type ChatDispatchReason,
   type ChatPriorToolCall,
   type ExecutionSource,
@@ -34,9 +36,10 @@ import { isNonTerminalToolResult } from './chat-tool-call-context.js';
 import type { ChatTurnQueue } from './chat-turn-queue.js';
 import type { QueuedChatCommand } from './storage/chat-turn-queue-store.js';
 import { HELD_WRITE_EXPIRED_MESSAGE, heldWriteExpiredText } from './chat-held-writes.js';
-import { conversationCarriesOn, isOwnMessengerSource } from './chat-carries-on.js';
+import { carriedHeldSource, conversationCarriesOn, isOwnMessengerSource } from './chat-carries-on.js';
 import { mailChatFollowUpText, mailChatRunOutcome } from './mail-chat-door/follow-ups.js';
 import type { PreflightRunSettled } from './preflight-resumer.js';
+import { heldCallColleagueOf, type HeldCallColleague } from './held-call-colleague.js';
 import { projectRunResultForAgent } from './run-result-agent-projection.js';
 import type { ChatStore } from './storage/chat-store.js';
 import type { HeldResultTurnStore, HeldRunWatch, HeldRunWatchStore } from './storage/chat-held-result-store.js';
@@ -104,6 +107,11 @@ export interface HeldResultContinuation {
   readonly source?: ExecutionSource;
   /** The action in the owner's words ("Add a calendar event"). */
   readonly title?: string;
+  /** D-410 ruling 22 — a colleague's answer, not the owner's, ended its wait (or the owner stopped waiting for it). */
+  readonly colleague?: HeldCallColleague;
+  /** D-410 slice 10 — no one's answer ended its wait: the owner was told it goes unless they stop it, nobody did, and it
+   *  went when its time came (Notify first). */
+  readonly unstopped?: true;
 }
 
 export interface HeldResultContinuations {
@@ -125,8 +133,33 @@ export const heldResultOutcomeOf = (
   return succeeded ? 'ran' : 'failed';
 };
 
-/** Recued's record of the answer, the continuation turn's row. */
-export const heldResultRecord = (outcome: HeldResultOutcome, title: string | undefined): string => {
+/** Recued's record of the answer, the continuation turn's row. D-410 ruling 22: a colleague's answer is theirs, named
+ *  by the owner's check, and by their address when it came from one. */
+export const heldResultRecord = (
+  outcome: HeldResultOutcome, title: string | undefined, colleague?: HeldCallColleague,
+  /** D-410 slice 10 — it went because nobody stopped it in its time: never "Approved". */
+  unstopped = false,
+): string => {
+  if (unstopped && (outcome === 'ran' || outcome === 'failed')) {
+    const what = title ?? 'the action that waited for its time';
+    return outcome === 'ran'
+      ? `Nobody stopped it, so it went when its time came: ${what}.`
+      : `Nobody stopped it, but it did not go through when its time came: ${what}.`;
+  }
+  if (colleague !== undefined) {
+    const what = title ?? `the action that waited for "${colleague.name}"`;
+    const who = colleague.by ?? 'The colleague asked';
+    switch (outcome) {
+      case 'ran': return `${who} approved it ("${colleague.name}"): ${what}.`;
+      case 'refused': return colleague.answer === 'withdrawn'
+        ? `You stopped waiting for "${colleague.name}": ${what}.`
+        : `${who} said no ("${colleague.name}"): ${what}.`;
+      case 'failed': return colleague.answer === 'yes'
+        ? `${who} approved it ("${colleague.name}"), but it did not go through: ${what}.`
+        : `It did not go through: ${what}.`;
+      case 'expired': return `No answer came in time for "${colleague.name}": ${what}.`;
+    }
+  }
   const what = title ?? 'the action that waited for your approval';
   switch (outcome) {
     case 'ran': return `Approved: ${what}.`;
@@ -181,6 +214,15 @@ const returned = (
  *  ⚠ Model-facing string — see `chat-prompt-optimization-log.md`. */
 export const HELD_RESULT_REFUSED_DETAIL = 'The owner said no to it, so it did not run.';
 
+/** D-410 ruling 22 — the same for a call a colleague's answer ended: whose it was, and that it did not run.
+ *  ⚠ Model-facing strings — see `chat-prompt-optimization-log.md`. */
+export const heldResultColleagueDetail = (colleague: HeldCallColleague, outcome: 'refused' | 'expired'): string => {
+  if (outcome === 'expired') return `No answer came in time for "${colleague.name}", the colleague's approval it needed, so it did not run.`;
+  return colleague.answer === 'withdrawn'
+    ? `The owner stopped waiting for "${colleague.name}", the colleague's approval it needed, so it did not run.`
+    : `The colleague asked for "${colleague.name}" said no to it, so it did not run.`;
+};
+
 /** The settled call as the model reads it among the turn's opening tool calls. */
 export const heldResultCall = (continuation: HeldResultContinuation): ChatPriorToolCall => {
   const call = {
@@ -191,10 +233,12 @@ export const heldResultCall = (continuation: HeldResultContinuation): ChatPriorT
     completed_at: continuation.settled_at,
   };
   if (continuation.outcome === 'refused') {
-    return { ...call, status: 'error', reason: 'plan_cancelled', detail: HELD_RESULT_REFUSED_DETAIL };
+    return { ...call, status: 'error', reason: 'plan_cancelled', detail: continuation.colleague !== undefined
+      ? heldResultColleagueDetail(continuation.colleague, 'refused') : HELD_RESULT_REFUSED_DETAIL };
   }
   if (continuation.outcome === 'expired') {
-    return { ...call, status: 'error', reason: 'plan_cancelled', detail: HELD_WRITE_EXPIRED_MESSAGE };
+    return { ...call, status: 'error', reason: 'plan_cancelled', detail: continuation.colleague !== undefined
+      ? heldResultColleagueDetail(continuation.colleague, 'expired') : HELD_WRITE_EXPIRED_MESSAGE };
   }
   const outcome = returned(continuation.result);
   return outcome.ok
@@ -215,6 +259,12 @@ export { isOwnMessengerSource } from './chat-carries-on.js';
  *  owner this instead: in a Telegram or an email chat, where Recued's record of the answer never
  *  goes, its failure would otherwise be all they heard. */
 export const heldResultFallback = (continuation: HeldResultContinuation): string => {
+  // D-410 ruling 22 — a colleague's answer: its record, which says whose it was.
+  if (continuation.colleague !== undefined) return heldResultRecord(continuation.outcome, continuation.title, continuation.colleague);
+  // D-410 slice 10 — and nobody's: its record, which says it went unstopped.
+  if (continuation.unstopped === true) {
+    return heldResultRecord(continuation.outcome, continuation.title, undefined, true);
+  }
   switch (continuation.outcome) {
     case 'ran': return mailChatFollowUpText('succeeded', continuation.title);
     case 'refused': return mailChatFollowUpText('denied', continuation.title);
@@ -226,10 +276,25 @@ export const heldResultFallback = (continuation: HeldResultContinuation): string
   }
 };
 
+/** D-410 ruling 22 — how many of a queued continuation's calls a colleague's answer ended. */
+const heldColleagueCount = (command: Pick<QueuedChatCommand, 'input'>): number => {
+  const count = command.input.held_colleague;
+  return typeof count === 'number' && Number.isInteger(count) && count > 0 ? count : 0;
+};
+
+/** D-410 slice 10 — how many of a queued continuation's calls went because nobody stopped them in their time. */
+const heldUnstoppedCount = (command: Pick<QueuedChatCommand, 'input'>): number => {
+  const count = command.input.held_unstopped;
+  return typeof count === 'number' && Number.isInteger(count) && count > 0 ? count : 0;
+};
+
 export const createHeldResultContinuations = (deps: {
   readonly queue: Pick<ChatTurnQueue, 'submit' | 'register' | 'routing'>
     & Partial<Pick<ChatTurnQueue, 'lastAdmitted' | 'fold' | 'commandOf' | 'whenRecovered'>>;
   readonly runTurn: (input: ChatTurnInput) => Promise<ChatTurnAck>;
+  /** D-410 slice 3 — the model an AI automation's dish chose, for its case's continuation (§15.1). Absent, or
+   *  undefined for the source: the session's own routing. */
+  readonly aiAutomationModelPref?: (source: AiAutomationTurnSource) => ChatTurnInput['model_pref'] | undefined;
   /** Each continuation's turn, recorded as it is admitted: the email door owes its answer, and
    *  writes no fixed follow-up for its run, through it. One folded into another is recorded so. */
   readonly turns?: Pick<HeldResultTurnStore, 'record'>
@@ -247,6 +312,9 @@ export const createHeldResultContinuations = (deps: {
   /** A continuation's turn has ended. The email door sends its answer then, as it does after its
    *  own turns: its idle look would take up to 15 s. */
   readonly afterTurn?: (ended: { readonly session_id: string; readonly source?: ExecutionSource }) => void;
+  /** D-342 §72 — shows the bot typing in the session's messenger conversation, if it has one, until the returned
+   *  function is called (`ChatMessengerBridge.typing`). */
+  readonly typing?: (session_id: string) => () => void;
   /** Run this after `ms` (a try again, `HELD_RESULT_RETRY_AFTER_MS`). An unref'd timer by default:
    *  the wait is kept on the turn's record (`retryDue`), and a server started again schedules it
    *  anew (`retriesDue`). `run` never rejects. */
@@ -305,7 +373,7 @@ export const createHeldResultContinuations = (deps: {
         held_retry_attempt: attempt + 1,
         ...(resumed ? { held_retry_resumed: true } : {}),
         ...(typeof origin === 'string' && origin.length > 0 ? { continuation_of_turn_id: origin } : {}),
-        ...(isOwnMessengerSource(source) ? { held_source: source } : {}),
+        ...(carriedHeldSource(source) !== undefined ? { held_source: carriedHeldSource(source) } : {}),
       },
       comparison: { retry_of: turn },
     }, `held-result-retry:${turn}`, undefined, (turn_id) => {
@@ -386,7 +454,13 @@ export const createHeldResultContinuations = (deps: {
       : []));
     const origin = command.input.continuation_of_turn_id;
     const source = command.input.held_source;
+    const automationModel = isAiAutomationTurnSource(source) ? deps.aiAutomationModelPref?.(source) : undefined;
+    const colleagueAnswers = [command, ...folded].reduce((sum, next) => sum + heldColleagueCount(next), 0);
+    const unstoppedAnswers = [command, ...folded].reduce((sum, next) => sum + heldUnstoppedCount(next), 0);
     let answered = false;
+    // D-342 §72 — the owner approved in a messenger and waits there: "typing…" until the answer is saved. Live, the
+    //   race evening's turn after the yes answered 22 to 26 s on with nothing shown.
+    const stopTyping = deps.typing?.(command.session_id) ?? ((): void => undefined);
     try {
       const ack = await deps.runTurn({
         session_id: command.session_id,
@@ -394,7 +468,11 @@ export const createHeldResultContinuations = (deps: {
         message: [command.message, ...folded.map((next) => next.message)].join('\n'),
         picker_state: { current: 'self' },
         model_routing_snapshot: deps.queue.routing(command.session_id),
+        // D-410 slice 3 — an AI automation's case goes on with the model its dish chose (§15.1, ruling 14).
+        ...(automationModel !== undefined ? { model_pref: automationModel } : {}),
         held_results: held as ChatPriorToolCall[],
+        ...(colleagueAnswers > 0 ? { held_colleague_answers: colleagueAnswers } : {}),
+        ...(unstoppedAnswers > 0 ? { held_unstopped_answers: unstoppedAnswers } : {}),
         ...(fallbacks.length > 0 ? { held_fallback: fallbacks.join('\n') } : {}),
         ...(retrying ? { held_retry: true as const } : {}),
         // Its next step may run from here: interrupted after this, it is not run again.
@@ -403,11 +481,11 @@ export const createHeldResultContinuations = (deps: {
             console.warn(`[chat] continuation ${turn} acting was not recorded`, error);
           }
         },
-        ...(isOwnMessengerSource(source) ? { held_source: source } : {}),
+        ...(carriedHeldSource(source) !== undefined ? { held_source: carriedHeldSource(source) } : {}),
         ...(typeof origin === 'string' && origin.length > 0 ? { continuation_of_turn_id: origin } : {}),
         queue_turn_id: turn,
         assert_active: assertActive,
-        complete_turn: complete,
+        complete_turn: deps.typing === undefined ? complete : () => { stopTyping(); complete(); },
       });
       // Told: the chat's next turns need not list these calls again (`chat-waited-calls-context.ts`).
       if (ack.answered === true) {
@@ -418,6 +496,7 @@ export const createHeldResultContinuations = (deps: {
       }
       return ack;
     } finally {
+      stopTyping();
       try {
         deps.afterTurn?.({ session_id: command.session_id, ...(isOwnMessengerSource(source) ? { source } : {}) });
       } catch { /* the door's idle look still sends it */ }
@@ -477,8 +556,12 @@ export const createHeldResultContinuations = (deps: {
           input: {
             held_results: commands.flatMap(heldCalls),
             held_fallbacks: fallbacks,
+            ...(commands.some((command) => heldColleagueCount(command) > 0)
+              ? { held_colleague: commands.reduce((sum, command) => sum + heldColleagueCount(command), 0) } : {}),
+            ...(commands.some((command) => heldUnstoppedCount(command) > 0)
+              ? { held_unstopped: commands.reduce((sum, command) => sum + heldUnstoppedCount(command), 0) } : {}),
             ...(typeof origin === 'string' && origin.length > 0 ? { continuation_of_turn_id: origin } : {}),
-            ...(isOwnMessengerSource(source) ? { held_source: source } : {}),
+            ...(carriedHeldSource(source) !== undefined ? { held_source: carriedHeldSource(source) } : {}),
           },
           comparison: { retry_of: group.turn_id },
         }, `held-result-retry:${group.turn_id}`, undefined, (turn_id) => {
@@ -517,13 +600,18 @@ export const createHeldResultContinuations = (deps: {
         await deps.queue.submit({
           family: HELD_RESULT_QUEUE_FAMILY,
           session_id: continuation.session_id,
-          message: heldResultRecord(continuation.outcome, continuation.title),
+          message: heldResultRecord(continuation.outcome, continuation.title, continuation.colleague,
+            continuation.unstopped === true),
           input: {
             held_results: [heldResultCall(continuation)],
+            // D-410 ruling 22 — how many of its calls a colleague's answer ended, for the turn's note.
+            ...(continuation.colleague !== undefined ? { held_colleague: 1 } : {}),
+            // D-410 slice 10 — and how many went because nobody stopped them.
+            ...(continuation.unstopped === true && continuation.colleague === undefined ? { held_unstopped: 1 } : {}),
             // What the owner is told if the continuation's model does not answer.
             held_fallbacks: [heldResultFallback(continuation)],
             ...(continuation.turn_id !== undefined ? { continuation_of_turn_id: continuation.turn_id } : {}),
-            ...(isOwnMessengerSource(continuation.source) ? { held_source: continuation.source } : {}),
+            ...(carriedHeldSource(continuation.source) !== undefined ? { held_source: carriedHeldSource(continuation.source) } : {}),
           },
           // One continuation per settled call: a settlement told twice is one turn.
           comparison: { run_id: continuation.run_id },
@@ -663,6 +751,7 @@ export const createWatchedRunSettlement = (deps: {
   };
   const title = titleOf(settled.tool_name) ?? titleOf(watch.tool_name);
   const outcome = heldResultOutcomeOf(settled);
+  const colleague = heldCallColleagueOf(settled.result);
   const continued = await deps.continueWith({
     source,
     session_id: watch.session_id,
@@ -673,13 +762,15 @@ export const createWatchedRunSettlement = (deps: {
     outcome,
     ...(outcome === 'ran' || outcome === 'failed' ? { result: settled.result } : {}),
     ...(title !== undefined ? { title } : {}),
+    ...(colleague !== undefined ? { colleague } : {}),
     called_at: watch.called_at,
     settled_at: settled.ts,
   }).catch(() => false);
   if (!continued && source.vendor !== MAIL_CHAT_DOOR_VENDOR && deps.reply !== undefined) {
     const { outcome: told, detail } = mailChatRunOutcome(settled);
     try {
-      await deps.reply(watch, mailChatFollowUpText(told, title, detail), source);
+      await deps.reply(watch, colleague !== undefined
+        ? heldResultRecord(outcome, title, colleague) : mailChatFollowUpText(told, title, detail), source);
     } catch (error) {
       console.warn(`[chat] the reply for run ${settled.run_id} was not written`, error);
     }

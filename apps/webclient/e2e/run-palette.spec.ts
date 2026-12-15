@@ -216,6 +216,7 @@ for (const [source, mode] of [['missing', 'choice'], ['salesforce', 'choice'], [
     await page.waitForFunction(() => window.__app?.ready === true);
     await page.locator('[data-recued-recipes-detail="autorun-live-1"] [data-recued-recipes-action="run-defaults"]').click();
     await expect(page.locator('.record-fields-block')).toBeVisible();
+    await page.evaluate(() => window.__app.fireMessage({ type: 'server_heartbeat', ts: Date.now() }));
     const modal = await openContextRecipe(page, 'Follow up with this API contact');
     await expect(modal.locator('[data-var-key="person"]')).toHaveValue('');
     await expect(modal.locator('[data-var-key="email"]')).toHaveValue('');
@@ -672,6 +673,7 @@ test('the Run palette retains a pending toggle through its Automation handoff', 
     `${HARNESS_URL}?run_palette=autorun&hold_rpc=auto_run.update`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
+  await page.evaluate(() => window.__app.fireMessage({ type: 'server_heartbeat', ts: Date.now() }));
   await openGlobalRunPalette(page);
 
   const recipe = page.getByRole('combobox', { name: 'Recipe' });

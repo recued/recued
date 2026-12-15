@@ -7,6 +7,384 @@ checkpoint was cut. One entry per published export; the machine-readable
 provenance for each — source commit, tree, payload digest, and what was omitted
 — lives in `.recued-public-export.json`.
 
+## 26.12.14 — 2026-12-14
+
+1,078 commits since 26.11.29.
+
+AI automations arrive. "Email customer service", in Customer Support / Reply Desk, works each
+customer email as a case in its own Chat and does on its own only what its grid allows, by how much
+the case matters and what the action does; your approvals teach it, and "Wrong call" takes a lesson
+back. A mailbox can reach back as far as you choose, up to all of its mail. Pursuits gain a pace,
+milestones and tasks, and come up when they are due. Yours lends and services your things, Records
+rows keep a history you can undo, tasks and projects track time, and Reception, Calendar and Files
+do more for bookings, intake and sharing. Your AI can read text in a video or a picture on a web
+page, and the web app makes better use of a desktop screen.
+
+### Before you update
+
+- **Update Recued before updating these packs.** The new versions of Browser Toolkit and Customer
+  Support / Reply Desk, and the new Video Frame Text and Browser Image Lines packs, need this
+  release; an older server refuses them and keeps the version it has. Video Frame Text also needs
+  the Tesseract pack, version 5 or later.
+- **Some browser improvements need Browser Bridge 0.0.17.** They include "Save selection to Recued
+  Notes", reading text in a video, saving a video's frame as a picture, more kinds of clicks,
+  scrolls and drags, and waiting until a video has played for a while. Until your Bridge updates,
+  those steps say to update it. Updating Recued does not update your installed Bridge.
+- **Payouts, Stripe refunds, ending a tenancy and Ashby decisions ask every time.** A payout through
+  Stripe Connect, Adyen, Wise or Deel and a refund through Stripe now ask you each time, in your
+  chat too, and "Always allow", "Allow in this chat" and approvals given ahead no longer cover them,
+  so a schedule or trigger that makes one waits for you. So do Rental Book's "End a tenancy" and,
+  with Ashby, moving an application to another stage and starting, approving or changing an offer. A
+  payout or refund can be lifted on its pack's page.
+- **Runs you do not watch ask before an action that may move money.** In a run started by a
+  schedule, an event trigger, an auto-run, a webhook or a form, an operation that looks like it
+  moves money, and whose pack does not say what it does, now asks you every time, whatever you
+  allowed ahead. The money operations of Recued's own Records packs, such as Invoice Book's
+  payments, run as before. If one you trust now asks, give it a lower rank on its pack's page.
+- **Update "Notify on run failure" when Recued offers it.** Recued now reports a run that waited for
+  your approval and never ran as failed, such as when nobody answered. The recipe's new version
+  tells you of those but not of a run you declined; until you update it, declining a run sends you
+  "Run failed".
+- **Your pursuits come up once a week unless you choose otherwise.** Each pursuit now has "How
+  often", and the ones you have start as "Weekly": your morning suggestions offer a step on one, and
+  Close the day asks about one, only once a week has passed. To keep one daily, set its "How often"
+  to "Daily" in Yours.
+- **The hosted app's new controls need this release.** On an older server, most of what this release
+  adds to the web app does not work until you update your server: AI automations, mail history and
+  the new mail actions, a pursuit's new settings, lending, time tracking and Records history, and
+  the new Reception, Calendar and Files tools among them. Bookings shows "Customer unavailable" for
+  a booking linked to a customer until your server is on this release.
+
+### Added
+
+- **AI automations.** A recipe that supports it can now run as an AI automation, whose AI works each
+  new email as a case in its own Chat. The first is "Email customer service" in Customer Support /
+  Reply Desk. On the Automation page, "Switch over" asks where its AI runs, choosing nothing for
+  you, and it starts in rehearsal, where it drafts and asks you before anything goes out. "Switch
+  Auto on" first shows what Auto would let it do; with Auto on, what its grid lets go goes without
+  asking, within limits that start at 10 actions an hour and 50 a day. "Pause its AI" stops it, and
+  "Switch back" returns the recipe to how it ran before.
+- **A grid decides what each AI automation does on its own.** Its AI rates each case Routine,
+  Normal, Important or Critical, and Recued ranks each action, from "Look, draft" to "Pay, delete",
+  by what it does, never by the AI's words. Each cell of the grid is "Auto", "Notify first", "Ask
+  until learned", "Ask every time" or "Not allowed", starting from "Balanced", "Cautious" or
+  "Hands-off". A reply always asks when the email reads as automatic or failed its sender check, or
+  when it promises what your notes do not offer, and an action on another customer's record is
+  refused and the case handed to you.
+- **Notify first.** A cell set to "Notify first" tells you what the AI is about to do and then does
+  it unless you choose "Stop", after a short wait or with Your day or Close the day. Today's
+  "Waiting to go" lists what is about to go, and a newer email from the customer, your own answer or
+  a pause stops a waiting reply.
+- **Approvals teach it, and "Wrong call" takes a lesson back.** Where a cell is "Ask until learned",
+  three approvals of the same action teach the automation to do it on its own for 30 days once Auto
+  is on. The rules it learned are listed on its page and in Contracts, each with "End rule". "Wrong
+  call" on a finished action resets what it learned from it, and "Review this cell" opens the cell
+  that let it through.
+- **Cases you can follow and take over.** A case's Chat shows its rank, its state, what its AI read
+  and what it did. "Take over" stops the AI there and keeps its waiting reply as your draft, and
+  "Hand back" returns the case. Each AI automation's "What it does" explains what decides its
+  actions, "Its log" lists each action, who decided it and why, and Your day or Your week can carry
+  "What your AI automations did". A case that turns Critical tells you at once.
+- **Sales, bookings and hiring.** An email automation answers "Support", "Sales", "Booking" or both.
+  Once you approve, a sales case becomes a task in Recued, a lead in Close or Zoho CRM, or a contact
+  in Pipedrive, and its replies keep within your largest discount and to the prices its price recipe
+  gives; the Shopify and WooCommerce packs add starter price recipes. "Booking" books, moves or
+  cancels appointments on Cal.com, Acuity Scheduling or Calendly at your free times, and "Hiring"
+  answers candidates in Greenhouse or Personio.
+- **Follow-ups, invoice reminders, bills and renewals.** An automation can follow up a reply watch
+  you give it, at most twice, and whoever asks to stop joins your stop list. "Remind clients about
+  unpaid invoices" reminds each client whose Invoice Book invoice is unpaid and reads their replies,
+  so one saying they paid withdraws the reminder waiting to go. "Handle bills and renewals" asks
+  before a subscription renews or a trial ends, and after a bill was due, and drafts a cancellation
+  when you choose "Cancel it". It never pays or cancels anything itself.
+- **Tenants' repairs and rent.** With "Take tenants' requests" on, an email from a tenant on a live
+  Rental Book contract becomes their request: it asks them for what is missing, hands you the
+  repair, and asks you before it emails your contractor for a day. Rent still owing is chased 7 and
+  14 days after it was due, each reminder asking you first.
+- **Replies on YouTube and Discord.** "Answer YouTube comments" and "Answer Discord messages" draft
+  a reply to each new comment on your videos, or message in the Discord channel you choose, and
+  every reply asks you before it is posted. A reply does not post if the question changed or went
+  meanwhile.
+- **Paid documents and Shopify orders.** "Generate paid document" in Paid Document Fulfillment can
+  work each paid order as a case and asks you before sending each document until three approvals
+  teach it that template. "Follow Shopify orders" tells you when an order is cancelled, refunded,
+  not sent in time or disputed, and acts on no order.
+- **Rank a pack's operations, and add checks of your own.** On a pack's page, each operation shows
+  the rank Recued proposes, which you can change. A payout or refund that asks every time can be
+  lifted for payees you paid before, or "while its checks are proven". "Add a check" compares each
+  call with evidence you choose, such as one of the pack's reads, or "A colleague's yes, by email",
+  which waits until one of the people you name approves it from their own address.
+- **Workflows, and what a run made or changed.** A dish can group its runs into workflows, each with
+  its own page of steps and who let each through, and the Automation overview lists open workflows,
+  "Stalled" ones under "Needs you", and "Done". A Records row lists the runs nobody watched that
+  made or changed it, and a run's page in Logs lists the records it made or changed.
+- **"Request a revision" of a chat's proposal.** In Approvals, say what should change, and Recued
+  declines the proposal, keeps your words with it and opens its Chat to ask for a revised one.
+- **Browser approval alerts.** In Settings → Approval & notifications, "Enable on this device" makes
+  that browser alert you when a recipe needs your approval, even with Recued closed.
+- **Choose how far back each mailbox reaches.** Adding a Gmail, Outlook or IMAP mailbox offers "Mail
+  history": 1, 3, 5 or 10 years, or "All mail"; 1 year is the default. Recued brings in the emails
+  it does not hold yet, newest first, and its status reads like "Bringing in mail: back to March
+  2019, about 6 hours left". "Pause" stops before the next email and stays paused, through restarts,
+  until you choose "Resume", while new mail keeps arriving. Mail received after this first read
+  began counts as new and starts your recipes; the older mail it brings in starts none.
+- **Bring in older mail later.** A mailbox's page shows where its mail history starts, and "Bring in
+  older mail" reaches further back with the same choices, as old mail that starts no recipe. Recued
+  keeps each copy until you purge it in Settings → Server → Storage.
+- **Act on your mail from Recued.** In Data → Mail, "All inboxes" shows the Inbox of each Gmail and
+  Outlook mailbox together, and "Snooze conversation" takes a conversation out of the Inbox until
+  the time you choose. Archive Gmail email and work with its labels, file Outlook email with "Move
+  to folder", "Link to project" adds a conversation to a project, and "Add task update" saves a
+  progress update from an email on a task.
+- **Send with a second chance.** With "Give me 20 seconds to undo sending" ticked, the composer
+  holds an approved email for 20 seconds, and "Undo Send" opens it again as a draft. "Edit scheduled
+  email" changes an email waiting to go out. Before you send, the composer lists replies that
+  arrived meanwhile, "Insert available times" puts up to three free times into a reply, and a file
+  from an earlier email in the conversation can be attached.
+- **Be told when mail or a webhook stops arriving.** "Watch sync" on a mailbox's page tells you when
+  its sign-in or sync needs attention. A schedule can "Require recent mailbox sync", and a webhook
+  can "Expect a delivery" by a time, telling you when one is missing.
+- **Choose when each pursuit comes up.** A pursuit in Yours has "How often" ("Daily", "Weekly",
+  "Monthly" or "Off") and "Days of week", and its page says when its next step and evening question
+  can come. "Pause" holds it until a day you pick.
+- **A number to reach, milestones and tasks for a pursuit.** "Working toward" takes the number a
+  pursuit works toward, and with a target date its page shows "Pace": "On track", "Behind" or "Far
+  behind". A "Path" holds its milestones, and your morning suggestions can suggest one for a
+  long-term pursuit. "Add a task for it" adds a task that counts toward it, and "History" keeps what
+  you told Close the day and the tasks you finished.
+- **Your chat looks after your pursuits.** With your approval, your chat can change a pursuit's
+  settings, end a pause, and end a pursuit as "Reached" or "Let go" when you say so. In Today's
+  "Daily stream", "My notes for suggestions" gives your AI notes such as "keep it short, nothing
+  before 8:00".
+- **Your messenger chats know what the app's chat knows.** On Telegram, Slack or Discord, and in
+  email chat, your AI now gets your pursuits, the records and contacts your words name, and what
+  waits for your approval, as in the app's chat, so "Went for a 5k" can count toward your running
+  pursuit. Telegram shows Recued typing while it answers.
+- **Lend, reserve and count your things in Yours.** An asset's Lending section records who has it
+  and when it is due back, and "Reserve" books it for later dates. Assets can list what is "On
+  loan", check which are free for given dates, pass a loan to the next reservation and block dates.
+  A kit's "Check contents" marks each part found or missing, and a return with parts missing can
+  pause its lending. "Equipment inventory" counts the equipment you choose, and "Replace asset"
+  swaps in another asset and lets you move what was linked to the old one.
+- **Service and reading history in Yours.** "Log service" on a vehicle or boiler records the work,
+  its cost, a receipt and, for a vehicle, the odometer, and "Service history" shows the next service
+  due, by date or mileage. A reading such as a Body's weight has "Reading history", and "Mark
+  incorrect" takes a wrong reading out of trends while keeping it.
+- **Recover, merge, link and undo Records rows.** A deleted row can go to "Recently deleted" for 30
+  days. "Review duplicates…" merges rows that share a value, with "Undo merge" for 30 days, and
+  "Related records" links rows across your Records packs. "Change history" lists a row's changes, a
+  change you confirmed can be undone, and the latest CSV import offers "Review undo" for 30 days.
+  "Edit selected rows…" gives one field a new value on several rows after you review them.
+- **Track time on tasks and projects.** A Recued task has "Start timer" and "Stop timer", and "Log
+  time" adds time worked earlier; time can be edited, moved or split until it is billed. Saving time
+  needs Billable Hours, and Today's "Time to review" lists stopped timers whose time is not saved
+  yet. A project totals its "Logged time", can have a "Time budget (hours)" and forecasts the total
+  against it.
+- **Plan a project's dates.** "Replan dates" moves a project's target date and the deadlines of the
+  tasks you choose together, "Compare dates" shows what moved since the dates you agreed, and "Put
+  work on hold" holds a project's reminders until "Resume project work". "Close out project" moves
+  the open tasks you pick to another project and keeps a record of what moved and what stayed.
+- **More for tasks.** A task can have a "Checklist" of up to 30 steps, and moving a deadline past
+  those of tasks that depend on it offers to move theirs too. "Review duplicates" compares a task
+  with a likely match from another task source. "Hand off selected tasks" shares several tasks
+  through one link, where their recipient can report each done, and "Complete with evidence" saves a
+  note and a file with a completion.
+- **Repeating tasks and reminders.** "Reschedule this and following" moves a repeating task from the
+  current occurrence, "Undo completion" reopens its latest completion, and "Undo date changes"
+  restores due dates changed together. A reminder can ring "Before the task deadline" and move with
+  it, and one that has rung offers "Create follow-up task".
+- **Notes from Markdown folders, and checklists that become tasks.** "Import Markdown folder" turns
+  a folder of Markdown files into notes and keeps the links between them, and importing it again
+  matches renamed files to their notes. "Track as tasks" makes tasks from the checklist items you
+  pick. "Version history" compares a note with its last 10 saved versions and restores one, "Share a
+  copy" makes a link to a copy you review first, and a note or a project can keep saved files. A
+  deleted task or note goes to "Recently deleted" in Data, and "Resolve note draft" settles a draft
+  whose note changed since you started it.
+- **Booking links: available times, waitlists and teams.** A scheduling link can hide times that
+  overlap Recued's own calendar or a booking you confirmed from it, and "Special hours" closes a
+  date or changes its hours. "Enable waitlist" lets a visitor who finds no time join a waitlist, and
+  "Offer a time" holds a time for the first one who fits. A "Pre-appointment form" sends each new
+  booking one of your intake forms. "Set up booking team" offers a time when one of up to 8
+  teammates is free and assigns one when you confirm.
+- **Session sign-ups and availability polls.** Reception's "Session sign-ups" turns an upcoming
+  event in your calendar into a public page with up to 200 seats, a waitlist when it is full and a
+  roster to check guests in. "Availability polls" asks up to 20 guests, each by a private link,
+  which of 2 to 5 times suit them. Recued emails nobody: you share each link.
+- **Intake forms do more.** A form can send each request type somewhere different once you approve
+  it, such as a task, a booking or a contact. "Requested items" takes rows of items and quantities,
+  a visitor can add details after submitting, and a "Reply deadline" puts the requests waiting for
+  your answer under Reception's "Replies due", and on Today when they are overdue.
+- **Collect client documents.** A Client Document Intake request offers "Share checklist…": one link
+  where your client uploads the missing items, each waiting for you to "Mark received". "Expiring
+  documents" lists items running out, and "Repeat monthly…" prepares a client's documents to collect
+  each month. Recued never emails your client.
+- **Customer jobs.** An account's "Open work" lists its jobs that still need something, with each
+  one's next step. "Start project" makes a project for released work, a completion request can
+  attach files the customer downloads, and "Bill in two stages" splits a quote into a deposit and a
+  balance in Invoice Book. "Request a purchase…" sends an approver a private link to approve a
+  supplier's quote, and Job Status Board's "Edit details…" corrects a job.
+- **Calendar feeds, imports, invitations and weekly events.** "Calendar feed", in Connections →
+  Calendar, subscribes to a published iCalendar link, read-only, and "Import events" adds events
+  from a .ics file to Recued's own calendar. "Needs reply" lists the Google and Outlook invitations
+  you have not answered. "Repeat weekly" makes a new event a weekly series, which can be changed,
+  skipped or ended from one occurrence on.
+- **Share your busy times, and reschedule with a poll.** "Share busy times…" makes a link that shows
+  your next four weeks as "Busy" blocks with no titles or guests, and "Reschedule with a poll" asks
+  a Google meeting's guests to pick a new time before you move it.
+- **Events linked to your work.** "Block time around event" adds busy time before or after an
+  appointment, such as for travel, that moves with it after you review it. A recurring meeting can
+  keep one "Meeting notes" note and shows "Open follow-ups from earlier meetings", and "Schedule a
+  follow-up prompt" runs a request after an event ends.
+- **Share files with a link, and work with their versions.** "Share selected files" puts up to 100
+  saved files behind one link, for up to 30 days, and a single file's link can be for one recipient,
+  who enters a code Recued emails them. "Active download links" lists the live links and their
+  downloads. "Request a new version" makes an upload link for a file, "Compare versions" shows the
+  text that changed between two versions, an email attachment can be saved as a file's new version,
+  and "Make PDF searchable" adds a searchable version of a scanned PDF, read on your server.
+- **Run a recipe on several items at once.** Select up to 25 saved files, Records rows or form
+  responses and choose the recipe to run, and the batch runs it for each in turn, each asking as a
+  run you start would.
+- **Contacts.** "Log interaction" records a phone call or a visit on a contact's activity.
+  "Recipient groups", under "More", keeps groups of up to 100 contacts to email together, and "Pause
+  automated email" on an address skips email to it from runs you did not start.
+- **More in Chat.** "Read only for this message" lets Chat look things up without changing anything,
+  "Revise question" starts a new Chat from a question you sent, and "Changes" lists what a
+  conversation changed. "Save draft" keeps what you typed on your server, to resume on another
+  device. A PDF in Google Drive, OneDrive, SharePoint, Dropbox or Box offers "Ask about this file".
+- **Schedules and runs.** "Run on a schedule" offers the first or last working day of each month,
+  skipping the closed dates you list, "Pause until…" pauses a recurring schedule, and "Skip next
+  run" skips one run. "Keep run" keeps a run through every clean-up, a run refused before it began
+  offers "Prepare retry", and "Compare runs" sets a run beside an earlier successful run of its
+  recipe. A trigger on CRM deals offers "Trace next change" and "Pause for a deal".
+- **Dishes, AI models and Kitchen.** "Dish groups" sets a value once for several dishes. In Settings
+  → AI / Models, "Compare models on a saved recipe case" runs one AI step on two of your models side
+  by side, and "What used my AI budget?" shows today's tokens by kind of work. In Kitchen, a new
+  step can go where you choose, "Move…" moves a step, and a failed run can become a recipe test.
+- **Monthly retainers in Billable Hours.** "Monthly retainers", on the pack's Use tab, keeps each
+  engagement's included hours and overage rate and shows a month's hours used and left. "Close
+  month…" puts any overage in Invoice Book as a pending item, billing a retainer month the usual way
+  is refused, and Today's "Client retainers" says when use reaches your reminder level.
+- **Recover one note or file from a backup.** In Settings → Backup & Recovery, "Recover one item"
+  opens a backup with its recovery key and recovers a note or a saved file as a new one, leaving
+  everything else as it is.
+- **Use the web app on your devices.** On a phone where the web app is installed, share a photo or
+  PDF of up to 64 MiB to it and save it to Files, or a link or text to save as a note or add to one.
+  A saved file or a calendar event can be kept on a device for offline use, and "Browser reminders"
+  gives timed reminders on that device while Recued is closed.
+- **Read text in videos and pictures on web pages.** The new Video Frame Text pack reads words drawn
+  into a video, from the frame on screen or from up to ten frames of a paused video. The new Browser
+  Image Lines pack's "Read a line in a browser image" finds the line beside a label you name in a
+  picture: Tesseract on your server finds it, and only that line goes to your vision model. Both
+  need "Allow screenshots" in the Browser Bridge.
+- **Save screenshots and files from web pages.** Browser Toolkit's "Save a screenshot of a web page"
+  saves the page, one element, or a paused video's frame to your files with the name you give. A
+  large file saved from a web page downloads faster when its site allows it.
+- **More your AI can do in web pages, with Browser Bridge 0.0.17.** It can triple-click, middle- and
+  right-click, turn the mouse wheel or drag with keys held, and drag between two points inside one
+  element, such as to select text. Table and list reads say more about the whole table or list.
+- **Save a selection to your notes.** With Browser Bridge 0.0.17, "Save selection to Recued Notes"
+  in Chrome's menu for selected text sends it, with the page's title and address, to your server,
+  and your Recued web app opens to put it in a note.
+
+### Changed
+
+- **Your morning suggestions offer steps only where they are due.** Up to two pursuits a morning get
+  a step, each at its own time in a free part of the day, and each step says why it is due, such as
+  "8 days since your last session". After a bad night they suggest a lighter day, and after a no
+  about the thing itself, such as "I hated it", they suggest something else.
+- **Close the day asks about your pursuits and records more of what you say.** What you say about a
+  pursuit is recorded toward it, and on or after its target date the evening asks "How did it go?".
+  Something you did on another day, such as "I ran the race on Sunday", is recorded on that day, and
+  a task you finished before it was due is ticked off.
+- **AI apps see a title for every Recued tool, and whether it only reads.** Each tool Recued offers
+  an AI app now has a title, such as "Search your contacts", and says whether it only reads; every
+  other tool says it may change things. AI apps are no longer offered the scheduled prompts' tools,
+  which refused every call from an app.
+- **A changed tool on an MCP connection waits for your review.** When the MCP server behind a
+  connection changes a tool's inputs, a step that calls it stops and says to review it, and "Review
+  changed tools" in Settings → Connections lists what changed and the recipes that use it.
+- **Mailboxes catch up with far less reading.** After the server was off for a week or so, a Gmail
+  or Outlook mailbox compares what changed with Recued's copies instead of reading every email
+  again, and Outlook's first read downloads each email once instead of twice. An email you deleted
+  in Gmail or Outlook while Recued was off is now deleted from Recued too.
+- **Accepting an invitation checks your schedule first.** "Accept" first checks your other events
+  and confirmed bookings, and when something overlaps, "Review before accepting" shows it before the
+  organizer hears anything.
+- **A task waits on the commitments linked to it.** A task with a linked commitment shows "Waiting
+  on" it, in Tasks and Today, until the commitment is fulfilled.
+- **"Pull hours into pending items" opens a review first.** Running it from Packs opens "Review
+  hours before billing", where you choose an engagement and dates and tick the hours to bill.
+- **Paid documents' AI drafts are the body alone.** In Paid Document Fulfillment, your template
+  gives the title, heading, recipient and date, and the AI drafts only the body, with no sign-off
+  and nothing in brackets to fill in. Update the pack when Recued offers it.
+- **A watched folder can move.** "Change folder path" on a watched folder points it at a new path,
+  after a preview.
+- **The web app makes better use of a desktop.** Today, Mail, Calendar, Data's lists, Records,
+  Memory, Files, Logs, Automation, Packs, Stats and Kitchen now use the width: details sit beside
+  their list, filters fold under "Filters" and other tools under each page's actions menu, and
+  toolbars and the buttons that act stay in view as you scroll. Kitchen's recipe editor keeps its
+  outline and Steps toolbar in reach, and choosing a step, or where to add one, is a search.
+- **Lists on a phone keep your place.** Contacts, Projects, Bookings, Records, Files, Packs and the
+  other lists keep their paging and main actions within reach, and coming back from a row, with the
+  page's Back or the browser's, returns you to the same filtered page and row. On a phone, Today
+  opens with "Attention" shortcuts to due reminders and ready drafts.
+- **Some controls have new names.** In Logs' list of active work, "Kill" is now "Stop run", or "Stop
+  waiting" for a call still queued, and "Promote" is "Move to front". A commitment's "Done" and
+  "Cancel" read "Mark fulfilled", or "Acknowledge" for a renewal, and "Cancel commitment". Pairing's
+  "I have a recovery key" and "Make a new one" read "Use a recovery key" and "Create a recovery
+  key".
+- **Testing a recipe in Kitchen.** On a desktop, "Tests & releases" leads to trying a recipe for
+  real, saved tests, capturing a run and reviewed releases. A failed check shows what it expected
+  beside what the last run produced and links to the step that changed, and failures come first.
+- **Run reviews and results.** In Approvals, "Run reviews" is a table of each run's outcome and
+  operations that "Outcome" can narrow to the runs that need checking, and a run's review in Logs
+  leads with what to do next. The Run a Recipe dialog keeps its "Run", "Schedule" and "Trigger" tabs
+  in place, and "View result" or "View error" brings a result out of view into sight.
+
+### Fixed
+
+- **Text from outside is sent as written.** When a recipe passed outside text, such as a customer's
+  email, a vendor's answer or your AI's output, to a connected service, any `{{…}}` in it was filled
+  in from the run's own settings and earlier steps before it was sent. It now goes as it was
+  written, a `{{…}}` you type in chat or an AI app is no longer erased, and some Stripe, CircleCI
+  and Elasticsearch operations reach the right address again.
+- **Close the day records your evening after one question.** When your reply left items out, it
+  asked about them and did nothing else until you answered, so some evenings were never recorded. It
+  now asks once, does anything else you asked straight away, and records the day from your answer. A
+  closed day no longer comes back to be closed again.
+- **Your day and Your week keep their AI suggestions.** They could come without them when your
+  server came back after their time, when your AI took over 3 minutes to answer, or when your AI
+  service was briefly paused. A meeting whose place is "Online" or "Zoom" is no longer taken as a
+  place to travel from, and on Today the day's "Suggestions" are at the top again, as before
+  26.11.26.
+- **A slow AI answer is no longer cut off after 5 minutes.** In Chat, Telegram, Slack, Discord and
+  email chat, a reply your AI took longer than 5 minutes to give failed. Recued now waits for it,
+  and "Stop" ends it at once.
+- **Messenger and email chats hide addresses from your AI.** Telegram, Slack, Discord and email chat
+  sent your AI email addresses and names as written, where the app's chat puts stand-ins in their
+  place. They now use stand-ins too, and your answer has the real ones.
+- **Answers you send by email are read in full.** An approval, a reminder or Close the day answered
+  by email could lose your answer when you typed it in Outlook below the quoted message, or above a
+  phone's footer or a signature.
+- **Gmail no longer stores an email's attachments again each time it reads the email again.** A
+  catch-up, a restart or a label change saved each attachment as a new file beside the old one, and
+  started recipes waiting for received files again.
+- **Mailboxes recover on their own.** A mailbox whose sign-in failed as Recued started is tried
+  again, waiting longer each time, instead of only at the next restart. An IMAP server that turned a
+  sign-in away because it was busy no longer marks the sign-in as expired, and an IMAP folder its
+  server renumbered while Recued was off is no longer read again in full and stored twice.
+- **A connection call that succeeds with no content no longer reads as failed.** A service that
+  answered "204 No Content" while naming JSON as its content type made a call that worked show as
+  failed.
+- **Re-adding a Records pack you already have is no longer refused.** Adding a bundled Records pack
+  again from Packs was refused as "changed since it was reviewed".
+- **"Find a time" suggests times on busy days.** On a date with more than 12 events it suggested
+  nothing; it now looks through up to 200 events in each calendar for that date.
+- **Smaller fixes in the web app.** A failed install from Discover says so instead of looking as if
+  nothing happened, the Automation page keeps the keyboard focus when an event trigger runs, a
+  Reception link started from a template reads as a new link, and Kitchen marks a recipe test's
+  invalid JSON on a desktop.
+
 ## 26.11.29 — 2026-11-29
 
 46 commits since 26.11.28.

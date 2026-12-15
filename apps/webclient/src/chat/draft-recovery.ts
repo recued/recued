@@ -1,6 +1,6 @@
 import { copySelectedRecords } from './selected-records.js';
 import type { PreparedRecordLink } from '../data/record-link-insert.js';
-import type { ChatMessageAttachment, ChatModelSourceId } from '@recued/contracts';
+import type { ChatMessageAttachment, ChatModelSourceId, ConnectedPdfContext } from '@recued/contracts';
 import type { ChatReplyDraft } from './quoted-replies.js';
 import type { ChatAssetContext } from './asset-context.js';
 import type { SelectedContactContext } from '../contacts/contact-context.js';
@@ -20,12 +20,15 @@ export interface ChatComposerRecoveryDraft {
   readonly text: string;
   readonly protected: boolean;
   readonly modelSourceId: ChatModelSourceId | null;
+  readonly readOnly?: boolean;
+  readonly revisionOfPlanId?: string;
   readonly replyTo?: ChatReplyDraft;
   readonly attachments?: ChatMessageAttachment[];
   readonly interruptedUploads?: readonly ChatInterruptedUpload[];
   readonly assetContext?: ChatAssetContext;
   readonly contactContext?: SelectedContactContext;
   readonly calendarContext?: SelectedCalendarEventContext;
+  readonly connectedPdfContext?: ConnectedPdfContext;
   readonly selectedRecords?: readonly PreparedRecordLink[];
 }
 
@@ -39,10 +42,12 @@ export interface ChatRouteRecoveryDraft extends ChatComposerRecoveryDraft {
 
 export const hasComposerRecoveryDraft = (draft: ChatComposerRecoveryDraft): boolean =>
   draft.text.trim().length > 0 || draft.replyTo !== undefined || (draft.attachments?.length ?? 0) > 0
-  || (draft.interruptedUploads?.length ?? 0) > 0 || draft.assetContext !== undefined || draft.contactContext !== undefined || draft.calendarContext !== undefined || (draft.selectedRecords?.length ?? 0) > 0;
+  || (draft.interruptedUploads?.length ?? 0) > 0 || draft.assetContext !== undefined || draft.contactContext !== undefined || draft.calendarContext !== undefined || draft.connectedPdfContext !== undefined || (draft.selectedRecords?.length ?? 0) > 0;
 
 export const copyComposerRecoveryDraft = (draft: ChatComposerRecoveryDraft): ChatComposerRecoveryDraft => ({
   text: draft.text, protected: draft.protected, modelSourceId: draft.modelSourceId,
+  ...(draft.readOnly !== undefined ? { readOnly: draft.readOnly } : {}),
+  ...(draft.revisionOfPlanId ? { revisionOfPlanId: draft.revisionOfPlanId } : {}),
   ...(draft.replyTo ? { replyTo: { ...draft.replyTo,
     ...(draft.replyTo.preview ? { preview: { ...draft.replyTo.preview } } : {}) } } : {}),
   ...(draft.attachments?.length ? { attachments: draft.attachments.map(file => ({ ...file })) } : {}),
@@ -51,6 +56,7 @@ export const copyComposerRecoveryDraft = (draft: ChatComposerRecoveryDraft): Cha
   ...(draft.contactContext ? { contactContext: { ...draft.contactContext } } : {}),
   ...(draft.selectedRecords?.length ? { selectedRecords: copySelectedRecords(draft.selectedRecords) } : {}),
   ...(draft.calendarContext ? { calendarContext: { ...draft.calendarContext } } : {}),
+  ...(draft.connectedPdfContext ? { connectedPdfContext: { ...draft.connectedPdfContext } } : {}),
 });
 
 /** The recovery form owns the unload guard after Chat has been disposed. */
@@ -61,6 +67,7 @@ export const hasProtectedChatRecoveryDraft = (draft: ChatRouteRecoveryDraft | un
     || composer.assetContext !== undefined
     || composer.contactContext !== undefined
     || composer.calendarContext !== undefined
+    || composer.connectedPdfContext !== undefined
     || (composer.selectedRecords?.length ?? 0) > 0
     || (composer.protected && composer.text.trim().length > 0);
   return draft !== undefined && (protectedWork(draft)

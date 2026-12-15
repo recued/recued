@@ -3,13 +3,17 @@ import { bootstrapAutomationRoute } from '../../src/automation/bootstrap-automat
 import { selectTriggerEvent, selectRecurringScheduleTick } from '../../../../backend/server/src/automation-start-decisions.js';
 import { createAutoRunScheduler } from '@recued/scheduler';
 import type { Conn, ServerRpcRegistry, RehearsalView, RehearsalTarget, RehearsalConfiguration, RehearsalDocument,
-  RehearsalMutation, RehearsalComparison, RehearsalReview, RehearsalSave, RehearsalActivate, EventTrigger } from '@recued/contracts';
+  RehearsalMutation, RehearsalComparison, RehearsalReview, RehearsalSave, RehearsalActivate, EventTrigger,
+  AutomationDealPause, AutomationDealPauseStart, AutomationTraceStart, AutomationTraceView } from '@recued/contracts';
 import type { WarehouseEvent } from '@recued/warehouse-events';
 const query = new URLSearchParams(location.search), scenario = query.get('scenario'), storageKey = 'automation-rehearsal-fixture';
 const kind = query.get('kind') === 'schedule' ? 'schedule' : query.get('kind') === 'timer' ? 'timer' : 'trigger';
 const target: RehearsalTarget = { kind, id: kind === 'timer' ? 'fixture-dish' : 'fixture-' + kind }, instant = Date.parse('2026-10-19T00:10:00Z');
+const deal = { id: 'hubspot_deal_business_123', title: 'Acme renewal', source: 'Business CRM' };
 const initialConfiguration = (): RehearsalConfiguration => kind === 'trigger'
-  ? { kind, enabled: false, pattern: 'data.task.main.task.created', filter: { 'record.status': 'ready' }, fields: null, watch_interval_ms: null }
+  ? scenario === 'crm-trace'
+    ? { kind, enabled: true, pattern: 'data.connection.api.hubspot.deal.business.deal.updated', filter: { 'record.stage': 'qualified' }, fields: ['stage'], watch_interval_ms: null }
+    : { kind, enabled: false, pattern: 'data.task.main.task.created', filter: { 'record.status': 'ready' }, fields: null, watch_interval_ms: null }
   : kind === 'schedule' ? { kind, enabled: false, cron_expression: '*/5 * * * *', missed_policy: 'skip' } : { kind, enabled: false, reset_circuit: false };
 const document = (): RehearsalDocument => ({ title: 'Saved automation scenarios', candidate: { ...initialConfiguration(), enabled: true }, cases: [
   { id: 'selected', name: 'Selected event or clock', expected: 'start', input: kind === 'trigger' ? { kind: 'event', source_ready: true, chat_mail: false,
@@ -21,7 +25,7 @@ const initial = (): RehearsalView => ({ target, label: 'Fixture automation', sup
   time_zone: 'UTC', interval_ms: kind === 'timer' ? 300_000 : null, current: initialConfiguration(), revision: query.has('seed') ? 1 : 0,
   live_digest: 'basis-1', draft: query.has('seed') ? { revision: 1, digest: 'draft-1', base_digest: 'basis-1', created_at: Date.now(), document: document() } : null,
   drafts: query.has('seed') ? [{ revision: 1, title: 'Saved automation scenarios', created_at: Date.now() }] : [], qualification: null, history: [] });
-interface Fixture { view: RehearsalView; applied: number; calls: Array<{ method: string; args: unknown }>; receipts: Record<string, RehearsalMutation>; deletions?: Record<string, { revision: number }> }
+interface Fixture { cancelled?: boolean; view: RehearsalView; applied: number; calls: Array<{ method: string; args: unknown }>; receipts: Record<string, RehearsalMutation>; deletions?: Record<string, { revision: number }>; dealPauses?: AutomationDealPause[] }
 const state: Fixture = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null') ?? { view: initial(), applied: 0, calls: [], receipts: {} };
 const clone = <T>(value: T): T => structuredClone(value), persist = () => sessionStorage.setItem(storageKey, JSON.stringify(state));
 const trigger = (configuration = state.view.current): EventTrigger => ({ trigger_id: target.id, recipe_id: 'fixture-recipe', publisher_id: 'core', dish_id: 'fixture-dish',
@@ -60,8 +64,50 @@ const compare = (): RehearsalComparison => {
     coverage: ['Scenario selection only. No provider, recipe, live cursor or queue was invoked.'] };
 };
 let review: RehearsalReview | null = null;
+let trace: AutomationTraceView | null = null;
+addEventListener('trace-deal-change', event => {
+  if (!trace || trace.decision.state !== 'waiting') return;
+  const qualifies = (event as CustomEvent<boolean>).detail;
+  const record = { stage: qualifies ? 'qualified' : 'lead', amount: 250 };
+  const prev = { stage: 'lead', amount: qualifies ? 250 : 200 };
+  const changed_fields = [qualifies ? 'stage' : 'amount'];
+  const paused = qualifies && state.dealPauses?.some(row => row.deal.id === trace?.deal.id && row.resume_at > Date.now());
+  trace.decision = paused ? { state: 'skipped', reason: 'deal_paused' } : qualifies ? { state: 'started', run_id: 'fixture-crm-run' }
+    : { state: 'skipped', reason: 'changed_fields', fields: ['stage'] };
+  trace.event = { kind: 'updated', at: instant, changed_fields };
+  trace.scenario = { id: trace.id, name: 'Captured change · Acme renewal', expected: qualifies ? 'start' : 'skip',
+    input: { kind: 'event', source_ready: true, chat_mail: false, event: {
+      platform: 'connection.api.hubspot.deal', slug: 'business', entity_type: 'deal', event_kind: 'updated',
+      record_id: deal.id, at: instant, record, prev, changed_fields,
+    } } };
+});
 const call: Conn<ServerRpcRegistry> = async (method: keyof ServerRpcRegistry, raw?: unknown) => {
   const args = clone(raw); state.calls.push({ method, args }); persist();
+  if (method === 'automation.trace.search') {
+    const input = args as { query: string };
+    return { deals: deal.title.toLowerCase().includes(input.query.toLowerCase()) ? [deal] : [] } as never;
+  }
+  if (method === 'automation.deal_pauses.list') return { pauses: (state.dealPauses ?? []).filter(row => row.resume_at > Date.now()) } as never;
+  if (method === 'automation.deal_pauses.start') {
+    const input = args as AutomationDealPauseStart;
+    const pauses = state.dealPauses ??= [];
+    pauses.push({ pause_id: input.request_id, resume_at: input.resume_at, deal });
+    persist();
+    return { pauses: clone(pauses) } as never;
+  }
+  if (method === 'automation.deal_pauses.resume') {
+    state.dealPauses = (state.dealPauses ?? []).filter(row => row.pause_id !== (args as { pause_id: string }).pause_id);
+    persist();
+    return { pauses: clone(state.dealPauses) } as never;
+  }
+  if (method === 'automation.trace.get') return clone(trace) as never;
+  if (method === 'automation.trace.start') {
+    const input = args as AutomationTraceStart;
+    trace = { id: input.request_id, trigger_id: input.trigger_id, deal, observe_until: Date.now() + (input.window === '8h' ? 28_800_000 : 1_800_000),
+      decision: { state: 'waiting' } };
+    return clone(trace) as never;
+  }
+  if (method === 'automation.trace.clear') { trace = null; return { cleared: true } as never; }
   if (method === 'automation.rehearsal.get') {
     if (scenario === 'slow-reload' && state.calls.filter(item => item.method === method).length > 1) await new Promise<void>(resolve => addEventListener('finish-rehearsal', () => resolve(), { once: true }));
     const selected = (args as { draft_revision?: number }).draft_revision;
@@ -96,6 +142,11 @@ const call: Conn<ServerRpcRegistry> = async (method: keyof ServerRpcRegistry, ra
   }
   if (method === 'automation.rehearsal.activate') {
     const input = args as RehearsalActivate; if (state.receipts[input.request_id]) return clone(state.receipts[input.request_id]) as never;
+    // D-410 ruling 17 — the owner cancelled the warning before it (an AI automation's records would start the rule's
+    // recipe): the call ends as the caller's own abort, and nothing reached the server.
+    if (scenario === 'cancelled-activation' && !state.cancelled) {
+      state.cancelled = true; persist(); throw Object.assign(new Error('Nothing was changed.'), { code: 'aborted' });
+    }
     state.view.current = clone(state.view.draft!.document.candidate); if (state.view.current.kind === 'timer') state.view.current.reset_circuit = false;
     state.applied++; state.view.revision++; state.view.live_digest = 'basis-' + state.view.revision; state.view.qualification = null;
     const activated = { sequence: state.applied, at: Date.now(), configuration: clone(state.view.current), refresh_confirmed: true as const,

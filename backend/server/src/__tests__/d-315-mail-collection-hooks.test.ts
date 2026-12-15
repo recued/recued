@@ -84,7 +84,8 @@ const start = async (
   const instances = createInstanceStore({ db });
   instances.upsert({
     platform: 'mail', slug: 'work', adapter_type: 'imap',
-    config: {}, caps: {} as never, auth_state: 'healthy', last_synced_at: null,
+    // D-413 slice 5 — an older mailbox's row may hold a retention: it keeps it, unread (§3.6).
+    config: { retention_days: retentionDays }, caps: {} as never, auth_state: 'healthy', last_synced_at: null,
   });
   let sync: ProviderSyncCallback | null = null;
   const provider: MailProvider = {
@@ -116,7 +117,7 @@ const start = async (
     bus: createWarehouseEventBus(),
     slug: 'work',
     provider,
-    config: () => ({ backfill_days: 30, retention_days: retentionDays, quota_bytes: 1024 * 1024 }),
+    config: () => ({ backfill_days: 30, quota_bytes: 1024 * 1024 }),
     instances,
     now: () => NOW,
     onMessageUpserted: (msg, ctx) => {
@@ -368,14 +369,18 @@ describe('every path that removes a row reaches its hook (ruling 29)', () => {
     }
   });
 
-  it('retention', async () => {
+  it('a purge by date; retention, which since D-413 slice 5 removes nothing', async () => {
     const h = await start(
       [message('old', { received_at: NOW - 40 * DAY }), message('new', { received_at: NOW - DAY })],
       30,
     );
     try {
       const oldId = h.upserts.find(({ msg }) => msg.source_id === 'old')!.ctx.record_id;
-      const result = await h.collection.runRetention();
+      // A 30-day retention on the row: nothing goes by it.
+      expect(await h.collection.runRetention()).toMatchObject({ pruned_count: 0, skipped_reason: 'retention_disabled' });
+      expect(h.removed).toEqual([]);
+      // The owner's purge by date, in Storage, is how old mail goes now (D-403), and it reaches the hook.
+      const result = await h.collection.pruneBefore(NOW - 30 * DAY);
       expect(result.pruned_count).toBe(1);
       expect(h.removed).toEqual([{ slug: 'work', ids: [oldId] }]);
     } finally {
@@ -551,22 +556,34 @@ describe('a first backfill that failed (D-124, §5)', () => {
   });
 });
 
-describe('news is mail inside the mailbox’s retention too (§5)', () => {
+describe('news is mail inside the mailbox’s backfill window (§5)', () => {
   const ctx = { first_seen: true, backfill_complete: true, backfill_days: 30 } as const;
 
-  it('mail older than the mailbox keeps was pruned: found again, it is old mail', () => {
+  it('D-413 slice 5 — no retention bounds it: nothing deletes mail by age, and a copy found again after a purge is relisted', () => {
     const tenDaysOld = message('m1', { received_at: NOW - 10 * DAY });
     expect(mailMayTrigger(tenDaysOld, ctx, NOW)).toBe(true);
-    expect(mailMayTrigger(tenDaysOld, { ...ctx, retention_days: 7 }, NOW)).toBe(false);
-    expect(mailMayTrigger(tenDaysOld, { ...ctx, retention_days: 365 }, NOW)).toBe(true);
-    expect(mailMayTrigger(message('m2', { received_at: NOW - DAY }), { ...ctx, retention_days: 7 }, NOW)).toBe(true);
+    // A mailbox row that still holds a retention keeps it, unread (§3.6).
+    expect(mailMayTrigger(tenDaysOld, { ...ctx, retention_days: 7 } as typeof ctx, NOW)).toBe(true);
+    // Outside the backfill window: old mail.
+    expect(mailMayTrigger(message('m2', { received_at: NOW - 31 * DAY }), ctx, NOW)).toBe(false);
   });
 
-  it('the hooks are told how long the mailbox keeps mail', async () => {
+  it('D-413 ruling 5 — mail received after the first read began is news while the read runs', () => {
+    const during = { ...ctx, backfill_complete: false };
+    expect(mailMayTrigger(message('m1'), during, NOW)).toBe(false);
+    expect(mailMayTrigger(message('m1'), { ...during, received_during_first_read: true }, NOW)).toBe(true);
+    // Still a first sighting, and still inside the window.
+    expect(mailMayTrigger(message('m1'), { ...during, first_seen: false, received_during_first_read: true }, NOW)).toBe(false);
+    expect(mailMayTrigger(message('m2', { received_at: NOW - 40 * DAY }), { ...during, received_during_first_read: true }, NOW)).toBe(false);
+  });
+
+  it('D-413 slice 5 — the hooks are told the backfill window, and no retention, though the row holds one', async () => {
     const h = await start([message('m1')], 90);
     try {
-      expect(h.stored[0]?.ctx).toMatchObject({ backfill_days: 30, retention_days: 90 });
-      expect(h.upserts[0]?.ctx).toMatchObject({ backfill_days: 30, retention_days: 90 });
+      expect(h.stored[0]?.ctx).toMatchObject({ backfill_days: 30 });
+      expect(h.stored[0]?.ctx).not.toHaveProperty('retention_days');
+      expect(h.upserts[0]?.ctx).toMatchObject({ backfill_days: 30 });
+      expect(h.upserts[0]?.ctx).not.toHaveProperty('retention_days');
     } finally {
       await h.collection.sync.stop();
     }

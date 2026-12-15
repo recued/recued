@@ -26,6 +26,41 @@ const run = (pages: BrowserCollectPage[], change: Record<string, unknown> = {}, 
 };
 
 describe('browser collection over fresh cleaned pages', () => {
+  it('assigns a field from the closest matching previous sibling under the same parent', async () => {
+    const html = '<iframe data-recued-structural-only data-recued-structure-incomplete></iframe>'
+      + '<section><div><h2 class="tier">Premium</h2></div>' + row('P1')
+      + '<div><h2 class="tier">Economy</h2></div><p>Catalog note</p>' + row('E1') + row('E2') + '</section>'
+      + '<section>' + row('Unassigned') + '<div><h2 class="tier">Clearance</h2></div>' + row('C1') + '</section>';
+    const snapshot = { ...page(1, html), structure_complete: false, structure_scoped: true, structure_root: '1,1,1,1' };
+    const options = { max_pages: 1, next: undefined, fields: {
+      tier: { selector: ':scope > .tier', from: 'preceding_sibling', required: false }, name: '.name',
+    } };
+    const result = await run([snapshot], options).result;
+    expect(result).toMatchObject({ complete: true, count: 5 });
+    expect(result.records.map(record => record.values)).toEqual([
+      { tier: 'Premium', name: 'P1' }, { tier: 'Economy', name: 'E1' }, { tier: 'Economy', name: 'E2' },
+      { tier: null, name: 'Unassigned' }, { tier: 'Clearance', name: 'C1' },
+    ]);
+    const incomplete = { ...snapshot, html: snapshot.html.replace('<p>Catalog note', '<p data-recued-structure-incomplete>Catalog note') };
+    expect(await run([incomplete], options).result).toMatchObject({
+      complete: false, count: 0, structural_failure: { cause: 'target_subtree_incomplete' },
+    });
+  });
+
+  it('collects the selected input’s observed bounds and stops if a required bound is missing', async () => {
+    const limits = {
+      items: '#travel-date', next: undefined, max_pages: 1,
+      fields: { minimum: { selector: ':scope', attribute: 'min' }, maximum: { selector: ':scope', attribute: 'max' } },
+    };
+    const html = '<input id="travel-date" type="date" min="2027-05-01" max="2027-05-31">'
+      + '<input id="other-date" type="date" min="2027-06-01" max="2027-07-31">';
+    const result = await run([page(1, html)], limits).result;
+    expect(result).toMatchObject({ count: 1, complete: true,
+      records: [{ values: { minimum: '2027-05-01', maximum: '2027-05-31' } }] });
+    const missing = await run([page(1, html.replace(' max="2027-05-31"', ''))], limits).result;
+    expect(missing).toMatchObject({ count: 0, complete: false, stop_reason: 'missing_field:maximum' });
+  });
+
   it('returns an executable one-click recovery for an observed same-address Next without following it', async () => {
     const { result, navigate, read } = run([page(1, row('Ada') + '<a href="#page2" aria-label="Next page">Next →</a>')], { next: { text: 'Next page' } });
     const out = await result;
@@ -80,6 +115,23 @@ describe('browser collection over fresh cleaned pages', () => {
     expect(await pending.result).toMatchObject({ complete: false, stop_reason: 'page_loading', count: 1,
       records: [{ values: { name: 'Ada' } }] });
     expect(pending.navigate).not.toHaveBeenCalled();
+  });
+
+  it('returns bounded text from the same ready terminal snapshot without another browser read', async () => {
+    const first = { ...page(1, '<h1>First window</h1>' + row('Ada') + next(2)), loading: false };
+    const last = { ...page(2, '<h1>Current directory</h1><p>Available entries: 2</p><p>' + 'Long '.repeat(40) + '</p>'
+      + row('Grace') + '<p>Last page of results.</p>'), loading: false };
+    const { result, read, navigate } = run([first, last]);
+    const completed = await result;
+    expect(completed).toMatchObject({ complete: true, stop_reason: 'next_not_found',
+      terminal_view: { opening_text: expect.arrayContaining(['# Current directory', 'Available entries: 2']),
+        closing_text: expect.arrayContaining(['Last page of results.']) } });
+    expect(JSON.stringify(completed.terminal_view)).not.toContain('First window');
+    expect(JSON.stringify(completed.terminal_view)).not.toContain('Long');
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect((await run([first, last], { max_pages: 1 }).result).terminal_view).toBeUndefined();
+    expect((await run([first, { ...last, loading: true }]).result).terminal_view).toBeUndefined();
   });
 
   // 2026-11-21 (D-402, benchmark task I, live) — a page read while it still loads, showing no Next link, is read again once the

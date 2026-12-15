@@ -71,6 +71,29 @@ export const CONFIG_EDITOR_NAME_ATTR = 'data-recued-config-editor-name';
 export const CONFIG_EDITOR_SCHEDULE_ATTR = 'data-recued-config-editor-schedule';
 /** D-320 §4 — a Connection line's select; the value is its slot. */
 export const CONFIG_EDITOR_CONNECTION_ATTR = 'data-recued-config-editor-connection';
+/** D-410 slice 4a — "Where its AI runs", when the form asks it. */
+export const CONFIG_EDITOR_AI_MODEL_ATTR = 'data-recued-config-editor-ai-model';
+/** D-410 slice 4a — the note under it, saying where the chosen model sends customers' emails. */
+export const CONFIG_EDITOR_AI_MODEL_NOTE_ATTR = 'data-recued-config-editor-ai-model-note';
+/** D-410 part 5a — "What it answers", when the form asks it, and the note under it, saying what the pick does. */
+export const CONFIG_EDITOR_AI_PLAYBOOK_ATTR = 'data-recued-config-editor-ai-playbook';
+export const CONFIG_EDITOR_AI_PLAYBOOK_NOTE_ATTR = 'data-recued-config-editor-ai-playbook-note';
+/** D-410 part 5a — what a lead needs: the group, shown once the pick lets a case be sales, and each box (value = the
+ *  reading). */
+export const CONFIG_EDITOR_LEAD_NEEDS_ATTR = 'data-recued-config-editor-lead-needs';
+export const CONFIG_EDITOR_LEAD_NEED_ATTR = 'data-recued-config-editor-lead-need';
+/** D-410 part 5b — shown with what a lead needs: where its leads go (the list, and the note saying what Create the lead
+ *  does there), a CRM's question (the group, its legend, its two answers, value `yes` or `no`, and its note), and the
+ *  largest discount it offers (the field, and its note). */
+export const CONFIG_EDITOR_SALES_ATTR = 'data-recued-config-editor-sales';
+export const CONFIG_EDITOR_LEAD_CRM_ATTR = 'data-recued-config-editor-lead-crm';
+export const CONFIG_EDITOR_LEAD_CRM_NOTE_ATTR = 'data-recued-config-editor-lead-crm-note';
+export const CONFIG_EDITOR_LEAD_EMAILS_ATTR = 'data-recued-config-editor-lead-emails';
+export const CONFIG_EDITOR_LEAD_EMAILS_QUESTION_ATTR = 'data-recued-config-editor-lead-emails-question';
+export const CONFIG_EDITOR_LEAD_EMAILS_ANSWER_ATTR = 'data-recued-config-editor-lead-emails-answer';
+export const CONFIG_EDITOR_LEAD_EMAILS_NOTE_ATTR = 'data-recued-config-editor-lead-emails-note';
+export const CONFIG_EDITOR_DISCOUNT_ATTR = 'data-recued-config-editor-discount';
+export const CONFIG_EDITOR_DISCOUNT_NOTE_ATTR = 'data-recued-config-editor-discount-note';
 
 const e = (v: unknown): string =>
   String(v)
@@ -78,6 +101,9 @@ const e = (v: unknown): string =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+
+const COMPACT_DESKTOP_MEDIA = '(width > 1100px) and (height >= 180px) and (hover: hover) and (pointer: fine)';
+const SINGLE_VALUE_CONTROL = ':is(input[type="text"], input[type="number"], input[type="password"], select:not([multiple]))';
 
 const CONFIG_EDITOR_STYLES = `
 .config-editor-overlay {
@@ -203,23 +229,157 @@ const CONFIG_EDITOR_STYLES = `
 .config-editor-panel .var-actions [hidden] { display: none; }
 /* D-319 — the switch-on form: the dish's name, what starts it, a schedule.
    D-320 — and which connection the dish uses. */
+/* D-410 slice 4a — where an AI automation's AI runs, and where that sends customers' emails. */
+.config-editor-panel .config-editor-ai-model-note { margin: 0; overflow-wrap: anywhere; font-size: 12px; color: var(--fg-muted); }
 .config-editor-panel .config-editor-name,
+.config-editor-panel .config-editor-ai-model,
 .config-editor-panel .config-editor-connection,
 .config-editor-panel .config-editor-schedule { display: grid; gap: 4px; font-size: 12px; font-weight: 600; color: var(--fg); }
 .config-editor-panel .config-editor-name input,
+.config-editor-panel .config-editor-ai-model select,
 .config-editor-panel .config-editor-connection select,
 .config-editor-panel .config-editor-schedule select {
   box-sizing: border-box; width: 100%; min-height: 36px; border: 1px solid var(--border);
   border-radius: 6px; padding: 7px 9px; background: var(--surface); color: var(--fg); font: inherit; font-weight: 400;
 }
 .config-editor-panel .config-editor-name input:focus,
+.config-editor-panel .config-editor-ai-model select:focus,
 .config-editor-panel .config-editor-connection select:focus,
 .config-editor-panel .config-editor-schedule select:focus { outline: none; border-color: var(--accent); }
+/* D-410 part 5a — what a lead needs: the form's own boxes, under the pick that lets a case be sales. */
+.config-editor-panel .config-editor-lead-needs { margin: 0; padding: 0; border: 0; min-width: 0; display: grid; gap: 4px; }
+.config-editor-panel .config-editor-lead-needs[hidden] { display: none; }
+.config-editor-panel .config-editor-lead-needs legend { padding: 0; margin-bottom: 4px; font-size: 12px; font-weight: 600; color: var(--fg); }
+/* D-410 part 5b — with it: where its leads go, a CRM's question, and the largest discount it offers, spaced as the
+   form's other rows are. */
+.config-editor-panel .config-editor-sales { display: grid; gap: 12px; min-width: 0; }
+.config-editor-panel .config-editor-sales[hidden] { display: none; }
+.config-editor-panel .config-editor-discount { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-weight: 400; }
+.config-editor-panel .config-editor-discount input {
+  box-sizing: border-box; width: 6rem; max-width: 100%; min-height: 36px; border: 1px solid var(--border);
+  border-radius: 6px; padding: 7px 9px; background: var(--surface); color: var(--fg); font: inherit;
+}
+.config-editor-panel .config-editor-discount input:focus { outline: none; border-color: var(--accent); }
+.config-editor-panel .config-editor-discount input[aria-invalid="true"] { border-color: var(--danger); }
 /* Native WebKit menus need height rather than min-height. */
 .config-editor-panel select:not([multiple]) { height: 44px; }
 .config-editor-panel .config-editor-lead { margin: 0; overflow-wrap: anywhere; font-size: 13px; color: var(--fg); }
+.config-editor-body { display: contents; }
+@media ${COMPACT_DESKTOP_MEDIA} {
+  .config-editor-panel--compact {
+    width: min(600px, 100%);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    overflow: hidden;
+  }
+  .config-editor-panel--compact > .config-editor-header { align-items: center; }
+  .config-editor-panel--compact > .config-editor-body {
+    display: grid;
+    align-content: start;
+    gap: 12px;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior-y: contain;
+  }
+  .config-editor-panel--compact .config-editor-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+  .config-editor-panel--compact .config-editor-fields > :not(.var-row:has(> ${SINGLE_VALUE_CONTROL})),
+  .config-editor-panel--compact .config-editor-fields > :only-child {
+    grid-column: 1 / -1;
+  }
+  .config-editor-panel--compact .var-row {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .config-editor-panel--compact .var-row > ${SINGLE_VALUE_CONTROL} {
+    box-sizing: border-box;
+    min-width: 0;
+    min-height: 44px;
+  }
+}
+@media ${COMPACT_DESKTOP_MEDIA} and (height < 560px) {
+  .config-editor-panel--compact { padding: 8px 14px; gap: 6px; }
+  .config-editor-panel--compact > .config-editor-body { gap: 6px; }
+  .config-editor-panel--compact .config-editor-sales { gap: 6px; }
+  .config-editor-panel--compact .config-editor-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
 ${FILE_REF_ARRAY_STYLES}
 `;
+
+/** D-410 slice 4a — "Where its AI runs": nothing chosen to start with; with no choice to make, only the words. */
+const aiModelRows = (aiModel: ConfigEditorOverlayOptions['aiModel']): string => {
+  if (aiModel === undefined) return '';
+  if (aiModel.choices.length === 0) {
+    return `<p class="config-editor-ai-model-note" ${CONFIG_EDITOR_AI_MODEL_NOTE_ATTR}>${e(aiModel.empty)}</p>`;
+  }
+  return `<label class="config-editor-ai-model">Where its AI runs
+      <select ${CONFIG_EDITOR_AI_MODEL_ATTR} required aria-required="true">
+        <option value="" selected>Choose…</option>
+        ${aiModel.choices.map((choice) => `<option value="${e(choice.value)}">${e(choice.label)}</option>`).join('')}
+      </select></label>
+    <p class="config-editor-ai-model-note" ${CONFIG_EDITOR_AI_MODEL_NOTE_ATTR}>${e(aiModel.note)}</p>`;
+};
+
+/** D-410 part 5a — "What it answers": the pick it starts on, saying what it does; under a pick that lets a case be
+ *  sales, what a lead needs, at least one box always ticked. */
+const aiPlaybookRows = (aiPlaybook: ConfigEditorOverlayOptions['aiPlaybook']): string => {
+  if (aiPlaybook === undefined || aiPlaybook.picks.length === 0) return '';
+  const start = aiPlaybook.picks.find((pick) => pick.value === aiPlaybook.start) ?? aiPlaybook.picks[0]!;
+  const ticked = aiPlaybook.leadNeeds.filter((need) => need.ticked).length;
+  return `<label class="config-editor-ai-model">What it answers
+      <select ${CONFIG_EDITOR_AI_PLAYBOOK_ATTR}>
+        ${aiPlaybook.picks.map((pick) => `<option value="${e(pick.value)}"${pick === start ? ' selected' : ''}>${e(pick.label)}</option>`).join('')}
+      </select></label>
+    <p class="config-editor-ai-model-note" ${CONFIG_EDITOR_AI_PLAYBOOK_NOTE_ATTR}>${e(start.does)}</p>
+    <fieldset class="config-editor-lead-needs" ${CONFIG_EDITOR_LEAD_NEEDS_ATTR}${aiPlaybook.leadPicks.includes(start.value) ? '' : ' hidden'}>
+      <legend>A lead needs</legend>
+      <div class="var-multi-grid">
+        ${aiPlaybook.leadNeeds.map((need) => `<label class="var-multi-opt"><input type="checkbox" ${CONFIG_EDITOR_LEAD_NEED_ATTR}="${e(need.value)}"${need.ticked ? ' checked' : ''}${need.ticked && ticked === 1 ? ' disabled' : ''}>
+          <span>${e(need.label)}</span></label>`).join('')}
+      </div>
+      <p class="config-editor-ai-model-note">${e(aiPlaybook.leadNote)}</p>
+    </fieldset>
+    ${aiSalesRows(aiPlaybook, aiPlaybook.leadPicks.includes(start.value))}`;
+};
+
+/** D-410 part 5b — with what a lead needs, as the Automation page asks them: where its leads go, starting on the first
+ *  (a task in Recued), a CRM asking whether it emails new leads, unanswered; and the largest discount it offers, none to
+ *  start. */
+const aiSalesRows = (aiPlaybook: NonNullable<ConfigEditorOverlayOptions['aiPlaybook']>, shown: boolean): string => {
+  const places = aiPlaybook.leadCrm ?? [];
+  const discount = aiPlaybook.discount;
+  const first = places[0];
+  if (first === undefined && discount === undefined) return '';
+  const leadCrm = first === undefined ? '' : `<label class="config-editor-ai-model">Where its leads go
+        <select ${CONFIG_EDITOR_LEAD_CRM_ATTR}>
+          ${places.map((place) => `<option value="${e(place.value)}"${place === first ? ' selected' : ''}>${e(place.label)}</option>`).join('')}
+        </select></label>
+      <p class="config-editor-ai-model-note" ${CONFIG_EDITOR_LEAD_CRM_NOTE_ATTR}>${e(first.note)}</p>
+      <fieldset class="config-editor-lead-needs" ${CONFIG_EDITOR_LEAD_EMAILS_ATTR}${first.emails === undefined ? ' hidden' : ''}>
+        <legend ${CONFIG_EDITOR_LEAD_EMAILS_QUESTION_ATTR}>${e(first.emails?.question ?? '')}</legend>
+        <div class="var-multi-grid">
+          ${(['yes', 'no'] as const).map((answer) => `<label class="var-multi-opt"><input type="radio" name="config-editor-lead-emails" ${CONFIG_EDITOR_LEAD_EMAILS_ANSWER_ATTR} value="${answer}">
+            <span>${answer === 'yes' ? 'Yes' : 'No'}</span></label>`).join('')}
+        </div>
+        <p class="config-editor-ai-model-note" ${CONFIG_EDITOR_LEAD_EMAILS_NOTE_ATTR}>${e(first.emails?.note ?? '')}</p>
+      </fieldset>`;
+  const limit = discount === undefined ? '' : `<label class="config-editor-ai-model">Largest discount it offers
+        <span class="config-editor-discount"><input type="text" inputmode="decimal" autocomplete="off" ${CONFIG_EDITOR_DISCOUNT_ATTR}
+          placeholder="None" aria-label="The largest discount it offers, in percent of your listed prices"
+          aria-describedby="config-editor-discount-note">
+          <span aria-hidden="true">% off your listed prices</span></span></label>
+      <p class="config-editor-ai-model-note" id="config-editor-discount-note" ${CONFIG_EDITOR_DISCOUNT_NOTE_ATTR}>${e(discount.note(undefined))}</p>`;
+  return `<div class="config-editor-sales" ${CONFIG_EDITOR_SALES_ATTR}${shown ? '' : ' hidden'}>
+      ${leadCrm}
+      ${limit}
+    </div>`;
+};
 
 const injectStyles = (doc: Document): void => {
   if (doc.head.querySelector(`style[${STYLES_MARKER}]`) !== null) return;
@@ -280,6 +440,8 @@ export interface ConfigEditorOverlayOptions {
   copy?: string;
   /** Confirm-button label ("Save" / "Resume" / …). */
   confirmLabel: string;
+  /** Pair simple fields on desktop and keep the actions outside the settings scroll area. */
+  compactDesktop?: boolean;
   /** Busy label while an async confirmation is settling. */
   confirmingLabel?: string;
   /** Safe inline copy when an async confirmation rejects. */
@@ -340,6 +502,43 @@ export interface ConfigEditorOverlayOptions {
     readonly lines: ReadonlyArray<ConnectionLine>;
     readonly hidden: ReadonlySet<string>;
   };
+  /** D-410 slice 4a — "Where its AI runs" for a dish of a recipe that declares an AI automation (ruling 14): a list
+   *  the owner must choose from, with nothing chosen for them, and a note under it saying where the chosen one sends
+   *  customers' emails (its `goesTo`) and then `note`. With no choices (no model set up), only `empty` shows and
+   *  nothing is asked. Absent ⇒ not asked. */
+  aiModel?: {
+    readonly choices: ReadonlyArray<{ readonly value: string; readonly label: string; readonly goesTo: string }>;
+    readonly note: string;
+    readonly empty: string;
+  };
+  /** D-410 part 5a — "What it answers", asked after where its AI runs (§7.4): the playbook its cases follow, starting
+   *  on `start`, each pick saying what it does; under a pick in `leadPicks` (a case can be sales), the readings a lead
+   *  needs, those `ticked` ticked to start, the last one ticked kept ticked. Absent ⇒ not asked. */
+  aiPlaybook?: {
+    readonly picks: ReadonlyArray<{ readonly value: string; readonly label: string; readonly does: string }>;
+    readonly start: string;
+    readonly leadPicks: readonly string[];
+    readonly leadNeeds: ReadonlyArray<{ readonly value: string; readonly label: string; readonly ticked: boolean }>;
+    /** Under the boxes. */
+    readonly leadNote: string;
+    /** D-410 part 5b — where its leads go, asked under what a lead needs, starting on the first. Each says what Create
+     *  the lead does there. One with `emails` is a CRM: its question needs a yes or a no before the form is done
+     *  (`missing` says so), and it is sent as `lead_crm`; one without is where leads go when nothing is set, and sends
+     *  nothing. Absent ⇒ not asked. */
+    readonly leadCrm?: ReadonlyArray<{
+      readonly value: string;
+      readonly label: string;
+      readonly note: string;
+      readonly emails?: { readonly question: string; readonly note: string; readonly missing: string };
+    }>;
+    /** …and the largest discount it offers, blank for none: `read` takes what was typed (null: not a limit, which
+     *  `invalid` says), and `note` says what a limit does. Absent ⇒ not asked. */
+    readonly discount?: {
+      readonly read: (typed: string) => { readonly limit: number | undefined } | null;
+      readonly note: (limit: number | undefined) => string;
+      readonly invalid: string;
+    };
+  };
   /** Fired on confirm with a snapshot of the collected config — and, for the
    *  D-319 switch-on form, the name given and the schedule chosen. A returned
    *  promise keeps the editor open, locked, and focus-owned until it settles. */
@@ -350,6 +549,16 @@ export interface ConfigEditorOverlayOptions {
       readonly cron?: string;
       /** D-320 — each Connection line's selection, by slot. */
       readonly connections?: Readonly<Record<string, string>>;
+      /** D-410 slice 4a — where its AI runs, when the form asked and the owner chose. */
+      readonly ai_model?: string;
+      /** D-410 part 5a — what it answers, when the form asked; and what a lead needs, when that pick lets a case be
+       *  sales. */
+      readonly playbook?: string;
+      readonly lead_needs?: readonly string[];
+      /** D-410 part 5b — and, when that pick lets a case be sales: the CRM its leads go to, when one was picked, with
+       *  the owner's answer to its question; and the largest discount it offers, when one was given. */
+      readonly lead_crm?: { readonly create: string; readonly emails_new_leads: boolean };
+      readonly discount_limit?: number;
     },
   ) => void | Promise<void>;
   /** Fired after the overlay detaches (any path) — host cleanup. */
@@ -404,25 +613,29 @@ export const wireConfigEditorOverlay = (
 
   const overlay = doc.createElement('div');
   overlay.className = 'config-editor-overlay';
-  overlay.innerHTML = `
-    <section class="config-editor-panel" role="dialog" aria-modal="true" tabindex="-1"
-      aria-label="Edit config">
-      <header class="config-editor-header">
-        <h2 class="config-editor-title">${e(opts.title)}</h2>
-        <button type="button" class="config-editor-button" ${ACTION_ATTR}="cancel">Close</button>
-      </header>
+  const body = `
       ${opts.copy !== undefined ? `<p class="config-editor-copy">${e(opts.copy)}</p>` : ''}
       ${opts.name !== undefined ? `<label class="config-editor-name">Name
         <input type="text" ${CONFIG_EDITOR_NAME_ATTR} value="${e(opts.name.value)}" maxlength="120"
           autocomplete="off"${opts.name.required ? ' required aria-required="true"' : ''}></label>` : ''}
       <div class="config-editor-fields">${widgetRows}${connectionRows}</div>
       ${opts.lead !== undefined ? `<p class="config-editor-lead">${e(opts.lead)}</p>` : ''}
+      ${aiModelRows(opts.aiModel)}
+      ${aiPlaybookRows(opts.aiPlaybook)}
       ${opts.schedules !== undefined && opts.schedules.length > 0 ? `<label class="config-editor-schedule">Also on a schedule
         <select ${CONFIG_EDITOR_SCHEDULE_ATTR}>
           <option value="" selected>No schedule</option>
           ${opts.schedules.map((option) => `<option value="${e(option.cron)}">${e(option.label)}</option>`).join('')}
         </select></label>` : ''}
-      <p class="config-editor-error" role="alert" hidden></p>
+      <p class="config-editor-error" role="alert" hidden></p>`;
+  overlay.innerHTML = `
+    <section class="config-editor-panel${opts.compactDesktop ? ' config-editor-panel--compact' : ''}"
+      role="dialog" aria-modal="true" tabindex="-1" aria-label="Edit config">
+      <header class="config-editor-header">
+        <h2 class="config-editor-title">${e(opts.title)}</h2>
+        <button type="button" class="config-editor-button" ${ACTION_ATTR}="cancel">Close</button>
+      </header>
+      ${opts.compactDesktop ? `<div class="config-editor-body">${body}</div>` : body}
       <div class="config-editor-actions">
         <button type="button" class="config-editor-button config-editor-button--primary"
           ${ACTION_ATTR}="confirm">${e(opts.confirmLabel)}</button>
@@ -467,6 +680,91 @@ export const wireConfigEditorOverlay = (
   };
   overlay.addEventListener('input', onInput);
   overlay.addEventListener('change', onInput);
+  // D-410 slice 4a — the note says where the chosen model sends customers' emails.
+  overlay.addEventListener('change', (ev) => {
+    const target = ev.target as (HTMLSelectElement & { hasAttribute?: (name: string) => boolean }) | null;
+    if (opts.aiModel === undefined || target?.hasAttribute?.(CONFIG_EDITOR_AI_MODEL_ATTR) !== true) return;
+    const note = queryOverlay<HTMLElement>(`[${CONFIG_EDITOR_AI_MODEL_NOTE_ATTR}]`);
+    const choice = opts.aiModel.choices.find((candidate) => candidate.value === target.value);
+    if (note !== null) note.textContent = choice !== undefined ? `${choice.goesTo} ${opts.aiModel.note}` : opts.aiModel.note;
+  });
+  // D-410 part 5a — the note says what the pick does, what a lead needs shows once a case can be sales, and the last
+  // box ticked stays ticked.
+  const leadNeedBoxes = (): HTMLInputElement[] => typeof overlay.querySelectorAll === 'function'
+    ? Array.from(overlay.querySelectorAll<HTMLInputElement>(`[${CONFIG_EDITOR_LEAD_NEED_ATTR}]`))
+    : [];
+  // D-410 part 5b — a CRM's two answers.
+  const leadEmailsAnswers = (): HTMLInputElement[] => typeof overlay.querySelectorAll === 'function'
+    ? Array.from(overlay.querySelectorAll<HTMLInputElement>(`[${CONFIG_EDITOR_LEAD_EMAILS_ANSWER_ATTR}]`))
+    : [];
+  // …and a problem the owner has just put right (a CRM's question answered, or that CRM left; a limit given that is
+  // one; either, by a pick that makes no lead) goes at once: kept until the next Switch on, it said the limit was wrong
+  // under a note saying what that limit does.
+  const clearProblem = (problems: ReadonlyArray<string | undefined>): void => {
+    if (error === null || error.hidden || !problems.includes(error.textContent ?? '')) return;
+    error.hidden = true;
+    error.textContent = '';
+  };
+  const leadEmailsProblems = (): Array<string | undefined> =>
+    (opts.aiPlaybook?.leadCrm ?? []).map((place) => place.emails?.missing);
+  overlay.addEventListener('change', (ev) => {
+    const aiPlaybook = opts.aiPlaybook;
+    const target = ev.target as (HTMLInputElement & {
+      hasAttribute?: (name: string) => boolean;
+      setAttribute?: (name: string, value: string) => void;
+      removeAttribute?: (name: string) => void;
+    }) | null;
+    if (aiPlaybook === undefined || target === null) return;
+    if (target.hasAttribute?.(CONFIG_EDITOR_AI_PLAYBOOK_ATTR) === true) {
+      const note = queryOverlay<HTMLElement>(`[${CONFIG_EDITOR_AI_PLAYBOOK_NOTE_ATTR}]`);
+      if (note !== null) note.textContent = aiPlaybook.picks.find((pick) => pick.value === target.value)?.does ?? '';
+      const needs = queryOverlay<HTMLElement>(`[${CONFIG_EDITOR_LEAD_NEEDS_ATTR}]`);
+      if (needs !== null) needs.hidden = !aiPlaybook.leadPicks.includes(target.value);
+      const sales = queryOverlay<HTMLElement>(`[${CONFIG_EDITOR_SALES_ATTR}]`);
+      if (sales !== null) sales.hidden = !aiPlaybook.leadPicks.includes(target.value);
+      if (!aiPlaybook.leadPicks.includes(target.value)) clearProblem([...leadEmailsProblems(), aiPlaybook.discount?.invalid]);
+      return;
+    }
+    // D-410 part 5b — the note says what Create the lead does where its leads go, and a CRM asks its question,
+    // unanswered again: an answer is about one CRM.
+    if (target.hasAttribute?.(CONFIG_EDITOR_LEAD_CRM_ATTR) === true) {
+      const place = aiPlaybook.leadCrm?.find((candidate) => candidate.value === target.value);
+      const note = queryOverlay<HTMLElement>(`[${CONFIG_EDITOR_LEAD_CRM_NOTE_ATTR}]`);
+      if (note !== null) note.textContent = place?.note ?? '';
+      const question = queryOverlay<HTMLElement>(`[${CONFIG_EDITOR_LEAD_EMAILS_ATTR}]`);
+      if (question !== null) question.hidden = place?.emails === undefined;
+      const legend = queryOverlay<HTMLElement>(`[${CONFIG_EDITOR_LEAD_EMAILS_QUESTION_ATTR}]`);
+      if (legend !== null) legend.textContent = place?.emails?.question ?? '';
+      const emailsNote = queryOverlay<HTMLElement>(`[${CONFIG_EDITOR_LEAD_EMAILS_NOTE_ATTR}]`);
+      if (emailsNote !== null) emailsNote.textContent = place?.emails?.note ?? '';
+      for (const answer of leadEmailsAnswers()) answer.checked = false;
+      clearProblem(leadEmailsProblems());
+      return;
+    }
+    if (target.hasAttribute?.(CONFIG_EDITOR_LEAD_EMAILS_ANSWER_ATTR) === true) {
+      clearProblem(leadEmailsProblems());
+      return;
+    }
+    // …and the discount's note says what the limit given does, or, for one that is not a limit, what a limit is.
+    if (target.hasAttribute?.(CONFIG_EDITOR_DISCOUNT_ATTR) === true) {
+      const discount = aiPlaybook.discount;
+      if (discount === undefined) return;
+      const read = discount.read(target.value);
+      const note = queryOverlay<HTMLElement>(`[${CONFIG_EDITOR_DISCOUNT_NOTE_ATTR}]`);
+      if (note !== null) note.textContent = read === null ? discount.invalid : discount.note(read.limit);
+      if (read === null) {
+        target.setAttribute?.('aria-invalid', 'true');
+      } else {
+        target.removeAttribute?.('aria-invalid');
+        clearProblem([discount.invalid]);
+      }
+      return;
+    }
+    if (target.hasAttribute?.(CONFIG_EDITOR_LEAD_NEED_ATTR) !== true) return;
+    const boxes = leadNeedBoxes();
+    const ticked = boxes.filter((box) => box.checked).length;
+    for (const box of boxes) box.disabled = ticked === 1 && box.checked;
+  });
 
   // Some route unit rigs deliberately provide a minimal DOM without selector
   // APIs. Synchronous confirms still work there; ownership controls activate
@@ -523,13 +821,23 @@ export const wireConfigEditorOverlay = (
     if (confirmButton !== null) confirmButton.textContent = opts.confirmLabel;
   };
 
+  const showError = (message: string): void => {
+    if (error === null) return;
+    error.hidden = false;
+    error.textContent = message;
+    if (opts.compactDesktop && doc.defaultView?.matchMedia?.(COMPACT_DESKTOP_MEDIA).matches) {
+      error.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
   const showConfirmFailure = (cause?: unknown): void => {
     if (destroyed) return;
     const active = doc.activeElement;
     setConfirming(false);
-    if (error !== null) {
-      error.hidden = false;
-      error.textContent = confirmFailureText(cause, opts.confirmFailureCopy);
+    // D-410 ruling 17 — a save the owner cancelled (the warning before a change an AI automation's records would start
+    // a recipe through): nothing failed and nothing was saved, so the form stays as it was, with nothing to say.
+    if (cause === null || typeof cause !== 'object' || (cause as { code?: unknown }).code !== 'aborted') {
+      showError(confirmFailureText(cause, opts.confirmFailureCopy));
     }
     if (active === confirmButton) {
       confirmButton?.focus({ preventScroll: true });
@@ -550,12 +858,49 @@ export const wireConfigEditorOverlay = (
     const nameBox = queryOverlay<HTMLInputElement>(`[${CONFIG_EDITOR_NAME_ATTR}]`);
     const name = nameBox?.value.trim() ?? opts.name?.value.trim() ?? '';
     const nameProblem = opts.name?.required === true && name === '' ? 'Give it a name to tell it apart.' : null;
-    const problem = listProblem ?? nameProblem ?? settingProblem;
+    // D-410 slice 4a — nothing is chosen for the owner: with a choice to make, it must be made (ruling 14). A host
+    // with no DOM to read has nothing chosen either.
+    const aiModel = opts.aiModel !== undefined && opts.aiModel.choices.length > 0
+      ? queryOverlay<HTMLSelectElement>(`[${CONFIG_EDITOR_AI_MODEL_ATTR}]`)?.value ?? ''
+      : undefined;
+    const aiModelProblem = aiModel === '' ? "Choose where its AI runs: customers' emails go to it." : null;
+    // D-410 part 5a — what it answers, and, when a case can be sales, what a lead needs. A host with no DOM to read
+    // keeps what the form started on.
+    const aiPlaybook = opts.aiPlaybook !== undefined && opts.aiPlaybook.picks.length > 0 ? opts.aiPlaybook : undefined;
+    const playbook = aiPlaybook === undefined
+      ? undefined
+      : queryOverlay<HTMLSelectElement>(`[${CONFIG_EDITOR_AI_PLAYBOOK_ATTR}]`)?.value ?? aiPlaybook.start;
+    const boxes = leadNeedBoxes();
+    const leadNeeds = aiPlaybook === undefined || playbook === undefined || !aiPlaybook.leadPicks.includes(playbook)
+      ? undefined
+      : boxes.length > 0
+        ? boxes.filter((box) => box.checked).map((box) => box.getAttribute(CONFIG_EDITOR_LEAD_NEED_ATTR) ?? '')
+        : aiPlaybook.leadNeeds.filter((need) => need.ticked).map((need) => need.value);
+    const leadProblem = leadNeeds?.length === 0 ? 'Tick at least one thing a lead needs.' : null;
+    // D-410 part 5b — and then where its leads go, a CRM's answer, and the largest discount it offers: only what is not
+    // where the form started (the first place, no discount). A host with no DOM to read keeps that.
+    const sales = aiPlaybook !== undefined && playbook !== undefined && aiPlaybook.leadPicks.includes(playbook)
+      ? aiPlaybook
+      : undefined;
+    const places = sales?.leadCrm ?? [];
+    const placeValue = places.length === 0
+      ? undefined
+      : queryOverlay<HTMLSelectElement>(`[${CONFIG_EDITOR_LEAD_CRM_ATTR}]`)?.value ?? places[0]!.value;
+    const place = places.find((candidate) => candidate.value === placeValue);
+    const emailsAnswer = place?.emails === undefined
+      ? undefined
+      : leadEmailsAnswers().find((answer) => answer.checked)?.value;
+    const leadCrmProblem = place?.emails !== undefined && emailsAnswer !== 'yes' && emailsAnswer !== 'no'
+      ? place.emails.missing
+      : null;
+    const discountRead = sales?.discount === undefined
+      ? { limit: undefined }
+      : sales.discount.read(queryOverlay<HTMLInputElement>(`[${CONFIG_EDITOR_DISCOUNT_ATTR}]`)?.value ?? '');
+    const discountProblem = discountRead === null ? sales?.discount?.invalid ?? null : null;
+    const problem = listProblem ?? nameProblem ?? aiModelProblem ?? leadProblem ?? leadCrmProblem ?? discountProblem
+      ?? settingProblem;
     if (problem !== null) {
-      if (error !== null) {
-        error.hidden = false;
-        error.textContent = problem;
-      }
+      showError(problem);
       return;
     }
     const cron = queryOverlay<HTMLSelectElement>(`[${CONFIG_EDITOR_SCHEDULE_ATTR}]`)?.value ?? '';
@@ -572,6 +917,13 @@ export const wireConfigEditorOverlay = (
         ...(opts.name !== undefined ? { name } : {}),
         ...(cron !== '' ? { cron } : {}),
         ...(connections !== undefined ? { connections } : {}),
+        ...(aiModel !== undefined && aiModel !== '' ? { ai_model: aiModel } : {}),
+        ...(playbook !== undefined ? { playbook } : {}),
+        ...(leadNeeds !== undefined ? { lead_needs: leadNeeds } : {}),
+        ...(place?.emails !== undefined && (emailsAnswer === 'yes' || emailsAnswer === 'no')
+          ? { lead_crm: { create: place.value, emails_new_leads: emailsAnswer === 'yes' } }
+          : {}),
+        ...(discountRead?.limit !== undefined ? { discount_limit: discountRead.limit } : {}),
       });
     } catch (cause) {
       showConfirmFailure(cause);

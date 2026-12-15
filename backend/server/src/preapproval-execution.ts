@@ -18,6 +18,7 @@ import type { PreparedFutureExecution, PreparedRecipeSnapshot, PreparedInvocatio
 import { preapprovalEffectHash, preapprovalHash, preapprovalPathKey } from './preapproval-invocations.js';
 import { readReviewedFileSnapshot } from './preapproval-mail.js';
 import { preapprovalMailAttemptId, supportsPreapprovalMailProof } from './preapproval-mail-attempt.js';
+import { readReviewedCalendarCreate, reviewedCalendarCreateProof } from './preapproval-calendar-create.js';
 import { createReviewedFileAccess } from './collections/file/file-snapshot.js';
 import type { FileReadResponse } from './collections/file/file-read-handler.js';
 import { withPreapprovalIo, withPreapprovalOrdinaryGuard, type PreapprovalIoContext } from './preapproval-io-context.js';
@@ -73,8 +74,12 @@ export const createPreapprovalExecutionRuntime = (deps: {
   const nestedWaits = new WeakMap<object, { run: Run; path: PreparedInvocation['invocation_path'] }>();
   const repository = deps.storage.repository;
   let localReceiptCursor = '';
-  const validateClaim = (frame: Frame, children = false) => withContractDispatchReservation(frame.progress.use_reservation,
-    () => repository.validateClaim(frame.claim, children));
+  /** Resolves to the same check, to run again without awaiting (`repository.validateClaim`). */
+  const validateClaim = async (frame: Frame, children = false): Promise<() => void> => {
+    const check = await withContractDispatchReservation(frame.progress.use_reservation,
+      () => repository.validateClaim(frame.claim, children));
+    return () => withContractDispatchReservation(frame.progress.use_reservation, check);
+  };
   const get = (handle: object): Run => runs.get(handle) ?? refuse('The execution binding was not issued by this server runtime.');
   const candidate = (handle: object): AutoRunCandidate => candidates.get(handle)
     ?? refuse('The qualification candidate was not issued by this server runtime.');
@@ -197,9 +202,10 @@ export const createPreapprovalExecutionRuntime = (deps: {
     },
     /** Called only by the owned activation driver after qualification. The
      * public request schema has no execution-handle field. */
-    async claim(input: { future_execution_ref: string; occurrence_key: string; occurrence_sequence: number; payload_hash?: string }) {
+    async claim(input: { future_execution_ref: string; occurrence_key: string; occurrence_sequence: number; payload_hash?: string },
+      shouldSkip?: () => boolean) {
       if (!deps.storage.isReady()) throw new RpcError('preapproval_unsupported', 'Pre-approval recovery is incomplete.', 503);
-      const binding = await repository.claimRun({ ...input, run_id: randomUUID(), worker_id: deps.storage.workers.worker_id });
+      const binding = await repository.claimRun({ ...input, run_id: randomUUID(), worker_id: deps.storage.workers.worker_id }, shouldSkip);
       return bind(binding);
     },
 
@@ -395,7 +401,32 @@ export const createPreapprovalExecutionRuntime = (deps: {
         }
         return frame;
       };
-      const ioFor = (frame: Frame): PreapprovalIoContext => {
+      /** A dispatch with its frame's private io. The io's checks stop at its return: a pooled MCP
+       *  channel can write later (a reply to its server) in the context of the call that opened it. */
+      const dispatchWithIo = async <T>(frame: Frame, dispatch: () => Promise<T>): Promise<T> => {
+        const { io, close } = ioFor(frame);
+        try { return await withPreapprovalIo(io, dispatch); } finally { close(); }
+      };
+      const ioFor = (frame: Frame): { io: PreapprovalIoContext; close(): void } => {
+        /** `validateProvider`'s checks, resolving to the claim's check to run again without awaiting. */
+        const checkProvider = async (...[family, call, target]: Parameters<PreapprovalIoContext['validateProvider']>) => {
+          if (current() !== frame || (family !== frame.member.family
+            && !(family === 'http' && frame.member.family === 'graphql'))
+            || (frame.transport ? frame.transport.key !== transportKey(call.slug, call.input, call.stepMeta)
+              : call.slug !== frame.call.slug || path(call.stepMeta) !== path(frame.call.stepMeta)
+                || preapprovalHash(call.input) !== frame.provider_input_hash)) {
+            return refuse('The provider call has no matching private reviewed invocation.');
+          }
+          if (target && target.expected !== target.actual) return refuse('The provider resolved a different request destination.');
+          return validateClaim(frame, true);
+        };
+        /** D-261 — the check the AI call's provider handoff passed, kept for its dispatch step to run
+         *  again (`recheckAiProvider`). One per attempt: a protocol fallback passes its own. */
+        let aiHandoffCheck: (() => void) | undefined;
+        /** D-261 — the check this call's latest HTTP or MCP provider handoff passed (`beforeProvider`),
+         *  run again at each write it makes after it (`recheckProvider`), until the dispatch returns. */
+        let sendCheck: (() => void) | undefined;
+        let closed = false;
         const readChild = async (recordId: string, slot: string, index: number): Promise<FileReadResponse> => {
           if (current() !== frame) return refuse('This file read has no private reviewed parent.');
           const childPath = preapprovalChildPath(frame.member.invocation_path, slot, index);
@@ -439,6 +470,31 @@ export const createPreapprovalExecutionRuntime = (deps: {
                 throw new IngredientError('MAIL_FOLLOW_UP_CONDITION_STOPPED', stop.message, { not_sent: true });
               },
               stoppedMessage: () => frame.progress.mail_condition_stop?.message,
+            };
+          },
+          async prepareCalendarCreate(input) {
+            const snapshot = readReviewedCalendarCreate(frame.member.dispatch_snapshot);
+            if (closed || current() !== frame || frame.member.ingredient_slug !== 'calendar-create'
+              || !snapshot || preapprovalHash(input) !== preapprovalHash(frame.member.input)) {
+              return refuse('The calendar creation has no matching private reviewed invocation.');
+            }
+            const validate = await validateClaim(frame, true);
+            const assertCurrent = () => {
+              if (closed || current() !== frame) refuse('The calendar creation is no longer active.');
+              validate();
+            };
+            return {
+              calendar_id: snapshot.calendar_id,
+              proof: reviewedCalendarCreateProof(frame.claim),
+              assertCurrent,
+              beforeSend() {
+                assertCurrent();
+                frame.progress.calendar_provider = 'entered';
+                frame.progress.provider_entered = true;
+              },
+              afterReturn() {
+                if (frame.progress.calendar_provider === 'entered') frame.progress.calendar_provider = 'returned';
+              },
             };
           },
           async beforeCalendarProvider(review, external) {
@@ -500,11 +556,21 @@ export const createPreapprovalExecutionRuntime = (deps: {
             return readChild(recordId, 'http_upload', 0);
           },
           async beforeAiProvider(call, request) {
-            await io.validateProvider('ai', call);
+            aiHandoffCheck = undefined;
+            const check = await checkProvider('ai', call);
             const snapshot = readReviewedAiSnapshot(frame.member.dispatch_snapshot);
             if (!snapshot || preapprovalHash(describeAiProviderRequest(request)) !== preapprovalHash(snapshot.request)) {
               return refuse('The model, provider or prompt differs from the reviewed AI request.');
             }
+            aiHandoffCheck = check;
+          },
+          recheckAiProvider() {
+            const check = aiHandoffCheck;
+            aiHandoffCheck = undefined;
+            if (current() !== frame || !check) return refuse('The model request has no checked provider handoff.');
+            check();
+          },
+          markAiProviderEntered() {
             frame.progress.provider_entered = true;
           },
           async beforeCliProvider(call) {
@@ -528,19 +594,22 @@ export const createPreapprovalExecutionRuntime = (deps: {
             frame.progress.provider_entered = true;
           },
           async validateProvider(family, call, target) {
-            if (current() !== frame || (family !== frame.member.family
-              && !(family === 'http' && frame.member.family === 'graphql'))
-              || (frame.transport ? frame.transport.key !== transportKey(call.slug, call.input, call.stepMeta)
-                : call.slug !== frame.call.slug || path(call.stepMeta) !== path(frame.call.stepMeta)
-                  || preapprovalHash(call.input) !== frame.provider_input_hash)) {
-              return refuse('The provider call has no matching private reviewed invocation.');
-            }
-            if (target && target.expected !== target.actual) return refuse('The provider resolved a different request destination.');
-            await validateClaim(frame, true);
+            await checkProvider(family, call, target);
           },
           async beforeProvider(family, call, target) {
-            await io.validateProvider(family, call, target);
+            sendCheck = undefined;
+            sendCheck = await checkProvider(family, call, target);
             frame.progress.provider_entered = true;
+          },
+          recheckProvider() {
+            if (closed || !sendCheck) return;
+            try { sendCheck(); } catch (error) {
+              // It runs inside the transport, whose network-error mapping passes only an IngredientError
+              // through: anything else would read as a request that may have left (a write "in doubt").
+              if (error instanceof IngredientError) throw error;
+              throw new IngredientError(error instanceof RpcError ? error.code : 'preapproval_stale',
+                error instanceof Error ? error.message : 'The approval changed before the request was sent.');
+            }
           },
           coversMailAttachmentAsks(input) {
             if (current() !== frame || frame.member.ingredient_slug !== 'mail-send'
@@ -576,7 +645,7 @@ export const createPreapprovalExecutionRuntime = (deps: {
             frame.progress.provider_entered = true;
           },
         };
-        return io;
+        return { io, close: () => { closed = true; sendCheck = undefined; aiHandoffCheck = undefined; } };
       };
       const hooks: Hooks = {
         async invoke(call, dispatch) {
@@ -617,14 +686,16 @@ export const createPreapprovalExecutionRuntime = (deps: {
           let result: unknown;
           try {
             result = await withLocalMutationScope(localMutation, () => withPreapprovalOrdinaryGuard(undefined,
-              () => frames.run(frame, () => withPreapprovalIo(ioFor(frame), dispatch))));
+              () => frames.run(frame, () => dispatchWithIo(frame, dispatch))));
             if (actual.family === 'dom' && (!frame.progress.provider_entered
               || frame.progress.dom_commands !== readReviewedDomSnapshot(actual.dispatch_snapshot)?.commands.length)) {
               return refuse('The browser did not dispatch every reviewed command.');
             }
           } catch (error) {
             if (isPreflightRequiredSignal(error) && error.preapproval_nested_wait) throw error;
-            const stopped = frame.progress.mail_condition_stop;
+            const stopped = error instanceof IngredientError && error.code === 'MAIL_AUTOMATION_PAUSED'
+              ? { message: error.message, outcome: { kind: 'recipient_paused' as const } }
+              : frame.progress.mail_condition_stop;
             if (stopped) {
               await repository.settleMember(claim, { status: 'failed', result: null,
                 message: stopped.message, mail_follow_up_stop: stopped.outcome });
@@ -691,7 +762,7 @@ export const createPreapprovalExecutionRuntime = (deps: {
           // succeeded before any request leaves this process.
           await validateClaim(frame, !['http', 'graphql'].includes(frame.member.family));
           const delegate: Frame = { ...frame, transport: { key: transportKey(call.slug, call.input, call.stepMeta), resolved: false } };
-          return frames.run(delegate, () => withPreapprovalIo(ioFor(delegate), dispatch));
+          return frames.run(delegate, () => dispatchWithIo(delegate, dispatch));
         },
       };
       return { reviewedExecution: hooks,

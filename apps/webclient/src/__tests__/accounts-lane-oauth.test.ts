@@ -210,6 +210,24 @@ describe('managed OAuth account enrollment', () => {
     managed_oauth: { type: 'managed_oauth' as const, broker_profile_id: 'broker', integration_id: 'integration',
       connection_id: 'opaque-account', target_origin: origin, requested_scopes: [] },
   });
+  it('D-413 slice 3 — a managed mailbox is sent the year setting chosen', async () => {
+    const h = makeHost(), fake = makeFakeOAuthEnv();
+    const enrollManagedOAuth = vi.fn(async (_args: Record<string, unknown>) => ({ slug: 'work' }));
+    const list = async () => ({ instances: [] });
+    const mount = mountAccountsLanePanel({ host: h.host as unknown as HTMLElement, document: {} as Document,
+      initialLane: 'mail', oauthEnv: fake.oauthEnv, getOAuthClientConfig: vi.fn(),
+      mail: { ...makeMail(vi.fn()), list, enrollManagedOAuth },
+      listManagedConnections: async () => ({ connections: [connection('saved', 'https://gmail.googleapis.com', '/gmail/v1')] }),
+    });
+    await mount.whenLoaded();
+    h.clickAction({ action: 'accounts-open-add' }); h.clickAction({ action: 'accounts-pick-provider', provider: 'gmail' });
+    h.selectField('auth_method', 'managed_oauth');
+    h.selectField('history', 'all');
+    h.field('name', 'work'); h.clickAction({ action: 'accounts-oauth-connect' }); await tick();
+    expect(enrollManagedOAuth.mock.calls[0]![0]).toMatchObject({ history_from: 'all' });
+    mount.dispose();
+  });
+
   it.each([
     { lane: 'mail' as const, provider: 'gmail', origin: 'https://gmail.googleapis.com', path: '/gmail/v1' },
     { lane: 'mail' as const, provider: 'graph', origin: 'https://graph.microsoft.com', path: '/v1.0' },
@@ -237,7 +255,9 @@ describe('managed OAuth account enrollment', () => {
     h.field('name', 'work'); h.clickAction({ action: 'accounts-oauth-connect' }); await tick();
     expect(enrollManagedOAuth).toHaveBeenCalledOnce();
     expect(enrollManagedOAuth.mock.calls[0][0]).toEqual(test.lane === 'mail'
-      ? { provider: test.provider, account_slug: 'work', connection_name: 'saved', send_enabled: false, mutation_enabled: false, backfill_days: 400 }
+      ? { provider: test.provider, account_slug: 'work', connection_name: 'saved', send_enabled: false, mutation_enabled: false,
+        // D-413 slice 3 — the year setting, a year by default, sent as the date it means.
+        history_from: expect.closeTo(Date.now() - 365 * 86_400_000, -4) }
       : { adapter: test.provider, slug: 'work', connection_name: 'saved', write_enabled: false });
     expect(enrollOAuth).not.toHaveBeenCalled(); expect(setOAuthAppConfig).not.toHaveBeenCalled();
     expect(getOAuthClientConfig).not.toHaveBeenCalled(); expect(fake.popupOpenCount()).toBe(0);
@@ -345,7 +365,7 @@ const setup = (over: {
   onGoToChat?: (source: { lane: 'mail' | 'calendar' | 'file'; providerId: string; slug: string }) => void;
   onOpenLane?: (lane: 'mail' | 'calendar' | 'file') => void;
 } = {}) => {
-  const { host, clickAction, field, renderCount } = makeHost();
+  const { host, clickAction, field, selectField, renderCount } = makeHost();
   const fake = makeFakeOAuthEnv({
     ...(over.blockPopup ? { blockPopup: true } : {}),
     ...(over.origin !== undefined ? { origin: over.origin } : {}),
@@ -390,6 +410,7 @@ const setup = (over: {
     host,
     clickAction,
     field,
+    selectField,
     fake,
     enrollOAuth,
     getOAuthClientConfig,
@@ -543,6 +564,21 @@ describe('Mail lane OAuth (mountAccountsLanePanel)', () => {
       expect(provider === 'gcal' ? enrollCalendar : enrollMail).toHaveBeenCalledWith(expect.objectContaining({ oauth_app_id: id, oauth_client_id: 'personal-client' }));
     } finally { mount.dispose(); }
   });
+  it('D-413 slice 3 — sends the year setting chosen: all mail as all, years as the date they mean', async () => {
+    for (const [choice, expected] of [['all', 'all'], ['3650', expect.closeTo(Date.now() - 3650 * 86_400_000, -4)]] as const) {
+      const { mount, clickAction, field, selectField, fake, enrollOAuth } = setup();
+      await mount.whenLoaded();
+      openOAuthForm(clickAction, field, 'gmail');
+      selectField('history', choice);
+      clickAction({ action: 'accounts-oauth-connect' });
+      await tick();
+      fake.dispatchCode('AUTH-CODE-1');
+      await tick();
+      expect(enrollOAuth.mock.calls[0]![0]).toMatchObject({ history_from: expected });
+      mount.dispose();
+    }
+  });
+
   it('Gmail happy path: popup code → enrollOAuth with byte-matched redirect_uri; returns to list', async () => {
     const { mount, clickAction, field, fake, enrollOAuth } = setup();
     await mount.whenLoaded();
@@ -563,7 +599,7 @@ describe('Mail lane OAuth (mountAccountsLanePanel)', () => {
       provider: 'gmail',
       account_slug: 'work',
       code: 'AUTH-CODE-1',
-      backfill_days: 400,
+      history_from: expect.closeTo(Date.now() - 365 * 86_400_000, -4),
       redirect_uri: REDIRECT_URI,
     });
     expect(mount.getState().stage).toBe('list');

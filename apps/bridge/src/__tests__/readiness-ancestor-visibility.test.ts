@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { BridgeCommand } from '@recued/contracts';
+import { BRIDGE_INSPECT_OUTPUT_KEYS, type BridgeCommand } from '@recued/contracts';
 import { buildActionExecutor, type BridgeBrowserApi } from '../actions/executor.js';
 import { inspectPage } from '../actions/page-inspect.js';
 import { checkPageElement } from '../actions/page-wait.js';
@@ -63,12 +63,13 @@ const fixture = (kind: Kind) => {
     const wrapper = node('section', { 'aria-hidden': 'true' }); wrapper.rootHost = parent;
     const slot = node('slot'); append(wrapper, slot); target.assignedSlot = slot;
   }
-  const style = (_element: FixtureElement) => ({ display: 'block' });
+  const style = (_element: FixtureElement) => ({ display: 'block', getPropertyValue: (_name: string) => '' });
   const view = { getComputedStyle: style };
   const doc = { nodeType: 9, documentElement: html, body, defaultView: view, title: 'Fixture', readyState: 'complete',
     querySelectorAll: (selector: string) => selector === '.target' ? matches : [] };
   for (const element of all) element.ownerDocument = doc;
   vi.stubGlobal('document', doc); vi.stubGlobal('window', view);
+  vi.stubGlobal('HTMLElement', FixtureElement);
   vi.stubGlobal('location', { href: url }); vi.stubGlobal('getComputedStyle', style);
   vi.stubGlobal('Node', class { static ELEMENT_NODE = 1; static TEXT_NODE = 3; });
   vi.stubGlobal('recuedPageRefs', { next: 2, byRef: new Map([['e1', target]]), byElement: new WeakMap([[target, 'e1']]) });
@@ -142,10 +143,49 @@ describe('inherited ARIA visibility in readiness and inspection', () => {
       truncated: false, selector_matches: 1, selected_index: 1, loading: false } });
   });
 
+  it('binds a requested document response to its fetched address', async () => {
+    fixture('visible');
+    const location = { href: url };
+    const entry = { name: url, responseStatus: 403 };
+    vi.stubGlobal('location', location);
+    vi.stubGlobal('performance', { getEntriesByType: () => [entry] });
+    const api: BridgeBrowserApi = {
+      async findTabByUrlPattern() { return null; }, async executeScript() { return null; },
+      async captureVisibleTab() { return null; }, async showNotification(id) { return id; },
+      async executeInDocument(_target, func, args) { return { document_id: 'DOC7', result: await func(...args) }; },
+    };
+    const executor = buildActionExecutor(api);
+    const inspect = (expects_output_keys: string[]) => executor.execute({
+      action: 'inspect', cancel: { signalled: false },
+      command: {
+        command_id: 'inspect', recipe_run_id: 'run', step_id: 'step', action: 'inspect',
+        ingredient: { publisher_id: 'fixture', slug: 'fixture', version: '1', surface_kind: 'reading',
+          domain_allowlist: ['https://example.test/*'], domain_allowlist_signature: 'fixture' },
+        target_domain_pattern: 'https://example.test/*', args: { page: '7:DOC7' },
+        expects_output_keys, timeout_ms: 5000, idempotency_key: 'inspect',
+      },
+    });
+    const currentKeys = [...BRIDGE_INSPECT_OUTPUT_KEYS];
+    const legacy = await inspect(currentKeys.filter(key => key !== 'document_response_status'));
+    expect(legacy.status, JSON.stringify(legacy)).toBe('ok');
+    expect(legacy.outputs).not.toHaveProperty('document_response_status');
+    location.href = url + '#details';
+    expect(await inspect(currentKeys)).toMatchObject({ status: 'ok', outputs: { url: location.href, document_response_status: 403 } });
+    location.href = url + '?view=other';
+    const changed = await inspect(currentKeys);
+    expect(changed.status).toBe('ok');
+    expect(changed.outputs).not.toHaveProperty('document_response_status');
+    location.href = url;
+    entry.responseStatus = 0;
+    const masked = await inspect(currentKeys);
+    expect(masked.status).toBe('ok');
+    expect(masked.outputs).not.toHaveProperty('document_response_status');
+  });
+
   it('keeps scoped visible reads within their output budget', () => {
     fixture('bounded');
     const answer = inspectPage({ selector: check.selector }, { ...limits, max_chars: 32 });
-    if (!('outputs' in answer)) throw new Error('missing bounded inspection');
+    if (!('outputs' in answer) || !('html' in answer.outputs)) throw new Error('missing bounded inspection');
     expect(answer.outputs.html.length).toBeLessThanOrEqual(32);
     expect(answer.outputs.truncated).toBe(true);
   });
@@ -153,7 +193,7 @@ describe('inherited ARIA visibility in readiness and inspection', () => {
   it('preserves the whole-page exclusion and its visible sibling', () => {
     fixture('mixed');
     const answer = inspectPage({}, limits);
-    if (!('outputs' in answer)) throw new Error('missing whole-page inspection');
+    if (!('outputs' in answer) || !('html' in answer.outputs)) throw new Error('missing whole-page inspection');
     expect(answer.outputs.html).not.toContain('Ready excluded');
     expect(answer.outputs.html).toContain('Ready public');
   });

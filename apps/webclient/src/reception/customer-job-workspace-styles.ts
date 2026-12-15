@@ -41,6 +41,52 @@ ${jobs} [data-customer-job-payment-statement] { gap: 16px; }
 [data-customer-work] [data-customer-job-header] { gap: 8px; padding-top: 12px; }
 [data-customer-work] [data-customer-job-header] h2 { font-size: 18px; line-height: 1.4; }
 [data-customer-work] [data-customer-job-header] p { font-size: 12px; line-height: 1.5; }
+[data-job-overview-header] .customer-job-identity { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+${jobs} [data-job-overview] > section { display: grid; gap: 12px; align-content: start; min-width: 0; }
+${jobs} [data-job-overview] .job-overview-heading {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px;
+}
+${jobs} [data-job-overview] .job-statuses > div { overflow-wrap: anywhere; }
+${jobs} .job-overview-warning { padding: 8px 10px; border-inline-start: 2px solid var(--accent); background: var(--surface-sunk); }
+${jobs} [data-job-overview] summary { color: var(--accent); font-weight: 650; cursor: pointer; }
+${jobs} .job-overview-status > details { border-top: 1px solid var(--border); padding-top: 10px; }
+${jobs} .job-agreement-details { display: grid; gap: 10px; margin-top: 10px; }
+${jobs} .job-agreement-details :is(h4, pre) { margin: 0; }
+${jobs} .job-agreement-details h4 { margin-bottom: 4px; }
+${jobs} .job-agreement-facts, ${jobs} .job-purchase-state { color: var(--fg-muted); }
+${jobs} .job-overview-purchases p:empty { display: none; }
+${jobs} .job-overview-purchases ul { margin: 0; padding: 0; list-style: none; }
+${jobs} .job-overview-purchases li {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, max-content); align-items: baseline;
+  gap: 2px 12px; padding: 7px 0 8px; border-top: 1px solid var(--border); overflow-wrap: anywhere;
+}
+${jobs} .job-purchase-amount { text-align: end; font-variant-numeric: tabular-nums; }
+${jobs} .job-purchase-state { grid-column: 1 / -1; font-size: 12px; }
+${jobs} .job-overview-purchases details > ul { margin-top: 8px; }
+${jobs} .job-overview-purchases details > p { margin-top: 8px; }
+@media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
+  [data-customer-work] [data-job-overview-header] {
+    grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 18px; padding-top: 8px;
+  }
+  [data-job-overview-header] > :is(a:first-child, nav, small) { grid-column: 1 / -1; }
+  [data-job-overview-header] .customer-job-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 12px; }
+  [data-job-overview-header] .customer-job-primary:not([hidden]) {
+    display: inline-flex; align-items: center; justify-self: end; min-height: 36px; padding: 6px 12px;
+    border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); background: var(--surface); text-decoration: none;
+  }
+  [data-job-overview-header] .customer-job-review:not([hidden]), ${jobs} [data-job-overview] .job-overview-primary {
+    color: var(--on-accent, #fff); background: var(--accent); border-color: var(--accent);
+  }
+  ${jobs} [data-job-overview] { align-items: start; gap: 12px; padding: 12px 0 0; border: 0; }
+  ${jobs} [data-job-overview]:has(> .job-overview-purchases) { grid-template-columns: minmax(0, 1.72fr) minmax(0, 1fr); }
+  ${jobs} [data-job-overview] > section {
+    padding: 14px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); background: var(--surface);
+  }
+  ${jobs} [data-job-overview] .job-overview-heading { min-height: var(--wc-control-h, 40px); }
+  ${jobs} [data-job-overview] .job-statuses { gap: 8px; }
+  ${jobs} [data-job-overview] .job-statuses > div { padding: 10px; gap: 4px; }
+  ${jobs} [data-job-overview] .job-overview-primary { font-weight: 650; }
+}
 @media (max-width: 640px) {
   ${jobs} article, ${jobs} :is([data-job-timeline], [data-job-closeout]) { padding: 12px; gap: 12px; }
   ${jobs} form[aria-label="Find customer jobs"] { grid-template-columns: minmax(0, 1fr) auto; }

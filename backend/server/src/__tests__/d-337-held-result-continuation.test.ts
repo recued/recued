@@ -17,6 +17,7 @@ import type {
   InternalToolRegistry,
   RecuedServerSignature,
 } from '@recued/contracts';
+import { aiAutomationTurnSource } from '@recued/contracts';
 import { CARRIED_HELD_RESULTS_NOTE, createChatOrchestrator, HELD_RESULT_TURN_NOTE, HELD_RESULTS_TURN_NOTE, type ExecuteChatAiCall } from '../chat-orchestrator.js';
 import { withQueuedChatTurns, type ChatTurnQueue } from '../chat-turn-queue.js';
 import { createChatTurnQueueStore } from '../storage/chat-turn-queue-store.js';
@@ -224,6 +225,27 @@ describe('D-337 — queued in the conversation\'s own order', () => {
     expect(await continuations.continueWith(continuation({ run_id: 'run-5', source: email }))).toBe(true);
     expect(q.submitted[2]!.command.input).toMatchObject({ held_source: email });
     expect(q.submitted).toHaveLength(3);
+  });
+
+  // D-410 slice 3 (§15.1) — an AI automation's case is kept after an ask: its continuation runs as the automation,
+  //   never the owner's chat, and on the model the dish chose.
+  it('carries an AI automation\'s turn on as the automation, on its dish\'s model; the owner\'s own automation is no conversation', async () => {
+    const q = recordingQueue();
+    const runTurn = vi.fn(async () => ({ turn_id: 'turn-9' }));
+    const asked: unknown[] = [];
+    const continuations = createHeldResultContinuations({ queue: q.queue as never, runTurn,
+      aiAutomationModelPref: (source) => { asked.push(source); return { current: 'byok', source_id: 'slot_2' }; } });
+    const automation = aiAutomationTurnSource({ dish_id: 'dsh_desk', recipe_id: 'front-desk', case_id: 'case_1',
+      incident_rank: 'normal', settings: { switched_over: true, grid: { preset: 'balanced' }, model_source_id: 'slot_2' } });
+    expect(await continuations.continueWith(continuation({ source: automation }))).toBe(true);
+    expect(q.submitted[0]!.command.input).toMatchObject({ held_source: automation });
+    await q.handler()(q.submitted[0]!.command as never, 'turn-9', vi.fn(), vi.fn());
+    expect(runTurn).toHaveBeenLastCalledWith(expect.objectContaining({ held_source: automation, model_pref: { current: 'byok', source_id: 'slot_2' } }));
+    expect(asked).toEqual([automation]);
+    // The same shape without an automation is the owner's own recipe: nothing carries on.
+    const ownRecipe: ExecutionSource = { channel: 'reactive', actor: 'system', event_kind: 'data.mail.created', source_recipe: 'front-desk' };
+    expect(await continuations.continueWith(continuation({ run_id: 'run-2', source: ownRecipe }))).toBe(false);
+    expect(q.submitted).toHaveLength(1);
   });
 
   it('carries a scheduled conversation on as the chat it is; a scheduled recipe is no conversation', async () => {

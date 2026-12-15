@@ -9,7 +9,7 @@
  *  Slice K: in such a conversation, while a call of a turn waits for the owner's answer, a further
  *  call of that turn that would ask them is not asked (`askAfterWaiting`): the model makes it once
  *  the conversation carries on with the first call's outcome. */
-import type { ExecutionSource } from '@recued/contracts';
+import { isAiAutomationTurnSource, type AiAutomationTurnSource, type ExecutionSource } from '@recued/contracts';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -42,8 +42,18 @@ export const isOwnScheduledConversationSource = (source: ExecutionSource): boole
 export const conversationCarriesOn = (source: unknown): boolean => {
   if (!isRecord(source)) return false;
   const s = source as unknown as ExecutionSource;
-  return isOwnAppChatSource(s) || isOwnScheduledConversationSource(s) || isOwnMessengerSource(s);
+  return isOwnAppChatSource(s) || isOwnScheduledConversationSource(s) || isOwnMessengerSource(s)
+    // D-410 slice 3 — an AI automation's case carries on after an ask, as the automation's (§15.1).
+    || isAiAutomationTurnSource(s);
 };
+
+/** The source a continuation runs as (`held_source`): the owner's own messenger or email conversation's, or an AI
+ *  automation's turn, which stays the automation's after an ask (D-410 §15.1). Anything else goes on as the app's
+ *  chat. */
+export const carriedHeldSource = (
+  source: unknown,
+): Extract<ExecutionSource, { channel: 'messenger'; actor: 'user_self' }> | AiAutomationTurnSource | undefined =>
+  isOwnMessengerSource(source) || isAiAutomationTurnSource(source) ? source : undefined;
 
 /** What a held run or a held pack action, in a conversation that carries on, tells the model
  *  comes after it (`after_approval`). ⛔ Without it the model was left to guess what came next: a
@@ -63,6 +73,16 @@ export const HELD_CARRIES_ON_MESSAGE =
   + 'result, even one that would wait for approval too: it could then run first, or run although '
   + 'this one was declined. Do not ask the user to tell you when it is done.';
 
+/** D-410 ruling 22 — the same for a call held for a colleague's yes: the conversation carries on once they answer, or
+ *  the wait for them ends, and nothing that should follow it runs before.
+ *  ⚠ Model-facing string — see `chat-prompt-optimization-log.md`. */
+export const HELD_FOR_COLLEAGUE_CARRIES_ON_MESSAGE =
+  'Once the colleague answers, or the wait for them ends, this conversation carries on by itself: you will get this '
+  + 'call and its outcome then, as if it had just returned, and can take the next step it needs. Until then, do not '
+  + 'take a step that should only happen after this one, or that needs its result, even one that would wait for '
+  + 'approval too: it could then run first, or run although this one was declined. Do not ask the user to tell you '
+  + 'when it is done.';
+
 /** The turn's calls that wait for the owner's answer, in `turn_state` (one turn's process-local
  *  scratch: never stored, never sent): the tool, and the held run when there is one. */
 const WAITING_IN_TURN = 'd337.waiting_in_turn';
@@ -74,6 +94,10 @@ export const ROUND_GATHER_STATE = 'd177.round_gather';
 interface WaitingCall {
   readonly tool: string;
   readonly run?: string;
+  /** 2026-12-12 (D-342 §67) — a write put to the owner: its arguments, so a further call's own
+   *  check can be told apart from what this one would change (`checkableWhileWaiting`). None for a held
+   *  run or pack action, which may change anything. */
+  readonly args?: unknown;
 }
 
 const waitingIn = (turn_state: Map<string, unknown> | undefined): readonly WaitingCall[] => {
@@ -89,11 +113,14 @@ export const noteWaitingInTurn = (
   turn_state: Map<string, unknown> | undefined,
   tool_name: string,
   run_id?: string,
+  args?: unknown,
 ): void => {
   if (turn_state === undefined) return;
   const waiting = waitingIn(turn_state);
   if (run_id !== undefined && waiting.some((call) => call.run === run_id)) return;
-  turn_state.set(WAITING_IN_TURN, [...waiting, { tool: tool_name, ...(run_id !== undefined ? { run: run_id } : {}) }]);
+  turn_state.set(WAITING_IN_TURN, [...waiting, {
+    tool: tool_name, ...(run_id !== undefined ? { run: run_id } : {}), ...(args !== undefined ? { args } : {}),
+  }]);
 };
 
 /** The owner's 3a (2026-11-07) — how long a turn of the owner's own app chat waits, in all, for
@@ -138,6 +165,66 @@ export const askAfterWaiting = (
   const round = turn_state?.get(ROUND_GATHER_STATE) as { members?: ReadonlyArray<{ tool_name?: unknown }> } | undefined;
   const kept = round?.members?.[0]?.tool_name;
   return typeof kept === 'string' ? kept : undefined;
+};
+
+/** The records a call's arguments name: each string at a key that holds an id (`id`, `ids`, `…_id`,
+ *  `…_ids`, `belongs_to`) or an email (`email`, `emails`, `…_email`), at any depth, compared as lower case. */
+const NAMING_KEY = /^(?:id|ids|belongs_to|emails?)$|_(?:ids?|emails?)$/u;
+const recordsNamed = (value: unknown, key?: string, into: Set<string> = new Set()): Set<string> => {
+  if (typeof value === 'string') {
+    if (key !== undefined && NAMING_KEY.test(key) && value.trim() !== '') into.add(value.trim().toLowerCase());
+  } else if (Array.isArray(value)) {
+    for (const item of value) recordsNamed(item, key, into);
+  } else if (value !== null && typeof value === 'object') {
+    for (const [name, item] of Object.entries(value)) recordsNamed(item, name, into);
+  }
+  return into;
+};
+
+/** A day's record (`episode.record`) by what it keeps: its days' records, and the tasks it ticks off
+ *  (each recorded `done`). The pursuits it counts toward are cited, never changed (`episode-record-tool.ts`). */
+const dayRecordKeys = (args: unknown, ticked: boolean): Set<string> => {
+  const keys = new Set<string>();
+  if (args === null || typeof args !== 'object') return keys;
+  const { day, records } = args as { day?: unknown; records?: unknown };
+  if (typeof day === 'string') keys.add(`day:${day}`);
+  for (const record of Array.isArray(records) ? records : []) {
+    if (record === null || typeof record !== 'object') continue;
+    const { day: on, outcome, item } = record as { day?: unknown; outcome?: unknown; item?: { collection?: unknown; id?: unknown } | null };
+    if (typeof on === 'string') keys.add(`day:${on}`);
+    if (ticked && outcome === 'done' && item?.collection === 'task' && typeof item.id === 'string') keys.add(item.id.trim().toLowerCase());
+  }
+  return keys;
+};
+
+/** 2026-12-12 (D-342 §67; the owner: "go ahead") — may a call this turn would answer "Not asked"
+ *  (`askAfterWaiting`) meet its own check first (`checkBeforeAsking`), so a call that will be refused is
+ *  told so at once? Only when nothing it waits on could change what that check reads: each waiting call
+ *  is a write whose arguments were noted, and none would change a record this call names. A write
+ *  changes the records its arguments name, except a day's record, which changes only its days' records
+ *  and the tasks it ticks off. A held run or pack action may change anything: while one waits, nothing
+ *  is checked early, and the call is "Not asked" as before.
+ *  ⛔ Found live (best_insist, 3 of 3): told only "Not asked … tell them it comes after", the chat
+ *  promised "I'll update your 100 m best to 10.4 s", which its own check refused once the owner had
+ *  approved the day's record. */
+export const checkableWhileWaiting = (
+  turn_state: Map<string, unknown> | undefined,
+  tool_name: string,
+  args: unknown,
+): boolean => {
+  const round = turn_state?.get(ROUND_GATHER_STATE) as { members?: ReadonlyArray<{ tool_name?: unknown; args?: unknown }> } | undefined;
+  const waiting: ReadonlyArray<{ readonly tool: unknown; readonly args?: unknown }> = [
+    ...waitingIn(turn_state),
+    ...(round?.members ?? []).map((member) => ({ tool: member.tool_name, args: member.args })),
+  ];
+  const reads = tool_name === 'episode.record'
+    ? new Set([...recordsNamed(args), ...dayRecordKeys(args, false)])
+    : recordsNamed(args);
+  return waiting.every((call) => {
+    if (call.args === undefined || typeof call.tool !== 'string') return false;
+    const changes = call.tool === 'episode.record' ? dayRecordKeys(call.args, true) : recordsNamed(call.args);
+    return ![...changes].some((key) => reads.has(key));
+  });
 };
 
 /** D-177 §N.15.9 — does a call of an EARLIER round still wait (a round's own kept holds aside)? A

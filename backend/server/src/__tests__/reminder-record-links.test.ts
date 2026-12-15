@@ -2,11 +2,12 @@ import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { defaultQuietHoursPolicy, REMINDER_HISTORY_MS, type ReminderRecordReference, type WorkEntity } from '@recued/contracts';
 import { wireReminderDispatchers } from '../composition/bin/wire-reminders.js';
 import { makeReminderHandlers } from '../reminders/reminder-rpc-handler.js';
 import { createReminderDispatchers } from '../reminders/reminder-service.js';
+import { createReminderDelivery } from '../reminders/reminder-delivery.js';
 import { createReminderStore, ensureReminderSchema } from '../storage/reminder-store.js';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
 
@@ -34,6 +35,113 @@ beforeEach(() => {
     direction: 'outbound', derivation: 'user_declared', promised_at: NOW, promised_for_at: NOW + 2 * 86400_000 }, NOW);
 });
 afterEach(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+
+it('follows the current deadline after restart and a missing due time, including a move into the next delivery tick', async () => {
+  const saved = work.readTask('task-one')!, hour = 3_600_000;
+  const { at: _fixed, ...plain } = request();
+  const args = { ...plain, record_ref: { ...plain.record_ref, kind: 'task' as const }, lead_minutes: 120 };
+  const { reminder } = await rpc()['reminder.create_for_task_deadline'](args, client);
+  const id = reminder.reminder_id;
+  expect(reminder.at).toBe(saved.due_at! - 2 * hour);
+  const send = vi.fn(async () => ({ delivered_to: ['in_app'] }));
+
+  db.close(); db = new Database(join(dir, 'test.db'));
+  work = createWorkEntityStore(db); reminders = createReminderStore(db);
+  const delivery = createReminderDelivery({ store: reminders, readTask: id => work.readTask(id),
+    send, isQuiet: () => false, now: () => clock });
+  work.writeTask({ ...saved, due_at: undefined }, NOW + 1);
+  clock = reminder.at;
+  await delivery.tick();
+  expect(reminders.get(id)).toMatchObject({ state: 'pending', task_deadline_issue: 'missing_due_time' });
+  expect(send).toHaveBeenCalledTimes(0);
+
+  const later = saved.due_at! + 4 * hour;
+  work.writeTask({ ...saved, due_at: later }, clock);
+  const replay = await rpc()['reminder.create_for_task_deadline'](args, client);
+  expect(replay.reminder).toMatchObject({ reminder_id: id, at: later - 2 * hour });
+  expect(replay.reminder.task_deadline_issue).toBeUndefined();
+  const updated = await rpc()['reminder.update']({ reminder_id: id, lead_minutes: 60 }, client);
+  expect(updated.reminder).toMatchObject({ at: later - hour, task_deadline_lead_minutes: 60 });
+  await expect(rpc()['reminder.update']({ reminder_id: id, at: later - 2 * hour }, client)).rejects.toMatchObject({ code: 'bad_request' });
+  work.writeTask({ ...saved, due_at: clock + hour }, clock);
+  await delivery.tick();
+  await delivery.tick();
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(reminders.get(id)).toMatchObject({ state: 'delivered', at: clock });
+});
+
+it('binds deadline reminders to one timed local task and skips a completion during another reminder’s send', async () => {
+  const { at: _fixed, ...plain } = request();
+  const saved = work.readTask('task-one')!;
+  const args = { ...plain, record_ref: { ...plain.record_ref, kind: 'task' as const }, lead_minutes: 120 };
+  const handlers = rpc();
+  await expect(handlers['reminder.create_for_task_deadline']({ ...args, record_ref: { ...args.record_ref, created_at: NOW + 1 } }, client))
+    .rejects.toMatchObject({ code: 'bad_request' });
+  work.writeTask({ ...saved, due_at: Date.parse('2026-11-22') }, clock);
+  await expect(handlers['reminder.create_for_task_deadline'](args, client)).rejects.toMatchObject({ code: 'bad_request' });
+  const recurring = work.writeTask({ id: 'repeating-task', source_id: 'recued.task', title: 'Weekly filing', done: false,
+    due_at: saved.due_at, repeat: { frequency: 'weekly', mode: 'on_schedule', time_zone: 'UTC' } }, clock);
+  await expect(handlers['reminder.create_for_task_deadline']({ ...args, record_ref: { ...ref(work.readByKind('task', recurring.id)!), kind: 'task' } }, client))
+    .rejects.toMatchObject({ code: 'bad_request' });
+  work.writeTask(saved, clock);
+  const { reminder } = await handlers['reminder.create_for_task_deadline'](args, client);
+  expect(reminder.only_if_task_open).toBe(true);
+  clock = reminder.at;
+  reminders.create({ text: 'First reminder', at: clock - 1, time_zone: 'UTC', origin: {} }, clock);
+  const send = vi.fn(async () => {
+    work.writeTask({ ...saved, done: true }, clock);
+    // This also invalidates the reminder snapshot already queued by the tick.
+    reminders.update(reminder.reminder_id, { text: 'Updated wording' }, clock);
+    return { delivered_to: ['in_app'] };
+  });
+  const delivery = createReminderDelivery({ store: reminders, readTask: id => work.readTask(id),
+    send, isQuiet: () => false, now: () => clock });
+  await delivery.tick();
+  await delivery.tick();
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(reminders.get(reminder.reminder_id)).toMatchObject({ state: 'skipped', skip_reason: 'task_completed', attempts: 0 });
+});
+
+it.each(['completed', 'reopened', 'replaced'] as const)('checks the exact local task before delivery when it was %s', async outcome => {
+  const handlers = rpc(), args = request();
+  const { reminder } = await handlers['reminder.create_if_task_open'](args, client);
+  expect(reminder.only_if_task_open).toBe(true);
+  await expect(handlers['reminder.create'](args, client)).rejects.toMatchObject({ code: 'conflict' });
+  await expect(handlers['reminder.create_if_task_open']({
+    ...request(ref(work.readByKind('commitment', 'promise-one')!)), creation_id: 'non-task',
+  }, client)).rejects.toMatchObject({ code: 'bad_request' });
+  const onTimedReminder = vi.fn(), send = vi.fn(async () => ({ delivered_to: ['in_app'] }));
+  const delivery = createReminderDelivery({ store: reminders, readTask: id => work.readTask(id),
+    send, onTimedReminder, isQuiet: () => false, now: () => clock });
+  const saved = work.readTask('task-one')!;
+  work.writeTask({ ...saved, done: true, updated_at: NOW + 10 }, NOW + 10);
+  await delivery.tick();
+  expect(reminders.get(reminder.reminder_id)?.state).toBe('pending');
+  if (outcome === 'reopened') work.writeTask({ ...saved, done: false, updated_at: NOW + 20 }, NOW + 20);
+  if (outcome === 'replaced') {
+    work.deleteTask(saved.id, { tombstone: false });
+    work.writeTask({ id: saved.id, source_id: saved.source_id, title: 'A different task', done: false }, NOW + 20);
+  }
+  clock = args.at;
+  await delivery.tick();
+  await delivery.tick();
+  const history = await handlers['reminder.list']({
+    page: { state: 'all', history_only: true, record_ref: args.record_ref },
+  }, client);
+  const state = outcome === 'reopened' ? 'delivered' : 'skipped';
+  expect(history.reminders).toMatchObject([{
+    reminder_id: reminder.reminder_id, only_if_task_open: true, state,
+    ...(outcome === 'completed' ? { skip_reason: 'task_completed', delivered_at: null } : {}),
+    ...(outcome === 'replaced' ? { skip_reason: 'task_unavailable', delivered_at: null } : {}),
+  }]);
+  expect(send).toHaveBeenCalledTimes(outcome === 'reopened' ? 1 : 0);
+  expect(onTimedReminder).toHaveBeenCalledTimes(outcome === 'reopened' ? 1 : 0);
+  expect(reminders.get(reminder.reminder_id)?.attempts).toBe(outcome === 'reopened' ? 1 : 0);
+  expect((await handlers['reminder.create_if_task_open'](args, client)).reminder).toMatchObject({
+    reminder_id: reminder.reminder_id, state,
+  });
+  expect(reminders.countPending()).toBe(0);
+});
 
 it('retains exact task and commitment identities across restart, edits and history without changing either source', async () => {
   const before = [work.readByKind('task', 'task-one'), work.readByKind('commitment', 'promise-one')];

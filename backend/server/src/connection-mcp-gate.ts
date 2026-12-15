@@ -62,18 +62,48 @@ import type Database from 'better-sqlite3';
 import {
   CONNECTION_MCP_READ_SLUG,
   CONNECTION_MCP_WRITE_SLUG,
+  GENERATED_PACK_PUBLISHER,
   isRiskTierAtMost,
   type OperationRiskTier,
 } from '@recued/contracts';
 import { IngredientError } from '@recued/ingredients';
+import { looksLikeGeneratedMcpPackSlug, mcpToolDescriptorFingerprint } from '@recued/ingredient-authoring';
 import type { ConnectionAdapterDeps } from '@recued/ingredients';
 import type { ContractStore } from './storage/contract-store.js';
 import type { IngredientManifest } from '@recued/contracts';
 import { createConnectionCatalogBindingStore } from './storage/connection-catalog-binding-store.js';
 import { createContractScanFn } from './storage/contract-store.js';
 import { createChatConnectionPackTiers } from './chat-connection-pack-coverage.js';
+import { readMcpToolObservation } from './mcp-tool-observation.js';
 
 type GateDispatch = NonNullable<ConnectionAdapterDeps['gateDispatch']>;
+
+/** Compare the installed operation's exact descriptor with the last complete
+ * observation on the resolved connection. The step's operation key comes
+ * from catalog dispatch and survives a concurrent pack re-review. */
+export const assertGeneratedMcpToolCurrent = (
+  getManifest: (slug: string) => IngredientManifest | null,
+  { kind, record, params, call }: Parameters<GateDispatch>[0],
+): void => {
+  const step = call.stepMeta;
+  if (kind !== 'mcp' || step?.surface_dispatch !== true || !step.surface_operation_key
+    || !looksLikeGeneratedMcpPackSlug(call.slug)) return;
+  const manifest = getManifest(call.slug);
+  if (manifest && manifest.author !== GENERATED_PACK_PUBLISHER) return;
+  const binding = manifest?.surfaces?.api?.executes?.[step.surface_operation_key];
+  const observed = readMcpToolObservation(record.health_json);
+  const dispatchBinding = step.surface_mcp_binding;
+  if (binding?.kind === 'mcp' && dispatchBinding && dispatchBinding.tool === params.tool && dispatchBinding.tool === binding.tool) {
+    const fingerprint = mcpToolDescriptorFingerprint({ name: binding.tool, input_schema: binding.arguments_schema });
+    const resolved = mcpToolDescriptorFingerprint({ name: dispatchBinding.tool, input_schema: dispatchBinding.arguments_schema });
+    if (resolved === fingerprint && (!observed || observed.hashes.includes(fingerprint))) return;
+  }
+  const tool = typeof params.tool === 'string' ? params.tool : step.surface_operation_key;
+  throw new IngredientError('MCP_TOOL_CHANGED',
+    `${tool} on “${record.name}” changed after this operation was installed. Review the changed tool in Settings → Connections.`,
+    { name: record.name, tool, operation_id: `${GENERATED_PACK_PUBLISHER}.${call.slug}.${step.surface_operation_key}`,
+      ...(observed?.observed_at !== undefined ? { observed_at: observed.observed_at } : {}) });
+};
 
 /** Build the gate over a live tier lookup. Pure w.r.t. its deps — the
  *  SQLite-backed production wiring goes through `createConnectionMcpGateFromDb`
@@ -153,7 +183,7 @@ export const createConnectionMcpGateFromDb = (
 ): GateDispatch => {
   void db;
   let resolve: ((name: string) => ReadonlyMap<string, OperationRiskTier> | undefined) | undefined;
-  return createConnectionMcpClassificationGate({
+  const classify = createConnectionMcpClassificationGate({
     resolveToolTiers: (connection_name) => {
       if (!resolve) {
         const { contractStore, getManifest } = deps;
@@ -176,4 +206,8 @@ export const createConnectionMcpGateFromDb = (
       return resolve(connection_name);
     },
   });
+  return args => {
+    if (deps.getManifest) assertGeneratedMcpToolCurrent(deps.getManifest, args);
+    classify(args);
+  };
 };

@@ -120,3 +120,69 @@ describe('D-177 §N.15.9 (1c-b) — the Approvals page names the group\'s card o
       .toEqual({ session_id: 'chat-a', plan_id: 'plan-run-1', changeable: true });
   });
 });
+
+describe('D-410 slice 10 — a card answered before its call\'s ask is out raises that ask first', () => {
+  const OPTIONS = [{ id: 'approve' }, { id: 'deny' }];
+  /** A block whose open asks are the ones raised so far. */
+  const blockOf = () => {
+    const asks: Array<Record<string, unknown>> = [];
+    const submitAnswer = vi.fn(async () => 'answered' as const);
+    return {
+      asks, submitAnswer,
+      block: { listUnresolvedAsks: async () => asks.map((ask) => ({ status: 'open', options: OPTIONS, ...ask })), submitAnswer },
+    };
+  };
+
+  it('a kept call\'s card: its own ask goes out, and the answer, a yes or a no, goes through it', async () => {
+    for (const option of ['approve', 'deny'] as const) {
+      const { asks, block, submitAnswer } = blockOf();
+      const raiseKept = vi.fn(async (run_id: string) => { asks.push(own(Number(run_id.slice('run-'.length)))); return true; });
+      expect(await createHeldPlanAskAnswerer(block as never, undefined, raiseKept)('run-1', option)).toBe('answered');
+      expect(raiseKept).toHaveBeenCalledWith('run-1');
+      expect(submitAnswer).toHaveBeenCalledWith({ ask_id: 'ask-own-1', option, via: 'ui' });
+    }
+  });
+
+  it('a call whose ask is out is answered through it, and nothing is raised', async () => {
+    const { asks, block } = blockOf();
+    asks.push(own(1));
+    const raiseKept = vi.fn(async () => true);
+    expect(await createHeldPlanAskAnswerer(block as never, undefined, raiseKept)('run-1', 'approve')).toBe('answered');
+    expect(raiseKept).not.toHaveBeenCalled();
+  });
+
+  it('a call kept nowhere, or whose ask could not go out, has none: nothing is answered', async () => {
+    for (const raised of ['not_kept', 'throws'] as const) {
+      const { block, submitAnswer } = blockOf();
+      const raiseKept = vi.fn(async () => { if (raised === 'throws') throw new Error('the block is down'); return false; });
+      expect(await createHeldPlanAskAnswerer(block as never, undefined, raiseKept)('run-1', 'approve')).toBe('no_ask');
+      expect(submitAnswer).not.toHaveBeenCalled();
+    }
+  });
+
+  it('a call held for its time that is going, or went, nobody having stopped it: its card\'s answer finds it closed, '
+    + 'never cancelled or expired', async () => {
+    for (const option of ['approve', 'deny'] as const) {
+      const { block, submitAnswer } = blockOf();
+      const raiseKept = vi.fn(async () => false);
+      const gone = vi.fn((run_id: string) => run_id === 'run-1');
+      // Its hold already resumed reads as expired to the hold reader: going is asked first.
+      const answer = createHeldPlanAskAnswerer(block as never, async () => true, raiseKept, gone);
+      expect(await answer('run-1', option)).toBe('closed');
+      expect(gone).toHaveBeenCalledWith('run-1');
+      // Any other held call with no ask is as it was.
+      expect(await answer('run-2', option)).toBe('expired');
+      expect(submitAnswer).not.toHaveBeenCalled();
+    }
+  });
+
+  it('…and one whose ask is out (it asks instead) is answered through it, whatever became of its item', async () => {
+    const { asks, block, submitAnswer } = blockOf();
+    asks.push(own(1));
+    const gone = vi.fn(() => true);
+    expect(await createHeldPlanAskAnswerer(block as never, undefined, vi.fn(async () => false), gone)('run-1', 'deny'))
+      .toBe('answered');
+    expect(gone).not.toHaveBeenCalled();
+    expect(submitAnswer).toHaveBeenCalledWith({ ask_id: 'ask-own-1', option: 'deny', via: 'ui' });
+  });
+});

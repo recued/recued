@@ -1,8 +1,9 @@
 /** Browser-only transport fixture. Production storage, pairing, proof checking
  * and atomic activation are tested through SQLite and actual WebSocket RPC. */
 import { runRecipeRegression } from '@recued/engine';
+import { RpcError } from '@recued/contracts';
 import type { RecipeDefinition, RecipeReleaseView, RecipeReleaseMutation, RecipeReleaseReview,
-  RecipeRegressionVersion } from '@recued/contracts';
+  RecipeRegressionVersion, RecipeReleaseCallerImpact, RecipeReleaseScheduleImpact } from '@recued/contracts';
 import type { RecipeReleaseCaller } from '../../src/kitchen/recipe-editor/recipe-release-caller.js';
 import { regressionHarnessRecipe } from './recipe-regression.js';
 interface State { view: RecipeReleaseView; requests: Record<string,{ fingerprint: string; result: RecipeReleaseMutation }>; review: RecipeReleaseReview | null }
@@ -14,6 +15,20 @@ const canonical = (value: unknown): string => {
 const digest = async (value: unknown): Promise<string> => 'sha256:' + [...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(canonical(value))))].map(byte => byte.toString(16).padStart(2,'0')).join('');
 export const createReleaseHarnessCaller = (): RecipeReleaseCaller => {
   const key = 'recued-release-browser', scenario = new URLSearchParams(location.search).get('releases');
+  const scheduleImpact = (): RecipeReleaseScheduleImpact => {
+    const needsBoard = sessionStorage.getItem('release-fixture-board-missing') === 'true';
+    return { checked_count: 1, affected_count: needsBoard ? 1 : 0, affected: needsBoard ? [{
+      schedule_id: 'monday-client-digest', dish_name: 'Client digest', missing_settings: ['Board'],
+      timing: { kind: 'recurring', cron_expression: '30 8 * * 1', time_zone: 'America/Los_Angeles' },
+    }] : [] };
+  };
+  const callerImpact = (): RecipeReleaseCallerImpact => {
+    const stale = sessionStorage.getItem('release-fixture-caller-stale') === 'true';
+    return { checked_count: 1, affected_count: stale ? 1 : 0, affected: stale ? [{
+      recipe_id: 'weekly-project-review', recipe_name: 'Weekly project review', phase: 'run', step_id: 'load_project',
+      missing_inputs: ['workspace_id'], removed_inputs: ['project_id'],
+    }] : [] };
+  };
   const read = async (): Promise<State> => {
     const stored = sessionStorage.getItem(key); if (stored) return JSON.parse(stored);
     return { view: { recipe_id: regressionHarnessRecipe.recipe_id,supported: true,managed: false,revision: 0,
@@ -73,6 +88,14 @@ export const createReleaseHarnessCaller = (): RecipeReleaseCaller => {
         const timer = setTimeout(() => { signal.removeEventListener('abort',abort); resolve(); },scenario === 'slow' ? 20_000 : 800);
         if (signal.aborted) abort(); else signal.addEventListener('abort',abort,{ once: true });
       });
+      if (scenario === 'hold-test') await new Promise<void>((resolve, reject) => {
+        const event = 'release-fixture-complete-test';
+        const complete = () => { signal.removeEventListener('abort', abort); resolve(); };
+        const abort = () => { window.removeEventListener(event, complete); reject(signal.reason); };
+        window.addEventListener(event, complete, { once: true });
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+      });
       const result = await runRecipeRegression(saved.suite,draft.recipe,signal); signal.throwIfAborted();
       const current = await read(); checkRevision(current,request.expected_revision);
       if (result.failed === 0) current.view.qualification = { receipt_id: crypto.randomUUID(),draft_revision: draft.revision,candidate_digest: draft.digest,
@@ -81,14 +104,35 @@ export const createReleaseHarnessCaller = (): RecipeReleaseCaller => {
     },
     async prepare(request) {
       const state = await read(); checkRevision(state,request.expected_revision); fresh(state);
+      if (scenario === 'hold-prepare') {
+        await new Promise<void>(resolve => {
+          window.addEventListener('release-fixture-complete-prepare', () => resolve(), { once: true });
+        });
+      }
       const review: RecipeReleaseReview = { review_id: crypto.randomUUID(),draft_revision: state.view.draft!.revision,candidate_digest: state.view.draft!.digest,active_digest: state.view.active!.digest,
-        expires_at: Date.now() + 300_000,changes: [{ path: ['steps'],before_present: true,after_present: true,before: state.view.active!.recipe.steps,after: state.view.draft!.recipe.steps }],truncated: false };
+        expires_at: Date.now() + 300_000,changes: [{ path: ['steps'],before_present: true,after_present: true,before: state.view.active!.recipe.steps,after: state.view.draft!.recipe.steps }],truncated: false,
+        ...(scenario === 'schedule-impact' ? { schedule_impact: scheduleImpact() } : {}),
+        ...(scenario === 'caller-impact' ? { caller_impact: callerImpact() } : {}) };
       state.review = review; write(state); return review;
     },
     async activate(request) {
+      // D-410 ruling 17 — the first activation cancelled at the warning of what it would let an AI automation's records
+      // start, as the connection's warning ends it: before anything is sent, as the caller's own abort.
+      if (scenario === 'cancelled-activation' && sessionStorage.getItem('release-fixture-cancelled') !== 'true') {
+        sessionStorage.setItem('release-fixture-cancelled','true');
+        throw new RpcError('aborted','Nothing was changed.',undefined,'recipe.release.activate');
+      }
       const state = await read(), prior = replay(state,request); if (prior) return prior;
       checkRevision(state,request.expected_revision); fresh(state);
       if (state.review?.review_id !== request.review_id) throw new Error('Activation review changed.');
+      if (scenario === 'schedule-impact' && scheduleImpact().affected_count > 0) {
+        throw new RpcError('recipe_release_schedule_conflict',
+          'Enabled schedules need settings for this draft. Review activation again to see which ones.', 409);
+      }
+      if (scenario === 'caller-impact' && callerImpact().affected_count > 0) {
+        throw new RpcError('recipe_release_caller_conflict',
+          'Saved recipes need input changes for this draft. Review activation again to see the affected steps.', 409);
+      }
       const activated = { sequence: state.view.active!.sequence + 1,digest: state.view.draft!.digest,created_at: Date.now(),recipe: structuredClone(state.view.draft!.recipe) };
       state.view.active = activated; const { recipe: _recipe,...metadata } = activated; state.view.releases.push(metadata); state.view.revision++; state.view.qualification = null; state.review = null;
       const result = { ...structuredClone(state.view),mutation_revision: state.view.revision,activated };

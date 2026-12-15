@@ -12,6 +12,7 @@ export type {
   WireRunModalOptions,
   RunModalExecuteCaller,
   RunModalSchedulesListCaller,
+  RunModalWorkingDayPreviewCaller,
   RunModalSchedulesCreateCaller,
   RunModalSchedulesUpdateCaller,
   RunModalSchedulesDeleteCaller,

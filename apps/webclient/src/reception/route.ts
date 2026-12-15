@@ -173,6 +173,8 @@ import {
   type ReceptionSettingsHost,
 } from './settings-host.js';
 import type { ReceptionPromptKind } from './prompts-host.js';
+import { mountBookingOfferMail } from './booking-offer-mail.js';
+import type { IntakeDetailsInboxMethod } from './intake-details-inbox.js';
 
 // ════════════════════════════════════════════════════════════════
 // Conn + options
@@ -201,6 +203,7 @@ export type ReceptionRouteConn = Conn<
     | 'reception.inbox.list'
     | 'reception.inbox.approve'
     | 'reception.inbox.reject'
+    | IntakeDetailsInboxMethod
     // D-173 D10 (2026-11-28) — keep a turned-away request, export them, and when to clear them.
     | 'reception.inbox.keep'
     | 'reception.inbox.export'
@@ -210,6 +213,9 @@ export type ReceptionRouteConn = Conn<
     | 'reception.inbox.remove'
     | 'data.file.usage'
     | 'data.file.mutate'
+    | 'data.file.attachments.get'
+    | 'data.file.attachments.preview'
+    | 'data.file.read'
     // D-210 §4c — the Records section. Added here rather than plumbed as
     // callers from `webclient-bootstrap.ts`: the host already injects a full
     // `Conn<ServerRpcRegistry>`, which satisfies the wider Pick by
@@ -235,8 +241,14 @@ export type ReceptionRouteConn = Conn<
     | 'reception.jobs.archive'
     | 'reception.jobs.restore'
     | 'reception.jobs.list'
+    | 'reception.jobs.project.start'
+    | 'reception.jobs.balance.preview'
+    | 'reception.jobs.balance.issue'
+    | 'work_entity.list'
+    | 'work_entity.project.copy.source'
   | 'reception.accounts.list'
   | 'reception.accounts.get'
+  | 'reception.accounts.work'
   | 'reception.accounts.save'
   | 'reception.accounts.contact.get'
   | 'reception.accounts.contact.set'
@@ -276,7 +288,13 @@ export type ReceptionRouteConn = Conn<
     | 'reception.signoff.reminders.list'
     | 'reception.signoff.reminders.draft'
     | 'form_response.list'
+    | import('@recued/contracts').FormCorrectionRpcMethod
     | 'form_response.get'
+    | 'form_response.batch.list'
+    | 'form_response.batch.preview'
+    | 'form_response.batch.start'
+    | 'form_response.batch.retry'
+    | 'form_response.batch.stop'
     | 'execute'
     // D-320 — the Responses lens's Run dialog reads the recipe's Connection lines.
     | 'packs.connections.recipe'
@@ -290,6 +308,7 @@ export type ReceptionRouteConn = Conn<
  *  elements (DD#1) + the shell + the rpc conn + every forwardable
  *  settings-host seam. */
 export interface ReceptionRouteOptions {
+  bookingMail?: import('../mail/mail-compose-host.js').MailComposeDeps;
   /** Spine list host — handed to `mountReceptionSettings.pageHost`. */
   pageHost: HTMLElement;
   /** D-173 P6 Reception Inbox host — optional so older direct route tests
@@ -364,6 +383,8 @@ export interface ReceptionRouteOptions {
 
 /** Mounted route handle — combined `update()` / `dispose()`. */
 export interface ReceptionRoute {
+  hasUnsavedChanges(): boolean;
+  hasInFlightWork(): boolean;
   /** Forward a redraw to the settings host (which forwards to the page
    *  host — same shape as every other mount's `update()`). */
   update(): void;
@@ -499,12 +520,14 @@ export const mountReceptionRoute = (
     }
   };
 
+  const bookingOfferMail = opts.bookingMail?.drafts ? mountBookingOfferMail(opts.pageHost, opts.bookingMail) : undefined;
   const host: ReceptionSettingsHost = mountReceptionSettings({
     pageHost: opts.pageHost,
     modalHost: opts.modalHost,
     promptsHost: opts.promptsHost,
     shell: opts.shell,
     exposureProfile: opts.exposureProfile,
+    bookingOfferMail,
     resolvePageConfig: () => pageConfig,
     resolveTemplateSeed: (templateRef) => {
       // D-220 Slice B — a `pack:` ref lives in the pack cache; the Foundation
@@ -680,6 +703,8 @@ export const mountReceptionRoute = (
       void reloadPendingAsks();
     };
     asksUnsubscribes.push(opts.subscribe('notification.ask', onAskBusEvent));
+    // D-410 slice 10, part 3 — and an ask listed with no notice anywhere.
+    asksUnsubscribes.push(opts.subscribe('notification.ask_listed', onAskBusEvent));
     asksUnsubscribes.push(
       opts.subscribe('notification.ask_closed', onAskBusEvent),
     );
@@ -701,6 +726,8 @@ export const mountReceptionRoute = (
   }
 
   return {
+    hasUnsavedChanges: () => bookingOfferMail?.hasUnsavedChanges() ?? false,
+    hasInFlightWork: () => (bookingOfferMail?.hasInFlightWork() ?? false) || (inbox?.hasInFlightWork() ?? false),
     update: () => {
       if (disposed) return;
       host.update();
@@ -726,6 +753,7 @@ export const mountReceptionRoute = (
       asksUnsubscribes.length = 0;
       inbox?.dispose();
       host.dispose();
+      bookingOfferMail?.dispose();
     },
   };
 };

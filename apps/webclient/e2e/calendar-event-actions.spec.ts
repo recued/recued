@@ -1,9 +1,10 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { CalendarEventSnapshot, CalendarFollowUpPromptRequest, PromptSchedule, ReminderEventReference } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { openChatHistory } from './helpers/chat-history.js';
 import { installCalendarEventFixture, type CalendarEventFixtureMode } from './helpers/calendar-event-fixture.js';
 import { installCalendarRecoveryFixture } from './helpers/calendar-recovery-fixture.js';
-import { serializeChatSessionAddress, serializeSourceRecordAddress } from '../src/shell/route.js';
+import { serializeChatAnswerAddress, serializeChatSessionAddress, serializeSourceRecordAddress } from '../src/shell/route.js';
 
 installFullAppHooks();
 test.use({ timezoneId: 'Asia/Tokyo' });
@@ -45,6 +46,84 @@ const clipboard = async (page: Page, mode: 'ready' | 'denied' | 'hold' | 'legacy
     } });
   }, mode);
 };
+
+test('calendar follow-up keeps the exact event on retry and opens the saved result', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 570 });
+  await page.clock.setFixedTime(new Date('2026-10-28T12:00:00Z'));
+  await installCalendarEventFixture(page, 'timed');
+  await page.goto(`${HARNESS_URL}?journey=verification&recipes=installed&connection=source-answer`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  await page.evaluate(() => {
+    type Create = Extract<CalendarFollowUpPromptRequest, { action: 'create' }>;
+    const host = window as unknown as Record<string, unknown>;
+    const base = host.__connectionsFixture as (method: string, args: unknown) => Promise<{ result?: unknown } | undefined>;
+    const event = { slug: 'local', source_id: 'event-1', record_id: 'cal:local:event-1', calendar_id: 'local',
+      incarnation: 'local-calendar-1' };
+    const writes: Create[] = [];
+    let saved: PromptSchedule | undefined;
+    host.__followUpPrompts = { writes, finish() {
+      if (saved) saved = { ...saved, enabled: false, next_run_at: null, last_run_at: saved.run_at!,
+        last_status: 'completed', last_turn_id: 'scheduled-turn', last_outcome: { status: 'finished', message_id: 'follow-up-answer' } };
+    } };
+    host.__connectionsFixture = async (method: string, args: unknown) => {
+      if (method === 'collection.calendar.event.get') {
+        const response = await base(method, args);
+        const snapshot = response?.result as CalendarEventSnapshot | undefined;
+        return snapshot ? { result: { ...snapshot, follow_up_prompt_event: event } } : response;
+      }
+      if (method === 'chat.schedules.list') return { result: saved ? [saved] : [] };
+      if (method === 'chat.schedule.event_follow_up') {
+        const request = args as CalendarFollowUpPromptRequest;
+        if (!Object.keys(event).every(key => request.event[key as keyof ReminderEventReference] === event[key as keyof typeof event])) {
+          return { error: { code: 'bad_request', message: 'The calendar event did not match.' } };
+        }
+        if (request.action === 'list') return { result: saved ? [saved] : [] };
+        writes.push(structuredClone(request));
+        saved ??= { schedule_id: 'ps_0123456789abcdef0123456789abcdef', session_id: 'scheduled-follow-up',
+          title: request.title, prompt: request.prompt, time_zone: request.time_zone, mode: 'one_shot',
+          calendar_follow_up: { event, minutes_after_end: request.minutes_after_end },
+          run_at: Date.parse('2026-10-28T17:45:12.345Z'), next_run_at: Date.parse('2026-10-28T17:45:12.345Z'),
+          enabled: true, revision: 1, created_at: Date.now(), last_run_at: null, last_turn_id: null, last_status: null };
+        if (writes.length === 1) return { error: { code: 'timeout', message: 'The schedule reply was lost.' } };
+        return { result: saved };
+      }
+      return base(method, args);
+    };
+    window.__app.setHash('#data/calendar');
+  });
+  await page.locator('[data-collection-record]').first().click();
+  const show = async () => {
+    const open = detail(page).getByRole('button', { name: 'Schedule a follow-up prompt', exact: true });
+    if (!(await open.isVisible())) await detail(page).locator('.calendar-event-more > summary').click();
+    await open.click();
+    return page.getByRole('dialog', { name: 'Schedule a follow-up prompt', exact: true });
+  };
+  const dialog = await show();
+  await dialog.getByRole('textbox', { name: 'Request to run', exact: true }).fill('Review commitments from this visit.');
+  await dialog.getByRole('spinbutton', { name: 'Minutes after the event ends', exact: true }).fill('45');
+  await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeInViewport();
+  const save = dialog.getByRole('button', { name: 'Schedule follow-up', exact: true });
+  await expect(save).toBeInViewport();
+  await save.click();
+  await expect(dialog.getByRole('status')).toContainText('Retry uses the same request.');
+  await dialog.getByRole('button', { name: 'Retry schedule', exact: true }).click();
+  await expect(dialog.getByRole('status')).toHaveText('Follow-up scheduled.');
+  const writes = await page.evaluate(() => ((window as unknown as Record<string, unknown>).__followUpPrompts as { writes: CalendarFollowUpPromptRequest[] }).writes);
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toEqual(writes[0]);
+  expect(writes[0]).toMatchObject({ action: 'create', minutes_after_end: 45, time_zone: 'America/Los_Angeles',
+    event: { record_id: 'cal:local:event-1', incarnation: 'local-calendar-1' }, prompt: 'Review commitments from this visit.' });
+
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.evaluate(() => ((window as unknown as Record<string, unknown>).__followUpPrompts as { finish(): void }).finish());
+  await show();
+  await expect(dialog.getByRole('link', { name: 'View result', exact: true })).toHaveAttribute('href',
+    serializeChatAnswerAddress({ sessionId: 'scheduled-follow-up', messageId: 'follow-up-answer' }));
+  await dialog.getByRole('link', { name: 'Open scheduled prompt', exact: true }).click();
+  const card = page.getByRole('article', { name: 'Follow up on Customer planning', exact: true });
+  await expect(card).toContainText('45 minutes after the event ends');
+  await expect(card.getByRole('link', { name: 'View last run', exact: true })).toBeVisible();
+});
 
 test('calendar quick actions join the saved meeting and copy its event zone without editing a read-only calendar', async ({ page }, testInfo) => {
   await open(page); await clipboard(page);
@@ -177,6 +256,8 @@ test.describe('duplicate calendar event', () => {
     page.on('dialog', accept);
     try { await page.reload(); } finally { page.off('dialog', accept); }
     await page.waitForFunction(() => window.__app?.ready === true);
+    // Wait for the addressed event before acting on its recovery controls.
+    await expect(duplicate(page)).toBeVisible();
   };
 
   test('creates a reviewed copy in the source zone and returns to the unchanged original', async ({ page }, testInfo) => {

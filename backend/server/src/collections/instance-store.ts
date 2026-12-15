@@ -165,6 +165,27 @@ export interface CollectionInstanceStore {
     slug: string,
     relist: CollectionRelist | null,
   ): CollectionInstanceRecord | null;
+  /** D-413 slice 2 — the owner paused a mailbox's first read (`config.first_read_paused`), or resumed it (cleared).
+   *  Written in place; `upsert` keeps it, as it keeps the start date. */
+  updateFirstReadPaused?(
+    platform: CollectionPlatform,
+    slug: string,
+    paused: boolean,
+  ): CollectionInstanceRecord | null;
+  /** D-413 ruling 5 — when a mailbox's first read began (`config.first_read_started_at`, ms), so mail received after
+   *  it is news while the read runs; `null` clears it once the read is done. Written in place; `upsert` keeps it. */
+  updateFirstReadStartedAt?(
+    platform: CollectionPlatform,
+    slug: string,
+    at: number | null,
+  ): CollectionInstanceRecord | null;
+  /** D-413 slice 3 — where a mailbox's history starts (`config.history_from`: a date, or `'all'`), when its owner moves
+   *  it further back. Written in place; `upsert` keeps it, as it keeps the start date. */
+  updateHistoryFrom?(
+    platform: CollectionPlatform,
+    slug: string,
+    from: number | 'all',
+  ): CollectionInstanceRecord | null;
   /** D-124 Phase 2.1 — flip `backfill_complete` to true. Idempotent —
    *  adapters call this once at their cursor-stable-persist site, and a
    *  second call after restart (where the cursor is already stable) is
@@ -220,15 +241,19 @@ export const isCollectionRelist = (value: unknown): value is CollectionRelist =>
 };
 
 /** ⛔ D-403 — the config keys only their own narrow writers change on a row that exists: the sync start
- *  date (`updateSyncFrom`) and the re-list (`updateRelist`). A whole-row copy is made from a read taken
+ *  date (`updateSyncFrom`) and the re-list (`updateRelist`); and D-413's first read, its pause
+ *  (`updateFirstReadPaused`) and when it began (`updateFirstReadStartedAt`); and where its history starts (`history_from`,
+ *  set at enrolment, moved only further back by its own setter). A whole-row copy is made from a read taken
  *  before an await (calendar Re-sync probes between its read and its write; `collection.calendar.update`
  *  takes any config key), so writing its config as it was read would undo a purge's start date made
  *  meanwhile, and the purged copies would come back with the next listing. */
-export const OWNER_HELD_CONFIG_KEYS = ['sync_from', 'relist'] as const;
+export const OWNER_HELD_CONFIG_KEYS = ['sync_from', 'relist', 'first_read_paused', 'first_read_started_at', 'history_from'] as const;
 
 /** The config an upsert writes: the one given, with each owner-held key as the stored row has it (or
- *  without it, for a row that has none). */
+ *  without it, for a row that has none). A row's creation sets them as given (D-413 slice 3: a mailbox is enrolled
+ *  with where its history starts); only a row that exists keeps them from what an upsert is given. */
 const withOwnerHeldConfig = (config: Record<string, unknown>, storedJson: string | undefined): Record<string, unknown> => {
+  if (storedJson === undefined) return { ...config };
   let stored: Record<string, unknown> = {};
   try { stored = storedJson ? JSON.parse(storedJson) as Record<string, unknown> : {}; } catch { stored = {}; }
   const next: Record<string, unknown> = { ...config };
@@ -331,6 +356,26 @@ export const createInstanceStore = (
            updated_at  = @updated_at
      WHERE platform = @platform AND slug = @slug
   `);
+  const updateFirstReadPausedStmt = db.prepare(`
+    UPDATE ${TABLE}
+       SET config_json = CASE WHEN @paused = 0 THEN json_remove(config_json, '$.first_read_paused')
+                              ELSE json_set(config_json, '$.first_read_paused', json('true')) END,
+           updated_at  = @updated_at
+     WHERE platform = @platform AND slug = @slug
+  `);
+  const updateFirstReadStartedAtStmt = db.prepare(`
+    UPDATE ${TABLE}
+       SET config_json = CASE WHEN @at IS NULL THEN json_remove(config_json, '$.first_read_started_at')
+                              ELSE json_set(config_json, '$.first_read_started_at', @at) END,
+           updated_at  = @updated_at
+     WHERE platform = @platform AND slug = @slug
+  `);
+  const updateHistoryFromStmt = db.prepare(`
+    UPDATE ${TABLE}
+       SET config_json = json_set(config_json, '$.history_from', json(@from)),
+           updated_at  = @updated_at
+     WHERE platform = @platform AND slug = @slug
+  `);
   const updateSyncFromStmt = db.prepare(`
     UPDATE ${TABLE}
        SET config_json = CASE WHEN @at IS NULL THEN json_remove(config_json, '$.sync_from')
@@ -409,6 +454,11 @@ export const createInstanceStore = (
       return db.transaction(() => {
         synchronize(platform, slug, null);
         const res = deleteStmt.run(platform, slug);
+        if (res.changes > 0 && platform === 'mail' && db.prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mail_inbox_snoozes'",
+        ).get()) {
+          db.prepare('DELETE FROM mail_inbox_snoozes WHERE slug = ?').run(slug);
+        }
         return res.changes > 0;
       }).immediate();
     },
@@ -451,6 +501,28 @@ export const createInstanceStore = (
       if (relist !== null && !isCollectionRelist(relist)) throw new RangeError('updateRelist: from and until must be epoch ms, from before until');
       return db.transaction(() => {
         const res = updateRelistStmt.run({ platform, slug, relist: relist === null ? null : JSON.stringify(relist), updated_at: now() });
+        if (res.changes === 0) return null;
+        const stored = this.get(platform, slug); synchronize(platform, slug, stored); return stored;
+      }).immediate();
+    },
+    updateFirstReadPaused(platform, slug, paused) {
+      return db.transaction(() => {
+        const res = updateFirstReadPausedStmt.run({ platform, slug, paused: paused ? 1 : 0, updated_at: now() });
+        if (res.changes === 0) return null;
+        const stored = this.get(platform, slug); synchronize(platform, slug, stored); return stored;
+      }).immediate();
+    },
+    updateFirstReadStartedAt(platform, slug, at) {
+      return db.transaction(() => {
+        const res = updateFirstReadStartedAtStmt.run({ platform, slug, at, updated_at: now() });
+        if (res.changes === 0) return null;
+        const stored = this.get(platform, slug); synchronize(platform, slug, stored); return stored;
+      }).immediate();
+    },
+    updateHistoryFrom(platform, slug, from) {
+      if (from !== 'all' && (!Number.isSafeInteger(from) || from <= 0)) throw new RangeError('updateHistoryFrom: from must be an epoch ms or "all"');
+      return db.transaction(() => {
+        const res = updateHistoryFromStmt.run({ platform, slug, from: JSON.stringify(from), updated_at: now() });
         if (res.changes === 0) return null;
         const stored = this.get(platform, slug); synchronize(platform, slug, stored); return stored;
       }).immediate();

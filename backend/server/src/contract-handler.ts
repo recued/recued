@@ -48,6 +48,15 @@
  *  overlay this lights up is documented in the contract-definition handover. */
 
 import { createCallerPreapprovalRpcHandlers } from './caller-preapproval-rpc.js';
+// D-410 slice 1b — the owner's own rank for an op, compared with Recued's proposal.
+import { isActionRank, proposedRankForOperation, rankBelowProposalWords } from '@recued/contracts';
+// D-410 ruling 16, part 4 — which of Recued's checks an op makes, for the owner's own checks on its page.
+import { recuedRecordChecksOfTerms } from '@recued/contracts';
+// D-410 slice 9 — the owner's two lifts.
+import {
+  isOpLiftBasis, isOpLiftLevel, opLiftChecksOf, opLiftTermsHash, opLiftUnavailable, opLiftWords, operationTermsOf,
+  opProofStands, ownerOperationLiftView,
+} from '@recued/contracts';
 import { RpcError, isActor, isChannel, isCatalogForm, ACTORS, CHANNELS, ContractMergeError, OVERRIDE_SCOPE, overrideRowValue, isEmptyOverridePolicy, OWNER_OPERATION_SCOPE, ownerOperationRowValue, isEmptyOwnerOperationPolicy, ownerOperationIngredientViews, OWNER_TOOL_VERSION_SCOPE, cliToolVersionHash, isCliVersionOutside, OWNER_TOOL_PATH_SCOPE, ownerToolPathProblem, cliToolFromConnectorRuntime, catalogIngredientViews, contractLifecycleState, DELEGATION_RULE_MAX_USES, DELEGATION_RULE_RISK_TIERS, DELEGATION_RULE_TTL_MS, DELEGATION_SUGGEST_LOOKBACK_MS, delegationRuleMintPlanFromSnapshot, delegationRuleSuggestionKeyHash, qualityDelegationMintPlanFromSnapshot, qualityDelegationSuggestionKeyHash, SCOPED_GRANT_MAX_USES_DEFAULT, SESSION_GRANT_RISK_TIERS, approvalFloorForRisk, isApprovalBelowRiskFloor, isOperationApproval, isRiskTier, RISK_TIER_RANK, renderScopedGrantSentence, scopedGrantSuggestionKeyHash, isDoorType, DOOR_TYPES, derivedDoorType, opGrantEntry, isReservedOwnerContractId, isReservedPublicContractId, CONTRACT_GRANT_KINDS, isContractGrantKind, isStandingContractDefinition, USAGE_CAP_PERIODS, isUsageCapPeriod, KEY_AUTHORITIES, isKeyAuthority, type KeyAuthority, type UsageCapPeriod, type DoorType } from '@recued/contracts';
 import type {
   Actor,
@@ -165,6 +174,11 @@ export interface ContractRpcDeps {
   /** D-348 — the chains the owner's approvals teach: their suggestions and rules. Absent ⇒ the
    *  chain methods answer `not_configured`. */
   chainRules?: import('./storage/chain-rule-store.js').ChainRuleStore;
+  /** D-410 slice 9, part 2 — each op's proof: whether it stands, for the words a lift is chosen with. Absent ⇒ no op is
+   *  proven. */
+  opProofs?: Pick<import('./storage/op-proof-store.js').OpProofStore, 'get'>;
+  /** D-410 slice 9, piece 3 — the actions that ran on the owner's word, for each op's row. Absent ⇒ none is shown. */
+  ownerWord?: Pick<import('./storage/owner-word-ledger-store.js').OwnerWordLedgerStore, 'counts'>;
   /** D-348 slice 3 — a chain's call by the name the owner knows it by (`chain-call-name.ts`). */
   nameChainCall?: (signature: import('@recued/contracts').ChainCallSignature) => string | undefined;
   /** D-348 — how the owner knows the values each call names (`chainCallPinLabels`). */
@@ -373,15 +387,29 @@ const ownerOperationViewFromRow = (row: ContractRow): OwnerOperationView => {
   const value = row.value as Record<string, unknown>;
   const risk = isRiskTier(value.risk) ? value.risk : undefined;
   const approval = isOperationApproval(value.approval) ? value.approval : undefined;
+  const rank = isActionRank(value.rank) ? value.rank : undefined;
+  // D-410 slice 9 — the lift with what it was chosen on, in the policy too, so a page that writes the row back keeps it.
+  const lift = isOpLiftLevel(value.lift) && isOpLiftBasis(value.lift_on) ? { lift: value.lift, lift_on: value.lift_on } : undefined;
+  // D-410 ruling 19 — the AI's advice on the op's asks, switched on, in the policy too for the same reason.
+  const advice = value.ask_advice === true ? { ask_advice: true as const } : {};
   return {
     ingredient_id: row.segments[0],
     operation_id: row.segments[1],
     policy: {
       ...(risk !== undefined ? { risk } : {}),
       ...(approval !== undefined ? { approval } : {}),
+      ...(rank !== undefined ? { rank } : {}),
+      ...(lift ?? {}),
+      ...advice,
     },
     ...(risk !== undefined ? { risk } : {}),
     ...(approval !== undefined ? { approval } : {}),
+    ...(rank !== undefined ? { rank } : {}),
+    // D-410 slice 9 — what a rank below Recued's proposal unlocks, as the owner was told.
+    ...(rank !== undefined && typeof value.rank_words === 'string' ? { rank_words: value.rank_words } : {}),
+    ...(lift ?? {}),
+    ...(lift !== undefined && typeof value.lift_words === 'string' ? { lift_words: value.lift_words } : {}),
+    ...advice,
     ...(typeof value.op_hash === 'string' ? { op_hash: value.op_hash } : {}),
     written_at: row.written_at,
   };
@@ -556,10 +584,17 @@ export const writeOwnerOperationOverride = (
   if (!isRecord(a.policy)) {
     throw new RpcError('bad_request', `${method}: policy must be an object`);
   }
-  if (isEmptyOwnerOperationPolicy(a.policy)) {
+  // D-410 ruling 19 — the AI's advice on the op's asks: on is `true`, kept; off is its absence, so `false` is dropped.
+  const rawAdvice = a.policy.ask_advice;
+  if (rawAdvice !== undefined && rawAdvice !== null && typeof rawAdvice !== 'boolean') {
+    throw new RpcError('bad_request', `${method}: policy.ask_advice must be true or false`);
+  }
+  const policyIn: Record<string, unknown> = rawAdvice === true ? a.policy
+    : Object.fromEntries(Object.entries(a.policy).filter(([key]) => key !== 'ask_advice'));
+  if (isEmptyOwnerOperationPolicy(policyIn)) {
     throw new RpcError(
       'bad_request',
-      `${method}: policy must set risk and/or approval — use deleteOwnerOverride to clear`,
+      `${method}: policy must set risk, approval, rank, lift and/or ask_advice — use deleteOwnerOverride to clear`,
     );
   }
 
@@ -585,6 +620,12 @@ export const writeOwnerOperationOverride = (
     );
   }
   const approval = isOperationApproval(rawApproval) ? rawApproval : undefined;
+  // D-410 slice 1b — the owner's own action rank for the op, which only an AI automation's grid reads (§3.4, 9).
+  const rawRank = a.policy.rank;
+  if (rawRank !== undefined && rawRank !== null && !isActionRank(rawRank)) {
+    throw new RpcError('bad_request', `${method}: policy.rank must be one of 1|2|3|4|5`);
+  }
+  const rank = isActionRank(rawRank) ? rawRank : undefined;
   const effectiveRisk = risk ?? opSpec.risk_tier;
   const segments = [ingredient_id, operation_id];
   const priorRow = deps.store.get(OWNER_OPERATION_SCOPE, segments);
@@ -632,10 +673,88 @@ export const writeOwnerOperationOverride = (
     );
   }
 
-  const policy = ownerOperationRowValue(a.policy);
+  // D-410 slice 1b — raising a rank needs no confirmation; going below Recued's proposal needs one, after the owner is
+  // told in plain words what it unlocks (§3.4, 9). The proposal is the op's declaration's, not the owner's last row.
+  const proposal = rank === undefined ? undefined : proposedRankForOperation(manifest, operation_id);
+  const toldBelowProposal = proposal !== undefined && rank !== undefined && rank < proposal.rank
+    ? rankBelowProposalWords(proposal, rank) : undefined;
+  // D-410 slice 9 — asked only when it unlocks more than the owner was told. A rank the row holds, written again beside a
+  // risk or an approval the owner changed (the pack's page carries it, as an ask's standing answer does), asks nothing,
+  // nor does a raise; a lower one asks, and so does any rank once what it unlocks reads differently (a pack update, or
+  // Recued's own declaration for the op), since the words the row keeps are no longer what it unlocks.
+  const priorRank = isActionRank(priorValue.rank) ? priorValue.rank : undefined;
+  const priorTold = proposal !== undefined && priorRank !== undefined && priorRank < proposal.rank
+    && priorValue.rank_words === rankBelowProposalWords(proposal, priorRank);
+  const rankTold = toldBelowProposal !== undefined && !(priorTold && rank !== undefined && rank >= priorRank!);
+  if (rankTold && a.policy.confirm_rank_below_proposal !== true) {
+    throw new RpcError(
+      'owner_operation_rank_below_proposal_confirm',
+      `${method}: ranking '${operation_id}' ${rank} is below Recued's proposal ${proposal!.rank}; `
+        + 'pass confirm_rank_below_proposal: true to acknowledge',
+      undefined,
+      method,
+      { proposal: proposal!.rank, proposal_because: proposal!.because, rank, unlocks: toldBelowProposal },
+    );
+  }
+
+  // D-410 slice 9 — the owner's lift (§3.4, 9): only for an op that asks every time for a term a lift opens, only as far
+  // as its declaration lets it, and past the strongest warning, which the owner is told in words and confirms. A lift
+  // that opens less than the row's needs no confirmation. Stamped with the op's terms as the gate reads them, so a new
+  // declaration is one the owner has not lifted.
+  const rawLift = a.policy.lift;
+  const rawLiftOn = a.policy.lift_on;
+  if (rawLift !== undefined && rawLift !== null && !isOpLiftLevel(rawLift)) {
+    throw new RpcError('bad_request', `${method}: policy.lift must be one of known|vouched`);
+  }
+  if (rawLiftOn !== undefined && rawLiftOn !== null && !isOpLiftBasis(rawLiftOn)) {
+    throw new RpcError('bad_request', `${method}: policy.lift_on must be one of evidence|owner_word`);
+  }
+  const lift = isOpLiftLevel(rawLift) ? rawLift : undefined;
+  const liftOn = isOpLiftBasis(rawLiftOn) ? rawLiftOn : undefined;
+  if ((lift === undefined) !== (liftOn === undefined)) {
+    throw new RpcError('bad_request', `${method}: policy.lift and policy.lift_on are set together`);
+  }
+  let liftStamp: { lift_terms_hash: string; lift_words: string } | undefined;
+  let liftTold: string | undefined;
+  if (lift !== undefined && liftOn !== undefined) {
+    const operationKey = Object.keys(manifest.operations ?? {})
+      .find((key) => manifest.operations?.[key]?.operation_id === operation_id) ?? operation_id;
+    const terms = operationTermsOf(manifest, operationKey);
+    const unavailable = opLiftUnavailable(terms, lift, liftOn);
+    if (unavailable !== undefined) {
+      throw new RpcError('owner_operation_lift_unavailable', `${method}: ${unavailable.words}`, undefined, method,
+        { cause: unavailable.cause, words: unavailable.words });
+    }
+    const found = opLiftChecksOf(terms);
+    if (!('checks' in found)) throw new RpcError('internal', `${method}: the op's lift checks went missing`);
+    const terms_hash = opLiftTermsHash(terms);
+    // D-410 slice 9, part 2 — whether its proof stands now, which the words say.
+    const proven = opProofStands(deps.opProofs?.get(ingredient_id, operation_id), terms_hash);
+    const words = opLiftWords({ checks: found.checks, level: lift, on: liftOn, proven });
+    const priorLift = isOpLiftLevel(priorValue.lift) ? priorValue.lift : undefined;
+    const priorOn = isOpLiftBasis(priorValue.lift_on) ? priorValue.lift_on : undefined;
+    const opensMore = priorLift === undefined || priorOn === undefined || priorValue.lift_terms_hash !== terms_hash
+      || (priorLift === 'known' && lift === 'vouched') || (priorOn === 'evidence' && liftOn === 'owner_word');
+    if (opensMore && a.policy.confirm_lift !== true) {
+      throw new RpcError(
+        'owner_operation_lift_confirm',
+        `${method}: lifting '${operation_id}' (${lift}, on ${liftOn === 'evidence' ? 'evidence' : "the owner's word"}) `
+          + 'stops it asking every time for what it opens; pass confirm_lift: true to acknowledge',
+        undefined,
+        method,
+        { lift, lift_on: liftOn, words },
+      );
+    }
+    liftStamp = { lift_terms_hash: terms_hash, lift_words: words };
+    if (opensMore) liftTold = words;
+  }
+
+  const policy = ownerOperationRowValue(policyIn);
   const op_hash = operationSpecHash(opSpec);
+  // D-410 slice 9 — a rank below the proposal keeps what it unlocks, for the pack's page and the next write's check.
+  const rankStamp = toldBelowProposal !== undefined ? { rank_words: toldBelowProposal } : {};
   try {
-    deps.store.put(OWNER_OPERATION_SCOPE, segments, { ...policy, op_hash });
+    deps.store.put(OWNER_OPERATION_SCOPE, segments, { ...policy, ...rankStamp, ...(liftStamp ?? {}), op_hash });
   } catch (err) {
     if (err instanceof ContractWriteInvalidError) {
       throw new RpcError('bad_request', err.message, undefined, method, {
@@ -659,6 +778,12 @@ export const writeOwnerOperationOverride = (
     floor_before: approvalFloorForRisk(priorRisk),
     floor_after: approvalFloorForRisk(effectiveRisk),
     op_hash,
+    // D-410 slice 1b — the log keeps what the owner was told, and when (§8): the row's own `written_at`.
+    ...(proposal !== undefined ? { rank_proposal: proposal.rank } : {}),
+    // Only when the owner was told it now: a rank carried beside another change tells nothing (slice 9).
+    ...(rankTold ? { told: toldBelowProposal } : {}),
+    // D-410 slice 9 — and what they were told when they lifted it (§8).
+    ...(liftTold !== undefined ? { lift_told: liftTold } : {}),
   };
   return { view: ownerOperationViewFromRow(row),
     audit: () => emitOverrideAudit(deps, 'owner_operation_override_written', operation_id, detail) };
@@ -940,16 +1065,47 @@ const packSlugByIngredientId = (deps: ContractRpcDeps): Map<string, string> => {
   return out;
 };
 
+/** D-410 slice 9, piece 3 — how far back an op's row counts the actions that ran on the owner's word. */
+const OWNER_WORD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
 const handleOwnerOperationListOperations = async (
   deps: ContractRpcDeps,
 ): Promise<{ ingredients: OwnerOperationIngredientView[] }> => {
   const owners = packSlugByIngredientId(deps);
+  const manifests = deps.listManifests();
+  const bySlug = new Map(manifests.map((manifest) => [manifest.slug, manifest]));
   return {
     // Additive: an ingredient with no inventory row (a bundled manifest no pack
     // installed) keeps its previous shape and the client's existing slug match.
-    ingredients: ownerOperationIngredientViews(deps.listManifests()).map((view) => {
+    ingredients: ownerOperationIngredientViews(manifests).map((view) => {
       const owner = owners.get(view.ingredient_id);
-      return owner === undefined ? view : { ...view, pack_slug: owner };
+      // D-410 slice 9, part 3 — each op that asks every time: the lifts it can take, from its terms as the gate reads
+      // them (Recued's own declarations for vendor packs included), or why it takes none.
+      const manifest = bySlug.get(view.ingredient_id);
+      // D-410 slice 9, piece 3 — the actions that ran on the owner's word in the last 30 days, by op (§8, §17).
+      const since = (deps.now ?? Date.now)() - OWNER_WORD_WINDOW_MS;
+      const onWord = new Map((deps.ownerWord?.counts(view.ingredient_id, since) ?? [])
+        .map((row) => [row.operation_id, row] as const));
+      const operations = manifest === undefined ? view.operations : view.operations.map((operation) => {
+        const terms = operationTermsOf(manifest, operation.operation_key);
+        const lift = ownerOperationLiftView(terms);
+        // D-410 slice 9 — Recued's proposed rank, which the owner's rank on the page is compared with (§3.4, 9).
+        const proposed = proposedRankForOperation(manifest, operation.operation_id);
+        // D-410 ruling 16, part 4 — an op that declares a term and writes takes checks of the owner's own (§3.8):
+        // Recued's own it makes are the ones the owner may turn off or put theirs in place of; where it makes none, the
+        // owner's only refuse more. A read moves nothing, and an op with no term takes none yet (the write refuses it,
+        // part 1), so the page offers neither.
+        const takesChecks = (terms ?? []).length > 0 && operation.risk_tier !== 'read';
+        return {
+          ...operation,
+          rank_proposal: { rank: proposed.rank, because: proposed.because },
+          ...(lift !== undefined ? { lift } : {}),
+          ...(takesChecks ? { recued_checks: recuedRecordChecksOfTerms(terms ?? []) } : {}),
+          ...((row) => (row !== undefined && row.count > 0
+            ? { owner_word: { count: row.count, last_at: row.last_at, since } } : {}))(onWord.get(operation.operation_id)),
+        };
+      });
+      return { ...view, operations, ...(owner !== undefined ? { pack_slug: owner } : {}) };
     }),
   };
 };

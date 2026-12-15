@@ -1,4 +1,5 @@
-import { zoneOffsetMsAt } from '@recued/contracts';
+import { readMonthlyWorkingDay, zoneOffsetMsAt } from '@recued/contracts';
+import { nextMonthlyWorkingDay } from './working-day-timing.js';
 /** Cron interval computation and validation.
  *
  *  `MIN_CRON_INTERVAL_MS` is the floor for scheduled recipe execution
@@ -70,8 +71,16 @@ export const cronMatchesAt = (
   parts: string[],
   d: Date,
   timeZone?: string,
+  closedDates: readonly string[] = [],
 ): boolean => {
   const fields = zoneLocalFields(d.getTime(), timeZone);
+  const rule = readMonthlyWorkingDay(parts);
+  if (rule) {
+    const [hour, minute] = rule.time.split(':').map(Number);
+    if (fields[0] !== minute || fields[1] !== hour) return false;
+    const at = Math.floor(d.getTime() / 60_000) * 60_000;
+    return nextMonthlyWorkingDay(rule, at, 1, timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone, closedDates) === at;
+  }
   return parts.every((part, i) => cronFieldMatches(part, fields[i]));
 };
 
@@ -96,7 +105,7 @@ export const localMinuteAt = (at: number, timeZone?: string): number => {
 /** Find the next minute (inclusive) that matches the cron expression,
  *  scanning forward from `startMs`. Returns the timestamp in ms, or
  *  null if no match is found within `maxMinutes` (default 527040 =
- *  366 days — covers all cron patterns including leap years).
+ *  366 days for cron and 732 days for monthly working days).
  *
  *  ⛔ A FIXED-TIME CRON MATCHES A REPEATED HOUR ONCE. A DST fall-back plays a
  *  local hour twice, and `30 1 * * *` matched both 01:30s: the schedule ran
@@ -108,12 +117,19 @@ export const localMinuteAt = (at: number, timeZone?: string): number => {
 export const nextCronMatch = (
   parts: string[],
   startMs: number,
-  maxMinutes = 527_040,
+  maxMinutes?: number,
   /** D-269 — the zone the expression is read in. Absent ⇒ host-local. */
   timeZone?: string,
+  closedDates: readonly string[] = [],
 ): number | null => {
   // Align the instant to its minute, preserving which pass of a repeated hour it is in.
   let ms = Math.floor(startMs / 60_000) * 60_000;
+  const rule = readMonthlyWorkingDay(parts);
+  if (rule) {
+    // A year of closed dates can displace a sparse monthly rule by more than a year.
+    return nextMonthlyWorkingDay(rule, ms, maxMinutes ?? 1_054_080,
+      timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone, closedDates);
+  }
 
   // ⛔⛔ THE OFFSET MUST BE CACHED, AND A NAIVE PER-DAY CACHE IS WRONG. Measured:
   // one `zoneOffsetMsAt` per scanned minute is **63 SECONDS** over the 527,040
@@ -154,7 +170,7 @@ export const nextCronMatch = (
 
   const fixedTime = isFixedTimeCron(parts);
   let latestLocal = Number.NEGATIVE_INFINITY;
-  for (let i = 0; i < maxMinutes; i++) {
+  for (let i = 0; i < (maxMinutes ?? 527_040); i++) {
     let fields: number[];
     let local: number;
     if (timeZone === undefined) {

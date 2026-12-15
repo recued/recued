@@ -40,6 +40,7 @@ import {
   BRIDGE_COMMAND_DEFAULT_TIMEOUT_MS,
   BRIDGE_COMMAND_MAX_TIMEOUT_MS,
   isCommandWithinIngredientGrant,
+  readBridgeLandingOrigin,
   type BridgeAction,
   type BridgeCommand,
   type BridgeErrorCode,
@@ -272,14 +273,20 @@ export const dispatchBridgeCommand = async (
     await idempotency.store(command_id, idempotency_key, result);
     return { command_id: command.command_id, result, replayed_from_cache: false };
   }
-  if (!isCommandWithinIngredientGrant(command.target_domain_pattern, command.ingredient, grant)) {
+  const targetGranted = isCommandWithinIngredientGrant(command.target_domain_pattern, command.ingredient, grant);
+  const requestedLanding = action === 'open_tab' ? command.args.landing_origin : undefined;
+  const landingOrigin = readBridgeLandingOrigin(requestedLanding);
+  const landingGranted = requestedLanding === undefined || landingOrigin !== undefined
+    && isCommandWithinIngredientGrant(landingOrigin + '/*', command.ingredient, grant);
+  if (!targetGranted || !landingGranted) {
     const result = buildRejection(
       command,
       bridge_version,
       elapsedSince(start, now),
       'authority_invalid_grant_scope',
-      'bridge: target_domain_pattern outside ingredient allowlist or user grant',
-      command.target_domain_pattern,
+      !targetGranted ? 'bridge: target_domain_pattern outside ingredient allowlist or user grant'
+        : 'bridge: landing origin is invalid or outside ingredient allowlist or user grant',
+      !targetGranted ? command.target_domain_pattern : landingOrigin,
     );
     await idempotency.store(command_id, idempotency_key, result);
     return { command_id: command.command_id, result, replayed_from_cache: false };

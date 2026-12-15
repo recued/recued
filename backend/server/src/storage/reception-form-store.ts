@@ -35,6 +35,7 @@ import {
   type ReceptionFormPairBinding,
   type ReceptionSubmissionRecordKind,
 } from '@recued/contracts';
+import { createIntakeReplyDeadlineRows } from './intake-reply-deadline-store.js';
 
 /** ⛔ FROZEN STORAGE FORMAT — the literal keeps its D-200 spelling on purpose
  * (D-207 3d·6d split). It keys the pair-binding stamp inside every persisted
@@ -583,6 +584,7 @@ export const createReceptionFormDefinitionStore = (
 export const createReceptionFormSubmissionStore = (
   db: Database.Database,
 ): FormSubmissionStore => {
+  const replyDeadlines = createIntakeReplyDeadlineRows(db);
   const insertStmt = db.prepare(`
     INSERT INTO reception_form_submission (
       submission_id, endpoint_id, form_definition_id, submitted_at,
@@ -766,8 +768,12 @@ export const createReceptionFormSubmissionStore = (
           'ReceptionFormSubmissionStore.insert: row missing after insert',
         );
       }
+      if (!input.slot && input.visitor_email_encrypted && ['pending', 'processed'].includes(input.processing_outcome)) {
+        replyDeadlines.capture(input);
+      }
       return submissionRowToSummary(row);
   };
+  const insertTxn = db.transaction(runInsert);
 
   // Acquire the write lock before live authorization so a registry writer on
   // another connection cannot revoke/rotate between the check and insertion.
@@ -826,7 +832,7 @@ export const createReceptionFormSubmissionStore = (
 
   return {
     insert(input) {
-      return runInsert(input);
+      return insertTxn.immediate(input);
     },
 
     insertIfAvailable(input, authorize) {

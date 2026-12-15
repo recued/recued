@@ -15,6 +15,8 @@ import { ensureHeldResultSchema } from '../chat-held-result-store.js';
 import { createChatStore, ensureChatSchema } from '../chat-store.js';
 import { createChatTurnQueueStore } from '../chat-turn-queue-store.js';
 import { createConversationsPurge } from '../conversations-purge.js';
+import { createPreapprovalCodec } from '../preapproval-codec.js';
+import { createAiAutomationStore } from '../../ai-automation/ai-automation-store.js';
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -40,6 +42,7 @@ const world = () => {
   createRecordChatStore(db);
   createMailThreadReplyPrepareStore(db, () => NOW);
   ensureMailChatFollowUpSchema(db);
+  const automation = createAiAutomationStore(db, createPreapprovalCodec(() => new Uint8Array(32).fill(7)), () => NOW);
 
   const conversation = async (id: string, daysAgo: number, words = 'hello') => {
     store.createSession({ id, title: id, now: NOW - daysAgo * DAY });
@@ -58,7 +61,7 @@ const world = () => {
   let remove: ((id: string) => Promise<boolean>) | undefined = async (id) => { removed.push(id); return deleteChatSession(deps, id, { audit: false }); };
   const purge = createConversationsPurge({ db, deleteConversation: () => remove });
   const rows = (table: string, column = 'session_id') => (db.prepare(`SELECT ${column} AS id FROM ${table} ORDER BY 1`).all() as Array<{ id: string }>).map((r) => r.id);
-  return { db, store, purge, conversation, removed, rows, setRemove: (next: typeof remove) => { remove = next; } };
+  return { db, store, purge, conversation, removed, rows, automation, setRemove: (next: typeof remove) => { remove = next; } };
 };
 
 describe('D-403 slice 5 — conversations last active before a date', () => {
@@ -107,6 +110,85 @@ describe('D-403 slice 5 — conversations last active before a date', () => {
     w.db.prepare("INSERT INTO mail_chat_watched_runs (run_id, session_id, turn_id, tool_name, picker_json, watched_at, followed_at) VALUES ('r1', 'done', 't', 'tool', '{}', ?, ?)").run(at, at);
     w.db.prepare("INSERT INTO chat_turn_queue (turn_id, session_id, family, status, fingerprint, payload, created_at) VALUES ('t1', 'done', 'chat', 'completed', 'f', '{}', ?)").run(at);
     expect(w.purge.count(NOW - 100 * DAY)).toMatchObject({ items: 1, kept: 0 });
+  });
+
+  it('D-410 slice 3 — an AI automation\'s case goes with its Chat; a Chat whose case has a message waiting for its turn stays', async () => {
+    const w = world();
+    await w.conversation('case-done', 300); await w.conversation('case-waiting', 300);
+    for (const [session, thread] of [['case-done', 'th-1'], ['case-waiting', 'th-2']] as const) {
+      const { case: held } = w.automation.claimSync({ thread_key: thread, dish_id: 'dsh_desk', sender: 'ana@shop.example', slug: 'work', thread_id: thread });
+      await w.automation.rate(held.case_id, { rank: 'normal', rated: 'normal', forged: false, variables: {}, chat_session_id: session });
+      w.automation.enqueue({ dish_id: 'dsh_desk', slug: 'work', record_id: `mail:${thread}`, case_id: held.case_id });
+    }
+    // The first case's message has had its turn; the second's still waits for one (Pause AI, say).
+    w.automation.settle({ dish_id: 'dsh_desk', slug: 'work', record_id: 'mail:th-1' }, 'queued', { turn_id: 't-1' });
+    expect(w.purge.count(NOW - 100 * DAY)).toMatchObject({ items: 1, kept: 1 });
+    expect(await w.purge.purge(NOW - 100 * DAY)).toMatchObject({ deleted: 1, blocked: 0 });
+    expect(w.rows('chat_sessions')).toEqual(['case-waiting']);
+    // The case and its message went with their Chat, which frees the thread; the waiting one's are kept.
+    expect(w.rows('ai_automation_cases', 'thread_key')).toEqual(['th-2']);
+    expect(w.rows('ai_automation_messages', 'record_id')).toEqual(['mail:th-2']);
+  });
+
+  it('D-410 slice 4a — a Chat whose case waits on its customer stays until its timer has run; a closed case keeps nothing', async () => {
+    const w = world();
+    await w.conversation('case-waiting', 300); await w.conversation('case-closed', 300);
+    for (const [session, thread] of [['case-waiting', 'th-1'], ['case-closed', 'th-2']] as const) {
+      const { case: held } = w.automation.claimSync({ thread_key: thread, dish_id: 'dsh_desk', sender: 'ana@shop.example', slug: 'work', thread_id: thread });
+      await w.automation.rate(held.case_id, { rank: 'normal', rated: 'normal', forged: false, variables: {}, chat_session_id: session });
+      // A reply went out in each, so each waits on the customer: a reminder after 2 days, a close after 7.
+      w.automation.step(held.case_id, { kind: 'reply_sent', at: NOW - 300 * DAY, by: 'automation', offers_fix: false });
+    }
+    const closed = w.automation.caseByThread('th-2')!;
+    w.automation.step(closed.case_id, { kind: 'timer', at: NOW - 290 * DAY });
+    expect(w.automation.caseById(closed.case_id)).toMatchObject({ state: 'closed' });
+    expect(w.automation.caseById(closed.case_id)!.timer_at).toBeUndefined();
+    expect(w.purge.count(NOW - 100 * DAY)).toMatchObject({ items: 1, kept: 1 });
+    expect(await w.purge.purge(NOW - 100 * DAY)).toMatchObject({ deleted: 1, blocked: 0 });
+    expect(w.rows('chat_sessions')).toEqual(['case-waiting']);
+    expect(w.rows('ai_automation_cases', 'thread_key')).toEqual(['th-1']);
+  });
+
+  it('D-410 slice 12e, its third part — a Chat whose case has a contractor\'s answer waiting for its pass stays; its thread goes with it', async () => {
+    const w = world();
+    await w.conversation('answer-read', 300); await w.conversation('answer-waiting', 300);
+    for (const [session, thread] of [['answer-read', 'th-1'], ['answer-waiting', 'th-2']] as const) {
+      const { case: held } = w.automation.claimSync({ thread_key: thread, dish_id: 'dsh_desk', sender: 'sam@mail.example', slug: 'work', thread_id: thread });
+      await w.automation.rate(held.case_id, { rank: 'normal', rated: 'normal', forged: false, variables: {}, chat_session_id: session });
+      // Recued's email to the contractor, its thread joined to the case, and their answer in it handed to its pass.
+      w.automation.noteContractorThread({ reconciliation_id: `aiar_${thread}`, case_id: held.case_id, repair_at: NOW - 300 * DAY, to: 'joe@plumbing.example' });
+      expect(w.automation.contractorThreadLanded(`aiar_${thread}`, `joe-${thread}`)).toBe(held.case_id);
+      w.automation.enqueueContractorReply({ dish_id: 'dsh_desk', slug: 'work', record_id: `mail:joe-${thread}`, case_id: held.case_id });
+    }
+    // The first answer has been read; the second still waits for its pass (Pause AI, say).
+    w.automation.settleContractorReply({ dish_id: 'dsh_desk', slug: 'work', record_id: 'mail:joe-th-1' }, 'done');
+    expect(w.purge.count(NOW - 100 * DAY)).toMatchObject({ items: 1, kept: 1 });
+    expect(await w.purge.purge(NOW - 100 * DAY)).toMatchObject({ deleted: 1, blocked: 0 });
+    expect(w.rows('chat_sessions')).toEqual(['answer-waiting']);
+    // The read one's case, its contractor's thread and its answer went with their Chat; the waiting one's are kept.
+    expect(w.rows('ai_automation_case_threads', 'thread_key')).toEqual(['joe-th-2']);
+    expect(w.rows('ai_automation_contractor_replies', 'record_id')).toEqual(['mail:joe-th-2']);
+  });
+
+  it('D-410 slice 12g, its third part — a comment case\'s Chat with a comment waiting for its pass stays; one worked goes with its case', async () => {
+    const w = world();
+    await w.conversation('comments-done', 300); await w.conversation('comments-waiting', 300);
+    for (const [session, thread] of [['comments-done', 'Ugx1'], ['comments-waiting', 'Ugx2']] as const) {
+      const opened = await w.automation.openCommentCase({ dish_id: 'dsh_channel', connection: 'ana-youtube',
+        thread: { thread_id: thread }, author: { name: 'Ana', channel_id: 'UCana0000000000000000000' }, since: NOW - 400 * DAY });
+      w.automation.attachChat(opened!.case.case_id, session);
+      await w.automation.takeCommentThread(opened!.case.case_id, { thread_id: thread, can_reply: true, comments: [{
+        comment_id: thread, author: { name: 'Ana', channel_id: 'UCana0000000000000000000' }, text: 'Hello?', published_at: NOW - 300 * DAY,
+      }] }, 'UCowner00000000000000000');
+    }
+    // The first case's comment has had its pass; the second's still waits for one (no model yet, say).
+    w.automation.doneComment(w.automation.commentCaseOf('ana-youtube', 'Ugx1')!.case_id, 'Ugx1');
+    expect(w.purge.count(NOW - 100 * DAY)).toMatchObject({ items: 1, kept: 1 });
+    expect(await w.purge.purge(NOW - 100 * DAY)).toMatchObject({ deleted: 1, blocked: 0 });
+    expect(w.rows('chat_sessions')).toEqual(['comments-waiting']);
+    // The worked one's case and its comment went with their Chat; the waiting one's are kept.
+    expect(w.rows('ai_automation_cases', 'thread_key')).toEqual(['comment:ana-youtube:Ugx2']);
+    expect(w.rows('ai_automation_comments', 'comment_id')).toEqual(['Ugx2']);
   });
 
   it("is offered only with the chat tables and the owner's delete", () => {

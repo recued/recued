@@ -5,6 +5,8 @@ import { RpcError, type ChatWithdrawnDraft, type ChatTurnAcceptance, type ChatTu
 import type { ChatBroadcastEmitter, ChatOrchestrator, ChatTurnInput, ChatTurnAck } from './chat-orchestrator.js';
 import type { ChatKeyProvider, ChatStore } from './storage/chat-store.js';
 import { createChatTurnQueueStore, isChatQueueTerminal, type QueuedChatCommand } from './storage/chat-turn-queue-store.js';
+import { resolveChatProcedures, type ReadChatProcedure } from './chat-procedure-context.js';
+import { OWNER_MESSAGE_FAMILIES, type ChatModelCallWatch } from './chat-model-call-watch.js';
 
 export interface ChatTurnQueue {
   ensureSession(session: string, title?: string): void;
@@ -12,6 +14,8 @@ export interface ChatTurnQueue {
   nativeSession(receipt: NonNullable<QueuedChatCommand['native_receipt']>): string | null | undefined;
   nativeReply(session: string, vendor: string, message: string): Promise<{ message_id: string; role: string; text: string } | undefined>;
   snapshot(session: string): Promise<ChatTurnQueueSnapshot>;
+  /** A full wait also ends on cancellation, interruption and failure. */
+  completed(turn: string): boolean;
   withdraw(session: string, turn: string): Promise<ChatWithdrawnDraft>;
   cancel(session: string, turn: string): Promise<void>;
   retry(session: string, turn: string, submission: string): Promise<ChatTurnAcceptance>;
@@ -48,11 +52,15 @@ export const withQueuedChatTurns = (
   options: { db: Database.Database; store: ChatStore; getKey?: ChatKeyProvider | undefined;
     messengerBridge?: import('./chat-messenger-bridge.js').ChatMessengerBridge;
     broadcast?: ChatBroadcastEmitter | undefined; pollMs?: number; recoverAlive?: typeof workerAlive;
+    readChatProcedure?: ReadChatProcedure;
     /** D-188 — the master "Pause server" flag. While it is on, no turn is started: the pause
      *  is a lockdown and chat stops with everything else (the owner's ruling of 2026-11-08).
      *  A turn sent meanwhile is kept and starts after Resume; one already running ends on its
      *  own, its tool calls refused. Absent ⇒ never paused. */
-    isPaused?: () => boolean },
+    isPaused?: () => boolean;
+    /** D-342 §70 — told who waits on the owner's running model calls: the owner's messages queued behind a
+     *  session's running turn, and whether a turn waits for a slot; and the owner's cancel of a running turn. */
+    modelCallWatch?: ChatModelCallWatch },
 ): ChatOrchestrator => {
   const journal = createChatTurnQueueStore(options.db, options.getKey);
   const worker = { id: randomUUID(), pid: process.pid, started_at: processStartedAt };
@@ -65,9 +73,14 @@ export const withQueuedChatTurns = (
   let indexing = false;
   const recoveredListeners = new Set<() => void>();
   let recoveredOnce = false;
-  const notify = (session: string): void => {
-    try { options.broadcast?.emit({ kind: 'chat.session_changed', session_id: session, field: 'queue', value: true }); }
+  const notify = (session: string, field: 'queue' | 'composer_draft' = 'queue'): void => {
+    try { options.broadcast?.emit({ kind: 'chat.session_changed', session_id: session, field, value: true }); }
     catch { /* Durable snapshots recover an unavailable broadcast. */ }
+    // D-342 §70 — the owner's messages waiting in the session, after each change to its turns.
+    if (field === 'queue' && options.modelCallWatch !== undefined && options.db.open) {
+      try { options.modelCallWatch.waiting(session, journal.queuedIn(session, OWNER_MESSAGE_FAMILIES)); }
+      catch { /* The next change counts again. */ }
+    }
   };
   const flushWaiters = (): void => {
     if (!options.db.open) return;
@@ -139,11 +152,24 @@ export const withQueuedChatTurns = (
           }
         })().catch(() => { /* A failed terminal write is retried as interrupted; never rerun the operation. */ });
       }
+      // D-342 §70 — every slot taken, and a turn could start but for one.
+      options.modelCallWatch?.queueFull(active.size >= 4 && options.isPaused?.() !== true
+        && journal.startableWaiting([...handlers.keys()]));
     } catch { /* No in-memory acceptance fallback. The durable rows survive a busy/full database. */
     } finally { pumping = false; }
   };
   const timer = setInterval(pump, options.pollMs ?? 1000);
   timer.unref();
+  const submit = async (command: QueuedChatCommand, submission: string, repeat?: boolean,
+    beforeInsert?: (turn_id: string) => undefined, savedDraftRevision?: string): Promise<ChatTurnAcceptance> => {
+    if (closed) throw new Error('Conversation worker is shutting down.');
+    const ack = await journal.admit(command, submission, repeat, beforeInsert, savedDraftRevision);
+    notify(command.session_id);
+    if (savedDraftRevision && ack.disposition !== 'replayed') notify(command.session_id, 'composer_draft');
+    // Defer execution until the admission caller has received its receipt.
+    queueMicrotask(pump);
+    return ack;
+  };
   const queue: ChatTurnQueue = {
     ensureSession(session, title) {
       if (!options.store.getSession(session)) {
@@ -169,20 +195,18 @@ export const withQueuedChatTurns = (
       notify(session); flushWaiters(); pump();
       return draft;
     },
-    async cancel(session, turn) { journal.cancel(session, turn); notify(session); flushWaiters(); pump(); },
+    async cancel(session, turn) {
+      journal.cancel(session, turn);
+      // D-342 §70 — a running turn the owner cancels stops its model call now; it used to end at Node's limit.
+      if (journal.get(turn)?.status === 'cancelling') options.modelCallWatch?.cancel(session);
+      notify(session); flushWaiters(); pump();
+    },
     async retry(session, turn, submission) {
       const row = journal.get(turn);
       if (!row || row.session_id !== session) throw new RpcError('not_found', 'Turn not found in this conversation.', 404);
       return queue.submit(await journal.read(row), submission, true);
     },
-    async submit(command, submission, repeat, beforeInsert) {
-      if (closed) throw new Error('Conversation worker is shutting down.');
-      const ack = await journal.admit(command, submission, repeat, beforeInsert);
-      notify(command.session_id);
-      // Defer execution until the admission caller has received its receipt.
-      queueMicrotask(pump);
-      return ack;
-    },
+    submit,
     register(family, execute) { handlers.set(family, execute); queueMicrotask(pump); },
     lastAdmitted(turn, family) {
       const row = journal.get(turn);
@@ -206,6 +230,7 @@ export const withQueuedChatTurns = (
       if (taken.size > 0) notify(read[0]!.row.session_id);
       return read.filter((entry) => taken.has(entry.row.turn_id)).map((entry) => entry.command);
     },
+    completed: (turn) => options.db.open && journal.get(turn)?.status === 'completed',
     async commandOf(turn) {
       const row = journal.get(turn);
       return row === undefined ? undefined : journal.read(row);
@@ -237,12 +262,15 @@ export const withQueuedChatTurns = (
     },
     async runTurn(input) {
       const stored = Object.fromEntries(Object.entries(input).filter(([key]) =>
-        !['on_accepted', 'queue_turn_id', 'assert_active', 'complete_turn', 'submission_id', 'repeat'].includes(key)));
+        !['on_accepted', 'queue_turn_id', 'assert_active', 'complete_turn', 'submission_id', 'repeat', 'saved_draft_revision'].includes(key)));
       stored.model_routing_snapshot = options.store.getSession(input.session_id)?.model_routing;
       const thread = options.messengerBridge?.binding(input.session_id)?.default_thread;
       if (thread) stored.delivery_thread_id = thread;
-      const ack = await queue.submit({ family: 'chat', session_id: input.session_id, message: input.message, input: stored },
-        input.submission_id ?? randomUUID(), input.repeat);
+      const ack = await submit({ family: 'chat', session_id: input.session_id, message: input.message, input: stored },
+        input.submission_id ?? randomUUID(), input.repeat, () => {
+          resolveChatProcedures(input.message, input.picker_state.current === 'self' && input.automation_source === undefined
+            && input.scheduled_prompt === undefined && input.held_results === undefined, options.readChatProcedure);
+        }, input.saved_draft_revision);
       try { input.on_accepted?.(ack); } catch { /* The durable receipt still stands. */ }
       const row = journal.get(ack.turn_id);
       if (!row || isChatQueueTerminal(row.status)) return { turn_id: ack.turn_id };

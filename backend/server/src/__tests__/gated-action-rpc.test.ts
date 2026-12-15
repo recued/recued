@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { createInMemoryCollection } from '@recued/storage';
 
@@ -90,6 +91,8 @@ describe('execution.action RPC', () => {
     };
     const deps = {
       gatedActionStore: { get },
+      // a5533cfe91: the handlers make their kept-runs store on the server's database, as they do at boot.
+      db: new Database(':memory:'),
     } as unknown as ExecutionFeedRpcDeps;
     const slice = makeExecutionFeedHandlers(deps)!;
     const dispatch = createRpcDispatcher(slice.handlers as never, {});

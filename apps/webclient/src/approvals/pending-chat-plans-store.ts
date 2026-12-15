@@ -8,6 +8,7 @@
  * that arrived from another paired client.
  */
 
+import { SAVED_FILES_SLUG } from '../data/cloud-file-explorer.js';
 import type {
   ChatPlanRecord,
   ServerEvent,
@@ -17,7 +18,7 @@ import type {
 
 import type { WebclientReconnectSubscriber } from '../realtime/connection-status.js';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
-import { serializeChatPlanAddress } from '../shell/route.js';
+import { serializeChatPlanAddress, serializeChatSessionAddress, serializeSourceRecordAddress } from '../shell/route.js';
 
 export interface PendingChatPlan {
   resource_review?: import('@recued/contracts').ResourceReview;
@@ -182,16 +183,51 @@ export const pendingChatPlanHref = (
 
 /** D-336 slice N — where the approval of a held chat write leads: its card in Chat
  *  (`ServerPendingAsk.chat_plan`), which is not in this store (`planFromRecord`), as the
- *  ask card's `chatHref` and `chatChangeable`. */
+ *  ask card's `chatHref` and `chatChangeable`. D-410 slice 4a, part 2 — an AI automation's call
+ *  whose card is not found leads to its case's Chat (`ServerPendingAsk.ai_automation`): one link. */
 export const heldAskChatLink = (
-  ask: Pick<ServerPendingAsk, 'chat_plan'>,
+  ask: Pick<ServerPendingAsk, 'chat_plan' | 'ai_automation'>,
 ): { chatHref?: string; chatChangeable?: boolean } =>
-  ask.chat_plan === undefined
-    ? {}
-    : {
+  ask.chat_plan !== undefined
+    ? {
         chatHref: serializeChatPlanAddress({ sessionId: ask.chat_plan.session_id, planId: ask.chat_plan.plan_id }),
         ...(ask.chat_plan.changeable === true ? { chatChangeable: true } : {}),
-      };
+      }
+    : ask.ai_automation?.chat_session_id !== undefined
+      ? { chatHref: serializeChatSessionAddress({ sessionId: ask.ai_automation.chat_session_id }) }
+      : {};
+
+/** D-410 slice 4b (§17.1) — what an AI automation's ask links besides its card in Chat: its case, by the case's Chat,
+ *  and the record its call acts on, on its page in Data (a reply's email). Built from the ids the server wrote, never
+ *  from its text. A record of a kind this app does not know has no link. */
+export const aiAutomationAskLinks = (
+  ask: Pick<ServerPendingAsk, 'ai_automation'>,
+): { caseHref?: string; recordHref?: string } => {
+  const automation = ask.ai_automation;
+  if (automation === undefined) return {};
+  const record = automation.record;
+  return {
+    ...(automation.chat_session_id !== undefined
+      ? { caseHref: serializeChatSessionAddress({ sessionId: automation.chat_session_id }) } : {}),
+    ...(record?.kind === 'email'
+      ? { recordHref: serializeSourceRecordAddress({ tab: 'mail', collectionSlug: record.slug, recordId: record.record_id }) }
+      // D-410 part 5d, step 4a — a send's ask on an order: the document it would send, its preview open on its page in
+      // Saved files, where every stored file is (`SAVED_FILES_SLUG`).
+      : record?.kind === 'file'
+        ? { recordHref: serializeSourceRecordAddress({ tab: 'files', collectionSlug: SAVED_FILES_SLUG, recordId: record.record_id, preview: true }) }
+        : {}),
+  };
+};
+
+/** D-410 slice 10, part 3 (§17.1) — a held batch's calls: each case linked to its Chat, built from the ids the server
+ *  wrote, never from its text. A call with no Chat has no link. */
+export const heldBatchCallLinks = (
+  ask: Pick<ServerPendingAsk, 'held_batch'>,
+): { heldCallHref?: (call: { readonly chat_session_id?: string }) => string | undefined } =>
+  ask.held_batch === undefined ? {} : {
+    heldCallHref: (call) => call.chat_session_id !== undefined && call.chat_session_id !== ''
+      ? serializeChatSessionAddress({ sessionId: call.chat_session_id }) : undefined,
+  };
 
 /** One copy source for the full Approvals route and compact attention popover,
  * so neither surface can imply that approval itself executed the action. */

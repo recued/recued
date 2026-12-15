@@ -21,6 +21,8 @@ export const limitBrowserFailureDetails = (details: BrowserFailureDetails): Brow
     if (bounded) out.page_observation = bounded;
     else delete out.page_observation;
   }
+  if (!fits()) delete out.json_rows_recovery;
+  if (!fits()) delete out.json_row_mismatch;
   if (!fits() && out.post_action?.view) {
     const post = { ...out.post_action, view: { ...out.post_action.view } };
     out.post_action = post;

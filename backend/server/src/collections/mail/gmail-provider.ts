@@ -48,9 +48,11 @@ import { isDeliveryReportHeader, parseDeliveryReport } from './delivery-report.j
  */
 
 import { randomUUID } from 'node:crypto';
+import type { Transform } from 'node:stream';
 import { parsedReplyAutomation } from './reply-automation.js';
 import { simpleParser } from 'mailparser';
 import type { AddressObject, ParsedMail } from 'mailparser';
+import { Splitter, type SplitterChunk } from '@zone-eu/mailsplit';
 import { IngredientError } from '@recued/ingredients';
 import {
   GOOGLE_TOKEN_URL,
@@ -65,12 +67,14 @@ import {
   type MailSentRepliesQuery,
   type MailSentRepliesResult,
   type MailSentReplyMatch,
+  type MailUserLabel,
 } from '@recued/contracts';
 import {
   ProviderPaginationGuard,
   readProviderStringContinuation,
 } from '../../provider-pagination-guard.js';
 import {
+  isGmailLabelId,
   mailAttachmentPartFromBytes,
   mailParsedFromName,
   mailParsedHeaderMap,
@@ -96,6 +100,7 @@ import {
   type InboundMailAttachmentPart,
   type MailMessageDirection,
   type MailProvider,
+  type MailDispatchBoundary,
   type MailSyncFailureKind,
   type MailSyncOutcomeListener,
   type MailMoveDestination,
@@ -103,10 +108,12 @@ import {
   type MailSentReconciliationCandidate,
   type MailSentReconciliationQuery,
   type MailSentReconciliationResult,
+  type MailStoredMessages,
   type OutgoingMessage,
   type ProviderHealth,
   type ProviderSyncCallback,
   type ProviderSyncEventKind,
+  type ProviderSyncOptions,
   type SavedDraftMeta,
   type SentMessageMeta,
 } from './provider.js';
@@ -218,6 +225,76 @@ export const GMAIL_MODIFY_SCOPE = 'https://www.googleapis.com/auth/gmail.modify'
 const GMAIL_UNREAD_LABEL = 'UNREAD';
 const GMAIL_STARRED_LABEL = 'STARRED';
 
+/** D-413 slice 1 — a recovery lists and compares instead of reading the history again. Listing costs 5 quota units
+ *  for up to 500 ids (`messages.list`), where a labels read costs 20 a message and a full read 60 (Google's quota
+ *  page, read 2026-12-01). */
+const DAY_MS = 86_400_000;
+/** Gmail's spam label. A listing leaves out what Spam and Trash hold, so neither is listed as a label. */
+const GMAIL_SPAM_LABEL = 'SPAM';
+/** The most ids one listing call returns (the `maxResults` ceiling `messages.list` states). */
+export const GMAIL_LIST_PAGE_SIZE = 500;
+/** A recovery lists a year at a time, newest first, so what it holds in memory stays one year's ids. */
+export const GMAIL_RECOVERY_SPAN_DAYS = 365;
+/** How many listed ids a recovery handles between catch-ups on new mail, as a scan's page of 100. */
+const GMAIL_RECOVERY_PAGE = 100;
+/** A Gmail message id, as only Gmail's own rows carry: one that is not is never checked against Gmail. */
+const GMAIL_MESSAGE_ID = /^[0-9a-f]{1,64}$/iu;
+
+/** D-413 slice 2 — a first read lists a month at a time, newest first, then reads in full only what the mailbox does
+ *  not hold, at no more than two thirds of a Gmail user's 6,000 units a minute (ruling 4), so new mail and everything
+ *  else Recued asks of the mailbox keep the rest. */
+export const GMAIL_FIRST_READ_SPAN_DAYS = 30;
+export const GMAIL_FIRST_READ_UNITS_PER_MINUTE = 4_000;
+/** What Google charges (quota page, read 2026-12-01): a listing call, and a message read in full or raw. */
+const GMAIL_LIST_UNITS = 5;
+const GMAIL_FULL_READ_UNITS = 60;
+
+/** D-413 slice 2 — spends quota units at most `unitsPerMinute` in any minute: a spend that would pass it waits until
+ *  the minute's oldest spends have left it. One pacer per read: it limits that read, not the mailbox's other calls. */
+export const createUnitPacer = (opts: {
+  readonly unitsPerMinute: number;
+  readonly now: () => number;
+  readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+}): ((units: number, signal?: AbortSignal) => Promise<void>) => {
+  const spent: Array<{ at: number; units: number }> = [];
+  let total = 0;
+  return async (units, signal) => {
+    for (;;) {
+      const now = opts.now();
+      while (spent.length > 0 && now - spent[0]!.at >= 60_000) total -= spent.shift()!.units;
+      if (spent.length === 0 || total + units <= opts.unitsPerMinute) break;
+      await opts.sleep(Math.max(1, spent[0]!.at + 60_000 - now), signal);
+    }
+    spent.push({ at: opts.now(), units });
+    total += units;
+  };
+};
+
+/** D-413 slice 3 — all mail is listed a span at a time back this far, then in one listing of everything older. */
+export const GMAIL_ALL_MAIL_DATED_DAYS = 730;
+
+/** D-413 — the listings that cover a window, newest first: `spanDays` at a time from a day ahead of now (a message
+ *  stamped by a faster clock is still listed) back to its start, each reaching a day into the older one (Gmail does not
+ *  say whether its bounds are inclusive; what two listings both name is handled once). All mail (`start` null) is
+ *  listed so back `GMAIL_ALL_MAIL_DATED_DAYS`, then once with no lower date: everything older, a day's overlap again.
+ *  `from`/`to` bound each listing's dates (`from` null for the last of all mail). */
+export const gmailWindowListings = (
+  start: number | null,
+  now: number,
+  spanDays: number,
+): Array<{ q: string; from: number | null; to: number }> => {
+  const floor = start ?? now - GMAIL_ALL_MAIL_DATED_DAYS * DAY_MS;
+  const out: Array<{ q: string; from: number | null; to: number }> = [];
+  let to = now + DAY_MS;
+  while (to > floor) {
+    const from = Math.max(floor, to - spanDays * DAY_MS);
+    out.push({ q: `after:${Math.floor(Math.max(floor, from - DAY_MS) / 1000)} before:${Math.ceil(to / 1000)}`, from, to });
+    to = from;
+  }
+  if (start === null) out.push({ q: `before:${Math.ceil((to + DAY_MS) / 1000)}`, from: null, to: to + DAY_MS });
+  return out;
+};
+
 // ────────────────────────────────────────────────────────────────
 // Canonicalizer — shared body extraction with IMAP
 // ────────────────────────────────────────────────────────────────
@@ -327,6 +404,9 @@ interface GmailMessagePartBody {
   attachmentId?: string;
   data?: string;
   size?: number;
+  /** 2026-12-01 — never Gmail's: the part's bytes, decoded from the raw message already read
+   *  (`gmailPayloadFromRaw`). */
+  bytes?: Buffer;
 }
 
 interface GmailMessagePart {
@@ -346,6 +426,105 @@ interface GmailMessageMetadataPayload extends GmailMessagePayload {
   payload?: GmailMessagePart;
   sizeEstimate?: number;
 }
+
+type MailsplitNode = Extract<SplitterChunk, { type: 'node' }>;
+
+/** 2026-12-01 — a raw message's MIME parts in the shape Gmail's `format=full` answer gives them (its `payload`), each
+ *  leaf holding its bytes. A message's attachments then come from the raw read already in hand: a second read of it
+ *  in full cost another 60 quota units (`messages.get` with `format=full`, the same as `raw`), and each attachment's
+ *  bytes 20 more (`attachments.get`).
+ *
+ *  Numbered as Gmail numbers its parts — the message `''`, its parts `0`, `1`, …, theirs `1.0`, `1.1`, … — which is
+ *  what names a stored attachment's file (`source_part_id`): unlike Gmail's `attachmentId`, which changes from one
+ *  read of a message to the next (two reads of one message, 2026-12-01), a part number does not.
+ *
+ *  `null` when the message carries another message (`message/rfc822`, or a `multipart/digest` of them), whose inner
+ *  parts' numbering was not checked against Gmail's, or when it cannot be split: the caller reads it in full, as
+ *  before. */
+export const gmailPayloadFromRaw = async (rfc822: Buffer): Promise<GmailMessagePart | null> => {
+  interface Built {
+    readonly node: MailsplitNode;
+    readonly children: Built[];
+    readonly chunks: Buffer[];
+    /** The line break that opens the boundary after this body came at the body's tail. */
+    breakAtTail?: boolean;
+  }
+  const built = new Map<MailsplitNode, Built>();
+  let root: Built | undefined;
+  let leaf: Built | undefined;
+  let nested = false;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const splitter = new Splitter({ ignoreEmbedded: true });
+      splitter.on('data', (chunk: SplitterChunk) => {
+        if (chunk.type === 'node') {
+          const entry: Built = { node: chunk, children: [], chunks: [] };
+          built.set(chunk, entry);
+          const parent = chunk.parentNode ? built.get(chunk.parentNode as MailsplitNode) : undefined;
+          if (parent) parent.children.push(entry);
+          else root ??= entry;
+          // A multipart's preamble is no part's body; a boundary ends the body before it.
+          leaf = chunk.multipart ? undefined : entry;
+          if (chunk.rfc822 || chunk.multipart === 'digest') nested = true;
+        } else if (chunk.type === 'body') {
+          leaf?.chunks.push(Buffer.from(chunk.value));
+        } else {
+          // A boundary line ends the body before it. The line break that opens it is the boundary's (RFC 2046
+          // §5.1.1), and the splitter hands it over either at the head of this chunk or at the tail of the body.
+          if (leaf) leaf.breakAtTail = !/^\r?\n/u.test(Buffer.from(chunk.value).subarray(0, 2).toString('latin1'));
+          leaf = undefined;
+        }
+      });
+      // Its typings declare only `data`; as the Transform it is, it ends and fails like any stream.
+      const stream: Transform = splitter;
+      stream.once('end', resolve);
+      stream.once('error', reject);
+      stream.end(rfc822);
+    });
+  } catch {
+    return null;
+  }
+  const top = root as Built | undefined;
+  if (top === undefined || nested) return null;
+  const decoded = (node: MailsplitNode, encoded: Buffer): Promise<Buffer> => new Promise((resolve, reject) => {
+    const decoder = node.getDecoder();
+    const out: Buffer[] = [];
+    decoder.on('data', (bytes: Buffer) => { out.push(bytes); });
+    decoder.once('end', () => { resolve(Buffer.concat(out)); });
+    decoder.once('error', reject);
+    decoder.end(encoded);
+  });
+  const shape = async (entry: Built, partId: string): Promise<GmailMessagePart> => {
+    const { node } = entry;
+    const disposition = node.headers ? node.headers.getFirst('content-disposition') : '';
+    const part: GmailMessagePart = {
+      partId,
+      mimeType: node.contentType || 'text/plain',
+      filename: node.filename || '',
+      ...(disposition.length > 0 ? { headers: [{ name: 'Content-Disposition', value: disposition }] } : {}),
+    };
+    if (node.multipart) {
+      const parts: GmailMessagePart[] = [];
+      for (const [idx, child] of entry.children.entries()) {
+        parts.push(await shape(child, partId === '' ? String(idx) : `${partId}.${String(idx)}`));
+      }
+      return { ...part, body: { size: 0 }, parts };
+    }
+    // The boundary's line break, when it came at the body's tail, is no part of the body: Gmail's sizes and bytes
+    // leave it out, and an empty part is empty.
+    const encoded = Buffer.concat(entry.chunks);
+    const body = entry.breakAtTail !== true ? encoded
+      : encoded.subarray(0, encoded.length - (encoded.subarray(-2).toString('latin1') === '\r\n' ? 2
+        : encoded.subarray(-1).toString('latin1') === '\n' ? 1 : 0));
+    const bytes = await decoded(node, body);
+    return { ...part, body: { size: bytes.length, bytes } };
+  };
+  try {
+    return await shape(top, '');
+  } catch {
+    return null;
+  }
+};
 
 interface GmailAttachmentPayload {
   attachmentId?: string;
@@ -604,13 +783,34 @@ const base64UrlEncode = (s: string): string =>
 // Provider
 // ────────────────────────────────────────────────────────────────
 
-/** A scan as the recovery runs it: `afterPage` runs between pages (A, the catch-up). */
-type GmailScanOptions = InitialScanOptions & { readonly afterPage?: () => Promise<void> };
+/** What a scan listed, and how many of those the mailbox held unchanged (read for their labels only). */
+interface GmailScanTally { listed: number; unchanged: number }
+/** D-413 slice 1 — what a recovery listed, and what it did with each: held with the same labels; held with other
+ *  labels, handed on as a `state`; read in full; held but not listed, checked on its own; and of those, deleted. */
+interface GmailRecoveryTally {
+  /** The earliest date listed (ISO 8601): the mailbox's start. */
+  since: string;
+  listed: number;
+  unchanged: number;
+  relabelled: number;
+  read: number;
+  checked: number;
+  deleted: number;
+}
+
+/** Two label lists holding the same labels, in any order. */
+export const sameGmailLabels = (a: readonly string[], b: readonly string[]): boolean => {
+  const left = new Set(a);
+  const right = new Set(b);
+  return left.size === right.size && [...left].every((label) => right.has(label));
+};
 type GmailHistoryEntry = NonNullable<GmailHistoryResponse['history']>[number];
 
-/** 2026-11-28 — a quota refusal: a 429, or a 403 that names a rate or quota limit. Recued's Google project caps each
- *  user's units per minute (Gmail answers 403 "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per
- *  minute per user'"), and a refused sync read used to fail its poll or scan outright: a long recovery or first sync
+/** 2026-11-28 — a quota refusal: a 429, or a 403 that names a rate or quota limit. Google caps each Gmail user's quota
+ *  units per minute, in every Cloud project and not only Recued's own: 6,000 by default, where a message read in full
+ *  or raw costs 60 and one for its labels 20 (developers.google.com/workspace/gmail/api/reference/quota, updated
+ *  2026-11-27, read 2026-12-01). Gmail answers 403 "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units
+ *  per minute per user'", and a refused sync read used to fail its poll or scan outright: a long recovery or first sync
  *  that met the cap failed, and the next poll began it again from scratch. Positive, so a 403 that will not clear (a
  *  missing permission) still fails at once. */
 export const isGmailQuotaRefusal = (status: number, body: string): boolean =>
@@ -641,6 +841,13 @@ export const createGmailProvider = (
 ): MailProvider => {
   const fetcher = opts.managedFetcher ?? opts.fetcher ?? defaultHttpFetcher;
   const nowOf = (): number => opts.now?.() ?? Date.now();
+  /** D-413 — the reads in bulk share one budget: a first read and a mail-facts backfill's reads again. Together they
+   *  keep to two thirds of Gmail's limit (ruling 4), so new mail keeps coming. */
+  const bulkPace = createUnitPacer({
+    unitsPerMinute: GMAIL_FIRST_READ_UNITS_PER_MINUTE,
+    now: nowOf,
+    sleep: opts.sleep ?? waitUnlessStopped,
+  });
 
   /** Aborted by `close()`, armed again by `connect()`: the first scan and the
    *  poll `startSync` runs at once go by it, and each scheduled poll by its
@@ -807,12 +1014,48 @@ export const createGmailProvider = (
     return message;
   };
 
+  /** 2026-12-01 — a message's labels alone (`format=minimal`: 20 quota units, a third of a full read). `null` when
+   *  Gmail no longer has it; any other failure throws, as `fetchMessageRaw`'s does. */
+  const fetchMessageLabels = async (id: string, signal?: AbortSignal): Promise<string[] | null> => {
+    let failureStatus: number | undefined;
+    const message = await getWithRetry<GmailMessageLabelsPayload>(
+      `${GMAIL_API_BASE}/messages/${encodeURIComponent(id)}?format=minimal`,
+      { onFailureStatus: (status) => { failureStatus = status; }, signal },
+    );
+    if (message === null && failureStatus !== undefined) {
+      throw new Error(`gmail message ${id} labels read failed (${failureStatus})`);
+    }
+    if (message === null) return null;
+    const labels = message.labelIds ?? [];
+    if (message.id !== id || !Array.isArray(labels) || labels.some(label => typeof label !== 'string')) {
+      throw new Error('Gmail returned an invalid message label read.');
+    }
+    return labels;
+  };
+
+  /** What the mailbox holds of a page's ids. None when the scan was given no way to ask or the asking failed: each
+   *  is then read in full, as before. */
+  const storedOf = async (
+    lookup: MailStoredMessages | undefined,
+    ids: readonly string[],
+  ): Promise<ReadonlyMap<string, { readonly labels: readonly string[]; readonly complete: boolean }>> => {
+    if (!lookup || ids.length === 0) return new Map();
+    try {
+      return await lookup(ids);
+    } catch (err) {
+      opts.log?.('warn', 'gmail scan could not tell which messages the mailbox holds; reading them in full', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return new Map();
+    }
+  };
+
   /** D-315 §4.4 — one message read again, whole (`format=raw`), its
    *  attachments listed. `null` when Gmail no longer has it. */
   const fetchMessage = async (id: string): Promise<CanonicalMessage | null> => {
     const raw = await fetchMessageRaw(encodeURIComponent(id));
     if (raw === null) return null;
-    return hydrateGmailAttachments(await canonicalizeGmail(raw));
+    return hydrateGmailAttachments(await canonicalizeGmail(raw), undefined, raw);
   };
 
   const fetchMessageFull = async (id: string, signal?: AbortSignal): Promise<GmailMessageFullPayload | null> => {
@@ -842,7 +1085,9 @@ export const createGmailProvider = (
   ): (() => Promise<Buffer>) => {
     const inlineData = body?.data;
     const attachmentId = body?.attachmentId;
+    const bytes = body?.bytes;
     return async () => {
+      if (bytes) return bytes;
       if (inlineData) return base64UrlDecode(inlineData);
       if (!attachmentId) {
         throw new Error(`gmail attachment on ${messageId} missing attachmentId`);
@@ -872,13 +1117,17 @@ export const createGmailProvider = (
     const calendarType = normalizeMailAttachmentMimeType(part.mimeType);
     const isCalendar = calendarType === 'text/calendar' || calendarType === 'application/ics';
     const filename = part.filename || (isCalendar ? 'invite.ics' : '');
-    if (filename.length > 0 && (body?.attachmentId || body?.data)) {
+    if (filename.length > 0 && (body?.attachmentId || body?.data || body?.bytes)) {
+      // ⚠ An `attachmentId` names the part for ONE read only: Gmail answers each read of a message with new ones.
+      // Parts read from the raw message carry none, so their part number names them, a name that holds.
       const sourcePartId = body.attachmentId ?? part.partId ?? path;
       const size = typeof body.size === 'number' && Number.isFinite(body.size)
         ? body.size
-        : body.data
-          ? base64UrlDecode(body.data).length
-          : 0;
+        : body.bytes
+          ? body.bytes.length
+          : body.data
+            ? base64UrlDecode(body.data).length
+            : 0;
       // D-318 step 4 — inline or attached: what tells an image in the HTML
       // from a file. These parts, not the raw message's, are the ones a Gmail
       // sync stores. (No Content-ID: the HTML a Gmail sync keeps shows each
@@ -902,12 +1151,18 @@ export const createGmailProvider = (
     return out;
   };
 
+  /** The attachments a sync stores, chosen and named from Gmail's view of the message's parts.
+   *  2026-12-01 — that view is built from the raw message the sync has just read (`gmailPayloadFromRaw`), with each
+   *  part's bytes in it, rather than read again in full (60 units) with each attachment fetched again by its id (20
+   *  units each). A message carrying another message, or one that cannot be split, is still read in full. */
   const hydrateGmailAttachments = async (
     canonical: CanonicalMessage,
     signal?: AbortSignal,
+    raw?: GmailMessagePayload,
   ): Promise<CanonicalMessage> => {
     if (!canonical.has_attachments) return canonical;
-    const full = await fetchMessageFull(canonical.source_id, signal);
+    const fromRaw = raw?.raw ? await gmailPayloadFromRaw(base64UrlDecode(raw.raw)) : null;
+    const full = fromRaw === null ? await fetchMessageFull(canonical.source_id, signal) : { payload: fromRaw };
     if (!full) {
       throw new Error(`gmail message ${canonical.source_id} missing full payload for attachments`);
     }
@@ -924,6 +1179,10 @@ export const createGmailProvider = (
     if (!labels) return false;
     return labels.some((l) => filter.includes(l));
   };
+
+  const canChangeInbox = (labels: readonly string[], inInbox: boolean): boolean =>
+    !labels.some(label => label === GMAIL_SPAM_LABEL || label === DELETED_LABEL || label === 'DRAFT')
+    && applyLabelFilter(inInbox ? [...labels, 'INBOX'] : labels.filter(label => label !== 'INBOX'));
 
   const fetchAndEmit = async (
     id: string,
@@ -944,7 +1203,7 @@ export const createGmailProvider = (
       // to acknowledge; non-404 read failures throw from fetchMessageRaw.
       if (!raw) return true;
       if (!applyLabelFilter(raw.labelIds)) return true;
-      const canonical = await hydrateGmailAttachments(await canonicalizeGmail(raw), signal);
+      const canonical = await hydrateGmailAttachments(await canonicalizeGmail(raw), signal, raw);
       await cb({ kind, source_id: canonical.source_id, message: canonical });
       lastSuccessfulSyncAt = nowOf();
       return true;
@@ -976,7 +1235,8 @@ export const createGmailProvider = (
    *  returns normally only once every page was read, and both callers treat a
    *  normal return as complete — the collection marks the backfill done, and
    *  the history recovery below overwrites the old watermark. */
-  const runInitialScan = async (scanOpts: GmailScanOptions, signal: AbortSignal): Promise<void> => {
+  const runInitialScan = async (scanOpts: InitialScanOptions, signal: AbortSignal): Promise<GmailScanTally> => {
+    const tally = { listed: 0, unchanged: 0 };
     // Capture historyId before listing — ensures we don't miss
     // deliveries that arrive between list + sync start. Gmail ordering
     // guarantees `history?startHistoryId=profile.historyId` returns
@@ -995,59 +1255,77 @@ export const createGmailProvider = (
       await writeHistoryWatermark(profile.historyId);
     }
 
-    let pageToken: string | undefined;
-    let aborted = false;
-    const failures: unknown[] = [];
-    const q = `newer_than:${scanOpts.backfill_days}d`;
-    const pagination = new ProviderPaginationGuard('gmail initial scan', {
-      trustedBaseUrl: GMAIL_API_BASE,
-    });
-    do {
-      const url = new URL(`${GMAIL_API_BASE}/messages`);
-      url.searchParams.set('q', q);
-      url.searchParams.set('maxResults', '100');
-      if (pageToken) url.searchParams.set('pageToken', pageToken);
-      const list = await getWithRetry<GmailMessageList>(pagination.claim(url.toString()), {
-        treat404AsAbsent: false,
-        signal,
-      });
-      if (!list) {
-        throw new Error('gmail initial scan could not fetch a complete message page');
-      }
-      const ids = (list.messages ?? []).map((m) => m.id);
-      scanOpts.onAccessVerified?.();
-      for (const id of ids) {
-        // Outside the per-message catch, which would count a stop as one
-        // failed message and read on.
-        throwIfStopped(signal);
-        try {
-          const raw = await fetchMessageRaw(id, signal);
-          if (!raw) continue;
-          if (!applyLabelFilter(raw.labelIds)) continue;
-          const canonical = await hydrateGmailAttachments(await canonicalizeGmail(raw), signal);
-          const cont = await scanOpts.onMessage(canonical);
-          lastSuccessfulSyncAt = nowOf();
-          if (!cont) { aborted = true; break; }
-        } catch (err) {
-          if (signal.aborted) throw new CollectionStoppedError();
-          markError(`gmail canonicalize failed id=${id}`, err);
-          failures.push(err);
+    // D-413 slice 2 — list first, a month at a time from now back to the window's start, so the read goes newest
+    // first whatever order Gmail answers in. A month reaches a day into the older one (Gmail does not say whether its
+    // bounds are inclusive); what two months both list is read once. With a label filter, only its labels are
+    // listed, so mail outside it is never read.
+    const pace = bulkPace;
+    const now = nowOf();
+    // D-413 slice 3 — from the mailbox's start (all mail: no lower date); a start's short scan, its days back.
+    const start = scanOpts.since !== undefined ? scanOpts.since : now - Math.max(1, scanOpts.backfill_days) * DAY_MS;
+    const filter = opts.config().label_filter ?? [];
+    const listed: string[] = [];
+    const seen = new Set<string>();
+    for (const { q } of gmailWindowListings(start, now, GMAIL_FIRST_READ_SPAN_DAYS)) {
+      for (const label of filter.length > 0 ? filter : [undefined]) {
+        // Each page answered, if only with nothing, shows the mailbox is readable, as the read goes on.
+        for (const id of await listMessageIds(q, signal, label, pace, () => scanOpts.onAccessVerified?.())) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          listed.push(id);
         }
       }
-      if (aborted) break;
-      // A — between pages, what a recovery's caller has to catch up on (the mail that arrived since it began).
-      if (scanOpts.afterPage) {
-        throwIfStopped(signal);
-        await scanOpts.afterPage();
+    }
+    // What the mailbox holds whole is not read again: its later changes come through the history, whose position
+    // this read took before it listed. A copy missing its attachments is read again, which is their retry.
+    const missing: string[] = [];
+    for (let at = 0; at < listed.length; at += GMAIL_LIST_PAGE_SIZE) {
+      const page = listed.slice(at, at + GMAIL_LIST_PAGE_SIZE);
+      const stored = await storedOf(scanOpts.storedMessages, page);
+      for (const id of page) if (stored.get(id)?.complete !== true) missing.push(id);
+    }
+    tally.listed = listed.length;
+    tally.unchanged = listed.length - missing.length;
+    const perMinute = GMAIL_FIRST_READ_UNITS_PER_MINUTE / GMAIL_FULL_READ_UNITS;
+    let read = 0;
+    let through: number | null = null;
+    const progress = (): void => {
+      try {
+        scanOpts.onProgress?.({ listed: listed.length, missing: missing.length, read, through, per_minute: perMinute });
+      } catch { /* progress is for showing, never a reason to stop */ }
+    };
+    progress();
+    let aborted = false;
+    const failures: unknown[] = [];
+    for (const id of missing) {
+      // Outside the per-message catch, which would count a stop as one failed message and read on.
+      throwIfStopped(signal);
+      try {
+        await pace(GMAIL_FULL_READ_UNITS, signal);
+        const raw = await fetchMessageRaw(id, signal);
+        if (raw && applyLabelFilter(raw.labelIds)) {
+          const canonical = await hydrateGmailAttachments(await canonicalizeGmail(raw), signal, raw);
+          const cont = await scanOpts.onMessage(canonical);
+          lastSuccessfulSyncAt = nowOf();
+          // Not kept (the read was paused or stopped): it does not count.
+          if (!cont) { aborted = true; break; }
+          // How far back the read has come, by Gmail's own date, which the listing goes by: a Date header can say
+          // anything. Only ever further back.
+          const at = canonical.provider_received_at ?? canonical.received_at;
+          through = through === null ? at : Math.min(through, at);
+        }
+      } catch (err) {
+        if (signal.aborted) throw new CollectionStoppedError();
+        markError(`gmail canonicalize failed id=${id}`, err);
+        failures.push(err);
       }
-      pageToken = readProviderStringContinuation(
-        list.nextPageToken,
-        'gmail initial scan',
-      );
-    } while (pageToken);
+      read++;
+      progress();
+    }
     if (!aborted && failures.length > 0) {
       throw new AggregateError(failures, 'gmail initial scan was incomplete');
     }
+    return tally;
   };
 
   /** One history entry, delivered as the poll delivers it: false when any of its deliveries failed. Shared by the
@@ -1122,11 +1400,197 @@ export const createGmailProvider = (
     return { next: delivered ? latestId : from, refused: false };
   };
 
+  // ── D-413 slice 1: a recovery lists and compares ────────────
+  /** Every id one listing names, page after page: up to 500 ids for 5 quota units. `labelId` lists only the messages
+   *  carrying that label. Spam and Trash are left out, as Gmail leaves them out of a listing. */
+  const listMessageIds = async (
+    q: string,
+    signal: AbortSignal,
+    labelId?: string,
+    pace?: (units: number, signal?: AbortSignal) => Promise<void>,
+    onPage?: () => void,
+  ): Promise<string[]> => {
+    const ids: string[] = [];
+    let pageToken: string | undefined;
+    const pagination = new ProviderPaginationGuard('gmail message listing', { trustedBaseUrl: GMAIL_API_BASE });
+    do {
+      throwIfStopped(signal);
+      const url = new URL(`${GMAIL_API_BASE}/messages`);
+      url.searchParams.set('q', q);
+      url.searchParams.set('maxResults', String(GMAIL_LIST_PAGE_SIZE));
+      if (labelId !== undefined) url.searchParams.set('labelIds', labelId);
+      if (pageToken) url.searchParams.set('pageToken', pageToken);
+      await pace?.(GMAIL_LIST_UNITS, signal);
+      const list = await getWithRetry<GmailMessageList>(pagination.claim(url.toString()), {
+        treat404AsAbsent: false,
+        signal,
+      });
+      if (!list) throw new Error('gmail could not fetch a complete message page');
+      // A page whose list is not a list of ids is no answer: it proves nothing about the mailbox.
+      const messages: unknown = list.messages ?? [];
+      if (!Array.isArray(messages) || messages.some((message) => typeof (message as { id?: unknown } | null)?.id !== 'string')) {
+        throw new Error('gmail returned a malformed message list');
+      }
+      for (const message of messages as GmailMessageRef[]) ids.push(message.id);
+      onPage?.();
+      pageToken = readProviderStringContinuation(list.nextPageToken, 'gmail message listing');
+    } while (pageToken);
+    return ids;
+  };
+
+  const fetchLabels = async (signal: AbortSignal) => {
+    const list = await getWithRetry<{ labels?: Array<{ id?: unknown; name?: unknown; type?: unknown }> }>(
+      `${GMAIL_API_BASE}/labels`, { treat404AsAbsent: false, signal },
+    );
+    if (!list || list.labels !== undefined && !Array.isArray(list.labels)) throw new Error('Gmail could not list the mailbox labels.');
+    return list.labels ?? [];
+  };
+  /** A failed label catalog leaves the aged-out cursor in place for the next recovery.
+   *  History recovery skips Trash and Spam, which a message listing leaves out. */
+  const listLabelIds = async (signal: AbortSignal): Promise<string[]> =>
+    (await fetchLabels(signal))
+      .map((label) => label.id)
+      .filter((id): id is string => typeof id === 'string' && id !== DELETED_LABEL && id !== GMAIL_SPAM_LABEL);
+
+  const listUserLabels = async (): Promise<MailUserLabel[]> => {
+    const labels = new Map<string, MailUserLabel>();
+    for (const label of await fetchLabels(lifecycle.signal)) {
+      if (label?.type === 'user' && isGmailLabelId(label.id) && typeof label.name === 'string' && label.name.trim()) {
+        labels.set(label.id, { id: label.id, name: label.name });
+      }
+    }
+    return [...labels.values()].sort((a, b) => a.name.localeCompare(b.name));
+  };
+
+  /** D-413 slice 1 — what happened to the mailbox while its history position was lost, found by listing, not reading.
+   *
+   *  A year at a time, newest first, from now back to the mailbox's start (`listingStart`): every id, and every id under
+   *  each label, compared with what the mailbox holds (`storedMessages`).
+   *  - Held whole with the same labels: nothing to do. Other labels: handed on as a `state`, nothing read.
+   *  - Not held (new since, or a copy missing its attachments): read in full and handed on, as before.
+   *  - Held from these dates but not listed (`storedIds`): read for its labels alone, 20 units. Gone, or in Trash, it
+   *    is deleted, as the history deletes one moved to Trash; otherwise its labels are taken as they are. Its date can
+   *    differ from Gmail's, so absence alone deletes nothing.
+   *  Between pages `catchUp` delivers the mail that arrived since the recovery began; a message it delivered (`fresh`)
+   *  is newer than any listing here, and is left as it delivered it. A message that fails keeps the recovery
+   *  incomplete, so the aged-out cursor stays for the next poll. */
+  const recoverByComparing = async (
+    cb: ProviderSyncCallback,
+    signal: AbortSignal,
+    syncOpts: ProviderSyncOptions | undefined,
+    catchUp: () => Promise<void>,
+    fresh: ReadonlySet<string>,
+  ): Promise<GmailRecoveryTally> => {
+    const failures: unknown[] = [];
+    const now = nowOf();
+    const listingStart = syncOpts?.listingStart?.();
+    const start = listingStart !== undefined ? listingStart : now - Math.max(1, opts.config().backfill_days) * DAY_MS;
+    const tally: GmailRecoveryTally = {
+      since: start === null ? 'all' : new Date(start).toISOString(), listed: 0, unchanged: 0, relabelled: 0, read: 0, checked: 0, deleted: 0,
+    };
+    const labelIds = await listLabelIds(signal);
+    const listable = new Set(labelIds);
+    const stateOf = (id: string, labels: string[]): MailMutationResult => mutationResultFrom({ id, labelIds: labels });
+    const failed = (id: string, err: unknown): void => {
+      if (signal.aborted) throw new CollectionStoppedError();
+      markError(`gmail recovery failed id=${id}`, err);
+      failures.push(err);
+    };
+    let newer: ReadonlySet<string> = new Set();
+    // A year at a time, newest first; what two years both list is handled once, by the newer.
+    for (const listing of gmailWindowListings(start, now, GMAIL_RECOVERY_SPAN_DAYS)) {
+      const { q, to } = listing;
+      const from = listing.from ?? 0;
+      const ids = await listMessageIds(q, signal);
+      const labelsOf = new Map<string, string[]>();
+      for (const label of labelIds) {
+        for (const id of await listMessageIds(q, signal, label)) {
+          const labels = labelsOf.get(id);
+          if (labels) labels.push(label);
+          else labelsOf.set(id, [label]);
+        }
+      }
+      await catchUp();
+      const here = new Set(ids);
+      const todo = ids.filter((id) => !newer.has(id));
+      tally.listed += todo.length;
+      for (let at = 0; at < todo.length; at += GMAIL_RECOVERY_PAGE) {
+        const page = todo.slice(at, at + GMAIL_RECOVERY_PAGE);
+        const stored = await storedOf(syncOpts?.storedMessages, page);
+        for (const id of page) {
+          throwIfStopped(signal);
+          if (fresh.has(id)) continue;
+          try {
+            const listed = labelsOf.get(id) ?? [];
+            const held = stored.get(id);
+            if (held?.complete === true) {
+              // A label no listing could show (none of the mailbox's labels) stays as it was.
+              const labels = [...listed, ...held.labels.filter((label) => !listable.has(label))];
+              if (sameGmailLabels(labels, held.labels)) {
+                tally.unchanged++;
+                continue;
+              }
+              // As the poll does with a label change: one that has left the label filter is not handed on.
+              if (!applyLabelFilter(labels)) continue;
+              await cb({ kind: 'state', source_id: id, state: stateOf(id, labels), recovered: true });
+              tally.relabelled++;
+              continue;
+            }
+            if (!held && !applyLabelFilter(listed)) continue;
+            const raw = await fetchMessageRaw(id, signal);
+            if (!raw || !applyLabelFilter(raw.labelIds)) continue;
+            const canonical = await hydrateGmailAttachments(await canonicalizeGmail(raw), signal, raw);
+            await cb({ kind: 'updated', source_id: canonical.source_id, message: canonical, recovered: true });
+            tally.read++;
+            lastSuccessfulSyncAt = nowOf();
+          } catch (err) {
+            failed(id, err);
+          }
+        }
+        await catchUp();
+      }
+      const unlisted = (await syncOpts?.storedIds?.(from, to) ?? [])
+        .filter((id) => GMAIL_MESSAGE_ID.test(id) && !here.has(id) && !newer.has(id));
+      for (let at = 0; at < unlisted.length; at += GMAIL_RECOVERY_PAGE) {
+        const page = unlisted.slice(at, at + GMAIL_RECOVERY_PAGE);
+        const stored = await storedOf(syncOpts?.storedMessages, page);
+        for (const id of page) {
+          throwIfStopped(signal);
+          if (fresh.has(id)) continue;
+          try {
+            tally.checked++;
+            const labels = await fetchMessageLabels(id, signal);
+            if (labels === null || labels.includes(DELETED_LABEL)) {
+              await cb({ kind: 'deleted', source_id: id });
+              tally.deleted++;
+              continue;
+            }
+            const held = stored.get(id);
+            if (held && sameGmailLabels(labels, held.labels)) continue;
+            if (!applyLabelFilter(labels)) continue;
+            await cb({ kind: 'state', source_id: id, state: stateOf(id, labels), recovered: true });
+            tally.relabelled++;
+          } catch (err) {
+            failed(id, err);
+          }
+        }
+        await catchUp();
+      }
+      newer = here;
+    }
+    if (failures.length > 0) throw new AggregateError(failures, 'gmail recovery was incomplete');
+    return tally;
+  };
+
   // ── incremental poll ────────────────────────────────────────
   /** `signal` stops the poll between pages and messages; a stopped poll
    *  throws before it writes the watermark, so the next one replays the range
    *  (every delivery in it is an idempotent upsert or delete). */
-  const runHistoryTick = async (cb: ProviderSyncCallback, signal: AbortSignal): Promise<void> => {
+  const runHistoryTick = async (
+    cb: ProviderSyncCallback,
+    signal: AbortSignal,
+    syncOpts?: ProviderSyncOptions,
+  ): Promise<void> => {
     const watermark = await readHistoryWatermark();
     if (!watermark) {
       // No watermark → either first run skipped (scan error) or the
@@ -1184,38 +1648,30 @@ export const createGmailProvider = (
             ) {
               throw new Error('gmail recovery could not establish a replacement watermark');
             }
-            // A (2026-11-28) — the re-read runs inside this poll, so nothing new was filed until it ended: 392
-            // messages took 303 s, and the default window is 400 days. Between its pages, the mail that arrived since
-            // the boundary is caught up on; the aged-out cursor is still replaced only once the re-read is done.
+            // A (2026-11-28) — the recovery runs inside this poll, so nothing new is filed until it ends. Between its
+            // pages, the mail that arrived since the boundary is caught up on; the aged-out cursor is still replaced
+            // only once the recovery is done.
             let catchUpFrom = profile.historyId;
             let catchingUp = true;
             const recoveryStarted = nowOf();
-            let reread = 0;
-            await runInitialScan({
-              backfill_days: opts.config().backfill_days,
-              onMessage: async (message) => {
-                reread++;
-                await cb({
-                  kind: 'updated',
-                  source_id: message.source_id,
-                  message,
-                  recovered: true,
-                });
-                return true;
-              },
-              afterPage: async () => {
-                if (!catchingUp) return;
-                const caught = await catchUpHistory(catchUpFrom, cb, signal);
-                catchUpFrom = caught.next;
-                if (caught.refused) catchingUp = false;
-              },
-            }, signal);
-            // The replay read every page (a stopped one throws), so its
-            // boundary, or as far past it as the catch-ups delivered, may
-            // replace the aged-out cursor.
+            // D-413 slice 1 — what a catch-up delivered is newer than any listing the recovery holds.
+            const fresh = new Set<string>();
+            const delivered: ProviderSyncCallback = async (event) => {
+              await cb(event);
+              fresh.add(event.source_id);
+            };
+            const tally = await recoverByComparing(cb, signal, syncOpts, async () => {
+              if (!catchingUp) return;
+              throwIfStopped(signal);
+              const caught = await catchUpHistory(catchUpFrom, delivered, signal);
+              catchUpFrom = caught.next;
+              if (caught.refused) catchingUp = false;
+            }, fresh);
+            // The recovery listed every year (a stopped one throws), so its boundary, or as far past it as the
+            // catch-ups delivered, may replace the aged-out cursor.
             throwIfStopped(signal);
             await writeHistoryWatermark(catchUpFrom);
-            opts.log?.('info', 'gmail history recovery done', { messages: reread, elapsed_ms: nowOf() - recoveryStarted });
+            opts.log?.('info', 'gmail history recovery done', { ...tally, elapsed_ms: nowOf() - recoveryStarted });
           } catch (err) {
             // A stop leaves the aged-out cursor for the next poll to recover.
             if (signal.aborted) throw err;
@@ -1429,7 +1885,7 @@ export const createGmailProvider = (
     };
   };
 
-  const sendImpl = async (msg: OutgoingMessage): Promise<SentMessageMeta> => {
+  const sendImpl = async (msg: OutgoingMessage, boundary?: MailDispatchBoundary): Promise<SentMessageMeta> => {
     const sentAt = nowOf();
     const rfc822 = buildGmailRfc5322(msg, sentAt);
     /** The search for the email a reply answers was refused: nothing was sent. */
@@ -1465,15 +1921,18 @@ export const createGmailProvider = (
     }
     const request = sendRequest(threadId === undefined ? msg : { ...msg, thread_id: threadId }, rfc822);
 
-    const post = async (token: string | undefined) => fetcher(request.url, {
-      method: 'POST',
-      headers: {
-        ...oauthAuthorizationHeaders(token),
-        'Content-Type': request.contentType,
-      },
-      body: request.body,
-      ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
-    });
+    const post = async (token: string | undefined) => {
+      boundary?.assertActive();
+      return fetcher(request.url, {
+        method: 'POST',
+        headers: {
+          ...oauthAuthorizationHeaders(token),
+          'Content-Type': request.contentType,
+        },
+        body: request.body,
+        ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
+      });
+    };
 
     let res = await post(await ensureToken(false));
     if (res.status === 401 && !opts.managedFetcher) {
@@ -1962,17 +2421,29 @@ export const createGmailProvider = (
         'gmail move requires add_labels / remove_labels — a folder path has no Gmail equivalent',
       );
     }
-    return mutationResultFrom(
-      await mutateMessage(
-        args.source_id,
-        'modify',
-        {
-          ...(add.length > 0 ? { addLabelIds: add } : {}),
-          ...(remove.length > 0 ? { removeLabelIds: remove } : {}),
-        },
-        'move',
-      ),
+    const data = await mutateMessage(
+      args.source_id,
+      'modify',
+      {
+        ...(add.length > 0 ? { addLabelIds: add } : {}),
+        ...(remove.length > 0 ? { removeLabelIds: remove } : {}),
+      },
+      'move',
     );
+    if (data.id !== args.source_id) {
+      throw new MailAdapterError('io_error', 'Gmail did not confirm the selected message after the change');
+    }
+    // An omitted list may mean the last label was removed. Check the message
+    // before reflecting an empty label set.
+    let labels = data.labelIds;
+    if (labels === undefined) {
+      try { labels = await fetchMessageLabels(args.source_id, lifecycle.signal) ?? undefined; }
+      catch (cause) { throw new MailAdapterError('io_error', 'Gmail could not check the labels after the change', cause); }
+    }
+    if (!Array.isArray(labels) || labels.some(label => typeof label !== 'string')) {
+      throw new MailAdapterError('io_error', 'Gmail did not confirm the message labels after the change');
+    }
+    return mutationResultFrom({ id: data.id, labelIds: labels });
   };
 
   const deleteImpl = async (args: { source_id: string }): Promise<void> => {
@@ -2009,6 +2480,10 @@ export const createGmailProvider = (
     // The history id persists in the account store, and an expired one lists
     // the window again (the history 404 path).
     resumesFromCursor: true,
+    // D-413 slice 2 — the read writes the history position before it lists, and confirms access only once a listing
+    // page has answered, so the history poll can run beside it.
+    liveBesideFirstRead: true,
+    paceRead: (signal?: AbortSignal) => bulkPace(GMAIL_FULL_READ_UNITS, signal),
     sendCapable,
     mutationCapable,
     // D-264 — creating a draft needs the same grant mutation does
@@ -2036,7 +2511,7 @@ export const createGmailProvider = (
       await outcomes.run('initial_scan', () => runInitialScan(scanOpts, signal));
     },
 
-    async startSync(cb) {
+    async startSync(cb, syncOpts?: ProviderSyncOptions) {
       const scheduler = opts.scheduler ?? defaultScheduler;
       const intervalMs = Math.max(1, opts.config().poll_seconds) * 1000;
       const session = lifecycle.signal;
@@ -2044,7 +2519,7 @@ export const createGmailProvider = (
       // precisely the attempts whose failures used to vanish into `markError`.
       // A scheduled poll gets its loop's signal; a test scheduler calls it bare.
       const tick = (signal?: AbortSignal): Promise<void> =>
-        outcomes.run('poll', () => runHistoryTick(cb, signal ?? session));
+        outcomes.run('poll', () => runHistoryTick(cb, signal ?? session, syncOpts));
       // Run an immediate tick so testers don't need to wait for the
       // first interval.
       await tick(session);
@@ -2083,6 +2558,7 @@ export const createGmailProvider = (
     lookupSentByMessageId,
     lookupSentReplies,
     fetchMessage,
+    listUserLabels,
 
     ...(sendCapable ? { send: sendImpl } : {}),
     // D-239 — attached as a group, mirroring `mutationCapable`. A partial
@@ -2092,6 +2568,7 @@ export const createGmailProvider = (
       ? {
           markMessage: markImpl,
           flagMessage: flagImpl,
+          canChangeInbox,
           moveMessage: moveImpl,
           deleteMessage: deleteImpl,
         }

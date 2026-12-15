@@ -11,7 +11,15 @@ const run = async <T>(deps: ReceptionRpcDeps,input: unknown,caller: Caller,keys:
   catch (error) { if (error instanceof QuoteSignoffError) throw new RpcError(error.code,error.message,error.status);throw error; }
 };
 export const handleCustomerJobCloseoutGet = (deps: ReceptionRpcDeps,input: CustomerJobCloseoutInput,caller: Caller) =>
-  run(deps,input,caller,['job_id'],service => service.get(input.job_id));
+  run(deps,input,caller,['job_id'],async service => {
+    const report = await service.get(input.job_id);
+    const job = report.job;
+    if (deps.jobProjects && job?.agreement && job.agreed_scope !== null) {
+      const target = deps.getQuoteSignoffService?.().customerJobProjectTarget(job.job_id, deps.jobProjects.store);
+      if (target) return { ...report, job: { ...job, project: target.project } };
+    }
+    return report;
+  });
 export const handleCustomerJobArchive = (deps: ReceptionRpcDeps,input: CustomerJobArchiveInput,caller: Caller) =>
   run(deps,input,caller,['job_id','expected_revision','expected_snapshot_hash','confirmed'],(service,actor) => service.archive(input,actor));
 export const handleCustomerJobRestore = (deps: ReceptionRpcDeps,input: CustomerJobRestoreInput,caller: Caller) =>

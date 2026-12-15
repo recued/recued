@@ -211,7 +211,7 @@ for (const kind of ['mail', 'calendar'] as const) test(`a pinned ${kind} return 
   try {
     await pinReader(page, f, kind); await search(page); await openPin(page, kind, title(f, kind)).click();
     if (kind === 'mail') { await detail(page, kind).getByRole('button', { name: 'Reply', exact: true }).click(); await page.getByRole('dialog', { name: /Reply/ }).locator('[data-form-field="body"]').fill('Keep this reply.'); }
-    else { await detail(page, kind).getByRole('button', { name: 'Edit event', exact: true }).click(); await detail(page, kind).locator('[data-calendar-event-field="summary"]').fill('Keep this event edit.'); }
+    else { await detail(page, kind).getByRole('button', { name: 'Edit this occurrence', exact: true }).click(); await detail(page, kind).locator('[data-calendar-event-field="summary"]').fill('Keep this event edit.'); }
     const prompts: string[] = []; page.once('dialog', async dialog => { prompts.push(dialog.message()); await dialog.dismiss(); }); await page.goBack();
     await expect.poll(() => prompts.length).toBe(1); await expect(detail(page, kind)).toBeVisible();
     page.once('dialog', async dialog => { prompts.push(dialog.message()); await dialog.accept(); }); await page.goBack();

@@ -2,6 +2,7 @@ import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
 import { expect, test, type Page } from '@playwright/test';
 import type { SavedDataView } from '@recued/contracts';
 import { openSavedViewList } from './helpers/saved-data-views.js';
+import { recordsResultRows } from './helpers/records.js';
 
 const BASE = `${HARNESS_ORIGIN}/full-app-harness.html`;
 const ID = 'view_00000000-0000-4000-8000-000000000003';
@@ -164,7 +165,7 @@ test('Records alerts preserve saved filters across enable, reload, pause and res
   }, { key: KEY, view: { id: ID, name: 'Open jobs', definition, revision: 1, created_at: 1, updated_at: 1 } });
   await page.goto(`${BASE}?data=records-navigation&records_browse=1#views/${ID}`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  await expect(page.locator('.records-table tbody tr').first()).toContainText('Open 238');
+  await expect(recordsResultRows(page).first()).toContainText('Open 238');
   await openedAlert(page).getByRole('button', { name: 'Notify me for Open jobs', exact: true }).click();
   await expect(tools(page).locator('[data-view-notice]')).toContainText('another record matches');
   expect((await stored(page))[0]).toMatchObject({ definition, revision: 2, alert: { enabled: true } });

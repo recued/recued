@@ -27,6 +27,7 @@ const METHODS = [
   'webhook.ingress.registration.reconcile',
   'webhook.ingress.enable',
   'webhook.ingress.disable',
+  'webhook.delivery.expectation.set',
   'webhook.ingress.test.deliver',
   'webhook.ingress.retire',
   'webhook.delivery.list',

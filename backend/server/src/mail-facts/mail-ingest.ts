@@ -143,21 +143,18 @@ export const mailFactEnvelope = (
   thread_id: msg.thread_id,
 });
 
-/** News: first seen, past the first backfill, and inside the backfill window —
- *  and inside the mailbox's retention: mail older than that was pruned, and a
- *  re-list that finds it again has found old mail. */
+/** News: first seen, past the first backfill, and inside the backfill window.
+ *  D-413 slice 5: no retention bounds it, as nothing deletes mail by age (D-403);
+ *  a copy found again after a purge is marked so (`relisted`), never news.
+ *  D-413 ruling 5: mail received after the first backfill began is past it too
+ *  (`received_during_first_read`). */
 export const mailMayTrigger = (
   msg: CanonicalMessage,
-  ctx: Pick<MailUpsertContext, 'first_seen' | 'backfill_complete' | 'backfill_days' | 'retention_days'>,
+  ctx: Pick<MailUpsertContext, 'first_seen' | 'backfill_complete' | 'received_during_first_read' | 'backfill_days'>,
   now: number,
-): boolean => {
-  const days = ctx.retention_days !== undefined && ctx.retention_days > 0
-    ? Math.min(ctx.backfill_days, ctx.retention_days)
-    : ctx.backfill_days;
-  return ctx.first_seen
-    && ctx.backfill_complete
-    && msg.received_at >= now - Math.max(0, days) * MS_PER_DAY;
-};
+): boolean => ctx.first_seen
+    && (ctx.backfill_complete || ctx.received_during_first_read === true)
+    && msg.received_at >= now - Math.max(0, ctx.backfill_days) * MS_PER_DAY;
 
 /** The email's date for its facts: its own, never later than now. */
 export const mailFactEmailAt = (received_at: number, now: number): number => Math.min(received_at, now);

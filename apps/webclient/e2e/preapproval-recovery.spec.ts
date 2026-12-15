@@ -1,4 +1,7 @@
 import { test, expect } from '@playwright/test';
+import { PREAPPROVAL_LIMITS, PREAPPROVAL_PROTOCOL_VERSION, type PreapprovalInspection,
+  type PreapprovalReview } from '@recued/contracts';
+import { FIXED_NOW, HARNESS_URL } from './helpers/full-app.js';
 import { approveReview, openPreapproval, preapproval, refreshReview } from './helpers/preapproval-recovery-fixture.js';
 const unloadGuarded = (page: import('@playwright/test').Page) => page.evaluate(() => {
   const event = new Event('beforeunload', { cancelable: true }); dispatchEvent(event); return event.defaultPrevented;
@@ -157,18 +160,16 @@ test('an accepted departure retains the pending decision in server-switch review
 test('review-list pagination retains keyboard ownership through an error and the final page', async ({ page }) => {
   await openPreapproval(page);
   await page.evaluate(() => {
-    const { review } = JSON.parse(sessionStorage.getItem('recued-test-preapproval')!);
     let cursorAttempts = 0;
     Object.assign(window, { __connectionsFixture: async (method: string, args: Record<string, unknown>) => {
       if (method !== 'preapproval.list') return undefined;
       window.__preapprovalRecovery.calls.push({ method, args });
       if (args.cursor && ++cursorAttempts === 1) return { error: { code: 'UNAVAILABLE', message: 'Next reviewed runs unavailable. Try again.' } };
       const next = !!args.cursor;
-      const { challenge: _challenge, challenge_expires_at: _expires, ...reviewed } = review;
       const result: import('@recued/contracts').PreapprovalInspection = {
         proposal_id: next ? 'pap_second' : 'pap_first', future_execution_ref: 'paf_browser', revision: 1,
         status: 'awaiting_owner', execution_status: 'prepared', coverage: 'complete', eligible_members: 1, uncovered_calls: 0,
-        status_reason: null, grant: null, decision: null, reviewed,
+        status_reason: null, grant: null, decision: null,
         members: [{ member_id: next ? 'pam_second' : 'pam_first', parent_member_id: null, op_id: 'core.mail.send',
           label: next ? 'Second reviewed run' : 'First reviewed run', status: 'available', action_ref: null, commit_id: null,
           status_message: null, reconciled_outcome: null }], created_at: Date.now(), updated_at: Date.now(),
@@ -181,10 +182,129 @@ test('review-list pagination retains keyboard ownership through an error and the
   await more.focus(); await more.press('Enter');
   await expect(preapproval(page).getByRole('alert')).toContainText('Next reviewed runs unavailable'); await expect(more).toBeFocused();
   await more.press('Enter');
-  const second = preapproval(page).getByRole('link', { name: 'Second reviewed run · 1 operations', exact: true });
+  const second = preapproval(page).getByRole('link', { name: 'Second reviewed run', exact: true });
   await expect(second).toBeFocused(); await expect(more).toHaveCount(0);
-  await expect(preapproval(page).getByRole('link', { name: 'First reviewed run · 1 operations', exact: true })).toBeVisible();
+  await expect(preapproval(page).getByRole('link', { name: 'First reviewed run', exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__preapprovalRecovery.calls.filter(call => call.method === 'preapproval.list').map(call => call.args)))
     .toEqual([{}, { cursor: 'review-next' }, { cursor: 'review-next' }]);
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(0);
 });
+
+for (const width of [360, 1280]) {
+  test(`reviewed runs keeps its history scope, loaded pages and exact row through both Back paths at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 620 });
+    await page.clock.setFixedTime(FIXED_NOW);
+    await page.goto(`${HARNESS_URL}?preapproval=1&settle_reads=1#approvals/preapproval/pap_browser`);
+    await expect(preapproval(page).getByRole('heading', { name: 'Send the quarterly report', exact: true })).toBeVisible();
+    await page.evaluate(({ now, limits, version }) => {
+      const { review } = JSON.parse(sessionStorage.getItem('recued-test-preapproval')!) as { review: PreapprovalReview };
+      const { challenge: _challenge, challenge_expires_at: _expires, ...material } = review;
+      const calls: Array<{ method: string; args: Record<string, unknown> }> = [];
+      const runs = Array.from({ length: 35 }, (_, index): PreapprovalInspection => {
+        const proposal_id = `pap_history_${index}`;
+        const created_at = now - (35 - index) * 60_000;
+        const uncertain = index < 28;
+        return {
+          proposal_id, future_execution_ref: `paf_history_${index}`, revision: 2,
+          status: 'approved', execution_status: uncertain ? 'in_doubt' : 'succeeded',
+          coverage: 'complete', eligible_members: 1, uncovered_calls: 0,
+          status_reason: null, grant: null, created_at, updated_at: created_at + 10_000,
+          run_title: `Delivery review ${index}`,
+          decision: { decision_id: `decision-${index}`, proposal_id, future_execution_ref: `paf_history_${index}`,
+            grant_id: null, proposal_revision: 1, review_digest: 'fixture-review', decision: 'approve',
+            decided_at: created_at, execution_status: 'active' },
+          members: [{ member_id: 'pam_send', parent_member_id: null, op_id: 'core.mail.send',
+            label: 'Send reviewed email', status: uncertain ? 'in_doubt' : 'succeeded',
+            action_ref: null, commit_id: null, status_message: null,
+            reconciled_outcome: index === 5 ? 'succeeded' : null, ...(uncertain ? { provider_verification: 'mail' } : {}) }],
+        };
+      }).reverse();
+      Object.assign(window, {
+        __reviewedRunsCalls: calls,
+        __connectionsFixture: async (method: string, args: Record<string, unknown>) => {
+          if (method === 'preapproval.capabilities') return { result: {
+            protocol_version: version, activation_kinds: [], bindings: [], child_calls: [],
+            decision_channels: ['webclient'], limits, reviewed_run_history: true,
+          } };
+          if (!['preapproval.list', 'preapproval.get', 'preapproval.reconcile'].includes(method)) return undefined;
+          calls.push({ method, args });
+          if (method === 'preapproval.list') {
+            if (args.history !== 'recent' && args.history !== 'needs_checking') {
+              return { error: { code: 'bad_request', message: 'Expected a history view.' } };
+            }
+            const visible = args.history === 'needs_checking'
+              ? runs.filter(run => run.execution_status === 'in_doubt' && run.members[0]?.reconciled_outcome === null) : runs;
+            const start = args.cursor ? visible.findIndex(run => run.proposal_id === args.cursor) + 1 : 0;
+            const proposals = visible.slice(start, start + 25);
+            return { result: { proposals, next_cursor: start + proposals.length < visible.length ? proposals.at(-1)!.proposal_id : null } };
+          }
+          const run = runs.find(row => row.proposal_id === args.proposal_id);
+          if (!run) return undefined;
+          if (method === 'preapproval.reconcile') {
+            run.members[0]!.reconciled_outcome = 'succeeded';
+            return { result: { status: 'verified', message: 'The original email was sent.', checked_at: now } };
+          }
+          return { result: { ...run, reviewed: { ...material, proposal_id: run.proposal_id,
+            recipe: { ...material.recipe, display_name: run.run_title! } } } };
+        },
+      });
+      window.__app.setHash('#approvals/preapproval');
+    }, { now: FIXED_NOW, limits: PREAPPROVAL_LIMITS, version: PREAPPROVAL_PROTOCOL_VERSION });
+
+    const history = page.locator('[data-recued-reviewed-runs]');
+    const rows = history.getByRole('listitem');
+    const titles = history.locator('[data-preapproval-entry]');
+    const outcome = history.getByLabel('Outcome', { exact: true });
+    const more = history.getByRole('button', { name: 'Load more', exact: true });
+    await expect(titles.first()).toHaveText('Delivery review 34');
+    await expect(rows).toHaveCount(25);
+    await expect(more).toBeInViewport({ ratio: 1 });
+    await outcome.focus();
+    await outcome.selectOption({ label: 'Needs checking' });
+    await expect(titles.first()).toHaveText('Delivery review 27');
+    await expect(rows).toHaveCount(25);
+    await expect(history.getByRole('link', { name: 'Delivery review 5', exact: true })).toHaveCount(0);
+    await expect(outcome).toBeFocused();
+    await more.press('Enter');
+    await expect(rows).toHaveCount(27);
+    const target = history.getByRole('link', { name: 'Delivery review 0', exact: true });
+    const scroll = () => page.locator('[data-recued-webclient-content]').evaluate(el => el.scrollTop);
+    await target.scrollIntoViewIfNeeded();
+    const listTop = await scroll();
+    expect(listTop).toBeGreaterThan(0);
+
+    const exactReturn = async () => {
+      await expect(outcome).toHaveValue('needs_checking');
+      await expect(rows).toHaveCount(27);
+      await expect(target).toBeFocused();
+      await expect.poll(scroll).toBe(listTop);
+    };
+    const reviewHeading = preapproval(page).getByRole('heading', { name: 'Delivery review 0', exact: true });
+    const back = preapproval(page).getByRole('link', { name: 'Back to reviewed runs', exact: true });
+    await target.press('Enter');
+    await expect(reviewHeading).toBeVisible();
+    await page.goBack();
+    await exactReturn();
+    await page.goForward();
+    await back.press('Enter');
+    await exactReturn();
+
+    await target.press('Enter');
+    await preapproval(page).getByRole('button', { name: 'Verify mail outcome', exact: true }).click();
+    await expect(preapproval(page).getByText('Verified outcome: succeeded')).toBeVisible();
+    await back.press('Enter');
+    await expect(outcome).toHaveValue('needs_checking');
+    await expect(target).toHaveCount(0);
+    await expect(history.getByRole('link', { name: 'Delivery review 1', exact: true })).toBeFocused();
+    await expect(rows).toHaveCount(26);
+    const calls = await page.evaluate(() => (window as Window & {
+      __reviewedRunsCalls?: Array<{ method: string; args: Record<string, unknown> }>;
+    }).__reviewedRunsCalls ?? []);
+    expect(calls.filter(call => call.method === 'preapproval.list').map(call => call.args)).toEqual([
+      { history: 'recent' }, { history: 'needs_checking' }, { history: 'needs_checking', cursor: 'pap_history_2' },
+    ]);
+    expect(calls.filter(call => call.method === 'preapproval.reconcile')).toEqual([
+      { method: 'preapproval.reconcile', args: { proposal_id: 'pap_history_0', member_id: 'pam_send' } },
+    ]);
+  });
+}

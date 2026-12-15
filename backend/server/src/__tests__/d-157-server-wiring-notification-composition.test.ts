@@ -50,6 +50,7 @@ import {
 } from '../composition/bin/wire-notification-block.js';
 import { createLifecycleStateMachine } from '../lifecycle/lifecycle-state.js';
 import type { ExecuteHandlerDeps } from '../execute-handler.js';
+import type { OwnerAskAdvisor } from '../owner-ask-advice.js';
 import {
   createGatedActionStore,
   type GatedActionRecord,
@@ -119,6 +120,7 @@ const annotationStore = (
 const composeHarness = (overrides: {
   eventBus?: EventBus & { emit: ReturnType<typeof vi.fn> };
   getExecuteDeps?: () => ExecuteHandlerDeps | undefined;
+  getAskAdvisor?: () => OwnerAskAdvisor | undefined;
 } = {}) => {
   const db = new Database(':memory:');
   cleanups.push(() => db.close());
@@ -141,6 +143,7 @@ const composeHarness = (overrides: {
     annotationStore: annotationStore(db, dir),
     eventBus: bus,
     getExecuteDeps,
+    ...(overrides.getAskAdvisor !== undefined ? { getAskAdvisor: overrides.getAskAdvisor } : {}),
   };
 
   return {
@@ -280,6 +283,30 @@ describe('composeNotificationBlock', () => {
     });
   });
 
+  it('D-410 ruling 23, step 23f — an ask closed with a reason the owner is told carries it to the clients', async () => {
+    const bus = eventBus();
+    const { block } = composeHarness({ eventBus: bus });
+    const { ask_id } = await block.ask({ title: 'Approve: Pay the bill', text: 'Pay it?' },
+      [{ id: 'approve', label: 'Approve' }, { id: 'deny', label: 'Deny' }],
+      { kind: 'gateway.preflight', payload: { checkpoint_id: 'cp-1', run_id: 'run-1' } });
+    await block.cancelAsk(ask_id, { note: 'Replaced by a newer version.', tell: true });
+    expect(bus.emit).toHaveBeenLastCalledWith({ kind: 'notification.ask_closed', ask_id, note: 'Replaced by a newer version.' });
+  });
+
+  it('D-410 slice 10, part 3 — a listed ask reaches the clients as listed, never as an ask, and closes as any ask does',
+    async () => {
+      const bus = eventBus();
+      const { block } = composeHarness({ eventBus: bus });
+      const { ask_id } = await block.ask({ title: 'Approve: Reply to an email', text: 'Reply Desk wants to reply.' },
+        [{ id: 'approve', label: 'Approve' }, { id: 'deny', label: 'Deny' }],
+        { kind: 'gateway.preflight', payload: { checkpoint_id: 'cp-1', run_id: 'run-1' } }, undefined, { listed_only: true });
+      await block.cancelAsk(ask_id);
+      expect(bus.emit.mock.calls.map(([event]) => event)).toEqual([
+        { kind: 'notification.ask_listed', ask_id },
+        { kind: 'notification.ask_closed', ask_id },
+      ]);
+    });
+
   it('keeps a durable notification identity and local link without writing duplicate history', async () => {
     const bus = eventBus();
     const { block, auditLog: history } = composeHarness({ eventBus: bus });
@@ -344,6 +371,27 @@ describe('composeNotificationBlock', () => {
    *  consumer registered purely so a dismissal could complete. It is a `notify`
    *  now — nothing to answer, so nothing to register. The durable half moved to
    *  `packs.unrunnable`, which re-derives the condition per call. */
+  it('D-410 ruling 19 — every ask stored reaches the advisor read then, and a held call\'s answer reaches it too', async () => {
+    let advisor: OwnerAskAdvisor | undefined;
+    const onAsk = vi.fn(async (_ask: unknown) => undefined);
+    const decided = vi.fn();
+    const { block, checkpointStore: checkpoints } = composeHarness({ getAskAdvisor: () => advisor });
+    const preflight = { kind: 'gateway.preflight', payload: { checkpoint_id: 'cp-advice', run_id: 'run-advice',
+      recipe_id: 'refund-on-request', gated_step_id: 'refund' } } as const;
+    // None published yet: the ask goes out as ever.
+    await block.ask({ text: 'Approve the refund?' }, [{ id: 'approve', label: 'Approve' }, { id: 'deny', label: 'Deny' }], preflight);
+    advisor = { onAsk, adviceOf: () => null, decided };
+    await checkpoints.write({ checkpoint_id: 'cp-advice', run_id: 'run-advice', recipe_id: 'refund-on-request',
+      gated_step_id: 'refund', step_state: {}, created_at: NOW } as Checkpoint);
+    const { ask_id } = await block.ask({ text: 'Approve the refund?' },
+      [{ id: 'approve', label: 'Approve' }, { id: 'deny', label: 'Deny' }], preflight);
+    expect(onAsk).toHaveBeenCalledTimes(1);
+    expect(onAsk.mock.calls[0]![0]).toMatchObject({ ask_id, handler_kind: 'gateway.preflight',
+      handler_payload: { checkpoint_id: 'cp-advice' } });
+    await block.submitAnswer({ ask_id, option: 'deny', via: 'ui' });
+    await vi.waitFor(() => expect(decided).toHaveBeenCalledWith('cp-advice', 'declined'));
+  });
+
   it('registers the gateway handlers', () => {
     const { block } = composeHarness();
 

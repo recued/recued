@@ -1,9 +1,14 @@
-import { test, expect, type Route } from '@playwright/test';
+import { test, expect, type Page, type Route } from '@playwright/test';
 import { clickActionGlyph } from './helpers/action-glyph.js';
 import { build } from 'esbuild';
 import type { Dish, PromptSchedule, PromptScheduleInput, ServerSchedule } from '@recued/contracts';
 
 let harnessScript: string;
+const overviewAdd = (page: Page) => page.locator('[data-recued-automation-overview-menu="add"] > summary');
+const addScheduleFromOverview = async (page: Page): Promise<void> => {
+  await overviewAdd(page).click();
+  await page.getByRole('button', { name: 'Add schedule', exact: true }).click();
+};
 const manualScheduleFixture = (scope: string): PromptSchedule => ({ schedule_id: 'audit-manual', session_id: 'scheduled-session',
   title: 'Audit briefing', prompt: 'Summarize my work mail.', mode: 'recurring', time_zone: 'UTC', cron_expression: '0 9 * * *',
   enabled: true, revision: 1, created_at: 1, next_run_at: Date.now() + 86400000, last_run_at: Date.now() - 3600000,
@@ -83,7 +88,7 @@ test('Chat and Automation manage the same scheduled prompt and preserve edits du
   });
   await page.goto('/prompt-harness.html?automation');
   const automation = page.locator('[data-prompt-schedules]');
-  await page.getByRole('button', { name: 'Add schedule', exact: true }).click();
+  await addScheduleFromOverview(page);
   await page.getByLabel('Schedule type', { exact: true }).selectOption('prompt');
   await automation.getByLabel('Title', { exact: true }).fill('Morning mail');
   await automation.getByLabel('Request to run').fill('Summarize unread work mail.');
@@ -155,15 +160,15 @@ test('Automation offers alarm, prompt and recipe, and keeps an alarm draft throu
     await route.fulfill({ json: { result } });
   });
   await page.goto('/prompt-harness.html?automation');
-  const add = page.getByRole('button', { name: 'Add schedule', exact: true });
-  await add.click();
+  const add = overviewAdd(page);
+  await addScheduleFromOverview(page);
   const kind = page.getByLabel('Schedule type', { exact: true });
   await expect(kind.locator('option')).toHaveText(['Choose what to schedule…', 'Alarm — send a reminder', 'Prompt — run an AI request', 'Recipe — run an installed recipe']);
   await kind.selectOption('alarm');
   await page.getByLabel('Alarm message', { exact: true }).fill('Discard this draft');
   await page.locator('[data-automation-alarm-form]').getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(add).toBeFocused();
-  await add.click(); await kind.selectOption('alarm');
+  await addScheduleFromOverview(page); await kind.selectOption('alarm');
   const message = page.getByLabel('Alarm message', { exact: true });
   await expect(message).toHaveValue('');
   await message.fill('Call the dentist');
@@ -233,7 +238,7 @@ test('editing a one-off prompt preserves its clock and exact instant, and a late
   await expect(panel.getByRole('button', { name: 'Pause', exact: true })).toBeVisible();
   expect(update).toMatchObject({ run_at: new Date(at).toISOString(), time_zone: 'America/New_York', prompt: 'Review unread mail only.' });
   await panel.getByRole('button', { name: 'Pause', exact: true }).click();
-  const add = page.getByRole('button', { name: 'Add schedule', exact: true });
+  const add = overviewAdd(page);
   await add.focus(); complete();
   await expect(panel.getByRole('article', { name: 'One-off review' }).getByText('Paused', { exact: true })).toBeVisible();
   await expect(add).toBeFocused();
@@ -426,7 +431,7 @@ test('timing previews use the selected timezone and ignore an older reply withou
     await route.fulfill({ json: { result } });
   });
   await page.goto('/prompt-harness.html?automation');
-  await page.getByRole('button', { name: 'Add schedule', exact: true }).click();
+  await addScheduleFromOverview(page);
   await page.getByLabel('Schedule type', { exact: true }).selectOption('prompt');
   const panel = page.locator('[data-prompt-schedules]');
   await panel.getByLabel('Title', { exact: true }).fill('Keep my briefing draft');
@@ -524,7 +529,7 @@ test('a server without timing previews still saves the schedule without exposing
     await route.fulfill({ json: { result } });
   });
   await page.goto('/prompt-harness.html?automation');
-  await page.getByRole('button', { name: 'Add schedule', exact: true }).click();
+  await addScheduleFromOverview(page);
   await page.getByLabel('Schedule type', { exact: true }).selectOption('prompt');
   const panel = page.locator('[data-prompt-schedules]');
   await panel.getByLabel('Title', { exact: true }).fill('Compatible briefing');
@@ -560,7 +565,7 @@ test('D-344 — offers a Model once the server says it takes one, then saves and
     await route.fulfill({ json: { result } });
   });
   await page.goto('/prompt-harness.html?automation');
-  await page.getByRole('button', { name: 'Add schedule', exact: true }).click();
+  await addScheduleFromOverview(page);
   await page.getByLabel('Schedule type', { exact: true }).selectOption('prompt');
   const panel = page.locator('[data-prompt-schedules]');
   const model = panel.getByLabel('Model', { exact: true });
@@ -592,7 +597,7 @@ test('D-338 — offers "Notify me when it’s done" once the server says it can,
     await route.fulfill({ json: { result } });
   });
   await page.goto('/prompt-harness.html?automation');
-  await page.getByRole('button', { name: 'Add schedule', exact: true }).click();
+  await addScheduleFromOverview(page);
   await page.getByLabel('Schedule type', { exact: true }).selectOption('prompt');
   const panel = page.locator('[data-prompt-schedules]');
   const notify = panel.getByLabel('Notify me when it’s done');
@@ -895,7 +900,7 @@ test('creating a prompt clears recipe and attention filters so the saved schedul
   await page.getByRole('button', { name: 'Needs you 1', exact: true }).click();
   const picker = page.getByRole('combobox', { name: 'Show only one Recipe' });
   await picker.fill('fixture-later'); await page.getByRole('option', { name: 'fixture-later', exact: true }).click();
-  await page.getByRole('button', { name: 'Add schedule', exact: true }).click();
+  await addScheduleFromOverview(page);
   await page.getByLabel('Schedule type', { exact: true }).selectOption('prompt');
   const prompts = page.locator('[data-prompt-schedules]');
   await expect(prompts.getByLabel('Title', { exact: true })).toBeVisible();
@@ -934,7 +939,7 @@ test('pausing a filtered prompt and removing the last prompt leave focus on a vi
   await prompts.getByRole('button', { name: 'Remove', exact: true }).click();
   await prompts.getByRole('button', { name: 'Remove schedule', exact: true }).press('Enter');
   await expect(prompts).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Add schedule', exact: true })).toBeFocused();
+  await expect(overviewAdd(page)).toBeFocused();
 });
 
 test('an unconfirmed queued run appears in Failing and clears after admission is confirmed', async ({ context, page }) => {

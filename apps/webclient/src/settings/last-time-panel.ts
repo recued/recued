@@ -33,7 +33,7 @@ export const mountLastTimePanel = (opts: LastTimePanelOptions) => {
   const allow = choose('Allow last time', 'on');
   const turnOff = choose('Turn last time off', 'off');
   const choices = [allow, turnOff];
-  const exclusions = node('a', 'People, places and dates it never brings up'); exclusions.href = '#yours/episodes';
+  const exclusions = node('a', 'People, places and dates it never brings up'); exclusions.href = '#yours/episodes/settings/exclusions';
   const message = node('p'); message.setAttribute('data-last-time-message', '');
   message.setAttribute('role', 'status'); message.setAttribute('tabindex', '-1'); message.setAttribute('aria-atomic', 'true');
   const retry = node('button', 'Retry Last time settings'); retry.type = 'button';

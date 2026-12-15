@@ -4,8 +4,14 @@ import type { ClientTokenStore } from './pairing/client-tokens.js';
 import type { WsClient } from './ws-server.js';
 import { handleRpcExecute, type ExecuteHandlerDeps } from './execute-handler.js';
 import type { RecipeRunCaptureStore } from './storage/recipe-run-capture-store.js';
-export interface RecipeRunCaptureDeps { store: RecipeRunCaptureStore; clientTokens: Pick<ClientTokenStore,'get'> }
-type Methods = 'recipe.capture.prepare' | 'recipe.capture.run' | 'recipe.capture.list' | 'recipe.capture.get' | 'recipe.capture.delete' | 'recipe.capture.import';
+import type { ScheduleFailureTests } from './storage/schedule-failure-tests.js';
+export interface RecipeRunCaptureDeps {
+  store: RecipeRunCaptureStore;
+  clientTokens: Pick<ClientTokenStore,'get'>;
+  scheduled?: Pick<ScheduleFailureTests, 'set' | 'read'>;
+}
+type Methods = 'recipe.capture.prepare' | 'recipe.capture.run' | 'recipe.capture.list' | 'recipe.capture.get' | 'recipe.capture.delete'
+  | 'recipe.capture.import' | 'recipe.capture.scheduled.set' | 'recipe.capture.scheduled.open';
 const identifier = (raw: unknown): string => {
   const value = regressionText(raw,'a capture identifier',200);
   if (!/^[a-zA-Z0-9_-]+$/.test(value)) throw new RpcError('bad_request','Invalid capture identifier.',400); return value;
@@ -19,12 +25,28 @@ export const makeRecipeRunCaptureHandlers = (deps?: RecipeRunCaptureDeps,execute
         throw new RpcError('unauthorized','Use your paired webclient to capture recipe runs.',403);
       }
     };
-    check(); return { store: deps.store,execute,check,actor: JSON.stringify([client.client_token_id,client.token_instance_id ?? client.instance_id]) };
+    check(); return { store: deps.store,scheduled: deps.scheduled,execute,check,actor: JSON.stringify([client.client_token_id,client.token_instance_id ?? client.instance_id]) };
   };
   const input = (raw: unknown,keys: string[]) => {
     if (regressionBytes(raw) > 1_000_000) throw new RpcError('bad_request','Keep capture requests under 1 MB.',400); return regressionObject(raw,keys);
   };
-  return { methods: ['recipe.capture.prepare','recipe.capture.run','recipe.capture.list','recipe.capture.get','recipe.capture.delete','recipe.capture.import'],handlers: {
+  return { methods: ['recipe.capture.prepare','recipe.capture.run','recipe.capture.list','recipe.capture.get','recipe.capture.delete','recipe.capture.import',
+    'recipe.capture.scheduled.set','recipe.capture.scheduled.open'],handlers: {
+    'recipe.capture.scheduled.set': async (raw, client) => {
+      const { scheduled } = owner(client);
+      if (!scheduled) throw new RpcError('not_configured', 'Scheduled failure capture is unavailable.', 503);
+      const value = input(raw, ['schedule_id', 'enabled']);
+      if (typeof value.enabled !== 'boolean') throw new RpcError('bad_request', 'Choose whether to keep failed runs for testing.', 400);
+      return scheduled.set(identifier(value.schedule_id), value.enabled);
+    },
+    'recipe.capture.scheduled.open': async (raw, client) => {
+      const { store, scheduled, actor, check } = owner(client);
+      if (!scheduled) throw new RpcError('not_configured', 'Scheduled failure capture is unavailable.', 503);
+      const value = input(raw, ['recipe_id', 'run_id']);
+      const retained = scheduled.read(regressionText(value.run_id, 'a saved run ID', 200), regressionText(value.recipe_id, 'an installed recipe ID'));
+      if (!retained) throw new RpcError('not_found', 'This schedule no longer keeps that failed run.', 404);
+      return store.openScheduled(retained, actor, check);
+    },
     'recipe.capture.prepare': async (raw,client) => {
       const { store,actor,check } = owner(client), value = input(raw,['recipe_id','config','context','dish_id','connections']);
       const request: RecipeRunCaptureRequest = { recipe_id: regressionText(value.recipe_id,'an installed recipe ID') };

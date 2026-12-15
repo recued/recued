@@ -81,6 +81,9 @@ const EXPECTED_RUNTIME_EXPORTS = [
   'runRecipeRegression',
   'normalizeRecipeRegressionSuite',
   'normalizeRegressionRecipe',
+  // 63dbd551a8: one saved assertion checked against a simulated run, which the server's model comparison runs on
+  // each model's output (`backend/server/src/recipe-model-comparison.ts`). From `recipe-regression`, a kept module.
+  'checkRecipeRegressionAssertion',
   'buildRecipeRunCaptureDraft',
   'capturedRecipeDigest',
   'copyRecipeCaptureJson',
@@ -141,6 +144,10 @@ const EXPECTED_RUNTIME_EXPORTS = [
   // disagree SILENTLY — no ids emitted, indistinguishable from an empty result.
   // The pagination follower consumes the same function.
   'resolveCatalogRecordsPath',
+  // D-410 part 5c, step 3b — the mark of a case's booking call its automation's grid decided at its case. The marks are
+  // the gate's own objects, so only this maker makes one, and the server's case tool is the one caller: a mark the
+  // host built any other way would mean a second, unchecked way past the gate's cell.
+  'aiAutomationCaseBookingOptions',
   // D-201 Slice 10BN (10BM finding 3) — how a loop's progress at its ask reads.
   // The server's stop decides from it whether a restart keeps the loop, and the
   // engine's replay whether the loop's value can stand in for it. Each held its

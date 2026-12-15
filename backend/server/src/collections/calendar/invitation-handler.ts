@@ -1,7 +1,9 @@
 /** Paired-owner RSVP: the mirror alone is never proof of a sendable invitation. */
 import {
-  RpcError, type CalendarCollectionCaps, type CalendarEventRef,
-  type CalendarEventSnapshot, type CalendarEventRespondRequest, type CalendarEventRespondResult,
+  CALENDAR_TIME_PROPOSAL_NOTE_MAX, RpcError, collectionSourceFreshnessOf, localDayAsDateOnly,
+  type CalendarCollectionCaps, type CalendarEventRef, type CalendarEventSnapshot,
+  type CalendarEventRespondRequest, type CalendarEventRespondResult, type CalendarEventTimeProposal, type CanonicalEvent,
+  type CalendarNeedsReplyRequest, type CalendarNeedsReplyResult,
 } from '@recued/contracts';
 import type { CalendarDispatcherDeps } from './calendar-dispatcher.js';
 import type { CalendarCollection } from './calendar-collection.js';
@@ -11,11 +13,54 @@ import { callCalendarAdapter } from './errors.js';
 import { calendarEventEditView, ownerCalendarWrites, readCalendarEventForEdit } from './remote-event-handler.js';
 
 const changed = (): never => { throw new RpcError('resource_changed', 'The invitation changed. Refresh its details before responding.', 409); };
-const selfOf = (collection: CalendarCollection, payload: ProviderEventPayload) => {
+const ownInvitation = (collection: CalendarCollection, event: CanonicalEvent) => {
   const email = collection.provider.accountEmail?.trim().toLowerCase();
-  if (!email) return undefined;
-  const attendees = payload.event.attendees?.filter(a => a.email.toLowerCase() === email) ?? [];
-  return attendees.length === 1 ? attendees[0] : undefined;
+  const organizer = event.organizer;
+  if (!email || !organizer?.email || organizer.email.toLowerCase() === email) return undefined;
+  const attendees = event.attendees?.filter(a => a.email.toLowerCase() === email) ?? [];
+  return attendees.length === 1 ? { organizer, self: attendees[0]! } : undefined;
+};
+
+const INVITATION_PAGE_SIZE = 50;
+
+/** A local listing. Provider checks belong to the event opened by the owner. */
+export const listCalendarNeedsReply = (deps: CalendarDispatcherDeps, input: CalendarNeedsReplyRequest): CalendarNeedsReplyResult => {
+  const zone = input?.time_zone, after = input?.after;
+  if (typeof zone !== 'string' || !zone || zone.length > 100
+    || after !== undefined && (!after || !Number.isSafeInteger(after.start_at) || Math.abs(after.start_at) > 8.64e15
+      || typeof after.record_id !== 'string' || !after.record_id || after.record_id.length > 120)) {
+    throw new RpcError('bad_input', 'Choose a valid invitation page and time zone.', 400);
+  }
+  try { new Intl.DateTimeFormat('en', { timeZone: zone }); }
+  catch { throw new RpcError('bad_input', 'Choose a valid time zone.', 400); }
+  const now = (deps.now ?? Date.now)();
+  const query = { now, today: localDayAsDateOnly(now, zone), ...(after ? { after } : {}) };
+  const items: CalendarNeedsReplyResult['items'] = [];
+  const sources: CalendarNeedsReplyResult['sources'] = [];
+  for (const instance of deps.instances.list('calendar')) {
+    if (instance.adapter_type !== 'gcal' && instance.adapter_type !== 'graph') continue;
+    const { slug } = instance;
+    const collection = deps.getCollection(slug);
+    if (!collection || collection.provider.kind !== instance.adapter_type || !collection.provider.accountEmail?.trim()) {
+      sources.push({ slug, state: 'unavailable' });
+      continue;
+    }
+    const stale = instance.auth_state !== 'healthy' || collectionSourceFreshnessOf(collection.health, now).stale;
+    sources.push({ slug, state: stale ? 'stale' : 'current' });
+    const stopAt = items.length + INVITATION_PAGE_SIZE + 1;
+    for (const { record_id, event } of collection.table.invitationCandidates(query)) {
+      const invitation = ownInvitation(collection, event);
+      if (invitation?.self.response_status !== 'needs_action') continue;
+      items.push({ slug, record_id, title: event.summary, calendar_name: event.calendar_name || slug,
+        organizer: invitation.organizer, is_all_day: event.is_all_day, start_at: event.start_at, end_at: event.end_at });
+      if (items.length === stopAt) break;
+    }
+  }
+  items.sort((a, b) => a.start_at - b.start_at || (a.record_id < b.record_id ? -1 : Number(a.record_id > b.record_id)));
+  if (items.length <= INVITATION_PAGE_SIZE) return { items, sources };
+  const page = items.slice(0, INVITATION_PAGE_SIZE);
+  const { record_id, start_at } = page[page.length - 1]!;
+  return { items: page, sources, next: { record_id, start_at } };
 };
 const unavailable = (deps: CalendarDispatcherDeps, ref: CalendarEventRef, collection: CalendarCollection): string | undefined => {
   const instance = deps.instances.get('calendar', ref.slug);
@@ -62,10 +107,12 @@ interface InvitationSupport {
   notify: boolean;
   /** A decline can go without one (`decline_without_reply`). */
   quiet: boolean;
+  propose: boolean;
 }
-const UNPROVEN: InvitationSupport = { notify: false, quiet: false };
-const supportOf = (context: { notification_supported?: boolean; decline_without_reply?: boolean } | undefined): InvitationSupport =>
-  ({ notify: context?.notification_supported === true, quiet: context?.decline_without_reply === true });
+const UNPROVEN: InvitationSupport = { notify: false, quiet: false, propose: false };
+const supportOf = (context: { notification_supported?: boolean; decline_without_reply?: boolean; time_proposal_supported?: true } | undefined): InvitationSupport =>
+  ({ notify: context?.notification_supported === true, quiet: context?.decline_without_reply === true,
+    propose: context?.time_proposal_supported === true });
 const NOT_NOTIFIABLE = 'Organizer notification could not be verified for this invitation.';
 const invitationView = (
   deps: CalendarDispatcherDeps, ref: CalendarEventRef, collection: CalendarCollection,
@@ -73,9 +120,9 @@ const invitationView = (
   view: CalendarEventSnapshot = getCalendarEvent(deps, ref),
 ): CalendarEventSnapshot => {
   const row = collection.table.get(ref.source_id)!;
-  const self = selfOf(collection, { event: row.event, description_bytes: 0 });
-  const organizer = row.event.organizer;
-  if (!self || !organizer?.email || organizer.email.toLowerCase() === self.email.toLowerCase()) return view;
+  const invitation = ownInvitation(collection, row.event);
+  if (!invitation) return view;
+  const { organizer, self } = invitation;
   // What stops any change to the invitation, a decline without a reply too.
   const blocked = unavailable(deps, ref, collection)
     ?? (row.event.status === 'cancelled' ? 'This invitation was cancelled.' : undefined);
@@ -87,11 +134,16 @@ const invitationView = (
   // CalDAV has no quiet path.
   const quiet = blocked === undefined && stale === undefined
     && (collection.provider.kind === 'graph' ? support.notify : collection.provider.kind === 'gcal' && support.quiet);
+  const scope = row.event.recurring_event_id ? 'occurrence' : row.event.recurrence_rule ? 'series' : 'event';
+  const canPropose = reason === undefined && scope === 'event' && !row.event.is_all_day
+    && row.event.end_at > (deps.now ?? Date.now)() && row.event.end_at > row.event.start_at
+    && collection.provider.kind === 'graph' && Boolean(collection.provider.proposeEventTime) && support.propose;
   return { ...view, invitation: {
     organizer, attendee_email: self.email, response: self.response_status,
-    scope: row.event.recurring_event_id ? 'occurrence' : row.event.recurrence_rule ? 'series' : 'event',
+    scope,
     can_respond: reason === undefined, ...(reason ? { unavailable_reason: reason } : {}),
     ...(quiet ? { can_decline_without_reply: true as const } : {}),
+    ...(canPropose ? { can_propose_time: true as const } : {}),
   } };
 };
 
@@ -139,10 +191,20 @@ export const getOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, ref: C
   return { ...invitationView(deps, ref, collection, supportOf(context)), provider_verified: true };
 };
 
+const MAX_PROPOSAL_END_AT = Date.parse('9999-12-31T23:59:59.999Z');
+const checkProposal = (proposal: CalendarEventTimeProposal, now: number): void => {
+  if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal)
+    || !Number.isSafeInteger(proposal.start_at) || !Number.isSafeInteger(proposal.end_at)
+    || proposal.start_at <= now || proposal.end_at <= proposal.start_at || proposal.end_at > MAX_PROPOSAL_END_AT
+    || proposal.note !== undefined && (typeof proposal.note !== 'string' || proposal.note.length > CALENDAR_TIME_PROPOSAL_NOTE_MAX)) {
+    throw new RpcError('invalid_args', `Choose a future time and a note of up to ${CALENDAR_TIME_PROPOSAL_NOTE_MAX.toLocaleString('en-US')} characters.`, 400);
+  }
+};
+
 export const respondToCalendarEvent = async (
   deps: CalendarDispatcherDeps, input: CalendarEventRespondRequest,
 ): Promise<CalendarEventRespondResult> => {
-  if (!input || !['accepted', 'tentative', 'declined'].includes(input.response)
+  if (!input || !['accepted', 'tentative', 'declined', 'propose_time'].includes(input.response)
     || typeof input.expected_version !== 'string' || !input.expected_version
     || typeof input.expected_incarnation !== 'string' || !input.expected_incarnation) {
     throw new RpcError('invalid_args', 'An invitation response and its current version are required.', 400);
@@ -150,6 +212,9 @@ export const respondToCalendarEvent = async (
   if (input.send_reply !== undefined && (input.send_reply !== false || input.response !== 'declined')) {
     throw new RpcError('invalid_args', 'Only a decline can be sent without a reply.', 400);
   }
+  const now = deps.now ?? Date.now;
+  if (input.response === 'propose_time') checkProposal(input.proposal, now());
+  else if (input.proposal !== undefined) throw new RpcError('invalid_args', 'Use Propose a new time to send an alternate time.', 400);
   const before = getCalendarEvent(deps, input);
   const collection = deps.getCollection(input.slug)!;
   checkBinding(deps, input, collection, input.expected_incarnation, input.expected_version);
@@ -179,7 +244,9 @@ export const respondToCalendarEvent = async (
         : invitation.unavailable_reason ?? 'This invitation cannot be answered from Recued.', 403);
     }
     // A lost reply followed by another request must not send the same RSVP twice.
-    if (invitation.response === input.response) return { removed: false, snapshot: { ...view, provider_verified: true } };
+    if (input.response !== 'propose_time' && invitation.response === input.response) {
+      return { removed: false, snapshot: { ...view, provider_verified: true } };
+    }
     if (view.resource_version !== input.expected_version) changed();
     const beforeSend = () => {
       checkBinding(deps, input, collection, input.expected_incarnation, view.resource_version);
@@ -187,6 +254,35 @@ export const respondToCalendarEvent = async (
       if (denied) throw new RpcError('forbidden', denied, 403);
     };
     beforeSend();
+    if (input.response === 'propose_time') {
+      if (!invitation.can_propose_time || !collection.provider.proposeEventTime || !context.payload.etag) {
+        throw new RpcError('forbidden', 'This invitation does not allow a new time proposal.', 403);
+      }
+      const proposal = input.proposal;
+      const { start_at, end_at, calendar_id } = view.event;
+      if (proposal.start_at === start_at || proposal.end_at - proposal.start_at !== end_at - start_at) {
+        throw new RpcError('invalid_args', 'Choose a different time with the invitation’s original duration.', 400);
+      }
+      await callCalendarAdapter(input.slug, 'propose-time', () => collection.provider.proposeEventTime!({
+        calendar_id, source_id: input.source_id, expected_etag: context.payload.etag!,
+        proposal: { start_at: proposal.start_at, end_at: proposal.end_at,
+          ...(proposal.note?.trim() ? { note: proposal.note.trim() } : {}) },
+        before_send: () => {
+          beforeSend();
+          checkProposal(proposal, now());
+          if (end_at <= now()) changed();
+        },
+      }));
+      checkBinding(deps, input, collection, input.expected_incarnation);
+      // Outlook's acceptance of the proposal and the later calendar read are
+      // separate. A refresh failure must leave the confirmed handoff visible.
+      const refreshed = await getOwnerCalendarEvent(deps, input).catch(() => null);
+      checkBinding(deps, input, collection, input.expected_incarnation);
+      const snapshot = refreshed ?? invitationView(deps, input, collection, UNPROVEN, {
+        ...view, provider_verified: undefined, refresh_error: 'Refresh the invitation to check its current response.',
+      });
+      return { removed: false, snapshot, proposal_submitted: true };
+    }
     const result = await callCalendarAdapter(input.slug, 'calendar-rsvp', () => collection.provider.rsvpEvent({
       calendar_id: view.event.calendar_id, source_id: input.source_id, response: input.response,
       self_email: invitation.attendee_email, before_send: beforeSend,

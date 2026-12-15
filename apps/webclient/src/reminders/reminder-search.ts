@@ -14,9 +14,20 @@ export interface ReminderSearchState {
   error?: string;
   unsupported?: boolean;
   retry_append?: boolean;
+  taskOpenConditionSupported?: boolean;
 }
 export const REMINDER_STATUS_LABELS: Record<ReminderSearchStatus, string> = {
-  all: 'All statuses', pending: 'Waiting', delivered: 'Rang', cancelled: 'Cancelled',
+  all: 'All statuses', pending: 'Waiting', delivered: 'Rang', cancelled: 'Cancelled', skipped: 'Skipped',
+};
+export const reminderStatusOptions = (selected: ReminderSearchStatus, taskOpenConditionSupported?: boolean) =>
+  Object.entries(REMINDER_STATUS_LABELS).filter(([value]) => value !== 'skipped' || value === selected || taskOpenConditionSupported);
+export const reminderStatusLabel = (row: Pick<ReminderView, 'state' | 'skip_reason'>): string => {
+  if (row.state === 'skipped') {
+    if (row.skip_reason === 'task_completed') return 'Skipped · task completed';
+    if (row.skip_reason === 'task_unavailable') return 'Skipped · task unavailable';
+    if (row.skip_reason === 'project_hold_elapsed') return 'Skipped · elapsed during project hold';
+  }
+  return REMINDER_STATUS_LABELS[row.state];
 };
 const empty = (): ReminderSearchState => ({ input: { state: 'all' }, matches: [], total: 0, next_cursor: null, pages: 0, loading: false });
 const validCursor = (value: ReminderListCursor): boolean => !!value && Number.isFinite(value.at)
@@ -77,7 +88,8 @@ export const createReminderSearch = (caller: ReminderSearchCaller | undefined, c
     const goal = append ? 1 : Math.max(1, keep ? previous.pages : 0);
     let cursor = append && keep ? previous.next_cursor : null, pages = append && keep ? previous.pages : 0;
     let total = 0, restart = false;
-    state = { ...(keep ? previous : empty()), input, loading: true, error: undefined, unsupported: false, retry_append: undefined };
+    let taskOpenConditionSupported = previous.taskOpenConditionSupported;
+    state = { ...(keep ? previous : empty()), input, loading: true, error: undefined, unsupported: false, retry_append: undefined, taskOpenConditionSupported };
     changed();
     try {
       if ((input.query?.length ?? 0) > 200) throw new Error('Search reminders with at most 200 characters.');
@@ -86,6 +98,7 @@ export const createReminderSearch = (caller: ReminderSearchCaller | undefined, c
         const out = await caller({ limit: 50, page: request });
         if (disposed || mine !== generation) return;
         validateReminderSearchPage(out, request);
+        taskOpenConditionSupported = out.task_open_condition_supported === true;
         for (const row of out.reminders) found.set(row.reminder_id, row);
         total = out.page!.matched_count;
         cursor = out.page!.next_cursor; pages++;
@@ -95,7 +108,7 @@ export const createReminderSearch = (caller: ReminderSearchCaller | undefined, c
         }
         if (!cursor) break;
       }
-      state = { input, matches: [...found.values()], total, next_cursor: cursor, pages, loading: false };
+      state = { input, matches: [...found.values()], total, next_cursor: cursor, pages, loading: false, taskOpenConditionSupported };
     } catch (error) {
       if (disposed || mine !== generation) return;
       const code = classifyRpcError(error).code;

@@ -37,6 +37,7 @@
  */
 
 import { raiseRunQuestionAsk } from './run-question.js';
+import { publishRecoveredApproval } from './approval-recovery.js';
 import type { AuditEntry, AuditLogStore, CheckpointStore } from '@recued/storage';
 import { buildAuditEntry } from '@recued/storage';
 import type { PreflightAskContext, PreflightNotifier } from '@recued/gateway';
@@ -142,6 +143,19 @@ interface UnresolvedPreflightAsk {
   readonly handler_kind: string;
   readonly handler_payload: Record<string, unknown>;
 }
+
+/** A held raw operation's ask, as its hold raised it: its op, its connection and tier, and what its hold recorded for
+ *  its ask (`preflight_context`). The sweep raises a lost one with it; D-410 slice 10's Notify first raises a call's own
+ *  ask with it when the call has to ask instead (`ai-automation/notify-first.ts`). */
+export const rawHoldAskContext = (
+  checkpoint: Checkpoint, raw: NonNullable<Checkpoint['raw_op']>,
+): PreflightAskContext => ({
+  raw_op: { op_id: raw.op_id },
+  tool_slug: raw.operation,
+  ...(raw.connection_name !== '' ? { connection_name: raw.connection_name } : {}),
+  risk_tier: raw.risk_tier,
+  ...(checkpoint.preflight_context ?? {}),
+});
 
 export interface PreflightBootSweepDeps {
   readonly canPublishReviewedCheckpoint?: (checkpoint: Checkpoint) => boolean;
@@ -316,6 +330,9 @@ export const sweepAwaitingCheckpoints = async (
     result.inspected++;
     if (checkpoint.preapproval_nested_wait || (checkpoint.preapproval_execution_ref
       && !deps.canPublishReviewedCheckpoint?.(checkpoint))) continue;
+    // D-410 ruling 22 — a call held for a colleague's yes has no ask of the owner's to raise again: the colleague's
+    // sweep emails their ask again and continues the call.
+    if (checkpoint.raw_op?.waiting_for === 'colleague') continue;
     // D-182 §8 — a recipe-LESS raw-op hold has no recipe-run `AuditEntry`, so
     // recover it against the notification block's durable ask rows. This
     // closes both crash windows around the original hold sequence:
@@ -391,6 +408,11 @@ export const sweepAwaitingCheckpoints = async (
       const existingAsk = unresolvedAsks.find(
         (ask) => preflightAskHoldsCheckpoint(ask, checkpoint.checkpoint_id),
       );
+      // D-410 slice 10 — a call held for its time (Notify first) that does not ask instead has no ask of the owner's to
+      // raise again: its automation's item is its ask, and the automation lets it go or has it ask. One that asks
+      // instead (its receipt points at an ask, or an ask holds it) is any raw hold.
+      if (raw.waiting_for === 'notify_first' && existingAsk === undefined
+        && (action === null || action.current_ask_id === undefined)) continue;
       if (existingAsk !== undefined) {
         if (action !== null) {
           try {
@@ -412,15 +434,7 @@ export const sweepAwaitingCheckpoints = async (
         continue;
       }
 
-      const context: PreflightAskContext = {
-        raw_op: { op_id: raw.op_id },
-        tool_slug: raw.operation,
-        ...(raw.connection_name !== ''
-          ? { connection_name: raw.connection_name }
-          : {}),
-        risk_tier: raw.risk_tier,
-        ...(checkpoint.preflight_context ?? {}),
-      };
+      const context = rawHoldAskContext(checkpoint, raw);
       try {
         if (action !== null) {
           action = await requireReceiptLink(action, action.action_ref, null);
@@ -462,7 +476,7 @@ export const sweepAwaitingCheckpoints = async (
       continue;
     }
     if (anchor === null) {
-      result.orphaned++;
+      if (checkpoint.approval_recovery === undefined) result.orphaned++;
       continue;
     }
     if ((anchor.commit_status === 'awaiting_approval'
@@ -533,6 +547,16 @@ export const sweepAwaitingCheckpoints = async (
     }
     if (anchor.commit_status !== 'awaiting_approval') {
       result.terminal++;
+      continue;
+    }
+    if (checkpoint.approval_recovery !== undefined && deps.gatedActionStore !== undefined) {
+      try {
+        await publishRecoveredApproval(deps.notifier, deps.gatedActionStore, checkpoint);
+        result.alreadyPaired++;
+      } catch (error) {
+        console.warn(`[preflight-boot-sweep] recovery approval for run ${checkpoint.run_id} could not be published:`, error);
+        result.failed++;
+      }
       continue;
     }
     // The anchor may have landed immediately before a crash, before the

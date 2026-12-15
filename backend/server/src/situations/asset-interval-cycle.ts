@@ -1,4 +1,4 @@
-import { assetDateAt, evaluateAssetRuleClock, shiftAssetDate, type Asset, type AssetReading, type AssetRule, type AssetRuleClock, type Commitment } from '@recued/contracts';
+import { assetDateAt, assetIntervalAnchor, assetOdometerValue, evaluateAssetRuleClock, shiftAssetDate, type Asset, type AssetReading, type AssetRule, type AssetRuleClock, type Commitment } from '@recued/contracts';
 import type { AssetOccurrence } from '../storage/asset-occurrence-store.js';
 
 /** A cancelled service skips one cycle without claiming a new last-done fact.
@@ -10,7 +10,7 @@ export const assetIntervalCycle = (input: {
   const { asset, rule } = input;
   if (rule.when.kind !== 'interval') return undefined;
   const anchor = asset.dates[rule.when.field]; if (!anchor) return undefined;
-  const prefix = `${anchor}:`; let cycle = 1; let latest: AssetOccurrence | undefined;
+  const prefix = `${assetIntervalAnchor(asset, rule.when.field)}:`; let cycle = 1; let latest: AssetOccurrence | undefined;
   for (const row of input.occurrences) {
     if (row.asset_id !== asset.id || row.trigger_kind !== 'rule' || row.rule_id !== rule.id || !row.cycle.startsWith(prefix)
       || Boolean(row.commitment_id) !== (rule.reaction.occurrence === 'action')) continue;
@@ -23,7 +23,14 @@ export const assetIntervalCycle = (input: {
   // original terminal outcome rather than creating a backlog of missed tasks.
   const today = assetDateAt(input.now, input.timeZone); const every = rule.when.every;
   const date = (n: number) => shiftAssetDate(anchor, { ...every, amount: every.amount * n });
-  let low = cycle + 1; let high = low;
+  let low = cycle + 1;
+  const mileage = rule.when.mileage, reading = asset.readings.odometer;
+  if (mileage?.last_service?.on === anchor && reading && reading.as_of <= input.now && assetDateAt(reading.as_of, input.timeZone) >= anchor) {
+    const odometer = assetOdometerValue(reading, mileage.unit);
+    if (odometer !== undefined) low = Math.max(low, Math.floor((odometer - mileage.last_service.value) / mileage.every) + 1);
+  }
+  if (low > 1_000_000) throw new Error('Interval cycle out of range');
+  let high = low;
   while (date(high) <= today) { high *= 2; if (high > 1_000_000) throw new Error('Interval cycle out of range'); }
   while (low < high) { const middle = Math.floor((low + high) / 2); if (date(middle) <= today) low = middle + 1; else high = middle; }
   return low;

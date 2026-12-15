@@ -1,7 +1,8 @@
+import type { ChatToolCallColleague } from '@recued/contracts';
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { isChatToolCallRecord, isToolProgress, TOOL_PROGRESS_INTERVAL_MS, type ChatToolCallRecord,
-  type ExecutionSource, type ResourceReview, type ToolProgress } from '@recued/contracts';
+  type ChatSessionChange, type ExecutionSource, type ResourceReview, type ToolProgress } from '@recued/contracts';
 import { withLocalMutationScope } from '../local-mutation-context.js';
 import { localMutationSummary } from '../ordinary-local-mutations.js';
 import type { AppendMessageInput } from './chat-store.js';
@@ -18,6 +19,8 @@ export interface ChatToolCallSettlement {
   denied?: true;
   /** The call never ran because its approval expired unanswered (`state: 'failed'`). */
   expired?: true;
+  /** D-410 ruling 22 — it waited for a colleague, and this is how its wait ended. */
+  colleague?: ChatToolCallColleague;
 }
 
 const storedCall = (metadata: string | null): StoredChatToolCall | undefined => {
@@ -57,14 +60,17 @@ export const settleChatToolCall = (
   // refused record vanishes from every reader rather than reading as not denied.
   const denied = settlement.denied === true ? `, '$.tool_call.denied', json('true')` : '';
   const expired = settlement.expired === true ? `, '$.tool_call.expired', json('true')` : '';
+  // D-410 ruling 22 — the colleague it waited for, and how; only when there was one, for the same reason.
+  const colleague = settlement.colleague !== undefined ? `, '$.tool_call.colleague', json(@colleague)` : '';
   db.prepare(`UPDATE chat_messages
     SET metadata_blob = json_set(metadata_blob,
       '$.tool_call.state', @state, '$.tool_call.updated_at',
-      MAX(@ts, COALESCE(json_extract(metadata_blob, '$.tool_call.updated_at'), @ts))${denied}${expired})
+      MAX(@ts, COALESCE(json_extract(metadata_blob, '$.tool_call.updated_at'), @ts))${denied}${expired}${colleague})
     WHERE message_id = @message_id AND session_id = @session_id
       AND role = 'tool' AND json_valid(metadata_blob)
       AND json_extract(metadata_blob, '$.tool_call.state') IN ('running', 'held', 'interrupted')
-  `).run({ message_id: settlement.message_id, state: settlement.state, session_id, ts });
+  `).run({ message_id: settlement.message_id, state: settlement.state, session_id, ts,
+    ...(settlement.colleague !== undefined ? { colleague: JSON.stringify(settlement.colleague) } : {}) });
 };
 
 export interface ChatToolCallTracker {
@@ -72,12 +78,15 @@ export interface ChatToolCallTracker {
   bind(message_id: string, run_id: string, recipe_id?: string): void;
   progress(message_id: string, run_id: string, at: number, stalled: boolean): boolean;
   displayProgress(message_id: string, progress: ToolProgress, at: number): boolean;
-  hold(message_id: string): void;
+  /** D-410 ruling 22 — `colleague`: the owner's check whose colleague it waits for, not the owner. */
+  hold(message_id: string, colleague?: string): void;
   interrupt(message_id: string, includeHeld?: boolean): void;
   list(session_id?: string): ChatToolCallRecord[];
   /** This chat's calls that stopped to wait, settled or not, most recently
    *  changed first. What the model is told about them on its next turn. */
   listWaited(session_id: string, limit: number): ChatToolCallRecord[];
+  /** Committed local changes made under a standing permission, with their turn's address. */
+  listConfirmedLocalChanges(session_id: string): ChatSessionChange[];
   findByRun(session_id: string, run_id: string): string[];
   /** Called only when an existing authorized continuation actually dispatches. */
   resumeRun(session_id: string, run_id: string): string[];
@@ -118,6 +127,14 @@ export const createChatToolCallTracker = (
       previous: JSON.stringify(previous), call: JSON.stringify(call) }).changes > 0;
   };
   const receipts = createOrdinaryLocalMutationReceipts(db);
+  const confirmedCalls = db.prepare<[string], { message_id: string; metadata_blob: string | null; ts: number; answer_id: string | null }>(`
+    SELECT m.message_id, m.metadata_blob, m.ts,
+      (SELECT answer.message_id FROM chat_messages answer
+        WHERE answer.session_id = m.session_id AND answer.turn_id = m.turn_id AND answer.role = 'assistant'
+        ORDER BY answer.ts, answer.message_id LIMIT 1) AS answer_id
+    FROM chat_messages m
+    WHERE m.session_id = ? AND m.role = 'tool'
+      AND EXISTS (SELECT 1 FROM local_mutation_receipts r WHERE r.owner = 'chat_call' AND r.owner_ref = m.message_id)`);
   const stampReceipt = db.prepare(`UPDATE chat_messages
     SET metadata_blob = json_set(metadata_blob, '$.tool_call.local_receipt', json(@receipt))
     WHERE message_id = @message_id AND role = 'tool' AND json_valid(metadata_blob)`);
@@ -153,13 +170,14 @@ export const createChatToolCallTracker = (
       // run's own signals may advance liveness or clear a stall warning.
       return write(call, { ...call, progress, updated_at: at });
     },
-    hold(message_id) {
+    hold(message_id, colleague) {
       const call = read(message_id);
       if (!call || call.process_id !== processId || call.state !== 'running') return;
       const at = Math.max(Date.now(), call.updated_at);
       // The FIRST wait is kept: a resumed call that waits again is still the call
       // that started waiting then.
-      write(call, { ...call, state: 'held', updated_at: at, held_at: call.held_at ?? at });
+      write(call, { ...call, state: 'held', updated_at: at, held_at: call.held_at ?? at,
+        ...(colleague !== undefined && colleague !== '' ? { colleague: { name: colleague } } : {}) });
     },
     interrupt(message_id, includeHeld = false) {
       const call = read(message_id);
@@ -195,6 +213,21 @@ export const createChatToolCallTracker = (
       return rows.flatMap(row => {
         const call = chatToolCallFromMetadata(row.metadata_blob, processId);
         return call ? [call] : [];
+      });
+    },
+    listConfirmedLocalChanges(session_id) {
+      return confirmedCalls.all(session_id).flatMap(row => {
+        const call = chatToolCallFromMetadata(row.metadata_blob, processId);
+        if (!call || call.session_id !== session_id || call.message_id !== row.message_id) return [];
+        const proof = receipts.proof('chat_call', row.message_id, {
+          message_id: row.message_id, session_id, tool_name: call.tool_name,
+        });
+        if (!proof) return [];
+        return [{
+          target: { kind: 'call', id: row.message_id, message_id: row.answer_id ?? row.message_id },
+          kind: proof.kind, state: 'confirmed', at: row.ts, committed_at: proof.committed_at,
+          ...(call.recipe_name ? { label: call.recipe_name.slice(0, 160) } : {}),
+        }];
       });
     },
     findByRun(session_id, run_id) {

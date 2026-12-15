@@ -47,6 +47,7 @@ export {
   projectMessageActivity,
   projectSettledCallNotices,
   callName,
+  colleagueCallWords,
   projectTransparencyNote,
   type ChatActivityRow,
 } from './activity.js';

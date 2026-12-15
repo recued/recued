@@ -13,7 +13,8 @@
  *  - a day: `today`, `tonight`, `tomorrow`, a weekday (`friday`, `on friday`,
  *    `this friday`, `next friday`), `next week`, a date (`oct 20`,
  *    `october 20th`, `20 october`, `the 20th of october`, `2026-10-20`, with or
- *    without a year);
+ *    without a year), or an ordinal weekday (`second Friday after today`,
+ *    `first Friday of next month`, `last Sunday of this month`);
  *  - a time: `9am`, `9:30 pm`, `at 21:00`, `noon`; and, next to a day only,
  *    a bare hour (`tomorrow at 5`);
  *  - a part of the day: `morning` (9:00), `afternoon` (15:00), `evening`
@@ -29,7 +30,8 @@
  *  - a time with no day is the next one: today if still ahead, else tomorrow;
  *  - a weekday is the next one AFTER today, and so are `this` / `next` /
  *    `coming` before it — ⚠ `next friday` is the coming Friday, not the one a
- *    week later; `next week` is the coming Monday;
+ *    week later; `next week` is the coming Monday. An ordinal weekday after
+ *    today counts that many future occurrences;
  *  - a date with no year is the next one: this year's if still ahead;
  *  - a bare hour next to a day is read the way people say one: 1–6 in the
  *    afternoon, 7–11 in the morning, 12 noon; with `tonight`, any hour under 12
@@ -49,11 +51,11 @@
  *  input with the phrase (and a `by` / `on` / `at` left hanging) taken out,
  *  `phrase` the words read. With no phrase: `{ at: null, text: <input trimmed>,
  *  phrase: null }`. `null` for an unknown `time_zone` or a malformed
- *  `default_time`, as the other date transforms refuse what they cannot read
- *  rather than read it on another clock. Reads the clock, so it is never
- *  cached (`step-seed.ts`). */
+ *  `default_time` or `reference_date`. A supplied ISO calendar day anchors
+ *  the interpretation to local midnight on that day. With no date supplied
+ *  the transform reads the run clock, so it is never cached (`step-seed.ts`). */
 
-import { DAY_MS, zoneOffsetMsAt, zonedWallClockToEpochMs } from '@recued/contracts';
+import { calendarDayMs, DAY_MS, zoneOffsetMsAt, zonedWallClockToEpochMs } from '@recued/contracts';
 
 import type { TransformFn } from './types.js';
 
@@ -116,8 +118,24 @@ const instantOf = (day: Day, clock: Clock, zone: string): number | null => {
   return zonedWallClockToEpochMs(`${String(day.y).padStart(4, '0')}-${pad2(day.m)}-${pad2(day.d)}T${pad2(clock.h)}:${pad2(clock.min)}`, zone);
 };
 
+const dayStart = (value: unknown, zone: string): number | null => {
+  const date = typeof value === 'string' ? calendarDayMs(value) : null;
+  if (date === null) return null;
+  const day = dayFromUtc(date);
+  const midnight = instantOf(day, { h: 0, min: 0 }, zone);
+  if (midnight === null) return null;
+  const observed = localAt(midnight, zone).day;
+  return observed.y === day.y && observed.m === day.m && observed.d === day.d ? midnight : null;
+};
+
 const MONTH_NAMES = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const WEEKDAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+const WEEKDAY = '(' + WEEKDAY_NAMES.join('|') + ')';
+const WEEKDAY_ORDINAL: Readonly<Record<string, number>> = {
+  first: 1, '1st': 1, second: 2, '2nd': 2, third: 3, '3rd': 3,
+  fourth: 4, '4th': 4, fifth: 5, '5th': 5,
+};
+const WEEKDAY_ORDINAL_WORDS = Object.keys(WEEKDAY_ORDINAL).join('|');
 const NUMBER_WORDS: Readonly<Record<string, number>> = {
   a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
   eleven: 11, twelve: 12,
@@ -134,7 +152,8 @@ const WORD_END = "(?![\\w'’])";
 /** What a token says, before it is settled against now. */
 type DayToken =
   | { readonly kind: 'relative_day'; readonly days: number; readonly tonight?: true }
-  | { readonly kind: 'weekday'; readonly weekday: number }
+  | { readonly kind: 'weekday'; readonly weekday: number; readonly ordinal: number }
+  | { readonly kind: 'monthly_weekday'; readonly weekday: number; readonly ordinal: number; readonly months: number }
   | { readonly kind: 'next_week' }
   | { readonly kind: 'date'; readonly m: number; readonly d: number; readonly y: number | null };
 
@@ -172,8 +191,21 @@ const tokensOf = (text: string): Token[] => {
           : { kind: 'relative_day', days: 0 },
       };
     }),
-    ...scan(text, `\\b(?:(?:on|this|next|coming)\\s+)?(sunday|monday|tuesday|wednesday|thursday|friday|saturday)${WORD_END}`,
-      (m) => ({ type: 'day', ...at(m), day: { kind: 'weekday', weekday: WEEKDAY_NAMES.indexOf(m[1]!.toLowerCase()) } })),
+    ...scan(text, `\\b(?:on\\s+)?(?:the\\s+)?(${WEEKDAY_ORDINAL_WORDS})\\s+${WEEKDAY}\\s+after\\s+today${WORD_END}`, (m) => ({
+      type: 'day', ...at(m), day: { kind: 'weekday', weekday: WEEKDAY_NAMES.indexOf(m[2]!.toLowerCase()),
+        ordinal: WEEKDAY_ORDINAL[m[1]!.toLowerCase()]! },
+    })),
+    ...scan(text, `\\b(?:on\\s+)?(?:the\\s+)?(${WEEKDAY_ORDINAL_WORDS}|last)\\s+${WEEKDAY}\\s+of\\s+(this\\s+month|next\\s+month|the\\s+month\\s+after\\s+next)${WORD_END}`, (m) => {
+      const month = m[3]!.toLowerCase();
+      const ordinal = m[1]!.toLowerCase();
+      return { type: 'day', ...at(m), day: {
+        kind: 'monthly_weekday', weekday: WEEKDAY_NAMES.indexOf(m[2]!.toLowerCase()),
+        ordinal: ordinal === 'last' ? -1 : WEEKDAY_ORDINAL[ordinal]!,
+        months: month.startsWith('this') ? 0 : month.startsWith('next') ? 1 : 2,
+      } };
+    }),
+    ...scan(text, `\\b(?:(?:on|this|next|coming)\\s+)?${WEEKDAY}${WORD_END}`,
+      (m) => ({ type: 'day', ...at(m), day: { kind: 'weekday', weekday: WEEKDAY_NAMES.indexOf(m[1]!.toLowerCase()), ordinal: 1 } })),
     ...scan(text, `\\bnext\\s+week${WORD_END}`, (m) => ({ type: 'day', ...at(m), day: { kind: 'next_week' } })),
     ...scan(text, `\\b(?:on\\s+)?${MONTH}\\.?\\s+(\\d{1,2})${ORDINAL}\\b(?:,?\\s+(\\d{4})\\b)?`, (m) => ({
       type: 'day', ...at(m),
@@ -328,7 +360,15 @@ const settle = (
       return instantOf(addDays(now.day, token.days), dayClock, zone);
     case 'weekday': {
       const ahead = ((token.weekday - weekdayOf(now.day) + 7) % 7) || 7;
-      return instantOf(addDays(now.day, ahead), dayClock, zone);
+      return instantOf(addDays(now.day, ahead + 7 * (token.ordinal - 1)), dayClock, zone);
+    }
+    case 'monthly_weekday': {
+      const first = addMonths({ ...now.day, d: 1 }, token.months);
+      const last = { ...first, d: daysInMonth(first.y, first.m) };
+      const d = token.ordinal === -1
+        ? last.d - (weekdayOf(last) - token.weekday + 7) % 7
+        : 1 + (token.weekday - weekdayOf(first) + 7) % 7 + 7 * (token.ordinal - 1);
+      return instantOf({ ...first, d }, dayClock, zone);
     }
     case 'next_week': {
       const ahead = ((1 - weekdayOf(now.day) + 7) % 7) || 7;
@@ -371,7 +411,11 @@ export const date_from_text: TransformFn = (p, ctx) => {
   const text = typeof p.input === 'string' ? p.input : '';
   const phrase = firstPhrase(text, tokensOf(text));
   if (phrase === null) return { at: null, text: text.trim(), phrase: null };
-  const at = settle(phrase, ctx.now().getTime(), zone, defaultClock);
+  const reference = Object.hasOwn(p, 'reference_date')
+    ? dayStart(p.reference_date, zone)
+    : ctx.now().getTime();
+  if (reference === null) return null;
+  const at = settle(phrase, reference, zone, defaultClock);
   if (at === null) return { at: null, text: text.trim(), phrase: null };
   return { at, text: without(text, phrase.start, phrase.end), phrase: text.slice(phrase.start, phrase.end).trim() };
 };

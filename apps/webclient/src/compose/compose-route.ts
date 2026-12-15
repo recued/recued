@@ -18,8 +18,12 @@ import type {
   WorkEntityUpsertRpcRequest,
   WorkEntityUpsertRpcResponse,
 } from '@recued/contracts';
-import { BOOKING_DEFAULT_LIFECYCLE_STATE } from '@recued/contracts';
+import { BOOKING_DEFAULT_LIFECYCLE_STATE, RpcError } from '@recued/contracts';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import {
+  QUICK_TASK_CHECKED, QUICK_TASK_UNCONFIRMED, confirmedQuickTask, quickTaskFailure, quickTaskId, quickTaskRequestKey,
+  type QuickTaskCreateRequest, type QuickTaskDraft, type QuickTaskSaveCallers,
+} from './quick-task-save.js';
 
 export const COMPOSE_ROUTE_STYLES_MARKER = 'data-recued-compose-styles';
 export const COMPOSE_ROUTE_HOST_ATTR = 'data-recued-compose-route';
@@ -28,6 +32,7 @@ export const COMPOSE_ROUTE_INTENT_ATTR = 'data-recued-compose-capture';
 export const COMPOSE_ROUTE_TARGET_CHIP_ATTR = 'data-recued-compose-target';
 export const COMPOSE_ROUTE_FIELD_ATTR = 'data-recued-compose-field';
 export const COMPOSE_ROUTE_COMMIT_ATTR = 'data-recued-compose-commit';
+const COMPOSE_ROUTE_TASK_DISCARD_ATTR = 'data-recued-compose-task-discard';
 export const COMPOSE_ROUTE_CONFIRMATION_ATTR =
   'data-recued-compose-confirmation';
 export const COMPOSE_ROUTE_STATUS_ATTR = 'data-recued-compose-status';
@@ -97,6 +102,7 @@ export interface BootstrapComposeRouteOptions {
   readonly initialCaptureText?: string;
   readonly contactUpsertCaller?: ComposeContactUpsertCaller;
   readonly workEntityUpsertCaller?: ComposeWorkEntityUpsertCaller;
+  readonly quickTaskSave?: QuickTaskSaveCallers;
   /** Host chrome can mirror the authoritative commit boundary without
    *  observing or parsing the route's DOM. */
   readonly onStateChange?: (state: ComposeRouteState) => void;
@@ -111,6 +117,8 @@ export interface ComposeRoute {
   readonly setCaptureText: (text: string) => void;
   readonly setFieldValues: (values: Readonly<Record<string, string>>) => void;
   readonly commitDraft: () => Promise<void>;
+  readonly discardTaskRecovery: () => boolean;
+  readonly hasUnconfirmedTaskSave: () => boolean;
   readonly dispose: () => void;
 }
 
@@ -411,6 +419,22 @@ const COMPOSE_ROUTE_CHROME_STYLES = `
   font-weight: 650;
   cursor: pointer;
 }
+[${COMPOSE_ROUTE_HOST_ATTR}] .compose-save-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+[${COMPOSE_ROUTE_TASK_DISCARD_ATTR}] {
+  min-height: var(--wc-control-h, 38px);
+  padding: 6px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
 [${COMPOSE_ROUTE_COMMIT_ATTR}][aria-disabled="true"] {
   cursor: not-allowed;
   opacity: 0.55;
@@ -423,6 +447,7 @@ const COMPOSE_ROUTE_CHROME_STYLES = `
   border-radius: 6px;
   background: var(--surface);
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 [${COMPOSE_ROUTE_CONFIRMATION_ATTR}] strong {
   color: var(--accent-dim);
@@ -533,33 +558,28 @@ const contactUpsertArgs = (
   return out;
 };
 
+const taskUpsertArgs = (
+  captureText: string,
+  values: Readonly<Record<string, string>>,
+): Omit<QuickTaskCreateRequest, 'idempotency_key'> => {
+  const title = nonEmpty(values.title) ?? nonEmpty(captureText);
+  if (title === undefined) throw new Error('Title is required.');
+  const out: Omit<QuickTaskCreateRequest, 'idempotency_key'> = { kind: 'task', title };
+  const body = nonEmpty(values.body);
+  const due = dateValue(values.due_at);
+  const priority = selectedOption<TaskPriority>(values.priority, ['low', 'medium', 'high'], 'medium');
+  if (body !== undefined) out.body = body;
+  if (due !== undefined) out.due_at = due;
+  if (nonEmpty(values.priority) !== undefined) out.priority = priority;
+  return out;
+};
+
 const workEntityUpsertArgs = (
   target: Exclude<ComposeLocalTargetKind, 'contact'>,
   captureText: string,
   values: Readonly<Record<string, string>>,
 ): WorkEntityUpsertRpcRequest => {
-  if (target === 'task') {
-    const title = nonEmpty(values.title) ?? nonEmpty(captureText);
-    if (title === undefined) throw new Error('Title is required.');
-    const out: {
-      kind: 'task';
-      title: string;
-      body?: string;
-      due_at?: number;
-      priority?: TaskPriority;
-    } = { kind: 'task', title };
-    const body = nonEmpty(values.body);
-    const due = dateValue(values.due_at);
-    const priority = selectedOption<TaskPriority>(
-      values.priority,
-      ['low', 'medium', 'high'],
-      'medium',
-    );
-    if (body !== undefined) out.body = body;
-    if (due !== undefined) out.due_at = due;
-    if (nonEmpty(values.priority) !== undefined) out.priority = priority;
-    return out;
-  }
+  if (target === 'task') return taskUpsertArgs(captureText, values);
   if (target === 'note') {
     const body = nonEmpty(values.body) ?? nonEmpty(captureText);
     if (body === undefined) throw new Error('Body is required.');
@@ -811,7 +831,16 @@ export const bootstrapComposeRoute = (
   opts.root.appendChild(routeRoot);
 
   let disposed = false;
-  let state = initialState(opts.initialCaptureText);
+  const taskCallers = opts.quickTaskSave;
+  let taskSave = taskCallers?.recovery?.load() ?? null;
+  let keptTaskDraft = taskSave;
+  let checkingTaskSave = false;
+  const taskRecoveryState = (draft: QuickTaskDraft, error?: string): ComposeRouteState => ({
+    stage: 'error', target: 'task', capture_text: draft.captureText, values: draft.values, confirmation: null,
+    error: error ?? (draft.phase === 'unconfirmed' ? QUICK_TASK_UNCONFIRMED
+      : draft.phase === 'checked' ? QUICK_TASK_CHECKED : 'Your task draft is ready to retry.'),
+  });
+  let state = taskSave ? taskRecoveryState(taskSave) : initialState(opts.initialCaptureText);
   const targetDrafts = new Map<
     ComposeLocalTargetKind,
     Record<string, string>
@@ -819,6 +848,27 @@ export const bootstrapComposeRoute = (
   let renderedConfirmation: HTMLElement | null = null;
   let renderedCommit: HTMLButtonElement | null = null;
   let pendingCommitFocus = false;
+
+  const activeTaskSave = (): QuickTaskDraft | null => state.target === 'task' ? taskSave : null;
+  const taskFieldsLocked = (): boolean => {
+    const draft = activeTaskSave();
+    return draft !== null && draft.phase !== 'retry';
+  };
+  const keepTaskDraft = (draft: QuickTaskDraft): void => {
+    taskSave = draft;
+    if (taskCallers?.recovery?.save(draft)) keptTaskDraft = draft;
+  };
+  const keepTaskEdits = (captureText: string, values: Readonly<Record<string, string>>): void => {
+    const draft = activeTaskSave();
+    if (draft?.phase === 'retry') keepTaskDraft({ ...draft, captureText, values });
+  };
+  const taskStatus = (): string => {
+    const draft = activeTaskSave();
+    if (checkingTaskSave) return 'Checking save';
+    if (state.stage === 'error' && draft?.phase === 'unconfirmed') return 'Save unconfirmed';
+    if (state.stage === 'error' && draft) return draft.phase === 'checked' ? 'Ready to retry' : 'Save failed';
+    return statusText(state);
+  };
 
   const emit = (next: ComposeRouteState): void => {
     state = next;
@@ -829,6 +879,7 @@ export const bootstrapComposeRoute = (
     key: string,
     value: string,
   ): void => {
+    if (state.stage === 'committing' || taskFieldsLocked()) return;
     state = {
       ...state,
       stage: 'drafting',
@@ -837,6 +888,7 @@ export const bootstrapComposeRoute = (
       error: null,
     };
     targetDrafts.set(state.target, { ...state.values });
+    keepTaskEdits(state.capture_text, state.values);
     // Field edits do not change the form's shape. Reset feedback in place so
     // native Tab/select focus is never destroyed by rebuilding every control.
     status.textContent = statusText(state);
@@ -865,7 +917,12 @@ export const bootstrapComposeRoute = (
 
   const hasUnsavedChanges = (): boolean => {
     const captureText = disposed ? state.capture_text : capture.value;
-    if (captureText.trim().length > 0) return true;
+    // Closing is safe when the saved browser copy reflects the current outcome.
+    const recoverable = taskSave?.phase === keptTaskDraft?.phase
+      && taskSave?.request.idempotency_key === keptTaskDraft?.request.idempotency_key ? keptTaskDraft : null;
+    if (taskSave && !recoverable) return true;
+    const keptCapture = state.target === 'task' && captureText === recoverable?.captureText;
+    if (captureText.trim().length > 0 && !keptCapture) return true;
 
     // Target switches deliberately retain each target's draft. Overlay chrome
     // must therefore inspect the whole draft map, not only the currently
@@ -876,7 +933,8 @@ export const bootstrapComposeRoute = (
       disposed ? { ...state.values } : syncValuesFromDom(),
     );
     for (const [target, values] of drafts) {
-      const baseline = seededValues(target, '');
+      const keptTask = target === 'task' ? recoverable : null;
+      const baseline = keptTask?.values ?? seededValues(target, '');
       const keys = new Set([
         ...Object.keys(baseline),
         ...Object.keys(values),
@@ -891,6 +949,8 @@ export const bootstrapComposeRoute = (
   };
 
   const setCaptureText = (text: string): void => {
+    if (state.stage === 'committing' || taskFieldsLocked()) return;
+    keepTaskEdits(text, state.values);
     emit({
       ...state,
       stage: 'drafting',
@@ -905,6 +965,10 @@ export const bootstrapComposeRoute = (
     const currentValues = syncValuesFromDom();
     targetDrafts.set(state.target, { ...currentValues });
     if (target === state.target) return;
+    if (target === 'task' && taskSave) {
+      emit(taskRecoveryState(taskSave));
+      return;
+    }
     const nextValues = {
       ...(targetDrafts.get(target)
         ?? seededValues(target, state.capture_text)),
@@ -923,6 +987,7 @@ export const bootstrapComposeRoute = (
   const setFieldValues = (
     values: Readonly<Record<string, string>>,
   ): void => {
+    if (state.stage === 'committing' || taskFieldsLocked()) return;
     const next = {
       ...state,
       stage: 'drafting',
@@ -931,7 +996,94 @@ export const bootstrapComposeRoute = (
       error: null,
     } satisfies ComposeRouteState;
     targetDrafts.set(next.target, { ...next.values });
+    keepTaskEdits(next.capture_text, next.values);
     emit(next);
+  };
+
+  const confirmWorkEntity = (target: ComposeLocalTargetKind, entity: WorkEntity): void => {
+    const resetValues = seededValues(target, '');
+    targetDrafts.set(target, { ...resetValues });
+    const id = workEntityId(entity);
+    emit({
+      stage: 'committed', target, capture_text: '', values: resetValues, error: null,
+      confirmation: { target, rpc: 'work_entity.upsert', label: workEntityLabel(target, entity),
+        ...(id !== undefined ? { entity_id: id } : {}) },
+    });
+  };
+
+  const confirmTaskSave = (draft: QuickTaskDraft, entity: WorkEntity): void => {
+    taskCallers?.recovery?.discard(draft.request.idempotency_key);
+    taskSave = null;
+    keptTaskDraft = null;
+    confirmWorkEntity('task', entity);
+  };
+
+  const discardTaskRecovery = (): boolean => {
+    if (!taskSave) return true;
+    if (taskCallers?.recovery?.discard(taskSave.request.idempotency_key) === false && keptTaskDraft) {
+      emit({ ...state, error: 'This draft could not be cleared from the tab. Try discarding it again.' });
+      return false;
+    }
+    const values = seededValues('task', '');
+    taskSave = null;
+    keptTaskDraft = null;
+    targetDrafts.set('task', values);
+    if (state.target === 'task') {
+      emit({ stage: 'drafting', target: 'task', capture_text: '', values, confirmation: null, error: null });
+    }
+    return true;
+  };
+
+  const checkTaskSave = async (callers: QuickTaskSaveCallers, draft: QuickTaskDraft): Promise<void> => {
+    checkingTaskSave = true;
+    emit({ ...state, stage: 'committing', error: null });
+    try {
+      const result = await callers.read(quickTaskId(draft.request));
+      if (disposed) return;
+      checkingTaskSave = false;
+      if (result?.entity === null) {
+        const checked: QuickTaskDraft = { ...draft, phase: 'checked' };
+        keepTaskDraft(checked);
+        emit(taskRecoveryState(checked));
+        return;
+      }
+      const task = confirmedQuickTask(result?.entity, draft.request);
+      if (!task) throw new Error('Recued couldn’t verify the saved task. Try checking again.');
+      confirmTaskSave(draft, task);
+    } catch (cause) {
+      if (disposed) return;
+      checkingTaskSave = false;
+      emit(taskRecoveryState(draft, quickTaskFailure(cause).message));
+    }
+  };
+
+  const saveTask = async (
+    callers: QuickTaskSaveCallers, captureText: string, values: Readonly<Record<string, string>>,
+  ): Promise<void> => {
+    const previous = taskSave;
+    if (previous?.phase === 'unconfirmed') return checkTaskSave(callers, previous);
+    const request = previous?.phase === 'checked' ? previous.request : {
+      ...taskUpsertArgs(captureText, values), idempotency_key: previous?.request.idempotency_key ?? quickTaskRequestKey(),
+    };
+    const draft: QuickTaskDraft = { request, captureText, values, phase: 'unconfirmed' };
+    keepTaskDraft(draft);
+    emit({ ...state, stage: 'committing', capture_text: captureText, values, confirmation: null, error: null });
+    try {
+      const result = await callers.create(request);
+      if (disposed) return;
+      const task = confirmedQuickTask(result?.entity, request);
+      if (!task) throw new RpcError('outcome_unknown', QUICK_TASK_UNCONFIRMED);
+      confirmTaskSave(draft, task);
+    } catch (cause) {
+      if (disposed) return;
+      const failure = quickTaskFailure(cause);
+      const uncertain = previous?.phase === 'checked' || failure.uncertain;
+      const saved: QuickTaskDraft = { ...draft, phase: uncertain ? 'unconfirmed' : 'retry' };
+      keepTaskDraft(saved);
+      const message = failure.uncertain ? QUICK_TASK_UNCONFIRMED
+        : uncertain ? `${failure.message} The earlier save is still unconfirmed.` : failure.message;
+      emit(taskRecoveryState(saved, message));
+    }
   };
 
   const commitDraft = async (): Promise<void> => {
@@ -973,6 +1125,10 @@ export const bootstrapComposeRoute = (
         });
         return;
       }
+      if (target === 'task' && taskCallers) {
+        await saveTask(taskCallers, captureText, values);
+        return;
+      }
       if (opts.workEntityUpsertCaller === undefined) {
         throw new Error('This server cannot save this yet.');
       }
@@ -987,23 +1143,7 @@ export const bootstrapComposeRoute = (
       });
       const result = await opts.workEntityUpsertCaller(args);
       if (disposed) return;
-      const resetValues = seededValues(target, '');
-      targetDrafts.set(target, { ...resetValues });
-      emit({
-        stage: 'committed',
-        target,
-        capture_text: '',
-        values: resetValues,
-        confirmation: {
-          target,
-          rpc: 'work_entity.upsert',
-          label: workEntityLabel(target, result.entity),
-          ...(workEntityId(result.entity) !== undefined
-            ? { entity_id: workEntityId(result.entity) }
-            : {}),
-        },
-        error: null,
-      });
+      confirmWorkEntity(target, result.entity);
     } catch (err) {
       if (disposed) return;
       emit({
@@ -1021,6 +1161,7 @@ export const bootstrapComposeRoute = (
     field: ComposeFieldModel,
     values: Readonly<Record<string, string>>,
     disabled: boolean,
+    readOnly: boolean,
   ): HTMLElement => {
     const label = doc.createElement('label');
     label.className =
@@ -1052,7 +1193,8 @@ export const bootstrapComposeRoute = (
       control.setAttribute('aria-required', 'true');
     }
     control.value = values[field.key] ?? '';
-    control.disabled = disabled;
+    control.disabled = disabled || readOnly && field.type === 'select';
+    if (readOnly && field.type !== 'select') control.setAttribute('readonly', '');
     control.addEventListener('input', () => {
       setFieldValue(field.key, control.value);
     });
@@ -1081,6 +1223,7 @@ export const bootstrapComposeRoute = (
     const busy = state.stage === 'committing';
     capture.value = state.capture_text;
     capture.disabled = busy;
+    capture.readOnly = taskFieldsLocked();
     for (const [kind, button] of targetButtons) {
       button.disabled = busy;
       button.setAttribute('data-active', kind === state.target ? 'true' : 'false');
@@ -1089,7 +1232,7 @@ export const bootstrapComposeRoute = (
         kind === state.target ? 'true' : 'false',
       );
     }
-    status.textContent = statusText(state);
+    status.textContent = taskStatus();
     error.textContent = state.error ?? '';
     error.setAttribute('data-active', state.error ? 'true' : 'false');
 
@@ -1100,14 +1243,16 @@ export const bootstrapComposeRoute = (
     const fields = doc.createElement('div');
     fields.className = 'compose-fields';
     for (const field of target.fields) {
-      fields.appendChild(renderField(field, state.values, busy));
+      fields.appendChild(renderField(field, state.values, busy, taskFieldsLocked()));
     }
     draftHost.appendChild(fields);
 
     const commit = doc.createElement('button') as HTMLButtonElement;
     commit.setAttribute('type', 'button');
     commit.setAttribute(COMPOSE_ROUTE_COMMIT_ATTR, '');
-    commit.textContent = busy ? 'Committing…' : `Commit ${target.label}`;
+    const currentTask = activeTaskSave();
+    commit.textContent = busy ? checkingTaskSave ? 'Checking…' : 'Committing…'
+      : currentTask?.phase === 'unconfirmed' ? 'Check save' : currentTask ? 'Retry save' : `Commit ${target.label}`;
     if (busy) {
       commit.setAttribute('aria-disabled', 'true');
       commit.setAttribute('aria-busy', 'true');
@@ -1116,7 +1261,20 @@ export const bootstrapComposeRoute = (
       void commitDraft();
     });
     renderedCommit = commit;
-    draftHost.appendChild(commit);
+    if (currentTask && !busy) {
+      const actions = doc.createElement('div');
+      actions.className = 'compose-save-actions';
+      actions.appendChild(commit);
+      const discard = doc.createElement('button') as HTMLButtonElement;
+      discard.setAttribute('type', 'button');
+      discard.setAttribute(COMPOSE_ROUTE_TASK_DISCARD_ATTR, '');
+      discard.textContent = 'Discard draft';
+      discard.addEventListener('click', () => {
+        if (discardTaskRecovery()) draftHost.querySelector<HTMLElement>(`[${COMPOSE_ROUTE_FIELD_ATTR}="title"]`)?.focus();
+      });
+      actions.appendChild(discard);
+      draftHost.appendChild(actions);
+    } else draftHost.appendChild(commit);
 
     if (state.confirmation !== null) {
       const confirmation = doc.createElement('section');
@@ -1160,6 +1318,8 @@ export const bootstrapComposeRoute = (
     setCaptureText,
     setFieldValues,
     commitDraft,
+    discardTaskRecovery,
+    hasUnconfirmedTaskSave: () => taskSave !== null && taskSave.phase !== 'retry',
     dispose: () => {
       if (disposed) return;
       disposed = true;

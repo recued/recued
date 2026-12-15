@@ -68,15 +68,22 @@ describe('D-402 slice A4 — a request in the chat made into a draft in Kitchen'
     expect(new Set(ids).size).toBe(2);
   });
 
-  it('says so when nothing is held for the request, or nothing in it can be repeated; a request that only read compiles', async () => {
+  it('requires a repeatable call and makes a draft for a finished inventory or page read', async () => {
     const t = stand();
     expect(await t.make({ session_id: 'chat-1', turn_id: 't-1' })).toMatchObject({ ok: false, reason: 'nothing_kept' });
+    t.flows.bindRun('run-incomplete', { session_id: 'chat-1', turn_id: 't-1' });
+    t.flows.startCall('run-incomplete', { recipe_id: 'list-browser-tabs', args: {}, browser: true });
+    t.flows.finishCall('run-incomplete', { outcome: 'failed' });
+    expect(await t.make({ session_id: 'chat-1', turn_id: 't-1' })).toMatchObject({ ok: false, reason: 'no_actions' });
+    expect(t.kitchen.listAll()).toEqual([]);
+
     t.flows.bindRun('run-tabs', { session_id: 'chat-1', turn_id: 't-1' });
     t.flows.startCall('run-tabs', { recipe_id: 'list-browser-tabs', args: {}, browser: true });
     t.flows.finishCall('run-tabs', { outcome: 'done', steps: [{ id: 'tabs', result: { tabs: [] } }] });
-    expect(await t.make({ session_id: 'chat-1', turn_id: 't-1' })).toMatchObject({ ok: false, reason: 'no_actions' });
-    expect(t.kitchen.listAll()).toEqual([]);
-    // Slice B: reading is something a recipe repeats.
+    const inventory = await t.make({ session_id: 'chat-1', turn_id: 't-1' });
+    if (!inventory.ok) throw new Error(inventory.issues.join(' '));
+    expect(JSON.parse(t.kitchen.get(inventory.draft_id)!.source).steps).toMatchObject([{ op: 'core.dom.tabs' }]);
+
     t.flows.bindRun('run-read', { session_id: 'chat-1', turn_id: 't-1' });
     t.flows.startCall('run-read', { recipe_id: 'inspect-web-page', args: { page: 'bridge:work:7:D1' }, browser: true });
     t.flows.finishCall('run-read', { outcome: 'done', steps: [{ id: 'read', result: { page: 'bridge:work:7:D1',

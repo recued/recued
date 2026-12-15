@@ -17,6 +17,7 @@ import {
   BRIDGE_WAIT_DEFAULT_MS,
   BRIDGE_CLICK_LOAD_MAX_MS,
   BRIDGE_CLICK_SETTLE_MS,
+  BRIDGE_READ_SETTLE_MAX_MS,
   BRIDGE_CLICK_WAIT_MS,
   BRIDGE_READ_QUIET_MS,
   BRIDGE_PICK_MAX_MS,
@@ -24,21 +25,37 @@ import {
   BRIDGE_WAIT_MAX_MS,
   BRIDGE_SCROLL_TO,
   isHorizontalScrollDirection,
+  readBridgeScrollAmount,
   BRIDGE_FILE_MAX_BYTES,
   BRIDGE_INSPECT_MAX_VALUE_CHARS,
   BRIDGE_TEXT_MAX_CHARS,
+  BRIDGE_TABLE_BUSY_DETAIL,
+  BRIDGE_TABLE_NAVIGATION_LIMITS,
+  BRIDGE_TABLE_CELL_LINK_LIMITS,
+  BRIDGE_TABLE_CELL_URL_LIMITS,
   BRIDGE_UPLOAD_MAX_FILES,
   BRIDGE_GENERATED_DOWNLOAD_KEY,
   BRIDGE_GENERATED_DOWNLOADS_KEY,
   BRIDGE_ROW_CHANGED_DETAIL,
   bridgeElementChangedMessage,
   isPatternWithinGrantedOrigins,
+  isBrowserPlaybackObservation,
+  readBrowserPlaybackPlayers,
+  type BrowserPlaybackObservation,
+  type BrowserPlaybackWaitResult,
+  isBridgeVideoFrame,
+  readBridgeLandingOrigin,
   isBrowserClickRefusal,
+  isBrowserElementRef,
   parseBridgeKey,
   readBrowserClickPoint,
+  readBrowserScreenshotCrop,
   readBrowserClickModifiers,
+  readBrowserAuxiliaryButton,
   readBrowserWheelGesture,
   readBrowserDragTarget,
+  browserDragIssue,
+  browserDragSameTarget,
   type BridgeAction,
   type BridgeActedOn,
   type BridgeProtectedKind,
@@ -59,16 +76,19 @@ import {
 } from '../permissions/site-grants.js';
 import { capturePage, measured, measurePageArea, PAGE_SCREEN_STEP,
   type ElementScrollPhase, type PageCaptureChrome } from './page-capture.js';
+import { captureVideoFrame } from './page-video-frame.js';
 import { PAGE_SCROLL_FIRST_MS, PAGE_SCROLL_QUIET_MS, PAGE_SCROLL_SETTLE_MS, scrollTarget, waitForQuiet } from './page-scroll.js';
 import { clickPageElement, fillPageField, readNavigationGuard, readPageField, submitPageForm } from './page-fields.js';
 import { pageChallenge } from './page-challenge.js';
 import { pressPageKey } from './page-keys.js';
 import { seekPageMedia } from './page-media.js';
 import { wheelPageElement } from './page-hover.js';
-import { dragPageElement } from './page-drag.js';
+import { armPageDragEffects, dragPageElement, type FrameDragBinding } from './page-drag.js';
+import { preparePageScrollbars } from './page-scrollbars.js';
+import { armFrameNavigation, waitForTopFormNavigation, type FrameNavigationWatch, type TopFormNavigationReceipt } from './frame-navigation.js';
 import { attachPageFile, BLOCKED_DOWNLOAD_MESSAGE, fetchFile, fileTooLarge, NO_FILE_ADDRESS, NOT_FILE_FIELD, pageFileAddress, type AttachedFile,
   type FetchedFile, type PageFileAddress, type UploadPart } from './page-files.js';
-import { pageIdentity, type PageMove, type PageReadiness } from './page-tabs.js';
+import { committedFormNavigation, pageIdentity, type ActionPageBefore, type FormRedirectWatch, type PageMove, type PageReadiness, type PopupDestinationWatch } from './page-tabs.js';
 import { SELECTOR_RULES } from '../picker/selector-engine.js';
 import { PAGE_MESSAGE_RULES, pageProblem, type PageMessageRules } from './page-problems.js';
 import { findPickOption, notePickLists, PICK_RULES, pickTook, typeWithKeys } from './page-pick.js';
@@ -77,21 +97,28 @@ import {
   describeOutcome,
   describePageElement,
   formatPageHandle,
+  formDataOutcome,
   frameObservationId,
   inspectOutcome,
   inspectPage,
+  isFormDestination,
   PAGE_CHANGED,
   PAGE_GONE,
+  PAGE_INSPECT_LIMITS,
   PAGE_REREAD_KEPT_GONE,
   parsePageHandle,
   readElementRequest,
+  readPageFormOutcome,
   readInspectRequest,
+  readObservedPlayback,
   settleFrames,
+  transcriptOutcome,
   verifyFrameObservation,
+  type FormDestination,
   type PageFrame,
 } from './page-inspect.js';
 import { BRIDGE_READ_SETTLE_POLL_MS, pageSettleProbe, readSettleMs, readWaitChangeMs, type PageSettleState } from './page-settle.js';
-import { PAGE_TABLE_LIMITS, readPageTable, tableOutcome, type PageTableWalk } from './page-table.js';
+import { PAGE_TABLE_LIMITS, readPageTable, tableBusyAddress, tableOutcome, type PageTableWalk } from './page-table.js';
 import { checkPageElement, PAGE_WAIT_POLL_MS, readFailCheck, readReadyCheck, readWaitRequest, waitCheckOutcome,
   type PageWaitCheck } from './page-wait.js';
 
@@ -110,10 +137,10 @@ export interface BridgeBrowserApi {
    *  document. Answers the document Chrome ran it in, with the result
    *  (`executeInChromeDocument` in `page-inspect.ts`). */
   executeInDocument?(target: { tab_id: number; document_id?: string },
-    func: (...args: any[]) => unknown, args: readonly unknown[], options?: { immediate?: boolean }): Promise<{ document_id: string; result: unknown; frame_id?: number } | null>;
+    func: (...args: any[]) => unknown, args: readonly unknown[], options?: { immediate?: boolean; world?: 'MAIN' }): Promise<{ document_id: string; result: unknown; frame_id?: number } | null>;
   /** D-335 slice R — the frames of a tab a script of the Bridge may read, besides its top page
    *  (`listChromeFrames` in `page-inspect.ts`): an inspection names each from another site as a page. */
-  listFrames?(tab_id: number): Promise<PageFrame[]>;
+  listFrames?(tab_id: number, interactionToken?: string, observeUnindexed?: boolean): Promise<PageFrame[]>;
   /** D-335 slice C — the open tabs on a site, and a new tab (`page-tabs.ts`,
    *  `chromePageTabs`). */
   /** `blocked` says whether an address is on the owner's list (slice G): such
@@ -121,6 +148,9 @@ export interface BridgeBrowserApi {
    *  Listing rejects when tab enumeration fails; individual unreadable pages are omitted. */
   listPages?(pattern: string, blocked?: (url: string) => boolean):
     Promise<{ tabs: Array<{ page: string; url: string; title: string }>; truncated: boolean }>;
+  withOpenedTabs?(source: number, pattern: string, blocked: (url: string) => boolean,
+    perform: (beginObserving?: () => void) => Promise<ActionExecutorOutcome>, cancel: { readonly signalled: boolean },
+    watch?: PopupDestinationWatch): Promise<ActionExecutorOutcome>;
   openPage?(url: string, pattern: string, waitMs: number, blocked?: (url: string) => boolean, readiness?: PageReadiness): Promise<ActionExecutorOutcome>;
   /** D-335 slice X — a tab moved to an address, back or reloaded, answered as the page it then shows,
    *  and a tab closed (`page-tabs.ts`). Cancellation stops preflight; requested actions retain
@@ -134,7 +164,7 @@ export interface BridgeBrowserApi {
    *  `checks.problems` and `checks.fail` (slice K), an error message the click led to and whether
    *  the step's failure shows. Any of them, on the page clicked (`before.page`), ends the watch as
    *  soon as it shows. */
-  pageAfterClick?(tab_id: number, before: { url: string; page?: string; frame_id?: number }, pattern: string,
+  pageAfterClick?(tab_id: number, before: ActionPageBefore, pattern: string,
     waits: { settleMs: number; loadMs: number }, blocked?: (url: string) => boolean,
     checks?: { challenge?: boolean; problems?: PageMessageRules; fail?: PageWaitCheck; ready?: PageWaitCheck; domReady?: boolean }):
     Promise<{ moved: boolean; page?: string; url?: string; title?: string; challenge?: string; problem?: string;
@@ -199,6 +229,10 @@ const errorOutcome = (
   status: 'error',
   error: { code, message, detail },
 });
+
+const pageContentIsStill = (state: Partial<PageSettleState> | null | undefined): boolean =>
+  state != null && typeof state.quiet_ms === 'number'
+  && state.quiet_ms >= BRIDGE_READ_QUIET_MS && state.busy === false && state.animating !== true;
 
 const tabUnavailable = (pattern: string): ActionExecutorOutcome =>
   errorOutcome(
@@ -269,15 +303,19 @@ const fieldOutcome = (
   if (action === 'click' && (reply.partial_clicks === 1 || reply.partial_clicks === 2)) {
     const clicked = reply.partial_clicks === 1 ? 'one click' : 'two clicks';
     return errorOutcome('delivery_uncertain',
-      `The target changed after ${clicked} and the double-click gesture stopped. Inspect the page before retrying.`, selector);
+      `The target changed after ${clicked} and the click gesture stopped. Inspect the page before retrying.`, selector);
   }
   if (write && reply.uncertain === true) return errorOutcome('delivery_uncertain',
     pastes ? 'The page may have received the paste. Inspect its state before repeating it.'
       : action === 'seek_media' ? 'The browser did not confirm the seek. Inspect the media position before retrying.'
+      : action === 'fill' || action === 'submit' ? 'The page did not confirm the field or form action. Inspect its state before repeating it.'
       : 'The page or navigation link changed during pointer interaction. Inspect the page before repeating the action.', selector);
   if (!write && reply.protected === true) {
     return errorOutcome('field_protected',
       'The Browser Bridge does not read password, hidden, sign-in code or payment card fields.', selector);
+  }
+  if (action === 'drag' && reply.protected === true) {
+    return errorOutcome('field_protected', 'Drag selection is unavailable in a protected field.', selector);
   }
   // A write that did not happen, and why: confirmed, not uncertain. A click is
   // refused on an element that is disabled or that something else covers.
@@ -290,10 +328,19 @@ const fieldOutcome = (
   const keys = Object.keys(only);
   const downloadOutput = (key: string) => capturesDownload
     && (key === BRIDGE_GENERATED_DOWNLOAD_KEY || key === BRIDGE_GENERATED_DOWNLOADS_KEY);
-  // Slice U — a key pressed, and whether Enter sent the form it was pressed in.
+  const validProblem = typeof only.problem === 'string' && only.problem.trim() !== '';
+  const outcomeWatch = typeof only.form_outcome_watch === 'number' && Number.isSafeInteger(only.form_outcome_watch)
+    && only.form_outcome_watch > 0;
+  const privateFormEvidence = (key: string) => key === 'form_outcome_watch' && outcomeWatch
+    || key === 'form_destination' && isFormDestination(only.form_destination);
+  const formEvidence = (key: string) => (key === 'sent' || key === 'submit_attempted' || key === 'form_dialog_closed') && only[key] === true
+    || key === 'problem' && validProblem || only.sent === true && privateFormEvidence(key);
+  const conflictingFormEvidence = (only.sent === true || only.form_dialog_closed === true)
+    && (only.problem !== undefined || only.submit_attempted !== undefined || only.sent === true && only.form_dialog_closed === true);
+  // Slice U — acknowledge the key independently of its form's response.
   if (action === 'press') {
-    return typeof only.pressed === 'string' && keys.every(key =>
-      key === 'pressed' || key === 'sent' && only.sent === true
+    return typeof only.pressed === 'string' && !conflictingFormEvidence && keys.every(key =>
+      key === 'pressed' || formEvidence(key)
       || key === 'selected_text' && typeof only.selected_text === 'string'
         && only.selected_text.length > 0 && only.selected_text.length <= BRIDGE_INSPECT_MAX_VALUE_CHARS
       || key === 'focused' && typeof only.focused === 'string' && only.focused.length > 0 && only.focused.length <= 201
@@ -304,15 +351,47 @@ const fieldOutcome = (
     return keys.length === 2 && typeof only.seeked_to === 'number' && Number.isFinite(only.seeked_to) && typeof only.paused === 'boolean'
       ? { status: 'ok', outputs: only } : unproven;
   }
-  if (action === 'click' && capturesDownload) {
-    return only.clicked === true && keys.every(key => key === 'clicked' || downloadOutput(key))
+  if (action === 'click') {
+    return only.clicked === true && !conflictingFormEvidence && keys.every(key =>
+      key === 'clicked' || formEvidence(key) || downloadOutput(key))
       ? { status: 'ok', outputs: only } : unproven;
+  }
+  if (action === 'submit') {
+    const submitted = only.submitted === true && keys.every(key => key === 'submitted' || privateFormEvidence(key));
+    const attempted = only.submit_attempted === true && keys.every(key => key === 'submit_attempted' || key === 'problem' && validProblem);
+    const closed = only.form_dialog_closed === true && keys.length === 1;
+    return submitted || attempted || closed ? { status: 'ok', outputs: only } : unproven;
+  }
+  if (action === 'drag' && keys.length === 2
+    && keys.every(key => (key === 'dragged' || key === 'drag_start_cancelled') && only[key] === true)) {
+    return { status: 'ok', outputs: only };
+  }
+  if (action === 'fill' && !pastes && keys.length === 2 && only.filled === true && only.selection_unchanged === true) {
+    return { status: 'ok', outputs: only };
   }
   if (keys.length !== 1) return unproven;
   const proven = action === 'read_dom' ? typeof only.text === 'string'
     : action === 'fill' ? (pastes ? only.pasted : only.filled) === true
-      : action === 'submit' ? only.submitted === true : action === 'drag' ? only.dropped === true : only.clicked === true;
+      : action === 'drag' ? only.dropped === true || only.selected === true || only.resized === true
+        || only.adjusted === true || only.dragged === true
+        : only.clicked === true;
   return proven ? { status: 'ok', outputs: only } : unproven;
+};
+
+const FORM_OUTCOME_OBSERVATION_MS = 120;
+
+const formEvidenceFor = (outputs: Record<string, unknown>, expected: readonly string[]) =>
+  Object.fromEntries(Object.entries(outputs).filter(([key]) =>
+    key !== 'form_outcome_watch' && key !== 'form_destination' && (key !== 'sent' && key !== 'submit_attempted'
+      && key !== 'form_dialog_closed' && key !== 'problem' || expected.includes(key))));
+
+const matchesFormRoute = (destination: FormDestination, url: unknown): boolean => {
+  if (!destination.url || typeof url !== 'string') return false;
+  try {
+    const page = new URL(url);
+    return (page.protocol === 'http:' || page.protocol === 'https:') && !page.username && !page.password
+      && page.origin + page.pathname + (destination.get ? '' : page.search) === destination.url;
+  } catch { return false; }
 };
 
 /** Only a complete upload answer proves success or that no write happened.
@@ -405,7 +484,7 @@ const runInDocument = async (
   target: { tab_id: number; document_id?: string },
   func: (...args: any[]) => unknown,
   args: readonly unknown[],
-  options?: { immediate?: boolean },
+  options?: { immediate?: boolean; world?: 'MAIN' },
 ): Promise<{ document_id: string; result: unknown; frame_id?: number } | null> => {
   const begun = api.onScriptTiming ? performance.now() : 0;
   let outcome: BridgeScriptTiming['outcome'] = 'error';
@@ -456,6 +535,7 @@ const rebindRef = async (
   target: { tab_id: number; document_id?: string },
   ref: string | undefined,
   act = false,
+  missingMessage?: string,
 ): Promise<ActionExecutorOutcome | undefined> => {
   if (ref === undefined) return undefined;
   const ran = await runInDocument(api, target, rebindPageRef, [ref, act]);
@@ -474,6 +554,7 @@ const rebindRef = async (
   if ('changed' in answer) {
     return errorOutcome('selector_not_found', bridgeElementChangedMessage(ref, answer.changed.now, answer.changed.was));
   }
+  if (act && 'missing' in answer && missingMessage) return errorOutcome('selector_not_found', missingMessage, ref);
   return act && ('stale' in answer || 'missing' in answer) ? errorOutcome('selector_not_found', PAGE_CHANGED) : undefined;
 };
 
@@ -568,6 +649,10 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
   const siteRefusal = (url: string, blocked: readonly string[] | undefined): ActionExecutorOutcome | null =>
     blocked === undefined ? unreadableList()
       : isOnBlockedSite(url, blocked) ? errorOutcome('tab_navigation_blocked', BLOCKED_SITE_MESSAGE) : null;
+  const frameScopeAllowed = (urls: readonly string[], pattern: string, blocked: readonly string[] | undefined): boolean =>
+    urls.every(url => url === 'about:blank' || url === 'about:srcdoc'
+      || !siteRefusal(url, blocked) && isPatternWithinGrantedOrigins(url, [pattern]));
+
   /** The same, for the page a handle names: its tab's address, read before
    *  anything is. With no list, nothing is asked of Chrome. A tab that has gone
    *  is the page gone. */
@@ -592,9 +677,9 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       return errorOutcome('unknown', 'bridge: a navigation_guard needs a click by page and ref with before_url and after_url');
     }
     const clickCount = command.args.click_count;
-    if (clickCount !== undefined && (clickCount !== 2 || action !== 'click' || navigationGuard
+    if (clickCount !== undefined && (clickCount !== 2 && clickCount !== 3 || action !== 'click' || navigationGuard
       || !command.reviewed_document && !parsePageHandle(command.args.page))) {
-      return errorOutcome('unknown', 'bridge: a double-click needs a document-bound click');
+      return errorOutcome('unknown', 'bridge: a multi-click gesture needs a document-bound click');
     }
     const clickPoint = readBrowserClickPoint(command.args.click_point);
     if (command.args.click_point !== undefined && (clickPoint === undefined || action !== 'click' || navigationGuard
@@ -606,6 +691,13 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       || !command.reviewed_document && !parsePageHandle(command.args.page))) {
       return errorOutcome('unknown', 'bridge: modifiers need a document-bound click and distinct Control, Alt, Shift or Meta keys');
     }
+    const clickButton = readBrowserAuxiliaryButton(command.args.click_button);
+    if (command.args.click_button !== undefined && (!clickButton || action !== 'click' || navigationGuard
+      || clickCount !== undefined || clickModifiers !== undefined || command.args.download_wait_ms !== undefined
+      || !command.reviewed_document && !parsePageHandle(command.args.page))) {
+      return errorOutcome('unknown', 'bridge: a middle- or right-click needs a document-bound single click without modifiers or a download wait');
+    }
+    if (clickButton === 'middle' && !api.openPage) return errorOutcome('unknown', 'bridge: this browser cannot open a background tab');
     const pastes = action === 'fill' && command.args.delivery === 'paste';
     if ((action === 'fill' || action === 'submit' || action === 'pick') && command.args.delivery !== undefined
       && (!pastes || command.reviewed_document || !parsePageHandle(command.args.page)
@@ -615,7 +707,7 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
     }
     const downloadWait = command.args.download_wait_ms;
     const press = action === 'press' ? parseBridgeKey(command.args.key) : null;
-    const capturesDownload = (action === 'click' || press?.key === 'Enter' || press?.key === ' ')
+    const capturesDownload = (action === 'click' && clickButton === undefined || press?.key === 'Enter' || press?.key === ' ')
       && command.expects_output_keys.includes(BRIDGE_GENERATED_DOWNLOAD_KEY);
     const capturesDownloadSet = capturesDownload && command.expects_output_keys.includes(BRIDGE_GENERATED_DOWNLOADS_KEY);
     if (downloadWait !== undefined && (action !== 'click' || !capturesDownload || !parsePageHandle(command.args.page)
@@ -627,12 +719,25 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
     const blocked = action === 'os_notification' ? [] : await readBlocked();
     // Cancellation can arrive while the policy is being read, before any page action starts.
     if (cancel.signalled) return cancelled();
+    const openAuxiliaryLink = async (address: unknown): Promise<ActionExecutorOutcome> => {
+      if (clickButton !== 'middle' || typeof address !== 'string' || cancel.signalled) return uncertain();
+      if (siteRefusal(address, blocked) || !isPatternWithinGrantedOrigins(address, [command.target_domain_pattern])) {
+        return errorOutcome('delivery_uncertain', 'The middle-click reached the page, but the link cannot be opened under this command’s site scope.');
+      }
+      const wait = Math.max(0, Math.min(BRIDGE_CLICK_LOAD_MAX_MS, command.timeout_ms - (Date.now() - started) - 3_000));
+      const opened = await api.openPage!(address, command.target_domain_pattern, wait, url => isOnBlockedSite(url, blocked ?? []));
+      return opened.status === 'ok' ? { status: 'ok', outputs: { clicked: true } }
+        : errorOutcome('delivery_uncertain', 'The middle-click reached the page. ' + (opened.error?.message ?? 'List tabs before retrying.'));
+    };
     if (command.reviewed_document) {
       if (!api.executeReviewedDocument) return errorOutcome('tab_navigation_blocked', 'This bridge cannot bind reviewed documents.');
       // The reviewed executor acts only while the document is at this address.
       const refused = siteRefusal(command.reviewed_document.url, blocked);
       if (refused) return refused;
       const reviewed = await api.executeReviewedDocument(command.reviewed_document, action, command.args);
+      if (reviewed.status === 'ok' && reviewed.outputs && Object.hasOwn(reviewed.outputs, 'auxiliary_link')) {
+        return openAuxiliaryLink(reviewed.outputs.auxiliary_link);
+      }
       // D-402 slice G — a protected field's kind only when asked, as on the ordinary path.
       if (action === 'describe' && reviewed.status === 'ok' && reviewed.outputs && !command.expects_output_keys.includes('protected_kind')) {
         delete reviewed.outputs.protected_kind;
@@ -669,10 +774,20 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       // Before any tab exists: a listed site is never asked for.
       const refused = siteRefusal(url, blocked);
       if (refused) return refused;
+      const landingOrigin = readBridgeLandingOrigin(command.args.landing_origin);
+      if (command.args.landing_origin !== undefined && landingOrigin === undefined) {
+        return errorOutcome('tab_navigation_blocked', 'The recorded landing origin is not a web origin.');
+      }
+      if (landingOrigin !== undefined) {
+        const refusedLanding = siteRefusal(landingOrigin, blocked);
+        if (refusedLanding) return refusedLanding;
+      }
       // Wait for the page within the command's own budget, leaving time to answer.
       return api.openPage(url, command.target_domain_pattern,
         Math.max(1_000, Math.min(20_000, command.timeout_ms - 5_000)), landed => isOnBlockedSite(landed, blocked),
-        ...(command.args.dom_ready === true ? [{ domReady: true }] : []));
+        ...(command.args.dom_ready === true || landingOrigin !== undefined
+          ? [{ ...(command.args.dom_ready === true ? { domReady: true } : {}),
+            ...(landingOrigin !== undefined ? { landingOrigin } : {}) }] : []));
     }
 
     // D-335 slice X — a tab's own navigation, and closing it, by its page handle: the tab is the
@@ -707,8 +822,9 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
     // D-335 slice X — pointing at an element, for a menu that opens under the pointer: read as a write
     // by ref is (the element first, then the pointer, at the address just read), and changing nothing.
     if (action === 'hover' || action === 'wheel') {
-      const wheel = action === 'wheel' ? readBrowserWheelGesture(command.args.direction, command.args.pixels) : undefined;
-      if (action === 'wheel' && !wheel) return errorOutcome('unknown', 'bridge: give a wheel direction and a valid pixel distance');
+      const wheel = action === 'wheel'
+        ? readBrowserWheelGesture(command.args.direction, command.args.pixels, command.args.wheel_point, command.args.wheel_modifiers) : undefined;
+      if (action === 'wheel' && !wheel) return errorOutcome('unknown', 'bridge: wheel needs a valid direction, pixel distance, and optional point and modifiers');
       const request = readElementRequest(command.args);
       if ('error' in request) return errorOutcome('unknown', `bridge: ${request.error}`);
       if (!request.page) return errorOutcome('unknown', `bridge: ${action} needs the page the element is on`);
@@ -729,16 +845,29 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       if (cancel.signalled) return cancelled();
       const url = found.outputs!.url as string;
       const scope = [request.scope.selector ?? '', url, request.scope.ref ?? null];
-      const ran = await byRef(api, document, request.scope.ref, true, cancel, () => wheel
+      let ran = await byRef(api, document, request.scope.ref, true, cancel, () => wheel
         ? runInDocument(api, document, wheelPageElement, [...scope, wheel])
         : runInDocument(api, document, clickPageElement, [...scope, ...Array(10).fill(null), true]));
       if (!ran || ran.document_id !== document.document_id) return wheel ? uncertain() : errorOutcome('selector_not_found', PAGE_GONE);
-      const answer = ran.result as Record<string, unknown> | null;
+      let answer = ran.result as Record<string, unknown> | null;
+      if (wheel && answer && Object.hasOwn(answer, 'frame_wheel')) {
+        const urls = answer.frame_wheel;
+        if (Object.keys(answer).length !== 1 || !Array.isArray(urls) || urls.length < 2 || urls.length > 32
+          || urls[0] !== url || !urls.every(value => typeof value === 'string')) return uncertain();
+        if (!frameScopeAllowed(urls, command.target_domain_pattern, blocked)) {
+          return errorOutcome('tab_navigation_blocked', 'A document in the wheel gesture is outside this command’s site scope.');
+        }
+        if (cancel.signalled) return cancelled();
+        ran = await runInDocument(api, document, wheelPageElement, [...scope, wheel, urls]);
+        if (!ran || ran.document_id !== document.document_id) return uncertain();
+        answer = ran.result as Record<string, unknown> | null;
+      }
       if (answer?.stale === true) return errorOutcome('selector_not_found', PAGE_CHANGED);
       if (answer?.missing === true) return selectorMissing(request.scope.ref ?? request.scope.selector!);
       const place = { page: formatPageHandle(document), url, title: found.outputs!.title };
       if (wheel) {
-        if (answer?.not_hit === true) return errorOutcome('selector_not_found', 'The wheel target is outside the visible viewport or covered.');
+        if (answer?.not_hit === true) return errorOutcome('selector_not_found', wheel.point
+          ? 'The wheel point is outside the visible target or covered.' : 'The wheel target is outside the visible viewport or covered.');
         if (answer?.blocked === true) return errorOutcome('tab_navigation_blocked', 'The page moved before the wheel gesture.');
         if (answer?.wheel_dispatched !== true || typeof answer.wheel_prevented !== 'boolean') return uncertain();
         return { status: 'ok', outputs: { wheel_dispatched: true, wheel_prevented: answer.wheel_prevented, ...place } };
@@ -753,8 +882,19 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       const request = readElementRequest(command.args);
       const destination = readBrowserDragTarget(command.args.drop);
       if ('error' in request || !request.page || !destination) return errorOutcome('unknown', 'bridge: drag needs a page, source and drop target');
-      const start = readBrowserDragTarget(request.scope.ref !== undefined ? { ref: request.scope.ref } : { selector: request.scope.selector });
+      const start = readBrowserDragTarget({
+        ...(request.scope.ref !== undefined ? { ref: request.scope.ref } : { selector: request.scope.selector }),
+        ...(command.args.point === undefined ? {} : { point: command.args.point }),
+      });
       if (!start || !api.executeInDocument) return errorOutcome('unknown', 'bridge: drag needs a document-bound source');
+      const modifiers = readBrowserClickModifiers(command.args.drag_modifiers);
+      if (command.args.drag_modifiers !== undefined && !modifiers) {
+        return errorOutcome('unknown', 'bridge: drag modifiers need distinct held keys');
+      }
+      const issue = browserDragIssue(start, destination, modifiers);
+      if (issue) return errorOutcome('unknown', issue);
+      const sameTarget = browserDragSameTarget(start, destination);
+      const pointerDrag = command.expects_output_keys.includes('dragged');
       const document = request.page;
       const refused = await pageRefusal(document.tab_id, blocked);
       if (refused) return refused;
@@ -767,24 +907,74 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       const listedHere = siteRefusal(identity.url, blocked);
       if (listedHere) return listedHere;
       for (const endpoint of [start, destination]) {
-        const changed = await rebindRef(api, document, endpoint.ref, true);
+        const changed = await rebindRef(api, document, endpoint.ref, true,
+          'This drag reference was not issued for the current document. Read the relevant region as HTML to find an observed selector or ref.');
         if (changed) return changed;
       }
       if (cancel.signalled) return cancelled();
       const begun = Date.now();
-      const ran = await runInDocument(api, document, dragPageElement, [start, destination, identity.url]);
+      if (sameTarget && start.point && destination.point && !modifiers?.length) {
+        const prepared = await runInDocument(api, document, preparePageScrollbars, [identity.url], { immediate: true });
+        if (prepared?.document_id !== document.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
+        if (cancel.signalled) return cancelled();
+      }
+      const armEffects = async (urls?: readonly string[]) => {
+        const type = 'application/x-recued-drag-' + crypto.randomUUID();
+        const armed = await runInDocument(api, document, armPageDragEffects,
+          [identity.url, type, ...(urls ? [urls] : [])], { world: 'MAIN', immediate: true });
+        return armed?.document_id === document.document_id && armed.result === true ? type : undefined;
+      };
+      let effectType = !sameTarget || pointerDrag || start.point && destination.point ? await armEffects() : undefined;
+      if (cancel.signalled) return cancelled();
+      let ran = await runInDocument(api, document, dragPageElement,
+        [start, destination, identity.url, effectType ?? null, null, modifiers ?? null, pointerDrag]);
       if (!ran || ran.document_id !== document.document_id) return uncertain();
-      const done = fieldOutcome(ran.result, start.ref ?? start.selector, 'drag');
+      if (ran.result && typeof ran.result === 'object' && Object.hasOwn(ran.result, 'frame_drag')) {
+        const binding = (ran.result as { frame_drag?: FrameDragBinding }).frame_drag;
+        if (Object.keys(ran.result).length !== 1 || !binding || !Array.isArray(binding.urls)
+          || binding.urls.length < 2 || binding.urls.length >= 64 || !binding.urls.includes(identity.url)
+          || !binding.urls.every(url => typeof url === 'string')) return uncertain();
+        let from = start, to = destination;
+        if ('intermediate' in binding) {
+          const ids = binding.intermediate;
+          if (!pointerDrag || !Array.isArray(ids) || ids.length !== binding.urls.length - 1
+            || new Set(ids).size !== ids.length || !ids.every(id => typeof id === 'string' && /^[0-9a-f]{16}$/.test(id))) return uncertain();
+        } else {
+          const boundFrom = readBrowserDragTarget({ ref: binding.source_ref, ...(start.point ? { point: start.point } : {}) });
+          const boundTo = readBrowserDragTarget({ ref: binding.drop_ref, ...(destination.point ? { point: destination.point } : {}) });
+          if (!boundFrom || !boundTo || browserDragIssue(boundFrom, boundTo, modifiers)
+            || start.ref !== undefined && boundFrom.ref !== start.ref
+            || destination.ref !== undefined && boundTo.ref !== destination.ref) return uncertain();
+          from = boundFrom;
+          to = boundTo;
+        }
+        if (!frameScopeAllowed(binding.urls, command.target_domain_pattern, blocked)) {
+          return errorOutcome('tab_navigation_blocked', 'A document in the frame drag is outside this command’s site scope.');
+        }
+        if (cancel.signalled) return cancelled();
+        effectType = await armEffects(binding.urls);
+        if (cancel.signalled) return cancelled();
+        ran = await runInDocument(api, document, dragPageElement,
+          [from, to, identity.url, effectType ?? null, binding, modifiers ?? null, pointerDrag]);
+        if (!ran || ran.document_id !== document.document_id) return uncertain();
+      }
+      const done = fieldOutcome(ran.result, start.ref ?? start.selector, 'drag', errorOutcome('selector_not_found', PAGE_CHANGED));
       if (done.status !== 'ok') return done;
+      const effect = pointerDrag && done.outputs?.dragged === true ? 'dragged'
+        : done.outputs?.dropped === true ? 'dropped'
+          : done.outputs?.resized === true ? 'resized' : done.outputs?.adjusted === true ? 'adjusted' : 'selected';
+      if (done.outputs?.[effect] !== true) return uncertain();
+      const effects = { [effect]: true, ...(effect === 'dragged' && done.outputs.drag_start_cancelled === true
+        && command.expects_output_keys.includes('drag_start_cancelled') ? { drag_start_cancelled: true } : {}) };
       const before = { page: formatPageHandle(document), url: identity.url, title: identity.title };
-      if (!api.pageAfterClick || cancel.signalled) return { status: 'ok', outputs: { dropped: true, ...before } };
+      if (!api.pageAfterClick || cancel.signalled) return { status: 'ok', outputs: { ...effects, ...before } };
       const budget = Math.max(0, command.timeout_ms - (Date.now() - begun) - 3_000);
       const settleMs = Math.min(BRIDGE_CLICK_SETTLE_MS, budget);
       const after = await api.pageAfterClick(document.tab_id, { ...before, ...frameOf(current) }, command.target_domain_pattern,
         { settleMs, loadMs: Math.min(BRIDGE_CLICK_LOAD_MAX_MS, budget - settleMs) },
         address => isOnBlockedSite(address, blocked ?? []));
       const page = Object.fromEntries(Object.entries(after ?? before).filter(([key]) => command.expects_output_keys.includes(key)));
-      return { status: 'ok', outputs: { dropped: true, ...page } };
+      return { status: 'ok', outputs: { ...effects, ...page } };
     }
 
     // D-335 slice AP — a file the page links to (the link a ref or a selector names, or an address),
@@ -924,6 +1114,8 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       const inspects = action !== 'describe';
       const request = inspects ? readInspectRequest(command.args) : readElementRequest(command.args);
       if ('error' in request) return errorOutcome('unknown', `bridge: ${request.error}`);
+      const scope = inspects && command.expects_output_keys.includes('document_response_status')
+        ? { ...request.scope, document_response_status: true } : request.scope;
       if (!api.executeInDocument) return errorOutcome('unknown', 'bridge: this browser cannot inspect pages');
       let tab_id = request.page?.tab_id;
       if (tab_id === undefined) {
@@ -944,8 +1136,6 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       //   the read's own to report.
       let settled: boolean | undefined;
       let changed: boolean | undefined;
-      const still = (state: Partial<PageSettleState> | null): boolean => state !== null && typeof state.quiet_ms === 'number'
-        && state.quiet_ms >= BRIDGE_READ_QUIET_MS && state.busy === false && state.animating !== true;
       // 2026-11-20 (the owner: "go ahead", a wait at the Bridge) — a plain wait of seconds, sent as a read that waits for a
       //   change (`wait_change_ms`): until the page has changed since the read that left the last mark (a document this
       //   watch had not seen counts as changed), and then holds still, with no spinner started since that read. The read
@@ -966,7 +1156,7 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
           if (state !== null && typeof state.changes === 'number') {
             since ??= state.fresh === true ? -1 : typeof state.marked === 'number' ? state.marked : state.changes;
             if (state.changes > since) changed = true;
-            if (changed && still(state) && state.spinning !== true) { settled = true; break; }
+            if (changed && pageContentIsStill(state) && state.spinning !== true) { settled = true; break; }
           }
           const spent = Date.now() - from;
           if (spent >= budget) break;
@@ -982,7 +1172,7 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
           // Each look leaves the mark: the last, just before the read, is what a later wait counts a change from.
           const probe = await runInDocument(api, read, pageSettleProbe, [true], { immediate: true });
           if (!probe || probe.document_id !== request.page.document_id) break;
-          if (still(probe.result as Partial<PageSettleState> | null)) {
+          if (pageContentIsStill(probe.result as Partial<PageSettleState> | null)) {
             settled = true;
             break;
           }
@@ -994,10 +1184,10 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       const ran = await byRef(api, read, request.page ? request.scope.ref : undefined, false, cancel, () => runInDocument(api, read,
         inspects ? inspectPage : describePageElement,
         inspects && command.args.preserve_structure === true
-          ? [request.scope, request.limits, null, action === 'reread' ? PAGE_REREAD_KEPT_GONE : 0, command.args.dom_ready === true, null, true,
+          ? [scope, request.limits, null, action === 'reread' ? PAGE_REREAD_KEPT_GONE : 0, command.args.dom_ready === true, null, true,
             command.args.structure_scoped === true]
-          : action === 'reread' ? [request.scope, request.limits, null, PAGE_REREAD_KEPT_GONE, ...(command.args.dom_ready === true ? [true] : [])]
-          : inspects ? command.args.dom_ready === true ? [request.scope, request.limits, null, 0, true] : [request.scope, request.limits] : [request.scope],
+          : action === 'reread' ? [scope, request.limits, null, PAGE_REREAD_KEPT_GONE, ...(command.args.dom_ready === true ? [true] : [])]
+          : inspects ? command.args.dom_ready === true ? [scope, request.limits, null, 0, true] : [scope, request.limits] : [scope],
         ...(command.args.dom_ready === true ? [{ immediate: true }] : [])));
       // A page handle names a document Chrome no longer has: it navigated,
       // reloaded or closed.
@@ -1011,7 +1201,7 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         const id = frameObservationId(answer.outputs.html);
         const url = answer.outputs.url;
         const frames = id && typeof url === 'string' && api.listFrames && blocked !== undefined && !cancel.signalled
-          ? await api.listFrames(tab_id).catch(() => null) : null;
+          ? await api.listFrames(tab_id, id, true).catch(() => null) : null;
         const verified = frames && id && !cancel.signalled
           ? await runInDocument(api, { tab_id, document_id: ran.document_id }, verifyFrameObservation, [id], { immediate: true })
           : null;
@@ -1019,15 +1209,17 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
           && verified.result.every(path => typeof path === 'string') ? verified.result as string[] : [];
         answer.outputs.html = settleFrames(answer.outputs.html, tab_id, frames,
           address => blocked === undefined || isOnBlockedSite(address, blocked),
-          id && typeof url === 'string' ? { id, document_id: ran.document_id, url, paths } : undefined);
+          id && typeof url === 'string' ? { id, document_id: ran.document_id, url, paths } : undefined, request.scope.bind_frames === true);
       }
-      const outcome = (inspects ? inspectOutcome : describeOutcome)(ran.result,
+      const outcomeReader = !inspects ? describeOutcome : request.scope.data_format === 'form_data' ? formDataOutcome
+        : request.scope.data_format === 'transcript' ? transcriptOutcome : inspectOutcome;
+      const outcome = outcomeReader(ran.result,
         { tab_id, document_id: ran.document_id },
         { pattern: command.target_domain_pattern, blockedMessage: 'The owner client cannot be automated.' });
-      // New selection evidence is opt-in at the command boundary, so this
+      // New scope evidence is opt-in at the command boundary, so this
       // Bridge can still answer an older server's closed output contract.
       if (inspects && outcome.status === 'ok' && outcome.outputs) {
-        for (const key of ['selector_matches', 'selected_index']) {
+        for (const key of ['selector_matches', 'selected_index', 'control_name', 'form_controls']) {
           if (!command.expects_output_keys.includes(key)) delete outcome.outputs[key];
         }
         if (settled !== undefined && command.expects_output_keys.includes('settled')) outcome.outputs.settled = settled;
@@ -1084,16 +1276,33 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       if (fail === null) return errorOutcome('unknown', 'bridge: fail is { selector, text } naming what means the step failed');
       const readyCheck = readReadyCheck(command.args.ready_check);
       if (readyCheck === null) return errorOutcome('unknown', 'bridge: ready_check needs selector, until and optional text');
-      const problems = (action === 'click' || action === 'submit' || action === 'press') && command.expects_output_keys.includes('problem');
-      const sendWatch = action === 'click' && typeof command.args.send_watch_ms === 'number'
+      const inlineCheck = readReadyCheck(command.args.inline_check);
+      if (inlineCheck === null) return errorOutcome('unknown', 'bridge: inline_check needs selector, until and optional text');
+      const formGesture = action === 'click' || action === 'press';
+      const formAction = formGesture || action === 'submit';
+      const asksForPage = command.expects_output_keys.includes('page');
+      const asksForTabs = command.expects_output_keys.includes('opened_tabs');
+      const asksForDestinationTab = command.expects_output_keys.includes('destination_tab')
+        && (action === 'click' && !clickButton && !clickModifiers
+          || action === 'press' && press?.key === 'Enter');
+      const formAcknowledgement = formAction && (action === 'submit' || command.expects_output_keys.includes('sent')
+        || command.expects_output_keys.includes('submit_attempted'));
+      const problems = formAction && command.expects_output_keys.includes('problem');
+      const sendWatch = formGesture && typeof command.args.send_watch_ms === 'number'
         && Number.isFinite(command.args.send_watch_ms)
         ? Math.max(0, Math.min(BRIDGE_WATCH_MAX_MS, command.args.send_watch_ms)) : undefined;
-      const prepare = problems || sendWatch !== undefined;
+      const prepare = problems || action === 'click' && sendWatch !== undefined;
       const combined = prepare && readyCheck === undefined;
       const keeps = command.expects_output_keys.includes(BRIDGE_ACTED_ON_KEY);
+      const focusToken = action === 'press' && request.scope.selector === ':focus' && api.listFrames
+        ? crypto.randomUUID() : undefined;
+      const navigationToken = formAction && api.listFrames && api.pageAfterClick && (asksForPage || formAcknowledgement || asksForDestinationTab)
+        ? focusToken ?? crypto.randomUUID() : undefined;
+      const interactionToken = focusToken ?? navigationToken;
+      const describeInteraction = navigationToken ? [combined ? PAGE_MESSAGE_RULES : null, focusToken ?? null, navigationToken]
+        : focusToken ? [combined ? PAGE_MESSAGE_RULES : null, focusToken] : combined ? [PAGE_MESSAGE_RULES] : [];
       const probe = await byRef(api, document, navigationGuard ? undefined : request.scope.ref, true, cancel,
-        () => runInDocument(api, document, describePageElement, [request.scope, null, keeps ? SELECTOR_RULES : null,
-          ...(combined ? [PAGE_MESSAGE_RULES] : [])]));
+        () => runInDocument(api, document, describePageElement, [request.scope, null, keeps ? SELECTOR_RULES : null, ...describeInteraction]));
       if (!probe || probe.document_id !== document.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
       const found = describeOutcome(probe.result, document,
         { pattern: command.target_domain_pattern, blockedMessage: 'The owner client cannot be automated.' });
@@ -1101,15 +1310,71 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       const stable = keeps ? { acted_on: actedOn(found.outputs!) } : {};
       const reportFocus = press?.key === 'Tab' && command.expects_output_keys.includes('focused');
       const reportSelection = command.expects_output_keys.includes('selected_text');
+      const url = found.outputs!.url as string;
+      const focusSource = typeof found.outputs!.focus_source_url === 'string' ? found.outputs!.focus_source_url : undefined;
+      const inlineFrameUrl = typeof found.outputs!.inline_frame_url === 'string' ? found.outputs!.inline_frame_url : undefined;
+      const observedUrl = inlineFrameUrl ?? url;
+      const dispatchUrl = focusSource ?? url;
+      const fieldAddress = inlineFrameUrl && interactionToken ? { url: dispatchUrl, frame_token: interactionToken } : url;
       // Slice R — a handle can name a frame, whose site is its own: nothing is typed or clicked in a
       // document on a listed site.
-      const listedHere = siteRefusal(String(found.outputs!.url), blocked);
+      const listedHere = siteRefusal(dispatchUrl, blocked) ?? siteRefusal(url, blocked);
       if (listedHere) return listedHere;
       if (cancel.signalled) return cancelled();
+      let observedDocument = document;
+      let focusedFrame: PageFrame | undefined;
+      let outerTab: PageFrame | undefined;
+      let inlineOwner: PageFrame | undefined;
+      let inlineAncestors: PageFrame[] | undefined;
+      let frames: PageFrame[] | undefined;
+      if (focusSource !== undefined) {
+        if (!interactionToken || !api.listFrames || !isPatternWithinGrantedOrigins(focusSource, [command.target_domain_pattern])) {
+          return errorOutcome('tab_navigation_blocked', 'The focused frame could not be bound on a site this step may use.');
+        }
+        frames = await api.listFrames(document.tab_id, interactionToken).catch(() => []);
+        const source = frames.find(frame => frame.document_id === document.document_id && frame.url === focusSource);
+        const focused = frames.filter(frame => frame.action_target);
+        const frame = focused.length === 1 ? focused[0] : undefined;
+        if (!source || !frame || frame.frame_id <= 0 || frame.url !== observedUrl || !frame.path.startsWith(source.path + '.')) {
+          return errorOutcome('selector_not_found', 'The target frame changed or could not be confirmed. The action was not sent.');
+        }
+        if (inlineFrameUrl) {
+          const ancestors = frames.filter(candidate => frame.path.startsWith(candidate.path + '.'))
+            .sort((a, b) => b.path.length - a.path.length);
+          inlineOwner = ancestors.find(candidate => /^https?:/i.test(candidate.url));
+          if (inlineOwner?.url !== url) {
+            return errorOutcome('selector_not_found', 'The inline frame’s owning page could not be confirmed. The action was not sent.');
+          }
+          const ownerPath = inlineOwner.path;
+          inlineAncestors = ancestors.filter(candidate => candidate.frame_id > 0
+            && (candidate.path === ownerPath || candidate.path.startsWith(ownerPath + '.')));
+        }
+        focusedFrame = frame;
+        outerTab = frames.find(frame => frame.frame_id === 0);
+        observedDocument = { tab_id: document.tab_id, document_id: frame.document_id };
+        if (cancel.signalled) return cancelled();
+      }
+      let navigation: FrameNavigationWatch | undefined;
+      if (navigationToken && api.listFrames && found.outputs!.observes_frame_navigation === true) {
+        frames ??= await api.listFrames(document.tab_id, navigationToken).catch(() => []);
+        const allowed = frames.filter(frame => {
+          const address = frame === focusedFrame && inlineFrameUrl ? url : frame.navigation_owner_url ?? frame.url;
+          return !siteRefusal(address, blocked) && isPatternWithinGrantedOrigins(address, [command.target_domain_pattern]);
+        });
+        const source = allowed.find(frame => frame.document_id === observedDocument.document_id && frame.url === observedUrl);
+        const hosts = allowed.filter(frame => frame.navigation_host);
+        const host = hosts.length === 1 ? hosts[0] : undefined;
+        if (source && host && (source === host || source.path.startsWith(host.path + '.'))) {
+          const destinations = allowed.flatMap(frame => frame.navigation_slot !== undefined && frame.frame_id > 0
+            && frame !== source && frame.path.startsWith(host.path + '.')
+            ? [{ slot: frame.navigation_slot, frame_id: frame.frame_id, document_id: frame.document_id, url: frame.url }] : []);
+          navigation = { token: navigationToken, host_document: host.document_id, destinations };
+        }
+        if (cancel.signalled) return cancelled();
+      }
       // Then the write, at the address just read, so a move in between refuses
       // it. ⚠ A refused write is uncertain, not failed: a click that navigates
       // can take the injection's answer with it.
-      const url = found.outputs!.url as string;
       if (navigationGuard && url !== navigationGuard.before_url) return errorOutcome('selector_not_found', PAGE_CHANGED);
       // Chrome passes arguments as JSON: an undefined ref would arrive as null.
       const ref = request.scope.ref === undefined ? [] : [request.scope.ref];
@@ -1132,132 +1397,306 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       // is told from one already there; and whether a click sends a form, so it is watched as a
       // sent form is. Asked only by a server that wants either.
       let readyAfter: PageWaitCheck | undefined;
-      if (readyCheck && action !== 'fill') {
-        const probe = await runInDocument(api, document, checkPageElement, [readyCheck]);
-        const read = probe?.document_id === document.document_id ? waitCheckOutcome(probe.result) : undefined;
+      const watchCheck = inlineOwner ? inlineCheck ?? readyCheck : readyCheck;
+      if (watchCheck && action !== 'fill') {
+        const probe = await runInDocument(api, observedDocument, checkPageElement, [watchCheck]);
+        const read = probe?.document_id === observedDocument.document_id ? waitCheckOutcome(probe.result) : undefined;
         // A pre-existing success condition cannot shorten the navigation watch.
-        if (read && !('error' in read) && read.url === url && !read.met) readyAfter = readyCheck;
+        if (read && !('error' in read) && read.url === observedUrl && !read.met) readyAfter = watchCheck;
       }
       // An explicit readiness probe keeps the old ordering: its read runs
       // before the error baseline is captured. Ordinary commands fuse both.
       let preparation = found.outputs!;
       if (prepare && !combined) {
-        const prepared = await byRef(api, document, navigationGuard ? undefined : request.scope.ref, true, cancel,
-          () => runInDocument(api, document, describePageElement, [request.scope, url, null, PAGE_MESSAGE_RULES]));
-        if (!prepared || prepared.document_id !== document.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
-        const read = describeOutcome(prepared.result, document,
-          { pattern: command.target_domain_pattern, blockedMessage: 'The owner client cannot be automated.' });
+        const prepared = inlineFrameUrl && interactionToken
+          ? await runInDocument(api, observedDocument, describePageElement,
+            [{ frame_token: interactionToken }, inlineFrameUrl, null, PAGE_MESSAGE_RULES])
+          : await byRef(api, observedDocument, navigationGuard ? undefined : request.scope.ref, true, cancel,
+          () => runInDocument(api, observedDocument, describePageElement, [request.scope, url, null, PAGE_MESSAGE_RULES]));
+        if (!prepared || prepared.document_id !== observedDocument.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
+        const read = describeOutcome(prepared.result, observedDocument,
+          { ...(inlineFrameUrl ? {} : { pattern: command.target_domain_pattern }), blockedMessage: 'The owner client cannot be automated.' });
         if (read.status !== 'ok') return read;
+        if (inlineFrameUrl && read.outputs?.url !== inlineFrameUrl) return errorOutcome('selector_not_found', PAGE_CHANGED);
         preparation = read.outputs!;
       }
       if (prepare && (typeof preparation.prepared_sends !== 'boolean'
         || preparation.prepared_unsent !== undefined && preparation.prepared_sends !== false)) {
         return errorOutcome('unknown', 'bridge: the action preparation returned no consistent form-send facts');
       }
-      const sends = preparation.prepared_sends === true;
-      /** A send button on a form the browser will not send, and why: the click sends nothing. */
-      const unsent = action === 'click' && typeof preparation.prepared_unsent === 'string'
-        ? preparation.prepared_unsent : undefined;
+      const preparedSend = action === 'click' && clickButton === undefined && preparation.prepared_sends === true;
       const typesFirst = action === 'submit' && value !== null;
       // D-347 follow-up 18 — a click waits for what covers its element to go (`clickPageElement`), out of the
       // command's budget: what is left of it after the wait is the watch's below.
-      const begun = typeof downloadWait === 'number' ? started : Date.now();
+      const begun = typeof downloadWait === 'number' || focusedFrame || navigation ? started : Date.now();
       const clickBudget = command.timeout_ms - (Date.now() - begun) - (typeof downloadWait === 'number' ? downloadWait : 0);
       if (typeof downloadWait === 'number' && clickBudget < 6_000) {
         return errorOutcome('unknown', 'The command ran out of time for the requested download wait before clicking.');
       }
       const clickWait = Math.max(0, Math.min(BRIDGE_CLICK_WAIT_MS, clickBudget - 15_000));
       if (cancel.signalled) return cancelled();
-      const ran = await byRef(api, document, navigationGuard || clickPoint || clickModifiers ? undefined : request.scope.ref, true, cancel, () => action === 'click'
-        ? runInDocument(api, document, clickPageElement, [selector, url, request.scope.ref ?? null, clickWait,
-          ...(clickCount === 2 || clickPoint || clickModifiers ? [null, rowTexts, rowCard, capturesDownload ? BRIDGE_FILE_MAX_BYTES : null,
-            downloadWait ?? null, capturesDownloadSet ? BRIDGE_UPLOAD_MAX_FILES : null, clickCount ?? null,
-            ...(clickModifiers ? [clickPoint ?? null, clickModifiers] : clickPoint ? [clickPoint] : [])]
-            : capturesDownload ? [navigationGuard?.after_url ?? null, rowTexts, rowCard, BRIDGE_FILE_MAX_BYTES,
-            ...(downloadWait !== undefined || capturesDownloadSet ? [downloadWait ?? null] : []),
-            ...(capturesDownloadSet ? [BRIDGE_UPLOAD_MAX_FILES] : [])]
-            : [...(navigationGuard ? [navigationGuard.after_url] : rowTexts !== null ? [null] : []),
-              ...(rowTexts !== null ? [rowTexts, rowCard] : [])])])
-        : action === 'press'
-          ? runInDocument(api, document, pressPageKey, [selector, url, request.scope.ref ?? null, press,
-            ...(reportSelection || reportFocus
-              ? [capturesDownload ? BRIDGE_FILE_MAX_BYTES : null, capturesDownloadSet ? BRIDGE_UPLOAD_MAX_FILES : null,
-                reportSelection ? BRIDGE_INSPECT_MAX_VALUE_CHARS : null, ...(reportFocus ? [true] : [])]
-              : capturesDownload ? [BRIDGE_FILE_MAX_BYTES, ...(capturesDownloadSet ? [BRIDGE_UPLOAD_MAX_FILES] : [])] : [])])
-        : action === 'submit' && !typesFirst
-          ? runInDocument(api, document, submitPageForm, [selector, url, request.scope.ref ?? null])
-          // Typing, and typing then sending in the same script (slice J).
-          : runInDocument(api, document, fillPageField,
-            pastes ? [selector, value, url, request.scope.ref ?? null, null, rowTexts, rowCard, 'paste']
-              : typesFirst ? [selector, value, url, request.scope.ref ?? null, true, ...(rowTexts !== null ? [rowTexts, rowCard] : [])]
-              : rowTexts !== null ? [selector, value, url, request.scope.ref ?? null, null, rowTexts, rowCard] : [selector, value, url, ...ref]));
-      if (!ran || ran.document_id !== document.document_id) return uncertain();
-      let answer = ran.result;
-      if (answer && typeof answer === 'object' && Object.hasOwn(answer, 'linked_download')) {
-        const linked = (answer as { linked_download?: unknown }).linked_download;
-        if (action !== 'click' || downloadWait === undefined || Object.keys(answer).length !== 1
-          || typeof linked !== 'string') return uncertain();
-        let address: URL;
-        try {
-          address = new URL(linked);
-          if (!/^https?:$/.test(address.protocol) || address.username || address.password
-            || address.origin !== new URL(url).origin) return uncertain();
-        } catch { return uncertain(); }
-        const saved = await executeOne('download_file', { ...command, action: 'download_file',
-          args: { page: formatPageHandle(document), address: address.href, expected_url: url, max_bytes: BRIDGE_FILE_MAX_BYTES } }, cancel);
-        const file = saved.outputs;
-        answer = { outputs: { clicked: true, generated_download: saved.status === 'ok' && file
-          ? { filename: file.filename, mime_type: file.mime_type, size: file.size, data: file.data }
-          : { failure: cancel.signalled ? 'interrupted' : 'unreadable' } } };
+      const scrollbarModifiers = !clickModifiers?.length || clickModifiers.length === 1 && clickModifiers[0] === 'Shift';
+      if (clickPoint && !clickButton && clickCount === undefined && scrollbarModifiers && downloadWait === undefined) {
+        const prepared = await runInDocument(api, document, preparePageScrollbars, [url], { immediate: true });
+        if (prepared?.document_id !== document.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
+        if (cancel.signalled) return cancelled();
       }
-      const answered = fieldOutcome(answer, named, action, errorOutcome('selector_not_found', PAGE_CHANGED), capturesDownload, pastes);
-      const done = answered.status === 'ok'
-        ? { ...answered, outputs: { ...(typesFirst ? { filled: true } : {}), ...answered.outputs, ...stable } } : answered;
-      if (done.status !== 'ok' || cancel.signalled) return done;
-      const challenge = command.expects_output_keys.includes('challenge');
-      // Slice J — typing leaves the page where it was: whether it now shows a CAPTCHA nobody has
-      // solved, asked of the same document. No answer is no reason to stop.
-      if (action === 'fill') {
-        if (!challenge) return done;
-        const asked = await runInDocument(api, document, pageChallenge, []);
-        return asked !== null && asked.document_id === document.document_id && typeof asked.result === 'string'
-          ? { ...done, outputs: { ...done.outputs, challenge: asked.result } } : done;
+      const rootFrame = frames?.find(frame => frame.frame_id === 0);
+      const rootDocument = rootFrame?.document_id ?? (probe.frame_id === 0 ? probe.document_id : undefined);
+      const formReceipt: { destination?: FormDestination; popupDeadline?: number; confirmed: boolean;
+        root?: { page: string; url: string } } = { confirmed: false };
+      let topFormNavigation: ReturnType<typeof runInDocument> | undefined;
+      let topFormStartedAt: number | undefined;
+      let topFormPending: TopFormNavigationReceipt | undefined;
+      const redirected = new Set<string>();
+      const popupReceipts = new Set<number>();
+      const formUnconfirmed = (outcome: ActionExecutorOutcome, key: 'submit_attempted' | 'form_navigation_local',
+        message: string, problem?: string): ActionExecutorOutcome => {
+        if (action === 'submit' && !command.expects_output_keys.includes(key)) return errorOutcome('delivery_uncertain', message, named);
+        const outputs = { ...outcome.outputs };
+        delete outputs.sent;
+        delete outputs.submitted;
+        if (command.expects_output_keys.includes(key)) outputs[key] = true;
+        if (problem && command.expects_output_keys.includes('problem')) outputs.problem = problem;
+        return { ...outcome, outputs };
+      };
+      const perform = async (beginObserving?: () => void): Promise<ActionExecutorOutcome> => {
+        if (navigation) {
+          if (formAcknowledgement && found.outputs!.observes_form === true
+            && navigation.host_document === rootDocument && rootDocument !== observedDocument.document_id) {
+            const witnessWait = Math.min(clickWait + BRIDGE_CLICK_SETTLE_MS + 500, command.timeout_ms - (Date.now() - begun));
+            if (witnessWait > 0) {
+              topFormNavigation = runInDocument(api, { tab_id: document.tab_id, document_id: rootDocument },
+                waitForTopFormNavigation, [navigation.token, witnessWait], { immediate: true });
+            }
+          }
+          const armed = await runInDocument(api, observedDocument, armFrameNavigation, [navigation.token]).catch(() => null);
+          if (armed?.document_id !== observedDocument.document_id || armed.result !== true) {
+            navigation = undefined;
+            topFormNavigation = undefined;
+          }
+          if (cancel.signalled) return cancelled();
+        }
+        if (topFormNavigation) topFormStartedAt = performance.timeOrigin + performance.now();
+        beginObserving?.();
+        const ran = await byRef(api, document, navigationGuard || clickPoint || clickModifiers || clickButton ? undefined : request.scope.ref, true, cancel, () => action === 'click'
+          ? runInDocument(api, document, clickPageElement, [selector, fieldAddress, request.scope.ref ?? null, clickWait,
+            ...(clickButton ? [null, rowTexts, rowCard, null, null, null, null, clickPoint ?? null, null, null, clickButton]
+              : clickCount !== undefined || clickPoint || clickModifiers ? [null, rowTexts, rowCard, capturesDownload ? BRIDGE_FILE_MAX_BYTES : null,
+              downloadWait ?? null, capturesDownloadSet ? BRIDGE_UPLOAD_MAX_FILES : null, clickCount ?? null,
+              ...(clickModifiers ? [clickPoint ?? null, clickModifiers] : clickPoint ? [clickPoint] : [])]
+              : capturesDownload ? [navigationGuard?.after_url ?? null, rowTexts, rowCard, BRIDGE_FILE_MAX_BYTES,
+              ...(downloadWait !== undefined || capturesDownloadSet ? [downloadWait ?? null] : []),
+              ...(capturesDownloadSet ? [BRIDGE_UPLOAD_MAX_FILES] : [])]
+              : [...(navigationGuard ? [navigationGuard.after_url] : rowTexts !== null ? [null] : []),
+                ...(rowTexts !== null ? [rowTexts, rowCard] : [])])])
+          : action === 'press'
+            ? runInDocument(api, document, pressPageKey, [selector, dispatchUrl, request.scope.ref ?? null, press,
+              ...(reportSelection || reportFocus || focusedFrame
+                ? [capturesDownload ? BRIDGE_FILE_MAX_BYTES : null, capturesDownloadSet ? BRIDGE_UPLOAD_MAX_FILES : null,
+                  reportSelection ? BRIDGE_INSPECT_MAX_VALUE_CHARS : null,
+                  ...(focusedFrame ? [reportFocus, interactionToken] : reportFocus ? [true] : [])]
+                : capturesDownload ? [BRIDGE_FILE_MAX_BYTES, ...(capturesDownloadSet ? [BRIDGE_UPLOAD_MAX_FILES] : [])] : [])])
+          : action === 'submit' && !typesFirst
+            ? runInDocument(api, document, submitPageForm, [selector, fieldAddress, request.scope.ref ?? null])
+            // Typing, and typing then sending in the same script (slice J).
+            : runInDocument(api, document, fillPageField,
+              pastes ? [selector, value, url, request.scope.ref ?? null, null, rowTexts, rowCard, 'paste']
+                : typesFirst ? [selector, value, fieldAddress, request.scope.ref ?? null, true, ...(rowTexts !== null ? [rowTexts, rowCard] : [])]
+                : rowTexts !== null ? [selector, value, url, request.scope.ref ?? null, null, rowTexts, rowCard] : [selector, value, url, ...ref]));
+        if (!ran || ran.document_id !== document.document_id) return uncertain();
+        let answer = ran.result;
+        if (answer && typeof answer === 'object' && Object.hasOwn(answer, 'auxiliary_link')) {
+          if (Object.keys(answer).length !== 1) return uncertain();
+          const opened = await openAuxiliaryLink((answer as { auxiliary_link: unknown }).auxiliary_link);
+          if (opened.status !== 'ok') return opened;
+          answer = { outputs: opened.outputs };
+        }
+        if (answer && typeof answer === 'object' && Object.hasOwn(answer, 'linked_download')) {
+          const linked = (answer as { linked_download?: unknown }).linked_download;
+          if (action !== 'click' || downloadWait === undefined || Object.keys(answer).length !== 1
+            || typeof linked !== 'string') return uncertain();
+          let address: URL;
+          try {
+            address = new URL(linked);
+            if (!/^https?:$/.test(address.protocol) || address.username || address.password
+              || address.origin !== new URL(url).origin) return uncertain();
+          } catch { return uncertain(); }
+          const saved = await executeOne('download_file', { ...command, action: 'download_file',
+            args: { page: formatPageHandle(document), address: address.href, expected_url: url, max_bytes: BRIDGE_FILE_MAX_BYTES } }, cancel);
+          const file = saved.outputs;
+          answer = { outputs: { clicked: true, generated_download: saved.status === 'ok' && file
+            ? { filename: file.filename, mime_type: file.mime_type, size: file.size, data: file.data }
+            : { failure: cancel.signalled ? 'interrupted' : 'unreadable' } } };
+        }
+        const answered = fieldOutcome(answer, named, action, errorOutcome('selector_not_found', PAGE_CHANGED), capturesDownload, pastes);
+        const destination = answered.outputs?.form_destination;
+        if (formAcknowledgement && isFormDestination(destination)) {
+          formReceipt.destination = destination;
+          formReceipt.popupDeadline = performance.timeOrigin + performance.now() + FORM_OUTCOME_OBSERVATION_MS;
+          // A covered control can wait longer than the first observation window.
+          if (destination.kind === 'top' || destination.kind === 'named') beginObserving?.();
+        }
+        const dialogReceipt = answered.outputs?.form_dialog_closed === true;
+        const useAttempt = action === 'submit' && dialogReceipt && !command.expects_output_keys.includes('form_dialog_closed');
+        if (action === 'submit' && (answered.outputs?.submit_attempted === true || useAttempt)
+          && !command.expects_output_keys.includes('submit_attempted')) {
+          if (useAttempt) return errorOutcome('delivery_uncertain', 'The form closed its dialog in the browser.', named);
+          return errorOutcome('delivery_uncertain', 'The browser did not confirm form submission. Inspect the page before repeating the action.', named);
+        }
+        const formActivated = formGesture && (answered.outputs?.sent === true || answered.outputs?.submit_attempted === true);
+        const observed = formAction && answered.outputs
+          ? formEvidenceFor({ ...answered.outputs, ...(useAttempt ? { submit_attempted: true } : {}) }, command.expects_output_keys)
+          : answered.outputs;
+        const done: ActionExecutorOutcome = answered.status === 'ok'
+          ? { ...answered, outputs: { ...(typesFirst ? { filled: true } : {}), ...observed, ...stable } } : answered;
+        if (done.status !== 'ok' || cancel.signalled) return done;
+        const formOutcomeWatch = answered.outputs?.form_outcome_watch;
+        const actionFinishedAt = Date.now();
+        const reconcileFormOutcome = async (outcome: ActionExecutorOutcome): Promise<ActionExecutorOutcome> => {
+          if (typeof formOutcomeWatch !== 'number' || !outcome.outputs || cancel.signalled) return outcome;
+          // Navigation and policy evidence can arrive after the default. Give it
+          // a short observation window if the page watch did not provide one.
+          const elapsed = Date.now() - actionFinishedAt;
+          const wait = Math.min(FORM_OUTCOME_OBSERVATION_MS - elapsed, command.timeout_ms - (Date.now() - begun) - 500);
+          if (outcome.outputs.moved !== true && wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+          if (cancel.signalled) return outcome;
+          const read = await runInDocument(api, document, readPageFormOutcome, [formOutcomeWatch], { immediate: true });
+          const result = read?.document_id === document.document_id ? read.result : undefined;
+          if (result === 'started') formReceipt.confirmed = true;
+          if (result !== 'blocked' && result !== 'attempted' && result !== 'local') return outcome;
+          delete formReceipt.destination;
+          const acceptedKey = result === 'local' && command.expects_output_keys.includes('form_navigation_local')
+            ? 'form_navigation_local' : 'submit_attempted';
+          const problem = result === 'blocked' ? "The site's Content Security Policy blocked the form submission." : undefined;
+          return formUnconfirmed(outcome, acceptedKey, problem ?? (result === 'local'
+            ? 'The form navigation continued in the same document.'
+            : 'The browser interrupted the form navigation. Inspect the page before repeating the action.'), problem);
+        };
+        const challenge = command.expects_output_keys.includes('challenge');
+        // Slice J — typing leaves the page where it was: whether it now shows a CAPTCHA nobody has
+        // solved, asked of the same document. No answer is no reason to stop.
+        if (action === 'fill') {
+          if (!challenge) return done;
+          const asked = await runInDocument(api, document, pageChallenge, []);
+          return asked !== null && asked.document_id === document.document_id && typeof asked.result === 'string'
+            ? { ...done, outputs: { ...done.outputs, challenge: asked.result } } : done;
+        }
+        const formProblem = formAction && typeof done.outputs?.problem === 'string' ? { problem: done.outputs.problem } : {};
+        // 2026-11-04 — a click, and a form sent (slice J), also answer the page their tab shows
+        // once it settles, when the server asked for it: a new handle when they loaded a new page.
+        // Nothing more is clicked.
+        const receiver = formReceipt.destination;
+        if (!api.pageAfterClick || !asksForPage && (!receiver || receiver.kind === 'tab')) {
+          return reconcileFormOutcome({ ...done, outputs: { ...done.outputs, ...formProblem } });
+        }
+        const list = blocked ?? [];
+        // Sites can cancel the default and still handle the submit. Keep the response
+        // watch for the activation and for a prepared click, within the command's budget.
+        const budget = Math.max(0, command.timeout_ms - (Date.now() - begun) - 3_000);
+        const watch = typeof command.args.watch_ms === 'number' && Number.isFinite(command.args.watch_ms)
+          ? Math.max(0, Math.min(BRIDGE_WATCH_MAX_MS, command.args.watch_ms)) : BRIDGE_CLICK_SETTLE_MS;
+        const settleMs = Math.min((preparedSend || formActivated) && sendWatch !== undefined ? Math.max(watch, sendWatch) : watch, budget);
+        const formCommit: ActionPageBefore['noteFormCommit'] = receiver && receiver.kind !== 'tab' ? (url, frame, documentId) => {
+          const matchesReceiver = frame === 0 ? receiver.kind !== 'parent' && rootDocument !== undefined
+            && documentId !== rootDocument : receiver.kind !== 'top';
+          if (!matchesReceiver) return;
+          if (frame === 0) formReceipt.root = { page: formatPageHandle({ tab_id: document.tab_id, document_id: documentId }), url };
+          formReceipt.confirmed ||= matchesFormRoute(receiver, url);
+        } : undefined;
+        let after = await api.pageAfterClick(document.tab_id, { url: observedUrl, page: formatPageHandle(observedDocument), ...frameOf(focusedFrame ?? probe),
+          ...(inlineOwner ? { inline_owner: inlineOwner, ancestors: inlineAncestors } : {}),
+          ...(navigation ? { navigation } : {}), ...(formCommit ? { noteFormCommit: formCommit } : {}) },
+          command.target_domain_pattern, {
+            settleMs,
+            loadMs: Math.max(0, Math.min(BRIDGE_CLICK_LOAD_MAX_MS, budget - settleMs)),
+          }, (address) => isOnBlockedSite(address, list), {
+            challenge,
+            ...(command.args.dom_ready === true ? { domReady: true } : {}),
+            ...(readyAfter !== undefined ? { ready: readyAfter } : {}),
+            ...(problems ? { problems: PAGE_MESSAGE_RULES } : {}),
+            ...(fail !== undefined && command.expects_output_keys.includes('failed') ? { fail } : {}),
+          });
+        if (after === undefined) return reconcileFormOutcome({ ...done, outputs: { ...done.outputs, ...formProblem } });
+        let frameReady = false;
+        if (inlineOwner && inlineFrameUrl && !after.moved && watchCheck && command.expects_output_keys.includes('frame_ready')) {
+          const read = await runInDocument(api, observedDocument, checkPageElement, [watchCheck, inlineFrameUrl]).catch(() => null);
+          const ready = read?.document_id === observedDocument.document_id ? waitCheckOutcome(read.result) : undefined;
+          if (ready && !('error' in ready) && ready.met && ready.url === inlineFrameUrl) {
+            const owner = await runInDocument(api, { tab_id: document.tab_id, document_id: inlineOwner.document_id },
+              pageIdentity, [false, true]).catch(() => null);
+            const identity = owner?.result as { url?: unknown } | undefined;
+            frameReady = owner?.document_id === inlineOwner.document_id && identity?.url === inlineOwner.url;
+          }
+        }
+        if (focusedFrame && after.moved && outerTab && after.url === outerTab.url
+          && after.page === formatPageHandle({ tab_id: document.tab_id, document_id: outerTab.document_id })) {
+          // The iframe went away or cannot be read. The unchanged tab cannot answer for it.
+          after = { moved: true };
+        } else if (focusedFrame && !after.moved && (inlineFrameUrl || press?.key === 'Tab')) {
+          // An inline document still belongs to its outer page's view. Tab can cross frames.
+          after = { ...after, page: formatPageHandle(document), url: dispatchUrl, title: String(found.outputs!.focus_source_title ?? '') };
+        }
+        // Only what the server asked for: an older one refuses a key it does not know. Why the form
+        // was not sent says more than anything the watch saw.
+        const wanted = Object.fromEntries(Object.entries(after).filter(([key]) => command.expects_output_keys.includes(key)));
+        const outputs: Record<string, unknown> = { ...done.outputs, ...wanted, ...formProblem, ...(frameReady ? { frame_ready: true } : {}) };
+        if (wanted.moved === true) delete outputs.focused;
+        return reconcileFormOutcome({ ...done, outputs });
+      };
+      const redirectWatch: FormRedirectWatch | undefined = formAcknowledgement && found.outputs!.observes_form === true ? {
+        popup: { sourceUrl: observedUrl, token: navigationToken, requestDeadline: () => formReceipt.popupDeadline },
+        ...(rootFrame && rootFrame.document_id !== observedDocument.document_id
+          ? { source: { url: rootFrame.url, committed: () => formReceipt.root,
+            pending: (url: string, observedAt: number) => { topFormPending = { url, observedAt }; } } } : {}),
+        matches: (tab, url, reused) => {
+          const receiver = formReceipt.destination;
+          if (!receiver || formReceipt.confirmed || !matchesFormRoute(receiver, url)) return false;
+          return receiver.kind === 'named' || !reused && receiver.kind === (tab === document.tab_id ? 'top' : 'tab');
+        },
+        confirm: page => { redirected.add(page); },
+        confirmPopup: tab => { popupReceipts.add(tab); },
+      } : undefined;
+      const popupWatch: PopupDestinationWatch | undefined = asksForDestinationTab && navigation && navigationToken
+        && found.outputs!.observes_named_link === true
+        ? { kind: 'link', popup: { sourceUrl: observedUrl, token: navigationToken }, deadline: begun + command.timeout_ms - 3_000,
+          ...(redirectWatch ? { form: redirectWatch } : {}) } : redirectWatch;
+      let outcome = api.withOpenedTabs && action !== 'fill' && (asksForTabs || formAcknowledgement || popupWatch)
+        ? await api.withOpenedTabs(document.tab_id, command.target_domain_pattern, address => isOnBlockedSite(address, blocked ?? []),
+          perform, cancel, ...(popupWatch ? [popupWatch] : []))
+        : await perform();
+      const tabs = outcome.outputs?.opened_tabs;
+      if (!asksForTabs && outcome.outputs && tabs !== undefined) {
+        const { opened_tabs: _observed, ...outputs } = outcome.outputs;
+        outcome = { ...outcome, outputs };
       }
-      // Slice K — a click on a form's send button sent the form, or the browser would not send it.
-      const sent = { ...(action === 'click' && sends && command.expects_output_keys.includes('sent') ? { sent: true } : {}),
-        ...(unsent !== undefined && problems ? { problem: unsent } : {}) };
-      // 2026-11-04 — a click, and a form sent (slice J), also answer the page their tab shows
-      // once it settles, when the server asked for it: a new handle when they loaded a new page.
-      // Nothing more is clicked.
-      if (!api.pageAfterClick || !command.expects_output_keys.includes('page')) {
-        return { ...done, outputs: { ...done.outputs, ...sent } };
+      const receiver = formReceipt.destination;
+      if (!receiver || formReceipt.confirmed || outcome.status !== 'ok') return outcome;
+      const confirmedTabs = receiver.kind === 'tab' || receiver.kind === 'named' ? popupReceipts.size
+        + (Array.isArray(tabs) ? tabs.filter(tab => matchesFormRoute(receiver, tab?.url) || redirected.has(tab?.page)).length : 0) : 0;
+      const root = formReceipt.root;
+      let confirmedRoot = root !== undefined && redirected.has(root.page);
+      if (!confirmedRoot && root && topFormNavigation && topFormStartedAt !== undefined && !cancel.signalled) {
+        const witness = await Promise.race([topFormNavigation, new Promise<null>(resolve => setTimeout(() => resolve(null), 120))]);
+        const proof = witness?.result as Partial<TopFormNavigationReceipt> | null | undefined;
+        const committed = parsePageHandle(root.page);
+        if (witness?.document_id === rootDocument && committed && proof && typeof proof.observedAt === 'number'
+          && Number.isFinite(proof.observedAt) && proof.observedAt >= Math.floor(topFormStartedAt)
+          && typeof proof.url === 'string' && matchesFormRoute(receiver, proof.url)
+          && isPatternWithinGrantedOrigins(proof.url, [command.target_domain_pattern]) && !siteRefusal(proof.url, blocked)
+          && !cancel.signalled) {
+          // A pending address sampled by the worker can bound the start when Chrome's
+          // browser process starts navigating after the trusted renderer event.
+          const observedAt = topFormPending?.url === proof.url
+            ? Math.max(proof.observedAt, topFormPending.observedAt) : proof.observedAt;
+          const verified = await runInDocument(api, committed, committedFormNavigation,
+            [root.url, topFormStartedAt, observedAt, false], { immediate: true });
+          confirmedRoot = verified?.document_id === committed.document_id && verified.result === true && !cancel.signalled;
+        }
       }
-      const list = blocked ?? [];
-      // Slice J — a sign-in form may move on only once its site has answered: the server asks
-      // for a longer watch when its check depends on it, and (slice K) for a click that turns out
-      // to send a form. All of it inside the command's budget.
-      const budget = Math.max(0, command.timeout_ms - (Date.now() - begun) - 3_000);
-      const watch = typeof command.args.watch_ms === 'number' && Number.isFinite(command.args.watch_ms)
-        ? Math.max(0, Math.min(BRIDGE_WATCH_MAX_MS, command.args.watch_ms)) : BRIDGE_CLICK_SETTLE_MS;
-      const settleMs = Math.min(sends && sendWatch !== undefined ? Math.max(watch, sendWatch) : watch, budget);
-      const after = await api.pageAfterClick(document.tab_id, { url, page: formatPageHandle(document), ...frameOf(probe) },
-        command.target_domain_pattern, {
-          settleMs,
-          loadMs: Math.max(0, Math.min(BRIDGE_CLICK_LOAD_MAX_MS, budget - settleMs)),
-        }, (address) => isOnBlockedSite(address, list), {
-          challenge,
-          ...(command.args.dom_ready === true ? { domReady: true } : {}),
-          ...(readyAfter !== undefined ? { ready: readyAfter } : {}),
-          ...(problems ? { problems: PAGE_MESSAGE_RULES } : {}),
-          ...(fail !== undefined && command.expects_output_keys.includes('failed') ? { fail } : {}),
-        });
-      if (after === undefined) return { ...done, outputs: { ...done.outputs, ...sent } };
-      // Only what the server asked for: an older one refuses a key it does not know. Why the form
-      // was not sent says more than anything the watch saw.
-      const wanted = Object.fromEntries(Object.entries(after).filter(([key]) => command.expects_output_keys.includes(key)));
-      const outputs: Record<string, unknown> = { ...done.outputs, ...wanted, ...sent };
-      if (wanted.moved === true) delete outputs.focused;
-      return { ...done, outputs };
+      if (confirmedTabs + Number(confirmedRoot) === 1) return outcome;
+      return formUnconfirmed(outcome, 'submit_attempted',
+        'The browser did not confirm the form destination. Inspect the page or list open tabs before repeating the action.');
     }
 
     // D-335 slice L — types into a field that suggests as you type, then picks the suggestion whose
@@ -1440,7 +1879,8 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
     // page handle names. All three need the handle: on a site pattern alone
     // they would act on whichever tab matched it, the fault of the older
     // `wait_for_selector`, `extract_table` and `screenshot` below.
-    if (action === 'wait_for_element' || action === 'read_table' || action === 'screenshot_page' || action === 'scroll') {
+    if (action === 'wait_for_element' || action === 'wait_for_playback' || action === 'read_table' || action === 'screenshot_page'
+      || action === 'capture_video_frame' || action === 'capture_video_frame_ocr' || action === 'seek_video_frame_ocr' || action === 'scroll') {
       const handle = parsePageHandle(command.args.page);
       if (!handle) {
         return errorOutcome('unknown', 'bridge: this needs the page handle that listing the tabs or opening a page answered');
@@ -1450,10 +1890,115 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       if (refused) return refused;
       if (cancel.signalled) return cancelled();
 
+      if (action === 'wait_for_playback') {
+        const { playback_seconds, timeout_ms, playback_players, ref, selector } = command.args;
+        const grouped = playback_players !== undefined;
+        const players = readBrowserPlaybackPlayers(grouped ? playback_players
+          : [{ ...(ref !== undefined ? { ref } : {}), ...(selector !== undefined ? { selector } : {}) }]);
+        if (!players || (grouped && (ref !== undefined || selector !== undefined))
+          || typeof playback_seconds !== 'number' || !Number.isFinite(playback_seconds) || playback_seconds <= 0
+          || typeof timeout_ms !== 'number' || !Number.isFinite(timeout_ms) || timeout_ms < 0) {
+          return errorOutcome('value_not_applied', 'Waiting for playback needs observed players and a positive playback threshold.');
+        }
+        const scope = { playback_players: players };
+        const wantsCheckpoint = command.expects_output_keys.includes('playback_checkpoint');
+        const watched = players.map((): { ref?: string; sourceEpoch?: number; ended?: 'changed' | 'unavailable';
+          checkpoint?: { interval: number; playback: BrowserPlaybackObservation } } => ({}));
+        const budget = Math.max(0, Math.min(BRIDGE_WAIT_MAX_MS, timeout_ms, command.timeout_ms - 2_000));
+        const began = Date.now();
+        let address: string | undefined;
+        for (;;) {
+          if (cancel.signalled) return cancelled();
+          const ran = address === undefined
+            ? await runInDocument(api, handle, inspectPage, [scope, PAGE_INSPECT_LIMITS], { immediate: true })
+            : await runInDocument(api, handle, readObservedPlayback, [players, address], { immediate: true });
+          if (cancel.signalled) return cancelled();
+          if (!ran || ran.document_id !== handle.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
+          const result = ran.result as Awaited<ReturnType<typeof inspectPage>> | null;
+          if (result && 'blocked' in result) return address === undefined
+            ? errorOutcome('tab_navigation_blocked', 'The owner client cannot be automated.')
+            : errorOutcome('selector_not_found', PAGE_CHANGED);
+          if (result && 'stale' in result) return errorOutcome('selector_not_found', PAGE_CHANGED);
+          const out = result && 'outputs' in result ? result.outputs : undefined;
+          if (!out || !('playback_samples' in out) || !Array.isArray(out.playback_samples)
+            || out.playback_samples.length !== players.length || typeof out.url !== 'string' || typeof out.title !== 'string'
+            || out.playback_samples.some(sample => !sample || typeof sample !== 'object'
+              || ('unavailable' in sample ? sample.unavailable !== true : !isBrowserPlaybackObservation(sample.playback)
+                || sample.playback.observed_continuous_playback_seconds === undefined || !Number.isSafeInteger(sample.source_epoch)
+                || typeof sample.source_ready !== 'boolean' || sample.playback_interval !== undefined
+                && (!sample.playback_interval || !Number.isSafeInteger(sample.playback_interval.id) || sample.playback_interval.id < 1
+                  || !Number.isFinite(sample.playback_interval.seconds) || sample.playback_interval.seconds < 0
+                  || sample.playback_interval.seconds > sample.playback.observed_continuous_playback_seconds)))) {
+            return errorOutcome('unknown', 'The page did not return native playback observations.');
+          }
+          if (!isPatternWithinGrantedOrigins(out.url, [command.target_domain_pattern])) {
+            return errorOutcome('tab_navigation_blocked', 'The page is no longer on a site this step may read.');
+          }
+          const denied = siteRefusal(out.url, blocked);
+          if (denied) return denied;
+          address ??= out.url;
+          const observations = out.playback_samples.map((sample, index): BrowserPlaybackWaitResult => {
+            const watch = watched[index]!;
+            if (watch.ended) return { outcome: watch.ended };
+            if ('unavailable' in sample) {
+              watch.ended = watch.ref !== undefined ? 'changed' : 'unavailable';
+              return { outcome: watch.ended };
+            }
+            if ((watch.ref !== undefined && sample.playback.ref !== watch.ref)
+              || (watch.sourceEpoch !== undefined && sample.source_epoch !== watch.sourceEpoch)) {
+              watch.ended = 'changed';
+              return { outcome: watch.ended };
+            }
+            watch.ref = sample.playback.ref;
+            if (sample.source_ready) watch.sourceEpoch ??= sample.source_epoch;
+            const span = sample.playback_interval;
+            if (wantsCheckpoint && sample.source_ready && span && sample.playback.state === 'playing' && sample.playback.rate === 1
+              && watch.checkpoint?.interval !== span.id && span.seconds >= playback_seconds / 2 && span.seconds < playback_seconds) {
+              watch.checkpoint = { interval: span.id, playback: { ...sample.playback, observed_continuous_playback_seconds: span.seconds } };
+            }
+            const found = sample.source_ready && sample.playback.observed_continuous_playback_seconds! >= playback_seconds;
+            if (!found) return { outcome: 'unmet', playback: sample.playback };
+            const mid = watch.checkpoint && span?.id === watch.checkpoint.interval && span.seconds >= playback_seconds
+              ? watch.checkpoint.playback : undefined;
+            return { outcome: 'met', playback: sample.playback, ...(mid ? { checkpoint: mid } : {}) };
+          });
+          const currentRefs = observations.flatMap(item => 'playback' in item ? [item.playback.ref] : []);
+          if (new Set(currentRefs).size !== currentRefs.length) {
+            return errorOutcome('value_not_applied', 'Playback targets must identify distinct native players.');
+          }
+          const waited = Date.now() - began;
+          if (waited >= budget || observations.every(item => item.outcome !== 'unmet')) {
+            const common = { page: formatPageHandle(handle), url: out.url, title: out.title, waited_ms: waited };
+            if (grouped) return { status: 'ok', outputs: { ...common, playback_results: observations } };
+            const single = observations[0]!;
+            if (single.outcome === 'changed') return errorOutcome('selector_not_found',
+              'The player or its loaded source changed during the playback wait. Read the current player again.');
+            if (!('playback' in single)) {
+              const sample = out.playback_samples[0]!;
+              return errorOutcome('selector_not_found', 'stale' in sample && sample.stale ? PAGE_CHANGED
+                : 'Choose one visible native audio or video player in this document.');
+            }
+            const mid = single.outcome === 'met' ? single.checkpoint : undefined;
+            return { status: 'ok', outputs: { ...common, found: single.outcome === 'met', playback: single.playback,
+              ...(mid ? { playback_checkpoint: mid } : {}) } };
+          }
+          await new Promise(resolve => setTimeout(resolve, Math.min(PAGE_WAIT_POLL_MS, budget - waited)));
+        }
+      }
+
       if (action === 'wait_for_element') {
         // The wait ends inside the command's own budget, leaving time to answer.
         const most = Math.max(0, Math.min(BRIDGE_WAIT_MAX_MS, command.timeout_ms - 2_000));
-        const request = readWaitRequest(command.args, most, Math.min(BRIDGE_WAIT_DEFAULT_MS, most));
+        const ref = command.args.ref, controller = command.args.controlled_by;
+        const controlled = ref !== undefined || controller !== undefined;
+        if (controlled && (!isBrowserElementRef(ref) || !isBrowserElementRef(controller) || ref === controller
+          || command.args.selector !== undefined || command.args.text !== undefined || command.args.capture_read === undefined)) {
+          return errorOutcome('unknown', 'bridge: a controlled region wait needs a bound region ref and controller ref');
+        }
+        // Both forms share the shown-wait deadline. A controlled read uses
+        // the refs in the inspection scope instead of running a CSS check.
+        const request = readWaitRequest(controlled ? { ...command.args, selector: ref } : command.args,
+          most, Math.min(BRIDGE_WAIT_DEFAULT_MS, most));
         if ('error' in request) return errorOutcome('unknown', `bridge: ${request.error}`);
         // Slice K — the step's failure (`fail`), and an error message the step led to
         // (`problems`), are watched for alongside, and either ends the wait as soon as it shows.
@@ -1471,15 +2016,19 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
           const settings = capture as Record<string, unknown>;
           if (settings.expected_url !== undefined && typeof settings.expected_url !== 'string') return errorOutcome('unknown', 'bridge: expected_url must be text');
           captureUrl = typeof settings.expected_url === 'string' ? settings.expected_url : undefined;
-          captureRequest = readInspectRequest({ selector: request.check.selector, max_chars: settings.max_chars, max_value_chars: settings.max_value_chars });
+          captureRequest = readInspectRequest({ ...(controlled ? { ref, page: command.args.page } : { selector: request.check.selector }),
+            max_chars: settings.max_chars, max_value_chars: settings.max_value_chars });
           if ('error' in captureRequest) return errorOutcome('unknown', `bridge: ${captureRequest.error}`);
+          if (isBrowserElementRef(controller)) captureRequest.scope.controlled_by = controller;
+          if (command.expects_output_keys.includes('document_response_status')) captureRequest.scope.document_response_status = true;
         }
         const started = Date.now();
         for (;;) {
           if (cancel.signalled) return cancelled();
           const capturing = captureRequest && !('error' in captureRequest) ? captureRequest : undefined;
           const ran = capturing
-            ? await runInDocument(api, handle, inspectPage, [capturing.scope, capturing.limits, captureUrl ?? null, 0, true, request.check], { immediate: true })
+            ? await runInDocument(api, handle, inspectPage, [capturing.scope, capturing.limits, captureUrl ?? null, 0, true,
+              controlled ? null : request.check], { immediate: true })
             : await runInDocument(api, handle, checkPageElement, [request.check]);
           if (!ran || ran.document_id !== handle.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
           let captured: Record<string, unknown> | undefined;
@@ -1552,6 +2101,26 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
 
       const request = readInspectRequest(command.args);
       if ('error' in request) return errorOutcome('unknown', `bridge: ${request.error}`);
+      if (action === 'capture_video_frame' || action === 'capture_video_frame_ocr' || action === 'seek_video_frame_ocr') {
+        if (!api.pageCapture) return errorOutcome('unknown', 'bridge: this browser cannot capture video frames');
+        const { format, screen } = command.args;
+        if (screen !== undefined || command.args.crop !== undefined || (format !== undefined && format !== 'png')) {
+          return errorOutcome('unknown', 'A decoded frame takes a video ref or selector and an image format.');
+        }
+        const sample = action === 'seek_video_frame_ocr' ? command.args.sample : undefined;
+        const currentFrame = command.args.current_frame === true;
+        if (currentFrame && (action !== 'capture_video_frame_ocr' || format !== 'png'
+          || (request.scope.ref == null) === (request.scope.selector == null))) {
+          return errorOutcome('value_not_applied', 'Reading a current frame needs a single observed video ref or selector.');
+        }
+        if (action === 'seek_video_frame_ocr' && (!isBridgeVideoFrame(sample) || format !== 'png')) {
+          return errorOutcome('value_not_applied', 'A sampled frame needs an observed media source and a finite timestamp.');
+        }
+        return captureVideoFrame(api.pageCapture, { page: handle, scope: request.scope, pattern: command.target_domain_pattern,
+          blocked: url => isOnBlockedSite(url, blocked ?? []), ...(format === 'png' ? { format } : {}),
+          ...(isBridgeVideoFrame(sample) ? { sample } : {}), ...(currentFrame ? { currentFrame: true as const } : {}),
+          prepareOcr: action !== 'capture_video_frame', cancel });
+      }
       await rebindRef(api, handle, request.scope.ref);
       let tableWalk: PageTableWalk | undefined;
       if (command.args.table_walk !== undefined && (action === 'scroll' || action === 'read_table')) {
@@ -1570,6 +2139,79 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         await rebindRef(api, handle, scroll.scope.ref);
         tableWalk = { enclosing: plan!.enclosing!, scroll_scope: scroll.scope, ...(move ? { advance: move } : {}) };
       }
+      /** Recheck only a passive table capture. A window scroll itself runs once. */
+      const captureTable = async (expectedUrl: string | undefined, walk: PageTableWalk | undefined, afterScroll = false): Promise<ActionExecutorOutcome> => {
+        const gridCells = command.expects_output_keys.includes('grid_cells');
+        const navigation = !walk && !afterScroll && command.expects_output_keys.includes('navigation_links');
+        const cellLinks = !walk && !afterScroll && command.expects_output_keys.includes('cell_links');
+        const cellLinkUrls = !walk && !afterScroll && command.expects_output_keys.includes('cell_link_urls');
+        const limits = navigation || cellLinks || cellLinkUrls ? { ...PAGE_TABLE_LIMITS,
+          ...(navigation ? { navigation: BRIDGE_TABLE_NAVIGATION_LIMITS } : {}),
+          ...(cellLinks ? { cellLinks: BRIDGE_TABLE_CELL_LINK_LIMITS } : {}),
+          ...(cellLinkUrls ? { cellLinkUrls: BRIDGE_TABLE_CELL_URL_LIMITS } : {}) } : PAGE_TABLE_LIMITS;
+        const options = { pattern: command.target_domain_pattern, window: walk !== undefined,
+          sort: command.expects_output_keys.includes('sort'),
+          navigation, cellLinks, cellLinkUrls,
+          ...(!afterScroll ? { displayOrder: command.expects_output_keys.includes('display_order'),
+            positions: command.expects_output_keys.includes('positions'), cellHeaders: command.expects_output_keys.includes('cell_headers'), gridCells } : {}) };
+        const from = Date.now();
+        const settle = !walk && !afterScroll ? readSettleMs(command.args.settle_ms) : undefined;
+        const deadline = Math.min(started + command.timeout_ms, from + (settle ?? BRIDGE_READ_SETTLE_MAX_MS));
+        let lockedUrl = expectedUrl;
+        let waitingSince: number | undefined;
+        if (settle !== undefined) {
+          waitingSince = from;
+          // Quiet time before the choice cannot establish that its result is ready.
+          for (;;) {
+            if (cancel.signalled) return cancelled();
+            const probe = await runInDocument(api, handle, pageSettleProbe, [false], { immediate: true });
+            if (cancel.signalled) return cancelled();
+            if (!probe || probe.document_id !== handle.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
+            const now = Date.now();
+            if (now - from >= BRIDGE_READ_QUIET_MS && pageContentIsStill(probe.result as Partial<PageSettleState> | null)) break;
+            const remaining = deadline - now;
+            if (remaining <= 0) return errorOutcome('unknown', 'The page did not settle after the selection changed.',
+              BRIDGE_TABLE_BUSY_DETAIL);
+            await new Promise(resolve => setTimeout(resolve, Math.min(BRIDGE_READ_SETTLE_POLL_MS, remaining)));
+          }
+        }
+        for (;;) {
+          if (cancel.signalled) return cancelled();
+          const args = walk ? [request.scope, limits, lockedUrl ?? null, walk]
+            : gridCells ? [request.scope, limits, lockedUrl ?? null, null, true]
+              : lockedUrl ? [request.scope, limits, lockedUrl] : [request.scope, limits];
+          const read = () => runInDocument(api, handle, readPageTable, args);
+          const ran = afterScroll ? await read() : await byRef(api, handle, request.scope.ref, false, cancel, read);
+          if (!ran || ran.document_id !== handle.document_id) {
+            return afterScroll ? uncertain() : errorOutcome('selector_not_found', PAGE_GONE);
+          }
+          const busyUrl = tableBusyAddress(ran.result);
+          if (!busyUrl) {
+            const table = tableOutcome(ran.result, handle, options);
+            if (table.status !== 'ok' || !table.outputs) return table;
+            const url = String(table.outputs.url);
+            if (lockedUrl !== undefined && url !== lockedUrl) return errorOutcome('selector_not_found', PAGE_GONE);
+            const refused = siteRefusal(url, blocked);
+            if (refused) return refused;
+            return command.expects_output_keys.includes('busy_wait_ms')
+              ? { ...table, outputs: { ...table.outputs, busy_wait_ms: waitingSince === undefined ? 0 : Date.now() - waitingSince } }
+              : table;
+          }
+          if (lockedUrl !== undefined && busyUrl !== lockedUrl) return errorOutcome('selector_not_found', PAGE_GONE);
+          if (!isPatternWithinGrantedOrigins(busyUrl, [command.target_domain_pattern])) {
+            return tableOutcome(ran.result, handle, options);
+          }
+          const refused = siteRefusal(busyUrl, blocked);
+          if (refused) return refused;
+          if (cancel.signalled) return cancelled();
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) return tableOutcome(ran.result, handle, options);
+          lockedUrl = busyUrl;
+          waitingSince ??= Date.now();
+          await new Promise(resolve => setTimeout(resolve, Math.min(PAGE_WAIT_POLL_MS, remaining)));
+          if (!cancel.signalled && Date.now() >= deadline) return tableOutcome(ran.result, handle, options);
+        }
+      };
       // D-335 slice U — a screen at a time, left there; then a moment for what that brought in.
       if (action === 'scroll') {
         const to = command.args.to;
@@ -1579,6 +2221,11 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         }
         if (screen !== undefined && (!Number.isSafeInteger(screen) || (screen as number) < 1)) {
           return errorOutcome('unknown', 'bridge: screen is a whole number from 1, the top of the page');
+        }
+        const amount = readBridgeScrollAmount(command.args.percent, command.args.viewports, to);
+        if ((command.args.percent !== undefined || command.args.viewports !== undefined)
+          && (!amount || screen !== undefined || tableWalk !== undefined)) {
+          return errorOutcome('unknown', 'bridge: use percent alone or positive viewports with next or previous, without another scroll mode');
         }
         const direction = screen === undefined && isHorizontalScrollDirection(to) ? to : undefined;
         if (direction !== undefined && tableWalk) return errorOutcome('unknown', 'bridge: table continuation scrolls vertically');
@@ -1613,24 +2260,33 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
           if (movedWindow.status !== 'ok' || cancel.signalled) return movedWindow;
           await runInDocument(api, handle, waitForQuiet, [PAGE_SCROLL_QUIET_MS, PAGE_SCROLL_SETTLE_MS, PAGE_SCROLL_FIRST_MS]);
           if (cancel.signalled) return movedWindow;
-          const observed = await runInDocument(api, handle, readPageTable, [request.scope, PAGE_TABLE_LIMITS, url,
-            { scroll_scope: tableWalk.scroll_scope, enclosing: tableWalk.enclosing }]);
-          if (!observed || observed.document_id !== handle.document_id) return uncertain();
-          const captured = tableOutcome(observed.result, handle, windowOptions);
-          return captured.status === 'ok' ? siteRefusal(String(captured.outputs!.url), blocked) ?? captured : captured;
+          return captureTable(url, { scroll_scope: tableWalk.scroll_scope, enclosing: tableWalk.enclosing }, true);
         }
         const scoped = request.scope.ref !== undefined || request.scope.selector !== undefined;
+        let frameUrls: string[] | undefined;
         const measure = async (at: number | null, phase: ElementScrollPhase) => {
           // Preparing a scoped scroll can reveal the anchor before any screen
           // movement. Its final measurement is passive.
-          const mayScroll = phase === 'move' || (scoped && phase === 'focus');
+          const mayScroll = phase === 'move' || (scoped && amount === undefined && phase === 'focus');
           const unreadable = () => ({ error: mayScroll ? uncertain()
             : errorOutcome('unknown', 'bridge: no readable answer from the page') });
-          const args = [request.scope, url, at, null, PAGE_SCREEN_STEP, false,
-            ...(scoped || direction !== undefined ? [{ command_id: command.command_id, phase,
-              ...(direction === undefined ? {} : { direction }) }] : [])];
-          const run = () => runInDocument(api, handle, measurePageArea, args);
-          const ran = phase === 'focus' ? await byRef(api, handle, request.scope.ref, false, cancel, run) : await run();
+          const run = () => runInDocument(api, handle, measurePageArea, [request.scope, url, at, null, PAGE_SCREEN_STEP, false,
+            ...(scoped || direction !== undefined || amount ? [{ command_id: command.command_id, phase,
+              ...(direction === undefined ? {} : { direction }), ...(amount ? { amount } : {}),
+              ...(frameUrls ? { frame_urls: frameUrls } : {}) }] : [])]);
+          let ran = phase === 'focus' ? await byRef(api, handle, request.scope.ref, false, cancel, run) : await run();
+          const frame = ran?.result as { scroll_frame_urls?: unknown } | null | undefined;
+          if (phase === 'focus' && ran?.document_id === handle.document_id && frame && Object.hasOwn(frame, 'scroll_frame_urls')) {
+            const urls = frame.scroll_frame_urls;
+            if (Object.keys(frame).length !== 1 || !Array.isArray(urls) || urls.length < 2 || urls.length > 32
+              || urls[0] !== url || !urls.every(value => typeof value === 'string')) return { error: unreadable().error };
+            if (!frameScopeAllowed(urls, command.target_domain_pattern, blocked)) {
+              return { error: errorOutcome('tab_navigation_blocked', 'A frame is outside this scroll’s site scope.') };
+            }
+            if (cancel.signalled) return { error: cancelled() };
+            frameUrls = urls;
+            ran = await run();
+          }
           if (!ran || ran.document_id !== handle.document_id) {
             return { error: mayScroll ? uncertain() : errorOutcome('selector_not_found', PAGE_GONE) };
           }
@@ -1643,14 +2299,14 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         const now = await measure(null, 'focus');
         if ('error' in now) return now.error;
         if (cancel.signalled) return cancelled();
-        const target = direction === undefined ? scrollTarget({ screen: now.screen ?? 1, screens: now.screens ?? 1 },
+        const target = direction === undefined && amount === undefined ? scrollTarget({ screen: now.screen ?? 1, screens: now.screens ?? 1 },
           to as BridgeScrollTo | undefined, screen as number | undefined) : null;
         const moved = await measure(target, 'move');
         if ('error' in moved) return moved.error;
         // A confirmed scroll remains authoritative; cancellation stops new work.
         let read = moved;
         if (!cancel.signalled) {
-          await runInDocument(api, handle, waitForQuiet, [PAGE_SCROLL_QUIET_MS, PAGE_SCROLL_SETTLE_MS, PAGE_SCROLL_FIRST_MS]);
+          await runInDocument(api, handle, waitForQuiet, [PAGE_SCROLL_QUIET_MS, PAGE_SCROLL_SETTLE_MS, PAGE_SCROLL_FIRST_MS, command.command_id]);
           if (!cancel.signalled) {
             // As it is now: a feed that loaded more has more screens.
             const after = await measure(null, 'observe');
@@ -1663,17 +2319,12 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         const listedHere = siteRefusal(read.url, blocked);
         if (listedHere) return listedHere;
         return { status: 'ok', outputs: { page: formatPageHandle(handle), url: read.url, title: read.title,
-          screen: read.screen ?? 1, screens: read.screens ?? 1 } };
+          screen: read.screen ?? 1, screens: read.screens ?? 1,
+          ...(read.scroll_position && command.expects_output_keys.includes('scroll_position')
+            ? { scroll_position: read.scroll_position } : {}) } };
       }
       if (action === 'read_table') {
-        const args = tableWalk ? [request.scope, PAGE_TABLE_LIMITS, null, tableWalk] : [request.scope, PAGE_TABLE_LIMITS];
-        const ran = await byRef(api, handle, request.scope.ref, false, cancel,
-          () => runInDocument(api, handle, readPageTable, args));
-        if (!ran || ran.document_id !== handle.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
-        const table = tableOutcome(ran.result, handle, { pattern: command.target_domain_pattern, window: tableWalk !== undefined,
-          sort: command.expects_output_keys.includes('sort') });
-        // Slice R — a frame's handle: its own site decides, and nothing read on a listed one is answered.
-        return table.status === 'ok' ? siteRefusal(String(table.outputs!.url), blocked) ?? table : table;
+        return captureTable(undefined, tableWalk);
       }
       if (!api.pageCapture) return errorOutcome('unknown', 'bridge: this browser cannot take screenshots');
       // D-335 slice S — one screen of a long page (or element), counted from 1 at its top.
@@ -1681,10 +2332,17 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       if (screen !== undefined && (!Number.isSafeInteger(screen) || (screen as number) < 1)) {
         return errorOutcome('unknown', 'bridge: screen is a whole number from 1, the top of the page');
       }
+      const format = command.args.format;
+      if (format !== undefined && format !== 'png') return errorOutcome('unknown', 'Unsupported screenshot format.');
+      const crop = readBrowserScreenshotCrop(command.args.crop);
+      if (command.args.crop !== undefined && !crop) {
+        return errorOutcome('unknown', 'The screenshot crop must be a fractional rectangle inside the captured area.');
+      }
       const list = blocked ?? [];
       return capturePage(api.pageCapture, { page: handle, scope: request.scope, pattern: command.target_domain_pattern,
         blocked: url => isOnBlockedSite(url, list), ...(screen !== undefined ? { screen: screen as number } : {}),
-        screens: command.expects_output_keys.includes('screens'), cancel });
+        ...(format === 'png' ? { format } : {}), crop, screens: command.expects_output_keys.includes('screens'),
+        includeViewport: command.expects_output_keys.includes('viewport'), cancel });
     }
 
     const tab = await api.findTabByUrlPattern(command.target_domain_pattern);
@@ -1781,7 +2439,18 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
     // click and fill run the shared functions too (`page-fields.ts`), which
     // answer `blocked` for the owner client rather than throwing.
     if (action === 'click') {
-      return fieldOutcome(await api.executeScript(tab.tab_id, clickPageElement, { selector }), selector, 'click');
+      const wantsFormReceipt = command.expects_output_keys.some(key =>
+        key === 'sent' || key === 'submit_attempted' || key === 'form_dialog_closed' || key === 'form_navigation_local');
+      if (wantsFormReceipt && api.executeInDocument) {
+        const bound = await runInDocument(api, { tab_id: tab.tab_id }, pageIdentity, [], { immediate: true });
+        if (cancel.signalled) return cancelled();
+        if (bound && typeof (bound.result as { url?: unknown } | null)?.url === 'string') {
+          const page = formatPageHandle({ tab_id: tab.tab_id, document_id: bound.document_id });
+          return executeOne(action, { ...command, args: { ...command.args, page } }, cancel);
+        }
+      }
+      const answer = fieldOutcome(await api.executeScript(tab.tab_id, clickPageElement, { selector }), selector, 'click');
+      return answer.outputs ? { ...answer, outputs: formEvidenceFor(answer.outputs, command.expects_output_keys) } : answer;
     }
 
     if (action === 'fill') {
@@ -1835,13 +2504,19 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         throw error;
       });
       if (outcome.status === 'ok' && outcome.outputs) {
-        if (!validateOutputKeys(outcome.outputs, req.command.expects_output_keys)) {
+        let outputs = outcome.outputs;
+        if (req.action === 'fill' && outputs.selection_unchanged === true && !req.command.expects_output_keys.includes('selection_unchanged')) {
+          const { selection_unchanged: _unrequested, ...legacy } = outputs;
+          outputs = legacy;
+        }
+        if (!validateOutputKeys(outputs, req.command.expects_output_keys)) {
           return errorOutcome(
             'unknown',
             'bridge: executor returned unexpected output keys',
             req.command.expects_output_keys.join(','),
           );
         }
+        if (outputs !== outcome.outputs) return { ...outcome, outputs };
       }
       return outcome;
     },

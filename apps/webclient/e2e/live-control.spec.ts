@@ -132,7 +132,7 @@ test('live control preserves exact action focus through a running refresh', asyn
 
 test('live control advances focus after a running action retires', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`${HARNESS_URL}?live=running&logs_control_response=slow`);
+  await page.goto(`${HARNESS_URL}?live=running`);
   await page.waitForFunction(() => window.__app?.ready === true);
 
   await page.locator(`[${LIVE_CONTROL_TOGGLE}]`).click();
@@ -144,6 +144,7 @@ test('live control advances focus after a running action retires', async ({ page
   );
   await expect(firstKill).toBeVisible();
   await expect(nextKill).toBeVisible();
+  await page.evaluate(() => window.__app.holdRpcResponses?.('execution.kill'));
   await firstKill.focus();
   await page.keyboard.press('Enter');
 
@@ -162,6 +163,7 @@ test('live control advances focus after a running action retires', async ({ page
       () => window.__app.rpcCallCount('execution.kill'),
     ),
   ).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('execution.kill'))).toBe(1);
   await expect(firstKill).toHaveCount(0);
   await expect(nextKill).toBeFocused();
 });

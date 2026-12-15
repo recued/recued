@@ -25,6 +25,7 @@ import type {
   FormDefinition,
   MailComposeAttachment,
   MailComposeDialogState,
+  MailConversationItem,
   MailSenderSourceOption,
 } from '@recued/contracts';
 import { e } from '../template.js';
@@ -98,9 +99,13 @@ export interface MailComposeDialogProps {
   /** The host is resolving an attachment choice. Sending and AI rewriting stay
    * locked until the chosen ids are reflected in the draft. */
   attachmentBusy?: boolean;
+  insertAvailableTimes?: boolean;
   newerReplyNotice?: boolean;
+  newerReplies?: readonly Pick<MailConversationItem, 'received_at' | 'from' | 'snippet'>[];
   savedDraft?: {
     status: string; scheduling: boolean; runAt: string; busyLabel?: string;
+    scheduledEdit?: boolean;
+    originalInstant?: number;
     sendIfNoReply?: boolean;
     /** D-269 — the SERVER's resolved zone, so "Send at" can say what the picked
      *  time means on the machine that will dispatch it.
@@ -114,11 +119,14 @@ export interface MailComposeDialogProps {
      *  flight, and after it lands. The draft stays open, so the outcome has
      *  to be visible on the control itself. */
     mailboxStatus?: string;
+    purchaseOrder?: boolean;
+    keepInRecued?: boolean;
   };
   discardConfirm?: boolean;
   discardError?: string;
   copyRecipientsOpen?: boolean;
   optionsOpen?: boolean;
+  undoSend?: boolean;
   originalEmail?: {
     open: boolean;
     message?: { from: string; subject: string; body?: string | null; body_truncated?: boolean };
@@ -211,7 +219,20 @@ export const renderMailComposeDialog = (
     || assistBusy
     || attachmentBusy;
   const mailboxAttr = mailboxDisabled ? ' disabled' : '';
-  const submitLabel = props.state.submitting === true ? props.savedDraft?.busyLabel ?? 'Sending…' : 'Send';
+  const reviewMessages = props.savedDraft?.scheduling ? [] : props.newerReplies ?? [];
+  const submitLabel = props.state.submitting === true ? props.savedDraft?.busyLabel ?? 'Sending…'
+    : props.undoSend ? 'Review send' : reviewMessages.length ? 'Send this draft' : 'Send';
+  const replyReview = reviewMessages.length ? `<section class="mail-compose-newer-replies" aria-labelledby="mail-compose-newer-replies"
+    data-mail-compose-newer-replies tabindex="-1">
+    <h3 id="mail-compose-newer-replies">New replies in this conversation</h3>
+    <p>Your draft still replies to the original email.</p>
+    <ul>${reviewMessages.map(reply => {
+      const time = new Date(reply.received_at);
+      return `<li><strong>${e(reply.from || 'Unknown sender')}</strong>
+        ${Number.isFinite(time.getTime()) ? `<time datetime="${e(time.toISOString())}">${e(time.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))}</time>` : ''}
+        ${reply.snippet ? `<p>${e(reply.snippet)}</p>` : ''}</li>`;
+    }).join('')}</ul>
+  </section>` : '';
   const submitError = props.state.submit_error
     ? `<div class="mail-compose-submit-error" role="alert">${e(props.state.submit_error)}</div>`
     : '';
@@ -250,10 +271,14 @@ export const renderMailComposeDialog = (
   const schedule = savedDraft?.scheduling ? savedDraft : undefined;
   // datetime-local uses the browser clock. Show the dispatch time on the server
   // clock when its zone differs.
-  const picked = schedule ? Date.parse(schedule.runAt) : NaN;
+  const picked = schedule ? schedule.originalInstant ?? Date.parse(schedule.runAt) : NaN;
   const serverTime = Number.isFinite(picked) ? describePickedInstantOnServer(picked, schedule?.serverTimeZone) : null;
   const task = replyWatch?.taskTracking;
   const options = `
+    ${props.undoSend !== undefined && !schedule ? `<label class="mail-compose-option-check">
+      <input type="checkbox" data-mail-undo-send${props.undoSend ? ' checked' : ''}${submittingAttr}>
+      <span>Give me 20 seconds to undo sending</span>
+    </label>` : ''}
     ${savedDraft && !schedule ? `<button type="button" data-action="schedule-mail-draft"${submittingAttr}>${renderActionIcon('schedule')}<span>Schedule…</span></button>` : ''}
     ${replyWatch && (replyWatch.show || replyWatch.available || replyWatch.enabled || replyWatch.pendingHref) ? `<fieldset class="mail-compose-options"${submittingAttr}>
       <legend>After sending</legend>
@@ -293,13 +318,14 @@ export const renderMailComposeDialog = (
       <p>${e(task.message ?? 'Moves the task link to the new reply watch once Recued verifies the exact sent email.')}</p>` : ''}
       ${replyWatch.taskTrackingStatus ? `<p role="status">${e(replyWatch.taskTrackingStatus)}</p>` : ''}
     </fieldset>` : ''}
-    ${savedDraft && !schedule ? `<button type="button" data-action="save-mail-draft-to-mailbox"${mailboxAttr} title="${
+    ${savedDraft && !schedule && !savedDraft.purchaseOrder && !savedDraft.keepInRecued ? `<button type="button" data-action="save-mail-draft-to-mailbox"${mailboxAttr} title="${
         cannotSaveToMailbox
           ? 'This mailbox cannot keep drafts in its own Drafts folder.'
           : 'Save a copy into this account&#39;s Drafts folder so you can finish it in your mail app.'
       }">${renderActionIcon('mailbox')}<span>${savedDraft.mailboxStatus ?? 'Save to mailbox'}</span></button>` : ''}
   `.trim();
   const delivery = `
+    ${savedDraft?.purchaseOrder ? '<p>Use the purchase request to change the approved recipient or order terms.</p>' : ''}
     ${sendUnavailable}
     ${schedule ? `<fieldset class="mail-compose-options"${submittingAttr}>
       <legend>Before sending</legend>
@@ -335,7 +361,7 @@ export const renderMailComposeDialog = (
       >
         <header class="mail-compose-header">
           <div class="mail-compose-heading">
-            <h2 class="mail-compose-title" id="mail-compose-title">${e(dialogTitle(props.state))}</h2>
+            <h2 class="mail-compose-title" id="mail-compose-title">${e(schedule?.scheduledEdit ? 'Edit scheduled email' : dialogTitle(props.state))}</h2>
             ${props.newerReplyNotice ? '<p role="status" class="mail-compose-reply-context">This conversation has a newer synced email. The draft still replies to the selected email.</p>' : ''}
           </div>
           <button
@@ -351,6 +377,7 @@ export const renderMailComposeDialog = (
             <div class="mail-compose-message">
               ${props.recovery ? `<div class="mail-compose-recovery"><p role="status" data-mail-compose-recovery-status>${e(props.recovery.message)}</p>
                 ${props.recovery.locked ? `<p><a href="${e(props.recovery.approvalsHref)}">Open Approvals</a> · <a href="${e(props.recovery.historyHref)}">Recipe run history</a></p>` : ''}</div>` : ''}
+              ${replyReview}
               <fieldset class="mail-compose-fields" aria-label="Message details"${fieldsAttr}>
                 ${senderPicker}
                 ${fields('to')}
@@ -360,6 +387,7 @@ export const renderMailComposeDialog = (
                 </details>
                 ${original ? fields('subject') + originalEmail : ''}
                 ${fields('message')}
+                ${props.insertAvailableTimes && !schedule ? `<button type="button" class="mail-compose-times-action" data-action="insert-mail-available-times"${assistBusy || attachmentBusy ? ' disabled' : ''}>Insert available times…</button>` : ''}
                 ${renderAiAssistSidebar({
                   submitting: props.state.submitting || props.recovery?.locked || attachmentBusy || props.discardConfirm === true,
                   mode: props.state.mode,
@@ -380,12 +408,12 @@ export const renderMailComposeDialog = (
           </form>
         </div>
         <footer class="mail-compose-actions">
-          ${schedule ? `<button type="button" data-action="back-from-mail-schedule"${fieldsAttr}>Back to message</button>` : ''}
+          ${schedule && !schedule.scheduledEdit ? `<button type="button" data-action="back-from-mail-schedule"${fieldsAttr}>Back to message</button>` : ''}
           <button type="button" class="mail-compose-cancel" data-action="close-mail-compose"${closeLockAttr || fieldsAttr}>Cancel</button>
           ${savedDraft && !schedule ? `<button type="button" data-action="save-mail-draft"${draftAttr}>${renderActionIcon('save')}<span>Save draft</span></button>` : ''}
           ${schedule
             ? `<button type="button" class="mail-compose-submit" data-action="schedule-mail-draft"${submittingAttr}>
-                ${renderActionIcon('schedule')}<span>${e(schedule.busyLabel ?? 'Review scheduled send')}</span>
+                ${renderActionIcon('schedule')}<span>${e(schedule.busyLabel ?? (schedule.scheduledEdit ? 'Review scheduled changes' : 'Review scheduled send'))}</span>
               </button>`
             : `<button type="button" class="mail-compose-submit" data-action="submit-mail-compose"${submittingAttr}>
                 ${renderActionIcon('send')}<span>${e(submitLabel)}</span>

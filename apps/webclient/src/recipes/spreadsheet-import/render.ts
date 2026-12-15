@@ -265,18 +265,25 @@ const renderColumnsStep = (state: SheetImportState, ctx: SheetImportRenderContex
       state.remember ? ' checked' : ''} /> Remember these columns${
       formatKeys(ctx.declaration, ctx.variables).length > 0 ? ' and formats' : ''} for next time</label>`
     : '';
+  const settings = renderSettings(state, ctx);
   const stillUploading = state.upload.phase === 'uploading' ? renderUploadProgress(state.upload.fraction) : '';
   return `
     <p class="sheet-import-lead">Match each field to a column of <strong>${e(state.fileName ?? 'your file')}</strong>. The choices are the file’s own column names.</p>
     ${stillUploading}
-    ${delimiter}
-    <div class="sheet-import-map" role="group" aria-label="Match the columns">
-      ${ctx.declaration.columns.map((variable) =>
-        renderColumnRow(state, ctx, variable, problems.get(variable))).join('')}
-    </div>
-    ${sharedNote}
-    ${renderSettings(state, ctx)}
-    ${remember}`;
+    <div class="sheet-import-columns-workspace">
+      ${delimiter}
+      <div class="sheet-import-mapping">
+        <div class="sheet-import-map" role="group" aria-label="Match the columns">
+          <div class="sheet-import-map-heading" aria-hidden="true">
+            <span>Recipe field</span><span>CSV column</span><span>Sample values</span>
+          </div>
+          ${ctx.declaration.columns.map((variable) =>
+            renderColumnRow(state, ctx, variable, problems.get(variable))).join('')}
+        </div>
+        ${sharedNote}
+      </div>
+      ${settings !== '' || remember !== '' ? `<div class="sheet-import-column-settings">${settings}${remember}</div>` : ''}
+    </div>`;
 };
 
 /** The owner's call on a line they ALREADY HAVE with different details — right
@@ -382,7 +389,7 @@ export const renderSheetImport = (state: SheetImportState, ctx: SheetImportRende
     : `<p class="sheet-import-warn" role="status">${e(state.notice)}</p>`;
   return `
     <div ${SHEET_IMPORT_ATTR}="${e(ctx.recipeId)}">
-      <section class="sheet-import-panel${state.step === 'check' ? ' sheet-import-panel--check' : ''}"
+      <section class="sheet-import-panel${state.step === 'file' ? '' : ` sheet-import-panel--${state.step}`}"
         role="dialog" aria-modal="true" aria-labelledby="sheet-import-title" tabindex="-1">
         <header class="sheet-import-header">
           <div class="sheet-import-heading">
@@ -428,6 +435,7 @@ export const SHEET_IMPORT_STYLES = `
   gap: 16px;
   min-width: 0;
 }
+.sheet-import-panel--columns { scroll-padding-block: 6px; }
 .sheet-import-header { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
 .sheet-import-header > .sheet-import-button { flex: 0 0 auto; }
 .sheet-import-heading { min-width: 0; flex: 1 1 auto; }
@@ -483,7 +491,9 @@ export const SHEET_IMPORT_STYLES = `
 .sheet-import-progress > span { display: block; height: 100%; background: var(--accent); }
 .sheet-import-delimiter { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 14rem); align-items: center; gap: 6px 12px; min-width: 0; }
 .sheet-import-delimiter > .sheet-import-meta { grid-column: 2; }
+.sheet-import-columns-workspace, .sheet-import-mapping, .sheet-import-column-settings { display: grid; gap: 16px; min-width: 0; }
 .sheet-import-map { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.sheet-import-map-heading { display: none; }
 .sheet-import-map-row {
   display: grid; grid-row: span 3; grid-template-rows: subgrid; gap: 6px; padding: 12px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); min-width: 0;
 }
@@ -548,12 +558,12 @@ export const SHEET_IMPORT_STYLES = `
 }
 .sheet-import-panel .ref-picker-input { box-sizing: border-box; width: 100%; min-width: 0; min-height: var(--wc-control-h, 44px); padding: 0 40px 0 10px; border-radius: var(--wc-radius, 9px); font-size: 13px; }
 @media (min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine) {
-  .sheet-import-panel--check {
+  :is(.sheet-import-panel--columns, .sheet-import-panel--check) {
     width: min(1160px, 100%);
     grid-template-rows: auto auto minmax(0, 1fr) auto;
     overflow: hidden;
   }
-  .sheet-import-panel--check > .sheet-import-body {
+  :is(.sheet-import-panel--columns, .sheet-import-panel--check) > .sheet-import-body {
     align-content: start;
     min-height: 0;
     overflow: auto;
@@ -561,6 +571,39 @@ export const SHEET_IMPORT_STYLES = `
     scroll-padding: 4px;
     padding: 4px 8px 4px 4px;
   }
+  .sheet-import-panel--columns { padding: 16px; gap: 12px; }
+  .sheet-import-panel--columns > .sheet-import-body { gap: 12px; }
+  .sheet-import-columns-workspace:has(> .sheet-import-delimiter, > .sheet-import-column-settings) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 16rem);
+    grid-template-rows: auto 1fr;
+    align-items: start;
+    gap: 10px 16px;
+  }
+  .sheet-import-columns-workspace:has(> .sheet-import-delimiter, > .sheet-import-column-settings) > .sheet-import-mapping {
+    grid-column: 1; grid-row: 1 / span 2;
+  }
+  .sheet-import-columns-workspace > :is(.sheet-import-delimiter, .sheet-import-column-settings) { grid-column: 2; }
+  .sheet-import-columns-workspace > .sheet-import-delimiter {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px);
+  }
+  .sheet-import-columns-workspace > .sheet-import-delimiter > .sheet-import-meta { grid-column: 1; }
+  .sheet-import-column-settings { gap: 8px; }
+  .sheet-import-panel--columns .sheet-import-map {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px;
+    padding: 0 12px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px);
+  }
+  .sheet-import-panel--columns :is(.sheet-import-map-heading, .sheet-import-map-row) {
+    display: grid; grid-column: 1 / -1; grid-row: auto;
+    grid-template-columns: subgrid; grid-template-rows: auto;
+    align-items: center; column-gap: 12px; padding: 6px 0;
+    border: 0; border-radius: 0; border-bottom: 1px solid var(--border);
+  }
+  .sheet-import-panel--columns .sheet-import-map-heading {
+    padding-block: 8px; color: var(--muted); font-size: 12px; font-weight: 650;
+  }
+  .sheet-import-panel--columns .sheet-import-map-row:last-child { border-bottom: 0; }
+  .sheet-import-panel--columns .sheet-import-map-row[data-problem="true"] .sheet-import-select { border-color: var(--warn); }
   ${SHEET_IMPORT_REVIEW} {
     grid-template-columns: minmax(0, 1fr) 266px;
   }

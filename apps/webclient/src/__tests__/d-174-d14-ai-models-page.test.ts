@@ -107,6 +107,10 @@ interface FakeElement {
   remove(): void;
   addEventListener(name: string, fn: (ev: unknown) => void): void;
   removeEventListener(name: string, fn: (ev: unknown) => void): void;
+  // As the DOM's: the Usage tab's budget card (ea4f571bff, `settings/ai-budget-usage.ts`) builds from its parent's
+  // document and appends nodes and text.
+  readonly ownerDocument: { createElement(tag: string): FakeElement };
+  append(...nodes: Array<FakeElement | string>): void;
 }
 
 const makeFakeElement = (tagName: string): FakeElement => {
@@ -149,6 +153,17 @@ const makeFakeElement = (tagName: string): FakeElement => {
     get firstChild() {
       return children[0] ?? null;
     },
+    get ownerDocument() {
+      return FAKE_OWNER_DOCUMENT;
+    },
+    append: (...nodes) => {
+      for (const node of nodes) {
+        if (typeof node !== 'string') { el.appendChild(node); continue; }
+        const text = makeFakeElement('#text');
+        text.textContent = node;
+        el.appendChild(text);
+      }
+    },
     remove: () => {
       if (el.parent) el.parent.removeChild(el);
     },
@@ -170,6 +185,7 @@ const makeFakeElement = (tagName: string): FakeElement => {
 const makeFakeDocument = () => ({
   createElement: (tag: string) => makeFakeElement(tag),
 });
+const FAKE_OWNER_DOCUMENT = makeFakeDocument();
 
 const findByAttr = (root: FakeElement, attr: string): FakeElement | null => {
   if (root.hasAttribute(attr)) return root;

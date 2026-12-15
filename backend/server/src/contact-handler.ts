@@ -1,6 +1,6 @@
 /** D-121 Phase 1 — rpc handlers for `contact.*`.
  *
- *  Nine methods:
+ *  Contact warehouse and owner tools:
  *    - search.local: paired-owner saved-identifier search
  *    - upsert / list / get / delete: warehouse CRUD (D-121 P1)
  *    - resolve: identifier → contact_id resolver (D-145 PA8 follow-on)
@@ -8,6 +8,7 @@
  *      source's assertion behind each projected field, not just the winner
  *    - create_by_name: a contact from a name alone (D-336 slice H)
  *    - add_email: a contact with no address gets its email (D-336 slice I)
+ *    - recipient_groups: saved recipient lists for new mail
  *
  *  The mail / calendar derivation paths populate `data.contact`
  *  automatically; this surface covers manual UI entry plus convenience
@@ -16,6 +17,8 @@
  *  happens inside the store. */
 
 import {
+  CONTACT_RECIPIENT_GROUP_MEMBER_MAX,
+  CONTACT_RECIPIENT_GROUP_NAME_MAX,
   MEMORY_CLAIM_PART_MAX,
   RpcError,
   isContactAliasPlatform,
@@ -31,6 +34,7 @@ import type {
   ServerRpcRegistry,
   ContactContributionView,
   ContactRecord,
+  ContactRecipientGroupSave,
   ContactSearchLocalRequest,
   ContactSearchLocalResponse,
   ContactAdditionalIdentifiers,
@@ -42,10 +46,16 @@ import type {
   TimelineRollup,
 } from '@recued/contracts';
 import type { WsClient } from './ws-server.js';
+import { resolveGatedClientInstanceId } from './ws-client-identity.js';
 import { isMentionOnlyEmail, type ContactStore } from './storage/contact-store.js';
+import type { ContactMailAutomationStore } from './storage/contact-mail-automation-store.js';
+import type { ContactStopListStore } from './storage/contact-stop-list-store.js';
 
 export interface ContactRpcDeps {
   store: ContactStore;
+  mailAutomation?: ContactMailAutomationStore;
+  /** D-410 slice 12a, step 1 — the owner's stop list (Purpose, §3.2), beside the pause. */
+  stopList?: ContactStopListStore;
   now?: () => number;
   /** D-161 P2 — origin provenance facet for the manual `contact.upsert`
    *  write, SERVER-INJECTED (never read from `args`). Two injection sites:
@@ -432,10 +442,10 @@ const retiredPlaceholder = (store: ContactStore, email: string): ContactRecord |
   }
 };
 
-export const handleContactGet = async (
+const readContactDetails = (
   deps: ContactRpcDeps,
   args: { email: string },
-): Promise<{ contact: ContactRecord | null; identifiers?: ContactAdditionalIdentifiers }> => {
+): { contact: ContactRecord | null; identifiers?: ContactAdditionalIdentifiers } => {
   if (typeof args.email !== 'string' || !args.email.trim()) {
     throw new RpcError('bad_request', 'contact.get: email is required');
   }
@@ -452,6 +462,16 @@ export const handleContactGet = async (
   };
   return { contact, ...(identifiers.emails.length || identifiers.phones.length ? { identifiers } : {}) };
 };
+
+export const handleContactGet = async (
+  deps: ContactRpcDeps, args: { email: string },
+) => readContactDetails(deps, args);
+
+const contactMailAutomationEmails = ({ contact, identifiers }: ReturnType<typeof readContactDetails>): Set<string> =>
+  contact && contact.merged_into === undefined
+    ? new Set([contact.email, ...(identifiers?.emails ?? [])].map(canonicalizeEmail)
+      .filter(email => isMailboxAddress(email) && !isMentionOnlyEmail(email)))
+    : new Set();
 
 /** D-205 merge-review item 3 — the PER-SOURCE value view.
  *
@@ -649,6 +669,50 @@ export const handleContactResolve = async (
   };
 };
 
+const requireRecipientGroupOwner = (client: WsClient): void => {
+  if (!resolveGatedClientInstanceId(client)) {
+    throw new RpcError('unauthorized', 'Recipient groups require a paired client.', 401);
+  }
+};
+
+const requireRecipientGroupId = (id: unknown): void => {
+  if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) {
+    throw new RpcError('bad_request', 'Choose a recipient group.', 400);
+  }
+};
+
+const validateRecipientGroupSave = (args: ContactRecipientGroupSave): ContactRecipientGroupSave => {
+  requireRecipientGroupId(args?.id);
+  const { id, expected_revision, members } = args;
+  const name = typeof args.name === 'string' ? args.name.trim() : '';
+  if (!name || name.length > CONTACT_RECIPIENT_GROUP_NAME_MAX || /[\x00-\x1f\x7f]/.test(name)) {
+    throw new RpcError('bad_request', `Enter a group name of up to ${CONTACT_RECIPIENT_GROUP_NAME_MAX} characters.`, 400);
+  }
+  if (!Number.isSafeInteger(expected_revision) || expected_revision < 0) {
+    throw new RpcError('bad_request', 'Check the current recipient group before saving.', 400);
+  }
+  if (!Array.isArray(members) || members.length < 1 || members.length > CONTACT_RECIPIENT_GROUP_MEMBER_MAX) {
+    throw new RpcError('bad_request', `Choose from 1 to ${CONTACT_RECIPIENT_GROUP_MEMBER_MAX} contacts.`, 400);
+  }
+  const contactIds = new Set<string>(), emails = new Set<string>();
+  const normalized = members.map(member => {
+    const contact_id = member?.contact_id;
+    const address = typeof member?.email === 'string' ? member.email.trim() : '';
+    if (typeof contact_id !== 'string' || !contact_id.trim() || contact_id.length > 128
+      || !isMailboxAddress(address)) {
+      throw new RpcError('bad_request', 'Choose a saved email address for each member.', 400);
+    }
+    const email = canonicalizeEmail(address);
+    if (contactIds.has(contact_id) || emails.has(email)) {
+      throw new RpcError('bad_request', 'Each contact and email address can appear once in a recipient group.', 400);
+    }
+    contactIds.add(contact_id);
+    emails.add(email);
+    return { contact_id, email };
+  });
+  return { id, expected_revision, name, members: normalized };
+};
+
 type ContactMethods =
   | 'contact.upsert'
   | 'contact.create_by_name'
@@ -657,6 +721,12 @@ type ContactMethods =
   | 'contact.search.local'
   | 'contact.list'
   | 'contact.get'
+  | 'contact.mail_automation.set'
+  | 'contact.stop_list.set'
+  | 'contact.recipient_groups.list'
+  | 'contact.recipient_groups.get'
+  | 'contact.recipient_groups.save'
+  | 'contact.recipient_groups.delete'
   | 'contact.contributions'
   | 'contact.delete'
   | 'contact.resolve';
@@ -687,6 +757,12 @@ export const makeContactHandlers = (
       'contact.list',
       'contact.search.local',
       'contact.get',
+      'contact.mail_automation.set',
+      'contact.stop_list.set',
+      'contact.recipient_groups.list',
+      'contact.recipient_groups.get',
+      'contact.recipient_groups.save',
+      'contact.recipient_groups.delete',
       'contact.contributions',
       'contact.delete',
       'contact.resolve',
@@ -712,8 +788,72 @@ export const makeContactHandlers = (
         handleContactChangeEmail(upsertDeps, args as Parameters<typeof handleContactChangeEmail>[1]),
       'contact.list': async (args) =>
         handleContactList(deps, args as Parameters<typeof handleContactList>[1]),
-      'contact.get': async (args) =>
-        handleContactGet(deps, args as Parameters<typeof handleContactGet>[1]),
+      'contact.get': async (args, client) => {
+        const details = readContactDetails(deps, args);
+        if (args.include_mail_automation !== true || !resolveGatedClientInstanceId(client)) return details;
+        const emails = [...contactMailAutomationEmails(details)];
+        return {
+          ...details,
+          ...(deps.mailAutomation ? { mail_automation: emails.map(deps.mailAutomation.read) } : {}),
+          // D-410 slice 12a, step 1 — and each address's place on the stop list.
+          ...(deps.stopList ? { stop_list: emails.map(deps.stopList.read) } : {}),
+        };
+      },
+      'contact.mail_automation.set': async (args, client) => {
+        if (!resolveGatedClientInstanceId(client)) {
+          throw new RpcError('unauthorized', 'Changing automated email settings requires a paired client.', 401);
+        }
+        if (!deps.mailAutomation) throw new RpcError('not_configured', 'Automated email settings are unavailable on this server.', 503);
+        const email = canonicalizeEmail(args?.email);
+        if (typeof args?.contact !== 'string' || !args.contact.trim() || !email || typeof args.paused !== 'boolean'
+          || !Number.isSafeInteger(args.expected_revision) || args.expected_revision < 0) {
+          throw new RpcError('bad_request', 'Choose an address on this contact and check its current setting.', 400);
+        }
+        const details = readContactDetails(deps, { email: args.contact });
+        if (!contactMailAutomationEmails(details).has(email)) {
+          throw new RpcError('not_found', 'This address is unavailable on the current contact.', 404);
+        }
+        return deps.mailAutomation.change(email, args.paused, args.expected_revision);
+      },
+      // D-410 slice 12a, step 1 — the owner puts an address of this contact on the stop list, or takes it off: the only
+      // way one comes off it (Purpose, §3.2). A paired client only; the prefix is closed to agents.
+      'contact.stop_list.set': async (args, client) => {
+        if (!resolveGatedClientInstanceId(client)) {
+          throw new RpcError('unauthorized', 'Changing the stop list requires a paired client.', 401);
+        }
+        if (!deps.stopList) throw new RpcError('not_configured', 'The stop list is unavailable on this server.', 503);
+        const email = canonicalizeEmail(args?.email);
+        if (typeof args?.contact !== 'string' || !args.contact.trim() || !email || typeof args.listed !== 'boolean'
+          || !Number.isSafeInteger(args.expected_revision) || args.expected_revision < 0) {
+          throw new RpcError('bad_request', 'Choose an address on this contact and check its place on the stop list.', 400);
+        }
+        const details = readContactDetails(deps, { email: args.contact });
+        if (!contactMailAutomationEmails(details).has(email)) {
+          throw new RpcError('not_found', 'This address is unavailable on the current contact.', 404);
+        }
+        return deps.stopList.change(email, args.listed, args.expected_revision, (deps.now ?? Date.now)());
+      },
+      'contact.recipient_groups.list': async (_args, client) => {
+        requireRecipientGroupOwner(client);
+        return { groups: deps.store.recipientGroups.list() };
+      },
+      'contact.recipient_groups.get': async (args, client) => {
+        requireRecipientGroupOwner(client);
+        requireRecipientGroupId(args?.id);
+        return deps.store.recipientGroups.get(args.id);
+      },
+      'contact.recipient_groups.save': async (args, client) => {
+        requireRecipientGroupOwner(client);
+        return deps.store.recipientGroups.save(validateRecipientGroupSave(args));
+      },
+      'contact.recipient_groups.delete': async (args, client) => {
+        requireRecipientGroupOwner(client);
+        requireRecipientGroupId(args?.id);
+        if (!Number.isSafeInteger(args.expected_revision) || args.expected_revision < 1) {
+          throw new RpcError('bad_request', 'Check the current recipient group before deleting.', 400);
+        }
+        return deps.store.recipientGroups.remove(args);
+      },
       'contact.contributions': async (args) =>
         handleContactContributions(
           deps,

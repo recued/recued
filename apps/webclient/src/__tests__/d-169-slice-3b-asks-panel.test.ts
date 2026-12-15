@@ -302,6 +302,24 @@ describe('D-169 P2 Slice 3b — webclient Approvals panel', () => {
     mount.dispose();
   });
 
+  it('D-410 slice 10, part 3 — re-fetches on `notification.ask_listed` (an ask listed with no notice anywhere)', async () => {
+    const runList = vi
+      .fn<() => Promise<{ asks: ReadonlyArray<ServerPendingAsk> }>>()
+      .mockResolvedValueOnce({ asks: [] })
+      .mockResolvedValue({ asks: [ask('held')] });
+    const { host, sub, mount } = mountFor(runList);
+    await mount.whenLoaded();
+    expect(collectByAttr(host, ASK_CARD_ATTR)).toHaveLength(0);
+
+    sub!.fire('notification.ask_listed', { kind: 'notification.ask_listed', ask_id: 'held' });
+    await tick();
+    await mount.whenLoaded();
+
+    expect(runList).toHaveBeenCalledTimes(2);
+    expect(collectByAttr(host, ASK_CARD_ATTR).map((c) => c.getAttribute(ASK_CARD_ATTR))).toEqual(['held']);
+    mount.dispose();
+  });
+
   it('re-fetches on a live `notification.ask_closed` bus frame (the closed ask drops)', async () => {
     const runList = vi
       .fn<() => Promise<{ asks: ReadonlyArray<ServerPendingAsk> }>>()
@@ -461,19 +479,28 @@ describe('D-169 P2 Slice 3b — webclient Approvals panel', () => {
     mount.dispose();
   });
 
-  it('subscribes to both ask bus kinds + dispose unsubscribes both, removes the root, and is idempotent', async () => {
+  it('subscribes to the four ask bus kinds and a case\'s change + dispose unsubscribes them, removes the root, and is idempotent', async () => {
     const runList = vi.fn(async () => ({ asks: [ask('a1')] }));
     const { host, sub, mount } = mountFor(runList);
     await mount.whenLoaded();
 
     expect(sub!.count('notification.ask')).toBe(1);
     expect(sub!.count('notification.ask_closed')).toBe(1);
+    // D-410 ruling 19 — and the AI's advice on an open ask, read after it was raised.
+    expect(sub!.count('notification.ask_advice')).toBe(1);
+    // D-410 slice 10, part 3 — and an ask listed with no notice anywhere.
+    expect(sub!.count('notification.ask_listed')).toBe(1);
+    // D-410 part 5b — and an AI automation's case changing, for an ask in that case (a case taken over).
+    expect(sub!.count('ai_automation.case_changed')).toBe(1);
     expect(collectByAttr(host, ASKS_PANEL_HOST_ATTR)).toHaveLength(1);
 
     mount.dispose();
-    expect(sub!.unsubCount()).toBe(2); // both listeners dropped
+    expect(sub!.unsubCount()).toBe(5); // every listener dropped
     expect(sub!.count('notification.ask')).toBe(0);
     expect(sub!.count('notification.ask_closed')).toBe(0);
+    expect(sub!.count('notification.ask_advice')).toBe(0);
+    expect(sub!.count('notification.ask_listed')).toBe(0);
+    expect(sub!.count('ai_automation.case_changed')).toBe(0);
     // The panel's root is detached from the host.
     expect(collectByAttr(host, ASKS_PANEL_HOST_ATTR)).toHaveLength(0);
 
@@ -484,7 +511,7 @@ describe('D-169 P2 Slice 3b — webclient Approvals panel', () => {
 
     // Idempotent.
     expect(() => mount.dispose()).not.toThrow();
-    expect(sub!.unsubCount()).toBe(2);
+    expect(sub!.unsubCount()).toBe(5);
   });
 
   it('works without a subscriber (no live updates) — seed renders, no throw on dispose', async () => {
@@ -492,5 +519,81 @@ describe('D-169 P2 Slice 3b — webclient Approvals panel', () => {
     await mount.whenLoaded();
     expect(collectByAttr(host, ASK_CARD_ATTR)).toHaveLength(1);
     expect(() => mount.dispose()).not.toThrow();
+  });
+});
+
+describe('D-410 slice 4a, part 2 — asks the server withdrew stay out of the list (retire)', () => {
+  it('hides them at once, keeps them out of a read that still lists them or fails, and lets them go once one does not', async () => {
+    const reads: Array<'fail' | ServerPendingAsk[]> = [[ask('a1'), ask('a2'), ask('a3')], 'fail', [ask('a1'), ask('a2'), ask('a3')],
+      [ask('a3')], [ask('a1'), ask('a3')]];
+    const runList = vi.fn(async () => {
+      const next = reads.shift()!;
+      if (next === 'fail') throw new Error('offline');
+      return { asks: next };
+    });
+    const { mount } = mountFor(runList);
+    await mount.whenLoaded();
+
+    mount.retire(['a1', 'a2']);
+    expect(mount.getAsks().map((each) => each.ask_id)).toEqual(['a3']);
+    await mount.refresh();
+    expect([mount.getState(), mount.getAsks().map((each) => each.ask_id)]).toEqual(['error', ['a3']]);
+    await mount.refresh();
+    expect(mount.getAsks().map((each) => each.ask_id)).toEqual(['a3']);
+    // A read without them releases them: the same id raised again shows.
+    await mount.refresh();
+    await mount.refresh();
+    expect(mount.getAsks().map((each) => each.ask_id)).toEqual(['a1', 'a3']);
+
+    // Nothing to retire changes nothing; after dispose it is a no-op.
+    const before = mount.getAsks();
+    mount.retire([]);
+    expect(mount.getAsks()).toBe(before);
+    mount.dispose();
+    expect(() => mount.retire(['a3'])).not.toThrow();
+  });
+});
+
+describe('D-410 ruling 23, step 23f — an ask shown here that closed with a reason the owner is told', () => {
+  it('is kept with why, newest first and the newest three, while it leaves the list; Dismiss clears them', async () => {
+    const runList = vi
+      .fn<() => Promise<{ asks: ReadonlyArray<ServerPendingAsk> }>>()
+      .mockResolvedValueOnce({ asks: [ask('a1'), ask('a2', { title: undefined, text: 'Pay the bill?\nIt is due.' }),
+        ask('a3'), ask('a4'), ask('a5')] })
+      .mockResolvedValue({ asks: [] });
+    const changes: Array<ReadonlyArray<{ ask_id: string; title: string; note: string }>> = [];
+    const doc = makeFakeDocument();
+    const sub = makeFakeSubscriber();
+    const mount = mountAsksPanel({ host: doc.createElement('div') as unknown as HTMLElement,
+      document: doc as unknown as Document, runList, runSubmitAnswer: vi.fn(async () => ({ ok: true as const })),
+      subscribe: sub.on, headless: true, onChange: (state) => { changes.push(state.closed); } });
+    await mount.whenLoaded();
+    expect(mount.getClosed()).toEqual([]);
+    const close = (ask_id: string, note?: string) => sub.fire('notification.ask_closed',
+      { kind: 'notification.ask_closed', ask_id, ...(note !== undefined ? { note } : {}) });
+    close('a1', 'Replaced by a newer version.');
+    // Its title, else its text's first line.
+    close('a2', ' Replaced by a newer version. ');
+    // Answered: no reason, nothing kept.
+    close('a3');
+    // Never shown here: nothing kept.
+    close('elsewhere', 'Replaced by a newer version.');
+    expect(mount.getClosed()).toEqual([
+      { ask_id: 'a2', title: 'Pay the bill?', note: 'Replaced by a newer version.' },
+      { ask_id: 'a1', title: 'Approval a1', note: 'Replaced by a newer version.' },
+    ]);
+    expect(changes.at(-1)).toEqual(mount.getClosed());
+    close('a4', 'Replaced by a newer version.');
+    close('a5', 'Replaced by a newer version.');
+    expect(mount.getClosed().map((entry) => entry.ask_id)).toEqual(['a5', 'a4', 'a2']);
+    await tick();
+    await mount.whenLoaded();
+    // They left the list; why stays until the owner dismisses it.
+    expect(mount.getAsks()).toEqual([]);
+    expect(mount.getClosed()).toHaveLength(3);
+    mount.dismissClosed();
+    expect(mount.getClosed()).toEqual([]);
+    expect(changes.at(-1)).toEqual([]);
+    mount.dispose();
   });
 });

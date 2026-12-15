@@ -75,6 +75,8 @@ export type {
 export { MAIL_SENT_RECONCILIATION_MAX_WINDOW_MS } from '@recued/contracts';
 
 export type MailProviderKind = 'imap' | 'gmail' | 'graph' | 'smtp';
+export const isGmailLabelId = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\p{Cc}]/u.test(value);
 
 export interface InboundMailAttachmentPart {
   filename: string;
@@ -810,13 +812,17 @@ export interface MailFolderSnapshot {
 }
 
 export interface ProviderSyncEvent {
-  /** `folder` (IMAP): reconcile one folder's rows with `folder`. */
-  kind: ProviderSyncEventKind | 'folder';
+  /** `folder` (IMAP): reconcile one folder's rows with `folder`. `state` (D-413, Gmail's recovery): a stored
+   *  message's read, flag, folder and labels as the provider's listings show them, folded into its row as a verified
+   *  mutation is — nothing of the message is read again. */
+  kind: ProviderSyncEventKind | 'folder' | 'state';
   source_id: string;
   /** Present on `created` and `updated`, omitted on `deleted`. */
   message?: CanonicalMessage;
   /** Present on `folder`. */
   folder?: MailFolderSnapshot;
+  /** Present on `state`. */
+  state?: MailMutationResult;
   /** D-318 step 6 — found by the provider's recovery scan, not as it arrived:
    *  its change cursor had expired (Gmail's history, Graph's delta), so the
    *  window was listed again. The email chat door runs no request found so
@@ -836,13 +842,74 @@ export interface ProviderHealth {
   pending_queue_size: number;
 }
 
+/** 2026-12-01 — a message the mailbox already holds, as a re-scan needs to know it: its labels, and whether its
+ *  stored copy is whole. `complete` is false when the email showed attachments and none of them was stored (their
+ *  fetch failed): reading it in full again is the retry. */
+export interface MailStoredMessage {
+  readonly labels: readonly string[];
+  readonly complete: boolean;
+  /** D-413 slice 1 — the row's state, for a provider that compares by state rather than by labels (Outlook): read,
+   *  flagged, and its folder as the row names it. Absent on a row that does not say. */
+  readonly is_read?: boolean;
+  readonly is_flagged?: boolean;
+  readonly folder?: string;
+  /** D-413 slice 1 — the email's Message-ID, normalized as stored (`rfc_message_id`): what an IMAP folder that was
+   *  renumbered is matched by. */
+  readonly rfc_message_id?: string;
+}
+
+/** 2026-12-01 — what the mailbox holds of the messages a listing named, by `source_id`; an id it does not hold is
+ *  absent from the answer. Supplied by the collection, which owns the rows. */
+export type MailStoredMessages = (source_ids: readonly string[]) => Promise<ReadonlyMap<string, MailStoredMessage>>;
+
 export interface InitialScanOptions {
   backfill_days: number;
+  /** D-413 slice 3 — where the read's window starts, to the millisecond: the mailbox's stored start (its year setting),
+   *  never before D-403's `sync_from`; `null` for all mail, which lists with no lower date. Absent ⇒ `backfill_days`
+   *  back from now, as a restart's short scan asks. */
+  since?: number | null;
   onMessage: (msg: CanonicalMessage) => Promise<boolean>;
   /** A mailbox/folder read succeeded, including an empty result. Called before
    * message or attachment hydration, so access can be confirmed during a long
    * backfill. Token exchange and profile reads alone are not this evidence. */
   onAccessVerified?: () => void;
+  /** 2026-12-01 — what the mailbox already holds of what a listing named. D-413 slice 2: a copy held whole is not
+   *  read again at all (its later changes come through the provider's change history, whose position a first read
+   *  takes before it lists); only what is missing, or a copy missing its attachments, is read in full. Without it,
+   *  every listed message is read in full, as before. */
+  storedMessages?: MailStoredMessages;
+  /** D-413 slice 2 — how far the read has come, after its listing and after each message it reads. */
+  onProgress?: (progress: InitialScanProgress) => void;
+}
+
+/** D-413 slice 2 — a first read's progress: how many messages its listing named, how many of those the mailbox did
+ *  not hold (what it reads), how many of those it has read, and the date of the last one read (it reads newest
+ *  first, so how far back it has come). `per_minute` is the pace it reads at, when the provider sets one. */
+export interface InitialScanProgress {
+  readonly listed: number;
+  readonly missing: number;
+  readonly read: number;
+  readonly through: number | null;
+  readonly per_minute?: number;
+}
+
+/** D-413 — the `source_id`s of the copies the mailbox holds that were received in `[from, to)` (unix-ms), newest
+ *  first; with `folder`, only the rows whose `folder` hot field is that. Supplied by the collection, which owns the
+ *  rows. */
+export type MailStoredIds = (from: number, to: number, folder?: string) => Promise<readonly string[]>;
+
+/** 2026-12-01 — what continuous sync may know of the mailbox. Gmail's recovery, when its history position has aged
+ *  out, lists the window again and compares it with what the mailbox holds (D-413 slice 1). */
+export interface ProviderSyncOptions {
+  storedMessages?: MailStoredMessages;
+  /** D-413 — the stored copies of a date range: one a recovery's listing missed was deleted or moved meanwhile, or
+   *  its date differs from the provider's, and is checked on its own. */
+  storedIds?: MailStoredIds;
+  /** D-413 — the earliest date (unix-ms) the mailbox lists: its window, never before its start date (D-403's
+   *  `sync_from`), to the millisecond. A recovery lists nothing older: a copy from before the start is not stored
+   *  again, so listing it would read it in full at every recovery for nothing. Absent ⇒ the provider's configured
+   *  `backfill_days` back from now. D-413 slice 3: `null` for a mailbox of all mail, listed with no lower date. */
+  listingStart?: () => number | null;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -1058,10 +1125,21 @@ export const createMailSyncOutcomeReporter = (deps: {
   };
 };
 
-/** Trusted server checks, repeated after SMTP journal I/O and before submission. */
+/** Trusted server checks at the provider's delivery handoff. */
 export interface MailDispatchBoundary {
   revalidate?(): Promise<void>;
   assertActive(): void;
+}
+
+export const isOutlookMoveFolderId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[A-Za-z0-9_+=/\-]{1,2048}$/u.test(value);
+
+/** D-413 — see `MailProvider.openMessageReader`. */
+export interface MailMessageReader {
+  /** As `MailProvider.fetchMessage`: `null` when the provider no longer has the message; a read that failed throws. */
+  fetchMessage(source_id: string): Promise<CanonicalMessage | null>;
+  /** Ends what it kept (IMAP: signs out). A read after it throws. */
+  close(): Promise<void>;
 }
 
 export interface MailProvider {
@@ -1086,6 +1164,9 @@ export interface MailProvider {
    *  known (pre-P4.x); the rpc layer skips the self-loop guard in
    *  that case rather than rejecting every send. */
   readonly accountEmail: string;
+  /** The provider-verified ID for its well-known Inbox. With lookup disabled,
+   * only a verified ID cached by this provider instance may be returned. */
+  inboxFolderId?(allowLookup: boolean): Promise<string | undefined>;
 
   /** Bring the provider online. Throws `COLLECTION_SOURCE_UNREACHABLE`-
    *  shaped errors when the source is unreachable so
@@ -1101,6 +1182,16 @@ export interface MailProvider {
    *  mail included, and one read of every message's flags brings in the flags
    *  changed and the messages deleted meanwhile (`MailFolderSnapshot`). */
   readonly resumesFromCursor?: boolean;
+  /** D-413 slice 2 — true when this provider's live sync may run beside its first read: its change position is
+   *  taken before the read's first `onAccessVerified`, and the live loop shares no state the read is still building.
+   *  The collection then starts live sync on that first call, so mail keeps arriving during a read that takes a day.
+   *  Otherwise live sync starts once the read has ended, as before (D-315: never beside it). Gmail's history is the
+   *  first; Graph confirms access inside its delta seeding, and IMAP's catch-up reads what its scan listed. */
+  readonly liveBesideFirstRead?: boolean;
+  /** D-413 slice 4 — waits until one more whole message may be read in bulk. A mail-facts backfill's read again is paced
+   *  as a first read is (§3.5): Gmail's costs 60 of the 4,000 units a minute its first read keeps to, one budget for
+   *  the two. A provider that names no budget leaves it out (Graph and IMAP: their own limits). */
+  paceRead?(signal?: AbortSignal): Promise<void>;
 
   /** Fetch the last `backfill_days` of messages. `onMessage` runs
    *  per entry; returning `false` aborts the scan. Implementations
@@ -1108,7 +1199,7 @@ export interface MailProvider {
   initialScan(opts: InitialScanOptions): Promise<void>;
   /** Begin continuous sync. Returns a stop function that cancels
    *  timers / closes IDLE connections. */
-  startSync(cb: ProviderSyncCallback): Promise<() => Promise<void>>;
+  startSync(cb: ProviderSyncCallback, opts?: ProviderSyncOptions): Promise<() => Promise<void>>;
   /** Release connections + timers. Called from
    *  `MailCollection.close()` on drain. Idempotent. */
   close(): Promise<void>;
@@ -1181,6 +1272,12 @@ export interface MailProvider {
    *  without it leaves those readers to the stored copy. */
   fetchMessage?(source_id: string, options?: { includeReplyParent?: boolean }): Promise<CanonicalMessage | null>;
 
+  /** D-413 — many messages read again as `fetchMessage` reads one, through what the provider can keep between them, for
+   *  a job that reads years of stored mail (a mail-facts backfill). IMAP keeps ONE dedicated connection where
+   *  `fetchMessage` opens one per message: a backfill signs in once, not once per email. The caller closes it.
+   *  Optional: without it, the caller reads with `fetchMessage`. */
+  openMessageReader?(): MailMessageReader;
+
   // ── D-239 write-back: mutating a message that already exists ──────
   //
   // Every method here is VERIFIED-THEN-REFLECTED (D-117 decision 3, held
@@ -1236,6 +1333,18 @@ export interface MailProvider {
     source_id: string;
     flagged: boolean;
   }): Promise<MailMutationResult>;
+
+  /** Whether changing Inbox membership preserves identity and keeps the
+   *  message within this enrollment's sync scope. */
+  canChangeInbox?(labels: readonly string[], inInbox: boolean): boolean;
+
+  /** Existing custom labels in the enrolled Gmail mailbox. */
+  listUserLabels?(): Promise<import('@recued/contracts').MailUserLabel[]>;
+
+  /** Outlook filing destinations, read from the same mailbox as the message. */
+  readMovePlacement?(sourceId: string): Promise<{ source_id: string; folder_id: string; rfc_message_id?: string } | null>;
+  listMoveFolders?(parentId?: string): Promise<import('@recued/contracts').MailMoveFolder[]>;
+  getMoveFolder?(id: string): Promise<import('@recued/contracts').MailMoveFolder | null>;
 
   /** Relocate the message. The returned `source_id` may DIFFER from the
    *  one passed in — IMAP re-keys on COPY+EXPUNGE and Graph mints a new
@@ -1445,7 +1554,7 @@ export function assertSendCapable(
   provider: MailProvider,
 ): asserts provider is MailProvider & {
   readonly sendCapable: true;
-  send: (msg: OutgoingMessage) => Promise<SentMessageMeta>;
+  send: (msg: OutgoingMessage, boundary?: MailDispatchBoundary) => Promise<SentMessageMeta>;
 } {
   if (!provider.sendCapable || typeof provider.send !== 'function') {
     throw new IngredientError(

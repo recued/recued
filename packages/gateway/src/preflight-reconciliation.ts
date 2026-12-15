@@ -81,6 +81,7 @@ import {
   readKindGrantOffer,
   mergeValueLabels,
   reviewedEachTime,
+  isEveryTimeLiftReason,
   isOperationSpecHash,
   kernelWriteStaysInRecued,
   browserActNamesTabs,
@@ -97,6 +98,7 @@ import {
   getMessengerVendorDeclaration,
   MAIL_CHAT_DOOR_VENDOR,
   WRITE_STAYS_IN_RECUED_CLAUSE,
+  aiAutomationOf,
 } from '@recued/contracts';
 import type {
   ApprovalValueLabels,
@@ -105,6 +107,7 @@ import type {
   OriginUnit,
   OriginUnitKind,
   AuthorizationProvenance,
+  ExecutionSource,
   BrowserPassAnswerKind,
   BrowserPassOffer,
   OperationApproval,
@@ -152,6 +155,27 @@ export const PREFLIGHT_ASK_OPTIONS: readonly AskOption[] = [
   { id: 'approve', label: 'Approve' },
   { id: 'deny', label: 'Deny' },
 ];
+
+/** D-410 slice 10, part 3 — a batch an AI automation held past its limits (spec §17.1) is answered Release or Hold,
+ *  never Approve or Deny. Release lets every call in it go, as an Approve of each. Hold lets none go: each call keeps an
+ *  approval of its own, listed with no notice of its own (`AskExtras.listed_only`), which the host raises
+ *  (`holdEach`). The owner's ruling, 2026-12-08: "Each waits for you". */
+export const HELD_BATCH_RELEASE_OPTION_ID = 'release';
+export const HELD_BATCH_HOLD_OPTION_ID = 'hold';
+export const PREFLIGHT_HELD_BATCH_OPTIONS: readonly AskOption[] = [
+  { id: HELD_BATCH_RELEASE_OPTION_ID, label: 'Release' },
+  { id: HELD_BATCH_HOLD_OPTION_ID, label: 'Hold' },
+];
+/** D-410 slice 10, part 3 — a held batch's own words: why its calls waited, and what Hold does. */
+export const HELD_BATCH_WHY = 'Each came after the automation had done as much on its own as its limits allow, so '
+  + 'Recued kept them to ask you once.';
+export const HELD_BATCH_HOLD_WORDS = 'Hold keeps each one waiting for you in Approvals and in its case, with no notice '
+  + 'of its own.';
+
+/** D-410 slice 10, part 3 — is this ask a held batch's (answered Release or Hold)? Read off its payload. */
+export const isHeldBatchAsk = (
+  ask: { readonly handler_kind: string; readonly handler_payload: Record<string, unknown> },
+): boolean => ask.handler_kind === PREFLIGHT_GATHERED_HANDLER_KIND && ask.handler_payload.held_batch === true;
 
 /** D-177 P3 (N.5) — the third answer: approve AND mint a session grant so
  *  the exact same call repeats without re-asking for the rest of the channel
@@ -332,6 +356,10 @@ export interface PreflightAskContext {
   gathered?: {
     items: ReadonlyArray<Pick<BatchedApprovalItem, 'summary' | 'args_preview'>>;
     members: ReadonlyArray<Record<string, unknown>>;
+    /** D-410 slice 10, part 3 — a batch an AI automation held past its limits: answered Release or Hold
+     *  (`PREFLIGHT_HELD_BATCH_OPTIONS`), in its own words, offering nothing that stands. Its members are the
+     *  automation's own calls, each a raw hold (a Tier-1 write of its case's chat), so a recipe's words never read it. */
+    held?: true;
   };
   /** A held `foreach` step: every call this ONE approval covers. The engine
    *  approves the step's remaining same-target items together, so an ask that
@@ -760,7 +788,7 @@ const heldBrowserSteps = (target: unknown, args: Record<string, unknown> | undef
       lines.push(`${n} ${action} your ${files.length === 1 ? 'file' : 'files'} ${files.join(', ')} ${step.delivery === 'drop' ? 'onto' : 'into'} ${element}, for the site to receive.`);
     } else if (step.do === 'click') {
       acts = true;
-      lines.push(`${n} ${step.count === 2 ? 'Double-clicks' : 'Clicks'} ${element}${step.download_wait === undefined ? ''
+      lines.push(`${n} ${step.count === 3 ? 'Triple-clicks' : step.count === 2 ? 'Double-clicks' : 'Clicks'} ${element}${step.download_wait === undefined ? ''
         : ` and waits up to ${step.download_wait} seconds to save its generated download`}.`);
     } else if (step.do === 'submit') {
       acts = true;
@@ -797,14 +825,44 @@ const heldBrowserSteps = (target: unknown, args: Record<string, unknown> | undef
     + `${acts ? 'A click or a sent form cannot be undone. ' : ''}It stops at the first step that does not work.`;
 };
 
+/** D-410 slice 4a, part 2 — a stored hold's source is an AI automation's. Read defensively: stored JSON. */
+const isAiAutomationSource = (source: unknown): boolean =>
+  typeof source === 'object' && source !== null && aiAutomationOf(source as ExecutionSource) !== undefined;
+
+/** D-410 slice 4b — the longest name an ask says: a Chat titled by a long subject is cut, never the ask. */
+const AI_AUTOMATION_NAME_MAX = 120;
+
+/** D-410 slice 4b — the names an AI automation's held call recorded (`ai_automation_names`): its automation and its
+ *  case's Chat, each on one line and cut to {@link AI_AUTOMATION_NAME_MAX}. Read defensively: stored JSON, and a Chat's
+ *  title can be an email's subject, which its sender wrote. */
+const aiAutomationNamesOf = (checkpoint: Checkpoint): { readonly automation?: string; readonly case_chat?: string } => {
+  const names: unknown = checkpoint.preflight_context?.ai_automation_names;
+  if (names === null || typeof names !== 'object' || Array.isArray(names)) return {};
+  const read = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined;
+    const line = oneLine(value);
+    if (line === '') return undefined;
+    return line.length > AI_AUTOMATION_NAME_MAX ? `${line.slice(0, AI_AUTOMATION_NAME_MAX - 1).trimEnd()}…` : line;
+  };
+  const { automation, case_chat } = names as { automation?: unknown; case_chat?: unknown };
+  const automationName = read(automation);
+  const caseChat = read(case_chat);
+  return {
+    ...(automationName !== undefined ? { automation: automationName } : {}),
+    ...(caseChat !== undefined ? { case_chat: caseChat } : {}),
+  };
+};
+
 /** D-329 — who proposed a held Tier-1 write, in the owner's words: their own chat in the
  *  app, their own chat on a messenger, one of their scheduled prompts (D-341 B3), or an AI agent
  *  (an AI app, or anyone acting under a contract; a door's starter is named on its own line,
  *  `startedByPhrase`). The owner reads it on a phone or in Telegram, away from the conversation,
- *  so the chat is named. */
-const tier1Proposer = (source: unknown): string => {
+ *  so the chat is named. D-410 slice 4a, part 2: or one of their AI automations. */
+const tier1Proposer = (source: unknown, automationName?: string): string => {
   const s = source as { channel?: unknown; actor?: unknown; vendor?: unknown; prompt_schedule?: unknown } | null | undefined;
   if (s?.channel === 'schedule' && s.actor === 'system' && s.prompt_schedule !== undefined) return 'Your scheduled prompt';
+  // D-410 slice 4b — by its name too, as the owner named it: an owner with two automations reads whose ask it is.
+  if (isAiAutomationSource(source)) return automationName !== undefined ? `Your AI automation “${automationName}”` : 'Your AI automation';
   if (s?.actor !== 'user_self') return 'An AI agent';
   // D-343 (the owner's day audit, 2026-11-15) — the AI in the chat proposes it, not the chat.
   if (s.channel === 'chat') return 'The AI in your chat';
@@ -827,7 +885,7 @@ const tier1HoldOf = (checkpoint: Checkpoint, riskTier: string | undefined) => {
     // The kind of thing a work tool adds or changes, so the owner reads "Change a thing you
     // own", not "Change a task, note or more".
     title: oneLine(tier1CallTitle(tool, args) ?? tool),
-    proposer: tier1Proposer(checkpoint.raw_op!.execution_source),
+    proposer: tier1Proposer(checkpoint.raw_op!.execution_source, aiAutomationNamesOf(checkpoint).automation),
     args,
     clause: riskTier === 'write' && tier1WriteStaysInRecued(tool, args) ? LOCAL_WRITE_CLAUSE : tierClause(riskTier),
   };
@@ -1278,6 +1336,8 @@ export const buildPreflightAsk = (args: {
   // D-177 §N.15.9 — a round's gathered holds of one op (Q7), listed as a batch's members are.
   const gathered = batch === undefined && context.gathered !== undefined && context.gathered.items.length > 0
     ? context.gathered : undefined;
+  // D-410 slice 10, part 3 — a batch held past its automation's limits: Release or Hold, and nothing that stands.
+  const heldBatch = gathered?.held === true;
   const cover = batch === undefined && gathered === undefined ? readForeachCover(context.foreach_cover) : undefined;
   const listed = batch ?? gathered;
   const count = listed?.items.length ?? cover?.total ?? 1;
@@ -1306,19 +1366,19 @@ export const buildPreflightAsk = (args: {
   // next post, morning or event brings new ones. One call only, as a site pass; or a round's
   // gathered calls of one op (D-177 §N.15.9), whose trigger and op are every member's: a
   // scheduled prompt's gathered writes keep the one answer that stops it asking next time.
-  const triggerOffer = freshReview || batch !== undefined || cover !== undefined || browserPass !== undefined
+  const triggerOffer = freshReview || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
     ? undefined
     : readTriggerPreapprovalOffer(checkpoint.preflight_context?.trigger_preapproval);
   // D-409 ruling 16 — a recipe's held call the learner now holds offers "Always allow (30 days / 100 uses)", beside a
   // trigger's forever one: one call only, never a gathered round, a loop's cover, a review or a site answer.
-  const chainOffer = freshReview || batch !== undefined || cover !== undefined || browserPass !== undefined
+  const chainOffer = freshReview || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
     ? undefined
     : readChainRuleAskOffer(checkpoint.preflight_context?.chain_rule_offer);
   // D-177 N.15 — a held write the owner's own conversation made offers "Allow in this chat" in
   // place of "Allow this session", whose exact grant matches the very same call only. One call
   // only, and never on a review the owner gives each time. A send is no exception (§N.15.6: Q7's
   // "never an hour of sending" went with the by-name send lift; every op follows its setting).
-  const kindOffer = freshReview || batch !== undefined || cover !== undefined || browserPass !== undefined
+  const kindOffer = freshReview || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
     || triggerOffer !== undefined || reviewedEachTime(context.authorization_provenance?.lift_reason)
     ? undefined
     : readKindGrantOffer(checkpoint.preflight_context?.kind_grant);
@@ -1347,11 +1407,16 @@ export const buildPreflightAsk = (args: {
   const opening =
     tier1 !== undefined
       ? count > 1 && gathered !== undefined
-        ? `${tier1.proposer} wants to ${lowerFirst(tier1.title)} ${count} times, all from ${UNIT_PHRASE.turn}.`
+        // D-410 slice 10, part 3 — a held batch's calls came from its cases, past its limits, never from one turn.
+        ? heldBatch
+          ? `${tier1.proposer} wants to ${lowerFirst(tier1.title)} ${count} times, past its limits.`
+          : `${tier1.proposer} wants to ${lowerFirst(tier1.title)} ${count} times, all from ${UNIT_PHRASE.turn}.`
         : `${tier1.proposer} wants to ${lowerFirst(tier1.title)}.`
       : context.raw_op !== undefined
       ? count > 1 && gathered !== undefined
-        ? `An AI agent wants to run ${action}${onConnection} ${count} times, all from ${UNIT_PHRASE.turn}.`
+        ? heldBatch
+          ? `An AI agent wants to run ${action}${onConnection} ${count} times, past its limits.`
+          : `An AI agent wants to run ${action}${onConnection} ${count} times, all from ${UNIT_PHRASE.turn}.`
         : `An AI agent wants to run ${action}${onConnection}.`
       : recipeTitle !== undefined
         ? count > 1 && listed !== undefined
@@ -1408,8 +1473,12 @@ export const buildPreflightAsk = (args: {
     : '';
 
   const startedBy = startedByPhrase(checkpoint.preflight_context?.origin_actor);
+  // D-410 ruling 23, step 23d — a newer version of the record replaced an earlier run's ask (spec §20.4).
   const startedByLine =
-    startedBy !== undefined ? `\n\nStarted by: ${startedBy}.` : '';
+    (startedBy !== undefined ? `\n\nStarted by: ${startedBy}.` : '')
+    + (checkpoint.preflight_context?.replaces !== undefined
+      ? '\n\nThis replaces the approval an earlier version of the same record was waiting for, which is withdrawn.'
+      : '');
 
   // D-409 slice 2 (spec §3) — a recipe's held write whose arguments an AI step's output reaches, named with D-341
   // ruling 8's words. Flush-left on a paragraph of its own and before any `Reason:`, so the approval card claims it
@@ -1461,6 +1530,11 @@ export const buildPreflightAsk = (args: {
   // An approval of several (D-177 §N.15.9) takes no change to one of them.
   const changeBlock = tier1 !== undefined && gathered === undefined && typeof chatTitle === 'string' && chatTitle.trim() !== ''
     ? `\n\nTo change it first, open the chat “${chatTitle.trim()}” in Recued.` : '';
+  // D-410 slice 4b — an AI automation's call names the case it is in, where nothing above names its Chat: named, never
+  // linked, as the line above is. A call its card can change says that Chat already.
+  const caseChat = tier1 !== undefined && gathered === undefined && changeBlock === ''
+    && isAiAutomationSource(checkpoint.raw_op?.execution_source) ? aiAutomationNamesOf(checkpoint).case_chat : undefined;
+  const caseBlock = caseChat !== undefined ? `\n\nIts case is the chat “${caseChat}” in Recued.` : '';
   const clampWarning = context.approval_clamped_from !== undefined
     ? `\n\nWarning: stored approval '${context.approval_clamped_from}' is below `
       + `the ${context.risk_tier ?? 'operation'} risk floor and was clamped. `
@@ -1476,7 +1550,17 @@ export const buildPreflightAsk = (args: {
     ? undefined
     // D-336 slice G — and a held save's notes in memory it meets ("Contradicts").
     : { title: tier1.title, ...tier1CallDetails(tier1.tool, tier1.args, valueLabels, checkpoint.preflight_context?.memory_conflicts) };
+  // D-410 slice 4a, part 2 — an AI automation's held call whose host wrote its rows (its reply: the text, whom it goes
+  // to, its thread) lists those, in place of its arguments, its AI's text at up to 4,096 (D-409 ruling 9). Any other
+  // held AI tool call lists its arguments, as it did, whatever rows it carries.
+  const tier1Recorded = tier1Shown !== undefined && gathered === undefined
+    && isAiAutomationSource(checkpoint.raw_op?.execution_source)
+    && renderHeldDetailsBlock(checkpoint.preflight_context?.held_details) !== '';
+  // D-410 slice 4a, part 2 — and an AI automation's call, why it asks, as its host wrote it: in a paragraph of its own
+  // after what the call does. An approval of several has no one call's.
+  const automationBlock = count === 1 ? renderHeldDetailsBlock(checkpoint.preflight_context?.ai_automation_rows) : '';
   const itemsBlockAt = (aiClip: number): string => {
+    if (tier1Recorded) return renderHeldDetailsBlock(checkpoint.preflight_context?.held_details, aiClip);
     if (tier1Shown !== undefined && gathered === undefined) {
       return `\n\n${renderBatchItemsBlock([{ summary: tier1Shown.title, args_preview: tier1Shown.args }], tier1Shown.labels)}`;
     }
@@ -1487,7 +1571,11 @@ export const buildPreflightAsk = (args: {
     // D-409 (found live, slice 5) — a batch of one is this call: its recorded rows, as any single held call's, in the
     // owner's words and with its AI's text at up to 4,096 (ruling 9). A run the owner started by hand is held as one,
     // and listed its raw arguments instead (`sender_mail_instance`, `body_format`), the AI's reply cut short.
-    if (listed !== undefined) return recorded !== '' ? recorded : `\n\n${renderBatchItemsBlock(listed.items, valueLabels)}`;
+    // D-410 slice 10, part 3 — a held batch's tail says its answer covers every call: it is answered Release or Hold.
+    if (listed !== undefined) {
+      return recorded !== '' ? recorded
+        : `\n\n${renderBatchItemsBlock(listed.items, valueLabels, heldBatch ? 'your answer' : undefined)}`;
+    }
     if (cover?.items !== undefined) return `\n\n${renderBatchItemsBlock(cover.items, valueLabels)}`;
     return recorded;
   };
@@ -1537,9 +1625,12 @@ export const buildPreflightAsk = (args: {
   // open-grant block used to land AFTER "Approve?" for exactly this
   // reason: the question was baked into the sentence instead of being
   // composed last.)
-  const question = count > 1
-    ? upTo !== '' ? 'Approve all of them?' : `Approve all ${count}?`
-    : 'Approve?';
+  // D-410 slice 10, part 3 — a held batch says why its calls waited and what Hold does, then asks.
+  const question = heldBatch
+    ? `${HELD_BATCH_WHY}\n\n${HELD_BATCH_HOLD_WORDS}\n\nRelease all ${count}, or hold them?`
+    : count > 1
+      ? upTo !== '' ? 'Approve all of them?' : `Approve all ${count}?`
+      : 'Approve?';
 
   // Every ask used to be titled "Approval required" — identical across
   // every pending decision, and the title is also the notification
@@ -1559,9 +1650,11 @@ export const buildPreflightAsk = (args: {
   // line, which states it in full (`askConsequence`, `@recued/ui-shared`).
   const subject = tier1?.title ?? recipeTitleOf(checkpoint) ?? (named !== undefined ? titleOperation(named) : undefined);
   const scope = count > 1 ? `, ${upTo}${count} ${listed !== undefined ? 'actions' : 'items'}` : '';
+  // D-410 slice 10, part 3 — a held batch is titled by its two answers.
+  const verb = heldBatch ? 'Release or hold' : 'Approve';
   const title =
     subject !== undefined
-      ? `Approve: ${subject}${scope}${tierTitleWords(context.risk_tier)}`
+      ? `${verb}: ${subject}${scope}${tierTitleWords(context.risk_tier)}`
       : 'Approval required';
 
   // D-335 slice B — the page and element a held browser call acts on, for one
@@ -1580,21 +1673,23 @@ export const buildPreflightAsk = (args: {
   const plainRestAfter = `${browserBlock}${egressBoundLine}${reasonLine}${resourceBlock}${clampWarning}`;
   const plainRest = `${startedByLine}${aiLine}${plainRestAfter}`;
   // D-409 ruling 16 — the learned rule's terms before "Allow this session"'s, which the card reads right before the question.
-  const plainAnswers = `${changeBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}\n\n${question}`;
+  const plainAnswers = `${changeBlock}${caseBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}\n\n${question}`;
   const plainFor = (rowsBlock: string): { title: string; text: string } => tier1 !== undefined && tier1Shown !== undefined ? (() => {
     const many = count > 1 && gathered !== undefined;
     const titled = many ? tier1CallsTitle(tier1.title, count) : tier1.title;
     const items = (gathered !== undefined ? gathered.items.map((item) => item.args_preview) : [tier1Shown.args])
       .map((itemArgs) => plainItemParts(itemArgs as Record<string, unknown>, gathered !== undefined ? valueLabels : tier1Shown.labels));
-    const list = many
-      ? items.map((parts, i) => `\n  ${String(i + 1)}. ${parts.join(' · ') || '(no details)'}`).join('')
-      : (items[0] ?? []).map((part) => `\n  ${part}`).join('');
+    const list = tier1Recorded
+      ? rowsBlock.replace(/^\n\n/u, '\n')
+      : many
+        ? items.map((parts, i) => `\n  ${String(i + 1)}. ${parts.join(' · ') || '(no details)'}`).join('')
+        : (items[0] ?? []).map((part) => `\n  ${part}`).join('');
     // D-343 (the owner's day audit, 2026-11-15) — the title asks ("Approve: Change a task") and the
     // buttons answer, so a single call's message ends without asking a third time.
-    const answers = count > 1 ? plainAnswers : `${changeBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}`;
+    const answers = count > 1 ? plainAnswers : `${changeBlock}${caseBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}`;
     return {
-      title: `Approve: ${titled}${tierTitleWords(context.risk_tier)}`,
-      text: `${tier1.proposer} wants to ${lowerFirst(titled)}${list === '' ? '.' : `:${list}`}`
+      title: `${verb}: ${titled}${tierTitleWords(context.risk_tier)}`,
+      text: `${tier1.proposer} wants to ${lowerFirst(titled)}${list === '' ? '.' : `:${list}`}${automationBlock}`
         + `\n\n${plainHeldLine(clause, count > 1)}${plainRest}${answers}`,
     };
   })() : (() => {
@@ -1609,12 +1704,12 @@ export const buildPreflightAsk = (args: {
     const times = cover !== undefined ? ` for ${upTo}${String(count)} items` : count > 1 ? ` ${String(count)} times` : '';
     const items = rowsBlock.replace(/^ {2}All (\d+) share: /mu, '  For all $1: ').replace(/^ {2}All (\d+) are the same call:/mu, '  All $1 are the same:');
     const plainTitle = recipeTitle === undefined && context.raw_op !== undefined && rawName !== undefined
-      ? `Approve: ${opName ?? rawName}${scope}${tierTitleWords(context.risk_tier)}` : title;
+      ? `${verb}: ${opName ?? rawName}${scope}${tierTitleWords(context.risk_tier)}` : title;
     return {
       title: plainTitle,
       text: who === undefined
         // No name to say it by: the sentence it has, without its technical line.
-        ? `${opening}\n${plainHeldLine(clause, count > 1)}${plainRest}${items}${plainAnswers}`
+        ? `${opening}\n${plainHeldLine(clause, count > 1)}${plainRest}${items}${automationBlock}${plainAnswers}`
         // D-409 ruling 9 — its AI is named beside the values it wrote, in the first line: a channel that trims a
         // long message cuts its middle, and the line goes only with the message.
         : `${who}${times}${onConnection}`
@@ -1623,7 +1718,7 @@ export const buildPreflightAsk = (args: {
             : items === ''
               ? `.${aiWrites ? ` ${TRIGGER_PREAPPROVAL_AI_NOTE}` : ''}`
               : `${aiWrites ? `. ${TRIGGER_PREAPPROVAL_AI_NOTE.replace(/\.$/u, '')}` : ''}:${items.replace(/^\n\n/u, '\n')}`)
-          + `\n\n${plainHeldLine(clause, count > 1)}${startedByLine}${plainRestAfter}${plainAnswers}`,
+          + `${automationBlock}\n\n${plainHeldLine(clause, count > 1)}${startedByLine}${plainRestAfter}${plainAnswers}`,
     };
   })();
   // D-409 ruling 9 — the AI's text takes what is left of a Telegram message once everything else is said (the title,
@@ -1642,7 +1737,7 @@ export const buildPreflightAsk = (args: {
     title,
     text:
       `${opening}\n${held}${technicalLine}${startedByLine}${aiLine}${browserBlock}${egressBoundLine}${reasonLine}`
-      + `${resourceBlock}${clampWarning}${itemsBlock}${changeBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindBlock}\n\n${question}`,
+      + `${resourceBlock}${clampWarning}${itemsBlock}${automationBlock}${changeBlock}${caseBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindBlock}\n\n${question}`,
     plain,
   };
   // D-177 §N.15.9 — a gathered approval's answer goes to each member's own handler, in turn; the
@@ -1653,6 +1748,8 @@ export const buildPreflightAsk = (args: {
       members: gathered.members.map((member) => ({ ...member })),
       checkpoint_ids: gathered.members.flatMap((member) =>
         typeof member.checkpoint_id === 'string' ? [member.checkpoint_id] : []),
+      // D-410 slice 10, part 3 — answered Release or Hold (`createGatheredPreflightAnswerHandler`).
+      ...(heldBatch ? { held_batch: true } : {}),
     },
   } : {
     kind: PREFLIGHT_HANDLER_KIND,
@@ -1694,8 +1791,8 @@ export const buildPreflightAsk = (args: {
         : {}),
     },
   };
-  const options: readonly AskOption[] =
-    overrideOffer === undefined && browserPass === undefined && triggerOffer === undefined && kindOffer === undefined
+  const options: readonly AskOption[] = heldBatch ? PREFLIGHT_HELD_BATCH_OPTIONS
+    : overrideOffer === undefined && browserPass === undefined && triggerOffer === undefined && kindOffer === undefined
       && chainOffer === undefined
       ? sessionGrant !== undefined
         ? PREFLIGHT_ASK_OPTIONS_WITH_SESSION
@@ -1785,6 +1882,8 @@ const readAuthorizationProvenance = (
     && v.lift_reason !== 'review_approval_workflow'
     && v.lift_reason !== 'review_customer_payment'
     && v.lift_reason !== 'quality'
+    && v.lift_reason !== 'ai_automation_cell'
+    && !isEveryTimeLiftReason(v.lift_reason)
   ) return undefined;
   return {
     pre_lift_approval: v.pre_lift_approval,
@@ -2135,6 +2234,8 @@ export const registerPreflightHandler = (
     recordPreparedDenial?: (answer: Answer) => Promise<void>;
     batchApprovals?: PreflightBatchAnswerHooks;
     upsertOverride?: PreflightOverrideWriter;
+    /** D-410 slice 10, part 3 — a held batch's Hold (`createGatheredPreflightAnswerHandler`). */
+    holdEach?: HeldBatchHold;
   },
 ): void => {
   notifier.registerAskHandler(
@@ -2153,9 +2254,18 @@ export const registerPreflightHandler = (
  *  allow for this scheduled prompt") is given with the first member's answer and the rest are
  *  approved (each member's own answer would grant once per run). Every member is answered even
  *  when one throws; the first error is rethrown after, so the block retries and the members
- *  already answered, their checkpoints consumed, are skipped then. */
+ *  already answered, their checkpoints consumed, are skipped then.
+ *
+ *  D-410 slice 10, part 3 — a held batch (`held_batch` on its payload): Release is an Approve of each member; any
+ *  other answer is its Hold, which answers none of them and hands them to the host's `holdEach`, each to get an
+ *  approval of its own with no notice of its own. ⛔ Never a Deny of each: that would hand every case over, and is
+ *  what an answer this handler did not know used to become. */
 export const createGatheredPreflightAnswerHandler = (
-  deps: Parameters<typeof createPreflightAnswerHandler>[0],
+  deps: Parameters<typeof createPreflightAnswerHandler>[0] & {
+    /** Host-implemented: the leaf cannot raise a raw hold's own ask. Absent ⇒ a Hold throws, so nothing goes and the
+     *  block replays the answer. */
+    readonly holdEach?: HeldBatchHold;
+  },
 ): AskHandlerFn => {
   const answerOne = createPreflightAnswerHandler(deps);
   return async (payload: Record<string, unknown>, answer: Answer) => {
@@ -2163,11 +2273,19 @@ export const createGatheredPreflightAnswerHandler = (
       ? payload.members.filter((member): member is Record<string, unknown> =>
         member !== null && typeof member === 'object' && !Array.isArray(member))
       : [];
+    const held = payload.held_batch === true;
+    // Only Release lets a held batch's calls go; whatever else it is answered is its Hold.
+    const release = held && answer.option === HELD_BATCH_RELEASE_OPTION_ID;
+    if (held && !release) {
+      if (deps.holdEach === undefined) throw new Error('a held batch\'s Hold has no host to raise each call\'s own ask');
+      await deps.holdEach(members);
+      return;
+    }
     let failed: unknown;
     for (const [index, member] of members.entries()) {
       const standing = answer.option === KIND_GRANT_OPTION_ID || answer.option === TRIGGER_PREAPPROVAL_OPTION_ID
         || answer.option === CHAIN_RULE_OPTION_ID;
-      const option = standing && index > 0 ? PREFLIGHT_ASK_OPTIONS[0].id : answer.option;
+      const option = release || (standing && index > 0) ? PREFLIGHT_ASK_OPTIONS[0].id : answer.option;
       try {
         await answerOne(member, { ...answer, option });
       } catch (error) {
@@ -2214,6 +2332,11 @@ export const preflightAskHoldsCheckpoint = (
   checkpoint_id: string,
 ): boolean => preflightAskHolds(ask).some((hold) => hold.checkpoint_id === checkpoint_id);
 
+/** D-410 slice 10, part 3 — a held batch's Hold, as the host does it: each member (its own answer payload, as the
+ *  batch's ask keeps it) given an approval of its own with no notice of its own, recorded on its hold. Throws to have the
+ *  answer replayed; a member already given its own is never given another. */
+export type HeldBatchHold = (members: ReadonlyArray<Record<string, unknown>>) => Promise<void>;
+
 /** D-177 §N.15.9 — one held call of a round's gathered approval: its checkpoint and the ask its
  *  hold would have raised, and what it does, for the approval's list (its arguments as resolved,
  *  and a line to fall back on). */
@@ -2227,7 +2350,12 @@ export interface GatheredHoldAsk {
  *  more ask once, in the first one's words (its recipe, its op, its connection, which they share),
  *  every member listed, with each one's own answer payload for the answer to go to. The names the
  *  members carry are all kept (a mailbox's address, a contact's name). */
-export const buildGatheredPreflightAsk = (members: ReadonlyArray<GatheredHoldAsk>): PreflightAsk => {
+export const buildGatheredPreflightAsk = (
+  members: ReadonlyArray<GatheredHoldAsk>,
+  /** D-410 slice 10, part 3 — `held`: a batch an AI automation held past its limits, answered Release or Hold. One
+   *  member is still its own ask, with Approve and Deny: all Hold would leave of it. */
+  opts?: { readonly held?: true },
+): PreflightAsk => {
   const [lead] = members;
   if (lead === undefined) throw new Error('a gathered approval needs at least one held call');
   if (members.length === 1) return buildPreflightAsk({ checkpoint: lead.checkpoint, context: lead.context });
@@ -2248,7 +2376,14 @@ export const buildGatheredPreflightAsk = (members: ReadonlyArray<GatheredHoldAsk
     : { ...lead.checkpoint, preflight_context: { ...lead.checkpoint.preflight_context, value_labels: labels } };
   return buildPreflightAsk({
     checkpoint,
-    context: { ...lead.context, gathered: { items: listed.map((entry) => entry.item), members: answers } },
+    context: {
+      ...lead.context,
+      gathered: {
+        items: listed.map((entry) => entry.item),
+        members: answers,
+        ...(opts?.held === true ? { held: true as const } : {}),
+      },
+    },
   });
 };
 
@@ -2257,8 +2392,9 @@ export const buildGatheredPreflightAsk = (members: ReadonlyArray<GatheredHoldAsk
 export const raiseGatheredPreflightAsk = async (
   notifier: PreflightNotifier,
   members: ReadonlyArray<GatheredHoldAsk>,
+  opts?: { readonly held?: true },
 ): Promise<{ ask_id: string }> => {
-  const { message, options, handler, extras } = buildGatheredPreflightAsk(members);
+  const { message, options, handler, extras } = buildGatheredPreflightAsk(members, opts);
   return extras ? notifier.ask(message, options, handler, undefined, extras)
     : notifier.ask(message, options, handler);
 };
@@ -2272,9 +2408,13 @@ export const raiseGatheredPreflightAsk = async (
 export const raisePreflightAsk = async (
   notifier: PreflightNotifier,
   args: { checkpoint: Checkpoint; context: PreflightAskContext },
+  /** D-410 slice 10, part 3 — how it is asked, beside what the ask itself carries: `listed_only` for a call a held
+   *  batch's Hold keeps waiting, listed with no notice of its own. */
+  asked?: { readonly listed_only?: true },
 ): Promise<{ ask_id: string }> => {
   const { message, options, handler, extras } = buildPreflightAsk(args);
-  return extras ? notifier.ask(message, options, handler, undefined, extras)
+  const all = asked?.listed_only === true ? { ...extras, listed_only: true as const } : extras;
+  return all ? notifier.ask(message, options, handler, undefined, all)
     : notifier.ask(message, options, handler);
 };
 

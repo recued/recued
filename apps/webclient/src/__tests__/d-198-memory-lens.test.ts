@@ -39,7 +39,6 @@ import {
   MEMORY_LENS_STYLES,
   MEMORY_LENS_SELECT_ACTION,
   MEMORY_OPEN_ACTION,
-  MEMORY_OPEN_RUN_ACTION,
   MEMORY_REPLACE_ACTION,
   MEMORY_RESTORE_ACTION,
   MEMORY_REVOKE_ACTION,
@@ -80,6 +79,11 @@ const baseProps = {
   runHref: (id: string) => `#logs/${id}`,
 };
 
+const selected = (item: MemoryListEntry) => ({
+  entries: [item],
+  detail: { memory_id: item.memory_id, loading: false, entry: { ...item, body: item.body_preview } },
+});
+
 describe('memoryFilterActors', () => {
   it('maps `all` → undefined (whole feed) and each origin → its single actor', () => {
     expect(memoryFilterActors('all')).toBeUndefined();
@@ -90,7 +94,7 @@ describe('memoryFilterActors', () => {
 });
 
 describe('renderMemoryLens', () => {
-  it('renders a row per entry with origin chip + kind + run link, every origin shown', () => {
+  it('shows each origin in the index and the exact run link in its reader', () => {
     const html = renderMemoryLens({
       ...baseProps,
       entries: [
@@ -107,9 +111,11 @@ describe('renderMemoryLens', () => {
     );
     expect(html).toContain('>You<');
     expect(html).toContain('a note');
-    expect(html).toContain('href="#logs/r1"');
-    expect(html).toContain('data-recued-reference="link"');
-    expect(html).toContain('data-recued-reference-id="r1"');
+    const audit = entry({ memory_id: 'a', origin_actor: 'user_self', kind: 'note', ts: 999_000, summary: 'a note', run_id: 'r1' });
+    const reader = renderMemoryLens({ ...baseProps, ...selected(audit) });
+    expect(reader).toContain('href="#logs/r1"');
+    expect(reader).toContain('data-recued-reference="link"');
+    expect(reader).toContain('data-recued-reference-id="r1"');
     // transparency: the system-authored row is shown too
     expect(html).toContain('>System<');
   });
@@ -122,7 +128,8 @@ describe('renderMemoryLens', () => {
       ],
     });
     expect(html).toContain('remembered fact');
-    expect(html).toContain('2 KB');
+    const body = entry({ memory_id: 'c', origin_actor: 'contracted_user', kind: 'fact', ts: 999_000, body_preview: 'remembered fact', size_bytes: 2048 });
+    expect(renderMemoryLens({ ...baseProps, ...selected(body) })).toContain('2 KB');
     expect(html).toContain('>Agent<');
   });
 
@@ -212,9 +219,7 @@ describe('renderMemoryLens', () => {
     expect(html).toMatch(
       new RegExp(`${MEMORY_OPEN_ACTION}[^>]*aria-disabled="true"`),
     );
-    expect(html).toMatch(
-      new RegExp(`${MEMORY_OPEN_RUN_ACTION}[^>]*aria-disabled="true"`),
-    );
+    expect(html.match(/data-recued-data-action="memory-open"[^>]*aria-disabled="true"/g)).toHaveLength(2);
   });
 });
 
@@ -245,13 +250,13 @@ describe('renderLensSwitcher', () => {
       /\.memory-row-run-link\s*\{[^}]*min-height:\s*36px/s,
     );
     expect(MEMORY_LENS_STYLES).toMatch(
-      /\.memory-row-btn, \.memory-btn\s*\{[^}]*min-height:\s*36px/s,
+      /\.memory-btn\s*\{[^}]*min-height:\s*36px/s,
     );
     expect(MEMORY_LENS_STYLES).toMatch(
       /\.data-lens-btn\.is-active\s*\{[^}]*background:\s*var\(--surface\);[^}]*color:\s*var\(--fg-strong\)/s,
     );
     expect(MEMORY_LENS_STYLES).toMatch(
-      /\.memory-row-btn, \.memory-btn\s*\{[^}]*background:\s*var\(--surface\);[^}]*color:\s*var\(--fg-strong\)/s,
+      /\.memory-btn\s*\{[^}]*background:\s*var\(--surface\);[^}]*color:\s*var\(--fg-strong\)/s,
     );
     expect(MEMORY_LENS_STYLES).not.toMatch(
       /var\(--(?:text|text-muted|surface-2)\b/,
@@ -274,9 +279,6 @@ describe('renderLensSwitcher', () => {
     expect(MEMORY_LENS_STYLES).toMatch(
       /\.memory-detail-body\s*\{[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere/s,
     );
-    expect(MEMORY_LENS_STYLES).toMatch(
-      /@media \(max-width:\s*520px\)[\s\S]*\.memory-lens-controls\s*\{[^}]*flex-direction:\s*column/s,
-    );
   });
 });
 
@@ -292,17 +294,17 @@ describe('renderMemoryLens — Slice 2 CRUD affordances', () => {
     expect(renderMemoryLens({ ...baseProps, entries: [] })).not.toContain(MEMORY_ADD_ACTION);
   });
 
-  it('renders Edit/Delete only on OWN rows, and only when canWrite', () => {
-    const rw = renderMemoryLens({ ...baseProps, entries: [own, audit], canWrite: true });
+  it('shows Edit and Delete in the selected owner’s reader when writes are available', () => {
+    const rw = renderMemoryLens({ ...baseProps, ...selected(own), canWrite: true });
     expect(rw).toMatch(new RegExp(`${MEMORY_EDIT_ACTION}[^>]*data-memory-id="umem_1"`));
     expect(rw).toMatch(new RegExp(`${MEMORY_DELETE_ACTION}[^>]*data-memory-id="umem_1"`));
     // the system/audit row is view-only — never editable/deletable
     expect(rw).not.toMatch(new RegExp(`${MEMORY_EDIT_ACTION}[^>]*data-memory-id="run-1"`));
     // read-only mode hides every write affordance
-    expect(renderMemoryLens({ ...baseProps, entries: [own], canWrite: false })).not.toContain(MEMORY_EDIT_ACTION);
+    expect(renderMemoryLens({ ...baseProps, ...selected(own), canWrite: false })).not.toContain(MEMORY_EDIT_ACTION);
   });
 
-  it('gives repeated row actions a visible identity and stable id', () => {
+  it('gives each entry one opening target and names the selected entry’s actions', () => {
     const secondOwn = entry({
       memory_id: 'umem_2',
       origin_actor: 'user_self',
@@ -325,28 +327,29 @@ describe('renderMemoryLens — Slice 2 CRUD affordances', () => {
       canWrite: true,
     });
     expect(html).toContain('aria-label="View memory mine (umem_1)"');
-    expect(html).toContain('aria-label="Edit memory mine (umem_1)"');
-    expect(html).toContain('aria-label="Delete memory mine (umem_1)"');
+    expect(html.match(/data-recued-data-action="memory-open"/g)).toHaveLength(3);
+    expect(html).not.toContain(MEMORY_EDIT_ACTION);
+    expect(html).not.toContain(MEMORY_DELETE_ACTION);
+    const ownReader = renderMemoryLens({ ...baseProps, ...selected(own), canWrite: true });
+    expect(ownReader).toContain('aria-label="Edit memory mine (umem_1)"');
+    expect(ownReader).toContain('aria-label="Delete memory mine (umem_1)"');
     expect(html).toContain(
       'aria-label="View memory Another preference (umem_2)"',
     );
-    expect(html).toContain(
-      'aria-label="Open run for memory Recipe execution remembered (run-2)"',
-    );
-    expect(html).toContain(
-      'aria-label="Hide run from AI Recipe execution remembered (run-2)"',
-    );
+    const runReader = renderMemoryLens({ ...baseProps, ...selected(system), canWrite: true });
+    expect(runReader).toContain('aria-label="Open run for memory Recipe execution remembered (run-2)"');
+    expect(runReader).toContain('aria-label="Hide run from AI Recipe execution remembered (run-2)"');
   });
 
-  it('renders a "View" affordance only for rows carrying a body', () => {
-    // Quoted: the run row's "Open run" action (`memory-open-run`) contains the bare
-    // `memory-open` string, so only the exact attribute value says "no View".
-    expect(renderMemoryLens({ ...baseProps, entries: [own], canWrite: true })).toContain(`"${MEMORY_OPEN_ACTION}"`);
-    expect(renderMemoryLens({ ...baseProps, entries: [audit], canWrite: true })).not.toContain(`"${MEMORY_OPEN_ACTION}"`);
+  it('opens audit entries and keeps a direct run link when lookup is unavailable', () => {
+    expect(renderMemoryLens({ ...baseProps, entries: [audit] })).toContain(`"${MEMORY_OPEN_ACTION}"`);
+    const withoutLookup = renderMemoryLens({ ...baseProps, entries: [audit], canOpen: false });
+    expect(withoutLookup).not.toContain(`"${MEMORY_OPEN_ACTION}"`);
+    expect(withoutLookup).toContain('href="#logs/run-1"');
   });
 
   it('renders the inline delete-confirm for the pending row', () => {
-    const html = renderMemoryLens({ ...baseProps, entries: [own], canWrite: true, pendingDeleteId: 'umem_1' });
+    const html = renderMemoryLens({ ...baseProps, ...selected(own), canWrite: true, pendingDeleteId: 'umem_1' });
     expect(html).toContain(MEMORY_DELETE_CONFIRM_ACTION);
     expect(html).toContain('Delete this memory?');
   });
@@ -354,7 +357,7 @@ describe('renderMemoryLens — Slice 2 CRUD affordances', () => {
   it('keeps a pending Delete/Forget action focusable and marks Cancel inert', () => {
     const ownHtml = renderMemoryLens({
       ...baseProps,
-      entries: [own],
+      ...selected(own),
       canWrite: true,
       pendingDeleteId: 'umem_1',
       deletingId: 'umem_1',
@@ -375,7 +378,7 @@ describe('renderMemoryLens — Slice 2 CRUD affordances', () => {
 
     const otherHtml = renderMemoryLens({
       ...baseProps,
-      entries: [audit],
+      ...selected(audit),
       canWrite: true,
       pendingDeleteId: 'run-1',
       deletingId: 'run-1',
@@ -384,7 +387,7 @@ describe('renderMemoryLens — Slice 2 CRUD affordances', () => {
 
     const retryHtml = renderMemoryLens({
       ...baseProps,
-      entries: [own],
+      ...selected(own),
       canWrite: true,
       pendingDeleteId: 'umem_1',
       deleteError: '<retry safely>',
@@ -397,7 +400,7 @@ describe('renderMemoryLens — Slice 2 CRUD affordances', () => {
   it('keeps the Edit prefill owner focusable and its failure local to the row', () => {
     const openingHtml = renderMemoryLens({
       ...baseProps,
-      entries: [own],
+      ...selected(own),
       canWrite: true,
       openingEditId: 'umem_1',
     });
@@ -416,7 +419,7 @@ describe('renderMemoryLens — Slice 2 CRUD affordances', () => {
 
     const failedHtml = renderMemoryLens({
       ...baseProps,
-      entries: [own],
+      ...selected(own),
       canWrite: true,
       editError: { memoryId: 'umem_1', message: '<try edit again>' },
     });
@@ -540,7 +543,7 @@ describe('renderMemoryLens — Slice 2 CRUD affordances', () => {
     expect(cancel).not.toMatch(/\sdisabled(?:\s|=|>)/);
   });
 
-  it('renders the detail view with the full body, winning the view stack', () => {
+  it('renders the detail body and lets the selected entry’s editor take precedence', () => {
     const detail: MemoryDetailState = {
       memory_id: 'umem_1', loading: false,
       entry: { memory_id: 'umem_1', origin_actor: 'user_self', kind: 'note', ts: 999_000, summary: 'sum', body: 'the full body text', size_bytes: 18 },
@@ -548,11 +551,10 @@ describe('renderMemoryLens — Slice 2 CRUD affordances', () => {
     const html = renderMemoryLens({ ...baseProps, entries: [own], canWrite: true, detail });
     expect(html).toContain('the full body text');
     expect(html).toContain(MEMORY_DETAIL_HEADING_ATTR);
-    expect(html).toContain('tabindex="-1">Memory detail</h3>');
+    expect(html).toContain('tabindex="-1">sum</h3>');
     expect(html).toContain(MEMORY_EDIT_ACTION); // own → editable from detail
-    // detail beats an open compose form
     const compose: MemoryComposeState = { open: true, mode: 'create', kind: '', summary: '', body: '', submitting: false };
-    expect(renderMemoryLens({ ...baseProps, entries: [], canWrite: true, compose, detail })).toContain('the full body text');
+    expect(renderMemoryLens({ ...baseProps, entries: [], canWrite: true, compose, detail })).toContain('aria-label="New memory"');
   });
 
   it('escapes the detail body (XSS guard)', () => {
@@ -711,7 +713,7 @@ describe('renderMemoryLens — Slice 4 redaction UI', () => {
   });
 
   it('shows Hide from AI (not Edit) on a run when writes are wired (§13)', () => {
-    const html = renderMemoryLens({ ...baseProps, entries: [audit], canWrite: true });
+    const html = renderMemoryLens({ ...baseProps, ...selected(audit), canWrite: true });
     expect(html).toContain('>Hide from AI<');
     expect(html).toMatch(new RegExp(`${MEMORY_DELETE_ACTION}[^>]*data-memory-id="run-1"`));
     expect(html).not.toContain(MEMORY_EDIT_ACTION); // others' rows aren't editable (§3)
@@ -760,19 +762,20 @@ describe('renderMemoryLens — a run you started is the record of a run, not a n
     new RegExp(`"${MEMORY_DELETE_ACTION}"[^>]*data-memory-id="${id}"[^>]*>Hide from AI<`);
 
   it('offers Hide from AI, never Edit or Delete, on your own run — while your note keeps both', () => {
-    const html = renderMemoryLens({ ...baseProps, entries: [ownNote, ownRun], canWrite: true });
+    const html = renderMemoryLens({ ...baseProps, ...selected(ownRun), canWrite: true });
+    const note = renderMemoryLens({ ...baseProps, ...selected(ownNote), canWrite: true });
     expect(html).not.toMatch(new RegExp(`${MEMORY_EDIT_ACTION}[^>]*data-memory-id="run-own"`));
     expect(html).toMatch(forgetButton('run-own'));
     expect(html).not.toMatch(/aria-label="Delete memory ran my recipe/);
     // the control: the same origin, written by you, is still yours to change
-    expect(html).toMatch(new RegExp(`${MEMORY_EDIT_ACTION}[^>]*data-memory-id="umem_mine"`));
-    expect(html).toMatch(/aria-label="Delete memory mine \(umem_mine\)"/);
-    expect(html).not.toMatch(forgetButton('umem_mine'));
+    expect(note).toMatch(new RegExp(`${MEMORY_EDIT_ACTION}[^>]*data-memory-id="umem_mine"`));
+    expect(note).toMatch(/aria-label="Delete memory mine \(umem_mine\)"/);
+    expect(note).not.toMatch(forgetButton('umem_mine'));
   });
 
   it('asks to hide your run from AI, not to delete it', () => {
     const html = renderMemoryLens({
-      ...baseProps, entries: [ownRun], canWrite: true, pendingDeleteId: 'run-own',
+      ...baseProps, ...selected(ownRun), canWrite: true, pendingDeleteId: 'run-own',
     });
     expect(html).toContain('Hide this run from AI? Your Logs still show it in full.');
     expect(html).not.toContain('Delete this memory?');
@@ -848,19 +851,20 @@ describe('renderMemoryLens — an agent replacing or forgetting its own entries'
   });
 
   it('says who forgot an entry and why, and offers Restore only on an agent forget when writes are wired', () => {
-    const html = renderMemoryLens({ ...baseProps, entries: [forgotten, ownerRedacted], canWrite: true });
+    const html = renderMemoryLens({ ...baseProps, ...selected(forgotten), canWrite: true });
+    const hidden = renderMemoryLens({ ...baseProps, ...selected(ownerRedacted), canWrite: true });
     expect(html).toContain('Forgotten by your chat. Reason: the user asked me to');
     expect(html).toMatch(new RegExp(`${MEMORY_RESTORE_ACTION}[^>]*data-memory-id="umem_7"`));
-    expect(html).not.toMatch(new RegExp(`${MEMORY_RESTORE_ACTION}[^>]*data-memory-id="umem_8"`));
-    expect(html).toContain('<p class="memory-row-redacted">Hidden, but its text is still on your server.</p>');
-    expect(renderMemoryLens({ ...baseProps, entries: [forgotten], canWrite: false })).not.toContain(MEMORY_RESTORE_ACTION);
+    expect(hidden).not.toContain(MEMORY_RESTORE_ACTION);
+    expect(hidden).toContain('Hidden, but its text is still on your server.');
+    expect(renderMemoryLens({ ...baseProps, ...selected(forgotten), canWrite: false })).not.toContain(MEMORY_RESTORE_ACTION);
   });
 
   it('shows a busy Restore, and a failure on its own row', () => {
-    const busy = renderMemoryLens({ ...baseProps, entries: [forgotten], canWrite: true, restoringId: 'umem_7' });
-    expect(busy).toMatch(/data-memory-id="umem_7" aria-disabled="true" aria-busy="true"[^>]*>Restoring…</);
+    const busy = renderMemoryLens({ ...baseProps, ...selected(forgotten), canWrite: true, restoringId: 'umem_7' });
+    expect(busy).toMatch(/data-memory-id="umem_7"[^>]*aria-disabled="true"[^>]*aria-busy="true"[^>]*>Restoring…</);
     const failed = renderMemoryLens({
-      ...baseProps, entries: [forgotten], canWrite: true,
+      ...baseProps, ...selected(forgotten), canWrite: true,
       restoreError: { memoryId: 'umem_7', message: 'no agent forgot that memory' },
     });
     expect(failed).toContain('role="alert">no agent forgot that memory</span>');
@@ -905,13 +909,13 @@ describe('renderMemoryLens — replacing an agent note with your own version (D-
     new RegExp(`<button[^>]*"${MEMORY_REPLACE_ACTION}"[^>]*data-memory-id="${id}"[^>]*>`);
 
   it('offers Replace beside Delete on a live, current agent note — never Edit', () => {
-    const html = renderMemoryLens({ ...baseProps, entries: [agentNote], canWrite: true });
+    const html = renderMemoryLens({ ...baseProps, ...selected(agentNote), canWrite: true });
     expect(html).toMatch(replaceButton('umem_agent'));
     expect(html).toMatch(/aria-label="Replace memory Dana prefers phone calls \(umem_agent\)">Replace</);
     expect(html).toContain('>Delete<');
     expect(html).not.toContain(MEMORY_EDIT_ACTION);
     // read-only mode offers nothing
-    expect(renderMemoryLens({ ...baseProps, entries: [agentNote] })).not.toContain(MEMORY_REPLACE_ACTION);
+    expect(renderMemoryLens({ ...baseProps, ...selected(agentNote) })).not.toContain(MEMORY_REPLACE_ACTION);
   });
 
   it('⛔ offers no Replace on a run, a forgotten note, one already replaced, or your own note', () => {
@@ -922,21 +926,22 @@ describe('renderMemoryLens — replacing an agent note with your own version (D-
       entry({ memory_id: 'umem_old', origin_actor: 'contracted_user', kind: 'chat_memory', ts: 4, replaced_by: 'umem_new' }),
       entry({ memory_id: 'umem_mine', origin_actor: 'user_self', kind: 'note', ts: 5 }),
     ];
-    const html = renderMemoryLens({ ...baseProps, entries, canWrite: true });
-    expect(html).not.toContain(MEMORY_REPLACE_ACTION);
-    // the replaced one can still be forgotten; the controls did not vanish with Replace
-    expect(html).toMatch(new RegExp(`"${MEMORY_DELETE_ACTION}"[^>]*data-memory-id="umem_old"[^>]*>Delete<`));
+    for (const item of entries) {
+      expect(renderMemoryLens({ ...baseProps, ...selected(item), canWrite: true })).not.toContain(MEMORY_REPLACE_ACTION);
+    }
+    const old = renderMemoryLens({ ...baseProps, ...selected(entries[3]!), canWrite: true });
+    expect(old).toMatch(new RegExp(`"${MEMORY_DELETE_ACTION}"[^>]*data-memory-id="umem_old"[^>]*>Delete<`));
   });
 
   it('shows the prefill in flight on Replace, holds Delete, and keeps a failure on its own row', () => {
-    const opening = renderMemoryLens({ ...baseProps, entries: [agentNote], canWrite: true, openingEditId: 'umem_agent' });
+    const opening = renderMemoryLens({ ...baseProps, ...selected(agentNote), canWrite: true, openingEditId: 'umem_agent' });
     const replace = opening.match(replaceButton('umem_agent'))?.[0] ?? '';
     expect(replace).toContain('aria-busy="true"');
     expect(opening).toContain('Opening…');
     expect(opening).toMatch(new RegExp(`"${MEMORY_DELETE_ACTION}"[^>]*aria-disabled="true"[^>]*>Delete<`));
 
     const failed = renderMemoryLens({
-      ...baseProps, entries: [agentNote], canWrite: true,
+      ...baseProps, ...selected(agentNote), canWrite: true,
       editError: { memoryId: 'umem_agent', message: '<server too old>' },
     });
     expect(failed).toContain('role="alert"');
@@ -948,7 +953,7 @@ describe('renderMemoryLens — replacing an agent note with your own version (D-
       open: true, mode: 'replace', editId: 'umem_agent',
       kind: 'chat_memory', summary: 'Dana prefers email', body: '', submitting: false,
     };
-    const html = renderMemoryLens({ ...baseProps, entries: [agentNote], canWrite: true, compose });
+    const html = renderMemoryLens({ ...baseProps, ...selected(agentNote), canWrite: true, compose });
     expect(html).toContain('aria-label="Replace with your version"');
     expect(html).toContain('Saving puts your version in place of the agent’s');
     expect(html).toContain('Delete yours later and the agent’s comes back');
@@ -976,9 +981,9 @@ describe('renderMemoryLens — Delete on an agent note, Hide from AI on a run (D
     new RegExp(`"${MEMORY_DELETE_ACTION}"[^>]*data-memory-id="${id}"[^>]*>Delete<`);
 
   it("asks before deleting an agent's note, and says the chat it came from keeps a copy", () => {
-    const html = renderMemoryLens({ ...baseProps, entries: [agentNote], canWrite: true });
+    const html = renderMemoryLens({ ...baseProps, ...selected(agentNote), canWrite: true });
     expect(html).toMatch(deleteButton('umem_agent'));
-    const pending = renderMemoryLens({ ...baseProps, entries: [agentNote], canWrite: true, pendingDeleteId: 'umem_agent' });
+    const pending = renderMemoryLens({ ...baseProps, ...selected(agentNote), canWrite: true, pendingDeleteId: 'umem_agent' });
     expect(pending).toContain('Delete this memory? Its text leaves your server; the chat it came from keeps a copy.');
     expect(pending).toContain('aria-label="Confirm deleting memory Dana prefers phone calls (umem_agent)"');
   });
@@ -988,7 +993,7 @@ describe('renderMemoryLens — Delete on an agent note, Hide from AI on a run (D
       memory_id: 'umem_gone', origin_actor: 'contracted_user', kind: 'chat_memory', ts: 800_000,
       redacted: true, deleted_at: 1_000_000 - 2 * 86_400_000,
     });
-    const html = renderMemoryLens({ ...baseProps, entries: [deleted], canWrite: true });
+    const html = renderMemoryLens({ ...baseProps, ...selected(deleted), canWrite: true });
     expect(html).toContain('You deleted this 2d ago. Its text is gone from your server.');
     expect(html).not.toContain(MEMORY_DELETE_ACTION);
     expect(html).not.toContain(MEMORY_RESTORE_ACTION);
@@ -1003,15 +1008,16 @@ describe('renderMemoryLens — Delete on an agent note, Hide from AI on a run (D
       memory_id: 'umem_forgot', origin_actor: 'contracted_user', kind: 'chat_memory', ts: 900_000,
       redacted: true, forgotten_by: 'your chat',
     });
-    const html = renderMemoryLens({ ...baseProps, entries: [hidden, agentForgot], canWrite: true });
+    const html = renderMemoryLens({ ...baseProps, ...selected(hidden), canWrite: true });
+    const forgotten = renderMemoryLens({ ...baseProps, ...selected(agentForgot), canWrite: true });
     expect(html).toContain('Hidden, but its text is still on your server.');
     expect(html).toMatch(deleteButton('umem_hidden'));
-    expect(html).not.toMatch(deleteButton('umem_forgot'));
-    expect(html).toMatch(new RegExp(`${MEMORY_RESTORE_ACTION}[^>]*data-memory-id="umem_forgot"`));
-    const pending = renderMemoryLens({ ...baseProps, entries: [hidden], canWrite: true, pendingDeleteId: 'umem_hidden' });
+    expect(forgotten).not.toMatch(deleteButton('umem_forgot'));
+    expect(forgotten).toMatch(new RegExp(`${MEMORY_RESTORE_ACTION}[^>]*data-memory-id="umem_forgot"`));
+    const pending = renderMemoryLens({ ...baseProps, ...selected(hidden), canWrite: true, pendingDeleteId: 'umem_hidden' });
     expect(pending).toContain('Its text leaves your server');
     expect(pending).toContain(MEMORY_DELETE_CONFIRM_ACTION);
-    expect(renderMemoryLens({ ...baseProps, entries: [hidden] })).not.toContain(MEMORY_DELETE_ACTION);
+    expect(renderMemoryLens({ ...baseProps, ...selected(hidden) })).not.toContain(MEMORY_DELETE_ACTION);
   });
 });
 
@@ -1028,16 +1034,16 @@ describe('renderMemoryLens — Revoke and Un-revoke an agent note (D-198 §13)',
     new RegExp(`"${action}"[^>]*data-memory-id="${id}"[^>]*>${label}<`);
 
   it('offers Revoke between Replace and Delete on a live, current agent note', () => {
-    const html = renderMemoryLens({ ...baseProps, entries: [live], canWrite: true });
+    const html = renderMemoryLens({ ...baseProps, ...selected(live), canWrite: true });
     expect(html).toMatch(button(MEMORY_REVOKE_ACTION, 'umem_live', 'Revoke'));
     expect(html.indexOf('>Replace<')).toBeLessThan(html.indexOf('>Revoke<'));
     expect(html.indexOf('>Revoke<')).toBeLessThan(html.indexOf('>Delete<'));
     expect(html).not.toContain(MEMORY_UNREVOKE_ACTION);
-    expect(renderMemoryLens({ ...baseProps, entries: [live] })).not.toContain(MEMORY_REVOKE_ACTION);
+    expect(renderMemoryLens({ ...baseProps, ...selected(live) })).not.toContain(MEMORY_REVOKE_ACTION);
   });
 
   it('keeps a revoked note readable, says what revoking it did, and offers Un-revoke, Replace and Delete', () => {
-    const html = renderMemoryLens({ ...baseProps, entries: [revoked], canWrite: true });
+    const html = renderMemoryLens({ ...baseProps, ...selected(revoked), canWrite: true });
     expect(html).toContain('Dana prefers phone calls');
     expect(html).toContain('You revoked this 2d ago. AIs treat it as wrong and ask you before saving it again.');
     expect(html).toMatch(button(MEMORY_UNREVOKE_ACTION, 'umem_wrong', 'Un-revoke'));
@@ -1048,24 +1054,23 @@ describe('renderMemoryLens — Revoke and Un-revoke an agent note (D-198 §13)',
   });
 
   it('⛔ offers no Revoke on a run, your own note, or a version a newer one replaced', () => {
-    const html = renderMemoryLens({
-      ...baseProps,
-      canWrite: true,
-      entries: [
+    const entries = [
         entry({ memory_id: 'run-1', origin_actor: 'system', kind: 'run', ts: 1, run_id: 'run-1' }),
         entry({ memory_id: 'umem_mine', origin_actor: 'user_self', kind: 'note', ts: 2 }),
         entry({ memory_id: 'umem_old', origin_actor: 'contracted_user', kind: 'chat_memory', ts: 3, replaced_by: 'umem_new' }),
-      ],
-    });
-    expect(html).not.toContain(MEMORY_REVOKE_ACTION);
-    expect(html).not.toContain(MEMORY_UNREVOKE_ACTION);
+    ];
+    for (const item of entries) {
+      const html = renderMemoryLens({ ...baseProps, ...selected(item), canWrite: true });
+      expect(html).not.toContain(MEMORY_REVOKE_ACTION);
+      expect(html).not.toContain(MEMORY_UNREVOKE_ACTION);
+    }
   });
 
   it('shows the act in flight on its own button, and a failure on its own row', () => {
-    const busy = renderMemoryLens({ ...baseProps, entries: [live], canWrite: true, restoringId: 'umem_live' });
+    const busy = renderMemoryLens({ ...baseProps, ...selected(live), canWrite: true, restoringId: 'umem_live' });
     expect(busy).toMatch(new RegExp(`"${MEMORY_REVOKE_ACTION}"[^>]*aria-busy="true"[^>]*>Revoking…<`));
     const failed = renderMemoryLens({
-      ...baseProps, entries: [revoked], canWrite: true,
+      ...baseProps, ...selected(revoked), canWrite: true,
       restoreError: { memoryId: 'umem_wrong', message: '<needs an update>' },
     });
     expect(failed).toContain('role="alert"');
@@ -1094,14 +1099,14 @@ describe("the Delete confirm's count (D-198 §13)", () => {
   const PLAIN = 'Delete this memory? Its text leaves your server; the chat it came from keeps a copy.';
 
   it('says "Checking…" on Delete while it asks how often the note was saved', () => {
-    const html = renderMemoryLens({ ...baseProps, entries: [live], canWrite: true, checkingDeleteId: 'umem_live' });
+    const html = renderMemoryLens({ ...baseProps, ...selected(live), canWrite: true, checkingDeleteId: 'umem_live' });
     expect(html).toMatch(new RegExp(`"${MEMORY_DELETE_ACTION}"[^>]*aria-disabled="true" aria-busy="true"[^>]*>Checking…<`));
     expect(html).not.toContain(MEMORY_DELETE_CONFIRM_ACTION);
   });
 
   it('saved more than once by one agent: asks to mark it wrong, and names what each button does', () => {
     const html = renderMemoryLens({
-      ...baseProps, entries: [live], canWrite: true, pendingDeleteId: 'umem_live', deleteSaves: { saves: 3, agents: 1 },
+      ...baseProps, ...selected(live), canWrite: true, pendingDeleteId: 'umem_live', deleteSaves: { saves: 3, agents: 1 },
     });
     expect(html).toContain(
       'An agent has saved this 3 times. Mark it wrong so it asks you first? '
@@ -1119,13 +1124,13 @@ describe("the Delete confirm's count (D-198 §13)", () => {
 
   it('saved by several agents, it says they', () => {
     expect(renderMemoryLens({
-      ...baseProps, entries: [live], canWrite: true, pendingDeleteId: 'umem_live', deleteSaves: { saves: 4, agents: 2 },
+      ...baseProps, ...selected(live), canWrite: true, pendingDeleteId: 'umem_live', deleteSaves: { saves: 4, agents: 2 },
     })).toContain('Agents have saved this 4 times. Mark it wrong so they ask you first?');
   });
 
   it('while it deletes, Mark it wrong is held too', () => {
     const html = renderMemoryLens({
-      ...baseProps, entries: [live], canWrite: true, pendingDeleteId: 'umem_live', deletingId: 'umem_live',
+      ...baseProps, ...selected(live), canWrite: true, pendingDeleteId: 'umem_live', deletingId: 'umem_live',
       deleteSaves: { saves: 3, agents: 1 },
     });
     expect(html).toMatch(new RegExp(`"${MEMORY_REVOKE_ACTION}"[^>]*aria-disabled="true"[^>]*>Mark it wrong<`));
@@ -1139,7 +1144,7 @@ describe("the Delete confirm's count (D-198 §13)", () => {
       { ...live, replaced_by: 'umem_new' },
     ]) {
       const html = renderMemoryLens({
-        ...baseProps, entries: [other], canWrite: true, pendingDeleteId: 'umem_live', deleteSaves: { saves: 3, agents: 1 },
+        ...baseProps, ...selected(other), canWrite: true, pendingDeleteId: 'umem_live', deleteSaves: { saves: 3, agents: 1 },
       });
       expect(html).not.toContain('Mark it wrong');
       expect(html).toMatch(button(MEMORY_DELETE_CONFIRM_ACTION, 'umem_live', 'Confirm'));
@@ -1297,7 +1302,7 @@ describe('D-336 slice G — the Memory view marks a note that contradicts anothe
   });
 
   it('says what each contradicts, by its summary, opening that note', () => {
-    const html = renderMemoryLens({ ...baseProps, entries: [sister] });
+    const html = renderMemoryLens({ ...baseProps, ...selected(sister) });
     expect(html).toContain('<p class="memory-row-revision" data-memory-contradicts>Contradicts '
       + '<a href="#data/memory/umem_daughter">"Mia is &lt;Dana&gt;&#39;s daughter."</a></p>');
   });
@@ -1307,7 +1312,7 @@ describe('D-336 slice G — the Memory view marks a note that contradicts anothe
       memory_id: 'umem_x', origin_actor: 'contracted_user', kind: 'chat_memory', ts: 1,
       summary: 'x', contradicts: [{ memory_id: 'umem_a', summary: 'A.' }, { memory_id: 'umem_b', summary: 'B.' }],
     });
-    expect(renderMemoryLens({ ...baseProps, entries: [two] })).toMatch(/Contradicts <a [^>]*>"A\."<\/a> and <a [^>]*>"B\."<\/a>/);
+    expect(renderMemoryLens({ ...baseProps, ...selected(two) })).toMatch(/Contradicts <a [^>]*>"A\."<\/a> and <a [^>]*>"B\."<\/a>/);
     expect(renderMemoryLens({ ...baseProps, entries: [entry({ memory_id: 'umem_y', origin_actor: 'user_self', kind: 'note', ts: 1 })] }))
       .not.toContain('data-memory-contradicts');
   });
@@ -1335,10 +1340,11 @@ describe('D-336 slice T — a relationship\'s ends told apart: a record, or a na
       claim: { subject: { owner: true }, relation: 'owns', object: { asset_id: 'asset-car', name: 'Family car' } },
     });
     const html = renderMemoryLens({ ...baseProps, entries: [daughter, car, entry({ memory_id: 'umem_plain', origin_actor: 'user_self', kind: 'note', ts: 1, summary: 'plain' })] });
-    // A contact's tag opens its page, by its id, which the contact page looks up.
-    expect(html).toContain(`<p class="memory-row-claim" data-memory-claim-line>${WORDS('Mia')} <span class="memory-claim-relation">daughter of</span> `
-      + '<a class="memory-claim-tag memory-claim-tag--record" data-memory-claim-end-is="contact" href="#data/contact/ct-dana">Dana &lt;W&gt;'
-      + '<span class="memory-claim-tag-kind">contact</span></a></p>');
+    expect(html).toContain(`<span class="memory-row-claim" data-memory-claim-line>${WORDS('Mia')} <span class="memory-claim-relation">daughter of</span> `
+      + '<span class="memory-claim-tag memory-claim-tag--record" data-memory-claim-end-is="contact">Dana &lt;W&gt;'
+      + '<span class="memory-claim-tag-kind">contact</span></span></span>');
+    expect(html).not.toContain('href="#data/contact/ct-dana"');
+    expect(detailOf(daughter)).toContain('href="#data/contact/ct-dana">Dana &lt;W&gt;');
     expect(html).toContain('<span class="memory-claim-tag memory-claim-tag--record" data-memory-claim-end-is="owner">You</span> '
       + '<span class="memory-claim-relation">owns</span> <span class="memory-claim-tag memory-claim-tag--record" data-memory-claim-end-is="asset">'
       + 'Family car<span class="memory-claim-tag-kind">thing you own</span></span>');
@@ -1348,10 +1354,10 @@ describe('D-336 slice T — a relationship\'s ends told apart: a record, or a na
 
   // D-336 (spec §45) — a thing's tag opens its page in Yours, by the id it keeps for a thing of its own.
   it("a thing's tag opens its page when its id is Recued's own, and stays a tag otherwise", () => {
-    const thing = (asset_id: string) => renderMemoryLens({ ...baseProps, entries: [entry({
+    const thing = (asset_id: string) => detailOf(entry({
       memory_id: `umem_${asset_id.length}`, origin_actor: 'user_self', kind: 'note', ts: 1, summary: 'mine',
       claim: { subject: { owner: true }, relation: 'owns', object: { asset_id, name: 'Family car' } },
-    })] });
+    }));
     const local = qualifyWorkEntityId({ kind: 'asset', source_id: 'recued.asset', local_id: 'asset-car' });
     expect(thing(local)).toContain('<a class="memory-claim-tag memory-claim-tag--record" data-memory-claim-end-is="asset" '
       + 'href="#yours/asset/asset-car">Family car<span class="memory-claim-tag-kind">thing you own</span></a>');

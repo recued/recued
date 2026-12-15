@@ -1,16 +1,20 @@
-import { REMINDER_TEXT_MAX, readReminderMailReference, readReminderRecordReference, sameReminderMailReference, sameReminderRecordReference,
-  type ReminderCreateRequest, type ReminderRecordReference, type ReminderMailReference, type ReminderCreateResult } from '@recued/contracts';
+import { REMINDER_TEXT_MAX, isLocalTaskReminderReference, isReminderState, isReminderLeadMinutes,
+  readReminderMailReference, readReminderRecordReference, sameReminderMailReference, sameReminderRecordReference,
+  type ReminderCreateRequest, type ReminderRecordReference, type ReminderMailReference, type ReminderCreateResult,
+  type ReminderTaskDeadlineCreateRequest } from '@recued/contracts';
 import { stampZone } from '@recued/ui-shared';
 import { formatReminderTimePreview, reminderTimePreset, reminderWallClockValue } from './reminder-time.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
-import { createReminderDraftCheckpoint, reminderDraftAt, reminderDraftSource, reminderDraftText,
+import { createReminderDraftCheckpoint, reminderDraftAt, reminderDraftRequest, reminderDraftSource, reminderDraftText,
   type ReminderDraftEntry, type ReminderDraftValues, type ReminderRecoveryStore } from './reminder-draft-recovery.js';
 
 /** Shared creation and recovery for reminders, linked records and alarms. */
 export const mountReminderCreateForm = (options: {
   host: HTMLElement; kind?: 'alarm' | 'reminder'; now?: () => number;
   create: (args: ReminderCreateRequest) => Promise<ReminderCreateResult>;
+  createForTaskDeadline?: (args: ReminderTaskDeadlineCreateRequest) => Promise<ReminderCreateResult>;
   timeZone?: () => string | undefined; recovery?: ReminderRecoveryStore; desktopSplit?: boolean;
+  allowTaskCondition?: boolean;
   onClose: (result?: ReminderCreateResult, keptId?: string) => void;
 }) => {
   const { host } = options, doc = host.ownerDocument, now = options.now ?? Date.now;
@@ -48,22 +52,55 @@ export const mountReminderCreateForm = (options: {
       const status = doc.createElement('p'); status.setAttribute('role', 'status'); status.dataset.reminderRecoveryStatus = '';
       status.textContent = checkpoint.message(); header.append(status);
     }
-    const field = (container: HTMLElement, label: string, input: HTMLTextAreaElement | HTMLInputElement) => {
+    const field = (container: HTMLElement, label: string, input: HTMLTextAreaElement | HTMLInputElement | HTMLSelectElement) => {
       const wrapper = doc.createElement('label'), caption = doc.createElement('span'); caption.textContent = label;
       wrapper.append(caption, input); container.append(wrapper);
+      return wrapper;
     };
     const message = doc.createElement('textarea'); message.required = true; message.maxLength = REMINDER_TEXT_MAX; message.rows = 3;
     message.value = draft.text; field(form, alarm ? 'Alarm message' : 'Reminder', message);
     const timing = group('reminder-create-timing');
+    const deadline = draft.taskDeadline;
+    const mode = deadline ? doc.createElement('select') : undefined;
+    const lead = deadline ? doc.createElement('input') : undefined;
+    if (deadline && mode && lead) {
+      for (const [value, label] of [['fixed', 'At a specific time'], ['deadline', 'Before the task deadline']]) {
+        const option = doc.createElement('option'); option.value = value; option.textContent = label; mode.append(option);
+      }
+      mode.value = deadline.selected ? 'deadline' : 'fixed';
+      field(timing, 'Reminder timing', mode);
+      lead.type = 'number'; lead.min = '1'; lead.step = '1'; lead.value = deadline.minutes;
+    }
     const time = doc.createElement('input'); time.type = 'datetime-local'; time.required = true; time.value = draft.time;
+    const condition = !alarm && isLocalTaskReminderReference(draft.record_ref)
+      && (options.allowTaskCondition || draft.only_if_task_open) ? doc.createElement('input') : undefined;
     readFields = () => {
       if (busy || needsCheck) return;
       draft.text = message.value;
       if (draft.time !== time.value) { draft.time = time.value; draft.chosenAt = null; draft.chosenAt = reminderDraftAt(draft); }
+      if (condition?.checked) draft.only_if_task_open = true;
+      else delete draft.only_if_task_open;
+      if (deadline && mode && lead) { deadline.selected = mode.value === 'deadline'; deadline.minutes = lead.value; }
     };
-    field(timing, `Date and time (${draft.zone})`, time);
+    const timeField = field(timing, `Date and time (${draft.zone})`, time);
+    const leadField = lead ? field(timing, 'Minutes before the deadline', lead) : undefined;
+    let conditionField: HTMLElement | undefined;
+    if (condition) {
+      condition.type = 'checkbox';
+      condition.checked = draft.only_if_task_open === true;
+      const label = doc.createElement('label');
+      label.className = 'reminder-task-condition';
+      label.append(condition, doc.createTextNode('Only if this task is still open'));
+      timing.append(label); conditionField = label;
+    }
     const preview = doc.createElement('p'); preview.setAttribute('role', 'status');
-    if (draft.chosenAt !== null) preview.textContent = formatReminderTimePreview(draft.chosenAt, draft.zone);
+    const updatePreview = () => {
+      const minutes = Number(deadline?.minutes);
+      const at = deadline?.selected
+        ? isReminderLeadMinutes(minutes) ? deadline.dueAt - minutes * 60_000 : null
+        : draft.chosenAt;
+      preview.textContent = at === null || Math.abs(at) > 8.64e15 ? '' : formatReminderTimePreview(at, draft.zone);
+    };
     const error = doc.createElement('p'); error.setAttribute('role', 'alert');
     if (needsCheck) error.textContent = 'This save was interrupted. Check its original request before creating another reminder.';
     timing.append(error);
@@ -109,16 +146,20 @@ export const mountReminderCreateForm = (options: {
     const update = () => {
       form.setAttribute('aria-busy', String(busy));
       save.textContent = busy ? alarm ? 'Creating alarm…' : 'Setting reminder…' : needsCheck ? 'Check save' : alarm ? 'Create alarm' : 'Set reminder';
-      for (const control of [message, time, ...presets]) control.disabled = busy || needsCheck;
+      const relative = deadline?.selected === true;
+      for (const control of [message, ...presets]) control.disabled = busy || needsCheck;
+      timeField.hidden = relative; time.disabled = busy || needsCheck || relative;
+      if (condition && conditionField) { conditionField.hidden = relative; condition.disabled = busy || needsCheck || relative; }
+      if (mode) mode.disabled = busy || needsCheck;
+      if (lead && leadField) { leadField.hidden = !relative; lead.disabled = busy || needsCheck || !relative; lead.required = relative; }
       save.disabled = cancel.disabled = busy; if (keep) keep.disabled = busy;
       cancel.hidden = needsCheck && Boolean(options.recovery);
     };
     const input = (event: Event) => {
       if (busy || needsCheck || disposed) return;
       readFields?.();
-      if (event.target === time) {
-        preview.textContent = draft.chosenAt === null ? '' : formatReminderTimePreview(draft.chosenAt, draft.zone);
-      }
+      if (event.target === mode) update();
+      if (event.target === time || event.target === lead || event.target === mode) updatePreview();
       error.textContent = ''; capture();
     };
     form.addEventListener('input', input); form.addEventListener('change', input);
@@ -127,10 +168,15 @@ export const mountReminderCreateForm = (options: {
       let request = draft.request;
       if (!needsCheck) {
         readFields?.();
-        const at = reminderDraftAt(draft), text = reminderDraftText(draft.text);
-        if (at === null || at <= now()) { error.textContent = 'Choose a valid future date and time.'; time.focus(); return; }
+        const text = reminderDraftText(draft.text);
         if (!text) { error.textContent = alarm ? 'Enter a message for your alarm.' : 'Enter a message for your reminder.'; message.focus(); return; }
-        request = { text, at, creation_id: draft.creationId, ...(draft.record_ref ? { record_ref: draft.record_ref } : {}), ...(draft.mail_ref ? { mail_ref: draft.mail_ref } : {}) };
+        request = reminderDraftRequest(draft);
+        if (deadline?.selected && (!request || !options.createForTaskDeadline)) {
+          error.textContent = options.createForTaskDeadline
+            ? 'Enter a positive number of minutes before the deadline.' : 'Task deadline reminders are unavailable on this server.';
+          lead?.focus(); return;
+        }
+        if (!request || 'at' in request && request.at <= now()) { error.textContent = 'Choose a valid future date and time.'; time.focus(); return; }
       }
       if (!request) return;
       draft.request = request;
@@ -143,14 +189,21 @@ export const mountReminderCreateForm = (options: {
       busy = true; error.textContent = ''; update();
       void (async () => {
         try {
-          const result = await options.create(sent), row = result?.reminder;
+          const result = 'lead_minutes' in sent
+            ? await options.createForTaskDeadline!(sent) : await options.create(sent);
+          const row = result?.reminder;
+          const mailRef = 'at' in sent ? sent.mail_ref : undefined;
+          const matchesTiming = 'lead_minutes' in sent
+            ? row?.task_deadline_lead_minutes === sent.lead_minutes && row.only_if_task_open === true
+              && Number.isSafeInteger(row.at) && Math.abs(row.at) <= 8.64e15
+            : row?.at === sent.at && row.task_deadline_lead_minutes === undefined && row.only_if_task_open === sent.only_if_task_open;
           const record = readReminderRecordReference(row?.record_ref), mail = readReminderMailReference(row?.mail_ref);
-          if (!row?.reminder_id || row.managed_by === 'clock' || row.text !== sent.text || row.at !== sent.at || !['pending', 'delivered', 'cancelled'].includes(row.state)
+          if (!row?.reminder_id || row.managed_by === 'clock' || row.text !== sent.text || !matchesTiming || !isReminderState(row.state)
             || typeof result.confirmation !== 'string'
             || row.record_ref !== undefined && !record || row.mail_ref !== undefined && !mail
-            || Boolean(sent.record_ref) !== Boolean(record) || Boolean(sent.mail_ref) !== Boolean(mail)
+            || Boolean(sent.record_ref) !== Boolean(record) || Boolean(mailRef) !== Boolean(mail)
             || sent.record_ref && (!record || !sameReminderRecordReference(sent.record_ref, record))
-            || sent.mail_ref && (!mail || !sameReminderMailReference(sent.mail_ref, mail))) throw new Error('The saved reminder could not be confirmed.');
+            || mailRef && (!mail || !sameReminderMailReference(mailRef, mail))) throw new Error('The saved reminder could not be confirmed.');
           checkpoint.settle(ticket, 'confirmed');
           if (disposed) return;
           busy = false; close(result);
@@ -170,22 +223,25 @@ export const mountReminderCreateForm = (options: {
         }
       })();
     });
-    host.replaceChildren(form); update(); if (focus) (needsCheck ? save : message).focus();
+    host.replaceChildren(form); updatePreview(); update(); if (focus) (needsCheck ? save : message).focus();
   };
-  const open = (initial?: { text?: string; focus?: boolean; fromHistory?: boolean; record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference }) => {
+  const open = (initial?: { text?: string; focus?: boolean; fromHistory?: boolean; record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference; only_if_task_open?: true; taskDeadlineDueAt?: number }) => {
     if (disposed || busy) return;
     if (active) { if (initial?.focus !== false) host.querySelector<HTMLElement>('textarea:not(:disabled), button')?.focus(); return; }
     const zone = stampZone(options.timeZone?.());
     values = { kind: options.kind ?? 'reminder', text: initial?.text ?? '', time: reminderWallClockValue(now() + 3600000, zone), zone, chosenAt: null,
       creationId: crypto.randomUUID(), fromHistory: initial?.fromHistory ?? false, request: null,
-      ...(initial?.record_ref ? { record_ref: structuredClone(initial.record_ref) } : {}), ...(initial?.mail_ref ? { mail_ref: structuredClone(initial.mail_ref) } : {}) };
+      ...(initial?.record_ref ? { record_ref: structuredClone(initial.record_ref) } : {}), ...(initial?.mail_ref ? { mail_ref: structuredClone(initial.mail_ref) } : {}),
+      ...(initial?.only_if_task_open ? { only_if_task_open: true } : {}),
+      ...(initial?.taskDeadlineDueAt !== undefined ? { taskDeadline: { dueAt: initial.taskDeadlineDueAt, minutes: '120', selected: false } } : {}) };
     values.chosenAt = reminderDraftAt(values); active = true; needsCheck = false;
     checkpoint.begin(values, undefined, Boolean(initial?.text || initial?.record_ref || initial?.mail_ref)); mount(initial?.focus !== false);
   };
   const resume = (id: string, expected?: ReminderDraftEntry): boolean => {
     if (disposed || busy || active || !options.recovery) return false;
     const entry = options.recovery.get(id);
-    if (!entry || expected && JSON.stringify(entry) !== JSON.stringify(expected)) return false;
+    if (!entry || entry.values.taskDeadline?.selected && !options.createForTaskDeadline
+      || expected && JSON.stringify(entry) !== JSON.stringify(expected)) return false;
     values = structuredClone(entry.values); active = true; needsCheck = entry.status !== 'editing';
     checkpoint.begin(values, entry); mount(); return true;
   };
@@ -204,7 +260,10 @@ export const REMINDER_CREATE_STYLES = `
 [data-recued-reminders] [data-reminder-create-form] h3 { margin:0; font-size:1.1rem; }
 [data-recued-reminders] [data-reminder-create-form] p { margin:0; }
 [data-recued-reminders] [data-reminder-create-form] label { display:flex; flex-direction:column; gap:.4rem; min-width:0; }
+[data-recued-reminders] [data-reminder-create-form] label[hidden] { display:none; }
 [data-recued-reminders] [data-reminder-create-form] input, [data-recued-reminders] [data-reminder-create-form] textarea { box-sizing:border-box; width:100%; padding:.65rem; border:1px solid var(--border); border-radius:.4rem; background:var(--surface); color:var(--fg); font:inherit; }
+[data-recued-reminders] [data-reminder-create-form] .reminder-task-condition { flex-direction:row; align-items:center; min-height:36px; }
+[data-recued-reminders] [data-reminder-create-form] .reminder-task-condition input { width:auto; padding:0; }
 [data-recued-reminders] [data-reminder-create-form] [role=alert]:empty { display:none; }
 [data-recued-reminders] [data-reminder-create-form] [role=alert] { color:var(--danger); }
 [data-recued-reminders] .reminder-create-actions { display:flex; flex-wrap:wrap; gap:.5rem; }

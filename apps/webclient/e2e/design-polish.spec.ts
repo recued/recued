@@ -42,9 +42,14 @@ test('mobile Chat switches history without losing an unsent draft', async ({ pag
   await expect(history).toBeVisible();
   await expect(input).toBeHidden();
   await expect(history.getByRole('searchbox', { name: 'Search chats and messages' })).toBeFocused();
-  await expect(history.locator('.chat-history-filter-panel')).not.toHaveAttribute('open');
-  await history.getByText('Filters', { exact: true }).click();
-  await expect(history.getByRole('combobox', { name: 'Chats from', exact: true })).toBeVisible();
+  const filters = history.getByRole('button', { name: 'Filters', exact: true });
+  await expect(filters).toHaveAttribute('aria-expanded', 'false');
+  await filters.click();
+  const sheet = page.getByRole('dialog', { name: 'Chat filters', exact: true });
+  await expect(sheet.getByRole('combobox', { name: 'Chats from', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(sheet).toBeHidden();
+  await expect(filters).toBeFocused();
   await toggle.click();
   await expect(input).toHaveValue('Keep my private draft.');
   await expect(input).toBeFocused();
@@ -63,6 +68,16 @@ test('mobile Chat switches history without losing an unsent draft', async ({ pag
   await page.setViewportSize({ width: 1440, height: 900 });
   await expect(history).toBeVisible();
   await expect(toggle).toBeHidden();
+  await expect(input).toHaveValue('Keep my private draft.');
+  await filters.press('Enter');
+  const source = sheet.getByRole('combobox', { name: 'Chats from', exact: true });
+  await expect(source).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 620 });
+  await expect.poll(() => sheet.evaluate(element => element.matches(':modal'))).toBe(true);
+  await expect(source).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(filters).toBeFocused();
+  await toggle.click();
   await expect(input).toHaveValue('Keep my private draft.');
   await noPageOverflow(page);
 });
@@ -100,7 +115,10 @@ test('mobile Data exposes records before the fold and retains keyboard focus thr
   const picker = page.getByRole('combobox', { name: 'Collection', exact: true });
   await expect(picker).toHaveValue('task');
   expect((await picker.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  const filters = page.getByRole('button', { name: 'Task filters', exact: true });
+  await filters.click();
   expect((await page.getByRole('combobox', { name: 'Source', exact: true }).boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await filters.press('Escape');
   await expect(page.getByRole('tablist', { name: 'Data collections' })).toBeHidden();
   await withinViewport(page, page.getByText('Task 0', { exact: true }));
   await picker.focus();
@@ -121,7 +139,7 @@ test('mobile Data exposes records before the fold and retains keyboard focus thr
 });
 
 test('compact Tasks keeps records visible and preserves native navigation and filter focus', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.setViewportSize({ width: 390, height: 620 });
   await boot(page, '&data=work-entities-paged', '#data/task');
   const rows = page.locator('.work-entity-list-row-button');
   await page.getByRole('button', { name: 'Load more', exact: true }).click();
@@ -139,13 +157,17 @@ test('compact Tasks keeps records visible and preserves native navigation and fi
   await expect(picker).toBeFocused();
   const toggle = page.getByRole('button', { name: 'Task filters', exact: true });
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-  await expect(page.getByRole('combobox', { name: 'Source', exact: true })).toBeVisible();
+  const source = page.getByRole('combobox', { name: 'Source', exact: true });
+  await expect(source).toBeHidden();
   await toggle.click();
+  await expect(source).toBeVisible();
+  await expect(page.getByRole('combobox', { name: 'Sort tasks', exact: true })).toBeVisible();
   const status = page.getByRole('combobox', { name: 'Task status', exact: true });
   await status.focus();
   await status.selectOption('open');
   await expect(status).toBeFocused();
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await withinViewport(page, rows.first());
   await status.press('Escape');
   await expect(toggle).toBeFocused();
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
@@ -197,16 +219,13 @@ test('first-run Capture restores focus after closing Create', async ({ page }) =
   await expect(capture).toBeFocused();
 });
 
-test('Saved views keeps loading and empty-state guidance visible when its list is folded', async ({ page }) => {
+test('Saved views keeps Refresh and the path to save a first view visible', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await boot(page, '&hold_rpc=data_views.list', '#views');
   const tools = page.locator('[data-saved-data-views]');
-  const list = tools.locator('details').first();
-  await expect(list).toHaveAttribute('open', '');
-  await list.locator('summary').click();
   await expect(tools.getByText('Loading saved views…', { exact: true })).toBeVisible();
   const refresh = tools.getByRole('button', { name: 'Refresh saved views', exact: true });
-  await expect(refresh).toBeVisible();
+  await expect(refresh).toBeInViewport();
   await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.list'));
   await expect(tools.getByText(/No saved views yet/)).toBeVisible();
   await expect(refresh).toBeEnabled();

@@ -27,7 +27,6 @@ import type { MailFactSourceEmail } from '../mail-facts/rules-pass.js';
 import { createMailFactStore, type MailFactRunLink, type MailFactStore } from '../storage/mail-fact-store.js';
 import type { WsClient } from '../ws-server.js';
 
-const DAY = 86_400_000;
 const owner = { instance_id: 'webclient-1', client_kind: 'webclient' } as WsClient;
 
 let dir: string;
@@ -289,7 +288,7 @@ const stored = (record_id: string, hot: Record<string, unknown>, received_at: nu
 const mail: MailFactMailAccess = {
   get: (slug, record_id) => mailRecords.get(`${slug}/${record_id}`) ?? null,
   body: async (record) => record.body_inline ?? null,
-  retentionDays: (slug) => (slug === 'work' ? 30 : null),
+  mailboxExists: (slug) => slug === 'work',
 };
 
 const rpcWith = (over: Partial<MailFactRpcDeps> = {}) =>
@@ -318,7 +317,7 @@ describe('mail_fact.facts.list', () => {
     expect(next_cursor).toBeUndefined();
     expect(rows.map((row) => row.fact.fact_id)).toEqual(['f1', 'f2', 'f3']);
     expect(rows[0]).toMatchObject({
-      email: { slug: 'work', record_id: 'mail:a', from: 'ship@shop.example', subject: 'Two parcels', at: 3_000, goes_at: 3_000 + 30 * DAY },
+      email: { slug: 'work', record_id: 'mail:a', from: 'ship@shop.example', subject: 'Two parcels', at: 3_000 },
       thing: { thing_id: 'thing_1', variables: { state: 'delivered' } },
       of_email: { index: 1, count: 2 },
       runs: [{ recipe_id: 'recipe-alert', recipe_name: 'Parcel alert', run_id: 'run-1', outcome: 'completed', status: 'succeeded' }],

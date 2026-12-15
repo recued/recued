@@ -4,7 +4,7 @@ import { chatSourceCitationsOf, isChatMessageRole, isChatToolCallRecord, type Ch
 import { formatClientDateTime, type ClientDateTimeOptions } from '@recued/ui-shared';
 import { answerTextSegments, type AnswerTextSegment } from './answer-text.js';
 import { sourceCitationHref } from './source-citations.js';
-import { callLabel } from './activity.js';
+import { callLabel, colleagueCallWords } from './activity.js';
 
 /** A recorded call's state in the export, in words. */
 const EXPORT_STATE_WORDS: Readonly<Record<'running' | 'held' | 'succeeded' | 'failed' | 'interrupted', string>> = {
@@ -159,8 +159,9 @@ export const formatChatMarkdownExport = (
     const tool = message.toolCall;
     if (isChatToolCallRecord(tool) && tool.message_id === message.id && tool.session_id === options.sessionId) {
       // As the chat names the call ("Search your mail"), never its tool's name or a raw state.
-      parts.push(`Action: ${label(callLabel(tool))} · ${
-        tool.denied ? 'not approved' : tool.expired ? 'not answered in time' : EXPORT_STATE_WORDS[tool.state]}`);
+      // D-410 ruling 22 — a call that waited for a colleague says whose wait it was.
+      parts.push(`Action: ${label(callLabel(tool))} · ${colleagueCallWords(tool)
+        ?? (tool.denied ? 'not approved' : tool.expired ? 'not answered in time' : EXPORT_STATE_WORDS[tool.state])}`);
     }
     const context = message.role === 'user' ? readRecordChatMessage(message.content) : null;
     if (context && isSelectedRecordsContext(context.context)) {

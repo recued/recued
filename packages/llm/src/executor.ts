@@ -155,6 +155,8 @@ export interface LLMExecutorDeps {
   timeout_ms?: number;
   /** D-343 — the caller's cancel: the provider request ends at once, and no other provider is tried. */
   signal?: AbortSignal;
+  /** D-342 §70 — the connection the provider request goes out on (`LLMCompletionOptions.dispatcher`). */
+  dispatcher?: unknown;
   /** Callback to report token usage after each LLM call. */
   onTokenUsage?: (usage: TokenUsage) => void;
   /** Provider-normalized stop reason for each successful completion. */
@@ -169,6 +171,9 @@ export interface LLMExecutorDeps {
   /** Host-only check immediately before EACH actual provider attempt, including
    * protocol fallbacks. A refusal propagates without provider-error wrapping. */
   beforeComplete?: (request: LLMProviderInvocation) => Promise<void>;
+  /** Synchronous admission at the dispatch boundary, after any async check. Nothing awaits between
+   *  it and the provider call, so a host check made in it still holds as the request is sent (D-261). */
+  beforeDispatch?: () => void;
   /** Optional observer for the match resolution. Fires once per successful
    *  call (and once per retry-walk attempt). */
   onMatchResolved?: (evt: LLMMatchResolved) => void;
@@ -726,16 +731,24 @@ export const executeLLM = async (
       if (deps.signal?.aborted === true) throw new LLMError('AI_TIMEOUT', 'LLM call was cancelled');
       const { contracted, messages, options } = buildLLMCompletionRequest(manifest, prepared, match, deps.timeout_ms);
       if (deps.signal !== undefined) options.signal = deps.signal;
+      if (deps.dispatcher !== undefined) options.dispatcher = deps.dispatcher;
 
-      deps.quota.registerRequest(matchSourceId(match));
-
-      // Whether a request reached the provider: a host refusal before it (`beforeComplete`) is not
-      // the source's answer, and is not kept as its last call.
+      // A refusal at dispatch admission spends no source allowance. Keep the
+      // existing reservation point for callers without a dispatch hook.
+      let registered = deps.beforeDispatch === undefined;
+      if (registered) deps.quota.registerRequest(matchSourceId(match));
       let reachedProvider = false;
       const guarded: LLMAdapter = { ...adapter,
         complete: async (slot, requestMessages, requestOptions) => {
+          reachedProvider = false;
           if (deps.beforeComplete) {
             await deps.beforeComplete({ match: { ...match, slot }, messages: requestMessages, options: requestOptions });
+          }
+          // ⛔ No await from here to the provider call: the host's last checks run in `beforeDispatch`.
+          deps.beforeDispatch?.();
+          if (!registered) {
+            deps.quota.registerRequest(matchSourceId(match));
+            registered = true;
           }
           reachedProvider = true;
           return adapter.complete(slot, requestMessages, requestOptions);

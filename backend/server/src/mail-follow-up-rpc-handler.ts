@@ -9,6 +9,7 @@ export interface MailFollowUpRpcDeps {
 }
 type Methods = 'mail.follow_up.get' | 'mail.follow_up.start' | 'mail.follow_up.check' | 'mail.follow_up.cancel' | 'mail.follow_up.reschedule' | 'mail.follow_up.list'
   | 'mail.follow_up.replacement.create' | 'mail.follow_up.delivery_report.get' | 'mail.follow_up.reply.get' | 'mail.follow_up.reply_notification.set' | 'mail.follow_up.reply_preparation.set'
+  | 'mail.follow_up.automation.set'
   | 'mail.follow_up.send.capabilities' | 'mail.follow_up.send.get' | 'mail.follow_up.send.cancel'
   | 'mail.follow_up.task.get' | 'mail.follow_up.task.set' | 'mail.follow_up.task.list' | 'mail.follow_up.task.create' | 'mail.follow_up.task.context';
 
@@ -27,7 +28,8 @@ export const makeMailFollowUpHandlers = (
   return {
     methods: ['mail.follow_up.get', 'mail.follow_up.start', 'mail.follow_up.check', 'mail.follow_up.cancel', 'mail.follow_up.reschedule', 'mail.follow_up.list', 'mail.follow_up.reply.get', 'mail.follow_up.reply_preparation.set', 'mail.follow_up.delivery_report.get', 'mail.follow_up.replacement.create', 'mail.follow_up.reply_notification.set',
       'mail.follow_up.send.capabilities', 'mail.follow_up.send.get', 'mail.follow_up.send.cancel',
-      'mail.follow_up.task.get', 'mail.follow_up.task.set', 'mail.follow_up.task.list', 'mail.follow_up.task.create', 'mail.follow_up.task.context'],
+      'mail.follow_up.task.get', 'mail.follow_up.task.set', 'mail.follow_up.task.list', 'mail.follow_up.task.create', 'mail.follow_up.task.context',
+      'mail.follow_up.automation.set'],
     handlers: {
       'mail.follow_up.get': (args, client) => owner(client, () => deps.service.get(args)),
       'mail.follow_up.task.get': (args, client) => owner(client, () => deps.service.getTask(args)),
@@ -62,6 +64,7 @@ export const makeMailFollowUpHandlers = (
       'mail.follow_up.reply.get': (args, client) => owner(client, () => deps.service.getReply(args)),
       'mail.follow_up.reply_notification.set': (args, client) => owner(client, token => deps.service.setReplyNotification(args, () => { deps.authorize(client); }, token)),
       'mail.follow_up.reply_preparation.set': (args, client) => owner(client, token => deps.service.setReplyPreparation(args, () => { deps.authorize(client); }, token)),
+      'mail.follow_up.automation.set': (args, client) => owner(client, () => deps.service.setAutomationFollowUp(args, () => { deps.authorize(client); })),
     },
   };
 };

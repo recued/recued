@@ -2,7 +2,8 @@ import { expect, test, type Page } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks, CHAT_INPUT, CHAT_SEND } from './helpers/full-app.js';
 import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
 import { readRecordChatMessage, selectedRecordsOf } from '../src/chat/record-context.js';
-import { serializeShellRoute } from '../src/shell/route.js';
+import type { CalendarBookingConflictsResult } from '@recued/contracts';
+import { serializeShellRoute, serializeSourceRecordAddress } from '../src/shell/route.js';
 
 installFullAppHooks();
 test.use({ viewport: { width: 390, height: 900 }, timezoneId: 'America/Los_Angeles' });
@@ -54,16 +55,87 @@ const chooseBooking = async (page: Page) => {
   await picker(page).getByRole('searchbox', { name: 'Search records', exact: true }).press('Enter');
 };
 
-test('copies the displayed booking facts and deployment link without modifying records', async ({ page }) => {
-  await clipboard(page); const f = await boot(page);
+for (const desktop of [false, true]) test(desktop
+  ? 'shows appointment time, customer and intake together in the short desktop booking reader'
+  : 'opens the intake response for the selected booking on demand', async ({ page }) => {
+  if (desktop) await page.setViewportSize({ width: 1280, height: 620 });
+  const opened: unknown[] = [];
+  const f: Fixture = await installTaskNoteSourceFixture(page, { caller: (method, args) => {
+    if (method === 'work_entity.get' && args.kind === 'booking' && args.id === 'booking-one') {
+      return { result: { entity: { ...f.booking(), _kind: 'booking' }, booking_intake: {
+        form_name: 'Service visit details', state: 'received', response_id: 'response-for-this-booking',
+      } } };
+    }
+    if (method === 'reception.record.open') {
+      opened.push(args.record_id);
+      return { result: { record: { record_id: args.record_id }, answers: [{ label: 'Equipment model', value: 'Model Q <east>' }] } };
+    }
+    return undefined;
+  } });
   try {
-    const saved = f.booking(); await expect(reader(page)).toContainText(f.person.name!);
-    await reader(page).getByRole('button', { name: 'Copy summary', exact: true }).focus(); await page.keyboard.press('Enter');
+    f.seedBooking('booking-one', { title: 'Service visit' });
+    await page.goto(HARNESS_URL + '?journey=verification&settle_reads=1' + (desktop ? '#data/booking' : hash()));
+    if (desktop) await page.locator('[data-action="open-work-entity-detail"][data-entity-id="booking-one"]').click();
+    const pane = reader(page);
+    const open = pane.getByRole('button', { name: 'Open intake response', exact: true });
+    await expect(pane.getByText('Service visit details · Response received')).toBeVisible();
+    if (desktop) {
+      for (const item of [pane.getByRole('heading', { name: 'Service visit', exact: true }),
+        pane.getByLabel('Appointment time', { exact: true }),
+        pane.getByRole('button', { name: 'Edit / reschedule', exact: true }),
+        pane.getByRole('button', { name: 'Draft email', exact: true }),
+        pane.getByRole('button', { name: 'Open contact', exact: true }), open]) {
+        await expect(item).toBeInViewport({ ratio: 1 });
+      }
+    }
+    expect(opened).toEqual([]);
+    await open.press('Enter');
+    const response = page.getByRole('dialog', { name: 'Service visit details' });
+    await expect(response.getByText('Model Q <east>', { exact: true })).toBeVisible();
+    expect(opened).toEqual(['response-for-this-booking']);
+    if (desktop) {
+      await page.setViewportSize({ width: 390, height: 780 });
+      await expect(pane).not.toHaveClass(/work-entity-booking-detail--inline/);
+    }
+    await response.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(open).toBeFocused();
+    if (desktop) {
+      await page.setViewportSize({ width: 1280, height: 620 });
+      await expect(pane).toHaveClass(/work-entity-booking-detail--inline/);
+      await expect(open).toBeFocused();
+    }
+    expect(f.writes).toEqual([]);
+  } finally { f.dispose(); }
+});
+
+test('desktop booking tools copy the saved facts and link with a stable keyboard return', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await clipboard(page); const f = await boot(page, '#data/booking');
+  try {
+    await page.locator('[data-action="open-work-entity-detail"][data-entity-id="booking-one"]').click();
+    const saved = f.booking(); const pane = reader(page);
+    const tools = pane.getByText('Booking tools', { exact: true });
+    await expect(pane).toContainText(f.person.name!);
+    await tools.press('Enter');
+    await pane.getByRole('button', { name: 'Copy summary', exact: true }).press('Enter');
     await expect(reader(page).locator('[data-work-copy-notice]')).toHaveText('Booking summary copied.');
     const summary = (await copies(page))[0]!; expect(summary).toContain(title); expect(summary).toContain('Customer: ' + f.person.name);
     expect(summary).toContain('Saved status: confirmed'); expect(summary).toContain('Starts:'); expect(summary).toContain('Ends:');
     expect(summary).not.toContain(f.person.contact_id!); await expect(reader(page).getByRole('button', { name: 'Copy summary', exact: true })).toBeFocused();
-    await reader(page).getByRole('button', { name: 'Copy link', exact: true }).click(); await expect(reader(page).locator('[data-work-copy-notice]')).toHaveText('Link copied.');
+    const copyLink = pane.getByRole('button', { name: 'Copy link', exact: true });
+    await copyLink.press('Enter');
+    await expect(pane.locator('[data-work-copy-notice]')).toHaveText('Link copied.');
+    await expect(copyLink).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 780 });
+    await expect(pane).not.toHaveClass(/work-entity-booking-detail--inline/);
+    await expect(copyLink).toBeFocused();
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await expect(pane).toHaveClass(/work-entity-booking-detail--inline/);
+    await expect(copyLink).toBeFocused();
+    await copyLink.press('Escape');
+    await expect(tools).toBeFocused();
+    await expect(copyLink).toBeHidden();
+    await expect(pane).toHaveAttribute('data-booking-id', saved.id);
     expect((await copies(page))[1]).toBe(link(page)); expect(f.booking()).toEqual(saved); expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });
@@ -280,4 +352,156 @@ test('an older server reports booking search as unavailable while keeping the ot
     await expect(task).toBeVisible();
     expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
+});
+
+
+test('reviews calendar conflicts, opens each exact record, and refreshes after the event moves', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const start = Date.parse('2026-11-01T09:30:12.345Z'), end = start + 3_600_000;
+  const checked = Date.parse('2026-10-31T18:00:00Z');
+  const reviews: unknown[] = [];
+  let snapshot: CalendarBookingConflictsResult;
+  const f = await installTaskNoteSourceFixture(page, { bookingCalendarConflicts: true, caller(method, args) {
+    if (method !== 'collection.calendar.booking.conflicts') return undefined;
+    reviews.push(args);
+    return { result: snapshot };
+  } });
+  const booking = f.seedBooking('conflicting-booking', { title: 'Customer consultation', slot_start_at: start, slot_end_at: end });
+  const event = f.source('calendar', 'work');
+  snapshot = { checked_at: checked, timezone: 'America/Los_Angeles', bookings_checked: 1, truncated: false,
+    sources: [
+      { slug: 'work', name: 'Work calendar', status: 'synced', last_synced_at: checked },
+      { slug: 'home', name: 'Home calendar', status: 'unavailable', last_synced_at: null },
+    ],
+    conflicts: [{
+      booking: { id: booking.id, title: booking.title, start_at: start, end_at: end },
+      events: [{ slug: event.collectionSlug, record_id: event.recordId, summary: 'Exact work occurrence',
+        start_at: start, end_at: end, is_all_day: false }],
+    }],
+  };
+  const listUrl = HARNESS_URL + '?journey=verification&server_profiles=multiple&settle_reads=1#data/booking';
+  const check = async () => {
+    await page.getByRole('button', { name: 'Check calendar conflicts', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Calendar conflicts', exact: true });
+    await expect(dialog.getByRole('status', { name: 'Calendar check status' })).toHaveText('1 booking has calendar overlaps.');
+    return dialog;
+  };
+  try {
+    await page.goto(listUrl);
+    const dialog = await check();
+    await expect(dialog.getByRole('region', { name: 'Calendar source warnings', exact: true })).toContainText('Home calendar · Could not be checked');
+    await expect(dialog.getByRole('button', { name: /^Customer consultation/ })).toBeInViewport();
+    await expect(dialog.getByRole('link', { name: 'Exact work occurrence', exact: true })).toBeInViewport();
+    await dialog.getByRole('link', { name: 'Open booking', exact: true }).click();
+    await expect(reader(page)).toHaveAttribute('data-booking-id', booking.id);
+
+    await visit(page, '#data/booking');
+    const again = await check();
+    await again.getByRole('link', { name: 'Exact work occurrence', exact: true }).click();
+    await expect.poll(() => new URL(page.url()).hash).toBe(serializeSourceRecordAddress(event));
+    await expect(page.locator('.calendar-event')).toContainText('Exact work occurrence');
+
+    await visit(page, '#data/booking');
+    const final = await check();
+    snapshot = { ...snapshot, conflicts: [] };
+    await final.getByRole('button', { name: 'Check again', exact: true }).click();
+    await expect(final.getByRole('status', { name: 'Calendar check status' })).toHaveText('No overlaps found in the calendar data checked.');
+    await expect(final.getByRole('link', { name: 'Exact work occurrence', exact: true })).toHaveCount(0);
+    const trigger = page.getByRole('button', { name: 'Check calendar conflicts', exact: true });
+    await final.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(trigger).toBeFocused();
+    expect(reviews).toEqual(Array(4).fill({ timezone: 'America/Los_Angeles' }));
+    expect(f.booking(booking.id)).toEqual(booking);
+  } finally { f.dispose(); }
+});
+
+test.describe('calendar conflicts on touch', () => {
+  test.use({ viewport: { width: 390, height: 620 }, hasTouch: true, isMobile: true });
+
+  test('keeps the selected booking and last successful check through a failed refresh', async ({ page }) => {
+    const checkedAt = Date.parse('2026-12-08T15:00:00Z');
+    const hour = 3_600_000;
+    let requests = 0;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let snapshot: CalendarBookingConflictsResult;
+    const f = await installTaskNoteSourceFixture(page, { bookingCalendarConflicts: true, async caller(method) {
+      if (method !== 'collection.calendar.booking.conflicts') return undefined;
+      requests++;
+      if (requests === 2) {
+        await held;
+        return { error: { code: 'unavailable', message: 'The calendar check did not finish.' } };
+      }
+      return { result: snapshot };
+    } });
+    try {
+      snapshot = {
+        checked_at: checkedAt, timezone: 'America/Los_Angeles', bookings_checked: 18, truncated: false,
+        sources: [
+          { slug: 'work', name: 'Work calendar', status: 'synced', last_synced_at: checkedAt },
+          { slug: 'home', name: 'Home calendar', status: 'unavailable', last_synced_at: null },
+        ],
+        conflicts: Array.from({ length: 18 }, (_, i) => {
+          const start = checkedAt + (i + 1) * 8 * hour;
+          const title = `Customer consultation ${i + 1}`;
+          const booking = f.seedBooking(`conflict-${i + 1}`, { title, slot_start_at: start, slot_end_at: start + hour });
+          return { booking: { id: booking.id, title, start_at: start, end_at: start + hour }, events: [
+            { slug: 'work', record_id: `event-${i + 1}`, summary: `Work appointment ${i + 1}`, start_at: start, end_at: start + hour, is_all_day: false },
+          ] };
+        }),
+      };
+      await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple&settle_reads=1#data/booking`);
+      const trigger = page.getByRole('button', { name: 'Check calendar conflicts', exact: true });
+      await trigger.click();
+      const dialog = page.getByRole('dialog', { name: 'Calendar conflicts', exact: true });
+      const coverage = dialog.getByRole('region', { name: 'Calendar source warnings', exact: true });
+      await expect(coverage.getByText('Home calendar · Could not be checked', { exact: true })).toBeInViewport();
+      const time = dialog.locator('time');
+      await expect(time).toHaveAttribute('datetime', new Date(checkedAt).toISOString());
+      const list = dialog.getByRole('list', { name: 'Conflicting bookings', exact: true });
+      const booking = list.getByRole('button', { name: /^Customer consultation 12\b/ });
+      await booking.scrollIntoViewIfNeeded();
+      const position = () => list.evaluate(el => el.parentElement!.scrollTop);
+      const initialTop = await position();
+      expect(initialTop).toBeGreaterThan(0);
+      await booking.click();
+      const selected = dialog.getByRole('heading', { name: 'Customer consultation 12', exact: true });
+      const event = dialog.getByRole('link', { name: 'Work appointment 12', exact: true });
+      await expect(selected).toBeFocused();
+      await expect(list).toBeHidden();
+      const refresh = dialog.getByRole('button', { name: 'Check again', exact: true });
+      await refresh.click();
+      await expect(refresh).toHaveAttribute('aria-busy', 'true');
+      await expect.poll(() => requests).toBe(2);
+      await expect(event).toBeVisible();
+      await expect(time).toHaveAttribute('datetime', new Date(checkedAt).toISOString());
+      await expect(coverage).toBeInViewport();
+      release();
+      const error = dialog.getByRole('alert');
+      await expect(error).toContainText('The calendar check did not finish.');
+      await expect(error).toBeInViewport();
+      await expect(refresh).toBeFocused();
+      await expect(event).toBeVisible();
+      await expect(time).toHaveAttribute('datetime', new Date(checkedAt).toISOString());
+
+      const later = checkedAt + hour;
+      snapshot = { ...snapshot, checked_at: later,
+        conflicts: snapshot.conflicts.map((entry, i) => i === 11
+          ? { ...entry, events: entry.events.map(item => ({ ...item, summary: 'Updated work appointment' })) } : entry) };
+      await refresh.click();
+      await expect(dialog.getByRole('link', { name: 'Updated work appointment', exact: true })).toBeVisible();
+      await expect(selected).toBeVisible();
+      await expect(time).toHaveAttribute('datetime', new Date(later).toISOString());
+      await expect(error).toBeHidden();
+      await dialog.getByRole('button', { name: 'Back to conflicts', exact: true }).click();
+      await expect(booking).toBeFocused();
+      await expect.poll(position).toBe(initialTop);
+      await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+      await expect(trigger).toBeFocused();
+      expect(requests).toBe(3);
+    } finally {
+      release();
+      f.dispose();
+    }
+  });
 });

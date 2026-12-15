@@ -36,7 +36,7 @@ import type { BootstrapDataRouteOptions } from '../data/bootstrap-data-route.js'
  *  actually passes — the mismatch would surface as a runtime shape error at
  *  the one moment a task write lands. */
 export type TodayCallers = Pick<BootstrapDataRouteOptions,
-  | 'spheres' | 'proactiveTodayCaller' | 'workEntityListCaller' | 'collectionListCaller' | 'collectionListInstancesCaller'
+  | 'spheres' | 'proactiveTodayCaller' | 'noteProceduresListCaller' | 'intakeRepliesListCaller' | 'workEntityListCaller' | 'collectionListCaller' | 'collectionListInstancesCaller'
   | 'workEntitySourceListCaller' | 'workEntityGetCaller' | 'taskMarkDoneCaller'
   | 'workEntityUpsertCaller' | 'commitmentCloseCaller' | 'reminderCallers'>
   & {

@@ -1,19 +1,24 @@
 import { FILE_PREVIEW_MAX_BYTES, FILE_PREVIEW_TEXT_CHARACTERS, filePreviewKind,
   FILE_READ_CHUNK_MAX_BYTES, type FileContentReadRequest, type FileContentReadResponse,
-  type FilePreviewRequest, type FilePreviewResult, type FilePreviewConversionRequest, type FilePreviewConversionResult } from '@recued/contracts';
-import { renderPdfPreview } from './file-preview-pdf.js';
+  type FilePreviewRequest, type FilePreviewResult, type FilePreviewConversionRequest, type FilePreviewConversionResult,
+  type FileAttachmentSelection } from '@recued/contracts';
+import { renderPdfPreview, type PdfPreviewPosition } from './file-preview-pdf.js';
 import { renderDocxPreview } from './file-preview-docx.js';
-import { renderXlsxPreview } from './file-preview-xlsx.js';
+import { renderXlsxPreview, type XlsxPreviewPosition } from './file-preview-xlsx.js';
 import { renderActionIcon } from '@recued/ui-shared';
 import { isCsvPreview, mountCsvPreview } from './csv-preview.js';
 import { mountPreviewConversion } from './file-preview-conversion.js';
+import { mountSearchablePdf, type PdfOcrCaller } from './file-searchable-pdf.js';
 
 export interface FilePreviewCallers {
   preview: (args: FilePreviewRequest) => Promise<FilePreviewResult>;
   convert?: (args: FilePreviewConversionRequest) => Promise<FilePreviewConversionResult>;
+  ocr?: PdfOcrCaller;
+  onPdfOcrSaved?: (file: FileAttachmentSelection) => void;
   read: (args: FileContentReadRequest) => Promise<Pick<FileContentReadResponse, 'record_id' | 'filename' | 'mime_type' | 'bytes_b64'> & Partial<FileContentReadResponse>>;
 }
 export type FilePreviewTarget = FilePreviewRequest & { filename?: string };
+export type FilePreviewPosition = PdfPreviewPosition | XlsxPreviewPosition;
 /** Fetch bounded RPC chunks, pin their source version, then verify the complete
  * file. A cancelled or inconsistent transfer never reaches the browser save. */
 export const readStoredFileDownload = async (
@@ -127,6 +132,11 @@ export interface FilePreviewBodyHost {
   /** Verified original bytes, before a renderer that may fail. */
   onBytes?: (meta: FilePreviewBodyResult) => void;
   offerConversion?: (meta: FilePreviewBodyResult) => void;
+  onPdfOcrReview?: (reviewing: boolean) => void;
+  onPdfOcrSaved?: (file: FileAttachmentSelection, message: string) => void;
+  compact?: boolean;
+  initialPosition?: FilePreviewPosition;
+  onPosition?: (read: () => FilePreviewPosition) => void;
 }
 
 export interface FilePreviewBodyResult extends Pick<FilePreviewResult, 'origin' | 'export_as' | 'created_at' | 'modified_at' | 'content_hash' | 'download_unavailable_reason' | 'selection_revision' | 'conversion'> {
@@ -161,9 +171,9 @@ const filePreviewMetadata = (target: FilePreviewTarget, file: FilePreviewResult)
 export const renderFilePreviewBody = async (
   host: FilePreviewBodyHost,
   target: FilePreviewTarget,
-  callers: FilePreviewCallers,
+  callers: Pick<FilePreviewCallers, 'preview' | 'convert' | 'ocr'>,
 ): Promise<FilePreviewBodyResult> => {
-  const { doc, body } = host;
+  const { doc, body, compact, initialPosition, onPosition } = host;
   const file = await callers.preview({ record_id: target.record_id,
     ...(target.selection_revision ? { selection_revision: target.selection_revision } : {}) });
   const meta = filePreviewMetadata(target, file);
@@ -196,7 +206,17 @@ export const renderFilePreviewBody = async (
     try { await img.decode(); } catch { throw new Error('This image could not be displayed. You can download it.'); }
     if (host.isCurrent()) host.status('');
   } else if (file.content.kind === 'pdf') {
-    await renderPdfPreview(doc, body, bytes, host.signal, failure => { if (host.isCurrent()) host.onFailure(failure); });
+    const { selection_revision: revision } = file;
+    const { ocr } = callers;
+    const { onPdfOcrSaved } = host;
+    const canOcr = file.can_make_searchable && revision && ocr && onPdfOcrSaved;
+    const original = canOcr ? doc.createElement('div') : body;
+    if (canOcr) body.append(original);
+    await renderPdfPreview(doc, original, bytes, host.signal, failure => { if (host.isCurrent()) host.onFailure(failure); }, {
+      compact, onPosition, initialPosition: initialPosition?.kind === 'pdf' ? initialPosition : undefined,
+    });
+    if (canOcr && host.isCurrent()) mountSearchablePdf({ doc, body, original, recordId: target.record_id,
+      revision, call: ocr, signal: host.signal, isCurrent: host.isCurrent, onReview: host.onPdfOcrReview, onSaved: onPdfOcrSaved });
     if (host.isCurrent()) host.status('');
   } else if (file.content.kind === 'docx') {
     host.status('Reading document…');
@@ -206,7 +226,9 @@ export const renderFilePreviewBody = async (
       : 'Document text · Simplified preview. Download for the complete document.');
   } else if (file.content.kind === 'xlsx') {
     host.status('Reading workbook…');
-    await renderXlsxPreview(doc, body, bytes, host.signal);
+    await renderXlsxPreview(doc, body, bytes, host.signal, {
+      compact, onPosition, initialPosition: initialPosition?.kind === 'xlsx' ? initialPosition : undefined,
+    });
     if (host.isCurrent()) host.status('');
   } else throw new Error('This file format has no preview yet. You can download it.');
   return meta;
@@ -215,8 +237,10 @@ export const renderFilePreviewBody = async (
 /** One shared, temporary viewer. It never attaches, imports, or sends a file.
  * The caller's lifetime retires late reads; closing frees URLs and PDF workers. */
 export const openFilePreview = (
-  doc: Document, target: FilePreviewTarget, callers: FilePreviewCallers, signal?: AbortSignal,
+  doc: Document, initialTarget: FilePreviewTarget, callers: FilePreviewCallers, signal?: AbortSignal, initialPosition?: FilePreviewPosition,
 ): Promise<void> => {
+  let target = initialTarget;
+  let position = initialPosition;
   active.get(doc)?.();
   const before = doc.activeElement as HTMLElement | null;
   const dialog = doc.createElement('dialog'); dialog.setAttribute('data-file-preview', '');
@@ -311,10 +335,11 @@ export const openFilePreview = (
   let known: FilePreviewBodyResult | undefined;
   let infoView: 'details' | 'origin' | undefined;
   let informationFailed = false, downloadBusy = false, previewScroll = 0;
+  let reviewingOcr = false;
   let infoGeneration = -1;
   const closeMenu = () => { menu.hidden = true; more.setAttribute('aria-expanded', 'false'); };
   const updateDownload = () => {
-    const label = known?.export_as ? 'Download exported file' : 'Download file';
+    const label = reviewingOcr ? 'Download original PDF' : known?.export_as ? 'Download exported file' : 'Download file';
     downloadLabel.textContent = ` ${label}`; download.setAttribute('aria-label', label); download.title = known?.download_unavailable_reason ?? label;
     menuDownload.textContent = label; menuDownload.title = download.title;
     download.disabled = menuDownload.disabled = downloadBusy || known?.can_download === false;
@@ -419,21 +444,33 @@ export const openFilePreview = (
       },
       convert: callers.convert, preview: callers.preview, signal: rendering.signal, isCurrent: () => alive && own === generation });
   };
-  const load = async () => {
+  const load = async (notice?: string) => {
     const own = ++generation; release(); rendering = new AbortController();
     previewPane.querySelector('[data-file-preview-conversion]')?.remove();
     body.replaceChildren(); error.hidden = true; retry.hidden = true; known = undefined; informationFailed = false;
+    reviewingOcr = false;
     downloadBusy = false; downloadStatus.hidden = true; updateDownload(); fillInfo(); status.textContent = 'Loading preview…';
+    if (notice) note.textContent = notice;
     try {
       // D-274 — the dialog is now CHROME around the shared body renderer. Every
       // check that used to live here (size cap, integrity, kind branching) is in
       // `renderFilePreviewBody`, so the inline surface cannot drift from this one.
       const meta = await renderFilePreviewBody({
-        doc, body, urlFor, signal: rendering.signal,
+        doc, body, urlFor, signal: rendering.signal, initialPosition: position,
         status: text => { if (alive && own === generation) status.textContent = text; },
         isCurrent: () => alive && own === generation,
         onFailure: failed,
         offerConversion,
+        onPdfOcrReview: reviewing => { reviewingOcr = reviewing; updateDownload(); },
+        onPdfOcrSaved: (file, message) => {
+          if (alive && own === generation) {
+            target = { record_id: file.file_id, filename: file.filename, selection_revision: file.selection_revision };
+            position = undefined;
+            done.focus({ preventScroll: true });
+            void load(message);
+          }
+          callers.onPdfOcrSaved?.(file);
+        },
         onBytes: meta => { if (alive && own === generation && meta.bytes) cached = { bytes: meta.bytes, mime: meta.mime_type, filename: meta.filename }; },
         // ⛔ BEFORE the draw, not after it. Set after, a draw that throws left
         // Download disabled on exactly the file that could not be shown, and

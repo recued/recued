@@ -130,7 +130,7 @@ const newHarness = (opts: { wireFileReadDeps?: boolean } = {}): Harness => {
   registry.register(fileColl);
 
   const stub = makeStubProvider();
-  const config: MailCollectionConfig = { backfill_days: 30, retention_days: 365, quota_bytes: BIG_QUOTA };
+  const config: MailCollectionConfig = { backfill_days: 30};
   const fileReadDeps = (): FileReadDeps => ({ registry, blobs, auditLog });
   const collection = createMailCollection({
     db,

@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
-import type { CalendarOverlapRequest, CalendarOverlapResult } from '@recued/contracts';
-import { CALENDAR_TIME_FIELD, calendarTimeDays, calendarTimeSlots, calendarTimeWindow, createCalendarTimeFinder, type CalendarTimeSettings } from '../calendar-time-finder.js';
+import { RpcError, type CalendarAvailabilityResult, type CalendarOverlapRequest, type CalendarOverlapResult } from '@recued/contracts';
+import { CALENDAR_TIME_FIELD, calendarTimeDays, calendarTimeSlots, calendarTimeWindow, createCalendarTimeFinder, type CalendarAvailabilityCaller, type CalendarTimeSettings } from '../calendar-time-finder.js';
 
 const settings = (patch: Partial<CalendarTimeSettings> = {}): CalendarTimeSettings => ({
   from: '2026-11-02', through: '2026-11-08', duration: '60', workStart: '09:00', workEnd: '17:00', weekdays: true, ...patch,
@@ -16,9 +16,10 @@ const input = (key: string, value: string | boolean) => ({
   getAttribute: (attr: string) => attr === CALENDAR_TIME_FIELD ? key : null, value, checked: value,
 }) as unknown as HTMLElement;
 const pick = (html: string) => /data-action="calendar-create-(find-pick-[^"]+)"/.exec(html)![1]!;
-const setup = (call: (request: CalendarOverlapRequest) => Promise<CalendarOverlapResult> = async request => reply(request)) => {
+const setup = (call: (request: CalendarOverlapRequest) => Promise<CalendarOverlapResult> = async request => reply(request),
+  availability?: CalendarAvailabilityCaller) => {
   const choose = vi.fn(); let usable = true;
-  const finder = createCalendarTimeFinder({ call, actionAttr: 'data-action', focusAttr: 'data-focus', now: () => now, usable: () => usable, choose });
+  const finder = createCalendarTimeFinder({ call, availability, actionAttr: 'data-action', focusAttr: 'data-focus', now: () => now, usable: () => usable, choose });
   finder.open('2026-11-02', 'America/Los_Angeles');
   return { finder, choose, lock: () => { usable = false; } };
 };
@@ -41,6 +42,43 @@ it('merges nested and touching busy spans, ignores outside events and only offer
   expect(() => calendarTimeSlots(request, result, 0, now)).toThrow(/duration/);
 });
 
+const availabilityReply = (request: CalendarOverlapRequest): CalendarAvailabilityResult => ({
+  start_at: request.start_at, end_at: request.end_at, is_all_day: request.is_all_day, timezone: request.timezone,
+  checked_at: now, sources: [{ slug: 'local', name: 'On this server', status: 'local', last_synced_at: null }],
+  busy: [], truncated: false,
+});
+
+it('prefers the merged availability read and reports a real scan limit without proposing a gap', async () => {
+  const previews = vi.fn(async (request: CalendarOverlapRequest) => reply(request));
+  const availability = vi.fn(async (request: CalendarOverlapRequest) => ({
+    ...availabilityReply(request), truncated: true,
+  }));
+  const { finder, choose } = setup(previews, availability);
+  finder.input(input('through', '2026-11-02'));
+  finder.action('find-search');
+  await vi.waitFor(() => expect(finder.render()).toContain('saved calendar scan reached its limit'));
+  expect(finder.render()).not.toContain('find-pick-');
+  expect(previews).not.toHaveBeenCalled();
+  expect(choose).not.toHaveBeenCalled();
+});
+
+it('uses the old preview only when the server reports that availability is unsupported', async () => {
+  const previews = vi.fn(async (request: CalendarOverlapRequest) => reply(request));
+  const unavailable = vi.fn(async () => { throw new RpcError('unknown_method', 'Unknown availability method'); });
+  const { finder } = setup(previews, unavailable);
+  finder.action('find-search');
+  await vi.waitFor(() => expect(finder.render()).toContain('6 suggested times'));
+  expect(unavailable).toHaveBeenCalledOnce();
+  expect(previews).toHaveBeenCalledTimes(2);
+
+  previews.mockClear();
+  const failure = vi.fn(async () => { throw new RpcError('resource_changed', 'The calendar changed'); });
+  const { finder: changed } = setup(previews, failure);
+  changed.action('find-search');
+  await vi.waitFor(() => expect(changed.render()).toContain('Saved calendars could not be checked'));
+  expect(previews).not.toHaveBeenCalled();
+});
+
 it('uses real elapsed minutes across clock changes and blocks floating all-day dates on the selected zone', () => {
   const spring = calendarTimeWindow('2026-03-08', settings({ workStart: '01:00', workEnd: '04:00' }), 'America/Los_Angeles');
   const slots = calendarTimeSlots(spring, reply(spring), 30, 0);
@@ -50,6 +88,20 @@ it('uses real elapsed minutes across clock changes and blocks floating all-day d
   expect(fall.end_at - fall.start_at).toBe(2 * 3_600_000);
   expect(calendarTimeSlots(fall, reply(fall, [event('2026-11-01T00:00Z', '2026-11-02T00:00Z', true)]), 30, now)).toEqual([]);
   expect(() => calendarTimeWindow('2026-03-08', settings({ workStart: '02:30' }), 'America/Los_Angeles')).toThrow(/clock change/);
+});
+
+it('subtracts confirmed booking time only when requested and requires a complete reply', () => {
+  const request = calendarTimeWindow('2026-11-02', settings({ workStart: '14:30', workEnd: '16:00' }), 'America/Los_Angeles');
+  const result = reply(request);
+  const optedIn = { ...request, include_bookings: true };
+  const overlaps = [{ id: 'consultation', title: 'Consultation',
+    start_at: Date.parse('2026-11-02T22:00Z'), end_at: Date.parse('2026-11-02T23:00Z') }];
+  const checked: CalendarOverlapResult = { ...result, bookings: { status: 'checked', overlaps, truncated: false } };
+  expect(calendarTimeSlots(request, checked, 30, now)[0]?.start_at).toBe(request.start_at);
+  expect(calendarTimeSlots(optedIn, checked, 30, now)[0]?.start_at).toBe(overlaps[0]!.end_at);
+  expect(calendarTimeSlots(optedIn, result, 30, now)).toEqual([]);
+  expect(calendarTimeSlots(optedIn, { ...result, bookings: { status: 'unavailable' } }, 30, now)).toEqual([]);
+  expect(calendarTimeSlots(optedIn, { ...result, bookings: { status: 'checked', overlaps, truncated: true } }, 30, now)).toEqual([]);
 });
 
 it('bounds the date range and validates duration, working hours and weekday selection', async () => {

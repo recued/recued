@@ -1,12 +1,12 @@
 import { RpcError, regressionObject, regressionText, regressionBytes,
-  type HandlerSlice, type ServerRpcRegistry, type PackUpdateStage } from '@recued/contracts';
+  type HandlerSlice, type ServerRpcRegistry, type PackUpdateStage, type PackUpdateApply, type RecipeDefinition } from '@recued/contracts';
 import type { WsClient } from './ws-server.js';
 import type { ClientTokenStore } from './pairing/client-tokens.js';
 import type { RecipeRegressionRunner } from './recipe-regression-handler.js';
 import type { RecipeRegressionStore } from './storage/recipe-regression-store.js';
 import type { PackUpdateStore } from './storage/pack-update-store.js';
 import { preparePackUpdate, preparePackRestore, type PackInstallRpcDeps } from './pack-install-handler.js';
-import { writePackUpdateGroup } from './pack-update-plan.js';
+import { writePackUpdateGroup, packUpdateRecipes } from './pack-update-plan.js';
 import { recordsManifestReviewHash } from './records/index.js';
 
 export interface PackUpdateDeps {
@@ -30,16 +30,34 @@ const identifier = (raw: unknown): string => {
   if (!/^[a-zA-Z0-9_-]+$/.test(value)) throw new RpcError('bad_request','Invalid update identifier.',400);
   return value;
 };
+const input = (raw: unknown, fields: string[]): Record<string,unknown> => {
+  if (regressionBytes(raw) > 4096) throw new RpcError('bad_request','Keep update requests under 4 KB.',400);
+  return regressionObject(raw,fields);
+};
+/** `packs.update.apply`'s request as the apply reads it; `bad_request` when it is not one. */
+const applyRequest = (raw: unknown): PackUpdateApply => {
+  const value = input(raw,['pack_slug','expected_revision','review_id','request_id']);
+  return { pack_slug: identifier(value.pack_slug),expected_revision: revision(value.expected_revision),
+    review_id: identifier(value.review_id),request_id: identifier(value.request_id) };
+};
+/** D-410 ruling 17 — the recipes `packs.update.apply` would write for `raw`, each under the publisher it is written
+ *  as: the plan staged for it, its request and plan read as the apply reads them (`staged`), with nothing written;
+ *  none where the apply writes nothing (a request it refuses, or a plan it would not apply). The warning before the
+ *  apply reads it (`ai_automation.record_starts.preview`). */
+export const packUpdateApplyWrites = async (store: Pick<PackUpdateStore,'staged'>, raw: unknown)
+  : Promise<Array<{ publisher_id: string; recipe: RecipeDefinition }> | undefined> => {
+  let request: PackUpdateApply;
+  try { request = applyRequest(raw); } catch { return undefined; }
+  const target = await store.staged(request,() => {});
+  // As the group's writer saves them (`writePackUpdateGroup`): a staged plan holds each recipe it writes.
+  return target && packUpdateRecipes(target).map(entry => ({ publisher_id: entry.recipe!.publisher_id,recipe: entry.recipe!.recipe }));
+};
 type Methods = 'packs.update.get' | 'packs.update.stage' | 'packs.update.test' | 'packs.update.apply' | 'packs.update.release' | 'packs.update.restore';
 export const makePackUpdateHandlers = (deps: PackUpdateDeps | undefined, install: PackInstallRpcDeps | undefined,
   runner: RecipeRegressionRunner): HandlerSlice<ServerRpcRegistry,Methods,WsClient> => {
   const owner = (client: WsClient) => {
     if (!deps || !install) throw new RpcError('not_configured','Reviewed pack updates are unavailable on this server.',503);
     return { current: deps,install, ...packUpdateOwner(deps,client) };
-  };
-  const input = (raw: unknown, fields: string[]): Record<string,unknown> => {
-    if (regressionBytes(raw) > 4096) throw new RpcError('bad_request','Keep update requests under 4 KB.',400);
-    return regressionObject(raw,fields);
   };
   return { methods: ['packs.update.get','packs.update.stage','packs.update.test','packs.update.apply','packs.update.release','packs.update.restore'],handlers: {
     'packs.update.get': async (raw,client) => {
@@ -83,9 +101,7 @@ export const makePackUpdateHandlers = (deps: PackUpdateDeps | undefined, install
       return current.store.releaseGroup({ pack_slug: identifier(value.pack_slug),expected_revision: revision(value.expected_revision),request_id: identifier(value.request_id) },actor,check);
     },
     'packs.update.apply': async (raw,client) => {
-      const { current,install,actor,check } = owner(client), value = input(raw,['pack_slug','expected_revision','review_id','request_id']);
-      const request = { pack_slug: identifier(value.pack_slug),expected_revision: revision(value.expected_revision),
-        review_id: identifier(value.review_id),request_id: identifier(value.request_id) };
+      const { current,install,actor,check } = owner(client), request = applyRequest(raw);
       return current.store.applyGroup(request,actor,check,
         async (target,restore) => restore ? preparePackRestore(install,target) : preparePackUpdate(install,target.manifest.slug,target.source,
           // The root manifest hash was already verified when the owner staged it.

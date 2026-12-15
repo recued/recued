@@ -13,8 +13,9 @@ import {
   recipeMeta,
   recipeSpec,
 } from '../discover/recipe-discovery.js';
+import { DISCOVER_PANEL_STATUS_ATTR } from '../discover/discover-panel.js';
 import type { CatalogPackRow, CatalogRecipeRow } from '../discover/catalog-client.js';
-import type { BulkPackManifest, OpKind, PackContentRef, RiskTier } from '@recued/contracts';
+import { RpcError, type BulkPackManifest, type OpKind, type PackContentRef, type RiskTier } from '@recued/contracts';
 
 // ── manifest builders — `packs.list` returns full manifests; the co-install
 //    dialog derives its §7.1/§7.2 grant picker from the composition. A pack
@@ -425,6 +426,61 @@ describe('recipe-discovery config', () => {
     dispose();
   });
 
+  // D-410 ruling 17 — Cancel at the warning of what the recipe would let an AI automation's records start ends the
+  // install as the caller's own abort, before it is sent: nothing was installed, and nothing failed.
+  it('a recipe install cancelled at the warning says nothing and leaves the card as it was; Install then installs', async () => {
+    const host = makeEl('div');
+    const statusText = (): string => {
+      const found: any[] = [];
+      const walk = (el: any): void => {
+        for (const child of el.children) {
+          if (child.getAttribute(DISCOVER_PANEL_STATUS_ATTR) !== null) found.push(child);
+          walk(child);
+        }
+      };
+      walk(host);
+      return found[0].children.map((child: any) => child.textContent).join('');
+    };
+    const answers: Array<'fail' | 'cancel' | 'install'> = ['fail', 'cancel', 'install'];
+    const installBySlug = vi.fn(async (slug: string) => {
+      const answer = answers.shift();
+      if (answer === 'cancel') throw new RpcError('aborted', 'Nothing was changed.', undefined, 'recipe.installBySlug');
+      return answer === 'fail'
+        ? { result: { ok: false as const, failure: { code: 'fetch_error', message: 'The marketplace is down.' } } }
+        : { result: { ok: true as const, recipe_id: slug, version: 2 } };
+    });
+    let installedRows: Array<{ recipe_id: string; version: number }> = [];
+    const listInstalled = vi.fn(async () => ({ recipes: installedRows }));
+    const { panel, dispose } = mountRecipeDiscovery({
+      host: host as unknown as HTMLElement,
+      document: fakeDoc(),
+      installBySlug,
+      listInstalled,
+      fetchCatalog: async () => ({ status: 'ok', rows: [rr({ recipe_id: 'deal-risk', version: 2 })] }),
+    });
+    await panel.whenLoaded();
+    await Promise.resolve();
+    // A failure is said, once the list has repainted.
+    await panel.clickInstall('deal-risk');
+    expect(statusText()).toBe('The marketplace is down.');
+    const listed = listInstalled.mock.calls.length;
+    // Cancelled: no failure, only the list's own line; the card is as it was, and nothing is listed again.
+    await panel.clickInstall('deal-risk');
+    expect(installBySlug).toHaveBeenCalledTimes(2);
+    expect(statusText()).toBe('');
+    expect(panel.getInstallState('deal-risk')).toBe('available');
+    await Promise.resolve();
+    expect(listInstalled.mock.calls.length).toBe(listed);
+    // Install again: it installs.
+    installedRows = [{ recipe_id: 'deal-risk', version: 2 }];
+    await panel.clickInstall('deal-risk');
+    expect(installBySlug).toHaveBeenCalledTimes(3);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(panel.getInstallState('deal-risk')).toBe('installed');
+    dispose();
+  });
+
   it('hands the directly named recipe_bundle pack to the existing detail flow', async () => {
     const bundle = 'recued-core/task-closure';
     const rows = [
@@ -664,6 +720,59 @@ describe('recipe-discovery deps flow', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(panel.getInstallState('deal-risk')).toBe('installed');
+  });
+
+  // D-410 ruling 17 — the recipe cancelled at the warning of what it would let an AI automation's records start, after
+  // the pack went in: nothing failed, so the dialog says nothing and stays open; Install then installs the recipe.
+  it('a recipe cancelled at the warning in the dialog says nothing and keeps the dialog open', async () => {
+    const answers: Array<'cancel' | 'install'> = ['cancel', 'install'];
+    const installBySlug = vi.fn(async (slug: string) => {
+      if (answers.shift() === 'cancel') throw new RpcError('aborted', 'Nothing was changed.', undefined, 'recipe.installBySlug');
+      return { result: { ok: true as const, recipe_id: slug, version: 2 } };
+    });
+    const { panel, dialog, setInstalledRows } = mountDeps(['recued-core.salesforce'], { installBySlug });
+    await panel.whenLoaded();
+    await Promise.resolve();
+    await Promise.resolve();
+    await panel.clickInstall('deal-risk');
+    await dialog!.clickInstall();
+    expect(installBySlug).toHaveBeenCalledTimes(1);
+    expect(dialog!.getError()).toBeNull();
+    expect(dialog!.isOpen()).toBe(true);
+    expect(dialog!.isBusy()).toBe(false);
+    expect(panel.getInstallState('deal-risk')).toBe('available');
+    setInstalledRows([{ recipe_id: 'deal-risk', version: 2 }]);
+    await dialog!.clickInstall();
+    expect(installBySlug).toHaveBeenCalledTimes(2);
+    expect(dialog!.isOpen()).toBe(false);
+  });
+
+  // D-410 ruling 17 — a pack the recipe brings in, cancelled at the warning of what it would let an AI automation's
+  // records start: it was never sent, so nothing failed, and the recipe is not installed without it. The dialog says
+  // nothing and stays open; Install then installs both.
+  it('a pack cancelled at the warning in the dialog says nothing, installs no recipe and keeps the dialog open', async () => {
+    const answers: Array<'cancel' | 'install'> = ['cancel', 'install'];
+    const installPack = vi.fn(async () => {
+      if (answers.shift() === 'cancel') throw new RpcError('aborted', 'Nothing was changed.', undefined, 'packs.installBySlug');
+      return { result: { ok: true } };
+    });
+    const { panel, dialog, installBySlug, setInstalledRows } = mountDeps(['recued-core.salesforce'], { installPack });
+    await panel.whenLoaded();
+    await Promise.resolve();
+    await Promise.resolve();
+    await panel.clickInstall('deal-risk');
+    await dialog!.clickInstall();
+    expect(installPack).toHaveBeenCalledTimes(1);
+    expect(installBySlug).not.toHaveBeenCalled();
+    expect(dialog!.getError()).toBeNull();
+    expect(dialog!.isOpen()).toBe(true);
+    expect(dialog!.isBusy()).toBe(false);
+    expect(panel.getInstallState('deal-risk')).toBe('available');
+    setInstalledRows([{ recipe_id: 'deal-risk', version: 2 }]);
+    await dialog!.clickInstall();
+    expect(installPack).toHaveBeenCalledTimes(2);
+    expect(installBySlug).toHaveBeenCalledWith('deal-risk');
+    expect(dialog!.isOpen()).toBe(false);
   });
 
   // D-182 §7.1 — a pack the recipe brings in that runs a program on the server asks

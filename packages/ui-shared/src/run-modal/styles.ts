@@ -9,14 +9,39 @@
  */
 
 import {
+  RUN_MODAL_ACTION_ATTR,
   RUN_MODAL_CONFIG_ATTR,
   RUN_MODAL_CONTEXT_ATTR,
   RUN_MODAL_FACTS_ATTR,
+  RUN_MODAL_MISSED_POLICY_ATTR,
+  RUN_MODAL_NEW_MISSED_POLICY_ATTR,
   RUN_MODAL_OVERLAY_ATTR,
+  RUN_MODAL_PATTERN_ATTR,
+  RUN_MODAL_REPEAT_ATTR,
   RUN_MODAL_RESULT_ATTR,
+  RUN_MODAL_RESULT_SHORTCUT_ATTR,
+  RUN_MODAL_SCHEDULE_SECONDARY_ATTR,
+  RUN_MODAL_SERVER_TIME_ATTR,
+  RUN_MODAL_TAB_ATTR,
 } from './render.js';
 
 const PAIRED_RUN_FIELDS = '.run-modal-fields:has(> .run-modal-compact-field + .run-modal-compact-field)';
+const TABBED_RUN_MODAL = '.run-modal-panel:has(> .run-modal-tabs)';
+const RULE_TABBED_RUN_MODAL = `.run-modal-panel:has(> .run-modal-tabs > :is([${RUN_MODAL_TAB_ATTR}="schedule"], [${RUN_MODAL_TAB_ATTR}="trigger"]))`;
+const RULE_SCROLL = '.run-modal-scroll:has(> .run-modal-rule-editor)';
+const SAVED_MISSED_POLICY = `[${RUN_MODAL_MISSED_POLICY_ATTR}]`;
+const RECURRING_SCHEDULE_ROW = `.run-modal-rule-row:has(${SAVED_MISSED_POLICY})`;
+const TRIGGER_RULE_LIST = '.run-modal-scroll[data-run-modal-scroll-tab="trigger"] > .run-modal-rule-list';
+const TRIGGER_ROW_ACTIONS = `${TRIGGER_RULE_LIST} > .run-modal-rule-row > .run-modal-actions`;
+const CONFIRM_RUN = `[${RUN_MODAL_ACTION_ATTR}="confirm-run"]`;
+const VISIBLE_RESULT_SHORTCUT = `[${RUN_MODAL_RESULT_SHORTCUT_ATTR}]:not([hidden])`;
+const VISIBLE_WARNING_SHORTCUT = `[${RUN_MODAL_ACTION_ATTR}="view-before-run"]:not([hidden])`;
+const VISIBLE_RUN_SHORTCUT = `:is(${VISIBLE_RESULT_SHORTCUT}, ${VISIBLE_WARNING_SHORTCUT})`;
+const VISIBLE_RULE_ERROR_SHORTCUT = `[${RUN_MODAL_ACTION_ATTR}="view-error"]:not([hidden])`;
+const SCHEDULE_SECONDARY = `[${RUN_MODAL_SCHEDULE_SECONDARY_ATTR}]`;
+const SCHEDULE_TIMING = '.run-modal-schedule-timing';
+const SHORT_DESKTOP_RUN_MODAL_MEDIA = '(width > 1100px) and (180px <= height < 560px) and (hover: hover) and (pointer: fine)';
+export const DESKTOP_RULE_EDITOR_MEDIA = '(width > 1100px) and (hover: hover) and (pointer: fine)';
 
 export const RUN_MODAL_STYLES = `
 [${RUN_MODAL_OVERLAY_ATTR}] {
@@ -30,7 +55,8 @@ export const RUN_MODAL_STYLES = `
 }
 .run-modal-panel {
   box-sizing: border-box;
-  width: min(720px, 100%);
+  --run-modal-width: 720px;
+  width: min(var(--run-modal-frame-width, var(--run-modal-width)), 100%);
   max-height: calc(100vh - 32px);
   max-height: calc(100dvh - 32px);
   display: flex;
@@ -101,8 +127,26 @@ export const RUN_MODAL_STYLES = `
   outline-offset: 2px;
 }
 .run-modal-tabs { flex-shrink:0; }
-.run-modal-scroll { display:grid; gap:10px; min-height:0; overflow:auto; overscroll-behavior:contain; scroll-padding:12px; padding:2px; overflow-wrap:anywhere; }
+.run-modal-scroll {
+  --run-modal-scroll-padding: 12px;
+  --run-modal-scroll-inset: 2px;
+  display: grid;
+  gap: 10px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding: var(--run-modal-scroll-padding);
+  padding: var(--run-modal-scroll-inset);
+  overflow-wrap: anywhere;
+}
+.run-modal-rule-editor {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+}
+${SCHEDULE_TIMING} { display: contents; }
 .run-modal-footer { flex-shrink:0; padding-top:12px; border-top:1px solid var(--border); }
+${SCHEDULE_SECONDARY} { display: contents; }
 .run-modal-body {
   min-height:0;
   overflow:hidden;
@@ -296,6 +340,10 @@ export const RUN_MODAL_STYLES = `
   gap: 12px;
   margin-bottom: 4px;
 }
+.run-modal-run-choices,
+.run-modal-run-choices > div {
+  display: contents;
+}
 .run-modal-target-warning {
   background: var(--warn-subtle);
   color: var(--warn);
@@ -457,13 +505,249 @@ export const RUN_MODAL_STYLES = `
   width: 36px;
   height: 36px;
 }
-@media (min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine) {
-  .run-modal-panel:has(.run-modal-fields > .run-modal-compact-field + .run-modal-compact-field) {
-    width: min(920px, 100%);
+@media ${SHORT_DESKTOP_RUN_MODAL_MEDIA} {
+  ${TABBED_RUN_MODAL} {
+    display: grid;
+    grid-template:
+      "title    tabs    close"
+      "identity tabs    close"
+      "prefill  prefill prefill"
+      "body     body    body" minmax(0, 1fr)
+      / minmax(0, 1fr) max-content max-content;
+    column-gap: 12px;
+    padding: 10px 14px;
   }
+  ${TABBED_RUN_MODAL} > .run-modal-header {
+    display: contents;
+  }
+  ${TABBED_RUN_MODAL} .run-modal-title {
+    grid-area: title;
+    align-self: end;
+  }
+  ${TABBED_RUN_MODAL} .run-modal-recipe-id {
+    grid-area: identity;
+    align-self: start;
+  }
+  ${TABBED_RUN_MODAL} > .run-modal-tabs,
+  ${TABBED_RUN_MODAL} .run-modal-close {
+    align-self: center;
+    margin: 0;
+  }
+  ${TABBED_RUN_MODAL} > .run-modal-tabs { grid-area: tabs; }
+  ${TABBED_RUN_MODAL} .run-modal-close { grid-area: close; }
+  ${TABBED_RUN_MODAL} > [data-recued-run-prefill-source] {
+    grid-area: prefill;
+    margin: 6px 0 0;
+  }
+  ${TABBED_RUN_MODAL} > .run-modal-body {
+    grid-area: body;
+    margin-top: 8px;
+    gap: 6px;
+  }
+  ${TABBED_RUN_MODAL} .run-modal-scroll { --run-modal-scroll-padding: 6px; }
+  ${TABBED_RUN_MODAL} .run-modal-footer { padding-top: 8px; }
+}
+@media ${DESKTOP_RULE_EDITOR_MEDIA} {
+  .run-modal-panel:has(.run-modal-rule-editor) {
+    --run-modal-width: 980px;
+  }
+  ${RULE_SCROLL} {
+    grid-template-columns: minmax(0, 1.28fr) minmax(0, 1fr);
+    align-items: start;
+    column-gap: 24px;
+  }
+  ${RULE_SCROLL} > .run-modal-target-warning {
+    grid-column: 1 / -1;
+  }
+  ${RECURRING_SCHEDULE_ROW} {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 8px;
+  }
+  ${RECURRING_SCHEDULE_ROW} > div:first-child {
+    display: contents;
+  }
+  ${RECURRING_SCHEDULE_ROW} > div:first-child > div {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+  ${RECURRING_SCHEDULE_ROW} label:has(> ${SAVED_MISSED_POLICY}) {
+    display: flex;
+    grid-column: 1;
+    min-width: 0;
+    align-items: center;
+    gap: 4px;
+  }
+  ${RECURRING_SCHEDULE_ROW} ${SAVED_MISSED_POLICY} {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  ${RECURRING_SCHEDULE_ROW} > .run-modal-actions {
+    grid-column: 2;
+    gap: 6px;
+  }
+  ${RECURRING_SCHEDULE_ROW} > .run-modal-actions > .run-modal-button {
+    padding-inline: 8px;
+  }
+  ${TRIGGER_RULE_LIST}:has([${RUN_MODAL_ACTION_ATTR}="remove-trigger"]) {
+    --run-modal-trigger-action-columns: 2;
+  }
+  ${TRIGGER_ROW_ACTIONS} {
+    display: grid;
+    grid-template-columns: repeat(var(--run-modal-trigger-action-columns, 1), 66px);
+    gap: 6px;
+  }
+  ${TRIGGER_ROW_ACTIONS} > .run-modal-button {
+    padding-inline: 8px;
+    white-space: nowrap;
+  }
+  .run-modal-fact-when {
+    grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  }
+  .run-modal-fact-when .run-modal-select {
+    min-width: 0;
+    height: 44px;
+  }
+  .run-modal-fact-when select {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .run-modal-rule-editor--sticky {
+    position: sticky;
+    inset-block-start: var(--run-modal-scroll-padding);
+  }
+  ${SCHEDULE_TIMING} {
+    display: grid;
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr) auto min(45%, 176px);
+    grid-template-rows: minmax(36px, auto) auto;
+    align-items: center;
+    gap: 4px 6px;
+  }
+  ${SCHEDULE_TIMING} > .run-modal-actions {
+    display: contents;
+  }
+  ${SCHEDULE_TIMING} > label {
+    grid-area: 1 / 1;
+  }
+  ${SCHEDULE_TIMING} label:has(> [${RUN_MODAL_REPEAT_ATTR}]) {
+    grid-area: 1 / 2;
+  }
+  ${SCHEDULE_TIMING} > .run-modal-actions > .run-modal-select {
+    grid-area: 2 / 1 / 3 / 3;
+    height: 44px;
+  }
+  ${SCHEDULE_TIMING} label:has(> [${RUN_MODAL_NEW_MISSED_POLICY_ATTR}]) {
+    grid-area: 1 / 3 / 3 / 4;
+    min-width: 0;
+    display: grid;
+    grid-template-rows: subgrid;
+    align-items: center;
+  }
+  ${SCHEDULE_TIMING} .run-modal-select {
+    width: 100%;
+    min-width: 0;
+    font-size: 13px;
+    font-weight: 400;
+  }
+  ${SCHEDULE_TIMING} select {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  ${SCHEDULE_TIMING} [${RUN_MODAL_NEW_MISSED_POLICY_ATTR}] {
+    font-size: 12px;
+    padding-inline: 8px;
+  }
+  ${SCHEDULE_TIMING} [${RUN_MODAL_SERVER_TIME_ATTR}] {
+    grid-column: 1 / -1;
+    margin: 0;
+  }
+  .run-modal-working-day-fields {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr);
+    align-items: start;
+  }
+  .run-modal-working-day-fields > div {
+    min-width: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .run-modal-working-day-fields .run-modal-select {
+    width: 100%;
+    min-width: 0;
+  }
+  .run-modal-working-day-calendar {
+    grid-column: 1 / -1;
+  }
+  /* Keep long native option labels inside the calendar picker. */
+  .run-modal-working-day-calendar > select {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  ${RULE_SCROLL} + .run-modal-footer > .run-modal-button--primary,
+  ${RULE_SCROLL} + .run-modal-footer > ${VISIBLE_RULE_ERROR_SHORTCUT} {
+    margin-inline-start: auto;
+  }
+  ${RULE_SCROLL} + .run-modal-footer > ${VISIBLE_RULE_ERROR_SHORTCUT} + .run-modal-button--primary {
+    margin-inline-start: 0;
+  }
+  .run-modal-rule-editor [${RUN_MODAL_PATTERN_ATTR}] {
+    width: 100%;
+  }
+  /* Keep the tab strip in place as the dialog content changes. */
+  ${RULE_TABBED_RUN_MODAL} {
+    --run-modal-frame-width: 980px;
+    align-self: start;
+  }
+  ${RULE_TABBED_RUN_MODAL} > [data-recued-run-prefill-source] {
+    order: 1;
+  }
+  ${RULE_TABBED_RUN_MODAL} > .run-modal-body {
+    order: 2;
+  }
+  ${RULE_TABBED_RUN_MODAL} .run-modal-scroll[data-run-modal-scroll-tab="run"] {
+    padding-inline-end: calc(var(--run-modal-scroll-inset) + var(--run-modal-frame-width) - var(--run-modal-width));
+  }
+  ${VISIBLE_RESULT_SHORTCUT} {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  ${VISIBLE_RUN_SHORTCUT} {
+    margin-inline-start: auto;
+  }
+  ${RULE_TABBED_RUN_MODAL} .run-modal-footer > ${CONFIRM_RUN} {
+    margin-inline-start: auto;
+  }
+  ${RULE_TABBED_RUN_MODAL} .run-modal-footer > ${VISIBLE_RUN_SHORTCUT} + ${CONFIRM_RUN} {
+    margin-inline-start: 0;
+  }
+  ${SCHEDULE_SECONDARY} > .run-modal-button:first-child {
+    margin-inline-start: auto;
+  }
+  ${RULE_SCROLL} + .run-modal-footer > ${SCHEDULE_SECONDARY} ~ :is(${VISIBLE_RULE_ERROR_SHORTCUT}, .run-modal-button--primary) {
+    margin-inline-start: 0;
+  }
+  .run-modal-run-choices,
   ${PAIRED_RUN_FIELDS} {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     column-gap: 16px;
+  }
+  .run-modal-run-choices {
+    display: grid;
+    align-items: end;
+    row-gap: 10px;
+  }
+  .run-modal-run-choices > div {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    gap: 4px;
+  }
+  .run-modal-run-choices .run-modal-select {
+    min-width: 0;
   }
   ${PAIRED_RUN_FIELDS} > * {
     grid-column: 1 / -1;
@@ -501,6 +785,11 @@ export const RUN_MODAL_STYLES = `
   ${PAIRED_RUN_FIELDS} .var-row > textarea {
     height: 140px;
     resize: vertical;
+  }
+}
+@media (min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine) {
+  .run-modal-panel:has(.run-modal-fields > .run-modal-compact-field + .run-modal-compact-field) {
+    --run-modal-width: 920px;
   }
 }
 @media (max-width: 520px) {

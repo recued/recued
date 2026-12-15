@@ -42,7 +42,7 @@ const CALLS = ['executeLLM(', 'executeEmbedding('];
 /** ⛔ UPDATE DELIBERATELY. A change here means a provider call site was added or
  *  removed; the reviewer's job is to confirm the new one reports its usage, not
  *  to make the number match. */
-const EXPECTED_CALL_SITES = 11;
+const EXPECTED_CALL_SITES = 12;
 
 const walk = (dir: string): string[] => {
   const out: string[] = [];
@@ -137,6 +137,9 @@ const DESTINATIONS: Readonly<Record<string, ReadonlyArray<'counter' | 'record'>>
   'backend/server/src/serve/compose-listeners.ts': ['counter'],
   'backend/server/src/serve/compose-app-context.ts': ['counter'],
   'backend/server/src/ports/llm-gateway/handler.ts': ['record'],
+  // 63dbd551a8: comparing models on a saved recipe case. `reportUsage` is `llmManager.addUsage(…, { kind: 'recipe' })`
+  // (`serve/compose-listeners.ts`); each side's usage is shown to the owner, not kept.
+  'backend/server/src/recipe-model-comparison.ts': ['counter'],
 };
 
 describe('D-250 § D — every call site has a DECLARED destination', () => {

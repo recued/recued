@@ -1,7 +1,7 @@
 {
   "recipe_id": "draft-composed-mail",
   "chat_exposed": false,
-  "version": 1,
+  "version": 2,
   "ttl": 0,
   "metadata": {
     "name": "Draft a composed email",
@@ -18,6 +18,12 @@
     ]
   },
   "variables": {
+    "model_slot": {
+      "label": "Model",
+      "type": "enum",
+      "options": ["automatic", "slot_1", "slot_2"],
+      "default": "automatic"
+    },
     "sender_email": {
       "label": "Sender email",
       "type": "text",

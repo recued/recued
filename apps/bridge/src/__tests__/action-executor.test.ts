@@ -191,6 +191,46 @@ describe('D-148 P3 — action executor (click + fill + wait + extract)', () => {
   });
 });
 
+describe('native playback checkpoints', () => {
+  it.each([
+    { grouped: false, interrupted: false }, { grouped: false, interrupted: true },
+    { grouped: true, interrupted: false }, { grouped: true, interrupted: true },
+  ])('keeps a midpoint from the verified interval (grouped $grouped, interrupted $interrupted)', async ({ grouped, interrupted }) => {
+    vi.useFakeTimers();
+    try {
+      const playback = (seconds: number) => ({ ref: 'e3', kind: 'video', state: 'playing', rate: 1,
+        position_seconds: seconds, observed_continuous_playback_seconds: seconds, played_media_ranges: [[0, seconds]] });
+      const positions = [0.2, 12.8, 25.2];
+      const api = buildBrowser({
+        async executeInDocument() {
+          const seconds = positions.shift()!;
+          return { document_id: 'DOC7', result: { outputs: { url: 'https://app.hubspot.com/contacts/1', title: 'Recording',
+            playback_samples: [{ playback: playback(seconds), source_epoch: 1, source_ready: true,
+              playback_interval: { id: interrupted && seconds >= 25 ? 2 : 1, seconds } }],
+          } } };
+        },
+      });
+      const result = buildActionExecutor(api).execute({ action: 'wait_for_playback', cancel: { signalled: false },
+        command: buildCommand('wait_for_playback', { page: '7:DOC7',
+          ...(grouped ? { playback_players: [{ ref: 'e3' }] } : { ref: 'e3' }), playback_seconds: 25, timeout_ms: 30_000 },
+          ['page', 'url', 'title', 'found', 'waited_ms', 'playback', 'playback_checkpoint', 'playback_results']) });
+      await vi.runAllTimersAsync();
+      const answer = await result;
+      const midpoint = interrupted ? undefined : playback(12.8);
+      if (grouped) {
+        expect(answer).toMatchObject({ status: 'ok' });
+        expect(answer.outputs?.playback_results).toEqual([{ outcome: 'met', playback: playback(25.2),
+          ...(midpoint ? { checkpoint: midpoint } : {}) }]);
+      } else {
+        expect(answer).toMatchObject({ status: 'ok', outputs: { found: true, playback: playback(25.2) } });
+        expect(answer.outputs?.playback_checkpoint).toEqual(midpoint);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 // read_dom and fill run the shared field functions (page-fields.ts), which
 // answer in one shape on both executors. These pin how this executor reads it;
 // what the functions do on a real page is pinned in real Chrome by
@@ -702,7 +742,8 @@ describe('D-335 slice K — a click or a send watched for its failure', () => {
   const read = { url: 'https://app.hubspot.com/login', title: 'Sign in', role: 'button', label: 'Sign in', protected: false };
   const landed = { moved: false, page: '7:DOC7', url: read.url, title: 'Sign in' };
   const click = (args: Record<string, unknown>, expects: readonly string[], sends: boolean | { unsent: string },
-    after: Awaited<ReturnType<NonNullable<BridgeBrowserApi['pageAfterClick']>>> = landed) => {
+    after: Awaited<ReturnType<NonNullable<BridgeBrowserApi['pageAfterClick']>>> = landed,
+    observed: { sent?: true; problem?: string } = {}) => {
     const prepared: unknown[][] = [];
     const waits: unknown[][] = [];
     const executor = buildActionExecutor(buildBrowser({
@@ -714,7 +755,7 @@ describe('D-335 slice K — a click or a send watched for its failure', () => {
             ? { prepared_sends: typeof sends === 'boolean' ? sends : false,
               ...(typeof sends !== 'boolean' ? { prepared_unsent: sends.unsent } : {}) } : {}) } } };
         }
-        return { document_id: 'DOC7', result: { outputs: { clicked: true } } };
+        return { document_id: 'DOC7', result: { outputs: { clicked: true, ...observed } } };
       },
       async pageAfterClick(...given) {
         waits.push(given);
@@ -735,10 +776,13 @@ describe('D-335 slice K — a click or a send watched for its failure', () => {
     expect(older.waits[0]![5]).toEqual({ challenge: true });
   });
 
-  it('a click on a form\'s send button is watched as a send, and says it sent the form', async () => {
-    const sending = click({ send_watch_ms: 5_000 }, preW(BRIDGE_CLICK_OUTPUT_KEYS), true);
+  it('separates a prepared send watch from observed form submission', async () => {
+    const sending = click({ send_watch_ms: 5_000 }, preW(BRIDGE_CLICK_OUTPUT_KEYS), true, landed, { sent: true });
     expect(await sending.out).toEqual({ status: 'ok', outputs: { clicked: true, sent: true, ...landed } });
     expect(sending.waits[0]![3]).toEqual({ settleMs: 5_000, loadMs: BRIDGE_CLICK_LOAD_MAX_MS });
+    const canceled = click({ send_watch_ms: 5_000 }, preW(BRIDGE_CLICK_OUTPUT_KEYS), true);
+    expect(await canceled.out).toEqual({ status: 'ok', outputs: { clicked: true, ...landed } });
+    expect(canceled.waits[0]![3]).toEqual({ settleMs: 5_000, loadMs: BRIDGE_CLICK_LOAD_MAX_MS });
     // A click that sends nothing keeps the usual watch, and says nothing of sending.
     const plain = click({ send_watch_ms: 5_000 }, preW(BRIDGE_CLICK_OUTPUT_KEYS), false);
     expect(await plain.out).toEqual({ status: 'ok', outputs: { clicked: true, ...landed } });
@@ -749,12 +793,20 @@ describe('D-335 slice K — a click or a send watched for its failure', () => {
     expect(longer.waits[0]![3]).toEqual({ settleMs: 8_000, loadMs: BRIDGE_CLICK_LOAD_MAX_MS });
   });
 
-  it('a send button on a form the browser will not send answers why, as the problem, and sent nothing', async () => {
+  it('uses observed native validation instead of the preparation hint', async () => {
     const unsent = 'The form was not sent: email: Please fill out this field.';
     const refused = click({ send_watch_ms: 5_000 }, preW(BRIDGE_CLICK_OUTPUT_KEYS), { unsent },
-      { ...landed, problem: 'Something else on the page' });
+      { ...landed, problem: 'Something else on the page' }, { problem: unsent });
     expect(await refused.out).toEqual({ status: 'ok', outputs: { clicked: true, ...landed, problem: unsent } });
     expect(refused.waits[0]![3]).toEqual({ settleMs: BRIDGE_CLICK_SETTLE_MS, loadMs: BRIDGE_CLICK_LOAD_MAX_MS });
+
+    const repaired = click({ send_watch_ms: 5_000 }, preW(BRIDGE_CLICK_OUTPUT_KEYS), { unsent }, landed, { sent: true });
+    expect(await repaired.out).toEqual({ status: 'ok', outputs: { clicked: true, sent: true, ...landed } });
+    expect(repaired.waits[0]![3]).toEqual({ settleMs: 5_000, loadMs: BRIDGE_CLICK_LOAD_MAX_MS });
+    const appSave = click({}, preW(BRIDGE_CLICK_OUTPUT_KEYS), { unsent });
+    expect(await appSave.out).toEqual({ status: 'ok', outputs: { clicked: true, ...landed } });
+    const newlyInvalid = click({}, preW(BRIDGE_CLICK_OUTPUT_KEYS), true, landed, { problem: unsent });
+    expect(await newlyInvalid.out).toEqual({ status: 'ok', outputs: { clicked: true, ...landed, problem: unsent } });
   });
 
   it('passes the step\'s failure to the watch, and what the watch saw back', async () => {
@@ -1391,19 +1443,27 @@ describe('reread: an inspection that keeps the refs a page lost', () => {
 // D-335 slice U — a key pressed in the element a page handle names, read before it is pressed.
 describe('press: a key in an element, as a click is sent', () => {
   const read = { url: 'https://app.hubspot.com/deals/7', title: 'Deals', role: 'text box', label: 'Message', protected: false };
-  const pressing = (answer: Record<string, unknown>) => {
+  const pressing = (answer: Record<string, unknown>, preparedSend = false) => {
     const seen: Array<[string, unknown[]]> = [];
+    const settleTimes: number[] = [];
     const executor = buildActionExecutor(buildBrowser({
       async executeInDocument(_target, func, args) {
         seen.push([func.name, [...args]]);
         if (func.name === 'rebindPageRef') return { document_id: 'DOC7', result: { kept: true } };
-        return func.name === 'describePageElement' ? { document_id: 'DOC7', result: { outputs: read } }
+        return func.name === 'describePageElement' ? { document_id: 'DOC7', result: { outputs: {
+          ...read, ...(args[3] != null ? { prepared_sends: preparedSend } : {}),
+        } } }
           : { document_id: 'DOC7', result: answer };
       },
+      async pageAfterClick(_tab, _before, _pattern, waits) {
+        settleTimes.push(waits.settleMs);
+        return { moved: false, page: '7:DOC7', url: read.url, title: read.title };
+      },
     }));
-    const press = (key: unknown, expects = ['pressed', 'sent']) => executor.execute({ action: 'press', cancel: { signalled: false },
-      command: buildCommand('press', { page: '7:DOC7', ref: 'e3', key }, expects) });
-    return { seen, press };
+    const press = (key: unknown, expects = ['pressed', 'sent'], watch: { watch_ms?: number; send_watch_ms?: number } = {}) =>
+      executor.execute({ action: 'press', cancel: { signalled: false },
+        command: buildCommand('press', { page: '7:DOC7', ref: 'e3', key, ...watch }, expects) });
+    return { seen, settleTimes, press };
   };
 
   it('reads the element, then presses the key as read, and answers it with whether Enter sent a form', async () => {
@@ -1412,6 +1472,58 @@ describe('press: a key in an element, as a click is sent', () => {
     // Slice M's look for the ref first, then the element read, then the key.
     expect(t.seen.map(([name]) => name)).toEqual(['rebindPageRef', 'describePageElement', 'pressPageKey']);
     expect(t.seen[2]![1]).toEqual(['', read.url, 'e3', expect.objectContaining({ name: 'Control+Enter', key: 'Enter', ctrlKey: true })]);
+  });
+
+  it('answers a delivered key with only the requested form evidence', async () => {
+    const problem = 'The form was not sent: address: Please fill out this field.';
+    const invalid = pressing({ outputs: { pressed: 'Enter', problem } });
+    expect(await invalid.press('Enter', ['pressed', 'problem'])).toEqual({ status: 'ok', outputs: { pressed: 'Enter', problem } });
+    expect(await invalid.press('Enter', ['pressed'])).toEqual({ status: 'ok', outputs: { pressed: 'Enter' } });
+    const submitted = pressing({ outputs: { pressed: 'Enter', sent: true } });
+    expect(await submitted.press('Enter', ['pressed'])).toEqual({ status: 'ok', outputs: { pressed: 'Enter' } });
+  });
+
+  it('extends the post-key watch only for an observed submit and preserves a longer ordinary watch', async () => {
+    const watch = { send_watch_ms: 5_000 };
+    const submitted = pressing({ outputs: { pressed: 'Space', sent: true } });
+    const keys = ['pressed', 'page'];
+    expect(await submitted.press('Space', keys, watch)).toEqual({ status: 'ok', outputs: { pressed: 'Space', page: '7:DOC7' } });
+    expect(submitted.seen.find(([name]) => name === 'describePageElement')?.[1][3]).toBeUndefined();
+    await submitted.press('Space', keys, { ...watch, watch_ms: 8_000 });
+    expect(submitted.settleTimes).toEqual([5_000, 8_000]);
+
+    const handled = pressing({ outputs: { pressed: 'Enter', submit_attempted: true } });
+    expect(await handled.press('Enter', [...keys, 'submit_attempted'], watch))
+      .toEqual({ status: 'ok', outputs: { pressed: 'Enter', submit_attempted: true, page: '7:DOC7' } });
+    expect(await handled.press('Enter', keys, watch))
+      .toEqual({ status: 'ok', outputs: { pressed: 'Enter', page: '7:DOC7' } });
+    expect(handled.settleTimes).toEqual([5_000, 5_000]);
+
+    const canceled = pressing({ outputs: { pressed: 'Enter' } }, true);
+    await canceled.press('Enter', [...keys, 'problem'], watch);
+    expect(canceled.settleTimes).toEqual([BRIDGE_CLICK_SETTLE_MS]);
+  });
+
+  it('refuses the key when multiple Chrome documents match the focused frame binding', async () => {
+    const source = 'https://app.hubspot.com/dispatch';
+    const addressed: string[] = [];
+    const executor = buildActionExecutor(buildBrowser({
+      async listFrames() {
+        return [
+          { path: '0', url: source, frame_id: 0, document_id: 'DOC7' },
+          { path: '0.0', url: read.url, frame_id: 8, document_id: 'DOC8', action_target: true },
+          { path: '0.1', url: read.url, frame_id: 9, document_id: 'DOC9', action_target: true },
+        ];
+      },
+      async executeInDocument(_target, func) {
+        addressed.push(func.name);
+        return { document_id: 'DOC7', result: { outputs: { ...read, focus_source_url: source, focus_source_title: 'Dispatch' } } };
+      },
+    }));
+    const outcome = await executor.execute({ action: 'press', cancel: { signalled: false },
+      command: buildCommand('press', { page: '7:DOC7', selector: ':focus', key: 'Enter' }, ['pressed', 'page']) });
+    expect(outcome).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
+    expect(addressed).toEqual(['describePageElement']);
   });
 
   it('a key it does not know is refused before the page is touched', async () => {
@@ -1425,6 +1537,32 @@ describe('press: a key in an element, as a click is sent', () => {
       .toEqual({ status: 'error', error: { code: 'value_not_applied', message: 'It is disabled, so no key was pressed in it.', detail: 'e3' } });
     expect(await pressing({ outputs: { pressed: 'Enter', clicked: true } }).press('Enter'))
       .toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+  });
+});
+
+describe('submit validation evidence', () => {
+  it('keeps the native problem with the attempt for callers that request it', async () => {
+    const problem = 'The form was not sent: Current route: Choose another route.';
+    const before = { url: 'https://app.hubspot.com/deals/7', title: 'Deals', page: '7:DOC7' };
+    const executor = buildActionExecutor(buildBrowser({
+      async executeInDocument(_target, func, args) {
+        if (func.name === 'rebindPageRef') return { document_id: 'DOC7', result: { kept: true } };
+        if (func.name === 'describePageElement') {
+          return { document_id: 'DOC7', result: { outputs: { url: before.url, title: before.title,
+            role: 'button', label: 'Send', protected: false, ...(args[3] != null ? { prepared_sends: true } : {}) } } };
+        }
+        return { document_id: 'DOC7', result: { outputs: { submit_attempted: true, problem } } };
+      },
+      async pageAfterClick() {
+        return { ...before, moved: false, problem: 'Another page message' };
+      },
+    }));
+    const submit = (keys: string[]) => executor.execute({ action: 'submit', cancel: { signalled: false },
+      command: buildCommand('submit', { page: before.page, ref: 'e3' }, keys) });
+    expect(await submit(['submit_attempted', 'page', 'problem']))
+      .toEqual({ status: 'ok', outputs: { submit_attempted: true, page: before.page, problem } });
+    expect(await submit(['submit_attempted'])).toEqual({ status: 'ok', outputs: { submit_attempted: true } });
+    expect(await submit(['submitted'])).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
   });
 });
 

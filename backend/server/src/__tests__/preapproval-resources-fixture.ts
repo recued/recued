@@ -42,6 +42,7 @@ import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
 import { createBlobStore } from '../storage/blob-store.js';
 import { createInstanceStore } from '../collections/instance-store.js';
 import { composeCalendarStack } from '../collections/calendar/compose.js';
+import type { CalendarAdapterFactory } from '../collections/calendar/adapter-registry.js';
 import { createLocalCalendarAdapterFactory, LOCAL_CALENDAR_CAPS } from '../collections/calendar/local-provider.js';
 import { createRecordsStore } from '../records/store.js';
 import { createResourceReviewHooks } from '../resource-review.js';
@@ -117,6 +118,7 @@ export const calendarStep = (id = 'meeting'): RecipeDefinition['steps'][number] 
 
 export const resourceFixture = async (previous?: { dir: string; clock: { now: number };
   token: Awaited<ReturnType<ReturnType<typeof createClientTokenStore>['issue']>> }, options: {
+    googleCalendar?: { factory: CalendarAdapterFactory; config: Record<string, unknown> };
     mailProvider?: MailProvider; spies?: Pick<typeof import('vitest').vi, 'fn' | 'spyOn'>;
     openDatabase?: (path: string) => Database.Database | Promise<Database.Database>;
   } = {}) => {
@@ -155,6 +157,16 @@ export const resourceFixture = async (previous?: { dir: string; clock: { now: nu
     contracts.put('grant', [recordsManifest.slug, recordsManifest.slug, recordsManifest.slug, 'notes.write'], { allowed: true });
   }
   const bus = createWarehouseEventBus(); const instances = createInstanceStore({ db, now });
+  const googleCalendar = options.googleCalendar;
+  const calendarRegistry = createCollectionRegistry();
+  if (googleCalendar) {
+    for (const slug of ['calendar-create', 'calendar-get']) manifests.register(KERNEL_MANIFESTS.find(row => row.slug === slug)!);
+    if (!instances.get('calendar', 'google')) {
+      const caps = await googleCalendar.factory.probeCaps({ slug: 'google', config: googleCalendar.config, getAccountValue: async () => null });
+      instances.upsert({ platform: 'calendar', slug: 'google', adapter_type: 'gcal', config: googleCalendar.config,
+        caps, auth_state: 'healthy', last_synced_at: null });
+    }
+  }
   const blobs = createBlobStore(join(dir, 'blobs'), { getEncryptionKey: () => new Uint8Array(32).fill(4) });
   if (!instances.get('calendar', 'local')) instances.upsert({ platform: 'calendar', slug: 'local', adapter_type: 'local', config: {},
     caps: LOCAL_CALENDAR_CAPS, auth_state: 'healthy', last_synced_at: null });
@@ -162,9 +174,12 @@ export const resourceFixture = async (previous?: { dir: string; clock: { now: nu
   const calendarGate = createStorageGate({ quota: 1_000_000,reservePct: 0,surface: 'calendar-fixture' });
   stack = composeCalendarStack(db, { blobs, bus,
     getGate: () => calendarGate },
-  { now, factories: [createLocalCalendarAdapterFactory({ now,
-    readEvent: (_slug, id) => stack.listLive()[0]?.table.get(id)?.event ?? null })] });
-  await stack.startAll(); const calendar = stack.listLive()[0]!;
+  { now, getCollectionRegistry: () => calendarRegistry, factories: [
+    createLocalCalendarAdapterFactory({ now,
+      readEvent: (_slug, id) => stack.listLive().find(collection => collection.slug === 'local')?.table.get(id)?.event ?? null }),
+    ...(googleCalendar ? [googleCalendar.factory] : []),
+  ] });
+  await stack.startAll(); const calendar = stack.listLive().find(collection => collection.slug === 'local')!;
   if (!previous && !calendar.table.get('meeting')) {
     const event: CanonicalEvent = { source_id: 'meeting', calendar_id: 'local', ical_uid: 'meeting@local', summary: 'Original meeting',
       start_at: now(), end_at: now() + 3600_000, timezone: 'UTC', is_all_day: false, status: 'confirmed', created_at: now(), updated_at: now() };
@@ -180,7 +195,7 @@ export const resourceFixture = async (previous?: { dir: string; clock: { now: nu
       calendar: stack.reviewMutation, records, now }), kernelDispatchers: stack.kernelDispatchers },
     connectionStore: connections, connectionOperationProfiles: createInMemoryConnectionOperationProfileStore(),
     dishStore: sources.dishes, commitStore: createCommitStore(createSQLiteCollection<Commit>(db, 'commits')),
-    auditLog: createAuditLogStore(createSQLiteCollection<AuditEntry>(db, 'audit_log')),
+    auditLog: createAuditLogStore(createSQLiteCollection<AuditEntry>(db, 'audit_entries')),
     checkpointStore: createCheckpointStore(createSQLiteCollection<Checkpoint>(db, 'checkpoints')),
     approvalResumeAuthority: resumeAuthority,
     gatedActionStore: createGatedActionStore(createSQLiteCollection<GatedActionRecord>(db, GATED_ACTION_TABLE), {
@@ -210,6 +225,7 @@ export const resourceFixture = async (previous?: { dir: string; clock: { now: nu
   const composed = composePreapproval({ ownerId: 'realm', storage, sources, circuits: createCircuitBreakerStore(db), execution,
     profiles, clientTokens: clients, definitions, inboundTokens: inbound, notifications: block,
     serverTimeZone: () => undefined, ...(mail ? { mail } : {}),
+    ...(googleCalendar ? { calendar: { registry: calendarRegistry, instances: stack.instances } } : {}),
     reviewLink: id => 'https://owner.example/#approvals/preapproval/' + id, now });
   await storage.recover();
   const recipe: RecipeDefinition = { recipe_id: 'reviewed-resources', version: 1, ttl: 300,

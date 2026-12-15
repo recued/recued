@@ -6,6 +6,7 @@ import { describeConnectionMcpRequest, IngredientError, type ConnectionAdapterDe
 import { connectionIdentity, connectionRevision } from './connection-revision.js';
 import { currentRunAbortContext } from './execution/run-abort-context.js';
 import { assertProviderHandoffActive } from './execution/provider-handoff.js';
+import { currentPreapprovalIo } from './preapproval-io-context.js';
 
 export type ConnectionCacheStore = ConnectionAdapterStore & {
   /** Trusted token renewal preserves this identity. */
@@ -48,13 +49,16 @@ const RECOVERY_POLL_MS = 25;
 const recoveryTransport = new AsyncLocalStorage<() => void>();
 const recoveryFetches = new WeakMap<typeof fetch, typeof fetch>();
 /** Legacy OAuth refresh coalescing keys by fetch identity. Share this wrapper
- * across executors while consulting only the dispatching call's host fence. */
+ * across executors while consulting only the dispatching call's host fence,
+ * and its approval when the call is reviewed: rechecked at each request, with
+ * nothing awaited before it leaves (D-261). */
 export const withConnectionRecoveryFetch = (fetchImpl: typeof fetch): typeof fetch => {
   const existing = recoveryFetches.get(fetchImpl);
   if (existing) return existing;
   const wrapped: typeof fetch = (...args) => {
     recoveryTransport.getStore()?.();
     assertProviderHandoffActive();
+    currentPreapprovalIo()?.recheckProvider();
     return fetchImpl(...args);
   };
   recoveryFetches.set(fetchImpl, wrapped);

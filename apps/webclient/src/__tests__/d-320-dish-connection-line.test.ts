@@ -8,11 +8,12 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Dish, ServerRecipeListEntry } from '@recued/contracts';
+import type { DishListRow, ServerRecipeListEntry } from '@recued/contracts';
 import type { ConnectionLineSlot } from '@recued/ui-shared';
 
 type OverlayOptions = {
   variables: Record<string, unknown>;
+  currentOverlay: Record<string, unknown>;
   connections?: { lines: ReadonlyArray<{ slot: string; selected: string }>; hidden: ReadonlySet<string> };
   onConfirm: (config: Record<string, unknown>, extras: Record<string, unknown>) => void | Promise<void>;
 };
@@ -62,7 +63,7 @@ const entry = {
   },
 } as unknown as ServerRecipeListEntry;
 
-const dish = (over: Partial<Dish> = {}): Dish => ({
+const dish = (over: Partial<DishListRow> = {}): DishListRow => ({
   dish_id: 'dsh_main',
   recipe_id: 'read-the-deal',
   publisher_id: 'recued-core',
@@ -76,7 +77,7 @@ const dish = (over: Partial<Dish> = {}): Dish => ({
 
 const open = (args: {
   mode: 'settings' | 'switch-on';
-  dish?: Dish;
+  dish?: DishListRow;
   start: Record<string, unknown>;
   slots?: ReadonlyArray<ConnectionLineSlot>;
 }) => {
@@ -98,6 +99,20 @@ const open = (args: {
 
 beforeEach(() => {
   captured.length = 0;
+});
+
+it('prefills a dish’s inherited settings and saves an override only when the value is edited', async () => {
+  const grouped = dish({
+    group_id: 'dgrp_projects',
+    config_overlay: {},
+    inherited_config: { note: 'A shared note' },
+  });
+  const { options, update } = open({ mode: 'settings', dish: grouped, start: grouped.config_overlay });
+  expect(options.currentOverlay).toEqual({ note: 'A shared note' });
+  await options.onConfirm(options.currentOverlay, { name: 'Renamed dish' });
+  expect(update).toHaveBeenLastCalledWith({ dish_id: 'dsh_main', name: 'Renamed dish', config_overlay: {} });
+  await options.onConfirm({ ...options.currentOverlay, note: 'Local note' }, {});
+  expect(update).toHaveBeenLastCalledWith({ dish_id: 'dsh_main', config_overlay: { note: 'Local note' } });
 });
 
 describe("D-320 — the dish form's Connection line", () => {

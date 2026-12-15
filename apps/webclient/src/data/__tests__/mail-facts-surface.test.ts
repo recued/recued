@@ -12,7 +12,6 @@ import {
   type MailFactsSurfaceDeps,
 } from '../mail-facts-surface.js';
 
-const DAY = 86_400_000;
 const ACTION = 'data-recued-data-action';
 
 const fact = (fact_id: string, over: Partial<MailFact> = {}): MailFact => ({
@@ -58,7 +57,6 @@ const row = (fact_id: string, over: Partial<MailFactRow> = {}): MailFactRow => (
     from: 'pkginfo@ups.com',
     subject: `Parcel ${fact_id}`,
     at: Date.UTC(2026, 8, 20, 10),
-    goes_at: Date.UTC(2026, 8, 20, 10) + 365 * DAY,
   },
   thing: thing({ state: 'delivered' }),
   of_email: { index: 1, count: 1 },
@@ -92,7 +90,13 @@ const harness = (pages: MailFactRowsPage[] | ((q: MailFactRowsQuery) => Promise<
 const select = (key: string, value: string) =>
   ({ getAttribute: (name: string) => (name === MAIL_FACTS_FILTER_ATTR ? key : null), value }) as unknown as HTMLElement;
 
-describe('a fact’s row (§6.4)', () => {
+const showFact = (surface: ReturnType<typeof createMailFactsSurface>, id: string): string => {
+  const target = { getAttribute: (key: string) => key === 'data-fact-id' ? id : null } as unknown as HTMLElement;
+  surface.handleAction('mail-facts-open-fact', target);
+  return surface.render();
+};
+
+describe('a fact’s reader (§6.4)', () => {
   it('shows the mail, the fact with each value’s pass, and the runs it started', async () => {
     const { surface } = harness([{
       rows: [row('a', {
@@ -109,13 +113,14 @@ describe('a fact’s row (§6.4)', () => {
       })],
     }]);
     await surface.refresh();
-    const html = surface.render();
+    const html = showFact(surface, 'a');
     // The mail opens the stored email.
     expect(html).toContain('href="#data/mail/record/work/mail%3Aa"');
     expect(html).toContain('Parcel a');
     expect(html).toContain('pkginfo@ups.com');
     expect(html).toContain('1 of 2 from this email');
-    expect(html).toContain('Goes with its email after');
+    // D-413 slice 4 — no "goes" date: an email stays until its owner purges it.
+    expect(html).not.toContain('Goes with');
     // The thing's state now, and what this email said.
     expect(html).toContain('Delivered');
     expect(html).toContain('This email said: In transit');
@@ -142,14 +147,16 @@ describe('a fact’s row (§6.4)', () => {
       ],
     }]);
     await surface.refresh();
-    const html = surface.render();
-    expect(html).toContain('Its mailbox was removed from this server.');
-    expect(html.match(/The email is no longer stored\./g)).toHaveLength(1);
-    expect(html).toContain('data-unpaired="true"');
-    expect(html).toContain('Unpaired');
-    expect(html).toContain('An unpaired fact starts no recipe.');
-    expect(html).toContain('Read from standard markup');
-    expect(html).toContain('The email is no longer stored.');
+    expect(surface.render()).toContain('data-unpaired="true"');
+    const unpaired = showFact(surface, 'u');
+    expect(unpaired).toContain('Unpaired');
+    expect(unpaired).toContain('An unpaired fact starts no recipe.');
+    expect(unpaired).toContain('Read from standard markup');
+    const missing = showFact(surface, 'g');
+    expect(missing).toContain('The email is no longer stored.');
+    const removed = showFact(surface, 'r');
+    expect(removed).toContain('Its mailbox was removed from this server.');
+    expect(removed).not.toContain('The email is no longer stored.');
   });
 
   it('shows a fact waiting for the AI as waiting, not unpaired, and says why the AI did not read one', async () => {
@@ -166,15 +173,17 @@ describe('a fact’s row (§6.4)', () => {
       ],
     }]);
     await surface.refresh();
-    const html = surface.render();
-    expect(html).toMatch(/data-recued-mail-fact-row="w" data-ai="waiting"/);
-    expect(html).not.toContain('data-unpaired="true"');
-    expect(html).not.toContain('Unpaired: not joined');
-    expect(html).toContain('Reading with AI… It joins its shipment, and can start recipes, once the AI has read it.');
-    expect(html).toContain('Recipes wait until the AI has read it.');
-    expect(html).toContain('The AI did not read it: no model was available in its pool. It went on with what the rules read.');
-    expect(html).toMatch(/Merchant<\/dt>\s*<dd><span class="mail-facts-pass" data-pass="refused">Refused<\/span> alias not restored/);
-    expect(html).toMatch(/Carrier<\/dt>\s*<dd><span class="mail-facts-value-text">UPS<\/span> <span class="mail-facts-pass" data-pass="ai" title="Filled in by AI">AI/);
+    const list = surface.render();
+    expect(list).toMatch(/data-recued-mail-fact-row="w" data-ai="waiting"/);
+    expect(list).not.toContain('data-unpaired="true"');
+    const waiting = showFact(surface, 'w');
+    expect(waiting).not.toContain('Unpaired: not joined');
+    expect(waiting).toContain('Reading with AI… It joins its shipment, and can start recipes, once the AI has read it.');
+    expect(waiting).toContain('Recipes wait until the AI has read it.');
+    const unavailable = showFact(surface, 'n');
+    expect(unavailable).toContain('The AI did not read it: no model was available in its pool. It went on with what the rules read.');
+    expect(unavailable).toMatch(/Merchant<\/dt>\s*<dd><span class="mail-facts-pass" data-pass="refused">Refused<\/span> alias not restored/);
+    expect(showFact(surface, 'r')).toMatch(/Carrier<\/dt>\s*<dd><span class="mail-facts-value-text">UPS<\/span> <span class="mail-facts-pass" data-pass="ai" title="Filled in by AI">AI/);
   });
 
   it('escapes what the mail says', async () => {
@@ -182,9 +191,10 @@ describe('a fact’s row (§6.4)', () => {
       rows: [row('x', { email: { ...row('x').email!, subject: '<img src=x onerror=alert(1)>' } })],
     }]);
     await surface.refresh();
-    const html = surface.render();
-    expect(html).not.toContain('<img src=x');
-    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    for (const html of [surface.render(), showFact(surface, 'x')]) {
+      expect(html).not.toContain('<img src=x');
+      expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    }
   });
 });
 
@@ -202,7 +212,7 @@ describe('what a fact holds, as the owner left it', () => {
       })],
     }]);
     await surface.refresh();
-    const html = surface.render();
+    const html = showFact(surface, 'd');
     expect(html).toMatch(/<dt>Data items\[0\]\.card<\/dt>\s*<dd><span class="mail-facts-pass" data-pass="refused">Refused<\/span> holds a full card number<\/dd>/);
     expect(html).toMatch(/<dt>Data<\/dt>\s*<dd><span class="mail-facts-pass" data-pass="refused">Refused<\/span> data over 16 KB<\/dd>/);
   });
@@ -212,7 +222,7 @@ describe('what a fact holds, as the owner left it', () => {
       rows: [row('a', { fact: fact('a', { data: { items: [{ name: 'Mug' }] } }) })],
     }));
     await surface.refresh();
-    expect(surface.render()).toContain('<details class="mail-facts-data">');
+    expect(showFact(surface, 'a')).toContain('<details class="mail-facts-data">');
     renders.mockClear();
     const summary = { getAttribute: (name: string) => (name === 'data-fact-id' ? 'a' : null) } as unknown as HTMLElement;
     expect(surface.handleAction('mail-facts-data-toggle', summary)).toBe(true);
@@ -507,7 +517,7 @@ describe('a fact of a kind the owner made (§4.5)', () => {
     (deps.callers as { listTypes?: unknown }).listTypes = async () => ({ types: [wine] });
     await surface.refresh();
     const html = surface.render();
-    expect(html).toContain('<span class="data-pill">Monthly wine delivery</span>');
+    expect(html).toContain('<span>Monthly wine delivery</span>');
     expect(html).toContain('<option value="custom_wine_club_box">Monthly wine delivery</option>');
   });
 });

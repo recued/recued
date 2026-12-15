@@ -16,19 +16,20 @@
  *  one too on a later run; slice G's Bridge refuses a write by a selector that matches several. */
 
 import { cardKindOf, isOfCardKind, parseInspectHtml, type OutlineElement } from './page-outline.js';
+import { isBrowserFrameOwner } from './browser-frame-path.js';
 
 interface Node { el: OutlineElement; parent: Node | undefined }
 /** One element's part of a selector: its tag, id, classes and attributes. */
 interface Compound { tag?: string; id?: string; classes?: string[]; attrs?: Array<[string, string]> }
 
-const walk = (root: OutlineElement): Node[] => {
+const walk = (root: OutlineElement, inline = true): Node[] => {
   const out: Node[] = [];
   const visit = (el: OutlineElement, parent: Node | undefined): void => {
     for (const child of el.children) {
       if (child.kind !== 'element') continue;
       const node = { el: child, parent };
       out.push(node);
-      visit(child, node);
+      if (inline || !isBrowserFrameOwner(child)) visit(child, node);
     }
   };
   visit(root, undefined);
@@ -133,11 +134,28 @@ const selectorFor = (nodes: readonly Node[], target: Node, mode: Mode = 'target'
 };
 
 /** The selector for the element a read gave this ref, or undefined. */
-export const selectorForRef = (html: string, ref: string): string | undefined => {
-  if (!html.includes(`ref="${ref}"`)) return undefined;
+export const selectorForRef = (html: string, ref: string, purpose: 'target' | 'read' = 'target'): string | undefined => {
+  const related = purpose === 'read' && html.includes(`data-recued-controls-target="${ref}"`);
+  if (!html.includes(`ref="${ref}"`) && !related) return undefined;
   const nodes = walk(parseInspectHtml(html));
-  const target = nodes.find((node) => node.el.attrs.ref === ref);
-  return target === undefined ? undefined : selectorFor(nodes, target);
+  const targets = related ? nodes.filter(node => node.el.attrs['data-recued-controls-target'] === ref) : [];
+  const target = nodes.find(node => node.el.attrs.ref === ref) ?? (targets.length === 1 ? targets[0] : undefined);
+  if (!target) return undefined;
+  const select = (scope: readonly Node[], node: Node): string | undefined => {
+    if (purpose === 'read' && node.el.tag === 'a') {
+      // A link read can return a fresh destination. Prefer a named or scoped
+      // selector to the captured href. A bare tag may only be unique in the excerpt.
+      const stable = selectorFor(scope, node, 'answer');
+      if (stable !== undefined && stable !== 'a') return stable;
+    }
+    return selectorFor(scope, node);
+  };
+  let document = target.parent;
+  while (document && !isBrowserFrameOwner(document.el)) document = document.parent;
+  if (!document) return select(nodes, target);
+  const scoped = walk(document.el, false);
+  const local = scoped.find(node => node.el === target.el);
+  return local === undefined ? undefined : select(scoped, local);
 };
 
 /** What an element shows: its text, its parts' text, spaces collapsed. */
@@ -152,6 +170,24 @@ export const elementText = (el: OutlineElement): string => {
   visit(el);
   return parts.join(' ').replace(/\s+/gu, ' ').trim();
 };
+
+/** Use a visible region or a structural descendant that the disclosure added. */
+export function controlledRegionReadiness(before: string, after: string, ref: string):
+  { selector: string; ready: string } | undefined {
+  const nodes = walk(parseInspectHtml(after), false);
+  const [target, duplicate] = nodes.filter(node => node.el.attrs['data-recued-controls-target'] === ref);
+  if (!target || duplicate) return;
+  const selector = selectorFor(nodes, target, 'answer');
+  if (!selector || selector === target.el.tag || !elementText(target.el)) return;
+  if (selectorInRead(before, selector) === false) return { selector, ready: selector };
+  // Prefer identifiers to tags. Compare structure so the current policy text
+  // can change on a future run without changing the wait.
+  const witness = appearedSelector(walk(target.el, false), part => {
+    const ready = selector + ' ' + render(part);
+    return ready.length <= 1_000 && selectorInRead(before, ready) === false;
+  });
+  return { selector, ready: witness ? selector + ' ' + witness : selector };
+}
 
 /** The text of the element a read gave this ref, or undefined. */
 export const textForRef = (html: string, ref: string): string | undefined => {
@@ -168,9 +204,8 @@ const plain = (value: string): string => value.normalize('NFKC').toLowerCase()
 /** A value with its spacing taken out, for matching a page that draws a space by an element. */
 const squashed = (value: string): string => plain(value).replace(/\s+/gu, '');
 
-/** D-402 slice B2b — where a read shows a value (§4, rule 7): an element a selector finds alone, read
- *  as text; or, for a value in a row of a table or in a definition, the row's label, read with `find`,
- *  since the label stays when the value changes. */
+/** D-402 slice B2b — where a read shows a value (§4, rule 7): a value or definition list named by a
+ *  selector, read as text, or a row's label read with `find` when the row includes the value. */
 export interface ValueInRead {
   selector?: string;
   /** The selector matches several elements alike, of which the value's was the first: it reads the
@@ -180,6 +215,8 @@ export interface ValueInRead {
    *  selector reads by (`div.quote:nth-of-type(2) small.author`). */
   place?: number;
   find?: string;
+  /** A surrounding phrase in an observed paragraph, to read as page text. */
+  context?: true;
   /** What the element showed. */
   text: string;
 }
@@ -220,7 +257,7 @@ const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 
 /** A text with commas and semicolons set aside. */
 // 2026-11-20 — and a list's "and" ("books, inspirational, reading, and tea" for four tags, task H).
 const looseText = (value: string): string => plain(value).replace(/[,;]/gu, ' ').replace(/(?:^|\s)(?:and|&)(?=\s|$)/gu, ' ')
-  .replace(/\s+/gu, ' ').trim();
+  .replace(/\s+/gu, ' ').trim().replace(/[.!?]$/u, '');
 /** D-402 slice B4 — a date's usual forms, as `looseText` writes them: "20 january 2012", "january 20
  *  2012", "2012-01-20". None for a value that is not a date. */
 const dateForms = (value: string): string[] => {
@@ -244,8 +281,7 @@ const within = (node: Node, ancestor: Node): boolean => {
   return false;
 };
 
-/** The label of the row a value sits in: its table row's heading cell (or first other cell), its
- *  definition's term, or a list item's bold lead. Undefined when there is none, or it holds the value. */
+/** The label on a value's row: a table heading cell (or first other cell) or a list item's bold lead. */
 const rowLabel = (node: Node, needle: string): string | undefined => {
   const usable = (text: string | undefined): string | undefined => {
     const label = text?.replace(/[:\s]+$/u, '').trim();
@@ -260,11 +296,8 @@ const rowLabel = (node: Node, needle: string): string | undefined => {
       const heading = cells.find((child) => child.tag === 'th' && child !== cell.el);
       return usable(heading !== undefined ? elementText(heading) : elementText(cells.find((child) => child !== cell.el) ?? up.el));
     }
-    if (up.el.tag === 'dd' && up.parent !== undefined) {
-      const siblings = elementsOf(up.parent.el);
-      const term = siblings.slice(0, siblings.indexOf(up.el)).reverse().find((child) => child.tag === 'dt');
-      return term === undefined ? undefined : usable(elementText(term));
-    }
+    // A definition term and its value are separate outline lines. A find for the term reads the label.
+    if (up.el.tag === 'dd') return undefined;
     if (up.el.tag === 'li') {
       const lead = elementsOf(up.el)[0];
       return lead !== undefined && ['b', 'strong'].includes(lead.tag) ? usable(elementText(lead)) : undefined;
@@ -274,7 +307,83 @@ const rowLabel = (node: Node, needle: string): string | undefined => {
   return undefined;
 };
 
-export const findValueInRead = (html: string, value: string, loose = false, places: readonly number[] = []): ValueInRead | undefined => {
+const containingDefinitionList = (node: Node): Node | undefined => {
+  let definition = false;
+  for (let at: Node | undefined = node, depth = 0; at !== undefined && depth < 8; at = at.parent, depth += 1) {
+    if (at.el.tag === 'dl') return definition ? at : undefined;
+    if (at.el.tag === 'dd') definition = true;
+  }
+  return undefined;
+};
+
+/** A unique neighboring phrase can recover a paragraph's inline answer when
+ * there is no element or field label that singles out the value. */
+export const paragraphContextInRead = (html: string, value: string): ValueInRead | undefined => {
+  const needle = plain(value);
+  if (needle.length < 6) return undefined;
+  const root = parseInspectHtml(html);
+  const page = plain(elementText(root));
+  const nodes = walk(root);
+  for (const node of nodes) {
+    if (node.el.tag !== 'p') continue;
+    for (const child of node.el.children) {
+      if (child.kind !== 'text') continue;
+      const prose = plain(child.text);
+      const at = prose.indexOf(needle);
+      if (at < 0 || /[\p{L}\p{N}]/u.test(prose[at - 1] ?? '') ||
+        /[\p{L}\p{N}]/u.test(prose[at + needle.length] ?? '')) continue;
+      const after = /^\s+([\p{L}\p{M}]+(?: +[\p{L}\p{M}]+){1,3})/u.exec(prose.slice(at + needle.length))?.[1]?.split(' ') ?? [];
+      const before = /([\p{L}\p{M}]+(?: +[\p{L}\p{M}]+){1,3})\s+$/u.exec(prose.slice(0, at))?.[1]?.split(' ') ?? [];
+      for (let words = 2; words <= 4; words += 1) {
+        for (const parts of [after.slice(0, words), before.slice(-words)]) {
+          if (parts.length !== words) continue;
+          const phrase = parts.join(' ');
+          const found = page.indexOf(phrase);
+          if (phrase.length >= 8 && !phrase.includes(needle) && found >= 0 && found === page.lastIndexOf(phrase)) {
+            return { find: phrase, text: elementText(node.el), context: true };
+          }
+        }
+      }
+    }
+  }
+  return undefined;
+};
+
+const containingListItem = (target: Node): Node | undefined => {
+  let item: Node | undefined = target;
+  for (let depth = 0; item !== undefined && item.el.tag !== 'li' && depth < 5; depth += 1) item = item.parent;
+  return item?.el.tag === 'li' && item.parent !== undefined && ['ul', 'ol'].includes(item.parent.el.tag) ? item : undefined;
+};
+
+/** Use the current end of an observed list under a uniquely named container.
+ * When a read was cut off, a later element must establish the end of that container. */
+const lastListItem = (nodes: readonly Node[], target: Node, member: Node, truncated: boolean | undefined): string | undefined => {
+  const list = member.parent;
+  if (list === undefined || elementsOf(list.el).filter(child => child.tag === 'li').at(-1) !== member.el) return undefined;
+  const suffix = plain(elementText(member.el)) === plain(elementText(target.el)) ? ''
+    : candidates(target.el, 'answer').find(c => nodes.filter(node => within(node, member) && matches(node.el, c)).length === 1);
+  if (suffix === undefined) return undefined;
+
+  let fallback: string | undefined;
+  for (let scope: Node | undefined = list, depth = 0; scope !== undefined && depth < 6; scope = scope.parent, depth += 1) {
+    const owner = scope;
+    if (truncated !== false && !nodes.slice(nodes.indexOf(owner) + 1).some(node => !within(node, owner))) continue;
+    if (owner !== list && nodes.filter(node => node.el.tag === list.el.tag && within(node, owner)).length !== 1) continue;
+    const end = `${owner === list ? '' : ' ' + list.el.tag} > li:last-of-type${suffix === '' ? '' : ' ' + render(suffix)}`;
+    const labelled = attr(owner.el, 'aria-labelledby');
+    if (labelled !== undefined && labelled.split(/\s+/u).every(id => STABLE_ID.test(id) && !generated(id))) {
+      const label: Compound = { tag: owner.el.tag, attrs: [['aria-labelledby', labelled]] };
+      if (count(nodes, [label]) === 1) return render(label) + end;
+    }
+    const name = candidates(owner.el, 'answer').find(c =>
+      (c.id !== undefined || c.classes !== undefined || c.attrs !== undefined) && count(nodes, [c]) === 1);
+    if (name !== undefined) fallback ??= render(name) + end;
+  }
+  return fallback;
+};
+
+export const findValueInRead = (html: string, value: string, loose = false, places: readonly number[] = [],
+  truncated?: boolean): ValueInRead | undefined => {
   const needle = plain(value);
   if (needle.length < 2) return undefined;
   // Slice B4 — loosely, as an answer may write what a page shows: commas and semicolons set aside
@@ -307,6 +416,18 @@ export const findValueInRead = (html: string, value: string, loose = false, plac
   // name in an infobox's row is shown again in the links at the page's foot, and the row reads it.
   const held = exact.size > 0 ? exact : near;
   const own = nodes.filter((node) => held.has(node) && !nodes.some((other) => other !== node && held.has(other) && within(other, node)));
+  if (places.includes(-1)) {
+    const listMatches = own.flatMap(node => {
+      const member = containingListItem(node);
+      return member === undefined ? [] : [{ node, member }];
+    });
+    const endings = listMatches.flatMap(({ node, member }) => {
+      const selector = lastListItem(nodes, node, member, truncated);
+      return selector === undefined ? [] : [{ selector, place: -1, text: elementText(node.el) }];
+    });
+    if (endings.length === 1) return endings[0]!;
+    if (listMatches.length > 0) return undefined;
+  }
   if (own.length === 0) return undefined;
   // A row's label is read with `find`, which answers every line that holds it: only a label the page
   // shows once. 2026-11-20 — Hacker News ranks its stories "1.", "2.", … "11.", so a top story's row label
@@ -321,6 +442,11 @@ export const findValueInRead = (html: string, value: string, loose = false, plac
   }
   for (const node of own) {
     const selector = selectorFor(nodes, node, 'answer');
+    if (selector !== undefined) return { selector, text: elementText(node.el) };
+  }
+  for (const node of own) {
+    const list = containingDefinitionList(node);
+    const selector = list === undefined ? undefined : selectorFor(nodes, list, 'answer');
     if (selector !== undefined) return { selector, text: elementText(node.el) };
   }
   const first = own[0]!;
@@ -358,15 +484,18 @@ export const findValueInRead = (html: string, value: string, loose = false, plac
   if (shared !== undefined) return shared;
   // Slice B4 — else the section it sits in, by its heading, which a read with `find` answers whole.
   // Not the page's own title (`h1`), whose section is the whole page.
-  let heading: string | undefined;
+  let heading: Node | undefined;
   for (const node of nodes) {
     if (node === first) break;
-    if (/^h[2-6]$/u.test(node.el.tag)) {
-      const shown = elementText(node.el).replace(/\[edit\]$/iu, '').trim();
-      if (shown.length >= 2 && shown.length <= 100 && !plain(shown).includes(needle)) heading = shown;
-    }
+    if (/^h[1-6]$/u.test(node.el.tag)) heading = node;
   }
-  return heading !== undefined ? { find: heading, text } : { text };
+  if (heading === undefined || heading.el.tag === 'h1') return { text };
+  const id = attr(heading.el, 'id');
+  if (id && STABLE_ID.test(id) && !generated(id) && nodes.filter(node => attr(node.el, 'id') === id).length === 1) {
+    return { find: `#${id}`, text };
+  }
+  const shown = elementText(heading.el).replace(/\[edit\]$/iu, '').trim();
+  return shown.length >= 2 && shown.length <= 100 && !plain(shown).includes(needle) ? { find: shown, text } : { text };
 };
 
 /** D-402 slice E3a (§6.1, "picked one of several items") — the list a job picked one item from, as a read
@@ -554,7 +683,7 @@ export const rowTextsForRef = (html: string, ref: string): string[] | undefined 
   const texts: string[] = [];
   const visit = (node: OutlineElement, inside: boolean): void => {
     if (inside || node === target.el || controls.has(node.tag) || node.attrs.ref !== undefined) return;
-    const leaf = node.children.every((child) => child.kind === 'text');
+    const leaf = node.children.every((child) => child.kind === 'text' || child.tag === 'br' || child.tag === 'wbr');
     if (leaf) {
       const shown = elementText(node).trim();
       if (/\w{2,}/u.test(shown) && shown.length <= 200 && !texts.includes(shown)) texts.push(shown);
@@ -596,7 +725,7 @@ export const cardsForRef = (html: string, ref: string): Array<{ card: string; te
     const texts: string[] = [];
     const visit = (node: OutlineElement): void => {
       if (node === target.el || controls.has(node.tag) || node.attrs.ref !== undefined) return;
-      if (node.children.every((child) => child.kind === 'text')) {
+      if (node.children.every((child) => child.kind === 'text' || child.tag === 'br' || child.tag === 'wbr')) {
         const shown = elementText(node).trim();
         if (/\w{2,}/u.test(shown) && shown.length <= 200 && !texts.includes(shown)) texts.push(shown);
         return;
@@ -656,14 +785,18 @@ export const selectorInRead = (html: string, selector: string): boolean | undefi
  *  (benchmark task H). The first, in the later read's order, that shows some text and that a readable id,
  *  test id, name, class, role or type names, where nothing in the earlier read matches it; never one only its
  *  tag names. Undefined when the later read shows nothing new by such a name. */
-export const appearedInRead = (before: string, after: string): string | undefined => {
-  const was = walk(parseInspectHtml(before));
-  for (const node of walk(parseInspectHtml(after))) {
+function appearedSelector(after: readonly Node[], appeared: (part: Compound) => boolean): string | undefined {
+  for (const node of after) {
     if (elementText(node.el).trim() === '') continue;
     for (const part of candidates(node.el, 'answer')) {
       if (part.id === undefined && part.classes === undefined && part.attrs === undefined) continue;
-      if (!was.some((other) => matches(other.el, part))) return render(part);
+      if (appeared(part)) return render(part);
     }
   }
   return undefined;
+}
+
+export const appearedInRead = (before: string, after: string): string | undefined => {
+  const was = walk(parseInspectHtml(before));
+  return appearedSelector(walk(parseInspectHtml(after)), part => !was.some(other => matches(other.el, part)));
 };

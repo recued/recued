@@ -88,6 +88,7 @@ export interface SchedulingLinkRenderInput {
    *  footer block). Already HTML-safe — `buildTrustFooter` escapes the
    *  interpolated display name — so the renderer emits it verbatim. */
   readonly trust_footer?: string | null;
+  readonly waitlist?: { readonly form_nonce: string; readonly first_date: string; readonly last_date: string };
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -281,6 +282,15 @@ ${renderFooter(tz_label)}
 `;
 };
 
+type SchedulingLinkAvailabilityRetry = Pick<SchedulingLinkRenderInput,
+  'endpoint_id' | 'bearer_secret' | 'active_duration_minutes'>;
+
+const renderCheckAvailabilityLink = (input: SchedulingLinkAvailabilityRetry): string => {
+  const path = `/reception/scheduling/${encodeURIComponent(input.endpoint_id)}`;
+  const params = new URLSearchParams({ t: input.bearer_secret, duration: String(input.active_duration_minutes) });
+  return `<a class="rcp-button rcp-booking-refresh" href="${htmlEscape(`${path}?${params}`)}">Check availability again</a>`;
+};
+
 export const renderSchedulingLinkHtml = (input: SchedulingLinkRenderInput): string => {
   const endpointPath = `/reception/scheduling/${encodeURIComponent(input.endpoint_id)}`;
   const hasSlots = input.slots.length > 0;
@@ -298,10 +308,9 @@ export const renderSchedulingLinkHtml = (input: SchedulingLinkRenderInput): stri
   const bookingFormId = 'rcp-booking-form';
   const timezoneId = 'rcp-booking-timezone';
   const slotPicker = renderSlotPicker({ slots: input.slots, form_id: bookingFormId, described_by: timezoneId });
-  const retryParams = new URLSearchParams({ t: input.bearer_secret, duration: String(input.active_duration_minutes) });
   const timeContext = hasSlots
     ? `<p id="${timezoneId}" class="rcp-booking-timezone">Times shown in ${htmlEscape(input.tz_label)}</p>`
-    : `<a class="rcp-button rcp-booking-refresh" href="${htmlEscape(`${endpointPath}?${retryParams}`)}">Check availability again</a>`;
+    : renderCheckAvailabilityLink(input);
   const visitorFields = hasSlots ? renderVisitorFields(input.required_visitor_fields) : '';
   const bookingForm = hasSlots
     ? `<form id="${bookingFormId}" class="rcp-form rcp-booking-details" method="POST" action="${htmlEscape(`${endpointPath}/book?t=${encodeURIComponent(input.bearer_secret)}`)}">
@@ -312,6 +321,18 @@ ${visitorFields}
 <button type="submit" class="rcp-button rcp-button-primary">Confirm booking</button>
 </form>`
     : '';
+  const waitlist = !hasSlots && input.waitlist;
+  const waitlistForm = waitlist ? `
+<form class="rcp-form" method="POST" action="${htmlEscape(`${endpointPath}/waitlist?t=${encodeURIComponent(input.bearer_secret)}`)}">
+<h2 class="rcp-booking-details-title">Join the waitlist</h2>
+<p>Leave your email and the dates that work for you for a ${input.active_duration_minutes}-minute appointment. The organizer can send you a private link if a time opens.</p>
+<input type="hidden" name="form_nonce" value="${htmlEscape(waitlist.form_nonce)}">
+<input type="hidden" name="duration" value="${input.active_duration_minutes}">
+${renderField({ name: 'email', label: 'Email', type: 'email', required: true, maxlength: 254 })}
+<label class="rcp-field">First date <input type="date" name="first_date" required min="${waitlist.first_date}" max="${waitlist.last_date}"></label>
+<label class="rcp-field">Last date <input type="date" name="last_date" required min="${waitlist.first_date}" max="${waitlist.last_date}"></label>
+<button type="submit" class="rcp-button rcp-button-primary">Join waitlist</button>
+</form>` : '';
   return `${renderHead(`Schedule with ${input.display_name}`, RECEPTION_PAGE_STYLE_SRC)}
 <body>
 <div class="rcp-shell${hasSlots ? ' rcp-booking-shell' : ''}">
@@ -333,6 +354,7 @@ ${timeContext}
 </div>
 ${bookingForm}
 </div>
+${waitlistForm}
 ${renderFooter(hasSlots ? null : input.tz_label, input.trust_footer ?? null)}
 </div>
 </div>
@@ -340,6 +362,27 @@ ${renderFooter(hasSlots ? null : input.tz_label, input.trust_footer ?? null)}
 </html>
 `;
 };
+
+export const renderBookingOfferHtml = (input: {
+  display_name: string;
+  tz_label: string;
+  slot_label: string;
+  claim_path: string;
+  form_nonce: string;
+  required_visitor_fields: SchedulingLinkVisitorFieldRequirements;
+  expires_label: string;
+}): string => `${renderHead('Claim your appointment')}
+<body><div class="rcp-shell"><div class="rcp-card">
+<h1 class="rcp-name">Claim your appointment</h1>
+<p class="rcp-tagline">With ${htmlEscape(input.display_name)} · ${htmlEscape(input.slot_label)}</p>
+<p>This time is held for you until ${htmlEscape(input.expires_label)}.</p>
+<form class="rcp-form" method="POST" action="${htmlEscape(input.claim_path)}">
+<input type="hidden" name="form_nonce" value="${htmlEscape(input.form_nonce)}">
+${renderVisitorFields({ ...input.required_visitor_fields, email: 'omit' })}
+<button type="submit" class="rcp-button rcp-button-primary">Claim this time</button>
+</form>
+${renderFooter(input.tz_label)}
+</div></div></body></html>`;
 
 // ────────────────────────────────────────────────────────────────
 // Booking success page
@@ -354,6 +397,7 @@ export const renderSchedulingLinkSuccessHtml = (input: {
    *  `resolveVisitorReceipt` (`null` ⇒ per-endpoint receipts disabled,
    *  no receipt block). */
   receipt?: VisitorReceipt | null;
+  booking_intake_path?: string;
 }): string => {
   return `${renderHead(`Booked with ${input.display_name}`, RECEPTION_PAGE_STYLE_SRC)}
 <body>
@@ -367,6 +411,8 @@ export const renderSchedulingLinkSuccessHtml = (input: {
 </div>
 </div>
 ${renderVisitorReceiptBlock(input.receipt)}
+${input.booking_intake_path ? `<p><a class="rcp-button" href="${htmlEscape(input.booking_intake_path)}">Open pre-appointment form</a></p>
+<p class="rcp-meta">Keep this private link to complete the form once your booking is confirmed.</p>` : ''}
 ${renderFooter(input.tz_label)}
 </div>
 </div>
@@ -383,6 +429,8 @@ export const renderSchedulingLinkErrorHtml = (input: {
   display_name: string;
   tz_label: string;
   message: string;
+  retry?: SchedulingLinkAvailabilityRetry;
+  claim_path?: string;
 }): string => {
   return `${renderHead(`Schedule with ${input.display_name}`)}
 <body>
@@ -392,6 +440,8 @@ export const renderSchedulingLinkErrorHtml = (input: {
 <div>
 <h1 class="rcp-name">Couldn’t complete booking</h1>
 <p class="rcp-tagline">${htmlEscape(input.message)}</p>
+${input.retry ? renderCheckAvailabilityLink(input.retry) : ''}
+${input.claim_path ? `<a class="rcp-button" href="${htmlEscape(input.claim_path)}">Try claiming again</a>` : ''}
 </div>
 </div>
 ${renderFooter(input.tz_label)}

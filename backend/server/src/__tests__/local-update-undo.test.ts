@@ -3,6 +3,9 @@ import { randomUUID } from 'node:crypto';
 import type { RecipeDefinition, RecordsSchemaSnapshot } from '@recued/contracts';
 import WebSocket from 'ws';
 import { startServer } from '../server.js';
+import { makeRecordsRpcHandlers } from '../records-rpc-handler.js';
+import { requirePreapprovalOwner } from '../preapproval-handler.js';
+import type { WsClient } from '../ws-server.js';
 import { createLocalUpdateUndoStore } from '../storage/local-update-undo-store.js';
 import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
 import { parseLocalUndoDecision, parseLocalUndoReceipt } from '../local-update-undo.js';
@@ -75,6 +78,66 @@ describe('reviewed undo of confirmed local updates', () => {
     expect(await undo(f).decide(approve(review), f.origin)).toMatchObject({ status: 'completed' });
     if (kind === 'chat') expect(f.calendar.table.get('meeting')!.event.summary).toBe('Original meeting');
     else expect(f.row('a')!.title).toBe('a');
+  });
+
+  it('reviews the exact retained Records change and fences undo after another edit', async () => {
+    const first = await ordinaryLocalFixture();
+    const initial = await first.hold([recordStep('a')]); await initial.resume();
+    const newStep = { ...recordStep('a'), input: { operation: 'update', args: {
+      id: 'a', expected_version: 1, expected_revision: 1, set: { title: 'Second revision' },
+    } } };
+    const next = await first.hold([newStep]); await next.resume();
+    expect(first.row('a')).toMatchObject({ title: 'Second revision', _record: { revision: 2 } });
+    const receipt = (await first.execution.gatedActionStore!.get(next.action.action_ref))!.local_receipt!;
+    first.records.execute({ binding: first.bindings.update, principal: 'owner',
+      args: { id: 'b', expected_version: 1, expected_revision: 0, set: { title: 'Plain edit' } } });
+
+    // Reopen with the previous outbox schema. The retained receipts are the exact links for a's updates.
+    first.db.exec(`DROP INDEX core_record_outbox_incarnation_idx;
+      ALTER TABLE core_record_outbox DROP COLUMN record_incarnation;`);
+    const f = await first.reopen();
+    const handlers = makeRecordsRpcHandlers({ store: f.records, changeReview: {
+      available: undo(f).reviewableRecordEvents,
+      read: (input, client) => undo(f).readRecordChange(input, requirePreapprovalOwner(client, f.clients, 'realm').origin),
+    } })!.handlers;
+    const owner = { client_kind: 'webclient', client_token_id: f.token.token_id, instance_id: 'browser' } as WsClient;
+    const list = () => handlers['records.changes.list']({ owner: f.owner }, owner);
+    const feed = await list();
+    const linked = feed.changes.filter(change => change.review_available && change.id === 'a').sort((a, b) => a.revision - b.revision);
+    expect(linked.map(change => change.revision)).toEqual([1, 2]);
+    expect(feed.changes.some(change => change.id === 'b' && change.review_available)).toBe(false);
+    const address = { owner: f.owner, entity: 'note', id: 'a' };
+    const inspected = await handlers['records.get'](address, owner);
+    const history = () => handlers['records.changes.history']({
+      ...address, expected_incarnation: inspected.verified_incarnation!,
+    }, owner);
+    expect((await history()).changes).toEqual([linked[1], linked[0]]);
+    const previous = { owner: f.owner, event_id: linked[0]!.event_id };
+    const current = { owner: f.owner, event_id: linked[1]!.event_id };
+    const review = (args: typeof current) => handlers['records.changes.review'](args, owner);
+    expect(await review(previous)).toMatchObject({
+      fields: [{ field: 'title', before: 'a', after: 'Reviewed a' }],
+      undo: { unavailable: 'The record changed or was replaced after this update.' },
+    });
+    expect(await review(current)).toMatchObject({
+      fields: [{ field: 'title', before: 'Reviewed a', after: 'Second revision' }],
+      undo: { receipt_id: receipt.receipt_id },
+    });
+    expect(f.db.prepare('SELECT count(*) FROM local_update_undo_reviews').pluck().get()).toBe(0);
+    await expect(review({ ...current, owner: { ...f.owner, publisher: 'another' } })).rejects.toMatchObject({ code: 'records_change_unavailable' });
+    await expect(handlers['records.changes.review'](current, { ...owner, client_kind: 'cli' })).rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(handlers['records.changes.review'](current, { ...owner, instance_id: 'another' })).rejects.toMatchObject({ code: 'preapproval_invalid_proof' });
+
+    const decision = await undo(f).review(receipt.receipt_id, f.origin);
+    expect(await undo(f).decide(approve(decision), f.origin)).toMatchObject({ status: 'completed' });
+    expect(f.row('a')).toMatchObject({ title: 'Reviewed a', _record: { revision: 3 } });
+    expect(await review(current)).toMatchObject({ undo: { unavailable: 'This change was already undone.' } });
+    expect((await list()).changes.filter(change => change.review_available)).toHaveLength(2);
+    f.clock.now += 31 * 24 * 60 * 60_000;
+    expect((await list()).changes.some(change => change.review_available)).toBe(false);
+    expect((await history()).changes.map(change => change.revision)).toEqual([3, 2, 1]);
+    expect((await history()).changes.some(change => change.review_available)).toBe(false);
+    await expect(review(current)).rejects.toMatchObject({ code: 'records_change_unavailable' });
   });
 
   it('restores a missing Calendar optional field without changing identity or untouched fields', async () => {

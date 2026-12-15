@@ -341,7 +341,7 @@ const relatedFor = (
  *  (step `targeted_read`), distinct from the write path's
  *  `work-entity-source-write` preflight/verify reads. Never installed,
  *  never executed as a recipe. */
-const SOURCE_READ_RECIPE: RecipeDefinition = {
+export const SOURCE_READ_RECIPE: RecipeDefinition = {
   recipe_id: 'work-entity-source-read',
   version: 1,
   ttl: 0,

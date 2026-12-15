@@ -1,9 +1,9 @@
-import { formatReminderWhen, readReminderRecordReference, sameReminderRecordReference,
+import { formatReminderWhen, reminderLeadText, reminderTaskDeadlineIssueText, readReminderRecordReference, sameReminderRecordReference,
   readReminderMailReference, sameReminderMailReference,
   type ReminderListCursor, type ReminderRecordReference, type ReminderMailReference, type ReminderView } from '@recued/contracts';
 import { e } from '@recued/ui-shared';
+import { reminderStatusLabel, validateReminderSearchPage } from '../reminders/reminder-search.js';
 import { createRemindersSurface, type ReminderCallers, type RemindersSurface } from './reminders-surface.js';
-import { validateReminderSearchPage } from '../reminders/reminder-search.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { reconcileNativeField } from '../shell/reconcile-native-field.js';
 import type { ReminderRecoveryStore } from '../reminders/reminder-draft-recovery.js';
@@ -84,6 +84,13 @@ export const createRecordReminders = (deps: {
   const refresh = () => Promise.all([read(false), ...(historyOpen ? [read(true)] : [])]).then(() => {});
   const bound: ReminderCallers = {
     ...deps.callers,
+    createForTaskDeadline: deps.callers.createForTaskDeadline ? async input => {
+      if (!current() || !ref || !sameReminderRecordReference(ref,input.record_ref))
+        throw new Error('Reopen this task before setting a deadline reminder.');
+      const out = await deps.callers.createForTaskDeadline!(input); confirm(out.reminder);
+      notice = `Reminder ${out.reminder.state === 'pending' ? 'set' : 'history'}: ${out.confirmation}`;
+      return out;
+    } : undefined,
     get: deps.callers.get ? async input => {
       if (!current()) throw new Error('This reader is no longer open.');
       const out = await deps.callers.get!(input);
@@ -159,12 +166,14 @@ export const createRecordReminders = (deps: {
     const act = (mode: string) => `${deps.actionAttr}="record-reminders-${mode}" data-reminder-id="${e(id)}" ${key(mode)}`;
     return `<li class="reminders-row" data-record-reminder-row="${e(id)}" data-state="${row.state}">
       <div class="reminders-when">${e(formatReminderWhen(row.at, row.time_zone ?? 'UTC', now()))}<br>${e(row.time_zone ?? 'UTC')}</div>
-      <div class="reminders-text">${e(row.text)}</div>
-      ${row.state === 'pending' ? '' : `<div class="reminders-state">${row.state === 'delivered' ? 'Rang' : 'Cancelled'}</div>`}
+      <div class="reminders-text">${e(row.text)}${row.task_deadline_lead_minutes
+        ? `<div class="reminders-subtle">${e(reminderLeadText(row.task_deadline_lead_minutes, 'deadline'))}</div>` : ''}
+        ${row.task_deadline_issue ? `<p role="status">${e(reminderTaskDeadlineIssueText(row.task_deadline_issue))}</p>` : ''}</div>
+      ${row.state === 'pending' ? '' : `<div class="reminders-state">${e(reminderStatusLabel(row))}</div>`}
       <div class="reminders-buttons"><button type="button" class="data-button" ${act('open')}>Open reminder</button>
         ${row.state === 'pending' && !row.managed_by && bound.update ? `<button type="button" class="data-button" ${act('edit')}>Reschedule</button>` : ''}
         ${row.state === 'pending' && !row.managed_by && bound.cancel ? `<button type="button" class="data-button" ${act('cancel')}>Cancel</button>` : ''}
-        ${row.state !== 'pending' && !row.managed_by && deps.callers.create ? `<button type="button" class="data-button" ${act('again')}>Remind again</button>` : ''}</div></li>`;
+        ${row.state !== 'pending' && !row.managed_by && !row.task_deadline_lead_minutes && deps.callers.create ? `<button type="button" class="data-button" ${act('again')}>Remind again</button>` : ''}</div></li>`;
   };
   const renderPage = (page: Page, past: boolean) => `
     ${page.loading ? '<p role="status">Loading linked reminders…</p>' : ''}

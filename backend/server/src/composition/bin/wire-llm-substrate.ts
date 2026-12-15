@@ -384,7 +384,7 @@ export const composeHousekeepingLlmCallables = (
    *  it is not wired here. */
   const taskTokenMeter = createHousekeepingTaskTokenMeter();
   const reportOwnerUsage = (usage: TokenUsage): void => {
-    llmManager?.addUsage(usage.total_tokens);
+    llmManager?.addUsage(usage.total_tokens, { kind: 'housekeeping' });
     // D-250 § D — the same provider result, attributed to the task in flight so
     // the `housekeeping_cycle` audit row can carry it. The counter above is the
     // owner's BUDGET; this is the RECORD. Different jobs, both fed here.

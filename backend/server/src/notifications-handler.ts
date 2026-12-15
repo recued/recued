@@ -49,6 +49,8 @@ const isChannelName = (v: unknown): v is NotificationChannelName =>
   typeof v === 'string' && CHANNEL_NAMES.has(v as NotificationChannelName);
 
 export interface NotificationRpcDeps {
+  browserReminders?: import('./reminders/browser-reminder-push.js').BrowserReminderPush;
+  browserApprovals?: import('./reminders/browser-approval-push.js').BrowserApprovalPush;
   /** The `@recued/notification` block instance — the single source of
    *  truth for the settings surface (D-158 I-7). Composer drops the
    *  bundle when the block is absent (dbless harness / boot failed

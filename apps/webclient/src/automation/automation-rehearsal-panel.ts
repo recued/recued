@@ -207,7 +207,15 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
     await run(async () => {
       const started = epoch;
       pendingActivation ??= { target: options.target, expected_revision, review_id, request_id: crypto.randomUUID() };
-      const result = await options.call('automation.rehearsal.activate', pendingActivation);
+      let result: RehearsalMutation;
+      try {
+        result = await options.call('automation.rehearsal.activate', pendingActivation);
+      } catch (cause) {
+        // D-410 ruling 17 — cancelled in the warning before it (an AI automation's records would start the rule's
+        // recipe): nothing was sent, so nothing is pending and nothing failed.
+        if ((cause as { code?: unknown } | null | undefined)?.code === 'aborted') { pendingActivation = null; return; }
+        throw cause;
+      }
       if (disposed) return;
       accept(result, started);
       message = 'Committed configuration revision ' + result.activated!.sequence + '. Ordinary execution checks still apply.';
@@ -381,7 +389,10 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
     const formStatus = node('p', scenarios); formStatus.dataset.rehearsalBuilderStatus = ''; formStatus.className = 'rehearsal-hint';
     const scenarioList = node('ul', scenarios); scenarioList.className = 'rehearsal-scenarios';
     for (const item of value?.cases ?? []) {
-      const row = node('li', scenarioList); node('h5', row, item.name + ' · ' + item.input.kind + ' scenario');
+      const row = node('li', scenarioList);
+      const heading = node('h5', row, item.name + ' · ' + item.input.kind + ' scenario');
+      heading.tabIndex = -1;
+      heading.dataset.rehearsalCase = item.id;
       select(row, 'Expected result for ' + item.name, item.expected, [['start', 'Request a run'], ['skip', 'Skip'], ['ask', 'Wait for owner']], expected => edit(value => { value.cases.find(value => value.id === item.id)!.expected = expected as RehearsalCase['expected']; }));
       button(actions(row), 'Remove ' + item.name, () => edit(value => { value.cases = value.cases.filter(value => value.id !== item.id); }));
     }
@@ -475,6 +486,26 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
   desktopMedia?.addEventListener?.('change', onReviewLayoutChange);
   const loaded = reload(), timer = setInterval(gates, 2_000);
   return { whenLoaded: () => loaded, hasInFlightWork: () => busy, hasUnsavedChanges: () => dirty || builderDirty, dismissReview,
+    addCapturedCase(item: RehearsalCase) {
+      if (disposed || !state?.supported || !state.current || options.target.kind !== 'trigger') {
+        throw new Error('Open a supported trigger rehearsal to use this change.');
+      }
+      if (busy || pendingSave || pendingActivation || pendingDelete) {
+        throw new Error('Finish the pending rehearsal request before adding this change.');
+      }
+      const document = working();
+      if (!document.cases.some(existing => existing.id === item.id)) {
+        document.cases.push(item);
+        parseRehearsalDocument(document);
+        text = pretty(document);
+        changed();
+        dismissReview();
+        message = 'Captured change added to the working copy.';
+        render();
+      }
+      Array.from(root.querySelectorAll<HTMLElement>('[data-rehearsal-case]'))
+        .find(heading => heading.dataset.rehearsalCase === item.id)?.focus();
+    },
     dispose() {
       disposed = true;
       desktopMedia?.removeEventListener?.('change', onReviewLayoutChange);

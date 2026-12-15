@@ -2,10 +2,12 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Commit, IngredientManifest, RecipeDefinition } from '@recued/contracts';
 import { IngredientError, type ConnectionApiHandlerDeps, type ConnectionMcpHandlerDeps, type McpStreamHandle } from '@recued/ingredients';
-import { createCommitStore, createInMemoryCollection } from '@recued/storage';
+import { createAuditLogStore, createCommitStore, createInMemoryCollection, type ActivityEntry, type AuditEntry } from '@recued/storage';
 import { handleExecute, type ExecuteHandlerDeps } from '../execute-handler.js';
 import { createManifestRegistry } from '../manifest-loader.js';
 import { createRecipeStore } from '../recipe-store.js';
+import { createScheduleStore } from '../schedule-store.js';
+import { createScheduler } from '../scheduler.js';
 import { createConnectionStore } from '../storage/connection-store.js';
 import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
 import { createServerExecutor } from '../server-executor.js';
@@ -174,6 +176,60 @@ describe('provider handoffs use the effective run budget', () => {
       await reached(entered.promise, execution); await vi.advanceTimersByTimeAsync(1_000); held.release();
       expect((await execution).success).toBe(false); expect(f.fetch).toHaveBeenCalledOnce();
     } finally { held.release(); await execution; }
+  });
+
+  it.each(['protocol', 'model'] as const)('charges a scheduled AI attempt and stops before %s fallback or later steps', async fallback => {
+    const f = fixture('ai');
+    f.deps.executorConfig.llmConfig!.slot_1!.supports_json = true;
+    if (fallback === 'model') {
+      const config = f.deps.executorConfig.llmConfig!;
+      config.slot_2 = { ...config.slot_1!, model: 'gpt-backup', api_key: 'backup-fixture', speed: 'fast' };
+    }
+    f.recipe.steps = [
+      { ...f.step, continue_on_error: true },
+      { id: 'later', transform: 'pick', source: { value: 'should not run' }, fields: ['value'] },
+    ];
+    f.recipes.register(f.recipe);
+    const store = createScheduleStore(f.db);
+    const now = Math.floor(Date.now() / 60_000) * 60_000;
+    store.set({
+      schedule_id: 'ai-schedule', recipe_id: f.recipe.recipe_id, publisher_id: 'fixture',
+      enabled: true, cron_expression: '* * * * *', created_at: now - 60_000,
+      last_run_at: null, next_run_at: now, last_status: null, last_error: null,
+      consecutive_failures: 1,
+    });
+    f.deps.scheduleAiCalls = store.aiCalls;
+    const auditLog = createAuditLogStore(createInMemoryCollection<AuditEntry>(), createInMemoryCollection<ActivityEntry>());
+    f.deps.auditLog = auditLog;
+    store.aiCalls!.setLimit('ai-schedule', 1, null);
+    f.fetch.mockImplementationOnce(async () => fallback === 'protocol'
+      ? new Response('response_format not supported', { status: 400 })
+      : new Response('Rate limit reached', { status: 429 }));
+    let result: Awaited<ReturnType<typeof handleExecute>> | undefined;
+    let runId = '';
+    const scheduler = createScheduler({
+      store, executeDeps: f.deps, now: () => now, failureThreshold: 1,
+      execute: async (deps, request) => {
+        result = await handleExecute(deps, request, { onRunMinted: id => { runId = id; } });
+        return result;
+      },
+    });
+    expect(await scheduler.tick()).toContain('ai-schedule');
+    expect(f.fetch.mock.calls.length, JSON.stringify({ errors: result?.errors, schedule: store.get('ai-schedule') })).toBe(1);
+    expect(result?.success, JSON.stringify(result?.errors)).toBe(false);
+    expect(result?.errors[0]).toMatchObject({
+      code: 'AI_SCHEDULE_CALL_LIMIT_REACHED',
+      source: { step_id: 'call' },
+      details: { used: 1, limit: 1, run_id: runId, schedule_id: 'ai-schedule' },
+    });
+    expect(result?.steps.some(step => step.id === 'later' && !step.skipped)).toBe(false);
+    expect(store.get('ai-schedule')).toMatchObject({ enabled: true, last_status: 'error', consecutive_failures: 1 });
+    expect(store.aiCalls!.get('ai-schedule')).toMatchObject({ used: 1, last_stop: { run_id: runId, used: 1 } });
+    expect(await auditLog.get(runId)).toMatchObject({
+      commit_status: 'failed', errors: [expect.objectContaining({ code: 'AI_SCHEDULE_CALL_LIMIT_REACHED' })],
+    });
+    expect(await f.run()).toMatchObject({ success: true });
+    expect(store.aiCalls!.get('ai-schedule').used).toBe(1);
   });
 
   it.each(['websocket', 'stdio'] as const)('checks a warm MCP %s session using the dispatching run', async transport => {

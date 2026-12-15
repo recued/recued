@@ -67,7 +67,7 @@ import {
   rawOpToolEntries,
   type RawOpToolDescriptor,
 } from './raw-op-tool-catalog.js';
-import { executionSourceContractId, isExchangeEnvelopeKey } from '@recued/contracts';
+import { executionSourceContractId, isAiAutomationOnlyTool, isExchangeEnvelopeKey } from '@recued/contracts';
 import { RUN_INGREDIENT_RECIPE } from './run-ingredient-recipe.js';
 import { browserFlows as processBrowserFlows } from './bridges/browser-flow-record.js';
 import { browserJobs as processBrowserJobs, browserJobSession } from './bridges/browser-job-registry.js';
@@ -104,6 +104,7 @@ import type {
   IngredientManifest,
   InternalToolRegistry,
   RiskTier,
+  Tier1ToolName,
   TimelineRequest,
   ToolEntry,
   VectorSimilaritySearchRpcInput,
@@ -125,6 +126,7 @@ import {
   isGrantableKernelOp,
   kernelOpForMcpTool,
   preapprovalCallerOf,
+  TIER1_TOOL_GUIDE,
 } from '@recued/contracts';
 import {
   AUTHOR_DEFAULT_READ_GRANT_CHECKER,
@@ -231,27 +233,48 @@ const MCP_STOP_RECIPE_TOOL_NAME = 'recued_stopRecipe';
  *  permissions only, its contract from the call's source, never an argument. */
 const MCP_STOP_ALLOWING_TOOL_NAME = 'recued_stopAllowing';
 const CUSTOMER_STATUS_OP_ID = 'core.customer.status';
-/** Registry tools the MCP wire does not carry, each with the wire tool that does
- *  the same job. `recipe.stop` is chat's stop (D-259 § 7.4.3): it calls the same
+/** The scheduled prompts' tools (`createPromptScheduleHandler`), which only the owner's chat and messenger use. */
+export const PROMPT_SCHEDULE_TOOLS = ['schedule.run_prompt', 'schedule.list', 'schedule.update', 'schedule.pause',
+  'schedule.resume', 'schedule.remove'] as const;
+/** Registry tools the MCP wire does not carry, each with what its refusal says
+ *  after "is not offered on the MCP wire": the wire tool that does the same job,
+ *  or why there is none. `recipe.stop` is chat's stop (D-259 § 7.4.3): it calls the same
  *  `stopOwnRun`, under the same session scope, as `recued_stopRecipe`, which
  *  every authenticated token already holds as a protocol utility. Listing both
  *  gave an MCP agent two names for one action, and `recipe.stop` is worded for a
  *  chat ("in this conversation"). Chat and messenger keep it; `tools/list`, both
  *  call checks and the door grant picker (`wire-chat-orchestrator.ts`) leave it
- *  out, as they do Tier 3. */
+ *  out, as they do Tier 3.
+ *
+ *  ⛔ `recipe.schedule` has no wire tool doing its job (the owner, 2026-12-05,
+ *  retiring 2026-10-05's "cli: allows"): only the owner's own chat schedules a
+ *  recipe. That ruling let the owner's local MCP client schedule too, but since
+ *  D-411 slice 5 every MCP caller carries a token and is an AI app, and an AI app
+ *  cannot schedule recipes: the wire listed a tool every caller was refused
+ *  (`chat-recipe-schedule-mcp-door.test.ts`).
+ *
+ *  ⛔ Scheduled prompts went the same way the same day: their tools had the same
+ *  route for the owner's local client, and the wire listed all six to every AI
+ *  app and refused each call. Only the owner's chat and messenger use them. */
 const MCP_WIRE_HIDDEN_REGISTRY_TOOLS: ReadonlyMap<string, string> = new Map([
-  ['recipe.stop', MCP_STOP_RECIPE_TOOL_NAME],
+  ['recipe.stop', `; use ${MCP_STOP_RECIPE_TOOL_NAME}.`],
   // D-402 slice F4 — the owner's chat's "Stop allowing" is the owner's alone; an AI app gives up its own.
-  ['recipe.stop_allowing', MCP_STOP_ALLOWING_TOOL_NAME],
+  ['recipe.stop_allowing', `; use ${MCP_STOP_ALLOWING_TOOL_NAME}.`],
+  ['recipe.schedule', ': an AI app cannot schedule recipes. The owner schedules them in Recued, from their own chat '
+    + 'or Automation.'],
+  ...PROMPT_SCHEDULE_TOOLS.map((name) => [name, ': an AI app cannot use scheduled prompts. The owner schedules them in '
+    + 'Recued, from their own chat or Automation.'] as const),
 ]);
-/** True for a registry entry the MCP wire lists, calls and offers for a grant. */
+/** True for a registry entry the MCP wire lists, calls and offers for a grant. ⛔ D-410 slice 4a — never an AI
+ *  automation's own tool (`case.reply`): the registry answers it by name so a held reply resumes, and no AI app is
+ *  ever given it (§5: an outside actor never borrows the grid). */
 export const isMcpWireRegistryTool = (entry: { readonly name: string; readonly tier: number }): boolean =>
-  entry.tier !== 3 && !MCP_WIRE_HIDDEN_REGISTRY_TOOLS.has(entry.name);
+  entry.tier !== 3 && !MCP_WIRE_HIDDEN_REGISTRY_TOOLS.has(entry.name) && !isAiAutomationOnlyTool(entry.name);
 const mcpWireHiddenToolRefusal = (name: string): string | undefined => {
-  const instead = MCP_WIRE_HIDDEN_REGISTRY_TOOLS.get(name);
-  return instead === undefined
-    ? undefined
-    : `Tool '${name}' is not offered on the MCP wire; use ${instead}.`;
+  // An automation's own tool reads as one the wire does not have, as it is not listed.
+  if (isAiAutomationOnlyTool(name)) return `Unknown tool: ${name}`;
+  const rest = MCP_WIRE_HIDDEN_REGISTRY_TOOLS.get(name);
+  return rest === undefined ? undefined : `Tool '${name}' is not offered on the MCP wire${rest}`;
 };
 /** ⛔⛔ D-228 slice 2 (2nd attempt) — THE HAND-LIST IS GONE AND SO IS THE
  *  DERIVATION. Kernel MCP exposure is now an AUTHORED per-ingredient field,
@@ -1338,28 +1361,86 @@ const mcpNativeToolRiskTier = (toolName: string): RiskTier =>
 /** MCP tool annotations (in the spec since 2025-03-26), from the classification
  *  the gates already act on, so the hint and the gate cannot disagree.
  *
- *  ⛔ ONLY A READ SAYS ANYTHING. `readOnlyHint: true` lets a client run the tool
- *  without asking first; without it OpenClaw's prompting postures asked before
- *  every Recued call, reads included ("tools have no safety annotations", seen
- *  2026-10-26). A write or an unknown carries no annotation, which leaves a
- *  client on the spec's cautious defaults; Recued holds the write for the owner
- *  either way. The `_meta.classification` the registry tools already carry is
- *  Recued's own key, which no client reads. */
-const readOnlyToolAnnotations = (
+ *  2026-12-01 (the owner: "do ... MCP tool labels for the Claude directory") —
+ *  EVERY tool says all three. The Anthropic Software Directory Policy, 5.E: "MCP
+ *  servers must provide all applicable annotations for their tools, in particular
+ *  readOnlyHint, destructiveHint, and title." Until then only a read said anything.
+ *  - A read: `readOnlyHint: true`, `destructiveHint: false`. `readOnlyHint: true`
+ *    lets a client run the tool without asking first; without it OpenClaw's
+ *    prompting postures asked before every Recued call, reads included ("tools
+ *    have no safety annotations", seen 2026-10-26).
+ *  - A write or an unknown: `readOnlyHint: false`, `destructiveHint: true`, the
+ *    spec's own defaults, now said out loud: a client asks exactly as it did when
+ *    the tool said nothing. ⛔ Never `destructiveHint: false` on a write: nothing
+ *    here proves a write only adds, and a false reassurance is worse than a false
+ *    warning. Recued holds the write for the owner either way.
+ *  - `title`: the tool's name in the owner's words, from wherever that kind of tool
+ *    already has one (see each group in `handleToolsList`).
+ *  The `_meta.classification` the registry tools already carry is Recued's own
+ *  key, which no client reads. */
+export interface McpToolAnnotations {
+  readonly title: string;
+  readonly readOnlyHint: boolean;
+  readonly destructiveHint: boolean;
+}
+export const mcpToolAnnotations = (
+  title: string,
   classification: 'read' | 'write' | 'unknown' | undefined,
-): { annotations?: { readOnlyHint: true } } =>
-  classification === 'read' ? { annotations: { readOnlyHint: true } } : {};
+): { annotations: McpToolAnnotations } => {
+  const read = classification === 'read';
+  return { annotations: { title, readOnlyHint: read, destructiveHint: !read } };
+};
 
-/** The classification behind a native `recued_*` tool's annotation. The action
- *  status utility is not in the grant table (no checklist governs it), and it is
- *  a read: it reports an action, and its reconcile only brings that action's own
- *  record up to date; it never runs one. */
-const nativeToolAnnotations = (toolName: string): { annotations?: { readOnlyHint: true } } =>
-  readOnlyToolAnnotations(
+/** 2026-12-01 — each native tool's title. Where an AI tool does the same thing,
+ *  its permission switch's title ("Run a recipe"), so the owner reads one name
+ *  for one thing. Every entry of `TOOLS` has one (a test holds it). */
+const MCP_NATIVE_TOOL_TITLES: Readonly<Record<string, string>> = {
+  recued_listRecipes: 'List the recipes',
+  recued_getRecipe: 'Read a recipe',
+  recued_listIngredients: 'List the ingredients',
+  recued_runRecipe: TIER1_TOOL_GUIDE['recipe.run'].title,
+  [MCP_STOP_ALLOWING_TOOL_NAME]: TIER1_TOOL_GUIDE['recipe.stop_allowing'].title,
+  [MCP_STOP_RECIPE_TOOL_NAME]: TIER1_TOOL_GUIDE['recipe.stop'].title,
+  [MCP_ACTION_STATUS_TOOL_NAME]: 'Check an action’s status',
+  recued_peerAsk: 'Ask this server’s owner a question',
+  recued_peerAnswer: 'Answer this server’s question',
+  recued_getAudit: 'Read the recent recipe runs',
+  [CUSTOMER_STATUS_TOOL_NAME]: 'Check your access and allowances',
+  recued_saveRecipe: 'Save a recipe',
+  recued_dataTimeline: 'Read a record’s timeline',
+  recued_registryDescribe: 'List the enrichment topics',
+  recued_enrichmentRead: 'Read an enrichment',
+  recued_vectorSimilaritySearch: 'Search by meaning',
+  recued_contactEngagementsList: 'List a contact’s CRM activity',
+  recued_startJob: 'Start recording a job',
+  recued_endJob: 'End a recorded job',
+};
+export const mcpNativeToolTitle = (toolName: string): string | undefined =>
+  Object.hasOwn(MCP_NATIVE_TOOL_TITLES, toolName) ? MCP_NATIVE_TOOL_TITLES[toolName] : undefined;
+
+/** The annotations of a native `recued_*` tool. The action status utility is not
+ *  in the grant table (no checklist governs it), and it is a read: it reports an
+ *  action, and its reconcile only brings that action's own record up to date; it
+ *  never runs one. */
+const nativeToolAnnotations = (toolName: string): { annotations: McpToolAnnotations } =>
+  mcpToolAnnotations(
+    mcpNativeToolTitle(toolName) ?? toolName,
     toolName === MCP_ACTION_STATUS_TOOL_NAME
       ? 'read'
       : LEGACY_MCP_META_TOOL_CLASSIFICATION[toolName],
   );
+
+/** 2026-12-01 — a registry tool's title: an AI tool's, as its permission switch
+ *  names it ("Search your contacts"); an installed recipe's (`<publisher>/<id>`),
+ *  the recipe's own name. A name neither knows stands as its title. */
+const registryToolTitle = (deps: McpDeps, name: string): string => {
+  if (Object.hasOwn(TIER1_TOOL_GUIDE, name)) return TIER1_TOOL_GUIDE[name as Tier1ToolName].title;
+  const separator = name.indexOf('/');
+  if (separator <= 0 || separator === name.length - 1) return name;
+  const recipe = deps.recipeStore ? deps.recipeStore.get(name.slice(separator + 1)) : null;
+  const recipeName = typeof recipe?.metadata?.name === 'string' ? recipe.metadata.name.trim() : '';
+  return recipeName !== '' ? recipeName : name;
+};
 
 const isCustomerStatusGranted = (deps: McpDeps): boolean => {
   if (deps.boundContractId === undefined || deps.boundContractActive !== true) {
@@ -1919,7 +2000,7 @@ const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
   const { routes, extManifests } = await buildRouteMap(deps);
   const ingredientTools: Array<ReturnType<typeof buildIngredientTool> & {
     description: string;
-    annotations?: { readOnlyHint: true };
+    annotations: McpToolAnnotations;
   }> = [];
 
   for (const [slug, target] of routes) {
@@ -1939,7 +2020,11 @@ const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
     ingredientTools.push({
       ...tool,
       description: prefix + tool.description,
-      ...readOnlyToolAnnotations(ingredientRiskToGrantClassification(manifest.risk_tier)),
+      // Its title: the ingredient's own name. An extension reports its manifest, so one without a name keeps the tool's.
+      ...mcpToolAnnotations(
+        typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : tool.name,
+        ingredientRiskToGrantClassification(manifest.risk_tier),
+      ),
     });
   }
 
@@ -1966,7 +2051,7 @@ const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
           name: t.name,
           description: t.description,
           inputSchema: t.inputSchema,
-          ...readOnlyToolAnnotations(t._meta.classification),
+          ...mcpToolAnnotations(registryToolTitle(deps, t.name), t._meta.classification),
           _meta: t._meta,
         }))
     : [];
@@ -1983,7 +2068,7 @@ const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
     name: string;
     description: string;
     inputSchema: unknown;
-    annotations?: { readOnlyHint: true };
+    annotations: McpToolAnnotations;
   }[] = [];
   if (deps.contractScan) {
     const scanPacks: InstalledPackScan = () => deps.contractScan!('installed_pack', []);
@@ -1998,7 +2083,7 @@ const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
       name: d.wireName,
       description: d.description,
       inputSchema: d.inputSchema,
-      ...readOnlyToolAnnotations(d.classification),
+      ...mcpToolAnnotations(d.title, d.classification),
     }));
   }
 
@@ -2038,7 +2123,7 @@ const handleToolsList = async (deps: McpDeps): Promise<unknown> => {
     name: d.wireName,
     description: d.description,
     inputSchema: d.inputSchema,
-    ...readOnlyToolAnnotations(d.classification),
+    ...mcpToolAnnotations(d.title, d.classification),
   }));
 
   const allTools = [
@@ -3159,6 +3244,10 @@ const handleToolCall = async (
     // Enforce it here as well as in the optional seller-usage preflight: an
     // ordinary inbound-token call has no customerUsage session, and must not
     // be able to smuggle undeclared arguments through the registry adapter.
+    // A tool the wire does not offer is refused by name before its arguments are read: the caller is told it is not
+    // offered, never to fix what it sent.
+    const hiddenRefusal = mcpWireHiddenToolRefusal(registryEntry.name);
+    if (hiddenRefusal !== undefined) return err(hiddenRefusal);
     const schemaIssue = validateMcpSchemaValue(registryEntry.arg_schema, args, 'arguments');
     if (schemaIssue) return err(schemaIssue);
     args = mcpToolArguments(params.name, args, deps);
@@ -3175,8 +3264,6 @@ const handleToolCall = async (
         `Tool '${params.name}' is a connection.mcp.* passthrough and is not exposed on the MCP wire (call the upstream MCP server directly).`,
       );
     }
-    const hiddenRefusal = mcpWireHiddenToolRefusal(registryEntry.name);
-    if (hiddenRefusal !== undefined) return err(hiddenRefusal);
     // ⛔⛔ D-228 slice 5 — THE CONTRACT GATE ON TIER-1 PRIMITIVES, wired here and
     // ONLY here. This is the seam where a contract identity exists: the internal
     // chat channel leaves `execution_source` / `contract_snapshot` undefined by
@@ -4471,8 +4558,15 @@ const handleToolCall = async (
       }
       // 2026-11-22 (the owner: "the recipe created from recued_saveRecipe should be /local and visible in the webclient
       //   for owner to manage, so there's no hidden recipes (other than recued kernel recipes)", then publisher `kitchen`)
-      //   — a recipe saved here is the owner's own and is listed for them. Only the owner's local stdio client reaches
-      //   this tool: a remote token is refused before it (`admitMcpDirectDispatch`).
+      //   — a recipe saved here is the owner's own and is listed for them.
+      //   ⛔ 2026-12-05 (D-410 ruling 17): NO caller the door admits reaches this body. This said only the owner's
+      //   local stdio client reached it, but since D-228.1 and D-411 slice 5 no door makes a call without a token id:
+      //   every caller past the bearer check carries one (a CLI bearer its record's, a contract key its own), a token
+      //   id is delegated with a `read` ceiling, and this is a write, so `admitMcpDirectDispatch` refuses it before
+      //   dispatch and again before this switch, whatever the owner set for the tool. `d-410-slice-4c-mcp-save-closed`
+      //   pins that. Before a change lets the save run, it must ask the owner first when it would let an AI
+      //   automation's records start one of their recipes; that gate is parked on the local branch
+      //   `parked/d-410-ruling-17-mcp-save-gate`.
       //   ⛔ It took its publisher from the agent's `publisher_id` (`recued-core` listed it as Recued's own), and
       //   `metadata.author: 'recued'` hid it from the owner's list and from `recued_listRecipes` while it still ran by id.
       if (recipe.metadata?.author === KERNEL_AUTHOR) {

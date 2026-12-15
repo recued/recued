@@ -406,6 +406,15 @@ export interface ServerConfig {
   mailWorkService?: import('./mail-work-service.js').MailWorkService;
   /** D-408 slice 3 — a record's lasting Chat (`record_chat.*`). Forwarded by name below, like `mailWorkService`. */
   recordChatService?: import('./record-chat-service.js').RecordChatService;
+  /** D-410 slice 4a — the owner's controls on an AI automation's case (`ai_automation.case.*`). Forwarded by name below. */
+  aiAutomationCases?: import('./ai-automation/case-rpc-handler.js').AiAutomationCaseControls;
+  /** D-410 slice 4a, part 2's last step — approving every ask of one kind (`ai_automation.asks.approve`). Forwarded by
+   *  name below. */
+  aiAutomationAsks?: import('./ai-automation/asks-rpc-handler.js').AiAutomationAsksApproval;
+  /** D-410 slice 9, part 2 — an op's proof (`collection.operation.proveTerms` / `listProofs`). Forwarded by name below. */
+  opProofs?: import('./op-proof-rpc.js').OpProofRpcDeps;
+  /** D-410 ruling 16 — the owner's own checks (`collection.operation.*OwnerCheck*`). Forwarded by name below. */
+  ownerChecks?: import('./owner-check-rpc.js').OwnerCheckRpcDeps;
   /** Mail follow-ups (`mail.follow_up.*`) and the follow-up checks a held run makes. ⛔ Forwarded by name below like
    *  every member: undeclared here, `composeListeners` set it inside a conditional spread, nothing carried it to the
    *  websocket binding, and every `mail.follow_up.*` call answered `unknown_method` on a real server while each
@@ -478,7 +487,7 @@ export interface ServerConfig {
   quietHoursDeps?: import('./quiet-hours-handler.js').QuietHoursRpcDeps;
   /** D-324 — `reminder.*`, the Data → Reminders list. Same forward-or-dead-rpc
    *  trap: BOTH this declaration AND the forward below are required. */
-  reminderDeps?: { dispatchers: import('./reminders/reminder-service.js').ReminderDispatchers };
+  reminderDeps?: import('./reminders/reminder-rpc-handler.js').ReminderRpcDeps;
   yoursDeps?: import('./situations/yours-service.js').YoursService;
   /** Supervision feature — owner-only `supervision.*` rpc deps (cli-daemon
    *  keep-alive). `composeListeners` builds these from
@@ -1647,6 +1656,10 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
     mailFactRpcDeps: config.mailFactRpcDeps,
     mailWorkService: config.mailWorkService,
     recordChatService: config.recordChatService,
+    aiAutomationCases: config.aiAutomationCases,
+    aiAutomationAsks: config.aiAutomationAsks,
+    opProofs: config.opProofs,
+    ownerChecks: config.ownerChecks,
     mailFollowUpDeps: config.mailFollowUpDeps,
     recordsRpcDeps: config.recordsRpcDeps,
     ownerStorageRpcDeps: config.ownerStorageRpcDeps,

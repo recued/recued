@@ -14,9 +14,17 @@ export const createLocalUpdateUndoStore = (db: Database.Database, codec: Preappr
   const journal = createLocalMutationReceipts(db, now);
   db.exec(`CREATE TABLE IF NOT EXISTS local_update_inverses (
     receipt_id TEXT PRIMARY KEY, receipt_digest TEXT NOT NULL, epoch TEXT NOT NULL,
-    expires_at INTEGER NOT NULL, encrypted TEXT NOT NULL);
+    expires_at INTEGER NOT NULL, encrypted TEXT NOT NULL, records_event_id TEXT);
     CREATE INDEX IF NOT EXISTS local_update_inverse_expiry ON local_update_inverses(expires_at);
     CREATE INDEX IF NOT EXISTS local_mutation_receipt_id ON local_mutation_receipts(json_extract(data,'$.receipt_id'));`);
+  db.transaction(() => {
+    const columns = db.prepare('PRAGMA table_info(local_update_inverses)').all() as { name: string }[];
+    if (!columns.some(column => column.name === 'records_event_id')) {
+      db.exec('ALTER TABLE local_update_inverses ADD COLUMN records_event_id TEXT');
+    }
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS local_update_inverse_records_event
+      ON local_update_inverses(records_event_id) WHERE records_event_id IS NOT NULL`);
+  }).immediate();
   const prune = (): void => { db.prepare('DELETE FROM local_update_inverses WHERE expires_at<=? OR epoch<>?')
     .run(now(), clock.snapshot().epoch); };
   const unavailable = (): never => { throw new RpcError('local_undo_unavailable',
@@ -37,11 +45,19 @@ export const createLocalUpdateUndoStore = (db: Database.Database, codec: Preappr
       throw error;
     }
     prune();
-    db.prepare('INSERT INTO local_update_inverses VALUES(?,?,?,?,?)')
-      .run(receipt.receipt_id, receipt.digest, epoch, expires_at, encrypted);
+    const eventId = inverse.kind === 'records' ? inverse.records_event_id : undefined;
+    db.prepare(`INSERT INTO local_update_inverses (receipt_id,receipt_digest,epoch,expires_at,encrypted,records_event_id)
+      VALUES(?,?,?,?,?,?)`).run(receipt.receipt_id, receipt.digest, epoch, expires_at, encrypted, eventId ?? null);
   });
   return {
     codec, clock, journal, prune,
+    recordsReceipts(eventIds: readonly string[]): Map<string, string> {
+      if (!eventIds.length) return new Map();
+      const rows = db.prepare(`SELECT records_event_id,receipt_id FROM local_update_inverses
+        WHERE records_event_id IN (SELECT value FROM json_each(?)) AND epoch=? AND expires_at>?`)
+        .all(JSON.stringify(eventIds), clock.snapshot().epoch, now()) as { records_event_id: string; receipt_id: string }[];
+      return new Map(rows.map(row => [row.records_event_id, row.receipt_id]));
+    },
     async load(receiptId: string): Promise<{ receipt: LocalMutationReceipt; inverse: LocalUpdateInverse; retained_until: number }> {
       codec.assertUnlocked(); prune();
       const row = db.prepare('SELECT * FROM local_update_inverses WHERE receipt_id=?').get(receiptId) as {

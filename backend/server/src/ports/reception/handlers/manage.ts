@@ -30,6 +30,12 @@ import type {
 import { buildReceptionPacket, type ReceptionEndpointContext } from '../redacted-packet.js';
 import { verifyReceptionSameOrigin } from './same-origin.js';
 import {
+  readSchedulingAvailability,
+  teamCanTakeSlot,
+  SCHEDULING_AVAILABILITY_UNAVAILABLE,
+  type SchedulingCalendarEventsReader,
+} from '../scheduling-calendar-reader.js';
+import {
   parseSchedulingLinkConfig,
   buildSchedulingLinkPacketRawInput,
 } from '../transformations/scheduling-link.js';
@@ -43,7 +49,7 @@ import {
   renderManageResultHtml,
   type SchedulingSlot,
 } from './scheduling-link-render.js';
-import type { SchedulingCalendarEventsReader, SchedulingFormNonceStore } from './scheduling-link.js';
+import type { SchedulingFormNonceStore } from './scheduling-link.js';
 import {
   isReceptionManageSecret,
   type ReceptionManageCredentialStore,
@@ -83,6 +89,7 @@ export type ReceptionManageRescheduleRun = (input: {
 }) => Promise<{ readonly kind: 'held' | 'completed' | 'failed' | 'no_door' }>;
 
 export interface ReceptionManageHandlerDeps {
+  readonly bookingHolds?: import('../../../reception-booking-waitlist.js').BookingWaitlistBusyReader;
   readonly getCredentialStore: () => ReceptionManageCredentialStore;
   /** Load the reservation row (server-side; carries `resolved_booking_id`
    *  + the slot duration). */
@@ -170,11 +177,20 @@ const UNAVAILABLE = (): string =>
     message: 'This reschedule link is invalid, expired, or has already been used. Ask for a new one.',
   });
 
+const writeAvailabilityUnavailable = (res: ServerResponse, config: SchedulingLinkConfig): void =>
+  writeHtml(res, renderManageResultHtml({
+    display_name: config.display_name,
+    tz_label: config.available_window_definition.tz,
+    heading: 'Availability unavailable',
+    message: SCHEDULING_AVAILABILITY_UNAVAILABLE,
+  }), 503);
+
 // ────────────────────────────────────────────────────────────────
 // Booking → target + slot enumeration (same math as the booking page)
 // ────────────────────────────────────────────────────────────────
 
 interface ResolvedManageTarget {
+  readonly endpoint_id: string;
   readonly config: SchedulingLinkConfig;
   readonly booking_id: string;
   readonly duration_minutes: number;
@@ -193,7 +209,7 @@ const resolveTarget = (
   scope: ReceptionManageScope,
 ): ResolvedManageTarget | null => {
   const booking = deps.findBooking(scope.record_id);
-  if (booking === null) return null;
+  if (booking === null || booking.endpoint_id !== scope.endpoint_id) return null;
   // D-210 A.8 slice 4b-ii — the two frozen `resolved_*` columns collapsed into
   // the generic pair, so "has it been approved into a booking yet" is now a
   // KIND check as well as a null check. ⛔ Both halves: a row resolved to some
@@ -222,6 +238,7 @@ const resolveTarget = (
     config.available_window_definition.tz,
   );
   return {
+    endpoint_id: scope.endpoint_id,
     config,
     booking_id: booking.resolved_target_id,
     duration_minutes,
@@ -254,12 +271,17 @@ const formatSlotRange = (start_at: number, end_at: number, tz: string): string =
  *  slot enumeration), so the POST's membership check can trust the GET's set. */
 const enumerateManageSlots = (
   deps: ReceptionManageHandlerDeps,
-  config: SchedulingLinkConfig,
-  duration_minutes: number,
-): ReadonlyArray<SchedulingSlot> => {
+  { config, duration_minutes, endpoint_id, booking_id }: ResolvedManageTarget,
+): ReadonlyArray<SchedulingSlot> | null => {
   const now = deps.now();
   const { window_start, window_end } = computeSchedulingLookAheadWindow({ config, now });
-  const calendarEvents = deps.getCalendarReader().list({ window_start, window_end });
+  const availability = readSchedulingAvailability(deps.getCalendarReader, config, {
+    endpoint_id,
+    exclude_booking_id: booking_id,
+    window_start,
+    window_end,
+  }, deps.bookingHolds);
+  if (availability === null) return null;
   const endpointCtx: ReceptionEndpointContext = {
     endpoint_id: RECEPTION_MANAGE_ENDPOINT_ID,
     kind: 'scheduling_link_packet',
@@ -267,7 +289,7 @@ const enumerateManageSlots = (
   const built = buildReceptionPacket(
     'scheduling_link_packet',
     buildSchedulingLinkPacketRawInput({
-      calendar_events: calendarEvents,
+      calendar_events: availability.busy,
       window_start,
       window_end,
       tz: config.available_window_definition.tz,
@@ -282,6 +304,8 @@ const enumerateManageSlots = (
   const availabilityRestricted = intersectWithAvailabilityWindows({
     free_windows: built.payload.free_windows,
     explicit_windows: config.available_window_definition.explicit_windows ?? [],
+    special_hours: config.available_window_definition.special_hours,
+    closed_dates: availability.closed_dates,
     tz: built.payload.tz,
     window_start,
     window_end,
@@ -293,6 +317,7 @@ const enumerateManageSlots = (
     min_advance_notice_hours: built.payload.min_advance_notice_hours,
     max_lead_time_days: built.payload.max_lead_time_days,
     now,
+    allows_slot: slot => teamCanTakeSlot(availability, slot),
   }).map((c) => ({
     start_at: c.start_at,
     end_at: c.end_at,
@@ -408,7 +433,11 @@ export const createReceptionManageHandler = (
       writeHtml(res, UNAVAILABLE(), 404);
       return { action_taken: 'reject', outcome: 'rejected' };
     }
-    const slots = enumerateManageSlots(deps, target.config, target.duration_minutes);
+    const slots = enumerateManageSlots(deps, target);
+    if (slots === null) {
+      writeAvailabilityUnavailable(res, target.config);
+      return { action_taken: 'reject', outcome: 'rejected' };
+    }
     writeManageForm(deps, res, { secret, credential_id: resolved.credential_id, target, slots, status: 200 });
     return { action_taken: 'view', outcome: 'ok' };
   }
@@ -465,7 +494,11 @@ export const createReceptionManageHandler = (
     writeHtml(res, UNAVAILABLE(), 404);
     return { action_taken: 'reject', outcome: 'rejected' };
   }
-  const candidates = enumerateManageSlots(deps, target.config, target.duration_minutes);
+  const candidates = enumerateManageSlots(deps, target);
+  if (candidates === null) {
+    writeAvailabilityUnavailable(res, target.config);
+    return { action_taken: 'reject', outcome: 'rejected' };
+  }
   const picked = parsePickedSlot(parsed.slot, candidates);
   // A stale choice spends its form nonce, not its link. Recheck liveness after
   // reading availability; only a valid choice competes for atomic single use.

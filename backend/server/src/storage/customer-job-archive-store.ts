@@ -9,6 +9,8 @@ export const isCustomerJobArchived = (db: Database.Database,jobId: string) => jo
   && Boolean(db.prepare('SELECT 1 FROM customer_job_archives WHERE job_id=? AND archived_at IS NOT NULL').get(jobId));
 export const isCustomerSignoffArchived = (db: Database.Database,signoffId: string) => {
   if (!jobArchiveTableExists(db)) return false;
+  if (jobArchiveTableExists(db,'quote_signoff_balance_invoices') && db.prepare(`SELECT 1 FROM quote_signoff_balance_invoices b
+    JOIN customer_job_archives a ON a.job_id=b.job_id WHERE b.target_id=? AND a.archived_at IS NOT NULL`).get(signoffId)) return true;
   return Boolean(db.prepare(`SELECT 1 FROM quote_signoffs s JOIN customer_job_archives a
     ON a.job_id=COALESCE(json_extract(s.plan_json,'$.addition.root_signoff_id'),s.signoff_id)
     WHERE s.signoff_id=? AND a.archived_at IS NOT NULL`).get(signoffId));

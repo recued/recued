@@ -15,7 +15,8 @@ import {
 import { planApproval } from '@recued/gateway';
 import { createChatOrchestrator, type BroadcastChatEvent, type ExecuteChatAiCall } from '../chat-orchestrator.js';
 import { withQueuedChatTurns } from '../chat-turn-queue.js';
-import { handleSend } from '../chat-handler.js';
+import { handleSend, makeChatHandlers } from '../chat-handler.js';
+import type { WsClient } from '../ws-server.js';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 
 const selfSignature: RecuedServerSignature = { server_kind: 'recued', version: '1.0.0', instance_id: 'inst-self' };
@@ -65,7 +66,8 @@ const fixture = () => {
   const settled = () => vi.waitFor(async () => {
     expect((await store.listMessages('s')).some((message) => message.role === 'assistant')).toBe(true);
   }, { timeout: 5_000 });
-  return { deps, dispatched, offered, events, settled, close: () => { orchestrator.turnQueue?.close(); db.close(); } };
+  return { deps, store, dispatched, offered, events, settled, resetModel: () => { round = 0; },
+    close: () => { orchestrator.turnQueue?.close(); db.close(); } };
 };
 
 describe('chat.send read_only', () => {
@@ -96,6 +98,48 @@ describe('chat.send read_only', () => {
         expect(f.events.some((event) => event.kind === 'chat.plan_proposed'
           && (event as { tool?: string }).tool === tool)).toBe(true);
       }
+    } finally { f.close(); }
+  });
+
+  it('keeps an owner-selected restriction on the admitted turn and the queued retry', async () => {
+    const f = fixture();
+    try {
+      const paired = { instance_id: 'owner', client_kind: 'webclient' } as WsClient;
+      const rpc = makeChatHandlers(f.deps)!.handlers;
+      const send = { session_id: 's', message: MESSAGE, picker_state: { current: 'self' }, submission_id: 'one' };
+      expect(await rpc['chat.sessions.list']({ limit: 10 }, paired)).toMatchObject({ read_only_send_available: true });
+      await expect(rpc['chat.send_read_only'](send, { ...paired, client_kind: 'cli' })).rejects.toMatchObject({ code: 'unauthorized' });
+      const first = await rpc['chat.send_read_only'](send, paired);
+      const settled = async (turn_id: string) => vi.waitFor(async () => {
+        const { turns } = await rpc['chat.turns.list']({ session_id: 's' }, paired);
+        expect(turns.find(turn => turn.turn_id === turn_id)).toMatchObject({ status: 'completed', read_only: true });
+      }, { timeout: 5_000 });
+      await settled(first.turn_id);
+      await expect(rpc['chat.send'](send, paired)).rejects.toThrow('different message');
+
+      f.resetModel();
+      const retry = { session_id: 's', turn_id: first.turn_id, submission_id: 'retry' };
+      const second = await rpc['chat.turn.retry'](retry, paired);
+      expect(second.turn_id).not.toBe(first.turn_id);
+      await expect(rpc['chat.turn.retry'](retry, paired)).resolves.toMatchObject({ turn_id: second.turn_id, disposition: 'replayed' });
+      await settled(second.turn_id);
+
+      expect(f.dispatched).toEqual(['mail.read', 'mail.read']);
+      expect(f.events.filter(event => event.kind === 'chat.plan_proposed')).toEqual([]);
+      const messages = await f.store.listMessages('s');
+      expect(messages.filter(message => message.role === 'user').map(message => ({
+        turn_id: message.turn_id, read_only: message.read_only,
+      }))).toEqual([first, second].map(accepted => ({ turn_id: accepted.turn_id, read_only: true })));
+      expect(messages.filter(message => message.role === 'assistant').at(-1)?.content)
+        .toContain('Here is where the Juniper handover stands.');
+
+      f.resetModel();
+      const regular = await rpc['chat.send']({ ...send, submission_id: 'ordinary' }, paired);
+      expect(regular).toMatchObject({ disposition: 'accepted' });
+      await vi.waitFor(() => {
+        expect(f.events.some(event => event.kind === 'chat.plan_proposed'
+          && (event as { tool?: string }).tool === 'work.create')).toBe(true);
+      }, { timeout: 5_000 });
     } finally { f.close(); }
   });
 

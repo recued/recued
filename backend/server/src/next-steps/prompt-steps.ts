@@ -8,7 +8,13 @@
  *
  *  D-405 slice 2 — one of the owner's core features the message asks about with none connected (ruling
  *  P2): no mailbox, no calendar, no file source. A feature asked about comes first: with none connected,
- *  the request cannot be done at all, whatever thing it names. */
+ *  the request cannot be done at all, whatever thing it names.
+ *
+ *  D-410 slice 4b — a message about answering the owner's customers gets "Get Reply Desk" (§17.3; ruling 13):
+ *  the Reply Desk's pack, which ships the AI automation that answers customers' emails, offered as a pack a call
+ *  needed is (`createNeededPackOffers`: the owner's switch, certified publishers, never one installed, "Not now").
+ *  It comes after a feature (mail with no mailbox gets "Connect your mail" first) and before a thing. Installed, it
+ *  gets no hint: switching its automation on is the Set up page's line, never a chat hint (D-405 slice 5). */
 import {
   chatFixesOf,
   chatHintKeyOfFix,
@@ -66,6 +72,76 @@ export const featuresNamedBy = (message: string): ChatSetupFeature[] => {
   return named.sort((a, b) => a.at - b.at).map((entry) => entry.feature);
 };
 
+/** D-410 slice 4b — the pack the Reply Desk hint offers, as `<publisher>.<pack>`: it ships the AI automation that
+ *  answers customers' emails (`answer-customer-support-mail`). */
+export const REPLY_DESK_PACK = 'recued-core.customer-support-reply-desk';
+
+/** D-410 slice 4b — the words of a message about answering the owner's customers:
+ *  - a word of answering, then a customer after at most five words that lead to whom ("to", "my", "all of our"):
+ *    "answer my customers", "respond to all of our new clients", "reply to the buyer's complaint";
+ *  - with a word of working them anywhere (answering, handling, automating): a customer's mail named ("customer
+ *    emails", "client questions"), mail from a customer ("emails from my customers"), or the owner's own support
+ *    ("our customer support", "customer support tickets", "automate customer service").
+ *  ⛔ "Customer support" and "customer service" name a desk, never a customer, and the owner is often the customer of
+ *  one ("reply to customer support about my broken phone", "the customer service number for my bank"): a desk counts
+ *  only as the owner's, after "my" or "our", before its mail, or with a word of handling or automating it. Never a
+ *  customer who answers ("did my customer reply", "replies from my clients"), nor mail to customers ("email my
+ *  customers about the sale"). */
+const CUSTOMER_WORDS = new Set(['customer', 'customers', 'client', 'clients', 'buyer', 'buyers', 'shopper', 'shoppers']);
+const ANSWER_WORDS = new Set(['answer', 'answers', 'answered', 'answering', 'reply', 'replies', 'replied', 'replying',
+  'respond', 'responds', 'responded', 'responding', 'auto-reply', 'auto-replies', 'autoreply', 'autoreplies']);
+/** The words between an answer and whom it answers. */
+const TO_WHOM_WORDS = new Set(['to', 'my', 'our', 'the', 'a', 'an', 'all', 'every', 'each', 'this', 'that', 'these', 'those',
+  'of', 'for', 'any', 'new', 'more']);
+const CUSTOMER_MAIL_WORDS = new Set(['email', 'emails', 'e-mail', 'e-mails', 'mail', 'message', 'messages', 'question', 'questions',
+  'enquiry', 'enquiries', 'inquiry', 'inquiries', 'request', 'requests', 'ticket', 'tickets', 'complaint', 'complaints']);
+const CUSTOMER_DESK_WORDS = new Set(['support', 'service', 'services', 'care']);
+/** Handling a customer's mail, or handing it to something that does. */
+const HANDLING_WORDS = new Set(['response', 'responses', 'handle', 'handles', 'handled', 'handling',
+  'automate', 'automates', 'automated', 'automating', 'automation', 'automatically']);
+
+/** D-410 slice 4b — whether the message is about answering the owner's customers. */
+export const answersCustomers = (message: string): boolean => {
+  // A possessive is its noun: "customer's" is "customer" ("customers'" leaves its apostrophe out already).
+  const words = (message.toLowerCase().match(/[a-z0-9]+(?:['’-][a-z0-9]+)*/gu) ?? []).map((word) => word.replace(/['’]s$/u, ''));
+  /** A customer, not a desk ("customer support"). */
+  const customer = (at: number): boolean => CUSTOMER_WORDS.has(words[at] ?? '') && !CUSTOMER_DESK_WORDS.has(words[at + 1] ?? '');
+  /** A customer at `from`, or after at most `lead` words that lead to whom. */
+  const customerAt = (from: number, lead: number): boolean => {
+    for (let at = from; at < words.length && at <= from + lead; at += 1) {
+      if (customer(at)) return true;
+      if (!TO_WHOM_WORDS.has(words[at]!)) return false;
+    }
+    return false;
+  };
+  const handling = words.some((word) => HANDLING_WORDS.has(word));
+  const working = handling || words.some((word) => ANSWER_WORDS.has(word));
+  return words.some((word, i) => {
+    if (ANSWER_WORDS.has(word)) return customerAt(i + 1, 5);
+    if (!working) return false;
+    const next = words[i + 1] ?? '';
+    if (CUSTOMER_WORDS.has(word) && CUSTOMER_DESK_WORDS.has(next)) {
+      // The owner's own desk only.
+      return ['my', 'our'].includes(words[i - 1] ?? '') || CUSTOMER_MAIL_WORDS.has(words[i + 2] ?? '') || handling;
+    }
+    if (customer(i)) return CUSTOMER_MAIL_WORDS.has(next);
+    return CUSTOMER_MAIL_WORDS.has(word) && next === 'from' && customerAt(i + 2, 2);
+  });
+};
+
+/** D-410 slice 4b — what the model reads with the Reply Desk's offer: what the pack does, the link as the owner sees
+ *  it, the request done first as it would be without the line, then one sentence of the model's own, to the owner.
+ *  ⛔ The model borrows the words of what it is told to say, so they must be right in the owner's ears. Live, "then say
+ *  this in one sentence" had it paste the whole line into its answer ("the owner's customers" and all), and "that the
+ *  link under your answer gets it" came back to the owner word for word: "the link below" is right either way. The
+ *  pack's name is the publisher's, as the catalogue holds it. */
+export const replyDeskStepSentence = (name: string): string =>
+  `The pack "${name}" is not installed: its AI automation answers emails from the owner's customers, and starts by `
+  + `asking the owner before every reply. In the app, the link "Get ${name}" under your answer gets it. Do what they `
+  + 'asked first, just as you would without this note. Then add one sentence of your own, to them: that this pack can '
+  + 'answer such emails for them, and that the link below gets it. Never say it is installed or switched on until it '
+  + 'is.';
+
 /** What a feature with none connected means for the request, in the model's words (the owner is "the
  *  owner", never "you"), and where on the Connections page one is connected (the page's own lane names).
  *  ⛔ Every server has its own calendar (`local`), which Recued writes events to: what is missing is the
@@ -114,6 +190,10 @@ export interface PromptSetupDeps {
   /** D-405 slice 3 — whether the owner said "Not now" to this hint. A thing's or a pack's comes through
    *  the search, which leaves it out already; a feature's is asked here. */
   readonly hidden?: (key: string) => boolean;
+  /** D-410 slice 4b — the Reply Desk's offer ({@link REPLY_DESK_PACK}), as a pack a call needed is offered: none
+   *  while the owner's switch is off, the pack is installed, the marketplace does not list it, or the owner said
+   *  "Not now" to it. Absent: no Reply Desk hint. */
+  readonly replyDeskOffer?: () => Promise<InstallOffer | null>;
 }
 
 /** D-405 slice 2 — the first core feature the message asks about that has none connected. */
@@ -130,12 +210,21 @@ const featureSetupStep = async (message: string, deps: PromptSetupDeps): Promise
   return null;
 };
 
+/** D-410 slice 4b — "Get Reply Desk", for a message about answering the owner's customers. */
+const replyDeskSetupStep = async (message: string, deps: PromptSetupDeps): Promise<PromptSetupStep | null> => {
+  if (deps.replyDeskOffer === undefined || !answersCustomers(message)) return null;
+  const offer = await deps.replyDeskOffer();
+  return offer === null ? null : { fixes: [], offers: [offer], line: replyDeskStepSentence(offer.name), key: chatHintKeyOfOffer(offer) };
+};
+
 /** The setup step the owner's message names, or null: none named, not about the owner's own things,
  *  a search the owner's switch refused, or nothing to set up (they have it, and it has readings). */
 export const promptSetupStep = async (message: string, deps: PromptSetupDeps): Promise<PromptSetupStep | null> => {
   if (!OWN_WORD_RE.test(message)) return null;
   const feature = await featureSetupStep(message, deps);
   if (feature !== null) return feature;
+  const desk = await replyDeskSetupStep(message, deps);
+  if (desk !== null) return desk;
   const read = message.replace(/[A-Za-z]+/gu, (word) => READING_FORMS[word.toLowerCase()] ?? word);
   const named = typesNamedBy(read, deps.types())[0];
   if (named === undefined) return null;

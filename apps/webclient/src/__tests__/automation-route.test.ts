@@ -20,6 +20,7 @@ import type {
 import {
   encodeMcpResourceUri,
   MCP_RESOURCE_POLL_SOURCE_ID,
+  RpcError,
 } from '@recued/contracts';
 
 // The Add picker mounts inert on the fake document, so its search is read off
@@ -547,13 +548,15 @@ describe('Automation route — rendering', () => {
         schedules: [schedule({
           mode: 'one_shot',
           run_at: NOW + 60_000,
+          next_run_at: NOW + 60_000,
           cron_expression: '17 4 9 12 *',
         })],
       }),
     });
     await rig.route.whenLoaded();
 
-    expect(rig.host.innerHTML).toContain('Once —');
+    expect(rig.host.innerHTML).toContain('Runs once');
+    expect(rig.host.innerHTML).toContain('Next run');
     expect(rig.host.innerHTML).not.toContain('17 4 9 12 *');
 
     clickAction(rig.host, 'detail:schedule', 'sch_1');
@@ -1183,7 +1186,7 @@ describe('Automation route — D-319 §5.4: one list, by recipe then dish', () =
     expect(html).toContain('Shop parcels watch</a> <span class="automation-recipe-summary">· 1 on · 1 off</span>');
 
     const work = lineOf(html, 'dsh_work');
-    expect(work).toContain('<span class="automation-dish-name">Work mailbox</span>');
+    expect(work).toContain('>Work mailbox<');
     expect(work).toContain('<span class="automation-dish-main">Main</span>');
     expect(work).toContain(`${AUTOMATION_ROUTE_ROW_ATTR}="schedule:sch_work"`);
     expect(work).not.toContain('event_trigger:t-home');
@@ -1193,7 +1196,7 @@ describe('Automation route — D-319 §5.4: one list, by recipe then dish', () =
     expect(invoices).not.toContain('automation-dish-name');
     expect(invoices).toContain('automation-dish-dot--on');
     expect(invoices).not.toContain('automation-dish-main');
-    expect(html).toContain('>Invoice intake</a></h3>');
+    expect(html).toContain('>Invoice intake</a>');
   });
 
   it('a dish’s switch on the list is the dish’s own: it writes the dish', async () => {
@@ -1969,6 +1972,27 @@ describe('Automation route — mutations', () => {
     expect(rig.route.getMutationErrors()).toEqual({});
   });
 
+  it('D-410 ruling 17 — a change the owner cancelled in the warning before it says nothing; another failure still does', async () => {
+    const triggersUpdateCaller = vi.fn<TriggersUpdateCaller>()
+      .mockRejectedValueOnce(new RpcError('aborted', 'Nothing was changed.'))
+      .mockRejectedValueOnce(new RpcError('internal', 'The trigger store is down.'));
+    const rig = mountRoute({ initialSection: 'triggers', triggersUpdateCaller });
+    await rig.route.whenLoaded();
+
+    clickAction(rig.host, 'toggle:event_trigger:on', 't-1');
+    await flush();
+    expect(triggersUpdateCaller).toHaveBeenCalledTimes(1);
+    expect(rig.route.getMutationErrors()).toEqual({});
+    expect(rig.host.innerHTML).not.toContain(`${AUTOMATION_ROUTE_ERROR_ATTR}="event_trigger:mutation"`);
+    expect(rig.host.innerHTML).not.toContain('Cancelled.');
+
+    clickAction(rig.host, 'toggle:event_trigger:on', 't-1');
+    await flush();
+    expect(triggersUpdateCaller).toHaveBeenCalledTimes(2);
+    expect(Object.keys(rig.route.getMutationErrors())).toHaveLength(1);
+    expect(rig.host.innerHTML).toContain(`${AUTOMATION_ROUTE_ERROR_ATTR}="event_trigger:mutation" role="alert"`);
+  });
+
   it('ignores clicks on a rule whose mutation is already in flight', async () => {
     let resolveUpdate: (() => void) | undefined;
     const schedulesUpdateCaller = vi.fn<SchedulesUpdateCaller>(
@@ -1998,7 +2022,7 @@ describe('Automation route — mutations', () => {
       ),
     );
     expect(rig.host.innerHTML).toContain(
-      'class="automation-filter" inert aria-disabled="true"',
+      'class="automation-schedule-filter" inert aria-disabled="true"',
     );
     expect(rig.route.hasInFlightWork()).toBe(true);
     expect(rig.route.inFlightWorkPrompt()).toBe(
@@ -2017,7 +2041,7 @@ describe('Automation route — mutations', () => {
     resolveUpdate?.();
     await flush();
     expect(rig.host.innerHTML).not.toContain(
-      'class="automation-filter" inert aria-disabled="true"',
+      'class="automation-schedule-filter" inert aria-disabled="true"',
     );
     expect(rig.route.hasInFlightWork()).toBe(false);
     expect(rig.route.inFlightWorkPrompt()).toBeNull();

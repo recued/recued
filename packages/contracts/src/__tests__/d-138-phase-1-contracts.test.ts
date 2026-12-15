@@ -483,9 +483,14 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
     for (const m of [
       ...CONTACT_MERGE_RPC_METHODS,
       'contact.search.local',
+      'contact.recipient_groups.list',
+      'contact.recipient_groups.get',
+      'contact.recipient_groups.save',
+      'contact.recipient_groups.delete',
       'collection.file.document.search',
       'collection.file.document.result',
       'collection.calendar.event.get',
+      'collection.calendar.event.needs_reply',
       'collection.calendar.event.destinations',
       'collection.calendar.event.create',
       'collection.calendar.event.respond',
@@ -597,25 +602,35 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
     expect([...MCP_RESERVED_RPC_PREFIXES].sort()).toEqual([
       // D-175 P5 — account ↔ server binding (operator / local-UI only).
       'account.',
+      // D-410 slice 4a — an AI automation's cases: read, taken over and handed back by the owner alone.
+      'ai_automation.',
       // Reactive-substrate slice 1 — automation rules (schedules /
       // event-triggers / auto-run arm-disarm) are owner-surface
       // autonomous-execution policy.
       'auto_run.',
+      // The owner's controls for a particular CRM deal (its automation pauses).
+      'automation.deal_pauses.',
       // Fixture rehearsals and the reviewed configuration writes they lead to
       // are the paired owner's.
       'automation.rehearsal.',
+      'automation.trace.',
       'bridge.',
       // D-214 — owner-only explicit execution feedback.
       'chat.deliveries.',
       'chat.delivery.',
+      'chat.draft.',
+      'chat.egress.',
       'chat.execution.',
       'chat.inbound_token.',
       'chat.messages.',
       'chat.messenger.',
+      'chat.plan.request_revision',
       // Paired-client schedule controls; model tools use governed schedule.* handlers.
       'chat.schedule.',
       'chat.schedules.',
+      'chat.send_revision',
       'chat.session.branch',
+      'chat.session.changes',
       'chat.turn.',
       'chat.turns.',
       // D-182 §7.2 — cli reachability grid rpc (owner-only; authors a
@@ -625,15 +640,24 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       'collection.calendar.enrollManagedOAuth',
       // Direct event reads and edits belong to the paired owner UI.
       'collection.calendar.event.',
+      'collection.calendar.feed.',
       'collection.connection.',
       'collection.contract.',
       'collection.file.document.',
+      // Changing a watched folder's path (c7ce632b9f): where Recued reads the owner's files from is the owner's to change.
+      'collection.file.folder_path.',
       'collection.hostname.',
       // D-318 step 1 — the email chat door's chat mailbox is the owner's door setting.
       'collection.mail.chat_door.',
+      'collection.mail.checker_pin.',
       'collection.mail.conversation.',
       'collection.mail.enrollManagedOAuth',
+      // D-413 slice 2 — pausing a mailbox's first read is the owner's.
+      'collection.mail.first_read.',
+      // D-413 slice 3 — counting a mailbox's older mail and moving its start back are the owner's.
+      'collection.mail.history.',
       'collection.mail.message.',
+      'collection.mail.sync_watch.',
       'collection.operation.',
       'contact.alias.',
       'contact.identity.',
@@ -643,8 +667,12 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       // make on your behalf. An agent may READ the graph (subject to the
       // `data.contact` collection grant); it may not decide who is IN it.
       'contact.import.',
+      'contact.mail_automation.',
       'contact.merge.',
+      'contact.recipient_groups.',
       'contact.search.',
+      // D-410 slice 12a — only the owner takes a person off the stop list; no agent changes it.
+      'contact.stop_list.',
       // Grant-foundation slice 3 (D-187 amendment) — the unified (contract × grant)
       // matrix CRUD (operator-only; an agent must never self-widen its grants).
       'contract.grant.',
@@ -659,6 +687,8 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       // a57f7304e — the owner's retained-file chooser (not this arc's; the
       // ratchet simply had not been updated with the const).
       'data.file.attachments.',
+      'data.file.download_links.',
+      'data.file.versions.text',
       // Saved Data views are owner navigation settings, outside agent capabilities.
       'data_views.',
       // R27 delta-B — user-initiated DDNS pause/resume (`ddns.setEnabled` /
@@ -667,6 +697,7 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       'ddns.',
       // D-259 — standing-work CRUD remains owner-only; MCP gets only the
       // same-token attended-run recued_stopRecipe capability.
+      'dish_groups.',
       'dishes.',
       // D-181 slice 4 — the `execution.*` live-control surface (owner-only;
       // kill/cancel/promote a running heavy op + the active-list reads).
@@ -683,6 +714,7 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       // posture).
       'key.',
       'kitchen.',
+      'mail.compose.',
       // D-261 — the owner's pre-approval control plane. A model may REQUEST a
       // reviewed future execution through the governed `core.preapproval.request`
       // kernel op and manage its own saved drafts through the `core.mail.draft.*`
@@ -770,6 +802,24 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       // D-201 Slice 1 — ingress/credential lifecycle is owner control-plane
       // state; future webhook profile surfaces inherit this reservation.
       'webhook.',
+      'work_entity.note.files.',
+      'work_entity.note.markdown_import.',
+      'work_entity.note.procedures.acknowledgments.',
+      'work_entity.note.share.',
+      'work_entity.note.task_tracking.',
+      'work_entity.project.closeout.',
+      'work_entity.project.date_plan.',
+      'work_entity.project.files.',
+      'work_entity.project.replan.',
+      'work_entity.project.time.',
+      'work_entity.project.work_hold.',
+      'work_entity.task.checklist.',
+      'work_entity.task.deadlines.',
+      'work_entity.task.handoff.',
+      // Todoist task titles awaiting the owner's review (`work_entity.task.pending_title.*`, e6c0a1d069).
+      'work_entity.task.pending_title.',
+      'work_entity.task.time.',
+      'work_entity.task.updates.',
       'yours.',
     ]);
   });

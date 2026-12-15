@@ -160,6 +160,7 @@ export interface InboxItem {
     mime_type: string;
     size: number;
     scan_status: ReceptionInboxScanStatus;
+    selection_revision?: string;
   };
   /** Human-readable summary of what approve will do (e.g. "Create a
    *  commitment", "Add a contact"). */

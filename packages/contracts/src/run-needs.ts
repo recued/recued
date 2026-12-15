@@ -13,6 +13,8 @@
  *  projection drops it (`run-result-agent-projection.ts`), so what chat and MCP
  *  read of a run is unchanged. */
 
+import type { OpTermRefusal } from './op-term-checks.js';
+
 /** A connection a step signed in through, which was not set up or was turned
  *  down. */
 export type RunConnectionNeed = {
@@ -89,7 +91,20 @@ export type RunBrowserNeed = {
   /** The one other browser connected now, when there is exactly one: the browser to offer instead. */
   instead?: { browser_id: string; name: string };
 };
-export type RunNeed = RunConnectionNeed | RunProgramNeed | RunSwitchNeed | RunBrowserNeed;
+/** D-410 slice 1c — a call the gate refused because it contradicts the record it settles: the wrong payee, more
+ *  than is due, settled already, a condition the record fails (§3.4, 11 and 12). Its way back is the record, never the
+ *  call: the owner fixes the record, in Data or in the vendor's app, then runs again, and the check reads the record
+ *  fresh (§17.1). Read from the refusal's carrier (`details.refusal`), never its message. */
+export type RunRecordNeed = {
+  kind: 'record';
+  step_id: string;
+  refusal: OpTermRefusal;
+  /** The pack whose operation was refused, for its page and the record's link. */
+  pack_slug?: string;
+  /** The pack's name. */
+  label?: string;
+};
+export type RunNeed = RunConnectionNeed | RunProgramNeed | RunSwitchNeed | RunBrowserNeed | RunRecordNeed;
 
 /** What the catalog gateway attaches to a cli operation it refused because it is switched
  *  off for the owner (`cli_reachability_disabled`), and the engine keeps in the step error's

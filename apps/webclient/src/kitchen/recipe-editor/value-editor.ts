@@ -1,7 +1,15 @@
 import type { ParamDef } from '@recued/transforms';
 
 export interface FieldDraft { text: string; error: string }
-export interface ReferenceChoice { value: string; label: string }
+export interface ReferenceGroup {
+  label: string;
+  optionPrefix?: string;
+  choices: { value: string; label: string }[];
+}
+export const REFERENCE_PICKER_LABEL = 'Point at something else…';
+export const valueEditorRows = (text: string, availableRows = 8): number =>
+  Math.max(2, text.split('\n', Math.max(8, availableRows)).length);
+
 const isReference = (value: unknown): value is string => typeof value === 'string' && /\{\{[^}]+\}\}/.test(value);
 const editorType = (value: unknown, schema?: ParamDef): string => schema?.type
   ?? (value === null || value === undefined || isReference(value) ? 'any' : Array.isArray(value) ? 'array' : typeof value);
@@ -44,10 +52,10 @@ export const createValueEditor = (options: {
   value: unknown;
   schema?: ParamDef;
   draft?: FieldDraft;
-  references?: () => ReferenceChoice[];
+  references?: () => ReferenceGroup[];
   change(value: unknown, draft?: FieldDraft): void;
   chooseReference(value: string): void;
-}): HTMLElement => {
+}): { element: HTMLElement; referenceSelect?: HTMLSelectElement } => {
   const { document: doc, value, schema } = options;
   const host = doc.createElement('div');
   host.className = 'recipe-editor-value';
@@ -97,7 +105,7 @@ export const createValueEditor = (options: {
     const structured = !isRef && (type === 'array' || type === 'object' || type === 'any');
     if (structured || text.length > 100 || text.includes('\n')) {
       const area = doc.createElement('textarea');
-      area.rows = Math.min(8, Math.max(2, text.split('\n').length));
+      area.rows = valueEditorRows(text);
       input = area;
     } else {
       const field = doc.createElement('input');
@@ -116,31 +124,34 @@ export const createValueEditor = (options: {
   if (options.draft) input.setAttribute('aria-invalid', 'true');
   host.appendChild(input);
   host.appendChild(error);
-  if (options.references) {
-    const picker = doc.createElement('select');
-    picker.className = 'recipe-editor-reference-picker';
-    picker.setAttribute('aria-label', `Use a reference for ${options.label}`);
-    picker.setAttribute('data-recued-recipe-reference', options.fieldKey);
-    const placeholder = doc.createElement('option');
-    placeholder.value = '';
-    placeholder.textContent = 'Point at something else…';
-    picker.appendChild(placeholder);
-    // Populate only when used: hundreds of fields must not each mount hundreds of options.
-    const populate = (): void => {
-      while (picker.children.length > 1) picker.removeChild(picker.children[1]!);
-      for (const choice of options.references?.() ?? []) {
+  const references = options.references;
+  if (!references) return { element: host };
+
+  const picker = doc.createElement('select');
+  picker.className = 'recipe-editor-reference-picker';
+  picker.setAttribute('aria-label', `Use a reference for ${options.label}`);
+  picker.setAttribute('data-recued-recipe-reference', options.fieldKey);
+  const placeholder = doc.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = REFERENCE_PICKER_LABEL;
+  picker.appendChild(placeholder);
+  // Populate only when used: hundreds of fields must not each mount hundreds of options.
+  const populate = (): void => {
+    while (picker.children.length > 1) picker.removeChild(picker.children[1]!);
+    for (const { choices, optionPrefix = '' } of references()) {
+      for (const choice of choices) {
         const option = doc.createElement('option');
         option.value = choice.value;
-        option.textContent = choice.label;
+        option.textContent = optionPrefix + choice.label;
         picker.appendChild(option);
       }
-    };
-    picker.addEventListener('focus', populate);
-    picker.addEventListener('pointerdown', populate);
-    picker.addEventListener('change', () => {
-      if (picker.value) options.chooseReference(picker.value);
-    });
-    host.appendChild(picker);
-  }
-  return host;
+    }
+  };
+  picker.addEventListener('focus', populate);
+  picker.addEventListener('pointerdown', populate);
+  picker.addEventListener('change', () => {
+    if (picker.value) options.chooseReference(picker.value);
+  });
+  host.appendChild(picker);
+  return { element: host, referenceSelect: picker };
 };

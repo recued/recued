@@ -60,6 +60,56 @@ const harness = (answer: DispatchOutcome | ((request: DispatchRequest) => Dispat
 };
 
 describe('browser read continuation arguments', () => {
+  it('shows observed selectors for named groups in a complete outline', async () => {
+    const html = '<main><h1>Catalog</h1><ul id="products" aria-label="Products"><li>Adze</li></ul>'
+      + '<section id="stock" aria-label="Stock"><p>In stock</p></section>'
+      + '<ul id="duplicate" aria-label="Current records"><li>Row A</li></ul>'
+      + '<ul id="duplicate" aria-label="Archived records"><li>Row B</li></ul>'
+      + '<section id="hidden-peer" aria-label="Unavailable" data-recued-id-unaddressable><p>Unknown</p></section></main>';
+    const { inspect } = harness(page(html));
+    const { result } = await inspect({ page: PAGE, form: 'outline' });
+    expect(result).toMatchObject({ complete: true });
+    expect(result?.outline).toContain('[List "Products"] [selector: "#products"]\n- Adze');
+    expect(result?.outline).toContain('[region "Stock"] [selector: "#stock"]\nIn stock');
+    expect(result?.outline).not.toContain('#duplicate');
+    expect(result?.outline).not.toContain('#hidden-peer');
+    const text = (await inspect({ page: PAGE, form: 'text' })).result?.text;
+    expect(text).not.toContain('#products');
+    expect(text).not.toContain('#stock');
+  });
+
+  it('keeps independent rendered labels separate in a selected SVG group', async () => {
+    const markup = '<g data-recued-scoped-svg-group><text>Value: 21.<tspan>0\u00a0°C</tspan></text>'
+      + '<g><text>Mean: 18.5 °C</text></g></g>';
+    const { inspect } = harness(page(markup));
+    const observed = (await inspect({ page: PAGE, selector: '#point', form: 'text' })).result;
+    expect(observed).toMatchObject({
+      text: 'Value: 21.0\u00a0°C\nMean: 18.5 °C\n(End of the selected element.)',
+      complete: true,
+      read_state: { scope: { kind: 'element', selector: '#point', form: 'text' } },
+    });
+  });
+
+  it('returns visible button text when the read selects that button', async () => {
+    const native = '<button ref="e1" aria-label="Show retention policy">How long are <span>copies kept?</span></button>';
+    const custom = '<div role="button" ref="e2" aria-label="Show notices policy">Where are notices sent?</div>';
+    const body = '<section>' + native + custom + '<p>The agreement applies to each account.</p></section>';
+    const captures = new Map([['#native', native], ['#custom', custom], ['#container', body]]);
+    const { inspect } = harness(request => page(captures.get(String(request.args.selector)) ?? body));
+
+    for (const [selector, expected] of [['#native', 'How long are copies kept?'], ['#custom', 'Where are notices sent?']]) {
+      const observed = (await inspect({ page: PAGE, selector, form: 'text' })).result;
+      expect(observed).toMatchObject({
+        text: expected + '\n(End of the selected element.)',
+        complete: true,
+        read_state: { scope: { kind: 'element', selector, form: 'text' } },
+      });
+    }
+
+    const region = (await inspect({ page: PAGE, selector: '#container', form: 'text' })).result;
+    expect(region?.text).toBe('The agreement applies to each account.\n(End of the selected element.)');
+  });
+
   it('continues an element in its own line space without widening to the full page', async () => {
     const html = '<section id="part"><h2>Selected</h2>' + Array.from({ length: 6 }, (_, i) => `<p>Region ${i}: ${'x'.repeat(40)}</p>`).join('')
       + '<p>REGION_TAIL</p></section>';
@@ -80,6 +130,199 @@ describe('browser read continuation arguments', () => {
     const batch = await run('dom-act', { page: PAGE, steps: [first.next_step] }) as { tabs: Array<{ reads: Array<Record<string, unknown>> }> };
     expect(batch.tabs[0]!.reads[0]).toMatchObject({ read_state: { scope: { kind: 'element', selector: '#part' } } });
     expect(String(batch.tabs[0]!.reads[0]!.outline)).not.toContain('OUTSIDE_ONLY');
+  });
+
+  it('includes later sections in a scoped opening and keeps folded sections in that scope', async () => {
+    const history = Array.from({ length: 145 }, (_, i) => `<p>Archived item ${i + 1}. ${'Earlier service details. '.repeat(10)}</p>`).join('');
+    const panel = '<section id="panel"><p><a ref="e1" href="#history">History</a></p><h2 id="history">Case history</h2>'
+      + history + '<h2>Current case</h2><p>Review code CASE-0148</p></section>';
+    const { inspect, requests } = harness(request => page(request.args.selector === '#panel' ? panel : '<p>OUTSIDE_ONLY</p>'));
+    const result = (await inspect({ page: PAGE, selector: '#panel', form: 'outline', chars: 4000 })).result!;
+    expect(result).toMatchObject({ complete: false, next: 3, next_read: { page: PAGE, selector: '#panel', from: 3 },
+      next_step: { do: 'read', selector: '#panel', from: 3 }, read_state: { scope: { kind: 'element', selector: '#panel' } },
+      read_ranges: [{ from: 1, to: 2 }, { from: 148, to: 149 }] });
+    expect(result.outline).toContain('History [section, read(from: 2)]');
+    expect(result.outline).toContain('## Case history [section, read(from: 2)]');
+    expect(result.outline).toContain('## Current case\nReview code CASE-0148');
+    expect(result.outline).not.toContain('Archived item 1.');
+    expect(result.outline).not.toContain('OUTSIDE_ONLY');
+    expect(result.section_read_links).toBeUndefined();
+
+    const continued = (await inspect(result.next_read as Record<string, unknown>)).result!;
+    expect(continued.outline).toContain('Archived item 1.');
+    expect(continued.outline).not.toContain('OUTSIDE_ONLY');
+    expect(requests.map(request => request.args.selector)).toEqual(['#panel', '#panel']);
+  });
+
+  it('includes later complete sections in the opening outline and continues at the first omitted line', async () => {
+    const details = Array.from({ length: 160 }, (_, i) => `<p>Detail ${i}. ${'Long paragraph content. '.repeat(10)}</p>`).join('');
+    const html = '<main><h1>Guide</h1><p><a ref="e1" href="#Bulk">Bulk</a> and <a ref="e2" href="#Resources">Resources</a>.</p>'
+      + '<h2 id="Bulk">Bulk</h2>' + details
+      + '<h2 id="Resources">Resources</h2><ul><li><a ref="e3" href="/first">First resource</a></li>'
+      + '<li><a ref="e4" href="/last">Last resource</a></li></ul></main>';
+    const { inspect } = harness(page(html));
+    const result = (await inspect({ page: PAGE, form: 'outline' })).result!;
+    expect(result).toMatchObject({ complete: false, next: 4, next_read: { page: PAGE, from: 4 },
+      read_ranges: [{ from: 1, to: 3 }, { from: 164, to: 166 }] });
+    expect(result.outline).toContain('## Bulk [read section](read:#Bulk)');
+    expect(result.outline).toContain('Resources [section, lines 164-166]');
+    expect(result.outline).toContain('## Resources\n- [link: First resource](e3)\n- [link: Last resource](e4)');
+    expect(result.outline).not.toContain('Detail 0.');
+
+    const continued = (await inspect({ ...(result.next_read as Record<string, unknown>), form: 'outline' })).result!;
+    expect(continued.outline).toContain('Detail 0.');
+  });
+
+  it('expands a folded first heading when a scoped read explicitly starts at line one', async () => {
+    const archive = Array.from({ length: 70 }, (_, i) => `<p>Archived item ${i + 1}. ${'Service history. '.repeat(10)}</p>`).join('');
+    const panel = '<section id="panel"><h2>Case history</h2>' + archive
+      + '<h2>Current case</h2><p>Review code CASE-3145</p></section>';
+    const { inspect } = harness(request => page(request.args.selector === '#panel' ? panel : '<p>OUTSIDE_ONLY</p>'));
+    const scope = { page: PAGE, selector: '#panel', form: 'outline', chars: 2000 };
+    const opening = (await inspect(scope)).result!;
+    expect(opening.outline).toContain('## Case history [section, read(from: 1)]');
+    expect(opening.outline).toContain('Review code CASE-3145');
+    expect(opening.outline).not.toContain('Archived item 1.');
+
+    const expanded = (await inspect({ ...scope, from: 1 })).result!;
+    expect(expanded.outline).toContain('## Case history\nArchived item 1.');
+    expect(expanded.outline).not.toContain('OUTSIDE_ONLY');
+    expect(expanded).toMatchObject({ next_read: { selector: '#panel', from: expect.any(Number) } });
+    expect(Number(expanded.next)).toBeGreaterThan(1);
+  });
+
+  it('shows a complete nested section inside a folded parent and preserves archive continuation', async () => {
+    const history = Array.from({ length: 145 }, (_, i) => `<p>Archived shipment ${i + 1}. ${'Earlier service details. '.repeat(12)}</p>`).join('');
+    const notes = Array.from({ length: 12 }, (_, i) => `<p>Pickup note ${i + 1}. Check the label with the dispatch team at the service desk.</p>`).join('');
+    const html = '<main><h1>Dispatch handbook</h1><p><a ref="e1" href="#shipments">Shipments</a> and '
+      + '<a ref="e2" href="#current">Current shipment</a></p><h2 id="shipments">Shipments</h2>'
+      + '<h3 id="archive">Previous shipments</h3>' + history
+      + '<h3 id="current">Current shipment</h3><p>Pickup code NS-6018</p>' + notes
+      + '<button ref="e3">Confirm pickup</button><h2>Service desk</h2><p>Open until eight.</p></main>';
+    const { inspect } = harness(page(html));
+    const scope = { page: PAGE, form: 'outline' };
+    const opening = (await inspect({ ...scope, chars: 4000 })).result!;
+    expect(opening.outline).toContain('Current shipment [section, lines 150-164]');
+    expect(opening.outline).toContain('[Shipments](read:#shipments)');
+    expect(opening.outline).toContain('### Current shipment\nPickup code NS-6018');
+    expect(opening.outline).toContain('Pickup note 12.');
+    expect(opening.outline).toContain('[button: Confirm pickup](e3)');
+    expect(opening.outline).not.toContain('Archived shipment 1.');
+    expect(opening).toMatchObject({ complete: false, next_read: { from: 5 },
+      read_ranges: [{ from: 1, to: 4 }, { from: 150, to: 166 }] });
+
+    const continued = (await inspect(opening.next_read as Record<string, unknown>)).result!;
+    expect(continued.outline).toContain('Archived shipment 1.');
+    const folded = (await inspect({ ...scope, chars: 500 })).result!;
+    expect(folded.outline).toContain('### Current shipment [read section](read:#current)');
+    expect(folded.outline).toContain('[button: Confirm pickup](e3)');
+    expect(folded.outline).not.toContain('Pickup code NS-6018');
+    expect(folded.outline).not.toContain('Pickup note');
+  });
+
+  it.each([
+    { layout: 'a labelled list', inline: false, next: 4, header: '[List "Open orders"] [list, read(selector: "#orders")]' },
+    { layout: 'inline item descriptions', inline: true, next: 3, header: '## Open orders [read section](read:#Open_orders)' },
+  ])('keeps the complete set of titles and controls for $layout', async ({ inline, next, header }) => {
+    const description = 'Status notes and review context for this order. '.repeat(8);
+    const numbers = Array.from({ length: 120 }, (_, i) => String(i + 1).padStart(3, '0'));
+    const items = numbers.map((number, i) => {
+      const link = `<a ref="e${2 * i + 1}" href="/orders/${number}">Order ${number}</a>`;
+      const button = `<button ref="e${2 * i + 2}"${i === 0 ? ' disabled' : ''}>Review ${number}</button>`;
+      return inline ? `<li><p>${link} <span>${description}</span> ${button}</p></li>`
+        : `<li>${link} ${button}<p>${description}</p></li>`;
+    }).join('');
+    const group = inline ? '<h2 id="Open_orders">Open orders</h2><ul>'
+      : '<ul id="orders" aria-label="Open orders">';
+    const html = `<main><h1>Orders</h1>${group}${items}</ul><h2>Pickup instructions</h2><p>Use door four.</p></main>`;
+    const { inspect } = harness(page(html));
+    const result = (await inspect({ page: PAGE, form: 'outline' })).result!;
+    const opening = String(result.outline);
+    expect(result).toMatchObject({ complete: false, next, next_read: { page: PAGE, from: next } });
+    expect(opening).toContain(header);
+    expect(opening).toContain('## Pickup instructions\nUse door four.');
+    expect([...opening.matchAll(/\[link: Order (\d{3})\]/g)].map(match => match[1])).toEqual(numbers);
+    expect([...opening.matchAll(/\[button: Review (\d{3})(?: disabled)?\]/g)].map(match => match[1])).toEqual(numbers);
+    expect(opening).toContain('[link: Order 001](e1) [button: Review 001 disabled](e2)');
+    expect(opening).not.toContain('Status notes');
+    if (inline) expect(result.read_ranges).toEqual([{ from: 1, to: 2 }, { from: 123, to: 124 }]);
+
+    const continued = (await inspect({ ...(result.next_read as Record<string, unknown>), form: 'outline' })).result!;
+    expect(continued.outline).toContain('Status notes');
+    const folded = (await inspect({ page: PAGE, form: 'outline', chars: 300 })).result!;
+    expect(folded.outline).toContain(header);
+    expect(folded.outline).toContain('Use door four.');
+    expect(folded.outline).not.toContain('[link: Order 001]');
+  });
+
+  it('keeps description terms and their controls together when values are compacted', async () => {
+    const description = 'Eligibility, dates, and account requirements for this rate. '.repeat(8);
+    const names = Array.from({ length: 120 }, (_, i) => String(i + 1).padStart(3, '0'));
+    const rates = names.map((name, i) => `<dt>Rate ${name}</dt><dd><p>${description}</p>`
+      + `<button ref="e${i + 2}">Use rate</button></dd>`).join('');
+    const html = '<main><h1>Shipping console</h1><dl aria-label="Delivery rates" id="rates">'
+      + `<dt>Unavailable</dt><dd><p>${description}</p></dd>`
+      + '<div><dt>Weekend</dt><dt>Holiday</dt><dd><button ref="e1">Use shared rate</button></dd>'
+      + `<dd><p>${description}</p></dd></div>${rates}</dl><h2>Service desk</h2><p>Use door four.</p></main>`;
+    const { inspect } = harness(page(html));
+    const result = (await inspect({ page: PAGE, form: 'outline' })).result!;
+    const outline = String(result.outline);
+    expect(outline).toContain('[List "Delivery rates"] [list, read(selector: "#rates")]');
+    expect(outline).toContain('Unavailable\n [value]\nWeekend\nHoliday\n [value]\n[button: Use shared rate](e1)\n [value]');
+    expect([...outline.matchAll(/Rate (\d{3})\n \[value\]\n\[button: Use rate\]\(e\d+\)/g)].map(match => match[1])).toEqual(names);
+    expect(outline).toContain('Use door four.');
+    expect(outline).not.toContain('Eligibility, dates');
+    const continued = (await inspect({ ...(result.next_read as Record<string, unknown>), form: 'outline' })).result!;
+    expect(continued.outline).toContain('Eligibility, dates');
+  });
+
+  it('uses a named region boundary to include the following section in the opening outline', async () => {
+    const details = Array.from({ length: 120 }, (_, i) => `<p>Archived request ${i}. ${'Long paragraph content. '.repeat(10)}</p>`).join('');
+    const html = '<main><h1>Requests</h1><div role="region" data-recued-labelledby-name="Previous requests" id="archive">'
+      + details + '</div><section aria-label="Current request"><p>Approval code RT-4052</p>'
+      + '<button ref="e1">Approve</button></section></main>';
+    const { inspect } = harness(page(html));
+    const result = (await inspect({ page: PAGE, form: 'outline' })).result!;
+    expect(result).toMatchObject({ complete: false, next: 3, next_read: { page: PAGE, from: 3 },
+      read_ranges: [{ from: 1, to: 2 }, { from: 123, to: 125 }] });
+    expect(result.outline).toContain('[region "Previous requests"] [region, read(selector: "#archive")]');
+    expect(result.outline).toContain('[region "Current request"]\nApproval code RT-4052\n[button: Approve](e1)');
+    expect(result.outline).not.toContain('Archived request 0.');
+    const continued = (await inspect({ ...(result.next_read as Record<string, unknown>), form: 'outline' })).result!;
+    expect(continued.outline).toContain('Archived request 0.');
+  });
+
+  it('uses fieldset legends to keep later form groups in the opening outline', async () => {
+    const history = Array.from({ length: 145 }, (_, i) => `<p>Archived routing ${i}. ${'Routing history. '.repeat(16)}</p>`).join('');
+    const html = '<main><h1>Routing desk</h1><form><fieldset id="archive">'
+      + '<legend>Previous routing history <button ref="e1" type="button">Help</button></legend>'
+      + history + '</fieldset><fieldset><legend>Current routing</legend><p>Routing code RT-4075</p>'
+      + '<button ref="e2" type="button">Verify route</button></fieldset></form></main>';
+    const { inspect } = harness(page(html));
+    const result = (await inspect({ page: PAGE, form: 'outline' })).result!;
+    expect(result).toMatchObject({ complete: false, next: 3, next_read: { page: PAGE, from: 3 },
+      read_ranges: [{ from: 1, to: 2 }, { from: 148, to: 150 }] });
+    expect(result.outline).toContain('Previous routing history [button type="button": Help](e1) [fieldset, read(selector: "#archive")]');
+    expect(result.outline).toContain('Current routing\nRouting code RT-4075');
+    expect(result.outline).not.toContain('Archived routing 0.');
+
+    const continued = (await inspect({ ...(result.next_read as Record<string, unknown>), form: 'outline' })).result!;
+    expect(continued.outline).toContain('Archived routing 0.');
+  });
+
+  it('keeps the current form and its controls visible after a long named form', async () => {
+    const history = Array.from({ length: 120 }, (_, i) => `<p>Previous request ${i + 1}. ${'Earlier request history. '.repeat(10)}</p>`).join('');
+    const html = '<main><h1>Request centre</h1><form id="archive" data-recued-landmark="form" data-recued-labelledby-name="Previous requests">'
+      + history + '</form><div role="form" aria-label="Current request" data-recued-landmark="form">'
+      + '<p>Dispatch code FM-7261</p><button ref="e1">Confirm request</button></div></main>';
+    const { inspect } = harness(page(html));
+    const opening = (await inspect({ page: PAGE, form: 'outline', chars: 4000 })).result!;
+    expect(opening.outline).toContain('[form "Previous requests"] [form, read(selector: "#archive")]');
+    expect(opening.outline).toContain('[form "Current request"]\nDispatch code FM-7261\n[button: Confirm request](e1)');
+    expect(opening.outline).not.toContain('Previous request 1.');
+
+    const continued = (await inspect(opening.next_read as Record<string, unknown>)).result!;
+    expect(continued.outline).toContain('Previous request 1.');
   });
 
   it('continues a partial text section with standalone arguments and a valid batch step', async () => {
@@ -249,7 +492,7 @@ describe('D-335 slice O — block and find answer from what was kept, without th
       'core.dom.inspect: from needs the page it reads: pass the page handle the outline answered',
       "core.dom.inspect: 'from' is a line number, such as 213",
       "core.dom.inspect: 'from' is a line number, such as 213",
-      "core.dom.inspect: 'form' is outline, text or html",
+      "core.dom.inspect: 'form' is outline, text, html or transcript",
     ]);
     expect(requests).toEqual([]);
   });
@@ -297,7 +540,7 @@ describe('D-335 slice P — the whole page, answered in parts, read on from the 
       + '<li><a ref="e2" href="/archive">File the signed copy.</a></li></ul><h2>Appendix</h2><p>Other material.</p>';
     let html = `<body>${intro}${filler}${section}</body>`;
     const { inspect, run, requests } = harness(() => page(html), createPageReadStore({ now: () => now }));
-    const opening = (await inspect({ page: PAGE, form: 'outline' })).result!;
+    const opening = (await inspect({ page: PAGE, form: 'outline', chars: 125 })).result!;
     expect(opening).toMatchObject({ complete: false, section_read_links: {
       tool: 'recued-core/act-on-web-page', args: { page: PAGE, steps: [{ do: 'read', find: '#id' }] },
     } });
@@ -546,6 +789,29 @@ describe('D-335 slice T — an action answers what changed on the page', () => {
     expect(requests.map(r => r.action)).toEqual(['inspect', 'click', 'reread']);
   });
 
+  it('includes later complete sections in a standalone click’s destination outline', async () => {
+    const history = Array.from({ length: 120 }, (_, i) => `<p>Log entry ${i}. ${'Earlier service details. '.repeat(10)}</p>`).join('');
+    const receipt = '<main><h1>Shipment receipt</h1><h2 id="log">Processing log</h2>' + history
+      + '<h2>Confirmation</h2><p>Receipt code SHIP-27A9</p></main>';
+    let moved = false;
+    const { inspect, run, requests } = harness(request => {
+      if (request.action === 'click') { moved = true; return clickAnswer('7:DOC2'); }
+      return moved ? ok({ page: '7:DOC2', url: 'https://example.org/receipt', title: 'Receipt', truncated: false, html: receipt })
+        : page('<main><button ref="e5">Confirm order</button></main>');
+    });
+    await inspect({ page: PAGE, form: 'outline' });
+    const answer = await run('dom-click', { page: PAGE, ref: 'e5' }) as { changes: string; page_observation: BrowserPageObservation };
+    expect(answer.page_observation).toMatchObject({ state: 'snapshot', page: '7:DOC2',
+      range: { from: 1, to: 2, total: 124, next: 3 } });
+    expect(answer.changes).toContain('selected sections');
+    expect(answer.changes).toContain('## Confirmation\nReceipt code SHIP-27A9');
+    expect(answer.changes).toContain('Read on with Inspect a web page, from 3.');
+    expect(answer.changes).not.toContain('Log entry 0.');
+    expect(requests.map(request => request.action)).toEqual(['inspect', 'click', 'reread']);
+    const continued = (await inspect({ page: '7:DOC2', form: 'outline', from: 3 })).result!;
+    expect(continued.outline).toContain('Log entry 0.');
+  });
+
   it('keeps loading and cut-source observations distinct from a complete settled field view', async () => {
     for (const loading of [true, false]) {
       const { run } = harness(request => request.action === 'click' ? clickAnswer()
@@ -555,6 +821,24 @@ describe('D-335 slice T — an action answers what changed on the page', () => {
       if (loading) expect(clicked.page_observation.field_evidence).toBeUndefined();
       else expect(clicked.page_observation.field_evidence).toMatchObject({ complete: false, incomplete: ['page_truncated'] });
     }
+  });
+
+  it('shows later confirmation from a large same-document update in the click response', async () => {
+    const shell = (log: string, receipt: string) => '<main><h1>Order status</h1><button ref="e5">Submit order</button>'
+      + '<h2 id="log">Activity log</h2>' + log + `<h2>Confirmation</h2><p>${receipt}</p></main>`;
+    let html = shell('<p>Waiting for submission.</p>', 'No order submitted.');
+    const { inspect, run, requests } = harness(request => request.action === 'click' ? clickAnswer() : page(html));
+    await inspect({ page: PAGE, form: 'outline' });
+    const log = Array.from({ length: 145 }, (_, i) => `<p>Activity ${i + 1}. ${'Earlier service details. '.repeat(10)}</p>`).join('');
+    html = shell(log, 'Receipt code SPA-72F4');
+
+    const answer = await run('dom-click', { page: PAGE, ref: 'e5' }) as { changes: string; page_observation: BrowserPageObservation };
+    expect(answer.changes).toContain('selected sections');
+    expect(answer.changes).toContain('## Confirmation\nReceipt code SPA-72F4');
+    expect(answer.changes.length).toBeLessThanOrEqual(PAGE_CHANGES_CHARS);
+    expect(answer.page_observation).toMatchObject({ state: 'changed', page: PAGE, loading: false,
+      range: { from: 1, to: 3, next: 4 }, changes: { added_total: 146, removed_total: 2, complete: false } });
+    expect(requests.map(request => request.action)).toEqual(['inspect', 'click', 'reread']);
   });
 
   it('a long change is cut, saying where to read on, and from reads on there from what was kept', async () => {

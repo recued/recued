@@ -254,13 +254,19 @@ export const isAiPaused = (
   now: number,
 ): boolean => {
   if (isServerPausedIn(db)) return true;
+  const until = aiPausedUntil(db);
+  return until !== null && now < until;
+};
+
+/** D-410 slice 4b — when Pause AI ends (Settings → AI / Models), as `isAiPaused` reads it; null when it was never set or
+ *  was resumed. A time already past is returned as it is. */
+export const aiPausedUntil = (db: Database.Database): number | null => {
   const row = db
     .prepare(
       `SELECT pause_background_ai_until FROM housekeeping_config WHERE id = 'singleton'`,
     )
     .get() as { pause_background_ai_until: number | null } | undefined;
-  if (!row || row.pause_background_ai_until === null) return false;
-  return now < row.pause_background_ai_until;
+  return row?.pause_background_ai_until ?? null;
 };
 
 /** Whether the user has enabled BYOK for background producers. When

@@ -6,6 +6,8 @@ import { stampZone, renderActionLabel, type IconName } from '@recued/ui-shared';
 import { reminderWallClockValue } from '../data/reminders-surface.js';
 import { renderSearchHighlights } from '../data/search-excerpt.js';
 import { promptSearchTimingText } from './prompt-search-timing.js';
+import { calendarEventContextHref } from '../calendar/event-context.js';
+import { calendarFollowUpIssueText, calendarFollowUpPromptStatus, calendarFollowUpTimingText } from './calendar-follow-up-prompt.js';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { serializeChatAnswerAddress, serializeChatPlanAddress, serializeChatSessionAddress } from '../shell/route.js';
@@ -303,14 +305,14 @@ export const mountPromptSchedulesPanel = (options: {
       const card = doc.createElement('article'); card.dataset.scheduleId = row.schedule_id;
       card.setAttribute('aria-label', row.title);
       const selectionBox = bulk?.checkbox(row); if (selectionBox) card.append(selectionBox);
-      const status = row.timed_pause ? row.timed_pause.until_at <= Date.now() ? 'Resuming…' : 'Paused' : row.enabled ? 'Active' : row.mode === 'one_shot' && row.last_run_at !== null ? 'No future runs' : 'Paused';
+      const status = row.calendar_follow_up ? calendarFollowUpPromptStatus(row) : row.timed_pause ? row.timed_pause.until_at <= Date.now() ? 'Resuming…' : 'Paused' : row.enabled ? 'Active' : row.mode === 'one_shot' && row.last_run_at !== null ? 'No future runs' : 'Paused';
       const cardHeading = doc.createElement('div'); cardHeading.className = 'prompt-schedule-heading';
       const badge = node('span', status); badge.className = 'prompt-schedule-status';
       badge.dataset.active = String(row.enabled);
       const title = node('h3', row.title); title.tabIndex = -1; title.dataset.promptFocus = row.schedule_id + ':heading';
       if (query.trim() && !options.selection) title.innerHTML = renderSearchHighlights(row.title, query);
       cardHeading.append(title, badge); card.append(cardHeading);
-      const when = row.mode === 'one_shot' ? format(row.run_at!, row.time_zone) : describePromptCron(row.cron_expression!);
+      const when = row.calendar_follow_up ? calendarFollowUpTimingText(row.calendar_follow_up) : row.mode === 'one_shot' ? format(row.run_at!, row.time_zone) : describePromptCron(row.cron_expression!);
       const cadence = node('p', `${when} · ${row.time_zone.replaceAll('_', ' ')}`); cadence.className = 'prompt-schedule-cadence';
       const request = node('p', row.prompt); request.className = 'prompt-schedule-request'; card.append(cadence, request);
       if (query.trim() && !options.selection) {
@@ -327,6 +329,11 @@ export const mountPromptSchedulesPanel = (options: {
       const lastStatus = outcome?.status ?? (row.last_status === 'completed' ? 'finished' : row.last_status);
       if (lastStatus) fact('Last run', `${outcomeLabels[lastStatus]}${row.last_run_at === null ? '' : ` · ${format(row.last_run_at, row.time_zone)}`}`);
       if (facts.childElementCount) card.append(facts);
+      if (row.calendar_issue) {
+        const note = node('p', calendarFollowUpIssueText(row.calendar_issue));
+        note.className = 'prompt-schedule-note prompt-schedule-outcome';
+        note.dataset.attention = String(row.calendar_issue !== 'event_cancelled'); card.append(note);
+      }
       if (row.scheduling_issue) {
         const note = node('p', 'Scheduling delayed. Recued could not confirm this run was queued and will check again while the schedule is active.');
         note.className = 'prompt-schedule-note prompt-schedule-outcome'; note.dataset.attention = 'true'; card.append(note);
@@ -352,6 +359,12 @@ export const mountPromptSchedulesPanel = (options: {
         : target?.message_id ? serializeChatAnswerAddress({ sessionId: row.session_id, messageId: target.message_id })
           : serializeChatSessionAddress({ sessionId: row.session_id });
       open.dataset.promptFocus = `${row.schedule_id}:open`; actions.append(open);
+      if (row.calendar_follow_up) {
+        const source = row.calendar_follow_up.event;
+        const event = node('a', 'Open calendar event');
+        event.href = calendarEventContextHref({ slug: source.slug, recordId: source.record_id });
+        event.dataset.promptFocus = row.schedule_id + ':event'; actions.append(event);
+      }
       if (!options.compact && !options.selection) {
         const details = node('a', 'Details'); details.href = promptScheduleHref(row.schedule_id); details.dataset.promptFocus = row.schedule_id + ':details';
         details.addEventListener('click', event => {
@@ -389,14 +402,15 @@ export const mountPromptSchedulesPanel = (options: {
       const action = (verb: 'pause' | 'resume' | 'remove', revision = row.revision) => { void mutate(async () => {
         await call(`chat.schedule.${verb}`, { schedule_id: row.schedule_id, expected_revision: revision });
       }); };
-      if (row.enabled || row.last_status === 'queued' || row.mode === 'recurring' || (row.run_at ?? 0) > Date.now()) {
-        const canPause = row.enabled || row.last_status === 'queued';
-        const toggle = button(actions, canPause ? 'Pause' : row.timed_pause ? 'Resume now' : 'Resume', () => action(canPause ? 'pause' : 'resume'), canPause ? undefined : 'play');
+      const canPause = row.enabled || row.last_status === 'queued';
+      const canResume = row.calendar_follow_up ? row.calendar_resume_available : row.mode === 'recurring' || (row.run_at ?? 0) > Date.now();
+      if (canPause || canResume) {
+        const toggle = button(actions, canPause ? 'Pause' : row.calendar_issue ? 'Check calendar and resume' : row.timed_pause ? 'Resume now' : 'Resume', () => action(canPause ? 'pause' : 'resume'), canPause ? undefined : 'play');
         toggle.dataset.promptFocus = `${row.schedule_id}:toggle`;
       }
       pauses.render(row, card, actions);
       button(actions, 'Edit', () => edit(row), 'rename').dataset.promptFocus = `${row.schedule_id}:edit`;
-      button(actions, 'Duplicate', () => edit(undefined, undefined, row), 'copy').dataset.promptFocus = `${row.schedule_id}:duplicate`;
+      if (!row.calendar_follow_up) button(actions, 'Duplicate', () => edit(undefined, undefined, row), 'copy').dataset.promptFocus = `${row.schedule_id}:duplicate`;
       const remove = button(actions, 'Remove', () => {
         confirming = { id: row.schedule_id, revision: row.revision }; render(`${row.schedule_id}:keep`);
       }, 'delete'); remove.dataset.promptFocus = `${row.schedule_id}:remove`; remove.className = 'prompt-schedule-remove';
@@ -514,7 +528,10 @@ export const mountPromptSchedulesPanel = (options: {
     if (copy) { const note = node('p', copy.mode === 'one_shot' ? 'Review this copy and choose a new date and time before creating its schedule.' : 'Review this copy before creating its schedule.'); note.className = 'prompt-schedule-note'; fields.append(note); }
     const help = node('p', 'Each schedule uses its own conversation and your current tool permissions. Actions that need your approval will still ask.'); help.className = 'prompt-schedule-note'; fields.append(help);
     if (row?.mode === 'recurring') fields.append(node('p', 'Changing the timing or timezone clears any skipped run.'));
-    const timingReview = doc.createElement('div'); timingReview.className = 'prompt-schedule-timing-review'; fields.append(timingReview);
+    const calendarPrompt = row?.calendar_follow_up;
+    if (calendarPrompt) fields.append(node('p', calendarFollowUpTimingText(calendarPrompt)));
+    const timingReview = doc.createElement('div'); timingReview.className = 'prompt-schedule-timing-review';
+    timingReview.hidden = Boolean(calendarPrompt); fields.append(timingReview);
     const timingFields = doc.createElement('div'); timingFields.className = 'prompt-schedule-timing-fields'; timingReview.append(timingFields);
     const mode = doc.createElement('select');
     for (const [value, label] of [['one_shot', 'Once'], ['recurring', 'Recurring']]) { const option = node('option', label!); option.value = value!; mode.append(option); }
@@ -601,7 +618,7 @@ export const mountPromptSchedulesPanel = (options: {
       monthDay.parentElement!.hidden = !recurring || frequency.value !== 'monthly'; monthHelp.hidden = monthDay.parentElement!.hidden;
       cron.parentElement!.hidden = !recurring || frequency.value !== 'custom'; cronHelp.hidden = cron.parentElement!.hidden;
       timezone.parentElement!.hidden = !recurring; if (!recurring) editorZonePicker?.close();
-      time.required = !recurring; clock.required = recurring && frequency.value !== 'custom';
+      time.required = !recurring && !calendarPrompt; clock.required = recurring && frequency.value !== 'custom';
       cron.required = recurring && frequency.value === 'custom'; timezone.required = recurring;
       monthDay.required = recurring && frequency.value === 'monthly';
       // Inactive numeric controls must not block another cadence's submission.
@@ -616,21 +633,23 @@ export const mountPromptSchedulesPanel = (options: {
       }
       return promptDraftTiming(readValues());
     };
-    const previewHost = doc.createElement('section'); timingReview.append(previewHost);
-    const preview = mountPromptSchedulePreview({ host: previewHost, readTiming, paused: row?.enabled === false,
-      ...(row?.mode === 'one_shot' && !row.enabled ? { inactiveOneOffAt: row.run_at! } : {}),
-      calculate: async timing => {
-        const result = await call('chat.schedule.preview', timing);
-        if (disposed || scope !== scopeVersion) return result;
-        if (result.notify_on_done_available === true && !notifyNamed) { notifyNamed = true; showNotify(); }
-        if (result.model_choice_available === true && !modelNamed) { modelNamed = true; showModel(); }
-        showCapabilities();
-        return result;
-      } }); editorPreview = preview;
-    for (const field of [mode, time, frequency, clock, weekday, days, monthDay, cron, timezone]) {
-      field.addEventListener('input', () => preview.refresh()); field.addEventListener('change', () => preview.refresh());
+    if (!calendarPrompt) {
+      const previewHost = doc.createElement('section'); timingReview.append(previewHost);
+      const preview = mountPromptSchedulePreview({ host: previewHost, readTiming, paused: row?.enabled === false,
+        ...(row?.mode === 'one_shot' && !row.enabled ? { inactiveOneOffAt: row.run_at! } : {}),
+        calculate: async timing => {
+          const result = await call('chat.schedule.preview', timing);
+          if (disposed || scope !== scopeVersion) return result;
+          if (result.notify_on_done_available === true && !notifyNamed) { notifyNamed = true; showNotify(); }
+          if (result.model_choice_available === true && !modelNamed) { modelNamed = true; showModel(); }
+          showCapabilities();
+          return result;
+        } }); editorPreview = preview;
+      for (const field of [mode, time, frequency, clock, weekday, days, monthDay, cron, timezone]) {
+        field.addEventListener('input', () => preview.refresh()); field.addEventListener('change', () => preview.refresh());
+      }
+      preview.refresh();
     }
-    preview.refresh();
     const footer = doc.createElement('div'); footer.className = 'prompt-schedule-footer'; form.append(footer);
     const feedback = node('p', needsCheck ? row ? 'This update was interrupted. Check the saved settings before retrying.' : 'This save was interrupted. Check its original request before creating another schedule.' : ''); feedback.setAttribute('role', 'alert'); feedback.tabIndex = -1; footer.append(feedback);
     const editReviewHost = doc.createElement('div'); editReviewHost.className = 'prompt-edit-review'; if (row) footer.append(editReviewHost);

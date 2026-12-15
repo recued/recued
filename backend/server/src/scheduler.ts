@@ -18,30 +18,34 @@ import {
   RpcError,
   runYieldIsTotalRefusal,
 } from '@recued/contracts';
-import { cronZoneFor, type RunNeed } from '@recued/contracts';
+import type { RunNeed } from '@recued/contracts';
 import { settleWithin, STOP_GRACE_MS } from './lifecycle/settle-within.js';
 import type { Schedule } from '@recued/scheduler';
 import {
-  nextCronMatch,
+  nextScheduleMatch,
   countMissedCycles,
   buildMissedRunReport,
   buildBackfillMetadata,
   isFixedTimeCron,
   localMinuteAt,
   scheduleCronZone,
+  scheduleHandledThrough,
   type BackfillMetadata,
   type MissedRunReport,
 } from '@recued/scheduler';
 import { selectRecurringScheduleTick } from './automation-start-decisions.js';
 import { handleExecute, type ExecuteHandlerDeps } from './execute-handler.js';
-import { executeResponseAuditRunId } from './types.js';
+import { executeResponseAuditRunId, type ExecuteRequest } from './types.js';
+import { withScheduleFailureTest } from './storage/schedule-failure-tests.js';
 import type { ScheduleStore } from './schedule-store.js';
+import { skipScheduleForMailboxSync } from './schedule-mailbox-sync.js';
 import { retireSchedule } from './schedule-retire.js';
 import { emitSchedule } from './events/emit-sites.js';
 import { buildPackOpResolution, missingPackDependencies } from './pack-inventory.js';
 import { presentAutomationFailure } from './automation-failure.js';
 import type { NotificationMessage } from '@recued/notification';
 import {
+  automatedMailSkipReason,
   decideAutomationFailure,
   type AutomationUnitRef,
 } from './automation-failure-reporter.js';
@@ -139,6 +143,7 @@ export interface SchedulerHandle {
   /** Run one tick synchronously. Useful for tests. Fires due schedules
    *  and returns the list of schedule_ids that fired. */
   tick(): Promise<string[]>;
+  refreshReviewedWake?(): void;
 }
 
 /** Truncate a timestamp to the start of its minute. */
@@ -152,6 +157,7 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
   const now = config.now ?? (() => Date.now());
   const intervalMs = config.tickIntervalMs ?? 60_000;
   let handle: ReturnType<typeof setInterval> | null = null;
+  let reviewedWake: ReturnType<typeof setTimeout> | undefined;
   /** Every interval-driven tick remains owned until it settles. Ticks may
    *  overlap so a slow schedule does not starve unrelated schedules; tracking
    *  only the newest promise lets a short later tick hide an older live one
@@ -200,28 +206,6 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
     }
   };
 
-  /** Compute the next firing timestamp for a cron expression after a
-   *  given time. Returns null for malformed or never-firing crons. */
-  const computeNext = (
-    cron: string,
-    fromMs: number,
-    schedule: Pick<Schedule, 'time_zone'>,
-  ): number | null => {
-    const parts = cron.trim().split(/\s+/);
-    if (parts.length !== 5) return null;
-    const declared = config.serverTimeZone?.();
-    // ⚠ `cronZoneFor` names the default in ONE place. Four sites resolve a
-    // schedule's zone, and if any of them defaulted differently the schedule
-    // would fire at one hour and be counted missed at another.
-    // ⛔ Empty-safe: `cronZoneFor(row, '')` would yield `''`, and `Intl` throws
-    // a RangeError on `timeZone: ''` — a tick would die rather than fall back.
-    const resolved = declared !== undefined && declared.length > 0
-      ? cronZoneFor(schedule, declared)
-      : schedule.time_zone;
-    const zone = typeof resolved === 'string' && resolved.length > 0 ? resolved : undefined;
-    return nextCronMatch(parts, fromMs + 60_000, undefined, zone);
-  };
-
   const isOneShot = (schedule: Schedule): boolean => schedule.mode === 'one_shot';
 
   const oneShotRunAt = (schedule: Schedule): number | null => {
@@ -237,6 +221,10 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
   const stoppedByRestart = (code: unknown, terminated?: string): boolean =>
     (terminated === 'killed' || code === 'run_killed') && (stopped || draining());
 
+  const skipForMailboxSync = (schedule: Schedule, at: number): boolean =>
+    skipScheduleForMailboxSync(config.store, schedule, at, now(),
+      config.executeDeps.scheduleMailboxSync, config.serverTimeZone?.());
+
   /** Fire a schedule (regular tick or Smart Backfill catch-up).
    *
    *  `backfill` carries the diagnostic metadata when this fire is a
@@ -245,7 +233,8 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
    *  the consolidated audit UI can render the count + the prior
    *  last_run_at inline.
    *
-   *  Resolves `false` when nothing ran: the server refused the run because it
+   *  Resolves `false` when the mailbox sync check skipped the occurrence
+   *  or the server refused the run because it
    *  is restarting (`draining`). The row is then left exactly as it was, as if
    *  the server had been down at this minute — the next boot's tick sees the
    *  miss and the owner's `missed_policy` decides, and a one-shot is still due. */
@@ -254,8 +243,15 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
     fireAt: number,
     backfill?: BackfillMetadata,
   ): Promise<boolean> => {
+    if (skipForMailboxSync(schedule, fireAt)) {
+      emitSchedule(config.executeDeps.eventBus, 'updated');
+      return false;
+    }
     const oneShot = isOneShot(schedule);
-    const nextRun = oneShot ? null : computeNext(schedule.cron_expression, fireAt, schedule);
+    // The owner can add or undo a skip while this run is executing.
+    const nextRun = () => oneShot ? null : nextScheduleMatch(
+      config.store.get(schedule.schedule_id) ?? schedule, fireAt + 60_000, config.serverTimeZone?.(),
+    );
     const visibleFailure = (failure: unknown): string => {
       const presented = presentAutomationFailure(failure);
       if (presented.redacted) {
@@ -339,7 +335,7 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       if (!dish || !dish.enabled) {
         config.store.updateRun(schedule.schedule_id, {
           last_run_at: fireAt,
-          next_run_at: nextRun,
+          next_run_at: nextRun(),
           last_status: 'skipped',
           last_error: null,
           ...terminalPatch,
@@ -377,7 +373,7 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
         if (missing.length > 0) {
           config.store.updateRun(schedule.schedule_id, {
             last_run_at: fireAt,
-            next_run_at: nextRun,
+            next_run_at: nextRun(),
             last_status: 'skipped',
             last_error: `pack not installed: ${missing.join(', ')} — reinstall to resume this schedule`,
             ...terminalPatch,
@@ -395,7 +391,7 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       // run-mode + audit attribution, but the policy gate uses
       // `'schedule'` channel uniformly (a catch-up is a delayed
       // scheduled fire, not a separate channel).
-      const result = await (config.execute ?? handleExecute)(config.executeDeps, {
+      const request: ExecuteRequest = {
         recipe_id: schedule.recipe_id,
         trigger_source: backfill ? 'backfill' : 'schedule',
         execution_source: {
@@ -437,7 +433,11 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
         // D-179 P2 / D-319 — the schedule fires as its dish, with its
         // settings (resolved inside handleExecute).
         ...(schedule.dish_id !== undefined ? { dish_id: schedule.dish_id } : {}),
-      });
+      };
+      const execute = config.execute ?? handleExecute;
+      const result = await withScheduleFailureTest(config.executeDeps.scheduleFailureTests, schedule, observer => observer
+        ? execute(config.executeDeps, request, { regression_capture: observer })
+        : execute(config.executeDeps, request));
       // D-215 § 5.2 — a ONE-SHOT that SUCCEEDED has fulfilled its intent:
       // retire the row. The run record lives in audit, so the pending-intent
       // row is noise, and nothing else would ever clean it up (there is no
@@ -470,12 +470,13 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       // Runtime execution errors are carried in result.success/result.errors;
       // shape failures (bad_request / recipe_not_found) throw RpcError and
       // land in the catch block below.
-      const lastError = result.success || heldForAnswer
+      const mailSkip = automatedMailSkipReason(result);
+      const lastError = mailSkip ?? (result.success || heldForAnswer
         ? null
         : visibleFailure(
           (result.errors[0] as { message?: string } | undefined)?.message
             ?? 'execution failed',
-        );
+        ));
       // D-268 — a run can report `success: true` and still have produced
       // nothing: a `foreach` is continue-on-error by design, so a step whose
       // every item was refused leaves the run green. `runYieldIsTotalRefusal`
@@ -483,32 +484,31 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       // were the D-214 case compiler — nothing notified and nothing stopped.
       // ⛔ It must not rewrite the status: the run DID complete, and D-237's own
       // rule is that what is false is the inference that it produced anything.
-      const totalRefusal = result.success
+      const totalRefusal = mailSkip === undefined && result.success
         && runYieldIsTotalRefusal(deriveRunYield(result.steps));
       const failed = !result.success && !heldForAnswer;
       const firstCode = (result.errors[0] as { code?: string } | undefined)?.code;
-      const failurePart = failed && stoppedByRestart(firstCode, result.run_terminated)
+      const auditRunId = executeResponseAuditRunId(result);
+      const failurePart = heldForAnswer || mailSkip !== undefined ? {}
+        : failed && stoppedByRestart(firstCode, result.run_terminated)
         ? { consecutive_failures: schedule.consecutive_failures ?? 0 }
         : failed || totalRefusal
         ? failurePatch(
           lastError ?? 'This run attempted items and every one was refused.',
           failed
-            ? (result.errors[0] as { code?: string } | undefined)?.code
+            ? firstCode
             : undefined,
           totalRefusal && !failed,
           (result as { run_needs?: readonly RunNeed[] }).run_needs,
-          executeResponseAuditRunId(result),
+          auditRunId,
         )
         : { consecutive_failures: 0 };
       config.store.updateRun(schedule.schedule_id, {
         last_run_at: fireAt,
-        next_run_at: nextRun,
-        last_status: result.success ? 'success' : heldForAnswer ? 'skipped' : 'error',
+        next_run_at: nextRun(),
+        last_status: heldForAnswer || mailSkip !== undefined ? 'skipped' : result.success ? 'success' : 'error',
         last_error: lastError,
-        // ⛔ A HOLD LEAVES THE COUNTER ALONE. `heldForAnswer` is neither a
-        // failure nor a success — resetting it would launder an ongoing episode
-        // every time an approval came up mid-outage.
-        ...(heldForAnswer ? {} : failurePart),
+        ...failurePart,
         // A held one-shot must stay ENABLED: it has not run yet, and disabling
         // it here is what made the approval unanswerable in practice.
         ...(heldForAnswer ? {} : terminalPatch),
@@ -528,7 +528,7 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       const code = (e as { code?: unknown } | null)?.code;
       config.store.updateRun(schedule.schedule_id, {
         last_run_at: fireAt,
-        next_run_at: nextRun,
+        next_run_at: nextRun(),
         last_status: 'error',
         last_error: reason,
         ...(stoppedByRestart(code)
@@ -565,7 +565,10 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
     const nowMs = now();
     const fired: string[] = [];
     if (config.executeDeps.preapprovalDriver) {
-      fired.push(...await config.executeDeps.preapprovalDriver.tickSchedules(nowMs));
+      fired.push(...await config.executeDeps.preapprovalDriver.tickSchedules(nowMs, (id, at) => {
+        const schedule = config.store.get(id);
+        return schedule !== null && skipForMailboxSync(schedule, at);
+      }));
     }
 
     const schedules = config.store.list();
@@ -635,11 +638,12 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
         // again. And a DST fall-back plays a local hour twice, so `30 1 * * *`
         // matched both 01:30s. For a fixed-time cron, a tick whose local time is
         // not after the last run's is that repeat (see `nextCronMatch`).
-        if (schedule.last_run_at !== null && (
-          startOfMinute(schedule.last_run_at) >= tickMinute
+        const handledThrough = scheduleHandledThrough(schedule);
+        if (handledThrough !== null && (
+          startOfMinute(handledThrough) >= tickMinute
           || (isFixedTimeCron(parts)
             && localMinuteAt(tickMinute, scheduleCronZone(schedule, config.serverTimeZone?.()))
-              <= localMinuteAt(schedule.last_run_at, scheduleCronZone(schedule, config.serverTimeZone?.())))
+              <= localMinuteAt(handledThrough, scheduleCronZone(schedule, config.serverTimeZone?.())))
         )) continue;
         firingNow.add(schedule.schedule_id);
         try {
@@ -740,7 +744,18 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
    *  same turn. `trackedTick` keeps shutdown ownership; this wrapper keeps a
    *  transient store/runtime failure out of the process-fatal rejection
    *  handler while preserving direct `tick()` rejection semantics. */
+  const refreshReviewedWake = (): void => {
+    clearTimeout(reviewedWake);
+    reviewedWake = undefined;
+    if (handle === null || stopped || draining() || config.isVaultUnlocked?.() === false) return;
+    const current = now();
+    const dueAt = config.executeDeps.preapprovalDriver?.nextOneShotDueAt?.(current);
+    if (dueAt != null && dueAt - current < intervalMs) {
+      reviewedWake = setTimeout(launchTrackedTick, dueAt - current);
+    }
+  };
   const launchTrackedTick = (): void => {
+    try { refreshReviewedWake(); } catch (error) { reportBackgroundError('reviewed send wake failed', error); }
     void trackedTick().catch((error) => {
       reportBackgroundError('background tick failed', error);
     });
@@ -751,6 +766,8 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
   const closeAdmission = (): void => {
     stopped = true;
     stopEpoch += 1;
+    clearTimeout(reviewedWake);
+    reviewedWake = undefined;
     if (handle !== null) {
       clearInterval(handle);
       handle = null;
@@ -758,13 +775,14 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
   };
 
   return {
+    refreshReviewedWake,
     start() {
       if (handle !== null) return;
       stopped = false;
       // Fire an immediate tick on start so any schedules due at boot
       // time don't wait a full minute.
-      launchTrackedTick();
       handle = setInterval(launchTrackedTick, intervalMs);
+      launchTrackedTick();
     },
     async stop() {
       closeAdmission();

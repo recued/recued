@@ -23,13 +23,14 @@
  *  different op must change the list here: `d-327-tool-needs.test.ts` compares it
  *  with the handlers' own constants. */
 
+import { AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_REPLY_TOOL } from './ai-automation.js';
 import { ANY_ARGUMENT, approvalValueLabel, type ApprovalValueLabels } from './ask-detail-label.js';
 import { isAssetDate } from './assets.js';
 import type { Tier1ToolName } from './chat.js';
 import { COLLECTION_GRANT_PREFIX, PRIMITIVE_GRANT_PREFIX } from './grant-entry.js';
 import { memoryClaimArgLine } from './memory-relations.js';
 import type { WorkEntityKind } from './work-entities.js';
-import { PURSUIT_CLASS_ID } from './yours.js';
+import { isPursuitDays, PURSUIT_CLASS_ID, pursuitDaysWords } from './yours.js';
 
 /** What a switch lets happen, for a person deciding whether to allow it. */
 export interface GrantSwitchText {
@@ -81,6 +82,7 @@ export const KERNEL_OP_GUIDE: Readonly<Record<string, GrantSwitchText>> = {
   'core.ai.sentiment': t('Read the mood of text', 'Asks your AI model whether text sounds positive, neutral or negative.'),
   'core.ai.summarize': t('Summarize', 'Asks your AI model for a short summary and the key points of a long text.'),
   'core.ai.translate': t('Translate', 'Asks your AI model to put text into another language.'),
+  'core.mail.hand-to-ai-automation': t('Hand a message to an AI automation', 'Gives a message to the AI automation this recipe runs. It rates the message and works it as a case under its own grid.'),
 
   // ── Mail
   'core.mail.get': t('Read one email', 'Reads one email from the copy of your mail on your server.'),
@@ -298,6 +300,7 @@ export const KERNEL_OP_GUIDE: Readonly<Record<string, GrantSwitchText>> = {
   'core.dom.table': t('Read a table on a web page', 'Reads a table on a web page open in your browser as rows of text, through the Browser Bridge. Password and card fields come back empty.'),
   'core.dom.download': t('Save a file from a web page', 'Saves a file a web page in your browser links to, such as a PDF, among your files. It goes through the Browser Bridge and fetches the file as the page would, signed in as you are.'),
   'core.dom.screenshot': t('Take a screenshot of a web page', 'Takes a picture of a web page open in your browser, through the Browser Bridge. The Bridge brings its tab to the front for a moment. The picture shows the page as you see it. Needs "Allow screenshots" in the Bridge\'s side panel.'),
+  'core.dom.read-image-line': t('Read a line in a browser image', 'Finds a visible label in a browser screenshot using local OCR. Sends the matched region to the configured vision model. Needs "Allow screenshots" in the Browser Bridge.'),
   // D-345 — the HTTP Toolkit: your server's own fetch, no browser.
   'core.http.get': t('Get a web address', 'Your server fetches a public web address and answers what the site sent: its status, type and text, or JSON. Nothing of yours is sent with it, and only public addresses are fetched, never one on your own network.'),
   'core.http.read': t('Read a web address', 'Your server fetches a public web page and answers its text, as you would read it. Nothing of yours is sent, so a page that needs you signed in is read in your browser instead.'),
@@ -332,11 +335,17 @@ const dayWords = (day: string): string => {
   return `${DAY_NAMES[at.getUTCDay()]} ${at.getUTCDate()} ${MONTH_NAMES[at.getUTCMonth()]}`;
 };
 /** D-343 slice 2 — a day's records as its card lists them: the user's words for what they did,
- *  and for what they skipped. */
-const recordsByOutcome = (records: unknown, outcome: 'done' | 'skipped'): string[] => (Array.isArray(records) ? records : [])
+ *  and for what they skipped. 2026-12-04 — one kept on another day than the call's (`day`) names it: "Ran the half
+ *  marathon (Sun 11 Apr)", under "Record your day, Sat 17 Apr". */
+const recordsByOutcome = (records: unknown, outcome: 'done' | 'skipped' | 'said_no', day?: unknown): string[] => (Array.isArray(records) ? records : [])
   .flatMap((record: unknown) => {
     const row = record !== null && typeof record === 'object' && !Array.isArray(record) ? record as Record<string, unknown> : {};
-    return row.outcome === outcome && typeof row.title === 'string' ? [row.title] : [];
+    if (row.outcome !== outcome || typeof row.title !== 'string') return [];
+    // 2026-12-06 (D-342 §36) — with why, in their words, when they gave it, as the morning reads it.
+    const why = typeof row.reason === 'string' && row.reason.trim() ? ` (${row.reason.trim().replace(/\s+/gu, ' ')})` : '';
+    // 2026-12-08 (D-342 §51) — and until when, for a no to a pursuit until a day: "Piano, until Fri 1 Jan (moving house)".
+    const until = typeof row.until === 'string' && isAssetDate(row.until) ? `, until ${dayWords(row.until)}` : '';
+    return [typeof row.day === 'string' && isAssetDate(row.day) && row.day !== day ? `${row.title} (${dayWords(row.day)})${until}${why}` : `${row.title}${until}${why}`];
   });
 /** D-343 (the owner, 2026-11-14: "it takes up two approvals which should have been just one") — the
  *  records of an `episode.record` call that tick a task off: each one done that cites a task, in the
@@ -370,20 +379,41 @@ export const episodeRecordEarlier = (labels?: unknown): string[] => {
   const lines = Object.values(earlier as Record<string, unknown>).filter((line): line is string => typeof line === 'string' && line.trim() !== '');
   return lines.length > 5 ? [...lines.slice(0, 5), `${lines.length - 5} more`] : lines;
 };
+/** 2026-11-30 — the pursuits a day's evening asked about that its record leaves out (the ask's `left_out` labels), each
+ *  by its name, a private one as "Pursuit in Yours". The model was told once and sent it again: the owner sees what it
+ *  does not say before saying yes. */
+export const episodeRecordLeftOut = (labels?: unknown): string[] => {
+  const left = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? (labels as Record<string, unknown>).left_out : undefined;
+  if (left === null || typeof left !== 'object' || Array.isArray(left)) return [];
+  return Object.values(left as Record<string, unknown>).filter((name): name is string => typeof name === 'string' && name.trim() !== '');
+};
+/** 2026-11-30 — the pursuits a day's records count toward (the ask's `counts_toward` labels), each by its name, a private
+ *  one as "Pursuit in Yours": those the model cited and those its words named (`linkByName`), so the owner sees a link,
+ *  or a wrong one, before saying yes. */
+export const episodeRecordCountsToward = (labels?: unknown): string[] => {
+  const toward = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? (labels as Record<string, unknown>).counts_toward : undefined;
+  if (toward === null || typeof toward !== 'object' || Array.isArray(toward)) return [];
+  return Object.values(toward as Record<string, unknown>).filter((name): name is string => typeof name === 'string' && name.trim() !== '');
+};
 /** D-343 slice 5 — a day's records as its checklist: what was done, then what was skipped, each in
  *  the owner's words and in the order the call gives them. The card that records them shows it once
  *  they are kept ("✓ Ran 5 km · – Spanish lesson, skipped"). */
-export const episodeRecordChecklist = (args: unknown): Array<{ title: string; outcome: 'done' | 'skipped' }> => {
-  const records = args !== null && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>).records : undefined;
-  return (['done', 'skipped'] as const).flatMap(outcome => recordsByOutcome(records, outcome).map(title => ({ title, outcome })));
+export const episodeRecordChecklist = (args: unknown): Array<{ title: string; outcome: 'done' | 'skipped' | 'said_no' }> => {
+  const call = args !== null && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
+  // 2026-12-06 (D-342 §36) — and what they said no to, last, so the owner sees each before saying yes.
+  return (['done', 'skipped', 'said_no'] as const).flatMap(outcome => recordsByOutcome(call.records, outcome, call.day).map(title => ({ title, outcome })));
 };
 /** D-329 — what one call of an AI tool does, in the owner's words: the tool's title, or
  *  for the work tools the kind of thing it adds or changes ("Change a thing you own"). A
  *  held call's ask, its card and the chat's reply name it so. `undefined` for a name that
  *  is no AI tool. */
 export const tier1CallTitle = (tool: string, args: unknown): string | undefined => {
-  if (!Object.hasOwn(TIER1_TOOL_GUIDE, tool)) return undefined;
   const call = args !== null && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
+  // D-410 slice 4a, part 2 — an AI automation's reply: no AI tool of the owner's (it has no switch), named by what it does.
+  if (tool === AI_AUTOMATION_REPLY_TOOL) return call.reminder === true ? 'Send a reminder' : 'Reply to an email';
+  // D-410 slice 12g, its second part, its third step — its reply under a comment, which everyone can read (ruling 35).
+  if (tool === AI_AUTOMATION_COMMENT_REPLY_TOOL) return call.discord_channel ? 'Reply to a message on Discord' : 'Reply under a comment on your video';
+  if (!Object.hasOwn(TIER1_TOOL_GUIDE, tool)) return undefined;
   const words = typeof call.kind === 'string' && Object.hasOwn(WORK_KIND_WORDS, call.kind)
     ? WORK_KIND_WORDS[call.kind as WorkEntityKind] : undefined;
   // D-407 slice 1 (§4.1, Q4) — a new occasion, and whether it is private, which the owner sees before saying yes.
@@ -558,16 +588,23 @@ export const tier1CallDetails = (
     // D-343 (the owner's day audit, 2026-11-15) — under "Done" and "Skipped" a record's own "did" /
     // "didn't" says it twice ("Skipped: Didn't call the plumber"): shown without it. The record keeps
     // the owner's words as they were said.
-    const done = recordsByOutcome(args.records, 'done').map(withoutOutcomeVerb);
-    const skipped = recordsByOutcome(args.records, 'skipped').map(withoutOutcomeVerb);
+    const done = recordsByOutcome(args.records, 'done', args.day).map(withoutOutcomeVerb);
+    const skipped = recordsByOutcome(args.records, 'skipped', args.day).map(withoutOutcomeVerb);
+    // 2026-12-06 (D-342 §36) — and what they said no to, which the owner sees before saying yes.
+    const saidNo = recordsByOutcome(args.records, 'said_no', args.day).map(withoutOutcomeVerb);
     // D-343 (the owner, 2026-11-14: one approval for the day) — a task recorded as done is ticked
     // off by the same call, and its ask says so.
     const ticks = episodeRecordTickOffs(args, labels);
     // D-343 (2026-11-15) — what the day already holds, recorded earlier from any conversation; a
     // record of the same item replaces its earlier one.
     const before = episodeRecordEarlier(labels);
+    // 2026-11-30 — the pursuits it counts toward, and one its evening asked about that it says nothing of.
+    const toward = episodeRecordCountsToward(labels);
+    const leftOut = episodeRecordLeftOut(labels);
     return { args: { ...(done.length > 0 ? { Done: done } : {}), ...(skipped.length > 0 ? { Skipped: skipped } : {}),
-      ...(ticks.length > 0 ? { 'Ticks off': ticks } : {}), ...(before.length > 0 ? { 'Already recorded': before } : {}) } };
+      ...(saidNo.length > 0 ? { 'Said no': saidNo } : {}),
+      ...(ticks.length > 0 ? { 'Ticks off': ticks } : {}), ...(toward.length > 0 ? { 'Counts toward': toward } : {}),
+      ...(before.length > 0 ? { 'Already recorded': before } : {}), ...(leftOut.length > 0 ? { 'Left out': leftOut } : {}) } };
   }
   // D-407 slice 1 — a new occasion in the owner's words: when, who, where, whether it is private, and what comes first.
   if (tool === 'work.create' && args.kind === 'occasion') return { args: occasionCreateRows(args, labels) };
@@ -575,8 +612,11 @@ export const tier1CallDetails = (
   const shownAs: Record<string, string | null> = {};
   const noun = typeof args.kind === 'string' && Object.hasOwn(WORK_KIND_NOUNS, args.kind)
     ? WORK_KIND_NOUNS[args.kind as keyof typeof WORK_KIND_NOUNS] : undefined;
+  // 2026-12-05 — a pursuit's Days of week, in words ("Mon–Fri", "Sat, Sun") rather than the list of names it carries.
+  const pursuitDays = (tool === 'work.create' || tool === 'work.update') && args.kind === 'asset' && isPursuitDays(args.days)
+    ? pursuitDaysWords(args.days) : undefined;
   if (noun !== undefined && (tool === 'work.create' || tool === 'work.update')) {
-    Object.assign(shownAs, { kind: null, id: noun, belongs_to: 'Part of' });
+    Object.assign(shownAs, { kind: null, id: noun, belongs_to: 'Part of', ...(pursuitDays !== undefined ? { days: null } : {}) });
     // D-343 — a due date named on the owner's clock reads as "Due"; with no such name it keeps its
     // key, which the renderer reads as a date (renamed, it would show the bare Unix ms).
     const dueNames = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? (labels as Record<string, unknown>).due_at : undefined;
@@ -607,6 +647,7 @@ export const tier1CallDetails = (
     shown[as] = value;
     if (Object.hasOwn(known, key)) named[as] = known[key]!;
   }
+  if (pursuitDays !== undefined && !Object.hasOwn(shown, 'Days of week')) shown['Days of week'] = pursuitDays;
   // D-407 slice 1 — the steps a change adds to an occasion, in words.
   if (tool === 'work.update' && args.kind === 'occasion') {
     const steps = occasionStepWords(args.add_steps);

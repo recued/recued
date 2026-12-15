@@ -1,13 +1,14 @@
 import { downloadStoredFile } from '../files/file-preview.js';
 import { mountPromptSchedulesPanel, type PromptScheduleClient } from '../automation/prompt-schedules-panel.js';
 import type { PromptRecoveryStore } from '../automation/prompt-draft-recovery.js';
-import { approvalValueLabel, episodeRecordChecklist, isMentionOnlyEmail, memorySaveConflictRows, renderResourceReview, tier1CallDetails, tier1CallTitle, type ApprovalValueLabels, type MemoryClaim } from '@recued/contracts';
+import { AI_AUTOMATION_DISCORD_DRAFT_MODEL, AI_AUTOMATION_COMMENT_DRAFT_MODEL, AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_REPLY_TOOL, approvalValueLabel, episodeRecordChecklist, isMentionOnlyEmail, memorySaveConflictRows, renderResourceReview, tier1CallDetails, tier1CallTitle, type ApprovalValueLabels, type MemoryClaim } from '@recued/contracts';
 import { chatNextStepKey, chatNextStepRefsOf, chatNextStepsOfMessage, chatSetupFeaturesOf, type ChatNextStepRef } from '@recued/contracts';
 import { appendContinue, offersContinue } from './continue-answer.js';
 import { localUpdateUndoControl, hasLocalUpdateUndoWork, type LocalUpdateUndoCallers } from '../approvals/local-update-undo.js';
 import { chatStopAllowingControl, type ChatStopAllowingCaller } from './stop-allowing-control.js';
 import { copyComposerRecoveryDraft, hasComposerRecoveryDraft, type ChatComposerRecoveryDraft, type ChatRouteRecoveryDraft } from './draft-recovery.js';
-import { recordChatHref, recordChatMessage, readRecordChatMessage, recordContextFromRecovery, recordContextRecovery, isContactChatContext, isCalendarChatContext, isSelectedRecordsContext, baseRecordContext, pickedCalendarRefsOf, selectedRecordsOf, withSelectedRecords, withoutBaseRecordContext, type ChatRecordContext } from './record-context.js';
+import { CHAT_SAVED_DRAFT_ACTION, createChatSavedDraft, type ChatSavedDraftClient } from './saved-draft.js';
+import { recordChatHref, recordChatMessage, readRecordChatMessage, recordContextFromRecovery, recordContextRecovery, isContactChatContext, isCalendarChatContext, isConnectedPdfChatContext, isSelectedRecordsContext, baseRecordContext, pickedCalendarRefsOf, selectedRecordsOf, withSelectedRecords, withoutBaseRecordContext, type ChatRecordContext } from './record-context.js';
 import { pickedMailRefsOf, selectedRecordsWire } from './selected-records.js';
 import { createRecordChecksSurface, RECORD_CHECK_STYLES } from './record-checks-surface.js';
 import type { RecordCheckOwner } from './record-checks.js';
@@ -21,18 +22,27 @@ import { openExistingFilePicker, type ChatFileListCaller, type CloudFileCallers 
 import { createConversationFilesView, type ConversationFilesCaller } from './conversation-files.js';
 import { CHAT_DELIVERY_STYLES, createChatDeliveryView, type ChatDeliveryClient } from './delivery-view.js';
 import { createMessengerSessionList, CHAT_MESSENGER_LIST_STYLES } from './messenger-session-list.js';
-import { createHistoryFilters, HISTORY_FILTER_ATTR, CHAT_HISTORY_FILTER_STYLES } from './history-filters.js';
+import { createHistoryFilters, createHistoryFilterTools, HISTORY_FILTER_ATTR, HISTORY_FILTER_TOGGLE_ATTR, CHAT_HISTORY_FILTER_STYLES } from './history-filters.js';
 import { createHistoryRename, CHAT_HISTORY_RENAME_STYLES, RENAME_SESSION_ATTR } from './history-rename.js';
 import { readMailWorkChatPrompt } from '../mail/mail-work-investigation.js';
 import {
   DAY_MS,
+  type AiAutomationCaseRef,
+  type AiAutomationCaseView,
+  type AiAutomationCaseWaiting,
+  type AiAutomationHandBackResult,
+  type AiAutomationTakeOverResult,
+  type AiAutomationTenantRequestDoneResult,
   allDayEventDays,
   chatSessionMatchesFilters,
+  hasChatHistoryCaseFilters,
   hasChatHistoryFilters,
   isChatToolCallRecord,
   type ListPageFields,
   type ListPageRequest,
+  isOwnerQuestionSource,
   type ChatBranchOrigin,
+  type ChatQuestionRevisionDraft,
   type ChatSessionBranchRequest,
   type ChatSessionBranchResult,
   type ChatSessionRenameRequest,
@@ -48,8 +58,11 @@ import {
   type ChatMessengerStatusResult,
   type ChatSessionListRequest,
   type ChatSessionListResult,
+  type ChatSessionChangesRequest,
+  type ChatSessionChangesResult,
 } from '@recued/contracts';
 import { createHistorySessionPages, type HistorySessionScope } from './history-session-pages.js';
+import { openConversationChanges } from './conversation-changes.js';
 import { hasAnyRecipe } from '../shell/paged-lists.js';
 import { createChatQueueView, CHAT_QUEUE_STYLES, type ChatQueueClient } from './turn-queue-view.js';
 import { isServerPausedNow, onServerPauseChange } from '../shell/server-pause-signal.js';
@@ -58,7 +71,12 @@ import { ANSWER_CONTROL_ATTR, ANSWER_TEXT_STYLES, renderAnswerText } from './ans
 import { formatChatMarkdownExport, type ChatExportFormat } from './transcript-export.js';
 import { createAnswerCodeCopy } from './answer-code-copy.js';
 import { createAnswerCopy, ANSWER_COPY_STYLES } from './answer-copy.js';
+import { createChatModelInputs, CHAT_MODEL_INPUT_STYLES, type ChatModelInputClient } from './model-inputs.js';
 import { createLinkedMailHeader, LINKED_MAIL_HEADER_STYLES } from './linked-mail-header.js';
+import {
+  AI_AUTOMATION_CASE_BAR_STYLES, CHAT_AI_CASE_AUTOMATION_ATTR, CHAT_AI_CASE_CONTROL_ATTR, CHAT_AI_CASE_MORE_ATTR,
+  aiCaseWaitingWords, createAiAutomationCaseBar,
+} from './ai-automation-case-bar.js';
 import { createRequestRecipe, type RequestRecipeCallers } from './request-recipe.js';
 import { buildChatQuote, buildChatReplyDraft, replyDraftForMessage, CHAT_QUOTED_REPLY_STYLES, type ChatReplyDraft } from './quoted-replies.js';
 import { NOTICE_RULE_TEXT, noticeHeading, withoutAiLabel } from './message-labels.js';
@@ -151,6 +169,7 @@ import {
   projectMessageActivity,
   projectSettledCallNotices,
   callName,
+  colleagueCallWords,
   reduceChatThreadEvent,
   type ChatActivityRow,
   type ChatModelSourceOption,
@@ -204,7 +223,6 @@ import {
   type MailComposeDeps,
   type MailComposeMount,
 } from '../mail/mail-compose-host.js';
-import { FILE_PICK_STYLES } from '../mail/file-pick-panel.js';
 import { ChatReplyDraftChangedError, saveChatMailReplyDraft, updateChatMailReplyDraft, type ChatMailReplyCallers } from './mail-reply-draft.js';
 import {
   connectedSourceConnectionHref,
@@ -239,6 +257,16 @@ import {
   type PlanClaimDraft,
 } from './plan-claim-editor.js';
 import {
+  PLAN_REPLY_ATTR,
+  PLAN_REPLY_FIELD_ATTR,
+  PLAN_REPLY_STYLES,
+  planReplyDraft,
+  planReplyEdit,
+  planReplyEditable,
+  renderPlanReplyEditor,
+  type PlanReplyDraft,
+} from './plan-reply-editor.js';
+import {
   MEMORY_CLAIM_ADD_ACTION,
   MEMORY_CLAIM_ADD_CONTACT_ACTION,
   MEMORY_CLAIM_ADD_CONTACT_UPDATE,
@@ -261,6 +289,9 @@ import {
 
 export const CHAT_ROUTE_STYLES_MARKER = 'data-recued-chat-route-styles';
 export const CHAT_ROUTE_HOST_ATTR = 'data-recued-chat-route';
+/** D-410 ruling 22 — on a call's activity line while it waits for a colleague: the link to where the owner stops
+ *  waiting (Approvals), as only the colleague can approve it. */
+export const CHAT_ROUTE_COLLEAGUE_WAIT_ATTR = 'data-recued-chat-colleague-wait';
 export const CHAT_ROUTE_HEADING_ATTR = 'data-recued-chat-route-heading';
 export const CHAT_ROUTE_SESSION_LIST_ATTR = 'data-recued-chat-route-session-list';
 export const CHAT_ROUTE_HISTORY_TOGGLE_ATTR = 'data-recued-chat-route-history-toggle';
@@ -560,7 +591,7 @@ export const CHAT_ROUTE_CREATE_CLOSE_ATTR = CREATE_OVERLAY_CLOSE_ATTR;
 // shell-frame Step 2), so the owner controls everything in flight from any
 // screen. The chat route is back to a thin DOM host.
 
-export interface ChatRouteConn extends ChatQueueClient, ChatDeliveryClient, PromptScheduleClient {
+export interface ChatRouteConn extends ChatQueueClient, ChatDeliveryClient, PromptScheduleClient, ChatSavedDraftClient, ChatModelInputClient {
   /** What the assistant is CARRYING about this conversation, and a way to drop
    *  it. ⛔ The brief sits in the packet of every later turn and only its fold
    *  TRAIL ever reached the owner — that folds happened, never what they kept. */
@@ -581,12 +612,21 @@ export interface ChatRouteConn extends ChatQueueClient, ChatDeliveryClient, Prom
     payload: ChatSessionGetRequest,
   ): Promise<ChatThreadSnapshot>;
   (method: 'chat.messages.search', payload: ChatMessageSearchRequest): Promise<ChatMessageSearchResult>;
+  (method: 'chat.session.changes', payload: ChatSessionChangesRequest): Promise<ChatSessionChangesResult>;
   (method: 'chat.messenger.status', payload: ChatMessengerStatusRequest): Promise<ChatMessengerStatusResult>;
   (method: 'chat.session.create'): Promise<{ session_id: string }>;
   (method: 'chat.session.branch', payload: ChatSessionBranchRequest): Promise<ChatSessionBranchResult>;
   (method: 'mail.work.chat_threads', payload: MailWorkChatThreadsRequest): Promise<MailWorkChatThreadsResult>;
   (method: 'mail.work.revise_draft', payload: MailWorkReviseDraftRequest): Promise<MailWorkThreadChatResult>;
   (method: 'mail.work.reply_prepare.set', payload: MailWorkReplyPrepareSetRequest): Promise<MailWorkReplyPrepareState>;
+  /** D-410 slice 4a — an AI automation's case, found by its Chat, and the owner's Take over and Hand back (ruling 15).
+   *  A server without them refuses the method; the Chat then shows no case. */
+  (method: 'ai_automation.case.get', payload: AiAutomationCaseRef): Promise<AiAutomationCaseView | null>;
+  (method: 'ai_automation.case.take_over', payload: { case_id: string }): Promise<AiAutomationTakeOverResult>;
+  (method: 'ai_automation.action.wrong_call', payload: import('@recued/contracts').AiAutomationWrongCallRequest): Promise<import('@recued/contracts').AiAutomationWrongCallResult>;
+  (method: 'ai_automation.case.hand_back', payload: { case_id: string }): Promise<AiAutomationHandBackResult>;
+  /** D-410 slice 12e, its fifth part — the owner's Done on a tenant's request (ruling 32). */
+  (method: 'ai_automation.case.done', payload: { case_id: string }): Promise<AiAutomationTenantRequestDoneResult>;
   (method: 'chat.session.rename', payload: ChatSessionRenameRequest): Promise<ChatSessionRenameResult>;
   (
     method: 'chat.session.create',
@@ -620,12 +660,13 @@ export interface ChatRouteConn extends ChatQueueClient, ChatDeliveryClient, Prom
     payload: { session_id: string },
   ): Promise<unknown>;
   (
-    method: 'chat.send',
+    method: 'chat.send' | 'chat.send_read_only' | 'chat.send_revision',
     payload: {
       session_id: string;
       message: string;
       submission_id?: string;
       queue_generation?: string;
+      saved_draft_revision?: string;
       reply_to_message_id?: string;
       picker_state: ChatSession['picker_state'];
       /** D-172 P2 — finalized `data.file` ids attached to this turn. */
@@ -639,7 +680,9 @@ export interface ChatRouteConn extends ChatQueueClient, ChatDeliveryClient, Prom
         source_id?: ChatModelSourceId;
       };
       retry_of_plan_id?: string;
+      revision_of_plan_id?: string;
       data_diagnosis?: ChatDataDiagnosisRequest;
+      read_only?: boolean;
     },
   ): Promise<{
     turn_id: string;
@@ -696,12 +739,17 @@ export interface ChatRouteConn extends ChatQueueClient, ChatDeliveryClient, Prom
    *  lands and no-ops on the already-resolved card). `edited_args` is the
    *  owner's change, made while approving (D-336 slice E): sent only for
    *  what the card says it may change (`editable_args`), a held save's
-   *  relationship and summary, so the approval binds to what the card shows.
+   *  relationship and summary, or an AI automation's held reply (D-410 slice
+   *  4a, `body` for email and 12g, `text` for YouTube), so the approval binds to what the card shows.
    *  `always_allow` (D-341) approves with the standing pre-approval the held
    *  write's ask offers, sent only when the card offers it (`always_allow`). */
   (
     method: 'chat.plan.approve' | 'chat.plan.cancel',
-    payload: { plan_id: string; edited_args?: { claim?: MemoryClaim | null; summary?: string }; always_allow?: true },
+    payload: {
+      plan_id: string;
+      edited_args?: { claim?: MemoryClaim | null; summary?: string } | { body: string } | { text: string };
+      always_allow?: true;
+    },
   ): Promise<{ plan: ChatPlanProposal }>;
   /** D-336 slice L — a thing added from a name the card's picker found nothing for, as Yours
    *  adds one (`asset.create`). */
@@ -726,6 +774,8 @@ export interface ChatRouteConn extends ChatQueueClient, ChatDeliveryClient, Prom
 }
 
 const CHAT_SHELL_WORKSPACE = `[data-recued-webclient-content] > [${CHAT_ROUTE_HOST_ATTR}]`;
+const CHAT_HISTORY_BROWSE = '.chat-history-browse';
+const NARROW_CHAT_WORKSPACE = '(max-width: 820px)';
 
 /** This route's OWN chrome. Exported for the style-scale ratchet, which must
  *  assert on exactly this and not on the combined `CHAT_ROUTE_STYLES` — that
@@ -774,18 +824,13 @@ export const CHAT_ROUTE_CHROME_STYLES = `
   font-weight: 650;
 }
 [${CHAT_ROUTE_HOST_ATTR}] .chat-route-shell {
+  --chat-rail-width: clamp(236px, 22vw, 292px);
+  position: relative;
   display: grid;
-  grid-template-columns: minmax(190px, 220px) minmax(0, 1fr);
+  grid-template-columns: var(--chat-rail-width) minmax(0, 1fr);
   gap: var(--wc-space-lg, 24px);
 }
 [${CHAT_ROUTE_HOST_ATTR}] .chat-route-header button[${CHAT_ROUTE_HISTORY_TOGGLE_ATTR}] { display: none; }
-[${CHAT_ROUTE_HOST_ATTR}] .chat-history-filter-panel > summary {
-  cursor: pointer;
-  min-height: var(--wc-control-h, 38px);
-  align-content: center;
-  font-size: 13px;
-  font-weight: 600;
-}
 [data-chat-mail-work-handoff] { display: grid; gap: 8px; white-space: normal; }
 [data-chat-mail-work-handoff] p { margin: 0; }
 [data-chat-mail-work-handoff] > details > summary { cursor: pointer; min-height: var(--wc-control-h, 38px); align-content: center; }
@@ -812,9 +857,9 @@ export const CHAT_ROUTE_CHROME_STYLES = `
 [${CHAT_ROUTE_SESSION_LIST_ATTR}] {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   height: min(720px, calc(100vh - 148px - var(--wc-connection-banner-h, 0px)));
-  padding: 16px;
+  padding: 12px;
   background: var(--surface-sunk);
 }
 /* ⛔ THE THREAD HAD NO HEIGHT AND NO SCROLLER, so it grew the PAGE instead of
@@ -828,15 +873,11 @@ export const CHAT_ROUTE_CHROME_STYLES = `
   height: min(720px, calc(100vh - 148px - var(--wc-connection-banner-h, 0px)));
   overflow: hidden;
 }
-[${CHAT_ROUTE_HOST_ATTR}] .chat-history-head,
-[${CHAT_ROUTE_HOST_ATTR}] .chat-history-heading-row {
+[${CHAT_ROUTE_HOST_ATTR}] .chat-history-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-[${CHAT_ROUTE_HOST_ATTR}] .chat-history-head {
-  display: grid;
 }
 [${CHAT_ROUTE_HOST_ATTR}] .chat-history-title,
 [${CHAT_ROUTE_HOST_ATTR}] .chat-history-group-title {
@@ -862,28 +903,16 @@ export const CHAT_ROUTE_CHROME_STYLES = `
   font-weight: 650;
   cursor: pointer;
 }
-/* Sized for the rail it lives in. It was a full-height accent button sitting
-   next to a 14px heading in a 190px column — louder than the list it sits above
-   and competing with the session rows for the eye. Compact and quiet: it is a
-   permanent affordance, not a call to action. It keeps its full accessible
-   name; only the visible label shortens. */
 [${CHAT_ROUTE_HOST_ATTR}] .chat-history-new {
   flex: 0 0 auto;
-  /* ⛔ THE HEIGHT IS THE SHELL'S KNOB, NOT A LITERAL. A first cut set 24px to
-     answer "make it smaller", which is a hit-target regression wearing a
-     styling fix: the shell asserts a minimum tap size and 24px is under every
-     one of them. Weight is what made this button loud, not height — so the
-     fill, the accent border and the label carry the change and the box keeps
-     its size. 158 hand-written literals across 46 files are what the knob
-     exists to end. */
   min-height: var(--wc-control-h, 38px);
   border: 1px solid var(--border);
   border-radius: var(--chat-radius-control);
   padding: 2px 10px;
-  background: transparent;
-  color: var(--muted);
+  background: var(--surface);
+  color: var(--fg);
   font: inherit;
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 650;
   line-height: 1.5;
   cursor: pointer;
@@ -1212,18 +1241,34 @@ export const CHAT_ROUTE_CHROME_STYLES = `
 }
 [${CHAT_ROUTE_HOST_ATTR}] .chat-thread-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   border-bottom: 1px solid var(--border-subtle);
   padding: 10px 12px;
 }
 [${CHAT_ROUTE_HOST_ATTR}] .chat-thread-title {
+  flex: 1 1 9rem;
   min-width: 0;
   margin: 0;
   font-size: 14px;
   font-weight: 650;
   overflow-wrap: anywhere;
+}
+[${CHAT_ROUTE_HOST_ATTR}] .chat-thread-header > [data-prompt-schedules] {
+  margin-inline-start: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+[${CHAT_ROUTE_HOST_ATTR}] .chat-thread-header > [data-prompt-schedules]:has(details[open]) {
+  flex-basis: 100%;
+}
+[${CHAT_ROUTE_HOST_ATTR}] .chat-thread-header > [data-prompt-schedules] summary {
+  min-height: var(--wc-control-h, 38px);
+  box-sizing: border-box;
+  padding: 6px 8px;
+  align-content: center;
+  font-size: 13px;
 }
 [${CHAT_ROUTE_HOST_ATTR}] .chat-branch-origin {
   flex: none;
@@ -1473,6 +1518,7 @@ export const CHAT_ROUTE_CHROME_STYLES = `
 [data-recued-chat-asset-context],
 [data-recued-chat-contact-context],
 [data-recued-chat-calendar-context],
+[data-recued-chat-connected-pdf-context],
 [${CHAT_ROUTE_DATA_DIAGNOSIS_CONTEXT_ATTR}],
 [${CHAT_ROUTE_PLAN_CONTEXT_ATTR}] {
   display: flex;
@@ -1485,8 +1531,8 @@ export const CHAT_ROUTE_CHROME_STYLES = `
   border-radius: var(--chat-radius-panel);
   background: var(--accent-weak);
 }
-[data-recued-chat-asset-context] > div, [data-recued-chat-contact-context] > div, [data-recued-chat-calendar-context] > div {min-width:0;overflow-wrap:anywhere}
-[data-recued-chat-asset-context] p, [data-recued-chat-contact-context] p, [data-recued-chat-calendar-context] p {margin:4px 0 0;font-size:0.85rem}
+[data-recued-chat-asset-context] > div, [data-recued-chat-contact-context] > div, [data-recued-chat-calendar-context] > div, [data-recued-chat-connected-pdf-context] > div {min-width:0;overflow-wrap:anywhere}
+[data-recued-chat-asset-context] p, [data-recued-chat-contact-context] p, [data-recued-chat-calendar-context] p, [data-recued-chat-connected-pdf-context] p {margin:4px 0 0;font-size:0.85rem}
 [${CHAT_ROUTE_HOST_ATTR}] .chat-context-remove {flex-shrink:0;white-space:nowrap}
 [${CHAT_ROUTE_FOLLOWUP_CONTEXT_ATTR}] .chat-followup-context-copy,
 [${CHAT_ROUTE_DATA_DIAGNOSIS_CONTEXT_ATTR}] .chat-followup-context-copy,
@@ -1587,6 +1633,14 @@ export const CHAT_ROUTE_CHROME_STYLES = `
 }
 [${CHAT_ROUTE_HOST_ATTR}] .chat-composer-footer > [${CHAT_ROUTE_SEND_ATTR}] {
   margin-left: auto;
+}
+[${CHAT_ROUTE_HOST_ATTR}] .chat-composer-read-only {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-size: .85rem;
+}
+[${CHAT_ROUTE_HOST_ATTR}] .chat-composer-read-only + [${CHAT_ROUTE_SEND_ATTR}] {
+  margin-left: 0;
 }
 [${CHAT_ROUTE_HOST_ATTR}] .chat-composer-model {
   display: flex;
@@ -2244,6 +2298,9 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
   opacity: .65;
   cursor: not-allowed;
 }
+[${CHAT_ROUTE_COLLEAGUE_WAIT_ATTR}] {
+  margin-left: 6px;
+}
 [${CHAT_ROUTE_ACTIVITY_DISH_STATUS_ATTR}] {
   margin-left: 6px;
   color: var(--muted);
@@ -2873,6 +2930,9 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
 [${CHAT_ROUTE_COMPOSER_MORE_ATTR}] {
   margin-left: auto;
 }
+[${CHAT_ROUTE_COMPOSER_MORE_ATTR}][data-menu-at-trigger] {
+  position: relative;
+}
 [${CHAT_ROUTE_COMPOSER_MORE_ATTR}] > summary {
   box-sizing: border-box;
   list-style: none;
@@ -2893,13 +2953,17 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
   display: none;
 }
 [${CHAT_ROUTE_COMPOSER_MORE_ATTR}] .chat-composer-actions--menu {
-  /* Anchor above the composer, leaving its message field available to
-     dismiss the menu by pointer or keyboard. */
+  /* Start above the composer so the message field stays available. */
   position: absolute;
   right: 0;
   bottom: calc(100% + 6px);
   flex-direction: column;
   min-width: 168px;
+  max-height: min(48vh, 20rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
+  flex-wrap: nowrap;
   padding: 6px;
   border: 1px solid var(--border);
   border-radius: var(--chat-radius-panel);
@@ -2913,6 +2977,25 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
   text-align: left;
   width: 100%;
 }
+.chat-saved-draft {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 0;
+  font-size: .875rem;
+}
+.chat-saved-draft p { margin: 0; }
+.chat-saved-draft-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-saved-draft-actions button {
+  min-height: var(--wc-control-h, 38px);
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--chat-radius-control);
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+}
+.chat-saved-draft pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9rem; overflow: auto; }
 /* §D.L1 — the [✎ Create] overlay styles live in compose/create-overlay.ts
    (extracted in shell-frame Step 5, shared with the §D.L2 drawer seat). */
 @media (prefers-reduced-motion: reduce) {
@@ -2968,7 +3051,7 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
     }
   }
 }
-@media (max-width: 820px) {
+@media ${NARROW_CHAT_WORKSPACE} {
   [${CHAT_ROUTE_HOST_ATTR}] .chat-route-header {
     display: flex;
     justify-content: space-between;
@@ -2977,6 +3060,7 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
   [${CHAT_ROUTE_HOST_ATTR}] .chat-route-shell {
     grid-template-columns: 1fr;
   }
+  [${CHAT_ROUTE_HOST_ATTR}] .chat-thread-header > [data-prompt-schedules] { flex-basis: 100%; }
   [${CHAT_ROUTE_SESSION_LIST_ATTR}] {
     display: none;
     max-height: none;
@@ -3057,7 +3141,6 @@ export const CHAT_ROUTE_STYLES = [
   REFERENCE_PROVENANCE_STYLES,
   FORM_RENDERER_STYLES,
   MAIL_COMPOSE_STYLES,
-  FILE_PICK_STYLES,
   CHAT_ROUTE_CHROME_STYLES,
   CHAT_MESSENGER_LIST_STYLES,
   CHAT_HISTORY_FILTER_STYLES,
@@ -3070,8 +3153,11 @@ export const CHAT_ROUTE_STYLES = [
   ANSWER_SOURCES_STYLES,
   ANSWER_TEXT_STYLES,
   ANSWER_COPY_STYLES,
+  CHAT_MODEL_INPUT_STYLES,
   LINKED_MAIL_HEADER_STYLES,
+  AI_AUTOMATION_CASE_BAR_STYLES,
   PLAN_CLAIM_STYLES,
+  PLAN_REPLY_STYLES,
   BROWSER_ACTIONS_SWITCH_STYLES,
 ].join('\n');
 
@@ -3118,6 +3204,7 @@ export interface BootstrapChatRouteOptions {
    *  button renders only when at least one is wired. */
   contactUpsertCaller?: ComposeContactUpsertCaller;
   workEntityUpsertCaller?: ComposeWorkEntityUpsertCaller;
+  quickTaskSave?: import('../compose/quick-task-save.js').QuickTaskSaveCallers;
   /** Shell-frame Step 4c — opens the one shell-owned Run palette. Chat keeps
    *  its contextual composer/activation entry, but no longer owns recipe
    *  inventory, action callers, portal lifetime, or leave guards. */
@@ -3139,6 +3226,8 @@ export interface BootstrapChatRouteOptions {
    * `#chat/new` remains an explicit blank draft. Defaults to `new` so narrow
    * embedded mounts preserve their established composer-first behavior. */
   initialLanding?: 'history' | 'new';
+  /** D-410 slice 4b — `#chat/cases/<automation_id>`: the list, showing that AI automation's cases alone. */
+  initialHistoryAutomation?: string;
   /** Silent History API writer owned by the shell. Chat calls it after an
    * in-place transition so session selection, lazy creation, and New chat
    * remain reload/back-addressable without remounting the active route. */
@@ -3184,6 +3273,7 @@ export interface BootstrapChatRouteOptions {
   /** Exact reviewed action to reveal after hydration. `initialMessageId`
    * remains a calm fallback only when this durable plan is unavailable. */
   initialPlanId?: string;
+  initialRevisionPlanId?: string;
   /** Owner choice after reviewing a run-linked Data item. Presentation-only:
    * it cannot approve, send, or retry the focused action. */
   initialDataVerificationReturn?: ChatDataVerificationReturn;
@@ -3390,9 +3480,11 @@ const deriveSessionTitle = (message: string): string => {
 };
 
 const sessionTitle = (
-  session: Pick<ChatSessionSummary | ChatSession, 'id' | 'title'> | null,
+  session: Pick<ChatSessionSummary, 'id' | 'title' | 'ai_case'> | null,
 ): string => {
   if (session === null) return 'No chat selected';
+  const comment = session.ai_case?.comment;
+  if (comment) return `${comment.status} · ${comment.author} · ${session.title ?? 'YouTube'}`;
   return session.title ?? `Chat ${session.id}`;
 };
 
@@ -3582,12 +3674,45 @@ const planDetailEntries = (
   return [['Details', planDetailValue(args)]];
 };
 
-const planStatusLabel = (card: PlanApprovalCard): string => {
+/** D-410 slice 4a — a held write an AI automation withdrew before anyone answered it (`withdrawn`): the line under
+ *  its title and what happened. Nothing ran, and no one said no. */
+const PLAN_WITHDRAWN_WORDS: Record<NonNullable<PlanApprovalCard['withdrawn']>, { readonly scope: string; readonly hint: string }> = {
+  owner_answered: {
+    scope: 'Withdrawn when you replied',
+    hint: 'You replied in the case’s email thread yourself, so the automation withdrew it and nothing ran.',
+  },
+  taken_over: {
+    scope: 'Withdrawn when you took the case over',
+    hint: 'You took the case over, so the automation withdrew it and nothing ran.',
+  },
+  // D-410 slice 10 — a reply waiting for its time the customer wrote past (§4.1).
+  newer_message: {
+    scope: 'Withdrawn when the customer wrote again',
+    hint: 'The customer wrote again before it went, so the automation withdrew it and nothing ran.',
+  },
+  other: {
+    scope: 'Withdrawn by the automation',
+    hint: 'The automation withdrew it before anyone answered, so nothing ran.',
+  },
+};
+
+/** A held group every card of which an automation withdrew: their one reason, or `other` when they differ. */
+const groupWithdrawn = (cards: ReadonlyArray<PlanApprovalCard>): NonNullable<PlanApprovalCard['withdrawn']> | undefined => {
+  const reasons = new Set(cards.map((card) => card.withdrawn));
+  if (reasons.has(undefined)) return undefined;
+  return reasons.size === 1 ? cards[0]!.withdrawn : 'other';
+};
+
+/** `waiting`: D-410 slice 10 — the card's call is held for its time (Notify first), in its words (`aiCaseWaitingWords`). */
+const planStatusLabel = (card: PlanApprovalCard, waiting?: { readonly status: string }): string => {
   if (card.status === 'proposed' && card.payload_available === false) {
     return 'Recued cannot show this';
   }
-  if (card.status === 'proposed') return 'Needs a look';
-  if (card.status === 'cancelled') return card.replaced === true ? 'Replaced' : card.lapsed === true ? 'Expired' : 'Cancelled';
+  if (card.status === 'proposed') return waiting?.status ?? 'Needs a look';
+  if (card.status === 'cancelled') {
+    if (card.revision_note !== undefined) return 'Revision requested';
+    return card.withdrawn !== undefined ? 'Withdrawn' : card.replaced === true ? 'Replaced' : card.lapsed === true ? 'Expired' : 'Cancelled';
+  }
   if (card.execution?.status === 'running') return 'Running';
   if (card.execution?.status === 'completed') return 'Completed';
   if (card.execution?.status === 'held') return 'Paused';
@@ -3597,13 +3722,15 @@ const planStatusLabel = (card: PlanApprovalCard): string => {
       ? 'Stopped'
       : 'Unconfirmed';
   }
-  if (card.status === 'approved') return 'Approved once';
+  // D-410 slice 10 — it went because nobody stopped it in its time: no one approved it.
+  if (card.status === 'approved') return card.unstopped === true ? 'Going ahead' : 'Approved once';
   return 'Cancelled';
 };
 
-const planExecutionTitle = (receipt: PlanExecutionReceipt): string => {
+/** `unstopped`: D-410 slice 10 — it went because nobody stopped it in its time, so no one said yes to it. */
+const planExecutionTitle = (receipt: PlanExecutionReceipt, unstopped = false): string => {
   if (receipt.status === 'completed' && receipt.local_receipt) return 'Change confirmed';
-  if (receipt.status === 'running') return 'Doing what you said yes to';
+  if (receipt.status === 'running') return unstopped ? 'Going ahead: nobody stopped it' : 'Doing what you said yes to';
   if (receipt.status === 'completed') return 'Done';
   if (receipt.status === 'unknown') return 'Somebody needs to check what happened';
   if (receipt.status === 'failed') {
@@ -3612,11 +3739,13 @@ const planExecutionTitle = (receipt: PlanExecutionReceipt): string => {
       : 'Recued is not sure it finished';
   }
   if (receipt.hold_kind === 'approval') return 'This needs another yes from you';
+  // D-410 ruling 22 — a colleague's yes, not the owner's.
+  if (receipt.hold_kind === 'colleague') return 'Waiting for a colleague\'s yes';
   if (receipt.hold_kind === 'container_pick') return 'You have to pick where it goes';
   return 'You need to look at this again';
 };
 
-const planExecutionDetail = (receipt: PlanExecutionReceipt): string => {
+const planExecutionDetail = (receipt: PlanExecutionReceipt, unstopped = false): string => {
   if (receipt.status === 'completed' && receipt.local_receipt) {
     const caller = receipt.recovered_from === 'failed'
       ? 'The caller reported a failure after this change committed. '
@@ -3628,7 +3757,9 @@ const planExecutionDetail = (receipt: PlanExecutionReceipt): string => {
       + 'This confirmation does not run the action again.';
   }
   if (receipt.status === 'running') {
-    return 'Your server says Chat used the one-off yes you gave, for exactly these details.';
+    return unstopped
+      ? 'Nobody stopped it in its time, so your server is doing it, with exactly these details.'
+      : 'Your server says Chat used the one-off yes you gave, for exactly these details.';
   }
   if (receipt.status === 'completed') {
     return 'Your server says it finished, using exactly the details you saw.';
@@ -3645,7 +3776,9 @@ const planExecutionDetail = (receipt: PlanExecutionReceipt): string => {
   if (receipt.reason === 'execution_error') {
     return 'It never said it finished. Check the other side before you try again.';
   }
-  return 'It did not do what you said yes to. Recued will not try again by itself.';
+  return unstopped
+    ? 'It did not go through. Recued will not try again by itself.'
+    : 'It did not do what you said yes to. Recued will not try again by itself.';
 };
 
 type DataVerificationRunMatch = 'matched' | 'unverified' | 'mismatched';
@@ -3730,6 +3863,8 @@ const planGroupHint = (cards: readonly PlanApprovalCard[], statuses: readonly Pl
         + 'these details. You can also answer it from your phone or your messages.';
   }
   if (statuses.every((status) => status === 'cancelled')) {
+    const withdrawn = groupWithdrawn(cards);
+    if (withdrawn !== undefined) return PLAN_WITHDRAWN_WORDS[withdrawn].hint;
     return cards.every((card) => card.lapsed === true)
       ? 'Their approval expired before anyone answered it, so nothing ran. Ask Chat again if you still want them.'
       : 'Nothing ran. Ask Chat again if you want to look at something different.';
@@ -3747,12 +3882,15 @@ const planCardHint = (
     readonly continuationSent: boolean;
     readonly retryPrepared: boolean;
     readonly retryStage?: 'checking' | 'response_ready' | 'fresh_approval';
+    /** D-410 slice 10 — its call is held for its time (Notify first), in its words (`aiCaseWaitingWords`). */
+    readonly waiting?: { readonly hint: string };
   },
 ): string => {
   if (card.status === 'proposed' && card.payload_available === false) {
     return 'Recued could not get the details back. You can still mark '
       + 'this proposal cancelled so it can never run.';
   }
+  if (card.status === 'proposed' && state.waiting !== undefined) return state.waiting.hint;
   if (card.status === 'proposed') {
     if (card.retry_of_plan_id !== undefined) {
       return 'Chat has suggested trying again after checking. Nothing ran '
@@ -3767,6 +3905,8 @@ const planCardHint = (
       + 'with exactly these details. It does not run it yet.';
   }
   if (card.status === 'cancelled') {
+    // D-410 slice 4a — no one said no: the automation stood down for the owner.
+    if (card.withdrawn !== undefined) return PLAN_WITHDRAWN_WORDS[card.withdrawn].hint;
     // D-343 — no one said no: a newer version took its place.
     if (card.replaced === true) return 'A newer version replaced it before anyone answered, so nothing ran. Answer the newer one.';
     // D-329 — no one said no: the approval waited too long and was withdrawn everywhere.
@@ -3798,6 +3938,24 @@ const planCardHint = (
     if (state.retryStage === 'fresh_approval') {
       return 'There is a new yes to give below. Nothing has run, and it cannot '
         + 'reuse the last one.';
+    }
+  }
+  // D-410 slice 10 — it went because nobody stopped it in its time: no one said yes to it.
+  if (card.unstopped === true && card.status === 'approved') {
+    const ran = card.execution;
+    if (ran === undefined) return 'Nobody stopped it in its time, so Recued is doing it now, and Chat will say when it is done.';
+    if (ran.status === 'running') return 'Nobody stopped it in its time, so Recued is doing it now.';
+    if (ran.status === 'completed') return 'Nobody stopped it in its time, so it went. It is done.';
+    if (ran.status === 'unknown' && !state.retryPrepared) {
+      return 'Nobody stopped it in its time, so it went, but Recued could not find out how it ended. '
+        + 'Check the other side before you try again.';
+    }
+    if (ran.status === 'failed' && ran.reason === 'run_cancelled') {
+      return 'You stopped this. Nothing will run again by itself.';
+    }
+    if (ran.status === 'failed' && !state.retryPrepared) {
+      return 'Nobody stopped it in its time, so it went, but Recued is not sure it finished. '
+        + 'Check the other side before you try again.';
     }
   }
   if (card.execution?.status === 'running') {
@@ -4119,6 +4277,7 @@ export const bootstrapChatRoute = (
 
   let disposed = false;
   let filePickerAbort: AbortController | null = null;
+  let conversationChangesAbort: AbortController | null = null;
   let pendingInitialFiles = opts.initialFileAttachments ?? [];
   let state: ChatRouteState = {
     phase: 'loading',
@@ -4150,7 +4309,8 @@ export const bootstrapChatRoute = (
   // blanking mid-compose. Conversation switches park it in memory; only a
   // confirmed send or explicit discard clears the draft.
   let composerDraft = '';
-  let composerDraftOwner: { sessionId: string | null; discarded: boolean } = {
+  let readOnlySendAvailable = false;
+  let composerDraftOwner: { sessionId: string | null; discarded: boolean; readOnly?: boolean; revisionOfPlanId?: string } = {
     sessionId: opts.initialSessionId?.trim() || null, discarded: false,
   };
   // DOM nodes change on every full render. Owners and row ids survive it;
@@ -4178,6 +4338,7 @@ export const bootstrapChatRoute = (
   let historyLandingActive = opts.initialLanding === 'history';
   let mobileHistoryOpen = false;
   let historyFiltersOpen = false;
+  const narrowHistory = doc.defaultView?.matchMedia?.(NARROW_CHAT_WORKSPACE);
   const historyPanelId = `recued-chat-history-${crypto.randomUUID()}`;
   let pendingRecoveryDraft =
     opts.initialRecoveryDraft !== undefined
@@ -4224,11 +4385,26 @@ export const bootstrapChatRoute = (
   let recentHistorySessions: readonly ChatSessionSummary[] = [];
   const deletedHistorySessions = new Set<string>();
   const historyPages = createHistorySessionPages(request => opts.conn('chat.sessions.list', request));
+  let lastHistoryFilters = '';
+  /** Whether `routeRoot` exists yet (it is made further down): a filter set while the route is built, as
+   *  `initialHistoryAutomation`'s, has no list to scroll back, and reading the root then throws. */
+  let routeBuilt = false;
   const historyFilters = createHistoryFilters({ document: doc,
     save: patch => opts.conn('prefs.set', { patch }),
-    changed: () => { refreshHistoryFilters(); if (state.phase === 'ready' && historyPages.state().available
-      && appliedHistoryScope !== historyPages.scopeKey(historyScope())) scheduleHistoryRefresh(); },
+    changed: () => {
+      const selected = JSON.stringify([historyFilters.filters(), historyFilters.scope()]);
+      if (selected !== lastHistoryFilters) {
+        lastHistoryFilters = selected;
+        const browse = routeBuilt ? routeRoot.querySelector?.<HTMLElement>(CHAT_HISTORY_BROWSE) : null;
+        if (browse) browse.scrollTop = 0;
+      }
+      refreshHistoryFilters();
+      if (state.phase === 'ready' && historyPages.state().available
+        && appliedHistoryScope !== historyPages.scopeKey(historyScope())) scheduleHistoryRefresh();
+    },
   });
+  lastHistoryFilters = JSON.stringify([historyFilters.filters(), historyFilters.scope()]);
+  if (opts.initialHistoryAutomation !== undefined) historyFilters.showCases(opts.initialHistoryAutomation);
   const historyScope = (): HistorySessionScope => ({ ...(historyQuery.trim() ? { query: historyQuery.trim() } : {}),
     ...(hasChatHistoryFilters(historyFilters.filters()) ? { filters: { ...historyFilters.filters() } } : {}) });
   const historyMessageSearch = createHistoryMessageSearch({
@@ -4340,7 +4516,7 @@ export const bootstrapChatRoute = (
   // history-row wrapper's focus + address work needed a generation of its own.
   let navigationRequest = 0;
   let branchNavigationRequest = 0;
-  const answerBranches = new Map<string, {
+  const messageBranches = new Map<string, {
     creationId: string;
     pending: boolean;
     sessionId?: string;
@@ -4355,6 +4531,23 @@ export const bootstrapChatRoute = (
     // D-408 slice 8 — prepare an answer when a reply arrives, per Chat.
     setReplyPrepare: (sessionId, enabled) => opts.conn('mail.work.reply_prepare.set', { session_id: sessionId, enabled }),
   });
+  // D-410 slice 4a, part 2 — a case's Chat: whether its AI automation works it, with Take over and Hand back (ruling 15).
+  // Read with the linked email when another Chat opens, and again when the server says its case changed.
+  const aiCase = createAiAutomationCaseBar({
+    read: sessionId => opts.conn('ai_automation.case.get', { chat_session_id: sessionId }),
+    takeOver: caseId => opts.conn('ai_automation.case.take_over', { case_id: caseId }),
+    correct: request => opts.conn('ai_automation.action.wrong_call', request),
+    handBack: caseId => opts.conn('ai_automation.case.hand_back', { case_id: caseId }),
+    // D-410 slice 12e, its fifth part — and Done on a tenant's request.
+    done: caseId => opts.conn('ai_automation.case.done', { case_id: caseId }),
+    repaint: () => renderPreservingHandoffFocus(),
+  });
+  /** D-410 slice 10 — the call of the open Chat's case this card is, while it is held for its time (Notify first), as the
+   *  case's view its bar read lists it. None for any other card, or until the read answers: the card is then any held
+   *  write's. */
+  const waitingOf = (card: Pick<PlanApprovalCard, 'status' | 'hold_run_id'>): AiAutomationCaseWaiting | undefined =>
+    card.status !== 'proposed' || card.hold_run_id === undefined ? undefined
+      : aiCase.waiting(state.thread.session?.id ?? null).find((one) => one.hold_run_id === card.hold_run_id);
   let linkedMailSessionId: string | null | undefined;
   // Turns THIS TAB dispatched that have not settled yet, grouped by session.
   // A turn is the SERVER's work, not a composer lock: after chat.send acks, a
@@ -4438,19 +4631,17 @@ export const bootstrapChatRoute = (
     else if (panelFocused) focusDeliveryPanel(false);
     queueView.restoreFocus(doc, routeRoot, queueFocus, () => focusComposer(true));
   };
+  const loadComposerReply = async (sessionId: string, targetId: string): Promise<ChatReplyDraft> => {
+    // Read the exact target from retained history, including older pages.
+    const snapshot = await opts.conn('chat.session.get', { session_id: sessionId,
+      around_message_id: targetId, mark_seen: false }).catch(() => null);
+    const target = snapshot?.messages.find(message => message.id === targetId
+      && message.session_id === sessionId
+      && (message.role === 'user' || message.role === 'assistant' || message.role === 'notice'));
+    return target ? replyDraftForMessage(target) : { sessionId, messageId: targetId };
+  };
   const queueView = createChatQueueView(opts.conn, renderCoordination, async (draft, current) => {
-    let reply: ChatReplyDraft | null = null;
-    if (draft.reply_to_message_id) {
-      // Resolve the quote from current retained history, including older pages.
-      // Failure leaves a removable unavailable quote, never a different target.
-      const targetId = draft.reply_to_message_id;
-      const snapshot = await opts.conn('chat.session.get', { session_id: draft.session_id,
-        around_message_id: targetId }).catch(() => null);
-      const target = snapshot?.messages.find(message => message.id === targetId
-        && message.session_id === draft.session_id
-        && (message.role === 'user' || message.role === 'assistant' || message.role === 'notice'));
-      reply = target ? replyDraftForMessage(target) : { sessionId: draft.session_id, messageId: targetId };
-    }
+    const reply = draft.reply_to_message_id ? await loadComposerReply(draft.session_id, draft.reply_to_message_id) : null;
     // Check AFTER every await. Typing, uploading, recording, navigation and a
     // concurrent send all keep ownership of the current composer.
     if (!current() || disposed || state.thread.session?.id !== draft.session_id || openingSessionId !== null
@@ -4463,6 +4654,8 @@ export const bootstrapChatRoute = (
     composerRecordContext = recordHandoff?.context ?? null;
     composerDraftProtected = true;
     composerReply = reply;
+    composerDraftOwner.readOnly = draft.read_only;
+    composerDraftOwner.revisionOfPlanId = draft.revision_of_plan_id;
     pendingSubmission = null;
     settleTrackedTurn(draft.session_id, draft.turn_id);
     composerAttachments.restore(draft.attachments ?? []);
@@ -4527,12 +4720,18 @@ export const bootstrapChatRoute = (
     if (!hasChatHistoryFilters(historyFilters.filters())) return undefined;
     if (historyPages.state().available && appliedHistoryScope !== historyPages.scopeKey(historyScope())) return 'Loading matching chats…';
     if (!messengerList.filtersAvailable()) return 'This server cannot filter chats. Clear the filters to see them all.';
+    // D-410 slice 4b — a server that answered without the case filters ignored them, so its list holds every chat.
+    if (hasChatHistoryCaseFilters(historyFilters.filters()) && historyFilters.caseFiltersAvailable() === false) {
+      return 'This server cannot show AI automation cases alone. Update Recued, or clear the filters to see every chat.';
+    }
     if (messengerList.statusUnavailable()) return 'Recued cannot tell whether Chat is connected. Reconnect, or clear the filters.';
     return undefined;
   };
   const matchesHistoryFilters = (session: ChatSessionSummary): boolean => {
     const projection = messengerList.project(session);
-    return chatSessionMatchesFilters(projection, historyFilters.filters(), projection.stale);
+    // D-410 slice 4b — a case's Chat carries its case, which the case filters read.
+    return chatSessionMatchesFilters({ ...projection, ...(session.ai_case ? { ai_case: session.ai_case } : {}) },
+      historyFilters.filters(), projection.stale);
   };
   const updateHistorySearchScope = (): void => {
     const filtered = hasChatHistoryFilters(historyFilters.filters());
@@ -4628,6 +4827,7 @@ export const bootstrapChatRoute = (
   let initialSessionIdOnLoad = opts.initialSessionId?.trim() || null;
   let initialMessageIdOnLoad = opts.initialMessageId?.trim() || null;
   let initialPlanIdOnLoad = opts.initialPlanId?.trim() || null;
+  let initialRevisionPlanId = opts.initialRevisionPlanId;
   interface DataVerificationLanding {
     readonly address: ChatPlanAddress;
     readonly context: ChatDataVerificationReturn;
@@ -5083,8 +5283,10 @@ export const bootstrapChatRoute = (
     recovery: opts.promptRecovery,
     ...(opts.subscribe ? { subscribe: opts.subscribe } : {}) });
   const routeRoot = doc.createElement('div');
+  routeBuilt = true;
   const answerCodeCopy = createAnswerCodeCopy(doc, routeRoot);
   const answerCopy = createAnswerCopy(doc, routeRoot);
+  const modelInputs = createChatModelInputs(doc, routeRoot, opts.conn);
   const requestRecipe = opts.requestRecipe ? createRequestRecipe(doc, opts.requestRecipe) : undefined;
   routeRoot.setAttribute(CHAT_ROUTE_HOST_ATTR, '');
 
@@ -5490,7 +5692,7 @@ export const bootstrapChatRoute = (
     card.focus?.({ preventScroll: true });
   };
 
-  const preserveChatAnswerHistory = (messageId: string): void => {
+  const preserveChatMessageHistory = (messageId: string): void => {
     const sessionId = state.thread.session?.id;
     if (sessionId === undefined) return;
     const hash = serializeChatAnswerAddress({ sessionId, messageId });
@@ -5720,6 +5922,14 @@ export const bootstrapChatRoute = (
           }
           line.appendChild(control);
         }
+        // D-410 ruling 22 — a call only a colleague can approve: where the owner can stop waiting instead.
+        if (row.kind === 'tool' && row.waits_for_colleague === true) {
+          const approvals = doc.createElement('a');
+          approvals.setAttribute(CHAT_ROUTE_COLLEAGUE_WAIT_ATTR, '');
+          approvals.setAttribute('href', serializeShellRoute('approvals'));
+          approvals.textContent = 'Remind them, or stop waiting, in Approvals';
+          line.appendChild(approvals);
+        }
         block.appendChild(line);
       }
     }
@@ -5772,8 +5982,8 @@ export const bootstrapChatRoute = (
 
   const renderMessage = (
     host: HTMLElement,
-    message: Pick<ChatMessage, 'role' | 'content' | 'id' | 'turn_id' | 'tool_call' | 'reply_to' | 'attachments' | 'source_citations' | 'execution_source' | 'notice' | 'answered_without_model' | 'reached_round_limit' | 'mail_reply_draft'>
-      & Partial<Pick<ChatMessage, 'target_server'>>,
+    message: Pick<ChatMessage, 'role' | 'content' | 'id' | 'turn_id' | 'tool_call' | 'reply_to' | 'attachments' | 'source_citations' | 'execution_source' | 'notice' | 'answered_without_model' | 'reached_round_limit' | 'mail_reply_draft' | 'read_only'>
+      & Partial<Pick<ChatMessage, 'target_server' | 'contributor' | 'model_used'>>,
     activity: ReadonlyArray<ChatActivityRow> = [],
     pendingText?: string,
   ): HTMLElement => {
@@ -5793,13 +6003,22 @@ export const bootstrapChatRoute = (
       : message.role === 'notice' ? noticeHeading(message.notice?.title)
         : withoutAi !== undefined ? `${messageRoleLabel(message.role)} · ${withoutAi}` : messageRoleLabel(message.role);
     if (withoutAi !== undefined) row.setAttribute('data-chat-without-ai', '');
+    const commentDraft = message.role === 'assistant' && message.model_used?.provider === 'recued'
+      && message.model_used.model_id === AI_AUTOMATION_COMMENT_DRAFT_MODEL;
+    if (commentDraft) role.textContent += ' · YouTube draft';
+    if (message.role === 'assistant' && message.model_used?.provider === 'recued'
+      && message.model_used.model_id === AI_AUTOMATION_DISCORD_DRAFT_MODEL) role.textContent += ' · Discord draft';
     if (message.role === 'assistant' && message.mail_reply_draft) role.textContent += ' · Reply draft';
+    if (message.role === 'user' && message.read_only === true) role.textContent += ' · Read only';
     if (message.tool_call) {
       const labels = {
         running: 'Running', held: 'Waiting to hear back', succeeded: 'Completed',
         failed: 'Failed', interrupted: 'Stopped part-way. Recued does not know what happened',
       };
-      role.textContent += ` · ${labels[message.tool_call.state]}`;
+      // D-410 ruling 22 — a call waiting for a colleague says for whom.
+      const colleague = message.tool_call.state === 'held' ? colleagueCallWords(message.tool_call) : undefined;
+      role.textContent += ` · ${colleague !== undefined
+        ? `${colleague.charAt(0).toUpperCase()}${colleague.slice(1)}` : labels[message.tool_call.state]}`;
     }
     const messageHeading = doc.createElement('div'); messageHeading.className = 'chat-message-heading';
     messageHeading.appendChild(role); row.appendChild(messageHeading);
@@ -5823,7 +6042,7 @@ export const bootstrapChatRoute = (
       content.setAttribute('role', 'status');
       content.setAttribute('aria-live', 'polite');
       content.textContent = pendingText;
-    } else if (message.role === 'assistant' && message.mail_reply_draft) {
+    } else if (commentDraft || (message.role === 'assistant' && message.mail_reply_draft)) {
       content.textContent = message.content;
     } else if (message.role === 'assistant') {
       // A turn can contain distinct replies. Reuse its live controls only for
@@ -5834,7 +6053,8 @@ export const bootstrapChatRoute = (
       const recordHandoff = message.role === 'user' ? readRecordChatMessage(message.content) : null;
       const handoff = message.role === 'user' ? readMailWorkChatPrompt(message.content) : null;
       if (recordHandoff !== null) {
-        content.setAttribute(isSelectedRecordsContext(recordHandoff.context) ? 'data-chat-records-question' : isContactChatContext(recordHandoff.context) ? 'data-chat-contact-question' : isCalendarChatContext(recordHandoff.context) ? 'data-chat-calendar-question' : 'data-chat-asset-question', '');
+        content.setAttribute(isSelectedRecordsContext(recordHandoff.context) ? 'data-chat-records-question' : isContactChatContext(recordHandoff.context) ? 'data-chat-contact-question' : isCalendarChatContext(recordHandoff.context) ? 'data-chat-calendar-question'
+          : isConnectedPdfChatContext(recordHandoff.context) ? 'data-chat-connected-pdf-question' : 'data-chat-asset-question', '');
         const question = doc.createElement('p'); question.textContent = recordHandoff.question; content.appendChild(question);
         if (isSelectedRecordsContext(recordHandoff.context)) {
           const links = doc.createElement('ul'); links.setAttribute('aria-label', 'Selected records');
@@ -5842,7 +6062,8 @@ export const bootstrapChatRoute = (
           if (recordHandoff.context.base) { const item = doc.createElement('li'), link = doc.createElement('a'); link.href = recordChatHref(recordHandoff.context.base); link.textContent = 'Open original selected context'; item.appendChild(link); links.appendChild(item); }
           content.appendChild(links);
         } else {
-          const link = doc.createElement('a'); link.href = recordHandoff.href; link.textContent = isContactChatContext(recordHandoff.context) ? 'Open selected contact' : isCalendarChatContext(recordHandoff.context) ? 'Open selected event' : 'Open selected asset'; content.appendChild(link);
+          const link = doc.createElement('a'); link.href = recordHandoff.href; link.textContent = isContactChatContext(recordHandoff.context) ? 'Open selected contact' : isCalendarChatContext(recordHandoff.context) ? 'Open selected event'
+            : isConnectedPdfChatContext(recordHandoff.context) ? 'Open selected PDF' : 'Open selected asset'; content.appendChild(link);
         }
         const details = doc.createElement('details'); const summary = doc.createElement('summary'); summary.textContent = 'Context supplied to Recued';
         if (expandedAssetContexts.has(message.id)) details.setAttribute('open', '');
@@ -5937,33 +6158,25 @@ export const bootstrapChatRoute = (
     if (message.role === 'assistant' && pendingText === undefined && message.content.trim()) {
       const actions = answerCopy.append(row, message, quoteSession);
       if (quoteSession && state.thread.branching_available && message.target_server === 'self') {
-        const key = JSON.stringify([quoteSession, message.id]);
-        const branch = answerBranches.get(key);
-        const button = doc.createElement('button');
-        button.type = 'button';
-        button.className = 'chat-answer-branch';
-        button.setAttribute(ANSWER_CONTROL_ATTR, JSON.stringify([key, 'branch']));
-        button.setAttribute('aria-disabled', String(branch?.pending === true));
-        button.setAttribute('aria-busy', String(branch?.pending === true));
-        button.textContent = branch?.pending ? 'Opening branch…'
-          : branch?.sessionId ? 'Open branch' : 'Branch from this answer';
-        button.addEventListener('click', () => {
-          button.focus({ preventScroll: true });
-          void branchFromAnswer(quoteSession, message.id);
-        });
-        actions.appendChild(button);
-        if (branch?.error) {
-          const error = doc.createElement('span');
-          error.setAttribute('role', 'alert');
-          error.textContent = branch.error;
-          actions.appendChild(error);
-        }
+        appendBranchControl(actions, quoteSession, message.id);
+      }
+      if (quoteSession && state.thread.model_inputs_available && message.target_server === 'self'
+        && !message.answered_without_model) {
+        modelInputs.append(actions, quoteSession, message.id);
       }
       requestRecipe?.append(actions, message, quoteSession);
       // 2026-11-21 — the latest answer that stopped at its rounds offers Continue (`continue-answer.ts`).
       if (offersContinue(message, state.thread.messages.at(-1)?.id)) {
         appendContinue(doc, actions, message, (text) => { void sendMessage(text); }, state.sending);
       }
+    }
+    if (quoteSession && state.thread.question_revision_available && message.role === 'user' && message.target_server === 'self'
+      && pendingText === undefined && (message.contributor ?? 'user') === 'user' && isOwnerQuestionSource(message.execution_source)
+      && (message.content.trim() || message.attachments?.length)) {
+      const actions = doc.createElement('div');
+      actions.className = 'chat-answer-actions';
+      appendBranchControl(actions, quoteSession, message.id, 'question');
+      row.appendChild(actions);
     }
     if (pendingText === undefined) renderActivity(row, activity, activityKey);
     host.appendChild(row);
@@ -5978,6 +6191,8 @@ export const bootstrapChatRoute = (
   // D-336 slice E — a held save's relationship as its card shows it, by plan. View-local:
   // what the owner changed and has not yet said yes to dies with the tab.
   const planClaimDrafts = new Map<string, PlanClaimDraft>();
+  // D-410 slice 4a, part 2 — an AI automation's held reply as its card shows it, by plan. View-local, as above.
+  const planReplyDrafts = new Map<string, PlanReplyDraft>();
   /** Numbers each relationship lookup and add on a card, so only the newest one's answer lands. */
   let planClaimLinkSeq = 0;
 
@@ -6094,7 +6309,21 @@ export const bootstrapChatRoute = (
         return;
       }
     }
-    const edited = edit !== undefined && !('error' in edit) ? edit : undefined;
+    // D-410 slice 4a, part 2 — and an AI automation's reply as its card shows it, the same way.
+    const replyDraft = action !== 'cancel' && card !== undefined && planReplyEditable(card)
+      ? planReplyDrafts.get(plan_id) : undefined;
+    const replyEdit = replyDraft === undefined ? undefined : planReplyEdit(replyDraft);
+    if (replyDraft !== undefined) {
+      const { error: _error, ...cleared } = replyDraft;
+      planReplyDrafts.set(plan_id, replyEdit !== undefined && 'error' in replyEdit ? { ...cleared, error: replyEdit.error } : cleared);
+      if (replyEdit !== undefined && 'error' in replyEdit) {
+        render();
+        focusPlanResolutionTarget(plan_id, action);
+        return;
+      }
+    }
+    const edited = edit !== undefined && !('error' in edit) ? edit
+      : replyEdit !== undefined && !('error' in replyEdit) ? replyEdit : undefined;
     pendingPlanActions.set(plan_id, action);
     render();
     focusPlanResolutionTarget(plan_id, action);
@@ -6113,14 +6342,20 @@ export const bootstrapChatRoute = (
         thread: applyPlanResolution(state.thread, plan),
         error: null,
       };
-      if (plan.status !== 'proposed') planClaimDrafts.delete(plan_id);
+      if (plan.status !== 'proposed') {
+        planClaimDrafts.delete(plan_id);
+        planReplyDrafts.delete(plan_id);
+      }
     } catch (err) {
       if (disposed) return;
       const classified = classifyRpcError(err);
-      // A change the server refused is the card's to show, beside the relationship.
+      // A change the server refused is the card's to show, beside the relationship, or under the reply.
       const draft = planClaimDrafts.get(plan_id);
+      const reply = planReplyDrafts.get(plan_id);
       if (edited !== undefined && draft !== undefined && !classified.connectionCaused) {
         planClaimDrafts.set(plan_id, { ...draft, error: classified.copy });
+      } else if (edited !== undefined && reply !== undefined && replyDraft !== undefined && !classified.connectionCaused) {
+        planReplyDrafts.set(plan_id, { ...reply, error: classified.copy });
       } else {
         state = { ...state, error: classified };
       }
@@ -6966,6 +7201,66 @@ export const bootstrapChatRoute = (
     return host;
   };
 
+  // ── D-410 slice 4a, part 2 — an AI automation's held reply on its card ─────────────────────
+
+  const planReplyDraftFor = (card: PlanApprovalCard): PlanReplyDraft => {
+    const known = planReplyDrafts.get(card.plan_id);
+    if (known !== undefined) return known;
+    const draft = planReplyDraft(card.args, card.tool);
+    planReplyDrafts.set(card.plan_id, draft);
+    return draft;
+  };
+
+  const planReplyHost = (plan_id: string): HTMLElement | undefined =>
+    Array.from(routeRoot.querySelectorAll?.<HTMLElement>(`[${PLAN_REPLY_ATTR}]`) ?? [])
+      .find((candidate) => candidate.getAttribute(PLAN_REPLY_ATTR) === plan_id);
+
+  /** A redraw replaces the card, the reply's field with it: keep the owner in it, the caret where it was, and a long
+   *  reply scrolled where they had it. */
+  const capturePlanReplyFocus = (): {
+    plan_id: string; start: number | null; stop: number | null; scroll: number | null;
+  } | null => {
+    const active = doc.activeElement as HTMLTextAreaElement | null | undefined;
+    if (active == null || active.getAttribute?.(PLAN_REPLY_FIELD_ATTR) == null) return null;
+    const plan_id = active.closest?.(`[${PLAN_REPLY_ATTR}]`)?.getAttribute(PLAN_REPLY_ATTR);
+    if (plan_id == null) return null;
+    return {
+      plan_id, start: active.selectionStart ?? null, stop: active.selectionEnd ?? null,
+      scroll: typeof active.scrollTop === 'number' ? active.scrollTop : null,
+    };
+  };
+  const restorePlanReplyFocus = (saved: ReturnType<typeof capturePlanReplyFocus>): void => {
+    if (saved === null || disposed) return;
+    const active = doc.activeElement as HTMLElement | null | undefined;
+    if (active != null && active !== doc.body && active.isConnected !== false) return;
+    const field = planReplyHost(saved.plan_id)?.querySelector?.(`[${PLAN_REPLY_FIELD_ATTR}]`) as HTMLTextAreaElement | null | undefined;
+    if (field == null) return;
+    field.focus?.({ preventScroll: true });
+    if (saved.start !== null && saved.stop !== null) field.setSelectionRange?.(saved.start, saved.stop);
+    if (saved.scroll !== null) field.scrollTop = saved.scroll;
+  };
+
+  /** The owner writes in the reply's field: kept as they type, with no redraw under the caret. */
+  const onPlanReplyInput = (plan_id: string, ev: Event): void => {
+    const target = ev.target as HTMLTextAreaElement | null;
+    const draft = planReplyDrafts.get(plan_id);
+    if (target?.getAttribute?.(PLAN_REPLY_FIELD_ATTR) == null || draft === undefined || pendingPlanActions.has(plan_id)) return;
+    planReplyDrafts.set(plan_id, { ...draft, body: target.value });
+  };
+
+  const renderPlanReply = (card: PlanApprovalCard): HTMLElement => {
+    const host = doc.createElement('div');
+    host.className = 'chat-plan-reply';
+    host.setAttribute(PLAN_REPLY_ATTR, card.plan_id);
+    host.innerHTML = renderPlanReplyEditor(
+      planReplyDraftFor(card),
+      `chat-plan-reply-${card.plan_id.replace(/[^A-Za-z0-9_-]/g, '_')}`,
+      pendingPlanActions.has(card.plan_id),
+    );
+    host.addEventListener('input', (ev) => { onPlanReplyInput(card.plan_id, ev); });
+    return host;
+  };
+
   /** D-343 slice 5 (§3.3 step 5) — a day's records once kept, as its checklist: a tick for each one
    *  done and a dash for each one skipped, in the owner's words. */
   const renderRecordChecklist = (rows: ReturnType<typeof episodeRecordChecklist>): HTMLElement => {
@@ -6980,7 +7275,7 @@ export const bootstrapChatRoute = (
       mark.textContent = row.outcome === 'done' ? '✓' : '–';
       item.appendChild(mark);
       const words = doc.createElement('span');
-      words.textContent = row.outcome === 'done' ? row.title : `${row.title}, skipped`;
+      words.textContent = row.outcome === 'done' ? row.title : row.outcome === 'said_no' ? `${row.title}, said no` : `${row.title}, skipped`;
       item.appendChild(words);
       list.appendChild(item);
     }
@@ -7016,17 +7311,19 @@ export const bootstrapChatRoute = (
     el.setAttribute('data-status', waiting ? 'proposed' : none ? 'cancelled' : 'approved');
     el.setAttribute('data-plan-id', lead.plan_id);
     if (cards.some((card) => card.plan_id === highlightedPlanId)) el.setAttribute(CHAT_ROUTE_PLAN_TARGET_ATTR, '');
+    const withdrawn = none ? groupWithdrawn(cards) : undefined;
     const statusLabel = waiting
       ? unavailable ? 'Recued cannot show this' : 'Needs a look'
       : none
-        ? cards.every((card) => card.lapsed === true) ? 'Expired' : 'Cancelled'
+        ? withdrawn !== undefined ? 'Withdrawn' : cards.every((card) => card.lapsed === true) ? 'Expired' : 'Cancelled'
         : done === count
           ? 'Completed'
           : statuses.some((status) => status === 'running') ? 'Running' : 'Check what happened';
     const scopeText = waiting
       ? `One yes for all ${String(count)}`
       : none
-        ? cards.every((card) => card.lapsed === true) ? 'No one answered in time' : 'You gave no permission'
+        ? withdrawn !== undefined ? PLAN_WITHDRAWN_WORDS[withdrawn].scope
+          : cards.every((card) => card.lapsed === true) ? 'No one answered in time' : 'You gave no permission'
         : `${String(done)} of ${String(count)} done`;
     el.setAttribute('role', 'group');
     el.setAttribute('aria-label', `${statusLabel}: ${actionTitle}, ${scopeText}`);
@@ -7165,6 +7462,10 @@ export const bootstrapChatRoute = (
       return;
     }
     const actionTitle = planActionTitle(card.tool, card.args);
+    // D-410 slice 10 — a call of the open Chat's case held for its time: it goes unless the owner stops it, and once its
+    // time came and nobody stopped it, it is going and nothing can stop it.
+    const waiting = waitingOf(card);
+    const waitingWords = waiting === undefined ? undefined : aiCaseWaitingWords(waiting, Date.now());
     // D-343 slice 5 — a day's records, kept: the card shows them as the day's checklist in place of
     // its details. They ran exactly as shown, so the details are what was recorded.
     const checklist = card.tool === 'episode.record' && card.execution?.status === 'completed' && card.payload_available !== false
@@ -7215,8 +7516,9 @@ export const bootstrapChatRoute = (
     if (card.retry_of_plan_id !== undefined) {
       el.setAttribute('data-retry-of-plan-id', card.retry_of_plan_id);
     }
+    if (waiting !== undefined) el.setAttribute('data-waiting', waiting.state);
     el.setAttribute('role', 'group');
-    el.setAttribute('aria-label', `${planStatusLabel(card)}: ${actionTitle}`);
+    el.setAttribute('aria-label', `${planStatusLabel(card, waitingWords)}: ${actionTitle}`);
     el.setAttribute('tabindex', '-1');
     if (pendingPlanActions.has(card.plan_id)) {
       el.setAttribute('aria-busy', 'true');
@@ -7226,7 +7528,7 @@ export const bootstrapChatRoute = (
     header.className = 'chat-plan-card-header';
     const status = doc.createElement('span');
     status.className = 'chat-plan-card-status';
-    status.textContent = planStatusLabel(card);
+    status.textContent = planStatusLabel(card, waitingWords);
     header.appendChild(status);
     const heading = doc.createElement('div');
     heading.className = 'chat-plan-card-heading';
@@ -7238,12 +7540,17 @@ export const bootstrapChatRoute = (
     scope.className = 'chat-plan-card-scope';
     scope.textContent =
       card.status === 'cancelled'
-        ? card.replaced === true ? 'Replaced by a newer version' : card.lapsed === true ? 'No one answered in time' : 'You gave no permission'
-        : card.retry_of_plan_id !== undefined
-          ? 'A new one-off yes'
-          : card.execution !== undefined
-            ? 'Your one-off yes was used'
-            : 'A one-off yes';
+        ? card.withdrawn !== undefined ? PLAN_WITHDRAWN_WORDS[card.withdrawn].scope
+          : card.replaced === true ? 'Replaced by a newer version' : card.lapsed === true ? 'No one answered in time' : 'You gave no permission'
+        : waitingWords !== undefined
+          ? waitingWords.scope
+          : card.unstopped === true && card.status === 'approved'
+            ? 'Nobody stopped it, so it went'
+            : card.retry_of_plan_id !== undefined
+              ? 'A new one-off yes'
+              : card.execution !== undefined
+                ? 'Your one-off yes was used'
+                : 'A one-off yes';
     heading.appendChild(scope);
     header.appendChild(heading);
     el.appendChild(header);
@@ -7255,8 +7562,28 @@ export const bootstrapChatRoute = (
       continuationSent,
       retryPrepared,
       ...(retryStage !== undefined ? { retryStage } : {}),
+      ...(waitingWords !== undefined ? { waiting: waitingWords } : {}),
     });
     el.appendChild(hint);
+
+    if (card.status === 'cancelled' && card.revision_note) {
+      const correction = doc.createElement('p');
+      correction.className = 'chat-plan-card-hint';
+      correction.style.whiteSpace = 'pre-wrap';
+      correction.textContent = card.revision_note;
+      const use = doc.createElement('button');
+      use.type = 'button';
+      use.className = 'chat-plan-card-action';
+      use.textContent = composerDraftOwner.revisionOfPlanId === card.plan_id ? 'Correction in composer' : 'Use correction';
+      use.disabled = composerDraftOwner.revisionOfPlanId !== undefined;
+      use.addEventListener('click', () => {
+        if (stagePlanRevision(card, false)) {
+          renderPreservingHandoffFocus();
+          focusComposer(true, 'end');
+        }
+      });
+      el.append(correction, use);
+    }
 
     const returnedDataVerification =
       dataVerificationLanding?.address.planId === card.plan_id
@@ -7304,11 +7631,11 @@ export const bootstrapChatRoute = (
       receipt.appendChild(receiptLabel);
       const receiptTitle = doc.createElement('strong');
       receiptTitle.className = 'chat-plan-receipt-title';
-      receiptTitle.textContent = checklist.length > 0 ? 'Your day is recorded' : planExecutionTitle(card.execution);
+      receiptTitle.textContent = checklist.length > 0 ? 'Your day is recorded' : planExecutionTitle(card.execution, card.unstopped === true);
       receipt.appendChild(receiptTitle);
       const receiptDetail = doc.createElement('p');
       receiptDetail.className = 'chat-plan-receipt-detail';
-      receiptDetail.textContent = planExecutionDetail(card.execution);
+      receiptDetail.textContent = planExecutionDetail(card.execution, card.unstopped === true);
       if (card.execution.status === 'completed' && card.execution.local_receipt) {
         receipt.setAttribute('data-local-mutation-receipt', card.execution.local_receipt.receipt_id);
         if (opts.localUndo) {
@@ -7521,9 +7848,15 @@ export const bootstrapChatRoute = (
     // D-336 slice E — a relationship the owner can change is shown in its own fields below,
     // and the summary too where it can be changed.
     const claimEditable = planClaimEditable(card);
-    const inFields = claimEditable ? card.editable_args ?? [] : [];
-    const shownArgs = claimEditable && card.args !== null && typeof card.args === 'object' && !Array.isArray(card.args)
-      ? Object.fromEntries(Object.entries(card.args as Record<string, unknown>).filter(([key]) => !inFields.includes(key)))
+    // D-410 slice 4a, part 2 — an AI automation's held reply is a field of its own below, as a save's relationship is;
+    // and any reply's `answers` (the email it answers, as a slug and record id) is left to the technical bits.
+    const replyEditable = planReplyEditable(card);
+    const commentReply = card.tool === AI_AUTOMATION_COMMENT_REPLY_TOOL;
+    const inFields = claimEditable ? card.editable_args ?? [] : replyEditable ? [commentReply ? 'text' : 'body'] : [];
+    const leftOut = card.tool === AI_AUTOMATION_REPLY_TOOL ? [...inFields, 'answers']
+      : commentReply ? [...inFields, 'parent_id', 'reply_to'] : inFields;
+    const shownArgs = leftOut.length > 0 && card.args !== null && typeof card.args === 'object' && !Array.isArray(card.args)
+      ? Object.fromEntries(Object.entries(card.args as Record<string, unknown>).filter(([key]) => !leftOut.includes(key)))
       : card.args;
     // Every argument in a field leaves no details, rather than a row saying so.
     const allInFields = inFields.length > 0 && shownArgs !== null && typeof shownArgs === 'object'
@@ -7563,6 +7896,7 @@ export const bootstrapChatRoute = (
       el.appendChild(details);
     }
     if (claimEditable) el.appendChild(renderPlanClaim(card));
+    if (replyEditable) el.appendChild(renderPlanReply(card));
 
     const technical = doc.createElement('details');
     technical.className = 'chat-plan-card-technical';
@@ -7582,7 +7916,8 @@ export const bootstrapChatRoute = (
     technical.appendChild(argsPre);
     el.appendChild(technical);
 
-    if (card.status === 'proposed') {
+    // D-410 slice 10 — one going, nobody having stopped it in its time, offers nothing: nothing can stop it now.
+    if (card.status === 'proposed' && waiting?.state !== 'going') {
       const actions = doc.createElement('div');
       actions.className = 'chat-plan-card-actions';
       const pendingAction = pendingPlanActions.get(card.plan_id);
@@ -7590,8 +7925,10 @@ export const bootstrapChatRoute = (
       const approve = doc.createElement('button');
       approve.type = 'button';
       approve.setAttribute(CHAT_ROUTE_PLAN_APPROVE_ATTR, '');
-      approve.textContent =
-        pendingAction === 'approve' ? 'Approving…' : 'Say yes, once';
+      // D-410 slice 10 — held for its time, it goes unless stopped: a yes lets it go now, and a no stops it.
+      approve.textContent = waiting !== undefined
+        ? pendingAction === 'approve' ? 'Going ahead…' : 'Go ahead now'
+        : pendingAction === 'approve' ? 'Approving…' : 'Say yes, once';
       approve.disabled = card.payload_available === false;
       if (busy || card.payload_available === false) {
         approve.setAttribute('aria-disabled', 'true');
@@ -7633,8 +7970,9 @@ export const bootstrapChatRoute = (
       const cancel = doc.createElement('button');
       cancel.type = 'button';
       cancel.setAttribute(CHAT_ROUTE_PLAN_CANCEL_ATTR, '');
-      cancel.textContent =
-        pendingAction === 'cancel' ? 'Cancelling…' : 'Don’t approve';
+      cancel.textContent = waiting !== undefined
+        ? pendingAction === 'cancel' ? 'Stopping…' : 'Stop'
+        : pendingAction === 'cancel' ? 'Cancelling…' : 'Don’t approve';
       if (busy) cancel.setAttribute('aria-disabled', 'true');
       if (pendingAction === 'cancel') {
         cancel.setAttribute('aria-busy', 'true');
@@ -7658,7 +7996,7 @@ export const bootstrapChatRoute = (
           : pendingAction === 'approve' || pendingAction === 'always'
             ? 'Saving your yes…'
             : pendingAction === 'cancel'
-              ? 'Cancelling…'
+              ? waiting !== undefined ? 'Stopping…' : 'Cancelling…'
               : card.held === true
                 ? card.always_allow !== undefined ? card.always_allow_note ?? '' : ''
                 : 'Once you say yes, you choose when to carry on in Chat.';
@@ -8111,6 +8449,8 @@ export const bootstrapChatRoute = (
     title: string;
     /** `aria-keyshortcuts` value when a global chord also reaches this action. */
     keyshortcuts?: string;
+    pressed?: boolean;
+    disabled?: boolean;
     run: () => void;
   }
 
@@ -8149,6 +8489,7 @@ export const bootstrapChatRoute = (
       ...(opts.workEntityUpsertCaller !== undefined
         ? { workEntityUpsertCaller: opts.workEntityUpsertCaller }
         : {}),
+      ...(opts.quickTaskSave ? { quickTaskSave: opts.quickTaskSave } : {}),
       // Keep the local handle in sync when the overlay closes itself (Close /
       // Escape / backdrop), so a later open mints a fresh one.
       onClose: () => {
@@ -8161,6 +8502,15 @@ export const bootstrapChatRoute = (
    * wired; New mail checks live send readiness before it opens anything. */
   const composerActions = (): ComposerAction[] => {
     const actions: ComposerAction[] = [];
+    if (savedDrafts.canSave()) {
+      actions.push({
+        id: 'save-draft',
+        label: 'Save draft',
+        accessibleLabel: 'Save draft',
+        title: 'Resume this draft on another device paired to this server',
+        run: savedDrafts.save,
+      });
+    }
     if (opts.openRunPalette !== undefined) {
       actions.push({
         id: 'run',
@@ -8206,6 +8556,24 @@ export const bootstrapChatRoute = (
         run: () => { void openMailCompose(); },
       });
     }
+    const readOnly = composerDraftOwner.readOnly === true;
+    if (readOnly || (readOnlySendAvailable && approvedPlanContinuationDraft === null)) {
+      actions.push({
+        id: 'read-only',
+        label: 'Read only for this message',
+        accessibleLabel: 'Read only for this message',
+        title: 'Allow Chat to look things up and suggest next steps',
+        pressed: readOnly,
+        disabled: recordControlsBlocked() || savedDrafts.working(),
+        run: () => {
+          if (recordControlsBlocked() || savedDrafts.working()) return;
+          composerDraftOwner.readOnly = !readOnly;
+          pendingSubmission = null;
+          renderPreservingHandoffFocus();
+          focusComposer(true);
+        },
+      });
+    }
     return actions;
   };
 
@@ -8221,6 +8589,8 @@ export const bootstrapChatRoute = (
     }
     button.setAttribute(CHAT_ROUTE_COMPOSER_ACTION_ATTR, action.id);
     button.setAttribute('aria-label', action.accessibleLabel);
+    if (action.pressed !== undefined) button.setAttribute('aria-pressed', String(action.pressed));
+    if (action.disabled) button.disabled = true;
     button.setAttribute('title', action.title);
     button.textContent = action.label;
     button.addEventListener('click', (event) => {
@@ -8257,6 +8627,23 @@ export const bootstrapChatRoute = (
         if (!details.open) {
           if (openComposerActions === details) openComposerActions = null;
           return;
+        }
+        // A tall composer can leave little room above it. Scroll the menu
+        // within the thread and fall back to the trigger when no row fits.
+        details.removeAttribute('data-menu-at-trigger');
+        menu.style.removeProperty('max-height');
+        const thread = details.closest?.(`[${CHAT_ROUTE_THREAD_ATTR}]`);
+        if (thread) {
+          const top = Math.max(0, thread.getBoundingClientRect().top);
+          const bounds = menu.getBoundingClientRect();
+          if (bounds.top < top) {
+            let room = bounds.bottom - top;
+            if (room < 74) {
+              details.setAttribute('data-menu-at-trigger', '');
+              room = details.getBoundingClientRect().top - top - 6;
+            }
+            if (room > 0) menu.style.maxHeight = `min(48vh, 20rem, ${Math.floor(room)}px)`;
+          }
         }
         dismissOpenHistoryActions(false);
         openComposerActions = details;
@@ -8585,7 +8972,7 @@ export const bootstrapChatRoute = (
         focusConnectedSourceReferencesToggle(referenceKey);
       },
       onOpen: () => {
-        preserveChatAnswerHistory(options.messageId);
+        preserveChatMessageHistory(options.messageId);
       },
     });
   };
@@ -8994,6 +9381,8 @@ export const bootstrapChatRoute = (
     if (state.error !== null && !state.error.suppressible && state.error === sendError) {
       composer.appendChild(buildRouteError(state.error));
     }
+    const savedDraft = savedDrafts.render();
+    if (savedDraft) composer.appendChild(savedDraft);
 
     const toolbar = doc.createElement('div');
     toolbar.className = 'chat-composer-toolbar';
@@ -9039,19 +9428,25 @@ export const bootstrapChatRoute = (
       const context = legacyContext;
       const contact = isContactChatContext(context);
       const calendar = isCalendarChatContext(context);
-      const row = doc.createElement('div'); row.setAttribute(contact ? 'data-recued-chat-contact-context' : calendar ? 'data-recued-chat-calendar-context' : 'data-recued-chat-asset-context', '');
-      row.setAttribute('role', 'group'); row.setAttribute('aria-label', contact ? 'Selected contact' : calendar ? 'Selected event' : 'Selected asset'); row.id = contact ? 'chat-contact-context' : calendar ? 'chat-calendar-context' : 'chat-asset-context';
+      const pdf = isConnectedPdfChatContext(context);
+      const kind = contact ? 'contact' : calendar ? 'calendar' : pdf ? 'connected-pdf' : 'asset';
+      const row = doc.createElement('div');
+      row.setAttribute(`data-recued-chat-${kind}-context`, '');
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-label', contact ? 'Selected contact' : calendar ? 'Selected event' : pdf ? 'Selected PDF' : 'Selected asset');
+      row.id = `chat-${kind}-context`;
       const copy = doc.createElement('div');
       const title = doc.createElement('a'); title.href = recordChatHref(context); title.textContent = context.name; copy.appendChild(title);
       const detail = doc.createElement('p');
       detail.textContent = isContactChatContext(context) ? `${context.email ? context.email + ' · ' : ''}Use this contact’s current saved details as context.`
         : isCalendarChatContext(context) ? `${context.calendarName} · Use this event’s current saved details as context.`
+        : isConnectedPdfChatContext(context) ? 'Read this connected PDF when you send your question.'
         : context.filesUnavailable ? 'Use this asset’s saved details as context. Its linked files could not be listed.' : context.fileIds.length > 0
         ? `Use this asset’s saved details and ${context.fileIds.length} linked file${context.fileIds.length === 1 ? '' : 's'} as context.${context.omittedFiles ? ` ${context.omittedFiles} more linked files are not included.` : ''}`
         : 'Use this asset’s saved details as context.';
       copy.appendChild(detail); row.appendChild(copy);
-      const clear = doc.createElement('button'); clear.type = 'button'; clear.className = 'chat-context-remove'; clear.textContent = contact || calendar ? 'Remove' : 'Remove asset context'; clear.disabled = state.sending;
-      if (contact || calendar) clear.setAttribute('aria-label', contact ? 'Remove contact context' : 'Remove event context');
+      const clear = doc.createElement('button'); clear.type = 'button'; clear.className = 'chat-context-remove'; clear.textContent = contact || calendar || pdf ? 'Remove' : 'Remove asset context'; clear.disabled = state.sending;
+      if (contact || calendar || pdf) clear.setAttribute('aria-label', contact ? 'Remove contact context' : calendar ? 'Remove event context' : 'Remove PDF context');
       clear.addEventListener('click', () => { composerRecordContext = withoutBaseRecordContext(composerRecordContext); pendingSubmission = null; renderPreservingHandoffFocus(); focusComposer(true); });
       row.appendChild(clear); composer.appendChild(row);
     }
@@ -9340,7 +9735,8 @@ export const bootstrapChatRoute = (
         CHAT_ROUTE_PLAN_CONTEXT_DESCRIPTION_ID,
       );
     } else if (composerRecordContext !== null) {
-      input.setAttribute('aria-describedby', isSelectedRecordsContext(composerRecordContext) ? 'chat-records-context' : isContactChatContext(composerRecordContext) ? 'chat-contact-context' : isCalendarChatContext(composerRecordContext) ? 'chat-calendar-context' : 'chat-asset-context');
+      input.setAttribute('aria-describedby', isSelectedRecordsContext(composerRecordContext) ? 'chat-records-context' : isContactChatContext(composerRecordContext) ? 'chat-contact-context' : isCalendarChatContext(composerRecordContext) ? 'chat-calendar-context'
+        : isConnectedPdfChatContext(composerRecordContext) ? 'chat-connected-pdf-context' : 'chat-asset-context');
     }
     if (hasPendingInitialDraft()) {
       input.readOnly = true;
@@ -9597,7 +9993,7 @@ export const bootstrapChatRoute = (
         return;
       }
       event.preventDefault();
-      void sendMessage(composerDraft);
+      void sendMessage(composerDraft, true);
     });
     // D-172 P2 — the attach control. A hidden native input does the picking;
     // the visible button is what the person clicks and what a test drives.
@@ -9736,6 +10132,13 @@ export const bootstrapChatRoute = (
     }
     inputRow.appendChild(input);
     composer.appendChild(inputRow);
+    if (composerDraftOwner.readOnly === true) {
+      const mode = doc.createElement('span');
+      mode.className = 'chat-composer-read-only';
+      mode.setAttribute('role', 'status');
+      mode.textContent = readOnlySendAvailable ? 'Read only' : 'Read-only sending is unavailable';
+      footer.appendChild(mode);
+    }
     footer.appendChild(send);
     composer.appendChild(footer);
     // D-341 slice A — below the input, the switch that lets this conversation's browser actions run
@@ -9996,24 +10399,25 @@ export const bootstrapChatRoute = (
     error: ClassifiedRpcError | null;
     modelSourceId?: ChatModelSourceId | null;
   }
-  // Route-lifetime only, scoped to this paired Chat mount. Unsent work never
-  // enters browser storage or the server's conversation history.
+  // Route-lifetime editing state. Explicit Save draft keeps a separate server copy.
   const parkedComposerDrafts = new Map<string | null, ParkedComposerDraft>();
-  // Seed background drafts without selecting them or creating sessions. The
-  // visible composer already belongs to its intended initial session even
-  // while the authoritative history read is pending.
-  for (const parked of opts.initialRecoveryDraft?.parkedDrafts ?? []) {
-    if (parked.sessionId === initialDraftSessionId || !hasComposerRecoveryDraft(parked.draft)) continue;
-    const draft = copyComposerRecoveryDraft(parked.draft);
-    parkedComposerDrafts.set(parked.sessionId, {
+  const seedParkedDraft = (sessionId: string | null, snapshot: ChatComposerRecoveryDraft, error: ClassifiedRpcError | null = null): void => {
+    const draft = copyComposerRecoveryDraft(snapshot);
+    parkedComposerDrafts.set(sessionId, {
       text: draft.text, protected: draft.protected, reply: draft.replyTo ?? null,
       recordContext: recordContextFromRecovery(draft),
-      owner: { sessionId: parked.sessionId, discarded: false }, modelSourceId: draft.modelSourceId,
+      owner: { sessionId, discarded: false, readOnly: draft.readOnly, revisionOfPlanId: draft.revisionOfPlanId }, modelSourceId: draft.modelSourceId,
       submission: null, creationId: null, investigation: undefined,
-      followup: null, continuation: null, diagnosis: null, verification: null, error: null,
+      followup: null, continuation: null, diagnosis: null, verification: null, error,
     });
-    composerAttachments.restore(draft.attachments ?? [], parked.sessionId);
-    composerAttachments.restoreInterrupted(draft.interruptedUploads ?? [], parked.sessionId);
+    composerAttachments.restore(draft.attachments ?? [], sessionId);
+    composerAttachments.restoreInterrupted(draft.interruptedUploads ?? [], sessionId);
+  };
+  // Seed background drafts before any navigation commits to them.
+  for (const parked of opts.initialRecoveryDraft?.parkedDrafts ?? []) {
+    if (parked.sessionId !== initialDraftSessionId && hasComposerRecoveryDraft(parked.draft)) {
+      seedParkedDraft(parked.sessionId, parked.draft);
+    }
   }
   const parkComposerDraft = (discard = false): void => {
     recordPickerEpoch++; recordPicker?.cancel(); recordPreview?.reset(); recordPaste?.reset(); recordChecks?.cancel();
@@ -10084,11 +10488,82 @@ export const bootstrapChatRoute = (
   };
   const currentRecordOwner = () => routeRoot.querySelector?.(`[${CHAT_ROUTE_COMPOSER_ATTR}]`) ? currentRecordDraftOwner() : null;
   const recordControlsBlocked = () => state.sending || sendDispatches.has(state.activeSessionId) || composerDeletionInFlight() || composerNavigationPending() || hasPendingInitialDraft();
+  const savedDraftBlocked = () => disposed || state.phase !== 'ready' || recordControlsBlocked()
+    || composerDraftOwner.sessionId !== state.thread.session?.id
+    || recordPaste?.hasPending() === true || recordChecks?.hasPending() === true;
+  const hasDeviceOnlyDraftContent = () => composerAttachments.rows().length > 0 || pendingVoiceSend
+    || (voiceComposer !== null && voiceComposer.phase() !== 'idle') || hasPendingVoiceRecordings()
+    || approvedPlanContinuationDraft !== null || dataVerificationDiagnosisDraft !== null
+    || connectedSourceFollowupDraft !== null || workInvestigationDraft !== undefined;
+  const savedDrafts = createChatSavedDraft({
+    conn: opts.conn,
+    document: doc,
+    current: () => ({
+      owner: composerDraftOwner,
+      occupied: composerDraft.length > 0 || composerReply !== null || composerRecordContext !== null || hasDeviceOnlyDraftContent(),
+      blocked: savedDraftBlocked(),
+    }),
+    capture: () => {
+      if (hasDeviceOnlyDraftContent()) {
+        throw new Error('Finish the current action or remove its files before saving a Chat draft.');
+      }
+      const recordContext = composerRecordContext ? recordChatMessage('', composerRecordContext) : undefined;
+      if (!composerDraft.trim() && !recordContext && !composerReply) {
+        throw new Error('Write a message, select a record, or choose a reply before saving.');
+      }
+      return {
+        text: composerDraft,
+        ...(composerDraftOwner.revisionOfPlanId ? { revision_of_plan_id: composerDraftOwner.revisionOfPlanId } : {}),
+        ...(readOnlySendAvailable || composerDraftOwner.readOnly !== undefined ? { read_only: composerDraftOwner.readOnly === true } : {}),
+        ...(recordContext ? { record_context: recordContext } : {}),
+        ...(composerReply ? { reply_to_message_id: composerReply.messageId } : {}),
+      };
+    },
+    recordTitles: draft => draft.record_context
+      ? selectedRecordsOf(readRecordChatMessage(draft.record_context)?.context ?? null).map(record => record.reference.title)
+      : [],
+    async restore(draft, current) {
+      if (hasDeviceOnlyDraftContent()) throw new Error('Finish the current draft before resuming the saved one.');
+      const before = { text: composerDraft, reply: composerReply, records: composerRecordContext, readOnly: composerDraftOwner.readOnly,
+        revisionOfPlanId: composerDraftOwner.revisionOfPlanId };
+      const context = draft.record_context === undefined ? null : readRecordChatMessage(draft.record_context)?.context;
+      if (context === undefined) throw new Error('The saved record links could not be read.');
+      const reply = draft.reply_to_message_id ? await loadComposerReply(draft.session_id, draft.reply_to_message_id) : null;
+      if (!current() || savedDraftBlocked() || hasDeviceOnlyDraftContent()
+        || composerDraft !== before.text || composerReply !== before.reply || composerRecordContext !== before.records
+        || composerDraftOwner.readOnly !== before.readOnly || composerDraftOwner.revisionOfPlanId !== before.revisionOfPlanId) {
+        throw new Error('The composer changed. Review the saved draft again.');
+      }
+      composerDraft = draft.text;
+      composerReply = reply;
+      composerRecordContext = context;
+      composerDraftOwner.readOnly = draft.read_only;
+      composerDraftOwner.revisionOfPlanId = draft.revision_of_plan_id;
+      composerDraftProtected = true;
+      pendingSubmission = null;
+      initialWorkSubmission = undefined;
+      if (state.error === sendError) state = { ...state, error: null };
+      sendError = null;
+      focusComposer(true, 'end');
+    },
+    paint: () => {
+      const active = doc.activeElement;
+      const action = active?.getAttribute?.(CHAT_SAVED_DRAFT_ACTION);
+      const overflowFocused = active?.matches?.(`[${CHAT_ROUTE_COMPOSER_MORE_ATTR}] > summary`) === true;
+      renderPreservingHandoffFocus();
+      if (action) {
+        const button = routeRoot.querySelector?.<HTMLButtonElement>(`[${CHAT_SAVED_DRAFT_ACTION}="${action}"]`);
+        if (button && !button.disabled) button.focus({ preventScroll: true });
+        else if (!savedDrafts.working()) focusComposer(true);
+      } else if (overflowFocused) routeRoot.querySelector?.<HTMLElement>(`[${CHAT_ROUTE_COMPOSER_MORE_ATTR}] > summary`)?.focus({ preventScroll: true });
+    },
+  });
   function composerSendDisabled(): boolean {
     return state.sending || sendDispatches.has(state.activeSessionId) || composerDeletionInFlight() || composerNavigationPending()
       || modelSourceWriteSessions.has(state.thread.session?.id ?? '')
       || state.aiAvailable === false || composerAttachments.hasUnfinished()
-      || hasPendingInitialDraft() || recordPaste?.hasPending() === true || recordChecks?.hasPending() === true
+      || (composerDraftOwner.readOnly === true && !readOnlySendAvailable)
+      || hasPendingInitialDraft() || savedDrafts.working() || recordPaste?.hasPending() === true || recordChecks?.hasPending() === true
       || (composerDraft.trim().length === 0 && composerAttachments.payload().length === 0);
   }
   const commitComposerRecords = (records: readonly PreparedRecordLink[]): string | null => {
@@ -10324,7 +10799,9 @@ export const bootstrapChatRoute = (
     await sendMessage(request);
   };
   const render = (): void => {
+    modelInputs.sync(state.thread.session?.id);
     if (disposed) return;
+    savedDrafts.open(state.thread.session?.id ?? null);
     const undoPosition = captureUndoPosition();
     const scheduleFocus = promptSchedulesHost.contains?.(doc.activeElement) ? doc.activeElement as HTMLElement : null;
     const answerPosition = answerCodeCopy.capture();
@@ -10337,10 +10814,13 @@ export const bootstrapChatRoute = (
     const attachmentFocus = captureAttachmentFocus();
     const composerFocus = captureComposerFocus();
     const planClaimFocus = capturePlanClaimFocus();
+    const planReplyFocus = capturePlanReplyFocus();
     const mailReplyFocus = doc.activeElement?.getAttribute?.('data-chat-mail-reply-action');
     // The answer itself holds focus after a landing (`focusChatMessage`); its controls are restored above.
     const messageFocus = doc.activeElement?.getAttribute?.(CHAT_ROUTE_MESSAGE_ATTR) ?? null;
-    const historyTop = routeRoot.querySelector?.<HTMLElement>(`[${CHAT_ROUTE_SESSION_LIST_ATTR}]`)?.scrollTop;
+    const historyTop = routeRoot.querySelector?.<HTMLElement>(CHAT_HISTORY_BROWSE)?.scrollTop;
+    const filterField = doc.activeElement?.getAttribute?.(HISTORY_FILTER_ATTR);
+    const filterTop = routeRoot.querySelector?.<HTMLElement>('.chat-history-filter-panel .chat-history-filters')?.scrollTop;
     renderContents(); recordPicker?.mount(); recordPreview?.mount(); recordPaste?.mount(); recordChecks?.mount();
     const codeScroller = answerPosition.horizontal.size > 0
       ? routeRoot.querySelector?.<HTMLElement>(`[${CHAT_ROUTE_MESSAGES_ATTR}]`) : null;
@@ -10349,7 +10829,7 @@ export const bootstrapChatRoute = (
     answerCodeCopy.restore(answerPosition, () => focusOpenThread());
     answerCopy.repaint();
     if (codeScroller && codePosition) restoreTranscriptPosition(codeScroller, codePosition);
-    const history = routeRoot.querySelector?.<HTMLElement>(`[${CHAT_ROUTE_SESSION_LIST_ATTR}]`);
+    const history = routeRoot.querySelector?.<HTMLElement>(CHAT_HISTORY_BROWSE);
     if (history && historyTop !== undefined) history.scrollTop = historyTop;
     restoreAttachmentFocus(attachmentFocus);
     recordPicker?.restoreFocus(recordPickerFocus);
@@ -10359,9 +10839,16 @@ export const bootstrapChatRoute = (
     restoreComposerFocus(composerFocus);
     recordChecks?.restoreFocus(recordChecksFocus);
     restorePlanClaimFocus(planClaimFocus);
+    restorePlanReplyFocus(planReplyFocus);
     queueView.restoreFocus(doc, routeRoot, queueFocus, () => focusComposer(true));
     if (mailReplyFocus) focusMailReplyAction(mailReplyFocus);
     if (scheduleFocus?.isConnected) scheduleFocus.focus?.({ preventScroll: true });
+    if (historyFiltersOpen) {
+      const panel = routeRoot.querySelector<HTMLElement>('.chat-history-filter-panel[open]');
+      const controls = panel?.querySelector<HTMLElement>('.chat-history-filters');
+      if (controls && filterTop !== undefined) controls.scrollTop = filterTop;
+      if (filterField) panel?.querySelector<HTMLElement>(`[${HISTORY_FILTER_ATTR}="${filterField}"]`)?.focus({ preventScroll: true });
+    }
     if (messageFocus !== null && (doc.activeElement === null || doc.activeElement === doc.body)) {
       // A background read can redraw the thread just after a link lands on an answer.
       // Keep the landing instead of dropping focus to the page, and leave the scroll where it is.
@@ -10375,7 +10862,6 @@ export const bootstrapChatRoute = (
 
   const renderContents = (): void => {
     if (disposed) return;
-    historyFiltersOpen = routeRoot.querySelector?.<HTMLDetailsElement>('.chat-history-filter-panel')?.open ?? historyFiltersOpen;
     const sessionId = state.thread.session?.id ?? null;
     const previousScroller = routeRoot.querySelector?.(
       `[${CHAT_ROUTE_MESSAGES_ATTR}]`,
@@ -10401,6 +10887,7 @@ export const bootstrapChatRoute = (
     openComposerActions = null;
     clearChildren(routeRoot);
     const showHistory = mobileHistoryOpen || pendingDraftGuard !== null;
+    if (narrowHistory?.matches && !showHistory) historyFiltersOpen = false;
     routeRoot.setAttribute('data-history-open', showHistory ? 'true' : 'false');
 
     const header = doc.createElement('header');
@@ -10493,28 +10980,25 @@ export const bootstrapChatRoute = (
 
     const shell = doc.createElement('div');
     shell.className = 'chat-route-shell';
+    let mountHistoryFilterPanel = (): void => {};
 
     const sessions = doc.createElement('aside');
     messengerList.beginRender();
     sessions.setAttribute(CHAT_ROUTE_SESSION_LIST_ATTR, '');
     sessions.id = historyPanelId;
     sessions.setAttribute('aria-label', 'Chat history');
-    const historyHead = doc.createElement('div');
+    const historyHead = doc.createElement('header');
     historyHead.className = 'chat-history-head';
-    const historyHeadingRow = doc.createElement('div');
-    historyHeadingRow.className = 'chat-history-heading-row';
     const historyTitle = doc.createElement('h2');
     historyTitle.className = 'chat-history-title';
     historyTitle.textContent = 'Chats';
-    historyHeadingRow.appendChild(historyTitle);
+    historyHead.appendChild(historyTitle);
     const newButton = doc.createElement('button');
     newButton.type = 'button';
     newButton.setAttribute(CHAT_ROUTE_NEW_SESSION_ATTR, '');
     newButton.className = 'chat-history-new';
-    // Visible label shortens for the rail; the ACCESSIBLE name does not, so
-    // "New chat" remains what a screen reader and every by-name query hear.
     newButton.setAttribute('aria-label', 'New chat');
-    newButton.textContent = state.activeSessionId !== null && hasComposerDraft(null) ? '+ New · Draft' : '+ New';
+    newButton.textContent = state.activeSessionId !== null && hasComposerDraft(null) ? 'New chat · Draft' : 'New chat';
     // New chat supersedes an open in flight rather than waiting behind it, so
     // the only thing that makes it unavailable is a history action holding the
     // list.
@@ -10524,8 +11008,7 @@ export const bootstrapChatRoute = (
     newButton.addEventListener('click', () => {
       requestStartNewChat();
     });
-    historyHeadingRow.appendChild(newButton);
-    historyHead.appendChild(historyHeadingRow);
+    historyHead.appendChild(newButton);
     sessions.appendChild(historyHead);
 
     if (pendingDraftGuard !== null) {
@@ -10613,43 +11096,36 @@ export const bootstrapChatRoute = (
       search.type = 'search';
       search.setAttribute(CHAT_ROUTE_HISTORY_SEARCH_ATTR, '');
       search.setAttribute('aria-label', 'Search chats and messages');
-      search.setAttribute('placeholder', 'Search chats and messages');
+      search.setAttribute('placeholder', 'Search history');
       search.setAttribute('autocomplete', 'off');
       search.value = historyQuery;
-      sessions.appendChild(search);
+      const filters = createHistoryFilterTools({ document: doc, id: `${historyPanelId}-filters`,
+        modal: narrowHistory?.matches === true, filters: historyFilters,
+        changeOpen(open) {
+          historyFiltersOpen = open;
+          if (open) { dismissOpenHistoryActions(false); dismissOpenComposerActions(false); }
+        },
+      });
+      const searchTools = doc.createElement('div');
+      searchTools.className = 'chat-history-search-tools';
+      searchTools.appendChild(search);
+      searchTools.appendChild(filters.trigger);
+      sessions.appendChild(searchTools);
+      sessions.appendChild(filters.state);
+      mountHistoryFilterPanel = () => {
+        shell.appendChild(filters.panel);
+        if (historyFiltersOpen) filters.setOpen(true);
+      };
       const browse = doc.createElement('div');
       browse.className = 'chat-history-browse';
       sessions.appendChild(browse);
-      const filterPanel = doc.createElement('details');
-      filterPanel.className = 'chat-history-filter-panel';
-      if (historyFiltersOpen) filterPanel.setAttribute('open', '');
-      const filterSummary = doc.createElement('summary');
-      filterSummary.setAttribute('data-chat-history-filter-summary', '');
-      filterSummary.textContent = historyFilters.summary();
-      filterPanel.appendChild(filterSummary);
-      const filterControls = doc.createElement('div');
-      historyFilters.mount(filterControls);
-      filterPanel.appendChild(filterControls);
-      browse.appendChild(filterPanel);
-      const clearActiveFilters = doc.createElement('button'); clearActiveFilters.type = 'button';
-      clearActiveFilters.className = 'chat-session-action chat-history-clear-active';
-      clearActiveFilters.setAttribute('data-chat-history-filter-clear', '');
-      clearActiveFilters.textContent = 'Clear active filters';
-      clearActiveFilters.addEventListener('click', () => { historyFilters.clear(); filterSummary.focus({ preventScroll: true }); });
-      browse.appendChild(clearActiveFilters);
-      const updateFilterSummary = (): void => {
-        filterSummary.textContent = historyFilters.summary();
-        clearActiveFilters.hidden = filterPanel.open || !(hasChatHistoryFilters(historyFilters.filters()) || historyFilters.scope() === 'current');
-      };
-      filterPanel.addEventListener('toggle', updateFilterSummary);
-      updateFilterSummary();
 
       const results = doc.createElement('div');
       results.className = 'chat-history-results';
       const renderHistoryResults = (): void => {
         const focusedMore = doc.activeElement?.hasAttribute?.('data-chat-history-load-more') === true;
-        const historyTop = sessions.scrollTop;
-        const bounds = sessions.getBoundingClientRect?.();
+        const historyTop = browse.scrollTop;
+        const bounds = historyTop > 0 ? browse.getBoundingClientRect?.() : undefined;
         const anchor = bounds ? Array.from(results.querySelectorAll?.<HTMLElement>(`[${CHAT_ROUTE_SESSION_ROW_ATTR}]`) ?? []).find(row => {
           const box = row.getBoundingClientRect?.(); return box && box.bottom > bounds.top && box.top < bounds.bottom;
         }) : undefined;
@@ -10951,7 +11427,7 @@ export const bootstrapChatRoute = (
           results.appendChild(section);
         }
         refreshHistoryFilters = (): void => {
-          updateFilterSummary();
+          filters.refresh();
           const unavailable = historyFilterUnavailable();
           let total = 0;
           let retainedFocus = false;
@@ -10997,17 +11473,18 @@ export const bootstrapChatRoute = (
         } else if (focusedMore && !results.querySelector('[data-chat-history-load-more]')) {
           count.focus({ preventScroll: true });
         }
-        sessions.scrollTop = historyTop;
+        browse.scrollTop = historyTop;
         if (anchorId && anchorTop !== undefined) {
           const next = Array.from(results.querySelectorAll?.<HTMLElement>(`[${CHAT_ROUTE_SESSION_ROW_ATTR}]`) ?? [])
             .find(row => row.getAttribute(CHAT_ROUTE_SESSION_ROW_ATTR) === anchorId);
           const nextTop = next?.getBoundingClientRect?.().top;
-          if (nextTop !== undefined) sessions.scrollTop += nextTop - anchorTop;
+          if (nextTop !== undefined) browse.scrollTop += nextTop - anchorTop;
         }
       };
       refreshHistoryResults = renderHistoryResults;
       search.addEventListener('input', () => {
         historyQuery = search.value;
+        browse.scrollTop = 0;
         historyMessageSearch.setQuery(historyQuery);
         renderHistoryResults();
         if (historyPages.state().available) scheduleHistoryRefresh();
@@ -11049,11 +11526,47 @@ export const bootstrapChatRoute = (
       button.addEventListener('click', () => conversationFiles.open(sessionId));
       return button;
     };
+    const appendConversationActions = (header: HTMLElement): void => {
+      const files = filesButton();
+      if (files) header.appendChild(files);
+      const sessionId = state.thread.session?.id;
+      if (!sessionId || !state.thread.changes_available) return;
+      const changes = doc.createElement('button'); changes.type = 'button'; changes.className = 'wc-button';
+      changes.textContent = 'Changes';
+      changes.setAttribute('aria-label', 'Changes in this conversation');
+      changes.setAttribute('aria-haspopup', 'dialog');
+      changes.disabled = openingSessionId !== null;
+      changes.addEventListener('click', () => {
+        if (disposed || state.thread.session?.id !== sessionId) return;
+        conversationChangesAbort?.abort();
+        const lifetime = new AbortController();
+        conversationChangesAbort = lifetime;
+        void openConversationChanges(doc, {
+          sessionId, signal: lifetime.signal,
+          read: input => opts.conn('chat.session.changes', input),
+          openTurn: messageId => { void openHistorySession(sessionId, false, 'row', messageId); },
+        }).finally(() => {
+          if (conversationChangesAbort === lifetime) conversationChangesAbort = null;
+        });
+      });
+      header.appendChild(changes);
+    };
+    const appendBranchOrigin = (header: HTMLElement): void => {
+      const session = state.thread.session;
+      if (!session?.branch_origin) return;
+      const origin = session.branch_origin;
+      const original = doc.createElement('a');
+      original.className = 'chat-branch-origin';
+      original.href = serializeChatAnswerAddress({ sessionId: origin.session_id, messageId: origin.message_id });
+      original.setAttribute(ANSWER_CONTROL_ATTR, JSON.stringify([session.id, 'branch-origin']));
+      original.textContent = origin.kind === 'question' ? 'Original question' : 'Original answer';
+      header.appendChild(original);
+    };
     if (isEmpty) {
-      const button = filesButton();
       if (state.thread.session) {
         const header = doc.createElement('header'); header.className = 'chat-thread-header';
-        if (button) header.appendChild(button);
+        appendBranchOrigin(header);
+        appendConversationActions(header);
         promptSchedules.setSession(state.thread.session.id);
         header.appendChild(promptSchedulesHost); thread.appendChild(header);
       }
@@ -11183,7 +11696,8 @@ export const bootstrapChatRoute = (
           const greeting = doc.createElement('h2');
           greeting.className = 'chat-thread-greeting';
           greeting.setAttribute(CHAT_ROUTE_GREETING_ATTR, '');
-          greeting.textContent = recordQuestion === null ? 'What can Recued help you with?' : isSelectedRecordsContext(recordQuestion) ? 'Ask about these records' : isContactChatContext(recordQuestion) ? 'Ask about this contact' : isCalendarChatContext(recordQuestion) ? 'Ask about this event' : 'Ask about this asset';
+          greeting.textContent = recordQuestion === null ? 'What can Recued help you with?' : isSelectedRecordsContext(recordQuestion) ? 'Ask about these records' : isContactChatContext(recordQuestion) ? 'Ask about this contact' : isCalendarChatContext(recordQuestion) ? 'Ask about this event'
+            : isConnectedPdfChatContext(recordQuestion) ? 'Ask about this PDF' : 'Ask about this asset';
           hero.appendChild(greeting);
           if (aiNotice !== null) hero.appendChild(aiNotice);
           if (showActivationPointer) {
@@ -11214,22 +11728,12 @@ export const bootstrapChatRoute = (
       threadTitle.setAttribute('tabindex', '-1');
       threadTitle.textContent = sessionTitle(state.thread.session);
       threadHeader.appendChild(threadTitle);
-      const branchOrigin = state.thread.session?.branch_origin;
-      if (branchOrigin) {
-        const original = doc.createElement('a');
-        original.className = 'chat-branch-origin';
-        original.href = serializeChatAnswerAddress({
-          sessionId: branchOrigin.session_id, messageId: branchOrigin.message_id,
-        });
-        original.setAttribute(ANSWER_CONTROL_ATTR, JSON.stringify([state.thread.session?.id, 'branch-origin']));
-        original.textContent = 'Original answer';
-        threadHeader.appendChild(original);
-      }
+      appendBranchOrigin(threadHeader);
       const latest = doc.createElement('button'); latest.type = 'button'; latest.className = 'wc-button';
       latest.setAttribute('data-chat-latest', ''); latest.textContent = latestReadInFlight ? 'Loading latest…' : 'Latest';
       latest.setAttribute('aria-label', 'Go to latest messages'); latest.setAttribute('aria-disabled', String(latestReadInFlight));
       latest.addEventListener('click', () => { latest.focus({ preventScroll: true }); void goToLatest(); }); threadHeader.appendChild(latest);
-      const button = filesButton(); if (button) threadHeader.appendChild(button);
+      appendConversationActions(threadHeader);
       // ⛔ ONE grid item for the header and the running note. The thread is a
       //   grid whose `1fr` row is simply its SECOND child — the message list
       //   when nothing sits between. A note placed between took that row, and
@@ -11241,11 +11745,14 @@ export const bootstrapChatRoute = (
       if (linkedSessionId !== linkedMailSessionId) {
         linkedMailSessionId = linkedSessionId;
         linkedMail.refresh(linkedSessionId);
+        aiCase.refresh(linkedSessionId);
       }
       const linkedLine = linkedMail.build(doc, linkedSessionId);
       if (linkedLine !== null) threadTop.appendChild(linkedLine);
+      const caseBar = aiCase.build(doc, linkedSessionId);
+      if (caseBar !== null) threadTop.appendChild(caseBar);
       promptSchedules.setSession(state.thread.session?.id);
-      threadTop.appendChild(promptSchedulesHost);
+      threadHeader.appendChild(promptSchedulesHost);
       thread.appendChild(threadTop);
 
       // ⛔⛔ WHAT THE ASSISTANT IS CARRYING, shown above the thread it steers.
@@ -11373,6 +11880,11 @@ export const bootstrapChatRoute = (
       // A loaded conversation holds the stored tool rows; the live one does
       // not. Fold each into the answer that lists it so both read the same.
       const toolRows = planToolRows(state.thread.messages);
+      // D-410 slice 10 — a call held for its time reads as its card does: going unless the owner stops it.
+      const activityPlans = state.thread.plan_cards.map((card) => {
+        const waiting = waitingOf(card);
+        return waiting === undefined ? card : { ...card, waiting };
+      });
       for (const message of state.thread.messages) {
         if (toolRows.folded.has(message.id)) continue;
         const sourceTurn = sourceTurnsByMessageId.get(message.id) ?? null;
@@ -11382,7 +11894,7 @@ export const bootstrapChatRoute = (
           // A tool row no answer lists stays a row: a sentence, not its
           // recall-format body (which goes behind the disclosure below).
           message.role === 'tool' ? { ...message, content: describeToolRow(message, state.thread.tool_call_records) } : message,
-          projectMessageActivity(message, state.thread.tool_call_records, state.thread.plan_cards),
+          projectMessageActivity(message, state.thread.tool_call_records, activityPlans),
         );
         const replyTarget = message.role === 'assistant' && message.target_server === 'self' ? message.mail_reply_draft : undefined;
         if (replyTarget && opts.mailReplyDrafts && opts.mailCompose?.drafts) {
@@ -11666,6 +12178,7 @@ export const bootstrapChatRoute = (
     shell.appendChild(thread);
 
     routeRoot.appendChild(shell);
+    mountHistoryFilterPanel();
     renderedSessionId = sessionId;
     const scroller = routeRoot.querySelector?.(
       `[${CHAT_ROUTE_MESSAGES_ATTR}]`,
@@ -11880,7 +12393,7 @@ export const bootstrapChatRoute = (
     const latestFocused = active?.hasAttribute?.('data-chat-latest') === true;
     const historyMoreFocused = active?.hasAttribute?.('data-chat-history-load-more') === true && !nextHistoryFocus;
     const threadTitleFocused = active?.hasAttribute?.(CHAT_ROUTE_THREAD_TITLE_ATTR) === true;
-    const filterSummaryFocused = active?.hasAttribute?.('data-chat-history-filter-summary') === true;
+    const filterToggleFocused = active?.hasAttribute?.(HISTORY_FILTER_TOGGLE_ATTR) === true;
     const filterClearFocused = active?.hasAttribute?.('data-chat-history-filter-clear') === true;
     const sourceDetailsFocused = active?.hasAttribute?.('data-chat-source-details-toggle') === true;
     const focusedSourceId = active?.getAttribute?.('data-chat-answer-source') ?? null;
@@ -11891,6 +12404,10 @@ export const bootstrapChatRoute = (
     const focusedDeleteConfirmSessionId = active?.getAttribute?.(CHAT_ROUTE_SESSION_DELETE_CONFIRM_ATTR) ?? null;
     const focusedDeleteCancelSessionId = active?.getAttribute?.(HISTORY_DELETE_CANCEL_ATTR) ?? null;
     const focusedReplyControl = active?.getAttribute?.('data-chat-reply-control');
+    const caseControlFocused = active?.hasAttribute?.(CHAT_AI_CASE_CONTROL_ATTR) === true;
+    // D-410 slice 4b — one of the case's two lists (what it read, what it did), by name, or its automation's link.
+    const focusedCaseMore = active?.getAttribute?.(CHAT_AI_CASE_MORE_ATTR) ?? null;
+    const caseAutomationFocused = active?.hasAttribute?.(CHAT_AI_CASE_AUTOMATION_ATTR) === true;
     const focusedReplyOwner = active?.closest?.(`[${CHAT_ROUTE_MESSAGE_ATTR}]`)?.getAttribute(CHAT_ROUTE_MESSAGE_ATTR);
     const input = routeRoot.querySelector?.(
       `[${CHAT_ROUTE_INPUT_ATTR}]`,
@@ -11924,7 +12441,6 @@ export const bootstrapChatRoute = (
     const historySearchFocused = historySearch !== null
       && historySearch !== undefined
       && active === historySearch;
-    const focusedHistoryFilter = active?.getAttribute?.(HISTORY_FILTER_ATTR) ?? null;
     const focusedDelivery = active?.getAttribute?.('data-delivery-control');
     const focusedDeliveryPanel = active?.hasAttribute?.('data-chat-delivery') === true;
     const focusedDeliveryMessage = focusedDelivery
@@ -12043,11 +12559,23 @@ export const bootstrapChatRoute = (
         .find(candidate => candidate.getAttribute('data-chat-answer-source') === focusedSourceId);
       const control = link ?? row?.querySelector<HTMLElement>('[data-chat-source-details-toggle]');
       if (control) control.focus({ preventScroll: true }); else focusOpenThread();
-    } else if (filterSummaryFocused || filterClearFocused) {
+    } else if (filterToggleFocused || filterClearFocused) {
       const clear = routeRoot.querySelector<HTMLElement>('[data-chat-history-filter-clear]');
       const control = filterClearFocused && clear && !clear.hidden ? clear
-        : routeRoot.querySelector<HTMLElement>('[data-chat-history-filter-summary]');
+        : routeRoot.querySelector<HTMLElement>(`[${HISTORY_FILTER_TOGGLE_ATTR}]`);
       control?.focus({ preventScroll: true });
+    } else if (caseControlFocused) {
+      // The case's bar is drawn again with its controls changed (Take over becomes Hand back): its first one.
+      const control = routeRoot.querySelector?.<HTMLElement>(`[${CHAT_AI_CASE_CONTROL_ATTR}]`);
+      if (control) control.focus?.({ preventScroll: true }); else focusOpenThread();
+    } else if (focusedCaseMore !== null) {
+      // D-410 slice 4b — the same list's summary, drawn again with the case.
+      const summary = Array.from(routeRoot.querySelectorAll?.<HTMLElement>(`[${CHAT_AI_CASE_MORE_ATTR}]`) ?? [])
+        .find(candidate => candidate.getAttribute(CHAT_AI_CASE_MORE_ATTR) === focusedCaseMore);
+      if (summary) summary.focus?.({ preventScroll: true }); else focusOpenThread();
+    } else if (caseAutomationFocused) {
+      const link = routeRoot.querySelector?.<HTMLElement>(`[${CHAT_AI_CASE_AUTOMATION_ATTR}]`);
+      if (link) link.focus?.({ preventScroll: true }); else focusOpenThread();
     } else if (focusedReplyControl) {
       const control = Array.from(routeRoot.querySelectorAll?.<HTMLElement>('[data-chat-reply-control]') ?? []).find(
         candidate => candidate.getAttribute('data-chat-reply-control') === focusedReplyControl
@@ -12070,8 +12598,6 @@ export const bootstrapChatRoute = (
       if (cancel?.getAttribute(HISTORY_DELETE_CANCEL_ATTR) === focusedDeleteCancelSessionId && !cancel.disabled) {
         cancel.focus?.({ preventScroll: true });
       }
-    } else if (focusedHistoryFilter !== null) {
-      routeRoot.querySelector<HTMLElement>(`[${HISTORY_FILTER_ATTR}="${focusedHistoryFilter}"]`)?.focus?.({ preventScroll: true });
     } else if (historyMoreFocused) {
       (routeRoot.querySelector<HTMLElement>('[data-chat-history-load-more]')
         ?? routeRoot.querySelector<HTMLElement>(`[${CHAT_ROUTE_SESSION_ROW_ATTR}]`)
@@ -12188,7 +12714,13 @@ export const bootstrapChatRoute = (
         target?.focus?.({ preventScroll: true });
       }
     } else if (landingPlanFocused && highlightedPlanId !== null) {
-      focusPlanLanding(highlightedPlanId);
+      // A redraw that put the owner back in a field of the card (a save's relationship, an AI automation's reply)
+      // leaves them there: the landing refocuses only a card whose focus the redraw dropped.
+      const now = doc.activeElement as HTMLElement | null | undefined;
+      const card = planCardElement(highlightedPlanId);
+      const keptInCard = now != null && card !== undefined && now !== card
+        && typeof card.contains === 'function' && card.contains(now);
+      if (!keptInCard) focusPlanLanding(highlightedPlanId);
     }
   };
   // D-188 — a chat waiting on the pause says so in the history list; redraw it when the pause
@@ -12296,6 +12828,8 @@ export const bootstrapChatRoute = (
     if (recovery !== null) {
       composerDraft = recovery.text;
       composerDraftProtected = recovery.protected;
+      composerDraftOwner.readOnly = recovery.readOnly;
+      composerDraftOwner.revisionOfPlanId = recovery.revisionOfPlanId;
       composerReply = recovery.replyTo ?? null;
       composerRecordContext = recordContextFromRecovery(recovery);
       if (state.thread.session === null) state = { ...state, draftSourceId: recovery.modelSourceId };
@@ -12326,6 +12860,7 @@ export const bootstrapChatRoute = (
       const reply = await read;
       if (disposed || request !== sessionListRequest) return;
       if (!reply) return;
+      readOnlySendAvailable = reply.read_only_send_available === true;
       if (!scope.query && !scope.filters) recentHistorySessions = reply.sessions;
       if (reply.history_paging_available && scopeKey !== historyPages.scopeKey(historyScope())) {
         await loadSessions(background); return;
@@ -12364,6 +12899,8 @@ export const bootstrapChatRoute = (
         && (serverBusy === undefined || JSON.stringify([...turnsInFlightBySession.keys()].sort()) === JSON.stringify([...serverBusy].sort()));
       appliedHistoryScope = scopeKey;
       loadedHistoryCount = reply.sessions.length;
+      // D-410 slice 4b — whether this server keeps the case filters, and the automations to pick from.
+      historyFilters.offer(reply);
       messengerList.adopt({ sessions, ...(messenger_status_available !== undefined ? { messenger_status_available } : {}),
         ...(history_filters_available !== undefined ? { history_filters_available } : {}),
         ...(messenger_status_refresh_available !== undefined ? { messenger_status_refresh_available } : {}),
@@ -12608,6 +13145,24 @@ export const bootstrapChatRoute = (
     }
   };
 
+  function stagePlanRevision(card: PlanApprovalCard, emptyOnly: boolean): boolean {
+    if (card.status !== 'cancelled' || !card.revision_note || !state.activeSessionId
+      || state.activeSessionId !== composerDraftOwner.sessionId
+      || composerDraftOwner.revisionOfPlanId !== undefined
+      || state.sending || hasDeviceOnlyDraftContent()
+      || emptyOnly && (composerDraft.trim() || composerReply || composerRecordContext)) return false;
+    const correction = `Prepare a revised proposal for approval.\n\n${card.revision_note}`;
+    composerDraft = composerDraft.trim() ? `${composerDraft}\n\n${correction}` : correction;
+    composerDraftProtected = true;
+    composerDraftOwner.revisionOfPlanId = card.plan_id;
+    if (composerReply === null && card.message_id && state.thread.quoted_replies_available === true) {
+      const answer = state.thread.messages.find(message => message.id === card.message_id && message.role === 'assistant');
+      if (answer) composerReply = replyDraftForMessage(answer);
+    }
+    pendingSubmission = null;
+    return true;
+  }
+
   const openSession = async (
     sessionId: string,
     returnMessageId: string | null = null,
@@ -12635,7 +13190,9 @@ export const bootstrapChatRoute = (
     planTargetUnverified = false;
     reconcileLandingTarget();
     filePickerAbort?.abort();
+    conversationChangesAbort?.abort();
     conversationFiles?.close();
+    modelInputs.sync(sessionId);
     const snapshotGeneration = beginThreadSnapshotLoad(
       sessionId,
       'navigation',
@@ -12708,6 +13265,11 @@ export const bootstrapChatRoute = (
       planTargetChecking = false;
       planTargetUnverified = false;
       restoreInitialDraft();
+      if (initialRevisionPlanId !== undefined && initialRevisionPlanId === returnPlanId) {
+        const revisionCard = state.thread.plan_cards.find(card => card.plan_id === initialRevisionPlanId);
+        initialRevisionPlanId = undefined;
+        if (revisionCard) stagePlanRevision(revisionCard, true);
+      }
       pendingReadingPosition = { sessionId, position: returnMessageId !== null || returnPlanId !== null
         ? { atLatest: false, messageId: returnMessageId ?? undefined, offset: 0, scrollTop: 0 }
         : resume ?? { atLatest: true, offset: 0, scrollTop: 0 } };
@@ -12992,14 +13554,54 @@ export const bootstrapChatRoute = (
     return true;
   };
 
-  const branchFromAnswer = async (sessionId: string, messageId: string): Promise<void> => {
+  const appendBranchControl = (actions: HTMLElement, sessionId: string, messageId: string, kind?: 'question'): void => {
+    const key = JSON.stringify([sessionId, messageId]);
+    const branch = messageBranches.get(key);
+    const question = kind === 'question';
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'chat-answer-branch';
+    button.setAttribute(ANSWER_CONTROL_ATTR, JSON.stringify([key, 'branch']));
+    button.setAttribute('aria-disabled', String(branch?.pending === true));
+    button.setAttribute('aria-busy', String(branch?.pending === true));
+    button.textContent = question
+      ? branch?.pending ? 'Opening revision…' : branch?.sessionId ? 'Open revision' : 'Revise question'
+      : branch?.pending ? 'Opening branch…' : branch?.sessionId ? 'Open branch' : 'Branch from this answer';
+    button.addEventListener('click', () => {
+      button.focus({ preventScroll: true });
+      void branchFromMessage(sessionId, messageId, kind);
+    });
+    actions.appendChild(button);
+    if (branch?.error) {
+      const error = doc.createElement('span');
+      error.setAttribute('role', 'alert');
+      error.textContent = branch.error;
+      actions.appendChild(error);
+    }
+  };
+
+  const stageQuestionRevision = (sessionId: string, draft: ChatQuestionRevisionDraft): void => {
+    if (composerDraftOwner.sessionId === sessionId || parkedComposerDrafts.has(sessionId) || composerAttachments.hasDraft(sessionId)) return;
+    const handoff = readRecordChatMessage(draft.content);
+    seedParkedDraft(sessionId, {
+      text: handoff?.question ?? draft.content,
+      protected: true,
+      modelSourceId: null,
+      ...(draft.read_only === true ? { readOnly: true } : {}),
+      attachments: draft.attachments,
+      ...recordContextRecovery(handoff?.context ?? null),
+    }, draft.unavailable_attachments
+      ? classifyRpcError(new Error('Some original file versions are unavailable. Review the attachments before sending.')) : null);
+  };
+
+  const branchFromMessage = async (sessionId: string, messageId: string, kind?: 'question'): Promise<void> => {
     if (state.thread.session?.id !== sessionId || openingSessionId !== null || historyActionInFlight()) return;
     const key = JSON.stringify([sessionId, messageId]);
-    const branch = answerBranches.get(key) ?? { creationId: crypto.randomUUID(), pending: false };
+    const branch = messageBranches.get(key) ?? { creationId: crypto.randomUUID(), pending: false };
     if (branch.pending) return;
     branch.pending = true;
     delete branch.error;
-    answerBranches.set(key, branch);
+    messageBranches.set(key, branch);
     const navigationAtStart = navigationRequest;
     const branchAtStart = ++branchNavigationRequest;
     renderPreservingHandoffFocus();
@@ -13007,19 +13609,33 @@ export const bootstrapChatRoute = (
     try {
       if (!branch.sessionId) {
         const result = await opts.conn('chat.session.branch', {
-          session_id: sessionId, message_id: messageId, creation_id: branch.creationId,
+          session_id: sessionId, message_id: messageId, creation_id: branch.creationId, ...(kind ? { kind } : {}),
         });
         if (typeof result?.session_id !== 'string' || !result.session_id.trim() || result.session_id === sessionId) {
           throw new Error('Recued could not verify the new chat.');
+        }
+        if (disposed) return;
+        if (kind === 'question') {
+          const draft = result.question_draft;
+          if (!draft || typeof draft.content !== 'string' || !Array.isArray(draft.attachments)) {
+            throw new Error('Recued could not load the question for revision.');
+          }
+          stageQuestionRevision(result.session_id, draft);
         }
         branch.sessionId = result.session_id;
         created = true;
       }
       if (disposed || navigationRequest !== navigationAtStart || branchNavigationRequest !== branchAtStart
         || state.thread.session?.id !== sessionId || composerHasFocus()) return;
-      preserveChatAnswerHistory(messageId);
+      preserveChatMessageHistory(messageId);
       await openHistorySession(branch.sessionId);
-      if (state.thread.session?.id === branch.sessionId) answerBranches.delete(key);
+      if (disposed || state.thread.session?.id !== branch.sessionId || openingSessionId !== null) return;
+      messageBranches.delete(key);
+      if (kind === 'question') {
+        focusComposer(false, 'end');
+        const records = selectedRecordsOf(composerRecordContext);
+        if (records.length > 0 && recordChecks) void recordChecks.checkAll(records);
+      }
     } catch (error) {
       branch.error = classifyRpcError(error).copy;
     } finally {
@@ -13424,7 +14040,7 @@ export const bootstrapChatRoute = (
     completedMessageIdsByTurn.clear();
     initialWorkSubmission = undefined;
     restoreComposerDraft(null);
-    filePickerAbort?.abort(); pendingInitialFiles = []; pendingRecoveryDraft = null;
+    filePickerAbort?.abort(); conversationChangesAbort?.abort(); pendingInitialFiles = []; pendingRecoveryDraft = null;
     conversationFiles?.close();
     initialSessionIdOnLoad = null;
     state = {
@@ -13799,8 +14415,10 @@ export const bootstrapChatRoute = (
       || modelSourceWriteSessions.has(state.thread.session?.id ?? '')
       || hasPendingInitialDraft()
       || composerAttachments.hasUnfinished()
+      || (composerDraftOwner.readOnly === true && !readOnlySendAvailable)
       || recordPaste?.hasPending() === true
       || recordChecks?.hasPending() === true
+      || (fromComposer && savedDrafts.working())
     ) return;
     // ⛔⛔ D-262 — VOICE ORIGIN IS ATTRIBUTED HERE, where BOTH send paths meet.
     // It used to be set only on the auto-send branch, which silently coupled
@@ -13818,6 +14436,12 @@ export const bootstrapChatRoute = (
     const recordContextAtSend = composerRecordContext;
     const selectedRecordsAtSend = selectedRecordsOf(recordContextAtSend);
     const recordOwnerAtSend = composerDraftOwner;
+    const revisionOfPlanId = recordOwnerAtSend.revisionOfPlanId;
+    const readOnlyAtSend = recordOwnerAtSend.readOnly === true;
+    const sendMethod = revisionOfPlanId !== undefined ? 'chat.send_revision' : readOnlyAtSend ? 'chat.send_read_only' : 'chat.send';
+    const savedDraftRevision = fromComposer && message === composerDraft
+      ? savedDrafts.revision(recordOwnerAtSend)
+      : undefined;
     const recordDraftAtSend = recordChecks?.captureDraft() ?? null;
     const activeBeforeSend = doc.activeElement as HTMLElement | null | undefined;
     const composerInputBeforeSend = routeRoot.querySelector?.(
@@ -13945,6 +14569,10 @@ export const bootstrapChatRoute = (
       const queueGeneration = await queueView.generation(session.id);
       const sendPayload = {
         ...(queueGeneration ? { queue_generation: queueGeneration } : {}),
+        ...(savedDraftRevision ? {
+          saved_draft_revision: savedDraftRevision,
+          ...(readOnlySendAvailable && !readOnlyAtSend ? { read_only: false } : {}),
+        } : {}),
         session_id: session.id,
         message: recordContextAtSend === null ? message : recordChatMessage(message, recordContextAtSend),
         // The prepared investigation reads mail other people wrote, so it runs
@@ -13980,6 +14608,7 @@ export const bootstrapChatRoute = (
         ...(planContinuation?.mode === 'retry'
           ? { retry_of_plan_id: planContinuation.planId }
           : {}),
+        ...(revisionOfPlanId !== undefined ? { revision_of_plan_id: revisionOfPlanId, ...(readOnlyAtSend ? { read_only: true } : {}) } : {}),
         ...(dataDiagnosis !== null
           ? {
               data_diagnosis: {
@@ -13993,7 +14622,7 @@ export const bootstrapChatRoute = (
             }
           : {}),
       };
-      const submissionKey = JSON.stringify(sendPayload);
+      const submissionKey = JSON.stringify([sendMethod, sendPayload]);
       // Preserve acknowledgement recovery: an identical retry must reach the
       // queue's replay check even if its accepted file was subsequently deleted.
       if (pendingSubmission?.key !== submissionKey) {
@@ -14024,7 +14653,10 @@ export const bootstrapChatRoute = (
       // D-341 slice A — a message sent with the switch off ends a request approved ahead another
       // device may have turned on; not awaited, it lands long before the turn's first browser write.
       void browserActionsSwitch?.endIfOff(session.id);
-      const sendAck = await opts.conn('chat.send', { ...sendPayload, submission_id: submission.id });
+      const sendAck = await opts.conn(sendMethod, { ...sendPayload, submission_id: submission.id });
+      if (readOnlyAtSend) recordOwnerAtSend.readOnly = undefined;
+      recordOwnerAtSend.revisionOfPlanId = undefined;
+      if (savedDraftRevision) savedDrafts.consumed(recordOwnerAtSend, session.id, savedDraftRevision);
       if (pendingSubmission === submission) pendingSubmission = null;
       const parked = parkedComposerDrafts.get(session.id);
       if (parked?.recordContext === recordContextAtSend) parked.recordContext = null;
@@ -14206,6 +14838,7 @@ export const bootstrapChatRoute = (
       }
       if (err === recordCheckBlocked) return;
       const error = classifyRpcError(err);
+      if (savedDraftRevision && error.code === 'conflict') savedDrafts.reviewChanged(session.id);
       if (state.activeSessionId === session.id) {
         sendError = error;
         state = { ...state, sending: false, error };
@@ -14241,6 +14874,12 @@ export const bootstrapChatRoute = (
     for (const kind of ['pack_installed', 'pack_uninstalled', 'recipe_runnability_changed', 'warehouse'] as const) {
       unsubscribers.push(subscribe(kind, () => { refreshNextSteps(); }));
     }
+    // D-410 slice 4a, part 2 — a case changed (handed over, taken over, closed): its Chat's bar reads it again.
+    unsubscribers.push(subscribe('ai_automation.case_changed', (event) => {
+      aiCase.changed(event);
+      // Slice 4b — a case changed, or a new one came: a list of cases is read again, as one may have left it or joined.
+      if (hasChatHistoryCaseFilters(historyFilters.filters())) scheduleHistoryRefresh();
+    }));
   }
   if (opts.subscribe !== undefined) {
     for (const kind of [
@@ -14258,6 +14897,10 @@ export const bootstrapChatRoute = (
       unsubscribers.push(
         opts.subscribe(kind, (event) => {
           if (!isChatThreadEvent(event)) return;
+          if (event.kind === 'chat.session_changed' && event.field === 'composer_draft') {
+            void savedDrafts.refresh(event.session_id);
+            return;
+          }
           bufferThreadEventDuringSnapshot(event);
           const requestedPlanWasMissing =
             requestedPlanId !== null
@@ -14638,6 +15281,8 @@ export const bootstrapChatRoute = (
         // Dropping them costs a stale row label; holding unverifiable sentinel
         // state forever would be worse. Fail toward the recoverable side.
         const visibleSessionId = state.thread.session?.id ?? null;
+        // A case that changed while the socket was down said so to nobody.
+        aiCase.refresh(visibleSessionId);
         for (const sessionId of [...turnsInFlightBySession.keys()]) {
           if (sessionId === visibleSessionId) {
             turnsAwaitingVerification.add(sessionId);
@@ -14647,7 +15292,11 @@ export const bootstrapChatRoute = (
         }
         void recoverOpenSession();
         if (visibleSessionId) conversationFiles?.refresh(visibleSessionId);
-        if (visibleSessionId) { void queueView.refresh(visibleSessionId); void deliveryView.refresh(visibleSessionId); }
+        if (visibleSessionId) {
+          void queueView.refresh(visibleSessionId);
+          void deliveryView.refresh(visibleSessionId);
+          void savedDrafts.refresh(visibleSessionId);
+        }
         void loadSessions(true);
       }),
     );
@@ -14663,6 +15312,12 @@ export const bootstrapChatRoute = (
     if (!disposed && sessionId) void markSessionSeen(sessionId);
   };
   doc.addEventListener('visibilitychange', acknowledgeVisibleTail);
+  const updateHistoryFilterLayout = (): void => {
+    if (!historyFiltersOpen) return;
+    if (narrowHistory?.matches) mobileHistoryOpen = true;
+    renderPreservingHandoffFocus();
+  };
+  narrowHistory?.addEventListener?.('change', updateHistoryFilterLayout);
   opts.root.appendChild(routeRoot);
   render();
   const focusRecoveryAfterInitialLoad = pendingRecoveryDraft !== null;
@@ -14778,7 +15433,8 @@ export const bootstrapChatRoute = (
         active = pendingInitialFiles.length ? { ...(pendingRecoveryDraft ?? { text: '', protected: true, modelSourceId: null }),
           attachments: [...(pendingRecoveryDraft?.attachments ?? []), ...pendingInitialFiles] } : pendingRecoveryDraft;
       } else {
-        active = { text: composerDraft, protected: composerDraftProtected,
+        active = { text: composerDraft, protected: composerDraftProtected, readOnly: composerDraftOwner.readOnly,
+          revisionOfPlanId: composerDraftOwner.revisionOfPlanId,
           ...recordContextRecovery(composerRecordContext),
           ...(composerReply ? { replyTo: composerReply } : {}),
           ...((composerAttachments.payload().length || pendingInitialFiles.length)
@@ -14789,6 +15445,8 @@ export const bootstrapChatRoute = (
       const parkedDrafts = [...parkedComposerDrafts].flatMap(([sessionId, parked]) => {
         const draft: ChatComposerRecoveryDraft = {
           text: parked.text, protected: parked.protected, modelSourceId: parked.modelSourceId ?? null,
+          readOnly: parked.owner.readOnly,
+          revisionOfPlanId: parked.owner.revisionOfPlanId,
           ...recordContextRecovery(parked.recordContext),
           ...(parked.reply ? { replyTo: parked.reply } : {}),
           attachments: composerAttachments.payload(sessionId),
@@ -14857,10 +15515,13 @@ export const bootstrapChatRoute = (
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      savedDrafts.open(null);
       activityUndoControls.clear(); planUndoControls.clear();
       promptSchedules.dispose();
       linkedMail.dispose();
+      aiCase.dispose();
       filePickerAbort?.abort();
+      conversationChangesAbort?.abort();
       if (recordPicker) { recordPicker.dispose(); routeRoot.removeEventListener?.('click', handleRecordPickerClick); }
       recordPreview?.dispose();
       recordPaste?.dispose();
@@ -14871,6 +15532,7 @@ export const bootstrapChatRoute = (
       historyPages.dispose(); clearTimeout(historyRefreshTimer);
       answerCodeCopy.dispose();
       answerCopy.dispose(); requestRecipe?.dispose();
+      modelInputs.dispose();
       queueView.dispose(); deliveryView.dispose(); messengerList.dispose(); historyFilters.dispose();
       stopHistoryPauseListener();
       // D-172 P2 — cancel any climbing upload with the route. Leaving an engine
@@ -14891,6 +15553,7 @@ export const bootstrapChatRoute = (
         true,
       );
       doc.removeEventListener('visibilitychange', acknowledgeVisibleTail);
+      narrowHistory?.removeEventListener?.('change', updateHistoryFilterLayout);
       cancelConnectedSourcePoll();
       connectedSourceStatusGeneration += 1;
       mailComposeRequestGeneration += 1;

@@ -35,6 +35,11 @@ ${workspace} .ai-models-tabpanel > .ai-models-slot {
 }
 ${workspace} h3 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.4; }
 ${workspace} h4 { margin: 0; font-size: 14px; line-height: 1.4; }
+${workspace} .ai-budget-usage :is(p,dl,ol) { margin: 0; }
+${workspace} .ai-budget-usage dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 16px; }
+${workspace} .ai-budget-usage dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
+${workspace} .ai-budget-usage ol { padding-inline-start: 22px; }
+${workspace} .ai-budget-usage li + li { margin-top: 6px; }
 ${workspace} :is(.ai-models-slot, .ai-models-pool-row, .ai-models-add-pool) { display: grid; align-content: start; gap: 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); background: var(--surface-subtle); }
 ${workspace} .ai-models-slot > span { color: var(--fg-muted); font-size: 13px; }
 ${workspace} .ai-models-pool-row > span { font-weight: 600; }

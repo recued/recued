@@ -113,6 +113,8 @@ export interface CollectionListQuery {
   /** Calendar-only event overlap window: start_at < before and end_at > from.
    * Uses event time, not warehouse arrival time; includes ongoing events. */
   calendar_window?: { from: number; before: number };
+  /** Gmail label membership in this mailbox enrollment. */
+  mail_label?: { id: string; incarnation: string };
   /** Calendar-only pagination, applied after filters with stable event ordering. */
   offset?: number;
   /** Max records returned. Server clamps to an internal ceiling
@@ -444,6 +446,30 @@ export type CollectionAuthState =
  *  canonical list. */
 export type FileAdapterType = 'fs' | 's3' | 'ext-downloads';
 
+export interface FileFolderPathRequest {
+  slug: string;
+  path: string;
+}
+
+export interface FileFolderPathPreview {
+  current_path: string;
+  path: string;
+  revision: string;
+  present: number;
+  changed: number;
+  missing: number;
+  added: number;
+  examples: { path: string; change: 'changed' | 'missing' | 'added' }[];
+}
+
+export interface FileFolderPathApplyRequest extends FileFolderPathRequest {
+  revision: string;
+}
+
+export interface FileFolderPathResult {
+  path: string;
+}
+
 /** D-117 — union of every per-platform capability shape. Calendar
  *  was added in D-117. Mail still rides on the placeholder file caps
  *  from the D-111 autopromote (`PLACEHOLDER_URI_CAPS`). Future
@@ -458,6 +484,63 @@ export type CollectionCaps =
 export interface MailSyncStatus {
   access_verified: boolean;
   initial_sync_complete: boolean;
+  /** D-413 slice 2 — present while the mailbox's first read runs or is paused (absent on older servers); slice 3, also
+   *  while it brings in older mail (its start moved back). */
+  first_read?: MailFirstRead;
+  /** D-413 slice 3 — where the mailbox's mail starts now (absent on older servers, and for an account that only sends). */
+  history?: MailHistory;
+}
+
+/** D-413 slice 2 — a mailbox's first read: it lists the mailbox's window, then reads newest first what the mailbox does
+ *  not hold, paced, beside the mail that keeps arriving. */
+export interface MailFirstRead {
+  /** The date of the last email it read (unix-ms): how far back it has come. `null` before the first. */
+  through: number | null;
+  /** Emails read so far, of `total`. */
+  read: number;
+  /** The emails it reads in all: those its listing named that the mailbox did not hold. `null` while it lists. */
+  total: number | null;
+  /** About how long the rest takes at its pace (ms); `null` when it cannot tell yet. */
+  eta_ms: number | null;
+  /** The owner paused it: it reads nothing until resumed, and the mailbox's other mail keeps coming in. */
+  paused: boolean;
+}
+
+/** D-413 slice 3 — where a mailbox's history starts: a date (unix-ms), or `'all'` for all mail. Stored as a date, so it
+ *  stays put: a window counted back from now would slide forward every day, and since D-403 nothing ages out. */
+export type MailHistoryStart = number | 'all';
+
+/** D-413 slice 2 — pause a mailbox's first read, or resume it from where it stopped. */
+export interface MailFirstReadSetRequest {
+  slug: string;
+  paused: boolean;
+}
+
+/** D-413 slice 3 — where a mailbox's mail starts now, as its page shows it. */
+export interface MailHistory {
+  /** The date its mail starts from (unix-ms): its year setting, or a purge's later date; `null` for all mail. */
+  from: number | null;
+  /** The date is a purge's (D-403): older copies were removed, in Storage. */
+  purged?: true;
+}
+
+/** D-413 slice 3 — move a mailbox's start further back: the mail between the two is brought in as old mail, never news. */
+export interface MailHistorySetRequest {
+  slug: string;
+  history_from: MailHistoryStart;
+}
+
+export interface MailboxSyncWatch {
+  incarnation: string;
+  enabled: boolean;
+  /** A mailbox already failing at enrollment arms after its next successful sync. */
+  waiting_for_sync?: true;
+}
+
+export interface MailboxSyncWatchSetRequest {
+  slug: string;
+  incarnation: string;
+  enabled: boolean;
 }
 
 /** Phase 7 (D-110) — DB-backed instance row surfaced over the rpc
@@ -475,6 +558,12 @@ export interface MailSyncStatus {
 export interface CollectionInstanceRow {
   slug: string;
   platform: CollectionPlatform;
+  /** This installed mailbox supports the Recued Inbox and Snoozed views. */
+  mail_snooze_available?: true;
+  /** This mailbox can appear in the paired owner's All inboxes view. */
+  mail_all_inboxes_available?: true;
+  /** This server supports reviewing a change to this local folder's path. */
+  file_folder_path_available?: true;
   /** The registry key — `'fs'` / `'s3'` / `'ext-downloads'` for file,
    *  `'gmail'` / `'graph'` / `'imap'` for mail, `'gcal'` / `'graph'` /
    *  `'caldav'` for calendar (D-117). Drives which enroll/update form the UI

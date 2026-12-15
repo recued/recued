@@ -16,6 +16,7 @@ import {
   APPROVAL_CARD_ACTION_ATTR,
   APPROVAL_CARD_STYLES,
   ASK_CARD_OPTION_ATTR,
+  ASK_CARD_TAKE_OVER_ATTR,
   CHAT_PLAN_CARD_ACTION_ATTR,
   formatAskAge,
   renderApprovalCard,
@@ -28,17 +29,24 @@ import { PRIMITIVE_STYLES } from '@recued/ui-shared/primitives';
 import { renderActionLabel } from '@recued/ui-shared/icon-render';
 import { APPROVAL_VIEW_NAV_STYLES, createApprovalViewNav } from './review-layout.js';
 import { APPROVALS_ROUTE_CHROME_STYLES } from './decisions-workspace-styles.js';
-import { canonicalJSONStringify } from '@recued/contracts';
+import { createPersonWaitsSection, PERSON_WAITS_STYLES, type PersonWaitsCallers } from './person-waits-section.js';
+import { browserApprovalReference, canonicalJSONStringify } from '@recued/contracts';
 import type {
+  AiAutomationAskKind,
+  AiAutomationAsksApproveResult,
+  AiAutomationTakeOverResult,
   ServerApprovalResolveResult,
   ServerApprovalSubscriptionEvent,
   ServerPendingApproval,
   ServerPendingAsk,
 } from '@recued/contracts';
+import { tookOverWords } from '../chat/ai-automation-case-bar.js';
+import { askKindApprovedWords, openAskKindApproval } from './ask-kind-approval.js';
 
 import {
   ASKS_PANEL_STYLES,
   mountAsksPanel,
+  type ClosedAsk,
   type AsksListCaller,
   type AsksPanelMount,
   type AsksPanelState,
@@ -46,13 +54,17 @@ import {
   type AsksSubmitAnswerCaller,
 } from './asks-panel.js';
 import {
+  aiAutomationAskLinks,
   heldAskChatLink,
+  heldBatchCallLinks,
   pendingChatPlanHref,
   pendingChatPlanResolutionCopy,
   type PendingChatPlan,
   type PendingChatPlanResolution,
   type PendingChatPlansStoreState,
 } from './pending-chat-plans-store.js';
+import type { ChatPlanRecord, ChatPlanRevisionRequest, ChatPlanRevisionResult } from '@recued/contracts';
+import { createPlanRevisionDialog } from './request-plan-revision.js';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import type { WebclientReconnectSubscriber } from '../realtime/connection-status.js';
 import {
@@ -61,7 +73,7 @@ import {
   resolveSurfaceErrorDisplay,
   type SurfaceErrorEntry,
 } from '../shell/rpc-error-copy.js';
-import { serializeShellRoute } from '../shell/route.js';
+import { serializeChatSessionAddress, serializeShellRoute } from '../shell/route.js';
 import { preapprovalHref, renderPreapprovalAsk } from './preapproval-route.js';
 import { localChangesHref } from './local-change-sets-route.js';
 import { createAskNoteDrafts } from './ask-note-drafts.js';
@@ -108,6 +120,18 @@ export const APPROVALS_ROUTE_PLAN_RESOLUTION_DISMISS_ATTR =
   'data-recued-approvals-plan-resolution-dismiss';
 export const APPROVALS_ROUTE_PLAN_RESOLUTION_ANNOUNCER_ATTR =
   'data-recued-approvals-plan-resolution-announcer';
+/** D-410 slice 4a, part 2 — what Take over on an AI automation's ask did, with its case's Chat. */
+export const APPROVALS_ROUTE_CASE_TAKEN_ATTR = 'data-recued-approvals-case-taken';
+/** D-410 ruling 23, step 23f — the line saying why an ask shown here left the list unanswered ("Replaced by a newer
+ *  version."), and its Dismiss. */
+export const APPROVALS_ROUTE_CLOSED_ATTR = 'data-recued-approvals-closed';
+export const APPROVALS_ROUTE_CLOSED_DISMISS_ATTR = 'data-recued-approvals-closed-dismiss';
+/** D-410 slice 4a, part 2's last step — on an AI automation's ask, the other asks of its kind; the kind's key. */
+export const APPROVALS_ROUTE_ASK_KIND_ATTR = 'data-recued-approvals-ask-kind';
+/** …its button that opens them for review, approving every one at once; the ask's id. */
+export const APPROVALS_ROUTE_ASK_KIND_REVIEW_ATTR = 'data-recued-approvals-ask-kind-review';
+/** …and what approving them did. */
+export const APPROVALS_ROUTE_KIND_APPROVED_ATTR = 'data-recued-approvals-kind-approved';
 
 
 /** Aggregated CSS payload injected once by `bootstrapApprovalsRoute`.
@@ -119,6 +143,7 @@ export const APPROVALS_ROUTE_STYLES = [
   APPROVAL_CARD_STYLES,
   APPROVAL_VIEW_NAV_STYLES,
   APPROVALS_ROUTE_CHROME_STYLES,
+  PERSON_WAITS_STYLES,
 ].join('\n');
 
 // ════════════════════════════════════════════════════════════════
@@ -174,6 +199,14 @@ export interface BootstrapApprovalsRouteOptions {
   runSubmitAnswer: AsksSubmitAnswerCaller;
   /** D-335 slice Z — `notification.giveSecret` caller seam, for a secret ask's card. */
   runGiveSecret?: AsksGiveSecretCaller;
+  /** D-410 slice 4a, part 2 — `ai_automation.case.take_over` caller seam: Take over on an AI automation's ask card.
+   *  Absent ⇒ its card offers none. */
+  runTakeOverCase?: (args: { case_id: string }) => Promise<AiAutomationTakeOverResult>;
+  /** D-410 slice 4a, part 2's last step — `ai_automation.asks.approve` caller seam: every ask of one kind, approved at
+   *  once from a selection opened on an AI automation's ask. Absent ⇒ none offered. */
+  runApproveAsksOfKind?: (args: { ask_ids: readonly string[] }) => Promise<AiAutomationAsksApproveResult>;
+  /** The selection (`openAskKindApproval`); a test puts its own. */
+  openAskKindApproval?: typeof openAskKindApproval;
   /** Broadcast subscription seam. Used for asks and generic approval bus
    *  invalidations. */
   subscribe?: BroadcastSubscriber['on'];
@@ -192,6 +225,8 @@ export interface BootstrapApprovalsRouteOptions {
    *  screen. A non-matching / already-resolved id degrades silently to the
    *  whole queue with no highlight or focus change. */
   initialFocusId?: string;
+  /** A browser alert carries a fingerprint, resolved against this paired server's pending asks. */
+  browserApprovalRef?: string;
   searchReturnHash?: string;
   initialDecisionKind?: DecisionKind;
   /** Search's readable-text query seeds the native filters. Review navigation
@@ -220,6 +255,11 @@ export interface BootstrapApprovalsRouteOptions {
     plan_id: string;
     decision: ChatPlanCardDecision;
   }) => Promise<unknown>;
+  runPlanRevision?: (input: ChatPlanRevisionRequest) => Promise<ChatPlanRevisionResult>;
+  /** D-410 ruling 16, part 5c-3 — the runs waiting for a colleague's yes, each with Cancel and no Approve. Absent: the
+   *  section is not shown. */
+  personWaits?: PersonWaitsCallers;
+  openPlanRevision?: (record: ChatPlanRecord) => void;
   now?: () => number;
 }
 
@@ -255,6 +295,7 @@ interface AskSnapshot {
   phase: AsksPanelState;
   asks: ReadonlyArray<ServerPendingAsk>;
   listError: string | null;
+  closed: ReadonlyArray<ClosedAsk>;
 }
 
 /** One row in the unified pending-decisions list. `sortAt` is the server
@@ -311,6 +352,9 @@ export const bootstrapApprovalsRoute = (
   }
 
   let disposed = false;
+  // Ended with the page: an open selection of asks of one kind closes with it.
+  const lifetime = new AbortController();
+  const planRevision = createPlanRevisionDialog(doc, opts.runPlanRevision);
   let approvalLoadGeneration = 0;
   let pendingApprovalLoad: Promise<void> = Promise.resolve();
   let pendingApprovalSubscribe: Promise<void> = Promise.resolve();
@@ -353,6 +397,7 @@ export const bootstrapApprovalsRoute = (
     phase: 'loading',
     asks: [],
     listError: null,
+    closed: [],
   };
 
   const routeRoot = doc.createElement('div');
@@ -385,6 +430,12 @@ export const bootstrapApprovalsRoute = (
   searchLanding.hidden = true; searchLanding.tabIndex = -1;
   searchLanding.setAttribute('data-decision-search-landing', ''); searchLanding.setAttribute('role', 'status');
   if (opts.searchReturnHash) routeRoot.appendChild(searchLanding);
+  const browserApprovalStatus = opts.browserApprovalRef ? doc.createElement('p') : null;
+  if (browserApprovalStatus) {
+    browserApprovalStatus.setAttribute('role', 'status');
+    browserApprovalStatus.textContent = 'Finding the approval…';
+    routeRoot.appendChild(browserApprovalStatus);
+  }
 
   let decisionFilter: DecisionFilter = 'all', decisionQuery = (opts.initialDecisionQuery ?? '').slice(0, 512);
   type RenderedDecision = {
@@ -457,6 +508,74 @@ export const bootstrapApprovalsRoute = (
   planResolution.hidden = true;
   routeRoot.appendChild(planResolution);
 
+  // D-410 slice 4a, part 2 — what Take over on an ask did, and the case's Chat, where a withdrawn reply is a draft. Kept
+  // mounted, so each new outcome is announced.
+  const caseTaken = doc.createElement('p');
+  caseTaken.className = 'approvals-case-taken';
+  caseTaken.setAttribute(APPROVALS_ROUTE_CASE_TAKEN_ATTR, '');
+  caseTaken.setAttribute('role', 'status');
+  caseTaken.setAttribute('aria-live', 'polite');
+  caseTaken.setAttribute('aria-atomic', 'true');
+  caseTaken.hidden = true;
+  routeRoot.appendChild(caseTaken);
+  // D-410 slice 4a, part 2's last step — what approving every ask of one kind did. Kept mounted, so each outcome is
+  // announced. It and the Take over line never show at once: only the newest outcome is news.
+  const kindApproved = doc.createElement('p');
+  kindApproved.className = 'approvals-kind-approved';
+  kindApproved.setAttribute(APPROVALS_ROUTE_KIND_APPROVED_ATTR, '');
+  kindApproved.setAttribute('role', 'status');
+  kindApproved.setAttribute('aria-live', 'polite');
+  kindApproved.setAttribute('aria-atomic', 'true');
+  kindApproved.hidden = true;
+  routeRoot.appendChild(kindApproved);
+  // D-410 ruling 23, step 23f — an ask shown here that left the list unanswered says why, where the owner was looking at
+  // it ("Replaced by a newer version."), until they dismiss it. Kept mounted, so each is announced.
+  const closedLine = doc.createElement('div');
+  closedLine.className = 'approvals-closed';
+  closedLine.setAttribute(APPROVALS_ROUTE_CLOSED_ATTR, '');
+  closedLine.setAttribute('role', 'status');
+  closedLine.setAttribute('aria-live', 'polite');
+  closedLine.hidden = true;
+  routeRoot.appendChild(closedLine);
+  const renderClosed = (closed: ReadonlyArray<ClosedAsk>): void => {
+    clearChildren(closedLine);
+    closedLine.hidden = closed.length === 0;
+    if (closed.length === 0) return;
+    for (const entry of closed) {
+      const said = doc.createElement('p');
+      said.className = 'approvals-closed-said';
+      said.textContent = `${entry.title} — ${entry.note}`;
+      closedLine.appendChild(said);
+    }
+    const dismiss = doc.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'rx-ask-card-btn rx-ask-card-btn--neutral approvals-closed-dismiss';
+    dismiss.setAttribute(APPROVALS_ROUTE_CLOSED_DISMISS_ATTR, '');
+    dismiss.textContent = 'Dismiss';
+    dismiss.addEventListener('click', () => { panel.dismissClosed(); });
+    closedLine.appendChild(dismiss);
+  };
+  const showKindApproved = (words: string): void => {
+    kindApproved.textContent = words;
+    kindApproved.hidden = false;
+    caseTaken.hidden = true;
+  };
+  const showCaseTaken = (words: string, chatSessionId: string | undefined): void => {
+    kindApproved.hidden = true;
+    clearChildren(caseTaken);
+    const said = doc.createElement('span');
+    said.textContent = words;
+    caseTaken.appendChild(said);
+    if (chatSessionId !== undefined) {
+      const link = doc.createElement('a');
+      link.className = 'approvals-case-taken-link';
+      link.setAttribute('href', serializeChatSessionAddress({ sessionId: chatSessionId }));
+      link.textContent = 'Open its Chat';
+      caseTaken.appendChild(link);
+    }
+    caseTaken.hidden = false;
+  };
+
   // ONE unified list (R20) — gate + ask cards interleaved oldest-first.
   const listHeadingId = 'recued-approvals-list-heading';
   const listHeading = doc.createElement('h2');
@@ -495,6 +614,10 @@ export const bootstrapApprovalsRoute = (
   routeRoot.appendChild(empty);
   const filterEmpty = doc.createElement('p'); filterEmpty.className = 'approvals-filter-empty'; filterEmpty.hidden = true;
   filterEmpty.setAttribute('data-recued-approvals-filter-empty', ''); routeRoot.appendChild(filterEmpty);
+  // D-410 ruling 16, part 5c-3 — the runs waiting for a colleague's yes: not the owner's decisions, so after them.
+  const personWaits = opts.personWaits !== undefined
+    ? createPersonWaitsSection({ document: doc, callers: opts.personWaits }) : undefined;
+  if (personWaits !== undefined) routeRoot.appendChild(personWaits.element);
 
   opts.root.appendChild(routeRoot);
 
@@ -744,12 +867,137 @@ export const bootstrapApprovalsRoute = (
     try {
       await panel.submitAnswer(askId, optionId, note);
     } catch (err) {
-      askResolveErrors.set(askId, 'Recued could not send that. Try again.');
+      // D-410 ruling 17 — cancelled in the warning before it (an Always allow on a rule an AI automation's records
+      // start): nothing was sent and nothing failed, so the card is left as it was, saying nothing.
+      if ((err as { code?: unknown } | null | undefined)?.code !== 'aborted') {
+        askResolveErrors.set(askId, 'Recued could not send that. Try again.');
+      }
       throw err;
     } finally {
       resolvingAsks.delete(askId);
       renderDecisions();
     }
+  };
+
+  /** D-410 slice 4a, part 2 — Take over from an AI automation's ask (ruling 15): every ask in its case is withdrawn,
+   *  this one too, and the page says what it did. The card stays busy until the list is read again, so a withdrawn
+   *  ask leaves rather than coming back for a moment. D-410 part 5b, step 4 — but a lead's ask, which waits for its
+   *  own answer: it stays, and the list read again shows its case as the owner's. */
+  const takingOver = new Set<string>();
+  const takeOverFromCard = async (ask: ServerPendingAsk): Promise<void> => {
+    const automation = ask.ai_automation;
+    if (automation === undefined || opts.runTakeOverCase === undefined) return;
+    if (takingOver.has(ask.ask_id) || resolvingAsks.has(ask.ask_id)) return;
+    const alreadyYours = automation.handed_over === true;
+    takingOver.add(ask.ask_id);
+    askResolveErrors.delete(ask.ask_id);
+    renderDecisions();
+    let result: AiAutomationTakeOverResult;
+    try {
+      result = await opts.runTakeOverCase({ case_id: automation.case_id });
+    } catch (err) {
+      askResolveErrors.set(ask.ask_id,
+        alreadyYours ? 'Recued could not withdraw it. Try again.' : 'Recued could not take it over. Try again.');
+      takingOver.delete(ask.ask_id);
+      renderDecisions();
+      throw err;
+    }
+    if (!disposed) {
+      // Its asks were withdrawn: kept out as an answered ask is, whatever the next list read says. A lead's was not.
+      panel.retire(panel.getAsks()
+        .filter((each) => each.ai_automation?.case_id === automation.case_id && each.ai_automation.lead !== true)
+        .map((each) => each.ask_id));
+      showCaseTaken(tookOverWords(result, alreadyYours, 'its Chat'), automation.chat_session_id);
+    }
+    try {
+      // A list that cannot be read says so itself; the case was taken over all the same.
+      await Promise.all([panel.refresh(), opts.chatPlans?.refresh?.() ?? Promise.resolve()]).catch(() => undefined);
+    } finally {
+      takingOver.delete(ask.ask_id);
+      if (!disposed) renderDecisions();
+    }
+  };
+
+  /** D-410 slice 4a, part 2's last step — every ask of one kind, approved at once (§15.5; ruling 14): the asks waiting
+   *  of this ask's kind, oldest first. None while the server is paused (no held run is approved until Resume, D-188),
+   *  and none being answered or taken over already. */
+  let reviewingKind = false;
+  let approvingKind = false;
+  const asksOfKind = (ask: ServerPendingAsk): ServerPendingAsk[] => {
+    const key = ask.ai_automation?.kind?.key;
+    if (key === undefined || opts.runApproveAsksOfKind === undefined) return [];
+    const free = (each: ServerPendingAsk): boolean => each.paused === undefined
+      && !resolvingAsks.has(each.ask_id) && !takingOver.has(each.ask_id);
+    if (!free(ask)) return [];
+    return askSnapshot.asks.filter((each) => each.ai_automation?.kind?.key === key && free(each))
+      .sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0));
+  };
+  /** Back to an ask's review button, which a repaint may have replaced. */
+  const focusKindReview = (askId: string): void => {
+    const row = renderedCards.find((each) => each.kind === 'ask' && each.id === askId && !each.card.hidden);
+    if (row !== undefined) findDescendantByAttr(row.card, APPROVALS_ROUTE_ASK_KIND_REVIEW_ATTR, askId)?.focus?.({ preventScroll: true });
+  };
+  const reviewAsksOfKind = async (ask: ServerPendingAsk, kind: AiAutomationAskKind): Promise<void> => {
+    const run = opts.runApproveAsksOfKind;
+    if (reviewingKind || disposed || run === undefined) return;
+    const group = asksOfKind(ask);
+    if (group.length < 2) return;
+    reviewingKind = true;
+    renderDecisions();
+    let result: AiAutomationAsksApproveResult | null = null;
+    try {
+      result = await (opts.openAskKindApproval ?? openAskKindApproval)(doc, {
+        kind,
+        asks: group,
+        signal: lifetime.signal,
+        approve: async (ask_ids) => {
+          approvingKind = true;
+          try {
+            return await run({ ask_ids });
+          } catch (error) {
+            // Any it approved before failing leave the list as it is read again; the rest still wait.
+            if (!disposed) void panel.refresh().catch(() => undefined);
+            throw error;
+          } finally {
+            approvingKind = false;
+          }
+        },
+      });
+    } finally {
+      reviewingKind = false;
+    }
+    if (disposed) return;
+    if (result === null) {
+      renderDecisions();
+      focusKindReview(ask.ask_id);
+      return;
+    }
+    const outcome = result;
+    await runDecisionAction('ask', ask.ask_id, { attr: APPROVALS_ROUTE_ASK_KIND_REVIEW_ATTR, value: ask.ask_id }, async () => {
+      // Kept out as an answered ask is, whatever the next list read says; what was not approved is read again.
+      panel.retire(outcome.approved);
+      showKindApproved(askKindApprovedWords(outcome, kind.words));
+      await panel.refresh().catch(() => undefined);
+    });
+  };
+  const renderAskKindRow = (ask: ServerPendingAsk): HTMLElement | null => {
+    const kind = ask.ai_automation?.kind;
+    const group = asksOfKind(ask);
+    if (kind === undefined || group.length < 2) return null;
+    const row = doc.createElement('div');
+    row.className = 'approvals-ask-kind';
+    row.setAttribute(APPROVALS_ROUTE_ASK_KIND_ATTR, kind.key);
+    const said = doc.createElement('span');
+    said.textContent = `${String(group.length)} asks of this kind: ${kind.words}.`;
+    const review = doc.createElement('button');
+    review.type = 'button';
+    review.className = 'rx-ask-card-btn rx-ask-card-btn--neutral';
+    review.setAttribute(APPROVALS_ROUTE_ASK_KIND_REVIEW_ATTR, ask.ask_id);
+    review.textContent = `Review all ${String(group.length)}`;
+    review.disabled = reviewingKind;
+    review.addEventListener('click', () => { void reviewAsksOfKind(ask, kind); });
+    row.append(said, review);
+    return row;
   };
 
   const renderAskRow = (ask: ServerPendingAsk): HTMLElement => {
@@ -772,6 +1020,11 @@ export const bootstrapApprovalsRoute = (
             { attr: ASK_CARD_OPTION_ATTR, value: optionId },
             () => submitAskFromCard(ask.ask_id, optionId, note),
           ),
+        // D-410 slice 4a, part 2 — Take over, on an AI automation's ask.
+        ...(ask.ai_automation !== undefined && opts.runTakeOverCase !== undefined ? {
+          onTakeOver: () => runDecisionAction('ask', ask.ask_id, { attr: ASK_CARD_TAKE_OVER_ATTR, value: ask.ask_id },
+            () => takeOverFromCard(ask)),
+        } : {}),
         // D-335 slice Z — the secret a browser step waits for, in the card's own field.
         ...(opts.runGiveSecret !== undefined ? { onSecret: async (value: string, remember: boolean) => {
           if (disposed || !routeRoot.contains(card) || resolvingSecrets.has(ask.ask_id) || resolvingAsks.has(ask.ask_id)) return false;
@@ -802,6 +1055,7 @@ export const bootstrapApprovalsRoute = (
         ...(previousCard !== undefined ? { previousCard } : {}),
         busy: resolvingAsks.has(ask.ask_id),
         busyOptionId: resolvingAsks.get(ask.ask_id),
+        ...(takingOver.has(ask.ask_id) ? { takingOver: true } : {}),
         secretBusy: resolvingSecrets.has(ask.ask_id),
         secretRemember: resolvingSecrets.get(ask.ask_id) === true,
         secretError: secretError?.context === context ? secretError.message : null,
@@ -811,8 +1065,15 @@ export const bootstrapApprovalsRoute = (
         showSessionGrantTerms: true,
         // D-336 slice N — a held chat write's card in Chat, where it is changed.
         ...heldAskChatLink(ask),
+        // D-410 slice 4b — an AI automation's case, and the record its call acts on.
+        ...aiAutomationAskLinks(ask),
+        // D-410 slice 10, part 3 — a held batch, each of its calls' cases.
+        ...heldBatchCallLinks(ask),
       },
     );
+    // D-410 slice 4a, part 2's last step — the other asks of its kind, to approve every one at once (§15.5).
+    const kindRow = renderAskKindRow(ask);
+    if (kindRow !== null) card.appendChild(kindRow);
     return card;
   };
 
@@ -841,6 +1102,13 @@ export const bootstrapApprovalsRoute = (
             { attr: CHAT_PLAN_CARD_ACTION_ATTR, value: decision },
             () => resolvePlanFromCard(plan.plan_id, decision),
           ),
+        ...(opts.runPlanRevision && opts.openPlanRevision && plan.args_hash ? {
+          onRequestRevision: () => planRevision.open(plan, record => {
+            if (disposed) return;
+            opts.chatPlans?.recordResolution?.(plan, 'reject');
+            opts.openPlanRevision?.(record);
+          }),
+        } : {}),
       },
       {
         chatHref: pendingChatPlanHref(plan),
@@ -855,7 +1123,8 @@ export const bootstrapApprovalsRoute = (
   };
 
   // R17 — run-scoped focus deep link (`#approvals/<id>`) state.
-  const focusId = opts.initialFocusId;
+  let focusId = opts.initialFocusId;
+  const focusKind = opts.browserApprovalRef ? 'ask' : opts.initialDecisionKind;
   let focusApplied = false;
 
   /** Move to the focus-target card ONCE. It can be absent on the first loading
@@ -865,7 +1134,7 @@ export const bootstrapApprovalsRoute = (
     if (focusId === undefined || focusApplied) return;
     const target = (Array.from(list.children) as HTMLElement[]).find(
       (el) => el.getAttribute?.(APPROVALS_ROUTE_FOCUS_ATTR) === focusId
-        && (opts.initialDecisionKind === undefined || renderedCards.some(row => row.id === focusId && row.kind === opts.initialDecisionKind && row.card === el)),
+        && (focusKind === undefined || renderedCards.some(row => row.id === focusId && row.kind === focusKind && row.card === el)),
     );
     if (target === undefined || target.hidden) return;
     focusApplied = true;
@@ -939,7 +1208,7 @@ export const bootstrapApprovalsRoute = (
     const matching = renderedCards.filter(row => !row.card.hidden);
     const keys = matching.map(decisionKey);
     const requested = !focusApplied && focusId !== undefined
-      ? matching.find(row => row.id === focusId && (!opts.initialDecisionKind || opts.initialDecisionKind === row.kind))
+      ? matching.find(row => row.id === focusId && (!focusKind || focusKind === row.kind))
       : undefined;
     if (requested) desktopSelection = decisionKey(requested);
     if (!desktopSelection || !keys.includes(desktopSelection)) {
@@ -1257,7 +1526,7 @@ export const bootstrapApprovalsRoute = (
         cardTitle.setAttribute('role', 'heading');
         cardTitle.setAttribute('aria-level', '3');
       }
-      if (focusId !== undefined && row.id === focusId && (!opts.initialDecisionKind || opts.initialDecisionKind === row.kind)) {
+      if (focusId !== undefined && row.id === focusId && (!focusKind || focusKind === row.kind)) {
         card.setAttribute('data-focused', 'true');
         card.setAttribute('tabindex', '-1');
       } else if (focusedKey === decisionKey(row)) {
@@ -1569,6 +1838,31 @@ export const bootstrapApprovalsRoute = (
     }
   };
 
+  const findBrowserApproval = async (snapshot: AskSnapshot): Promise<void> => {
+    if (!browserApprovalStatus || focusId !== undefined) return;
+    if (snapshot.listError !== null) {
+      browserApprovalStatus.textContent = 'Could not check this approval. Refresh to try again.';
+      return;
+    }
+    if (snapshot.phase !== 'ready') return;
+    try {
+      const fingerprints = await Promise.all(snapshot.asks.map(ask => browserApprovalReference(ask.ask_id)));
+      if (disposed || askSnapshot !== snapshot) return;
+      const ask = snapshot.asks[fingerprints.indexOf(opts.browserApprovalRef!)];
+      if (ask === undefined) {
+        browserApprovalStatus.textContent = 'This approval is no longer pending.';
+        return;
+      }
+      focusId = ask.ask_id;
+      browserApprovalStatus.hidden = true;
+      renderDecisions();
+    } catch {
+      if (!disposed && askSnapshot === snapshot) {
+        browserApprovalStatus.textContent = 'Could not check this approval. Refresh to try again.';
+      }
+    }
+  };
+
   const panel = mountAsksPanel({
     host: detachedAsksHost,
     document: doc,
@@ -1580,11 +1874,13 @@ export const bootstrapApprovalsRoute = (
     emptyCopy: null,
     onChange: (next) => {
       askSnapshot = next;
+      renderClosed(next.closed);
       const liveAskIds = new Set(next.asks.map((ask) => ask.ask_id));
       for (const id of [...askResolveErrors.keys()]) {
         if (!liveAskIds.has(id)) askResolveErrors.delete(id);
       }
       renderDecisions();
+      void findBrowserApproval(askSnapshot);
     },
   });
 
@@ -1713,6 +2009,7 @@ export const bootstrapApprovalsRoute = (
   const onRefreshClick = (): void => {
     if (refreshButton.getAttribute('aria-disabled') === 'true') return;
     void refreshQueue();
+    void personWaits?.refresh();
   };
   refreshButton.addEventListener('click', onRefreshClick);
 
@@ -1742,23 +2039,31 @@ export const bootstrapApprovalsRoute = (
         : 'unavailable',
     retryRecoveryContext: () => refreshQueue(),
     hasInFlightWork: () => refreshingQueue
+      || approvingKind
       || resolvingSecrets.size > 0
       || resolving.size > 0
       || resolvingAsks.size > 0
       || resolvingPlans.size > 0
+      || planRevision.pending()
       || panel.hasInFlightWork(),
     inFlightWorkPrompt: () => resolvingSecrets.size > 0
       ? 'A sign-in value is still being given. Leave Approvals anyway?'
       : refreshingQueue
+      || approvingKind
       || resolving.size > 0
       || resolvingAsks.size > 0
       || resolvingPlans.size > 0
+      || planRevision.pending()
       || panel.hasInFlightWork()
         ? 'Something is still happening here. Leave anyway?'
         : null,
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      // An open selection of asks of one kind closes with the page.
+      lifetime.abort();
+      personWaits?.dispose();
+      planRevision.dispose();
       resolvingSecrets.clear(); secretErrors.clear();
       askNoteDrafts.dispose();
       renderedCards = [];

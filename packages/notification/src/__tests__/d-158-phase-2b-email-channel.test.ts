@@ -326,6 +326,51 @@ describe('D-158 P2b-i parseEmailReply', () => {
     });
   });
 
+  it('ignores the original below Outlook\'s rule of underscores, in any language (found live, 2026-12-05)', () => {
+    // Outlook quotes with no `>`: a rule, then the original's headers, then the original. Its "From:" is English only.
+    const outlook = (typed: string, headers: readonly string[]): string => [typed, '_'.repeat(32), ...headers, '',
+      'Approve the plan?', '', 'To answer, reply with one option:', '- Approve', '- Reject', '- Need more info'].join('\n');
+    const english = ['From: Recued <owner@example.com>', 'Sent: Saturday, December 5, 2026 12:21 PM',
+      'To: boss@example.org <boss@example.org>', `Subject: ${replySubject.slice('Re: '.length)}`];
+    const german = ['Von: Recued <owner@example.com>', 'Gesendet: Samstag, 5. Dezember 2026 12:21',
+      'An: boss@example.org <boss@example.org>', `Betreff: ${replySubject.slice('Re: '.length)}`];
+    // As typed on Outlook on the web: lower case, the rule on the very next line.
+    expect(parseReply(outlook('approve', english))?.option).toBe('approve');
+    expect(parseReply(outlook('Reject', german))?.option).toBe('reject');
+    // A language whose headers no reader knows: the rule alone marks the original.
+    const russian = ['От: Recued <owner@example.com>', 'Отправлено: суббота, 5 декабря 2026 г. 12:21',
+      'Кому: boss@example.org', `Тема: ${replySubject.slice('Re: '.length)}`];
+    expect(parseReply(outlook('Need more info', russian))?.option).toBe('more-info');
+    expect(parseReply(outlook('approve', english).replace(/\n/g, '\r\n'))?.option).toBe('approve');
+    // The rule ends the typed text; it makes no answer of words that are none.
+    expect(parseReply(outlook('do not approve', english))).toBeNull();
+    expect(parseReply(outlook('', german))).toBeNull();
+  });
+
+  it('reads an answer as the email chat reads a request: a phone\'s footer, a signature, other mail apps (2026-12-05)', () => {
+    const quote = '> Approve the plan?\n>\n> To answer, reply with one option:\n> - Approve\n> - Reject\n> - Need more info';
+    const option = (body: string) => parseReply(body)?.option;
+    // Apple Mail on an iPhone: its footer, then the quote with the attribution inside it.
+    expect(option(`Approve\n\nSent from my iPhone\n\n> On Dec 5, 2026, at 05:21, Recued <alerts@example.com> wrote:\n${quote}`))
+      .toBe('approve');
+    // Outlook for iOS: its footer above its rule and the original's headers.
+    expect(option(['Reject', '', 'Get Outlook for iOS', '_'.repeat(32), 'From: Recued <alerts@example.com>',
+      'Sent: Saturday, December 5, 2026 5:21:00 AM', 'To: boss@example.org', 'Subject: Decision ready', '',
+      'Approve the plan?', '- Approve', '- Reject', '- Need more info'].join('\n'))).toBe('reject');
+    // A signature after "-- ".
+    expect(option(`Need more info\n-- \nAnn Smith\n+1 555 0100\n\nOn Sat, Dec 5, 2026 at 5:21 AM Recued <alerts@example.com> wrote:\n\n${quote}`))
+      .toBe('more-info');
+    // Gmail wraps a long sender's attribution in two, and leaves a blank line before the quote.
+    expect(option(`Approve\n\nOn Sat, Dec 5, 2026 at 5:21 AM Recued notifications for the owner <\nalerts@notify.example.com> wrote:\n\n${quote}`))
+      .toBe('approve');
+    // Another language's attribution.
+    expect(option(`Approve\n\nLe sam. 5 déc. 2026 à 05:21, Recued <alerts@example.com> a écrit :\n${quote}`)).toBe('approve');
+    // Typed below the quote.
+    expect(option(`On Sat, Dec 5, 2026 at 5:21 AM Recued <alerts@example.com> wrote:\n${quote}\n\nApprove`)).toBe('approve');
+    // Still exactly one option: an answer above the quote and another below it are none.
+    expect(parseReply(`Approve\n\nOn Sat, Dec 5, 2026 at 5:21 AM Recued <alerts@example.com> wrote:\n${quote}\n\nReject`)).toBeNull();
+  });
+
   it('returns null when the subject has no ask tag', () => {
     expect(parseReply('Approve', 'Re: Decision ready')).toBeNull();
   });

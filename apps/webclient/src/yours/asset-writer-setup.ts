@@ -11,7 +11,8 @@ const fieldName = (path: string) => assetObservationFieldName(path.split('.')[1]
 const time = yoursDateTime;
 const frequencyName = (minutes: number) => `Every ${minutes} minutes`;
 const outcomes = { accepted: 'Saved', confirmed: 'Confirmed current value', unchanged: 'Unchanged sample',
-  manual_priority: 'Kept your manual entry', protected_source: 'Kept the higher priority source', before_handoff: 'Observation predates your permission', older_observation: 'Kept the newer observation' };
+  manual_priority: 'Kept your manual entry', protected_source: 'Kept the higher priority source', before_handoff: 'Observation predates your permission', older_observation: 'Kept the newer observation',
+  marked_incorrect: 'Reading marked incorrect' };
 const checkOutcomes = { succeeded: 'Finished', running: 'In progress', unknown: 'Result unknown', failed: 'Failed', waiting: 'Waiting for an answer', skipped: 'Skipped' };
 const sameSelection = (a: AssetWriterSelection, b: AssetWriterSelection) => a.asset_id === b.asset_id && a.definition_id === b.definition_id
   && a.connection.name === b.connection.name && a.connection.enrolled_at === b.connection.enrolled_at && a.connection.revision === b.connection.revision

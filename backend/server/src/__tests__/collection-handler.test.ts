@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { RpcError } from '@recued/contracts';
 import type {
   CollectionHealth,
@@ -292,7 +292,7 @@ describe('handleCollectionGet', () => {
 
 describe('handleCollectionRunRetention', () => {
   it('narrows the CollectionPruneResult to the wire shape', async () => {
-    registry.register(stubCollection('mail', 'work', {
+    registry.register(stubCollection('file', 'scans', {
       runRetention: async () => ({
         pruned_count: 3,
         bytes_freed: 12_345,
@@ -302,7 +302,7 @@ describe('handleCollectionRunRetention', () => {
       }),
     }));
     const res = await handleCollectionRunRetention(deps, {
-      platform: 'mail', slug: 'work',
+      platform: 'file', slug: 'scans',
     });
     // Wire shape per contracts: { pruned, bytes_freed }.
     expect(res).toEqual({ pruned: 3, bytes_freed: 12_345 });
@@ -326,8 +326,16 @@ describe('handleCollectionRunRetention', () => {
 
   it('surfaces COLLECTION_NOT_FOUND when the pair is unregistered', async () => {
     await expect(
-      handleCollectionRunRetention(deps, { platform: 'mail', slug: 'nope' }),
+      handleCollectionRunRetention(deps, { platform: 'file', slug: 'nope' }),
     ).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('D-413 slice 5 — refuses a mailbox: its mail stays until its owner purges it by date, in Storage', async () => {
+    const runRetention = vi.fn(async () => ({ pruned_count: 1, bytes_freed: 1, blob_hashes_freed: [], duration_ms: 1, skipped_reason: undefined }));
+    registry.register(stubCollection('mail', 'work', { runRetention }));
+    await expect(handleCollectionRunRetention(deps, { platform: 'mail', slug: 'work' }))
+      .rejects.toMatchObject({ code: 'failed_precondition', message: expect.stringContaining('in Storage') });
+    expect(runRetention).not.toHaveBeenCalled();
   });
 });
 
@@ -402,18 +410,31 @@ describe('makeCollectionHandlers', () => {
       // typecheck time. It stayed missing HERE too; this list is hand-kept and
       // nothing derives it.
       'collection.calendar.attachGraphGrant',
+      'collection.calendar.booking.conflicts',
       'collection.calendar.delete',
       'collection.calendar.enrollBasic',
       'collection.calendar.enrollManagedOAuth',
       'collection.calendar.enrollOAuth',
+      'collection.calendar.event.availability',
       'collection.calendar.event.checkDeletion',
       'collection.calendar.event.create',
       'collection.calendar.event.delete',
       'collection.calendar.event.destinations',
       'collection.calendar.event.get',
+      'collection.calendar.event.import.apply',
+      'collection.calendar.event.import.review',
+      'collection.calendar.event.linked_time.list',
+      'collection.calendar.event.linked_time.move',
+      'collection.calendar.event.linked_time.review',
+      'collection.calendar.event.needs_reply',
       'collection.calendar.event.overlaps',
       'collection.calendar.event.respond',
+      'collection.calendar.event.series.change',
+      'collection.calendar.event.time_block.review',
+      'collection.calendar.event.time_block.save',
       'collection.calendar.event.update',
+      'collection.calendar.feed.enroll',
+      'collection.calendar.feed.preview',
       'collection.calendar.list',
       'collection.calendar.reauth',
       'collection.calendar.resync',
@@ -424,6 +445,8 @@ describe('makeCollectionHandlers', () => {
       'collection.file.document.result',
       'collection.file.document.search',
       'collection.file.enroll',
+      'collection.file.folder_path.apply',
+      'collection.file.folder_path.preview',
       'collection.file.resync',
       'collection.file.update',
       'collection.get',
@@ -436,18 +459,35 @@ describe('makeCollectionHandlers', () => {
       'collection.mail.chat_door.get',
       'collection.mail.chat_door.recent',
       'collection.mail.chat_door.set',
+      'collection.mail.checker_pin.get',
+      'collection.mail.checker_pin.set',
+      'collection.mail.conversation.attachments',
       'collection.mail.conversation.get',
+      'collection.mail.conversation.snooze',
       'collection.mail.delete',
       'collection.mail.enrollImap',
       'collection.mail.enrollManagedOAuth',
       'collection.mail.enrollOAuth',
       // SMTP-only accounts (7798c708f, internal design notes).
       'collection.mail.enrollSmtp',
+      // D-413 slice 2 — pause or resume a mailbox's first read.
+      'collection.mail.first_read.set',
+      // D-413 slice 3 — moving a mailbox's start back.
+      'collection.mail.history.set',
+      'collection.mail.inbox.all',
+      'collection.mail.inbox.list',
+      'collection.mail.labels.list',
       'collection.mail.list',
+      'collection.mail.message.attachment.version',
       'collection.mail.message.attachments',
       'collection.mail.message.get',
+      'collection.mail.message.move',
+      'collection.mail.message.updateLabels',
       'collection.mail.message.updateState',
       'collection.mail.resync',
+      // Mailbox sync alerts on or off for one account (`47d58fa427`, which left
+      // this list out: the sweep at `9f88bde32` was red here).
+      'collection.mail.sync_watch.set',
       'collection.mail.updateCredentials',
       // D-177 N.12 — `collection.mail.send` is intentionally NOT wired
       // (gateway internal executor only); see the d-177-n12 ratchet test.

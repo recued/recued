@@ -1,7 +1,26 @@
 import { expect, test } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
-import { ATOMIC_SOURCE, ATOMIC_SET, ATOMIC_UNDO } from './harness/local-change-sets.js';
+import { ATOMIC_SOURCE, ATOMIC_SET, ATOMIC_UNDO, RECORDS_RUN, RECORDS_RUN_UNDO } from './harness/local-change-sets.js';
 installFullAppHooks();
+
+test('opens an ordinary run’s Records undo and recovers its decision from the run', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?local_changes=run#logs/${RECORDS_RUN}`);
+  await page.getByRole('button', { name: 'Review Records undo', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(RECORDS_RUN_UNDO + '$'));
+  const review = page.locator('[data-local-change-sets-route]');
+  await expect(review.getByRole('heading', { name: 'Undo Records updates from this run', exact: true })).toBeVisible();
+  await expect(review).toContainText('Original note a');
+  await expect(review).toContainText('Original note b');
+  expect(await page.evaluate(() => window.__app.rpcCallCount('local_changes.decide'))).toBe(0);
+  await review.getByRole('button', { name: 'Approve undo together', exact: true }).click();
+  await expect(review).toContainText('All 2 Records reversals are confirmed.');
+  await review.getByRole('link', { name: 'Back to run', exact: true }).click();
+  await page.getByRole('link', { name: 'View Records undo', exact: true }).click();
+  await expect(review).toContainText('All 2 Records reversals are confirmed.');
+  expect(await page.evaluate(() => window.__app.rpcCallCount('local_changes.decide'))).toBe(1);
+});
+
 for (const width of [280,1280]) {
   test(`a pending run becomes an atomic review without approval at ${width}px`,async ({ page }) => {
     await page.setViewportSize({ width,height: 850 });

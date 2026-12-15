@@ -27,13 +27,17 @@ it('authenticates every atomic RPC against the live paired owner and refuses for
         sockets.push(socket); socket.once('open',() => resolve(socket)); socket.once('error',reject);
       });
       if (kind !== 'owner') {
-        for (const method of ['local_changes.prepare','local_changes.get','local_changes.list','local_changes.decide','local_changes.prepare_undo']) {
+        for (const method of ['local_changes.prepare','local_changes.get','local_changes.list','local_changes.decide',
+          'local_changes.prepare_undo','local_changes.run_undo_status','local_changes.prepare_run_undo']) {
           expect(await rpc(ws,method,{})).toMatchObject({ error: { code: 'preapproval_invalid_proof' } });
         }
         continue;
       }
       expect(await rpc(ws,'local_changes.prepare',{ proposal_id: source.proposal_id,request_id: randomUUID(),origin: f.origin }))
         .toMatchObject({ error: { code: 'bad_request' } });
+      expect(await rpc(ws,'local_changes.prepare_run_undo',{ run_id: 'run',request_id: randomUUID(),receipt_ids: ['forged'] }))
+        .toMatchObject({ error: { code: 'bad_request' } });
+      expect(await rpc(ws,'local_changes.run_undo_status',{ run_id: 'missing' })).toMatchObject({ result: null });
       const prepared = await rpc(ws,'local_changes.prepare',{ proposal_id: source.proposal_id,request_id: randomUUID() });
       expect(prepared.error).toBeUndefined(); const view = prepared.result as LocalChangeSetInspection;
       expect((await rpc(ws,'local_changes.get',{ change_set_id: view.change_set_id })).result).toEqual(view);

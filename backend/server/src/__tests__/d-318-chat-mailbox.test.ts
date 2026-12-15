@@ -532,12 +532,14 @@ describe('D-318 step 7 — collection.mail.chat_door.check, before the door is s
     expect(h.lookup).toHaveBeenCalledTimes(1);
   });
 
-  it('fails a chat mailbox that cannot send, and one not connected; waits on one still syncing or not running', async () => {
+  it('fails a chat mailbox that cannot send, and one not connected; waits on one not running; passes one still syncing', async () => {
     const h = checking({ running: ['recued-chat', 'work'], firstSyncDone: [] });
     const chat = async (chat_mailbox: string) =>
       (await h.check({ chat_mailbox, owner_mailboxes: ['work'] })).checks[0];
     await expect(chat('archive')).resolves.toMatchObject({ status: 'unknown', text: expect.stringMatching(/not connected to it right now/) });
-    await expect(chat('recued-chat')).resolves.toMatchObject({ status: 'unknown', text: expect.stringMatching(/first sync is still running/) });
+    // D-413 ruling 5 — mail that arrives after the first sync began is new: the door answers it meanwhile.
+    await expect(chat('recued-chat')).resolves.toMatchObject({ status: 'pass',
+      text: 'It can send. Its first sync is still bringing in older mail, and an email that arrives meanwhile is answered.' });
     await expect(chat('gone')).resolves.toMatchObject({ status: 'fail', text: 'No connected mailbox is named "gone".' });
     const sending = checking({ firstSyncDone: ['archive'] });
     await expect((await sending.check({ chat_mailbox: 'archive', owner_mailboxes: ['work'] })).checks[0])

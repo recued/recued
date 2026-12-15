@@ -126,10 +126,10 @@ const walk = (root: TrapNode, visit: (node: TrapNode) => void): void => {
   }
 };
 
-const collectFocusable = (root: TrapNode): TrapNode[] => {
+const collectFocusable = (root: TrapNode, anchor: TrapNode | null = null): TrapNode[] => {
   const out: TrapNode[] = [];
   walk(root, (node) => {
-    if (isFocusable(node)) out.push(node);
+    if (node === anchor || isFocusable(node)) out.push(node);
   });
   // A radio group has one Tab stop; arrow keys remain native within it.
   return out.filter(node => {
@@ -166,9 +166,12 @@ const focusNode = (node: TrapNode | null): void => {
 
 /** Traverse the currently rendered dialog, including Safari-skipped buttons. */
 export const focusNextInDialog = (container: HTMLElement, active: Element | null, backwards = false): void => {
-  const focusables = collectFocusable(container as unknown as TrapNode);
+  const current = active as unknown as TrapNode | null;
+  // Resume navigation from content the dialog focused programmatically.
+  const anchor = current && attr(current, 'tabindex') === '-1' ? current : null;
+  const focusables = collectFocusable(container as unknown as TrapNode, anchor);
   if (!focusables.length) { focusNode(container); return; }
-  const index = focusables.indexOf(active as unknown as TrapNode);
+  const index = current === null ? -1 : focusables.indexOf(current);
   const next = index < 0 ? (backwards ? focusables.length - 1 : 0)
     : (index + (backwards ? -1 : 1) + focusables.length) % focusables.length;
   focusNode(focusables[next]!);

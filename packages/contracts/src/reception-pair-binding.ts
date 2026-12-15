@@ -420,6 +420,9 @@ export const receptionPairBinding = (
       // `target_kind_missing` for a log-only config, and this line refused any
       // present value. A paid pair would have failed to bind twice over.
       || formConfig.submission_processing_rule.target_kind !== 'form_response'
+      // A paired recipe owns processing. It cannot ignore a per-choice destination.
+      || (Array.isArray(formConfig.submission_processing_rule.request_type_targets)
+        && formConfig.submission_processing_rule.request_type_targets.length > 0)
       || !isObject(formConfig.required_visitor_fields)
       || formConfig.required_visitor_fields.email !== 'required'
       || !isObject(formConfig.form_definition)

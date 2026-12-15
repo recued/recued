@@ -43,6 +43,16 @@ export const recordsRoutePlanDigest = (
   input: RecordsRoutePlanDigestInput,
 ): string => digest(input);
 
+/** A pack's entity schemas in one order, for the digest the owner reviews (`target_artifact_digest` of a review
+ * fence). One pack reaches the server with its keys in two orders: as authored, from the server's own copy, and as the
+ * marketplace's database keeps it (Postgres `jsonb` puts shorter keys first). `recordsEntitySchemas` follows the
+ * entities' key order and an array is hashed in order, so a review of the bundled copy and an install of the
+ * marketplace's never agreed (`review_stale`, found live 2026-12-05 re-installing invoice-book by slug).
+ * ⛔ The review digest only: it lives from the review to the install. The stored `artifact_digest` is recomputed at
+ * restore from stored rows in their stored order, so its formula must not change. */
+export const recordsReviewSchemas = <T extends { readonly entity_id: string }>(schemas: readonly T[]): T[] =>
+  [...schemas].sort((a, b) => (a.entity_id < b.entity_id ? -1 : a.entity_id > b.entity_id ? 1 : 0));
+
 export const recordsManifestReviewHash = (
   manifest: unknown,
   recordsFence?: unknown,

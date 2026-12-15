@@ -1,4 +1,6 @@
-import { getMailMessageAttachments } from './mail/message-attachments.js';
+import { getMailMessageAttachments, mailAttachmentVersion, mailConversationAttachments } from './mail/message-attachments.js';
+import { MailHistoryError, parseMailHistoryRequest, setMailHistoryFrom } from './mail/history.js';
+import { KeepFromError } from '../storage/copies-purge.js';
 /** Phase D (D-106) — `collection.*` rpc handlers.
  *
  *  Five methods — list / search / get / runRetention / listEndpoints —
@@ -17,13 +19,17 @@ import type { OwnerDocumentSearch } from '../owner-document-search.js';
 import {
   checkOwnerCalendarEventDeletion, deleteOwnerCalendarEvent, updateOwnerCalendarEvent,
 } from './calendar/remote-event-handler.js';
+import type { CalendarTimeBlocks } from './calendar/time-blocks.js';
 import { createOwnerCalendarEvent, listCalendarEventDestinations } from './calendar/event-create-handler.js';
+import { applyCalendarImport, reviewCalendarImport } from './calendar/event-import.js';
+import { changeLocalWeeklySeries } from './calendar/local-weekly-series.js';
 import type { CalendarEventCreationStore } from '../storage/calendar-event-creations.js';
-import { getOwnerCalendarEvent, respondToCalendarEvent } from './calendar/invitation-handler.js';
-import { readCalendarOverlaps } from './calendar/event-overlaps.js';
+import { getOwnerCalendarEvent, listCalendarNeedsReply, respondToCalendarEvent } from './calendar/invitation-handler.js';
+import { readBookingCalendarConflicts, readCalendarAvailability, readCalendarOverlaps } from './calendar/event-overlaps.js';
 import { getMailMessage } from './mail/message-read.js';
 import { getMailConversation } from './mail/conversation-read.js';
-import { updateMailMessageState } from './mail/message-state.js';
+import { listMailLabels, moveOutlookMessage, updateMailMessageLabels, updateMailMessageState } from './mail/message-state.js';
+import { isGmailLabelId } from './mail/provider.js';
 
 import { absentFromAll, applySpellingCorrections, mergeSpellingChecks, type FtsWordCheck } from '@recued/fts';
 
@@ -68,6 +74,8 @@ import {
 import {
   handleFileDelete,
   handleFileEnroll,
+  handleFileFolderPathApply,
+  handleFileFolderPathPreview,
   handleFileResync,
   handleFileUpdate,
   handleListInstances,
@@ -78,6 +86,8 @@ import {
   handleCalendarEnrollOAuth,
   handleCalendarEnrollManagedOAuth,
   handleCalendarEnrollBasic,
+  handleCalendarFeedPreview,
+  handleCalendarFeedEnroll,
   handleCalendarList as handleCalendarEnrollList,
   handleCalendarUpdate as handleCalendarEnrollUpdate,
   handleCalendarDelete as handleCalendarEnrollDelete,
@@ -102,6 +112,9 @@ import {
   type MailChatDoorHandlerDeps,
 } from './mail/chat-door-handler.js';
 import type { MailChatDoorStore } from '../storage/mail-chat-door-store.js';
+import type { MailCheckerPinStore } from '../storage/mail-checker-pin-store.js';
+import { listAllMailInboxes, supportsAllInboxes } from './mail/all-inboxes.js';
+import { resolveMailInboxFolder } from './mail/inbox-snooze.js';
 import type { AuditLogStore } from '@recued/storage';
 
 export interface CollectionHandlerDeps {
@@ -144,17 +157,25 @@ export interface CollectionHandlerDeps {
    *  `not_configured` when absent. */
   calendarEnroll?: CalendarEnrollDeps;
   calendarEventCreations?: CalendarEventCreationStore;
+  calendarTimeBlocks?: CalendarTimeBlocks;
+  readTaskForCalendar?: (id: string) => import('@recued/contracts').Task | null;
+  readBookingsForCalendar?: import('../storage/work-entity-store.js').WorkEntityStore['listConfirmedBookingOverlaps'];
+  availabilityPolls?: Pick<import('../reception-availability-poll.js').ReceptionAvailabilityPolls, 'checkCalendarSave'>;
   /** D-127 wire-up — mail-adapter enroll family. Optional so
    *  test harnesses without the mail composition root keep working;
    *  `collection.mail.enrollImap` / `collection.mail.list` /
    *  `collection.mail.delete` return `not_configured` when absent. */
   mailEnroll?: MailEnrollDeps;
   mailAttachmentLinks?: Pick<import('../storage/annotation-store.js').AnnotationStore, 'outboundLinksSync'>;
+  mailTaskUpdates?: true;
   mailBodyBlobs?: import('../storage/blob-store.js').BlobStore;
   /** D-318 step 1 — the email chat door's settings: which mailbox is the chat
    *  mailbox. Absent ⇒ `collection.mail.chat_door.*` answers `not_configured`
    *  and no mailbox is flagged in `collection.mail.list`. */
   mailChatDoor?: MailChatDoorStore;
+  /** D-410 ruling 28 — each IMAP mailbox's pinned checker. Absent ⇒ `collection.mail.checker_pin.*` answers
+   *  `not_configured`. */
+  mailCheckerPins?: MailCheckerPinStore;
   /** Audit sink for the owner's door setting (`mail_chat_door_set`). */
   auditLog?: AuditLogStore;
   /** D-318 step 7 — the proof's requests and the answers, for
@@ -260,7 +281,7 @@ const requireCollection = (
 
 export const handleCollectionList = async (
   deps: CollectionHandlerDeps,
-  args: { platform?: unknown; slug?: unknown; filters?: unknown; since?: unknown; until?: unknown; limit?: unknown; calendar_window?: unknown; offset?: unknown; before?: unknown },
+  args: { platform?: unknown; slug?: unknown; filters?: unknown; since?: unknown; until?: unknown; limit?: unknown; calendar_window?: unknown; offset?: unknown; before?: unknown; mail_label?: unknown },
 ): Promise<{ records: CollectionRecord[]; source_freshness: CollectionSourceFreshness }> => {
   const platform = requirePlatform(args.platform);
   const slug = requireSlug(args.slug);
@@ -275,6 +296,19 @@ export const handleCollectionList = async (
       throw new RpcError('bad_request', 'before requires the last row { received_at, record_id }', 400);
     }
     query.before = { received_at: before.received_at, record_id: before.record_id };
+  }
+  if (args.mail_label !== undefined) {
+    const label = args.mail_label;
+    if (platform !== 'mail' || !label || typeof label !== 'object' || !('id' in label)
+      || !isGmailLabelId(label.id) || !('incarnation' in label) || typeof label.incarnation !== 'string'
+      || !label.incarnation || label.incarnation.length > 256) {
+      throw new RpcError('bad_request', 'Choose a label in this Gmail mailbox.', 400);
+    }
+    const mailbox = collection as import('./mail/mail-collection.js').MailCollection;
+    if (mailbox.provider?.kind !== 'gmail' || requireMailEnroll(deps).instances.getIncarnation?.('mail', slug) !== label.incarnation) {
+      throw new RpcError('resource_changed', 'This Gmail mailbox changed. Refresh Mail to choose a label.', 409);
+    }
+    query.mail_label = { id: label.id, incarnation: label.incarnation };
   }
   if (args.calendar_window !== undefined) {
     const window = args.calendar_window;
@@ -678,6 +712,10 @@ export const handleCollectionRunRetention = async (
 ): Promise<{ pruned: number; bytes_freed: number }> => {
   const platform = requirePlatform(args.platform);
   const slug = requireSlug(args.slug);
+  // D-413 slice 5 — a mailbox keeps its mail until its owner purges it by date (D-403): no age prunes it.
+  if (platform === 'mail') {
+    throw new RpcError('failed_precondition', 'A mailbox keeps its mail until you purge it by date, in Storage.', 409);
+  }
   const collection = requireCollection(deps, platform, slug);
   // Narrows the richer `CollectionPruneResult` to the wire shape from
   // `rpc/server-registry.ts`. `skipped_reason` + `blob_hashes_freed`
@@ -814,7 +852,8 @@ export const handleCollectionMailSend = async (
    *  which is a worse defect than the leak this closes. Only a server-internal
    *  seam that KNOWS its recipient is sealed visitor PII passes this, and the
    *  rpc path never passes it at all. ⇒ [[separate_authorization_axes]] */
-  internal?: { readonly redact_audit_recipients?: boolean; readonly before_dispatch?: () => void; readonly self_addressed?: boolean },
+  internal?: { readonly redact_audit_recipients?: boolean; readonly before_dispatch?: () => void;
+    readonly recheck_before_provider_dispatch?: true; readonly self_addressed?: boolean },
 ): Promise<{
   source_id: string;
   message_id: string;
@@ -862,7 +901,8 @@ export const handleCollectionMailSend = async (
     ...(internal?.redact_audit_recipients === true
       ? { redact_audit_recipients: true as const }
       : {}),
-    ...(internal?.before_dispatch ? { before_dispatch: internal.before_dispatch } : {}),
+    ...(internal?.before_dispatch ? { before_dispatch: internal.before_dispatch,
+      ...(internal.recheck_before_provider_dispatch && { recheck_before_provider_dispatch: true as const }) } : {}),
     ...(internal?.self_addressed === true ? { self_addressed: true as const } : {}),
   });
 };
@@ -923,6 +963,7 @@ export const handleCollectionEnrollOAuth = async (
     oauth_app_id?: unknown;
     oauth_client_id?: unknown;
     backfill_days?: unknown;
+    history_from?: unknown;
   },
 ): Promise<{ ok: true; account_key_prefix: string }> => {
   if (deps.mailEnroll) {
@@ -935,6 +976,7 @@ export const handleCollectionEnrollOAuth = async (
       oauth_app_id: args.oauth_app_id,
       oauth_client_id: args.oauth_client_id,
       backfill_days: args.backfill_days,
+      history_from: args.history_from,
     });
     return {
       ok: true,
@@ -1104,23 +1146,39 @@ export type CollectionMethods =
   | 'collection.mail.updateCredentials'
   | 'collection.mail.list'
   | 'collection.mail.message.attachments'
+  | 'collection.mail.message.attachment.version'
+  | 'collection.mail.conversation.attachments'
   | 'collection.mail.message.get'
   | 'collection.mail.message.updateState'
+  | 'collection.mail.message.move'
+  | 'collection.mail.labels.list'
+  | 'collection.mail.message.updateLabels'
   | 'collection.mail.conversation.get'
+  | 'collection.mail.inbox.all'
+  | 'collection.mail.inbox.list'
+  | 'collection.mail.conversation.snooze'
   | 'collection.mail.delete'
   | 'collection.mail.resync'
+  | 'collection.mail.sync_watch.set'
+  | 'collection.mail.first_read.set'
+  | 'collection.mail.history.set'
   // D-318 step 1 — the email chat door's chat mailbox.
   | 'collection.mail.chat_door.get'
   | 'collection.mail.chat_door.set'
   // D-318 step 7 — the checks before switching it on, and the test round trip.
   | 'collection.mail.chat_door.check'
   | 'collection.mail.chat_door.recent'
+  // D-410 ruling 28 — an IMAP mailbox's pinned checker.
+  | 'collection.mail.checker_pin.get'
+  | 'collection.mail.checker_pin.set'
   | 'collection.resync'
   | 'collection.deleteRecord'
   | 'collection.file.enroll'
   | 'collection.file.document.search'
   | 'collection.file.document.result'
   | 'collection.file.update'
+  | 'collection.file.folder_path.preview'
+  | 'collection.file.folder_path.apply'
   | 'collection.file.delete'
   | 'collection.file.resync'
   | 'collection.listInstances'
@@ -1128,16 +1186,29 @@ export type CollectionMethods =
   | 'collection.calendar.enrollManagedOAuth'
   | 'collection.calendar.attachGraphGrant'
   | 'collection.calendar.enrollBasic'
+  | 'collection.calendar.feed.preview'
+  | 'collection.calendar.feed.enroll'
   | 'collection.calendar.updateCredentials'
   | 'collection.calendar.list'
   | 'collection.calendar.event.get'
+  | 'collection.calendar.event.needs_reply'
+  | 'collection.calendar.event.time_block.review'
+  | 'collection.calendar.event.time_block.save'
+  | 'collection.calendar.event.linked_time.list'
+  | 'collection.calendar.event.linked_time.review'
+  | 'collection.calendar.event.linked_time.move'
   | 'collection.calendar.event.overlaps'
+  | 'collection.calendar.event.availability'
+  | 'collection.calendar.booking.conflicts'
   | 'collection.calendar.event.destinations'
   | 'collection.calendar.event.create'
+  | 'collection.calendar.event.import.review'
+  | 'collection.calendar.event.import.apply'
   | 'collection.calendar.event.update'
   | 'collection.calendar.event.respond'
   | 'collection.calendar.event.delete'
   | 'collection.calendar.event.checkDeletion'
+  | 'collection.calendar.event.series.change'
   | 'collection.calendar.update'
   | 'collection.calendar.delete'
   | 'collection.calendar.resync'
@@ -1182,6 +1253,27 @@ const requireMailEnroll = (
   return deps.mailEnroll;
 };
 
+/** D-410 ruling 28 — `collection.mail.checker_pin.*`: each mailbox read over IMAP, and its pinned checker. */
+const requireCheckerPins = (deps: CollectionHandlerDeps): MailCheckerPinStore => {
+  if (!deps.mailCheckerPins) {
+    throw new RpcError(
+      'not_configured',
+      'collection.mail.checker_pin.* requires the mail composition root — compose bin.ts with a database',
+      503,
+    );
+  }
+  return deps.mailCheckerPins;
+};
+const imapMailboxes = (deps: CollectionHandlerDeps): import('./mail/mail-collection.js').MailCollection[] => deps.registry.list()
+  .filter((entry): entry is import('./mail/mail-collection.js').MailCollection => entry.platform === 'mail'
+    && (entry as import('./mail/mail-collection.js').MailCollection).provider?.kind === 'imap');
+const pinnedMailbox = (
+  pins: MailCheckerPinStore, box: import('./mail/mail-collection.js').MailCollection,
+): import('@recued/contracts').MailCheckerPinMailbox => {
+  const address = box.accountEmail.trim().toLowerCase();
+  return { slug: box.slug, address, pin: pins.get(address) };
+};
+
 const requireMailChatDoor = (deps: CollectionHandlerDeps): MailChatDoorHandlerDeps => {
   if (!deps.mailChatDoor) {
     throw new RpcError(
@@ -1205,6 +1297,28 @@ export const makeCollectionHandlers = (
   deps: CollectionHandlerDeps | undefined,
 ): HandlerSlice<ServerRpcRegistry, CollectionMethods, WsClient> | undefined => {
   if (!deps) return undefined;
+  const mailMessageStateDeps = {
+    registry: deps.registry,
+    getCollection: (slug: string) => deps.registry.get('mail', slug) as import('./mail/mail-collection.js').MailCollection | undefined,
+    getIncarnation: (slug: string) => requireMailEnroll(deps).instances.getIncarnation?.('mail', slug) ?? null,
+    deleteLocalRecord: async (slug: string, record_id: string) => {
+      await handleCollectionDeleteRecord(deps, { platform: 'mail', slug, record_id });
+    },
+    ...(deps.isServerPaused ? { isPaused: deps.isServerPaused } : {}),
+  };
+  const snoozeInboxFolder = async (slug: string, mailbox: import('./mail/mail-collection.js').MailCollection) => {
+    const instance = requireMailEnroll(deps).instances.get('mail', slug);
+    let folder: string | undefined;
+    try {
+      folder = await resolveMailInboxFolder(mailbox.provider, !deps.isServerPaused?.() && instance?.auth_state === 'healthy');
+    } catch {
+      // Saved conversations and existing snoozes can still be read when Outlook is unavailable.
+    }
+    if (mailMessageStateDeps.getCollection(slug) !== mailbox || !mailbox.inboxSnooze?.available()) {
+      throw new RpcError('resource_changed', 'This mailbox changed. Open it again from Mail.', 409);
+    }
+    return folder;
+  };
   const ownerDocumentSearchFor = (client: WsClient) => {
     if (!client.instance_id) throw new RpcError('unauthorized', 'Document search requires a registered paired client.', 401);
     if (!deps.ownerDocumentSearch) throw new RpcError('not_configured', 'Document-content search is unavailable on this server.', 503);
@@ -1219,6 +1333,30 @@ export const makeCollectionHandlers = (
       ...(deps.isServerPaused ? { isPaused: deps.isServerPaused } : {}),
       getCollection: (slug: string) => deps.registry.get('calendar', slug) as CalendarCollection | undefined,
     };
+  };
+  const fileFolderPathDeps = (client: WsClient) => {
+    if (!client.instance_id || client.client_kind !== 'webclient')
+      throw new RpcError('unauthorized', 'Changing a watched folder requires a paired webclient.', 401);
+    return requireFileEnroll(deps);
+  };
+  const calendarFeedDeps = (client: WsClient) => {
+    if (!client.instance_id || client.client_kind !== 'webclient')
+      throw new RpcError('unauthorized', 'Calendar feed setup requires a paired webclient.', 401);
+    if (deps.isServerPaused?.()) throw new RpcError('server_paused', 'Resume the server to check a calendar feed.', 409);
+    return requireCalendarEnroll(deps);
+  };
+  const calendarTimeBlockDeps = (client: WsClient) => {
+    if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'Calendar time blocks require a paired webclient.', 401);
+    const timeBlocks = deps.calendarTimeBlocks;
+    if (!timeBlocks) throw new RpcError('not_configured', 'Calendar time blocks are unavailable on this server.', 503);
+    return { timeBlocks, eventDeps: calendarEventDeps(client) };
+  };
+  const withTimeBlocks = (client: WsClient, eventDeps: ReturnType<typeof calendarEventDeps>, slug: string,
+    snapshot: Awaited<ReturnType<typeof getOwnerCalendarEvent>>) => client.client_kind === 'webclient' && deps.calendarTimeBlocks
+    ? deps.calendarTimeBlocks.decorate(eventDeps, slug, snapshot) : snapshot;
+  const calendarImportDeps = (client: WsClient) => {
+    if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'Calendar import requires a paired webclient.', 401);
+    return calendarEventDeps(client);
   };
   return {
     methods: [
@@ -1239,20 +1377,35 @@ export const makeCollectionHandlers = (
       'collection.mail.list',
       'collection.mail.message.get',
       'collection.mail.message.attachments',
+      'collection.mail.message.attachment.version',
+      'collection.mail.conversation.attachments',
       'collection.mail.message.updateState',
+      'collection.mail.message.move',
+      'collection.mail.labels.list',
+      'collection.mail.message.updateLabels',
       'collection.mail.conversation.get',
+      'collection.mail.inbox.all',
+      'collection.mail.inbox.list',
+      'collection.mail.conversation.snooze',
       'collection.mail.delete',
       'collection.mail.resync',
+      'collection.mail.sync_watch.set',
+      'collection.mail.first_read.set',
+      'collection.mail.history.set',
       'collection.mail.chat_door.get',
       'collection.mail.chat_door.set',
       'collection.mail.chat_door.check',
       'collection.mail.chat_door.recent',
+      'collection.mail.checker_pin.get',
+      'collection.mail.checker_pin.set',
       'collection.resync',
       'collection.deleteRecord',
       'collection.file.enroll',
       'collection.file.document.search',
       'collection.file.document.result',
       'collection.file.update',
+      'collection.file.folder_path.preview',
+      'collection.file.folder_path.apply',
       'collection.file.delete',
       'collection.file.resync',
       'collection.listInstances',
@@ -1260,16 +1413,29 @@ export const makeCollectionHandlers = (
       'collection.calendar.enrollManagedOAuth',
       'collection.calendar.attachGraphGrant',
       'collection.calendar.enrollBasic',
+      'collection.calendar.feed.preview',
+      'collection.calendar.feed.enroll',
       'collection.calendar.updateCredentials',
       'collection.calendar.list',
       'collection.calendar.event.get',
+      'collection.calendar.event.needs_reply',
+      'collection.calendar.event.time_block.review',
+      'collection.calendar.event.time_block.save',
+      'collection.calendar.event.linked_time.list',
+      'collection.calendar.event.linked_time.review',
+      'collection.calendar.event.linked_time.move',
       'collection.calendar.event.overlaps',
+      'collection.calendar.event.availability',
+      'collection.calendar.booking.conflicts',
       'collection.calendar.event.destinations',
       'collection.calendar.event.create',
+      'collection.calendar.event.import.review',
+      'collection.calendar.event.import.apply',
       'collection.calendar.event.update',
       'collection.calendar.event.respond',
       'collection.calendar.event.delete',
       'collection.calendar.event.checkDeletion',
+      'collection.calendar.event.series.change',
       'collection.calendar.update',
       'collection.calendar.delete',
       'collection.calendar.resync',
@@ -1323,45 +1489,162 @@ export const makeCollectionHandlers = (
       },
       'collection.mail.message.get': async (args, client) => {
         if (!client.instance_id) throw new RpcError('unauthorized', 'Reading an email for reply requires a registered paired client.', 401);
-        return getMailMessage({
+        const message = await getMailMessage({
           getCollection: slug => deps.registry.get('mail', slug) as import('./mail/mail-collection.js').MailCollection | undefined,
           listMailInstances: () => handleMailList(requireMailEnroll(deps)),
           getIncarnation: slug => requireMailEnroll(deps).instances.getIncarnation?.('mail', slug) ?? null,
           ...(deps.mailBodyBlobs ? { blobs: deps.mailBodyBlobs } : {}),
           ...(deps.isServerPaused ? { isPaused: deps.isServerPaused } : {}),
         }, args);
+        return deps.mailTaskUpdates && client.client_kind === 'webclient' && message.reminder_ref
+          ? { ...message, task_update_available: true as const } : message;
       },
       'collection.mail.message.attachments': async (args, client) => {
         if (!client.instance_id) throw new RpcError('unauthorized', 'Reading saved email attachments requires a paired client.', 401);
         return getMailMessageAttachments({ registry: deps.registry, annotations: deps.mailAttachmentLinks, blobs: deps.mailBodyBlobs,
           getIncarnation: slug => requireMailEnroll(deps).instances.getIncarnation?.('mail', slug) ?? null }, args);
       },
+      'collection.mail.message.attachment.version': async (args, client) => {
+        if (!client.instance_id || client.client_kind !== 'webclient') {
+          throw new RpcError('unauthorized', 'Saving email attachments as versions requires a paired webclient.', 401);
+        }
+        return mailAttachmentVersion({ registry: deps.registry, annotations: deps.mailAttachmentLinks, blobs: deps.mailBodyBlobs,
+          getIncarnation: slug => requireMailEnroll(deps).instances.getIncarnation?.('mail', slug) ?? null }, args);
+      },
+      'collection.mail.conversation.attachments': async (args, client) => {
+        if (!client.instance_id || client.client_kind !== 'webclient') {
+          throw new RpcError('unauthorized', 'Attaching files from a conversation requires a paired webclient.', 401);
+        }
+        return mailConversationAttachments({ registry: deps.registry, annotations: deps.mailAttachmentLinks, blobs: deps.mailBodyBlobs,
+          getIncarnation: slug => requireMailEnroll(deps).instances.getIncarnation?.('mail', slug) ?? null }, args);
+      },
       'collection.mail.message.updateState': async (args, client) => {
         if (!client.instance_id || client.client_kind !== 'webclient') {
           throw new RpcError('unauthorized', 'Changing email status requires a paired webclient.', 401);
         }
-        return updateMailMessageState({
-          registry: deps.registry,
-          getCollection: slug => deps.registry.get('mail', slug) as import('./mail/mail-collection.js').MailCollection | undefined,
-          getIncarnation: slug => requireMailEnroll(deps).instances.getIncarnation?.('mail', slug) ?? null,
-          deleteLocalRecord: async (slug, record_id) => { await handleCollectionDeleteRecord(deps, { platform: 'mail', slug, record_id }); },
-        }, args);
+        return updateMailMessageState(mailMessageStateDeps, args);
+      },
+      'collection.mail.labels.list': async (args, client) => {
+        if (!client.instance_id || client.client_kind !== 'webclient') {
+          throw new RpcError('unauthorized', 'Reading Gmail labels requires a paired webclient.', 401);
+        }
+        return listMailLabels(mailMessageStateDeps, requireSlug(args?.slug));
+      },
+      'collection.mail.message.updateLabels': async (args, client) => {
+        if (!client.instance_id || client.client_kind !== 'webclient') {
+          throw new RpcError('unauthorized', 'Changing Gmail labels requires a paired webclient.', 401);
+        }
+        return updateMailMessageLabels(mailMessageStateDeps, args);
+      },
+      'collection.mail.message.move': async (args, client) => {
+        if (!client.instance_id || client.client_kind !== 'webclient') {
+          throw new RpcError('unauthorized', 'Moving an Outlook email requires a paired webclient.', 401);
+        }
+        return moveOutlookMessage(mailMessageStateDeps, args);
       },
       'collection.mail.conversation.get': async (args, client) => {
         if (!client.instance_id) throw new RpcError('unauthorized', 'Reading a conversation requires a registered paired client.', 401);
-        return getMailConversation({
-          getCollection: slug => deps.registry.get('mail', slug) as import('./mail/mail-collection.js').MailCollection | undefined,
-          getIncarnation: slug => requireMailEnroll(deps).instances.getIncarnation?.('mail', slug) ?? null,
+        const snapshot = getMailConversation(mailMessageStateDeps, args);
+        const mailbox = mailMessageStateDeps.getCollection(snapshot.slug);
+        if (client.client_kind !== 'webclient' || !snapshot.thread_id || !mailbox?.inboxSnooze?.available()) return snapshot;
+        const snooze = mailbox.inboxSnooze.read(snapshot.thread_id)
+          ?? (mailbox.provider.kind === 'graph'
+            ? mailbox.inboxSnooze.read(snapshot.thread_id, await snoozeInboxFolder(snapshot.slug, mailbox))
+            : undefined);
+        return snooze ? { ...snapshot, snooze } : snapshot;
+      },
+      'collection.mail.inbox.all': async (args, client) => {
+        if (!client.instance_id || client.client_kind !== 'webclient')
+          throw new RpcError('unauthorized', 'All inboxes requires a paired webclient.', 401);
+        return listAllMailInboxes({
+          instances: requireMailEnroll(deps).instances,
+          mailbox: slug => deps.registry.get('mail', slug) as import('./mail/mail-collection.js').MailCollection | undefined,
+          isChatOnly: slug => deps.mailChatDoor?.isChatOnlyMailbox(slug) === true,
+          isPaused: () => deps.isServerPaused?.() === true,
+          now: deps.now ?? Date.now,
         }, args);
+      },
+      'collection.mail.inbox.list': async (args, client) => {
+        if (!client.instance_id || client.client_kind !== 'webclient')
+          throw new RpcError('unauthorized', 'This Inbox view requires a paired webclient.', 401);
+        const slug = requireSlug(args?.slug), mailbox = mailMessageStateDeps.getCollection(slug);
+        if (!mailbox?.inboxSnooze) throw new RpcError('not_configured', 'This mailbox does not support snooze.', 503);
+        const folder = mailbox.provider.kind === 'graph' && args.view === 'inbox' ? await snoozeInboxFolder(slug, mailbox) : undefined;
+        return mailbox.inboxSnooze.list(args, folder);
+      },
+      'collection.mail.conversation.snooze': async (args, client) => {
+        if (!client.instance_id || client.client_kind !== 'webclient')
+          throw new RpcError('unauthorized', 'Snoozing a conversation requires a paired webclient.', 401);
+        const slug = requireSlug(args?.slug), mailbox = mailMessageStateDeps.getCollection(slug);
+        if (!mailbox?.inboxSnooze) throw new RpcError('not_configured', 'This mailbox does not support snooze.', 503);
+        const folder = mailbox.provider.kind === 'graph' && args.action === 'snooze' ? await snoozeInboxFolder(slug, mailbox) : undefined;
+        return mailbox.inboxSnooze.change(args, folder);
       },
       'collection.mail.chat_door.get': async () => handleMailChatDoorGet(requireMailChatDoor(deps)),
       'collection.mail.chat_door.set': async (args) => handleMailChatDoorSet(requireMailChatDoor(deps), args),
       'collection.mail.chat_door.check': async (args) => handleMailChatDoorCheck(requireMailChatDoor(deps), args),
       'collection.mail.chat_door.recent': async () => handleMailChatDoorRecent(requireMailChatDoor(deps)),
+      'collection.mail.checker_pin.get': async () => {
+        const pins = requireCheckerPins(deps);
+        return { mailboxes: imapMailboxes(deps).map((box) => pinnedMailbox(pins, box)) };
+      },
+      'collection.mail.checker_pin.set': async (args) => {
+        const pins = requireCheckerPins(deps);
+        const { slug, start, forget } = (args ?? {}) as { slug?: unknown; start?: unknown; forget?: unknown };
+        if (typeof slug !== 'string' || slug === '') throw new RpcError('bad_request', 'slug must be a non-empty string', 400);
+        if ((start === true) === (forget === true)) throw new RpcError('bad_request', 'pass exactly one of start or forget', 400);
+        const box = imapMailboxes(deps).find((entry) => entry.slug === slug);
+        if (box === undefined) throw new RpcError('not_found', `no mailbox read over IMAP is named ${slug}`, 404);
+        const address = box.accountEmail.trim().toLowerCase();
+        if (!address.includes('@')) {
+          throw new RpcError('failed_precondition', `${slug} has no address of its own, so no email can pin it`, 409);
+        }
+        if (start === true) pins.start(address, slug);
+        else pins.forget(address);
+        return pinnedMailbox(pins, box);
+      },
       'collection.mail.delete': async (args) =>
         handleMailDelete(requireMailEnroll(deps), args as Parameters<typeof handleMailDelete>[1]),
       'collection.mail.resync': async (args) =>
         handleMailResync(requireMailEnroll(deps), args as Parameters<typeof handleMailResync>[1]),
+      'collection.mail.sync_watch.set': async (args, client) => {
+        if (!client.instance_id || client.client_kind !== 'webclient')
+          throw new RpcError('unauthorized', 'Mailbox sync alerts require a paired webclient.', 401);
+        const watch = requireMailEnroll(deps).syncWatch;
+        if (!watch) throw new RpcError('not_configured', 'Mailbox sync alerts are unavailable on this server.', 503);
+        return watch.set(args);
+      },
+      'collection.mail.first_read.set': async (args, client) => {
+        // D-413 slice 2 — the owner pauses or resumes a mailbox's first read, from the app.
+        if (!client.instance_id || client.client_kind !== 'webclient')
+          throw new RpcError('unauthorized', 'Pausing a mailbox\'s first read requires a paired webclient.', 401);
+        const request = (typeof args === 'object' && args !== null ? args : {}) as { slug?: unknown; paused?: unknown };
+        if (typeof request.slug !== 'string' || request.slug.length === 0 || typeof request.paused !== 'boolean')
+          throw new RpcError('invalid_args', 'Name the mailbox, and whether its first read is paused.', 400);
+        const enroll = requireMailEnroll(deps);
+        if (!enroll.setFirstReadPaused) throw new RpcError('not_configured', 'Pausing a first read is unavailable on this server.', 503);
+        if (!(await enroll.setFirstReadPaused(request.slug, request.paused)))
+          throw new RpcError('not_found', 'That mailbox is not syncing.', 404);
+        return { first_read: enroll.firstRead?.(request.slug) ?? null };
+      },
+      'collection.mail.history.set': async (args, client) => {
+        // D-413 slice 3 — the owner moves a mailbox's start further back, from its page (ruling 4).
+        if (!client.instance_id || client.client_kind !== 'webclient')
+          throw new RpcError('unauthorized', 'Changing a mailbox\'s history requires a paired webclient.', 401);
+        const enroll = requireMailEnroll(deps);
+        const { slug, from } = parseMailHistoryRequest(args, enroll.now?.() ?? Date.now());
+        try {
+          return { history: await setMailHistoryFrom(enroll, slug, from) };
+        } catch (err) {
+          if (err instanceof MailHistoryError) {
+            throw err.code === 'not_earlier'
+              ? new RpcError('failed_precondition', err.message, 409)
+              : new RpcError('not_found', err.message, 404);
+          }
+          if (err instanceof KeepFromError) throw new RpcError('not_configured', 'Mail is not running on this server.', 503);
+          throw err;
+        }
+      },
       'collection.resync': async (args) =>
         handleCollectionResync(deps, args as Parameters<typeof handleCollectionResync>[1]),
       'collection.deleteRecord': async (args) =>
@@ -1370,12 +1653,28 @@ export const makeCollectionHandlers = (
         handleFileEnroll(requireFileEnroll(deps), args as Parameters<typeof handleFileEnroll>[1]),
       'collection.file.update': async (args) =>
         handleFileUpdate(requireFileEnroll(deps), args as Parameters<typeof handleFileUpdate>[1]),
+      'collection.file.folder_path.preview': async (args, client) =>
+        handleFileFolderPathPreview(fileFolderPathDeps(client), args),
+      'collection.file.folder_path.apply': async (args, client) =>
+        handleFileFolderPathApply(fileFolderPathDeps(client), args),
       'collection.file.delete': async (args) =>
         handleFileDelete(requireFileEnroll(deps), args as Parameters<typeof handleFileDelete>[1]),
       'collection.file.resync': async (args) =>
         handleFileResync(requireFileEnroll(deps), args as Parameters<typeof handleFileResync>[1]),
-      'collection.listInstances': async (args) =>
-        handleListInstances(requireFileEnroll(deps), args as Parameters<typeof handleListInstances>[1]),
+      'collection.listInstances': async (args) => {
+        const fileEnroll = requireFileEnroll(deps);
+        const { instances } = await handleListInstances(fileEnroll, args as Parameters<typeof handleListInstances>[1]);
+        return { instances: instances.map(row => {
+          if (row.platform === 'file' && row.adapter_type === 'fs' && fileEnroll.folderPath)
+            return { ...row, file_folder_path_available: true as const };
+          if (row.platform !== 'mail' || !supportsAllInboxes(row.adapter_type)) return row;
+          const mailbox = deps.registry.get('mail', row.slug) as import('./mail/mail-collection.js').MailCollection | undefined;
+          return { ...row,
+            ...(deps.mailEnroll && !deps.mailChatDoor?.isChatOnlyMailbox(row.slug) ? { mail_all_inboxes_available: true as const } : {}),
+            ...(mailbox?.provider.kind === row.adapter_type && mailbox.inboxSnooze?.available() ? { mail_snooze_available: true as const } : {}),
+          };
+        }) };
+      },
       'collection.calendar.enrollOAuth': async (args) =>
         handleCalendarEnrollOAuth(requireCalendarEnroll(deps), args as Parameters<typeof handleCalendarEnrollOAuth>[1]),
       'collection.calendar.enrollManagedOAuth': async (args) =>
@@ -1387,26 +1686,70 @@ export const makeCollectionHandlers = (
         ),
       'collection.calendar.enrollBasic': async (args) =>
         handleCalendarEnrollBasic(requireCalendarEnroll(deps), args as Parameters<typeof handleCalendarEnrollBasic>[1]),
+      'collection.calendar.feed.preview': async (args, client) => handleCalendarFeedPreview(calendarFeedDeps(client), args),
+      'collection.calendar.feed.enroll': async (args, client) => handleCalendarFeedEnroll(calendarFeedDeps(client), args),
       'collection.calendar.updateCredentials': async (args) => repairCollectionPasswords('calendar', requireCalendarEnroll(deps), args),
       'collection.calendar.list': async () =>
         handleCalendarEnrollList(requireCalendarEnroll(deps)),
       'collection.calendar.event.get': async (args, client) => {
-        const snapshot = await getOwnerCalendarEvent(calendarEventDeps(client), args);
+        const eventDeps = calendarEventDeps(client);
+        const snapshot = withTimeBlocks(client, eventDeps, args.slug, await getOwnerCalendarEvent(eventDeps, args));
         // D-407 slice 5 — the Occasion tick, read after the event so it sees the event as this read left it.
         const occasion = deps.calendarEventOccasion?.(args.slug, snapshot.event.source_id);
         return occasion === undefined ? snapshot : { ...snapshot, occasion };
       },
-      'collection.calendar.event.overlaps': async (args, client) => readCalendarOverlaps(calendarEventDeps(client), args),
-      'collection.calendar.event.destinations': async (_args, client) => listCalendarEventDestinations(calendarEventDeps(client)),
+      'collection.calendar.event.time_block.review': async (args, client) => {
+        const { timeBlocks, eventDeps } = calendarTimeBlockDeps(client);
+        return timeBlocks.review(eventDeps, args, deps.readBookingsForCalendar);
+      },
+      'collection.calendar.event.time_block.save': async (args, client) => {
+        const { timeBlocks, eventDeps } = calendarTimeBlockDeps(client);
+        return timeBlocks.save(eventDeps, args, deps.readBookingsForCalendar);
+      },
+      'collection.calendar.event.linked_time.list': async (args, client) => {
+        const { timeBlocks, eventDeps } = calendarTimeBlockDeps(client);
+        return timeBlocks.listLinkedTime(eventDeps, args);
+      },
+      'collection.calendar.event.linked_time.review': async (args, client) => {
+        const { timeBlocks, eventDeps } = calendarTimeBlockDeps(client);
+        return timeBlocks.reviewLinkedTime(eventDeps, args, deps.readBookingsForCalendar);
+      },
+      'collection.calendar.event.linked_time.move': async (args, client) => {
+        const { timeBlocks, eventDeps } = calendarTimeBlockDeps(client);
+        return timeBlocks.moveLinkedTime(eventDeps, args, deps.readBookingsForCalendar);
+      },
+      'collection.calendar.event.overlaps': async (args, client) => readCalendarOverlaps(calendarEventDeps(client), args, deps.readBookingsForCalendar),
+      'collection.calendar.event.availability': async (args, client) =>
+        readCalendarAvailability(calendarEventDeps(client), args, deps.readBookingsForCalendar),
+      'collection.calendar.event.needs_reply': async (args, client) => listCalendarNeedsReply(calendarEventDeps(client), args),
+      'collection.calendar.booking.conflicts': async (args, client) =>
+        readBookingCalendarConflicts(calendarEventDeps(client), args, deps.readBookingsForCalendar),
+      'collection.calendar.event.destinations': async (_args, client) => ({
+        ...await listCalendarEventDestinations(calendarEventDeps(client)),
+        ...(deps.calendarEventCreations && deps.readTaskForCalendar ? { task_blocks_available: true as const } : {}),
+      }),
       'collection.calendar.event.create': async (args, client) => {
         const eventDeps = calendarEventDeps(client);
         if (!deps.calendarEventCreations) throw new RpcError('not_configured', 'Event creation is unavailable on this server.', 503);
-        return createOwnerCalendarEvent(eventDeps, deps.calendarEventCreations, args);
+        return createOwnerCalendarEvent(eventDeps, deps.calendarEventCreations, args, deps.availabilityPolls?.checkCalendarSave, deps.readTaskForCalendar);
       },
-      'collection.calendar.event.update': async (args, client) => updateOwnerCalendarEvent(calendarEventDeps(client), args),
+      'collection.calendar.event.import.review': async (args, client) => reviewCalendarImport(calendarImportDeps(client), args),
+      'collection.calendar.event.import.apply': async (args, client) => applyCalendarImport(calendarImportDeps(client), args),
+      'collection.calendar.event.update': async (args, client) => {
+        const eventDeps = calendarEventDeps(client);
+        return withTimeBlocks(client, eventDeps, args.slug, await updateOwnerCalendarEvent(eventDeps, args));
+      },
       'collection.calendar.event.respond': async (args, client) => respondToCalendarEvent(calendarEventDeps(client), args),
       'collection.calendar.event.delete': async (args, client) => deleteOwnerCalendarEvent(calendarEventDeps(client), args),
       'collection.calendar.event.checkDeletion': async (args, client) => checkOwnerCalendarEventDeletion(calendarEventDeps(client), args),
+      'collection.calendar.event.series.change': async (args, client) => {
+        const eventDeps = calendarEventDeps(client);
+        const ids = await changeLocalWeeklySeries(eventDeps, args);
+        const snapshot = await getOwnerCalendarEvent(eventDeps, { slug: args.slug, source_id: args.source_id });
+        return args.action === 'reschedule'
+          ? { snapshot, cancelled_record_ids: [], rescheduled_record_ids: ids }
+          : { snapshot, cancelled_record_ids: ids };
+      },
       'collection.calendar.update': async (args) =>
         handleCalendarEnrollUpdate(requireCalendarEnroll(deps), args as Parameters<typeof handleCalendarEnrollUpdate>[1]),
       'collection.calendar.delete': async (args) =>

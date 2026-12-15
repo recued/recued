@@ -117,6 +117,7 @@ import type { ReceptionPageShell } from './page-shell.js';
  *  pre-built host elements (DD#1) + every page-host seam, forwards them
  *  verbatim, and returns a single combined handle. */
 export interface ReceptionSettingsOptions {
+  bookingOfferMail?: ReceptionPageHostOptions['bookingOfferMail'];
   /** Host element for the spine list — handed to `mountReceptionPageHost.pageHost`.
    *  Flows in normal document order; no z-stacking required. */
   pageHost: HTMLElement;
@@ -284,6 +285,7 @@ export const mountReceptionSettings = (
       dataset: DOMStringMap,
     ): void => promptsHost.open(action, dataset),
     // Forwarded seams — the shell adds no behavior beyond composition.
+    bookingOfferMail: opts.bookingOfferMail,
     ...(opts.resolvePageConfig !== undefined
       ? { resolvePageConfig: opts.resolvePageConfig }
       : {}),

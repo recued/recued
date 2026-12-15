@@ -485,15 +485,16 @@ const attendeeOf = (prop: IcsContentLine): ParsedAttendee | null => {
 
 /** Read one VEVENT — its own properties only, so a reminder's DESCRIPTION or
  *  ATTENDEE stays the reminder's. `null` without a UID or a readable start. */
-const readVEvent = (
+export const readVEvent = (
   doc: IcsDoc,
   component: IcsDocComponent,
   clock: IcsClock,
   warn?: (m: string) => void,
+  missingStart?: IcsContentLine,
 ): CalDavVEvent | null => {
   const one = (name: string): IcsContentLine | undefined => firstProp(doc, component, name);
   const uid = one('UID')?.value.trim();
-  const dtstartProp = one('DTSTART');
+  const dtstartProp = one('DTSTART') ?? missingStart;
   if (!uid || dtstartProp === undefined) return null;
   const start = readTime(dtstartProp, dtstartProp.value, clock, warn);
   if (start === null) return null;
@@ -954,7 +955,7 @@ const occurrenceOf = (object: CalDavObject, key: number | null): CalDavOccurrenc
   return start === null ? null : { key: k, event: master, start, end: start + (master.dtend - master.dtstart) };
 };
 
-const canonicalOf = (
+export const canonicalOf = (
   object: CalDavObject,
   occurrence: CalDavOccurrence,
   calendarId: string,

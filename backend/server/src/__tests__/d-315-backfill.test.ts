@@ -16,7 +16,7 @@ import { createWarehouseEventBus, type WarehouseEvent } from '@recued/warehouse-
 import { inboundFileRecordId } from '../collections/file/inbound-file-collection.js';
 import { createInstanceStore } from '../collections/instance-store.js';
 import { createMailCollection, type MailCollection } from '../collections/mail/mail-collection.js';
-import type { CanonicalMessage, MailProvider, ProviderSyncCallback } from '../collections/mail/provider.js';
+import type { CanonicalMessage, MailMessageReader, MailProvider, ProviderSyncCallback } from '../collections/mail/provider.js';
 import { createMailFactAiRunner, type MailFactAiRunner } from '../mail-facts/ai-pass.js';
 import { createMailFactBackfill, type MailFactBackfill } from '../mail-facts/backfill.js';
 import { createMailFactWriter, type MailFactWriteInput, type MailFactWriter } from '../mail-facts/fact-writer.js';
@@ -86,6 +86,8 @@ const mailbox = async (
   gone: ReadonlySet<string> = new Set(),
   /** Called while the provider fetches a message, as a delete or a move can land then. */
   duringFetch?: (source_id: string, box: MailCollection) => void,
+  /** D-413 slice 4 — more of the provider, such as its pace for reads in bulk. */
+  more: Partial<MailProvider> = {},
 ): Promise<MailCollection> => {
   const instances = createInstanceStore({ db });
   instances.upsert({
@@ -110,6 +112,7 @@ const mailbox = async (
       duringFetch?.(id, collection);
       return gone.has(id) ? null : full.get(id) ?? null;
     },
+    ...more,
   };
   // eslint-disable-next-line prefer-const -- the provider's fetch closes over it
   let collection: MailCollection;
@@ -137,7 +140,6 @@ const backfillFor = (box: MailCollection, triggerRoom?: () => Promise<void>): Ma
     writer,
     mailboxes: () => [box],
     blobs,
-    retentionDays: () => 90,
     now: () => NOW,
     mintId: () => 'mbf_1',
     ...(triggerRoom !== undefined ? { triggerRoom } : {}),
@@ -161,7 +163,7 @@ describe('a backfill (§6.3)', () => {
     const conversation = recordIdOf(box, 'm2');
     const template = store.createTemplate({ definition, origin: { kind: 'owner' } });
     const backfill = createMailFactBackfill({
-      store, writer, mailboxes: () => [box], blobs, retentionDays: () => 90, now: () => NOW, mintId: () => 'mbf_1',
+      store, writer, mailboxes: () => [box], blobs, now: () => NOW, mintId: () => 'mbf_1',
       skip: (record) => record.record_id === conversation,
     });
     backfill.start({ template_id: template.template_id, days: 30 });
@@ -176,7 +178,7 @@ describe('a backfill (§6.3)', () => {
     ]);
     const template = store.createTemplate({ definition, origin: { kind: 'owner' } });
     const backfill = createMailFactBackfill({
-      store, writer, mailboxes: () => [box], blobs, retentionDays: () => 90, now: () => NOW, mintId: () => 'mbf_1',
+      store, writer, mailboxes: () => [box], blobs, now: () => NOW, mintId: () => 'mbf_1',
       isOwnSend: (id) => id === 'rcd_sent_by_recued_0001',
     });
     backfill.start({ template_id: template.template_id, days: 30 });
@@ -221,7 +223,9 @@ describe('a backfill (§6.3)', () => {
     await backfill.settled();
     expect(backfill.state()).toEqual({
       job: expect.objectContaining({ status: 'done', total: 2, read: 2, facts: 2, events: 0, stored_copies: 0, kept: 0 }),
-      max_days: 90,
+      // D-413 slice 4 — back to the oldest email stored, 40 days, not the mailbox's old retention_days of 90.
+      max_days: 40,
+      oldest_at: NOW - 40 * DAY,
     });
     expect(written).toEqual([recordIdOf(box, 'm2'), recordIdOf(box, 'm1')]);
     // Read whole: the carrier comes from the sender's name, which only a fetch has.
@@ -451,7 +455,8 @@ describe('a backfill (§6.3)', () => {
     const backfill = backfillFor(box);
     expect(() => backfill.start({ template_id: 'mtpl_nope', days: 30 })).toThrow(expect.objectContaining({ code: 'not_found' }));
     expect(() => backfill.start({ template_id: off.template_id, days: 30 })).toThrow(expect.objectContaining({ code: 'bad_request' }));
-    expect(() => backfill.start({ template_id: template.template_id, days: 91 })).toThrow(expect.objectContaining({ code: 'bad_request' }));
+    expect(() => backfill.start({ template_id: template.template_id, days: 0 })).toThrow(expect.objectContaining({ code: 'bad_request' }));
+    expect(() => backfill.start({ template_id: template.template_id, days: 1.5 })).toThrow(expect.objectContaining({ code: 'bad_request' }));
     const job = backfill.start({ template_id: template.template_id, days: 30 });
     expect(() => backfill.start({ template_id: template.template_id, days: 30 })).toThrow(expect.objectContaining({ code: 'conflict' }));
     expect(backfill.cancel('mbf_other')).toBeNull();
@@ -574,7 +579,7 @@ describe('a backfill that runs recipes tells each email as it came, the AI’s a
 
   const backfillWithAi = (box: MailCollection, aiSettled: (ref: MailFactEmailRef) => Promise<number>): MailFactBackfill =>
     createMailFactBackfill({
-      store, writer, mailboxes: () => [box], blobs, retentionDays: () => 90, now: () => NOW, mintId: () => 'mbf_1', aiSettled,
+      store, writer, mailboxes: () => [box], blobs, now: () => NOW, mintId: () => 'mbf_1', aiSettled,
     });
 
   it('an older email waiting on the AI is told before a newer one the rules read whole', async () => {
@@ -714,7 +719,7 @@ describe('an email a move gave a new id (§6.3)', () => {
 
     // Read again from its provider, the email still has its PDF.
     const backfill = createMailFactBackfill({
-      store, writer, mailboxes: () => [box], blobs, retentionDays: () => 90, now: () => NOW, mintId: () => 'mbf_1',
+      store, writer, mailboxes: () => [box], blobs, now: () => NOW, mintId: () => 'mbf_1',
       fileStored: (file_id) => files.has(file_id),
       formerRecordIds: (slug, record_id) => store.formerEmailIds(slug, record_id),
     });
@@ -838,7 +843,7 @@ describe('an email changed while a backfill waited (§6.3)', () => {
       const ref = { slug: 'work', record_id: recordIdOf(box, 'm1') };
       expect(store.factsForEmail(ref)).toHaveLength(1);
       const backfill = createMailFactBackfill({
-        store, writer, blobs, mailboxes: () => [box], retentionDays: () => 90, now: () => NOW, mintId: () => 'mbf_1',
+        store, writer, blobs, mailboxes: () => [box], now: () => NOW, mintId: () => 'mbf_1',
         triggerRoom: async () => {
           // The label comes off while the backfill waits: the sync reads it so, and its fact goes.
           await sync!({ kind: 'updated', source_id: 'm1', message: { ...watched, labels: ['INBOX'] } });
@@ -945,7 +950,7 @@ describe('an email changed while it was read (§5, §6.3)', () => {
     try {
       expect(store.listFacts()).toHaveLength(1);
       const backfill = createMailFactBackfill({
-        store, writer, blobs, mailboxes: () => [box], retentionDays: () => 90, now: () => NOW, mintId: () => 'mbf_1',
+        store, writer, blobs, mailboxes: () => [box], now: () => NOW, mintId: () => 'mbf_1',
         relationshipsOf: () => relationships,
         triggerRoom: async () => {
           // The sender is no longer a work contact, and the sync reads the email again.
@@ -1037,7 +1042,7 @@ describe('an attachment read again (§6.3)', () => {
       const document = bill()?.variables.document;
       expect(document).toEqual(expect.any(String));
       const backfill = createMailFactBackfill({
-        store, writer, mailboxes: () => [box], blobs, retentionDays: () => 90, now: () => NOW, mintId: () => 'mbf_1',
+        store, writer, mailboxes: () => [box], blobs, now: () => NOW, mintId: () => 'mbf_1',
         fileStored: (file_id) => files.has(file_id),
         storedFileType: (file_id) => files.get(file_id),
       });
@@ -1135,7 +1140,7 @@ describe('a backfill that runs recipes tells mail in the order its facts are dat
     const template = early ?? store.createTemplate({ origin: { kind: 'owner' }, definition: withState });
     clock = NOW;
     const backfill = createMailFactBackfill({
-      store, writer, mailboxes: () => [box], blobs, retentionDays: () => 90, now: () => clock, mintId: () => 'mbf_1',
+      store, writer, mailboxes: () => [box], blobs, now: () => clock, mintId: () => 'mbf_1',
     });
     backfill.start({ template_id: template.template_id, days: 30, run_recipes: true });
     await backfill.settled();
@@ -1207,7 +1212,7 @@ describe('mail of one date, in the order it arrived (§5, §6.3)', () => {
     expect(events).toEqual([]);
     clock = NOW;
     const backfill = createMailFactBackfill({
-      store, writer, mailboxes: () => [box], blobs, retentionDays: () => 90, now: () => clock, mintId: () => 'mbf_1',
+      store, writer, mailboxes: () => [box], blobs, now: () => clock, mintId: () => 'mbf_1',
     });
     backfill.start({ template_id: template.template_id, days: 30, run_recipes: true });
     await backfill.settled();
@@ -1237,5 +1242,126 @@ describe('a template whose conditions were narrowed (§6.3)', () => {
     expect(backfill.state().job).toMatchObject({ status: 'done', total: 1, read: 1 });
     expect(own()).toEqual([]);
     await box.sync.stop();
+  });
+});
+
+describe('D-413 slice 4 — a backfill reaches all stored mail, its reads paced', () => {
+  const definitionOf = () => store.createTemplate({ definition, origin: { kind: 'owner' } });
+
+  it('offers periods back to the oldest stored email, and takes a longer one', async () => {
+    const box = await mailbox([ups('m1', 3), ups('m2', 1_200)]);
+    const backfill = backfillFor(box);
+    expect(backfill.state()).toEqual({ job: null, max_days: 1_200, oldest_at: NOW - 1_200 * DAY });
+    // Older than the mailbox's old 90-day retention: read, as a period past the oldest email is taken.
+    backfill.start({ template_id: definitionOf().template_id, days: 5_000 });
+    await backfill.settled();
+    expect(written).toEqual([recordIdOf(box, 'm2'), recordIdOf(box, 'm1')]);
+  });
+
+  it('a day, and no date, when no mailbox holds mail; the oldest of every mailbox', async () => {
+    const empty = await mailbox([]);
+    expect(createMailFactBackfill({ store, writer, blobs, mailboxes: () => [empty], now: () => NOW }).state())
+      .toEqual({ job: null, max_days: 1 });
+    const older = { ...empty, slug: 'old', oldestStoredAt: () => NOW - 3_000 * DAY } as MailCollection;
+    // Part of a day counts as a day: the period must reach the oldest email.
+    const partDay = { ...empty, slug: 'part', oldestStoredAt: () => NOW - 10.5 * DAY } as MailCollection;
+    expect(createMailFactBackfill({ store, writer, blobs, mailboxes: () => [partDay], now: () => NOW }).state())
+      .toMatchObject({ max_days: 11 });
+    // The oldest of every mailbox, wherever it is listed.
+    const newer = { ...empty, slug: 'new', oldestStoredAt: () => NOW - 100 * DAY } as MailCollection;
+    expect(createMailFactBackfill({ store, writer, blobs, mailboxes: () => [empty, newer, older], now: () => NOW }).state())
+      .toMatchObject({ max_days: 3_000, oldest_at: NOW - 3_000 * DAY });
+  });
+
+  it('waits for the provider\'s pace before each read again', async () => {
+    const order: string[] = [];
+    const box = await mailbox([ups('m1', 3), ups('m2', 4)], new Set(), (id) => { order.push(`fetch:${id}`); }, {
+      paceRead: async () => { order.push('pace'); },
+    });
+    const backfill = backfillFor(box);
+    backfill.start({ template_id: definitionOf().template_id, days: 30 });
+    await backfill.settled();
+    expect(order).toEqual(['pace', 'fetch:m2', 'pace', 'fetch:m1']);
+  });
+
+  it('a stop while it waits for the pace ends the job, and reads nothing more', async () => {
+    const order: string[] = [];
+    const box = await mailbox([ups('m1', 3), ups('m2', 4)], new Set(), (id) => { order.push(`fetch:${id}`); }, {
+      paceRead: () => new Promise<void>(() => { /* the minute's budget is spent */ }),
+    });
+    const backfill = backfillFor(box);
+    const job = backfill.start({ template_id: definitionOf().template_id, days: 30 });
+    await vi.waitFor(() => expect(backfill.state().job?.total).toBe(2));
+    backfill.cancel(job.job_id);
+    await backfill.settled();
+    expect(backfill.state().job).toMatchObject({ status: 'cancelled', read: 0 });
+    expect(order).toEqual([]);
+  });
+});
+
+describe('D-413 — one reader per mailbox for the job, where its provider keeps one', () => {
+  /** A reader over the provider's mail (IMAP keeps one connection for it). */
+  const readerOver = (scan: readonly CanonicalMessage[], duringRead?: () => void) => {
+    const full = new Map(scan.map((message) => [message.source_id, message]));
+    const reads: string[] = [];
+    const counts = { opens: 0, closes: 0 };
+    const open = (): MailMessageReader => {
+      counts.opens += 1;
+      return {
+        fetchMessage: async (id) => {
+          reads.push(id);
+          duringRead?.();
+          return full.get(id) ?? null;
+        },
+        close: async () => { counts.closes += 1; },
+      };
+    };
+    return { open, reads, counts };
+  };
+
+  it('reads every email through it, none one at a time, and closes it when the job ends', async () => {
+    const scan = [ups('m1', 3), ups('m2', 10), ups('m4', 40)];
+    const reader = readerOver(scan);
+    const single = vi.fn(async (): Promise<CanonicalMessage | null> => { throw new Error('read one at a time'); });
+    const box = await mailbox(scan, new Set(), undefined, { openMessageReader: reader.open, fetchMessage: single });
+    const template = store.createTemplate({ definition, origin: { kind: 'owner' } });
+    const backfill = backfillFor(box);
+    backfill.start({ template_id: template.template_id, days: 30 });
+    await backfill.settled();
+    expect(backfill.state().job).toMatchObject({ status: 'done', total: 2, read: 2, facts: 2, stored_copies: 0 });
+    // Read whole through the reader: the carrier comes from the sender's name, which only a fetch has.
+    expect(reader.reads).toEqual(['m2', 'm1']);
+    expect(store.listFacts().map((f) => f.variables.carrier)).toEqual(['UPS', 'UPS']);
+    expect(single).not.toHaveBeenCalled();
+    expect(reader.counts).toEqual({ opens: 1, closes: 1 });
+  });
+
+  it('closes it when the owner stops the job', async () => {
+    let backfill!: MailFactBackfill;
+    const scan = [ups('m1', 3), ups('m2', 10)];
+    const reader = readerOver(scan, () => { backfill.cancel('mbf_1'); });
+    const box = await mailbox(scan, new Set(), undefined, { openMessageReader: reader.open });
+    const template = store.createTemplate({ definition, origin: { kind: 'owner' } });
+    backfill = backfillFor(box);
+    backfill.start({ template_id: template.template_id, days: 30 });
+    await backfill.settled();
+    expect(backfill.state().job).toMatchObject({ status: 'cancelled' });
+    expect(reader.reads).toEqual(['m2']);
+    expect(reader.counts).toEqual({ opens: 1, closes: 1 });
+  });
+
+  it('a read the reader failed falls back to the stored copy, as a failed fetch does', async () => {
+    const scan = [ups('m1', 3)];
+    const box = await mailbox(scan, new Set(), undefined, {
+      openMessageReader: () => ({
+        fetchMessage: async () => { throw new Error('imap connection closed during the read folder=INBOX'); },
+        close: async () => {},
+      }),
+    });
+    const template = store.createTemplate({ definition, origin: { kind: 'owner' } });
+    const backfill = backfillFor(box);
+    backfill.start({ template_id: template.template_id, days: 30 });
+    await backfill.settled();
+    expect(backfill.state().job).toMatchObject({ status: 'done', read: 1, stored_copies: 1 });
   });
 });

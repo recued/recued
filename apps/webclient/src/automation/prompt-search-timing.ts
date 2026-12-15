@@ -1,7 +1,8 @@
 import type { PromptSchedule } from '@recued/contracts';
+import { calendarFollowUpTimingText } from './calendar-follow-up-prompt.js';
 import { describePromptCron, PROMPT_WEEKDAY_NAMES, readPromptRepeat } from './prompt-repeat.js';
 
-type TimingRow = Pick<PromptSchedule, 'mode' | 'time_zone' | 'run_at' | 'cron_expression'>;
+type TimingRow = Pick<PromptSchedule, 'mode' | 'time_zone' | 'run_at' | 'cron_expression' | 'calendar_follow_up'>;
 interface TimingFields { readonly cadence: string; readonly calendar: string; readonly clock: string; readonly zone: string }
 const cache = new WeakMap<TimingRow, { key: string; fields: TimingFields }>();
 const fold = (text: string) => text.normalize('NFC').toLowerCase().replace(/\s+/gu, ' ').trim();
@@ -10,10 +11,12 @@ const fold = (text: string) => text.normalize('NFC').toLowerCase().replace(/\s+/
  * browser-zone reinterpretation. Cache formatting while the configuration is
  * unchanged, including when the same row object receives a newer setting. */
 export const promptSearchTimingFields = (row: TimingRow): TimingFields => {
-  const key = JSON.stringify([row.mode, row.time_zone, row.mode === 'one_shot' ? row.run_at : row.cron_expression]);
+  const key = JSON.stringify([row.mode, row.time_zone, row.calendar_follow_up, row.mode === 'one_shot' ? row.run_at : row.cron_expression]);
   const previous = cache.get(row);if (previous?.key === key) return previous.fields;
   let cadence = '', calendar = '', clock = '';
-  if (row.mode === 'recurring' && typeof row.cron_expression === 'string') {
+  if (row.calendar_follow_up) {
+    cadence = calendarFollowUpTimingText(row.calendar_follow_up);
+  } else if (row.mode === 'recurring' && typeof row.cron_expression === 'string') {
     const repeat = readPromptRepeat(row.cron_expression), parts = row.cron_expression.trim().split(/\s+/u);
     // A custom clock may still have an ordinary calendar, such as every
     // weekday between 8 and 17. Decode its declared days without inventing a

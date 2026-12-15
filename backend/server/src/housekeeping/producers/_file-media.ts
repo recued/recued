@@ -58,6 +58,7 @@ const AI_ENRICHABLE_FILE_ORIGINS: ReadonlySet<string> = new Set([
   'messenger_media',
   // The owner's own enrolled mailbox (see the ⚠ above).
   'mail_attachment',
+  'mail_attachment_version',
   // Written by a granted cli op the owner ran.
   'tool_output',
   // Fetched by a granted REST op the owner configured.

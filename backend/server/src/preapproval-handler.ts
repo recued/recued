@@ -13,7 +13,7 @@ import type { WsClient } from './ws-server.js';
 import type { MailDraftService, MailDraftMethod } from './mail-draft-service.js';
 import { parseLocalUndoReceipt, parseLocalUndoDecision, type LocalUpdateUndo } from './local-update-undo.js';
 import { parseLocalChangeSetLocator, parseLocalChangeSetPrepare, parseLocalChangeSetUndo,
-  parseLocalChangeSetDecision, parseLocalChangeSetList, type LocalChangeSets } from './local-change-sets.js';
+  parseLocalChangeSetDecision, parseLocalChangeSetList, parseLocalRunUndoStatus, parseLocalRunUndo, type LocalChangeSets } from './local-change-sets.js';
 
 export interface PreapprovalHandlerDeps {
   /** Stable realm identity from server storage. WsClient.realm is the
@@ -27,13 +27,15 @@ export interface PreapprovalHandlerDeps {
   reconcile?(request: import('@recued/contracts').PreapprovalReconcileRequest,
     responder: PreapprovalResponder): Promise<import('@recued/contracts').PreapprovalReconcileResult>;
   capabilities(): PreapprovalCapabilities;
+  onApproved?(): void;
   drafts?: MailDraftService;
   localUndo?: LocalUpdateUndo;
   localChanges?: LocalChangeSets;
 }
 type Methods = 'local_undo.get' | 'local_undo.review' | 'local_undo.decide' | 'preapproval.capabilities' | 'preapproval.prepare' | 'preapproval.select'
   | 'local_changes.prepare' | 'local_changes.get' | 'local_changes.list' | 'local_changes.decide' | 'local_changes.prepare_undo'
-  | 'preapproval.continue' | 'preapproval.reconcile'
+  | 'local_changes.run_undo_status' | 'local_changes.prepare_run_undo'
+  | 'preapproval.continue' | 'preapproval.reconcile' | 'preapproval.undo_mail'
   | 'preapproval.review' | 'preapproval.decide' | 'preapproval.get' | 'preapproval.list' | 'preapproval.revoke'
   | 'mail.drafts.create' | 'mail.drafts.get' | 'mail.drafts.list' | 'mail.drafts.update' | 'mail.drafts.delete';
 
@@ -67,10 +69,11 @@ export const makePreapprovalHandlers = (
   };
   return {
     methods: ['preapproval.capabilities', 'preapproval.prepare', 'preapproval.continue', 'preapproval.reconcile', 'preapproval.select',
-      'preapproval.review', 'preapproval.decide', 'preapproval.get', 'preapproval.list', 'preapproval.revoke',
+      'preapproval.review', 'preapproval.decide', 'preapproval.get', 'preapproval.list', 'preapproval.revoke', 'preapproval.undo_mail',
       'mail.drafts.create', 'mail.drafts.get', 'mail.drafts.list', 'mail.drafts.update', 'mail.drafts.delete',
       'local_undo.get', 'local_undo.review', 'local_undo.decide',
-      'local_changes.prepare', 'local_changes.get', 'local_changes.list', 'local_changes.decide', 'local_changes.prepare_undo'],
+      'local_changes.prepare', 'local_changes.get', 'local_changes.list', 'local_changes.decide', 'local_changes.prepare_undo',
+      'local_changes.run_undo_status', 'local_changes.prepare_run_undo'],
     handlers: {
       'local_changes.prepare': async (args, client) => {
         const { origin } = owner(client);
@@ -97,6 +100,16 @@ export const makePreapprovalHandlers = (
         if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'Atomic local changes are unavailable.', 503);
         return deps.localChanges.prepareUndo(parseLocalChangeSetUndo(args),origin);
       },
+      'local_changes.run_undo_status': async (args, client) => {
+        const { origin } = owner(client);
+        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'Atomic local changes are unavailable.', 503);
+        return deps.localChanges.runUndoStatus(parseLocalRunUndoStatus(args), origin);
+      },
+      'local_changes.prepare_run_undo': async (args, client) => {
+        const { origin } = owner(client);
+        if (!deps.localChanges) throw new RpcError('local_changes_unavailable', 'Atomic local changes are unavailable.', 503);
+        return deps.localChanges.prepareRunUndo(parseLocalRunUndo(args), origin);
+      },
       'local_undo.get': async (args, client) => {
         const { origin } = owner(client);
         if (!deps.localUndo) throw new RpcError('local_undo_unavailable', 'Reviewed undo is unavailable.', 503);
@@ -118,7 +131,7 @@ export const makePreapprovalHandlers = (
       'mail.drafts.update': async (args, client) => draft('update', args, client),
       'mail.drafts.delete': async (args, client) => draft('delete', args, client),
       'preapproval.capabilities': async (_args, client) => {
-        owner(client); return deps.capabilities();
+        owner(client); return { ...deps.capabilities(), reviewed_run_history: true };
       },
       'preapproval.prepare': async (args, client) => {
         const { origin } = owner(client);
@@ -144,14 +157,23 @@ export const makePreapprovalHandlers = (
       },
       'preapproval.decide': async (args, client) => {
         const { responder } = owner(client);
-        return deps.repository.decide(parsePreapprovalDecision(args), responder);
+        const receipt = await deps.repository.decide(parsePreapprovalDecision(args), responder);
+        if (receipt.decision === 'approve') {
+          try { deps.onApproved?.(); } catch { /* A future tick still sees the committed approval. */ }
+        }
+        return receipt;
       },
       'preapproval.get': async (args, client) => {
         owner(client); return deps.repository.inspect(parsePreapprovalLocator(args).proposal_id);
       },
       'preapproval.list': async (args, client) => {
-        owner(client); const { cursor, limit } = parsePreapprovalList(args);
-        return deps.repository.list(cursor, limit);
+        owner(client); const { cursor, limit, history } = parsePreapprovalList(args);
+        return deps.repository.list(cursor, limit, history);
+      },
+      'preapproval.undo_mail': async (args, client) => {
+        const { responder } = owner(client);
+        if (!deps.drafts) throw new RpcError('preapproval_unsupported', 'Saved drafts are unavailable.', 503);
+        return deps.repository.undoMail(parsePreapprovalLocator(args).proposal_id, responder, deps.drafts.prepareUndoRestore);
       },
       'preapproval.revoke': async (args, client) => {
         const { responder } = owner(client);

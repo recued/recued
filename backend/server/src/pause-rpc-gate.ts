@@ -43,13 +43,41 @@ const isRemoteFileRecord = (args: Args): boolean =>
   typeof args?.record_id === 'string' && args.record_id.startsWith('file:remote:');
 const reprobes = (args: Args): boolean => args?.reprobe === true;
 const sendsClaimEmail = (args: Args): boolean => args?.send_claim_email === true;
+/** D-413 slice 2 — a resume starts a mailbox's first read again, which reads the mailbox; a pause only marks it. */
+const resumesFirstRead = (args: Args): boolean => args?.paused !== true;
 const OAUTH_APP_ACTIONS_OUTSIDE: ReadonlySet<string> = new Set([
   ...OAUTH_APP_RENEWAL_ACTIONS,
   ...OAUTH_PERMISSION_CLEANUP_ACTIONS,
 ]);
 
 export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<string, PauseRule>([
+  ['execution.approval.request_again', true],
+  // D-410 ruling 23, step 23d — a replay runs an automation again, which acts outside: nothing starts until Resume.
+  ['execution.workflows.replay', true],
+  // D-410 slice 4a, part 2's last step — approving every ask of one kind lets each held write go ahead, and no held run
+  // is approved until Resume (D-188, the owner's rulings of 2026-11-08). Its Deny is each card's, which stays open.
+  ['ai_automation.asks.approve', true],
+  // D-410 slice 9, part 2 — an op's proof reads a record at the vendor, through the pack's own read.
+  ['collection.operation.proveTerms', true],
+  // D-410 ruling 16, part 3 — a check of the owner's own is tested on evidence read at the vendor, or from mail.
+  ['collection.operation.testOwnerCheck', true],
+  // D-410 part 5e — trying or keeping a price source runs the owner's recipe, which reads their accounts; taking one
+  // away (`price_source: null`) runs nothing.
+  ['ai_automation.price_source.try', true],
+  // D-410 part 5c, step 4a — what a booking app can book: a live read of the owner's account at the app.
+  ['ai_automation.booking.types', true],
+  ['ai_automation.price_source.set', (args) => args?.price_source !== null],
+  // D-410 ruling 16, part 5c-3 — stopping a colleague's wait continues its run to the gate's refusal, and no held run
+  // goes on until Resume, as the colleague sweep holds its own.
+  ['collection.operation.cancelPersonWait', true],
+  // D-410 ruling 22, slice 1c — a reminder emails a colleague: nothing leaves while paused, as the sweep's emails do not.
+  ['collection.operation.remindPersonWait', true],
+  // A Todoist task's pending title: both read the task live at Todoist, straight from the handler, before anything
+  // is compared or kept (`task-pending-title.ts`).
+  ['work_entity.task.pending_title.review', true],
+  ['work_entity.task.pending_title.use_source', true],
   // Calendar: live reads, changes (which can notify guests), sign-ins and probes.
+  ['reception.availability_poll.choose', true],
   ['collection.calendar.event.destinations', true],
   ['collection.calendar.event.create', true],
   ['collection.calendar.event.update', true],
@@ -60,10 +88,15 @@ export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<str
   ['collection.calendar.enrollManagedOAuth', true],
   ['collection.calendar.attachGraphGrant', true],
   ['collection.calendar.enrollBasic', true],
+  ['collection.calendar.feed.preview', true],
+  ['collection.calendar.feed.enroll', true],
   ['collection.calendar.update', reprobes],
   ['collection.calendar.updateCredentials', true],
   // Mail: live reads, state pushed to the mailbox, sign-ins and checks.
   ['collection.mail.message.updateState', true],
+  ['collection.mail.message.move', true],
+  ['collection.mail.labels.list', true],
+  ['collection.mail.message.updateLabels', true],
   ['collection.mail.chat_door.check', true],
   ['collection.mail.enrollOAuth', true],
   ['collection.mail.enrollManagedOAuth', true],
@@ -79,16 +112,22 @@ export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<str
   ['collection.resync', true],
   ['collection.calendar.resync', true],
   ['collection.mail.resync', true],
+  // D-413 — resuming a mailbox's first read starts it again; pausing it only marks the mailbox.
+  ['collection.mail.first_read.set', resumesFirstRead],
   // D-403 — moving a start date back restarts that collection's sync, as a resync does.
   ['storage.copies.keep_from', true],
+  // D-413 slice 3 — moving a mailbox's start back starts reading it.
+  ['collection.mail.history.set', true],
   // Files: a remote record's bytes, cloud drives, a bucket's probe.
   ['data.file.read', isRemoteFileRecord],
   ['data.file.attachments.preview', isRemoteFileRecord],
   ['data.file.attachments.remote.list', true],
   ['data.file.attachments.import', true],
+  ['data.file.attachments.cloud_update', input => (input as { action?: string } | undefined)?.action === 'check'],
   ['collection.file.enroll', true],
   ['collection.file.update', reprobes],
   ['collection.file.resync', true],
+  ['collection.file.folder_path.apply', true],
   // Connections: tests, sign-ins, credential checks, the managed broker.
   ['collection.connection.probe', true],
   ['collection.connection.enroll', true],
@@ -118,6 +157,7 @@ export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<str
   ['notification.send', true],
   // A model provider.
   ['server.probeLlmSource', true],
+  ['recipe.modelComparison.run', true],
   ['chat.execution.draft_recipe', true],
   ['mail.work.review', true],
   ['reception.compose.propose', true],
@@ -142,6 +182,10 @@ export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<str
 export const PAUSE_OPEN_OUTSIDE: ReadonlyMap<string, string> = new Map<string, string>([
   // What a stop needs.
   ['notification.submitAnswer', "a Deny closes the prompt on the owner's own channels"],
+  // D-410 slice 4a — taking a case over is the owner saying the automation will not act in it (ruling 15).
+  ['ai_automation.case.take_over', "taking a case over withdraws its asks, closing them on the owner's own channels"],
+  // D-410 slice 12e, its fifth part — the owner saying a tenant's request is done (ruling 32), as the tenant's own does.
+  ['ai_automation.case.done', "marking a tenant's request done withdraws its asks, closing them on the owner's own channels"],
   ['webhook.ingress.disable', 'switching an integration off removes its endpoint at the vendor'],
   ['webhook.ingress.retire', 'switching an integration off removes its endpoint at the vendor'],
   ['chat.delivery.retry', 'it only marks the queue; the sender is held while paused'],

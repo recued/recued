@@ -22,6 +22,7 @@ import type { OrdinaryRecipeContinuation, PreparedFutureExecution, PreparedRecip
 import type { PreapprovalStorage } from './storage/preapproval-storage.js';
 import type { createPreapprovalActivations } from './storage/preapproval-activations.js';
 import type { createPreapprovalMail } from './preapproval-mail.js';
+import { readReviewedCalendarCreate, type createPreapprovalCalendar } from './preapproval-calendar-create.js';
 import type { MailDraftService } from './mail-draft-service.js';
 import type { MailFollowUpSendService } from './mail-follow-up-send-service.js';
 import { createSingleOperationAdmission } from './single-operation-admission.js';
@@ -40,6 +41,7 @@ export interface PreapprovalServiceDeps {
   recordsReachable?: PreapprovalAdmissionDeps['recordsReachable'];
   describeDomain?: PreapprovalBindingIdentityDeps['describeDomain'];
   mail?: ReturnType<typeof createPreapprovalMail>;
+  calendar?: ReturnType<typeof createPreapprovalCalendar>;
   drafts?: MailDraftService;
   /** Host composition must report actual runner/gateway/driver readiness.
    * Schema installation or available descriptions alone are insufficient. */
@@ -103,6 +105,7 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
       ...(deps.mail ? { describeFileChild: (call, slot, index, recordId) => deps.mail!.fileChild(call,
         { stage, admit: admission, ...(plan ? { plan } : {}) }, slot, index, recordId) } : {}),
       describeDomain: (call, decision) => deps.mail?.describe(call, decision, { stage, admit: admission, ...(plan ? { plan } : {}) })
+        ?? deps.calendar?.describe(call, { stage, admit: admission, ...(plan ? { plan } : {}) })
         ?? ai(call, { stage, admit: admission, ...(plan ? { plan } : {}) })
         ?? resources(call, { stage, admit: admission, ...(plan ? { plan } : {}) })
         ?? deps.describeDomain?.(call, decision) ?? null });
@@ -241,20 +244,24 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
     validateLive,
     resolveOrigin: deps.authority.resolve,
     resolveRecipeOrigin,
-    validateReconciliationRead(plan: PreparedFutureExecution, member: PreparedInvocation) {
+    validateReconciliationRead(plan: PreparedFutureExecution, member: PreparedInvocation, calendarEventId?: string) {
       const origin = plan.origin, resolved = memberOrigin(plan, member);
-      const payload = normalizeMailSend(member.input);
-      const readSlug = payload.attachments?.length ? 'email-get' : 'email-list';
+      const calendar = readReviewedCalendarCreate(member.dispatch_snapshot);
+      const mail = calendar ? undefined : normalizeMailSend(member.input);
+      const readSlug = calendar ? 'calendar-get' : mail?.attachments?.length ? 'email-get' : 'email-list';
+      const instance = calendar?.instance ?? mail!.instance;
+      const collection = calendar ? 'calendar' : 'mail';
+      const args = calendar ? { slug: instance, source_id: calendarEventId } : { slug: instance, metadata_only: !mail?.attachments?.length };
       const admission = createSingleOperationAdmission({ source: origin.source, ...resolved,
         manifest: slug => deps.execution.executorConfig.manifests.get(slug), contractScan: deps.execution.contractScan,
         contractOverlay: deps.execution.contractOverlay, opAdmissionGate: deps.execution.opAdmissionGate,
-        granted_recipe_steps: false, recipeCoversOp: () => false })(readSlug, { slug: payload.instance, metadata_only: !payload.attachments?.length });
+        granted_recipe_steps: false, recipeCoversOp: () => false })(readSlug, args);
       const checker = deps.execution.contractOverlay?.resolveReadGrantChecker?.(origin.source);
       const scope = resolved.contract_snapshot?.scope_restrictions;
-      if (admission?.verdict !== 'admit' || checker && !checker.isCollectionReadGranted('mail')
-        || scope && evaluateScopeRestrictions(scope, 'data.mail.' + payload.instance).verdict === 'deny') {
+      if (admission?.verdict !== 'admit' || checker && !checker.isCollectionReadGranted(collection)
+        || scope && evaluateScopeRestrictions(scope, `data.${collection}.${instance}`).verdict === 'deny') {
         throw new RpcError('preapproval_authority_changed', admission?.verdict === 'deny' ? admission.detail
-          : 'The original requester cannot read this mailbox for verification.', 403);
+          : `The original requester cannot read this ${calendar ? 'calendar' : 'mailbox'} for verification.`, 403);
       }
     },
     ordinaryRecipe,
@@ -295,13 +302,14 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
             'The original requester cannot continue every remaining change under its current permissions. Prepare a separate plan.', 409);
         }
         for (const [index, member] of next.members.entries()) {
-          if (member.ingredient_slug !== 'mail-send') continue;
+          const calendar = readReviewedCalendarCreate(member.dispatch_snapshot);
+          if (member.ingredient_slug !== 'mail-send' && !calendar) continue;
           const original = parent.members.find(item => item.member_id === continuation.steps[index]?.original_member_id);
           // A slug can survive account replacement. Keep the original account
           // incarnation, configuration and payload binding in the new review.
           if (!original || member.binding_hash !== original.binding_hash) {
             throw new RpcError('preapproval_stale',
-              'The original mail account changed. Prepare a new full review.', 409);
+              `The original ${calendar ? 'calendar' : 'mail'} account changed. Prepare a new full review.`, 409);
           }
         }
         return next;
@@ -343,6 +351,8 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
         draft = await deps.storage.drafts.get({ draft_id: request.subject.draft_id }, deps.drafts.principal(origin, 'get'));
         if (draft.revision !== request.subject.draft_revision) stale('The saved draft changed.');
       }
+      const undoSend = request.activation.kind === 'mail_undo_send';
+      const oneTimeMail = request.activation.kind === 'one_shot' || undoSend;
       let scheduledTask: { title: string; current(): void } | undefined;
       let scheduledCondition: Awaited<ReturnType<MailFollowUpSendService['prepareScheduledCondition']>> | undefined;
       if (request.subject.kind === 'mail_draft' && request.subject.send_if_no_reply === true) {
@@ -353,11 +363,11 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
         scheduledCondition = await followUp.prepareScheduledCondition(draft, origin.credential_id);
       }
       if (draft?.content.follow_up !== undefined && parseMailFollowUpPreference(draft.content.follow_up).continue_task) {
-        if (request.activation.kind !== 'one_shot' || origin.mode !== 'owner' || origin.entry !== 'owner_ui' || !origin.credential_id)
+        if (!oneTimeMail || origin.mode !== 'owner' || origin.entry !== 'owner_ui' || !origin.credential_id)
           throw new RpcError('preapproval_unsupported', 'Scheduled task tracking requires a one-off email reviewed by the paired owner.', 409);
         const followUp = deps.execution.mailFollowUpSend;
         if (!followUp?.validateScheduledTask) throw new RpcError('preapproval_unsupported', 'Scheduled task tracking is unavailable on this server.', 503);
-        scheduledTask = await followUp.validateScheduledTask(draft.content, origin.credential_id, draft.draft_id);
+        scheduledTask = await followUp.validateScheduledTask(draft.content, origin.credential_id, draft.draft_id, undoSend);
       }
       const plan = db.transaction(() => {
         assertActivationAuthority(origin, request);
@@ -387,21 +397,22 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
               `Skip if they’ve replied. Recued checks the original conversation for a verified human reply from ${recipients} before sending. ` +
               'Stale mailbox sync or an unclear conversation holds the follow-up for review.',
             );
-          } else if (draft.reply_watch_id && !draft.delivery_replacement) {
+          } else if (draft.reply_watch_id && !draft.delivery_replacement && !undoSend) {
             result.interaction_notes.push('Send at the scheduled time, even if someone replies first.');
           }
           if (draft.content.follow_up !== undefined) {
-            if (request.activation.kind !== 'one_shot' || origin.mode !== 'owner' || origin.entry !== 'owner_ui' || !origin.credential_id)
+            if (!oneTimeMail || origin.mode !== 'owner' || origin.entry !== 'owner_ui' || !origin.credential_id)
               throw new RpcError('preapproval_unsupported', 'Scheduled reply watches require a one-off email scheduled by the paired owner.', 409);
             const followUp = deps.execution.mailFollowUpSend;
             if (!followUp) throw new RpcError('preapproval_unsupported', 'Scheduled reply watches are unavailable on this server.', 503);
-            const preference = followUp.validateScheduled(draft.content, origin.credential_id);
+            const preference = followUp.validateScheduled(draft.content, origin.credential_id, undoSend);
             scheduledTask?.current();
             result.mail_follow_up = preference;
             const hours = preference.after_ms / 3600000;
             const interval = `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+            const watchedRecipient = preference.waiting_for?.address ?? 'To and Cc recipients';
             result.interaction_notes.push(
-              `Watch for a reply from To and Cc recipients. Check ${interval} after this email is actually sent and prepare a follow-up draft for review if nobody has replied. ` +
+              `Watch for a reply from ${watchedRecipient}. Check ${interval} after this email is actually sent and prepare a follow-up draft for review if nobody has replied. ` +
               'The watch starts after the exact sent email is verified.' +
               (preference.notify_on_reply ? ' Notify you when a recipient replies.' : ''),
             );
@@ -418,7 +429,9 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
               );
             }
           }
-          result.interaction_notes.push('Approval keeps an independent copy of this draft. Later edits or deletion of the original will not change the scheduled message.');
+          result.interaction_notes.push(undoSend
+            ? 'Approval holds this exact draft for 20 seconds. Undo Send stops delivery and opens the draft for editing.'
+            : 'Approval keeps an independent copy of this draft. Later edits or deletion of the original will not change the scheduled message.');
         }
         return result;
       }).immediate();

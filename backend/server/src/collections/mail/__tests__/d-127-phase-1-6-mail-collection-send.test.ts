@@ -36,10 +36,13 @@ import type {
   OutgoingMessage,
   ProviderHealth,
   SentMessageMeta,
+  MailDispatchBoundary,
 } from '../provider.js';
 import { handleCollectionMailSend, handleOwnerNotificationMailSend } from '../../collection-handler.js';
 import type { CollectionRegistry } from '../../registry.js';
 import { createMailSendClaimStore } from '../../../storage/mail-send-claim-store.js';
+import { createContactMailAutomationStore } from '../../../storage/contact-mail-automation-store.js';
+import { withRunAbortContext } from '../../../execution/run-abort-context.js';
 import { getMailMessage } from '../message-read.js';
 
 // ────────────────────────────────────────────────────────────────
@@ -53,6 +56,7 @@ interface StubSendHooks {
   sendResult?: SentMessageMeta;
   /** When set, `send` throws this error instead of returning. */
   sendThrows?: Error;
+  beforeSend?: () => void;
 }
 
 interface StubHandle {
@@ -63,7 +67,9 @@ interface StubHandle {
 const makeStubProvider = (slug: string, hooks: StubSendHooks = {}): StubHandle => {
   const sendCalls: OutgoingMessage[] = [];
   const sendCapable = hooks.sendCapable ?? false;
-  const sendImpl = async (msg: OutgoingMessage): Promise<SentMessageMeta> => {
+  const sendImpl = async (msg: OutgoingMessage, boundary?: MailDispatchBoundary): Promise<SentMessageMeta> => {
+    hooks.beforeSend?.();
+    boundary?.assertActive();
     sendCalls.push(msg);
     if (hooks.sendThrows) throw hooks.sendThrows;
     return hooks.sendResult ?? {
@@ -119,7 +125,7 @@ const newHarness = (hooks: StubSendHooks = {}): Harness => {
   const bus = createWarehouseEventBus();
   const stub = makeStubProvider('work', hooks);
   const config: MailCollectionConfig = {
-    backfill_days: 30, retention_days: 365, quota_bytes: BIG_QUOTA,
+    backfill_days: 30,
   };
   const collection = createMailCollection({
     db, blobs, gate, bus, slug: 'work',
@@ -154,6 +160,24 @@ const baseInput = {
   subject: 'hello',
   body_text: 'world',
 };
+
+it('blocks the entire unattended envelope while leaving the address usable for a direct send', async () => {
+  const h = withHarness({ sendCapable: true });
+  const pauses = createContactMailAutomationStore(h.db);
+  const address = 'cc@example.test';
+  const input = { ...baseInput, cc: ['CC@example.test (Project contact)'] };
+  pauses.change(address, true, 0);
+  const unattended = () => withRunAbortContext({ unattended_mail: true }, () => h.collection.send(input));
+  await expect(unattended()).rejects.toMatchObject({
+    code: 'MAIL_AUTOMATION_PAUSED', details: { not_sent: true },
+  });
+  expect(h.stub.sendCalls).toEqual([]);
+  await h.collection.send(input);
+  pauses.change(address, false, 1);
+  await unattended();
+  expect(h.stub.sendCalls).toHaveLength(2);
+  expect(h.stub.sendCalls[1]?.cc).toEqual([address]);
+});
 
 it('reads a saved reply’s exact original in its own mailbox and refuses a duplicate Message-ID', async () => {
   const { collection } = withHarness();
@@ -471,6 +495,14 @@ describe('trusted reminder guard at the mail provider boundary', () => {
     expect(h.stub.sendCalls).toHaveLength(0);
     expect(createMailSendClaimStore(h.db).get(reconciliation_id)).toBeNull();
   });
+  it('refuses an intake reply without its trusted request guard', async () => {
+    const h = withHarness({ sendCapable: true });
+    const reconciliation_id = 'intake_reply_' + 'a'.repeat(32);
+    await expect(handleCollectionMailSend({ registry: stubRegistry(h.collection) },
+      { instance: 'work', ...baseInput, reconciliation_id })).rejects.toMatchObject({ code: 'BAD_INPUT' });
+    expect(h.stub.sendCalls).toHaveLength(0);
+    expect(createMailSendClaimStore(h.db).get(reconciliation_id)).toBeNull();
+  });
   it('rechecks after an awaited review and records proof that cancelled mail never left', async () => {
     const h = withHarness({ sendCapable: true }); let closed = false;
     const before_dispatch = vi.fn(() => { if (closed) throw new RpcError('offer_closed', 'The customer already replied.', 409); });
@@ -535,6 +567,25 @@ describe('D-158 amendment 2026-10-18 — a notification to the sending mailbox i
     await expect(h.collection.send({ ...self, cc: ['carol@example.com'], self_addressed: true, reconciliation_id: 'cc-1' }))
       .rejects.toMatchObject({ code: 'MAIL_SEND_SELF_LOOP_TO' });
     expect(h.stub.sendCalls).toHaveLength(0);
+  });
+  it('sends guarded inbox verification to the sending mailbox and rechecks at delivery', async () => {
+    let active = true;
+    let revokeDuringSend = false;
+    const h = withHarness({ sendCapable: true, accountEmail: 'alice@example.com',
+      beforeSend: () => { if (revokeDuringSend) active = false; },
+    });
+    const input = {
+      ...baseInput, to: ['alice@example.com'], verification_code: true as const, self_addressed: true, redact_audit_recipients: true,
+      before_dispatch: () => { if (!active) throw new Error('Download link was revoked.'); },
+    };
+    await expect(handleCollectionMailSend({ registry: stubRegistry(h.collection) }, { ...input, instance: 'work' }))
+      .rejects.toMatchObject({ code: 'MAIL_SEND_SELF_LOOP_TO' });
+    const send = () => withRunAbortContext({ unattended_mail: true }, () => h.collection.send(input));
+    await send();
+    expect(h.stub.sendCalls[0]?.reconciliation_id).toBeUndefined();
+    revokeDuringSend = true;
+    await expect(send()).rejects.toThrow('Download link was revoked.');
+    expect(h.stub.sendCalls).toHaveLength(1);
   });
   it('says so when the mailbox does not know its own address', async () => {
     const h = withHarness({ sendCapable: true, accountEmail: '' });

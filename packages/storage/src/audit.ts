@@ -93,6 +93,8 @@ export interface AuditEntry {
   /** Expected API account revisions for a paused run's page arguments. Kept
    * outside recipe namespaces and replayed by host continuations. */
   connection_revisions?: Record<string, string>;
+  /** Original timed-out run, when this run continues from its saved step. */
+  recovered_from_run_id?: string;
   /** ⚠ OPTIONAL SINCE 2026-08-05 — the write path omits it when empty, which
    *  it was on 8/8 measured rows (12 B/row of key name for "no errors"). An
    *  absent `errors` and `errors: []` mean the same thing; rows written before
@@ -428,6 +430,9 @@ export type ActivityAction =
   | 'kitchen_draft_imported'
   | 'kitchen_draft_updated'
   | 'install' | 'uninstall' | 'vault_set' | 'vault_clear' | 'approval_allow' | 'approval_deny'
+  // D-410 slice 10, part 3 — a held batch answered Hold: none of its calls decided, each kept waiting with an approval
+  // of its own, whose answer is recorded as its own.
+  | 'approval_hold'
   | 'schedule_create' | 'schedule_update' | 'schedule_delete'
   | 'sync_connect' | 'sync_disconnect' | 'sync_push' | 'sync_pull'
   | 'mcp_dispatch'
@@ -764,6 +769,9 @@ export type ActivityAction =
   // (`target` = the rule id, or the request key's hash; `detail` the counts, never whom the
   // calls reach), and (slice 4 on) a held call a chain let through. Reserve-class, as D-329's.
   | 'chain_rule_used' | 'chain_rule_minted' | 'chain_rule_dismissed' | 'chain_rule_revoked'
+  // D-410 slice 1a — the cell decision on a Tier-1 write inside an AI automation (`target` = the session, turn and
+  // tool; `detail` = `{grid, verdict}`: both ranks, the cell and the pieces that decided it). Reserve-class, as D-348's.
+  | 'ai_automation_grid'
   // D-335 slice F — passes for Browser Toolkit writes. `browser_pass_used`: a held browser
   // write ran on a pass instead of an ask (`target` = the pass id; `detail` carries
   // `{run_id, recipe_id, site, kind, principal}`). `browser_pass_minted` (an accepted
@@ -924,6 +932,21 @@ export type ActivityAction =
   // class as the grant-mint family); the delete restoring the authored
   // default is the other half of that ledger.
   | 'owner_operation_override_written' | 'owner_operation_override_deleted'
+  // D-410 slice 9, part 2 — an op's declaration tested against a record (§3.4, 10): proven or not. A proof is what a
+  // lift chosen on evidence holds on, so its ledger is the owner's record of what they relied on. `target` = the op.
+  | 'op_proof_tested'
+  // D-410 ruling 16 — the owner wrote, or removed, a check of their own for an op (§3.8). One in place of Recued's is a
+  // standing loosening, so its ledger keeps what the owner was told (`detail.told`). `target` = the op.
+  | 'owner_check_written' | 'owner_check_deleted'
+  // D-410 ruling 16, part 3 — a check of the owner's own tested on an example: proven or not. A proven test lets it
+  // vouch, so its ledger is the owner's record of what they relied on. `target` = the op.
+  | 'owner_check_tested'
+  // D-410 ruling 16, part 5c-3 — the owner stopped waiting for a colleague's yes (Approvals' Cancel): its run goes on to
+  // the gate's refusal. A refusal, not a loosening, so it is pruned as any. `target` = the op; `detail` names the run.
+  | 'owner_check_wait_cancelled'
+  // D-410 ruling 22, slice 1c — the owner reminded a colleague of an ask, by email (Approvals' Remind). It answers
+  // nothing. `target` = the op; `detail` names the ask, its run or held call, and how many emails went.
+  | 'owner_check_wait_reminded'
   // D-321 — the owner chose Refuse or Warn for one cli catalog's tool outside
   // the versions its pack was tested with, or cleared that choice. `target` =
   // the catalog slug; `detail` carries `{ingredient_id, outside|null, prior|null,
@@ -951,6 +974,9 @@ export type ActivityAction =
   | 'endpoint.disabled'
   | 'endpoint.revoked'
   | 'endpoint.extended'
+  | 'endpoint.calendar_check_updated'
+  | 'endpoint.intake_details_updated'
+  | 'endpoint.file_version_replaced'
   | 'endpoint.expired'
   | 'endpoint.token_rotated'
   | 'form_submission.received'
@@ -1245,6 +1271,8 @@ export const RESERVE_ACTIONS: ReadonlySet<string> = new Set<string>([
   'peer_ask_expired',
   'approval_allow',
   'approval_deny',
+  // D-410 slice 10, part 3 — a held batch's Hold: the record of why each of its calls waits on its own.
+  'approval_hold',
   // D-329 §3.4 — a write a standing rule let through, and the owner's rule decisions.
   'write_rule_used',
   'write_rule_minted',
@@ -1255,6 +1283,8 @@ export const RESERVE_ACTIONS: ReadonlySet<string> = new Set<string>([
   'chain_rule_minted',
   'chain_rule_dismissed',
   'chain_rule_revoked',
+  // D-410 slice 1a — the cell decision on a Tier-1 write inside an AI automation.
+  'ai_automation_grid',
   // D-335 slice F — a browser write a pass let through, and the owner's pass decisions.
   'browser_pass_used',
   'browser_pass_minted',
@@ -1423,6 +1453,12 @@ export const RESERVE_ACTIONS: ReadonlySet<string> = new Set<string>([
   // ledger and must survive with it.
   'owner_operation_override_written',
   'owner_operation_override_deleted',
+  // D-410 slice 9, part 2 — a proof makes a lift on evidence hold: the same standing loosening's ledger, kept as long.
+  'op_proof_tested',
+  // D-410 ruling 16 — a check of the owner's own in place of Recued's is a standing loosening too, and so is its removal's record.
+  'owner_check_written',
+  'owner_check_deleted',
+  'owner_check_tested',
   // D-321 — Warn lets a tool version its pack was not tested with run: a
   // standing loosening of a refusal, unbounded in time, so its ledger and the
   // delete that ends it survive pruning for the D-211 reason above.
@@ -1869,6 +1905,11 @@ export const createAuditLogStore = (
         delete stored.errors;
       }
       const prev = await backing.get(entry.run_id);
+      // A continuation's parent is set when its first anchor is written.
+      // Subsequent holds and terminal writes still describe that same run.
+      if (prev?.recovered_from_run_id !== undefined) {
+        stored.recovered_from_run_id = prev.recovered_from_run_id;
+      }
       const prevBytes = prev ? entrySize(prev) : 0;
       await backing.set(entry.run_id, stored);
       // ⚠ Sized on the STRIPPED object — the gate and the trigger-maintained

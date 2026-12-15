@@ -3,8 +3,9 @@ import { createRunLetThrough } from './run-let-through.js';
 import { bodyNumbersAllowsRead, bodyNumbersHeldReads } from './body-numbers-setting.js';
 import { PAUSED_RUN_CODE, PAUSED_RUN_DETAIL, PAUSED_RUN_REFUSAL } from './pause-approval.js';
 import { connectionIdentity, connectionRevisionGuard } from './connection-revision.js';
+import { approvalRecoveryTarget, isOwnerRecipeSource } from './approval-recovery-target.js';
 import { canonicalJsonString } from '@recued/recipes';
-import { collectRefs, mergeValueLabels, KITCHEN_DRAFT_FROM_JOB_SLUG, type BrowserPassJob } from '@recued/contracts';
+import { collectRefs, mergeValueLabels, KITCHEN_DRAFT_FROM_JOB_SLUG, readBrowserFailure, type BrowserPassJob } from '@recued/contracts';
 import { createReadScope, assertKernelReadScope, SPHERE_READ_REFUSAL } from './situations/read-scope.js';
 /** Recipe execution handler for the headless server.
  *
@@ -35,7 +36,8 @@ import type {
 } from './storage/peer-ask-outbox-store.js';
 import {
   buildPackOperationIndex, focusBlockStarterSettings, FOCUS_BLOCK_PACK, FOCUS_BLOCK_PUBLISHER,
-  FOCUS_BLOCK_RECIPE_ID, isProvablyReadOnly, mailDraftRecipeConfig, parseMailDraftContent, recipeSpendsPerRun,
+  FOCUS_BLOCK_RECIPE_ID, isBookingWaitlistOfferMailReference, isProvablyReadOnly, mailDraftRecipeConfig, normalizeMailSend,
+  parseMailDraftContent, recipeSpendsPerRun, SEND_COMPOSED_MAIL_RECIPE_ID,
 } from '@recued/contracts';
 import {
   recoverPeerAskDelivery,
@@ -127,6 +129,8 @@ import type {
   ScopedSenderCandidate,
 } from '@recued/contracts';
 import { stepType } from '@recued/contracts';
+// D-410 slice 1a — the cell decision for a call inside an AI automation.
+import { aiAutomationOf, gridAdmission } from '@recued/contracts';
 import type { ReplayedStep } from '@recued/engine';
 import { createPiiLedgerStore, type PiiLedgerStore } from '@recued/transforms';
 import {
@@ -173,6 +177,12 @@ import {
   ownerAutomation,
   ownerRunByHand,
   chainRecipeStartOf,
+  // D-410 slice 2 — the ledger of what a run nobody watched made or changed.
+  ledgerRunKindOf,
+  type LedgerStamp,
+  type LedgerRecordRef,
+  opProofStands,
+  ownerCheckTestStands,
   originProvenanceFromOptionalSource,
   runAttentionForTriggerSource,
   resolveDeep,
@@ -180,6 +190,8 @@ import {
   readOwnerOperationOverride,
   resolveValue,
   RpcError,
+  DRAFT_COMPOSED_MAIL_RECIPE_ID,
+  isMailComposeModelSlot,
   FILTER_CONFIG_KEY_NOT_ALLOWED,
   FILTER_INVOCATION_FORBIDDEN,
   FILTER_INVOCATION_STALE,
@@ -196,6 +208,7 @@ import {
   recipeOutputSections,
   WIRE_AUTHORITY_ARG_PATHS,
   type HandlerSlice,
+  type MailComposeModelSlot,
   type RiskTier,
   type ServerExecuteResponse,
   type ServerRpcRegistry,
@@ -221,6 +234,8 @@ import type { RecordsStore } from './records/index.js';
 import { composeRecordsOperationExecutor } from './records/import-csv-ref.js';
 import { readRootProjections, toTimelineRollup } from './records/root-projection.js';
 import { emitRunOutcome, originTriggerIdFromContext } from './run-outcome-events.js';
+import { endRun } from './knot-exits.js';
+import { workflowOfRun } from './workflow-knots.js';
 import { deriveSagaPlans } from './saga-plans.js';
 import type { DishStore } from './dish-store.js';
 import type { DishContextStore } from './dish-context-store.js';
@@ -347,9 +362,11 @@ import {
   emitMemoryLink,
 } from './events/emit-sites.js';
 import type { RecipeStore } from './recipe-store.js';
+import { BUNDLED_FOUNDATION_RECIPES } from './bundled-foundation.generated.js';
 import type { FileReadFn, ServerExecutorConfig } from './server-executor.js';
 import { createBoundExecutor, createGatewayAuditEmitter, createNamespaceStores, createServerExecutor, extractFileRecordId, mergeVault } from './server-executor.js';
 import { currentRunAbortContext, withRunAbortContext, withoutRunAbortContext } from './execution/run-abort-context.js';
+import { LLMError } from '@recued/llm';
 import { createStepEffect } from './step-effect.js';
 import { createCliInvocationExecutor } from './cli-invocation-executor.js';
 import type { ConnectionOperationProfileStore } from './connection-operation-profile.js';
@@ -565,7 +582,7 @@ const UNREGISTERED_CLIENT_TOKEN_ID = 'unregistered';
  *  fall through gracefully so unregistered / legacy clients still
  *  produce an inspectable source. */
 export const buildRpcUserExecutionSource = (
-  client: WsClient,
+  client: Pick<WsClient, 'user_id' | 'client_token_id' | 'instance_id'>,
 ): import('@recued/contracts').ExecutionSource => ({
   channel: 'user',
   actor: 'user_self',
@@ -1597,9 +1614,13 @@ type CommitSubstrateFields = {
 };
 
 export interface ExecuteHandlerDeps {
+  scheduleAiCalls?: import('./storage/schedule-ai-calls.js').ScheduleAiCalls;
+  scheduleMailboxSync?: import('./schedule-mailbox-sync.js').ScheduleMailboxSyncReader;
+  scheduleFailureTests?: Pick<import('./storage/schedule-failure-tests.js').ScheduleFailureTests, 'begin'>;
   situationAccess?: import('./situations/access.js').SituationAccess;
   preapprovalRuntime?: ReturnType<typeof import('./preapproval-execution.js').createPreapprovalExecutionRuntime>;
   preapprovalDriver?: import('./preapproval-driver.js').PreapprovalDriver;
+  refreshReviewedScheduleWake?: () => void;
   mailDraft?: import('@recued/ingredients').KernelDispatchers['mailDraft'];
   kitchenDraftImport?: import('@recued/ingredients').KernelDispatchers['kitchenDraftImport'];
   /** D-402 slice A5 — an AI app's draft request. */
@@ -1633,6 +1654,63 @@ export interface ExecuteHandlerDeps {
   /** D-348 slice 2 — what the evidence teaches: each request key's suggestion and the rules the
    *  owner accepted. Absent ⇒ nothing is suggested. */
   chainRules?: import('./storage/chain-rule-store.js').ChainRuleStore;
+  /** D-410 slice 2 — which records each run nobody watched made or changed (spec §8, §15.6). Absent: nothing is kept. */
+  runRecordLedger?: import('./storage/run-record-ledger-store.js').RunRecordLedgerStore;
+  /** D-410 slice 8 — Recued's own ledger of payouts (spec §3.6): each Pay out and Refund the gate lets through, read
+   *  back, and one record paid once. Absent: nothing is kept, and no record is checked against it. */
+  payoutLedger?: import('@recued/contracts').PayoutLedgerHooks;
+  /** D-410 slice 9, part 2 — each op's proof (§3.4, 10): whether it stands is what a lift on evidence holds on. Absent:
+   *  no op is proven, so a lift holds only on the owner's word. */
+  opProofs?: Pick<import('./storage/op-proof-store.js').OpProofStore, 'get'>;
+  /** D-410 ruling 16 — the evidence the owner's own checks vouched with (spec §3.8), so each piece vouches once.
+   *  Absent: a check that vouches once refuses, since it cannot keep its word. */
+  ownerCheckEvidence?: import('@recued/contracts').OwnerCheckEvidenceHooks;
+  /** D-410 ruling 16, part 2 — the owner's own checks' evidence that is not a pack's read (a mail fact). Absent: such a
+   *  check refuses. */
+  readOwnerCheckSource?: import('@recued/contracts').OwnerCheckSourceReader;
+  /** D-410 slice 12a, step 1 — the owner's stop list, for the gate (`ExecutionContext.outreachStopListed`). */
+  outreachStopListed?: (email: string) => import('@recued/contracts').ContactStopListEntry | undefined;
+  /** D-410 ruling 18 — the AI's second confirmation on a check that vouched, for a call the owner's lift would open.
+   *  Absent: no answer, so such a check's lift stays closed and the call asks the owner. */
+  ownerCheckAiConfirm?: import('@recued/contracts').OwnerCheckAiConfirm;
+  /** D-410 ruling 16, part 3 — each of the owner's own checks' test: whether one stands is whether the check vouches.
+   *  Absent: no check is tested, so what they let through runs on the owner's word. */
+  ownerCheckTests?: Pick<import('./storage/owner-check-test-store.js').OwnerCheckTestStore, 'get'>;
+  /** D-410 slice 9, piece 3 — the ledger of actions that ran on the owner's word, kept from each call's audit. D-410 slice
+   *  10 — and each AI automation's, for its digest (`gateCallLedgers`): each is told the call's whole row. */
+  ownerWordLedger?: { observe(event: import('@recued/contracts').GatewayCallAudit): void };
+  /** D-410 ruling 22, step 3a — who let each held action of a chain through, kept as it is decided: the gate's calls
+   *  (`observe`) and the owner's and colleagues' answers (`record`); read by `execution.decisions.get`. */
+  runDecisions?: Pick<import('./storage/run-decision-store.js').RunDecisionStore,
+    'observe' | 'record' | 'forChain' | 'recordExit'>;
+  /** D-410 ruling 23, step 23b — the workflows runs are knots of: a run started on an event joins one as its id is made
+   *  (`workflow-knots.ts`, from the trigger and Records watcher wiring), and its outcome names it. Absent: each run's
+   *  outcome names a workflow of its own. */
+  workflows?: import('./storage/workflow-store.js').WorkflowStore;
+  /** D-410 ruling 23, step 23c — each workflow's state: a run's end ends its knot and checks its workflow (moving,
+   *  waiting, ended or stalled). Absent: no state is kept. */
+  workflowStates?: import('./workflow-states.js').WorkflowStates;
+  /** D-410 ruling 16, part 5c — the asks a check whose evidence is a colleague's yes makes, and their answers. The gate
+   *  reads them (`ownerCheckPersons`); a run it holds for one records its ask here and waits `awaiting_peer`. Absent:
+   *  such a check refuses, since nobody can be asked. */
+  ownerCheckPersonAsks?: Pick<import('./storage/owner-check-person-store.js').OwnerCheckPersonAskStore,
+    'answerFor' | 'hold' | 'cancelForCheckpoint'>
+    // D-410 ruling 23, step 23f — a hold a newer version replaced closes naming it (§20.4).
+    & Partial<Pick<import('./storage/owner-check-person-store.js').OwnerCheckPersonAskStore, 'replaceForCheckpoint'>>;
+  /** D-410 ruling 16, part 5c-2 — email a colleague's ask, once the hold it is for is durable
+   *  (`owner-check-person-mail.ts`). Absent: it is not emailed from here (the sweep still tries). */
+  deliverOwnerCheckPersonAsk?: (ask_id: string) => Promise<{ readonly sent: number; readonly failed?: string }>;
+  /** D-410 ruling 22, slice 1c — the owner's reminder of one (`owner-check-person-mail.ts`, `remind`), beside the email
+   *  that sends it, for Approvals' Remind. Absent: a reminder is refused, as no mailbox could send it. */
+  remindOwnerCheckPersonAsk?: (ask_id: string) => Promise<import('@recued/contracts').OwnerCheckPersonRemindOutcome>;
+  /** D-410 ruling 23, step 23f — tell each colleague a replaced hold's ask was emailed to that it was replaced, in its
+   *  thread; with `reply`, the colleague whose reply came after it, once (`owner-check-person-mail.ts`, `replaced`).
+   *  Absent: nobody is told. */
+  tellOwnerCheckPersonReplaced?: (ask_id: string, reply?: { readonly to: string; readonly in_reply_to?: string })
+    => Promise<{ readonly sent: number; readonly failed?: string }>;
+  /** D-410 ruling 22 — the chat's sink for a held call that settles after its turn (D-137), late-bound, as chat composes
+   *  after these deps: a call of the owner's own conversation that a colleague's answer continued is told to it here. */
+  getRunSettledSink?: () => ((settled: import('./preflight-resumer.js').PreflightRunSettled) => void) | undefined;
   /** D-348 — the clock chains are learned on (the resumer's `recordChainOutcome`) and spent on (the
    *  gates' rule), so a rule is judged in the time its evidence was. Absent ⇒ `Date.now`; a test
    *  sets it. */
@@ -1706,6 +1784,31 @@ export interface ExecuteHandlerDeps {
    *  hand reads the owner's words; any other caller "not run", as for a drain.
    *  Late-bound by `composeListeners`. Absent ⇒ never paused. */
   isServerPaused?: () => boolean;
+  /** D-410 slice 1a — Pause AI (D-132), in words, while it holds every action of an AI automation at the gate
+   *  (§5, §15.3); undefined while it does not. Read only for a call inside an AI automation. The server pause stays a
+   *  refusal of its own (`isServerPaused`). Absent ⇒ never paused. D-410 slice 4a — given the automation (its dish),
+   *  its own pause too (`ai_automation.paused`, §15.3), read live: a turn that started before it, or a conversation
+   *  carried on after an ask, stops at its next action. */
+  aiAutomationPaused?: (automation_id?: string) => string | undefined;
+  /** D-410 slice 10, part 4 — whether an AI automation's Auto is on now, read live from its dish like its pause (§1.1):
+   *  once the owner turns it off, a turn that started with it on asks at its next action, as in rehearsal. A dish gone,
+   *  or switched back to today's rules, is off. Absent ⇒ as the run's source says. */
+  aiAutomationAutoOn?: (automation_id?: string) => boolean | undefined;
+  /** D-410 slice 4a — the case a call inside an AI automation works, handed over to the owner, in words (ruling 15);
+   *  undefined while it is not. Read at each gate where the pause is: a look or a draft still runs, anything more is
+   *  refused. Absent ⇒ never held. */
+  aiAutomationCaseHeld?: (case_id: string) => string | undefined;
+  /** A public reply waiting at the pack must still belong to the case's channel. */
+  mayResumeCommentReply?: (source: import('@recued/contracts').ExecutionSource, connection: string, args: Record<string, unknown>) => Promise<boolean>;
+  /** D-410 slice 6 — an AI automation case's sender, bare, from where the automation's store keeps it sealed: what the
+   *  catalog gate points a lookup of the sender's own records at (§6). Absent: no lookup is read. */
+  aiAutomationCaseSender?: (case_id: string) => Promise<string | undefined>;
+  /** D-410 slice 11 — the case whose record started a run that is no case's turn, and its sender while it passed the
+   *  sender check: the run's calls for a person are held to that sender (ruling 17; §3.4, 11). Absent: none is. */
+  aiAutomationRunCase?: (run_id: string) => Promise<{ readonly case_id: string; readonly sender?: string } | undefined>;
+  /** D-410 slice 11 — a call held to a case's sender, refused because its record is not the sender's: the case moves on
+   *  the no (ruling 12). Absent: the refusal alone. */
+  aiAutomationCaseRefused?: (case_id: string, refusal: import('@recued/contracts').OpTermRefusal) => void;
   /** Guided Yours sources pin the reviewed recipe, settings and API account on
    * manual and scheduled runs alike. Unmanaged dishes pass through unchanged. */
   prepareAssetWriterRun?: (request: ExecuteRequest) => ExecuteRequest;
@@ -1935,6 +2038,8 @@ export interface ExecuteHandlerDeps {
     readonly args: Record<string, unknown>;
     readonly source: import('@recued/contracts').ExecutionSource;
     readonly validate: () => void;
+    /** D-410 slice 10 — it goes because nobody stopped it in its time (Notify first), not on an approval. */
+    readonly unstopped?: true;
   }, dispatch: () => Promise<import('@recued/contracts').ChatDispatchResult>) => Promise<import('@recued/contracts').ChatDispatchResult>;
   /** D-320 audit — the door a webhook run waiting for approval resumes under when a
    *  re-derive replaced the one it started under (`webhook-resume-door.ts`). Absent ⇒
@@ -2052,6 +2157,8 @@ export interface ExecuteHandlerDeps {
   /** Reception's live address/key/offer validator, wired after composition.
    * Protected reminder mail refuses dispatch while this seam is unavailable. */
   getQuoteSignoffReminderService?: () => import('./quote-signoff-reminder-service.js').QuoteSignoffReminderService;
+  getPurchaseRequests?: () => import('./purchase-requests.js').PurchaseRequests;
+  getIntakeReplyDeadlines?: () => import('./intake-reply-deadlines.js').IntakeReplyDeadlines;
   getCustomerJobPaymentStatementService?: () => import('./customer-job-payment-statement-service.js').CustomerJobPaymentStatementService;
   getCustomerAccountStatementService?: () => import('./customer-account-statement-service.js').CustomerAccountStatementService;
     getCustomerAccountPaymentService?: () => import('./customer-account-payment-service.js').CustomerAccountPaymentService;
@@ -2063,6 +2170,7 @@ export interface ExecuteHandlerDeps {
   getQuotePaymentReminderService?: () => import('./quote-payment-reminder-service.js').QuotePaymentReminderService;
   getCustomerAccountPaymentReminderService?: () => import('./customer-account-payment-reminder-service.js').CustomerAccountPaymentReminderService;
   getQuoteCompletionReminderService?: () => import('./quote-completion-reminder-service.js').QuoteCompletionReminderService;
+  getBookingWaitlist?: () => import('./reception-booking-waitlist.js').ReceptionBookingWaitlist;
   /** D-157 A.1 step 1, runtime half — the same block, threaded as the
    *  in-doubt notifier and handed to the commit Gateway.
    *
@@ -2785,7 +2893,7 @@ const peerCarrierBindingFingerprint = (
 
 const buildPeerAskDeliveryPlan = (
   deps: ExecuteHandlerDeps,
-  spec: NonNullable<ExecutionResult['awaiting_peer']>['spec'],
+  spec: import('@recued/contracts').PeerAskSpec,
 ): PeerAskDeliveryPlan => {
   const recipient_fingerprint = peerRecipientFingerprint(deps, spec.connection);
   if (spec.via === 'direct') return { spec, recipient_fingerprint };
@@ -3192,6 +3300,17 @@ export const handleExecute = (
     return Promise.reject(new RpcError(PAUSED_RUN_CODE,
       request.trigger_source === 'manual' ? PAUSED_RUN_REFUSAL : PAUSED_RUN_DETAIL, 409));
   }
+  // D-410 slice 1a — an AI automation reads Pause AI when it starts, too (§15.3): a run inside one does not start while
+  // Pause AI holds it, refused as the server pause refuses a run, so what started it keeps the work for after. Its
+  // gates read the pause again before each action they decide; a read crosses no gate, so this is what stops one.
+  const startingAutomation = aiAutomationOf(request.execution_source);
+  if (internal.resume_from === undefined && startingAutomation !== undefined) {
+    const held = deps.aiAutomationPaused?.(startingAutomation.automation_id);
+    if (held !== undefined) {
+      return Promise.reject(new RpcError(PAUSED_RUN_CODE,
+        `${held.charAt(0).toUpperCase()}${held.slice(1)}, so this AI automation did nothing (ai_automation_paused).`, 409));
+    }
+  }
   // D-402 slice C — a trial of a draft: while it executes, its browser steps ask the owner at each
   // change (`bridges/browser-trials.ts`). Marked from the minted id, so a resume, which comes back here
   // with the trial flag from its checkpoint, is marked again under the same run.
@@ -3352,6 +3471,11 @@ const handleExecuteInner = async (
   }
 
   internal.verifyRecipe?.(recipe);
+
+  if (request.expected_recipe_hash !== undefined && (request.recipe !== undefined
+    || request.expected_recipe_hash !== hashRecipe(recipe))) {
+    throw new RpcError('recipe_changed', 'The installed recipe changed. Open the recipe to review its current inputs.', 409);
+  }
 
   // D-222 Slice 3 — a filter submit is narrower than an ordinary owner run.
   // Re-resolve the immutable authored block before ANY overlay or dispatch
@@ -4475,6 +4599,25 @@ const handleExecuteInner = async (
     );
   }
 
+  let mailComposeModelSlot: MailComposeModelSlot | undefined;
+  if (recipe.recipe_id === DRAFT_COMPOSED_MAIL_RECIPE_ID && config.model_slot !== undefined && config.model_slot !== 'automatic') {
+    const source = request.execution_source;
+    if (source?.channel !== 'user' || !isUnrestrictedLocalOwner(source, request.contract_snapshot)
+      || internal.preapproval_run || internal.preapproval_candidate) {
+      throw new RpcError('permission_denied', 'Selecting a draft model requires the local owner.', 403);
+    }
+    if (!isMailComposeModelSlot(config.model_slot)) throw new RpcError('bad_request', 'Choose a configured model slot.', 400);
+    const bundled = BUNDLED_FOUNDATION_RECIPES[DRAFT_COMPOSED_MAIL_RECIPE_ID];
+    // Foundation installs store the lowered kernel operations.
+    const plan = (definition: RecipeDefinition) => canonicalJsonString(lowerOpStepRecipe(canonicalRecipeDefinition(definition), new Map()));
+    if (plan(authoredRecipe) !== plan(bundled)) {
+      throw new RpcError('recipe_changed', 'The built-in draft recipe changed. Choose Automatic or restore the bundled recipe.', 409);
+    }
+    // Config is retained with an approval checkpoint. Keep the same slot
+    // when that run resumes and resolve its credentials at model dispatch.
+    mailComposeModelSlot = config.model_slot;
+  }
+
   // ── D-157 Part C — held-action idempotency ──────────────────────────
   // Before doing any work, collapse a re-sent identical action onto an
   // existing LIVE hold. Parts A/B tell an agent a held action is queued
@@ -4639,7 +4782,7 @@ const handleExecuteInner = async (
    *  engine, exactly as its dispatch does (`server-executor.ts`): resolved here they would be nothing,
    *  and Act would refuse the step before it ran. */
   const gatewayResolve = (slug: string) => (merged: Record<string, unknown>) => resolveDeep(merged, stores,
-    { deferVault: true, ...(slug === 'dom-act' && stores.item === undefined ? { deferItem: true } : {}) }) as Record<string, unknown>;
+    { deferVault: true, ...(slug === 'dom-act' ? { deferItem: stores.item === undefined, deferBrowserRowConditional: true } : {}) }) as Record<string, unknown>;
 
   // D-157 server-wiring — seed `stores.step` from the resume payload
   // BEFORE the engine takes the run. The engine's resume mode
@@ -4674,7 +4817,9 @@ const handleExecuteInner = async (
   // ingredient so the resolvers can stay sync. Manifest version folds
   // into step sourceHashes so v1 → v2 upgrades retire stale entries.
   let stepCache: Parameters<typeof executeRecipe>[0]['stepCache'];
-  if (!contractRead && deps.executorConfig.cacheStore && internal.preapproval_run === undefined && internal.preapproval_candidate === undefined) {
+  // A selected draft model must reach the adapter, where the exact slot is bound.
+  if (!contractRead && !mailComposeModelSlot && deps.executorConfig.cacheStore
+    && internal.preapproval_run === undefined && internal.preapproval_candidate === undefined) {
     const policyBySlug = new Map<string, { cacheable: boolean; ttl_seconds: number; category?: string }>();
     const versionBySlug = new Map<string, string | number>();
     const seqIngredientSlugs = new Set<string>();
@@ -4874,6 +5019,8 @@ const handleExecuteInner = async (
   }
   // D-402 slice A1 — the call the request's plan records (nothing for a run bound to no request).
   flowRecorder.startCall(run_id, { recipe_id: recipe.recipe_id, args: planArgs, browser: recipeActsInBrowser(recipe),
+    ...(recipe.recipe_id === 'read-video-frame-text' || recipe.recipe_id === 'read-current-video-frame-text'
+      ? { recipe_sha256: authoredRecipeSha256 } : {}),
     // D-402 slice B3 — the ops it runs: which reader read a document.
     ops: (recipe.steps ?? []).flatMap((step) => (typeof (step as { op?: unknown }).op === 'string' ? [(step as { op: string }).op] : [])) });
   // D-179 P1 — the run's dish attribution. A standing dish keeps its
@@ -5588,7 +5735,7 @@ const handleExecuteInner = async (
                 }).catch(() => {});
               },
             });
-            return (
+            const probe = (
               slug: string,
               input: Record<string, unknown>,
               // Grant-foundation slice 2a/2b — forwarded to `admitOne` for the
@@ -5837,6 +5984,49 @@ const handleExecuteInner = async (
                 ...(aiDecidedWrites.has(stepId) ? { ai_decided: true } : {}),
                 ...(ownerOnlyWrites.has(stepId) ? { owner_only: true } : {}),
               });
+            };
+            // D-410 slice 1a — inside an AI automation, the cell decides every call this probe admits or holds, in
+            // place of the trust ceiling, every standing permission and the learner (§15.2): a refusal stands, and an
+            // ask carries a lift reason no stand-in passes. Outside every AI automation nothing changes. A catalog
+            // surface dispatch (`operationId`) was decided by the catalog gateway's own cell, so it is not graded
+            // again here as the read it crosses this gate as.
+            return (slug: string, input: Record<string, unknown>, operationId?: string, stepId?: string): AdmissionDecision | null => {
+              const decision = probe(slug, input, operationId, stepId);
+              if (decision === null || operationId !== undefined || aiAutomationOf(executionSource) === undefined) return decision;
+              // The rank reads the op's own tier, or the owner's when it is stricter: an owner's raise tightens, a
+              // lowering never loosens. The owner moves the rank itself through its own field (D-410 slice 1b).
+              const declared = deps.executorConfig.manifests.get(slug)?.risk_tier ?? 'write';
+              const risk = decision.verdict === 'ask'
+                && (RISK_TIER_RANK[decision.risk_tier] ?? 0) > (RISK_TIER_RANK[declared] ?? 0) ? decision.risk_tier : declared;
+              const paused = deps.aiAutomationPaused?.(aiAutomationOf(executionSource)?.automation_id);
+              // D-410 slice 10, part 4 — and its Auto, as its dish holds it now.
+              const autoOn = deps.aiAutomationAutoOn?.(aiAutomationOf(executionSource)?.automation_id);
+              // D-410 slice 4a — and the case, which the owner may hold (ruling 15).
+              const heldCase = aiAutomationOf(executionSource)?.case_id;
+              const caseHeld = heldCase !== undefined ? deps.aiAutomationCaseHeld?.(heldCase) : undefined;
+              // D-410 slice 1b — the owner's own rank for this kernel op: D-211's row, keyed by its slug (§3.4, 9).
+              const ownerRank = deps.contractScan === undefined ? undefined
+                : readOwnerOperationOverride({ scan: deps.contractScan, ingredient_id: slug, operation_id: slug })?.rank;
+              // D-410 slice 11 — the call as it will run. The gateway hands a kernel op its step's input unresolved (what a
+              // commit keeps), and a case's decision covers a call by its values: the order it moves, the address it
+              // sends to. Read as given, `{{step.order_key}}` matched no order, and D-200's own run asked again for each
+              // write after the owner's Make it (found by slice 11's paid document, driven live). So the cell reads it
+              // resolved over the run's live stores, as the gateway hashes it; one that does not resolve stays as given,
+              // which only asks more.
+              const args = ((): Record<string, unknown> => {
+                try {
+                  return gatewayResolve(slug)(input);
+                } catch {
+                  return input;
+                }
+              })();
+              return gridAdmission({
+                source: executionSource, op: slug, risk, args, base: decision,
+                ...(ownerRank !== undefined ? { ownerRank } : {}),
+                ...(paused !== undefined ? { paused } : {}),
+                ...(autoOn !== undefined ? { autoOn } : {}),
+                ...(caseHeld !== undefined ? { held: caseHeld } : {}),
+              }) ?? decision;
             };
           })()
         : executionSource === undefined
@@ -6547,6 +6737,24 @@ const handleExecuteInner = async (
           }), () => letThrough.record('rule'))
         : undefined;
 
+  // D-410 slice 2 — in a run nobody watches, which records each call made or changed, with the run and what started it
+  // (spec §8, §15.6). The gate stamps only such a run's calls; the store keeps each entry while its record exists.
+  const ledgerRunKind = ledgerRunKindOf(request.execution_source);
+  const recordLedger = deps.runRecordLedger !== undefined && ledgerRunKind !== undefined
+    ? (stamps: readonly LedgerStamp[]): void => {
+        const started = request.execution_source as { dish_id?: unknown; trigger_id?: unknown; schedule_id?: unknown };
+        const text = (value: unknown): string | undefined => (typeof value === 'string' && value.length > 0 ? value : undefined);
+        const dish_id = text(request.dish_id) ?? text(started.dish_id);
+        const trigger_id = text(started.trigger_id), schedule_id = text(started.schedule_id);
+        deps.runRecordLedger!.stamp(stamps, {
+          run_id, run_kind: ledgerRunKind, recipe_id: recipe.recipe_id, at: (deps.now ?? Date.now)(),
+          ...(dish_id !== undefined ? { dish_id } : {}),
+          ...(trigger_id !== undefined ? { trigger_id } : {}),
+          ...(schedule_id !== undefined ? { schedule_id } : {}),
+        });
+      }
+    : undefined;
+
   // D-339 slice 12a — a read held at `always` the owner lets this run's caller make without asking:
   // their chats' "Allow" for a Body's numbers. Audited once a run, as the first read it lets through.
   let bodyNumbersReadAudited = false;
@@ -6951,9 +7159,38 @@ const handleExecuteInner = async (
   const ownerSignal = parentRun?.owner_signal
     ? AbortSignal.any([killController.signal, parentRun.owner_signal])
     : killController.signal;
-  const runAbortSignal = parentRun?.signal
-    ? AbortSignal.any([ownerSignal, parentRun.signal])
-    : ownerSignal;
+  const scheduledSource = executionSource?.channel === 'schedule' ? executionSource : undefined;
+  const budgetSchedule = parentRun?.budget_schedule ?? (!parentRun && scheduledSource?.schedule_id && scheduledSource.source_recipe
+    ? { schedule_id: scheduledSource.schedule_id, recipe_id: scheduledSource.source_recipe }
+    : undefined);
+  const reserveScheduleCall = !parentRun && scheduledSource?.schedule_id && scheduledSource.source_recipe
+    ? deps.scheduleAiCalls?.bind(scheduledSource.schedule_id, scheduledSource.source_recipe)
+    : undefined;
+  const scheduleStop = reserveScheduleCall ? new AbortController() : undefined;
+  const runSignals = [ownerSignal];
+  if (parentRun?.signal) runSignals.push(parentRun.signal);
+  if (scheduleStop) runSignals.push(scheduleStop.signal);
+  const runAbortSignal = runSignals.length === 1 ? ownerSignal : AbortSignal.any(runSignals);
+  const aiCallOutcome: { stop?: RecipeError } = {};
+  const beforeAiDispatch: import('./execution/run-abort-context.js').RunAbortContext['before_ai_dispatch'] =
+    parentRun?.before_ai_dispatch ?? (reserveScheduleCall && scheduleStop ? source => {
+      const stop = reserveScheduleCall(run_id);
+      if (!stop) return;
+      const code = 'AI_SCHEDULE_CALL_LIMIT_REACHED';
+      const message = `Daily AI call limit reached (${stop.used} used, limit ${stop.limit}). Resets at ${new Date(stop.resets_at).toISOString()}.`;
+      aiCallOutcome.stop = {
+        error_id: `${run_id}:schedule_ai_calls`, code, severity: 'error', message,
+        source: { recipe_id: source.recipe_id ?? recipe.recipe_id, step_id: source.step_id ?? null,
+          ingredient_slug: source.ingredient_slug },
+        details: { ...stop, schedule_id: scheduledSource?.schedule_id },
+        timestamp: new Date(stop.stopped_at).toISOString(), retryable: false,
+      };
+      // The host stops even an AI step marked continue_on_error. Keep this
+      // signal outside the owner-kill controller so the run has its own reason.
+      const error = new LLMError(code, message, aiCallOutcome.stop.details);
+      scheduleStop.abort(error);
+      throw error;
+    } : undefined);
   // The engine adds this invocation's budget before entering its host scope.
   // Retain that signal for admission and late callbacks, even outside ALS.
   let effectiveRunAbortSignal = runAbortSignal;
@@ -6963,7 +7200,7 @@ const handleExecuteInner = async (
   const ingredientExecutor = createBoundExecutor(
     {
       ...deps.executorConfig,
-      ...(reviewed || internal.preapproval_candidate || contractRead ? { cacheStore: undefined } : {}),
+      ...(reviewed || internal.preapproval_candidate || contractRead || mailComposeModelSlot ? { cacheStore: undefined } : {}),
       observeConnectionAudit,
       ...(gatedFileRead ? { fileRead: gatedFileRead } : {}),
       ...(deps.executorConfig?.connectionMcp
@@ -6974,6 +7211,7 @@ const handleExecuteInner = async (
     {
       recipe_id: recipe.recipe_id,
       recipe_ttl: (recipe as unknown as { ttl?: number }).ttl ?? 0,
+      ...(mailComposeModelSlot ? { mailComposeModelSlot } : {}),
     },
     observeCacheStatus,
     recordOutputSources?.resultEvidence,
@@ -7644,6 +7882,10 @@ const handleExecuteInner = async (
       withRunAbortSignal: (signal, run, extendBudget) => {
         effectiveRunAbortSignal = signal ?? runAbortSignal;
         return withRunAbortContext({ run_id, signal, owner_signal: ownerSignal,
+          budget_schedule: budgetSchedule,
+          unattended_mail: executionSource?.channel === 'schedule' || executionSource?.channel === 'reactive'
+            || executionSource?.channel === 'housekeeping' || runAttentionForTriggerSource(request.trigger_source) === 'unattended',
+          before_ai_dispatch: beforeAiDispatch,
           ...(extendBudget !== undefined ? { extend_budget: extendBudget } : {}) }, run);
       },
       cliInvocationExecutor: deps.cliInvocationExecutor ?? CLI_INVOCATION_EXECUTOR,
@@ -7669,7 +7911,7 @@ const handleExecuteInner = async (
       // governor. `run_id` labels each gated call's registry entry; the abort
       // signal rejects the run's queued calls when the owner kills it.
       run_id,
-      ...(registerLiveRun || parentRun?.signal ? { runAbortSignal } : {}),
+      ...(registerLiveRun || parentRun?.signal || scheduleStop ? { runAbortSignal } : {}),
       // D-259 §7.4.2 — engine phase transitions are host-observed
       // liveness. Store only a contract + timestamp for the next concurrent
       // turn; individual CLI heartbeat/file-growth signals replace this with
@@ -7769,6 +8011,8 @@ const handleExecuteInner = async (
       // Read fresh before a write (engine `step-seed.ts`): in a recipe that
       // writes, reads of the owner's own records skip both cache tiers.
       stepEffect: createStepEffect((slug) => deps.executorConfig.manifests.get(slug)),
+      // D-410 ruling 16, part 5 — a check's evidence run reads everything fresh.
+      ...(internal.fresh_reads === true ? { allReadsFresh: true as const } : {}),
       sharedResolvers,
       ...(linkSink ? { linkSink } : {}),
       ...(readEnrichmentRow ? { readEnrichmentRow } : {}),
@@ -8156,6 +8400,18 @@ const handleExecuteInner = async (
         : {}),
       // D-346 follow-up — an action switched off for its caller, refused before the ask.
       ...(operationRefusal !== undefined ? { operationRefusal } : {}),
+      // D-410 slice 1a — Pause AI, for the catalog gateway's cell decision inside an AI automation.
+      ...(deps.aiAutomationPaused !== undefined ? { aiAutomationPaused: deps.aiAutomationPaused } : {}),
+      // D-410 slice 10, part 4 — and its Auto, read live, for the same cell decision.
+      ...(deps.aiAutomationAutoOn !== undefined ? { aiAutomationAutoOn: deps.aiAutomationAutoOn } : {}),
+      // D-410 slice 4a — a case the owner holds, for the same cell decision (ruling 15).
+      ...(deps.aiAutomationCaseHeld !== undefined ? { aiAutomationCaseHeld: deps.aiAutomationCaseHeld } : {}),
+      // D-410 slice 6 — the case's sender, for a lookup inside an AI automation.
+      ...(deps.aiAutomationCaseSender !== undefined ? { aiAutomationCaseSender: deps.aiAutomationCaseSender } : {}),
+      // D-410 slice 11 — and the case whose record started this run, which its calls for a person are held to; and the
+      // case told when one is refused for it.
+      ...(deps.aiAutomationRunCase !== undefined ? { aiAutomationRunCase: deps.aiAutomationRunCase } : {}),
+      ...(deps.aiAutomationCaseRefused !== undefined ? { aiAutomationCaseRefused: deps.aiAutomationCaseRefused } : {}),
       ...(deps.connectionStore
         ? {
             connectionSubresourcePathResolver: (connection_name: string) =>
@@ -8177,7 +8433,7 @@ const handleExecuteInner = async (
               emit?.(event);
             },
           }
-        : {}))(deps.auditLog ? createGatewayAuditEmitter(deps.auditLog) : undefined),
+        : {}))(deps.auditLog ? createGatewayAuditEmitter(deps.auditLog, Date.now, deps.ownerWordLedger, deps.runDecisions) : undefined),
       // D-177 catalog-gate session-grant loop — the catalog gate's grant seam
       // (absent ⇒ every catalog `ask` holds exactly as pre-loop).
       ...(catalogSessionGrants ? { catalogSessionGrants } : {}),
@@ -8186,6 +8442,31 @@ const handleExecuteInner = async (
       ...(triggerPreapprovals ? { triggerPreapprovals } : {}),
       // D-348 slice 5 — and the rule for the request a chat run was made for.
       ...(chainRules ? { chainRules } : {}),
+      // D-410 slice 2 — and, in a run nobody watches, the ledger of what each call made or changed.
+      ...(recordLedger ? { recordLedger } : {}),
+      // D-410 slice 8 — and Recued's own ledger of payouts, whoever runs it.
+      ...(deps.payoutLedger ? { payoutLedger: deps.payoutLedger } : {}),
+      // D-410 slice 9 — and whether a run nobody watched made or changed a record, which the owner's lift reads (§3.6).
+      ...(deps.runRecordLedger
+        ? { recordFromUnwatchedRun: (record: LedgerRecordRef) => deps.runRecordLedger!.forRecord(record, 1).length > 0 } : {}),
+      // D-410 slice 9, part 2 — and whether an op's proof stands, which a lift on evidence holds on.
+      ...(deps.opProofs ? { opProven: (ingredient_id: string, operation_id: string, terms_hash: string) =>
+        opProofStands(deps.opProofs!.get(ingredient_id, operation_id), terms_hash) } : {}),
+      // D-410 ruling 16 — and the evidence the owner's own checks vouched with, each piece once.
+      ...(deps.ownerCheckEvidence ? { ownerCheckEvidence: deps.ownerCheckEvidence } : {}),
+      ...(deps.readOwnerCheckSource ? { readOwnerCheckSource: deps.readOwnerCheckSource } : {}),
+      ...(deps.outreachStopListed ? { outreachStopListed: deps.outreachStopListed } : {}),
+      // D-410 ruling 18 — and the AI's second confirmation on a check that vouched.
+      ...(deps.ownerCheckAiConfirm ? { ownerCheckAiConfirm: deps.ownerCheckAiConfirm } : {}),
+      // D-410 ruling 16, part 5c — a colleague's answers, read by the gate. Only a run's: the chat's raw op has none,
+      // so a check that asks a colleague refuses there (`raw-op-dispatch.ts` leaves it out).
+      ...(deps.ownerCheckPersonAsks ? { ownerCheckPersons: {
+        answer: (input: Parameters<NonNullable<ExecuteHandlerDeps['ownerCheckPersonAsks']>['answerFor']>[0]) =>
+          deps.ownerCheckPersonAsks!.answerFor(input),
+      } } : {}),
+      ...(deps.ownerCheckTests ? { ownerCheckTested: (ingredient_id: string, operation_id: string, check_id: string,
+        definition_hash: string) => ownerCheckTestStands(deps.ownerCheckTests!.get(ingredient_id, operation_id, check_id),
+        definition_hash) } : {}),
       // D-339 slice 12a — and the owner's chats' "Allow" for a Body's numbers.
       ...(heldReads ? { heldReads } : {}),
       ...(typeof request.trigger_source === 'string'
@@ -8261,6 +8542,7 @@ const handleExecuteInner = async (
         ? {
             resumeFrom: {
               ...(internal.resume_from.resource_review ? { resource_review: internal.resume_from.resource_review } : {}),
+              ...(internal.resume_from.approval_recovery ? { approval_recovery: true as const } : {}),
               gated_step_id: internal.resume_from.gated_step_id,
               ...(internal.resume_from.execution_phase ? { execution_phase: internal.resume_from.execution_phase } : {}),
               ...(internal.resume_from.trigger_state ? { trigger_state: internal.resume_from.trigger_state } : {}),
@@ -8352,12 +8634,25 @@ const handleExecuteInner = async (
         )
       : { result: await execution };
     let result = executionOutcome.result;
-    // An ancestor deadline is authoritative for this child too. Retain a
-    // non-retryable budget failure rather than the transport-shaped error from
-    // unwinding a cancelled call (notably an exchange carrier in the outbox).
-    // Manual owner stops have their own terminal below and must not be called
-    // budget failures. The host scope admits only those two cancellation causes.
+    if (aiCallOutcome.stop && !ownerSignal.aborted) {
+      result = {
+        ...result,
+        success: false,
+        awaiting_approval: undefined,
+        awaiting_peer: undefined,
+        output: { render: [], sidebar: [] },
+        errors: [
+          aiCallOutcome.stop,
+          ...result.errors.filter(error => error.code !== 'AI_SCHEDULE_CALL_LIMIT_REACHED' && error.code !== 'run_killed'),
+        ],
+      };
+    }
+    // Retain the ancestor's budget failure when unwinding a child call.
+    // An owner stop has its own terminal below.
     if (parentRun?.signal?.aborted && !parentRun.owner_signal?.aborted) {
+      const reason: unknown = parentRun.signal.reason;
+      const aiLimit = reason instanceof LLMError && reason.code === 'AI_SCHEDULE_CALL_LIMIT_REACHED'
+        ? reason : undefined;
       result = {
         ...result,
         success: false,
@@ -8366,11 +8661,11 @@ const handleExecuteInner = async (
         output: { render: [], sidebar: [] },
         errors: [{
           error_id: `${run_id}:parent_budget`,
-          code: 'RECIPE_BUDGET_EXCEEDED',
+          code: aiLimit ? 'AI_SCHEDULE_CALL_LIMIT_REACHED' : 'RECIPE_BUDGET_EXCEEDED',
           severity: 'error',
-          message: 'The parent recipe exceeded its time budget and stopped this run.',
+          message: aiLimit?.message ?? 'The parent recipe exceeded its time budget and stopped this run.',
           source: { recipe_id: recipe.recipe_id, step_id: null, ingredient_slug: null },
-          details: {},
+          details: aiLimit?.details ?? {},
           timestamp: new Date().toISOString(),
           retryable: false,
         }],
@@ -8378,6 +8673,14 @@ const handleExecuteInner = async (
     }
     try { internal.regression_capture?.result(result); }
     catch { /* Capture failures cannot reinterpret a completed live execution. */ }
+    // D-410 slice 11 — the steps its host asked to read (`step_results`), as the run ended.
+    try {
+      const wanted = internal.step_results;
+      if (wanted !== undefined) {
+        wanted.sink(result.steps.filter((log) => wanted.ids.includes(log.id))
+          .map((log) => ({ id: log.id, skipped: log.skipped, result: log.result })));
+      }
+    } catch { /* Reading a run cannot reinterpret it. */ }
     drainingExecution = executionOutcome.drain;
     // D-181 slice 4 / D-259 §7.4 — the instant the engine returns OR the
     // caller-facing await is abandoned, consume the run's KILL
@@ -8488,10 +8791,27 @@ const handleExecuteInner = async (
         }
       } else if (
         result.awaiting_peer?.gated_step_id === internal.resume_from.gated_step_id
+        && result.awaiting_peer.person === undefined
       ) {
         // `core.peer.ask` is terminal for THIS approval once its exchange is
         // handed off. The peer's eventual reply continues under exchange_ref.
         resumedPeerActionPending = true;
+      } else if (
+        result.awaiting_peer?.gated_step_id === internal.resume_from.gated_step_id
+      ) {
+        // D-410 ruling 16, part 5c — the call the owner approved now waits for a colleague's yes (a check they added
+        // while it waited for them). It did not run, and nothing hands it off: their answer continues the run
+        // unapproved, and the gate asks the owner again where the op asks. This approval is spent.
+        await finishResumedGatedActionReceipt(
+          deps.gatedActionStore,
+          internal.gated_action_ref,
+          {
+            status: 'cancelled',
+            status_message: 'It now waits for a colleague\'s yes first, and asks you again after their answer.',
+            result: { waiting_for: 'colleague' },
+            observed: { items: 1, succeeded: 0, failed: 0 },
+          },
+        );
       } else if (
         result.awaiting_approval?.gated_step_id === internal.resume_from.gated_step_id
       ) {
@@ -8855,6 +9175,10 @@ const handleExecuteInner = async (
      * this point and activated only by `recoverPeerAskDelivery` after the
      * awaiting-peer anchor is durably readable. */
     let stagedPeerAsk: PeerAskOutboxRow | undefined;
+    /** D-410 ruling 16, part 5c-2 — the colleague's ask a person hold recorded before its anchor, emailed after it. */
+    let heldPersonAskId: string | undefined;
+    // D-410 ruling 22, slice 1d — and whose yes it is, for the run's caller.
+    let heldPersonWait: { readonly name: string; readonly until: number } | undefined;
     // Owner termination wins over an engine pause observed in the same turn.
     // A killed run is terminal: it must not leave a resumable checkpoint or
     // surface both `run_terminated` and `awaiting_approval` to callers.
@@ -9145,8 +9469,12 @@ const handleExecuteInner = async (
           const browserLabels = heldBrowserValueLabels(browserTarget, heldCall.input);
           const heldValueLabels = browserLabels === undefined ? valueLabels
             : valueLabels === undefined ? browserLabels : { ...valueLabels, ...browserLabels };
+          // D-410 ruling 23, step 23d — the held run of the same automation for an earlier version of the record, which
+          // this run's start replaced: its ask says so.
+          const replacesEarlier = deps.workflowStates !== undefined ? await deps.workflowStates.replacedBy(run_id) : undefined;
           const preflightContext = {
             ...(foreachCover !== undefined ? { foreach_cover: foreachCover } : {}),
+            ...(replacesEarlier !== undefined ? { replaces: replacesEarlier } : {}),
             ...(awaitingApproval.tool_slug !== undefined
               ? { tool_slug: awaitingApproval.tool_slug }
               : {}),
@@ -9348,6 +9676,15 @@ const handleExecuteInner = async (
           const checkpoint: Checkpoint = chainRuleOffer !== undefined
             ? { ...detailed, preflight_context: { ...detailed.preflight_context, chain_rule_offer: chainRuleOffer } }
             : detailed;
+          if (request.recipe === undefined && isOwnerRecipeSource(executionSource)
+            && (checkpoint.execution_phase ?? 'sequential') === 'sequential' && checkpoint.foreach_progress === undefined) {
+            try {
+              const target = approvalRecoveryTarget(deps, checkpoint.approved_target);
+              if (target) checkpoint.approval_recovery_fingerprint = target.fingerprint;
+            } catch {
+              // Recovery is optional. A failed profile read must leave the original hold usable.
+            }
+          }
           if (internal.preapproval_run !== undefined) await deps.preapprovalRuntime!.writeCheckpoint(internal.preapproval_run, checkpoint);
           else if (internal.preapproval_candidate !== undefined) await deps.preapprovalRuntime!.writeCandidateCheckpoint(internal.preapproval_candidate, checkpoint);
           else await deps.checkpointStore.write(checkpoint);
@@ -9874,6 +10211,29 @@ const handleExecuteInner = async (
           else await deps.checkpointStore.write(peerCheckpoint as never);
           checkpointId = peerCheckpoint.checkpoint_id;
 
+          // D-410 ruling 16, part 5c — A CALL HELD FOR A COLLEAGUE'S YES: the same hold, with no conversation and no
+          // delivery plan. Its ask is recorded now, BEFORE the anchor, as a peer question's plan is staged: it is the
+          // durable state their answer lands on, and an anchor without it would be a hold nobody can answer. (Asking
+          // them is 5c-2's, after the anchor, as a question leaves only once its hold is durable.)
+          const peerAsk = awaitingPeer.person === undefined ? awaitingPeer : undefined;
+          if (awaitingPeer.person !== undefined) {
+            if (deps.ownerCheckPersonAsks === undefined) {
+              throw new Error('a check waits for a colleague\'s yes, but this server keeps no record of their answers');
+            }
+            // D-410 ruling 23, step 23f — an earlier version's hold at this step that this run's branch replaced: the
+            // colleague's email says this request replaces it, as the owner's ask does.
+            const replacesEarlier = deps.workflowStates !== undefined ? await deps.workflowStates.replacedBy(run_id) : undefined;
+            const personAsk = deps.ownerCheckPersonAsks.hold({
+              ...awaitingPeer.person,
+              run_id,
+              gated_step_id: awaitingPeer.gated_step_id,
+              checkpoint_id: peerCheckpoint.checkpoint_id,
+              ...(replacesEarlier !== undefined ? { replaces_at: replacesEarlier.at } : {}),
+            });
+            heldPersonAskId = personAsk.ask_id;
+            heldPersonWait = { name: personAsk.name, until: personAsk.expires_at };
+          }
+
           // ── DELIVERY, DEFERRED ────────────────────────────────────────
           //
           // ⛔⛔ THIS RAN INLINE HERE AND THE LIVE DRIVE PROVED IT NEVER LANDED.
@@ -9900,23 +10260,25 @@ const handleExecuteInner = async (
           // post-anchor closure: once this write lands, boot can reconstruct
           // the exact bytes, recipient and carrier the owner approved.
           const outbox = deps.peerAskOutbox;
-          if (outbox !== undefined) {
+          if (peerAsk === undefined) {
+            // A colleague's ask: recorded above, with nothing to deliver from here.
+          } else if (outbox !== undefined) {
             const stage: PeerAskOutboxStageRow = {
-              exchange_ref: awaitingPeer.exchange_ref,
+              exchange_ref: peerAsk.exchange_ref,
               run_id,
-              gated_step_id: awaitingPeer.gated_step_id,
+              gated_step_id: peerAsk.gated_step_id,
               checkpoint_id: peerCheckpoint.checkpoint_id,
               ...(resumedPeerActionPending && internal.gated_action_ref !== undefined
                 ? { action_ref: internal.gated_action_ref }
                 : {}),
-              connection: awaitingPeer.spec.connection,
-              label: awaitingPeer.spec.label,
-              offered: awaitingPeer.spec.options.map((option) => option.id),
-              ...(awaitingPeer.spec.deadline_at !== undefined
-                ? { deadline_at: awaitingPeer.spec.deadline_at }
+              connection: peerAsk.spec.connection,
+              label: peerAsk.spec.label,
+              offered: peerAsk.spec.options.map((option) => option.id),
+              ...(peerAsk.spec.deadline_at !== undefined
+                ? { deadline_at: peerAsk.spec.deadline_at }
                 : {}),
               created_at: Date.now(),
-              delivery: buildPeerAskDeliveryPlan(deps, awaitingPeer.spec),
+              delivery: buildPeerAskDeliveryPlan(deps, peerAsk.spec),
             };
             try {
               outbox.stage(stage);
@@ -9999,7 +10361,7 @@ const handleExecuteInner = async (
             // immortal hold which boot has no row with which to repair it.
             const at = Date.now();
             const outcome = {
-              exchange_ref: awaitingPeer.exchange_ref,
+              exchange_ref: peerAsk.exchange_ref,
               status: 'failed',
               reason: 'peer_outbox_unavailable',
             } as const;
@@ -10050,13 +10412,18 @@ const handleExecuteInner = async (
             stagedPeerAsk = undefined;
           }
           if (strandedCheckpointId !== undefined) {
+            if (awaitingPeer.person !== undefined) {
+              try { deps.ownerCheckPersonAsks?.cancelForCheckpoint(strandedCheckpointId); } catch { /* it expires */ }
+            }
             try { await deps.checkpointStore.delete(strandedCheckpointId); } catch { /* retention */ }
           }
           pauseFailureError = buildPauseFailureError(
             recipe.recipe_id,
             awaitingPeer.gated_step_id,
             'CHECKPOINT_WRITE_FAILED',
-            'a peer ask paused the run but its checkpoint could not be persisted: '
+            (awaitingPeer.person !== undefined
+              ? 'a check paused the run for a colleague\'s yes but the hold could not be persisted: '
+              : 'a peer ask paused the run but its checkpoint could not be persisted: ')
               + (e instanceof Error ? e.message : String(e)),
           );
         }
@@ -10152,7 +10519,7 @@ const handleExecuteInner = async (
     // see `audit-exemption.ts`, whose `false` branches ARE the safety.
     // ⚠ Deliberately NOT applied to the policy-deny anchor further down: a refusal
     // is precisely the control-plane event the trail exists for.
-    const auditExemptRender = runIsAuditExemptRender({
+    const auditExemptRender = internal.retainRunAudit !== true && runIsAuditExemptRender({
       source: executionSource,
       trigger_source: request.trigger_source,
       commit_status: anchorCommitStatus,
@@ -10471,6 +10838,19 @@ const handleExecuteInner = async (
         // its answer is durable.
         if (entry.commit_status === 'awaiting_peer') {
           const publish = async () => {
+            // D-410 ruling 16, part 5c-2 — a colleague's ask, recorded before the anchor, is emailed only now that the
+            // hold its answer continues is durable. Best effort: the sweep tries again what this could not send.
+            if (result.awaiting_peer?.person !== undefined) {
+              if (heldPersonAskId !== undefined && deps.deliverOwnerCheckPersonAsk !== undefined) {
+                try { await deps.deliverOwnerCheckPersonAsk(heldPersonAskId); } catch (error) {
+                  console.warn(`[owner-check-person] emailing ask ${heldPersonAskId} failed; the sweep tries again: `
+                    + (error instanceof Error ? error.message : String(error)));
+                }
+              }
+              return;
+            }
+            // The peer conversation the resumed approval handed its call to, when it did.
+            const handoffRef = result.awaiting_peer?.exchange_ref;
             const delivery = await deliverPeerAskAfterAnchor?.() ?? {
               kind: 'in_doubt' as const,
               status_message: 'The approved question is held, but no peer-delivery attempt was available.',
@@ -10494,7 +10874,7 @@ const handleExecuteInner = async (
               pauseFailureError = terminal.errors?.[0];
               checkpointId = undefined;
             }
-          } else if (resumedPeerActionPending && result.awaiting_peer !== undefined) {
+          } else if (resumedPeerActionPending && handoffRef !== undefined) {
             await updateGatedActionReceipt(
               deps.gatedActionStore,
               internal.gated_action_ref,
@@ -10512,7 +10892,7 @@ const handleExecuteInner = async (
                   ? {
                       handoff: {
                         kind: 'peer_exchange' as const,
-                        ref: result.awaiting_peer!.exchange_ref,
+                        ref: handoffRef,
                       },
                     }
                   : {}),
@@ -10683,6 +11063,10 @@ const handleExecuteInner = async (
           const unsentCheckpointId = checkpointId;
           checkpointId = undefined;
           peerHoldPersistenceError = e;
+          // D-410 ruling 16, part 5c — and a colleague's ask recorded for it: no hold, nothing for them to answer.
+          if (result.awaiting_peer.person !== undefined) {
+            try { deps.ownerCheckPersonAsks?.cancelForCheckpoint(unsentCheckpointId); } catch { /* it expires */ }
+          }
           try {
             await deps.checkpointStore?.delete(unsentCheckpointId);
           } catch (cleanupError) {
@@ -10806,6 +11190,15 @@ const handleExecuteInner = async (
     }
     if (!result.trigger_skipped && !isDurablyPaused) {
       const terminalSuccess = result.success && !pauseFailureError;
+      // D-410 ruling 23, step 23a — the run's exit, and why: kept when something of the owner's decided it, and carried
+      // by its run-outcome event below.
+      const exitError = pauseFailureError ?? result.errors[0];
+      const exitReason = endRun(deps.runDecisions, {
+        run_id, recipe_id: recipe.recipe_id, dish_id, ran: terminalSuccess,
+        failedStepId: terminalSuccess ? null : exitError?.source?.step_id ?? null,
+      });
+      // D-410 ruling 23, step 23c — and its knot's end, before its outcome starts the next: its workflow is checked.
+      void deps.workflowStates?.knotEnded(run_id, exitReason);
       emitExecution(deps.eventBus, {
         recipe_id: recipe.recipe_id,
         run_id: lifecycle_run_id,
@@ -10833,6 +11226,9 @@ const handleExecuteInner = async (
           duration_ms: result.duration_ms,
           ...(terminalSuccess || !firstError ? {} : { error: firstError.message }),
           ...(origin_trigger_id !== undefined ? { origin_trigger_id } : {}),
+          reason: exitReason,
+          // D-410 ruling 23, step 23b — the workflow it is a knot of, which the knot it starts joins.
+          workflow: workflowOfRun(deps.workflows, run_id),
         });
       }
     }
@@ -10928,9 +11324,13 @@ const handleExecuteInner = async (
     const ownerAutomation = executionSource !== undefined
       && (executionSource.channel === 'schedule' || executionSource.channel === 'reactive')
       && executionSourceContractId(executionSource) === undefined;
-    const runNeeds = (connectionChoiceOwner || ownerAutomation) && result.errors.length > 0
+    // D-410 slice 1c — the items a `foreach` refused at their record reach no error, and the run still succeeds: each
+    // is a need too, with its record (§8, §17.1).
+    const refusedItems = deriveRunYield(result.steps).refusals ?? [];
+    const runNeeds = (connectionChoiceOwner || ownerAutomation) && (result.errors.length > 0 || refusedItems.length > 0)
       ? runNeedsOf({
         errors: result.errors,
+        ...(refusedItems.length > 0 ? { refusals: refusedItems } : {}),
         recipe,
         slots: runSlots,
         used: withFollowedCalls(connectionsUsed, followedCalls),
@@ -10994,6 +11394,9 @@ const handleExecuteInner = async (
       // decided the run was paused at all, so the flag and the predicate cannot
       // disagree about the same run.
       ...(durablePauseMarker ?? {}),
+      // D-410 ruling 22, slice 1d — a colleague's yes it waits for: the chat says whose, never that it failed.
+      ...(durablePauseMarker !== undefined && 'awaiting_peer' in durablePauseMarker && heldPersonWait !== undefined
+        ? { waiting_for_colleague: heldPersonWait } : {}),
       ...(result.awaiting_approval !== undefined
         && durablePauseMarker !== undefined
         && heldActionReceiptRef !== undefined
@@ -11050,10 +11453,14 @@ const handleExecuteInner = async (
     // D-402 slice A1 — how the call ended, and its steps' results, for the request's plan. The
     // response leaves `result` out (it can be megabytes); the plan keeps it, bounded.
     try {
-      const failed = (response.errors[0] as { code?: unknown } | null | undefined)?.code;
+      const error = response.errors[0] as ExecutionResult['errors'][number] | undefined;
+      const failed = error?.code;
+      const browserFailure = error?.source?.ingredient_slug === 'dom-act'
+        ? readBrowserFailure({ code: failed, browser_failure: { slug: 'dom-act', details: error.details } }) : undefined;
       flowRecorder.finishCall(run_id, {
         outcome: response.success ? 'done' : durablePauseMarker !== undefined ? 'held' : 'failed',
         ...(typeof failed === 'string' ? { error_code: failed } : {}),
+        ...(browserFailure?.slug === 'dom-act' ? { browser_failure: browserFailure.details } : {}),
         steps: result.steps.map((step) => ({ id: step.id, result: step.result })),
       });
     } catch { /* the plan is a record; it never fails a run */ }
@@ -11274,8 +11681,13 @@ const handlePolicyGateDenial = async (args: {
       at: Date.now(),
       error: summary,
       ...(origin_trigger_id !== undefined ? { origin_trigger_id } : {}),
+      // D-410 ruling 23, step 23a — the contract's policy, before any held action: no decision of the owner's.
+      reason: 'failed',
+      workflow: workflowOfRun(deps.workflows, run_id),
     });
   }
+  // D-410 ruling 23, step 23c — refused before it ran, its knot ended all the same.
+  void deps.workflowStates?.knotEnded(run_id, 'failed');
 
   let auditAnchorWritten = false;
   if (deps.auditLog) {
@@ -11393,7 +11805,7 @@ const ensureRecipeInsightId = (
 // Handler slice — composeHandlers factory
 // ────────────────────────────────────────────────────────────────
 
-export type ExecuteMethods = 'execute' | 'recipe.focus_blocks.preview';
+export type ExecuteMethods = 'execute' | 'recipe.focus_blocks.preview' | 'mail.compose.draft';
 
 /** D-153 P2.C — build the `ExecuteRequest` for an rpc `execute` call.
  *  Pure shape construction over (rpc args, connected client) so tests
@@ -11405,6 +11817,7 @@ const buildRpcExecuteRequest = (
   client: WsClient,
 ): ExecuteRequest => ({
   recipe_id: args.recipe_id as string | undefined,
+  expected_recipe_hash: args.expected_recipe_hash as string | undefined,
   recipe: args.recipe,
   config: args.config as Record<string, unknown> | undefined,
   invocation: args.invocation as ExecuteRequest['invocation'],
@@ -11457,7 +11870,14 @@ export const handleRpcExecute = async (
   client: WsClient,
   internal: InternalExecuteOverrides = {},
 ): Promise<ServerExecuteResponse> => {
-  const response = await handleExecute(deps, buildRpcExecuteRequest(args, client),internal);
+  const request = buildRpcExecuteRequest(args, client);
+  if (request.recipe_id === SEND_COMPOSED_MAIL_RECIPE_ID
+    && client.instance_id && client.client_kind === 'webclient' && isBookingWaitlistOfferMailReference(request.config?.reconciliation_id)) {
+    const waitlist = deps.getBookingWaitlist?.();
+    if (!waitlist) throw new RpcError('booking_offer_email_refused', 'Appointment offer validation is unavailable. Try again from the waitlist.', 503);
+    await waitlist.guardSend(normalizeMailSend(request.config));
+  }
+  const response = await handleExecute(deps, request, internal);
   return withRecipeRunFacts(response, deps.auditLog);
 };
 
@@ -11467,7 +11887,7 @@ export const makeExecuteHandlers = (
 ): HandlerSlice<ServerRpcRegistry, ExecuteMethods, WsClient> | undefined => {
   if (!deps) return undefined;
   return {
-    methods: ['execute', 'recipe.focus_blocks.preview'],
+    methods: ['execute', 'recipe.focus_blocks.preview', 'mail.compose.draft'],
     handlers: {
       'recipe.focus_blocks.preview': async (args, client) => {
         if (!client.instance_id || client.client_kind !== 'webclient') {
@@ -11495,6 +11915,19 @@ export const makeExecuteHandlers = (
           if (reads.length !== 1 || !read || !('ingredient' in read) || read.ingredient !== 'calendar-list'
             || !input || typeof input !== 'object' || !('slug' in input) || input.slug !== '{{config.calendar_slug}}') throw changed();
         } });
+      },
+      'mail.compose.draft': async (args, client) => {
+        if (!client.instance_id || client.client_kind !== 'webclient') {
+          throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        }
+        if (!isMailComposeModelSlot(args?.model_slot) || !args.config || typeof args.config !== 'object' || Array.isArray(args.config)) {
+          throw new RpcError('bad_request', 'Choose a configured model slot and supply the draft details.', 400);
+        }
+        return handleRpcExecute(deps, {
+          recipe_id: DRAFT_COMPOSED_MAIL_RECIPE_ID,
+          config: { ...args.config, model_slot: args.model_slot },
+          trigger_source: 'manual',
+        }, client);
       },
       'execute': async (args, client) => {
         if (args.mail_follow_up === undefined) return handleRpcExecute(deps, args, client);

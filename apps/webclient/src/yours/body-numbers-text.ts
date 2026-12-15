@@ -10,13 +10,28 @@
  *  A table, a row a day and a column a reading: compact for the owner to check and for a model to
  *  read, and each value keeps its unit ("7 h 05", "52 bpm"). A day a reading has no value shows "—";
  *  a reading with no value in the window is left out. */
-import type { BodyChatRequest, YoursReadingStale, YoursReadingTrend } from '@recued/contracts';
+import { BODY_MEASURE_FIELDS, totalRecord, type BodyChatAbout, type BodyChatRequest, type YoursReadingStale, type YoursReadingTrend } from '@recued/contracts';
 import { assetFieldName, nameInSentence, readingDayDate, readingSpanWords, readingTrendWords, readingValueWords } from './reading-words.js';
 import { goalAskWords, rangeAskWords } from './body-goal-words.js';
 import { trendNumber } from './reading-sparkline.js';
 
 export const BODY_NUMBERS_DAYS = [7, 14, 30] as const;
 export type BodyNumbersDays = (typeof BODY_NUMBERS_DAYS)[number];
+
+/** The first time the form opens, leave changed readings and ranges due for review unticked.
+ *  BMI follows the weight until the owner enters a new one. */
+export const bodyNumbersDefaults = (
+  stale: readonly Pick<YoursReadingStale, 'field'>[],
+  ranges: readonly { due: boolean }[],
+): Record<BodyChatAbout, boolean> => {
+  const current = (field: string) => !stale.some(row => row.field === field);
+  const weight = current('weight');
+  return {
+    age: true, height: current('height'), weight, bmi: weight, gender: true,
+    ...totalRecord(BODY_MEASURE_FIELDS, current),
+    goals: true, ranges: !ranges.some(range => range.due),
+  };
+};
 
 /** Slice 14 — a reading that has probably changed since it was measured: said beside it, with the weight
  *  it was taken at when that is why. */

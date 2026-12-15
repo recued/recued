@@ -1,6 +1,6 @@
 /** Browser transport fixture for the Records entry point. CSV interpretation,
  * dry-run rollback and duplicate identity use the existing real-store tests. */
-import type { RecordsNamespaceView, ServerRecipeListEntry, SpreadsheetImportDeclaration } from '@recued/contracts';
+import type { RecordsImportUndoReview, RecordsImportUndoSummary, RecordsNamespaceView, ServerRecipeListEntry, SpreadsheetImportDeclaration } from '@recued/contracts';
 
 /** The bank-statement import as a current server lists it: the recipe without its steps, and the
  * `spreadsheet_import` the server works out from them (`recipe-list-handler.ts`). Written out
@@ -51,6 +51,37 @@ export const recordsImportReply = (method: string, raw: unknown): { result?: unk
   if (new URLSearchParams(location.search).get('records_import') !== '1') return null;
   const args = (raw ?? {}) as Record<string, unknown>;
   const imported = sessionStorage.getItem('recued-test-records-imported') === '1';
+  const undoEnabled = new URLSearchParams(location.search).get('records_import_undo') === '1';
+  const undone = sessionStorage.getItem('recued-test-records-import-undone') === '1';
+  const changed = sessionStorage.getItem('recued-test-records-import-undo-changed') === '1';
+  const undoReceiptId = '8cf3c8f0-5a9b-46b0-bb73-647997a2d12c';
+  const undoSummary: RecordsImportUndoSummary = {
+    receipt_id: undoReceiptId, entity: 'line', started_at: Date.UTC(2026, 11, 2),
+    retained_until: Date.UTC(2027, 0, 1), changed_rows: 2, status: undone ? 'applied' : 'ready',
+    ...(undone ? { result: { restored: 1, removed: 0, kept: 1 } } : {}),
+  };
+  const selectedOwner = (args.owner as { publisher?: string })?.publisher === 'recued-core';
+  if (method === 'records.import_undo.latest') return {
+    result: undoEnabled && imported && selectedOwner && (args.run_id === undefined || args.run_id === 'fixture-import') ? undoSummary : null,
+  };
+  if (undoEnabled && args.receipt_id === undoReceiptId && selectedOwner) {
+    if (method === 'records.import_undo.review') return { result: {
+      summary: undoSummary, revision: (changed ? 'b' : 'a').repeat(64), next_offset: null,
+      counts: { restored: 1, removed: changed ? 0 : 1, kept: changed ? 1 : 0 },
+      rows: [{ id: 'existing-line', label: 'Tea', action: 'restore', fields: [
+        { field: 'amount', previous: { text: '12' }, current: { text: '13' } },
+      ] }, changed ? { id: 'imported-line', label: 'Coffee', action: 'keep', reason: 'referenced' }
+        : { id: 'imported-line', label: 'Coffee', action: 'remove' }],
+    } satisfies RecordsImportUndoReview };
+    if (method === 'records.import_undo.apply') {
+      if (!changed || args.revision !== 'b'.repeat(64)) {
+        sessionStorage.setItem('recued-test-records-import-undo-changed', '1');
+        return { error: { code: 'resource_changed', message: 'The import or its records changed. Review undo again.' } };
+      }
+      sessionStorage.setItem('recued-test-records-import-undone', '1');
+      return { result: { ...undoSummary, status: 'applied', result: { restored: 1, removed: 0, kept: 1 } } };
+    }
+  }
   const namespace: RecordsNamespaceView = {
     owner: { publisher: 'recued-core', pack_slug: 'statement-import' }, display_name: 'Statement import',
     state: { state: 'ready', version: 1, storage_schema_hash: 'a'.repeat(64), declaration_hash: 'b'.repeat(64) },
@@ -76,7 +107,9 @@ export const recordsImportReply = (method: string, raw: unknown): { result?: unk
   if (method === 'records.changes.list') return { result: { changes: [], has_more: false } };
   if (method === 'records.search') return { result: { records: imported && (args.owner as { publisher?: string })?.publisher === 'recued-core'
     ? [{ id: 'imported-line', description: 'Coffee', amount: -3.5,
-      _record: { entity: 'line', version: 1, revision: 1, created_at: 1, updated_at: 1 } }] : [] } };
+      _record: { entity: 'line', version: 1, revision: 1, created_at: 1, updated_at: 1 } },
+      ...(undoEnabled ? [{ id: 'existing-line', description: 'Tea', amount: undone ? 12 : 13,
+        _record: { entity: 'line', version: 1, revision: undone ? 2 : 1, created_at: 1, updated_at: 1 } }] : [])] : [] } };
   if (method === 'recipe.list') return { result: { recipes: [entry,
     { ...entry, recipe_id: 'unrelated-import', publisher_id: 'other-publisher' }] satisfies ServerRecipeListEntry[] } };
   if (method === 'dishes.list') return { result: { dishes: JSON.parse(sessionStorage.getItem('recued-test-records-import-dishes') ?? '[]') } };
@@ -97,6 +130,7 @@ export const recordsImportReply = (method: string, raw: unknown): { result?: unk
     const preview = (args.config as Record<string, unknown>).check_first === true;
     if (!preview) sessionStorage.setItem('recued-test-records-imported', '1');
     return { result: { recipe_id: bankRecipe.recipe_id, recipe_hash: entry.recipe_hash, success: true,
+      ...(undoEnabled && !preview ? { run_id: 'fixture-import' } : {}),
       output: { render: [{ type: 'summary', source: 'step.card', data: { fields: [
         { label: 'What happened', value: preview ? 'Check only — nothing recorded' : 'Import finished' },
         { label: 'Lines in this file', value: 1 }, { label: preview ? 'Would record' : 'Recorded', value: imported ? 0 : 1 },

@@ -128,7 +128,9 @@ export const LIST_PREVIEW_OPEN_ATTR = 'data-recued-list-preview-open';
 
 export interface ListPreviewMount {
   readonly element: HTMLElement;
+  readonly actions: HTMLElement;
   open(content: ListPreviewContent, opener?: HTMLElement | null): void;
+  update(content: ListPreviewContent): void;
   /** Hide the preview and optionally hand focus and scroll back to its list. */
   close(restore?: boolean): void;
   activeId(): string | null;
@@ -141,9 +143,11 @@ export const mountListPreview = (opts: {
   readonly host: HTMLElement;
   readonly document?: Document;
   readonly scrollRoot?: HTMLElement;
-  readonly onOpen: (id: string) => void;
+  /** The default action closes the preview and opens a detail. Omit it to
+   *  provide controls that work inside the preview. */
+  readonly onOpen?: (id: string) => void;
   /** Called after hiding when the host owns a layout-dependent return position. */
-  readonly restoreOnClose?: () => void;
+  readonly restoreOnClose?: (id: string) => void;
 }): ListPreviewMount => {
   const doc = opts.document ?? (globalThis as { document?: Document }).document;
   if (doc === undefined) {
@@ -193,7 +197,7 @@ export const mountListPreview = (opts: {
   open.type = 'button';
   open.setAttribute(LIST_PREVIEW_OPEN_ATTR, '');
   open.className = 'list-preview-open';
-  footer.appendChild(open);
+  if (opts.onOpen !== undefined) footer.appendChild(open);
 
   root.appendChild(header);
   root.appendChild(summary);
@@ -212,6 +216,7 @@ export const mountListPreview = (opts: {
 
   const dismiss = (restore: boolean): void => {
     if (active === null) return;
+    const id = active.id;
     const target = returnTarget;
     const scroll = returnScroll;
     active = null;
@@ -220,7 +225,7 @@ export const mountListPreview = (opts: {
     root.hidden = true;
     root.removeAttribute?.('data-id');
     if (!restore) return;
-    if (opts.restoreOnClose) opts.restoreOnClose();
+    if (opts.restoreOnClose) opts.restoreOnClose(id);
     else {
       restoreListScroll(opts.scrollRoot ?? opts.host, scroll);
       focusListTarget(target);
@@ -232,10 +237,10 @@ export const mountListPreview = (opts: {
     const id = active?.id;
     if (id === undefined) return;
     dismiss(false);
-    opts.onOpen(id);
+    opts.onOpen?.(id);
   });
   const onKeyDown = (event: Event): void => {
-    if ((event as KeyboardEvent).key !== 'Escape' || active === null) return;
+    if (event.defaultPrevented || (event as KeyboardEvent).key !== 'Escape' || active === null) return;
     (event as KeyboardEvent).preventDefault();
     dismiss(true);
   };
@@ -243,36 +248,47 @@ export const mountListPreview = (opts: {
     addEventListener?: (type: string, listener: (event: Event) => void) => void;
     removeEventListener?: (type: string, listener: (event: Event) => void) => void;
   };
-  eventDocument.addEventListener?.('keydown', onKeyDown);
+  // In-place actions can open their own modal. An Escape inside that modal
+  // belongs to the modal, while Escape inside this preview closes the preview.
+  const keyTarget = opts.onOpen === undefined ? root : eventDocument;
+  keyTarget.addEventListener?.('keydown', onKeyDown);
+
+  const paint = (content: ListPreviewContent): void => {
+    active = content;
+    root.setAttribute('data-id', content.id);
+    eyebrow.textContent = content.eyebrow ?? 'Preview';
+    eyebrow.hidden = content.eyebrow === '';
+    title.textContent = content.title;
+    summary.textContent = content.summary ?? '';
+    summary.hidden = content.summary === undefined || content.summary === '';
+    if (summary.hidden) root.removeAttribute('aria-describedby');
+    else root.setAttribute('aria-describedby', summaryId);
+    clearFacts();
+    for (const fact of content.facts ?? []) {
+      const term = doc.createElement('dt');
+      term.textContent = fact.label;
+      const value = doc.createElement('dd');
+      value.textContent = fact.value;
+      facts.appendChild(term);
+      facts.appendChild(value);
+    }
+    facts.hidden = (content.facts?.length ?? 0) === 0;
+    open.textContent = content.primaryLabel ?? 'Open details';
+  };
 
   return {
     element: root,
+    actions: footer,
     open: (content, opener = null) => {
       if (disposed) return;
-      active = content;
       returnTarget = opener;
       returnScroll = readListScroll(opts.scrollRoot ?? opts.host);
-      root.setAttribute('data-id', content.id);
-      eyebrow.textContent = content.eyebrow ?? 'Preview';
-      eyebrow.hidden = content.eyebrow === '';
-      title.textContent = content.title;
-      summary.textContent = content.summary ?? '';
-      summary.hidden = content.summary === undefined || content.summary === '';
-      if (summary.hidden) root.removeAttribute('aria-describedby');
-      else root.setAttribute('aria-describedby', summaryId);
-      clearFacts();
-      for (const fact of content.facts ?? []) {
-        const term = doc.createElement('dt');
-        term.textContent = fact.label;
-        const value = doc.createElement('dd');
-        value.textContent = fact.value;
-        facts.appendChild(term);
-        facts.appendChild(value);
-      }
-      facts.hidden = (content.facts?.length ?? 0) === 0;
-      open.textContent = content.primaryLabel ?? 'Open details';
+      paint(content);
       root.hidden = false;
       focusListTarget(close);
+    },
+    update: (content) => {
+      if (active?.id === content.id) paint(content);
     },
     close: (restore = true) => dismiss(restore),
     activeId: () => active?.id ?? null,
@@ -280,7 +296,7 @@ export const mountListPreview = (opts: {
       if (disposed) return;
       disposed = true;
       active = null;
-      eventDocument.removeEventListener?.('keydown', onKeyDown);
+      keyTarget.removeEventListener?.('keydown', onKeyDown);
       root.remove();
     },
   };

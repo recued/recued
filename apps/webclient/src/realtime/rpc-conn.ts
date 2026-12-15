@@ -211,6 +211,7 @@ interface WebclientPending extends PendingEntry {
   slot: number;
   /** How many times the server refused it `rpc_overloaded`. */
   refusals: number;
+  manualRetry: boolean;
   envelope: WebclientRpcRequestEnvelope;
 }
 
@@ -320,7 +321,7 @@ export const createWebclientRpcConn = <R extends RpcRegistry = ServerRpcRegistry
     // `WebclientReauthRequiredError`; we catch + reject the pending
     // entry with a typed `RpcError` so callers can switch on
     // `code === 'webclient_reauth_required'`.
-    const dispatch = options.nonReplayMethods?.has(entry.method)
+    const dispatch = entry.manualRetry || options.nonReplayMethods?.has(entry.method)
       ? options.ws.send(entry.envelope, { queue: false })
       : options.ws.send(entry.envelope);
     void dispatch.catch((err: unknown) => {
@@ -331,14 +332,16 @@ export const createWebclientRpcConn = <R extends RpcRegistry = ServerRpcRegistry
     });
   };
 
-  // Send waiting calls, oldest first, while the socket they would reach has
-  // a free slot.
-  const pump = (): void => {
-    const slot = socketNow();
-    let out = 0;
+  const countOut = (slot: number): number => {
+    let count = 0;
     for (const entry of pending.values()) {
-      if (entry.stage === 'out' && entry.slot === slot) out += 1;
+      if (entry.stage === 'out' && entry.slot === slot) count += 1;
     }
+    return count;
+  };
+  // Send waiting calls in order while their socket has a free slot.
+  const pump = (): void => {
+    let out = countOut(socketNow());
     for (const entry of pending.values()) {
       if (out >= maxInFlight) return;
       if (entry.stage !== 'waiting') continue;
@@ -356,7 +359,7 @@ export const createWebclientRpcConn = <R extends RpcRegistry = ServerRpcRegistry
     if (!isRpcResultEnvelope(message)) return;
     const entry = pending.get(message.request_id);
     if (!entry) return; // late reply (timed out / aborted) — drop silently
-    if (message.error?.code === 'rpc_overloaded' && entry.stage === 'out') {
+    if (message.error?.code === 'rpc_overloaded' && entry.stage === 'out' && !entry.manualRetry) {
       // The server refused it before running it, so sending it again is safe
       // for any method, a write included. It waits, then takes its turn in
       // call order, ahead of calls made after it.
@@ -488,6 +491,10 @@ export const createWebclientRpcConn = <R extends RpcRegistry = ServerRpcRegistry
         ),
       );
     }
+    const manualRetry = opts?.replay === false;
+    if (manualRetry && options.ws.state() === 'connected' && countOut(socketNow()) >= maxInFlight) {
+      return Promise.reject(new RpcError('rpc_overloaded', 'The connection is busy. Try again in a moment.', undefined, method));
+    }
     const args = (payload as Record<string, unknown> | undefined) ?? {};
     const requestId = mintId();
     const timeoutMs = opts?.timeout ?? defaultTimeoutMs;
@@ -562,13 +569,14 @@ export const createWebclientRpcConn = <R extends RpcRegistry = ServerRpcRegistry
         opts.signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      pending.set(requestId, {
+      const entry: WebclientPending = {
         method,
         id: requestId,
         sent: false,
         stage: 'waiting',
         slot: 0,
         refusals: 0,
+        manualRetry,
         envelope: {
           type: 'rpc',
           request_id: requestId,
@@ -584,10 +592,11 @@ export const createWebclientRpcConn = <R extends RpcRegistry = ServerRpcRegistry
           reject(err);
         },
         timeout: timer,
-      });
-      // Goes out at once when its socket has a free slot (the usual case),
-      // else waits its turn behind earlier calls.
-      pump();
+      };
+      pending.set(requestId, entry);
+      // A manual retry call never waits for a later socket or a free slot.
+      if (manualRetry) handOff(entry);
+      else pump();
     });
   }) as unknown as Conn<R>;
 

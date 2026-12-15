@@ -74,7 +74,7 @@ describe('multiple-account access review', () => {
   it('requires one review and explicit Run, with fresh API and chosen-file inputs', async () => {
     const f = fixture(); await f.panel.open(); f.select(a); f.select(b); f.action('review').click(); await f.panel.whenLoaded();
     expect(f.requests('authentication_access_preview')).toHaveLength(2); expect(f.requests('authentication_access_run')).toHaveLength(0);
-    expect(f.doc.activeElement).toBe(f.action('run'));
+    expect(f.doc.activeElement).toBe(f.action('summary'));
     const input = f.root.querySelector('[data-bulk-access-url="' + api + '"]')!; expect(input.value).toBe(''); input.value = 'https://sheets.googleapis.com/v4/spreadsheets/chosen'; input.fire('input');
     expect(f.requests('file_authentication_files')).toHaveLength(0); f.action('file-' + files).click(); await Promise.resolve(); await Promise.resolve();
     const choice = f.root.querySelector('[data-file-download-picker-choice="chosen"]')!; expect(choice).not.toBeNull(); choice.checked = true; choice.fire('change');
@@ -173,7 +173,7 @@ describe('bulk saved-read recheck UI', () => {
     f.action('recheck-results').click(); await f.panel.whenLoaded(); expect(f.root.textContent).toContain('Recheck saved reads');
     expect(f.root.textContent).toContain('2 selected.'); expect(f.requests('authentication_access_run')).toHaveLength(2);
     f.action('review').click(); await f.panel.whenLoaded(); expect(f.requests('authentication_access_run')).toHaveLength(2);
-    expect(f.doc.activeElement).toBe(f.action('run')); expect(f.root.textContent).toContain('Earlier saved check');
+    expect(f.doc.activeElement).toBe(f.action('summary')); expect(f.root.textContent).toContain('Earlier saved check');
     const input = f.root.querySelector('[data-bulk-access-url="' + api + '"]')!; expect(input.value).toBe('');
     input.value = 'https://sheets.googleapis.com/v4/fresh'; input.fire('input');
     f.action('file-' + files).click(); await Promise.resolve(); await Promise.resolve();

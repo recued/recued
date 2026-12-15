@@ -47,6 +47,7 @@ export const savedViewSettingsSummary = (definition: SavedDataViewDefinition): s
     parts.push(filters.length ? `Filters: ${filters.join('; ')}` : 'No field filters');
     const sort = definition.sort ?? 'id';
     parts.push(`Sort: ${sort.startsWith('-') ? `${sort.slice(1)} descending` : `${sort} ascending`}`);
+    if (definition.group_by) parts.push(`Grouped by ${definition.group_by}`);
   }
   if (definition.tab === 'memory') parts.push(({ all: 'All origins', user_self: 'You', contracted_user: 'Agents', system: 'System' })[definition.origin]);
   return parts.join(' · ');

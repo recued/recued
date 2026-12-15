@@ -38,11 +38,9 @@
  *  the `recipe_refs` catalog drop (2026-07-23), which is why this is
  *  spelled out.
  *
- *  DD#2 — `/v1/*` + `/ws*` are never cached. The webclient stores ZERO
- *  durable application state per spec § A.4.1 — caching the rpc /
- *  broadcast surfaces would create exactly the durable state the spec
- *  forbids. Network failures on those routes are user-visible (the
- *  ws-client surfaces them via state) and that's correct.
+ *  DD#2 — `/v1/*` + `/ws*` are never cached. Network failures on those
+ *  routes are user-visible through the ws-client. A file explicitly shared
+ *  to Recued goes into the local review draft store, outside the shell cache.
  *
  *  DD#3 — The SW does not intercept cross-origin requests. The
  *  webclient is hosted at `app.recued.com` and connects to user-paired
@@ -113,7 +111,10 @@ const CACHE_PREFIX = 'webclient-';
 // opens. Writing this as `` `${CACHE_PREFIX}v9` `` reddens that test rather than
 // drifting silently, which is the behaviour you want; it just means the prefix
 // relationship is asserted separately instead of expressed here.
-const CACHE_NAME = 'webclient-shell-v120';
+importScripts('./share-target-receiver.js');
+
+const CACHE_NAME = 'webclient-shell-v137';
+const SHARE_TARGET_URL = new URL('share-file', self.registration.scope).href;
 
 /** Pre-cache list — the app shell. Network-only for everything else.
  *  Adding a new shell asset requires an entry here + a `CACHE_NAME`
@@ -122,6 +123,8 @@ const SHELL_URLS = [
   './',
   './index.html',
   './manifest.webmanifest',
+  './icons/recued-192.png',
+  './icons/recued-512.png',
   // D-174 — the shell now <link>s the shared design tokens (render-blocking);
   // precache them so an offline launch isn't unstyled.
   './tokens.css',
@@ -208,6 +211,10 @@ self.addEventListener('fetch', (event) => {
   // DD#3 — same-origin only.
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  if (req.method === 'POST' && req.mode === 'navigate' && url.href === SHARE_TARGET_URL) {
+    event.respondWith(RecuedShareTarget.receive(req, self.registration.scope));
+    return;
+  }
   // DD#2 — never cache bearer/rpc/ws surfaces.
   if (shouldNeverCache(url)) return;
   // Only GETs are cacheable.

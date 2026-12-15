@@ -1,6 +1,6 @@
 import { currentResourceReview, resourceReviewHash, withResourceReview } from '../resource-review.js';
 import { recordLocalMutation, withLocalMutationScope } from '../local-mutation-context.js';
-import { afterLocalCommit } from '../local-transaction.js';
+import { afterLocalCommit, commitLocalTransaction } from '../local-transaction.js';
 import type { LocalUpdateInverse } from '../local-update-undo-context.js';
 import {
   csvCell as sharedCsvCell,
@@ -29,6 +29,7 @@ import {
   RECORDS_MAX_PAGE_SIZE,
   RECORDS_MAX_PREDICATES,
   RECORDS_MAX_BATCH_OPS,
+  RECORDS_RECIPE_BATCH_MAX,
   RECORDS_MAX_QUERY_ROWS,
   RECORDS_MAX_ROW_BYTES,
   RECORDS_MAX_TEXT_BYTES,
@@ -38,6 +39,7 @@ import {
   RECORDS_IMPORT_SAMPLE_LIMIT,
   RecordsContractError,
   isRecordsExecutionBinding,
+  isRecordsRowIncarnation,
   type RecordsErrorCode,
   type RecordsImportFailure,
   type RecordsImportPreviewRow,
@@ -47,11 +49,13 @@ import {
   type IngredientManifest,
   type RecipeDefinition,
   type RecordsAuthorBinding,
+  type RecordsChange,
   type RecordsChangeFeed,
   type RecordsChangeQuery,
   type RecordsCsvExportEnvelope,
   type RecordsEventPointer,
   type RecordsExportEnvelope,
+  type RecordsAction,
   type RecordsExecutionBinding,
   type RecordsExecutionCall,
   type ReviewedResource,
@@ -59,28 +63,53 @@ import {
   type RecordsFieldKind,
   createRecordsAggregator,
   createRecordsGroupedAggregator,
+  isRecordsViewGroupField,
   validateRecordsGroupBy,
   type RecordsBatchAllow,
   type RecordsGroupedAggregateResult,
   validateRecordsAggregateSelect,
   type RecordsFieldSnapshot,
+  type RecordsFieldEditApplyRequest,
+  type RecordsFieldEditResult,
+  type RecordsFieldEditReview,
+  type RecordsFieldEditReviewRequest,
+  type RecordsDuplicateListRequest,
+  type RecordsDuplicateList,
+  type RecordsDuplicateMergeRequest,
+  type RecordsDuplicateReceipt,
+  type RecordsDuplicateReview,
+  type RecordsDuplicateReviewRequest,
+  type RecordsDuplicateRow,
+  type RecordsDuplicateScope,
+  type RecordsDuplicateUndoRequest,
   type RecordsFilter,
   type RecordsFriendlyRecord,
   type RecordsGlobalQuotaSnapshot,
+  type RecordsGroupCounts,
+  type RecordsGroupKey,
+  type RecordsHistoryPage,
+  type RecordsHistoryRequest,
   type RecordsMutationCause,
   type RecordsNamespaceState,
   type RecordsNamespaceView,
   type RecordsOutboxOverview,
   type RecordsOutboxStatus,
+  type RecordsOwnerGetResponse,
   type RecordsOwnerRecordDiagnostics,
+  type RecordsOwnerSearchRequest,
+  type RecordsOwnerSearchResult,
   type RecordsImportConflictMode,
   type RecordsPackRef,
   type RecordsQuotaSnapshot,
   type RecordsRetentionPolicy,
   type RecordsSchemaSnapshot,
-  type RecordsSearchResult,
   type RecordsSlot,
+  type RecordsTriggeredRun,
+  type RecordsWatcherAttempt,
+  type RecordsTrashMoveRequest,
+  type RecordsTrashScope,
   type RecordsUpdateReviewFence,
+  type RunRecordsUpdate,
 } from '@recued/contracts';
 import { hashRecipe } from '@recued/recipes';
 import { csvColumns, getTransform } from '@recued/transforms';
@@ -92,6 +121,13 @@ import {
   type CsvImportSpec,
 } from './csv-import.js';
 import type { RecordsImportAudit } from './import-audit.js';
+import { createRecordsImportUndo, sameImportUndoStamp, type ImportUndoPlanRow, type ImportUndoStamp,
+  type RecordsImportUndo } from './import-undo.js';
+import { createRecordsRelated, type RecordsRelatedLinkRow } from './related-records.js';
+import { createRecordsDuplicateReceipts } from './duplicate-receipts.js';
+import { createRetainerLedger, type RetainerLedger } from './retainer-ledger.js';
+import { createRecordsTrash, type RecordsTrash } from './trash.js';
+import type { PreapprovalCodec } from '../storage/preapproval-codec.js';
 import type {
   RecordsMigrationFinalizeStep,
   RecordsMigrationPlan,
@@ -109,12 +145,16 @@ import {
 } from './review-fence.js';
 
 const ROW_TABLE = 'core_records';
+const TASK_TIME_PROJECT_TABLE = 'task_time_entry_projects';
+export const BILLABLE_HOURS_OWNER = { publisher: 'recued-core', pack_slug: 'billable-hours' } as const;
+export const INVOICE_BOOK_OWNER = { publisher: 'recued-core', pack_slug: 'invoice-book' } as const;
 const NAMESPACE_TABLE = 'core_record_namespaces';
 const REVERSE_TABLE = 'core_record_reverse_refs';
 const OUTBOX_TABLE = 'core_record_outbox';
 const RETENTION_TABLE = 'core_record_retention';
 const META_TABLE = 'core_record_meta';
 const RECEIPT_TABLE = 'core_record_migration_receipts';
+const FIELD_EDIT_RECEIPT_TABLE = 'core_record_field_edit_receipts';
 const MIGRATION_TABLE = 'core_record_migrations';
 const MIGRATION_STEP_TABLE = 'core_record_migration_steps';
 const OUTBOX_DELIVERY_TABLE = 'core_record_outbox_deliveries';
@@ -136,11 +176,30 @@ const SLOT_NAMES: readonly RecordsSlot[] = [
 ];
 const INDEXED_SLOTS = SLOT_NAMES.filter((slot) => !slot.startsWith('t'));
 const SLOT_SET = new Set<string>(SLOT_NAMES);
+
+/** A task's time lives in Billable Hours, including entries saved before project attribution. */
+export const hasSavedTaskTime = (db: Database.Database, taskId: string, taskCreatedAt: number): boolean => {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(NAMESPACE_TABLE)) return false;
+  if (db.prepare(`SELECT 1 FROM ${TASK_TIME_PROJECT_TABLE} WHERE task_id=? AND task_created_at=? LIMIT 1`).get(taskId, taskCreatedAt)) return true;
+  const { publisher, pack_slug } = BILLABLE_HOURS_OWNER;
+  const ns = db.prepare(`SELECT schema_json FROM ${NAMESPACE_TABLE} WHERE publisher=? AND pack_slug=?`)
+    .get(publisher, pack_slug) as { schema_json: string } | undefined;
+  if (!ns) return false;
+  const schema = JSON.parse(ns.schema_json) as RecordsSchemaSnapshot;
+  const slot = schema.entities.entry?.fields.find(field => field.key === 'task_ref')?.slot;
+  return !!slot && SLOT_SET.has(slot) && !!db.prepare(`SELECT 1 FROM ${ROW_TABLE}
+    WHERE publisher=? AND pack_slug=? AND kind='entry' AND ${slot}=? LIMIT 1`)
+    .get(publisher, pack_slug, `recued/task/${taskId}/${taskCreatedAt}`);
+};
 const SUPPRESSED_CAUSES = new Set<RecordsMutationCause>([
   'migration',
   'retention',
   'uninstall_purge',
   'owner_bulk_delete',
+  'owner_trash',
+  'owner_import_undo',
+  'owner_duplicate_merge',
+  'owner_retainer_close',
 ]);
 const INT64_MIN = -(2n ** 63n);
 const INT64_MAX = 2n ** 63n - 1n;
@@ -161,6 +220,7 @@ interface NamespaceRow {
   operations_json: string;
   migration_plans_json: string;
   artifact_digest: string;
+  review_artifact_digest: string | null;
   activation_generation: number;
   state_generation: number;
   data_generation: number;
@@ -267,6 +327,10 @@ export interface RecordsInstallInput {
   storage_schema_hash: string;
   declaration_hash: string;
   artifact_digest: string;
+  /** The digest the owner's review computes for this artifact (over the authored recipe bodies, before lowering), so
+   *  the next review can tell this pack unchanged. `artifact_digest` binds the lowered runtime bodies and never equals
+   *  it. Absent ⇒ NULL, and the next review reads the pack as changed, as before. */
+  review_artifact_digest?: string;
   schema: RecordsSchemaSnapshot;
   bindings: Record<string, RecordsAuthorBinding | RecordsExecutionBinding>;
   migration_plans?: readonly RecordsMigrationPlan[];
@@ -277,17 +341,39 @@ export interface RecordsInstallInput {
 
 export type RecordsNamespaceSummary = RecordsNamespaceView;
 
-export interface RecordsOwnerSearchInput {
-  owner: RecordsPackRef;
-  entity: string;
-  filters?: Record<string, unknown>;
-  sort?: string;
-  cursor?: string;
-  limit?: number;
-  include_orphaned?: boolean;
+export type RecordsOwnerSearchInput = RecordsOwnerSearchRequest;
+
+interface TaskTimeProjectAttribution {
+  entry_id: string;
+  task_id: string;
+  task_created_at: number;
+  project_id: string | null;
+  project_created_at: number | null;
+}
+
+interface RecordsTrashSnapshot {
+  label?: string;
+  values: Record<string, unknown>;
+  populated_fields: Pick<RecordsFieldSnapshot, 'key' | 'kind'>[];
+  references: Array<{ kind: string; id: string; incarnation: string }>;
+  created_at: number;
+  created_by: string;
+  task_time?: Omit<TaskTimeProjectAttribution, 'entry_id'>;
+}
+
+interface ProjectTimeLedgerEntry {
+  task_id: string;
+  task_created_at: number;
+  minutes: number;
+  billable: 0 | 1;
 }
 
 export interface RecordsStore {
+  /** Companion state for the owner-only retainer service and the billing guards. */
+  retainerLedger: RetainerLedger;
+  installedBinding(owner: RecordsPackRef, entity: string, action: RecordsAction): RecordsExecutionBinding | undefined;
+  importUndo?: Pick<RecordsImportUndo, 'latest' | 'review' | 'apply'>;
+  trash?: RecordsTrash;
   /** Host-only review using the normal write validators in a rolled-back
    * transaction. No row, event, accounting or change notice is published. */
   reviewMutation(binding: RecordsExecutionBinding, args: Record<string, unknown>,
@@ -333,11 +419,35 @@ export interface RecordsStore {
   ownerDeleteDatedBefore(owner: RecordsPackRef, kind: string, field: string, cutoff: string | number, savedBefore: number,
     limit?: number, after?: { value: string | number; pk: string }):
     { deleted: number; blocked: number; payload_bytes: number; last?: { value: string | number; pk: string } };
-  ownerSearch(input: RecordsOwnerSearchInput): RecordsSearchResult;
+  ownerSearch(input: RecordsOwnerSearchInput): RecordsOwnerSearchResult;
+  /** Host-only report through the Records aggregate's indexed scan and work budget.
+   * Each filter object adds predicates, so a field can have both range bounds. */
+  ownerGroupedAggregate(input: {
+    owner: RecordsPackRef;
+    entity: string;
+    /** Restrict the scan to this indexed exact-match or in-list filter. */
+    scope_field: string;
+    filters: readonly Record<string, unknown>[];
+    group_by: string;
+    select: NonNullable<RecordsExecutionBinding['select']>;
+    exclude_task_time_attributions?: true;
+  }): RecordsGroupedAggregateResult;
+  readTaskTimeProject(entryId: string, incarnation: string): Omit<TaskTimeProjectAttribution, 'entry_id'> | undefined;
+  /** Called in the transaction that saves or moves a time entry. */
+  recordTaskTimeProject(input: TaskTimeProjectAttribution, move?: { expected_incarnation: string }): void;
+  ownerProjectTimeEntries(input: { project_id: string; project_created_at: number; from: string; through: string }): Iterable<ProjectTimeLedgerEntry>;
   ownerGet(owner: RecordsPackRef, entity: string, id: string): RecordsFriendlyRecord | null;
-  ownerInspect(owner: RecordsPackRef, entity: string, id: string): {
-    record: RecordsFriendlyRecord | null;
-    diagnostics: RecordsOwnerRecordDiagnostics | null;
+  ownerInspect(owner: RecordsPackRef, entity: string, id: string, expectedIncarnation?: string): RecordsOwnerGetResponse;
+  related: Pick<ReturnType<typeof createRecordsRelated>, 'list' | 'link' | 'unlink'>;
+  reviewFieldEdit(input: RecordsFieldEditReviewRequest): RecordsFieldEditReview;
+  applyFieldEdit(input: RecordsFieldEditApplyRequest): RecordsFieldEditResult;
+  duplicates?: {
+    available(scope: RecordsDuplicateScope): boolean;
+    list(input: RecordsDuplicateListRequest): RecordsDuplicateList;
+    review(input: RecordsDuplicateReviewRequest): RecordsDuplicateReview;
+    merge(input: RecordsDuplicateMergeRequest): RecordsDuplicateReceipt;
+    undo(input: RecordsDuplicateUndoRequest): Promise<RecordsDuplicateReceipt>;
+    prune(): void;
   };
   ownerDelete(input: {
     owner: RecordsPackRef;
@@ -345,6 +455,7 @@ export interface RecordsStore {
     id: string;
     expected_version: number;
     expected_revision: number;
+    expected_incarnation?: string;
     principal: string;
   }): { deleted: true; id: string; revision: number };
   setQuota(owner: RecordsPackRef, input: { row_limit?: number; byte_limit?: number; outbox_limit?: number }): RecordsQuotaSnapshot;
@@ -375,7 +486,9 @@ export interface RecordsStore {
   listOutbox(owner: RecordsPackRef, status?: 'pending' | 'delivered' | 'dead_letter'): RecordsEventPointer[];
   /** P2/F2 — one bounded, chronological page of this pack's change history.
    *  Read-only over the outbox rows the write path already emits; adds no state. */
-  listChanges(query: RecordsChangeQuery): RecordsChangeFeed;
+  listChanges(query: RecordsChangeQuery, reviewViewId?: string): RecordsChangeFeed;
+  listRecordHistory(query: RecordsHistoryRequest): RecordsHistoryPage;
+  getChange(owner: RecordsPackRef, eventId: string): RecordsEventPointer | null;
   getOutboxOverview(owner: RecordsPackRef, status?: RecordsOutboxStatus, limit?: number): RecordsOutboxOverview;
   retireOutboxEvent(owner: RecordsPackRef, eventId: string, confirmation: string): boolean;
   acknowledgeEvent(eventId: string, subscriberDigest: string): boolean;
@@ -383,8 +496,8 @@ export interface RecordsStore {
   listPendingDeliveries(limit?: number): RecordsOutboxDelivery[];
   /** Live, read-only status of both the event and its exact subscriber receipt. */
   isDeliveryPending(eventId: string, bindingDigest: string): boolean;
-  acknowledgeDelivery(eventId: string, bindingDigest: string): boolean;
-  failDelivery(eventId: string, bindingDigest: string, reason: string, maxRetries?: number): boolean;
+  acknowledgeDelivery(eventId: string, bindingDigest: string, attempt?: RecordsWatcherAttempt): boolean;
+  failDelivery(eventId: string, bindingDigest: string, reason: string, maxRetries?: number, attempt?: RecordsWatcherAttempt): boolean;
   explainIndexes(): string[];
   beginMigration(input: RecordsMigrationStartInput): RecordsMigrationView;
   getMigration(owner: RecordsPackRef): RecordsMigrationView | null;
@@ -401,6 +514,9 @@ export interface RecordsStore {
   /** Final synchronous CAS immediately before update mutation. */
   assertUpdateReviewFence(fence: RecordsUpdateReviewFence): void;
   countActiveExecutionLeases(owner: RecordsPackRef): number;
+  /** The review digest kept when the installed artifact was installed (`RecordsInstallInput.review_artifact_digest`);
+   *  null when none was kept or there is no namespace. */
+  reviewArtifactDigest(owner: RecordsPackRef): string | null;
 }
 
 export interface RecordsExecutionLeaseTarget {
@@ -523,6 +639,8 @@ export interface RecordsMigrationPromoteInput {
   owner: RecordsPackRef;
   migration_id: string;
   lock_generation: number;
+  /** As `RecordsInstallInput.review_artifact_digest`, for the version promoted to. Absent ⇒ NULL. */
+  review_artifact_digest?: string;
   finalizer: {
     recipe_digest: string;
     step_id: string;
@@ -550,9 +668,16 @@ export interface RecordsOutboxDelivery {
   retry_count: number;
 }
 
+/** What the Records store tells the run ledger (D-410 slice 2): a record, or a whole pack's, is gone. */
+export interface RecordsRunLedger {
+  forgetRecord(owner: RecordsPackRef, entity: string, id: string): void;
+  forgetPack(owner: RecordsPackRef): void;
+}
+
 export interface CreateRecordsStoreOptions {
   now?: () => number;
   id?: () => string;
+  importUndoCodec?: PreapprovalCodec;
   /** D-221 — sink for the one-per-import audit fact (see `import-audit.ts`).
    *
    *  ⚠ A TYPED EVENT, NOT AN `AuditLogStore`. The records store owns no audit
@@ -574,13 +699,19 @@ export interface CreateRecordsStoreOptions {
    *
    *  ⚠ CALLED WHERE THE WATCHER OUTBOX IS, so it inherits that suppression list:
    *  `migration`, `retention`, `uninstall_purge` and `owner_bulk_delete` emit
-   *  nothing. Those exist to stop server-internal sweeps re-triggering RECIPES,
+   *  nothing. Import undo publishes its refresh notifications after its receipt commits,
+   *  without a watcher event. The suppression list stops the operations re-triggering RECIPES,
    *  which is a different question from whether a SCREEN should redraw — an owner
    *  bulk delete is a case a refresh would want. Splitting the two policies is a
    *  change to the write path, not to this option.
    *
    *  ⚠ A throwing sink must never fail a write that already committed. */
   onChange?: (event: RecordsChangeNotice) => void;
+  /** D-410 slice 2 — the ledger of which records runs nobody watched made or changed (`run-record-ledger-store.ts`),
+   *  kept while a record it names exists (spec §15.6). It forgets a record's entries in the transaction that deletes
+   *  the record, whoever deletes it (the owner, a run, a purge by date, retention, an import's undo), and a pack's
+   *  with its namespace's purge. ⛔ An unwired ledger keeps the entries of records that are gone. */
+  runLedger?: RecordsRunLedger;
 }
 
 /** What changed, for a surface that only needs to know whether to re-read.
@@ -735,7 +866,7 @@ const assertJsonTree = (value: unknown, path = '$', seen = new Set<object>()): v
   seen.delete(object);
 };
 
-const pathValue = (root: Record<string, unknown>, path: string): { present: boolean; value: unknown } => {
+export const recordsPathValue = (root: Record<string, unknown>, path: string): { present: boolean; value: unknown } => {
   let current: unknown = root;
   for (const segment of path.split('.')) {
     if (current === null || typeof current !== 'object' || Array.isArray(current)
@@ -1020,6 +1151,18 @@ const ensureSchema = (db: Database.Database): void => {
       PRIMARY KEY (publisher, pack_slug, kind, pk)
     ) WITHOUT ROWID;
 
+    CREATE TABLE IF NOT EXISTS ${TASK_TIME_PROJECT_TABLE} (
+      entry_id TEXT PRIMARY KEY NOT NULL,
+      entry_incarnation TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      task_created_at INTEGER NOT NULL,
+      project_id TEXT,
+      project_created_at INTEGER,
+      CHECK ((project_id IS NULL) = (project_created_at IS NULL))
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS task_time_entry_projects_project_idx
+      ON ${TASK_TIME_PROJECT_TABLE}(project_id, project_created_at);
+
     CREATE TABLE IF NOT EXISTS ${NAMESPACE_TABLE} (
       publisher TEXT NOT NULL,
       pack_slug TEXT NOT NULL,
@@ -1035,6 +1178,7 @@ const ensureSchema = (db: Database.Database): void => {
       operations_json TEXT NOT NULL,
       migration_plans_json TEXT NOT NULL DEFAULT '[]',
       artifact_digest TEXT NOT NULL,
+      review_artifact_digest TEXT,
       activation_generation INTEGER NOT NULL,
       state_generation INTEGER NOT NULL,
       data_generation INTEGER NOT NULL,
@@ -1052,6 +1196,17 @@ const ensureSchema = (db: Database.Database): void => {
       evidence_ref TEXT,
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (publisher, pack_slug)
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS ${FIELD_EDIT_RECEIPT_TABLE} (
+      publisher TEXT NOT NULL,
+      pack_slug TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      input_hash TEXT NOT NULL,
+      changed INTEGER NOT NULL,
+      unchanged INTEGER NOT NULL,
+      PRIMARY KEY (publisher, pack_slug, request_id),
+      FOREIGN KEY (publisher, pack_slug) REFERENCES ${NAMESPACE_TABLE}(publisher, pack_slug) ON DELETE CASCADE
     ) WITHOUT ROWID;
 
     CREATE TABLE IF NOT EXISTS ${REVERSE_TABLE} (
@@ -1077,6 +1232,7 @@ const ensureSchema = (db: Database.Database): void => {
       pk TEXT NOT NULL,
       event_type TEXT NOT NULL,
       event_revision INTEGER NOT NULL,
+      record_incarnation TEXT,
       changed_fields_json TEXT NOT NULL,
       activation_generation INTEGER NOT NULL,
       subscriber_digest TEXT NOT NULL,
@@ -1127,6 +1283,8 @@ const ensureSchema = (db: Database.Database): void => {
       retry_count INTEGER NOT NULL DEFAULT 0,
       error TEXT,
       delivered_at INTEGER,
+      last_outcome TEXT,
+      last_run_id TEXT,
       PRIMARY KEY (event_id, binding_digest),
       FOREIGN KEY (event_id) REFERENCES ${OUTBOX_TABLE}(event_id) ON DELETE CASCADE
     ) WITHOUT ROWID;
@@ -1228,6 +1386,36 @@ const ensureSchema = (db: Database.Database): void => {
     if (!columns.some(column => column.name === 'resource_incarnation')) {
       db.exec('ALTER TABLE ' + ROW_TABLE + ' ADD COLUMN resource_incarnation TEXT');
     }
+    const outboxColumns = db.prepare(`PRAGMA table_info(${OUTBOX_TABLE})`).all() as Array<{ name: string }>;
+    if (!outboxColumns.some(column => column.name === 'record_incarnation')) {
+      db.exec(`ALTER TABLE ${OUTBOX_TABLE} ADD COLUMN record_incarnation TEXT`);
+      // A reviewed write's receipt and inverse were committed with its event.
+      // Other older events lack an incarnation and stay in the pack's change feed.
+      const inverseColumns = db.prepare('PRAGMA table_info(local_update_inverses)').all() as Array<{ name: string }>;
+      if (inverseColumns.some(column => column.name === 'records_event_id')
+        && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='local_mutation_receipts'").get()) {
+        db.exec(`UPDATE ${OUTBOX_TABLE} AS event
+          SET record_incarnation=json_extract(receipt.data,'$.records_update.incarnation')
+          FROM local_update_inverses AS inverse JOIN local_mutation_receipts AS receipt
+            ON json_extract(receipt.data,'$.receipt_id')=inverse.receipt_id
+          WHERE event.event_id=inverse.records_event_id AND event.event_type='record.updated'
+            AND json_extract(receipt.data,'$.digest')=inverse.receipt_digest
+            AND json_extract(receipt.data,'$.kind')='records'
+            AND json_extract(receipt.data,'$.records_update.owner.publisher')=event.publisher
+            AND json_extract(receipt.data,'$.records_update.owner.pack_slug')=event.pack_slug
+            AND json_extract(receipt.data,'$.records_update.entity')=event.kind
+            AND json_extract(receipt.data,'$.records_update.id')=event.pk
+            AND json_type(receipt.data,'$.records_update.incarnation')='text'
+            AND length(json_extract(receipt.data,'$.records_update.incarnation'))=32
+            AND json_extract(receipt.data,'$.records_update.incarnation') NOT GLOB '*[^0-9a-f]*'`);
+      }
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS core_record_outbox_incarnation_idx
+      ON ${OUTBOX_TABLE}(record_incarnation,event_revision DESC) WHERE record_incarnation IS NOT NULL`);
+    const deliveryColumns = db.prepare(`PRAGMA table_info(${OUTBOX_DELIVERY_TABLE})`).all() as Array<{ name: string }>;
+    for (const column of ['last_outcome', 'last_run_id']) {
+      if (!deliveryColumns.some(existing => existing.name === column)) db.exec(`ALTER TABLE ${OUTBOX_DELIVERY_TABLE} ADD COLUMN ${column} TEXT`);
+    }
     db.exec(`CREATE TRIGGER IF NOT EXISTS core_records_resource_incarnation
       AFTER INSERT ON ${ROW_TABLE}
       BEGIN
@@ -1237,10 +1425,19 @@ const ensureSchema = (db: Database.Database): void => {
     // Also heal a column created by an interrupted older upgrade. Never
     // rotate an existing token on a normal reopen.
     db.exec('UPDATE ' + ROW_TABLE + ' SET resource_incarnation = lower(hex(randomblob(16))) WHERE resource_incarnation IS NULL');
+    db.exec(`CREATE TRIGGER IF NOT EXISTS task_time_entry_project_release AFTER DELETE ON ${ROW_TABLE}
+      WHEN OLD.publisher='${BILLABLE_HOURS_OWNER.publisher}' AND OLD.pack_slug='${BILLABLE_HOURS_OWNER.pack_slug}' AND OLD.kind='entry'
+      BEGIN
+        DELETE FROM ${TASK_TIME_PROJECT_TABLE} WHERE entry_id=OLD.pk AND entry_incarnation=OLD.resource_incarnation;
+      END`);
   }).immediate();
   const namespaceColumns = db.prepare(`PRAGMA table_info(${NAMESPACE_TABLE})`).all() as Array<{ name: string }>;
   if (!namespaceColumns.some((column) => column.name === 'migration_plans_json')) {
     db.exec(`ALTER TABLE ${NAMESPACE_TABLE} ADD COLUMN migration_plans_json TEXT NOT NULL DEFAULT '[]'`);
+  }
+  // NULL for a namespace installed before it was kept: its next review compares as before.
+  if (!namespaceColumns.some((column) => column.name === 'review_artifact_digest')) {
+    db.exec(`ALTER TABLE ${NAMESPACE_TABLE} ADD COLUMN review_artifact_digest TEXT`);
   }
   const migrationColumns = db.prepare(`PRAGMA table_info(${MIGRATION_TABLE})`).all() as Array<{ name: string }>;
   if (!migrationColumns.some((column) => column.name === 'target_migration_plans_json')) {
@@ -1609,6 +1806,7 @@ export const createRecordsStore = (
   options: CreateRecordsStoreOptions = {},
 ): RecordsStore => {
   ensureSchema(db);
+  const retainerLedger = createRetainerLedger(db);
   const now = options.now ?? (() => Date.now());
   const createId = options.id ?? (() => `rec_${randomUUID()}`);
   // Store execution is synchronous. Save/restore this context around the
@@ -1619,6 +1817,7 @@ export const createRecordsStore = (
     operationIndex: number;
     allocations: Map<number, { entity: string; id: string }>;
     notices: RecordsChangeNotice[];
+    onUpdate?: (effect: RunRecordsUpdate, eventId: string | undefined) => void;
     rows: Map<string, {
       entity: string; id: string; before: RecordsFriendlyRecord | null;
       incarnation?: string;
@@ -1914,6 +2113,11 @@ export const createRecordsStore = (
     return number;
   };
 
+  const undoStamp = (row: RowShape): ImportUndoStamp => ({
+    incarnation: row.resource_incarnation, version: safeNumber(row.version, 'row version'),
+    revision: safeNumber(row.revision, 'row revision'),
+  });
+
   const projectRow = (row: RowShape, schema: RecordsSchemaSnapshot): RecordsFriendlyRecord => {
     const entity = entityFor(schema, row.kind);
     const record: Record<string, unknown> = { id: row.pk };
@@ -1990,7 +2194,7 @@ export const createRecordsStore = (
     const physical = emptyPhysical();
     const present = new Set<string>();
     for (const field of writable) {
-      const found = pathValue(values, field.key);
+      const found = recordsPathValue(values, field.key);
       if (found.present) present.add(field.key);
       if (mode === 'full' && field.required && (!found.present || found.value === null || found.value === undefined)) {
         fail('records_invalid', `required field '${field.key}' is missing/null`);
@@ -2121,16 +2325,16 @@ export const createRecordsStore = (
   let deliveryInsertStatement: Database.Statement | undefined;
   const enqueue = (
     ns: NamespaceRow,
-    kind: string,
-    id: string,
+    row: Pick<RowShape, 'kind' | 'pk' | 'resource_incarnation'>,
     revision: number,
     type: RecordsEventPointer['type'],
     changedFields: string[],
     cause: RecordsMutationCause,
     execution: Pick<RecordsExecutionCall, 'root_event_id' | 'causal_depth' | 'watcher_digest'>,
     stamp: number,
-  ): boolean => {
-    if (SUPPRESSED_CAUSES.has(cause)) return false;
+  ): string | undefined => {
+    if (SUPPRESSED_CAUSES.has(cause)) return undefined;
+    const { kind, pk: id, resource_incarnation } = row;
     const depth = execution.causal_depth ?? 0;
     if (!Number.isSafeInteger(depth) || depth < 0 || depth > RECORDS_MAX_CAUSAL_DEPTH) {
       fail('records_invalid', 'record watcher causal depth is invalid/exhausted');
@@ -2150,12 +2354,12 @@ export const createRecordsStore = (
       }
     }
     (outboxInsertStatement ??= db.prepare(`INSERT INTO ${OUTBOX_TABLE}
-      (event_id,publisher,pack_slug,kind,pk,event_type,event_revision,changed_fields_json,
+      (event_id,publisher,pack_slug,kind,pk,event_type,event_revision,record_incarnation,changed_fields_json,
        activation_generation,subscriber_digest,cause,root_event_id,causal_depth,watcher_digest,
        status,retry_count,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending',0,?)`))
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending',0,?)`))
       .run(
-        eventId, ns.publisher, ns.pack_slug, kind, id, type, revision,
+        eventId, ns.publisher, ns.pack_slug, kind, id, type, revision, resource_incarnation,
         JSON.stringify([...changedFields].sort()), ns.activation_generation,
         ns.subscriber_digest, cause, rootEventId, depth, execution.watcher_digest ?? null, stamp,
       );
@@ -2199,7 +2403,7 @@ export const createRecordsStore = (
         subscriber.recipe_digest, subscriber.trigger_digest, canonicalJson(subscriber),
       );
     }
-    return true;
+    return eventId;
   };
 
   const physicalFromRow = (row: RowShape): PhysicalFields => Object.fromEntries(
@@ -2235,7 +2439,7 @@ export const createRecordsStore = (
     const source = values as Record<string, unknown>;
     const tuple = binding.natural_key!.map((key) => {
       const field = byKey.get(key)!;
-      const found = pathValue(source, key);
+      const found = recordsPathValue(source, key);
       if (!found.present || found.value === null) fail('records_invalid', `natural_key field '${key}' is required`);
       const normalized = normalizeField(field, found.value);
       return typeof normalized === 'bigint' ? normalized.toString() : normalized;
@@ -2301,6 +2505,77 @@ export const createRecordsStore = (
       );
   };
 
+  const isBillableHours = (owner: RecordsPackRef): boolean =>
+    owner.publisher === BILLABLE_HOURS_OWNER.publisher && owner.pack_slug === BILLABLE_HOURS_OWNER.pack_slug;
+
+  const retainerTimeScope = (schema: RecordsSchemaSnapshot, values: PhysicalFields) => {
+    const fields = schema.entities.entry?.fields ?? [];
+    const value = (key: string): unknown => {
+      const field = fields.find(field => field.key === key);
+      return field ? wireValue(field, values[field.slot as RecordsSlot]) : undefined;
+    };
+    const ref = value('engagement_ref'), workedOn = value('worked_on');
+    if (typeof ref !== 'string' || !ref.startsWith('engagement/') || typeof workedOn !== 'string') return;
+    const engagement = rowStmt(BILLABLE_HOURS_OWNER, 'engagement', canonicalRef(ref).id);
+    if (!engagement) return;
+    const incarnation = engagement.resource_incarnation;
+    const month = workedOn.slice(0, 7);
+    return { incarnation, month, billable: value('billable') === true,
+      claimed: value('invoiced') === true || !!value('invoice_ref') };
+  };
+
+  const assertRetainerTimeWrite = (
+    owner: RecordsPackRef, kind: string, schema: RecordsSchemaSnapshot,
+    next?: PhysicalFields, previous?: PhysicalFields,
+  ) => {
+    if (!isBillableHours(owner) || kind !== 'entry') return;
+    const before = previous ? retainerTimeScope(schema, previous) : undefined;
+    const after = next ? retainerTimeScope(schema, next) : undefined;
+    for (const entry of [before, after]) {
+      if (entry?.billable && retainerLedger.isClosed(entry.incarnation, entry.month)) {
+        fail(next ? 'records_conflict' : 'records_relationship_restrict',
+          'This time belongs to a closed retainer month. Review its settlement in Monthly retainers.');
+      }
+    }
+    if (after?.billable && after.claimed && retainerLedger.terms(after.incarnation, after.month)) {
+      fail('records_conflict', 'This time is covered by retainer terms. Prepare overage in Monthly retainers.');
+    }
+  };
+
+  // The legacy pull checks source_ref before it starts writing. Check again under
+  // the Records write lock so it can race a reviewed pull without billing twice.
+  const assertUniqueInvoiceHours = (
+    owner: RecordsPackRef, kind: string, schema: RecordsSchemaSnapshot, id: string,
+    values: PhysicalFields, cause: RecordsMutationCause, previous?: PhysicalFields,
+  ): void => {
+    if (owner.publisher !== INVOICE_BOOK_OWNER.publisher || owner.pack_slug !== INVOICE_BOOK_OWNER.pack_slug || kind !== 'billable_item') return;
+    const fields = entityFor(schema, kind).fields;
+    const source = fields.find(field => field.key === 'source')?.slot as RecordsSlot | undefined;
+    const reference = fields.find(field => field.key === 'source_ref')?.slot as RecordsSlot | undefined;
+    if (!source || !reference || !SLOT_NAMES.includes(source) || !SLOT_NAMES.includes(reference)) return;
+    const ref = values[reference];
+    if (previous?.[source] === 'retainer' && (values[source] !== 'retainer' || previous[reference] !== ref)) {
+      fail('records_conflict', 'An overage item keeps its retainer settlement reference.');
+    }
+    if (values[source] === 'retainer' && previous?.[source] !== 'retainer' && cause !== 'owner_retainer_close') {
+      fail('records_unauthorized', 'Prepare an overage item from Monthly retainers.');
+    }
+    if (values[source] !== 'hours' || typeof ref !== 'string' || !ref) return;
+    if (previous?.[source] === 'hours' && previous[reference] === ref) return;
+    const entry = rowStmt(BILLABLE_HOURS_OWNER, 'entry', ref);
+    const timePack = entry ? namespaceRow(BILLABLE_HOURS_OWNER) : undefined;
+    if (entry && timePack?.state === 'ready') {
+      const period = retainerTimeScope(installedSchema(timePack), physicalFromRow(entry));
+      if (period && retainerLedger.terms(period.incarnation, period.month)) {
+        fail('records_conflict', 'This time is covered by retainer terms. Prepare overage in Monthly retainers.');
+      }
+    }
+    const duplicate = db.prepare(`SELECT 1 FROM ${ROW_TABLE}
+      WHERE publisher=? AND pack_slug=? AND kind=? AND ${source}='hours' AND ${reference}=? AND pk<>? LIMIT 1`)
+      .get(owner.publisher, owner.pack_slug, kind, ref, id);
+    if (duplicate) fail('records_conflict', 'These hours already have an invoice item.');
+  };
+
   const createRecord = (
     call: RecordsExecutionCall,
     ns: NamespaceRow,
@@ -2351,14 +2626,17 @@ export const createRecordsStore = (
           id,
         });
       }
+      assertRetainerTimeWrite(call.binding.owner, call.binding.entity, schema, normalized.physical);
+      assertUniqueInvoiceHours(call.binding.owner, call.binding.entity, schema, id, normalized.physical, cause);
       reserveMutation(currentNs, 1, payload, emits);
       validateReferences(call.binding.owner, call.binding.entity, id, normalized.physical);
       const stamp = now();
       insertRow(call.binding.owner, call.binding.entity, id, call.binding.pack_version, call.principal, normalized.physical, payload, stamp);
       replaceReverseRefs(call.binding.owner, call.binding.entity, id, normalized.physical);
-      const event = enqueue(currentNs, call.binding.entity, id, 0, 'record.created', [...normalized.present], cause, call, stamp);
+      const row = rowStmt(call.binding.owner, call.binding.entity, id)!;
+      const event = enqueue(currentNs, row, 0, 'record.created', [...normalized.present], cause, call, stamp);
       updateAccounting(call.binding.owner, 1, payload, event ? 1 : 0, stamp);
-      return { row: rowStmt(call.binding.owner, call.binding.entity, id)!, replayed: false };
+      return { row, replayed: false };
     })();
     return { record: projectRow(tx.row, schema), replayed: tx.replayed };
   };
@@ -2433,6 +2711,10 @@ export const createRecordsStore = (
         return !Object.is(preimage[field.slot as RecordsSlot], next[field.slot as RecordsSlot]);
       });
       if (changed.length === 0) fail('records_noop', 'update has no effective change');
+      if (changed.some(key => ['engagement_ref', 'worked_on', 'period', 'billable', 'minutes', 'invoiced', 'invoice_ref'].includes(key))) {
+        assertRetainerTimeWrite(call.binding.owner, call.binding.entity, schema, next, preimage);
+      }
+      assertUniqueInvoiceHours(call.binding.owner, call.binding.entity, schema, id, next, cause, preimage);
       const payload = logicalPayloadBytes(id, next);
       const delta = payload - safeNumber(current.payload_bytes, 'payload_bytes');
       const emits = !SUPPRESSED_CAUSES.has(cause);
@@ -2450,19 +2732,28 @@ export const createRecordsStore = (
         );
       if (result.changes !== 1) fail('records_conflict', 'concurrent Records update lost CAS');
       replaceReverseRefs(call.binding.owner, call.binding.entity, id, next);
-      const event = enqueue(currentNs, call.binding.entity, id, revision + 1, 'record.updated', changed, cause, call, stamp);
+      const event = enqueue(currentNs, current, revision + 1, 'record.updated', changed, cause, call, stamp);
       updateAccounting(call.binding.owner, 0, delta, event ? 1 : 0, stamp);
+      mutationReview?.onUpdate?.({
+        owner: call.binding.owner, entity: call.binding.entity, id,
+        incarnation: current.resource_incarnation, changed_fields: [...changed].sort(),
+      }, event);
       return rowStmt(call.binding.owner, call.binding.entity, id)!;
     })();
     return { record: projectRow(tx, schema) };
   };
 
   let deleteBlockersStatement: Database.Statement | undefined;
+  const deleteBlockers = (owner: RecordsPackRef, entity: string, id: string) =>
+    (deleteBlockersStatement ??= db.prepare(`SELECT source_kind,source_pk,source_slot FROM ${REVERSE_TABLE}
+      WHERE publisher=? AND pack_slug=? AND target_kind=? AND target_pk=? LIMIT 21`))
+      .all(owner.publisher, owner.pack_slug, entity, id) as Array<Record<string, string>>;
   let deleteRowStatement: Database.Statement | undefined;
   const deleteRecord = (
     call: RecordsExecutionCall,
     schema: RecordsSchemaSnapshot,
     ownerControl = false,
+    expectedIncarnation?: string,
   ): { deleted: true; id: string; revision: number } => {
     const id = assertId(call.args.id);
     const expectedVersion = assertSafePositive(call.args.expected_version, 'expected_version');
@@ -2494,12 +2785,14 @@ export const createRecordsStore = (
       rememberReviewedRow(call.binding, id, current, schema);
       const version = safeNumber(current.version, 'version');
       const revision = safeNumber(current.revision, 'revision');
+      if (expectedIncarnation !== undefined && current.resource_incarnation !== expectedIncarnation) {
+        fail('records_conflict', 'This record was replaced. Refresh Records before deleting it.');
+      }
       if (version !== expectedVersion || revision !== expectedRevision || expectedVersion !== currentNs.version) {
         fail('records_conflict', 'stale Records version/revision', { current_version: version, current_revision: revision });
       }
-      const blockers = (deleteBlockersStatement ??= db.prepare(`SELECT source_kind,source_pk,source_slot FROM ${REVERSE_TABLE}
-        WHERE publisher=? AND pack_slug=? AND target_kind=? AND target_pk=? LIMIT 21`))
-        .all(call.binding.owner.publisher, call.binding.owner.pack_slug, call.binding.entity, id) as Array<Record<string, string>>;
+      assertRetainerTimeWrite(call.binding.owner, call.binding.entity, schema, undefined, physicalFromRow(current));
+      const blockers = deleteBlockers(call.binding.owner, call.binding.entity, id);
       if (blockers.length > 0) {
         fail('records_relationship_restrict', 'record has inbound references', { blockers: blockers.slice(0, 20) });
       }
@@ -2510,7 +2803,10 @@ export const createRecordsStore = (
         WHERE publisher=? AND pack_slug=? AND kind=? AND pk=? AND version=? AND revision=?`))
         .run(call.binding.owner.publisher, call.binding.owner.pack_slug, call.binding.entity, id, expectedVersion, expectedRevision);
       if (deleted.changes !== 1) fail('records_conflict', 'concurrent Records delete lost CAS');
-      const event = enqueue(currentNs, call.binding.entity, id, revision + 1, 'record.deleted', [], cause, call, stamp);
+      if (cause !== 'owner_trash') related.forget({ owner: call.binding.owner, entity: call.binding.entity,
+        id, expected_incarnation: current.resource_incarnation });
+      options.runLedger?.forgetRecord(call.binding.owner, call.binding.entity, id);
+      const event = enqueue(currentNs, current, revision + 1, 'record.deleted', [], cause, call, stamp);
       updateAccounting(call.binding.owner, -1, -safeNumber(current.payload_bytes, 'payload_bytes'), event ? 1 : 0, stamp);
       return { deleted: true as const, id, revision: revision + 1 };
     })();
@@ -2648,6 +2944,7 @@ export const createRecordsStore = (
     filters: readonly RecordsFilter[],
     schema: RecordsSchemaSnapshot,
     kind: string,
+    scopeField?: string,
   ): { filter: RecordsFilter; field: RecordsFieldSnapshot } | undefined => {
     const fields = new Map(entityFor(schema, kind).fields.map((field) => [field.key, field]));
     const ranked = filters
@@ -2658,6 +2955,7 @@ export const createRecordsStore = (
       // never be the large-namespace driver itself.
       .filter((filter) => filter.op !== 'ne'
         && (filter.op !== 'is_null' || filter.value === false))
+      .filter(filter => scopeField === undefined || filter.field === scopeField && (filter.op === 'eq' || filter.op === 'in'))
       .map((filter) => ({
         filter,
         field: fields.get(filter.field),
@@ -2686,14 +2984,14 @@ export const createRecordsStore = (
    *
    *  A scan only ever reads: `pk` (identity + sort tie-break), the two
    *  `_record` timestamps it may sort on, the slots its filters name, and the
-   *  slot it sorts by. `t*` is the expensive family (1 MiB each) and only
+   *  slots used for sorting and grouping. `t*` is the expensive family (1 MiB each) and only
    *  `is_null` can reach it, so a text slot is projected as a NULL-PRESERVING
    *  sentinel — null-ness is the only fact any admitted text predicate needs. */
   const scanColumns = (
     filters: readonly RecordsFilter[],
     schema: RecordsSchemaSnapshot,
     kind: string,
-    sortSlot?: string,
+    ...extraSlots: Array<string | undefined>
   ): string => {
     const fields = new Map(entityFor(schema, kind).fields.map((field) => [field.key, field]));
     const slots = new Set<string>();
@@ -2701,7 +2999,9 @@ export const createRecordsStore = (
       const slot = fields.get(filter.field)?.slot;
       if (slot !== undefined && SLOT_SET.has(slot)) slots.add(slot);
     }
-    if (sortSlot !== undefined && SLOT_SET.has(sortSlot)) slots.add(sortSlot);
+    for (const slot of extraSlots) {
+      if (slot !== undefined && SLOT_SET.has(slot)) slots.add(slot);
+    }
     const projected = [...slots].sort().map((slot) => slot.startsWith('t')
       // Keeps `IS NULL` / `is_not_null` exact without reading up to 1 MiB.
       ? `CASE WHEN ${slot} IS NULL THEN NULL ELSE '' END AS ${slot}`
@@ -2879,7 +3179,7 @@ export const createRecordsStore = (
     schema: RecordsSchemaSnapshot,
     ownerMode = false,
     includeOrphaned = false,
-  ): RecordsSearchResult => {
+  ): RecordsOwnerSearchResult => {
     if (!ownerMode) requireState(binding);
     else if (ns.state !== 'ready' && !(includeOrphaned && ns.state === 'orphaned')) {
       fail(ns.state === 'incoherent' ? 'records_incoherent' : 'records_not_ready', `namespace is ${ns.state}`);
@@ -2899,6 +3199,21 @@ export const createRecordsStore = (
       fail('records_invalid', `sort '${requestedSort}' is not admitted`);
     }
     const entity = entityFor(schema, binding.entity);
+    const groupRequested = ownerMode && args.group_by !== undefined;
+    const groupField = groupRequested ? entity.fields.find(field => field.key === args.group_by) : undefined;
+    let grouped: ReturnType<typeof createRecordsGroupedAggregator> | undefined;
+    if (groupRequested) {
+      if (!groupField || !isRecordsViewGroupField(groupField)) {
+        return fail('records_invalid', 'Choose a Records field that supports grouping');
+      }
+      grouped = createRecordsGroupedAggregator(groupField.key, { count: { fn: 'count' } }, { [groupField.key]: groupField.kind });
+    }
+    let selectedGroup: RecordsGroupKey | undefined;
+    if (ownerMode && args.group_key !== undefined) {
+      if (!groupField) return fail('records_invalid', 'Choose a grouping field before opening a group');
+      const normalized = wireValue(groupField, normalizeField(groupField, args.group_key)) as RecordsGroupKey;
+      selectedGroup = normalized === '' ? null : normalized;
+    }
     const sortField = entity.fields.find((field) => field.key === sortName);
     // ⛔ D-282 B2 — the ordered vocabulary moved to contracts so a UI can ask which
     // columns are clickable without restating it. A second hand-written copy of a closed
@@ -2913,7 +3228,9 @@ export const createRecordsStore = (
       fail('records_invalid', `limit must be an integer in 1..${RECORDS_MAX_PAGE_SIZE}`);
     }
     const limit = rawLimit as number;
-    const filterHash = sha256(filterCanonical(filters));
+    const canonicalFilters = filterCanonical(filters);
+    const filterHash = sha256(selectedGroup === undefined ? canonicalFilters
+      : JSON.stringify([canonicalFilters, groupField!.key, selectedGroup]));
     const expectedCursor = {
       v: 1 as const,
       publisher: binding.owner.publisher,
@@ -2961,7 +3278,7 @@ export const createRecordsStore = (
     // row bodies are fetched once the page is known (below), never for all
     // 100k candidates. `filters` — not `scanFilters` — because the over-budget
     // path re-applies the remaining predicates in JS and needs their slots.
-    const candidateSql = `SELECT ${scanColumns(filters, schema, binding.entity, sortField?.slot)}
+    const candidateSql = `SELECT ${scanColumns(filters, schema, binding.entity, sortField?.slot, groupField?.slot)}
       FROM ${ROW_TABLE}${indexedBy}
       WHERE publisher=? AND pack_slug=? AND kind=?${where.sql}
       LIMIT ?`;
@@ -3013,6 +3330,12 @@ export const createRecordsStore = (
       }
       if (scanFilters !== filters
         && !matchesPhysicalFilters(row, filters, schema, binding.entity)) continue;
+      if (groupField && grouped) {
+        const value = wireValue(groupField, row[groupField.slot as RecordsSlot]);
+        const key = value === '' ? null : value;
+        grouped.push({ [groupField.key]: key });
+        if (selectedGroup !== undefined && key !== selectedGroup) continue;
+      }
       if (cursor !== undefined) {
         const side = compareRowToCursor(row, cursor);
         if (cursor.nav === 'next' ? side <= 0 : side >= 0) {
@@ -3037,8 +3360,15 @@ export const createRecordsStore = (
         eligibleDropped = true;
       }
     }
+    const finishedGroups = grouped?.finish();
+    const groupCounts: RecordsGroupCounts | undefined = finishedGroups && {
+      group_by: finishedGroups.group_by,
+      groups: finishedGroups.groups.map(({ key, values }) => ({ key: key as RecordsGroupKey, count: values.count as number })),
+      complete: finishedGroups.complete,
+    };
+    const groupingResult = groupCounts ? { group_counts: groupCounts } : {};
     const selected = best;
-    if (selected.length === 0) return { records: [] };
+    if (selected.length === 0) return { records: [], ...groupingResult };
     // `prev` fills from the far end, so a dropped candidate lies BEFORE the page;
     // otherwise it lies after. Either way it is the boundary the other cursor
     // describes, and the cursor-excluded flag covers the opposite side.
@@ -3062,6 +3392,7 @@ export const createRecordsStore = (
       hydrated.set(row.pk, row);
     }
     return {
+      ...groupingResult,
       records: selected.flatMap((row) => {
         const full = hydrated.get(row.pk);
         return full === undefined ? [] : [projectRow(full, schema)];
@@ -3151,8 +3482,9 @@ export const createRecordsStore = (
     args: Record<string, unknown>,
     ns: NamespaceRow,
     schema: RecordsSchemaSnapshot,
+    ownerScope?: { filters: RecordsFilter[]; scopeField: string; excludeTaskTimeAttributions?: true },
   ): { aggregate: Record<string, unknown> } | RecordsGroupedAggregateResult => {
-    requireState(binding);
+    if (ownerScope === undefined) requireState(binding);
     if (binding.select === undefined || Object.keys(binding.select).length === 0) {
       fail('records_invalid', 'aggregate binding declares no select');
     }
@@ -3186,8 +3518,9 @@ export const createRecordsStore = (
       if (groupProblems.length > 0) fail('records_invalid', `aggregate ${groupProblems[0]}`);
     }
 
-    const filters = filterList(args.filters, binding, schema, binding.entity);
-    const driver = fixedQueryDriver(filters, schema, binding.entity);
+    const filters = ownerScope?.filters ?? filterList(args.filters, binding, schema, binding.entity);
+    const driver = fixedQueryDriver(filters, schema, binding.entity, ownerScope?.scopeField);
+    if (ownerScope && !driver) fail('records_invalid', 'owner aggregate requires an indexed scope');
     const scanFilters = ns.row_count > RECORDS_MAX_QUERY_ROWS
       ? driver === undefined ? [] : [driver.filter]
       : filters;
@@ -3229,7 +3562,12 @@ export const createRecordsStore = (
         : slot);
     const columns = ['pk', 'created_at', 'updated_at', ...projected].join(',');
 
-    const sql = `SELECT ${columns}
+    // Count indexed candidates before excluding captured entries so the
+    // exclusion cannot hide an over-budget scan.
+    const attribution = ownerScope?.excludeTaskTimeAttributions
+      ? `, EXISTS (SELECT 1 FROM ${TASK_TIME_PROJECT_TABLE} a
+        WHERE a.entry_id=${ROW_TABLE}.pk AND a.entry_incarnation=${ROW_TABLE}.resource_incarnation) AS time_attributed` : '';
+    const sql = `SELECT ${columns}${attribution}
       FROM ${ROW_TABLE}${indexedBy}
       WHERE publisher=? AND pack_slug=? AND kind=?${where.sql} LIMIT ?`;
     const params = [
@@ -3245,11 +3583,12 @@ export const createRecordsStore = (
       : createRecordsGroupedAggregator(
         groupBy, select as Parameters<typeof createRecordsAggregator>[0], kinds);
     let scanned = 0;
-    for (const row of stmt.iterate(...params) as IterableIterator<RowShape>) {
+    for (const row of stmt.iterate(...params) as IterableIterator<RowShape & { time_attributed?: bigint }>) {
       scanned += 1;
       if (scanned > RECORDS_MAX_QUERY_ROWS) {
         fail('records_query_budget', 'aggregate exceeds exact query-work budget');
       }
+      if (row.time_attributed) continue;
       if (scanFilters !== filters
         && !matchesPhysicalFilters(row, filters, schema, binding.entity)) continue;
       const projectedRow: Record<string, unknown> = {};
@@ -3528,6 +3867,18 @@ export const createRecordsStore = (
     const updateBinding = {
       ...call.binding, action: 'update' as RecordsExecutionBinding['action'],
     };
+    const captureUndo = !dryRun && !mutationReview?.preview && call.principal === 'user_self'
+      ? importUndo?.begin({ binding: call.binding, activation_generation: namespace.activation_generation }, call.import_run_id, startedAt)
+      : undefined;
+    const capturedFields = captureUndo ? entityFor(schema, call.binding.entity).fields.filter(field => fileFields.has(field.key)) : [];
+    const noteUndo = (id: string, prior?: RowShape): void => {
+      if (!captureUndo) return;
+      const after = rowStmt(call.binding.owner, call.binding.entity, id)!;
+      const physical = prior ? physicalFromRow(prior) : null;
+      const before = physical ? Object.fromEntries(capturedFields.map(field =>
+        [field.key, wireValue(field, physical[field.slot as RecordsSlot])])) : null;
+      captureUndo(id, before, prior ? undoStamp(prior) : null, undoStamp(after));
+    };
     const writeRow = (row: { id?: string; values: Readonly<Record<string, unknown>> }): RowOutcome => {
       try {
         const result = execute({
@@ -3536,7 +3887,8 @@ export const createRecordsStore = (
           // store's own derivation is then the single source of identity, shared with
           // every manual `create` on the same entity.
           args: { ...(row.id === undefined ? {} : { id: row.id }), values: row.values },
-        }) as { replayed: boolean };
+        }) as { record: RecordsFriendlyRecord; replayed: boolean };
+        if (!result.replayed) noteUndo(result.record.id);
         return result.replayed ? 'replayed' : 'written';
       } catch (error) {
         // Only an identity collision is this question. Every other refusal —
@@ -3559,6 +3911,7 @@ export const createRecordsStore = (
           { id?: unknown; revision?: unknown; version?: unknown } | undefined;
         const id = typeof detail?.id === 'string' ? detail.id : row.id;
         if (id === undefined) throw error;
+        const prior = captureUndo ? rowStmt(call.binding.owner, call.binding.entity, id) : undefined;
         try {
           execute({
             ...call, binding: updateBinding,
@@ -3583,6 +3936,7 @@ export const createRecordsStore = (
               ...(typeof detail?.revision === 'number' ? { expected_revision: detail.revision } : {}),
             },
           });
+          noteUndo(id, prior);
           return 'updated';
         } catch (inner) {
           // ⛔ THE COLLISION THE FILE CANNOT RESOLVE. The row differs, but only in
@@ -3595,6 +3949,9 @@ export const createRecordsStore = (
         }
       }
     };
+    // The usual slice holds the journal and the writes together. Its
+    // row-by-row fallback needs the same boundary for each successful row.
+    const replayRow = captureUndo ? db.transaction(writeRow) : writeRow;
 
     /** A refusal that is a fact about the NAMESPACE rather than about one row.
      *  Retrying the remaining rows can only reproduce it, and 195,000 identical
@@ -3670,7 +4027,7 @@ export const createRecordsStore = (
         for (const [offset, row] of slice.entries()) {
           if (halted !== undefined) break;
           try {
-            const outcome = writeRow(row);
+            const outcome = replayRow(row);
             notePreview(start + offset, outcome);
             if (outcome === 'replayed') replayed += 1;
             else if (outcome === 'updated') updated += 1;
@@ -3800,7 +4157,9 @@ export const createRecordsStore = (
     const id = assertId(args.id);
     const row = rowStmt(binding.owner, binding.entity, id);
     if (!row) return { record: null };
-    return { record: projectRow(row, schema) };
+    const retainerMonth = isBillableHours(binding.owner) && binding.entity === 'engagement'
+      ? retainerLedger.firstMonth(row.resource_incarnation) : undefined;
+    return { record: projectRow(row, schema), ...(retainerMonth ? { retainer_from: retainerMonth + '-01' } : {}) };
   };
 
   const getMany = (binding: RecordsExecutionBinding, args: Record<string, unknown>, schema: RecordsSchemaSnapshot) => {
@@ -3944,15 +4303,16 @@ export const createRecordsStore = (
       db.prepare(`INSERT INTO ${NAMESPACE_TABLE}
         (publisher,pack_slug,state,version,from_version,target_version,storage_schema_hash,declaration_hash,
          target_storage_schema_hash,migration_id,schema_json,operations_json,migration_plans_json,artifact_digest,
+         review_artifact_digest,
          activation_generation,state_generation,data_generation,row_count,payload_bytes,row_limit,byte_limit,
          outbox_count,outbox_limit,subscriber_digest,subscribers_json,last_known_state,detected_at,reason,evidence_ref,updated_at)
-        VALUES (?,?, 'ready',?,NULL,NULL,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,?)
+        VALUES (?,?, 'ready',?,NULL,NULL,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,?)
         ON CONFLICT(publisher,pack_slug) DO UPDATE SET
           state='ready',version=excluded.version,from_version=NULL,target_version=NULL,
           storage_schema_hash=excluded.storage_schema_hash,declaration_hash=excluded.declaration_hash,
           target_storage_schema_hash=NULL,migration_id=NULL,schema_json=excluded.schema_json,
           operations_json=excluded.operations_json,migration_plans_json=excluded.migration_plans_json,
-          artifact_digest=excluded.artifact_digest,
+          artifact_digest=excluded.artifact_digest,review_artifact_digest=excluded.review_artifact_digest,
           activation_generation=excluded.activation_generation,state_generation=excluded.state_generation,
           outbox_count=excluded.outbox_count,
           subscriber_digest=excluded.subscriber_digest,subscribers_json=excluded.subscribers_json,
@@ -3962,6 +4322,7 @@ export const createRecordsStore = (
           input.owner.publisher, input.owner.pack_slug, input.version,
           input.storage_schema_hash, input.declaration_hash,
           JSON.stringify(input.schema), JSON.stringify(input.bindings), migrationPlansJson, input.artifact_digest,
+          input.review_artifact_digest ?? null,
           activation, generation, prior?.data_generation ?? 0,
           prior?.row_count ?? 0, prior?.payload_bytes ?? 0,
           prior?.row_limit ?? RECORDS_DEFAULT_ROW_QUOTA,
@@ -4816,15 +5177,15 @@ export const createRecordsStore = (
       const promoted = db.prepare(`UPDATE ${NAMESPACE_TABLE} SET
         state='ready',version=?,from_version=NULL,target_version=NULL,
         storage_schema_hash=?,declaration_hash=?,target_storage_schema_hash=NULL,migration_id=NULL,
-        schema_json=?,operations_json=?,migration_plans_json=?,artifact_digest=?,subscriber_digest=?,
-        subscribers_json=?,
+        schema_json=?,operations_json=?,migration_plans_json=?,artifact_digest=?,review_artifact_digest=?,
+        subscriber_digest=?,subscribers_json=?,
         activation_generation=activation_generation+1,state_generation=state_generation+1,
         last_known_state=NULL,detected_at=NULL,reason=NULL,evidence_ref=NULL,updated_at=?
         WHERE publisher=? AND pack_slug=? AND state='migrating' AND migration_id=? AND state_generation=?`)
         .run(
           migration.target_version, migration.target_storage_schema_hash, migration.target_declaration_hash,
           migration.target_schema_json, migration.target_operations_json, migration.target_migration_plans_json,
-          migration.target_artifact_digest,
+          migration.target_artifact_digest, input.review_artifact_digest ?? null,
           migration.target_subscriber_digest, migration.target_subscribers_json,
           stamp, input.owner.publisher, input.owner.pack_slug,
           input.migration_id, input.lock_generation,
@@ -5079,14 +5440,21 @@ export const createRecordsStore = (
           fail('records_conflict', 'The record changed or was replaced after review. Refresh the data and request a new review.');
         }
         const previous = mutationReview;
+        let recordsUpdate: RunRecordsUpdate | undefined;
+        let recordsEventId: string | undefined;
         mutationReview = { preview: false, operationIndex: 0,
-          allocations: reviewAllocations(call.binding, fresh), notices, rows: new Map() };
+          allocations: reviewAllocations(call.binding, fresh), notices, rows: new Map(),
+          ...(call.binding.action === 'update' ? { onUpdate: (effect, eventId) => {
+            recordsUpdate = effect;
+            recordsEventId = eventId;
+          } } : {}),
+        };
         try {
           // All initial versions, absence conditions and exact arguments were
           // checked under this write lock. Inner CAS calls remain unchanged;
           // sequential edits to a row now compare to their own prior result.
           const result = withResourceReview(undefined, () => execute(call));
-          recordLocalMutation(db, 'records', approved, updateInverse(call, schema));
+          recordLocalMutation(db, 'records', approved, updateInverse(call, schema, recordsEventId), recordsUpdate);
           return result;
         } finally { mutationReview = previous; }
       }).immediate();
@@ -5114,7 +5482,8 @@ export const createRecordsStore = (
    * today's normal validators is unavailable; the original write can still
    * succeed. Atomic batches reverse each operation in reverse order, including
    * repeated edits to one row, with new increasing revisions. */
-  const updateInverse = (call: RecordsExecutionCall, schema: RecordsSchemaSnapshot): LocalUpdateInverse | undefined => {
+  const updateInverse = (call: RecordsExecutionCall, schema: RecordsSchemaSnapshot,
+    recordsEventId?: string): LocalUpdateInverse | undefined => {
     if (!mutationReview || !['update', 'batch'].includes(call.binding.action)) return undefined;
     const changes = [...mutationReview.rows.values()].flatMap(row => row.changes.map(change => ({ row, change })));
     if (!changes.length || changes.some(({ change }) => change.action !== 'update' || !change.before || !change.after)) return undefined;
@@ -5127,8 +5496,8 @@ export const createRecordsStore = (
       const set: Record<string, unknown> = {}, unset: string[] = [];
       for (const field of entityFor(schema, row.entity).fields) {
         if (field.kind === 'id') continue;
-        const before = pathValue(change.before!, field.key).value;
-        const after = pathValue(change.after!, field.key).value;
+        const before = recordsPathValue(change.before!, field.key).value;
+        const after = recordsPathValue(change.after!, field.key).value;
         if (canonicalJson(before) === canonicalJson(after)) continue;
         if (before === null) unset.push(field.key);
         else setPath(set, field.key, before);
@@ -5139,7 +5508,8 @@ export const createRecordsStore = (
     const args = call.binding.action === 'batch' ? { ops } : ops[0]!.args;
     try {
       return { kind: 'records', binding: structuredClone(call.binding), args,
-        resources: reviewMutation(call.binding, args) };
+        resources: reviewMutation(call.binding, args),
+        ...(recordsEventId ? { records_event_id: recordsEventId } : {}) };
     } catch (error) {
       if (error instanceof RecordsContractError) return undefined;
       throw error;
@@ -5161,7 +5531,7 @@ export const createRecordsStore = (
     operation_digest: `owner-control:${ns.activation_generation}`,
   });
 
-  const ownerGet = (owner: RecordsPackRef, entity: string, id: string): RecordsFriendlyRecord | null => {
+  const ownerReadSchema = (owner: RecordsPackRef, entity: string): RecordsSchemaSnapshot | null => {
     assertPackRef(owner);
     const ns = namespaceReadRow(owner);
     if (!ns) return null;
@@ -5170,6 +5540,12 @@ export const createRecordsStore = (
     }
     const schema = installedSchema(ns);
     entityFor(schema, entity);
+    return schema;
+  };
+
+  const ownerGet = (owner: RecordsPackRef, entity: string, id: string): RecordsFriendlyRecord | null => {
+    const schema = ownerReadSchema(owner, entity);
+    if (!schema) return null;
     const row = rowStmt(owner, entity, assertId(id));
     return row ? projectRow(row, schema) : null;
   };
@@ -5178,17 +5554,14 @@ export const createRecordsStore = (
     owner: RecordsPackRef,
     entity: string,
     id: string,
-  ): { record: RecordsFriendlyRecord | null; diagnostics: RecordsOwnerRecordDiagnostics | null } => {
-    assertPackRef(owner);
-    const ns = namespaceReadRow(owner);
-    if (!ns) return { record: null, diagnostics: null };
-    if (ns.state !== 'ready' && ns.state !== 'orphaned' && ns.state !== 'incoherent') {
-      fail('records_not_ready', `namespace is ${ns.state}`);
-    }
-    const schema = installedSchema(ns);
-    entityFor(schema, entity);
+    expectedIncarnation?: string,
+  ): RecordsOwnerGetResponse => {
+    const schema = ownerReadSchema(owner, entity);
+    if (!schema) return { record: null, diagnostics: null };
     const row = rowStmt(owner, entity, assertId(id));
-    if (!row) return { record: null, diagnostics: null };
+    if (!row || (expectedIncarnation !== undefined && row.resource_incarnation !== expectedIncarnation)) {
+      return { record: null, diagnostics: null };
+    }
     const raw = physicalFromRow(row);
     const rawSlots = Object.fromEntries(SLOT_NAMES.map((slot) => {
       const value = raw[slot];
@@ -5226,6 +5599,7 @@ export const createRecordsStore = (
     });
     return {
       record: projectRow(row, schema),
+      verified_incarnation: row.resource_incarnation,
       diagnostics: {
         raw_slots: rawSlots,
         outgoing: impacts.filter((impact) =>
@@ -5327,7 +5701,7 @@ export const createRecordsStore = (
           const separator = qualified.indexOf('.');
           const qualifiedEntity = qualified.slice(0, separator);
           const field = qualified.slice(separator + 1);
-          return qualifiedEntity === entity ? pathValue(record, field).value : undefined;
+          return qualifiedEntity === entity ? recordsPathValue(record, field).value : undefined;
         });
         lines.push([
           ...common,
@@ -5376,6 +5750,47 @@ export const createRecordsStore = (
     created_at: Number(row.created_at),
   });
 
+  type DeliveryRow = {
+    event_id: string;
+    binding_digest: string;
+    recipe_id: string;
+    status: RecordsOutboxStatus;
+    retry_count: number;
+    last_outcome: RecordsWatcherAttempt['outcome'] | null;
+    last_run_id: string | null;
+    error?: string | null;
+  };
+  const readDeliveryRows = (eventIds: readonly string[], diagnostics = false): Map<string, DeliveryRow[]> => {
+    const byEvent = new Map<string, DeliveryRow[]>();
+    if (eventIds.length === 0) return byEvent;
+    const placeholders = eventIds.map(() => '?').join(',');
+    const deliveries = db.prepare(`SELECT event_id,binding_digest,recipe_id,status,retry_count,last_outcome,last_run_id${diagnostics ? ',error' : ''}
+      FROM ${OUTBOX_DELIVERY_TABLE} WHERE event_id IN (${placeholders}) ORDER BY event_id,binding_digest`)
+      .all(...eventIds) as DeliveryRow[];
+    for (const row of deliveries) {
+      const previous = byEvent.get(row.event_id);
+      if (previous) previous.push(row);
+      else byEvent.set(row.event_id, [row]);
+    }
+    return byEvent;
+  };
+  const triggeredRun = (row: DeliveryRow): RecordsTriggeredRun => ({
+    recipe_id: row.recipe_id,
+    status: row.status,
+    ...(row.last_outcome === null ? {} : { last_attempt: {
+      outcome: row.last_outcome, ...(row.last_run_id === null ? {} : { run_id: row.last_run_id }),
+    } }),
+  });
+
+  const changeRows = (page: Record<string, unknown>[]): RecordsChange[] => {
+    const deliveries = readDeliveryRows(page.map(row => row.event_id as string));
+    return page.map(row => {
+      const event = eventPointer(row);
+      const watchers = deliveries.get(event.event_id);
+      return watchers ? { ...event, triggered_runs: watchers.map(triggeredRun) } : event;
+    });
+  };
+
   /** P2/F2 change review — a bounded keyset page of this pack's change history.
    *
    *  🔑 THE CHANGE LOG ALREADY EXISTED; THIS ONLY READS IT. Every non-suppressed
@@ -5385,15 +5800,14 @@ export const createRecordsStore = (
    *  without one byte of new storage.
    *
    *  ⛔ NOT `getOutboxOverview`, which is a DELIVERY diagnostic: it orders by
-   *  status priority (pending first) to surface a stuck queue, and joins every
-   *  event's delivery rows. History wants the opposite — chronological order,
-   *  no delivery detail, and a cursor.
+   *  status priority (pending first) to surface a stuck queue. History pages
+   *  by date and includes retained watcher outcomes for the events on that page.
    *
-   *  ⚠ The four `SUPPRESSED_CAUSES` (`migration` / `retention` / `uninstall_purge`
-   *  / `owner_bulk_delete`) emit nothing, so they are invisible here. That is right
+   *  ⚠ `SUPPRESSED_CAUSES` (`migration` / `retention` / `uninstall_purge`
+   *  / `owner_bulk_delete` / `owner_import_undo`) omit watcher events, so they are invisible here. That is right
    *  for a review feed — they are housekeeping, not something the owner changed —
    *  but it does mean this is NOT an audit trail and must never be described as one. */
-  const listChanges = (query: RecordsChangeQuery): RecordsChangeFeed => {
+  const listChanges = (query: RecordsChangeQuery, reviewViewId?: string): RecordsChangeFeed => {
     const owner = query.owner;
     assertPackRef(owner);
     requireValue(namespaceRow(owner), 'records_not_found', 'Records namespace was not found');
@@ -5431,6 +5845,11 @@ export const createRecordsStore = (
       where.push('kind=?');
       params.push(query.entity);
     }
+    if (reviewViewId !== undefined) {
+      where.push(`NOT EXISTS (SELECT 1 FROM saved_records_view_reviews AS reviewed
+        WHERE reviewed.view_id=? AND reviewed.event_id=${OUTBOX_TABLE}.event_id)`);
+      params.push(reviewViewId);
+    }
     // One row PAST the limit, so `has_more` is a fact rather than the inference
     // "the page came back full" (which is wrong exactly when the last page is
     // exactly `limit` long, and sends the reader round again for nothing).
@@ -5442,13 +5861,41 @@ export const createRecordsStore = (
     const page = has_more ? rows.slice(0, limit) : rows;
     const last = page[page.length - 1];
     return {
-      changes: page.map(eventPointer),
+      changes: changeRows(page),
       ...(last === undefined ? {} : {
         next: { at: Number(last.created_at), event_id: last.event_id as string },
       }),
       has_more,
     };
   };
+
+  const listRecordHistory = db.transaction((query: RecordsHistoryRequest): RecordsHistoryPage => {
+    const { owner, entity, expected_incarnation, before_revision, limit = 30 } = query;
+    const id = assertId(query.id);
+    if (typeof entity !== 'string' || !isRecordsRowIncarnation(expected_incarnation)) {
+      return fail('records_invalid', 'Open a record before viewing its change history.');
+    }
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100
+      || (before_revision !== undefined && (!Number.isSafeInteger(before_revision) || before_revision < 0))) {
+      return fail('records_invalid', 'Invalid Records history page.');
+    }
+    if (!ownerReadSchema(owner, entity) || rowStmt(owner, entity, id)?.resource_incarnation !== expected_incarnation) {
+      return fail('records_conflict', 'This record was removed or replaced. Reopen it to view its history.');
+    }
+    // Revisions increase within this incarnation, including across a trash restore.
+    // They order updates even when several writes share a clock tick.
+    const bound = before_revision === undefined ? '' : ' AND event_revision<?';
+    const revisions = before_revision === undefined ? [] : [before_revision];
+    const rows = db.prepare(`SELECT * FROM ${OUTBOX_TABLE}
+      WHERE record_incarnation=? AND publisher=? AND pack_slug=? AND kind=? AND pk=?${bound}
+      ORDER BY event_revision DESC LIMIT ?`)
+      .all(expected_incarnation, owner.publisher, owner.pack_slug, entity, id, ...revisions, limit + 1) as Array<Record<string, unknown>>;
+    const page = rows.slice(0, limit);
+    return {
+      changes: changeRows(page),
+      ...(rows.length > limit ? { next_before_revision: Number(page[limit - 1]!.event_revision) } : {}),
+    };
+  });
 
   const getOutboxOverview = (
     owner: RecordsPackRef,
@@ -5485,8 +5932,7 @@ export const createRecordsStore = (
       WHERE o.publisher=? AND o.pack_slug=?${whereStatus}
       ORDER BY CASE o.status WHEN 'pending' THEN 0 WHEN 'dead_letter' THEN 1 ELSE 2 END,
         o.created_at,o.event_id LIMIT ?`).all(...params) as Array<Record<string, unknown>>;
-    const deliveryStmt = db.prepare(`SELECT binding_digest,recipe_id,status,retry_count,error
-      FROM ${OUTBOX_DELIVERY_TABLE} WHERE event_id=? ORDER BY binding_digest`);
+    const deliveries = readDeliveryRows(eventRows.map(row => row.event_id as string), true);
     const oldestPendingAt = counts.oldest_pending_at ?? undefined;
     return {
       pending: counts.pending ?? 0,
@@ -5502,18 +5948,11 @@ export const createRecordsStore = (
         status: row.status as RecordsOutboxStatus,
         retry_count: Number(row.retry_count),
         ...(typeof row.error === 'string' ? { error: row.error } : {}),
-        deliveries: (deliveryStmt.all(row.event_id) as Array<{
-          binding_digest: string;
-          recipe_id: string;
-          status: RecordsOutboxStatus;
-          retry_count: number;
-          error: string | null;
-        }>).map((delivery) => ({
+        deliveries: (deliveries.get(row.event_id as string) ?? []).map(delivery => ({
+          ...triggeredRun(delivery),
           binding_digest: delivery.binding_digest,
-          recipe_id: delivery.recipe_id,
-          status: delivery.status,
           retry_count: delivery.retry_count,
-          ...(delivery.error === null ? {} : { error: delivery.error }),
+          ...(typeof delivery.error === 'string' ? { error: delivery.error } : {}),
         })),
       })),
     };
@@ -5581,6 +6020,11 @@ export const createRecordsStore = (
       db.prepare(`DELETE FROM ${RECEIPT_TABLE} WHERE publisher=? AND pack_slug=?`).run(owner.publisher, owner.pack_slug);
       db.prepare(`DELETE FROM ${MIGRATION_STEP_TABLE} WHERE publisher=? AND pack_slug=?`).run(owner.publisher, owner.pack_slug);
       db.prepare(`DELETE FROM ${MIGRATION_TABLE} WHERE publisher=? AND pack_slug=?`).run(owner.publisher, owner.pack_slug);
+      importUndo?.forget(owner);
+      trash?.forget(owner);
+      related.forgetNamespace(owner);
+      if (isBillableHours(owner)) retainerLedger.clear();
+      options.runLedger?.forgetPack(owner);
       db.prepare(`DELETE FROM ${NAMESPACE_TABLE} WHERE publisher=? AND pack_slug=?`).run(owner.publisher, owner.pack_slug);
       return { rows_deleted: rows, events_deleted: events };
     })();
@@ -5765,7 +6209,586 @@ export const createRecordsStore = (
   // empty instead of holding whatever the last session left behind.
   sweepCursors();
 
+  const recordLabel = (fields: readonly RecordsFieldSnapshot[], row: RowShape): string | undefined => {
+    const labels = ['title', 'name', 'description'].map(key => fields.find(field => field.key === key))
+      .concat(fields.filter(field => field.kind === 'string'));
+    return labels.map(field => field && row[field.slot as RecordsSlot])
+      .find((value): value is string => typeof value === 'string' && !!value.trim())?.trim().slice(0, 160);
+  };
+
+  const fieldEditChanged = (id: string): never =>
+    fail('records_conflict', `Record “${id}” changed or is unavailable. Review your selection again.`, { id });
+
+  const planFieldEdit = (
+    { owner, entity, field: key, value }: Omit<RecordsFieldEditReviewRequest, 'record_ids'>,
+    recordIds: readonly string[],
+  ) => {
+    assertPackRef(owner);
+    assertOwnerMutationNotFenced(owner);
+    if (!Array.isArray(recordIds) || recordIds.length < 1 || recordIds.length > RECORDS_RECIPE_BATCH_MAX
+      || new Set(recordIds).size !== recordIds.length) {
+      fail('records_invalid', `Select up to ${RECORDS_RECIPE_BATCH_MAX} distinct records to edit.`);
+    }
+    if (typeof value !== 'string' || !value.trim()) fail('records_invalid', 'Enter a value for the selected field.');
+    const ns = requireValue(namespaceRow(owner), 'records_not_found', 'Records namespace was not found');
+    if (ns.state !== 'ready') fail('records_not_ready', 'The selected pack must be ready to edit records.');
+    const schema = installedSchema(ns);
+    const fields = entityFor(schema, entity).fields;
+    const field = fields.find(candidate => candidate.key === key && candidate.owner_editable === true && candidate.kind === 'string');
+    const binding = installedOperations(ns).bindings.find(candidate => candidate.entity === entity && candidate.action === 'update');
+    if (!field || !binding || immutableFields(ns, entity).has(key)) {
+      return fail('records_unauthorized', 'The installed pack has not enabled owner editing for this field.');
+    }
+    normalizeField(field, value);
+    const stamp = [ns.activation_generation, binding, key];
+    const set: Record<string, unknown> = {};
+    setPath(set, key, value);
+    const rows = recordIds.map(selected => {
+      const id = assertId(selected);
+      const row = rowStmt(owner, entity, id) ?? fieldEditChanged(id);
+      assertRowCoherent(ns, row);
+      const version = safeNumber(row.version, 'version');
+      const revision = safeNumber(row.revision, 'revision');
+      const before = row[field.slot as RecordsSlot] as string | null;
+      return {
+        version, revision,
+        summary: { id, label: recordLabel(fields, row) ?? id, before,
+          revision: resourceReviewHash([stamp, id, row.resource_incarnation, version, revision]) },
+      };
+    });
+    const review: RecordsFieldEditReview = { field: key, value, rows: rows.map(row => row.summary),
+      revision: resourceReviewHash([stamp, value, rows.map(row => [row.summary.id, row.summary.revision])]) };
+    return { binding, set, review, rows };
+  };
+
+  const reviewFieldEdit = db.transaction((input: RecordsFieldEditReviewRequest): RecordsFieldEditReview =>
+    planFieldEdit(input, input.record_ids).review);
+  const fieldEditReceipt = db.prepare<[string, string, string], { input_hash: string; changed: number; unchanged: number }>(
+    `SELECT input_hash, changed, unchanged FROM ${FIELD_EDIT_RECEIPT_TABLE} WHERE publisher=? AND pack_slug=? AND request_id=?`);
+  const saveFieldEditReceipt = db.prepare(`INSERT INTO ${FIELD_EDIT_RECEIPT_TABLE}
+    (publisher, pack_slug, request_id, input_hash, changed, unchanged) VALUES (?,?,?,?,?,?)`);
+  const applyFieldEdit = (input: RecordsFieldEditApplyRequest): RecordsFieldEditResult => {
+    const { owner, entity, field, value, request_id, review_revision, rows } = input;
+    assertPackRef(owner);
+    const isRevision = (revision: unknown): revision is string => typeof revision === 'string' && /^[a-f0-9]{64}$/u.test(revision);
+    if (typeof entity !== 'string' || typeof field !== 'string' || typeof value !== 'string'
+      || bytes(value) > RECORDS_MAX_INDEXED_STRING_BYTES || typeof request_id !== 'string' || !/^[a-zA-Z0-9:_-]{16,128}$/u.test(request_id)
+      || !isRevision(review_revision) || !Array.isArray(rows) || !rows.length || rows.length > RECORDS_RECIPE_BATCH_MAX
+      || rows.some(row => !row || typeof row.id !== 'string' || !isRevision(row.revision))) {
+      fail('records_invalid', 'Review the selected records before applying the edit.');
+    }
+    const ids = rows.map(row => assertId(row.id));
+    const hash = resourceReviewHash([owner, entity, field, value, review_revision, rows.map(row => [row.id, row.revision])]);
+    return commitLocalTransaction(db, () => {
+      const prior = fieldEditReceipt.get(owner.publisher, owner.pack_slug, request_id);
+      if (prior) {
+        if (prior.input_hash !== hash) fail('records_conflict', 'This request already saved a different edit.');
+        return { request_id, changed: prior.changed, unchanged: prior.unchanged };
+      }
+      const plan = planFieldEdit(input, ids);
+      plan.rows.forEach((row, index) => {
+        if (row.summary.revision !== rows[index]!.revision) fieldEditChanged(row.summary.id);
+      });
+      if (plan.review.revision !== review_revision) fail('records_conflict', 'The reviewed edit changed. Review the selection again.');
+      let changed = 0;
+      for (const row of plan.rows) {
+        if (row.summary.before === value) continue;
+        execute({ binding: plan.binding, principal: 'user_self', cause: 'owner_field_edit', args: {
+          id: row.summary.id, set: plan.set, expected_version: row.version, expected_revision: row.revision,
+        } });
+        changed++;
+      }
+      const unchanged = rows.length - changed;
+      saveFieldEditReceipt.run(owner.publisher, owner.pack_slug, request_id, hash, changed, unchanged);
+      return { request_id, changed, unchanged };
+    });
+  };
+
+  const related = createRecordsRelated(db, {
+    now,
+    read(ref) {
+      assertPackRef(ref.owner);
+      const namespace = namespaceReadRow(ref.owner);
+      if (namespace?.state !== 'ready') return null;
+      const schema = installedSchema(namespace);
+      const definition = schema.entities[ref.entity];
+      if (!Object.hasOwn(schema.entities, ref.entity) || !definition) return null;
+      const row = rowStmt(ref.owner, ref.entity, assertId(ref.id));
+      if (row?.resource_incarnation !== ref.expected_incarnation) return null;
+      return { label: recordLabel(definition.fields.filter(field => field.privacy === undefined), row) ?? ref.id };
+    },
+  });
+
+  const readyTrashNamespace = (target: RecordsTrashScope) => {
+    assertOwnerMutationNotFenced(target.owner);
+    const namespace = requireValue(namespaceRow(target.owner), 'records_not_found', 'Records namespace was not found');
+    if (namespace.state !== 'ready') fail('records_not_ready', 'The Records pack needs to be ready before changing Recently deleted.');
+    const schema = installedSchema(namespace);
+    const entity = entityFor(schema, target.entity);
+    return { namespace, schema, entity };
+  };
+
+  const readTaskTimeProject: RecordsStore['readTaskTimeProject'] = (entryId, incarnation) =>
+    db.prepare<[string, string], Omit<TaskTimeProjectAttribution, 'entry_id'>>(`
+      SELECT task_id,task_created_at,project_id,project_created_at FROM ${TASK_TIME_PROJECT_TABLE}
+      WHERE entry_id=? AND entry_incarnation=?
+    `).get(entryId, incarnation);
+
+  const recoverableRow = {
+    take(input: RecordsTrashMoveRequest, cause: RecordsMutationCause = 'owner_trash'): RecordsTrashSnapshot {
+      const { owner, entity, id } = input;
+      const { namespace, schema, entity: definition } = readyTrashNamespace(input);
+      const current = requireValue(rowStmt(owner, entity, assertId(id)), 'records_not_found', 'This record no longer exists.');
+      if (current.resource_incarnation !== input.expected_incarnation) {
+        fail('records_conflict', 'This record was replaced. Refresh Records before deleting it.');
+      }
+      const physical = physicalFromRow(current);
+      const values: Record<string, unknown> = {};
+      const populated_fields = definition.fields.flatMap(field => {
+        if (field.kind === 'id') return [];
+        const value = physical[field.slot as RecordsSlot];
+        if (value === null) return [];
+        setPath(values, field.key, wireValue(field, value));
+        return [{ key: field.key, kind: field.kind }];
+      });
+      const references = SLOT_NAMES.filter(slot => slot.startsWith('r')).flatMap(slot => {
+        const value = physical[slot];
+        if (value === null) return [];
+        const ref = canonicalRef(value);
+        if (ref.kind === entity && ref.id === id) return [];
+        const target = requireValue(rowStmt(owner, ref.kind, ref.id), 'records_incoherent', 'A record this row links to is missing.');
+        return [{ kind: ref.kind, id: ref.id, incarnation: target.resource_incarnation }];
+      });
+      const task_time = owner.publisher === BILLABLE_HOURS_OWNER.publisher && owner.pack_slug === BILLABLE_HOURS_OWNER.pack_slug
+        && entity === 'entry' ? readTaskTimeProject(id, current.resource_incarnation) : undefined;
+      deleteRecord({
+        binding: ownerBinding(namespace, entity, 'delete'), args: { id,
+          expected_version: input.expected_version, expected_revision: input.expected_revision },
+        principal: 'user_self', cause,
+      }, schema, true, input.expected_incarnation);
+      publishChangeNotice({ owner, entity, id, op: 'delete' });
+      return {
+        label: recordLabel(definition.fields, current), values, populated_fields, references,
+        created_at: safeNumber(current.created_at, 'created_at'), created_by: current.created_by,
+        ...(task_time ? { task_time } : {}),
+      };
+    },
+    restore(target: RecordsTrashScope, saved: Pick<ImportUndoStamp, 'incarnation' | 'revision'> & { id: string },
+      snapshot: RecordsTrashSnapshot) {
+      const { owner, entity } = target;
+      const { id, incarnation, revision } = saved;
+      const { namespace, schema, entity: definition } = readyTrashNamespace(target);
+      if (rowStmt(owner, entity, id)) fail('records_conflict', `A record with ID '${id}' already exists.`);
+      if (snapshot.populated_fields.some(field => !definition.fields.some(next => next.key === field.key && next.kind === field.kind))) {
+        fail('records_conflict', 'The table changed and can no longer accept the saved values.');
+      }
+      const naturalKey = declaredNaturalKey(namespace, entity);
+      if (naturalKey && naturalId({ entity, natural_key: naturalKey }, schema, snapshot.values) !== id) {
+        fail('records_conflict', 'The table now assigns a different ID to this record.');
+      }
+      const { physical } = normalizeValues(schema, entity, snapshot.values, 'full');
+      for (const ref of snapshot.references) {
+        if (rowStmt(owner, ref.kind, ref.id)?.resource_incarnation !== ref.incarnation) {
+          fail('records_conflict', `The linked record '${ref.kind}/${ref.id}' was removed or replaced.`);
+        }
+      }
+      assertRetainerTimeWrite(owner, entity, schema, physical);
+      validateReferences(owner, entity, id, physical);
+      const payload = logicalPayloadBytes(id, physical);
+      reserveMutation(namespace, 1, payload, false);
+      const stamp = now();
+      insertRow(owner, entity, id, namespace.version!, 'user_self', physical, payload, stamp);
+      // A restore keeps saved links to this lifetime valid. Advance past the
+      // deletion revision so stale writes and prior approvals cannot match.
+      db.prepare(`UPDATE ${ROW_TABLE} SET created_at=?,created_by=?,resource_incarnation=?,revision=?
+        WHERE publisher=? AND pack_slug=? AND kind=? AND pk=?`)
+        .run(snapshot.created_at, snapshot.created_by, incarnation, revision + 2, owner.publisher, owner.pack_slug, entity, id);
+      if (snapshot.task_time) {
+        const time = snapshot.task_time;
+        db.prepare(`INSERT INTO ${TASK_TIME_PROJECT_TABLE}
+          (entry_id,entry_incarnation,task_id,task_created_at,project_id,project_created_at) VALUES (?,?,?,?,?,?)`)
+          .run(id, incarnation, time.task_id, time.task_created_at, time.project_id, time.project_created_at);
+      }
+      replaceReverseRefs(owner, entity, id, physical);
+      updateAccounting(owner, 1, payload, 0, stamp);
+      publishChangeNotice({ owner, entity, id, op: 'insert' });
+    },
+  };
+  const trash = options.importUndoCodec ? createRecordsTrash<RecordsTrashSnapshot>(db, {
+    codec: options.importUndoCodec, now, ...recoverableRow,
+    checkRestored(target, { id, incarnation, revision }) {
+      const current = rowStmt(target.owner, target.entity, id);
+      if (current?.resource_incarnation !== incarnation || safeNumber(current.revision, 'revision') < revision + 2) {
+        fail('records_conflict', 'This record was restored earlier and has since been removed or replaced.');
+      }
+    },
+  }) : undefined;
+
+  if (trash) related.trackDiscardedTrash();
+
+  type MergeReference = RecordsTrashSnapshot['references'][number];
+  type MergeValue = { key: string; value: unknown; reference?: MergeReference };
+  type MergeUpdate = { entity: string; id: string; after: ImportUndoStamp; values: MergeValue[] };
+  interface MergeSnapshot {
+    scope_revision: string;
+    keeper: { id: string; after: ImportUndoStamp };
+    duplicate: { id: string; stamp: ImportUndoStamp; row: RecordsTrashSnapshot };
+    updates: MergeUpdate[];
+    links_before: RecordsRelatedLinkRow[];
+    links_after: RecordsRelatedLinkRow[];
+  }
+  const duplicateReceipts = options.importUndoCodec
+    ? createRecordsDuplicateReceipts<MergeSnapshot>(db, options.importUndoCodec, now) : undefined;
+  const mergeCause: RecordsMutationCause = 'owner_duplicate_merge';
+  const mergeChanged = (): never => fail('records_conflict', 'The records or their links changed. Review the current details again.');
+  const matchFields = (fields: RecordsFieldSnapshot[]) => fields.filter(field => field.privacy === undefined
+    && ['string', 'number', 'decimal', 'date', 'datetime'].includes(field.kind) && SLOT_SET.has(field.slot));
+  const mergeLabel = (fields: RecordsFieldSnapshot[], row: RowShape) =>
+    recordLabel(fields.filter(field => field.privacy === undefined), row) ?? row.pk;
+  const mergeRow = (fields: RecordsFieldSnapshot[], row: RowShape): RecordsDuplicateRow =>
+    ({ id: row.pk, incarnation: row.resource_incarnation, label: mergeLabel(fields, row) });
+  const updateBinding = (ns: NamespaceRow, entity: string) =>
+    installedOperations(ns).bindings.find(bind => bind.entity === entity && bind.action === 'update');
+
+  const duplicateScope = ({ owner, entity }: RecordsDuplicateScope) => {
+    const ns = requireValue(namespaceRow(owner), 'records_not_found', 'Records namespace was not found');
+    if (ns.state !== 'ready') fail('records_not_ready', 'Choose a ready Records table.');
+    const schema = installedSchema(ns);
+    const fields = entityFor(schema, entity).fields;
+    if (!updateBinding(ns, entity) || !matchFields(fields).length) {
+      fail('records_unauthorized', 'This table needs an installed update operation and a matchable field to review duplicates.');
+    }
+    return { ns, schema, fields, revision: resourceReviewHash([owner, entity, ns.version, ns.activation_generation,
+      ns.storage_schema_hash, ns.declaration_hash]) };
+  };
+  const duplicateMatchField = (fields: RecordsFieldSnapshot[], key: string) =>
+    matchFields(fields).find(field => field.key === key) ?? fail('records_invalid', 'Choose a stored field to match.');
+  const searchOffset = (value = 0) => {
+    if (!Number.isSafeInteger(value) || value < 0 || value > Number.MAX_SAFE_INTEGER - 100) {
+      fail('records_invalid', 'Choose a valid duplicate review page.');
+    }
+    return value;
+  };
+
+  const listDuplicates = db.transaction((input: RecordsDuplicateListRequest): RecordsDuplicateList => {
+    const { owner, entity } = input;
+    duplicateReceipts!.assertUnlocked();
+    const { ns, fields } = duplicateScope(input);
+    const available = matchFields(fields).map(({ key, label }) => ({ key, label: label ?? key }));
+    const page = duplicateReceipts!.list(input, searchOffset(input.history_offset));
+    const history = page.history.map(receipt => {
+      const kept = rowStmt(owner, entity, receipt.kept_id);
+      return kept ? { ...receipt, kept_label: mergeLabel(fields, kept) } : receipt;
+    });
+    const result = { fields: available, history, next_history_offset: page.next_history_offset };
+    if (input.match_field === undefined) return { ...result, pairs: [] };
+    const field = duplicateMatchField(fields, input.match_field);
+    if (ns.row_count > RECORDS_MAX_QUERY_ROWS) {
+      const count = db.prepare(`SELECT count(*) AS count FROM (
+        SELECT 1 FROM ${ROW_TABLE} WHERE publisher=? AND pack_slug=? AND kind=? LIMIT ?
+      )`).get(owner.publisher, owner.pack_slug, entity, RECORDS_MAX_QUERY_ROWS + 1) as { count: number };
+      if (count.count > RECORDS_MAX_QUERY_ROWS) fail('records_query_budget', 'This table exceeds the duplicate search work budget.');
+    }
+    const slot = field.slot as RecordsSlot;
+    const nonblank = field.kind === 'string' ? `AND trim(${slot},char(9,10,11,12,13,32))<>''` : '';
+    const offset = searchOffset(input.pair_offset), size = 20;
+    // Pair each matching row with the first ID in its group. This exposes
+    // every candidate without listing a quadratic number of equivalent pairs.
+    const candidates = db.prepare(`
+      WITH matches AS (
+        SELECT ${slot} AS value, min(pk) AS anchor FROM ${ROW_TABLE}
+        WHERE publisher=? AND pack_slug=? AND kind=? AND ${slot} IS NOT NULL ${nonblank}
+        GROUP BY ${slot} HAVING count(*)>1
+      )
+      SELECT row.pk, matches.anchor FROM matches JOIN ${ROW_TABLE} AS row
+        ON row.${slot}=matches.value AND row.pk<>matches.anchor
+      WHERE row.publisher=? AND row.pack_slug=? AND row.kind=?
+      ORDER BY matches.value,row.pk LIMIT ? OFFSET ?
+    `).all(owner.publisher, owner.pack_slug, entity, owner.publisher, owner.pack_slug, entity, size + 1, offset) as
+      Array<{ pk: string; anchor: string }>;
+    const pairs = candidates.slice(0, size).flatMap(({ pk, anchor }) => {
+      const first = rowStmt(owner, entity, anchor)!, second = rowStmt(owner, entity, pk)!;
+      const match = String(wireValue(field, first[slot]));
+      if (!match.trim()) return [];
+      return [{ match, rows: [mergeRow(fields, first), mergeRow(fields, second)] as [RecordsDuplicateRow, RecordsDuplicateRow] }];
+    });
+    return { ...result, pairs, ...(candidates.length > size ? { next_pair_offset: offset + size } : {}) };
+  });
+
+  const mergePlan = (input: RecordsDuplicateReviewRequest) => {
+    const { owner, entity } = input;
+    const { ns, schema, fields, revision: scopeRevision } = duplicateScope(input);
+    const selected = (ref: RecordsDuplicateReviewRequest['keeper']) => {
+      const row = rowStmt(owner, entity, assertId(ref.id));
+      if (!row || row.resource_incarnation !== ref.incarnation) return mergeChanged();
+      assertRowCoherent(ns, row);
+      return row;
+    };
+    const keeper = selected(input.keeper), duplicate = selected(input.duplicate);
+    if (keeper.pk === duplicate.pk) fail('records_invalid', 'Choose two different matching records.');
+    const left = physicalFromRow(keeper), right = physicalFromRow(duplicate);
+    const matchField = duplicateMatchField(fields, input.match_field);
+    const slot = matchField.slot as RecordsSlot;
+    const match = left[slot];
+    if (match === null || typeof match === 'string' && !match.trim() || match !== right[slot]) return mergeChanged();
+    const keeperAddress = { owner, entity, id: keeper.pk, expected_incarnation: keeper.resource_incarnation };
+    const duplicateAddress = { owner, entity, id: duplicate.pk, expected_incarnation: duplicate.resource_incarnation };
+    const associations = related.planMerge(keeperAddress, duplicateAddress);
+    const links = [...associations.links];
+    const inbound = db.prepare(`
+      SELECT source_kind,source_pk,source_slot FROM ${REVERSE_TABLE}
+      WHERE publisher=? AND pack_slug=? AND target_kind=? AND target_pk=?
+      ORDER BY source_kind,source_pk,source_slot LIMIT 251
+    `).all(owner.publisher, owner.pack_slug, entity, duplicate.pk) as
+      Array<{ source_kind: string; source_pk: string; source_slot: RecordsSlot }>;
+    if (inbound.length > 250) fail('records_query_budget', 'This pair has too many reference fields for one merge.');
+
+    const blockers: string[] = [];
+    if (isBillableHours(owner) && entity === 'engagement'
+      && [keeper, duplicate].some(row => retainerLedger.firstMonth(row.resource_incarnation))) {
+      blockers.push('An engagement with retainer terms must keep its own billing history.');
+    }
+    const patches = new Map<string, { row: RowShape; fields: Map<string, RecordsFieldSnapshot> }>();
+    const addPatch = (row: RowShape, field: RecordsFieldSnapshot) => {
+      const key = JSON.stringify([row.kind, row.pk]);
+      let patch = patches.get(key);
+      if (!patch) {
+        patch = { row, fields: new Map() };
+        patches.set(key, patch);
+      }
+      patch.fields.set(field.key, field);
+    };
+    for (const { source_kind, source_pk, source_slot } of inbound) {
+      const source = requireValue(rowStmt(owner, source_kind, source_pk), 'records_incoherent', 'A source record for a reference is missing.');
+      assertRowCoherent(ns, source);
+      const sourceFields = entityFor(schema, source_kind).fields;
+      const field = requireValue(sourceFields.find(candidate => candidate.slot === source_slot && candidate.kind === 'ref'),
+        'records_incoherent', 'A recorded reference has no installed field.');
+      const label = mergeLabel(sourceFields, source);
+      const fieldLabel = field.label ?? field.key;
+      const self = source_kind === entity && source_pk === duplicate.pk;
+      links.push({ entity: source_kind, label, field: fieldLabel, disposition: self ? 'between_duplicates' : 'move' });
+      if (self) continue;
+      if (!updateBinding(ns, source_kind) || immutableFields(ns, source_kind).has(field.key) || field.privacy !== undefined) {
+        blockers.push(`${label} · ${fieldLabel} is a protected reference.`);
+      } else addPatch(source, field);
+    }
+    const forceKeeper = patches.get(JSON.stringify([entity, keeper.pk]))?.fields;
+    const fixed = immutableFields(ns, entity);
+    const choices: RecordsDuplicateReview['fields'] = [];
+    for (const field of fields) {
+      if (field.kind === 'id' || field.privacy !== undefined) continue;
+      const position = field.slot as RecordsSlot;
+      const a = left[position], b = right[position];
+      if (Object.is(a, b)) continue;
+      const display = (value: PhysicalValue) => value === null ? null : String(wireValue(field, value));
+      choices.push({ key: field.key, label: field.label ?? field.key, keeper: display(a), duplicate: display(b),
+        can_take_duplicate: !fixed.has(field.key) && !forceKeeper?.has(field.key) && (b !== null || !field.required) });
+    }
+    const revision = resourceReviewHash([scopeRevision, input.match_field, keeper.pk, undoStamp(keeper), duplicate.pk, undoStamp(duplicate),
+      [...patches.values()].map(({ row, fields: moved }) => [row.kind, row.pk, undoStamp(row), [...moved.keys()]]),
+      associations.before, blockers]);
+    const review: RecordsDuplicateReview = { revision, match: String(wireValue(matchField, match)),
+      keeper: mergeRow(fields, keeper), duplicate: mergeRow(fields, duplicate), fields: choices, links, blockers };
+    return { ns, schema, fields, keeper, duplicate, right, associations, keeperAddress, duplicateAddress,
+      scopeRevision, patches, addPatch, review };
+  };
+  const reviewDuplicates = db.transaction((input: RecordsDuplicateReviewRequest): RecordsDuplicateReview => {
+    duplicateReceipts!.assertUnlocked();
+    return mergePlan(input).review;
+  });
+
+  const duplicatePatch = (scope: RecordsDuplicateScope, row: RowShape, values: MergeValue[]) => {
+    if (!values.length) return undoStamp(row);
+    const ns = requireValue(namespaceRow(scope.owner), 'records_not_found', 'Records namespace was not found');
+    const binding = updateBinding(ns, row.kind) ?? fail('records_unauthorized', 'A linked table no longer admits updates.');
+    const set: Record<string, unknown> = {}, unset: string[] = [];
+    for (const { key, value } of values) {
+      if (value === null) unset.push(key);
+      else setPath(set, key, value);
+    }
+    const { version, revision } = undoStamp(row);
+    execute({ binding, principal: 'user_self', cause: mergeCause,
+      args: { id: row.pk, expected_version: version, expected_revision: revision, set, unset } });
+    return undoStamp(rowStmt(scope.owner, row.kind, row.pk)!);
+  };
+
+  const mergeDuplicates = (input: RecordsDuplicateMergeRequest): RecordsDuplicateReceipt => {
+    duplicateReceipts!.assertUnlocked();
+    const { owner, entity, request_id, keeper, duplicate, match_field, review_revision, take_fields } = input;
+    if (!Array.isArray(take_fields) || take_fields.length > SLOT_NAMES.length || take_fields.some(field => typeof field !== 'string')
+      || new Set(take_fields).size !== take_fields.length) fail('records_invalid', 'Choose field values from the reviewed record.');
+    const selected = [...take_fields].sort();
+    const hash = resourceReviewHash([owner, entity, match_field, keeper, duplicate, review_revision, selected]);
+    return commitLocalTransaction(db, () => {
+      const prior = duplicateReceipts!.replay(input, request_id, hash);
+      if (prior) return prior;
+      const plan = mergePlan(input);
+      if (plan.review.revision !== review_revision) return mergeChanged();
+      if (plan.review.blockers.length) fail('records_relationship_restrict', 'A protected reference prevents this merge.');
+      for (const key of selected) {
+        if (!plan.review.fields.some(field => field.key === key && field.can_take_duplicate)) {
+          fail('records_invalid', 'Choose only field values offered in the review.');
+        }
+        plan.addPatch(plan.keeper, plan.fields.find(field => field.key === key)!);
+      }
+      const copy = new Set(selected);
+      const reference = `${entity}/${encodeURIComponent(plan.keeper.pk)}`;
+      const removed = `${entity}/${encodeURIComponent(plan.duplicate.pk)}`;
+      const updates: MergeUpdate[] = [];
+      for (const { row, fields } of plan.patches.values()) {
+        const physical = physicalFromRow(row);
+        const isKeeper = row.kind === entity && row.pk === plan.keeper.pk;
+        const before: MergeValue[] = [], after: MergeValue[] = [];
+        for (const field of fields.values()) {
+          const slot = field.slot as RecordsSlot;
+          const previous = physical[slot];
+          const candidate = isKeeper && copy.has(field.key) ? plan.right[slot] : reference;
+          const next = field.kind === 'ref' && candidate === removed ? reference : candidate;
+          if (Object.is(previous, next)) continue;
+          const priorRef = field.kind === 'ref' && previous !== null ? canonicalRef(previous) : undefined;
+          const target = priorRef ? requireValue(rowStmt(owner, priorRef.kind, priorRef.id),
+            'records_incoherent', 'A saved reference is missing.') : undefined;
+          before.push({ key: field.key, value: wireValue(field, previous), ...(target ? { reference: {
+            kind: target.kind, id: target.pk, incarnation: target.resource_incarnation,
+          } } : {}) });
+          after.push({ key: field.key, value: wireValue(field, next) });
+        }
+        if (before.length) updates.push({ entity: row.kind, id: row.pk, after: duplicatePatch(input, row, after), values: before });
+      }
+      related.retargetMergeLinks(plan.associations.before, plan.associations.after);
+      if (!updates.some(row => row.entity === entity && row.id === plan.keeper.pk)) {
+        publishChangeNotice({ owner, entity, id: plan.keeper.pk, op: 'update' });
+      }
+      // The row's self-reference disappears with the row. Other references
+      // still use deleteRecord's normal restrict check.
+      db.prepare(`DELETE FROM ${REVERSE_TABLE} WHERE publisher=? AND pack_slug=?
+        AND source_kind=? AND source_pk=? AND target_kind=? AND target_pk=?`)
+        .run(owner.publisher, owner.pack_slug, entity, plan.duplicate.pk, entity, plan.duplicate.pk);
+      const stamp = undoStamp(plan.duplicate);
+      const saved = recoverableRow.take({ owner, entity, id: plan.duplicate.pk, expected_incarnation: stamp.incarnation,
+        expected_revision: stamp.revision, expected_version: stamp.version }, mergeCause);
+      const keeperAfter = rowStmt(owner, entity, plan.keeper.pk)!;
+      return duplicateReceipts!.save(input, { receipt_id: request_id, kept_id: plan.keeper.pk,
+        removed_id: plan.duplicate.pk, input_hash: hash }, {
+        scope_revision: plan.scopeRevision, keeper: { id: keeperAfter.pk, after: undoStamp(keeperAfter) },
+        duplicate: { id: plan.duplicate.pk, stamp, row: saved }, updates,
+        links_before: plan.associations.before, links_after: plan.associations.after,
+      });
+    });
+  };
+
+  const undoDuplicates = (input: RecordsDuplicateUndoRequest) => duplicateReceipts!.undo(input, saved => {
+    const { owner, entity } = input;
+    const { revision } = duplicateScope(input);
+    const keeper = rowStmt(owner, entity, saved.keeper.id);
+    if (revision !== saved.scope_revision || !keeper || !sameImportUndoStamp(saved.keeper.after, undoStamp(keeper))
+      || rowStmt(owner, entity, saved.duplicate.id)) return mergeChanged();
+    const keeperAddress = { owner, entity, id: keeper.pk, expected_incarnation: keeper.resource_incarnation };
+    const duplicateAddress = { owner, entity, id: saved.duplicate.id, expected_incarnation: saved.duplicate.stamp.incarnation };
+    if (resourceReviewHash(related.readMergeLinks(keeperAddress, duplicateAddress)) !== resourceReviewHash(saved.links_after)) {
+      return mergeChanged();
+    }
+    const rows = saved.updates.map(update => {
+      const row = rowStmt(owner, update.entity, update.id);
+      if (!row || !sameImportUndoStamp(update.after, undoStamp(row))) return mergeChanged();
+      return { row, update };
+    });
+    recoverableRow.restore(input, { id: saved.duplicate.id, ...saved.duplicate.stamp }, saved.duplicate.row);
+    for (const { row, update } of rows) {
+      for (const { reference } of update.values) {
+        if (reference && rowStmt(owner, reference.kind, reference.id)?.resource_incarnation !== reference.incarnation) {
+          return mergeChanged();
+        }
+      }
+      duplicatePatch(input, row, update.values);
+    }
+    related.retargetMergeLinks(saved.links_after, saved.links_before);
+    if (!rows.some(({ row }) => row.kind === entity && row.pk === keeper.pk)) {
+      publishChangeNotice({ owner, entity, id: keeper.pk, op: 'update' });
+    }
+  });
+  const duplicates: RecordsStore['duplicates'] = duplicateReceipts ? {
+    available({ owner, entity }) {
+      const ns = namespaceRow(owner);
+      if (ns?.state !== 'ready') return false;
+      const fields = installedSchema(ns).entities[entity]?.fields;
+      return !!fields && matchFields(fields).length > 0 && !!updateBinding(ns, entity);
+    },
+    list: listDuplicates.deferred, review: reviewDuplicates.deferred, merge: mergeDuplicates, undo: undoDuplicates,
+    prune: duplicateReceipts.prune,
+  } : undefined;
+
+  const importUndo = options.importUndoCodec ? createRecordsImportUndo(db, {
+    codec: options.importUndoCodec, now,
+    active({ binding, activation_generation }) {
+      const namespace = namespaceRow(binding.owner);
+      return namespace?.state === 'ready' && !namespaceFences.has(namespaceKey(binding.owner))
+        && namespace.activation_generation === activation_generation && namespace.version === binding.pack_version
+        && namespace.storage_schema_hash === binding.storage_schema_hash && namespace.declaration_hash === binding.declaration_hash;
+    },
+    plan({ binding }, changes) {
+      const { owner, entity } = binding;
+      const { schema } = requireState(binding, false);
+      const fields = entityFor(schema, entity).fields;
+      return changes.map<ImportUndoPlanRow>(change => {
+        const { id, before, after } = change;
+        const row = rowStmt(owner, entity, id);
+        if (!row) return { id, action: 'keep', reason: 'missing' };
+        const label = recordLabel(fields, row);
+        const identified = { id, ...(label ? { label } : {}) };
+        if (change.intervening_edit || !sameImportUndoStamp(after, undoStamp(row))) return { ...identified, action: 'keep', reason: 'edited' };
+        if (before === null) return deleteBlockers(owner, entity, id).length
+          ? { ...identified, action: 'keep', reason: 'referenced' } : { ...identified, action: 'remove', after };
+        const physical = physicalFromRow(row);
+        const set: Record<string, unknown> = {};
+        const unset: string[] = [];
+        const changedFields = fields.flatMap(field => {
+          if (!Object.hasOwn(before, field.key)) return [];
+          const slot = field.slot as RecordsSlot;
+          const previous = before[field.key];
+          const current = wireValue(field, physical[slot]);
+          if (canonicalJson(previous) === canonicalJson(current)) return [];
+          if (previous === null) unset.push(field.key);
+          else setPath(set, field.key, previous);
+          physical[slot] = normalizeField(field, previous);
+          return [{ field: field.key, previous, current }];
+        });
+        if (!changedFields.length) return { ...identified, action: 'keep', reason: 'already_matches' };
+        try { validateReferences(owner, entity, id, physical); }
+        catch (error) {
+          if (error instanceof RecordsContractError && error.code === 'records_invalid') return { ...identified, action: 'keep', reason: 'missing_reference' };
+          throw error;
+        }
+        return { ...identified, action: 'restore', after, set, unset, fields: changedFields };
+      });
+    },
+    reverse({ binding }, row) {
+      const { owner, entity } = binding;
+      const args = { id: row.id, expected_revision: row.after.revision, expected_version: row.after.version };
+      const principal = 'user_self';
+      const cause = 'owner_import_undo' as const;
+      if (row.action === 'remove') {
+        const { namespace, schema } = requireState(binding, false);
+        deleteRecord({ binding: ownerBinding(namespace, entity, 'delete'), args, principal, cause }, schema, true);
+      } else {
+        execute({ binding: { ...binding, action: 'update' }, args: { ...args, set: row.set, unset: row.unset }, principal, cause });
+      }
+      publishChangeNotice({ owner, entity, id: row.id, op: row.action === 'remove' ? 'delete' : 'update' });
+    },
+  }) : undefined;
+
   return {
+    retainerLedger,
+    installedBinding(owner, entity, action) {
+      const namespace = namespaceRow(owner);
+      return namespace?.state === 'ready'
+        ? installedOperations(namespace).bindings.find(binding => binding.entity === entity && binding.action === action)
+        : undefined;
+    },
+    ...(importUndo ? { importUndo } : {}),
+    ...(trash ? { trash } : {}),
+    ...(duplicates ? { duplicates } : {}),
     installNamespace,
     beginMigration,
     getMigration(owner) {
@@ -5795,6 +6818,12 @@ export const createRecordsStore = (
     releaseNamespaceFence,
     assertUpdateReviewFence,
     countActiveExecutionLeases,
+    reviewArtifactDigest(owner) {
+      assertPackRef(owner);
+      const row = db.prepare(`SELECT review_artifact_digest FROM ${NAMESPACE_TABLE} WHERE publisher=? AND pack_slug=?`)
+        .get(owner.publisher, owner.pack_slug) as { review_artifact_digest: string | null } | undefined;
+      return row?.review_artifact_digest ?? null;
+    },
     execute,
     reviewMutation,
     rebaseMutation(binding, args, prior) {
@@ -5815,7 +6844,7 @@ export const createRecordsStore = (
         const row = rowStmt(owner, entity, id);
         if (!row) return null;
         assertRowCoherent(namespace, row);
-        return { record: projectRow(row, JSON.parse(namespace.schema_json) as RecordsSchemaSnapshot),
+        return { record: projectRow(row, installedSchema(namespace)),
           incarnation: row.resource_incarnation };
       })();
     },
@@ -5855,10 +6884,78 @@ export const createRecordsStore = (
         ...(input.sort !== undefined ? { sort: input.sort } : {}),
         ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
         ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        ...(input.group_by !== undefined ? { group_by: input.group_by } : {}),
+        ...(input.group_key !== undefined ? { group_key: input.group_key } : {}),
       }, ns, schema, true, input.include_orphaned ?? true);
+    },
+    ownerGroupedAggregate(input) {
+      const ns = requireValue(namespaceRow(input.owner), 'records_not_found', 'Records namespace was not found');
+      if (ns.state !== 'ready') fail('records_not_ready', `namespace is ${ns.state}`);
+      if (input.exclude_task_time_attributions && (input.owner.publisher !== BILLABLE_HOURS_OWNER.publisher
+        || input.owner.pack_slug !== BILLABLE_HOURS_OWNER.pack_slug || input.entity !== 'entry')) {
+        fail('records_invalid', 'Only Billable Hours entries have task time attributions');
+      }
+      const schema = installedSchema(ns);
+      const binding = { ...ownerBinding(ns, input.entity, 'aggregate'), select: input.select, group_by: input.group_by };
+      const filters = input.filters.flatMap(raw => filterList(raw, binding, schema, input.entity, true));
+      if (filters.length > RECORDS_MAX_PREDICATES) fail('records_invalid', `at most ${RECORDS_MAX_PREDICATES} predicates are admitted`);
+      return aggregate(binding, {}, ns, schema, { filters, scopeField: input.scope_field,
+        excludeTaskTimeAttributions: input.exclude_task_time_attributions }) as RecordsGroupedAggregateResult;
+    },
+    readTaskTimeProject,
+    recordTaskTimeProject(input, move) {
+      const row = requireValue(rowStmt(BILLABLE_HOURS_OWNER, 'entry', input.entry_id), 'records_not_found', 'The saved time entry was not found');
+      if (move && row.resource_incarnation !== move.expected_incarnation) fail('records_conflict', 'The saved time entry was replaced.');
+      const replace = move ? `ON CONFLICT(entry_id) DO UPDATE SET task_id=excluded.task_id,
+        task_created_at=excluded.task_created_at, project_id=excluded.project_id, project_created_at=excluded.project_created_at
+        WHERE ${TASK_TIME_PROJECT_TABLE}.entry_incarnation=excluded.entry_incarnation` : '';
+      const saved = db.prepare(`INSERT INTO ${TASK_TIME_PROJECT_TABLE}
+        (entry_id,entry_incarnation,task_id,task_created_at,project_id,project_created_at)
+        VALUES (?,?,?,?,?,?) ${replace}`).run(input.entry_id, row.resource_incarnation, input.task_id, input.task_created_at,
+        input.project_id, input.project_created_at);
+      if (saved.changes !== 1) fail('records_conflict', 'The saved project attribution changed.');
+    },
+    *ownerProjectTimeEntries(input) {
+      const ns = requireValue(namespaceRow(BILLABLE_HOURS_OWNER), 'records_not_found', 'Billable Hours was not found');
+      if (ns.state !== 'ready') fail('records_not_ready', `namespace is ${ns.state}`);
+      const fields = entityFor(installedSchema(ns), 'entry').fields;
+      const slot = (key: string, kind: RecordsFieldKind): RecordsSlot => {
+        const field = fields.find(field => field.key === key && field.kind === kind);
+        if (!field || !SLOT_SET.has(field.slot)) return fail('records_invalid', 'The Billable Hours entry schema cannot report project time');
+        return field.slot as RecordsSlot;
+      };
+      const date = slot('worked_on', 'date'), minutes = slot('minutes', 'number'), billable = slot('billable', 'boolean');
+      const { publisher, pack_slug } = BILLABLE_HOURS_OWNER;
+      const project = [input.project_id, input.project_created_at] as const;
+      const limit = RECORDS_MAX_QUERY_ROWS + 1;
+      const scanByDate = ns.row_count > RECORDS_MAX_QUERY_ROWS && (db.prepare(`SELECT count(*) AS count FROM (
+        SELECT 1 FROM ${TASK_TIME_PROJECT_TABLE} WHERE project_id=? AND project_created_at=? LIMIT ?
+      )`).get(...project, limit) as { count: number }).count === limit;
+      const columns = `a.task_id,a.task_created_at,r.${minutes} AS minutes,r.${billable} AS billable`;
+      const identity = 'r.pk=a.entry_id AND r.resource_incarnation=a.entry_incarnation';
+      const scope = `r.publisher=? AND r.pack_slug=? AND r.kind='entry' AND r.${date} BETWEEN ? AND ?`;
+      // Usually the project index bounds the scan. For a large project, use
+      // the ledger's work-date index and count candidates before filtering.
+      const statement = scanByDate
+        ? `SELECT ${columns} FROM ${ROW_TABLE} r INDEXED BY core_records_${date}_idx
+          LEFT JOIN ${TASK_TIME_PROJECT_TABLE} a ON ${identity} AND a.project_id=? AND a.project_created_at=?
+          WHERE ${scope} LIMIT ?`
+        : `SELECT ${columns} FROM ${TASK_TIME_PROJECT_TABLE} a CROSS JOIN ${ROW_TABLE} r
+          WHERE a.project_id=? AND a.project_created_at=? AND ${identity} AND ${scope} LIMIT ?`;
+      const rows = db.prepare(statement).iterate(
+        ...project, publisher, pack_slug, input.from, input.through, limit,
+      ) as IterableIterator<ProjectTimeLedgerEntry | { task_id: null }>;
+      let count = 0;
+      for (const row of rows) {
+        if (++count > RECORDS_MAX_QUERY_ROWS) fail('records_query_budget', 'Choose a shorter date range for this project.');
+        if (row.task_id !== null) yield row;
+      }
     },
     ownerGet,
     ownerInspect,
+    related,
+    reviewFieldEdit,
+    applyFieldEdit,
     ownerDelete(input) {
       assertOwnerMutationNotFenced(input.owner);
       const ns = requireValue(namespaceRow(input.owner), 'records_not_found', 'Records namespace was not found');
@@ -5878,7 +6975,7 @@ export const createRecordsStore = (
         },
         principal: input.principal,
         cause: 'owner_delete',
-      }, schema, true);
+      }, schema, true, input.expected_incarnation);
     },
     setQuota(owner, input) {
       assertOwnerMutationNotFenced(owner);
@@ -6290,6 +7387,13 @@ export const createRecordsStore = (
       return rows.map(eventPointer);
     },
     listChanges,
+    listRecordHistory,
+    getChange(owner, eventId) {
+      assertPackRef(owner);
+      const row = db.prepare(`SELECT * FROM ${OUTBOX_TABLE} WHERE publisher=? AND pack_slug=? AND event_id=?`)
+        .get(owner.publisher, owner.pack_slug, eventId) as Record<string, unknown> | undefined;
+      return row ? eventPointer(row) : null;
+    },
     getOutboxOverview,
     retireOutboxEvent,
     listPendingDeliveries(limit = 100) {
@@ -6324,12 +7428,12 @@ export const createRecordsStore = (
         WHERE d.event_id=? AND d.binding_digest=? AND d.status='pending' AND o.status='pending'`)
         .get(eventId, bindingDigest) !== undefined;
     },
-    acknowledgeDelivery(eventId, bindingDigest) {
+    acknowledgeDelivery(eventId, bindingDigest, attempt) {
       return db.transaction(() => {
         const changed = db.prepare(`UPDATE ${OUTBOX_DELIVERY_TABLE}
-          SET status='delivered',delivered_at=?,error=NULL
+          SET status='delivered',delivered_at=?,error=NULL,last_outcome=?,last_run_id=?
           WHERE event_id=? AND binding_digest=? AND status='pending'`)
-          .run(now(), eventId, bindingDigest);
+          .run(now(), attempt?.outcome ?? null, attempt?.run_id ?? null, eventId, bindingDigest);
         if (changed.changes !== 1) {
           const row = db.prepare(`SELECT status FROM ${OUTBOX_DELIVERY_TABLE}
             WHERE event_id=? AND binding_digest=?`).get(eventId, bindingDigest) as { status: string } | undefined;
@@ -6339,7 +7443,7 @@ export const createRecordsStore = (
         return true;
       })();
     },
-    failDelivery(eventId, bindingDigest, reason, maxRetries = 10) {
+    failDelivery(eventId, bindingDigest, reason, maxRetries = 10, attempt) {
       if (!reason || bytes(reason) > 4096) fail('records_invalid', 'delivery failure reason is required and bounded');
       if (!Number.isSafeInteger(maxRetries) || maxRetries < 1 || maxRetries > 1_000) {
         fail('records_invalid', 'delivery retry cap must be an integer in 1..1000');
@@ -6351,9 +7455,12 @@ export const createRecordsStore = (
         const retries = row.retry_count + 1;
         const terminal = retries >= maxRetries;
         const changed = db.prepare(`UPDATE ${OUTBOX_DELIVERY_TABLE}
-          SET retry_count=?,status=?,error=?
-          WHERE event_id=? AND binding_digest=? AND status='pending' AND retry_count=?`)
-          .run(retries, terminal ? 'dead_letter' : 'pending', reason, eventId, bindingDigest, row.retry_count);
+          SET retry_count=@retries,status=@status,error=@reason,
+            last_outcome=coalesce(@outcome,last_outcome),
+            last_run_id=CASE WHEN @outcome IS NULL THEN last_run_id ELSE @run_id END
+          WHERE event_id=@eventId AND binding_digest=@bindingDigest AND status='pending' AND retry_count=@previousRetries`)
+          .run({ retries, status: terminal ? 'dead_letter' : 'pending', reason, outcome: attempt?.outcome ?? null,
+            run_id: attempt?.run_id ?? null, eventId, bindingDigest, previousRetries: row.retry_count });
         if (changed.changes !== 1) return false;
         db.prepare(`UPDATE ${OUTBOX_TABLE} SET retry_count=retry_count+1,error=?
           WHERE event_id=? AND status='pending'`).run(reason, eventId);

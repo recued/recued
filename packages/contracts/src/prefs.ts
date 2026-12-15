@@ -25,7 +25,7 @@
 import {
   TRANSPARENCY_REDACTION_TIERS,
 } from './transparency-stream/redaction.js';
-import { CHAT_HISTORY_SOURCES, CHAT_HISTORY_VENDORS } from './chat-history-filters.js';
+import { CHAT_HISTORY_AUTOMATION_PATTERN, CHAT_HISTORY_SOURCES, CHAT_HISTORY_VENDORS } from './chat-history-filters.js';
 import { SLUG_RE } from './bulk-pack.js';
 
 /** D-262 slice 4 — how a reply gets spoken.
@@ -293,6 +293,16 @@ export const INSTANCE_PREFS = {
   'ui.chat.history.needs_attention': {
     type: 'boolean', default: false,
     description: 'Show only Messenger chats with connection or delivery problems.',
+  },
+  'ui.chat.history.automation': {
+    // D-410 slice 4b — at most one: every chat when empty, every AI automation's cases for `any`, else one
+    // automation's, by its dish id. A list because no closed vocabulary names the owner's automations.
+    type: 'string_list', default: [], max_items: 1, item_pattern: CHAT_HISTORY_AUTOMATION_PATTERN,
+    description: 'Remember the Chats AI automation filter for this paired client.',
+  },
+  'ui.chat.history.handed_over': {
+    type: 'boolean', default: false,
+    description: 'Show only the AI automation cases handed over to you.',
   },
   'ui.chat.history.scope': {
     type: 'string', default: 'all', allowed: ['all', 'current'],

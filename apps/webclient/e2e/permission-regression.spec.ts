@@ -130,18 +130,16 @@ for (const width of [280, 1280]) {
   test(`opens from the actual Contracts detail and keeps its editor across tabs at ${width}px`, async ({ page }) => {
     await open(page, width, '', '&seed=1&route=contracts');
     const launch = page.getByRole('button', { name: 'Permission tests', exact: true });
-    const disclosure = page.locator('summary').filter({ hasText: /^Permission tests and reviewed grants$/ });
     const editor = page.locator('[data-permission-workbench]');
     const desktop = width >= 1280;
-    await expect(desktop ? disclosure : launch).toBeHidden();
-    await (desktop ? launch : disclosure).press('Enter');
+    await expect(editor).toBeHidden();
+    await launch.press('Enter');
+    await expect(editor.getByRole('heading', { name: 'Permission tests and reviewed grants' })).toBeFocused();
     await editor.getByLabel('Test suite title').fill('Kept while switching tabs');
     await page.getByRole('tab', { name: 'Entities', exact: true }).press('Enter');
     await page.getByRole('tab', { name: 'Ops', exact: true }).press('Enter');
-    if (desktop) {
-      await expect(editor).toBeHidden();
-      await launch.press('Enter');
-    }
+    await expect(editor).toBeHidden();
+    await launch.press('Enter');
     await expect(editor.getByLabel('Test suite title')).toHaveValue('Kept while switching tabs');
     await page.evaluate(() => dispatchEvent(new Event('query-permission-work'))); await expect(page.locator('body')).toHaveAttribute('data-busy', 'true');
     expect((await fixture(page)).calls.filter((item: { method: string }) => item.method === 'contract.regression.get')).toHaveLength(1);

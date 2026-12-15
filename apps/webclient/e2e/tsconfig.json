@@ -9,7 +9,9 @@
     "declaration": false,
     "declarationMap": false,
     "types": ["node"],
-    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+    // ES2023, as backend/server/tsconfig.json: the server files the harnesses import use its array
+    // methods (`findLast`, `findLastIndex`, `toReversed`), and with ES2022 they were 18 errors.
+    "lib": ["ES2023", "DOM", "DOM.Iterable"]
   },
   // The repo base excludes *.spec.ts. Override it so the specs actually enter
   // the program alongside their harnesses, including future nested helpers.

@@ -6,7 +6,9 @@ import type { RecordsExecutionBinding, ReviewedResource } from '@recued/contract
 import type { LocalMutationReceipt } from './storage/local-mutation-receipts.js';
 
 export type LocalUpdateInverse =
-  | { kind: 'records'; binding: RecordsExecutionBinding; args: Record<string, unknown>; resources: ReviewedResource[] }
+  | { kind: 'records'; binding: RecordsExecutionBinding; args: Record<string, unknown>; resources: ReviewedResource[];
+      /** Set by the Records transaction for its own reviewed, single-row update. */
+      records_event_id?: string }
   | { kind: 'local_calendar'; slug: string; source_id: string; set: Record<string, unknown>; unset: string[];
       binding: string; version: string; key: string };
 const inverseContext = new AsyncLocalStorage<LocalUpdateInverse | undefined>();

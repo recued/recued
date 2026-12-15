@@ -1,15 +1,22 @@
 import type { Page } from '@playwright/test';
-import type { CalendarOverlapRequest, CalendarOverlapResult, CalendarEventSnapshot, CalendarEventUpdateRequest, CalendarEventRespondRequest, CollectionRecord, CalendarEventCreateRequest, CalendarEventCreateResult } from '@recued/contracts';
+import type { CalendarOverlapRequest, CalendarOverlapResult, CalendarEventSnapshot, CalendarEventUpdateRequest, CalendarEventRespondRequest, CollectionRecord, CalendarEventCreateRequest, CalendarEventCreated } from '@recued/contracts';
 import type { CalendarEventDeleteRequest, CalendarEventDeletionCheckRequest } from '@recued/contracts';
+import type { ReminderEventCreateRequest, ReminderView } from '@recued/contracts';
 
 /** Local RPC fixture. Clone every reply, as a real WebSocket boundary does. */
-export type CalendarEventFixtureMode = 'timed' | 'all-day' | 'connected' | 'invitation' | 'editable-google' | 'editable-outlook'
+export type CalendarEventFixtureMode = 'timed' | 'all-day' | 'connected' | 'invitation' | 'outlook-proposal' | 'editable-google' | 'editable-google-occurrence' | 'editable-outlook'
+  | 'cancellable-google-occurrence'
   /** D-407 slice 5 — a local event the Occasion tick is offered on, Dr. Lee waiting for its next date and matching. */
-  | 'occasion';
+  | 'occasion' | 'event-reminder';
 export const installCalendarEventFixture = async (page: Page, mode: CalendarEventFixtureMode = 'timed', agenda = false): Promise<void> => {
   await page.addInitScript(({ mode, agenda }) => {
-    const editableRemote = mode === 'editable-google' || mode === 'editable-outlook';
-    const connected = mode === 'connected' || mode === 'invitation' || editableRemote;
+    const cancellable = mode === 'cancellable-google-occurrence';
+    const occurrence = mode === 'editable-google-occurrence' || cancellable;
+    const editableRemote = mode === 'editable-google' || mode === 'editable-outlook' || occurrence;
+    const proposal = mode === 'outlook-proposal';
+    const invited = mode === 'invitation' || proposal;
+    const connected = mode === 'connected' || invited || editableRemote;
+    const provider = mode === 'editable-outlook' || proposal ? 'graph' : connected ? 'gcal' : 'local';
     const slug = connected ? 'work' : 'local';
     const day = mode === 'all-day';
     let version = 1;
@@ -23,15 +30,39 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
       ...(!connected ? { deletable: true as const } : {}),
       ...(connected && !editableRemote ? { read_only_reason: 'Edit this event in its connected calendar.' } : {}),
     };
+    let reminder: ReminderEventCreateRequest | undefined;
+    if (mode === 'event-reminder') saved.reminder_event = {
+      slug, source_id: saved.event.source_id, record_id: saved.event.record_id,
+      calendar_id: saved.event.calendar_id, incarnation: saved.incarnation!,
+    };
+    const reminderView = (): ReminderView | undefined => {
+      if (!reminder) return;
+      const at = saved.event.start_at - 60_000 * reminder.lead_minutes;
+      return { reminder_id: 'rem-calendar-fixture', text: reminder.text, at,
+        when: new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', dateStyle: 'medium', timeStyle: 'short' }).format(at),
+        state: 'pending', delivered_at: null, time_zone: 'America/Los_Angeles',
+        event_anchor: { ...reminder.event, lead_minutes: reminder.lead_minutes } };
+    };
     if (editableRemote) {
       saved.provider_verified = true;
-      saved.editable_fields = ['summary', 'location', 'start_at', 'end_at', ...(mode === 'editable-google' ? ['description' as const] : [])];
+      saved.editable_fields = ['summary', 'location', 'start_at', 'end_at', ...(mode === 'editable-outlook' ? [] : ['description' as const])];
       saved.edit_notice = mode === 'editable-outlook' ? 'Changes are saved to Outlook. Edit rich notes and online-meeting details in Outlook; they are kept when saving other fields.'
         : 'Changes are saved to this Google calendar. Google is asked to notify existing guests.';
     }
-    if (mode === 'invitation') saved.invitation = { organizer: { email: 'host@example.com', display_name: 'Customer host' },
-      attendee_email: 'me@example.com', response: 'needs_action', can_respond: true, scope: 'event' };
-    if (mode === 'invitation') saved.provider_verified = true;
+    if (occurrence) {
+      saved.event.is_recurring = true;
+      saved.editable = false;
+      saved.occurrence_edit = 'allowed';
+      saved.read_only_reason = 'Edit recurring events in their connected calendar.';
+      saved.edit_notice = 'Google will be asked to notify existing guests.';
+    }
+    if (cancellable) saved.occurrence_cancel = { series_id: 'weekly-planning', notify_attendees: true };
+    if (invited) {
+      saved.invitation = { organizer: { email: 'host@example.com', display_name: 'Customer host' },
+        attendee_email: 'me@example.com', response: proposal ? 'tentative' : 'needs_action', can_respond: true, scope: 'event',
+        ...(proposal ? { can_propose_time: true as const } : {}) };
+      saved.provider_verified = true;
+    }
     let readAvailable = true;
     const responses: CalendarEventRespondRequest[] = [];
     let removeOnDecline = false;
@@ -45,7 +76,7 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
     const removed = new Set<string>();
     const creates: CalendarEventCreateRequest[] = [];
     const chatSends: Record<string, unknown>[] = [];
-    const created = new Map<string, CalendarEventCreateResult>();
+    const created = new Map<string, CalendarEventCreated>();
     const record = () => ({ record_id: saved.event.record_id, source_id: saved.event.source_id, received_at: 1_700_000_000_000,
       modified_at: 1_700_000_000_000 + version, size_bytes: saved.event.description.length,
       hot_fields: { summary: saved.event.summary, location: saved.event.location, start_at: saved.event.start_at, end_at: saved.event.end_at,
@@ -66,6 +97,7 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
       extra('retreat', 'Team retreat', '2026-10-31T00:00:00Z', '2026-11-03T00:00:00Z', true),
       extra('overnight', 'Overnight handover', '2026-11-01T06:30:00Z', '2026-11-01T10:30:00Z'),
     ] : [];
+    if (cancellable) localRows.push(extra('next-occurrence', 'Next customer planning', '2026-11-04T17:00:12.345Z', '2026-11-04T18:00:12.345Z'));
     const remoteRows = agenda ? [extra('remote', 'Remote planning', '2026-11-06T17:00:00Z', '2026-11-06T18:00:00Z')] : [];
     const reads: { slug: string; offset: number; from: number; before: number; allDay: boolean }[] = [];
     let failSource: string | null = null, holdSource: string | null = null;
@@ -118,6 +150,25 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
     };
     Object.assign(window, { __calendarOverlap: overlapControls, __calendarEvent: controls, __calendarAgenda: agendaControls, __connectionsFixture: async (method: string, raw: unknown) => {
       const args = raw as Record<string, unknown> | undefined;
+      if (mode === 'event-reminder' && method === 'reminder.create_for_event') {
+        const input = raw as ReminderEventCreateRequest;
+        if (JSON.stringify(input.event) !== JSON.stringify(saved.reminder_event)) throw new Error('Wrong reminder event identity.');
+        reminder = structuredClone(input);
+        const row = reminderView()!;
+        return { result: { reminder: row, when: row.when, confirmation: row.when } };
+      }
+      if (mode === 'event-reminder' && method === 'reminder.get') {
+        const row = reminderView();
+        return { result: { reminder: row?.reminder_id === args?.reminder_id ? row : null } };
+      }
+      if (mode === 'event-reminder' && method === 'reminder.list') {
+        const row = reminderView();
+        const page = args?.page as { state?: string; from?: number; before?: number } | undefined;
+        const visible = row && (page?.state === undefined || page.state === 'all' || page.state === 'pending')
+          && row.at >= (page?.from ?? -Infinity) && row.at < (page?.before ?? Infinity) ? [row] : [];
+        return { result: { reminders: visible, count: row ? 1 : 0, delivered: [],
+          ...(page ? { page: { state: page.state, matched_count: visible.length, next_cursor: null } } : {}) } };
+      }
       if (method === 'chat.send') chatSends.push(structuredClone(args!));
       if (method === 'yours.change' && (args?.action === 'occasion.adopt_event' || args?.action === 'occasion.release_event')) {
         occasionChanges.push(structuredClone(args));
@@ -130,17 +181,25 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
         return { result: { message: `This event is Dr. Lee's next one, ${args.private === true ? 'Private' : 'Shown by name'}. It stays as it is in your calendar.` } };
       }
       if (method === 'collection.listInstances') return { result: { instances: [{
-        slug, platform: 'calendar', adapter_type: mode === 'editable-outlook' ? 'graph' : connected ? 'gcal' : 'local', caps: {}, auth_state: 'healthy', last_synced_at: 1_700_000_000_000,
+        slug, platform: 'calendar', adapter_type: provider, caps: {}, auth_state: 'healthy', last_synced_at: 1_700_000_000_000,
       }, ...(agenda ? [{ slug: 'work', platform: 'calendar', adapter_type: 'gcal', caps: {}, auth_state: 'healthy', last_synced_at: Date.now() }] : [])] } };
       if (method === 'collection.calendar.event.overlaps') {
         const request = raw as CalendarOverlapRequest; overlapRequests.push(structuredClone(request));
         const start = Date.parse('2026-10-28T16:15:00Z'), end = Date.parse('2026-10-28T16:45:00Z');
         const value: CalendarOverlapResult = { start_at: request.start_at, end_at: request.end_at,
           is_all_day: request.is_all_day, timezone: request.timezone, checked_at: Date.now(), truncated: overlapPartial,
-          events: request.start_at < end && request.end_at > start ? [{ summary: 'Design review', start_at: start, end_at: end,
+          events: mode !== 'invitation' && request.start_at < end && request.end_at > start ? [{ summary: 'Design review', start_at: start, end_at: end,
             is_all_day: false, calendars: ['Design', 'Work'] }] : [],
           sources: [{ slug: 'local', name: 'On this server', status: 'local', last_synced_at: null },
             { slug: 'work', name: 'Work', status: overlapPartial ? 'stale' : 'synced', last_synced_at: 1_700_000_000_000 }] };
+        if (mode === 'invitation' && request.include_bookings) {
+          value.bookings = { status: 'checked', truncated: false, overlaps: [] };
+        }
+        const event = saved.event;
+        if (proposal && request.start_at < event.end_at && request.end_at > event.start_at) {
+          value.events.push({ summary: event.summary, start_at: event.start_at, end_at: event.end_at,
+            is_all_day: false, calendars: ['Work'] });
+        }
         if (overlapDense && value.events[0]) {
           const first = value.events[0];
           value.events.push(...Array.from({ length: 11 }, (_, index) => ({ ...first, summary: `Design review ${index + 2}`,
@@ -151,7 +210,7 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
         return { result: structuredClone(value) };
       }
       if (method === 'collection.calendar.event.destinations') return { result: { destinations: [
-        { slug, calendar_id: slug, name: connected ? 'Work calendar' : 'On this server', provider: mode === 'editable-outlook' ? 'graph' : connected ? 'gcal' : 'local', incarnation: 'local-calendar-1', ...(connected ? { can_invite: true } : {}) },
+        { slug, calendar_id: slug, name: connected ? 'Work calendar' : 'On this server', provider, incarnation: 'local-calendar-1', ...(connected ? { can_invite: true } : {}) },
         ...(agenda ? [{ slug: 'work', calendar_id: 'work', name: 'Work calendar', provider: 'gcal', incarnation: 'work-calendar-1', can_invite: true }] : []),
       ], unavailable: [] } };
       if (method === 'contact.search.local') return { result: { contacts: (String(args?.query ?? '').toLowerCase().includes('ada')
@@ -167,7 +226,7 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
         const record: CollectionRecord = { record_id, source_id, received_at: Date.now(), modified_at: Date.now(), size_bytes: request.description.length,
           hot_fields: { summary: request.summary, location: request.location, start_at: request.start_at, end_at: request.end_at,
             is_all_day: request.is_all_day, status: 'confirmed' }, body_inline: request.description };
-        const value: CalendarEventCreateResult = { slug: request.slug, ...(request.send_invitations ? { invitations_requested: true as const } : {}), snapshot: { record, incarnation: request.expected_incarnation, resource_version: 'created-v1', editable: request.slug === 'local',
+        const value: CalendarEventCreated = { slug: request.slug, ...(request.send_invitations ? { invitations_requested: true as const } : {}), snapshot: { record, incarnation: request.expected_incarnation, resource_version: 'created-v1', editable: request.slug === 'local',
           ...(request.slug === 'local' ? { deletable: true as const } : { read_only_reason: 'Edit this event in its connected calendar.' }),
           event: { record_id, source_id, calendar_id: request.calendar_id, calendar_name: request.slug === 'local' ? 'On this server' : 'Work calendar',
             summary: request.summary, description: request.description, location: request.location, start_at: request.start_at, end_at: request.end_at,
@@ -218,7 +277,9 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
         const behavior = next; next = null;
         const interrupted = behavior === 'hold' && await new Promise<boolean>(done => { release = done; });
         if (behavior === 'fail' || interrupted) return { error: { code: 'unavailable', message: 'The deletion was interrupted.' } };
-        if (request.slug !== slug || request.source_id !== saved.event.source_id || connected || !saved.deletable
+        const permitted = request.occurrence ? saved.occurrence_cancel?.series_id === request.occurrence.series_id
+          && request.occurrence.calendar_id === saved.event.calendar_id : !connected && saved.deletable;
+        if (request.slug !== slug || request.source_id !== saved.event.source_id || !permitted
           || request.expected_version !== saved.resource_version || request.expected_incarnation !== saved.incarnation) {
           return { error: { code: 'resource_changed', message: 'This event or calendar changed. Check before deleting it.' } };
         }
@@ -229,7 +290,8 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
       if (method === 'collection.calendar.event.checkDeletion') {
         const request = raw as CalendarEventDeletionCheckRequest; deletionChecks.push(structuredClone(request));
         if (!readAvailable) return { error: { code: 'unavailable', message: 'This calendar is unavailable. Check again later.' } };
-        if (request.slug !== slug || request.source_id !== saved.event.source_id || request.expected_incarnation !== saved.incarnation) {
+        if (request.slug !== slug || request.source_id !== saved.event.source_id || request.expected_incarnation !== saved.incarnation
+          || cancellable && (request.occurrence?.series_id !== saved.occurrence_cancel?.series_id || request.occurrence?.calendar_id !== saved.event.calendar_id)) {
           return { error: { code: 'resource_changed', message: 'This calendar was removed or replaced. Reopen it before deleting an event.' } };
         }
         return { result: { slug, source_id: request.source_id, incarnation: saved.incarnation,
@@ -241,21 +303,24 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
         const interrupted = behavior === 'hold' && await new Promise<boolean>(done => { release = done; });
         if (behavior === 'fail' || interrupted) return { error: { code: 'unavailable', message: 'The response was interrupted.' } };
         if (request.expected_version !== saved.resource_version || request.expected_incarnation !== saved.incarnation || !saved.invitation
-          || !(request.send_reply === false ? saved.invitation.can_decline_without_reply === true : saved.invitation.can_respond)) {
+          || !(request.send_reply === false ? saved.invitation.can_decline_without_reply === true : saved.invitation.can_respond)
+          || request.response === 'propose_time' && !saved.invitation.can_propose_time) {
           return { error: { code: 'resource_changed', message: 'The invitation changed before responding.' } };
         }
-        saved.invitation.response = request.response; saved.resource_version = `v${++version}`;
+        saved.invitation.response = request.response === 'propose_time' ? 'tentative' : request.response;
+        saved.resource_version = `v${++version}`;
         if (behavior === 'lost') return { error: { code: 'timeout', message: 'The response reply was lost.' } };
         return { result: removeOnDecline && request.response === 'declined'
           ? { removed: true, source_id: saved.event.source_id, response: 'declined' }
-          : { removed: false, snapshot: view() } };
+          : { removed: false, snapshot: view(), ...(request.response === 'propose_time' ? { proposal_submitted: true } : {}) } };
       }
       if (method === 'collection.calendar.event.update') {
         const request = raw as CalendarEventUpdateRequest; writes.push(structuredClone(request));
         const behavior = next; next = null;
         const interrupted = behavior === 'hold' && await new Promise<boolean>(done => { release = done; });
         if (behavior === 'fail' || interrupted) return { error: { code: 'unavailable', message: 'The calendar save was interrupted.' } };
-        if (request.expected_version !== saved.resource_version || request.expected_incarnation !== saved.incarnation) {
+        if (request.expected_version !== saved.resource_version || request.expected_incarnation !== saved.incarnation
+          || request.source_id !== saved.event.source_id || (occurrence && request.scope !== 'occurrence')) {
           return { error: { code: 'resource_changed', message: 'The event changed since you opened it. Your draft is kept.' } };
         }
         saved = { ...saved, resource_version: `v${++version}`, event: { ...saved.event, ...request.patch, updated_at: 1_700_000_000_000 + version } };

@@ -46,6 +46,9 @@ import type { PackRepairPlacement } from '../settings/pack-repair-panel.js';
 export const PACKS_SURFACE_HOST_ATTR = 'data-recued-packs-surface';
 export const PACKS_SURFACE_LIST_ATTR = 'data-recued-packs-surface-list';
 export const PACKS_SURFACE_DETAIL_ATTR = 'data-recued-packs-surface-detail';
+export const PACKS_SURFACE_ADD_OPEN_ATTR = 'data-recued-packs-surface-add-open';
+export const PACKS_SURFACE_MANAGE_ATTR = 'data-recued-packs-surface-manage';
+export const PACKS_SURFACE_ALL_PACKS_ATTR = 'data-recued-packs-surface-all-packs';
 export const PACKS_SURFACE_ADD_INPUT_ATTR = 'data-recued-packs-surface-add-input';
 export const PACKS_SURFACE_ADD_SUBMIT_ATTR = 'data-recued-packs-surface-add-submit';
 export const PACKS_SURFACE_ADD_ERROR_ATTR = 'data-recued-packs-surface-add-error';
@@ -77,7 +80,7 @@ export interface MountPacksSurfaceOptions {
   /** Mount the browse list into `host`; a row click calls `onSelect(slug)`. */
   mountList: (
     host: HTMLElement,
-    onSelect: (slug: string) => void,
+    onSelect: (slug: string, opener?: HTMLElement) => void,
     onPreview: (content: ListPreviewContent, opener: HTMLElement) => void,
   ) => {
     dispose: () => void;
@@ -123,6 +126,13 @@ export interface MountPacksSurfaceOptions {
    *  detail, which resolves it; an arbitrary URL surfaces the deferred-import
    *  notice inline. */
   enableAdd?: boolean;
+  headerActions?: HTMLElement;
+  managementContent?: HTMLElement;
+  listAlerts?: HTMLElement;
+  onCatalogueChange?: (showing: boolean) => void;
+  /** D-410 slice 10 — a line the route keeps first in the list: how many of the owner's own settings stand apart from
+   *  Recued's proposals. It shows with the list and hides with it, so a pack's page never reads it as its own. */
+  listLine?: HTMLElement;
 }
 
 export interface PacksSurfaceMount {
@@ -168,6 +178,32 @@ const mountCatalogueWorkspace = (
   return grid;
 };
 
+const cataloguePane = (doc: Document, label: string, attribute: string, id: string) => {
+  const trigger = doc.createElement('button');
+  trigger.type = 'button';
+  trigger.className = 'rx-btn rx-btn-secondary packs-catalogue-trigger';
+  trigger.setAttribute(attribute, '');
+  trigger.setAttribute('aria-controls', id);
+  trigger.textContent = label;
+  const panel = doc.createElement('div');
+  panel.id = id;
+  panel.className = 'packs-catalogue-pane';
+  const setOpen = (open: boolean): void => {
+    panel.hidden = !open;
+    trigger.setAttribute('aria-expanded', String(open));
+  };
+  setOpen(false);
+  trigger.addEventListener('click', () => setOpen(panel.hidden));
+  panel.addEventListener('keydown', (e) => {
+    const event = e as KeyboardEvent;
+    if (panel.hidden || event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+    event.stopPropagation();
+    setOpen(false);
+    trigger.focus();
+  });
+  return { trigger, panel, setOpen };
+};
+
 export const mountPacksSurface = (
   opts: MountPacksSurfaceOptions,
 ): PacksSurfaceMount => {
@@ -181,10 +217,14 @@ export const mountPacksSurface = (
   const root = doc.createElement('div');
   root.setAttribute(PACKS_SURFACE_HOST_ATTR, '');
 
-  // ── List view (Add header + the browse list) ──────────────────────
+  // The header actions and list controls stay mounted during a detail visit.
   const listView = doc.createElement('div');
   listView.setAttribute(PACKS_SURFACE_LIST_ATTR, '');
   listView.setAttribute('tabindex', '-1');
+  const headerActions = opts.headerActions ?? doc.createElement('div');
+  headerActions.addEventListener('click', () => { ++focusGeneration; });
+  headerActions.className = 'packs-catalogue-header-actions';
+  if (opts.headerActions === undefined) listView.appendChild(headerActions);
 
   let addError: HTMLElement | null = null;
   const setAddError = (msg: string | null): void => {
@@ -192,19 +232,22 @@ export const mountPacksSurface = (
     addError.textContent = msg ?? '';
     addError.hidden = msg === null;
   };
-  if (opts.enableAdd === true) {
+  const add = opts.enableAdd === true
+    ? cataloguePane(doc, 'Add pack', PACKS_SURFACE_ADD_OPEN_ATTR, 'packs-add-panel')
+    : null;
+  if (add !== null) {
     const addForm = doc.createElement('div');
     addForm.className = 'packs-surface-add';
     const input = doc.createElement('input') as HTMLInputElement;
     input.type = 'text';
     input.setAttribute(PACKS_SURFACE_ADD_INPUT_ATTR, '');
     input.className = 'packs-surface-add-input';
-    input.placeholder = 'Add by name or Marketplace address…';
+    input.placeholder = 'Name or Marketplace address';
     input.setAttribute('aria-label', 'Add a Pack by name or address');
     const submit = doc.createElement('button') as HTMLButtonElement;
     submit.type = 'button';
     submit.setAttribute(PACKS_SURFACE_ADD_SUBMIT_ATTR, '');
-    submit.className = 'rx-btn rx-btn-secondary rx-btn-sm packs-surface-add-submit';
+    submit.className = 'rx-btn rx-btn-secondary packs-surface-add-submit';
     submit.textContent = 'Add';
     addError = doc.createElement('p');
     addError.setAttribute(PACKS_SURFACE_ADD_ERROR_ATTR, '');
@@ -214,18 +257,15 @@ export const mountPacksSurface = (
 
     const runAdd = (): void => {
       const parsed = resolvePackInput(input.value);
-      if (parsed === null) {
-        setAddError(ADD_EMPTY);
-        return;
-      }
-      if ('url' in parsed) {
-        // Arbitrary (non-marketplace) URL — the local-import path is deferred.
-        setAddError(ADD_URL_DEFERRED);
+      if (parsed === null || 'url' in parsed) {
+        setAddError(parsed === null ? ADD_EMPTY : ADD_URL_DEFERRED);
+        input.focus();
         return;
       }
       setAddError(null);
       input.value = '';
-      goToDetail(parsed.slug); // the detail resolves + surfaces a bad slug
+      add.setOpen(false);
+      goToDetail(parsed.slug, false, add.trigger);
     };
     submit.addEventListener('click', runAdd);
     input.addEventListener('keydown', (e) => {
@@ -235,32 +275,48 @@ export const mountPacksSurface = (
         runAdd();
       }
     });
+    add.trigger.addEventListener('click', () => {
+      if (!add.panel.hidden) input.focus();
+    });
     addForm.appendChild(input);
     addForm.appendChild(submit);
-    listView.appendChild(addForm);
-    listView.appendChild(addError);
+    add.panel.appendChild(addForm);
+    add.panel.appendChild(addError);
+    headerActions.appendChild(add.trigger);
+    listView.appendChild(add.panel);
   }
 
-  // Installed-only toggle. Rendered only when the list can actually honour it,
-  // so it is never a control that looks live and does nothing.
+  const management = cataloguePane(doc, 'Manage', PACKS_SURFACE_MANAGE_ATTR, 'packs-manage-panel');
+  if (opts.managementContent !== undefined) {
+    management.panel.appendChild(opts.managementContent);
+    headerActions.appendChild(management.trigger);
+  }
+  listView.appendChild(management.panel);
+
   const listHost = doc.createElement('div');
   let installedOnly = false;
   let installedOnlyBusy = false;
-  const installedToggle = doc.createElement('button');
-  installedToggle.type = 'button';
-  installedToggle.setAttribute(PACKS_SURFACE_INSTALLED_ONLY_ATTR, '');
-  installedToggle.className = 'packs-surface-installed-toggle';
-  installedToggle.textContent = 'Installed only';
-  installedToggle.setAttribute('aria-pressed', 'false');
+  const catalogueScope = doc.createElement('div');
+  catalogueScope.className = 'packs-catalogue-scope';
+  catalogueScope.setAttribute('role', 'group');
+  catalogueScope.setAttribute('aria-label', 'Pack catalogue');
+  const scopeButton = (label: string, attr: string, pressed: boolean): HTMLButtonElement => {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.setAttribute(attr, '');
+    button.textContent = label;
+    button.setAttribute('aria-pressed', String(pressed));
+    catalogueScope.appendChild(button);
+    return button;
+  };
+  const installedToggle = scopeButton('Installed', PACKS_SURFACE_INSTALLED_ONLY_ATTR, false);
+  const allPacks = scopeButton('All packs', PACKS_SURFACE_ALL_PACKS_ATTR, true);
   const installedToggleError = doc.createElement('p');
   installedToggleError.setAttribute(PACKS_SURFACE_INSTALLED_ONLY_ERROR_ATTR, '');
   installedToggleError.setAttribute('role', 'alert');
   installedToggleError.className = 'packs-surface-installed-error';
   installedToggleError.hidden = true;
-  const catalogueActions = doc.createElement('div');
-  catalogueActions.className = 'packs-catalogue-actions';
-  catalogueActions.appendChild(installedToggle);
-  listView.appendChild(catalogueActions);
+  listView.appendChild(catalogueScope);
   listView.appendChild(installedToggleError);
   listView.appendChild(listHost);
 
@@ -365,7 +421,9 @@ export const mountPacksSurface = (
   };
 
   const currentListReturnTarget = (): HTMLElement | null =>
-    containsNode(listView, listReturnTarget) ? listReturnTarget : restoredSelectionTarget();
+    containsNode(listView, listReturnTarget) || containsNode(headerActions, listReturnTarget)
+      ? listReturnTarget
+      : restoredSelectionTarget();
 
   const focusElement = (element: HTMLElement | null): void => {
     if (element === null || element.hasAttribute?.('disabled')) return;
@@ -431,7 +489,7 @@ export const mountPacksSurface = (
   // browse state + the detail's resolved manifest both survive.
   const listMount = opts.mountList(
     listHost,
-    (slug) => goToDetail(slug),
+    (slug, opener) => goToDetail(slug, false, opener),
     (content, opener) => {
       ++focusGeneration;
       listReturnTarget = opener;
@@ -451,72 +509,77 @@ export const mountPacksSurface = (
     },
   );
   const catalogue = listMount.panel?.controls.parentElement;
-  if (catalogue != null) catalogueGrid = mountCatalogueWorkspace(doc, catalogue, preview.element);
+  if (catalogue != null) {
+    catalogueGrid = mountCatalogueWorkspace(doc, catalogue, preview.element);
+    const beforeResults = catalogue.querySelector('.packs-catalogue-workspace');
+    if (opts.listLine !== undefined) catalogue.insertBefore(opts.listLine, beforeResults);
+    if (opts.listAlerts !== undefined) catalogue.insertBefore(opts.listAlerts, beforeResults);
+  } else {
+    if (opts.listLine !== undefined) listView.insertBefore(opts.listLine, listHost);
+    if (opts.listAlerts !== undefined) listView.insertBefore(opts.listAlerts, listHost);
+  }
   let catalogueToolbar: HTMLElement | null = null;
   const setInstalledOnly = listMount.setInstalledOnly;
   if (setInstalledOnly === undefined) {
-    installedToggle.remove();
+    catalogueScope.remove();
     installedToggleError.remove();
   } else {
     const controls = listMount.panel?.controls;
     if (controls?.parentElement != null) {
+      const parent = controls.parentElement;
       catalogueToolbar = doc.createElement('div');
       catalogueToolbar.className = 'packs-catalogue-toolbar';
-      controls.parentElement.insertBefore(catalogueToolbar, controls);
-      catalogueToolbar.appendChild(catalogueActions);
-      catalogueToolbar.appendChild(installedToggleError);
+      parent.insertBefore(catalogueToolbar, controls);
+      catalogueToolbar.appendChild(catalogueScope);
       catalogueToolbar.appendChild(controls);
+      parent.insertBefore(installedToggleError, catalogueToolbar.nextSibling);
     }
-    // The list turns this on for itself when the roster shows anything installed
-    // (see `applyInstalledFirstDefault`). Mirror it onto the control, which is
-    // the only place the state is visible to the user.
-    listMount.onInstalledOnlyChange?.((on) => {
-      if (installedOnlyBusy) return; // a user press is mid-flight and owns the state
+    const paintScope = (on: boolean): void => {
       installedOnly = on;
-      installedToggle.setAttribute('aria-pressed', on ? 'true' : 'false');
+      installedToggle.setAttribute('aria-pressed', String(on));
+      allPacks.setAttribute('aria-pressed', String(!on));
+    };
+    // The list decides the installed-first default when the roster arrives.
+    listMount.onInstalledOnlyChange?.((on) => {
+      if (!installedOnlyBusy) paintScope(on);
     });
-    installedToggle.addEventListener('click', () => {
+    const changeScope = (on: boolean, button: HTMLButtonElement): void => {
       if (installedOnlyBusy) return;
       updateListContinuity(continuityDocument, PACK_BROWSE_CONTINUITY_KEY, {
+        focusedId: on ? 'installed' : 'all',
         focusKind: 'installed-toggle',
         scroll: readScrollPosition(),
       });
       const previous = installedOnly;
-      installedOnly = !previous;
-      // `aria-pressed` is the ONLY state carrier — the stylesheet keys off
-      // `[aria-pressed="true"]`. A parallel class would be a second source of
-      // truth for one fact, and the two drift.
-      installedToggle.setAttribute('aria-pressed', installedOnly ? 'true' : 'false');
+      paintScope(on);
       installedToggleError.textContent = '';
       installedToggleError.hidden = true;
-      // Keep the focused owner in the Tab order while the source swaps. ARIA
-      // communicates the inert/busy state; the explicit guard below prevents
-      // pointer or synthetic re-entry while native `disabled` would blur it.
+      // Keep the scope controls focusable while the source read is pending.
       installedOnlyBusy = true;
       installedToggle.setAttribute('aria-disabled', 'true');
-      installedToggle.setAttribute('aria-busy', 'true');
-      void setInstalledOnly(installedOnly)
+      allPacks.setAttribute('aria-disabled', 'true');
+      button.setAttribute('aria-busy', 'true');
+      void setInstalledOnly(on)
         .catch(() => {
-          installedOnly = previous;
-          installedToggle.setAttribute(
-            'aria-pressed',
-            installedOnly ? 'true' : 'false',
-          );
-          installedToggleError.textContent =
-            'Recued could not switch. Try again.';
+          paintScope(previous);
+          installedToggleError.textContent = 'Recued could not switch. Try again.';
           installedToggleError.hidden = false;
         })
         .finally(() => {
           installedOnlyBusy = false;
           installedToggle.removeAttribute('aria-disabled');
-          installedToggle.removeAttribute('aria-busy');
+          allPacks.removeAttribute('aria-disabled');
+          button.removeAttribute('aria-busy');
         });
-    });
+    };
+    installedToggle.addEventListener('click', () => changeScope(true, installedToggle));
+    allPacks.addEventListener('click', () => changeScope(false, allPacks));
   }
   const detailMount = opts.mountDetail(detailHost, handleSelection, {
     mount(opener, panel) {
       opener.addEventListener('click', () => { ++focusGeneration; });
-      catalogueActions.appendChild(opener);
+      management.panel.appendChild(opener);
+      if (management.trigger.parentElement !== headerActions) headerActions.appendChild(management.trigger);
       if (catalogueToolbar?.parentElement != null) {
         catalogueToolbar.parentElement.insertBefore(panel, catalogueToolbar.nextSibling);
       } else {
@@ -528,8 +591,10 @@ export const mountPacksSurface = (
 
   const paint = (): void => {
     const onDetail = active !== null;
+    headerActions.hidden = onDetail;
     listView.hidden = onDetail;
     detailHost.hidden = !onDetail;
+    opts.onCatalogueChange?.(!onDetail);
   };
 
   // The single funnel: the detail panel's own selection change (a row click we
@@ -543,7 +608,8 @@ export const mountPacksSurface = (
       listMount.refreshPrograms?.();
       focusElement(
         currentListReturnTarget()
-          ?? firstFocusable(listView)
+          ?? listHost.querySelector?.<HTMLElement>(`[${DISCOVER_PANEL_SEARCH_ATTR}]`)
+          ?? firstFocusable(listHost)
           ?? listView,
       );
       restoreScrollPosition(listScrollPosition);
@@ -569,17 +635,15 @@ export const mountPacksSurface = (
     opts.onNavigate?.(slug);
   }
 
-  function goToDetail(slug: string, fromPreview = false): void {
+  function goToDetail(slug: string, fromPreview = false, opener?: HTMLElement): void {
     setAddError(null);
     if (fromPreview) {
       // The preview has just hidden. Restore in full-width catalogue coordinates.
       restorePreviewPosition();
     } else if (active === null) {
-      const focused = (
-        doc as unknown as { activeElement?: HTMLElement | null }
-      ).activeElement ?? null;
-      const focusedInList = containsNode(listView, focused) && !containsNode(preview.element, focused)
-        ? focused : null;
+      const focused = opener ?? (doc!.activeElement as HTMLElement | null);
+      const focusedInList = (containsNode(listView, focused) || containsNode(headerActions, focused))
+        && !containsNode(preview.element, focused) ? focused : null;
       if (focusedInList !== null) {
         listReturnTarget = focusedInList;
         const focusedId = listReturnTarget.getAttribute?.('data-id') ?? null;
@@ -610,7 +674,8 @@ export const mountPacksSurface = (
     if (active === null) {
       updateListContinuity(continuityDocument, PACK_BROWSE_CONTINUITY_KEY, {
         focusedId: slug,
-        focusKind: listReturnIdentity?.action === true ? 'action' : 'card',
+        focusKind: listReturnTarget === add?.trigger ? 'add-pack'
+          : listReturnIdentity?.action === true ? 'action' : 'card',
         scroll: listScrollPosition,
       });
     }
@@ -631,18 +696,20 @@ export const mountPacksSurface = (
     const generation = ++focusGeneration;
     const ownsRestore = (): boolean =>
       !disposed && active === null && focusGeneration === generation;
+    const rememberedHeaderControl = rememberedList.focusKind === 'installed-toggle'
+      ? rememberedList.focusedId === 'all' ? allPacks : installedToggle
+      : rememberedList.focusKind === 'add-pack' ? add?.trigger ?? null : null;
+    // Header controls are ready as soon as the route mounts. The position of
+    // a returning card can be restored once the catalogue has read that page.
+    if (rememberedHeaderControl !== null) void Promise.resolve().then(() => {
+      if (ownsRestore()) focusElement(rememberedHeaderControl);
+    });
     const restoreInitialList = (): void => {
       if (!ownsRestore()) return;
       restoreScrollPosition(listScrollPosition);
-      const rememberedTarget = rememberedList.focusKind === 'installed-toggle'
-        ? installedToggle
-        : rememberedList.focusKind === 'card'
-          || rememberedList.focusKind === 'action'
-          ? restoredSelectionTarget()
-          : null;
-      // Query controls are restored by the discovery mount itself. Do not
-      // overwrite that handoff with an arbitrary first control here.
-      focusElement(rememberedTarget);
+      if (rememberedList.focusKind === 'card' || rememberedList.focusKind === 'action') {
+        focusElement(restoredSelectionTarget());
+      }
     };
     const listLoaded = listMount.whenLoaded?.(ownsRestore);
     if (listLoaded === undefined) void Promise.resolve().then(restoreInitialList);
@@ -742,56 +809,96 @@ ${catalogueWorkspace}, ${catalogueWorkspace} > .packs-catalogue-results { displa
     box-shadow: none;
   }
 }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-surface-add {
-  display: flex; gap: 8px; align-items: center; margin-bottom: 14px;
-  max-width: 620px; padding: 10px; border: 1px solid var(--border);
-  border-radius: 12px; background: var(--surface);
+[data-recued-packs-route] .packs-catalogue-header-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
 }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-surface-add-input {
+.packs-catalogue-header-actions:is([hidden], :empty) { display: none; }
+.packs-catalogue-trigger, [${PACKS_SURFACE_LIST_ATTR}] .discover-filter-trigger {
+  box-sizing: border-box; min-height: 40px; padding-inline: 12px;
+}
+[${PACKS_SURFACE_LIST_ATTR}] .packs-catalogue-pane {
+  box-sizing: border-box; display: grid; align-items: start; justify-items: start; gap: 8px;
+  max-width: min(100%, 640px); margin-block-end: 10px; padding: 10px;
+  border: 1px solid var(--border); border-radius: var(--wc-radius-lg, 12px);
+  background: var(--surface);
+}
+[${PACKS_SURFACE_LIST_ATTR}] .packs-catalogue-pane[hidden] { display: none; }
+.packs-catalogue-health { width: 100%; min-width: 0; }
+.packs-catalogue-health:empty { display: none; }
+.packs-catalogue-health > .packs-route-sign-ins > details { margin: 0; }
+[${PACKS_SURFACE_LIST_ATTR}] .packs-surface-add {
+  display: flex; width: 100%; gap: 8px; align-items: center;
+}
+[${PACKS_SURFACE_LIST_ATTR}] .packs-surface-add-input {
   box-sizing: border-box; flex: 1 1 240px; min-width: 0; font: inherit;
   font-size: 13px; color: var(--fg); background: var(--surface);
   border: 1px solid var(--border-strong); border-radius: var(--wc-radius, 6px);
   min-height: 40px; padding: 8px 11px;
 }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-surface-add-input::placeholder { color: var(--fg-subtle); }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-surface-add-input:focus-visible {
+[${PACKS_SURFACE_LIST_ATTR}] .packs-surface-add-input:focus-visible {
   outline: none; border-color: var(--accent); box-shadow: var(--wc-ring);
 }
-[${PACKS_SURFACE_ADD_ERROR_ATTR}] {
-  margin: 0 0 8px; font-size: 12px; color: var(--danger);
+[${PACKS_SURFACE_ADD_ERROR_ATTR}], [${PACKS_SURFACE_INSTALLED_ONLY_ERROR_ATTR}] {
+  margin: 0; font-size: 12px; color: var(--danger);
 }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-catalogue-actions {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-  margin-bottom: 10px;
+[${PACKS_SURFACE_LIST_ATTR}] [data-discover-compact-filters] { gap: 10px; }
+[${PACKS_SURFACE_LIST_ATTR}] .packs-catalogue-toolbar {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 12px;
 }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-catalogue-actions:empty { display: none; }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-surface-installed-toggle {
-  min-height: 36px; margin: 0; padding: 6px 12px;
-  border: 1px solid var(--border); border-radius: 999px;
-  background: var(--surface); color: var(--fg-muted); cursor: pointer;
-  font: inherit; font-size: 12px;
-  transition: border-color 90ms ease, background 90ms ease, color 90ms ease;
+[${PACKS_SURFACE_LIST_ATTR}] .packs-catalogue-scope {
+  box-sizing: border-box; display: inline-flex; align-items: stretch; gap: 2px; justify-self: start;
+  border: 1px solid var(--border); padding: 2px; border-radius: var(--wc-radius, 8px);
+  background: var(--surface-sunk, var(--surface));
 }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-surface-installed-toggle:hover {
-  border-color: var(--border-strong); color: var(--fg);
+.packs-catalogue-scope > button {
+  box-sizing: border-box; min-height: 34px; min-width: 0; padding: 4px 12px;
+  border: 1px solid transparent; border-radius: calc(var(--wc-radius, 8px) - 2px);
+  font: inherit; font-size: 13px; color: var(--fg-muted); background: transparent; cursor: pointer;
 }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-surface-installed-toggle[aria-pressed="true"] {
-  border-color: var(--accent); background: var(--accent-weak);
-  color: var(--fg); font-weight: 650;
+.packs-catalogue-scope > button:hover { color: var(--fg); }
+.packs-catalogue-scope > button[aria-pressed="true"] {
+  border-color: var(--border); background: var(--surface); color: var(--fg); font-weight: 650;
 }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-surface-installed-toggle[aria-disabled="true"] {
-  cursor: progress; opacity: .72;
+.packs-catalogue-scope > button[aria-disabled="true"] { cursor: progress; opacity: .72; }
+.packs-catalogue-scope > button:focus-visible {
+  outline: none; border-color: var(--accent); box-shadow: var(--wc-ring);
 }
-[${PACKS_SURFACE_HOST_ATTR}] .packs-surface-installed-toggle:focus-visible {
-  outline: none; border-color: var(--accent);
-  box-shadow: var(--wc-ring);
+[${PACKS_SURFACE_LIST_ATTR}] [data-discover-compact-filters] .discover-controls {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px;
+  padding: 0; border: 0; background: transparent;
 }
-[${PACKS_SURFACE_INSTALLED_ONLY_ERROR_ATTR}] {
-  margin: -4px 0 10px; font-size: 12px; color: var(--danger);
+[${PACKS_SURFACE_LIST_ATTR}] [data-discover-compact-filters] .discover-search { width: 100%; }
+[${PACKS_SURFACE_LIST_ATTR}] .discover-filter-panel {
+  box-sizing: border-box; display: grid; gap: 8px; padding: 10px 12px; min-width: 0;
+  border: 1px solid var(--border); border-radius: var(--wc-radius-lg, 12px); background: var(--surface);
 }
-@media (max-width: 560px) {
-  [${PACKS_SURFACE_HOST_ATTR}] .packs-surface-add { padding: 8px; }
-  [${PACKS_SURFACE_HOST_ATTR}] .packs-surface-add-submit { flex: 0 0 auto; }
-  [${PACKS_SURFACE_HOST_ATTR}] .packs-surface-installed-toggle { min-height: 44px; }
+[${PACKS_SURFACE_LIST_ATTR}] .discover-filter-panel[hidden] { display: none; }
+[${PACKS_SURFACE_LIST_ATTR}] .discover-filter-order {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 13px;
+}
+[${PACKS_SURFACE_LIST_ATTR}] .discover-filter-order .discover-sort { flex: 0 1 auto; }
+[${PACKS_SURFACE_LIST_ATTR}] .packs-catalogue-results .discover-grid { align-items: stretch; }
+[${PACKS_SURFACE_LIST_ATTR}] .packs-catalogue-results .discover-card {
+  grid-template-rows: auto 1fr auto; align-items: start; padding: 12px; gap: 6px;
+}
+[${PACKS_SURFACE_LIST_ATTR}] .discover-card-foot { grid-row: 3; }
+[${PACKS_SURFACE_LIST_ATTR}] .discover-action--installed {
+  color: var(--fg); cursor: pointer;
+}
+[${PACKS_SURFACE_LIST_ATTR}] .discover-action--installed:hover { border-color: var(--accent); }
+@media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
+  [${PACKS_SURFACE_LIST_ATTR}] .packs-catalogue-toolbar {
+    padding: 10px; border: 1px solid var(--border);
+    border-radius: var(--wc-radius-lg, 12px); background: var(--surface);
+  }
+}
+@media (max-width: 680px) {
+  [${PACKS_SURFACE_LIST_ATTR}] .packs-catalogue-toolbar { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px), (pointer: coarse) {
+  .packs-catalogue-trigger,
+  [${PACKS_SURFACE_LIST_ATTR}] :is(.discover-search,.discover-filter-trigger,.discover-sort,.discover-action,
+    .packs-surface-add-input,.packs-surface-add-submit) { min-height: 44px; }
+  .packs-catalogue-scope > button { min-height: 40px; }
 }
 `;

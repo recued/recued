@@ -274,6 +274,11 @@ export const composeMailChatTurns = (deps: ComposeMailChatTurnsDeps): MailChatTu
       assert_active: assertActive,
       complete_turn: complete,
       model_routing_snapshot: input.model_routing_snapshot,
+      // D-412 (the owner, 2026-12-01: "Email door lookups: yes and reply draft too") — every request here is proven
+      //   the owner's (D-318 step 2: their own mailbox sent it), more strongly than a Telegram connection's enrolled
+      //   sender is: the turn gets the lookups (D-412 slice 3) and may answer with a reply draft (D-408 slice 7). Recall
+      //   is not opened: it reads the channel, not this (D-213 §5).
+      owner_verified: true,
       ...(late !== null
         ? { fixed_answer: mailChatLateAnswer(late, input.received_at ?? now(), stale_after_minutes, now(), timeZone()) }
         : input.mail_ref ? { model_note: mailChatMailNote(input.mail_ref.slug, input.mail_ref.record_id) } : {}),

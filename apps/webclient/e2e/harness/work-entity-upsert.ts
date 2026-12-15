@@ -1,5 +1,7 @@
 import {
   BOOKING_DEFAULT_LIFECYCLE_STATE,
+  RECUED_BUILTIN_SOURCE_ID,
+  taskIdFromIdempotencyKey,
   type WorkEntity,
   type WorkEntityKind,
 } from '@recued/contracts';
@@ -45,12 +47,16 @@ const text = (value: unknown, fallback = ''): string =>
 const built = (args: Record<string, unknown>, kind: WorkEntityKind): WorkEntity | null => {
   const id = text(args.id, `${kind}-fixture-1`);
   switch (kind) {
-    case 'task':
-      return { ...identity, ...stamps, _kind: 'task', id,
+    case 'task': {
+      const keyed = args.id === undefined && typeof args.idempotency_key === 'string'
+        ? taskIdFromIdempotencyKey(args.idempotency_key) : null;
+      return { ...identity, ...stamps, _kind: 'task',
+        id: keyed ?? id, ...(keyed ? { source_id: RECUED_BUILTIN_SOURCE_ID('task') } : {}),
         title: text(args.title, 'Untitled task'), done: args.done === true,
         blocks_task_ids: [],
         ...(typeof args.due_at === 'number' ? { due_at: args.due_at } : {}),
         ...(typeof args.body === 'string' ? { body: args.body } : {}) };
+    }
     case 'note':
       return { ...identity, ...stamps, _kind: 'note', id,
         body: text(args.body), last_user_action_at: FIXED_NOW,

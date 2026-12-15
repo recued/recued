@@ -20,7 +20,9 @@
  *  kept without anything typed, and every typed value is taken out of its results too: the steps
  *  above are where typed text lives, under W2's rule. */
 
-import { CHAT_BROWSER_PLAN_HOLD_MS, type ExecutionBrowserFlowStep } from '@recued/contracts';
+import { CHAT_BROWSER_PLAN_HOLD_MS, isBrowserFailureObservation, isBrowserJsonRowsRecovery, kernelOpsInDomain, type BrowserDataStep, type BrowserFailureDetails, type BrowserJsonRowMismatch, type ExecutionBrowserFlowStep } from '@recued/contracts';
+import { browserPlanReceipts, type BrowserPlanDataReceipt, type BrowserPlanReceipt } from './browser-plan-receipts.js';
+import { browserJsonRowsRepairDigest, browserJsonRowsRepairStep } from '../browser-json-rows.js';
 
 /** A step, as the contracts name it for the owner's Learning page. */
 export type BrowserFlowStep = ExecutionBrowserFlowStep;
@@ -33,11 +35,25 @@ export interface BrowserFlowTurn {
   turn_id: string;
 }
 
+/** Exact checked repair of a submitted draft, kept without the text filled. */
+export interface BrowserPlanJsonRepair {
+  page: string;
+  source: string;
+  fill_step: number;
+  submit_step: number;
+  program_sha256: string;
+  literal_sha256?: string;
+  stage?: 'after_schema_rejection';
+  prepared?: { ref: string; step: BrowserDataStep };
+}
+
 /** D-402 slice A1 — one call a request made, as the plan records it. */
 export interface BrowserPlanCall {
   run_id: string;
   /** The recipe the call ran: a toolkit recipe, an internal one such as the document reader, any. */
   recipe_id: string;
+  /** Authored definition for a compound browser recipe with a compiler template. */
+  recipe_sha256?: string;
   /** D-402 slice B3 — the ops its steps run, in order: which reader a document was read with. */
   ops?: string[];
   /** Its arguments as dispatched, with every typed value taken out (`typed: true` marks where one
@@ -56,6 +72,22 @@ export interface BrowserPlanCall {
    *  {@link BROWSER_PLAN_MAX_RESULT_BYTES} are spent, oldest call first. */
   results?: Array<{ step_id: string; result: unknown }>;
   results_dropped?: true;
+  /** Links to outputs used by later browser calls, kept independently of page content. */
+  receipts?: readonly BrowserPlanReceipt[];
+  /** The prefix that ran before a browser batch stopped. */
+  completed_steps?: readonly number[];
+  /** A passive read established the HTTP error at the failed table lookup's address. */
+  failed_table_response?: { step: number; page: string; url: string; status: number };
+  /** A failed check still returned a fresh view after an acknowledged action. */
+  fresh_post_action?: true;
+  /** The exact document reached when an acknowledged action's text check missed. */
+  missed_landing_text?: { step: number; before_page: string; page: string };
+  controlled_region?: { page: string; ref: string; seconds: number };
+  json_rows_repair?: BrowserPlanJsonRepair;
+  /** The page rejected an acknowledged submission of an empty named-row draft. */
+  empty_json_rejection?: Pick<BrowserPlanJsonRepair, 'page' | 'source' | 'fill_step' | 'submit_step'>;
+  /** An observed row schema stopped a prepared fill before any browser effect. */
+  rejected_json_fill?: Pick<BrowserJsonRowMismatch, 'page' | 'ref' | 'fill_step' | 'source'>;
   /** D-402 slice B2 — each read's cleaned HTML, as the Bridge answered it, in order: what a selector is
    *  worked out from once the page has moved on (§4, rules 3 and 7). Taken back (`reads_dropped`)
    *  past {@link BROWSER_PLAN_MAX_READ_BYTES}, oldest call first. */
@@ -69,6 +101,9 @@ export interface BrowserPlanRead {
   page?: string;
   url: string;
   html: string;
+  truncated?: boolean;
+  /** The Act step that completed this observation, when captured within a batch. */
+  position?: number;
 }
 
 /** D-402 slice B1 — a step a call acted on, and where it sat in the call: the step's number in an Act
@@ -89,13 +124,18 @@ export interface BrowserFlowRecorder {
    *  recipe acts in a browser (a `core.dom.*` step), whose typed values are taken out of its
    *  arguments; another recipe's arguments are kept as given. A run resumed after an approval
    *  starts again under the same id and keeps its call. */
-  startCall(run_id: string, call: { recipe_id: string; args: Record<string, unknown>; browser?: boolean; ops?: string[] }): void;
+  startCall(run_id: string, call: { recipe_id: string; recipe_sha256?: string;
+    args: Record<string, unknown>; browser?: boolean; ops?: string[] }): void;
   /** D-402 slice B2 — a page the run read, as the Bridge's cleaned HTML. */
   recordRead(run_id: string, read: BrowserPlanRead): void;
+  /** Verified table and input bindings may outlive the returned preview. */
+  recordDataBinding(run_id: string, receipt: BrowserPlanDataReceipt): void;
+  recordEmptyJsonRejection(run_id: string, rejection: NonNullable<BrowserPlanCall['empty_json_rejection']>): void;
   /** D-402 slice A1 — how a bound run ended, and its steps' results. */
   finishCall(run_id: string, finish: {
     outcome: 'done' | 'failed' | 'held';
     error_code?: string;
+    browser_failure?: BrowserFailureDetails;
     steps?: ReadonlyArray<{ id: string; result: unknown }>;
   }): void;
   /** The steps of the session's turns that `inTurn` accepts, in the order they were done. */
@@ -204,7 +244,10 @@ const bridgeIdsOf = (value: unknown, into: string[], depth = 0): void => {
   for (const [key, item] of Object.entries(value)) if (key !== 'bridge_id' && key !== 'page') bridgeIdsOf(item, into, depth + 1);
 };
 
-type HeldCall = BrowserPlanCall & { turn_id: string; typed: string[]; result_bytes: number; read_bytes?: number };
+type HeldCall = BrowserPlanCall & {
+  turn_id: string; typed: string[]; browser: boolean; result_bytes: number; read_bytes?: number;
+  data_bindings?: BrowserPlanDataReceipt[];
+};
 type HeldStep = BrowserFlowStep & { turn_id: string; run_id: string; position?: number };
 
 export const createBrowserFlowRecorder = (options: { now?: () => number; holdMs?: number } = {}): BrowserFlowRecorder => {
@@ -256,7 +299,8 @@ export const createBrowserFlowRecorder = (options: { now?: () => number; holdMs?
       call.reads_dropped = true;
     }
   };
-  const copy = ({ turn_id: _turn, typed: _typed, result_bytes: _bytes, read_bytes: _reads, ...call }: HeldCall): BrowserPlanCall =>
+  const copy = ({ turn_id: _turn, typed: _typed, browser: _browser, result_bytes: _bytes, read_bytes: _reads,
+    data_bindings: _bindings, ...call }: HeldCall): BrowserPlanCall =>
     structuredClone(call);
   const callOf = (run_id: string): HeldCall | undefined => {
     const bound = runs.get(run_id);
@@ -278,13 +322,18 @@ export const createBrowserFlowRecorder = (options: { now?: () => number; holdMs?
     startCall(run_id, call) {
       const bound = runs.get(run_id);
       if (bound === undefined || callOf(run_id) !== undefined) return;
-      const { args, typed } = call.browser === true ? browserPlanArgs(call.args) : { args: { ...call.args }, typed: [] };
+      const direct = call.recipe_id === 'run-ingredient' && record(call.args.input)
+        ? kernelOpsInDomain('dom').find(op => op.backing_slug === call.args.ingredient_slug) : undefined;
+      const browser = call.browser === true || direct !== undefined;
+      const supplied = direct !== undefined ? call.args.input as Record<string, unknown> : call.args;
+      const { args, typed } = browser ? browserPlanArgs(supplied) : { args: { ...supplied }, typed: [] };
       const fits = bytesOf(args) <= BROWSER_PLAN_MAX_ARGS_BYTES;
       const calls = plans.get(bound.session_id) ?? [];
       calls.push({
-        run_id, recipe_id: call.recipe_id, ...(call.ops !== undefined && call.ops.length > 0 ? { ops: call.ops.slice(0, 20) } : {}),
+        run_id, recipe_id: direct?.op ?? call.recipe_id, ...(call.ops !== undefined && call.ops.length > 0 ? { ops: call.ops.slice(0, 20) } : {}),
+        ...(call.recipe_sha256 !== undefined ? { recipe_sha256: call.recipe_sha256 } : {}),
         ...(fits ? { args } : { args_dropped: true as const }),
-        started_at: now(), bridge_ids: [], turn_id: bound.turn_id, typed, result_bytes: 0,
+        started_at: now(), bridge_ids: [], turn_id: bound.turn_id, typed, browser, result_bytes: 0,
       });
       plans.set(bound.session_id, calls.slice(-BROWSER_PLAN_MAX_CALLS));
     },
@@ -293,10 +342,23 @@ export const createBrowserFlowRecorder = (options: { now?: () => number; holdMs?
       if (call === undefined || read.html === '' || read.url === '') return;
       const bytes = Buffer.byteLength(read.html, 'utf8');
       if (bytes > BROWSER_PLAN_MAX_READ_BYTES) { call.reads_dropped = true; return; }
-      (call.reads ??= []).push({ ...(read.page !== undefined ? { page: read.page } : {}), url: read.url, html: read.html });
+      (call.reads ??= []).push({ ...(read.page !== undefined ? { page: read.page } : {}), url: read.url, html: read.html,
+        ...(read.truncated !== undefined ? { truncated: read.truncated } : {}),
+        ...(read.position !== undefined ? { position: read.position } : {}) });
       call.read_bytes = (call.read_bytes ?? 0) + bytes;
       const bound = runs.get(run_id);
       if (bound !== undefined) readsWithinBudget(plans.get(bound.session_id) ?? []);
+    },
+    recordDataBinding(run_id, receipt) {
+      const call = callOf(run_id);
+      if (!call?.browser || call.outcome === 'done' || call.outcome === 'failed') return;
+      const bindings = (call.data_bindings ??= []);
+      if (bindings.length >= BROWSER_FLOW_MAX_STEPS || bindings.some(old => old.ref === receipt.ref && old.position === receipt.position && old.field === receipt.field)) return;
+      bindings.push(receipt);
+    },
+    recordEmptyJsonRejection(run_id, rejection) {
+      const call = callOf(run_id);
+      if (call?.browser && call.outcome !== 'done' && call.outcome !== 'failed') call.empty_json_rejection = rejection;
     },
     finishCall(run_id, finish) {
       const call = callOf(run_id);
@@ -305,6 +367,83 @@ export const createBrowserFlowRecorder = (options: { now?: () => number; holdMs?
       call.outcome = finish.outcome;
       if (finish.error_code !== undefined) call.error_code = finish.error_code;
       else delete call.error_code;
+      const progress = finish.browser_failure?.batch_progress;
+      delete call.failed_table_response;
+      if (progress !== undefined) {
+        const failed = Array.isArray(call.args?.steps) ? call.args.steps[progress.failed_step - 1] : undefined;
+        const failedTable = record(failed) && (failed.do ?? failed.type ?? failed.action) === 'table' && failed.choices === undefined;
+        call.completed_steps = [...new Set([
+          ...progress.completed_steps,
+          // Opening a table's tab does not complete the lookup on it.
+          ...progress.effects.filter(effect => effect.step <= progress.failed_step && effect.acknowledged > 0
+            && (effect.step !== progress.failed_step || !failedTable)
+            && effect.acknowledged === effect.attempted).map(effect => effect.step),
+          ...(finish.browser_failure?.completed_files ?? []).filter(file => file.step <= progress.failed_step).map(file => file.step),
+        ])];
+        const observation = finish.browser_failure?.failure_observation;
+        if (failedTable && typeof failed.url === 'string' && URL.canParse(failed.url)
+          && finish.outcome === 'failed' && finish.error_code === 'DOM_SELECTOR_NOT_FOUND'
+          && isBrowserFailureObservation(observation) && observation.step === progress.failed_step
+          && observation.current_page === progress.current_page && progress.page_state === 'ready'
+          && progress.effects.every(effect => effect.attempted === effect.acknowledged)) {
+          const url = new URL(failed.url);
+          const view = observation.view;
+          const status = view?.read_state.document_response_status;
+          if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password
+            && view?.url === url.href && view.read_state.scope.kind === 'page' && view.read_state.settled === true
+            && view.read_state.loading === false && status !== undefined && status >= 400) {
+            call.failed_table_response = { step: observation.step, page: view.page, url: url.href, status };
+          }
+        }
+      } else delete call.completed_steps;
+      const rowRecovery = finish.browser_failure?.json_rows_recovery;
+      const rejected = finish.browser_failure?.json_row_mismatch
+        ?? (rowRecovery?.stage === 'before_fill' ? rowRecovery : undefined);
+      if (finish.outcome === 'failed' && rejected && progress?.failed_step === rejected.fill_step
+        && progress.effects.length === 0 && !finish.browser_failure?.completed_data_truncated) {
+        const { page, ref, fill_step, source } = rejected;
+        call.rejected_json_fill = { page, ref, fill_step, source };
+      } else delete call.rejected_json_fill;
+      const observed = finish.browser_failure?.post_action;
+      if (observed?.view_status === 'fresh' && observed.action_status === 'acknowledged') call.fresh_post_action = true;
+      else delete call.fresh_post_action;
+      const regionCheck = finish.browser_failure?.check_failure;
+      if (finish.outcome === 'failed' && finish.error_code === 'DOM_CHECK_FAILED'
+        && observed?.view_status === 'fresh' && observed.action_status === 'acknowledged'
+        && observed.transition === 'new_document' && observed.check_status === 'failed'
+        && observed.current_page && observed.view?.page === observed.current_page
+        && regionCheck?.step === observed.after_step && regionCheck.step === progress?.failed_step
+        && regionCheck.selector === 'body' && regionCheck.until === 'shown' && regionCheck.match_state === 'text_mismatch'
+        && regionCheck.text && !regionCheck.text_truncated) {
+        call.missed_landing_text = { step: observed.after_step, before_page: observed.before_page, page: observed.current_page };
+      } else delete call.missed_landing_text;
+      if (finish.outcome === 'failed' && finish.error_code === 'DOM_CHECK_FAILED' && observed?.controlled_region_ref
+        && observed.current_page && regionCheck?.step === progress?.failed_step && regionCheck?.match_state === 'absent') {
+        call.controlled_region = { page: observed.current_page, ref: observed.controlled_region_ref,
+          seconds: Math.ceil(regionCheck.timeout_ms / 1_000) };
+      } else delete call.controlled_region;
+      const emptyDraft = call.empty_json_rejection;
+      if (emptyDraft && (finish.outcome !== 'failed' || finish.error_code !== 'DOM_CHECK_FAILED'
+        || !call.fresh_post_action || observed?.transition !== 'same_document' || observed.current_page !== emptyDraft.page
+        || observed.after_step !== emptyDraft.submit_step || progress?.failed_step !== emptyDraft.submit_step)) {
+        delete call.empty_json_rejection;
+      }
+      const repaired = rowRecovery;
+      const failedDownload = finish.error_code === 'INGREDIENT_ADAPTER_ALL_FAILED' && progress?.failed_step === observed?.after_step;
+      const failedCheck = finish.error_code === 'DOM_CHECK_FAILED' && observed?.check_status === 'failed'
+        && progress?.failed_step === observed.after_step + 1 && finish.browser_failure?.check_failure;
+      const schemaRejection = finish.error_code === 'DOM_CHECK_FAILED' && repaired?.stage === 'after_schema_rejection'
+        && progress?.failed_step === observed?.after_step;
+      if (finish.outcome === 'failed' && (failedDownload || failedCheck || schemaRejection)
+        && isBrowserJsonRowsRecovery(repaired) && observed?.view_status === 'fresh' && observed.action_status === 'acknowledged'
+        && observed.transition === 'same_document' && observed.current_page === repaired.page && repaired.fill_step + 1 === observed.after_step) {
+        const step = browserJsonRowsRepairStep(repaired);
+        call.json_rows_repair = { page: repaired.page, source: repaired.source, fill_step: repaired.fill_step,
+          submit_step: observed.after_step, program_sha256: browserJsonRowsRepairDigest(step),
+          ...(schemaRejection ? { stage: 'after_schema_rejection' } : {}),
+          ...(schemaRejection && repaired.literal_sha256 ? { literal_sha256: repaired.literal_sha256 } : {}),
+          ...(repaired.ordered_data_ref ? { prepared: { ref: repaired.ordered_data_ref, step } } : {}) };
+      } else delete call.json_rows_repair;
       if (finish.steps !== undefined) {
         // What went into a protected field: a typed value no step of this run kept, since W2 keeps
         // every other one with its step. A step whose element was never described (an older Bridge,
@@ -317,6 +456,20 @@ export const createBrowserFlowRecorder = (options: { now?: () => number; holdMs?
           .filter((step) => step.result !== undefined && step.result !== null)
           .map((step) => ({ step_id: step.id, result: withoutTyped(step.result, unkept) }));
         for (const step of results) bridgeIdsOf(step.result, call.bridge_ids);
+        if (call.browser || finish.browser_failure !== undefined) {
+          const protectedText = (value: string): boolean => unkept.some(text => text.length > 0 && value.includes(text));
+          const bindings = (call.data_bindings ?? []).flatMap(({ unique_headers, latest_input, rate_selection, ...receipt }) => {
+            if (protectedText(receipt.ref) || receipt.batch_name && protectedText(receipt.batch_name)) return [];
+            const headers = unique_headers?.filter(label => !protectedText(label));
+            return [{ ...receipt, ...(headers ? { unique_headers: headers } : {}),
+              ...(latest_input && !protectedText(latest_input) ? { latest_input } : {}),
+              ...(rate_selection && !protectedText(rate_selection.rate_source) && !protectedText(rate_selection.selected_rate_ref)
+                ? { rate_selection } : {}) }];
+          });
+          const receipts = browserPlanReceipts(results, finish.browser_failure, bindings);
+          if (receipts.length > 0) call.receipts = receipts;
+          else delete call.receipts;
+        }
         // What went into a protected field never stays in a read either.
         if (call.reads !== undefined && unkept.length > 0) {
           call.reads = call.reads.map((read) => ({ ...read, html: withoutTyped(read.html, unkept) as string }));
@@ -334,7 +487,10 @@ export const createBrowserFlowRecorder = (options: { now?: () => number; holdMs?
         if (bound !== undefined) withinBudget(plans.get(bound.session_id) ?? []);
       }
       // A finished run's typed values are no longer needed; a resume starts the call again.
-      if (finish.outcome !== 'held') call.typed = [];
+      if (finish.outcome !== 'held') {
+        call.typed = [];
+        delete call.data_bindings;
+      }
     },
     stepsFor(session_id, inTurn) {
       sweep();

@@ -26,7 +26,7 @@ export interface StartListenerExposureRuntimeOptions {
   >;
   readonly runtime: Omit<
     StartPostListenerRuntimeOptions,
-    'server' | 'lanAdvertisedAddress' | 'webclientServed' | 'actualPort' | 'eventTriggerDispatcher' | 'watchManager' | 'messengerIngressSupervisor' | 'runUpdateBootReconcile'
+    'server' | 'lanAdvertisedAddress' | 'webclientServed' | 'actualPort' | 'eventTriggerDispatcher' | 'watchManager' | 'taskReadyReminders' | 'formResponseBatches' | 'recordsRecipeBatches' | 'fileRecipeBatches' | 'messengerIngressSupervisor' | 'runUpdateBootReconcile'
   >;
   readonly publishWsHandleForLockout: (
     wsHandle: ComposeListenersResult['serverHandlerSet']['wsHandle'],
@@ -81,6 +81,10 @@ export const startListenerExposureRuntime = async (
     eventTriggerDispatcher: listeners.eventTriggerDispatcher,
     // Poll-manager / G6 — same posture for the watch manager.
     watchManager: listeners.watchManager,
+    ...(listeners.taskReadyReminders ? { taskReadyReminders: listeners.taskReadyReminders } : {}),
+    ...(listeners.formResponseBatches ? { formResponseBatches: listeners.formResponseBatches } : {}),
+    ...(listeners.recordsRecipeBatches ? { recordsRecipeBatches: listeners.recordsRecipeBatches } : {}),
+    ...(listeners.fileRecipeBatches ? { fileRecipeBatches: listeners.fileRecipeBatches } : {}),
     messengerIngressSupervisor: listeners.messengerIngressSupervisor,
     // D-178 slice 4b — on-boot update reconcile thunk; the post-housekeeping
     // tail runs it after markBooted.

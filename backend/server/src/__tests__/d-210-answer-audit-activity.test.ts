@@ -64,6 +64,31 @@ describe('D-210 — buildAnswerActivity', () => {
     expect(entry.detail).toContain('(allow_trigger)');
   });
 
+  it('D-409 ruling 16 — "Always allow (30 days / 100 uses)", a learned rule, is consent', () => {
+    // It was missing from the map, so the owner's yes was kept as a denial (found 2026-12-08).
+    const entry = buildAnswerActivity(record({ option: 'allow_learned', option_label: 'Always allow (30 days / 100 uses)' }));
+    expect(entry.action).toBe('approval_allow');
+    expect(entry.detail).toContain('(allow_learned)');
+  });
+
+  it('D-410 slice 10, part 3 — a held batch\'s Release is consent and its Hold a hold; on any other ask they are a '
+    + 'pack\'s strings', () => {
+    const held = { handler_kind: 'gateway.preflight.gathered', handler_payload: { held_batch: true, members: [] } };
+    expect(buildAnswerActivity(record({ ...held, option: 'release', option_label: 'Release' })).action).toBe('approval_allow');
+    expect(buildAnswerActivity(record({ ...held, option: 'hold', option_label: 'Hold' })).action).toBe('approval_hold');
+    // A round's own gathered approval, a call's own and a pack's ask: an answer they never offer, kept as any unknown.
+    const others = [
+      { handler_kind: 'gateway.preflight.gathered', handler_payload: { members: [] } },
+      { handler_kind: 'gateway.preflight', handler_payload: { held_batch: true } },
+      { handler_kind: 'schedule.missed_runs' },
+    ];
+    for (const ask of others) {
+      for (const option of ['release', 'hold']) {
+        expect(buildAnswerActivity(record({ ...ask, option })).action, `${ask.handler_kind} ${option}`).toBe('approval_deny');
+      }
+    }
+  });
+
   it('records an UNKNOWN option as a denial, never as consent', () => {
     // The block audits every ask kind, not just `gateway.preflight`, and a
     // non-preflight ask's options are arbitrary pack strings. Reading an
@@ -98,6 +123,10 @@ describe('D-210 — buildAnswerActivity', () => {
     // the decision after all, just later and more quietly.
     expect(RESERVE_ACTIONS.has('approval_allow')).toBe(true);
     expect(RESERVE_ACTIONS.has('approval_deny')).toBe(true);
+  });
+
+  it('D-410 slice 10, part 3 — a held batch\'s Hold is reserve-class too: why each of its calls waits on its own', () => {
+    expect(RESERVE_ACTIONS.has('approval_hold')).toBe(true);
   });
 });
 

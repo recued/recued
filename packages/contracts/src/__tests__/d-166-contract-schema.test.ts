@@ -31,6 +31,8 @@ const EXPECTED_DISPATCH_ROLES = [
   'owner_tool_version',
   // D-321 — where the owner set a cli catalog's program.
   'owner_tool_path',
+  // D-410 ruling 16 — the owner's own checks for an op.
+  'owner_op_checks',
   'grant_resolution',
   'approval_composition',
   'risk_override',
@@ -276,6 +278,8 @@ describe('D-165 contract schema seed', () => {
       'policy_resolution',
       'override',
       'owner_operation',
+      // D-410 ruling 16 — one row per check of the owner's own.
+      'owner_op_check',
       // D-321 — one owner choice per cli catalog's tool.
       'owner_tool_version',
       // D-321 — one owner location per cli catalog's program.
@@ -322,6 +326,8 @@ describe('D-165 contract schema seed', () => {
       'merge_card_resolution',
       'override_policy',
       'owner_operation_policy',
+      // D-410 ruling 16 — one check of the owner's own.
+      'owner_op_check_policy',
       // D-321 — `{ outside, version_hash }`.
       'owner_tool_version_policy',
       // D-321 — `{ binary, path }`.
@@ -402,6 +408,16 @@ describe('D-165 contract schema seed', () => {
     expect(owner.merge_rule).toBe('override');
   });
 
+  it('pins D-410 owner checks as an actorless operation key, one row per check', () => {
+    const checks = D165_CONTRACT_SCHEMA.composite_keys.owner_op_check;
+    expect(checks.segments).toEqual(['ingredient_id', 'operation_id', 'check_id']);
+    expect(checks.required).toEqual(['ingredient_id', 'operation_id', 'check_id']);
+    expect(checks.applies_to).toEqual(['owner_op_checks']);
+    expect(checks.merge_rule).toBe('override');
+    expect(checks.writeable_by).toBe('user');
+    expect(D165_CONTRACT_SCHEMA.value_shapes.owner_op_check_policy?.required).toEqual(['name', 'terms_hash']);
+  });
+
   it('pins D-321 owner tool choices as an exact actorless catalog key', () => {
     const tool = D165_CONTRACT_SCHEMA.composite_keys.owner_tool_version;
     expect(tool.segments).toEqual(['ingredient_id']);
@@ -454,6 +470,8 @@ describe('D-165 contract schema seed', () => {
       policy_resolution: 20,
       override: 30,
       owner_operation: 0,
+      // D-410 ruling 16 — one row per check, no composition.
+      owner_op_check: 0,
       // D-321 — one row per cli catalog, no composition.
       owner_tool_version: 0,
       owner_tool_path: 0,

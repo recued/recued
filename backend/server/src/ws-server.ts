@@ -185,6 +185,7 @@ import {
   makeNotificationsHandlers,
   type NotificationRpcDeps,
 } from './notifications-handler.js';
+import { makeBrowserApprovalHandlers, makeBrowserReminderHandlers } from './reminders/browser-reminder-push-handler.js';
 // D-169 P1 — `system.status` rpc slice. Bridge side-panel reads its
 // rich status snapshot from here on mount + periodic refresh.
 import {
@@ -460,6 +461,10 @@ import { makeSavedDataViewHandlers } from './saved-data-view-handler.js';
 import { makeMailFactRpcHandlers, type MailFactRpcDeps } from './mail-facts/mail-fact-rpc-handler.js';
 import { makeMailWorkRpcHandlers } from './mail-work-rpc-handler.js';
 import { makeRecordChatRpcHandlers } from './record-chat-service.js';
+import { makeAiAutomationCaseRpcHandlers } from './ai-automation/case-rpc-handler.js';
+import { makeAiAutomationAsksRpcHandlers } from './ai-automation/asks-rpc-handler.js';
+import { makeOpProofRpcHandlers } from './op-proof-rpc.js';
+import { makeOwnerCheckRpcHandlers } from './owner-check-rpc.js';
 import type { MailWorkService } from './mail-work-service.js';
 import { makePreapprovalHandlers, type PreapprovalHandlerDeps } from './preapproval-handler.js';
 import type { SavedDataViewStore } from './saved-data-view-store.js';
@@ -473,6 +478,7 @@ import {
   makeBridgeCapabilityHandlers,
   type BridgeCapabilityHandlerDeps,
 } from './bridge-capability-handler.js';
+import { makeBridgeNoteClipHandlers } from './bridge-note-clip-handler.js';
 import { makeRecoveryHandlers } from './recovery-key-processor.js';
 import { makeConfigHandlers } from './config-schema.js';
 import type {
@@ -1195,7 +1201,7 @@ export interface AttachWebSocketOptions {
   quietHoursDeps?: import('./quiet-hours-handler.js').QuietHoursRpcDeps;
   /** D-324 — `reminder.*`, the Data → Reminders list. `reminder.` is an MCP
    *  reserved prefix. Absent → those methods return `not_configured`. */
-  reminderDeps?: { dispatchers: import('./reminders/reminder-service.js').ReminderDispatchers };
+  reminderDeps?: import('./reminders/reminder-rpc-handler.js').ReminderRpcDeps;
   yoursDeps?: import('./situations/yours-service.js').YoursService;
   /** Supervision feature — owner-only `supervision.*` rpc deps (cli-daemon
    *  keep-alive). `supervision.` is in `MCP_RESERVED_RPC_PREFIXES`. Absent →
@@ -1472,6 +1478,15 @@ export interface AttachWebSocketOptions {
   mailWorkService?: MailWorkService;
   /** D-408 slice 3 — a record's lasting Chat. Paired owner only. */
   recordChatService?: import('./record-chat-service.js').RecordChatService;
+  /** D-410 slice 4a — an AI automation's case: read, taken over, handed back. Paired owner only, MCP-reserved. */
+  aiAutomationCases?: import('./ai-automation/case-rpc-handler.js').AiAutomationCaseControls;
+  /** D-410 slice 4a, part 2's last step — every ask of one kind, approved at once. Paired owner only, MCP-reserved. */
+  aiAutomationAsks?: import('./ai-automation/asks-rpc-handler.js').AiAutomationAsksApproval;
+  /** D-410 slice 9, part 2 — an op's proof: its test against a record, and the proofs kept. Paired owner only,
+   *  MCP-reserved (`collection.operation.`). */
+  opProofs?: import('./op-proof-rpc.js').OpProofRpcDeps;
+  /** D-410 ruling 16 — the owner's own checks for an op: written, listed, removed. Paired owner only, MCP-reserved. */
+  ownerChecks?: import('./owner-check-rpc.js').OwnerCheckRpcDeps;
   mailFollowUpDeps?: MailFollowUpRpcDeps;
   /** D-221 owner-only `records.*` explorer/lifecycle control plane. */
   recordsRpcDeps?: RecordsRpcDeps;
@@ -1673,7 +1688,7 @@ const buildWsBinding = (
     workEntityCrudDeps,
     formResponseDeps,
     mailFactRpcDeps,
-    mailWorkService, mailFollowUpDeps, recordChatService,
+    mailWorkService, mailFollowUpDeps, recordChatService, aiAutomationCases, aiAutomationAsks, opProofs, ownerChecks,
     recordsRpcDeps,
     ownerStorageRpcDeps,
     savedDataViewStore,
@@ -1809,6 +1824,7 @@ const buildWsBinding = (
     localManifestStore: executeDeps?.localManifestStore,
   });
   const checkedDishDeps = withDishConnectionCheck(dishDeps, packConnectionsDeps);
+  if (checkedDishDeps && executeDeps) checkedDishDeps.groupRecipeOf = recipeId => executeDeps.recipeStore.get(recipeId);
   // Yours holds these same dependencies before the RPC dispatcher is built.
   // Late-bind its direct saves to the same account validation as dishes.create.
   if (dishDeps && checkedDishDeps?.checkConnectionChoices) dishDeps.checkConnectionChoices = checkedDishDeps.checkConnectionChoices;
@@ -1873,7 +1889,10 @@ const buildWsBinding = (
     makeSupervisionHandlers(supervisionDeps),
     makeUpdateHandlers(updateDeps),
     makeRecoveryHandlers(recoveryKeyCheck, recoveryVaultDeps),
-    makeConfigHandlers(llmConfigManager, runtimeConfig, llmProbe),
+    makeConfigHandlers(llmConfigManager, runtimeConfig, llmProbe, scheduleDeps ? {
+      schedules: scheduleDeps,
+      recipeName: id => executeDeps?.recipeStore.get(id)?.metadata.name,
+    } : undefined),
     makeSellerOverviewHandlers(sellerStore ? {
       sellerStore,
       ...(sellerOrderStore ? { sellerOrderStore } : {}),
@@ -1944,7 +1963,7 @@ const buildWsBinding = (
     // Poll-manager / G6 — watch pause/resume + topology list.
     makeWatchHandlers(watchDeps),
     // Phase G (D-109) — archive export/import rpc (Config → Archive).
-    makeArchiveHandlers(archiveDeps).slice,
+    makeArchiveHandlers(archiveDeps, workEntityCrudDeps?.store).slice,
     // D-116 Phase 3 — `runtime.testTrigger` pair-rpc forwarder for
     // Kitchen's warehouse-routed trigger-test flow.
     makeTriggerTestRpcHandlers(triggerTestRpcDeps),
@@ -2060,6 +2079,8 @@ const buildWsBinding = (
     // so MCP-channel agents cannot drive these mutators (the D-138
     // ratchet test asserts the prefix stays reserved).
     makeNotificationsHandlers(notificationsDeps),
+    makeBrowserReminderHandlers(notificationsDeps?.browserReminders),
+    makeBrowserApprovalHandlers(notificationsDeps?.browserApprovals),
     // D-169 P1 — `system.status` rpc slice. Bridge side-panel section
     // #1 reads on mount + each periodic refresh; webclient server
     // dashboard adopts the same rpc when it ships (O-7). Reserved
@@ -2136,6 +2157,7 @@ const buildWsBinding = (
     // `client_token_id` as the registry key; channel-isolation is
     // belt-and-suspenders via the `bridge.` reserved-prefix gate.
     makeBridgeCapabilityHandlers(bridgeCapabilityDeps),
+    makeBridgeNoteClipHandlers(),
     // D-136 §A.13.5 P7.G — Settings → MCP per-topic visibility toggle.
     // Wires `mcp.visibility.{read,write}` against the same store the
     // MCP-side read gates consult, so a user toggle takes effect
@@ -2254,7 +2276,9 @@ const buildWsBinding = (
     // every `reception.*` method returns `not_configured` (db-less
     // harness, pre-D-149 boot, or master_dek still locked so the
     // reception pepper can't be derived).
-    makeReceptionHandlers(receptionDeps),
+    makeReceptionHandlers(receptionDeps && workEntityCrudDeps
+      ? { ...receptionDeps, jobProjects: workEntityCrudDeps }
+      : receptionDeps),
     // D-173 N.2 — Reception Inbox rpc trio (the review-then-approve inbox
     // over held `approval_required` operations). `reception.inbox.approve` is
     // the SOLE writer of `checkpoint.arg_overrides` (the N.5 security
@@ -2310,10 +2334,18 @@ const buildWsBinding = (
     makeMailFactRpcHandlers(mailFactRpcDeps),
     makeMailWorkRpcHandlers(mailWorkService),
     makeRecordChatRpcHandlers(recordChatService),
+    // D-410 slice 4a — an AI automation's case: read, taken over, handed back (ruling 15).
+    makeAiAutomationCaseRpcHandlers(aiAutomationCases),
+    // D-410 slice 4a, part 2's last step — every ask of one kind, approved at once (§15.5).
+    makeAiAutomationAsksRpcHandlers(aiAutomationAsks),
+    // D-410 slice 9, part 2 — an op's proof (§3.4, 10).
+    makeOpProofRpcHandlers(opProofs),
+    // D-410 ruling 16 — the owner's own checks (§3.8).
+    makeOwnerCheckRpcHandlers(ownerChecks),
     makeMailFollowUpHandlers(mailFollowUpDeps),
     // D-221 — full-ref Records explorer and lifecycle controls. Every arrow
     // enforces a registered paired client and `records.` is MCP-reserved.
-    makeRecordsRpcHandlers(recordsRpcDeps),
+    makeRecordsRpcHandlers(recordsRpcDeps, savedDataViewStore),
     // D-403 — the owner's storage view and purge; paired-owner only, MCP-reserved like `records.`.
     makeOwnerStorageRpcHandlers(ownerStorageRpcDeps),
     makeSavedDataViewHandlers(savedDataViewStore),

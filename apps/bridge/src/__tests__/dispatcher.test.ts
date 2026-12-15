@@ -75,6 +75,30 @@ const buildDeps = (
   idempotency,
 });
 
+describe('recorded redirect grants', () => {
+  it.each([
+    [true, true, 'ok'],
+    [true, false, 'rejected'],
+    [false, true, 'rejected'],
+  ])('intersects ingredient scope %s and user scope %s for the landing origin', async (inIngredient, inGrant, status) => {
+    const start = 'https://entry.example/*';
+    const landing = 'https://publication.example';
+    const landingScope = landing + '/*';
+    const opener = { ...ingredient, domain_allowlist: inIngredient ? [start, landingScope] : [start] };
+    const grants = createInMemoryBridgeGrantStore();
+    await grants.put(buildGrant(opener, inGrant ? [start, landingScope] : [start], 1));
+    const execute = vi.fn<BridgeActionExecutor['execute']>(async () => ({ status: 'ok', outputs: { text: 'opened' } }));
+    const command = buildCommand('recorded-entry', {
+      ingredient: opener, action: 'open_tab', target_domain_pattern: start,
+      args: { url: 'https://entry.example/start', landing_origin: landing },
+    });
+    const { result } = await dispatchBridgeCommand(command, buildDeps({ execute }, grants));
+    expect(result.status).toBe(status);
+    if (status === 'rejected') expect(result.error?.code).toBe('authority_invalid_grant_scope');
+    expect(execute).toHaveBeenCalledTimes(status === 'ok' ? 1 : 0);
+  });
+});
+
 describe('D-148 P3 — dispatcher idempotency replay', () => {
   it.each(['memory', 'IndexedDB'])('refuses overlapping %s admissions and later replays the original completion', async storage => {
     const idempotency = storage === 'memory' ? createInMemoryIdempotencyCache() : createIndexedDbIdempotencyCache({

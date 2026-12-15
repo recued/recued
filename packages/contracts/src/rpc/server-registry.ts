@@ -25,6 +25,13 @@ import type {
 import type { WriteRuleRow, WriteRuleSuggestionRow } from '../write-approval-rule.js';
 import type { BodyNumbersMode } from '../body-numbers.js';
 import type { ChainRuleRow, ChainSuggestionRow } from '../chain-rule.js';
+import type { StatedRecord, StoredOpProof } from '../op-proof.js';
+import type {
+  OwnerCheck, OwnerCheckInput, OwnerCheckPersonRemindOutcome, OwnerCheckPersonWait, OwnerCheckRecipeOption,
+} from '../owner-checks.js';
+import type { OwnerSettingsCount } from '../ai-automation-settings.js';
+import type { OwnerAskAdviceView } from '../owner-ask-advice.js';
+import type { OwnerCheckExample, StoredOwnerCheckTest } from '../owner-check-test.js';
 import type { BrowserPassRow, BrowserPassSuggestionRow, BrowserRequestPass } from '../browser-pass.js';
 import type { BrowserLoginRow, BrowserSecretPrompt } from '../browser-secret.js';
 import type {
@@ -34,6 +41,7 @@ import type {
   TriggerPreapprovalView,
 } from '../trigger-preapproval.js';
 import type { ArchiveRemoteBackup, ArchiveRemoteDestination, ArchiveRemoteTarget, ArchiveUnattendedSettings, ArchiveUnattendedStatus, ArchiveRestoreDrill, ArchiveBackupHealthPolicy, ArchiveBackupIntegrityPolicy, ArchiveBackupIntegrityStatus, ArchiveBackupHealthStatus } from '../archive-remote.js';
+import type { ArchiveFileRecoveryPage, ArchiveNoteRecoveryPage, ArchiveNoteRecoveryPreview, ArchiveNoteRecoverySession } from '../archive.js';
 import type { BackupWatchdogDrillStart, BackupWatchdogDrillUpdate, BackupWatchdogSave, BackupWatchdogStatus } from '../backup-watchdog.js';
 import type {
   MailWorkCreateRequest, MailWorkDeleteRequest, MailWorkDeleteResult, MailWorkDetail, MailWorkListRequest, MailWorkListResult,
@@ -81,7 +89,8 @@ import type {
   SavedDataViewDeleteRequest, SavedDataViewUpdateRequest, SavedDataViewRetiredResolveRequest,
 } from '../saved-data-views.js';
 import type { BridgeCapabilityProfile } from '../bridge.js';
-import type { Dish, DishGroup, DishLastRun, DishRunRow, DishWebhookDoorChange } from '../dish.js';
+import type { BridgeNoteClip } from '../bridge-note-clip.js';
+import type { Dish, DishGroup, DishLastRun, DishListRow, DishRunRow, DishWebhookDoorChange } from '../dish.js';
 import type { CalendarEventDeleteRequest, CalendarEventDeleteResult, CalendarEventDeletionCheckRequest, CalendarEventDeletionState } from '../calendar-event-rpc.js';
 import type { CalendarEventRef, CalendarEventSnapshot, CalendarEventUpdateRequest, CalendarEventRespondRequest, CalendarEventRespondResult, CalendarEventDestinations, CalendarEventCreateRequest, CalendarEventCreateResult } from '../calendar-event-rpc.js';
 import type { CacheEntry } from '../cache.js';
@@ -116,7 +125,14 @@ import type {
   EngagementsResolverArgs,
   EngagementsResolverResult,
 } from '../engagement.js';
-import type { ProjectCopySourceRequest, ProjectCopySourcePage, ProjectCopyRequest, ProjectCopyResult } from '../project-copy.js';
+import type { ProjectCopySourceRequest, ProjectCopySourcePage, ProjectCopyRequest, ProjectCopyResult,
+  ProjectCopyExportRequest, ProjectCopySnapshot, ProjectCopyImportRequest } from '../project-copy.js';
+import type { ProjectCloseoutReviewRequest, ProjectCloseoutReview, ProjectCloseoutApplyRequest, ProjectCloseoutReceipt,
+  ProjectCloseoutHistoryRequest, ProjectCloseoutHistory } from '../project-closeout.js';
+import type { ProjectDatePlanComparison, ProjectDatePlanRequest, ProjectDatePlan, ProjectDatePlanSaveRequest }
+  from '../project-date-plan.js';
+import type { ProjectReplanReviewRequest, ProjectReplanReview, ProjectReplanApplyRequest, ProjectReplanResult } from '../project-replan.js';
+import type { ProjectWorkHoldReviewRequest, ProjectWorkHoldReview, ProjectWorkHoldApplyRequest, ProjectWorkHoldReceipt } from '../project-work-hold.js';
 import type {
   WorkEntityLinkedFromRpcRequest,
   WorkEntityLinkedFromRpcResponse,
@@ -135,6 +151,10 @@ import type {
   WorkEntityTaskMarkDoneRpcResponse,
   WorkEntityDeleteRpcRequest,
   WorkEntityDeleteRpcResponse,
+  DeletedWorkListRequest,
+  DeletedWorkPage,
+  DeletedWorkRestoreRequest,
+  DeletedWorkRestoreResult,
 } from '../work-entity-rpc.js';
 import type {
   FormResponseGetRpcRequest,
@@ -164,6 +184,7 @@ import type {
   RecordsOwnerGetResponse,
   RecordsOwnerGetRequest,
   RecordsOwnerSearchRequest,
+  RecordsOwnerSearchResult,
   RecordsPackRef,
   RecordsPurgeRequest,
   RecordsQuotaSetRequest,
@@ -171,7 +192,6 @@ import type {
   RecordsRetentionPolicy,
   RecordsRetentionRunRequest,
   RecordsRetentionSetRequest,
-  RecordsSearchResult,
 } from '../records.js';
 import type {
   CollectionAuthState,
@@ -213,6 +233,7 @@ import type {
   ContactSourceHealth,
   ContactImportCandidate,
   ContactImportFilePlan,
+  ContactImportFileApplyChanges,
   ContactImportOccasionSelection,
 } from '../contact-sources.js';
 import type {
@@ -292,6 +313,7 @@ import type {
   ExecutionGetResponse,
   ExecutionListQuery,
   ExecutionListResponse,
+  ExecutionPrepareRetryResponse,
 } from '../execution-rpc.js';
 import type {
   ExecutionActiveRequest,
@@ -669,6 +691,26 @@ export interface ServerLlmUsageResponse {
    *  not attribute. Presenting it as a total would be arithmetic nobody did. */
   server_tokens_today: number;
   server_budget_tokens?: number;
+  /** A breakdown of the server total for the same UTC day. Older servers omit it. */
+  by_work?: ServerLlmUsageByWork;
+}
+
+export interface ServerLlmUsageByWork {
+  tokens: Record<'chat' | 'scheduled_prompt' | 'recipe' | 'housekeeping' | 'unattributed', number>;
+  /** The scheduled portion of recipe usage, highest usage first. */
+  schedules: Array<{
+    schedule_id: string;
+    recipe_id: string;
+    tokens: number;
+    recipe_name?: string;
+    /** Absent if this usage no longer has a matching schedule to open. */
+    schedule?: {
+      dish_name?: string;
+      cron_expression: string;
+      time_zone?: string;
+      run_at?: number;
+    };
+  }>;
 }
 
 export interface ServerLlmProbeResult {
@@ -773,8 +815,26 @@ export interface ServerAuthMigrationStatus {
 // schedules.* — owning-instance schedules
 // ────────────────────────────────────────────────────────────────
 
+export interface ScheduleAiCallStop {
+  run_id: string;
+  stopped_at: number;
+  used: number;
+  limit: number;
+  resets_at: number;
+}
+
+export interface ScheduleAiCallAllowance {
+  limit: number | null;
+  used: number;
+  resets_at: number;
+  last_stop?: ScheduleAiCallStop;
+}
+
 export interface ServerSchedule {
+  working_day_closed_dates?: string[];
+  working_day_calendar?: import('../schedule-working-days.js').WorkingDayCalendarTiming;
   schedule_id: string;
+  failed_run_test?: import('../recipe-run-capture.js').ScheduleFailureTestStatus;
   recipe_id: string;
   publisher_id: string;
   /** Absent means legacy recurring cron schedule. */
@@ -800,6 +860,12 @@ export interface ServerSchedule {
   /** Stable identity for matching a lost reply to the same saved run. Remains
    * available after admission even though reschedule_revision is withdrawn. */
   reschedule_identity?: string;
+  /** Present on recurring schedules when the server supports owner skips. */
+  occurrence_skip?: import('../schedule-occurrence-skip.js').ScheduleSkipState;
+  /** Timed controls for recurring recipes on a compatible server. */
+  timed_pause?: import('../schedule-pause.js').SchedulePauseState;
+  mailbox_sync?: import('../schedule-mailbox-sync.js').ScheduleMailboxSyncRequirement;
+  mailbox_sync_skip?: import('../schedule-mailbox-sync.js').ScheduleMailboxSyncSkip;
   enabled: boolean;
   lifecycle_revision?: number;
   preapproval?: {
@@ -1106,6 +1172,17 @@ export interface ServerPendingAskDetail {
   readonly ai_written?: true;
 }
 
+/** D-410 slice 10, part 3 — one call of a batch an AI automation held past its limits, for its card (§17.1): its number
+ *  in the ask's text, and its case as the case stands now. */
+export interface ServerHeldBatchCall {
+  readonly n: number;
+  readonly case_id: string;
+  /** The case's Chat. Absent while the case has none. */
+  readonly chat_session_id?: string;
+  /** The case's Chat as the owner knows it now, by its title. Absent while it has none. */
+  readonly case_title?: string;
+}
+
 export interface ServerPendingAsk {
   resource_review?: import('../resource-review.js').ResourceReview;
   ask_id: string;
@@ -1184,6 +1261,60 @@ export interface ServerPendingAsk {
    *  stays read-only (D-270: the link owns editing). Absent for any other ask, and from a
    *  server before slice N. */
   chat_plan?: { session_id: string; plan_id: string; changeable?: boolean };
+  /** D-410 ruling 19 — the AI's advice on this ask, for an action the owner switched it on for: still being read, its
+   *  points and lean with what it read, or why it could not be read. Named here because the projection copies only
+   *  what it names. Absent for any other ask, and from a server before this. */
+  advice?: OwnerAskAdviceView;
+  /** D-410 slice 4a, part 2 — an AI automation's held call, asked in one of its cases (§7, §15.5, §17.1): the case,
+   *  and why the call asks as its ask says it in every channel. The card names the case, links its Chat and offers
+   *  Take over (`ai_automation.case.take_over`), which withdraws every ask in the case and keeps each reply among
+   *  them in its Chat as a draft. Named here because the projection copies only what it names. Absent for any other
+   *  ask, for an approval of several (which lists no one call's reasons), and from a server before this.
+   *  D-410 part 5b, step 4 — a lead's ask too (`lead`), which holds no call.
+   *  D-410 slice 10 — and the notice of a call held for its time (`notify_first`), which holds it. */
+  ai_automation?: {
+    readonly case_id: string;
+    /** The case's Chat. */
+    readonly chat_session_id?: string;
+    /** The owner holds the case already, as an escalation leaves it: what still waits in it can be withdrawn. */
+    readonly handed_over?: true;
+    /** D-410 part 5b, step 4 — a lead's ask (`AI_AUTOMATION_LEAD_ASK_KIND`): whether the case's sender is a lead, asked
+     *  whoever answers them. Take over moves the case to the owner and leaves this ask, which waits for its own answer;
+     *  with the case the owner's already, its card offers no Take over and says the case is theirs. */
+    readonly lead?: true;
+    /** Why the call asks: the case's rank, the action's term and rank, the grid's cell, whatever made the cell stricter
+     *  or kept it asking in rehearsal, and what a Deny does. The rows the hold recorded, never derived again. Empty on
+     *  a lead's ask, and on a notice (`notify_first`), which asks nothing. */
+    readonly why: readonly ServerPendingAskDetail[];
+    /** D-410 slice 4a, part 2's last step — its kind (automation, term, incident rank), so every ask of one kind can
+     *  be approved at once (`ai_automation.asks.approve`). Absent in a case the owner holds, for an action ranked 5,
+     *  and when the automation's log does not hold the call's decision. */
+    readonly kind?: import('../ai-automation-grid.js').AiAutomationAskKind;
+    /** D-410 slice 4b — the case's Chat as the owner knows it now, by its title: the card names the case and links its
+     *  Chat (§15.5, §17.1). Absent while the case has no Chat, or its Chat no title. */
+    readonly case_title?: string;
+    /** D-410 slice 4b — the record the call acts on, which the card links to its page in Data (§17.1): a reply's, the
+     *  email it answers. Written by the host when the call was made, never the model. Absent for a call that names
+     *  none (a task, which makes its record only once approved). A kind the app does not know is shown as nothing. */
+    readonly record?: { readonly kind: 'email'; readonly slug: string; readonly record_id: string }
+      /** D-410 part 5d, step 4a — a send's ask on an order: the document it would send, read on its page in the app
+       *  before the yes. */
+      | { readonly kind: 'file'; readonly record_id: string };
+    /** D-410 part 5d, step 4a — an order's ask (`AI_AUTOMATION_ORDER_ASK_KIND`), which holds no call; its case has no
+     *  Chat. Its card offers no Take over: Not this one hands the case to the owner. */
+    readonly order?: true;
+    /** D-410 slice 10 — the notice of a call its automation holds for its time (`AI_AUTOMATION_NOTIFY_FIRST_ASK_KIND`,
+     *  §4.1, §15.5): the call goes at `goes_at` unless the owner stops it, so its card says when, never that it waits
+     *  for an answer, and offers its own Stop and Stop all. `goes_at` is absent until its time is kept, which the
+     *  notice's going out starts. A notice asks for no yes, so it has no reasons and no kind, and is never approved
+     *  with the asks of a kind. An older app shows it as any ask, with Stop and Stop all. */
+    readonly notify_first?: { readonly goes_at?: number };
+  };
+  /** D-410 slice 10, part 3 — a batch an AI automation held past its limits (`held_batch` on its ask, §17.1): each of
+   *  its calls' cases, by the call's number in the ask's text, so its card links each to its Chat. Named here because
+   *  the projection copies only what it names. A call whose hold or case is no longer there is left out. Absent for
+   *  any other ask, and from a server before this. */
+  held_batch?: { readonly calls: readonly ServerHeldBatchCall[] };
   /** D-188 — the owner paused the server, and this approval's held action is one the pause
    *  stops (an app's, a door's, the owner's AI's, an automation's), so it waits for Resume
    *  (the owner's ruling of 2026-11-08). `message` says so; `allowed_options` are the answers
@@ -1651,11 +1782,18 @@ export type ServerRpcRegistry = {
   'local_changes.list': RpcMethodSpec<{ cursor: string }, { items: import('../local-change-sets.js').LocalChangeSetInspection[]; next_cursor: string | null }>;
   'local_changes.decide': RpcMethodSpec<import('../local-change-sets.js').LocalChangeSetDecision, import('../local-change-sets.js').LocalChangeSetInspection>;
   'local_changes.prepare_undo': RpcMethodSpec<import('../local-change-sets.js').LocalChangeSetUndoPrepare, import('../local-change-sets.js').LocalChangeSetInspection>;
+  'local_changes.run_undo_status': RpcMethodSpec<{ run_id: string }, import('../local-change-sets.js').LocalChangeSetRunUndoStatus>;
+  'local_changes.prepare_run_undo': RpcMethodSpec<import('../local-change-sets.js').LocalChangeSetRunUndoPrepare, import('../local-change-sets.js').LocalChangeSetInspection>;
   'local_undo.review': RpcMethodSpec<{ receipt_id: string }, import('../local-update-undo.js').LocalUpdateUndoReview>;
   'local_undo.decide': RpcMethodSpec<import('../local-update-undo.js').LocalUpdateUndoDecision, import('../local-update-undo.js').LocalUpdateUndoResult>;
   // D-261 owner control plane. Never exported through the MCP trampoline.
   'preapproval.capabilities': RpcMethodSpec<void, PreapprovalCapabilities>;
   'mail.drafts.create': RpcMethodSpec<MailDraftCreateRequest, MailDraft>;
+  /** Paired composer draft generation on one explicitly selected model slot. */
+  'mail.compose.draft': RpcMethodSpec<
+    { model_slot: import('../mail-compose/index.js').MailComposeModelSlot; config: Record<string, unknown> },
+    ServerExecuteResponse
+  >;
   'mail.follow_up.get': RpcMethodSpec<{ mail_ref: import('../reminder.js').ReminderMailReference }, MailFollowUpGet>;
   'mail.follow_up.start': RpcMethodSpec<MailFollowUpStart, MailFollowUp>;
   'mail.follow_up.check': RpcMethodSpec<{ id: string }, MailFollowUp>;
@@ -1666,6 +1804,8 @@ export type ServerRpcRegistry = {
   'mail.follow_up.reply.get': RpcMethodSpec<{ id: string }, MailFollowUpReplyTarget>;
   'mail.follow_up.reply_notification.set': RpcMethodSpec<MailFollowUpReplyNotification, MailFollowUp>;
   'mail.follow_up.reply_preparation.set': RpcMethodSpec<import('../mail-follow-up.js').MailFollowUpReplyPreparation, MailFollowUp>;
+  /** D-410 slice 12a — give a watch to its mailbox's AI automation to follow up, or take it back (ruling 29). */
+  'mail.follow_up.automation.set': RpcMethodSpec<import('../mail-follow-up.js').MailFollowUpAutomationFollowUp, MailFollowUp>;
   'mail.follow_up.list': RpcMethodSpec<MailFollowUpList | undefined, MailFollowUpPage>;
   'mail.follow_up.send.capabilities': RpcMethodSpec<undefined, {
     available: boolean; scheduled?: boolean; waiting_for?: boolean;
@@ -1711,6 +1851,7 @@ export type ServerRpcRegistry = {
   'preapproval.get': RpcMethodSpec<{ proposal_id: string }, PreapprovalInspection>;
   'preapproval.list': RpcMethodSpec<PreapprovalListRequest, { proposals: PreapprovalInspection[]; next_cursor: string | null }>;
   'preapproval.revoke': RpcMethodSpec<PreapprovalRevokeRequest, PreapprovalInspection>;
+  'preapproval.undo_mail': RpcMethodSpec<{ proposal_id: string }, { draft_id: string }>;
   /** `retired` (D-300): pack views an update stopped shipping that the owner had set up,
    *  waiting for the owner. Absent from a server that predates it. */
   'data_views.list': RpcMethodSpec<void, { views: SavedDataView[]; retired?: SavedDataView[]; create_once?: true }>;
@@ -1851,10 +1992,34 @@ export type ServerRpcRegistry = {
   >;
 
   // ── Schedules ───────────────────────────────────────────────────
+  'schedules.ai_calls.get': RpcMethodSpec<{ schedule_id: string }, ScheduleAiCallAllowance>;
+  'schedules.ai_calls.set_limit': RpcMethodSpec<
+    { schedule_id: string; limit: number | null; expected_limit: number | null },
+    ScheduleAiCallAllowance
+  >;
   'schedules.local_writes.review': RpcMethodSpec<{ schedule_id: string }, import('../local-automation.js').LocalAutomationReview>;
   'schedules.local_writes.authorize': RpcMethodSpec<{ schedule_id: string; review_id: string }, import('../local-automation.js').LocalAutomationReview>;
   'schedules.local_writes.revoke': RpcMethodSpec<{ schedule_id: string }, { revoked: true }>;
-  'schedules.list': RpcMethodSpec<{ recipe_id?: string }, { schedules: ServerSchedule[] }>;
+  'schedules.list': RpcMethodSpec<
+    { recipe_id?: string }, {
+      schedules: ServerSchedule[];
+      mailbox_sync_available?: true;
+      working_day_schedules_available?: true;
+      working_day_calendars?: import('../schedule-working-days.js').WorkingDayCalendar[];
+    }
+  >;
+  'schedules.closure_calendars.review': RpcMethodSpec<
+    import('../schedule-working-days.js').WorkingDayCalendarDraft,
+    import('../schedule-working-days.js').WorkingDayCalendarReview
+  >;
+  'schedules.closure_calendars.save': RpcMethodSpec<
+    import('../schedule-working-days.js').WorkingDayCalendarDraft & { review_id: string },
+    { calendar: import('../schedule-working-days.js').WorkingDayCalendar }
+  >;
+  'schedules.working_days.preview': RpcMethodSpec<
+    import('../schedule-working-days.js').ScheduleWorkingDayPreviewRequest,
+    import('../schedule-working-days.js').ScheduleWorkingDayPreview
+  >;
   'schedules.create': RpcMethodSpec<
     {
       recipe_id: string;
@@ -1867,8 +2032,11 @@ export type ServerRpcRegistry = {
        *  settings. Absent ⇒ the recipe's main dish, made (on, with
        *  `config_overlay`) when the recipe has none. */
       dish_id?: string;
+      working_day_closed_dates?: string[];
+      working_day_calendar?: import('../schedule-working-days.js').WorkingDayCalendarSelection;
       /** D-266 — missed-schedule policy. Absent ⇒ `'auto'`. */
       missed_policy?: MissedSchedulePolicy;
+      mailbox_sync?: import('../schedule-mailbox-sync.js').ScheduleMailboxSyncRequirement;
       /** D-319 — only for a schedule that makes its recipe's main dish (no
        *  `dish_id`, no dish yet): that dish's settings. Refused otherwise —
        *  settings belong to the dish. */
@@ -1884,8 +2052,13 @@ export type ServerRpcRegistry = {
       schedule_id: string;
       cron_expression?: unknown;
       enabled?: unknown;
+      /** Set explicit closures for a working-day schedule. An empty list clears them. */
+      working_day_closed_dates?: string[];
+      working_day_calendar?: import('../schedule-working-days.js').WorkingDayCalendarSelection | null;
       /** D-266 — change the missed-schedule policy in place. */
       missed_policy?: unknown;
+      /** Clear the requirement with null. Omitting it leaves it as stored. */
+      mailbox_sync?: import('../schedule-mailbox-sync.js').ScheduleMailboxSyncRequirement | null;
       /** D-319 — move the schedule to another dish of its recipe. */
       dish_id?: unknown;
     },
@@ -1894,6 +2067,20 @@ export type ServerRpcRegistry = {
   'schedules.reschedule': RpcMethodSpec<
     { schedule_id: string; run_at: number; expected_revision: string },
     { schedule: ServerSchedule }
+  >;
+  'schedules.skip.preview': RpcMethodSpec<
+    { schedule_id: string },
+    import('../schedule-occurrence-skip.js').ScheduleSkipPreview
+  >;
+  'schedules.skip.change': RpcMethodSpec<
+    import('../schedule-occurrence-skip.js').ScheduleSkipChange,
+    { schedule: ServerSchedule }
+  >;
+  'schedules.pause.preview': RpcMethodSpec<
+    import('../schedule-pause.js').SchedulePausePreviewRequest, import('../schedule-pause.js').SchedulePausePreview
+  >;
+  'schedules.pause.change': RpcMethodSpec<
+    import('../schedule-pause.js').SchedulePauseChange, { schedule: ServerSchedule }
   >;
   'schedules.delete': RpcMethodSpec<{ schedule_id: string }, { deleted: true }>;
   /** D-266 — the one-per-wake missed-run card, RECOMPUTED on every
@@ -1926,7 +2113,7 @@ export type ServerRpcRegistry = {
    *  the map" alike: unknown, render "never run". */
   'dishes.list': RpcMethodSpec<
     { recipe_id?: string },
-    { dishes: Dish[]; last_runs?: Record<string, DishLastRun> }
+    { dishes: DishListRow[]; last_runs?: Record<string, DishLastRun> }
   >;
   /** D-319 — switch a recipe on: a dish with these settings. The recipe's
    *  first dish is its main one. The triggers the recipe declares are made
@@ -1942,6 +2129,9 @@ export type ServerRpcRegistry = {
       /** D-320 §3.4 — the dish's choice of connection, by slot; each must be on
        *  the pack's list for it (`connection_choice_invalid`). */
       connections?: Record<string, string>;
+      /** D-410 slice 3 — the dish's AI automation (`DishAiAutomation`), only for a recipe that declares D-410
+       *  support. Absent: a dish of such a recipe starts switched over, with no model chosen (ruling 15). */
+      ai_automation?: unknown;
       [k: string]: unknown;
     },
     /** `webhook_doors` — present when the dish is the recipe's main one and
@@ -1972,6 +2162,12 @@ export type ServerRpcRegistry = {
       /** D-320 §3.4 — the dish's choice of connection, by slot; replaces the
        *  one it had. `null` or `{}` clears it: the dish takes the default. */
       connections?: unknown;
+      /** D-410 slice 3 — replaces the dish's AI automation: switched over or back (its settings kept), its grid,
+       *  model, voice, knowledge set and lists. Refused for a recipe that does not declare D-410 support. */
+      ai_automation?: unknown;
+      /** D-410 ruling 23, step 23b — the entry of the workflow the dish is on its own: `record`, `occurrence`, or
+       *  `null` to follow its trigger. */
+      workflow_entry?: unknown;
     },
     /** `webhook_doors` — present when the change reached the recipe's MAIN
      *  dish settings (or made this dish main) and moved a webhook door. */
@@ -2010,19 +2206,26 @@ export type ServerRpcRegistry = {
    *  membership lives on the dish row). */
   'dish_groups.list': RpcMethodSpec<
     Record<string, never>,
-    { groups: { group: DishGroup; member_dish_ids: string[] }[] }
+    { groups: { group: DishGroup; member_dish_ids: string[] }[]; editor_available?: true }
   >;
   'dish_groups.create': RpcMethodSpec<
     {
       name: string;
       config_overlay?: Record<string, unknown>;
+      request_id?: string;
       [k: string]: unknown;
     },
     { group: DishGroup }
   >;
   'dish_groups.update': RpcMethodSpec<
-    { group_id: string; name?: unknown; config_overlay?: unknown },
+    /** D-410 ruling 23, step 23b — `workflow_entry`: `record`, `occurrence`, or `null` to follow the trigger. */
+    { group_id: string; name?: unknown; config_overlay?: unknown; workflow_entry?: unknown },
     { group: DishGroup }
+  >;
+  'dish_groups.editor.get': RpcMethodSpec<{ group_id: string }, import('../dish.js').DishGroupEditorState>;
+  'dish_groups.editor.change': RpcMethodSpec<
+    import('../dish.js').DishGroupEditorChangeRequest,
+    import('../dish.js').DishGroupEditorState & { webhook_doors?: DishWebhookDoorChange[] }
   >;
   /** Delete a group. Member dishes are DETACHED (group_id cleared),
    *  never deleted — the group is a container, not an owner. */
@@ -2107,9 +2310,7 @@ export type ServerRpcRegistry = {
   /** Read the paired server's LLM config. Requires unlocked server. */
   'server.getLLMConfig': RpcMethodSpec<void, {
     config: ServerLLMConfig;
-    /** What this server's slot writes keep. ABSENT on older servers, whose
-     *  slot parser drops an unknown field without an error, so a client must
-     *  not offer a field this does not name. */
+    /** Features a client can offer with this server's model configuration. */
     supports?: {
       /** `slot_1` / `slot_2` keep a free-text `provider_name` beside the
        *  protocol in `provider`. */
@@ -2121,6 +2322,8 @@ export type ServerRpcRegistry = {
        *  An older server wrote a blank key as the key, and answered a new
        *  entry's test with "no free-pool entry". */
       pool_entry_drafts?: boolean;
+      /** The Mail composer can pin a draft to a configured slot. */
+      mail_compose_model_slots?: boolean;
     };
   }>;
   /** Replace the paired server's LLM config atomically. Kept for bulk /
@@ -2485,6 +2688,41 @@ export type ServerRpcRegistry = {
     ExecutionGetRequest,
     ExecutionGetResponse
   >;
+  /** D-410 ruling 22, step 3a — who let a chain's held actions through, oldest first: a run's, or a held call's by its
+   *  hold id. Local-UI / paired-client only. */
+  'execution.decisions.get': RpcMethodSpec<{ run_id: string }, { decisions: import('../run-decisions.js').RunDecision[] }>;
+  /** D-410 ruling 22, step 3c — Automation's Done: the chains that finished in the seven days before `before` (now
+   *  when absent), newest first, each with who let its held actions through. Local-UI / paired-client only. */
+  'execution.done.list': RpcMethodSpec<{ before?: number }, import('../run-decisions.js').DonePage>;
+  /** D-410 ruling 23, step 23c — Needs you's stalled workflows, due now (§20.2), with the owner's quiet period.
+   *  Local-UI / paired-client only. */
+  'execution.workflows.stalled': RpcMethodSpec<
+    Record<string, never>,
+    { workflows: import('../workflows.js').StalledWorkflow[]; quiet_after_hours: number }
+  >;
+  /** D-410 ruling 23, step 23c — the owner's Close of a stalled workflow: it ends, and its record's next event opens it
+   *  again. Refused (`conflict`) for one not stalled. Local-UI / paired-client only. */
+  'execution.workflows.close': RpcMethodSpec<{ workflow_id: string }, { workflow: import('../workflows.js').Workflow }>;
+  /** D-410 ruling 23, step 23d — replay a branch of a record's workflow from what it was given ("Use this version",
+   *  §20.5): its automation runs again on its own event, a new branch of the same workflow, which replaces what waits
+   *  at that step. Refused (`conflict`) for a workflow with no record, a branch with nothing kept, or a record gone.
+   *  Local-UI / paired-client only. */
+  'execution.workflows.replay': RpcMethodSpec<{ workflow_id: string; branch_id: string }, { run_id: string }>;
+  /** D-410 ruling 23, step 23e — a workflow's own page: its record, state and branches, each knot with its exit, whether
+   *  it is held and who decided. `null` for one not kept. Local-UI / paired-client only. */
+  'execution.workflows.get': RpcMethodSpec<{ workflow_id: string }, { workflow: import('../workflows.js').WorkflowView | null }>;
+  /** D-410 ruling 23, step 23e — the records' workflows not ended (moving, waiting, stalled), the newest first.
+   *  Local-UI / paired-client only. */
+  'execution.workflows.list': RpcMethodSpec<Record<string, never>, { workflows: import('../workflows.js').WorkflowSummary[] }>;
+  /** Keep or release a finished run in the paired owner's audit history. */
+  'execution.keep': RpcMethodSpec<import('../execution-rpc.js').ExecutionKeepRequest, import('../execution-rpc.js').ExecutionKeepResponse>;
+  /** Paired owner only. Creates a fresh decision for an expired recipe hold. */
+  'execution.approval.request_again': RpcMethodSpec<
+    { run_id: string },
+    { run_id: string; ask_id?: string }
+  >;
+  /** Reads compatible inputs from an owner run refused before execution. */
+  'execution.retry.prepare': RpcMethodSpec<ExecutionGetRequest, ExecutionPrepareRetryResponse>;
   /** Owner-only durable receipt for one checkpointed gated operation. */
   'execution.action.get': RpcMethodSpec<
     import('../gated-action.js').GatedActionGetRequest,
@@ -2667,6 +2905,8 @@ export type ServerRpcRegistry = {
     { profile: BridgeCapabilityProfile },
     { ok: true }
   >;
+  'bridge.noteClip.stage': RpcMethodSpec<BridgeNoteClip, { id: string }>;
+  'bridge.noteClip.take': RpcMethodSpec<{ id: string }, { clip: BridgeNoteClip }>;
 
   // ── Recipe execution ────────────────────────────────────────────
   /** D-116 — Kitchen "Test trigger" pair-rpc. Runs a single trigger-
@@ -2872,6 +3112,11 @@ export type ServerRpcRegistry = {
   'recipe.capture.get': RpcMethodSpec<{ capture_id: string }, import('../recipe-run-capture.js').RecipeRunCaptureRead>;
   'recipe.capture.delete': RpcMethodSpec<{ capture_id: string }, { deleted: true }>;
   'recipe.capture.import': RpcMethodSpec<import('../recipe-run-capture.js').RecipeRunCaptureImport, import('../recipe-regression.js').RecipeRegressionRead>;
+  'recipe.capture.scheduled.set': RpcMethodSpec<import('../recipe-run-capture.js').ScheduleFailureTestSetting, { enabled: boolean }>;
+  'recipe.capture.scheduled.open': RpcMethodSpec<import('../recipe-run-capture.js').ScheduleFailureTestReview, import('../recipe-run-capture.js').RecipeRunCaptureRead>;
+  'recipe.modelComparison.catalog': RpcMethodSpec<void, import('../recipe-model-comparison.js').RecipeModelComparisonCatalog>;
+  'recipe.modelComparison.preview': RpcMethodSpec<import('../recipe-model-comparison.js').RecipeModelComparisonRequest, import('../recipe-model-comparison.js').RecipeModelComparisonReview>;
+  'recipe.modelComparison.run': RpcMethodSpec<{ review_id: string }, import('../recipe-model-comparison.js').RecipeModelComparisonResult>;
   'recipe.regression.get': RpcMethodSpec<{ recipe_id: string; revision?: number }, import('../recipe-regression.js').RecipeRegressionRead>;
   'recipe.regression.save': RpcMethodSpec<import('../recipe-regression.js').RecipeRegressionSave, import('../recipe-regression.js').RecipeRegressionRead>;
   'recipe.regression.delete': RpcMethodSpec<import('../recipe-regression.js').RecipeRegressionDelete, import('../recipe-regression.js').RecipeRegressionRead>;
@@ -3249,6 +3494,8 @@ export type ServerRpcRegistry = {
   'execute': RpcMethodSpec<
     {
       recipe_id?: string;
+      /** Keep the recipe version the Run form displayed. */
+      expected_recipe_hash?: string;
       recipe?: unknown;
       /** Paired owner compose only; does not change send authority. */
       mail_follow_up?: import('../mail-follow-up-send.js').MailFollowUpSendRequest;
@@ -3490,6 +3737,19 @@ export type ServerRpcRegistry = {
     import('../contact-search.js').ContactSearchLocalRequest,
     import('../contact-search.js').ContactSearchLocalResponse
   >;
+  'contact.recipient_groups.list': RpcMethodSpec<
+    Record<string, never>, { groups: import('../contact-recipient-groups.js').ContactRecipientGroupSummary[] }
+  >;
+  'contact.recipient_groups.get': RpcMethodSpec<
+    { id: string }, import('../contact-recipient-groups.js').ContactRecipientGroup
+  >;
+  'contact.recipient_groups.save': RpcMethodSpec<
+    import('../contact-recipient-groups.js').ContactRecipientGroupSave,
+    import('../contact-recipient-groups.js').ContactRecipientGroup
+  >;
+  'contact.recipient_groups.delete': RpcMethodSpec<
+    import('../contact-recipient-groups.js').ContactRecipientGroupDelete, { deleted: boolean }
+  >;
   /** List with optional filters. `name_contains` is case-insensitive
    *  substring; `source` filters by provenance discriminator; `since`
    *  bounds `last_interaction`; `phone_exact` matches the canonical
@@ -3544,10 +3804,23 @@ export type ServerRpcRegistry = {
     }
   >;
 
-  /** Fetch one contact or null. */
+  /** Fetch one contact or null. With `include_mail_automation`, for a paired client, each address's automated-email
+   *  pause and, D-410 slice 12a, its place on the stop list. */
   'contact.get': RpcMethodSpec<
-    { email: string },
-    { contact: ContactRecord | null; identifiers?: import('../contact.js').ContactAdditionalIdentifiers }
+    { email: string; include_mail_automation?: true },
+    { contact: ContactRecord | null; identifiers?: import('../contact.js').ContactAdditionalIdentifiers;
+      mail_automation?: import('../contact.js').ContactMailAutomationAddress[];
+      stop_list?: import('../contact.js').ContactStopListAddress[] }
+  >;
+  'contact.mail_automation.set': RpcMethodSpec<
+    import('../contact.js').ContactMailAutomationSet,
+    import('../contact.js').ContactMailAutomationAddress
+  >;
+  /** D-410 slice 12a, step 1 — the owner puts an address on the stop list, or takes it off (Purpose, §3.2): the only way
+   *  one comes off it. A paired client only, and never an agent's (`MCP_RESERVED_RPC_PREFIXES`). */
+  'contact.stop_list.set': RpcMethodSpec<
+    import('../contact.js').ContactStopListSet,
+    import('../contact.js').ContactStopListAddress
   >;
 
   /** D-205 merge-review item 3 — the PER-SOURCE value view.
@@ -3678,9 +3951,7 @@ export type ServerRpcRegistry = {
   // Contributions upsert on `(contact_id, kind, source_id)`, which is exactly what
   // makes export → edit in a spreadsheet → re-upload work as MODIFY.
   //
-  // 🔑 Two rpcs, and no server state between them: `apply` re-parses the SAME bytes
-  // and re-derives the SAME plan. **The client sends the FILE; the SERVER decides
-  // what it means.**
+  // Apply re-parses the file and checks the reviewed matches for selective updates.
   'contact.import.file_preview': RpcMethodSpec<
     { text: string },
     ContactImportFilePlan
@@ -3688,10 +3959,8 @@ export type ServerRpcRegistry = {
   'contact.import.file_apply': RpcMethodSpec<
     {
       text: string;
-      /** FALSE lands the ADDs only. That is the whole point of the review: a stale
-       *  export's new people are welcome, and its three thousand stale VALUES —
-       *  which would land at the top of the ladder and freeze the graph — are not. */
-      apply_changes: boolean;
+      /** Booleans support the original add-only or apply-all clients. */
+      apply_changes: ContactImportFileApplyChanges;
       occasions?: ReadonlyArray<ContactImportOccasionSelection>;
     },
     {
@@ -4194,6 +4463,11 @@ export type ServerRpcRegistry = {
     { ingress: WebhookIngressView }
   >;
 
+  'webhook.delivery.expectation.set': RpcMethodSpec<
+    import('../webhook-delivery-expectation.js').WebhookDeliveryExpectationSetRequest,
+    { ingress: WebhookIngressView }
+  >;
+
   /** D-201 Slice 10AF (the owner's rulings of 2026-11-20) — open or close one
    *  recipe's door on its webhook's card. `webhook_doors`: what an opened door
    *  may now do (`DISH_WEBHOOK_DOOR_RPCS` announces it); a close moves none
@@ -4396,6 +4670,69 @@ export type ServerRpcRegistry = {
     { ingredient_id?: string } | void,
     { overrides: OwnerOperationView[] }
   >;
+
+  /** D-410 slice 9, part 2 — test an op's declaration against one record (§3.4, 10): Recued reads it through the pack's
+   *  own read on `connection`, and the owner says what they see for it at the vendor. Kept, proven or not, replacing
+   *  the op's earlier test. */
+  'collection.operation.proveTerms': RpcMethodSpec<
+    { ingredient_id: string; operation_id: string; connection: string; record: StatedRecord },
+    { proof: StoredOpProof }
+  >;
+
+  /** D-410 slice 9, part 2 — every tested op of an ingredient, for its pack's page. */
+  'collection.operation.listProofs': RpcMethodSpec<{ ingredient_id: string }, { proofs: StoredOpProof[] }>;
+
+  /** D-410 ruling 16 — one check of the owner's own for an op (§3.8): a source and its matches, or none, which turns
+   *  the Recued checks it names off. One that replaces or turns off Recued's is written only past its warning
+   *  (`owner_check_confirm`, `details.words`); `confirm: true` acknowledges it. */
+  'collection.operation.upsertOwnerCheck': RpcMethodSpec<
+    { ingredient_id: string; operation_id: string; check: OwnerCheckInput; confirm?: boolean },
+    { check: OwnerCheck & { stale?: true } }
+  >;
+
+  /** D-410 ruling 16 — remove one of the owner's checks. */
+  'collection.operation.deleteOwnerCheck': RpcMethodSpec<
+    { ingredient_id: string; operation_id: string; check_id: string },
+    { deleted: boolean }
+  >;
+
+  /** D-410 ruling 16 — an ingredient's checks of the owner's own, each marked stale when a pack update set aside what
+   *  it replaces, and the rows that cannot be read as one. */
+  'collection.operation.listOwnerChecks': RpcMethodSpec<
+    { ingredient_id: string },
+    { checks: Array<OwnerCheck & { stale?: true; test?: StoredOwnerCheckTest; tested?: true }>; unreadable: string[] }
+  >;
+
+  /** D-410 ruling 16, part 3 — test one of the owner's checks on a real example (§3.8; §3.4, 10): Recued reads the
+   *  evidence for the example call itself, and tries every wrong call against it. Kept, proven or not, replacing the
+   *  check's last test; only a proven test lets it vouch. `connection`: what the source reads on, when the check
+   *  names none. Part 5c-3 — a colleague's yes takes no example: its test is a test ask emailed to each of them, kept
+   *  waiting until their answers, each proven theirs as a real one is, decide it. */
+  'collection.operation.testOwnerCheck': RpcMethodSpec<
+    { ingredient_id: string; operation_id: string; check_id: string; example?: OwnerCheckExample; connection?: string },
+    { test: StoredOwnerCheckTest }
+  >;
+
+  /** D-410 ruling 16, part 5 — the owner's own recipes a check may take its evidence from (installed or saved here),
+   *  each proven as a check on it is when written: it only reads, asks no AI, and reads none of Recued's own stores. */
+  'collection.operation.ownerCheckRecipes': RpcMethodSpec<Record<string, never>, { recipes: OwnerCheckRecipeOption[] }>;
+
+  /** D-410 ruling 16, part 5c-3 — the runs waiting for a colleague's yes, oldest first. Approvals lists each with Cancel
+   *  and no Approve: the owner answering in their place would be the owner's word, not the check. */
+  'collection.operation.listPersonWaits': RpcMethodSpec<Record<string, never>, { waits: OwnerCheckPersonWait[] }>;
+
+  /** D-410 ruling 16, part 5c-3 — stop waiting for a colleague's yes. The run goes on and the gate refuses the action,
+   *  saying the owner stopped waiting; a late reply then answers nothing. `cancelled: false` when it no longer waits. */
+  'collection.operation.cancelPersonWait': RpcMethodSpec<{ ask_id: string }, { cancelled: boolean }>;
+
+  /** D-410 ruling 22, slice 1c — email a colleague's ask again, to each colleague it reached, at most once an hour
+   *  (`OWNER_CHECK_PERSON_REMIND_AFTER_MS`). It never answers for them: only their reply does. */
+  'collection.operation.remindPersonWait': RpcMethodSpec<{ ask_id: string }, OwnerCheckPersonRemindOutcome>;
+
+  /** D-410 slice 10, the digest's third step, its second part — how many of the owner's own settings stand apart from
+   *  Recued's proposals (§8; §3.4, 9; §3.8), counted as the gate reads them now and as the digest says them, for the
+   *  Packs page. Throws when a pack cannot be read: never a smaller count. */
+  'collection.operation.countOwnerSettings': RpcMethodSpec<Record<string, never>, OwnerSettingsCount>;
 
   /** D-321 — the owner's choice, for one cli catalog's tool, of what a run does
    * when the installed version is outside the range the pack was tested with, or
@@ -4994,6 +5331,7 @@ export type ServerRpcRegistry = {
       pack_slug: string;
       connection: { kind: string; name: string };
       rows: McpPackReviewRow[];
+      changes?: import('../mcp-pack-changes.js').McpPackChangeReview;
       /** D-294 — for a pack already installed, the Access it holds now and who may use
        *  it now: where a RE-review starts. Absent for a first review, which starts at the
        *  install defaults. The review used to start there every time and commit them as
@@ -5067,6 +5405,7 @@ export type ServerRpcRegistry = {
       added: number;
       removed: number;
       last_probed_at?: number;
+      covered_by?: string[];
     }
   >;
 
@@ -5757,6 +6096,101 @@ export type ServerRpcRegistry = {
   'automation.rehearsal.prepare': RpcMethodSpec<import('../automation-rehearsal.js').RehearsalPrepare, import('../automation-rehearsal.js').RehearsalReview>;
   'automation.rehearsal.activate': RpcMethodSpec<import('../automation-rehearsal.js').RehearsalActivate, import('../automation-rehearsal.js').RehearsalMutation>;
   'automation.rehearsal.delete': RpcMethodSpec<{ target: import('../automation-rehearsal.js').RehearsalTarget; expected_revision: number; request_id: string }, { revision: number }>;
+  'automation.trace.search': RpcMethodSpec<{ trigger_id: string; query: string }, { deals: import('../automation-trace.js').AutomationTraceDeal[] }>;
+  'automation.trace.start': RpcMethodSpec<import('../automation-trace.js').AutomationTraceStart, import('../automation-trace.js').AutomationTraceView>;
+  'automation.trace.get': RpcMethodSpec<{ trigger_id: string }, import('../automation-trace.js').AutomationTraceView | null>;
+  'automation.trace.clear': RpcMethodSpec<{ trigger_id: string; trace_id: string }, { cleared: true }>;
+  'automation.deal_pauses.list': RpcMethodSpec<{ trigger_id: string }, import('../automation-deal-pause.js').AutomationDealPausesView>;
+  'automation.deal_pauses.start': RpcMethodSpec<import('../automation-deal-pause.js').AutomationDealPauseStart, import('../automation-deal-pause.js').AutomationDealPausesView>;
+  'automation.deal_pauses.resume': RpcMethodSpec<{ trigger_id: string; pause_id: string }, import('../automation-deal-pause.js').AutomationDealPausesView>;
+  /** D-410 slice 4a — an AI automation's case, as the paired owner reads it (§7, §17), and taking it over and handing it
+   *  back (ruling 15). Null: no such case, or the Chat is not a case's. MCP-reserved (`ai_automation.`). */
+  'ai_automation.case.get': RpcMethodSpec<import('../ai-automation-playbook.js').AiAutomationCaseRef, import('../ai-automation-playbook.js').AiAutomationCaseView | null>;
+  'ai_automation.case.take_over': RpcMethodSpec<{ case_id: string }, import('../ai-automation-playbook.js').AiAutomationTakeOverResult>;
+  'ai_automation.case.hand_back': RpcMethodSpec<{ case_id: string }, import('../ai-automation-playbook.js').AiAutomationHandBackResult>;
+  /** D-410 slice 12e, its fifth part — the owner says a tenant's request is done (ruling 32): it closes, and what waits
+   *  for its contractor or its visit is withdrawn. Refused for any other case. The owner's alone. MCP-reserved
+   *  (`ai_automation.`). */
+  'ai_automation.case.done': RpcMethodSpec<{ case_id: string }, import('../ai-automation-tenant-request.js').AiAutomationTenantRequestDoneResult>;
+  /** D-410 slice 4a, part 2's last step — approve every ask of one kind at once (§15.5): the asks the owner was shown,
+   *  by id, at most `AI_AUTOMATION_ASKS_APPROVE_MAX`, all still of one kind. Refused while the server is paused. */
+  'ai_automation.asks.approve': RpcMethodSpec<{ ask_ids: readonly string[] }, import('../ai-automation-playbook.js').AiAutomationAsksApproveResult>;
+  /** D-410 slice 4b — an AI automation's log, newest first, a page at a time (§17.1): every entry of its cases' logs,
+   *  each with its case and the case's Chat. The owner's alone, as its cases are. MCP-reserved (`ai_automation.`). */
+  'ai_automation.log.list': RpcMethodSpec<import('../ai-automation-playbook.js').AiAutomationLogRequest, import('../ai-automation-playbook.js').AiAutomationLogPage>;
+  /** D-410 slice 4b — an AI automation's What it does (§17.3): every piece of it, each in a sentence the server words,
+   *  with where it is set and whether it holds for every automation; a piece it cannot read says so. Reads, sets none.
+   *  The owner's alone, as its log is. MCP-reserved (`ai_automation.`). */
+  'ai_automation.what_it_does': RpcMethodSpec<import('../ai-automation-what-it-does.js').AiAutomationWhatItDoesRequest, import('../ai-automation-what-it-does.js').AiAutomationWhatItDoes>;
+  /** D-410 slice 4b — the Set up page's line for each AI automation (§17.3): whether it is switched on, whether it is in
+   *  rehearsal, and its gaps, each as its What it does says it. Reads, sets none. The owner's alone, as its What it does
+   *  is. MCP-reserved (`ai_automation.`). */
+  'ai_automation.setup': RpcMethodSpec<void, import('../ai-automation-what-it-does.js').AiAutomationSetup>;
+  /** D-410 ruling 17, part 4c — what a change would let an AI automation's records start, before it goes (§6.1). The app
+   *  sends the request it is about to send, by its rpc (`AI_AUTOMATION_RECORD_START_CHANGES`); Recued makes the change
+   *  on a copy, as that rpc's handler makes it, and answers what it adds for each automation: a recipe its records
+   *  would start, or one they start that would act without asking. A request its rpc refuses adds nothing. Reads, sets
+   *  none. The owner's alone, as What it does is. MCP-reserved (`ai_automation.`). */
+  'ai_automation.record_starts.preview': RpcMethodSpec<import('../ai-automation-record-starts.js').AiAutomationRecordStartsPreviewRequest, import('../ai-automation-record-starts.js').AiAutomationRecordStartsPreview>;
+  /** D-410 ruling 25, part 5e — a sales automation's price source (§3.9). `try`: its recipe proven as a check's recipe
+   *  is, run as the owner's own on an email's inputs (its sender, subject and text, and what its case has read; the
+   *  owner's own over them), and its price held by checkpoint 1 to the sender and the automation's ceilings. Sets
+   *  nothing. `set`: keep one once its try holds, stamped with its recipe as proven, or take the automation's away
+   *  (`price_source: null`); the dish's one write for it. The owner's alone, as What it does is. Refused while paused:
+   *  the recipe reads the owner's accounts. MCP-reserved (`ai_automation.`). */
+  'ai_automation.price_source.try': RpcMethodSpec<import('../ai-automation-price.js').AiAutomationPriceTryRequest, import('../ai-automation-price.js').AiAutomationPriceTry>;
+  'ai_automation.price_source.set': RpcMethodSpec<import('../ai-automation-price.js').AiAutomationPriceSetRequest, import('../ai-automation-price.js').AiAutomationPriceSet>;
+  /** D-410 slice 7, part 3 — an AI automation's learned rules (§17.1; ruling 24): its live ones (`automation_id`), or
+   *  every automation's for Contracts, each with what it lets go, where it holds, when it lapses and the asks that taught
+   *  it. `end`: End rule, the owner ending one, whose approvals count again from then. The owner's alone, as its log is.
+   *  MCP-reserved (`ai_automation.`). */
+  'ai_automation.learned.list': RpcMethodSpec<import('../ai-automation-learning.js').AiAutomationLearnedRequest | void, import('../ai-automation-learning.js').AiAutomationLearnedList>;
+  'ai_automation.action.wrong_call': RpcMethodSpec<import('../ai-automation-playbook.js').AiAutomationWrongCallRequest, import('../ai-automation-playbook.js').AiAutomationWrongCallResult>;
+  'ai_automation.learned.end': RpcMethodSpec<import('../ai-automation-learning.js').AiAutomationLearnedEndRequest, import('../ai-automation-learning.js').AiAutomationLearnedEnd>;
+  /** D-410 slice 9, the Automation page's half (ruling 27) — what each of Recued's presets would have done with the calls
+   *  an automation's log keeps, for its grid's settings on its page (§1.1, §4). Reads, sets none. The owner's alone, as
+   *  its log is. MCP-reserved (`ai_automation.`). */
+  'ai_automation.rehearsal.presets': RpcMethodSpec<import('../ai-automation-settings.js').AiAutomationRehearsalPresetsRequest, import('../ai-automation-what-it-does.js').AiAutomationPresetCounts>;
+  /** D-410 slice 9, part 3 (ruling 27) — what an automation knows and reads, for its settings: its notes by title (and
+   *  the ones gone), the owner's other notes to add, and each lookup Recued declares with whether its app is installed
+   *  (§6). Reads, sets none. The owner's alone. MCP-reserved (`ai_automation.`). */
+  'ai_automation.knowledge.read': RpcMethodSpec<import('../ai-automation-settings.js').AiAutomationKnowledgeRequest, import('../ai-automation-settings.js').AiAutomationKnowledgeRead>;
+  /** D-410 slice 10, part 4 — what an automation's limits follow, for its settings (§4; ruling 11): its busiest hour and
+   *  day of the last 30, from its log, from which its settings work out the limits it acts within, as its turn does.
+   *  Reads, sets none. The owner's alone, as its log is. MCP-reserved (`ai_automation.`). */
+  'ai_automation.limits.history': RpcMethodSpec<import('../ai-automation-settings.js').AiAutomationLimitsHistoryRequest, import('../ai-automation-settings.js').AiAutomationLimitsHistory>;
+  /** D-410 slice 10, part 4 — the messages Notify first's cells wait for, for an automation's settings (§4.1): "Your
+   *  day" and Close the day, each on or off, whether it reaches the owner beyond the app, its time and what else it
+   *  brings; null for one this server cannot tell. Asked with nothing. Reads, sets none: a message is turned on by
+   *  `yours.change`. The owner's alone. MCP-reserved (`ai_automation.`). */
+  'ai_automation.notify_first.messages': RpcMethodSpec<void, import('../ai-automation-settings.js').AiAutomationDayMessages>;
+  /** D-410 slice 10 — every call held for its time (Notify first) that still waits or is going, of every automation,
+   *  for Today (§4.1, §17.1): what it does, its case, when it goes, and its notice, which Stop and Stop all answer.
+   *  Asked with nothing. Reads, sets none. The owner's alone. MCP-reserved (`ai_automation.`). */
+  'ai_automation.waiting.list': RpcMethodSpec<void, import('../ai-automation-playbook.js').AiAutomationWaitingList>;
+  /** D-410 part 5c, step 4a — what a booking app can book, read live for an automation's page, where the owner chooses
+   *  where its bookings go (§7.5): its event or appointment types, read as the owner's own call on the app's one
+   *  connection. Reads, sets none. The owner's alone. MCP-reserved (`ai_automation.`). It reaches the app, so a paused
+   *  server refuses it. */
+  'ai_automation.booking.types': RpcMethodSpec<import('../ai-automation-booking.js').AiAutomationBookingTypesRequest, import('../ai-automation-booking.js').AiAutomationBookingTypes>;
+  /** D-410 slice 12b, its fourth part — the mailboxes an automation's invoice reminders may go from, for its setting
+   *  (`reminds_invoices.from`): each it reads, held by the check a reminder makes before it goes, and the automation that
+   *  reminds when it is another. Reads this server's own mailboxes and triggers, sets none. The owner's alone.
+   *  MCP-reserved (`ai_automation.`). */
+  'ai_automation.invoice_reminders.mailboxes': RpcMethodSpec<import('../ai-automation-invoice.js').AiAutomationReminderMailboxesRequest, import('../ai-automation-invoice.js').AiAutomationReminderMailboxes>;
+  /** D-410 slice 12e, its fifth part — what an automation's tenants' setting offers, for its form: whether Rental Book is
+   *  installed, the mailboxes its rent reminders may go from (each held by the check a reminder makes before it goes),
+   *  and the automation that chases rent when it is another. Reads, sets none. The owner's alone. MCP-reserved
+   *  (`ai_automation.`). */
+  'ai_automation.tenant_requests.offers': RpcMethodSpec<import('../ai-automation-tenant-request.js').AiAutomationTenantRequestsOffersRequest, import('../ai-automation-tenant-request.js').AiAutomationTenantRequestsOffers>;
+  /** D-410 slice 10, part 4 — Auto switched on (§1.1, §4; the owner, 2026-12-11). `review`: what switching it on would
+   *  let an automation do (what its grid would have done in rehearsal, each cell that acts on its own, the rules it
+   *  learned, its limits), with the digest the switch echoes; reads, sets none. `switch_on`: the owner's yes to that
+   *  review, refused when it no longer holds. `turn_off`: Turn off Auto, every cell asking again and its learned rules
+   *  ended. Only these set Auto: a save keeps it as it is. The owner's alone. MCP-reserved (`ai_automation.`). */
+  'ai_automation.auto.review': RpcMethodSpec<import('../ai-automation-auto.js').AiAutomationAutoRequest, import('../ai-automation-auto.js').AiAutomationAutoReview>;
+  'ai_automation.auto.switch_on': RpcMethodSpec<import('../ai-automation-auto.js').AiAutomationAutoSwitchOnRequest, import('../ai-automation-auto.js').AiAutomationAutoSwitchedOn>;
+  'ai_automation.auto.turn_off': RpcMethodSpec<import('../ai-automation-auto.js').AiAutomationAutoTurnOffRequest, import('../ai-automation-auto.js').AiAutomationAutoTurnedOff>;
 
   /** Paired-owner admission examples and reviewed grant revisions. Never an execution permit. */
   'contract.regression.get': RpcMethodSpec<{ contract_id: string; draft_revision?: number }, import('../permission-regression.js').PermissionWorkbenchView>;
@@ -5850,6 +6284,14 @@ export type ServerRpcRegistry = {
   // shapes; only `bad_request` / `not_configured` reach the rpc error
   // channel.
 
+  'notifications.browser_reminders.status': RpcMethodSpec<void, { enabled: boolean }>;
+  'notifications.browser_reminders.key': RpcMethodSpec<void, { application_server_key: string }>;
+  'notifications.browser_reminders.enable': RpcMethodSpec<import('../browser-reminders.js').BrowserReminderSubscription, { enabled: boolean }>;
+  'notifications.browser_reminders.disable': RpcMethodSpec<void, { enabled: boolean }>;
+  'notifications.browser_approvals.status': RpcMethodSpec<void, { enabled: boolean }>;
+  'notifications.browser_approvals.key': RpcMethodSpec<void, { application_server_key: string }>;
+  'notifications.browser_approvals.enable': RpcMethodSpec<import('../browser-reminders.js').BrowserReminderSubscription, { enabled: boolean }>;
+  'notifications.browser_approvals.disable': RpcMethodSpec<void, { enabled: boolean }>;
   /** D-163 N.6 / A.5 — render model for the Settings → Notifications
    *  panel. One `NotificationChannelToggleView` per channel in fixed
    *  order (`ui` first, then `bridge`, then the credential-backed remote
@@ -6604,6 +7046,24 @@ export type ServerRpcRegistry = {
     {
       sources: ReadonlyArray<import('../source-primitive.js').SourceRegistration>;
       task_repeat_available?: true;
+      task_checklist_available?: true;
+      task_time_available?: true;
+      task_date_batch_available?: true;
+      project_time_available?: true;
+      project_date_plan_available?: true;
+      project_time_budget_available?: true;
+      task_pending_title_review_available?: true;
+      task_calendar_blocks_available?: true;
+      booking_calendar_conflicts_available?: true;
+      deleted_work_available?: true;
+      note_versions_available?: true;
+      note_sharing_available?: true;
+      note_task_tracking_available?: true;
+      note_checklist_start_available?: true;
+      note_markdown_import_available?: true;
+      note_idempotent_create_available?: true;
+      note_shared_append_available?: true;
+      note_append_available?: true;
     }
   >;
   /* ⛔ `set_enabled` / `set_default` / `clear_default` were DELETED with the
@@ -6632,11 +7092,42 @@ export type ServerRpcRegistry = {
    *  (or scoped via `source_id`). Returns tagged records + a filter-
    *  matched total for pagination. */
   'work_entity.linked_from': RpcMethodSpec<WorkEntityLinkedFromRpcRequest, WorkEntityLinkedFromRpcResponse>;
+  'work_entity.meeting_note.get': RpcMethodSpec<import('../calendar-meeting-note.js').CalendarMeetingNoteGetRequest, import('../calendar-meeting-note.js').CalendarMeetingNoteView>;
+  'work_entity.meeting_note.change': RpcMethodSpec<import('../calendar-meeting-note.js').CalendarMeetingNoteChangeRequest, import('../calendar-meeting-note.js').CalendarMeetingNoteView>;
   'work_entity.search': RpcMethodSpec<WorkEntitySearchRpcRequest, WorkEntitySearchRpcResponse>;
   'work_entity.project.attention': RpcMethodSpec<WorkEntityProjectAttentionRpcRequest, WorkEntityProjectAttentionRpcResponse>;
   'work_entity.project.items': RpcMethodSpec<WorkEntityProjectItemsRpcRequest, WorkEntityProjectItemsRpcResponse>;
   'work_entity.project.copy.source': RpcMethodSpec<ProjectCopySourceRequest, ProjectCopySourcePage>;
   'work_entity.project.copy.create': RpcMethodSpec<ProjectCopyRequest, ProjectCopyResult>;
+  'work_entity.project.copy.export': RpcMethodSpec<ProjectCopyExportRequest, ProjectCopySnapshot>;
+  'work_entity.project.copy.import': RpcMethodSpec<ProjectCopyImportRequest, ProjectCopyResult>;
+  'work_entity.project.closeout.review': RpcMethodSpec<ProjectCloseoutReviewRequest, ProjectCloseoutReview>;
+  'work_entity.project.closeout.apply': RpcMethodSpec<ProjectCloseoutApplyRequest, ProjectCloseoutReceipt>;
+  'work_entity.project.closeout.history': RpcMethodSpec<ProjectCloseoutHistoryRequest, ProjectCloseoutHistory>;
+  'work_entity.project.replan.review': RpcMethodSpec<ProjectReplanReviewRequest, ProjectReplanReview>;
+  'work_entity.project.replan.apply': RpcMethodSpec<ProjectReplanApplyRequest, ProjectReplanResult>;
+  'work_entity.project.work_hold.review': RpcMethodSpec<ProjectWorkHoldReviewRequest, ProjectWorkHoldReview>;
+  'work_entity.project.work_hold.apply': RpcMethodSpec<ProjectWorkHoldApplyRequest, ProjectWorkHoldReceipt>;
+  'work_entity.project.date_plan.read': RpcMethodSpec<ProjectDatePlanRequest, ProjectDatePlanComparison>;
+  'work_entity.project.date_plan.save': RpcMethodSpec<ProjectDatePlanSaveRequest, ProjectDatePlan>;
+  'work_entity.project.conversations.list': RpcMethodSpec<
+    import('../project-conversations.js').ProjectConversationsListRequest, import('../project-conversations.js').ProjectConversationsPage>;
+  'work_entity.project.conversations.link': RpcMethodSpec<
+    import('../project-conversations.js').ProjectConversationLinkRequest, { link_id: string }>;
+  'work_entity.project.conversations.unlink': RpcMethodSpec<
+    import('../project-conversations.js').ProjectConversationUnlinkRequest, { removed: boolean }>;
+  'work_entity.project.files.list': RpcMethodSpec<
+    import('../project-files.js').ProjectFilesListRequest, import('../project-files.js').ProjectFilesPage>;
+  'work_entity.project.files.attach': RpcMethodSpec<
+    import('../project-files.js').ProjectFileAttachRequest, import('../project-files.js').ProjectFileAttachment>;
+  'work_entity.project.files.detach': RpcMethodSpec<import('../project-files.js').ProjectFileDetachRequest, { removed: boolean }>;
+  'work_entity.note.files.list': RpcMethodSpec<
+    import('../project-files.js').NoteFilesListRequest, import('../project-files.js').WorkEntityFilesPage>;
+  'work_entity.note.files.attach': RpcMethodSpec<
+    import('../project-files.js').NoteFileAttachRequest, import('../project-files.js').WorkEntityFileAttachment>;
+  'work_entity.note.files.detach': RpcMethodSpec<import('../project-files.js').NoteFileDetachRequest, { removed: boolean }>;
+  'work_entity.project.time.read': RpcMethodSpec<import('../task-time.js').ProjectTimeReadRequest, import('../task-time.js').ProjectTimeView>;
+  'work_entity.project.time.estimate': RpcMethodSpec<import('../task-time.js').ProjectTimeEstimateRequest, import('../task-time.js').ProjectTimeEstimate>;
   'work_entity.list': RpcMethodSpec<
     WorkEntityListRpcRequest,
     WorkEntityListRpcResponse
@@ -6647,6 +7138,35 @@ export type ServerRpcRegistry = {
     WorkEntityGetRpcRequest,
     WorkEntityGetRpcResponse
   >;
+  'work_entity.note.share.review': RpcMethodSpec<import('../project-files.js').NoteFilesAddress, import('../note-share.js').NoteShareReview>;
+  'work_entity.note.share.create': RpcMethodSpec<import('../note-share.js').NoteShareCreateRequest, import('../note-share.js').NoteShareCreated>;
+  'work_entity.note.share.revoke': RpcMethodSpec<import('../note-share.js').NoteShareRevokeRequest, { revoked: true }>;
+  'work_entity.note.versions.list': RpcMethodSpec<import('../note-versions.js').NoteVersionListRequest, import('../note-versions.js').NoteVersionList>;
+  'work_entity.note.versions.preview': RpcMethodSpec<import('../note-versions.js').NoteVersionRequest, import('../note-versions.js').NoteVersionPreview>;
+  'work_entity.note.versions.restore': RpcMethodSpec<import('../note-versions.js').NoteVersionRestoreRequest, import('../note-versions.js').NoteVersionRestoreResult>;
+  'work_entity.note.procedures.read': RpcMethodSpec<import('../note-procedures.js').NoteProcedureReadRequest, import('../note-procedures.js').NoteProcedureReview>;
+  'work_entity.note.procedures.list': RpcMethodSpec<import('../note-procedures.js').NoteProceduresListRequest, import('../note-procedures.js').NoteProceduresPage>;
+  'work_entity.note.procedures.approve': RpcMethodSpec<import('../note-procedures.js').NoteProcedureApproveRequest, import('../note-procedures.js').NoteProcedureSummary>;
+  'work_entity.note.procedures.acknowledgments.list': RpcMethodSpec<import('../note-procedures.js').NoteProcedureRef, import('../note-procedures.js').NoteProcedureAcknowledgments>;
+  'work_entity.note.procedures.acknowledgments.send': RpcMethodSpec<import('../note-procedures.js').NoteProcedureAcknowledgmentSend, import('../note-procedures.js').NoteProcedureAcknowledgments>;
+  'work_entity.note.append.review': RpcMethodSpec<import('../note-append.js').NoteAppendReviewRequest, import('../note-append.js').NoteAppendReview>;
+  'work_entity.note.append.apply': RpcMethodSpec<import('../note-append.js').NoteAppendApplyRequest, import('../note-append.js').NoteAppendResult>;
+  'work_entity.note.shared_append': RpcMethodSpec<
+    { id: string; request_id: string; expected_revision: string; body: string },
+    { id: string; request_id: string; state: 'appended' | 'note_changed' | 'note_unavailable' }
+  >;
+  'work_entity.note.task_tracking.review': RpcMethodSpec<
+    import('../note-task-tracking.js').NoteTaskTrackingAddress, import('../note-task-tracking.js').NoteTaskTrackingReview
+  >;
+  'work_entity.note.task_tracking.apply': RpcMethodSpec<
+    import('../note-task-tracking.js').NoteTaskTrackingApply, import('../note-task-tracking.js').NoteTaskTrackingResult
+  >;
+  'work_entity.note.task_tracking.start': RpcMethodSpec<
+    import('../note-task-tracking.js').NoteChecklistStartRequest, import('../note-task-tracking.js').NoteTaskTrackingResult
+  >;
+  'work_entity.note.markdown_import.preview': RpcMethodSpec<import('../note-markdown-import.js').NoteMarkdownImportPreviewRequest, import('../note-markdown-import.js').NoteMarkdownImportPreview>;
+  'work_entity.note.markdown_import.apply': RpcMethodSpec<import('../note-markdown-import.js').NoteMarkdownImportApplyRequest, import('../note-markdown-import.js').NoteMarkdownImportResult>;
+  'work_entity.note.markdown_import.relink': RpcMethodSpec<import('../note-markdown-import.js').NoteMarkdownImportRelinkRequest, import('../note-markdown-import.js').NoteMarkdownImportPreview>;
   /** D-174 #22 — create (no `id`) or update (`id` present) one entity.
    *  Routes by `(kind, id-presence)` to the matching create/update
    *  dispatcher; the write emits the canonical warehouse event. */
@@ -6659,10 +7179,49 @@ export type ServerRpcRegistry = {
     WorkEntityTaskMarkDoneRpcRequest,
     WorkEntityTaskMarkDoneRpcResponse
   >;
+  'work_entity.task.checklist.set_checked': RpcMethodSpec<
+    import('../task-checklist.js').TaskChecklistSetCheckedRequest,
+    import('../task-checklist.js').TaskChecklistSetCheckedResponse
+  >;
   'work_entity.task.repeat.change': RpcMethodSpec<
     import('../task-repeat.js').TaskRepeatChangeRequest,
-    { entity: Extract<import('../work-entities.js').WorkEntity, { _kind: 'task' }> }
+    import('../task-repeat.js').TaskRepeatChangeResult
   >;
+  'work_entity.task.deadlines.review': RpcMethodSpec<
+    import('../task-deadline-review.js').TaskDeadlineReviewRequest,
+    import('../task-deadline-review.js').TaskDeadlineReview
+  >;
+  'work_entity.task.deadlines.apply': RpcMethodSpec<
+    import('../task-deadline-review.js').TaskDeadlineApplyRequest,
+    import('../task-deadline-review.js').TaskDeadlineApplyResult
+  >;
+  'work_entity.task.date_batch.write': RpcMethodSpec<
+    import('../task-date-batch.js').TaskDateBatchWriteRequest, WorkEntityUpsertRpcResponse
+  >;
+  'work_entity.task.date_batch.review': RpcMethodSpec<
+    import('../task-date-batch.js').TaskDateBatchReviewRequest, import('../task-date-batch.js').TaskDateBatchReview | null
+  >;
+  'work_entity.task.date_batch.undo': RpcMethodSpec<
+    import('../task-date-batch.js').TaskDateBatchUndoRequest, import('../task-date-batch.js').TaskDateBatchUndoResult
+  >;
+  'work_entity.task.pending_title.review': RpcMethodSpec<import('../task-pending-title.js').TaskPendingTitleReviewRequest, import('../task-pending-title.js').TaskPendingTitleReview>;
+  'work_entity.task.pending_title.use_source': RpcMethodSpec<import('../task-pending-title.js').TaskPendingTitleUseSourceRequest, WorkEntityUpsertRpcResponse>;
+  /** An owner's elapsed work and reviewed entries for a Recued task. */
+  'work_entity.task.time.read': RpcMethodSpec<import('../task-time.js').TaskTimeRef, import('../task-time.js').TaskTimeView>;
+  'work_entity.task.time.pending': RpcMethodSpec<import('../task-time.js').TaskTimeReviewRequest, import('../task-time.js').TaskTimeReviewPage>;
+  'work_entity.task.time.engagements': RpcMethodSpec<import('../task-time.js').TaskTimeEngagementRequest, import('../task-time.js').TaskTimeEngagementPage>;
+  'work_entity.task.time.move_review': RpcMethodSpec<import('../task-time.js').TaskTimeMoveReviewRequest, import('../task-time.js').TaskTimeMoveReview>;
+  'work_entity.task.time.split_review': RpcMethodSpec<import('../task-time.js').TaskTimeSplitReviewRequest, import('../task-time.js').TaskTimeSplitReview>;
+  'work_entity.task.time.change': RpcMethodSpec<import('../task-time.js').TaskTimeChangeRequest, import('../task-time.js').TaskTimeView>;
+  'work_entity.task.updates.add': RpcMethodSpec<import('../task-updates.js').TaskMailUpdateRequest, import('../task-updates.js').TaskMailUpdateResult>;
+  'work_entity.task.handoff.read': RpcMethodSpec<{ task_id: string }, import('../task-handoff.js').TaskHandoffView>;
+  'work_entity.task.handoff.create': RpcMethodSpec<import('../task-handoff.js').TaskHandoffCreateRequest, import('../task-handoff.js').TaskHandoffView>;
+  'work_entity.task.handoff.revoke': RpcMethodSpec<{ task_id: string; handoff_id: string }, import('../task-handoff.js').TaskHandoffView>;
+  'work_entity.task.handoff.batch.review': RpcMethodSpec<import('../task-handoff.js').TaskHandoffBatchReviewRequest, import('../task-handoff.js').TaskHandoffBatchReview>;
+  'work_entity.task.handoff.batch.create': RpcMethodSpec<import('../task-handoff.js').TaskHandoffBatchCreateRequest, import('../task-handoff.js').TaskHandoffBatch>;
+  'work_entity.task.handoff.batch.revoke': RpcMethodSpec<{ batch_id: string }, { revoked: boolean }>;
+  'work_entity.task.duplicates.review': RpcMethodSpec<{ task_id: string }, import('../task-duplicates.js').TaskDuplicateReview | null>;
+  'work_entity.task.duplicates.change': RpcMethodSpec<import('../task-duplicates.js').TaskDuplicateChangeRequest, import('../task-duplicates.js').TaskDuplicateReview | null>;
   /** D-325 — semantic closes from the owner's Today and entity surfaces. */
   'work_entity.commitment.fulfill': RpcMethodSpec<
     { id: string }, { entity: Extract<import('../work-entities.js').WorkEntity, { _kind: 'commitment' }> }
@@ -6682,6 +7241,8 @@ export type ServerRpcRegistry = {
     WorkEntityDeleteRpcRequest,
     WorkEntityDeleteRpcResponse
   >;
+  'work_entity.deleted.list': RpcMethodSpec<DeletedWorkListRequest, DeletedWorkPage>;
+  'work_entity.deleted.restore': RpcMethodSpec<DeletedWorkRestoreRequest, DeletedWorkRestoreResult>;
 
   // ── Accepted intake responses (owner Data browser) ─────────────
   // Immutable summary-list + full-detail reads over the canonical
@@ -6711,17 +7272,45 @@ export type ServerRpcRegistry = {
     FormResponseExportRpcRequest,
     FormResponseExportRpcResponse
   >;
+  'form_response.batch.list': RpcMethodSpec<void, { batches: import('../form-response-batch.js').FormResponseBatch[] }>;
+  'form_response.batch.preview': RpcMethodSpec<import('../form-response-batch.js').FormResponseBatchSelection, import('../form-response-batch.js').FormResponseBatchPreview>;
+  'form_response.batch.start': RpcMethodSpec<import('../form-response-batch.js').FormResponseBatchStart, import('../form-response-batch.js').FormResponseBatch>;
+  'form_response.batch.retry': RpcMethodSpec<import('../form-response-batch.js').FormResponseBatchRetry, import('../form-response-batch.js').FormResponseBatch>;
+  'form_response.batch.stop': RpcMethodSpec<{ batch_id: string }, import('../form-response-batch.js').FormResponseBatch>;
 
   // ── Pack-owned Records owner control plane (D-221) ──────────────
   // Registered-pair only and structurally excluded from MCP. This is the
   // sole read path used by #data; Records deliberately has no `data.*` REF.
   'records.namespace.list': RpcMethodSpec<
     void,
-    { namespaces: RecordsNamespaceView[]; global_quota: RecordsGlobalQuotaSnapshot }
+    { namespaces: RecordsNamespaceView[]; global_quota: RecordsGlobalQuotaSnapshot; recently_deleted?: true }
   >;
   'records.kind.list': RpcMethodSpec<{ owner: RecordsPackRef }, { kinds: RecordsKindSummary[] }>;
-  'records.search': RpcMethodSpec<RecordsOwnerSearchRequest, RecordsSearchResult>;
+  'records.search': RpcMethodSpec<RecordsOwnerSearchRequest, RecordsOwnerSearchResult>;
   'records.get': RpcMethodSpec<RecordsOwnerGetRequest, RecordsOwnerGetResponse>;
+  'records.field_edit.review': RpcMethodSpec<import('../records-field-edit.js').RecordsFieldEditReviewRequest, import('../records-field-edit.js').RecordsFieldEditReview>;
+  'records.field_edit.apply': RpcMethodSpec<import('../records-field-edit.js').RecordsFieldEditApplyRequest, import('../records-field-edit.js').RecordsFieldEditResult>;
+  'records.duplicates.list': RpcMethodSpec<import('../records-duplicates.js').RecordsDuplicateListRequest, import('../records-duplicates.js').RecordsDuplicateList>;
+  'records.duplicates.review': RpcMethodSpec<import('../records-duplicates.js').RecordsDuplicateReviewRequest, import('../records-duplicates.js').RecordsDuplicateReview>;
+  'records.duplicates.merge': RpcMethodSpec<import('../records-duplicates.js').RecordsDuplicateMergeRequest, import('../records-duplicates.js').RecordsDuplicateReceipt>;
+  'records.duplicates.undo': RpcMethodSpec<import('../records-duplicates.js').RecordsDuplicateUndoRequest, import('../records-duplicates.js').RecordsDuplicateReceipt>;
+  'records.recipe_batch.list': RpcMethodSpec<import('../records-recipe-batch.js').RecordsRecipeBatchListRequest, { batches: import('../records-recipe-batch.js').RecordsRecipeBatch[] }>;
+  'records.recipe_batch.preview': RpcMethodSpec<import('../records-recipe-batch.js').RecordsRecipeBatchPreviewRequest, import('../records-recipe-batch.js').RecordsRecipeBatchPreview>;
+  'records.recipe_batch.start': RpcMethodSpec<import('../records-recipe-batch.js').RecordsRecipeBatchStart, import('../records-recipe-batch.js').RecordsRecipeBatch>;
+  'records.recipe_batch.retry': RpcMethodSpec<import('../records-recipe-batch.js').RecordsRecipeBatchRetry, import('../records-recipe-batch.js').RecordsRecipeBatch>;
+  'records.recipe_batch.stop': RpcMethodSpec<{ batch_id: string }, import('../records-recipe-batch.js').RecordsRecipeBatch>;
+  'records.invoice_hours.engagements': RpcMethodSpec<{ cursor?: string }, import('../invoice-hours-review.js').InvoiceHoursEngagementPage>;
+  'records.invoice_hours.review': RpcMethodSpec<import('../invoice-hours-review.js').InvoiceHoursReviewRequest, import('../invoice-hours-review.js').InvoiceHoursReview>;
+  'records.invoice_hours.apply': RpcMethodSpec<import('../invoice-hours-review.js').InvoiceHoursApplyRequest, import('../invoice-hours-review.js').InvoiceHoursApplyResult>;
+  'records.retainers.engagements': RpcMethodSpec<{ cursor?: string }, import('../billable-retainers.js').RetainerEngagementPage>;
+  'records.retainers.review': RpcMethodSpec<import('../billable-retainers.js').RetainerMonthRequest, import('../billable-retainers.js').RetainerMonthReview>;
+  'records.retainers.save': RpcMethodSpec<import('../billable-retainers.js').RetainerSaveRequest, import('../billable-retainers.js').RetainerMonthReview>;
+  'records.retainers.close': RpcMethodSpec<import('../billable-retainers.js').RetainerCloseRequest, import('../billable-retainers.js').RetainerCloseReceipt>;
+  'records.retainers.reminders': RpcMethodSpec<Record<string, never>, { reminders: import('../billable-retainers.js').RetainerReminder[] }>;
+  'records.retainers.dismiss': RpcMethodSpec<import('../billable-retainers.js').RetainerMonthRequest, { dismissed: true }>;
+  'records.import_undo.latest': RpcMethodSpec<{ owner: RecordsPackRef; run_id?: string }, import('../records-import-undo.js').RecordsImportUndoSummary | null>;
+  'records.import_undo.review': RpcMethodSpec<import('../records-import-undo.js').RecordsImportUndoTarget & { offset?: number }, import('../records-import-undo.js').RecordsImportUndoReview>;
+  'records.import_undo.apply': RpcMethodSpec<import('../records-import-undo.js').RecordsImportUndoTarget & { revision: string }, import('../records-import-undo.js').RecordsImportUndoSummary>;
   'records.decision_watch.accounts': RpcMethodSpec<
     { query: string }, { accounts: import('../customer-decision-watch.js').CustomerAccountChoice[] }
   >;
@@ -6738,6 +7327,10 @@ export type ServerRpcRegistry = {
     RecordsOwnerDeleteRequest,
     { deleted: true; id: string; revision: number }
   >;
+  'records.trash.move': RpcMethodSpec<import('../records-trash.js').RecordsTrashMoveRequest, import('../records-trash.js').RecordsTrashEntry>;
+  'records.trash.list': RpcMethodSpec<import('../records-trash.js').RecordsTrashListRequest, import('../records-trash.js').RecordsTrashPage>;
+  'records.trash.restore': RpcMethodSpec<import('../records-trash.js').RecordsTrashTarget, import('../records-trash.js').RecordsTrashRestored>;
+  'records.trash.purge': RpcMethodSpec<import('../records-trash.js').RecordsTrashTarget, { removed: boolean }>;
   'records.quota.set': RpcMethodSpec<RecordsQuotaSetRequest, RecordsQuotaSnapshot>;
   'records.quota.set_global': RpcMethodSpec<
     RecordsGlobalQuotaSetRequest,
@@ -6769,6 +7362,11 @@ export type ServerRpcRegistry = {
    *  cursored, and status-agnostic: a record changed whether or not its
    *  notification reached a subscriber. */
   'records.changes.list': RpcMethodSpec<RecordsChangeQuery, RecordsChangeFeed>;
+  'records.related.list': RpcMethodSpec<import('../records-related.js').RecordsRelatedListRequest, import('../records-related.js').RecordsRelatedPage>;
+  'records.related.link': RpcMethodSpec<import('../records-related.js').RecordsRelatedLinkRequest, { link_id: string }>;
+  'records.related.unlink': RpcMethodSpec<import('../records-related.js').RecordsRelatedUnlinkRequest, { removed: boolean }>;
+  'records.changes.history': RpcMethodSpec<import('../records.js').RecordsHistoryRequest, import('../records.js').RecordsHistoryPage>;
+  'records.changes.review': RpcMethodSpec<import('../records.js').RecordsChangeReviewRequest, import('../records.js').RecordsChangeReview>;
   'records.outbox.retire': RpcMethodSpec<RecordsOutboxRetireRequest, { retired: boolean }>;
   'records.purge': RpcMethodSpec<RecordsPurgeRequest, { rows_deleted: number; events_deleted: number }>;
   'records.accounting.audit': RpcMethodSpec<
@@ -6807,10 +7405,12 @@ export type ServerRpcRegistry = {
   >;
   'data.file.attachments.preview': RpcMethodSpec<import('../file-lifecycle.js').FilePreviewRequest, import('../file-lifecycle.js').FilePreviewResult>;
   'data.file.attachments.convert': RpcMethodSpec<import('../file-lifecycle.js').FilePreviewConversionRequest, import('../file-lifecycle.js').FilePreviewConversionResult>;
+  'data.file.attachments.ocr': RpcMethodSpec<import('../file-lifecycle.js').FilePdfOcrRequest, import('../file-lifecycle.js').FilePdfOcrResult>;
   'data.file.attachments.sources': RpcMethodSpec<undefined, { sources: import('../file-lifecycle.js').CloudFileSource[] }>;
   'data.file.attachments.remote.list': RpcMethodSpec<import('../file-lifecycle.js').CloudFileListRequest, import('../file-lifecycle.js').CloudFileListResult>;
   'data.file.attachments.remote.get': RpcMethodSpec<{ record_id: string }, import('../file-lifecycle.js').CloudFileSelection>;
   'data.file.attachments.import': RpcMethodSpec<import('../file-lifecycle.js').CloudFileImportRequest, import('../file-lifecycle.js').FileAttachmentSelection>;
+  'data.file.attachments.cloud_update': RpcMethodSpec<import('../file-lifecycle.js').CloudFileUpdateRequest, import('../file-lifecycle.js').CloudFileUpdateResult>;
   'data.file.attachments.conversation': RpcMethodSpec<import('../file-lifecycle.js').ConversationFileListRequest, import('../file-lifecycle.js').ConversationFileListResult>;
   'data.file.attachments.list': RpcMethodSpec<import('../file-lifecycle.js').FileAttachmentListRequest, import('../file-lifecycle.js').FileAttachmentListResult>;
   'data.file.attachments.get': RpcMethodSpec<{ record_id: string }, import('../file-lifecycle.js').FileAttachmentSelection>;
@@ -6818,6 +7418,21 @@ export type ServerRpcRegistry = {
   'data.file.rename': RpcMethodSpec<import('../file-lifecycle.js').FileRenameRequest, import('../file-lifecycle.js').FileLifecyclePreview>;
   'data.file.mutate': RpcMethodSpec<import('../file-lifecycle.js').FileLifecycleMutation, import('../file-lifecycle.js').FileLifecyclePreview>;
   'data.file.versions.restore': RpcMethodSpec<import('../file-lifecycle.js').FileRestoreVersionRequest, import('../file-lifecycle.js').FileLifecyclePreview>;
+  'data.file.versions.text': RpcMethodSpec<import('../file-lifecycle.js').FileVersionTextRequest, import('../file-lifecycle.js').FileVersionTextResult>;
+  'data.file.download_links.list': RpcMethodSpec<{ record_id: string }, import('../file-download-link.js').FileDownloadLinkSummary[]>;
+  'data.file.download_links.list_active': RpcMethodSpec<import('../file-download-link.js').FileDownloadLinkListActiveRequest, import('../file-download-link.js').FileDownloadLinkListActiveResult>;
+  'data.file.download_links.create': RpcMethodSpec<import('../file-download-link.js').FileDownloadLinkCreateRequest, import('../file-download-link.js').FileDownloadLinkCreated>;
+  'data.file.download_links.create_recipient': RpcMethodSpec<import('../file-download-link.js').FileDownloadRecipientLinkCreateRequest, import('../file-download-link.js').FileDownloadLinkCreated>;
+  'data.file.download_links.revoke': RpcMethodSpec<import('../file-download-link.js').FileDownloadLinkRevokeRequest, { revoked: true }>;
+  'data.file.download_links.create_set': RpcMethodSpec<import('../file-download-link.js').FileDownloadSetCreateRequest, import('../file-download-link.js').FileDownloadSetCreated>;
+  'data.file.download_links.revoke_set': RpcMethodSpec<{ link_id: string }, { revoked: true }>;
+  'data.file.recipe_batch.list': RpcMethodSpec<{ include_batch_id?: string }, { batches: import('../file-recipe-batch.js').FileRecipeBatch[] }>;
+  'data.file.recipe_batch.preview': RpcMethodSpec<import('../file-recipe-batch.js').FileRecipeBatchSelection, import('../file-recipe-batch.js').FileRecipeBatchPreview>;
+  'data.file.recipe_batch.start': RpcMethodSpec<import('../file-recipe-batch.js').FileRecipeBatchStart, import('../file-recipe-batch.js').FileRecipeBatch>;
+  'data.file.recipe_batch.stop': RpcMethodSpec<{ batch_id: string }, import('../file-recipe-batch.js').FileRecipeBatch>;
+  'data.file.download_links.replace_set_version': RpcMethodSpec<
+    import('../file-download-link.js').FileDownloadSetReplaceVersionRequest, import('../file-download-link.js').FileDownloadSetSummary
+  >;
 
   // ── data.mirror.search read pair-RPC (D-174 #22 — feeds the mirror
   //    drill-down's name→entity_id picker). Keyword-searches the local
@@ -7100,13 +7715,16 @@ export type ServerRpcRegistry = {
       oauth_app_id?: string;
       oauth_client_id?: string;
       backfill_days?: number;
+      /** D-413 slice 3 — where the mailbox's history starts (setup's year setting); a year when absent. */
+      history_from?: import('../collections.js').MailHistoryStart;
     },
     { ok: true; account_key_prefix: string }
   >;
   /** D-322: borrow a saved managed API connection; no OAuth code or vendor token. */
   'collection.mail.enrollManagedOAuth': RpcMethodSpec<
     { provider: 'gmail' | 'graph'; account_slug: string; connection_name: string;
-      send_enabled?: boolean; mutation_enabled?: boolean; backfill_days?: number },
+      send_enabled?: boolean; mutation_enabled?: boolean; backfill_days?: number;
+      history_from?: import('../collections.js').MailHistoryStart },
     { slug: string; account_email: string; permission_state: 'unknown' | 'reported' }
   >;
 
@@ -7145,6 +7763,10 @@ export type ServerRpcRegistry = {
         from?: string;
       };
       backfill_days?: number;
+      /** D-413 slice 3 — where the mailbox's history starts (setup's year setting); a year when absent. */
+      history_from?: import('../collections.js').MailHistoryStart;
+      /** D-413 — both retired for mail (slice 5; ruling 7): an older caller may still send them, and they are left
+       *  unread. A mailbox keeps its mail until its owner purges it, as far as the disk allows. */
       retention_days?: number;
       quota_bytes?: number;
     },
@@ -7189,6 +7811,9 @@ export type ServerRpcRegistry = {
           /** Absent on older servers. Read access and initial import completion
            * are separate milestones; an empty mailbox can verify access. */
           sync_status?: import('../collections.js').MailSyncStatus;
+          sync_watch?: import('../collections.js').MailboxSyncWatch;
+          /** Opaque identity of this receive-capable mailbox. */
+          receive_incarnation?: string;
           /** D-318 step 1 — the email chat door's chat mailbox. Present and
            *  `true` on that one row; its mail is the conversation, not the
            *  owner's mail — unless it is also one of the owner's own (one
@@ -7204,13 +7829,21 @@ export type ServerRpcRegistry = {
    *  via `onDeleted`. */
   /** Owner's bounded message reader and send-capable reply handoff. */
   'collection.mail.message.attachments': RpcMethodSpec<import('../mail-compose/message.js').MailMessageAttachmentsRequest, import('../mail-compose/message.js').MailMessageAttachmentsSnapshot>;
+  'collection.mail.message.attachment.version': RpcMethodSpec<import('../mail-compose/message.js').MailAttachmentVersionRequest, import('../mail-compose/message.js').MailAttachmentVersionResult>;
+  'collection.mail.conversation.attachments': RpcMethodSpec<import('../mail-compose/message.js').MailConversationAttachmentsRequest, import('../mail-compose/message.js').MailConversationAttachmentsResult>;
   'collection.mail.message.get': RpcMethodSpec<
     import('../mail-compose/message.js').MailMessageRef | import('../mail-compose/message.js').MailReplyOriginalRequest,
     import('../mail-compose/message.js').MailMessageSnapshot
   >;
-  /** Paired owner's explicit read/star action, verified by the mailbox before reflection. */
+  /** Paired owner's explicit read, star or Inbox action, verified by the mailbox before reflection. */
   'collection.mail.message.updateState': RpcMethodSpec<import('../mail-compose/message.js').MailMessageStateChange, import('../mail-compose/message.js').MailMessageStateResult>;
+  'collection.mail.labels.list': RpcMethodSpec<{ slug: string }, import('../mail-compose/message.js').MailLabelCatalog>;
+  'collection.mail.message.updateLabels': RpcMethodSpec<import('../mail-compose/message.js').MailMessageLabelsChange, import('../mail-compose/message.js').MailMessageStateResult>;
+  'collection.mail.message.move': RpcMethodSpec<import('../mail-compose/message.js').MailMessageMoveRequest, import('../mail-compose/message.js').MailMessageMoveResult>;
   'collection.mail.conversation.get': RpcMethodSpec<import('../mail-compose/message.js').MailConversationRequest, import('../mail-compose/message.js').MailConversationSnapshot>;
+  'collection.mail.inbox.all': RpcMethodSpec<import('../mail-compose/inbox.js').MailAllInboxesRequest, import('../mail-compose/inbox.js').MailAllInboxesResult>;
+  'collection.mail.inbox.list': RpcMethodSpec<import('../mail-compose/inbox.js').MailInboxListRequest, import('../mail-compose/inbox.js').MailInboxListResult>;
+  'collection.mail.conversation.snooze': RpcMethodSpec<import('../mail-compose/inbox.js').MailSnoozeChangeRequest, import('../mail-compose/inbox.js').MailSnoozeState>;
   'collection.mail.delete': RpcMethodSpec<{ slug: string }, { ok: true }>;
 
   /** The owner's Re-sync on a mailbox: its live connection is rebuilt from the
@@ -7223,6 +7856,17 @@ export type ServerRpcRegistry = {
    *  listing running on. While the vault is locked the sync waits for the
    *  unlock, as at boot, and it resolves at once. */
   'collection.mail.resync': RpcMethodSpec<{ slug: string }, { ok: true }>;
+  'collection.mail.sync_watch.set': RpcMethodSpec<import('../collections.js').MailboxSyncWatchSetRequest,
+    import('../collections.js').MailboxSyncWatch>;
+  /** D-413 slice 2 — pause a mailbox's first read, or resume it: it lists again and reads only what is still missing.
+   *  Answers the read as the mailbox list shows it (`MailSyncStatus.first_read`), or `null` once it is done. */
+  'collection.mail.first_read.set': RpcMethodSpec<import('../collections.js').MailFirstReadSetRequest,
+    { first_read: import('../collections.js').MailFirstRead | null }>;
+  /** D-413 slice 3 — move a mailbox's start further back (ruling 4: the same year setting, later): the mail between the
+   *  new start and the old one is brought in, newest first, as old mail, never news. Refuses a later start: removing old
+   *  copies is a purge, in Storage (D-403). Answers where the mailbox's mail now starts. */
+  'collection.mail.history.set': RpcMethodSpec<import('../collections.js').MailHistorySetRequest,
+    { history: import('../collections.js').MailHistory }>;
 
   /** D-318 step 1 — the email chat door's settings: which connected mailbox is
    *  the chat mailbox (one per server, or none). It must be able to send, since
@@ -7267,6 +7911,19 @@ export type ServerRpcRegistry = {
   'collection.mail.chat_door.recent': RpcMethodSpec<
     void,
     { readonly requests: readonly import('../mail-chat-door.js').MailChatDoorRecentRequest[] }
+  >;
+  /** D-410 ruling 28 — each mailbox read over IMAP, and whether its server's checker is pinned: until it is, a pass in a
+   *  stamp there proves nothing, and each AI automation's reply to its mail asks. Owner-only:
+   *  `collection.mail.checker_pin.` is an MCP reserved prefix. */
+  'collection.mail.checker_pin.get': RpcMethodSpec<
+    void,
+    { readonly mailboxes: readonly import('../mail-checker-pin.js').MailCheckerPinMailbox[] }
+  >;
+  /** D-410 ruling 28 — `start`: a fresh code, to be sent to the mailbox from another of the owner's addresses (what it
+   *  had is replaced until the code's email pins it again); `forget`: its senders read `unknown` again. Exactly one. */
+  'collection.mail.checker_pin.set': RpcMethodSpec<
+    { readonly slug: string; readonly start?: true; readonly forget?: true },
+    import('../mail-checker-pin.js').MailCheckerPinMailbox
   >;
 
   // ── Phase G (D-109) additions ───────────────────────────────────
@@ -7444,6 +8101,14 @@ export type ServerRpcRegistry = {
       re_probed: boolean;
     }
   >;
+  'collection.file.folder_path.preview': RpcMethodSpec<
+    import('../collections.js').FileFolderPathRequest,
+    import('../collections.js').FileFolderPathPreview
+  >;
+  'collection.file.folder_path.apply': RpcMethodSpec<
+    import('../collections.js').FileFolderPathApplyRequest,
+    import('../collections.js').FileFolderPathResult
+  >;
   'collection.file.delete': RpcMethodSpec<
     { slug: string },
     { ok: true }
@@ -7555,20 +8220,36 @@ export type ServerRpcRegistry = {
     { slug: string; password: string },
     { ok: true; restart_needed: boolean }
   >;
+  'collection.calendar.feed.preview': RpcMethodSpec<{ url: string }, import('../calendar-feed.js').CalendarFeedPreview>;
+  'collection.calendar.feed.enroll': RpcMethodSpec<{ slug: string; url: string }, { slug: string; caps: CalendarCollectionCaps }>;
   /** Enumerate calendar instances on this server. */
   'collection.calendar.list': RpcMethodSpec<
     void,
-    { instances: CollectionInstanceRow[] }
+    { instances: CollectionInstanceRow[]; feed_subscriptions_supported?: true }
   >;
   /** Paired owner details and version-bound edits of single local events. */
   'collection.calendar.event.get': RpcMethodSpec<CalendarEventRef, CalendarEventSnapshot>;
+  'collection.calendar.event.needs_reply': RpcMethodSpec<import('../calendar-event-rpc.js').CalendarNeedsReplyRequest, import('../calendar-event-rpc.js').CalendarNeedsReplyResult>;
+  'collection.calendar.event.time_block.review': RpcMethodSpec<import('../calendar-time-block.js').CalendarTimeBlockReviewRequest, import('../calendar-time-block.js').CalendarTimeBlockReview>;
+  'collection.calendar.event.time_block.save': RpcMethodSpec<import('../calendar-time-block.js').CalendarTimeBlockSaveRequest, import('../calendar-time-block.js').CalendarTimeBlockSaveResult>;
+  'collection.calendar.event.linked_time.list': RpcMethodSpec<import('../calendar-time-block.js').CalendarLinkedTimeListRequest, import('../calendar-time-block.js').CalendarLinkedTimePage>;
+  'collection.calendar.event.linked_time.review': RpcMethodSpec<import('../calendar-time-block.js').CalendarLinkedTimeReviewRequest, import('../calendar-time-block.js').CalendarLinkedTimeReview>;
+  'collection.calendar.event.linked_time.move': RpcMethodSpec<import('../calendar-time-block.js').CalendarLinkedTimeMoveRequest, import('../calendar-time-block.js').CalendarLinkedTimeMoveResult>;
   'collection.calendar.event.overlaps': RpcMethodSpec<import('../calendar-event-rpc.js').CalendarOverlapRequest, import('../calendar-event-rpc.js').CalendarOverlapResult>;
+  'collection.calendar.event.availability': RpcMethodSpec<import('../calendar-event-rpc.js').CalendarOverlapRequest, import('../calendar-event-rpc.js').CalendarAvailabilityResult>;
+  'collection.calendar.booking.conflicts': RpcMethodSpec<import('../calendar-event-rpc.js').CalendarBookingConflictsRequest, import('../calendar-event-rpc.js').CalendarBookingConflictsResult>;
   'collection.calendar.event.destinations': RpcMethodSpec<void, CalendarEventDestinations>;
   'collection.calendar.event.create': RpcMethodSpec<CalendarEventCreateRequest, CalendarEventCreateResult>;
+  'collection.calendar.event.import.review': RpcMethodSpec<import('../calendar-import.js').CalendarImportReviewRequest, import('../calendar-import.js').CalendarImportReview>;
+  'collection.calendar.event.import.apply': RpcMethodSpec<import('../calendar-import.js').CalendarImportApplyRequest, import('../calendar-import.js').CalendarImportResult>;
   'collection.calendar.event.update': RpcMethodSpec<CalendarEventUpdateRequest, CalendarEventSnapshot>;
   'collection.calendar.event.respond': RpcMethodSpec<CalendarEventRespondRequest, CalendarEventRespondResult>;
   'collection.calendar.event.delete': RpcMethodSpec<CalendarEventDeleteRequest, CalendarEventDeleteResult>;
   'collection.calendar.event.checkDeletion': RpcMethodSpec<CalendarEventDeletionCheckRequest, CalendarEventDeletionState>;
+  'collection.calendar.event.series.change': RpcMethodSpec<
+    import('../calendar-event-rpc.js').CalendarLocalSeriesChangeRequest,
+    import('../calendar-event-rpc.js').CalendarLocalSeriesChangeResult
+  >;
   /** Patch retention / quota / expansion / poll cadence. `reprobe:
    *  true` re-runs the cap probe + refreshes the cached caps. Does
    *  NOT re-auth (use `reauth` for that). */
@@ -7644,6 +8325,13 @@ export type ServerRpcRegistry = {
   'server.archive.drill.start': RpcMethodSpec<{ operation_id: string; backup_operation_id: string; recoveryKey: string }, ArchiveRestoreDrill>;
   'server.archive.drill.cancel': RpcMethodSpec<{ operation_id: string }, ArchiveRestoreDrill>;
   'server.archive.drill.cleanup': RpcMethodSpec<{ operation_id: string }, ArchiveRestoreDrill>;
+  'server.archive.notes.open': RpcMethodSpec<{ path: string; recoveryKey: string; include_files?: true }, ArchiveNoteRecoverySession>;
+  'server.archive.notes.search': RpcMethodSpec<{ session_id: string; query?: string; offset?: number }, ArchiveNoteRecoveryPage>;
+  'server.archive.notes.preview': RpcMethodSpec<{ session_id: string; note_id: string }, ArchiveNoteRecoveryPreview>;
+  'server.archive.notes.recover': RpcMethodSpec<{ session_id: string; note_id: string }, { note_id: string }>;
+  'server.archive.notes.close': RpcMethodSpec<{ session_id: string }, { closed: true }>;
+  'server.archive.files.search': RpcMethodSpec<{ session_id: string; query?: string; offset?: number }, ArchiveFileRecoveryPage>;
+  'server.archive.files.recover': RpcMethodSpec<{ session_id: string; version_id: string }, { file_id: string }>;
   'server.archive.unattended.get': RpcMethodSpec<Record<string, never>, ArchiveUnattendedStatus>;
   'server.archive.unattended.save': RpcMethodSpec<{ settings: ArchiveUnattendedSettings; recoveryKey?: string }, ArchiveUnattendedStatus>;
   /** Reconcile an interrupted delivery; never export or upload another archive. */
@@ -7787,18 +8475,21 @@ export type ServerRpcRegistry = {
     import('../chat.js').ChatMessageSearchResult
   >;
   'chat.session.get': RpcMethodSpec<import('../chat.js').ChatSessionGetRequest, unknown>;
+  'chat.session.changes': RpcMethodSpec<import('../chat.js').ChatSessionChangesRequest, import('../chat.js').ChatSessionChangesResult>;
   'chat.session.create': RpcMethodSpec<{ title?: string; creation_id?: string }, { session_id: string }>;
   'chat.session.branch': RpcMethodSpec<import('../chat.js').ChatSessionBranchRequest, import('../chat.js').ChatSessionBranchResult>;
   'chat.session.rename': RpcMethodSpec<import('../chat.js').ChatSessionRenameRequest, import('../chat.js').ChatSessionRenameResult>;
   'chat.session.delete': RpcMethodSpec<{ session_id: string }, { ok: true }>;
   'chat.session.mark_seen': RpcMethodSpec<{ session_id: string }, { ok: true }>;
   'chat.session.export': RpcMethodSpec<{ session_id: string }, unknown>;
-  'chat.egress.get': RpcMethodSpec<{ session_id: string; message_id: string }, unknown>;
+  'chat.egress.list': RpcMethodSpec<import('../chat.js').ChatEgressTarget, import('../chat.js').ChatEgressListResult>;
+  'chat.egress.get': RpcMethodSpec<import('../chat.js').ChatEgressReadRequest, import('../chat.js').ChatEgressReadResult>;
   'chat.deliveries.list': RpcMethodSpec<import('../chat-delivery.js').ChatDeliveryListRequest, import('../chat-delivery.js').ChatDeliverySnapshot>;
   'chat.delivery.retry': RpcMethodSpec<{ session_id: string; delivery_id: string; submission_id: string; accept_unknown?: boolean }, { ok: true }>;
   'chat.delivery.skip': RpcMethodSpec<{ session_id: string; delivery_id: string; submission_id: string }, { ok: true }>;
   'chat.messenger.connect': RpcMethodSpec<{ session_id: string; vendor: string }, { session_id: string }>;
   'chat.messenger.status': RpcMethodSpec<import('../chat-delivery.js').ChatMessengerStatusRequest, import('../chat-delivery.js').ChatMessengerStatusResult>;
+  'chat.schedule.event_follow_up': RpcMethodSpec<import('../prompt-schedule.js').CalendarFollowUpPromptRequest, import('../prompt-schedule.js').PromptSchedule | import('../prompt-schedule.js').PromptSchedule[]>;
   'chat.schedules.list': RpcMethodSpec<{ session_id?: string }, import('../prompt-schedule.js').PromptSchedule[]>;
   'chat.schedule.create': RpcMethodSpec<import('../prompt-schedule.js').PromptScheduleInput & { creation_id: string }, import('../prompt-schedule.js').PromptSchedule | null>;
   'chat.schedule.update': RpcMethodSpec<import('../prompt-schedule.js').PromptScheduleUpdate, import('../prompt-schedule.js').PromptSchedule | null>;
@@ -7816,6 +8507,9 @@ export type ServerRpcRegistry = {
   'chat.schedule.skip_next': RpcMethodSpec<import('../prompt-schedule.js').PromptScheduleSkipRequest, import('../prompt-schedule.js').PromptScheduleSkipResult>;
   'chat.schedule.undo_skip': RpcMethodSpec<import('../prompt-schedule.js').PromptScheduleUndoSkipRequest, import('../prompt-schedule.js').PromptScheduleSkipResult>;
   'chat.turns.list': RpcMethodSpec<{ session_id: string }, import('../chat-turn-queue.js').ChatTurnQueueSnapshot>;
+  'chat.draft.get': RpcMethodSpec<import('../chat-saved-draft.js').ChatSavedDraftTarget, import('../chat-saved-draft.js').ChatSavedDraftSnapshot>;
+  'chat.draft.save': RpcMethodSpec<import('../chat-saved-draft.js').ChatSavedDraftSave, import('../chat-saved-draft.js').ChatSavedDraftChange>;
+  'chat.draft.discard': RpcMethodSpec<import('../chat-saved-draft.js').ChatSavedDraftDiscard, import('../chat-saved-draft.js').ChatSavedDraftChange>;
   'chat.turn.withdraw': RpcMethodSpec<{ session_id: string; turn_id: string }, import('../chat-turn-queue.js').ChatWithdrawnDraft>;
   'chat.turn.cancel': RpcMethodSpec<{ session_id: string; turn_id: string }, { ok: true }>;
   'chat.turn.retry': RpcMethodSpec<{ session_id: string; turn_id: string; submission_id: string }, import('../chat-turn-queue.js').ChatTurnAcceptance>;
@@ -7825,6 +8519,8 @@ export type ServerRpcRegistry = {
       message: string;
       submission_id?: string;
       queue_generation?: string;
+      /** Consume this revision of an owner-saved composer draft when the turn is admitted. */
+      saved_draft_revision?: string;
       repeat?: boolean;
       reply_to_message_id?: string;
       /** D-172 P2 — `data.file` records the owner attached to THIS turn,
@@ -7857,6 +8553,8 @@ export type ServerRpcRegistry = {
        * validates that this names a same-session consumed action with an
        * uncertain outcome; it is never approval authority. */
       retry_of_plan_id?: string;
+      /** Same-session rejected proposal. Its revision turn needs fresh approval. */
+      revision_of_plan_id?: string;
       /** Explicit conversational lineage to a prior same-session turn. The
        * server resolves the durable root; this id grants no authority. */
       continuation_of_turn_id?: string;
@@ -7885,6 +8583,9 @@ export type ServerRpcRegistry = {
       data_diagnosis?: import('../chat.js').ChatDataDiagnosisContext;
     }
   >;
+  /** A separate method so an older server cannot accept the message without its restriction. */
+  'chat.send_read_only': ServerRpcRegistry['chat.send'];
+  'chat.send_revision': ServerRpcRegistry['chat.send'];
   /** Persist the owner's explicit closure of a completed safe-check answer.
    * The server validates the exact same-session assistant message and stamps
    * the timestamp; this mutation cannot approve or dispatch a tool. */
@@ -7928,6 +8629,10 @@ export type ServerRpcRegistry = {
   'chat.plan.cancel': RpcMethodSpec<
     { plan_id: string },
     { plan: ChatPlanProposal }
+  >;
+  'chat.plan.request_revision': RpcMethodSpec<
+    import('../chat.js').ChatPlanRevisionRequest,
+    import('../chat.js').ChatPlanRevisionResult
   >;
   /** Explicit owner feedback on a completed execution span. The turn is a
    * correlation handle only; the server derives the root and every case key. */
@@ -8640,6 +9345,13 @@ export type ServerRpcRegistry = {
     import('../reception-registry.js').ReceptionEndpointExtendInput,
     { ok: true }
   >;
+  'reception.booking_cover.review': RpcMethodSpec<import('../booking-cover.js').BookingCoverScope, import('../booking-cover.js').BookingCoverReview>;
+  'reception.booking_cover.apply': RpcMethodSpec<import('../booking-cover.js').BookingCoverApplyRequest, import('../booking-cover.js').BookingCoverApplyResult>;
+  'reception.endpoint.set_calendar_check': RpcMethodSpec<
+    import('../reception-registry.js').ReceptionEndpointSetCalendarCheckInput,
+    { ok: true }
+  >;
+  'reception.endpoint.set_intake_details': RpcMethodSpec<import('../intake-details.js').IntakeDetailsSetting, { ok: true }>;
   'reception.endpoint.access_log': RpcMethodSpec<
     import('../reception-registry.js').ReceptionEndpointAccessLogInput,
     import('../reception-registry.js').ReceptionEndpointAccessLogResult
@@ -8692,8 +9404,20 @@ export type ServerRpcRegistry = {
   'reception.jobs.restore': RpcMethodSpec<import('../customer-job-closeout.js').CustomerJobRestoreInput,import('../customer-job-closeout.js').CustomerJobArchiveRecord>;
   'reception.jobs.list': RpcMethodSpec<import('../customer-jobs.js').CustomerJobsListInput | void,
     import('../customer-jobs.js').CustomerJobsListResult>;
+  'reception.jobs.project.start': RpcMethodSpec<import('../customer-jobs.js').CustomerJobProjectStartRequest, ProjectCopyResult>;
+  'reception.intake_replies.list': RpcMethodSpec<import('../intake-reply-deadline.js').IntakeReplyListRequest, import('../intake-reply-deadline.js').IntakeReplyPage>;
+  'reception.intake_replies.read': RpcMethodSpec<{ submission_id: string }, import('../intake-reply-deadline.js').IntakeReplySummary>;
+  'reception.intake_replies.settings': RpcMethodSpec<{ endpoint_id: string }, import('../intake-reply-deadline.js').IntakeReplySettings>;
+  'reception.intake_replies.change': RpcMethodSpec<import('../intake-reply-deadline.js').IntakeReplyChange, import('../intake-reply-deadline.js').IntakeReplyChangeResult>;
+  'reception.jobs.purchase.list': RpcMethodSpec<import('../purchase-request.js').PurchaseRequestRead, import('../purchase-request.js').PurchaseRequestPage>;
+  'reception.jobs.purchase.change': RpcMethodSpec<import('../purchase-request.js').PurchaseRequestChange, import('../purchase-request.js').PurchaseRequestChangeResult>;
+  'reception.jobs.purchase.comparisons.list': RpcMethodSpec<import('../purchase-request.js').PurchaseComparisonRead, import('../purchase-request.js').PurchaseComparisonPage>;
+  'reception.jobs.purchase.comparisons.change': RpcMethodSpec<import('../purchase-request.js').PurchaseComparisonChange, import('../purchase-request.js').PurchaseComparisonChangeResult>;
+  'reception.jobs.balance.preview': RpcMethodSpec<import('../customer-jobs.js').CustomerJobBalanceRequest, import('../customer-jobs.js').CustomerJobBalancePreview>;
+  'reception.jobs.balance.issue': RpcMethodSpec<import('../customer-jobs.js').CustomerJobBalanceIssue, import('../customer-jobs.js').CustomerJobBalanceIssued>;
   'reception.accounts.list': RpcMethodSpec<import('../customer-account-statements.js').CustomerAccountsListInput | void, import('../customer-account-statements.js').CustomerAccountsListResult>;
   'reception.accounts.get': RpcMethodSpec<import('../customer-account-statements.js').CustomerAccountInput, import('../customer-account-statements.js').CustomerAccount>;
+  'reception.accounts.work': RpcMethodSpec<import('../customer-account-statements.js').CustomerAccountInput, import('../customer-account-work.js').CustomerAccountWork>;
   'reception.accounts.save': RpcMethodSpec<import('../customer-account-statements.js').CustomerAccountSaveInput, import('../customer-account-statements.js').CustomerAccount>;
   'reception.accounts.contact.get': RpcMethodSpec<import('../customer-account-statements.js').CustomerAccountInput,import('../customer-account-contact-defaults.js').CustomerAccountContactDefaultsRecord>;
   'reception.accounts.contact.set': RpcMethodSpec<import('../customer-account-contact-defaults.js').CustomerAccountContactDefaultsSetInput,import('../customer-account-contact-defaults.js').CustomerAccountContactDefaultsRecord>;
@@ -8764,6 +9488,56 @@ export type ServerRpcRegistry = {
     import('../reception-lookup-revoke.js').ReceptionLookupRevokeInput,
     import('../reception-lookup-revoke.js').ReceptionLookupRevokeResult
   >;
+  'reception.calendar_busy.state': RpcMethodSpec<void, import('../calendar-busy-share.js').CalendarBusyShareState>;
+  'reception.calendar_busy.preview': RpcMethodSpec<import('../calendar-busy-share.js').CalendarBusyShareSelection, import('../calendar-busy-share.js').CalendarBusySharePreview>;
+  'reception.calendar_busy.create': RpcMethodSpec<import('../calendar-busy-share.js').CalendarBusyShareCreate, import('../calendar-busy-share.js').CalendarBusyShareIssued>;
+  'reception.calendar_busy.link': RpcMethodSpec<{ link_id: string }, import('../calendar-busy-share.js').CalendarBusyShareIssued>;
+  'reception.calendar_busy.revoke': RpcMethodSpec<{ link_id: string }, { revoked: true }>;
+  'reception.availability_poll.get': RpcMethodSpec<{ poll_id: string }, import('../availability-poll.js').AvailabilityPoll>;
+  'reception.availability_poll.list': RpcMethodSpec<{ cursor?: string } | void, import('../availability-poll.js').AvailabilityPollList>;
+  'reception.availability_poll.create': RpcMethodSpec<import('../availability-poll.js').AvailabilityPollCreateInput, import('../availability-poll.js').AvailabilityPoll>;
+  'reception.availability_poll.link': RpcMethodSpec<{ poll_id: string; invite_id: string }, { share_url_once: string; link_version: number }>;
+  'reception.availability_poll.close': RpcMethodSpec<{ poll_id: string }, import('../availability-poll.js').AvailabilityPoll>;
+  'reception.availability_poll.choose': RpcMethodSpec<import('../availability-poll.js').AvailabilityPollChooseInput, import('../availability-poll.js').AvailabilityPollEventDraft>;
+  'reception.availability_poll.draft': RpcMethodSpec<{ poll_id: string }, import('../availability-poll.js').AvailabilityPollEventDraft>;
+  'reception.availability_poll.reschedule': RpcMethodSpec<import('../availability-poll.js').AvailabilityPollRescheduleInput, import('../availability-poll.js').AvailabilityPoll>;
+  'reception.session_signup.events': RpcMethodSpec<{ slug?: string; offset?: number } | void, import('../session-signup.js').SessionSignupEvents>;
+  'reception.session_signup.list': RpcMethodSpec<{ cursor?: string } | void, import('../session-signup.js').SessionSignupList>;
+  'reception.session_signup.get': RpcMethodSpec<{ signup_id: string }, import('../session-signup.js').SessionSignupRoster>;
+  'reception.session_signup.create': RpcMethodSpec<import('../session-signup.js').SessionSignupCreateInput, import('../session-signup.js').SessionSignupRoster>;
+  'reception.session_signup.release': RpcMethodSpec<{ signup_id: string; reservation_id: string }, import('../session-signup.js').SessionSignupRoster>;
+  'reception.session_signup.move': RpcMethodSpec<import('../session-signup.js').SessionSignupMoveInput, import('../session-signup.js').SessionSignupMoveResult>;
+  'reception.session_signup.set_attendance': RpcMethodSpec<import('../session-signup.js').SessionSignupAttendanceInput, import('../session-signup.js').SessionSignupRoster>;
+  'reception.session_signup.offer_next': RpcMethodSpec<{ signup_id: string; waitlist_id: string }, import('../session-signup.js').SessionSignupRoster>;
+  'reception.session_signup.close': RpcMethodSpec<{ signup_id: string }, import('../session-signup.js').SessionSignupRoster>;
+  'reception.session_signup.pages': RpcMethodSpec<import('../session-signup.js').SessionSignupPagesInput, import('../session-signup.js').SessionSignupPagesResult>;
+  'reception.booking_waitlist.get': RpcMethodSpec<{ endpoint_id: string; date?: string }, import('../booking-waitlist.js').BookingWaitlistView>;
+  'reception.booking_waitlist.set_enabled': RpcMethodSpec<{ endpoint_id: string; enabled: boolean }, { ok: true }>;
+  'reception.booking_waitlist.offer': RpcMethodSpec<
+    { endpoint_id: string; waitlist_id: string; start_at: number; duration_minutes: number },
+    import('../booking-waitlist.js').BookingWaitlistOffer
+  >;
+  'reception.booking_waitlist.draft_email': RpcMethodSpec<
+    { endpoint_id: string; waitlist_id: string; sender_mail_instance: string },
+    import('../mail-drafts.js').MailDraftCreateRequest
+  >;
+  'reception.form_correction.list': RpcMethodSpec<import('../form-response-correction.js').FormCorrectionListRequest, import('../form-response-correction.js').FormCorrectionList>;
+  'reception.document_upload.get': RpcMethodSpec<import('../document-upload-request.js').DocumentUploadTarget, import('../document-upload-request.js').DocumentUploadView>;
+  'reception.document_upload.expiring': RpcMethodSpec<import('../document-upload-request.js').ExpiringDocumentsRequest, import('../document-upload-request.js').ExpiringDocumentsPage>;
+  'reception.document_upload.change': RpcMethodSpec<import('../document-upload-request.js').DocumentUploadChange, import('../document-upload-request.js').DocumentUploadChangeResult>;
+  'reception.file_version_request.get': RpcMethodSpec<{ record_id: string }, import('../file-lifecycle.js').FileVersionRequestView>;
+  'reception.file_version_request.change': RpcMethodSpec<import('../file-lifecycle.js').FileVersionRequestChange, import('../file-lifecycle.js').FileVersionRequestResult>;
+  'reception.document_checklist.get': RpcMethodSpec<import('../document-upload-request.js').DocumentChecklistRead, import('../document-upload-request.js').SharedDocumentChecklist>;
+  'reception.document_checklist.change': RpcMethodSpec<import('../document-upload-request.js').DocumentChecklistChange, import('../document-upload-request.js').DocumentChecklistChangeResult>;
+  'reception.document_checklist.monthly_get': RpcMethodSpec<import('../document-upload-request.js').MonthlyDocumentRead, import('../document-upload-request.js').MonthlyDocumentView>;
+  'reception.document_checklist.monthly_change': RpcMethodSpec<import('../document-upload-request.js').MonthlyDocumentChange, import('../document-upload-request.js').MonthlyDocumentChangeResult>;
+  'reception.form_correction.get': RpcMethodSpec<import('../form-response-correction.js').FormCorrectionAddress, import('../form-response-correction.js').FormCorrectionDetail>;
+  'reception.form_correction.create': RpcMethodSpec<import('../form-response-correction.js').FormCorrectionCreateRequest, import('../form-response-correction.js').FormCorrectionDetail>;
+  'reception.form_correction.apply': RpcMethodSpec<import('../form-response-correction.js').FormCorrectionApplyRequest, import('../form-response-correction.js').FormCorrectionApplyResult>;
+  'reception.form_correction.cancel': RpcMethodSpec<import('../form-response-correction.js').FormCorrectionAddress, import('../form-response-correction.js').FormCorrectionSummary>;
+  'reception.intake_details.list': RpcMethodSpec<import('../intake-details.js').IntakeDetailsListRequest, import('../intake-details.js').IntakeDetailsPage>;
+  'reception.intake_details.get': RpcMethodSpec<import('../intake-details.js').IntakeDetailsAddress, { note: import('../intake-details.js').IntakeDetailsNote | null }>;
+  'reception.intake_details.review': RpcMethodSpec<import('../intake-details.js').IntakeDetailsCursor, { reviewed: boolean }>;
   'reception.emergency_disable_all': RpcMethodSpec<
     import('../reception-registry.js').ReceptionEmergencyDisableAllInput | void,
     import('../reception-registry.js').ReceptionEmergencyDisableAllResult
@@ -9116,7 +9890,21 @@ export type ServerRpcRegistry = {
     { lists: import('../yours.js').HouseholdHomeAssistantList[] }>;
   'yours.today': RpcMethodSpec<{ now: number; before: number }, import('../situation.js').ProactiveToday>;
   'yours.read': RpcMethodSpec<import('../yours.js').YoursReadRequest, import('../yours.js').YoursSnapshot>;
+  'yours.inventory.list': RpcMethodSpec<{ offset?: number }, import('../asset-inventory.js').AssetInventoryPage>;
+  'yours.inventory.read': RpcMethodSpec<{ id: string }, import('../asset-inventory.js').AssetInventoryCount>;
+  'yours.inventory.start': RpcMethodSpec<import('../asset-inventory.js').AssetInventoryStart, import('../asset-inventory.js').AssetInventoryCount>;
+  'yours.inventory.mark': RpcMethodSpec<import('../asset-inventory.js').AssetInventoryMark, import('../asset-inventory.js').AssetInventoryCount>;
+  'yours.inventory.finish': RpcMethodSpec<import('../asset-inventory.js').AssetInventoryFinish, import('../asset-inventory.js').AssetInventoryCount>;
   'yours.context': RpcMethodSpec<import('../asset-fact-context.js').AssetFactContextRequest, import('../asset-fact-context.js').AssetFactContext>;
+  'yours.asset.replace.review': RpcMethodSpec<import('../asset-replacement.js').AssetReplacementReviewRequest, import('../asset-replacement.js').AssetReplacementReview>;
+  'yours.asset.service.review': RpcMethodSpec<import('../yours.js').YoursAssetServiceCorrectionInput, import('../yours.js').YoursAssetServiceCorrectionReview>;
+  'yours.asset.service.appointments': RpcMethodSpec<{ query: string }, import('../yours.js').YoursServiceAppointmentChoices>;
+  'yours.asset.lending_block.review': RpcMethodSpec<import('../yours.js').YoursAssetLendingBlockReviewRequest, import('../yours.js').YoursAssetLendingBlockReview>;
+  'yours.asset.lending_pause.review': RpcMethodSpec<import('../yours.js').YoursAssetLendingPauseReviewRequest, import('../yours.js').YoursAssetLendingPauseReview>;
+  'yours.asset.kit_reservation.review': RpcMethodSpec<import('../yours.js').YoursKitReservationReviewRequest, import('../yours.js').YoursKitReservationReview>;
+  'yours.asset.loan_transfer.review': RpcMethodSpec<import('../yours.js').YoursAssetLoanTransferReviewRequest, import('../yours.js').YoursAssetLoanTransferReview>;
+  'yours.asset.readings.history': RpcMethodSpec<import('../asset-reading-history.js').AssetReadingHistoryRequest, import('../asset-reading-history.js').AssetReadingHistoryPage>;
+  'yours.asset.readings.review': RpcMethodSpec<import('../asset-reading-history.js').AssetReadingCorrectionReviewRequest, import('../asset-reading-history.js').AssetReadingCorrectionReview>;
   'yours.writer.read': RpcMethodSpec<import('../asset-writer-setup.js').AssetWriterSetupReadRequest, import('../asset-writer-setup.js').AssetWriterSetupRead>;
   'yours.writer.preview': RpcMethodSpec<import('../asset-writer-setup.js').AssetWriterSelection, import('../asset-writer-setup.js').AssetWriterReview>;
   'yours.writer.change': RpcMethodSpec<import('../asset-writer-setup.js').AssetWriterSetupChange, import('../asset-writer-setup.js').AssetWriterSetupStatus>;
@@ -9127,6 +9915,18 @@ export type ServerRpcRegistry = {
     import('../reminder.js').ReminderCreateRequest,
     import('../reminder.js').ReminderCreateResult
   >;
+  'reminder.create_for_event': RpcMethodSpec<
+    import('../reminder.js').ReminderEventCreateRequest,
+    import('../reminder.js').ReminderCreateResult
+  >;
+  'reminder.create_if_task_open': RpcMethodSpec<
+    import('../reminder.js').ReminderCreateRequest,
+    import('../reminder.js').ReminderCreateResult
+  >;
+  'reminder.create_for_task_deadline': RpcMethodSpec<
+    import('../reminder.js').ReminderTaskDeadlineCreateRequest,
+    import('../reminder.js').ReminderCreateResult
+  >;
   'reminder.list': RpcMethodSpec<
     import('../reminder.js').ReminderListRequest,
     import('../reminder.js').ReminderListResult
@@ -9135,8 +9935,20 @@ export type ServerRpcRegistry = {
     { reminder_id: string },
     import('../reminder.js').ReminderGetResult
   >;
+  'reminder.follow_up.create': RpcMethodSpec<
+    import('../reminder.js').ReminderFollowUpCreateRequest,
+    import('../reminder.js').ReminderFollowUpCreateResult
+  >;
+  'reminder.task_ready.get': RpcMethodSpec<
+    import('../task-ready-reminder.js').TaskReadyReminderGetRequest,
+    import('../task-ready-reminder.js').TaskReadyReminderStatus
+  >;
+  'reminder.task_ready.set': RpcMethodSpec<
+    import('../task-ready-reminder.js').TaskReadyReminderSetRequest,
+    import('../task-ready-reminder.js').TaskReadyReminderStatus
+  >;
   'reminder.update': RpcMethodSpec<
-    { reminder_id: string; text?: string; at?: number },
+    { reminder_id: string; text?: string; at?: number; lead_minutes?: number },
     import('../reminder.js').ReminderUpdateResult
   >;
   'reminder.triage.preview': RpcMethodSpec<import('../reminder-triage.js').ReminderTriagePreviewRequest, import('../reminder-triage.js').ReminderTriagePreview>;
@@ -9170,14 +9982,18 @@ export const SERVER_RPC_METHODS = [
   'local_changes.list',
   'local_changes.decide',
   'local_changes.prepare_undo',
+  'local_changes.run_undo_status',
+  'local_changes.prepare_run_undo',
   'local_undo.review',
   'local_undo.decide',
   'preapproval.capabilities',
   'mail.drafts.create',
+  'mail.compose.draft',
   'mail.follow_up.get', 'mail.follow_up.start', 'mail.follow_up.check', 'mail.follow_up.cancel', 'mail.follow_up.reschedule', 'mail.follow_up.list',
   'mail.follow_up.send.capabilities', 'mail.follow_up.send.get', 'mail.follow_up.send.cancel',
   'mail.follow_up.task.get', 'mail.follow_up.task.set', 'mail.follow_up.task.list', 'mail.follow_up.task.create', 'mail.follow_up.task.context',
   'mail.follow_up.reply.get', 'mail.follow_up.delivery_report.get', 'mail.follow_up.replacement.create', 'mail.follow_up.reply_notification.set', 'mail.follow_up.reply_preparation.set',
+  'mail.follow_up.automation.set',
   'mail.work.list',
   'mail.work.thread_chat',
   'mail.work.thread_chat_status',
@@ -9205,6 +10021,7 @@ export const SERVER_RPC_METHODS = [
   'preapproval.get',
   'preapproval.list',
   'preapproval.revoke',
+  'preapproval.undo_mail',
   'data_views.list',
   'data_views.get',
   'data_views.create',
@@ -9254,10 +10071,18 @@ export const SERVER_RPC_METHODS = [
   'auth.migrate.status',
   'auth.migrate.resume',
   'schedules.list',
+  'schedules.ai_calls.get', 'schedules.ai_calls.set_limit',
   'schedules.local_writes.review', 'schedules.local_writes.authorize', 'schedules.local_writes.revoke',
   'schedules.create',
   'schedules.update',
   'schedules.reschedule',
+  'schedules.skip.preview',
+  'schedules.working_days.preview',
+  'schedules.closure_calendars.review',
+  'schedules.closure_calendars.save',
+  'schedules.skip.change',
+  'schedules.pause.preview',
+  'schedules.pause.change',
   'schedules.delete',
   'schedules.missed',
   'schedules.answerMissed',
@@ -9271,6 +10096,8 @@ export const SERVER_RPC_METHODS = [
   'dish_groups.list',
   'dish_groups.create',
   'dish_groups.update',
+  'dish_groups.editor.get',
+  'dish_groups.editor.change',
   'dish_groups.delete',
   'auto_run.list',
   'auto_run.update',
@@ -9321,6 +10148,8 @@ export const SERVER_RPC_METHODS = [
   // for local-bridge clients via the `bridge.` MCP_RESERVED_RPC_PREFIXES
   // gate; channel-isolation invariant intact.
   'bridge.capabilityProfile.push',
+  'bridge.noteClip.stage',
+  'bridge.noteClip.take',
   'recipe.list',
   // The by-id companion. Local-UI only, same posture as `recipe.list` — not in
   // MCP_TOOL_CATALOG.
@@ -9356,6 +10185,11 @@ export const SERVER_RPC_METHODS = [
   'recipe.capture.get',
   'recipe.capture.delete',
   'recipe.capture.import',
+  'recipe.capture.scheduled.set',
+  'recipe.capture.scheduled.open',
+  'recipe.modelComparison.catalog',
+  'recipe.modelComparison.preview',
+  'recipe.modelComparison.run',
   'recipe.regression.get',
   'recipe.regression.save',
   'recipe.regression.delete',
@@ -9433,7 +10267,14 @@ export const SERVER_RPC_METHODS = [
   'contact.change_email',
   'contact.list',
   'contact.search.local',
+  'contact.recipient_groups.list',
+  'contact.recipient_groups.get',
+  'contact.recipient_groups.save',
+  'contact.recipient_groups.delete',
   'contact.get',
+  'contact.mail_automation.set',
+  // D-410 slice 12a, step 1 — the owner puts an address on the stop list or takes it off.
+  'contact.stop_list.set',
   'contact.delete',
   // D-145 PA8 follow-on — identifier-keyed resolver (any of email /
   // phone / alias / platform_id → canonical contact_id).
@@ -9535,6 +10376,7 @@ export const SERVER_RPC_METHODS = [
   'webhook.ingress.registration.reconcile',
   'webhook.ingress.enable',
   'webhook.ingress.disable',
+  'webhook.delivery.expectation.set',
   'webhook.ingress.door.set',
   'webhook.ingress.strays.dismiss',
   'webhook.ingress.test.deliver',
@@ -9565,6 +10407,22 @@ export const SERVER_RPC_METHODS = [
   'collection.operation.upsertOwnerOverride',
   'collection.operation.deleteOwnerOverride',
   'collection.operation.listOwnerOverrides',
+  // D-410 slice 9, part 2 — an op's proof (same reserved prefix: local owner only, never MCP).
+  'collection.operation.proveTerms',
+  'collection.operation.listProofs',
+  // D-410 ruling 16 — the owner's own checks (same reserved prefix).
+  'collection.operation.upsertOwnerCheck',
+  'collection.operation.deleteOwnerCheck',
+  'collection.operation.listOwnerChecks',
+  'collection.operation.testOwnerCheck',
+  'collection.operation.ownerCheckRecipes',
+  // D-410 ruling 16, part 5c-3 — the runs waiting for a colleague's yes, and stopping one (same reserved prefix).
+  'collection.operation.listPersonWaits',
+  'collection.operation.cancelPersonWait',
+  // D-410 ruling 22, slice 1c — reminding a colleague (same reserved prefix).
+  'collection.operation.remindPersonWait',
+  // D-410 slice 10 — how many of the owner's own settings stand apart from Recued's proposals (same reserved prefix).
+  'collection.operation.countOwnerSettings',
   // D-321 the owner's per-tool choice outside a pack's tested versions (same
   // reserved prefix — local owner only, never MCP).
   'collection.operation.upsertOwnerToolVersion',
@@ -9705,6 +10563,42 @@ export const SERVER_RPC_METHODS = [
   // matrix CRUD. `contract.grant.` is MCP-reserved (channel isolation).
   'automation.rehearsal.get', 'automation.rehearsal.save', 'automation.rehearsal.test',
   'automation.rehearsal.prepare', 'automation.rehearsal.activate', 'automation.rehearsal.delete',
+  'automation.trace.search', 'automation.trace.start', 'automation.trace.get', 'automation.trace.clear',
+  'automation.deal_pauses.list', 'automation.deal_pauses.start', 'automation.deal_pauses.resume',
+  // D-410 slice 4a — an AI automation's case: read, take over, hand back. `ai_automation.` is MCP-reserved.
+  'ai_automation.case.get', 'ai_automation.case.take_over', 'ai_automation.case.hand_back',
+  // D-410 slice 12e, its fifth part — a tenant's request the owner says is done.
+  'ai_automation.case.done',
+  // D-410 slice 4a, part 2's last step — every ask of one kind, approved at once.
+  'ai_automation.asks.approve',
+  // D-410 slice 4b — an AI automation's log, a page at a time.
+  'ai_automation.log.list',
+  // D-410 slice 4b — an AI automation's What it does, and each AI automation's line on the Set up page.
+  'ai_automation.what_it_does', 'ai_automation.setup',
+  // D-410 ruling 17, part 4c — what a change would let an AI automation's records start, before it goes.
+  'ai_automation.record_starts.preview',
+  // D-410 ruling 25, part 5e — a sales automation's price source: tried on an email, and kept once its try holds.
+  'ai_automation.price_source.try', 'ai_automation.price_source.set',
+  // D-410 slice 7, part 3 — an AI automation's learned rules, and End rule.
+  'ai_automation.learned.list', 'ai_automation.learned.end', 'ai_automation.action.wrong_call',
+  // D-410 slice 9, the Automation page's half — what each preset would have done, for an automation's grid.
+  'ai_automation.rehearsal.presets',
+  // D-410 slice 9, part 3 — what an automation knows and reads, for its settings.
+  'ai_automation.knowledge.read',
+  // D-410 slice 10 — every call held for its time, for Today.
+  'ai_automation.waiting.list',
+  // D-410 part 5c, step 4a — what a booking app can book, for where an automation's bookings go.
+  'ai_automation.booking.types',
+  // D-410 slice 10, part 4 — Auto switched on: its review, its switch, and Turn off Auto.
+  'ai_automation.auto.review', 'ai_automation.auto.switch_on', 'ai_automation.auto.turn_off',
+  // …and what an automation's limits follow, for its settings.
+  'ai_automation.limits.history',
+  // …and the messages its Notify first cells wait for.
+  'ai_automation.notify_first.messages',
+  // D-410 slice 12b, its fourth part — the mailboxes an automation's invoice reminders may go from.
+  'ai_automation.invoice_reminders.mailboxes',
+  // D-410 slice 12e, its fifth part — what an automation's tenants' setting offers: Rental Book, and rent's mailboxes.
+  'ai_automation.tenant_requests.offers',
   'contract.regression.get', 'contract.regression.save', 'contract.regression.restore', 'contract.regression.test',
   'contract.regression.prepare', 'contract.regression.activate', 'contract.regression.delete',
   'contract.grant.read',
@@ -9716,6 +10610,14 @@ export const SERVER_RPC_METHODS = [
   // D-163 Slice C — Settings → Notifications surface.
   // Per-pair only; namespace excluded from MCP catalog by ratchet
   // (`notifications.` in MCP_RESERVED_RPC_PREFIXES).
+  'notifications.browser_reminders.status',
+  'notifications.browser_reminders.key',
+  'notifications.browser_reminders.enable',
+  'notifications.browser_reminders.disable',
+  'notifications.browser_approvals.status',
+  'notifications.browser_approvals.key',
+  'notifications.browser_approvals.enable',
+  'notifications.browser_approvals.disable',
   'notifications.describe',
   'notifications.set_channel',
   'notifications.set_verification_phrase',
@@ -9746,6 +10648,18 @@ export const SERVER_RPC_METHODS = [
   'execution.list',
   'execution.search',
   'execution.get',
+  // D-410 ruling 22, step 3a — who let a chain's held actions through.
+  'execution.decisions.get',
+  'execution.done.list',
+  // D-410 ruling 23, step 23c — Needs you's stalled workflows, and Close.
+  'execution.workflows.stalled',
+  'execution.workflows.close',
+  'execution.workflows.replay',
+  'execution.workflows.get',
+  'execution.workflows.list',
+  'execution.keep',
+  'execution.approval.request_again',
+  'execution.retry.prepare',
   'execution.action.get',
   'execution.action.list',
   // D-181 slice 4 — long-op live-control surface (active-list read + the
@@ -9838,37 +10752,138 @@ export const SERVER_RPC_METHODS = [
   'work_entity.source.list',
   // D-174 #22 — work-entity warehouse CRUD + timeline read (Data route).
   'work_entity.linked_from',
+  'work_entity.meeting_note.get',
+  'work_entity.meeting_note.change',
   'work_entity.search',
   'work_entity.project.attention',
   'work_entity.project.items',
   'work_entity.project.copy.source',
   'work_entity.project.copy.create',
+  'work_entity.project.copy.export',
+  'work_entity.project.copy.import',
+  'work_entity.project.closeout.review',
+  'work_entity.project.closeout.apply',
+  'work_entity.project.closeout.history',
+  'work_entity.project.replan.review',
+  'work_entity.project.replan.apply',
+  'work_entity.project.work_hold.review',
+  'work_entity.project.work_hold.apply',
+  'work_entity.project.date_plan.read',
+  'work_entity.project.date_plan.save',
+  'work_entity.project.conversations.list',
+  'work_entity.project.conversations.link',
+  'work_entity.project.conversations.unlink',
+  'work_entity.project.files.list',
+  'work_entity.project.files.attach',
+  'work_entity.project.files.detach',
+  'work_entity.note.files.list',
+  'work_entity.note.files.attach',
+  'work_entity.note.files.detach',
+  'work_entity.project.time.read',
+  'work_entity.project.time.estimate',
   'work_entity.list',
   'work_entity.get',
+  'work_entity.note.share.review',
+  'work_entity.note.share.create',
+  'work_entity.note.share.revoke',
+  'work_entity.note.versions.list',
+  'work_entity.note.versions.preview',
+  'work_entity.note.versions.restore',
+  'work_entity.note.procedures.read',
+  'work_entity.note.procedures.list',
+  'work_entity.note.procedures.approve',
+  'work_entity.note.procedures.acknowledgments.list',
+  'work_entity.note.procedures.acknowledgments.send',
+  'work_entity.note.append.review',
+  'work_entity.note.append.apply',
+  'work_entity.note.shared_append',
+  'work_entity.note.task_tracking.review',
+  'work_entity.note.task_tracking.apply',
+  'work_entity.note.task_tracking.start',
+  'work_entity.note.markdown_import.preview',
+  'work_entity.note.markdown_import.apply',
+  'work_entity.note.markdown_import.relink',
   'work_entity.upsert',
   'work_entity.task.mark_done',
+  'work_entity.task.checklist.set_checked',
   'work_entity.task.repeat.change',
+  'work_entity.task.deadlines.review',
+  'work_entity.task.deadlines.apply',
+  'work_entity.task.date_batch.write',
+  'work_entity.task.date_batch.review',
+  'work_entity.task.date_batch.undo',
+  'work_entity.task.pending_title.review',
+  'work_entity.task.pending_title.use_source',
+  'work_entity.task.time.read',
+  'work_entity.task.time.pending',
+  'work_entity.task.time.engagements',
+  'work_entity.task.time.move_review',
+  'work_entity.task.time.split_review',
+  'work_entity.task.time.change',
+  'work_entity.task.updates.add',
+  'work_entity.task.handoff.read',
+  'work_entity.task.handoff.create',
+  'work_entity.task.handoff.revoke',
+  'work_entity.task.handoff.batch.review',
+  'work_entity.task.handoff.batch.create',
+  'work_entity.task.handoff.batch.revoke',
+  'work_entity.task.duplicates.review',
+  'work_entity.task.duplicates.change',
   'work_entity.commitment.fulfill',
   'work_entity.commitment.cancel',
   'work_entity.refund_credits.read',
   'work_entity.refund_credits.change',
   'work_entity.delete',
+  'work_entity.deleted.list',
+  'work_entity.deleted.restore',
   // Accepted visitor intake responses — owner Data browser only.
   'form_response.list',
   'form_response.get',
   'form_response.set_state',
   'form_response.update',
   'form_response.export',
+  'form_response.batch.list',
+  'form_response.batch.preview',
+  'form_response.batch.start',
+  'form_response.batch.retry',
+  'form_response.batch.stop',
   // D-221 — owner-only pack Records explorer and lifecycle controls.
   'records.namespace.list',
   'records.kind.list',
   'records.search',
   'records.get',
+  'records.field_edit.review',
+  'records.field_edit.apply',
+  'records.duplicates.list',
+  'records.duplicates.review',
+  'records.duplicates.merge',
+  'records.duplicates.undo',
+  'records.recipe_batch.list',
+  'records.recipe_batch.preview',
+  'records.recipe_batch.start',
+  'records.recipe_batch.retry',
+  'records.recipe_batch.stop',
+  'records.invoice_hours.engagements',
+  'records.invoice_hours.review',
+  'records.invoice_hours.apply',
+  'records.retainers.engagements',
+  'records.retainers.review',
+  'records.retainers.save',
+  'records.retainers.close',
+  'records.retainers.reminders',
+  'records.retainers.dismiss',
+  'records.import_undo.latest',
+  'records.import_undo.review',
+  'records.import_undo.apply',
   'records.decision_watch.accounts',
   'records.decision_watch.read',
   'records.decision_watch.change',
   'records.decision_watch.reviews',
   'records.delete',
+  'records.trash.move',
+  'records.trash.list',
+  'records.trash.restore',
+  'records.trash.purge',
   'records.quota.set',
   'records.quota.set_global',
   'records.retention.list',
@@ -9881,6 +10896,11 @@ export const SERVER_RPC_METHODS = [
   'storage.copies.keep_from',
   'records.outbox.list',
   'records.changes.list',
+  'records.related.list',
+  'records.related.link',
+  'records.related.unlink',
+  'records.changes.history',
+  'records.changes.review',
   'records.outbox.retire',
   'records.purge',
   'records.accounting.audit',
@@ -9889,10 +10909,12 @@ export const SERVER_RPC_METHODS = [
   'data.file.read',
   'data.file.attachments.preview',
   'data.file.attachments.convert',
+  'data.file.attachments.ocr',
   'data.file.attachments.sources',
   'data.file.attachments.remote.list',
   'data.file.attachments.remote.get',
   'data.file.attachments.import',
+  'data.file.attachments.cloud_update',
   'data.file.attachments.conversation',
   'data.file.attachments.list',
   'data.file.attachments.get',
@@ -9900,6 +10922,19 @@ export const SERVER_RPC_METHODS = [
   'data.file.rename',
   'data.file.mutate',
   'data.file.versions.restore',
+  'data.file.versions.text',
+  'data.file.download_links.list',
+  'data.file.download_links.list_active',
+  'data.file.download_links.create',
+  'data.file.download_links.create_recipient',
+  'data.file.download_links.revoke',
+  'data.file.download_links.create_set',
+  'data.file.download_links.revoke_set',
+  'data.file.download_links.replace_set_version',
+  'data.file.recipe_batch.list',
+  'data.file.recipe_batch.preview',
+  'data.file.recipe_batch.start',
+  'data.file.recipe_batch.stop',
   'data.mirror.search',
   'data.contact.engagements.list',
   'server.getBootstrap',
@@ -9946,14 +10981,27 @@ export const SERVER_RPC_METHODS = [
   'collection.mail.list',
   'collection.mail.message.get',
   'collection.mail.message.attachments',
+  'collection.mail.message.attachment.version',
   'collection.mail.message.updateState',
+  'collection.mail.message.move',
+  'collection.mail.labels.list',
+  'collection.mail.message.updateLabels',
   'collection.mail.conversation.get',
+  'collection.mail.inbox.all',
+  'collection.mail.inbox.list',
+  'collection.mail.conversation.snooze',
+  'collection.mail.conversation.attachments',
   'collection.mail.delete',
   'collection.mail.resync',
+  'collection.mail.sync_watch.set',
+  'collection.mail.first_read.set',
+  'collection.mail.history.set',
   'collection.mail.chat_door.get',
   'collection.mail.chat_door.set',
   'collection.mail.chat_door.check',
   'collection.mail.chat_door.recent',
+  'collection.mail.checker_pin.get',
+  'collection.mail.checker_pin.set',
   // D-120 Phase 7 — unified memory export pair. D-157 P0 deleted the
   // legacy `audit.*` read-rpc family, leaving these two.
   'audit.export.estimate',
@@ -9986,6 +11034,8 @@ export const SERVER_RPC_METHODS = [
   // Phase 7 (D-110) — file-adapter enroll family + cross-type list.
   'collection.file.enroll',
   'collection.file.update',
+  'collection.file.folder_path.preview',
+  'collection.file.folder_path.apply',
   'collection.file.delete',
   'collection.file.resync',
   'collection.file.document.search',
@@ -10001,16 +11051,29 @@ export const SERVER_RPC_METHODS = [
   // then refuses to boot the server.
   'collection.calendar.attachGraphGrant',
   'collection.calendar.enrollBasic',
+  'collection.calendar.feed.preview',
+  'collection.calendar.feed.enroll',
   'collection.calendar.updateCredentials',
   'collection.calendar.list',
   'collection.calendar.event.get',
+  'collection.calendar.event.needs_reply',
+  'collection.calendar.event.time_block.review',
+  'collection.calendar.event.time_block.save',
+  'collection.calendar.event.linked_time.list',
+  'collection.calendar.event.linked_time.review',
+  'collection.calendar.event.linked_time.move',
   'collection.calendar.event.overlaps',
+  'collection.calendar.event.availability',
+  'collection.calendar.booking.conflicts',
   'collection.calendar.event.destinations',
   'collection.calendar.event.create',
+  'collection.calendar.event.import.review',
+  'collection.calendar.event.import.apply',
   'collection.calendar.event.update',
   'collection.calendar.event.respond',
   'collection.calendar.event.delete',
   'collection.calendar.event.checkDeletion',
+  'collection.calendar.event.series.change',
   'collection.calendar.update',
   'collection.calendar.delete',
   'collection.calendar.resync',
@@ -10030,6 +11093,13 @@ export const SERVER_RPC_METHODS = [
   'server.archive.drill.start',
   'server.archive.drill.cancel',
   'server.archive.drill.cleanup',
+  'server.archive.notes.open',
+  'server.archive.notes.search',
+  'server.archive.notes.preview',
+  'server.archive.notes.recover',
+  'server.archive.notes.close',
+  'server.archive.files.search',
+  'server.archive.files.recover',
   'server.archive.unattended.get',
   'server.archive.unattended.save',
   'server.archive.backup.check',
@@ -10062,15 +11132,18 @@ export const SERVER_RPC_METHODS = [
   'chat.sessions.list',
   'chat.messages.search',
   'chat.session.get',
+  'chat.session.changes',
   'chat.session.mark_seen',
   'chat.session.create',
   'chat.session.branch',
   'chat.session.rename',
   'chat.session.delete',
   'chat.session.export',
+  'chat.egress.list',
   'chat.egress.get',
   'chat.deliveries.list', 'chat.delivery.retry', 'chat.delivery.skip', 'chat.messenger.connect',
   'chat.messenger.status',
+  'chat.schedule.event_follow_up',
   'chat.schedules.list',
   'chat.schedule.create',
   'chat.schedule.update',
@@ -10088,14 +11161,20 @@ export const SERVER_RPC_METHODS = [
   'chat.schedule.skip_next',
   'chat.schedule.undo_skip',
   'chat.turns.list',
+  'chat.draft.get',
+  'chat.draft.save',
+  'chat.draft.discard',
   'chat.turn.withdraw',
   'chat.turn.cancel',
   'chat.turn.retry',
   'chat.send',
+  'chat.send_read_only',
+  'chat.send_revision',
   'chat.data_diagnosis.resolve',
   'chat.plans.pending.list',
   'chat.plan.approve',
   'chat.plan.cancel',
+  'chat.plan.request_revision',
   'chat.execution.feedback',
   'chat.execution.feedback.retract',
   'chat.execution.diagnostics',
@@ -10184,11 +11263,24 @@ export const SERVER_RPC_METHODS = [
   'reception.endpoints.list',
   'reception.endpoint.preview_draft',
   'reception.endpoint.create',
+  'reception.document_upload.get',
+  'reception.document_upload.expiring',
+  'reception.document_upload.change',
+  'reception.file_version_request.get',
+  'reception.file_version_request.change',
+  'reception.document_checklist.get',
+  'reception.document_checklist.change',
+  'reception.document_checklist.monthly_get',
+  'reception.document_checklist.monthly_change',
   'reception.endpoint.rotate_token',
   'reception.endpoint.enable',
   'reception.endpoint.disable',
   'reception.endpoint.revoke',
   'reception.endpoint.extend',
+  'reception.endpoint.set_calendar_check',
+  'reception.booking_cover.review',
+  'reception.booking_cover.apply',
+  'reception.endpoint.set_intake_details',
   'reception.endpoint.access_log',
   // D-200 Slice 6g.3 — paired-client intake-form/recipe authoring.
   'reception.intake_recipe_pair.get',
@@ -10213,8 +11305,20 @@ export const SERVER_RPC_METHODS = [
   'reception.jobs.archive',
   'reception.jobs.restore',
   'reception.jobs.list',
+  'reception.jobs.project.start',
+  'reception.intake_replies.list',
+  'reception.intake_replies.read',
+  'reception.intake_replies.settings',
+  'reception.intake_replies.change',
+  'reception.jobs.purchase.list',
+  'reception.jobs.purchase.change',
+  'reception.jobs.purchase.comparisons.list',
+  'reception.jobs.purchase.comparisons.change',
+  'reception.jobs.balance.preview',
+  'reception.jobs.balance.issue',
   'reception.accounts.list',
   'reception.accounts.get',
+  'reception.accounts.work',
   'reception.accounts.save',
   'reception.accounts.contact.get',
   'reception.accounts.contact.set',
@@ -10271,6 +11375,41 @@ export const SERVER_RPC_METHODS = [
   'reception.manage.mint',
   'reception.lookup.revoke',
   // D-200 Slice 6g.14 — exact-submission recovery remains owner-local.
+  'reception.calendar_busy.state',
+  'reception.calendar_busy.preview',
+  'reception.calendar_busy.create',
+  'reception.calendar_busy.link',
+  'reception.calendar_busy.revoke',
+  'reception.availability_poll.get',
+  'reception.availability_poll.list',
+  'reception.availability_poll.create',
+  'reception.availability_poll.link',
+  'reception.availability_poll.close',
+  'reception.availability_poll.choose',
+  'reception.availability_poll.draft',
+  'reception.availability_poll.reschedule',
+  'reception.session_signup.events',
+  'reception.session_signup.list',
+  'reception.session_signup.get',
+  'reception.session_signup.create',
+  'reception.session_signup.release',
+  'reception.session_signup.move',
+  'reception.session_signup.set_attendance',
+  'reception.session_signup.offer_next',
+  'reception.session_signup.close',
+  'reception.session_signup.pages',
+  'reception.booking_waitlist.get',
+  'reception.booking_waitlist.set_enabled',
+  'reception.booking_waitlist.offer',
+  'reception.booking_waitlist.draft_email',
+  'reception.form_correction.list',
+  'reception.form_correction.get',
+  'reception.form_correction.create',
+  'reception.form_correction.apply',
+  'reception.form_correction.cancel',
+  'reception.intake_details.list',
+  'reception.intake_details.get',
+  'reception.intake_details.review',
   'reception.emergency_disable_all',
   // D-149 P4 § A.5.1 — singleton config rpcs (admin-only; `reception.`
   // reserved prefix keeps them off MCP).
@@ -10351,7 +11490,21 @@ export const SERVER_RPC_METHODS = [
   'yours.household_lists',
   'yours.today',
   'yours.read',
+  'yours.inventory.list',
+  'yours.inventory.read',
+  'yours.inventory.start',
+  'yours.inventory.mark',
+  'yours.inventory.finish',
   'yours.context',
+  'yours.asset.replace.review',
+  'yours.asset.service.review',
+  'yours.asset.service.appointments',
+  'yours.asset.lending_block.review',
+  'yours.asset.lending_pause.review',
+  'yours.asset.kit_reservation.review',
+  'yours.asset.loan_transfer.review',
+  'yours.asset.readings.history',
+  'yours.asset.readings.review',
   'yours.writer.read',
   'yours.writer.preview',
   'yours.writer.change',
@@ -10359,8 +11512,14 @@ export const SERVER_RPC_METHODS = [
   'yours.spheres',
   'yours.change',
   'reminder.create',
+  'reminder.create_for_event',
+  'reminder.create_if_task_open',
+  'reminder.create_for_task_deadline',
   'reminder.list',
   'reminder.get',
+  'reminder.follow_up.create',
+  'reminder.task_ready.get',
+  'reminder.task_ready.set',
   'reminder.update',
   'reminder.cancel',
   'reminder.triage.preview',

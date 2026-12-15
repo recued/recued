@@ -1,11 +1,14 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import type { AiAutomationDigestChoice, SituationCloseDayStatus } from '@recued/contracts';
 
 /** D-340 slice 2 (§3.1, §3.7; rulings 10, 11) — the streams' settings, opened over Today: Daily and
  *  Weekly tabs, each its own schedule with its parts and channels, a preview with the full text on
- *  request, and Close the day under them. The harness keeps the server in memory, and declares
+ *  request, and a tab for Close the day. The harness keeps the server in memory, and declares
  *  `window.__stream`. */
-const open = async (page: Page) => {
+const open = async (page: Page, closeDay?: SituationCloseDayStatus, automations?: AiAutomationDigestChoice) => {
   await page.goto('/stream-harness.html'); await page.waitForFunction(() => window.__stream !== undefined);
+  if (closeDay) await page.evaluate(status => window.__stream.setCloseDay(status), closeDay);
+  if (automations) await page.evaluate(choice => window.__stream.setAutomations(choice), automations);
   await page.getByRole('button', { name: 'Daily stream', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Daily stream' });
   await expect(dialog.getByRole('tab', { name: 'Daily · On' })).toBeVisible();
@@ -39,7 +42,7 @@ test('keeps stream actions available while scrolling and retries the same change
   const save = streamAction(dialog, 'Save');
   await time.fill('06:45');
   await daily.getByLabel('Coming up', { exact: true }).check();
-  await dialog.locator('[data-situation-close-day]').getByLabel('Time', { exact: true }).scrollIntoViewIfNeeded();
+  await daily.getByText('Private items, such as how you slept', { exact: false }).evaluate(node => node.scrollIntoView({ block: 'start' }));
   await expect(time).not.toBeInViewport();
   await expect(save).toBeInViewport({ ratio: 1 });
   await expect(streamAction(dialog, 'Send now')).toBeInViewport({ ratio: 1 });
@@ -133,6 +136,49 @@ test('a server from before reminders and private items offers neither, and a sav
   expect(await page.evaluate(() => window.__stream.saves)).toEqual([{ stream: 'daily', settings: { time: '06:45' } }]);
 });
 
+// 2026-12-05 (the owner: "add the notes box and read-only view to the list", then "go ahead with item 7") — the owner's
+//   own words for the AI suggestions, after Recued's rules, and the request as it runs, to read and not to edit.
+test('takes my notes for the AI suggestions, after Recued\u2019s rules, and shows what the AI is told', async ({ page }) => {
+  const dialog = await open(page);
+  const daily = dialog.getByRole('tabpanel', { name: 'Daily · On' });
+  const notes = daily.getByLabel('My notes for suggestions', { exact: true });
+  const told = daily.getByText('What the AI is told', { exact: true });
+  // With the AI suggestions only.
+  await expect(notes).toBeHidden();
+  await expect(told).toBeHidden();
+  await daily.getByLabel('AI suggestions', { exact: true }).check();
+  await expect(notes).toBeVisible();
+  await expect(daily.getByText('Added after Recued\u2019s own rules for the suggestions, which hold where the two differ', { exact: false })).toBeVisible();
+  expect(await notes.getAttribute('maxlength')).toBe('500');
+  await notes.fill('  Keep it short. Nothing before 8:00.  ');
+  await streamAction(dialog, 'Save').click();
+  await expect(dialog.getByText('Daily stream saved.', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.__stream.saves)).toEqual([{ stream: 'daily', settings: { suggestions: true, suggestions_notes: 'Keep it short. Nothing before 8:00.' } }]);
+  // The request as it runs now, the notes at its end: text to read, nothing to edit.
+  await told.click();
+  const text = daily.locator('[data-stream-prompt]');
+  await expect(text).toContainText('If nothing is worth suggesting, say so in one line.');
+  await expect(text).toContainText('My notes: Keep it short. Nothing before 8:00.');
+  expect(await text.evaluate((node) => node.tagName === 'P' && !(node as HTMLElement).isContentEditable)).toBe(true);
+  // The AI suggestions off: the notes go with them.
+  await daily.getByLabel('AI suggestions', { exact: true }).uncheck();
+  await expect(notes).toBeHidden();
+  await expect(told).toBeHidden();
+});
+
+test('a server from before notes for the AI suggestions offers no box and no request, and a save sends neither', async ({ page }) => {
+  await page.goto('/stream-harness.html?older=1'); await page.waitForFunction(() => window.__stream !== undefined);
+  await page.getByRole('button', { name: 'Daily stream', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Daily stream' });
+  const daily = dialog.getByRole('tabpanel', { name: 'Daily · On' });
+  await daily.getByLabel('AI suggestions', { exact: true }).check();
+  await expect(daily.getByLabel('My notes for suggestions', { exact: true })).toBeHidden();
+  await expect(daily.getByText('What the AI is told', { exact: true })).toBeHidden();
+  await streamAction(dialog, 'Save').click();
+  await expect(dialog.getByText('Daily stream saved.', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.__stream.saves)).toEqual([{ stream: 'daily', settings: { suggestions: true } }]);
+});
+
 test('sends to every channel set up, or only those picked, and never to none', async ({ page }) => {
   const dialog = await open(page);
   const daily = dialog.getByRole('tabpanel', { name: 'Daily · On' });
@@ -166,11 +212,87 @@ test('previews its next message, the full text on request, and Send now asks the
   await expect(dialog.getByRole('tabpanel', { name: 'Weekly · On' }).locator('[data-stream-next]')).toContainText('nothing to send yet');
 });
 
-test('holds Close the day under the tabs, sent where the daily stream goes', async ({ page }) => {
-  const dialog = await open(page);
-  const card = dialog.locator('[data-situation-close-day]');
-  await expect(card.getByLabel('Ask me each evening what I did', { exact: true })).toBeVisible();
-  await expect(card).toContainText('sent where your daily stream goes');
+test('what it sent links as it did: a birthday\'s name to its contact, a digest\'s sentence to its automation\'s log at what it '
+  + 'counted, the rest text (D-410 slice 10)', async ({ page }) => {
+  await page.goto('/stream-harness.html'); await page.waitForFunction(() => window.__stream !== undefined);
+  const text = ['Agenda', 'Birthday: Ilsa Varga', '', 'Your AI automations, the last 24 hours',
+    'Front desk: On its own, it sent outside 3 times. 2 cases resolved. It refused 1 call its grid does not allow.'].join('\n');
+  await page.evaluate(sentText => window.__stream.setSent('daily', {
+    at: Date.parse('2026-11-09T07:00:00Z'), mode: 'stream', text: sentText, delivered_to: ['in_app'],
+    mentions: [{ text: 'Ilsa Varga', ref: { collection: 'contact', id: 'contact-ilsa' } },
+      { text: 'On its own, it sent outside 3 times', ref: { collection: 'ai_automation_log', id: 'dsh_desk.on_its_own.day.1762671600000' } },
+      { text: 'It refused 1 call its grid does not allow', ref: { collection: 'ai_automation_log', id: 'dsh_desk.refused.day.1762671600000' } }] }), text);
+  // As `open` opens it, once the server keeps what it sent.
+  await page.getByRole('button', { name: 'Daily stream', exact: true }).click();
+  const daily = page.getByRole('dialog', { name: 'Daily stream' }).getByRole('tabpanel', { name: 'Daily · On' });
+  await daily.getByText('What it sent', { exact: true }).click();
+  const sentText = daily.locator('[data-stream-results] .sd-sent');
+  await expect(sentText).toHaveText(text);
+  const links = sentText.locator('a[data-recued-mention]');
+  await expect(links).toHaveCount(3);
+  expect(await links.evaluateAll(anchors => anchors.map(anchor => [anchor.textContent, anchor.getAttribute('href')]))).toEqual([
+    ['Ilsa Varga', '#data/contact/contact-ilsa'],
+    ['On its own, it sent outside 3 times', '#automation/dishes/dsh_desk/log/on_its_own/day/1762671600000'],
+    ['It refused 1 call its grid does not allow', '#automation/dishes/dsh_desk/log/refused/day/1762671600000'],
+  ]);
+  // In the page's accent, never the browser's own blue.
+  const accent = await page.evaluate(() => {
+    const probe = document.body.appendChild(document.createElement('span'));
+    probe.style.color = 'var(--accent)';
+    const color = getComputedStyle(probe).color;
+    probe.remove();
+    return color;
+  });
+  expect(await links.evaluateAll(anchors => anchors.map(anchor => getComputedStyle(anchor).color))).toEqual([accent, accent, accent]);
+});
+
+test('keeps evening schedule and email reply recovery accessible in the Close the day tab', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const at = Date.parse('2026-11-09T21:00:00Z');
+  const sent = { at, mode: 'close_day', delivered_to: ['email'],
+    text: ['Close the day', ...Array.from({ length: 20 }, (_, i) => `Agenda item ${i + 1}`)].join('\n') };
+  const dialog = await open(page, {
+    settings: { enabled: true, time: '21:00' }, last_run: { ...sent, state: 'sent' }, last_sent: sent,
+    pending: 0, uncertain: 0, next_at: at + 86_400_000, time_zone: 'UTC',
+    email_replies: [{ id: 'reply-1', received_at: at + 600_000, reason: 'retry', session_id: 'chat-1', retry_available: true }],
+  });
+  const daily = dialog.getByRole('tab', { name: 'Daily · On' });
+  const weekly = dialog.getByRole('tab', { name: 'Weekly · On' });
+  const closing = dialog.getByRole('tab', { name: 'Close the day', exact: true });
+  const evening = dialog.getByRole('tabpanel', { name: 'Close the day', exact: true });
+  const save = evening.getByRole('button', { name: 'Save schedule', exact: true });
+  const time = evening.getByLabel('Time', { exact: true });
+  const recovery = evening.getByRole('button', { name: 'Try opening in Chat', exact: true });
+  await expect(closing).toHaveAttribute('aria-selected', 'false');
+  await expect(evening).toBeHidden();
+  await daily.press('ArrowRight');
+  await expect(weekly).toBeFocused();
+  await weekly.press('ArrowRight');
+  await expect(closing).toBeFocused();
+  await expect(evening.getByLabel('Ask me each evening what I did', { exact: true })).toBeChecked();
+  await expect(evening).toContainText('sent where your daily stream goes');
+  await expect(streamAction(dialog, 'Save')).toBeHidden();
+  await expect(dialog.getByRole('button', { name: 'Send now', exact: true })).toHaveCount(1);
+  await expect(save).toBeInViewport({ ratio: 1 });
+  await expect(recovery).toBeInViewport({ ratio: 1 });
+  await evening.getByText('What it sent', { exact: true }).press('Enter');
+  await expect(evening.getByText('Agenda item 20', { exact: false })).toBeVisible();
+  await expect(recovery).toBeInViewport({ ratio: 1 });
+
+  await time.fill('22:30');
+  await closing.press('ArrowRight');
+  await expect(daily).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog.getByRole('alert')).toContainText('Your changes are not saved.');
+  await daily.press('ArrowLeft');
+  await expect(closing).toBeFocused();
+  await expect(time).toHaveValue('22:30');
+  await expect(evening.getByText('Agenda item 20', { exact: false })).toBeVisible();
+  await save.press('Enter');
+  await expect(evening.getByRole('status')).toHaveText('Close the day saved.');
+  await expect(save).toBeFocused();
+  await expect(time).toHaveValue('22:30');
+  expect(await page.evaluate(() => window.__stream.saves)).toEqual([]);
 });
 
 test('keeps each stream draft and keyboard focus through resize, then warns before discarding', async ({ page }) => {
@@ -234,4 +356,79 @@ test.describe('on a phone', () => {
     const close = await dialog.getByRole('button', { name: 'Close', exact: true }).boundingBox();
     expect(close!.x + close!.width).toBeLessThanOrEqual(390);
   });
+});
+
+/** D-410 slice 10 (§8, §11 Q3, §17.1) — the digest of what the AI automations did: one choice for both tabs, offered while
+ *  the server names it. Unchecked, each box says where it goes instead; only a click changes it. */
+test('offers what the AI automations did only from a server that names it, checked where it goes, saying where it is when not here', async ({ page }) => {
+  const plain = await open(page);
+  await expect(plain.getByRole('tabpanel', { name: 'Daily · On' }).getByLabel('What your AI automations did', { exact: true })).toBeHidden();
+  const dialog = await open(page, undefined, 'daily');
+  const daily = dialog.getByRole('tabpanel', { name: 'Daily · On' });
+  await expect(daily.getByLabel('What your AI automations did', { exact: true })).toBeChecked();
+  await expect(daily.getByText('what it did on its own in the 24 hours before', { exact: false })).toBeVisible();
+  await expect(daily.locator('[data-stream-automations]')).toBeHidden();
+  await dialog.getByRole('tab', { name: 'Weekly · On' }).click();
+  const weekly = dialog.getByRole('tabpanel', { name: 'Weekly · On' });
+  await expect(weekly.getByLabel('What your AI automations did', { exact: true })).not.toBeChecked();
+  await expect(weekly.locator('[data-stream-automations]')).toHaveText('It goes in Your day. Checking it here moves it to Your week.');
+  // With its message off, it says it comes in one of its own.
+  await dialog.getByRole('tab', { name: 'Daily · On' }).click();
+  await daily.getByLabel('Send me my day', { exact: true }).uncheck();
+  await expect(daily.locator('[data-stream-automations]'))
+    .toHaveText('With “Send me my day” off, it comes in a message of its own at this time, on a day it has something to say.');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test('a Save moves it, or turns it off, and the other tab follows; a Save there that did not click it leaves it', async ({ page }) => {
+  const dialog = await open(page, undefined, 'daily');
+  const daily = dialog.getByRole('tabpanel', { name: 'Daily · On' });
+  // Daily's time changed and not saved: its box was never clicked.
+  await daily.getByLabel('Starts preparing at', { exact: true }).fill('06:45');
+  await dialog.getByRole('tab', { name: 'Weekly · On' }).click();
+  const weekly = dialog.getByRole('tabpanel', { name: 'Weekly · On' });
+  await weekly.getByLabel('What your AI automations did', { exact: true }).check();
+  await streamAction(dialog, 'Save').click();
+  await expect(dialog.getByText('Weekly stream saved.', { exact: true })).toBeVisible();
+  expect((await page.evaluate(() => window.__stream.saves)).at(-1)).toEqual({ stream: 'weekly', settings: {}, automations: true });
+  await dialog.getByRole('tab', { name: 'Daily · On' }).click();
+  await expect(daily.getByLabel('What your AI automations did', { exact: true })).not.toBeChecked();
+  await expect(daily.locator('[data-stream-automations]')).toHaveText('It goes in Your week. Checking it here moves it to Your day.');
+  await expect(daily.getByLabel('Starts preparing at', { exact: true })).toHaveValue('06:45');
+  await streamAction(dialog, 'Save').click();
+  await expect(dialog.getByText('Daily stream saved.', { exact: true })).toBeVisible();
+  expect((await page.evaluate(() => window.__stream.saves)).at(-1)).toEqual({ stream: 'daily', settings: { time: '06:45' } });
+  // Off from where it is: both say so.
+  await dialog.getByRole('tab', { name: 'Weekly · On' }).click();
+  await weekly.getByLabel('What your AI automations did', { exact: true }).uncheck();
+  await streamAction(dialog, 'Save').click();
+  await expect(dialog.getByText('Weekly stream saved.', { exact: true })).toBeVisible();
+  expect((await page.evaluate(() => window.__stream.saves)).at(-1)).toEqual({ stream: 'weekly', settings: {}, automations: false });
+  await expect(weekly.locator('[data-stream-automations]')).toHaveText('Off: Recued sends nothing about what they did.');
+  await dialog.getByRole('tab', { name: 'Daily · On' }).click();
+  await expect(daily.locator('[data-stream-automations]')).toHaveText('Off: Recued sends nothing about what they did.');
+  // A click that comes back to where it was saves nothing.
+  await daily.getByLabel('What your AI automations did', { exact: true }).check();
+  await daily.getByLabel('What your AI automations did', { exact: true }).uncheck();
+  await streamAction(dialog, 'Save').click();
+  await expect(dialog.getByText('Daily stream saved.', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.__stream.saves.length)).toBe(3);
+});
+
+test('a box clicked and not saved keeps its click while the other tab saves', async ({ page }) => {
+  const dialog = await open(page, undefined, 'daily');
+  const daily = dialog.getByRole('tabpanel', { name: 'Daily · On' });
+  await daily.getByLabel('What your AI automations did', { exact: true }).uncheck();
+  await expect(daily.locator('[data-stream-automations]')).toHaveText('Off: Recued sends nothing about what they did.');
+  await dialog.getByRole('tab', { name: 'Weekly · On' }).click();
+  const weekly = dialog.getByRole('tabpanel', { name: 'Weekly · On' });
+  await weekly.getByLabel('Starts preparing at', { exact: true }).fill('09:15');
+  await streamAction(dialog, 'Save').click();
+  await expect(dialog.getByText('Weekly stream saved.', { exact: true })).toBeVisible();
+  expect((await page.evaluate(() => window.__stream.saves)).at(-1)).toEqual({ stream: 'weekly', settings: { time: '09:15' } });
+  await dialog.getByRole('tab', { name: 'Daily · On' }).click();
+  await expect(daily.getByLabel('What your AI automations did', { exact: true })).not.toBeChecked();
+  await streamAction(dialog, 'Save').click();
+  await expect(dialog.getByText('Daily stream saved.', { exact: true })).toBeVisible();
+  expect((await page.evaluate(() => window.__stream.saves)).at(-1)).toEqual({ stream: 'daily', settings: {}, automations: false });
 });

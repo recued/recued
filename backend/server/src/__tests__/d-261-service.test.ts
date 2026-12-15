@@ -12,7 +12,7 @@ import { createAuditLogStore, createCheckpointStore, createCommitStore, type Aud
 import type { Checkpoint, Commit } from '@recued/contracts';
 import { RpcError, isMcpInboundTokenToolAuthorized, opGrantEntry, preapprovalChildPath, type MailDraft } from '@recued/contracts';
 import { parseMailDraftCreate, type StepMeta } from '@recued/contracts';
-import type { IngredientManifest, PreparePreapproval, PreapprovalDecisionRequest, PreapprovalInspection, PreapprovalReview, RecipeDefinition } from '@recued/contracts';
+import type { IngredientManifest, PreparePreapproval, PreapprovalDecisionRequest, PreapprovalInspection, PreapprovalResult, PreapprovalReview, RecipeDefinition } from '@recued/contracts';
 import { createManifestRegistry } from '../manifest-loader.js';
 import { createRecipeStore } from '../recipe-store.js';
 import { createDishStore } from '../dish-store.js';
@@ -1515,9 +1515,20 @@ describe('D-261 production preparation and owner-decision service', () => {
         if (scenario === 'file_always') createContractStore(f.db).put('owner_operation', ['data-file-read', 'data-file-read'], { approval: 'always', op_hash: 'read-always' });
         if (scenario === 'contract_file_denied') f.grants.set(contractId!, opGrantEntry('core.storage.data-file-read'), false, f.clock.now);
         if (scenario === 'missing_file_bytes') await f.mail!.blobs.delete(file!.blob_hash!);
-        if (scenario === 'source_at_egress') vi.spyOn(f.llmQuota, 'registerRequest').mockImplementation(() => {
-          f.llm.setSlot1({ ...slot, api_key: 'another-account' }); f.llm.setSlot1(slot);
-        });
+        // The account is replaced, and put back, just after the AI call's provider handoff passed its
+        // check: the last await before the request is sent. (That handoff is the AI call's only
+        // claim check that requires its children.) The step that hands the request to the provider
+        // runs the check again with nothing awaited in between, so the change is caught there and
+        // no request leaves. Before that recheck (2026-12-01), this request went out.
+        if (scenario === 'source_at_egress') {
+          const aiMember = review.members.find(member => member.family === 'ai')!.member_id;
+          const validateClaim = f.storage.repository.validateClaim.bind(f.storage.repository);
+          vi.spyOn(f.storage.repository, 'validateClaim').mockImplementation(async (claim, requireChildren) => {
+            const recheck = await validateClaim(claim, requireChildren);
+            if (claim.member_id === aiMember && requireChildren) { f.llm.setSlot1({ ...slot, api_key: 'another-account' }); f.llm.setSlot1(slot); }
+            return recheck;
+          });
+        }
         if (scenario === 'another_slot') { f.llm.setSlot2({ ...slot, model: 'another-model' }); f.llmQuota.advanceCursor('byok:quality'); }
         if (scenario === 'same_source') { f.llm.setSlot1({ ...slot, api_key: '' }); f.llm.addUsage(42); }
         if (scenario === 'protocol_fallback') f.provider.rejectJson = true;
@@ -1605,9 +1616,10 @@ describe('D-261 production preparation and owner-decision service', () => {
         expect(await f.block.listOpenAsks()).toHaveLength(0);
       } finally { socket.terminate(); await server.close(); }
     });
-  it.each(['send', 'send_websocket', 'send_stdio', 'stdio_changed_script', 'schema_before', 'schema_at_egress', 'account_at_egress', 'revoke_at_egress', 'uncertain'] as const)(
+  it.each(['send', 'send_websocket', 'send_stdio', 'stdio_changed_script', 'schema_before', 'schema_at_egress', 'account_at_egress', 'revoke_at_egress',
+    'http_after_check', 'mcp_after_check', 'websocket_after_check', 'uncertain'] as const)(
     'one protected owner decision covers actual HTTP and MCP dispatch: %s', async scenario => {
-      const f = await fixture('ask', false, true, false, scenario === 'send_websocket' ? 'websocket'
+      const f = await fixture('ask', false, true, false, scenario === 'send_websocket' || scenario === 'websocket_after_check' ? 'websocket'
         : scenario === 'send_stdio' || scenario === 'stdio_changed_script' ? 'stdio' : true);
       const successful = scenario === 'send' || scenario === 'send_websocket' || scenario === 'send_stdio';
       const request = f.request();
@@ -1653,6 +1665,25 @@ describe('D-261 production preparation and owner-decision service', () => {
           if (scenario === 'uncertain') f.provider.dropResponse = true;
         };
         const plan = await f.storage.repository.loadExecution(review.future_execution_ref);
+        // The approval's dispatch window closes just after a call's own provider check passed: the last
+        // await before its request leaves. Each write reruns that check with nothing awaited in between,
+        // so the request is refused there, and not taken for one that may have been sent. Before that
+        // recheck (2026-12-01), these requests went out.
+        if (scenario === 'http_after_check') {
+          const first = review.members.find(member => member.family === 'http')!.member_id;
+          const validateClaim = f.storage.repository.validateClaim.bind(f.storage.repository);
+          vi.spyOn(f.storage.repository, 'validateClaim').mockImplementation(async (claim, requireChildren) => {
+            const recheck = await validateClaim(claim, requireChildren);
+            if (claim.member_id === first && requireChildren) f.clock.now = plan.request.dispatch_deadline;
+            return recheck;
+          });
+        }
+        if (scenario === 'mcp_after_check' || scenario === 'websocket_after_check') {
+          // The last synchronous step before the MCP request is written, after the connection's checks.
+          const mcp = f.execution.executorConfig.connectionMcp!;
+          const assertToolCurrent = mcp.assertToolCurrent;
+          mcp.assertToolCurrent = (record, call) => { assertToolCurrent?.(record, call); f.clock.now = plan.request.dispatch_deadline; };
+        }
         f.clock.now = plan.target.due_at!;
         const scheduler = createScheduler({ store: f.sources.schedules, executeDeps: f.execution, now: () => f.clock.now });
         await scheduler.tick(); await scheduler.tick();
@@ -1665,8 +1696,10 @@ describe('D-261 production preparation and owner-decision service', () => {
           expect(f.received.map(call => call.url)).toEqual(['/v1/items/a', '/v1/items/b']);
         } else {
           expect(status.execution_status).not.toBe('succeeded');
-          expect(f.received.map(call => call.url)).toEqual(scenario === 'schema_before' || scenario === 'stdio_changed_script' ? [] : ['/v1/items/a']);
+          expect(f.received.map(call => call.url)).toEqual(scenario === 'schema_before' || scenario === 'stdio_changed_script'
+            || scenario === 'http_after_check' ? [] : ['/v1/items/a']);
           if (scenario === 'uncertain') expect(status.execution_status).toBe('in_doubt');
+          else if (scenario === 'http_after_check') expect(status.members.find(member => member.op_id === 'test/catalog.item.write')?.status).toBe('failed');
           else if (scenario !== 'schema_before' && scenario !== 'stdio_changed_script') expect(status.members.find(member => member.op_id === 'test/mcp.item.write')?.status).toBe('failed');
         }
         expect(f.storage.repository.listPrompts(proposal_id)).toHaveLength(1);
@@ -1744,6 +1777,66 @@ describe('D-261 production preparation and owner-decision service', () => {
           attachments: [{ filename: 'frozen.txt', bytes_b64: Buffer.from('frozen').toString('base64') }] });
         expect(mail.getBytes).toHaveBeenCalledTimes(1); expect(await f.block.listOpenAsks()).toHaveLength(0);
       }
+    } finally { socket.terminate(); await server.close(); }
+  });
+  it('atomically replaces an approved scheduled reply and sends only the new attachment at the original time', async () => {
+    const f = await fixture('ask', false, true, true);
+    const mail = f.mail!;
+    f.sources.recipes.save(JSON.parse(readFileSync('community/recipes/send-composed-mail.json', 'utf8')) as RecipeDefinition,
+      'recued-core', 'inline');
+    f.contracts.put('owner_operation', ['data-file-read', 'data-file-read'], { approval: 'ask', op_hash: 'read-ask' });
+    const file = (name: string, bytes: string) => mail.fileCollection.ingest({
+      bytes: Buffer.from(bytes), filename: name, mime_type: 'text/plain', origin: 'mail_attachment', source_id: name,
+    });
+    const first = await file('estimate.txt', 'Old estimate');
+    const revised = await file('estimate-revised.txt', 'New estimate');
+    const content = {
+      sender_mail_instance: 'work', to: ['client@example.test'], subject: 'Revised estimate', body: 'Here is the estimate.',
+      body_format: 'text', in_reply_to: '<prior@example.test>', references: ['<prior@example.test>'], attachments: [first.record_id],
+    };
+    const server = await startServer(0, { clientTokens: f.clients, preapprovalDeps: f.composed!.handlers });
+    const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, { headers: { Authorization: `Bearer ${f.token.token_id}.${f.token.bearer}` } });
+    try {
+      await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject); });
+      const original = await ownerRpc<MailDraft>(socket, 'mail.drafts.create', { idempotency_key: 'original-estimate', content });
+      const request = f.request();
+      const initial = await ownerRpc<PreapprovalResult>(socket, 'preapproval.prepare', {
+        ...request, subject: { kind: 'mail_draft', draft_id: original.draft_id, draft_revision: original.revision },
+      });
+      await ownerRpc(socket, 'preapproval.decide', await f.decision(initial.proposal_id));
+      await ownerRpc(socket, 'mail.drafts.delete', { draft_id: original.draft_id, expected_revision: original.revision });
+      const approved = await ownerRpc<PreapprovalInspection>(socket, 'preapproval.get', { proposal_id: initial.proposal_id });
+      const edit = approved.scheduled_mail_edit!;
+      expect(edit).toMatchObject({ content, activation: request.activation });
+      const updated = await ownerRpc<MailDraft>(socket, 'mail.drafts.create', { idempotency_key: 'updated-estimate',
+        content: { ...edit.content, attachments: [revised.record_id] } });
+      const replacement = await ownerRpc<PreapprovalResult>(socket, 'preapproval.prepare', {
+        ...request, activation: edit.activation, idempotency_key: 'replace-estimate',
+        subject: { kind: 'mail_draft', draft_id: updated.draft_id, draft_revision: updated.revision, replaces: edit.original },
+      });
+      const decision = await f.decision(replacement.proposal_id);
+      const schedule = vi.spyOn(f.sources.schedules, 'set').mockImplementationOnce(() => { throw new Error('Schedule write failed'); });
+      try {
+        await expect(f.storage.repository.decide(decision, f.responder)).rejects.toThrow('Schedule write failed');
+        expect((await f.storage.repository.inspect(initial.proposal_id)).execution_status).toBe('active');
+        expect((await f.storage.repository.inspect(replacement.proposal_id)).execution_status).toBe('prepared');
+      } finally { schedule.mockRestore(); }
+      const receipt = await f.storage.repository.decide(decision, f.responder);
+      expect(await f.storage.repository.decide(decision, f.responder)).toEqual(receipt);
+      expect(await f.storage.repository.inspect(initial.proposal_id)).toMatchObject({
+        execution_status: 'cancelled', status_reason: 'preapproval_mail_replaced',
+      });
+      const scheduler = createScheduler({ store: f.sources.schedules, executeDeps: f.execution, now: () => f.clock.now });
+      f.clock.now = edit.activation.run_at - 1;
+      await scheduler.tick();
+      expect(mail.sent).toEqual([]);
+      f.clock.now = edit.activation.run_at;
+      await scheduler.tick();
+      await scheduler.tick();
+      expect((await f.storage.repository.inspect(replacement.proposal_id)).execution_status).toBe('succeeded');
+      expect(mail.sent).toHaveLength(1);
+      expect(mail.sent[0]).toMatchObject({ in_reply_to: content.in_reply_to, references: content.references,
+        attachments: [{ filename: 'estimate-revised.txt', bytes_b64: Buffer.from('New estimate').toString('base64') }] });
     } finally { socket.terminate(); await server.close(); }
   });
   it.each(['send', 'uncertain', 'missing_bytes', 'deny_read', 'contract_send', 'contract_send_last_use', 'contract_deny_read'] as const)(
@@ -2086,6 +2179,50 @@ describe('D-261 production preparation and owner-decision service', () => {
     expect(commits).toHaveLength(2);
     expect(commits.every(commit => JSON.stringify(commit.source) === JSON.stringify(f.origin.source))).toBe(true);
     await schedulers[0]!.tick(); expect(f.received).toHaveLength(2);
+  });
+  it('skips a reviewed recurring occurrence before claiming it when its mailbox is stale', async () => {
+    const f = await fixture('ask', false, true);
+    const hour = 3_600_000;
+    // 2026-12-12 — the review's deadline is 30 s ahead (`f.request()`) and must come before the occurrence, the real
+    //   clock's next whole hour. Begun in an hour's last minute, the test starts in the next one: a sweep that crossed
+    //   09:00 went red here ("The review or dispatch window has already passed").
+    if (hour - (f.clock.now % hour) < 60_000) f.clock.now += 60_000;
+    const request = f.request();
+    const dueAt = Math.floor(f.clock.now / hour) * hour + hour;
+    const schedule_id = 'reviewed-support-follow-up';
+    f.sources.schedules.set({
+      schedule_id, recipe_id: fixtureRecipe.recipe_id, publisher_id: 'core',
+      cron_expression: '0 * * * *', time_zone: 'UTC', enabled: true,
+      created_at: dueAt - 2 * hour, last_run_at: dueAt - hour, next_run_at: dueAt,
+      last_status: 'success', last_error: null, missed_policy: 'catch_up',
+      mailbox_sync: { slug: 'support', incarnation: 'support-v1', max_age_minutes: 30 },
+    });
+    let lastSyncedAt = dueAt - hour;
+    f.execution.scheduleMailboxSync = () => ({
+      incarnation: 'support-v1', healthy: true, initial_sync_complete: true, last_synced_at: lastSyncedAt,
+    });
+    const prepared = await f.service.prepare({ ...request,
+      activation: { kind: 'next_schedule', schedule_id, expected_revision: 1 },
+      dispatch_deadline: dueAt + 60_000,
+    }, f.origin);
+    await f.storage.repository.decide(await f.decision(prepared.proposal_id), f.responder);
+    expect(f.sources.schedules.get(schedule_id)?.enabled).toBe(false);
+
+    f.clock.now = dueAt;
+    const scheduler = createScheduler({ store: f.sources.schedules, executeDeps: f.execution, now: () => f.clock.now });
+    expect(await scheduler.tick()).toEqual([]);
+    expect(f.received).toEqual([]);
+    expect(await f.storage.repository.inspect(prepared.proposal_id)).toMatchObject({
+      execution_status: 'cancelled', status_reason: 'schedule_mailbox_sync_skipped',
+    });
+    expect(f.sources.schedules.get(schedule_id)).toMatchObject({
+      enabled: true, last_run_at: dueAt - hour, next_run_at: dueAt + hour, last_status: 'skipped',
+      mailbox_sync_skip: { at: dueAt, reason: 'sync_too_old' },
+    });
+    lastSyncedAt = dueAt;
+    f.clock.now += 60_000;
+    expect(await scheduler.tick()).toEqual([]);
+    expect(f.received).toEqual([]);
   });
   it('⛔ a draining server claims no reviewed one-shot: it stays due, and the next boot runs it once', async () => {
     // A claim is durable: one spent on a run the restart refuses is finished

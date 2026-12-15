@@ -41,7 +41,8 @@
  *  GROUND the placeholder, and a model echoing a placeholder back is the
  *  failure being caught, not an excuse for it. */
 import { isCsvSchemaArgument } from './csv-schema-grounding.js';
-import { parseBrowserDataStep } from '@recued/contracts';
+import { BRIDGE_TEXT_MAX_CHARS, BROWSER_DATA_PIPELINE_REFERENCE, browserDataReferenceName, isBrowserDataName, parseBrowserActSteps, parseBrowserDataStep, parseBrowserJsonLookup } from '@recued/contracts';
+import { browserBatchDataRef, planBrowserBatchData } from './bridges/browser-data-batch.js';
 const PLACEHOLDER_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\[.+\]$/, 'bracketed placeholder'],
   [/^\{\{.+\}\}$/, 'template placeholder'],
@@ -96,42 +97,84 @@ const SKIP_LEAVES = /^(recipe_id|tool|name|kind|type|status|channel|surface)$/;
  *  a step whose kind is `go`, an http or https value. Every other `address` stays an identifier,
  *  so a mail address is still checked, and so is a `go` to anything that is not a web address. */
 const BROWSER_BATCH_TOOL = /(^|\/|__)act-on-web-page$/;
+const browserArgumentProperties = (schema: unknown): Record<string, unknown> | undefined => {
+  const properties = schema && typeof schema === 'object' ? (schema as { properties?: unknown }).properties : undefined;
+  return properties && typeof properties === 'object' ? properties as Record<string, unknown> : undefined;
+};
+
+const browserStepArgument = (properties: Record<string, unknown>, args: unknown, path: string) => {
+  if (!args || typeof args !== 'object') return undefined;
+  const at = /^([A-Za-z0-9_]+)\[(\d+)\](.*)$/.exec(path);
+  if (!at) return undefined;
+  const property = properties[at[1]!];
+  const items = property && typeof property === 'object' ? (property as { items?: unknown }).items : undefined;
+  // This marker comes from the resolved core.dom.act binding in the host catalog.
+  if (!items || typeof items !== 'object' || (items as Record<string, unknown>)['x-recued-browser-data'] !== true) return undefined;
+  const steps = (args as Record<string, unknown>)[at[1]!];
+  if (!Array.isArray(steps)) return undefined;
+  const position = Number(at[2]);
+  const step: unknown = steps[position];
+  if (!step || typeof step !== 'object' || Array.isArray(step)) return undefined;
+  return { data: step as Record<string, unknown>, suffix: at[3]!, steps, position };
+};
+
+type BrowserBatchPlans = WeakMap<unknown[], ReturnType<typeof planBrowserBatchData>['before'] | undefined>;
+
 /** Browser selectors/search text are local syntax. Pure data literals belong
  * to the bounded interpreter. Actual identities, routing and typed form values
  * retain ordinary grounding. Global identifier rules still match the substrate
  * scorer; these exemptions require the host's Tier-2 binding schema. */
-const isBrowserLanguageValue = (schema: unknown, args: unknown, path: string, value: string,
-  validPlans: WeakMap<object, boolean>): boolean => {
-  if (!args || typeof args !== 'object') return false;
-  // The marker comes from actual core.dom.act op binding in host catalog
-  // projection. Tool names and model-authored argument markers are insufficient.
-  const properties = schema && typeof schema === 'object' ? (schema as { properties?: unknown }).properties : undefined;
-  if (!properties || typeof properties !== 'object') return false;
-  const direct = (properties as Record<string, unknown>)[path];
+const isBrowserLanguageValue = (properties: Record<string, unknown> | undefined, args: unknown, path: string, value: string,
+  validPlans: WeakMap<object, boolean>, batchPlans: BrowserBatchPlans): boolean => {
+  if (!properties || !args || typeof args !== 'object') return false;
+  const direct = properties[path];
   if (direct && typeof direct === 'object'
     && ['selector', 'text'].includes(String((direct as Record<string, unknown>)['x-recued-browser-argument']))) return true;
-  const at = /^([A-Za-z0-9_]+)\[(\d+)\](.*)$/.exec(path);
-  if (!at) return false;
-  const property = properties && typeof properties === 'object' ? (properties as Record<string, unknown>)[at[1]!] : undefined;
-  const items = property && typeof property === 'object' ? (property as { items?: unknown }).items : undefined;
-  if (!items || typeof items !== 'object' || (items as Record<string, unknown>)['x-recued-browser-data'] !== true) return false;
-  const steps = (args as Record<string, unknown>)[at[1]!];
-  const step: unknown = Array.isArray(steps) ? steps[Number(at[2])] : undefined;
-  if (!step || typeof step !== 'object' || Array.isArray(step)) return false;
-  const data = step as Record<string, unknown>;
-  const suffix = at[3]!;
+  const target = browserStepArgument(properties, args, path);
+  if (!target) return false;
+  const { data, suffix } = target;
+  // Result names are declared by this batch and resolved by the browser data planner.
+  if (suffix === '.as' && ['read', 'table', 'collect', 'data'].includes(String(data.do))) return isBrowserDataName(value);
   if (data.do === 'data') {
     if (!validPlans.has(data)) validPlans.set(data, parseBrowserDataStep(data).ok);
     if (!validPlans.get(data)) return false;
-    if (/^\.(?:select|return)\[\d+\]$/.test(suffix)) return true;
+    // The parser checks that retain and return refer to IDs in this pipeline.
+    if (/^\.(?:select|return|retain)\[\d+\]$/.test(suffix)) return true;
     const operation = /^\.pipeline\[(\d+)\]\.(.+)$/.exec(suffix);
     if (!operation) return false;
-    const op = (data.pipeline as Record<string, unknown>[])[Number(operation[1])]!;
+    const pipeline = data.pipeline as Record<string, unknown>[];
+    const index = Number(operation[1]);
+    const op = pipeline[index]!;
     const parameter = operation[2]!;
+    const localName = BROWSER_DATA_PIPELINE_REFERENCE.exec(value)?.[2];
+    if (localName === 'input' || localName !== undefined && pipeline.slice(0, index).some(step => step.id === localName)) return true;
+    // JSON assembly resolves prior batch datasets even under authored keys
+    // such as "from". The batch planner checks scope and ambiguity for us.
+    const assembly = op.transform === 'project' && /^object(?:\.|\[|$)/.test(parameter)
+      || op.transform === 'json_stringify' && /^input(?:\.|\[|$)/.test(parameter);
+    // The validated pipeline binds the lookup's source before execution.
+    if (assembly && parseBrowserJsonLookup(value)) return true;
+    const name = assembly && browserDataReferenceName(value);
+    if (name && !pipeline.some(step => step.id === localName)) {
+      const { steps, position } = target;
+      if (!batchPlans.has(steps)) {
+        const parsed = parseBrowserActSteps(steps, { page: (args as { page?: unknown }).page });
+        batchPlans.set(steps, parsed.ok ? planBrowserBatchData(parsed.steps).before : undefined);
+      }
+      try { return browserBatchDataRef(batchPlans.get(steps)?.[position], name); }
+      catch { return false; }
+    }
     if (/^(?:id|field|output_field|group_as|key|with_key)$/.test(parameter)
       || /^(?:fields|columns|left_keys|right_keys|keys)\[\d+\]$/.test(parameter)
       || /^(?:conditions|fields)\[\d+\]\.field$/.test(parameter) || /^aggregate\..+\.field$/.test(parameter)
       || op.transform === 'rename' && /^mapping\..+/.test(parameter)) return true;
+    // Enrichment field-map values name columns in the right dataset. The
+    // transform checks them against that dataset when the inputs are available.
+    if (op.transform === 'enrich_by' && parameter.startsWith('fields.') && op.fields
+      && typeof op.fields === 'object' && !Array.isArray(op.fields)) {
+      const output = parameter.slice('fields.'.length);
+      if (Object.hasOwn(op.fields, output) && (op.fields as Record<string, unknown>)[output] === value) return true;
+    }
     if (['filter', 'find', 'partition'].includes(String(op.transform))
       && /^(?:value|conditions\[\d+\]\.value)(?:\.|\[|$)/.test(parameter)) return true;
     if (['map', 'project'].includes(String(op.transform)) && /^expression(?:\.|\[|$)/.test(parameter) && value.includes('{{')) return true;
@@ -549,6 +592,8 @@ export const ungroundedArgumentsInCall = (
   const lower = packet.toLowerCase();
   const found: UngroundedArgument[] = [];
   const validBrowserPlans = new WeakMap<object, boolean>();
+  const browserBatchPlans: BrowserBatchPlans = new WeakMap();
+  const browserProperties = browserArgumentProperties(context?.argument_schema);
   for (const [path, value] of leaves(args)) {
     if (!isCheckable(path, value)) continue;
     // See `isInsideInlineRecipe`: inside a recipe DEFINITION, a template ref is
@@ -560,7 +605,21 @@ export const ungroundedArgumentsInCall = (
     }
     // See `isBrowserGoAddress`: the page a browser step goes to.
     if (isBrowserGoAddress(context?.tool, args, path, value)
-      || isBrowserLanguageValue(context?.argument_schema, args, path, value, validBrowserPlans)) continue;
+      || isBrowserLanguageValue(browserProperties, args, path, value, validBrowserPlans, browserBatchPlans)) continue;
+    if (browserProperties && value.length <= BRIDGE_TEXT_MAX_CHARS && value.trimStart().startsWith('[')) {
+      const target = browserStepArgument(browserProperties, args, path);
+      if (target?.suffix === '.value' && (target.data.do ?? target.data.type ?? target.data.action) === 'type') {
+        try {
+          const rows: unknown = JSON.parse(value);
+          if (Array.isArray(rows)) {
+            // Brackets delimit the serialized rows. Check the cell values with
+            // ordinary grounding and keep the original text for dispatch.
+            for (const issue of ungroundedArgumentsInCall(rows, packet)) found.push({ ...issue, path: path + issue.path });
+            continue;
+          }
+        } catch { /* Unresolved bracketed text still gets the ordinary check. */ }
+      }
+    }
     const form = PLACEHOLDER_PATTERNS.find(([re]) => re.test(value))?.[1];
     if (form === 'schema field as value' && context
       && isCsvSchemaArgument(context.tool, args, path, value, context.packet)) continue;

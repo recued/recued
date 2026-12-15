@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import type { RehearsalView, RehearsalMutation, RehearsalReview } from '@recued/contracts';
 import { startServer } from '../server.js';
+import { createDealTriggerPauses } from '../triggers/deal-pauses.js';
 import { rehearsalFixture } from './automation-rehearsal-fixture.js';
 import { resourceFixtureDisposers } from './preapproval-resources-fixture.js';
 interface Reply { request_id: string; result?: unknown; error?: { code: string; message: string } }
@@ -14,8 +15,18 @@ const rpc = (ws: WebSocket, method: string, args: unknown): Promise<Reply> => ne
 });
 afterEach(async () => { for (const close of resourceFixtureDisposers.splice(0).reverse()) await close(); });
 it('drives real owner RPC forwarding, blocks other channels and applies only a reviewed tested configuration', async () => {
-  const f = await rehearsalFixture(), server = await startServer(0, { clientTokens: f.clients,
-    automationRehearsalDeps: { store: f.store, clientTokens: f.clients } });
+  const f = await rehearsalFixture();
+  const trigger_id = 'crm-rule';
+  const deal = { id: 'hubspot_deal_crm_123', title: 'Acme renewal', source: 'Business CRM' };
+  f.sources.triggers.create({ trigger_id, recipe_id: f.testedRecipe.recipe_id, publisher_id: 'core',
+    enabled: true, pattern: 'data.connection.api.hubspot.deal.crm.deal.updated', created_at: f.clock.now });
+  const dealPauses = createDealTriggerPauses(f.db, f.sources.triggers, {
+    resolveDeal: () => ({ deal, nativeId: '123', selection: { platform: 'connection.api.hubspot.deal', slug: 'crm',
+      vendor: 'hubspot', entity: 'deal', enrolledAt: 1 } }),
+    sameSource: () => true,
+  }, () => f.clock.now);
+  const server = await startServer(0, { clientTokens: f.clients,
+    automationRehearsalDeps: { store: f.store, clientTokens: f.clients, dealPauses } });
   const sockets: WebSocket[] = [];
   const connect = async (kind: 'webclient' | 'cli', instance?: string) => {
     const token = await f.clients.issue({ client_kind: kind, ...(instance ? { metadata: { instance_id: instance } } : {}) });
@@ -27,6 +38,19 @@ it('drives real owner RPC forwarding, blocks other channels and applies only a r
     for (const client of [cli, unpaired]) for (const method of ['get', 'save', 'test', 'prepare', 'activate', 'delete']) {
       expect(await rpc(client.ws, 'automation.rehearsal.' + method, {})).toMatchObject({ error: { code: 'unauthorized' } });
     }
+    for (const client of [cli, unpaired]) for (const method of ['search', 'start', 'get', 'clear']) {
+      expect(await rpc(client.ws, 'automation.trace.' + method, {})).toMatchObject({ error: { code: 'unauthorized' } });
+    }
+    for (const client of [cli, unpaired]) for (const method of ['list', 'start', 'resume']) {
+      expect(await rpc(client.ws, 'automation.deal_pauses.' + method, {})).toMatchObject({ error: { code: 'unauthorized' } });
+    }
+    const pause = { trigger_id, deal_id: deal.id, request_id: randomUUID(), resume_at: f.clock.now + 60_000 };
+    expect(await rpc(owner.ws, 'automation.deal_pauses.start', pause))
+      .toMatchObject({ result: { pauses: [{ pause_id: pause.request_id, deal }] } });
+    expect(await rpc(owner.ws, 'automation.deal_pauses.list', { trigger_id }))
+      .toMatchObject({ result: { pauses: [{ resume_at: pause.resume_at, deal }] } });
+    expect(await rpc(owner.ws, 'automation.deal_pauses.resume', { trigger_id, pause_id: pause.request_id }))
+      .toMatchObject({ result: { pauses: [] } });
     const initial = await rpc(owner.ws, 'automation.rehearsal.get', { target: f.target }); expect(initial.error).toBeUndefined();
     const view = initial.result as RehearsalView;
     const saveReply = await rpc(owner.ws, 'automation.rehearsal.save', { target: f.target, expected_revision: view.revision,

@@ -33,6 +33,70 @@ const reference = (record: Task | Commitment): ReminderRecordReference => ({
 const linked = (page: Page) => reader(page).locator('[data-work-linked-reminders]');
 const linkedRow = (page: Page, id: string) => linked(page).locator(`[data-record-reminder-row="${id}"]`);
 
+for (const kind of ['task', 'commitment'] as const) test(`a ${kind} reminder draft stays reachable across reader layouts`, async ({ page }) => {
+  const desktop = { width: 1280, height: kind === 'task' ? 760 : 620 };
+  await page.setViewportSize(desktop);
+  const f = await installTaskReaderFixture(page, { reminders: true });
+  try {
+    f.seedCommitment('promise-one', { blocks_task_ids: ['task-one'] });
+    const id = kind === 'task' ? 'task-one' : 'promise-one';
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/${kind}`);
+    await page.locator(`.work-entity-list-row-button[data-kind="${kind}"][data-entity-id="${id}"]`).click();
+    const timing = kind === 'task' ? reader(page).getByText('Timing and reminders', { exact: true }) : undefined;
+    await timing?.click();
+    await open(page);
+    await message(page).fill('Check the rollout owners first');
+    const original = await message(page).elementHandle();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(reader(page)).toHaveAttribute('aria-modal', 'true');
+    await expect(message(page)).toBeFocused();
+    await page.setViewportSize(desktop);
+    await expect(reader(page)).toHaveClass(/work-entity-reader--inline/);
+    await expect(message(page)).toBeFocused();
+    expect(await original!.evaluate(node => node.isConnected)).toBe(true);
+
+    if (timing) {
+      await timing.click();
+      await expect(message(page)).toBeHidden();
+    } else {
+      await expect(message(page)).toBeInViewport({ ratio: 1 });
+    }
+    await reader(page).getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(message(page)).toBeFocused();
+    await expect(message(page)).toHaveValue('Check the rollout owners first');
+    expect(f.reminderRequests).toEqual([]);
+    await form(page).getByLabel('Date and time (America/Los_Angeles)', { exact: true }).fill('2026-11-02T09:15');
+    await form(page).getByRole('button', { name: 'Set reminder', exact: true }).press('Enter');
+    await expect(linked(page).getByText('Check the rollout owners first', { exact: true })).toBeVisible();
+    await expect(reader(page).locator('[data-work-reminder-notice]')).toBeFocused();
+    expect(f.reminderRequests).toHaveLength(1);
+    expect(f.reminderRequests[0]).toMatchObject({ record_ref: reference(kind === 'task' ? f.task() : f.commitment()) });
+  } finally { f.dispose(); }
+});
+
+test('sets a deadline reminder from the task and reconciles a saved reply after its deadline moves', async ({ page }) => {
+  const f = await boot(page, 'task', fixture => fixture.update({ due_at: Date.parse('2026-11-06T23:00:00Z') }));
+  try {
+    await open(page);
+    await form(page).getByRole('combobox', { name: 'Reminder timing', exact: true }).selectOption('deadline');
+    await expect(form(page).getByLabel('Date and time (America/Los_Angeles)', { exact: true })).toBeHidden();
+    await form(page).getByLabel('Minutes before the deadline', { exact: true }).fill('120');
+    await expect(form(page).getByRole('status').filter({ hasText: /Fri, Nov 6.*1:00 PM/ })).toBeVisible();
+    f.loseReminderReply();
+    await form(page).getByRole('button', { name: 'Set reminder', exact: true }).click();
+    const check = form(page).getByRole('button', { name: 'Check save', exact: true });
+    await expect(check).toBeVisible();
+    f.update({ due_at: Date.parse('2026-11-09T23:00:00Z') });
+    await check.click();
+    await expect(form(page)).toHaveCount(0);
+    const row = linked(page).getByRole('listitem').filter({ hasText: '2 hours before the deadline' });
+    await expect(row).toContainText(/Monday.*1:00 PM/);
+    expect(f.reminderRequests).toHaveLength(2);
+    expect(f.reminderRequests[0]).toEqual(f.reminderRequests[1]);
+    expect(f.reminderRequests[0]).toMatchObject({ lead_minutes: 120, record_ref: reference(f.task()) });
+  } finally { f.dispose(); }
+});
+
 test('the desktop Reminders pane restores the filtered list and keyboard position after a linked task', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 768 });
   const f = await installTaskReaderFixture(page, { reminders: true });
@@ -50,6 +114,7 @@ test('the desktop Reminders pane restores the filtered list and keyboard positio
     const status = host.getByRole('combobox', { name: 'Status' });
     const dates = host.getByRole('combobox', { name: 'Dates' });
     await search.fill('Review schedule');
+    await host.getByRole('button', { name: 'Filters', exact: true }).click();
     await status.selectOption('all');
     await dates.selectOption('custom');
     await host.getByLabel('From', { exact: true }).fill('2026-11-02');
@@ -219,6 +284,43 @@ test('retries a lost creation reply with one stable identity even after the sour
     await expect(form(page)).toHaveCount(0);
     expect(f.reminderRequests).toHaveLength(2); expect(f.reminderRequests[0]).toEqual(f.reminderRequests[1]);
     expect(f.reminders().map(row => row.reminder_id)).toEqual([original.reminder_id]); expect(f.writes).toEqual([]);
+  } finally { f.dispose(); }
+});
+
+test('skips a conditional reminder for a completed task and keeps the same receipt on retry', async ({ page }) => {
+  const f = await boot(page);
+  try {
+    await open(page);
+    const condition = form(page).getByRole('checkbox', { name: 'Only if this task is still open' });
+    await expect(condition).not.toBeChecked();
+    await condition.check();
+    f.loseReminderReply();
+    await save(page);
+    await expect(form(page).getByRole('alert')).toContainText('reply was lost');
+    await expect(condition).toBeChecked();
+    const saved = f.reminders()[0]!;
+    expect(saved.only_if_task_open).toBe(true);
+    f.updateTask('task-one', { done: true, state: 'completed' });
+    await f.checkDueReminders(saved.at);
+    expect(f.reminder(saved.reminder_id)).toMatchObject({ state: 'skipped', skip_reason: 'task_completed', attempts: 0 });
+
+    await form(page).getByRole('button', { name: 'Check save', exact: true }).click();
+    await expect(form(page)).toHaveCount(0);
+    expect(f.reminderRequests).toHaveLength(2);
+    expect(f.reminderRequests[0]).toEqual(f.reminderRequests[1]);
+    expect(f.reminders()).toHaveLength(0);
+    await reader(page).getByText('Recent history · last 30 days', { exact: true }).click();
+    await expect(reader(page).getByText('Skipped · task completed', { exact: true })).toBeVisible();
+    await page.evaluate(hash => window.__app.setHash(hash), reminderDetailLink(saved.reminder_id));
+    const detail = page.locator('.reminders-detail');
+    await expect(detail.getByText('Skipped · task completed', { exact: true })).toBeVisible();
+    await expect(detail.getByText('Only if this task is still open', { exact: true })).toBeVisible();
+    await page.evaluate(() => window.__app.setHash('#data/reminder'));
+    const host = page.locator('[data-recued-reminders]');
+    await host.getByRole('button', { name: 'Filters', exact: true }).click();
+    await host.getByRole('combobox', { name: 'Status', exact: true }).selectOption('skipped');
+    await host.getByRole('button', { name: 'Apply filters', exact: true }).click();
+    await expect(host.getByRole('list', { name: 'Matching reminders' })).toContainText('Skipped · task completed');
   } finally { f.dispose(); }
 });
 

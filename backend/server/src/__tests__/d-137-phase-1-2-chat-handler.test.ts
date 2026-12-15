@@ -482,6 +482,50 @@ describe('D-167 — chat.egress.get', () => {
     });
   });
 
+  it('fences model input reads to the paired webclient and the answer in that session', async () => {
+    const target = { session_id: 'mint-stub', message_id: 'msg-egress-1' };
+    await store.appendEgress(target.session_id, target.message_id, [
+      { call_index: 0, prompt: 'saved input', model_id: 'm1', provider: 'openai', ts: 1100 },
+    ]);
+    store.createSession({ id: 'other-session' });
+    const { handlers } = makeChatHandlers(deps)!;
+    const owner = { client_kind: 'webclient', client_token_id: 'pair-token', token_instance_id: 'owner' } as WsClient;
+    const bridge = { ...owner, client_kind: 'bridge' } as WsClient;
+    const unpaired = { client_kind: 'webclient', instance_id: 'unpaired' } as WsClient;
+    for (const client of [bridge, unpaired]) {
+      await expect(handlers['chat.egress.list'](target, client)).rejects.toMatchObject({ code: 'unauthorized' });
+      await expect(handlers['chat.egress.get'](target, client)).rejects.toMatchObject({ code: 'unauthorized' });
+    }
+    await expect(handlers['chat.egress.list'](target, owner)).resolves.toEqual({
+      calls: [{ call_index: 0, model_id: 'm1', provider: 'openai', ts: 1100 }],
+    });
+    const otherTarget = { ...target, session_id: 'other-session' };
+    await expect(handlers['chat.egress.list'](otherTarget, owner)).resolves.toEqual({ calls: [] });
+    await expect(handlers['chat.egress.get']({ ...otherTarget, call_index: 0 }, owner)).resolves.toEqual({ packets: [] });
+  });
+
+  it('pages the original text of one input and gives a contents summary on the first page', async () => {
+    const target = { session_id: 'mint-stub', message_id: 'msg-egress-1', call_index: 1 };
+    const body = { user_message: 'Ask pii.Person1', chat_tail: [{ content: 'Earlier' }],
+      prior_tool_calls: [{ result: '🌻'.repeat(34_000) }] };
+    const prompt = JSON.stringify({ 'llm.prompt': JSON.stringify(body) });
+    await store.appendEgress(target.session_id, target.message_id, [
+      { call_index: 0, prompt: 'other call', model_id: 'legacy', ts: 1100 },
+      { call_index: 1, prompt, model_id: 'm2', provider: 'anthropic', ts: 1200 },
+    ]);
+    const first = await handleEgressGet(deps, target);
+    expect(first.summary).toMatchObject({ earlier_messages: 1, tool_entries: 1 });
+    expect(first.packets).toHaveLength(1);
+    expect(first.packets[0]).toMatchObject({ call_index: 1, model_id: 'm2', provider: 'anthropic' });
+    expect(first.next_offset).toBe(first.packets[0]!.prompt.length);
+    const last = first.packets[0]!.prompt.charCodeAt(first.next_offset! - 1);
+    expect(last < 0xd800 || last > 0xdbff).toBe(true);
+    const second = await handleEgressGet(deps, { ...target, offset: first.next_offset });
+    expect(second.next_offset).toBeUndefined();
+    expect(second.summary).toBeUndefined();
+    expect(first.packets[0]!.prompt + second.packets[0]!.prompt).toBe(prompt);
+  });
+
   it('rejects missing or empty message_id', async () => {
     await expect(
       handleEgressGet(deps, {

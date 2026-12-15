@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { CUSTOMER_JOB_FILTERS, CUSTOMER_JOB_ARCHIVE_FILTERS, QUOTE_SIGNOFF_SEARCH_MAX, RpcError,
-  type CustomerJob, type CustomerJobsListInput, type CustomerJobsListResult } from '@recued/contracts';
+  type CustomerJob, type CustomerJobsListInput, type CustomerJobsListResult,
+  type CustomerJobBalanceRequest, type CustomerJobBalanceIssue } from '@recued/contracts';
 import { QuoteSignoffError } from './quote-signoff-service.js';
 import { openCompletionResponse } from './quote-completion-rpc-handler.js';
 import type { ReceptionRpcDeps } from './reception-rpc-handler.js';
@@ -71,6 +72,7 @@ export const captureCustomerJobs = async (deps: ReceptionRpcDeps,jobId?: string)
       const payment: CustomerJob['payment'] = { status: invoices.length ? 'unavailable' : 'not_invoiced',
         amount_paid: null,outstanding: null,has_unpaid_balance: false,overdue: false };
       let agreed_total: string | null = null;
+      let billing: CustomerJob['billing'];
       if (invoices.length && saved.agreement_available) {
         try {
           let total = 0n;let paid = 0n;let credited = 0n;let outstanding = 0n;let available = true;let refundCredit=0n;let refunded=0n;let refundDue=0n;let hasRefunds=false;
@@ -84,7 +86,16 @@ export const captureCustomerJobs = async (deps: ReceptionRpcDeps,jobId?: string)
             hasRefunds ||= current.amount_refund_credited!==undefined;refundCredit+=money(current.amount_refund_credited??'0.0000');refunded+=money(current.amount_refunded??'0.0000');refundDue+=money(current.refund_due??'0.0000');
             paid += money(current.amount_paid);credited += money(current.amount_credited ?? '0.0000');outstanding += money(current.outstanding);
           }
-          agreed_total = decimal(total);
+          agreed_total = decimal(total + money(saved.unbilled_balance ?? '0.0000'));
+          if (saved.unbilled_balance !== undefined) {
+            billing = {
+              invoiced_total: decimal(total), unbilled_total: saved.unbilled_balance,
+              can_issue_balance: saved.unbilled_balance !== '0.0000' && work === 'complete'
+                && completion?.signoff_id === agreement?.signoff_id && completion?.state === 'closed'
+                && completion.owner_action?.action === 'close' && completion.response.decision === 'accepted'
+                && !(offer.addition && ['draft','publishing','waiting','accepted'].includes(offer.state)),
+            };
+          }
           if (available && paid+credited+outstanding === total) Object.assign(payment,{ amount_paid: decimal(paid),outstanding: decimal(outstanding),
             ...(credited > 0n ? { amount_credited: decimal(credited) } : {}),
             ...(hasRefunds ? { amount_refund_credited: decimal(refundCredit),amount_refunded: decimal(refunded),refund_due: decimal(refundDue),net_received: decimal(paid-refunded),net_invoice_total: decimal(total-credited-refundCredit) } : {}),
@@ -100,14 +111,14 @@ export const captureCustomerJobs = async (deps: ReceptionRpcDeps,jobId?: string)
       const needs_owner_review = offer.availability === 'current' && offer.release_review === 'waiting'
         || !!currentCompletion && completion?.review === 'waiting';
       const corrections = !!currentCompletion && completion?.response.decision === 'corrections_requested' && work === 'in_progress';
-      const needs_attention = !!payment.refund_due && payment.refund_due !== '0.0000' || !saved.agreement_available || work === 'unavailable' || payment.status === 'unavailable'
+      const needs_attention = billing?.can_issue_balance === true || !!payment.refund_due && payment.refund_due !== '0.0000' || !saved.agreement_available || work === 'unavailable' || payment.status === 'unavailable'
         || offer.availability !== 'current' || offer_reply === 'unavailable'
         || offer.state === 'accepted' && offer.release_review !== 'waiting' && offer.release_review !== 'running'
         || completion_matches_agreement && !!completion && (completion.availability !== 'current' || completion.response.decision === 'unavailable'
           || ['accepted','corrections_requested'].includes(completion.state) && completion.review !== 'waiting' && completion.review !== 'running');
       const job: CustomerJob = { job_id: saved.job_id,created_at: saved.created_at,customer: offer.customer,quote_label: offer.quote_label,
         ...(offer.quote_reference ? { quote_reference: offer.quote_reference } : {}),currency: offer.currency,agreed_scope: saved.agreed_scope,
-        agreed_total,offer,agreement,invoices,work,payment,completion,completion_matches_agreement,offer_reply,
+        agreed_total,...(billing ? { billing } : {}),offer,agreement,invoices,work,payment,completion,completion_matches_agreement,offer_reply,
         waiting_customer,needs_owner_review,corrections,needs_attention,
         can_request_completion: saved.agreement_available && !pendingAddition && agreement?.can_request_completion === true };
       const archive = closeouts?.project(job,sources.get(job.job_id));
@@ -120,6 +131,29 @@ export const captureCustomerJobs = async (deps: ReceptionRpcDeps,jobId?: string)
       if (stable(local()) !== original) throw new QuoteSignoffError('customer_job_closeout_stale','This job changed. Refresh and review its closeout again.');
     } };
 };
+
+const withBalance = <T>(deps: ReceptionRpcDeps, caller: { instance_id?: string | null }, input: unknown,
+  keys: string[], call: (signoffs: ReturnType<NonNullable<ReceptionRpcDeps['getQuoteSignoffService']>>,
+    evidence: ReturnType<NonNullable<ReceptionRpcDeps['getQuoteCompletionService']>>['billingEvidence']) => T): T => {
+  if (!caller?.instance_id) throw new RpcError('unauthorized','Customer billing requires a paired owner client.',401);
+  if (!deps.getQuoteSignoffService || !deps.getQuoteCompletionService) throw new RpcError('not_configured','Staged billing is unavailable.',503);
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !keys.includes(key))) {
+    throw new RpcError('bad_request', 'Choose a reviewed customer job to bill.', 400);
+  }
+  try {
+    return call(deps.getQuoteSignoffService(), deps.getQuoteCompletionService().billingEvidence);
+  } catch (error) {
+    if (error instanceof QuoteSignoffError) throw new RpcError(error.code,error.message,error.status);
+    throw error;
+  }
+};
+
+export const handleCustomerJobBalancePreview = (deps: ReceptionRpcDeps, input: CustomerJobBalanceRequest,
+  caller: { instance_id?: string | null }) => withBalance(deps, caller, input, ['job_id','completion_id'],
+  (signoffs, evidence) => signoffs.previewBalance(input, evidence));
+export const handleCustomerJobBalanceIssue = (deps: ReceptionRpcDeps, input: CustomerJobBalanceIssue,
+  caller: { instance_id?: string | null }) => withBalance(deps, caller, input, ['job_id','completion_id','revision'],
+  (signoffs, evidence) => signoffs.issueBalance(input, evidence));
 
 /** Read-only owner projection. Freeze each job's local records before opening replies;
  * every existing mutation workflow still rechecks its own exact target. */

@@ -64,6 +64,7 @@ import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import type Database from 'better-sqlite3';
+import { RpcError } from '@recued/contracts';
 import {
   bundleFromJSON,
   serverBundleFromJSON,
@@ -249,10 +250,10 @@ export const uniqueStagingDbPath = (dbPath: string): string =>
  *  `destroy` for the abort path. The same-dir caller renames it into place
  *  after the whole stream verifies, so a torn write never reaches `dbPath`. */
 interface FileSink extends RecordWriter {
-  destroy(): void;
+  destroy(): Promise<void>;
 }
 
-const makeFileSink = (destPath: string, opts: { durable?: boolean } = {}): FileSink => {
+export const makeFileSink = (destPath: string, opts: { durable?: boolean } = {}): FileSink => {
   const dir = dirname(destPath);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   // Owner-only from creation, not after: these files hold decrypted warehouse
@@ -278,7 +279,10 @@ const makeFileSink = (destPath: string, opts: { durable?: boolean } = {}): FileS
       // page cache. Skipped for per-blob scratch, which is transient by design.
       if (opts.durable) fsyncFile(destPath);
     },
-    destroy: () => { ws.destroy(); },
+    destroy: async () => {
+      ws.destroy();
+      await finished(ws).catch(() => { /* abort is expected */ });
+    },
   };
 };
 
@@ -884,7 +888,7 @@ const streamRestoreInto = async (
       const tmp = restoreBlobScratchPath(dataPath);
       const sink = makeFileSink(tmp);
       const cleanup = (): void => {
-        try { sink.destroy(); } catch { /* ignore */ }
+        void sink.destroy();
         try { unlinkSync(tmp); } catch { /* ignore */ }
       };
       pendingBlobCleanup.add(cleanup);
@@ -957,7 +961,7 @@ const streamRestoreInto = async (
       displacedBlobs,
     };
   } catch (err) {
-    dbSink.destroy();
+    await dbSink.destroy();
     // A blob mid-stream when the import aborted: tear its write stream down +
     // reclaim its temp (its `end` cleanup never ran). Blobs overlaid at a hash
     // nothing held are content-addressed CAS orphans the sweep reaps — harmless,
@@ -987,18 +991,30 @@ const streamRestoreInto = async (
 export const previewToTempDb = async (
   tmpDbPath: string,
   importOpts: ImportOptions,
+  maxDatabaseBytes = Infinity,
 ): Promise<{
   manifest: ArchiveManifest;
+  archiveFingerprint: string;
   passportPresent: boolean;
   db_bytes: number;
   serverVaultBundle?: Buffer;
 }> => {
   const dbSink = makeFileSink(tmpDbPath);
+  let databaseBytes = 0;
   let passportPresent = false;
   let serverVaultBundle: Buffer | undefined;
   try {
     const summary = await streamImportArchive(importOpts, {
-      onDb: () => dbSink,
+      onDb: () => ({
+        async write(chunk) {
+          databaseBytes += chunk.length;
+          if (databaseBytes > maxDatabaseBytes) {
+            throw new RpcError('insufficient_storage', 'Free up space on the server to open this backup.', 507);
+          }
+          await dbSink.write(chunk);
+        },
+        end: dbSink.end,
+      }),
       onBlob: () => DISCARD_RECORD_WRITER,
       onSmallRecord: (name, bytes) => {
         if (name === FILE_NAMES.serverVault) {
@@ -1010,12 +1026,13 @@ export const previewToTempDb = async (
     });
     return {
       manifest: summary.manifest,
+      archiveFingerprint: summary.archiveFingerprint,
       passportPresent,
       db_bytes: summary.dbBytes,
       ...(serverVaultBundle !== undefined ? { serverVaultBundle } : {}),
     };
   } catch (err) {
-    dbSink.destroy();
+    await dbSink.destroy();
     try { unlinkSync(tmpDbPath); } catch { /* never landed — best effort */ }
     throw err;
   }

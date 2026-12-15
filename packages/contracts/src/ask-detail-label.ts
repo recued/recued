@@ -108,6 +108,9 @@ export const approvalValueLabel = (
   if (typeof value === 'string') return one(value);
   // D-343 — a number by its digits: a due date's Unix ms reads as the day and time it is.
   if (typeof value === 'number' && Number.isFinite(value)) return one(String(value));
+  // 2026-12-02 — a true or false by its words: a pursuit's Ask me in the evening and Private (`evening`, `private`), which
+  //   the card showed as "true".
+  if (typeof value === 'boolean') return one(String(value));
   if (!Array.isArray(value) || value.length === 0 || !value.every((member) => typeof member === 'string')) {
     return undefined;
   }

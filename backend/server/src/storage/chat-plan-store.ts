@@ -21,12 +21,16 @@ import type Database from 'better-sqlite3';
 import {
   isChatDispatchReason,
   isChatPlanStatus,
+  isChatPlanWithdrawal,
   type ApprovalValueLabels,
   type ChatPlanExecutionReceipt,
   type ChatPlanMade,
   type ChatPlanProposal,
   type ChatPlanRecord,
+  type ChatPlanRevisionRequest,
+  type ChatPlanRevisionResult,
   type ChatPlanStatus,
+  type ChatPlanWithdrawal,
   type MemorySaveConflict,
   type ToolTier,
 } from '@recued/contracts';
@@ -55,6 +59,7 @@ interface ChatPlanRow {
   tier: number;
   classification: string;
   args_encrypted: string;
+  revision_note_encrypted: string | null;
   resource_review_encrypted: string | null;
   args_hash: string;
   target_instance: string | null;
@@ -72,6 +77,11 @@ interface ChatPlanRow {
   hold_lapsed_at: number | null;
   /** D-343 — when a newer version of the same call replaced that hold (`hold.replaced_at`). */
   hold_replaced_at?: number | null;
+  /** D-410 slice 4a — why an AI automation withdrew it instead (`hold.withdrawn`). */
+  hold_withdrawn?: string | null;
+  /** D-410 slice 10 — when it went because nobody stopped it in its time (`hold.unstopped_at`). Absent on a row
+   *  made before the column. */
+  hold_unstopped_at?: number | null;
   /** D-329 — the names of the records its args name (`ChatPlanProposal.value_labels`). */
   value_labels_encrypted: string | null;
   /** D-336 slice G — the notes in memory a held save meets (`ChatPlanProposal.memory_conflicts`). */
@@ -110,7 +120,8 @@ const isHoldKind = (
 >['hold_kind'] =>
   value === 'approval'
   || value === 'container_pick'
-  || value === 'create_plan';
+  || value === 'create_plan'
+  || value === 'colleague';
 
 interface PlanPayloadIdentity {
   readonly session_id: string;
@@ -125,7 +136,7 @@ interface PlanPayloadIdentity {
   readonly created_at: number;
 }
 
-type PlanPayloadKind = 'args' | 'execution' | 'resource_review' | 'value_labels' | 'memory_conflicts';
+type PlanPayloadKind = 'args' | 'execution' | 'resource_review' | 'value_labels' | 'memory_conflicts' | 'revision_note';
 /** A stored `value_labels`: a name per value of a top-level argument. */
 const isValueLabels = (value: unknown): value is ApprovalValueLabels =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -151,7 +162,7 @@ const aadForPlanPayload = (
 ): Uint8Array =>
   new TextEncoder().encode(
     JSON.stringify(
-      kind === 'args' || kind === 'resource_review' || kind === 'value_labels' || kind === 'memory_conflicts'
+      kind !== 'execution'
         ? [
             'recued/v1/chat/plan/' + kind,
             identity.session_id,
@@ -253,6 +264,8 @@ const planShellFromRow = (
             run_id: row.hold_run_id,
             ...(typeof row.hold_lapsed_at === 'number' ? { lapsed_at: row.hold_lapsed_at } : {}),
             ...(typeof row.hold_replaced_at === 'number' ? { replaced_at: row.hold_replaced_at } : {}),
+            ...(isChatPlanWithdrawal(row.hold_withdrawn) ? { withdrawn: row.hold_withdrawn } : {}),
+            ...(typeof row.hold_unstopped_at === 'number' ? { unstopped_at: row.hold_unstopped_at } : {}),
             ...(typeof row.hold_always_allow === 'string' && row.hold_always_allow !== ''
               ? { always_allow: row.hold_always_allow } : {}),
             ...(typeof row.hold_always_allow_note === 'string' && row.hold_always_allow_note !== ''
@@ -307,6 +320,12 @@ const decodePlan = async (
     if (error instanceof ChatVaultLockedError) throw error;
     return undefined;
   }
+};
+
+const readRevisionNote = async (row: ChatPlanRow, getKey?: ChatKeyProvider): Promise<string | undefined> => {
+  if (row.status !== 'cancelled' || !row.revision_note_encrypted) return undefined;
+  const value = await decodePayload(row.revision_note_encrypted, 'revision_note', row, getKey);
+  return typeof value === 'string' ? value : undefined;
 };
 
 /** D-336 slice Q — a completed receipt's record of what it made, read as off a stored hold. */
@@ -539,8 +558,19 @@ export const createSqliteChatPlanStore = (
     UPDATE chat_plans
        SET status = 'cancelled',
            resolved_at = @replaced_at,
-           hold_replaced_at = @replaced_at
+           hold_replaced_at = @replaced_at,
+           hold_withdrawn = @withdrawn
      WHERE plan_id = @plan_id AND hold_run_id = @run_id AND status = 'proposed'
+  `);
+  // D-410 slice 10 — approved because it ran, by no one: a still-proposed plan is resolved at its going, and one its
+  // dispatch approved first keeps that resolution and gets the stamp alone.
+  const goUnstoppedRun = db.prepare(`
+    UPDATE chat_plans
+       SET status = 'approved',
+           resolved_at = CASE WHEN status = 'proposed' THEN @went_at ELSE resolved_at END,
+           hold_unstopped_at = @went_at
+     WHERE plan_id = @plan_id AND hold_run_id = @run_id AND status IN ('proposed', 'approved')
+       AND hold_unstopped_at IS NULL
   `);
   const answerMessageRow = db.prepare<{ plan_id: string }>(
     'SELECT message_id FROM chat_plans WHERE plan_id = @plan_id',
@@ -595,6 +625,12 @@ export const createSqliteChatPlanStore = (
        SET status = @status,
            resolved_at = @resolved_at
      WHERE plan_id = @plan_id AND status = 'proposed'
+  `);
+  const saveRevision = db.prepare(`
+    UPDATE chat_plans
+       SET status = 'cancelled', resolved_at = @resolved_at, revision_note_encrypted = @note
+     WHERE plan_id = @plan_id AND session_id = @session_id AND args_hash = @args_hash
+       AND args_encrypted = @expected_args AND status = 'proposed' AND hold_run_id IS NULL
   `);
   const consumePlan = db.prepare(`
     UPDATE chat_plans
@@ -873,8 +909,21 @@ export const createSqliteChatPlanStore = (
     plan_id: string,
     run_id: string,
     replaced_at: number,
+    withdrawn?: ChatPlanWithdrawal,
   ): Promise<ChatPlanProposal | undefined> => {
-    replaceHoldRun.run({ plan_id, run_id, replaced_at });
+    replaceHoldRun.run({ plan_id, run_id, replaced_at, withdrawn: withdrawn ?? null });
+    const row = rowFor(plan_id);
+    if (row === undefined) return undefined;
+    return await decodePlan(row, getKey).catch(() => undefined) ?? planShellFromRow(row, null);
+  };
+
+  // Nothing runs from it: it already ran. So, as a lapse, the shell when the payload cannot be read.
+  const goUnstopped = async (
+    plan_id: string,
+    run_id: string,
+    went_at: number,
+  ): Promise<ChatPlanProposal | undefined> => {
+    goUnstoppedRun.run({ plan_id, run_id, went_at });
     const row = rowFor(plan_id);
     if (row === undefined) return undefined;
     return await decodePlan(row, getKey).catch(() => undefined) ?? planShellFromRow(row, null);
@@ -911,6 +960,39 @@ export const createSqliteChatPlanStore = (
     const current = rowFor(plan_id);
     if (current === undefined) return undefined;
     return planShellFromRow(current, decoded?.args ?? null);
+  };
+
+  const requestRevision = async (
+    input: ChatPlanRevisionRequest, resolved_at: number,
+  ): Promise<{ result: ChatPlanRevisionResult; changed: boolean }> => {
+    const { plan_id, session_id, args_hash, correction } = input;
+    const noChange = { result: { outcome: 'changed' as const }, changed: false };
+    const before = rowFor(plan_id);
+    if (!before || before.session_id !== session_id || before.args_hash !== args_hash || before.hold_run_id !== null) return noChange;
+    const key = getKey ? Buffer.from(requireKey(getKey, 'save Chat correction')) : undefined;
+    const keyAtRead = key ? () => key : undefined;
+    const plan = await decodePlan(before, keyAtRead);
+    if (!plan) return noChange;
+
+    const note = before.status === 'proposed' ? await encodePayload(correction, 'revision_note', before, keyAtRead) : null;
+    if (getKey && key && !key.equals(Buffer.from(requireKey(getKey, 'save Chat correction')))) {
+      throw new ChatVaultLockedError('save a Chat correction after the key changed');
+    }
+    const changed = note !== null && saveRevision.run({ plan_id, session_id, args_hash, expected_args: before.args_encrypted, resolved_at, note }).changes === 1;
+    const current = rowFor(plan_id);
+    if (!current || current.session_id !== session_id || current.args_hash !== args_hash || current.args_encrypted !== before.args_encrypted) return noChange;
+    const status = current.status;
+    if (status !== 'approved' && status !== 'cancelled') return noChange;
+    // Repeating the same request after a lost response opens its saved
+    // correction. A decision by another device is left untouched.
+    if (status === 'cancelled' && (changed || await readRevisionNote(current, keyAtRead) === correction)) {
+      return { changed, result: { outcome: 'requested', record: {
+        plan: { ...plan, status, resolved_at: current.resolved_at ?? resolved_at },
+        revision_note: correction, payload_available: true,
+        ...(current.message_id ? { message_id: current.message_id } : {}),
+      } } };
+    }
+    return { changed: false, result: { outcome: 'already_resolved', status } };
   };
 
   const markConsumed = async (
@@ -985,10 +1067,12 @@ export const createSqliteChatPlanStore = (
           created_at: row.created_at,
         };
       const execution = await readExecution(row);
+      const revision_note = await readRevisionNote(row, getKey).catch(() => undefined);
       return {
         plan,
         ...(row.message_id !== null ? { message_id: row.message_id } : {}),
         ...(execution !== undefined ? { execution } : {}),
+        ...(revision_note !== undefined ? { revision_note } : {}),
         payload_available: decoded !== undefined,
       };
     }));
@@ -1197,6 +1281,7 @@ export const createSqliteChatPlanStore = (
     consumeForDispatch,
     put,
     resolve,
+    requestRevision,
     listPendingRecords,
     listForSession,
     listForTurn,
@@ -1209,6 +1294,7 @@ export const createSqliteChatPlanStore = (
     findByHoldRun,
     lapseHold,
     replaceHold,
+    goUnstopped,
     findPendingHeld,
     answerMessageId: async (plan_id: string): Promise<string | undefined> => {
       const row = answerMessageRow.get({ plan_id }) as { message_id: string | null } | undefined;

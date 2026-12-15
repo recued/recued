@@ -41,6 +41,12 @@ export interface AssetRuleTiming {
   /** A notice's act-by lapses once its due day has ended. */
   lapses_at?: number;
 }
+export const assetRuleReadings = (work: Pick<WorkEntityStore, 'assetReadingHistory'>, id: string, rule: AssetRule) => {
+  if (rule.when.kind === 'objective') return work.assetReadingHistory(id, rule.when.field);
+  if (rule.when.kind === 'interval' && rule.when.mileage) return work.assetReadingHistory(id, 'odometer');
+  return [];
+};
+
 export const assetRuleTimings = (asset: Asset, input: {
   work: Pick<WorkEntityStore, 'readCommitment' | 'assetReadingHistory'>;
   occurrences: readonly AssetOccurrence[];
@@ -54,7 +60,7 @@ export const assetRuleTimings = (asset: Asset, input: {
       ...(input.commitments ? { cycle: assetIntervalCycle({ asset, rule, occurrences: input.occurrences,
         readCommitment: input.work.readCommitment, now: input.now, timeZone: input.timeZone })
         ?? assetObjectiveCycle({ rule, occurrences: input.occurrences, readCommitment: input.work.readCommitment }) } : {}),
-      ...(rule.when.kind === 'objective' ? { readings: input.work.assetReadingHistory(asset.id, rule.when.field) } : {}) });
+      readings: assetRuleReadings(input.work, asset.id, rule) });
     const timing: AssetRuleTiming = { rule, clock, settled: clock.recovered };
     if (input.commitments && !clock.recovered) {
       const cycle = input.occurrences.find(row => row.rule_id === rule.id && row.cycle === clock.cycle && Boolean(row.commitment_id) === (rule.reaction.occurrence === 'action'));
@@ -95,7 +101,8 @@ export const assetClockRows = (asset: Asset, owner: readonly AssetRuleTiming[], 
     let lapses_at = acting.length && lapsing.length === acting.length ? Math.max(...lapsing.map(view => view.lapses_at!)) : null;
     // A reading or observation dated ahead of now starts counting only then.
     const when = timing.rule.when;
-    const future = when.kind === 'condition' ? asset.observations[when.field] : when.kind === 'objective' ? asset.readings[when.field] : undefined;
+    const future = when.kind === 'condition' ? asset.observations[when.field] : when.kind === 'objective' ? asset.readings[when.field]
+      : when.kind === 'interval' && when.mileage ? asset.readings.odometer : undefined;
     if (future && future.as_of > now) {
       const floor = future.as_of - (Math.ceil(when.kind === 'objective' ? when.lead_days : 0) + 2) * DAY;
       act_by_at = Math.min(act_by_at ?? floor, floor); lapses_at = null;

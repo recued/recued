@@ -17,7 +17,7 @@ export interface FileChatCallers {
 }
 
 /** A native modal owns focus and Escape; abort retires pending reads on navigation. */
-const picker = <T>(doc: Document, title: string, signal?: AbortSignal) => {
+export const createFilePickerDialog = <T>(doc: Document, title: string, signal?: AbortSignal) => {
   const before = doc.activeElement as HTMLElement | null;
   const lifetime = new AbortController();
   const dialog = doc.createElement('dialog');
@@ -59,24 +59,28 @@ const picker = <T>(doc: Document, title: string, signal?: AbortSignal) => {
     resolve(value);
   };
   const abort = (): void => close();
-  cancel.addEventListener('click', () => close());
-  dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+  const dismiss = (): void => { if (!cancel.disabled) close(); };
+  cancel.addEventListener('click', dismiss);
+  dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
   // Native search inputs otherwise consume Escape by clearing the query first.
   dialog.addEventListener('keydown', event => { if (event.key === 'Escape') {
-    event.preventDefault(); event.stopPropagation(); close();
+    event.preventDefault(); event.stopPropagation(); dismiss();
   } });
   const show = (): void => {
     if (signal?.aborted) { close(); return; }
     signal?.addEventListener('abort', abort, { once: true });
-    actions.append(cancel); doc.body.append(dialog); dialog.showModal();
+    if (!cancel.parentElement) actions.append(cancel);
+    doc.body.append(dialog); dialog.showModal();
   };
-  return { body, actions, cancel, result, close, show, signal: lifetime.signal, alive: () => !closed };
+  return { dialog, heading, body, actions, cancel, result, close, show, signal: lifetime.signal, alive: () => !closed };
 };
 
 export const openExistingFilePicker = (
   doc: Document, list: ChatFileListCaller, alreadyAttached: readonly string[], signal?: AbortSignal, cloud?: CloudFileCallers, preview?: FilePreviewCallers,
+  selection?: { single?: true; activeOnly?: boolean; title?: string; maxCount?: number },
 ): Promise<FileAttachmentSelection[] | null> => {
-  const ui = picker<FileAttachmentSelection[]>(doc, 'Choose from Files', signal);
+  const single = selection?.single === true;
+  const ui = createFilePickerDialog<FileAttachmentSelection[]>(doc, selection?.title ?? 'Choose from Files', signal);
   const source = doc.createElement('select'); source.setAttribute('aria-label', 'File source');
   const saved = doc.createElement('option'); saved.value = ''; saved.textContent = 'Saved files'; source.append(saved); source.hidden = !cloud;
   const sourceStatus = doc.createElement('p'); sourceStatus.setAttribute('role', 'status'); sourceStatus.hidden = !cloud;
@@ -84,6 +88,7 @@ export const openExistingFilePicker = (
   const query = doc.createElement('input'); query.type = 'search'; query.placeholder = 'Search file names';
   query.setAttribute('aria-label', 'Search file names'); query.maxLength = 200;
   const archivedLabel = doc.createElement('label'); const archived = doc.createElement('input'); archived.type = 'checkbox';
+  archivedLabel.hidden = selection?.activeOnly === true;
   archivedLabel.append(archived, doc.createTextNode('Show archived files'));
   const status = doc.createElement('p'); status.setAttribute('role', 'status');
   const note = doc.createElement('p'); note.hidden = true;
@@ -93,11 +98,15 @@ export const openExistingFilePicker = (
   const retry = doc.createElement('button'); retry.type = 'button'; retry.textContent = 'Retry'; retry.hidden = true;
   const attach = doc.createElement('button'); attach.type = 'button'; attach.textContent = 'Attach selected files'; attach.disabled = true;
   const chosen = doc.createElement('div'); chosen.setAttribute('aria-label', 'Selected files');
+  const choiceLimit = doc.createElement('p');
+  choiceLimit.hidden = selection?.maxCount === undefined;
+  if (selection?.maxCount !== undefined) choiceLimit.textContent = `Choose up to ${selection.maxCount} files.`;
   const attachSaved = doc.createElement('button'); attachSaved.type = 'button'; attachSaved.textContent = 'Attach ready files'; attachSaved.hidden = true;
   type Choice = FileAttachmentSelection | CloudFileSelection;
   const idOf = (file: Choice): string => 'file_id' in file ? file.file_id : file.record_id;
   const keyOf = (file: Choice): string => `${idOf(file)}:${file.selection_revision}`;
   const selected = new Map<string, Choice>(); const attached = new Set(alreadyAttached);
+  const atLimit = () => selection?.maxCount !== undefined && selected.size >= selection.maxCount;
   const imported = new Map<string, FileAttachmentSelection>(); const importIds = new Map<string, string>();
   let sources: CloudFileSource[] = []; let sourcesGeneration = 0;
   let generation = 0; let cursor: string | undefined; let failedMore = false; let importing = false;
@@ -109,7 +118,7 @@ export const openExistingFilePicker = (
     ui.cancel.textContent = importing ? 'Close' : 'Cancel';
     attach.disabled = importing || selected.size === 0;
     const remoteCount = [...selected.values()].filter(file => !('file_id' in file)).length;
-    attach.textContent = importing ? 'Importing…' : remoteCount ? `Import and attach ${selected.size} file${selected.size === 1 ? '' : 's'}`
+    attach.textContent = single ? 'Use this file' : importing ? 'Importing…' : remoteCount ? `Import and attach ${selected.size} file${selected.size === 1 ? '' : 's'}`
       : selected.size ? `Attach ${selected.size} file${selected.size === 1 ? '' : 's'}` : 'Attach selected files';
     note.hidden = !source.value && remoteCount === 0;
     chosen.replaceChildren();
@@ -124,7 +133,9 @@ export const openExistingFilePicker = (
       chosen.append(remove);
     }
     source.disabled = query.disabled = archived.disabled = sourceRetry.disabled = importing;
-    for (const checkbox of options.querySelectorAll<HTMLInputElement>('input')) checkbox.disabled = importing || checkbox.dataset.unavailable === 'true';
+    for (const checkbox of options.querySelectorAll<HTMLInputElement>('input')) {
+      checkbox.disabled = importing || checkbox.dataset.unavailable === 'true' || atLimit() && !checkbox.checked;
+    }
     for (const button of options.querySelectorAll<HTMLButtonElement>('button')) button.disabled = importing;
     more.disabled = importing; retry.disabled = importing;
   };
@@ -148,7 +159,7 @@ export const openExistingFilePicker = (
       }
       source.value = sources.some(item => item.source_id === previous) ? previous : '';
       describeSource();
-      if (source.value !== previous) { archivedLabel.hidden = false; controls(); void load(); }
+      if (source.value !== previous) { archivedLabel.hidden = selection?.activeOnly === true; controls(); void load(); }
     } catch (error) {
       if (!ui.alive() || request !== sourcesGeneration) return;
       sourceStatus.textContent = error instanceof Error ? error.message : 'Could not load connected sources.'; sourceRetry.hidden = false;
@@ -166,10 +177,17 @@ export const openExistingFilePicker = (
       for (const file of response.files) {
         const id = idOf(file); const reason = 'record_id' in file ? file.unavailable_reason : undefined;
         const unavailable = attached.has(id) || !!reason;
-        const label = doc.createElement('label'); const checkbox = doc.createElement('input'); checkbox.type = 'checkbox';
-        checkbox.checked = selected.has(id) || attached.has(id); checkbox.disabled = unavailable; checkbox.dataset.unavailable = String(unavailable); checkbox.dataset.fileId = id;
+        const label = doc.createElement('label'); const checkbox = doc.createElement('input');
+        checkbox.type = single ? 'radio' : 'checkbox';
+        if (single) checkbox.name = 'file-choice';
+        checkbox.checked = selected.has(id) || attached.has(id);
+        checkbox.disabled = unavailable || atLimit() && !checkbox.checked;
+        checkbox.dataset.unavailable = String(unavailable); checkbox.dataset.fileId = id;
         checkbox.addEventListener('change', () => {
-          if (checkbox.checked) selected.set(id, file); else selected.delete(id);
+          if (checkbox.checked) {
+            if (single) selected.clear();
+            selected.set(id, file);
+          } else selected.delete(id);
           attachSaved.hidden = true; controls();
         });
         const path = 'record_id' in file && file.path ? ` · ${file.path}` : '';
@@ -187,7 +205,8 @@ export const openExistingFilePicker = (
         options.append(row);
       }
       cursor = response.next_cursor; more.hidden = !cursor; more.disabled = false;
-      status.textContent = options.childElementCount ? source.value ? 'Choose files to import.' : 'Selected files will be added to your draft.'
+      const savedFilesHint = single ? 'Choose one file.' : 'Selected files will be added to your draft.';
+      status.textContent = options.childElementCount ? source.value ? 'Choose files to import.' : savedFilesHint
         : source.value ? 'No matching cloud files. The list updates when the source syncs.' : 'No retained files found.';
     } catch (error) {
       if (!ui.alive() || request !== generation) return;
@@ -225,7 +244,7 @@ export const openExistingFilePicker = (
     searchTimer = setTimeout(() => { if (ui.alive()) void load(); }, 150);
   });
   source.addEventListener('change', () => {
-    clearTimeout(searchTimer); archivedLabel.hidden = !!source.value;
+    clearTimeout(searchTimer); archivedLabel.hidden = selection?.activeOnly === true || !!source.value;
     query.placeholder = source.value ? 'Search file names and paths' : 'Search file names';
     query.setAttribute('aria-label', query.placeholder); describeSource(); controls(); void load();
   });
@@ -235,7 +254,7 @@ export const openExistingFilePicker = (
   retry.addEventListener('click', () => { void load(failedMore); });
   attach.addEventListener('click', () => { void importSelected(); });
   attachSaved.addEventListener('click', () => { if (!importing) ui.close(readyFiles()); });
-  ui.body.append(source, sourceStatus, sourceRetry, query, archivedLabel, note, status, options, more, retry, chosen);
+  ui.body.append(source, sourceStatus, sourceRetry, query, archivedLabel, note, choiceLimit, status, options, more, retry, chosen);
   ui.actions.append(attach, attachSaved); ui.show();
   if (ui.alive()) { query.focus(); void load(); void loadSources(); }
   void ui.result.then(() => { clearTimeout(searchTimer); });
@@ -249,7 +268,7 @@ export const openFileChatPicker = (
   // imported first: Chat attaches retained files only.
   const local = recordId.startsWith('file:local:');
   const imported = recordId.startsWith('file:remote:') || local;
-  const ui = picker<{ file: FileAttachmentSelection; sessionId: string | null }>(doc, imported ? 'Import and use in Chat' : 'Use in Chat', signal);
+  const ui = createFilePickerDialog<{ file: FileAttachmentSelection; sessionId: string | null }>(doc, imported ? 'Import and use in Chat' : 'Use in Chat', signal);
   const status = doc.createElement('p'); status.setAttribute('role', 'status');
   status.tabIndex = -1;
   const note = doc.createElement('p'); note.hidden = !imported;

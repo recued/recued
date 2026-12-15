@@ -35,6 +35,10 @@ const ACCOUNTED: Record<string, string> = {
     'kept: `listCollectionReferencedBlobHashes` reads a drop while its record is the only way to its file',
   'backend/server/src/storage/reception-store.ts reception_drop_blob_metadata storage_path':
     'kept: `listCollectionReferencedBlobHashes` reads a drop while its record is the only way to its file',
+  'backend/server/src/storage/reception-store.ts reception_file_download_link blob_hash':
+    'kept: the link resolves through a library version that holds the bytes and leases that version during the download',
+  'backend/server/src/storage/reception-store.ts reception_file_download_set_member blob_hash':
+    'kept: the member resolves through a library version that holds the bytes and leases that version during the download',
   'backend/server/src/storage/sqlite-cache-store.ts cache_entries blob_hash': 'kept: the cache\'s own reader, `listReferencedBlobHashes`',
   'backend/server/src/storage/shared-store.ts ${TABLE} blob_hash': 'kept: `listSharedReferencedBlobHashes`, in the blobs root',
   'backend/server/src/storage/annotation-store.ts ${ANNOTATION_TABLE} blob_hash': 'kept: `listAnnotationReferencedBlobHashes`, in the blobs root',

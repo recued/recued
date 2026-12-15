@@ -37,6 +37,10 @@
  *  background-services registry handles `.unref()` + final
  *  `clearInterval` flow. */
 
+import { endHeldCall, endHeldRun, type KnotExitStore } from '../../knot-exits.js';
+import type { WarehouseEventBus } from '@recued/warehouse-events';
+import type { WorkflowStore } from '../../storage/workflow-store.js';
+import type { WorkflowStates } from '../../workflow-states.js';
 import type { BackgroundServiceRegistry } from './wire-background-services.js';
 import type { AuditRetention } from '../../audit-retention.js';
 import {
@@ -52,7 +56,7 @@ import type {
 import { createCheckpointRetention } from '../../checkpoint-retention.js';
 import type { RuntimeConfigStore } from '@recued/config';
 import { HANDLED_ASK_RETENTION_MS, type NotificationBlock } from '@recued/notification';
-import type { AuditLogStore, CheckpointStore } from '@recued/storage';
+import type { AuditLogStore, CheckpointStore, CommitStore } from '@recued/storage';
 import type { S2SPreviewStore } from '../../s2s-preview/store.js';
 import type { CorrectionEventsStore } from '../../storage/correction-events-store.js';
 import type {
@@ -118,10 +122,20 @@ export interface ComposeRetentionPrunersDeps {
    *  anchors); absent on the db-less harness. */
   readonly checkpointStore?: CheckpointStore | undefined;
   readonly auditLog?: AuditLogStore | undefined;
+  readonly commitStore?: CommitStore | undefined;
   readonly gatedActionStore?: GatedActionStore | undefined;
   /** D-329 — an expired raw-op hold settles the AI app's action, and the chat's held write. */
   readonly mcpActionStore?: Pick<McpActionStore, 'finish'> | undefined;
   readonly chatRunSettledSink?: ((settled: PreflightRunSettled) => void) | undefined;
+  /** D-410 ruling 23, step 23a — an expired approval ends its knot: the exit, kept beside the knot's decisions. */
+  readonly runDecisions?: KnotExitStore | undefined;
+  /** D-410 ruling 23, step 23a — and an expired held run's run-outcome event, which nothing published. */
+  readonly warehouseBus?: Pick<WarehouseEventBus, 'emit'> | undefined;
+  /** D-410 ruling 23, step 23b — the workflow the expired run is a knot of, which its outcome names. */
+  readonly workflows?: Pick<WorkflowStore, 'knotOf'> | undefined;
+  /** D-410 ruling 23, step 23c — each workflow's state: an expired approval ends its knot, and an hourly sweep checks
+   *  the workflows not ended (a record that ended outside them, a knot whose run never came back). */
+  readonly workflowStates?: Pick<WorkflowStates, 'knotEnded' | 'sweep'> | undefined;
   /** D-214 closure observer for D-157 approval expiries. */
   readonly executionCaseLifecycle?: ExecutionCaseLifecycle | undefined;
   /** D-240 slice 4 — the reception credential store, for TWO passes:
@@ -329,6 +343,25 @@ export const composeRetentionPruners = (
         }
       },
       fireImmediate: true,
+    });
+  }
+
+  // D-410 ruling 23, step 23c — the workflows not ended, rechecked hourly: a record that reached a final state with no
+  // event seen here (a Records row gone, a vendor's record reconciled while the server was down), a knot whose run
+  // never came back. A knot's end and a record's event check theirs as they come.
+  if (deps.workflowStates) {
+    const states = deps.workflowStates;
+    deps.backgroundServices.registerInterval({
+      name: 'workflow-states',
+      intervalMs: HOUR_MS,
+      tick: async () => {
+        if (deps.isPaused?.()) return;
+        try {
+          await states.sweep();
+        } catch {
+          // Best-effort — the next pass asks again.
+        }
+      },
     });
   }
 
@@ -558,15 +591,21 @@ export const composeRetentionPruners = (
     const retention = createCheckpointRetention({
       checkpointStore: deps.checkpointStore,
       auditLog: deps.auditLog,
+      ...(block !== undefined && deps.commitStore !== undefined ? { commitStore: deps.commitStore } : {}),
       ...(deps.gatedActionStore !== undefined
         ? { gatedActionStore: deps.gatedActionStore }
         : {}),
       ...(deps.mcpActionStore !== undefined ? { mcpActionStore: deps.mcpActionStore } : {}),
-      ...(deps.chatRunSettledSink !== undefined
+      ...(deps.chatRunSettledSink !== undefined || deps.runDecisions !== undefined
         ? {
             onRawOpExpired: (checkpoint: Checkpoint) => {
+              // D-410 ruling 23, step 23a — the held call's exit: nobody answered in time.
+              endHeldCall(deps.runDecisions, {
+                chain_id: checkpoint.run_id, ran: false, expired: true,
+                execution_source: checkpoint.raw_op?.execution_source,
+              });
               const settled = expiredHoldSettlement(checkpoint, nowOf());
-              if (settled !== undefined) deps.chatRunSettledSink!(settled);
+              if (settled !== undefined) deps.chatRunSettledSink?.(settled);
             },
           }
         : {}),
@@ -580,9 +619,22 @@ export const composeRetentionPruners = (
           }
         : {}),
       now: nowOf,
-      ...(deps.executionCaseLifecycle || deps.chatRunSettledSink !== undefined
+      ...(deps.executionCaseLifecycle || deps.chatRunSettledSink !== undefined || deps.runDecisions !== undefined
+        || deps.warehouseBus !== undefined
         ? {
             onExpired: async (entry) => {
+              // D-410 ruling 23, step 23a — the expired approval ends the run where nothing published it: its
+              // run-outcome event says so, `failed` with nobody having answered, and its exit is kept.
+              endHeldRun({
+                ...(deps.runDecisions !== undefined ? { runDecisions: deps.runDecisions } : {}),
+                ...(deps.warehouseBus !== undefined ? { warehouseBus: deps.warehouseBus } : {}),
+                ...(deps.workflows !== undefined ? { workflows: deps.workflows } : {}),
+                ...(deps.workflowStates !== undefined ? { workflowStates: deps.workflowStates } : {}),
+              }, {
+                run_id: entry.run_id, recipe_id: entry.recipe_id, dish_id: entry.dish_id,
+                reason: 'nobody_answered', ...(entry.run_mode !== undefined ? { run_mode: entry.run_mode } : {}),
+                ...(entry.errors?.[0] !== undefined ? { error: (entry.errors[0] as { message: string }).message } : {}),
+              });
               // D-337 slice R — the conversation that started a held recipe run hears that its
               // approval expired, as it hears a held write's (`onRawOpExpired` above).
               if (deps.chatRunSettledSink !== undefined) {
@@ -634,9 +686,7 @@ export const composeRetentionPruners = (
           // fourteen expired holds must not fire fourteen times — that is the
           // shape that makes people mute a channel. The count carries it.
           //
-          // ⚠ `notify`, not `ask` — there is nothing to decide. The guard has
-          // already fired and it is not reversible; the remedy is to re-run the
-          // recipe, which the text says.
+          // The notice reports the expiry. Any fresh decision begins from Runs.
           //
           // Idempotent by construction: a pass expires only rows that crossed
           // the window since the last one and DELETES their checkpoints, so no
@@ -644,6 +694,11 @@ export const composeRetentionPruners = (
           // must never fail the sweep that already succeeded.
           if (block !== undefined && result !== null && result.expired > 0) {
             const n = result.expired;
+            const recoverable = result.recoverable_run_ids ?? [];
+            const nextStep = recoverable.length > 0
+              ? 'Open Runs to request approval again for an eligible saved step.'
+              : 'Re-run the recipe, or ask the AI again, to try again, or raise the window in '
+                + 'Settings → Recipes (Pending-approval staleness window).';
             try {
               await block.notify({
                 title: `${n} approval${n === 1 ? '' : 's'} expired`,
@@ -651,9 +706,8 @@ export const composeRetentionPruners = (
                   `${n} pending approval${n === 1 ? '' : 's'} passed the staleness `
                   + `window and ${n === 1 ? 'was' : 'were'} withdrawn, so `
                   + `${n === 1 ? 'its run' : 'their runs'} did not complete. `
-                  // D-329 — an AI's held write expires here too; its chat says so as well.
-                  + 'Re-run the recipe, or ask the AI again, to try again, or raise the window in '
-                  + 'Settings → Recipes (Pending-approval staleness window).',
+                  + nextStep,
+                ...(recoverable.length === 1 ? { link_url: `#logs/${encodeURIComponent(recoverable[0]!)}` } : {}),
               });
             } catch {
               // Best-effort delivery; the expiry itself is already durable.

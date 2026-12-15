@@ -21,15 +21,18 @@ const setup = async (prepare = true, before?: (db: Fixture['db'], watchId: strin
   const preps = createMailFollowUpReplyPrepareStore(f.db);
   const send = vi.fn(async () => ({ turn_id: 'turn-1' }));
   const notify = vi.fn<NotificationBlock['notify']>(async () => {});
-  let answered = false, quiet = false, running = true, ownerValid = true;
+  let answered = false, quiet = false, running = true, ownerValid = true, held = false;
+  const heldAsked: unknown[] = [];
   const runtime = createMailFollowUpReplyPrepareRuntime({ store: preps, service: f.service, now: f.now, send, notifier: { notify },
+    threadHeld: (reply) => { heldAsked.push(reply); return held; },
     auditLog: { async logActivity() {} }, isQuiet: () => quiet, canRun: () => running, getPublicBaseUrl: () => 'https://owner.example.test/',
     validateOwner: async () => { if (!ownerValid) throw new Error('Revoked.'); return () => { if (!ownerValid) throw new Error('Revoked.'); }; },
     threadChat: async () => ({ chat_session_id: 'chat-1', title: 'Acme' }),
     answered: async () => answered });
   return { ...f, request, watch, preps, send, notify, runtime,
     answered: (value: boolean) => { answered = value; }, quiet: (value: boolean) => { quiet = value; },
-    running: (value: boolean) => { running = value; }, ownerValid: (value: boolean) => { ownerValid = value; } };
+    running: (value: boolean) => { running = value; }, ownerValid: (value: boolean) => { ownerValid = value; },
+    held: (value: boolean) => { held = value; }, heldAsked };
 };
 const receive = async (f: Awaited<ReturnType<typeof setup>>) => { f.add(); return f.service.check(f.watch.id); };
 
@@ -90,6 +93,20 @@ describe('preparing a reply in the thread\'s Chat', () => {
     expect(f.preps.get(f.watch.id)).toBeUndefined();
     f.ownerValid(true); await f.runtime.tick();
     expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('D-410 slice 3 — stands down for a reply whose thread an AI automation works: no turn, no alert, not later either', async () => {
+    const f = await setup(); const replied = await receive(f);
+    f.held(true);
+    await f.runtime.tick();
+    expect(f.heldAsked).toEqual([replied.reply_ref]);
+    expect(f.send).not.toHaveBeenCalled();
+    expect(f.preps.get(f.watch.id)).toMatchObject({ state: 'skipped' });
+    // The automation answers this reply; the watch's preparation of it does not start once the thread is free.
+    f.held(false); f.answered(true);
+    await f.runtime.tick(); await f.runtime.tick();
+    expect(f.send).not.toHaveBeenCalled();
+    expect(f.notify).not.toHaveBeenCalled();
   });
 
   it('never retries a turn that failed to start, and gives up an answer that never comes', async () => {

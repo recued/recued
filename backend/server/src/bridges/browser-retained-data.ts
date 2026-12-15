@@ -16,5 +16,9 @@ export const browserRetainedData = (descriptor: BrowserDataDescriptor, maxChars 
   while (JSON.stringify(out).length > limit && out.fields.length) { out.fields.pop(); out.fields_complete = false; }
   while (JSON.stringify(out).length > limit && out.source_issues?.length) { out.source_issues.shift(); out.source_issues_truncated = true; }
   if (out.source_issues?.length === 0) delete out.source_issues;
+  if (descriptor.positional_columns
+    && JSON.stringify({ ...out, positional_columns: descriptor.positional_columns }).length <= limit) {
+    out.positional_columns = [...descriptor.positional_columns];
+  }
   return out;
 };

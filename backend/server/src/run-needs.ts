@@ -34,6 +34,8 @@ import {
 } from '@recued/contracts';
 
 import type { ConnectionUsed, RunConnectionSlot } from './run-connection-choice.js';
+// D-410 slice 1c — a call refused at the record it settles, and a run's refused items.
+import { isOpTermRefusal, type RunRefusal } from '@recued/contracts';
 
 /** Each step's catalog (`ingredient`), by step id: prefetch, steps and trigger
  *  steps of the run's resolved recipe. A step that names no catalog is absent. */
@@ -80,6 +82,8 @@ export interface RunNeedsInput {
   signInOf: (pack_slug: string, slot: string) => { vendor?: string; label: string };
   /** A pack's name. */
   packNameOf: (pack_slug: string) => string | undefined;
+  /** D-410 slice 1c — the items a `foreach` refused at their record, which reach no error: each is a need too. */
+  refusals?: readonly RunRefusal[];
   /** D-402 slice H3c — for a run its browsers refused before step 1: the dish whose settings it used,
    *  the browsers its settings name (never offered in place of another: a recipe that reads in one browser
    *  and types in another must not end up doing both in one), and the browsers connected now. */
@@ -130,6 +134,21 @@ export const runNeedsOf = (input: RunNeedsInput): RunNeed[] => {
     seen.add(key);
     out.push(need);
   };
+  /** One need per record and cause: forty bills refused for the same cause are forty records to fix, each linked. */
+  const addRecordNeed = (step_id: string, refusal: RunRefusal['refusal']): void => {
+    const catalog = catalogs.get(step_id);
+    // A Records record names its pack by the pack's own slug. The catalog's pack is the fallback: a Records pack's
+    // row is keyed by its generated `records-<hash>` id, which the run's pack map returns first and no page knows
+    // (found by slice 1c's live drive).
+    const pack_slug = refusal.record.in_records?.pack_slug
+      ?? (catalog === undefined ? undefined : input.packOfCatalog(catalog));
+    const label = pack_slug === undefined ? undefined : input.packNameOf(pack_slug);
+    add(`record\u0000${refusal.record.read_op}\u0000${refusal.record.id ?? ''}\u0000${refusal.cause}`, {
+      kind: 'record', step_id, refusal,
+      ...(pack_slug !== undefined ? { pack_slug } : {}),
+      ...(label !== undefined ? { label } : {}),
+    });
+  };
   for (const raw of input.errors) {
     if (raw === null || typeof raw !== 'object') continue;
     const error = raw as {
@@ -141,6 +160,16 @@ export const runNeedsOf = (input: RunNeedsInput): RunNeed[] => {
     const step_id = text(error.source?.step_id);
     if (step_id === undefined) continue;
     const catalog = catalogs.get(step_id);
+
+    // D-410 slice 1c — a call refused because it contradicts the record it settles: its way back is the record, never
+    // the call (§3.4, 12). Read from the refusal's carrier, never its message.
+    const refusal = error.code === 'REFUSED_BY_RECORD' && error.details !== null && typeof error.details === 'object'
+      ? (error.details as { refusal?: unknown }).refusal
+      : undefined;
+    if (isOpTermRefusal(refusal)) {
+      addRecordNeed(step_id, refusal);
+      continue;
+    }
 
     // D-346 follow-up (2026-11-08) — a program switched off for the owner: the switch the
     // run dialog turns on ("Turn it on"), read from the gateway's carrier, never the message.
@@ -231,5 +260,6 @@ export const runNeedsOf = (input: RunNeedsInput): RunNeed[] => {
       ...(signIn !== undefined ? { label: signIn.label } : {}),
     });
   }
+  for (const item of input.refusals ?? []) addRecordNeed(item.step_id, item.refusal);
   return out;
 };

@@ -92,7 +92,12 @@ interface FakeElement {
   readOnly?: boolean;
   selected: boolean;
   className: string;
+  /** Inline styles, such as the data field table's column widths. */
+  style: Record<string, string>;
   parent: FakeElement | null;
+  /** The DOM's name for `parent`, which the editor reads to see whether a
+   *  moved control is already in place. */
+  readonly parentNode: FakeElement | null;
   attrs: Map<string, string>;
   children: FakeElement[];
   listeners: Map<string, Array<() => void>>;
@@ -101,6 +106,7 @@ interface FakeElement {
   getAttribute(k: string): string | null;
   hasAttribute(k: string): boolean;
   appendChild(el: FakeElement): FakeElement;
+  append(...els: FakeElement[]): void;
   removeChild(el: FakeElement): FakeElement;
   remove(): void;
   addEventListener(name: string, fn: () => void): void;
@@ -135,7 +141,11 @@ const makeFakeElement = (
     disabled: false,
     selected: false,
     className: '',
+    style: {},
     parent: null,
+    get parentNode() {
+      return el.parent;
+    },
     attrs: new Map(),
     children: [],
     listeners: new Map(),
@@ -156,6 +166,9 @@ const makeFakeElement = (
       el.children.push(child);
       child.parent = el;
       return child;
+    },
+    append(...children) {
+      for (const child of children) el.appendChild(child);
     },
     removeChild(child) {
       const idx = el.children.indexOf(child);
@@ -1028,6 +1041,46 @@ describe('D-170 N.7.1/N.7.2 webclient ingredient builder tables', () => {
     expect(op.produces_media).toEqual(['text']);
     expect(op.request_schema).toEqual({ type: 'object' });
     expect(op.response_schema).toEqual({ type: 'object' });
+  });
+
+  // D-410 slice 1b (§15.7) — three op fields with no dedicated input that a save
+  // used to drop: an op's terms, D-254's record_id_arg and D-282's spends_per_call.
+  // An op that declares none of them saves without them.
+  it('round-trips an op\'s terms, record_id_arg and spends_per_call (D-410 slice 1b)', () => {
+    const doc = makeFakeDocument();
+    const root = makeFakeElement('main');
+    const { conn } = makeConn();
+    const terms = [{ term: 'change_record', record: { from: [{ arg: 'id' }] } }];
+    const initialBody = {
+      schema_version: 1,
+      slug: 'terms-roundtrip',
+      catalog_kind: 'official',
+      ingredients: [{ slug: 'terms-roundtrip', kind: 'http', http: { base: 'https://api.example.com', connection: 'acme' } }],
+      operations: [
+        {
+          op: 'deal.update', ingredient: 'terms-roundtrip', risk: 'write', approval: 'ask',
+          args: ['id'], bind: { kind: 'rest', method: 'PATCH', path_template: '/deals/{{id}}' },
+          terms, record_id_arg: 'id', spends_per_call: false,
+        },
+        {
+          op: 'deal.read', ingredient: 'terms-roundtrip', risk: 'read', approval: 'never',
+          args: ['id'], bind: { kind: 'rest', method: 'GET', path_template: '/deals/{{id}}' },
+        },
+      ],
+    };
+
+    const route = bootstrapIngredientBuilderRoute({
+      root: root as unknown as HTMLElement,
+      document: doc as unknown as Document,
+      conn,
+      initialBody,
+    });
+
+    const [update, read] = route.buildDraftBody().operations;
+    expect(update).toMatchObject({ op: 'deal.update', terms, record_id_arg: 'id', spends_per_call: false });
+    expect(read).not.toHaveProperty('terms');
+    expect(read).not.toHaveProperty('record_id_arg');
+    expect(read).not.toHaveProperty('spends_per_call');
   });
 
   // D-182 Tier-2 — the entity-level cross-vendor alias is authored once per

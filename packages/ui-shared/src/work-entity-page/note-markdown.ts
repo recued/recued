@@ -1,14 +1,16 @@
 import { Marked } from 'marked';
+import { savedWorkAddress, trackedNoteTaskId, type NoteTaskStatus } from '@recued/contracts';
 import { e } from '../template.js';
+import { renderTrackedTaskLink } from './task-notes.js';
 
 export interface NoteHeading { id: string; level: number; text: string }
 export interface NoteMarkdown { html: string; headings: NoteHeading[] }
 
 /** Note bodies are untrusted text. Keep Marked's escaped text/code rendering,
- * replace raw HTML with literal text, and allow only absolute web/email links.
+ * replace raw HTML with literal text, and allow web, email, and saved note and file links.
  * Images remain their alt text so reading a note never fetches remote content.
  * A private parser prevents other Markdown consumers from changing this policy. */
-export const renderNoteMarkdown = (body: string): NoteMarkdown => {
+export const renderNoteMarkdown = (body: string, tracked: Readonly<Record<string, NoteTaskStatus>> = {}): NoteMarkdown => {
   const headings: NoteHeading[] = [];
   const occurrences = new Map<string, number>();
   let linkIndex = 0;
@@ -18,7 +20,15 @@ export const renderNoteMarkdown = (body: string): NoteMarkdown => {
       html({ text }) { return e(text); },
       image({ tokens, text }) { return tokens ? this.parser.parseInline(tokens) : e(text); },
       link({ href, title, tokens, text, autolink }) {
+        const trackedId = text === 'Task' ? trackedNoteTaskId(href) : undefined;
+        if (trackedId) return renderTrackedTaskLink(href, trackedId, tracked[trackedId], linkIndex++);
         const label = autolink ? e(text) : this.parser.parseInline(tokens);
+        const savedLink = href.startsWith('#') ? savedWorkAddress(href) : null;
+        const noteLink = savedLink?.kind === 'note' || savedLink?.kind === 'calendar';
+        const fileLink = /^#data\/files\/record\/received\/file(?:%3[aA]|:)[0-9a-f]{32}$/u.test(href);
+        if (noteLink || fileLink) {
+          return `<a href="${e(href)}" data-note-note-link="${linkIndex}" data-note-focus="link-${linkIndex++}"${title ? ` title="${e(title)}"` : ''}>${label}</a>`;
+        }
         let url: URL;
         try { url = new URL(href); } catch { return label; }
         if (!['https:', 'http:', 'mailto:'].includes(url.protocol)) return label;

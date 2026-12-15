@@ -41,6 +41,7 @@ export const createAssetOccurrenceStore = (db: Database.Database) => {
   if (!completionColumns.has('known')) db.exec('ALTER TABLE occurrence_completion_evidence ADD COLUMN known INTEGER NOT NULL DEFAULT 1');
   if (!completionColumns.has('confirmed_on')) db.exec('ALTER TABLE occurrence_completion_evidence ADD COLUMN confirmed_on TEXT');
   if (!completionColumns.has('owner_action')) db.exec('ALTER TABLE occurrence_completion_evidence ADD COLUMN owner_action INTEGER NOT NULL DEFAULT 0');
+  if (!completionColumns.has('service_ref')) db.exec('ALTER TABLE occurrence_completion_evidence ADD COLUMN service_ref TEXT');
   db.exec(`CREATE TABLE IF NOT EXISTS occurrence_service_evidence (
     id TEXT PRIMARY KEY,asset_id TEXT NOT NULL,rule_id TEXT NOT NULL,on_date TEXT NOT NULL,evidence_ref TEXT NOT NULL,at INTEGER NOT NULL
   )`);
@@ -103,6 +104,18 @@ export const createAssetOccurrenceStore = (db: Database.Database) => {
     confirmCompletion(id: string, on: string, reading: AssetReading | null): void {
       db.prepare('UPDATE occurrence_completion_evidence SET known=1,owner_action=1,confirmed_on=?,reading=? WHERE occurrence_id=? AND (known=0 OR owner_action=0)')
         .run(on, reading ? JSON.stringify(reading) : null, id);
+    },
+    recordServiceCompletion(id: string, on: string, at: number, serviceRef: string): void {
+      db.prepare(`INSERT INTO occurrence_completion_evidence(occurrence_id,answered_at,reading,known,owner_action,confirmed_on,service_ref)
+        VALUES(?,?,NULL,1,1,?,?) ON CONFLICT(occurrence_id) DO UPDATE SET
+        answered_at=excluded.answered_at,reading=NULL,known=1,owner_action=1,confirmed_on=excluded.confirmed_on,service_ref=excluded.service_ref`)
+        .run(id, at, on, serviceRef);
+    },
+    correctServiceDate(assetId: string, ref: string, on: string): void {
+      db.prepare('UPDATE occurrence_service_evidence SET on_date=? WHERE asset_id=? AND evidence_ref=?').run(on, assetId, ref);
+      db.prepare(`UPDATE occurrence_completion_evidence SET confirmed_on=? WHERE service_ref=? AND occurrence_id IN (
+        SELECT id FROM asset_occurrences WHERE subject_kind='asset' AND asset_id=?
+      )`).run(on, ref, assetId);
     },
     recordService(input: { id: string; asset_id: string; rule_id: string; on: string; evidence_ref: string; at: number }): void {
       db.prepare('INSERT OR IGNORE INTO occurrence_service_evidence(id,asset_id,rule_id,on_date,evidence_ref,at) VALUES(?,?,?,?,?,?)')

@@ -49,8 +49,7 @@ export type RpcRequest<R, M extends keyof R> =
 export type RpcResponse<R, M extends keyof R> =
   R[M] extends RpcMethodSpec<infer _Req, infer Res> ? Res : never;
 
-/** Per-call options. Applies uniformly across transports — each client
- *  honours what it can (WS honours `timeout`; HTTPS honours all three). */
+/** Per-call options. Each transport honors the options it supports. */
 export interface RpcCallOptions {
   /** Override the default timeout for this single call, in ms. */
   timeout?: number;
@@ -58,6 +57,8 @@ export interface RpcCallOptions {
   signal?: AbortSignal;
   /** Free-form tag surfaced to middleware (logs, telemetry). */
   tag?: string;
+  /** Webclient sends immediately or returns an error. The caller owns retry. */
+  replay?: false;
 }
 
 /** Typed dispatch function. A `Conn<R>` can call any method in `R` with

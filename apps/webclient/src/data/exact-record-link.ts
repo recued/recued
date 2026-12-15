@@ -29,6 +29,7 @@ export const parseRecordLinkQuery = (query: string, clientHref: string): RecordL
   if (!target || ('id' in target ? target.id.length > 2048 : target.collectionSlug.length > 2048 || target.recordId.length > 2048)) return invalid;
   return { kind: 'link', target };
 };
+export const procedureRecordIdentity = (noteId: string, approvalId: string): string => JSON.stringify(['procedure', noteId, approvalId]);
 export const assetRecordIdentity = (id: string, createdAt: number): string => JSON.stringify(['asset', id, createdAt]);
 
 export const exactRecordNoun = (target: RecordLinkTarget) => target.tab === 'mail' ? 'email' : target.tab === 'calendar' ? 'event' : target.tab;
@@ -38,6 +39,14 @@ export const exactRecordNoun = (target: RecordLinkTarget) => target.tab === 'mai
 export const readExactRecordLink = async (target: RecordLinkTarget, readers: WorkLinkPreviewReaders, clientHref: string, onPreview?: (result: Extract<WorkLinkPreviewResult, { state: 'ready' }>) => void): Promise<Exclude<ExactRecordLinkState, { state: 'loading' | 'error' | 'invalid' }>> => {
   let identity: string | undefined, canonical = target, merged = false, routeAliases: string[] | undefined;
   const result = await readWorkLinkPreview(target, {
+    ...(readers.procedure ? { procedure: async (args: Parameters<NonNullable<WorkLinkPreviewReaders['procedure']>>[0]) => {
+      const review = await readers.procedure!(args);
+      const approval = review.approval;
+      if (approval?.state === 'current' && review.current_approval_id === approval.approval_id) {
+        identity = procedureRecordIdentity(approval.note_id, approval.approval_id);
+      }
+      return review;
+    } } : {}),
     ...(readers.asset ? { asset: async (id: string) => {
       const asset = await readers.asset!(id);
       if (asset && Number.isSafeInteger(asset.created_at) && asset.created_at >= 0) identity = assetRecordIdentity(asset.id, asset.created_at);
@@ -64,6 +73,7 @@ export const readExactRecordLink = async (target: RecordLinkTarget, readers: Wor
     } } : {}),
   });
   if (result.state !== 'ready') return result;
+  if (target.tab === 'procedure' && !identity) return { state: 'missing', message: 'Review the current procedure before adding it.' };
   if (merged) return { state: 'missing', message: 'This contact has been merged. Find the current contact by name.' };
   const href = recordLink(clientHref, canonical.hash);
   if (!identity || !href) throw new Error('Record identity could not be checked.');

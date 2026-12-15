@@ -1309,6 +1309,13 @@ export const isJsonMediaType = (contentType: string): boolean => {
     || /^application\/[a-z0-9!#$&^_.-]+\+json$/.test(mediaType);
 };
 
+/** RFC 9110 §15.3.5 / §15.3.6 — a 204 (No Content) or 205 (Reset Content) carries no content, whatever its
+ *  content type says, so its body is never parsed: its value is the empty text (`''`), as for a 204 naming no
+ *  content type. ⛔ Parsed, a vendor sending `Content-Type: application/json` with its 204 failed as malformed JSON:
+ *  a call that succeeded read as one that failed, and a read whose "no such record" is a 204 (Zoho CRM's) could
+ *  never be read as gone. */
+const NO_CONTENT_STATUSES: ReadonlySet<number> = new Set([204, 205]);
+
 const parseResponseBody = async (
   response: Response,
   slug: string,
@@ -1318,7 +1325,7 @@ const parseResponseBody = async (
   let text: string;
   let byteLength: number;
   ({ text, byteLength } = await readBoundedResponseText(response));
-  if (isJsonMediaType(contentType)) {
+  if (isJsonMediaType(contentType) && !NO_CONTENT_STATUSES.has(response.status)) {
     try {
       const value = JSON.parse(
         stringifyUnsafeIntegers ? stringifyUnsafeJsonIntegers(text) : text,

@@ -58,6 +58,9 @@ import {
   validateVisitorReceiptConfig,
   type VisitorReceiptConfig,
 } from './visitor-receipt-config.js';
+import { isAssetDate } from './assets.js';
+import { isMailboxAddress } from './contact-identity.js';
+import { isWorkingDayCalendarId } from './schedule-working-days.js';
 
 // ────────────────────────────────────────────────────────────────
 // Closed-list bound constants
@@ -133,6 +136,14 @@ export interface SchedulingLinkExplicitWindow {
   readonly end_minute: number;
 }
 
+/** One calendar date in the booking link's zone, with replacement hours or a closure. */
+export interface SchedulingLinkSpecialHours {
+  readonly date: string;
+  readonly hours: Omit<SchedulingLinkExplicitWindow, 'day_of_week'> | null;
+}
+
+export const SCHEDULING_LINK_SPECIAL_HOURS_MAX = 366;
+
 /** Spec § A.5.2 line 601-608 — recurring availability declaration. The
  *  config carries EITHER a Standing Instructions ref (D-145 PB10 row;
  *  evaluated at engine-side reactive trigger time) OR a list of
@@ -147,6 +158,7 @@ export interface SchedulingLinkExplicitWindow {
 export interface SchedulingLinkAvailableWindowDefinition {
   readonly standing_instructions_ref?: string;
   readonly explicit_windows?: ReadonlyArray<SchedulingLinkExplicitWindow>;
+  readonly special_hours?: ReadonlyArray<SchedulingLinkSpecialHours>;
   /** IANA tz identifier (e.g. `'America/New_York'`). Required — the
    *  validator hard-fails on missing tz; the slot picker emits both
    *  the configured tz + the visitor's auto-detected tz client-side. */
@@ -198,6 +210,66 @@ export interface SchedulingLinkOnBookingConfig {
   // parallel vocabulary. The validator REFUSES a stale key.
 }
 
+export interface OutlookBookingCalendarRef {
+  readonly slug: string;
+  readonly incarnation: string;
+  readonly calendar_id: string;
+}
+
+export interface OutlookBookingCalendarOption extends OutlookBookingCalendarRef {
+  readonly name: string;
+  readonly available: boolean;
+}
+
+export const outlookBookingCalendarKey = ({ slug, incarnation, calendar_id }: OutlookBookingCalendarRef): string =>
+  JSON.stringify({ slug, incarnation, calendar_id });
+
+export const isOutlookBookingCalendarRef = (value: unknown): value is OutlookBookingCalendarRef => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { slug, incarnation, calendar_id } = value as Record<string, unknown>;
+  const identifier = (part: unknown, limit: number): boolean =>
+    typeof part === 'string' && part.trim().length > 0 && part.length <= limit && !/[\u0000-\u001f\u007f]/u.test(part);
+  return Object.keys(value).length === 3
+    && identifier(slug, 256) && identifier(incarnation, 256) && identifier(calendar_id, 4096);
+};
+
+/** A user-approved recipient and Outlook calendar for one teammate. */
+export interface SchedulingLinkHost {
+  readonly name: string;
+  readonly email: string;
+  readonly calendar: OutlookBookingCalendarRef;
+}
+
+export interface SchedulingLinkTeam {
+  readonly hosts: readonly SchedulingLinkHost[];
+  readonly sender_mail_instance: string;
+}
+
+export const SCHEDULING_LINK_TEAM_MAX_HOSTS = 8;
+
+export const isSchedulingLinkTeam = (value: unknown): value is SchedulingLinkTeam => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { hosts, sender_mail_instance } = value as Partial<SchedulingLinkTeam>;
+  if (Object.keys(value).length !== 2 || typeof sender_mail_instance !== 'string'
+    || !sender_mail_instance.trim() || sender_mail_instance.length > SCHEDULING_LINK_NOTIFY_VISITOR_SENDER_MAX
+    || /[\u0000-\u001f\u007f]/u.test(sender_mail_instance)
+    || !Array.isArray(hosts) || !hosts.length || hosts.length > SCHEDULING_LINK_TEAM_MAX_HOSTS) return false;
+  const emails = new Set<string>();
+  const calendars = new Set<string>();
+  for (const host of hosts) {
+    if (!host || typeof host !== 'object' || Object.keys(host).length !== 3
+      || typeof host.name !== 'string' || !host.name.trim() || host.name.length > 120 || /[\u0000-\u001f\u007f]/u.test(host.name)
+      || typeof host.email !== 'string' || !isMailboxAddress(host.email)
+      || !isOutlookBookingCalendarRef(host.calendar)) return false;
+    const email = host.email.toLowerCase();
+    const calendar = outlookBookingCalendarKey(host.calendar);
+    if (emails.has(email) || calendars.has(calendar)) return false;
+    emails.add(email);
+    calendars.add(calendar);
+  }
+  return true;
+};
+
 /** Singleton-config blob persisted in the registry row's `metadata_blob`.
  *  Read at every page render + POST /book; write only via
  *  `reception.endpoint.create` / future update rpcs. */
@@ -216,6 +288,15 @@ export interface SchedulingLinkConfig {
   readonly duration_options_minutes: ReadonlyArray<number>;
   /** Window definition — driven by Standing Instructions OR explicit. */
   readonly available_window_definition: SchedulingLinkAvailableWindowDefinition;
+  /** When enabled, slots overlapping the owner's local Recued calendar are unavailable. */
+  readonly check_local_calendar?: boolean;
+  /** Dates from this shared calendar are closed in the booking link's zone. */
+  readonly closure_calendar_id?: string;
+  /** Block overlapping confirmed bookings from this link. */
+  readonly one_booking_at_a_time?: boolean;
+  /** Use this connected Outlook calendar's synced availability. */
+  readonly outlook_calendar?: OutlookBookingCalendarRef;
+  readonly team?: SchedulingLinkTeam;
   /** Per-field visitor input requirements (rebuilt from closed shape
    *  at packet build time per `redacted-packets.ts`). */
   readonly required_visitor_fields: SchedulingLinkVisitorFieldRequirements;
@@ -236,6 +317,8 @@ export interface SchedulingLinkConfig {
    *  is `after_event`: the slot's own end IS the lifecycle, so no other anchor
    *  applies (`VISITOR_LOOKUP_MODES_PERMITTED_PER_RECORD_KIND`). */
   readonly visitor_lookup?: VisitorLookupConfig;
+  /** Existing Reception intake form offered privately for each confirmed booking. */
+  readonly pre_appointment_form_id?: string;
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -254,6 +337,12 @@ export type SchedulingLinkConfigValidationCode =
   | 'duration_option_too_many'
   | 'window_definition_empty'
   | 'explicit_window_invalid'
+  | 'special_hours_invalid'
+  | 'closure_calendar_invalid'
+  | 'local_calendar_check_invalid'
+  | 'one_booking_at_a_time_invalid'
+  | 'outlook_calendar_invalid'
+  | 'booking_team_invalid'
   | 'visitor_fields_invalid'
   | 'min_advance_notice_out_of_range'
   | 'max_lead_time_out_of_range'
@@ -265,6 +354,7 @@ export type SchedulingLinkConfigValidationCode =
   | 'visitor_receipt_invalid'
   // D-240 — the viewback config failed its own validator.
   | 'visitor_lookup_invalid'
+  | 'pre_appointment_form_invalid'
   | 'config_shape_invalid';
 
 export interface SchedulingLinkConfigValidationFailure {
@@ -288,15 +378,30 @@ const isFiniteIntegerInRange = (
 ): v is number =>
   typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
 
-const isExplicitWindow = (v: unknown): v is SchedulingLinkExplicitWindow => {
+const isDayHours = (v: unknown): v is Omit<SchedulingLinkExplicitWindow, 'day_of_week'> => {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
   const r = v as Record<string, unknown>;
   return (
-    isFiniteIntegerInRange(r.day_of_week, 0, 6) &&
     isFiniteIntegerInRange(r.start_minute, 0, 1440) &&
     isFiniteIntegerInRange(r.end_minute, 0, 1440) &&
-    (r.start_minute as number) < (r.end_minute as number)
+    r.start_minute < r.end_minute
   );
+};
+
+const isExplicitWindow = (v: unknown): v is SchedulingLinkExplicitWindow =>
+  isDayHours(v) && 'day_of_week' in v && isFiniteIntegerInRange(v.day_of_week, 0, 6);
+
+/** Validate and canonicalize an owner's list before comparing or storing it. */
+export const parseSchedulingLinkSpecialHours = (value: unknown): SchedulingLinkSpecialHours[] | null => {
+  if (!Array.isArray(value) || value.length > SCHEDULING_LINK_SPECIAL_HOURS_MAX) return null;
+  const dates = new Map<string, SchedulingLinkSpecialHours>();
+  for (const row of value) {
+    if (row === null || typeof row !== 'object' || Array.isArray(row)) return null;
+    const { date, hours } = row as Record<string, unknown>;
+    if (!isAssetDate(date) || dates.has(date) || (hours !== null && !isDayHours(hours))) return null;
+    dates.set(date, { date, hours: hours === null ? null : { start_minute: hours.start_minute, end_minute: hours.end_minute } });
+  }
+  return [...dates.values()].sort((a, b) => a.date.localeCompare(b.date));
 };
 
 /** Codex review fold (P2 #2, 2026-05-13) — per-field allowed value
@@ -429,6 +534,26 @@ export const validateSchedulingLinkConfig = (
     }
   }
 
+  if (c.check_local_calendar !== undefined && typeof c.check_local_calendar !== 'boolean') {
+    failures.push({
+      code: 'local_calendar_check_invalid',
+      detail: 'check_local_calendar must be a boolean when present',
+    });
+  }
+  if (c.closure_calendar_id !== undefined && !isWorkingDayCalendarId(c.closure_calendar_id)) {
+    failures.push({ code: 'closure_calendar_invalid', detail: 'Choose a saved closure calendar.' });
+  }
+  if (c.one_booking_at_a_time !== undefined && typeof c.one_booking_at_a_time !== 'boolean') {
+    failures.push({ code: 'one_booking_at_a_time_invalid', detail: 'one_booking_at_a_time must be a boolean when present' });
+  }
+  if (c.outlook_calendar !== undefined && !isOutlookBookingCalendarRef(c.outlook_calendar)) {
+    failures.push({ code: 'outlook_calendar_invalid', detail: 'Choose a connected Outlook calendar.' });
+  }
+
+  if (c.team !== undefined && !isSchedulingLinkTeam(c.team)) {
+    failures.push({ code: 'booking_team_invalid', detail: 'Give each teammate a distinct connected Outlook calendar and email, and choose a booking mailbox.' });
+  }
+
   // window definition
   if (
     c.available_window_definition === null ||
@@ -480,6 +605,9 @@ export const validateSchedulingLinkConfig = (
           }
         }
       }
+    }
+    if (w.special_hours !== undefined && parseSchedulingLinkSpecialHours(w.special_hours) === null) {
+      failures.push({ code: 'special_hours_invalid', detail: 'Choose one entry per date and set the end time after the start time.' });
     }
   }
 
@@ -586,6 +714,11 @@ export const validateSchedulingLinkConfig = (
           + 'booking approval always requires an owner action. Remove the field.',
       });
     }
+  }
+
+  if (c.pre_appointment_form_id !== undefined
+    && (typeof c.pre_appointment_form_id !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(c.pre_appointment_form_id))) {
+    failures.push({ code: 'pre_appointment_form_invalid', detail: 'Choose an existing Reception intake form.' });
   }
 
   // visitor_receipt — D-149 § A.20.3. Optional per-endpoint receipt

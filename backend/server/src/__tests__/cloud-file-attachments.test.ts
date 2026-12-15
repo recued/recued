@@ -6,7 +6,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
-import { isReservedLocalRpc, type ChatMessageAttachment } from '@recued/contracts';
+import { CONNECTED_PDF_TURN_KEY, isReservedLocalRpc, type ChatDispatchContext, type ChatMessageAttachment } from '@recued/contracts';
 import { createInboundFileCollection } from '../collections/file/inbound-file-collection.js';
 import type { RemoteFileReadDeps } from '../collections/file/remote-file-byte-resolver.js';
 import type { FileFetch } from '../file-source-adapters/index.js';
@@ -17,6 +17,14 @@ import { createConnectionStore } from '../storage/connection-store.js';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
 import { createFileMetaStore, ensureFileMetaSchema, buildFileMetaSnapshot } from '../storage/file-meta-store.js';
 import { wireFileSourceBoot } from '../file-source-boot.js';
+import { createCloudFileSelections } from '../cloud-file-attachments.js';
+import { createDocumentReadHandler } from '../document-read-tool.js';
+import type { ChatToolHandlerDeps } from '../chat-tool-handlers.js';
+import { assertPreviewConversionInput, recordPreviewConversionRead } from '../file-preview-conversion-guard.js';
+import { createManifestRegistry } from '../manifest-loader.js';
+import { takeResumedRunFinisher } from '../resumed-run-finishers.js';
+import { stampExecuteResponseAuditRun, type ExecuteRequest, type ExecuteResponse } from '../types.js';
+import { resolveRemoteFileBytes } from '../collections/file/remote-file-byte-resolver.js';
 import { makeFileReadRpcHandlers } from '../file-read-rpc-handler.js';
 import { remoteFileRecordId } from '../file-view-resolver.js';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
@@ -26,7 +34,8 @@ import type { WsClient } from '../ws-server.js';
 
 const close: Array<() => void> = [];
 afterEach(() => { for (const cleanup of close.splice(0).reverse()) cleanup(); });
-const client = { instance_id: 'paired' } as WsClient;
+const client: WsClient = { ws: null, realm: 'local', client_kind: 'webclient', instance_id: 'paired',
+  client_token_id: 'paired-token', display_name: 'Owner', connected_at: 0 };
 const scope = 'google.work.file';
 const fixture = () => {
   const dir = mkdtempSync(join(tmpdir(), 'cloud-file-attachments-')); const db = new Database(':memory:');
@@ -55,11 +64,82 @@ const fixture = () => {
   const request = async () => { const selected = await select(); return { record_id: selected.record_id,
     selection_revision: selected.selection_revision, import_id: randomUUID() }; };
   const importFile = async () => handlers['data.file.attachments.import'](await request(), client);
-  return { dir, db, meta, files, blobs, connections, sources, fetchImpl, resolveConnection, remote, handlers, makeHandlers,
+  return { dir, db, meta, files, blobs, registry, connections, sources, fetchImpl, resolveConnection, remote, handlers, makeHandlers,
     add, enroll, select, request, importFile, revoke: () => { granted = false; } };
 };
 
+const connectedReader = async (f: ReturnType<typeof fixture>, held = false) => {
+  const selected = await f.select();
+  const selections = createCloudFileSelections({ db: f.db, sources: f.sources, connections: f.connections }, () => f.remote);
+  const selectConnectedPdf = vi.fn((record_id: string) => selections.get({ record_id }));
+  const manifests = createManifestRegistry('/nonexistent');
+  manifests.register({ slug: 'test-pdftotext', name: 'PDFToText', author: 'recued-core', version: 1,
+    kind: 'connection', category: 'data', risk_tier: 'read', description: 'Read PDF text', input: {}, output: {},
+    operations: { 'pdf.to_text': { operation_id: 'pdf.to_text', description: 'Read', risk_tier: 'read' } } } as never);
+  const complete = async (request: ExecuteRequest): Promise<ExecuteResponse> => {
+    const recipe = request.recipe as { recipe_id: string };
+    const source = String(request.config?.source);
+    const limit = assertPreviewConversionInput(recipe.recipe_id, source);
+    const { bytes } = await resolveRemoteFileBytes({ ...f.remote, maxBytes: limit }, source);
+    recordPreviewConversionRead(recipe.recipe_id, source, createHash('sha256').update(bytes).digest('hex'), bytes);
+    return { recipe_id: recipe.recipe_id, recipe_hash: 'fixture', success: true, steps: [], errors: [], duration_ms: 1,
+      output: { render: [{ type: 'summary', data: { bytes_b64: Buffer.from('Effective December 15, 2026.').toString('base64') } }], sidebar: [] } };
+  };
+  const execute = vi.fn(async (request: ExecuteRequest): Promise<ExecuteResponse> => held
+    ? stampExecuteResponseAuditRun({ recipe_id: (request.recipe as { recipe_id: string }).recipe_id, recipe_hash: 'held',
+      success: false, awaiting_approval: true, output: { render: [], sidebar: [] }, steps: [], errors: [], duration_ms: 1 }, 'connected-pdf-held')
+    : complete(request));
+  const read = createDocumentReadHandler({
+    getExecutorConfig: () => ({ manifests }) as ReturnType<ChatToolHandlerDeps['getExecutorConfig']>,
+    documentPacks: () => [{ segments: ['pdftotext'], value: { publisher: 'recued-core', ingredient_ids: ['test-pdftotext'] } }],
+    getCollectionRegistry: () => f.registry, selectConnectedPdf, getExecuteRecipe: () => execute,
+  });
+  const ctx: ChatDispatchContext = { channel: 'internal_function_call', session_id: 'chat', turn_id: 'turn',
+    execution_source: { channel: 'chat', actor: 'user_self', chat_session_id: 'chat', user_id: 'local' },
+    turn_state: new Map([[CONNECTED_PDF_TURN_KEY, { recordId: selected.record_id, selectionRevision: selected.selection_revision, name: selected.filename }]]),
+  };
+  return { read, ctx, execute, complete, selectConnectedPdf, args: { file_ref: selected.record_id } };
+};
+
 describe('connected cloud attachments', () => {
+  it('checks the owner’s exact PDF selection before reading and rechecks it after the download', async () => {
+    const f = fixture();
+    const r = await connectedReader(f);
+    await r.read(r.args, { ...r.ctx, turn_state: new Map() });
+    await r.read({ file_ref: remoteFileRecordId(scope, 'other') }, r.ctx);
+    await r.read(r.args, { ...r.ctx, channel: 'mcp_wire' });
+    expect(r.selectConnectedPdf).not.toHaveBeenCalled();
+
+    f.fetchImpl.mockImplementationOnce(async () => {
+      f.add('one', 'Changed during extraction.pdf', { revision: 'v2' });
+      return new Response('%PDF-cloud', { headers: { 'Content-Type': 'application/pdf' } });
+    });
+    const stale = await r.read(r.args, r.ctx);
+    expect(stale).toMatchObject({ result: { status: 'unavailable' } });
+    expect(stale).not.toHaveProperty('source_citations');
+    expect(f.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(f.files.totalBytes()).toBe(0);
+    await r.read(r.args, r.ctx);
+    expect(r.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses to fetch the PDF when access is revoked while its approval is waiting', async () => {
+    const f = fixture();
+    const r = await connectedReader(f, true);
+    const awaiting = await r.read(r.args, r.ctx);
+    expect(awaiting).toMatchObject({ run_id: 'connected-pdf-held', run_held: { kind: 'approval' } });
+    const finisher = takeResumedRunFinisher('connected-pdf-held')!;
+    const request = r.execute.mock.calls[0]![0];
+    f.revoke();
+    try {
+      await expect(r.complete(request)).rejects.toThrow('connected PDF selection changed');
+      expect(f.fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      await finisher.finish({ recipe_id: 'held', recipe_hash: 'held', success: false, steps: [], errors: [], duration_ms: 1,
+        output: { render: [], sidebar: [] } });
+    }
+  });
+
   it('exposes a migration entry only for an authored OAuth file API service', async () => {
     const f = fixture(); const row = f.connections.get('api','work')!;
     f.connections.upsert({ ...row, config_json: JSON.stringify({ vendor: 'google', base_url: 'https://www.googleapis.com/drive/v3' }) });
@@ -313,6 +393,81 @@ describe('connected cloud attachments', () => {
     expect(conversation.files[0]!.cloud_capture).toBeUndefined();
     expect((await f.files.readBytes(conversation.files[0]!.file_id)).bytes.toString()).toBe('%PDF-retained-cloud-copy');
     expect(f.fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it('compares original bytes and saves only the reviewed copy into the same file history', async () => {
+    const f = fixture(), saved = await f.importFile();
+    const { file_id: record_id } = saved;
+    const lifecycle = f.files.attachmentLifecycle!;
+    const before = await f.handlers['data.file.usage']({ record_id }, client);
+    expect(before.can_check_original).toBe(true);
+    const revision = before.version_history!.revision;
+    const check = { action: 'check', record_id, revision } as const;
+    const update = f.handlers['data.file.attachments.cloud_update'];
+    expect(isReservedLocalRpc('data.file.attachments.cloud_update')).toBe(true);
+    await expect(update(check, { ...client, client_kind: 'bridge' })).rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(update(check, client)).resolves.toEqual({ state: 'current', record_id });
+    expect(lifecycle.preview(record_id).version_history!.older).toEqual([]);
+
+    f.add('one', 'Report.pdf', { revision: 'v2' });
+    const changed = '%PDF-reviewed-update';
+    f.fetchImpl.mockImplementationOnce(async () => new Response(changed, { headers: { 'Content-Type': 'application/pdf' } }));
+    const review = await update(check, client);
+    if (review.state !== 'review') throw new Error('Expected a different downloaded copy.');
+    const request = { action: 'preview', review_id: review.review_id } as const;
+    await expect(update(request, { ...client, client_token_id: 'other-paired-client' })).rejects.toMatchObject({ code: 'resource_changed' });
+    const preview = await update(request, client);
+    if (preview.state !== 'preview') throw new Error('Expected a preview of the staged bytes.');
+    expect(preview.preview.content?.bytes_b64).toBe(Buffer.from(changed).toString('base64'));
+    expect(lifecycle.preview(record_id).version_history!.revision).toBe(revision);
+
+    const save = { action: 'save', review_id: review.review_id } as const;
+    const [first, retry] = await Promise.all([update(save, client), f.makeHandlers()['data.file.attachments.cloud_update'](save, client)]);
+    expect(first).toMatchObject({ state: 'saved', record_id });
+    expect(retry).toEqual(first);
+    expect(await f.makeHandlers()['data.file.attachments.cloud_update'](save, client)).toEqual(first);
+    expect(f.fetchImpl).toHaveBeenCalledTimes(3);
+    const history = lifecycle.preview(record_id).version_history!;
+    expect(history.older).toHaveLength(1);
+    expect(history.older[0]?.content_hash).toBe(before.version_history!.current_content_hash);
+    const current = f.files.get(record_id)!;
+    expect(await f.blobs.get(current.hot_fields.content_hash)).toEqual(Buffer.from(changed));
+    expect(current.hot_fields.cloud_capture).toMatchObject({ remote_id: 'one', observed_revision: 'v2', content_hash: current.hot_fields.content_hash });
+    expect(f.files.list({ platform: 'file', slug: 'received' })).toHaveLength(1);
+  });
+
+  it.each(['library', 'connection', 'grant', 'discard'] as const)('refuses to save a staged update after %s changes', async change => {
+    const f = fixture(), saved = await f.importFile();
+    const record_id = saved.file_id;
+    const lifecycle = f.files.attachmentLifecycle!;
+    const before = lifecycle.preview(record_id);
+    const check = { action: 'check', record_id, revision: before.version_history!.revision } as const;
+    const update = f.handlers['data.file.attachments.cloud_update'];
+    f.fetchImpl.mockImplementationOnce(async () => new Response('%PDF-unsaved-update', { headers: { 'Content-Type': 'application/pdf' } }));
+    const review = await update(check, client);
+    if (review.state !== 'review') throw new Error('Expected a changed source file.');
+    if (change === 'library') await f.handlers['data.file.rename']({ record_id, revision: before.revision, filename: 'Renamed.pdf' }, client);
+    if (change === 'connection') f.connections.upsert({ ...f.connections.get('api', 'work')!, auth_ciphertext: 'replacement-secret' });
+    if (change === 'grant') f.revoke();
+    if (change === 'discard') await update({ action: 'discard', review_id: review.review_id }, client);
+    await expect(update({ action: 'save', review_id: review.review_id }, client))
+      .rejects.toMatchObject({ code: change === 'grant' ? 'remote_fetch_not_granted' : 'resource_changed' });
+    expect(f.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(lifecycle.preview(record_id).version_history!.older).toEqual([]);
+    expect(f.files.get(record_id)?.hot_fields.content_hash).toBe(before.version_history!.current_content_hash);
+  });
+
+  it('uses an earlier import receipt to verify its source and rejects a replaced connection before download', async () => {
+    const f = fixture(), saved = await f.importFile();
+    f.db.prepare('UPDATE file_cloud_imports SET connection_revision=NULL').run();
+    const history = f.files.attachmentLifecycle!.preview(saved.file_id).version_history!;
+    const check = { action: 'check', record_id: saved.file_id, revision: history.revision } as const;
+    const update = f.handlers['data.file.attachments.cloud_update'];
+    await expect(update(check, client)).resolves.toEqual({ state: 'current', record_id: saved.file_id });
+    f.connections.delete('api', 'work');
+    f.enroll();
+    await expect(update(check, client)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(f.fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it('does not resurrect a deleted copy when an import acknowledgement is retried', async () => {

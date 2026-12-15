@@ -59,8 +59,10 @@ import {
   type CalendarCollectionConfig,
 } from './calendar-collection.js';
 import {
+  calendarUpdateChanges,
   checkCalendarCreate,
   checkCalendarUpdate,
+  type CalendarUpdateCheck,
   defaultCalendarFor,
   handleCalendarCreate,
   handleCalendarDelete,
@@ -153,7 +155,8 @@ export interface CalendarStack {
    *  kernel slot: no recipe step reaches it. */
   writeChecks: {
     create(input: { slug: string }): void;
-    update(input: { slug: string; source_id: string; patch: Record<string, unknown> }): void;
+    /** 2026-12-07 — and what the update would change, with the event as it stands (`calendarUpdateChanges`). */
+    update(input: { slug: string; source_id: string; patch: Record<string, unknown> }): CalendarUpdateCheck;
   };
   /** D-336 (spec §48) — the calendar on an account that a chat create naming none goes on
    *  (`defaultCalendarFor`): its main one, or its only writable one. Throws the refusal. */
@@ -187,6 +190,7 @@ export interface CalendarStack {
  *  through to this builder; tests with no network inject
  *  in-memory doubles or skip the optional entries entirely. */
 export interface CalendarAdapterBundle {
+  readCalendarFeed?: CalendarEnrollDeps['readCalendarFeed'];
   managedOAuth?: import('../../managed-oauth-consumers.js').ManagedOAuthConsumers;
   /** LAZY accessor for the shared `CollectionRegistry`.
    *
@@ -316,7 +320,7 @@ export const composeCalendarStack = (
         config: () => buildCollectionConfig(row),
         ...(storage.auditLog ? { auditLog: storage.auditLog } : {}),
         ...(bundle.now ? { now: bundle.now } : {}),
-        ...(storage.onEventUpserted ? { onEventUpserted: storage.onEventUpserted } : {}),
+        ...(storage.onEventUpserted && provider.kind !== 'ics_feed' ? { onEventUpserted: storage.onEventUpserted } : {}),
         instances,
         log,
       });
@@ -456,6 +460,7 @@ export const composeCalendarStack = (
   };
 
   const enrollDeps: CalendarEnrollDeps = {
+    ...(bundle.readCalendarFeed ? { readCalendarFeed: bundle.readCalendarFeed } : {}),
     ...(bundle.managedOAuth ? { managedOAuth: bundle.managedOAuth } : {}),
     instances,
     adapters,
@@ -558,7 +563,12 @@ export const composeCalendarStack = (
     kernelDispatchers,
     writeChecks: {
       create: (input) => { checkCalendarCreate(dispatchDeps, input); },
-      update: (input) => { checkCalendarUpdate(dispatchDeps, input as Parameters<typeof checkCalendarUpdate>[1]); },
+      update: (input) => {
+        const { existing, patch } = checkCalendarUpdate(dispatchDeps, input as Parameters<typeof checkCalendarUpdate>[1]);
+        const { summary, start_at, end_at, is_all_day, marked_private } = existing.event;
+        return { changes: calendarUpdateChanges(existing.event, patch), event: { ...(summary !== undefined ? { summary } : {}), start_at, end_at,
+          ...(is_all_day !== undefined ? { is_all_day } : {}), ...(marked_private !== undefined ? { marked_private } : {}) } };
+      },
     },
     defaultCalendar: (input) => defaultCalendarFor(dispatchDeps, input),
     enrollDeps,

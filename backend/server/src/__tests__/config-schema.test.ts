@@ -1036,7 +1036,7 @@ describe('makeConfigHandlers — server.getLLMConfig api_key redaction (Slice B)
       undefined as never,
     );
     const res = await h['server.getLLMConfig'](undefined as never, undefined as never);
-    expect(res.supports).toEqual({ slot_provider_name: true, pool_entry_drafts: true });
+    expect(res.supports).toEqual({ slot_provider_name: true, pool_entry_drafts: true, mail_compose_model_slots: true });
     expect((res.config as { slot_1: Record<string, unknown> }).slot_1).toMatchObject({
       provider: 'openai-compatible', provider_name: 'Groq', has_key: true,
     });

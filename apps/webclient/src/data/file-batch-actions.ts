@@ -1,4 +1,4 @@
-import type { FileAttachmentSelection, FileLifecycleMutation, FileLifecyclePreview } from '@recued/contracts';
+import { FILE_RECIPE_BATCH_MAX, type FileAttachmentSelection, type FileLifecycleMutation, type FileLifecyclePreview } from '@recued/contracts';
 import { e } from '@recued/ui-shared';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 
@@ -22,6 +22,8 @@ export const createFileBatchActions = (deps: {
   ready: () => boolean;
   usage?: (input: { record_id: string }) => Promise<FileLifecyclePreview>;
   mutate?: (input: FileLifecycleMutation) => Promise<FileLifecyclePreview>;
+  share?: (files: FileAttachmentSelection[], current: () => boolean) => void;
+  recipe?: (files: FileAttachmentSelection[], current: () => boolean) => void;
   changed: () => void;
   confirmed: (id: string) => void;
 }) => {
@@ -33,6 +35,7 @@ export const createFileBatchActions = (deps: {
   let pending: Promise<void> = Promise.resolve();
   const enabled = (): boolean => !!deps.usage && !!deps.mutate;
   const current = (token: number): boolean => !disposed && token === sequence && deps.active();
+  const canShare = (): boolean => !!deps.share && selected.size >= 2 && !deps.archived();
   const paint = (focus?: string): void => { if (!disposed) { focusRequest = focus ?? null; deps.changed(); } };
   const prune = (): void => {
     if (phase !== 'selection' || !deps.ready()) return;
@@ -146,6 +149,17 @@ export const createFileBatchActions = (deps: {
     const key = value.slice(FILE_BATCH_ACTION.length);
     if (key === 'stop' && running) { stopping = true; paint(); }
     else if (key === 'review' && phase === 'selection' && !running) pending = review();
+    else if (key === 'recipe' && phase === 'selection' && deps.ready() && !running && !deps.archived()) {
+      prune();
+      const token = sequence;
+      if (selected.size > 0 && selected.size <= FILE_RECIPE_BATCH_MAX)
+        deps.recipe?.([...selected.values()], () => current(token) && !deps.archived());
+    }
+    else if (key === 'share' && phase === 'selection' && deps.ready() && !running) {
+      prune();
+      const token = sequence;
+      if (canShare()) deps.share?.([...selected.values()], () => current(token) && !deps.archived());
+    }
     else if (key === 'confirm' && phase === 'review' && !reviewing && !running) pending = run(false);
     else if (key === 'check' && phase === 'results' && !running) pending = run(true);
     else if (key === 'back' && !running) { sequence++; phase = 'selection'; results = []; reviewing = false; paint('review'); }
@@ -157,20 +171,25 @@ export const createFileBatchActions = (deps: {
     }
     return true;
   };
-  const render = (compact = false): string => {
+  const render = (): string => {
     if (!enabled()) return '';
     prune();
     if (phase === 'selection') {
       const shown = deps.files().length;
-      const limitHint = compact && shown > FILE_BATCH_LIMIT ? `Select up to ${FILE_BATCH_LIMIT} files per batch.` : undefined;
+      const limitHint = shown > FILE_BATCH_LIMIT ? `Select up to ${FILE_BATCH_LIMIT} files per batch.` : undefined;
       const selectShown = button('all', 'Select shown', !deps.ready() || !shown, false, limitHint);
-      if (compact && !selected.size && !error) return `<div class="file-batch-select-shown">${selectShown}</div>`;
+      if (!selected.size && !error) return `<div class="file-batch-select-shown">${selectShown}</div>`;
       const review = selected.size ? button('review', deps.archived() ? 'Review restore' : 'Review archive', !deps.ready(), true) : '';
-      return `<section class="file-batch${compact ? ' file-batch--compact' : ''}" aria-label="File selection">
+      const share = canShare() ? button('share', 'Share selected files', !deps.ready()) : '';
+      const recipeLimit = selected.size > FILE_RECIPE_BATCH_MAX ? `Choose up to ${FILE_RECIPE_BATCH_MAX} files for a recipe batch.` : '';
+      const recipe = deps.recipe && selected.size && !deps.archived()
+        ? button('recipe', 'Run recipe…', !deps.ready() || !!recipeLimit, false, recipeLimit || undefined)
+          + (recipeLimit ? `<p>${e(recipeLimit)}</p>` : '') : '';
+      return `<section class="file-batch file-batch--compact" aria-label="File selection">
         <div class="file-batch-heading"><strong role="status" aria-live="polite">${selected.size} file${selected.size === 1 ? '' : 's'} selected</strong>
           <div class="file-batch-buttons">${selectShown}${selected.size ? button('reset', 'Clear selection') : ''}</div></div>
-        ${compact ? (limitHint ? `<p>${e(limitHint)}</p>` : '') : `<p>Select from the files shown here. Up to ${FILE_BATCH_LIMIT} per batch.</p>`}
-        ${review}${error ? `<p role="alert">${e(error)}</p>` : ''}</section>`;
+        ${limitHint ? `<p>${e(limitHint)}</p>` : ''}
+        ${recipe}${share}${review}${error ? `<p role="alert">${e(error)}</p>` : ''}</section>`;
     }
     const ready = results.filter(row => row.state === 'ready').length;
     const confirmed = results.filter(row => row.state === 'confirmed').length;

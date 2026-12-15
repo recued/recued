@@ -27,7 +27,10 @@ export const createCustomerJobCloseoutService = (deps: {
   const reminders = (jobId: string) => {
     const signoffs = deps.db.prepare(`SELECT signoff_id FROM quote_signoffs WHERE ${customerJobRootSql()}=? ORDER BY signoff_id`)
       .all(jobId) as Array<{ signoff_id: string }>;
-    const ids = signoffs.map(row => row.signoff_id);const marks = ids.map(() => '?').join(',');
+    const ids = signoffs.map(row => row.signoff_id);
+    const balance = deps.signoffs.issuedBalanceTarget(jobId);
+    if (balance) ids.push(balance);
+    const marks = ids.map(() => '?').join(',');
     const rows: Array<{ kind: string;request_id: string;revision: number;due_at: number | null;settings_ciphertext: string;last_draft_reference: string | null }> = [];
     if (ids.length) for (const table of ['quote_signoff_reminders','quote_payment_reminders']) {
       if (jobArchiveTableExists(deps.db,table)) rows.push(...deps.db.prepare(`SELECT ? AS kind,signoff_id AS request_id,revision,due_at,settings_ciphertext,last_draft_reference FROM ${table} WHERE signoff_id IN (${marks}) ORDER BY signoff_id`).all(table,...ids) as typeof rows);

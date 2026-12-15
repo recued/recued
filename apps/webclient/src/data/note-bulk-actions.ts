@@ -45,6 +45,8 @@ export const createNoteBulkActions = (deps: {
   const selected = new Map<string, Note>();
   let review: Review | null = null, project: RefPicker.RefPickerSelection | null = null, contact: RefPicker.RefPickerSelection | null = null;
   let busy = false, disposed = false, sequence = 0, error = '';
+  let linkKind: 'project' | 'contact' | null = null;
+  const canLinkContact = Boolean(deps.contactGet && deps.contactList);
   let pending: Promise<void> = Promise.resolve();
   let focusRequest: { key: string; direct?: true } | null = null;
   const enabled = () => !!deps.get && !!deps.listSources && !!deps.update;
@@ -62,6 +64,7 @@ export const createNoteBulkActions = (deps: {
   const reset = () => {
     if (busy) return;
     sequence++; selected.clear(); review = null; error = ''; project = null; contact = null; focusRequest = null;
+    linkKind = null;
     projectPicker.reset(); contactPicker.reset();
   };
   const readTarget = async (kind: 'project' | 'contact', id: string, sources: readonly SourceRegistration[]): Promise<Target> => {
@@ -159,6 +162,7 @@ export const createNoteBulkActions = (deps: {
     const visible = rows(), reasons = new Map<string, string>();
     for (const note of visible) { const why = unavailable(note, deps.sources()); if (why) reasons.set(note.id, why); }
     if (!review && !busy && deps.ready()) for (const id of selected.keys()) if (!visible.some(n => n.id === id) || reasons.has(id)) selected.delete(id);
+    if (!selected.size && !review) linkKind = null;
     return { selected_ids: new Set(selected.keys()), unavailable: reasons, busy: busy || review !== null || !deps.ready() };
   };
   const toggle = (id: string, checked: boolean) => {
@@ -192,12 +196,34 @@ export const createNoteBulkActions = (deps: {
           ${button('back', 'Back to selection', busy)}${button('reset', 'Clear selection', busy)}</div>
       </section>`;
     }
-    return `<section class="note-bulk${count ? '' : ' note-bulk--idle'}" aria-label="Note selection" tabindex="-1" ${focusAttr('selection')}>
-      <div class="note-bulk-buttons"><strong role="status" aria-live="polite">${count} note${count === 1 ? '' : 's'} selected</strong>${button('all', 'Select shown', !deps.ready() || !rows().some(n => !unavailable(n, deps.sources())))}${count ? button('reset', 'Clear selection') : ''}</div>
-      <p>Choose up to ${NOTE_BULK_LIMIT} available notes from the loaded results.</p>
-      ${count ? `<div class="note-bulk-choices">
-        <fieldset><legend>Project links</legend>${projectPicker.render(project)}<div class="note-bulk-buttons">${button('project-add', 'Preview adding project', !project || !deps.ready())}${button('project-remove', 'Preview removing project', !project || !deps.ready())}</div></fieldset>
-        ${deps.contactGet && deps.contactList ? `<fieldset><legend>Contact links</legend>${contactPicker.render(contact)}<div class="note-bulk-buttons">${button('contact-add', 'Preview adding contact', !contact || !deps.ready())}${button('contact-remove', 'Preview removing contact', !contact || !deps.ready())}</div></fieldset>` : ''}</div>` : ''}
+    const kindButton = (kind: 'project' | 'contact', label: string) => `<button type="button"
+      class="data-button" data-action="note-bulk-link-${kind}" ${focusAttr(`link-${kind}`)}
+      aria-pressed="${linkKind === kind}">${label}</button>`;
+    const linkChoices = linkKind === null ? '' : `
+      ${canLinkContact ? `<div class="note-bulk-buttons note-bulk-link-kinds" role="group" aria-label="Link type">
+        ${kindButton('project', 'Project')}${kindButton('contact', 'Contact')}
+      </div>` : ''}
+      ${linkKind === 'project'
+        ? `${projectPicker.render(project)}<div class="note-bulk-buttons">
+            ${button('project-add', 'Preview adding project', !project || !deps.ready())}
+            ${button('project-remove', 'Preview removing project', !project || !deps.ready())}
+          </div>`
+        : `${contactPicker.render(contact)}<div class="note-bulk-buttons">
+            ${button('contact-add', 'Preview adding contact', !contact || !deps.ready())}
+            ${button('contact-remove', 'Preview removing contact', !contact || !deps.ready())}
+          </div>`}`;
+    return `<section class="note-bulk note-bulk--selection${count ? '' : ' note-bulk--idle'}"
+      aria-label="Note selection" tabindex="-1" ${focusAttr('selection')}>
+      <div class="note-bulk-buttons note-bulk-selection-actions">
+        <strong role="status" aria-live="polite">${count}<span class="note-bulk-count-kind"> note${count === 1 ? '' : 's'}</span> selected</strong>
+        ${button('all', 'Select shown', !deps.ready() || !rows().some(note => !unavailable(note, deps.sources())))}
+        ${count ? `<button type="button" class="data-button" data-action="note-bulk-links" ${focusAttr('links')}
+          aria-expanded="${linkKind !== null}" aria-controls="note-bulk-links">Link selected</button>
+          <button type="button" class="data-button" data-action="note-bulk-reset" ${focusAttr('reset')}
+            aria-label="Clear selection">Clear</button>` : ''}
+      </div>
+      ${count ? `<div class="note-bulk-choices" id="note-bulk-links"${linkKind === null ? ' hidden' : ''}>${linkChoices}</div>` : ''}
+      ${count >= NOTE_BULK_LIMIT ? `<p>Select up to ${NOTE_BULK_LIMIT} notes from the loaded results.</p>` : ''}
       ${error ? `<p role="alert">${e(error)}</p>` : ''}</section>`;
   };
   return { enabled, selection, render, toggle, reset,
@@ -210,6 +236,14 @@ export const createNoteBulkActions = (deps: {
       if (key === 'all' && !review && deps.ready()) {
         for (const note of rows()) if (!unavailable(note, deps.sources()) && selected.size < NOTE_BULK_LIMIT) selected.set(note.id, { ...note });
         if (selected.size) deps.begin(); paint();
+      } else if (key === 'links' && !review && selected.size > 0) {
+        linkKind = linkKind === null ? 'project' : null;
+        focusRequest = { key: 'links', direct: true };
+        paint();
+      } else if (!review && linkKind !== null && (key === 'link-project' || key === 'link-contact' && canLinkContact)) {
+        linkKind = key === 'link-project' ? 'project' : 'contact';
+        focusRequest = { key, direct: true };
+        paint();
       } else if (key === 'reset') { reset(); focusRequest = { key: 'all', direct: true }; paint(); }
       else if (key === 'back' && review) {
         sequence++; review = null; focusRequest = { key: 'selection', direct: true }; paint();
@@ -241,9 +275,14 @@ export const NOTE_BULK_STYLES = `
 .note-bulk :is(h3,p) { margin:0; overflow-wrap:anywhere; }
 .note-bulk p { color:var(--muted); font-size:13px; }
 .note-bulk .note-bulk-buttons { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-.note-bulk button { min-height:44px; }
-.note-bulk .note-bulk-choices { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; min-width:0; }
-.note-bulk fieldset { display:grid; gap:12px; min-width:0; border:1px solid var(--border); border-radius:8px; padding:12px; }
+.note-bulk button { min-height:var(--wc-control-h,44px); }
+.note-bulk--selection { gap:8px; margin:0; padding:0; border:0; }
+.note-bulk--selection .note-bulk-selection-actions { justify-content:flex-end; }
+.note-bulk-selection-actions > strong { margin-inline-end:auto; font-size:13px; }
+.note-bulk--idle .note-bulk-selection-actions > strong { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+.note-bulk-choices { display:grid; gap:8px; min-width:0; padding:10px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); }
+.note-bulk-choices[hidden] { display:none; }
+.note-bulk .note-bulk-link-kinds button[aria-pressed="true"] { color:var(--accent); border-color:var(--accent); }
 .note-bulk ul { list-style:none; display:grid; gap:12px; margin:0; padding:0; min-width:0; }
 .note-bulk li { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; padding-top:12px; border-top:1px solid var(--border); min-width:0; overflow-wrap:anywhere; }
 .note-bulk [role=alert],.note-bulk li[data-state=failed],.note-bulk li[data-state=skipped] { color:var(--danger); }
@@ -251,5 +290,9 @@ export const NOTE_BULK_STYLES = `
 .work-entity-note-select { display:flex; align-items:center; justify-content:center; min-width:44px; min-height:44px; padding:8px; box-sizing:border-box; }
 .work-entity-note-select input { width:20px; height:20px; accent-color:var(--accent); }
 .work-entity-note-select span { position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
-@media(max-width:600px) { .note-bulk .note-bulk-choices,.note-bulk li { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:600px) { .note-bulk li { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:420px) {
+  .note-bulk-selection-actions { --wc-pad-x:8px; }
+  .note-bulk-count-kind { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+}
 `;

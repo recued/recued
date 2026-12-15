@@ -27,6 +27,7 @@ import {
 
 import { ensureMemorySchema, getOrCreateRecipeInsight } from '../memory-schema.js';
 import { createRpcDispatcher } from '../rpc-dispatcher.js';
+import { createSQLiteCollection } from '../sqlite-collection.js';
 import type { WsClient } from '../ws-server.js';
 import {
   handleExecutionGet,
@@ -432,8 +433,16 @@ describe('D-174 execution.get', () => {
     // A Records write runs through no commit: this list is its only record on the run.
     expect(out.run.gateway.per_call_trace).toEqual([]);
     expect(out.run.preapproved).toEqual([
-      { preapproval_id: 'tpa_1', trigger_kind: 'webhook', op: 'recued-core.body-signals.daily_metric.batch', writes: 2 }]);
+      { preapproval_id: 'tpa_1', trigger_kind: 'webhook', op: 'recued-core.body-signals.daily_metric.batch', writes: 2, ended: false }]);
     expect((await handleExecutionGet(deps, { run_id: 'asked-run' })).run).not.toHaveProperty('preapproved');
+    // D-410 slice 4b — one the owner has turned off since says so; one whose row is gone says nothing either way.
+    deps.triggerPreapprovals = {
+      runWrites: () => [{ preapproval_id: 'tpa_off', op: 'a.b', uses: 1 }, { preapproval_id: 'tpa_lost', op: 'a.b', uses: 1 }],
+      get: (id: string) => (id === 'tpa_off' ? { trigger: { kind: 'webhook', ingress_id: 'whi_1' }, revoked_at: 900 } : undefined) as never,
+    };
+    expect((await handleExecutionGet(deps, { run_id: 'preapproved-records-run' })).run.preapproved).toEqual([
+      { preapproval_id: 'tpa_off', trigger_kind: 'webhook', op: 'a.b', writes: 1, ended: true },
+      { preapproval_id: 'tpa_lost', trigger_kind: 'unknown', op: 'a.b', writes: 1 }]);
     delete deps.triggerPreapprovals;
     expect((await handleExecutionGet(deps, { run_id: 'preapproved-records-run' })).run).not.toHaveProperty('preapproved');
   });
@@ -458,7 +467,8 @@ describe('D-174 execution.get', () => {
         caller: { kind: 'owner_chat' }, caller_name: 'your chats', recipe_id: 'add-note', this_run: true },
       { preapproval_id: 'cpa_always', trigger_kind: 'caller', op: 'notes.create', writes: 2,
         caller: { kind: 'ai_app', contract_id: 'k-claude' }, caller_name: 'Claude Desktop', recipe_id: 'add-note' },
-      { preapproval_id: 'tpa_1', trigger_kind: 'schedule', op: 'notes.create', writes: 1 },
+      // D-410 slice 4b — a trigger's says whether it is off since; a caller's ends by caller and recipe, never by id.
+      { preapproval_id: 'tpa_1', trigger_kind: 'schedule', op: 'notes.create', writes: 1, ended: false },
     ]);
     delete deps.triggerPreapprovals;
     delete deps.aiAppNameOf;
@@ -639,6 +649,19 @@ describe('D-174 execution.* slice posture', () => {
       'execution.list',
       'execution.search',
       'execution.get',
+      // D-410 ruling 22, step 3a — who let a chain's held actions through.
+      'execution.decisions.get',
+      // D-410 ruling 22, step 3c — Automation's Done.
+      'execution.done.list',
+      // D-410 ruling 23, step 23c — Needs you's stalled workflows, and Close.
+      'execution.workflows.stalled',
+      'execution.workflows.close',
+      'execution.workflows.replay',
+      'execution.workflows.get',
+      'execution.workflows.list',
+      'execution.keep',
+      'execution.approval.request_again',
+      'execution.retry.prepare',
       'execution.action.get',
       'execution.action.list',
     ]);
@@ -651,6 +674,37 @@ describe('D-174 execution.* slice posture', () => {
 
   it('drops the slice when deps are absent', () => {
     expect(makeExecutionFeedHandlers(undefined)).toBeUndefined();
+  });
+
+  it('keeps exact finished runs from the paired webclient and pages them independently of the recent history window', async () => {
+    const storedAudit = createAuditLogStore(createSQLiteCollection<AuditEntry>(db, 'audit_entries'));
+    await storedAudit.append(entry('retained-a', 100));
+    await storedAudit.append(entry('retained-b', 100));
+    await storedAudit.append(entry('waiting', 200, { commit_status: 'awaiting_peer' }));
+    const insert = db.prepare('INSERT INTO audit_entries (key, data) VALUES (?, ?)');
+    db.transaction(() => {
+      for (let i = 0; i < 501; i++) insert.run(`routine-${i}`, JSON.stringify(entry(`routine-${i}`, 1000 + i)));
+    })();
+    const owner = { ...ctx('webclient-1'), client_kind: 'webclient' as const };
+    const fixtureDeps = { ...deps, auditLog: storedAudit };
+    const handlers = makeExecutionFeedHandlers(fixtureDeps)!.handlers;
+    await expect(handlers['execution.keep']({ run_id: 'retained-a', keep: true }, { ...owner, client_kind: 'bridge' }))
+      .rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(handlers['execution.keep']({ run_id: 'waiting', keep: true }, owner)).rejects.toMatchObject({ code: 'conflict' });
+    await expect(handlers['execution.keep']({ run_id: 'missing', keep: true }, owner)).rejects.toMatchObject({ code: 'not_found' });
+    await handlers['execution.keep']({ run_id: 'retained-a', keep: true }, owner);
+    const kept = await handlers['execution.keep']({ run_id: 'retained-b', keep: true }, owner);
+    expect(await handlers['execution.keep']({ run_id: 'retained-b', keep: true }, owner)).toEqual(kept);
+
+    const reopened = makeExecutionFeedHandlers(fixtureDeps)!.handlers;
+    expect((await reopened['execution.get']({ run_id: 'retained-b' }, owner)).run.kept_at).toBe(kept.kept_at);
+    const first = await reopened['execution.list']({ kept_only: true, status: ['succeeded'], limit: 1 }, owner);
+    expect(first).toMatchObject({ can_keep_runs: true, runs: [{ run_id: 'retained-b' }], next_cursor: { last_run_id: 'retained-b' } });
+    await reopened['execution.keep']({ run_id: 'retained-b', keep: false }, owner);
+    const next = await reopened['execution.list']({ kept_only: true, limit: 1, cursor: first.next_cursor }, owner);
+    expect(next.runs.map(run => run.run_id)).toEqual(['retained-a']);
+    expect(next.next_cursor).toBeUndefined();
+    expect((await reopened['execution.get']({ run_id: 'retained-b' }, owner)).run.kept_at).toBeNull();
   });
 });
 

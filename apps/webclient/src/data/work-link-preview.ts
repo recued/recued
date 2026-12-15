@@ -1,11 +1,13 @@
-import { dueDayIso, isMentionOnlyEmail, type Asset, type ContactRecord, type WorkEntity, type WorkEntityGetRpcResponse, type CollectionRecord, type CollectionSourceFreshness } from '@recued/contracts';
+import { dueDayIso, isMentionOnlyEmail, type NoteProcedureReadRequest, type NoteProcedureReview, type Asset, type ContactRecord, type WorkEntity, type WorkEntityGetRpcResponse, type CollectionRecord, type CollectionSourceFreshness } from '@recued/contracts';
 import { bookingTimeLabel, bookingReaderWarning, commitmentDeadlineLabel, commitmentDirectionLabel, commitmentReaderWarning, commitmentStatusLabel, taskDeadlineLabel, taskReaderWarning } from '@recued/ui-shared/work-entity-page';
 import { sourceRecordLinkDetails } from './source-record-link.js';
 import type { WorkReaderLink } from './task-note-source.js';
 
-export type RecordLinkTarget = WorkReaderLink | { tab: 'asset'; id: string; hash: string };
+export type RecordLinkTarget = WorkReaderLink | { tab: 'asset'; id: string; hash: string }
+  | { tab: 'procedure'; id: string; approval_id: string; hash: string };
 
 export interface WorkLinkPreviewReaders {
+  procedure?: (input: NoteProcedureReadRequest) => Promise<NoteProcedureReview>;
   asset?: (id: string) => Promise<Pick<Asset, 'id' | 'name' | 'status' | 'created_at' | 'deleted_at' | 'sync_state'> | null>;
   source?: (args: { platform: 'mail' | 'calendar'; slug: string; record_id: string }) => Promise<{ record: CollectionRecord | null; source_freshness?: CollectionSourceFreshness }>;
   contact?: (id: string) => Promise<{ contact: ContactRecord | null }>;
@@ -28,6 +30,13 @@ const unconfirmed = (target: RecordLinkTarget) => new PreviewReadError('This lin
 /** Read the saved record only after Preview is requested. A preview is never
  * passed back as a confirmed record or permission to edit. */
 export const readWorkLinkPreview = async (target: RecordLinkTarget, readers: WorkLinkPreviewReaders, receivedAt?: number): Promise<WorkLinkPreviewResult> => {
+  if (target.tab === 'procedure') {
+    if (!readers.procedure) throw new PreviewReadError('Approved procedures are unavailable here.');
+    const { approval } = await readers.procedure({ note_id: target.id, approval_id: target.approval_id });
+    if (!approval || approval.note_id !== target.id || approval.approval_id !== target.approval_id) return unavailable(target);
+    return { state: 'ready', title: brief(approval.title, 240), details: [`Review by ${approval.review_on}`],
+      excerpt: brief(approval.body), ...(approval.state === 'current' ? {} : { warning: 'Open the note to review its procedure.' }) };
+  }
   if (target.tab === 'asset') {
     if (!readers.asset) throw new PreviewReadError('Yours asset previews are unavailable here.');
     const asset = await readers.asset(target.id);

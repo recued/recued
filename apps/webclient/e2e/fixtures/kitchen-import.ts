@@ -73,6 +73,16 @@ const trialRecipe = {
       { do: 'click', selector: 'button[type=submit]' }] } }],
   output: { render: [] },
 };
+const trialWithManySettings = {
+  ...trialRecipe,
+  variables: {
+    ...trialRecipe.variables,
+    section: { label: 'Shop section', type: 'text', default: 'Books' },
+    language: { label: 'Language', type: 'text', default: 'English' },
+    limit: { label: 'Results to show', type: 'number', default: 5 },
+    edition: { label: 'Book edition', type: 'text', default: 'Any edition' },
+  },
+};
 const trialAnswered = (): string => sessionStorage.getItem(TRIAL_ANSWER_KEY) ?? 'waiting';
 const trialCapture = () => {
   const answered = trialAnswered();
@@ -93,6 +103,21 @@ const trialAnswer = (method: string, args: unknown): FixtureAnswer => {
   }
   if (method === 'recipe.try') {
     sessionStorage.setItem(TRIAL_TRIES_KEY, JSON.stringify([...JSON.parse(sessionStorage.getItem(TRIAL_TRIES_KEY) ?? '[]') as unknown[], args]));
+    const failure = new URLSearchParams(location.search).get('trial_failure');
+    if (failure === 'ambiguous' || failure === 'check') {
+      const error = failure === 'ambiguous'
+        ? {
+          code: 'DOM_SELECTOR_NOT_FOUND',
+          message: 'The button “Search” names 8 elements on the page, including Search books, Search by subject, '
+            + 'Search related titles, and five more.',
+          details: { batch_progress: { total_steps: 3, failed_step: 3, completed_steps: [1, 2], effects: [] } },
+        }
+        : { code: 'DOM_CHECK_FAILED', message: 'The page did not show the expected confirmation.' };
+      return { result: trialResult({
+        success: false,
+        errors: [{ ...error, source: { recipe_id: trialRecipe.recipe_id, step_id: 'search', ingredient_slug: 'dom-act' } }],
+      }) };
+    }
     return { result: trialResult({ success: false, awaiting_approval: true, action_ref: TRIAL_ACTION_REF, capture: trialCapture() }) };
   }
   if (method === 'execution.action.get') {
@@ -154,7 +179,8 @@ const createKitchenHomeFixture = () => {
  *  the work shown in Kitchen. */
 export const createKitchenImportFixture = (mode: string | null) => {
   if (mode === 'home') return createKitchenHomeFixture();
-  let source = JSON.stringify(mode === 'pack' ? pack : mode === 'trial' ? trialRecipe : recipe, null, 2);
+  const trialDraft = mode === 'trial-many-settings' ? trialWithManySettings : mode === 'trial' ? trialRecipe : undefined;
+  let source = JSON.stringify(mode === 'pack' ? pack : trialDraft ?? recipe, null, 2);
   if (mode === 'crlf') source = source.replace(/\n/g, '\r\n');
   if (mode === 'invalid') source = '{"recipe_id":';
   let draftId = 'import-fixture';
@@ -192,7 +218,7 @@ export const createKitchenImportFixture = (mode: string | null) => {
   return async (method: string, args: unknown): Promise<FixtureAnswer> => {
     if (!mode) return undefined;
     if (mode === 'kitchen-pack') return kitchenPack(method, args);
-    if (mode === 'trial') { const answer = trialAnswer(method, args); if (answer !== undefined) return answer; }
+    if (trialDraft) { const answer = trialAnswer(method, args); if (answer !== undefined) return answer; }
     if (method === 'recipe.save') {
       const saved = (args as { recipe: RecipeDefinition }).recipe;
       return { result: { saved: true, recipe_id: saved.recipe_id, version: 1, name: saved.metadata.name } };

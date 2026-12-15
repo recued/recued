@@ -153,6 +153,8 @@ import { createWebhookIngressStore } from '../storage/webhook-ingress-store.js';
 import { createWebhookDeliveryStore } from '../storage/webhook-delivery-store.js';
 import { createWebhookConsumerStore } from '../storage/webhook-consumer-store.js';
 import { createConnectionStore } from '../storage/connection-store.js';
+import { createOwnerCheckPersonAskStore } from '../storage/owner-check-person-store.js';
+import { createOwnerCheckTestStore } from '../storage/owner-check-test-store.js';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 import { createChatTurnQueueStore } from '../storage/chat-turn-queue-store.js';
 import { createNoticeConversationOpener } from '../chat-notices.js';
@@ -170,10 +172,16 @@ import {
   webhookPrefixedPositiveDecimalRegistrationRemoteIdProfilePreset,
 } from '../webhook-shared-profile-parser-presets.js';
 import { webhookProfile } from '@recued/contracts';
+import { ownerCheckDefinitionHash, type OwnerCheck, type StoredOwnerCheckTest } from '@recued/contracts';
 import { createRuntimeConfigStore } from '@recued/config';
 import { createRecipeStore } from '../recipe-store.js';
 import { createDishStore } from '../dish-store.js';
 import { createDish, type DishHandlerDeps } from '../dish-handler.js';
+import { createWarehouseEventBus } from '@recued/warehouse-events';
+import { createMailWorkStore } from '../storage/mail-work-store.js';
+import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
+import type { AiAutomationAsksApproval } from '../ai-automation/asks-rpc-handler.js';
+import { createPayoutLedgerStore } from '../storage/payout-ledger-store.js';
 import { createSchedule, type ScheduleHandlerDeps } from '../schedule-handler.js';
 import { createScheduleStore } from '../schedule-store.js';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
@@ -298,6 +306,9 @@ const makeOptions = (
     draftStore: { tag: 'draft-store' },
     recipeStore: { tag: 'recipe-store' },
     hostnameRegistryStore: { tag: 'hostname-registry-store' },
+    // Always present in a real boot (`StorageContext.recordsStore` is required). Composing reads only
+    // `retainerLedger` from it (Billable Hours' retainers); every other use is a call made later.
+    recordsStore: { tag: 'records-store' },
     // Real, over no hostnames: every link reads `RECUED_PUBLIC_BASE_URL` live
     // through it, as in production.
     publicAddress: createPublicAddressService({
@@ -461,6 +472,123 @@ describe('composeListeners', () => {
       await result.server.close(); connections.upsert({ ...connections.get('api', 'work-api')!, enrolled_at: 3 });
       await vi.advanceTimersByTimeAsync(60_000); expect(events).toHaveLength(1);
     } finally { await result.server.close(); vi.useRealTimers(); }
+  });
+
+  it('D-410 slice 8 — a payout that read back different pauses the AI automation that made it and tells the owner', async () => {
+    const base = makeOptions();
+    const events: UiNotificationEvent[] = [];
+    const log = createAuditLogStore(createInMemoryCollection<AuditEntry>(), createInMemoryCollection<ActivityEntry>());
+    const block = createNotificationBlock({ askStore: createAskStore(createInMemoryCollection<PendingAsk>()),
+      settingsStore: createNotificationSettingsStore(createInMemoryCollection<NotificationSettings>()),
+      channels: [createUiChannel({ busSink: (event) => { events.push(event); } })] });
+    const dishDeps: DishHandlerDeps = { store: createDishStore(storageDb) };
+    const dish = createDish({ store: dishDeps.store }, { recipe_id: 'reply-desk' }).dish;
+    dishDeps.store.set({ ...dish, name: 'Front desk', ai_automation: { switched_over: true, grid: { preset: 'balanced' } } });
+    const ledger = createPayoutLedgerStore(storageDb);
+    const result = await composeListeners(makeOptions({ dishDeps,
+      storage: { ...base.storage, auditLog: log, payoutLedgerStore: ledger },
+      execution: { ...base.execution, notificationBlock: block } }));
+    try {
+      const payout_id = ledger.record({ operation_id: 'recued-core/stripe-connect-platform.stripe_api.post_transfers',
+        catalog_slug: 'stripe-connect-platform', connection: 'stripe', term: 'pay_out', amount_minor: '99999', currency: 'USD',
+        status: 'differs', differs: ['amount'], automation_id: dish.dish_id, actor: 'system', channel: 'reactive' });
+      expect(dishDeps.store.get(dish.dish_id)?.ai_automation).toMatchObject({ paused: true, paused_why: { payout_id } });
+      await vi.waitFor(() => { expect(events).toHaveLength(1); });
+      expect(events[0]).toMatchObject({ kind: 'notification.notify', message: expect.objectContaining({
+        title: 'Front desk is paused: a payout read back different', link_url: '#automation/reply-desk' }) });
+    } finally { await result.server.close(); }
+  });
+
+  it('D-410 slice 4a — hands the server an AI automation\'s asks: their case and kind, and the approval of every ask of one kind', async () => {
+    const base = makeOptions();
+    const block = createNotificationBlock({ askStore: createAskStore(createInMemoryCollection<PendingAsk>()),
+      settingsStore: createNotificationSettingsStore(createInMemoryCollection<NotificationSettings>()),
+      channels: [createUiChannel({ busSink: () => undefined })],
+      // Every channel ready, so the owner's own setting decides where asks go (slice 4b's What it does reads it).
+      readinessProbe: () => true });
+    ensureChatSchema(storageDb);
+    const store = createChatStore(storageDb);
+    const selfSignature = { server_kind: 'recued' as const, version: '1', instance_id: 'ask-kind-composition' };
+    const orchestrator = createChatOrchestrator({ chatStore: store, selfSignature,
+      registry: { list: () => [], listByTier: () => [], getByName: () => null,
+        dispatch: async () => ({ ok: true, result: {} }), subscribeRefresh: () => () => {} } });
+    const chatDeps: ChatRpcDeps = { store, orchestrator, selfSignature };
+    const key = new Uint8Array(32).fill(7);
+    const blobsRoot = mkdtempSync(join(tmpdir(), 'ask-kind-blobs-'));
+    // What the AI automation is composed with (`composeAiAutomation`): the vault key, the Chat, the mail work service's
+    // store and blobs, the warehouse's events, and the dishes the execution reads; and what an ask's case is read from:
+    // its checkpoint.
+    const composedWith = {
+      storage: { ...base.storage, mailWorkStore: createMailWorkStore(storageDb, createPreapprovalCodec(() => key)) },
+      app: { ...base.app, chatDeps, keys: { keyProvider: () => () => key, getSubDEK: () => key }, cacheBlobs: { root: blobsRoot },
+        warehouseBus: createWarehouseEventBus() },
+      execution: { ...base.execution, notificationBlock: block,
+        executeDeps: { ...base.execution.executeDeps, dishStore: createDishStore(storageDb), checkpointStore: { get: () => undefined },
+          // A recipe by its id, as the server's store reads it: an automation whose dish has no name is named by its recipe,
+          // and the Set up page has a line for each recipe that declares one (slice 4b), a kernel recipe's left out as the
+          // recipe list leaves it out.
+          recipeStore: { ...base.execution.executeDeps.recipeStore, ids: () => ['reply-desk', 'mail-log', 'kernel-desk'],
+            get: (recipe_id: string) => (recipe_id === 'reply-desk' || recipe_id === 'kernel-desk' ? {
+              recipe_id, version: 1, ttl: 60, variables: {}, prefetch_steps: [], steps: [],
+              metadata: {
+                name: recipe_id === 'reply-desk' ? 'Reply Desk' : 'Kernel desk', description: 'Answers customers.',
+                author: recipe_id === 'reply-desk' ? 'recued-core' : 'recued', ai_automation: { version: 1 },
+              },
+              output: { render: [], sidebar: [] },
+            } as never : null) } } },
+    };
+    type ServerConfig = {
+      aiAutomationAsks?: AiAutomationAsksApproval; historyDeps?: { findAskAiAutomation?: unknown; findHeldBatchCalls?: unknown };
+      aiAutomationCases?: {
+        whatItDoes(automation_id: string): Promise<import('@recued/contracts').AiAutomationWhatItDoes | null>;
+        setup(): Promise<import('@recued/contracts').AiAutomationSetup>;
+      };
+    };
+    const configOf = (): ServerConfig | undefined =>
+      (listenerMocks.createServerHandlerSet.mock.calls as unknown as Array<[ServerConfig]>).at(-1)?.[0];
+    const result = await composeListeners(makeOptions(composedWith));
+    try {
+      const config = configOf();
+      // Each pending ask is read for its case and kind (`notification.pending_asks`).
+      expect(typeof config?.historyDeps?.findAskAiAutomation).toBe('function');
+      // D-410 slice 10, part 3 — and a held batch's for each of its calls' cases.
+      expect(typeof config?.historyDeps?.findHeldBatchCalls).toBe('function');
+      // The approval, over the server's own block and the automation's own log: no ask waits, one the block never
+      // made is not approved, and no write is marked.
+      const approval = config?.aiAutomationAsks;
+      expect(approval).toBeDefined();
+      expect(await approval!.waitingAsks()).toEqual([]);
+      expect(await approval!.approve('ask-never-made')).not.toBe('answered');
+      expect(approval!.markApprovedTogether(['run-never-held'], approval!.groupId())).toBe(0);
+      // D-410 slice 4b — and an automation's What it does, read through what the server composes it with (§17.3): the
+      // catalogs installed (a lookup whose app is not says so, never that Recued could not read it) and the owner's
+      // notification settings (where its asks wait).
+      const dishStore = composedWith.execution.executeDeps.dishStore;
+      const desk = createDish({ store: dishStore }, { recipe_id: 'reply-desk' }).dish;
+      dishStore.set({ ...desk, ai_automation: { switched_over: true, grid: { preset: 'balanced' },
+        reach: { lookups: ['recued-core/shopify.order.search'] } } });
+      expect((await block.setNotificationChannelMode('email', { approval: true })).ok).toBe(true);
+      const what = await config?.aiAutomationCases?.whatItDoes(desk.dish_id);
+      const lineOf = (key: string) => what?.sections.flatMap((section) => section.lines).find((each) => each.key === key);
+      expect(lineOf('lookups_app')?.text).toBe('It may look up their Shopify orders, but Shopify is not installed, so it cannot.');
+      expect(lineOf('lookups_unread')).toBeUndefined();
+      expect(lineOf('asks')?.text).toBe('Its asks wait in Approvals and the tray, and reach you by email.');
+      expect(lineOf('asks')?.unreadable).toBeUndefined();
+      // …and its line on the Set up page, for each recipe the server's store holds that declares one, under its name; the
+      // kernel's has none.
+      const setup = await config?.aiAutomationCases?.setup();
+      expect(setup?.automations.map((line) => [line.recipe_id, line.automation_id, line.name, line.text])).toEqual([
+        ['reply-desk', desk.dish_id, 'Reply Desk', '“Reply Desk” is switched on, in rehearsal.'],
+      ]);
+    } finally {
+      await result.server.close();
+      rmSync(blobsRoot, { recursive: true, force: true });
+    }
+    // Without an AI automation the server is handed neither: the method answers that it is not served.
+    const bare = await composeListeners(makeOptions());
+    try {
+      expect(configOf()?.aiAutomationAsks).toBeUndefined();
+    } finally { await bare.server.close(); }
   });
 
   it('reads Chat receive health from the live supervisor and overrides it when paused or locked', async () => {
@@ -949,6 +1077,235 @@ describe('composeListeners', () => {
     // Closing waits for the answers in flight.
     expect(submitAnswer).toHaveBeenCalledTimes(1);
     expect(submitAnswer.mock.calls[0]![0]).toMatchObject({ ask_id: 'ask-deploy', option: 'approve', via: 'email' });
+  });
+
+  it('D-410 ruling 19 — the AI\'s advice on the owner\'s asks: published for the block, and the list reads that advisor', async () => {
+    const publishAskAdvisor = vi.fn();
+    const base = makeOptions();
+    const options = makeOptions({ execution: { ...base.execution, publishAskAdvisor,
+      executeDeps: { ...base.execution.executeDeps, checkpointStore: { get: async () => null, listByRun: async () => [] } } } as never });
+    const result = await composeListeners(options);
+    try {
+      expect(publishAskAdvisor).toHaveBeenCalledTimes(1);
+      const advisor = publishAskAdvisor.mock.calls[0]![0] as { onAsk: unknown; adviceOf: (ask: unknown) => unknown; decided: unknown };
+      expect(typeof advisor.onAsk).toBe('function');
+      expect(typeof advisor.decided).toBe('function');
+      const read = vi.spyOn(advisor, 'adviceOf');
+      const config = (listenerMocks.createServerHandlerSet.mock.calls as unknown as
+        Array<[{ historyDeps?: { askAdviceOf?: (ask: unknown) => unknown } }]>).at(-1)?.[0];
+      const ask = { ask_id: 'a1', handler_kind: 'gateway.preflight', handler_payload: { checkpoint_id: 'cp-none' } };
+      // An ask it has no advice for shows none, read from the very advisor the block was given.
+      expect(config?.historyDeps?.askAdviceOf?.(ask)).toBeNull();
+      expect(read).toHaveBeenCalledWith(ask);
+    } finally { await result.server.close(); }
+  });
+
+  it('D-410 ruling 16, part 5c-2 — a colleague\'s emailed reply answers their ask, and the owner\'s own address never does', async () => {
+    // ⛔ The funnel's unit tests hand it the colleague's asks and the owner's addresses themselves; this is the
+    // composition that must: the asks from storage, the owner's addresses from the mailboxes Recued reads.
+    const base = makeOptions(); const connections = createConnectionStore(storageDb);
+    connections.upsert({ kind: 'notification', name: 'email', subtype: 'email', display_name: 'email', auth_ciphertext: '',
+      config_json: JSON.stringify({ sender_mail_instance: 'alerts', default_recipient: 'owner@example.com' }), enrolled_at: 1, updated_at: 1 });
+    const mailboxes: Record<string, string> = { alerts: 'alerts@recued-owner.example', home: 'home@recued-owner.example' };
+    const asks = createOwnerCheckPersonAskStore(storageDb);
+    const hold = (action: string, from: string[]) => asks.hold({ ingredient_id: 'acme-payouts', operation_id: 'acme-payouts.payout.create',
+      connection_name: 'acme-payouts', check_id: 'boss', name: 'The boss\'s yes', from, within_hours: 24, action,
+      counterparty: ['acct_ana'], details: [], run_id: `run-${action}`, gated_step_id: 'pay', checkpoint_id: `cp-${action}` });
+    const boss = hold('one', ['boss@acme.test']);
+    // Named by a check written before the owner's own address was refused: still never the owner's answer.
+    const own = hold('two', ['home@recued-owner.example']);
+    // 2026-12-05 — a proven reply that names no answer is kept for the owner, through the same composition.
+    const unread = hold('three', ['boss@acme.test']);
+    const options = makeOptions({ app: { ...base.app, connectionStoreRef: connections },
+      storage: { ...base.storage, auditLog: { get: vi.fn(async () => null), append: vi.fn(async () => {}) } as never,
+        ownerCheckPersonAskStore: asks },
+      collection: { ...base.collection, collectionRegistry: {
+        get: (platform: string, slug: string) => (platform === 'mail' && mailboxes[slug] ? { accountEmail: mailboxes[slug] } : undefined),
+        list: () => Object.values(mailboxes).map((accountEmail) => ({ platform: 'mail', accountEmail })),
+      } },
+      execution: { ...base.execution, executeDeps: { ...base.execution.executeDeps, checkpointStore: { listByRun: async () => [] } } } });
+    const reply = (ask_id: string, from: string, domain: string, body_text = 'Approve'): [CanonicalMessage, MailUpsertContext] => [{
+      source_id: `reply-${ask_id}`, rfc_message_id: `<reply-${ask_id}@${domain}>`, from, to: [mailboxes.alerts!], cc: [],
+      subject: `Re: Your approval is needed: Pay out [#${ask_id}]`, thread_id: `thread-${ask_id}`, folder_or_label: 'INBOX',
+      direction: 'inbound', is_read: false, is_flagged: false, has_attachments: false, received_at: Date.now() - 60_000,
+      body_text,
+      headers: mailHeaderMap([['Authentication-Results', `mx.google.com; dkim=pass header.i=@${domain} header.s=s1; `
+        + `dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=${domain}`]]),
+    }, { slug: 'alerts', record_id: `alerts:${ask_id}`, account_email: mailboxes.alerts!, first_seen: true, backfill_complete: true,
+      backfill_days: 30, attachments: [] }];
+    const result = await composeListeners(options);
+    try {
+      const hook = (options.collection as unknown as { emailAnswerHook: { bind: ReturnType<typeof vi.fn> } })
+        .emailAnswerHook.bind.mock.calls[0]![0] as (msg: CanonicalMessage, ctx: MailUpsertContext) => void;
+      hook(...reply(boss.ask_id, 'The Boss <boss@acme.test>', 'acme.test'));
+      hook(...reply(own.ask_id, 'Me <home@recued-owner.example>', 'recued-owner.example'));
+      hook(...reply(unread.ask_id, 'The Boss <boss@acme.test>', 'acme.test', 'Approve it, thanks'));
+    } finally { await result.server.close(); }
+    expect(asks.get(boss.ask_id)).toMatchObject({ state: 'yes', answered_by: 'boss@acme.test' });
+    expect(asks.get(own.ask_id)?.state).toBe('pending');
+    expect(asks.get(own.ask_id)?.unread_reply).toBeUndefined();
+    expect(asks.get(unread.ask_id)).toMatchObject({ state: 'pending',
+      unread_reply: { by: 'boss@acme.test', text: 'Approve it, thanks' } });
+  });
+
+  describe('D-410 ruling 16, part 5c-3 — a colleague\'s yes, tested by a test ask', () => {
+    const BOSS: OwnerCheck = { ingredient_id: 'acme-payouts', operation_id: 'acme-payouts.payout.create', check_id: 'boss',
+      name: 'The boss\'s yes', terms_hash: 'h', source: { kind: 'person', from: ['boss@acme.test'], within_hours: 24 } };
+    type Composed = { ownerChecks?: {
+      personTests?: { start(check: OwnerCheck): Promise<StoredOwnerCheckTest> };
+      personWaits?: { store: { waiting(): Array<{ ask_id: string }> }; cancel(ask_id: string): Promise<{ cancelled: boolean }>;
+        remind?: (ask_id: string) => Promise<unknown>;
+        conversationOf?: (ask: { checkpoint_id: string }) => Promise<{ session_id?: string } | undefined> };
+    } };
+    const composedWith = (deliver?: (ask_id: string) => Promise<{ sent: number }>,
+      remind?: (ask_id: string) => Promise<{ reminded: true; sent: number }>,
+      tell?: (ask_id: string, reply?: { to: string; in_reply_to?: string }) => Promise<{ sent: number }>) => {
+      const base = makeOptions(); const connections = createConnectionStore(storageDb);
+      connections.upsert({ kind: 'notification', name: 'email', subtype: 'email', display_name: 'email', auth_ciphertext: '',
+        config_json: JSON.stringify({ sender_mail_instance: 'alerts', default_recipient: 'owner@example.com' }), enrolled_at: 1, updated_at: 1 });
+      const asks = createOwnerCheckPersonAskStore(storageDb);
+      const tests = createOwnerCheckTestStore(storageDb);
+      const executeDeps = base.execution.executeDeps as unknown as { executorConfig: Record<string, unknown> };
+      const options = makeOptions({
+        app: { ...base.app, connectionStoreRef: connections, contractStoreRef: createContractStore(storageDb, { now: () => 1 }) },
+        storage: { ...base.storage, auditLog: { get: vi.fn(async () => null), append: vi.fn(async () => {}),
+          logActivity: vi.fn(async () => {}) } as never, ownerCheckPersonAskStore: asks, ownerCheckTestStore: tests },
+        collection: { ...base.collection, collectionRegistry: {
+          get: (platform: string, slug: string) => (platform === 'mail' && slug === 'alerts' ? { accountEmail: 'alerts@recued-owner.example' } : undefined),
+          list: () => [{ platform: 'mail', accountEmail: 'alerts@recued-owner.example' }],
+        } },
+        execution: { ...base.execution, executeDeps: { ...base.execution.executeDeps, checkpointStore: { listByRun: async () => [],
+          // D-410 ruling 22 — a held call of the owner's chat, which a colleague's wait reads its chat from.
+          get: async (checkpoint_id: string) => (checkpoint_id === 'cp-chat' ? { checkpoint_id, run_id: 'hold-1', step_state: {},
+            created_at: 1, raw_op: { op_id: 'acme.pay', catalog_slug: 'acme', operation: 'pay', connection_name: 'acme', op_args: {},
+              execution_source: { channel: 'chat', actor: 'user_self', user_id: 'u1', chat_session_id: 's1' }, risk_tier: 'write',
+              waiting_for: 'colleague' } } : null) },
+          executorConfig: { ...executeDeps.executorConfig, manifests: new Map() },
+          ...(deliver !== undefined ? { deliverOwnerCheckPersonAsk: deliver } : {}),
+          ...(remind !== undefined ? { remindOwnerCheckPersonAsk: remind } : {}),
+          ...(tell !== undefined ? { tellOwnerCheckPersonReplaced: tell } : {}) } } });
+      return { asks, tests, options };
+    };
+    const composedConfig = (): Composed | undefined =>
+      (listenerMocks.createServerHandlerSet.mock.calls as unknown as Array<[Composed]>).at(-1)?.[0];
+
+    it('D-410 ruling 22, slice 1c — Approvals reminds through the composed mailer, and names a chat call\'s chat', async () => {
+      const remind = vi.fn(async (_ask_id: string) => ({ reminded: true as const, sent: 1 }));
+      const world = composedWith(undefined, remind);
+      const result = await composeListeners(world.options);
+      try {
+        const personWaits = composedConfig()?.ownerChecks?.personWaits;
+        expect(personWaits?.remind).toBe(remind);
+        expect(await personWaits?.conversationOf?.({ checkpoint_id: 'cp-chat' })).toEqual({ session_id: 's1' });
+        expect(await personWaits?.conversationOf?.({ checkpoint_id: 'cp-gone' })).toEqual({});
+      } finally { await result.server.close(); }
+      // A server with no mailbox to remind from offers no Remind.
+      const bare = await composeListeners(composedWith().options);
+      try {
+        expect(composedConfig()?.ownerChecks?.personWaits).toBeDefined();
+        expect(composedConfig()?.ownerChecks?.personWaits?.remind).toBeUndefined();
+      } finally { await bare.server.close(); }
+    });
+
+    it('the page\'s test ask goes out through the composed mailer, and the colleague\'s emailed Approve passes it', async () => {
+      // ⛔ The composition hands the owner's checks a way to send one, and the funnel the test's recorder: the answer
+      // reaches the check's test, not a run.
+      let asks!: ReturnType<typeof composedWith>['asks'];
+      const deliver = vi.fn(async (ask_id: string) => { asks.markDelivered(ask_id, asks.get(ask_id)!.from[0]!); return { sent: 1 }; });
+      const world = composedWith(deliver);
+      asks = world.asks;
+      const result = await composeListeners(world.options);
+      try {
+        const personTests = composedConfig()?.ownerChecks?.personTests;
+        expect(personTests).toBeDefined();
+        const started = await personTests!.start(BOSS);
+        const [ask] = asks.testRound(BOSS.ingredient_id, BOSS.operation_id, BOSS.check_id, started.result.round!);
+        expect(deliver).toHaveBeenCalledWith(ask!.ask_id);
+        const hook = (world.options.collection as unknown as { emailAnswerHook: { bind: ReturnType<typeof vi.fn> } })
+          .emailAnswerHook.bind.mock.calls[0]![0] as (msg: CanonicalMessage, ctx: MailUpsertContext) => void;
+        hook({ source_id: 'reply-test', rfc_message_id: '<reply-test@acme.test>', from: 'The Boss <boss@acme.test>',
+          to: ['alerts@recued-owner.example'], cc: [], subject: `Re: A test: will you approve these? Pay out [#${ask!.ask_id}]`,
+          thread_id: 'thread-test', folder_or_label: 'INBOX', direction: 'inbound', is_read: false, is_flagged: false,
+          has_attachments: false, received_at: Date.now() - 60_000, body_text: 'Approve',
+          headers: mailHeaderMap([['Authentication-Results', 'mx.google.com; dkim=pass header.i=@acme.test header.s=s1; '
+            + 'dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=acme.test']]),
+        }, { slug: 'alerts', record_id: 'alerts:test', account_email: 'alerts@recued-owner.example', first_seen: true,
+          backfill_complete: true, backfill_days: 30, attachments: [] });
+      } finally { await result.server.close(); }
+      expect(world.tests.get(BOSS.ingredient_id, BOSS.operation_id, BOSS.check_id)).toMatchObject({ proven: true,
+        definition_hash: ownerCheckDefinitionHash(BOSS), result: { colleagues: [{ address: 'boss@acme.test', answer: 'yes' }] } });
+    });
+
+    it('D-410 ruling 23, step 23f — a colleague\'s reply to a request a newer version replaced is answered through the composed mailer', async () => {
+      const tell = vi.fn(async (_ask_id: string, _reply?: { to: string; in_reply_to?: string }) => ({ sent: 1 }));
+      const replyTo = (ask_id: string, from: string, tag = ''): [CanonicalMessage, MailUpsertContext] => [{
+        source_id: `reply-${ask_id}${tag}`, rfc_message_id: `<reply-${ask_id}${tag}@acme.test>`, from, to: ['alerts@recued-owner.example'], cc: [],
+        subject: `Re: Your approval is needed: Pay out [#${ask_id}]`, thread_id: `thread-${ask_id}`, folder_or_label: 'INBOX',
+        direction: 'inbound', is_read: false, is_flagged: false, has_attachments: false, received_at: Date.now() - 60_000,
+        body_text: 'Approve', headers: mailHeaderMap([['Authentication-Results', 'mx.google.com; dkim=pass header.i=@acme.test '
+          + 'header.s=s1; dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=acme.test']]),
+      }, { slug: 'alerts', record_id: `alerts:${ask_id}${tag}`, account_email: 'alerts@recued-owner.example', first_seen: true,
+        backfill_complete: true, backfill_days: 30, attachments: [] }];
+      const hold = (asks: ReturnType<typeof composedWith>['asks'], n: string) => asks.hold({ ingredient_id: BOSS.ingredient_id,
+        operation_id: BOSS.operation_id, connection_name: 'acct', check_id: 'boss', name: BOSS.name, from: ['boss@acme.test'],
+        within_hours: 24, action: `run_${n}|pay`, counterparty: [], details: [], run_id: `run_${n}`, gated_step_id: 'pay',
+        checkpoint_id: `cp_${n}` });
+      const world = composedWith(undefined, undefined, tell);
+      const replaced = hold(world.asks, '1');
+      world.asks.replaceForCheckpoint('cp_1', 'run_new');
+      const answered = hold(world.asks, '2');
+      world.asks.answer({ ask_id: answered.ask_id, by: 'boss@acme.test', answer: 'no' });
+      const result = await composeListeners(world.options);
+      try {
+        const hook = (world.options.collection as unknown as { emailAnswerHook: { bind: ReturnType<typeof vi.fn> } })
+          .emailAnswerHook.bind.mock.calls[0]![0] as (msg: CanonicalMessage, ctx: MailUpsertContext) => void;
+        hook(...replyTo(replaced.ask_id, 'The Boss <boss@acme.test>'));
+        // An answered one is not replaced: its later reply changes nothing and is told nothing. Nor is anyone the check
+        // does not name, whose reply proves nothing.
+        hook(...replyTo(answered.ask_id, 'The Boss <boss@acme.test>'));
+        hook(...replyTo(replaced.ask_id, 'Mallory <mallory@acme.test>', '-mallory'));
+        await vi.waitFor(() => expect(tell).toHaveBeenCalledTimes(1));
+      } finally { await result.server.close(); }
+      expect(tell).toHaveBeenCalledTimes(1);
+      expect(tell).toHaveBeenCalledWith(replaced.ask_id, { to: 'boss@acme.test', in_reply_to: `reply-${replaced.ask_id}@acme.test` });
+      expect(world.asks.get(replaced.ask_id)?.state).toBe('cancelled');
+      expect(world.asks.get(answered.ask_id)?.state).toBe('no');
+      // A server with no mailbox to tell them from answers nothing, and the reply still changes nothing.
+      const bare = composedWith();
+      const alone = hold(bare.asks, '3');
+      bare.asks.replaceForCheckpoint('cp_3', 'run_new');
+      const quiet = await composeListeners(bare.options);
+      try {
+        const hook = (bare.options.collection as unknown as { emailAnswerHook: { bind: ReturnType<typeof vi.fn> } })
+          .emailAnswerHook.bind.mock.calls[0]![0] as (msg: CanonicalMessage, ctx: MailUpsertContext) => void;
+        hook(...replyTo(alone.ask_id, 'The Boss <boss@acme.test>'));
+      } finally { await quiet.server.close(); }
+      expect(bare.asks.get(alone.ask_id)?.state).toBe('cancelled');
+    });
+
+    it('the owner\'s checks list the runs waiting for a colleague, and stop one through the composed answers', async () => {
+      // ⛔ Approvals' Cancel must continue the run through the answers the reply and the sweep use, not a copy.
+      const world = composedWith(vi.fn(async () => ({ sent: 1 })));
+      const ask = world.asks.hold({ ingredient_id: BOSS.ingredient_id, operation_id: BOSS.operation_id, connection_name: 'acct',
+        check_id: 'boss', name: BOSS.name, from: ['boss@acme.test'], within_hours: 24, action: 'run_1|pay|acme-payouts|pay|h',
+        counterparty: [], details: [], run_id: 'run_1', gated_step_id: 'pay', checkpoint_id: 'cp_1' });
+      const result = await composeListeners(world.options);
+      try {
+        const waits = composedConfig()?.ownerChecks?.personWaits;
+        expect(waits?.store.waiting().map((wait) => wait.ask_id)).toEqual([ask.ask_id]);
+        expect((await waits!.cancel(ask.ask_id)).cancelled).toBe(true);
+      } finally { await result.server.close(); }
+      expect(world.asks.get(ask.ask_id)?.state).toBe('withdrawn');
+    });
+
+    it('a server that cannot email one offers no test ask, so the page is refused, saying why', async () => {
+      const world = composedWith(undefined);
+      const result = await composeListeners(world.options);
+      try {
+        expect(composedConfig()?.ownerChecks).toBeDefined();
+        expect(composedConfig()?.ownerChecks?.personTests).toBeUndefined();
+      } finally { await result.server.close(); }
+    });
   });
 
   it('D-158 amendment 2026-10-20 — takes an answer to a plain ask only from the Telegram connection the owner chose', async () => {

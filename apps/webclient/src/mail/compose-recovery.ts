@@ -130,7 +130,7 @@ export const createMailRecoveryStore = (opts: { scope: string; storage?: MailRec
   return { list, get: (id: string) => list().find(entry => entry.id === id) ?? null, save, remove,
     inspect: () => { const entries = read(); return { entries: entries ?? [], unavailable: !storage || entries === null }; },
     /** A late response belongs only to the exact attempt still in this slot. */
-    settle(id: string, attempt: string, status: Exclude<MailRecoveryStatus, 'editing' | 'pending'> | 'sent', proposalId?: string): boolean {
+    settle(id: string, attempt: string, status: Exclude<MailRecoveryStatus, 'pending'> | 'sent', proposalId?: string): boolean {
       const current = list().find(entry => entry.id === id);
       if (!current || current.attempt !== attempt) return false;
       return status === 'sent' ? remove(id) : save({ ...current, updatedAt: now(), status, ...(proposalId ? { proposalId } : {}) });

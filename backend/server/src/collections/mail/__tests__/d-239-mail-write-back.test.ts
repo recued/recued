@@ -18,6 +18,7 @@
  *      every enrichment keyed to the message and nothing would report it.
  */
 
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,12 +26,14 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
-import { MailAdapterError } from '@recued/contracts';
+import { MailAdapterError, type MailMessageMoveRequest } from '@recued/contracts';
 
 import { createBlobStore } from '../../../storage/blob-store.js';
-import { createMailCollection } from '../mail-collection.js';
-import { canonicalizeGmail } from '../gmail-provider.js';
-import { canonicalizeGraph, GRAPH_MESSAGE_SELECT } from '../graph-provider.js';
+import { createAnnotationStore } from '../../../storage/annotation-store.js';
+import { scopedMailAttachmentSourceId } from '../mail-attachment-source-id.js';
+import { createMailCollection, mailRecordIdForSource } from '../mail-collection.js';
+import { canonicalizeGmail, createGmailProvider } from '../gmail-provider.js';
+import { canonicalizeGraph, createGraphProvider, GRAPH_MESSAGE_SELECT } from '../graph-provider.js';
 import { canonicalizeImap } from '../imap-provider.js';
 import {
   handleMailDelete,
@@ -38,6 +41,7 @@ import {
   handleMailMark,
   handleMailMove,
 } from '../mail-dispatcher.js';
+import { moveOutlookMessage, readMailMessageState, updateMailMessageState } from '../message-state.js';
 import type { CanonicalMessage, MailProvider } from '../provider.js';
 import type { CollectionRegistry } from '../../registry.js';
 
@@ -160,16 +164,19 @@ interface Harness {
   deleted: Array<{ slug: string; record_id: string }>;
   deleteLocalRecord: (slug: string, record_id: string) => Promise<void>;
   cleanup: () => void;
+  attachmentLinks?: ReturnType<typeof createAnnotationStore>;
 }
 
 const makeHarness = (
   providerOverrides: Partial<MailProvider> & { mutationCapable?: boolean } = {},
   message: CanonicalMessage = mkMessage(),
+  attachmentFiles?: ReadonlyMap<string, string>,
 ): Harness => {
   const dir = mkdtempSync(join(tmpdir(), 'd238-'));
   mkdirSync(join(dir, 'cas'), { recursive: true });
   const db = new Database(':memory:');
   const blobs = createBlobStore(join(dir, 'cas'));
+  const attachmentLinks = attachmentFiles ? createAnnotationStore({ db, blobs }) : undefined;
   const gate = createStorageGate({
     quota: BIG_QUOTA,
     reservePct: 10,
@@ -200,12 +207,22 @@ const makeHarness = (
     slug: 'inbox',
     provider,
     config: () => ({ backfill_days: 30, retention_days: 365, quota_bytes: BIG_QUOTA }),
+    ...(attachmentLinks ? { inboundAttachmentDeps: () => ({
+      fileIngestor: { ingest: async () => { throw new Error('This fixture uses saved attachments.'); } },
+      attach: async () => { throw new Error('This fixture uses saved attachments.'); },
+      attachDeps: { annotationDeps: { store: attachmentLinks }, registry },
+    }) } : {}),
   });
 
   const deleted: Array<{ slug: string; record_id: string }> = [];
-  const registry = {
-    get: (platform: string, slug: string) =>
-      platform === 'mail' && slug === 'inbox' ? collection : undefined,
+  const registry: CollectionRegistry = {
+    get: (platform: string, slug: string) => {
+      if (platform === 'mail' && slug === 'inbox') return collection;
+      if (platform === 'file' && slug === 'received' && attachmentFiles) return {
+        get: (id: string) => attachmentFiles.has(id)
+          ? { source_id: attachmentFiles.get(id), hot_fields: { origin: 'mail_attachment' } } : null,
+      };
+    },
   } as unknown as CollectionRegistry;
 
   return {
@@ -218,6 +235,7 @@ const makeHarness = (
       // assertions below see the same warehouse state production would.
       collection.delete(record_id);
     },
+    ...(attachmentLinks ? { attachmentLinks } : {}),
     cleanup: () => {
       db.close();
       rmSync(dir, { recursive: true, force: true });
@@ -232,6 +250,188 @@ const seed = async (h: Harness) => {
   expect(rows).toHaveLength(1);
   return rows[0]!;
 };
+
+it('archives and restores the same searchable Gmail message, including after a lost response', async () => {
+  let labelFilter = ['INBOX'];
+  let labels = ['INBOX', 'UNREAD', 'STARRED'];
+  let loseReply = true;
+  const writes: Array<{ addLabelIds?: string[]; removeLabelIds?: string[] }> = [];
+  const message = () => ({
+    id: 'a10', threadId: 'a11', labelIds: labels, raw: Buffer.from(RFC822).toString('base64url'),
+  });
+  const gmail = createGmailProvider({
+    slug: 'inbox', config: () => ({ account_slug: 'inbox', backfill_days: 30, poll_seconds: 30, label_filter: labelFilter }),
+    accountStore: { get: async () => null, set: async () => {}, delete: async () => {} },
+    providerConfig: { tokenUrl: 'https://example.test/token', clientId: 'fixture' },
+    managedMutationEnabled: true,
+    managedFetcher: async (url, init) => {
+      const path = new URL(url).pathname;
+      let status = 200;
+      if (path.endsWith('/a10/modify')) {
+        const change = JSON.parse(String(init?.body)) as typeof writes[number];
+        writes.push(change);
+        labels = [...new Set([...labels.filter(label => !change.removeLabelIds?.includes(label)), ...(change.addLabelIds ?? [])])];
+        if (loseReply) { loseReply = false; status = 500; }
+      } else if (!path.endsWith('/a10')) {
+        throw new Error(`Unexpected Gmail request ${path}`);
+      }
+      return { ok: status === 200, status, json: async () => message(), text: async () => '' };
+    },
+  });
+  const h = makeHarness({
+    kind: gmail.kind, fetchMessage: gmail.fetchMessage,
+    moveMessage: gmail.moveMessage, canChangeInbox: gmail.canChangeInbox,
+  }, await canonicalizeGmail(message()));
+  try {
+    const row = await seed(h);
+    const query = { platform: 'mail' as const, slug: 'inbox' };
+    const ref = { slug: query.slug, record_id: row.record_id, conversation: { thread_id: 'a11', incarnation: 'mailbox-1' } };
+    const deps = { ...h, getCollection: () => h.collection, getIncarnation: () => 'mailbox-1' };
+    const checked = (await readMailMessageState(deps, ref)).state;
+    const change = (value: boolean) => ({
+      ...ref, expected_identity: checked.identity!, change: { kind: 'inbox' as const, value },
+    });
+    expect(checked).toMatchObject({ folder: 'INBOX', can_change_inbox: false });
+    await expect(updateMailMessageState(deps, change(false))).rejects.toMatchObject({ code: 'forbidden' });
+    expect(writes).toEqual([]);
+
+    labelFilter = [];
+    expect((await readMailMessageState(deps, ref)).state.can_change_inbox).toBe(true);
+    await expect(updateMailMessageState(deps, change(false))).rejects.toMatchObject({ code: 'upstream_error' });
+    expect(h.collection.list({ ...query, filters: { folder: 'INBOX' } })).toHaveLength(1);
+    const archived = (await readMailMessageState(deps, ref)).state;
+    expect(archived).toMatchObject({ identity: checked.identity, folder: 'STARRED', is_read: false, is_flagged: true });
+    expect(h.collection.list({ ...query, filters: { folder: 'INBOX' } })).toEqual([]);
+    expect(h.collection.search({ ...query, query: 'review' }).map(hit => hit.record_id)).toEqual([row.record_id]);
+    await updateMailMessageState(deps, change(false));
+    const restored = await updateMailMessageState(deps, change(true));
+    expect(restored.record).toMatchObject({ record_id: row.record_id, source_id: row.source_id, hot_fields: { folder: 'INBOX' } });
+    expect(h.collection.list({ ...query, filters: { folder: 'INBOX' } }).map(hit => hit.record_id)).toEqual([row.record_id]);
+    expect(writes).toEqual([{ removeLabelIds: ['INBOX'] }, { addLabelIds: ['INBOX'] }]);
+    expect(h.deleted).toEqual([]);
+  } finally {
+    await h.collection.sync.stop();
+    h.cleanup();
+  }
+});
+
+
+it('files an Outlook message into a verified child folder and replays the new identity without a second move', async () => {
+  let remoteId = 'graph-original';
+  let remoteFolder = 'inbox-id';
+  let paused = false, incarnation = 'work-v1', wrongDestination = true, refuseContinuation = false;
+  const moves: Array<{ id: string; folder: string }> = [];
+  const listReads: string[] = [];
+  const graph = createGraphProvider({
+    slug: 'inbox', config: () => ({ account_slug: 'inbox', account_email: 'owner@example.com', backfill_days: 30, poll_seconds: 30 }),
+    accountStore: { get: async () => null, set: async () => {}, delete: async () => {} },
+    providerConfig: { tokenUrl: 'https://example.test/token', clientId: 'fixture' },
+    managedMutationEnabled: true,
+    managedFetcher: async (url, init) => {
+      const { pathname: path, searchParams } = new URL(url);
+      const folder = (id: string, displayName: string, childFolderCount = 0) => ({ id, displayName, childFolderCount });
+      const message = () => ({ id: remoteId, parentFolderId: remoteFolder, isRead: false, flag: { flagStatus: 'flagged' },
+        internetMessageId: '<m1@example.com>', conversationId: 'graph-thread', receivedDateTime: '2023-11-14T22:13:20Z',
+        subject: 'Q3 review', from: { emailAddress: { address: 'alice@example.com' } }, body: { content: 'body text contents' } });
+      let data: unknown;
+      if (path === '/v1.0/me/mailFolders') {
+        listReads.push(path);
+        data = searchParams.has('$skiptoken') ? { value: [folder('clients-id', 'Clients', 1)] } : {
+          value: [folder('inbox-id', 'Inbox'), { ...folder('find-id', 'Unread search'), '@odata.type': '#microsoft.graph.mailSearchFolder' }],
+          '@odata.nextLink': refuseContinuation ? 'https://example.test/v1.0/me/mailFolders?$skiptoken=p2'
+            : 'https://graph.microsoft.com/v1.0/me/mailFolders?$skiptoken=p2',
+        };
+      } else if (path === '/v1.0/me/mailFolders/clients-id/childFolders') {
+        listReads.push(path);
+        data = { value: [folder('acme-id', 'Acme')] };
+      } else if (path.startsWith('/v1.0/me/mailFolders/')) {
+        const id = path.split('/').at(-1)!;
+        if (id === 'inbox' || id === 'inbox-id') data = folder('inbox-id', 'Inbox');
+        else if (id === 'acme-id') data = folder(id, 'Acme');
+        else if (id !== 'missing-id') data = folder(id, id);
+      } else if (path === '/v1.0/me/messages/' + remoteId && init?.method !== 'POST') {
+        data = message();
+      } else if (path === '/v1.0/me/messages/' + remoteId + '/move' && init?.method === 'POST') {
+        const { destinationId } = JSON.parse(String(init.body)) as { destinationId: string };
+        moves.push({ id: remoteId, folder: destinationId });
+        if (wrongDestination) data = { ...message(), id: 'incorrect-id', parentFolderId: 'other-folder' };
+        else {
+          remoteId = 'graph-rekeyed'; remoteFolder = destinationId;
+          data = message();
+        }
+      } else throw new Error('Unexpected Outlook request ' + path);
+      const status = data === undefined ? 404 : 200;
+      return { ok: status === 200, status, json: async () => data, text: async () => '' };
+    },
+  });
+  const fileRef = 'file:own', otherFile = 'file:other';
+  const files = new Map([
+    [fileRef, scopedMailAttachmentSourceId('inbox', mailRecordIdForSource(remoteId), 'part-1')],
+    [otherFile, scopedMailAttachmentSourceId('other-mailbox', mailRecordIdForSource(remoteId), 'part-1')],
+  ]);
+  const h = makeHarness({
+    kind: graph.kind, fetchMessage: graph.fetchMessage, readMovePlacement: graph.readMovePlacement,
+    listMoveFolders: graph.listMoveFolders, getMoveFolder: graph.getMoveFolder, moveMessage: graph.moveMessage,
+  }, mkMessage({ source_id: remoteId, folder_or_label: remoteFolder, thread_id: 'graph-thread',
+    rfc_message_id: 'm1@example.com', is_flagged: true }), files);
+  try {
+    const original = await seed(h);
+    for (const to_id of [fileRef, otherFile]) await h.attachmentLinks!.link({
+      from_collection: 'mail', from_id: original.record_id, to_collection: 'file', to_id, role: 'attachment', authored_by_recipe_id: 'fixture',
+    });
+    const deps = { ...h, getCollection: () => h.collection, getIncarnation: () => incarnation, isPaused: () => paused };
+    const ref = { slug: 'inbox', record_id: original.record_id };
+    const checked = (await readMailMessageState(deps, ref)).state;
+    expect(checked.can_move_to_folder).toBe(true);
+    const scope = { ...ref, expected_identity: checked.identity! };
+    const root = { ...scope, action: 'folders' as const };
+    const readOnlyCollection = { ...h.collection, mutationCapable: false };
+    const readOnly = { ...deps, getCollection: () => readOnlyCollection };
+    expect((await readMailMessageState(readOnly, ref)).state.can_move_to_folder).toBeUndefined();
+    await expect(moveOutlookMessage(readOnly, root)).rejects.toMatchObject({ code: 'forbidden' });
+    expect(await moveOutlookMessage(deps, root)).toMatchObject({
+      kind: 'folders', current_folder: { name: 'Inbox' },
+      folders: [{ id: 'clients-id', name: 'Clients', has_children: true }, { id: 'inbox-id', name: 'Inbox' }],
+    });
+    expect(await moveOutlookMessage(deps, { ...root, parent_id: 'clients-id' })).toMatchObject({
+      kind: 'folders', folders: [{ id: 'acme-id', name: 'Acme' }],
+    });
+    expect(listReads).toEqual(['/v1.0/me/mailFolders', '/v1.0/me/mailFolders', '/v1.0/me/mailFolders/clients-id/childFolders']);
+    refuseContinuation = true;
+    await expect(moveOutlookMessage(deps, root)).rejects.toMatchObject({ code: 'upstream_error' });
+
+    const request: MailMessageMoveRequest = { ...scope, action: 'move', source_folder_id: 'inbox-id',
+      destination_folder_id: 'acme-id', request_id: randomUUID() };
+    paused = true;
+    await expect(moveOutlookMessage(deps, request)).rejects.toMatchObject({ code: 'forbidden' });
+    paused = false; incarnation = 'work-v2';
+    await expect(moveOutlookMessage(deps, request)).rejects.toMatchObject({ code: 'resource_changed' });
+    incarnation = 'work-v1';
+    await expect(moveOutlookMessage(deps, { ...request, destination_folder_id: 'missing-id' })).rejects.toMatchObject({ code: 'resource_changed' });
+    remoteFolder = 'externally-moved';
+    await expect(moveOutlookMessage(deps, request)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(moves).toEqual([]);
+    remoteFolder = 'inbox-id';
+    await expect(moveOutlookMessage(deps, request)).rejects.toMatchObject({ code: 'upstream_error' });
+    expect(h.collection.get(original.record_id)).toEqual(original);
+
+    wrongDestination = false;
+    const result = await moveOutlookMessage(deps, request);
+    if (result.kind !== 'moved') throw new Error('Expected a confirmed move.');
+    expect(result).toMatchObject({ previous_record_id: original.record_id, destination: { name: 'Acme' },
+      record: { source_id: 'graph-rekeyed', hot_fields: { folder: 'acme-id', thread_id: 'graph-thread', is_flagged: true } } });
+    expect(result.record.record_id).not.toBe(original.record_id);
+    expect(h.collection.get(original.record_id)).toBeNull();
+    expect(h.collection.get(result.record.record_id)?.body_inline).toBe(original.body_inline);
+    expect(await moveOutlookMessage(deps, request)).toEqual(result);
+    expect((await h.attachmentLinks!.outboundLinks('mail', result.record.record_id)).map(link => link.to_id)).toEqual([fileRef]);
+    await expect(moveOutlookMessage(deps, { ...request, destination_folder_id: 'other-id' })).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(moves).toEqual([{ id: 'graph-original', folder: 'acme-id' }, { id: 'graph-original', folder: 'acme-id' }]);
+  } finally {
+    await h.collection.sync.stop();
+    h.cleanup();
+  }
+});
 
 // ════════════════════════════════════════════════════════════════
 // 2 — verified-then-reflected

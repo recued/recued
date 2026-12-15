@@ -26,7 +26,9 @@ const lines = (entry: QuoteSignoffReceiptEntry): string[] => [
   `Prepared ${stamp(entry.prepared_at)} · link expires ${stamp(entry.expires_at)}`,
   responseText(entry),
   entry.release === null ? 'Owner release not recorded'
-    : `Owner released work and invoice ${entry.release.invoice_ref} · ${stamp(entry.release.recorded_at)}`,
+    : entry.release.amount
+      ? `Owner released work and deposit invoice ${entry.release.invoice_ref} for ${entry.release.amount} ${entry.currency} · ${stamp(entry.release.recorded_at)}`
+      : `Owner released work and invoice ${entry.release.invoice_ref} · ${stamp(entry.release.recorded_at)}`,
   ...(entry.release === null ? [] : [`Invoice dated ${entry.release.issued_on} · due ${entry.release.due_on}`]),
   `Request reference: ${entry.signoff_id}`,
 ];
@@ -42,6 +44,8 @@ const completionLines = (entry: QuoteCompletionReceiptEntry): string[] => [
   entry.owner_action === null ? 'Owner completion action not recorded'
     : `Owner ${entry.owner_action.action === 'close' ? 'closed' : 'reopened'} work · ${stamp(entry.owner_action.recorded_at)}`,
   ...(entry.state === 'cancelled' ? ['Completion request cancelled'] : entry.state === 'superseded' ? ['Completion request replaced or changed'] : []),
+  ...(entry.deliverables ?? []).map(file =>
+    `Deliverable offered · ${file.filename} · version saved ${stamp(file.version_saved_at)} · SHA-256 ${file.content_hash}`),
   `Completion reference: ${entry.completion_id}`,
 ];
 

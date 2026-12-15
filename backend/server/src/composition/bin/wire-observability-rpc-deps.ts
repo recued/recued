@@ -65,6 +65,7 @@ import type {
   ApprovalStore,
 } from '../../approval-handler.js';
 import type { AuditExportRpcDeps } from '../../audit-export-handler.js';
+import type { DishStore } from '../../dish-store.js';
 import type { ExecutionFeedRpcDeps } from '../../execution-feed-handler.js';
 import type { GatedActionStore } from '../../gated-action-store.js';
 import type { SettledRunResults } from '../../settled-run-results.js';
@@ -73,12 +74,17 @@ import type { PairingManager } from '../../pairing.js';
 import type { RecipeListHandlerDeps } from '../../recipe-list-handler.js';
 import type { RecipeStore } from '../../recipe-store.js';
 import type { StatusPageDeps } from '../../status-page.js';
+import type { WorkEntityStore } from '../../storage/work-entity-store.js';
+import { workEntityTitle } from '../../work-entity-search.js';
+import { createWorkEntityResolver } from '../../work-entity-resolver.js';
+import { aiAutomationNameOf } from '../../ai-automation/automation-name.js';
 
 export interface ComposeObservabilityRpcDepsInput {
   /** Recipe store — required (always populated at boot). Backs
    *  `recipeListDeps` + the `lookupName` closure inside `statusPageDeps.
    *  buildSummary`. */
   recipeStore: RecipeStore;
+  retryDishStore?: Pick<DishStore, 'get'>;
   /** In-memory approval store — required (always populated at boot). */
   approvalStore: ApprovalStore;
   /** Override for the bundled pack directory, forwarded to the
@@ -101,15 +107,32 @@ export interface ComposeObservabilityRpcDepsInput {
   /** D-153 commit store. Gates `executionFeedDeps` so Runs can read
    *  real per-call Gateway trace rows by run id. */
   commitStore: CommitStore | undefined;
+  recordsUpdateOf?: ExecutionFeedRpcDeps['recordsUpdateOf'];
   /** Operation-scoped approval outcome receipts. */
   gatedActionStore?: GatedActionStore;
+  approvalRecovery?: ExecutionFeedRpcDeps['approvalRecovery'];
   /** What an owner's page-started run answered once its approval let it
    *  finish; `execution.get` hands it to the page still showing "held". */
   settledRunResults?: SettledRunResults;
   /** D-341 slice B1 — triggers' pre-approvals: `execution.get` lists what a run made without asking. */
   triggerPreapprovals?: ExecutionFeedRpcDeps['triggerPreapprovals'];
+  /** D-410 slice 2 — `execution.get` lists which records a run nobody watched made or changed. */
+  runLedger?: ExecutionFeedRpcDeps['runLedger'];
+  /** D-410 slice 4b — the work store: a run's page names the work record that started it by its title, and says
+   *  whether it is deleted since by the work resolver's rule, which reads the whole store. */
+  workEntityStore?: WorkEntityStore;
   /** D-402 slice F5 — see `ExecutionFeedRpcDeps.aiAppNameOf`. */
   aiAppNameOf?: ExecutionFeedRpcDeps['aiAppNameOf'];
+  /** D-410 ruling 16, part 5c-3 — `execution.get` names the colleague a held run waits for. */
+  personWaits?: ExecutionFeedRpcDeps['personWaits'];
+  /** D-410 ruling 22, step 3a — `execution.decisions.get` reads who let a chain's held actions through. */
+  runDecisions?: ExecutionFeedRpcDeps['runDecisions'];
+  /** D-410 ruling 23, step 23c — each workflow's state: Needs you's stalled ones, and Close. */
+  workflowStates?: ExecutionFeedRpcDeps['workflowStates'];
+  /** D-410 ruling 23, step 23e — a workflow's own page and the open ones. */
+  workflowViews?: ExecutionFeedRpcDeps['workflowViews'];
+  /** D-410 ruling 23, step 23d — a branch's replay. */
+  replayWorkflowBranch?: ExecutionFeedRpcDeps['replayWorkflowBranch'];
   /** Pair-instance id. Surfaces in the audit-export envelope's
    *  `instance_id` field + optionally the status page header. Always
    *  defined in bin.ts (initialised to `'server'` then overwritten on
@@ -166,6 +189,7 @@ export const composeObservabilityRpcDeps = (
 ): ObservabilityRpcBundle => {
   const {
     recipeStore,
+    retryDishStore,
     approvalStore,
     packDir,
     eventBus,
@@ -174,10 +198,19 @@ export const composeObservabilityRpcDeps = (
     auditLog,
     checkpointStore,
     commitStore,
+    recordsUpdateOf,
     gatedActionStore,
+    approvalRecovery,
     settledRunResults,
     triggerPreapprovals,
+    runLedger,
+    workEntityStore,
     aiAppNameOf,
+    personWaits,
+    runDecisions,
+    workflowStates,
+    replayWorkflowBranch,
+    workflowViews,
     serverInstanceId,
     pairing,
     circuitStore,
@@ -220,6 +253,18 @@ export const composeObservabilityRpcDeps = (
       ? { db, auditLog, serverInstanceId }
       : undefined;
 
+  // D-410 slice 4b — what a run's page names the record that started it, and the AI automation that made the record,
+  // by: as Data and the automation's own cases name them. A record deleted since is said to be, by Data's own rule:
+  // its read (the resolver) hides one in Recently deleted, or one its source no longer has, though its row is kept.
+  const workResolver = workEntityStore === undefined ? undefined : createWorkEntityResolver(workEntityStore);
+  const workRecordOf: ExecutionFeedRpcDeps['workRecordOf'] = workEntityStore === undefined || workResolver === undefined
+    ? undefined
+    : (entity, id) => {
+      const row = workEntityStore.readByKind(entity, id);
+      if (row === null) return undefined;
+      return { title: workEntityTitle(row), ...(workResolver.readEntity(entity, id) === null ? { deleted: true as const } : {}) };
+    };
+  const automationNameOf = retryDishStore === undefined ? undefined : aiAutomationNameOf(retryDishStore, recipeStore);
   const executionFeedDeps: ExecutionFeedRpcDeps | undefined =
     db && auditLog && checkpointStore && commitStore
       ? {
@@ -227,12 +272,26 @@ export const composeObservabilityRpcDeps = (
           auditLog,
           checkpointStore,
           commitStore,
+          recordsUpdateOf,
           serverInstanceId,
           recipeNameOf: id => recipeStore.get(id)?.metadata?.name,
+          retryRecipeOf: (id, dishId) => {
+            if (dishId !== undefined && retryDishStore?.get(dishId)?.recipe_id !== id) return null;
+            return recipeStore.get(id);
+          },
           ...(gatedActionStore !== undefined ? { gatedActionStore } : {}),
+          ...(approvalRecovery !== undefined ? { approvalRecovery } : {}),
           ...(settledRunResults !== undefined ? { settledRunResults } : {}),
           ...(triggerPreapprovals !== undefined ? { triggerPreapprovals } : {}),
+          ...(runLedger !== undefined ? { runLedger } : {}),
+          ...(workRecordOf !== undefined ? { workRecordOf } : {}),
+          ...(automationNameOf !== undefined ? { aiAutomationNameOf: automationNameOf } : {}),
           ...(aiAppNameOf !== undefined ? { aiAppNameOf } : {}),
+          ...(personWaits !== undefined ? { personWaits } : {}),
+          ...(runDecisions !== undefined ? { runDecisions } : {}),
+          ...(workflowStates !== undefined ? { workflowStates } : {}),
+          ...(replayWorkflowBranch !== undefined ? { replayWorkflowBranch } : {}),
+          ...(workflowViews !== undefined ? { workflowViews } : {}),
         }
       : undefined;
 

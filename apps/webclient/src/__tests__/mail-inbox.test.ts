@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { CollectionListQuery, CollectionRecord } from '@recued/contracts';
+import type { CollectionListQuery, CollectionRecord, MailLabelCatalog } from '@recued/contracts';
 import { createMailInbox, defaultMailInboxFilters, MAIL_INBOX_PAGE_SIZE, mailInboxMemory } from '../data/mail-inbox.js';
 
 const row = (n: number): CollectionRecord => ({
@@ -38,6 +38,20 @@ describe('mailbox filters and page continuity', () => {
     expect(inbox.snapshot()!.records.map(row => row.record_id)).toEqual(['mail-076', 'mail-068', 'mail-064', 'mail-056', 'mail-052', 'mail-044', 'mail-032', 'mail-028', 'mail-016', 'mail-008', 'mail-004']);
     await inbox.filter({ status: 'starred', direction: 'sent', attachments: false });
     expect(inbox.snapshot()!.records.map(row => row.record_id)).toEqual(['mail-070', 'mail-035']);
+  });
+
+  it('opens saved mail before a slow Gmail catalog arrives and keeps label IDs scoped to their mailbox', async () => {
+    const { list } = fixture();
+    const pending = delayed<MailLabelCatalog>();
+    const personal = { slug: 'personal', incarnation: 'personal-v1', labels: [{ id: 'Label_42', name: 'Home' }] };
+    const inbox = createMailInbox(list, () => {}, undefined, undefined,
+      ({ slug }) => slug === 'work' ? pending.promise : Promise.resolve(personal));
+    await inbox.select('work', true);
+    expect(inbox.snapshot()?.records).toHaveLength(MAIL_INBOX_PAGE_SIZE);
+    await inbox.select('personal', true);
+    pending.resolve({ slug: 'work', incarnation: 'work-v1', labels: [{ id: 'Label_42', name: 'Projects' }] });
+    await pending.promise;
+    expect(inbox.snapshot()?.labels).toEqual(personal);
   });
 
   it('walks timestamp ties without gaps and uses a lookahead row to confirm the end', async () => {

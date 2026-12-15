@@ -40,6 +40,7 @@ import type {
   HousekeepingContext,
   HousekeepingTaskInstance,
 } from '../registry.js';
+import { ensureKeptRunsSchema, RUN_NOT_KEPT_SQL } from '../../storage/kept-runs.js';
 
 /** The fastest cadence a user can actually schedule. Read from the schema so
  *  the window below cannot drift away from it — a duplicated default is a rule
@@ -113,6 +114,7 @@ export const auditCompactionTask: HousekeepingTaskInstance = {
   ): Promise<HousekeepingStepResult> {
     const start = ctx.now();
     let last_seen_at = cursorStartedAt(cursor);
+    ensureKeptRunsSchema(ctx.db);
 
     const selectStmt = ctx.db.prepare(`
       SELECT key,
@@ -126,7 +128,7 @@ export const auditCompactionTask: HousekeepingTaskInstance = {
        LIMIT ?
     `);
 
-    const deleteStmt = ctx.db.prepare(`DELETE FROM audit_entries WHERE key = ?`);
+    const deleteStmt = ctx.db.prepare(`DELETE FROM audit_entries WHERE key = ? AND ${RUN_NOT_KEPT_SQL}`);
 
     let total_deleted = 0;
 
@@ -170,11 +172,9 @@ export const auditCompactionTask: HousekeepingTaskInstance = {
       }
 
       if (toDelete.length > 0) {
-        const tx = ctx.db.transaction((keys: readonly string[]) => {
-          for (const k of keys) deleteStmt.run(k);
-        });
-        tx(toDelete);
-        total_deleted += toDelete.length;
+        const tx = ctx.db.transaction((keys: readonly string[]) =>
+          keys.reduce((deleted, key) => deleted + deleteStmt.run(key).changes, 0));
+        total_deleted += tx(toDelete);
       }
 
       if (rows.length < AUDIT_COMPACTION_BATCH) {

@@ -163,6 +163,13 @@ const dispatcherCopy = (code: string, message: string): string | undefined =>
     : code === 'not_configured' && DISPATCHER_NOT_WIRED.test(message) ? NOT_AVAILABLE_COPY
       : undefined;
 
+/** Whether the server refused a call because it has no such method, or none wired: the dispatcher's own refusals,
+ *  never a handler's. D-410 ruling 17 — a server without the warning's preview has nothing to warn of. */
+export const serverLacksMethod = (err: unknown): boolean => {
+  const code = codeOf(err);
+  return code !== null && dispatcherCopy(code, rawMessage(err)) !== undefined;
+};
+
 /** Classify an rpc error into a presentation-ready shape. Accepts
  *  `unknown` so every `catch (err)` site can call it directly. */
 export const classifyRpcError = (err: unknown): ClassifiedRpcError => {

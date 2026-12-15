@@ -192,6 +192,7 @@ interface FakeEl {
   /** Deliver an event to what listens for it, as the browser would. */
   dispatch(t: string, ev: Omit<Partial<Event>, 'target'> & { target: unknown }): void;
   appendChild(c: FakeEl): FakeEl;
+  querySelector(selector: string): FakeEl | null;
   removed: boolean;
   remove(): void;
 }
@@ -218,6 +219,7 @@ const makeEl = (tag: string): FakeEl => {
       for (const fn of [...(listeners.get(t) ?? [])]) fn(ev as Event);
     },
     appendChild: (c) => c,
+    querySelector: () => null,
     remove: () => {
       el.removed = true;
     },
@@ -358,7 +360,7 @@ describe('run-modal render', () => {
     expect(html).not.toContain('[object Object]');
     expect(html).not.toContain('data-var-key="customer"');
     expect(html).toContain('Customer: Edit <code>customer</code> in Config JSON below.');
-    expect(html).toContain('class="run-modal-advanced" open');
+    expect(html).toMatch(/<details class="run-modal-advanced"[^>]*\sopen(?:\s|=|>)/);
     expect(html).toContain('&quot;name&quot;:&quot;Ana&quot;');
   });
   it('Run tab: title, tabs, variable widget, raw-JSON field, Run button', () => {
@@ -1222,7 +1224,10 @@ describe('run-modal wire', () => {
     const recipe = recipeEntry('daily-brief', {
       variables: { topic: { label: 'Topic', type: 'text', default: 'news' } } as RecipeDefinition['variables'],
     });
-    const dishes = [dishOf('dsh_work', true, '', { topic: 'work news' }), dishOf('dsh_home', false, 'Home', { topic: 'home news' })];
+    const dishes = [
+      dishOf('dsh_work', true, '', { topic: 'work news' }),
+      { ...dishOf('dsh_home', false, 'Home'), group_id: 'dgrp_home', inherited_config: { topic: 'home news' } },
+    ];
     const execute = vi.fn(async () => executeResponse());
     const handle = wire({ recipe, dishes, execute });
     // The main dish, unless opened from another.

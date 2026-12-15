@@ -114,6 +114,10 @@ export const CONNECTION_INDICATOR_STYLES = `
   outline: 2px solid currentColor;
   outline-offset: 2px;
 }
+[data-recued-connection-offline-link] {
+  display:inline-flex; align-items:center; min-height:44px; color:inherit;
+}
+[data-recued-connection-offline-link][hidden] { display:none; }
 [${CONNECTION_BANNER_ACTION_ATTR}][hidden] { display: none; }
 /* Dark shades follow the theme the way tokens.css does: a pinned Dark, or
    the OS's dark when nothing is pinned. ⛔ Not the OS media query alone, and
@@ -188,6 +192,7 @@ export interface MountConnectionIndicatorOptions {
    *  action button never renders, because a button that does nothing is worse
    *  than no button. */
   onRecoveryAction?: () => void;
+  offlineLink?: { href: string; label: string };
   /** Stable shell control to receive focus when a status transition retires a
    * focused banner action. Explicit actions and pagehide own their own handoff. */
   focusAfterActionRetires?: () => HTMLElement | null;
@@ -274,6 +279,14 @@ export const mountConnectionIndicator = (
   bannerAction.setAttribute(CONNECTION_BANNER_ACTION_ATTR, '');
   bannerAction.textContent = 'Look at your servers';
   banner.appendChild(bannerAction);
+  const offlineLink = opts.offlineLink ? doc.createElement('a') : null;
+  if (offlineLink && opts.offlineLink) {
+    offlineLink.setAttribute('data-recued-connection-offline-link', '');
+    offlineLink.setAttribute('href', opts.offlineLink.href);
+    offlineLink.setAttribute('hidden', '');
+    offlineLink.textContent = opts.offlineLink.label;
+    banner.appendChild(offlineLink);
+  }
   opts.bannerHost.appendChild(banner);
 
   let currentStatus = opts.status();
@@ -338,6 +351,7 @@ export const mountConnectionIndicator = (
     behavior?: { preserveActionFocus?: boolean },
   ): void => {
     const actionHadFocus = doc.activeElement === bannerAction;
+    const offlineLinkHadFocus = offlineLink !== null && doc.activeElement === offlineLink;
     receiptAction = state === 'restored' || state === 'attention'
       ? action
       : undefined;
@@ -346,6 +360,7 @@ export const mountConnectionIndicator = (
     // action's hidden-ness are still being decided below, and both change how
     // tall the row lands.
     if (state === 'offline') {
+      offlineLink?.removeAttribute('hidden');
       banner.setAttribute('role', 'alert');
       banner.setAttribute('aria-live', 'assertive');
       bannerText.textContent =
@@ -358,6 +373,7 @@ export const mountConnectionIndicator = (
       }
       return;
     }
+    offlineLink?.setAttribute('hidden', '');
     banner.setAttribute('role', 'status');
     banner.setAttribute('aria-live', 'polite');
     if (
@@ -373,8 +389,7 @@ export const mountConnectionIndicator = (
       ? restoredReceiptCopy
       : '';
     if (
-      actionHadFocus
-      && bannerAction.hasAttribute('hidden')
+      (offlineLinkHadFocus || (actionHadFocus && bannerAction.hasAttribute('hidden')))
       && behavior?.preserveActionFocus !== false
     ) {
       const fallback = opts.focusAfterActionRetires?.() ?? null;

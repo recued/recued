@@ -102,13 +102,14 @@ describe('D-169 P0 - buildCapabilityProfile', () => {
   it('preserves negotiated browser capabilities across permission profile rebuilds', async () => {
     const chromePermissions = buildChromePermissions({ origins: ['https://example.com/*'] });
     for (const value of [true, false]) {
-      const profile = await buildCapabilityProfile({ chromePermissions,
-        snapshot: () => profileSnapshot({ dom_readiness: value, guarded_links: value, wait_read: value, structural_reads: value }) });
-      expect(profile).toMatchObject({ dom_readiness: value, guarded_links: value, wait_read: value, structural_reads: value });
+      const browser = { dom_readiness: value, guarded_links: value, wait_read: value, controlled_region_read: value, structural_reads: value };
+      const profile = await buildCapabilityProfile({ chromePermissions, snapshot: () => profileSnapshot(browser) });
+      expect(profile).toMatchObject(browser);
     }
     const legacy = await buildCapabilityProfile({ chromePermissions, snapshot: () => profileSnapshot() });
     expect(legacy.guarded_links).toBeUndefined();
     expect(legacy.wait_read).toBeUndefined();
+    expect(legacy.controlled_region_read).toBeUndefined();
     expect(legacy.structural_reads).toBeUndefined();
   });
   it('produces a well-shaped profile from chrome.permissions.getAll and omits absent user_agent', async () => {

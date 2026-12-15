@@ -15,6 +15,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cronMatchesAt, isFixedTimeCron, nextCronMatch } from '../cron-interval.js';
+import { nextScheduleMatch } from '../backfill.js';
 
 const NINE_AM = '0 9 * * *'.split(' ');
 const FROM = Date.parse('2026-06-15T00:00:00Z');
@@ -138,10 +139,19 @@ describe('D-269 — the zone is SUPPLIED to the firing path, not merely accepted
     // `timeZone` is optional and defaults to host-local, so a missing supplier
     // is INVISIBLE: every cron keeps firing, just at the wrong hour. Same shape
     // as D-139's dead `prefsTimezone` reader.
+    // The loop's recompute after a fire goes through `nextScheduleMatch`, which
+    // takes the zone from `scheduleCronZone` (the rule the tick's match and the
+    // missed-run count use) and passes it to `nextCronMatch`.
     const src = read('backend/server/src/scheduler.ts');
-    expect(src).toContain('cronZoneFor');
-    expect(src).toContain('nextCronMatch(parts, fromMs + 60_000, undefined, zone)');
-    expect(src).toContain('serverTimeZone');
+    expect(src).toContain('nextScheduleMatch(');
+    expect(src).toContain('fireAt + 60_000, config.serverTimeZone?.()');
+    // A row with no zone is read in the server's declared zone, and a row's own
+    // zone wins over it. Host-local cannot equal both answers on any runner.
+    const daily = { cron_expression: '0 9 * * *' };
+    expect(new Date(nextScheduleMatch(daily, FROM, 'Asia/Hong_Kong')!).toISOString())
+      .toBe('2026-06-15T01:00:00.000Z');
+    expect(new Date(nextScheduleMatch({ ...daily, time_zone: 'UTC' }, FROM, 'Asia/Hong_Kong')!).toISOString())
+      .toBe('2026-06-15T09:00:00.000Z');
   });
 
   it('⛔ and the composition root supplies it off the declared-zone store', () => {
@@ -164,9 +174,11 @@ describe('D-269 — the zone is SUPPLIED to the firing path, not merely accepted
   it('⚠ an empty zone never reaches Intl — it would throw, not fall back', () => {
     // `cronZoneFor(row, '')` yields `''`, and `Intl.DateTimeFormat({timeZone:''})`
     // throws a RangeError. Both resolvers guard for it rather than letting a
-    // tick die where host-local was the intended fallback.
-    expect(read('backend/server/src/scheduler.ts'))
-      .toContain("resolved.length > 0 ? resolved : undefined");
+    // tick die where host-local was the intended fallback. The loop's resolver
+    // is the one inside `nextScheduleMatch`, so it is run here with an empty
+    // zone at both rungs: it must answer host-local, not throw.
+    expect(nextScheduleMatch({ cron_expression: '0 9 * * *', time_zone: '' }, FROM, ''))
+      .toBe(nextCronMatch(NINE_AM, FROM));
     expect(read('backend/server/src/schedule-handler.ts'))
       .toContain('const resolveScheduleZone =');
   });

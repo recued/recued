@@ -26,12 +26,18 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createBoundedNonceStore } from '../../../bounded-nonce-store.js';
 import {
   computeFreeWindows,
-  type AvailabilityRawCalendarEvent,
   type RedactedPacketBuildAuditEvent,
   type SchedulingLinkConfig,
   type TrustFooterDeploymentMode,
 } from '@recued/contracts';
 import { buildReceptionPacket } from '../redacted-packet.js';
+import { extractReceptionBearer } from '../endpoint-authority.js';
+import {
+  readSchedulingAvailability,
+  teamCanTakeSlot,
+  SCHEDULING_AVAILABILITY_UNAVAILABLE,
+  type SchedulingCalendarEventsReader,
+} from '../scheduling-calendar-reader.js';
 import { resolveReceptionTrustFooter } from './trust-footer.js';
 import {
   buildSchedulingLinkPacketRawInput,
@@ -53,6 +59,7 @@ import {
 import type { ReceptionEndpointContext } from '../redacted-packet.js';
 import type { ReceptionKindHandler } from './types.js';
 import type { PublicEndpointRegistryStore } from '../../../storage/public-endpoint-registry-store.js';
+import { bookingWaitlistDates, type ReceptionBookingWaitlist } from '../../../reception-booking-waitlist.js';
 
 const FALLBACK_TZ_LABEL = 'UTC' as const;
 
@@ -114,38 +121,11 @@ export const createInMemorySchedulingFormNonceStore = (): SchedulingFormNonceSto
 };
 
 // ────────────────────────────────────────────────────────────────
-// Calendar-event source dep
-// ────────────────────────────────────────────────────────────────
-
-/** Adapter the handler depends on to load calendar busy/free events.
- *  Production bin.ts wires this to a `data.calendar.combined` reader
- *  that walks every `collection_calendar_*` table; tests pin a
- *  deterministic fixture. The contract is intentionally narrow: only
- *  `{start_at, end_at}` tuples — titles / attendees / notes are
- *  dropped at the adapter boundary so they can never reach the
- *  visitor-facing path. */
-export interface SchedulingCalendarEventsReader {
-  /** Return all events overlapping `[window_start, window_end)`. The
-   *  caller has already enforced its lead-time + advance-notice
-   *  bounds; this fn just returns the raw intervals. */
-  list(input: {
-    window_start: number;
-    window_end: number;
-  }): ReadonlyArray<AvailabilityRawCalendarEvent>;
-}
-
-/** Substrate-level no-op reader — returns the empty set. Used by tests
- *  that don't exercise the calendar branch + as the bin.ts placeholder
- *  before the calendar adapter is wired. */
-export const NULL_SCHEDULING_CALENDAR_EVENTS_READER: SchedulingCalendarEventsReader = {
-  list: () => [],
-};
-
-// ────────────────────────────────────────────────────────────────
 // Handler dependencies
 // ────────────────────────────────────────────────────────────────
 
 export interface SchedulingLinkHandlerDeps {
+  readonly waitlist?: ReceptionBookingWaitlist;
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getCalendarReader: () => SchedulingCalendarEventsReader;
   readonly getFormNonceStore: () => SchedulingFormNonceStore;
@@ -192,19 +172,6 @@ const parseRequestedDuration = (req: IncomingMessage, config: SchedulingLinkConf
   return config.duration_options_minutes[0]!;
 };
 
-const extractBearer = (req: IncomingMessage): string => {
-  const url = new URL(req.url ?? '/', 'http://x');
-  const q = url.searchParams.get('t');
-  if (q && q.length > 0) return q;
-  const headerToken = req.headers['x-recued-endpoint-token'];
-  if (typeof headerToken === 'string' && headerToken.length > 0) return headerToken;
-  const auth = req.headers.authorization;
-  if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
-    return auth.slice('Bearer '.length).trim();
-  }
-  return '';
-};
-
 export const createSchedulingLinkPacketHandler = (
   deps: SchedulingLinkHandlerDeps,
 ): ReceptionKindHandler => {
@@ -230,16 +197,29 @@ export const createSchedulingLinkPacketHandler = (
     }
 
     const now = deps.now();
+    const activeDuration = parseRequestedDuration(req, config);
+    const bearer = extractReceptionBearer(req);
     const { window_start, window_end } = computeSchedulingLookAheadWindow({ config, now });
 
-    // Calendar events → free windows. Reader returns event-free
-    // intervals only (titles / attendees / notes never inputs).
-    const calendarEvents = deps.getCalendarReader().list({ window_start, window_end });
+    const availability = readSchedulingAvailability(deps.getCalendarReader, config, {
+      endpoint_id,
+      window_start,
+      window_end,
+    }, deps.waitlist?.busy);
+    if (availability === null) {
+      writeHtmlResponse(res, renderSchedulingLinkErrorHtml({
+        display_name: config.display_name,
+        tz_label: config.available_window_definition.tz,
+        message: SCHEDULING_AVAILABILITY_UNAVAILABLE,
+        retry: { endpoint_id, bearer_secret: bearer, active_duration_minutes: activeDuration },
+      }), 503);
+      return;
+    }
 
     // Build the redacted packet — substrate computes free_windows +
     // drops the raw events at the boundary.
     const rawInput = buildSchedulingLinkPacketRawInput({
-      calendar_events: calendarEvents,
+      calendar_events: availability.busy,
       window_start,
       window_end,
       tz: config.available_window_definition.tz,
@@ -262,6 +242,8 @@ export const createSchedulingLinkPacketHandler = (
     const availabilityRestricted = intersectWithAvailabilityWindows({
       free_windows: built.payload.free_windows,
       explicit_windows: config.available_window_definition.explicit_windows ?? [],
+      special_hours: config.available_window_definition.special_hours,
+      closed_dates: availability.closed_dates,
       tz: built.payload.tz,
       window_start,
       window_end,
@@ -270,7 +252,6 @@ export const createSchedulingLinkPacketHandler = (
     // Compute slot candidates inside the availability-restricted
     // windows for the active duration (default = first config option;
     // visitor-changeable via ?duration= roundtrip).
-    const activeDuration = parseRequestedDuration(req, config);
     const candidates = enumerateSchedulingSlots({
       free_windows: availabilityRestricted,
       duration_minutes: activeDuration,
@@ -278,6 +259,7 @@ export const createSchedulingLinkPacketHandler = (
       min_advance_notice_hours: built.payload.min_advance_notice_hours,
       max_lead_time_days: built.payload.max_lead_time_days,
       now,
+      allows_slot: slot => teamCanTakeSlot(availability, slot),
     });
 
     // Issue a per-render form nonce — POST /book consumes it once.
@@ -288,11 +270,6 @@ export const createSchedulingLinkPacketHandler = (
     // events). `enumerateSchedulingSlots` clamps to the window bounds,
     // so the render path can rely on the candidate set being safe to
     // emit verbatim.
-
-    // Re-extract bearer for the form's hidden field — already verified
-    // by the dispatcher; this surfaces it back into the rendered page so
-    // the POST /book request carries the token.
-    const bearer = extractBearer(req);
 
     // D-149 P12 § A.20.7 — resolve the Public Trust Footer (reads the
     // per-server toggle off the reception_page singleton).
@@ -318,6 +295,9 @@ export const createSchedulingLinkPacketHandler = (
       form_nonce: nonce,
       active_duration_minutes: activeDuration,
       trust_footer,
+      ...(candidates.length === 0 && deps.waitlist?.enabled(endpoint_id) ? {
+        waitlist: { form_nonce: deps.getFormNonceStore().issue(`waitlist:${endpoint_id}`, now), ...bookingWaitlistDates(config, now) },
+      } : {}),
       ...(config.instructions !== undefined ? { instructions: config.instructions } : {}),
     };
     writeHtmlResponse(res, renderSchedulingLinkHtml(renderInput));

@@ -37,15 +37,10 @@ import {
   renderSourceAffordanceChips,
   renderSourceDropdown,
 } from './source-dropdown.js';
-import { renderWorkEntityListSearch, renderWorkEntityListView, type TaskListSelection } from './list-view.js';
+import { renderScopedWorkEntityListTools, renderWorkEntityListSearch, renderWorkEntityListView, type WorkEntityListScopeLayout, type NoteListLayout, type TaskListLayout, type TaskListSelection } from './list-view.js';
 import { renderWorkEntityDialog, type WorkEntityDialogProps } from './dialog.js';
 
-export interface TaskListLayout {
-  scope_filter_html: string;
-  scope_label: string;
-  active_scope_filters: number;
-  filters_open: boolean;
-}
+export type { TaskListLayout } from './list-view.js';
 
 const renderCreateControl = (kind: WorkEntityPageState['kind'], canCreate: boolean): string => {
   const spec = workEntityNavSpec(kind);
@@ -67,12 +62,13 @@ const renderCreateControl = (kind: WorkEntityPageState['kind'], canCreate: boole
 
 /** The host may place this header beside its persistent collection navigation. */
 export const renderWorkEntityPageHeader = (
-  kind: WorkEntityPageState['kind'], canCreate: boolean, navigationHtml = '', hostClass = '',
+  kind: WorkEntityPageState['kind'], canCreate: boolean, navigationHtml = '', hostClass = '', secondaryActionHtml = '',
 ): string => {
   const spec = workEntityNavSpec(kind);
+  const create = renderCreateControl(kind, canCreate);
   return `<header class="work-entity-page-header${hostClass ? ` ${e(hostClass)}` : ''}">
     <h2 class="work-entity-page-title" id="work-entity-page-${e(kind)}-heading">${e(spec.plural_label)}</h2>
-    ${navigationHtml}${renderCreateControl(kind, canCreate)}
+    ${navigationHtml}${secondaryActionHtml ? `<div class="work-entity-header-actions">${secondaryActionHtml}${create}</div>` : create}
   </header>`;
 };
 
@@ -119,6 +115,8 @@ export interface WorkEntityPageProps {
   project_link_context_html?: string;
   /** Compact task tools; the host renders renderWorkEntityPageHeader separately. */
   task_list_layout?: TaskListLayout;
+  note_list_layout?: NoteListLayout;
+  scoped_list_layout?: WorkEntityListScopeLayout;
   /** Exact row whose edit detail is loading. It remains focusable while busy. */
   opening_entity_id?: string;
   /** Forwarded to an open dialog when user dismissal needs confirmation. */
@@ -165,8 +163,15 @@ export const renderWorkEntityPage = (props: WorkEntityPageProps): string => {
     ${renderWorkEntityListSearch(state.search_query, state.kind, props.booking_lifecycle_filter ?? 'all')}
     ${dropdownHtml}
   </header>` : '';
+  const scopedKind = !linkHeader && (state.kind === 'booking' || state.kind === 'project' || state.kind === 'commitment' && props.commitment_filters)
+    ? state.kind : undefined;
+  const scopedTools = scopedKind && props.scoped_list_layout
+    ? renderScopedWorkEntityListTools(scopedKind, state.search_query, props.scoped_list_layout, {
+        picker: dropdownHtml, label: state.selected_source_id === null ? '' : activeOption?.label ?? 'Source unavailable', status: chipsHtml,
+      }, { commitment: props.commitment_filters, booking: scopedKind === 'booking' ? props.booking_lifecycle_filter ?? 'all' : undefined })
+    : '';
   const listSource = `${linkHeader ? '' : dropdownHtml}${chipsHtml}`;
-  const sourceRow = props.header_external && !props.task_list_layout && listSource ? `<div class="work-entity-page-source-row">
+  const sourceRow = props.header_external && !props.task_list_layout && !props.note_list_layout && !scopedTools && listSource ? `<div class="work-entity-page-source-row">
     ${listSource}
   </div>` : '';
 
@@ -176,7 +181,8 @@ export const renderWorkEntityPage = (props: WorkEntityPageProps): string => {
     show_source_label: showSourceLabel,
     empty_state_copy: spec.empty_state_copy,
     search_query: state.search_query,
-    search_external: Boolean(linkHeader),
+    search_external: Boolean(linkHeader || scopedTools),
+    compact_rows: scopedTools ? scopedKind : undefined,
     current_entity_id: readerId,
     ...(props.task_filters !== undefined ? { task_filters: props.task_filters } : {}),
     task_repeat_available: props.task_repeat_available,
@@ -187,7 +193,14 @@ export const renderWorkEntityPage = (props: WorkEntityPageProps): string => {
     ...(props.list_toolbar_html ? { toolbar_html: props.list_toolbar_html } : {}),
     ...(props.task_list_layout ? { task_tools: {
       ...props.task_list_layout,
+      source_html: linkHeader ? '' : dropdownHtml,
+      source_label: state.selected_source_id === null ? '' : activeOption?.label ?? 'Source unavailable',
+      source_status_html: chipsHtml,
+    } } : {}),
+    ...(props.note_list_layout ? { note_tools: {
+      ...props.note_list_layout,
       source_html: listSource,
+      source_label: state.selected_source_id === null ? '' : activeOption?.label ?? 'Source unavailable',
     } } : {}),
     ...(state.kind === 'booking'
       ? { booking_lifecycle_filter: props.booking_lifecycle_filter ?? 'all' }
@@ -230,17 +243,16 @@ export const renderWorkEntityPage = (props: WorkEntityPageProps): string => {
     ${props.footer_html ?? ''}
   </div>`;
   return `
-    <section class="work-entity-page${props.header_external ? ' work-entity-page--external-header' : ''}${props.task_list_layout ? ' work-entity-page--compact-task' : ''}" data-kind="${e(state.kind)}"
+    <section class="work-entity-page${props.header_external ? ' work-entity-page--external-header' : ''}${props.task_list_layout ? ' work-entity-page--compact-task' : ''}${props.note_list_layout ? ' work-entity-page--compact-note' : ''}${scopedTools ? ` work-entity-page--compact-${e(state.kind)}` : ''}" data-kind="${e(state.kind)}"
              aria-labelledby="${e(headingId)}">
       ${props.header_external || props.task_list_layout ? '' : `<header class="work-entity-page-header">
         <h2 class="work-entity-page-title" id="${e(headingId)}">${e(spec.plural_label)}</h2>
         <div class="work-entity-page-source-row">
-          ${dropdownHtml}
-          ${chipsHtml}
+          ${scopedTools ? '' : dropdownHtml + chipsHtml}
           ${createButtonHtml}
         </div>
       </header>`}
-      ${linkHeader}
+    ${linkHeader}${scopedTools}
       ${readerId !== undefined ? `<div class="work-entity-list-workspace work-entity-${e(state.kind)}-workspace">${listBody}${props.booking_reader?.html ?? dialogHtml}</div>${props.booking_reader ? dialogHtml : ''}` : `${sourceRow}${listBody}${dialogHtml}`}
     </section>
   `;

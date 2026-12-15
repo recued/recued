@@ -55,6 +55,7 @@ import {
   type IntakeFormVisitorFieldType,
 } from './redacted-packets.js';
 import {
+  VISITOR_LOOKUP_COMPLETABLE_TARGET_KIND_SET,
   validateVisitorLookupConfig,
   type VisitorLookupConfig,
 } from './visitor-lookup-config.js';
@@ -96,6 +97,8 @@ export const INTAKE_FORM_VISITOR_TEXT_MAX = 500;
 export const INTAKE_FORM_VISITOR_TEXTAREA_MAX = 4000;
 export const INTAKE_FORM_VISITOR_EMAIL_MAX = 254;
 export const INTAKE_FORM_VISITOR_ARRAY_ITEMS_MAX = 16;
+export const INTAKE_FORM_REQUESTED_ITEMS_MAX = 16;
+export const INTAKE_FORM_ITEM_DESCRIPTION_MAX = 300;
 
 /** Spec § A.5.3 line 762 — per-IP submission rate ceiling. The
  *  substrate's `per_endpoint_kind.intake_form` default in
@@ -293,6 +296,8 @@ export interface IntakeFormConfigField {
    *  key ignore it and show the values, but they refuse a `values` entry that is
    *  not a string, so a template written that way would stop installing. */
   readonly value_labels?: Readonly<Record<string, string>>;
+  /** A value from the form's request type question. Required applies when shown. */
+  readonly show_for_request_type?: string;
 }
 
 /** The text a person sees for one of an `enum` field's values: its label, else
@@ -323,6 +328,11 @@ export interface IntakeFormSubmissionProcessingRule {
    *  There is no "no destination" any more. An intake whose answers ARE the
    *  record names `'form_response'`. */
   readonly target_kind: IntakeFormTargetKind;
+  /** Overrides keyed by the request type question's stored choice values. */
+  readonly request_type_targets?: ReadonlyArray<{
+    readonly request_type: string;
+    readonly target_kind: IntakeFormTargetKind;
+  }>;
   /** Visible-field names projected into an entity target's body / fields.
    *  Ignored for `form_response`: its held review summary includes every
    *  visible non-honeypot field, and its canonical record retains every
@@ -373,7 +383,7 @@ export interface IntakeFormSubmissionProcessingRule {
   // it was expecting a bypass, and silently reviewing instead would be a
   // behaviour change they never see.
   /** D-210 WS3 — how this form's fields map onto a `calendar` destination.
-   *  REQUIRED when `target_kind === 'calendar'`, ignored otherwise.
+   *  Required when any submission routes to a calendar event.
    *
    *  🔑 TWO KNOBS, NOT A SHAPE PER USE CASE. A restaurant booking, a hotel
    *  stay, a car rental and a single all-day request are the SAME mapping with
@@ -384,7 +394,7 @@ export interface IntakeFormSubmissionProcessingRule {
    *  cannot express. */
   readonly calendar_mapping?: IntakeFormCalendarMapping;
   /** D-210 WS3 — how this form's fields map onto a `contact` destination.
-   *  Ignored unless `target_kind === 'contact'`. Optional even then: a contact
+   *  Optional for contact destinations. A contact
    *  is keyed on the visitor's email, which the substrate already holds sealed
    *  and resolves server-side — a name is the only thing a FIELD can add. */
   readonly contact_mapping?: IntakeFormContactMapping;
@@ -493,6 +503,8 @@ export interface IntakeFormConfig {
   readonly form_definition: {
     readonly form_definition_id: string;
     readonly fields: ReadonlyArray<IntakeFormConfigField>;
+    /** The required single-choice question shown before the follow-up fields. */
+    readonly request_type_field?: string;
     /** User-only annotation field names — substrate enforces these
      *  NEVER reach the visitor-facing payload (§ A.5.3 line 760). */
     readonly user_only_field_names?: ReadonlyArray<string>;
@@ -505,6 +517,8 @@ export interface IntakeFormConfig {
    *  submit handler renders a receipt (reference id + field echo +
    *  privacy footer) on the success page. */
   readonly visitor_receipt?: VisitorReceiptConfig;
+  /** Show a receipt with a private link for a single text update. */
+  readonly allow_additional_details?: boolean;
   /** D-240 — optional per-endpoint submitter-viewback config. Absent ⇒
    *  disabled (opt-in, like `visitor_receipt` above). When `enabled`, the
    *  submit handler mints a per-record credential and the receipt carries
@@ -516,6 +530,24 @@ export interface IntakeFormConfig {
    *  (`visitor_lookup_requires_receipt`), not left to fail silently. */
   readonly visitor_lookup?: VisitorLookupConfig;
 }
+
+export const intakeFormRequestType = (
+  definition: IntakeFormConfig['form_definition'],
+): IntakeFormConfigField | undefined => definition.request_type_field === undefined
+  ? undefined : definition.fields.find(field => field.name === definition.request_type_field && field.type === 'enum');
+
+export const intakeFormFieldsForRequestType = (
+  definition: IntakeFormConfig['form_definition'],
+  value: unknown,
+): ReadonlyArray<IntakeFormConfigField> => definition.request_type_field === undefined
+  ? definition.fields : definition.fields.filter(field =>
+    field.show_for_request_type === undefined || field.show_for_request_type === value);
+
+export const intakeFormTargetForRequestType = (
+  rule: IntakeFormSubmissionProcessingRule,
+  requestType: unknown,
+): IntakeFormTargetKind => rule.request_type_targets
+  ?.find(route => route.request_type === requestType)?.target_kind ?? rule.target_kind;
 
 // ────────────────────────────────────────────────────────────────
 // Validator
@@ -536,6 +568,7 @@ export type IntakeFormConfigValidationCode =
   | 'field_name_invalid'
   | 'field_name_reserved'
   | 'field_name_duplicate'
+  | 'attachment_fields_too_many'
   | 'field_label_too_long'
   | 'field_type_unknown'
   | 'field_enum_values_empty'
@@ -545,6 +578,10 @@ export type IntakeFormConfigValidationCode =
   | 'field_enum_value_labels_invalid'
   // Two choices of one labelled field would show the visitor the same text.
   | 'field_enum_choice_text_duplicate'
+  | 'request_type_invalid'
+  | 'follow_up_choice_invalid'
+  | 'request_type_target_invalid'
+  | 'request_type_contact_email_required'
   | 'user_only_field_unknown'
   | 'user_only_field_overlaps_visible'
   | 'submission_processing_rule_invalid'
@@ -571,6 +608,7 @@ export type IntakeFormConfigValidationCode =
   | 'domain_allowlist_entry_too_long'
   | 'visitor_fields_invalid'
   | 'visitor_receipt_invalid'
+  | 'additional_details_invalid'
   // D-240 — the viewback config failed its own validator; the detail carries
   // that validator's specific code so a caller can tell a bad ttl from a
   // missing receipt without re-deriving it.
@@ -672,10 +710,68 @@ const isFieldShape = (v: unknown): v is IntakeFormConfigField => {
   return true;
 };
 
+const validateRequestTypeFields = (
+  config: Record<string, unknown>,
+  definition: Record<string, unknown>,
+  fields: ReadonlyArray<IntakeFormConfigField>,
+  chooser: IntakeFormConfigField | undefined,
+): IntakeFormConfigValidationFailure[] => {
+  const followUps = fields.filter(field => field.show_for_request_type !== undefined);
+  if (definition.request_type_field === undefined && followUps.length === 0) return [];
+  const honeypots = (config.anti_spam as { honeypot_fields?: unknown } | undefined)?.honeypot_fields;
+  const isHoneypot = (name: string) => Array.isArray(honeypots) && honeypots.includes(name);
+  if (!chooser || chooser.type !== 'enum' || !chooser.required || chooser.show_for_request_type !== undefined
+    || isHoneypot(chooser.name) || !Array.isArray(chooser.values) || chooser.values.length === 0
+    || new Set(chooser.values).size !== chooser.values.length) {
+    return [{ code: 'request_type_invalid', detail: 'Choose a required single-choice visitor question with distinct choices for the request type.' }];
+  }
+  return followUps.flatMap(field => {
+    const value = field.show_for_request_type;
+    if (typeof value !== 'string' || !chooser.values!.includes(value) || isHoneypot(field.name)) {
+      return [{ code: 'follow_up_choice_invalid' as const, detail: `Choose a valid request type for '${field.label}'.` }];
+    }
+    return [];
+  });
+};
+
+const isIntakeFormTargetKind = (kind: unknown): kind is IntakeFormTargetKind =>
+  INTAKE_FORM_TARGET_KIND_SET.has(kind as IntakeFormTargetKind);
+
+const readRequestTypeTargets = (
+  value: unknown,
+  choices: ReadonlyArray<string>,
+  failures: IntakeFormConfigValidationFailure[],
+): ReadonlyMap<string, IntakeFormTargetKind> => {
+  const targets = new Map<string, IntakeFormTargetKind>();
+  if (value === undefined) return targets;
+  if (!Array.isArray(value) || value.length > choices.length) {
+    failures.push({
+      code: 'request_type_target_invalid',
+      detail: 'Set at most one destination per choice of the request type question.',
+    });
+    return targets;
+  }
+  for (const entry of value) {
+    const route = entry as { request_type?: unknown; target_kind?: unknown } | null;
+    const choice = route?.request_type;
+    if (typeof choice !== 'string' || !choices.includes(choice) || targets.has(choice)
+      || !isIntakeFormTargetKind(route?.target_kind)) {
+      failures.push({
+        code: 'request_type_target_invalid',
+        detail: 'Each destination must name a different choice of the request type question and a supported destination.',
+      });
+      continue;
+    }
+    targets.set(choice, route.target_kind);
+  }
+  return targets;
+};
+
 /** Validate an `IntakeFormConfig`. Pure function — no I/O. Returns the
  *  list of failures; empty array ⇒ valid. */
 export const validateIntakeFormConfig = (
   config: unknown,
+  options: { readonly authoring?: boolean } = {},
 ): ReadonlyArray<IntakeFormConfigValidationFailure> => {
   const failures: IntakeFormConfigValidationFailure[] = [];
   if (config === null || typeof config !== 'object' || Array.isArray(config)) {
@@ -772,6 +868,8 @@ export const validateIntakeFormConfig = (
 
   // form_definition
   let visibleFieldNames: ReadonlySet<string> = new Set();
+  let formFields: ReadonlyArray<IntakeFormConfigField> = [];
+  let requestTypeChoices: ReadonlyArray<string> = [];
   /** D-210 WS3 — visible field name → declared type, for the calendar mapping's
    *  type checks (`start_field` must be a date/datetime, `duration_field` a
    *  number). Populated at the SAME site as `visibleFieldNames` so a field can
@@ -808,6 +906,7 @@ export const validateIntakeFormConfig = (
       }
       const seen = new Set<string>();
       const names: string[] = [];
+      let attachmentCount = 0;
       for (const f of fd.fields) {
         if (!isFieldShape(f)) {
           if (
@@ -843,6 +942,7 @@ export const validateIntakeFormConfig = (
           }
           continue;
         }
+        if (f.type === 'file') attachmentCount += 1;
         // Codex review fold (P2 #3, 2026-05-13) — substrate-reserved
         // names collide with the renderer's hidden controls. The
         // closed set is small (`form_nonce` / `visitor_email` / `t`)
@@ -898,6 +998,15 @@ export const validateIntakeFormConfig = (
           if (labelFailure !== null) failures.push(labelFailure);
         }
       }
+      if (options.authoring && attachmentCount > 1) {
+        failures.push({ code: 'attachment_fields_too_many', detail: 'An intake form can have one file attachment field.' });
+      }
+      formFields = fd.fields.filter(isFieldShape);
+      const chooser = formFields.find(field => field.name === fd.request_type_field);
+      failures.push(...validateRequestTypeFields(c, fd, formFields, chooser));
+      if (chooser?.type === 'enum' && Array.isArray(chooser.values)) {
+        requestTypeChoices = chooser.values.filter((value): value is string => typeof value === 'string');
+      }
       visibleFieldNames = seen;
     }
 
@@ -928,6 +1037,7 @@ export const validateIntakeFormConfig = (
   }
 
   // submission_processing_rule
+  const destinationKinds = new Set<IntakeFormTargetKind>();
   if (
     c.submission_processing_rule === null ||
     typeof c.submission_processing_rule !== 'object' ||
@@ -953,14 +1063,30 @@ export const validateIntakeFormConfig = (
           'submission_processing_rule.target_kind is required. An absent value used to mean '
           + "log-only, which is now spelled 'form_response' — name the destination explicitly.",
       });
-    } else if (
-      typeof r.target_kind !== 'string' ||
-      !INTAKE_FORM_TARGET_KIND_SET.has(r.target_kind as IntakeFormTargetKind)
-    ) {
+    } else if (!isIntakeFormTargetKind(r.target_kind)) {
       failures.push({
         code: 'target_kind_unknown',
         detail: `submission_processing_rule.target_kind must be one of ${INTAKE_FORM_TARGET_KINDS.join(', ')}`,
       });
+    }
+    const requestTypeTargets = readRequestTypeTargets(r.request_type_targets, requestTypeChoices, failures);
+    const defaultTarget = isIntakeFormTargetKind(r.target_kind) ? r.target_kind : undefined;
+    const targetForChoice = (choice: string) => requestTypeTargets.get(choice) ?? defaultTarget;
+    const choices = requestTypeChoices.length > 0 ? requestTypeChoices : [''];
+    for (const choice of choices) {
+      const target = targetForChoice(choice);
+      if (target !== undefined) destinationKinds.add(target);
+    }
+    const calendar = destinationKinds.has('calendar') ? r.calendar_mapping as IntakeFormCalendarMapping | undefined : undefined;
+    const mappedDates = [calendar?.start_field, calendar?.end_field, calendar?.duration_field];
+    for (const field of formFields) {
+      if (field.show_for_request_type !== undefined && mappedDates.includes(field.name)
+        && choices.some(choice => targetForChoice(choice) === 'calendar' && choice !== field.show_for_request_type)) {
+        failures.push({
+          code: 'follow_up_choice_invalid',
+          detail: `Show '${field.label}' for every request type that creates a calendar event.`,
+        });
+      }
     }
     // D-210 Phase C — `auto_accept` is RETIRED. Refuse the key outright
     // rather than ignoring a stale one: it used to mean "skip review", and an
@@ -1047,12 +1173,7 @@ export const validateIntakeFormConfig = (
     //     value" (see the field docs above), so coverage is automatic;
     //   - an INVALID `target_kind` already has its own failure — do not pile a
     //     second, confusing one on top of it.
-    const targetKind = r.target_kind;
-    if (
-      typeof targetKind === 'string'
-      && targetKind !== 'form_response'
-      && INTAKE_FORM_TARGET_KIND_SET.has(targetKind as IntakeFormTargetKind)
-    ) {
+    if ([...destinationKinds].some(kind => kind !== 'form_response')) {
       // Honeypots are visible fields by construction (they render; real people
       // leave them empty), so they are excluded here exactly as
       // `buildEntityShape` excludes them. A spam trap is not owner content.
@@ -1069,20 +1190,23 @@ export const validateIntakeFormConfig = (
       // consumes `contact_name_field` into the contact's name. Counting only
       // the two lists rejects every valid calendar and contact config — six
       // existing WS3 tests said so before this clause existed.
-      const mappingFields = new Set<string>();
       const calMap = r.calendar_mapping as Record<string, unknown> | undefined;
       const conMap = r.contact_mapping as Record<string, unknown> | undefined;
-      for (const key of ['start_field', 'end_field', 'duration_field'] as const) {
-        const v = calMap?.[key];
-        if (typeof v === 'string' && v.length > 0) mappingFields.add(v);
-      }
+      const dateFields = [calMap?.start_field, calMap?.end_field, calMap?.duration_field];
       const contactName = conMap?.contact_name_field;
-      if (typeof contactName === 'string' && contactName.length > 0) {
-        mappingFields.add(contactName);
-      }
-      const placed = new Set([...include, ...attach, ...mappingFields]);
-      for (const name of visibleFieldNames) {
+      const placed = new Set([...include, ...attach]);
+      for (const { name, show_for_request_type } of formFields) {
         if (honeypots.has(name) || placed.has(name)) continue;
+        // Preserve existing single-destination forms with saved slot mappings.
+        if (requestTypeTargets.size === 0 && (dateFields.includes(name) || contactName === name)) continue;
+        const applicableTargets = show_for_request_type === undefined
+          ? destinationKinds : [targetForChoice(show_for_request_type)];
+        // Only the destination that reads a slot can retain the answer in it.
+        const targetKind = [...applicableTargets].find(kind =>
+          kind !== undefined && kind !== 'form_response'
+          && !(kind === 'calendar' && dateFields.includes(name))
+          && !(kind === 'contact' && contactName === name));
+        if (targetKind === undefined) continue;
         failures.push({
           code: 'field_not_placed',
           detail:
@@ -1119,13 +1243,13 @@ export const validateIntakeFormConfig = (
     // and failing the whole config over dead config would make switching
     // targets a destructive act. It is re-validated the moment the target
     // comes back.
-    if (r.target_kind === 'calendar' && r.calendar_mapping === undefined) {
+    if (destinationKinds.has('calendar') && r.calendar_mapping === undefined) {
       failures.push({
         code: 'calendar_mapping_invalid',
-        detail: 'submission_processing_rule.calendar_mapping is required when target_kind is calendar',
+        detail: 'Set a calendar mapping when a submission creates a calendar event.',
       });
     }
-    if (r.target_kind === 'calendar' && r.calendar_mapping !== undefined) {
+    if (destinationKinds.has('calendar') && r.calendar_mapping !== undefined) {
       const m = r.calendar_mapping as Record<string, unknown> | null;
       if (m === null || typeof m !== 'object' || Array.isArray(m)) {
         failures.push({
@@ -1232,7 +1356,7 @@ export const validateIntakeFormConfig = (
     // No `contact_email_field`, deliberately: the contact is keyed on the
     // visitor email the substrate sealed at submit and resolves server-side.
     // A name is all a visitor FIELD can contribute.
-    if (r.target_kind === 'contact' && r.contact_mapping !== undefined) {
+    if (destinationKinds.has('contact') && r.contact_mapping !== undefined) {
       const cm = r.contact_mapping as Record<string, unknown> | null;
       if (cm === null || typeof cm !== 'object' || Array.isArray(cm)) {
         failures.push({
@@ -1250,6 +1374,13 @@ export const validateIntakeFormConfig = (
           });
         }
       }
+    }
+    if (requestTypeTargets.size > 0 && destinationKinds.has('contact')
+      && (c.required_visitor_fields as { email?: unknown } | undefined)?.email !== 'required') {
+      failures.push({
+        code: 'request_type_contact_email_required',
+        detail: 'Require the visitor’s email address when a request type saves to Contacts.',
+      });
     }
   }
 
@@ -1390,6 +1521,9 @@ export const validateIntakeFormConfig = (
       });
     }
   }
+  if (c.allow_additional_details !== undefined && typeof c.allow_additional_details !== 'boolean') {
+    failures.push({ code: 'additional_details_invalid', detail: 'Choose whether visitors can add details after submitting.' });
+  }
 
   // visitor_lookup — D-240. Same shape as the receipt above, with one
   // difference that is the point: the viewback validator is CONTEXTUAL. It
@@ -1413,6 +1547,8 @@ export const validateIntakeFormConfig = (
         if (typeof name === 'string' && typeof type === 'string') fieldTypes.set(name, type);
       }
     }
+    const nonCompletableDestination = [...destinationKinds]
+      .find(kind => !VISITOR_LOOKUP_COMPLETABLE_TARGET_KIND_SET.has(kind));
     const vlFailures = validateVisitorLookupConfig(c.visitor_lookup, {
       // An intake form's records are `intake_form` records by construction —
       // this validator IS the intake-form one. The `scheduling_link` arm is
@@ -1422,12 +1558,7 @@ export const validateIntakeFormConfig = (
       field_types: fieldTypes,
       // § D7 — so `until_resolved` can be refused on a destination that never
       // finishes. Read off the same config being validated.
-      ...(typeof (c.submission_processing_rule as { target_kind?: unknown } | undefined)
-        ?.target_kind === 'string'
-        ? {
-            target_kind: (c.submission_processing_rule as { target_kind: string }).target_kind,
-          }
-        : {}),
+      ...(nonCompletableDestination !== undefined ? { target_kind: nonCompletableDestination } : {}),
     });
     if (vlFailures.length > 0) {
       failures.push({
@@ -1444,17 +1575,38 @@ export const validateIntakeFormConfig = (
 // Submission input shape (POST /submit)
 // ────────────────────────────────────────────────────────────────
 
-/** Visitor-supplied submission input. Per-field values are the raw
- *  strings the visitor typed (no AEAD yet). The handler validates
+export interface IntakeRequestedItem {
+  readonly description: string;
+  readonly quantity: number;
+}
+
+export const isIntakeRequestedItem = (value: unknown): value is IntakeRequestedItem => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const item = value as Partial<IntakeRequestedItem>;
+  return Object.keys(item).length === 2
+    && typeof item.description === 'string'
+    && item.description.trim().length > 0
+    && item.description.length <= INTAKE_FORM_ITEM_DESCRIPTION_MAX
+    && typeof item.quantity === 'number'
+    && Number.isSafeInteger(item.quantity)
+    && item.quantity > 0;
+};
+
+export const intakeRequestedItemLabels = (value: unknown): readonly string[] =>
+  Array.isArray(value)
+    ? value.filter(isIntakeRequestedItem).map(item => `${item.quantity} × ${item.description}`)
+    : [];
+
+/** Visitor-supplied submission input. The handler validates
  *  against the form_definition, encrypts via `form-pii.ts` (one ciphertext
  *  blob per field), and writes the submission_blob row. */
 export interface IntakeFormSubmissionInput {
   readonly visitor_email?: string;
-  /** Per-field visitor values keyed by form_definition field name.
-   *  Field types convert at validation time (number → Number; boolean →
-   *  Boolean; date → ISO-8601 string; enum → closed-list membership;
-   *  array<text> → array of strings; file → blob reference id). */
-  readonly fields: Readonly<Record<string, string | number | boolean | ReadonlyArray<string>>>;
+  /** Values keyed by form_definition field name. Requested items keep their
+   *  submitted order and quantities as numbers. */
+  readonly fields: Readonly<Record<string,
+    string | number | boolean | ReadonlyArray<string> | ReadonlyArray<IntakeRequestedItem>
+  >>;
 }
 
 export type IntakeFormSubmissionValidationCode =
@@ -1539,8 +1691,10 @@ export const validateIntakeFormSubmission = (
     }
   }
 
+  const chooser = intakeFormRequestType(config.form_definition);
+  const activeFields = intakeFormFieldsForRequestType(config.form_definition, chooser && input.fields[chooser.name]);
   const visibleByName: Map<string, IntakeFormConfigField> = new Map();
-  for (const f of config.form_definition.fields) {
+  for (const f of activeFields) {
     visibleByName.set(f.name, f);
   }
 
@@ -1554,7 +1708,7 @@ export const validateIntakeFormSubmission = (
     }
   }
 
-  for (const f of config.form_definition.fields) {
+  for (const f of activeFields) {
     const v = input.fields[f.name];
     const present = v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && v.length === 0);
     if (f.required && !present) {
@@ -1691,6 +1845,23 @@ export const validateIntakeFormSubmission = (
               break;
             }
           }
+        }
+        break;
+      }
+      case 'requested_items': {
+        if (!Array.isArray(v)) {
+          failures.push({ code: 'field_type_mismatch', detail: `'${f.label}' must be a list of items.` });
+        } else if (v.length > INTAKE_FORM_REQUESTED_ITEMS_MAX) {
+          failures.push({
+            code: 'field_array_too_many',
+            detail: `Add up to ${INTAKE_FORM_REQUESTED_ITEMS_MAX} items for '${f.label}'.`,
+          });
+        } else {
+          const invalid = v.findIndex(item => !isIntakeRequestedItem(item));
+          if (invalid !== -1) failures.push({
+            code: 'field_value_invalid',
+            detail: `Item ${invalid + 1} in '${f.label}' needs a description (up to ${INTAKE_FORM_ITEM_DESCRIPTION_MAX} characters) and a positive whole quantity.`,
+          });
         }
         break;
       }

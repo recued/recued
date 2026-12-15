@@ -105,6 +105,20 @@ describe('Records saved-view alerts through real paged queries and notification 
     await h.runtime.tick(); expect(h.notify).not.toHaveBeenCalled();
   });
 
+  it('preserves an alert baseline when grouping changes the view presentation', async () => {
+    const h = setup();
+    h.create('old');
+    const view = h.configure(h.newView(), true);
+    h.create('new');
+    if (view.definition.tab !== 'records') throw new Error('Expected Records view');
+    h.views.update({ id: view.id, expected_revision: view.revision,
+      definition: { ...view.definition, group_by: 'status' } });
+    await h.runtime.tick();
+    expect(h.notify).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'New record in “Open jobs”', text: expect.stringContaining('A record now matches'),
+    }), undefined, expect.anything());
+  });
+
   it('keeps the baseline through pack unavailability and rejects missing fields without altering the saved rule', async () => {
     const h = setup(); h.create('old'); const view = h.configure(h.newView(), true);
     h.records.orphanNamespace(owner);

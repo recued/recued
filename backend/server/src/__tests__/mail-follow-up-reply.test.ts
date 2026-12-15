@@ -17,8 +17,10 @@ const fixture = async (optIn = true) => {
   const activities = createSQLiteCollection<ActivityEntry>(f.db, 'reply_handoff_activities');
   const audit = createAuditLogStore(createInMemoryCollection<AuditEntry>(), activities);
   const notices = createMailFollowUpReplyAlertStore(f.db), notify = vi.fn<NotificationBlock['notify']>(async () => {}), update = vi.fn();
-  let quiet = false, enabled = true, historyFails = false, beforeHistory: (() => Promise<void>) | undefined;
+  let quiet = false, enabled = true, historyFails = false, beforeHistory: (() => Promise<void>) | undefined, held = false;
+  const heldAsked: Array<{ slug: string; record_id: string }> = [];
   const makeRuntime = () => createMailFollowUpReplyAlertRuntime({ store: notices, service: f.service, notifier: { notify }, update,
+    threadHeld: (reply) => { heldAsked.push(reply); return held; },
     now: f.now, isQuiet: () => quiet, canRun: () => enabled, getPublicBaseUrl: () => 'https://owner.example.test/',
     auditLog: { async logActivity(entry) { await beforeHistory?.(); if (historyFails) throw new Error('History unavailable.'); await audit.logActivity(entry); } },
     validateOwner: async () => { f.principal.validate(); return () => f.principal.validate(); },
@@ -26,7 +28,8 @@ const fixture = async (optIn = true) => {
   const runtime = makeRuntime();
   return { ...f, request, watch, notices, activities, audit, notify, update, runtime, makeRuntime,
     quiet: (value: boolean) => { quiet = value; }, enabled: (value: boolean) => { enabled = value; },
-    historyFails: (value: boolean) => { historyFails = value; }, beforeHistory: (hook?: typeof beforeHistory) => { beforeHistory = hook; } };
+    historyFails: (value: boolean) => { historyFails = value; }, beforeHistory: (hook?: typeof beforeHistory) => { beforeHistory = hook; },
+    held: (value: boolean) => { held = value; }, heldAsked };
 };
 const receive = async (f: Awaited<ReturnType<typeof fixture>>) => { f.add(); return f.service.check(f.watch.id); };
 
@@ -113,6 +116,18 @@ describe('opt-in reply-arrived alerts', () => {
     // D-408 slice 7b — the alert names the reply by its ids, never its words, so a reply to it on Telegram reads it.
     expect(f.notify.mock.calls[0]![0]).toMatchObject({ mail_ref: { slug: mail_ref.slug, record_id: 'ordinary' } });
     expect(JSON.stringify(f.notify.mock.calls[0]![0])).not.toContain('ordinary-source');
+  });
+  it('D-410 slice 3 — stands down while an AI automation works the reply\'s thread: no alert, no history line', async () => {
+    const f = await fixture(); f.held(true);
+    await receive(f); await f.runtime.tick(); await f.makeRuntime().tick();
+    const { mail_ref } = await f.service.getReply({ id: f.watch.id });
+    expect(f.heldAsked.at(-1)).toMatchObject({ slug: mail_ref.slug, record_id: mail_ref.record_id });
+    expect(f.notify).not.toHaveBeenCalled();
+    expect(f.update).not.toHaveBeenCalled();
+    expect(f.notices.get(f.watch.id)).toBeUndefined();
+    // No automation holds it: the same reply alerts once, as before.
+    f.held(false); await f.runtime.tick();
+    expect(f.notify).toHaveBeenCalledTimes(1);
   });
   it('honors quiet hours and pause, then persists one private alert and delegates channels once across restarts', async () => {
     const f = await fixture(), replied = await receive(f); f.quiet(true); await f.runtime.tick();

@@ -1,15 +1,19 @@
 import { decimal, compare, plus, format, average, type Decimal } from './csv-decimal.js';
 import { compileCsvExpression } from './csv-expressions.js';
-import { CSV_TOOLKIT_LIMITS as LIMITS, type CsvTransformInput, type CsvTableSummary, type CsvAggregation } from '@recued/contracts';
+import { CSV_TOOLKIT_LIMITS as LIMITS, type CsvTransformInput,
+  type CsvTableSummary, type CsvAggregation } from '@recued/contracts';
 import { csv_parse } from './object.js';
 
 export interface CsvTable { columns: string[]; rows: string[][] }
-export interface CsvTableOperationResult { table: CsvTable; counts: Record<string, number>; notes: string[] }
+export interface CsvJoinRename { from: string; to: string }
+export interface CsvTableOperationResult {
+  table: CsvTable; counts: Record<string, number>; notes: string[]; join_renames?: CsvJoinRename[];
+}
 const fail = (message: string): never => { throw new Error(`CSV Toolkit: ${message}`); };
-const checkColumns = (columns: string[]): void => {
+const checkColumns = (columns: string[], duplicateError = 'duplicate column names; rename them before processing'): void => {
   if (!columns.length || columns.length > LIMITS.columns) fail(`output must have 1 to ${LIMITS.columns} columns`);
   if (columns.some(c => !c.trim() || c.length > 512 || c.includes('\0'))) fail('column names must be nonempty and at most 512 characters');
-  if (new Set(columns).size !== columns.length) fail('duplicate column names; rename them before processing');
+  if (new Set(columns).size !== columns.length) fail(duplicateError);
   if (JSON.stringify(columns).length > 8192) fail('column names exceed the 8192-character metadata limit');
 };
 
@@ -64,8 +68,8 @@ const positions = (table: CsvTable, names: string[]): number[] => names.map(name
   const index = table.columns.indexOf(name);
   return index < 0 ? fail(`column ${JSON.stringify(name)} does not exist`) : index;
 });
-const output = (columns: string[]) => {
-  checkColumns(columns);
+const output = (columns: string[], duplicateError?: string) => {
+  checkColumns(columns, duplicateError);
   const encode = new TextEncoder();
   let bytes = encode.encode(encodeCsvRow(columns)).byteLength;
   const rows: string[][] = [];
@@ -94,7 +98,8 @@ const indexRows = (table: CsvTable, indices: number[], unique: boolean, label: s
   return index;
 };
 
-export const operateCsvTable = (left: CsvTable, input: CsvTransformInput, right?: CsvTable): CsvTableOperationResult => {
+export const operateCsvTable = (left: CsvTable, input: CsvTransformInput & { suffixes?: readonly [string, string] },
+  right?: CsvTable): CsvTableOperationResult => {
   const counts: Record<string, number> = { input_rows: left.rows.length, ...(right ? { other_rows: right.rows.length } : {}) };
   const notes: string[] = [];
   const pair = (): CsvTable => right ?? fail('this operation needs a second CSV');
@@ -224,22 +229,55 @@ export const operateCsvTable = (left: CsvTable, input: CsvTransformInput, right?
       const unique = input.duplicates === 'error';
       indexRows(left, li, unique, 'Left CSV');
       const index = indexRows(other, ri, unique, 'Right CSV');
-      const out = output([...left.columns, ...other.columns.map(c => input.right_prefix + c)]);
+      const suffixes = input.suffixes;
+      const sharedKeys = new Map<number, number>();
+      if (suffixes) {
+        for (const [key, leftIndex] of li.entries()) {
+          const rightIndex = ri[key]!;
+          if (left.columns[leftIndex] === other.columns[rightIndex]) sharedKeys.set(leftIndex, rightIndex);
+        }
+      }
+      const sharedRight = new Set(sharedKeys.values());
+      const leftNames = new Set(left.columns), rightNames = new Set(other.columns);
+      const rightFields = other.columns.flatMap((column, position) => {
+        if (sharedRight.has(position)) return [];
+        const prefix = suffixes ? '' : input.right_prefix;
+        const suffix = suffixes && leftNames.has(column) ? suffixes[1] : '';
+        return [{ position, name: prefix + column + suffix }];
+      });
+      const leftColumns = left.columns.map((column, position) =>
+        suffixes && !sharedKeys.has(position) && rightNames.has(column) ? column + suffixes[0] : column);
+      const out = output([...leftColumns, ...rightFields.map(field => field.name)], suffixes
+        ? 'join suffixes produce duplicate column names. Choose suffixes that keep all output names unique, or rename the conflicting input columns.'
+        : 'join right_prefix produces duplicate column names. Use a different right_prefix for this right source, or rename the conflicting input columns.');
+      const blankLeft = left.columns.map(() => ''), blankRight = other.columns.map(() => '');
+      const joinedRow = suffixes
+        ? (l?: string[], r?: string[]) => [
+          ...left.columns.map((_, i) => l?.[i] ?? r?.[sharedKeys.get(i) ?? -1] ?? ''),
+          ...rightFields.map(({ position }) => r?.[position] ?? ''),
+        ]
+        : (l?: string[], r?: string[]) => [...(l ?? blankLeft), ...(r ?? blankRight)];
       const matchedRight = new Set<number>(); let matchedLeft = 0;
       for (const row of left.rows) {
         const key = keyOf(row, li), matches = key === null ? undefined : index.get(key);
         if (matches) {
           matchedLeft++;
-          for (const i of matches) { out.push([...row, ...other.rows[i]!]); matchedRight.add(i); }
-        } else if (input.join_type !== 'inner') out.push([...row, ...other.columns.map(() => '')]);
+          for (const i of matches) { out.push(joinedRow(row, other.rows[i]!)); matchedRight.add(i); }
+        } else if (input.join_type !== 'inner') out.push(joinedRow(row));
       }
       if (input.join_type === 'full') other.rows.forEach((row, i) => {
-        if (!matchedRight.has(i)) out.push([...left.columns.map(() => ''), ...row]);
+        if (!matchedRight.has(i)) out.push(joinedRow(undefined, row));
       });
       counts.matched_left = matchedLeft; counts.unmatched_left = left.rows.length - matchedLeft;
       counts.matched_right = matchedRight.size; counts.unmatched_right = other.rows.length - matchedRight.size;
-      notes.push('Keys match exact text. Empty or whitespace-only keys never match. Right-hand columns carry the chosen prefix.');
-      return { table: out.table, counts, notes };
+      notes.push(suffixes
+        ? 'Keys match exact text. Empty or whitespace-only keys never match. Shared keys appear once. Suffixes distinguish overlapping non-key columns.'
+        : 'Keys match exact text. Empty or whitespace-only keys never match. Right-hand columns carry the chosen prefix.');
+      const join_renames = [
+        ...leftColumns.map((to, position) => ({ from: left.columns[position]!, to })),
+        ...rightFields.map(({ position, name }) => ({ from: other.columns[position]!, to: name })),
+      ].filter(({ from, to }) => from !== to);
+      return { table: out.table, counts, notes, join_renames };
     }
     case 'diff': {
       const other = pair();

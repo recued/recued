@@ -23,10 +23,12 @@
  */
 
 import { registerRunQuestionHandler } from '../../run-question.js';
+import type { OwnerAskAdvisor } from '../../owner-ask-advice.js';
 import { preparedInboxApprovalActivity } from '../../reception-inbox-prepared-answer.js';
 import { createPreparedInboxRejectionRecorder } from '../../reception-inbox-prepared-rejection.js';
 import { createReceptionInboxSubviewStore } from '../../storage/reception-inbox-subview-store.js';
 import {
+  CHAIN_RULE_OPTION_ID,
   isBrowserPassOptionId,
   TRIGGER_PREAPPROVAL_OPTION_ID,
   KIND_GRANT_OPTION_ID,
@@ -77,9 +79,14 @@ import {
   type RemoteChannel,
 } from '@recued/notification';
 import {
+  HELD_BATCH_HOLD_OPTION_ID,
+  HELD_BATCH_RELEASE_OPTION_ID,
   NEVER_ASK_OPERATION_OPTION_ID,
   RELAX_OPERATION_TO_ASK_OPTION_ID,
   readPreflightOverrideOffer,
+  isHeldBatchAsk,
+  isPreflightApprovalKind,
+  preflightAskHolds,
   raiseInDoubtAsks,
   registerInDoubtHandler,
   registerPreflightHandler,
@@ -100,6 +107,7 @@ import {
   type ServerPreflightResumer,
 } from '../../preflight-resumer.js';
 import { createPausedAnswerRefusal } from '../../pause-approval.js';
+import { createHeldBatchHold } from '../../ai-automation/held-batch-hold.js';
 import {
   createBatchApprovalCoordinator,
   type BatchApprovalCoordinator,
@@ -149,6 +157,12 @@ export interface ComposeNotificationBlockDeps {
   /** D-137 — late-bound chat sink for a run that settled after its turn.
    *  Absent ⇒ late results are not recallable, the behaviour before this. */
   readonly getRunSettledSink?: () => ((settled: PreflightRunSettled) => void) | undefined;
+  /** D-410 ruling 19 — the AI's advice on the owner's asks, late-bound: the listeners compose it, after this block.
+   *  Each ask raised starts its advice, and each held call's answer is kept beside it. Absent ⇒ no advice. */
+  readonly getAskAdvisor?: () => OwnerAskAdvisor | undefined;
+  /** D-410 ruling 22, step 3a — each owner's answer to a held action, kept as a decision of its chain (its run, or a
+   *  held call's hold id): who let it through. Absent ⇒ none is kept. */
+  readonly runDecisions?: Pick<import('../../storage/run-decision-store.js').RunDecisionStore, 'record'>;
   /** What an owner's page-started run answered once its approval let it
    *  finish, for `execution.get` to hand the page still showing "held".
    *  Absent ⇒ that page keeps its note, the behaviour before this. */
@@ -283,6 +297,12 @@ export interface NotificationBlockBundle {
    *  a run is still under way (`ServerPreflightResumer.isResumingRun`), for
    *  the webhook reconcile. */
   isResumingRun: ServerPreflightResumer['isResumingRun'];
+  /** D-410 ruling 23, step 23d — the undecorated resumer's withdrawal of a held run a newer version replaced: it
+   *  answers no ask, so none of a Deny's lessons are kept. */
+  withdrawHeldRun: ServerPreflightResumer['withdrawHeldRun'];
+  /** D-410 slice 10, part 2 — the undecorated resumer's go of a call held for its time (Notify first) that nobody
+   *  stopped: it answers no ask, so nothing records an answer of the owner's. */
+  goUnstopped: ServerPreflightResumer['goUnstopped'];
   batchApprovals: BatchApprovalCoordinator;
   /** Narrow LIVE read of a batch row's membership — the `/ask` landing needs
    *  to know whether a batch-registered ask covers ONE member or many before
@@ -357,12 +377,34 @@ export const answerActivitySubject = (
   };
 };
 
+/** D-410 ruling 22, step 3a — the owner's answer to a held action's ask, as a decision of each chain it answered (a
+ *  gathered approval answers several): let through or refused, where they answered, and when. Another kind of ask, or
+ *  a reminder's answer, decides nothing here. */
+export const ownerAnswerDecisions = (
+  record: Pick<AnswerAuditRecord, 'ask_id' | 'handler_kind' | 'handler_payload' | 'option' | 'answered_at' | 'answered_via'
+    | 'reminder'>,
+): import('../../storage/run-decision-store.js').RunDecisionInput[] => {
+  if (record.reminder === true || !isPreflightApprovalKind(record.handler_kind)) return [];
+  const subject = answerActivitySubject(record.handler_payload);
+  const action = answerAuditAction(record.option, record);
+  // D-410 slice 10, part 3 — a held batch's Hold decides none of its calls: each is decided by its own answer.
+  if (action === 'approval_hold') return [];
+  const verdict = action === 'approval_allow' ? 'let_through' as const : 'refused' as const;
+  return preflightAskHolds({ handler_kind: record.handler_kind, handler_payload: record.handler_payload ?? {} })
+    .flatMap((hold) => (hold.run_id === undefined ? [] : [{
+      decision_id: `owner:${record.ask_id}:${hold.run_id}`, chain_id: hold.run_id, at: record.answered_at,
+      by: 'owner' as const, verdict, via: record.answered_via,
+      ...(subject.operation_id !== undefined ? { operation_id: subject.operation_id } : {}),
+      ...(subject.step_id !== undefined ? { step_id: subject.step_id } : {}),
+    }]));
+};
+
 export const buildAnswerActivity = (record: AnswerAuditRecord): ActivityEntry => ({
   // `(answered_at, ask_id)` is unique by construction — the block calls this
   // once per ask, inside the once-only `open → answered` dedup window.
   activity_id: `notification.answered-${record.answered_at}-${record.ask_id}`,
   timestamp: record.answered_at,
-  action: record.reminder ? 'reminder_answer' : answerAuditAction(record.option),
+  action: record.reminder ? 'reminder_answer' : answerAuditAction(record.option, record),
   target: record.ask_id,
   ...answerActivitySubject(record.handler_payload),
   // Structured beside the prose: the channel that carried the winning answer
@@ -390,9 +432,20 @@ export const buildAnswerActivities = (record: AnswerAuditRecord): ActivityEntry[
  *  unrecognised option, records as `approval_deny`, which is the safe
  *  direction for a record of what someone agreed to.
  *  ⚠ The detail line always carries the RAW option, so an unusual answer is
- *  never misread as a plain denial by a human reading the row. */
-const answerAuditAction = (option: string): ActivityAction =>
-  option === 'approve'
+ *  never misread as a plain denial by a human reading the row.
+ *
+ *  D-410 slice 10, part 3 — a held batch's two answers, on a held batch's ask only (another ask's "release" or "hold"
+ *  is a pack's string): Release lets every call go, and Hold decides none of them (`approval_hold`), each kept waiting
+ *  with an approval of its own whose answer is recorded as its own. */
+const answerAuditAction = (
+  option: string,
+  ask: { readonly handler_kind: string; readonly handler_payload?: Record<string, unknown> },
+): ActivityAction => {
+  if (isHeldBatchAsk({ handler_kind: ask.handler_kind, handler_payload: ask.handler_payload ?? {} })) {
+    if (option === HELD_BATCH_RELEASE_OPTION_ID) return 'approval_allow';
+    if (option === HELD_BATCH_HOLD_OPTION_ID) return 'approval_hold';
+  }
+  return option === 'approve'
   || option === 'allow_session'
   // D-335 slice F — "Allow on <site> for this session" / "Always allow on <site>".
   || isBrowserPassOptionId(option)
@@ -400,10 +453,14 @@ const answerAuditAction = (option: string): ActivityAction =>
   || option === TRIGGER_PREAPPROVAL_OPTION_ID
   // D-177 N.15 — "Allow in this chat".
   || option === KIND_GRANT_OPTION_ID
+  // D-409 ruling 16 — "Always allow (30 days / 100 uses)": a learned chain rule, minted as the call goes. It was missing
+  // here, so the owner's yes was kept as a denial and decided as a refusal (found 2026-12-08, building part 3).
+  || option === CHAIN_RULE_OPTION_ID
   || option === NEVER_ASK_OPERATION_OPTION_ID
   || option === RELAX_OPERATION_TO_ASK_OPTION_ID
     ? 'approval_allow'
     : 'approval_deny';
+};
 
 export const withBeforePreflightResume = (
   resumer: PreflightResumer,
@@ -419,6 +476,27 @@ export const withBeforePreflightResume = (
       await resumer.resumeRun(checkpoint, context);
     },
     denyRun: (checkpoint, context) => resumer.denyRun(checkpoint, context),
+  };
+};
+
+/** D-410 ruling 19 — the owner's answer to a held call, kept beside the AI's advice on its ask: approved when the run
+ *  goes on, declined when it is denied. Kept before the run goes on, so a resume that fails keeps the answer; a held
+ *  call with no advice keeps nothing. */
+export const withAskAdviceDecisions = (
+  resumer: PreflightResumer,
+  getAskAdvisor: (() => OwnerAskAdvisor | undefined) | undefined,
+): PreflightResumer => {
+  if (getAskAdvisor === undefined) return resumer;
+  return {
+    ...resumer,
+    async resumeRun(checkpoint, context) {
+      getAskAdvisor()?.decided(checkpoint.checkpoint_id, 'approved');
+      await resumer.resumeRun(checkpoint, context);
+    },
+    async denyRun(checkpoint, context) {
+      getAskAdvisor()?.decided(checkpoint.checkpoint_id, 'declined');
+      await resumer.denyRun(checkpoint, context);
+    },
   };
 };
 
@@ -448,7 +526,7 @@ export const composeNotificationBlock = (
     emailChannel,
   } = deps;
 
-  const askStore = createAskStore(
+  const storedAsks = createAskStore(
     (() => {
       const asks = createSQLiteCollection<PendingAsk>(db, 'pending_asks');
       // Without these the store's field queries are still correct but still
@@ -458,6 +536,16 @@ export const composeNotificationBlock = (
       return asks;
     })(),
   );
+  // D-410 ruling 19 — every ask raised, once it is stored and before any channel sends it: the AI's advice on a held
+  // pack action the owner switched it on for begins, in the background, so the ask is never held back by it.
+  const askStore: typeof storedAsks = deps.getAskAdvisor === undefined ? storedAsks : {
+    ...storedAsks,
+    create: async (ask) => {
+      await storedAsks.create(ask);
+      const advisor = deps.getAskAdvisor!();
+      if (advisor !== undefined) void advisor.onAsk(ask);
+    },
+  };
   const settingsStore = createNotificationSettingsStore(
     createSQLiteCollection<NotificationSettings>(db, 'notification_settings'),
   );
@@ -540,7 +628,13 @@ export const composeNotificationBlock = (
             eventBus.emit({
               kind: 'notification.ask_closed',
               ask_id: event.ask_id,
+              // D-410 ruling 23, step 23f — and why it closed, when the owner is to be told.
+              ...(event.note !== undefined ? { note: event.note } : {}),
             });
+            return;
+          // D-410 slice 10, part 3 — a listed ask: the app's lists read again; no Bridge names the kind.
+          case 'notification.ask_listed':
+            eventBus.emit({ kind: 'notification.ask_listed', ask_id: event.ask_id });
             return;
         }
       } catch {
@@ -777,6 +871,10 @@ export const composeNotificationBlock = (
     // the ask and normal retention.
     recordAnswerAudit: async record => {
       for (const activity of buildAnswerActivities(record)) await auditLog.logActivity(activity);
+      // D-410 ruling 22, step 3a — and, for a held action's ask, the owner's decision on each hold it answered.
+      for (const decision of ownerAnswerDecisions(record)) {
+        try { deps.runDecisions?.record(decision); } catch { /* the answer stands; its history line is advisory */ }
+      }
     },
   });
 
@@ -854,12 +952,19 @@ export const composeNotificationBlock = (
 
   registerPreflightHandler(block, {
     checkpointStore,
-    resumer,
+    // D-410 ruling 19 — each answer kept beside the AI's advice on its ask.
+    resumer: withAskAdviceDecisions(resumer, deps.getAskAdvisor),
     recordPreparedDenial,
     batchApprovals: batchApprovals.hooks,
     ...(deps.upsertOverride !== undefined
       ? { upsertOverride: deps.upsertOverride }
       : {}),
+    // D-410 slice 10, part 3 — a held batch's Hold: each call keeps an approval of its own, listed with no notice.
+    holdEach: createHeldBatchHold({
+      checkpointStore,
+      block,
+      ...(deps.gatedActionStore !== undefined ? { gatedActionStore: deps.gatedActionStore } : {}),
+    }),
   });
   // D-402 slice F3 — the question before a run: its answer grants what it names in the pre-approval
   // store (read when the answer comes, like the resumer's own deps) and starts or ends the run.
@@ -980,6 +1085,8 @@ export const composeNotificationBlock = (
     continueHeldRun: baseResumer.continueHeldRun,
     settleDiedTryAgain: baseResumer.settleDiedTryAgain,
     isResumingRun: baseResumer.isResumingRun,
+    withdrawHeldRun: baseResumer.withdrawHeldRun,
+    goUnstopped: baseResumer.goUnstopped,
     batchApprovals,
     getBatch: async (batch_id: string) => await batchAskStore.get(batch_id),
     reconcileOpenBatch: (batch_id: string) =>

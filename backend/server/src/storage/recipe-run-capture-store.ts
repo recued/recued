@@ -1,5 +1,5 @@
-/** Bounded, encrypted, process-local captures. Restart/expiry drops private data;
- * only the owner's explicit regression-suite import reaches durable storage. */
+/** Process-local, encrypted capture reviews. Scheduled failures can reopen a
+ * review from the schedule's retained candidate. */
 import { randomUUID } from 'node:crypto';
 import { RpcError, RECIPE_RUN_CAPTURE_LIMITS as LIMIT, parseRecipeRegressionCases,
   type RecipeRunCaptureRequest, type RecipeRunCaptureSummary, type RecipeRunCaptureRead,
@@ -10,9 +10,11 @@ import { buildRecipeRunCaptureDraft, copyRecipeCaptureJson, capturedRecipeDigest
 import type { PreapprovalCodec } from './preapproval-codec.js';
 import type { RecipeRegressionStore } from './recipe-regression-store.js';
 import type { InternalExecuteOverrides } from '../types.js';
+import type { RetainedScheduleFailure } from './schedule-failure-tests.js';
 interface Entry {
   actor: string; summary: RecipeRunCaptureSummary; encrypted: string;
   expiry?: ReturnType<typeof setTimeout>; importing?: boolean;
+  retained?: RetainedScheduleFailure;
   pending?: { id: string; digest: string; encrypted: string };
 }
 const unavailable = (message: string): never => { throw new RpcError('not_found',message,404); };
@@ -20,15 +22,29 @@ const unavailable = (message: string): never => { throw new RpcError('not_found'
 export const TRIAL_NOT_FINISHED = 'The trial did not finish, so it is no saved test. Try the recipe again once it works.';
 export const createRecipeRunCaptureStore = (codec: PreapprovalCodec,suites: RecipeRegressionStore,now = Date.now) => {
   const entries = new Map<string,Entry>(); let active = 0;
-  const purge = (): void => { for (const [id,entry] of entries) if (entry.summary.expires_at <= now()) { clearTimeout(entry.expiry); entries.delete(id); } };
+  const key = (actor: string, id: string): string => JSON.stringify([actor, id]);
+  const entryKey = (entry: Entry): string => key(entry.actor, entry.summary.capture_id);
+  const purge = (): void => {
+    for (const [id, entry] of entries) {
+      if (entry.summary.expires_at > now() && (!entry.retained || entry.retained.current())) continue;
+      clearTimeout(entry.expiry);
+      entries.delete(id);
+    }
+  };
   const check = (owner: () => void): void => { owner(); codec.assertUnlocked(); };
   const current = (id: string,actor: string,owner: () => void): Entry => {
-    check(owner); purge(); const entry = entries.get(id);
-    if (!entry || entry.actor !== actor) return unavailable('The capture expired, was removed, or belongs to another paired client.');
+    check(owner); purge(); const entry = entries.get(key(actor, id));
+    if (!entry) return unavailable('The capture expired, was removed, or belongs to another paired client.');
     return entry;
   };
   const live = (entry: Entry,owner: () => void): void => {
-    check(owner); if (entries.get(entry.summary.capture_id) !== entry || entry.summary.expires_at <= now()) unavailable('The capture expired or was removed.');
+    check(owner); if (entries.get(entryKey(entry)) !== entry || entry.summary.expires_at <= now()) unavailable('The capture expired or was removed.');
+    if (entry.retained && !entry.retained.current()) unavailable('This schedule no longer keeps that failed run.');
+  };
+  const expire = (entry: Entry): void => {
+    const id = entryKey(entry);
+    entry.expiry = setTimeout(() => { if (entries.get(id) === entry) entries.delete(id); }, LIMIT.ttl_ms);
+    entry.expiry.unref();
   };
   const retain = (entry: Entry,encrypted: string,pending?: Entry['pending']): void => {
     let retained = Buffer.byteLength(encrypted) + Buffer.byteLength(pending?.encrypted ?? '');
@@ -42,7 +58,6 @@ export const createRecipeRunCaptureStore = (codec: PreapprovalCodec,suites: Reci
     if (entry.summary.state !== 'ready') return { capture: summary(entry),draft: null };
     const encrypted = entry.encrypted, draft = await codec.open(encrypted); live(entry,owner);
     if (entry.encrypted !== encrypted || entry.summary.state !== 'ready') throw new RpcError('capture_conflict','Capture changed while loading.',409);
-    // Only this module writes the authenticated envelope.
     return { capture: summary(entry),draft: draft as RecipeRunCaptureRead['draft'] };
   };
   return {
@@ -52,8 +67,7 @@ export const createRecipeRunCaptureStore = (codec: PreapprovalCodec,suites: Reci
       const encrypted = codec.sealSync(copyRecipeCaptureJson(request)); check(owner);
       const created_at = now(), entry: Entry = { actor,encrypted: '',summary: { capture_id: randomUUID(),recipe_id: request.recipe_id,
         created_at,expires_at: created_at + LIMIT.ttl_ms,state: 'prepared' } };
-      retain(entry,encrypted); entries.set(entry.summary.capture_id,entry);
-      entry.expiry = setTimeout(() => { if (entries.get(entry.summary.capture_id) === entry) entries.delete(entry.summary.capture_id); },LIMIT.ttl_ms); entry.expiry.unref();
+      retain(entry,encrypted); entries.set(entryKey(entry),entry); expire(entry);
       return summary(entry);
     },
     list(recipeId: string,actor: string,owner: () => void) {
@@ -61,10 +75,27 @@ export const createRecipeRunCaptureStore = (codec: PreapprovalCodec,suites: Reci
         .map(summary).sort((a,b) => b.created_at - a.created_at) };
     },
     read,
+    openScheduled(retained: RetainedScheduleFailure, actor: string, owner: () => void): Promise<RecipeRunCaptureRead> {
+      check(owner); purge();
+      if (!retained.current()) return unavailable('This schedule no longer keeps that failed run.');
+      const id = key(actor, retained.capture_id);
+      if (!entries.has(id)) {
+        if (entries.size >= LIMIT.entries) throw new RpcError('capture_limit', 'Keep at most 32 temporary captures.', 409);
+        const entry: Entry = {
+          actor, encrypted: '', retained,
+          summary: { capture_id: retained.capture_id, recipe_id: retained.recipe_id, run_id: retained.run_id,
+            created_at: retained.created_at, expires_at: now() + LIMIT.ttl_ms, state: 'ready', run_outcome: 'failed', scheduled: true },
+        };
+        retain(entry, retained.encrypted);
+        entries.set(id, entry);
+        expire(entry);
+      }
+      return read(retained.capture_id, actor, owner);
+    },
     remove(id: string,actor: string,owner: () => void): { deleted: true } {
       const entry = current(id,actor,owner);
       if (entry.summary.state === 'running') throw new RpcError('capture_conflict','Wait for the run to finish before removing its capture.',409);
-      clearTimeout(entry.expiry); entries.delete(id); return { deleted: true };
+      clearTimeout(entry.expiry); entries.delete(entryKey(entry)); return { deleted: true };
     },
     async run(id: string,actor: string,owner: () => void,
       execute: (request: RecipeRunCaptureRequest,observer: NonNullable<InternalExecuteOverrides['regression_capture']>) => Promise<RecipeRunCaptureResult['execution']>): Promise<RecipeRunCaptureResult> {
@@ -123,9 +154,9 @@ export const createRecipeRunCaptureStore = (codec: PreapprovalCodec,suites: Reci
         created_at,expires_at: created_at + LIMIT.ttl_ms,state: 'running',trial: true } };
       const keep = (): void => {
         clearTimeout(entry.expiry); entry.summary.expires_at = now() + LIMIT.ttl_ms;
-        entry.expiry = setTimeout(() => { if (entries.get(entry.summary.capture_id) === entry) entries.delete(entry.summary.capture_id); },LIMIT.ttl_ms); entry.expiry.unref();
+        expire(entry);
       };
-      entries.set(entry.summary.capture_id,entry); keep();
+      entries.set(entryKey(entry),entry); keep();
       let input: RecipeRunCaptureInput | undefined, reason = ''; const parts: ExecutionResult[] = [];
       let settle!: (capture: RecipeRunCaptureSummary) => void;
       const done = new Promise<RecipeRunCaptureSummary>(resolve => { settle = resolve; });
@@ -133,7 +164,7 @@ export const createRecipeRunCaptureStore = (codec: PreapprovalCodec,suites: Reci
         entry.encrypted = ''; entry.summary.state = 'unavailable'; entry.summary.reason = why; settle(summary(entry));
       };
       const finish = async (): Promise<void> => {
-        if (entries.get(entry.summary.capture_id) !== entry) { settle(summary(entry)); return; }
+        if (entries.get(entryKey(entry)) !== entry) { settle(summary(entry)); return; }
         const last = parts.at(-1);
         if (reason || !input || !last) { unavailable(reason || 'The recipe did not reach the capture boundary.'); return; }
         if (!last.success) { unavailable(TRIAL_NOT_FINISHED); return; }

@@ -43,6 +43,7 @@
 
 import { MAIL_FACT_EVENT_PLATFORM, type EventTrigger } from '@recued/contracts';
 import type { WarehouseEvent } from '@recued/warehouse-events';
+import type { TraceProgress } from './trace.js';
 
 /** Maximum entries per `(trigger_id, record_id)` queue.
  *  In-flight + one coalesced tail. Higher depths offer no semantic
@@ -75,6 +76,7 @@ export interface TriggerQueueEntry {
   readonly trigger: EventTrigger;
   readonly event: WarehouseEvent;
   readonly candidate?: object;
+  readonly trace?: TraceProgress;
   /** Where it was parked, when a replay brought it back (see
    *  `EventTriggersStore.parkTriggerEvents`). */
   readonly parked_seq?: number;
@@ -84,7 +86,7 @@ export interface TriggerDispatchQueue {
   /** Enqueue an event for processing. Starts a fresh drain if the key
    *  is idle. Same-key events serialize; diff-key events run in
    *  parallel. Stopped, the event is handed straight to `onUnstarted`. */
-  enqueue(trigger: EventTrigger, event: WarehouseEvent, candidate?: object, parked_seq?: number): boolean;
+  enqueue(trigger: EventTrigger, event: WarehouseEvent, candidate?: object, parked_seq?: number, trace?: TraceProgress): boolean;
   /** Number of retained queue keys (running + waiting; tests + observability). */
   activeKeys(): number;
   /** Number of events refused because a new key arrived at the hard ceiling. */
@@ -117,10 +119,11 @@ export interface TriggerDispatchQueueDeps {
   /** The actual event handler — typically `dispatcher.onEvent`. `'not_run'`
    *  means it started nothing (the server is stopping, or refused the run):
    *  the event goes to `onUnstarted` instead of counting as processed. */
-  processEvent: (trigger: EventTrigger, event: WarehouseEvent, candidate?: object) => Promise<void | 'not_run'>;
+  processEvent: (trigger: EventTrigger, event: WarehouseEvent, candidate?: object, trace?: TraceProgress) => Promise<void | 'not_run'>;
   /** Told of every event the queue will not process, a key's in the order
    *  they came. Throws are contained. Absent ⇒ they are dropped. */
   onUnstarted?: (entries: readonly TriggerQueueEntry[]) => void;
+  onCoalesced?: (previous: TriggerQueueEntry, incoming: TriggerQueueEntry) => void;
   /** Test/embedding overrides. Values are sanitized to positive integers. */
   maxConcurrentKeys?: number;
   maxKeys?: number;
@@ -181,7 +184,7 @@ export const createTriggerDispatchQueue = (
       const next = queue[0];
       let outcome: void | 'not_run' = undefined;
       try {
-        outcome = await deps.processEvent(next.trigger, next.event, next.candidate);
+        outcome = await deps.processEvent(next.trigger, next.event, next.candidate, next.trace);
       } catch {
         // Defense-in-depth — the dispatcher's `onEvent` already catches
         // recipe errors internally.
@@ -239,11 +242,13 @@ export const createTriggerDispatchQueue = (
     event: WarehouseEvent,
     candidate?: object,
     parked_seq?: number,
+    trace?: TraceProgress,
   ): boolean => {
     const entry: QueueEntry = {
       trigger,
       event,
       ...(candidate ? { candidate } : {}),
+      ...(trace ? { trace } : {}),
       ...(parked_seq !== undefined ? { parked_seq } : {}),
     };
     if (stopped) {
@@ -282,6 +287,7 @@ export const createTriggerDispatchQueue = (
 
     const tailIndex = existing.length - 1;
     const tail = existing[tailIndex];
+    try { deps.onCoalesced?.(tail, entry); } catch { /* observation only */ }
     const coalescedPrev = tail.event.prev !== undefined ? tail.event.prev : event.prev;
     // Poll-manager / G6 — keep `changed_fields` consistent with the
     // preserved prev anchor: a collapse of `B→C` + `C→D` keeps

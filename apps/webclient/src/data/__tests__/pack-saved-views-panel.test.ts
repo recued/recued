@@ -18,6 +18,7 @@ const el = (tag: string): Record<string, unknown> => {
     tagName: tag.toUpperCase(), innerHTML: '', textContent: '', children, attrs,
     querySelector: () => null, querySelectorAll: () => [],
     setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+    removeAttribute: (k: string) => { attrs.delete(k); },
     getAttribute: (k: string) => attrs.get(k) ?? null,
     hasAttribute: (k: string) => attrs.has(k),
     appendChild: (c: Record<string, unknown>) => { children.push(c); return c; },
@@ -115,13 +116,13 @@ describe('D-289 pack views in the Saved views panel', () => {
   it('offers Rename and Delete on an owner view and NEITHER on a pack view', async () => {
     const rig = mount([ownerView(), packView()]);
     await rig.route.whenLoaded();
-    const html = rig.html();
-
-    expect(html).toContain('aria-label="Rename My contacts"');
-    expect(html).toContain('aria-label="Delete My contacts"');
-    expect(html).not.toContain('aria-label="Rename Overdue invoices"');
-    expect(html).not.toContain('aria-label="Delete Overdue invoices"');
-    expect(html).toContain('aria-label="Hide Overdue invoices"');
+    rig.clickView('row-actions', ownerView().id);
+    expect(rig.html()).toContain('aria-label="Rename My contacts"');
+    expect(rig.html()).toContain('aria-label="Delete My contacts"');
+    rig.clickView('row-actions', packView().id);
+    expect(rig.html()).not.toContain('aria-label="Rename Overdue invoices"');
+    expect(rig.html()).not.toContain('aria-label="Delete Overdue invoices"');
+    expect(rig.html()).toContain('aria-label="Hide Overdue invoices"');
     rig.route.dispose();
   });
 
@@ -130,6 +131,7 @@ describe('D-289 pack views in the Saved views panel', () => {
     const rig = mount([packView()], update);
     await rig.route.whenLoaded();
 
+    rig.clickView('row-actions', packView().id);
     rig.clickView('hide', packView().id);
     await rig.route.whenLoaded();
 
@@ -145,6 +147,7 @@ describe('D-289 pack views in the Saved views panel', () => {
   it('keeps a hidden pack view listed, marked, and offering Show', async () => {
     const rig = mount([packView({ hidden: true })]);
     await rig.route.whenLoaded();
+    rig.clickView('row-actions', packView().id);
     const html = rig.html();
 
     // ⛔ Still listed: the only way back from Hide is a row you can still see.

@@ -1,6 +1,7 @@
 import type { CustomerJobArchiveFilter,CustomerJobArchiveState } from './customer-job-closeout.js';
-import type { QuoteSignoffSummary } from './quote-signoff.js';
+import type { QuoteInvoiceTerms, QuoteSignoffSummary } from './quote-signoff.js';
 import type { QuoteCompletionSummary } from './quote-completion.js';
+import type { ProjectCopyRequest } from './project-copy.js';
 
 export const CUSTOMER_JOB_FILTERS = ['all', 'waiting_customer', 'owner_review', 'in_progress', 'corrections', 'complete', 'unpaid', 'overdue', 'needs_attention'] as const;
 export type CustomerJobFilter = (typeof CUSTOMER_JOB_FILTERS)[number];
@@ -22,6 +23,11 @@ export interface CustomerJob {
   currency: string;
   agreed_scope: string | null;
   agreed_total: string | null;
+  billing?: {
+    invoiced_total: string;
+    unbilled_total: string;
+    can_issue_balance: boolean;
+  };
   offer: QuoteSignoffSummary;
   agreement: QuoteSignoffSummary | null;
   /** Payment targets omit cumulative amendment metadata, held on agreement. */
@@ -45,6 +51,42 @@ export interface CustomerJob {
   corrections: boolean;
   needs_attention: boolean;
   can_request_completion: boolean;
+  project?: CustomerJobProject;
+}
+
+export interface CustomerJobBalanceRequest {
+  job_id: string;
+  completion_id: string;
+}
+
+export interface CustomerJobBalancePreview extends CustomerJobBalanceRequest, QuoteInvoiceTerms {
+  currency: string;
+  issued_on: string;
+  due_on: string;
+  revision: string;
+}
+
+export interface CustomerJobBalanceIssue extends CustomerJobBalanceRequest {
+  revision: string;
+}
+
+export interface CustomerJobBalanceIssued {
+  invoice_id: string;
+  invoice_ref: string;
+}
+
+export type CustomerJobProject =
+  | { state: 'ready'; task_title: string; revision: string }
+  | { state: 'linked'; project_id: string; title: string }
+  | { state: 'unavailable' };
+
+export interface CustomerJobProjectStartRequest {
+  job_id: string;
+  expected_revision: string;
+  request_id: string;
+  title: string;
+  target_date?: string;
+  template?: Pick<ProjectCopyRequest, 'project_id' | 'revision' | 'time_zone' | 'include_descriptions' | 'tasks'>;
 }
 export interface CustomerJobsListResult {
   captured_at: number;

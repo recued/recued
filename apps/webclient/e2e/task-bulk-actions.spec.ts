@@ -6,7 +6,9 @@ import { installTaskBulkTriageFixture } from './helpers/task-bulk-triage-fixture
 installFullAppHooks();
 test.use({ timezoneId: 'America/Los_Angeles' });
 
-const installTasks = async (page: Page) => {
+const selectTasks = (page: Page) => page.getByRole('button', { name: 'Select tasks', exact: true });
+
+const installTasks = async (page: Page, startSelecting = true) => {
   await page.addInitScript(() => {
     type Task = Extract<WorkEntity, { _kind: 'task' }>;
     const source: SourceRegistration = { id: 'recued.task', top_tier_kind: 'task', source_kind: 'builtin',
@@ -64,7 +66,10 @@ const installTasks = async (page: Page) => {
   });
   await page.goto(`${HARNESS_URL}?journey=verification#data/task`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  await expect(page.getByRole('checkbox', { name: 'Select File quarterly return', exact: true })).toBeVisible();
+  if (startSelecting) {
+    await selectTasks(page).click();
+    await expect(page.getByRole('checkbox', { name: 'Select File quarterly return', exact: true })).toBeVisible();
+  }
 };
 const selection = (page: Page) => page.getByRole('region', { name: 'Task selection', exact: true });
 const results = (page: Page) => page.getByRole('region', { name: 'Task batch results', exact: true });
@@ -80,7 +85,14 @@ const changes = async (page: Page) => {
 
 test('keeps selection compact and preserves More changes and drafts across repaints', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await installTasks(page);
+  await installTasks(page, false);
+  const rowCheckbox = page.getByRole('checkbox', { name: 'Select File quarterly return', exact: true });
+  await expect(rowCheckbox).toHaveCount(0);
+  await expect(selection(page)).toHaveCount(0);
+  await selectTasks(page).press('Enter');
+  const done = page.getByRole('button', { name: 'Done selecting tasks', exact: true });
+  await expect(done).toBeFocused();
+  await expect(rowCheckbox).toBeVisible();
   const panel = selection(page), selectShown = panel.getByRole('button', { name: 'Select shown', exact: true });
   await selectShown.click();
   const disclosure = panel.locator('[data-task-bulk-more]'), summary = disclosure.locator('summary');
@@ -110,6 +122,13 @@ test('keeps selection compact and preserves More changes and drafts across repai
   await expect(disclosure).not.toHaveAttribute('open');
   await summary.click();
   await expect(priority).toHaveValue('');
+  await done.press('Enter');
+  await expect(selectTasks(page)).toBeFocused();
+  await expect(rowCheckbox).toHaveCount(0);
+  await expect(selection(page)).toHaveCount(0);
+  await selectTasks(page).press('Enter');
+  await expect(rowCheckbox).not.toBeChecked();
+  expect(await page.evaluate(() => window.__taskBatch.writes)).toEqual([]);
 });
 
 test('selects only shown writable tasks, resets on search, and applies whole-day dates, clears and completion', async ({ page }, testInfo) => {
@@ -208,12 +227,55 @@ declare global { interface Window { __taskBatch: {
   row(id: string): WorkEntity | undefined;
 } } }
 
-const nativeTasks = async (page: Page, options: { includeUndated?: boolean } = {}) => {
+const nativeTasks = async (page: Page, options: Parameters<typeof installTaskBulkTriageFixture>[1] = {}) => {
   const fixture = await installTaskBulkTriageFixture(page, options);
   await page.goto(`${HARNESS_URL}?journey=verification#data/task`); await page.waitForFunction(() => window.__app?.ready === true);
+  await selectTasks(page).click();
   await expect(page.getByRole('checkbox', { name: 'Select Prepare launch', exact: true })).toBeVisible();
   return fixture;
 };
+
+test('recovers a native date batch after reload and reviews deadlines that changed before undo', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 600 });
+  const fixture = await nativeTasks(page, { dateUndo: true, includeUndated: true });
+  try {
+    const before = fixture.read('open-a');
+    const next = Date.UTC(2026, 10, 28);
+    const newer = Date.UTC(2026, 11, 3);
+    for (const title of ['Prepare launch', 'Review proposal', 'Unscheduled follow-up']) {
+      await page.getByRole('checkbox', { name: `Select ${title}`, exact: true }).check();
+    }
+    fixture.fail('open-a', 'lost');
+    await (await changes(page)).getByLabel('Due date', { exact: true }).fill('2026-11-28');
+    await (await changes(page)).getByRole('button', { name: 'Set due date', exact: true }).click();
+    await expect(results(page)).toContainText('2 confirmed · 1 failed');
+    await expect(results(page).getByRole('button', { name: 'Undo date changes', exact: true })).toBeEnabled();
+    expect(fixture.read('open-a').due_at).toBe(next);
+    expect(fixture.writes.map(write => write.method)).toEqual(Array(3).fill('work_entity.task.date_batch.write'));
+
+    await page.reload();
+    await selectTasks(page).click();
+    await selection(page).getByRole('button', { name: 'Undo date changes', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Undo date changes' });
+    await expect(dialog.getByRole('checkbox', { name: 'Unscheduled follow-up' })).toBeChecked();
+    const restoreAll = dialog.getByRole('button', { name: 'Restore 3 due dates' });
+    await expect(restoreAll).toBeInViewport();
+    fixture.change('open-b', { due_at: newer });
+    await restoreAll.click();
+    await expect(dialog.getByRole('alert')).toContainText('Review the current deadlines');
+    expect(fixture.read('open-a').due_at).toBe(next);
+    await dialog.getByRole('button', { name: 'Reload date changes' }).click();
+    await expect(dialog.getByRole('listitem').filter({ hasText: 'Review proposal' }))
+      .toContainText('Deadline changed after this batch.');
+    await dialog.getByRole('button', { name: 'Restore 2 due dates' }).click();
+    await expect(dialog.getByRole('status')).toHaveText('Restored 2 due dates.');
+    expect(fixture.read('open-a')).toMatchObject({ due_at: before.due_at, body: before.body, parent_project_id: before.parent_project_id });
+    expect(fixture.read('undated').due_at).toBeUndefined();
+    expect(fixture.read('open-b').due_at).toBe(newer);
+    await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+  } finally { fixture.dispose(); }
+});
 
 test('sets priority across open and completed native tasks, skips matching priorities, and preserves unrelated fields', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 900 }); const fixture = await nativeTasks(page);
@@ -426,6 +488,7 @@ test.describe('selected task projects', () => {
   const boot = async (page: Page, prepare?: (fixture: Fixture) => void) => {
     const fixture = await installTaskBulkTriageFixture(page); prepare?.(fixture);
     await page.goto(`${HARNESS_URL}?journey=verification#data/task`); await page.waitForFunction(() => window.__app?.ready === true);
+    await selectTasks(page).click();
     await expect(page.getByRole('checkbox', { name: 'Select Prepare launch', exact: true })).toBeVisible();
     return fixture;
   };
@@ -618,6 +681,7 @@ test.describe('reviewed task contact changes over native handlers', () => {
     const boot = async (page: Page, prepare?: (f: Fixture) => void) => {
       const f = await installTaskBulkTriageFixture(page); prepare?.(f);
       await page.goto(`${HARNESS_URL}?journey=verification#data/task`); await page.waitForFunction(() => window.__app?.ready === true);
+      await selectTasks(page).click();
       await expect(page.getByRole('checkbox', { name: 'Select Prepare launch', exact: true })).toBeVisible(); return f;
     };
     const select = async (page: Page) => {

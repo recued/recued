@@ -180,6 +180,7 @@ export const mountOneOffReschedule = (options: {
   };
   render();
   return {
+    focusTime: () => options.host.querySelector<HTMLInputElement>('input[type="datetime-local"]')?.focus({ preventScroll: true }),
     pending: () => busy,
     update: (schedule: ServerSchedule | null) => {
       if (sameObservation(observed, schedule)) { observed = schedule; return; }

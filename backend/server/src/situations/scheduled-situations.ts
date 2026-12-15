@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { recordFirstDigest } from './measures.js';
-import { assetDateAt, calendarDayMs, PURSUIT_CLASS_ID, shiftAssetDate, dueSpan, zonedWallClockToEpochMs,
+import { assetDateAt, calendarDayMs, dueDayIso, PURSUIT_CLASS_ID, PURSUIT_ENDINGS, shiftAssetDate, dueSpan, zonedWallClockToEpochMs, type Task,
+  type PursuitEnding,
   type ProactiveToday, type SituationAgendaSettings, type SituationAgendaStatus, type SituationCloseDaySettings, type SituationCloseDayStatus,
   type SituationCluster, type SituationDeliverySettings, type SituationDeliveryStatus, type SituationDigestLookAhead, type SituationItem,
   type SituationResult, type SituationStreamKind, type SituationStreamPreview, type SituationStreamSettings, type SituationStreamStatus,
@@ -11,10 +12,26 @@ import type { CalendarCollectionTable } from '../collections/calendar/calendar-t
 import type { SituationStore } from '../storage/situation-store.js';
 import type { PromptSchedules } from '../prompt-schedules.js';
 import type { AssetReminderService } from './asset-reminder-service.js';
+import type { AskDeliveryInput } from '@recued/notification';
 import type { PromptSchedule, SituationRunTiming, SituationSuggestionsOutcome } from '@recued/contracts';
-import { occasionWaitingForNext } from '@recued/contracts';
+// D-410 slice 10, part 4 — the messages Notify first's cells wait for, as an automation's settings read them.
+import type { AiAutomationDayMessage, AiAutomationDayMessagePart } from '@recued/contracts';
+// D-410 slice 10 — the digest of what the AI automations did (§8).
+import {
+  AI_AUTOMATION_DIGEST_DEFAULT, OWNER_SETTINGS_WORDS, aiAutomationDigestLines, isAiAutomationDigestChoice, ownerSettingsSaid,
+  type AiAutomationDigestChoice, type AiAutomationDigestEntry, type AiAutomationDigestSpan, type OwnerSettingsCount,
+} from '@recued/contracts';
+// D-410 slice 10, the digest's third step, its third part — its sentences' links to what each counted.
+import { aiAutomationDigestMentions } from '@recued/contracts';
+import { occasionWaitingForNext, PURSUIT_HOW_OFTEN_DAYS, pursuitCadence, pursuitDayOf, pursuitDays, pursuitMilestoneIdeas, pursuitPauseLiftedAt, pursuitTargetKind, SITUATION_SUGGESTIONS_NOTES_MAX, type Asset, type YoursPursuitSchedule } from '@recued/contracts';
+import { createPursuitDateAsks, createPursuitEveningAsks, dateAskDue, eveningDueOn } from './pursuit-evening-asks.js';
+import { pursuitPausedUntil } from './pursuit-pause.js';
+import { createPursuitMilestoneReviews, MILESTONE_REVIEW_HOLD_MS, milestoneCandidate, milestoneDue, pursuitFirstProgress } from './pursuit-milestones.js';
+import { pursuitLastDone, pursuitSchedule } from './pursuit-schedule.js';
+import { createPursuitStepOffers, STEP_OFFER_HOLD_MS } from './pursuit-steps.js';
+import { pursuitPace, pursuitTargetStanding } from './pursuit-pace.js';
 import { OCCASION_NEXT_KIND } from './sources.js';
-import { AGENDA_SUGGESTIONS_KEY, SUGGESTIONS_BACKSTOP_MS, SUGGESTIONS_HEAD_START_MS, SUGGESTIONS_STALL_MS, SUGGESTIONS_TOOL_ROUNDS, WEEKLY_SUGGESTIONS_KEY, createAgendaSuggestions } from './agenda-suggestions.js';
+import { AGENDA_SUGGESTIONS_KEY, SUGGESTIONS_BACKSTOP_MS, SUGGESTIONS_CALL_STALL_MS, SUGGESTIONS_HEAD_START_MS, SUGGESTIONS_RUN_TOOLS, SUGGESTIONS_STALL_MS, SUGGESTIONS_TOOL_ROUNDS, WEEKLY_SUGGESTIONS_KEY, agendaSuggestionsPrompt, createAgendaSuggestions } from './agenda-suggestions.js';
 import { claimPromptScheduleDone, DONE_TEXT_MAX_CHARS, promptScheduleDoneClaimed } from '../prompt-schedule-done.js';
 import { isToolBudgetExhaustedAnswer } from '../chat-turn-budget.js';
 import type { WorkEntityStore } from '../storage/work-entity-store.js';
@@ -55,14 +72,24 @@ const CLOSE_DAY_MODES = "('close_day','close_day_manual')";
 const STREAM_MODES = "('stream','stream_manual')";
 const STREAM_WEEK_MODES = "('stream_week','stream_week_manual')";
 /** Which feature a run is, by its mode: each keeps its own receipts, budget and retention. */
-type RunFeature = 'digest' | 'agenda' | 'close_day' | 'stream' | 'stream_week';
+type RunFeature = 'digest' | 'agenda' | 'close_day' | 'stream' | 'stream_week' | AutomationDigestFeature;
 const featureOf = (column: string): string =>
   `(CASE WHEN ${column} IN ${AGENDA_MODES} THEN 'agenda' WHEN ${column} IN ${CLOSE_DAY_MODES} THEN 'close_day'`
-  + ` WHEN ${column} IN ${STREAM_MODES} THEN 'stream' WHEN ${column} IN ${STREAM_WEEK_MODES} THEN 'stream_week' ELSE 'digest' END)`;
+  + ` WHEN ${column} IN ${STREAM_MODES} THEN 'stream' WHEN ${column} IN ${STREAM_WEEK_MODES} THEN 'stream_week'`
+  // D-410 slice 10 (§8) — the digest's own message, daily or weekly: each a feature of its own, so neither takes the old
+  // Digest's sends, and each keeps its own last run.
+  + ` WHEN ${column}='ai_automation_digest' THEN 'ai_automation_digest' WHEN ${column}='ai_automation_digest_week' THEN 'ai_automation_digest_week'`
+  + ` ELSE 'digest' END)`;
+/** D-410 slice 10 (§8, §17.1) — the digest's own message, by the stream whose time it keeps while that stream is off. */
+type AutomationDigestFeature = 'ai_automation_digest' | 'ai_automation_digest_week';
+const AUTOMATION_DIGEST_FEATURE: Readonly<Record<SituationStreamKind, AutomationDigestFeature>> =
+  { daily: 'ai_automation_digest', weekly: 'ai_automation_digest_week' };
+/** Where the digest's own message opens: the automations, each on its line. */
+const AUTOMATION_DIGEST_LINK = '#automation/dishes';
 /** D-340 slice 2 (§3.1) — a stream as it starts before anything is carried over: off, with the
  *  Agenda and Coming up checked, a week ahead, to every channel set up. */
 export const DEFAULT_SITUATION_STREAM: SituationStreamSettings = { enabled: false, time: '07:30', day: 'today', weekday: 1,
-  agenda: true, coming_up: true, look_ahead_days: 7, suggestions: false, due_today: false, include_private: false, reminders: false, channels: null };
+  agenda: true, coming_up: true, look_ahead_days: 7, suggestions: false, suggestions_notes: '', due_today: false, include_private: false, reminders: false, channels: null };
 /** Ruling 12 — the stream's message, by its day or its week. A reply that quotes it closes them. */
 export const STREAM_DAY_TITLE = 'Your day'; export const STREAM_WEEK_TITLE = 'Your week';
 const STREAM_FEATURE: Readonly<Record<SituationStreamKind, 'stream' | 'stream_week'>> = { daily: 'stream', weekly: 'stream_week' };
@@ -82,6 +109,10 @@ const namesLine = (names: readonly string[]): string => {
 };
 const AGENDA_WEEK_DAYS = 7;
 const HHMM = /^(?:[01]\d|2[0-3]):[0-5]\d$/u;
+/** 2026-12-07 (D-343 §10.43) — the open tasks a close reads for its record to cite, and the days after it whose tasks come
+ *  first (`closingTasks`). */
+const CLOSING_TASKS_READ = 200;
+const CLOSING_TASKS_SOON_DAYS = 14;
 const isIsoWeekday = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 7;
 /** A local date's ISO weekday, Monday=1. */
 const isoWeekdayOf = (day: string): number => ((new Date(`${day}T00:00:00Z`).getUTCDay() + 6) % 7) + 1;
@@ -125,6 +156,10 @@ const timingOf = (row: RunRow): SituationRunTiming => ({ ...(typeof row.prepared
   ...(typeof row.suggestions === 'string' ? { suggestions: row.suggestions as SituationSuggestionsOutcome } : {}) });
 /** D-338 §11 — a name in an Agenda's text and the record it opens in the app. */
 type AgendaMention = { text: string; ref: { collection: string; id: string } };
+/** D-410 slice 10 — the most links a message holds: the app drops every link of one that holds more
+ *  (`safeMentions`, `apps/webclient/src/shell/text-with-mentions.ts`), so the digest's are left out rather than cost
+ *  the Agenda's. */
+const MESSAGE_MENTIONS_MAX = 100;
 /** The names a run kept, for its Settings preview; none for a run before them or with none. */
 const mentionsOf = (row: RunRow): { mentions?: AgendaMention[] } => {
   try {
@@ -151,6 +186,46 @@ export const SUGGESTIONS_MISSING = {
   not_started: 'Not made this time: they did not start.',
 } as const;
 type MissingSuggestions = keyof typeof SUGGESTIONS_MISSING;
+
+/** D-410 slice 10 (§4.1) — one of Notify first's calls "Your day" carries: what it does, its case's name, the time it
+ *  goes as the message says it, and its notice, an ask the message's one delivery carries. */
+export interface StreamWaitingItem {
+  readonly hold_run_id: string;
+  readonly what: string;
+  readonly case_name?: string;
+  readonly goes_at: number;
+  readonly ask: AskDeliveryInput['asks'][number];
+}
+/** What became of the message that carried them: not sent, reached the owner only in the app or nowhere, or reached
+ *  them at `at`. */
+export type StreamWaitingOutcome =
+  | { readonly kind: 'not_sent' } | { readonly kind: 'not_reached' } | { readonly kind: 'reached'; readonly at: number };
+/** D-410 slice 10 (§4.1) — Notify first's calls that wait for "Your day": read for the message, the oldest first and at
+ *  most `room`, keeping nothing; kept as carried by it just before it goes, or none when one moved since it was read;
+ *  told what became of it; and whether what it read still stands. */
+export interface StreamWaitingToGo {
+  read(room: number, at: number): Promise<{ readonly items: readonly StreamWaitingItem[]; readonly more: number }>;
+  carry(items: readonly StreamWaitingItem[]): boolean;
+  carried(items: readonly StreamWaitingItem[], outcome: StreamWaitingOutcome): Promise<void>;
+  still(items: readonly StreamWaitingItem[]): boolean;
+}
+/** D-410 slice 10 — at most this many of Notify first's calls go in one "Your day"; the rest wait for the next. */
+export const STREAM_WAITING_MAX = 10;
+/** D-410 slice 10 (§8) — the digest, as the AI automation lends it. */
+export interface StreamAutomationDigest {
+  /** What each AI automation did in a span before `at`. */
+  read: (span: AiAutomationDigestSpan, at: number) => readonly AiAutomationDigestEntry[] | Promise<readonly AiAutomationDigestEntry[]>;
+  /** Whether the owner has an AI automation: with none, the digest is neither offered nor sent. */
+  any: () => boolean;
+  /** D-410 slice 10, its third step's second part (§8) — how many of the owner's own settings stand apart from Recued's
+   *  proposals, said under what the automations did. Absent: not said. */
+  settings?: () => OwnerSettingsCount;
+}
+/** D-410 slice 10 (§8, §11 Q3) — the setting that says where the digest goes: in "Your day", in "Your week", or nowhere.
+ *  Not `digest`, which is the old Coming up message's. */
+export const AI_AUTOMATION_DIGEST_SETTING = 'situations.ai_automation_digest';
+/** The asks one delivery holds: its reminders' and what waits to go. */
+const STREAM_ASKS_MAX = 20;
 
 export const createScheduledSituations = (deps: {
   db: Database.Database; store: SituationStore; work: WorkEntityStore; query: ReturnType<typeof createSituationQuery>;
@@ -179,7 +254,7 @@ export const createScheduledSituations = (deps: {
    *  chat is composed first; absent ⇒ the suggestions are never set up. */
   promptSchedules?: () => PromptSchedules | undefined;
   /** D-340 slice 3 — the owner's reminders, which the daily stream carries when it is asked to. */
-  reminders?: Pick<AssetReminderService, 'streamReminders' | 'sendWithStream'>;
+  reminders?: Pick<AssetReminderService, 'streamReminders' | 'sendWithStream' | 'streamLeadChannels'>;
   /** D-343 (2026-11-15) — keeps a message that went out (a stream's, the Agenda's, Close the day's) in
    *  the app's "Your day" conversation, as a notice the owner can reply to there. Late, because the
    *  chat is composed first; absent ⇒ nothing is kept. Never costs the send. */
@@ -359,17 +434,38 @@ export const createScheduledSituations = (deps: {
       agenda: flag('agenda'), coming_up: flag('coming_up'),
       look_ahead_days: kind === 'weekly' && ahead < WEEKLY_MIN_LOOK_AHEAD ? WEEKLY_MIN_LOOK_AHEAD : ahead,
       suggestions: flag('suggestions'), due_today: kind === 'daily' && flag('due_today'), include_private: flag('include_private'),
+      // 2026-12-05 (the owner's list, item 7) — the owner's notes for its AI suggestions.
+      suggestions_notes: typeof stored.suggestions_notes === 'string' ? stored.suggestions_notes.slice(0, SITUATION_SUGGESTIONS_NOTES_MAX) : '',
       // D-340 slice 3 — the day's reminders go in a daily stream that lists that day.
       reminders: kind === 'daily' && stored.day !== 'tomorrow' && flag('reminders'),
       channels: Array.isArray(stored.channels) && stored.channels.length > 0 && stored.channels.every(isChannel) ? [...new Set(stored.channels)] : null };
   };
+  /** 2026-12-14 (D-342 §79; the owner: "#1") — whether "Your week" leaves the pursuits to the mornings: while the daily
+   *  stream sends with its AI suggestions, each morning offers a pursuit its step and its milestone idea. Live, both
+   *  streams at 07:30 (their default) on a Monday, the two reads shared the marks (an offer held for an hour holds for
+   *  any read in it), and "Your day" and "Your week" gave the same pursuits a step 2 of 2, at other times (piano at 10:00
+   *  in one, 17:00 in the other), and the piano two milestone ideas. A step the week puts on a later day has nothing
+   *  after it: that day's morning offers none (it was offered), and its evening asks once a How often. So the week
+   *  reads no pursuit and offers none, and its answer settles no offer (`finishedSuggestions`); with no daily
+   *  suggestions it does all three, as before. */
+  const weekLeavesPursuits = (): boolean => { const daily = streamSettings('daily'); return daily.enabled && daily.agenda && daily.suggestions; };
   const streamChangedAt = (kind: SituationStreamKind): number => deps.store.readSetting<number>(`situations.stream_changed_at.${kind}`, 0);
   /** A save names what it changes and keeps the rest. A run whose time came before it is not caught
    *  up, as the Agenda's is not. */
-  const setStream = (kind: SituationStreamKind, patch: Partial<SituationStreamSettings>): void => {
+  /** D-410 slice 10 (§8, §11 Q3) — `automations`: whether this stream's message holds the digest. `true` moves it here;
+   *  `false` turns it off when it is here, and leaves it with the other stream's message when it is there. */
+  const setStream = (kind: SituationStreamKind, patch: Partial<SituationStreamSettings>, automations?: boolean): void => {
     if (kind !== 'daily' && kind !== 'weekly') throw new Error('Choose the daily or the weekly stream');
+    if (automations !== undefined && typeof automations !== 'boolean') throw new Error('Say whether it holds what your AI automations did');
+    if (automations !== undefined && automationDigest === undefined) throw new Error('This server has no AI automations');
     if (!streamsActive()) throw new Error('This server has no streams yet');
-    const next: SituationStreamSettings = { ...streamSettings(kind), ...patch };
+    const merged: SituationStreamSettings = { ...streamSettings(kind), ...patch };
+    // 2026-12-05 (the owner's list, item 7) — the notes, as words: trimmed, and no longer than the box holds.
+    if (typeof merged.suggestions_notes !== 'string') throw new Error('Notes for the AI suggestions are words');
+    const next: SituationStreamSettings = { ...merged, suggestions_notes: merged.suggestions_notes.trim() };
+    if ((next.suggestions_notes ?? '').length > SITUATION_SUGGESTIONS_NOTES_MAX) {
+      throw new Error(`Notes for the AI suggestions are at most ${String(SITUATION_SUGGESTIONS_NOTES_MAX)} characters`);
+    }
     if (typeof next.enabled !== 'boolean' || typeof next.time !== 'string' || !HHMM.test(next.time) || (next.day !== 'today' && next.day !== 'tomorrow')
       || !isIsoWeekday(next.weekday) || [next.agenda, next.coming_up, next.suggestions, next.due_today, next.include_private, next.reminders].some(value => typeof value !== 'boolean')
       || !isLookAhead(next.look_ahead_days) || !(next.channels === null || (Array.isArray(next.channels) && next.channels.length > 0
@@ -383,6 +479,11 @@ export const createScheduledSituations = (deps: {
     if (next.reminders && next.day === 'tomorrow') throw new Error('Reminders go with a stream that lists today');
     deps.store.writeSetting(STREAMS_KEY, { daily: streamSettings('daily'), weekly: streamSettings('weekly'), [kind]: next });
     deps.store.writeSetting(`situations.stream_changed_at.${kind}`, now());
+    const was = automationDigestChoice();
+    const choice: AiAutomationDigestChoice = automations === undefined ? was : automations ? kind : was === kind ? 'off' : was;
+    // It moves to a stream only by that stream's Save, which marks the stream changed: its own message whose time came
+    // before goes with the next one, as the stream's would.
+    if (choice !== was) deps.store.writeSetting(AI_AUTOMATION_DIGEST_SETTING, choice);
   };
   // D-338 slice 3 — the state of a feature's own scheduled run at or after an instant (the Agenda's,
   // or a stream's): what its suggestions wait on, and say nothing after when it sent nothing. A Send
@@ -407,9 +508,10 @@ export const createScheduledSituations = (deps: {
   /** A stream as the Agenda's settings word it: what its AI suggestions read, and its span. They
    *  come only with its Agenda. */
   // D-340 slice 4 — a stream's suggestions start ahead of it (`head_start`, §3.3).
-  const asAgenda = (kind: SituationStreamKind, stream: SituationStreamSettings): Required<SituationAgendaSettings> & { names_private: boolean; head_start: true } => ({
+  // 2026-12-05 (the owner's list, item 7) — and the owner's notes, which its request ends with.
+  const asAgenda = (kind: SituationStreamKind, stream: SituationStreamSettings): Required<SituationAgendaSettings> & { names_private: boolean; head_start: true; notes: string } => ({
     enabled: stream.enabled, time: stream.time, day: stream.day, frequency: kind, weekday: stream.weekday, suggestions: stream.agenda && stream.suggestions,
-    names_private: stream.include_private, head_start: true });
+    names_private: stream.include_private, head_start: true, notes: stream.suggestions_notes ?? '' });
   // One feature's runs: the Digest's (its due-day notes and Send now included), the Agenda's,
   // Close the day's (D-343 slice 4), or a stream's (D-340 slice 2).
   const runsOf = (feature: RunFeature) => `${featureOf('mode')}='${feature}'`;
@@ -427,12 +529,16 @@ export const createScheduledSituations = (deps: {
     const conversation = active ? undefined : agendaSuggestions.conversation();
     return { settings: agendaSettings(), ...receipts('agenda'), ...(next === null ? {} : { next_at: next, time_zone: deps.timeZone() }),
       ...(conversation !== undefined ? { suggestions_session_id: conversation } : {}), close_day: closeDayStatus(),
-      ...(active ? { streams: { daily: streamStatus('daily'), weekly: streamStatus('weekly') } } : {}) };
+      ...(active ? { streams: { daily: streamStatus('daily'), weekly: streamStatus('weekly'),
+        // D-410 slice 10 (§8, §17.1) — where the digest goes, for Today to offer while there is an AI automation.
+        ...(automationDigestOffered() ? { ai_automation_digest: automationDigestChoice() } : {}) } } : {}) };
   };
   const streamStatus = (kind: SituationStreamKind): SituationStreamStatus => {
-    const next = nextStream(kind); const conversation = streamSuggestions[kind].conversation();
-    return { settings: streamSettings(kind), ...receipts(STREAM_FEATURE[kind]), ...(next === null ? {} : { next_at: next, time_zone: deps.timeZone() }),
-      ...(conversation !== undefined ? { suggestions_session_id: conversation } : {}) };
+    const next = nextStream(kind); const conversation = streamSuggestions[kind].conversation(); const settings = streamSettings(kind);
+    return { settings, ...receipts(STREAM_FEATURE[kind]), ...(next === null ? {} : { next_at: next, time_zone: deps.timeZone() }),
+      ...(conversation !== undefined ? { suggestions_session_id: conversation } : {}),
+      // 2026-12-05 (the owner's list, item 7) — the request its AI suggestions run with, for the owner to read.
+      suggestions_prompt: agendaSuggestionsPrompt(asAgenda(kind, settings)) };
   };
   const status = (): SituationDeliveryStatus => {
     if (streamsActive()) return { settings: settings(), ...receipts('digest'), streams: true };
@@ -542,11 +648,11 @@ export const createScheduledSituations = (deps: {
   /** D-340 slice 2 — a stream's runs, as the Agenda's are: one a day keyed by the day it goes, a
    *  weekly one by its weekday until the next; not caught up when its time came before the owner
    *  last changed it, or before the streams took over. */
-  const streamRun = (kind: SituationStreamKind, day: string, late: boolean, zone: string): { id: string; from: string; end: string } | null => {
+  const streamRun = (kind: SituationStreamKind, day: string, late: boolean, zone: string): { id: string; slot: string; from: string; end: string } | null => {
     const stream = streamSettings(kind); const span = agendaSpan(asAgenda(kind, stream), day, late);
     const dueAt = zonedWallClockToEpochMs(`${kind === 'weekly' && late ? shiftDays(span.slot, 1) : span.slot}T${dueTime(stream).due}`, zone);
     if (dueAt === null || dueAt < streamChangedAt(kind)) return null;
-    return { id: `${STREAM_FEATURE[kind]}:${span.slot}`, from: span.start > day ? span.start : day, end: span.end };
+    return { id: `${STREAM_FEATURE[kind]}:${span.slot}`, slot: span.slot, from: span.start > day ? span.start : day, end: span.end };
   };
   /** D-340 slice 4 (§3.3) — the stream run that suggestions due at `due_at` start ahead of: the one on
    *  the day the stream goes, or the morning after when quiet hours carry its time past midnight. */
@@ -559,6 +665,22 @@ export const createScheduledSituations = (deps: {
    *  over": the chat is composed after the scheduler, so it is bound once it is. */
   let answers: { readAnswer(session_id: string, message_id: string): Promise<{ role: string; content: string } | undefined>;
     publicBaseUrl?(): string | null } | undefined;
+  /** 2026-11-30 (the owner: "add the wait to the morning suggestions too") — when the wait of a suggestions
+   *  run that waits out a pause of its AI source ends, by its turn: the run is then calling again, so the
+   *  message waiting for it counts from there (`suggestionsGate`). Kept in memory: a restart ends the run. */
+  const pauseWaits = new Map<string, number>();
+  const notePauseWait = (turn_id: string, until: number): void => {
+    for (const [turn, end] of pauseWaits) if (end < now() - 86_400_000) pauseWaits.delete(turn);
+    pauseWaits.set(turn_id, until);
+  };
+  /** 2026-12-12 (D-342 §68; the owner: "5 min for a call") — when a suggestions run's latest model call started, by its
+   *  turn: a call writes no row until it answers, so the message waiting for it counts a call in progress from its start
+   *  ({@link SUGGESTIONS_CALL_STALL_MS}). Kept in memory, as {@link pauseWaits}: a restart ends the run. */
+  const modelCalls = new Map<string, number>();
+  const noteModelCall = (turn_id: string, started: number): void => {
+    for (const [turn, at] of modelCalls) if (at < now() - 86_400_000) modelCalls.delete(turn);
+    modelCalls.set(turn_id, started);
+  };
   /** A stream's suggestions' latest run, finished with an answer: never a Run now, which the owner
    *  started in the app, nor one that ran out of its rounds before it finished. */
   const finishedSuggestions = async (kind: SituationStreamKind): Promise<{ text: string; session_id: string; schedule_id: string;
@@ -574,7 +696,27 @@ export const createScheduledSituations = (deps: {
       if (!run || run.occurrence_id.startsWith(`${schedule_id}:manual:`)) return null;
       const answer = await answers.readAnswer(schedule.session_id, outcome.message_id);
       if (!answer || answer.role !== 'assistant' || !answer.content.trim() || isToolBudgetExhaustedAnswer(answer.content)) return null;
-      return { text: answer.content.trim(), session_id: schedule.session_id, schedule_id, turn_id, due_at: run.due_at };
+      const text = answer.content.trim();
+      // 2026-12-14 (D-342 §79) — a week that leaves the pursuits to the mornings offered no step, so its words settle none:
+      //   the offers held in its hour are a morning's (an offer's window is a time, not a run). Live, its answer, which gave
+      //   no step, settled that morning's two as left out, and they would have come again the next morning. (A milestone
+      //   idea is kept only from words that give one, which a week that read no pursuit has none of.)
+      const settles = kind !== 'weekly' || !weekLeavesPursuits();
+      // 2026-12-01 — a step this run offered stands only if its suggestions carry it (`PursuitStepOffers.settle`): one a full
+      // morning left out comes again the next morning it is due, rather than a week or a month on.
+      if (settles) try {
+        for (const settled of stepOffers.settle(text, (id) => deps.work.readAsset(id)?.name, run.due_at - 60_000, run.due_at + STEP_OFFER_HOLD_MS)) {
+          // By id: a pursuit's name may be private.
+          if (settled.outcome !== 'carried') console.info(`[situations] the suggestions left out the step offered on pursuit ${settled.id}: `
+            + 'offered again the next morning it is due');
+        }
+      } catch (error) { console.warn('[situations] the suggestions\' step offer was not settled', error); }
+      // 2026-12-02 (the year time-lapse) — the milestone idea they gave the pursuit this run offered for a review, kept for
+      //   its next review, a season on, to give a different one (`PursuitMilestoneReviews.said`).
+      try {
+        milestoneReviews.said(text, (id) => deps.work.readAsset(id)?.name, run.due_at - 60_000, run.due_at + MILESTONE_REVIEW_HOLD_MS);
+      } catch (error) { console.warn('[situations] the suggestions\' milestone idea was not kept', error); }
+      return { text, session_id: schedule.session_id, schedule_id, turn_id, due_at: run.due_at };
     } catch { return null; }
   };
   /** D-340 slice 4 (§3.3) — what a stream's run (`ahead`) carries of them: the run they started ahead
@@ -596,6 +738,60 @@ export const createScheduledSituations = (deps: {
     const chars = Array.from(run.text);
     return { text: chars.length > DONE_TEXT_MAX_CHARS ? `${chars.slice(0, DONE_TEXT_MAX_CHARS).join('')}…` : run.text,
       session_id: run.session_id, day: today };
+  };
+  /** D-410 slice 10 (§4.1) — Notify first's calls that wait for "Your day", and (step 2d) those that wait for Close the
+   *  day, bound once the AI automation composes. */
+  let waitingToGo: StreamWaitingToGo | undefined;
+  let closingWaitingToGo: StreamWaitingToGo | undefined;
+  /** D-410 slice 10 (§8) — the digest, bound once the AI automation composes. */
+  let automationDigest: StreamAutomationDigest | undefined;
+  /** Where the digest goes, the owner's choice: daily by default, and so while what is kept is not one of its choices. */
+  const automationDigestChoice = (): AiAutomationDigestChoice => {
+    const kept = deps.store.readSetting<unknown>(AI_AUTOMATION_DIGEST_SETTING, AI_AUTOMATION_DIGEST_DEFAULT);
+    return isAiAutomationDigestChoice(kept) ? kept : AI_AUTOMATION_DIGEST_DEFAULT;
+  };
+  /** Whether the digest is offered: once the AI automation composes, while the owner has one. Not offered when that
+   *  cannot be read, so neither Today nor the tick is held by it. */
+  const automationDigestOffered = (): boolean => {
+    if (automationDigest === undefined) return false;
+    try { return automationDigest.any(); } catch (error) {
+      console.warn('[situations] Whether you have an AI automation could not be read', error); return false;
+    }
+  };
+  /** Whether a stream's delivery to `channels` reaches the owner on a channel of theirs besides the app. */
+  const reachesOwner = async (channels: readonly NotificationDeliveryChannel[] | null): Promise<boolean> =>
+    deps.reminders !== undefined && (await deps.reminders.streamLeadChannels(channels)).length > 0;
+  /** D-410 slice 10 (§4.1) — whether "Your day" goes and reaches the owner beyond the app: the streams taken over, the
+   *  daily one on, and its delivery reaching a channel of theirs besides the app. */
+  const dayMessageReaches = async (): Promise<boolean> => {
+    if (!streamsActive()) return false;
+    const stream = streamSettings('daily');
+    return stream.enabled && await reachesOwner(stream.channels);
+  };
+  /** D-343 §3.1 — where Close the day goes: the daily stream's channels once the streams took over, else every channel
+   *  that is set up (null). */
+  const closeDayChannels = (): NotificationDeliveryChannel[] | null => streamsActive() ? streamSettings('daily').channels : null;
+  /** D-410 slice 10, step 2d (§4.1) — whether Close the day goes and reaches the owner beyond the app: on, and its
+   *  delivery reaching a channel of theirs besides the app. */
+  const closeDayMessageReaches = async (): Promise<boolean> => closeDaySettings().enabled && await reachesOwner(closeDayChannels());
+  /** D-410 slice 10, part 4 (§4.1) — each message as an automation's settings read it: on or off; whether its delivery
+   *  reaches the owner beyond the app, on or not, so the settings can say what turning it on does; its time; and what
+   *  else it brings: "Your day"'s parts that are on (suggestions only with the Agenda, as it sends them), Close the day's
+   *  none. The two `…Reaches` above are both, as the gate asks. */
+  const dayMessageState = async (timing: 'your_day' | 'close_the_day'): Promise<AiAutomationDayMessage> => {
+    if (timing === 'close_the_day') {
+      const settings = closeDaySettings();
+      return { on: settings.enabled, reaches: await reachesOwner(closeDayChannels()), time: settings.time, brings: [] };
+    }
+    const active = streamsActive(); const stream = streamSettings('daily');
+    const brings: AiAutomationDayMessagePart[] = [
+      ...(stream.agenda ? ['agenda' as const] : []), ...(stream.coming_up ? ['coming_up' as const] : []),
+      ...(stream.due_today ? ['due_today' as const] : []), ...(stream.reminders ? ['reminders' as const] : []),
+      ...(stream.agenda && stream.suggestions ? ['suggestions' as const] : []),
+      // D-410 slice 10 (§8) — and the digest, when it goes daily.
+      ...(automationDigest !== undefined && automationDigestChoice() === 'daily' ? ['automations' as const] : []),
+    ];
+    return { on: active && stream.enabled, reaches: active && await reachesOwner(stream.channels), time: stream.time, brings };
   };
   /** D-340 slice 3 — whether the daily stream will carry the owner's reminders still to go today: on,
    *  with Reminders, and its run for today still to come or still being sent. A run that settled
@@ -1011,13 +1207,167 @@ export const createScheduledSituations = (deps: {
     }
     return { lines, mentions, items: itemCount };
   };
-  /** D-342 §3, D-343 §3.2 — the owner's active pursuits marked "Ask me in the evening"
-   *  (`settings.evening`), by name. A private one is named only as "a pursuit in Yours". */
-  const eveningPursuits = (): Array<{ id: string; name: string; private: boolean }> =>
-    deps.work.listAssets({ asset_class: { id: PURSUIT_CLASS_ID, match: 'only' }, limit: 200 })
-      .filter(asset => asset.deleted_at == null && (asset.status === 'active' || asset.status === 'lent') && asset.settings.evening === true)
+  // 2026-11-30 (the owner: "yea build how often") — the day each pursuit was last asked about in an evening notice.
+  const eveningAsked = createPursuitEveningAsks(deps.db);
+  /** The day the owner last did a pursuit: its newest session recorded done, or the progress they last entered, on it or on
+   *  a part counted in it (2026-12-05, `pursuitPartsCounted`), or a task for either they marked done (2026-12-06). */
+  const lastDoneDay = (asset: Asset): string | undefined => {
+    const at = pursuitLastDone((scope, limit) => occasions.listedEpisodes(scope, limit), asset, (id) => deps.work.listAssetChildren(id),
+      (ids) => deps.work.listPursuitTasks(ids));
+    return at !== undefined ? assetDateAt(at, deps.timeZone()) : undefined;
+  };
+  /** 2026-11-30 — whether the evening of `day` asks about a pursuit marked Ask me in the evening. Daily: every evening, as
+   *  before. Weekly or monthly: once that has passed since the later of the day the owner last did it and the day an
+   *  evening last asked (`eveningDueOn`); and all of a day it was asked, so a reply to that evening's notice asks what it
+   *  asked. 2026-12-05 — and only on one of its Days of week (`settings.days`, every day when unset): Daily on each of them,
+   *  a weekly or monthly one on the first of them once it is due. */
+  /** 2026-12-08 (D-342 §51) — the day a pursuit comes up again, as of `day`, when the owner said no to it until then. */
+  const pausedUntil = (asset: Asset, day: string): string | undefined => pursuitPausedUntil(
+    occasions.listedEpisodes({ subject: { collection: 'asset', id: asset.id } }, 500), day, (at) => assetDateAt(at, deps.timeZone()), lastDoneDay(asset),
+    pursuitPauseLiftedAt(asset.settings));
+  const eveningAsks = (asset: Asset, day: string): boolean => {
+    if (asset.settings.evening !== true) return false;
+    const asked = eveningAsked.asked(asset.id);
+    if (asked === day) return true;
+    if (!pursuitDays(asset.settings).includes(pursuitDayOf(day))) return false;
+    // 2026-12-08 (D-342 §47) — none while its How often is Off; an evening that asked already keeps what it asked.
+    const how = pursuitCadence(asset.settings);
+    if (how === undefined) return false;
+    // 2026-12-08 (D-342 §51) — nor while it is paused.
+    if (pausedUntil(asset, day) !== undefined) return false;
+    if (how === 'daily') return true;
+    const due = eveningDueOn(asked, lastDoneDay(asset), PURSUIT_HOW_OFTEN_DAYS[how]);
+    return due === undefined || day >= due;
+  };
+  const activePursuits = (): Asset[] => deps.work.listAssets({ asset_class: { id: PURSUIT_CLASS_ID, match: 'only' }, limit: 200 })
+    .filter(asset => asset.deleted_at == null && (asset.status === 'active' || asset.status === 'lent'));
+  // 2026-12-02 (the year time-lapse) — the evening that asked how a pursuit went once its target date came.
+  const dateAsked = createPursuitDateAsks(deps.db);
+  /** The target date the evening of `day` asks how a pursuit went by, if that evening asks: once the date has come, any
+   *  pursuit still worked toward, whether or not it is asked about in the evening. */
+  const pastDateOf = (asset: Asset, day: string): string | undefined => {
+    const target = asset.dates.target_on; const asked = dateAsked.asked(asset.id);
+    // 2026-12-08 (D-342 §47) — none while its How often is Off: its page says no evening question. An evening that asked
+    //   keeps, for a reply, what it asked.
+    if ((pursuitCadence(asset.settings) === undefined || pausedUntil(asset, day) !== undefined) && asked?.day !== day) return undefined;
+    return typeof target === 'string' && dateAskDue(target, asked, day) ? target : undefined;
+  };
+  /** D-342 §3, D-343 §3.2 — the owner's active pursuits the evening of `day` asks about ("Ask me in the evening",
+   *  `settings.evening`, as often as its How often), by name. A private one is named only as "a pursuit in Yours". */
+  const eveningPursuits = (day = assetDateAt(now(), deps.timeZone())): Array<{ id: string; name: string; private: boolean }> =>
+    activePursuits().filter(asset => eveningAsks(asset, day))
       .map(asset => ({ id: asset.id, name: asset.name, private: asset.settings.sensitive === true }))
       .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  /** 2026-11-30 — every pursuit still worked toward, for a close of `day`: whether that evening asks about it (as often as
+   *  its How often), and its progress and Where I am as they stand ("progress 13 km; where I am: Longest run so far: 13 km").
+   *  2026-12-02 — and the target date it asks how the pursuit went by (`past_date`): asked about that evening. */
+  const closingPursuits = (day = assetDateAt(now(), deps.timeZone())): Array<{ id: string; name: string; private: boolean; evening: boolean;
+    progress?: string; past_date?: string; has_target?: true }> =>
+    activePursuits()
+      .map(asset => {
+        const reading = asset.readings.progress;
+        const where = typeof asset.attributes.where_i_am === 'string' ? asset.attributes.where_i_am.trim() : '';
+        // 2026-12-02 — and the number it works toward (`attributes.target`).
+        const target = typeof asset.attributes.target === 'string' ? asset.attributes.target.trim() : '';
+        // 2026-12-04 (the owner: "marathon runners don't train on the accumulative target … 21.1km every few days or every
+        //   week as a routine training practice, so it is not an add-up to the sum math") — a pursuit whose target date is
+        //   still to come (its race, its exam) is reached on that day, and the evening of that day asks how it went
+        //   (`past_date`): a number its practice reaches is no sign of it. Its line names the date, not the number, and no
+        //   number asks whether it is reached. The year time-lapse asked "Have you reached what you were working toward?"
+        //   after a 21.1 km long run, three weeks before the race.
+        const ahead = typeof asset.dates.target_on === 'string' && asset.dates.target_on > day ? asset.dates.target_on : undefined;
+        // 2026-12-11 (D-342 §56 slice 2; the owner: "reaching the goal does not mean that the pursuit is stopped") — a target
+        //   reached says so, and no number is asked about as reaching it again: the pursuit goes on until they end it.
+        const best = pursuitTargetKind(asset.attributes) === 'best';
+        const standing = target !== '' ? pursuitTargetStanding(asset, best ? deps.work.assetReadingHistory(asset.id, 'progress', 10_000) : []) : undefined;
+        const reached = ahead === undefined && standing?.reached === true;
+        // 2026-12-11 (D-342 §56 slice 4) — a best named as one, with the way it gets better, as the host reads it: "best 10.2 s,
+        //   lower is better". A total as before: "progress 12 km".
+        const number = reading && Number.isFinite(reading.value) ? `${String(reading.value)}${reading.unit ? ` ${reading.unit}` : ''}` : undefined;
+        const parts = [...(number === undefined ? [] : best ? [`best ${number}${standing ? `, ${standing.way === 'down' ? 'lower' : 'higher'} is better` : ''}`]
+          : [`progress ${number}`]),
+          ...(ahead !== undefined ? [`target date ${ahead}, asked about then`] : target ? [`target ${target}${reached ? ', reached' : ''}`] : []),
+          ...(where ? [`where I am: ${where}`] : [])];
+        const past_date = pastDateOf(asset, day);
+        return { id: asset.id, name: asset.name, private: asset.settings.sensitive === true, evening: eveningAsks(asset, day) || past_date !== undefined,
+          ...(parts.length > 0 ? { progress: parts.join('; ') } : {}), ...(past_date !== undefined ? { past_date } : {}),
+          ...(target && ahead === undefined && !reached ? { has_target: true as const } : {}) };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  /** 2026-12-07 (D-343 §10.43; the owner: "go ahead", to "Close the day ticks off only tasks on that day's list") — the
+   *  owner's open tasks a close of `day` lists beside its own items, for a record of one they did on a day it was not due
+   *  to cite: those due by a fortnight after it, soonest first (the overdue and the day's own among them, which the close
+   *  finds among its items), then those with no date, newest first, then the rest, soonest first. A task for a private
+   *  pursuit says so. Read from the first `CLOSING_TASKS_READ` open ones by due date, those with no date last. */
+  const closingTasks = (day = assetDateAt(now(), deps.timeZone())): Array<{ id: string; name: string; private: boolean; due?: string }> => {
+    const zone = deps.timeZone();
+    const dueOn = (task: Task): string | undefined => task.due_at === undefined ? undefined : dueDayIso(task.due_at) ?? assetDateAt(task.due_at, zone);
+    const soon = shiftDays(day, CLOSING_TASKS_SOON_DAYS);
+    const rank = (due: string | undefined): number => due === undefined ? 1 : due <= soon ? 0 : 2;
+    const sensitive = new Map<string, boolean>();
+    const isPrivate = (task: Task): boolean => (task.pursuit_ids ?? []).some((id) => {
+      if (!sensitive.has(id)) sensitive.set(id, deps.work.readAsset(id)?.settings.sensitive === true);
+      return sensitive.get(id)!;
+    });
+    return deps.work.listTasks({ task_filter: { completion: 'open', sort: 'due_asc', due: { kind: 'all' } }, limit: CLOSING_TASKS_READ, time_zone: zone })
+      .filter((task) => !task.done && task.deleted_at == null)
+      .map((task) => ({ task, due: dueOn(task) }))
+      .sort((a, b) => rank(a.due) - rank(b.due) || (a.due !== undefined && b.due !== undefined ? a.due.localeCompare(b.due) : 0)
+        || (a.due === undefined && b.due === undefined ? b.task.created_at - a.task.created_at : 0) || a.task.id.localeCompare(b.task.id))
+      .map(({ task, due }) => ({ id: task.id, name: task.title, private: isPrivate(task), ...(due !== undefined ? { due } : {}) }));
+  };
+  /** 2026-12-13 (D-342 §77) — how the owner ended those of these pursuits that ended (`ended_as`): a close keeps a pursuit
+   *  it listed, marked ended, once it ends while the close is open, `closingPursuits` reading only those still worked toward. */
+  const endedPursuits = (ids: readonly string[]): Array<{ id: string; ended_as: PursuitEnding }> => ids.flatMap((id) => {
+    const asset = deps.work.readAsset(id);
+    const ended = asset?.attributes.ended_as;
+    return asset !== null && asset !== undefined && asset.class_id === PURSUIT_CLASS_ID && asset.deleted_at == null && asset.status === 'retired'
+      && (PURSUIT_ENDINGS as readonly unknown[]).includes(ended) ? [{ id, ended_as: ended as PursuitEnding }] : [];
+  });
+  // 2026-11-30 (the owner: "it is a better way for user to see what to expect from model") — a pursuit's page says when
+  //   it next comes up, from what the morning's offer and the evening's ask go by (`pursuit-schedule.ts`).
+  const stepOffers = createPursuitStepOffers(deps.db);
+  const milestoneReviews = createPursuitMilestoneReviews(deps.db);
+  /** Whether the suggestions can offer a pursuit a step: a stream's suggestions run (the Agenda's before the streams), and
+   *  for a private one, a stream of them that names private items. */
+  const stepSuggestionsFor = (asset: Asset): 'on' | 'off' | 'private_off' => {
+    const runs = streamsActive()
+      ? (['daily', 'weekly'] as const).map(kind => streamSettings(kind)).filter(stream => stream.enabled && stream.agenda && stream.suggestions)
+        .map(stream => stream.include_private)
+      : agendaSettings().enabled && agendaSettings().suggestions ? [false] : [];
+    if (runs.length === 0) return 'off';
+    return asset.settings.sensitive === true && !runs.includes(true) ? 'private_off' : 'on';
+  };
+  /** When a pursuit still worked toward next comes up; none for anything else. */
+  const pursuitScheduleOf = (asset: Asset): YoursPursuitSchedule | undefined => {
+    if (asset.class_id !== PURSUIT_CLASS_ID || asset.deleted_at != null || !(asset.status === 'active' || asset.status === 'lent')) return undefined;
+    const zone = deps.timeZone(); const at = now();
+    const last_done = pursuitLastDone((scope, limit) => occasions.listedEpisodes(scope, limit), asset, (id) => deps.work.listAssetChildren(id),
+      (ids) => deps.work.listPursuitTasks(ids));
+    const offered = stepOffers.offered(asset.id); const asked = eveningAsked.asked(asset.id);
+    // 2026-12-06 (D-342 §40) — as the morning reads it: from the first sign of the pursuit.
+    // 2026-12-08 (D-342 §47) — none with its Milestone ideas off.
+    const candidate = !pursuitMilestoneIdeas(asset.settings) ? undefined
+      : milestoneCandidate(asset, Math.min(asset.created_at, pursuitFirstProgress(deps.work, asset)?.as_of ?? asset.created_at), day => calendarDayMs(day) ?? undefined,
+        last_done);
+    const reviews = milestoneReviews.reviews();
+    // 2026-12-07 (D-342 §42 slice 3; the owner: "do slice 3") — and where it stands against its number by its date, as the
+    //   morning works it out (`pursuitPace`), on any day: the page says it whether or not a step comes up today.
+    //   2026-12-11 (D-342 §56 decision 4) — and a best's: what is left and the days left.
+    const history = deps.work.assetReadingHistory(asset.id, 'progress', 10_000);
+    const pace = pursuitPace(asset, { history, ...(last_done !== undefined ? { lastDone: last_done } : {}), now: at, timeZone: zone, unjudged: true });
+    // 2026-12-11 (D-342 §56; the owner: "reaching the goal does not mean that the pursuit is stopped") — and whether its
+    //   target is reached, which leaves it active.
+    const target_reached = pursuitTargetStanding(asset, history)?.reached === true;
+    // 2026-12-08 (D-342 §51) — and the day it comes up again, when the owner said no to it until then.
+    const paused_until = pausedUntil(asset, assetDateAt(at, zone));
+    return pursuitSchedule({ asset, now: at, time_zone: zone, ...(last_done !== undefined ? { last_done } : {}), ...(pace ? { pace } : {}),
+      ...(target_reached ? { target_reached } : {}),
+      ...(paused_until !== undefined ? { paused_until } : {}),
+      ...(offered !== undefined ? { offered } : {}), ...(asked !== undefined ? { asked } : {}),
+      ...(candidate ? { milestone: milestoneDue(candidate, reviews.last(asset.id), reviews.newest) } : {}),
+      suggestions: stepSuggestionsFor(asset), close_day: closeDaySettings().enabled });
+  };
   /** D-343 slice 4 (§3.2) — the evening notice for `day`: "Close the day · Sat 7 Nov", the day's
    *  lines as the Agenda writes them, the whole day (what is over included), the pursuits asked
    *  about in the evening, and the one line that asks. Plain text, no model call (ruling 12). A
@@ -1026,12 +1376,23 @@ export const createScheduledSituations = (deps: {
     // D-340 slice 5 — it goes where the daily stream goes, and names what that stream names.
     const names = streamsActive() && streamSettings('daily').include_private;
     const { lines, mentions } = await agendaLines(day, shiftDays(day, 1), context, { throughTheDay: true, namesPrivate: names });
-    const pursuits = eveningPursuits();
+    const pursuits = eveningPursuits(day);
+    // What this evening asks about: a weekly or monthly pursuit is then not asked again until its How often has passed.
+    eveningAsked.note(pursuits.map(pursuit => pursuit.id), day);
     const named = pursuits.map(pursuit => pursuit.private && !names ? 'a pursuit in Yours' : pursuit.name);
+    // 2026-12-02 (the year time-lapse) — each pursuit whose target date has come, asked once how it went.
+    const dated = activePursuits().flatMap(asset => {
+      const target_on = pastDateOf(asset, day);
+      return target_on === undefined ? [] : [{ id: asset.id, name: asset.name, private: asset.settings.sensitive === true, target_on }];
+    }).sort((a, b) => a.target_on.localeCompare(b.target_on) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+    dateAsked.note(dated.map(pursuit => ({ id: pursuit.id, target_on: pursuit.target_on })), day);
+    const dateLines = dated.map(pursuit => `${pursuit.private && !names ? 'A pursuit in Yours' : pursuit.name}: its target date `
+      + `${pursuit.target_on === day ? 'is today' : `was ${dayTitle(pursuit.target_on)}`}. How did it go?`);
     const text = [...lines.length ? lines : [CLOSE_DAY_NOTHING_ON],
-      ...pursuits.length ? ['', `${pursuits.length === 1 ? 'Pursuit' : 'Pursuits'}: ${namesLine(named)}`] : [], '', CLOSE_DAY_ASK].join('\n');
-    const linked = pursuits.slice(0, AGENDA_DATE_NAMES).flatMap(pursuit => pursuit.private && !names ? []
-      : [{ text: pursuit.name, ref: { collection: 'asset', id: pursuit.id } }]);
+      ...pursuits.length ? ['', `${pursuits.length === 1 ? 'Pursuit' : 'Pursuits'}: ${namesLine(named)}`] : [],
+      ...dateLines.length ? ['', ...dateLines] : [], '', CLOSE_DAY_ASK].join('\n');
+    const linked = [...pursuits.slice(0, AGENDA_DATE_NAMES), ...dated.filter(pursuit => !pursuits.some(asked => asked.id === pursuit.id))]
+      .flatMap(pursuit => pursuit.private && !names ? [] : [{ text: pursuit.name, ref: { collection: 'asset', id: pursuit.id } }]);
     return { title: `Close the day · ${dayTitle(day)}`, text, mentions: [...mentions, ...linked] };
   };
   /** One run of a day's message, the Agenda's, Close the day's (D-343 slice 4) or a stream's (D-340
@@ -1041,9 +1402,11 @@ export const createScheduledSituations = (deps: {
    *  answers null for a run with nothing to send. A stream's message goes to its channels, reads
    *  again before it goes whether what it holds still stands (`unchanged`; the next tick builds it
    *  anew if not), and marks what it sent once it went (`commit`). */
-  const sendDayMessage = async (id: string, mode: string, feature: 'agenda' | 'close_day' | 'stream' | 'stream_week',
+  const sendDayMessage = async (id: string, mode: string, feature: 'agenda' | 'close_day' | 'stream' | 'stream_week' | AutomationDigestFeature,
     build: () => Promise<{ title: string; lines: string[]; mentions: AgendaMention[]; channels?: NotificationDeliveryChannel[] | null;
       unchanged?: () => Promise<boolean>; commit?: (sendAt: number) => void;
+      /** D-410 slice 10 — where its notice opens, when not Today. */
+      link?: string;
       /** D-340 ruling 13 — a stream run's timing, kept with it once it went. */
       timing?: SituationRunTiming;
       /** D-340 slice 3 — sends it some other way than `send`. `final`: what it handed on retries on its
@@ -1081,7 +1444,7 @@ export const createScheduledSituations = (deps: {
     let delivered: readonly string[] = []; let final = false;
     try {
       const result: { delivered_to: readonly string[]; final?: boolean } = built.deliver ? await built.deliver({ title, text, mentions })
-        : await deps.send({ title, text, ui_link_url: '#today', ...(mentions.length ? { mentions } : {}),
+        : await deps.send({ title, text, ui_link_url: built.link ?? '#today', ...(mentions.length ? { mentions } : {}),
           ...(built.channels ? { channels: built.channels } : {}) });
       delivered = result.delivered_to; final = result.final === true;
     } catch { deps.db.prepare("UPDATE scheduled_situation_attempts SET outcome='uncertain' WHERE id=?").run(attempt); return; }
@@ -1099,6 +1462,91 @@ export const createScheduledSituations = (deps: {
     try { await deps.recordAppNotice?.()?.({ title, text }); }
     catch (error) { console.warn(`[situations] "${title}" went out, but could not be kept in Your day`, error); }
   };
+  const NO_WAITING = { items: [] as readonly StreamWaitingItem[], more: 0 };
+  /** D-410 slice 10 (§4.1) — what waits for a day's message, at most `room` of it, its time read as if the message went
+   *  at `at`: none without a list, and none when it cannot be read, which never costs the message. */
+  const readWaiting = async (toGo: StreamWaitingToGo | undefined, room: number, at: number, message: string):
+    Promise<{ readonly items: readonly StreamWaitingItem[]; readonly more: number }> =>
+    toGo === undefined ? NO_WAITING : await toGo.read(room, at).catch((error: unknown) => {
+      console.warn(`[situations] What waits to go could not be read for ${message}`, error); return NO_WAITING;
+    });
+  /** D-410 slice 10 (§8) — the digest's section of a stream's message, when its choice names that stream: what each AI
+   *  automation did in the day or the week before `at`, and under it how many of the owner's own settings stand apart
+   *  from Recued's proposals. None when no automation has anything to say, or when what they did cannot be read, which
+   *  never costs the message. `automations`: how many have a line. */
+  const readDigest = async (kind: SituationStreamKind, at: number, own = false):
+    Promise<{ readonly lines: string[]; readonly automations: number; readonly mentions: readonly AgendaMention[] }> => {
+    if (automationDigest === undefined || automationDigestChoice() !== (kind === 'daily' ? 'daily' : 'weekly')) {
+      return { lines: [], automations: 0, mentions: [] };
+    }
+    const span: AiAutomationDigestSpan = kind === 'daily' ? 'day' : 'week';
+    let lines: string[];
+    let mentions: AgendaMention[];
+    try {
+      const entries = await automationDigest.read(span, at);
+      lines = aiAutomationDigestLines(span, entries);
+      // D-410 slice 10, its third step's third part (§17.1) — each sentence counted from an automation's log opens it,
+      // showing what it counted in this span.
+      mentions = aiAutomationDigestMentions(span, at, entries).map(({ text, ref }) => ({ text, ref: { ...ref } }));
+    } catch (error) {
+      console.warn(`[situations] What your AI automations did could not be read for ${own ? `its own ${kind} message` : `the ${kind} stream`}`, error);
+      return { lines: [], automations: 0, mentions: [] };
+    }
+    return lines.length === 0 ? { lines, automations: 0, mentions: [] }
+      : { lines: [...lines, ...settingsSaid(automationDigest)], automations: lines.length - 1, mentions };
+  };
+  /** D-410 slice 10, the digest's third step, its second part (§8; §3.4, 9; §3.8) — how many of the owner's own settings
+   *  stand apart from Recued's proposals: nothing when every one is as Recued proposes, and a count that cannot be read
+   *  said so, never as none. */
+  const settingsSaid = (digest: StreamAutomationDigest): string[] => {
+    if (digest.settings === undefined) return [];
+    let count: OwnerSettingsCount;
+    try {
+      count = digest.settings();
+    } catch (error) {
+      console.warn('[situations] The settings you set apart from Recued\'s proposals could not be counted', error);
+      return [OWNER_SETTINGS_WORDS.unreadable];
+    }
+    const said = ownerSettingsSaid(count);
+    return said === undefined ? [] : [said];
+  };
+  /** D-410 slice 10 (§4.1) — a day message's "Waiting to go": each call's line, numbered after the message's `before`
+   *  other asks as their buttons are, the one time they go, and how many more wait. */
+  const waitingSection = (waiting: { readonly items: readonly StreamWaitingItem[]; readonly more: number }, before: number): string[] => {
+    const clock = new Intl.DateTimeFormat('en-GB', { timeZone: deps.timeZone(), hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    const one = waiting.items.length === 1;
+    return ['Waiting to go',
+      ...waiting.items.map((item, index) => `${before + index + 1}. ${item.what}${item.case_name ? ` · ${item.case_name}` : ''}`),
+      `${one ? 'It goes' : 'They go'} at ${clock.format(waiting.items[0]!.goes_at)} unless you stop ${one ? 'it' : 'them'}.`,
+      ...(waiting.more > 0 ? [`And ${String(waiting.more)} more in Recued.`] : [])];
+  };
+  /** D-340 slice 3 — a day message sent in one ask delivery to its messengers and email, with the asks it carries, each
+   *  with its buttons: the stream's reminders, and (D-410 slice 10) Notify first's calls waiting for it. The app's card,
+   *  and a channel that takes no ask, get it as before. Handed on, it retries on its own. */
+  const carryingDelivery = (carrier: NonNullable<typeof deps.reminders>,
+    reminders: Parameters<AssetReminderService['sendWithStream']>[0]['reminders'],
+    toGo: { readonly via: StreamWaitingToGo; readonly items: readonly StreamWaitingItem[] } | undefined,
+    channels: NotificationDeliveryChannel[] | null) =>
+    async ({ title, text, mentions }: { title: string; text: string; mentions: AgendaMention[] }):
+      Promise<{ delivered_to: readonly string[]; final?: boolean; stale?: boolean }> => {
+      // D-410 slice 10 — what waits to go is kept as this message's just before it goes; one moved since it was read
+      // has the message built again.
+      if (toGo && !toGo.via.carry(toGo.items)) return { delivered_to: [], stale: true };
+      const carried = await carrier.sendWithStream({ reminders, lead: { title, text }, channels,
+        ...(toGo ? { carried: toGo.items.map(item => item.ask) } : {}) });
+      if (carried?.stale) {
+        await toGo?.via.carried(toGo.items, { kind: 'not_sent' });
+        return { delivered_to: [], stale: true };
+      }
+      // Their clocks start once it reached a channel the owner reads; one that reached only the app has each ask
+      // instead (§4.1). A send that threw leaves them carried: each asks instead once its carry's time is up.
+      await toGo?.via.carried(toGo.items, carried !== null && carried.delivered.length > 0
+        ? { kind: 'reached', at: now() } : { kind: 'not_reached' });
+      const rest = carried ? carried.other_channels : channels;
+      const sent = rest !== null && rest.length === 0 ? { delivered_to: [] as readonly string[] }
+        : await deps.send({ title, text, ui_link_url: '#today', ...(mentions.length ? { mentions } : {}), ...(rest !== null ? { channels: rest } : {}) });
+      return { delivered_to: [...new Set([...carried?.delivered ?? [], ...sent.delivered_to])], final: carried !== null };
+    };
   /** One Agenda run, titled with its day, or its first and last. A day with nothing on sends nothing. */
   const sendAgenda = (id: string, mode: 'agenda' | 'agenda_manual', from: string, end: string): Promise<void> =>
     sendDayMessage(id, mode, 'agenda', async () => {
@@ -1108,12 +1556,21 @@ export const createScheduledSituations = (deps: {
       return { title: `Agenda · ${last === from ? dayTitle(from) : `${dayTitle(from)} to ${dayTitle(last)}`}`, lines, mentions };
     });
   /** D-343 slice 4 — one evening notice, for the day it closes. It always has something to send.
-   *  D-343 §3.1: once the streams take over, it goes to the daily stream's channels. */
+   *  D-343 §3.1: once the streams take over, it goes to the daily stream's channels. D-410 slice 10, step 2d (§4.1):
+   *  after its ask, Notify first's calls waiting for it, under "Waiting to go", their notices in its one delivery; only
+   *  while it reaches the owner beyond the app, as "Your day" lists them. */
   const sendCloseDay = (id: string, mode: 'close_day' | 'close_day_manual', day: string): Promise<void> =>
     sendDayMessage(id, mode, 'close_day', async () => {
       const notice = await closeDayNotice(day, access!.context(ownerSource, null));
-      return { title: notice.title, lines: notice.text.split('\n'), mentions: notice.mentions,
-        ...(streamsActive() ? { channels: streamSettings('daily').channels } : {}) };
+      const channels = closeDayChannels(); const carrier = deps.reminders;
+      const toGo = closingWaitingToGo !== undefined && carrier !== undefined && await reachesOwner(channels) ? closingWaitingToGo : undefined;
+      const waiting = await readWaiting(toGo, STREAM_WAITING_MAX, now(), 'Close the day');
+      const carried = toGo !== undefined && waiting.items.length ? { via: toGo, items: waiting.items } : undefined;
+      return { title: notice.title, lines: [...notice.text.split('\n'), ...carried ? ['', ...waitingSection(waiting, 0)] : []],
+        mentions: notice.mentions, ...(streamsActive() ? { channels: streamSettings('daily').channels } : {}),
+        ...(carried && carrier ? { deliver: carryingDelivery(carrier, [], carried, channels),
+          // And what waits to go still waits as it was read.
+          unchanged: async () => carried.via.still(carried.items) } : {}) };
     });
   /** D-340 §3.2, §4 — what holds on `day`, the daily stream's first part, a line each: the state's
    *  title, and until when if it ends that day. A private one only with Include private items (D-340
@@ -1141,9 +1598,9 @@ export const createScheduledSituations = (deps: {
    *  12). A Coming up folded into it from another time says so once (§3.6). `dryRun`, the preview,
    *  asks no model and marks nothing. */
   const streamMessage = async (kind: SituationStreamKind, span: { from: string; end: string }, context: SituationReadContext, dryRun: boolean,
-    ahead: string | null, missing?: string) => {
+    ahead: string | null, missing?: string, sendAt?: number) => {
     const stream = streamSettings(kind); const sections: string[][] = []; const mentions: AgendaMention[] = [];
-    const counts = { states: 0, agenda: 0, due_today: 0, coming_up: 0, reminders: 0, suggestions: 0 };
+    const counts = { states: 0, agenda: 0, due_today: 0, coming_up: 0, reminders: 0, suggestions: 0, waiting: 0, automations: 0 };
     const parts: Array<NonNullable<Awaited<ReturnType<typeof digestPart>>>> = [];
     if (kind === 'daily') {
       const states = await stateLines(span.from, context, stream.include_private);
@@ -1181,6 +1638,20 @@ export const createScheduledSituations = (deps: {
       sections.push(['Reminders', ...reminders.flatMap((reminder, index) => [`${index + 1}. ${reminder.ask.message.title ?? 'Reminder'}`, reminder.ask.message.text])]);
       counts.reminders = reminders.length;
     }
+    // D-410 slice 10 (§4.1) — Notify first's calls waiting for it, numbered after the reminders as their buttons are: as
+    // many as one delivery holds beside them, at most ten, the rest waiting for the next. Never costs the message.
+    // Only while it reaches the owner beyond the app: a call waiting for it asks instead while it does not (§4.1).
+    const toGo = kind === 'daily' && waitingToGo !== undefined && await reachesOwner(stream.channels) ? waitingToGo : undefined;
+    const waiting = await readWaiting(toGo, Math.min(STREAM_WAITING_MAX, STREAM_ASKS_MAX - reminders.length), sendAt ?? now(), 'the stream');
+    if (waiting.items.length) { sections.push(waitingSection(waiting, reminders.length)); counts.waiting = waiting.items.length; }
+    // D-410 slice 10 (§8) — the digest, in the stream its choice names: what the AI automations did since a day, or a
+    // week, before it goes. Its count is the automations with a line, under its heading.
+    const digest = await readDigest(kind, sendAt ?? now());
+    if (digest.lines.length) {
+      sections.push(digest.lines); counts.automations = digest.automations;
+      // Its links come after the Agenda's, as its text does: the app finds each after the one before it.
+      if (mentions.length + digest.mentions.length <= MESSAGE_MENTIONS_MAX) mentions.push(...digest.mentions);
+    }
     if (stream.coming_up) {
       // The days after the Agenda's: what it lists is not repeated under Coming up in the same message,
       // including what the read brings in from before its window because it is not over yet.
@@ -1199,7 +1670,8 @@ export const createScheduledSituations = (deps: {
       sections.splice(Math.min(suggestionsAt, sections.length), 0, ['Suggestions', missing]);
     }
     const lines = sections.length ? [...note ? [note, ''] : [], ...sections.flatMap((section, index) => [...index ? [''] : [], ...section])] : [];
-    return { title, lines, mentions, counts, parts, note, reminders, suggestions };
+    return { title, lines, mentions, counts, parts, note, reminders, suggestions,
+      ...(toGo !== undefined && waiting.items.length ? { waiting: { via: toGo, items: waiting.items } } : {}) };
   };
   /** D-340 slice 2 — one run of a stream, to its channels. Once it went, its Coming up and Due today
    *  count as sent, and its fold note has been said. */
@@ -1214,18 +1686,12 @@ export const createScheduledSituations = (deps: {
       const timing: SituationRunTiming = { ...(preparedAt !== undefined ? { prepared_at: preparedAt } : {}),
         ...(asked && (message.counts.suggestions > 0 || missing !== undefined) ? { suggestions: message.counts.suggestions > 0 ? 'included' as const : missing! } : {}) };
       return { title: message.title, lines: message.lines, mentions: message.mentions, channels, timing,
-        // D-340 slice 3 — with reminders, one ask delivery carries this message to its messengers and
-        // email, each reminder with its buttons; the app's card, and a channel that takes no reminder,
-        // get it as before. Handed on, it retries on its own.
-        ...(message.reminders.length && carrier ? { deliver: async ({ title, text, mentions }: { title: string; text: string; mentions: AgendaMention[] }) => {
-          const carried = await carrier.sendWithStream({ reminders: message.reminders, lead: { title, text }, channels });
-          if (carried?.stale) return { delivered_to: [], stale: true };
-          const rest = carried ? carried.other_channels : channels;
-          const sent = rest !== null && rest.length === 0 ? { delivered_to: [] as readonly string[] }
-            : await deps.send({ title, text, ui_link_url: '#today', ...(mentions.length ? { mentions } : {}), ...(rest !== null ? { channels: rest } : {}) });
-          return { delivered_to: [...new Set([...carried?.delivered ?? [], ...sent.delivered_to])], final: carried !== null };
-        } } : {}),
-        unchanged: async () => (await Promise.all(message.parts.map(part => part.unchanged()))).every(Boolean),
+        // D-340 slice 3 — with reminders, or what waits to go, one ask delivery carries this message.
+        ...((message.reminders.length || message.waiting) && carrier
+          ? { deliver: carryingDelivery(carrier, message.reminders, message.waiting, channels) } : {}),
+        // D-410 slice 10 — and what waits to go still waits as it was read.
+        unchanged: async () => (await Promise.all(message.parts.map(part => part.unchanged()))).every(Boolean)
+          && (message.waiting === undefined || message.waiting.via.still(message.waiting.items)),
         commit: sendAt => {
           for (const part of message.parts) part.commit(sendAt, id);
           if (message.note) deps.store.writeSetting(`situations.stream_fold_note.${kind}`, '');
@@ -1241,25 +1707,47 @@ export const createScheduledSituations = (deps: {
     const stream = streamSettings(kind); const zone = deps.timeZone(); const next = nextStream(kind);
     const day = assetDateAt(next ?? now(), zone);
     const span = agendaSpan(asAgenda(kind, next === null ? { ...stream, weekday: isoWeekdayOf(day) } : stream), day, false);
+    // D-410 slice 10 — what waits to go, with the time it would go once this message went.
     const message = await streamMessage(kind, { from: span.start, end: span.end }, access.context(ownerSource, null), true,
-      streamRun(kind, day, dueTime(stream).late, zone)?.id ?? null);
+      streamRun(kind, day, dueTime(stream).late, zone)?.id ?? null, undefined, next ?? undefined);
     return { title: message.title, counts: message.counts, text: message.lines.join('\n').slice(0, 12_000),
       ...(next === null ? {} : { next_at: next, time_zone: zone }) };
   };
   /** D-340 slice 2 — a stream's part of a tick, or its Send now: what it would list if it went now,
    *  today or tomorrow, and a week as if today were its weekday. As the Agenda's: a run still waiting
    *  from an earlier day or week is not sent late. */
+  /** 2026-12-12 (D-342 §64; the owner: "do the latter", of still running the suggestions when a marked pursuit is due) —
+   *  whether a stream's suggestions, run now, would offer a pursuit a step: their own read (`include_pursuits`, a private
+   *  pursuit only while the stream names private items), taking nothing (`peekPursuitSteps`). D-338 §5's empty-day skip
+   *  came before the suggestions offered steps, and a pursuit has no time, so a day with nothing on offered none: one kept
+   *  to the weekend, with the weekends free, never came. */
+  const stepDue = async (kind: SituationStreamKind, run: { from: string; end: string }, context: SituationReadContext): Promise<boolean> => {
+    // 2026-12-14 (D-342 §79) — a week that leaves them to the mornings has none due: one with nothing on runs no suggestions.
+    if (kind === 'weekly' && weekLeavesPursuits()) return false;
+    const zone = deps.timeZone(); const startOf = (day: string) => dueSpan(calendarDayMs(day)!, zone).start;
+    const result = await deps.query({ time: { from: startOf(run.from), to: startOf(run.end) - 1 }, surface: 'tool', include_pursuits: true,
+      ...(streamSettings(kind).include_private ? { pursuits_name_private: true } : {}) }, { ...context, peekPursuitSteps: true });
+    return result.clusters.some(cluster => cluster.items.some(item => item.suggest_step !== undefined));
+  };
   /** D-340 ruling 13 (the owner, 2026-11-15) — whether a stream's message may go yet: at its time Recued
    *  starts preparing the day and its AI suggestions start too; the message waits while they make
    *  progress and goes once, with them inside or a line saying why they are missing. Read from the run's
    *  own records: its schedule's outcome, and when its conversation last had a row (a lookup started or
-   *  ended, an answer); never a message's text. A day whose agenda lists nothing has none to wait for. */
+   *  ended, an answer); never a message's text. A day whose agenda lists nothing has none to wait for, unless a
+   *  pursuit's step is due (D-342 §64): then it goes with them alone, or not at all if they are missing. */
   const suggestionsGate = async (kind: SituationStreamKind, run: { id: string; from: string; end: string }, dueAt: number):
     Promise<{ wait: true } | { missing?: MissingSuggestions }> => {
     const stream = streamSettings(kind);
     if (!stream.agenda || !stream.suggestions || !access) return {};
     if (await suggestionsFor(kind, run.id)) return {};
-    if ((await agendaLines(run.from, run.end, access.context(ownerSource, null))).lines.length === 0) return {};
+    // 2026-12-12 (D-342 §64) — none for a day the Agenda lists nothing for, unless a pursuit's step is due: they run then
+    //   (`agendaRunGate`), and the message goes with them alone. Not looked for once the day's message is settled: it
+    //   goes no more, and the look is a whole read, which every later tick of the day would make again.
+    const context = access.context(ownerSource, null);
+    if ((await agendaLines(run.from, run.end, context)).lines.length === 0) {
+      const settled = (deps.db.prepare('SELECT state FROM scheduled_situation_runs WHERE id=?').get(run.id) as { state: string } | undefined)?.state;
+      if (settled === 'sent' || settled === 'skipped' || settled === 'uncertain' || !await stepDue(kind, run, context)) return {};
+    }
     const at = now(); const elapsed = at - dueAt;
     const stuck = (): { wait: true } | { missing: MissingSuggestions } => (elapsed >= SUGGESTIONS_STALL_MS ? { missing: 'stuck' } : { wait: true });
     if (elapsed >= SUGGESTIONS_BACKSTOP_MS) return { missing: 'stuck' };
@@ -1276,10 +1764,16 @@ export const createScheduledSituations = (deps: {
       if (status === 'finished') return { missing: 'unfinished' };
       if (status === 'needs_approval' || status === 'needs_attention') return { missing: 'approval' };
       if (status === 'failed' || status === 'interrupted' || status === 'cancelled' || status === 'withdrawn') return { missing: 'failed' };
-      // Queued or running: it is moving while its conversation gains rows.
+      // Queued or running: it is moving while its conversation gains rows, and while it waits out a pause
+      // of its AI source, until it calls again.
       const last = (deps.db.prepare('SELECT MAX(ts) AS ts FROM chat_messages WHERE session_id=? AND turn_id=?')
         .get(schedule.session_id, occurrence.turn_id) as { ts: number | null } | undefined)?.ts ?? 0;
-      return at - Math.max(dueAt, occurrence.due_at, last) >= SUGGESTIONS_STALL_MS ? { missing: 'stuck' } : { wait: true };
+      const waited = pauseWaits.get(occurrence.turn_id) ?? 0;
+      // 2026-12-12 (D-342 §68) — a model call started after its last row is still in progress: moving for
+      //   SUGGESTIONS_CALL_STALL_MS from its start. Once a row follows it, the call has ended.
+      const call = modelCalls.get(occurrence.turn_id);
+      if (call !== undefined && call >= Math.max(last, waited)) return at - call >= SUGGESTIONS_CALL_STALL_MS ? { missing: 'stuck' } : { wait: true };
+      return at - Math.max(dueAt, occurrence.due_at, last, waited) >= SUGGESTIONS_STALL_MS ? { missing: 'stuck' } : { wait: true };
     } catch { return stuck(); }
   };
   // D-340 ruling 13 — one recheck at a time, while a message waits for its suggestions; `stop` clears it.
@@ -1311,6 +1805,40 @@ export const createScheduledSituations = (deps: {
     const gate = dueAt === null ? {} : await suggestionsGate(kind, current, dueAt);
     if ('wait' in gate) { recheckSoon(); return; }
     await sendStream(kind, current.id, feature, current, current.id, gate.missing, dueAt ?? undefined);
+  };
+  /** D-410 slice 10 (§8, §17.1) — the digest's own run, while the stream its choice names is off: at that stream's time,
+   *  once a day or a week as that stream's own runs go, so one missed while the server was down goes later that day or
+   *  week. One whose time came before that stream last changed goes with the next instead: turning "Your day" off after
+   *  it carried the digest sends no second one that day. None while the owner has no AI automation. */
+  const automationDigestRun = (day: string, zone: string): { id: string; kind: SituationStreamKind; feature: AutomationDigestFeature; due: string } | null => {
+    const kind = automationDigestChoice();
+    if (kind === 'off' || streamSettings(kind).enabled || !automationDigestOffered()) return null;
+    const { due, late } = dueTime(streamSettings(kind));
+    const run = streamRun(kind, day, late, zone);
+    return run === null ? null : { id: `${AUTOMATION_DIGEST_FEATURE[kind]}:${run.slot}`, kind, feature: AUTOMATION_DIGEST_FEATURE[kind], due };
+  };
+  /** …and its part of a tick: a message of its own, to that stream's channels, opening the automations, only when one
+   *  has anything to say. An earlier one still waiting is not sent late, as a stream's is not. */
+  const automationDigestTick = async (): Promise<void> => {
+    if (stopped || !access || !deps.isVaultUnlocked()) return;
+    const at = now(); const zone = deps.timeZone();
+    const current = automationDigestRun(assetDateAt(at, zone), zone);
+    for (const feature of Object.values(AUTOMATION_DIGEST_FEATURE)) {
+      for (const older of deps.db.prepare("SELECT id,state FROM scheduled_situation_runs WHERE mode=? AND state IN ('pending','sending')").all(feature) as Array<Pick<RunRow, 'id' | 'state'>>) {
+        if (older.id !== current?.id) deps.db.prepare('UPDATE scheduled_situation_runs SET state=? WHERE id=?').run(older.state === 'sending' ? 'uncertain' : 'superseded', older.id);
+      }
+    }
+    const clock = new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    if (!current || clock.format(at) < current.due || deps.isQuiet(at)) return;
+    await sendDayMessage(current.id, current.feature, current.feature, async () => {
+      // Its heading is its title: "Your AI automations, the last 24 hours".
+      const digest = await readDigest(current.kind, now(), true);
+      const [title, ...lines] = digest.lines;
+      return title === undefined ? null : {
+        title, lines, mentions: digest.mentions.length <= MESSAGE_MENTIONS_MAX ? [...digest.mentions] : [],
+        channels: streamSettings(current.kind).channels, link: AUTOMATION_DIGEST_LINK,
+      };
+    });
   };
   /** The Agenda's part of a tick, or its Send now. What a run lists is `agendaSpan`'s. An agenda
    *  still waiting from an earlier day, or from an earlier week or the other frequency, is not
@@ -1368,7 +1896,11 @@ export const createScheduledSituations = (deps: {
       const settled = (deps.db.prepare('SELECT state FROM scheduled_situation_runs WHERE id=?').get(run.id) as { state: string } | undefined)?.state;
       if (settled === 'sent' || settled === 'uncertain') return 'run';
       if (settled === 'skipped' || settled === 'superseded') return 'skip';
-      return (await agendaLines(run.from, run.end, access.context(ownerSource, null))).lines.length > 0 ? 'run' : 'skip';
+      // 2026-12-12 (D-342 §64) — and on a day it lists nothing for, while a pursuit's step is due. Not before the streams
+      //   (below): every server takes them over when it starts, and the Agenda's own suggestions' notice goes only beside
+      //   an Agenda that went.
+      const context = access.context(ownerSource, null);
+      return (await agendaLines(run.from, run.end, context)).lines.length > 0 || await stepDue(kind, run, context) ? 'run' : 'skip';
     }
     const agenda = agendaSettings();
     if (!agenda.enabled) return 'skip';
@@ -1403,7 +1935,11 @@ export const createScheduledSituations = (deps: {
     try {
       if (streamsActive()) {
         try { if (kind === 'tick' || kind === 'stream_daily') await streamTick('daily', kind === 'stream_daily'); }
-        finally { if (kind === 'tick' || kind === 'stream_weekly') await streamTick('weekly', kind === 'stream_weekly'); }
+        finally {
+          try { if (kind === 'tick' || kind === 'stream_weekly') await streamTick('weekly', kind === 'stream_weekly'); }
+          // D-410 slice 10 (§8) — and the digest in a message of its own, while the stream its choice names is off.
+          finally { if (kind === 'tick') await automationDigestTick(); }
+        }
       } else {
         try { if (kind === 'tick' || kind === 'digest') await digestTick(kind === 'digest'); }
         finally { if (kind === 'tick' || kind === 'agenda') await agendaTick(kind === 'agenda'); }
@@ -1423,7 +1959,7 @@ export const createScheduledSituations = (deps: {
         WHERE s.id LIKE 'situation-%' AND COALESCE(l.at,s.updated_at)<?`).all(before) as { id: string }[]).map(row => row.id)),
       overview_attempts: deps.db.prepare('DELETE FROM scheduled_situation_attempts WHERE at<?').run(before).changes,
       overview_runs: deps.db.prepare(`DELETE FROM scheduled_situation_runs WHERE at<? AND state NOT IN ('pending','sending')
-        ${(['digest', 'agenda', 'close_day', 'stream', 'stream_week'] as const).map(feature => `
+        ${(['digest', 'agenda', 'close_day', 'stream', 'stream_week', 'ai_automation_digest', 'ai_automation_digest_week'] as const).map(feature => `
         AND rowid NOT IN (SELECT rowid FROM scheduled_situation_runs WHERE ${runsOf(feature)} ORDER BY at DESC,rowid DESC LIMIT 1)
         AND rowid NOT IN (SELECT rowid FROM scheduled_situation_runs WHERE ${runsOf(feature)} AND state='sent' ORDER BY at DESC,rowid DESC LIMIT 1)`).join('')}
         AND NOT (state='uncertain' AND NOT EXISTS (SELECT 1 FROM scheduled_situation_runs later WHERE later.state='sent' AND later.at>scheduled_situation_runs.at
@@ -1466,8 +2002,9 @@ export const createScheduledSituations = (deps: {
       : /^(?:Your day|Close the day) · /u.test(title) && streamSettings('daily').include_private),
     // D-342 §5 — the suggestions' own run reads the owner's active pursuits beside the day: the
     // Agenda's, or either stream's once the streams take over.
+    // 2026-12-14 (D-342 §79) — the weekly stream's only while the daily one sends no suggestions (`weekLeavesPursuits`).
     readsPursuits: (source: Parameters<typeof agendaSuggestions.isOwnRun>[0]): boolean =>
-      agendaSuggestions.isOwnRun(source) || weeklySuggestions.isOwnRun(source),
+      agendaSuggestions.isOwnRun(source) || (weeklySuggestions.isOwnRun(source) && !weekLeavesPursuits()),
     // D-339 slice 6 — a Body's values reach a model's general read only for a stream's own
     // suggestions while that stream includes private items (D-340 §3.4); every other read sees names.
     showsWithheldValues: (source: Parameters<typeof agendaSuggestions.isOwnRun>[0]): boolean => streamsActive()
@@ -1482,12 +2019,45 @@ export const createScheduledSituations = (deps: {
     // D-340 slice 2 — the streams: taking over from the Agenda and Coming up (once, at start), their
     // settings, status, preview and Send now, and their suggestions kept in step after a save.
     streamsActive, takeOverStreams, streamSettings, setStream, streamStatus, streamPreview, holdsReminders,
+    // D-410 slice 10 (§4.1) — Notify first's calls that wait for "Your day", or (step 2d) Close the day, which its
+    // message carries; and whether each message goes, reaching the owner beyond the app.
+    bindWaitingToGo: (toGo: StreamWaitingToGo, timing: 'your_day' | 'close_the_day' = 'your_day') => {
+      if (timing === 'close_the_day') closingWaitingToGo = toGo; else waitingToGo = toGo;
+    },
+    // D-410 slice 10 (§8) — what the AI automations did, for the digest in "Your day" or "Your week", or its own message.
+    bindAutomationDigest: (digest: StreamAutomationDigest) => { automationDigest = digest; },
+    dayMessageReaches, closeDayMessageReaches,
+    // Part 4 — and each as an automation's settings read it.
+    dayMessageState,
+    // Step 2d — when each next goes, as its status says it: a call that must go by a booking's time waits for one only
+    // when it would go an hour after it, before that time.
+    messageNextAt: (timing: 'your_day' | 'close_the_day'): number | null =>
+      timing === 'your_day' ? nextStream('daily') : nextCloseDay(),
     // D-340 slice 4 — the suggestions inside the stream: what reads their answers, Today's copy of them,
     // and their run's own tool rounds (ruling 9).
     bindSuggestionAnswers: (reader: NonNullable<typeof answers>) => { answers = reader; }, todaySuggestions,
     suggestionsToolRounds: (source: Parameters<typeof agendaSuggestions.isOwnRun>[0]): number | undefined =>
       agendaSuggestions.isOwnRun(source) || weeklySuggestions.isOwnRun(source) ? SUGGESTIONS_TOOL_ROUNDS : undefined,
+    // 2026-11-30 (the season drive) — their run opens fresh (no tail, brief, results kept raw or waiting
+    // statements: yesterday's Body state read as today's), and lists only the reads it uses.
+    suggestionsStartFresh: (source: Parameters<typeof agendaSuggestions.isOwnRun>[0]): boolean =>
+      agendaSuggestions.isOwnRun(source) || weeklySuggestions.isOwnRun(source),
+    suggestionsRunTools: (source: Parameters<typeof agendaSuggestions.isOwnRun>[0]): ReadonlySet<string> | undefined =>
+      agendaSuggestions.isOwnRun(source) || weeklySuggestions.isOwnRun(source) ? SUGGESTIONS_RUN_TOOLS : undefined,
+    // 2026-11-30 (the owner: "add the wait to the morning suggestions too") — and wait out a short pause of
+    // their AI source, as a turn closing a day does, saying here when the wait ends.
+    suggestionsPauseWait: (source: Parameters<typeof agendaSuggestions.isOwnRun>[0]): ((turn_id: string, until: number) => void) | undefined =>
+      agendaSuggestions.isOwnRun(source) || weeklySuggestions.isOwnRun(source) ? notePauseWait : undefined,
+    // 2026-12-12 (D-342 §68; the owner: "5 min for a call") — and say when each model call starts, the stream counting a
+    //   call in progress as moving for SUGGESTIONS_CALL_STALL_MS.
+    suggestionsModelCall: (source: Parameters<typeof agendaSuggestions.isOwnRun>[0]): ((turn_id: string, started: number) => void) | undefined =>
+      agendaSuggestions.isOwnRun(source) || weeklySuggestions.isOwnRun(source) ? noteModelCall : undefined,
     sendStreamNow: (kind: SituationStreamKind) => run(kind === 'weekly' ? 'stream_weekly' : 'stream_daily'),
+    closingPursuits,
+    // 2026-12-07 (D-343 §10.43) — and the open tasks a close's record may cite.
+    closingTasks,
+    // 2026-12-13 (D-342 §77) — and how a pursuit a close listed ended, once it ends while the close is open.
+    endedPursuits,
     syncStreamSuggestions: (kind: SituationStreamKind) => streamSuggestions[kind].sync(asAgenda(kind, streamSettings(kind))),
     // D-343 slice 4 — Close the day: its settings, status and Send now, the notice for today that
     // Today's "Close the day" opens (owner's own read), and the pursuits asked about in the evening.
@@ -1498,6 +2068,7 @@ export const createScheduledSituations = (deps: {
       return { title, text };
     },
     eveningPursuits,
+    pursuitSchedule: pursuitScheduleOf,
     sendNow: () => run('digest'), sendAgendaNow: () => run('agenda'), async stop() {
       stopped = true; stops.abort();
       if (recheck !== undefined) { clearTimeout(recheck); recheck = undefined; }

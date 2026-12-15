@@ -8,6 +8,8 @@ export const installConnectionsUxFixture = () => {
   const sheetsScope = 'https://www.googleapis.com/auth/spreadsheets';
   const localFiles = [{ platform: 'file', slug: 'documents', adapter_type: 'fs', auth_state: 'healthy', last_synced_at: 1_700_000_000_000, caps: {} }];
   let imapHealthy = false; let caldavHealthy = false; let migrationReads = 0;
+  // D-410 ruling 28 — the IMAP mailbox's sender check: not pinned until its owner pins it.
+  let checkerPin: Record<string, unknown> = { state: 'unpinned' };
   const apiRows: Array<Record<string, unknown>> = [
     { kind: 'api', name: 'sheets-work', display_name: 'Work spreadsheets', base_url: 'https://sheets.googleapis.com', vendor: 'google',
       auth_type: 'oauth2_refresh', updated_at: 1, granted_scopes: [sheetsScope], health: { status: 'unknown' } },
@@ -23,6 +25,13 @@ export const installConnectionsUxFixture = () => {
       { platform: 'mail', slug: 'work-imap', adapter_type: 'imap', auth_state: imapHealthy ? 'healthy' : 'expired', last_synced_at: 1_700_000_000_000,
         account_email: 'owner@example.test', send_capable: true },
     ] } };
+    if (method === 'collection.mail.checker_pin.get') {
+      return { result: { mailboxes: [{ slug: 'work-imap', address: 'owner@example.test', pin: checkerPin }] } };
+    }
+    if (method === 'collection.mail.checker_pin.set') {
+      checkerPin = args.start === true ? { state: 'waiting', code: '204811', expires_at: Date.now() + 30 * 60_000 } : { state: 'unpinned' };
+      return { result: { slug: 'work-imap', address: 'owner@example.test', pin: checkerPin } };
+    }
     if (method === 'collection.calendar.list') return { result: { instances: [
       { platform: 'calendar', slug: 'work-caldav', adapter_type: 'caldav', auth_state: caldavHealthy ? 'healthy' : 'expired', last_synced_at: 1_700_000_000_000, caps: {} },
     ] } };

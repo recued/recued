@@ -2,8 +2,8 @@ import type { Page } from '@playwright/test';
 import type { TimelineEntry, TimelineRequest } from '@recued/contracts';
 import { installTaskReaderFixture } from './task-reader-fixture.js';
 
-export const installContactFollowUpFixture = async (page: Page) => {
-  const fixture = await installTaskReaderFixture(page), activityReads: TimelineRequest[] = [];
+export const installContactFollowUpFixture = async (page: Page, options?: { contactInteractions?: boolean }) => {
+  const fixture = await installTaskReaderFixture(page, options), activityReads: TimelineRequest[] = [];
   const now = Date.parse('2026-10-31T18:00:00Z');
   fixture.registerSource('other.task', 'task'); fixture.registerSource('other.note', 'note');
   fixture.fixtureCaller((method, args) => {

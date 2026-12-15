@@ -75,6 +75,12 @@ export interface ImportOptions {
   consumerVersion: string;
   /** Skip version compat check — tests or admin rescue. */
   allowFutureVersion?: boolean;
+  signal?: AbortSignal;
+}
+
+/** Re-read the archive whose verified preview derived these short-lived keys. */
+interface ArchiveReplayOptions extends Omit<ImportOptions, 'recoveryKey'> {
+  archiveKeys: ArchiveKeys;
 }
 
 /** A sink for a single record's decrypted plaintext. The streaming reader
@@ -117,6 +123,8 @@ export interface ImportConsumer {
  *  against `manifest.blob_count`). */
 export interface ImportSummary {
   manifest: ArchiveManifest;
+  /** The verified archive HMAC, kept internal for preview-to-copy binding. */
+  archiveFingerprint: string;
   dbBytes: number;
   blobCount: number;
   smallRecordBytes: Record<string, number>;
@@ -360,7 +368,7 @@ type RecordState =
  *  rolling 32-byte tail + the current read chunk + the consumer's own
  *  buffering are resident. */
 export const streamImportArchive = async (
-  opts: ImportOptions,
+  opts: ImportOptions | ArchiveReplayOptions,
   consumer: ImportConsumer,
 ): Promise<ImportSummary> => {
   // ── Cross-phase state ────────────────────────────────────────────
@@ -601,7 +609,7 @@ export const streamImportArchive = async (
     if (manifest.encryption.delegation_salt_hex !== undefined && manifest.archive_format_version < 4) {
       throw new Error('ARCHIVE_INVALID: backup capability requires archive format 4');
     }
-    keys = deriveArchiveImportKeys(opts.recoveryKey, manifest.encryption);
+    keys = 'archiveKeys' in opts ? opts.archiveKeys : deriveArchiveImportKeys(opts.recoveryKey, manifest.encryption);
     hmac = createArchiveHmac(keys.hmac);
     keysReady = true;
     // Seed the HMAC with the head (magic + len + manifest), then feed any
@@ -617,7 +625,7 @@ export const streamImportArchive = async (
 
   // ── Drive the read stream, holding back a rolling 32-byte HMAC tail ──
   let tail = Buffer.alloc(0);
-  const stream = createReadStream(opts.archivePath);
+  const stream = createReadStream(opts.archivePath, { signal: opts.signal });
   try {
     for await (const raw of stream) {
       const chunk = raw as Buffer;
@@ -670,7 +678,7 @@ export const streamImportArchive = async (
     );
   }
 
-  return { manifest, dbBytes, blobCount, smallRecordBytes };
+  return { manifest, archiveFingerprint: expectedSig.toString('hex'), dbBytes, blobCount, smallRecordBytes };
 };
 
 /** Verify an archive end to end WITHOUT retaining any completed record —

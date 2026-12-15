@@ -208,13 +208,26 @@ describe('D-167 P5 S4 — pii-protect prompt hook (DECIDE → state)', () => {
     expect(plan?.ledger).toBe(ledgerStore.get('sess-1'));
   });
 
-  it('writes an INACTIVE plan on an external-egress (messenger) surface', () => {
-    const mw = createPiiProtectMiddleware({
-      ledgerStore: piiEgress.createSessionLedgerStore(),
-    });
-    const state = new Map<string, unknown>();
-    mw.prompt!(promptCtx(state, 'messenger-slack'));
-    expect(readPiiEgressPlan(state)?.active).toBe(false);
+  // D-412 slice 2 (the owner, 2026-12-01: "every turn") — was "an INACTIVE plan on an external-egress (messenger)
+  //   surface": a messenger turn's model calls went out with real values. Every messenger chat is aliased now, the
+  //   email door's included; an `ownsLlmEgress` may still say no, and a bare `messenger-` names no vendor.
+  it('writes an active plan on every messenger surface, the email door\'s included', () => {
+    for (const surface of ['messenger-slack', 'messenger-telegram', 'messenger-discord', 'messenger-email'] as const) {
+      const mw = createPiiProtectMiddleware({ ledgerStore: piiEgress.createSessionLedgerStore() });
+      const state = new Map<string, unknown>();
+      mw.prompt!(promptCtx(state, surface));
+      expect(readPiiEgressPlan(state)?.active, surface).toBe(true);
+    }
+  });
+
+  it('writes an inactive plan where an ownsLlmEgress says no, and for a messenger surface naming no vendor', () => {
+    const ledgerStore = piiEgress.createSessionLedgerStore();
+    const refused = new Map<string, unknown>();
+    createPiiProtectMiddleware({ ledgerStore, ownsLlmEgress: surface => surface === 'chat' }).prompt!(promptCtx(refused, 'messenger-telegram'));
+    expect(readPiiEgressPlan(refused)?.active).toBe(false);
+    const bare = new Map<string, unknown>();
+    createPiiProtectMiddleware({ ledgerStore }).prompt!(promptCtx(bare, 'messenger-'));
+    expect(readPiiEgressPlan(bare)?.active).toBe(false);
   });
 });
 
@@ -349,6 +362,35 @@ describe('D-167 P5 S4 — wrapExecuteAiCallForPii (ENACT)', () => {
     expect((result.body as AIOutput).browser_task_progress).toEqual([{ requirement: 'alice@acme.com', status: 'pending' }]);
   });
 
+  it('restores a link read from browser HTML to its exact address with the original query', async () => {
+    const plan = makePlan();
+    const url = 'https://ferry.example/guest?date=2027-06-01&adults=2&fare=%2B&fare=regular#total';
+    const htmlUrl = url.replaceAll('&', '&amp;');
+    const view = {
+      html: '<main><a class="quote" href="' + htmlUrl + '" title="Order &amp; details">Order</a></main>',
+      interaction_targets: { items: [{ href: url }] },
+      text: htmlUrl,
+    };
+    let seen = '';
+    const real: ExecuteChatAiCall = async (_manifest, input) => {
+      seen = String(input['llm.prompt']);
+      return { body: { response: '', events: [], tool_calls: [] } satisfies AIOutput };
+    };
+    const packet = { user_message: 'Show the order summary.', prior_tool_calls: [{
+      tier: 2, tool_name: 'recued-core/read-web-element', args: { page: 'bridge:A:1:D', selector: '#summary', form: 'html' },
+      result: { success: true, recipe_id: 'read-web-element', output: { render: [{ type: 'json', data: view }] } },
+    }] };
+    await wrapExecuteAiCallForPii(real, plan)(MANIFEST, { 'llm.prompt': JSON.stringify(packet) });
+    expect(seen).not.toContain('ferry.example');
+    const captured = JSON.parse(seen).prior_tool_calls[0].result.output.render[0].data;
+    const href = /href="([^"]+)"/.exec(captured.html)?.[1];
+    expect(href).toMatch(/^pii\.Url\d+$/u);
+    expect(href).toBe(captured.interaction_targets.items[0].href);
+    expect(piiEgress.restoreArgsForApproval(plan.ledger, { page: href })).toEqual({ page: url });
+    expect(piiEgress.restoreForDisplay(plan.ledger, captured.text)).toBe(htmlUrl);
+    expect(captured.html).toContain('title="Order &amp; details"');
+  });
+
   it('Slice 3 — a user-typed pii.Person1 literal is reserved while the real name aliases past it (no collision)', async () => {
     const plan = makePlan({ resolver: ownerNameResolver });
     let seenPacket: Record<string, unknown> = {};
@@ -380,6 +422,34 @@ describe('D-167 P5 S4 — wrapExecuteAiCallForPii (ENACT)', () => {
     // Restore: the real name comes back AND the literal round-trips to itself —
     // pre-Slice-3 the literal would have un-aliased into "Pat Lee".
     expect((result.body as AIOutput).response).toBe('Pat Lee re also ping pii.Person1');
+  });
+
+  it('uses the same URL alias for a focused browser recovery and the retained tool option', async () => {
+    const url = 'https://example.test/private/catalog';
+    const tool = 'recued-core/act-on-web-page';
+    const args = { steps: [{ do: 'table', url }] };
+    const resolver: piiEgress.FieldPrivacyResolver = () => [
+      { path: 'prior_tool_calls.0.result.browser_guidance.options.0.args.steps.0.url', kind: 'url' },
+    ];
+    const real: ExecuteChatAiCall = async (_manifest, input) => {
+      const raw = String(input['llm.prompt']);
+      const packet = JSON.parse(raw);
+      const next = packet.browser_recovery.next_call;
+      const older = packet.prior_tool_calls[0].result.browser_guidance.options[0].args;
+      expect(raw).not.toContain(url);
+      expect(next.args.steps[0].url).not.toBe(url);
+      expect(next.args).toEqual(older);
+      return { body: { response: '', events: [], tool_calls: [next] } satisfies AIOutput };
+    };
+    const wrapped = wrapExecuteAiCallForPii(real, makePlan({ resolver }));
+    const reply = await wrapped(MANIFEST, { 'llm.prompt': JSON.stringify({
+      user_message: 'Read the records.',
+      browser_recovery: { state: 'capture_required', next_call: { tool, args } },
+      prior_tool_calls: [{ tool_name: tool, status: 'error', result: { browser_guidance: {
+        options: [{ kind: 'capture_before_data', args }],
+      } } }],
+    }) });
+    expect((reply.body as AIOutput).tool_calls).toEqual([{ tool, args }]);
   });
 
   it('content-scans user_message against resolver-seeded ledger anchors', async () => {

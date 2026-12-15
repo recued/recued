@@ -1,6 +1,7 @@
 import { createAssetClassStore } from '../situations/asset-classes.js';
 import type { ContactMergeScanMode } from '@recued/contracts';
 import { createTrustStateStore, type TrustStateStore } from '@recued/approvals';
+import { createApprovalRecovery } from '../approval-recovery.js';
 
 import type {
   AutoRunSettingsStore,
@@ -59,6 +60,9 @@ import type { CollectionRegistry } from '../collections/registry.js';
 import { createSQLiteCollection } from '../sqlite-collection.js';
 import { forgetUnusedRetirements } from '../retired-settings.js';
 import { buildPackOpResolution } from '../pack-inventory.js';
+import { handleExecute } from '../execute-handler.js';
+import { replayBranch } from '../workflow-replay.js';
+import { createWorkflowViews } from '../workflow-views.js';
 
 export interface ComposeRpcContextOptions {
   collectionRegistry?: CollectionRegistry;
@@ -77,7 +81,13 @@ export interface ComposeRpcContextOptions {
     | 'gatedActionStore'
     | 'settledRunResults'
     | 'triggerPreapprovalStore'
+    | 'runRecordLedgerStore'
+    | 'workEntityStoreRef'
+    | 'ownerCheckPersonAskStore'
+    | 'runDecisionStore'
     | 'mcpBodyVisibilityStore'
+    | 'browserReminders'
+    | 'browserApprovals'
   >;
   app: Pick<
     AppContext,
@@ -464,8 +474,19 @@ export const composeRpcContext = (
       liveVendorRegistry(options.execution.executeDeps.localManifestStore),
   });
 
+  const approvalNotifier = options.execution.notificationBlock;
+  const approvalRecovery = storage.auditLog && storage.checkpointStore && storage.gatedActionStore && approvalNotifier
+    ? createApprovalRecovery({
+        auditLog: storage.auditLog,
+        checkpointStore: storage.checkpointStore,
+        actions: storage.gatedActionStore,
+        notifier: approvalNotifier,
+        execute: options.execution.executeDeps,
+      })
+    : undefined;
   const observabilityBundle = composeObservabilityRpcDeps({
     recipeStore: storage.recipeStore,
+    retryDishStore: options.execution.executeDeps.dishStore,
     approvalStore: storage.approvalStore,
     eventBus: storage.eventBus,
     serverStartedAt,
@@ -473,9 +494,35 @@ export const composeRpcContext = (
     auditLog: storage.auditLog,
     checkpointStore: storage.checkpointStore,
     commitStore: storage.commitStore,
+    recordsUpdateOf: options.execution.executeDeps.localMutations?.recordsUpdateOf,
     gatedActionStore: storage.gatedActionStore,
+    ...(approvalRecovery ? { approvalRecovery } : {}),
     settledRunResults: storage.settledRunResults,
     triggerPreapprovals: storage.triggerPreapprovalStore,
+    // D-410 slice 2 — a run's page lists which records it made or changed when nobody watched it.
+    runLedger: storage.runRecordLedgerStore,
+    // D-410 slice 4b — and names the work record that started it, by its title.
+    ...(storage.workEntityStoreRef !== undefined ? { workEntityStore: storage.workEntityStoreRef } : {}),
+    // D-410 ruling 16, part 5c-3 — and the colleague a held run waits for, not a peer server.
+    ...(storage.ownerCheckPersonAskStore !== undefined ? { personWaits: storage.ownerCheckPersonAskStore } : {}),
+    // D-410 ruling 22, step 3a — and who let each of a chain's held actions through.
+    ...(storage.runDecisionStore !== undefined ? { runDecisions: storage.runDecisionStore } : {}),
+    // D-410 ruling 23, step 23c — and each workflow's state: Needs you's stalled ones, and the owner's Close.
+    ...(options.execution.executeDeps.workflowStates !== undefined
+      ? { workflowStates: options.execution.executeDeps.workflowStates } : {}),
+    // D-410 ruling 23, step 23d — and a branch's replay, run as the server runs any recipe.
+    ...(options.execution.executeDeps.workflows !== undefined
+      ? { replayWorkflowBranch: (input: { workflow_id: string; branch_id: string }) => replayBranch({
+        workflows: options.execution.executeDeps.workflows!,
+        ...(options.execution.executeDeps.workflowStates !== undefined ? { states: options.execution.executeDeps.workflowStates } : {}),
+        run: (request, internal) => handleExecute(options.execution.executeDeps, request, internal) }, input) } : {}),
+    // D-410 ruling 23, step 23e — and what the workflow pages read: one workflow's page, and the open ones.
+    ...(options.execution.executeDeps.workflows !== undefined
+      ? { workflowViews: createWorkflowViews({ workflows: options.execution.executeDeps.workflows,
+        ...(options.execution.executeDeps.workflowStates !== undefined ? { states: options.execution.executeDeps.workflowStates } : {}),
+        ...(storage.runDecisionStore !== undefined ? { runDecisions: storage.runDecisionStore } : {}),
+        ...(storage.auditLog !== undefined ? { auditLog: storage.auditLog } : {}),
+        ...(storage.ownerCheckPersonAskStore !== undefined ? { personWaits: storage.ownerCheckPersonAskStore } : {}) }) } : {}),
     // D-402 slice F5 — a run's page names the AI app whose "Always" let its writes through.
     ...(options.execution.executeDeps.aiAppNameOf !== undefined ? { aiAppNameOf: options.execution.executeDeps.aiAppNameOf } : {}),
     serverInstanceId: storage.serverInstanceId,
@@ -499,7 +546,10 @@ export const composeRpcContext = (
     upstreamMergeRegistry: upstreamMergeBundle.vendorMergers,
     contactMergeDeps: contactMergeBundle.contactMergeDeps,
     engagementHealthDeps: engagementHealthBundle.engagementHealthDeps,
-    notificationsDeps: notificationsBundle.notificationsDeps,
+    notificationsDeps: notificationsBundle.notificationsDeps && {
+      ...notificationsBundle.notificationsDeps, browserReminders: storage.browserReminders,
+      browserApprovals: options.execution.notificationBlock ? storage.browserApprovals : undefined,
+    },
     /** D-289 — called ONCE by `compose-listeners`, which owns the store's
      *  construction. Publishing rather than returning it keeps the ordering
      *  explicit: this context cannot build the store, and the later stage

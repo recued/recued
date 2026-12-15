@@ -76,10 +76,12 @@
  *  answering `allow_session`.
  */
 
+import { decisionConversationOf } from './storage/run-decision-store.js';
 import { randomUUID } from 'node:crypto';
 
 import type {
   AuthorizationProvenance,
+  StepOptions,
   ChainRuleHooks,
   Checkpoint,
   ContractSnapshot,
@@ -94,6 +96,7 @@ import type {
   ChatDispatchContext,
   TriggerPreapprovalOffer,
   KindGrantOffer,
+  OwnerCheckPersonHold,
 } from '@recued/contracts';
 import {
   primitiveGrantEntry,
@@ -114,9 +117,14 @@ import {
   routeQualifiedWorkEntityOperationArgs,
   stampPlatformRecordIds,
   type ApprovalValueLabels,
+  type LedgerRecordRef,
   type MemorySaveConflict,
+  opProofStands,
+  ownerCheckTestStands,
   grantRefusalSentence,
   isOwnersOwnCall,
+  AI_AUTOMATION_COMMENT_WORDS,
+  aiAutomationOf,
   RpcError,
 } from '@recued/contracts';
 import {
@@ -171,6 +179,7 @@ import { heldCallOpLabel } from './trigger-preapproval-ops.js';
 import { gatherOpKey, tier1GatherOpKey, type DeferredHold } from './chat-gather.js';
 import { SERVER_PAUSED_DETAIL } from './pause-approval.js';
 import { chainFoundOfRequest, createRawOpChainRuleAdmission, teachesChains } from './chain-evidence.js';
+import { conversationCarriesOn } from './chat-carries-on.js';
 
 /** The reserved op-args key naming the enrolled connection a raw op binds
  *  (Model 1). Stripped from the op args before dispatch; the Inc D catalog tool
@@ -185,7 +194,7 @@ export const RAW_OP_CONNECTION_ARG = 'connection';
  *  so a raw-op call reads as such. The op identity itself lands on the audit
  *  row's `ingredient_id` / `operation_id` (from the catalog call) + the
  *  `execution_source` / `origin_unit_id` the gateway stamps. */
-const RAW_OP_STEP_ID = 'raw_op';
+export const RAW_OP_STEP_ID = 'raw_op';
 
 /** The connection surface a raw op dispatches over. Raw-exposable Tier-P
  *  catalogs are `api`-surface (the Tier-3 `connection.mcp` passthroughs are
@@ -286,6 +295,36 @@ export type RawOpDispatchDeps = Pick<
   // D-348 slice 5 — the rules the owner accepted for the requests of their chats: a call on the
   // rule for its request goes ahead at the catalog gate without asking (`chainRequest`).
   | 'chainRules'
+  // D-410 slice 1a — Pause AI, for the catalog gateway's cell decision when a raw op runs inside an AI automation.
+  | 'aiAutomationPaused'
+  // D-410 slice 10, part 4 — and its Auto, read live, for the same cell decision.
+  | 'aiAutomationAutoOn'
+  // D-410 slice 4a — a case the owner holds, for the same cell decision (ruling 15).
+  | 'aiAutomationCaseHeld'
+  | 'mayResumeCommentReply'
+  // D-410 slice 6 — the case's sender, for a lookup a case's turn makes (`case.lookup`).
+  | 'aiAutomationCaseSender'
+  // D-410 slice 11 — the case told when a call held to its sender is refused for someone else's record.
+  | 'aiAutomationCaseRefused'
+  // D-410 slice 8 — Recued's own ledger of payouts: a payout the owner's chat makes is kept and checked like any other.
+  | 'payoutLedger'
+  // D-410 slice 9 — and which records runs nobody watched made or changed, which the owner's lift reads (§3.6).
+  | 'runRecordLedger'
+  // D-410 slice 9, part 2 — and each op's proof, which a lift on evidence holds on.
+  | 'opProofs'
+  // D-410 ruling 16 — and the evidence the owner's own checks vouched with: one of the chat's payouts uses it once too.
+  | 'ownerCheckEvidence'
+  | 'readOwnerCheckSource'
+  | 'outreachStopListed'
+  // D-410 ruling 18 — and the AI's second confirmation on a check that vouched.
+  | 'ownerCheckAiConfirm'
+  | 'ownerCheckTests'
+  | 'ownerWordLedger'
+  // D-410 ruling 22, step 3a — and who let each call of a held chain through.
+  | 'runDecisions'
+  // D-410 ruling 22 — and a colleague's yes, which a call of the owner's own conversation waits for, and its email.
+  | 'ownerCheckPersonAsks'
+  | 'deliverOwnerCheckPersonAsk'
 > & {
   /** Test seam — substitute the IO executor UNDER the gateway (mirrors
    *  `CanonicalPollDeps.buildExecutor`): tests script wire responses while the
@@ -346,6 +385,9 @@ export interface RawOpDispatchRequest {
    *  spends a use; slice 6, a delete only of a record a read of the same request found. MCP never
    *  sets it, and a call resumed after an approval asks no rule. */
   chainRequest?: { readonly key_hash: string; readonly request_id: string; readonly audit_target: string };
+  /** D-410 part 5c, step 3b — the options a case's booking call runs with (`aiAutomationCaseBookingOptions`): its
+   *  automation's grid decided it at its case, so the gate does not decide it again. Only the case's own tool sets them. */
+  stepOptions?: StepOptions;
 }
 
 /** The outcome of a raw-op dispatch — a discriminated union so the route maps
@@ -379,6 +421,8 @@ export type RawOpDispatchOutcome =
       approval_channels?: readonly string[];
       /** D-177 §N.15.9 — its ask was kept for its round's end (`RawOpDispatchRequest.deferAsk`). */
       gathered?: true;
+      /** D-410 ruling 22 — held for this colleague's yes, not the owner's: no ask of the owner's was raised. */
+      colleague?: RawOpColleagueWait;
     }
   | { kind: 'ask'; op_id: string; message: string }
   | {
@@ -405,6 +449,19 @@ export type RawOpResumeOutcome =
   | { kind: 'failed'; code: string; message: string }
   | { kind: 'in_doubt'; code: string; message: string }
   | { kind: 'skipped'; reason: string };
+
+/** D-410 slice 10 — why an unstopped go claimed nothing: its hold asks instead now, or is not a Tier-1 hold for its
+ *  time. */
+export const RAW_OP_NOT_WAITING_FOR_ITS_TIME = 'not_waiting_for_its_time';
+
+/** D-410 ruling 22 — a call a colleague's answer continued, held at the gate again: what holding it needs. */
+interface RawOpHeldAgain {
+  readonly kind: 'held_again';
+  readonly signal: PreflightRequiredSignal;
+  readonly manifest: IngredientManifest;
+  readonly executionSource: ExecutionSource;
+  readonly contractSnapshot?: ContractSnapshot;
+}
 
 const KERNEL_SOURCE_VENDOR_BY_CATALOG: Readonly<Record<string, string>> = {
   'hubspot-catalog': 'hubspot',
@@ -622,6 +679,10 @@ const dispatchRawOpOnce = async (
         ...(deps.now !== undefined ? { now: deps.now } : {}),
       })
     : undefined;
+  // D-410 ruling 22 — a call of the owner's own conversation can wait for a colleague's yes: the id it would be held
+  // under, minted now, is the action the gate asks them about. Not `deps.newId`: no hold may need it.
+  const holdId = conversationCarriesOn(executionSource) && deps.ownerCheckPersonAsks !== undefined
+    ? randomUUID() : undefined;
   const dispatch = await runRawOpThroughGateway(deps, {
     catalogSlug: binding.catalog_slug,
     manifest,
@@ -630,8 +691,21 @@ const dispatchRawOpOnce = async (
     connectionName,
     executionSource,
     ...(chainRules !== undefined ? { chainRules } : {}),
+    ...(holdId !== undefined ? { ownerCheckHoldId: holdId } : {}),
+    ...(req.stepOptions !== undefined ? { stepOptions: req.stepOptions } : {}),
   });
   if (dispatch.kind === 'preflight') {
+    const sig = dispatch.signal;
+    // D-410 ruling 22 — held for a colleague's yes: their ask, never the owner's, so nothing the owner's asks wait on
+    // holds it back.
+    if (sig.person_approval !== undefined) {
+      if (holdId === undefined) return { kind: 'refused', message: colleagueHoldUnavailable(sig.person_approval.name) };
+      return holdRawOpForColleague(deps, {
+        opId, catalogSlug: binding.catalog_slug, operation, opArgs, connectionName, executionSource, runId: holdId,
+        ...(req.contractSnapshot !== undefined ? { contractSnapshot: req.contractSnapshot } : {}),
+        ...(correlationId !== undefined ? { correlationId } : {}),
+      }, sig.person_approval, sig.risk_tier ?? manifest.risk_tier, sig);
+    }
     const waiting = await waitingRun();
     if (waiting !== undefined) return { kind: 'held', op_id: opId, run_id: waiting };
     // D-177 §N.15.9 — the held op as its gate named it: what a round's gathered approval shares.
@@ -643,68 +717,19 @@ const dispatchRawOpOnce = async (
     // D-337 slice K — not asked while a call of the caller's turn waits for the owner.
     const after = req.askAfter?.(heldOpKey);
     if (after !== undefined) return { kind: 'not_asked', op_id: opId, waiting: after };
-    // The catalog gateway held this op (a write / ask-tier OP). Build the
-    // durable recipe-less hold off the signal's action identity — its hashes
-    // make a `raw_op` grant mintable on an `allow_session` answer.
-    const sig = dispatch.signal;
-    // D-177 N.15 (§N.15.6 1b) — the owner's own chat's direct op, held by its own approval, offers
-    // "Allow in this chat": the op on this connection for the conversation, recipe-less as the call
-    // is, named as the op names itself. Read off the signal, as the gate will match it.
-    const heldSlug = sig.ingredient_slug ?? binding.catalog_slug;
-    const heldOp = sig.operation_id ?? manifest.operations?.[operation]?.operation_id ?? operation;
-    const kindGrantOffer = deps.sessionGrantResolver !== undefined
-      ? gatewayKindGrantOffer({
-          source: executionSource,
-          channel_session_id: deriveChannelSessionId(executionSource),
-          ingredient_slug: heldSlug,
-          operation_id: heldOp,
-          connection_name: sig.connection_name ?? connectionName,
-          risk_tier: sig.risk_tier ?? manifest.risk_tier,
-          provenance: sig.authorization_provenance,
-          single: true,
-          resource_review: sig.resource_review !== undefined,
-          name: heldCallOpLabel({ slug: heldSlug, operation_id: heldOp },
-            (slug) => deps.executorConfig.manifests.get(slug)),
-        })
-      : undefined;
-    return buildRawOpHold(
-      deps,
-      {
-        opId,
-        catalogSlug: binding.catalog_slug,
-        operation,
-        opArgs,
-        connectionName,
-        executionSource,
-        ...(req.contractSnapshot !== undefined
-          ? { contractSnapshot: req.contractSnapshot }
-          : {}),
-        ...(correlationId !== undefined ? { correlationId } : {}),
-        ...(kindGrantOffer !== undefined ? { kindGrantOffer } : {}),
-        ...(req.deferAsk !== undefined ? { deferAsk: req.deferAsk, opKey: heldOpKey } : {}),
-      },
-      {
-        // The catalog gateway gives no reason on purpose (its ask names the
-        // operation and what its tier means), so neither does this hold: the old
-        // stand-in, "requires the user's approval before it can run", restated the
-        // ask to the owner in the third person.
-        ...(sig.reason !== undefined ? { reason: sig.reason } : {}),
-        risk_tier: sig.risk_tier ?? manifest.risk_tier,
-        ...(sig.arg_shape_hash !== undefined ? { arg_shape_hash: sig.arg_shape_hash } : {}),
-        ...(sig.canonical_payload_hash !== undefined
-          ? { canonical_payload_hash: sig.canonical_payload_hash }
-          : {}),
-        ...(sig.owner_override_offer !== undefined
-          ? { owner_override_offer: sig.owner_override_offer }
-          : {}),
-        ...(sig.approval_clamped_from !== undefined
-          ? { approval_clamped_from: sig.approval_clamped_from }
-          : {}),
-        ...(sig.authorization_provenance !== undefined
-          ? { authorization_provenance: sig.authorization_provenance }
-          : {}),
-      },
-    );
+    return holdAtGatewayForOwner(deps, {
+      opId,
+      catalogSlug: binding.catalog_slug,
+      operation,
+      opArgs,
+      connectionName,
+      executionSource,
+      ...(req.contractSnapshot !== undefined
+        ? { contractSnapshot: req.contractSnapshot }
+        : {}),
+      ...(correlationId !== undefined ? { correlationId } : {}),
+      ...(req.deferAsk !== undefined ? { deferAsk: req.deferAsk, opKey: heldOpKey } : {}),
+    }, sig, manifest);
   }
   // D-254 slice 2 — COMPOSE ON THE WAY OUT, at this door only.
   //
@@ -1054,6 +1079,11 @@ interface RawOpGatewayCall {
   executionSource: ExecutionSource;
   /** D-348 slice 5 — a fresh call's request rule (`RawOpDispatchRequest.chainRequest`). */
   chainRules?: ChainRuleHooks;
+  /** D-410 ruling 22 — the id a call of the owner's own conversation is held under, the same at each try: the gate
+   *  asks a colleague about this very action, and finds their answer. Absent: the call cannot wait for anyone. */
+  ownerCheckHoldId?: string;
+  /** D-410 part 5c, step 3b — a case's booking call's options (`RawOpDispatchRequest.stepOptions`). */
+  stepOptions?: StepOptions;
 }
 
 /** Build the recipe-less catalog session-grant hooks for a FRESH raw-op
@@ -1143,7 +1173,11 @@ const runRawOpThroughGateway = async (
   );
   // Capture the gateway audit so metering fires only on a boundary-CROSSING call.
   let captured: GatewayCallAudit | undefined;
-  const durableEmit = deps.auditLog ? createGatewayAuditEmitter(deps.auditLog) : undefined;
+  // D-410 ruling 22, step 3c — each decision of the call keeps the conversation it came from, for Automation's Done.
+  const conversation = decisionConversationOf(executionSource);
+  const durableEmit = deps.auditLog ? createGatewayAuditEmitter(deps.auditLog, Date.now, deps.ownerWordLedger, deps.runDecisions,
+    conversation !== undefined ? { conversation } : undefined)
+    : undefined;
   const catalogSessionGrants =
     !resume && deps.sessionGrantResolver !== undefined
       ? buildRawOpCatalogGrants(deps.sessionGrantResolver, executionSource)
@@ -1211,6 +1245,31 @@ const runRawOpThroughGateway = async (
     ...(deps.contractScan ? { contractScan: deps.contractScan } : {}),
     ...(catalogSessionGrants ? { catalogSessionGrants } : {}),
     ...(!resume && call.chainRules !== undefined ? { chainRules: call.chainRules } : {}),
+    ...(deps.aiAutomationPaused !== undefined ? { aiAutomationPaused: deps.aiAutomationPaused } : {}),
+    ...(deps.aiAutomationAutoOn !== undefined ? { aiAutomationAutoOn: deps.aiAutomationAutoOn } : {}),
+    ...(deps.aiAutomationCaseHeld !== undefined ? { aiAutomationCaseHeld: deps.aiAutomationCaseHeld } : {}),
+    ...(deps.aiAutomationCaseSender !== undefined ? { aiAutomationCaseSender: deps.aiAutomationCaseSender } : {}),
+    ...(deps.aiAutomationCaseRefused !== undefined ? { aiAutomationCaseRefused: deps.aiAutomationCaseRefused } : {}),
+    ...(deps.payoutLedger !== undefined ? { payoutLedger: deps.payoutLedger } : {}),
+    ...(deps.runRecordLedger !== undefined
+      ? { recordFromUnwatchedRun: (record: LedgerRecordRef) => deps.runRecordLedger!.forRecord(record, 1).length > 0 } : {}),
+    ...(deps.opProofs !== undefined ? { opProven: (ingredient_id: string, operation_id: string, terms_hash: string) =>
+      opProofStands(deps.opProofs!.get(ingredient_id, operation_id), terms_hash) } : {}),
+    ...(deps.ownerCheckEvidence !== undefined ? { ownerCheckEvidence: deps.ownerCheckEvidence } : {}),
+    ...(deps.readOwnerCheckSource !== undefined ? { readOwnerCheckSource: deps.readOwnerCheckSource } : {}),
+    ...(deps.outreachStopListed !== undefined ? { outreachStopListed: deps.outreachStopListed } : {}),
+    ...(deps.ownerCheckAiConfirm !== undefined ? { ownerCheckAiConfirm: deps.ownerCheckAiConfirm } : {}),
+    ...(deps.ownerCheckTests !== undefined ? { ownerCheckTested: (ingredient_id: string, operation_id: string, check_id: string,
+      definition_hash: string) => ownerCheckTestStands(deps.ownerCheckTests!.get(ingredient_id, operation_id, check_id),
+      definition_hash) } : {}),
+    // D-410 ruling 22 — the owner's own conversation's call, by its hold's id, can wait for a colleague's yes.
+    ...(call.ownerCheckHoldId !== undefined && deps.ownerCheckPersonAsks !== undefined ? {
+      ownerCheckHoldId: call.ownerCheckHoldId,
+      ownerCheckPersons: {
+        answer: (input: Parameters<NonNullable<RawOpDispatchDeps['ownerCheckPersonAsks']>['answerFor']>[0]) =>
+          deps.ownerCheckPersonAsks!.answerFor(input),
+      },
+    } : {}),
     trigger_source: 'mcp',
   };
 
@@ -1302,7 +1361,8 @@ const runRawOpThroughGateway = async (
         { operation, args: opArgs },
         connectionName,
         undefined,
-        undefined,
+        // D-410 part 5c, step 3b — a case's booking call's mark; nothing else passes options here.
+        call.stepOptions,
         stepMeta,
       ),
     );
@@ -1372,6 +1432,16 @@ interface RawOpHoldInput {
    *  held op's key its members share. */
   deferAsk?: (hold: DeferredHold) => boolean;
   opKey?: string;
+  /** D-410 slice 4a, part 2 — an AI automation's held call: the rows its host wrote of the call, recorded as its
+   *  `held_details` (a held AI tool's own are its arguments), and why it asks (`ai_automation_rows`). Display only. */
+  hostDetails?: NonNullable<import('@recued/contracts').PreflightCheckpointContext['held_details']>;
+  aiAutomationRows?: NonNullable<import('@recued/contracts').PreflightCheckpointContext['ai_automation_rows']>;
+  /** D-410 slice 4b — and its automation and its case's Chat, by name (`ai_automation_names`). Display only. */
+  aiAutomationNames?: NonNullable<import('@recued/contracts').PreflightCheckpointContext['ai_automation_names']>;
+  /** D-410 slice 10 — held for its time, Notify first's wait (§4.1): a Tier-1 hold with a keeper (`deferAsk`), whose
+   *  checkpoint carries `waiting_for: 'notify_first'`, its ask its automation's. Kept, no owner's ask is raised for it;
+   *  not kept, it asks at once as any hold does. */
+  waitsForItsTime?: true;
 }
 
 /** Resolve the `raw_op` session-grant offer for a hold — the `(mcp ×
@@ -1398,6 +1468,151 @@ const resolveRawOpOffer = (
     pre_lift_approval: authorizationProvenance?.pre_lift_approval,
   });
   return base !== undefined ? { ...base, grant_mode: 'raw_op' } : undefined;
+};
+
+/** The owner's hold of a call the catalog gateway held (a write / ask-tier OP): the durable recipe-less hold, built off
+ *  the signal's action identity, whose hashes make a `raw_op` grant mintable on an `allow_session` answer. A fresh
+ *  call's, and (D-410 ruling 22) one a colleague's yes let on that still asks the owner, under its hold's id. */
+const holdAtGatewayForOwner = (
+  deps: RawOpDispatchDeps,
+  hold: RawOpHoldInput,
+  sig: PreflightRequiredSignal,
+  manifest: IngredientManifest,
+): Promise<RawOpDispatchOutcome> => {
+  // D-177 N.15 (§N.15.6 1b) — the owner's own chat's direct op, held by its own approval, offers
+  // "Allow in this chat": the op on this connection for the conversation, recipe-less as the call
+  // is, named as the op names itself. Read off the signal, as the gate will match it.
+  const heldSlug = sig.ingredient_slug ?? hold.catalogSlug;
+  const heldOp = sig.operation_id ?? manifest.operations?.[hold.operation]?.operation_id ?? hold.operation;
+  const kindGrantOffer = deps.sessionGrantResolver !== undefined
+    ? gatewayKindGrantOffer({
+        source: hold.executionSource,
+        channel_session_id: deriveChannelSessionId(hold.executionSource),
+        ingredient_slug: heldSlug,
+        operation_id: heldOp,
+        connection_name: sig.connection_name ?? hold.connectionName,
+        risk_tier: sig.risk_tier ?? manifest.risk_tier,
+        provenance: sig.authorization_provenance,
+        single: true,
+        resource_review: sig.resource_review !== undefined,
+        name: heldCallOpLabel({ slug: heldSlug, operation_id: heldOp },
+          (slug) => deps.executorConfig.manifests.get(slug)),
+      })
+    : undefined;
+  return buildRawOpHold(
+    deps,
+    {
+      ...hold,
+      ...(kindGrantOffer !== undefined ? { kindGrantOffer } : {}),
+      // D-410 slice 8 — inside an AI automation, why the gate asks (its case, the action and its rank, its grid, a
+      // payout's sums), recorded on the hold as an automation's own tool's are: its ask then shows them.
+      ...(sig.ai_automation_rows !== undefined && sig.ai_automation_rows.length > 0
+        ? { aiAutomationRows: [...sig.ai_automation_rows] } : {}),
+    },
+      {
+        // The catalog gateway gives no reason on purpose (its ask names the
+        // operation and what its tier means), so neither does this hold: the old
+        // stand-in, "requires the user's approval before it can run", restated the
+        // ask to the owner in the third person.
+        ...(sig.reason !== undefined ? { reason: sig.reason } : {}),
+        risk_tier: sig.risk_tier ?? manifest.risk_tier,
+        ...(sig.arg_shape_hash !== undefined ? { arg_shape_hash: sig.arg_shape_hash } : {}),
+        ...(sig.canonical_payload_hash !== undefined
+          ? { canonical_payload_hash: sig.canonical_payload_hash }
+          : {}),
+        ...(sig.owner_override_offer !== undefined
+          ? { owner_override_offer: sig.owner_override_offer }
+          : {}),
+        ...(sig.approval_clamped_from !== undefined
+          ? { approval_clamped_from: sig.approval_clamped_from }
+          : {}),
+        ...(sig.authorization_provenance !== undefined
+          ? { authorization_provenance: sig.authorization_provenance }
+          : {}),
+      },
+  );
+};
+
+/** D-410 ruling 22 — the colleague a held call waits for: the check's name, whom it asked, and until when. */
+export interface RawOpColleagueWait {
+  readonly name: string;
+  readonly from: readonly string[];
+  readonly until: number;
+  /** Its email could not go yet: the sweep tries again each minute. */
+  readonly undelivered?: string;
+}
+
+/** D-410 ruling 22 — a colleague's yes, needed where nothing can hold the call while it waits. */
+const colleagueHoldUnavailable = (name: string): string =>
+  `This needs "${name}" to approve it, and this server cannot hold the call while it waits for them.`;
+
+/** D-410 ruling 22 — A CALL OF THE OWNER'S OWN CONVERSATION, HELD FOR A COLLEAGUE'S YES. The durable hold
+ *  (`waiting_for: 'colleague'`) and the colleague's ask, under the hold's id, the action the gate asked them about; the
+ *  email goes once both are kept (the sweep tries again each minute). No ask of the owner's: only the colleague answers
+ *  it (ruling 16), and their answer, their silence or the owner's cancel continues it (`continueColleagueRawOpHold`). */
+const holdRawOpForColleague = async (
+  deps: RawOpDispatchDeps,
+  hold: RawOpHoldInput & { readonly runId: string },
+  person: OwnerCheckPersonHold,
+  risk_tier: string,
+  sig: Pick<PreflightRequiredSignal, 'arg_shape_hash' | 'canonical_payload_hash'>,
+): Promise<RawOpDispatchOutcome> => {
+  if (deps.checkpointStore === undefined || deps.ownerCheckPersonAsks === undefined) {
+    return { kind: 'refused', message: colleagueHoldUnavailable(person.name) };
+  }
+  const why = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+  const checkpoint: Checkpoint = {
+    checkpoint_id: (deps.newId ?? randomUUID)(),
+    run_id: hold.runId,
+    step_state: {},
+    raw_op: {
+      op_id: hold.opId,
+      catalog_slug: hold.catalogSlug,
+      operation: hold.operation,
+      connection_name: hold.connectionName,
+      op_args: hold.opArgs,
+      execution_source: hold.executionSource,
+      waiting_for: 'colleague',
+      ...(hold.contractSnapshot !== undefined ? { contract_snapshot: hold.contractSnapshot } : {}),
+      ...(deps.boundContractId !== undefined ? { bound_contract_id: deps.boundContractId } : {}),
+      risk_tier,
+      ...(sig.arg_shape_hash !== undefined ? { arg_shape_hash: sig.arg_shape_hash } : {}),
+      ...(sig.canonical_payload_hash !== undefined ? { canonical_payload_hash: sig.canonical_payload_hash } : {}),
+      ...(hold.correlationId !== undefined ? { correlation_id: hold.correlationId } : {}),
+    },
+    created_at: (deps.now ?? Date.now)(),
+  };
+  try {
+    await deps.checkpointStore.write(checkpoint);
+  } catch (error) {
+    return { kind: 'refused', message: `${colleagueHoldUnavailable(person.name)} (${why(error)})` };
+  }
+  let until: number;
+  let ask_id: string;
+  try {
+    const ask = deps.ownerCheckPersonAsks.hold({
+      ...person, run_id: hold.runId, gated_step_id: RAW_OP_STEP_ID, checkpoint_id: checkpoint.checkpoint_id,
+    });
+    until = ask.expires_at;
+    ask_id = ask.ask_id;
+  } catch (error) {
+    await deps.checkpointStore.delete(checkpoint.checkpoint_id).catch(() => { /* retention collects it */ });
+    return { kind: 'refused', message: `${colleagueHoldUnavailable(person.name)} (${why(error)})` };
+  }
+  let undelivered: string | undefined;
+  if (deps.deliverOwnerCheckPersonAsk !== undefined) {
+    try {
+      undelivered = (await deps.deliverOwnerCheckPersonAsk(ask_id)).failed;
+    } catch (error) {
+      undelivered = why(error);
+    }
+  }
+  return {
+    kind: 'held',
+    op_id: hold.opId,
+    run_id: hold.runId,
+    colleague: { name: person.name, from: [...person.from], until, ...(undelivered !== undefined ? { undelivered } : {}) },
+  };
 };
 
 /** Build the durable recipe-less hold: mint a `Checkpoint` carrying the frozen
@@ -1486,6 +1701,12 @@ const buildRawOpHold = async (
         : {}),
       ...(hold.triggerPreapprovalOffer !== undefined ? { trigger_preapproval: hold.triggerPreapprovalOffer } : {}),
       ...(hold.kindGrantOffer !== undefined ? { kind_grant: hold.kindGrantOffer } : {}),
+      ...(hold.aiAutomationRows !== undefined && hold.aiAutomationRows.length > 0
+        ? { ai_automation_rows: hold.aiAutomationRows }
+        : {}),
+      ...(hold.aiAutomationNames !== undefined && Object.keys(hold.aiAutomationNames).length > 0
+        ? { ai_automation_names: hold.aiAutomationNames }
+        : {}),
     },
     raw_op: {
       ...(hold.tier1Tool !== undefined ? { tier1_tool: hold.tier1Tool } : {}),
@@ -1495,6 +1716,10 @@ const buildRawOpHold = async (
       ...(hold.tier1Tool !== undefined && hold.tier1TurnId !== undefined && hold.tier1TurnId !== ''
         ? { tier1_turn_id: hold.tier1TurnId }
         : {}),
+      // D-410 slice 10 — held for its time: its ask is its automation's, which its keeper takes (below). A checkpoint is
+      // written once, so the mark stays for its life: one its keeper does not take asks at once all the same.
+      ...(hold.tier1Tool !== undefined && hold.waitsForItsTime === true && hold.deferAsk !== undefined
+        ? { waiting_for: 'notify_first' as const } : {}),
       op_id: hold.opId,
       catalog_slug: hold.catalogSlug,
       operation: hold.operation,
@@ -1529,6 +1754,9 @@ const buildRawOpHold = async (
     } catch (err) {
       console.warn(`[raw-op-dispatch] held call details unreadable for ${hold.opId}: ${err instanceof Error ? err.message : String(err)}`);
     }
+  } else {
+    // D-410 slice 4a, part 2 — unless its host wrote them: an AI automation's reply, its text whole.
+    heldDetails = hold.hostDetails;
   }
   const checkpoint: Checkpoint = heldDetails !== undefined && heldDetails !== null && heldDetails.length > 0
     ? { ...heldCheckpoint, preflight_context: { ...heldCheckpoint.preflight_context, held_details: heldDetails } }
@@ -1615,6 +1843,8 @@ const buildRawOpHold = async (
     });
     if (kept) return { kind: 'held', op_id: hold.opId, run_id, gathered: true };
   }
+  // D-410 slice 10 — a hold for its time its automation did not take asks at once, as any hold does: its receipt then
+  // points at its ask, so it never goes on its own (`goUnstopped`).
   let approvalChannels: readonly string[] | undefined;
   try {
     const { ask_id } = await raisePreflightAsk(
@@ -1705,6 +1935,13 @@ export const holdTier1Call = async (
     /** D-177 §N.15.9 (1c-b) — set by the owner's chat for a write its round repeats: keep the
      *  hold's ask for the round's one approval of its kind (`deferToRound`). */
     deferAsk?: (hold: DeferredHold) => boolean;
+    /** D-410 slice 4a, part 2 — an AI automation's held call: what its host wrote of it, and why it asks. */
+    hostDetails?: NonNullable<import('@recued/contracts').PreflightCheckpointContext['held_details']>;
+    aiAutomationRows?: NonNullable<import('@recued/contracts').PreflightCheckpointContext['ai_automation_rows']>;
+    /** D-410 slice 4b — and its automation and its case's Chat, by name. */
+    aiAutomationNames?: NonNullable<import('@recued/contracts').PreflightCheckpointContext['ai_automation_names']>;
+    /** D-410 slice 10 — held for its time, Notify first's wait, once `deferAsk` takes it (`RawOpHoldInput`). */
+    waitsForItsTime?: true;
   },
 ): Promise<RawOpDispatchOutcome> => {
   // D-188 — the owner's ruling of 2026-11-08: nothing new is asked during a pause. A caller the
@@ -1741,6 +1978,10 @@ export const holdTier1Call = async (
     ...(triggerPreapprovalOffer !== undefined ? { triggerPreapprovalOffer } : {}),
     ...(kindGrantOffer !== undefined ? { kindGrantOffer } : {}),
     ...(call.deferAsk !== undefined ? { deferAsk: call.deferAsk, opKey: tier1GatherOpKey(call.tool, call.args) } : {}),
+    ...(call.hostDetails !== undefined ? { hostDetails: call.hostDetails } : {}),
+    ...(call.aiAutomationRows !== undefined ? { aiAutomationRows: call.aiAutomationRows } : {}),
+    ...(call.aiAutomationNames !== undefined ? { aiAutomationNames: call.aiAutomationNames } : {}),
+    ...(call.waitsForItsTime === true ? { waitsForItsTime: true as const } : {}),
     tier1Tool: call.tool,
   }, { risk_tier: 'write' });
   // D-336 slice O's open item — once held, the earlier saves of the same fact still waiting
@@ -1922,6 +2163,9 @@ export const resumeRawOp = async (
       risk_tier: string;
       grant_mode?: string;
     };
+    /** D-410 slice 10 — not the owner's approval: a hold for its time that nobody stopped (`goUnstopped`). Only a
+     *  Tier-1 hold marked for its time goes; it runs as no person's yes, so a send it makes is marked automatic. */
+    unstopped?: true;
   },
 ): Promise<RawOpResumeOutcome> => {
   const raw = checkpoint.raw_op;
@@ -1937,9 +2181,77 @@ export const resumeRawOp = async (
   }
   inflightRawOpResumes.add(checkpoint.checkpoint_id);
   try {
-    return await dispatchResumedRawOp(deps, checkpoint, raw, opts);
+    const { unstopped, ...grant } = opts;
+    const outcome = await dispatchResumedRawOp(deps, checkpoint, raw, grant, unstopped === true ? 'unstopped' : 'approved');
+    // Never on an approval: a call the gate holds again is reported by `dispatchResumedRawOp` itself.
+    return outcome.kind === 'held_again'
+      ? { kind: 'failed', code: 'operation_identity_drift', message: 'The approved operation was held again; it did not run.' }
+      : outcome;
   } finally {
     inflightRawOpResumes.delete(checkpoint.checkpoint_id);
+  }
+};
+
+/** D-410 ruling 22 — what a colleague's answer (or their silence, or the owner's cancel) did to a call of the owner's
+ *  own conversation that waited for it. */
+export type RawOpColleagueContinuation =
+  /** It waits no more: continued already, or cleared. */
+  | { readonly kind: 'gone' }
+  /** Held again, under the same id: for the owner's ask (the op asks every time, or the lift stays closed), or for
+   *  another colleague's yes. */
+  | { readonly kind: 'held'; readonly checkpoint: Checkpoint; readonly outcome: RawOpDispatchOutcome }
+  /** It ran, or did not: refused at the gate (their no, no answer in time, the owner's cancel, another check), or
+   *  failed. */
+  | { readonly kind: 'settled'; readonly checkpoint: Checkpoint; readonly outcome: RawOpResumeOutcome };
+
+/** D-410 ruling 22 — CONTINUE A CALL HELD FOR A COLLEAGUE, once their ask is answered, lapsed or withdrawn. The call
+ *  re-runs as it was asked, unapproved, through every check again: the gate reads the colleague's answer by the hold's
+ *  id and refuses the call on anything but their yes. On their yes it runs, or waits for the owner's own approval when
+ *  it still needs it, under the same id, so the conversation's held call is still the one it settles. Throws when it
+ *  could not continue yet (read, or already continuing): the sweep tries again. */
+export const continueColleagueRawOpHold = async (
+  deps: RawOpDispatchDeps,
+  checkpoint_id: string,
+): Promise<RawOpColleagueContinuation> => {
+  if (deps.checkpointStore === undefined) return { kind: 'gone' };
+  const checkpoint = await deps.checkpointStore.get(checkpoint_id);
+  const raw = checkpoint?.raw_op;
+  if (checkpoint === null || checkpoint === undefined || raw === undefined || raw.waiting_for !== 'colleague') {
+    return { kind: 'gone' };
+  }
+  if (inflightRawOpResumes.has(checkpoint_id)) throw new Error('its continuation is already running');
+  inflightRawOpResumes.add(checkpoint_id);
+  try {
+    const outcome = await dispatchResumedRawOp(deps, checkpoint, raw, {}, 'colleague');
+    if (outcome.kind === 'skipped') return { kind: 'gone' };
+    if (outcome.kind !== 'held_again') return { kind: 'settled', checkpoint, outcome };
+    const sig = outcome.signal;
+    const hold: RawOpHoldInput & { readonly runId: string } = {
+      opId: raw.op_id,
+      catalogSlug: raw.catalog_slug,
+      operation: raw.operation,
+      opArgs: raw.op_args,
+      connectionName: raw.connection_name,
+      executionSource: outcome.executionSource,
+      runId: checkpoint.run_id,
+      ...(outcome.contractSnapshot !== undefined ? { contractSnapshot: outcome.contractSnapshot } : {}),
+      ...(raw.correlation_id !== undefined ? { correlationId: raw.correlation_id } : {}),
+    };
+    const held = sig.person_approval !== undefined
+      ? await holdRawOpForColleague(deps, hold, sig.person_approval, sig.risk_tier ?? raw.risk_tier, sig)
+      : await holdAtGatewayForOwner(deps, hold, sig, outcome.manifest);
+    if (held.kind === 'held') return { kind: 'held', checkpoint, outcome: held };
+    return {
+      kind: 'settled',
+      checkpoint,
+      outcome: {
+        kind: 'failed',
+        code: 'hold_unavailable',
+        message: held.kind === 'refused' || held.kind === 'ask' ? held.message : 'It could not wait for an approval.',
+      },
+    };
+  } finally {
+    inflightRawOpResumes.delete(checkpoint_id);
   }
 };
 
@@ -1958,6 +2270,8 @@ const dispatchResumedTier1Call = async (
   tool: string,
   overrides: unknown,
   run_id: string,
+  /** D-410 slice 10 — went because nobody stopped it in its time: no one's yes (`resumeRawOp`'s `unstopped`). */
+  unstopped = false,
 ): Promise<RawOpResumeOutcome> => {
   if (!deps.approvalResumeAuthority) {
     console.warn(`[tier1-resume] '${tool}' approval-resume authority resolver is unavailable — not running`);
@@ -2025,11 +2339,15 @@ const dispatchResumedTier1Call = async (
   // D-325 — the owner answered this ask: an AI app's, or their own chat's (a chat under a
   // contract keeps the plain card and is never held). An asset reading the call writes is
   // then their own sample.
-  const approved = ownerApprovesCallsOf(source) ? { owner_approved: true as const } : {};
+  const approved = !unstopped && ownerApprovesCallsOf(source) ? { owner_approved: true as const } : {};
   const edits = ownerEditsFor(tool, overrides);
   const edited = edits === undefined ? {} : { owner_edits: Object.keys(edits) };
+  // D-410 slice 10 — went because nobody stopped it: no person read it first, so a send it makes is marked automatic
+  // (§5), as its cell's letting it go would have; text the owner changed on its card is theirs, and read.
+  const unreviewed = unstopped && edits === undefined ? { ai_automation_unreviewed: true as const } : {};
   const ctx: ChatDispatchContext = source.channel === 'mcp'
-    ? { channel: 'mcp_wire', mcp_token_id: source.mcp_token_id, execution_source: source, ...snapshot, ...approved, ...edited }
+    ? { channel: 'mcp_wire', mcp_token_id: source.mcp_token_id, execution_source: source, ...snapshot, ...approved, ...edited,
+      ...unreviewed }
     : {
         channel: 'internal_function_call',
         ...(session_id !== undefined ? { session_id } : {}),
@@ -2038,6 +2356,7 @@ const dispatchResumedTier1Call = async (
         ...snapshot,
         ...approved,
         ...edited,
+        ...unreviewed,
       };
   let result: Awaited<ReturnType<typeof registry.dispatch>>;
   const dispatch = () => registry.dispatch(tool, edits === undefined ? raw.op_args : { ...raw.op_args, ...edits }, ctx);
@@ -2046,7 +2365,8 @@ const dispatchResumedTier1Call = async (
   const reviewed = edits === undefined && deps.runApprovedTier1Write !== undefined;
   try {
     result = reviewed
-      ? await deps.runApprovedTier1Write!({ run_id, tool, args: raw.op_args, source, validate: () => {
+      ? await deps.runApprovedTier1Write!({ run_id, tool, args: raw.op_args, source,
+          ...(unstopped ? { unstopped: true as const } : {}), validate: () => {
           if (deps.opAdmissionGate !== undefined && !deps.opAdmissionGate.isOpGranted(source, primitiveGrantEntry(tool))) {
             throw new RpcError('tool_not_granted', `The contract no longer grants ${tool}, so the approved call was not run.`, 403);
           }
@@ -2086,7 +2406,12 @@ const dispatchResumedRawOp = async (
       grant_mode?: string;
     };
   },
-): Promise<RawOpResumeOutcome> => {
+  /** D-410 ruling 22 — `approved`: the owner's approval, admitted past the ask by the op's identity. `colleague`: a
+   *  colleague's answer, which approves nothing: every check runs again, and a call the gate holds again is returned
+   *  (`held_again`) for the caller to hold under the same id. D-410 slice 10 — `unstopped`: a Tier-1 hold for its time
+   *  that nobody stopped, which approves nothing either: it runs as no person's yes. */
+  mode: 'approved' | 'colleague' | 'unstopped',
+): Promise<RawOpResumeOutcome | RawOpHeldAgain> => {
   // 1 — AT-MOST-ONCE durable claim. Read-then-delete: a gone checkpoint means a
   //     prior attempt already consumed it — skip (never re-dispatch a write).
   //     The answer handler's trailing delete then no-ops.
@@ -2120,6 +2445,10 @@ const dispatchResumedRawOp = async (
     );
     return { kind: 'skipped', reason: 'checkpoint_already_consumed' };
   }
+  // D-410 slice 10 — only a Tier-1 hold for its time goes unstopped: any other is left unclaimed for its ask.
+  if (mode === 'unstopped' && (existing.raw_op?.waiting_for !== 'notify_first' || raw.tier1_tool === undefined)) {
+    return { kind: 'skipped', reason: RAW_OP_NOT_WAITING_FOR_ITS_TIME };
+  }
   try {
     await deps.checkpointStore.delete(checkpoint.checkpoint_id);
   } catch (e) {
@@ -2137,7 +2466,7 @@ const dispatchResumedRawOp = async (
   // D-329 — a held Tier-1 tool call has no catalog binding to re-resolve. Its owner's change
   // (D-336 slice E) is read off the checkpoint as claimed, the one the approval answered.
   if (raw.tier1_tool !== undefined) {
-    return dispatchResumedTier1Call(deps, raw, raw.tier1_tool, existing.arg_overrides, checkpoint.run_id);
+    return dispatchResumedTier1Call(deps, raw, raw.tier1_tool, existing.arg_overrides, checkpoint.run_id, mode === 'unstopped');
   }
 
   // 2 — re-resolve the op (the pack may have been uninstalled while paused) +
@@ -2341,6 +2670,16 @@ const dispatchResumedRawOp = async (
     };
   }
 
+  // A comment turn's only pack write is its public reply. Older holds without the reviewed target cannot
+  // prove which comment the owner approved. A changed sign-in can also invalidate an otherwise intact hold.
+  const automation = aiAutomationOf(resumeExecutionSource);
+  if ((automation?.comment || automation?.comment_reply)
+    && !await deps.mayResumeCommentReply?.(resumeExecutionSource, raw.connection_name, raw.op_args).catch(() => false)) {
+    return automation.discord
+      ? { kind: 'failed', code: 'discord_channel_unavailable', message: AI_AUTOMATION_COMMENT_WORDS.discord_unverified }
+      : { kind: 'failed', code: 'comment_channel_unavailable', message: AI_AUTOMATION_COMMENT_WORDS.youtube_unverified };
+  }
+
   // 6 — dispatch through the Gateway in RESUME mode (preflight_admitted + the
   //     approved op-identity target). A non-preflight error (deny / executor
   //     failure) → the write was attempted but failed: at-most-once already
@@ -2357,10 +2696,20 @@ const dispatchResumedRawOp = async (
         opArgs: raw.op_args,
         connectionName: raw.connection_name,
         executionSource: resumeExecutionSource,
+        // D-410 ruling 22 — a call of the owner's own conversation, by its hold's id: the gate finds a colleague's
+        // answer for this very action, whichever answer continues it.
+        ...(conversationCarriesOn(raw.execution_source) && deps.ownerCheckPersonAsks !== undefined
+          ? { ownerCheckHoldId: checkpoint.run_id } : {}),
       },
-      true, // RESUME mode — admit past the ask via the op-identity target
+      // RESUME mode — admit past the ask via the op-identity target. A colleague's answer admits nothing.
+      mode === 'approved',
     );
   } catch (e) {
+    // D-410 ruling 22 — refused at the gate, where nothing has gone out yet: a colleague's no, no answer in time, the
+    // owner's cancel, or a check that does not vouch. Never in doubt.
+    if (mode === 'colleague' && (e as { op_term_refusal?: unknown } | null)?.op_term_refusal !== undefined) {
+      return { kind: 'failed', code: 'refused_by_record', message: e instanceof Error ? e.message : String(e) };
+    }
     console.warn(
       `[raw-op-resume] dispatch of '${raw.op_id}' failed: `
         + (e instanceof Error ? e.message : String(e)),
@@ -2372,6 +2721,25 @@ const dispatchResumedRawOp = async (
     };
   }
   if (dispatch.kind === 'preflight') {
+    // D-410 ruling 22 — after a colleague's yes, the call may still ask the owner, or another colleague.
+    if (mode === 'colleague') {
+      return {
+        kind: 'held_again',
+        signal: dispatch.signal,
+        manifest: resolved.manifest,
+        executionSource: resumeExecutionSource,
+        ...(resumeContractSnapshot !== undefined ? { contractSnapshot: resumeContractSnapshot } : {}),
+      };
+    }
+    // A colleague's check written since the owner's approval: it is theirs to answer, never the approval's.
+    if (dispatch.signal.person_approval !== undefined) {
+      return {
+        kind: 'failed',
+        code: 'owner_check_person_added',
+        message: `A check added since it was approved needs "${dispatch.signal.person_approval.name}" to approve it `
+          + 'first. It did not run; ask for it again.',
+      };
+    }
     console.warn(
       `[raw-op-resume] '${raw.op_id}' re-raised preflight on resume (op-identity drift) — not dispatching the stale approval`,
     );

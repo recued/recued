@@ -47,7 +47,7 @@ test('links an existing task, shows waiting and reply status in Today and task d
     f.add({ received_at: f.now() + 1 }); await f.service.check(f.watch.id);
     await row.getByRole('button', { name: 'Refresh reply status', exact: true }).click(); await expect(row).toContainText('Reply received');
     expect(f.taskFixture.currentTask()!.done).toBe(false);
-    await row.getByRole('link', { name: 'Open task: Get revised estimate', exact: true }).click(); await expect(taskStatus(page)).toContainText('Reply received');
+    await row.getByRole('link', { name: 'Get revised estimate', exact: true }).click(); await expect(taskStatus(page)).toContainText('Reply received');
     await taskStatus(page).getByRole('link', { name: 'Review received reply', exact: true }).click();
     await expect(page.getByRole('article', { name: 'Email message', exact: true })).toBeVisible(); expect(f.taskFixture.currentTask()!.done).toBe(false);
     await page.evaluate(id => window.__app.setHash('#data/task/' + encodeURIComponent(id)), f.taskFixture.task.id);

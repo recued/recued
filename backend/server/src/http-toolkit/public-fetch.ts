@@ -35,13 +35,19 @@ export interface PublicFetchOptions {
   readonly overflow: 'truncate' | 'fail';
   /** The whole exchange, redirects included. */
   readonly timeoutMs: number;
+  /** Stop a fetch when its owner or collection closes. */
+  readonly signal?: AbortSignal;
   /** 2026-11-23 — at most this long with nothing new from the site, within `timeoutMs`: no answer yet, or no bytes since
    *  the last. A download still arriving goes on; one that stalled is let go. Unset: only `timeoutMs` applies. */
   readonly idleTimeoutMs?: number;
+  /** Allow a large file with a strong validator to be read in parallel byte ranges. */
+  readonly parallelDownload?: boolean;
   readonly accept?: string;
   readonly userAgent?: string;
   /** At most this many redirects (default 5). */
   readonly maxRedirects?: number;
+  /** Require HTTPS for the initial request and every redirect. */
+  readonly httpsOnly?: true;
   /** The resolver: every address of a name (default: the system's, all of them). */
   readonly resolve?: (hostname: string) => Promise<readonly ResolvedAddress[]>;
   /** ⛔ Tests only: an address treated as public, so a local server can stand in for a site. */
@@ -210,10 +216,51 @@ const readBody = async (response: http.IncomingMessage, options: PublicFetchOpti
   return { body: Buffer.concat(parts), truncated: false };
 };
 
+const PARALLEL_DOWNLOAD_MIN_BYTES = 8 * 1024 * 1024;
+const DOWNLOAD_RANGE_COUNT = 4;
+
+const hasIdentityEncoding = (response: http.IncomingMessage): boolean => {
+  const encoding = response.headers['content-encoding'];
+  return encoding === undefined || encoding.trim().toLowerCase() === 'identity';
+};
+
+/** All parts must describe the same representation and contain exactly the requested bytes. */
+const readDownloadRanges = async (url: URL, to: ResolvedAddress, headers: Record<string, string>,
+  length: number, etag: string, options: PublicFetchOptions, signal: AbortSignal, moved: () => void): Promise<Buffer> => {
+  const siblings = new AbortController();
+  const requestSignal = AbortSignal.any([signal, siblings.signal]);
+  const readRange = async (index: number): Promise<Buffer> => {
+    const start = Math.floor(length * index / DOWNLOAD_RANGE_COUNT);
+    const end = Math.floor(length * (index + 1) / DOWNLOAD_RANGE_COUNT) - 1;
+    const count = end - start + 1;
+    const response = await requestOnce(url, to, 'GET', {
+      ...headers, 'accept-encoding': 'identity', range: `bytes=${start}-${end}`, 'if-match': etag,
+    }, requestSignal);
+    if (response.statusCode !== 206 || !hasIdentityEncoding(response) || response.headers.etag !== etag
+      || response.headers['content-range'] !== `bytes ${start}-${end}/${length}`) {
+      response.destroy();
+      throw new Error('The site did not return the requested download range.');
+    }
+    moved();
+    const { body } = await readBody(response, { ...options, maxBytes: count, overflow: 'fail' }, moved);
+    if (body.length !== count) throw new Error('The site returned an incomplete download range.');
+    return body;
+  };
+  try {
+    const parts = await Promise.all(Array.from({ length: DOWNLOAD_RANGE_COUNT }, (_, index) => readRange(index)));
+    return Buffer.concat(parts, length);
+  } finally {
+    siblings.abort();
+  }
+};
+
 /** Fetch `address`, a public web address. */
 export const publicFetch = async (address: string, options: PublicFetchOptions): Promise<PublicFetchResult> => {
   const method = options.method ?? 'GET';
   const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (options.signal?.aborted) cancel();
+  else options.signal?.addEventListener('abort', cancel, { once: true });
   const timer = setTimeout(() => controller.abort(), options.timeoutMs);
   // 2026-11-23 (task L; the owner: "go ahead with L download fix too") — nothing new for `idleTimeoutMs` ends the fetch,
   //   said as a stall: a 12.5 MB file still arriving was given up at its whole limit under a loaded machine.
@@ -229,12 +276,23 @@ export const publicFetch = async (address: string, options: PublicFetchOptions):
     return new PublicFetchError('timeout', `${host} sent nothing for ${Number.isInteger(seconds) ? String(seconds) : seconds.toFixed(1)} seconds.`,
       { host });
   };
+  const assertOpen = (host: string): void => {
+    if (controller.signal.aborted) {
+      throw idled ? stalled(host) : new PublicFetchError('timeout', `${host} did not answer in time.`, { host });
+    }
+  };
   moved();
   const redirects: string[] = [];
-  let url = parseAddress(address);
   try {
+    let url = parseAddress(address);
+    let canSplit = method === 'GET' && options.parallelDownload === true;
     for (;;) {
+      assertOpen(url.host);
+      if (options.httpsOnly && url.protocol !== 'https:') {
+        throw new PublicFetchError('bad_address', 'This request requires HTTPS.');
+      }
       const to = await vetHost(url, options);
+      assertOpen(url.host);
       const headers: Record<string, string> = {
         'user-agent': options.userAgent ?? 'Recued (+https://recued.com)',
         accept: options.accept ?? '*/*',
@@ -271,8 +329,28 @@ export const publicFetch = async (address: string, options: PublicFetchOptions):
       if (method === 'HEAD') {
         response.resume();
       } else {
+        const length = Number(kept['content-length']);
+        const tag = kept.etag;
+        const canReadRanges = canSplit && status === 200 && Number.isSafeInteger(length)
+          && length >= PARALLEL_DOWNLOAD_MIN_BYTES && length <= options.maxBytes
+          && kept['accept-ranges']?.toLowerCase() === 'bytes' && tag !== undefined && /^"[^"]*"$/.test(tag)
+          && hasIdentityEncoding(response);
         try {
-          read = await readBody(response, options, moved);
+          if (canReadRanges) {
+            response.destroy();
+            canSplit = false;
+            try {
+              read = { body: await readDownloadRanges(url, to, headers, length, tag, options, controller.signal, moved),
+                truncated: false };
+            } catch (error) {
+              // A server can ignore ranges or replace the file. Retry the ordinary
+              // GET within the original deadline, and keep no partial segments.
+              if (controller.signal.aborted) throw error;
+              continue;
+            }
+          } else {
+            read = await readBody(response, options, moved);
+          }
         } catch (error) {
           if (error instanceof PublicFetchError) throw error;
           if (controller.signal.aborted) {
@@ -289,5 +367,6 @@ export const publicFetch = async (address: string, options: PublicFetchOptions):
   } finally {
     clearTimeout(timer);
     if (idle !== undefined) clearTimeout(idle);
+    options.signal?.removeEventListener('abort', cancel);
   }
 };

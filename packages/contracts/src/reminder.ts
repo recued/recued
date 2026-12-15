@@ -1,3 +1,6 @@
+import { RECUED_BUILTIN_SOURCE_ID } from './source-primitive.js';
+import { isDateOnlyDue } from './due-day.js';
+
 /** D-324 — a reminder is its own record: "tell me at T", rung once, then over.
  *
  *  ⛔ NOT A TASK. D-193 kept reminders as `data.task` rows, and the task-ness cost
@@ -12,9 +15,10 @@
  *  words and the time on the owner's clock, never UTC (D-324 P8). */
 
 /** `pending` waits for its time; `delivered` reached at least one channel;
- *  `cancelled` was withdrawn by the owner before it rang. */
-export const REMINDER_STATES = ['pending', 'delivered', 'cancelled'] as const;
+ *  `cancelled` was withdrawn before it rang; `skipped` failed its delivery condition. */
+export const REMINDER_STATES = ['pending', 'delivered', 'cancelled', 'skipped'] as const;
 export type ReminderState = (typeof REMINDER_STATES)[number];
+export type ReminderSkipReason = 'task_completed' | 'task_unavailable' | 'project_hold_elapsed';
 
 /** A saved record lifetime, not a URL or permission to change the record. */
 export interface ReminderRecordReference {
@@ -35,6 +39,27 @@ export const readReminderRecordReference = (value: unknown): ReminderRecordRefer
 export const sameReminderRecordReference = (first: ReminderRecordReference, second: ReminderRecordReference): boolean =>
   first.kind === second.kind && first.id === second.id && first.source_id === second.source_id
     && first.source_record_id === second.source_record_id && first.created_at === second.created_at;
+export const isLocalTaskReminderReference = (ref: ReminderRecordReference | undefined):
+  ref is ReminderRecordReference & { kind: 'task' } => ref?.kind === 'task' && ref.source_id === RECUED_BUILTIN_SOURCE_ID('task');
+
+export interface ReminderTaskDeadlineCreateRequest {
+  text: string;
+  creation_id: string;
+  record_ref: ReminderRecordReference & { kind: 'task' };
+  lead_minutes: number;
+}
+
+export const isReminderTaskDueTime = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 8.64e15 && !isDateOnlyDue(value);
+
+export const REMINDER_TASK_DEADLINE_ISSUES = ['unconfirmed', 'missing_due_time', 'repeating_task', 'project_on_hold'] as const;
+export type ReminderTaskDeadlineIssue = (typeof REMINDER_TASK_DEADLINE_ISSUES)[number];
+export const reminderTaskDeadlineIssueText = (issue: ReminderTaskDeadlineIssue): string => ({
+  unconfirmed: 'Waiting to confirm the task’s current deadline.',
+  missing_due_time: 'Set a due time on this task to resume the reminder.',
+  repeating_task: 'This task now repeats. The deadline reminder is on hold.',
+  project_on_hold: 'Waiting for work on this project to resume.',
+})[issue];
 /** Exact retained email in one enrollment of a mailbox. */
 export interface ReminderMailReference {
   slug: string;
@@ -59,12 +84,78 @@ export const sameReminderMailReference = (a: ReminderMailReference, b: ReminderM
 export const reminderMailReference = (slug: string, record: Pick<import('./collections.js').CollectionRecord,
   'record_id' | 'source_id' | 'received_at'>, incarnation: string | null | undefined): ReminderMailReference | undefined =>
   readReminderMailReference({ slug, record_id: record.record_id, source_id: record.source_id, received_at: record.received_at, incarnation });
+
+/** One event in a particular enrollment of a calendar. */
+export interface ReminderEventReference {
+  slug: string;
+  source_id: string;
+  record_id: string;
+  calendar_id: string;
+  incarnation: string;
+}
+
+export interface ReminderEventAnchor extends ReminderEventReference {
+  lead_minutes: number;
+}
+
+export interface ReminderEventCreateRequest {
+  text: string;
+  creation_id: string;
+  event: ReminderEventReference;
+  lead_minutes: number;
+}
+
+export const isReminderLeadMinutes = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value * 60_000)
+    && Number.isInteger(value) && value > 0;
+export const isReminderEventLead = isReminderLeadMinutes;
+
+export const readReminderEventReference = (value: unknown): ReminderEventReference | undefined => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const row = value as Record<string, unknown>;
+  const id = (v: unknown, limit: number): v is string => typeof v === 'string' && !!v.trim()
+    && v.length <= limit && !/[\u0000-\u001f\u007f]/u.test(v);
+  if (!id(row.slug, 256) || !id(row.source_id, 4096) || !id(row.record_id, 8192)
+    || !id(row.calendar_id, 4096) || !id(row.incarnation, 256)) return;
+  return { slug: row.slug, source_id: row.source_id, record_id: row.record_id,
+    calendar_id: row.calendar_id, incarnation: row.incarnation };
+};
+
+export const readReminderEventAnchor = (value: unknown): ReminderEventAnchor | undefined => {
+  const ref = readReminderEventReference(value);
+  if (!ref) return;
+  const lead = (value as Partial<ReminderEventAnchor>).lead_minutes;
+  return isReminderEventLead(lead) ? { ...ref, lead_minutes: lead } : undefined;
+};
+
+export const REMINDER_EVENT_ISSUES = ['unconfirmed', 'event_cancelled', 'event_started', 'event_changed'] as const;
+export type ReminderEventIssue = (typeof REMINDER_EVENT_ISSUES)[number];
+export const isReminderEventIssue = (value: unknown): value is ReminderEventIssue =>
+  REMINDER_EVENT_ISSUES.some(issue => issue === value);
+
+export const reminderEventIssueText = (issue: ReminderEventIssue): string => ({
+  unconfirmed: 'Waiting for the calendar to confirm this event.',
+  event_cancelled: 'The event was cancelled or removed.',
+  event_started: 'The event started before this reminder could ring.',
+  event_changed: 'The event changed to an all-day or repeating event.',
+})[issue];
+
+export const reminderLeadText = (minutes: number, target: 'event' | 'deadline'): string => {
+  const duration = minutes % 1440 === 0 ? `${minutes / 1440} ${minutes === 1440 ? 'day' : 'days'}`
+    : minutes % 60 === 0 ? `${minutes / 60} ${minutes === 60 ? 'hour' : 'hours'}`
+    : `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+  return `${duration} before the ${target}`;
+};
+export const reminderEventLeadText = (minutes: number): string => reminderLeadText(minutes, 'event');
+
 export interface ReminderCreateRequest {
   text: string;
   at: number;
   creation_id: string;
   record_ref?: ReminderRecordReference;
   mail_ref?: ReminderMailReference;
+  /** This condition is saved through the paired client's reminder.create_if_task_open RPC. */
+  only_if_task_open?: true;
 }
 
 const REMINDER_STATE_SET: ReadonlySet<string> = new Set(REMINDER_STATES);
@@ -86,6 +177,12 @@ export interface Reminder {
   reminder_id: string;
   record_ref?: ReminderRecordReference;
   mail_ref?: ReminderMailReference;
+  event_anchor?: ReminderEventAnchor;
+  event_issue?: ReminderEventIssue;
+  task_deadline_lead_minutes?: number;
+  task_deadline_issue?: ReminderTaskDeadlineIssue;
+  only_if_task_open?: true;
+  skip_reason?: ReminderSkipReason;
   /** What to say, in the owner's words. */
   text: string;
   /** The instant it rings, epoch ms. */
@@ -113,8 +210,16 @@ export interface Reminder {
  *  nothing. */
 export interface ReminderView {
   reminder_id: string;
+  /** Present on the paired owner's detail read when follow-up tasks are supported. */
+  follow_up?: ReminderFollowUp;
   record_ref?: ReminderRecordReference;
   mail_ref?: ReminderMailReference;
+  event_anchor?: ReminderEventAnchor;
+  event_issue?: ReminderEventIssue;
+  task_deadline_lead_minutes?: number;
+  task_deadline_issue?: ReminderTaskDeadlineIssue;
+  only_if_task_open?: true;
+  skip_reason?: ReminderSkipReason;
   text: string;
   /** Epoch ms. */
   at: number;
@@ -128,6 +233,25 @@ export interface ReminderView {
   /** The Yours clock owns this reminder's wording and schedule. */
   managed_by?: 'clock';
 }
+
+export type ReminderFollowUp =
+  | { status: 'available' }
+  | { status: 'linked'; task: ReminderRecordReference & { kind: 'task' } }
+  | { status: 'removed' };
+
+export interface ReminderFollowUpCreateRequest {
+  reminder_id: string;
+  title: string;
+  /** An optional calendar day selected in the task draft. */
+  due_on?: string;
+}
+
+export interface ReminderFollowUpCreateResult {
+  task: ReminderRecordReference & { kind: 'task' };
+}
+
+/** The saved email enrollment used when opening a follow-up task's source link. */
+export const REMINDER_FOLLOW_UP_MAIL_KEY = 'recued_reminder_follow_up_mail';
 
 /** Why a reminder was not changed or cancelled. */
 export type ReminderChangeReason = 'not_found' | 'not_pending';
@@ -146,7 +270,7 @@ export interface ReminderListPageInput {
   /** Match the exact saved record lifetime before counting and paging. */
   record_ref?: ReminderRecordReference;
   mail_ref?: ReminderMailReference;
-  /** Retained delivered/cancelled rows only. Requires state 'all'. */
+  /** Retained terminal rows only. Requires state 'all'. */
   history_only?: true;
   /** Explicit shared search scope. Omitted preserves the waiting-list contract. */
   state?: ReminderSearchStatus;
@@ -167,11 +291,13 @@ export interface ReminderListResult {
   /** The paired owner can create reminders with verified saved-record links. */
   record_links_supported?: true;
   mail_links_supported?: true;
+  task_open_condition_supported?: true;
+  task_deadline_supported?: true;
   /** Scheduled time ascending. Still to ring unless page.state opts into history. */
   reminders: ReminderView[];
   /** How many wait in all. */
   count: number;
-  /** Rung or cancelled in the last 30 days, most recent first — on request. */
+  /** Retained history in the last 30 days, most recent first — on request. */
   delivered?: ReminderView[];
   page?: {
     matched_count: number;

@@ -41,8 +41,13 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
   const world = globalThis as typeof globalThis & PageInteractionWorld & { recuedPageRefs?: RefMap };
   const button = world.recuedScrollButtons?.byRef.get(ref);
   if (button) {
-    const current = world.recuedScrollButtons?.read(button.host);
-    return current?.direction === button.direction && current.label === button.label ? { kept: true } : { stale: true };
+    return world.recuedScrollButtons?.resolve?.(button) ? { kept: true } : { stale: true };
+  }
+  const marker = world.recuedScrollMarkers?.byRef.get(ref);
+  if (marker) {
+    const markers = world.recuedScrollMarkers;
+    const current = markers?.resolve ? markers.resolve(marker) : markers?.read(marker.owner, marker.x, marker.y);
+    return current?.scroller === marker.scroller && current.label === marker.label ? { kept: true } : { stale: true };
   }
   const refs = world.recuedPageRefs;
   const old = refs?.byRef.get(ref);
@@ -107,7 +112,7 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
     const seen = act === true ? refs.seen?.get(old) : undefined;
     const printOf = refs.print;
     if (seen === undefined || printOf === undefined) return { kept: true };
-    const KEYS = ['tag', 'type', 'name', 'accesskey', 'role', 'label', 'labelledBy', 'placeholder', 'title', 'text', 'value', 'href', 'form', 'row', 'links'];
+    const KEYS = ['tag', 'type', 'name', 'accesskey', 'role', 'label', 'labelledBy', 'delegatedLabel', 'placeholder', 'title', 'text', 'value', 'href', 'invoker', 'imageSrc', 'imageDraggable', 'form', 'row', 'links'];
     const LOOSE = new Set(['label', 'title', 'text', 'value', 'row']);
     const loose = (text: string) => text.replace(/\d+(?:[.,:]\d+)+/g, '#');
     const alike = (a: Print, b: Print, exact: boolean) => KEYS.every((key) => {
@@ -122,6 +127,7 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
       take(moved[0]!);
       return { rebound: true };
     }
+    if (now.invoker !== seen.invoker) return { stale: true };
     const say = (print: Print) => `“${print.shows ?? ''}”${print.in ? ` in “${print.in}”` : ''}`;
     return { changed: { now: say(now), was: say(seen) } };
   }
@@ -143,7 +149,8 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
       text: element.matches('input, textarea, select') ? '' : norm(element.textContent).slice(0, 200),
       value: element.matches('input[type="submit" i], input[type="button" i], input[type="reset" i]')
         ? norm((element as HTMLInputElement).value) : '',
-      href: element.getAttribute('href') ?? '',
+      href: element.localName === 'a' && element.namespaceURI === 'http://www.w3.org/2000/svg' && element.matches(':any-link')
+        ? (element as SVGAElement).href.animVal : element.getAttribute('href') ?? '',
       form: form === null ? null : `${form.id}|${form.getAttribute('action') ?? ''}|${norm(form.getAttribute('method'))}`,
       row: row === null || row === element ? null : norm(row.textContent).slice(0, 300),
     };
@@ -155,6 +162,13 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
   const same = (element: Element) => {
     if (element.id !== '' && old.id !== '' && element.id !== old.id) return false;
     if (observed?.labelledBy && norm(refs.labelledByName?.(element)) !== observed.labelledBy) return false;
+    if (observed?.imageSrc !== undefined || observed?.delegatedLabel !== undefined || observed?.invoker !== undefined) {
+      const live = refs.print?.(element);
+      if (observed.delegatedLabel !== undefined && live?.delegatedLabel !== observed.delegatedLabel) return false;
+      if (observed.invoker !== undefined && live?.invoker !== observed.invoker) return false;
+      if (observed.imageSrc !== undefined && (live?.imageSrc !== observed.imageSrc
+        || live.imageDraggable !== observed.imageDraggable || live.label !== observed.label)) return false;
+    }
     const now = print(element);
     for (const key of ['tag', 'type', 'name', 'accesskey', 'role', 'label', 'placeholder', 'title', 'text', 'value', 'href'] as const) {
       if (key === 'title' ? shortcutTitle(now.title, readAccessKey) !== shortcutTitle(was.title, readAccessKey)

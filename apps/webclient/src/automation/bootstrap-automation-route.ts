@@ -6,6 +6,132 @@ import { promptScheduleHref, type PromptSelection } from './prompt-search.js';
 import { promptSearchTimingText } from './prompt-search-timing.js';
 import type { PromptSchedule } from '@recued/contracts';
 import { mountAutomationRehearsalPanel } from './automation-rehearsal-panel.js';
+import { mountAutomationTracePanel } from './automation-trace-panel.js';
+import { mountAutomationDealPausesPanel } from './automation-deal-pauses-panel.js';
+import { createDishGroupsDialog, type DishGroupCallers } from './dish-groups-dialog.js';
+// D-410 slice 4a, part 2 — an AI automation's block under its dish's line.
+import {
+  AI_AUTOMATION_ACTIONS,
+  AI_AUTOMATION_BOOKING_APP_ATTR,
+  AI_AUTOMATION_HIRING_ATTR, AI_AUTOMATION_INTERVIEW_APP_ATTR, AI_AUTOMATION_INTERVIEW_TYPE_ATTR, AI_AUTOMATION_INTERVIEW_NOTICE_ATTR,
+  AI_AUTOMATION_BOOKING_NOTICE_ATTR,
+  AI_AUTOMATION_BOOKING_TYPE_ATTR,
+  AI_AUTOMATION_DISCOUNT_LIMIT_ATTR,
+  AI_AUTOMATION_LEAD_CRM_ATTR,
+  AI_AUTOMATION_LEAD_EMAILS_ATTR,
+  AI_AUTOMATION_LEAD_NEED_ATTR,
+  AI_AUTOMATION_MODEL_ATTR,
+  AI_AUTOMATION_NEEDS_YOU,
+  AI_AUTOMATION_PLAYBOOK_ATTR,
+  AI_AUTOMATION_FOLLOWS_UP_ATTR,
+  // D-410 slice 12b, its fourth part — its invoice reminders.
+  AI_AUTOMATION_REMINDS_INVOICES_ATTR,
+  // D-410 slice 12c, its fourth part — its errands.
+  AI_AUTOMATION_HANDLES_ERRANDS_ATTR,
+  aiAutomationLineState,
+  // D-410 slice 10, part 4 — an Auto panel goes once its dish no longer fits it.
+  aiAutomationOpenFits,
+  nextAiAutomation,
+  preapprovalsOpened,
+  readAiAutomationDiscountLimit,
+  // D-410 slice 9's other half, its last part — what it answers, on its own page.
+  renderAiAutomationAnswers,
+  type AiAutomationChange,
+  type AiAutomationLineView,
+  type AiAutomationModelChoice,
+  type AiAutomationOpen,
+} from './ai-automation-line.js';
+import { AI_AUTOMATION_LOG_STYLES, mountAiAutomationLogPanel, type AiAutomationLogPanel } from './ai-automation-log.js';
+// D-410 slice 7, part 3 — what it has learned, on its dish's page.
+import {
+  AI_AUTOMATION_LEARNED_STYLES, mountAiAutomationLearnedPanel, type AiAutomationLearnedPanel,
+} from './ai-automation-learned.js';
+// D-410 slice 9 (ruling 27) — its own settings, on its dish's page.
+import {
+  AI_AUTOMATION_SETTINGS_STYLES, mountAiAutomationSettingsPanel, type AiAutomationSettingsPanel,
+} from './ai-automation-settings.js';
+// D-410 part 5e, step 1 — its prices, on its Sales settings.
+import {
+  AI_AUTOMATION_LARGEST_TOTAL_INVALID,
+  AI_AUTOMATION_PRICE_FIELD_ATTR,
+  AI_AUTOMATION_PRICE_KEY_ATTR,
+  aiAutomationPriceDraftOf,
+  aiAutomationPriceFormKey,
+  aiAutomationPriceFormOf,
+  aiAutomationPriceFormWith,
+  aiAutomationPriceKeepable,
+  aiAutomationPriceTryInputs,
+  readAiAutomationLargestTotal,
+  readAiAutomationPriceField,
+  sameAiAutomationLargestTotal,
+  type AiAutomationPriceField,
+  type AiAutomationPriceForm,
+  type PriceEmailChoices,
+  type AiAutomationPriceView,
+} from './ai-automation-price.js';
+import {
+  AI_AUTOMATION_WHAT_STYLES, mountAiAutomationWhatPanel, type AiAutomationWhatPanel,
+} from './ai-automation-what-it-does.js';
+import {
+  // D-410 slice 10, part 4 — Auto, switched on from its review on its line, and turned off.
+  AI_AUTOMATION_AUTO_REVIEW_MOVED,
+  type AiAutomationAutoRequest,
+  type AiAutomationAutoReview,
+  type AiAutomationAutoSwitchOnRequest,
+  type AiAutomationAutoSwitchedOn,
+  type AiAutomationAutoTurnOffRequest,
+  type AiAutomationAutoTurnedOff,
+  aiAutomationPlaybookPickOf,
+  aiAutomationCanBook,
+  aiAutomationSalesRequired,
+  AI_AUTOMATION_BOOKING_TYPES_WORDS,
+  AI_AUTOMATION_BOOKING_NOTICE_HOURS_DEFAULT,
+  BOOKING_APP_NAMES,
+  isAiAutomationBookingApp,
+  isHiringTracker,
+  isAiAutomationBookingNoticeHours,
+  parseAiAutomationBookingSetting,
+  type AiAutomationBookingTypes,
+  type AiAutomationBookingTypesRequest,
+  type AiAutomationReminderMailboxes,
+  type AiAutomationReminderMailboxesRequest,
+  // D-410 slice 12e, its fifth part — what its tenants' setting offers.
+  type AiAutomationTenantRequestsOffers,
+  type AiAutomationTenantRequestsOffersRequest,
+  type BookingFreeTimeReader,
+  isAiAutomationLeadCrmCreate,
+  isAiAutomationPlaybookPick,
+  isChatModelSourceId,
+  isSalesLeadVariable,
+  aiAutomationUsesModel, isDiscordSnowflake, recipeAiAutomationWorks,
+  type AiAutomationWorks,
+  type AiAutomationLearnedEnd,
+  type AiAutomationLearnedEndRequest,
+  type AiAutomationLearnedList,
+  type AiAutomationLearnedRequest,
+  type AiAutomationLogCounted,
+  type AiAutomationLogPage,
+  type AiAutomationLogRequest,
+  type AiAutomationPresetCounts,
+  type AiAutomationRehearsalPresetsRequest,
+  type AiAutomationLimitsHistory,
+  type AiAutomationLimitsHistoryRequest,
+  // D-410 slice 10, part 4 — the messages its Notify first cells wait for.
+  type AiAutomationDayMessages, type AiAutomationDayMessageTiming,
+  type AiAutomationKnowledgeRead,
+  type AiAutomationKnowledgeRequest,
+  type AiAutomationPriceSet,
+  type AiAutomationPriceSetRequest,
+  type AiAutomationPriceTry,
+  type AiAutomationPriceTryRequest,
+  type AiAutomationWhatItDoes,
+  type AiAutomationWhatItDoesRequest,
+  type TriggerPreapprovalChoice,
+  type TriggerPreapprovalKind,
+  type TriggerPreapprovalView,
+  type OwnerCheckRecipeOption, paidDocumentAutomationsOf, paidDocumentClaimShared, type SellerOffer,
+} from '@recued/contracts';
+import { automationTraceDealRule } from '@recued/contracts';
 import type { Conn, ServerRpcRegistry, RehearsalTarget } from '@recued/contracts';
 /** Reactive-substrate slice 1 — top-level Automation route.
  *
@@ -35,15 +161,38 @@ import type { Conn, ServerRpcRegistry, RehearsalTarget } from '@recued/contracts
  *  independently — a missing caller or a failed load renders that
  *  section's error line without taking the page down. */
 
+import { runDecisionWords } from './run-decision-words.js';
+// D-410 ruling 22, step 3c — Done, beside Coming up.
+import {
+  AUTOMATION_DONE_ATTR, AUTOMATION_DONE_CONTROL_ATTR, AUTOMATION_DONE_HEADING_ATTR, AUTOMATION_DONE_MORE_ATTR,
+  AUTOMATION_DONE_RETRY_ATTR, AUTOMATION_DONE_TOGGLE_ATTR, DONE_VIEW_STYLES, renderDoneView, type DoneViewState,
+} from './done-view.js';
+// D-410 ruling 23, step 23c — Needs you's stalled workflows.
+import {
+  AUTOMATION_STALLED_CLOSE_ATTR, AUTOMATION_STALLED_QUIET_ATTR, AUTOMATION_STALLED_QUIET_SAVE_ATTR, STALLED_VIEW_STYLES,
+  renderStalledView, type StalledViewState,
+} from './stalled-view.js';
+// D-410 ruling 23, step 23e — a workflow's own page, and the records' open workflows.
+import {
+  AUTOMATION_DISH_WORKFLOW_ATTR, AUTOMATION_WORKFLOW_CLOSE_ATTR, AUTOMATION_WORKFLOW_ENTRY_ATTR,
+  AUTOMATION_WORKFLOW_LIST_ATTR, AUTOMATION_WORKFLOW_LIST_RETRY_ATTR, AUTOMATION_WORKFLOW_REPLAY_ATTR,
+  AUTOMATION_WORKFLOW_RETRY_ATTR, AUTOMATION_WORKFLOW_STALLED_RUN_ATTR, AUTOMATION_WORKFLOW_VERSION_ATTR,
+  AUTOMATION_WORKFLOW_VERSIONS_ATTR, WORKFLOW_STATUS_LABELS, WORKFLOW_VIEW_STYLES, asWorkflowStatusFilter, renderDishWorkflowField,
+  renderOverviewWorkflows, renderWorkflowList, renderWorkflowPage, selectedWorkflowBranch,
+  type WorkflowListState, type WorkflowPageState, type WorkflowStatusFilter,
+} from './workflow-view.js';
 import type {
   AutoRunStatusEntry,
   Dish,
+  DonePage,
   DishLastRun,
+  DishListRow,
   DishRunRow,
   EventTrigger,
   MailFactTypeSpec,
   ServerRecipeListEntry,
   ServerSchedule,
+  ScheduleMailboxSyncRequirement,
   ServerMissedRunReport,
   MissedSchedulePolicy,
   WatchSourceStatusEntry,
@@ -51,12 +200,21 @@ import type {
   PreapprovalExecutionStatus,
   PreapprovalActivation,
   PreapprovalCapabilities,
+  StalledWorkflow,
+  WorkflowSummary,
+  WorkflowView,
 } from '@recued/contracts';
 import { mountOneOffReschedule, type OneOffRescheduleCaller } from './one-off-reschedule.js';
+import { mountScheduleSkipControls, type ScheduleSkipCallers } from './schedule-skip-controls.js';
+import { mountSchedulePauseControls, type SchedulePauseCallers } from './schedule-pause-controls.js';
+import { formatReminderTimePreview } from '../reminders/reminder-time.js';
+import { openScheduleMailboxSyncEditor } from './schedule-mailbox-sync-editor.js';
+import { openClosureCalendarsDialog, type ClosureCalendarCallers } from './schedule-closure-calendars-dialog.js';
 import { openPreapprovalActivation } from '../approvals/preapproval-activation.js';
 import { preapprovalHref } from '../approvals/preapproval-route.js';
 import {
   describeCron,
+  readMonthlyWorkingDay,
   decodeMcpResourceUri,
   isNotSwitchedOn,
   MCP_RESOURCE_POLL_SOURCE_ID,
@@ -101,6 +259,8 @@ import {
   chipCounts,
   isAutomationChip,
   renderByRecipe,
+  renderOverviewMenu,
+  AUTOMATION_OVERVIEW_MENU_ATTR,
   renderChips,
   renderComingUp,
   type AutomationChip,
@@ -118,7 +278,7 @@ import {
   type HierarchicalHistoryIntent,
 } from '../shell/hierarchical-navigation.js';
 import { serializeShellRoute } from '../shell/route.js';
-import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { focusListTarget, readListScroll, restoreListScroll, type ListScrollPosition } from '../shell/list-preview-continuity.js';
 
 /** Static config for the ★ ref-picker backing the recipe filter. */
@@ -156,6 +316,33 @@ const AUTO_RUN_WORKSPACE_ATTR = 'data-recued-auto-run-workspace';
 const TRIGGER_WORKSPACE_ATTR = 'data-recued-trigger-workspace';
 const SCHEDULE_WORKSPACE_ATTR = 'data-recued-schedule-workspace';
 const AUTOMATION_DESKTOP_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
+/** D-410 part 5b, step 4 — the controls of an AI automation's block, kept through the page's redraws. */
+const AI_CONTROL_ATTRS: readonly string[] = [
+  AI_AUTOMATION_MODEL_ATTR, AI_AUTOMATION_PLAYBOOK_ATTR, AI_AUTOMATION_LEAD_NEED_ATTR,
+  // D-410 slice 12a, part 4 — its follow-ups.
+  AI_AUTOMATION_FOLLOWS_UP_ATTR,
+  // D-410 slice 12b, its fourth part — its invoice reminders.
+  AI_AUTOMATION_REMINDS_INVOICES_ATTR,
+  // D-410 slice 12c, its fourth part — its errands.
+  AI_AUTOMATION_HANDLES_ERRANDS_ATTR,
+  AI_AUTOMATION_LEAD_CRM_ATTR, AI_AUTOMATION_LEAD_EMAILS_ATTR, AI_AUTOMATION_DISCOUNT_LIMIT_ATTR,
+  AI_AUTOMATION_BOOKING_APP_ATTR, AI_AUTOMATION_BOOKING_TYPE_ATTR, AI_AUTOMATION_BOOKING_NOTICE_ATTR,
+  AI_AUTOMATION_HIRING_ATTR, AI_AUTOMATION_INTERVIEW_APP_ATTR, AI_AUTOMATION_INTERVIEW_TYPE_ATTR, AI_AUTOMATION_INTERVIEW_NOTICE_ATTR,
+  // D-410 part 5e, step 1 — the price form's fields, each by its key.
+  AI_AUTOMATION_PRICE_FIELD_ATTR,
+];
+interface AiControl {
+  readonly attr: string;
+  readonly dish_id: string;
+  /** A box's or a radio's value; null for a list or the discount limit. */
+  readonly value: string | null;
+  /** A discount limit's text as typed, and its caret; D-410 part 5e, step 1 — or a price field's. */
+  readonly text?: { readonly value: string; readonly start: number | null; readonly end: number | null };
+  /** D-410 part 5e, step 1 — a price field's key (`AI_AUTOMATION_PRICE_KEY_ATTR`): the block has several. */
+  readonly key?: string;
+  /** Kept for the owner while its dish is written, which disables it: the count of their presses and keys then. */
+  readonly held?: number;
+}
 const RULE_WORKSPACES = {
   'auto-run': { attr: AUTO_RUN_WORKSPACE_ATTR, label: 'Auto-run details', hint: 'Select an auto-run rule to review it.' },
   triggers: { attr: TRIGGER_WORKSPACE_ATTR, label: 'Trigger details', hint: 'Select a trigger to review it.' },
@@ -186,6 +373,10 @@ export const AUTOMATION_ROUTE_ADD_RETRY_ATTR =
 export const DISH_RENAME_INPUT_ATTR = 'data-recued-dish-rename';
 /** D-215 slice 5 — the dish detail's run-history list. Value = dish_id. */
 export const DISH_HISTORY_ATTR = 'data-recued-dish-history';
+/** D-410 ruling 22, step 3c — the overview's "Waiting on others": the colleagues' waits, linking to Approvals. Value = how many. */
+export const AUTOMATION_WAITING_ON_OTHERS_ATTR = 'data-recued-automation-waiting-on-others';
+/** D-410 ruling 22, step 3b — a run's line in a dish's History saying who let its held actions through. Value = run_id. */
+export const DISH_RUN_DECISIONS_ATTR = 'data-recued-dish-run-decisions';
 /** D-215 slice 5 — a dish-history read failure. Value = dish_id. */
 export const DISH_HISTORY_ERROR_ATTR = 'data-recued-dish-history-error';
 /** D-215 slice 5 — retry the open dish's history read. Value = dish_id. */
@@ -252,19 +443,25 @@ export type AutomationSectionToken =
   | 'all'
   /** D-319 §5.4 — the next runs, by time. */
   | 'coming-up'
+  /** D-410 ruling 22, step 3c — what finished, by when, with who decided. */
+  | 'done'
   | 'auto-run' | 'triggers' | 'schedules'
   /** D-215 slice 3 — the cross-recipe dish aggregate. */
-  | 'dishes';
+  | 'dishes'
+  /** D-410 ruling 23, step 23e — the records' open workflows; one's own page is `workflows/<id>`. Reached by link. */
+  | 'workflows';
 /** D-319 §5.4 — the page's views, its nav. The four lists by kind are no
  *  longer tabs; they stay reachable by link (a rule's Details, older links). */
-export const AUTOMATION_VIEW_TOKENS: readonly AutomationSectionToken[] = ['all', 'coming-up'];
+export const AUTOMATION_VIEW_TOKENS: readonly AutomationSectionToken[] = ['all', 'coming-up', 'done'];
 export const AUTOMATION_SECTION_TOKENS: readonly AutomationSectionToken[] = [
   'all',
   'coming-up',
+  'done',
   'auto-run',
   'triggers',
   'schedules',
   'dishes',
+  'workflows',
 ];
 const isViewToken = (token: AutomationSectionToken): boolean =>
   (AUTOMATION_VIEW_TOKENS as readonly string[]).includes(token);
@@ -282,7 +479,7 @@ const isAutomationCreateSectionToken = (
 ): value is AutomationCreateSectionToken =>
   value === 'triggers' || value === 'schedules' || value === 'dishes';
 
-export type SchedulesListCaller = () => Promise<{ schedules: ServerSchedule[] }>;
+export type SchedulesListCaller = RunModal.RunModalSchedulesListCaller;
 export type SchedulesUpdateCaller = (args: {
   schedule_id: string;
   enabled?: boolean;
@@ -295,6 +492,9 @@ export type SchedulesUpdateCaller = (args: {
    *  and the first refactor that destructured `args` would have
    *  dropped it silently, with nothing red. Accept and advertise. */
   missed_policy?: MissedSchedulePolicy;
+  mailbox_sync?: ScheduleMailboxSyncRequirement | null;
+  cron_expression?: string;
+  working_day_closed_dates?: string[];
 }) => Promise<{ schedule: ServerSchedule }>;
 export type SchedulesDeleteCaller = (args: {
   schedule_id: string;
@@ -370,6 +570,8 @@ interface AutomationRuleReturn {
   originFilter: AutomationOriginFilter;
   chipFilter: AutomationChip | null;
   focus: AutomationActionFocus;
+  overviewPosition?: AutomationWorkspacePosition;
+  scheduleListPosition?: AutomationWorkspacePosition;
   workspacePosition?: AutomationWorkspacePosition;
 }
 
@@ -377,6 +579,34 @@ interface AutomationWorkspacePosition {
   readonly page: ListScrollPosition;
   readonly rows: ListScrollPosition | undefined;
 }
+
+interface DoneVisit {
+  readonly key: string;
+  readonly listHash: string;
+  readonly destinationHash: string;
+  readonly pages: DoneViewState['pages'];
+  readonly error: string | null;
+  readonly recipe: string | null;
+  readonly expanded: readonly string[];
+  readonly scroll: ListScrollPosition;
+  readonly focus: string;
+}
+
+// Only the visit key belongs in browser history. Decisions and loaded weeks
+// stay in the current shell, scoped to its server caller.
+const doneVisits = new WeakMap<object, DoneVisit>();
+
+interface WorkflowListVisit {
+  readonly key: string;
+  readonly listHash: string;
+  readonly destinationHash: string;
+  readonly workflowId: string;
+  readonly recipe: string | null;
+  readonly status: WorkflowStatusFilter;
+  readonly scroll: ListScrollPosition;
+}
+
+const workflowListVisits = new WeakMap<object, WorkflowListVisit>();
 
 // History entries can outlive a shell or server connection.
 const automationHistoryOwners = new WeakMap<object, string>();
@@ -405,6 +635,9 @@ export interface BootstrapAutomationRouteOptions {
   schedulesListCaller?: SchedulesListCaller;
   schedulesUpdateCaller?: SchedulesUpdateCaller;
   schedulesRescheduleCaller?: OneOffRescheduleCaller;
+  scheduleSkipCallers?: ScheduleSkipCallers;
+  schedulePauseCallers?: SchedulePauseCallers;
+  scheduleFailureTestCaller?: (args: import('@recued/contracts').ScheduleFailureTestSetting) => Promise<{ enabled: boolean }>;
   schedulesDeleteCaller?: SchedulesDeleteCaller;
   /** D-266 — soft enhancement. Absent ⇒ no missed-run card, and no load
    *  error: a host that has not opted in is not a failure. */
@@ -450,6 +683,7 @@ export interface BootstrapAutomationRouteOptions {
   /** D-215 slice 3 — `dishes.list`. Absent ⇒ the Dishes section renders
    *  its "not wired" error line; every other section is unaffected. */
   dishesListCaller?: DishesListCaller;
+  dishGroups?: DishGroupCallers;
   /** D-215 slice 4 — absent ⇒ the dish rows stay read-only. */
   dishesUpdateCaller?: DishesUpdateCaller;
   dishesDeleteCaller?: DishesDeleteCaller;
@@ -457,8 +691,93 @@ export interface BootstrapAutomationRouteOptions {
   dishesCreateCaller?: DishesCreateCaller;
   /** D-215 slice 5 — absent ⇒ a dish detail shows no history block. */
   dishesHistoryCaller?: DishesHistoryCaller;
+  /** D-410 ruling 22, step 3c — Done: a page of the chains that finished (`execution.done.list`). Absent ⇒ Done says it
+   *  cannot be read here. */
+  executionDoneListCaller?: (args: { before?: number }) => Promise<DonePage>;
+  /** D-410 ruling 22, step 3c — the colleagues' waits (`collection.operation.listPersonWaits`): the overview's "Waiting
+   *  on others" counts them and links to Approvals, where they are reminded or cancelled. Absent ⇒ no chip. */
+  personWaitsListCaller?: () => Promise<{ waits: readonly unknown[] }>;
+  /** D-410 ruling 23, step 23c — Needs you's stalled workflows, with the owner's quiet period
+   *  (`execution.workflows.stalled`); Close of one (`execution.workflows.close`); and the quiet period's hours
+   *  (`server.setConfigField`). Absent ⇒ no stalled workflows show. */
+  stalledWorkflowsCaller?: () => Promise<{ workflows: readonly StalledWorkflow[]; quiet_after_hours: number }>;
+  closeWorkflowCaller?: (args: { workflow_id: string }) => Promise<unknown>;
+  setWorkflowQuietHoursCaller?: (hours: number) => Promise<unknown>;
+  /** D-410 ruling 23, step 23e — a workflow's own page (`execution.workflows.get`), the records' open workflows
+   *  (`execution.workflows.list`), and a branch's replay (`execution.workflows.replay`). Absent ⇒ the page and the
+   *  list say they cannot be read here, and no branch offers a replay. */
+  workflowGetCaller?: (args: { workflow_id: string }) => Promise<{ workflow: WorkflowView | null }>;
+  workflowListCaller?: () => Promise<{ workflows: readonly WorkflowSummary[] }>;
+  replayWorkflowCaller?: (args: { workflow_id: string; branch_id: string }) => Promise<{ run_id: string }>;
+  /** D-410 slice 4b — `ai_automation.log.list`: an AI automation's log, on its dish's page. Absent ⇒ no log there. */
+  aiAutomationCorrectionCaller?: import('./ai-automation-correction.js').CorrectAction;
+  aiAutomationLogCaller?: (request: AiAutomationLogRequest) => Promise<AiAutomationLogPage>;
+  /** D-410 slice 4b — `ai_automation.what_it_does`: an AI automation's What it does, on its dish's page (§17.3).
+   *  Absent ⇒ none there. */
+  aiAutomationWhatItDoesCaller?: (request: AiAutomationWhatItDoesRequest) => Promise<AiAutomationWhatItDoes>;
+  /** D-410 slice 7, part 3 — `ai_automation.learned.list` and `.end`: what an AI automation has learned, on its dish's
+   *  page, and End rule (§17.1; ruling 24). Absent ⇒ none there. */
+  aiAutomationLearnedCallers?: {
+    readonly list: (request: AiAutomationLearnedRequest) => Promise<AiAutomationLearnedList>;
+    readonly end: (request: AiAutomationLearnedEndRequest) => Promise<AiAutomationLearnedEnd>;
+  };
+  /** D-410 slice 9 (ruling 27) — `ai_automation.rehearsal.presets`: what each preset would have done, beside its grid's
+   *  choices in its settings on its dish's page. Absent ⇒ its settings show without it. Its settings themselves are
+   *  shown for any dish that keeps them, and written through `dishesUpdateCaller`. */
+  aiAutomationRehearsalPresetsCaller?: (request: AiAutomationRehearsalPresetsRequest) => Promise<AiAutomationPresetCounts>;
+  /** D-410 slice 10, part 4 — `ai_automation.limits.history`: an email automation's busiest hour and day of the last 30,
+   *  which its limits follow, for its limits in its settings. Absent ⇒ its limits show as they start. */
+  aiAutomationLimitsHistoryCaller?: (request: AiAutomationLimitsHistoryRequest) => Promise<AiAutomationLimitsHistory>;
+  /** D-410 slice 10, part 4 — `ai_automation.notify_first.messages`: whether "Your day" and Close the day are on and reach
+   *  the owner beyond the app, for an email automation's Notify first timings. Absent ⇒ its settings say only that a call
+   *  waiting for a message that is off asks instead. */
+  aiAutomationDayMessagesCaller?: () => Promise<AiAutomationDayMessages>;
+  /** …and turning one on (`yours.change`), said first with what else it brings. Absent ⇒ none is offered. */
+  aiAutomationDayMessageOnCaller?: (timing: AiAutomationDayMessageTiming) => Promise<void>;
+  /** D-410 slice 9, part 3 — `ai_automation.knowledge.read`: its notes by title, the owner's others, and its lookups,
+   *  for what it knows and reads in its settings. Absent ⇒ that part is not shown. */
+  aiAutomationKnowledgeReadCaller?: (request: AiAutomationKnowledgeRequest) => Promise<AiAutomationKnowledgeRead>;
+  /** D-410 part 5d, step 4c — the seller's offers (`server.seller.getOverview`), for the orders a paid-documents
+   *  automation works. Absent: its settings show the offer it names, with no list. */
+  aiAutomationOffersCaller?: () => Promise<readonly Pick<SellerOffer, 'offer_id' | 'kind' | 'display_name' | 'state'>[]>;
+  /** D-410 part 5c, step 4a — `ai_automation.booking.types`: what a booking app can book, for where a Booking automation
+   *  books. Absent ⇒ its app is chosen with nothing to choose there, and the page says it reads nothing. */
+  aiAutomationBookingTypesCaller?: (request: AiAutomationBookingTypesRequest) => Promise<AiAutomationBookingTypes>;
+  /** D-410 slice 12b, its fourth part — `ai_automation.invoice_reminders.mailboxes`: the mailboxes an automation's invoice
+   *  reminders may go from. Absent ⇒ its reminders can be switched off, never on. */
+  aiAutomationReminderMailboxesCaller?: (request: AiAutomationReminderMailboxesRequest) => Promise<AiAutomationReminderMailboxes>;
+  /** D-410 slice 12e, its fifth part — `ai_automation.tenant_requests.offers`: what an email automation's tenants' setting
+   *  offers, for its form (Rental Book, and the mailboxes its rent reminders may go from). Absent ⇒ its form shows the
+   *  mailbox it keeps, with no list, and says nothing of Rental Book. */
+  aiAutomationTenantRequestsOffersCaller?: (request: AiAutomationTenantRequestsOffersRequest) => Promise<AiAutomationTenantRequestsOffers>;
+  /** D-410 part 5e, step 1 — an AI automation's price recipe: the owner's recipes it may be, as their checks' list reads
+   *  them (`collection.operation.ownerCheckRecipes`), its try (`ai_automation.price_source.try`) and its keeping
+   *  (`.set`). Absent ⇒ the block shows the kept recipe and offers no form. */
+  aiAutomationPriceCallers?: {
+    readonly recipes: () => Promise<{ recipes: OwnerCheckRecipeOption[] }>;
+    readonly emails?: (query: string) => Promise<PriceEmailChoices>;
+    readonly tryIt: (request: AiAutomationPriceTryRequest) => Promise<AiAutomationPriceTry>;
+    readonly keep: (request: AiAutomationPriceSetRequest) => Promise<AiAutomationPriceSet>;
+  };
+  /** D-410 slice 10, part 4 — `ai_automation.auto.review`, `.switch_on` and `.turn_off`: Auto, on an AI automation's
+   *  line (§1.1). Absent ⇒ its line offers neither Switch Auto on nor Turn off Auto. */
+  aiAutomationAutoCallers?: {
+    readonly review: (request: AiAutomationAutoRequest) => Promise<AiAutomationAutoReview>;
+    readonly switchOn: (request: AiAutomationAutoSwitchOnRequest) => Promise<AiAutomationAutoSwitchedOn>;
+    readonly turnOff: (request: AiAutomationAutoTurnOffRequest) => Promise<AiAutomationAutoTurnedOff>;
+  };
+  /** D-410 slice 4a — where an AI automation's AI may run (`aiAutomationModelChoices` over `server.getLLMConfig`),
+   *  read when the page first shows a dish of a recipe that declares support, and asked again by the switch-on form.
+   *  Absent ⇒ an AI automation's block names no choice and the form asks none: its dish starts with none, and hands
+   *  no email to an AI (ruling 14). */
+  aiAutomationModels?: () => Promise<ReadonlyArray<AiAutomationModelChoice>>;
+  /** D-410 slice 4a — a trigger's pre-approvals (`collection.contract.triggerPreapprovalChoices`), for the warning on
+   *  switching an AI automation back (ruling 15). Absent ⇒ the warning says it could not read them. */
+  preapprovalChoicesCaller?: (args: { trigger: TriggerPreapprovalTrigger }) => Promise<{ recipes: ReadonlyArray<TriggerPreapprovalChoice> }>;
   /** `schedules.create` — the modal's Add-schedule. */
   schedulesCreateCaller?: RunModal.RunModalSchedulesCreateCaller;
+  workingDaySchedulePreview?: RunModal.RunModalWorkingDayPreviewCaller;
+  closureCalendars?: ClosureCalendarCallers;
   /** `triggers.create` — the modal's Add-trigger. */
   triggersCreateCaller?: RunModal.RunModalTriggersCreateCaller;
   /** D-315 §5.1 — the owner's mail templates, for the modal's "A mail fact"
@@ -488,6 +807,11 @@ export interface BootstrapAutomationRouteOptions {
   /** R21 — `#automation/<section>/<id>` deep-link: one rule's detail
    *  within `initialSection`. */
   initialDetailId?: string;
+  /** D-410 slice 4b — `#automation/dishes/<id>/log`: the dish's page, with the owner moved to its AI automation's log. */
+  initialDetailPart?: 'log' | 'settings';
+  /** D-410 slice 10 — `…/log/<kind>/<span>/<at>`: that log shows what a digest counted of it, from a link of the digest's.
+   *  Only the log first made for `initialDetailId`: one made again, or another dish's, shows all of it. */
+  initialLogCounted?: AiAutomationLogCounted;
   /** Called after a successful in-page history write so the shell's cached
    *  address remains aligned with the visible section/detail. */
   onHashSync?: (hash: string) => void;
@@ -504,7 +828,7 @@ export interface BootstrapAutomationRouteOptions {
 
 /** D-215 slice 3 — `dishes.list`, including the slice-3 last-outcome map. */
 export type DishesListCaller = () => Promise<{
-  dishes: Dish[];
+  dishes: DishListRow[];
   last_runs?: Record<string, DishLastRun>;
 }>;
 
@@ -516,6 +840,10 @@ export type DishesUpdateCaller = (args: {
   name?: string;
   enabled?: boolean;
   config_overlay?: Record<string, unknown>;
+  /** D-410 slice 4a — the dish's whole AI automation (`nextAiAutomation`), which replaces the one it had. */
+  ai_automation?: Record<string, unknown>;
+  /** D-410 ruling 23, step 23e — what one workflow of a dish of its own follows; `null` follows its trigger. */
+  workflow_entry?: 'record' | 'occurrence' | null;
 }) => Promise<{ dish: Dish }>;
 export type DishesDeleteCaller = (args: {
   dish_id: string;
@@ -528,6 +856,8 @@ export type DishesHistoryCaller = (args: {
 export type DishesCreateCaller = (args: {
   recipe_id: string;
   name?: string;
+  /** D-410 slice 4a — a dish of a recipe that declares support, switched on where its AI runs. */
+  ai_automation?: Record<string, unknown>;
 }) => Promise<{ dish: Dish }>;
 
 export interface AutomationLoadErrors {
@@ -563,10 +893,45 @@ export interface AutomationRoute {
   /** Contextual shell guard for Automation commands that cannot be recalled. */
   inFlightWorkPrompt(): string | null;
   navigateDeepLink(hash: string): boolean;
+  navigateDeepLinkAfterLeave(hash: string): boolean;
   dispose(): void;
 }
 
 const AUTOMATION_ROUTE_STYLES = `
+:is(.automation-trace, .automation-deal-pauses) {
+  display: grid;
+  gap: 8px;
+  padding-block: 8px;
+  min-width: 0;
+}
+:is(.automation-trace, .automation-deal-pauses) p { margin: 0; overflow-wrap: anywhere; }
+:is(.automation-trace, .automation-deal-pauses) form,
+.automation-trace-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+:is(.automation-trace, .automation-deal-pauses) label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+:is(.automation-trace, .automation-deal-pauses) :is(input, select) {
+  max-width: 100%;
+  min-height: 36px;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 6px;
+  padding-inline: 8px;
+}
+.automation-trace pre {
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 [${AUTOMATION_ROUTE_HOST_ATTR}] {
   box-sizing: border-box;
   width: 100%;
@@ -1085,6 +1450,15 @@ const AUTOMATION_ROUTE_STYLES = `
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+/* D-410 ruling 22, step 3c — "Waiting on others": a filter's shape beside the filters, a link's colour (it goes to
+   Approvals). The page's own link rule would square it. */
+[${AUTOMATION_ROUTE_HOST_ATTR}] a.automation-chip--link {
+  border-radius: 999px;
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 13px;
+  gap: 4px;
+}
 [${AUTOMATION_ROUTE_ERROR_ATTR}],
 [${AUTOMATION_ROUTE_ADD_ERROR_ATTR}],
 [${AUTOMATION_ROUTE_EMPTY_ATTR}] {
@@ -1144,6 +1518,103 @@ const AUTOMATION_ROUTE_STYLES = `
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-compact-header > .automation-header {
+  align-items: center;
+  margin: 0;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-compact-header > .automation-subnav {
+  margin-block: 8px 12px;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedules-toolbar,
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedules-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedules-toolbar {
+  justify-content: space-between;
+  min-height: var(--wc-control-h, 40px);
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedules-title { min-width: 0; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedules-title h2 { margin: 0; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-count {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] :is(.automation-schedule-filter, .automation-workflow-filter) {
+  display: grid;
+  align-items: stretch;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 8rem);
+  gap: 4px 8px;
+  margin: 8px 0 12px;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] :is(.automation-schedule-filter, .automation-workflow-filter) > .ref-picker {
+  grid-area: 2 / 1;
+  min-width: 0;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] :is(.automation-schedule-filter, .automation-workflow-filter) :is(.ref-picker-input, .automation-filter-select) {
+  min-height: var(--wc-control-h, 40px);
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] :is(.automation-schedule-filter, .automation-workflow-filter) > .automation-filter-label { grid-area: 1 / 1; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] :is(.automation-schedule-filter, .automation-workflow-filter) > .automation-filter-field {
+  grid-area: 1 / 2 / span 2;
+  display: grid;
+  grid-template-rows: subgrid;
+  min-width: 0;
+  gap: inherit;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] :is(.automation-schedule-filter, .automation-workflow-filter) .automation-filter-select {
+  min-width: 0;
+  inline-size: 100%;
+  border-radius: var(--wc-radius, 9px);
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-workflow-filter {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 10.5rem);
+  width: min(100%, 38rem);
+  margin: 0;
+}
+@media (max-width: 340px) {
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-workflow-filter { grid-template-columns: minmax(0, 1fr); }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-workflow-filter > .automation-filter-field {
+    grid-area: 3 / 1; grid-template-rows: auto auto;
+  }
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-row .automation-row-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-row .automation-row-title a { font-size: inherit; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-row .automation-row-meta { margin-top: 0; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-row .automation-schedule-next {
+  color: var(--fg);
+  font-weight: 600;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-row [${ACTION_ATTR}="detail:schedule"] {
+  color: var(--accent);
+  background: var(--accent-weak);
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-heading .automation-detail-identity { flex: 1 1 8rem; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-heading .automation-detail-state {
+  font-size: 12px;
+  width: fit-content;
+  margin-top: 4px;
+  padding: 0 0 0 8px;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-controls {
+  display: grid;
+  gap: 8px;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-controls .automation-row-actions { justify-content: flex-start; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-controls .automation-row-error { margin: 0; }
+@media (max-width: 560px) {
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-compact-header .automation-title { font-size: 24px; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-heading { align-items: center; gap: 8px; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-schedule-row { padding-block: 6px; gap: 4px; }
 }
 [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-subnav-tab {
   box-sizing: border-box;
@@ -1229,16 +1700,110 @@ const AUTOMATION_ROUTE_STYLES = `
   gap: 12px;
   margin: 4px 0 16px;
 }
-[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-list-toolbar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 16px 10px;
-  margin-bottom: 28px;
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header {
+  display: grid; grid-template-columns: minmax(0, 1fr) 4rem max-content; align-items: center; gap: 6px 12px;
+  margin-bottom: 12px;
 }
-[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-list-toolbar .automation-chips { margin: 0; }
-[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-list-toolbar .automation-section-actions,
-[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-list-adds { display: contents; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header .automation-title {
+  grid-area: 1 / 1; font-size: clamp(22px, 2.2vw, 28px);
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header .automation-subnav { grid-area: 2 / 1 / 3 / 3; margin: 0; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header .automation-lock-banner {
+  grid-column: 1 / -1; margin: 0;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-actions,
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-row-actions {
+  display: flex; gap: 6px; align-items: center; justify-content: end;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-actions { grid-area: 1 / 2 / 2 / 4; flex-wrap: wrap; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] :is(.automation-overview-actions, .automation-overview-row-actions) .automation-button {
+  box-sizing: border-box; min-height: var(--wc-control-h, 40px); border-radius: var(--wc-radius, 9px);
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] a.automation-overview-history {
+  grid-area: 2 / 3; gap: 5px; padding-inline: 4px; font-weight: 600; white-space: nowrap;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-toolbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 12px;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-toolbar :is(.automation-chips, .automation-chips-row) { margin: 0; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-filter {
+  display: flex; align-items: center; flex: 1 1 14rem; gap: 8px; min-width: 0; max-width: 22rem;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-filter > .ref-picker { flex: 1; min-width: 0; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-filter .ref-picker-input { min-height: var(--wc-control-h, 40px); }
+[${AUTOMATION_ROUTE_HOST_ATTR}] [${AUTOMATION_OVERVIEW_MENU_ATTR}] { position: relative; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] [${AUTOMATION_OVERVIEW_MENU_ATTR}] > summary {
+  display: flex; align-items: center; justify-content: center; gap: 6px; list-style: none; font-weight: 600;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] [${AUTOMATION_OVERVIEW_MENU_ATTR}] > summary::-webkit-details-marker { display: none; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] [${AUTOMATION_OVERVIEW_MENU_ATTR}] > summary:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-actions summary::after {
+  content: ''; border: solid currentColor; border-width: 0 1px 1px 0; width: 5px; height: 5px;
+  transform: translateY(-1px) rotate(45deg);
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-row-actions summary {
+  min-width: var(--wc-control-h, 40px); font-size: 17px; line-height: 1;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-menu-items {
+  box-sizing: border-box; position: absolute; inset-block-start: calc(100% + 4px); inset-inline-end: 0;
+  z-index: 8; display: grid; gap: 2px; min-width: 10.5rem; width: max-content; max-width: calc(100vw - 32px);
+  padding: 5px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); background: var(--surface);
+  box-shadow: var(--wc-shadow-panel, 0 10px 24px #0002);
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] [data-automation-menu-above] > .automation-menu-items {
+  inset-block: auto calc(100% + 4px);
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-menu-items > :is(a, button) {
+  display: flex; align-items: center; justify-content: start; padding: 6px 9px; border-color: transparent;
+  border-radius: 5px; background: transparent; text-align: start; color: var(--fg);
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-menu-items > :is(a, button):hover { background: var(--surface-subtle, var(--accent-weak)); }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-menu-items > .automation-button--danger { color: var(--danger); }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-creation { display: grid; gap: 8px; margin-bottom: 12px; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-creation > .automation-section-actions { display: contents; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-create-heading {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-recipe > .automation-list > .automation-overview-rule,
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-dish-rows > .automation-overview-rule {
+  grid-template-columns: minmax(0, 1fr) auto; padding: 8px 0; border-width: 1px 0 0; align-items: center;
+}
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-rule .automation-row-detail,
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-rule .automation-row-meta { margin-top: 3px; }
+[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-row-title [${AUTOMATION_ROUTE_STATE_ATTR}] {
+  padding: 0 7px; border: 1px solid var(--border); border-radius: 999px; font-size: 11px; font-weight: 500;
+}
+@media (min-width: 1000px) and (hover: hover) and (pointer: fine) {
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-actions { grid-area: 1 / 4; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] a.automation-overview-history { grid-area: 1 / 3; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header .automation-subnav { grid-area: 1 / 2; justify-self: start; }
+}
+@media (max-width: 680px), (pointer: coarse) {
+  [${AUTOMATION_ROUTE_HOST_ATTR}] :is(.automation-overview-actions, .automation-overview-row-actions) .automation-button,
+  [${AUTOMATION_ROUTE_HOST_ATTR}] a.automation-overview-history,
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-filter .ref-picker-input,
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-toolbar a.automation-chip--link { min-height: 44px; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header .automation-subnav-tab { min-width: 44px; min-height: 44px; padding-inline: 4px; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-row-actions summary { min-width: 44px; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-filter { flex-basis: 100%; max-width: none; }
+}
+@media (max-width: 380px) {
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header { column-gap: 6px; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] a.automation-overview-history > [aria-hidden] { display: none; }
+}
+@media (max-width: 340px) {
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header { grid-template-columns: minmax(0, 1fr) auto; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header .automation-title { grid-column: 1 / -1; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-actions { grid-area: 2 / 2; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] a.automation-overview-history { grid-area: 2 / 1; justify-self: start; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-overview-header .automation-subnav { grid-area: 3 / 1 / 4 / -1; }
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-dish-line,
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-recipe > .automation-list > .automation-overview-rule,
+  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-dish-rows > .automation-overview-rule { grid-template-columns: minmax(0, 1fr); }
+}
 [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-create-surface {
   box-sizing: border-box;
   grid-column: 1 / -1;
@@ -1254,14 +1819,6 @@ const AUTOMATION_ROUTE_STYLES = `
 [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-create-description { margin: 0 0 20px; font-size: 13px; color: var(--fg-muted); line-height: 1.6; }
 [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-create-surface [data-prompt-schedules] { margin-top: 24px; }
 [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-create-surface .prompt-schedule-toolbar { margin-bottom: 0; }
-[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-group-heading { margin: 0 0 14px; font-size: 17px; font-weight: 650; letter-spacing: -.02em; }
-[${AUTOMATION_ROUTE_HOST_ATTR}] .automation-header-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: end;
-  gap: 8px;
-  grid-area: 1 / 3;
-}
 [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-rule-workspace {
   --automation-pane-height: clamp(16rem, calc(100dvh - var(--wc-header-height, 64px) - var(--wc-connection-banner-h, 0px) - 14rem), 48rem);
   display: grid;
@@ -1349,6 +1906,19 @@ const AUTOMATION_ROUTE_STYLES = `
 }
 .automation-rule-workspace .automation-rule-select:focus-visible { outline-offset: -2px; }
 [${SCHEDULE_WORKSPACE_ATTR}] .automation-rule-select { gap: 3px; padding-block: 8px; line-height: 1.35; }
+[${SCHEDULE_WORKSPACE_ATTR}] .automation-rule-select .automation-rule-summary {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+  font-weight: 600;
+}
+[${SCHEDULE_WORKSPACE_ATTR}] > [${AUTOMATION_ROUTE_SECTION_ATTR}] > .automation-schedule-filter { margin: 0; }
+[${SCHEDULE_WORKSPACE_ATTR}] > [${AUTOMATION_ROUTE_SECTION_ATTR}] > .automation-list {
+  max-height: calc(var(--automation-pane-height) - 7rem);
+}
+[${SCHEDULE_WORKSPACE_ATTR}] .automation-rule-inspector > [data-recued-one-off-reschedule] {
+  padding: 12px 16px;
+}
 .automation-rule-workspace .automation-rule-index-heading {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -1487,8 +2057,6 @@ const AUTOMATION_ROUTE_STYLES = `
 @media (max-width: 680px) {
   [${AUTOMATION_ROUTE_HOST_ATTR}] { padding: 20px 16px 32px; }
   [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-header { flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
-  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-list-toolbar { grid-template-columns: repeat(2,minmax(0,1fr)); }
-  [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-list-toolbar .automation-chips { grid-column: 1/-1; }
   [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-create-surface { padding: 18px 16px; }
   [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-filter > .ref-picker { min-width: 0; }
 }
@@ -1539,10 +2107,12 @@ const formatDateTime = (ts: number | null | undefined): string => {
 /** A one-shot's cron expression is only a storage compatibility detail. The
  * owner scheduled one instant, so render that intent instead of presenting it
  * as a recurring cron rule. Returns trusted markup with every value escaped. */
-const scheduleCadence = (schedule: ServerSchedule): string =>
-  schedule.mode === 'one_shot'
-    ? `Once — ${e(formatDateTime(schedule.run_at))}`
-    : `${e(describeCron(schedule.cron_expression))} <code>${e(schedule.cron_expression)}</code>`;
+const scheduleCadence = (schedule: ServerSchedule, showExpression = true): string => {
+  if (schedule.mode === 'one_shot') return `Once — ${e(formatDateTime(schedule.run_at))}`;
+  const cadence = e(describeCron(schedule.cron_expression));
+  return !showExpression || readMonthlyWorkingDay(schedule.cron_expression.trim().split(/\s+/))
+    ? cadence : `${cadence} <code>${e(schedule.cron_expression)}</code>`;
+};
 
 const formatInterval = (ms: number): string => {
   if (ms < 1000) return `${ms}ms`;
@@ -1558,10 +2128,12 @@ const recipeHref = (recipe_id: string): string =>
 const SECTION_LABEL: Record<AutomationSectionToken, string> = {
   all: 'Overview',
   'coming-up': 'Coming up',
+  done: 'Done',
   'auto-run': 'Auto-run',
   triggers: 'Triggers',
   schedules: 'Schedules',
   dishes: 'Dishes',
+  workflows: 'Workflows',
 };
 
 /** D-266 adds `'waiting'`: armed, not paused, and holding for an answer
@@ -1615,6 +2187,7 @@ const renderRow = (args: {
   stateLabel: string;
   detail: string;
   meta: string[];
+  scheduleNextRun?: string;
   error?: string | null;
   /** Omit BOTH toggle fields to render a toggle-less row (push-source
    *  rows: their enablement lives at their own config boundary, not
@@ -1632,6 +2205,7 @@ const renderRow = (args: {
   /** R21 — extra pre-built HTML after the meta/error lines (the trigger
    *  rows' inline backing-poll status). Caller-escaped. */
   extra?: string;
+  overviewLabel?: string;
   busy: boolean;
   busyVerb: string | undefined;
   confirmingDelete: boolean;
@@ -1660,20 +2234,8 @@ const renderRow = (args: {
   const confirmDeleteLabel = args.busyVerb === 'delete-confirm'
     ? 'Removing…'
     : 'Confirm remove';
-  return `
-    <li ${AUTOMATION_ROUTE_ROW_ATTR}="${e(`${args.section}:${args.rule_id}`)}" data-armed="${args.armed}">
-      <div>
-        <p class="automation-row-title">${title}</p>
-        <div class="automation-row-detail">${args.detail}</div>
-        <div class="automation-row-meta">
-          <span ${AUTOMATION_ROUTE_STATE_ATTR} data-armed="${args.armed}">${e(args.stateLabel)}</span>
-          ${args.preapproval ? preapprovalBadge(args.preapproval.execution_status) : ''}
-          ${metaSpans}
-        </div>
-        ${args.error ? `<div class="automation-row-meta"><span class="automation-row-error">${e(args.error)}</span></div>` : ''}
-        ${args.extra ?? ''}
-      </div>
-      <div class="automation-row-actions">
+  const status = `<span ${AUTOMATION_ROUTE_STATE_ATTR} data-armed="${args.armed}">${e(args.stateLabel)}</span>`;
+  const controls = `
         ${args.toggleLabel !== undefined
           ? `<button type="button" class="automation-button"
           aria-label="${actionName(toggleLabel ?? args.toggleLabel)}"
@@ -1700,14 +2262,37 @@ const renderRow = (args: {
                 aria-label="${actionName('Remove')}"
                 ${ACTION_ATTR}="delete:${e(args.section)}"
                 ${ROW_ID_ATTR}="${e(args.rule_id)}">Remove</button>`
-          : ''}
-        ${args.canDetail
-          ? `<button type="button" class="automation-button"
-              aria-label="${actionName('Details')}"
-              ${ACTION_ATTR}="detail:${e(args.section)}"
-              ${ROW_ID_ATTR}="${e(args.rule_id)}">Details</button>`
-          : ''}
+          : ''}`.trim();
+  const details = args.canDetail
+    ? `<button type="button" class="automation-button"
+        aria-label="${actionName('Details')}"
+        ${ACTION_ATTR}="detail:${e(args.section)}"
+        ${ROW_ID_ATTR}="${e(args.rule_id)}">Details</button>`
+    : '';
+  return `
+    <li ${AUTOMATION_ROUTE_ROW_ATTR}="${e(`${args.section}:${args.rule_id}`)}" data-armed="${args.armed}"
+      ${args.overviewLabel ? 'class="automation-overview-rule"'
+        : args.scheduleNextRun !== undefined ? 'class="automation-schedule-row"' : ''}>
+      <div>
+        ${args.overviewLabel
+          ? `<p class="automation-overview-row-title"><strong>${e(args.overviewLabel)}</strong> ${status}</p>`
+          : `<p class="automation-row-title">${title}${args.scheduleNextRun !== undefined ? status : ''}</p>`}
+        ${args.scheduleNextRun === undefined ? `<div class="automation-row-detail">${args.detail}</div>` : ''}
+        <div class="automation-row-meta">
+          ${args.scheduleNextRun !== undefined
+            ? `<span class="automation-schedule-next">${e(args.scheduleNextRun)}</span><span>${args.detail}</span>`
+            : args.overviewLabel ? '' : status}
+          ${args.preapproval ? preapprovalBadge(args.preapproval.execution_status) : ''}
+          ${metaSpans}
+        </div>
+        ${args.error ? `<div class="automation-row-meta"><span class="automation-row-error">${e(args.error)}</span></div>` : ''}
+        ${args.extra ?? ''}
       </div>
+      ${args.overviewLabel
+        ? `<div class="automation-overview-row-actions">${details}${renderOverviewMenu(
+            `rule:${args.section}:${args.rule_id}`, `Actions for ${args.title} (${args.rule_id})`, controls, 'row',
+          )}</div>`
+        : `<div class="automation-row-actions">${args.scheduleNextRun === undefined ? controls + details : details + controls}</div>`}
     </li>
   `;
 };
@@ -1728,6 +2313,7 @@ const renderSection = (args: {
   /** R21 — pre-built section-action HTML (the Add affordance). */
   actions?: string;
   filters?: string;
+  scheduleToolbar?: string;
 }): string => {
   let body: string;
   if (args.error !== undefined) {
@@ -1754,9 +2340,16 @@ const renderSection = (args: {
   const mutationLine = args.mutationError !== undefined
     ? `<p ${AUTOMATION_ROUTE_ERROR_ATTR}="${args.section}:mutation" role="alert">${e(args.mutationError)}</p>`
     : '';
+  const title = `<h2 class="automation-section-title"${args.hint === undefined ? ' tabindex="-1"' : ''}>${e(args.title)}</h2>`;
+  const count = args.error === undefined && (!args.loading || args.rows.length > 0)
+    ? `<span class="automation-schedule-count">${args.rows.length}</span>` : '';
   return `
     <section ${AUTOMATION_ROUTE_SECTION_ATTR}="${args.section}">
-      <h2 class="automation-section-title"${args.hint === undefined ? ' tabindex="-1"' : ''}>${e(args.title)}</h2>
+      ${args.scheduleToolbar === undefined ? title : `
+        <header class="automation-schedules-toolbar">
+          <div class="automation-schedules-title">${title}${count}</div>
+          ${args.scheduleToolbar ? `<div class="automation-row-actions">${args.scheduleToolbar}</div>` : ''}
+        </header>`}
       ${args.hint === undefined ? '' : `<p class="automation-section-hint">${e(args.hint)}</p>`}
       ${args.actions ?? ''}
       ${args.filters ?? ''}
@@ -1773,6 +2366,14 @@ const targetWithAction = (ev: Event): HTMLElement | null => {
   return target?.closest?.(`[${ACTION_ATTR}]`) as HTMLElement | null;
 };
 
+/** D-410 ruling 22, step 3b — who let a run's held actions through, under its History row; nothing when no decision
+ *  was kept (most runs hold nothing), or from a server before step 3b. */
+const runDecisionLine = (run: DishRunRow): string => {
+  const words = run.decisions !== undefined ? runDecisionWords(run.decisions) : undefined;
+  return words === undefined ? ''
+    : `<div class="automation-row-meta" ${DISH_RUN_DECISIONS_ATTR}="${e(run.run_id)}"><span>${e(words)}</span></div>`;
+};
+
 export const bootstrapAutomationRoute = (
   opts: BootstrapAutomationRouteOptions,
 ): AutomationRoute => {
@@ -1786,7 +2387,21 @@ export const bootstrapAutomationRoute = (
   const desktopMedia = view?.matchMedia?.(AUTOMATION_DESKTOP_MEDIA);
   const listMemory = opts.promptListMemory?.value;
   const promptReturn = !opts.initialPromptId && listMemory && listMemory.returnHash === view?.location.hash ? listMemory : undefined;
-  const historyOwner = automationHistoryOwner(opts.schedulesListCaller ?? opts.root);
+  const navigationOwner = opts.schedulesListCaller ?? opts.root;
+  const historyOwner = automationHistoryOwner(navigationOwner);
+  const doneVisit = doneVisits.get(navigationOwner);
+  const doneReturn = doneVisit && opts.initialSection === 'done' && !opts.initialDetailId
+    && view?.location.hash === doneVisit.listHash && view.history.state?.recuedAutomationDoneList === doneVisit.key
+    ? doneVisit : undefined;
+  const doneReviewReturn = doneVisit && opts.initialSection === 'workflows' && opts.initialDetailId
+    && view?.location.hash === doneVisit.destinationHash && view.history.state?.recuedAutomationDoneReview === doneVisit.key
+    ? doneVisit : undefined;
+  const workflowListVisit = workflowListVisits.get(navigationOwner);
+  const ownedWorkflowListVisit = workflowListVisit && view?.history.state?.recuedAutomationWorkflowList === workflowListVisit.key
+    ? workflowListVisit : undefined;
+  const workflowListReturn = view?.location.hash === ownedWorkflowListVisit?.listHash ? ownedWorkflowListVisit : undefined;
+  let pendingWorkflowListReturn = workflowListReturn;
+  let openingWorkflowFromList: WorkflowListVisit | undefined;
   const historyReturn: AutomationRuleReturn | undefined = view?.history?.state?.recuedAutomationRuleReturn;
   const ruleReturn = !opts.initialPromptId && !opts.initialPromptDraft && !promptReturn
     && historyReturn?.owner === historyOwner
@@ -1807,6 +2422,13 @@ export const bootstrapAutomationRoute = (
       RefPicker.REF_PICKER_STYLES,
       BY_RECIPE_STYLES,
       TRIGGER_PREAPPROVAL_PANEL_STYLES,
+      AI_AUTOMATION_LOG_STYLES,
+      AI_AUTOMATION_WHAT_STYLES,
+      AI_AUTOMATION_LEARNED_STYLES,
+      AI_AUTOMATION_SETTINGS_STYLES,
+      DONE_VIEW_STYLES,
+      STALLED_VIEW_STYLES,
+      WORKFLOW_VIEW_STYLES,
     ].join('\n');
     doc.head.appendChild(style);
   }
@@ -1823,7 +2445,7 @@ export const bootstrapAutomationRoute = (
     if (result) lastAlarm = result;
     keptAlarm = Boolean(keptId);
     addPickerFor = null; scheduleCreateKind = null; render();
-    if (ownsFocus) routeRoot.querySelector<HTMLElement>(`[${AUTOMATION_ROUTE_ADD_ATTR}="schedules"]`)?.focus();
+    if (ownsFocus) addFocusTarget('schedules')?.focus();
   };
   const alarmHost = doc.createElement('div');
   const alarmForm = opts.rehearsalCall ? mountAlarmScheduleForm({ host: alarmHost,
@@ -1856,6 +2478,9 @@ export const bootstrapAutomationRoute = (
   promptPanel?.setSession();
 
   let schedules: ReadonlyArray<ServerSchedule> = [];
+  let mailboxSyncAvailable = false;
+  let workingDaySchedulesAvailable = false;
+  let workingDayCalendars: import('@recued/contracts').WorkingDayCalendar[] | undefined;
   // D-266 — the missed-run card. Null until read (or when the host has
   // not wired the caller); the report itself is recomputed server-side,
   // so this is a cache of a read and never a source of truth.
@@ -1880,7 +2505,7 @@ export const bootstrapAutomationRoute = (
   // is keyed by dish_id and a dish that has NEVER run is simply absent
   // (never present-with-nulls), so "unknown" and "never run" stay the
   // same rendering rather than becoming a false failure.
-  let dishes: ReadonlyArray<Dish> = [];
+  let dishes: ReadonlyArray<DishListRow> = [];
   let dishLastRuns: Readonly<Record<string, DishLastRun>> = {};
   /** D-319 §5.4 — the one list's filter (On / Off / Needs you / Failing), or
    *  none; the recipes being switched on; and the section a rule's Details
@@ -1889,6 +2514,63 @@ export const bootstrapAutomationRoute = (
     ? promptReturn.chipFilter
     : ruleReturn?.chipFilter ?? null;
   let switchOnBusy = new Set<string>();
+  /** D-410 slice 4a — where an AI automation's AI may run: not read yet (`null`), being read, read, or unreadable. */
+  let aiModels: ReadonlyArray<AiAutomationModelChoice> | 'reading' | 'unavailable' | null = null;
+  /** D-410 slice 4a — the one AI automation panel open (switch over or switch back; slice 10, part 4: Switch Auto on
+   *  or Turn off Auto), by its dish. */
+  let aiOpen: { readonly dish_id: string; readonly open: AiAutomationOpen } | null = null;
+  /** Each switch-back warning's read (and each Auto review's), so a late answer for a panel closed or reopened meanwhile
+   *  is dropped. */
+  let aiOpenSeq = 0;
+  /** D-410 part 5b, step 4 — a CRM picked for a dish's leads and not saved, until the owner says whether it emails new
+   *  leads; and a discount limit typed that is not one, as typed. One of each, by its dish. */
+  let aiLeadCrmPick: { readonly dish_id: string; readonly create: string; readonly emails: boolean | null } | null = null;
+  /** D-410 part 5c, step 4a — an app picked for a Booking automation's bookings, not yet saved; and what each app can
+   *  book, read once per dish and app while the page is open. */
+  let aiBookingPick: { readonly dish_id: string; readonly app: BookingFreeTimeReader } | null = null;
+  let aiInterviewPick: { readonly dish_id: string; readonly app: BookingFreeTimeReader } | null = null;
+  const aiBookingTypes = new Map<string, 'reading' | AiAutomationBookingTypes>();
+  const ensureBookingTypes = (dish_id: string, app: BookingFreeTimeReader): void => {
+    const key = `${dish_id}\n${app}`;
+    if (opts.aiAutomationBookingTypesCaller === undefined || aiBookingTypes.has(key)) return;
+    aiBookingTypes.set(key, 'reading');
+    void opts.aiAutomationBookingTypesCaller({ automation_id: dish_id, app }).then((types) => {
+      aiBookingTypes.set(key, types);
+    }, () => {
+      aiBookingTypes.set(key, { app, unavailable: AI_AUTOMATION_BOOKING_TYPES_WORDS.unreadable(BOOKING_APP_NAMES[app]) });
+    }).finally(() => render());
+  };
+  /** D-410 slice 12b, its fourth part — the mailboxes each automation's invoice reminders may go from, read once per dish
+   *  for each read of the page's triggers (which every write reads again): the mailboxes it reads follow its triggers. */
+  const aiReminderMailboxes = new Map<string, 'reading' | 'unavailable' | AiAutomationReminderMailboxes>();
+  const ensureReminderMailboxes = (dish_id: string): void => {
+    if (opts.aiAutomationReminderMailboxesCaller === undefined || aiReminderMailboxes.has(dish_id)) return;
+    aiReminderMailboxes.set(dish_id, 'reading');
+    void opts.aiAutomationReminderMailboxesCaller({ automation_id: dish_id }).then((read) => {
+      if (aiReminderMailboxes.get(dish_id) === 'reading') aiReminderMailboxes.set(dish_id, read);
+    }, () => {
+      if (aiReminderMailboxes.get(dish_id) === 'reading') aiReminderMailboxes.set(dish_id, 'unavailable');
+    }).finally(() => { if (!disposed) render(); });
+  };
+  let aiDiscountTyped: { readonly dish_id: string; readonly typed: string } | null = null;
+  /** D-410 part 5e, step 1 — each automation's prices block, by dish: its form, what is typed, what is under way; and
+   *  the owner's recipes a price may come from, read again as a form opens. */
+  const aiPrice = new Map<string, AiAutomationPriceView>();
+  let aiPriceRecipes: AiAutomationPriceView['recipes'];
+  /** …and the button to take the focus once it is drawn: Change (or Choose), as the form closes or the recipe goes. */
+  let aiButtonFocusRequest: { readonly action: string; readonly dish_id: string; readonly held: number } | null = null;
+  /** …and a control of the block to move the owner to once it is drawn: where its leads go, after its question's Save or
+   *  Cancel, whose buttons go with the question. */
+  let aiFocusRequest: AiControl | null = null;
+  /** The list being drawn: what the discount limit's box dispatches meanwhile is the drawing's, never the owner's. */
+  let drawing = false;
+  /** A press under way, anywhere: a discount limit it takes the owner from is sent once it is over (`afterPress`), as
+   *  the page drawn again under the pointer would lose its click. A context menu ends it: no click follows one, and
+   *  Chrome on a Mac opens it on the press, whose end the page then never hears. */
+  let pressing = false;
+  let afterPress: (() => void) | null = null;
+  /** The discount limit left while its dish was being written, by dish: sent once that is done. */
+  const aiDiscountAfterWrite = new Map<string, string>();
   let detailReturnSection: AutomationSectionToken | null =
     opts.initialDetailId ? ruleReturn?.section ?? null : null;
   /** False until a `dishes.list` caller has actually answered — an absent
@@ -1901,6 +2583,24 @@ export const bootstrapAutomationRoute = (
   /** D-215 slice 5 — the open dish detail's history and read lifecycle.
    *  Every result is keyed both by dish and request identity: closing and
    *  reopening the SAME dish must not let an older request win. */
+  /** D-410 ruling 22, step 3c — Done's pages, newest first, and the colleagues' waits the overview counts. */
+  let done: DoneViewState = { pages: doneReturn?.pages ?? [], loading: false, error: doneReturn?.error ?? null };
+  const expandedDoneWorkflows = new Set(doneReturn?.expanded);
+  let pendingDoneReview: DoneVisit | undefined;
+  let doneRequest = 0;
+  let waitingOnOthers: number | null = null;
+  /** D-410 ruling 23, step 23c — Needs you's stalled workflows, as last read. */
+  let stalled: StalledViewState = { workflows: [], quiet_after_hours: 24, closing: new Set(), savingQuiet: false, error: null };
+  let stalledRequest = 0;
+  /** D-410 ruling 23, step 23e — the workflow whose page is open, as last read, and the records' open workflows. */
+  let workflowPage: { workflow_id: string; state: WorkflowPageState } | null = null;
+  let workflowRequest = 0;
+  let workflowList: WorkflowListState = { workflows: null, error: null };
+  let workflowListRequest = 0;
+  /** D-410 ruling 23, step 23e — a dish's workflow choice on its way, or the error its save left. */
+  let dishEntry: { dish_id: string; saving: boolean; error: string | null } | null = null;
+  /** A page opened at its address takes the focus once it is read. */
+  let focusWorkflowOnLoad = opts.initialSection === 'workflows' && (opts.initialDetailId ?? '') !== '';
   let dishHistory: { dish_id: string; runs: DishRunRow[] } | null = null;
   let dishHistoryError: { dish_id: string; message: string } | null = null;
   let dishHistoryRequest: { dish_id: string; seq: number } | null = null;
@@ -1916,6 +2616,32 @@ export const bootstrapAutomationRoute = (
     && opts.initialDetailId.length > 0
       ? opts.initialDetailId
       : null;
+  const openedWorkflowFromDone = (): boolean => doneReviewReturn !== undefined && activeSection === 'workflows'
+    && view?.location.hash === doneReviewReturn.destinationHash;
+  const openedWorkflowFromList = (): boolean => ownedWorkflowListVisit !== undefined && activeSection === 'workflows'
+    && view?.location.hash === ownedWorkflowListVisit.destinationHash;
+  const showsOverview = (): boolean => activeSection === 'all' && detailId === null && !opts.initialPromptId;
+  const showsCreateSection = (section: AutomationCreateSectionToken): boolean =>
+    activeSection === section || (showsOverview() && section !== 'dishes');
+  const openOverviewMenu = (): HTMLDetailsElement | null | undefined =>
+    routeRoot.querySelector?.<HTMLDetailsElement>(`[${AUTOMATION_OVERVIEW_MENU_ATTR}][open]`);
+  const placeOverviewMenu = (): void => {
+    const menu = openOverviewMenu();
+    const items = menu?.querySelector<HTMLElement>('.automation-menu-items');
+    if (!menu || !items || !view) return;
+    const anchor = menu.getBoundingClientRect();
+    const clip = opts.root.getBoundingClientRect();
+    const below = Math.min(view.innerHeight, clip.bottom) - anchor.bottom;
+    const above = anchor.top - Math.max(0, clip.top);
+    menu.toggleAttribute('data-automation-menu-above', below < items.offsetHeight + 4 && above > below);
+  };
+  const onOverviewMenuToggle = (event: Event): void => {
+    if ((event.target as Element | null)?.hasAttribute?.(AUTOMATION_OVERVIEW_MENU_ATTR)) placeOverviewMenu();
+  };
+  const addFocusTarget = (section: AutomationCreateSectionToken): HTMLElement | null | undefined =>
+    routeRoot.querySelector?.<HTMLElement>(showsOverview()
+      ? `[${AUTOMATION_OVERVIEW_MENU_ATTR}="add"] > summary`
+      : `[${AUTOMATION_ROUTE_ADD_ATTR}="${section}"]`);
   // A detail opened from a desktop workspace owns that list's history entry.
   // Direct links and details opened from Overview keep the full rule page.
   let workspaceVisit = detailId !== null && ruleReturn?.workspacePosition ? ruleReturn : undefined;
@@ -1993,9 +2719,11 @@ export const bootstrapAutomationRoute = (
   // recipe-filter combobox. Null = the full cross-pack view; a recipe id
   // narrows the recipe-bound sections and hides the global push-source
   // section. The deep-link seeds it; the picker mutates it in-memory.
-  let recipeFilter: string | null = ruleReturn
-    ? ruleReturn.recipeFilter
-    : opts.initialRecipeFilter || null;
+  const listReturn = doneReturn ?? workflowListReturn;
+  let recipeFilter: string | null = listReturn ? listReturn.recipe
+    : ruleReturn ? ruleReturn.recipeFilter
+      : opts.initialRecipeFilter || null;
+  let workflowStatusFilter = workflowListReturn?.status ?? 'all';
   let recipePicker: RefPicker.RefPickerHandle | null = null;
   // One-shot guard: resolve a deep-link filter's label (id→name) into the
   // picker exactly once, the first time recipe names load. Re-syncing on
@@ -2015,13 +2743,62 @@ export const bootstrapAutomationRoute = (
   // elsewhere while the read is in flight cancels that ownership.
   let pendingRetryFocus: AutomationSectionToken | null = null;
   const rehearsalPanels = new Map<string, { host: HTMLDetailsElement; panel: ReturnType<typeof mountAutomationRehearsalPanel> | null }>();
+  let tracePanel: { id: string; host: HTMLDetailsElement; panel: ReturnType<typeof mountAutomationTracePanel> | null } | null = null;
+  let dealPausesPanel: { id: string; host: HTMLDetailsElement; panel?: ReturnType<typeof mountAutomationDealPausesPanel> } | undefined;
   const localWritePanels = new Map<string, { host: HTMLDetailsElement; panel: ReturnType<typeof mountScheduledLocalWritesPanel> | null }>();
+  let aiCallsPanel: { id: string; host: HTMLElement; panel: ReturnType<typeof mountScheduleAiCallsPanel> } | null = null;
+  /** D-410 slice 4b — the open dish's AI automation log. Made when its page opens (which starts its read), placed by each
+   *  repaint, and gone once the page shows another. */
+  let aiLogPanel: AiAutomationLogPanel | null = null;
+  /** D-410 slice 4b — the open dish's What it does: made when its page opens, placed by each repaint, read again when
+   *  its dish's settings or triggers change, and gone once the page shows another. `said`: the dish and its triggers as
+   *  last read. */
+  let aiWhatPanel: { panel: AiAutomationWhatPanel; said: string } | null = null;
+  /** D-410 slice 7, part 3 — the open dish's learned rules: made when its page opens, as its log is, placed by each
+   *  repaint, and gone once the page shows another. */
+  let aiLearnedPanel: AiAutomationLearnedPanel | null = null;
+  /** D-410 slice 9 (ruling 27) — the open dish's own settings: made when its page shows a dish that keeps an AI
+   *  automation's settings, told of each change to them, and gone once the page shows another. */
+  let aiSettingsPanel: AiAutomationSettingsPanel | null = null;
+  /** A link to its settings moves the owner to them once they show, unless they have moved first. */
+  let pendingAiSettingsFocus = opts.initialDetailPart === 'settings' && opts.initialSection === 'dishes'
+    && opts.initialDetailId !== undefined && opts.initialDetailId.length > 0;
+  /** A link to the log moves the owner to it once it shows, unless they have moved first. */
+  let pendingAiLogFocus = opts.initialDetailPart === 'log' && opts.initialSection === 'dishes'
+    && opts.initialDetailId !== undefined && opts.initialDetailId.length > 0;
+  /** D-410 slice 10 — a digest's link: the log first made for its dish shows what the digest counted. */
+  let pendingAiLogCounted = pendingAiLogFocus ? opts.initialLogCounted : undefined;
   // D-341 slice B2b — what a schedule or an event trigger may make its recipe do without asking.
   const preapprovalPanels = new Map<string, { host: HTMLDetailsElement; panel: TriggerPreapprovalPanelMount | null }>();
   // Hidden on a server from before pre-approvals, asked once for the route.
   let preapprovalSupport: TriggerPreapprovalSupport | null = null;
+  let mailboxSyncEditor: ReturnType<typeof openScheduleMailboxSyncEditor> | null = null;
+  let closureCalendarsDialog: ReturnType<typeof openClosureCalendarsDialog> | null = null;
   let oneOffEditor: { id: string; host: HTMLElement; panel: ReturnType<typeof mountOneOffReschedule> } | null = null;
+  let scheduleSkipPanel: { id: string; host: HTMLElement; panel: ReturnType<typeof mountScheduleSkipControls> } | null = null;
+  let schedulePausePanel: { id: string; host: HTMLElement; panel: ReturnType<typeof mountSchedulePauseControls> } | null = null;
+  let schedulePauseTimer: ReturnType<typeof setTimeout> | undefined;
+  const watchSchedulePauseDeadline = (): void => {
+    clearTimeout(schedulePauseTimer);
+    const now = (opts.now ?? Date.now)();
+    let next = Infinity;
+    for (const schedule of schedules) {
+      const until = schedule.timed_pause?.pending?.until_at;
+      if (until !== undefined && until > now) next = Math.min(next, until);
+    }
+    if (!Number.isFinite(next)) return;
+    schedulePauseTimer = setTimeout(() => {
+      if (disposed) return;
+      if ((opts.now ?? Date.now)() < next) watchSchedulePauseDeadline();
+      else void loadAll();
+    }, Math.min(next - now + 5, 2_147_000_000));
+  };
   let disposed = false;
+  const dishGroups = opts.dishGroups ? createDishGroupsDialog(
+    doc, opts.dishGroups,
+    () => { if (!disposed) void loadAll(); },
+    () => routeRoot.querySelector<HTMLButtonElement>('[data-automation-dish-groups]')?.focus(),
+  ) : null;
   let loadSeq = 0;
   let scheduleReadEpoch = 0;
   /** Rule ids with an in-flight mutation — their actions remain focusable but
@@ -2236,6 +3013,72 @@ export const bootstrapAutomationRoute = (
     return (match as HTMLElement | undefined) ?? null;
   };
 
+  /** D-410 part 5b, step 4 — the control of an AI automation's block that `el` is, if one: by its attribute and dish,
+   *  a box or a radio by its value too; a discount limit the owner has typed (its text no longer what it was drawn with)
+   *  with that text, where its caret was. The page draws its list again on every read (each reactive fire, so each email
+   *  an automation answers): the control keeps the focus through it, and the text being typed is not drawn over. */
+  const aiControlAt = (el: HTMLElement | null | undefined): AiControl | null => {
+    const attr = AI_CONTROL_ATTRS.find((name) => el?.hasAttribute?.(name) === true);
+    const dish_id = attr === undefined ? null : el?.getAttribute?.(attr) ?? null;
+    if (attr === undefined || dish_id === null) return null;
+    const input = el as HTMLInputElement;
+    const key = attr === AI_AUTOMATION_PRICE_FIELD_ATTR ? el?.getAttribute?.(AI_AUTOMATION_PRICE_KEY_ATTR) ?? null : null;
+    // D-410 part 5e, step 1 — a price field's text too: kept as typed, its caret is where the owner left it.
+    const text = (attr === AI_AUTOMATION_DISCOUNT_LIMIT_ATTR || (key !== null && input.tagName === 'INPUT'))
+      && typeof input.value === 'string';
+    const typed = text && (attr !== AI_AUTOMATION_DISCOUNT_LIMIT_ATTR || input.value !== input.defaultValue);
+    return {
+      attr, dish_id,
+      value: attr === AI_AUTOMATION_LEAD_NEED_ATTR || attr === AI_AUTOMATION_LEAD_EMAILS_ATTR ? el?.getAttribute?.('value') ?? null : null,
+      ...(key !== null ? { key } : {}),
+      ...(typed ? { text: { value: input.value, start: input.selectionStart ?? null, end: input.selectionEnd ?? null } } : {}),
+    };
+  };
+  /** …and the button of the block it is, by its action and dish: one drawn again, even while its dish is written,
+   *  which only marks it `aria-disabled`, keeps the focus. */
+  const aiButtonAt = (el: HTMLElement | null | undefined): { readonly action: string; readonly dish_id: string } | null => {
+    const action = el?.getAttribute?.(ACTION_ATTR) ?? null;
+    const dish_id = el?.getAttribute?.(ROW_ID_ATTR) ?? null;
+    return action !== null && dish_id !== null && (Object.values(AI_AUTOMATION_ACTIONS) as string[]).includes(action)
+      ? { action, dish_id } : null;
+  };
+  const findAiControl = (control: AiControl): HTMLElement | null => {
+    const candidates = routeRoot.querySelectorAll?.(`[${control.attr}]`);
+    if (candidates === undefined) return null;
+    const match = Array.from(candidates).find((candidate) => candidate.getAttribute(control.attr) === control.dish_id
+      && (control.value === null || candidate.getAttribute('value') === control.value)
+      && (control.key === undefined || candidate.getAttribute(AI_AUTOMATION_PRICE_KEY_ATTR) === control.key));
+    return (match as HTMLElement | undefined) ?? null;
+  };
+  /** Its control drawn again takes the focus unless it is disabled, and the text typed into it with its caret, as the
+   *  owner left them. True once focused. */
+  const keepAiControl = (control: AiControl): boolean => {
+    const el = findAiControl(control);
+    if (el === null) return false;
+    const input = el as HTMLInputElement;
+    // A box or a radio is disabled by its fieldset, which `disabled` does not say.
+    const disabled = typeof el.matches === 'function' ? el.matches(':disabled') : input.disabled === true;
+    if (!disabled) el.focus?.({ preventScroll: true });
+    if (control.key !== undefined && control.text !== undefined) {
+      // D-410 part 5e, step 1 — a price field is drawn from what was typed: only its caret goes back.
+      if (input.value !== control.text.value) input.value = control.text.value;
+      if (!disabled && control.text.start !== null && control.text.end !== null) {
+        input.setSelectionRange?.(control.text.start, control.text.end);
+      }
+      return !disabled;
+    }
+    // Text reading as the limit drawn is that limit, saved: the box shows it as the page writes it.
+    const drawn = readAiAutomationDiscountLimit(input.defaultValue ?? '');
+    const typed = control.text === undefined ? null : readAiAutomationDiscountLimit(control.text.value);
+    if (control.text !== undefined && (drawn === null || typed === null || drawn.limit !== typed.limit)) {
+      input.value = control.text.value;
+      if (!disabled && control.text.start !== null && control.text.end !== null) {
+        input.setSelectionRange?.(control.text.start, control.text.end);
+      }
+    }
+    return !disabled;
+  };
+
   /** Internal view controls bypass the shell's route-switch work tracker. If
    * one is activated while a row mutation owns the route, return focus to the
    * semantic owner instead of letting a tab/filter repaint hide it. */
@@ -2304,6 +3147,12 @@ export const bootstrapAutomationRoute = (
     for (const t of triggers) ids.add(t.recipe_id);
     for (const a of autoRun) ids.add(a.recipe_id);
     for (const w of watches) for (const id of w.subscriber_recipe_ids) ids.add(id);
+    if (activeSection === 'workflows') {
+      for (const entry of workflowList.workflows ?? []) {
+        const id = entry.last?.recipe_id;
+        if (id) ids.add(id);
+      }
+    }
     return [...ids]
       .map((id) => {
         const name = recipeNames.get(id);
@@ -2415,6 +3264,11 @@ export const bootstrapAutomationRoute = (
       }
       if (recipeEntriesRequest !== request) return;
       recipeEntriesRequest = null;
+      // D-410 slice 4b — a recipe read now can say the open dish is an AI automation's.
+      ensureAiLog();
+      ensureAiWhat();
+      ensureAiLearned();
+      ensureAiSettings();
       // Repaint an open Add disclosure, the Dishes section whose Config
       // affordances depend on recipe variable definitions, the one list
       // (what starts each dish; the recipes nobody switched on), and every
@@ -2423,6 +3277,7 @@ export const bootstrapAutomationRoute = (
       if (
         addPickerFor !== null
         || activeSection === 'dishes'
+        || (activeSection === 'schedules' && detailId !== null)
         || activeSection === 'all'
         || activeSection === 'coming-up'
         || activeSection === 'auto-run'
@@ -2471,6 +3326,7 @@ export const bootstrapAutomationRoute = (
   const openCreateModal = (
     entry: ServerRecipeListEntry,
     tab: 'schedule' | 'trigger',
+    workingDayScheduleId?: string,
   ): void => {
     openModal?.destroy();
     scheduleCreateKind = null;
@@ -2480,6 +3336,8 @@ export const bootstrapAutomationRoute = (
       recipe: entry,
       document: doc,
       initialTab: tab,
+      ...(opts.workingDaySchedulePreview ? { workingDaySchedulePreview: opts.workingDaySchedulePreview } : {}),
+      ...(workingDayScheduleId ? { initialWorkingDayScheduleId: workingDayScheduleId } : {}),
       // D-319 §5.4 — its Run tab runs (it said running was unavailable).
       ...(opts.recipeExecuteCaller !== undefined ? { execute: opts.recipeExecuteCaller } : {}),
       ...(opts.mailboxCallers !== undefined ? { mailboxes: opts.mailboxCallers } : {}),
@@ -2527,9 +3385,17 @@ export const bootstrapAutomationRoute = (
         openModal?.destroy();
         openModal = null;
         if (disposed) return;
-        pendingModalReturnFocus = returnSection;
-        // The modal mutates rules — re-list so the section reflects them.
-        void loadAll();
+        if (workingDayScheduleId) {
+          const interaction = routeInteractions;
+          void loadAll().then(() => {
+            if (!disposed && detailId === workingDayScheduleId && interaction === routeInteractions)
+              routeRoot.querySelector<HTMLElement>('[data-edit-working-day-schedule]')?.focus({ preventScroll: true });
+          });
+        } else {
+          pendingModalReturnFocus = returnSection;
+          // The modal mutates rules — re-list so the section reflects them.
+          void loadAll();
+        }
       },
     });
     openModal = handle;
@@ -2585,7 +3451,7 @@ export const bootstrapAutomationRoute = (
     scheduleLatenessMs(s.next_run_at, opts.now?.() ?? Date.now(), s.enabled);
   const scheduleState = (s: ServerSchedule): { armed: ArmedState; label: string } => {
     const waiting = waitingScheduleIds().has(s.schedule_id);
-    const selfStopped = !s.enabled && (s.consecutive_failures ?? 0) > 0;
+    const selfStopped = !s.timed_pause?.pending && !s.enabled && (s.consecutive_failures ?? 0) > 0;
     return {
       armed: waiting ? 'waiting' : s.enabled ? 'on' : selfStopped ? 'tripped' : 'off',
       label: waiting ? 'Waiting on you' : s.enabled ? 'On' : selfStopped ? 'Auto-disabled' : 'Paused',
@@ -2609,8 +3475,28 @@ export const bootstrapAutomationRoute = (
 
   // D-319 §5.4 — filtered by the state the row SHOWS. It tested `enabled`
   // before working out Waiting / Tripped, so "Waiting on you" matched no row.
+  const mailboxSyncSkipIsLatest = (schedule: ServerSchedule): boolean =>
+    schedule.last_status === 'skipped' && schedule.mailbox_sync_skip !== undefined
+    && (schedule.last_run_at === null || schedule.last_run_at < schedule.mailbox_sync_skip.at);
+
+  const mailboxSyncSkipReason = (skip: NonNullable<ServerSchedule['mailbox_sync_skip']>): string => {
+    switch (skip.reason) {
+      case 'mailbox_unavailable': return 'The mailbox is unavailable or has changed.';
+      case 'initial_sync': return 'The mailbox has yet to finish its first sync.';
+      case 'sync_unhealthy': return 'The mailbox sync needs attention.';
+      case 'sync_too_old': return 'The most recent mailbox sync was too old.';
+    }
+  };
+
   const scheduleRows = (): string[] =>
     scheduleItems().filter((item) => matchesStatus(item.armed)).map((item) => item.html);
+
+  const scheduleNextRun = (schedule: ServerSchedule): string => {
+    if (!schedule.enabled || schedule.next_run_at == null) return 'No next run';
+    const next = formatClientDateTime(schedule.next_run_at, { includeSeconds: false });
+    const lateBy = detailLateness(schedule);
+    return lateBy === null ? `Next run ${next}` : `Due ${next} · ${formatLateness(lateBy)}`;
+  };
 
   const scheduleItems = (): RuleItem[] =>
     schedules
@@ -2630,22 +3516,29 @@ export const bootstrapAutomationRoute = (
       // interval: there is no honest single one for a weekday or
       // alternating cron.
       const lateBy = scheduleLatenessMs(s.next_run_at, opts.now?.() ?? Date.now(), s.enabled);
+      const compact = activeSection === 'schedules';
+      const syncSkip = mailboxSyncSkipIsLatest(s);
       return { recipe_id: s.recipe_id, dish_id: s.dish_id ?? null, armed, html: renderRow({
         section: 'schedule',
+        ...(activeSection === 'all' ? { overviewLabel: 'Schedule' } : {}),
         rule_id: s.schedule_id,
         title: nameFor(s.recipe_id),
         titleHref: recipeHref(s.recipe_id),
         armed,
         stateLabel: label,
-        detail: `<span>${scheduleCadence(s)}</span>`,
-        meta: [
+        ...(compact ? { scheduleNextRun: scheduleNextRun(s) } : {}),
+        detail: compact
+          ? s.mode === 'one_shot' ? 'Runs once' : scheduleCadence(s, false)
+          : `<span>${scheduleCadence(s, activeSection !== 'all')}</span>`,
+        meta: compact ? syncSkip ? ['Last occurrence skipped for mailbox sync'] : [] : [
           // When a run is overdue, "next <future date>" is the one thing
           // the row must NOT say — it reads as healthy. Say what was due
           // and how late it is instead.
           lateBy === null
             ? `next ${s.enabled ? formatDateTime(s.next_run_at) : '—'}`
             : `due ${formatDateTime(s.next_run_at)} · ${formatLateness(lateBy)}`,
-          `last ${formatDateTime(s.last_run_at)}${s.last_status ? ` (${s.last_status})` : ''}`,
+          syncSkip ? 'Last occurrence skipped for mailbox sync'
+            : `last ${formatDateTime(s.last_run_at)}${s.last_status ? ` (${s.last_status})` : ''}`,
         ],
         error: s.last_error,
         toggleTo: !s.enabled,
@@ -2681,6 +3574,281 @@ export const bootstrapAutomationRoute = (
    *  `canConfigure` branch, so a recipe declaring no variables silently
    *  lost its Rename button — the two are independent and now read that
    *  way. */
+  const doneRows = () => routeRoot.querySelectorAll?.<HTMLElement>(`[${AUTOMATION_DONE_ATTR}] > li`) ?? [];
+  const doneHeading = () => routeRoot.querySelector?.<HTMLElement>(`[${AUTOMATION_DONE_HEADING_ATTR}]`);
+  const findDoneControl = (key: string): HTMLElement | undefined =>
+    Array.from(routeRoot.querySelectorAll?.<HTMLElement>(`[${AUTOMATION_DONE_CONTROL_ATTR}]`) ?? [])
+      .find(element => element.getAttribute(AUTOMATION_DONE_CONTROL_ATTR) === key);
+  /** Read the latest seven days or append the week before the earliest loaded page. */
+  const loadDone = (before?: number, focusOnRead = false): void => {
+    const caller = opts.executionDoneListCaller;
+    if (caller === undefined) {
+      done = { pages: [], loading: false, error: 'this page cannot read it here' };
+      return;
+    }
+    const seq = ++doneRequest;
+    const interaction = routeInteractions;
+    const previousRows = before === undefined ? 0 : doneRows().length;
+    done = before === undefined ? { pages: [], loading: true, error: null } : { ...done, loading: true, error: null };
+    void (async () => {
+      try {
+        const page = await caller(before !== undefined ? { before } : {});
+        if (disposed || seq !== doneRequest) return;
+        done = { pages: before === undefined ? [page] : [...done.pages, page], loading: false, error: null };
+      } catch (err) {
+        if (disposed || seq !== doneRequest) return;
+        done = {
+          ...done, loading: false,
+          error: (err as { code?: unknown } | null)?.code === 'unknown_method'
+            ? 'your Recued server is older than Done. Update it to see what finished.'
+            : messageForError(err),
+        };
+      }
+      if (activeSection !== 'done') return;
+      render();
+      if (focusOnRead && interaction === routeInteractions) {
+        const target = done.error !== null
+          ? findDoneControl(before === undefined ? 'retry' : 'more')
+          : before === undefined ? doneHeading() : doneRows()[previousRows] ?? findDoneControl('more');
+        const focus = target ?? doneHeading();
+        focusListTarget(focus);
+        focus?.scrollIntoView?.({ block: 'nearest' });
+      }
+    })();
+  };
+
+  /** D-410 ruling 22, step 3c — how many actions wait for a colleague's yes, for the overview's "Waiting on others". A
+   *  read that fails shows no chip rather than a wrong count. */
+  const loadWaitingOnOthers = (): void => {
+    const caller = opts.personWaitsListCaller;
+    if (caller === undefined) return;
+    void (async () => {
+      let count: number | null = null;
+      try {
+        count = (await caller()).waits.length;
+      } catch {
+        count = null;
+      }
+      if (disposed || count === waitingOnOthers) return;
+      waitingOnOthers = count;
+      if (activeSection === 'all') render();
+    })();
+  };
+
+  /** D-410 ruling 23, step 23c — Needs you's stalled workflows. A read that fails keeps what was shown, saying so; one
+   *  after a Close or a Save keeps what that said. */
+  const loadStalled = (keepError = false): void => {
+    const caller = opts.stalledWorkflowsCaller;
+    if (caller === undefined) return;
+    const request = ++stalledRequest;
+    void (async () => {
+      try {
+        const answer = await caller();
+        if (disposed || request !== stalledRequest) return;
+        stalled = { ...stalled, workflows: answer.workflows, quiet_after_hours: answer.quiet_after_hours,
+          error: keepError ? stalled.error : null };
+      } catch (err) {
+        if (disposed || request !== stalledRequest) return;
+        // An older server has no such list: nothing is stalled, and nothing is said.
+        if ((err as { code?: unknown } | null)?.code === 'unknown_method') return;
+        stalled = { ...stalled, error: `Could not read what is stalled: ${err instanceof Error ? err.message : String(err)}` };
+      }
+      if (activeSection === 'all') render();
+    })();
+  };
+  /** Its workflows narrowed to the Recipe chosen, by the step that left each stalled. */
+  const shownStalled = (): StalledViewState => (recipeFilter === null ? stalled
+    : { ...stalled, workflows: stalled.workflows.filter((workflow) => workflow.stall.recipe_id === recipeFilter) });
+  /** Close one; a refusal (it moved since) says so, and the list is read again either way. */
+  const closeStalled = async (workflow_id: string): Promise<void> => {
+    const caller = opts.closeWorkflowCaller;
+    if (caller === undefined || stalled.closing.has(workflow_id)) return;
+    stalled = { ...stalled, closing: new Set([...stalled.closing, workflow_id]), error: null };
+    render();
+    let error: string | null = null;
+    try {
+      await caller({ workflow_id });
+    } catch (err) {
+      error = `Could not close it: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (disposed) return;
+    const closing = new Set(stalled.closing);
+    closing.delete(workflow_id);
+    stalled = { ...stalled, closing, error,
+      workflows: error === null ? stalled.workflows.filter((workflow) => workflow.workflow_id !== workflow_id) : stalled.workflows };
+    render();
+    loadStalled(error !== null);
+  };
+  /** Save the quiet period's hours. */
+  const saveQuietHours = async (raw: string): Promise<void> => {
+    const caller = opts.setWorkflowQuietHoursCaller;
+    const hours = Number(raw);
+    if (caller === undefined || stalled.savingQuiet) return;
+    if (raw.trim() === '' || !Number.isInteger(hours) || hours < 0 || hours > 8760) {
+      stalled = { ...stalled, error: 'Enter a whole number of hours, from 0 to 8760.' };
+      render();
+      return;
+    }
+    stalled = { ...stalled, savingQuiet: true, error: null };
+    render();
+    let error: string | null = null;
+    try {
+      await caller(hours);
+    } catch (err) {
+      error = `Could not save the hours: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (disposed) return;
+    stalled = { ...stalled, savingQuiet: false, error, ...(error === null ? { quiet_after_hours: hours } : {}) };
+    render();
+    loadStalled(error !== null);
+  };
+
+  /** D-410 ruling 23, step 23e — a workflow's page: read as it opens, and again after a replay, a Close or a reload. A
+   *  read that fails keeps what was shown, saying so. */
+  const loadWorkflow = (workflow_id: string): void => {
+    const caller = opts.workflowGetCaller;
+    const base: WorkflowPageState = workflowPage?.workflow_id === workflow_id ? workflowPage.state
+      : { view: undefined, loadError: null, replaying: null, closing: false, replayed: null, actionError: null };
+    if (caller === undefined) {
+      workflowPage = { workflow_id, state: { ...base, loadError: 'this page cannot read workflows here' } };
+      return;
+    }
+    const request = ++workflowRequest;
+    workflowPage = { workflow_id, state: { ...base, loadError: null } };
+    void (async () => {
+      let next: Partial<WorkflowPageState>;
+      try {
+        next = { view: (await caller({ workflow_id })).workflow, loadError: null };
+      } catch (err) {
+        next = { loadError: (err as { code?: unknown } | null)?.code === 'unknown_method'
+          ? 'your Recued server is older than workflows. Update it to see them.' : messageForError(err) };
+      }
+      if (disposed || request !== workflowRequest || workflowPage?.workflow_id !== workflow_id) return;
+      workflowPage = { workflow_id, state: { ...workflowPage.state, ...next } };
+      if (activeSection !== 'workflows' || detailId !== workflow_id) return;
+      render();
+      if (focusWorkflowOnLoad) {
+        focusWorkflowOnLoad = false;
+        const active = doc.activeElement;
+        // The shell can focus its content region as the address changes, before the workflow arrives.
+        if (routeInteractions === 0 && (active === null || active === doc.body || active === opts.root)) {
+          restoreListScroll(opts.root, { top: 0, left: 0 });
+          focusRenderedDetailHeading();
+        }
+      }
+    })();
+  };
+  /** The records' open workflows, for their list. */
+  const loadWorkflowList = (): void => {
+    const caller = opts.workflowListCaller;
+    if (caller === undefined) {
+      workflowList = { workflows: null, error: 'this page cannot read workflows here' };
+      return;
+    }
+    const request = ++workflowListRequest;
+    workflowList = { ...workflowList, error: null };
+    void (async () => {
+      let next: WorkflowListState;
+      try {
+        next = { workflows: (await caller()).workflows, error: null };
+      } catch (err) {
+        next = { workflows: workflowList.workflows, error: (err as { code?: unknown } | null)?.code === 'unknown_method'
+          ? 'your Recued server is older than workflows. Update it to see them.' : messageForError(err) };
+      }
+      if (disposed || request !== workflowListRequest) return;
+      workflowList = next;
+      // Its list, or the overview's card of it.
+      if ((activeSection === 'workflows' || activeSection === 'all') && detailId === null) render();
+      const visit = pendingWorkflowListReturn;
+      pendingWorkflowListReturn = undefined;
+      if (!visit || routeInteractions > 0 || activeSection !== 'workflows' || view?.location.hash !== visit.listHash) return;
+      const list = routeRoot.querySelector?.<HTMLElement>(`[${AUTOMATION_WORKFLOW_LIST_ATTR}]`);
+      const row = Array.from(list?.querySelectorAll<HTMLElement>(`[${AUTOMATION_WORKFLOW_ENTRY_ATTR}]`) ?? [])
+        .find(entry => entry.getAttribute(AUTOMATION_WORKFLOW_ENTRY_ATTR) === visit.workflowId);
+      const target = row?.querySelector<HTMLAnchorElement>('a')
+        ?? list?.querySelector<HTMLElement>(next.error ? `[${AUTOMATION_WORKFLOW_LIST_RETRY_ATTR}]` : 'h2');
+      restoreListScroll(opts.root, visit.scroll);
+      focusListTarget(target);
+      target?.scrollIntoView?.({ block: 'nearest' });
+    })();
+  };
+  /** Its workflows narrowed to the Recipe chosen, by the step that says where each is. */
+  const shownWorkflowList = (): WorkflowListState => (recipeFilter === null || workflowList.workflows === null ? workflowList
+    : { ...workflowList, workflows: workflowList.workflows.filter((summary) => summary.last?.recipe_id === recipeFilter) });
+  /** "Use this version": what the replay started is linked, and the page read again. */
+  const replayWorkflowBranch = async (branch_id: string): Promise<void> => {
+    const caller = opts.replayWorkflowCaller;
+    const page = workflowPage;
+    if (caller === undefined || page === null || page.workflow_id !== detailId || activeSection !== 'workflows'
+      || page.state.replaying !== null || page.state.closing || page.state.view?.workflow.entry !== 'record') return;
+    const branch = selectedWorkflowBranch(page.state.view, page.state.selectedBranchId);
+    if (branch?.branch_id !== branch_id || !branch.replayable) return;
+    const { workflow_id } = page;
+    workflowPage = { workflow_id, state: { ...page.state, selectedBranchId: branch_id, replaying: branch_id,
+      replayed: null, replayError: null, actionError: null } };
+    render();
+    let replayed: WorkflowPageState['replayed'] = null;
+    let replayError: WorkflowPageState['replayError'] = null;
+    try {
+      replayed = { branch_id, run_id: (await caller({ workflow_id, branch_id })).run_id };
+    } catch (err) {
+      replayError = { branch_id, message: `Could not use this version: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (disposed || workflowPage?.workflow_id !== workflow_id) return;
+    workflowPage = { workflow_id, state: { ...workflowPage.state, replaying: null, replayed, replayError } };
+    render();
+    loadWorkflow(workflow_id);
+  };
+  /** D-410 ruling 23, step 23e — what one workflow of a dish of its own follows: saved as chosen; a failure says so,
+   *  and the choice shown is the one the server keeps. */
+  const saveDishWorkflowEntry = async (dish_id: string, value: string): Promise<void> => {
+    const caller = opts.dishesUpdateCaller;
+    if (caller === undefined || (dishEntry?.dish_id === dish_id && dishEntry.saving)) {
+      render();
+      return;
+    }
+    const workflow_entry = value === 'record' || value === 'occurrence' ? value : null;
+    dishEntry = { dish_id, saving: true, error: null };
+    render();
+    let error: string | null = null;
+    try {
+      const { dish } = await caller({ dish_id, workflow_entry });
+      dishes = dishes.map((row) => {
+        if (row.dish_id !== dish_id) return row;
+        const { workflow_entry: _was, ...rest } = row;
+        return dish.workflow_entry !== undefined ? { ...rest, workflow_entry: dish.workflow_entry } : rest;
+      });
+    } catch (err) {
+      error = `Could not save it: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (disposed) return;
+    dishEntry = { dish_id, saving: false, error };
+    render();
+  };
+  /** Close the stalled workflow whose page is open; a refusal (it moved since) says so, and the page is read again. */
+  const closeWorkflowPage = async (): Promise<void> => {
+    const caller = opts.closeWorkflowCaller;
+    const page = workflowPage;
+    if (caller === undefined || page === null || page.workflow_id !== detailId || activeSection !== 'workflows'
+      || page.state.closing || page.state.replaying !== null || page.state.view?.workflow.state !== 'stalled') return;
+    const { workflow_id } = page;
+    workflowPage = { workflow_id, state: { ...page.state, closing: true, actionError: null } };
+    render();
+    let actionError: string | null = null;
+    try {
+      await caller({ workflow_id });
+    } catch (err) {
+      actionError = `Could not close it: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (disposed || workflowPage?.workflow_id !== workflow_id) return;
+    workflowPage = { workflow_id, state: { ...workflowPage.state, closing: false, actionError } };
+    render();
+    // Its Close goes with it: the heading keeps the focus.
+    if (actionError === null) focusRenderedDetailHeading();
+    loadWorkflow(workflow_id);
+    loadStalled();
+  };
+
   /** D-215 slice 5 — load the open dish's history. A request identity is
    *  required in addition to the dish id: the user can leave and reopen the
    *  same detail while its prior read is still settling. */
@@ -2719,6 +3887,221 @@ export const bootstrapAutomationRoute = (
       }
     })();
     return true;
+  };
+
+  /** What kept settings say an automation works, with its recipe not read: a paid-documents automation's name an offer,
+   *  a store-orders automation's (D-410 slice 12d) its store; any other kept one works email. */
+  const aiWorksOfSettings = (settings: NonNullable<DishListRow['ai_automation']>): AiAutomationWorks =>
+    settings.discord_channel_id !== undefined ? 'discord' : settings.paid_documents !== undefined ? 'paid_documents' : settings.store_orders !== undefined ? 'store_orders' : 'mail';
+  /** D-410 part 5d, step 4b — what a dish's AI automation works: as its recipe declares it, or, with its recipe not read,
+   *  as its settings say. */
+  const aiWorksOf = (dish: DishListRow | Dish): AiAutomationWorks | undefined => {
+    const recipe = (recipeEntries ?? []).find((entry) => entry.recipe_id === dish.recipe_id)?.recipe;
+    if (recipe !== undefined) return recipeAiAutomationWorks(recipe);
+    return dish.ai_automation === undefined ? undefined : aiWorksOfSettings(dish.ai_automation);
+  };
+  /** D-410 part 5d, step 4c — whether what it works is known: its recipe read (or not to be read, or not readable), or
+   *  its settings naming an offer. Until then a paid-documents automation naming none would be taken for an email one,
+   *  so the parts of its page that differ between them (What it does, its learned rules, its settings) wait. */
+  const aiWorksKnown = (dish: DishListRow | Dish): boolean =>
+    recipeEntries !== null || recipeEntriesError !== null || opts.recipeEntriesCaller === undefined
+    || dish.ai_automation?.paid_documents !== undefined || dish.ai_automation?.store_orders !== undefined;
+  /** D-410 part 5d, step 4c — the other paid-documents automations, switched over, that work the same orders as this
+   *  one (`paidDocumentClaimShared`, by the rule the server routes orders by), as their lines name them. This one is
+   *  counted as switched over, so its page says so before it is. */
+  const paidDocumentsSharedWith = (dish_id: string): string[] => {
+    const self = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (self === undefined) return [];
+    const offer_id = self.ai_automation?.paid_documents?.offer_id;
+    const others = paidDocumentAutomationsOf(dishes, (recipe_id) => {
+      const recipe = (recipeEntries ?? []).find((entry) => entry.recipe_id === recipe_id)?.recipe;
+      return recipe === undefined ? undefined : recipeAiAutomationWorks(recipe);
+    });
+    return paidDocumentClaimShared({ dish_id, ...(offer_id !== undefined ? { offer_id } : {}) }, others)
+      .flatMap((other) => {
+        const dish = dishes.find((candidate) => candidate.dish_id === other.dish_id);
+        return dish === undefined ? [] : [dishTitle(dish)];
+      });
+  };
+  /** D-410 slice 4b — whether a dish's page shows its AI automation's log: each dish whose line shows the AI block (its
+   *  recipe declares support, or the dish keeps settings for one), switched over or not, since a log outlives a switch
+   *  back. */
+  const dishShowsAiLog = (dish_id: string): boolean => {
+    if (opts.aiAutomationLogCaller === undefined) return false;
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    // D-410 part 5d, step 4b — whatever it works: a paid-documents automation's log reads its orders' actions. Slice
+    // 12d, its drive — but a store-orders automation decides nothing in its cases, so it has no log to show; and until
+    // what it works is known none is shown, as its What it does waits, so a store's never shows one first.
+    if (dish === undefined || !aiWorksKnown(dish)) return false;
+    const works = aiWorksOf(dish);
+    return works !== undefined && works !== 'store_orders';
+  };
+  /** D-410 slice 4b — the pieces of a dish its What it does reads from the dish and its triggers: a change to any of
+   *  them reads it again. */
+  const aiWhatSaid = (dish: DishListRow): string => JSON.stringify([
+    dish.enabled, dish.ai_automation,
+    triggers.filter((trigger) => trigger.dish_id === dish.dish_id)
+      .map((trigger) => [trigger.trigger_id, trigger.pattern, trigger.enabled, trigger.filter ?? null]),
+    // D-410 part 5d, step 4d — a paid-documents automation's says whom it shares its orders with, which another dish's
+    // change moves.
+    ...(aiWorksOf(dish) === 'paid_documents' ? [paidDocumentsSharedWith(dish.dish_id)] : []),
+    // Changing a connection, pausing another dish, or switching one back can clear a channel conflict.
+    ...(aiWorksOf(dish) === 'comments' || aiWorksOf(dish) === 'discord' ? [dishes.filter((other) => aiWorksOf(other) === aiWorksOf(dish))
+      .map((other) => [other.dish_id, other.name, other.enabled, other.connections, other.ai_automation?.switched_over,
+        other.ai_automation?.paused, other.config_overlay?.channel_id, other.ai_automation?.discord_channel_id])] : []),
+  ]);
+  /** The open dish's What it does, made once its page shows a dish that keeps AI automation settings (switched over
+   *  or not: it says what is missing); a page opened again, or a dish whose settings or triggers changed, reads it
+   *  again. */
+  const ensureAiWhat = (reopen = false): void => {
+    const caller = opts.aiAutomationWhatItDoesCaller;
+    const dish = detailId === null ? undefined : dishes.find((candidate) => candidate.dish_id === detailId);
+    // D-410 part 5d, step 4d — a paid-documents automation's too, which its server says as its own; made once what it
+    // works is known, so its page never shows the other kind's.
+    if (caller === undefined || activeSection !== 'dishes' || dish === undefined || dish.ai_automation === undefined
+      || !aiWorksKnown(dish)) return;
+    const said = aiWhatSaid(dish);
+    if (aiWhatPanel?.panel.dish_id === dish.dish_id) {
+      if (reopen || aiWhatPanel.said !== said) aiWhatPanel.panel.refresh();
+      aiWhatPanel.said = said;
+      return;
+    }
+    aiWhatPanel?.panel.dispose();
+    aiWhatPanel = {
+      panel: mountAiAutomationWhatPanel({
+        // Its line is on the Automation page, under its recipe (`#automation/<recipe id>`).
+        document: doc, dish_id: dish.dish_id, read: caller, lineHref: serializeShellRoute('automation', dish.recipe_id),
+      }),
+      said,
+    };
+  };
+  /** D-410 slice 9 (ruling 27) — keep one of an automation's settings from its own page: its whole setting, as the server
+   *  keeps it, with the one change, as its line writes it; then the page reads the dishes again, so its line, its What
+   *  it does and its settings all show what was kept. A refusal goes back to the settings, which say it. */
+  const saveAiAutomationSetting = async (dish_id: string, change: AiAutomationChange): Promise<void> => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    const update = opts.dishesUpdateCaller;
+    if (dish === undefined || update === undefined) throw new Error('This page cannot change this automation now.');
+    busy.add(dish_id);
+    render();
+    try {
+      await update({ dish_id, ai_automation: nextAiAutomation(dish.ai_automation, change) });
+    } finally {
+      try {
+        await loadAll();
+      } finally {
+        busy.delete(dish_id);
+        if (!disposed) render();
+      }
+    }
+  };
+  /** D-410 slice 9 (ruling 27) — the open dish's settings, made once its page shows a dish that keeps an AI automation's
+   *  settings (switched over or not: they are set before it is); a page opened again reads what each preset would
+   *  have done again. */
+  const ensureAiSettings = (reopen = false): void => {
+    const dish = detailId === null ? undefined : dishes.find((candidate) => candidate.dish_id === detailId);
+    if (activeSection !== 'dishes' || dish === undefined || dish.ai_automation === undefined || !aiWorksKnown(dish)) return;
+    if (aiSettingsPanel?.dish_id === dish.dish_id) {
+      aiSettingsPanel.update(dish.ai_automation);
+      if (reopen) aiSettingsPanel.refresh();
+      return;
+    }
+    aiSettingsPanel?.dispose();
+    const works = aiWorksOf(dish);
+    const paid = works === 'paid_documents';
+    // Comments share the owner's notes. Limits and Notify first apply to mail.
+    const mail = works === 'mail';
+    aiSettingsPanel = mountAiAutomationSettingsPanel({
+      document: doc, dish_id: dish.dish_id, called: dishTitle(dish), settings: dish.ai_automation,
+      // What each preset would have done, for its grid: a store-orders automation has none to set.
+      ...((mail || paid) && opts.aiAutomationRehearsalPresetsCaller !== undefined
+        ? { readPresets: opts.aiAutomationRehearsalPresetsCaller } : {}),
+      ...(aiAutomationUsesModel(works) && opts.aiAutomationKnowledgeReadCaller !== undefined ? { readKnowledge: opts.aiAutomationKnowledgeReadCaller } : {}),
+      // D-410 slice 10, part 4 — an email automation's limits follow its busiest hour and day.
+      ...(mail && opts.aiAutomationLimitsHistoryCaller !== undefined ? { readLimitsHistory: opts.aiAutomationLimitsHistoryCaller } : {}),
+      // …and the messages its Notify first cells wait for, and turning one on.
+      ...(mail && opts.aiAutomationDayMessagesCaller !== undefined ? { readMessages: opts.aiAutomationDayMessagesCaller } : {}),
+      // D-410 slice 12e, its fifth part — an email automation's tenants' setting: Rental Book, and its rent's mailboxes.
+      ...(mail && opts.aiAutomationTenantRequestsOffersCaller !== undefined ? {
+        readTenantOffers: opts.aiAutomationTenantRequestsOffersCaller,
+        // …and the automation that chases rent instead, by its name.
+        automationName: (automation_id: string) => {
+          const other = dishes.find((each) => each.dish_id === automation_id);
+          return other === undefined ? undefined : dishTitle(other);
+        },
+      } : {}),
+      // A message turned on changes no setting of a dish, so the What it does shown, which may say the message's gap, is
+      // read again here. The message is the owner's own, so any automation's may (D-410 slice 10, step 4c-3).
+      ...(mail && opts.aiAutomationDayMessageOnCaller !== undefined ? {
+        turnOnMessage: async (timing: AiAutomationDayMessageTiming) => {
+          await opts.aiAutomationDayMessageOnCaller!(timing);
+          aiWhatPanel?.panel.refresh();
+        },
+      } : {}),
+      // D-410 part 5d, step 4c — a paid-documents automation's: which orders it works, and whom it shares them with.
+      // D-410 slice 12d — a store-orders automation's: no grid, its own settings alone.
+      ...(works === 'store_orders' || works === 'comments' || works === 'discord' ? { works } : {}),
+      ...(paid ? {
+        works: 'paid_documents' as const,
+        ...(opts.aiAutomationOffersCaller !== undefined ? { readOffers: opts.aiAutomationOffersCaller } : {}),
+        shared: () => paidDocumentsSharedWith(dish.dish_id),
+      } : {}),
+      ...(opts.dishesUpdateCaller !== undefined
+        ? { save: (change: AiAutomationChange) => saveAiAutomationSetting(dish.dish_id, change) } : {}),
+    });
+  };
+  /** D-410 slice 7, part 3 — the open dish's learned rules, made once its page shows its log, since a rule outlives a
+   *  switch back as its log does; a page opened again reads them again (`reopen`). */
+  const ensureAiLearned = (reopen = false): void => {
+    const callers = opts.aiAutomationLearnedCallers;
+    if (callers === undefined || activeSection !== 'dishes' || detailId === null) return;
+    const dish = dishes.find((candidate) => candidate.dish_id === detailId);
+    // D-410 slice 7, part 4 — any automation's, since a paid-documents automation learns its templates too; made once
+    // what it works is known. D-410 slice 12d — not a store-orders automation's: it acts on nothing, so learns nothing.
+    if (dish === undefined || !aiWorksKnown(dish)) return;
+    const works = aiWorksOf(dish);
+    if (works !== 'mail' && works !== 'paid_documents') return;
+    if (aiLearnedPanel?.automation_id === detailId) {
+      if (reopen) aiLearnedPanel.refresh();
+      return;
+    }
+    aiLearnedPanel?.dispose();
+    aiLearnedPanel = mountAiAutomationLearnedPanel({
+      document: doc, automation_id: detailId, read: callers.list, end: callers.end,
+      // Its What it does counts its rules.
+      onEnded: () => { aiWhatPanel?.panel.refresh(); },
+    });
+  };
+  /** The open dish's log, made once its page shows it; a page opened again reads it again (`reopen`). */
+  const ensureAiLog = (reopen = false): void => {
+    const caller = opts.aiAutomationLogCaller;
+    if (caller === undefined || activeSection !== 'dishes' || detailId === null || !dishShowsAiLog(detailId)) return;
+    if (aiLogPanel?.dish_id === detailId) {
+      if (reopen) aiLogPanel.refresh();
+      return;
+    }
+    aiLogPanel?.dispose();
+    const counted = detailId === opts.initialDetailId ? pendingAiLogCounted : undefined;
+    pendingAiLogCounted = undefined;
+    const dish = dishes.find(candidate => candidate.dish_id === detailId);
+    const works = dish && aiWorksOf(dish);
+    const editableGrid = dish?.ai_automation !== undefined && opts.dishesUpdateCaller !== undefined
+      && (works === 'mail' || works === 'paid_documents');
+    aiLogPanel = mountAiAutomationLogPanel({
+      ...(opts.aiAutomationCorrectionCaller === undefined ? {} : {
+        correct: async (request) => {
+          const result = await opts.aiAutomationCorrectionCaller!(request);
+          if (aiLearnedPanel?.automation_id === request.automation_id) aiLearnedPanel.refresh();
+          return result;
+        },
+      }),
+      ...(editableGrid ? {
+        review: grid => {
+          if (aiSettingsPanel?.dish_id === grid.automation_id) aiSettingsPanel.reviewCell(grid.incident_rank, grid.action_rank);
+        },
+      } : {}),
+      document: doc, dish_id: detailId, read: caller, ...(counted !== undefined ? { counted } : {}),
+    });
   };
 
   const dishRowExtra = (
@@ -2782,6 +4165,11 @@ export const bootstrapAutomationRoute = (
     rename?.scrollIntoView?.({ block: 'nearest' });
   };
 
+  const canConfigureDish = (dish: Dish): boolean =>
+    opts.dishesUpdateCaller !== undefined
+    && (recipeEntries ?? []).some(entry =>
+      entry.recipe_id === dish.recipe_id && Object.keys(entry.recipe.variables ?? {}).length > 0);
+
   const dishRows = (): string[] =>
     dishes
       .filter(
@@ -2794,13 +4182,8 @@ export const bootstrapAutomationRoute = (
         const overlayKeys = Object.keys(d.config_overlay).length;
         // A row is actionable only when the rpcs it would need are wired.
         const actionable = opts.dishesUpdateCaller !== undefined;
-        const canConfigure =
-          actionable
-          && (recipeEntries ?? []).some(
-            (r) => r.recipe_id === d.recipe_id
-              && Object.keys(r.recipe.variables ?? {}).length > 0,
-          );
-        const canRename = opts.dishesUpdateCaller !== undefined;
+        const canConfigure = canConfigureDish(d);
+        const canRename = actionable;
         const canRemove = opts.dishesDeleteCaller !== undefined;
         return renderRow({
           section: 'dish',
@@ -2860,6 +4243,7 @@ export const bootstrapAutomationRoute = (
       const fact = triggerStart(t);
       return { recipe_id: t.recipe_id, dish_id: t.dish_id ?? null, armed, html: renderRow({
         section: 'event_trigger',
+        ...(activeSection === 'all' ? { overviewLabel: 'Trigger' } : {}),
         rule_id: t.trigger_id,
         title: nameFor(t.recipe_id),
         titleHref: recipeHref(t.recipe_id),
@@ -3110,6 +4494,7 @@ export const bootstrapAutomationRoute = (
         const id = autoRunId(a);
         return { recipe_id: a.recipe_id, dish_id: a.dish_id ?? null, armed, html: renderRow({
           section: 'auto_run',
+          ...(activeSection === 'all' ? { overviewLabel: 'Timer' } : {}),
           rule_id: id,
           title: autoRunTitle(a),
           titleHref: recipeHref(a.recipe_id),
@@ -3145,6 +4530,728 @@ export const bootstrapAutomationRoute = (
           : `${last.commit_status} ${when}`;
   };
 
+  // ── D-410 slice 4a — an AI automation on its dish's line ──────────
+
+  /** Read where its AI may run, once. A read that failed is tried again on the page's next read (`loadAll` clears
+   *  it), never from here: called while drawing, a retry here would draw and read again for as long as it fails. */
+  const ensureAiModels = (): void => {
+    const read = opts.aiAutomationModels;
+    if (read === undefined || aiModels !== null) return;
+    aiModels = 'reading';
+    void read().then(
+      (choices) => { if (!disposed) { aiModels = choices; render(); } },
+      () => { if (!disposed) { aiModels = 'unavailable'; render(); } },
+    );
+  };
+
+  /** A dish's AI automation block, when its recipe declares support, or the dish already holds one (a recipe the
+   *  page has not read yet). */
+  /** D-410 part 5c, step 4a — a Booking automation's view of where it books: the app picked and not saved, and what that
+   *  app (or the one it books on) can book, read as it is shown. Step 2b — and one picking per case. */
+  const bookingViewOf = (dish: Dish, interview = false): Pick<AiAutomationLineView, 'bookingPick' | 'bookingTypes' | 'interviewPick' | 'interviewTypes'> => {
+    const settings = dish.ai_automation;
+    // Part 5c, step 2b — or one picking per case, where where it books is the owner's to add.
+    if (settings === undefined || (interview ? !settings.hiring : !aiAutomationCanBook(aiAutomationPlaybookPickOf(settings)))) return {};
+    const pending = interview ? aiInterviewPick : aiBookingPick;
+    const pick = pending?.dish_id === dish.dish_id ? pending : undefined;
+    const app = pick?.app ?? (interview ? settings.hiring?.interview : settings.booking)?.app;
+    if (app === undefined) return {};
+    ensureBookingTypes(dish.dish_id, app);
+    const types = aiBookingTypes.get(`${dish.dish_id}\n${app}`);
+    if (interview) return { ...(pick ? { interviewPick: { app: pick.app } } : {}), ...(types ? { interviewTypes: types } : {}) };
+    return { ...(pick !== undefined ? { bookingPick: { app: pick.app } } : {}), ...(types !== undefined ? { bookingTypes: types } : {}) };
+  };
+
+  /** D-410 slice 12b, its fourth part — a mail automation's view of where its invoice reminders go from, for its own page:
+   *  the mailboxes read for it while it is switched over (its controls write only then), and the automation that
+   *  reminds instead. */
+  const reminderViewOf = (dish: Dish): Pick<AiAutomationLineView, 'reminderMailboxes' | 'remindedBy'> => {
+    if (dish.ai_automation?.switched_over !== true || opts.aiAutomationReminderMailboxesCaller === undefined) return {};
+    ensureReminderMailboxes(dish.dish_id);
+    const read = aiReminderMailboxes.get(dish.dish_id);
+    if (read === undefined) return {};
+    const by = typeof read === 'object' && read.reminded_by !== undefined
+      ? dishes.find((other) => other.dish_id === read.reminded_by) : undefined;
+    return { reminderMailboxes: read, ...(by !== undefined ? { remindedBy: dishTitle(by) } : {}) };
+  };
+
+  const aiAutomationLine = (
+    dish: Dish,
+    recipe: ServerRecipeListEntry['recipe'] | undefined,
+    called: string,
+  ): AiAutomationLineView | undefined => {
+    const works = recipe !== undefined ? recipeAiAutomationWorks(recipe)
+      : dish.ai_automation === undefined ? undefined : aiWorksOfSettings(dish.ai_automation);
+    if (works === undefined || !aiWorksKnown(dish)) return undefined;
+    // D-410 part 5d, step 4b — a paid-documents automation runs no model: none is read, none chosen. Slice 12d — nor a
+    // store-orders one.
+    if (aiAutomationUsesModel(works)) ensureAiModels();
+    return {
+      dish_id: dish.dish_id,
+      ...(works !== 'mail' ? { works } : {}),
+      ...(works === 'discord' && isDiscordSnowflake(dish.config_overlay?.channel_id)
+        ? { discordChannel: dish.config_overlay.channel_id } : {}),
+      called,
+      settings: dish.ai_automation,
+      models: aiModels === null || aiModels === 'reading' ? (opts.aiAutomationModels === undefined ? 'unavailable' : 'reading')
+        : aiModels,
+      open: aiOpen?.dish_id === dish.dish_id && aiAutomationOpenFits(aiOpen.open, dish.ai_automation) ? aiOpen.open : null,
+      busy: busy.has(dish.dish_id),
+      canChange: opts.dishesUpdateCaller !== undefined,
+      ...(works !== 'comments' && works !== 'discord' && opts.aiAutomationAutoCallers !== undefined ? { autoSwitch: true } : {}),
+      ...(aiLeadCrmPick?.dish_id === dish.dish_id
+        ? { leadCrmPick: { create: aiLeadCrmPick.create, emails: aiLeadCrmPick.emails } } : {}),
+      // D-410 part 5c, step 4a — where a Booking automation books, and what its app can book, read as it is shown.
+      ...bookingViewOf(dish),
+      ...bookingViewOf(dish, true),
+      ...(aiDiscountTyped?.dish_id === dish.dish_id ? { discountTyped: aiDiscountTyped.typed } : {}),
+      ...(opts.aiAutomationPriceCallers !== undefined
+        ? { price: { canPickEmail: !!opts.aiAutomationPriceCallers.emails, ...(aiPrice.get(dish.dish_id) ?? {}), ...(aiPriceRecipes !== undefined ? { recipes: aiPriceRecipes } : {}) } }
+        : {}),
+    };
+  };
+
+  /** Write a dish's AI automation: its whole setting, as the server keeps it, with the one change. `settled` runs once
+   *  the page has read the dishes again after it, whether it was written or not. */
+  const changeAiAutomation = (dish_id: string, change: AiAutomationChange, settled?: () => void): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    const update = opts.dishesUpdateCaller;
+    if (dish === undefined || update === undefined) return;
+    if (change.kind === 'switch-over' || change.kind === 'switch-back') aiOpen = null;
+    const written = runMutation(dish_id, 'dish', () => update({ dish_id, ai_automation: nextAiAutomation(dish.ai_automation, change) }));
+    void (settled !== undefined ? written.finally(settled) : written);
+  };
+
+  /** Switch back's warning: what the dish's pre-approvals would let it do again, read from each of its triggers
+   *  (ruling 15). A read that fails says so, and never reads as none. */
+  const openSwitchBack = (dish_id: string): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (dish === undefined) return;
+    const call = opts.preapprovalChoicesCaller;
+    const seq = ++aiOpenSeq;
+    if (call === undefined) {
+      aiOpen = { dish_id, open: { kind: 'switch-back', preapprovals: { state: 'failed' } } };
+      render();
+      return;
+    }
+    aiOpen = { dish_id, open: { kind: 'switch-back', preapprovals: { state: 'reading' } } };
+    render();
+    const refs: Array<{ readonly kind: TriggerPreapprovalKind; readonly trigger: TriggerPreapprovalTrigger }> = [
+      ...triggers.filter((row) => row.dish_id === dish_id)
+        .map((row) => ({ kind: 'event_trigger' as const, trigger: { kind: 'event_trigger' as const, trigger_id: row.trigger_id } })),
+      ...schedules.filter((row) => row.dish_id === dish_id)
+        .map((row) => ({ kind: 'schedule' as const, trigger: { kind: 'schedule' as const, schedule_id: row.schedule_id } })),
+      ...(autoRun.some((row) => row.dish_id === dish_id)
+        ? [{ kind: 'auto_run' as const, trigger: { kind: 'auto_run' as const, dish_id } }] : []),
+    ];
+    void Promise.all(refs.map(async (ref) => {
+      const { recipes } = await call({ trigger: ref.trigger });
+      return recipes.flatMap((choice) => choice.preapprovals.map((view: TriggerPreapprovalView) => ({ kind: ref.kind, view })));
+    })).then(
+      (read) => {
+        if (disposed || seq !== aiOpenSeq || aiOpen?.dish_id !== dish_id) return;
+        aiOpen = { dish_id, open: { kind: 'switch-back', preapprovals: { state: 'read', lines: preapprovalsOpened(read.flat(), dish.recipe_id) } } };
+        render();
+      },
+      () => {
+        if (disposed || seq !== aiOpenSeq || aiOpen?.dish_id !== dish_id) return;
+        aiOpen = { dish_id, open: { kind: 'switch-back', preapprovals: { state: 'failed' } } };
+        render();
+      },
+    );
+  };
+
+  /** D-410 slice 10, part 4 — an Auto panel's review (`ai_automation.auto.review`), read as it opens, and again after a
+   *  switch refused because what it would do moved since (`moved`). A late answer for a panel closed or reopened
+   *  meanwhile is dropped. A read that fails says so, and one from a server that has no such rpc (`unknown_method`)
+   *  says it needs a newer one: a server whose service is not connected has the rpc, so it only failed. */
+  const readAutoReview = (dish_id: string, kind: 'auto-on' | 'auto-off', moved = false): void => {
+    const call = opts.aiAutomationAutoCallers?.review;
+    if (call === undefined) return;
+    const seq = ++aiOpenSeq;
+    const again = moved ? { moved: true as const } : {};
+    aiOpen = { dish_id, open: { kind, review: { state: 'reading', ...again } } };
+    render();
+    void call({ automation_id: dish_id }).then(
+      (review) => {
+        if (disposed || seq !== aiOpenSeq || aiOpen?.dish_id !== dish_id) return;
+        aiOpen = { dish_id, open: { kind, review: { state: 'read', review, ...again } } };
+        render();
+      },
+      (err: unknown) => {
+        if (disposed || seq !== aiOpenSeq || aiOpen?.dish_id !== dish_id) return;
+        const newer = classifyRpcError(err).code === 'unknown_method';
+        aiOpen = { dish_id, open: { kind, review: { state: 'failed', ...(newer ? { newer: true as const } : {}) } } };
+        render();
+      },
+    );
+  };
+
+  /** D-410 slice 10, part 4 — the panel open for a dish, closed once its write is done unless the owner closed or
+   *  replaced it meanwhile (`seq`, as the panel was when its confirm was pressed). */
+  const closeAiOpen = (dish_id: string, seq: number): void => {
+    if (disposed || seq !== aiOpenSeq || aiOpen?.dish_id !== dish_id) return;
+    ++aiOpenSeq;
+    aiOpen = null;
+  };
+
+  /** D-410 slice 10, part 4 — Switch Auto on, from the review its panel shows: it sends what that review showed
+   *  (`review_digest`), so nothing is switched on from a review still reading, one that failed, or one replaced. Refused
+   *  because what it would do moved since, the panel reads it again and says so. Switched on, or refused otherwise, the
+   *  panel closes, and a refusal is said where the page says a dish's (`runMutation`). */
+  const confirmAutoOn = (dish_id: string): void => {
+    const open = aiOpen?.dish_id === dish_id ? aiOpen.open : null;
+    const call = opts.aiAutomationAutoCallers?.switchOn;
+    if (open?.kind !== 'auto-on' || open.review.state !== 'read' || call === undefined) return;
+    const { review_digest } = open.review.review;
+    const seq = aiOpenSeq;
+    void runMutation(dish_id, 'dish', async () => {
+      try {
+        await call({ automation_id: dish_id, review_digest });
+      } catch (err) {
+        const said = classifyRpcError(err);
+        if (said.code === 'conflict' && said.copy === AI_AUTOMATION_AUTO_REVIEW_MOVED) {
+          if (!disposed && seq === aiOpenSeq && aiOpen?.dish_id === dish_id) readAutoReview(dish_id, 'auto-on', true);
+          return;
+        }
+        closeAiOpen(dish_id, seq);
+        throw err;
+      }
+      closeAiOpen(dish_id, seq);
+    });
+  };
+
+  /** D-410 slice 10, part 4 — Turn off Auto, from its panel, whether or not the rules it ends were read yet: it only
+   *  tightens. Done or refused, the panel closes, and a refusal is said where the page says a dish's. */
+  const confirmAutoOff = (dish_id: string): void => {
+    const open = aiOpen?.dish_id === dish_id ? aiOpen.open : null;
+    const call = opts.aiAutomationAutoCallers?.turnOff;
+    if (open?.kind !== 'auto-off' || call === undefined) return;
+    const seq = aiOpenSeq;
+    void runMutation(dish_id, 'dish', async () => {
+      try {
+        await call({ automation_id: dish_id });
+      } finally {
+        closeAiOpen(dish_id, seq);
+      }
+    });
+  };
+
+  /** A press on the block; true when it was one. */
+  const onAiAutomationAction = (action: string, dish_id: string): boolean => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (!(Object.values(AI_AUTOMATION_ACTIONS) as string[]).includes(action)) return false;
+    if (dish === undefined) return true;
+    const current = dish.ai_automation;
+    switch (action) {
+      case AI_AUTOMATION_ACTIONS.pause: changeAiAutomation(dish_id, { kind: 'pause' }); break;
+      case AI_AUTOMATION_ACTIONS.resume: changeAiAutomation(dish_id, { kind: 'resume' }); break;
+      case AI_AUTOMATION_ACTIONS.switchOver: {
+        ++aiOpenSeq;
+        // The model it was switched back with is where the list starts, unless it is no longer set up.
+        const kept = current?.model_source_id;
+        const model = kept === undefined || (Array.isArray(aiModels) && !aiModels.some((choice) => choice.id === kept)) ? '' : kept;
+        aiOpen = { dish_id, open: { kind: 'switch-over', model } };
+        render();
+        break;
+      }
+      case AI_AUTOMATION_ACTIONS.switchOverConfirm: {
+        const open = aiOpen?.dish_id === dish_id ? aiOpen.open : null;
+        // D-410 part 5d, step 4b — a paid-documents automation switches over with no model to choose; slice 12d, a
+        // store-orders one too.
+        if (open?.kind === 'switch-over' && !aiAutomationUsesModel(aiWorksOf(dish))) changeAiAutomation(dish_id, { kind: 'switch-over' });
+        else if (open?.kind === 'switch-over' && open.model !== '') {
+          const discord = aiWorksOf(dish) === 'discord';
+          const channel = dish.config_overlay?.channel_id;
+          if (!discord || isDiscordSnowflake(channel)) changeAiAutomation(dish_id, {
+            kind: 'switch-over', model: open.model, ...(discord ? { discordChannel: channel as string } : {}),
+          });
+        }
+        break;
+      }
+      case AI_AUTOMATION_ACTIONS.switchBack: openSwitchBack(dish_id); break;
+      case AI_AUTOMATION_ACTIONS.switchBackConfirm: {
+        const open = aiOpen?.dish_id === dish_id ? aiOpen.open : null;
+        if (open?.kind === 'switch-back' && open.preapprovals.state !== 'reading') changeAiAutomation(dish_id, { kind: 'switch-back' });
+        break;
+      }
+      case AI_AUTOMATION_ACTIONS.cancel:
+        ++aiOpenSeq;
+        aiOpen = null;
+        render();
+        break;
+      // D-410 slice 10, part 4 — Auto: its review, then its switch; Turn off Auto, after what it ends.
+      case AI_AUTOMATION_ACTIONS.autoOn: readAutoReview(dish_id, 'auto-on'); break;
+      case AI_AUTOMATION_ACTIONS.autoOnConfirm: confirmAutoOn(dish_id); break;
+      case AI_AUTOMATION_ACTIONS.autoOff: readAutoReview(dish_id, 'auto-off'); break;
+      case AI_AUTOMATION_ACTIONS.autoOffConfirm: confirmAutoOff(dish_id); break;
+      // D-410 part 5b, step 4 — a CRM picked for its leads, saved once the owner says whether it emails new leads.
+      case AI_AUTOMATION_ACTIONS.leadCrmConfirm: {
+        const pick = aiLeadCrmPick?.dish_id === dish_id ? aiLeadCrmPick : null;
+        if (pick === null || pick.emails === null) break;
+        const crm = { create: pick.create, emails_new_leads: pick.emails };
+        const interaction = routeInteractions;
+        // The pick stays until the page reads it back saved, so the list never shows the CRM it had meanwhile; one
+        // that was not saved stays beside why, to save again or cancel. Saved, its buttons go: the owner is moved to
+        // where its leads go, unless they moved first.
+        changeAiAutomation(dish_id, { kind: 'lead-crm', crm }, () => {
+          const now = dishes.find((candidate) => candidate.dish_id === dish_id)?.ai_automation?.sales?.crm;
+          if (aiLeadCrmPick === pick && now?.create === crm.create && now.emails_new_leads === crm.emails_new_leads) {
+            aiLeadCrmPick = null;
+            if (interaction === routeInteractions) aiFocusRequest = { attr: AI_AUTOMATION_LEAD_CRM_ATTR, dish_id, value: null };
+          }
+          if (!disposed) render();
+        });
+        break;
+      }
+      case AI_AUTOMATION_ACTIONS.leadCrmCancel:
+        if (aiLeadCrmPick?.dish_id === dish_id) {
+          aiLeadCrmPick = null;
+          aiFocusRequest = { attr: AI_AUTOMATION_LEAD_CRM_ATTR, dish_id, value: null };
+        }
+        render();
+        break;
+      // D-410 part 5e, step 1 — its prices.
+      case AI_AUTOMATION_ACTIONS.priceOpen: {
+        const { error: _error, ...view } = aiPrice.get(dish_id) ?? {};
+        aiPrice.set(dish_id, { ...view, form: aiAutomationPriceFormOf(current?.sales?.price_source) });
+        loadAiPriceRecipes();
+        aiFocusRequest = { attr: AI_AUTOMATION_PRICE_FIELD_ATTR, dish_id, value: null, key: 'recipe' };
+        render();
+        break;
+      }
+      case AI_AUTOMATION_ACTIONS.priceCancel: {
+        const { form: _form, ...view } = aiPrice.get(dish_id) ?? {};
+        aiPrice.set(dish_id, view);
+        aiButtonFocusRequest = { action: AI_AUTOMATION_ACTIONS.priceOpen, dish_id, held: routeInteractions };
+        render();
+        break;
+      }
+      case AI_AUTOMATION_ACTIONS.priceSearch: void findPriceEmails(dish_id); break;
+      case AI_AUTOMATION_ACTIONS.priceTry: void tryAiPrice(dish_id, 'try'); break;
+      case AI_AUTOMATION_ACTIONS.priceKeep: void tryAiPrice(dish_id, 'keep'); break;
+      case AI_AUTOMATION_ACTIONS.priceRemove: removeAiPrice(dish_id); break;
+      case AI_AUTOMATION_ACTIONS.largestTotalSave: saveAiLargestTotal(dish_id); break;
+    }
+    return true;
+  };
+
+  /** D-410 part 5e, step 1 — the owner's recipes a price may come from, read as a form opens: one saved since is there. */
+  const loadAiPriceRecipes = (): void => {
+    const callers = opts.aiAutomationPriceCallers;
+    if (callers === undefined || aiPriceRecipes === 'reading') return;
+    aiPriceRecipes = 'reading';
+    void callers.recipes().then(
+      ({ recipes }) => { if (!disposed) { aiPriceRecipes = recipes; render(); } },
+      (err: unknown) => { if (!disposed) { aiPriceRecipes = { failed: messageForError(err) }; render(); } },
+    );
+  };
+
+  /** …the form's recipe in the list read, if it is there. */
+  const aiPriceRecipeOf = (form: AiAutomationPriceForm): OwnerCheckRecipeOption | undefined =>
+    Array.isArray(aiPriceRecipes) ? aiPriceRecipes.find((recipe) => recipe.recipe_id === form.recipe_id) : undefined;
+
+  /** …a field changed: a list as it is picked, drawn again; text as it is typed, kept and not drawn (the box shows it). */
+  const findPriceEmails = async (dish_id: string): Promise<void> => {
+    const find = opts.aiAutomationPriceCallers?.emails;
+    const view = aiPrice.get(dish_id);
+    const form = view?.form;
+    if (!find || !form?.mail || form.working || form.mail.loading) return;
+    const mail = { query: form.mail.query, loading: true, emails: [], warnings: [] };
+    const { tried: _tried, error: _error, ...rest } = form;
+    aiPrice.set(dish_id, { ...view, form: { ...rest, mail } });
+    render();
+    let result: PriceEmailChoices;
+    try { result = await find(mail.query.trim()); }
+    catch (error) { result = { emails: [], warnings: [messageForError(error)] }; }
+    const now = aiPrice.get(dish_id);
+    if (disposed || !now?.form || now.form.mail !== mail) return;
+    aiPrice.set(dish_id, { ...now, form: { ...now.form, mail: { query: mail.query, ...result } } });
+    aiFocusRequest = { attr: AI_AUTOMATION_PRICE_FIELD_ATTR, dish_id, value: null, key: result.emails.length ? 'email' : 'search' };
+    render();
+  };
+
+  const onAiPriceField = (dish_id: string, field: AiAutomationPriceField, value: string, draw: boolean): void => {
+    const view = aiPrice.get(dish_id) ?? {};
+    if (field.kind === 'largest-currency' || field.kind === 'largest-amount') {
+      const saved = dishes.find((candidate) => candidate.dish_id === dish_id)?.ai_automation?.sales?.largest_total;
+      const typed = view.largest ?? { currency: saved?.currency ?? '', amount: saved?.amount ?? '' };
+      aiPrice.set(dish_id, {
+        ...view,
+        largest: field.kind === 'largest-currency' ? { currency: value, amount: typed.amount } : { currency: typed.currency, amount: value },
+      });
+    } else if (view.form !== undefined && view.form.working === undefined) {
+      const { error: _error, ...form } = view.form;
+      aiPrice.set(dish_id, { ...view, form: aiAutomationPriceFormWith(form, field, value) });
+      if (field.kind === 'sample' && value === 'mail') {
+        void findPriceEmails(dish_id);
+        return;
+      }
+    }
+    if (draw) render();
+  };
+
+  /** …Try it, or Keep it: the server proves the recipe, runs it on the inputs and checks its price; keeping, it tries it
+   *  again and keeps it only if that holds. Kept, the form closes and the page reads the dish back with it. */
+  const tryAiPrice = async (dish_id: string, verb: 'try' | 'keep'): Promise<void> => {
+    const callers = opts.aiAutomationPriceCallers;
+    const view = aiPrice.get(dish_id);
+    const form = view?.form;
+    if (callers === undefined || view === undefined || form === undefined || form.working !== undefined || busy.has(dish_id)) return;
+    const recipe = aiPriceRecipeOf(form);
+    const draft = aiAutomationPriceDraftOf(form, recipe);
+    const refuse = (error: string): void => {
+      aiPrice.set(dish_id, { ...view, form: { ...form, error } });
+      render();
+    };
+    if ('missing' in draft) { refuse(draft.missing); return; }
+    if (form.mail && !form.mail.selected) {
+      refuse('Choose an email to try the recipe on.');
+      return;
+    }
+    if (verb === 'keep' && !aiAutomationPriceKeepable(form, recipe)) {
+      refuse('Try it as it is now, and keep it once its price holds.');
+      return;
+    }
+    const key = aiAutomationPriceFormKey(form, recipe);
+    const inputs = aiAutomationPriceTryInputs(form);
+    const request = { automation_id: dish_id, price_source: draft.draft,
+      ...(form.mail?.selected ? { email: form.mail.selected } : Object.keys(inputs).length > 0 ? { inputs } : {}) };
+    const { error: _error, ...clean } = form;
+    const pending = { ...clean, working: verb };
+    aiPrice.set(dish_id, { ...view, form: pending });
+    render();
+    /** The answer, onto the form as it is now: unless it was closed meanwhile. Undefined closes it. */
+    const settle = (next: (was: AiAutomationPriceForm) => AiAutomationPriceForm | undefined): void => {
+      const now = aiPrice.get(dish_id);
+      if (disposed || now?.form !== pending) return;
+      const { working: _working, ...was } = now.form;
+      const after = next(was);
+      if (after !== undefined) aiPrice.set(dish_id, { ...now, form: after });
+      else {
+        const { form: _form, ...closed } = now;
+        aiPrice.set(dish_id, closed);
+        aiButtonFocusRequest = { action: AI_AUTOMATION_ACTIONS.priceOpen, dish_id, held: routeInteractions };
+      }
+      render();
+    };
+    if (verb === 'try') {
+      try {
+        const result = await callers.tryIt(request);
+        settle((was) => ({ ...was, tried: { key, result } }));
+      } catch (err) {
+        settle((was) => ({ ...was, error: messageForError(err) }));
+      }
+      return;
+    }
+    await runMutation(dish_id, 'dish', async () => {
+      try {
+        const set = await callers.keep(request);
+        settle((was) => (set.kept ? undefined : { ...was, ...(set.tried !== undefined ? { tried: { key, result: set.tried } } : {}) }));
+      } catch (err) {
+        settle((was) => ({ ...was, error: messageForError(err) }));
+      }
+    });
+  };
+
+  /** …Take it away: its own write, as a price recipe is only kept by one. */
+  const removeAiPrice = (dish_id: string): void => {
+    const callers = opts.aiAutomationPriceCallers;
+    const { error: _error, ...view } = aiPrice.get(dish_id) ?? {};
+    if (callers === undefined || view.working === true || busy.has(dish_id)) return;
+    aiPrice.set(dish_id, { ...view, working: true });
+    aiButtonFocusRequest = { action: AI_AUTOMATION_ACTIONS.priceOpen, dish_id, held: routeInteractions };
+    const done = (error?: string): void => {
+      const { working: _working, error: _was, ...now } = aiPrice.get(dish_id) ?? {};
+      aiPrice.set(dish_id, { ...now, ...(error !== undefined ? { error } : {}) });
+    };
+    void runMutation(dish_id, 'dish', async () => {
+      try {
+        await callers.keep({ automation_id: dish_id, price_source: null });
+        done();
+      } catch (err) {
+        done(messageForError(err));
+      }
+    });
+  };
+
+  /** …Save the largest total: as typed, blank for none; one typed that is not a total stays as typed, saying what one is.
+   *  Saved, the boxes show it as the server keeps it; not saved, what was typed stays, to save again. */
+  const saveAiLargestTotal = (dish_id: string): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    const view = aiPrice.get(dish_id) ?? {};
+    const typed = view.largest;
+    const saved = dish?.ai_automation?.sales?.largest_total;
+    if (dish === undefined || opts.dishesUpdateCaller === undefined || view.working === true || busy.has(dish_id)) return;
+    const read = typed === undefined ? { largest: saved } : readAiAutomationLargestTotal(typed.currency, typed.amount);
+    if (read === null) {
+      aiPrice.set(dish_id, { ...view, largest: { ...typed!, problem: AI_AUTOMATION_LARGEST_TOTAL_INVALID } });
+      render();
+      return;
+    }
+    if (sameAiAutomationLargestTotal(read.largest, saved)) {
+      const { largest: _typed, ...unchanged } = view;
+      aiPrice.set(dish_id, unchanged);
+      render();
+      return;
+    }
+    aiPrice.set(dish_id, { ...view, working: true });
+    changeAiAutomation(dish_id, { kind: 'largest-total', largest: read.largest }, () => {
+      const { working: _working, largest: _typed, ...now } = aiPrice.get(dish_id) ?? {};
+      const kept = dishes.find((candidate) => candidate.dish_id === dish_id)?.ai_automation?.sales?.largest_total;
+      aiPrice.set(dish_id, sameAiAutomationLargestTotal(kept, read.largest) || typed === undefined
+        ? now : { ...now, largest: { currency: typed.currency, amount: typed.amount } });
+      if (!disposed) render();
+    });
+  };
+
+  /** The model list moved: a dish switched over runs on it from its next email; the switch-over panel keeps it. */
+  const onAiAutomationModel = (dish_id: string, value: string): void => {
+    if (!isChatModelSourceId(value)) return;
+    const open = aiOpen?.dish_id === dish_id ? aiOpen.open : null;
+    if (open?.kind === 'switch-over') {
+      aiOpen = { dish_id, open: { kind: 'switch-over', model: value } };
+      render();
+      return;
+    }
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (dish?.ai_automation?.switched_over !== true || dish.ai_automation.model_source_id === value) return;
+    changeAiAutomation(dish_id, { kind: 'model', model: value });
+  };
+
+  /** D-410 part 5a — what an AI automation answers: sent at once, as where its AI runs is. */
+  /** D-410 slice 12a, part 4 — its follow-ups on or off (ruling 29), only while it is switched over, as its other settings;
+   *  a box already as the dish keeps it sends nothing. */
+  const onAiAutomationFollowsUp = (dish_id: string, on: boolean): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (dish?.ai_automation?.switched_over !== true) return;
+    if ((dish.ai_automation.follows_up === true) === on) return;
+    changeAiAutomation(dish_id, { kind: 'follows-up', on });
+  };
+
+  /** D-410 slice 12c, its fourth part — its errands on or off (ruling 30), only while it is switched over, as its other
+   *  settings; a box already as the dish keeps it sends nothing. */
+  const onAiAutomationHandlesErrands = (dish_id: string, on: boolean): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (dish?.ai_automation?.switched_over !== true) return;
+    if ((dish.ai_automation.handles_errands === true) === on) return;
+    changeAiAutomation(dish_id, { kind: 'handles-errands', on });
+  };
+
+  /** D-410 slice 12b, its fourth part — its invoice reminders off, or on from a mailbox, only while it is switched over,
+   *  as its other settings; a choice already as the dish keeps it sends nothing. Its mailboxes are read again with the
+   *  page's read after the write (its triggers): which automation reminds, and what holds the one chosen, may change. */
+  const onAiAutomationRemindsInvoices = (dish_id: string, value: string): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (dish?.ai_automation?.switched_over !== true) return;
+    const from = value === '' ? undefined : value;
+    if (dish.ai_automation.reminds_invoices?.from === from) return;
+    changeAiAutomation(dish_id, { kind: 'reminds-invoices', from });
+  };
+
+  const onAiAutomationPlaybook = (dish_id: string, value: string): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (!isAiAutomationPlaybookPick(value) || dish?.ai_automation?.switched_over !== true) return;
+    if (aiAutomationPlaybookPickOf(dish.ai_automation) === value) return;
+    changeAiAutomation(dish_id, { kind: 'playbook', playbook: value });
+  };
+
+  /** D-410 part 5a — a box of what a lead needs: the readings ticked after it, never none. A box the page held ticked
+   *  that a stale page let go is drawn ticked again, and nothing is sent. */
+  const onAiAutomationLeadNeed = (dish_id: string, value: string, ticked: boolean): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (!isSalesLeadVariable(value) || dish?.ai_automation?.switched_over !== true) return;
+    const was = aiAutomationSalesRequired(dish.ai_automation);
+    const required = ticked ? [...was.filter((name) => name !== value), value] : was.filter((name) => name !== value);
+    if (required.length === 0) {
+      render();
+      return;
+    }
+    if (required.length === was.length && required.every((name) => was.includes(name))) return;
+    changeAiAutomation(dish_id, { kind: 'lead-needs', required });
+  };
+
+  /** D-410 part 5b, step 4 — where a sales automation's leads go. A task in Recued is sent at once. A CRM waits for the
+   *  owner's answer to whether it emails new leads, which its question starts without; the CRM it has, picked again, is
+   *  no change. Anything that is no choice is drawn back as it was. */
+  const onAiAutomationLeadCrm = (dish_id: string, value: string): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (dish?.ai_automation?.switched_over !== true) return;
+    const saved = dish.ai_automation.sales?.crm;
+    if (aiLeadCrmPick?.dish_id === dish_id) aiLeadCrmPick = null;
+    if ((value !== '' && !isAiAutomationLeadCrmCreate(value)) || (value === '' ? saved === undefined : saved?.create === value)) {
+      render();
+      return;
+    }
+    if (value === '') {
+      changeAiAutomation(dish_id, { kind: 'lead-crm', crm: undefined });
+      return;
+    }
+    aiLeadCrmPick = { dish_id, create: value, emails: null };
+    render();
+  };
+
+  /** D-410 part 5c, step 4a — the app a Booking automation books on: kept as picked until what it books there is chosen,
+   *  which saves both; "Choose an app" takes the setting away. */
+  const onAiAutomationBookingApp = (dish_id: string, value: string, interview = false): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (dish?.ai_automation?.switched_over !== true) return;
+    const saved = interview ? dish.ai_automation.hiring?.interview : dish.ai_automation.booking;
+    if (interview) aiInterviewPick = null;
+    else if (aiBookingPick?.dish_id === dish_id) aiBookingPick = null;
+    if (value === '') {
+      if (saved !== undefined) changeAiAutomation(dish_id, { kind: interview ? 'interview' : 'booking', booking: undefined });
+      else render();
+      return;
+    }
+    if (!isAiAutomationBookingApp(value)) {
+      render();
+      return;
+    }
+    if (interview) aiInterviewPick = { dish_id, app: value };
+    else aiBookingPick = { dish_id, app: value };
+    render();
+  };
+
+  /** …and what it books there: saved with its app at once. */
+  const onAiAutomationBookingType = (dish_id: string, value: string, interview = false): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (dish?.ai_automation?.switched_over !== true || value === '') return;
+    const pick = interview ? aiInterviewPick : aiBookingPick;
+    const saved = interview ? dish.ai_automation.hiring?.interview : dish.ai_automation.booking;
+    const app = pick?.dish_id === dish_id ? pick.app : saved?.app;
+    if (app === undefined) return;
+    const parsed = parseAiAutomationBookingSetting({ app, event_type: value });
+    if ('error' in parsed) {
+      render();
+      return;
+    }
+    if (interview) aiInterviewPick = null;
+    else if (aiBookingPick?.dish_id === dish_id) aiBookingPick = null;
+    if (saved?.app === parsed.booking.app && saved.event_type === parsed.booking.event_type) {
+      render();
+      return;
+    }
+    changeAiAutomation(dish_id, { kind: interview ? 'interview' : 'booking', booking: parsed.booking });
+  };
+
+  /** D-410 part 5c, step 4b — its notice period: sent at once; the one it has, or what is none, sends nothing. */
+  const onAiAutomationBookingNotice = (dish_id: string, value: string, interview = false): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    const saved = dish?.ai_automation?.switched_over === true
+      ? interview ? dish.ai_automation.hiring?.interview : dish.ai_automation.booking : undefined;
+    const hours = Number(value);
+    if (saved === undefined || !isAiAutomationBookingNoticeHours(hours)
+      || hours === (saved.notice_hours ?? AI_AUTOMATION_BOOKING_NOTICE_HOURS_DEFAULT)) {
+      render();
+      return;
+    }
+    if (interview) {
+      const { notice_hours: _old, ...booking } = saved;
+      changeAiAutomation(dish_id, { kind: 'interview', booking: hours === AI_AUTOMATION_BOOKING_NOTICE_HOURS_DEFAULT
+        ? booking : { ...booking, notice_hours: hours } });
+    } else changeAiAutomation(dish_id, { kind: 'booking-notice', hours });
+  };
+
+  /** …the owner's answer to whether that CRM emails new leads: kept with a CRM picked and not saved, whose Save it lets
+   *  go; sent at once for the CRM it has. */
+  const onAiAutomationLeadEmails = (dish_id: string, value: string): void => {
+    if (value !== 'yes' && value !== 'no') return;
+    const emails = value === 'yes';
+    if (aiLeadCrmPick?.dish_id === dish_id) {
+      aiLeadCrmPick = { ...aiLeadCrmPick, emails };
+      render();
+      return;
+    }
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    const saved = dish?.ai_automation?.switched_over === true ? dish.ai_automation.sales?.crm : undefined;
+    if (saved === undefined || saved.emails_new_leads === emails) return;
+    changeAiAutomation(dish_id, { kind: 'lead-crm', crm: { create: saved.create, emails_new_leads: emails } });
+  };
+
+  /** …and the largest discount it offers: blank takes it away. One typed that is not a limit stays as typed, saying
+   *  what a limit is, and nothing is sent. */
+  const onAiAutomationDiscountLimit = (dish_id: string, value: string): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    if (dish?.ai_automation?.switched_over !== true) return;
+    const read = readAiAutomationDiscountLimit(value);
+    if (read === null) {
+      aiDiscountTyped = { dish_id, typed: value };
+      render();
+      return;
+    }
+    if (aiDiscountTyped?.dish_id === dish_id) aiDiscountTyped = null;
+    if (read.limit === dish.ai_automation.sales?.discount_limit) {
+      render();
+      return;
+    }
+    changeAiAutomation(dish_id, { kind: 'discount-limit', limit: read.limit });
+  };
+
+  /** …and, the page gone, sent with nothing drawn: only a limit, other than the dish's, of a dish on these rules. A
+   *  write that fails then has no page to say so; the page read again shows the limit the dish kept. */
+  const sendLimitUnseen = (dish_id: string, value: string): void => {
+    const dish = dishes.find((candidate) => candidate.dish_id === dish_id);
+    const read = readAiAutomationDiscountLimit(value);
+    const update = opts.dishesUpdateCaller;
+    if (dish?.ai_automation?.switched_over !== true || read === null || update === undefined
+      || read.limit === dish.ai_automation.sales?.discount_limit) return;
+    void update({ dish_id, ai_automation: nextAiAutomation(dish.ai_automation, { kind: 'discount-limit', limit: read.limit }) })
+      .catch(() => undefined);
+  };
+
+  /** …which is read on Enter, and as the owner leaves its box, not on its `change`: text a redraw put back reads to the
+   *  browser as set by the page, so it dispatches no `change` for it. Left, it is read once the owner is where they
+   *  went, so the page drawn again keeps them there, which a `change`, dispatched as they leave, cannot. */
+  const onAiDiscountCommit = (ev: Event): void => {
+    if (drawing) return;
+    const target = ev.target as (Element & { value?: string; defaultValue?: string }) | null;
+    if (target === null || typeof target.hasAttribute !== 'function' || !target.hasAttribute(AI_AUTOMATION_DISCOUNT_LIMIT_ATTR)) return;
+    if (ev.type === 'keydown' && ((ev as KeyboardEvent).key !== 'Enter' || (ev as KeyboardEvent).isComposing === true)) return;
+    // Left as drawn, there is nothing to read: the page is not drawn again as the owner moves on.
+    if (ev.type === 'focusout' && target.defaultValue === target.value) return;
+    const dish_id = target.getAttribute(AI_AUTOMATION_DISCOUNT_LIMIT_ATTR);
+    if (dish_id === null) return;
+    const value = target.value ?? '';
+    // Another row being written holds nothing here: its text would be lost with it.
+    if (ev.type === 'keydown') {
+      // Its own dish being written, the box is read-only and its text already sent: Enter again does nothing.
+      if (!busy.has(dish_id)) onAiAutomationDiscountLimit(dish_id, value);
+      return;
+    }
+    const commit = (): void => {
+      // The page gone (what was pressed took the owner elsewhere), it goes all the same, with nothing to draw; not
+      // while its dish is being written, as what that write leaves is never read back to build on.
+      if (disposed) {
+        if (!busy.has(dish_id)) sendLimitUnseen(dish_id, value);
+        return;
+      }
+      // Still in its box, the owner has left the window, not the box: they finish typing when they come back.
+      if (doc.activeElement?.getAttribute?.(AI_AUTOMATION_DISCOUNT_LIMIT_ATTR) === dish_id) return;
+      // Its dish being written (by what the owner pressed as they left, say), it goes once that is done.
+      if (busy.has(dish_id)) {
+        aiDiscountAfterWrite.set(dish_id, value);
+        return;
+      }
+      onAiAutomationDiscountLimit(dish_id, value);
+    };
+    if (pressing) afterPress = commit;
+    else setTimeout(commit, 0);
+  };
+  /** A press's end (or its context menu) runs what waited for it once its click has landed: a timer set as the press
+   *  ends runs after the click it ends in. */
+  const onPress = (ev: Event): void => {
+    pressing = ev.type === 'pointerdown';
+    if (pressing) {
+      const menu = openOverviewMenu();
+      if (menu && !menu.contains(ev.target as Node | null)) menu.open = false;
+    }
+    if (pressing || afterPress === null) return;
+    const after = afterPress;
+    afterPress = null;
+    setTimeout(after, 0);
+  };
+
   /** Grouped by recipe, then by dish; each dish's rows under it. */
   const byRecipeGroups = (): ByRecipeGroup[] => {
     const schedule = scheduleItems();
@@ -3169,15 +5276,20 @@ export const bootstrapAutomationRoute = (
         const rows = rowsOfDish(dish.dish_id, { triggers, schedules, autoRun });
         const own = (items: readonly RuleItem[]): RuleItem[] => items.filter((item) => item.dish_id === dish.dish_id);
         const dishRows = [...own(trigger), ...own(schedule), ...own(timer)];
+        const ai = aiAutomationLine(dish, recipe, dishLineName(dish, mine.length) ?? nameFor(recipe_id));
         return {
           dish,
           name: dishLineName(dish, mine.length),
           status: dishStatus(dish, rows, dishLastRuns[dish.dish_id]),
-          needsYou: dishRows.some((item) => item.armed === 'waiting'),
+          // D-410 slice 4a — an AI automation whose emails no AI can work (no model chosen, or the one chosen is no
+          // longer set up) needs the owner, as its own chip says.
+          needsYou: dishRows.some((item) => item.armed === 'waiting')
+            || (ai !== undefined && AI_AUTOMATION_NEEDS_YOU.has(aiAutomationLineState(ai))),
           startsLine: dishStartsLine(recipe ?? {}, rows.schedules, dish.config_overlay),
           lastRun: lastRunText(dish.dish_id),
           rows: dishRows.map((item) => item.html),
           busy: busy.has(dish.dish_id),
+          ...(ai !== undefined ? { aiAutomation: ai } : {}),
         };
       });
       const dishIds = new Set(mine.map((dish) => dish.dish_id));
@@ -3268,6 +5380,8 @@ export const bootstrapAutomationRoute = (
   const overviewCounts = (groups: readonly ByRecipeGroup[]) => {
     const counts = chipCounts(groups);
     for (const row of overviewPrompts()) counts[promptScheduleChip(row)]++;
+    // D-410 ruling 23, step 23c — a stalled workflow needs the owner too.
+    counts['needs-you'] += shownStalled().workflows.length;
     return counts;
   };
 
@@ -3275,7 +5389,10 @@ export const bootstrapAutomationRoute = (
   // and lets the user change or clear it (× → the full cross-pack view).
   // The deep-link seeds it; the picker mutates `recipeFilter` in-memory.
   const filterBar = (): string => `
-    <div class="automation-filter"${busy.size > 0
+    <div class="${showsOverview() ? 'automation-overview-filter'
+      : activeSection === 'schedules' ? 'automation-schedule-filter'
+        : activeSection === 'done' ? 'automation-done-filter'
+          : activeSection === 'workflows' ? 'automation-workflow-filter' : 'automation-filter'}"${busy.size > 0
       ? ' inert aria-disabled="true"'
       : ''}>
       <span class="automation-filter-label">Recipe</span>
@@ -3287,11 +5404,14 @@ export const bootstrapAutomationRoute = (
         <label class="automation-filter-label" for="automation-status-filter">Status</label>
         <select id="automation-status-filter" class="automation-filter-select"
           ${AUTOMATION_ROUTE_STATUS_FILTER_ATTR}>
-          <option value="all"${statusFilter === 'all' ? ' selected' : ''}>All</option>
+          ${activeSection === 'workflows'
+            ? Object.entries(WORKFLOW_STATUS_LABELS).map(([key, label]) =>
+              `<option value="${key}"${workflowStatusFilter === key ? ' selected' : ''}>${label}</option>`).join('')
+            : `<option value="all"${statusFilter === 'all' ? ' selected' : ''}>All</option>
           <option value="on"${statusFilter === 'on' ? ' selected' : ''}>Armed</option>
           <option value="off"${statusFilter === 'off' ? ' selected' : ''}>Paused</option>
           <option value="tripped"${statusFilter === 'tripped' ? ' selected' : ''}>Tripped</option>
-          <option value="waiting"${statusFilter === 'waiting' ? ' selected' : ''}>Waiting on you</option>
+          <option value="waiting"${statusFilter === 'waiting' ? ' selected' : ''}>Waiting on you</option>`}
         </select>
       </span>`}
       ${activeSection === 'triggers'
@@ -3333,6 +5453,8 @@ export const bootstrapAutomationRoute = (
           sum + group.lines.length + group.strayRows.length + (group.notSwitchedOn ? 1 : 0), 0) + overviewPrompts().length;
       case 'coming-up':
         return comingUpEntries().length;
+      case 'done':
+        return done.pages[0]?.chains.length ?? 0;
       case 'auto-run':
         return autoRun.filter((a) => matchesFilter(a.recipe_id)).length;
       case 'triggers':
@@ -3341,6 +5463,8 @@ export const bootstrapAutomationRoute = (
         return schedules.filter((s) => matchesFilter(s.recipe_id)).length + overviewPrompts().length;
       case 'dishes':
         return dishes.filter((d) => matchesFilter(d.recipe_id)).length;
+      case 'workflows':
+        return shownWorkflowList().workflows?.length ?? 0;
     }
   };
 
@@ -3362,10 +5486,12 @@ export const bootstrapAutomationRoute = (
       // The grouped views act on dishes (their rows keep their own kinds).
       case 'all': return 'dish';
       case 'coming-up': return 'dish';
+      case 'done': return 'dish';
       case 'auto-run': return 'auto_run';
       case 'triggers': return 'event_trigger';
       case 'schedules': return 'schedule';
       case 'dishes': return 'dish';
+      case 'workflows': return 'dish';
     }
   };
 
@@ -3397,10 +5523,23 @@ export const bootstrapAutomationRoute = (
           tabindex="${activeSection === token || (!isViewToken(activeSection) && token === 'all') ? '0' : '-1'}"
           ${busy.size > 0 ? 'aria-disabled="true"' : ''}
           data-active="${activeSection === token ? 'true' : 'false'}">
-          ${e(SECTION_LABEL[token])}${loading || !promptCountsKnown() ? '' : ` <span class="automation-subnav-count">${sectionCount(token)}</span>`}
+          ${e(SECTION_LABEL[token])}${loading || !promptCountsKnown() || token === 'done' ? '' : ` <span class="automation-subnav-count">${sectionCount(token)}</span>`}
         </button>`).join('')}
     </nav>
   `;
+
+  const hasScheduleDraft = (): boolean => scheduleCreateKind === 'alarm' ? alarmForm?.hasDraft() === true
+    : scheduleCreateKind === 'prompt' && promptPanel?.hasDraft() === true;
+  const addButton = (section: AutomationCreateSectionToken): string => canCreate(section)
+    ? `<button type="button" class="automation-button${section === 'schedules' && !showsOverview() ? ' automation-button--primary' : ''}"
+        ${AUTOMATION_ROUTE_ADD_ATTR}="${section}" ${hasScheduleDraft() ? 'disabled' : ''}
+        aria-expanded="${addPickerFor === section ? 'true' : 'false'}">
+        ${section === 'schedules' ? 'Add schedule' : section === 'dishes' ? 'Add dish' : 'Add trigger'}
+      </button>`
+    : '';
+  const closureCalendarsButton = (): string => workingDayCalendars !== undefined && opts.closureCalendars
+    ? '<button type="button" class="automation-button" data-automation-closure-calendars>Closure calendars</button>'
+    : '';
 
   /** The R21 per-section Add affordance (create path): a disclosure
    *  button + (open) the recipe ref-picker. Only for sections with a
@@ -3408,14 +5547,14 @@ export const bootstrapAutomationRoute = (
    *  auto_run — arming is the row toggle). */
   const sectionActions = (
     section: AutomationCreateSectionToken,
+    placement: 'section' | 'overview' | 'below-toolbar' = 'section',
   ): string => {
-    const addAvailable = canCreate(section);
+    const inOverview = placement === 'overview';
     const open = addPickerFor === section;
     const showCreateSurface = open && (section !== 'schedules' || !showDesktopPromptCreate());
     const chooseKind = section === 'schedules' && opts.rehearsalCall !== undefined;
     const showRecipePicker = showCreateSurface && (!chooseKind || scheduleCreateKind === 'recipe');
-    const creationDraft = scheduleCreateKind === 'alarm' ? alarmForm?.hasDraft()
-      : scheduleCreateKind === 'prompt' ? promptPanel?.hasDraft() : false;
+    const creationDraft = hasScheduleDraft();
     // Dishes consumes the same inventory for Config buttons even when this
     // host has no create caller. Surface a failed background read there so
     // configuration does not silently disappear with no recovery path.
@@ -3423,7 +5562,10 @@ export const bootstrapAutomationRoute = (
       section === 'dishes'
       && recipeEntriesError !== null
       && opts.recipeEntriesCaller !== undefined;
-    if (!addAvailable && !showClosedDishesFailure) return '';
+    const showDishGroups = section === 'dishes' && dishGroups !== null;
+    const startControls = placement === 'section' ? addButton(section) : '';
+    const showAlarmNotice = section === 'schedules' && (lastAlarm || keptAlarm);
+    if (!startControls && !showCreateSurface && !showClosedDishesFailure && !showDishGroups && !showAlarmNotice) return '';
     const inventoryLoading = recipeEntriesRequest !== null;
     const inventoryFailure = recipeEntriesError === null
       ? ''
@@ -3439,22 +5581,17 @@ export const bootstrapAutomationRoute = (
         </div>`;
     return `
       <div class="automation-section-actions">
-        ${addAvailable
-          ? `<button type="button" class="automation-button${section === 'schedules' ? ' automation-button--primary' : ''}"
-              ${AUTOMATION_ROUTE_ADD_ATTR}="${section}"
-              ${creationDraft ? 'disabled' : ''}
-              aria-expanded="${open ? 'true' : 'false'}">
-              ${section === 'schedules' ? 'Add schedule'
-                : section === 'dishes' ? 'Add dish'
-                : 'Add trigger'}
-            </button>`
-          : ''}
+        ${showDishGroups ? '<button type="button" class="automation-button" data-automation-dish-groups>Dish groups</button>' : ''}
+        ${startControls}
         ${section === 'schedules' && lastAlarm
           ? `<p class="automation-alarm-notice" role="status">${lastAlarm.reminder.state === 'pending' ? 'Alarm set' : 'Alarm history'}: ${e(lastAlarm.reminder.text)}. ${e(lastAlarm.confirmation)}
               <a href="#data/reminder">View or change alarms</a></p>` : ''}
         ${section === 'schedules' && keptAlarm ? '<p class="automation-alarm-notice" role="status">Alarm draft kept in this tab. <a href="#data/reminder">Resume from Reminders</a>, or find it in Universal Search.</p>' : ''}
         ${showCreateSurface ? `<div class="automation-create-surface">
-          <h2 class="automation-create-heading">${section === 'schedules' ? 'New schedule' : section === 'triggers' ? 'New trigger' : 'New dish'}</h2>
+          ${inOverview ? '<div class="automation-overview-create-heading">' : ''}
+            <h2 class="automation-create-heading">${section === 'schedules' ? 'New schedule' : section === 'triggers' ? 'New trigger' : 'New dish'}</h2>
+            ${inOverview ? `<button type="button" class="automation-button" data-automation-close-create="${section}"
+              ${creationDraft ? 'disabled' : ''}>Close</button></div>` : ''}
           <p class="automation-create-description">${section === 'schedules' ? 'Choose what happens at the scheduled time.' : 'Choose the recipe you want to use.'}</p>` : ''}
         ${showCreateSurface && chooseKind ? `<label class="automation-schedule-kind"><span id="automation-schedule-kind-label">Schedule type</span>
           <select data-automation-schedule-kind aria-labelledby="automation-schedule-kind-label" ${creationDraft ? 'disabled' : ''}>
@@ -3544,12 +5681,6 @@ export const bootstrapAutomationRoute = (
   const compactScheduleRow = (schedule: ServerSchedule): string => {
     const id = schedule.schedule_id;
     const state = scheduleState(schedule);
-    const lateBy = detailLateness(schedule);
-    const nextRun = schedule.enabled && schedule.next_run_at !== null
-      ? formatClientDateTime(schedule.next_run_at, { includeSeconds: false })
-      : null;
-    const when = nextRun === null ? 'No next run' : lateBy === null
-      ? `Next run ${nextRun}` : `Due ${nextRun} · ${formatLateness(lateBy)}`;
     const verb = busyVerbFor('schedule', id);
     const progress = verb === 'toggle' ? mutationToggleLabel('schedule', id, '', !schedule.enabled)
       : verb === 'delete-confirm' ? 'Removing…'
@@ -3558,8 +5689,9 @@ export const bootstrapAutomationRoute = (
       : '';
     return workspaceRow({
       section: 'schedule', id, title: nameFor(schedule.recipe_id), ...state,
-      summary: schedule.mode === 'one_shot' ? 'Runs once' : describeCron(schedule.cron_expression),
-      meta: `<span>${e(when)}</span>
+      summary: scheduleNextRun(schedule),
+      meta: `<span>${schedule.mode === 'one_shot' ? 'Runs once' : e(describeCron(schedule.cron_expression))}</span>
+        ${mailboxSyncSkipIsLatest(schedule) ? '<span>Last occurrence skipped for mailbox sync</span>' : ''}
         ${progress ? `<strong>${e(progress)}</strong>` : ''}
         ${schedule.preapproval ? preapprovalBadge(schedule.preapproval.execution_status) : ''}`,
       error: scheduleMutationErrors.get(id),
@@ -3634,10 +5766,25 @@ export const bootstrapAutomationRoute = (
         const loadError = errors.dishes ?? errors.schedules ?? errors.triggers ?? errors.auto_run;
         const mutationError = mutationErrors.dishes ?? mutationErrors.schedules
           ?? mutationErrors.triggers ?? mutationErrors.auto_run;
-        const adds = sectionActions('schedules') + sectionActions('triggers');
-        return renderMissedRunsCard(missedRuns, { busy: missedRunsBusy, error: missedRunsError })
-          + `<div class="automation-list-toolbar">${renderChips(overviewCounts(groups), chipFilter, promptCountsKnown())}
-            ${adds.trim() !== '' ? `<div class="automation-list-adds">${adds}</div>` : ''}</div>`
+        const creation = sectionActions('schedules', 'overview') + sectionActions('triggers', 'overview');
+        return `<div class="automation-overview-toolbar">${filterBar()}${renderChips(overviewCounts(groups), chipFilter, promptCountsKnown(),
+            waitingOnOthers !== null && waitingOnOthers > 0
+              ? `<a class="automation-chip automation-chip--link" href="${e(serializeShellRoute('approvals'))}"
+                  ${AUTOMATION_WAITING_ON_OTHERS_ATTR}="${waitingOnOthers}">Waiting on others <span class="automation-chip-count">${waitingOnOthers}</span></a>`
+              : undefined)}
+            ${desktopMedia?.matches === true ? '' : closureCalendarsButton()}</div>`
+          + renderMissedRunsCard(missedRuns, { busy: missedRunsBusy, error: missedRunsError })
+          + (creation === '' ? '' : `<div class="automation-overview-creation">${creation}</div>`)
+          // D-410 ruling 23, step 23c — the stalled workflows head Needs you, as the missed runs do the page.
+          + (opts.stalledWorkflowsCaller !== undefined && (chipFilter === null || chipFilter === 'needs-you')
+            ? renderStalledView(shownStalled(), { recipeName: nameFor }, { showEmpty: chipFilter === 'needs-you' })
+            : '')
+          // D-410 ruling 23, step 23e — the records' workflows moving or waiting, and those stalled but not yet due in
+          // Needs you: the newest few, and the way to all of them.
+          + (opts.workflowListCaller !== undefined && chipFilter === null
+            ? renderOverviewWorkflows(shownWorkflowList(),
+              new Set(shownStalled().workflows.map((workflow) => workflow.workflow_id)), { recipeName: nameFor })
+            : '')
           + (loadError !== undefined
             ? `<div class="automation-load-error" ${AUTOMATION_ROUTE_ERROR_ATTR}="all" role="${loading ? 'status' : 'alert'}">
                 <span>${e(loadError)}</span>
@@ -3649,7 +5796,7 @@ export const bootstrapAutomationRoute = (
             ? `<p class="automation-row-error" role="alert">${e(mutationError)}</p>` : '')
           // A re-read keeps the list on screen (and what has focus in it).
           + (list !== ''
-            ? `<h2 class="automation-group-heading">Recipes</h2>${list}`
+            ? list
             : shownPrompts().length > 0 || promptPanel?.hasDraft() || (recipeFilter === null && promptPanel && (!promptState.loaded || promptState.error))
               ? ''
               : loading
@@ -3660,7 +5807,7 @@ export const bootstrapAutomationRoute = (
                   ? 'This Recipe does not run on its own.'
                   : 'Nothing runs on its own yet. Switch a Recipe on from its page, or add a schedule.')}</p>`)
           + (residual.length > 0
-            ? `<section class="automation-recipe"><h3 class="automation-recipe-title">Checking for changes</h3>
+            ? `<section class="automation-recipe"><h2 class="automation-recipe-title">Checking for changes</h2>
                 <ul class="automation-list">${residual.join('')}</ul></section>`
             : '');
       }
@@ -3678,6 +5825,29 @@ export const bootstrapAutomationRoute = (
           + (promptError ? `<div class="automation-load-error" role="alert">Could not refresh prompt schedules. ${e(promptError)}${promptState.loaded ? ' Showing the last loaded prompt schedules.' : ''}
               <button type="button" class="automation-button" data-prompt-overview-retry>Retry</button></div>` : '');
       }
+      // D-410 ruling 23, step 23e — the records' open workflows, each linking to its page.
+      case 'workflows':
+        return renderWorkflowList(shownWorkflowList(), { recipeName: nameFor }, {
+          filters: filterBar(), status: workflowStatusFilter, recipeFiltered: recipeFilter !== null,
+        });
+      // D-410 ruling 22, step 3c — what finished, by when, with who decided.
+      case 'done':
+        // A Recipe chosen narrows Done to its runs; a conversation's calls belong to no recipe, as its prompts do not.
+        return renderDoneView(recipeFilter === null ? done : {
+          ...done,
+          pages: done.pages.map((page) => {
+            const chains = page.chains.filter((chain) => chain.run?.recipe_id === recipeFilter);
+            return { ...page, chains, total: chains.length };
+          }),
+        }, {
+          runTitle: (run) => {
+            const dish = run.dish_id !== undefined ? dishes.find((d) => d.dish_id === run.dish_id) : undefined;
+            const dishName = dish !== undefined
+              ? dishLineName(dish, dishes.filter((other) => other.recipe_id === dish.recipe_id).length) : null;
+            return dishName !== null ? `${nameFor(run.recipe_id)} · ${dishName}` : nameFor(run.recipe_id);
+          },
+          recipeName: nameFor,
+        }, { filter: filterBar(), expanded: expandedDoneWorkflows });
       case 'auto-run':
         return renderSection({
           section: 'auto_run',
@@ -3750,7 +5920,6 @@ export const bootstrapAutomationRoute = (
           retryToken: 'schedules',
           retryable: opts.schedulesListCaller !== undefined,
           title: 'Schedules',
-          ...(!inWorkspace ? { hint: 'Recipes that repeat, and one-off runs that have not happened yet.' } : {}),
           rows: inWorkspace ? visibleWorkspaceSchedules().map(compactScheduleRow) : scheduleRows(),
           loading,
           error: errors.schedules,
@@ -3758,7 +5927,9 @@ export const bootstrapAutomationRoute = (
           emptyText: filtered
             ? 'This Recipe has no schedule.'
             : 'No schedules yet. Add one here, or from a Recipe in the library.',
-          actions: detailId === null ? sectionActions('schedules') : '',
+          scheduleToolbar: detailId === null ? closureCalendarsButton() + addButton('schedules') : '',
+          actions: detailId === null ? sectionActions('schedules', 'below-toolbar') : '',
+          filters: filterBar(),
         });
     }
   };
@@ -3768,9 +5939,13 @@ export const bootstrapAutomationRoute = (
   // section+id, so the delegated handler and post-mutation re-list work
   // unchanged; the detail re-renders with fresh data). No new rpc — the
   // list entries carry everything shown; full run history lives in Logs.
+  const detailBackButton = (inWorkspace: boolean, extraClass = ''): string => {
+    const backSection = openedWorkflowFromDone() ? 'done' : detailReturnSection ?? activeSection;
+    return `<button type="button" class="automation-button${extraClass}"
+      data-recued-automation-back>${inWorkspace ? 'Close details' : `Back to ${e(SECTION_LABEL[backSection])}`}</button>`;
+  };
   const renderDetail = (inWorkspace = false): string => {
-    const back = `<button type="button" class="automation-button"
-      data-recued-automation-back>${inWorkspace ? 'Close details' : `Back to ${e(SECTION_LABEL[detailReturnSection ?? activeSection])}`}</button>`;
+    const back = detailBackButton(inWorkspace);
     const facts = (pairs: Array<[string, string]>): string =>
       `<dl class="automation-detail-facts">${pairs
         .map(([k, v]) => `<dt>${e(k)}</dt><dd>${v}</dd>`)
@@ -3795,25 +5970,65 @@ export const bootstrapAutomationRoute = (
       `<section class="automation-detail-section" aria-label="${e(label)}">
         <h3>${e(label)}</h3>${content}
       </section>`;
+    const oneOffSlot = activeSection === 'schedules' && detailId === oneOffEditor?.id
+      ? '<div data-recued-one-off-slot></div>' : '';
     let body: string | null = null;
     if (activeSection === 'schedules') {
       const s = schedules.find((x) => x.schedule_id === detailId);
       if (s !== undefined) {
-        const mutationError = inWorkspace ? scheduleMutationErrors.get(s.schedule_id) : undefined;
+        const mutationError = scheduleMutationErrors.get(s.schedule_id);
+        const state = scheduleState(s);
+        const lateBy = detailLateness(s);
+        const workingDay = s.mode !== 'one_shot' && readMonthlyWorkingDay(s.cron_expression.trim().split(/\s+/));
+        const calendar = workingDayCalendars?.find(row => row.calendar_id === s.working_day_calendar?.calendar_id);
+        const timingZone = s.timed_pause?.pending ? s.timed_pause.time_zone
+          : workingDay ? s.time_zone ?? opts.serverTimeZone?.() : undefined;
+        const timingDate = (at: number | null): string => at !== null && timingZone
+          ? formatReminderTimePreview(at, timingZone) + ' (' + timingZone + ')' : formatDateTime(at);
+        const settingsDish = dishes.find(dish => dish.recipe_id === s.recipe_id
+          && (s.dish_id === undefined ? dish.is_default : dish.dish_id === s.dish_id));
         body = `
-          ${header('Schedule', `<a href="${e(recipeHref(s.recipe_id))}">${e(nameFor(s.recipe_id))}</a>`, scheduleState(s))}
+          <header class="automation-detail-header automation-schedule-heading">
+            <div class="automation-detail-identity">
+              ${heading(`<a href="${e(recipeHref(s.recipe_id))}">${e(nameFor(s.recipe_id))}</a>`)}
+              <p class="automation-detail-state" data-armed="${state.armed}"><strong>${e(state.label)}</strong></p>
+            </div>
+            ${back}
+          </header>
+          <section class="automation-detail-section automation-schedule-controls" aria-label="Controls">
+            ${facts([lateBy === null
+              ? ['Next run', e((s.timed_pause?.pending || s.enabled) && s.next_run_at !== null ? timingDate(s.next_run_at) : '—')]
+              : ['Due', e(`${timingDate(s.next_run_at)} · ${formatLateness(lateBy)}`)]])}
+            <div class="automation-row-actions">
+              ${opts.schedulePauseCallers && s.timed_pause?.pending ? '' : `<button type="button" class="automation-button" ${ACTION_ATTR}="toggle:schedule:${!s.enabled ? 'on' : 'off'}" ${ROW_ID_ATTR}="${e(s.schedule_id)}"${mutationBusyAttrs('schedule', s.schedule_id, 'toggle')}>${e(mutationToggleLabel('schedule', s.schedule_id, s.enabled ? 'Pause' : 'Resume', !s.enabled))}</button>`}
+              ${opts.schedulesRescheduleCaller && s.reschedule_revision && s.reschedule_identity
+                ? `<button type="button" class="automation-button" data-recued-reschedule-one-off="${e(s.schedule_id)}"${busy.has(s.schedule_id) || oneOffEditor?.id === s.schedule_id || oneOffEditor?.panel.pending() ? ' disabled' : ''}>Reschedule</button>` : ''}
+            </div>
+            ${opts.schedulePauseCallers && s.timed_pause ? '<div data-schedule-pause-slot></div>' : ''}
+            ${mutationError === undefined ? '' : `<p class="automation-row-error" role="alert">${e(mutationError)}</p>`}
+          </section>
+          ${oneOffSlot}
           <div class="automation-detail-grid">
           ${section('Timing', facts([
             ['Cadence', inWorkspace && s.mode === 'one_shot' && s.enabled && s.next_run_at === s.run_at ? 'Once' : scheduleCadence(s)],
             ...(inWorkspace && s.time_zone ? [['Time zone', e(s.time_zone)] as [string, string]] : []),
-            // D-266 — an overdue schedule must not show a future-looking
-            // "Next run"; say what was due and how late it is.
-            ...(detailLateness(s) === null
-              ? [['Next run', e(s.enabled ? formatDateTime(s.next_run_at) : '—')] as [string, string]]
-              : [['Due', e(`${formatDateTime(s.next_run_at)} · ${formatLateness(detailLateness(s)!)}`)] as [string, string]]),
-          ]))}
+            ...(calendar ? [['Closure calendar', e(calendar.name)] as [string, string]] : []),
+            ...(s.working_day_closed_dates?.length ? [['Closed dates', e(s.working_day_closed_dates.join(', '))] as [string, string]] : []),
+            ...(s.mailbox_sync ? [['Mailbox sync', e(s.mailbox_sync.slug + ' · within ' + s.mailbox_sync.max_age_minutes + ' minutes')] as [string, string]] : []),
+          ]) + (workingDaySchedulesAvailable && opts.workingDaySchedulePreview && opts.schedulesUpdateCaller && opts.recipeEntriesCaller
+            && workingDay
+              ? `<button type="button" class="automation-button" data-edit-working-day-schedule="${e(s.schedule_id)}">Edit timing</button>` : '')
+            + (opts.scheduleSkipCallers && s.occurrence_skip ? '<div data-schedule-skip-slot></div>' : '')
+            + (mailboxSyncAvailable && s.mode !== 'one_shot' && opts.mailboxCallers && opts.schedulesUpdateCaller
+              ? `<button type="button" class="automation-button" data-edit-schedule-mailbox-sync="${e(s.schedule_id)}">
+                ${s.mailbox_sync ? 'Edit mailbox requirement' : 'Set mailbox requirement'}</button>` : ''))}
           ${section('Recent activity', `${facts([
-            ['Last run', e(`${formatDateTime(s.last_run_at)}${s.last_status ? ` (${s.last_status})` : ''}`)],
+            ['Last run', e(`${formatDateTime(s.last_run_at)}${s.last_status && !mailboxSyncSkipIsLatest(s) ? ` (${s.last_status})` : ''}`)],
+            ...(s.mailbox_sync_skip ? [[
+              'Last mailbox sync skip',
+              e(`${formatDateTime(s.mailbox_sync_skip.at)} · ${s.mailbox_sync_skip.slug}. ${mailboxSyncSkipReason(s.mailbox_sync_skip)}
+                ${s.mailbox_sync_skip.last_synced_at === null ? '' : `Last synced ${formatDateTime(s.mailbox_sync_skip.last_synced_at)}.`}`),
+            ] as [string, string]] : []),
             // D-266 — the forensic pair. `Last run` says when it stopped;
             // `Before that` says whether it was running normally before it
             // did, which is the question you actually have in front of a
@@ -3831,19 +6046,30 @@ export const bootstrapAutomationRoute = (
           ])}
           ${s.last_error ? `<p class="automation-row-error">${e(s.last_error)}</p>` : ''}`)}
           </div>
-          ${section('Controls', `
+          ${opts.rehearsalCall && s.mode !== 'one_shot' ? '<div data-schedule-ai-calls-slot></div>' : ''}
+          ${opts.scheduleFailureTestCaller && s.failed_run_test ? section('Failed-run testing', `
+            <div class="automation-row-actions">
+              <button type="button" class="automation-button" ${ACTION_ATTR}="failure-test:schedule" ${ROW_ID_ATTR}="${e(s.schedule_id)}"
+                aria-pressed="${s.failed_run_test.enabled}"${busy.has(s.schedule_id) ? ' aria-disabled="true" aria-busy="true"' : ''}>Keep latest failed run for testing</button>
+              ${s.failed_run_test.latest ? `<a href="${e(serializeShellRoute('logs', s.failed_run_test.latest.run_id))}">Review failed run</a>` : ''}
+            </div>`) : ''}
+          ${section('Schedule options', `
           <div class="automation-row-actions">
-            <button type="button" class="automation-button" ${ACTION_ATTR}="toggle:schedule:${!s.enabled ? 'on' : 'off'}" ${ROW_ID_ATTR}="${e(s.schedule_id)}"${mutationBusyAttrs('schedule', s.schedule_id, 'toggle')}>${e(mutationToggleLabel('schedule', s.schedule_id, s.enabled ? 'Pause' : 'Resume', !s.enabled))}</button>
+            ${settingsDish && canConfigureDish(settingsDish)
+              ? `<button type="button" class="automation-button" ${ACTION_ATTR}="configure:dish" ${ROW_ID_ATTR}="${e(settingsDish.dish_id)}"${mutationBusyAttrs('dish', settingsDish.dish_id, 'configure')}>Recipe settings</button>` : ''}
             ${s.preapproval ? renderPreapprovalButtons('schedule', s.schedule_id, s.preapproval.proposal_id)
-              : opts.preapprovalPrepareCaller && opts.onPreapprovalPrepared && s.lifecycle_revision !== undefined
+              : !s.timed_pause?.pending && opts.preapprovalPrepareCaller && opts.onPreapprovalPrepared && s.lifecycle_revision !== undefined
                   && canPreapprove('next_schedule')
                 ? `<button type="button" class="automation-button" ${ACTION_ATTR}="preapprove:schedule" ${ROW_ID_ATTR}="${e(s.schedule_id)}">Look at the next run</button>` : ''}
-            ${opts.schedulesRescheduleCaller && s.reschedule_revision && s.reschedule_identity
-              ? `<button type="button" class="automation-button" data-recued-reschedule-one-off="${e(s.schedule_id)}"${busy.has(s.schedule_id) || oneOffEditor?.id === s.schedule_id || oneOffEditor?.panel.pending() ? ' disabled' : ''}>Reschedule</button>` : ''}
             <span class="automation-detail-remove">${renderDeleteButtons('schedule', s.schedule_id)}</span>
-          </div>
-          ${mutationError === undefined ? '' : `<p class="automation-row-error">${e(mutationError)}</p>`}`)}`;
+          </div>`)}`;
       }
+    } else if (activeSection === 'workflows' && detailId !== null) {
+      // D-410 ruling 23, step 23e — a workflow's own page.
+      const names = { recipeName: nameFor };
+      const state: WorkflowPageState = workflowPage?.workflow_id === detailId ? workflowPage.state
+        : { view: undefined, loadError: null, replaying: null, closing: false, replayed: null, actionError: null };
+      body = renderWorkflowPage(state, names, heading);
     } else if (activeSection === 'dishes' && detailId !== null) {
       const d = dishes.find((x) => x.dish_id === detailId);
       const runs = dishHistory?.dish_id === detailId ? dishHistory.runs : null;
@@ -3877,10 +6103,20 @@ export const bootstrapAutomationRoute = (
                     ${r.trigger_source !== null ? `<span>${e(r.trigger_source)}</span>` : ''}
                   </div>
                   ${r.error !== null ? `<div class="automation-row-meta"><span class="automation-row-error">${e(r.error)}</span></div>` : ''}
+                  ${runDecisionLine(r)}
                   </div></li>`)
                 .join('')}</ul>`;
       if (d !== undefined) {
         const origin = dishOrigin(d);
+        // D-410 slice 9's other half, its last part (ruling 27) — what it answers and its sales settings, after its
+        // settings, while it is switched over (its controls write only then): the controls its line had, wired as there.
+        const lineView = aiAutomationLine(d, (recipeEntries ?? []).find((entry) => entry.recipe_id === d.recipe_id)?.recipe,
+          dishTitle(d));
+        // D-410 slice 12b, its fourth part — where its invoice reminders go from, read for this page only, which shows them.
+        const answersView = lineView === undefined || lineView.works !== undefined ? lineView : { ...lineView, ...reminderViewOf(d) };
+        // D-410 part 5d, step 4b — an email automation's: a paid-documents automation answers no email.
+        const answers = answersView !== undefined && answersView.works === undefined && aiAutomationLineState(answersView) !== 'today'
+          ? section('What it answers', renderAiAutomationAnswers(answersView)) : '';
         body = `
           ${header('Dish', `<a href="${e(recipeHref(d.recipe_id))}">${e(dishTitle(d))}</a>`, { label: d.enabled ? 'On' : 'Paused', armed: d.enabled ? 'on' : 'off' })}
           <div class="automation-detail-grid">
@@ -3889,9 +6125,18 @@ export const bootstrapAutomationRoute = (
             ['Config', e(Object.keys(d.config_overlay).length === 0
               ? 'recipe defaults'
               : `${Object.keys(d.config_overlay).length} value(s)`)],
+            // D-410 ruling 23, step 23e — what one workflow of it follows.
+            ['Workflow', renderDishWorkflowField(d, { editable: opts.dishesUpdateCaller !== undefined,
+              saving: dishEntry?.dish_id === d.dish_id && dishEntry.saving,
+              error: dishEntry?.dish_id === d.dish_id ? dishEntry.error : null })],
           ]))}
           ${section('History', historyBlock)}
-          </div>`;
+          </div>
+          ${aiWhatPanel?.panel.dish_id === d.dish_id ? '<div data-ai-automation-what-slot></div>' : ''}
+          ${aiSettingsPanel?.dish_id === d.dish_id ? '<div data-ai-automation-settings-slot></div>' : ''}
+          ${answers}
+          ${aiLearnedPanel?.automation_id === d.dish_id ? '<div data-ai-automation-learned-slot></div>' : ''}
+          ${aiLogPanel?.dish_id === d.dish_id ? '<div data-ai-automation-log-slot></div>' : ''}`;
       } else {
         // ⛔ D-215 § 9e — a RETIRED dish: its runs are in audit, its row is
         // not. Reachable without a stale bookmark — a one-shot retires
@@ -3989,23 +6234,25 @@ export const bootstrapAutomationRoute = (
     const workspace = inWorkspace ? workspaceSection() : null;
     return `
       <section class="automation-detail${inWorkspace ? ' automation-rule-inspector' : ''}" data-recued-automation-detail="${e(detailId ?? '')}"${workspace ? ` aria-label="${RULE_WORKSPACES[workspace].label}"` : ''}>
-        ${!inWorkspace || body === null ? back : ''}
+        ${body === null || (!inWorkspace && activeSection !== 'schedules' && activeSection !== 'workflows') ? back : ''}
         ${body ?? (loading
           ? '<p>Loading…</p>'
           : '<p>This rule no longer exists — it may have been removed.</p>')}
-        ${oneOffEditor && activeSection === 'schedules' && detailId === oneOffEditor.id
-          ? '<div data-recued-one-off-slot></div>' : ''}
-        ${inWorkspace ? '' : '<p class="automation-section-hint">Runs land in <a href="#logs">Logs<span aria-hidden="true">.</span></a></p>'}
+        ${body === null ? oneOffSlot : ''}
+        ${inWorkspace || activeSection === 'workflows' ? '' : '<p class="automation-section-hint">Runs land in <a href="#logs">Logs<span aria-hidden="true">.</span></a></p>'}
       </section>`;
   };
 
-  const focusRenderedDetailHeading = (): void => {
+  const focusRenderedDetailHeading = (revealSchedule = false): void => {
     const heading = routeRoot.querySelector?.(
       `[${AUTOMATION_ROUTE_DETAIL_HEADING_ATTR}]`,
     ) as HTMLElement | null | undefined;
     const fallback = routeRoot.querySelector?.(
       '[data-recued-automation-back]',
     ) as HTMLElement | null | undefined;
+    if (revealSchedule && activeSection === 'schedules' && !showRuleWorkspace()) {
+      restoreListScroll(opts.root, { top: 0, left: 0 });
+    }
     (heading ?? fallback)?.focus?.({ preventScroll: true });
   };
 
@@ -4029,24 +6276,66 @@ export const bootstrapAutomationRoute = (
     if (!position || !workspaceListElement()) row?.scrollIntoView?.({ block: 'nearest' });
   };
 
-  const revealActiveSubnav = (): void => {
-    const nav = routeRoot.querySelector?.(
-      '.automation-subnav',
-    ) as HTMLElement | null | undefined;
-    const active = nav?.querySelector?.(
-      `[${AUTOMATION_ROUTE_SUBNAV_ATTR}][aria-selected="true"]`,
-    ) as HTMLElement | null | undefined;
-    if (nav == null || active == null) return;
-    const navRect = nav.getBoundingClientRect();
+  const revealRailItem = (rail: HTMLElement | null | undefined, active: HTMLElement | null | undefined): void => {
+    if (rail == null || active == null) return;
+    const navRect = rail.getBoundingClientRect();
     const activeRect = active.getBoundingClientRect();
     if (activeRect.left < navRect.left) {
-      nav.scrollLeft -= navRect.left - activeRect.left;
+      rail.scrollLeft -= navRect.left - activeRect.left;
     } else if (activeRect.right > navRect.right) {
-      nav.scrollLeft += activeRect.right - navRect.right;
+      rail.scrollLeft += activeRect.right - navRect.right;
     }
+  };
+  const revealActiveSubnav = (): void => {
+    const nav = routeRoot.querySelector?.<HTMLElement>('.automation-subnav');
+    revealRailItem(nav, nav?.querySelector<HTMLElement>(`[${AUTOMATION_ROUTE_SUBNAV_ATTR}][aria-selected="true"]`));
+  };
+  const workflowVersions = () => routeRoot.querySelector?.<HTMLElement>(`[${AUTOMATION_WORKFLOW_VERSIONS_ATTR}]`);
+  const checkedWorkflowVersion = (rail: HTMLElement | null | undefined) =>
+    rail?.querySelector?.<HTMLInputElement>(`[${AUTOMATION_WORKFLOW_VERSION_ATTR}]:checked`);
+  const revealActiveWorkflowVersion = (): void => {
+    const rail = workflowVersions();
+    revealRailItem(rail, checkedWorkflowVersion(rail)?.parentElement);
+  };
+  const onRouteResize = (): void => {
+    placeOverviewMenu();
+    revealActiveWorkflowVersion();
   };
 
   const mountRehearsal = (): void => {
+    const traceRule = opts.rehearsalCall && activeSection === 'triggers'
+      ? triggers.find(item => item.trigger_id === detailId && automationTraceDealRule(item.pattern))
+      : undefined;
+    if (tracePanel && tracePanel.id !== traceRule?.trigger_id) {
+      tracePanel.panel?.dispose();
+      tracePanel.host.remove();
+      tracePanel = null;
+    }
+    if (dealPausesPanel && dealPausesPanel.id !== traceRule?.trigger_id) {
+      dealPausesPanel.panel?.dispose();
+      dealPausesPanel.host.remove();
+      dealPausesPanel = undefined;
+    }
+    if (traceRule && opts.rehearsalCall) {
+      const call = opts.rehearsalCall;
+      const detail = routeRoot.querySelector?.<HTMLElement>('[data-recued-automation-detail]');
+      if (detail) {
+        if (!dealPausesPanel) {
+          const host = doc.createElement('details');
+          const summary = doc.createElement('summary');
+          summary.textContent = 'Pause for a deal';
+          host.append(summary);
+          const entry = { host, id: traceRule.trigger_id, panel: undefined as ReturnType<typeof mountAutomationDealPausesPanel> | undefined };
+          dealPausesPanel = entry;
+          host.addEventListener('toggle', () => {
+            if (!host.open || entry.panel || disposed || dealPausesPanel !== entry || !routeRoot.contains(host)) return;
+            entry.panel = mountAutomationDealPausesPanel({ host, triggerId: entry.id, call,
+              ...(opts.beginRehearsalWork ? { beginWork: opts.beginRehearsalWork } : {}) });
+          });
+        }
+        detail.append(dealPausesPanel.host);
+      }
+    }
     if (activeSection === 'schedules' && schedules.find(s => s.schedule_id === detailId)?.mode === 'one_shot') return;
     if (opts.rehearsalCall && activeSection === 'schedules' && detailId !== null) {
       const scheduleId = detailId;
@@ -4112,6 +6401,9 @@ export const bootstrapAutomationRoute = (
     if (kind === 'timer' && !timer?.dish_id) return;
     const target: RehearsalTarget = { kind, id: timer?.dish_id ?? detailId };
     const key = JSON.stringify([target.kind, target.id]);
+    const ensureRehearsal = (item: NonNullable<ReturnType<typeof rehearsalPanels.get>>) =>
+      item.panel ??= mountAutomationRehearsalPanel({ host: item.host, target, call: opts.rehearsalCall!,
+        ...(opts.beginRehearsalWork ? { beginWork: opts.beginRehearsalWork } : {}), onActivated: () => { void loadAll(); } });
     let entry = rehearsalPanels.get(key);
     if (!entry) {
       if (rehearsalPanels.size >= 10) {
@@ -4128,16 +6420,73 @@ export const bootstrapAutomationRoute = (
       const item = entry;
       host.addEventListener('toggle', () => {
         if (!host.open || item.panel || disposed || !routeRoot.contains(host)) return;
-        item.panel = mountAutomationRehearsalPanel({ host, target, call: opts.rehearsalCall!,
-          ...(opts.beginRehearsalWork ? { beginWork: opts.beginRehearsalWork } : {}), onActivated: () => { void loadAll(); } });
+        ensureRehearsal(item);
       });
     }
-    routeRoot.querySelector?.('[data-recued-automation-detail]')?.append(entry.host);
+    const detail = routeRoot.querySelector?.('[data-recued-automation-detail]');
+    if (traceRule && detail) {
+      if (!tracePanel) {
+        const host = doc.createElement('details');
+        const summary = doc.createElement('summary');
+        summary.textContent = 'Trace next change';
+        host.append(summary);
+        const item = { id: traceRule.trigger_id, host, panel: null as ReturnType<typeof mountAutomationTracePanel> | null };
+        tracePanel = item;
+        const rehearsal = entry;
+        host.addEventListener('toggle', () => {
+          if (!host.open || item.panel || disposed || tracePanel !== item || !routeRoot.contains(host)) return;
+          item.panel = mountAutomationTracePanel({
+            host, triggerId: item.id, call: opts.rehearsalCall!,
+            useInRehearsal: async scenario => {
+              rehearsal.host.open = true;
+              const panel = ensureRehearsal(rehearsal);
+              await panel.whenLoaded();
+              if (disposed || tracePanel !== item || !host.isConnected) throw new Error('Open this rule again to use its captured change.');
+              panel.addCapturedCase(scenario);
+            },
+          });
+        });
+      }
+      detail.append(tracePanel.host);
+    }
+    detail?.append(entry.host);
   };
 
   const render = (): void => {
+    // D-410 slice 4b — a log whose dish's page is gone goes with it, and so does its What it does (or one whose dish
+    // keeps no AI automation now).
+    if (aiLogPanel !== null && (activeSection !== 'dishes' || detailId !== aiLogPanel.dish_id)) {
+      aiLogPanel.dispose();
+      aiLogPanel = null;
+    }
+    // D-410 slice 7, part 3 — and its learned rules.
+    if (aiLearnedPanel !== null && (activeSection !== 'dishes' || detailId !== aiLearnedPanel.automation_id)) {
+      aiLearnedPanel.dispose();
+      aiLearnedPanel = null;
+    }
+    // D-410 slice 9 (ruling 27) — and its settings (or ones whose dish keeps none now). Each read of the dishes tells
+    // them of a change (`ensureAiSettings`), and nothing else changes a dish's AI automation.
+    if (aiSettingsPanel !== null && (activeSection !== 'dishes' || detailId !== aiSettingsPanel.dish_id
+      || dishes.find((dish) => dish.dish_id === aiSettingsPanel!.dish_id)?.ai_automation === undefined)) {
+      aiSettingsPanel.dispose();
+      aiSettingsPanel = null;
+    }
+    // Slice 9's other half, its last part — while a write of its dish is in flight (what it answers is on the same page),
+    // its settings keep nothing: each write is the dish's whole setting, so two at once would lose one.
+    aiSettingsPanel?.hold(busy.has(aiSettingsPanel.dish_id));
+    if (aiWhatPanel !== null && (activeSection !== 'dishes' || detailId !== aiWhatPanel.panel.dish_id
+      || dishes.find((dish) => dish.dish_id === aiWhatPanel!.panel.dish_id)?.ai_automation === undefined)) {
+      aiWhatPanel.panel.dispose();
+      aiWhatPanel = null;
+    }
     // Preserve the focused control when async reads replace the list markup.
     const activeElement = doc.activeElement as HTMLElement | null | undefined;
+    const priorOpenMenu = openOverviewMenu();
+    const openMenuKey = priorOpenMenu?.getAttribute(AUTOMATION_OVERVIEW_MENU_ATTR);
+    const focusedMenu = activeElement?.closest?.(`[${AUTOMATION_OVERVIEW_MENU_ATTR}]`);
+    const focusedMenuKey = focusedMenu?.getAttribute(AUTOMATION_OVERVIEW_MENU_ATTR);
+    const focusedMenuSummary = activeElement?.tagName === 'SUMMARY';
+    const focusedMenuLink = focusedMenu ? activeElement?.getAttribute('href') : undefined;
     const desktopWorkspace = showRuleWorkspace() ? workspaceSection() : null;
     const desktopPromptCreate = showDesktopPromptCreate();
     const priorPromptFields = promptCreateFields();
@@ -4147,6 +6496,11 @@ export const bootstrapAutomationRoute = (
       ? (opts.now ?? Date.now)() : undefined;
     const agendaScroll = agendaNow !== undefined && routeRoot.querySelector?.('.automation-agenda')
       ? readListScroll(opts.root) : undefined;
+    const priorWorkflowVersions = workflowVersions();
+    const priorWorkflowVersion = checkedWorkflowVersion(priorWorkflowVersions)?.value;
+    const workflowVersionsScroll = priorWorkflowVersions ? readListScroll(priorWorkflowVersions) : undefined;
+    const doneScroll = activeSection === 'done' && doneHeading() ? readListScroll(opts.root) : undefined;
+    const focusedDoneControl = activeSection === 'done' ? activeElement?.getAttribute?.(AUTOMATION_DONE_CONTROL_ATTR) : null;
     const workspacePosition = desktopWorkspace && routeRoot.querySelector?.('.automation-rule-workspace')
       ? captureWorkspacePosition() : undefined;
     const priorInspector = workspaceInspectorElement();
@@ -4165,6 +6519,15 @@ export const bootstrapAutomationRoute = (
     const focusedRuleDetails = focusedRuleId && focusedAction?.startsWith('detail:')
       ? { verb: 'detail', section: focusedAction.slice('detail:'.length) as AutomationSectionKind, rule_id: focusedRuleId }
       : null;
+    // …and any other button of a row (its toggle, settings, Run, Remove) by its verb and section, so a toggle another
+    // screen flipped is still the one; and a filter chip. A redraw lost their focus (2026-12-06: each reactive fire
+    // redraws, so each email an automation answers); they go back below, where nothing else took it.
+    const [focusedVerb, focusedSectionKind] = focusedAction?.split(':') ?? [];
+    const focusedRowAction: AutomationActionFocus | null = focusedRuleId && focusedRuleDetails === null && focusedVerb
+      && focusedSectionKind ? { verb: focusedVerb, section: focusedSectionKind as AutomationSectionKind, rule_id: focusedRuleId }
+      : null;
+    const focusedChipValue = activeElement?.getAttribute?.(AUTOMATION_CHIP_ATTR) ?? null;
+    const focusedChip = focusedChipValue !== null && isAutomationChip(focusedChipValue) ? focusedChipValue : null;
     const focusedRetryRaw = activeElement?.getAttribute?.(
       AUTOMATION_ROUTE_RETRY_ATTR,
     );
@@ -4228,6 +6591,7 @@ export const bootstrapAutomationRoute = (
       const stillOwnsRequest =
         focusedRecipeEntriesRetry === pendingRecipeEntriesFocus
         || focusedAdd === pendingRecipeEntriesFocus
+        || (focusedMenuKey === 'add' && focusedMenuSummary)
         || (focusedAddPicker && addPickerFor === pendingRecipeEntriesFocus)
         || (focusedScheduleKind && pendingRecipeEntriesFocus === 'schedules');
       const liveOwnerMovedElsewhere =
@@ -4237,22 +6601,20 @@ export const bootstrapAutomationRoute = (
         && activeElement.isConnected !== false
         && !stillOwnsRequest;
       if (
-        activeSection !== pendingRecipeEntriesFocus
+        !showsCreateSection(pendingRecipeEntriesFocus)
         || !showList
         || liveOwnerMovedElsewhere
       ) pendingRecipeEntriesFocus = null;
     }
     if (pendingModalReturnFocus !== null) {
-      const focusedReturn =
-        activeElement?.getAttribute?.(AUTOMATION_ROUTE_ADD_ATTR)
-          === pendingModalReturnFocus;
+      const focusedReturn = activeElement === addFocusTarget(pendingModalReturnFocus);
       const liveOwnerMovedElsewhere =
         activeElement !== null
         && activeElement !== undefined
         && activeElement !== doc.body
         && activeElement.isConnected !== false;
       if (
-        activeSection !== pendingModalReturnFocus
+        !showsCreateSection(pendingModalReturnFocus)
         || !showList
         || addPickerFor !== null
         || (!focusedReturn && liveOwnerMovedElsewhere)
@@ -4263,6 +6625,26 @@ export const bootstrapAutomationRoute = (
     const focusedDetailHeading = activeElement?.hasAttribute?.(
       AUTOMATION_ROUTE_DETAIL_HEADING_ATTR,
     ) === true;
+    // A workflow link or control keeps the focus across a repaint.
+    const focusedWorkflowControl = ((): string | null => {
+      if (activeSection === 'workflows' && detailId !== null && activeElement?.hasAttribute?.('data-recued-automation-back')) {
+        return '[data-recued-automation-back]';
+      }
+      for (const attr of [AUTOMATION_WORKFLOW_REPLAY_ATTR, AUTOMATION_WORKFLOW_CLOSE_ATTR, AUTOMATION_WORKFLOW_RETRY_ATTR,
+        AUTOMATION_WORKFLOW_LIST_RETRY_ATTR, AUTOMATION_DISH_WORKFLOW_ATTR,
+        AUTOMATION_WORKFLOW_VERSION_ATTR, AUTOMATION_WORKFLOW_STALLED_RUN_ATTR]) {
+        const value = activeElement?.getAttribute?.(attr);
+        if (value === null || value === undefined) continue;
+        return value === '' ? `[${attr}]` : `[${attr}="${value.replace(/["\\]/gu, '\\$&')}"]`;
+      }
+      if (activeSection === 'workflows' && detailId === null) {
+        if (activeElement?.id === 'automation-workflows-heading') return '#automation-workflows-heading';
+        const entry = activeElement?.closest?.(`[${AUTOMATION_WORKFLOW_ENTRY_ATTR}]`);
+        const id = entry?.getAttribute(AUTOMATION_WORKFLOW_ENTRY_ATTR);
+        if (id) return `[${AUTOMATION_WORKFLOW_ENTRY_ATTR}="${id.replace(/["\\]/gu, '\\$&')}"] a`;
+      }
+      return null;
+    })();
     if (
       pendingActionFocus !== null
       && activeElement !== null
@@ -4291,6 +6673,11 @@ export const bootstrapAutomationRoute = (
         === true
         ? 'origin'
         : null;
+    const focusedAiControl = aiControlAt(activeElement);
+    const focusedAiButton = aiButtonAt(activeElement);
+    // A control kept for the owner while its dish is written is theirs no longer once they are somewhere else.
+    if (aiFocusRequest?.held !== undefined && activeElement !== null && activeElement !== undefined
+      && activeElement !== doc.body && activeElement !== doc.documentElement) aiFocusRequest = null;
     const focusedPickerShell = activeElement?.closest?.('[data-ref-picker]');
     const focusedPickerId = activeElement?.hasAttribute?.(
       RefPicker.REF_PICKER_INPUT_ATTR,
@@ -4321,10 +6708,26 @@ export const bootstrapAutomationRoute = (
           end: (activeElement as HTMLInputElement).selectionEnd,
         };
     const focusedDetailPanel = oneOffEditor?.host.contains(activeElement ?? null)
+      || scheduleSkipPanel?.host.contains(activeElement ?? null)
+      || schedulePausePanel?.host.contains(activeElement ?? null)
+      || tracePanel?.host.contains(activeElement ?? null)
+      || aiCallsPanel?.host.contains(activeElement ?? null)
+      || aiLogPanel?.host.contains(activeElement ?? null)
+      || aiWhatPanel?.panel.host.contains(activeElement ?? null)
+      || aiLearnedPanel?.host.contains(activeElement ?? null)
+      || aiSettingsPanel?.host.contains(activeElement ?? null)
       || [...rehearsalPanels.values(), ...localWritePanels.values(), ...preapprovalPanels.values()]
         .some(item => item.host.contains(activeElement ?? null))
       ? activeElement : null;
     oneOffEditor?.host.remove();
+    scheduleSkipPanel?.host.remove();
+    schedulePausePanel?.host.remove();
+    tracePanel?.host.remove();
+    aiCallsPanel?.host.remove();
+    aiLogPanel?.host.remove();
+    aiWhatPanel?.panel.host.remove();
+    aiLearnedPanel?.host.remove();
+    aiSettingsPanel?.host.remove();
     for (const item of rehearsalPanels.values()) item.host.remove();
     for (const item of localWritePanels.values()) item.host.remove();
     for (const item of preapprovalPanels.values()) item.host.remove();
@@ -4337,44 +6740,77 @@ export const bootstrapAutomationRoute = (
     const alarmFocus = alarmHost.contains?.(doc.activeElement) ? doc.activeElement as HTMLElement : null;
     if (alarmForm) alarmHost.remove();
     if (promptPanel) promptHost.remove();
-    const historyLink = '<a href="#logs">Run history <span aria-hidden="true">→</span></a>';
-    const headerActions = desktopMedia?.matches === true && activeSection === 'all' && detailId === null
-      ? `<span class="automation-header-actions">
-          <a class="automation-button" href="#automation/auto-run">Review auto-run</a>
-          <a class="automation-button" href="#automation/triggers">Review triggers</a>
-          <a class="automation-button" href="#automation/schedules">Review schedules</a>
-          <a class="automation-button" href="#logs">Run history <span aria-hidden="true">→</span></a>
-        </span>`
-      : historyLink;
+    const workflowDetail = activeSection === 'workflows' && detailId !== null;
+    const pageAction = workflowDetail ? detailBackButton(false, ' automation-workflow-back')
+      : `<a href="#logs"${showsOverview() ? ' class="automation-overview-history"' : ''}>Run history <span aria-hidden="true">→</span></a>`;
+    const heading = `<h1 class="automation-title" ${AUTOMATION_ROUTE_HEADING_ATTR}>Automation</h1>`;
+    const compactHeader = activeSection === 'schedules' || activeSection === 'done' || activeSection === 'workflows';
+    const pageHeader = showsOverview() ? `
+      <header class="automation-overview-header">
+        ${heading}
+        ${subNav()}
+        ${pageAction}
+        <div class="automation-overview-actions">
+          ${desktopMedia?.matches === true ? renderOverviewMenu('review', 'Review rules',
+            '<a href="#automation/auto-run">Review auto-run</a>'
+            + '<a href="#automation/triggers">Review triggers</a>'
+            + '<a href="#automation/schedules">Review schedules</a>'
+            + closureCalendarsButton()) : ''}
+          ${renderOverviewMenu('add', 'Add automation', addButton('schedules') + addButton('triggers'), 'primary')}
+        </div>
+        ${lockBanner()}
+      </header>` : `
+      <div class="automation-page-header${compactHeader ? ' automation-compact-header' : ''}">
+        <header class="automation-header">
+          <div>
+            ${heading}
+            ${compactHeader ? '' : '<p class="automation-subtitle">Schedule reminders, run AI requests, and keep your recipes working for you.</p>'}
+          </div>
+          ${pageAction}
+        </header>
+        ${lockBanner()}
+        ${subNav()}
+      </div>`;
     const panel = opts.initialPromptId
       ? `<p><button type="button" class="automation-button" data-prompt-detail-back>${opts.promptSearchReturnHash ? 'Back to search' : listMemory?.activeSection === 'coming-up' && listMemory.destinationHash === doc.defaultView?.location.hash ? 'Back to Coming up' : 'Back to schedules'}</button></p><div data-prompt-selected-slot></div>`
       : desktopWorkspace
-      ? `${desktopWorkspace === 'auto-run' ? '' : filterBar()}${desktopWorkspace === 'schedules' ? missedRunsCard() : ''}${hiddenWorkspaceAlerts(desktopWorkspace)}
+      ? `${desktopWorkspace === 'triggers' ? filterBar() : ''}${desktopWorkspace === 'schedules' ? missedRunsCard() : ''}${hiddenWorkspaceAlerts(desktopWorkspace)}
         <div class="automation-rule-workspace" ${RULE_WORKSPACES[desktopWorkspace].attr}>
           ${activeSectionHtml(true)}
           ${desktopPromptCreate ? '<section class="automation-prompt-create" aria-label="New scheduled prompt" data-prompt-create-slot></section>'
             : detailId !== null ? renderDetail(true)
             : `<p class="automation-rule-inspector-empty">${RULE_WORKSPACES[desktopWorkspace].hint}</p>`}
         </div>`
-      : detailId !== null ? renderDetail() : `${filterBar()}${activeSectionHtml(false, agendaNow)}`;
-    routeRoot.innerHTML = `
-      <div class="automation-page-header">
-        <header class="automation-header">
-          <div>
-            <h1 class="automation-title" ${AUTOMATION_ROUTE_HEADING_ATTR}>Automation</h1>
-            <p class="automation-subtitle">Schedule reminders, run AI requests, and keep your recipes working for you.</p>
-          </div>
-          ${headerActions}
-        </header>
-        ${lockBanner()}
-        ${subNav()}
-      </div>
+      : detailId !== null ? renderDetail() : `${showsOverview() || compactHeader ? '' : filterBar()}${activeSectionHtml(false, agendaNow)}`;
+    const markup = `
+      ${pageHeader}
       <div ${AUTOMATION_ROUTE_SECTION_PANEL_ATTR}
         id="recued-automation-section-panel" role="tabpanel"
-        ${desktopWorkspace ? `aria-label="${SECTION_LABEL[desktopWorkspace]}"` : `aria-labelledby="recued-automation-section-tab-${activeSection}"`}>
+        ${desktopWorkspace || activeSection === 'workflows'
+          ? `aria-label="${SECTION_LABEL[desktopWorkspace ?? activeSection]}"`
+          : `aria-labelledby="recued-automation-section-tab-${activeSection}"`}>
         ${panel}
       </div>
     `;
+    // D-410 part 5b, step 4 — a focused box with text typed in it, taken out of the page, dispatches its `change` and
+    // its leaving as it goes (Chrome does): a redraw commits nothing, so the box's listener ignores what drawing dispatches.
+    drawing = true;
+    try {
+      routeRoot.innerHTML = markup;
+    } finally {
+      drawing = false;
+    }
+    if (openMenuKey || focusedMenuKey) {
+      for (const menu of routeRoot.querySelectorAll?.<HTMLDetailsElement>(`[${AUTOMATION_OVERVIEW_MENU_ATTR}]`) ?? []) {
+        const key = menu.getAttribute(AUTOMATION_OVERVIEW_MENU_ATTR);
+        if (key === openMenuKey) menu.open = true;
+        if (key === focusedMenuKey && focusedMenuSummary) menu.querySelector<HTMLElement>('summary')?.focus({ preventScroll: true });
+        else if (key === focusedMenuKey && focusedMenuLink) {
+          Array.from(menu.querySelectorAll('a')).find(link => link.getAttribute('href') === focusedMenuLink)?.focus({ preventScroll: true });
+        }
+      }
+      placeOverviewMenu();
+    }
     if (comingUpOpening) for (const link of routeRoot.querySelectorAll?.('[data-coming-up-prompt]') ?? []) link.setAttribute('aria-disabled', 'true');
     if (comingUpFocus) findComingUpLink(comingUpFocus)?.focus({ preventScroll: true });
     if (comingUpConversationFocus) findComingUpLink(comingUpConversationFocus, 'conversation')?.focus({ preventScroll: true });
@@ -4394,6 +6830,28 @@ export const bootstrapAutomationRoute = (
     alarmFocus?.focus?.({ preventScroll: true });
     if (focusedScheduleKind) routeRoot.querySelector<HTMLElement>('[data-automation-schedule-kind]')?.focus?.({ preventScroll: true });
     mountRehearsal();
+    const aiWhatSlot = aiWhatPanel !== null ? routeRoot.querySelector?.('[data-ai-automation-what-slot]') : null;
+    if (aiWhatSlot && aiWhatPanel) aiWhatSlot.replaceWith(aiWhatPanel.panel.host);
+    const aiSettingsSlot = aiSettingsPanel !== null ? routeRoot.querySelector?.('[data-ai-automation-settings-slot]') : null;
+    if (aiSettingsSlot && aiSettingsPanel) aiSettingsSlot.replaceWith(aiSettingsPanel.host);
+    const aiLearnedSlot = aiLearnedPanel !== null ? routeRoot.querySelector?.('[data-ai-automation-learned-slot]') : null;
+    if (aiLearnedSlot && aiLearnedPanel) aiLearnedSlot.replaceWith(aiLearnedPanel.host);
+    const aiLogSlot = aiLogPanel !== null ? routeRoot.querySelector?.('[data-ai-automation-log-slot]') : null;
+    if (aiLogSlot && aiLogPanel) aiLogSlot.replaceWith(aiLogPanel.host);
+    const aiCallsSlot = opts.rehearsalCall ? routeRoot.querySelector?.('[data-schedule-ai-calls-slot]') : null;
+    if (aiCallsPanel && (aiCallsPanel.id !== detailId || !aiCallsSlot)) {
+      aiCallsPanel.panel.dispose();
+      aiCallsPanel = null;
+    }
+    if (aiCallsSlot && detailId !== null && opts.rehearsalCall) {
+      if (!aiCallsPanel) {
+        const host = doc.createElement('section');
+        host.className = 'automation-detail-section';
+        host.setAttribute('aria-label', 'Daily AI call limit');
+        aiCallsPanel = { id: detailId, host, panel: mountScheduleAiCallsPanel({ host, scheduleId: detailId, call: opts.rehearsalCall }) };
+      }
+      aiCallsSlot.replaceWith(aiCallsPanel.host);
+    }
     // The review is portalled. A repaint reattaches its owner, while switching
     // rules leaves the old owner's panel detached.
     for (const item of rehearsalPanels.values()) {
@@ -4402,6 +6860,51 @@ export const bootstrapAutomationRoute = (
     if (oneOffEditor && activeSection === 'schedules' && detailId === oneOffEditor.id) {
       oneOffEditor.panel.update(schedules.find(s => s.schedule_id === oneOffEditor!.id) ?? null);
       routeRoot.querySelector?.('[data-recued-one-off-slot]')?.replaceWith(oneOffEditor.host);
+    }
+    const skipSlot = opts.scheduleSkipCallers ? routeRoot.querySelector?.('[data-schedule-skip-slot]') : null;
+    if (scheduleSkipPanel && (scheduleSkipPanel.id !== detailId || !skipSlot)) {
+      scheduleSkipPanel.panel.dispose();
+      scheduleSkipPanel = null;
+    }
+    const skipSchedule = skipSlot ? schedules.find(s => s.schedule_id === detailId) : undefined;
+    if (skipSlot && skipSchedule && opts.scheduleSkipCallers) {
+      if (!scheduleSkipPanel) {
+        const host = doc.createElement('div');
+        const panel = mountScheduleSkipControls({ host, schedule: skipSchedule, calls: opts.scheduleSkipCallers,
+          now: opts.now ?? Date.now, serverTimeZone: opts.serverTimeZone, refresh: loadAll,
+          onCurrent: current => {
+            if (disposed) return;
+            scheduleReadEpoch++;
+            schedules = schedules.map(row => row.schedule_id === current.schedule_id ? current : row);
+            render();
+          },
+        });
+        scheduleSkipPanel = { id: skipSchedule.schedule_id, host, panel };
+      } else scheduleSkipPanel.panel.update(skipSchedule);
+      skipSlot.replaceWith(scheduleSkipPanel.host);
+    }
+    const pauseSlot = opts.schedulePauseCallers ? routeRoot.querySelector('[data-schedule-pause-slot]') : null;
+    if (schedulePausePanel && (schedulePausePanel.id !== detailId || !pauseSlot)) {
+      schedulePausePanel.panel.dispose();
+      schedulePausePanel = null;
+    }
+    const pauseSchedule = pauseSlot ? schedules.find(s => s.schedule_id === detailId) : undefined;
+    if (pauseSlot && pauseSchedule && opts.schedulePauseCallers) {
+      if (!schedulePausePanel) {
+        const host = doc.createElement('div');
+        const panel = mountSchedulePauseControls({ host, schedule: pauseSchedule, calls: opts.schedulePauseCallers,
+          now: opts.now ?? Date.now, refresh: loadAll,
+          onCurrent: current => {
+            if (disposed) return;
+            scheduleReadEpoch++;
+            schedules = schedules.map(row => row.schedule_id === current.schedule_id ? current : row);
+            watchSchedulePauseDeadline();
+            render();
+          },
+        });
+        schedulePausePanel = { id: pauseSchedule.schedule_id, host, panel };
+      } else schedulePausePanel.panel.update(pauseSchedule);
+      pauseSlot.replaceWith(schedulePausePanel.host);
     }
     if (focusedDetailPanel?.isConnected && (doc.activeElement === doc.body || doc.activeElement == null)) focusListTarget(focusedDetailPanel);
     if (focusedSection !== null) {
@@ -4443,6 +6946,18 @@ export const bootstrapAutomationRoute = (
       ) as HTMLElement | null;
       replacement?.focus?.({ preventScroll: true });
     }
+    // A control disabled while its dish is written takes the focus back once it is not, unless the owner moves first.
+    if (focusedAiControl !== null && !keepAiControl(focusedAiControl) && findAiControl(focusedAiControl) !== null) {
+      const { text: _typed, ...control } = focusedAiControl;
+      aiFocusRequest = { ...control, held: routeInteractions };
+    }
+    if (aiFocusRequest !== null) {
+      const request = aiFocusRequest;
+      // Held while its control is disabled (its dish being written), dropped once it is gone, or once the owner has
+      // pressed or typed anything since.
+      if ((request.held !== undefined && request.held !== routeInteractions)
+        || keepAiControl(request) || findAiControl(request) === null) aiFocusRequest = null;
+    }
     if (pendingActionFocus !== null) {
       const replacement = findActionFocusTarget(pendingActionFocus)
         ?? (busy.has(pendingActionFocus.rule_id)
@@ -4457,6 +6972,29 @@ export const bootstrapAutomationRoute = (
         ?? (desktopWorkspace ? routeRoot.querySelector<HTMLElement>('.automation-rule-workspace .automation-section-title') : null));
     }
     if (focusedDetailHeading) focusRenderedDetailHeading();
+    if (focusedWorkflowControl !== null) {
+      // The same control, else (Close once closed, a Retry once read) the page's heading, or the list's.
+      const replacement = routeRoot.querySelector?.(focusedWorkflowControl) as HTMLElement | null | undefined;
+      if (replacement) replacement.focus?.({ preventScroll: true });
+      else if (detailId !== null) focusRenderedDetailHeading();
+      else (routeRoot.querySelector?.('#automation-workflows-heading') as HTMLElement | null | undefined)?.focus?.({ preventScroll: true });
+    }
+    // D-410 slice 9 (ruling 27) — and a link to its settings, to them.
+    if (pendingAiSettingsFocus) {
+      if (routeInteractions > 0 || detailId !== opts.initialDetailId) pendingAiSettingsFocus = false;
+      else if (aiSettingsPanel?.host.isConnected === true) {
+        pendingAiSettingsFocus = false;
+        aiSettingsPanel.focusHeading();
+      }
+    }
+    // D-410 slice 4b — a link to an AI automation's log moves the owner to it once it shows, unless they moved first.
+    if (pendingAiLogFocus) {
+      if (routeInteractions > 0 || detailId !== opts.initialDetailId) pendingAiLogFocus = false;
+      else if (aiLogPanel?.host.isConnected === true) {
+        pendingAiLogFocus = false;
+        aiLogPanel.focusHeading();
+      }
+    }
     const inspector = workspaceInspectorElement();
     if (focusedMatchingRules) focusListTarget(inspector?.querySelector<HTMLElement>('[data-trigger-matching-rules] summary'));
     if (focusedWorkspaceClose) focusListTarget(routeRoot.querySelector<HTMLElement>('[data-recued-automation-back]'));
@@ -4499,13 +7037,11 @@ export const bootstrapAutomationRoute = (
       }
       const recipeEntriesFocus = pendingRecipeEntriesFocus
         ?? focusedRecipeEntriesRetry;
-      if (recipeEntriesFocus !== null && activeSection === recipeEntriesFocus) {
+      if (recipeEntriesFocus !== null && showsCreateSection(recipeEntriesFocus)) {
         const retry = routeRoot.querySelector?.(
           `[${AUTOMATION_ROUTE_ADD_RETRY_ATTR}="${recipeEntriesFocus}"]`,
         ) as HTMLElement | null | undefined;
-        const add = routeRoot.querySelector?.(
-          `[${AUTOMATION_ROUTE_ADD_ATTR}="${recipeEntriesFocus}"]`,
-        ) as HTMLElement | null | undefined;
+        const add = addFocusTarget(recipeEntriesFocus);
         const picker = routeRoot.querySelector?.(
           `[data-ref-picker="${ADD_PICKER_CONFIG.pickerId}"] `
           + `[${RefPicker.REF_PICKER_INPUT_ATTR}]`,
@@ -4529,9 +7065,7 @@ export const bootstrapAutomationRoute = (
       }
     }
     if (pendingModalReturnFocus !== null) {
-      const replacement = routeRoot.querySelector?.(
-        `[${AUTOMATION_ROUTE_ADD_ATTR}="${pendingModalReturnFocus}"]`,
-      ) as HTMLElement | null | undefined;
+      const replacement = addFocusTarget(pendingModalReturnFocus);
       const fallback = navTabFor(pendingModalReturnFocus);
       (replacement ?? fallback)?.focus?.({ preventScroll: true });
       if (!loading && (replacement ?? fallback) != null) {
@@ -4540,12 +7074,42 @@ export const bootstrapAutomationRoute = (
     }
     if (!loading && pendingRetryFocus !== null) pendingRetryFocus = null;
     if (focusedAdd !== null && doc.activeElement === doc.body) {
-      routeRoot.querySelector<HTMLElement>(`[${AUTOMATION_ROUTE_ADD_ATTR}="${focusedAdd}"]`)?.focus?.({ preventScroll: true });
+      const openMenu = openOverviewMenu();
+      const target = openMenu?.querySelector<HTMLElement>(`[${AUTOMATION_ROUTE_ADD_ATTR}="${focusedAdd}"]`)
+        ?? addFocusTarget(focusedAdd);
+      target?.focus?.({ preventScroll: true });
+    }
+    // D-410 part 5b, step 4 — a button of an AI automation's block keeps the focus as the page is drawn again (each
+    // email an automation answers draws it), where nothing else took it.
+    if (focusedAiButton !== null && doc.activeElement === doc.body) {
+      (Array.from(routeRoot.querySelectorAll?.(`[${ACTION_ATTR}][${ROW_ID_ATTR}]`) ?? []).find((button) =>
+        button.getAttribute(ACTION_ATTR) === focusedAiButton.action
+        && button.getAttribute(ROW_ID_ATTR) === focusedAiButton.dish_id) as HTMLElement | undefined)?.focus?.({ preventScroll: true });
+    }
+    // D-410 part 5e, step 1 — the prices block's button asked for, once the button pressed is gone (with the form, or
+    // with the recipe taken away, which stays drawn while it is written); dropped once the owner presses or types again.
+    if (aiButtonFocusRequest !== null) {
+      const wanted = aiButtonFocusRequest;
+      if (wanted.held !== routeInteractions) aiButtonFocusRequest = null;
+      else if (doc.activeElement === null || doc.activeElement === doc.body) {
+        const button = Array.from(routeRoot.querySelectorAll?.(`[${ACTION_ATTR}][${ROW_ID_ATTR}]`) ?? []).find((candidate) =>
+          candidate.getAttribute(ACTION_ATTR) === wanted.action && candidate.getAttribute(ROW_ID_ATTR) === wanted.dish_id) as HTMLElement | undefined;
+        if (button !== undefined) {
+          aiButtonFocusRequest = null;
+          button.focus?.({ preventScroll: true });
+        }
+      }
+    }
+    if (focusedRowAction !== null && doc.activeElement === doc.body) {
+      findActionFocusTarget(focusedRowAction)?.focus?.({ preventScroll: true });
+    }
+    if (focusedChip !== null && doc.activeElement === doc.body) {
+      routeRoot.querySelector<HTMLElement>(`[${AUTOMATION_CHIP_ATTR}="${focusedChip}"]`)?.focus?.({ preventScroll: true });
     }
     if (promptFocus !== null && !promptHost.isConnected && doc.activeElement === doc.body) {
       const fallback = activeSection === 'all' && chipFilter !== null
         ? routeRoot.querySelector<HTMLElement>(`[${AUTOMATION_CHIP_ATTR}="${chipFilter}"]`)
-        : routeRoot.querySelector<HTMLElement>(`[${AUTOMATION_ROUTE_ADD_ATTR}="schedules"]`) ?? navTabFor(activeSection);
+        : addFocusTarget('schedules') ?? navTabFor(activeSection);
       fallback?.focus?.({ preventScroll: true });
     }
     if (workspacePosition) restoreWorkspacePosition(workspacePosition);
@@ -4553,7 +7117,14 @@ export const bootstrapAutomationRoute = (
     if (promptFields) restoreListScroll(promptFields, promptFieldsScroll);
     if (inspector) restoreListScroll(inspector, inspectorScroll);
     if (agendaScroll) restoreListScroll(opts.root, agendaScroll);
+    if (focusedDoneControl && doc.activeElement === doc.body) focusListTarget(findDoneControl(focusedDoneControl));
+    if (doneScroll) restoreListScroll(opts.root, doneScroll);
     revealActiveSubnav();
+    const versions = workflowVersions();
+    if (versions) {
+      restoreListScroll(versions, workflowVersionsScroll);
+      if (checkedWorkflowVersion(versions)?.value !== priorWorkflowVersion) revealActiveWorkflowVersion();
+    }
     scheduleAgendaDayRefresh(agendaNow);
   };
   renderPromptOverview = () => { if (!disposed) render(); };
@@ -4650,11 +7221,19 @@ export const bootstrapAutomationRoute = (
     // A reschedule receipt or reconciliation is newer than a list requested
     // before it. Other sections can still finish their independent reads.
     if (scheduleEpoch === scheduleReadEpoch) {
-      if (schedulesResult.status === 'fulfilled') schedules = schedulesResult.value.schedules;
-      else next.schedules = messageForError(schedulesResult.reason);
+      if (schedulesResult.status === 'fulfilled') {
+        schedules = schedulesResult.value.schedules;
+        watchSchedulePauseDeadline();
+        mailboxSyncAvailable = schedulesResult.value.mailbox_sync_available === true;
+        workingDayCalendars = schedulesResult.value.working_day_calendars;
+        workingDaySchedulesAvailable = 'working_day_schedules_available' in schedulesResult.value
+          && schedulesResult.value.working_day_schedules_available === true;
+      } else next.schedules = messageForError(schedulesResult.reason);
     }
     if (triggersResult.status === 'fulfilled') {
       triggers = triggersResult.value.triggers;
+      // D-410 slice 12b, its fourth part — the mailboxes an automation reads follow its triggers.
+      aiReminderMailboxes.clear();
       loadMailFactNames();
     } else {
       next.triggers = messageForError(triggersResult.reason);
@@ -4678,6 +7257,8 @@ export const bootstrapAutomationRoute = (
       const value = dishesResult.value;
       dishesWired = value !== null;
       dishes = value?.dishes ?? [];
+      // D-410 slice 4a — a read of where an AI automation's AI may run that failed is tried again with the page's.
+      if (aiModels === 'unavailable') aiModels = null;
       // `last_runs` is omitted entirely when the server has no audit store;
       // `{}` and "absent" must read the same, so normalise here rather than
       // making every row site handle two shapes.
@@ -4740,6 +7321,22 @@ export const bootstrapAutomationRoute = (
       // additive history read after the dish list resolves.
       loadDishHistory(detailId);
     }
+    // D-410 slice 4b — and its AI automation's log and What it does, once the dish is known; What it does again when
+    // its dish's settings or triggers changed. Slice 7, part 3 — and its learned rules. Slice 9 — and its settings.
+    ensureAiLog();
+    ensureAiWhat();
+    ensureAiLearned();
+    ensureAiSettings();
+    // D-410 ruling 22, step 3c — Done, when the page opened on it (a click on its tab reads it there), and the
+    // colleagues' waits the overview counts.
+    if (activeSection === 'done' && done.pages.length === 0 && !done.loading) loadDone();
+    loadWaitingOnOthers();
+    loadStalled();
+    // D-410 ruling 23, step 23e — a workflow's page opened at its address, or the open ones; read again on a reload.
+    if (activeSection === 'workflows') {
+      if (detailId !== null) loadWorkflow(detailId);
+      else loadWorkflowList();
+    } else if (activeSection === 'all' && opts.workflowListCaller !== undefined) loadWorkflowList();
     render();
     if (clampedAgendaTop !== undefined && promptReturn) {
       if (routeInteractions === 0 && view?.location.hash === promptReturn.returnHash
@@ -4761,7 +7358,7 @@ export const bootstrapAutomationRoute = (
       if (routeInteractions === 0 && detailId === null
         && view?.location.hash === ruleReturn?.listHash
         && (doc.activeElement === doc.body || doc.activeElement === null)) {
-        focusRuleListReturn(focus, ruleReturn?.workspacePosition);
+        focusRuleListReturn(focus, ruleReturn?.workspacePosition ?? ruleReturn?.scheduleListPosition ?? ruleReturn?.overviewPosition);
       }
     }
   };
@@ -4799,12 +7396,16 @@ export const bootstrapAutomationRoute = (
       const { [sectionErrorKey(section)]: _cleared, ...rest } = mutationErrors;
       mutationErrors = rest;
     } catch (err) {
-      const message = messageForError(err);
-      rowErrors?.set(rule_id, message);
-      mutationErrors = {
-        ...mutationErrors,
-        [sectionErrorKey(section)]: message,
-      };
+      // D-410 ruling 17 — a change the owner cancelled in the warning before it changed nothing and failed at nothing:
+      // the page shows the row as it is, with nothing to say.
+      if ((err as { code?: unknown } | null)?.code !== 'aborted') {
+        const message = messageForError(err);
+        rowErrors?.set(rule_id, message);
+        mutationErrors = {
+          ...mutationErrors,
+          [sectionErrorKey(section)]: message,
+        };
+      }
     }
     // Re-list either way — on failure the fresh list shows the
     // authoritative state next to the preserved mutation error. The action
@@ -4817,6 +7418,12 @@ export const bootstrapAutomationRoute = (
       busy.delete(rule_id);
       busyActions.delete(rule_id);
       if (!disposed) render();
+      // D-410 part 5b, step 4 — a discount limit left while this dish was written goes now.
+      const leftLimit = aiDiscountAfterWrite.get(rule_id);
+      if (leftLimit !== undefined) {
+        aiDiscountAfterWrite.delete(rule_id);
+        if (!disposed) onAiAutomationDiscountLimit(rule_id, leftLimit);
+      }
       if (pendingActionFocus === focus) {
         pendingActionFocus = null;
         pendingActionFallbackFocus = null;
@@ -4910,7 +7517,7 @@ export const bootstrapAutomationRoute = (
    *  stores values, the recipe declares their shape. No recipe entry (the
    *  lazy list has not loaded, or the recipe is gone) ⇒ no editor, rather
    *  than an editor with no widgets. */
-  const openDishConfigModal = (d: Dish): void => {
+  const openDishConfigModal = (d: DishListRow): void => {
     if (doc === undefined) return;
     const entry = (recipeEntries ?? []).find((r) => r.recipe_id === d.recipe_id);
     if (entry === undefined) return;
@@ -5012,6 +7619,12 @@ export const bootstrapAutomationRoute = (
       render();
       return;
     }
+    // D-410 slice 4a — a recipe that declares an AI automation asks where its AI runs, read now: the owner may have
+    // just set a model up. A read that fails asks nothing, and the dish starts with none.
+    const aiModelsRead = opts.aiAutomationModels !== undefined && aiAutomationUsesModel(recipeAiAutomationWorks(entry.recipe))
+      ? await opts.aiAutomationModels().then((choices) => choices, () => undefined)
+      : undefined;
+    if (disposed || autoRunConfigHandle !== null) return;
     const mine = mineNow();
     const mode: DishFormMode = mine.length > 0 ? 'add'
       : startsOnItsOwn(entry.recipe) ? 'switch-on' : 'save-settings';
@@ -5027,6 +7640,7 @@ export const bootstrapAutomationRoute = (
       },
       ...formPickers(entry),
       ...(connectionSlots !== undefined ? { connectionSlots } : {}),
+      ...(aiModelsRead !== undefined ? { aiModels: aiModelsRead } : {}),
       onCreated: (_dish, scheduleError) => {
         if (scheduleError !== null && !disposed) {
           mutationErrors = {
@@ -5166,6 +7780,8 @@ export const bootstrapAutomationRoute = (
     }
     if (token === activeSection) return true;
     activeSection = token;
+    // D-410 ruling 22, step 3c — Done reads what finished each time it opens.
+    if (token === 'done') loadDone();
     // Switching sections leaves any open detail (it belongs to the
     // previous section), closes an open Add disclosure (per-section
     // state — returning later shouldn't resurrect it; codex R21 LOW),
@@ -5300,6 +7916,16 @@ export const bootstrapAutomationRoute = (
 
   const onSubnavKeyDown = (ev: Event): void => {
     const event = ev as KeyboardEvent;
+    if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing) {
+      const menu = (event.target as Element | null)?.closest?.<HTMLDetailsElement>(`[${AUTOMATION_OVERVIEW_MENU_ATTR}][open]`);
+      if (menu) {
+        menu.open = false;
+        menu.querySelector<HTMLElement>('summary')?.focus();
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+    }
     if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && showRuleWorkspace()
       && (event.target as Element | null)?.closest?.('.automation-rule-inspector, .automation-rule-select[aria-current="true"]')
       && closeWorkspaceRule()) {
@@ -5373,6 +7999,60 @@ export const bootstrapAutomationRoute = (
   };
 
   const onClick = (ev: Event): void => {
+    const navigationClick = ev as MouseEvent;
+    const followLink = !ev.defaultPrevented && !(navigationClick.button > 0 || navigationClick.ctrlKey
+      || navigationClick.metaKey || navigationClick.shiftKey || navigationClick.altKey);
+    if (activeSection === 'done' && view && followLink) {
+      const link = (ev.target as Element | null)?.closest?.(`a[${AUTOMATION_DONE_CONTROL_ATTR}]`);
+      if (link) {
+        const focus = link.getAttribute(AUTOMATION_DONE_CONTROL_ATTR);
+        const destinationHash = link.getAttribute('href');
+        if (focus && destinationHash) {
+          const visit: DoneVisit = {
+            key: Math.random().toString(36).slice(2),
+            listHash: view.location.hash,
+            destinationHash,
+            pages: done.pages,
+            error: done.error,
+            recipe: recipeFilter,
+            expanded: [...expandedDoneWorkflows],
+            scroll: readListScroll(opts.root),
+            focus,
+          };
+          try {
+            view.history.replaceState({ ...view.history.state, recuedAutomationDoneList: visit.key }, '');
+            doneVisits.set(navigationOwner, visit);
+            pendingDoneReview = focus.startsWith('workflow:') ? visit : undefined;
+          } catch {
+            // Keep the normal link when History is unavailable.
+          }
+        }
+        return;
+      }
+    }
+    if (activeSection === 'workflows' && detailId === null && view && followLink) {
+      const link = (ev.target as Element | null)?.closest?.(`[${AUTOMATION_WORKFLOW_LIST_ATTR}] [${AUTOMATION_WORKFLOW_ENTRY_ATTR}] a`);
+      const workflowId = link?.closest?.(`[${AUTOMATION_WORKFLOW_ENTRY_ATTR}]`)?.getAttribute(AUTOMATION_WORKFLOW_ENTRY_ATTR);
+      const destinationHash = link?.getAttribute('href');
+      if (workflowId && destinationHash) {
+        const visit: WorkflowListVisit = {
+          key: Math.random().toString(36).slice(2), listHash: view.location.hash, destinationHash,
+          workflowId, recipe: recipeFilter, status: workflowStatusFilter, scroll: readListScroll(opts.root),
+        };
+        try {
+          view.history.replaceState({ ...view.history.state, recuedAutomationWorkflowList: visit.key }, '');
+          workflowListVisits.set(navigationOwner, visit);
+          openingWorkflowFromList = visit;
+        } catch {
+          // Keep the normal link when History is unavailable.
+        }
+        return;
+      }
+    }
+    if ((ev.target as Element | null)?.closest?.('[data-automation-dish-groups]')) {
+      dishGroups?.open();
+      return;
+    }
     const promptLink = (ev.target as Element | null)?.closest?.('[data-coming-up-prompt]');
     if (promptLink) {
       const mouse = ev as MouseEvent;
@@ -5398,6 +8078,73 @@ export const bootstrapAutomationRoute = (
     if ((ev.target as Element | null)?.closest?.('[data-prompt-overview-retry]')) {
       void promptPanel?.refresh(); return;
     }
+    const calendars = (ev.target as Element | null)?.closest?.('[data-automation-closure-calendars]');
+    if (calendars) {
+      if (!opts.closureCalendars || !workingDayCalendars || closureCalendarsDialog) return;
+      const reviewMenu = calendars.closest?.<HTMLDetailsElement>(`[${AUTOMATION_OVERVIEW_MENU_ATTR}]`);
+      if (reviewMenu) reviewMenu.open = false;
+      closureCalendarsDialog = openClosureCalendarsDialog({
+        document: doc, calendars: workingDayCalendars, callers: opts.closureCalendars,
+        scheduleName: row => {
+          const dish = dishes.find(candidate => candidate.dish_id === row.dish_id);
+          return dish ? `${nameFor(row.recipe_id)} · ${dish.name}` : nameFor(row.recipe_id);
+        },
+        onClose: saved => {
+          closureCalendarsDialog = null;
+          if (!disposed && saved) void loadAll();
+          if (!disposed && reviewMenu && showsOverview()) {
+            routeRoot.querySelector<HTMLElement>(`[${AUTOMATION_OVERVIEW_MENU_ATTR}="review"] summary`)?.focus();
+          }
+        },
+      });
+      return;
+    }
+    const timingButton = (ev.target as Element | null)?.closest?.('[data-edit-working-day-schedule]');
+    if (timingButton) {
+      const id = timingButton.getAttribute('data-edit-working-day-schedule');
+      const schedule = schedules.find(row => row.schedule_id === id);
+      const read = opts.recipeEntriesCaller;
+      if (!schedule || !read || openModal || busy.has(schedule.schedule_id)) return;
+      const interaction = routeInteractions;
+      const ownsVisit = () => !disposed && !openModal && detailId === id && interaction === routeInteractions;
+      void (recipeEntries ? Promise.resolve({ recipes: recipeEntries }) : read()).then(({ recipes }) => {
+        if (!ownsVisit()) return;
+        const entry = recipes.find(row => row.recipe_id === schedule.recipe_id);
+        if (!entry) throw new Error('The recipe for this schedule is unavailable.');
+        openCreateModal(entry, 'schedule', schedule.schedule_id);
+      }).catch(err => {
+        if (!ownsVisit()) return;
+        scheduleMutationErrors.set(schedule.schedule_id, messageForError(err));
+        render();
+      });
+      return;
+    }
+    const mailboxSyncButton = (ev.target as Element | null)?.closest?.('[data-edit-schedule-mailbox-sync]');
+    if (mailboxSyncButton) {
+      const id = mailboxSyncButton.getAttribute('data-edit-schedule-mailbox-sync');
+      const schedule = schedules.find(s => s.schedule_id === id);
+      if (!schedule || schedule.mode === 'one_shot' || !opts.mailboxCallers || !opts.schedulesUpdateCaller
+        || !mailboxSyncAvailable || mailboxSyncEditor || busy.has(schedule.schedule_id)) return;
+      const update = opts.schedulesUpdateCaller;
+      mailboxSyncEditor = openScheduleMailboxSyncEditor({
+        document: doc,
+        schedule,
+        mailboxes: opts.mailboxCallers,
+        save: async mailbox_sync => (await update({ schedule_id: schedule.schedule_id, mailbox_sync })).schedule,
+        onSaved: saved => {
+          scheduleReadEpoch++;
+          schedules = schedules.map(row => row.schedule_id === saved.schedule_id
+            ? { ...row, mailbox_sync: saved.mailbox_sync } : row);
+          if (!disposed) { render(); void loadAll(); }
+        },
+        onClose: () => {
+          mailboxSyncEditor = null;
+          if (disposed || detailId !== schedule.schedule_id) return;
+          routeRoot.querySelector<HTMLElement>('[data-edit-schedule-mailbox-sync]')?.focus({ preventScroll: true });
+        },
+      });
+      return;
+    }
     const rescheduleButton = (ev.target as Element | null)?.closest?.('[data-recued-reschedule-one-off]');
     if (rescheduleButton) {
       const id = rescheduleButton.getAttribute('data-recued-reschedule-one-off');
@@ -5419,10 +8166,19 @@ export const bootstrapAutomationRoute = (
             : schedules.filter(s => s.schedule_id !== schedule.schedule_id);
           if (!disposed) render();
         },
-        onClose: () => { if (oneOffEditor?.panel.pending()) return; oneOffEditor?.panel.dispose(); oneOffEditor = null; render(); },
+        onClose: () => {
+          if (oneOffEditor?.panel.pending()) return;
+          oneOffEditor?.panel.dispose();
+          oneOffEditor = null;
+          render();
+          const resumeFocus = routeRoot.querySelector<HTMLButtonElement>('[data-recued-reschedule-one-off]');
+          if (resumeFocus) resumeFocus.focus();
+          else focusRenderedDetailHeading();
+        },
       });
       oneOffEditor = { id: schedule.schedule_id, host, panel }; render();
       host.scrollIntoView?.({ block: 'nearest' });
+      panel.focusTime();
       return;
     }
     // D-266 — the missed-run card's two buttons. Probed first because
@@ -5438,6 +8194,63 @@ export const bootstrapAutomationRoute = (
         missedRunsButton.getAttribute(MISSED_RUNS_ACTION_ATTR),
       );
       if (parsed !== null) void answerMissedRuns(parsed.answer, parsed.recipe_id);
+      return;
+    }
+    // D-410 ruling 23, step 23c — Close a stalled workflow, or save the quiet period's hours.
+    const stalledTarget = ev.target as (Element & { closest?: (selector: string) => Element | null }) | null;
+    const stalledClose = stalledTarget?.closest?.(`[${AUTOMATION_STALLED_CLOSE_ATTR}]`);
+    if (stalledClose) {
+      const workflow_id = stalledClose.getAttribute(AUTOMATION_STALLED_CLOSE_ATTR);
+      if (workflow_id) void closeStalled(workflow_id);
+      return;
+    }
+    if (stalledTarget?.closest?.(`[${AUTOMATION_STALLED_QUIET_SAVE_ATTR}]`)) {
+      const input = routeRoot.querySelector?.(`[${AUTOMATION_STALLED_QUIET_ATTR}]`) as { value?: string } | null | undefined;
+      void saveQuietHours(input?.value ?? '');
+      return;
+    }
+    // D-410 ruling 23, step 23e — on a workflow's page: use a branch's version, Close it, or read it again; on the list
+    // of them, read it again.
+    const workflowReplay = stalledTarget?.closest?.(`[${AUTOMATION_WORKFLOW_REPLAY_ATTR}]`);
+    if (workflowReplay) {
+      const branch_id = workflowReplay.getAttribute(AUTOMATION_WORKFLOW_REPLAY_ATTR);
+      if (branch_id) void replayWorkflowBranch(branch_id);
+      return;
+    }
+    if (stalledTarget?.closest?.(`[${AUTOMATION_WORKFLOW_CLOSE_ATTR}]`)) {
+      void closeWorkflowPage();
+      return;
+    }
+    if (stalledTarget?.closest?.(`[${AUTOMATION_WORKFLOW_RETRY_ATTR}]`)) {
+      if (activeSection === 'workflows' && detailId !== null) {
+        loadWorkflow(detailId);
+        render();
+      }
+      return;
+    }
+    if (stalledTarget?.closest?.(`[${AUTOMATION_WORKFLOW_LIST_RETRY_ATTR}]`)) {
+      loadWorkflowList();
+      render();
+      return;
+    }
+    // D-410 ruling 22, step 3c — Done's next seven days, or its first page again after it failed.
+    const doneTarget = ev.target as (Element & { closest?: (selector: string) => Element | null }) | null;
+    const doneToggle = doneTarget?.closest?.(`[${AUTOMATION_DONE_TOGGLE_ATTR}]`);
+    if (doneToggle && activeSection === 'done') {
+      const id = doneToggle.getAttribute(AUTOMATION_DONE_TOGGLE_ATTR);
+      if (id !== null) {
+        if (!expandedDoneWorkflows.delete(id)) expandedDoneWorkflows.add(id);
+        render();
+      }
+      return;
+    }
+    const doneMore = doneTarget?.closest?.(`[${AUTOMATION_DONE_MORE_ATTR}]`);
+    const doneRetry = doneMore ? null : doneTarget?.closest?.(`[${AUTOMATION_DONE_RETRY_ATTR}]`);
+    if (doneMore || doneRetry) {
+      if (activeSection !== 'done' || done.loading) return;
+      const oldest = done.pages[done.pages.length - 1];
+      loadDone(doneMore ? oldest?.from : undefined, true);
+      render();
       return;
     }
     const dishHistoryRetryButton = (ev.target as (Element & {
@@ -5474,7 +8287,7 @@ export const bootstrapAutomationRoute = (
       if (
         section === null
         || !isAutomationCreateSectionToken(section)
-        || activeSection !== section
+        || !showsCreateSection(section)
         || recipeEntriesError === null
         || recipeEntriesRequest !== null
       ) return;
@@ -5509,7 +8322,14 @@ export const bootstrapAutomationRoute = (
       closest?: (selector: string) => Element | null;
     }) | null)?.closest?.('[data-recued-automation-back]');
     if (backButton) {
+      if ((openedWorkflowFromDone() || openedWorkflowFromList()) && view) {
+        view.history.back();
+        return;
+      }
       if (closeWorkspaceRule()) return;
+      const origin: AutomationRuleReturn | undefined = view?.history?.state?.recuedAutomationRuleReturn;
+      const listPosition = origin?.owner === historyOwner && origin?.detailHash === view?.location.hash
+        ? origin.scheduleListPosition ?? origin.overviewPosition : undefined;
       const returnFocus = detailId === null
         ? null
         : {
@@ -5523,17 +8343,21 @@ export const bootstrapAutomationRoute = (
         activeSection = detailReturnSection;
         detailReturnSection = null;
       }
+      // D-410 ruling 23, step 23e — from a workflow's page, the open ones, read again.
+      if (activeSection === 'workflows') loadWorkflowList();
       syncHash('replace');
       render();
-      focusRuleListReturn(returnFocus);
+      focusRuleListReturn(returnFocus, listPosition);
       return;
     }
     // R21 create path — the per-section Add disclosure.
-    const add = (ev.target as (Element & {
-      closest?: (selector: string) => Element | null;
-    }) | null)?.closest?.(`[${AUTOMATION_ROUTE_ADD_ATTR}]`);
+    const targetAdd = ev.target as Element | null;
+    const add = targetAdd?.closest?.(`[${AUTOMATION_ROUTE_ADD_ATTR}]`)
+      ?? targetAdd?.closest?.('[data-automation-close-create]');
     if (add) {
-      const section = add.getAttribute(AUTOMATION_ROUTE_ADD_ATTR);
+      const section = add.getAttribute(AUTOMATION_ROUTE_ADD_ATTR) ?? add.getAttribute('data-automation-close-create');
+      const menu = add.closest?.<HTMLDetailsElement>(`[${AUTOMATION_OVERVIEW_MENU_ATTR}="add"]`);
+      if (menu) menu.open = false;
       if (section === 'schedules' && opts.rehearsalCall) {
         if (alarmForm?.pending() || promptPanel?.pending()) return;
         if (promptPanel?.hasDraft()) { promptPanel.openCreate(); return; }
@@ -5544,15 +8368,16 @@ export const bootstrapAutomationRoute = (
         addPickerFor = opening ? section : null;
         if (!alarmForm?.hasDraft() && !promptPanel?.hasDraft()) scheduleCreateKind = null;
         pendingRecipeEntriesFocus = null; render();
-        routeRoot.querySelector<HTMLElement>(opening ? '[data-automation-schedule-kind]'
-          : `[${AUTOMATION_ROUTE_ADD_ATTR}="schedules"]`)?.focus();
+        const next = opening ? routeRoot.querySelector<HTMLElement>('[data-automation-schedule-kind]')
+          : addFocusTarget('schedules');
+        next?.focus();
         return;
       }
       if (section === 'triggers' || section === 'schedules' || section === 'dishes') {
         const opening = addPickerFor !== section;
         addPickerFor = opening ? section : null;
         pendingRecipeEntriesFocus =
-          opening && recipeEntries === null && doc.activeElement === add
+          opening && recipeEntries === null && (doc.activeElement === add || menu)
             ? section
             : null;
         if (addPickerFor !== null) void loadRecipeEntries();
@@ -5571,13 +8396,9 @@ export const bootstrapAutomationRoute = (
                   `[data-ref-picker="${ADD_PICKER_CONFIG.pickerId}"] `
                   + `[${RefPicker.REF_PICKER_INPUT_ATTR}]`,
                 )
-              : routeRoot.querySelector?.(
-                  `[${AUTOMATION_ROUTE_ADD_ATTR}="${section}"]`,
-                )
-          : routeRoot.querySelector?.(
-              `[${AUTOMATION_ROUTE_ADD_ATTR}="${section}"]`,
-            );
-        (focusTarget as HTMLElement | null | undefined)?.focus?.({ preventScroll: true });
+              : addFocusTarget(section)
+          : addFocusTarget(section);
+        (focusTarget as HTMLElement | null | undefined)?.focus?.({ preventScroll: !menu });
       }
       return;
     }
@@ -5645,6 +8466,8 @@ export const bootstrapAutomationRoute = (
           section: activeSection,
           recipeFilter, statusFilter, originFilter, chipFilter,
           focus: { verb, section, rule_id: ruleId },
+          ...(showsOverview() ? { overviewPosition: captureWorkspacePosition() } : {}),
+          ...(activeSection === 'schedules' ? { scheduleListPosition: captureWorkspacePosition() } : {}),
         };
         // Retain the exact list entry for browser Back and its context on
         // the detail entry for Forward followed by the in-page Back button.
@@ -5661,14 +8484,26 @@ export const bootstrapAutomationRoute = (
         dishHistoryError = null;
         pendingDishHistoryRetryFocus = null;
         loadDishHistory(ruleId);
+        ensureAiLog(true);
+        ensureAiWhat(true);
+        ensureAiLearned(true);
+        ensureAiSettings(true);
       }
       syncHash('push', returnTo);
       render();
-      focusRenderedDetailHeading();
+      focusRenderedDetailHeading(true);
       return;
     }
     if (busy.has(ruleId)) return;
-    if (verb === 'toggle') {
+    // D-410 slice 4a — an AI automation's block.
+    if (onAiAutomationAction(action, ruleId)) return;
+    if (verb === 'failure-test' && section === 'schedule') {
+      const state = schedules.find(schedule => schedule.schedule_id === ruleId)?.failed_run_test;
+      const change = opts.scheduleFailureTestCaller;
+      if (!state || !change) return;
+      void runMutation(ruleId, section, () => change({ schedule_id: ruleId, enabled: !state.enabled }),
+        doc.activeElement === target ? { verb, section, rule_id: ruleId } : undefined);
+    } else if (verb === 'toggle') {
       onToggle(section, ruleId, to === 'on', doc.activeElement === target
         ? { verb, section, rule_id: ruleId }
         : undefined);
@@ -5824,11 +8659,42 @@ export const bootstrapAutomationRoute = (
     }
   };
 
+  /** D-410 part 5e, step 1 — what the owner types into an automation's price form or its largest total, kept as typed.
+   *  Nothing is drawn: the box shows it, and the page's next drawing draws it from what is kept. */
+  const onAiPriceInput = (ev: Event): void => {
+    const target = ev.target as (Element & { value?: string }) | null;
+    if (target === null || typeof target.hasAttribute !== 'function' || !target.hasAttribute(AI_AUTOMATION_PRICE_FIELD_ATTR)) return;
+    const dish_id = target.getAttribute(AI_AUTOMATION_PRICE_FIELD_ATTR);
+    const field = readAiAutomationPriceField(target.getAttribute(AI_AUTOMATION_PRICE_KEY_ATTR));
+    if (dish_id === null || field === null || field.kind === 'recipe' || field.kind === 'section' || field.kind === 'setting'
+      || field.kind === 'sample' || field.kind === 'email') return;
+    onAiPriceField(dish_id, field, target.value ?? '', false);
+  };
+
   // R21 filters — the status/origin selects (change event; the recipe
   // combobox has its own wiring).
   const onFilterChange = (ev: Event): void => {
     const target = ev.target as (Element & { value?: string }) | null;
     if (target === null || typeof target.hasAttribute !== 'function') return;
+    if (target.hasAttribute(AUTOMATION_WORKFLOW_VERSION_ATTR)) {
+      const page = workflowPage;
+      const version = target.value;
+      if (activeSection === 'workflows' && page !== null && page.workflow_id === detailId
+        && typeof version === 'string' && (target as HTMLInputElement).checked
+        && page.state.view?.branches.some(branch => branch.branch_id === version)) {
+        workflowPage = { ...page, state: { ...page.state, selectedBranchId: version } };
+        render();
+      }
+      return;
+    }
+    // D-410 part 5b, step 4 — the discount limit's box is read on Enter and as it is left (`onAiDiscountCommit`), never on
+    // its `change`: not even to send the owner to a write under way, which would take them from where they went.
+    if (target.hasAttribute(AI_AUTOMATION_DISCOUNT_LIMIT_ATTR)) return;
+    // D-410 part 5e, step 1 — the price form's text is read as it is typed (`onAiPriceInput`), never on its `change`.
+    const priceField = target.hasAttribute(AI_AUTOMATION_PRICE_FIELD_ATTR)
+      ? readAiAutomationPriceField(target.getAttribute(AI_AUTOMATION_PRICE_KEY_ATTR)) : null;
+    if (priceField !== null && priceField.kind !== 'recipe' && priceField.kind !== 'section' && priceField.kind !== 'setting'
+      && priceField.kind !== 'sample' && priceField.kind !== 'email') return;
     if (target.hasAttribute('data-automation-schedule-kind')) {
       if (alarmForm?.hasDraft() || promptPanel?.hasDraft() || alarmForm?.pending() || promptPanel?.pending()) { render(); return; }
       const kind = target.value;
@@ -5844,12 +8710,108 @@ export const bootstrapAutomationRoute = (
       }
       return;
     }
+    // D-410 ruling 23, step 23e — what one workflow of a dish of its own follows: a dish's own field, never held by
+    // another rule's change.
+    if (target.hasAttribute(AUTOMATION_DISH_WORKFLOW_ATTR)) {
+      const dish_id = target.getAttribute(AUTOMATION_DISH_WORKFLOW_ATTR);
+      if (dish_id !== null) void saveDishWorkflowEntry(dish_id, target.value ?? '');
+      return;
+    }
     if (busy.size > 0) {
       focusPendingMutationOwner();
       return;
     }
+    // D-410 slice 4a — where an AI automation's AI runs.
+    if (target.hasAttribute(AI_AUTOMATION_MODEL_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_MODEL_ATTR);
+      if (dish_id !== null) onAiAutomationModel(dish_id, target.value ?? '');
+      return;
+    }
+    // D-410 part 5a — what it answers, and what a lead needs.
+    if (target.hasAttribute(AI_AUTOMATION_PLAYBOOK_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_PLAYBOOK_ATTR);
+      if (dish_id !== null) onAiAutomationPlaybook(dish_id, target.value ?? '');
+      return;
+    }
+    // D-410 slice 12a, part 4 — whether it follows up the messages the owner watches and gives it.
+    if (target.hasAttribute(AI_AUTOMATION_FOLLOWS_UP_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_FOLLOWS_UP_ATTR);
+      if (dish_id !== null) onAiAutomationFollowsUp(dish_id, (target as { checked?: boolean }).checked === true);
+      return;
+    }
+    // D-410 slice 12c, its fourth part — whether it takes on the owner's bills and renewals.
+    if (target.hasAttribute(AI_AUTOMATION_HANDLES_ERRANDS_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_HANDLES_ERRANDS_ATTR);
+      if (dish_id !== null) onAiAutomationHandlesErrands(dish_id, (target as { checked?: boolean }).checked === true);
+      return;
+    }
+    // D-410 slice 12b, its fourth part — its invoice reminders: off, or on from a mailbox it reads.
+    if (target.hasAttribute(AI_AUTOMATION_REMINDS_INVOICES_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_REMINDS_INVOICES_ATTR);
+      if (dish_id !== null) onAiAutomationRemindsInvoices(dish_id, target.value ?? '');
+      return;
+    }
+    if (target.hasAttribute(AI_AUTOMATION_LEAD_NEED_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_LEAD_NEED_ATTR);
+      if (dish_id !== null) onAiAutomationLeadNeed(dish_id, target.value ?? '', (target as { checked?: boolean }).checked === true);
+      return;
+    }
+    // D-410 part 5e, step 1 — the price form's lists: its recipe, the output that is the price, what each setting takes.
+    if (priceField !== null) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_PRICE_FIELD_ATTR);
+      if (dish_id !== null) onAiPriceField(dish_id, priceField, target.value ?? '', true);
+      return;
+    }
+    if (target.hasAttribute(AI_AUTOMATION_HIRING_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_HIRING_ATTR);
+      const tracker = target.value || undefined;
+      if (dish_id !== null && (tracker === undefined || isHiringTracker(tracker))) {
+        aiInterviewPick = null;
+        changeAiAutomation(dish_id, { kind: 'hiring', tracker });
+      }
+      return;
+    }
+    for (const [attribute, choose] of [
+      [AI_AUTOMATION_INTERVIEW_APP_ATTR, onAiAutomationBookingApp],
+      [AI_AUTOMATION_INTERVIEW_TYPE_ATTR, onAiAutomationBookingType],
+      [AI_AUTOMATION_INTERVIEW_NOTICE_ATTR, onAiAutomationBookingNotice],
+    ] as const) {
+      if (!target.hasAttribute(attribute)) continue;
+      const dish_id = target.getAttribute(attribute);
+      if (dish_id !== null) choose(dish_id, target.value ?? '', true);
+      return;
+    }
+    // D-410 part 5c, step 4a — where a Booking automation books, and what it books there.
+    if (target.hasAttribute(AI_AUTOMATION_BOOKING_APP_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_BOOKING_APP_ATTR);
+      if (dish_id !== null) onAiAutomationBookingApp(dish_id, target.value ?? '');
+      return;
+    }
+    if (target.hasAttribute(AI_AUTOMATION_BOOKING_TYPE_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_BOOKING_TYPE_ATTR);
+      if (dish_id !== null) onAiAutomationBookingType(dish_id, target.value ?? '');
+      return;
+    }
+    if (target.hasAttribute(AI_AUTOMATION_BOOKING_NOTICE_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_BOOKING_NOTICE_ATTR);
+      if (dish_id !== null) onAiAutomationBookingNotice(dish_id, target.value ?? '');
+      return;
+    }
+    // D-410 part 5b, step 4 — where its leads go, whether that CRM emails new leads, and the discount limit.
+    if (target.hasAttribute(AI_AUTOMATION_LEAD_CRM_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_LEAD_CRM_ATTR);
+      if (dish_id !== null) onAiAutomationLeadCrm(dish_id, target.value ?? '');
+      return;
+    }
+    if (target.hasAttribute(AI_AUTOMATION_LEAD_EMAILS_ATTR)) {
+      const dish_id = target.getAttribute(AI_AUTOMATION_LEAD_EMAILS_ATTR);
+      // A radio's change is its own ticking; one let go says nothing.
+      if (dish_id !== null && (target as { checked?: boolean }).checked !== false) onAiAutomationLeadEmails(dish_id, target.value ?? '');
+      return;
+    }
     if (target.hasAttribute(AUTOMATION_ROUTE_STATUS_FILTER_ATTR)) {
-      statusFilter = asStatusFilter(target.value);
+      if (activeSection === 'workflows') workflowStatusFilter = asWorkflowStatusFilter(target.value);
+      else statusFilter = asStatusFilter(target.value);
       render();
       return;
     }
@@ -5862,13 +8824,21 @@ export const bootstrapAutomationRoute = (
 
   routeRoot.addEventListener('click', onClick);
   routeRoot.addEventListener('change', onFilterChange);
+  routeRoot.addEventListener('input', onAiPriceInput);
   routeRoot.addEventListener('keydown', onSubnavKeyDown);
+  routeRoot.addEventListener('keydown', onAiDiscountCommit);
+  routeRoot.addEventListener('focusout', onAiDiscountCommit);
+  routeRoot.addEventListener('toggle', onOverviewMenuToggle, true);
+  // On the page's document: a press anywhere, the top bar's included, is one the owner makes.
+  for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'contextmenu']) doc.addEventListener?.(type, onPress, true);
   desktopMedia?.addEventListener?.('change', onDesktopMediaChange);
+  view?.addEventListener?.('resize', onRouteResize);
 
   const unsubscribers: Array<() => void> = [];
   if (opts.subscribe !== undefined) {
     unsubscribers.push(
       opts.subscribe('schedule', () => {
+        void aiCallsPanel?.panel.refresh();
         void loadAll();
       }),
       opts.subscribe('automation_rule_changed', () => {
@@ -5878,10 +8848,40 @@ export const bootstrapAutomationRoute = (
         void loadAll();
       }),
     );
+    // D-410 slice 4b — one of the open AI automation's cases changed: its log reads its newest page again. Only a page
+    // that can show a log listens.
+    if (opts.aiAutomationLogCaller !== undefined || opts.aiAutomationWhatItDoesCaller !== undefined
+      || opts.aiAutomationLearnedCallers !== undefined || opts.aiAutomationRehearsalPresetsCaller !== undefined
+      || opts.aiAutomationLimitsHistoryCaller !== undefined) {
+      unsubscribers.push(opts.subscribe('ai_automation.case_changed', (event) => {
+        if (aiLogPanel !== null && event.automation_id === aiLogPanel.dish_id) aiLogPanel.changed();
+        // Its What it does counts what each preset would have done from the same log.
+        if (aiWhatPanel !== null && event.automation_id === aiWhatPanel.panel.dish_id) aiWhatPanel.panel.changed();
+        // D-410 slice 7, part 3 — an approval that taught a rule, or a Deny that ended one, settled one of its asks.
+        if (aiLearnedPanel !== null && event.automation_id === aiLearnedPanel.automation_id) aiLearnedPanel.changed();
+        // D-410 slice 9 — and what each preset would have done, counted from the same log; slice 10, part 4, and its
+        // busiest hour and day.
+        if (aiSettingsPanel !== null && event.automation_id === aiSettingsPanel.dish_id) aiSettingsPanel.changed();
+      }));
+    }
+    if (opts.rehearsalCall !== undefined) {
+      unsubscribers.push(opts.subscribe('execution', event => {
+        if (aiCallsPanel && (event.op === 'complete' || event.op === 'error')
+          && schedules.some(row => row.schedule_id === aiCallsPanel?.id && row.recipe_id === event.recipe_id)) {
+          void aiCallsPanel.panel.refresh();
+        }
+      }));
+    }
   }
 
   render();
+  if (focusWorkflowOnLoad) restoreListScroll(opts.root, { top: 0, left: 0 });
   const initialLoad = loadAll();
+  if (doneReturn) queueMicrotask(() => {
+    if (disposed || routeInteractions > 0 || view?.location.hash !== doneReturn.listHash) return;
+    focusListTarget(findDoneControl(doneReturn.focus) ?? doneHeading());
+    restoreListScroll(opts.root, doneReturn.scroll);
+  });
   function findComingUpLink(id: string, kind: 'prompt' | 'conversation' | 'recipe' = 'prompt'): HTMLElement | undefined {
     const attr = 'data-coming-up-' + kind;
     return Array.from(routeRoot.querySelectorAll?.<HTMLElement>(`[${attr}]`) ?? [])
@@ -5915,9 +8915,15 @@ export const bootstrapAutomationRoute = (
   }
   const hasAutomationInFlightWork = (): boolean =>
     busy.size > 0
+    || dishGroups?.pending() === true
     || promptPanel?.pending() === true || promptPanel?.hasDraft() === true
     || alarmForm?.pending() === true || alarmForm?.hasDraft() === true
+    || mailboxSyncEditor?.pending() === true
+    || closureCalendarsDialog?.pending() === true
     || oneOffEditor?.panel.pending() === true
+    || scheduleSkipPanel?.panel.pending() === true
+    || schedulePausePanel?.panel.pending() === true
+    || aiCallsPanel?.panel.hasInFlightWork() === true
     || [...rehearsalPanels.values()].some(item => item.panel?.hasInFlightWork() || item.panel?.hasUnsavedChanges())
     || [...localWritePanels.values()].some(item => item.panel?.pending())
     || [...preapprovalPanels.values()].some(item => item.panel?.pending())
@@ -5939,6 +8945,22 @@ export const bootstrapAutomationRoute = (
     whenLoaded: () => initialLoad,
     hasInFlightWork: hasAutomationInFlightWork,
     navigateDeepLink: navigateRuleWorkspace,
+    navigateDeepLinkAfterLeave: (hash) => {
+      const done = pendingDoneReview;
+      const workflow = openingWorkflowFromList;
+      pendingDoneReview = undefined;
+      openingWorkflowFromList = undefined;
+      const state = done?.destinationHash === hash ? { recuedAutomationDoneReview: done.key }
+        : workflow?.destinationHash === hash ? { recuedAutomationWorkflowList: workflow.key } : undefined;
+      if (view && state) {
+        try {
+          view.history.replaceState({ ...view.history.state, ...state }, '');
+        } catch {
+          // The workflow still opens with its standard return.
+        }
+      }
+      return false;
+    },
     inFlightWorkPrompt: () =>
       hasAutomationInFlightWork()
         ? 'Something is still happening here. Leave anyway?'
@@ -5946,13 +8968,27 @@ export const bootstrapAutomationRoute = (
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      dishGroups?.dispose();
       clearAgendaDayTimer();
       opts.root.removeEventListener('pointerdown', recordRouteInteraction, true);
       opts.root.removeEventListener('keydown', recordRouteInteraction, true);
       desktopMedia?.removeEventListener?.('change', onDesktopMediaChange);
+      view?.removeEventListener?.('resize', onRouteResize);
       promptPanel?.dispose();
       alarmForm?.dispose();
+      mailboxSyncEditor?.close(); mailboxSyncEditor = null;
+      closureCalendarsDialog?.close(); closureCalendarsDialog = null;
       oneOffEditor?.panel.dispose(); oneOffEditor = null;
+      scheduleSkipPanel?.panel.dispose(); scheduleSkipPanel = null;
+      schedulePausePanel?.panel.dispose(); schedulePausePanel = null;
+      clearTimeout(schedulePauseTimer);
+      tracePanel?.panel?.dispose(); tracePanel?.host.remove(); tracePanel = null;
+      dealPausesPanel?.panel?.dispose(); dealPausesPanel?.host.remove(); dealPausesPanel = undefined;
+      aiCallsPanel?.panel.dispose(); aiCallsPanel = null;
+      aiLogPanel?.dispose(); aiLogPanel = null;
+      aiWhatPanel?.panel.dispose(); aiWhatPanel = null;
+      aiLearnedPanel?.dispose(); aiLearnedPanel = null;
+      aiSettingsPanel?.dispose(); aiSettingsPanel = null;
       for (const item of rehearsalPanels.values()) { item.panel?.dispose(); item.host.remove(); }
       rehearsalPanels.clear();
       for (const item of localWritePanels.values()) { item.panel?.dispose(); item.host.remove(); }
@@ -5971,7 +9007,12 @@ export const bootstrapAutomationRoute = (
       preapprovalActivation = null;
       routeRoot.removeEventListener('click', onClick);
       routeRoot.removeEventListener('change', onFilterChange);
+      routeRoot.removeEventListener('input', onAiPriceInput);
       routeRoot.removeEventListener('keydown', onSubnavKeyDown);
+      routeRoot.removeEventListener('keydown', onAiDiscountCommit);
+      routeRoot.removeEventListener('focusout', onAiDiscountCommit);
+      routeRoot.removeEventListener('toggle', onOverviewMenuToggle, true);
+      for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'contextmenu']) doc.removeEventListener?.(type, onPress, true);
       try {
         while (routeRoot.firstChild) routeRoot.removeChild(routeRoot.firstChild);
         opts.root.removeChild(routeRoot);
@@ -5982,6 +9023,7 @@ export const bootstrapAutomationRoute = (
   };
 };
 import { mountScheduledLocalWritesPanel } from './scheduled-local-writes-panel.js';
+import { mountScheduleAiCallsPanel } from './schedule-ai-calls-panel.js';
 import {
   createTriggerPreapprovalSupport,
   mountTriggerPreapprovalPanel,

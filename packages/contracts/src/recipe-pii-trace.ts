@@ -313,6 +313,7 @@ export const PII_FLOW_RULES: Readonly<Record<string, PiiFlowRule>> = {
   date_diff: { rule: 'destroy' },
   date_format: { rule: 'destroy' },
   date_add: { rule: 'destroy' },
+  date_align: { rule: 'destroy' },
   date_parse: { rule: 'destroy' },
   is_past: { rule: 'destroy' },
   is_future: { rule: 'destroy' },

@@ -80,6 +80,11 @@ const composeAndCapture = async (executeDeps: Record<string, unknown>) => {
   return { chat: captured[0]!, workEntity: workEntityReadToolsDeps(captured[0]!) };
 };
 
+/** Its own time limit: the test loads the whole chat wiring afresh (`vi.resetModules()`, then the dynamic import), about
+ *  5 s on an idle machine. Under memory pressure that load took over 26 s, and the 30 s default timed it out four times
+ *  on 2026-12-07, once at a commit it had passed that morning; when the pressure passed it ran in 6 to 14 s. */
+const LOADS_THE_CHAT_WIRING_MS = 120_000;
+
 describe('D-320 audit — the escalations read the composed contract overlay', () => {
   it("hands both families the execute deps' overlay, beside the op gate", async () => {
     const contractOverlay = { admitsConnection: vi.fn(() => false) };
@@ -90,5 +95,5 @@ describe('D-320 audit — the escalations read the composed contract overlay', (
     expect(chat.getContractOverlay?.()).toBe(contractOverlay);
     expect(workEntity.getOpAdmissionGate?.()).toBe(opAdmissionGate);
     expect(workEntity.getContractOverlay?.()).toBe(contractOverlay);
-  });
+  }, LOADS_THE_CHAT_WIRING_MS);
 });

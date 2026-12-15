@@ -1,4 +1,5 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { PAIR_CODE_SUCCESS_LOCK_NAME } from '../src/auth/pair-code-success.js';
 import { HARNESS_SERVER_PUBLIC_KEY } from './harness/server-identity.js';
 import { openChatHistory } from './helpers/chat-history.js';
 import {
@@ -903,6 +904,73 @@ test("insecure HTTP resumes pairing at the chosen page's own secure origin", asy
   });
 });
 
+test('pairing and restore keep their task choice and action in reach', async ({ page }) => {
+  await page.addInitScript(() => {
+    const viewport = window.visualViewport!;
+    const originalHeight = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height')!.get!;
+    let hiddenHeight = 0;
+    Object.defineProperty(viewport, 'height', {
+      get: () => originalHeight.call(viewport) - hiddenHeight,
+    });
+    window.addEventListener('test-soft-keyboard', () => {
+      // Simulate a keyboard that resizes the visual viewport only.
+      hiddenHeight = 240;
+      viewport.dispatchEvent(new Event('resize'));
+    });
+  });
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.goto(`${HARNESS_URL}?journey=multi-tab-pair#connections`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+
+  const form = page.locator('#webclient-pair-code-input-form');
+  const choices = form.getByRole('group', { name: 'Pairing options' });
+  const restore = choices.getByRole('button', { name: 'Restore a backup', exact: true });
+  const address = form.getByRole('textbox', { name: 'Server address', exact: true });
+  const lastWord = form.locator('#webclient-pair-code-input-recovery-23');
+  await expect(restore).toBeInViewport({ ratio: 1 });
+  await expect(lastWord).toBeInViewport({ ratio: 1 });
+  await expect(form.getByRole('button', { name: 'Pair this browser', exact: true })).toBeInViewport({ ratio: 1 });
+  await address.fill('https://server.example.invalid');
+  await restore.press('Enter');
+  await expect(restore).toBeFocused();
+  await expect(restore).toHaveAttribute('aria-pressed', 'true');
+  await expect(address).toHaveValue('https://server.example.invalid');
+  const file = form.getByLabel('Backup file', { exact: true });
+  await expect(file).toBeInViewport({ ratio: 1 });
+  await file.setInputFiles({
+    name: 'sample.recued.archive',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.from('local file-picker fixture'),
+  });
+  const selectedFile = form.getByText('Selected: sample.recued.archive', { exact: true });
+  await expect(selectedFile).toBeVisible();
+  const submit = form.getByRole('button', { name: 'Restore this backup', exact: true });
+  await expect(lastWord).toBeInViewport({ ratio: 1 });
+  await expect(submit).toBeInViewport({ ratio: 1 });
+
+  await page.setViewportSize({ width: 390, height: 620 });
+  await address.focus();
+  await page.evaluate(() => window.dispatchEvent(new Event('test-soft-keyboard')));
+  await expect(address).toBeFocused();
+  await expect.poll(() => submit.evaluate(button =>
+    button.getBoundingClientRect().bottom <= window.visualViewport!.height)).toBe(true);
+  await expect(submit).toBeDisabled();
+  await lastWord.focus();
+  await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  await expect(lastWord).toBeFocused();
+  await expect.poll(() => lastWord.evaluate(word => {
+    const actions = word.closest('form')!.querySelector('.pair-code-input-actions')!;
+    return word.getBoundingClientRect().bottom <= actions.getBoundingClientRect().top;
+  })).toBe(true);
+
+  const enter = choices.getByRole('button', { name: 'Use a recovery key', exact: true });
+  await enter.press('Enter');
+  await expect(enter).toBeFocused();
+  await expect(file).toHaveCount(0);
+  await expect(selectedFile).toHaveCount(0);
+  await expect(address).toHaveValue('https://server.example.invalid');
+});
+
 test('pairing inputs stay full-sized across desktop and narrow screens', async ({ page }) => {
   const target =
     `${HARNESS_URL}?journey=multi-tab-pair&code=PAIR5678`
@@ -946,7 +1014,7 @@ test('pairing inputs stay full-sized across desktop and narrow screens', async (
   // The three ways in reached 44px only because their labels wrap. One that
   // fits on a line is still a finger's height.
   const modeHeights = await form.getByRole('button', {
-    name: /^(I have a recovery key|Make a new one|Restore a backup)$/,
+    name: /^(Use a recovery key|Create a recovery key|Restore a backup)$/,
   }).evaluateAll((buttons) => buttons.map((button) => {
     button.textContent = 'Key';
     return button.getBoundingClientRect().height;
@@ -965,7 +1033,7 @@ test('recovery generation keeps every action full-sized', async ({ page }) => {
 
   const form = page.getByRole('form', { name: 'Pair this browser' });
   await form.getByRole('button', {
-    name: 'Make a new one',
+    name: 'Create a recovery key',
     exact: true,
   }).click();
   const generate = form.getByRole('button', {
@@ -993,6 +1061,10 @@ test('recovery generation keeps every action full-sized', async ({ page }) => {
   expect(mobileGeometry.documentWidth).toBeLessThanOrEqual(
     mobileGeometry.viewportWidth,
   );
+
+  await form.getByRole('button', { name: "I've written it down — continue", exact: true }).click();
+  await expect(form.locator('input[data-pair-code-input-recovery-field]')).toHaveCount(24);
+  await expect(form.getByRole('button', { name: 'Pair this browser', exact: true })).toBeDisabled();
 });
 
 test('successful secure pairing stays clean through reload, Back, and Forward', async ({ page }) => {
@@ -1735,6 +1807,37 @@ test('a stalled sibling reconnect becomes one safe exact-work takeover', async (
   }
 });
 
+// If one tab announces ownership before the other submits, the latter correctly
+// waits instead of competing. Hold the same browser lock until both real form
+// submissions are queued, then let the browser choose the winner.
+async function queuePairTakeovers(source: Page, first: Page, second: Page): Promise<boolean> {
+  const unlock = await source.evaluateHandle(name => new Promise<() => void>((ready, reject) => {
+    navigator.locks.request(name, () => new Promise<void>(release => ready(release))).catch(reject);
+  }), PAIR_CODE_SUCCESS_LOCK_NAME);
+  try {
+    await Promise.all([first, second].map(async tab => {
+      await tab.getByRole('button', { name: 'Reconnect in this tab' }).press('Enter');
+      await expect(tab.getByRole('button', { name: 'Picking one tab…' })).toBeDisabled();
+    }));
+  } finally {
+    await unlock.evaluate(release => release());
+    await unlock.dispose();
+  }
+
+  await expect.poll(async () => {
+    const counts = await Promise.all([first, second].map(tab =>
+      tab.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
+    ));
+    return counts.sort();
+  }).toEqual([0, 1]);
+  return first.evaluate(() => window.__app.pairSubmitCount?.() === 1);
+}
+
+async function releasePairReply(tab: Page): Promise<void> {
+  await expect.poll(() => tab.evaluate(() => window.__app.pendingPairResponses?.())).toBe(1);
+  expect(await tab.evaluate(() => window.__app.releasePairResponses?.())).toBe(1);
+}
+
 test('simultaneous safe takeovers choose one visible winner and converge every tab', async ({
   page,
   context,
@@ -1865,27 +1968,7 @@ test('simultaneous safe takeovers choose one visible winner and converge every t
       secondForm.locator('#webclient-pair-code-input-code')
         .fill('FRESH-SECOND'),
     ]);
-    const firstTakeover = firstForm.getByRole('button', {
-      name: 'Reconnect in this tab',
-    });
-    const secondTakeover = secondForm.getByRole('button', {
-      name: 'Reconnect in this tab',
-    });
-    await Promise.all([firstTakeover.press('Enter'), secondTakeover.press('Enter')]);
-
-    await expect.poll(async () => {
-      const [firstCount, secondCount] = await Promise.all([
-        first.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
-        second.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
-      ]);
-      return firstCount + secondCount;
-    }).toBe(1);
-    const [firstCount, secondCount] = await Promise.all([
-      first.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
-      second.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
-    ]);
-    const firstWon = firstCount === 1;
-    expect([firstCount, secondCount].sort()).toEqual([0, 1]);
+    const firstWon = await queuePairTakeovers(page, first, second);
     const winner = firstWon ? first : second;
     const loser = firstWon ? second : first;
     const winnerForm = firstWon ? firstForm : secondForm;
@@ -1916,8 +1999,7 @@ test('simultaneous safe takeovers choose one visible winner and converge every t
     });
     await expect(loserProgress).toBeDisabled();
     await expect(loserProgress).toBeFocused();
-    expect(await winner.evaluate(() => window.__app.pendingPairResponses?.())).toBe(1);
-    expect(await winner.evaluate(() => window.__app.releasePairResponses?.())).toBe(1);
+    await releasePairReply(winner);
 
     await Promise.all([
       page.waitForFunction(
@@ -2093,24 +2175,7 @@ test('a failed takeover owner yields its exact retry to the queued successor', a
       secondForm.locator('#webclient-pair-code-input-code')
         .fill('SECOND-SUCCESSION'),
     ]);
-    await Promise.all([
-      firstForm.getByRole('button', { name: 'Reconnect in this tab' }).press('Enter'),
-      secondForm.getByRole('button', { name: 'Reconnect in this tab' }).press('Enter'),
-    ]);
-
-    await expect.poll(async () => {
-      const [firstCount, secondCount] = await Promise.all([
-        first.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
-        second.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
-      ]);
-      return firstCount + secondCount;
-    }).toBe(1);
-    const [firstCount, secondCount] = await Promise.all([
-      first.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
-      second.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
-    ]);
-    const firstOwnedThenFailed = firstCount === 1;
-    expect([firstCount, secondCount].sort()).toEqual([0, 1]);
+    const firstOwnedThenFailed = await queuePairTakeovers(page, first, second);
     const failedOwner = firstOwnedThenFailed ? first : second;
     const successor = firstOwnedThenFailed ? second : first;
     const failedForm = firstOwnedThenFailed ? firstForm : secondForm;
@@ -2127,8 +2192,7 @@ test('a failed takeover owner yields its exact retry to the queued successor', a
     await expect(successorNotice).toContainText('Picking one tab');
     await expect(successorForm).toHaveAttribute('aria-busy', 'true');
     // The first server reply fails only after both contenders are queued.
-    expect(await failedOwner.evaluate(() => window.__app.pendingPairResponses?.())).toBe(1);
-    expect(await failedOwner.evaluate(() => window.__app.releasePairResponses?.())).toBe(1);
+    await releasePairReply(failedOwner);
     await expect(failedNotice).toHaveAttribute(PAIR_SUCCESSION, '', {
       timeout: 8_000,
     });
@@ -2175,8 +2239,7 @@ test('a failed takeover owner yields its exact retry to the queued successor', a
       await failedOwner.evaluate(() => window.__app.pairSubmitCount?.() ?? 0)
       + await successor.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
     ).toBe(2);
-    expect(await successor.evaluate(() => window.__app.pendingPairResponses?.())).toBe(1);
-    expect(await successor.evaluate(() => window.__app.releasePairResponses?.())).toBe(1);
+    await releasePairReply(successor);
 
     await Promise.all([
       page.waitForFunction(
@@ -2266,9 +2329,9 @@ test('a lost recovery owner hands one survivor the exact retry', async ({
   const sourceUrl =
     `${HARNESS_URL}?journey=multi-tab-transition&fail_pair_once=1&takeover_delay_ms=700&recovery_owner_delay_ms=700&recovery_owner_heartbeat_ms=150&chat=session&keep=source%20owner#connections`;
   const firstUrl =
-    `${HARNESS_URL}?journey=multi-tab-transition&takeover_delay_ms=700&recovery_owner_delay_ms=700&recovery_owner_heartbeat_ms=150&pair_response_delay_ms=1200&fail_takeover_attempts=2&chat=session&keep=first%20owner#chat/session/chat_1`;
+    `${HARNESS_URL}?journey=multi-tab-transition&takeover_delay_ms=700&recovery_owner_delay_ms=700&recovery_owner_heartbeat_ms=150&hold_pair_response=1&fail_takeover_attempts=2&chat=session&keep=first%20owner#chat/session/chat_1`;
   const secondUrl =
-    `${HARNESS_URL}?journey=multi-tab-transition&takeover_delay_ms=700&recovery_owner_delay_ms=700&recovery_owner_heartbeat_ms=150&pair_response_delay_ms=1200&fail_takeover_attempts=2&chat=session&keep=second%20owner#chat/session/chat_1`;
+    `${HARNESS_URL}?journey=multi-tab-transition&takeover_delay_ms=700&recovery_owner_delay_ms=700&recovery_owner_heartbeat_ms=150&hold_pair_response=1&fail_takeover_attempts=2&chat=session&keep=second%20owner#chat/session/chat_1`;
 
   try {
     await Promise.all([
@@ -2344,44 +2407,25 @@ test('a lost recovery owner hands one survivor the exact retry', async ({
       secondForm.locator('#webclient-pair-code-input-code')
         .fill('SECOND-FAILED'),
     ]);
-    await Promise.all([
-      firstForm.getByRole('button', { name: 'Reconnect in this tab' }).press('Enter'),
-      secondForm.getByRole('button', { name: 'Reconnect in this tab' }).press('Enter'),
-    ]);
-
+    const firstWon = await queuePairTakeovers(page, first, second);
+    const priorOwner = firstWon ? first : second;
+    const recoveryOwner = firstWon ? second : first;
+    const priorForm = firstWon ? firstForm : secondForm;
+    const recoveryForm = firstWon ? secondForm : firstForm;
+    const priorNotice = firstWon ? firstNotice : secondNotice;
+    const recoveryNotice = firstWon ? secondNotice : firstNotice;
     const sourceNotice = sourceForm.locator(`[${PAIR_INTERRUPTED_NOTICE}]`);
-    await expect.poll(async () => {
-      const [firstCount, secondCount, sourceOwns, firstOwns, secondOwns] =
-        await Promise.all([
-          first.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
-          second.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
-          sourceNotice.getAttribute(PAIR_RECOVERY_OWNER),
-          firstNotice.getAttribute(PAIR_RECOVERY_OWNER),
-          secondNotice.getAttribute(PAIR_RECOVERY_OWNER),
-        ]);
-      return {
-        attempts: firstCount + secondCount,
-        recoveryOwners: [sourceOwns, firstOwns, secondOwns]
-          .filter((value) => value !== null).length,
-      };
-    }).toEqual({ attempts: 2, recoveryOwners: 1 });
-    const firstIsRecoveryOwner =
-      (await firstNotice.getAttribute(PAIR_RECOVERY_OWNER)) !== null;
-    const secondIsRecoveryOwner =
-      (await secondNotice.getAttribute(PAIR_RECOVERY_OWNER)) !== null;
-    expect(
-      [firstIsRecoveryOwner, secondIsRecoveryOwner].filter(Boolean),
-    ).toHaveLength(1);
-    const priorOwner = firstIsRecoveryOwner ? second : first;
-    const recoveryOwner = firstIsRecoveryOwner ? first : second;
-    const priorForm = firstIsRecoveryOwner ? secondForm : firstForm;
-    const recoveryForm = firstIsRecoveryOwner ? firstForm : secondForm;
-    const priorNotice = firstIsRecoveryOwner ? secondNotice : firstNotice;
-    const recoveryNotice = firstIsRecoveryOwner ? firstNotice : secondNotice;
 
-    await expect(recoveryNotice).toHaveAttribute(PAIR_RECOVERY_OWNER, '', {
-      timeout: 7_000,
-    });
+    // The first failure can briefly name its own tab. Only the queued tab
+    // should still own the retry after both requests have failed.
+    await releasePairReply(priorOwner);
+    await expect(recoveryNotice).toHaveAttribute(PAIR_TAKEOVER_OWNER, '');
+    await releasePairReply(recoveryOwner);
+    const notices = [sourceNotice, priorNotice, recoveryNotice];
+    await expect.poll(
+      () => Promise.all(notices.map(notice => notice.getAttribute(PAIR_RECOVERY_OWNER))),
+      { timeout: 7_000 },
+    ).toEqual([null, null, '']);
     await expect(recoveryNotice).toContainText('This tab needs you');
     await expect(recoveryNotice).toContainText('only one to deal with');
     await expect(recoveryForm.locator(
@@ -2415,12 +2459,9 @@ test('a lost recovery owner hands one survivor the exact retry', async ({
     await expect(sourceForm.getByRole('button', {
       name: 'Waiting for recovery tab…',
     })).toBeDisabled();
-    expect(
-      await priorOwner.evaluate(() => window.__app.pairSubmitCount?.() ?? 0)
-      + await recoveryOwner.evaluate(
-        () => window.__app.pairSubmitCount?.() ?? 0,
-      ),
-    ).toBe(2);
+    expect(await Promise.all([priorOwner, recoveryOwner].map(tab =>
+      tab.evaluate(() => window.__app.pairSubmitCount?.() ?? 0),
+    ))).toEqual([1, 1]);
     const survivorSubmitCountBefore =
       await page.evaluate(() => window.__app.pairSubmitCount?.() ?? 0)
       + await priorOwner.evaluate(
@@ -2455,8 +2496,8 @@ test('a lost recovery owner hands one survivor the exact retry', async ({
     const passivePage = sourceIsSuccessor ? priorOwner : page;
     const passiveForm = sourceIsSuccessor ? priorForm : sourceForm;
     const passiveNotice = sourceIsSuccessor ? priorNotice : sourceNotice;
-    const priorUrl = firstIsRecoveryOwner ? secondUrl : firstUrl;
-    const priorDraft = firstIsRecoveryOwner ? secondDraft : firstDraft;
+    const priorUrl = firstWon ? firstUrl : secondUrl;
+    const priorDraft = firstWon ? firstDraft : secondDraft;
 
     await expect(successorNotice).toContainText('Recued moved to this tab');
     await expect(successorNotice).toContainText('picked this tab to carry on');
@@ -2493,6 +2534,7 @@ test('a lost recovery owner hands one survivor the exact retry', async ({
         .fill('SUCCESSOR-RETRY');
     }
     await successorAction.click();
+    if (!sourceIsSuccessor) await releasePairReply(successorPage);
 
     await Promise.all([
       page.waitForFunction(
@@ -3503,7 +3545,7 @@ test('reauth guides a secure re-pair and returns to the exact unsent Chat work',
   ).toHaveValue('https://alice.recued.cloud:8443');
   await expect(pairForm).toContainText('recued pair');
   await expect(
-    pairForm.getByRole('button', { name: 'Make a new one' }),
+    pairForm.getByRole('button', { name: 'Create a recovery key' }),
   ).toHaveCount(0);
   await expect(
     pairForm.getByRole('button', { name: 'Restore a backup' }),

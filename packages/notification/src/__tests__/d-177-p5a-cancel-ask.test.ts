@@ -5,11 +5,14 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   createAskStore,
+  createEmailChannel,
   createNotificationBlock,
+  createUiChannel,
   createNotificationSettingsStore,
   type AskOption,
   type Channel,
   type ChannelCapability,
+  type ChannelClose,
   type ChannelName,
   type NewPendingAsk,
   type NotificationMessage,
@@ -45,6 +48,8 @@ interface RecordedChannel extends Channel {
   notifyMessages: NotificationMessage[];
   askDeliveries: RecordedAskDelivery[];
   closes: string[];
+  /** D-410 ruling 23, step 23f — each close's note and how it is said. */
+  closesSaid: Array<[string, string | undefined, ChannelClose | undefined]>;
 }
 
 const DEFAULT_CAPABILITY: Readonly<Record<ChannelName, ChannelCapability>> = {
@@ -69,6 +74,7 @@ const createRecordedChannel = (
     notifyMessages: [],
     askDeliveries: [],
     closes: [],
+    closesSaid: [],
     async deliverNotify(nextMessage) {
       channel.notifyMessages.push(nextMessage);
     },
@@ -79,8 +85,9 @@ const createRecordedChannel = (
         options: nextOptions,
       });
     },
-    async closeAsk(ask_id) {
+    async closeAsk(ask_id, note, close) {
       channel.closes.push(ask_id);
+      channel.closesSaid.push([ask_id, note, close]);
     },
   };
   return channel;
@@ -256,5 +263,62 @@ describe('D-177 P5a NotificationBlock.cancelAsk', () => {
     expect(ui.closes).toEqual(['ask-cancel-first']);
     expect(await store.get('ask-cancel-first')).toMatchObject({ status: 'handled' });
     expect(await store.get('ask-cancel-first')).not.toHaveProperty('answer');
+  });
+});
+
+describe('D-410 ruling 23, step 23f — a cancel the owner is told of', () => {
+  it('reaches every channel with its note, the ask\'s message and tell; a plain cancel tells nothing more', async () => {
+    const store = createAskStore(createInMemoryCollection<PendingAsk>());
+    const ui = createRecordedChannel('ui');
+    const email = createRecordedChannel('email');
+    let n = 0;
+    const block = createNotificationBlock({ askStore: store, channels: [ui, email], settingsStore: await settingsWith('email'),
+      now: () => 1000, mintAskId: () => `ask-told-${String(++n)}` });
+    await block.ask(message, options, handlerRef);
+    await block.ask(message, options, handlerRef);
+    await expect(block.cancelAsk('ask-told-1', { note: 'Replaced by a newer version.', tell: true })).resolves.toBe('cancelled');
+    await expect(block.cancelAsk('ask-told-2', { note: 'Withdrawn.' })).resolves.toBe('cancelled');
+    for (const channel of [ui, email]) {
+      expect(channel.closesSaid).toEqual([
+        ['ask-told-1', 'Replaced by a newer version.', { tell: true, message }],
+        ['ask-told-2', 'Withdrawn.', undefined],
+      ]);
+    }
+  });
+
+  it('in the app: the closed frame carries the note only when the owner is told', async () => {
+    const frames: unknown[] = [];
+    const ui = createUiChannel({ busSink: (event) => { frames.push(event); } });
+    await ui.closeAsk('ask-1', ' Replaced by a newer version. ', { tell: true, message });
+    await ui.closeAsk('ask-2', 'Approved.');
+    await ui.closeAsk('ask-3', '  ', { tell: true });
+    expect(frames).toEqual([
+      { kind: 'notification.ask_closed', ask_id: 'ask-1', note: 'Replaced by a newer version.' },
+      { kind: 'notification.ask_closed', ask_id: 'ask-2' },
+      { kind: 'notification.ask_closed', ask_id: 'ask-3' },
+    ]);
+  });
+
+  it('by email: a short email under the ask\'s subject, only for an ask this channel sent, only when told', async () => {
+    const sent: Array<{ subject: string; body_text: string }> = [];
+    const email = createEmailChannel({ sendEmail: async (mail) => { sent.push(mail); } });
+    await email.deliverAsk('ask-1', message, options);
+    await email.deliverAsk('ask-2', message, options);
+    sent.length = 0;
+    await email.closeAsk('ask-1', 'Replaced by a newer version.', { tell: true, message });
+    // Answered elsewhere, or never emailed: nothing follows.
+    await email.closeAsk('ask-2', 'Approved.');
+    await email.closeAsk('ask-never-sent', 'Replaced by a newer version.', { tell: true, message });
+    expect(sent).toEqual([{ subject: 'Re: Approve transfer [#ask-1]',
+      body_text: 'Replaced by a newer version. An answer to this request won\'t count.' }]);
+    // Its ask went; the email that follows fails: the close still resolves.
+    let sends = 0;
+    const failing = createEmailChannel({ sendEmail: async () => {
+      sends += 1;
+      if (sends > 1) throw new Error('the mailbox could not send');
+    } });
+    await failing.deliverAsk('ask-3', message, options);
+    await expect(failing.closeAsk('ask-3', 'Replaced by a newer version.', { tell: true, message })).resolves.toBeUndefined();
+    expect(sends).toBe(2);
   });
 });

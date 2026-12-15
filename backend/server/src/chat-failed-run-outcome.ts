@@ -39,6 +39,8 @@
  *  ⚠ A run with no such record keeps the notice. That covers a dispatch failure, a tool that is not a browser batch,
  *  a step error without `batch_progress`, and anything unreadable. Unknown is the default. */
 
+import { isOpTermRefusal, type ChatDispatchResult } from '@recued/contracts';
+
 /** The codes the batch itself calls unconfirmed, whatever its counts say. */
 const UNCERTAIN_DELIVERY: ReadonlySet<string> = new Set(['ACTION_DELIVERY_UNCERTAIN', 'DOM_PAGE_NOT_MATCHING']);
 
@@ -77,8 +79,17 @@ const notCarriedOut = (error: Record<string, unknown>): boolean => error.code ==
   || record(record(error.details)?.click_obstruction)?.executed === false
   || typingRefusedByControl(error) || typingRefusedForDialog(error);
 
-/** One step's error: known only when its batch says what ran, and every attempted action was acknowledged. */
+/** D-410 slice 1c — a call refused because it contradicts the record it settles. The gate refused it before it
+ *  dispatched anything (§3.4, 11), so nothing was attempted. Read from the refusal's carrier, never its message.
+ *  Found by the slice's live drive: the owner's chat answered a refused run, and a refused direct call, with "did
+ *  not confirm completion" above the refusal's own words. */
+const refusedAtRecord = (error: Record<string, unknown>): boolean =>
+  error.code === 'REFUSED_BY_RECORD' && isOpTermRefusal(record(error.details)?.refusal);
+
+/** One step's error: known only when its batch says what ran, and every attempted action was acknowledged, or when the
+ *  gate refused it at its record before anything ran. */
 const knownStepError = (error: Record<string, unknown>): boolean => {
+  if (refusedAtRecord(error)) return true;
   if (typeof error.code === 'string' && UNCERTAIN_DELIVERY.has(error.code)) return false;
   const progress = record(record(error.details)?.batch_progress);
   if (progress === undefined || !Array.isArray(progress.effects)) return false;
@@ -107,3 +118,11 @@ export const failedRunEffectsKnown = (result: unknown): boolean => {
   const errors = steps.map((step) => record(record(step)?.error)).filter((error) => error !== undefined);
   return errors.length > 0 && errors.every(knownStepError);
 };
+
+/** D-410 slice 1c — a direct call the gate refused at its record: its result carries the record to fix
+ *  (`refusedAtRecord`, `chat-tool-handlers.ts`), which only such a refusal makes. Nothing was attempted. */
+export const refusedCallEffectsKnown = (dispatched: ChatDispatchResult): boolean =>
+  !dispatched.ok && (dispatched.fixes ?? []).some((fix) => {
+    const need = record(record(fix)?.need);
+    return record(fix)?.kind === 'run_need' && need?.kind === 'record' && isOpTermRefusal(need.refusal);
+  });

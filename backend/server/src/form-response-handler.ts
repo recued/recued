@@ -16,6 +16,7 @@ import {
   RpcError,
   FORM_RESPONSE_LIFECYCLE_STATES,
   FORM_RESPONSE_LIFECYCLE_STATE_SET,
+  FORM_RESPONSE_BATCH_MAX,
   type FormResponseGetRpcRequest,
   type FormResponseGetRpcResponse,
   type FormResponseLifecycleState,
@@ -43,9 +44,12 @@ import {
   FormResponseWorkingContentValidationError,
   validateFormResponseWorkingContent,
 } from './form-response-working-content.js';
+import type { FormResponseBatches } from './form-response-batches.js';
 
 export interface FormResponseRpcDeps {
+  readonly intakeDetails?: Pick<import('./reception-intake-details.js').IntakeDetails, 'get'>;
   readonly store: FormResponseStore;
+  readonly batches?: FormResponseBatches;
   readonly now?: () => number;
 }
 
@@ -94,6 +98,7 @@ const listQuery = (
     ? { form_definition_id: args.form_definition_id }
     : {}),
   ...(args.before !== undefined ? { before: args.before } : {}),
+  ...(args.search_email !== undefined ? { search_email: args.search_email } : {}),
   ...(args.lifecycle_states !== undefined
     ? { lifecycle_states: args.lifecycle_states }
     : {}),
@@ -139,6 +144,7 @@ export const handleFormResponseList = async (
     const last = page.at(-1);
     return {
       responses: page.map(toListItem),
+      ...(normalizedArgs.include_form_choices === true ? { form_choices: deps.store.listFormChoices() } : {}),
       ...(hasMore && last !== undefined
         ? {
             next_cursor: {
@@ -366,12 +372,43 @@ type FormResponseRpcMethods =
   | 'form_response.get'
   | 'form_response.set_state'
   | 'form_response.update'
-  | 'form_response.export';
+  | 'form_response.export'
+  | 'form_response.batch.list'
+  | 'form_response.batch.preview'
+  | 'form_response.batch.start'
+  | 'form_response.batch.retry'
+  | 'form_response.batch.stop';
+
+const batchId = (value: unknown): string => {
+  if (typeof value !== 'string' || !value.trim() || value !== value.trim() || value.length > 250 || /[\u0000-\u001f\u007f]/u.test(value)) {
+    throw new RpcError('bad_request', 'Choose a valid response, batch, or recipe.', 400);
+  }
+  return value;
+};
+const batchRevision = (value: unknown): string => {
+  if (typeof value !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(value))
+    throw new RpcError('bad_request', 'Review this selection before starting a batch.', 400);
+  return value;
+};
+const batchSelection = (value: unknown): string[] => {
+  if (!Array.isArray(value) || !value.length || value.length > FORM_RESPONSE_BATCH_MAX)
+    throw new RpcError('bad_request', `Select between 1 and ${FORM_RESPONSE_BATCH_MAX} accepted responses.`, 400);
+  return value.map(batchId);
+};
 
 export const makeFormResponseHandlers = (
   deps: FormResponseRpcDeps | undefined,
 ): HandlerSlice<ServerRpcRegistry, FormResponseRpcMethods, WsClient> | undefined => {
   if (deps === undefined) return undefined;
+  const batchAccess = (client: WsClient) => {
+    if (!deps.batches) throw new RpcError('not_configured', 'Response batches are unavailable on this server.', 501);
+    const instance = client.token_instance_id ?? client.instance_id;
+    if (client.client_kind !== 'webclient' || !client.client_token_id || !instance)
+      throw new RpcError('unauthorized', 'Open response batches in your paired webclient.', 403);
+    const actor = { token_id: client.client_token_id, instance_id: instance };
+    deps.batches.requireActor(actor);
+    return { batches: deps.batches, actor };
+  };
   return {
     methods: [
       'form_response.list',
@@ -379,6 +416,11 @@ export const makeFormResponseHandlers = (
       'form_response.set_state',
       'form_response.update',
       'form_response.export',
+      'form_response.batch.list',
+      'form_response.batch.preview',
+      'form_response.batch.start',
+      'form_response.batch.retry',
+      'form_response.batch.stop',
     ],
     handlers: {
       'form_response.list': async (args, client) => {
@@ -387,7 +429,14 @@ export const makeFormResponseHandlers = (
       },
       'form_response.get': async (args, client) => {
         requireRegisteredClient(client);
-        return handleFormResponseGet(deps, args as FormResponseGetRpcRequest);
+        const result = await handleFormResponseGet(deps, args as FormResponseGetRpcRequest);
+        if (client.client_kind !== 'webclient' || !deps.intakeDetails || !result.response) return result;
+        try {
+          const details = await deps.intakeDetails.get({ submission_id: result.response.submission_id });
+          return details?.has_form_response ? { response: { ...result.response, visitor_details: details } } : result;
+        } catch {
+          return { response: { ...result.response, visitor_details: null } };
+        }
       },
       'form_response.set_state': async (args, client) => {
         requireRegisteredClient(client);
@@ -401,6 +450,28 @@ export const makeFormResponseHandlers = (
         requireRegisteredClient(client);
         return handleFormResponseExport(deps, args as FormResponseExportRpcRequest);
       },
+      'form_response.batch.list': async (_args, client) => ({ batches: batchAccess(client).batches.list() }),
+      'form_response.batch.preview': async (args, client) => {
+        const { batches } = batchAccess(client);
+        return batches.preview(batchSelection(args?.submission_ids));
+      },
+      'form_response.batch.start': async (args, client) => {
+        const { batches, actor } = batchAccess(client);
+        const request_id = batchId(args?.request_id);
+        if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(request_id))
+          throw new RpcError('bad_request', 'Start this batch with a valid request ID.', 400);
+        return batches.start({ request_id, submission_ids: batchSelection(args?.submission_ids),
+          selection_revision: batchRevision(args?.selection_revision), recipe_id: batchId(args?.recipe_id),
+          recipe_revision: batchRevision(args?.recipe_revision) }, actor);
+      },
+      'form_response.batch.retry': async (args, client) => {
+        const { batches } = batchAccess(client);
+        const attempt = args?.expected_attempt;
+        if (typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1)
+          throw new RpcError('bad_request', 'Choose the failed attempt to retry.', 400);
+        return batches.retry(batchId(args?.batch_id), batchId(args?.submission_id), attempt);
+      },
+      'form_response.batch.stop': async (args, client) => batchAccess(client).batches.stopBatch(batchId(args?.batch_id)),
     },
   };
 };

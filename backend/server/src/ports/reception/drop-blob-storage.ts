@@ -193,21 +193,17 @@ export interface BlobWriteOptions {
   readonly now?: number;
 }
 
-/** Stream the blob from `source` into drop_blobs scratch, then CAS-put it.
- *
- *  Failure modes:
- *
- *    - Stream exceeds `size_cap_bytes` → throws `Error('size_cap_exceeded')`
- *      after closing the temp file + unlinking. The caller's catch
- *      blocks the row write + returns 413 to the visitor.
- *    - Stream errors → propagate; the temp file is unlinked best-effort.
- *
- *  The scratch file is removed after the CAS write, so reads-by-hash
- *  either succeed against a complete BlobStore object or 404. */
-export const writeDropBlobStream = async (
+export interface StagedDropBlob extends Omit<BlobWriteResult, 'relative_path'> {
+  put(blobs: BlobStore): Promise<BlobWriteResult>;
+  dispose(): Promise<void>;
+}
+
+/** Stream to bounded scratch so the caller can validate the upload before
+ * publishing to CAS. Stream failures remove the partial file. */
+export const stageDropBlobStream = async (
   source: Readable,
-  options: BlobWriteOptions,
-): Promise<BlobWriteResult> => {
+  options: Omit<BlobWriteOptions, 'blobs'>,
+): Promise<StagedDropBlob> => {
   const tmpDir = join(options.drop_blobs_root, DROP_BLOBS_TMP_SUBDIR);
   // The scratch carries the visitor's file in PLAINTEXT until the CAS write
   // encrypts it, on the same volume as the encrypted database. Node's defaults
@@ -286,32 +282,33 @@ export const writeDropBlobStream = async (
     throw err;
   }
 
+  await closed;
   const content_hash = hash.digest('hex');
+  const facts = {
+    content_hash, size_bytes: size, mime_detected: detectMagicBytes(head), head_bytes: head,
+  };
+  return {
+    ...facts,
+    async put(blobs) {
+      // putFile independently hashes and encrypts the scratch file in chunks.
+      if (!blobs.putFile) throw new Error('drop_blob_putfile_unsupported');
+      const blob_hash = await blobs.putFile(tmpPath);
+      if (blob_hash !== content_hash) throw new Error('drop_blob_cas_hash_mismatch');
+      return { ...facts, relative_path: blob_hash };
+    },
+    dispose: cleanupTmp,
+  };
+};
+
+/** The existing drop flow stores the bytes before committing its receipt. */
+export const writeDropBlobStream = async (
+  source: Readable,
+  options: BlobWriteOptions,
+): Promise<BlobWriteResult> => {
+  const staged = await stageDropBlobStream(source, options);
   try {
-    // Stream the scratch temp into the CAS via putFile — never load the whole
-    // (up to DROP_LINK_SIZE_CAP_HARD_MAX_BYTES = 1 GB) file into memory. The old
-    // readFile + put(buffer) spiked RAM to the full file size at write time, so a
-    // large drop could OOM a small server even though receipt was streamed.
-    // putFile re-hashes + GCM-encrypts in chunks (peak = one chunk); the
-    // independent re-hash also re-verifies the temp wasn't corrupted between
-    // receipt and CAS write (preserving the old put()-hash mismatch guard).
-    if (!options.blobs.putFile) {
-      throw new Error('drop_blob_putfile_unsupported');
-    }
-    const blob_hash = await options.blobs.putFile(tmpPath);
-    if (blob_hash !== content_hash) {
-      throw new Error('drop_blob_cas_hash_mismatch');
-    }
-    await cleanupTmp();
-    return {
-      content_hash,
-      size_bytes: size,
-      relative_path: blob_hash,
-      mime_detected: detectMagicBytes(head),
-      head_bytes: head,
-    };
-  } catch (err) {
-    await cleanupTmp();
-    throw err;
+    return await staged.put(options.blobs);
+  } finally {
+    await staged.dispose();
   }
 };

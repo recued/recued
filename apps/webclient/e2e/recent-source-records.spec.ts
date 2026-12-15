@@ -162,7 +162,7 @@ for (const kind of ['mail', 'calendar'] as const) test(`browser Back protects ${
       await detail(page, kind).getByRole('button', { name: 'Reply', exact: true }).click();
       await page.getByRole('dialog', { name: /Reply/ }).locator('[data-form-field="body"]').fill('Keep this reply draft.');
     } else {
-      await detail(page, kind).getByRole('button', { name: 'Edit event', exact: true }).click();
+      await detail(page, kind).getByRole('button', { name: 'Edit this occurrence', exact: true }).click();
       await detail(page, kind).locator('[data-calendar-event-field="summary"]').fill('Keep this event edit');
     }
     const prompts: string[] = []; page.once('dialog', dialog => { prompts.push(dialog.message()); void dialog.dismiss(); }); await page.goBack();

@@ -55,11 +55,34 @@ test('a rejected disable restores its exact endpoint control and permits retry',
   expect(await endpointCount(page, 'reception.endpoint.disable')).toBe(2);
 });
 
-test('detail navigation moves focus to its heading and returns to the source endpoint', async ({ page }) => {
-  await loadedEndpoints(page); await action(page, 'open-detail').focus(); await page.keyboard.press('Enter');
-  await expect(endpointPage(page).locator('.reception-detail-title')).toBeFocused();
-  await endpointPage(page).locator('[data-action="reception-close-detail"]').click();
-  await expect(action(page, 'open-detail')).toBeFocused(); await expect(page).toHaveURL(/#reception\/endpoints$/);
+test('desktop scheduling detail reveals its heading and restores the source endpoint and scroll', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await loadedEndpoints(page);
+  const opener = action(page, 'open-detail');
+  const scroller = page.locator('[data-recued-webclient-content]');
+  const scrollTop = () => scroller.evaluate(element => element.scrollTop);
+  await opener.scrollIntoViewIfNeeded();
+  const origin = await scrollTop();
+  expect(origin).toBeGreaterThan(0);
+  const openDetail = async () => {
+    await opener.press('Enter');
+    const heading = endpointPage(page).getByRole('heading', { name: CONSULTATION, exact: true });
+    await expect(heading).toBeFocused();
+    await expect(heading).toBeInViewport();
+    await expect(endpointPage(page).getByRole('button', { name: 'View as visitor', exact: true })).toBeInViewport();
+    await expect(endpointPage(page).getByRole('button', { name: 'Emergency disable all', exact: true })).toBeInViewport();
+  };
+  const expectReturn = async () => {
+    await expect(page).toHaveURL(/#reception\/endpoints$/);
+    await expect(opener).toBeFocused();
+    await expect.poll(async () => Math.abs(await scrollTop() - origin)).toBeLessThan(3);
+  };
+  await openDetail();
+  await endpointPage(page).getByRole('button', { name: '← Back to Reception', exact: true }).press('Enter');
+  await expectReturn();
+  await openDetail();
+  await page.goBack();
+  await expectReturn();
 });
 
 test('a failed detail read retries the same endpoint rather than only refreshing the list', async ({ page }) => {
@@ -198,12 +221,16 @@ test('a rotated one-shot URL survives closing the pending prompt without replaci
 });
 
 test('rotating from detail shows the new URL even when its post-write refresh fails', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
   await goEndpoints(page, '', CONSULTATION); await expect(endpointPage(page).locator('.reception-detail-title')).toHaveText(CONSULTATION);
   await failEndpoint(page, 'reception.endpoints.list');
-  await endpointPage(page).locator('.reception-detail > .rx-action-bar [data-action="reception-rotate-token"]').click();
+  await endpointPage(page).getByText('Manage link', { exact: true }).press('Enter');
+  const rotate = endpointPage(page).getByRole('button', { name: 'Rotate token', exact: true });
+  await rotate.press('Enter');
   await promptSubmit(page).click(); await expect(endpointPrompt(page).locator('.rx-panel')).toHaveCount(0);
   await expect(endpointPage(page).getByRole('alert')).toBeVisible();
   await expect(endpointPage(page).locator('.reception-share-snippet').first()).toContainText('rotated-fixture-token');
+  await expect(rotate).toBeFocused();
   expect(await endpointCount(page, 'reception.endpoint.rotate_token')).toBe(1);
 });
 

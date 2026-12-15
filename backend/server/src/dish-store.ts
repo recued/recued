@@ -42,6 +42,9 @@ export const dishPreapprovalMaterial = (dish: Dish): Record<string, unknown> => 
   ...(dish.connections !== undefined && Object.keys(dish.connections).length > 0
     ? { connections: dish.connections }
     : {}),
+  // D-410 slice 3 (ruling 15) — a dish switched over to an AI automation keeps none of today's pre-approvals: its step
+  // hands its messages to the automation. Absent from every other dish, so their material is what it was.
+  ...(dish.ai_automation?.switched_over === true ? { ai_automation: true } : {}),
 });
 
 export interface DishStore {

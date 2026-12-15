@@ -5,15 +5,22 @@ import type { Conn, PreapprovalInspection, PreapprovalReconcileResult, ServerRpc
 const query = new URLSearchParams(location.search), scenario = query.get('scenario'), key = 'provider-proof-fixture';
 const saved = JSON.parse(sessionStorage.getItem(key) ?? 'null') as { verified: boolean; calls: Array<{ method: string; args: unknown }> } | null;
 const state = saved ?? { verified: false, calls: [] };
+const calendar = scenario === 'calendar';
+const op_id = calendar ? 'core.data.calendar.create' : 'core.mail.send';
+const label = calendar ? 'Reviewed event' : 'Reviewed email';
 const persist = () => sessionStorage.setItem(key, JSON.stringify(state));
 const inspect = (): PreapprovalInspection => {
   const result = structuredClone(preapprovalContinuationDemoReply('preapproval.get', { proposal_id: CONTINUATION_PARENT })!.result) as PreapprovalInspection;
-  result.members[0] = { ...result.members[0]!, op_id: 'core.mail.send', label: 'Reviewed email', status: 'in_doubt', provider_verification: 'mail', reconciled_outcome: state.verified ? 'succeeded' : null };
+  result.members[0] = { ...result.members[0]!, op_id, label, status: 'in_doubt', provider_verification: calendar ? 'calendar' : 'mail',
+    reconciled_outcome: state.verified ? 'succeeded' : null,
+    ...(calendar && state.verified ? { verified_calendar_event_url: 'https://calendar.google.com/calendar/event?eid=ZXhhY3QtZXZlbnQ' } : {}) };
   if (scenario === 'legacy') delete result.members[0].provider_verification;
   result.members[1] = { ...result.members[1]!, status: 'available' };
   result.recovery = { eligible: state.verified, successor_proposal_id: null, reason: state.verified ? null : 'Verified reconciliation is required before another review can continue.' };
-  const reviewed = result.reviewed!;reviewed.members[0] = { ...reviewed.members[0]!, op_id: 'core.mail.send', label: 'Reviewed email', arguments: {
-    sender_mail_instance: 'work', to: ['recipient@example.com'], subject: 'Reviewed message', body: 'The reviewed content.' } };
+  const reviewed = result.reviewed!;
+  reviewed.members[0] = { ...reviewed.members[0]!, op_id, label, arguments: calendar
+    ? { slug: 'google', calendar_id: 'primary', event: { summary: label } }
+    : { sender_mail_instance: 'work', to: ['recipient@example.com'], subject: 'Reviewed message', body: 'The reviewed content.' } };
   delete reviewed.members[0].resource_review;
   return result;
 };
@@ -28,7 +35,7 @@ const call: Conn<ServerRpcRegistry> = async (method: keyof ServerRpcRegistry, ar
     if (scenario === 'lost' && checks === 1) throw new Error('Verification reply lost. Refresh the recorded outcome.');
     const result: PreapprovalReconcileResult = { status: unknown ? 'unknown' : 'verified', checked_at: Date.now(),
       message: unknown ? scenario === 'ambiguous' ? 'Provider evidence is ambiguous. The outcome remains uncertain.' : 'Absence does not prove failure. The outcome remains uncertain.'
-        : 'The original mail attempt is verified as sent.', ...(unknown ? {} : { evidence_id: 'provider-proof-receipt' }), inspection: inspect() };
+        : calendar ? 'Google Calendar confirmed the original event.' : 'The original mail attempt is verified as sent.', ...(unknown ? {} : { evidence_id: 'provider-proof-receipt' }), inspection: inspect() };
     return result as never;
   }
   throw new Error('Unexpected fixture method: ' + method);

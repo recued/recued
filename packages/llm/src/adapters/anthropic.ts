@@ -65,6 +65,7 @@ export const createAnthropicAdapter = (): LLMAdapter => ({
       body,
       options.timeout_ms,
       options.signal,
+      options.dispatcher,
     );
 
     const finishReason = extractAnthropicFinishReason(response);
@@ -218,6 +219,8 @@ export const callProvider = async (
   timeoutMs: number | null,
   /** D-343 — the caller's cancel, which ends the request as the timer does. */
   signal?: AbortSignal,
+  /** D-342 §70 — the connection to send it on (`LLMCompletionOptions.dispatcher`), passed to `fetch` as is. */
+  dispatcher?: unknown,
 ): Promise<unknown> => {
   const controller = new AbortController();
   const timer = timeoutMs !== null
@@ -235,7 +238,9 @@ export const callProvider = async (
       // Provider URLs are fully authored by the selected slot. Refuse rather
       // than replay BYOK credentials or prompt content to a redirect target.
       redirect: 'error',
-    });
+      // Node's fetch reads `dispatcher` (undici); the DOM type has no such field.
+      ...(dispatcher !== undefined ? { dispatcher } : {}),
+    } as RequestInit);
 
     if (!response.ok) {
       const errorText = await safeReadText(response);

@@ -31,19 +31,22 @@ const parseValues = (input: unknown): NoteDraftValues | null => {
       || !values[key].every(identifier))) return null;
   return noteDraftValues(values);
 };
-export const noteDraftOriginal = (note: Note): NoteDraftOriginal => ({
+export const noteDraftOriginal = (note: Note, editRevision?: string): NoteDraftOriginal => ({
   id: note.id, sourceId: note.source_id, sourceRecordId: note.source_record_id ?? null,
   createdAt: note.created_at, updatedAt: note.updated_at,
   values: noteDraftValues({ title: note.title, body: note.body,
     ...Object.fromEntries(NOTE_DRAFT_RELATIONS.map(key => [key, note[`${key}_ids`]])) }),
+  ...(editRevision ? { editRevision } : {}),
 });
-const sameValues = (a: NoteDraftValues, b: NoteDraftValues) => a.title === b.title && a.body === b.body
+export const sameNoteDraftValues = (a: NoteDraftValues, b: NoteDraftValues) => a.title === b.title && a.body === b.body
   && NOTE_DRAFT_RELATIONS.every(key => JSON.stringify([...a[key]].sort()) === JSON.stringify([...b[key]].sort()));
-export const noteDraftMatchesOriginal = (original: NoteDraftOriginal, note: Note): boolean => {
-  const current = noteDraftOriginal(note);
-  return original.id === current.id && original.sourceId === current.sourceId && original.sourceRecordId === current.sourceRecordId
-    && original.createdAt === current.createdAt && original.updatedAt === current.updatedAt && sameValues(original.values, current.values);
-};
+export const noteDraftSameIdentity = (original: NoteDraftOriginal, note: Note): boolean =>
+  original.id === note.id && original.sourceId === note.source_id
+    && original.sourceRecordId === (note.source_record_id ?? null) && original.createdAt === note.created_at;
+export const noteDraftMatchesOriginal = (original: NoteDraftOriginal, note: Note, editRevision?: string): boolean =>
+  noteDraftSameIdentity(original, note) && original.updatedAt === note.updated_at
+    && (!original.editRevision || original.editRevision === editRevision)
+    && sameNoteDraftValues(original.values, noteDraftOriginal(note).values);
 export const parseNoteRecovery = (input: unknown, now: number): NoteRecoveryEntry | null => {
   const row = object(input), values = parseValues(row?.values), original = object(row?.original);
   if (!row || !values || !text(row.id, 80) || !/^ndr_[0-9a-f-]{36}$/.test(row.id)
@@ -73,4 +76,4 @@ export const createNoteRecoveryStore = (opts: { scope: string; storage?: NoteRec
 export type NoteRecoveryStore = ReturnType<typeof createNoteRecoveryStore>;
 export interface NoteRecoveryTicket extends DraftRecoveryTicket {}
 export const createNoteDraftCheckpoint = (opts: { store?: NoteRecoveryStore; now?: () => number; changed?: () => void }) =>
-  createDraftCheckpoint({ ...opts, values: noteDraftValues, same: sameValues, idPrefix: 'ndr_', label: 'note', initialMessage: 'Unfinished notes are kept in this tab.' });
+  createDraftCheckpoint({ ...opts, values: noteDraftValues, same: sameNoteDraftValues, idPrefix: 'ndr_', label: 'note', initialMessage: 'Unfinished notes are kept in this tab.' });

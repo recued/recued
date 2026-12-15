@@ -37,7 +37,7 @@ import { getKernelOp, isGrantableKernelOp, isRegisteredKernelOp } from './kernel
 /** The Browser Toolkit's recipes (`community/packs/browser-toolkit.json`; a test holds the two equal), by slug. */
 export const BROWSER_TOOLKIT_RECIPE_SLUGS: ReadonlySet<string> = new Set([
   'list-browser-bridges', 'list-browser-tabs', 'open-web-page', 'inspect-web-page', 'read-web-text', 'read-web-element',
-  'wait-for-web-element', 'read-web-table', 'save-web-file', 'screenshot-web-page', 'ask-web-page', 'scroll-web-page',
+  'wait-for-web-element', 'read-web-table', 'save-web-file', 'screenshot-web-page', 'save-web-screenshot', 'ask-web-page', 'scroll-web-page',
   'type-into-web-page', 'click-web-element', 'press-on-web-page', 'act-on-web-page',
 ]);
 
@@ -47,9 +47,10 @@ export const BROWSER_TOOLKIT_RECIPE_SLUGS: ReadonlySet<string> = new Set([
  *  its key these too, and one that grants none does not. */
 export const BROWSER_JOB_TOOLS = ['recued_startJob', 'recued_endJob'] as const;
 
-/** Whether a key's tool is a browser tool: a Browser Toolkit recipe (`recued-core/<slug>`) or a browser op (`core.dom.*`). */
+/** Whether a key's tool is a browser recipe or a browser op (`core.dom.*`). */
 export const isBrowserKeyTool = (name: string): boolean => {
-  if (getKernelOp(name)?.domain === 'dom') return true;
+  if (getKernelOp(name)?.domain === 'dom' || name === 'recued-core/read-video-frame-text'
+    || name === 'recued-core/read-current-video-frame-text' || name === 'recued-core/read-web-image-line') return true;
   const slash = name.indexOf('/');
   return slash > 0 && name.slice(0, slash) === 'recued-core' && BROWSER_TOOLKIT_RECIPE_SLUGS.has(name.slice(slash + 1));
 };

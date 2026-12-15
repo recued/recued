@@ -5,6 +5,7 @@
 
 import {
   OWNER_OPERATION_SCOPE,
+  isActionRank,
   isCatalogForm,
   isOperationApproval,
   isRiskTier,
@@ -113,10 +114,14 @@ export const reviewOwnerOperationsForPackUpdate = (
     const approval = isOperationApproval(value.approval)
       ? value.approval
       : undefined;
-    if (risk === undefined && approval === undefined) continue;
+    // D-410 slice 1b — the owner's rank is a choice on the row like the other two: a pack update that changes the op
+    // asks about it again (§3.4, 9).
+    const rank = isActionRank(value.rank) ? value.rank : undefined;
+    if (risk === undefined && approval === undefined && rank === undefined) continue;
     const owner_policy = {
       ...(risk !== undefined ? { risk } : {}),
       ...(approval !== undefined ? { approval } : {}),
+      ...(rank !== undefined ? { rank } : {}),
     };
 
     const exactManifest = incoming.exact.get(ingredientId);

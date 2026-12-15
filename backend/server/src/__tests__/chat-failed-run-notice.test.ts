@@ -8,7 +8,7 @@
  *  unknown. */
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { ChatDispatchResult, InternalToolRegistry, ToolEntry } from '@recued/contracts';
-import { failedRunEffectsKnown } from '../chat-failed-run-outcome.js';
+import { failedRunEffectsKnown, refusedCallEffectsKnown } from '../chat-failed-run-outcome.js';
 import { BRIEF_INSTRUCTION, __clearSessionBriefs, __clearUnfoldedUserMessages } from '../chat-rolling-brief.js';
 import { runChatTurn } from '../chat-turn-executor.js';
 
@@ -254,5 +254,40 @@ describe('the answer after a failed run', () => {
   it('still carries the notice when the dispatch itself failed, with no record of what ran', async () => {
     expect(await turnAfter({ ok: false, reason: 'execution_error', detail: 'Transport failed after dispatch; outcome unknown.' }))
       .toContain('did not confirm completion');
+  });
+});
+
+// D-410 slice 1c — a charge the gate refused because its invoice is another customer's, as the slice's live drive
+// recorded it. The gate refuses before it dispatches anything, so nothing was attempted; the drive's answer carried
+// "did not confirm completion" above the refusal's own words.
+const REFUSAL = { cause: 'not_its_counterparty', term: 'take_payment',
+  record: { kind: 'invoice', id: 'inv_1', read_op: 'invoice.get', in_records: { publisher: 'recued-core', pack_slug: 'd410-invoices', entity: 'invoice' } },
+  words: 'The customer is not the invoice\'s.', fix: 'Correct the invoice\'s customer, or approve a new invoice that names them, then try again.' };
+const refusedAtRecord = { code: 'REFUSED_BY_RECORD', message: `${REFUSAL.words} ${REFUSAL.fix}`, details: { refusal: REFUSAL } };
+const refusedDirectly: ChatDispatchResult = { ok: false, reason: 'execution_error', detail: refusedAtRecord.message,
+  fixes: [{ kind: 'run_need', need: { kind: 'record', step_id: 'recued-core.d410-invoices.charge.create', refusal: REFUSAL as never } }] };
+
+describe('D-410 slice 1c — a call refused at its record did nothing', () => {
+  it('a run the gate refused at its record is accounted for; a refusal without its carrier, or beside an unknown action, is not', () => {
+    expect(failedRunEffectsKnown(run(refusedAtRecord))).toBe(true);
+    expect(failedRunEffectsKnown(run({ code: 'REFUSED_BY_RECORD', message: refusedAtRecord.message }))).toBe(false);
+    expect(failedRunEffectsKnown(run({ ...refusedAtRecord, details: { refusal: { cause: 'not_its_counterparty' } } }))).toBe(false);
+    const both = run(refusedAtRecord);
+    both.steps.push({ ...both.steps[0]!, id: 'second', error: { ...both.steps[0]!.error, ...unacknowledged } });
+    expect(failedRunEffectsKnown(both)).toBe(false);
+  });
+
+  it('a direct call is accounted for only by the record its refusal carries', () => {
+    expect(refusedCallEffectsKnown(refusedDirectly)).toBe(true);
+    expect(refusedCallEffectsKnown({ ok: false, reason: 'execution_error', detail: 'Transport failed after dispatch; outcome unknown.' })).toBe(false);
+    const switched: ChatDispatchResult = { ok: false, reason: 'execution_error',
+      fixes: [{ kind: 'run_need', need: { kind: 'switch', step_id: 'find', ingredient_id: 'rg', operation_id: 'search' } }] };
+    expect(refusedCallEffectsKnown(switched)).toBe(false);
+    expect(refusedCallEffectsKnown({ ...refusedDirectly, ok: true } as never)).toBe(false);
+  });
+
+  it('the answer after a refused run, or a refused direct call, is the model\'s alone', async () => {
+    expect(await turnAfter({ ok: true, result: run(refusedAtRecord), run_failed: { detail: 'The run failed.' } })).toBe(ANSWER);
+    expect(await turnAfter(refusedDirectly)).toBe(ANSWER);
   });
 });

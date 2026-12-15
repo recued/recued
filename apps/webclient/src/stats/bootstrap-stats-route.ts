@@ -37,7 +37,7 @@ const STATS_DESKTOP_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer
  *  how one app ends up with nine radii, which this session already paid to
  *  unpick once. */
 export const STATS_ROUTE_STYLES = `
-[${STATS_ROUTE_HOST_ATTR}] button, [${STATS_ROUTE_HOST_ATTR}] input {
+[${STATS_ROUTE_HOST_ATTR}] :is(button, input, select) {
   min-height: 44px; max-width: 100%; box-sizing: border-box; font: inherit;
 }
 [${STATS_ROUTE_HOST_ATTR}] button {
@@ -46,10 +46,11 @@ export const STATS_ROUTE_STYLES = `
 }
 [${STATS_ROUTE_HOST_ATTR}] button[aria-disabled="true"] { opacity: .6; cursor: default; }
 [${STATS_ROUTE_HOST_ATTR}] :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-[${STATS_ROUTE_HOST_ATTR}] input { padding: 8px; min-width: 0; border: 1px solid var(--border); border-radius: 6px; color: var(--fg); background: var(--bg); }
-[${STATS_ROUTE_HOST_ATTR}] .publish-start { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 10px 0; }
-[${STATS_ROUTE_HOST_ATTR}] .publish-start label { display: grid; gap: 4px; flex: 1 1 160px; min-width: 0; }
+[${STATS_ROUTE_HOST_ATTR}] :is(input, select) { padding: 8px; min-width: 0; border: 1px solid var(--border); border-radius: 6px; color: var(--fg); background: var(--bg); }
+[${STATS_ROUTE_HOST_ATTR}] .publish-start { display: grid; grid-template-columns: minmax(0, 1fr) 6rem; gap: 10px; margin: 10px 0; }
+[${STATS_ROUTE_HOST_ATTR}] .publish-start label { display: grid; gap: 4px; min-width: 0; }
 [${STATS_ROUTE_HOST_ATTR}] .publish-start input { width: 100%; }
+[${STATS_ROUTE_HOST_ATTR}] .publish-start button { grid-column: 1 / -1; justify-self: start; }
 [${STATS_ROUTE_HOST_ATTR}] .publish-confirm { margin-top: 12px; }
 [${STATS_ROUTE_HOST_ATTR}] .publish-confirm > button { margin: 4px 8px 4px 0; }
 [${STATS_ROUTE_HOST_ATTR}] .publish-payload { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -82,24 +83,69 @@ export const STATS_ROUTE_STYLES = `
 }
 [${STATS_ROUTE_HOST_ATTR}] .stats-panel {
   display: grid;
-  gap: 6px;
+  gap: 12px;
 }
-[${STATS_ROUTE_HOST_ATTR}] .stats-panel > :is(.stats-readings, .stats-streaks, .stats-records, .stats-milestones-section) {
-  display: contents;
+[${STATS_ROUTE_HOST_ATTR}] .stats-context {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
-[${STATS_ROUTE_HOST_ATTR}] .stats-overview {
-  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start;
-  gap: var(--wc-space-lg, 24px); margin-top: 12px;
+[${STATS_ROUTE_HOST_ATTR}] .stats-context button { flex: none; white-space: nowrap; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-asof :is(strong, span) { display: block; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-asof strong { color: var(--fg); }
+[${STATS_ROUTE_HOST_ATTR}] .stats-views {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--wc-radius-lg, 14px);
+  background: var(--surface-sunk);
 }
-[${STATS_ROUTE_HOST_ATTR}] .stats-overview > div {
-  min-width: 0; padding: 14px 16px; background: var(--surface);
+[${STATS_ROUTE_HOST_ATTR}] .stats-views button {
+  padding-inline: 6px;
+  border-color: transparent;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 620;
+}
+[${STATS_ROUTE_HOST_ATTR}] .stats-views button[aria-pressed="true"],
+[${STATS_ROUTE_HOST_ATTR}] [data-recued-stats-coverage-toggle][aria-expanded="true"] {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--accent);
+}
+[${STATS_ROUTE_HOST_ATTR}] .stats-content { display: grid; gap: 12px; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-secondary { display: contents; }
+[${STATS_ROUTE_HOST_ATTR}] :is(.stats-readings, .stats-achievements, .stats-publishing) {
+  min-width: 0;
+  padding: 12px 14px;
+  background: var(--surface);
   border: 1px solid var(--border); border-radius: var(--wc-radius-lg, 14px);
 }
-[${STATS_ROUTE_HOST_ATTR}] .stats-overview .stats-readings > .stats-table-wrap { margin-top: 0; }
-[${STATS_ROUTE_HOST_ATTR}] .stats-achievements { display: grid; gap: 14px; }
-[${STATS_ROUTE_HOST_ATTR}] .stats-achievements > section { min-width: 0; }
-[${STATS_ROUTE_HOST_ATTR}] .stats-achievements > section + section { border-top: 1px solid var(--border-subtle); padding-top: 12px; }
-[${STATS_ROUTE_HOST_ATTR}] .stats-achievements h3 { margin: 0 0 6px; }
+[${STATS_ROUTE_HOST_ATTR}]:not([data-stats-view="readings"]) .stats-readings,
+[${STATS_ROUTE_HOST_ATTR}]:not([data-stats-view="milestones"]) .stats-achievements,
+[${STATS_ROUTE_HOST_ATTR}]:not([data-stats-view="publishing"]) .stats-publishing {
+  display: none;
+}
+[${STATS_ROUTE_HOST_ATTR}] .stats-coverage { order: -1; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-readings > .stats-table-wrap { margin-top: 0; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-publishing h2,
+[${STATS_ROUTE_HOST_ATTR}] .stats-coverage h2,
+[${STATS_ROUTE_HOST_ATTR}] .stats-achievements :is(h2, h3) { margin: 0 0 6px; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-score {
+  display: grid;
+  gap: 4px;
+  margin-block-start: 12px;
+}
+[${STATS_ROUTE_HOST_ATTR}] .stats-score-value { margin: 12px 0 0; font-weight: 650; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-score select { width: 100%; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-achievements > section {
+  border-top: 1px solid var(--border-subtle);
+  margin-block-start: 12px;
+  padding-block-start: 12px;
+}
 [${STATS_ROUTE_HOST_ATTR}] .stats-achievements .stats-table { table-layout: fixed; }
 [${STATS_ROUTE_HOST_ATTR}] .stats-achievements .stats-table thead th:first-child { width: 28%; }
 [${STATS_ROUTE_HOST_ATTR}] .stats-achievements .stats-table thead th:nth-child(2) { width: 25%; }
@@ -129,10 +175,6 @@ export const STATS_ROUTE_STYLES = `
 [${STATS_ROUTE_HOST_ATTR}] .publish-submit-status[data-recued-submit-status="rejected"] {
   color: var(--danger, #b3261e);
 }
-/* Every section is the SAME three-column table — what it is, the number now,
-   and one sentence saying what that number means. The page previously mixed a
-   card grid with two row lists, so the same kind of fact was shaped three ways
-   and none of them said what it meant. */
 [${STATS_ROUTE_HOST_ATTR}] .stats-table-wrap {
   margin-top: 8px;
   /* Wide content scrolls in its own box; the page body never scrolls sideways. */
@@ -218,16 +260,10 @@ export const STATS_ROUTE_STYLES = `
   font-weight: 550;
 }
 [${STATS_ROUTE_HOST_ATTR}] .stats-coverage {
-  margin-top: 22px;
   padding: 10px 12px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--wc-radius, 9px);
   background: var(--surface-sunk);
-}
-[${STATS_ROUTE_HOST_ATTR}] .stats-coverage summary {
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 650;
 }
 [${STATS_ROUTE_HOST_ATTR}] .stats-diag {
   margin-top: 8px;
@@ -242,6 +278,63 @@ export const STATS_ROUTE_STYLES = `
 }
 [${STATS_ROUTE_HOST_ATTR}] .stats-diag th { color: var(--muted); }
 [${STATS_ROUTE_HOST_ATTR}] .stats-diag td { font-variant-numeric: tabular-nums; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-readings :where(.stats-reading-label, .stats-table__meaning, thead th:nth-child(3)) {
+  display: none;
+}
+[${STATS_ROUTE_HOST_ATTR}] .stats-readings tbody th { padding-block: 0; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-readings :is(th, td) { vertical-align: top; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-readings :is(thead th:nth-child(2), .stats-table__value) {
+  padding-inline-end: 0;
+  text-align: end;
+}
+[${STATS_ROUTE_HOST_ATTR}] .stats-readings .stats-table__value { padding-block: 13px; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-readings :is(summary, .stats-reading-name) {
+  box-sizing: border-box;
+  min-height: 44px;
+  padding-block: 13px;
+}
+[${STATS_ROUTE_HOST_ATTR}] .stats-readings summary { cursor: pointer; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-reading-name { display: block; }
+[${STATS_ROUTE_HOST_ATTR}] .stats-readings details p {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1.5;
+}
+@media ${STATS_DESKTOP_MEDIA} {
+  [${STATS_ROUTE_HOST_ATTR}] .stats-panel { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-context { justify-content: flex-start; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-views { grid-template-columns: repeat(3, minmax(7rem, 1fr)); }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-content {
+    grid-column: 1 / -1;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: var(--wc-space-lg, 24px);
+  }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-secondary { display: grid; min-width: 0; gap: 12px; }
+  [${STATS_ROUTE_HOST_ATTR}][data-stats-view] .stats-readings,
+  [${STATS_ROUTE_HOST_ATTR}][data-stats-view="readings"] .stats-achievements,
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings .stats-reading-label { display: block; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings details { display: none; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-reading-name { min-height: 0; padding: 0; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings :is(.stats-table__meaning, thead th:nth-child(3)) { display: table-cell; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings .stats-table { table-layout: fixed; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings thead th:first-child { width: 28%; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings thead th:nth-child(2) { width: 16%; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings .stats-table__meaning { width: auto; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings :is(th, td) { vertical-align: baseline; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings tbody :is(th, .stats-table__value) { padding-block: 9px; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings :is(thead th:nth-child(2), .stats-table__value) { padding-inline-end: 14px; text-align: start; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings-sticky { overflow: visible; }
+  [${STATS_ROUTE_HOST_ATTR}] .stats-readings-sticky thead {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
+    background: var(--surface);
+    box-shadow: 0 1px 0 var(--border-subtle);
+  }
+}
 [${STATS_ROUTE_HOST_ATTR}] .stats-panel--error {
   padding: 12px 14px;
   border: 1px solid var(--danger, #b3261e);
@@ -323,32 +416,32 @@ export const bootstrapStatsRoute = (opts: BootstrapStatsRouteOptions): StatsRout
     ?? globalThis.document.createElement('div');
   root.setAttribute(STATS_ROUTE_HOST_ATTR, '');
   opts.container.appendChild(root);
-  const desktop = doc.defaultView?.matchMedia?.(STATS_DESKTOP_MEDIA);
 
-  // Only readings and achievements move. The publish controls stay connected during a resize.
-  const placeOverview = (): void => {
-    if (disposed || !desktop) return;
-    const panel = root.querySelector<HTMLElement>('.stats-panel');
-    if (!panel) return;
-    const overview = panel.querySelector<HTMLElement>('.stats-overview');
-    if (desktop.matches === Boolean(overview)) return;
-    const readings = panel.querySelector<HTMLElement>('.stats-readings');
-    const milestones = panel.querySelector<HTMLElement>('.stats-milestones-section');
-    if (!readings || !milestones) return;
-    const history = [...panel.querySelectorAll<HTMLElement>('.stats-streaks, .stats-records')];
-    const focused = doc.activeElement as HTMLElement | null;
-    if (overview) {
-      overview.before(readings, ...history);
-      panel.insertBefore(milestones, panel.querySelector(':scope > .stats-coverage'));
-      overview.remove();
-    } else {
-      const grid = doc.createElement('div'); grid.className = 'stats-overview';
-      const achievements = doc.createElement('div'); achievements.className = 'stats-achievements';
-      readings.before(grid);
-      grid.append(readings, achievements);
-      achievements.append(milestones, ...history);
+  let view: 'readings' | 'milestones' | 'publishing' = 'readings';
+  let coverageOpen = false;
+  let selectedScoreId: string | undefined;
+  const updateView = (): void => {
+    root.setAttribute('data-stats-view', view);
+    for (const button of Array.from(root.querySelectorAll?.('[data-recued-stats-view-button]') ?? [])) {
+      button.setAttribute('aria-pressed', String(button.getAttribute('data-recued-stats-view-button') === view));
     }
-    if (focused?.isConnected && focused !== doc.activeElement) focused.focus({ preventScroll: true });
+    root.querySelector('[data-recued-stats-coverage-toggle]')?.setAttribute('aria-expanded', String(coverageOpen));
+    root.querySelector('.stats-coverage')?.toggleAttribute('hidden', !coverageOpen);
+  };
+
+  // A table that fits its card can use the workspace scrollbar for its headings.
+  const measureReadingsTable = (): HTMLElement[] => {
+    if (disposed) return [];
+    const wrap = root.querySelector<HTMLElement>('.stats-readings > .stats-table-wrap');
+    const table = wrap?.querySelector('table');
+    if (!wrap || !table) return [];
+    wrap.classList.toggle('stats-readings-sticky', wrap.clientWidth > 0 && wrap.scrollWidth <= wrap.clientWidth);
+    return [wrap, table];
+  };
+  const readingsObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(measureReadingsTable) : undefined;
+  const updateLayout = (): void => {
+    readingsObserver?.disconnect();
+    for (const node of measureReadingsTable()) readingsObserver?.observe(node);
   };
 
   type PublishChoice = { metric_id: string; tag: string; season_id: string };
@@ -401,45 +494,41 @@ export const bootstrapStatsRoute = (opts: BootstrapStatsRouteOptions): StatsRout
     season_id: form.querySelector<HTMLInputElement>('[data-recued-publish-season]')?.value ?? '1',
   });
   const captureDrafts = (): void => {
-    for (const form of Array.from(root.querySelectorAll?.<HTMLElement>('[data-recued-publish-start]') ?? [])) {
-      const metric = form.getAttribute('data-recued-publish-start');
-      if (metric !== null) drafts.set(metric, fieldDraft(form));
-    }
+    const form = root.querySelector('[data-recued-publish-start]');
+    const metric = form?.getAttribute('data-recued-publish-start');
+    if (form && metric) drafts.set(metric, fieldDraft(form));
   };
   // Keep unchanged forms and their ancestry connected. Detaching a text field,
   // even temporarily, discards native Undo/Redo and an active composition.
   const paintMarkup = (html: string): void => {
-    const current = root.querySelector?.<HTMLElement>('.stats-panel');
+    const selector = '[data-recued-publish-start]';
+    const current = root.querySelector<HTMLElement>(selector);
     if (!current) { root.innerHTML = html; return; }
-    const next = doc.createElement('div'); next.innerHTML = html;
-    const panel = next.querySelector?.<HTMLElement>('.stats-panel');
-    if (!panel) { root.innerHTML = html; return; }
-    const forms = Array.from(current.querySelectorAll<HTMLElement>('[data-recued-publish-start]'));
-    const kept = new Map<Node, Node>();
-    for (const form of Array.from(panel.querySelectorAll<HTMLElement>('[data-recued-publish-start]'))) {
-      const old = forms.find(candidate => candidate.getAttribute('data-recued-publish-start') === form.getAttribute('data-recued-publish-start'));
-      if (old && old.parentElement === current && form.parentElement === panel && old.textContent === form.textContent) {
-        const before = fieldDraft(old), after = fieldDraft(form);
-        if (before.tag === after.tag && before.season_id === after.season_id) kept.set(form, old);
-      }
-    }
-    const anchors = Array.from(current.childNodes).filter(node => [...kept.values()].includes(node));
-    const wanted = Array.from(panel.childNodes).flatMap(node => kept.has(node) ? [kept.get(node)!] : []);
-    if (anchors.some((node, index) => node !== wanted[index])) { root.innerHTML = html; return; }
-    const replaceAround = (host: HTMLElement, fresh: HTMLElement, keep: Map<Node, Node>): void => {
-      const held = Array.from(host.childNodes).filter(node => [...keep.values()].includes(node));
-      for (const child of Array.from(host.childNodes)) if (!held.includes(child)) host.removeChild(child);
-      let index = 0;
+    const next = doc.createElement('div');
+    next.innerHTML = html;
+    const replacement = next.querySelector<HTMLElement>(selector);
+    if (!replacement || current.getAttribute('data-recued-publish-start') !== replacement.getAttribute('data-recued-publish-start')
+      || current.textContent !== replacement.textContent) { root.innerHTML = html; return; }
+    const before = fieldDraft(current), after = fieldDraft(replacement);
+    if (before.tag !== after.tag || before.season_id !== after.season_id) { root.innerHTML = html; return; }
+
+    let oldChild = current, newChild = replacement;
+    // The form is at the same depth in each render, regardless of view or viewport.
+    while (oldChild.parentElement && newChild.parentElement) {
+      const host = oldChild.parentElement, fresh = newChild.parentElement;
+      for (const child of Array.from(host.childNodes)) if (child !== oldChild) child.remove();
+      let anchor: Node | null = oldChild;
       for (const child of Array.from(fresh.childNodes)) {
-        if (keep.has(child)) index++;
-        else host.insertBefore(child, held[index] ?? null);
+        if (child === newChild) anchor = null;
+        else host.insertBefore(child, anchor);
       }
-    };
-    replaceAround(current, panel, kept);
-    replaceAround(root, next, new Map([[panel, current]]));
+      oldChild = host; newChild = fresh;
+    }
   };
   const mutationAttrs = ['data-recued-publish-confirm-action', 'data-recued-publish-stop-action', 'data-recued-submit-action'] as const;
-  const controlAttrs = [...mutationAttrs, 'data-recued-publish-preview-action', 'data-recued-publish-cancel-action', 'data-recued-stats-retry'] as const;
+  const controlAttrs = [...mutationAttrs, 'data-recued-publish-preview-action', 'data-recued-publish-cancel-action',
+    'data-recued-publish-confirm', 'data-recued-stats-retry', 'data-recued-stats-view-button',
+    'data-recued-stats-coverage-toggle', 'data-recued-stats-score', 'data-recued-stats-reading-summary'] as const;
   const paint = (): void => {
     if (disposed) return;
     captureDrafts();
@@ -449,7 +538,10 @@ export const bootstrapStatsRoute = (opts: BootstrapStatsRouteOptions): StatsRout
     const field = held?.hasAttribute('data-recued-publish-tag') ? 'tag' : held?.hasAttribute('data-recued-publish-season') ? 'season' : null;
     const selection = field ? [held?.selectionStart, held?.selectionEnd, held?.selectionDirection] as const : null;
     const attr = controlAttrs.find(key => held?.hasAttribute(key));
+    const attrValue = attr && held?.getAttribute(attr);
     const metric = held?.getAttribute('data-metric'), tag = held?.getAttribute('data-tag');
+    const expandedReadings = new Set(Array.from(root.querySelectorAll?.('details[data-recued-stats-reading][open]') ?? [],
+      detail => detail.getAttribute('data-recued-stats-reading')!));
     const busyText = operation?.kind === 'publish' ? `Enabling publishing for #${operation.choice.tag}…`
       : operation?.kind === 'stop' ? `Stopping publishing to #${operation.tag}…` : operation ? 'Sending today’s scores…' : null;
     const stale = readError && data !== undefined ? '<p class="stats-note" data-recued-stats-stale>Showing your last loaded stats. Refresh failed; publishing controls wait for a successful read.</p>' : '';
@@ -462,17 +554,20 @@ export const bootstrapStatsRoute = (opts: BootstrapStatsRouteOptions): StatsRout
     </div>`;
     const body = data === undefined
       ? reading ? '<p class="stats-note" data-recued-stats-loading>Reading your stats…</p>' : ''
-      : renderStatsPanel({ data, now: now(), publishDrafts: Object.fromEntries(drafts),
+      : renderStatsPanel({ data, now: now(), publishDrafts: Object.fromEntries(drafts), expandedReadings,
+        ...(selectedScoreId !== undefined ? { selectedScoreId } : {}),
         ...(pending !== undefined ? { pendingPublish: pending } : {}),
         ...(submitOutcome !== undefined ? { submitOutcome } : {}) });
     paintMarkup(`<h1 data-recued-stats-route-heading tabindex="-1">Stats</h1>${feedback}${body}`);
-    placeOverview();
+    updateView();
+    updateLayout();
     root.setAttribute('aria-busy', String(reading || operation !== undefined));
     for (const button of Array.from(root.querySelectorAll?.<HTMLButtonElement>('button') ?? [])) {
       const mutation = mutationAttrs.some(key => button.hasAttribute(key));
       const retry = button.hasAttribute('data-recued-stats-retry');
       const cancel = button.hasAttribute('data-recued-publish-cancel-action');
       const needsFreshData = mutation || button.hasAttribute('data-recued-publish-preview-action');
+      if (!retry && !cancel && !needsFreshData) continue;
       const blocked = operation !== undefined || (retry ? reading : cancel ? false : reading || (needsFreshData && (readError !== undefined || needsCheck)));
       if (blocked) button.setAttribute('aria-disabled', 'true'); else button.removeAttribute('aria-disabled');
       const own = operation?.kind === 'publish' && button.hasAttribute('data-recued-publish-confirm-action') && button.getAttribute('data-metric') === operation.choice.metric_id
@@ -485,7 +580,8 @@ export const bootstrapStatsRoute = (opts: BootstrapStatsRouteOptions): StatsRout
       let target: HTMLElement | undefined;
       if (formId && field) target = Array.from(root.querySelectorAll<HTMLElement>('[data-recued-publish-start]'))
         .find(form => form.getAttribute('data-recued-publish-start') === formId)?.querySelector<HTMLElement>(`[data-recued-publish-${field}]`) ?? undefined;
-      else if (attr) target = Array.from(root.querySelectorAll<HTMLElement>(`[${attr}]`)).find(button => button.getAttribute('data-metric') === metric && button.getAttribute('data-tag') === tag);
+      else if (attr) target = Array.from(root.querySelectorAll<HTMLElement>(`[${attr}]`)).find(control =>
+        control.getAttribute(attr) === attrValue && control.getAttribute('data-metric') === metric && control.getAttribute('data-tag') === tag);
       target ??= root.querySelector<HTMLElement>('[data-recued-stats-route-heading]') ?? undefined;
       target?.focus({ preventScroll: true });
       if (field && selection && target?.tagName === 'INPUT') (target as HTMLInputElement).setSelectionRange(selection[0] ?? 0, selection[1] ?? 0, selection[2] ?? undefined);
@@ -513,6 +609,9 @@ export const bootstrapStatsRoute = (opts: BootstrapStatsRouteOptions): StatsRout
       const fresh = await opts.read();
       if (disposed || generation !== readGeneration) return;
       data = fresh; readError = undefined; needsCheck = false; reconcile();
+      if (pending && !fresh.snapshot?.metrics.some(m => m.metric_id === pending?.metric_id && m.publishable && m.reading.kind === 'value')) {
+        pending = undefined;
+      }
     } catch (error) {
       if (!disposed && generation === readGeneration) readError = humanizeRpcError(error).trim() || 'Try reading your stats again.';
     } finally {
@@ -552,6 +651,22 @@ export const bootstrapStatsRoute = (opts: BootstrapStatsRouteOptions): StatsRout
   const onClick = (event: Event): void => {
     const target = event.target as HTMLElement | null;
     if (disposed || target?.isConnected === false || root.contains?.(target) === false) return;
+    const viewButton = target?.closest<HTMLElement>('[data-recued-stats-view-button]');
+    const requestedView = viewButton?.getAttribute('data-recued-stats-view-button');
+    if (requestedView === 'readings' || requestedView === 'milestones' || requestedView === 'publishing') {
+      view = requestedView;
+      updateView();
+      viewButton?.focus({ preventScroll: true });
+      opts.container.scrollTop = 0;
+      return;
+    }
+    const coverageButton = target?.closest<HTMLElement>('[data-recued-stats-coverage-toggle]');
+    if (coverageButton) {
+      coverageOpen = !coverageOpen;
+      updateView();
+      coverageButton.focus({ preventScroll: true });
+      return;
+    }
     if (target?.closest?.('[data-recued-stats-retry]')) { if (!reading && !operation) void refresh(); return; }
     if (operation) return;
     if (target?.closest?.('[data-recued-publish-cancel-action]')) {
@@ -582,10 +697,14 @@ export const bootstrapStatsRoute = (opts: BootstrapStatsRouteOptions): StatsRout
     }
     if (target?.closest?.('[data-recued-submit-action]')) void perform({ kind: 'submit' });
   };
-  const onInput = (): void => { captureDrafts(); };
-  root.addEventListener?.('input', onInput);
+  const onChange = (event: Event): void => {
+    const select = event.target as HTMLSelectElement | null;
+    if (disposed || pending || !select?.matches('[data-recued-stats-score]')) return;
+    selectedScoreId = select.value;
+    paint();
+  };
+  root.addEventListener?.('change', onChange);
   opts.container.addEventListener?.('click', onClick);
-  desktop?.addEventListener('change', placeOverview);
   void refresh();
 
   return {
@@ -595,8 +714,8 @@ export const bootstrapStatsRoute = (opts: BootstrapStatsRouteOptions): StatsRout
       (opts.container as unknown as {
         removeEventListener?: (t: string, h: (e: Event) => void) => void;
       }).removeEventListener?.('click', onClick);
-      root.removeEventListener?.('input', onInput);
-      desktop?.removeEventListener('change', placeOverview);
+      root.removeEventListener?.('change', onChange);
+      readingsObserver?.disconnect();
       readGeneration++;
       // ⛔ THE HALF THAT WAS MISSING. Dropping the listener without removing
       // the markup left the page on screen under its successor.

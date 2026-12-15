@@ -106,6 +106,9 @@ export const createMailFollowUpReplyPrepareRuntime = (deps: {
   send(args: { session_id: string; title: string; message: string; reply: ReminderMailReference }): Promise<{ turn_id: string }>;
   /** Whether the turn has an answer with text. */
   answered(sessionId: string, turnId: string): Promise<boolean>;
+  /** D-410 slice 3 — an AI automation works the reply's thread: the preparation stands down, never to start (§7, §15.4).
+   *  Absent ⇒ none does. */
+  threadHeld?(reply: ReminderMailReference): boolean;
   auditLog: Pick<AuditLogStore, 'logActivity'>;
   notifier: Pick<NotificationBlock, 'notify'>;
   canRun?: () => boolean; isQuiet(at: number): boolean;
@@ -124,6 +127,7 @@ export const createMailFollowUpReplyPrepareRuntime = (deps: {
     catch { return false; } // A reply that cannot be confirmed is never handed to a model.
     if (!available() || !deps.store.claim(id, replyPreparationKey(watch), now(), reply)) return false;
     try {
+      if (deps.threadHeld?.(reply) === true) { deps.store.set(id, 'skipped', now()); return false; }
       const chat = await deps.threadChat(reply);
       if (!chat) { deps.store.set(id, 'skipped', now()); return false; }
       authorized();

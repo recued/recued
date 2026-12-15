@@ -1,7 +1,8 @@
-import { CALENDAR_EVENT_EDIT_LIMITS, DAY_MS, calendarDayMs, normalizeCalendarEventGuests, type CalendarEventCreateRequest } from '@recued/contracts';
+import { CALENDAR_EVENT_EDIT_LIMITS, DAY_MS, calendarDayMs, calendarEventWeeklyRule, calendarTaskIdentityKey,
+  normalizeCalendarEventGuests, normalizeCalendarEventWeeklyRepeat, readCalendarTaskIdentity, type CalendarEventCreateRequest } from '@recued/contracts';
 import type { CalendarCreateDraft } from './calendar-create-surface.js';
 import { calendarWallClockCandidates } from './calendar-event-surface.js';
-import { readCalendarTaskOrigin, type CalendarTaskOrigin } from './calendar-task-draft.js';
+import { calendarTaskReference, readCalendarTaskOrigin, type CalendarTaskOrigin } from './calendar-task-draft.js';
 import { readCalendarMailOrigin, type CalendarMailOrigin } from './calendar-mail.js';
 import { readCalendarDuplicateOrigin, type CalendarDuplicateOrigin } from './calendar-event-duplicate.js';
 import { createDraftRecoveryStore, type DraftRecoveryEntry, type DraftRecoveryStorage, type DraftRecoveryTicket } from './draft-recovery.js';
@@ -16,6 +17,7 @@ export interface CalendarRecoveryValues {
   duplicate?: CalendarDuplicateOrigin;
   mail?: CalendarMailOrigin;
   task?: CalendarTaskOrigin;
+  availabilityPoll?: true;
 }
 export type CalendarRecoveryEntry = DraftRecoveryEntry<CalendarRecoveryValues, null>;
 export type CalendarRecoveryStorage = DraftRecoveryStorage;
@@ -32,7 +34,7 @@ export const calendarDraftDestination = (value: string): [string, string] | null
 };
 
 /** Stored values are data only. A pending copy must bind the exact reviewed
- * calendar, interval, guests and creation ID; unknown fields never reach RPC. */
+ * calendar, interval, repeat, guests and creation ID; unknown fields never reach RPC. */
 export const parseCalendarRecovery = (input: unknown, now: number): CalendarRecoveryEntry | null => {
   const row = object(input), values = object(row?.values), raw = object(values?.draft);
   if (!row || !values || !raw || typeof row.id !== 'string' || !row.id.startsWith('cdr_') || !uuid(row.id.slice(4))
@@ -46,16 +48,22 @@ export const parseCalendarRecovery = (input: unknown, now: number): CalendarReco
     || !text(raw.location, CALENDAR_EVENT_EDIT_LIMITS.location) || !text(raw.start, 32) || !text(raw.end, 32)
     || !text(raw.startChoice, 32) || !text(raw.endChoice, 32) || !text(raw.guestQuery, 320) || !Array.isArray(raw.guests)) return null;
   let guests: CalendarCreateDraft['guests'];
+  let repeat: CalendarCreateDraft['repeat'];
   try {
     new Intl.DateTimeFormat('en', { timeZone: values.zone });
     guests = normalizeCalendarEventGuests(raw.guests);
+    if (raw.repeat !== undefined) repeat = normalizeCalendarEventWeeklyRepeat(raw.repeat);
   } catch { return null; }
   const draft: CalendarCreateDraft = { destination: raw.destination, summary: raw.summary, description: raw.description, location: raw.location,
-    start: raw.start, end: raw.end, allDay: raw.allDay, startChoice: raw.startChoice, endChoice: raw.endChoice, guests, guestQuery: raw.guestQuery };
+    start: raw.start, end: raw.end, allDay: raw.allDay, startChoice: raw.startChoice, endChoice: raw.endChoice, guests, guestQuery: raw.guestQuery,
+    ...(repeat ? { repeat } : {}) };
   const duplicate = values.duplicate === undefined ? undefined : readCalendarDuplicateOrigin(values.duplicate);
   const mail = values.mail === undefined ? undefined : readCalendarMailOrigin(values.mail);
   const task = values.task === undefined ? undefined : readCalendarTaskOrigin(values.task);
-  if (duplicate === null || mail === null || task === null || [duplicate, mail, task].filter(Boolean).length > 1 || duplicate?.keepDuration && duplicate.allDay !== draft.allDay) return null;
+  if (values.availabilityPoll !== undefined && (values.availabilityPoll !== true || draft.allDay
+    || !draft.guests.length || draft.guestQuery || !calendarDraftDestination(draft.destination) || !values.incarnation)) return null;
+  if (duplicate === null || mail === null || task === null || [duplicate, mail, task, values.availabilityPoll].filter(Boolean).length > 1 || duplicate?.keepDuration && duplicate.allDay !== draft.allDay) return null;
+  if (repeat && (duplicate || mail || task || values.availabilityPoll)) return null;
   let request: CalendarEventCreateRequest | null = null;
   if (row.status === 'editing') {
     if (values.request !== null) return null;
@@ -67,8 +75,14 @@ export const parseCalendarRecovery = (input: unknown, now: number): CalendarReco
       || !draft.summary.trim() || pending.summary !== draft.summary.trim() || pending.description !== draft.description || pending.location !== draft.location
       || !Number.isSafeInteger(pending.start_at) || !Number.isSafeInteger(pending.end_at) || Number(pending.end_at) <= Number(pending.start_at)
       || Boolean(guests.length) !== (pending.send_invitations === true)) return null;
+    const requestedTask = pending.task === undefined ? null : readCalendarTaskIdentity(pending.task);
+    if (pending.task !== undefined && (!requestedTask || !task || draft.allDay
+      || calendarTaskIdentityKey(requestedTask) !== calendarTaskIdentityKey(calendarTaskReference(task)))) return null;
     try {
       if (JSON.stringify(normalizeCalendarEventGuests(pending.guests ?? [])) !== JSON.stringify(guests)) return null;
+      const requestedRepeat = pending.repeat === undefined ? undefined : normalizeCalendarEventWeeklyRepeat(pending.repeat);
+      if (JSON.stringify(requestedRepeat) !== JSON.stringify(repeat)) return null;
+      if (repeat) calendarEventWeeklyRule(repeat, { start_at: Number(pending.start_at), is_all_day: draft.allDay, timezone: values.zone });
       for (const key of ['start', 'end'] as const) {
         const at = Number(pending[`${key}_at`]);
         if (draft.allDay) {
@@ -82,12 +96,15 @@ export const parseCalendarRecovery = (input: unknown, now: number): CalendarReco
     } catch { return null; }
     request = { slug: pair[0], calendar_id: pair[1], expected_incarnation: values.incarnation, creation_id: values.creationId,
       summary: draft.summary.trim(), description: draft.description, location: draft.location, timezone: values.zone, is_all_day: draft.allDay,
-      start_at: Number(pending.start_at), end_at: Number(pending.end_at), ...(guests.length ? { guests, send_invitations: true as const } : {}) };
+      start_at: Number(pending.start_at), end_at: Number(pending.end_at),
+      ...(requestedTask ? { task: requestedTask } : {}),
+      ...(repeat ? { repeat } : {}), ...(guests.length ? { guests, send_invitations: true as const } : {}) };
   }
   return { id: row.id, revision: Number(row.revision), updatedAt: Number(row.updatedAt), sourceId: 'calendar', original: null,
     status: row.status as CalendarRecoveryEntry['status'], ...(row.status !== 'editing' ? { attempt: row.attempt as string } : {}),
     values: { draft, zone: values.zone, calendarName: values.calendarName, incarnation: values.incarnation as string | null, creationId: values.creationId, request,
-      ...(duplicate ? { duplicate } : {}), ...(mail ? { mail } : {}), ...(task ? { task } : {}) } };
+      ...(duplicate ? { duplicate } : {}), ...(mail ? { mail } : {}), ...(task ? { task } : {}),
+      ...(values.availabilityPoll === true ? { availabilityPoll: true } : {}) } };
 };
 
 export const createCalendarRecoveryStore = (opts: { scope: string; storage?: CalendarRecoveryStorage | null; now?: () => number }) =>

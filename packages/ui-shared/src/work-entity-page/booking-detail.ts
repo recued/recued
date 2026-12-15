@@ -1,6 +1,7 @@
 import type {
   Booking,
   BookingHistorySummary,
+  BookingIntakeSummary,
 } from '@recued/contracts';
 import { renderReaderCopyFallback, type WorkReaderCopyView } from './reader-copy.js';
 import { e } from '../template.js';
@@ -14,6 +15,7 @@ export interface BookingReaderActionsView {
 export interface BookingDetailProps {
   readonly booking: Booking;
   readonly history?: BookingHistorySummary;
+  readonly intake?: BookingIntakeSummary;
   readonly actions?: BookingReaderActionsView;
   readonly copy?: WorkReaderCopyView;
   /** D-408 — `continues`: the booking's Chat has history, so the button reads "Continue in Chat". */
@@ -46,7 +48,7 @@ export const renderBookingDetail = (props: BookingDetailProps): string => {
     && typeof booking.reception_record_id === 'string'
     && booking.reception_record_id.length > 0;
   const manageLinkButton = canMintManageLink
-    ? `<button type="button" class="work-entity-booking-manage" data-action="copy-booking-manage-link"
+    ? `<button type="button" class="work-entity-booking-manage" data-action="copy-booking-manage-link" data-booking-focus="manage-link"
         data-entity-id="${e(booking.id)}"${props.manage_link_busy === true ? ' disabled' : ''}>${
           props.manage_link_busy === true ? 'Minting link…' : 'Copy reschedule link'
         }</button>`
@@ -72,7 +74,10 @@ export const renderBookingDetail = (props: BookingDetailProps): string => {
                 ${row.error ? `<p role="alert">${e(row.error)}</p>` : ''}</div>` : ''; })() : ''}
           </li>`).join('')}
         </ul>`;
-  const close = `<button type="button" class="work-entity-booking-back" data-action="close-booking-detail" data-booking-focus="back">${e(props.close_label ?? (inline ? 'Close booking' : 'Back to bookings'))}</button>`;
+  const closeLabel = props.close_label ?? (inline ? 'Close booking' : 'Back to bookings');
+  const closeIcon = inline && props.close_label === undefined;
+  const close = `<button type="button" class="work-entity-booking-back${closeIcon ? ' work-entity-booking-close' : ''}"
+    data-action="close-booking-detail" data-booking-focus="back"${closeIcon ? ` aria-label="${e(closeLabel)}"` : ''}>${closeIcon ? '×' : e(closeLabel)}</button>`;
   const edit = `<button type="button" class="work-entity-booking-edit" data-action="edit-booking-detail"
     data-entity-id="${e(booking.id)}" data-kind="booking" data-booking-focus="edit">Edit / reschedule</button>`;
   const draft = actions?.can_email ? `<button type="button" class="data-button" data-action="booking-draft-email" data-booking-focus="mail"${blocked}>${actions.busy === 'mail' ? 'Checking booking…' : 'Draft email'}</button>` : '';
@@ -88,16 +93,22 @@ export const renderBookingDetail = (props: BookingDetailProps): string => {
     ${actions?.customer.can_open ? `<button type="button" class="data-button" data-action="booking-open-customer" data-booking-focus="customer"${blocked}>${actions.busy === 'contact' ? 'Checking customer…' : 'Open contact'}</button>` : ''}
     ${actions?.customer.can_retry && (actions.customer.state === 'error' || actions.customer.state === 'missing') ? `<button type="button" class="data-button" data-action="booking-retry-customer" data-booking-focus="retry-customer"${blocked}>Try customer again</button>` : ''}
   </dd></div>`;
+  const host = booking.assigned_host;
+  const hostNotices = { pending: 'Host notice pending', sent: 'Host notified', unconfirmed: 'Host notice unconfirmed' } as const;
+  const assignedHost = host ? `<div><dt>Assigned teammate</dt><dd>${e(host.name)}<p>${hostNotices[host.notice]}</p></dd></div>` : '';
   const state = `<span class="work-entity-booking-state">${e(booking.lifecycle_state.replace('_', ' '))}</span>`;
-  const summary = `<header>${inline ? `<h2 id="work-entity-booking-heading" tabindex="-1" data-booking-focus="heading">${e(booking.title)}</h2>`
-    : `<p class="work-entity-booking-kicker">Booking</p><h1 tabindex="-1" data-booking-focus="heading">${e(booking.title)}</h1>`}${state}</header>
-      <dl class="work-entity-booking-facts">
-        <div><dt>Starts</dt><dd>${e(dateTime(booking.slot_start_at))}</dd></div>
-        <div><dt>Ends</dt><dd>${e(dateTime(booking.slot_end_at))}</dd></div>
-        ${inline ? customer + value : value + customer}
-        <div><dt>Created</dt><dd>${e(dateTime(booking.created_at))}</dd></div>
-        <div><dt>Last updated</dt><dd>${e(dateTime(booking.updated_at))}</dd></div>
-      </dl>`;
+  const times = `<div><dt>Starts</dt><dd>${e(dateTime(booking.slot_start_at))}</dd></div>
+    <div><dt>Ends</dt><dd>${e(dateTime(booking.slot_end_at))}</dd></div>`;
+  const timestamps = `<div><dt>Created</dt><dd>${e(dateTime(booking.created_at))}</dd></div>
+    <div><dt>Last updated</dt><dd>${e(dateTime(booking.updated_at))}</dd></div>`;
+  const intake = props.intake;
+  const intakeLabels = { awaiting_response: 'Awaiting response', received: 'Response received',
+    closed: 'Intake closed', unavailable: 'Form unavailable' } as const;
+  const intakeSection = intake ? `<section class="${inline ? 'work-entity-booking-context-card work-entity-booking-intake' : 'work-entity-booking-history-section'}">
+    <h2>Pre-appointment intake</h2>
+    <p>${e(intake.form_name)} · ${e(intakeLabels[intake.state])}</p>
+    ${intake.response_id ? '<button type="button" class="data-button" data-action="booking-open-intake-response" data-booking-focus="intake">Open intake response</button>' : ''}
+  </section>` : '';
   const previous = `<section class="work-entity-booking-history-section">
         <h2>Previous bookings${history !== undefined ? ` (${history.total})` : ''}</h2>
         ${history && history.total > history.entries.length ? `<p>Showing ${history.entries.length} of ${history.total} previous bookings.</p>` : ''}
@@ -105,19 +116,43 @@ export const renderBookingDetail = (props: BookingDetailProps): string => {
       </section>`;
   const identity = `data-kind="booking" data-booking-id="${e(booking.id)}"`;
   if (inline) return `<section class="work-entity-booking-detail work-entity-booking-detail--inline work-entity-reader--inline" ${identity} aria-labelledby="work-entity-booking-heading">
-    <div class="work-entity-booking-toolbar">
-      <div class="work-entity-booking-detail-nav">${close}<div class="work-entity-booking-detail-actions">${draft}${edit}</div></div>
-      ${props.copy || props.chat?.available || manageLinkButton ? `<div class="work-entity-booking-detail-actions" role="group" aria-label="Booking tools">${manageLinkButton}${tools}</div>` : ''}
+    <header class="work-entity-booking-toolbar">
+      <div class="work-entity-booking-heading-row">
+        <div>
+          <h2 id="work-entity-booking-heading" tabindex="-1" data-booking-focus="heading">${e(booking.title)}</h2>
+          ${state}
+        </div>
+        <div class="work-entity-booking-detail-actions">${draft}${edit}${close}</div>
+      </div>
       ${manageLinkNotice}${copyNotice}
+    </header>
+    <div class="work-entity-booking-content" data-booking-scroll>
+      ${actionError}${notices}
+      <div class="work-entity-booking-schedule">
+        <dl class="work-entity-booking-slot" aria-label="Appointment time">${times}</dl>
+        ${props.copy || props.chat?.available || manageLinkButton ? `<details class="work-entity-booking-tools" data-booking-tools>
+          <summary data-booking-focus="tools">Booking tools</summary>
+          <div class="work-entity-booking-detail-actions">${manageLinkButton}${tools}</div>
+        </details>` : ''}
+      </div>
+      ${host ? `<dl class="work-entity-booking-host">${assignedHost}</dl>` : ''}
+      <div class="work-entity-booking-context">
+        <dl class="work-entity-booking-context-card">${customer}</dl>
+        ${intakeSection}
+      </div>
+      <dl class="work-entity-booking-facts">${value}${timestamps}</dl>
+      ${previous}
     </div>
-    <div class="work-entity-booking-content" data-booking-scroll>${summary}${actionError}${notices}${previous}</div>
   </section>`;
+  const summary = `<header><p class="work-entity-booking-kicker">Booking</p>
+    <h1 tabindex="-1" data-booking-focus="heading">${e(booking.title)}</h1>${state}</header>
+    <dl class="work-entity-booking-facts">${times}${assignedHost}${value}${customer}${timestamps}</dl>`;
   return `
     <section class="work-entity-booking-detail" ${identity}>
       <div class="work-entity-booking-detail-nav">${close}<div class="work-entity-booking-detail-actions">${manageLinkButton}${edit}</div></div>
       ${manageLinkNotice}
       <div class="work-entity-booking-detail-actions">${tools}</div>
-      ${copyNotice}${notices}${draft ? `<p>${draft}</p>` : ''}${actionError}${summary}${previous}
+      ${copyNotice}${notices}${draft ? `<p>${draft}</p>` : ''}${actionError}${summary}${intakeSection}${previous}
     </section>
   `;
 };

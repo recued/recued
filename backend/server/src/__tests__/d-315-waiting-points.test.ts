@@ -281,7 +281,6 @@ describe('a backfill, changed at each of its waits (§6.3)', () => {
       writer: createMailFactWriter({ store: world.store, emit: (event) => world.events.push(event), now: () => NOW }),
       blobs: createBlobStore(tmpdir()),
       mailboxes: () => [world.box],
-      retentionDays: () => 90,
       now: () => NOW,
       mintId: () => 'mbf_1',
       relationshipsOf: () => world.state.relationships,

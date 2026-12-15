@@ -40,7 +40,8 @@ const EXPECTED_DOMAIN_COUNTS: Record<string, number> = {
   // nine were reads plus the two send-side verbs, which only ever created.
   // D-261 — four individually governed durable draft operations.
   // D-315 — + core.mail.fact.get / .list, the mail-fact reads (18 → 20).
-  mail: 20,
+  // D-410 slice 3 — + core.mail.hand-to-ai-automation, an AI automation's step (20 → 21).
+  mail: 21,
   // D-336 slice F — + the NATIVE `core.contact.write`, the grant of the Tier-1 contact write (4 → 5).
   contact: 5,
   customer: 1,
@@ -110,7 +111,8 @@ const EXPECTED_DOMAIN_COUNTS: Record<string, number> = {
   // `core.dom.wait`, `core.dom.table` and `core.dom.screenshot`, slice J
   // `core.dom.act`, a sequence of steps approved once, slice U `core.dom.scroll`, and slice AP
   // `core.dom.download`, a file a page links to kept among the owner's files.
-  dom: 13,
+  // `core.dom.read-image-line` reads labeled visual evidence using OCR and a vision model.
+  dom: 14,
   // D-345 — the server's own fetch of a public web address: `core.http.get`, `.read`, `.download`.
   http: 3,
 };
@@ -259,6 +261,7 @@ describe('D-182 slice 3a — kernel op registry', () => {
       'core.dom.download|dom|dom-download|read',
       'core.dom.inspect|dom|dom-inspect|read',
       'core.dom.open|dom|dom-open|read',
+      'core.dom.read-image-line|dom|dom-read-image-line|read',
       'core.dom.read|dom|dom-read|read',
       'core.dom.screenshot|dom|dom-screenshot|read',
       // D-335 slice U — a page scrolled a screen at a time.
@@ -293,6 +296,7 @@ describe('D-182 slice 3a — kernel op registry', () => {
       'core.mail.fact.list|mail|mail-fact-list|read',
       'core.mail.flag|mail|mail-flag|write',
       'core.mail.get|mail|mail-get|read',
+      'core.mail.hand-to-ai-automation|mail|mail-hand-to-ai-automation|write',
       'core.mail.mark|mail|mail-mark|write',
       'core.mail.move|mail|mail-move|write',
       'core.mail.notify-booking-visitor|mail|notify-booking-visitor|write',

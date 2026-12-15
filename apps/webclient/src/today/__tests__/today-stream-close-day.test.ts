@@ -1,5 +1,5 @@
 /** D-343 slice 4 (ruling 19) with D-340 slice 2 — where Close the day lives: in Today's "Daily
- *  stream", under its tabs, once the server's streams took over the Agenda; and no longer in
+ *  stream", in its own tab once the server's streams took over the Agenda; and no longer in
  *  Settings, which keeps its card only on a server from before them.
  *
  *  ⛔ WHY THIS FILE. The card moved from Settings to Today on 2026-11-07, and nothing the sweep runs
@@ -171,6 +171,8 @@ const openDailyStream = async (status: SituationAgendaStatus, wired: { closeDay:
 
 const checkbox = (card: FakeEl): FakeEl | undefined =>
   card.all().find((el) => el.tagName === 'INPUT' && el.attrs.get('aria-label') === 'Ask me each evening what I did');
+const closeDayTab = (dialog: FakeEl): FakeEl | undefined =>
+  dialog.all().find(el => el.attrs.get('data-stream-tab') === 'close-day');
 
 describe('Close the day lives in Today\'s "Daily stream" once the streams took over (D-340 slice 2)', () => {
   it('shows an unresolved email, opens its existing conversation, and retries once without losing an evening-time draft', async () => {
@@ -182,7 +184,8 @@ describe('Close the day lives in Today\'s "Daily stream" once the streams took o
     let finish!: () => void;
     const pending = new Promise<void>(resolve => { finish = resolve; });
     const retryReply = vi.fn(async () => { await pending; status.close_day!.email_replies = status.close_day!.email_replies!.slice(1); });
-    const { doc, route, card } = await openDailyStream(status, { closeDay: true, retryReply });
+    const { doc, route, dialog, card } = await openDailyStream(status, { closeDay: true, retryReply });
+    closeDayTab(dialog!)!.click();
     expect(card!.textContent).toContain('Your reply is saved; Recued will try again.');
     expect(card!.all().find(el => el.textContent === 'Open conversation')?.href).toBe('#chat/session/chat%2F1');
     const time = card!.all().find(el => el.tagName === 'INPUT' && el.type === 'time')!;
@@ -199,11 +202,16 @@ describe('Close the day lives in Today\'s "Daily stream" once the streams took o
     route.dispose();
   });
 
-  it('shows its card in the dialog, under the tabs, with its switch, going where the daily stream goes', async () => {
+  it('shows the evening schedule in its own tab, going where the daily stream goes', async () => {
     const { route, dialog, card } = await openDailyStream(agendaStatus({ streams: true, closeDay: true }));
     expect(dialog?.open).toBe(true);
     expect(card).not.toBeNull();
-    expect(card!.hidden).toBe(false);
+    expect(card!.parentElement?.hidden).toBe(true);
+    const tab = closeDayTab(dialog!)!;
+    expect(tab.attrs.get('aria-selected')).toBe('false');
+    tab.click();
+    expect(tab.attrs.get('aria-selected')).toBe('true');
+    expect(card!.parentElement?.hidden).toBe(false);
     expect(checkbox(card!)).toBeDefined();
     expect(card!.textContent).toContain('sent where your daily stream goes');
     route.dispose();
@@ -242,10 +250,12 @@ describe('Close the day lives in Today\'s "Daily stream" once the streams took o
     const unnamed = await openDailyStream(agendaStatus({ streams: true, closeDay: false }));
     expect(unnamed.dialog?.open).toBe(true);
     expect(unnamed.card).toBeNull();
+    expect(closeDayTab(unnamed.dialog!)?.hidden).toBe(true);
     unnamed.route.dispose();
     const unwired = await openDailyStream(agendaStatus({ streams: true, closeDay: true }), { closeDay: false });
     expect(unwired.dialog?.open).toBe(true);
     expect(unwired.card).toBeNull();
+    expect(closeDayTab(unwired.dialog!)).toBeUndefined();
     unwired.route.dispose();
   });
 });

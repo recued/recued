@@ -20,6 +20,12 @@ import { __resetServerPauseSignal, noteServerPaused } from '../shell/server-paus
 
 import {
   bootstrapApprovalsRoute,
+  APPROVALS_ROUTE_ASK_KIND_ATTR,
+  APPROVALS_ROUTE_ASK_KIND_REVIEW_ATTR,
+  APPROVALS_ROUTE_CASE_TAKEN_ATTR,
+  APPROVALS_ROUTE_CLOSED_ATTR,
+  APPROVALS_ROUTE_CLOSED_DISMISS_ATTR,
+  APPROVALS_ROUTE_KIND_APPROVED_ATTR,
   APPROVALS_ROUTE_HEADING_ATTR,
   APPROVALS_ROUTE_HOST_ATTR,
   APPROVALS_ROUTE_LIST_ATTR,
@@ -42,13 +48,25 @@ import {
   type ApprovalsRecipeNamesCaller,
   type ApprovalSubscribeCaller,
 } from '../approvals/bootstrap-approvals-route.js';
+import {
+  PERSON_WAIT_ATTR, PERSON_WAIT_CANCEL_ATTR, PERSON_WAIT_CONFIRM_ATTR, PERSON_WAIT_KEEP_ATTR, PERSON_WAITS_ATTR,
+  PERSON_WAITS_NOTE_ATTR, PERSON_WAIT_UNREAD_ATTR, PERSON_WAIT_REMIND_ATTR, PERSON_WAIT_CHAT_ATTR, type PersonWaitsCallers,
+} from '../approvals/person-waits-section.js';
 import type { WebclientReconnectSubscriber } from '../realtime/connection-status.js';
 import {
   ASK_CARD_ATTR,
+  ASK_CARD_AGE_ATTR,
+  ASK_CARD_GOES_ATTR,
+  ASK_CARD_CASE_ATTR,
+  ASK_CARD_HELD_CALL_ATTR,
+  ASK_CARD_CASE_HELD_ATTR,
   ASK_CARD_CHAT_LINK_ATTR,
   ASK_CARD_ERROR_ATTR,
   ASK_CARD_GRANT_ATTR,
   ASK_CARD_OPTION_ATTR,
+  ASK_CARD_TAKE_OVER_ATTR,
+  ASK_CARD_RECORD_LINK_ATTR,
+  ASK_CARD_WHY_ATTR,
   APPROVAL_CARD_ACTION_ATTR,
   APPROVAL_CARD_ATTR,
   APPROVAL_CARD_CAUTION_ATTR,
@@ -63,13 +81,17 @@ import {
   CHAT_PLAN_CARD_UNAVAILABLE_NOTICE_ATTR,
 } from '@recued/ui-shared/approval-card';
 import { ASKS_PANEL_STYLES } from '../approvals/asks-panel.js';
+import { APPROVALS_ROUTE_CHROME_STYLES } from '../approvals/decisions-workspace-styles.js';
 import type { AsksListCaller, AsksSubmitAnswerCaller } from '../approvals/asks-panel.js';
 import type {
   PendingChatPlan,
   PendingChatPlanResolution,
 } from '../approvals/pending-chat-plans-store.js';
 import { PRIMITIVE_STYLES } from '@recued/ui-shared/primitives';
-import type { ServerPendingApproval, ServerPendingAsk } from '@recued/contracts';
+import type {
+  AiAutomationAsksApproveResult, AiAutomationTakeOverResult, ServerPendingApproval, ServerPendingAsk,
+} from '@recued/contracts';
+import type { openAskKindApproval } from '../approvals/ask-kind-approval.js';
 import { RpcError } from '@recued/contracts';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 
@@ -333,6 +355,10 @@ const mountFor = (
       plan_id: string;
       decision: 'approve' | 'reject';
     }) => Promise<unknown>;
+    runTakeOverCase?: (args: { case_id: string }) => Promise<AiAutomationTakeOverResult>;
+    runApproveAsksOfKind?: (args: { ask_ids: readonly string[] }) => Promise<AiAutomationAsksApproveResult>;
+    openAskKindApproval?: typeof openAskKindApproval;
+    personWaits?: PersonWaitsCallers;
     withApprovalChanged?: boolean;
     withSubscriber?: boolean;
     reconnect?: ReturnType<typeof makeFakeReconnect>;
@@ -379,6 +405,10 @@ const mountFor = (
     ...(opts.runChatPlanResolve
       ? { runChatPlanResolve: opts.runChatPlanResolve }
       : {}),
+    ...(opts.runTakeOverCase ? { runTakeOverCase: opts.runTakeOverCase } : {}),
+    ...(opts.runApproveAsksOfKind ? { runApproveAsksOfKind: opts.runApproveAsksOfKind } : {}),
+    ...(opts.openAskKindApproval ? { openAskKindApproval: opts.openAskKindApproval } : {}),
+    ...(opts.personWaits ? { personWaits: opts.personWaits } : {}),
     ...(opts.initialFocusId !== undefined
       ? { initialFocusId: opts.initialFocusId }
       : {}),
@@ -605,6 +635,39 @@ describe('D-169 P2 — bootstrapApprovalsRoute: re-hosts the asks panel', () => 
     route.dispose();
   });
 
+  it('D-410 ruling 17 — an Always allow cancelled in the warning before it leaves the card answerable, saying nothing',
+    async () => {
+      const runSubmitAnswer = vi.fn<AsksSubmitAnswerCaller>()
+        .mockRejectedValueOnce(new RpcError('aborted', 'Nothing was changed.', undefined, 'notification.submitAnswer'))
+        .mockRejectedValueOnce(new Error('offline'));
+      const { root, route } = mountFor({
+        runApprovalList: vi.fn(async () => ({ approvals: [] })),
+        runApprovalSubscribe: vi.fn(async () => ({ approvals: [], seq: 1 })),
+        runList: vi.fn(async () => ({ asks: [ask('a1', { options: [{ id: 'yes', label: 'Yes' },
+          { id: 'allow_trigger', label: 'Always allow for this trigger' }, { id: 'no', label: 'No' }] })] })),
+        runSubmitAnswer,
+      });
+      await route.whenLoaded();
+
+      optionButton(root, 'allow_trigger')!.click();
+      await tick();
+      expect(runSubmitAnswer).toHaveBeenCalledWith({ ask_id: 'a1', option_id: 'allow_trigger' });
+      // The card is still the ask's, every answer offered and none busy; no error, and nothing left in flight.
+      const always = optionButton(root, 'allow_trigger')!;
+      expect([always.textContent, always.getAttribute('aria-disabled'), always.getAttribute('aria-busy')])
+        .toEqual(['Always allow for this trigger', null, null]);
+      expect(optionButton(root, 'yes')!.getAttribute('aria-disabled')).toBeNull();
+      expect(firstByAttr(root, ASK_CARD_ERROR_ATTR)!.hidden).toBe(true);
+      expect(route.hasInFlightWork()).toBe(false);
+
+      // Answered again and failing for another reason: said so.
+      optionButton(root, 'allow_trigger')!.click();
+      await tick();
+      const error = firstByAttr(root, ASK_CARD_ERROR_ATTR)!;
+      expect([error.hidden, error.textContent]).toEqual([false, 'Recued could not send that. Try again.']);
+      route.dispose();
+    });
+
   it('moves focus to the next decision after answering an ask', async () => {
     let asks = [
       ask('a-new', { created_at: 2_000 }),
@@ -739,6 +802,17 @@ describe('D-169 P2 — bootstrapApprovalsRoute: re-hosts the asks panel', () => 
     await tick();
     expect(runList).toHaveBeenCalledTimes(2);
 
+    route.dispose();
+  });
+
+  it('D-410 ruling 19 — the AI\'s advice on an open ask, read after it was raised, re-fetches the list that carries it', async () => {
+    const runList = vi.fn(async () => ({ asks: [ask('a1')] }));
+    const { route, sub } = mountFor({ runList });
+    await route.asksPanel().whenLoaded();
+    expect(sub!.count('notification.ask_advice')).toBe(1);
+    sub!.fire('notification.ask_advice');
+    await tick();
+    expect(runList).toHaveBeenCalledTimes(2);
     route.dispose();
   });
 });
@@ -1695,8 +1769,9 @@ describe('D-169 P2 — bootstrapApprovalsRoute: dispose + seam', () => {
     route.dispose();
 
     expect(root.children).toHaveLength(0);
-    // Two ask-kind subscriptions + the approval-bus invalidation dropped.
-    expect(sub!.unsubCount()).toBe(3);
+    // Four ask-kind subscriptions (raised, closed, D-410 ruling 19's advice, D-410 slice 10 part 3's listed), D-410
+    // part 5b's case change, + the approval-bus invalidation dropped.
+    expect(sub!.unsubCount()).toBe(6);
     expect(approvalChanged!.unsubCount()).toBe(1);
   });
 
@@ -1972,6 +2047,687 @@ describe('Search matching decision review', () => {
     expect(doc.activeElement?.getAttribute(APPROVALS_ROUTE_FOCUS_ATTR)).toBe('target');
     expect(landing.hidden).toBe(true);
     expect(navigation(root).children[0]!.textContent).toBe('1 matching decision remaining. Reviewing 1 of 1.');
+    route.dispose();
+  });
+});
+
+describe('D-410 slice 4a, part 2 — an AI automation\'s ask in Approvals (ruling 15)', () => {
+  const WHY = [{ label: 'Case', value: 'Routine' }, { label: 'Action', value: 'Reply, rank 4 of 5' }];
+  const automationAsk = (id: string, over: Partial<ServerPendingAsk> = {}): ServerPendingAsk => ask(id, {
+    title: 'Approve: Reply to an email',
+    text: 'Your AI automation wants to reply to an email.\nWrite actions change data outside Recued, so Recued held it for you.'
+      + '\nTechnical: tool case.reply.\n\n- Case: Routine\n- Action: Reply, rank 4 of 5\n\nApprove?',
+    details: [{ label: 'Reply', value: 'Hello Ana,\n\nWe open at 9.' }],
+    ai_automation: { case_id: 'case_1', chat_session_id: 'chat 1', why: WHY },
+    ...over,
+  });
+  const caseTaken = (root: FakeEl): FakeEl => collectByAttr(root, APPROVALS_ROUTE_CASE_TAKEN_ATTR)[0]!;
+  const takeOverOf = (root: FakeEl, id: string): FakeEl | undefined =>
+    collectByAttr(root, ASK_CARD_TAKE_OVER_ATTR).find((el) => el.getAttribute(ASK_CARD_TAKE_OVER_ATTR) === id);
+  const TAKEN: AiAutomationTakeOverResult = {
+    case: { case_id: 'case_1', automation_id: 'dish_1', chat_session_id: 'chat 1', rank: 'routine',
+      life: { handed_over: true } as never, variables: {}, actions: [], created_at: 1, updated_at: 2 } as never,
+    withdrawn: 2, drafts: 1, dropped: 0,
+  };
+
+  it('Take over withdraws the case\'s asks: the page says so, with its Chat, and reads the list again', async () => {
+    // a4 waits in another case, which taking this one over leaves alone.
+    const other = automationAsk('a4', { ai_automation: { case_id: 'case_2', chat_session_id: 'chat 2', why: WHY } });
+    let listed = [automationAsk('a1'), automationAsk('a2'), ask('a3'), other];
+    const runList = vi.fn(async () => ({ asks: listed }));
+    let finish: (result: AiAutomationTakeOverResult) => void = () => {};
+    const runTakeOverCase = vi.fn(() => new Promise<AiAutomationTakeOverResult>((resolve) => { finish = resolve; }));
+    const { root, route } = mountFor({ runList, runTakeOverCase });
+    await route.asksPanel().whenLoaded();
+    expect(caseTaken(root).hidden).toBe(true);
+    // Why it asks, on the card; the plain ask has no Take over.
+    expect(collectByAttr(root, ASK_CARD_WHY_ATTR).map((el) => el.getAttribute(ASK_CARD_WHY_ATTR))).toEqual(['a1', 'a2', 'a4']);
+    expect(takeOverOf(root, 'a3')).toBeUndefined();
+
+    takeOverOf(root, 'a1')!.click();
+    await tick();
+    expect(runTakeOverCase).toHaveBeenCalledWith({ case_id: 'case_1' });
+    // A repaint meanwhile keeps the card busy.
+    expect(takeOverOf(root, 'a1')!.getAttribute('aria-busy')).toBe('true');
+
+    listed = [ask('a3'), other];
+    finish(TAKEN);
+    await vi.waitFor(() => expect(collectByAttr(root, ASK_CARD_ATTR).map((el) => el.getAttribute(ASK_CARD_ATTR))).toEqual(['a3', 'a4']));
+    expect(runList).toHaveBeenCalledTimes(2);
+    const said = caseTaken(root);
+    expect(said.hidden).toBe(false);
+    expect(said.children.map((el) => el.textContent)).toEqual([
+      'Taken over: 2 asks withdrawn, and the reply among them is kept in its Chat as a draft.', 'Open its Chat',
+    ]);
+    expect(said.children[1]!.getAttribute('href')).toBe('#chat/session/chat%201');
+    route.dispose();
+  });
+
+  it('D-410 part 5b, step 4 — Take over from a lead\'s ask withdraws the case\'s other asks; the lead\'s stays, the case the '
+    + 'owner\'s', async () => {
+    const lead = (over: Partial<NonNullable<ServerPendingAsk['ai_automation']>> = {}): ServerPendingAsk => ask('l1', {
+      title: 'AI automation: a new lead',
+      text: '“Oak desks” is a lead: oak desks, 20 units.\nRead from mail that passed its sender check. The automation keeps'
+        + ' answering from your notes; take the case over in its Chat to answer it yourself.\nCreate the lead makes a task in'
+        + ' Recued for them.',
+      options: [{ id: 'create_lead', label: 'Create the lead' }, { id: 'not_a_lead', label: 'Not a lead' }],
+      ai_automation: { case_id: 'case_1', chat_session_id: 'chat 1', lead: true, why: [], case_title: 'Oak desks', ...over },
+    });
+    let listed = [automationAsk('a1'), lead()];
+    const runList = vi.fn(async () => ({ asks: listed }));
+    let finish: (result: AiAutomationTakeOverResult) => void = () => {};
+    const runTakeOverCase = vi.fn(() => new Promise<AiAutomationTakeOverResult>((resolve) => { finish = resolve; }));
+    const { root, route } = mountFor({ runList, runTakeOverCase });
+    await route.asksPanel().whenLoaded();
+    const cardIds = () => collectByAttr(root, ASK_CARD_ATTR).map((el) => el.getAttribute(ASK_CARD_ATTR));
+    const heldLines = () => collectByAttr(root, ASK_CARD_CASE_HELD_ATTR).map((el) => el.getAttribute(ASK_CARD_CASE_HELD_ATTR));
+    expect(cardIds()).toEqual(['a1', 'l1']);
+    expect(heldLines()).toEqual([]);
+    // Its case, linked to its Chat, as a held call's card names it.
+    expect(collectByAttr(root, ASK_CARD_CASE_ATTR).map((el) => [el.getAttribute(ASK_CARD_CASE_ATTR), el.getAttribute('href')]))
+      .toContainEqual(['l1', '#chat/session/chat%201']);
+
+    takeOverOf(root, 'l1')!.click();
+    await tick();
+    expect(runTakeOverCase).toHaveBeenCalledWith({ case_id: 'case_1' });
+    // The server withdrew the held reply and left the lead's ask, in a case the owner holds now.
+    listed = [lead({ handed_over: true })];
+    finish({ ...TAKEN, withdrawn: 1 });
+    await vi.waitFor(() => expect(cardIds()).toEqual(['l1']));
+    await vi.waitFor(() => expect(heldLines()).toEqual(['l1']));
+    expect(takeOverOf(root, 'l1')).toBeUndefined();
+    expect(caseTaken(root).children[0]!.textContent)
+      .toBe('Taken over: 1 ask withdrawn, and the reply among them is kept in its Chat as a draft.');
+    route.dispose();
+  });
+
+  it('D-410 part 5b — a lead\'s case taken over in its Chat, which closes no ask, re-reads the asks: its card stops offering'
+    + ' Take over; another case\'s change reads nothing', async () => {
+    let held = false;
+    const lead = (): ServerPendingAsk => ask('l1', {
+      title: 'AI automation: a new lead',
+      text: '“Oak desks” is a lead: oak desks, 20 units.',
+      options: [{ id: 'create_lead', label: 'Create the lead' }, { id: 'not_a_lead', label: 'Not a lead' }],
+      ai_automation: { case_id: 'case_1', chat_session_id: 'chat 1', lead: true, why: [], case_title: 'Oak desks',
+        ...(held ? { handed_over: true as const } : {}) },
+    });
+    const runList = vi.fn(async () => ({ asks: [lead(), ask('a3')] }));
+    const { root, route, sub } = mountFor({ runList, runTakeOverCase: vi.fn(async () => TAKEN) });
+    await route.asksPanel().whenLoaded();
+    const heldLines = () => collectByAttr(root, ASK_CARD_CASE_HELD_ATTR).map((el) => el.getAttribute(ASK_CARD_CASE_HELD_ATTR));
+    expect(sub!.count('ai_automation.case_changed')).toBe(1);
+    expect(takeOverOf(root, 'l1')).toBeDefined();
+    const reads = runList.mock.calls.length;
+
+    // Another case changed, as on every email an automation answers: no ask listed is in it.
+    sub!.fire('ai_automation.case_changed', { kind: 'ai_automation.case_changed', case_id: 'case_2', automation_id: 'dsh_1', cursor: 4 });
+    await tick();
+    expect(runList).toHaveBeenCalledTimes(reads);
+
+    // The lead's case, taken over in its Chat with nothing waiting in it: the list read again says it is the owner's.
+    held = true;
+    sub!.fire('ai_automation.case_changed', {
+      kind: 'ai_automation.case_changed', case_id: 'case_1', automation_id: 'dsh_1', chat_session_id: 'chat 1', cursor: 5,
+    });
+    await vi.waitFor(() => expect(heldLines()).toEqual(['l1']));
+    expect(runList).toHaveBeenCalledTimes(reads + 1);
+    expect(takeOverOf(root, 'l1')).toBeUndefined();
+    route.dispose();
+
+    // Disposed: a change reads nothing.
+    sub!.fire('ai_automation.case_changed', { kind: 'ai_automation.case_changed', case_id: 'case_1', automation_id: 'dsh_1', cursor: 6 });
+    await tick();
+    expect(runList).toHaveBeenCalledTimes(reads + 1);
+  });
+
+  it('when it could not, the card says so and stays; a page with no Take over offers none', async () => {
+    const runList = vi.fn(async () => ({ asks: [automationAsk('a1')] }));
+    const runTakeOverCase = vi.fn(async () => { throw new Error('offline'); });
+    const { root, route } = mountFor({ runList, runTakeOverCase });
+    await route.asksPanel().whenLoaded();
+    takeOverOf(root, 'a1')!.click();
+    await vi.waitFor(() => expect(collectByAttr(root, ASK_CARD_ERROR_ATTR)[0]!.hidden).toBe(false));
+    expect(collectByAttr(root, ASK_CARD_ERROR_ATTR)[0]!.textContent).toBe('Recued could not take it over. Try again.');
+    expect(takeOverOf(root, 'a1')!.getAttribute('aria-busy')).toBeNull();
+    expect(caseTaken(root).hidden).toBe(true);
+    expect(runList).toHaveBeenCalledTimes(1);
+    route.dispose();
+
+    const without = mountFor({ runList: vi.fn(async () => ({ asks: [automationAsk('a1')] })) });
+    await without.route.asksPanel().whenLoaded();
+    expect(takeOverOf(without.root, 'a1')).toBeUndefined();
+    expect(collectByAttr(without.root, ASK_CARD_WHY_ATTR)).toHaveLength(1);
+    without.route.dispose();
+  });
+
+  it('the withdrawn asks stay gone when the next list read fails, or still lists them, until one no longer does', async () => {
+    const reads: Array<'fail' | ServerPendingAsk[]> = ['fail', [automationAsk('a1'), automationAsk('a2'), ask('a3')], [ask('a3')],
+      [automationAsk('a1'), ask('a3')]];
+    let first = true;
+    const runList = vi.fn(async () => {
+      if (first) { first = false; return { asks: [automationAsk('a1'), automationAsk('a2'), ask('a3')] }; }
+      const next = reads.shift()!;
+      if (next === 'fail') throw new Error('offline');
+      return { asks: next };
+    });
+    const { root, route } = mountFor({ runList, runTakeOverCase: vi.fn(async () => TAKEN) });
+    await route.asksPanel().whenLoaded();
+    const cardIds = () => collectByAttr(root, ASK_CARD_ATTR).map((el) => el.getAttribute(ASK_CARD_ATTR));
+    takeOverOf(root, 'a1')!.click();
+    // The read after it fails: the case was taken over all the same, and its asks are not offered again.
+    await vi.waitFor(() => expect(caseTaken(root).hidden).toBe(false));
+    await tick();
+    expect(cardIds()).toEqual(['a3']);
+    // A read that still lists them (it started before the take over) does not bring them back.
+    await route.asksPanel().refresh();
+    expect(cardIds()).toEqual(['a3']);
+    // Once a read no longer lists them they are released, so an ask raised again under the same id would show.
+    await route.asksPanel().refresh();
+    await route.asksPanel().refresh();
+    expect(cardIds()).toEqual(['a1', 'a3']);
+    route.dispose();
+  });
+
+  it('its card links its case\'s Chat when no card in Chat is found for it: one link', async () => {
+    const runList = vi.fn(async () => ({ asks: [
+      automationAsk('a1'),
+      automationAsk('a2', { chat_plan: { session_id: 'chat 1', plan_id: 'plan-2', changeable: true } }),
+    ] }));
+    const { root, route } = mountFor({ runList });
+    await route.asksPanel().whenLoaded();
+    expect(collectByAttr(root, ASK_CARD_CHAT_LINK_ATTR)
+      .map((link) => [link.getAttribute(ASK_CARD_CHAT_LINK_ATTR), link.getAttribute('href'), link.textContent]))
+      .toEqual([
+        ['a1', '#chat/session/chat%201', 'Review in Chat'],
+        ['a2', '#chat/session/chat%201/plan/plan-2', 'Change it in Chat'],
+      ]);
+    route.dispose();
+  });
+
+  it('D-410 slice 4b — its card names its case, linked to the case\'s Chat, and links the email its reply answers', async () => {
+    const runList = vi.fn(async () => ({ asks: [
+      automationAsk('a1', { ai_automation: { case_id: 'case_1', chat_session_id: 'chat 1', why: WHY, case_title: 'Quick question',
+        record: { kind: 'email', slug: 'work', record_id: 'mail:abc' } } }),
+      // A case with no Chat to open: named, not linked.
+      automationAsk('a2', { ai_automation: { case_id: 'case_2', why: WHY, case_title: 'Call Ana back' } }),
+      // A record of a kind a newer server names, which this app does not know: not linked.
+      automationAsk('a3', { ai_automation: { case_id: 'case_3', chat_session_id: 'chat 3', why: WHY,
+        record: { kind: 'deal', slug: 'crm', record_id: 'deal_1' } as never } }),
+    ] }));
+    const { root, route } = mountFor({ runList });
+    await route.asksPanel().whenLoaded();
+    expect(collectByAttr(root, ASK_CARD_CASE_ATTR)
+      .map((el) => [el.getAttribute(ASK_CARD_CASE_ATTR), el.tagName, el.getAttribute('href'), el.textContent]))
+      .toEqual([
+        ['a1', 'A', '#chat/session/chat%201', 'Its case: “Quick question”'],
+        ['a2', 'P', null, 'Its case: “Call Ana back”'],
+      ]);
+    expect(collectByAttr(root, ASK_CARD_RECORD_LINK_ATTR)
+      .map((el) => [el.getAttribute(ASK_CARD_RECORD_LINK_ATTR), el.getAttribute('href'), el.textContent]))
+      .toEqual([['a1', '#data/mail/record/work/mail%3Aabc', 'Open the email']]);
+    route.dispose();
+  });
+
+  it('D-410 slice 10, part 3 — a held batch lists each call\'s case by its number, linked to the case\'s Chat', async () => {
+    const runList = vi.fn(async () => ({ asks: [
+      ask('b1', {
+        title: 'Release or hold: Reply to an email, 3 actions',
+        text: 'Your AI automation “Front desk” wants to reply to an email 3 times, past its limits.\n\nRelease all 3, or hold them?',
+        options: [{ id: 'release', label: 'Release' }, { id: 'hold', label: 'Hold' }],
+        held_batch: { calls: [
+          { n: 1, case_id: 'case_1', chat_session_id: 'chat 1', case_title: 'Quick question' },
+          // A case with no Chat to open: named, not linked.
+          { n: 3, case_id: 'case_3', case_title: 'Call Ana back' },
+        ] },
+      }),
+    ] }));
+    const { root, route } = mountFor({ runList });
+    await route.asksPanel().whenLoaded();
+    expect(collectByAttr(root, ASK_CARD_HELD_CALL_ATTR).map((item) => {
+      const name = item.children[1]!;
+      return [item.getAttribute(ASK_CARD_HELD_CALL_ATTR), name.tagName, name.getAttribute('href'), name.textContent];
+    })).toEqual([
+      ['1', 'A', '#chat/session/chat%201', '“Quick question”'],
+      ['3', 'SPAN', null, '“Call Ana back”'],
+    ]);
+    route.dispose();
+  });
+
+  it('D-410 slice 4b — the case\'s line is as tall as the page\'s other controls', () => {
+    expect(APPROVALS_ROUTE_CHROME_STYLES).toMatch(
+      /\[data-recued-approvals-route\] a\.rx-ask-card-case \{[^}]*min-height: var\(--wc-control-h\);/u,
+    );
+  });
+});
+
+describe('D-410 slice 4a, part 2\'s last step — every ask of one kind, approved at once from Approvals (§15.5)', () => {
+  const WHY = [{ label: 'Case', value: 'Routine' }, { label: 'Action', value: 'Reply, rank 4 of 5' }];
+  const REPLY = { key: '["dish_1","reply","routine"]', words: 'Reply, in Routine cases, by Front desk' };
+  const TASK = { key: '["dish_1","create_inside","routine"]', words: 'Create inside, in Routine cases, by Front desk' };
+  const ofKind = (id: string, kind: { key: string; words: string }, over: Partial<ServerPendingAsk> = {}): ServerPendingAsk => ask(id, {
+    title: 'Approve: Reply to an email',
+    text: 'Your AI automation wants to reply to an email.\n\n- Case: Routine\n\nApprove?',
+    options: [{ id: 'approve', label: 'Approve' }, { id: 'deny', label: 'Deny' }],
+    details: [{ label: 'Reply', value: `Hello from ${id}.`, ai_written: true }],
+    ai_automation: { case_id: `case_${id}`, chat_session_id: `chat ${id}`, why: WHY, kind },
+    ...over,
+  });
+  // The cards on the page, by id (the page orders them oldest first).
+  const cardIds = (root: FakeEl): Array<string | null> =>
+    collectByAttr(root, ASK_CARD_ATTR).map((el) => el.getAttribute(ASK_CARD_ATTR)).sort();
+  const rowOf = (root: FakeEl, id: string): FakeEl | undefined => collectByAttr(root, ASK_CARD_ATTR)
+    .find((card) => card.getAttribute(ASK_CARD_ATTR) === id)?.children.find((el) => el.attrs.has(APPROVALS_ROUTE_ASK_KIND_ATTR));
+  const reviewOf = (root: FakeEl, id: string): FakeEl | undefined =>
+    collectByAttr(root, APPROVALS_ROUTE_ASK_KIND_REVIEW_ATTR).find((el) => el.getAttribute(APPROVALS_ROUTE_ASK_KIND_REVIEW_ATTR) === id);
+  const said = (root: FakeEl): FakeEl => collectByAttr(root, APPROVALS_ROUTE_KIND_APPROVED_ATTR)[0]!;
+  const LISTED = [
+    ofKind('a1', REPLY, { created_at: 3_000 }), ofKind('a2', REPLY, { created_at: 1_000 }), ofKind('a3', TASK, { created_at: 2_000 }),
+    ask('a4'),
+  ];
+  type Options = Parameters<typeof openAskKindApproval>[1];
+
+  it('an ask that shares its kind offers to review them all; one alone, a plain ask, one paused or one in flight does not', async () => {
+    const runList = vi.fn(async () => ({ asks: [...LISTED, ofKind('a5', REPLY, { paused: { message: 'Paused.', allowed_options: ['deny'] } })] }));
+    const { root, route } = mountFor({ runList, runApproveAsksOfKind: vi.fn() });
+    await route.asksPanel().whenLoaded();
+    for (const id of ['a1', 'a2']) {
+      const row = rowOf(root, id)!;
+      expect(row.getAttribute(APPROVALS_ROUTE_ASK_KIND_ATTR)).toBe(REPLY.key);
+      // The paused one is not counted: no held run is approved until Resume.
+      expect(row.children.map((el) => el.textContent)).toEqual(['2 asks of this kind: Reply, in Routine cases, by Front desk.', 'Review all 2']);
+      expect(reviewOf(root, id)!.disabled).toBe(false);
+    }
+    for (const id of ['a3', 'a4', 'a5']) expect(rowOf(root, id), id).toBeUndefined();
+    route.dispose();
+    // A page with no way to approve them offers none.
+    const without = mountFor({ runList });
+    await without.route.asksPanel().whenLoaded();
+    expect(collectByAttr(without.root, APPROVALS_ROUTE_ASK_KIND_ATTR)).toEqual([]);
+    without.route.dispose();
+  });
+
+  it('D-410 slice 10 — a notice of a call held for its time is never one of a kind\'s: its card says when its call goes '
+    + 'unless you stop it, in place of how long it waited, with its own Stop', async () => {
+    const goes_at = Date.now() + 10 * 60_000;
+    const notice = ofKind('n1', REPLY, {
+      title: 'Goes in 10 minutes: Reply to an email', created_at: 500,
+      text: 'Your AI automation wants to reply to an email.\n\n- Case: Routine\n\nThis goes in 10 minutes unless you stop it.',
+      options: [{ id: 'stop', label: 'Stop' }, { id: 'stop_all', label: 'Stop all' }],
+      ai_automation: { case_id: 'case_a1', chat_session_id: 'chat a1', why: [], notify_first: { goes_at } },
+    });
+    const runList = vi.fn(async () => ({ asks: [...LISTED, notice] }));
+    const { root, route } = mountFor({ runList, runApproveAsksOfKind: vi.fn() });
+    await route.asksPanel().whenLoaded();
+    for (const id of ['a1', 'a2']) {
+      expect(rowOf(root, id)!.children.map((el) => el.textContent)).toEqual(['2 asks of this kind: Reply, in Routine cases, by Front desk.', 'Review all 2']);
+    }
+    expect(rowOf(root, 'n1')).toBeUndefined();
+    const card = collectByAttr(root, ASK_CARD_ATTR).find((el) => el.getAttribute(ASK_CARD_ATTR) === 'n1')!;
+    const [goes] = collectByAttr(card, ASK_CARD_GOES_ATTR);
+    expect(goes!.textContent).toMatch(/^Goes (at|on) .+ unless you stop it$/u);
+    expect(collectByAttr(card, ASK_CARD_AGE_ATTR)).toEqual([]);
+    expect(collectByAttr(card, ASK_CARD_OPTION_ATTR).map((el) => el.textContent)).toEqual(['Stop', 'Stop all']);
+    // A held call's card keeps its age.
+    const held = collectByAttr(root, ASK_CARD_ATTR).find((el) => el.getAttribute(ASK_CARD_ATTR) === 'a1')!;
+    expect(collectByAttr(held, ASK_CARD_GOES_ATTR)).toEqual([]);
+    expect(collectByAttr(held, ASK_CARD_AGE_ATTR)).toHaveLength(1);
+    route.dispose();
+  });
+
+  it('an ask being answered, or whose case is being taken over, is not counted while that runs', async () => {
+    let failed: () => void = () => {};
+    const runSubmitAnswer = vi.fn(() => new Promise<{ ok: true }>((_resolve, reject) => { failed = () => reject(new Error('offline')); }));
+    let tookOver: () => void = () => {};
+    const runTakeOverCase = vi.fn(() => new Promise<AiAutomationTakeOverResult>((resolve) => {
+      tookOver = () => resolve({ case: { case_id: 'case_a1' } as never, withdrawn: 1, drafts: 0, dropped: 0 });
+    }));
+    const runList = vi.fn(async () => ({ asks: [...LISTED] }));
+    const { root, route } = mountFor({ runList, runSubmitAnswer, runTakeOverCase, runApproveAsksOfKind: vi.fn() });
+    await route.asksPanel().whenLoaded();
+    const cardOf = (id: string): FakeEl => collectByAttr(root, ASK_CARD_ATTR).find((el) => el.getAttribute(ASK_CARD_ATTR) === id)!;
+    expect(rowOf(root, 'a1')).toBeDefined();
+    expect(rowOf(root, 'a2')).toBeDefined();
+    collectByAttr(cardOf('a1'), ASK_CARD_OPTION_ATTR).find((el) => el.getAttribute(ASK_CARD_OPTION_ATTR) === 'approve')!.click();
+    await tick();
+    expect(runSubmitAnswer).toHaveBeenCalledTimes(1);
+    expect(rowOf(root, 'a1')).toBeUndefined();
+    expect(rowOf(root, 'a2')).toBeUndefined();
+    // The answer failed, so a1 still waits, free again: both are counted once more.
+    failed();
+    await vi.waitFor(() => expect(rowOf(root, 'a2')).toBeDefined());
+    expect(rowOf(root, 'a1')).toBeDefined();
+    route.dispose();
+
+    const again = mountFor({ runList, runTakeOverCase, runApproveAsksOfKind: vi.fn() });
+    await again.route.asksPanel().whenLoaded();
+    collectByAttr(again.root, ASK_CARD_TAKE_OVER_ATTR).find((el) => el.getAttribute(ASK_CARD_TAKE_OVER_ATTR) === 'a1')!.click();
+    await tick();
+    expect(runTakeOverCase).toHaveBeenCalledTimes(1);
+    expect(rowOf(again.root, 'a1')).toBeUndefined();
+    expect(rowOf(again.root, 'a2')).toBeUndefined();
+    tookOver();
+    again.route.dispose();
+  });
+
+  it('Review opens the asks of its kind, oldest first; what it approved leaves for good, and the page says so', async () => {
+    let listed: ServerPendingAsk[] = [...LISTED];
+    const runList = vi.fn(async () => ({ asks: listed }));
+    const runApproveAsksOfKind = vi.fn(async (args: { ask_ids: readonly string[] }) => ({ approved: [...args.ask_ids], not_approved: [] }));
+    let opened: Options | undefined;
+    let answer: AiAutomationAsksApproveResult | undefined;
+    const openAskKindApproval = vi.fn(async (_doc: Document, options: Options) => {
+      opened = options;
+      answer = await options.approve(options.asks.map((each) => each.ask_id));
+      return answer;
+    });
+    const { root, route } = mountFor({ runList, runApproveAsksOfKind, openAskKindApproval });
+    await route.asksPanel().whenLoaded();
+    expect(said(root).hidden).toBe(true);
+    // A read that answers before the server has closed them still lists them.
+    reviewOf(root, 'a1')!.click();
+    await vi.waitFor(() => expect(cardIds(root)).toEqual(['a3', 'a4']));
+    expect(opened!.kind).toEqual(REPLY);
+    expect(opened!.asks.map((each) => each.ask_id)).toEqual(['a2', 'a1']);
+    expect(opened!.signal?.aborted).toBe(false);
+    expect(runApproveAsksOfKind.mock.calls).toEqual([[{ ask_ids: ['a2', 'a1'] }]]);
+    expect(runList).toHaveBeenCalledTimes(2);
+    expect(said(root).hidden).toBe(false);
+    expect(said(root).textContent).toBe('Approved 2 asks: Reply, in Routine cases, by Front desk.');
+    expect(said(root).getAttribute('role')).toBe('status');
+    // Still listed by a read that started before they closed: kept out, as an answered ask is.
+    await route.asksPanel().refresh();
+    expect(cardIds(root)).toEqual(['a3', 'a4']);
+    listed = [LISTED[2]!, LISTED[3]!];
+    await route.asksPanel().refresh();
+    expect(cardIds(root)).toEqual(['a3', 'a4']);
+    route.dispose();
+  });
+
+  it('only what the server approved leaves: one answered or withdrawn first is read again, as it now is', async () => {
+    const runList = vi.fn(async () => ({ asks: [...LISTED] }));
+    const openAskKindApproval = vi.fn(async (_doc: Document, options: Options) => options.approve(['a2', 'a1']));
+    const runApproveAsksOfKind = vi.fn(async () => ({ approved: ['a2'], not_approved: ['a1'] }));
+    const { root, route } = mountFor({ runList, runApproveAsksOfKind, openAskKindApproval });
+    await route.asksPanel().whenLoaded();
+    reviewOf(root, 'a2')!.click();
+    await vi.waitFor(() => expect(said(root).hidden).toBe(false));
+    expect(said(root).textContent).toBe('Approved 1 ask: Reply, in Routine cases, by Front desk. 1 was answered or withdrawn first.');
+    // a1 is not hidden on the page's word: the list read says what became of it (here, still listed).
+    await vi.waitFor(() => expect(cardIds(root)).toEqual(['a1', 'a3', 'a4']));
+    // Alone of its kind now, it offers no review.
+    expect(rowOf(root, 'a1')).toBeUndefined();
+    route.dispose();
+  });
+
+  it('closed without approving, nothing is sent and focus is back on its button', async () => {
+    const runList = vi.fn(async () => ({ asks: [...LISTED] }));
+    const runApproveAsksOfKind = vi.fn();
+    const openAskKindApproval = vi.fn(async () => null);
+    const { doc, root, route } = mountFor({ runList, runApproveAsksOfKind, openAskKindApproval });
+    await route.asksPanel().whenLoaded();
+    reviewOf(root, 'a1')!.click();
+    await tick();
+    expect(openAskKindApproval).toHaveBeenCalledTimes(1);
+    expect(runApproveAsksOfKind).not.toHaveBeenCalled();
+    expect(cardIds(root)).toEqual(['a1', 'a2', 'a3', 'a4']);
+    expect(said(root).hidden).toBe(true);
+    expect(doc.activeElement).toBe(reviewOf(root, 'a1'));
+    route.dispose();
+  });
+
+  it('an approval that fails reads the list again and leaves the selection to say why; nothing is cleared', async () => {
+    const runList = vi.fn(async () => ({ asks: [...LISTED] }));
+    const runApproveAsksOfKind = vi.fn(async () => { throw new Error('offline'); });
+    let failure: unknown;
+    const openAskKindApproval = vi.fn(async (_doc: Document, options: Options) => {
+      await options.approve(['a2', 'a1']).catch((error: unknown) => { failure = error; });
+      return null;
+    });
+    const { root, route } = mountFor({ runList, runApproveAsksOfKind, openAskKindApproval });
+    await route.asksPanel().whenLoaded();
+    reviewOf(root, 'a1')!.click();
+    await vi.waitFor(() => expect(runList).toHaveBeenCalledTimes(2));
+    expect((failure as Error).message).toBe('offline');
+    expect(cardIds(root)).toEqual(['a1', 'a2', 'a3', 'a4']);
+    expect(said(root).hidden).toBe(true);
+    route.dispose();
+  });
+
+  it('while it approves, leaving the page asks first; the page going away closes the selection', async () => {
+    const runList = vi.fn(async () => ({ asks: [...LISTED] }));
+    let release: (result: AiAutomationAsksApproveResult) => void = () => {};
+    const runApproveAsksOfKind = vi.fn(() => new Promise<AiAutomationAsksApproveResult>((resolve) => { release = resolve; }));
+    let opened: Options | undefined;
+    const openAskKindApproval = vi.fn(async (_doc: Document, options: Options) => { opened = options; return options.approve(['a1']); });
+    const { root, route } = mountFor({ runList, runApproveAsksOfKind, openAskKindApproval });
+    await route.asksPanel().whenLoaded();
+    reviewOf(root, 'a1')!.click();
+    await vi.waitFor(() => expect(runApproveAsksOfKind).toHaveBeenCalled());
+    expect(route.hasInFlightWork()).toBe(true);
+    expect(route.inFlightWorkPrompt()).toBe('Something is still happening here. Leave anyway?');
+    // A second review cannot open while one is open.
+    reviewOf(root, 'a2')?.click();
+    expect(openAskKindApproval).toHaveBeenCalledTimes(1);
+    route.dispose();
+    expect(opened!.signal?.aborted).toBe(true);
+    release({ approved: ['a1'], not_approved: [] });
+    await tick();
+    expect(route.hasInFlightWork()).toBe(false);
+  });
+
+  it('Take over and approving by kind say only the newest outcome', async () => {
+    const runList = vi.fn(async () => ({ asks: [...LISTED] }));
+    const openAskKindApproval = vi.fn(async (_doc: Document, options: Options) => options.approve(['a2', 'a1']));
+    const runApproveAsksOfKind = vi.fn(async (args: { ask_ids: readonly string[] }) => ({ approved: [...args.ask_ids], not_approved: [] }));
+    const runTakeOverCase = vi.fn(async () => ({
+      case: { case_id: 'case_a3', automation_id: 'dish_1', chat_session_id: 'chat a3', rank: 'routine',
+        life: { handed_over: true } as never, variables: {}, actions: [], created_at: 1, updated_at: 2 } as never,
+      withdrawn: 1, drafts: 0, dropped: 0,
+    }) as AiAutomationTakeOverResult);
+    const { root, route } = mountFor({ runList, runApproveAsksOfKind, openAskKindApproval, runTakeOverCase });
+    await route.asksPanel().whenLoaded();
+    collectByAttr(root, ASK_CARD_TAKE_OVER_ATTR).find((el) => el.getAttribute(ASK_CARD_TAKE_OVER_ATTR) === 'a3')!.click();
+    const taken = collectByAttr(root, APPROVALS_ROUTE_CASE_TAKEN_ATTR)[0]!;
+    await vi.waitFor(() => expect(taken.hidden).toBe(false));
+    reviewOf(root, 'a1')!.click();
+    await vi.waitFor(() => expect(said(root).hidden).toBe(false));
+    expect(taken.hidden).toBe(true);
+    // And the other way round: a case taken over after a kind was approved.
+    route.dispose();
+    const again = mountFor({ runList, runApproveAsksOfKind, openAskKindApproval, runTakeOverCase });
+    await again.route.asksPanel().whenLoaded();
+    reviewOf(again.root, 'a1')!.click();
+    await vi.waitFor(() => expect(said(again.root).hidden).toBe(false));
+    collectByAttr(again.root, ASK_CARD_TAKE_OVER_ATTR).find((el) => el.getAttribute(ASK_CARD_TAKE_OVER_ATTR) === 'a3')!.click();
+    const takenAgain = collectByAttr(again.root, APPROVALS_ROUTE_CASE_TAKEN_ATTR)[0]!;
+    await vi.waitFor(() => expect(takenAgain.hidden).toBe(false));
+    expect(said(again.root).hidden).toBe(true);
+    again.route.dispose();
+  });
+});
+
+describe('D-410 ruling 16, part 5c-3 — Approvals lists the runs waiting for a colleague, with Cancel and no Approve', () => {
+  const WAIT = {
+    ask_id: 'ask-person-1', run_id: 'run-1', ingredient_id: 'acme-payouts', operation_id: 'acme-payouts.payout.create',
+    check_id: 'boss', name: 'The boss\'s yes', from: ['boss@acme.test', 'cfo@acme.test'],
+    details: [{ label: 'What', value: 'Pay out: payout.create, in Acme payouts' }, { label: 'Amount', value: '125.00 USD' }],
+    asked_at: 1_700_000_000_000, expires_at: 1_700_086_400_000, delivered: ['boss@acme.test', 'cfo@acme.test'],
+  };
+  const textOf = (el: FakeEl): string => el.textContent + el.children.map(textOf).join('');
+  type Wait = typeof WAIT & { delivery_error?: string; unread_reply?: { by: string; at: number; text: string };
+    reminded_at?: number; conversation?: { session_id?: string } };
+  const waitsWorld = (waits: Wait[], remind?: PersonWaitsCallers['remind']) => {
+    let listed = [...waits];
+    const callers = {
+      list: vi.fn(async () => ({ waits: listed })),
+      cancel: vi.fn(async ({ ask_id }: { ask_id: string }) => {
+        const was = listed.some((wait) => wait.ask_id === ask_id);
+        listed = listed.filter((wait) => wait.ask_id !== ask_id);
+        return { cancelled: was };
+      }),
+      ...(remind !== undefined ? { remind: vi.fn(remind) } : {}),
+    };
+    return { callers, mounted: mountFor({ personWaits: callers }) };
+  };
+
+  it('says when a colleague\'s reply could not be read, and what was read, still with nothing that approves (2026-12-05)', async () => {
+    const { mounted } = waitsWorld([{ ...WAIT, unread_reply: { by: 'boss@acme.test', at: 1_700_000_600_000,
+      text: 'approve\n________________\nFrom: Acme' } }]);
+    await vi.waitFor(() => expect(firstByAttr(mounted.root, PERSON_WAIT_UNREAD_ATTR)).toBeDefined());
+    const line = firstByAttr(mounted.root, PERSON_WAIT_UNREAD_ATTR)!;
+    expect(line.getAttribute(PERSON_WAIT_UNREAD_ATTR)).toBe('ask-person-1');
+    expect(textOf(line)).toBe(`The reply from boss@acme.test on ${new Date(1_700_000_600_000).toLocaleString(undefined,
+      { dateStyle: 'medium', timeStyle: 'short' })} could not be read as an answer: “approve ________________ From: Acme”. `
+      + 'They can reply again with just Approve or Do not approve.');
+    expect(collectByAttr(firstByAttr(mounted.root, PERSON_WAIT_ATTR)!, ASK_CARD_OPTION_ATTR)).toEqual([]);
+    // None when their reply was read, or none came.
+    const none = waitsWorld([WAIT]);
+    await vi.waitFor(() => expect(firstByAttr(none.mounted.root, PERSON_WAIT_ATTR)).toBeDefined());
+    expect(firstByAttr(none.mounted.root, PERSON_WAIT_UNREAD_ATTR)).toBeUndefined();
+  });
+
+  it('names the check, whom it asked, the action and until when; no Approve, and Cancel asks once more', async () => {
+    const { callers, mounted } = waitsWorld([WAIT]);
+    await vi.waitFor(() => expect(firstByAttr(mounted.root, PERSON_WAIT_ATTR)).toBeDefined());
+    const section = firstByAttr(mounted.root, PERSON_WAITS_ATTR)!;
+    expect(section.hidden).toBe(false);
+    const item = firstByAttr(section, PERSON_WAIT_ATTR)!;
+    expect(item.getAttribute(PERSON_WAIT_ATTR)).toBe('ask-person-1');
+    const words = textOf(item);
+    expect(words).toContain('The boss\'s yes');
+    expect(words).toContain('Asked boss@acme.test or cfo@acme.test on');
+    expect(words).toContain('Pay out: payout.create, in Acme payouts');
+    expect(words).toContain('125.00 USD');
+    expect(words).not.toContain('could not be emailed');
+    // ⛔ Nothing in it approves: the owner never answers in the colleague's place.
+    expect(collectByAttr(item, ASK_CARD_OPTION_ATTR)).toEqual([]);
+    expect(words).not.toMatch(/\bApprove\b/u);
+    firstByAttr(item, PERSON_WAIT_CANCEL_ATTR)!.click();
+    expect(textOf(firstByAttr(section, PERSON_WAIT_ATTR)!)).toContain('Cancel the wait? The action does not run');
+    expect(callers.cancel).not.toHaveBeenCalled();
+    // Keep waiting: nothing is cancelled.
+    firstByAttr(section, PERSON_WAIT_KEEP_ATTR)!.click();
+    expect(firstByAttr(section, PERSON_WAIT_CONFIRM_ATTR)).toBeUndefined();
+    firstByAttr(section, PERSON_WAIT_CANCEL_ATTR)!.click();
+    firstByAttr(section, PERSON_WAIT_CONFIRM_ATTR)!.click();
+    await vi.waitFor(() => expect(firstByAttr(section, PERSON_WAIT_ATTR)).toBeUndefined());
+    expect(callers.cancel).toHaveBeenCalledWith({ ask_id: 'ask-person-1' });
+    expect(textOf(firstByAttr(section, PERSON_WAITS_NOTE_ATTR)!)).toBe('You stopped waiting: the action did not run.');
+    mounted.route.dispose();
+  });
+
+  it('says when it could not be emailed, and when it no longer waited; shows nothing when none waits', async () => {
+    const unsent = waitsWorld([{ ...WAIT, delivered: [], delivery_error: 'the mailbox could not send' }]);
+    await vi.waitFor(() => expect(firstByAttr(unsent.mounted.root, PERSON_WAIT_ATTR)).toBeDefined());
+    expect(textOf(firstByAttr(unsent.mounted.root, PERSON_WAIT_ATTR)!))
+      .toContain('It could not be emailed yet: the mailbox could not send. Recued tries again each minute.');
+    // Answered meanwhile: the cancel finds it no longer waiting, and says so.
+    unsent.callers.cancel.mockImplementationOnce(async () => ({ cancelled: false }));
+    firstByAttr(unsent.mounted.root, PERSON_WAIT_CANCEL_ATTR)!.click();
+    firstByAttr(unsent.mounted.root, PERSON_WAIT_CONFIRM_ATTR)!.click();
+    await vi.waitFor(() => expect(firstByAttr(unsent.mounted.root, PERSON_WAITS_NOTE_ATTR)).toBeDefined());
+    expect(textOf(firstByAttr(unsent.mounted.root, PERSON_WAITS_NOTE_ATTR)!))
+      .toBe('It no longer waited: they answered, or its time ran out.');
+    unsent.mounted.route.dispose();
+    const none = waitsWorld([]);
+    await vi.waitFor(() => expect(none.callers.list).toHaveBeenCalled());
+    await tick();
+    expect(firstByAttr(none.mounted.root, PERSON_WAITS_ATTR)?.hidden).toBe(true);
+    none.mounted.route.dispose();
+  });
+
+  it('ruling 22: a chat call\'s wait opens its chat, not a run; one from a conversation the app cannot open names none', async () => {
+    const { mounted } = waitsWorld([{ ...WAIT, ask_id: 'ask-chat', conversation: { session_id: 's1' } },
+      { ...WAIT, ask_id: 'ask-telegram', conversation: {} }, WAIT]);
+    await vi.waitFor(() => expect(collectByAttr(mounted.root, PERSON_WAIT_ATTR)).toHaveLength(3));
+    const [chat, telegram, run] = collectByAttr(mounted.root, PERSON_WAIT_ATTR);
+    const open = firstByAttr(chat!, PERSON_WAIT_CHAT_ATTR)!;
+    expect(open.getAttribute('href')).toBe('#chat/session/s1');
+    expect(textOf(open)).toBe('Open the chat');
+    expect(textOf(chat!)).not.toContain('Look at the run');
+    expect(firstByAttr(telegram!, PERSON_WAIT_CHAT_ATTR)).toBeUndefined();
+    expect(textOf(telegram!)).toContain('From one of your conversations');
+    expect(textOf(telegram!)).not.toContain('Look at the run');
+    expect(textOf(run!)).toContain('Look at the run');
+    expect(firstByAttr(run!, PERSON_WAIT_CHAT_ATTR)).toBeUndefined();
+    mounted.route.dispose();
+  });
+
+  it('slice 1c: Remind emails them again and says so, or when it can again, or why not; never once it is not emailed', async () => {
+    const outcomes = [
+      { reminded: false as const, why: 'too_soon' as const, next_at: 1_700_003_600_000 },
+      { reminded: true as const, sent: 2 },
+      { reminded: false as const, why: 'not_sent' as const, failed: 'No email connection to send from.' },
+    ];
+    const { callers, mounted } = waitsWorld([{ ...WAIT, reminded_at: 1_700_000_900_000 }], async () => outcomes.shift()!);
+    await vi.waitFor(() => expect(firstByAttr(mounted.root, PERSON_WAIT_REMIND_ATTR)).toBeDefined());
+    const at = (ms: number): string => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    expect(textOf(firstByAttr(mounted.root, PERSON_WAIT_ATTR)!)).toContain(`You reminded them on ${at(1_700_000_900_000)}.`);
+    const note = async (): Promise<string> => {
+      await vi.waitFor(() => expect(firstByAttr(mounted.root, PERSON_WAITS_NOTE_ATTR)).toBeDefined());
+      return textOf(firstByAttr(mounted.root, PERSON_WAITS_NOTE_ATTR)!);
+    };
+    firstByAttr(mounted.root, PERSON_WAIT_REMIND_ATTR)!.click();
+    expect(await note()).toBe(`You can remind them again from ${at(1_700_003_600_000)}.`);
+    expect(callers.remind).toHaveBeenCalledWith({ ask_id: 'ask-person-1' });
+    firstByAttr(mounted.root, PERSON_WAIT_REMIND_ATTR)!.click();
+    await vi.waitFor(async () => expect(await note()).toBe('Reminded them by email.'));
+    firstByAttr(mounted.root, PERSON_WAIT_REMIND_ATTR)!.click();
+    await vi.waitFor(async () => expect(await note()).toBe('The reminder could not be emailed: No email connection to send from.'));
+    expect(firstByAttr(mounted.root, PERSON_WAITS_NOTE_ATTR)!.getAttribute(PERSON_WAITS_NOTE_ATTR)).toBe('warn');
+    // ⛔ Still nothing that approves.
+    expect(textOf(firstByAttr(mounted.root, PERSON_WAIT_ATTR)!)).not.toMatch(/\bApprove\b/u);
+    mounted.route.dispose();
+    // Not emailed to anyone yet (the sweep's), or no reminders on this server: no Remind.
+    const unsent = waitsWorld([{ ...WAIT, delivered: [] }], async () => ({ reminded: true, sent: 1 }));
+    await vi.waitFor(() => expect(firstByAttr(unsent.mounted.root, PERSON_WAIT_ATTR)).toBeDefined());
+    expect(firstByAttr(unsent.mounted.root, PERSON_WAIT_REMIND_ATTR)).toBeUndefined();
+    unsent.mounted.route.dispose();
+    const bare = waitsWorld([WAIT]);
+    await vi.waitFor(() => expect(firstByAttr(bare.mounted.root, PERSON_WAIT_ATTR)).toBeDefined());
+    expect(firstByAttr(bare.mounted.root, PERSON_WAIT_REMIND_ATTR)).toBeUndefined();
+    bare.mounted.route.dispose();
+  });
+
+  it('Refresh reads the waits again', async () => {
+    const { callers, mounted } = waitsWorld([WAIT]);
+    await vi.waitFor(() => expect(callers.list).toHaveBeenCalledTimes(1));
+    firstByAttr(mounted.root, APPROVALS_ROUTE_REFRESH_ATTR)!.click();
+    await vi.waitFor(() => expect(callers.list).toHaveBeenCalledTimes(2));
+    mounted.route.dispose();
+  });
+});
+
+
+describe('D-410 ruling 23, step 23f — an ask shown here that left unanswered says why', () => {
+  it('names it with its reason in a status line above the list until the owner dismisses it', async () => {
+    let asks = [ask('a-old', { title: 'Approve: Pay the bill' }), ask('a-other')];
+    const runList = vi.fn(async () => ({ asks }));
+    const { root, route, sub } = mountFor({ runApprovalList: vi.fn(async () => ({ approvals: [] })),
+      runApprovalSubscribe: vi.fn(async () => ({ approvals: [], seq: 1 })), runList });
+    await route.whenLoaded();
+    const line = collectByAttr(root, APPROVALS_ROUTE_CLOSED_ATTR)[0]!;
+    expect(line.hidden).toBe(true);
+    expect(line.getAttribute('role')).toBe('status');
+    // Answered elsewhere: it leaves the list and nothing is said.
+    asks = asks.filter((row) => row.ask_id !== 'a-other');
+    sub!.fire('notification.ask_closed', { kind: 'notification.ask_closed', ask_id: 'a-other' });
+    await tick();
+    expect(line.hidden).toBe(true);
+    // Replaced: it leaves the list, saying why.
+    asks = [];
+    sub!.fire('notification.ask_closed', { kind: 'notification.ask_closed', ask_id: 'a-old', note: 'Replaced by a newer version.' });
+    await tick();
+    await route.asksPanel().whenLoaded();
+    expect(line.hidden).toBe(false);
+    expect(line.children[0]!.textContent).toBe('Approve: Pay the bill — Replaced by a newer version.');
+    expect(collectByAttr(root, APPROVALS_ROUTE_FOCUS_ATTR).map((card) => card.getAttribute(APPROVALS_ROUTE_FOCUS_ATTR)))
+      .not.toContain('a-old');
+    const dismiss = collectByAttr(line, APPROVALS_ROUTE_CLOSED_DISMISS_ATTR)[0]!;
+    expect(dismiss.textContent).toBe('Dismiss');
+    dismiss.click();
+    expect(line.hidden).toBe(true);
+    expect(line.children).toHaveLength(0);
     route.dispose();
   });
 });

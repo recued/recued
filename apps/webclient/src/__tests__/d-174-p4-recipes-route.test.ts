@@ -39,6 +39,7 @@ import {
   RECIPES_ROUTE_RECIPE_CARD_ATTR,
   RECIPES_ROUTE_RECIPE_OPEN_ATTR,
   RECIPES_ROUTE_RECIPE_TRIGGER_ATTR,
+  RECIPES_ROUTE_FILTER_ATTR,
   RECIPES_ROUTE_RELATED_ATTR,
   RECIPES_ROUTE_RELATED_ROW_ATTR,
   RECIPES_ROUTE_RESULT_PANEL_ATTR,
@@ -154,6 +155,16 @@ const clickRecipeAction = (
   };
   for (const fn of root.children[0]!.listeners.get('click') ?? []) {
     fn({ target, preventDefault: vi.fn() } as unknown as Event);
+  }
+};
+
+const changeRecipePackFilter = (root: FakeEl, value: string): void => {
+  const target = {
+    value,
+    getAttribute: (name: string) => name === RECIPES_ROUTE_FILTER_ATTR ? 'pack' : null,
+  };
+  for (const fn of root.children[0]!.listeners.get('change') ?? []) {
+    fn({ target } as unknown as Event);
   }
 };
 
@@ -305,9 +316,6 @@ describe('R24 — Recipes route: list view', () => {
     );
     expect(rig.doc.styleElements[0]?.textContent).toContain('min-height: 36px');
     expect(rig.doc.styleElements[0]?.textContent).toContain(
-      '.recipes-chip {\n  min-height: 36px;',
-    );
-    expect(rig.doc.styleElements[0]?.textContent).toContain(
       `[${RECIPES_ROUTE_DEFINITION_ATTR}] summary {\n  box-sizing: border-box;\n  min-height: 36px;`,
     );
     expect(rig.doc.styleElements[0]?.textContent).toContain(
@@ -318,15 +326,6 @@ describe('R24 — Recipes route: list view', () => {
     );
     expect(rig.doc.styleElements[0]?.textContent).toContain(
       `width: 100%;\n  max-width: 100%;\n  margin: 8px 0 0;`,
-    );
-    expect(rig.doc.styleElements[0]?.textContent).toContain(
-      'grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));',
-    );
-    expect(rig.doc.styleElements[0]?.textContent).toMatch(
-      /\.recipe-card-name\s*\{[^}]*min-width:\s*0[^}]*overflow-wrap:\s*anywhere/s,
-    );
-    expect(rig.doc.styleElements[0]?.textContent).toMatch(
-      /\.recipe-card-footer\s*\{[^}]*flex-wrap:\s*wrap/s,
     );
     expect(rig.doc.styleElements[0]?.textContent).toMatch(
       new RegExp(`\\[${RECIPES_ROUTE_DETAIL_ATTR}\\]\\s*\\{[^}]*min-width:\\s*0[^}]*max-width:\\s*100%`, 's'),
@@ -354,17 +353,13 @@ describe('R24 — Recipes route: list view', () => {
     rig.route.dispose();
   });
 
-  it('separates preview, full detail, and contextual Run on each card', async () => {
+  it('assigns detail and Run to the recipe row and Preview to its disclosure', async () => {
     const rig = mountRoute();
     await rig.route.whenLoaded();
 
     const html = shellHtml(rig.root);
-    const card = html.match(
-      new RegExp(`<div ${RECIPES_ROUTE_RECIPE_CARD_ATTR}="daily-brief"[^>]*>`),
-    )?.[0] ?? '';
-    expect(card).not.toContain('role="button"');
-    expect(card).toContain('role="group" tabindex="0"');
-    expect(card).toContain('Space to preview; Enter to open details.');
+    expect(html).toContain(`<li class="recipes-compact-row" ${RECIPES_ROUTE_RECIPE_CARD_ATTR}="daily-brief"`);
+    expect(html).toMatch(/<details class="recipes-row-menu"[^>]*>\s*<summary[^>]*>More<\/summary>\s*<button[^>]*preview-recipe/);
     expect(html).toContain('data-recued-recipes-action="preview-recipe"');
     expect(html).toContain('aria-label="Preview Daily brief"');
     expect(html).toContain(
@@ -539,23 +534,16 @@ describe('R24 — Recipes route: list view', () => {
     });
     await rig.route.whenLoaded();
 
-    // The pack chip exists and is keyed on the bundle's pack_ref.
-    expect(shellHtml(rig.root)).toContain('data-filter-value="recued-core.job-status-board"');
+    expect(shellHtml(rig.root)).toContain('<option value="recued-core.job-status-board">Job status board</option>');
 
-    clickRecipeAction(rig.root, 'filter-set', '', {
-      'data-filter-kind': 'pack',
-      'data-filter-value': 'recued-core.job-status-board',
-    });
+    changeRecipePackFilter(rig.root, 'recued-core.job-status-board');
     let html = shellHtml(rig.root);
     expect(html).toContain('list-job-board');
     expect(html).not.toContain('loose-brief');
 
     // Standalone must NOT claim a pack member — the one affirmatively false
     // reading of a missing `depends_on`.
-    clickRecipeAction(rig.root, 'filter-set', '', {
-      'data-filter-kind': 'pack',
-      'data-filter-value': '__standalone__',
-    });
+    changeRecipePackFilter(rig.root, '__standalone__');
     html = shellHtml(rig.root);
     expect(html).toContain('loose-brief');
     expect(html).not.toContain('list-job-board');
@@ -820,10 +808,7 @@ describe('R24 — Recipes route: list view', () => {
     });
     await first.route.whenLoaded();
 
-    clickRecipeAction(first.root, 'filter-set', '', {
-      'data-filter-kind': 'pack',
-      'data-filter-value': 'recued-core.job-status-board',
-    });
+    changeRecipePackFilter(first.root, 'recued-core.job-status-board');
     clickRecipeAction(first.root, 'recipe-page', '', { 'data-page': '2' });
     firstScroll.scrollTop = 620;
     firstScroll.scrollLeft = 7;
@@ -1361,6 +1346,46 @@ describe('R24 — Recipes route: list -> detail (delta 1)', () => {
     }));
     // Switching a recipe on is a dish, never the timer's own rpc.
     expect(autoRunUpdateCaller).not.toHaveBeenCalled();
+
+    rig.route.dispose();
+  });
+
+  it('D-410 slice 4a — Switch on for a recipe that declares an AI automation asks where its AI runs, with nothing chosen', async () => {
+    const dishesCreateCaller = vi.fn(async () => ({ dish: dishOf() }));
+    const aiAutomationModels = vi.fn(async () => [{
+      id: 'slot_1' as const, label: 'Your key: Fast · anthropic', goesTo: "Customers' emails go to anthropic, on your own key.",
+    }]);
+    const declaring = recipeDefinition('watch-mail', { auto_run: { interval_ms: 60_000 } });
+    const rig = mountRoute({
+      body: true,
+      initialRecipeId: 'watch-mail',
+      recipesListCaller: vi.fn<RecipesListCaller>(async () => ({
+        recipes: [recipeEntry('watch-mail', {
+          recipe: { ...declaring, metadata: { ...declaring.metadata, ai_automation: { version: 1 } } } as typeof declaring,
+        })],
+      })),
+      autoRunListCaller: vi.fn(async () => ({ entries: [] })),
+      dishesListCaller: vi.fn(async () => ({ dishes: [] })),
+      dishesCreateCaller,
+      dishesDefaultsCaller: vi.fn(async () => ({ config_overlay: {} })),
+      aiAutomationModels,
+    });
+    await rig.route.whenLoaded();
+
+    clickRunningAs(rig.root, 'switch-on', { recipe_id: 'watch-mail' });
+    const form = await vi.waitFor(() => {
+      const found = settingsForm(rig.doc);
+      expect(found).toBeDefined();
+      return found!;
+    });
+    expect(aiAutomationModels).toHaveBeenCalledTimes(1);
+    expect(form.innerHTML).toContain('Where its AI runs');
+    expect(form.innerHTML).toContain('<option value="" selected>Choose…</option>');
+    expect(form.innerHTML).toContain('<option value="slot_1">Your key: Fast · anthropic</option>');
+    // Nothing is chosen for the owner: confirming before choosing switches nothing on.
+    confirmForm(form);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(dishesCreateCaller).not.toHaveBeenCalled();
 
     rig.route.dispose();
   });

@@ -33,7 +33,8 @@ import {
   createPickerInjector,
   type PickerInjectorChromeApi,
 } from '../picker/picker-injector.js';
-import { bootBridgeServiceWorker } from './service-worker-bootstrap.js';
+import { bootBridgeServiceWorker, type BridgeServiceWorkerHandle } from './service-worker-bootstrap.js';
+import { wireNoteClipMenu, type NoteClipMenuApi } from './note-clip-menu.js';
 import { createSwMessageQueue } from './sw-message-queue.js';
 import { createSiteListMessageHandler } from '../site-list-mutations.js';
 import { wireToolbarIconToSidePanel } from './toolbar-icon.js';
@@ -201,7 +202,7 @@ const buildChromeBrowserApi = (): BridgeBrowserApi => {
     executeInDocument: executeInChromeDocument(c.scripting),
     // D-335 slice R — a tab's frames, for an inspection to name each from another site as a page.
     listFrames: listChromeFrames(c.scripting),
-    ...chromePageTabs(c.tabs, c.scripting),
+    ...chromePageTabs(c.tabs, c.scripting, undefined, c.runtime.onMessage),
     // D-335 slice H — screenshots: the tab is brought forward for the capture,
     // then the owner's tab is put back.
     pageCapture: chromePageCapture(c, executeInChromeDocument(c.scripting)),
@@ -290,6 +291,8 @@ const buildChromePickerApi = (): PickerInjectorChromeApi => {
 
 interface ChromeRuntimeBinding {
   runtime: {
+    lastError?: unknown;
+    onInstalled?: NoteClipMenuApi['runtime']['onInstalled'];
     getURL?(path: string): string;
     getPlatformInfo(): Promise<unknown>;
     getManifest?(): { version?: string };
@@ -306,6 +309,7 @@ interface ChromeRuntimeBinding {
           sendResponse: (response: unknown) => void,
         ) => boolean | undefined,
       ): void;
+      removeListener?(handler: (message: unknown, sender: unknown) => undefined): void;
     };
   };
   storage: {
@@ -330,16 +334,20 @@ interface ChromeRuntimeBinding {
       removeListener(handler: (alarm: { name: string }) => void): void;
     };
   };
+  contextMenus?: NoteClipMenuApi['contextMenus'];
   tabs: {
     // `{url}` for a notification's link; `{url, active: false}` for a page a
     // step opens (D-335 slice C), whose id `get` then follows until it loads.
-    create(opts: { url: string; active?: boolean }): Promise<{ id?: number }>;
+    create(opts: { url: string; active?: boolean; windowId?: number }): Promise<{ id?: number }>;
     // `windowId` and `active` for a screenshot (D-335 slice H), which brings a
     // background tab forward in its own window and then puts the owner's back.
     get(tabId: number): Promise<{ id?: number; status?: string; url?: string; windowId: number; active: boolean }>;
     remove(tabId: number): Promise<void>;
     onUpdated?: { addListener(handler: (tabId: number, changeInfo: { url?: string; status?: string }) => void): void };
-    onRemoved?: { addListener(handler: (tabId: number) => void): void };
+    onRemoved?: {
+      addListener(handler: (tabId: number) => void): void;
+      removeListener?(handler: (tabId: number) => void): void;
+    };
     onReplaced?: { addListener(handler: (addedTabId: number, removedTabId: number) => void): void };
     // `{url}` for the action executor's tab lookup; `{active, currentWindow}`
     // for the brick-3 picker injector's active-tab query; `{active, windowId,
@@ -452,7 +460,7 @@ wireKeepSignedIn((globalThis as { chrome?: KeepSignedInChrome }).chrome, () => b
  *  swallowed because there's no surface to report them on; a paired
  *  WS that can't connect will surface via the keepalive ticker's
  *  `runKeepaliveTick` reconnect attempts. */
-const bridgeServiceWorkerMain = async (): Promise<void> => {
+const bridgeServiceWorkerMain = async (): Promise<BridgeServiceWorkerHandle | undefined> => {
   const c = (globalThis as { chrome?: ChromeRuntimeBinding }).chrome;
   if (!c) {
     // No chrome.* — not a real SW context. Likely a test that
@@ -548,14 +556,22 @@ const bridgeServiceWorkerMain = async (): Promise<void> => {
             software_version: BRIDGE_VERSION,
             dom_readiness: true,
             horizontal_scroll: true,
+            scroll_positioning: true,
             generated_download_wait: true,
             double_click: true,
+            triple_click: true,
             point_click: true,
+            point_wheel: true,
+            modified_wheel: true,
             modified_click: true,
+            middle_click: true,
+            right_click: true,
+            modified_drag: true,
             file_drop: true,
             text_paste: true,
             guarded_links: true,
             wait_read: true,
+            controlled_region_read: true,
             structural_reads: true,
             // D-402 slice G — the row checked again at the step, and a selector that names several refused.
             row_checks: true,
@@ -565,6 +581,7 @@ const bridgeServiceWorkerMain = async (): Promise<void> => {
             long_waits: true,
             // 2026-11-20 — a read asked to settle waits for the page to stop changing (`page-settle.ts`).
             settled_reads: true,
+            settled_table_reads: true,
             // 2026-11-20 — and one asked to wait for a change waits for the page to change, then settle.
             settled_waits: true,
             chrome_version: detectChromeVersion(),
@@ -623,9 +640,28 @@ const bridgeServiceWorkerMain = async (): Promise<void> => {
   // `side-panel.fetch-status` for a paired bridge sees the live rpc
   // conn instead of an as-yet-null one.
   swMessageQueueHandle.proxy.drainQueuedMessages();
+  return boot;
 };
 
-void bridgeServiceWorkerMain().catch((err) => {
+const bridgeBoot = bridgeServiceWorkerMain();
+const noteClipMenus = chromeAtModuleLoad?.contextMenus;
+const onBridgeInstalled = chromeAtModuleLoad?.runtime.onInstalled;
+if (chromeAtModuleLoad && noteClipMenus && onBridgeInstalled) {
+  const c = chromeAtModuleLoad;
+  wireNoteClipMenu({
+    runtime: { onInstalled: onBridgeInstalled, get lastError() { return c.runtime.lastError; } },
+    contextMenus: noteClipMenus,
+    tabs: c.tabs,
+  }, bridgeBoot, message => {
+    void c.notifications.create('recued-note-clip-error', {
+      type: 'basic',
+      title: 'Save selection to Recued Notes',
+      message,
+      iconUrl: c.runtime.getURL?.(DEFAULT_NOTIFICATION_ICON_PATH) ?? DEFAULT_NOTIFICATION_ICON_PATH,
+    }).catch(() => { /* The owner may have disabled notifications. */ });
+  });
+}
+void bridgeBoot.catch((err) => {
   // Codex HIGH #10 fold — boot rejected mid-flight. Flush any message
   // queued during the SW cold-start window with a structured failure
   // response so the side panel surfaces user-actionable copy rather than

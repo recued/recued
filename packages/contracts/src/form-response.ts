@@ -71,6 +71,8 @@ export interface FormResponse extends CanonicalRecord {
   readonly values: Readonly<Record<string, unknown>>;
   /** Substrate-supplied visitor fields that are not part of `values`. */
   readonly visitor: FormResponseVisitor;
+  /** Revealed by the paired webclient's open-response RPC. */
+  readonly visitor_details?: import('./intake-details.js').IntakeDetailsNote | null;
   readonly submitted_at: number;
   readonly accepted_at: number;
   /** Last owner edit to values or visitor identity. Initially accepted_at. */
@@ -115,6 +117,10 @@ export interface FormResponseListQuery {
   readonly before?: FormResponseListCursor;
   readonly limit?: number;
   readonly lifecycle_states?: ReadonlyArray<FormResponseLifecycleState>;
+  /** Case-insensitive literal substring of the respondent email. */
+  readonly search_email?: string;
+  /** Include the form choices across all accepted responses, independent of the page and filters. */
+  readonly include_form_choices?: boolean;
 }
 
 export interface FormResponseListCursor {
@@ -165,12 +171,19 @@ export const FORM_RESPONSE_EVENT_ENTITY_TYPE = 'response' as const;
 export const FORM_RESPONSE_CREATED_EVENT_PATTERN =
   `data.${FORM_RESPONSE_EVENT_PLATFORM}.${FORM_RESPONSE_EVENT_SLUG}.${FORM_RESPONSE_EVENT_ENTITY_TYPE}.created` as const;
 
+export interface FormResponseFormChoice {
+  readonly form_definition_id: string;
+  readonly template_ref?: string;
+}
+
 /** Owner-facing Data browser list result. `next_cursor` is present only when
  *  another page exists; callers feed it back as `FormResponseListQuery.before`.
  *  Full answer values are fetched only when the owner opens a row. */
 export interface FormResponseListRpcResponse {
   readonly responses: ReadonlyArray<FormResponseListItem>;
   readonly next_cursor?: FormResponseListCursor;
+  /** Presence confirms that this server supports form choices and email search. */
+  readonly form_choices?: readonly FormResponseFormChoice[];
 }
 
 /** D-210 A.8 slice 2 — advance the owner-authored lifecycle.

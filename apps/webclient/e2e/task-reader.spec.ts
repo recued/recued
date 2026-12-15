@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { calendarTaskIdentity } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installTaskReaderFixture } from './helpers/task-reader-fixture.js';
 import { installTaskCalendarFixture } from './helpers/task-calendar-fixture.js';
@@ -35,6 +36,52 @@ test('opens a readable task without a draft and completes and reopens only its l
     await expect(reader(page).locator('[data-task-completion-status]')).toHaveText('Task reopened.');
     expect(f.writes).toEqual([{ method: 'work_entity.task.mark_done', args: { id: 'task-one', done: true } }, { method: 'work_entity.task.mark_done', args: { id: 'task-one', done: false } }]);
     expect(f.task().body).toContain('Bring the launch agenda.');
+  } finally { f.dispose(); }
+});
+
+test('the desktop task pane exposes the work and blocker before opening utility or date actions', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const f = await installTaskReaderFixture(page, { reminders: true, taskChecklists: true });
+  try {
+    f.update({ title: 'Send the revised launch plan', body: 'Send Riley the revised launch plan once the scope is confirmed.', blocks_task_ids: ['task-two'] });
+    f.updateTask('task-two', { title: 'Confirm launch scope' });
+    await f.rpc('work_entity.upsert', { kind: 'task', id: 'task-one', checklist_edit: {
+      expected_revision: 0, steps: [{ id: 'owners', label: 'Confirm the rollout owners' }],
+    } });
+    expect(f.task().checklist?.steps).toHaveLength(1);
+    const writes = f.writes.length;
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/task`);
+    await page.locator('.work-entity-list-row-button[data-kind="task"][data-entity-id="task-one"]').click();
+    const pane = page.getByRole('region', { name: 'Send the revised launch plan', exact: true });
+    const heading = pane.getByRole('heading', { name: 'Send the revised launch plan', exact: true });
+    const blocker = pane.locator('[data-task-dependency-summary]');
+    await expect(blocker).toHaveText('Waiting on 1 task');
+    await expect(blocker).toBeInViewport({ ratio: 1 });
+    await expect(pane.getByText('Send Riley the revised launch plan once the scope is confirmed.', { exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(pane.getByRole('checkbox', { name: 'Confirm the rollout owners', exact: true })).toBeInViewport();
+    await expect(pane.getByRole('button', { name: 'Complete', exact: true })).toBeInViewport();
+    await expect(pane.getByRole('button', { name: 'Close task', exact: true })).toHaveCount(1);
+
+    const tools = pane.getByText('Task tools', { exact: true });
+    const find = pane.getByRole('button', { name: 'Find in task', exact: true });
+    await expect(find).toBeHidden();
+    await heading.press('Control+f');
+    const search = pane.getByRole('searchbox', { name: 'Find in this task', exact: true });
+    await expect(search).toBeFocused();
+    await search.press('Escape');
+    await expect(tools).toBeFocused();
+    await tools.press('Enter');
+    await expect(pane.getByRole('button', { name: 'Copy task details', exact: true })).toBeVisible();
+    await expect(pane.getByRole('button', { name: 'Duplicate task', exact: true })).toBeVisible();
+    await tools.press('Enter');
+
+    const picker = pane.getByRole('button', { name: 'Pick due date', exact: true });
+    await expect(picker).toBeHidden();
+    await pane.getByText('Change due date', { exact: true }).press('Enter');
+    await picker.click();
+    await expect(editor(page)).toBeVisible();
+    await expect(editor(page).getByRole('textbox', { name: 'Title', exact: true })).toHaveValue('Send the revised launch plan');
+    expect(f.writes).toHaveLength(writes);
   } finally { f.dispose(); }
 });
 
@@ -263,8 +310,8 @@ test.describe('schedule calendar time for a task', () => {
   const form = (page: Page) => page.getByRole('region', { name: 'Time for task', exact: true });
   const recovery = (page: Page) => page.getByRole('region', { name: 'Unfinished calendar events', exact: true });
   const schedule = (page: Page) => reader(page).getByRole('button', { name: 'Schedule time', exact: true });
-  const bootCalendar = async (page: Page, prepare?: (f: Awaited<ReturnType<typeof installTaskCalendarFixture>>) => void) => {
-    const f = await installTaskCalendarFixture(page);
+  const bootCalendar = async (page: Page, prepare?: (f: Awaited<ReturnType<typeof installTaskCalendarFixture>>) => void, options?: { local: true }) => {
+    const f = await installTaskCalendarFixture(page, options);
     try {
       prepare?.(f);
       await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple&token=not-for-notes#data/task/task-one`);
@@ -302,11 +349,47 @@ test.describe('schedule calendar time for a task', () => {
       await expect(page.locator('.calendar-event')).toContainText(before.title);
       expect(f.calendar.requests).toHaveLength(1); expect(f.calendar.providerCalls()).toBe(1);
       expect(f.calendar.requests[0]).toMatchObject({ summary: before.title, description: 'Task: ' + sourceUrl(),
+        task: calendarTaskIdentity(before),
         start_at: Date.parse('2026-11-02T17:00Z'), end_at: Date.parse('2026-11-02T18:00Z'), timezone: 'America/Los_Angeles' });
-      for (const key of ['task', 'origin', 'due_at', 'done', 'guests', 'assigned_contact_id']) expect(f.calendar.requests[0]).not.toHaveProperty(key);
+      for (const key of ['origin', 'due_at', 'done', 'guests', 'assigned_contact_id']) expect(f.calendar.requests[0]).not.toHaveProperty(key);
       const back = page.getByRole('link', { name: 'Back to task', exact: true }); await expect(back).toHaveAttribute('href', '#data/task/task-one');
       await back.click(); await expect(reader(page).getByRole('heading', { name: before.title, exact: true })).toBeVisible();
       expect(f.task.task()).toEqual(before); expect(f.task.writes).toEqual([]);
+    } finally { await f.dispose(); }
+  });
+
+  test('shows a block after reload and follows rescheduling of the same event', async ({ page }) => {
+    const f = await bootCalendar(page, undefined, { local: true });
+    const scheduled = reader(page).getByRole('region', { name: 'Scheduled time', exact: true });
+    const event = page.locator('.calendar-event');
+    try {
+      const before = f.task.task();
+      await schedule(page).click();
+      await form(page).getByLabel('Starts', { exact: true }).fill('2026-11-02T09:00');
+      await form(page).getByLabel('Ends', { exact: true }).fill('2026-11-02T09:45');
+      await form(page).getByRole('button', { name: 'Create event', exact: true }).click();
+      await expect(event.getByRole('button', { name: 'Edit event', exact: true })).toBeVisible();
+      const eventHash = new URL(page.url()).hash;
+      await page.getByRole('link', { name: 'Back to task', exact: true }).click();
+      await expect(scheduled).toContainText('9:45');
+      await reload(page);
+      await scheduled.getByRole('button', { name: before.title, exact: true }).click();
+      await expect.poll(() => new URL(page.url()).hash).toBe(eventHash);
+      await event.getByRole('button', { name: 'Edit event', exact: true }).click();
+      await event.locator('[data-calendar-event-field="start"]').fill('2026-11-02T14:15');
+      await event.locator('[data-calendar-event-field="end"]').fill('2026-11-02T15:00');
+      await event.locator('[data-calendar-event-field="description"]').fill('Agenda for the moved block');
+      await event.getByRole('button', { name: 'Save changes', exact: true }).click();
+      await expect(event).toContainText('Event saved.');
+      await page.goBack();
+      await expect(scheduled).toContainText('2:15');
+      await expect(scheduled).toContainText('3:00');
+      await scheduled.getByRole('button', { name: before.title, exact: true }).click();
+      await expect.poll(() => new URL(page.url()).hash).toBe(eventHash);
+      await expect(event).toContainText('Agenda for the moved block');
+      expect(f.task.task()).toEqual(before);
+      expect(f.task.writes).toEqual([]);
+      expect(f.calendar.records()).toHaveLength(1);
     } finally { await f.dispose(); }
   });
 
@@ -431,5 +514,58 @@ test('clearing the assigned-contact picker removes the native task assignment an
     await reader(page).getByRole('button', { name: 'Edit', exact: true }).click();
     if (await details.isVisible()) await details.click(); await expect(picker.getByRole('combobox')).toHaveValue('');
     await page.screenshot({ path: info.outputPath('task-unassigned-phone.png'), fullPage: true });
+  } finally { f.dispose(); }
+});
+
+
+test('reviews a pending Todoist title, requires a fresh comparison, and reopens the same task for editing', async ({ page }) => {
+  const f = await installTaskReaderFixture(page, { taskPendingTitleReview: true });
+  const id = 'todoist-pending-title';
+  const sourceId = 'todoist.work.task';
+  f.registerSource(sourceId, 'task', true, 'connection');
+  f.seedTask(id, { title: 'Saved in Recued <local>', source_id: sourceId, source_record_id: 'provider-task',
+    connection_id: 'work', body: 'Local task notes.' });
+  f.taskPending(id, { staged_at: Date.parse('2026-10-31T18:00:00Z'), operation: 'update', dirty_fields: ['title'], state: 'pending' });
+  let todoistTitle = 'Current in Todoist <remote>';
+  let revision = 'a'.repeat(64);
+  const attempts: unknown[] = [];
+  f.fixtureCaller((method, args) => {
+    if (method === 'work_entity.task.pending_title.review') return { result: {
+      recued_title: f.task(id).title, todoist_title: todoistTitle, expected_revision: revision,
+    } };
+    if (method === 'work_entity.task.pending_title.use_source') {
+      attempts.push(args);
+      if (args.expected_revision !== revision) return { error: { code: 'resource_changed', message: 'The title changed.' } };
+      f.updateTask(id, { title: todoistTitle });
+      f.taskPending(id);
+      return { result: { entity: { _kind: 'task', ...f.task(id) } } };
+    }
+    return undefined;
+  });
+  try {
+    const address = '#data/task/' + id;
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple${address}`);
+    const review = reader(page).getByRole('button', { name: 'Review pending edit', exact: true });
+    await review.click();
+    const dialog = page.getByRole('dialog', { name: 'Review pending title edit', exact: true });
+    await expect(dialog).toContainText('Saved in Recued <local>');
+    await expect(dialog).toContainText(todoistTitle);
+    const useSource = dialog.getByRole('button', { name: 'Use Todoist’s version', exact: true });
+    todoistTitle = 'Newer title from Todoist'; revision = 'b'.repeat(64);
+    await useSource.click();
+    await expect(dialog.getByRole('alert')).toContainText('Review both titles again.');
+    expect(f.task(id).title).toBe('Saved in Recued <local>');
+    await dialog.getByRole('button', { name: 'Review again', exact: true }).click();
+    await expect(dialog).toContainText(todoistTitle);
+    await useSource.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(reader(page).getByRole('heading', { name: todoistTitle, exact: true })).toBeVisible();
+    await expect(reader(page).getByText('Todoist title accepted.', { exact: true })).toBeFocused();
+    await expect.poll(() => new URL(page.url()).hash).toBe(address);
+    await expect(review).toHaveCount(0);
+    await reader(page).getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(editor(page).getByLabel('Title')).toHaveValue(todoistTitle);
+    expect(attempts).toEqual(['a', 'b'].map(value => ({ task_id: id, expected_revision: value.repeat(64) })));
+    expect(f.task(id)).toMatchObject({ source_record_id: 'provider-task', body: 'Local task notes.' });
   } finally { f.dispose(); }
 });

@@ -31,6 +31,7 @@ import { createBackupWatchdog } from './backup-watchdog.js';
 import { createServerBackupHealthSource } from './server-backup-health.js';
 import { createBackupIntegrity } from './backup-integrity.js';
 import { createRestoreDrills } from './restore-drills.js';
+import { createArchiveNoteRecovery } from './archive-note-recovery.js';
 import type Database from 'better-sqlite3';
 import { FTS_KEY_MAP_SUFFIX } from '@recued/fts';
 import {
@@ -1194,6 +1195,8 @@ export const composeArchiveRpcDeps = (
     canRun: () => lifecycle.machine.state === 'running', now: opts.now });
   const restoreDrills = createRestoreDrills({ dbPath: opts.dbPath, remoteBackups, gate: operationGate, serverVersion: opts.serverVersion,
     canRun: () => lifecycle.machine.state === 'running', now: opts.now });
+  const noteRecovery = createArchiveNoteRecovery({ dataPath, gate: operationGate, serverVersion: opts.serverVersion,
+    canRun: () => lifecycle.machine.state === 'running', now: opts.now });
   const backupHealth = createBackupHealth({ dbPath: opts.dbPath, schedule: () => unattendedBackups.status(),
     notify: opts.notifyBackupFailure ?? (async () => false), canRun: () => lifecycle.machine.state === 'running', now: opts.now });
   const backupIntegrity = createBackupIntegrity({ dbPath: opts.dbPath, schedule: () => unattendedBackups.status(), remoteBackups,
@@ -1203,7 +1206,7 @@ export const composeArchiveRpcDeps = (
     getEncryptionKey: () => opts.getKeys?.()?.keyProvider('archive-backup')() ?? null,
     readEvidence: (fresh = false) => evidence(fresh), canRun: () => lifecycle.machine.state === 'running', now: opts.now });
   return {
-    runtime, remoteBackups, operationGate, unattendedBackups, restoreDrills, backupHealth, backupIntegrity, backupWatchdog,
+    runtime, remoteBackups, operationGate, unattendedBackups, restoreDrills, noteRecovery, backupHealth, backupIntegrity, backupWatchdog,
     dataPath,
     now: opts.now,
     ...(opts.auditLog ? { auditLog: opts.auditLog } : {}),

@@ -1,4 +1,4 @@
-import type { QuoteSignoffSummary, ServerRecipeListEntry } from '@recued/contracts';
+import type { QuoteSignoffFollowUp, QuoteSignoffSummary, ServerRecipeListEntry } from '@recued/contracts';
 import { RunModal } from '@recued/ui-shared';
 import { wireRunModal } from '../shell/run-modal.js';
 
@@ -8,7 +8,10 @@ export interface QuoteSignoffPaymentOptions {
   serverTimeZone?: () => string | undefined;
 }
 
-export const canRecordSignoffPayment = (offer: QuoteSignoffSummary): boolean =>
+type InvoicePaymentTarget = Pick<QuoteSignoffSummary, 'invoice_id' | 'invoice_ref' | 'currency' | 'amount' | 'state'>
+  & { follow_up?: Pick<QuoteSignoffFollowUp, 'invoice'> };
+
+export const canRecordSignoffPayment = (offer: InvoicePaymentTarget): boolean =>
   offer.state === 'released' && !!offer.invoice_id
   && offer.follow_up?.invoice.availability === 'current'
   && offer.follow_up.invoice.status === 'open';
@@ -18,7 +21,8 @@ export const canRecordSignoffPayment = (offer: QuoteSignoffSummary): boolean =>
 export const createQuoteSignoffPayment = (opts: QuoteSignoffPaymentOptions & {
   document: Document;
   host: HTMLElement;
-  readOffer: (id: string) => Promise<QuoteSignoffSummary | undefined>;
+  readOffer: (id: string) => Promise<InvoicePaymentTarget | undefined>;
+  readStage?: (id: string) => Promise<InvoicePaymentTarget>;
   onChanged: () => void;
   onMessage: (message: string) => void;
 }) => {
@@ -33,7 +37,8 @@ export const createQuoteSignoffPayment = (opts: QuoteSignoffPaymentOptions & {
       invoice_ref: offer.invoice_ref, currency: offer.currency, amount: offer.amount,
     };
     const readCurrent = async (): Promise<void> => {
-      const fresh = await opts.readOffer(target.signoff_id);
+      const fresh = offer.billing_stage && opts.readStage
+        ? await opts.readStage(target.signoff_id) : await opts.readOffer(target.signoff_id);
       if (disposed) throw new Error('This payment view has closed.');
       if (!fresh || !canRecordSignoffPayment(fresh)
         || fresh.invoice_id !== target.invoice_id || fresh.invoice_ref !== target.invoice_ref

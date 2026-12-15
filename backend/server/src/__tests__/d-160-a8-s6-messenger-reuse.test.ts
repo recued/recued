@@ -21,9 +21,9 @@
  *       `emit` + the channel's token-drop mean NO `chat.*` events leak to the
  *       D-121 bus;
  *    4. PII boundary (Codex review fold): the pii-protect bookend EXECUTES on
- *       a messenger turn but DECIDES inactive — D-163 `owns_llm_egress`
- *       classifies a `messenger-*` surface as external-egress — vs `active`
- *       on chat;
+ *       a messenger turn and, since D-412 slice 2, DECIDES active there as on
+ *       chat (it decided inactive until then: a `messenger-*` surface was
+ *       classed external-egress, and its model calls carried real values);
  *    5. robustness — a messenger turn with no chat session defaults to local
  *       and still delivers (never throws on a missing session, unlike chat).
  *
@@ -490,10 +490,10 @@ describe('D-265 — Messenger publishes the retained transcript to webclients', 
   });
 });
 
-describe('D-160 A.8 step 6 — PII boundary (D-163 owns_llm_egress, external-egress)', () => {
+describe('D-160 A.8 step 6 — PII boundary (D-163 owns_llm_egress; D-412 slice 2)', () => {
   // The pii-protect bookend runs over the SAME registry on every surface; its
   // plan's `active` flag is surface-driven: `chat` owns the LLM↔user boundary
-  // (alias), a `messenger-*` surface is external-egress (pass real values).
+  // (alias), and since D-412 slice 2 every `messenger-*` surface does too.
   // This pins the documented step-6 boundary at the unit the chat lane owns —
   // `createChatStreamMiddlewares` + the surface flow through `runStream` —
   // without depending on the real nested AI-packet path.
@@ -536,9 +536,11 @@ describe('D-160 A.8 step 6 — PII boundary (D-163 owns_llm_egress, external-egr
     expect(plan?.active).toBe(true);
   });
 
-  it('is inactive on a messenger surface (external-egress — real values pass)', async () => {
+  // D-412 slice 2 (the owner, 2026-12-01: "every turn") — was "inactive on a messenger surface (external-egress — real
+  //   values pass)".
+  it('is active on a messenger surface (Recued builds the request and writes the reply it sends)', async () => {
     const plan = await planForSurface('messenger-slack');
-    expect(plan?.active).toBe(false);
+    expect(plan?.active).toBe(true);
   });
 });
 

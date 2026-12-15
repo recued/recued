@@ -189,6 +189,25 @@ describe('tier1CallDetails — a held call\'s arguments as its approval lists th
       .toEqual({ args: { Event: 'e1', summary: 'Dentist' }, labels: { Event: { e1: 'Dentist, 10:00' } } });
   });
 
+  // 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat?") — a pursuit's Days of
+  //   week in words, under Yours's name for them, not the list of names the call carries ("Days: 2: Sat, Sun").
+  it('shows a pursuit\'s Days of week in words: a run of three or more, the week read round, the rest one by one', () => {
+    const days = (list: unknown, tool = 'work.update') => tier1CallDetails(tool, { kind: 'asset', id: 'p1', days: list }).args;
+    expect(days(['sat', 'sun'])).toEqual({ Thing: 'p1', 'Days of week': 'Sat, Sun' });
+    expect(days(['mon', 'tue', 'wed', 'thu', 'fri'])).toEqual({ Thing: 'p1', 'Days of week': 'Mon–Fri' });
+    expect(days(['sun', 'mon', 'tue', 'wed', 'thu'])['Days of week']).toBe('Sun–Thu');
+    expect(days(['fri', 'sat'])['Days of week']).toBe('Fri, Sat');
+    expect(days(['mon', 'wed', 'fri'])['Days of week']).toBe('Mon, Wed, Fri');
+    expect(days(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'])['Days of week']).toBe('Every day');
+    expect(tier1CallDetails('work.create', { kind: 'asset', type: 'pursuit', title: 'Long run', days: ['sat'] }).args)
+      .toEqual({ type: 'pursuit', title: 'Long run', 'Days of week': 'Sat' });
+    // One that is not a set of days keeps its row as the call has it, so nothing it carries is hidden.
+    expect(days(['sat', 'sat'])).toEqual({ Thing: 'p1', days: ['sat', 'sat'] });
+    expect(days(['weekend'])).toEqual({ Thing: 'p1', days: ['weekend'] });
+    // Another kind's `days` is its own.
+    expect(tier1CallDetails('work.update', { kind: 'task', id: 't1', days: ['sat'] }).args).toEqual({ Task: 't1', days: ['sat'] });
+  });
+
   it('leaves what it cannot name as the call has it', () => {
     // A kind no title names keeps its row.
     expect(tier1CallDetails('work.update', { kind: 'invoice', id: 'b1' })).toEqual({ args: { kind: 'invoice', id: 'b1' } });

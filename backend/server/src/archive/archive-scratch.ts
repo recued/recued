@@ -89,12 +89,13 @@ export const egressBlobScratchPath = (dataPath: string): string =>
 /** ⚠ Every prefix a writer in this module mints must appear here, or the boot
  *  sweep silently walks past that writer's stranded plaintext. */
 const isArchiveScratchName = (name: string): boolean =>
-  name.endsWith(BLOB_SCRATCH_SUFFIX)
+  (name.startsWith(PREVIEW_DB_SCRATCH_PREFIX) && /\.tmp-(?:wal|shm)$/u.test(name))
+  || (name.endsWith(BLOB_SCRATCH_SUFFIX)
   && (name.startsWith(EXPORT_BLOB_SCRATCH_PREFIX)
     || name.startsWith(RESTORE_BLOB_SCRATCH_PREFIX)
     || name.startsWith(EXPORT_DB_SCRATCH_PREFIX)
     || name.startsWith(PREVIEW_DB_SCRATCH_PREFIX)
-    || name.startsWith(EGRESS_BLOB_SCRATCH_PREFIX));
+    || name.startsWith(EGRESS_BLOB_SCRATCH_PREFIX)));
 
 /** Remove every stranded archive/egress scratch file in `dataPath`, returning
  *  how many went. Unconditional rather than age-gated: the caller runs it at

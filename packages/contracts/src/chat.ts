@@ -48,6 +48,7 @@ const SITUATION_CHAT_QUERY_SCHEMA = { ...SITUATION_QUERY_SCHEMA, properties: { .
   close: { type: 'boolean', description: 'With one day as `time`: the user wants to close that day. Adds the evening\'s pursuits and `how_to_close`.' } } } as const;
 import { ASSET_SEARCH_TERMS } from './asset-search-terms.js';
 import { MEMORY_RELATION_GROUPS, type MemorySaveConflict } from './memory-relations.js';
+import { PURSUIT_DAYS, PURSUIT_HOW_OFTEN_CHOICES } from './yours.js';
 
 // ────────────────────────────────────────────────────────────────
 // D-137 § A.1.1 — InternalToolRegistry: tier discriminator + closed
@@ -169,6 +170,15 @@ export const TIER1_TOOL_NAMES: ReadonlyArray<Tier1ToolName> = [
   'schedule.resume',
   'schedule.remove',
 ] as const;
+
+/** D-410 slice 4a — why an AI automation withdrew a held write before anyone answered it (§7; ruling 15): the owner
+ *  answered in the case's thread themselves, or took the case over. Slice 10 — or the customer wrote again before a
+ *  reply waiting for its time went (`newer_message`, §4.1), and their newer message is read instead. Nothing ran, and
+ *  no one said no. Not `replaced`: that is a newer version of the same call (D-343, a card's own `replaced`). */
+export const CHAT_PLAN_WITHDRAWALS = ['owner_answered', 'taken_over', 'newer_message'] as const;
+export type ChatPlanWithdrawal = typeof CHAT_PLAN_WITHDRAWALS[number];
+export const isChatPlanWithdrawal = (value: unknown): value is ChatPlanWithdrawal =>
+  typeof value === 'string' && (CHAT_PLAN_WITHDRAWALS as readonly string[]).includes(value);
 
 export const TIER1_TOOL_NAME_SET: ReadonlySet<Tier1ToolName> =
   new Set(TIER1_TOOL_NAMES);
@@ -610,6 +620,10 @@ export interface ChatDispatchContext {
    *  An asset reading it writes is then the owner's own sample, at their rank (their
    *  ruling of 2026-10-25). Absent, a write keeps the AI's own rank. */
   owner_approved?: true;
+  /** D-410 slice 10 — set by the server, never from a caller: inside an AI automation, this call runs because its cell
+   *  let it go (an Auto cell, or a rule it learned), so no person read it first (§5). A send it makes is marked
+   *  automatic. Absent: the owner answered its ask, or it is no automation's. */
+  ai_automation_unreviewed?: true;
   /** D-336 slice E — set by the server, never from a caller: the arguments the owner changed
    *  on this call's card before approving it (`Checkpoint.arg_overrides`). What they hold is
    *  the owner's own, read by the owner's rules: `memory.write`'s `claim` is then a claim as
@@ -718,7 +732,11 @@ export interface ChatRunFailure {
 /** A model-facing successful projection for work queued behind a gate and
  * therefore not executed in this dispatch. */
 export interface ChatRunHeld {
-  readonly kind: 'approval' | 'container_pick' | 'create_plan';
+  /** D-410 ruling 22 — `colleague`: held for a colleague's yes (one of the owner's checks), never the owner's: no ask
+   *  of the owner's waits on it, and their answer continues it. */
+  readonly kind: 'approval' | 'container_pick' | 'create_plan' | 'colleague';
+  /** D-410 ruling 22 — with `colleague`: the owner's check that asked them ("The boss's yes"). */
+  readonly colleague?: string;
   /** D-177 §N.15.9 — an approval its round keeps for the round's end, asked once with the round's
    *  other held calls of its op (Q7): the round raises it, waits on it and settles it, so the call
    *  neither waits alone nor is noted as waiting before then. */
@@ -760,6 +778,11 @@ export type ChatDispatchResult =
       /** D-329 — the approval card the call waits on (`ChatToolCall.awaiting_plan_id`), so its
        *  line follows the card. The model reads `detail` only. */
       awaiting_plan_id?: string;
+      /** D-410 slice 10 — held for its time by its AI automation's Notify first (§4.1): nobody is
+       *  asked to approve it, and it goes unless the owner stops it, which the turn's own reply says
+       *  (`heldRoundReply`). Its `reason` stays `awaiting_approval`, since it waits as a held call
+       *  does. The model reads `detail` only. */
+      held_for_its_time?: true;
       /** Present when the failed/cancelled dispatch still wrote a durable run
        * that the executing host can open in Logs. */
       run_id?: string;
@@ -1286,14 +1309,28 @@ export interface ChatSession {
 export interface ChatBranchOrigin {
   session_id: string;
   message_id: string;
+  /** A question branch starts before its anchor. Omission preserves answer branches. */
+  kind?: 'question';
 }
+
+/** Older owner messages predate the execution-source stamp. */
+export const isOwnerQuestionSource = (source?: ExecutionSource): boolean => source === undefined
+  || ((source.channel === 'chat' || source.channel === 'user') && source.actor === 'user_self' && source.contract_id === undefined);
 
 export interface ChatSessionBranchRequest extends ChatBranchOrigin {
   creation_id: string;
 }
 
+export interface ChatQuestionRevisionDraft {
+  content: string;
+  attachments: ChatMessageAttachment[];
+  unavailable_attachments?: number;
+  read_only?: true;
+}
+
 export interface ChatSessionBranchResult {
   session_id: string;
+  question_draft?: ChatQuestionRevisionDraft;
 }
 
 /** § Contract Tightening — chat message storage row. One row per turn
@@ -1803,6 +1840,8 @@ export interface ChatMessage {
   session_id: string;
   role: ChatMessageRole;
   content: string;
+  /** An owner message sent with the read-only tool restriction. */
+  read_only?: true;
   /** Picker target the turn was sent under. Snapshots the session's
    *  `picker_state.current` at send time. */
   target_server: ChatPickerTarget;
@@ -1885,20 +1924,48 @@ export interface ChatMessage {
   ts: number;
 }
 
-/** One model-bound prompt actually sent to the LLM for an assistant turn —
- *  the "what we sent" egress-history record. `prompt` is the ALIASED packet
- *  (PII already substituted), exactly as it crossed to the model. A turn's
- *  tool loop reinvokes, so one assistant message has one packet per AI call,
- *  ordered by `call_index`. Stored encrypted at rest, read lazily by the
- *  transparency expander — never inlined into the message list. */
-export interface ChatEgressPacket {
-  /** 0-based index of the AI call within the turn. */
+/** Metadata for one retained, completed model call in a Chat answer. */
+export interface ChatEgressCall {
   call_index: number;
-  /** The aliased, model-bound prompt as sent. */
-  prompt: string;
-  /** Resolved model id the packet went to. */
+  /** Legacy rows have a turn-level label. Provider presence marks per-call attribution. */
   model_id: string;
+  provider?: string;
+  answered_model_id?: string;
   ts: number;
+}
+
+export interface ChatEgressPacket extends ChatEgressCall {
+  /** Captured Chat input after aliasing, before provider-specific formatting. */
+  prompt: string;
+}
+
+export interface ChatEgressTarget {
+  session_id: string;
+  message_id: string;
+}
+
+export interface ChatEgressReadRequest extends ChatEgressTarget {
+  /** Omit for the existing whole-history read. Select a call for a bounded text page. */
+  call_index?: number;
+  offset?: number;
+}
+
+export interface ChatEgressListResult {
+  calls: ChatEgressCall[];
+}
+
+export interface ChatEgressInputSummary {
+  earlier_messages: number;
+  tool_entries: number;
+  recalled_entries: number;
+  prefetched_entries: number;
+}
+
+export interface ChatEgressReadResult {
+  packets: ChatEgressPacket[];
+  /** UTF-16 offset for the next text page of the selected call. */
+  next_offset?: number;
+  summary?: ChatEgressInputSummary;
 }
 
 /** Compact summary shape returned by `chat.sessions.list`. Avoids
@@ -1916,12 +1983,18 @@ export interface ChatSessionListRequest {
 }
 export interface ChatSessionListResult {
   sessions: ChatSessionSummary[];
+  read_only_send_available?: true;
   busy_session_ids?: readonly string[];
   messenger_status_available?: boolean;
   messenger_status_refresh_available?: boolean;
   history_filters_available?: boolean;
   history_paging_available?: boolean;
   history_refresh_available?: boolean;
+  /** D-410 slice 4b — this server filters by AI automation and by "handed over to you", and marks each case's Chat
+   *  (`ai_case`). Absent: an older server, which would ignore those filters, so the app offers none. */
+  ai_case_filters_available?: true;
+  /** D-410 slice 4b — the AI automations with cases here, by name, for the filter; any page carries them all. */
+  ai_automations?: readonly ChatSessionAiAutomation[];
   next_cursor?: ChatSessionListCursor;
   has_saved_chats?: boolean;
   has_sessions?: boolean;
@@ -1929,9 +2002,25 @@ export interface ChatSessionListResult {
   filter_membership?: string;
 }
 
+/** D-410 slice 4b — a Chat that is an AI automation's case: whose it is, and whether the owner holds it. */
+export interface ChatSessionAiCase {
+  automation_id: string;
+  handed_over: boolean;
+  /** Owner's history only. The case title sent to a model stays anonymous. */
+  comment?: { author: string; status: string };
+}
+/** D-410 slice 4b — an AI automation the Chat list can filter by. */
+export interface ChatSessionAiAutomation {
+  automation_id: string;
+  /** Its dish's name, or its recipe's. Absent: neither could be read. */
+  name?: string;
+}
+
 export interface ChatSessionSummary {
   id: string;
   title?: string;
+  /** D-410 slice 4b — set when this Chat is an AI automation's case (a server with `ai_case_filters_available`). */
+  ai_case?: ChatSessionAiCase;
   /** Optional on older servers; identity survives a user-renamed title. */
   messenger?: import('./chat-delivery.js').ChatMessengerSessionStatus;
   created_at: number;
@@ -1980,17 +2069,20 @@ export type ChatRpcMethod =
   | 'chat.sessions.list'
   | 'chat.messages.search'
   | 'chat.session.get'
+  | 'chat.session.changes'
   | 'chat.session.create'
   | 'chat.session.branch'
   | 'chat.session.rename'
   | 'chat.session.delete'
   | 'chat.session.export'
+  | 'chat.egress.list'
   | 'chat.egress.get'
   | 'chat.deliveries.list'
   | 'chat.delivery.retry'
   | 'chat.delivery.skip'
   | 'chat.messenger.connect'
   | 'chat.messenger.status'
+  | 'chat.schedule.event_follow_up'
   | 'chat.schedules.list'
   | 'chat.schedule.create'
   | 'chat.schedule.update'
@@ -2008,10 +2100,15 @@ export type ChatRpcMethod =
   | 'chat.schedule.skip_next'
   | 'chat.schedule.undo_skip'
   | 'chat.turns.list'
+  | 'chat.draft.get'
+  | 'chat.draft.save'
+  | 'chat.draft.discard'
   | 'chat.turn.withdraw'
   | 'chat.turn.cancel'
   | 'chat.turn.retry'
   | 'chat.send'
+  | 'chat.send_read_only'
+  | 'chat.send_revision'
   /** Persist the owner's explicit closure of one completed, grounded safe
    * check. It cannot approve, execute, or retry an action. */
   | 'chat.data_diagnosis.resolve'
@@ -2021,6 +2118,7 @@ export type ChatRpcMethod =
   | 'chat.plans.pending.list'
   | 'chat.plan.approve'
   | 'chat.plan.cancel'
+  | 'chat.plan.request_revision'
   /** Owner-only explicit outcome feedback. The server resolves the named turn
    * to a durable span; callers cannot name or steer a stored case. */
   | 'chat.execution.feedback'
@@ -2145,14 +2243,17 @@ export const CHAT_RPC_METHODS: ReadonlyArray<ChatRpcMethod> = [
   'chat.sessions.list',
   'chat.messages.search',
   'chat.session.get',
+  'chat.session.changes',
   'chat.session.create',
   'chat.session.branch',
   'chat.session.rename',
   'chat.session.delete',
   'chat.session.export',
+  'chat.egress.list',
   'chat.egress.get',
   'chat.deliveries.list', 'chat.delivery.retry', 'chat.delivery.skip', 'chat.messenger.connect',
   'chat.messenger.status',
+  'chat.schedule.event_follow_up',
   'chat.schedules.list',
   'chat.schedule.create',
   'chat.schedule.update',
@@ -2170,14 +2271,20 @@ export const CHAT_RPC_METHODS: ReadonlyArray<ChatRpcMethod> = [
   'chat.schedule.skip_next',
   'chat.schedule.undo_skip',
   'chat.turns.list',
+  'chat.draft.get',
+  'chat.draft.save',
+  'chat.draft.discard',
   'chat.turn.withdraw',
   'chat.turn.cancel',
   'chat.turn.retry',
   'chat.send',
+  'chat.send_read_only',
+  'chat.send_revision',
   'chat.data_diagnosis.resolve',
   'chat.plans.pending.list',
   'chat.plan.approve',
   'chat.plan.cancel',
+  'chat.plan.request_revision',
   'chat.execution.feedback',
   'chat.execution.feedback.retract',
   'chat.execution.diagnostics',
@@ -2394,6 +2501,28 @@ export interface ChatSessionGetRequest {
   around_message_id?: string;
 }
 
+export interface ChatSessionChangeCursor { at: number; id: string }
+
+export interface ChatSessionChangesRequest {
+  session_id: string;
+  before?: ChatSessionChangeCursor;
+}
+
+export interface ChatSessionChange {
+  target: { kind: 'plan'; id: string; message_id?: string } | { kind: 'call'; id: string; message_id: string };
+  kind: 'records' | 'local_calendar';
+  state: 'confirmed' | 'awaiting_approval' | 'approved' | 'running' | 'waiting' | 'unconfirmed' | 'failed' | 'cancelled';
+  at: number;
+  label?: string;
+  committed_at?: number;
+}
+
+export interface ChatSessionChangesResult {
+  session_id: string;
+  changes: ChatSessionChange[];
+  next?: ChatSessionChangeCursor;
+}
+
 export type ChatSessionChangedField =
   | 'picker'
   | 'model_pref'
@@ -2408,6 +2537,7 @@ export type ChatSessionChangedField =
   | 'busy'
   | 'attachments'
   | 'queue'
+  | 'composer_draft'
   | 'message'
   | 'delivery';
 
@@ -2419,7 +2549,7 @@ export const CHAT_SESSION_CHANGED_FIELDS: ReadonlyArray<ChatSessionChangedField>
   'tool_call',
   'busy',
   'attachments',
-  'queue', 'message', 'delivery',
+  'queue', 'composer_draft', 'message', 'delivery',
 ] as const;
 
 export const CHAT_SESSION_CHANGED_FIELD_SET: ReadonlySet<ChatSessionChangedField> =
@@ -2568,6 +2698,36 @@ const ASSET_KEYWORD_ARG_SCHEMA = {
     { type: 'null' },
   ],
 };
+/** 2026-12-01 (the owner: "can pursuits be created via chat? if it can then the how often should be able to change") —
+ *  a pursuit's How often (`settings.how_often`), which the chat sets as Yours does, only on the owner's own yes, when it
+ *  creates one (`work.create`) or after (`work.update`). ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+// 2026-12-08 (D-342 §50; the owner: "go with the chat slice") — or `off`: never, the pursuit kept (§47).
+const PURSUIT_HOW_OFTEN_ARG = 'Pursuits only — how often Recued brings it up, in the morning suggestions and in the evening: `daily`, `weekly` or '
+  + '`monthly`, or `off` for never while the pursuit is kept. Set it when the user says how often they want it ("only ask me about Spanish once '
+  + 'a week" is `weekly`, "stop suggesting piano" is `off`); one day they skip is not How often, and a stop until a day ("until January", '
+  + '"for two weeks") is not Off but a no with that day, `episode.record`\'s `until`. Left unset, it is weekly.';
+/** 2026-12-02 (the owner: "go ahead with all those still open items") — a pursuit's Ask me in the evening (`settings.evening`),
+ *  set from the chat as How often is, on the owner's own yes. ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+/** 2026-12-08 (D-342 §50) — a pursuit's Milestone ideas (`settings.milestone_ideas`, §47), set from the chat as Ask me in the
+ *  evening is, on the owner's own yes. ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const PURSUIT_MILESTONE_IDEAS_ARG = 'Pursuits only — Milestone ideas: `false` stops the milestones the morning suggests looking into for it, once a '
+  + 'season (such as an exam by a date), `true` brings them back. Set it when the user asks for no more milestone ideas for it, or for them again.';
+/** 2026-12-11 (D-342 §52; the owner: "yes do the pause lift") — a pause (`episode.record`'s `until`) ended before its day, on
+ *  the owner's own yes. ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const PURSUIT_END_PAUSE_ARG = 'Pursuits only — `true` brings back now a pursuit the user paused with a no until a day (`episode.record`\'s '
+  + '`until`), when they say they are back before that day ("I\'m done moving, you can suggest Spanish again"): from then on it comes '
+  + 'up as its How often says. It records no session: record one only when they say they did one.';
+const PURSUIT_EVENING_ARG = 'Pursuits only — Ask me in the evening: `true` puts it in the evening notice, which asks how it went (as often as '
+  + 'its How often), `false` takes it out. Set it when the user asks to be asked about it in the evening, or not to be.';
+/** 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat? so there's no concern of
+ *  weekend or every x day?") — a pursuit's Days of week (`settings.days`), set from the chat as How often is, on the
+ *  owner's own yes: once its How often has passed, it comes up on the next of these days. ⚠ Model-facing —
+ *  `chat-prompt-optimization-log.md`. */
+const PURSUIT_DAYS_ARG = 'Pursuits only — the days of the week Recued brings it up on, beside its How often: ["sat","sun"] for weekends, '
+  + '["mon","tue","wed","thu","fri"] for weekdays, ["tue","thu"] for Tuesdays and Thursdays. Set it when the user says which days '
+  + '("only on weekends"); all seven, or left unset, is every day.';
+/** The schema of `days`, for `work.create` and `work.update`. */
+const PURSUIT_DAYS_SCHEMA = { type: 'array', minItems: 1, maxItems: 7, items: { type: 'string', enum: [...PURSUIT_DAYS] }, description: PURSUIT_DAYS_ARG };
 
 /** P1 placeholder descriptor table — one entry per `Tier1ToolName`.
  *  Closed at substrate level (the type union enforces exhaustivity).
@@ -2673,9 +2833,9 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
   },
   'document.read': {
     name: 'document.read',
-    description: 'Read text from an exact local file_ref returned by an upload, browser download/PDF capture, mail.read or file.search. The file is already stored; this tool reads and extracts its contents, not a web URL. Download metadata is not document content. Text files are read directly unless converter is set; other documents use an installed local reader such as MarkItDown, Docling or PDFToText through normal execution gates. Set converter to docling for OCR or complex PDF layout. Missing support returns a pack suggestion; never install silently. Continue with both next_offset and read_version from the previous page and the same converter; restart at offset 0 if the version changed. Extraction may omit images, layout or tables even when the tool succeeds; keep unsupported conclusions provisional and cite the original file and content_hash.',
+    description: 'Read text from an exact file_ref returned by an upload, browser download or saved capture, mail.read or file.search, or the connected PDF selected for this chat message. Use tesseract for local OCR of PNG or JPEG (English), pdftotext for physical PDF pages, and docling for scans or complex layout. Use pdf_page_range to associate fragments separated by form feeds with their physical pages. Missing support returns a pack suggestion. Continue with next_offset, read_version and the same converter. Restart at offset 0 if the version changed. Extraction can miss content. Cite the original file and content_hash.',
     arg_schema: { type: 'object', required: ['file_ref'], additionalProperties: false, properties: {
-      file_ref: { type: 'string' }, converter: { type: 'string', enum: ['auto', 'markitdown', 'docling'] },
+      file_ref: { type: 'string' }, converter: { type: 'string', enum: ['auto', 'markitdown', 'docling', 'pdftotext', 'tesseract'] },
       offset: { type: 'integer', minimum: 0 },
       read_version: { type: 'string', description: 'Copy from the previous page. Required when offset is greater than zero.' },
     } },
@@ -3129,6 +3289,14 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
           description:
             'Tasks only. Optional deadline: the day "YYYY-MM-DD", or the day and time on the user\'s clock "YYYY-MM-DDTHH:mm" (no offset; Recued converts it). Set it only when the user gave one; do NOT invent a date to make a task look complete.',
         },
+        pursuit_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Tasks only. The ids of the pursuits this task is a step toward, as `situation.query` (an item of kind `pursuit`) '
+            + 'or `work.search` gave them: usually one, more when it serves several (reading a law article in Spanish). '
+            + 'Done, the task counts as a session on each.',
+        },
         target_completion_at: {
           type: 'string',
           format: 'date',
@@ -3159,12 +3327,22 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
         place: { type: 'string', description: 'Assets only — where it is kept, as the user said it ("the garage").' },
         belongs_to: { type: 'string', description: 'Assets only — the id, from `work.search`, of the thing it is part of or covers, such as the car a policy covers. It is kept where that is, and follows it when it is sold or retired.' },
         readings: { type: 'object', description: 'Assets only — readings by its type\'s names: {"odometer": {"value": 12400, "unit": "km"}}; add `as_of` (YYYY-MM-DD, or a time with its offset) unless read just now.' },
+        // 2026-12-01 — a pursuit the chat creates, at the How often the user asked for (`PURSUIT_HOW_OFTEN_ARG`).
+        how_often: { type: 'string', enum: [...PURSUIT_HOW_OFTEN_CHOICES], description: PURSUIT_HOW_OFTEN_ARG },
+        // 2026-12-05 — and on the days of the week the user asked for (`PURSUIT_DAYS_ARG`).
+        days: PURSUIT_DAYS_SCHEMA,
+        // 2026-12-02 — and whether the evening asks about it (`PURSUIT_EVENING_ARG`).
+        evening: { type: 'boolean', description: PURSUIT_EVENING_ARG },
+        milestone_ideas: { type: 'boolean', description: PURSUIT_MILESTONE_IDEAS_ARG },
+        // 2026-12-06 (D-342 §39; the owner: "yes go ahead", to milestones as dated parts). ⚠ Model-facing.
+        milestone: { type: 'boolean', description: 'Pursuits only. `true` for a milestone: a dated checkpoint on the path of the pursuit it is part of (`belongs_to`), its date in `dates` as `target_on`. It gets no steps of its own; set it only when the user takes one on, such as an idea they said yes to.' },
         // D-407 slice 1 — an occasion's own fields. ⚠ Model-facing — `chat-prompt-optimization-log.md`.
         on: { type: 'string', format: 'date', description: 'Occasions only. REQUIRED for an occasion: its date, YYYY-MM-DD (the next one, for a yearly one).' },
         repeat: { type: 'string', enum: ['yearly', 'once', 'after_each'], description: 'Occasions only. `yearly` comes back each year on that day; `once` happens once; `after_each` comes back whenever the last one says, and after each one Recued asks the user when the next is. Omitted, once.' },
         people: { type: 'array', items: { type: 'string' }, description: 'Occasions only. Who it is with or for: an email `contact.search` found, or a name; a name no contact has is added as a contact of that name.' },
         where: { type: 'string', description: 'Occasions only. Where it is, as the user said it ("the state hospital").' },
-        private: { type: 'boolean', description: 'Occasions only. `true` keeps its name out of the user\'s messages ("Reminder in Yours"); a health one is private unless the user says otherwise. Omitted, it is private when a person is in it.' },
+        // 2026-12-02 — and a pursuit's Private (`settings.sensitive`), as the user asks. ⚠ Model-facing — `chat-prompt-optimization-log.md`.
+        private: { type: 'boolean', description: 'Occasions and pursuits. `true` keeps its name out of the user\'s messages ("Reminder in Yours"); a health occasion is private unless the user says otherwise, and omitted, an occasion is private when a person is in it. A pursuit is private only when the user asks to keep it to themselves, which also keeps it out of the morning suggestions.' },
         steps: { type: 'array', description: 'Occasions only. What to do before it, each a task that many days before: [{"title": "Blood test", "days_before": 7}].',
           items: { type: 'object', required: ['title', 'days_before'], properties: { title: { type: 'string' }, days_before: { type: 'integer', minimum: 0 } } } },
         remind_days_before: { type: 'array', items: { type: 'integer', minimum: 1 }, description: 'Occasions only. Its reminders before the day, in days: [21, 1] for three weeks and one day before. Omitted, a week before. It reminds on the day too.' },
@@ -3223,7 +3401,7 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
   'work.update': {
     name: 'work.update',
     description:
-      "Change something already in the user's work graph: mark a task done or a commitment kept or cancelled, record how a booking went or move it, rename an occasion, move its date, set when its next one is or stop its reminders, close a bill, reservation or parcel read from their mail, move a task's deadline, a project's target date or a promise's date, retitle it, edit a note's text, or record what the user says about a thing they own. \u26a0 This CHANGES a row they have already been reading, so it is proposed to them first and runs only once they confirm \u2014 say what you are about to change, do not report it done. \u26d4 Find the row with `work.search` and use the `id` it returned. Never guess an id, and when the search returned more than one plausible match, say which you found and ask which they mean. \u26a0 Send ONLY what changes; anything omitted keeps its value. \u26d4 `done` is a claim about the world, not a field edit \u2014 send it on its own, in a call that changes nothing else. To create something new use `work.create`; this tool only changes what already exists.",
+      "Change something already in the user's work graph: mark a task done or a commitment kept or cancelled, record how a booking went or move it, rename an occasion, move its date, set when its next one is or stop its reminders, close a bill, reservation or parcel read from their mail, move a task's deadline, a project's target date or a promise's date, retitle it, edit a note's text, record what the user says about a thing they own, or end a pursuit they say they reached or are letting go. \u26a0 This CHANGES a row they have already been reading, so it is proposed to them first and runs only once they confirm \u2014 say what you are about to change, do not report it done. \u26d4 Find the row with `work.search` and use the `id` it returned. Never guess an id, and when the search returned more than one plausible match, say which you found and ask which they mean. \u26a0 Send ONLY what changes; anything omitted keeps its value. \u26d4 `done` is a claim about the world, not a field edit \u2014 send it on its own, in a call that changes nothing else. To create something new use `work.create`; this tool only changes what already exists.",
     arg_schema: {
       type: 'object',
       required: ['kind', 'id'],
@@ -3236,6 +3414,8 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
         body: { type: 'string', description: "Optional new detail: a note's text, a task's detail, a project's description, a note about an asset. A commitment has none." },
         due_at: { type: ['string', 'number'], description: 'Tasks only. Optional new deadline: the day "YYYY-MM-DD", or the day and time on the user\'s clock "YYYY-MM-DDTHH:mm" (no offset; Recued converts it). Set only when the user gave one.' },
         clear_due_at: { type: 'boolean', description: 'Tasks only. `true` removes the deadline — only when the user asked for that. Never with `due_at`.' },
+        pursuit_ids: { type: 'array', items: { type: 'string' }, description: 'Tasks only. The pursuits this task is a step toward, in place of its own; done, it counts as a session on each.' },
+        clear_pursuits: { type: 'boolean', description: 'Tasks only. `true` takes the task off its pursuits, only when the user asked for that. Never with `pursuit_ids`.' },
         target_completion_at: { type: 'string', format: 'date', description: "Projects only. The project's new target date, YYYY-MM-DD — a day, not a time. Set only when the user gave one." },
         clear_target_completion_at: { type: 'boolean', description: 'Projects only. `true` removes the target date — only when the user asked for that. Never with `target_completion_at`.' },
         state: { type: 'string', description: "Tasks, projects, commitments, bookings and mail facts. A task's free-form pipeline state (e.g. 'blocked'); a project's is one of active / paused / completed / archived; a commitment's is `cancelled` when it is no longer needed; a booking's is `completed`, `no_show`, `cancelled` or `confirmed`; a mail fact's is `cancelled`, or a reservation's `no_show`. Apart from a booking's, it does NOT mark anything done — use `done` for that." },
@@ -3243,7 +3423,8 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
         ends_at: { type: 'string', description: "Bookings only. Its new end, with `starts_at`." },
         on: { type: 'string', format: 'date', description: 'Occasions only. Its new date, YYYY-MM-DD; a yearly one keeps that month and day every year. For one `waiting_for_next`, the date of the next one.' },
         muted: { type: 'boolean', description: 'Occasions only. `true` stops its reminders, `false` starts them again.' },
-        private: { type: 'boolean', description: 'Occasions only. `true` keeps its name out of the user\'s messages, `false` shows it by name.' },
+        // 2026-12-02 — and a pursuit's Private (`settings.sensitive`), on the owner's yes. ⚠ Model-facing — `chat-prompt-optimization-log.md`.
+        private: { type: 'boolean', description: 'Occasions and pursuits. `true` keeps its name out of the user\'s messages, `false` shows it by name; a pursuit\'s also keeps it out of the morning suggestions. Set a pursuit\'s when the user asks.' },
         no_next: { type: 'boolean', description: 'Occasions only. `true` when the user says there is no next one of an `after_each` occasion: it stops asking. The next one\'s date goes in `on`.' },
         time: { type: 'string', description: 'Occasions only. Its time of day, HH:mm on its own clock ("10:30").' },
         alert_minutes_before: { type: ['integer', 'null'], minimum: 0, maximum: 1440, description: 'Occasions only. Its alert before its `time`, in minutes ("2 hours before" is 120); `null` takes it away.' },
@@ -3260,6 +3441,22 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
           properties: { [ASSET_SEARCH_TERMS]: ASSET_KEYWORD_ARG_SCHEMA } },
         place: { type: 'string', description: 'Assets only — where it is kept now.' },
         belongs_to: { type: 'string', description: 'Assets only — the id of the thing it is part of or covers, as in `work.create`.' },
+        // 2026-11-30 (the owner: "allow the pursuit to be ended on owner's request in chat too") — "Let Spanish go for
+        // now" could only be pointed to Yours. ⚠ Model-facing — `chat-prompt-optimization-log.md`.
+        ended_as: { type: 'string', enum: ['reached', 'let_go'], description: 'Pursuits only — ends it, when the user says so: `reached` when they are done with it, having reached what it worked toward, `let_go` when they are letting it go. Reaching a target alone does not end a pursuit. Send it alone; the pursuits under it end with it.' },
+        // 2026-12-11 (D-342 §52) — a pause ended before its day (`PURSUIT_END_PAUSE_ARG`).
+        end_pause: { type: 'boolean', description: PURSUIT_END_PAUSE_ARG },
+        // 2026-12-01 (the owner: "can pursuits be created via chat? if it can then the how often should be able to change")
+        // — the chat test's "only ask me about Spanish once a week" could only be pointed to Yours. ⚠ Model-facing —
+        // `chat-prompt-optimization-log.md`.
+        how_often: { type: 'string', enum: [...PURSUIT_HOW_OFTEN_CHOICES], description: PURSUIT_HOW_OFTEN_ARG },
+        // 2026-12-05 — and the days of the week it comes up on (`PURSUIT_DAYS_ARG`).
+        days: PURSUIT_DAYS_SCHEMA,
+        // 2026-12-02 — and whether the evening asks about it (`PURSUIT_EVENING_ARG`).
+        evening: { type: 'boolean', description: PURSUIT_EVENING_ARG },
+        milestone_ideas: { type: 'boolean', description: PURSUIT_MILESTONE_IDEAS_ARG },
+        // 2026-12-06 (D-342 §39; the owner: "yes go ahead", to milestones as dated parts). ⚠ Model-facing.
+        milestone: { type: 'boolean', description: 'Pursuits only. `true` for a milestone: a dated checkpoint on the path of the pursuit it is part of (`belongs_to`), its date in `dates` as `target_on`. It gets no steps of its own; set it only when the user takes one on, such as an idea they said yes to.' },
       },
     },
     classification: TIER1_CLASSIFICATIONS['work.update'],
@@ -3272,7 +3469,7 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
   'episode.record': {
     name: 'episode.record',
     description:
-      "Record the user's day in their words: each thing they did or skipped, all in one call for that day (\"ran 5 km, did the 3pm call, skipped Spanish\"). It is their history and marks nothing done: use work.update for that. Proposed to them first; it runs once they confirm.",
+      "Record the user's day in their words: each thing they did, skipped or said no to, all in one call for that day (\"ran 5 km, did the 3pm call, skipped Spanish\"). It is their history and marks nothing done: use work.update for that. Proposed to them first; it runs once they confirm.",
     arg_schema: {
       type: 'object',
       required: ['day', 'records'],
@@ -3287,15 +3484,51 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
             required: ['title', 'outcome'],
             properties: {
               title: { type: 'string', description: 'What they did, in their words.' },
-              outcome: { type: 'string', enum: ['done', 'skipped'] },
+              outcome: { type: 'string', enum: ['done', 'skipped', 'said_no'],
+                description: '`skipped`: they meant to and did not. `said_no`: they turned it down, a suggestion they did not want ("no, not that", "I hated it").' },
+              reason: { type: 'string', description: 'Why they skipped it or said no, in their words, only when they said ("no time today", "I hated it, too dry").' },
+              // 2026-12-08 (D-342 §51; the owner: "go with the chat slice and dated pause") — a no to a pursuit until a day.
+              //   ⚠ Model-facing — `chat-prompt-optimization-log.md`.
+              until: { type: 'string', format: 'date', description: 'For `said_no` to one of their pursuits, given as `pursuit`, when they say not '
+                + 'until a day: the first day it may come up again, YYYY-MM-DD, after the day it is recorded on ("no piano until January" said in '
+                + 'December is the first of January of the next year; "a two-week break" is two weeks on). Until then nothing suggests it or asks '
+                + 'about it. Leave it out of a no for today or for one kind of step ("not today", "I hated the drills").' },
               item: {
                 type: 'object',
                 required: ['collection', 'id'],
                 description: 'The agenda item it is about: its `ref` from situation.query. Leave it out for something not planned.',
                 properties: { collection: { type: 'string' }, id: { type: 'string' }, field: { type: 'string' } },
               },
+              // 2026-11-30 (the season drive) — a class or a parkrun recorded on its event alone was missing
+              // from the pursuit's days. Then (the anytime replay) what they did with no item: "Went for a 5k" counted
+              // toward nothing. ⚠ Model-facing — `chat-prompt-optimization-log.md`.
+              pursuit: {
+                type: 'object',
+                required: ['collection', 'id'],
+                description: 'The pursuit it was toward, by its `ref`: one the item served (a class for a language they are learning, a parkrun for a running pursuit), or one what they did with no item was toward (a 10 km ride for a cycling pursuit). It counts in the pursuit\'s days too.',
+                properties: { collection: { type: 'string' }, id: { type: 'string' } },
+              },
+              // 2026-12-06 (D-342 §37; the owner: "or pursuits if benefit more than one"). ⚠ Model-facing.
+              pursuits: {
+                type: 'array',
+                items: { type: 'object', required: ['collection', 'id'], properties: { collection: { type: 'string' }, id: { type: 'string' } } },
+                description: 'When it served more than one pursuit (a law article read in Spanish), every one, by its `ref`; it counts toward each. For one, `pursuit` alone.',
+              },
+              // 2026-12-04 (the owner: "go ahead with the order of the fixes") — the year time-lapse's race, run on a
+              // Sunday and told the Saturday after, was kept on the Saturday. ⚠ Model-facing — `chat-prompt-optimization-log.md`.
+              day: { type: 'string', format: 'date', description: 'The day it happened, YYYY-MM-DD, when they say it was another day than `day` ("I ran the race on Sunday"): it is kept on that day. Leave it out for `day` itself.' },
             },
           },
+        },
+        // 2026-11-30 (the season drive's "no run today", dropped from the record) — a pursuit the evening asked about
+        // that they said nothing of. 2026-12-13 (D-342 §78) — never one it did not ask about: one the close listed as not
+        // asked about went in 39 of 46 live records (`closingSteps` says it in the close).
+        // ⚠ Model-facing — `chat-prompt-optimization-log.md`.
+        left_out: {
+          type: 'array',
+          maxItems: 20,
+          description: 'The pursuits the evening asked about that they said nothing of, each by its `ref`; never one it did not ask about.',
+          items: { type: 'object', required: ['collection', 'id'], properties: { collection: { type: 'string' }, id: { type: 'string' } } },
         },
       },
     },
@@ -3480,7 +3713,7 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
         },
         "time_zone": {
             "type": "string",
-            "description": "IANA timezone. Leave it out to use the user's own; set it only for another zone they name. Required from an external MCP client."
+            "description": "IANA timezone. Leave it out to use the user's own; set it only for another zone they name."
         },
         "run_at": {
             "type": "string",
@@ -3500,10 +3733,6 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
         "notify_on_done": {
             "type": "boolean",
             "description": "Also send each finished run's answer to the user's notifications. Off unless they ask to be told or sent it."
-        },
-        "creation_id": {
-            "type": "string",
-            "description": "Stable unique ID for this creation request; required from an external MCP client."
         }
     },
     "required": [
@@ -4143,14 +4372,23 @@ export interface ChatPlanProposal {
    *  one card, and answering it answers each of them. Absent for a write asked on its own.
    *  `replaced_at` — D-343 (the owner, 2026-11-14): a newer version of the same call was proposed
    *  in the conversation before this one was answered (a day's record changed while the owner
-   *  talked it over), so it was withdrawn with nothing run: no one said no. */
-  hold?: { run_id: string; lapsed_at?: number; replaced_at?: number; always_allow?: string; always_allow_note?: string; group?: string };
+   *  talked it over), so it was withdrawn with nothing run: no one said no.
+   *  `withdrawn` — D-410 slice 4a: set beside `replaced_at` when an AI automation withdrew it rather
+   *  than a newer version replacing it, and why (`ChatPlanWithdrawal`).
+   *  `unstopped_at` — D-410 slice 10: its AI automation held it for its time (Notify first, §4.1)
+   *  and nobody stopped it, so it went then. Its `status` is `approved` because it ran, but no one
+   *  approved it (§3.6): its card, its conversation and its records never say they did. */
+  hold?: {
+    run_id: string; lapsed_at?: number; replaced_at?: number; withdrawn?: ChatPlanWithdrawal; always_allow?: string;
+    always_allow_note?: string; group?: string; unstopped_at?: number;
+  };
   /** D-329 — how the owner knows the records `args` names, by their names as they were when
    *  it was proposed (an approval's `value_labels`). Display only: `args` is what runs. */
   value_labels?: ApprovalValueLabels;
   /** D-336 slice E — the arguments the owner may change on this card while approving it
    *  (`chat.plan.approve`'s `edited_args`): on a held `memory.write`, `claim` (the
    *  relationship) and, since the 2026-10-31 audit, `summary` (the words recall returns).
+   *  D-410 allows only the reply's words on an automation's ask (email body or public comment text).
    *  Set by a server that applies the change; the card offers only the ones named, since a
    *  server that does not name one would ignore its change and run the original. */
   editable_args?: readonly string[];
@@ -4220,8 +4458,24 @@ export interface ChatPlanRecord {
   plan: ChatPlanProposal;
   message_id?: string;
   execution?: ChatPlanExecutionReceipt;
+  /** The owner's unsent correction, recovered for the review card only. */
+  revision_note?: string;
   payload_available: boolean;
 }
+
+export const CHAT_PLAN_REVISION_NOTE_MAX = 4000;
+
+export interface ChatPlanRevisionRequest {
+  plan_id: string;
+  session_id: string;
+  args_hash: string;
+  correction: string;
+}
+
+export type ChatPlanRevisionResult =
+  | { outcome: 'requested'; record: ChatPlanRecord }
+  | { outcome: 'already_resolved'; status: 'approved' | 'cancelled' }
+  | { outcome: 'changed' };
 
 // ────────────────────────────────────────────────────────────────
 // ⛔ D-137 W2.2 — THE PER-KIND CHAT CATALOG SCOPE IS RETIRED (2026-10-04).

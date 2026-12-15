@@ -3,9 +3,9 @@ import { canonicalizeEmail } from './contact.js';
 /** URLs as displayed by the saved Task/Note plain-text readers. Keep offsets in
  * the original text so incoming links can show context and reveal the link. */
 export interface SavedTextUrl { href: string; start: number; end: number }
-const recordAddress = /#data\/(?:(?:mail|calendar)\/record|contact|task|note)\//u;
+const recordAddress = /#data\/(?:(?:mail|calendar)\/record|contact|task|note|commitment)\//u;
 export const savedTextUrls = (body: string): SavedTextUrl[] => {
-  const urls = /https?:\/\/[^\s<>"`\u2018\u2019\u201c\u201d]+|#data\/(?:(?:mail|calendar)\/record|contact|task|note)\/[^\s<>"`\u2018\u2019\u201c\u201d]+/giu;
+  const urls = /https?:\/\/[^\s<>"`\u2018\u2019\u201c\u201d]+|#(?:data\/(?:(?:mail|calendar)\/record|contact|task|note|commitment)|yours\/assets\/inventory)\/[^\s<>"`\u2018\u2019\u201c\u201d]+/giu;
   const result: SavedTextUrl[] = [];
   for (const match of body.matchAll(urls)) {
     let href = match[0];

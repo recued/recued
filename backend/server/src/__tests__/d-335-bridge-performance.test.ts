@@ -130,6 +130,33 @@ describe('payload-free per-command timings', () => {
 // changing; every other Bridge and command is sent what it was before.
 describe('a settled read, negotiated per Bridge', () => {
   const settling = { ...profile, settled_reads: true };
+  it('only sends a table settling argument to a Bridge that can use it', async () => {
+    const { target_domain_pattern, ...table } = { ...command, action: 'read_table' as const,
+      args: { page: '7:DOC1', selector: '#results' } };
+    const request: DispatchRequest = { ...table, target_domain_pattern, settle_table: true, bridge_id: 'bridge' };
+    for (const supportsTable of [false, true]) {
+      const capabilities = { ...settling, ...(supportsTable ? { settled_table_reads: true } : {}) };
+      const registry = createBridgeRegistry(), listener = createBridgeResultListener();
+      registry.attach({ client_token_id: 'bridge', session_id: 'session', online_since: 0, last_seen_at: 0, capabilities });
+      const sent: BridgeCommand[] = [];
+      const dispatcher = createBridgeDispatcher({ registry, listener, transport: {
+        send: async (_id, envelope) => {
+          if (envelope.kind !== 'command') throw new Error('Expected a command');
+          sent.push(envelope.command);
+          listener.resolveResult({ command_id: envelope.command.command_id, status: 'ok', outputs: {}, duration_ms: 1,
+            bridge_version: capabilities.software_version, idempotency_key_seen: false });
+          return { ok: true };
+        },
+        cancel: async () => ({ ok: true }),
+      } });
+      expect(await dispatcher.dispatch(request)).toMatchObject({ kind: 'completed' });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.args).toEqual(supportsTable ? { ...table.args, settle_ms: BRIDGE_READ_SETTLE_MAX_MS } : table.args);
+      expect(bridgeRunsCommand(capabilities, 'read_table', sent[0]!.args)).toBe(true);
+      expect(bridgeRunsCommand(settling, 'read_table', { ...table.args, settle_ms: BRIDGE_READ_SETTLE_MAX_MS })).toBe(false);
+    }
+  });
+
   it('asks a Bridge that settles to settle its reads, and to say whether they did', () => {
     for (const action of ['inspect', 'reread'] as const) {
       const asked = withBridgeReadiness({ ...command, action }, settling, {});

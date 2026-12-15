@@ -5,6 +5,7 @@ import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture
 import { openChatHistory } from './helpers/chat-history.js';
 import { readRecordChatMessage, selectedRecordsOf } from '../src/chat/record-context.js';
 import { serializeSourceRecordAddress } from '../src/shell/route.js';
+import { noteProcedureHref } from '../src/data/note-procedure-route.js';
 
 installFullAppHooks();
 test.use({ viewport: { width: 390, height: 900 } });
@@ -81,6 +82,63 @@ const boot = async (page: Page, initial = 'a', pin = false, journey = 'verificat
   return { ...f, sends, accepted, loseNextReply: () => { loseReply = true; },
     yoursAsset, yoursReads, replaceYoursAsset: () => { yoursAsset.created_at++; } };
 };
+
+test('approves a note for Chat and sends overdue procedures to review', async ({ page }) => {
+  const fixture = await boot(page);
+  const id = 'replacement-procedure';
+  const title = 'Replacement procedure';
+  try {
+    fixture.seedNote(id, { title, body: 'Send a replacement within two business days.' });
+    await page.evaluate(id => { location.hash = '#data/note/' + id; }, id);
+    await page.getByRole('link', { name: 'Procedure review', exact: true }).click();
+    const review = page.locator('.note-procedure');
+    await review.getByLabel('Review by', { exact: true }).fill('2026-11-02');
+    await review.getByRole('button', { name: 'Approve this revision' }).click();
+    await expect(review.getByRole('status')).toHaveText('Procedure approved.');
+    fixture.updateNote(id, { body: 'Send a replacement the next day.' });
+
+    await page.evaluate(() => { location.hash = '#chat/session/a'; });
+    await input(page).fill('How quickly do we send replacements?');
+    await page.getByRole('button', { name: 'Add records', exact: true }).click();
+    await picker(page).getByRole('combobox', { name: 'Record type', exact: true }).selectOption('procedure');
+    await picker(page).getByRole('button', { name: 'Preview ' + title, exact: true }).click();
+    await expect(picker(page).getByText('Send a replacement within two business days.')).toBeVisible();
+    await picker(page).getByRole('button', { name: 'Close preview', exact: true }).click();
+    await picker(page).getByRole('button', { name: 'Select link to ' + title, exact: true }).click();
+    await use(page, 1).click();
+    await expect(chip(page, title)).toBeVisible();
+    await send(page).click();
+    await expect.poll(() => fixture.sends.length).toBe(1);
+    const selected = readRecordChatMessage(String(fixture.sends[0]?.message));
+    expect(selected).not.toBeNull();
+    const target = selectedRecordsOf(selected!.context)[0]?.reference.target;
+    expect(target?.tab).toBe('procedure');
+    if (target?.tab !== 'procedure') throw new Error('Missing approved procedure selection');
+    const oldLink = noteProcedureHref(id, target.approval_id);
+    await switchTo(page, 'b');
+    await switchTo(page, 'a');
+    await expect(page.locator('[data-chat-records-question]').getByRole('link', { name: title })).toHaveAttribute('href', oldLink);
+    await page.locator('[data-chat-records-question]').getByRole('link', { name: title }).click();
+    await expect(review.getByRole('region', { name: 'Approved text' })).toContainText('Send a replacement within two business days.');
+
+    await fixture.setNow(Date.parse('2026-11-04T12:00:00Z'));
+    await page.evaluate(() => { location.hash = '#today'; });
+    await expect(page.locator('[data-today-group="overdue"]').getByRole('link', { name: title })).toHaveAttribute('href', noteProcedureHref(id));
+    await page.evaluate(() => { location.hash = '#chat/session/a'; });
+    await page.getByRole('button', { name: 'Add records', exact: true }).click();
+    await picker(page).getByRole('combobox', { name: 'Record type', exact: true }).selectOption('procedure');
+    await picker(page).getByRole('link', { name: /Replacement procedure.*Review procedure/ }).click();
+    await expect(review.getByRole('heading', { name: 'Review due' })).toBeVisible();
+    await expect(review.getByRole('region', { name: 'Working copy' })).toContainText('Send a replacement the next day.');
+    await review.getByLabel('Review by', { exact: true }).fill('2026-11-09');
+    await review.getByRole('button', { name: 'Approve this revision' }).click();
+    await expect(review.getByRole('region', { name: 'Approved text' })).toContainText('Send a replacement the next day.');
+    await page.evaluate(hash => { location.hash = hash; }, oldLink);
+    await expect(review.getByRole('heading', { name: 'Previous approval' })).toBeVisible();
+    await expect(review.getByRole('region', { name: 'Approved text' })).toContainText('Send a replacement within two business days.');
+    expect(fixture.sends).toHaveLength(1);
+  } finally { fixture.dispose(); }
+});
 
 for (const width of [1280, 390]) test(`attachment choices stay reachable with a tall selected-record draft at ${width}px`, async ({ page }, info) => {
   await page.setViewportSize({ width, height: width === 390 ? 640 : 900 });

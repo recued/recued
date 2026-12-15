@@ -43,6 +43,7 @@ import {
   type UploadFinalizeRpcResponse,
   type UploadDeleteRpcResponse,
   type FileVersionUpdateTarget,
+  type NoteMarkdownImportUpload,
 } from '@recued/contracts';
 import type { DiskRoom } from '@recued/storage-gate';
 
@@ -53,7 +54,7 @@ import {
   type UploadSession,
   type UploadSessionStore,
 } from '../storage/upload-session-store.js';
-import type { InboundFileCollection } from '../collections/file/inbound-file-collection.js';
+import { inboundFileRecordId, markdownImportFileSourceId, type InboundFileCollection } from '../collections/file/inbound-file-collection.js';
 import {
   createUploadChunkCore,
   type UploadChunkCore,
@@ -115,7 +116,7 @@ export interface WebclientUploadIdInput {
 export interface WebclientUploadService {
   create(input: WebclientUploadCreateInput): Promise<UploadCreateRpcResponse>;
   probe(input: WebclientUploadProbeInput): UploadProbeRpcResponse;
-  finalize(input: WebclientUploadIdInput): Promise<UploadFinalizeRpcResponse>;
+  finalize(input: WebclientUploadIdInput & { markdown_import?: NoteMarkdownImportUpload }): Promise<UploadFinalizeRpcResponse>;
   delete(input: WebclientUploadIdInput): Promise<UploadDeleteRpcResponse>;
   /** Drive one chunk from a decoded binary `/ws/upload` frame. `scope_key` is
    *  the BINARY socket's verified identity (must own the session). Never
@@ -177,6 +178,7 @@ export const createWebclientUploadService = (
   };
 
   const store: UploadSessionStore = createUploadSessionStore(db);
+  // Keep the existing table name so already-issued version receipts survive.
   db.exec(`
     CREATE TABLE IF NOT EXISTS file_version_upload_receipts (
       upload_id TEXT PRIMARY KEY, scope_key TEXT NOT NULL, expires_at INTEGER NOT NULL,
@@ -187,6 +189,11 @@ export const createWebclientUploadService = (
   const receipt = (uploadId: string, scopeKey: string, now: number): WebclientUploadFinalizeResult | undefined =>
     db.prepare(`SELECT record_id,content_hash,size_bytes FROM file_version_upload_receipts
       WHERE upload_id=? AND scope_key=? AND expires_at>?`).get(uploadId, scopeKey, now) as WebclientUploadFinalizeResult | undefined;
+  const insertReceipt = db.prepare('INSERT INTO file_version_upload_receipts VALUES (?,?,?,?,?,?)');
+  const recordReceipt = (session: UploadSession, result: WebclientUploadFinalizeResult): void => {
+    insertReceipt.run(session.upload_id, session.scope_key, session.expires_at,
+      result.record_id, result.content_hash, result.size_bytes);
+  };
 
   // Webclient finalize: the scratch is already content-addressed in the CAS by
   // the core's `putFile`, so ingest a pre-stored `cas` storage_ref. `source_id`
@@ -198,27 +205,40 @@ export const createWebclientUploadService = (
     input: UploadFinalizeInput,
   ): Promise<WebclientUploadFinalizeResult> => {
     const { session, content_hash, size_bytes } = input;
+    const committed = receipt(session.upload_id, session.scope_key, options.now?.() ?? Date.now());
+    if (committed) return committed;
+    const imported = input.finalize_context as NoteMarkdownImportUpload | undefined;
+    if (imported && (session.file_update || imported.content_hash !== content_hash)) {
+      throw new RpcError('resource_changed', 'The linked file changed. Review the Markdown folder again.', 409);
+    }
     if (session.file_update) {
-      const committed = receipt(session.upload_id, session.scope_key, options.now?.() ?? Date.now());
-      if (committed) return committed;
       if (!inboundFileCollection.updateLibraryFile) throw new RpcError('not_configured', 'Updating library files is unavailable.', 503);
       const result = { record_id: session.file_update.record_id, content_hash, size_bytes };
       await inboundFileCollection.updateLibraryFile(session.file_update, { upload_id: session.upload_id,
-        filename: session.filename, mime_type: session.mime_reported, content_hash, size_bytes }, () => {
-        db.prepare('INSERT INTO file_version_upload_receipts VALUES (?,?,?,?,?,?)').run(
-          session.upload_id, session.scope_key, session.expires_at, result.record_id, content_hash, size_bytes);
-      });
+        filename: session.filename, mime_type: session.mime_reported, content_hash, size_bytes }, () => recordReceipt(session, result));
       return result;
     }
-    const record = await inboundFileCollection.ingest({
+    const source_id = imported ? markdownImportFileSourceId(imported.key, content_hash) : session.upload_id;
+    const record = inboundFileCollection.ingestStored({
       storage_ref: { kind: 'cas', blob_hash: input.content_hash },
       content_hash: input.content_hash,
       size_bytes: input.size_bytes,
       filename: input.session.filename,
       mime_type: input.session.mime_reported,
       origin: 'webclient_upload',
-      source_id: input.session.upload_id,
-    });
+      source_id,
+    }, publish => db.transaction(() => {
+      const id = inboundFileRecordId('webclient_upload', source_id);
+      const lifecycle = inboundFileCollection.attachmentLifecycle;
+      const priorId = imported && lifecycle?.findImportCopy(id, content_hash, size_bytes);
+      const prior = priorId ? lifecycle?.getVersion(priorId) ?? lifecycle?.getLibraryFile(priorId) : null;
+      if (imported && !prior && lifecycle?.getLibraryFile(id)) {
+        throw new RpcError('resource_changed', 'The exact linked file is no longer available in Files.', 409);
+      }
+      const published = prior ?? publish();
+      recordReceipt(session, { record_id: published.record_id, content_hash, size_bytes });
+      return published;
+    }).immediate());
     return {
       record_id: record.record_id,
       content_hash: input.content_hash,
@@ -299,6 +319,12 @@ export const createWebclientUploadService = (
     },
 
     async finalize(input) {
+      const imported = input.markdown_import;
+      if (imported !== undefined && (!imported || typeof imported !== 'object'
+        || typeof imported.key !== 'string' || !/^[a-f0-9]{64}$/u.test(imported.key)
+        || typeof imported.content_hash !== 'string' || !/^[a-f0-9]{64}$/u.test(imported.content_hash))) {
+        throw new RpcError('bad_request', 'Review the linked file before saving it.', 400);
+      }
       const now = input.now ?? options.now?.() ?? Date.now();
       const completed = receipt(input.upload_id, input.scope_key, now);
       if (completed) {
@@ -310,6 +336,7 @@ export const createWebclientUploadService = (
       }
       const r = await core.finalize({
         upload_id: input.upload_id,
+        ...(imported ? { finalize_context: imported } : {}),
         ...(input.now !== undefined ? { now: input.now } : {}),
       });
       if (r.ok) {

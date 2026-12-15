@@ -85,10 +85,12 @@ import {
   type InboundMailAttachmentPart,
   type MailFolderSnapshot,
   type MailMessageDirection,
+  type MailMessageReader,
   type MailMoveDestination,
   type MailMoveOutcome,
   type MailMutationResult,
   type MailProvider,
+  type MailDispatchBoundary,
   type MailSentReconciliationCandidate,
   type MailSentReconciliationQuery,
   type MailSentReconciliationResult,
@@ -96,6 +98,9 @@ import {
   type ProviderHealth,
   type ProviderSyncCallback,
   type ProviderSyncEventKind,
+  type ProviderSyncOptions,
+  type MailStoredMessage,
+  type MailStoredMessages,
   type SavedDraftMeta,
   type SentMessageMeta,
 } from './provider.js';
@@ -415,6 +420,12 @@ const hasAttachments = (parsed: ParsedMail): boolean =>
     && parsed.attachments.some((a) => Boolean(a.filename));
 
 const sourceIdFor = (uid: number, folder: string): string => `${uid}@${folder}`;
+/** D-413 slice 2 — how many messages a first read asks the mailbox about at once, and reads in full in one FETCH. */
+const IMAP_FIRST_READ_BATCH = 100;
+
+/** D-413 slice 1 — a day, and how many rows a renumbered folder's match asks the collection about at once. */
+const DAY_MS = 86_400_000;
+const RENUMBER_LOOKUP_CHUNK = 500;
 
 /** UIDs per `UID SEARCH` when a catch-up asks which known messages remain. */
 const CATCH_UP_UID_CHUNK = 500;
@@ -603,10 +614,20 @@ interface FolderState {
   /** Set when an IDLE batch failed: a lower UID may be unfetched, so the
    *  stored cursor waits for a catch-up to account for it. */
   cursorHeld: boolean;
+  /** D-413 slice 1 — a cursor is stored for this folder under another UIDVALIDITY: the folder was renumbered while
+   *  the server was down, and the start's catch-up matches its rows to its messages by Message-ID
+   *  (`renumberFolder`) instead of reading the folder again in full. */
+  renumbered: boolean;
   /** Whether live sync has started on this folder (`startSync`, or the
    *  reconnect that stood in for it). A folder whose connection closed before
    *  then is owed the start's catch-up, from the stored cursor. */
   syncStarted: boolean;
+  /** D-413 — the UIDs this connection's first read listed as missing and did not deliver: a read the owner paused
+   *  stops before its next email, a failed one before its end. A catch-up does not count them as known: from its
+   *  cursor up they are mail that came while the folder was not listening, and it reads them; below it they are
+   *  the read's, for its resume. Mail that came while the server was down is in a start's listing, so a catch-up
+   *  that took every listed UID as known never brought it in while the read was paused. */
+  listedUnread: Set<number>;
 }
 
 interface PendingImapDelivery {
@@ -639,6 +660,24 @@ export const IMAP_LOOKUP_TIMEOUTS = {
   socketTimeout: 15_000,
 } as const;
 
+/** D-413: the RFC 5530 codes a server answers a sign-in with when it cannot serve one now. They mean a subsystem is
+ *  down (`UNAVAILABLE`), the server hit its own bug (`SERVERBUG`), a limit was reached such as too many connections
+ *  (`LIMIT`), or another session holds what the sign-in needs (`INUSE`). A later sign-in can work; a new password
+ *  changes nothing. https://www.rfc-editor.org/rfc/rfc5530#section-3 */
+const IMAP_SIGN_IN_NOT_NOW_CODES: ReadonlySet<string> = new Set(['UNAVAILABLE', 'SERVERBUG', 'LIMIT', 'INUSE']);
+
+/** D-413: imapflow's error for a sign-in on a session the server had already ended, with an untagged BYE before it
+ *  (`authenticate()` in `imapflow/lib/imap-flow.js`). It is flagged `authenticationFailed` like a refused password,
+ *  but it carries no server answer and no code. Its text is the only mark, and a test against stock imapflow pins
+ *  it. */
+const IMAPFLOW_SESSION_ENDED = 'Already logged out';
+
+/** Did the server decline the sign-in, for any reason? imapflow flags every sign-in that was not let through
+ *  (`authenticationFailed`): a refused password, but also a server that cannot serve one now, or one that ended the
+ *  session first. */
+const imapSignInDeclined = (err: unknown): boolean =>
+  typeof err === 'object' && err !== null && (err as { authenticationFailed?: unknown }).authenticationFailed === true;
+
 /** One header's value from a fetched header block (`fetch({ headers })`),
  *  unfolded, or `null`. */
 const headerValueOf = (block: Buffer | string | undefined, name: string): string | null => {
@@ -662,7 +701,10 @@ export const createImapProvider = (
   const pendingDeliveries = new Map<string, PendingImapDelivery>();
   const deliveriesInFlight = new Map<string, Promise<void>>();
   let pendingDeliveriesLoaded = false;
-  let lastBackfillDays: number | null = null;
+  /** D-413 slice 3 — where the last scan's window started: a date, `null` for all mail, undefined before any scan. */
+  let lastWindowStart: number | null | undefined;
+  /** D-413 slice 1 — what the collection said of its rows when sync started: a renumbered folder is matched by them. */
+  let syncOptions: ProviderSyncOptions | undefined;
   let connected = false;
   let lastSuccessfulSyncAt = 0;
   let errorCount24h = 0;
@@ -810,15 +852,26 @@ export const createImapProvider = (
    *  this is not a message-text match. Anything unrecognized is `'transient'` ON
    *  PURPOSE: telling users to re-enter working credentials because a socket
    *  dropped teaches them to re-auth reflexively, which is a worse failure than
-   *  a slow "degraded". */
+   *  a slow "degraded".
+   *
+   *  D-413: imapflow flags EVERY sign-in that was not let through (`imapSignInDeclined`), so trusting the flag alone
+   *  also read a busy server as a refused password. Two cases did this: a `NO` answer to the sign-in with a code from
+   *  `IMAP_SIGN_IN_NOT_NOW_CODES` (`[UNAVAILABLE]`), and a session the server ended before the sign-in
+   *  (`IMAPFLOW_SESSION_ENDED`; seen live on 2026-12-05 against Yandex, during a one-off read). Read as refused, the
+   *  mailbox asked to be signed in again, and a start was never tried again (`credentialRefused`), so live sync stayed
+   *  off until a restart. Both are transient now. `[ALERT]` stays a refusal: Gmail sends it for "log in via your web
+   *  browser", which needs the owner, and also for too many connections, and only the text tells them apart. */
   const isImapAuthFailure = (err: unknown): boolean => {
     if (typeof err !== 'object' || err === null) return false;
     const e = err as {
       authenticationFailed?: unknown;
       serverResponseCode?: unknown;
       code?: unknown;
+      message?: unknown;
+      response?: unknown;
     };
-    if (e.authenticationFailed === true) return true;
+    if (typeof e.serverResponseCode === 'string' && IMAP_SIGN_IN_NOT_NOW_CODES.has(e.serverResponseCode)) return false;
+    if (e.authenticationFailed === true) return !(e.message === IMAPFLOW_SESSION_ENDED && e.response === undefined);
     if (e.serverResponseCode === 'AUTHENTICATIONFAILED') return true;
     // `EAUTH` is nodemailer's SMTP-side code — an SMTP-shaped error can reach
     // here when a credential is shared with the send path.
@@ -949,7 +1002,14 @@ export const createImapProvider = (
    *  it was kept under another UIDVALIDITY (every UID then names another
    *  message, and only a full re-list reads the folder again). */
   const loadCursor = async (folder: string, uidValidity: string | null): Promise<number | null> => {
-    if (!opts.deliveryStore || uidValidity === null) return null;
+    if (uidValidity === null) return null;
+    const record = await readCursor(folder);
+    return record !== null && record.uid_validity === uidValidity ? record.uid_next : null;
+  };
+
+  /** The stored cursor as kept, whatever its UIDVALIDITY; `null` when none is stored or it cannot be read. */
+  const readCursor = async (folder: string): Promise<{ uid_validity: string; uid_next: number } | null> => {
+    if (!opts.deliveryStore) return null;
     let raw: string | null;
     try {
       raw = await opts.deliveryStore.get(cursorKey(folder));
@@ -960,12 +1020,20 @@ export const createImapProvider = (
     if (!raw) return null;
     try {
       const parsed = JSON.parse(raw) as { schema_version?: unknown; uid_validity?: unknown; uid_next?: unknown };
-      if (parsed.schema_version !== 1 || parsed.uid_validity !== uidValidity) return null;
       const next = parsed.uid_next;
-      return typeof next === 'number' && Number.isSafeInteger(next) && next > 0 ? next : null;
+      if (parsed.schema_version !== 1 || typeof parsed.uid_validity !== 'string') return null;
+      if (typeof next !== 'number' || !Number.isSafeInteger(next) || next <= 0) return null;
+      return { uid_validity: parsed.uid_validity, uid_next: next };
     } catch {
       return null;
     }
+  };
+
+  /** D-413 slice 1 — whether a cursor is stored for this folder under another UIDVALIDITY than `uidValidity`. */
+  const cursorRenumbered = async (folder: string, uidValidity: string | null): Promise<boolean> => {
+    if (uidValidity === null) return false;
+    const record = await readCursor(folder);
+    return record !== null && record.uid_validity !== uidValidity;
   };
 
   /** Moves a folder's stored cursor up to `uidNext`, once every UID below it
@@ -1231,6 +1299,94 @@ export const createImapProvider = (
     return { folder: state.folder, read_at, messages };
   };
 
+  /** D-413 slice 1 — a folder renumbered while the server was down (its UIDVALIDITY changed): every UID now names
+   *  another message, so the rows the mailbox holds of it are matched to its messages by Message-ID, read from the
+   *  headers alone (with each message's flags and date), instead of reading the folder again in full.
+   *  - A matched row takes its message's new UID (`state`): re-keyed, its body, files, links and facts kept. In two
+   *    steps, through a key no UID can take, because the new numbering may reuse the old one's UIDs.
+   *  - A row nothing matched is deleted: its message is gone, or carries no Message-ID (read again below).
+   *  - A message no row matched is read in full, once, if it falls in the mailbox's window (`listingStart`).
+   *  Without the mailbox's word (`storedIds`, `storedMessages`) nothing can be matched: every message in the window
+   *  is read in full and nothing is deleted, as the full re-list did. False when anything failed: the cursor stays
+   *  stored under the old numbering, so the next start matches again. */
+  const renumberFolder = async (
+    state: FolderState,
+    client: ImapClient,
+    cb: ProviderSyncCallback,
+    deliveredByIdle: ReadonlySet<number>,
+  ): Promise<boolean> => {
+    const listingStart = syncOptions?.listingStart?.();
+    const start = listingStart !== undefined ? listingStart ?? 0 : lastWindowStart ?? 0;
+    const listed: Array<{ uid: number; rfc: string | undefined; is_read: boolean; is_flagged: boolean; at: number }> = [];
+    await occupy(client, async () => {
+      for await (const msg of client.fetch('1:*', { uid: true, flags: true, internalDate: true, headers: ['message-id'] }, { uid: true })) {
+        if (retired(state)) throw new CollectionStoppedError();
+        if (!Number.isSafeInteger(msg.uid) || msg.uid <= 0) continue;
+        const flags = msg.flags ?? new Set<string>();
+        const at = msg.internalDate ? new Date(msg.internalDate).getTime() : Number.NaN;
+        listed.push({
+          uid: msg.uid,
+          rfc: normalizeRfcMessageId(headerValueOf(msg.headers, 'message-id') ?? undefined),
+          is_read: flags.has('\\Seen'),
+          is_flagged: flags.has('\\Flagged'),
+          at: Number.isFinite(at) ? at : nowOf(),
+        });
+      }
+    });
+    const lookup = syncOptions?.storedIds && syncOptions.storedMessages
+      ? { ids: syncOptions.storedIds, messages: syncOptions.storedMessages } : undefined;
+    const held = lookup ? await lookup.ids(0, nowOf() + DAY_MS, state.folder) : [];
+    const byMessageId = new Map<string, string[]>();
+    for (let at = 0; lookup && at < held.length; at += RENUMBER_LOOKUP_CHUNK) {
+      for (const [sourceId, row] of await lookup.messages(held.slice(at, at + RENUMBER_LOOKUP_CHUNK))) {
+        if (row.rfc_message_id === undefined) continue;
+        const rows = byMessageId.get(row.rfc_message_id);
+        if (rows) rows.push(sourceId);
+        else byMessageId.set(row.rfc_message_id, [sourceId]);
+      }
+    }
+    let ok = true;
+    const deliver = async (event: Parameters<ProviderSyncCallback>[0]): Promise<void> => {
+      try {
+        await cb(event);
+      } catch (err) {
+        ok = false;
+        if (!retired(state)) markError(`imap renumbering failed folder=${state.folder} id=${event.source_id}`, err);
+      }
+    };
+    const stateOf = (source_id: string, message: (typeof listed)[number]): MailMutationResult => ({
+      source_id, is_read: message.is_read, is_flagged: message.is_flagged, folder_or_label: state.folder,
+    });
+    const moves: Array<{ from: string; via: string; to: string; message: (typeof listed)[number] }> = [];
+    const matched = new Set<string>();
+    const unmatched: Array<(typeof listed)[number]> = [];
+    for (const message of listed) {
+      if (deliveredByIdle.has(message.uid)) continue;
+      const to = sourceIdFor(message.uid, state.folder);
+      const from = message.rfc === undefined ? undefined : byMessageId.get(message.rfc)?.shift();
+      if (from === undefined) {
+        unmatched.push(message);
+        continue;
+      }
+      matched.add(from);
+      moves.push({ from, via: `renumbering-${String(state.uidValidity)}-${message.uid}@${state.folder}`, to, message });
+    }
+    // 1. Each matched row to a key no UID can take; 2. the rows nothing matched; 3. each to its new UID.
+    for (const move of moves) await deliver({ kind: 'state', source_id: move.from, recovered: true, state: stateOf(move.via, move.message) });
+    for (const sourceId of held) {
+      if (!matched.has(sourceId)) await deliver({ kind: 'deleted', source_id: sourceId });
+    }
+    for (const move of moves) await deliver({ kind: 'state', source_id: move.via, recovered: true, state: stateOf(move.to, move.message) });
+    // 4. What no row held, in the window, read in full: found by this pass, not as it arrived.
+    const recovering: ProviderSyncCallback = (event) => cb({ ...event, recovered: true });
+    for (const message of unmatched) {
+      if (retired(state) || state.client !== client) return false;
+      if (message.at < start) continue;
+      if (!(await fetchAndEmit(state, message.uid, 'updated', recovering))) ok = false;
+    }
+    return ok;
+  };
+
   /** Mail that arrived, and mail removed, while a folder was not listening.
    *  IDLE reports only what happens while it is attached: a reconnect brought
    *  the folder back with what came in meanwhile counted into its size and
@@ -1255,10 +1411,12 @@ export const createImapProvider = (
       goneCandidates: readonly number[];
       /** After a restart: reconcile the folder's stored rows (`readFolder`). */
       reconcile?: boolean;
+      /** D-413 slice 1 — after a restart, the folder was renumbered: match its rows first (`renumberFolder`). */
+      renumbered?: boolean;
     },
   ): void => {
     const client = state.client;
-    if (!client || (args.from === null && args.goneCandidates.length === 0 && !args.reconcile)) return;
+    if (!client || (args.from === null && args.goneCandidates.length === 0 && !args.reconcile && !args.renumbered)) return;
     // Opened before any await: IDLE was attached just before this call, and
     // whatever it delivers from here on is recorded for the loop below.
     const deliveredByIdle = new Set<number>();
@@ -1267,6 +1425,11 @@ export const createImapProvider = (
     task = outcomes.run('poll', () => occupy(client, async () => {
       let acknowledged = true;
       let highestSeen = 0;
+      if (args.renumbered) {
+        if (await renumberFolder(state, client, cb, deliveredByIdle)) state.renumbered = false;
+        else acknowledged = false;
+        if (retired(state) || state.client !== client) return;
+      }
       if (args.reconcile) {
         // The flags changed and the messages deleted while the server was
         // down. Not held like a delivery: the next start reads the folder
@@ -1283,15 +1446,17 @@ export const createImapProvider = (
         if (retired(state) || state.client !== client) return;
         const from = args.from;
         const listed = await listUids(client, { uid: `${from}:*` });
-        // `N:*` names the highest UID even when it is below N.
+        // `N:*` names the highest UID even when it is below N. A UID the first read listed and did not deliver (it
+        // was paused, or failed) is not known: from here up, it is mail that came while the folder was not listening.
         const fresh = listed
-          .filter((uid) => uid >= from && !args.known.has(uid))
+          .filter((uid) => uid >= from && (!args.known.has(uid) || state.listedUnread.has(uid)))
           .sort((a, b) => a - b);
         for (const uid of listed) highestSeen = Math.max(highestSeen, uid);
         for (const uid of fresh) {
           if (retired(state) || state.client !== client) return;
           if (deliveredByIdle.has(uid)) continue;
-          if (!(await fetchAndEmit(state, uid, 'created', cb))) acknowledged = false;
+          if (await fetchAndEmit(state, uid, 'created', cb)) state.listedUnread.delete(uid);
+          else acknowledged = false;
         }
       }
       for (let i = 0; i < args.goneCandidates.length; i += CATCH_UP_UID_CHUNK) {
@@ -1429,10 +1594,10 @@ export const createImapProvider = (
   const rebuildSequenceMap = async (state: FolderState): Promise<void> => {
     state.seqToUid.clear();
     const client = state.client;
-    if (!client || lastBackfillDays === null) return;
-    const since = new Date(nowOf() - lastBackfillDays * 86400_000);
+    if (!client || lastWindowStart === undefined) return;
+    const window = lastWindowStart === null ? { all: true } : { since: new Date(lastWindowStart) };
     await occupy(client, async () => {
-      const uids = await client.search({ since }, { uid: true });
+      const uids = await client.search(window, { uid: true });
       if (uids === false || uids.length === 0) return;
       const iter = client.fetch(uids, { uid: true }, { uid: true });
       for await (const msg of iter) {
@@ -1552,6 +1717,7 @@ export const createImapProvider = (
           known,
           goneCandidates: [...known].filter((uid) => !inWindow.has(uid)),
           reconcile: starting && state.storedUidNext !== null,
+          ...(starting && state.renumbered ? { renumbered: true } : {}),
         });
       }
       state.attempts = 0;
@@ -1730,7 +1896,7 @@ export const createImapProvider = (
       ...(warnings.length > 0 ? { warnings } : {}) };
   };
 
-  const sendImpl = async (msg: OutgoingMessage): Promise<SentMessageMeta> => {
+  const sendImpl = async (msg: OutgoingMessage, boundary?: MailDispatchBoundary): Promise<SentMessageMeta> => {
     const cfg = opts.config();
     const smtp = cfg.smtp;
     if (!smtp) {
@@ -1750,6 +1916,7 @@ export const createImapProvider = (
           secure: smtp.secure ?? false, username: smtp.username ?? cfg.username,
           password: smtp.password ?? cfg.password, from: smtp.from ?? cfg.username },
         factory: smtpFactory, now: nowOf, uuid: messageIdUuid,
+        ...(boundary ? { boundary } : {}),
       });
     } catch (err) {
       // The mailbox's health counts what a failed send says about the ACCOUNT:
@@ -2155,6 +2322,36 @@ export const createImapProvider = (
    *  no UIDVALIDITY, so a caller that holds the message's RFC id checks it
    *  still matches: a renumbered mailbox hands back another message under
    *  the same UID. `null` when the UID is no longer in the folder. */
+  /** One UID read whole on a client that has EXAMINEd its folder: `null` when the folder no longer has it. The FETCH is
+   *  read to its end, so a client kept for the next read is left between commands. A FETCH on a connection that closed
+   *  under it ends early without an error (`endedEarly`): that throws, never `null`, since the message may still be
+   *  there. */
+  const readUid = async (
+    client: ImapClient,
+    uid: number,
+    folder: string,
+    direction: MailMessageDirection,
+  ): Promise<CanonicalMessage | null> => {
+    let found: (FetchMessageObject & { source: Buffer }) | undefined;
+    for await (const message of client.fetch([uid], { uid: true, flags: true, internalDate: true, source: true }, { uid: true })) {
+      if (message.uid === uid && message.source) found = message as FetchMessageObject & { source: Buffer };
+    }
+    if (found === undefined) {
+      if (client.usable === false) throw new Error(`imap connection closed during the read folder=${folder}`);
+      return null;
+    }
+    return canonicalizeImap(found.source, { uid, folder, direction, flags: found.flags, internalDate: found.internalDate });
+  };
+
+  const endLookup = async (client: ImapClient): Promise<void> => {
+    try {
+      if (client.usable) await client.logout();
+      else client.close();
+    } catch {
+      try { client.close(); } catch { /* best-effort dedicated client close */ }
+    }
+  };
+
   const fetchMessageImpl = async (source_id: string): Promise<CanonicalMessage | null> => {
     const { uid, folder } = parseSourceId(source_id);
     const client = makeClient('__fetch_message__', { lookup: true });
@@ -2162,30 +2359,92 @@ export const createImapProvider = (
       await client.connect();
       const direction = folders.get(folder)?.direction ?? await resolveFolderDirection(client, folder);
       await client.mailboxOpen(folder, { readOnly: true });
-      const iter = client.fetch(
-        [uid],
-        { uid: true, flags: true, internalDate: true, source: true },
-        { uid: true },
-      );
-      for await (const message of iter) {
-        if (message.uid !== uid || !message.source) continue;
-        return await canonicalizeImap(message.source, {
-          uid,
-          folder,
-          direction,
-          flags: message.flags,
-          internalDate: message.internalDate,
-        });
-      }
-      return null;
+      return await readUid(client, uid, folder, direction);
     } finally {
-      try {
-        if (client.usable) await client.logout();
-        else client.close();
-      } catch {
-        try { client.close(); } catch { /* best-effort dedicated client close */ }
-      }
+      await endLookup(client);
     }
+  };
+
+  /** D-413 — `MailProvider.openMessageReader`: `fetchMessageImpl`'s read, on ONE dedicated connection kept between
+   *  reads instead of one per message (live 2026-12-05: a sign-in, a SELECT and a sign-out around every email a
+   *  backfill read). A lookup client, never a folder's sync client: their IDLE is the mailbox's liveness. It EXAMINEs a
+   *  folder only when the read before was in another, and signs in again only when the connection it kept has closed
+   *  (a lookup client closes after 15 s of silence): a read that the closing failed is tried once on a new connection.
+   *  A sign-in that fails is not tried twice. One the server declined fails every later read without signing in
+   *  again: repeated failed sign-ins can lock an account, and a backfill reads thousands of emails. That covers a
+   *  refused password and a server that cannot serve a sign-in now (`imapSignInDeclined`), which a sign-in per
+   *  email would only press harder. */
+  const openMessageReaderImpl = (): MailMessageReader => {
+    let client: ImapClient | null = null;
+    let examined: string | null = null;
+    let refused: unknown;
+    let ended = false;
+    const directions = new Map<string, MailMessageDirection>();
+    const drop = async (): Promise<void> => {
+      const kept = client;
+      client = null;
+      examined = null;
+      if (kept !== null) await endLookup(kept);
+    };
+    const signIn = async (): Promise<ImapClient> => {
+      const next = makeClient('__read_messages__', { lookup: true });
+      try {
+        await next.connect();
+      } catch (err) {
+        try { next.close(); } catch { /* never opened */ }
+        if (imapSignInDeclined(err) || isImapAuthFailure(err)) refused = err;
+        throw err;
+      }
+      return next;
+    };
+    const readOn = async (on: ImapClient, uid: number, folder: string): Promise<CanonicalMessage | null> => {
+      let direction = directions.get(folder) ?? folders.get(folder)?.direction;
+      if (direction === undefined) {
+        direction = await resolveFolderDirection(on, folder);
+        directions.set(folder, direction);
+      }
+      if (examined !== folder) {
+        examined = null;
+        await on.mailboxOpen(folder, { readOnly: true });
+        examined = folder;
+      }
+      return readUid(on, uid, folder, direction);
+    };
+    const readNow = async (source_id: string): Promise<CanonicalMessage | null> => {
+      if (ended) throw new Error('imap message reader is closed');
+      if (refused !== undefined) throw refused;
+      const { uid, folder } = parseSourceId(source_id);
+      const kept = client !== null && client.usable ? client : null;
+      if (kept === null) {
+        await drop();
+        client = await signIn();
+        return readOn(client, uid, folder);
+      }
+      try {
+        return await readOn(kept, uid, folder);
+      } catch (err) {
+        // Closed under this read, as a kept connection can between reads: once more, on a new one. Any other
+        // failure (a folder gone, a refused FETCH) is the read's own.
+        if (kept.usable || ended) throw err;
+        await drop();
+        client = await signIn();
+        return readOn(client, uid, folder);
+      }
+    };
+    // One read at a time: a second one's EXAMINE between the first's and its FETCH would read another folder's UID.
+    let turn: Promise<unknown> = Promise.resolve();
+    return {
+      fetchMessage(source_id: string): Promise<CanonicalMessage | null> {
+        const read = turn.then(() => readNow(source_id));
+        turn = read.catch(() => undefined);
+        return read;
+      },
+      async close(): Promise<void> {
+        ended = true;
+        await turn;
+        await drop();
+      },
+    };
   };
 
   /** Read the message's flags back after a STORE, so the reflected state is
@@ -2408,19 +2667,115 @@ export const createImapProvider = (
     ?? opts.config().username
     ?? '';
 
+  /** D-413 slice 2 — what the mailbox holds of these ids; nothing when it cannot say, so each is read in full, as
+   *  before. */
+  const storedOf = async (
+    lookup: MailStoredMessages | undefined,
+    ids: readonly string[],
+  ): Promise<ReadonlyMap<string, MailStoredMessage>> => {
+    if (!lookup || ids.length === 0) return new Map();
+    try {
+      return await lookup(ids);
+    } catch (err) {
+      opts.log?.('warn', 'imap first read could not tell which messages the mailbox holds; reading them in full', {
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return new Map();
+    }
+  };
+
   /** The backfill body, lifted out of the public `initialScan` so the outcome
    *  reporter can wrap the whole sweep as one attempt. A folder failure does
    *  not prevent the remaining folders from being scanned, but it is rethrown
    *  after the sweep: resolving here tells MailCollection that it may mark the
    *  whole backfill complete. */
   const scanAllFolders = async (scanOpts: InitialScanOptions, signal: AbortSignal): Promise<void> => {
-    lastBackfillDays = scanOpts.backfill_days;
-    const since = new Date(nowOf() - scanOpts.backfill_days * 86400_000);
+    // D-413 slice 3 — from the mailbox's start (all mail: every message); a start's short scan, its days back.
+    lastWindowStart = scanOpts.since !== undefined ? scanOpts.since : nowOf() - scanOpts.backfill_days * 86400_000;
+    const window = lastWindowStart === null ? { all: true } : { since: new Date(lastWindowStart) };
     const failures: unknown[] = [];
     let aborted = false;
+    // A failed folder is not read to its end: the sweep goes on, and the aggregate is rejected after it, so the
+    // collection cannot persist a false `backfill_complete` marker. A stop is no failure of the mailbox's.
+    const failed = (state: FolderState, err: unknown): void => {
+      if (signal.aborted) throw new CollectionStoppedError();
+      outcomes.noteFailure(isImapAuthFailure(err) ? 'auth' : 'transient');
+      markError(`imap initialScan failed folder=${state.folder}`, err);
+      failures.push(err);
+    };
+    // A FETCH on a connection that closed under it ends early without an error: what it did not hand back was not read.
+    const endedEarly = (client: ImapClient, state: FolderState): void => {
+      throwIfStopped(signal);
+      if ((client as { usable?: boolean }).usable === false) {
+        throw new Error(`imap connection closed during the first read folder=${state.folder}`);
+      }
+    };
+    // D-413 slice 2 — list first: each folder's UIDs in the window with their flags, no bodies (which also keeps the
+    // folder's sequence map whole, as its expunges need); then read in full only what the mailbox does not hold whole,
+    // or holds with other flags, highest UID first, so the newest mail comes in first. A restart lists again and reads
+    // what is still missing.
+    let listed = 0;
+    let missingTotal = 0;
+    let read = 0;
+    let through: number | null = null;
+    const progress = (): void => {
+      try { scanOpts.onProgress?.({ listed, missing: missingTotal, read, through }); }
+      catch { /* progress is for showing, never a reason to stop */ }
+    };
+    const plan: Array<{ state: FolderState; missing: number[] }> = [];
     // A snapshot: `close()` empties `folders`, and a connect after it fills the
     // map with the next connection's folders, which this scan must not read.
     for (const state of [...folders.values()]) {
+      throwIfStopped(signal);
+      const client = state.client;
+      if (!client) continue;
+      // D-413 slice 1 — a renumbered folder is not read here: the start's catch-up matches it (`renumberFolder`).
+      if (state.renumbered) continue;
+      pendingQueueSize++;
+      try {
+        await occupy(client, async () => {
+          const uids = await client.search(window, { uid: true });
+          if (!Array.isArray(uids)) throw new Error(`imap initial scan could not search folder=${state.folder}`);
+          scanOpts.onAccessVerified?.();
+          if (uids.length === 0) return;
+          const flags = new Map<number, ReadonlySet<string>>();
+          for await (const msg of client.fetch(uids, { uid: true, flags: true }, { uid: true })) {
+            throwIfStopped(signal);
+            if (!Number.isSafeInteger(msg.uid) || msg.uid <= 0) {
+              throw new Error(`imap initial scan returned an invalid UID folder=${state.folder}`);
+            }
+            if (Number.isSafeInteger(msg.seq) && msg.seq > 0) state.seqToUid.set(msg.seq, msg.uid);
+            flags.set(msg.uid, msg.flags ?? new Set<string>());
+          }
+          endedEarly(client, state);
+          const uidsListed = [...flags.keys()];
+          const missing: number[] = [];
+          for (let at = 0; at < uidsListed.length; at += IMAP_FIRST_READ_BATCH) {
+            const chunk = uidsListed.slice(at, at + IMAP_FIRST_READ_BATCH);
+            const held = await storedOf(scanOpts.storedMessages, chunk.map((uid) => sourceIdFor(uid, state.folder)));
+            for (const uid of chunk) {
+              const row = held.get(sourceIdFor(uid, state.folder));
+              const now = flags.get(uid)!;
+              const same = row?.complete === true
+                && (row.is_read === undefined || row.is_read === now.has('\\Seen'))
+                && (row.is_flagged === undefined || row.is_flagged === now.has('\\Flagged'));
+              if (!same) missing.push(uid);
+            }
+          }
+          listed += uidsListed.length;
+          missingTotal += missing.length;
+          state.listedUnread = new Set(missing);
+          if (missing.length > 0) plan.push({ state, missing: missing.sort((a, b) => b - a) });
+        });
+      } catch (err) {
+        failed(state, err);
+      } finally {
+        pendingQueueSize = Math.max(0, pendingQueueSize - 1);
+      }
+    }
+    progress();
+    for (const { state, missing } of plan) {
+      if (aborted) break;
       throwIfStopped(signal);
       const client = state.client;
       if (!client) continue;
@@ -2430,62 +2785,49 @@ export const createImapProvider = (
         // while each message is stored, so `close()` closes this socket rather
         // than queue a LOGOUT behind the rest of the folder.
         await occupy(client, async () => {
-          const uids = await client.search({ since }, { uid: true });
-          if (!Array.isArray(uids)) throw new Error(`imap initial scan could not search folder=${state.folder}`);
-          scanOpts.onAccessVerified?.();
-          if (uids.length === 0) return;
-          const iter = client.fetch(
-            uids,
-            { uid: true, flags: true, envelope: true, internalDate: true, source: true },
-            { uid: true },
-          );
-          for await (const msg of iter) {
-            throwIfStopped(signal);
-            if (!Number.isSafeInteger(msg.uid) || msg.uid <= 0) {
-              throw new Error(`imap initial scan returned an invalid UID folder=${state.folder}`);
+          for (let at = 0; at < missing.length && !aborted; at += IMAP_FIRST_READ_BATCH) {
+            const batch = missing.slice(at, at + IMAP_FIRST_READ_BATCH);
+            const iter = client.fetch(
+              batch,
+              { uid: true, flags: true, envelope: true, internalDate: true, source: true },
+              { uid: true },
+            );
+            for await (const msg of iter) {
+              throwIfStopped(signal);
+              if (!Number.isSafeInteger(msg.uid) || msg.uid <= 0) {
+                throw new Error(`imap initial scan returned an invalid UID folder=${state.folder}`);
+              }
+              if (!msg.source) {
+                throw new Error(`imap initial scan omitted source uid=${msg.uid} folder=${state.folder}`);
+              }
+              const canonical = await canonicalizeImap(msg.source, {
+                uid: msg.uid,
+                folder: state.folder,
+                direction: state.direction,
+                flags: msg.flags,
+                internalDate: msg.internalDate,
+              });
+              const cont = await scanOpts.onMessage(canonical);
+              lastSuccessfulSyncAt = nowOf();
+              // Not kept (the read was paused or stopped): it does not count.
+              if (!cont) {
+                aborted = true;
+                break;
+              }
+              state.listedUnread.delete(msg.uid);
+              read += 1;
+              const when = canonical.provider_received_at ?? canonical.received_at;
+              through = through === null ? when : Math.min(through, when);
+              progress();
             }
-            if (
-              Number.isSafeInteger(msg.seq)
-              && msg.seq > 0
-              && Number.isSafeInteger(msg.uid)
-              && msg.uid > 0
-            ) {
-              state.seqToUid.set(msg.seq, msg.uid);
-            }
-            if (!msg.source) {
-              throw new Error(`imap initial scan omitted source uid=${msg.uid} folder=${state.folder}`);
-            }
-            const canonical = await canonicalizeImap(msg.source, {
-              uid: msg.uid,
-              folder: state.folder,
-              direction: state.direction,
-              flags: msg.flags,
-              internalDate: msg.internalDate,
-            });
-            const cont = await scanOpts.onMessage(canonical);
-            lastSuccessfulSyncAt = nowOf();
-            if (!cont) {
-              aborted = true;
-              break;
-            }
+            if (!aborted) endedEarly(client, state);
           }
-          // A closed client's FETCH ends early without an error: this folder
-          // was not read to its end.
-          throwIfStopped(signal);
         });
       } catch (err) {
-        // Stopped: the backfill is not complete (so this throws, as a failure
-        // does), and a stop is no failure of the mailbox's.
-        if (signal.aborted) throw new CollectionStoppedError();
-        // Continue through the other folders, then reject the aggregate so the
-        // collection cannot persist a false `backfill_complete` marker.
-        outcomes.noteFailure(isImapAuthFailure(err) ? 'auth' : 'transient');
-        markError(`imap initialScan failed folder=${state.folder}`, err);
-        failures.push(err);
+        failed(state, err);
       } finally {
         pendingQueueSize = Math.max(0, pendingQueueSize - 1);
       }
-      if (aborted) break;
     }
     throwIfStopped(signal);
     if (failures.length > 0) {
@@ -2502,7 +2844,9 @@ export const createImapProvider = (
      *  the server was down, moved-in mail included, so a restart lists only the
      *  days since the last sync. Read after `connect`, as the collection does. */
     get resumesFromCursor() {
-      return connected && folders.size > 0 && [...folders.values()].every((state) => state.storedUidNext !== null);
+      // D-413 slice 1 — a renumbered folder resumes too: its catch-up matches its rows by Message-ID.
+      return connected && folders.size > 0
+        && [...folders.values()].every((state) => state.storedUidNext !== null || state.renumbered);
     },
     // D-239 — a GETTER, not a captured value: the probe constructs a client
     // and we do not want to pay for that (nor to run an injected factory)
@@ -2518,6 +2862,7 @@ export const createImapProvider = (
     },
     accountEmail,
     fetchMessage: fetchMessageImpl,
+    openMessageReader: openMessageReaderImpl,
 
     async connect() {
       if (connected) return;
@@ -2568,13 +2913,20 @@ export const createImapProvider = (
             highestCreated: 0,
             storedUidNext: await loadCursor(folder, uidValidityOf(box)),
             cursorHeld: false,
+            renumbered: await cursorRenumbered(folder, uidValidityOf(box)),
             syncStarted: false,
+            listedUnread: new Set(),
           });
         }
         // Closed while the last folder's cursor was read.
         throwIfStopped(signal);
       } catch (err) {
-        if (!signal.aborted) markError('imap connect failed', err);
+        if (!signal.aborted) {
+          markError('imap connect failed', err);
+          // D-413 — as a connection lost later is (`reportReconnect`): the collection tries a sign-in that failed again,
+          // and only this provider can tell a refused login (`auth`, never tried again) from a socket that went.
+          outcomes.report('reconnect', false, isImapAuthFailure(err) ? 'auth' : 'transient');
+        }
         // Connection admission is all-or-nothing. If folder N fails after
         // folders 1..N-1 opened, close those transports now; otherwise a later
         // connect retry creates a second set while the first remains live.
@@ -2612,10 +2964,11 @@ export const createImapProvider = (
       return outcomes.subscribe(listener);
     },
 
-    async startSync(cb: ProviderSyncCallback): Promise<() => Promise<void>> {
+    async startSync(cb: ProviderSyncCallback, syncOpts?: ProviderSyncOptions): Promise<() => Promise<void>> {
       if (!connected) {
         throw new Error('imap provider: startSync called before connect');
       }
+      syncOptions = syncOpts;
       const signal = session.signal;
       await loadPendingDeliveries();
       // Closed while the journal was read: attach nothing to a closed folder.
@@ -2630,7 +2983,9 @@ export const createImapProvider = (
           continue;
         }
         // What the first scan listed; anything newer arrived before IDLE
-        // attached, and the catch-up fetches it (`startCatchUp`).
+        // attached, and the catch-up fetches it (`startCatchUp`), as it does
+        // what the scan listed and did not read, from the cursor up
+        // (`listedUnread`: the owner paused the read).
         const known = new Set(state.seqToUid.values());
         state.stopIdle = attachListeners(state, cb);
         state.syncStarted = true;
@@ -2645,6 +3000,7 @@ export const createImapProvider = (
           known,
           goneCandidates: [],
           reconcile: state.storedUidNext !== null,
+          ...(state.renumbered ? { renumbered: true } : {}),
         });
       }
       return async (): Promise<void> => {

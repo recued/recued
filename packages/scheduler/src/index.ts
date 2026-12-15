@@ -13,6 +13,9 @@ export { MIN_CRON_INTERVAL_MS, cronIntervalMs, validateCronInterval, nextCronMat
 export {
   BACKFILL_WINDOW_MIN,
   scheduleCronZone,
+  scheduleHandledThrough,
+  isScheduleOccurrenceSkipped,
+  nextScheduleMatch,
   shouldCatchUp,
   countMissedCycles,
   buildBackfillMetadata,

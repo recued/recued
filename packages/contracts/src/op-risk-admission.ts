@@ -43,10 +43,12 @@ import { stripCorePrefix } from './core-pack.js';
 import { grantRefusalSentence } from './grant-refusal-copy.js';
 import {
   resolveSimpleFormOperationPolicy,
+  type AuthorizationProvenance,
   type CatalogOperationResolution,
   type OwnerOverridePolicy,
   type TrustCeiling,
 } from './ingredient-catalog.js';
+import { isEveryTimeLiftReason } from './op-terms.js';
 import type { RiskTier } from './ingredient.js';
 import type { AdmissionDecision, AdmissionDenyCode } from './policy-enforcement.js';
 import type { PreflightOverrideOffer } from './preflight-signal.js';
@@ -469,10 +471,15 @@ const liftCommitmentProposal = (
  *  2026-11-10 may carry `review_send` (the removed send lift), which a session may relax.
  *  ⛔ The proposal was missing (found 2026-11-09): the other three were excluded by name at the gate,
  *  so a held proposal offered "Allow this session", and its grant admitted the next identical
- *  proposal unseen. */
+ *  proposal unseen.
+ *  D-410 slice 1a — an AI automation's cell asking is one too: inside an AI automation nothing stands
+ *  in for an ask (§15.2), so no session grant is offered, minted or matched for it. */
 export const reviewedEachTime = (lift_reason: string | undefined): boolean =>
   lift_reason === 'review_commitment' || lift_reason === 'review_quote_signoff'
-  || lift_reason === 'review_approval_workflow' || lift_reason === 'review_customer_payment';
+  || lift_reason === 'review_approval_workflow' || lift_reason === 'review_customer_payment'
+  || lift_reason === 'ai_automation_cell'
+  // D-410 slice 1b — a term that asks every time (Pay out, Buy, Refund, …): nothing stands in for it either (§15.2).
+  || isEveryTimeLiftReason(lift_reason);
 
 /** An op the gate holds for a review of its own, as `liftCommitmentProposal` reads it. */
 const HELD_FOR_REVIEW: CatalogOperationResolution = {
@@ -487,6 +494,11 @@ const HELD_FOR_REVIEW: CatalogOperationResolution = {
  *  approval decides, D-177 §N.15.6), so an unattended send may be pre-approved. */
 export const opAlwaysReviewed = (slug: string): boolean =>
   liftCommitmentProposal(HELD_FOR_REVIEW, slug).authorization_provenance.lift_reason !== undefined;
+
+/** D-410 slice 1b — which review the gate gives this op each time, if any: a kernel op's terms are derived from it
+ *  (`kernel-op-terms.ts`), so the two cannot disagree. */
+export const opReviewOf = (slug: string): AuthorizationProvenance['lift_reason'] =>
+  liftCommitmentProposal(HELD_FOR_REVIEW, slug).authorization_provenance.lift_reason;
 
 // ════════════════════════════════════════════════════════════════
 // Why a hold asked — the Reason line for a hold no review explains

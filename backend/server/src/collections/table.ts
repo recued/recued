@@ -179,6 +179,8 @@ export interface CollectionTable {
   /** Sum of `size_bytes` across every row. Used to prime the
    *  collection's gate at boot. */
   totalBytes(): number;
+  /** D-413 slice 4 — the oldest row's `received_at`, `null` when there is none: how far back what it stores reaches. */
+  oldestReceivedAt(): number | null;
   /** Every distinct `blob_hash` referenced by a live row. Consumed
    *  by the orphan-CAS sweep to build its keep-set. */
   referencedBlobHashes(): Set<string>;
@@ -1103,6 +1105,7 @@ export const createCollectionTable = (
   const totalBytesStmt = db.prepare(
     `SELECT COALESCE(SUM(size_bytes), 0) AS total FROM ${tableName}`,
   );
+  const oldestReceivedAtStmt = db.prepare(`SELECT MIN(received_at) AS oldest FROM ${tableName}`);
   const referencedBlobsStmt = db.prepare(
     `SELECT DISTINCT blob_hash FROM ${tableName} WHERE blob_hash IS NOT NULL`,
   );
@@ -1214,6 +1217,11 @@ export const createCollectionTable = (
     if (query.modified_since !== undefined) {
       where.push('modified_at >= ?');
       params.push(query.modified_since);
+    }
+    if (query.mail_label !== undefined) {
+      where.push(`json_type(hot_fields, '$.labels') = 'array'
+        AND EXISTS (SELECT 1 FROM json_each(hot_fields, '$.labels') WHERE value = ?)`);
+      params.push(query.mail_label.id);
     }
     if (query.filters) {
       for (const [key, value] of Object.entries(query.filters)) {
@@ -1692,6 +1700,11 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
     return row.total;
   };
 
+  const oldestReceivedAt = (): number | null => {
+    const row = oldestReceivedAtStmt.get() as { oldest: number | null };
+    return typeof row.oldest === 'number' ? row.oldest : null;
+  };
+
   const referencedBlobHashes = (): Set<string> => {
     const rows = referencedBlobsStmt.all() as Array<{ blob_hash: string }>;
     return new Set(rows.map((r) => r.blob_hash));
@@ -1755,6 +1768,7 @@ const search = (query: CollectionSearchQuery): CollectionSearchMatch[] => {
     ensureHotFieldIndex,
     findByHotFieldIn,
     totalBytes,
+    oldestReceivedAt,
     referencedBlobHashes,
     pruneOlderThan,
     dropSchema,

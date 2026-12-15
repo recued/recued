@@ -6,6 +6,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ArchiveBackupHealthStatus, ArchiveBackupIntegrityStatus, LifecycleStatus } from '@recued/contracts';
 
 import { stripSourceComments } from './helpers/source-guards.js';
+import Database from 'better-sqlite3';
+import type { OwnerCheck } from '@recued/contracts';
+import { createOwnerCheckPersonTests } from '../owner-check-person-tests.js';
+import { createOwnerCheckPersonAskStore } from '../storage/owner-check-person-store.js';
+import { createOwnerCheckTestStore } from '../storage/owner-check-test-store.js';
 
 const runtimeMocks = vi.hoisted(() => ({
   wrapServePeerCache: vi.fn(),
@@ -217,6 +222,8 @@ const makeOptions = (
       connectionStore: { tag: 'exec-connection-store' },
       auditLog: { tag: 'exec-audit-log' },
       contractScan: { tag: 'contract-scan' },
+      // D-410 ruling 23, step 23c — the workflows' states, which the tail's sweeps take.
+      workflowStates: { tag: 'workflow-states' },
     },
     circuitStore: { tag: 'circuit-store' },
     certStack: {
@@ -400,6 +407,8 @@ describe('startPostListenerRuntime', () => {
       // future value change surfaces here instead of drifting silently.
       webclientServed: options.webclientServed,
       notificationBlock: options.notificationBlock,
+      // D-410 ruling 23, step 23c — the execute deps' workflow states, for the expiry sweep and the hourly check.
+      workflowStates: (options.executeDeps as unknown as { workflowStates: unknown }).workflowStates,
       runUpdateBootReconcile: options.runUpdateBootReconcile,
       // D-148 § A.5.6 lapse-recovery hop. Matched by SHAPE because the runtime
       // builds a closure here rather than forwarding a value.
@@ -678,6 +687,36 @@ describe('D-232 § 24 — the retry sweep is REACHED at boot', () => {
       mock: { calls: Array<[{ name: string }]> };
     }).mock.calls.map((c) => c[0]?.name);
     expect(names).not.toContain('exchange-retry');
+  });
+
+  it('D-410 ruling 16, part 5c-3 — its colleague sweep records a test ask nobody answered as the check\'s failed test', async () => {
+    // ⛔ THE JOIN: the sweep's own suites hand it the checks' tests themselves, so they stay green whether or not the
+    //    server does — and then a test ask that lapsed would wait forever on the page.
+    runtimeMocks.composeCertStackLate.mockResolvedValue({ tlsCertSource: undefined, tlsRenewerConfigured: false });
+    runtimeMocks.startHousekeepingStartup.mockResolvedValue({ scheduler: undefined });
+    const db = new Database(':memory:');
+    try {
+      const clock = { now: Date.UTC(2026, 11, 5, 9) };
+      const asks = createOwnerCheckPersonAskStore(db, { now: () => clock.now });
+      const tests = createOwnerCheckTestStore(db);
+      const base = makeOptions();
+      const options = makeOptions({
+        storage: { ...base.storage, ownerCheckPersonAskStore: asks, ownerCheckTestStore: tests } as never,
+        executeDeps: { ...base.executeDeps, checkpointStore: { listByRun: async () => [] } } as never,
+      });
+      await startPostListenerRuntime(options);
+      const spec = (options.backgroundServices.registerInterval as unknown as {
+        mock: { calls: Array<[{ name: string; tick: () => Promise<void> | void }]> };
+      }).mock.calls.map((c) => c[0]).find((entry) => entry.name === 'owner-check-person-sweep');
+      expect(spec).toBeDefined();
+      const boss: OwnerCheck = { ingredient_id: 'acme-payouts', operation_id: 'acme-payouts.payout.create', check_id: 'boss',
+        name: 'The boss\'s yes', terms_hash: 'h', source: { kind: 'person', from: ['boss@acme.test'], within_hours: 24 } };
+      await createOwnerCheckPersonTests({ store: asks, tests }).start(boss);
+      clock.now += 24 * 3_600_000;
+      await spec!.tick();
+      expect(tests.get('acme-payouts', 'acme-payouts.payout.create', 'boss')).toMatchObject({ proven: false,
+        result: { colleagues: [{ address: 'boss@acme.test', lapsed: true }] } });
+    } finally { db.close(); }
   });
 
   it('registers the public-address probe round, firing at once, and its tick runs a round', async () => {

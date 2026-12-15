@@ -28,13 +28,13 @@ import { createBridgeDomAdapter } from './bridges/dom-adapter.js';
 import { createPublicFileFetch } from './http-toolkit/http-actions.js';
 import {
   executeLLM, createDefaultRegistry, createQuotaTracker,
-  executeEmbedding, createDefaultEmbeddingsRegistry, isEmbeddingsManifest, LLMError,
+  executeEmbedding, createDefaultEmbeddingsRegistry, isEmbeddingsManifest, LLMError, normalizeLLMSlot,
   type AdapterRegistry, type EmbeddingsAdapterRegistry, type ContentPart, type LLMConfig, type QuotaTracker, type TokenUsage,
 } from '@recued/llm';
 import { tokenUsageToReport } from './chat-token-usage.js';
 import type { RunTokenUsageSink } from './run-token-usage.js';
 import { filePreviewKind, isBatchCapableAISlug, isTempFileRef } from '@recued/contracts';
-import type { ChunkedUploadAuditInfo, ConnectionKind, ExecutionSource, GatewayCallAudit, TempFileRef, WebChatTab } from '@recued/contracts';
+import type { ChunkedUploadAuditInfo, ConnectionKind, ExecutionSource, GatewayCallAudit, MailComposeModelSlot, TempFileRef, WebChatTab } from '@recued/contracts';
 import type { CacheStore } from '@recued/cache';
 import type { PiiKnownValueSource } from '@recued/transforms';
 import type { RunKnownValues } from './run-known-values.js';
@@ -58,9 +58,13 @@ export { resolveLLMConfigFromEnv } from './llm-env.js';
 export { resolveVaultFromEnv, mergeVault } from './vault-env.js';
 
 /** Pooled sessions consult the dispatching call's ambient binding, so a warm
- * channel never retains the recovery or cancellation state of its opener. */
+ * channel never retains the recovery or cancellation state of its opener. A
+ * reviewed call's approval is checked again at each write (D-261). */
 const recoveryMcpStream = (handle: McpStreamHandle, scopes?: ReturnType<typeof createConnectionCacheScopes>): McpStreamHandle => ({
-  send: data => { scopes?.assertRecoveryActive(); assertProviderHandoffActive(); return handle.send(data); },
+  send: data => {
+    scopes?.assertRecoveryActive(); assertProviderHandoffActive(); currentPreapprovalIo()?.recheckProvider();
+    return handle.send(data);
+  },
   onMessage: listener => handle.onMessage(listener),
   onClose: listener => handle.onClose(listener),
   onError: listener => handle.onError(listener),
@@ -135,6 +139,7 @@ const reviewedApiDeps = (deps: ConnectionApiHandlerDeps, checkConnectionRevision
   ...(deps.managedOAuthFetch ? { managedOAuthFetch: (...args) => {
     cacheScopes?.assertRecoveryActive();
     assertProviderHandoffActive();
+    currentPreapprovalIo()?.recheckProvider();
     return deps.managedOAuthFetch!(...args);
   } } satisfies Partial<ConnectionApiHandlerDeps> : {}),
   decodeAuth: async row => {
@@ -171,7 +176,7 @@ const reviewedHttp: Adapter = call => {
   const assertHandoff = captureProviderHandoffFence();
   return executeHTTP(call, async () => {
     assertPreapprovalOrdinaryRun(); await currentPreapprovalIo()?.beforeProvider('http', call); assertHandoff();
-  }, (...args) => { assertHandoff(); return globalThis.fetch(...args); });
+  }, (...args) => { assertHandoff(); currentPreapprovalIo()?.recheckProvider(); return globalThis.fetch(...args); });
 };
 const runMcp: Adapter = call => {
   const assertHandoff = captureProviderHandoffFence();
@@ -553,6 +558,26 @@ export interface ConnectionGatewayAuditDetail {
    *  scope` so the DURABLE row holds the forensic detail the spec mandates
    *  (D-165:933`), not just the in-memory event. */
   path_scope?: GatewayCallAudit['path_scope'];
+  /** D-410 slice 1a — inside an AI automation, the grid decision that decided the call, carried verbatim from
+   *  `GatewayCallAudit.grid` (§8). */
+  grid?: GatewayCallAudit['grid'];
+  /** D-410 slice 1c — a call refused against the record it settles: its cause, record and fix, carried verbatim from
+   *  `GatewayCallAudit.refusal`, so the durable row keeps the record (§8). */
+  refusal?: GatewayCallAudit['refusal'];
+  /** D-410 slice 1c — the run a refused call was in (`GatewayCallAudit.run_id`). */
+  run_id?: string;
+  /** D-410 slice 6 — inside an AI automation, why a read outside its reach was refused, and how many records a lookup
+   *  found that were not the sender's (`GatewayCallAudit.reach_refusal`, `.reach_dropped`). */
+  reach_refusal?: GatewayCallAudit['reach_refusal'];
+  reach_dropped?: number;
+  /** D-410 slice 8 — a Pay out or Refund that went through, as it read back (`GatewayCallAudit.payout`). */
+  payout?: GatewayCallAudit['payout'];
+  /** D-410 slice 9 — what the owner's lift did for the call (`GatewayCallAudit.lift`): the log and the digest say whether
+   *  it ran on evidence or on the owner's word (§8). */
+  lift?: GatewayCallAudit['lift'];
+  /** D-410 ruling 16 — the owner's own checks for the call: which ran and what each vouched with, which of Recued's it
+   *  passed over, and whether it ran on the owner's word (§3.8, §8: "the log says whose checks each action ran on"). */
+  owner_checks?: GatewayCallAudit['owner_checks'];
 }
 
 const newGatewayAuditId = (now: number): string =>
@@ -571,8 +596,18 @@ const newGatewayAuditId = (now: number): string =>
 export const createGatewayAuditEmitter = (
   auditLog: AuditLogStore,
   now: () => number = Date.now,
+  /** D-410 slice 9, piece 3 — the ledger of actions that ran on the owner's word, told of every call (it keeps only
+   *  those), so the op's row on its pack's page counts them without scanning the log. D-410 slice 10 — told each call's
+   *  whole row: the composition tells each AI automation's ledger too (`gateCallLedgers`), which reads more of it. */
+  ownerWord?: { observe(event: GatewayCallAudit): void },
+  /** D-410 ruling 22, step 3a — the decisions of each call's chain (who let it through), told of every call. */
+  decisions?: Pick<import('./storage/run-decision-store.js').RunDecisionStore, 'observe'>,
+  /** D-410 ruling 22, step 3c — what each of those decisions keeps of the call: the conversation it came from. */
+  decisionExtra?: import('./storage/run-decision-store.js').RunDecisionObserveExtra,
 ): ((event: GatewayCallAudit) => void) =>
   (event) => {
+    ownerWord?.observe(event);
+    decisions?.observe(event, decisionExtra);
     const ts = now();
     const detail: ConnectionGatewayAuditDetail = {
       source: CONNECTION_GATEWAY_AUDIT_SOURCE,
@@ -602,6 +637,20 @@ export const createGatewayAuditEmitter = (
       // D-165 P3.path-picker (Slice 3b) — carry the path-scope forensic detail
       // into the DURABLE row (only set on a `path_scope_violation`).
       ...(event.path_scope !== undefined ? { path_scope: event.path_scope } : {}),
+      // D-410 slice 1a — and, inside an AI automation, the grid decision that decided the call.
+      ...(event.grid !== undefined ? { grid: event.grid } : {}),
+      // D-410 slice 1c — and a refusal's cause, record and fix, and its run.
+      ...(event.refusal !== undefined ? { refusal: event.refusal } : {}),
+      ...(event.run_id !== undefined ? { run_id: event.run_id } : {}),
+      // D-410 slice 6 — and a read outside an automation's reach, or a lookup's records kept from its turn.
+      ...(event.reach_refusal !== undefined ? { reach_refusal: event.reach_refusal } : {}),
+      ...(event.reach_dropped !== undefined ? { reach_dropped: event.reach_dropped } : {}),
+      // D-410 slice 8 — and a payout or refund, as it read back.
+      ...(event.payout !== undefined ? { payout: event.payout } : {}),
+      // D-410 slice 9 — and what the owner's lift did for it.
+      ...(event.lift !== undefined ? { lift: event.lift } : {}),
+      // D-410 ruling 16 — and the owner's own checks: whose checks it ran on, or none, on the owner's word.
+      ...(event.owner_checks !== undefined ? { owner_checks: event.owner_checks } : {}),
     };
     void auditLog
       .logActivity({
@@ -769,13 +818,23 @@ const createLLMAdapter = (
   runTokenUsage?: RunTokenUsageSink,
   piiKnownValues?: () => PiiKnownValueSource | undefined,
   piiKnownValuesRuns?: RunKnownValues,
+  mailComposeModelSlot?: MailComposeModelSlot,
 ): Adapter => {
   const adapters = createDefaultRegistry();
   const embeddingsAdapters = createDefaultEmbeddingsRegistry();
   return async (resolved) => {
-    const signal = currentRunAbortContext()?.signal;
+    const run = currentRunAbortContext();
+    const signal = run?.signal;
     const assertHandoff = captureProviderHandoffFence();
     assertHandoff();
+    const admitAiDispatch = () => {
+      assertHandoff();
+      run?.before_ai_dispatch?.({
+        recipe_id: resolved.stepMeta?.recipe_id,
+        step_id: resolved.stepMeta?.step_id,
+        ingredient_slug: resolved.slug,
+      });
+    };
     const guardedAdapters: AdapterRegistry = key => {
       const adapter = adapters(key);
       return { ...adapter, complete: (...args) => { assertHandoff(); return adapter.complete(...args); } };
@@ -797,9 +856,18 @@ const createLLMAdapter = (
         runTokenUsage.record(run_id, tokenUsageToReport(usage));
       }
     };
+    // Drafting uses the selected slot's live configuration and speed. The pin
+    // goes into routing after recipe inputs have been validated.
+    const config = resolveLlmConfig?.() ?? llmConfig;
+    let modelInput = resolved.input;
+    if (mailComposeModelSlot) {
+      const slot = normalizeLLMSlot(config?.[mailComposeModelSlot], mailComposeModelSlot);
+      if (!slot) throw new LLMError('AI_LLM_UNAVAILABLE', 'The selected model slot is unavailable. Choose another model or Automatic.');
+      modelInput = { ...modelInput, 'llm.pin_slot': mailComposeModelSlot, 'llm.model_hint': slot.speed };
+    }
     // Budget enforcement
     if (checkBudget) {
-      const hint = (resolved.input['llm.model_hint'] as string) ?? 'quality';
+      const hint = (modelInput['llm.model_hint'] as string) ?? 'quality';
       const expected = hint === 'fast' ? 4000 : 8000;
       if (checkBudget(expected)) {
         throw new Error('AI_TOKEN_BUDGET_EXCEEDED: Daily token budget exhausted. Increase budget via `recued llm set-budget <tokens>` or wait until tomorrow.');
@@ -814,7 +882,6 @@ const createLLMAdapter = (
     // snapshot when no resolver is wired (tests / out-of-tree). One adapter
     // serves every `kind:'ai'` ingredient, so it gates here when nothing is
     // configured rather than at boot.
-    const config = resolveLlmConfig?.() ?? llmConfig;
     if (!config) {
       throw new LLMError(
         'AI_LLM_UNAVAILABLE',
@@ -833,6 +900,7 @@ const createLLMAdapter = (
         adapters: signal ? guardedEmbeddings : embeddingsAdapters,
         quota,
         onTokenUsage: emitUsage,
+        beforeDispatch: run?.before_ai_dispatch ? admitAiDispatch : undefined,
       });
     }
     // D-172 P5 / N.8 — when an ai-* `llm.data` is a `data.file` (CAS) ref and
@@ -844,7 +912,7 @@ const createLLMAdapter = (
     const reviewed = currentPreapprovalIo();
     const input = await resolveAiFileRef(
       resolved.slug,
-      resolved.input,
+      modelInput,
       reviewed ? recordId => reviewed.readAiFile(recordId) : fileRead,
       resolved.stepMeta?.run_id,
       { textAsText: !reviewed },
@@ -872,6 +940,14 @@ const createLLMAdapter = (
         assertPreapprovalOrdinaryRun(); await reviewed?.beforeAiProvider(resolved, request);
         assertHandoff();
       },
+      // The step that hands the request to the provider; nothing in it awaits (`beforeDispatch`). A
+      // reviewed call checks its approval here once more (D-261), first, so a refusal spends neither
+      // the schedule's AI call nor the source's allowance and is not taken for a sent request.
+      beforeDispatch: run?.before_ai_dispatch || reviewed ? () => {
+        reviewed?.recheckAiProvider();
+        admitAiDispatch();
+        reviewed?.markAiProviderEntered();
+      } : undefined,
     });
   };
 };
@@ -1034,7 +1110,7 @@ export const createNamespaceStores = (
 export const createBoundExecutor = (
   config: ServerExecutorConfig,
   stores: NamespaceStores,
-  recipeContext?: { recipe_id: string; recipe_ttl: number },
+  recipeContext?: { recipe_id: string; recipe_ttl: number; mailComposeModelSlot?: MailComposeModelSlot },
   /** D-145 engine-wiring slice 3b.3 — `withIngredientCache` `onStatus`
    *  observer. Forwarded straight into the L1 ingredient cache so the
    *  commit Gateway can flag an L1-hit commit `cached`. Only consumed
@@ -1073,6 +1149,7 @@ export const createBoundExecutor = (
     config.runTokenUsage,
     config.piiKnownValues,
     config.piiKnownValuesRuns,
+    recipeContext?.mailComposeModelSlot,
   );
   const adapterRegistry = createAdapterRegistry({
     http: reviewedHttp,
@@ -1162,9 +1239,10 @@ export const createBoundExecutor = (
 
   // D-402 slice B4 — an Act call's data steps carry `{{item.*}}` templates that Act's own data engine
   // binds per item, so outside a foreach (where nothing else is `item`) they reach it unresolved, as
-  // they do from the toolkit, which passes its steps in whole.
+  // they do from the toolkit. Row conditionals always bind to the captured row.
   const resolveRefs = (obj: Record<string, unknown>, slug?: string) =>
-    resolveDeep(obj, stores, slug === 'dom-act' && stores.item === undefined ? { deferItem: true } : undefined) as Record<string, unknown>;
+    resolveDeep(obj, stores, slug === 'dom-act'
+      ? { deferItem: stores.item === undefined, deferBrowserRowConditional: true } : undefined) as Record<string, unknown>;
 
   const raw = createIngredientExecutor({
     manifestLoader: async slug => {

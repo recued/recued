@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { noteEditRevision } from '../../../backend/server/src/note-edit-revision.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installWorkProjectPickerFixture } from './helpers/work-project-picker-fixture.js';
 
@@ -256,18 +257,20 @@ test('a late stored-name read preserves typing and the next project choice', asy
 
 test('removing a note project reindexes the remaining picker safely while an older name is in flight', async ({ page }) => {
   const fixture = await boot(page, 'note', fixture => fixture.holdName('project-a'));
+  const expectedRevision = noteEditRevision(fixture.note());
   try {
     await expect.poll(() => fixture.waiting('project-a')).toBe(true); await expect(input(page, 'related_project-1')).toHaveValue('Launch · Imported');
     await editor(page, 'note').locator('[data-form-array-remove="related_project"][data-form-array-index="0"]').click();
     fixture.release('project-a'); await expect(input(page, 'related_project-0')).toHaveValue('Launch · Imported');
     await editor(page, 'note').getByRole('button', { name: 'Save', exact: true }).click(); await expect(editor(page, 'note')).toHaveCount(0);
     expect(fixture.note().related_project_ids).toEqual(['project-b']);
-    expect(fixture.writes).toEqual([{ kind: 'note', id: 'note-one', related_project_ids: ['project-b'] }]);
+    expect(fixture.writes).toEqual([{ kind: 'note', id: 'note-one', related_project_ids: ['project-b'], expected_revision: expectedRevision }]);
   } finally { fixture.dispose(); }
 });
 
 test('clears note project selections through Clear and saves an empty project list', async ({ page }) => {
   const fixture = await boot(page, 'note');
+  const expectedRevision = noteEditRevision(fixture.note());
   try {
     await expect(input(page, 'related_project-0')).toHaveValue('Launch · Recued');
     await picker(page, 'related_project-0').getByRole('button', { name: 'Clear selection', exact: true }).click();
@@ -276,7 +279,7 @@ test('clears note project selections through Clear and saves an empty project li
     await expect(page.locator('[data-ref-picker-value][data-form-ref-target="data.project"]')).toHaveCount(0);
     await editor(page, 'note').getByRole('button', { name: 'Save', exact: true }).click(); await expect(editor(page, 'note')).toHaveCount(0);
     expect(fixture.note().related_project_ids).toEqual([]);
-    expect(fixture.writes).toEqual([{ kind: 'note', id: 'note-one', related_project_ids: [] }]);
+    expect(fixture.writes).toEqual([{ kind: 'note', id: 'note-one', related_project_ids: [], expected_revision: expectedRevision }]);
   } finally { fixture.dispose(); }
 });
 

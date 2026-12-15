@@ -30,6 +30,7 @@ test('opens exact saved task, contact and filtered Search settings and restores 
     await findViews(page, query); await viewHit(page, n).press('Enter'); await expect(page).toHaveURL(new RegExp('#views/' + savedViewId(n) + '$'));
     await expect(page.locator('[data-search-saved-view-return]')).toHaveAttribute('href', '#data/search');
     if (n === 1) {
+      await page.getByRole('button', { name: 'Task filters', exact: true }).click();
       await expect(page.getByRole('combobox', { name: 'Task status', exact: true })).toHaveValue('open'); await expect(page.getByRole('combobox', { name: 'Due date', exact: true })).toHaveValue('overdue');
     } else if (n === 2) await expect(page.locator('[data-recued-data-contact-search]')).toHaveValue('Alex');
     else { await expect(viewQuery(page)).toHaveValue('follow-up'); await expect(viewType(page)).toHaveValue('run'); await expect(page.locator('[data-search-run-filter="outcome"]')).toHaveValue('failed'); }
@@ -71,10 +72,12 @@ test('refuses stale, hidden and removed selections and rechecks again before mou
   await openViewSearch(page); await findViews(page, 'Overdue');
   await page.evaluate(() => { window.__savedViewSearch.rows = window.__savedViewSearch.rows.map(row => row.id.endsWith('001') ? { ...row, revision: 2, name: 'Changed queue' } : row); });
   await viewHit(page, 1).press('Enter'); await expect(viewNotice(page)).toContainText('could not be confirmed'); await expect(viewNotice(page)).toBeFocused(); await expect(page).toHaveURL(/#data\/search$/u);
-  await refreshViews(page).click(); await viewHit(page, 1).press('Enter'); await expect(page.getByRole('combobox', { name: 'Due date', exact: true })).toHaveValue('overdue'); await page.locator('[data-search-saved-view-return]').click();
+  const taskFilters = page.getByRole('button', { name: 'Task filters', exact: true });
+  await refreshViews(page).click(); await viewHit(page, 1).press('Enter'); await taskFilters.click();
+  await expect(page.getByRole('combobox', { name: 'Due date', exact: true })).toHaveValue('overdue'); await page.locator('[data-search-saved-view-return]').click();
   await page.evaluate(() => { const selected = window.__savedViewSearch.rows.find(row => row.id.endsWith('001'))!; window.__savedViewSearch.getReplies = [selected, { ...selected, revision: selected.revision + 1 }]; });
   await viewHit(page, 1).press('Enter'); await expect(page.locator('[data-recued-data-route]')).toContainText('Return to search and refresh saved views');
-  await expect(page.getByRole('combobox', { name: 'Due date', exact: true })).toHaveCount(0); await page.locator('[data-search-saved-view-return]').click();
+  await expect(taskFilters).toHaveCount(0); await page.locator('[data-search-saved-view-return]').click();
   await page.evaluate(() => { window.__savedViewSearch.rows = window.__savedViewSearch.rows.map(row => row.id.endsWith('001') ? { ...row, hidden: true } : row); });
   await viewHit(page, 1).press('Enter'); await expect(viewNotice(page)).toContainText('could not be confirmed'); await refreshViews(page).click(); await expect(viewHits(page)).toHaveCount(0);
 });

@@ -104,3 +104,35 @@ describe('DOM-ready navigation uses its verified departure document', () => {
     expect(t.outcome).toEqual({ status: 'ok', outputs: { page: '7:DOC8', url: t.destination, title: 'Initial' } });
   });
 });
+
+describe('a top-level click while the tab loads resources', () => {
+  it.each([
+    { name: 'same document', domReady: false, mode: 'same' },
+    { name: 'pending reload', domReady: false, mode: 'pending' },
+    { name: 'new document', domReady: false, mode: 'replacement' },
+    { name: 'DOM-ready same document', domReady: true, mode: 'same' },
+    { name: 'DOM-ready reload starting during the click watch', domReady: true, mode: 'pending' },
+  ] as const)('checks the original document for $name', async ({ domReady, mode }) => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(0);
+    const url = 'https://app.example.com/current';
+    const tabs: PageTabsChrome = {
+      async query() { return []; }, async create() { throw new Error('No creation expected'); }, async remove() {},
+      async get() {
+        const pending = mode === 'pending' && (!domReady || Date.now() >= 100);
+        return { id: 7, status: 'loading', url, ...(pending ? { pendingUrl: url } : {}) };
+      },
+    };
+    const scripting: DocumentScripting = {
+      async executeScript({ func }) {
+        expect(func).toBe(pageIdentity);
+        return [{ documentId: mode === 'replacement' ? 'DOC9' : 'DOC8', result: { url, title: 'Current', loading: true } }];
+      },
+    };
+    const native = chromePageTabs(tabs, scripting, async ms => { vi.setSystemTime(Date.now() + ms); });
+    const outcome = await native.pageAfterClick(7, { page: '7:DOC8', url }, 'https://app.example.com/*',
+      { settleMs: 200, loadMs: 500 }, () => false, { domReady });
+    expect(outcome).toEqual(mode === 'same'
+      ? { moved: false, page: '7:DOC8', url, title: 'Current', loading: true } : { moved: true });
+    expect(Date.now()).toBe(domReady && mode === 'same' ? 200 : 500);
+  });
+});

@@ -72,9 +72,11 @@ const bindResult = (outcome: DispatchOutcome, bridge: BrowserBridge,
   };
   Object.assign(outputs, bind(outputs));
   if (Array.isArray(outputs.tabs)) outputs.tabs = outputs.tabs.filter(record).map(bind);
-  // The Bridge names cross-origin frame documents inside cleaned HTML too.
+  if (Array.isArray(outputs.opened_tabs)) outputs.opened_tabs = outputs.opened_tabs.filter(record).map(bind);
+  if (record(outputs.destination_tab)) outputs.destination_tab = bind(outputs.destination_tab);
+  // The Bridge names separately readable frame documents inside cleaned HTML too.
   // Those handles must not escape without their owning browser namespace.
-  if (typeof outputs.html === 'string') outputs.html = outputs.html.replace(/<iframe\b[^>]*>/g, tag =>
+  if (typeof outputs.html === 'string') outputs.html = outputs.html.replace(/<(?:iframe|frame|embed)\b[^>]*>/g, tag =>
     tag.replace(/ page="(\d{1,10}:[\w-]{1,128})"/, (_match, page: string) => {
       const src = / src="([^"]*)"/.exec(tag)?.[1];
       if (src) {

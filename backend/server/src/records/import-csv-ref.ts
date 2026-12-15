@@ -165,7 +165,9 @@ export const composeRecordsOperationExecutor = (
   run_id: string,
 ) => (call: RecordsExecutionCall): unknown => {
   const resolved = resolveRecordsImportCsvRef(call, run_id);
-  const result = execute(resolved.call);
+  const result = execute(resolved.call.binding.action === 'import'
+    ? { ...resolved.call, import_run_id: run_id }
+    : resolved.call);
   return resolved.source_sha256 === undefined
     ? result
     : { ...(result as RecordsImportResult), source_sha256: resolved.source_sha256 };

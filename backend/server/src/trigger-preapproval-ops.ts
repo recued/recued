@@ -38,11 +38,15 @@ import {
   kernelOpReach,
   kernelOpRiskTier,
   mergeWriteRecipients,
+  OP_TERMS,
   opAlwaysReviewed,
+  operationTermsOf,
+  operationTripwireOf,
   parseOpId,
   stepRecipientSources,
   writeRecipients,
   stripCorePrefix,
+  termsAStepMayCall,
   triggerPreapprovalHasDoor,
   type IngredientManifest,
   type OwnerOverridePolicy,
@@ -247,6 +251,19 @@ export const recipeStepWrites = (
     const recipients = recipientsOf.get(write.op);
     return recipients !== undefined ? { ...write, recipients } : write;
   };
+  // D-410 slice 12e, its fourth part — an op a term may make ask every time at any of its steps: a term may hold only
+  // for some of an op's calls (Rental Book's contract update, at a step that ends the tenancy), and a pre-approval
+  // names the op, which is listed once, at its first step.
+  const everyTimeOps = new Set<string>();
+  for (const [, step] of concreteSteps(recipe, deps)) {
+    const op = opOfConcreteStep(step, deps);
+    const manifest = op === undefined ? null : deps.manifestOf(step.ingredient as string) ?? null;
+    const input = step.input as { operation?: unknown; args?: unknown } | undefined;
+    if (op === undefined || !isCatalogForm(manifest) || typeof input?.operation !== 'string'
+      || (manifest!.operations as Record<string, unknown>)[input.operation] === undefined) continue;
+    if ((termsAStepMayCall(operationTermsOf(manifest!, input.operation), input.args) ?? [])
+      .some((term) => OP_TERMS[term.term]?.asks_every_time === true)) everyTimeOps.add(op);
+  }
   for (const [id, step] of concreteSteps(recipe, deps)) {
     const op = opOfConcreteStep(step, deps);
     if (op === undefined || seen.has(op)) continue;
@@ -262,15 +279,24 @@ export const recipeStepWrites = (
     const approval = ruling?.approval ?? (isOperationApproval(spec?.approval) ? spec!.approval : undefined)
       ?? approvalFloorForRisk(risk);
     if (free.has(id) && risk === 'write' && approval !== 'always' && !opAlwaysReviewed(op)) continue;
+    // D-410 slices 1b and 2 — as the gate resolves a pack's op: a term that asks every time, and, since a trigger's run
+    // is one nobody watches, a money flag its pack has not answered, each ask every time with nothing standing in (§3.5,
+    // §15.2), so neither is offered ahead. (A pack's op reaches others, so it is never a write the owner's automation
+    // runs freely, above.)
+    const catalogOp = spec !== undefined && typeof operation === 'string' ? operation : undefined;
+    const everyTime = catalogOp !== undefined && everyTimeOps.has(op);
+    const flagged = catalogOp !== undefined && operationTripwireOf(manifest!, catalogOp, ruling?.rank).stands;
     seen.add(op);
     const label = opLabel(op, spec !== undefined ? spec.description : manifest?.description);
     writes.push(withRecipients(risk === 'destructive'
       ? { op, label, offerable: false, reason: 'It deletes or can\'t be undone.' }
-      : opAlwaysReviewed(op)
+      : opAlwaysReviewed(op) || everyTime
         ? { op, label, offerable: false, reason: 'Each one needs your review.' }
         : approval === 'always'
           ? { op, label, offerable: false, reason: 'It\'s set to ask every time.' }
-          : { op, label, offerable: true }));
+          : flagged
+            ? { op, label, offerable: false, reason: 'Recued flagged it as one that may move money, so it asks every time.' }
+            : { op, label, offerable: true }));
   }
   // B7 — a vendor-neutral write: a write, which each CRM's own op still answers for at the gate (a
   // CRM's op set to ask every time asks every time).

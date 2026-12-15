@@ -103,7 +103,8 @@ export const readCustomerJobCandidates = (db: Database.Database,input: {
     const fields = [`CASE WHEN json_valid(q.quote_json) THEN json_extract(q.quote_json,'$.customer') END`,
       `CASE WHEN json_valid(q.quote_json) THEN json_extract(q.quote_json,'$.label') END`,
       `CASE WHEN json_valid(q.quote_json) THEN json_extract(q.quote_json,'$.reference') END`,
-      `CASE WHEN json_valid(q.plan_json) THEN json_extract(q.plan_json,'$.invoice_ref') END`];
+      `CASE WHEN json_valid(q.plan_json) THEN json_extract(q.plan_json,'$.invoice_ref') END`,
+      `CASE WHEN json_valid(q.plan_json) THEN json_extract(q.plan_json,'$.billing.balance.invoice_ref') END`];
     // ⛔ `+r.job_id`, NOT `r.job_id`. job_id is a TEXT column, so a bare comparison gives it
     // TEXT affinity, and SQLite cannot then look the expression index quote_signoffs_job_root
     // up (it has none): it scanned every sign-off for every root, 2,101 jobs x 10,505

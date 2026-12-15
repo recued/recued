@@ -115,6 +115,13 @@ export interface AskExtras {
   /** D-234 § 234.4f — the document the answerer opens to READ before deciding.
    *  Bounded at {@link ASK_BODY_MAX} on entry; the far side may have written it. */
   body?: string;
+  /** D-410 slice 10, part 3 — LISTED, NEVER SENT. The ask is kept and listed where the owner reads what waits
+   *  (Approvals, the top bar's count, Reception), and delivered to no channel: no messenger, no Bridge, no passive
+   *  notice, no push. The app's lists hear of it by their own bus kind (`notification.ask_listed`), which no Bridge
+   *  names, so nothing anywhere shows a notice of it, and quiet hours have nothing of it to hold. It closes as any ask
+   *  does (`notification.ask_closed`). Persisted with the ask, so a restart lists it again the same way. For a call
+   *  the owner chose to keep waiting with no notice of its own: a held batch's Hold. */
+  listed_only?: true;
   /** Host-reserved, cryptographically random ask capability for a durable
    * idempotency mapping. Ordinary callers omit this and let the block mint.
    * The caller MUST persist the value before invoking `ask`; the block then
@@ -407,6 +414,9 @@ export interface PendingAsk {
    *  so it lives and dies with the conversation and needs no second store or
    *  eviction rule. ⛔ Never copied into `message` — see {@link AskExtras}. */
   body?: string;
+  /** D-410 slice 10, part 3 — listed, never sent ({@link AskExtras.listed_only}): its one channel is the app's list,
+   *  and recovery lists it again rather than delivering it. */
+  listed_only?: true;
   /** Host-authored evidence retained for paired owner review and recovery. */
   resource_review?: import('@recued/contracts').ResourceReview;
   /** Recorded once `status` leaves `open`. */

@@ -190,11 +190,11 @@ export const createPublicFileFetch = (fetchOptions: HttpActionDeps['fetchOptions
   let fetched: PublicFetchResult;
   try {
     fetched = await publicFetch(address, { ...fetchOptions, maxBytes: DOWNLOAD_MAX_BYTES, overflow: 'fail',
-      timeoutMs: SERVER_FIRST_TIMEOUT_MS, idleTimeoutMs: SERVER_FIRST_IDLE_MS });
+      timeoutMs: SERVER_FIRST_TIMEOUT_MS, idleTimeoutMs: SERVER_FIRST_IDLE_MS, parallelDownload: true });
   } catch (error) {
     return { kind: 'refused', reason: error instanceof Error ? error.message : String(error) };
   }
-  if (fetched.status < 200 || fetched.status >= 300) {
+  if (fetched.status < 200 || fetched.status >= 300 || fetched.status === 206) {
     return { kind: 'refused', reason: `${fetched.url} answered ${String(fetched.status)}` };
   }
   const mime = essenceOf(fetched);

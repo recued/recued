@@ -111,6 +111,10 @@ export interface SituationReadContext {
    *  as a question about that time does. The evening notice lists the morning's run and the
    *  afternoon's call, which a forward list drops once they end. Never an input. */
   throughTheDay?: true;
+  /** Host-only (D-342 §64, 2026-12-12): a read that lists pursuits (`include_pursuits`) marks the steps the suggestions'
+   *  own read would, and takes nothing: no step offered, no milestone review, no smaller goal. A stream asks it whether a
+   *  day the Agenda lists nothing for has a step due. Never an input. */
+  peekPursuitSteps?: true;
   signal?: AbortSignal;
 }
 export interface SituationQueryDeps {
@@ -188,6 +192,16 @@ const itemOf = (fact: SituationFact, reasons: Set<SituationReason>, query: Situa
   ...(fact.sphere ? { sphere: fact.sphere } : {}), updated_at: fact.updated_at,
   ...(fact.details ? { details: fact.details } : {}),
   ...(fact.recorded ? { recorded: fact.recorded } : {}),
+  ...(fact.progress_since ? { progress_since: fact.progress_since } : {}),
+  // 2026-12-02 — with the idea the pursuit's last review gave, when it has one.
+  ...(fact.review_milestone ? { review_milestone: fact.review_milestone } : {}),
+  ...(fact.suggest_step ? { suggest_step: fact.suggest_step } : {}),
+  // 2026-12-07 (D-342 §42) — where a pursuit offered a step stands against a number to reach by a day.
+  ...(fact.pace ? { pace: fact.pace } : {}),
+  // 2026-12-05 — the bigger pursuits it is part of, the nearest first.
+  ...(fact.part_of ? { part_of: fact.part_of } : {}),
+  // 2026-12-06 (D-342 §39) — a milestone's date and the days left to it.
+  ...(fact.milestone ? { milestone: fact.milestone } : {}),
   ...(fact.context ? { context: fact.context } : {}),
   ...tripOf(fact.trip),
 });

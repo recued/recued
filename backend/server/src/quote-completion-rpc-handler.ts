@@ -64,7 +64,7 @@ export const openCompletionResponse = async (deps: ReceptionRpcDeps, entry: {
 };
 
 export const handleCompletionPrepare = (deps: ReceptionRpcDeps, input: QuoteCompletionPrepareInput, caller: Caller) => run(async () => {
-  const service = serviceFor(deps,caller); shape(input,['signoff_id','delivery_summary','expiry_days']);
+  const service = serviceFor(deps,caller); shape(input,['signoff_id','delivery_summary','expiry_days','deliverables']);
   const completion = service.prepare(input);
   try {
     const preview = await handleReceptionEndpointPreviewDraft(deps,draft(deps,completion.completion_id),{ instance_id: caller!.instance_id });

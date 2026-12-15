@@ -16,7 +16,10 @@ import type {
 import { RefPicker, renderActionLabel, type IconName } from '@recued/ui-shared';
 
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
+import { openFilePreview } from '../files/file-preview.js';
+import { focusListTarget, readListScroll, restoreListScroll, type ListScrollPosition } from '../shell/list-preview-continuity.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
+import { mountIntakeDetailsInbox, type IntakeDetailsInboxMethod } from './intake-details-inbox.js';
 import {
   buildReceptionInboxApproveDispatch,
   buildReceptionInboxListDispatch,
@@ -89,6 +92,7 @@ export type ReceptionInboxConn = Conn<
     | 'reception.inbox.list'
     | 'reception.inbox.approve'
     | 'reception.inbox.reject'
+    | IntakeDetailsInboxMethod
     // D-173 D10 (2026-11-28) — keep a turned-away request; export them all; and the setting that clears
     // them (`reception.inbox.auto_cleanup_days`), read only when the owner opens it.
     | 'reception.inbox.keep'
@@ -100,6 +104,8 @@ export type ReceptionInboxConn = Conn<
     | 'reception.inbox.remove'
     | 'data.file.usage'
     | 'data.file.mutate'
+    | 'data.file.attachments.preview'
+    | 'data.file.read'
     // D-174 ref-picker — the held-op "Destination" field resolves its
     // options from the work-entity Source registry (no new rpc).
     | 'work_entity.source.list'
@@ -114,6 +120,9 @@ export const RECEPTION_INBOX_CLEANUP_ATTR = 'data-recued-reception-inbox-cleanup
 /** 2026-11-28 — Remove on a turned-away request: `start`, then `with-file` / `request-only` / `cancel`. */
 export const RECEPTION_INBOX_REMOVE_ATTR = 'data-recued-reception-inbox-remove';
 const CLEANUP_DAYS_KEY = 'reception.inbox.auto_cleanup_days';
+const WORKSPACE_ATTR = 'data-recued-reception-inbox-workspace';
+const BACK_ATTR = 'data-recued-reception-inbox-back';
+const DECISION_OPTION_ATTR = 'data-recued-reception-inbox-option';
 
 export interface ReceptionInboxPanelOptions {
   host: HTMLElement;
@@ -124,6 +133,8 @@ export interface ReceptionInboxPanelOptions {
   /** The panel is reusable below either a route h1 or a settings h2. */
   headingLevel?: 2 | 3;
   initialTargetId?: string;
+  /** The routed inbox shares the shell's scrollbar for its queue and review. */
+  pageScrollRoot?: HTMLElement;
 }
 
 export interface ReceptionInboxPanelMount {
@@ -166,6 +177,8 @@ interface ReceptionInboxControlDraft {
 interface ReceptionInboxDecisionDraft {
   readonly fields: ReadonlyMap<string, ReceptionInboxControlDraft>;
   readonly reason: string;
+  readonly reasonOpen: boolean;
+  readonly allowOpen: boolean;
 }
 
 interface ReceptionInboxDraftFocus {
@@ -230,6 +243,32 @@ export const RECEPTION_INBOX_STYLES = `
   font-size: 18px;
   font-weight: 700;
   letter-spacing: -0.015em;
+}
+.reception-inbox-visitor-updates {
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.reception-inbox-visitor-updates :is(h3, h4, h5) {
+  margin: 0 0 8px;
+}
+.reception-inbox-visitor-updates ul {
+  padding: 0;
+  margin: 0 0 8px;
+  list-style: none;
+}
+.reception-inbox-visitor-updates li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.reception-inbox-visitor-updates time {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+.reception-inbox-visitor-text {
+  white-space: pre-wrap;
 }
 .reception-inbox-meta,
 .reception-inbox-muted {
@@ -782,9 +821,18 @@ export const mountReceptionInboxPanel = (
   const titleTag = opts.headingLevel === 2 ? 'h2' : 'h3';
   const sectionHeadingTag = opts.headingLevel === 2 ? 'h3' : 'h4';
   const detailSubheadingTag = opts.headingLevel === 2 ? 'h4' : 'h5';
+  const visitorUpdates = mountIntakeDetailsInbox(doc, opts.conn, sectionHeadingTag);
   const root = doc.createElement('div');
   root.setAttribute('data-recued-reception-inbox', '');
   opts.host.appendChild(root);
+  const pageScrollRoot = opts.pageScrollRoot;
+  const narrowPage = pageScrollRoot ? doc.defaultView?.matchMedia?.('(max-width: 820px)') : undefined;
+  let queueScroll: ListScrollPosition | undefined;
+  const isReviewOpen = (): boolean => root.getAttribute(WORKSPACE_ATTR) === 'review';
+  const setReviewOpen = (open: boolean): void => {
+    if (pageScrollRoot) root.setAttribute(WORKSPACE_ATTR, open ? 'review' : 'queue');
+  };
+  setReviewOpen(false);
 
   let state: InternalState = {
     view: 'open',
@@ -838,6 +886,25 @@ export const mountReceptionInboxPanel = (
   let pendingViewSwitch: ReceptionInboxView | null = null;
   const decisionDrafts = new Map<string, ReceptionInboxDecisionDraft>();
   let renderedDraftHoldId: string | null = null;
+
+  const queueRow = (holdId: string): HTMLElement | null =>
+    root.querySelector<HTMLElement>(`[${RECEPTION_INBOX_ROW_ATTR}="${CSS.escape(holdId)}"]`);
+  const returnToQueue = (): void => {
+    if (!pageScrollRoot) return;
+    const position = queueScroll;
+    queueScroll = undefined;
+    setReviewOpen(false);
+    render();
+    restoreListScroll(pageScrollRoot, position);
+    const row = state.selected_hold_id === null ? null : queueRow(state.selected_hold_id);
+    if (focusListTarget(row)) {
+      if (position === undefined) row?.scrollIntoView?.({ block: 'nearest' });
+    } else {
+      const heading = root.querySelector<HTMLElement>(`[${RECEPTION_INBOX_HEADING_ATTR}]`);
+      heading?.setAttribute('tabindex', '-1');
+      focusListTarget(heading);
+    }
+  };
 
   const decisionOwnsFocus = (decision: ReceptionInboxDecisionFocus): boolean =>
     renderedDraftHoldId === decision.hold_id
@@ -1045,11 +1112,13 @@ export const mountReceptionInboxPanel = (
     const reason = (root.querySelector(
       `[${RECEPTION_INBOX_REASON_ATTR}]`,
     ) as HTMLTextAreaElement | null)?.value ?? '';
-    if (fields.size === 0 && reason.length === 0) {
+    const reasonOpen = root.querySelector(`[${DECISION_OPTION_ATTR}="reason"]`)?.hasAttribute('open') === true;
+    const allowOpen = root.querySelector(`[${DECISION_OPTION_ATTR}="allow"]`)?.hasAttribute('open') === true;
+    if (fields.size === 0 && reason.length === 0 && !reasonOpen && !allowOpen) {
       decisionDrafts.delete(renderedDraftHoldId);
       return;
     }
-    decisionDrafts.set(renderedDraftHoldId, { fields, reason });
+    decisionDrafts.set(renderedDraftHoldId, { fields, reason, reasonOpen, allowOpen });
   };
 
   const discardDecisionDraft = (holdId: string): void => {
@@ -1060,6 +1129,12 @@ export const mountReceptionInboxPanel = (
   const render = (focusDecision = false): void => {
     if (disposed) return;
     const activeBeforeRender = doc.activeElement as HTMLElement | null | undefined;
+    const focusedQueueHold = activeBeforeRender?.getAttribute?.(RECEPTION_INBOX_ROW_ATTR) ?? null;
+    const backWasFocused = activeBeforeRender?.hasAttribute?.(BACK_ATTR) === true;
+    const focusedDecisionOption = activeBeforeRender?.tagName === 'SUMMARY'
+      ? activeBeforeRender.parentElement?.getAttribute(DECISION_OPTION_ATTR) ?? null
+      : null;
+    const visitorUpdateHadFocus = !!activeBeforeRender && visitorUpdates.root.contains?.(activeBeforeRender);
     const decisionBeforeRender = pendingDecisionFocus ?? pendingDecisionRetryFocus;
     const decisionWasFocused = decisionBeforeRender !== null && decisionOwnsFocus(decisionBeforeRender);
     const acknowledgedHoldBeforeRender = activeBeforeRender?.getAttribute?.(RECEPTION_INBOX_ACKNOWLEDGE_ATTR) ?? null;
@@ -1173,6 +1248,10 @@ export const mountReceptionInboxPanel = (
       selected_hold_id: state.selected_hold_id,
       now: now(),
     });
+    if (currentModel.selected === null) {
+      setReviewOpen(false);
+      queueScroll = undefined;
+    }
     if (
       destinationLoad === 'idle'
       && currentModel.selected?.fields.some(isReceptionDestinationPickerField) === true
@@ -1192,16 +1271,24 @@ export const mountReceptionInboxPanel = (
     header.className = 'reception-inbox-head';
     shell.appendChild(header);
 
+    if (pageScrollRoot) {
+      const back = makeButton(doc, 'Back to Inbox', returnToQueue);
+      back.setAttribute(BACK_ATTR, '');
+      header.appendChild(back);
+      if (backWasFocused && isReviewOpen()) focusListTarget(back);
+    }
     const titleWrap = doc.createElement('div');
+    titleWrap.className = 'reception-inbox-heading-group';
     header.appendChild(titleWrap);
     const title = doc.createElement(titleTag);
     title.className = 'reception-inbox-title';
     title.setAttribute(RECEPTION_INBOX_HEADING_ATTR, '');
-    title.textContent = 'Reception Inbox';
+    title.textContent = pageScrollRoot ? 'Inbox' : 'Reception Inbox';
     titleWrap.appendChild(title);
     const meta = doc.createElement('div');
     meta.className = 'reception-inbox-meta';
-    meta.textContent = `${currentModel.view_label} - ${currentModel.total_items} ${currentModel.total_items === 1 ? 'item' : 'items'}`;
+    const count = `${currentModel.total_items} ${currentModel.total_items === 1 ? 'item' : 'items'}`;
+    meta.textContent = pageScrollRoot ? count : `${currentModel.view_label} - ${count}`;
     titleWrap.appendChild(meta);
 
     const toolbar = doc.createElement('div');
@@ -1295,6 +1382,10 @@ export const mountReceptionInboxPanel = (
       refreshButton.focus({ preventScroll: true });
       if (!state.loading) pendingRefreshFocus = false;
     }
+    if (state.view === 'open') {
+      shell.appendChild(visitorUpdates.root);
+      if (visitorUpdateHadFocus) activeBeforeRender?.focus({ preventScroll: true });
+    }
 
     if (state.error !== null) {
       const error = doc.createElement('div');
@@ -1349,7 +1440,12 @@ export const mountReceptionInboxPanel = (
             row.hold_id === state.selected_hold_id ? 'true' : 'false',
           );
           btn.addEventListener('click', () => {
-            targetToSelect = undefined;pendingDetailFocusHoldId = row.hold_id;
+            targetToSelect = undefined;
+            pendingDetailFocusHoldId = row.hold_id;
+            if (pageScrollRoot) {
+              queueScroll = readListScroll(pageScrollRoot);
+              setReviewOpen(true);
+            }
             // A Remove confirmation belongs to its own request.
             if (removal !== null && removal.hold_id !== row.hold_id) removal = null;
             state = {
@@ -1399,6 +1495,31 @@ export const mountReceptionInboxPanel = (
     const detail = doc.createElement('div');
     detail.className = 'reception-inbox-detail';
     body.appendChild(detail);
+    if (pageScrollRoot) {
+      detail.addEventListener('focusin', (event) => {
+        if (!isReviewOpen() && currentModel.selected !== null) {
+          setReviewOpen(true);
+        }
+        const target = event.target as HTMLElement | null;
+        const footer = detail.querySelector('.reception-inbox-decision-footer');
+        if (!target || !footer || footer.contains(target)) return;
+        // Let the browser finish scrolling to the focused control, then account
+        // for the part of the viewport covered by the sticky footer.
+        doc.defaultView?.requestAnimationFrame?.(() => {
+          if (disposed || doc.activeElement !== target) return;
+          const overlap = target.getBoundingClientRect().bottom - footer.getBoundingClientRect().top;
+          if (overlap >= 0) pageScrollRoot.scrollTop += Math.ceil(overlap + 8);
+        });
+      });
+      for (const queue of [header, list]) {
+        queue.addEventListener('focusin', () => {
+          if (!narrowPage?.matches) {
+            setReviewOpen(false);
+            queueScroll = undefined;
+          }
+        });
+      }
+    }
     renderDetail(detail, currentModel.selected);
 
     // (Re-)attach destination pickers to the freshly-painted form shells.
@@ -1471,9 +1592,20 @@ export const mountReceptionInboxPanel = (
         heading?.getAttribute(RECEPTION_INBOX_DETAIL_HEADING_ATTR)
         === detailFocusHoldId
       ) {
-        if (isActivation) heading.focus();
-        else heading.focus({ preventScroll: true });
+        if (isActivation && pageScrollRoot && narrowPage?.matches) {
+          if (isReviewOpen()) {
+            restoreListScroll(pageScrollRoot, { top: 0, left: 0 });
+            focusListTarget(heading);
+          } else {
+            focusListTarget(queueRow(detailFocusHoldId));
+          }
+        } else if (isActivation) heading.focus();
+        else focusListTarget(heading);
       }
+    }
+    if (pageScrollRoot && !isActivation && focusedQueueHold !== null && !(narrowPage?.matches && isReviewOpen())) {
+      const row = queueRow(focusedQueueHold) ?? (state.selected_hold_id === null ? null : queueRow(state.selected_hold_id));
+      focusListTarget(row);
     }
     if (pendingInboxHeadingFocus && state.selected_hold_id === null) {
       pendingInboxHeadingFocus = false;
@@ -1520,6 +1652,9 @@ export const mountReceptionInboxPanel = (
     }
     if (acknowledgedHoldBeforeRender !== null && acknowledgedHoldBeforeRender === state.selected_hold_id) {
       root.querySelector<HTMLInputElement>(`[${RECEPTION_INBOX_ACKNOWLEDGE_ATTR}]`)?.focus({ preventScroll: true });
+    }
+    if (focusedDecisionOption !== null && focusedDestinationHoldId === state.selected_hold_id) {
+      focusListTarget(root.querySelector<HTMLElement>(`[${DECISION_OPTION_ATTR}="${CSS.escape(focusedDecisionOption)}"] > summary`));
     }
   };
 
@@ -1581,8 +1716,13 @@ export const mountReceptionInboxPanel = (
 
   const refresh = async (view: ReceptionInboxView = state.view): Promise<void> => {
     if (disposed) return;
+    if (view === 'open') void visitorUpdates.refresh();
     const gen = ++loadGeneration;
-    if (view !== state.view) removal = null;
+    if (view !== state.view) {
+      removal = null;
+      setReviewOpen(false);
+      queueScroll = undefined;
+    }
     state = { ...state, view, loading: true, error: null };
     render();
     try {
@@ -1610,7 +1750,11 @@ export const mountReceptionInboxPanel = (
       const priorSelectedHoldId = state.selected_hold_id;
       const targeted = targetToSelect ? reconciledItems.find(item=>item.hold_id === targetToSelect || item.args.signoff_id === targetToSelect || item.args.completion_id === targetToSelect || item.source.record_ref === targetToSelect) : undefined;
       const requestedTarget = targetToSelect;
-      if (targeted) { pendingDetailFocusHoldId = targeted.hold_id;targetToSelect = undefined; }
+      if (targeted) {
+        setReviewOpen(true);
+        pendingDetailFocusHoldId = targeted.hold_id;
+        targetToSelect = undefined;
+      }
       const selectedHoldId = targeted ? targeted.hold_id : requestedTarget ? null : stillSelected
         ? priorSelectedHoldId
         : priorSelectedHoldId === null
@@ -2226,12 +2370,14 @@ export const mountReceptionInboxPanel = (
     chips.className = 'reception-inbox-toolbar';
     chips.style.marginTop = '8px';
     parent.appendChild(chips);
-    appendChip(doc, chips, detail.item.top_tier_label);
+    appendChip(doc, chips, detail.destination_label === null
+      ? detail.item.top_tier_label : `After approval · ${detail.destination_label}`);
     appendChip(doc, chips, detail.item.status);
     // A turned-away request has no operation left to name: no empty chip.
     if (detail.item.operation_id !== '') appendChip(doc, chips, detail.item.operation_id);
 
     if (detail.attachment !== null) {
+      const file = detail.attachment;
       const attachment = doc.createElement('div');
       attachment.className = 'reception-inbox-attachment';
       parent.appendChild(attachment);
@@ -2242,6 +2388,21 @@ export const mountReceptionInboxPanel = (
       );
       attachment.appendChild(doc.createElement('br'));
       appendChip(doc, attachment, `scan ${detail.attachment.scan_label}`);
+      if (file.file_id) {
+        const preview = doc.createElement('button');
+        preview.type = 'button';
+        preview.textContent = 'Preview attachment';
+        preview.addEventListener('click', () => {
+          void openFilePreview(doc, {
+            record_id: file.file_id, filename: file.filename,
+            ...(file.selection_revision ? { selection_revision: file.selection_revision } : {}),
+          }, {
+            preview: args => opts.conn('data.file.attachments.preview', args),
+            read: args => opts.conn('data.file.read', args),
+          });
+        });
+        attachment.appendChild(preview);
+      }
       if (detail.attachment.warning !== null) {
         const warn = doc.createElement('div');
         warn.className = 'reception-inbox-help';
@@ -2269,7 +2430,9 @@ export const mountReceptionInboxPanel = (
         });
         label.appendChild(checkbox);
         label.appendChild(
-          doc.createTextNode(' I have looked at this file. Attach it anyway'),
+          doc.createTextNode(detail.item.source_kind === 'intake_form'
+            ? ' I have reviewed the attachment and want to continue.'
+            : ' I have looked at this file. Attach it anyway'),
         );
         attachment.appendChild(label);
       }
@@ -2370,6 +2533,25 @@ export const mountReceptionInboxPanel = (
       if (field.affects_target) appendChip(doc, wrap, 'changes where it goes', true);
     }
 
+    const footer = pageScrollRoot ? doc.createElement('footer') : parent;
+    const options = pageScrollRoot ? doc.createElement('div') : null;
+    if (options !== null) {
+      footer.className = 'reception-inbox-decision-footer';
+      options.className = 'reception-inbox-decision-options';
+      footer.appendChild(options);
+      parent.appendChild(footer);
+    }
+    const appendOption = (kind: 'reason' | 'allow', label: string, open: boolean): HTMLElement | null => {
+      if (options === null) return null;
+      const disclosure = doc.createElement('details');
+      disclosure.setAttribute(DECISION_OPTION_ATTR, kind);
+      if (open) disclosure.setAttribute('open', '');
+      const summary = doc.createElement('summary');
+      summary.textContent = label;
+      disclosure.appendChild(summary);
+      options.appendChild(disclosure);
+      return disclosure;
+    };
     const reason = doc.createElement('textarea');
     reason.className = 'reception-inbox-reason';
     reason.setAttribute(RECEPTION_INBOX_REASON_ATTR, '');
@@ -2377,11 +2559,16 @@ export const mountReceptionInboxPanel = (
     reason.placeholder = 'Why you are saying no';
     reason.value = decisionDraft?.reason ?? '';
     reason.disabled = state.in_flight;
-    parent.appendChild(reason);
+    const reasonOption = appendOption(
+      'reason',
+      decisionDraft?.reason ? 'Edit rejection reason' : 'Add a rejection reason',
+      decisionDraft?.reasonOpen === true,
+    );
+    (reasonOption ?? parent).appendChild(reason);
 
     const actions = doc.createElement('div');
     actions.className = 'reception-inbox-detail-actions';
-    parent.appendChild(actions);
+    footer.appendChild(actions);
     const approvePending =
       pendingDecisionFocus?.hold_id === detail.item.hold_id
       && pendingDecisionFocus.action === 'approve';
@@ -2440,7 +2627,8 @@ export const mountReceptionInboxPanel = (
         RECEPTION_INBOX_DECISION_ATTR,
         'approve-allow',
       );
-      actions.appendChild(allowButton);
+      const allowOption = appendOption('allow', 'Allow future requests', decisionDraft?.allowOpen === true);
+      (allowOption ?? actions).appendChild(allowButton);
     }
     const rejectPending =
       pendingDecisionFocus?.hold_id === detail.item.hold_id
@@ -2462,7 +2650,7 @@ export const mountReceptionInboxPanel = (
       const disabled = doc.createElement('div');
       disabled.className = 'reception-inbox-help';
       disabled.textContent = detail.approve_disabled_reason;
-      parent.appendChild(disabled);
+      footer.appendChild(disabled);
     }
     if (detail.immutable_arg_keys.length > 0) {
       const immutable = doc.createElement('div');
@@ -2496,7 +2684,7 @@ export const mountReceptionInboxPanel = (
       error: state.error,
     }),
     refresh,
-    hasInFlightWork: () => !disposed && state.in_flight,
+    hasInFlightWork: () => !disposed && (state.in_flight || visitorUpdates.hasInFlightWork()),
     select: (holdId) => {
       if (!state.items.some((item) => item.hold_id === holdId)) return;
       targetToSelect = undefined;state = { ...state, selected_hold_id: holdId, error: null, acknowledge_risk: false };
@@ -2505,6 +2693,7 @@ export const mountReceptionInboxPanel = (
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      visitorUpdates.dispose();
       teardownDestinationPickers();
       for (const unsub of unsubs) {
         try {

@@ -1,6 +1,6 @@
 export { executeRecipe } from './execute.js';
 export { simulateRecipe, type RecipeSimulationInput, type RecipeSimulationResult, type SimulatedStep } from './recipe-simulation.js';
-export { runRecipeRegression, normalizeRecipeRegressionSuite, normalizeRegressionRecipe } from './recipe-regression.js';
+export { runRecipeRegression, normalizeRecipeRegressionSuite, normalizeRegressionRecipe, checkRecipeRegressionAssertion } from './recipe-regression.js';
 // D-157 Part C — held-action idempotency resolves a recipe's variable defaults
 // the SAME way the engine does (the audit `config_snapshot` carries resolved
 // defaults; the dedup key must match) via the canonical extractor.
@@ -126,6 +126,8 @@ export {
   describeCatalogAuthority,
   runCatalogOperation,
   resolveCatalogRecordsPath,
+  // D-410 part 5c, step 3b — a case's booking call, decided by its automation's grid at its case.
+  aiAutomationCaseBookingOptions,
 } from './catalog-gateway.js';
 export type { CatalogDispatchDescription } from './catalog-gateway.js';
 

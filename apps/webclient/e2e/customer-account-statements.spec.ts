@@ -22,11 +22,15 @@ const statement = async (page: Page) => {
   await open(page);await panel(page).getByRole('button',{ name: /^View account statement for Morgan/ }).click();
   await expect(view(page).getByRole('button',{ name: 'Download account statement',exact: true })).toBeEnabled();
 };
-const review = async (page: Page) => {
-  await statement(page);await email(page).getByLabel('Customer email',{ exact: true }).fill('morgan@example.test');
+const reviewEmail = async (page: Page) => {
+  await email(page).getByLabel('Customer email',{ exact: true }).fill('morgan@example.test');
   await email(page).getByLabel('Mail account',{ exact: true }).selectOption('work');
   await email(page).getByRole('button',{ name: 'Review account statement email',exact: true }).click();
   await expect(page.getByRole('textbox',{ name: 'Subject',exact: true })).toHaveValue(/^Customer account statement:/);
+};
+const review = async (page: Page) => {
+  await statement(page);
+  await reviewEmail(page);
 };
 test.beforeEach(async ({ page }) => {
   const headers = await readFile(resolve(import.meta.dirname,'../public/_headers'),'utf8');
@@ -43,6 +47,69 @@ test('opens accounts on demand and keeps same-named unlinked jobs out of the sta
   await expect(copy).toContainText('Currency: GBP');await expect(copy).toContainText('Currency: EUR');
   await expect(copy).toContainText('Customer still owes: 90.0000 GBP');await expect(copy).toContainText('Refund still owed to customer: 8.0000 GBP');
   expect(await page.evaluate(() => window.__customerAccounts.calls.some(call => call.method === 'execute' || call.method === 'mail.drafts.create'))).toBe(false);
+});
+test('opens account work with exact review and request destinations',async ({ page }) => {
+  await open(page);
+  await panel(page).getByRole('link',{ name: /^Open work for Morgan/ }).click();
+  const work = page.getByRole('region',{ name: 'Customer account open work',exact: true });
+  await expect(work.getByRole('heading',{ name: /^Open work — Morgan/ })).toBeFocused();
+  const review = work.getByRole('region',{ name: 'Needs your action',exact: true });
+  await expect(review.getByRole('heading',{ name: 'Job 1',exact: true })).toBeVisible();
+  await expect(review).toContainText('Scope change reply recorded');
+  await expect(review.getByRole('link',{ name: 'Review sign-off reply',exact: true }))
+    .toHaveAttribute('href','#reception/inbox/aaaaaaaa-aaaa-aaaa-aaaa-000000000301');
+  const waiting = work.getByRole('region',{ name: 'Waiting on the customer',exact: true });
+  await expect(waiting.getByRole('heading',{ name: 'Job 2',exact: true })).toBeVisible();
+  await expect(waiting.getByRole('link',{ name: 'View completion request',exact: true }))
+    .toHaveAttribute('href','#reception/endpoints/aaaaaaaa-aaaa-aaaa-aaaa-000000000302');
+  await expect(work.getByRole('heading',{ name: 'Job 3',exact: true })).toHaveCount(0);
+  await page.goBack();
+  await expect(panel(page).getByRole('heading',{ name: 'Customer accounts',exact: true })).toBeVisible();
+});
+test('keeps the loaded account jobs through a timeout and applies the current results on retry', async ({ page }) => {
+  await open(page);
+  await panel(page).getByRole('link', { name: /^Open work for Morgan/ }).click();
+  const work = page.getByRole('region', { name: 'Customer account open work', exact: true });
+  const status = work.getByRole('status');
+  const refresh = work.getByRole('button', { name: 'Refresh open work', exact: true });
+  const waitingAction = work.getByRole('link', { name: 'View completion request', exact: true });
+  await expect(waitingAction).toBeVisible();
+
+  await page.evaluate(() => {
+    window.__customerAccounts.hold('reception.accounts.work');
+    window.__customerAccounts.failWork('timeout');
+  });
+  await refresh.press('Enter');
+  await expect.poll(() => page.evaluate(() => window.__customerAccounts.pending())).toBe(true);
+  await expect(status).toHaveText('Refreshing open work…');
+  await expect(work.getByRole('listitem')).toHaveCount(2);
+  await expect(waitingAction).toHaveAttribute('href', '#reception/endpoints/aaaaaaaa-aaaa-aaaa-aaaa-000000000302');
+  await page.evaluate(() => window.__customerAccounts.release());
+  await expect(status).toContainText('Showing the last loaded results.');
+  const retry = work.getByRole('button', { name: 'Retry refresh', exact: true });
+  await expect(retry).toBeFocused();
+  await expect(work.getByRole('listitem')).toHaveCount(2);
+
+  await page.evaluate(() => {
+    window.__customerAccounts.recordCompletionReply();
+    window.__customerAccounts.hold('reception.accounts.work');
+  });
+  await retry.press('Enter');
+  await expect.poll(() => page.evaluate(() => window.__customerAccounts.pending())).toBe(true);
+  await waitingAction.focus();
+  await page.evaluate(() => window.__customerAccounts.release());
+  const reviewAction = work.getByRole('region', { name: 'Needs your action', exact: true })
+    .getByRole('link', { name: 'Review completion reply', exact: true });
+  await expect(reviewAction).toBeFocused();
+  await expect(reviewAction).toHaveAttribute('href', '#reception/inbox/aaaaaaaa-aaaa-aaaa-aaaa-000000000303');
+  await expect(waitingAction).toHaveCount(0);
+  await expect(status).toBeEmpty();
+
+  await page.evaluate(() => window.__customerAccounts.failWork('resource_changed'));
+  await refresh.press('Enter');
+  await expect(status).toContainText('The linked jobs changed.');
+  await expect(work.getByRole('listitem')).toHaveCount(0);
+  await expect(work.getByRole('button', { name: 'Retry loading open work', exact: true })).toBeFocused();
 });
 test('requires explicit confirmation before saving the chosen jobs',async ({ page }) => {
   await edit(page);await editor(page).getByLabel('Customer account name',{ exact: true }).fill('Morgan studio');
@@ -137,7 +204,16 @@ test('rejects a response belonging to another account',async ({ page }) => {
   await expect(view(page)).toContainText('does not match the selected job or account');await expect(view(page).getByRole('button',{ name: 'Download account statement',exact: true })).toBeDisabled();
 });
 test('prepares a private draft without sending and preserves the normal owner review',async ({ page }) => {
-  await review(page);expect(await page.evaluate(() => window.__customerAccounts.calls.some(call => call.method === 'execute'))).toBe(false);
+  await page.setViewportSize({ width: 1280,height: 620 });
+  await statement(page);
+  await view(page).getByText('Full statement and transaction history',{ exact: true }).click();
+  await view(page).getByRole('heading',{ name: /^Customer account statement/ }).evaluate(heading => heading.scrollIntoView({ block: 'start' }));
+  await expect(view(page).getByRole('heading',{ name: 'GBP',exact: true })).toBeInViewport();
+  await expect(view(page).getByRole('heading',{ name: 'EUR',exact: true })).toBeInViewport();
+  await expect(view(page).getByRole('button',{ name: 'Download account statement',exact: true })).toBeInViewport();
+  await expect(email(page).getByRole('button',{ name: 'Review account statement email',exact: true })).toBeInViewport({ ratio: 1 });
+  await reviewEmail(page);
+  expect(await page.evaluate(() => window.__customerAccounts.calls.some(call => call.method === 'execute'))).toBe(false);
   await page.getByRole('button',{ name: 'Send',exact: true }).click();await expect.poll(() => page.evaluate(() => window.__customerAccounts.calls.filter(call => call.method === 'execute').length)).toBe(1);await expect(page.getByRole('dialog')).toBeHidden();
 });
 test('rechecks the account before preparing email and keeps the recipient after refusal',async ({ page }) => {

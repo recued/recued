@@ -34,6 +34,7 @@ export interface MailboxChoice {
   readonly collection: MailboxCollection;
   /** It can send mail now. Always false for a calendar. */
   readonly can_send: boolean;
+  readonly receive_incarnation?: string;
   /** What tells it apart besides its name: a mailbox's address. */
   readonly detail?: string;
 }

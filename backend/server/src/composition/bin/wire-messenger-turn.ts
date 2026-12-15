@@ -24,6 +24,7 @@ import {
   buildMessengerCredentialResolvers,
   buildMessengerTransports,
 } from './messenger-transport-leaves.js';
+import { startMessengerTyping, type MessengerTypingTimes } from './messenger-typing.js';
 
 /** Accept one verified inbound vendor payload for a messenger turn.
  *  Resolves `true` when the payload is a user message in the bound
@@ -78,6 +79,8 @@ export interface ComposeMessengerTurnIngestDeps {
   now?: () => number;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** When the conversation first shows the bot typing, and how often again (`messenger-typing.ts`). */
+  typingTimes?: MessengerTypingTimes;
 }
 
 export const credentialKey = (token: string): string => createHash('sha256').update(token).digest('hex');
@@ -152,6 +155,8 @@ export const composeMessengerTurnIngest = (
         return credential ? { ...credential, account: await accountFor(vendor, credential.token) } : null;
       },
       send: (message) => transports[vendor].send(message),
+      // D-342 §72 — "typing…" for a turn that carries the conversation on after an approval.
+      ...(transports[vendor].sendTyping ? { sendTyping: transports[vendor].sendTyping } : {}),
       ...(fileCollection && transports[vendor].sendAttachment ? {
         attachments: createMessengerAttachmentSource(fileCollection, deps.downloadDir),
         sendAttachment: transports[vendor].sendAttachment,
@@ -293,15 +298,20 @@ export const composeMessengerTurnIngest = (
       const saved = saveTarget !== undefined
         ? await deps.saveReplyDraft!({ session_id: command.session_id, message_id: saveTarget, source: inbound.source })
         : undefined;
-      await orchestrator.runMessengerTurn({ channel: executionChannel, sessionStore: orchestrator.sessionStore,
-        inbound, queue_turn_id: turn, assert_active: assertActive, complete_turn: complete,
-        model_routing_snapshot: command.input.model_routing_snapshot as ReturnType<typeof queue.routing>,
-        ...(replyTo ? { native_reply_to: replyTo, native_reply_vendor: vendor } : {}),
-        native_reply_context: replyContext,
-        ...(saved !== undefined ? { fixed_answer: saved } : {}),
-        ...(parsed?.thread_id ? { native_thread_id: parsed.thread_id } : {}),
-        ...(ownerVerified ? { owner_verified: true as const } : {}),
-      });
+      // D-342 §69 — the bot shows typing while the turn works on its answer, until the answer is saved.
+      const stopTyping = startMessengerTyping(transports[vendor], { recipient: credential.recipient, token: credential.token,
+        ...(parsed?.thread_id ? { thread_id: parsed.thread_id } : {}) }, deps.typingTimes);
+      try {
+        await orchestrator.runMessengerTurn({ channel: executionChannel, sessionStore: orchestrator.sessionStore,
+          inbound, queue_turn_id: turn, assert_active: assertActive, complete_turn: () => { stopTyping(); complete(); },
+          model_routing_snapshot: command.input.model_routing_snapshot as ReturnType<typeof queue.routing>,
+          ...(replyTo ? { native_reply_to: replyTo, native_reply_vendor: vendor } : {}),
+          native_reply_context: replyContext,
+          ...(saved !== undefined ? { fixed_answer: saved } : {}),
+          ...(parsed?.thread_id ? { native_thread_id: parsed.thread_id } : {}),
+          ...(ownerVerified ? { owner_verified: true as const } : {}),
+        });
+      } finally { stopTyping(); }
     });
     try { await channel.ingest(payload); }
     catch (error) { log?.('warn', `messenger turn failed (${vendor})`, { turn_id: turn }); throw error; }

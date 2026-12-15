@@ -129,6 +129,10 @@ export interface DispatchRequest {
   bridge_id?: string;
   /** Internal hint, acted on only with the explicit ready-click opt-in. */
   ready_check?: BridgeReadinessCheck;
+  /** An explicit step check to verify inside an inline action document. */
+  inline_check?: BridgeReadinessCheck;
+  /** Wait for a changed native choice to settle before its dependent table read. */
+  settle_table?: true;
   recipe_run_id: string;
   step_id: string;
   ingredient: BridgeIngredientRef;
@@ -706,7 +710,7 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
         ingredient: request.ingredient,
         action: request.action,
         target_domain_pattern,
-        args: request.args,
+        args: request.inline_check && !reviewed ? { ...request.args, inline_check: request.inline_check } : request.args,
         expects_output_keys: request.expects_output_keys,
         timeout_ms,
         idempotency_key: request.idempotency_key,
@@ -718,7 +722,8 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
         reason: 'bridge_update_required', attempts: 0 };
       const runsAction = (bridge: BridgeConnectionRecord) =>
         bridgeRunsCommand(bridge.capabilities, request.action, request.args);
-      const commandFor = (bridge: BridgeConnectionRecord) => withBridgeReadiness(command_template, bridge.capabilities, options, request.ready_check);
+      const readiness = request.settle_table ? { ...options, settleTable: true } : options;
+      const commandFor = (bridge: BridgeConnectionRecord) => withBridgeReadiness(command_template, bridge.capabilities, readiness, request.ready_check);
 
       if (reviewed) {
         const binding = structuredClone(reviewed.binding);

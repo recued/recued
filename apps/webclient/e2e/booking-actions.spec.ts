@@ -52,6 +52,7 @@ test('resolves the customer, opens its exact contact and refreshes the name on r
 test('opens an opaque history address and restores the original booking, filters, scroll and keyboard control', async ({ page }) => {
   const f = await boot(page, { address: '#data/booking' });
   try {
+    await page.getByRole('button', { name: 'Booking filters', exact: true }).click();
     await page.getByRole('combobox', { name: 'Source', exact: true }).selectOption('recued.booking');
     await page.getByRole('combobox', { name: 'Filter bookings by status', exact: true }).selectOption('confirmed');
     await page.getByRole('searchbox', { name: 'Search bookings', exact: true }).fill('Consultation');
@@ -83,6 +84,7 @@ test('the desktop Bookings pane restores the filtered list, reading position and
     const contact = pane.getByRole('button', { name: 'Open contact', exact: true });
     const edit = pane.getByRole('button', { name: 'Edit / reschedule', exact: true });
     const draft = pane.getByRole('button', { name: 'Draft email', exact: true });
+    await page.getByRole('button', { name: 'Booking filters', exact: true }).click();
     await source.selectOption('recued.booking');
     await status.selectOption('confirmed');
     await search.fill('Consultation');

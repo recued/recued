@@ -4,6 +4,7 @@ import { createDraftRecoveryStore, type DraftRecoveryEntry, type DraftRecoverySt
 
 export interface CalendarEditOriginal {
   slug: string; incarnation: string; resource_version: string; providerCheck: boolean; event: CalendarEventDetails;
+  occurrence_edit?: 'allowed';
 }
 export interface CalendarEditValues { draft: CalendarEventDraft; calendarName: string; request: CalendarEventUpdateRequest | null }
 export interface CalendarEditEntry extends DraftRecoveryEntry<CalendarEditValues, CalendarEditOriginal> { original: CalendarEditOriginal }
@@ -17,6 +18,7 @@ const fields = ['summary', 'description', 'location', 'start', 'end', 'startChoi
 const eventFields = ['record_id', 'source_id', 'calendar_id', 'summary', 'description', 'location', 'start_at', 'end_at', 'updated_at', 'timezone', 'is_all_day', 'status', 'is_recurring'] as const;
 export const calendarEditOriginal = (slug: string, snapshot: CalendarEventSnapshot): CalendarEditOriginal => ({
   slug, incarnation: snapshot.incarnation!, resource_version: snapshot.resource_version, providerCheck: snapshot.editable_fields !== undefined,
+  ...(snapshot.occurrence_edit === 'allowed' ? { occurrence_edit: snapshot.occurrence_edit } : {}),
   event: Object.fromEntries(eventFields.map(key => [key, snapshot.event[key]])) as unknown as CalendarEventDetails,
 });
 export const parseCalendarEditRecovery = (input: unknown, now: number): CalendarEditEntry | null => {
@@ -26,23 +28,27 @@ export const parseCalendarEditRecovery = (input: unknown, now: number): Calendar
     || !time(row.updatedAt) || row.updatedAt > now + 60_000 || !['editing', 'pending', 'unknown'].includes(String(row.status))
     || row.status === 'editing' && row.updatedAt < now - CALENDAR_EDIT_RECOVERY_LIMITS.age
     || !id(original.incarnation) || !id(original.resource_version) || typeof original.providerCheck !== 'boolean'
+    || original.occurrence_edit !== undefined && (original.occurrence_edit !== 'allowed' || original.providerCheck !== true || event.is_recurring !== true)
     || !['record_id', 'source_id', 'calendar_id', 'timezone'].every(key => id(event[key]))
     || !['summary', 'description', 'location'].every(key => text(event[key], 1_000_000))
     || !time(event.start_at) || !time(event.end_at) || event.end_at <= event.start_at || !time(event.updated_at)
     || typeof event.is_all_day !== 'boolean' || typeof event.is_recurring !== 'boolean' || !['confirmed', 'tentative', 'cancelled'].includes(String(event.status))
     || !fields.every(key => text(draft[key], ['summary', 'description', 'location'].includes(key) ? 1_000_000 : 64)) || !text(values.calendarName)
     || row.status !== 'editing' && !uuid(row.attempt)) return null;
-  const base = { slug: row.sourceId, incarnation: original.incarnation, resource_version: original.resource_version, providerCheck: original.providerCheck,
+  const base: CalendarEditOriginal = { slug: row.sourceId, incarnation: original.incarnation, resource_version: original.resource_version, providerCheck: original.providerCheck,
+    ...(original.occurrence_edit === 'allowed' ? { occurrence_edit: original.occurrence_edit } : {}),
     event: Object.fromEntries(eventFields.map(key => [key, event[key]])) as unknown as CalendarEventDetails };
   const cleanDraft = Object.fromEntries(fields.map(key => [key, draft[key]])) as CalendarEventDraft;
   let request: CalendarEventUpdateRequest | null = null;
   if (row.status === 'editing') { if (values.request !== null) return null; }
   else {
     const raw = object(values.request), patch = object(raw?.patch), calculated = calendarEventPatch(base.event, cleanDraft).patch;
+    const scope = base.occurrence_edit ? 'occurrence' : undefined;
     if (!raw || !patch || !calculated || !Object.keys(calculated).length || raw.slug !== base.slug || raw.source_id !== base.event.source_id
-      || raw.expected_incarnation !== base.incarnation || raw.expected_version !== base.resource_version
+      || raw.expected_incarnation !== base.incarnation || raw.expected_version !== base.resource_version || raw.scope !== scope
       || Object.keys(patch).length !== Object.keys(calculated).length || Object.entries(calculated).some(([key, value]) => patch[key] !== value)) return null;
-    request = { slug: base.slug, source_id: base.event.source_id, expected_incarnation: base.incarnation, expected_version: base.resource_version, patch: calculated };
+    request = { slug: base.slug, source_id: base.event.source_id, expected_incarnation: base.incarnation, expected_version: base.resource_version,
+      ...(scope ? { scope } : {}), patch: calculated };
   }
   return { id: row.id, revision: Number(row.revision), updatedAt: row.updatedAt, sourceId: row.sourceId, original: base,
     values: { draft: cleanDraft, calendarName: values.calendarName, request }, status: row.status as CalendarEditEntry['status'],

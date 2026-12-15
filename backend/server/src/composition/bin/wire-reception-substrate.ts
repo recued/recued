@@ -64,8 +64,12 @@ import type { ReceptionRegistryCache } from '../../ports/reception/registry-cach
 import type { ReceptionRateLimiter } from '../../ports/reception/rate-limiter.js';
 import type { PreviewHashStore } from '../../ports/reception/preview-hash.js';
 import type { SchedulingFormNonceStore } from '../../ports/reception/handlers/scheduling-link.js';
-import { NULL_SCHEDULING_CALENDAR_EVENTS_READER } from '../../ports/reception/handlers/scheduling-link.js';
+import {
+  UNAVAILABLE_SCHEDULING_CALENDAR_READER,
+  type SchedulingCalendarEventsReader,
+} from '../../ports/reception/scheduling-calendar-reader.js';
 import type { FormSubmissionStore } from '../../storage/reception-form-store.js';
+import { createIntakeDraftStore } from '../../storage/reception-intake-drafts.js';
 import type { ReceptionIntakeRecipePairStore } from '../../storage/reception-intake-recipe-pair-store.js';
 import type { IntakeFormNonceStore } from '../../ports/reception/handlers/intake-form.js';
 import type { RecipeStore } from '../../recipe-store.js';
@@ -130,12 +134,28 @@ import type { ReceptionManageRescheduleRunner } from '../../reception-manage-run
 import { DEFAULT_LOCAL_CALENDAR_SLUG } from '../../collections/calendar/local-provider.js';
 import type { RecordsStore } from '../../records/store.js';
 import { assertRecordsNonOwnerRecipeExposure } from '../../records/non-owner-exposure.js';
-import { createQuoteSignoffService, quoteSignoffManifestReader, type QuoteSignoffService } from '../../quote-signoff-service.js';
+import { createQuoteSignoffService, quoteSignoffManifestReader, QuoteSignoffError, type QuoteSignoffService } from '../../quote-signoff-service.js';
+import { createPurchaseRequests } from '../../purchase-requests.js';
+import { createReceptionBookingCover } from '../../reception-booking-cover.js';
+import { isCustomerJobArchived } from '../../storage/customer-job-archive-store.js';
 import { createQuoteCompletionService, type QuoteCompletionService } from '../../quote-completion-service.js';
+import { createQuoteCompletionFiles } from '../../quote-completion-files.js';
 import { createQuoteSignoffReminderService, type QuoteSignoffReminderService } from '../../quote-signoff-reminder-service.js';
 import { createQuoteCompletionReminderService, type QuoteCompletionReminderService } from '../../quote-completion-reminder-service.js';
 import { createQuotePaymentReminderService, type QuotePaymentReminderService } from '../../quote-payment-reminder-service.js';
 import { createPreapprovalCodec } from '../../storage/preapproval-codec.js';
+import { createReceptionAvailabilityPolls } from '../../reception-availability-poll.js';
+import { createReceptionSessionSignups } from '../../reception-session-signup.js';
+import { createReceptionBookingWaitlist } from '../../reception-booking-waitlist.js';
+import type { SessionSignupCalendarSource } from '../../collections/calendar/session-signup-events.js';
+import { createFormResponseCorrections } from '../../form-response-corrections.js';
+import { createIntakeDetails } from '../../reception-intake-details.js';
+import type { FormResponseStore } from '../../storage/form-response-store.js';
+import { createReceptionBookingIntake } from '../../ports/reception/booking-intake.js';
+import { openReceptionRecordBlob } from '../../ports/reception/open-reception-record.js';
+import { openFormSubmissionField } from '../../ports/reception/form-pii.js';
+import { createIntakeReplyDeadlines } from '../../intake-reply-deadlines.js';
+import { createCalendarEventCreationStore } from '../../storage/calendar-event-creations.js';
 import { createQuietHoursStore } from '../../storage/quiet-hours-store.js';
 import { createServerTimeZoneStore } from '../../storage/server-timezone-store.js';
 import { resolveServerTimeZone, shouldSuppressForQuietHours } from '@recued/contracts';
@@ -159,6 +179,8 @@ export interface ComposeReceptionSubstrateDeps {
   readonly previewHashStore: PreviewHashStore | undefined;
   readonly auditLog: AuditLogStore | undefined;
   readonly keys: KeyManager | undefined;
+  readonly schedulingCalendarReader?: SchedulingCalendarEventsReader;
+  readonly sessionSignupCalendar?: SessionSignupCalendarSource;
 
   // Always-present caller-supplied infra
   readonly eventBus: EventBus;
@@ -191,6 +213,8 @@ export interface ComposeReceptionSubstrateDeps {
    *  Present together with `intakeFormSubmissionStore` registers the
    *  drain processor; absent ⇒ no drain (boot phase). */
   readonly workEntityStore?: ReceptionMaterializeStore | undefined;
+  readonly bookingCoverWork?: Parameters<typeof createReceptionBookingCover>[0]['work'];
+  readonly readReceptionBooking?: import('../../storage/work-entity-store.js').WorkEntityStore['readBooking'];
   /** D-207 slice 3c — the seller substrate the reception RUNNER opens an order against
    *  when a paired recipe's config names an offer (§4.4: an order exists iff there is an
    *  offer). Also serves the rpc handler's offer read (`getSellerOfferStore`). */
@@ -215,6 +239,7 @@ export interface ComposeReceptionSubstrateDeps {
   readonly ipBlockStore: ReceptionIpBlockStore | undefined;
   readonly schedulingFormNonceStore: SchedulingFormNonceStore | undefined;
   readonly intakeFormSubmissionStore: FormSubmissionStore | undefined;
+  readonly formResponseStore?: FormResponseStore;
   /** D-200 Slice 6g.2 — compact pair registry plus current saved recipes.
    * Pair storage enables the resolver; a missing recipe store makes any
    * configured row stale rather than silently generic. */
@@ -340,11 +365,21 @@ export const composeReceptionSubstrate = async (
   const auditLog = deps.auditLog;
   const eventBus = deps.eventBus;
   const publicAddress = deps.publicAddress;
+  const bookingIntake = deps.intakeFormSubmissionStore && deps.intakeFormNonceStore
+      && deps.receptionManageCredentialStore && deps.readReceptionBooking
+    ? createReceptionBookingIntake({
+        endpoints: registryStore,
+        submissions: deps.intakeFormSubmissionStore,
+        credentials: deps.receptionManageCredentialStore,
+        readBooking: deps.readReceptionBooking,
+        now: Date.now,
+      })
+    : undefined;
 
   const { deriveReceptionPepperFromSubDek } = await import(
     '../../ports/reception/server-secret-pepper.js'
   );
-  const { RpcError } = await import('@recued/contracts');
+  const { DOCUMENT_INTAKE_ITEM, DOCUMENT_INTAKE_OWNER, isDocumentChecklistEndpoint, isDocumentUploadEndpoint, isFileVersionRequestEndpoint, RpcError } = await import('@recued/contracts');
   const { isProDdnsHost } = await import('@recued/contracts');
   const receptionKeyProvider = deps.keys.keyProvider('reception');
 
@@ -460,9 +495,28 @@ export const composeReceptionSubstrate = async (
       manifest: signoffManifest, work: createWorkEntityStore(deps.db!), now: Date.now,
     }) : undefined;
   let completions: QuoteCompletionService | undefined;
+  const fileLifecycle = deps.inboundFileCollection?.attachmentLifecycle;
+  const completionFiles = deps.db && deps.blobStore && fileLifecycle
+    ? createQuoteCompletionFiles(deps.db, deps.blobStore, fileLifecycle) : undefined;
+  const purchaseRequests = deps.db && deps.approvalIntentStore && completionFiles && getQuoteSignoffService
+    ? createPurchaseRequests({
+      db: deps.db, endpoints: registryStore, intents: deps.approvalIntentStore, files: completionFiles, now: Date.now,
+      job: id => {
+        try {
+          const quote = getQuoteSignoffService().get(id);
+          if (quote.addition) return;
+          return { label: quote.quote_label, archived: isCustomerJobArchived(deps.db!, id) };
+        } catch (error) {
+          if (error instanceof QuoteSignoffError && error.status === 404) return;
+          throw error;
+        }
+      },
+    }) : undefined;
+  if (deps.executeDeps && purchaseRequests) deps.executeDeps.getPurchaseRequests = () => purchaseRequests;
   const getQuoteCompletionService = getQuoteSignoffService && deps.db
     ? () => completions ??= createQuoteCompletionService({ db: deps.db!, signoffs: getQuoteSignoffService(),
-      work: createWorkEntityStore(deps.db!), now: Date.now }) : undefined;
+      work: createWorkEntityStore(deps.db!), now: Date.now,
+      ...(completionFiles ? { files: completionFiles } : {}) }) : undefined;
   let signoffReminders: QuoteSignoffReminderService | undefined;
   const getQuoteSignoffReminderService = getQuoteSignoffService && deps.db
     ? () => signoffReminders ??= createQuoteSignoffReminderService({ db: deps.db!,
@@ -602,7 +656,44 @@ export const composeReceptionSubstrate = async (
   const getCustomerReceivablesAgingService = getQuoteSignoffService && deps.db
     ? () => receivablesAging ??= createCustomerReceivablesAgingService({ db: deps.db!,signoffs: getQuoteSignoffService(),codec: createPreapprovalCodec(receptionKeyProvider),now: Date.now,
       timeZone: () => resolveServerTimeZone(createServerTimeZoneStore(deps.db!).read(),Intl.DateTimeFormat().resolvedOptions().timeZone) }) : undefined;
+  const documentUploads = await (async () => {
+    const { db, recordsStore, dropBlobStore, inboundFileCollection, blobStore, dropLinkNonceStore, attachFileDeps, executeDeps } = deps;
+    if (!db || !recordsStore || !dropBlobStore || !inboundFileCollection
+      || !blobStore || !dropLinkNonceStore || !attachFileDeps || !executeDeps) return undefined;
+    const { recordsCatalogSlug } = await import('@recued/ingredient-authoring');
+    const { createReceptionDocumentUploads } = await import('../../reception-document-uploads.js');
+    const catalogSlug = await recordsCatalogSlug(DOCUMENT_INTAKE_OWNER);
+    return createReceptionDocumentUploads({
+      db, records: recordsStore, endpoints: registryStore, drops: dropBlobStore, files: inboundFileCollection, now: Date.now,
+      timeZone: () => resolveServerTimeZone(createServerTimeZoneStore(db).read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
+      updateBinding: () => Object.values(executeDeps.executorConfig.manifests.get(catalogSlug)?.surfaces?.records?.executes ?? {})
+        .find(binding => binding.entity === DOCUMENT_INTAKE_ITEM && binding.action === 'update'),
+      createBinding: entity => Object.values(executeDeps.executorConfig.manifests.get(catalogSlug)?.surfaces?.records?.executes ?? {})
+        .find(binding => binding.entity === entity && binding.action === 'create'),
+    });
+  })();
+  const fileVersionRequests = await (async () => {
+    const { db, dropBlobStore, inboundFileCollection, blobStore, dropLinkNonceStore, attachFileDeps } = deps;
+    if (!db || !dropBlobStore || !inboundFileCollection || !blobStore || !dropLinkNonceStore || !attachFileDeps) return undefined;
+    const { createFileVersionRequests } = await import('../../reception-file-version-requests.js');
+    return createFileVersionRequests({ db, endpoints: registryStore, drops: dropBlobStore, files: inboundFileCollection, now: Date.now });
+  })();
+  const canReceiveDocumentUpload = (endpointId: string) => {
+    const endpoint = registryStore.findById(endpointId);
+    if (isFileVersionRequestEndpoint(endpoint)) return fileVersionRequests?.canReceive(endpointId) ?? false;
+    if (documentUploads) return documentUploads.canReceive(endpointId);
+    return !isDocumentUploadEndpoint(endpoint) && !isDocumentChecklistEndpoint(endpoint);
+  };
+  const bookingCover = deps.db && deps.bookingCoverWork && deps.schedulingCalendarReader?.listOutlookComplete
+    ? createReceptionBookingCover({ db: deps.db, endpoints: registryStore, work: deps.bookingCoverWork,
+        calendars: deps.schedulingCalendarReader, now: Date.now })
+    : undefined;
   const receptionRpcDepsBase: ReceptionRpcDeps = {
+    ...(bookingCover ? { bookingCover } : {}),
+    ...(deps.schedulingCalendarReader ? { schedulingCalendarReader: deps.schedulingCalendarReader } : {}),
+    ...(purchaseRequests ? { purchaseRequests } : {}),
+    ...(documentUploads ? { documentUploads } : {}),
+    ...(fileVersionRequests ? { fileVersionRequests } : {}),
     ...(getCustomerReceivablesAgingService ? { getCustomerReceivablesAgingService } : {}),
     ...(getCustomerJobTimelineService ? { getCustomerJobTimelineService } : {}),
     ...(getCustomerJobCloseoutService ? { getCustomerJobCloseoutService } : {}),
@@ -724,6 +815,18 @@ export const composeReceptionSubstrate = async (
     return deriveFormSubmissionPiiKeyFromSubDek(subDek);
   };
 
+  const intakeFormDrafts = deps.db && deps.intakeFormNonceStore && deps.intakeFormSubmissionStore
+    ? createIntakeDraftStore(deps.db, getIntakeFormSubmissionPiiKey)
+    : undefined;
+  if (intakeFormDrafts) {
+    deps.backgroundServices.registerInterval({
+      name: 'reception-intake-draft-expiry',
+      intervalMs: 60 * 60_000,
+      fireImmediate: true,
+      tick: async () => { intakeFormDrafts.prune(Date.now()); },
+    });
+  }
+
   // D-149 P7 § A.5.4 — drop-blob PII AEAD key. DISTINCT HKDF info from
   // booking-PII + form-PII.
   const { deriveDropBlobPiiKeyFromSubDek } = await import(
@@ -770,6 +873,7 @@ export const composeReceptionSubstrate = async (
       blobs: deps.blobStore,
       uploadsRoot: resolve(dirname(deps.dbPath), 'upload_blobs'),
       dropBlobStore: dropBlobStoreForUpload,
+      canReceiveDocumentUpload,
       getStore: () => registryStore,
       getDropLinkNonceStore: () => dropLinkNonceStoreForUpload,
       getDropBlobPiiKey,
@@ -795,22 +899,10 @@ export const composeReceptionSubstrate = async (
     return deriveApprovalIntentPiiKeyFromSubDek(subDek);
   };
 
-  // D-173 P4.2 § N.3/D7 — wire the COLD-START null calendar reader. The
-  // D-149 decision (fold P1 #2, 2026-05-13) left this unwired because a
-  // null reader returning `[]` made `computeFreeWindows` treat the whole
-  // look-ahead as free — a free/busy leak against a real-but-unwired
-  // calendar. D-173 retires that concern: free/busy-vs-your-calendar
-  // availability is OUT OF SCOPE (D7) — slot availability is the owner's
-  // declared `explicit_windows` (intersected at
-  // `intersectWithAvailabilityWindows`), the booking materializes a
-  // review-by-default commitment held at the Reception Inbox, and the
-  // owner confirms at approval. So the null reader (no busy events) is the CORRECT
-  // production posture for cold-start scheduling, and wiring it
-  // completes the three scheduling deps so the dispatcher serves the
-  // visitor slot picker instead of the 503 stub. A future connected
-  // calendar source replaces this with a real busy-event reader.
-  const getSchedulingCalendarReader = (): typeof NULL_SCHEDULING_CALENDAR_EVENTS_READER =>
-    NULL_SCHEDULING_CALENDAR_EVENTS_READER;
+  // Only opted-in links call this reader. Without a local source, those links
+  // report unavailable so an unreadable calendar cannot turn into open slots.
+  const getSchedulingCalendarReader = (): SchedulingCalendarEventsReader =>
+    deps.schedulingCalendarReader ?? UNAVAILABLE_SCHEDULING_CALENDAR_READER;
   const watchSourceRegistry = deps.watchSourceRegistry ?? getDefaultWatchSourceRegistry();
 
   let resolveIntakeFormRecipePair:
@@ -1187,8 +1279,92 @@ export const composeReceptionSubstrate = async (
   // store the pack install wrote them into. A local alias so the closure holds a
   // stable reference, not the wider optional binding.
   const packTemplateStore = deps.contractStore;
+  const availabilityPolls = deps.db ? createReceptionAvailabilityPolls({
+    db: deps.db,
+    codec: createPreapprovalCodec(receptionKeyProvider, 'Unlock Recued to use availability polls.'),
+    creations: createCalendarEventCreationStore(deps.db),
+    getPepper: getReceptionPepper,
+    shareBaseUrl: getShareBaseUrl,
+    now: Date.now,
+  }) : undefined;
+  const sessionSignups = deps.db && deps.sessionSignupCalendar ? createReceptionSessionSignups({
+    db: deps.db,
+    calendar: deps.sessionSignupCalendar,
+    codec: createPreapprovalCodec(receptionKeyProvider, 'Unlock Recued to use session sign-ups.'),
+    getPepper: getReceptionPepper,
+    shareBaseUrl: getShareBaseUrl,
+    isPaused: receptionSweepsPaused,
+    now: Date.now,
+  }) : undefined;
+  const submissionStore = deps.intakeFormSubmissionStore;
+  // An offer needs the link's confirmed bookings even when the public
+  // picker allows overlapping requests.
+  const bookingWaitlist = deps.db && submissionStore && deps.schedulingFormNonceStore && deps.schedulingCalendarReader?.listLinkBookings
+    ? createReceptionBookingWaitlist({
+        db: deps.db,
+        registry: registryStore,
+        codec: createPreapprovalCodec(receptionKeyProvider, 'Unlock Recued to use appointment waitlists.'),
+        getCalendarReader: getSchedulingCalendarReader,
+        getPepper: getReceptionPepper,
+        shareBaseUrl: getShareBaseUrl,
+        isPaused: receptionSweepsPaused,
+        now: Date.now,
+      })
+    : undefined;
+  if (bookingWaitlist) {
+    if (deps.executeDeps) deps.executeDeps.getBookingWaitlist = () => bookingWaitlist;
+    deps.backgroundServices.registerInterval({
+      name: 'reception-booking-waitlist-retention',
+      intervalMs: 60 * 60_000,
+      fireImmediate: true,
+      tick: () => { bookingWaitlist.prune(); },
+    });
+  }
+  const intakeAttachmentStorage = deps.db && deps.blobStore?.putFile && deps.inboundFileCollection?.attachmentLifecycle
+    ? { db: deps.db, blobs: deps.blobStore, scratchRoot: dropBlobsRoot, files: deps.inboundFileCollection }
+    : undefined;
+  const formCorrections = deps.db && deps.formResponseStore && submissionStore ? createFormResponseCorrections({
+    db: deps.db,
+    responses: deps.formResponseStore,
+    findSubmission: id => submissionStore.findById(id),
+    openOriginal: async row => (await openReceptionRecordBlob({ key: getIntakeFormSubmissionPiiKey(), row })).fields,
+    codec: createPreapprovalCodec(receptionKeyProvider, 'Unlock Recued to open form corrections.'),
+    getPepper: getReceptionPepper,
+    shareBaseUrl: getShareBaseUrl,
+    isPaused: receptionSweepsPaused,
+    ...(intakeAttachmentStorage ? { attachmentStorage: intakeAttachmentStorage } : {}),
+    now: Date.now,
+  }) : undefined;
+  const intakeDetails = deps.db && deps.formResponseStore && submissionStore ? createIntakeDetails({
+    db: deps.db,
+    endpoints: registryStore,
+    codec: createPreapprovalCodec(receptionKeyProvider, 'Unlock Recued to open additional intake details.'),
+    getPepper: getReceptionPepper,
+    isPaused: receptionSweepsPaused,
+    now: Date.now,
+  }) : undefined;
+  const intakeReplyDb = deps.db;
+  const intakeReplies = intakeReplyDb && submissionStore ? (() => {
+    const zone = createServerTimeZoneStore(intakeReplyDb);
+    return createIntakeReplyDeadlines({
+      db: intakeReplyDb, endpoints: registryStore, findSubmission: id => submissionStore.findById(id),
+      timeZone: () => resolveServerTimeZone(zone.read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
+      now: Date.now,
+      readEmail: row => openFormSubmissionField({ key: getIntakeFormSubmissionPiiKey(),
+        endpoint_id: row.endpoint_id, submission_id: row.submission_id, field: 'visitor_email',
+        ciphertext: row.visitor_email_encrypted }),
+    });
+  })() : undefined;
+  if (deps.executeDeps && intakeReplies) deps.executeDeps.getIntakeReplyDeadlines = () => intakeReplies;
   const receptionRpcDeps: ReceptionRpcDeps = {
     ...receptionRpcDepsBase,
+    ...(intakeReplies ? { intakeReplies } : {}),
+    ...(bookingIntake ? { bookingIntakeSupported: true } : {}),
+    ...(availabilityPolls ? { availabilityPolls } : {}),
+    ...(sessionSignups ? { sessionSignups } : {}),
+    ...(bookingWaitlist ? { bookingWaitlist } : {}),
+    ...(formCorrections ? { formCorrections } : {}),
+    ...(intakeDetails ? { intakeDetails } : {}),
     // D-207 slice 1c — what `intake_recipe_pair.bind` mints the door with. Omitted ⇒ bind
     // refuses (`not_configured`) any recipe that needs one.
     ...(doorBindDeps ? { getDoorBindDeps: () => doorBindDeps } : {}),
@@ -1198,8 +1374,16 @@ export const composeReceptionSubstrate = async (
   };
 
   const receptionPortDeps: ReceptionPortHandlerDeps = {
+    ...(purchaseRequests ? { checkPurchaseReviewLink: purchaseRequests.checkLink, getPurchaseReviewFiles: () => purchaseRequests } : {}),
+    ...(bookingIntake ? { bookingIntake } : {}),
+    ...(availabilityPolls ? { availabilityPolls } : {}),
+    ...(sessionSignups ? { sessionSignups } : {}),
+    ...(bookingWaitlist ? { bookingWaitlist } : {}),
+    ...(formCorrections ? { formCorrections } : {}),
+    ...(intakeDetails ? { intakeDetails } : {}),
     ...(getQuoteCompletionService ? { checkQuoteCompletionLink: (config, endpointId) =>
       getQuoteCompletionService().checkLink(config.on_action.target_id, endpointId, config) } : {}),
+    ...(getQuoteCompletionService && completionFiles ? { getQuoteCompletionFiles: getQuoteCompletionService } : {}),
     ...(getQuoteSignoffService ? { checkQuoteSignoffLink: (config, endpointId) =>
       getQuoteSignoffService().checkLink(config.on_action.target_id, endpointId, config) } : {}),
     getStore: () => registryStore,
@@ -1223,6 +1407,8 @@ export const composeReceptionSubstrate = async (
     ...(deps.intakeFormNonceStore
       ? { getIntakeFormNonceStore: () => deps.intakeFormNonceStore! }
       : {}),
+    ...(intakeFormDrafts ? { intakeFormDrafts } : {}),
+    ...(intakeAttachmentStorage ? { intakeAttachmentStorage } : {}),
     ...(resolveIntakeFormRecipePair
       ? { resolveIntakeFormRecipePair }
       : {}),
@@ -1233,6 +1419,8 @@ export const composeReceptionSubstrate = async (
     getIntakeFormSubmissionPiiKey,
     // D-149 P7 § A.5.4 — drop_link deps.
     ...(deps.dropBlobStore ? { getDropBlobStore: () => deps.dropBlobStore! } : {}),
+    canReceiveDocumentUpload,
+    ...(documentUploads ? { documentChecklists: documentUploads } : {}),
     ...(deps.blobStore ? { getBlobStore: () => deps.blobStore! } : {}),
     ...(deps.dropLinkNonceStore
       ? { getDropLinkNonceStore: () => deps.dropLinkNonceStore! }
@@ -1448,6 +1636,8 @@ export const composeReceptionSubstrate = async (
       createDropLinkSubmissionProcessor({
         registryStore,
         dropBlobStore: dropStore,
+        ...(documentUploads || fileVersionRequests ? { stageDocumentRequest: (row, at) =>
+          (fileVersionRequests?.stage(row, at) || documentUploads?.stage(row, at)) ?? false } : {}),
         getDropBlobPiiKey,
         fileIngestor: fileCollection,
         attach: attachFile,

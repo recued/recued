@@ -99,6 +99,41 @@ export const APPROVALS_ROUTE_CHROME_STYLES = `
   border-radius: var(--wc-radius, 9px);
   background: var(--surface-subtle);
 }
+/* D-410 slice 4a, part 2 - what Take over on an ask did. */
+[data-recued-approvals-route] .approvals-case-taken,
+[data-recued-approvals-route] .approvals-kind-approved,
+[data-recued-approvals-route] .approvals-closed {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--wc-radius, 9px);
+  background: var(--surface-subtle);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+[data-recued-approvals-route] .approvals-case-taken[hidden],
+[data-recued-approvals-route] .approvals-kind-approved[hidden],
+[data-recued-approvals-route] .approvals-closed[hidden] { display: none; }
+/* D-410 ruling 23, step 23f - why an ask shown here left the list unanswered, and its Dismiss. */
+[data-recued-approvals-route] .approvals-closed { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+[data-recued-approvals-route] .approvals-closed-said { flex: 1 1 100%; min-width: 0; margin: 0; }
+[data-recued-approvals-route] .approvals-case-taken-link { margin-left: 8px; white-space: nowrap; }
+/* D-410 slice 4a, part 2's last step - on an AI automation's ask, the other asks of its kind and their review. */
+[data-recued-approvals-route] .approvals-ask-kind {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+[data-recued-approvals-route] .approvals-ask-kind > span { flex: 1 1 200px; min-width: 0; }
 [data-recued-approvals-route] .approvals-plan-resolution[hidden] {
   display: none;
 }
@@ -305,6 +340,13 @@ export const APPROVALS_ROUTE_CHROME_STYLES = `
   padding: 6px 8px;
   border-radius: var(--wc-radius, 9px);
   overflow-wrap: anywhere;
+}
+/* D-410 slice 4b - an AI automation's case, linked to its Chat on a line of its own: a target as tall as the links'. */
+[data-recued-approvals-route] a.rx-ask-card-case {
+  display: flex;
+  align-items: center;
+  min-height: var(--wc-control-h);
+  margin-bottom: 4px;
 }
 [data-recued-approvals-route] :is(.rx-ask-card-details, .rx-ask-card-body) > summary {
   box-sizing: border-box;

@@ -40,7 +40,6 @@ export interface SendersDeps {
   readonly store: Pick<MailFactStore, 'emailsWithFactsSince' | 'dismissedSenders'>;
   readonly blobs: BlobStore;
   readonly now: () => number;
-  readonly retentionDays?: (slug: string) => number | null;
   /** D-318 audit — Recued's own sends, by its send claims (`own-mail.ts`). */
   readonly isOwnSend?: (reconciliation_id: string) => boolean;
 }
@@ -132,7 +131,7 @@ export const listSendersWithoutTemplate = async (
         .sort((a, b) => b.count - a.count || b.at - a.at)
         .slice(0, SUBJECTS_SHOWN)
         .map(({ newest, count }) => ({ subject: newest, count })),
-      newest: summaryOf(deps, tally.newest!.mailbox.slug, tally.newest!.record),
+      newest: summaryOf(tally.newest!.mailbox.slug, tally.newest!.record),
     }));
   return { senders, dismissed, days: MAIL_FACT_SENDERS_DAYS, scanned };
 };

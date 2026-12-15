@@ -406,6 +406,17 @@ const validateEntityFields = (
       if (field.derivation !== undefined || (field.applies !== undefined && field.applies !== 'both')) {
         issue(issues, 'records_field_not_persisted', fPath, 'Records fields cannot be derived or request/response-only');
       }
+      if (field.owner_editable !== undefined && typeof field.owner_editable !== 'boolean') {
+        issue(issues, 'records_owner_editable', `${fPath}.owner_editable`, 'owner_editable must be a boolean');
+      } else if (field.owner_editable === true) {
+        const bindings = composition.operations.map(row => row.bind as unknown as RecordsAuthorBinding)
+          .filter(bind => bind?.kind === 'core.records' && bind.entity === rawKind);
+        if (kind !== 'string' || !bindings.some(bind => bind.action === 'update')
+          || bindings.some(bind => Array.isArray(bind.natural_key) && bind.natural_key.includes(field.maps_to))) {
+          issue(issues, 'records_owner_editable', `${fPath}.owner_editable`,
+            'Owner edits require a string slot, an update operation on this entity, and a field outside its natural keys');
+        }
+      }
       if (field.source !== undefined) {
         issue(issues, 'records_field_source_unsupported', `${fPath}.source`, 'Records fields do not admit vendor discovery source metadata');
       }
@@ -686,6 +697,7 @@ export const recordsSchemaSnapshot = (
         ...(field.description !== undefined ? { description: field.description } : {}),
         ...(field.pii !== undefined ? { privacy: field.pii } : {}),
         ...(field.source_operation !== undefined ? { source_operation: field.source_operation } : {}),
+        ...(field.owner_editable === true ? { owner_editable: true } : {}),
       })),
     };
   }

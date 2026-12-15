@@ -1,25 +1,30 @@
 import {
-  CALENDAR_EVENT_EDIT_LIMITS, CALENDAR_EVENT_GUEST_LIMITS, DAY_MS, calendarDayMs, normalizeCalendarEventGuests,
-  type CalendarEventDestination, type CalendarEventDestinations,
-  type CalendarEventCreateRequest, type CalendarEventCreateResult, type CalendarEventGuest,
+  CALENDAR_EVENT_EDIT_LIMITS, CALENDAR_EVENT_GUEST_LIMITS, DAY_MS, calendarDayMs, calendarEventWeeklyRule, normalizeCalendarEventGuests,
+  localCalendarWeeklySpans, localDayAsDateOnly,
+  type AvailabilityPollEventDraft, type CalendarEventDestination, type CalendarEventDestinations,
+  type CalendarEventCreateRequest, type CalendarEventCreateResult, type CalendarEventCreated, type CalendarEventGuest,
+  type CalendarEventSeriesCreated, type CalendarEventWeeklyRepeat,
 } from '@recued/contracts';
 import { e, renderActionLabel } from '@recued/ui-shared';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { createCalendarOverlapPreview, CALENDAR_OVERLAP_STYLES, type CalendarOverlapCaller } from './calendar-overlap-preview.js';
 import { calendarWallClockCandidates, calendarWallClockValue } from './calendar-event-surface.js';
 import { calendarDraftDestination, createCalendarDraftCheckpoint, type CalendarRecoveryStore, type CalendarRecoveryValues } from './calendar-draft-recovery.js';
-import { calendarTaskHref, type CalendarTaskOrigin, type CalendarTaskSeed } from './calendar-task-draft.js';
+import { calendarTaskHref, calendarTaskReference, type CalendarTaskOrigin, type CalendarTaskSeed } from './calendar-task-draft.js';
 import { draftOriginHash } from './draft-origin.js';
 import type { CalendarMailOrigin, CalendarMailSeed } from './calendar-mail.js';
 import { calendarDuplicateEnd, calendarDuplicateSpanLabel, type CalendarDuplicateOrigin, type CalendarDuplicateSeed } from './calendar-event-duplicate.js';
-import { createCalendarTimeFinder, CALENDAR_TIME_FIELD, CALENDAR_TIME_FINDER_STYLES } from './calendar-time-finder.js';
+import { createCalendarTimeFinder, CALENDAR_TIME_FIELD, CALENDAR_TIME_FINDER_STYLES, type CalendarAvailabilityCaller } from './calendar-time-finder.js';
+import { CALENDAR_EDITOR_DESKTOP_MEDIA, createCalendarEditorFocus } from './calendar-editor-focus.js';
 
 export const CALENDAR_CREATE_ACTION = 'calendar-create-';
 export const CALENDAR_CREATE_FIELD = 'data-calendar-create-field';
 const FOCUS = 'data-calendar-create-focus';
 const REPEAT = 'data-calendar-create-repeat';
+const SERIES_PREVIEW = 'data-calendar-series-preview';
 export interface CalendarCreateCallers {
   overlaps?: CalendarOverlapCaller;
+  availability?: CalendarAvailabilityCaller;
   destinations?: () => Promise<CalendarEventDestinations>;
   create?: (input: CalendarEventCreateRequest) => Promise<CalendarEventCreateResult>;
 }
@@ -27,6 +32,7 @@ export interface CalendarCreateDraft {
   destination: string; summary: string; description: string; location: string;
   start: string; end: string; allDay: boolean; startChoice: string; endChoice: string;
   guests: CalendarEventGuest[]; guestQuery: string;
+  repeat?: CalendarEventWeeklyRepeat;
 }
 const destinationKey = (destination: CalendarEventDestination) => JSON.stringify([destination.slug, destination.calendar_id]);
 export const calendarCreateTimes = (draft: CalendarCreateDraft, zone: string): { start_at: number; end_at: number } => {
@@ -51,11 +57,13 @@ export const calendarCreateTimes = (draft: CalendarCreateDraft, zone: string): {
 export const createCalendarCreateSurface = (deps: {
   callers: CalendarCreateCallers; actionAttr: string; render(): void;
   context(): { day: string; zone: string; preferredSlug?: string | null };
-  onCreated(result: CalendarEventCreateResult, duplicate?: CalendarDuplicateOrigin, mail?: CalendarMailOrigin): void;
+  onCreated(result: CalendarEventCreated, duplicate?: CalendarDuplicateOrigin, mail?: CalendarMailOrigin): void;
+  onSeriesCreated?: (result: CalendarEventSeriesCreated) => void;
   onCancelled?: (duplicate: CalendarDuplicateOrigin) => void;
   onMailCancelled?: (origin: CalendarMailOrigin) => void;
   onTaskCancelled?: (origin: CalendarTaskOrigin) => void;
-  onTaskCreated?: (result: CalendarEventCreateResult, origin: CalendarTaskOrigin) => void;
+  onPollCancelled?: (pollId: string) => void;
+  onTaskCreated?: (result: CalendarEventCreated, origin: CalendarTaskOrigin) => void;
   searchContacts?: (query: string) => Promise<CalendarEventGuest[]>;
   recovery?: CalendarRecoveryStore;
   now?: () => number;
@@ -64,6 +72,7 @@ export const createCalendarCreateSurface = (deps: {
   let duplicate: CalendarDuplicateOrigin | null = null;
   let mailOrigin: CalendarMailOrigin | null = null;
   let taskOrigin: CalendarTaskOrigin | null = null;
+  let fromPoll = false;
   let zone = '', creationId = '', error = '', loading = false, saving = false, disposed = false;
   let destinations: CalendarEventDestinations = { destinations: [], unavailable: [] };
   // Whether the calendar list has loaded since the form opened. "No writable calendars" is said
@@ -84,19 +93,23 @@ export const createCalendarCreateSurface = (deps: {
     if (status) status.textContent = checkpoint.message();
   } });
   const recoveryValues = (): CalendarRecoveryValues => ({ draft: structuredClone(draft!), zone, calendarName, incarnation, creationId, request: pending,
-    ...(duplicate ? { duplicate: structuredClone(duplicate) } : {}), ...(mailOrigin ? { mail: structuredClone(mailOrigin) } : {}), ...(taskOrigin ? { task: structuredClone(taskOrigin) } : {}) });
+    ...(duplicate ? { duplicate: structuredClone(duplicate) } : {}), ...(mailOrigin ? { mail: structuredClone(mailOrigin) } : {}), ...(taskOrigin ? { task: structuredClone(taskOrigin) } : {}),
+    ...(fromPoll ? { availabilityPoll: true } : {}) });
   const captureDraft = () => { if (draft && (dirty() || checkpoint.hasChanges())) checkpoint.capture(recoveryValues()); };
   const flush = () => { captureDraft(); return checkpoint.flush(); };
   const overlaps = createCalendarOverlapPreview({ call: deps.callers.overlaps, id: 'create',
-    actionAttr: deps.actionAttr, retryAction: 'calendar-create-overlap-retry' });
+    actionAttr: deps.actionAttr, retryAction: 'calendar-create-overlap-retry',
+    onBookingChange: () => { updateOverlaps(); timeFinder.invalidate(); } });
   const updateOverlaps = () => {
     if (!draft) { overlaps.reset(); return; }
     try { overlaps.update({ ...calendarCreateTimes(draft, zone), is_all_day: draft.allDay, timezone: zone }); }
     catch { overlaps.update(null); }
   };
+  const canReadAvailability = !!(deps.callers.availability || deps.callers.overlaps);
   const timeFinder = createCalendarTimeFinder({
-    call: deps.callers.overlaps, actionAttr: deps.actionAttr, focusAttr: FOCUS, now: deps.now,
-    usable: () => Boolean(draft && !draft.allDay && !saving && !needsCheck && !disposed),
+    availability: deps.callers.availability, call: deps.callers.overlaps, actionAttr: deps.actionAttr, focusAttr: FOCUS, now: deps.now,
+    includeBookings: overlaps.includesBookings,
+    usable: () => Boolean(draft && !fromPoll && !draft.allDay && !saving && !needsCheck && !disposed),
     choose: slot => {
       if (!draft || draft.allDay || saving || needsCheck || disposed) return;
       draft.start = calendarWallClockValue(slot.start_at, zone); draft.end = calendarWallClockValue(slot.end_at, zone);
@@ -112,11 +125,14 @@ export const createCalendarCreateSurface = (deps: {
   const paint = (key?: string) => { captureDraft(); if (key) focus = key; deps.render(); };
   const destination = () => destinations.destinations.find(value => destinationKey(value) === draft?.destination);
   const canInvite = () => destination()?.can_invite === true && destination()?.provider !== 'local';
+  const canRepeat = () => Boolean(deps.onSeriesCreated && !duplicate && !mailOrigin && !taskOrigin && !fromPoll
+    && destination()?.can_repeat_weekly === true);
+  const localRepeat = () => destination()?.provider === 'local';
   const clearGuestSearch = () => {
     guestGeneration++; if (guestTimer) clearTimeout(guestTimer); guestTimer = undefined;
     guestOptions = []; guestLoading = false; guestError = '';
   };
-  const reset = () => { checkpoint.suspend(); overlaps.reset(); timeFinder.reset(); generation++; clearGuestSearch(); guestComposing = false; draft = null; duplicate = null; mailOrigin = null; taskOrigin = null; pending = null; error = ''; leave = null; needsCheck = false; loading = false; incarnation = null; calendarName = ''; };
+  const reset = () => { checkpoint.suspend(); overlaps.reset(); timeFinder.reset(); generation++; clearGuestSearch(); guestComposing = false; draft = null; duplicate = null; mailOrigin = null; taskOrigin = null; fromPoll = false; pending = null; error = ''; leave = null; needsCheck = false; loading = false; incarnation = null; calendarName = ''; };
   const searchGuests = () => {
     clearGuestSearch();
     if (guestComposing) return;
@@ -158,10 +174,16 @@ export const createCalendarCreateSurface = (deps: {
       const result = await deps.callers.destinations();
       if (disposed || mine !== generation || !draft) return;
       if (!Array.isArray(result?.destinations) || !Array.isArray(result.unavailable)) throw new Error('The calendar list could not be confirmed.');
-      destinations = result; listed = true;
       const before = draft.destination;
-      const selected = result.destinations.find(value => destinationKey(value) === before);
-      if (selected && incarnation && selected.incarnation !== incarnation) {
+      destinations = fromPoll ? {
+        ...result, destinations: result.destinations.filter(value => destinationKey(value) === before
+          && value.incarnation === incarnation && value.can_invite === true),
+      } : result;
+      listed = true;
+      const selected = destinations.destinations.find(value => destinationKey(value) === before);
+      if (fromPoll && !selected) {
+        error = 'The calendar chosen for this poll is unavailable. Reload calendars before sending invitations.';
+      } else if (selected && incarnation && selected.incarnation !== incarnation) {
         draft.destination = ''; incarnation = null; calendarName = '';
         error = 'This calendar connection changed. Choose a calendar again. Your event details have been kept.';
       } else if (selected) { incarnation = selected.incarnation; calendarName = selected.name; }
@@ -191,15 +213,19 @@ export const createCalendarCreateSurface = (deps: {
     if (!leave) { timeFinder.reset(); leave = resume; }
     paint('keep'); return false;
   };
-  const open = (seed?: CalendarDuplicateSeed, mailSeed?: CalendarMailSeed, taskSeed?: CalendarTaskSeed): boolean => {
+  const open = (seed?: CalendarDuplicateSeed, mailSeed?: CalendarMailSeed, taskSeed?: CalendarTaskSeed, poll?: AvailabilityPollEventDraft): boolean => {
     if (!available() || disposed) return false;
     if (draft) { paint(saving || needsCheck ? 'save' : 'summary'); return false; }
-    const context = deps.context(); zone = seed?.zone ?? context.zone;
+    if (poll) {
+      const kept = deps.recovery?.list().find(entry => entry.values.availabilityPoll && entry.values.creationId === poll.creation_id);
+      if (kept) return recover(kept.id);
+    }
+    const context = deps.context(); zone = poll?.timezone ?? seed?.zone ?? context.zone;
     const nextHour = Math.ceil(((deps.now ?? Date.now)() + 1) / 3_600_000) * 3_600_000;
     const next = calendarWallClockValue(nextHour, zone);
     const start = next.slice(0, 10) === context.day ? next : `${context.day}T09:00`;
     const end = start === next ? calendarWallClockValue(nextHour + 3_600_000, zone) : `${context.day}T10:00`;
-    creationId = crypto.randomUUID(); destinations = { destinations: [], unavailable: [] }; listed = false;
+    creationId = poll?.creation_id ?? crypto.randomUUID(); destinations = { destinations: [], unavailable: [] }; listed = false;
     duplicate = seed ? structuredClone(seed.origin) : null;
     mailOrigin = mailSeed ? structuredClone(mailSeed.origin) : null;
     taskOrigin = taskSeed ? structuredClone(taskSeed.origin) : null;
@@ -207,6 +233,17 @@ export const createCalendarCreateSurface = (deps: {
     draft = { destination: '', summary: fields?.summary ?? '', description: fields?.description ?? '', location: fields?.location ?? '',
       start: fields ? '' : start, end: fields ? '' : end,
       allDay: seed?.origin.allDay ?? false, startChoice: '', endChoice: '', guests: [], guestQuery: '' };
+    fromPoll = poll !== undefined;
+    if (poll) {
+      draft.summary = poll.summary;
+      draft.destination = JSON.stringify([poll.calendar.slug, poll.calendar.calendar_id]);
+      incarnation = poll.calendar.incarnation;
+      draft.start = calendarWallClockValue(poll.time.start_at, zone);
+      draft.end = calendarWallClockValue(poll.time.end_at, zone);
+      draft.startChoice = String(poll.time.start_at);
+      draft.endChoice = String(poll.time.end_at);
+      draft.guests = structuredClone(poll.guests);
+    }
     initial = JSON.stringify(draft);
     checkpoint.begin(recoveryValues(), undefined, Boolean(duplicate || mailOrigin || taskOrigin)); recoveryNotice = ''; recoveryDiscard = null;
     error = ''; needsCheck = false; pending = null; updateOverlaps(); paint('summary'); void load();
@@ -218,6 +255,9 @@ export const createCalendarCreateSurface = (deps: {
       const destination = destinations.destinations.find(value => destinationKey(value) === draft!.destination);
       try {
         if (!destination) throw new Error('Choose a writable calendar.');
+        if (draft.repeat && !canRepeat()) {
+          focus = 'destination'; throw new Error('Choose a calendar that supports weekly events, or turn off repeat.');
+        }
         if ((draft.guests.length || draft.guestQuery.trim()) && !canInvite()) {
           focus = 'destination'; throw new Error('Choose a calendar that can send invitations, or clear the guests to create a personal event.');
         }
@@ -227,10 +267,21 @@ export const createCalendarCreateSurface = (deps: {
         for (const key of ['summary', 'description', 'location'] as const) {
           if (new TextEncoder().encode(draft[key]).length > CALENDAR_EVENT_EDIT_LIMITS[key]) throw new Error(`${key === 'summary' ? 'Title' : key === 'description' ? 'Notes' : 'Location'} is too long.`);
         }
+        const times = calendarCreateTimes(draft, zone);
+        if (draft.repeat) {
+          try {
+            const event = { ...times, timezone: zone, is_all_day: draft.allDay };
+            if (destination.provider === 'local') localCalendarWeeklySpans(draft.repeat, event);
+            else calendarEventWeeklyRule(draft.repeat, event);
+          }
+          catch (cause) { focus = 'repeatUntil'; throw cause; }
+        }
         pending = { slug: destination.slug, calendar_id: destination.calendar_id,
           expected_incarnation: destination.incarnation, creation_id: creationId,
           summary: draft.summary.trim(), description: draft.description, location: draft.location,
-          ...calendarCreateTimes(draft, zone), timezone: zone, is_all_day: draft.allDay,
+          ...times, timezone: zone, is_all_day: draft.allDay,
+          ...(taskOrigin && !draft.allDay && destinations.task_blocks_available === true ? { task: calendarTaskReference(taskOrigin) } : {}),
+          ...(draft.repeat ? { repeat: { ...draft.repeat } } : {}),
           ...(guests.length ? { guests, send_invitations: true as const } : {}) };
       } catch (cause) { error = humanizeRpcError(cause); paint(); return; }
     }
@@ -246,19 +297,37 @@ export const createCalendarCreateSurface = (deps: {
     clearGuestSearch(); saving = true; error = ''; paint('save');
     try {
       const result = await deps.callers.create(request);
-      const event = result?.snapshot?.event;
-      if (result.slug !== request.slug || result.snapshot.incarnation !== request.expected_incarnation
-        || !event?.source_id || event.calendar_id !== request.calendar_id || !result.snapshot.record?.record_id
-        || result.snapshot.record.source_id !== event.source_id || result.snapshot.record.record_id !== event.record_id
-        || event.summary !== request.summary || event.description !== request.description || event.location !== request.location
-        || event.start_at !== request.start_at || event.end_at !== request.end_at || event.is_all_day !== request.is_all_day || event.is_recurring
-        || request.send_invitations && result.invitations_requested !== true) {
+      if (result?.slug !== request.slug || request.send_invitations && result.invitations_requested !== true) {
         throw new Error('The saved event could not be confirmed.');
+      }
+      if ('series' in result) {
+        const series = result.series;
+        if (!request.repeat || !series?.source_id || series.calendar_id !== request.calendar_id
+          || series.incarnation !== request.expected_incarnation || series.creation_id !== request.creation_id
+          || series.start_at !== request.start_at || series.is_all_day !== request.is_all_day) {
+          throw new Error('The saved weekly series could not be confirmed.');
+        }
+      } else {
+        const snapshot = result.snapshot, event = snapshot?.event;
+        const confirmedLinkedCheck = checking && request.task && result.task_block === true;
+        if (request.repeat || snapshot?.incarnation !== request.expected_incarnation
+          || !event?.source_id || event.calendar_id !== request.calendar_id || !snapshot.record?.record_id
+          || snapshot.record.source_id !== event.source_id || snapshot.record.record_id !== event.record_id
+          || request.task && result.task_block !== true
+          || !confirmedLinkedCheck && (event.summary !== request.summary || event.description !== request.description || event.location !== request.location
+            || event.start_at !== request.start_at || event.end_at !== request.end_at || event.is_all_day !== request.is_all_day || event.is_recurring)) {
+          throw new Error('The saved event could not be confirmed.');
+        }
       }
       checkpoint.settle(ticket, 'confirmed');
       if (disposed || mine !== generation) return;
       const origin = duplicate, email = mailOrigin, task = taskOrigin;
-      saving = false; reset(); if (task && deps.onTaskCreated) deps.onTaskCreated(result, task); else if (email) deps.onCreated(result, undefined, email); else if (origin) deps.onCreated(result, origin); else deps.onCreated(result);
+      saving = false; reset();
+      if ('series' in result) deps.onSeriesCreated?.(result);
+      else if (task && deps.onTaskCreated) deps.onTaskCreated(result, task);
+      else if (email) deps.onCreated(result, undefined, email);
+      else if (origin) deps.onCreated(result, origin);
+      else deps.onCreated(result);
     } catch (cause) {
       const code = classifyRpcError(cause).code;
       const refused = !checking && code !== null && ['invalid_args', 'forbidden', 'unauthorized', 'resource_changed', 'not_configured', 'unknown_method'].includes(code);
@@ -279,11 +348,62 @@ export const createCalendarCreateSurface = (deps: {
   const repeatedTime = (key: 'start' | 'end') => {
     if (!draft || draft.allDay) return '';
     const candidates = calendarWallClockCandidates(draft[key], zone);
-    return candidates.length > 1 ? field(`${key}Choice`, `Which ${key} time?`, `<select class="data-input" ${attr(`${key}Choice`)}><option value="">Choose a time</option>${candidates.map((at, index) => `<option value="${at}"${draft![`${key}Choice`] === String(at) ? ' selected' : ''}>${index === 0 ? 'First' : 'Second'} ${e(new Intl.DateTimeFormat(undefined, { timeZone: zone, hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }).format(at))}</option>`).join('')}</select>`) : '';
+    return candidates.length > 1 ? field(`${key}Choice`, `Which ${key} time?`, `<select class="data-input" ${attr(`${key}Choice`)}${fromPoll ? ' disabled' : ''}><option value="">Choose a time</option>${candidates.map((at, index) => `<option value="${at}"${draft![`${key}Choice`] === String(at) ? ' selected' : ''}>${index === 0 ? 'First' : 'Second'} ${e(new Intl.DateTimeFormat(undefined, { timeZone: zone, hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }).format(at))}</option>`).join('')}</select>`) : '';
+  };
+  const seriesPreview = (): string => {
+    if (!draft?.repeat) return '';
+    if (localRepeat()) {
+      if (!draft.repeat.until_date) return '';
+      let times: ReturnType<typeof calendarCreateTimes>;
+      try { times = calendarCreateTimes(draft, zone); } catch { return ''; }
+      try {
+        const dates = localCalendarWeeklySpans(draft.repeat, { ...times, timezone: zone, is_all_day: draft.allDay });
+        const date = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+        const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: zone });
+        const labels = dates.slice(0, 3).map(({ start_at }) => draft!.allDay ? date.format(start_at)
+          : `${date.format(localDayAsDateOnly(start_at, zone))} · ${time.format(start_at)}`);
+        return `<p class="calendar-agenda-muted">${dates.length} ${dates.length === 1 ? 'occurrence' : 'occurrences'} · ${e(zone)}</p><ul>${labels.map(label => `<li>${e(label)}</li>`).join('')}</ul>`;
+      } catch (error) {
+        return `<p class="calendar-agenda-muted">${e(humanizeRpcError(error))}</p>`;
+      }
+    }
+    const firstDay = calendarDayMs(draft.start.slice(0, 10));
+    const until = draft.repeat.until_date ? calendarDayMs(draft.repeat.until_date) : Infinity;
+    if (firstDay === null || until === null || until < firstDay) return '';
+
+    const date = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+    const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: zone });
+    const start = draft.start;
+    const dates = [0, 1, 2].map(week => firstDay + week * 7 * DAY_MS).filter(day => day <= until);
+    const labels = dates.map(day => {
+      if (draft!.allDay) return date.format(day);
+      const localStart = new Date(day).toISOString().slice(0, 10) + start.slice(10);
+      const instant = calendarWallClockCandidates(localStart, zone)[0];
+      return `${date.format(day)} · ${instant === undefined ? 'Time falls in a daylight-saving gap' : time.format(instant)}`;
+    });
+    return `<p class="calendar-agenda-muted">First dates in ${e(zone)}</p><ul>${labels.map(label => `<li>${e(label)}</li>`).join('')}</ul>`;
+  };
+  const updateSeriesPreview = (target: HTMLElement) => {
+    if (!draft?.repeat) return;
+    const host = target.closest?.('.calendar-create')?.querySelector(`[${SERIES_PREVIEW}]`);
+    if (host) host.innerHTML = seriesPreview();
+  };
+  const renderSeries = (): string => {
+    if (!draft || (!canRepeat() && !draft.repeat)) return '';
+    const until = draft.repeat?.until_date ?? '';
+    const required = localRepeat();
+    return `<div class="calendar-create-series">
+      <label class="calendar-create-all-day"><input type="checkbox" ${attr('repeatWeekly')}${draft.repeat ? ' checked' : ''}><span id="calendar-create-label-repeatWeekly">Repeat weekly</span></label>
+      ${draft.repeat ? `${field('repeatUntil', required ? 'Ends on' : 'Ends on (optional)', `<input type="date" class="data-input" ${attr('repeatUntil')} value="${e(until)}"${required ? ' required' : ''}>`)}
+        ${!canRepeat() && !needsCheck && !loading ? '<p class="calendar-agenda-muted">Choose a calendar that supports weekly events, or turn off repeat.</p>' : ''}
+        <div ${SERIES_PREVIEW} aria-live="polite">${seriesPreview()}</div>` : ''}
+    </div>`;
   };
   const duplicateHint = () => !duplicate ? '' : `Original ${duplicate.allDay ? 'span' : 'duration'}: ${calendarDuplicateSpanLabel(duplicate)}. ${duplicate.keepDuration ? 'Changing the start keeps this span until you edit the end.' : 'Dates and times are now set separately.'} Add guests below to review invitations.`;
   const renderGuests = () => {
     if (!draft) return '';
+    if (fromPoll) return `<section class="calendar-create-guests" aria-label="Event guests"><h4>Guests from the poll</h4>
+      <ul class="calendar-create-guest-list">${draft.guests.map(guest => `<li>${e(guest.email)}</li>`).join('')}</ul></section>`;
     const selected = destination(), supported = canInvite(), retained = draft.guests.length || draft.guestQuery.trim();
     if (!selected && !retained) return '';
     if (!supported && !retained) return `<p class="calendar-agenda-muted">${e(selected?.invitation_unavailable_reason
@@ -298,36 +418,53 @@ export const createCalendarCreateSurface = (deps: {
       ${supported && guestOptions.length ? `<ul class="calendar-create-guest-options" aria-label="Matching contacts">${guestOptions.map(guest => `<li>${button(`guest-pick-${encodeURIComponent(guest.email)}`, `Add ${guest.display_name ? `${guest.display_name} · ` : ''}${guest.email}`)}</li>`).join('')}</ul>` : ''}
     </section>`;
   };
+  const desktopFocus = createCalendarEditorFocus('.calendar-create-footer');
   const render = (source?: { slug: string; recordId: string; kind?: 'mail' | 'calendar' }): string => {
     const recoveries = renderRecoveries(source);
     if (!draft) return recoveries;
-    const provider = { local: 'On this server', gcal: 'Google Calendar', graph: 'Outlook', caldav: 'CalDAV' };
+    const provider = { local: 'On this server', gcal: 'Google Calendar', graph: 'Outlook', caldav: 'CalDAV', ics_feed: 'Calendar feed' };
     const missing = draft.destination && !destination() ? calendarDraftDestination(draft.destination) : null;
     return `${recoveries}<form class="calendar-create" role="region" aria-label="${duplicate ? 'Duplicate event' : mailOrigin ? 'Event from email' : taskOrigin ? 'Time for task' : 'New event'}" data-calendar-create-form>
-      <div class="calendar-create-heading"><div><h3>${duplicate ? 'Duplicate event' : mailOrigin ? 'Event from email' : taskOrigin ? 'Time for task' : 'New event'}</h3><p class="calendar-agenda-muted">One-off event · Times in ${e(zone)}</p></div></div>
+      <div class="calendar-create-heading"><div><h3>${duplicate ? 'Duplicate event' : mailOrigin ? 'Event from email' : taskOrigin ? 'Time for task' : 'New event'}</h3><p class="calendar-agenda-muted">${draft.repeat ? 'Weekly event' : 'One-off event'} · Times in ${e(zone)}</p></div></div>
       ${taskOrigin ? `<p>For <a href="${e(calendarTaskHref(taskOrigin))}">${e(taskOrigin.label)}</a>. Choose dates and a calendar. Scheduling time does not change the task’s deadline or completion status.</p>` : ''}
       ${mailOrigin ? `<p>From <a href="${e(draftOriginHash(mailOrigin))}">${e(mailOrigin.label)}</a>. Choose dates and a calendar, then add any guests you want to invite.</p>` : ''}
       ${duplicate ? `<p>Copy of <strong>${e(duplicate.context.name)}</strong>. Choose a new date and calendar. The original event stays unchanged.</p>
         <p class="calendar-agenda-muted" data-calendar-duplicate-span>${e(duplicateHint())}</p>` : ''}
+      ${fromPoll ? '<p class="calendar-agenda-muted">Review the chosen time and guests from Reception before sending invitations.</p>' : ''}
       ${deps.recovery ? `<p class="calendar-agenda-muted" data-calendar-recovery-status role="status">${e(checkpoint.message())}</p>` : ''}
       ${loading ? '<p role="status">Loading writable calendars…</p>' : ''}
       ${error && !leave ? `<p role="alert">${e(error)}</p>` : ''}
       ${destinations.unavailable.length ? `<details><summary>Some calendars are unavailable</summary><ul>${destinations.unavailable.map(value => `<li>${e(value.slug)}: ${e(value.reason)}</li>`).join('')}</ul></details>` : ''}
       <fieldset${saving || needsCheck || leave ? ' disabled' : ''} class="calendar-create-fields">
-        ${field('destination', 'Calendar', `<select class="data-input" ${attr('destination')}${loading ? ' disabled' : ''}><option value="">Choose a calendar</option>${missing ? `<option value="${e(draft.destination)}" selected>${e(calendarName || 'Selected calendar')} · ${needsCheck ? 'Save awaiting confirmation' : 'Calendar unavailable'}</option>` : ''}${destinations.destinations.map(value => `<option value="${e(destinationKey(value))}"${draft!.destination === destinationKey(value) ? ' selected' : ''}>${e(value.name)}${value.provider === 'local' ? '' : ` · ${e(value.slug)} · ${provider[value.provider]}`}</option>`).join('')}</select>`)}
+      <div class="calendar-create-basics"><div class="calendar-create-destination">
+        ${field('destination', 'Calendar', `<select class="data-input" ${attr('destination')}${loading || fromPoll ? ' disabled' : ''}><option value="">Choose a calendar</option>${missing ? `<option value="${e(draft.destination)}" selected>${e(calendarName || 'Selected calendar')} · ${needsCheck ? 'Save awaiting confirmation' : 'Calendar unavailable'}</option>` : ''}${destinations.destinations.map(value => `<option value="${e(destinationKey(value))}"${draft!.destination === destinationKey(value) ? ' selected' : ''}>${e(value.name)}${value.provider === 'local' ? '' : ` · ${e(value.slug)} · ${provider[value.provider]}`}</option>`).join('')}</select>`)}
         ${!loading && listed && !destinations.destinations.length ? '<p class="calendar-agenda-muted">No writable calendars are available. Check your connections or reload calendars.</p>' : ''}
+      </div>
         ${field('summary', 'Title', `<input type="text" class="data-input" ${attr('summary')} maxlength="${CALENDAR_EVENT_EDIT_LIMITS.summary}" value="${e(draft.summary)}" required>`)}
-        <label class="calendar-create-all-day"><input type="checkbox" ${attr('allDay')}${draft.allDay ? ' checked' : ''}> All day</label>
-        ${deps.callers.overlaps && !draft.allDay && !needsCheck ? `<div class="calendar-create-actions">${button('find-open', 'Find a time')}</div>${timeFinder.render()}` : ''}
-        <div class="calendar-create-times">${field('start', draft.allDay ? 'First day' : 'Starts', `<input type="${draft.allDay ? 'date' : 'datetime-local'}"${!draft.allDay && duplicate ? ' step="0.001"' : ''} class="data-input" ${attr('start')} value="${e(draft.start)}" required>`)}
-          ${field('end', draft.allDay ? 'Last day (inclusive)' : 'Ends', `<input type="${draft.allDay ? 'date' : 'datetime-local'}"${!draft.allDay && duplicate ? ' step="0.001"' : ''} class="data-input" ${attr('end')} value="${e(draft.end)}" required>`)}</div>
-        ${(['start', 'end'] as const).map(key => { const choices = repeatedTime(key); return `<div ${REPEAT}="${key}"${choices ? '' : ' hidden'}>${choices}</div>`; }).join('')}
-        ${overlaps.render()}
+      </div>
+      <div class="calendar-create-schedule"><div class="calendar-create-time-options">
+        ${fromPoll ? '' : `<label class="calendar-create-all-day"><input type="checkbox" ${attr('allDay')}${draft.allDay ? ' checked' : ''}> All day</label>`}
+        ${canReadAvailability && !fromPoll && !needsCheck ? `<div class="calendar-create-actions">
+          ${overlaps.renderBookingOption(FOCUS)}${draft.allDay ? '' : button('find-open', 'Find a time')}
+        </div>${timeFinder.render()}` : ''}
+      </div>
+        <div class="calendar-create-timing">
+          <div class="calendar-create-times">${field('start', draft.allDay ? 'First day' : 'Starts', `<input type="${draft.allDay ? 'date' : 'datetime-local'}"${!draft.allDay && duplicate ? ' step="0.001"' : ''} class="data-input" ${attr('start')}${fromPoll ? ' readonly' : ''} value="${e(draft.start)}" required>`)}
+            ${field('end', draft.allDay ? 'Last day (inclusive)' : 'Ends', `<input type="${draft.allDay ? 'date' : 'datetime-local'}"${!draft.allDay && duplicate ? ' step="0.001"' : ''} class="data-input" ${attr('end')}${fromPoll ? ' readonly' : ''} value="${e(draft.end)}" required>`)}</div>
+          ${(['start', 'end'] as const).map(key => { const choices = repeatedTime(key); return `<div ${REPEAT}="${key}"${choices ? '' : ' hidden'}>${choices}</div>`; }).join('')}
+          ${overlaps.render()}
+        </div>
+        ${renderSeries()}
+      </div>
+      <div class="calendar-create-details">
         ${field('location', 'Location (optional)', `<input type="text" class="data-input" ${attr('location')} maxlength="${CALENDAR_EVENT_EDIT_LIMITS.location}" value="${e(draft.location)}">`)}
         ${field('description', 'Notes (optional)', `<textarea class="data-input" ${attr('description')} rows="3" maxlength="${CALENDAR_EVENT_EDIT_LIMITS.description}">\n${e(draft.description)}</textarea>`)}
         ${!loading ? renderGuests() : ''}
+      </div>
       </fieldset>
-      ${!leave ? `<div class="calendar-create-actions">${button('save', saving ? 'Saving…' : needsCheck ? 'Check save' : draft.guests.length ? 'Create and send invitations' : 'Create event', true)}${button('cancel', 'Cancel')}${!needsCheck ? button('reload', 'Reload calendars') : ''}</div>` : ''}
+      ${!leave ? `<div class="calendar-create-actions calendar-create-footer">${button('save', saving ? 'Saving…' : needsCheck ? 'Check save' : draft.repeat
+        ? (draft.guests.length ? 'Create series and send invitations' : 'Create weekly series')
+        : (draft.guests.length ? 'Create and send invitations' : 'Create event'), true)}${button('cancel', 'Cancel')}${!needsCheck ? button('reload', 'Reload calendars') : ''}</div>` : ''}
       ${needsCheck && pending?.send_invitations ? '<p class="calendar-agenda-muted">Checking this save will not create another event or send another set of invitations.</p>' : ''}
       ${leave ? `<div class="calendar-create-discard" role="alertdialog" aria-modal="true" aria-labelledby="calendar-create-leave-title" aria-describedby="calendar-create-leave-copy"><h4 id="calendar-create-leave-title">Leave this event?</h4><p id="calendar-create-leave-copy">${deps.recovery ? 'Keep your draft in this tab for later, discard it, or continue editing.' : 'Your unfinished draft will be lost.'}${needsCheck ? ' This event may already exist in your calendar. Resume to check its original save before creating another.' : ''}</p>${error ? `<p role="alert">${e(error)}</p>` : ''}<div class="calendar-create-actions">${button('keep', 'Keep editing')}${deps.recovery ? button('later', 'Keep draft for later') : ''}${button('discard', 'Discard draft')}</div></div>` : ''}
     </form>`;
@@ -358,6 +495,7 @@ export const createCalendarCreateSurface = (deps: {
     duplicate = values.duplicate ? structuredClone(values.duplicate) : null;
     mailOrigin = values.mail ? structuredClone(values.mail) : null;
     taskOrigin = values.task ? structuredClone(values.task) : null;
+    fromPoll = values.availabilityPoll === true;
     pending = values.request ? structuredClone(values.request) : null; needsCheck = entry.status !== 'editing';
     initial = ''; error = needsCheck ? 'This save was interrupted. Check its original request before creating another event.' : '';
     destinations = { destinations: [], unavailable: [] }; listed = false; recoveryNotice = ''; recoveryDiscard = null;
@@ -367,7 +505,8 @@ export const createCalendarCreateSurface = (deps: {
   };
   return {
     available, render, open: (seed?: CalendarDuplicateSeed) => open(seed), openFromMail: (seed: CalendarMailSeed) => open(undefined, seed),
-    openFromTask: (seed: CalendarTaskSeed) => open(undefined, undefined, seed), resumeDraft: recover,
+    openFromTask: (seed: CalendarTaskSeed) => open(undefined, undefined, seed),
+    openFromPoll: (seed: AvailabilityPollEventDraft) => open(undefined, undefined, undefined, seed), resumeDraft: recover,
     showRecoveryNotice: (message: string) => { recoveryNotice = message; paint(); }, beforeLeave, flush,
     releaseAfterLeave: (): boolean => { if (saving) return false; flush(); reset(); return true; },
     isOpen: () => draft !== null,
@@ -421,7 +560,7 @@ export const createCalendarCreateSurface = (deps: {
           else { recoveryNotice = ''; recoveryDiscard = null; paint('new'); }
         }
       } else if (name === 'overlap-retry') overlaps.retry();
-      else if (name === 'find-open' && draft && !draft.allDay && !saving && !needsCheck && deps.callers.overlaps) {
+      else if (name === 'find-open' && draft && !fromPoll && !draft.allDay && !saving && !needsCheck && canReadAvailability) {
         let minutes = 60;
         try { const times = calendarCreateTimes(draft, zone); const span = (times.end_at - times.start_at) / 60_000; if (Number.isInteger(span) && span >= 15 && span <= 480) minutes = span; } catch { /* An unfinished interval starts with one hour. */ }
         timeFinder.open(draft.start.slice(0, 10) || deps.context().day, zone, minutes); paint('find-duration');
@@ -451,23 +590,49 @@ export const createCalendarCreateSurface = (deps: {
       }
       else if (name === 'discard' && !saving) {
         if (!checkpoint.discard()) { error = 'This recovery copy could not be discarded. Try again.'; paint('discard'); return true; }
-        const resume = leave, origin = duplicate, email = mailOrigin, task = taskOrigin; reset(); paint(resume ? undefined : 'new');
-        if (resume) resume(); else if (origin) deps.onCancelled?.(origin); else if (email) deps.onMailCancelled?.(email); else if (task) deps.onTaskCancelled?.(task);
+        const resume = leave, origin = duplicate, email = mailOrigin, task = taskOrigin, pollId = fromPoll ? creationId : null;
+        reset(); paint(resume ? undefined : 'new');
+        if (resume) resume(); else if (origin) deps.onCancelled?.(origin); else if (email) deps.onMailCancelled?.(email); else if (task) deps.onTaskCancelled?.(task); else if (pollId) deps.onPollCancelled?.(pollId);
       }
       else if (name === 'cancel') {
-        const origin = duplicate, email = mailOrigin, task = taskOrigin;
-        const cancel = () => { reset(); paint('new'); if (origin) deps.onCancelled?.(origin); else if (email) deps.onMailCancelled?.(email); else if (task) deps.onTaskCancelled?.(task); };
+        const origin = duplicate, email = mailOrigin, task = taskOrigin, pollId = fromPoll ? creationId : null;
+        const cancel = () => {
+          reset(); paint('new');
+          if (origin) deps.onCancelled?.(origin); else if (email) deps.onMailCancelled?.(email); else if (task) deps.onTaskCancelled?.(task); else if (pollId) deps.onPollCancelled?.(pollId);
+        };
         if (beforeLeave(cancel)) cancel();
       }
       return true;
     },
     handleInput: (target: HTMLElement, change = false): boolean => {
+      if (overlaps.bookingInput(target, !draft || saving || needsCheck || fromPoll || Boolean(leave))) return true;
       if (leave) return target.getAttribute(CALENDAR_CREATE_FIELD) !== null || target.getAttribute(CALENDAR_TIME_FIELD) !== null;
       if (timeFinder.input(target)) return true;
-      const key = target.getAttribute(CALENDAR_CREATE_FIELD) as keyof CalendarCreateDraft | null;
+      const fieldName = target.getAttribute(CALENDAR_CREATE_FIELD);
+      if (draft && (fieldName === 'repeatWeekly' || fieldName === 'repeatUntil')) {
+        if (saving || needsCheck) return true;
+        const input = target as HTMLInputElement;
+        if (fieldName === 'repeatWeekly') {
+          if (input.checked === Boolean(draft.repeat)) return true;
+          if (input.checked && !canRepeat()) return true;
+          if (input.checked) draft.repeat ??= { frequency: 'weekly' };
+          else delete draft.repeat;
+        } else if (draft.repeat && input.value !== (draft.repeat.until_date ?? '')) {
+          if (input.value) draft.repeat.until_date = input.value;
+          else delete draft.repeat.until_date;
+        } else return true;
+        if (pending) { pending = null; creationId = crypto.randomUUID(); }
+        if (fieldName === 'repeatWeekly') paint(fieldName);
+        else {
+          updateSeriesPreview(target);
+          captureDraft();
+        }
+        return true;
+      }
+      const key = fieldName as Exclude<keyof CalendarCreateDraft, 'repeat'> | null;
       if (!key || !draft || !(key in draft)) return false;
       if (key === 'guests') return false;
-      if (saving || needsCheck) return true;
+      if (saving || needsCheck || fromPoll && !['summary', 'location', 'description'].includes(key)) return true;
       if (key === 'allDay') {
         const allDay = (target as HTMLInputElement).checked;
         if (allDay !== draft.allDay) {
@@ -491,6 +656,7 @@ export const createCalendarCreateSurface = (deps: {
             draft[`${key}Choice`] = '';
             const host = target.closest?.('.calendar-create')?.querySelector<HTMLElement>(`[${REPEAT}="${key}"]`);
             if (host) { const choices = repeatedTime(key); host.innerHTML = choices; host.hidden = !choices; }
+            if (key === 'start') updateSeriesPreview(target);
           }
           if (duplicate?.keepDuration && (key === 'start' || key === 'startChoice')) {
             const times = calendarDuplicateEnd(draft, zone, duplicate);
@@ -501,7 +667,7 @@ export const createCalendarCreateSurface = (deps: {
             const host = form?.querySelector<HTMLElement>(`[${REPEAT}="end"]`);
             if (host) { const choices = repeatedTime('end'); host.innerHTML = choices; host.hidden = !choices; }
           }
-          if (pending) { pending = null; creationId = crypto.randomUUID(); }
+          if (pending) { pending = null; if (!fromPoll) creationId = crypto.randomUUID(); }
           if (key === 'destination') { incarnation = destination()?.incarnation ?? null; calendarName = destination()?.name ?? ''; }
           if (['start', 'end', 'startChoice', 'endChoice'].includes(key)) {
             overlaps.mount(target.closest?.('.calendar-create') ?? target); updateOverlaps();
@@ -526,16 +692,18 @@ export const createCalendarCreateSurface = (deps: {
     },
     restoreFocus: (root: ParentNode, previous: { key: string; start?: number | null; end?: number | null } | null) => {
       recoveryRoot = root;
+      desktopFocus.mount(root.querySelector<HTMLFormElement>('[data-calendar-agenda] > .calendar-create'));
       overlaps.mount(root);
       timeFinder.mount(root);
       const explicit = focus, key = explicit ?? previous?.key; focus = null;
       const target = key ? root.querySelector<HTMLElement>(`[${FOCUS}="${key}"]`) : null;
       target?.focus({ preventScroll: true });
+      if (explicit && target) desktopFocus.revealAfterFocus(target);
       if (!explicit && target && previous?.start != null && previous.end != null) {
         try { (target as HTMLInputElement).setSelectionRange(previous.start, previous.end); } catch { /* Native date and select controls have no text selection. */ }
       }
     },
-    dispose: () => { flush(); recoveryRoot = null; disposed = true; reset(); },
+    dispose: () => { flush(); recoveryRoot = null; desktopFocus.mount(null); disposed = true; reset(); },
   };
 };
 
@@ -553,6 +721,8 @@ export const CALENDAR_CREATE_STYLES = CALENDAR_OVERLAP_STYLES + CALENDAR_TIME_FI
 .calendar-create-field { display:grid; gap:6px; min-width:0; font-size:14px; }
 .calendar-create-field .data-input { width:100%; min-width:0; box-sizing:border-box; }
 .calendar-create-times { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+.calendar-create-series { display:grid; gap:8px; min-width:0; }
+.calendar-create-series p,.calendar-create-series ul { margin-block:0; }
 .calendar-create-all-day,.calendar-create-actions { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
 .calendar-create-discard { border-top:1px solid var(--border); padding-top:14px; display:grid; gap:12px; }
 .calendar-create-guests { border-top:1px solid var(--border); padding-top:14px; display:grid; gap:10px; min-width:0; }
@@ -565,5 +735,55 @@ export const CALENDAR_CREATE_STYLES = CALENDAR_OVERLAP_STYLES + CALENDAR_TIME_FI
 .calendar-create-guest-list li { border:1px solid var(--border); border-radius:8px; padding:8px 10px; }
 .calendar-create-guest-list li span { overflow-wrap:anywhere; min-width:0; }
 .calendar-create-guest-options .data-button { width:100%; justify-content:flex-start; text-align:left; overflow-wrap:anywhere; }
+.calendar-create :is(.calendar-create-basics,.calendar-create-destination,.calendar-create-schedule,.calendar-create-time-options,.calendar-create-timing,.calendar-create-details) {
+  display:contents;
+}
+@media ${CALENDAR_EDITOR_DESKTOP_MEDIA} {
+  [data-calendar-agenda] > .calendar-create { max-width:none; }
+  [data-calendar-agenda] > .calendar-create :is(.calendar-create-fields,.calendar-create-basics) {
+    display:grid;
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    align-items:start;
+    gap:14px var(--wc-space-lg,24px);
+  }
+  [data-calendar-agenda] > .calendar-create .calendar-create-basics { grid-column:1 / -1; }
+  [data-calendar-agenda] > .calendar-create :is(.calendar-create-destination,.calendar-create-schedule,.calendar-create-details) {
+    display:grid;
+    gap:14px;
+    min-width:0;
+    overflow-wrap:anywhere;
+  }
+  [data-calendar-agenda] > .calendar-create .calendar-create-time-options:has(> *) {
+    display:grid;
+    grid-template-columns:max-content minmax(0,1fr);
+    align-items:center;
+    gap:14px;
+    min-width:0;
+  }
+  [data-calendar-agenda] > .calendar-create .calendar-create-schedule:has(> .calendar-create-time-options > .calendar-time-finder) {
+    display:contents;
+  }
+  [data-calendar-agenda] > .calendar-create .calendar-create-time-options:has(> .calendar-time-finder) {
+    grid-column:1 / -1;
+  }
+  [data-calendar-agenda] > .calendar-create .calendar-create-time-options:has(> .calendar-time-finder) + .calendar-create-timing {
+    display:grid;
+    gap:14px;
+    min-width:0;
+  }
+}
+@media ${CALENDAR_EDITOR_DESKTOP_MEDIA} and (min-height:360px) {
+  [data-recued-webclient-content]:has([data-calendar-agenda] > .calendar-create > .calendar-create-footer) {
+    scroll-padding-block-end:calc(var(--wc-control-h,40px) + 24px);
+  }
+  [data-calendar-agenda] > .calendar-create > .calendar-create-footer {
+    position:sticky;
+    inset-block-end:0;
+    z-index:1;
+    padding-block:8px;
+    border-block-start:1px solid var(--border);
+    background:var(--surface);
+  }
+}
 @media(max-width:600px) { .calendar-create { padding:16px; } .calendar-create-times { grid-template-columns:minmax(0,1fr); } .calendar-create-actions .data-button { min-height:42px; } }
 `;

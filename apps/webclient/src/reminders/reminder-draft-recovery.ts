@@ -1,13 +1,18 @@
-import { REMINDER_TEXT_MAX, readReminderMailReference, readReminderRecordReference, zonedWallClockToEpochMs,
-  type ReminderCreateRequest, type ReminderMailReference, type ReminderRecordReference } from '@recued/contracts';
+import { REMINDER_TEXT_MAX, isLocalTaskReminderReference, isReminderLeadMinutes, isReminderTaskDueTime,
+  readReminderMailReference, readReminderRecordReference, zonedWallClockToEpochMs,
+  type ReminderCreateRequest, type ReminderMailReference, type ReminderRecordReference,
+  type ReminderTaskDeadlineCreateRequest } from '@recued/contracts';
 import { createDraftRecoveryStore, type DraftRecoveryEntry, type DraftRecoveryStorage, type DraftRecoveryTicket } from '../data/draft-recovery.js';
 import { serializeShellRoute, serializeSourceRecordAddress } from '../shell/route.js';
 import { reminderWallClockValue } from './reminder-time.js';
 
+type ReminderDraftRequest = ReminderCreateRequest | ReminderTaskDeadlineCreateRequest;
 export interface ReminderDraftValues {
   kind: 'reminder' | 'alarm'; text: string; time: string; zone: string; chosenAt: number | null;
-  creationId: string; fromHistory: boolean; request: ReminderCreateRequest | null;
+  creationId: string; fromHistory: boolean; request: ReminderDraftRequest | null;
   record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference;
+  only_if_task_open?: true;
+  taskDeadline?: { dueAt: number; minutes: string; selected: boolean };
 }
 export type ReminderDraftEntry = DraftRecoveryEntry<ReminderDraftValues, null>;
 export type ReminderRecoveryStorage = DraftRecoveryStorage;
@@ -21,6 +26,21 @@ export const reminderDraftAt = (values: Pick<ReminderDraftValues, 'time' | 'zone
     const at = values.chosenAt ?? zonedWallClockToEpochMs(values.time, values.zone);
     return at !== null && instant(at) && reminderWallClockValue(at, values.zone) === values.time ? at : null;
   } catch { return null; }
+};
+export const reminderDraftRequest = (values: ReminderDraftValues): ReminderDraftRequest | null => {
+  const text = reminderDraftText(values.text);
+  if (!text) return null;
+  const base = { text, creation_id: values.creationId };
+  if (values.taskDeadline?.selected) {
+    const lead_minutes = Number(values.taskDeadline.minutes);
+    return isLocalTaskReminderReference(values.record_ref) && isReminderLeadMinutes(lead_minutes)
+      ? { ...base, record_ref: values.record_ref, lead_minutes } : null;
+  }
+  const at = reminderDraftAt(values);
+  return at === null ? null : { ...base, at,
+    ...(values.record_ref ? { record_ref: values.record_ref } : {}),
+    ...(values.mail_ref ? { mail_ref: values.mail_ref } : {}),
+    ...(values.only_if_task_open ? { only_if_task_open: true } : {}) };
 };
 export const reminderDraftSource = (values: Pick<ReminderDraftValues, 'mail_ref' | 'record_ref'>): { href: string; label: string } | undefined =>
   values.mail_ref ? { href: serializeSourceRecordAddress({ tab: 'mail', collectionSlug: values.mail_ref.slug, recordId: values.mail_ref.record_id }), label: 'View source email' }
@@ -41,18 +61,34 @@ export const parseReminderRecovery = (input: unknown, now: number): ReminderDraf
   const record_ref = raw.record_ref === undefined ? undefined : readReminderRecordReference(raw.record_ref);
   const mail_ref = raw.mail_ref === undefined ? undefined : readReminderMailReference(raw.mail_ref);
   if (raw.record_ref !== undefined && !record_ref || raw.mail_ref !== undefined && !mail_ref || record_ref && mail_ref) return null;
+  if (raw.only_if_task_open !== undefined && (raw.only_if_task_open !== true
+    || raw.kind !== 'reminder' || !isLocalTaskReminderReference(record_ref))) return null;
+  const condition = raw.only_if_task_open === true ? { only_if_task_open: true as const } : {};
+  let taskDeadline: ReminderDraftValues['taskDeadline'];
+  if (raw.taskDeadline !== undefined) {
+    const deadline = object(raw.taskDeadline);
+    if (!deadline || raw.kind !== 'reminder' || !isLocalTaskReminderReference(record_ref)
+      || !isReminderTaskDueTime(deadline.dueAt) || typeof deadline.minutes !== 'string' || deadline.minutes.length > 24
+      || typeof deadline.selected !== 'boolean') return null;
+    taskDeadline = { dueAt: deadline.dueAt, minutes: deadline.minutes, selected: deadline.selected };
+  }
   const values: ReminderDraftValues = { kind: raw.kind as ReminderDraftValues['kind'], text: raw.text, time: raw.time, zone: raw.zone,
     chosenAt: raw.chosenAt as number | null, creationId: raw.creationId, fromHistory: raw.fromHistory, request: null,
-    ...(record_ref ? { record_ref } : {}), ...(mail_ref ? { mail_ref } : {}) };
+    ...(record_ref ? { record_ref } : {}), ...(mail_ref ? { mail_ref } : {}), ...condition, ...(taskDeadline ? { taskDeadline } : {}) };
   if (values.chosenAt !== null && reminderDraftAt(values) === null) return null;
   if (row.status === 'editing') { if (raw.request !== null) return null; }
   else {
-    const request = object(raw.request), at = reminderDraftAt(values), text = reminderDraftText(values.text);
-    if (!request || !uuid(row.attempt) || at === null || !text || request.at !== at || request.text !== text || request.creation_id !== values.creationId
+    const request = object(raw.request), expected = reminderDraftRequest(values);
+    if (!request || !expected || !uuid(row.attempt) || request.text !== expected.text || request.creation_id !== values.creationId
       || JSON.stringify(request.record_ref === undefined ? undefined : readReminderRecordReference(request.record_ref)) !== JSON.stringify(record_ref)
       || JSON.stringify(request.mail_ref === undefined ? undefined : readReminderMailReference(request.mail_ref)) !== JSON.stringify(mail_ref)
       || (request.record_ref !== undefined) !== Boolean(record_ref) || (request.mail_ref !== undefined) !== Boolean(mail_ref)) return null;
-    values.request = { text, at, creation_id: values.creationId, ...(record_ref ? { record_ref } : {}), ...(mail_ref ? { mail_ref } : {}) };
+    if ('lead_minutes' in expected) {
+      if (request.lead_minutes !== expected.lead_minutes || request.at !== undefined || request.only_if_task_open !== undefined) return null;
+    } else if (request.at !== expected.at || request.only_if_task_open !== expected.only_if_task_open || request.lead_minutes !== undefined) {
+      return null;
+    }
+    values.request = expected;
   }
   return { id: row.id, revision: Number(row.revision), updatedAt: row.updatedAt, sourceId: 'reminder', original: null, values,
     status: row.status as ReminderDraftEntry['status'], ...(row.status !== 'editing' ? { attempt: row.attempt as string } : {}) };

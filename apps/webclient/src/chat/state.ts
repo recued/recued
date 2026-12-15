@@ -35,6 +35,7 @@ import {
   isChatDataDiagnosisResolutionStatus,
   isChatModelHint,
   isChatModelSourceId,
+  isChatPlanWithdrawal,
   isChatToolCallRecord,
   isTransparencyEventKind,
   renderTransparencyTemplate,
@@ -45,6 +46,7 @@ import {
   type ChatPlanProposal,
   type ChatPlanRecord,
   type ChatPlanStatus,
+  type ChatPlanWithdrawal,
   type ChatHistoryCursor,
   type ChatSession,
   type ChatSessionChangedField,
@@ -169,15 +171,23 @@ export interface PlanApprovalCard {
   /** False only when encrypted reviewed args could not be recovered. Exact-
    * payload actions are disabled in that state. */
   payload_available?: boolean;
+  revision_note?: string;
   /** D-329 — a held write: approving answers the ask every approval channel shows and runs
    *  it at once, so there is nothing to continue in Chat. */
   held?: true;
+  /** D-410 slice 10 — its hold's run (`ChatPlanProposal.hold.run_id`): a case's view lists the calls held for their time
+   *  by it (`AiAutomationCaseView.waiting`), so a card still waiting says when it goes unless the owner stops it. */
+  hold_run_id?: string;
   /** D-329 — its hold expired unanswered (`hold.lapsed_at`): cancelled with nothing run, by
    *  no one's no. */
   lapsed?: true;
   /** D-343 — a newer version of it was proposed before anyone answered (`hold.replaced_at`):
    *  withdrawn with nothing run, by no one's no. */
   replaced?: true;
+  /** D-410 slice 4a — with `replaced`: an AI automation withdrew it instead, and why
+   *  (`hold.withdrawn`): the owner replied in the case's thread, or took the case over. A reason
+   *  this app does not know, from a newer server, is `other`. */
+  withdrawn?: ChatPlanWithdrawal | 'other';
   /** D-329 — how the owner knows the records `args` names, by their names
    *  (`ChatPlanProposal.value_labels`). Display only: `args` is what runs. */
   value_labels?: import('@recued/contracts').ApprovalValueLabels;
@@ -199,6 +209,9 @@ export interface PlanApprovalCard {
    *  (`ChatPlanProposal.hold.group`): the cards of one group render as one card, and answering it
    *  answers each of them. */
   group?: string;
+  /** D-410 slice 10 — its AI automation held it for its time (Notify first) and nobody stopped it, so it went
+   *  (`hold.unstopped_at`): approved because it ran, but by no one, so the card never says the owner said yes. */
+  unstopped?: true;
 }
 
 /** Execution receipt for a consumed one-time approval. `held` is distinct
@@ -209,6 +222,9 @@ export type PlanExecutionReceipt = ChatPlanExecutionReceipt;
 export interface ChatThreadState {
   quoted_replies_available?: boolean;
   branching_available?: boolean;
+  question_revision_available?: boolean;
+  model_inputs_available?: boolean;
+  changes_available?: true;
   session: ChatSession | null;
   /** Authoritative message log — replaces on `chat.message_complete`,
    *  loaded initially via `chat.session.get` rpc. */
@@ -315,6 +331,9 @@ export type ChatThreadSnapshot =
   ChatSession & {
     quoted_replies_available?: boolean;
     branching_available?: true;
+    question_revision_available?: true;
+    model_inputs_available?: true;
+    changes_available?: true;
     messages: ChatMessage[];
     plans?: ReadonlyArray<ChatPlanRecord>;
     /** ⛔ ABSENT MEANS COMPLETE, NOT UNKNOWN — the opposite of
@@ -349,7 +368,8 @@ export const hydrateThreadFromSnapshot = (
     return hydrateThreadFromSnapshot(state, latestSnapshot);
   }
   const {
-    messages: latestMessages, plans = [], quoted_replies_available, branching_available, ...session
+    messages: latestMessages, plans = [], quoted_replies_available, branching_available, question_revision_available,
+    model_inputs_available, changes_available, ...session
   } = latestSnapshot ?? snapshot;
   const messages = latestSnapshot === undefined ? latestMessages : [
     ...new Map([...snapshot.messages, ...latestMessages].map(message => [message.id, message])).values(),
@@ -386,6 +406,9 @@ export const hydrateThreadFromSnapshot = (
     session,
     quoted_replies_available: quoted_replies_available === true,
     branching_available: branching_available === true,
+    question_revision_available: question_revision_available === true,
+    model_inputs_available: model_inputs_available === true,
+    ...(changes_available === true ? { changes_available } : {}),
     messages: messages.slice(),
     inflight: null,
     turn_failures: [],
@@ -404,12 +427,15 @@ export const hydrateThreadFromSnapshot = (
       args: record.plan.args,
       args_hash: record.plan.args_hash,
       status: record.plan.status,
+      ...(record.revision_note !== undefined ? { revision_note: record.revision_note } : {}),
       ...(record.execution !== undefined
         ? { execution: record.execution }
         : {}),
-      ...(record.plan.hold !== undefined ? { held: true as const } : {}),
+      ...(record.plan.hold !== undefined ? { held: true as const, hold_run_id: record.plan.hold.run_id } : {}),
       ...(record.plan.hold?.lapsed_at !== undefined ? { lapsed: true as const } : {}),
       ...(record.plan.hold?.replaced_at !== undefined ? { replaced: true as const } : {}),
+      ...(record.plan.hold?.unstopped_at !== undefined ? { unstopped: true as const } : {}),
+      ...withdrawnOf(record.plan.hold),
       ...(record.plan.value_labels !== undefined ? { value_labels: record.plan.value_labels } : {}),
       ...(record.plan.editable_args !== undefined ? { editable_args: record.plan.editable_args } : {}),
       ...(record.plan.memory_conflicts !== undefined ? { memory_conflicts: record.plan.memory_conflicts } : {}),
@@ -814,6 +840,7 @@ export const reduceChatThreadEvent = (
             : {}),
           status: 'proposed',
           ...(event.held === true ? { held: true as const } : {}),
+          ...(event.held === true && event.hold_run_id !== undefined ? { hold_run_id: event.hold_run_id } : {}),
           ...(event.value_labels !== undefined ? { value_labels: event.value_labels } : {}),
           ...(event.editable_args !== undefined ? { editable_args: event.editable_args } : {}),
           ...(event.memory_conflicts !== undefined ? { memory_conflicts: event.memory_conflicts } : {}),
@@ -1019,6 +1046,16 @@ const projectFailureNotice = (
  *  materializes the card directly in its resolved state from the
  *  authoritative `ChatPlanProposal`. A `'proposed'` status is refused
  *  — resolutions never downgrade. */
+/** D-410 slice 4a — why an AI automation withdrew a held write, as its card keeps it: only beside
+ *  `replaced_at`, and a reason this app does not know reads as `other`, never as a newer version. */
+const withdrawnOf = (
+  hold: ChatPlanProposal['hold'],
+): { withdrawn: ChatPlanWithdrawal | 'other' } | Record<string, never> => {
+  const reason: unknown = hold?.withdrawn;
+  if (hold?.replaced_at === undefined || reason === undefined) return {};
+  return { withdrawn: isChatPlanWithdrawal(reason) ? reason : 'other' };
+};
+
 export const applyPlanResolution = (
   state: ChatThreadState,
   plan: ChatPlanProposal,
@@ -1046,6 +1083,8 @@ export const applyPlanResolution = (
           ...(plan.hold !== undefined ? { held: true as const } : {}),
           ...(plan.hold?.lapsed_at !== undefined ? { lapsed: true as const } : {}),
           ...(plan.hold?.replaced_at !== undefined ? { replaced: true as const } : {}),
+          ...(plan.hold?.unstopped_at !== undefined ? { unstopped: true as const } : {}),
+          ...withdrawnOf(plan.hold),
           ...(plan.value_labels !== undefined ? { value_labels: plan.value_labels } : {}),
           ...(plan.memory_conflicts !== undefined ? { memory_conflicts: plan.memory_conflicts } : {}),
           ...(plan.hold?.group !== undefined ? { group: plan.hold.group } : {}),
@@ -1057,9 +1096,11 @@ export const applyPlanResolution = (
   const held = plan.hold !== undefined && existing.held !== true;
   const lapsed = plan.hold?.lapsed_at !== undefined && existing.lapsed !== true;
   const replaced = plan.hold?.replaced_at !== undefined && existing.replaced !== true;
+  // D-410 slice 10 — it went because nobody stopped it: a mark that can come after its approval, on its own.
+  const unstopped = plan.hold?.unstopped_at !== undefined && existing.unstopped !== true;
   // D-336 slice E — the owner changed it while approving: the card shows what ran.
   const changed = plan.args_hash !== undefined && existing.args_hash !== undefined && plan.args_hash !== existing.args_hash;
-  if (existing.status === plan.status && !held && !lapsed && !replaced && !changed) return state;
+  if (existing.status === plan.status && !held && !lapsed && !replaced && !unstopped && !changed) return state;
   const copy = state.plan_cards.slice();
   // Slice G — the notes it met were for the relationship as proposed, so a change of it
   // drops them; a change of the summary alone keeps them, as the server does.
@@ -1071,7 +1112,8 @@ export const applyPlanResolution = (
     status: plan.status,
     ...(held ? { held: true as const } : {}),
     ...(lapsed ? { lapsed: true as const } : {}),
-    ...(replaced ? { replaced: true as const } : {}),
+    ...(replaced ? { replaced: true as const, ...withdrawnOf(plan.hold) } : {}),
+    ...(unstopped ? { unstopped: true as const } : {}),
     ...(changed ? { args: plan.args, args_hash: plan.args_hash } : {}),
   };
   return { ...state, plan_cards: copy };

@@ -118,8 +118,9 @@ const copiesPurgeNote = (kind: string): string | undefined =>
     : kind.startsWith('files:') ? FILES_COPIES_PURGE_NOTE : undefined;
 
 /** Why the preview's items from before the date that stay, stay. */
-const keptWords = (kind: string, kept: number, itemWord: string): string =>
-  `${itemWords(kept, itemWord)} from before then ${kept === 1 ? 'stays' : 'stay'}: ${kind.startsWith('calendar:')
+const keptWords = (kind: string, kept: number, itemWord: string): string => kind === 'runs'
+  ? `${itemWords(kept, itemWord)} will stay because you chose to keep ${kept === 1 ? 'it' : 'them'} in Logs.`
+  : `${itemWords(kept, itemWord)} from before then ${kept === 1 ? 'stays' : 'stay'}: ${kind.startsWith('calendar:')
     ? `${kept === 1 ? 'it stands' : 'each stands'} for a whole series, which may still be running`
     : kind === 'webhook_deliveries'
       ? `${kept === 1 ? 'it still guards' : 'they still guard'} against a retry from the sender, something still waits on ${kept === 1 ? 'it' : 'them'}, or you chose to keep ${kept === 1 ? 'it' : 'them'}`
@@ -153,7 +154,8 @@ export const storagePreviewWords = (row: Pick<StorageKindRow, 'kind' | 'item_wor
   const note = copiesPurgeNote(row.kind);
   const range = oldest === undefined || newest === undefined ? '' : dateWords(oldest) === dateWords(newest)
     ? ` on ${dateWords(oldest)}` : ` from ${dateWords(oldest)} to ${dateWords(newest)}`;
-  const found = items === 0 ? 'Nothing is older than that.' : `${itemWords(items, row.item_words)}${range && by ? ` ${by}` : ''}${range}`
+  const found = items === 0 ? (row.kind === 'runs' && kept ? 'No runs are eligible for cleanup before that date.' : 'Nothing is older than that.')
+    : `${itemWords(items, row.item_words)}${range && by ? ` ${by}` : ''}${range}`
     + `${bytes ? `, about ${formatPressureBytes(bytes)}` : ''}. Nothing is deleted yet.`;
   return found + (kept ? ` ${keptWords(row.kind, kept, row.item_words)}` : '') + (attached ? ` ${attached}` : '')
     + (onlyCopy ? ` ${onlyCopyWords(onlyCopy)}` : '') + (items > 0 && note ? ` ${note}` : '');
@@ -162,15 +164,16 @@ export const storagePreviewWords = (row: Pick<StorageKindRow, 'kind' | 'item_wor
 /** What a purge did, in words: how many went, with a mailbox's attachments, and the space it freed:
  *  inside the database file for rows, on the disk for a received file's bytes. */
 export const storageReceiptWords = (row: Pick<StorageKindRow, 'kind' | 'item_words'>,
-  result: Pick<StoragePurgeRunResult, 'deleted' | 'bytes_freed' | 'attachments'>): string => {
-  const { deleted, bytes_freed: freed, attachments } = result;
-  if (deleted === 0) return 'Nothing was deleted.';
+  result: Pick<StoragePurgeRunResult, 'deleted' | 'bytes_freed' | 'attachments' | 'kept'>): string => {
+  const { deleted, bytes_freed: freed, attachments, kept } = result;
+  const keptNote = kept ? ` ${itemWords(kept, row.item_words)} stayed because you chose to keep ${kept === 1 ? 'it' : 'them'} in Logs.` : '';
+  if (deleted === 0) return 'Nothing was deleted.' + keptNote;
   const freedWhere = [
     ...(freed ? [`about ${formatPressureBytes(freed)} ${row.kind.startsWith('files:') ? 'on the disk' : 'inside the database file'}`] : []),
     ...(attachments?.bytes_freed ? [`about ${formatPressureBytes(attachments.bytes_freed)} on the disk`] : []),
   ];
   return `Deleted ${itemWords(deleted, row.item_words)}${attachments?.deleted ? ` and ${itemWords(attachments.deleted, 'attachments')}` : ''}.`
-    + (freedWhere.length ? ` That freed ${freedWhere.join(' and ')}.` : '');
+    + keptNote + (freedWhere.length ? ` That freed ${freedWhere.join(' and ')}.` : '');
 };
 
 const CHOICES = [

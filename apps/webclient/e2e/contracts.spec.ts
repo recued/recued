@@ -7,6 +7,8 @@ const CONTRACTS_DETAIL_HEADING = 'data-recued-contracts-detail-heading';
 const CONTRACTS_DETAIL_TAB = 'data-recued-contracts-tab';
 const CONTRACTS_DETAIL_TAB_BODY = 'data-recued-contracts-tab-body';
 const CONTRACTS_LIST_TAB = 'data-recued-contracts-list-tab';
+const accessSettings = (page: Page) => page.locator('summary').filter({ hasText: /^Access settings/ });
+const contractActions = (page: Page) => page.locator('summary').filter({ hasText: /^Contract actions$/ });
 
 installFullAppHooks();
 
@@ -26,10 +28,14 @@ for (const width of [390]) {
     await expect(page.locator('[data-recued-contract-grants-cell]').first()).toBeVisible();
     const reads = await page.evaluate(() => window.__app.rpcCallCount('contract.grant.read'));
     const tools = page.getByRole('checkbox', { name: 'MCP tools', exact: true });
+    await accessSettings(page).press('Enter');
     await tools.focus(); await page.keyboard.press('Space');
     await expect(tools).not.toBeChecked(); await expect(tools).toBeFocused();
     await expect(filter).toHaveValue('core.ai');
 
+    await accessSettings(page).press('Enter');
+    await expect(tools).toBeHidden();
+    await contractActions(page).press('Enter');
     await page.locator('[data-recued-contracts-revoke]').click();
     await page.locator('[data-recued-contracts-revoke-cancel]').click();
     await expect(page.locator('[data-recued-contracts-revoke-confirm]')).toHaveCount(0);
@@ -173,6 +179,7 @@ test('desktop Other contracts previews read-only summaries and restores the seco
   await page.getByRole('tab', { name: 'Ops', exact: true }).click();
   await expect(page).toHaveURL(/#contracts\/door_preview_42\/ops$/);
   const aiDoor = page.getByRole('checkbox', { name: 'The AI door', exact: true });
+  await accessSettings(page).press('Enter');
   await aiDoor.press('Space');
   await expect(aiDoor).toBeChecked();
   await expect(aiDoor).toBeEnabled();
@@ -725,7 +732,7 @@ test('Contracts contains a long created identity across detail and inventory', a
 });
 
 test('Contracts keeps paging controls reachable at a cursor boundary', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.setViewportSize({ width: 390, height: 620 });
   await page.goto(`${HARNESS_URL}?contracts=paged`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#contracts/view/others'));
@@ -734,17 +741,58 @@ test('Contracts keeps paging controls reachable at a cursor boundary', async ({ 
   const next = page.locator('[data-recued-contracts-page-next]');
   const previous = page.locator('[data-recued-contracts-page-previous]');
   await expect(status).toHaveText('Showing 1–25 of 26');
-  expect((await next.boundingBox())?.height).toBeGreaterThanOrEqual(36);
-  expect((await previous.boundingBox())?.height).toBeGreaterThanOrEqual(36);
+  await expect(next).toBeInViewport({ ratio: 1 });
+  await expect(previous).toBeInViewport({ ratio: 1 });
 
-  await next.focus();
-  await page.keyboard.press('Enter');
+  await next.press('Enter');
   await expect(status).toHaveText('Showing 26–26 of 26');
-  await expect(previous).toBeFocused();
+  await expect(page.locator('[data-contract-id="door_paged_26"]')).toBeFocused();
 
-  await page.keyboard.press('Enter');
+  await previous.press('Enter');
   await expect(status).toHaveText('Showing 1–25 of 26');
-  await expect(next).toBeFocused();
+  await expect(page.locator('[data-contract-id="door_paged_01"]')).toBeFocused();
+});
+
+test.describe('Touch Contracts directory', () => {
+  test.use({ viewport: { width: 360, height: 620 }, isMobile: true, hasTouch: true });
+
+  test('Contracts reveals the new page and restores its position on both Back paths', async ({ page }) => {
+    await installPreviewInventory(page);
+    await page.goto(`${HARNESS_URL}?contracts=paged&settle_reads=1#contracts/view/others`);
+    const list = page.locator('[data-recued-contracts-list]');
+    const status = page.locator('[data-recued-contracts-page-status]');
+    const next = page.locator('[data-recued-contracts-page-next]');
+    await expect(status).toHaveText('Showing 1–25 of 50');
+    await expect(next).toBeInViewport({ ratio: 1 });
+    await next.tap();
+
+    await expect(status).toHaveText('Showing 26–50 of 50');
+    const first = list.getByRole('link', { name: /^App contract 26\b/ });
+    await expect(first).toBeFocused();
+    await expect(first).toBeInViewport({ ratio: 1 });
+    const row = list.getByRole('link', { name: /^App contract 38\b/ });
+    const scroller = page.locator('[data-recued-webclient-content]');
+    await row.scrollIntoViewIfNeeded();
+    const scroll = await scroller.evaluate(node => node.scrollTop);
+    expect(scroll).toBeGreaterThan(0);
+    await row.tap();
+    const detail = page.locator(`[${CONTRACTS_DETAIL_HEADING}="door_preview_38"]`);
+    await expect(detail).toBeFocused();
+
+    const expectReturn = async () => {
+      await expect(page).toHaveURL(/#contracts\/view\/others$/);
+      await expect(status).toHaveText('Showing 26–50 of 50');
+      await expect(row).toBeFocused();
+      await expect(row).toBeInViewport({ ratio: 1 });
+      await expect(scroller).toHaveJSProperty('scrollTop', scroll);
+    };
+    await page.locator('[data-recued-contracts-back]').tap();
+    await expectReturn();
+    await page.goForward();
+    await expect(detail).toBeFocused();
+    await page.goBack();
+    await expectReturn();
+  });
 });
 
 test('Contracts keeps slow paging focused, visible, and single-flight', async ({ page }) => {
@@ -757,7 +805,6 @@ test('Contracts keeps slow paging focused, visible, and single-flight', async ({
 
   const status = page.locator('[data-recued-contracts-page-status]');
   const next = page.locator('[data-recued-contracts-page-next]');
-  const previous = page.locator('[data-recued-contracts-page-previous]');
   await expect(status).toHaveText('Showing 1–25 of 26');
   const readsBefore = await page.evaluate(
     () => window.__app.rpcCallCount('collection.contract.listContracts.cursor'),
@@ -780,7 +827,7 @@ test('Contracts keeps slow paging focused, visible, and single-flight', async ({
   ).toBe(readsBefore + 1);
 
   await expect(status).toHaveText('Showing 26–26 of 26');
-  await expect(previous).toBeFocused();
+  await expect(page.locator('[data-contract-id="door_paged_26"]')).toBeFocused();
 });
 
 test('Contracts contains page failures and preserves the exact retry', async ({ page }) => {
@@ -797,7 +844,6 @@ test('Contracts contains page failures and preserves the exact retry', async ({ 
   const panel = body.locator('[data-recued-contracts-list-panel]');
   const status = panel.locator('[data-recued-contracts-page-status]');
   const next = panel.locator('[data-recued-contracts-page-next]');
-  const previous = panel.locator('[data-recued-contracts-page-previous]');
   await expect(status).toHaveText('Showing 1–25 of 26');
   const readsBefore = await page.evaluate(
     () => window.__app.rpcCallCount('collection.contract.listContracts'),
@@ -845,7 +891,7 @@ test('Contracts contains page failures and preserves the exact retry', async ({ 
   )).toBe(readsBeforeRetry + 1);
   await expect(status).toHaveText('Showing 26–26 of 26');
   await expect(error).toHaveCount(0);
-  await expect(previous).toBeFocused();
+  await expect(panel.locator('[data-contract-id="door_paged_26"]')).toBeFocused();
 });
 
 test('Contracts keeps revoke confirmation keyboard-owned', async ({ page }) => {
@@ -857,6 +903,8 @@ test('Contracts keeps revoke confirmation keyboard-owned', async ({ page }) => {
   ));
 
   const revoke = page.locator('[data-recued-contracts-revoke]');
+  await expect(revoke).toBeHidden();
+  await contractActions(page).press('Enter');
   await expect(revoke).toHaveText('Revoke');
   await revoke.focus();
   await page.keyboard.press('Enter');
@@ -890,7 +938,7 @@ test('Contracts contains revoke failures and preserves a safe retry', async ({ p
   await page.setViewportSize({ width: 280, height: 844 });
   await page.goto(
     `${HARNESS_URL}?contracts=paged`
-      + '&contracts_revoke_response=fail-once-slow-retry'
+      + '&contracts_revoke_response=fail-once-slow-retry&hold_rpc=collection.contract.revokeContract'
       + '#contracts/door_paged_01',
   );
   await page.waitForFunction(() => window.__app?.ready === true);
@@ -901,6 +949,7 @@ test('Contracts contains revoke failures and preserves a safe retry', async ({ p
     `[${CONTRACTS_DETAIL_HEADING}="door_paged_01"]`,
   );
   const revoke = detail.locator('[data-recued-contracts-revoke]');
+  await contractActions(page).click();
   await revoke.click();
   let confirm = detail.locator('[data-recued-contracts-revoke-confirm]');
   await confirm.click();
@@ -916,6 +965,8 @@ test('Contracts contains revoke failures and preserves a safe retry', async ({ p
       () => window.__app.rpcCallCount('collection.contract.revokeContract'),
     ),
   ).toBe(1);
+  expect(await page.evaluate(() =>
+    window.__app.releaseRpcResponses?.('collection.contract.revokeContract'))).toBe(1);
 
   const failureId = `revoke_${'E'.repeat(220)}`;
   const error = detail.locator('[data-recued-contracts-head-error]');
@@ -943,6 +994,8 @@ test('Contracts contains revoke failures and preserves a safe retry', async ({ p
       () => window.__app.rpcCallCount('collection.contract.revokeContract'),
     ),
   ).toBe(2);
+  expect(await page.evaluate(() =>
+    window.__app.releaseRpcResponses?.('collection.contract.revokeContract'))).toBe(1);
 
   await expect(error).toHaveCount(0);
   await expect(revoke).toHaveCount(0);
@@ -959,6 +1012,7 @@ test('Contracts preserves a door toggle through its write repaint', async ({ pag
   ));
 
   const toggle = page.getByRole('checkbox', { name: 'MCP tools' });
+  await accessSettings(page).press('Enter');
   await expect(toggle).toBeChecked();
   await toggle.focus();
   await page.keyboard.press('Space');
@@ -998,6 +1052,7 @@ test('Contracts Connect renders a full-size mobile credential editor', async ({ 
   expect((await turnOff.boundingBox())?.height).toBeGreaterThanOrEqual(36);
 
   const doorTargets = page.locator('[data-recued-contracts-door-toggle]');
+  await accessSettings(page).press('Enter');
   expect(await doorTargets.count()).toBe(2);
   const doorHeights = await doorTargets.evaluateAll((targets) => targets.map(
     (target) => target.getBoundingClientRect().height,
@@ -1010,6 +1065,7 @@ test('Contracts Connect renders a full-size mobile credential editor', async ({ 
     (target) => target.getBoundingClientRect().height,
   ));
   expect(Math.min(...tabHeights)).toBeGreaterThanOrEqual(36);
+  await contractActions(page).press('Enter');
   expect((await detail.locator(
     '[data-recued-contracts-revoke]',
   ).boundingBox())?.height).toBeGreaterThanOrEqual(36);
@@ -1026,14 +1082,16 @@ test('Contracts Connect renders a full-size mobile credential editor', async ({ 
   }
 });
 
-test('Contracts list keeps the rules for every agreement full-size on a phone', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+test('Contracts opens Rules for every contract from the phone header', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
   await page.goto(`${HARNESS_URL}?contracts=paged#contracts/view/others`);
   await page.waitForFunction(() => window.__app?.ready === true);
 
   const rules = page.locator('[data-recued-contracts-rules]');
-  await expect(page.locator('[data-recued-contracts-rules-open]')).toBeHidden();
-  await rules.locator('summary').click();
+  const launcher = page.locator('[data-recued-contracts-rules-open]');
+  await expect(launcher).toBeInViewport({ ratio: 1 });
+  await launcher.click();
+  await expect(rules.getByRole('heading', { name: 'Rules for every contract' })).toBeFocused();
   const form = rules.locator('[data-recued-permissions-create]');
   const save = form.locator('[data-recued-permissions-create-save]');
   await expect(save).toHaveText('Add the rule');
@@ -1048,6 +1106,9 @@ test('Contracts list keeps the rules for every agreement full-size on a phone', 
   expect(await rules.evaluate(
     (element) => element.scrollWidth <= element.clientWidth,
   )).toBe(true);
+  await rules.getByRole('button', { name: 'Back to inventory' }).press('Enter');
+  await expect(launcher).toBeFocused();
+  await expect(rules).toBeHidden();
 });
 
 test('Contracts grants contain long operation labels and keep full mobile targets', async ({ page }) => {
@@ -1117,7 +1178,10 @@ test('Contracts opens Ops with the AI tools, each saying what else it needs', as
 
   const panel = page.locator('[data-recued-contract-grants]');
   await expect(panel.locator('.cg-op-ingredient-name').first()).toHaveText('AI tools');
+  const guide = panel.locator('summary').filter({ hasText: /^How grants work$/ });
+  await guide.press('Enter');
   await expect(panel.locator('[data-recued-contract-grants-ai-tools-note]')).toBeVisible();
+  await guide.press('Enter');
 
   // The owner's words beside the id, and the join on hover.
   const task = panel.locator('[data-recued-contract-grants-cell][data-entry="core.work-entity.task.create"]');
@@ -1384,6 +1448,7 @@ test('desktop Permission tests returns to the filtered grant list and restores i
   const shell = page.locator('[data-recued-webclient-content]');
   const permissionReads = () => page.evaluate(() => window.__app.rpcCallCount('contract.regression.get'));
 
+  await expect(page.locator('[data-recued-contract-grants-cell]').first()).toBeInViewport({ ratio: 1 });
   await expect(launcher).toBeInViewport({ ratio: 1 });
   expect(await permissionReads()).toBe(0);
   await search.fill('core.ai');
@@ -1416,7 +1481,8 @@ test('desktop Permission tests returns to the filtered grant list and restores i
   await expect(title).toHaveValue('Working contract test');
   await title.focus();
   await page.setViewportSize({ width: 1279, height: 620 });
-  await expect(page.locator('summary').filter({ hasText: /^Permission tests and reviewed grants$/ })).toBeVisible();
+  await expect(back).toBeInViewport({ ratio: 1 });
+  await expect(search).toBeHidden();
   await expect(title).toBeFocused();
   await page.setViewportSize({ width: 1280, height: 620 });
   await expect(title).toHaveValue('Working contract test');
@@ -1426,7 +1492,7 @@ test('desktop Permission tests returns to the filtered grant list and restores i
 });
 
 test('Contracts keeps an operation grant toggle focused and single-flight', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.setViewportSize({ width: 360, height: 620 });
   await page.goto(
     `${HARNESS_URL}?contracts=paged&hold_rpc=contract.grant.write#contracts/door_paged_01/ops`,
   );
@@ -1435,7 +1501,13 @@ test('Contracts keeps an operation grant toggle focused and single-flight', asyn
   const toggle = page.locator(
     '[data-recued-contract-grants-cell-toggle]',
   ).first();
-  await expect(toggle).toBeVisible();
+  // A classic scrollbar can take 15px from a 360px phone-sized viewport.
+  for (const width of [345, 360]) {
+    await page.setViewportSize({ width, height: 620 });
+    await expect(page.getByRole('searchbox', { name: 'Find an operation' })).toBeInViewport({ ratio: 1 });
+    await expect(page.locator('[data-recued-contract-grants-cell]').first()).toBeInViewport({ ratio: 1 });
+    await expect(toggle).toBeInViewport({ ratio: 1 });
+  }
   const startedChecked = await toggle.isChecked();
   await page.evaluate(() => {
     document.documentElement.setAttribute('data-audit-confirm-count', '0');
@@ -1555,7 +1627,7 @@ const bootRuleRecovery = async (page: Page): Promise<void> => {
   await page.setViewportSize({ width: 390, height: 844 });
   await prepareRuleRecovery(page);
   const rules = page.locator('[data-recued-contracts-rules]');
-  await rules.locator('summary').click();
+  await page.locator('[data-recued-contracts-rules-open]').click();
   await expect(rules.locator('[data-recued-permissions-catalog-retry]')).toBeVisible();
 };
 
@@ -1586,11 +1658,12 @@ test('desktop rules workspace preserves the draft, removal review, and exact inv
   await expect(previewTitle).toBeFocused();
   const rosterTop = await list.evaluate((node) => node.scrollTop);
   const pageTop = await shell.evaluate((node) => {
-    node.scrollTop = 32;
+    node.scrollTop = 12;
     return node.scrollTop;
   });
   expect(rosterTop).toBeGreaterThan(0);
   expect(pageTop).toBeGreaterThan(0);
+  await expect(launcher).toBeInViewport({ ratio: 1 });
 
   await launcher.press('Enter');
   await expect(rules.getByRole('heading', { name: 'Rules for every contract' })).toBeFocused();
@@ -1636,7 +1709,7 @@ test('desktop rules workspace preserves the draft, removal review, and exact inv
   await expect(approval).toHaveValue('always');
   await actor.focus();
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(rules.locator('summary')).toBeVisible();
+  await expect(rules.getByRole('button', { name: 'Back to inventory' })).toBeVisible();
   await expect(actor).toBeFocused();
   await expect(actor).toBeInViewport({ ratio: 1 });
   await page.setViewportSize({ width: 1280, height: 620 });
@@ -1665,11 +1738,12 @@ test('desktop global approvals keeps confirmation through retry and returns to t
   await expect(title).toBeFocused();
   const rosterTop = await list.evaluate(node => node.scrollTop);
   const pageTop = await shell.evaluate((node) => {
-    node.scrollTop = 28;
+    node.scrollTop = 12;
     return node.scrollTop;
   });
   expect(rosterTop).toBeGreaterThan(0);
   expect(pageTop).toBeGreaterThan(0);
+  await expect(opener).toBeInViewport({ ratio: 1 });
 
   await opener.press('Enter');
   const approvals = page.getByRole('region', { name: 'Runs without asking', exact: true });
@@ -1841,7 +1915,7 @@ test('Contracts discards a late catalog retry after leaving and reopening the ru
     window.__contractRuleRecovery.replacementCatalog = true;
     window.__app.setHash('#contracts/view/others');
   });
-  await rules.locator('summary').click();
+  await page.locator('[data-recued-contracts-rules-open]').click();
   const ingredient = rules.locator('[data-recued-permissions-create-ingredient]');
   const approval = rules.locator('[data-recued-permissions-create-approval]');
   await expect(ingredient).toBeEnabled();

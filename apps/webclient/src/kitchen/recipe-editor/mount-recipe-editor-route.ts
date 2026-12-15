@@ -299,6 +299,8 @@ export interface MountRecipeEditorRouteOptions {
   simulateCaller?: RecipeSimulationCaller;
   regressionCaller?: RecipeRegressionCaller;
   captureCaller?: RecipeRunCaptureCaller;
+  failedRunId?: string;
+  initialStepId?: string;
   releaseCaller?: RecipeReleaseCaller;
   saveCaller: (args: {
     recipe: RecipeDefinition;
@@ -661,6 +663,8 @@ export const mountRecipeEditorRoute = (
         simulateCaller: options.simulateCaller,
         ...(options.regressionCaller ? { regressionCaller: options.regressionCaller } : {}),
         ...(options.captureCaller ? { captureCaller: options.captureCaller } : {}),
+        ...(options.failedRunId ? { failedRunId: options.failedRunId } : {}),
+        ...(options.initialStepId ? { initialStepId: options.initialStepId } : {}),
         ...(options.releaseCaller ? { releaseCaller: options.releaseCaller } : {}),
         ...(releaseInitial ? { releaseInitial } : {}),
         saveCaller: options.saveCaller,

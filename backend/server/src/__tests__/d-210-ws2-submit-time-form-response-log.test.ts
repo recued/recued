@@ -153,9 +153,17 @@ const submit = async (input: {
   const submissionStore = createReceptionFormSubmissionStore(db);
   const responseStore = createFormResponseStore(db);
   const nonceStore = createInMemoryIntakeFormNonceStore();
+  // Rows carry `endpoint_id` because the real store's always do. The GET scopes
+  // the form nonce to the row's id, so a row without one mints a nonce that the
+  // POST, redeeming under the routed id, can never find.
   const registry = {
-    findById: (id: string) => (id === ENDPOINT_ID ? { metadata: input.config } : null),
-    verifyBearer: () => ({ kind: 'ok', endpoint: { kind: 'intake_form', metadata: input.config } }),
+    findById: (id: string) => (id === ENDPOINT_ID
+      ? { endpoint_id: ENDPOINT_ID, metadata: input.config }
+      : null),
+    verifyBearer: () => ({
+      kind: 'ok',
+      endpoint: { endpoint_id: ENDPOINT_ID, kind: 'intake_form', metadata: input.config },
+    }),
   };
   const getRes = fakeRes();
   await createIntakeFormPacketHandler({

@@ -52,11 +52,10 @@ export const renderCommitmentReader = (view: WorkEntityCommitmentView, context: 
   const meta = (label: string, value: string) => `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`;
   const direction = e(commitmentDirectionLabel(entity.direction));
   const close = `<button type="button" class="work-entity-dialog-close" data-action="close-work-entity-dialog" aria-label="Close"${blocked}>×</button>`;
-  const tools = view.copy || view.chat?.available ? `<div class="work-entity-note-display" role="group" aria-label="Commitment tools">
-        ${view.copy ? `<button type="button" data-action="work-copy-details" data-commitment-focus="copy-details"${view.copy.disabled ? ' aria-disabled="true"' : ''}>${view.copy.busy === 'details' ? 'Copying…' : 'Copy summary'}</button>
-          <button type="button" data-action="work-copy-link" data-commitment-focus="copy-link"${view.copy.disabled ? ' aria-disabled="true"' : ''}${view.copy.can_link ? '' : ' disabled'}>${view.copy.busy === 'link' ? 'Copying…' : 'Copy link'}</button>` : ''}
-        ${view.chat?.available ? `<button type="button" data-action="chat-about-commitment" data-commitment-focus="chat"${blocked}${view.chat.busy ? ' disabled aria-busy="true"' : ''}>${view.chat.busy ? 'Checking commitment…' : view.chat.continues ? 'Continue in Chat' : 'Chat about this'}</button>` : ''}
-      </div>` : '';
+  const copyButtons = view.copy ? `<button type="button" data-action="work-copy-details" data-commitment-focus="copy-details"${view.copy.disabled ? ' aria-disabled="true"' : ''}>${view.copy.busy === 'details' ? 'Copying…' : 'Copy summary'}</button>
+    <button type="button" data-action="work-copy-link" data-commitment-focus="copy-link"${view.copy.disabled ? ' aria-disabled="true"' : ''}${view.copy.can_link ? '' : ' disabled'}>${view.copy.busy === 'link' ? 'Copying…' : 'Copy link'}</button>` : '';
+  const chat = view.chat?.available ? `<button type="button" data-action="chat-about-commitment" data-commitment-focus="chat"${blocked}${view.chat.busy ? ' disabled aria-busy="true"' : ''}>${view.chat.busy ? 'Checking commitment…' : view.chat.continues ? 'Continue in Chat' : 'Chat about this'}</button>` : '';
+  const tools = copyButtons || chat ? `<div class="work-entity-note-display" role="group" aria-label="Commitment tools">${copyButtons}${chat}</div>` : '';
   const status = `<p data-commitment-status role="status" tabindex="-1" class="work-entity-commitment-status${entity.lifecycle_state === 'pending' && entity.due_status === 'overdue' ? ' is-overdue' : ''}">${e(commitmentStatusLabel(entity))}</p>`;
   const metadata = `<dl class="work-entity-commitment-meta">${meta('With', view.counterparty_label)}${meta('Deadline', commitmentDeadlineLabel(entity))}${meta('Source', context.source_label)}
     ${entity.monetary_value ? meta('Amount', `${entity.monetary_value.amount} ${entity.monetary_value.currency}`) : ''}</dl>`;
@@ -66,23 +65,28 @@ export const renderCommitmentReader = (view: WorkEntityCommitmentView, context: 
   const fulfill = context.can_fulfill ? `<button type="button" class="work-entity-dialog-submit" data-action="fulfill-work-entity-commitment"${blocked}>Mark fulfilled</button>` : '';
   const cancel = context.can_cancel ? `<button type="button" class="work-entity-dialog-cancel" data-action="cancel-work-entity-commitment"${blocked}>Cancel commitment</button>` : '';
   const back = `<button type="button" class="work-entity-dialog-cancel" data-action="close-work-entity-dialog"${blocked}>${e(context.close_label ?? 'Back to commitments')}</button>`;
-  const actions = inline ? edit + link + cancel + followUp + fulfill : back + followUp + edit + link + fulfill + cancel;
+  const primaryActions = edit + followUp + fulfill;
+  const secondaryActions = copyButtons + chat + link + cancel;
+  const more = secondaryActions ? `<details class="work-entity-commitment-more" data-commitment-section="actions">
+    <summary>More actions</summary>
+    <div class="work-entity-commitment-more-buttons">${secondaryActions}</div>
+  </details>` : '';
   const copyNotice = view.copy?.notice ? `<p class="work-entity-note-notice" data-work-copy-notice role="${view.copy.notice.kind === 'error' ? 'alert' : 'status'}">${e(view.copy.notice.text)}</p>` : '';
   const evidence = renderCommitmentEvidence(entity);
   const related = renderCommitmentRelated(view.related);
+  const overview = `<h2 class="work-entity-dialog-title work-entity-commitment-statement" id="work-entity-dialog-title" data-commitment-focus="heading" tabindex="-1">${e(entity.statement)}</h2>
+    <header class="work-entity-dialog-header work-entity-commitment-toolbar">
+      <div class="work-entity-commitment-toolbar-controls">
+        <div class="work-entity-commitment-heading-context"><span>${direction}</span>${status}</div>
+        <div class="work-entity-dialog-actions" role="group" aria-label="Commitment actions">${primaryActions}${close}</div>
+      </div>
+      ${copyNotice}
+    </header>
+    <div class="work-entity-commitment-overview">${metadata}${more}</div>`;
   const body = `
-      ${inline ? `<header class="work-entity-dialog-header work-entity-commitment-toolbar">
-        <div class="work-entity-commitment-toolbar-row">${tools}${close}</div>
-        ${actions ? `<div class="work-entity-dialog-actions" role="group" aria-label="Commitment actions">${actions}</div>` : ''}
-        ${copyNotice}
-      </header>`
-        : `<header class="work-entity-dialog-header"><h2 class="work-entity-dialog-title" id="work-entity-dialog-title" tabindex="-1">${direction}</h2>${close}</header>${tools}`}
+      ${inline ? '' : `<header class="work-entity-dialog-header"><h2 class="work-entity-dialog-title" id="work-entity-dialog-title" tabindex="-1">${direction}</h2>${close}</header>${tools}`}
       <div class="work-entity-commitment-content">
-        ${inline ? `<div class="work-entity-commitment-overview">
-          <div class="work-entity-commitment-heading-context"><span>${direction}</span>${status}</div>
-          <h2 class="work-entity-dialog-title work-entity-commitment-statement" id="work-entity-dialog-title" data-commitment-focus="heading" tabindex="-1">${e(entity.statement)}</h2>
-          ${metadata}
-        </div>` : `<p class="work-entity-commitment-statement">${e(entity.statement)}</p>${status}`}
+        ${inline ? overview : `<p class="work-entity-commitment-statement">${e(entity.statement)}</p>${status}`}
         ${warning ? `<p class="work-entity-note-warning" role="status">${e(warning)}</p>` : ''}
         ${!view.can_edit && !context.can_fulfill && !context.can_cancel && !warning ? '<p class="work-entity-note-warning">This promise is read-only here.</p>' : ''}
         ${context.busy ? '<p role="status">Saving change…</p>' : ''}
@@ -98,11 +102,12 @@ export const renderCommitmentReader = (view: WorkEntityCommitmentView, context: 
         ${view.refund_credit_review ? `<section class="work-entity-note-secondary" aria-label="Refund credits">
           <button type="button" class="work-entity-dialog-cancel" data-action="review-refund-credits"${blocked}>Review statement credits</button>
         </section>` : ''}
+        ${inline ? `<div class="work-entity-commitment-context">${evidence}${related}</div>` : ''}
         ${view.reminder_html ?? ''}
-        ${inline ? evidence + related : related + evidence}
+        ${inline ? '' : related + evidence}
         ${context.history_html ? `<details class="work-entity-note-secondary" data-commitment-section="activity"><summary>Activity timeline</summary>${context.history_html}</details>` : ''}
       </div>
-      ${inline ? '' : `<footer class="work-entity-dialog-actions">${copyNotice}${actions}</footer>`}`;
+      ${inline ? '' : `<footer class="work-entity-dialog-actions">${copyNotice}${back}${followUp}${edit}${link}${fulfill}${cancel}</footer>`}`;
   const identity = `aria-labelledby="work-entity-dialog-title" data-kind="commitment" data-mode="read" data-commitment-id="${e(entity.id)}"`;
   if (inline) return `<section class="work-entity-dialog work-entity-commitment-reader work-entity-reader--inline" ${identity}>${body}</section>`;
   return `<div class="work-entity-dialog-backdrop" data-action="close-work-entity-dialog-on-backdrop" data-mode="read">

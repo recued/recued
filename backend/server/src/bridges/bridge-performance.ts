@@ -7,14 +7,17 @@ const READINESS_ACTIONS = new Set(['open_tab', 'navigate', 'go_back', 'reload_pa
 /** Negotiate per selected Bridge, without changing legacy commands or replaying
  * a receipt made under a different readiness policy. Reviewed commands stay exact. */
 export const withBridgeReadiness = (command: Omit<BridgeCommand, 'command_id'>, profile: BridgeCapabilityProfile,
-  options: { domReadiness?: boolean; readyClicks?: boolean }, check?: BridgeReadinessCheck): Omit<BridgeCommand, 'command_id'> => {
+  options: { domReadiness?: boolean; readyClicks?: boolean; settleTable?: boolean }, check?: BridgeReadinessCheck): Omit<BridgeCommand, 'command_id'> => {
   if (command.args.preserve_structure === true && profile.structural_reads === true
     && ['inspect', 'reread'].includes(command.action)) {
     command = { ...command, args: { ...command.args, structure_scoped: true }, idempotency_key: `${command.idempotency_key}:structure:2`,
       expects_output_keys: [...new Set([...command.expects_output_keys, 'structure_complete', 'structure_root', 'structure_scoped'])] };
   }
   if (command.action === 'wait_for_element' && command.args.capture_read !== undefined) {
-    if (profile.wait_read === true && !command.reviewed_document) {
+    const controlled = command.args.controlled_by !== undefined;
+    // A controlled read is explicitly scoped to two refs in the same
+    // document, including when its containing recipe has been reviewed.
+    if (controlled ? profile.controlled_region_read === true : profile.wait_read === true && !command.reviewed_document) {
       const hash = createHash('sha256').update(JSON.stringify(command.args.capture_read)).digest('hex').slice(0, 16);
       command = { ...command, idempotency_key: `${command.idempotency_key}:capture:${hash}`,
         expects_output_keys: [...new Set([...command.expects_output_keys, ...BRIDGE_INSPECT_OUTPUT_KEYS, 'loading'])] };
@@ -46,6 +49,11 @@ export const withBridgeReadiness = (command: Omit<BridgeCommand, 'command_id'>, 
     command = { ...command, args: { ...command.args, settle_ms: BRIDGE_READ_SETTLE_MAX_MS },
       idempotency_key: `${command.idempotency_key}:settle:1`,
       expects_output_keys: [...new Set([...command.expects_output_keys, 'settled'])] };
+  }
+  if (profile.settled_table_reads === true && options.settleTable === true && !command.reviewed_document && options.domReadiness !== false
+    && command.action === 'read_table' && command.args.settle_ms === undefined && command.args.table_walk === undefined) {
+    command = { ...command, args: { ...command.args, settle_ms: BRIDGE_READ_SETTLE_MAX_MS },
+      idempotency_key: `${command.idempotency_key}:table-settle:1` };
   }
   if (command.reviewed_document || profile.dom_readiness !== true) return command;
   const dom = options.domReadiness !== false && READINESS_ACTIONS.has(command.action);

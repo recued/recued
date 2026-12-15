@@ -46,7 +46,7 @@ export type {
   ComposeDispatchHooks,
 } from './dispatch.js';
 
-export type { ComposeRewriteRecipeInput } from './assist.js';
+export type { ComposeRewriteRecipeInput, MailComposeModelSlot } from './assist.js';
 export {
   composeRewriteRecipeConfig,
   REWRITE_COMPOSED_MAIL_RECIPE_ID,
@@ -54,8 +54,13 @@ export {
   DRAFT_COMPOSED_MAIL_RECIPE_ID,
   MAIL_DRAFT_BRIEF_MAX,
   MAIL_DRAFT_SOURCE_MAX,
+  isMailComposeModelSlot,
 } from './assist.js';
-export type { MailMessageRef, MailReplyOriginalRequest, MailMessageSnapshot, MailMessageAttachment, MailMessageAttachmentsRequest, MailMessageAttachmentsSnapshot, MailMessageState, MailMessageStateChange, MailMessageStateResult, MailConversationScope, MailConversationCursor, MailConversationRequest, MailConversationItem, MailConversationSnapshot } from './message.js';
+export type { MailMoveFolder, MailMessageMoveRequest, MailMessageMoveResult } from './message.js';
+export type { MailMessageRef, MailReplyOriginalRequest, MailMessageSnapshot, MailMessageAttachment, MailMessageAttachmentsRequest, MailMessageAttachmentsSnapshot, MailMessageState, MailMessageStateChange, MailMessageStateResult, MailUserLabel, MailLabelCatalog, MailMessageLabelsChange, MailConversationScope, MailConversationCursor, MailConversationRequest, MailConversationItem, MailConversationSnapshot } from './message.js';
+export type { MailAttachmentVersionSource, MailAttachmentVersionRequest, MailAttachmentVersionResult } from './message.js';
+export type { MailConversationAttachment, MailConversationAttachmentSelection, MailConversationAttachmentsRequest,
+  MailConversationAttachmentsResult } from './message.js';
 export {
   composeStateToSendPayload,
   composePayloadToSendRecipeConfig,

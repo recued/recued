@@ -219,6 +219,7 @@ export type UploadProbeRpcResponse =
 
 export interface UploadFinalizeRpcRequest {
   readonly upload_id: string;
+  readonly markdown_import?: import('./note-markdown-import.js').NoteMarkdownImportUpload;
 }
 
 export type UploadFinalizeRpcResponse =

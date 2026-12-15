@@ -121,9 +121,11 @@ test('a late visitor preview does not steal Account focus',async({page})=>{
 test('enabling a link after setup updates the open detail controls',async({page})=>{
  await ready(page);await wizardAction(page,'finish').click();await expect(wizard(page)).toHaveCount(0);
  await endpointPage(page).locator('.reception-row[data-endpoint-id="created-1"] [data-action="reception-open-detail"]').click();
- await endpointPage(page).locator('.reception-detail > .rx-action-bar [data-action="reception-enable"]').click();
- await expect(endpointPage(page).locator('.reception-detail > .rx-action-bar [data-action="reception-rotate-token"]')).toBeVisible();
- await endpointPage(page).locator('.reception-detail > .rx-action-bar [data-action="reception-rotate-token"]').click();
+ const detail=endpointPage(page).locator('.reception-scheduling-detail');
+ await detail.getByText('Manage link',{exact:true}).click();
+ await detail.getByRole('button',{name:'Enable',exact:true}).click();
+ await expect(detail.getByRole('button',{name:'View as visitor',exact:true})).toBeVisible();
+ await detail.getByRole('button',{name:'Rotate token',exact:true}).click();
  await endpointPrompt(page).locator('[data-action="reception-prompt-submit"]').click();
  await expect(endpointPage(page).locator('.reception-share-snippet').first()).toContainText('rotated-fixture-token');
  expect(await endpointCount(page,'reception.endpoint.enable')).toBe(1);expect(await endpointCount(page,'reception.endpoint.rotate_token')).toBe(1);

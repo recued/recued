@@ -127,6 +127,7 @@ export interface RunPaletteOptions {
    *  a text box, as before. */
   mailboxes?: RunModal.WireRunModalOptions['mailboxes'];
   schedulesList?: RunModal.RunModalSchedulesListCaller;
+  workingDaySchedulePreview?: RunModal.RunModalWorkingDayPreviewCaller;
   schedulesCreate?: RunModal.RunModalSchedulesCreateCaller;
   schedulesUpdate?: RunModal.RunModalSchedulesUpdateCaller;
   schedulesDelete?: RunModal.RunModalSchedulesDeleteCaller;
@@ -490,6 +491,7 @@ export const wireRunPalette = (opts: RunPaletteOptions): RunPaletteHandle => {
       ...(opts.schedulesList !== undefined
         ? { schedulesList: opts.schedulesList }
         : {}),
+      ...(opts.workingDaySchedulePreview ? { workingDaySchedulePreview: opts.workingDaySchedulePreview } : {}),
       ...(opts.schedulesCreate !== undefined
         ? { schedulesCreate: opts.schedulesCreate }
         : {}),

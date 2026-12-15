@@ -50,6 +50,9 @@ export interface DeferredHold extends GatheredHoldAsk {
 export interface RoundMember extends DeferredHold {
   readonly tool_name: string;
   readonly call_key: string;
+  /** 2026-12-12 (D-342 §67) — a write's arguments (none for a run or pack action), so a further
+   *  call's own check can be told apart from what this one would change (`checkableWhileWaiting`). */
+  readonly args?: unknown;
   /** The call's result once its ask is out, told where the ask went as a single held call's is.
    *  Its handler sets it when the run returns (`readsOnceAsked`). */
   onceAsked?: (approval_channels: readonly string[]) => ChatDispatchResult;
@@ -80,11 +83,21 @@ export const gatherOpKey = (op: {
   readonly recipe_id?: string;
 }): string => JSON.stringify([op.ingredient_slug, op.operation_id ?? '', op.connection_name ?? '', op.recipe_id ?? '']);
 
+/** 2026-12-02 (the owner: "go ahead with 1 and 2") — a pursuit's ending is asked alone (D-343 ruling 25: "sent alone:
+ *  they approve it before it ends"), so it never joins a round's gathered members: its own key, by the pursuit it ends,
+ *  keeps it off another write's card, and it waits for that card's answer (slice K). Live, an ending and a progress
+ *  update went out on one card, "Change 2 things you own". */
+const endingKey = (tool: string, args: unknown): string | undefined => {
+  if (tool !== 'work.update' || args === null || typeof args !== 'object') return undefined;
+  const { ended_as, id } = args as { ended_as?: unknown; id?: unknown };
+  return ended_as === undefined ? undefined : `${tool}:ended_as:${typeof id === 'string' ? id : ''}`;
+};
+
 /** D-177 §N.15.9 (1c-b) — what a chat's own held write is gathered by: the kind its "Allow in this
  *  chat" names (`triggerPreapprovalTier1Op`: `work.create:task`), so one answer to the round's
- *  approval covers every member; a write no kind names, by its tool. */
+ *  approval covers every member; a write no kind names, by its tool; a pursuit's ending, alone (`endingKey`). */
 export const tier1GatherOpKey = (tool: string, args: unknown): string =>
-  gatherOpKey({ ingredient_slug: TIER1_HOLD_CATALOG_SLUG, operation_id: triggerPreapprovalTier1Op(tool, args) ?? tool });
+  gatherOpKey({ ingredient_slug: TIER1_HOLD_CATALOG_SLUG, operation_id: endingKey(tool, args) ?? triggerPreapprovalTier1Op(tool, args) ?? tool });
 
 /** The key a round's repeated calls are found by: `recipe.run` by its recipe (its id, or one written
  *  in the call); any other tool by its name, which already says which recipe, pack op or
@@ -231,7 +244,12 @@ export const roundHoldsFirst = (turn_state: Map<string, unknown> | undefined): s
  *  that fails leaves its holds to the boot sweep, which raises each one's own ask. Returns the
  *  members whose ask went out, each with the ask's id and where it went (best effort, as a hold's
  *  own raise reads it). */
-export const raiseRoundGather = async (members: ReadonlyArray<RoundMember>): Promise<ReadonlyArray<RaisedMember>> => {
+export const raiseRoundGather = async (
+  members: ReadonlyArray<RoundMember>,
+  /** D-410 slice 10, part 3 — `held`: an AI automation's batch held past its limits, each group of several answered
+   *  Release or Hold (`buildGatheredPreflightAsk`); a group of one still asks as its hold would have. */
+  opts?: { readonly held?: true },
+): Promise<ReadonlyArray<RaisedMember>> => {
   const groups = new Map<string, RoundMember[]>();
   for (const member of members) {
     const group = groups.get(member.op_key);
@@ -249,7 +267,7 @@ export const raiseRoundGather = async (members: ReadonlyArray<RoundMember>): Pro
         ? await raiseGatheredRunQuestionAsk(lead.notifier, group.map((member) => member.checkpoint))
         : group.length === 1
           ? await raisePreflightAsk(lead.notifier, { checkpoint: lead.checkpoint, context: lead.context })
-          : await raiseGatheredPreflightAsk(lead.notifier, group);
+          : await raiseGatheredPreflightAsk(lead.notifier, group, opts?.held === true ? { held: true } : undefined);
       for (const member of group) {
         await member.link(ask_id).catch((error: unknown) => {
           console.warn(`[chat-gather] the ask of run ${member.run_id} was not recorded on its hold`, error);

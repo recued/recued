@@ -70,7 +70,6 @@ import { draftMailTemplate, MailTemplateDraftError } from './template-draft.js';
 import { conditionSetAsRead, type MailFactSourceEmail } from './rules-pass.js';
 import type { RecipeMailTemplates } from './recipe-templates.js';
 
-const DAY_MS = 86_400_000;
 
 /** The stored mail, as the screens need it. */
 export interface MailFactMailAccess {
@@ -78,8 +77,8 @@ export interface MailFactMailAccess {
   get(slug: string, record_id: string): CollectionRecord | null;
   /** Its body text, inline or from the blob store; `null` when unreadable. */
   body(record: CollectionRecord): Promise<string | null>;
-  /** The days its mailbox keeps mail (§5.3); `null` when the mailbox is gone. */
-  retentionDays(slug: string): number | null;
+  /** D-413 slice 4 — whether the mailbox is still on this server (it read its retention to know, before D-403). */
+  mailboxExists(slug: string): boolean;
 }
 
 export interface MailFactRpcDeps {
@@ -439,14 +438,12 @@ export const makeMailFactRpcHandlers = (
   const emailSummaryOf = (ref: MailFactEmailRef): MailFactEmailSummary | null => {
     const record = deps.mail?.get(ref.slug, ref.record_id) ?? null;
     if (record === null) return null;
-    const days = deps.mail?.retentionDays(ref.slug) ?? null;
     return {
       slug: ref.slug,
       record_id: ref.record_id,
       from: hotText(record, 'from'),
       subject: hotText(record, 'subject'),
       at: record.received_at,
-      ...(days !== null && days > 0 ? { goes_at: record.received_at + days * DAY_MS } : {}),
     };
   };
 
@@ -713,7 +710,7 @@ export const makeMailFactRpcHandlers = (
           const place = new Map(all.map((fact, index) => [fact.fact_id, index + 1]));
           const links = store.runsForEmail(email);
           const summary = emailSummaryOf(email);
-          const removed = summary === null && deps.mail !== undefined && deps.mail.retentionDays(email.slug) === null;
+          const removed = summary === null && deps.mail !== undefined && !deps.mail.mailboxExists(email.slug);
           for (const fact of facts) {
             const runs = fact.thing_id === null
               ? []
@@ -746,7 +743,7 @@ export const makeMailFactRpcHandlers = (
         if (record === null) {
           throw new RpcError(
             'not_found',
-            deps.mail.retentionDays(email.slug) === null
+            !deps.mail.mailboxExists(email.slug)
               ? 'That email’s mailbox was removed from this server.'
               : 'That email is no longer stored.',
             404,
@@ -776,7 +773,7 @@ export const makeMailFactRpcHandlers = (
         const { email } = stored;
         const truncated = email.body_text.length > max || (email.html?.length ?? 0) > max;
         return {
-          email: summaryOf(editor, ref.slug, stored.record),
+          email: summaryOf(ref.slug, stored.record),
           from_name: email.from_name,
           body_text: email.body_text.slice(0, max),
           ...(email.html !== null ? { html: email.html.slice(0, max) } : {}),

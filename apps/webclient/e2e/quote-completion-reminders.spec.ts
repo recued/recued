@@ -2,7 +2,7 @@ import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect,test,type Page } from '@playwright/test';
-import { openJob } from './customer-work-driver.js';
+import { expectJobStatus,openJob } from './customer-work-driver.js';
 import type {} from './harness/quote-completion-reminders-harness.js';
 const BASE = `${process.env.E2E_COMPLETION_REMINDERS_HARNESS_URL ?? HARNESS_ORIGIN}/quote-completion-reminders-harness.html`;
 const editor = (page: Page) => page.getByRole('form',{ name: 'Completion follow-up',exact: true });
@@ -29,7 +29,7 @@ test('schedules an owner-only completion reminder without releasing work or send
   const calls = await page.evaluate(() => window.__completionReminders.calls);
   expect(calls.find(call => call.method.endsWith('reminders.set'))?.payload).toMatchObject({ completion_id: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',expected_revision: 0,sender_mail_instance: '',recipient_email: '' });
   expect(calls.some(call => call.method === 'execute' || call.method === 'mail.drafts.create')).toBe(false);
-  await expect(page.locator('[data-job-list]')).toContainText('Work in progress');await expect(page.locator('[data-job-list]')).toContainText('120.0000 GBP outstanding');
+  await expectJobStatus(page,'Work in progress','120.0000 GBP outstanding');
 });
 test('snoozes and pauses the displayed completion occurrence',async ({ page }) => {
   await page.evaluate(() => window.__completionReminders.due());const group = await queue(page);
@@ -111,8 +111,8 @@ test('removes the reminder action and due queue when a completion reply is recei
   await expect(group.getByRole('button',{ name: 'Review reminder email',exact: true })).toBeVisible();
   await page.evaluate(() => window.__completionReminders.reply());await expect(group.getByRole('button',{ name: 'Review reminder email',exact: true })).toHaveCount(0);
   await page.getByRole('navigation',{ name: 'Customer work',exact: true }).getByRole('link',{ name: 'Jobs',exact: true }).click();await openJob(page,'followups');
-  await expect(page.getByRole('button',{ name: 'Follow up on completion',exact: true })).toHaveCount(0);await expect(page.locator('[data-job-list]')).toContainText('Customer accepted delivery');
-  await expect(page.locator('[data-job-list]')).toContainText('Work in progress');
+  await expect(page.getByRole('button',{ name: 'Follow up on completion',exact: true })).toHaveCount(0);
+  await expectJobStatus(page,'Customer accepted delivery','Work in progress');
 });
 test('keeps owner reminder scheduling available during a mail-account outage',async ({ page }) => {
   await page.evaluate(() => window.__completionReminders.failMail());await open(page);

@@ -4,13 +4,13 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
-  PREAPPROVAL_LIMITS, RpcError, readReminderMailReference,
-  type Checkpoint, type PreparePreapproval, type PreapprovalContinuationRequest,
+  MAIL_UNDO_SEND_MS, PREAPPROVAL_LIMITS, RpcError, preapprovalNeedsChecking, readReminderMailReference, safeGoogleCalendarEventUrl,
+  type Checkpoint, type MailDraft, type PreparePreapproval, type PreapprovalContinuationRequest,
   type PreapprovalDecisionReceipt, type PreapprovalDecisionRequest,
-  type PreapprovalExecutionStatus, type PreapprovalGrantStatus,
+  type PreapprovalExecutionStatus, type PreapprovalGrantStatus, type PreapprovalHistoryView,
   type PreapprovalInspection, type PreapprovalMailFollowUpStop, type PreapprovalMemberOutcome, type PreapprovalMemberStatus,
   type PreapprovalProposalStatus, type PreapprovalResult, type PreapprovalReview,
-  type PreapprovalSelection,
+  type PreapprovalSelection, type ScheduledMailReplacement,
 } from '@recued/contracts';
 import type {
   OrdinaryRecipeContinuation, PreparedFutureExecution, PreparedInvocation, PreapprovalActivationRecord,
@@ -36,6 +36,7 @@ import { createLocalMutationReceipts, type LocalMutationReceipt } from './local-
 import { preapprovalLocalMutationBinding, preapprovalLocalMutationKind } from '../preapproval-local-mutations.js';
 import type { LocalMutationScope } from '../local-mutation-context.js';
 import { preapprovalMailAttemptId, supportsPreapprovalMailProof } from '../preapproval-mail-attempt.js';
+import { readReviewedCalendarCreate, REVIEWED_GOOGLE_CALENDAR_CREATE } from '../preapproval-calendar-create.js';
 
 export interface PreapprovalAtomicHooks {
   /** Must read authoritative DB rows on this connection, not cached snapshots. */
@@ -115,6 +116,9 @@ export interface PreapprovalReconciliation {
   attempt_id: string; action_ref: string; adapter: string; evidence_digest: string;
   outcome: 'succeeded' | 'failed'; observed_at: number;
 }
+type InspectionEvidence = Pick<PreapprovalReconciliation, 'evidence_id' | 'adapter' | 'evidence_digest' | 'outcome'> & {
+  calendar_event_ciphertext: string | null;
+};
 export interface PreapprovalRecoveryResult {
   future_execution_ref: string;
   /** `rearmed`: the run had sent nothing, so its approval is active again. */
@@ -146,6 +150,17 @@ interface PollRow {
 }
 
 function fail(code: string, message: string, status = 409): never { throw new RpcError(code, message, status); }
+
+const scheduledMailDraft = (plan: PreparedFutureExecution) => {
+  const { origin, request, draft_snapshot: draft } = plan;
+  if (origin.mode !== 'owner' || origin.entry !== 'owner_ui' || request.activation.kind !== 'one_shot'
+    || request.subject.kind !== 'mail_draft' || request.subject.send_if_no_reply || !draft
+    || draft.reply_watch_id || draft.delivery_replacement || plan.mail_follow_up?.continue_task
+    || draft.content.reconciliation_id !== undefined || plan.uncovered.length > 0) return null;
+  const send = plan.members.find(member => member.parent_member_id === null && member.op_id === 'core.mail.send');
+  return send && isPreapprovalMemberEligible(send) ? { draft, send, activation: request.activation, ownerId: origin.owner_id } : null;
+};
+
 const assertSync = (result: unknown): void => {
   if (result !== undefined) throw new Error('Pre-approval atomic hooks must finish synchronously.');
 };
@@ -174,6 +189,8 @@ export class PreapprovalRepository {
     this.limits = createPreapprovalLimits(db, options.limits);
     initializePreapprovalLifecycle(db);
     db.exec(`
+      CREATE TABLE IF NOT EXISTS preapproval_mail_undo_receipts (
+        future_ref TEXT PRIMARY KEY NOT NULL, draft_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS preapproval_state (
         singleton INTEGER PRIMARY KEY CHECK(singleton = 1), lineage TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS preapproval_executions (
@@ -202,6 +219,8 @@ export class PreapprovalRepository {
         revision INTEGER NOT NULL, status TEXT NOT NULL, decision_deadline INTEGER NOT NULL,
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
         UNIQUE(origin_key, idempotency_key));
+      CREATE INDEX IF NOT EXISTS preapproval_proposal_history
+        ON preapproval_proposals(created_at DESC, proposal_id DESC);
       CREATE TABLE IF NOT EXISTS preapproval_retired_reviews (
         future_ref TEXT PRIMARY KEY, summary_ciphertext TEXT NOT NULL, summary_hash TEXT NOT NULL, retired_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS preapproval_grants (
@@ -261,6 +280,7 @@ export class PreapprovalRepository {
         evidence_id TEXT PRIMARY KEY, future_ref TEXT NOT NULL, member_id TEXT NOT NULL,
         attempt_id TEXT NOT NULL, action_ref TEXT NOT NULL, evidence_digest TEXT NOT NULL,
         outcome TEXT NOT NULL, observed_at INTEGER NOT NULL, adapter TEXT NOT NULL DEFAULT '',
+        calendar_event_ciphertext TEXT,
         UNIQUE(attempt_id, evidence_digest));
       CREATE TABLE IF NOT EXISTS preapproval_continuations (
         child_ref TEXT PRIMARY KEY, parent_ref TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -299,6 +319,14 @@ export class PreapprovalRepository {
       catch (error) {
         if (!(db.prepare('PRAGMA table_info(preapproval_reconciliations)').all() as { name: string }[])
           .some(column => column.name === 'adapter')) throw error;
+      }
+    }
+    if (!(db.prepare('PRAGMA table_info(preapproval_reconciliations)').all() as { name: string }[])
+      .some(column => column.name === 'calendar_event_ciphertext')) {
+      try { db.exec('ALTER TABLE preapproval_reconciliations ADD COLUMN calendar_event_ciphertext TEXT'); }
+      catch (error) {
+        if (!(db.prepare('PRAGMA table_info(preapproval_reconciliations)').all() as { name: string }[])
+          .some(column => column.name === 'calendar_event_ciphertext')) throw error;
       }
     }
     db.prepare('INSERT OR IGNORE INTO preapproval_state(singleton, lineage) VALUES(1, ?)').run(randomUUID());
@@ -682,6 +710,29 @@ export class PreapprovalRepository {
     return preapprovalHash(parentRef ? { request, continuation_of: parentRef } : request);
   }
 
+  private replacedMailExecution(replacement: ScheduledMailReplacement): ExecutionRow | undefined {
+    return this.db.prepare('SELECT * FROM preapproval_executions WHERE proposal_id = ?')
+      .get(replacement.proposal_id) as ExecutionRow | undefined;
+  }
+
+  private pendingScheduledMail(execution: ExecutionRow): boolean {
+    return execution.target_kind === 'one_shot' && execution.lineage === this.lineage()
+      && execution.state === 'active' && execution.root_run_id === null && !execution.stop_requested
+      && execution.dispatch_deadline > this.now() && this.grant(execution.future_ref)?.status === 'active';
+  }
+
+  private requirePendingScheduledMail(replacement: ScheduledMailReplacement): ExecutionRow {
+    const execution = this.replacedMailExecution(replacement);
+    if (!execution || execution.revision !== replacement.expected_execution_revision || !this.pendingScheduledMail(execution)) {
+      const message = execution?.state === 'running' ? 'Recued has started the original send.'
+        : execution?.state === 'succeeded' ? 'The original email was sent.'
+        : execution?.state === 'in_doubt' ? 'The original email’s delivery needs to be verified.'
+        : 'The original email is no longer waiting to send.';
+      fail('preapproval_stale', message);
+    }
+    return execution;
+  }
+
   async prepare(plan: PreparedFutureExecution, notifyOwner: boolean): Promise<PreapprovalResult> {
     validatePreparedFutureExecution(plan);
     const prior = await this.preparedRequest(plan.request, plan.origin, plan.continuation?.future_execution_ref);
@@ -689,6 +740,22 @@ export class PreapprovalRepository {
     const originKey = preapprovalOriginKey(plan.origin);
     const digest = this.requestDigest(plan.request, plan.continuation?.future_execution_ref);
     const selected = selectPreapprovalMembers(plan);
+    const replacement = plan.request.subject.kind === 'mail_draft' ? plan.request.subject.replaces : undefined;
+    if (replacement) {
+      const edit = scheduledMailDraft(plan);
+      if (!edit) fail('preapproval_unsupported', 'Only a one-time email scheduled by the paired owner can be replaced.');
+      const previous = scheduledMailDraft((await this.load(replacement.proposal_id)).plan);
+      if (!previous || previous.ownerId !== edit.ownerId || previous.draft.draft_id === edit.draft.draft_id) {
+        fail('preapproval_unsupported', 'Only a new draft for an owner-scheduled email can replace it.');
+      }
+      const previousContent = previous.draft.content, editedContent = edit.draft.content;
+      if (previous.send.connection_id !== edit.send.connection_id || previous.send.account_id !== edit.send.account_id
+        || previousContent.sender_mail_instance !== editedContent.sender_mail_instance
+        || previousContent.in_reply_to !== editedContent.in_reply_to
+        || preapprovalHash(previousContent.references ?? null) !== preapprovalHash(editedContent.references ?? null)) {
+        fail('preapproval_unsupported', 'Use the original mailbox and reply thread for this scheduled edit.');
+      }
+    }
     const ciphertext = await this.codec.seal(plan);
     const snapshotHash = preapprovalHash(plan);
     this.db.transaction(() => {
@@ -702,6 +769,7 @@ export class PreapprovalRepository {
         return raced.proposal_id;
       }
       this.assertContinuationParent(plan);
+      if (replacement) this.requirePendingScheduledMail(replacement);
       this.live(plan, 'prepare');
       const limits = this.limits();
       if (plan.members.length + plan.uncovered.length > limits.candidate_calls
@@ -1077,6 +1145,16 @@ export class PreapprovalRepository {
       // Denial/cancellation grants nothing and remains possible if the target
       // or originating contract has disappeared while the owner reviewed it.
       if (request.decision === 'approve') this.liveLoaded(loaded, 'decide');
+      const subject = loaded.plan.request.subject;
+      const replacement = request.decision === 'approve' && subject.kind === 'mail_draft' ? subject.replaces : undefined;
+      const undoSend = loaded.plan.request.activation.kind === 'mail_undo_send';
+      if (request.decision === 'approve' && undoSend && responder.channel !== 'webclient') {
+        fail('preapproval_invalid_proof', 'Approve Undo Send in your paired webclient.', 403);
+      }
+      if (replacement && responder.channel !== 'webclient') {
+        fail('preapproval_invalid_proof', 'Approve scheduled email changes in your paired webclient.', 403);
+      }
+      const original = replacement ? this.requirePendingScheduledMail(replacement) : undefined;
       const selected = request.decision === 'approve' ? selectPreapprovalMembers(loaded.plan, selectedIds(proposal)) : [];
       const decisionId = `pad_${randomUUID()}`;
       const grantId = request.decision === 'approve' ? `pag_${randomUUID()}` : null;
@@ -1090,20 +1168,26 @@ export class PreapprovalRepository {
       this.db.prepare('UPDATE preapproval_proposals SET status = ?, updated_at = ? WHERE proposal_id = ?')
         .run(status, now, proposal.proposal_id);
       if (grantId !== null) {
+        const notBefore = undoSend ? now + MAIL_UNDO_SEND_MS : loaded.plan.target.due_at ?? now;
+        const dispatchDeadline = undoSend
+          ? Math.min(execution.dispatch_deadline, notBefore + PREAPPROVAL_LIMITS.default_dispatch_grace_ms)
+          : execution.dispatch_deadline;
         this.db.prepare(`INSERT INTO preapproval_grants(grant_id, future_ref, proposal_id, decision_id, status, revision, expires_at)
           VALUES(?, ?, ?, ?, 'active', 1, ?)`)
-          .run(grantId, proposal.future_ref, proposal.proposal_id, decisionId, execution.dispatch_deadline);
+          .run(grantId, proposal.future_ref, proposal.proposal_id, decisionId, dispatchDeadline);
         for (const memberId of selected) {
           const member = loaded.plan.members.find(item => item.member_id === memberId)!;
           this.db.prepare(`INSERT INTO preapproval_members(grant_id, member_id, future_ref, path_key,
             parent_member_id, state, revision, updated_at) VALUES(?, ?, ?, ?, ?, 'available', 1, ?)`)
             .run(grantId, memberId, proposal.future_ref, preapprovalPathKey(member.invocation_path), member.parent_member_id, now);
         }
-        const notBefore = loaded.plan.target.due_at ?? now;
+        // This write and the new activation share the run claim's transaction
+        // lock. A failed activation rolls back the original's cancellation.
+        if (original) this.stopRow(original, 'preapproval_mail_replaced', 'cancelled');
         assertSync(this.hooks.activate(loaded.plan, { future_execution_ref: proposal.future_ref,
           proposal_id: proposal.proposal_id, grant_id: grantId, accepted_at: now, not_before: notBefore }));
-        this.db.prepare(`UPDATE preapproval_executions SET state = 'active', not_before = ?, revision = revision + 1,
-          updated_at = ? WHERE future_ref = ?`).run(notBefore, now, proposal.future_ref);
+        this.db.prepare(`UPDATE preapproval_executions SET state = 'active', not_before = ?, dispatch_deadline = ?, revision = revision + 1,
+          updated_at = ? WHERE future_ref = ?`).run(notBefore, dispatchDeadline, now, proposal.future_ref);
       } else {
         assertSync(this.hooks.stop(loaded.plan, proposal.future_ref, status));
         this.db.prepare(`UPDATE preapproval_executions SET state = 'cancelled', status_reason = ?,
@@ -1287,9 +1371,9 @@ export class PreapprovalRepository {
 
   async claimRun(input: { future_execution_ref: string; run_id: string; worker_id: string;
     occurrence_key: string; occurrence_sequence: number; payload_hash?: string;
-    poll_binding?: PreapprovalPollBinding }): Promise<PreapprovalExecutionBinding> {
+    poll_binding?: PreapprovalPollBinding }, shouldSkip?: () => boolean): Promise<PreapprovalExecutionBinding> {
     const loaded = await this.load(this.execution(input.future_execution_ref).proposal_id);
-    return this.guarded(loaded, () => {
+    const binding = this.guarded(loaded, () => {
       const { execution } = this.current(loaded);
       this.workers.assertCurrent(input.worker_id);
       if (loaded.plan.target.kind === 'next_auto_run') {
@@ -1318,12 +1402,25 @@ export class PreapprovalRepository {
       if (now >= execution.dispatch_deadline) fail('preapproval_expired', 'The dispatch window has expired.');
       if (!input.run_id || !input.worker_id || !input.occurrence_key || !Number.isSafeInteger(input.occurrence_sequence)
         || input.occurrence_sequence < 0) fail('preapproval_unresolved', 'Missing durable occurrence or worker identity.');
-      if (loaded.plan.target.due_at !== null && input.occurrence_key !== `due:${loaded.plan.target.due_at}`) {
+      const dueAt = loaded.plan.request.activation.kind === 'mail_undo_send' ? execution.not_before : loaded.plan.target.due_at;
+      if (dueAt !== null && input.occurrence_key !== `due:${dueAt}`) {
         fail('preapproval_stale', 'This is not the reviewed schedule occurrence.');
       }
       if ((execution.target_kind === 'next_trigger' || execution.target_kind === 'next_auto_run')
         && input.occurrence_sequence <= execution.selector_sequence) fail('preapproval_unresolved', 'This candidate precedes the selected execution window.');
       this.liveLoaded(loaded, 'run');
+      // The reviewed event may have been captured before an owner paused its
+      // deal. Retire that exact candidate in the claim transaction.
+      if (execution.target_kind === 'next_trigger' && shouldSkip?.()) {
+        this.stopRow(execution, 'automation_deal_paused', 'cancelled');
+        return 'automation_deal_paused' as const;
+      }
+      // Read the current mailbox and record the skip inside the claim
+      // transaction. No execution or its approval is consumed by a run.
+      if (execution.target_kind === 'next_schedule' && shouldSkip?.()) {
+        this.stopRow(execution, 'schedule_mailbox_sync_skipped', 'cancelled');
+        return 'schedule_mailbox_sync_skipped' as const;
+      }
       const sequence = this.hooks.selectOccurrence(loaded.plan, { ...input,
         payload_hash: input.payload_hash ?? preapprovalHash(null) });
       if (!Number.isSafeInteger(sequence) || sequence < 0) throw new Error('Occurrence selection did not finish synchronously.');
@@ -1338,6 +1435,13 @@ export class PreapprovalRepository {
       return { future_execution_ref: execution.future_ref, root_run_id: input.run_id,
         run_id: input.run_id, worker_id: input.worker_id, fence };
     });
+    if (binding === 'automation_deal_paused') {
+      throw new RpcError(binding, 'This automation was paused for the selected deal.', 409);
+    }
+    if (binding === 'schedule_mailbox_sync_skipped') {
+      throw new RpcError(binding, 'The reviewed run was skipped because its mailbox had not synced recently.', 409);
+    }
+    return binding;
   }
 
   async bindNestedRun(binding: PreapprovalExecutionBinding, nestedRunId: string,
@@ -1690,10 +1794,16 @@ export class PreapprovalRepository {
   }
 
   /** Revalidate a same-operation delegate/provider handoff without consuming a
-   * second member. A parent can reach its effect only after required reads. */
-  async validateClaim(claim: PreapprovalMemberClaim, requireChildren = false): Promise<void> {
+   * second member. A parent can reach its effect only after required reads.
+   *
+   * Resolves to the same check, which runs again without awaiting: opening the
+   * sealed plan is its only await, and the plan stays the one opened here
+   * (`current` refuses if its row changed since). An AI call reruns it in the
+   * synchronous step that hands its request to the provider, so nothing runs
+   * between its last check and the send (D-261). */
+  async validateClaim(claim: PreapprovalMemberClaim, requireChildren = false): Promise<() => void> {
     const loaded = await this.load(this.execution(claim.future_execution_ref).proposal_id);
-    this.guarded(loaded, () => {
+    const check = (): void => this.guarded(loaded, () => {
       const { execution } = this.current(loaded);
       this.checkRun(execution, claim);
       const row = this.db.prepare('SELECT * FROM preapproval_members WHERE grant_id = ? AND member_id = ?')
@@ -1712,6 +1822,8 @@ export class PreapprovalRepository {
         }
       }
     });
+    check();
+    return check;
   }
 
   private memberClaim(execution: ExecutionRow, row: MemberRow): PreapprovalMemberClaim {
@@ -1783,8 +1895,11 @@ export class PreapprovalRepository {
       this.db.prepare(`UPDATE preapproval_members SET state = ?, result_ciphertext = ?, revision = revision + 1,
         updated_at = ? WHERE grant_id = ? AND member_id = ? AND state = 'dispatching'`)
         .run(settled.status, sealed, this.now(), claim.grant_id, claim.member_id);
-      if (settled.status !== 'succeeded') this.stopRow(execution,
-        settled.status === 'in_doubt' ? 'preapproval_in_doubt' : 'member_failed', 'invalidated');
+      if (settled.status !== 'succeeded') {
+        const reason = settled.status === 'in_doubt' ? 'preapproval_in_doubt'
+          : outcome.mail_follow_up_stop?.kind === 'recipient_paused' ? 'mail_recipient_paused' : 'member_failed';
+        this.stopRow(execution, reason, 'invalidated');
+      }
       this.enqueue(execution.future_ref, row.revision + 1, `member:${row.member_id}`, { action_ref: claim.action_ref });
       if (local && settled.status === 'succeeded') this.projectStoppedLocalRun(loaded.plan, execution.future_ref);
     }).immediate();
@@ -2135,10 +2250,16 @@ export class PreapprovalRepository {
   /** Host-only evidence from a verified provider outcome adapter. The adapter
    * must obtain the observation under the original live read authority. This
    * append-only record is not a dispatch/resume permit and cannot grant one. */
-  async recordReconciliation(input: Omit<PreapprovalReconciliation, 'evidence_id'>, guard?: () => void): Promise<PreapprovalReconciliation> {
+  async recordReconciliation(observation: Omit<PreapprovalReconciliation, 'evidence_id'> & {
+    calendar_event_url?: string;
+  }, guard?: () => void): Promise<PreapprovalReconciliation> {
+    const { calendar_event_url: eventUrl, ...input } = observation;
     if (!input.adapter || input.adapter.length > 200 || !/^sha256:[a-f0-9]{64}$/.test(input.evidence_digest)
       || !['succeeded', 'failed'].includes(input.outcome) || !Number.isSafeInteger(input.observed_at)
       || input.observed_at < 0 || input.observed_at > this.now()) fail('bad_request', 'Invalid provider reconciliation evidence.', 400);
+    if (eventUrl !== undefined && (input.adapter !== REVIEWED_GOOGLE_CALENDAR_CREATE || safeGoogleCalendarEventUrl(eventUrl) !== eventUrl)) {
+      fail('bad_request', 'Invalid calendar verification link.', 400);
+    }
     const loaded = await this.load(this.execution(input.future_execution_ref).proposal_id);
     return this.db.transaction(() => {
       guard?.();
@@ -2149,14 +2270,18 @@ export class PreapprovalRepository {
       if (!member || row?.state !== 'in_doubt' || row.attempt_id !== input.attempt_id || row.action_ref !== input.action_ref) {
         fail('preapproval_in_doubt', 'The evidence does not identify the original uncertain attempt.');
       }
+      if (input.adapter === REVIEWED_GOOGLE_CALENDAR_CREATE && (member!.ingredient_slug !== 'calendar-create'
+        || !readReviewedCalendarCreate(member!.dispatch_snapshot) || input.outcome !== 'succeeded')) {
+        fail('preapproval_in_doubt', 'Google evidence must confirm the original reviewed calendar creation.');
+      }
       this.liveLoaded(loaded, 'reconcile', member);
       const local = this.localMutationReceipt(loaded, row, member);
       if (local && input.outcome !== 'succeeded') fail('preapproval_in_doubt', 'A committed local receipt contradicts this outcome.');
-      return this.appendReconciliation(input, row);
+      return this.appendReconciliation(input, row, eventUrl);
     }).immediate();
   }
 
-  private appendReconciliation(input: Omit<PreapprovalReconciliation, 'evidence_id'>, row: MemberRow): PreapprovalReconciliation {
+  private appendReconciliation(input: Omit<PreapprovalReconciliation, 'evidence_id'>, row: MemberRow, eventUrl?: string): PreapprovalReconciliation {
     if (!this.db.inTransaction) throw new Error('Reconciliation evidence requires the realm transaction.');
     const prior = this.db.prepare(`SELECT evidence_id, future_ref AS future_execution_ref, member_id,
       attempt_id, action_ref, adapter, evidence_digest, outcome, observed_at
@@ -2170,10 +2295,12 @@ export class PreapprovalRepository {
       return replay;
     }
     const evidence: PreapprovalReconciliation = { ...input, evidence_id: `pae_${randomUUID()}` };
+    const detail = eventUrl ? this.codec.sealSync({ evidence_id: evidence.evidence_id, attempt_id: input.attempt_id,
+      evidence_digest: input.evidence_digest, event_url: eventUrl }) : null;
     this.db.prepare(`INSERT INTO preapproval_reconciliations(evidence_id, future_ref, member_id, attempt_id,
-      action_ref, evidence_digest, outcome, observed_at, adapter) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      action_ref, evidence_digest, outcome, observed_at, adapter, calendar_event_ciphertext) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(evidence.evidence_id, input.future_execution_ref, input.member_id, input.attempt_id,
-        input.action_ref, input.evidence_digest, input.outcome, input.observed_at, input.adapter);
+        input.action_ref, input.evidence_digest, input.outcome, input.observed_at, input.adapter, detail);
     this.enqueue(input.future_execution_ref, row.revision, `reconciliation:${evidence.evidence_id}`, { action_ref: input.action_ref });
     return evidence;
   }
@@ -2242,7 +2369,13 @@ export class PreapprovalRepository {
     }).immediate();
   }
 
-  async inspect(proposalId: string, includeReview = true): Promise<PreapprovalInspection> {
+  inspect(proposalId: string, includeReview = true): Promise<PreapprovalInspection> {
+    return this.readInspection(proposalId, includeReview ? 'review' : 'outcome');
+  }
+
+  /** Titles belong to history rows. The outbox only needs the result of the run. */
+  private async readInspection(proposalId: string, view: 'review' | 'list' | 'outcome'): Promise<PreapprovalInspection> {
+    const includeReview = view === 'review';
     const retired = await this.retiredInspection(proposalId);
     if (retired) return retired;
     let loaded: LoadedPlan;
@@ -2270,23 +2403,43 @@ export class PreapprovalRepository {
       if (row?.result_ciphertext) {
         const result = await this.codec.open(row.result_ciphertext) as { message?: unknown; mail_follow_up_stop?: PreapprovalMailFollowUpStop };
         if (typeof result.message === 'string') message = result.message;
-        if (loaded.plan.mail_condition && member.op_id === 'core.mail.send' && row.state === 'failed') {
+        if (member.op_id === 'core.mail.send' && row.state === 'failed') {
           const stop = result.mail_follow_up_stop;
-          const reply = stop?.kind === 'reply' ? readReminderMailReference(stop.reply_ref) : null;
-          if (reply) mailStop = { kind: 'reply', reply_ref: reply };
-          else if (stop?.kind === 'review') mailStop = { kind: 'review' };
+          if (stop?.kind === 'recipient_paused') mailStop = { kind: 'recipient_paused' };
+          else if (loaded.plan.mail_condition) {
+            const reply = stop?.kind === 'reply' ? readReminderMailReference(stop.reply_ref) : null;
+            if (reply) mailStop = { kind: 'reply', reply_ref: reply };
+            else if (stop?.kind === 'review') mailStop = { kind: 'review' };
+          }
         }
       }
-      const evidence = row?.attempt_id ? (this.reconciliationStatement ??= this.db.prepare(`SELECT outcome FROM preapproval_reconciliations
-        WHERE attempt_id = ? ORDER BY observed_at DESC, evidence_id DESC LIMIT 1`)).get(row.attempt_id) as { outcome: 'succeeded' | 'failed' } | undefined : undefined;
+      const evidence = row?.attempt_id ? (this.reconciliationStatement ??= this.db.prepare(`SELECT
+        evidence_id, adapter, evidence_digest, outcome, calendar_event_ciphertext FROM preapproval_reconciliations
+        WHERE attempt_id = ? ORDER BY observed_at DESC, evidence_id DESC LIMIT 1`)).get(row.attempt_id) as InspectionEvidence | undefined : undefined;
       const local = row ? this.localMutationReceipt(loaded, row, member) : null;
       const verifyMail = row?.state === 'in_doubt' && row.attempt_id && row.action_ref
         && member.ingredient_slug === 'mail-send' && supportsPreapprovalMailProof(member.input)
         && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mail_send_claims'").get()
         && this.db.prepare('SELECT 1 FROM mail_send_claims WHERE reconciliation_id=?').get(preapprovalMailAttemptId({
           future_execution_ref: execution.future_ref, member_id: member.member_id, attempt_id: row.attempt_id, action_ref: row.action_ref }));
+      const verifyCalendar = row?.state === 'in_doubt' && row.attempt_id && row.action_ref
+        && member.ingredient_slug === 'calendar-create' && readReviewedCalendarCreate(member.dispatch_snapshot);
+      let eventUrl: string | undefined;
+      if (includeReview && verifyCalendar && evidence?.adapter === REVIEWED_GOOGLE_CALENDAR_CREATE
+        && evidence.outcome === 'succeeded' && evidence.calendar_event_ciphertext) {
+        const link = await this.codec.open(evidence.calendar_event_ciphertext) as {
+          evidence_id?: unknown; attempt_id?: unknown; evidence_digest?: unknown; event_url?: unknown;
+        } | null;
+        // Retiring a review can remove the link while the encrypted value is opening.
+        if (link && link.evidence_id === evidence.evidence_id && link.attempt_id === row.attempt_id
+          && link.evidence_digest === evidence.evidence_digest && this.db.prepare(`SELECT 1 FROM preapproval_reconciliations
+            WHERE evidence_id=? AND calendar_event_ciphertext=?`).get(evidence.evidence_id, evidence.calendar_event_ciphertext)) {
+          eventUrl = safeGoogleCalendarEventUrl(link.event_url);
+        }
+      }
       members.push({ ...(local ? { local_receipt: { receipt_id: local.receipt_id, kind: local.kind, committed_at: local.committed_at } } : {}),
-        ...(verifyMail ? { provider_verification: 'mail' as const } : {}),
+        ...(verifyMail ? { provider_verification: 'mail' as const } : verifyCalendar ? { provider_verification: 'calendar' as const } : {}),
+        ...(eventUrl ? { verified_calendar_event_url: eventUrl } : {}),
         ...(mailStop ? { mail_follow_up_stop: mailStop } : {}),
         member_id: member.member_id, parent_member_id: member.parent_member_id,
         op_id: member.op_id, label: member.review.label, status: row?.state ?? 'available',
@@ -2300,21 +2453,105 @@ export class PreapprovalRepository {
         reason: successor ? 'This execution already has a continuation. Open its linked review.' : reason,
         successor_proposal_id: successor?.proposal_id ?? null };
     })() : undefined;
+    const editable = includeReview && this.pendingScheduledMail(execution) ? scheduledMailDraft(loaded.plan) : null;
+    const subject = loaded.plan.request.subject;
+    const replacement = includeReview && subject.kind === 'mail_draft' && subject.replaces
+      ? (() => {
+        const original = this.replacedMailExecution(subject.replaces);
+        return { original_proposal_id: subject.replaces.proposal_id, draft_id: subject.draft_id,
+          original_status: original?.state ?? null,
+          original_pending: original !== undefined && original.revision === subject.replaces.expected_execution_revision
+            && this.pendingScheduledMail(original) };
+      })() : undefined;
+    const undoSend = loaded.plan.request.activation.kind === 'mail_undo_send'
+      ? this.undoneMail(execution.future_ref) ?? (this.pendingScheduledMail(execution)
+        ? { send_at: execution.not_before, server_now: this.now() } : undefined) : undefined;
     return { ...this.result(proposal, loaded.plan), execution_status: execution.state,
+      ...(undoSend ? { mail_undo_send: undoSend } : {}),
       ...(recovery ? { recovery } : {}),
-      ...(includeReview ? { reviewed: this.reviewDetails(proposal, execution, loaded.plan) } : {}),
+      ...(editable ? { scheduled_mail_edit: { original: { proposal_id: proposalId, expected_execution_revision: execution.revision },
+        activation: editable.activation, content: editable.draft.content } } : {}),
+      ...(replacement ? { scheduled_mail_replacement: replacement } : {}),
+      ...(includeReview ? { reviewed: this.reviewDetails(proposal, execution, loaded.plan) }
+        : view === 'list' ? { run_title: loaded.plan.recipe.display_name } : {}),
       status_reason: execution.status_reason, grant: grant ? { grant_id: grant.grant_id, revision: grant.revision, status: grant.status } : null,
       decision: decision ? this.decisionReceipt(decision) : null, members,
       created_at: proposal.created_at, updated_at: Math.max(proposal.updated_at, execution.updated_at) };
   }
 
-  async list(cursor: string, limit: number): Promise<{ proposals: PreapprovalInspection[]; next_cursor: string | null }> {
+  async list(cursor: string, limit: number, history?: PreapprovalHistoryView):
+    Promise<{ proposals: PreapprovalInspection[]; next_cursor: string | null }> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > PREAPPROVAL_LIMITS.list_max) fail('bad_request', 'Invalid page size.', 400);
+    if (history !== undefined) return this.listHistory(cursor, limit, history === 'needs_checking');
     const rows = this.db.prepare('SELECT proposal_id FROM preapproval_proposals WHERE proposal_id > ? ORDER BY proposal_id LIMIT ?')
       .all(cursor, limit + 1) as Array<{ proposal_id: string }>;
     const page = rows.slice(0, limit);
-    const proposals = await Promise.all(page.map(row => this.inspect(row.proposal_id, false)));
+    const proposals = await Promise.all(page.map(row => this.readInspection(row.proposal_id, 'list')));
     return { proposals, next_cursor: rows.length > limit ? page[page.length - 1]!.proposal_id : null };
+  }
+
+  private async listHistory(cursor: string, limit: number, needsChecking: boolean):
+    Promise<{ proposals: PreapprovalInspection[]; next_cursor: string | null }> {
+    type Position = Pick<ProposalRow, 'proposal_id' | 'created_at'>;
+    let after = cursor ? this.db.prepare('SELECT proposal_id, created_at FROM preapproval_proposals WHERE proposal_id = ?')
+      .get(cursor) as Position | undefined : undefined;
+    if (cursor && !after) fail('bad_request', 'This history page is no longer available. Refresh to start at the latest run.', 400);
+    const query = this.db.prepare(`SELECT p.proposal_id, p.created_at FROM preapproval_proposals p
+      JOIN preapproval_executions e ON e.future_ref=p.future_ref
+      WHERE (@created_at IS NULL OR (p.created_at, p.proposal_id) < (@created_at, @proposal_id))
+        ${needsChecking ? `AND (e.state='in_doubt' OR EXISTS (
+          SELECT 1 FROM preapproval_members m WHERE m.future_ref=p.future_ref AND m.state='in_doubt'
+        ))` : ''}
+      ORDER BY p.created_at DESC, p.proposal_id DESC LIMIT @size`);
+    const size = limit + 1;
+    const matches: PreapprovalInspection[] = [];
+    while (matches.length <= limit) {
+      const rows = query.all({ created_at: after?.created_at ?? null, proposal_id: after?.proposal_id ?? '', size }) as Position[];
+      // Evidence can settle a member while its recorded status stays in doubt. Use the current
+      // inspection to confirm each candidate before counting it toward the filtered page.
+      const page = await Promise.all(rows.map(row => this.readInspection(row.proposal_id, 'list')));
+      matches.push(...(needsChecking ? page.filter(preapprovalNeedsChecking) : page));
+      if (rows.length < size || !needsChecking) break;
+      after = rows.at(-1);
+    }
+    const proposals = matches.slice(0, limit);
+    return { proposals, next_cursor: matches.length > limit ? proposals[limit - 1]!.proposal_id : null };
+  }
+
+  private undoneMail(futureRef: string): { draft_id: string } | undefined {
+    return this.db.prepare('SELECT draft_id FROM preapproval_mail_undo_receipts WHERE future_ref=?')
+      .get(futureRef) as { draft_id: string } | undefined;
+  }
+
+  async undoMail(proposalId: string, responder: PreapprovalResponder,
+    prepareRestore: (draft: MailDraft, ownerId: string) => Promise<() => string>): Promise<{ draft_id: string }> {
+    if (responder.channel !== 'webclient') fail('preapproval_invalid_proof', 'Use your paired webclient to undo sending.', 403);
+    this.responder(responder);
+    const proposal = this.proposal(proposalId);
+    const prior = this.undoneMail(proposal.future_ref);
+    if (prior) return prior;
+    const loaded = await this.load(proposalId);
+    const { plan } = loaded;
+    if (plan.request.activation.kind !== 'mail_undo_send' || !plan.draft_snapshot
+      || plan.origin.mode !== 'owner' || plan.origin.entry !== 'owner_ui') {
+      return fail('preapproval_unsupported', 'This email has no Undo Send window.');
+    }
+    const restoreDraft = await prepareRestore(plan.draft_snapshot, plan.origin.owner_id);
+    return this.db.transaction(() => {
+      this.responder(responder);
+      const retry = this.undoneMail(proposal.future_ref);
+      if (retry) return retry;
+      const execution = this.execution(proposal.future_ref);
+      if (execution.snapshot_hash !== loaded.execution.snapshot_hash || !this.pendingScheduledMail(execution)
+        || !this.nothingSent(execution.future_ref)) {
+        return fail('preapproval_already_claimed', 'This email is no longer waiting to send. Check its delivery status.');
+      }
+      const draft_id = restoreDraft();
+      this.stopRow(execution, 'preapproval_mail_undone', 'cancelled');
+      this.db.prepare('INSERT INTO preapproval_mail_undo_receipts(future_ref,draft_id) VALUES(?,?)')
+        .run(execution.future_ref, draft_id);
+      return { draft_id };
+    }).immediate();
   }
 
   async revoke(input: { grant_id: string; expected_revision: number; request_id: string },
@@ -2391,7 +2628,7 @@ export class PreapprovalRepository {
           ...(replay ? { continuation_replay: replay } : {}), inspection: { ...outcome,
           ...(outcome.recovery ? { recovery: { ...outcome.recovery, eligible: false,
             reason: 'The retained review content has expired. Prepare a new full review.' } } : {}),
-          members: outcome.members.map(member => ({ ...member, status_message: null })),
+          members: outcome.members.map(({ verified_calendar_event_url: _url, ...member }) => ({ ...member, status_message: null })),
           retired_review: { at: this.now(), recipe_name: reviewed?.recipe.display_name ?? 'Reviewed execution' } } };
         const ciphertext = await this.codec.seal(summary);
         count += this.db.transaction(() => {
@@ -2402,6 +2639,7 @@ export class PreapprovalRepository {
           this.db.prepare(`INSERT INTO preapproval_retired_reviews(future_ref,summary_ciphertext,summary_hash,retired_at) VALUES(?,?,?,?)`)
             .run(current.future_ref, ciphertext, preapprovalHash(summary), summary.inspection.retired_review.at);
           this.db.prepare("UPDATE preapproval_executions SET snapshot_ciphertext='' WHERE future_ref=?").run(current.future_ref);
+          this.db.prepare('UPDATE preapproval_reconciliations SET calendar_event_ciphertext=NULL WHERE future_ref=? AND calendar_event_ciphertext IS NOT NULL').run(current.future_ref);
           this.db.prepare('UPDATE preapproval_members SET result_ciphertext=NULL WHERE future_ref=?').run(current.future_ref);
           this.db.prepare('UPDATE preapproval_nested_calls SET result_ciphertext=NULL WHERE future_ref=?').run(current.future_ref);
           this.db.prepare(`DELETE FROM checkpoints WHERE json_valid(data) AND EXISTS (

@@ -1,4 +1,4 @@
-import type { CustomerJob, QuoteSignoffSummary, QuoteCompletionSummary, CustomerPaymentHistory, CustomerPaymentReceipt, CustomerJobPaymentStatement, CustomerAccountStatement } from '@recued/contracts';
+import type { CustomerJob, CustomerJobCloseoutReport, QuoteSignoffSummary, QuoteCompletionSummary, CustomerPaymentHistory, CustomerPaymentReceipt, CustomerJobPaymentStatement, CustomerAccountStatement, PurchaseRequest } from '@recued/contracts';
 /** Installed before the real full-app bootstrap. Only deterministic local RPC
  * responses are replaced; production navigation, focus and components run. */
 export const installCustomerWorkFixture = () => {
@@ -26,8 +26,10 @@ export const installCustomerWorkFixture = () => {
     const NOW = Date.parse('2026-10-16T12:00:00Z');
     const hash = 'a'.repeat(64);
     const closeoutMode = new URLSearchParams(location.search).get('closeout');
+    let closeoutChanged = false;
     let archive = { job_id: 'job-1', revision: 0, archived_at: closeoutMode === 'archived' ? NOW : null, updated_at: closeoutMode === 'archived' ? NOW : null };
     const count = Number(new URLSearchParams(location.search).get('jobs') ?? 6);
+    const purchaseCount = Number(new URLSearchParams(location.search).get('job-purchases') ?? 0);
     const offer = (n: number): QuoteSignoffSummary => ({
         signoff_id: 'offer-' + n, quote_id: 'Q' + n, quote_label: 'Drawings ' + n, quote_reference: 'Q-' + n, quote_version: 2, quote_revision: 1,
         customer: 'Morgan Studio', amount: '120.0000', net: '100.0000', vat_amount: '20.0000', currency: 'GBP', scope: 'Three drawings.', task_title: 'Deliver drawings',
@@ -76,11 +78,64 @@ export const installCustomerWorkFixture = () => {
             }
             else if (method === 'reception.jobs.closeout.get') {
                 const job = jobs.find(j => j.job_id === args.job_id) ?? null;
-                result = { job_id: args.job_id, captured_at: NOW, job, archive: { ...archive, job_id: args.job_id }, can_archive: closeoutMode === 'ready', blockers: closeoutMode ? [] : ['Finish the open task.', 'Review the unpaid invoice.'], snapshot_hash: hash, reminders: { saved_schedules: 0, uncertain_sends: 1 }, events: [], has_older_events: false };
+                const report: CustomerJobCloseoutReport = {
+                    job_id: args.job_id, captured_at: NOW, job, archive: { ...archive, job_id: args.job_id },
+                    can_archive: closeoutMode === 'ready',
+                    blockers: closeoutMode ? [] : ['Finish the open task.', 'Review the unpaid invoice.'],
+                    snapshot_hash: hash, reminders: { saved_schedules: 0, uncertain_sends: 1 }, events: [], has_older_events: false,
+                };
+                if (closeoutMode === 'stale' && job?.job_id === 'job-1') {
+                    const invoices = Array.from({ length: 8 }, (_, index): QuoteSignoffSummary => {
+                        const number = String(index + 1).padStart(2, '0');
+                        const unpaid = closeoutChanged && index === 7;
+                        return {
+                            ...job.invoices[0]!, invoice_id: 'milestone-invoice-' + number, invoice_ref: 'INV-M' + number,
+                            follow_up: {
+                                checked_at: NOW,
+                                task: { availability: 'current', title: 'Deliver drawings', done: true },
+                                invoice: {
+                                    availability: 'current', status: unpaid ? 'open' : 'settled',
+                                    amount_paid: unpaid ? '85.0000' : '120.0000', outstanding: unpaid ? '35.0000' : '0.0000',
+                                    due_on: '2026-12-18', overdue: false,
+                                },
+                            },
+                        };
+                    });
+                    report.job = {
+                        ...job, work: 'complete', invoices, agreed_total: '960.0000',
+                        payment: {
+                            ...job.payment, status: closeoutChanged ? 'part_paid' : 'paid',
+                            amount_paid: closeoutChanged ? '925.0000' : '960.0000',
+                            outstanding: closeoutChanged ? '35.0000' : '0.0000',
+                            refund_due: '0.0000', overdue: false, has_unpaid_balance: closeoutChanged,
+                        },
+                    };
+                    report.can_archive = !closeoutChanged;
+                    report.blockers = closeoutChanged ? ['Record payment or reviewed credits for every unpaid invoice.'] : [];
+                    report.snapshot_hash = closeoutChanged ? null : hash;
+                    report.reminders = { saved_schedules: 3, uncertain_sends: 0 };
+                }
+                result = report;
+            }
+            else if (method === 'reception.jobs.purchase.list' && purchaseCount) {
+                const job = jobs.find(j => j.job_id === args.job_id);
+                if (!job) return { error: { code: 'UNAVAILABLE', message: 'Job unavailable.' } };
+                const requests = Array.from({ length: purchaseCount }, (_, i): PurchaseRequest => ({
+                    id: 'purchase-' + (i + 1), job_id: job.job_id, job_label: job.quote_label, revision: 1,
+                    supplier: 'Supplier ' + (i + 1), supplier_email: 'supplier@example.test', approver_email: 'approver@example.test',
+                    description: 'Materials for the drawings', amount: ((i + 1) * 75).toFixed(2), currency: job.currency, needed_on: '2026-10-30',
+                    state: i === 0 ? 'waiting' : 'draft', quote_available: true,
+                    quote: { file_id: 'quote-' + i, filename: 'Quote.pdf', version_key: 'latest', version_saved_at: NOW, content_hash: hash, size_bytes: 100 },
+                }));
+                result = { requests };
             }
             else if (method === 'reception.jobs.archive' || method === 'reception.jobs.restore') {
                 if (args.job_id !== archive.job_id || args.expected_revision !== archive.revision || method.endsWith('.archive') && (args.expected_snapshot_hash !== hash || args.confirmed !== true))
                     return { error: { code: 'CONFLICT', message: 'Closeout changed. Recheck it before trying again.' } };
+                if (closeoutMode === 'stale' && method === 'reception.jobs.archive') {
+                    closeoutChanged = true;
+                    return { error: { code: 'resource_changed', message: 'This job changed. Recheck closeout before archiving.' } };
+                }
                 archive = { job_id: args.job_id, revision: archive.revision + 1, archived_at: method.endsWith('.archive') ? NOW : null, updated_at: NOW };
                 result = archive;
             }

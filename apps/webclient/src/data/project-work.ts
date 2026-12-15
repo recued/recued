@@ -1,15 +1,16 @@
-import type { WorkEntityGetRpcResponse, WorkEntity, ProjectWorkKind, WorkEntityProjectItem, WorkEntityProjectItemsRpcRequest, WorkEntityProjectItemsRpcResponse } from '@recued/contracts';
-import type { ProjectWorkSection } from '@recued/ui-shared/work-entity-page';
+import type { WorkEntityGetRpcResponse, WorkEntity, ProjectTimeView, ProjectWorkKind, WorkEntityProjectItem, WorkEntityProjectItemsRpcRequest, WorkEntityProjectItemsRpcResponse } from '@recued/contracts';
+import type { ProjectOverviewProps, ProjectWorkSection } from '@recued/ui-shared/work-entity-page';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { createProjectCommunication } from './project-communication.js';
 import type { ProjectWorkViewState } from './project-view-state.js';
 import { createProjectAttention } from './project-attention.js';
 import { createProjectTaskActions, type ProjectTaskActionDeps } from './project-task-actions.js';
+import type { ProjectTimeCaller } from './project-time-dialog.js';
 
 export type ProjectItemsCaller = (args: WorkEntityProjectItemsRpcRequest) => Promise<WorkEntityProjectItemsRpcResponse>;
 
 /** One overview owns its reads, including while a child editor is open. */
-export const createProjectWork = (project: Extract<WorkEntity, { _kind: 'project' }>, caller: ProjectItemsCaller | undefined, changed: () => void, taskDeps?: ProjectTaskActionDeps, attentionDeps?: Omit<Parameters<typeof createProjectAttention>[0], 'project' | 'adopt' | 'changed'>, communicationDeps?: Omit<Parameters<typeof createProjectCommunication>[0], 'project' | 'summary' | 'changed'>) => {
+export const createProjectWork = (project: Extract<WorkEntity, { _kind: 'project' }>, caller: ProjectItemsCaller | undefined, changed: () => void, taskDeps?: ProjectTaskActionDeps, attentionDeps?: Omit<Parameters<typeof createProjectAttention>[0], 'project' | 'adopt' | 'changed'>, communicationDeps?: Omit<Parameters<typeof createProjectCommunication>[0], 'project' | 'summary' | 'changed'>, time?: { read: ProjectTimeCaller; available: () => boolean }) => {
   const sections: Record<ProjectWorkKind, ProjectWorkSection> = {
     task: { items: [], loading: false }, note: { items: [], loading: false }, commitment: { items: [], loading: false },
   };
@@ -22,6 +23,41 @@ export const createProjectWork = (project: Extract<WorkEntity, { _kind: 'project
   let taskCompletion: 'all' | 'open' | 'completed' = 'all';
   let currentProject = project;
   let disposed = false;
+  let timeBudget: ProjectOverviewProps['time_budget'];
+  let timeRead = 0;
+  const adoptTimeBudget = ({ total_minutes, current_assignment_minutes, forecast }: ProjectTimeView): void => {
+    if (disposed) return;
+    if (!Number.isFinite(total_minutes) || total_minutes < 0
+      || current_assignment_minutes !== undefined && (!Number.isFinite(current_assignment_minutes) || current_assignment_minutes < 0)) {
+      throw new Error('Could not confirm the logged time for this project.');
+    }
+    timeRead++;
+    timeBudget = { loading: false, totals: { total_minutes, current_assignment_minutes, forecast } };
+    changed();
+  };
+  const refreshTimeBudget = async (): Promise<void> => {
+    const sequence = ++timeRead;
+    if (disposed || !time?.available() || currentProject.time_budget_minutes === undefined) {
+      timeBudget = undefined;
+      return;
+    }
+    const current = () => !disposed && sequence === timeRead;
+    timeBudget = { loading: true };
+    changed();
+    try {
+      const result = await time.read({
+        project_id: currentProject.id, project_created_at: currentProject.created_at, scope: 'lifetime',
+      });
+      if (current()) adoptTimeBudget(result);
+      return;
+    } catch (cause) {
+      if (!current()) return;
+      const error = classifyRpcError(cause);
+      timeBudget = { loading: false, error: error.code === 'records_query_budget'
+        ? 'Open Logged time to review a shorter date range.' : error.copy };
+    }
+    changed();
+  };
   const attention = attentionDeps ? createProjectAttention({ ...attentionDeps, project: () => currentProject, adopt: value => { currentProject = value; }, changed }) : undefined;
   const communication = communicationDeps ? createProjectCommunication({ ...communicationDeps, changed, project: () => currentProject,
     ...(attention ? { summary: async () => {
@@ -105,10 +141,11 @@ export const createProjectWork = (project: Extract<WorkEntity, { _kind: 'project
       sections.task.items = sections.task.items.map(item => item.id === task.id
         ? { ...item, done: task.done, pending_write: false, due_at: task.due_at } : item)
         .filter(item => taskCompletion === 'all' || item.done === (taskCompletion === 'completed'));
-      await Promise.all([load('task', true), attention?.refresh()]);
+      await Promise.all([load('task', true), attention?.refresh(), refreshTimeBudget()]);
     },
   });
   return { get project() { return currentProject; }, set project(value: typeof project) { currentProject = value; },
+    get timeBudget() { return timeBudget; }, refreshTimeBudget, adoptTimeBudget,
     taskActions, attention, communication, freshness: undefined as WorkEntityGetRpcResponse['source_freshness'], sections, load,
     viewState(): ProjectWorkViewState { const state = attention?.view(); return { query, draft: draftQuery, error: searchError, workSection, tasks: taskCompletion, commitments: commitmentStatus,
       loaded: { task: sections.task.items.length, note: sections.note.items.length, commitment: sections.commitment.items.length },
@@ -119,7 +156,8 @@ export const createProjectWork = (project: Extract<WorkEntity, { _kind: 'project
       workSection = state.workSection ?? 'task';
       for (const kind of ['task', 'note', 'commitment'] as const) loadedGoals[kind] = Math.max(10, Math.min(500, state.loaded[kind]));
       return Promise.all([load('task', true), load('note', true), load('commitment', true),
-        state.attention ? attention?.restore(state.attention.scope, state.attention.loaded) : attention?.refresh()]).then(() => {});
+        state.attention ? attention?.restore(state.attention.scope, state.attention.loaded) : attention?.refresh(),
+        refreshTimeBudget()]).then(() => {});
     },
     retry: (kind: ProjectWorkKind) => load(kind, !sections[kind].retry_append),
     get workSection() { return workSection; },

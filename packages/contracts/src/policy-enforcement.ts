@@ -30,6 +30,7 @@ import type {
   OwnerOverridePolicy,
 } from './ingredient-catalog.js';
 import type { PreflightOverrideOffer } from './preflight-signal.js';
+import type { GridDecision } from './ai-automation-grid.js';
 
 /** Kernel slugs whose dispatch scope is the `data.form_response` collection.
  *  Underscore, not the hyphen the generic leading-segment rule would produce.
@@ -116,6 +117,16 @@ export const ADMISSION_DENY_CODES = [
    *  ⚠ Distinct from `server_paused` too: that is a whole-server condition that
    *  clears on its own. This is a durable, per-peer, per-recipe DECISION. */
   'peer_admission_refused',
+  /** D-410 slice 1a — inside an AI automation, its grid's cell for this action is Not allowed: the AI never
+   *  does it there (§4). The owner's setting, not the contract or the op, refused it. */
+  'ai_automation_not_allowed',
+  /** D-410 slice 1a — an AI automation's action while Pause AI (D-132) or the automation's own pause holds it
+   *  (§5, §15.3). The server pause keeps `server_paused`. */
+  'ai_automation_paused',
+  /** D-410 slice 4a — an AI automation's action, more than a look or a draft, in a case handed over to the owner
+   *  (ruling 15, §7.1): the owner holds the case until they hand it back. ⛔ Not `ai_automation_paused`: nothing holds
+   *  the automation, which goes on in its other cases, and the owner ends it from the case, not from a pause switch. */
+  'ai_automation_case_held',
 ] as const;
 
 /** String-literal union derived from `ADMISSION_DENY_CODES`. */
@@ -154,6 +165,8 @@ export type AdmissionDecision =
       readonly verdict: 'admit';
       /** Present on op-risk decisions; absent on structural access admits. */
       readonly authorization_provenance?: AuthorizationProvenance;
+      /** D-410 slice 1a — inside an AI automation, the grid decision that admitted it (§8). */
+      readonly grid?: GridDecision;
     }
   | {
       readonly verdict: 'deny';
@@ -161,6 +174,8 @@ export type AdmissionDecision =
       readonly detail: string;
       /** Present when an op-risk resolver, rather than an access fence, denied. */
       readonly authorization_provenance?: AuthorizationProvenance;
+      /** D-410 slice 1a — inside an AI automation, the grid decision that refused it. */
+      readonly grid?: GridDecision;
     }
   | {
       readonly verdict: 'ask';
@@ -168,6 +183,8 @@ export type AdmissionDecision =
       readonly detail: string;
       /** D-209 §1.7 — load-bearing input to grant and quality handling. */
       readonly authorization_provenance: AuthorizationProvenance;
+      /** D-410 slice 1a — inside an AI automation, the grid decision that asked. */
+      readonly grid?: GridDecision;
       /** D-211 — the exact simple-form owner ruling that produced this ask.
        * Carried only so the quality-gate authorization recompute applies the
        * same standing ruling and cannot skip an owner-authored `always`. */

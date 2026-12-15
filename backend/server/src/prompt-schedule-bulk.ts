@@ -45,7 +45,8 @@ export const createPromptScheduleBulk=(deps:{db:Database.Database;now():number;g
   const unlocked=async()=>{if(deps.getKey&&!await deps.getKey())throw Error('Chat vault is locked.');};
   const review=(saved:PromptSchedule,a:PromptScheduleBulkAction):PromptScheduleBulkReviewItem=>{
     const base={schedule_id:saved.schedule_id,schedule:saved};
-    if(saved.managed_by!==undefined)return {schedule_id:saved.schedule_id,status:'unavailable',message:'This prompt is managed in the Agenda.'};
+    if(saved.managed_by!==undefined)return {schedule_id:saved.schedule_id,status:'unavailable',message:'This prompt belongs to your daily or weekly stream. Its AI suggestions are changed in the stream\'s settings on Today.'};
+    if (saved.calendar_follow_up) return { schedule_id: saved.schedule_id, status: 'unavailable', message: 'Open this event follow-up to manage its timing.' };
     const clock=db.prepare('SELECT revision,enabled,next_run_at,payload FROM chat_prompt_schedules WHERE schedule_id=?').get(saved.schedule_id) as {revision:number;enabled:number;next_run_at:number|null;payload:string}|undefined;
     if(!clock||clock.revision!==saved.revision||clock.enabled!==Number(saved.enabled))return changed();
     const work=db.prepare(promptBulkWorkSql).all({session_id:saved.session_id,schedule_id:saved.schedule_id,revision:saved.revision}) as Array<{status:string|null}>;

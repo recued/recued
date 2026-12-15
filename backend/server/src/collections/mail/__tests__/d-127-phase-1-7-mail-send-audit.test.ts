@@ -165,7 +165,7 @@ const newHarness = (hooks: StubSendHooks = {}): Harness => {
   const stub = makeStubProvider('work', hooks);
   const audit = mkAuditLog();
   const config: MailCollectionConfig = {
-    backfill_days: 30, retention_days: 365, quota_bytes: BIG_QUOTA,
+    backfill_days: 30,
   };
   const collection = createMailCollection({
     db, blobs, gate, bus, slug: 'work',

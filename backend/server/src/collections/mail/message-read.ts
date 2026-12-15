@@ -7,6 +7,7 @@ import { materializeMailBody } from '../../mail-body-read-handler.js';
 import type { BlobStore } from '../../storage/blob-store.js';
 import type { MailCollection } from './mail-collection.js';
 import { readMailMessageState } from './message-state.js';
+import { mailConversationThreadId } from './conversation-read.js';
 
 export interface MailMessageReadDeps {
   getCollection(slug: string): (Pick<MailCollection, 'get' | 'accountEmail'> & Partial<Pick<MailCollection, 'findReplyOriginal'>> & {
@@ -42,7 +43,7 @@ const getMailMessageByRecord = async (deps: MailMessageReadDeps, input: MailMess
   const expected = input.expected_reminder_ref === undefined ? undefined : readReminderMailReference(input.expected_reminder_ref);
   if (input.expected_reminder_ref !== undefined && !expected)
     throw new RpcError('invalid_args', 'Choose a valid saved email reference.', 400);
-  const scope = input.conversation;
+  const scope = input.conversation, single = scope?.single_message;
   if (scope !== undefined && (!scope || scope.thread_id !== null && (typeof scope.thread_id !== 'string' || !scope.thread_id || scope.thread_id.length > 4096)
     || typeof scope.incarnation !== 'string' || !scope.incarnation || scope.incarnation.length > 256)) {
     throw new RpcError('invalid_args', 'A valid conversation identity is required.', 400);
@@ -57,7 +58,8 @@ const getMailMessageByRecord = async (deps: MailMessageReadDeps, input: MailMess
     if (!scope) return;
     const current = collection.get(input.record_id);
     if (deps.getCollection(input.slug) !== collection || !current || current.source_id !== sourceId
-      || (typeof current.hot_fields.thread_id === 'string' && current.hot_fields.thread_id.trim() ? current.hot_fields.thread_id : null) !== scope.thread_id || deps.getIncarnation?.(input.slug) !== scope.incarnation) {
+      || (single && (scope.thread_id !== null || current.source_id !== single.source_id || current.received_at !== single.received_at))
+      || mailConversationThreadId(current) !== scope.thread_id || deps.getIncarnation?.(input.slug) !== scope.incarnation) {
       throw new RpcError('resource_changed', 'This conversation or mailbox changed. Refresh the conversation.', 409);
     }
   };

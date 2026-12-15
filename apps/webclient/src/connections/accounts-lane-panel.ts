@@ -35,12 +35,21 @@ import {
   type CollectionInstanceRow,
   type MailOAuthProvider,
   type CalendarOAuthAdapter,
+  type CalendarFeedPreview,
   type OAuthAppConfigSnapshot,
   type OAuthAppIssuer,
   type SetOAuthAppConfigArgs,
   type ConnectionView,
   type MailSyncStatus,
+  type MailboxSyncWatch,
+  type MailboxSyncWatchSetRequest,
+  type MailFirstRead,
+  type MailFirstReadSetRequest,
+  type MailHistory,
+  type MailHistorySetRequest,
+  type MailHistoryStart,
   type CloudFileSource,
+  type MailCheckerPinMailbox,
 } from '@recued/contracts';
 import {
   canSubmitAccountForm,
@@ -51,6 +60,7 @@ import {
   initialAccountsPanelState,
   isOAuthAccountTransport,
   seedAccountFormValues,
+  mailHistoryFromChoice,
   validateAccountForm,
   wireFocusTrap,
   type AccountFormValues,
@@ -77,6 +87,7 @@ import {
   type FoundationalOAuthTerminalState,
 } from './foundational-oauth-continuity.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { openFolderPathDialog, type FolderPathCallers } from './folder-path-dialog.js';
 import { focusListTarget, readListScroll, restoreListScroll, type ListScrollPosition } from '../shell/list-preview-continuity.js';
 
 const ACCOUNT_WORKSPACE_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
@@ -94,6 +105,7 @@ export interface MailAccountListRow {
   auth_state: CollectionInstanceRow['auth_state'];
   last_synced_at: number | null;
   sync_status?: MailSyncStatus;
+  sync_watch?: MailboxSyncWatch;
   send_capable: boolean;
   account_email: string;
   managed_connection_name?: string;
@@ -101,6 +113,15 @@ export interface MailAccountListRow {
 }
 
 export interface MailLaneCallers {
+  setSyncWatch?: (args: MailboxSyncWatchSetRequest) => Promise<MailboxSyncWatch>;
+  /** D-413 slice 2 — pause or resume a mailbox's first read. */
+  setFirstReadPaused?: (args: MailFirstReadSetRequest) => Promise<{ first_read: MailFirstRead | null }>;
+  /** D-413 slice 3 — move a mailbox's start further back: its older mail comes in. */
+  setHistory?: (args: MailHistorySetRequest) => Promise<{ history: MailHistory }>;
+  /** D-410 ruling 28 — each IMAP mailbox's sender check, read beside the list. */
+  checkerPins?: () => Promise<{ readonly mailboxes: readonly MailCheckerPinMailbox[] }>;
+  /** D-410 ruling 28 — start an IMAP mailbox's pin (a code to send it), or forget it. */
+  setCheckerPin?: (args: { readonly slug: string; readonly start?: true; readonly forget?: true }) => Promise<MailCheckerPinMailbox>;
   updateCredentials?: AccountPasswordRepair;
   list: () => Promise<{ instances: ReadonlyArray<MailAccountListRow> }>;
   enrollImap: (args: Record<string, unknown>) => Promise<{ slug: string; send_capable: boolean }>;
@@ -109,7 +130,8 @@ export interface MailLaneCallers {
    *  redirect_uri. Optional so older mounts without it still type. */
   enrollOAuth?: (args: {
     provider: MailOAuthProvider;
-    backfill_days?: number;
+    /** D-413 slice 3 — where the mailbox's history starts, from the setup's choice. */
+    history_from?: MailHistoryStart;
     account_slug: string;
     code: string;
     redirect_uri: string;
@@ -118,7 +140,7 @@ export interface MailLaneCallers {
   }) => Promise<{ ok: true; account_key_prefix: string }>;
   enrollManagedOAuth?: (args: {
     provider: MailOAuthProvider;
-    backfill_days?: number;
+    history_from?: MailHistoryStart;
     account_slug: string;
     connection_name: string;
     send_enabled: boolean;
@@ -156,7 +178,9 @@ const defaultAccountsOAuthEnv = (): AccountsOAuthEnv => ({
 
 export interface CalendarLaneCallers {
   updateCredentials?: AccountPasswordRepair;
-  list: () => Promise<{ instances: ReadonlyArray<CollectionInstanceRow> }>;
+  list: () => Promise<{ instances: ReadonlyArray<CollectionInstanceRow>; feed_subscriptions_supported?: true }>;
+  previewFeed?: (args: { url: string }) => Promise<CalendarFeedPreview>;
+  enrollFeed?: (args: { slug: string; url: string }) => Promise<{ slug: string }>;
   delete: (args: { slug: string }) => Promise<{ ok: true }>;
   resync?: (args: { slug: string }) => Promise<unknown>;
   reauth?: (args: { slug: string }) => Promise<unknown>;
@@ -187,6 +211,7 @@ export interface CalendarLaneCallers {
 }
 
 export interface FileLaneCallers {
+  folderPath?: FolderPathCallers;
   /** `collection.listInstances` filtered to `{ type: 'file' }`. */
   list: () => Promise<{ instances: ReadonlyArray<CollectionInstanceRow> }>;
   enroll: (args: Record<string, unknown>) => Promise<{
@@ -313,6 +338,8 @@ type AccountsAction =
   | 'accounts-pick-provider'
   | 'accounts-back-to-list'
   | 'accounts-submit-form'
+  | 'accounts-preview-calendar-feed'
+  | 'accounts-subscribe-calendar-feed'
   | 'accounts-oauth-connect'
   | 'accounts-open-managed-connection'
   | 'accounts-manage-saved-apps'
@@ -338,12 +365,18 @@ type AccountsAction =
   | 'accounts-delete-cancel'
   | 'accounts-delete-confirm'
   | 'accounts-resync'
+  | 'accounts-folder-path'
+  | 'accounts-sync-watch'
+  | 'accounts-first-read'
+  | 'accounts-history-set'
+  | 'accounts-checker-pin-start'
+  | 'accounts-checker-pin-forget'
+  | 'accounts-checker-pin-refresh'
   | 'accounts-reauth';
 
-// Matches whichever primary button the form rendered (field-submit OR the
-// OAuth connect button) — a form has exactly one.
+// Each form renders one primary action, including during feed review.
 const SUBMIT_SELECTOR =
-  '[data-action="accounts-submit-form"],[data-action="accounts-oauth-connect"]';
+  '[data-action="accounts-submit-form"],[data-action="accounts-oauth-connect"],[data-calendar-feed-submit]';
 
 const errMessage = (err: unknown): string =>
   humanizeRpcError(err);
@@ -397,6 +430,11 @@ export const mountAccountsLanePanel = (
     state.detailSlug = opts.initialDetailSlug;
   }
   let disposed = false;
+  let folderPathDialog: AbortController | undefined;
+  const closeFolderPathDialog = () => {
+    folderPathDialog?.abort();
+    folderPathDialog = undefined;
+  };
   const passwordPanel = createAccountPasswordPanel({ host, changed: async () => { await doRefresh(false, true); opts.onAuthenticationChanged?.(); },
     closed: slug => {
       for (const control of host.querySelectorAll?.<HTMLElement>('[data-action="accounts-update-credentials"]') ?? []) {
@@ -517,7 +555,10 @@ export const mountAccountsLanePanel = (
     } | null;
     /** The active element lived inside the post-connect card. */
     inConnectionSuccess: boolean;
+    /** The credential editor's heading or one of its own buttons, as a selector (`passwordTargetOf`). */
+    passwordTarget: string | null;
     inDetailHeading: boolean;
+    inCalendarFeedPreviewHeading: boolean;
   }
 
   const copyDataset = (
@@ -528,6 +569,14 @@ export const mountAccountsLanePanel = (
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     );
+
+  /** The credential editor's heading or own button the focus is on, as a selector, or null. */
+  const passwordTargetOf = (active: HTMLElement): string | null => {
+    if (active.hasAttribute?.('data-account-password-heading') === true) return '[data-account-password-heading]';
+    const button = active.closest('[data-account-password-action]') as HTMLElement | null;
+    const action = button?.getAttribute?.('data-account-password-action');
+    return typeof action === 'string' && /^[a-z_-]+$/u.test(action) ? `[data-account-password-action="${action}"]` : null;
+  };
 
   const capturePanelFocus = (): PanelFocusSnapshot | null => {
     const active = doc.activeElement as HTMLElement | null | undefined;
@@ -542,6 +591,7 @@ export const mountAccountsLanePanel = (
       active.closest('[data-acct-field]')
       ?? active.closest('[data-oauth-cred-field]')
       ?? active.closest('[data-acct-filter]')
+      ?? active.closest('[data-acct-history]')
       ?? active.closest('[data-account-password-field]')
     ) as (HTMLElement & {
       selectionStart?: number | null;
@@ -564,7 +614,9 @@ export const mountAccountsLanePanel = (
         : { dataset: copyDataset(field), selection },
       inConnectionSuccess:
         active.closest('[data-accounts-connection-success]') !== null,
+      passwordTarget: passwordTargetOf(active),
       inDetailHeading: active.hasAttribute?.('data-accounts-detail-heading') === true,
+      inCalendarFeedPreviewHeading: active.hasAttribute?.('data-calendar-feed-preview-heading') === true,
     };
   };
 
@@ -648,9 +700,19 @@ export const mountAccountsLanePanel = (
         }
       }
     }
+    // The credential editor's heading, or one of its own buttons: each repaint draws the editor again, and neither has a
+    // delegated action or a field to find it by (found 2026-12-11: an IMAP mailbox's sender check, landing as the
+    // editor opened, left its heading unfocused).
+    if (snapshot.passwordTarget !== null) {
+      const target = host.querySelector?.<HTMLElement>(snapshot.passwordTarget);
+      if (target) {
+        target.focus?.({ preventScroll: true });
+        return;
+      }
+    }
     if (snapshot.field !== null) {
       const fields = host.querySelectorAll(
-        '[data-acct-field],[data-oauth-cred-field],[data-acct-filter],[data-account-password-field]',
+        '[data-acct-field],[data-oauth-cred-field],[data-acct-filter],[data-acct-history],[data-account-password-field]',
       );
       for (const candidate of Array.from(fields)) {
         const element = candidate as HTMLElement & {
@@ -678,6 +740,9 @@ export const mountAccountsLanePanel = (
     // A status transition can legitimately remove an action (for example the
     // unknown-state Retry button). Keep focus at the card, not on <body>.
     if (snapshot.inConnectionSuccess) focusConnectionSuccess(true);
+    if (snapshot.inCalendarFeedPreviewHeading) {
+      host.querySelector<HTMLElement>('[data-calendar-feed-preview-heading]')?.focus({ preventScroll: true });
+    }
     if (snapshot.inDetailHeading) {
       focusListTarget(host.querySelector<HTMLElement>('[data-accounts-detail-heading]')
         ?? host.querySelector<HTMLElement>('[data-action="accounts-back-to-list"]'));
@@ -713,6 +778,8 @@ export const mountAccountsLanePanel = (
       footerHost.appendChild(footer);
       if (footerFocus !== null && doc.activeElement !== footerFocus) footerFocus.focus?.({ preventScroll: true });
     }
+    // Keep feed confirmation in the Tab order when Safari skips native buttons.
+    for (const control of host.querySelectorAll?.<HTMLButtonElement>('[data-calendar-feed-controls] button') ?? []) control.tabIndex = 0;
     // Explicit tab stops keep Safari inside this modal even when the system
     // keyboard preference skips ordinary buttons in the native Tab order.
     if (state.deleteConfirm !== null) {
@@ -807,6 +874,9 @@ export const mountAccountsLanePanel = (
           passwordRepairAvailable: ['imap', 'smtp'].includes(m.adapter_type) && opts.mail?.updateCredentials !== undefined,
           lastSyncedAt: m.last_synced_at,
           ...(m.adapter_type !== 'smtp' && m.sync_status !== undefined ? { mailSync: m.sync_status } : {}),
+          ...(m.adapter_type !== 'smtp' && m.sync_watch && opts.mail?.setSyncWatch ? { mailSyncWatch: m.sync_watch } : {}),
+          ...(m.adapter_type !== 'smtp' && m.sync_status?.first_read && opts.mail?.setFirstReadPaused ? { firstReadPausable: true } : {}),
+          ...(m.adapter_type !== 'smtp' && m.sync_status?.history && opts.mail?.setHistory ? { historyMovable: true } : {}),
         };
       }
       const c = r as CollectionInstanceRow;
@@ -821,6 +891,8 @@ export const mountAccountsLanePanel = (
         authenticationSwitchAvailable: authenticationPanel !== undefined,
         oauthAppSwitchAvailable: oauthAppSwitchPanel !== undefined,
         passwordRepairAvailable: c.adapter_type === 'caldav' && opts.calendar?.updateCredentials !== undefined,
+        ...(lane === 'file' && c.adapter_type === 'fs' && c.file_folder_path_available && opts.file?.folderPath
+          ? { folderPathChangeAvailable: true } : {}),
         lastSyncedAt: c.last_synced_at,
       };
     });
@@ -982,7 +1054,20 @@ export const mountAccountsLanePanel = (
         const instances = local.status === 'fulfilled' ? local.value.instances : [];
         await configLoad;
         if (disposed || gen !== loadGeneration) return;
+        const shown = state.rows;
         state.rows = normalizeRows(lane, instances);
+        // D-410 ruling 28 — each IMAP mailbox's sender check is read after the list and never holds it: a read a server
+        // left unanswered held every mail page in loading (the e2e harness's, 2026-12-11). Its section keeps what it last
+        // showed until the read comes.
+        if (lane === 'mail') {
+          state.rows = withCheckerPins(state.rows, shown.flatMap((row) => (row.checkerPin !== undefined
+            ? [{ slug: row.slug, address: '', pin: row.checkerPin }] : [])));
+          void loadCheckerPins(gen);
+        }
+        if (lane === 'calendar' && local.status === 'fulfilled') {
+          state.calendarFeedSupported = !!(opts.calendar?.previewFeed && opts.calendar.enrollFeed
+            && 'feed_subscriptions_supported' in local.value && local.value.feed_subscriptions_supported === true);
+        }
         if (lane === 'file') {
           state.localFilesError = local.status === 'rejected' ? 'Local folders could not be loaded. Refresh the file sources to try again.' : undefined;
           state.cloudFilesError = cloud.status === 'rejected' ? 'Cloud file sources could not be loaded. Refresh the file sources to try again.' : undefined;
@@ -1035,11 +1120,13 @@ export const mountAccountsLanePanel = (
 
   // ── Add flow ──────────────────────────────────────────────────
   const openProvider = (provider: AccountProvider): void => {
+    if (provider.transport === 'calendar-feed' && !state.calendarFeedSupported) return;
     draftValues.clear(); handingOffSetup = false;
     clearConnectionSuccess();
     state.stage = 'form';
     state.providerId = provider.id;
     state.values = seedAccountFormValues(provider);
+    delete state.calendarFeedPreview;
     state.formError = null;
     // Seed the inline OAuth-app credential fields: pre-fill client_id from the
     // effective (stored/env) id so a configured app shows it; the secret is
@@ -1069,6 +1156,7 @@ export const mountAccountsLanePanel = (
     state.stage = 'provider-picker';
     state.providerId = null;
     state.values = {};
+    delete state.calendarFeedPreview;
     // Drop any typed OAuth secret when leaving a form for the picker.
     state.oauthCredValues = { client_id: '', client_secret: '' };
     state.formError = null;
@@ -1078,11 +1166,13 @@ export const mountAccountsLanePanel = (
   };
 
   const backToList = (notify = true): void => {
+    closeFolderPathDialog();
     const returnToAddTrigger = state.stage === 'provider-picker' || state.stage === 'form';
     const returnDetailSlug = state.stage === 'detail' ? state.detailSlug : null;
     state.stage = 'list';
     state.providerId = null;
     state.values = {};
+    delete state.calendarFeedPreview;
     // Don't let a typed OAuth client secret linger in mount state after the
     // user leaves the form without connecting.
     state.oauthCredValues = { client_id: '', client_secret: '' };
@@ -1101,7 +1191,10 @@ export const mountAccountsLanePanel = (
   };
 
   // ── Submit (enroll) ───────────────────────────────────────────
-  const submitForm = async (): Promise<void> => {
+  const feedSubmitHasFocus = () => doc.activeElement !== null
+    && doc.activeElement === host.querySelector('[data-calendar-feed-submit]');
+
+  const submitForm = async (feedStep?: 'preview' | 'subscribe'): Promise<void> => {
     if (submitInFlight || state.saving) return;
     const provider = activeProvider();
     if (provider === undefined) {
@@ -1109,16 +1202,21 @@ export const mountAccountsLanePanel = (
       render();
       return;
     }
+    const nextFeedStep = provider.transport === 'calendar-feed'
+      ? (state.calendarFeedPreview ? 'subscribe' : 'preview') : undefined;
+    if (feedStep !== nextFeedStep) return;
     const invalid = validateAccountForm(provider, state.values);
     if (invalid !== null) {
       state.formError = invalid;
       render();
       return;
     }
+    if (feedStep !== undefined) host.querySelector<HTMLElement>('[data-calendar-feed-submit]')?.focus({ preventScroll: true });
     const payload = provider.project(state.values);
     submitInFlight = true;
     state.saving = true;
     state.formError = null;
+    delete state.calendarFeedNameConflict;
     // The busy primary is aria-disabled (the guard above owns re-entrancy), so
     // it can remain the keyboard anchor across this full-form replacement.
     render(true);
@@ -1131,7 +1229,7 @@ export const mountAccountsLanePanel = (
         if (provider.transport === 'mail-oauth') {
           if (!opts.mail?.enrollManagedOAuth) throw new Error('Managed OAuth is not available for Mail on this server.');
           enrolledSlug = (await opts.mail.enrollManagedOAuth({ provider: provider.id as MailOAuthProvider,
-            account_slug: name, connection_name: state.values.connection_name!, backfill_days: Number(state.values.backfill_days || '400'),
+            account_slug: name, connection_name: state.values.connection_name!, history_from: mailHistoryFromChoice(state.values.history, Date.now()),
             send_enabled: state.values.send_enabled === 'true', mutation_enabled: state.values.mutation_enabled === 'true' })).slug;
         } else {
           if (!opts.calendar?.enrollManagedOAuth) throw new Error('Managed OAuth is not available for Calendar on this server.');
@@ -1145,6 +1243,22 @@ export const mountAccountsLanePanel = (
       } else if (provider.transport === 'mail-smtp') {
         if (!opts.mail?.enrollSmtp) throw new Error('SMTP-only accounts are unavailable on this server.');
         enrolledSlug = (await opts.mail.enrollSmtp(payload)).slug;
+      } else if (provider.transport === 'calendar-feed') {
+        const calendar = opts.calendar;
+        if (!state.calendarFeedSupported || !calendar?.previewFeed || !calendar.enrollFeed)
+          throw new Error('Calendar feed subscriptions are unavailable on this server.');
+        const url = (state.values.url ?? '').trim();
+        if (feedStep === 'preview') {
+          const preview = await calendar.previewFeed({ url });
+          if (disposed) return;
+          const focusPreview = feedSubmitHasFocus();
+          state.calendarFeedPreview = preview;
+          state.saving = false;
+          render(true);
+          if (focusPreview) focusPanelElement('[data-calendar-feed-preview-heading]');
+          return;
+        }
+        enrolledSlug = (await calendar.enrollFeed({ url, slug: (state.values.name ?? '').trim() })).slug;
       } else if (provider.transport === 'calendar-caldav') {
         if (opts.calendar?.enrollBasic === undefined) {
           throw new Error('You cannot set up CalDAV here.');
@@ -1164,6 +1278,7 @@ export const mountAccountsLanePanel = (
       state.stage = 'list';
       state.providerId = null;
       state.values = {};
+      delete state.calendarFeedPreview;
       state.saving = false;
       state.detailSlug = null;
       firstSyncPollAttempts = 0;
@@ -1185,8 +1300,11 @@ export const mountAccountsLanePanel = (
         return;
       }
       state.formError = errMessage(err);
-      // The retry action has the same semantic identity as the busy action.
+      state.calendarFeedNameConflict = feedStep === 'subscribe' && err !== null && typeof err === 'object'
+        && 'code' in err && err.code === 'conflict';
+      const focusName = state.calendarFeedNameConflict && feedSubmitHasFocus();
       render(true);
+      if (focusName) focusPanelElement('[data-acct-field="name"]');
     } finally {
       submitInFlight = false;
     }
@@ -1252,7 +1370,7 @@ export const mountAccountsLanePanel = (
     const appClientId = state.oauthCredValues.client_id.trim() || oauthAppStatusForSelection(state.oauthAppConfig, oauthAppIssuerForProvider(p), appId)?.client_id || '';
     const slug = (state.values['name'] ?? '').trim();
     const sendEnabled = state.values['send_enabled'] === 'true';
-    const backfillDays = Number(state.values.backfill_days || '400');
+    const historyFrom = mailHistoryFromChoice(state.values.history, Date.now());
     // Microsoft ONLY — `graph` mail and calendar share one grant + one token
     // prefix, so one consent can serve both. The field is absent from the Gmail
     // form and the authorize builder ignores it there regardless.
@@ -1273,7 +1391,7 @@ export const mountAccountsLanePanel = (
         await opts.mail!.enrollOAuth!({
           provider: p,
           account_slug: slug,
-          backfill_days: backfillDays,
+          history_from: historyFrom,
           code: a.code,
           redirect_uri: a.redirect_uri,
           ...(appId ? { oauth_app_id: appId, oauth_client_id: appClientId } : {}),
@@ -1817,6 +1935,7 @@ export const mountAccountsLanePanel = (
 
   // ── Detail ────────────────────────────────────────────────────
   const openDetail = (slug: string, notify = true): void => {
+    closeFolderPathDialog();
     const fromAccountWorkspace = !!workspaceRoster();
     clearConnectionSuccess();
     state.stage = 'detail';
@@ -1867,7 +1986,7 @@ export const mountAccountsLanePanel = (
   };
 
   const runRowAction = async (
-    op: 'delete' | 'resync' | 'reauth',
+    op: 'delete' | 'resync' | 'reauth' | 'sync-watch' | 'first-read' | 'history',
     slug: string,
     call: () => Promise<unknown>,
     afterSuccess: 'reload-list' | 'reload-stay',
@@ -1984,6 +2103,20 @@ export const mountAccountsLanePanel = (
     void runRowAction('resync', slug, call, 'reload-stay');
   };
 
+  const changeFolderPath = async (slug: string): Promise<void> => {
+    const row = state.rows.find(item => item.slug === slug);
+    const callers = opts.file?.folderPath;
+    if (disposed || folderPathDialog || state.lane !== 'file' || state.stage !== 'detail' || state.detailSlug !== slug
+      || !row?.folderPathChangeAvailable || !callers || state.rowBusy.has(rowBusyKey('resync', slug))
+      || state.rowBusy.has(rowBusyKey('delete', slug))) return;
+    const controller = new AbortController();
+    folderPathDialog = controller;
+    const result = await openFolderPathDialog(doc, slug, callers, controller.signal);
+    if (folderPathDialog !== controller) return;
+    folderPathDialog = undefined;
+    if (result && !disposed) await doRefresh(false, true);
+  };
+
   const openAuthenticationManagement = async (slug: string): Promise<void> => {
     const row = state.rows.find(r => r.slug === slug);
     if (!row || state.stage !== 'detail' || state.saving || authenticationPanel?.busy() || oauthAppSwitchPanel?.busy() || bulkAppSwitchPanel?.busy()
@@ -2088,6 +2221,8 @@ export const mountAccountsLanePanel = (
     'accounts-submit-form': () => {
       void submitForm();
     },
+    'accounts-preview-calendar-feed': () => { void submitForm('preview'); },
+    'accounts-subscribe-calendar-feed': () => { void submitForm('subscribe'); },
     'accounts-oauth-connect': () => {
       driveOAuth();
     },
@@ -2245,10 +2380,118 @@ export const mountAccountsLanePanel = (
       if (dataset.slug === undefined) return;
       resyncAccount(dataset.slug);
     },
+    'accounts-folder-path': (dataset) => {
+      if (dataset.slug) void changeFolderPath(dataset.slug);
+    },
+    'accounts-sync-watch': (dataset) => {
+      const setWatch = opts.mail?.setSyncWatch;
+      if (!setWatch || state.lane !== 'mail' || !dataset.slug || state.detailSlug !== dataset.slug) return;
+      const slug = dataset.slug;
+      const watch = state.rows.find(row => row.slug === slug)?.mailSyncWatch;
+      if (!watch) return;
+      void runRowAction('sync-watch', slug, () => setWatch({ slug, incarnation: watch.incarnation, enabled: !watch.enabled }), 'reload-stay');
+    },
+    'accounts-first-read': (dataset) => {
+      // D-413 slice 2 — pause or resume the mailbox's first read, then show it as it now stands.
+      const setPaused = opts.mail?.setFirstReadPaused;
+      if (!setPaused || state.lane !== 'mail' || !dataset.slug || state.detailSlug !== dataset.slug) return;
+      const slug = dataset.slug;
+      const read = state.rows.find(row => row.slug === slug)?.mailSync?.first_read;
+      if (!read) return;
+      void runRowAction('first-read', slug, () => setPaused({ slug, paused: !read.paused }), 'reload-stay');
+    },
+    'accounts-history-set': (dataset) => {
+      // D-413 slice 3 — bring in older mail: the mailbox's start moves back to the year setting chosen on its page.
+      const setHistory = opts.mail?.setHistory;
+      const slug = dataset.slug;
+      const choice = state.historyChoice;
+      if (!setHistory || state.lane !== 'mail' || !slug || state.detailSlug !== slug || choice?.slug !== slug) return;
+      void runRowAction('history', slug, async () => {
+        await setHistory({ slug, history_from: mailHistoryFromChoice(choice.value, Date.now()) });
+        state.historyChoice = undefined;
+      }, 'reload-stay');
+    },
+    'accounts-checker-pin-start': (dataset) => { checkerPinAction(dataset.slug, 'start'); },
+    'accounts-checker-pin-forget': (dataset) => { checkerPinAction(dataset.slug, 'forget'); },
+    'accounts-checker-pin-refresh': (dataset) => { checkerPinAction(dataset.slug, 'refresh'); },
     'accounts-reauth': (dataset) => {
       if (dataset.slug === undefined) return;
       openAuthenticationManagement(dataset.slug);
     },
+  };
+
+  /** D-410 ruling 28 — on an IMAP mailbox's page: start its pin (a code to send it), forget it, or read it again once the
+   *  code's email may have come; then show it as it now stands. Only its own section changes: the list is not read
+   *  again. */
+  function checkerPinAction(slug: string | undefined, act: 'start' | 'forget' | 'refresh'): void {
+    const set = opts.mail?.setCheckerPin;
+    const read = opts.mail?.checkerPins;
+    if (!set || !read || state.lane !== 'mail' || !slug || state.detailSlug !== slug) return;
+    if (state.rows.find((row) => row.slug === slug)?.checkerPin === undefined) return;
+    if (state.rowBusy.has(rowBusyKey('checker-pin', slug))) return;
+    setRowBusy('checker-pin', slug, true);
+    setRowError(slug, null);
+    render(true);
+    void (async () => {
+      try {
+        const mailboxes = act === 'refresh' ? (await read()).mailboxes
+          : [await set(act === 'start' ? { slug, start: true } : { slug, forget: true })];
+        if (disposed) return;
+        state.rows = withCheckerPins(state.rows, mailboxes);
+      } catch (err) {
+        if (disposed) return;
+        setRowError(slug, errMessage(err));
+      } finally {
+        if (!disposed) {
+          const active = doc?.activeElement as HTMLElement | null | undefined;
+          const focusedHere = typeof active?.closest === 'function' && active.closest('[data-accounts-checker-pin]') !== null;
+          setRowBusy('checker-pin', slug, false);
+          render(true);
+          // Its button gives way to the next state's (Pin it → Check again), so focus restored by the button's own action
+          // finds none: keep it in the section, on its first action, rather than let it fall to the page.
+          const now = doc?.activeElement as HTMLElement | null | undefined;
+          if (focusedHere && !(typeof now?.closest === 'function' && now.closest('[data-accounts-checker-pin]') !== null)) {
+            host.querySelector?.<HTMLElement>('[data-accounts-checker-pin] [data-action]')?.focus?.({ preventScroll: true });
+          }
+        }
+      }
+    })();
+  }
+
+  /** D-410 ruling 28 — the rows with each IMAP mailbox's sender check as these name it; the rest as they are. */
+  function withCheckerPins(rows: readonly AccountRow[], mailboxes: readonly MailCheckerPinMailbox[]): AccountRow[] {
+    if (mailboxes.length === 0) return [...rows];
+    const pinOf = new Map(mailboxes.map((box) => [box.slug, box.pin]));
+    return rows.map((row) => {
+      const pin = row.adapterType === 'imap' ? pinOf.get(row.slug) : undefined;
+      return pin === undefined ? row : { ...row, checkerPin: pin };
+    });
+  }
+
+  /** D-410 ruling 28 — each IMAP mailbox's sender check, read after the list it is shown with, and merged in only while
+   *  that list still stands. One that cannot be read shows no section, never one that reads as not pinned. */
+  async function loadCheckerPins(gen: number): Promise<void> {
+    const read = opts.mail?.checkerPins;
+    if (read === undefined || !state.rows.some((row) => row.adapterType === 'imap')) return;
+    let mailboxes: readonly MailCheckerPinMailbox[];
+    try {
+      ({ mailboxes } = await read());
+    } catch {
+      return;
+    }
+    if (disposed || gen !== loadGeneration || state.lane !== 'mail') return;
+    const next = withCheckerPins(state.rows, mailboxes);
+    // Nothing changed (the pins it already showed): no repaint.
+    if (next.every((row, i) => JSON.stringify(row.checkerPin) === JSON.stringify(state.rows[i]?.checkerPin))) return;
+    state.rows = next;
+    render(true);
+  }
+
+  /** D-413 slice 3 — an older start chosen on a mailbox's page (ruling 6: no count first). */
+  const chooseOlderHistory = (slug: string, value: string): void => {
+    if (state.rowBusy.has(rowBusyKey('history', slug))) return;
+    state.historyChoice = value === '' ? undefined : { slug, value };
+    render(true);
   };
 
   // ── Field-edit delegation (`data-acct-field`) ─────────────────
@@ -2285,6 +2528,14 @@ export const mountAccountsLanePanel = (
       return;
     }
 
+    // D-413 slice 3 — the older start chosen on a mailbox's page.
+    const older = target.closest('[data-acct-history]') as FieldElement | null;
+    if (older?.dataset.acctHistory && host.contains(older)) {
+      if (event.type !== 'change') return;
+      chooseOlderHistory(older.dataset.acctHistory, older.value ?? '');
+      return;
+    }
+
     const filter = target.closest('[data-acct-filter]') as FieldElement | null;
     if (filter?.dataset.acctFilter && host.contains(filter)) {
       if ((filter.tagName === 'SELECT' ? 'change' : 'input') !== event.type) return;
@@ -2309,6 +2560,13 @@ export const mountAccountsLanePanel = (
       state.oauthCredValues = { client_id: app.client_id, client_secret: '' }; state.formError = null; render(true); return;
     }
     state.values = { ...state.values, [key]: el.value ?? '' };
+    if (key === 'url' && activeProvider()?.transport === 'calendar-feed' && state.calendarFeedPreview) {
+      delete state.calendarFeedPreview;
+      delete state.calendarFeedNameConflict;
+      state.formError = null;
+      render(true);
+      return;
+    }
     if (key === 'auth_method') {
       // Changing modes discards the write choices and any direct-app secret draft.
       state.oauthCredValues = { client_id: '', client_secret: '' };
@@ -2326,6 +2584,7 @@ export const mountAccountsLanePanel = (
       // First edit after a failed submit clears the stale error and re-enables
       // Submit without dropping the corrected field's focus or caret.
       state.formError = null;
+      delete state.calendarFeedNameConflict;
       render(true);
       return;
     }
@@ -2400,6 +2659,7 @@ export const mountAccountsLanePanel = (
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      closeFolderPathDialog();
       authenticationPanel?.dispose();
       passwordPanel.dispose();
       oauthHelp.dispose();

@@ -3,6 +3,9 @@
 const route = '[data-recued-reception-route]';
 const records = `${route} [data-recued-reception-records]`;
 const responses = `${route} [data-recued-reception-responses]`;
+const inbox = `${route} [data-recued-reception-inbox-workspace]`;
+const inboxRoute = `${route}:has([data-recued-reception-inbox-workspace])`;
+const review = `${route} [data-recued-reception-inbox-workspace="review"]`;
 
 export const RECEPTION_INBOX_RECORDS_WORKSPACE_STYLES = `
 ${route} .reception-route-title { font-size: var(--wc-font-title, 26px); }
@@ -25,6 +28,41 @@ ${route} .reception-inbox-row { border-radius: var(--wc-radius, 9px); box-shadow
 ${route} .reception-inbox-row[aria-selected="true"] { box-shadow: inset 3px 0 0 var(--accent); }
 ${route} .reception-inbox-row-title { font-size: 13px; }
 ${route} .reception-inbox-row-subtitle { font-size: 12px; line-height: 1.5; }
+
+${inboxRoute} .reception-route-subtitle { display: none; }
+${inboxRoute} .reception-route-header { margin-bottom: 10px; }
+${inboxRoute} [data-recued-reception-route-tabs] { margin-bottom: 12px; }
+${inbox} .reception-inbox-shell { overflow: clip; }
+${inbox} .reception-inbox-head { padding: 10px 12px; gap: 6px 12px; }
+${inbox} .reception-inbox-heading-group { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+${inbox} .reception-inbox-head .reception-inbox-toolbar { gap: 6px; }
+${inbox} .reception-inbox-head .reception-inbox-btn { padding-inline: 10px; }
+${inbox} [data-recued-reception-inbox-back] { display: none; }
+${inbox} .reception-inbox-decision-footer {
+  position: sticky;
+  inset-block-end: 0;
+  z-index: 1;
+  display: grid;
+  gap: 6px;
+  margin-block-start: 12px;
+  padding-block: 8px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+${inbox} .reception-inbox-decision-options { display: flex; flex-wrap: wrap; align-items: start; gap: 0 12px; }
+${inbox} .reception-inbox-decision-options details[open] { flex-basis: 100%; }
+${inbox} .reception-inbox-decision-options summary {
+  min-height: var(--wc-control-h, 40px);
+  padding: 10px 2px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+${inbox} .reception-inbox-decision-options summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+${inbox} .reception-inbox-decision-options .reception-inbox-reason { margin: 0 0 6px; }
+${inbox} .reception-inbox-decision-options .reception-inbox-btn { margin-block-end: 6px; }
+${inbox} .reception-inbox-decision-footer .reception-inbox-detail-actions { margin: 0; padding: 0; border: 0; }
 
 ${route} [data-recued-reception-records-section], ${records} .reception-records-shell { min-width: 0; gap: 16px; font-size: 13px; line-height: 1.5; }
 ${route} .reception-records-lenses { max-width: 100%; }
@@ -69,5 +107,20 @@ ${responses} .reception-responses-automation { gap: 16px; padding: 16px; border-
   ${records} .reception-records-answer, ${responses} .reception-responses-fields > div { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   ${responses} .reception-responses-meta { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   ${route} .reception-inbox-detail-actions { display: grid; grid-template-columns: minmax(0, 1fr); }
+}
+@media (min-width: 900px) {
+  ${inboxRoute} { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px 22px; }
+  ${inboxRoute} :is(.reception-route-header, [data-recued-reception-route-tabs]) { margin-bottom: 0; }
+  ${inboxRoute} > [data-recued-reception-route-content] { grid-column: 1 / -1; }
+}
+@media (max-width: 820px) {
+  ${inboxRoute}:has([data-recued-reception-inbox-workspace="review"]) > :is(.reception-route-header, [data-recued-reception-route-tabs]),
+  ${inbox}[data-recued-reception-inbox-workspace="queue"] .reception-inbox-detail,
+  ${review} :is(.reception-inbox-list, .reception-inbox-visitor-updates, .reception-inbox-heading-group),
+  ${review} .reception-inbox-head .reception-inbox-toolbar > :not([data-recued-reception-inbox-refresh]) { display: none; }
+  ${review} .reception-inbox-head .reception-inbox-toolbar { width: auto; }
+  ${review} [data-recued-reception-inbox-back] { display: inline-flex; align-items: center; }
+  ${inbox} .reception-inbox-head .reception-inbox-toolbar .reception-inbox-btn { flex: 0 1 auto; }
+  ${inbox} .reception-inbox-decision-footer .reception-inbox-detail-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 `;

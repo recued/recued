@@ -380,6 +380,10 @@ describe('GmailProvider sync outcomes and stale history recovery', () => {
           profileCalls++;
           return httpResponse(200, { historyId: 'fresh-900', emailAddress: 'me@example.com' });
         }
+        // D-413 slice 1 — a recovery lists the mailbox's labels, then compares.
+        if (url.endsWith('/labels')) {
+          return httpResponse(200, { labels: [] });
+        }
         if (url.includes('/messages?')) {
           return httpResponse(200, { messages: [] });
         }
@@ -397,8 +401,8 @@ describe('GmailProvider sync outcomes and stale history recovery', () => {
       at: NOW,
     }]);
     expect(h.store.data.get(GMAIL_HISTORY_KEY)).toBe('fresh-900');
-    // The refused read, then the recovery's catch-up from the boundary it captured, which runs after each page of
-    // the re-read, the last one included (2026-11-28, `catchUpHistory`).
+    // The refused read, then the recovery's catch-up from the boundary it captured, which runs once its year is
+    // listed and after each page it reads; an empty year has none (2026-11-28 `catchUpHistory`; D-413 slice 1).
     expect(historyCalls).toBe(2);
     expect(profileCalls).toBe(1);
 

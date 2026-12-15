@@ -28,7 +28,8 @@ const fixture = () => {
   const sends: Array<{ session_id: string; title: string; message: string; reply: ReminderMailReference }> = [];
   const answered = new Set<string>();
   const notify = vi.fn(async (..._args: unknown[]) => {});
-  const state = { quiet: false, paused: false, sendFails: false, revoked: false };
+  const state = { quiet: false, paused: false, sendFails: false, revoked: false, held: false };
+  const heldAsked: string[] = [];
   const owner = () => { if (state.revoked) throw new Error('This paired webclient was revoked.'); };
   const runtime = createMailThreadReplyPrepareRuntime({
     store,
@@ -42,6 +43,7 @@ const fixture = () => {
       return { turn_id: `turn-${String(sends.length)}` };
     },
     answered: async (_session, turnId) => answered.has(turnId),
+    threadHeld: (newest) => { heldAsked.push(newest.record_id); return state.held; },
     auditLog: { logActivity: async () => undefined },
     notifier: { notify: notify as never },
     canRun: () => !state.paused, isQuiet: () => state.quiet, now: () => clock,
@@ -52,7 +54,7 @@ const fixture = () => {
   const advance = (ms: number) => { clock += ms; };
   /** The last turn answered, and its alert sent. */
   const answer = async () => { answered.add(`turn-${String(sends.length)}`); await runtime.tick(); };
-  return { store, sends, notify, runtime, state, arrive, advance, answer };
+  return { store, sends, notify, runtime, state, arrive, advance, answer, heldAsked };
 };
 
 describe('D-408 slice 8 — an answer for each new reply', () => {
@@ -117,6 +119,26 @@ describe('D-408 slice 8 — an answer for each new reply', () => {
     await f.runtime.tick();
     expect(f.sends).toHaveLength(MAIL_THREAD_REPLY_PREPARE_DAILY_MAX + 1);
     expect(f.sends.at(-1)!.reply.record_id).toBe(`r${String(MAIL_THREAD_REPLY_PREPARE_DAILY_MAX + 1)}`);
+  });
+
+  it('D-410 slice 3 — passes over a burst an AI automation answers: no turn, none later, and the day keeps its count', async () => {
+    const f = fixture();
+    f.store.enable('chat-1', 'token-1');
+    f.state.held = true;
+    f.advance(MIN); f.arrive('r1'); f.advance(MIN); f.arrive('r2'); f.advance(MAIL_THREAD_REPLY_PREPARE_QUIET_MS);
+    await f.runtime.tick();
+    expect(f.heldAsked).toEqual(['r2']);
+    expect(f.sends).toEqual([]);
+    expect(f.store.state('chat-1').today).toBe(0);
+    // The automation's case closes: the burst it answered is not answered again.
+    f.state.held = false;
+    await f.runtime.tick();
+    expect(f.sends).toEqual([]);
+    // A reply after that is the Chat's again, and the first to count.
+    f.advance(MIN); f.arrive('r3'); f.advance(MAIL_THREAD_REPLY_PREPARE_QUIET_MS);
+    await f.runtime.tick();
+    expect(f.sends.map((send) => send.reply.record_id)).toEqual(['r3']);
+    expect(f.store.state('chat-1').today).toBe(1);
   });
 
   it('⛔ never retries a burst whose turn failed to start', async () => {

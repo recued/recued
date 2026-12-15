@@ -84,9 +84,14 @@ test('desktop Edit Commitment saves a new contact and cleared deadline and keeps
   } finally { f.dispose(); }
 });
 
-test('the desktop commitment reader restores the filtered list, evidence and focus after a related visit', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 900 });
-  const f = await boot(page, fixture => fixture.seedProjects(18), '#data/commitment');
+test('the short desktop commitment reader shows evidence and related work and restores focus after a related visit', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const statement = 'Send the revised proposal with the final launch schedule and signed pricing addendum';
+  const f = await boot(page, fixture => {
+    fixture.patch({ statement, due_status: 'overdue', promised_for_at: Date.parse('2026-11-19T23:00:00Z'),
+      monetary_value: { amount: '2875.00', currency: 'USD' } });
+    fixture.seedProjects(18);
+  }, '#data/commitment');
   try {
     const selected = page.locator('button[data-entity-id="promise-one"]');
     const other = page.locator('button[data-entity-id="promise-two"]');
@@ -94,20 +99,32 @@ test('the desktop commitment reader restores the filtered list, evidence and foc
     const direction = page.getByRole('combobox', { name: 'Who owes', exact: true });
     const status = page.getByRole('combobox', { name: 'Commitment status', exact: true });
     const search = page.getByRole('searchbox', { name: 'Search commitments', exact: true });
+    const filters = page.getByRole('button', { name: 'Commitment filters', exact: true });
     await expect(other).toBeVisible();
+    await filters.click();
     await source.selectOption('recued.commitment');
     await direction.selectOption('outbound');
     await status.selectOption('open');
     await search.fill('revised proposal');
     await expect(other).toHaveCount(0);
+    const searchBeforeRead = (await search.boundingBox())!;
     await selected.click();
-    const pane = page.getByRole('region', { name: 'Send the revised proposal', exact: true });
+    const pane = page.getByRole('region', { name: statement, exact: true });
     await expect(pane).toBeVisible();
     await expect(selected).toHaveAttribute('aria-current', 'true');
+    await expect(filters).toHaveAttribute('aria-expanded', 'false');
+    expect((await search.boundingBox())!.width).toBeCloseTo(searchBeforeRead.width, 0);
     const listBox = (await selected.boundingBox())!;
     expect(listBox.x + listBox.width).toBeLessThan((await pane.boundingBox())!.x);
     await expect(pane.locator('.work-entity-commitment-meta')).toContainText('Riley <team>');
     const evidence = pane.locator('[data-commitment-section="evidence"]');
+    for (const item of [pane.getByRole('heading', { name: statement, exact: true }),
+      pane.getByText('Overdue', { exact: true }), pane.getByText('Deadline', { exact: true }),
+      pane.getByRole('button', { name: 'Draft follow-up', exact: true }),
+      pane.getByRole('button', { name: 'Mark fulfilled', exact: true }),
+      evidence.locator('summary'), panel(page).locator('summary')]) {
+      await expect(item).toBeInViewport({ ratio: 1 });
+    }
     await evidence.locator('summary').click();
     await expand(page);
     const key = 'project:paged-14';
@@ -126,11 +143,14 @@ test('the desktop commitment reader restores the filtered list, evidence and foc
     await expect(evidence).toHaveAttribute('open', '');
     await expect(row(page, key).getByRole('region')).toBeVisible();
     await expect(search).toHaveValue('revised proposal');
+    await expect(filters).toHaveAccessibleDescription(/I owe.*Open.*Recued/);
+    await expect(selected).toHaveAttribute('aria-current', 'true');
+    await expect.poll(async () => Math.abs(await content.evaluate(el => el.scrollTop) - top)).toBeLessThan(3);
+    await pane.getByRole('button', { name: 'Close', exact: true }).press('Enter');
+    await expect(selected).toBeFocused();
     await expect(source).toHaveValue('recued.commitment');
     await expect(direction).toHaveValue('outbound');
     await expect(status).toHaveValue('open');
-    await expect(selected).toHaveAttribute('aria-current', 'true');
-    await expect.poll(async () => Math.abs(await content.evaluate(el => el.scrollTop) - top)).toBeLessThan(3);
     expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });

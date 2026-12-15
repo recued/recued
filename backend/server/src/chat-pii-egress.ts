@@ -61,10 +61,11 @@ import { packMailWorkEnvelopes } from './mail-work-egress-envelope.js';
  *  Spec: D-167 §"Runtime flow", §"Policy modes", §P5; D-160 §N.9.
  */
 
-import type { SurfaceTag } from '@recued/chat';
+import { surfaceMessengerVendor, type SurfaceTag } from '@recued/chat';
 import { piiEgress } from '@recued/gateway';
 import type { EntityPromptPart, Middleware, TurnContext, TurnResult } from '@recued/middleware';
 import {
+  BROWSER_DATA_REF,
   PII_ENTITY_MARKER_KEY,
   type ChatModelRoutingLayer,
   type LedgerKind,
@@ -80,6 +81,7 @@ import type {
 } from './chat-orchestrator.js';
 import { RECALL_WITHHELD_MESSAGE, type RecallResolver } from './chat-recall-index.js';
 import { CHAT_INDEX_FRAMING_MARK, chatIndexWords } from './chat-index-context.js';
+import { replaceEscapedCapturedLinkUrls } from './bridges/page-outline.js';
 import { projectToolDispatchCandidates } from './chat-pii-source.js';
 import type { CandidateContributor } from './chat-pii-candidate-contributor.js';
 import type { RecallJoinRef } from './chat-recall-search-tool.js';
@@ -109,9 +111,10 @@ export const CHAT_PII_RESTORED_TEXT_STATE_KEY = 'chat:pii_restored_text';
 /** The per-turn egress plan `pii-protect` DECIDES and writes to `ctx.state`.
  *  The wire seam (`wrapExecuteAiCallForPii`) + `pii-restore` read it. */
 export interface PiiEgressPlan {
-  /** `shouldAliasForEgress` result — false on external-egress surfaces
-   *  (a messenger an external app renders); the wrapper is then a faithful
-   *  pass-through and `pii-restore` no-ops. */
+  /** `shouldAliasForEgress` result — false on a surface this server does not
+   *  alias (none by default since D-412 slice 2: the app's chat and every
+   *  messenger chat are; an `ownsLlmEgress` may still say no); the wrapper is
+   *  then a faithful pass-through and `pii-restore` no-ops. */
   readonly active: boolean;
   /** The session-scoped alias ledger — reused across packets AND tool-loop
    *  rounds so the same real value renders as the same alias every time
@@ -436,9 +439,8 @@ export interface PiiEgressHookDeps {
    *  (inert until D-165's runtime `MetaField.privacy` source lands). */
   readonly resolver?: piiEgress.FieldPrivacyResolver;
   /** Whether Recued owns the LLM↔user boundary on this surface (D-163
-   *  `owns_llm_egress`). Defaults to `surface === 'chat'` — the chat
-   *  orchestrator owns egress; a messenger surface an external app renders
-   *  does not. */
+   *  `owns_llm_egress`). Defaults to the app's chat and every messenger chat
+   *  (D-412 slice 2, `defaultOwnsLlmEgress`). */
   readonly ownsLlmEgress?: (surface: SurfaceTag) => boolean;
   /** D-167 (recall path) — builds the contact recall RESOLVER (the whole-warehouse
    *  name/org automaton + a text-driven identifier resolver) the egress aliases a
@@ -466,8 +468,14 @@ export interface PiiEgressHookDeps {
   ) => Promise<void>;
 }
 
+/** D-412 slice 2 (the owner, 2026-12-01: "every turn") — the app's chat, and every messenger chat: Telegram, Slack,
+ *  Discord, and D-318's email door (`messenger-email`). On each, Recued builds the request, calls the model and writes
+ *  the reply it sends, so it owns the boundary D-167 aliases at; until this slice a messenger turn's model calls went
+ *  out with real values, and D-318's line that an email turn goes "through the chat's privacy layer like any turn" did
+ *  not hold. Every turn on one, whoever sent it: a household member's contracted turn too (restore is per request).
+ *  ⚠ Named, not "every surface": a surface kind added later is a decision, not a default. */
 const defaultOwnsLlmEgress = (surface: SurfaceTag): boolean =>
-  surface === 'chat';
+  surface === 'chat' || surfaceMessengerVendor(surface) !== null;
 
 /** D-167 (recall path) — wrap the raw contact-index builder in a per-turn memo.
  *  The PII egress plan is built ONCE per turn (by `pii-protect`) and reused
@@ -754,9 +762,10 @@ export const aliasEntityPayloadForEgress = (
  *  user did NOT explicitly request, so their ONLY egress safety is that alias
  *  pass — they are therefore contributed ONLY when aliasing is both ACTIVE AND
  *  EFFECTIVE:
- *    · INACTIVE plan — external-egress (e.g. a `messenger-*` surface where D-163
- *      `owns_llm_egress` makes `shouldAliasForEgress` false) or no plan (PII
- *      unwired): the alias no-ops, so the speculative pull is dropped.
+ *    · INACTIVE plan — a surface this server does not alias (an `ownsLlmEgress`
+ *      that says so; none by default since D-412 slice 2, which aliased every
+ *      `messenger-*` surface) or no plan (PII unwired): the alias no-ops, so the
+ *      speculative pull is dropped.
  *    · NOOP resolver — a plan wired with the default `noopFieldPrivacyResolver`
  *      (no canonical privacy tags injected — a partial composition) passes
  *      `active` yet `aliasEntityPayloadForEgress` returns the records UNCHANGED,
@@ -1307,6 +1316,35 @@ const carriesShapeToAlias = (packet: unknown): boolean => {
   return piiEgress.hasShapeToAlias(JSON.stringify(scanned));
 };
 
+/** Keep one alias for the browser address and its serialized HTML attribute.
+ *  Plain text and structured URL values continue to use their literal bytes. */
+const aliasBrowserHtmlLinks = (packet: Record<string, unknown>, plan: PiiEgressPlan): boolean => {
+  let changed = false;
+  for (const lane of ['prior_tool_calls', 'tool_results_since']) {
+    const calls = packet[lane];
+    if (!Array.isArray(calls)) continue;
+    for (const call of calls) {
+      if (call?.tier !== 2 || !['recued-core/read-web-element', 'kitchen/read-web-element'].includes(call.tool_name)
+        || call.result?.success !== true || call.result.recipe_id !== 'read-web-element'
+        || !Array.isArray(call.result.output?.render)) continue;
+      for (const row of call.result.output.render) {
+        const view = row?.type === 'json' ? row.data : undefined;
+        if (typeof view?.html !== 'string') continue;
+        const next = replaceEscapedCapturedLinkUrls(view.html, url => {
+          const { aliased, summary } = piiEgress.aliasArgsForEgress(plan.ledger, url);
+          if (!/^pii\.Url\d+$/u.test(aliased)) return;
+          plan.summary.value = mergeRedactionSummary(plan.summary.value, summary);
+          return aliased;
+        });
+        if (view.html === next) continue;
+        view.html = next;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+};
+
 /** D-167 N.10 (uniform boundary) — substring-scan the NON-recall data fields the
  *  identifier + `user_message` / `chat_tail` content pass does not already cover,
  *  so EVERY ledger-known value is aliased consistently wherever the model sees it.
@@ -1356,6 +1394,68 @@ const uniformContentScanDataFields = (
     }
   }
   if (aliasLedgerFieldInPlace(record, 'correction_context', plan)) changed = true;
+  if (aliasLedgerFieldInPlace(record, 'browser_json_draft', plan)) changed = true;
+  if (aliasLedgerFieldInPlace(record, 'browser_table_inputs', plan)) changed = true;
+  if (aliasExecutionCaseDerivedFieldInPlace(record, 'browser_source_ledger', plan, normalizedAliases)) changed = true;
+  // The focused recovery repeats an existing tool option. Scan its argument
+  // data and source evidence with the same ledger used for dispatch history.
+  const browserRecovery = record.browser_recovery;
+  if (browserRecovery && typeof browserRecovery === 'object' && !Array.isArray(browserRecovery)) {
+    const recovery = browserRecovery as Record<string, unknown>;
+    if (['captured_matches_needed', 'captured_matches_ready', 'scoped_decisions_needed', 'scoped_decisions_ready',
+      'scoped_sources_needed', 'scoped_sources_ready', 'scoped_verified_needed', 'scoped_verified_ready',
+      'scoped_reasons_needed', 'scoped_reasons_ready', 'scoped_form_needed', 'scoped_form_ready'].includes(String(recovery.state))) {
+      for (const field of ['keys', 'sources', 'unavailable']) {
+        if (aliasLedgerFieldInPlace(recovery, field, plan)) changed = true;
+      }
+    }
+    if (recovery.coverage && aliasLedgerFieldInPlace(recovery, 'coverage', plan)) changed = true;
+    if ((recovery.state === 'prepared_json_shape_mismatch' || recovery.state === 'literal_json_shape_mismatch') && recovery.named_groups) {
+      if (aliasLedgerFieldInPlace(recovery, 'named_groups', plan)) changed = true;
+      if (aliasLedgerFieldInPlace(recovery, 'groups', plan)) changed = true;
+    }
+    const next = recovery.next_call;
+    if (next && typeof next === 'object' && !Array.isArray(next)
+      && aliasExecutionCaseDerivedFieldInPlace(next as Record<string, unknown>, 'args', plan, normalizedAliases)) changed = true;
+  }
+  // The sitemap summary repeats addresses from retained browser evidence.
+  // Reuse that ledger and leave its source IDs, statuses and counts intact.
+  const browserReadContext = record.browser_context;
+  if (browserReadContext && typeof browserReadContext === 'object' && !Array.isArray(browserReadContext)) {
+    const { sitemap_traversal: traversal, pages } = browserReadContext as Record<string, unknown>;
+    if (traversal && typeof traversal === 'object' && !Array.isArray(traversal)) {
+      const evidence = traversal as Record<string, unknown>;
+      if (aliasLedgerFieldInPlace(evidence, 'index_url', plan)) changed = true;
+      if (Array.isArray(evidence.unverified_shard_examples)) for (const example of evidence.unverified_shard_examples) {
+        if (example && typeof example === 'object' && !Array.isArray(example)
+          && aliasLedgerFieldInPlace(example as Record<string, unknown>, 'url', plan)) changed = true;
+      }
+    }
+    // Native choices repeat labels and values from the browser read. Use the
+    // same aliases so choosing a presented value restores the original input.
+    if (Array.isArray(pages)) for (const page of pages) {
+      if (page && typeof page === 'object' && aliasLedgerFieldInPlace(page, 'json_row_input', plan)) changed = true;
+      if (page && typeof page === 'object' && aliasLedgerFieldInPlace(page, 'search_progress', plan)) changed = true;
+      if (page && typeof page === 'object' && aliasLedgerFieldInPlace(page, 'media_playback', plan)) changed = true;
+      const collections = page?.linked_collections;
+      if (collections && typeof collections === 'object'
+        && aliasLedgerFieldInPlace(collections, 'observations', plan)) changed = true;
+      const steps = page?.linked_read?.args?.steps;
+      if (Array.isArray(steps)) for (const step of steps) {
+        if (step?.do === 'read' && aliasLedgerFieldInPlace(step, 'url', plan)) changed = true;
+      }
+      const items = page?.interaction_targets?.items;
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (item && typeof item === 'object' && aliasLedgerFieldInPlace(item, 'choice_state', plan)) changed = true;
+        if (item && typeof item === 'object' && aliasLedgerFieldInPlace(item, 'href', plan)) changed = true;
+        if (item && typeof item === 'object' && aliasLedgerFieldInPlace(item, 'fragment_href', plan)) changed = true;
+        if (item && typeof item === 'object' && aliasLedgerFieldInPlace(item, 'dom_id', plan)) changed = true;
+        if (item && typeof item === 'object' && aliasLedgerFieldInPlace(item, 'json_row_groups', plan)) changed = true;
+        if (item && typeof item === 'object' && aliasLedgerFieldInPlace(item, 'json_named_arrays', plan)) changed = true;
+      }
+    }
+  }
   // Browser requirements copy owner prose. Alias the free text while keeping
   // host protocol enums stable, as with the mail edit target below.
   const browserContext = record['browser_task_context'];
@@ -1389,6 +1489,8 @@ const uniformContentScanDataFields = (
     'carried_forward',
     'tool_results_since',
     'pending_user_statements',
+    // 2026-12-06 (D-343 §10.41) — the same messages, those their own turn acted on: verbatim too.
+    'acted_on_user_statements',
   ]) {
     if (aliasLedgerFieldInPlace(record, briefField, plan)) changed = true;
   }
@@ -1670,25 +1772,48 @@ const quotedWordsAsSent = (target: unknown, plan: PiiEgressPlan): boolean => {
   const aliasOf = aliasByWord(shown.aliases, wordsOf);
   if (aliasOf.size === 0) return false;
   const readable = new Set(owner.flatMap((text) => wordsOf(text.readable)));
-  const rewrite = (node: unknown): unknown => {
+  const rewrite = (node: unknown, browserResult: boolean, serializedData = false): unknown => {
     if (typeof node === 'string') {
+      if (serializedData && /^\s*[\[{]/u.test(node)) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(node); } catch { /* An incomplete preview still uses the text pass. */ }
+        if (parsed !== undefined) {
+          // JSON delimiters do not quote a search term. Scan decoded keys and
+          // values before reserializing so an escape cannot expose an address.
+          const original = JSON.stringify(parsed);
+          const { aliased, summary } = piiEgress.aliasArgsForEgress(plan.ledger, parsed);
+          if (JSON.stringify(aliased) !== original) {
+            plan.summary.value = mergeRedactionSummary(plan.summary.value, summary);
+          }
+          const rewritten = JSON.stringify(rewrite(aliased, false));
+          return rewritten === original ? node : rewritten;
+        }
+      }
       return node.replace(QUOTED_WORD, (quoted, word: string) => {
         const lower = word.toLowerCase();
         const alias = readable.has(lower) ? undefined : aliasOf.get(lower);
         return alias === undefined ? quoted : `"${alias}"`;
       });
     }
-    if (Array.isArray(node)) return node.map(rewrite);
+    if (Array.isArray(node)) return node.map(item => rewrite(item, browserResult));
     if (node !== null && typeof node === 'object') {
+      const record = node as Record<string, unknown>;
+      const retainedText = browserResult && record.kind === 'string'
+        && typeof record.data_ref === 'string' && BROWSER_DATA_REF.test(record.data_ref);
       // Values only, as decoration: a key is a field name, never a quote.
-      return Object.fromEntries(Object.entries(node as Record<string, unknown>)
-        .map(([key, value]) => [key, rewrite(value)]));
+      return Object.fromEntries(Object.entries(record)
+        .map(([key, value]) => [key, rewrite(value, browserResult, retainedText && key === 'value')]));
     }
     return node;
   };
   let changed = false;
   for (const call of calls) {
-    const next = rewrite(call['result']);
+    const result = call['result'];
+    const browserResult = call.tier === 2
+      && (call.tool_name === 'recued-core/act-on-web-page' || call.tool_name === 'kitchen/act-on-web-page')
+      && result !== null && typeof result === 'object'
+      && (result as Record<string, unknown>).recipe_id === 'act-on-web-page';
+    const next = rewrite(result, browserResult);
     if (JSON.stringify(next) === JSON.stringify(call['result'])) continue;
     call['result'] = next;
     changed = true;
@@ -1874,6 +1999,7 @@ const aliasChatAiInputData = async (
   // Resolve the main packet's structural tags once, before any candidate pass
   // replaces raw tool-feedback values. The same resolved paths drive final
   // direct protection and the flat assistant-source projection.
+  const browserLinksProtected = aliasBrowserHtmlLinks(packet as Record<string, unknown>, plan);
   const rawFields = plan.resolver(packet as PiiAliasableData);
   if (plan.retainedCandidates !== undefined) {
     try {
@@ -1907,7 +2033,7 @@ const aliasChatAiInputData = async (
     rawFields,
     false,
   ).filter((field) => !(field.path === CHAT_USER_MESSAGE_PATH && field.kind === 'content'));
-  let directlyProtected = false;
+  let directlyProtected = browserLinksProtected;
   if (directFields.length > 0) {
     const direct = piiEgress.aliasPacketForEgress({
       ledger: plan.ledger,
@@ -2549,7 +2675,7 @@ const prepareChatAiCall = async (
 
 const finishProtectedChatAiCall = (
   result: ChatAiCallResult, prepared: PreparedChatAiCall, plan: PiiEgressPlan,
-  onEgress?: (prompt: string) => void,
+  onEgress?: (prompt: string, model: ChatAiCallResult['egress_model']) => void,
   onRetainedCandidates?: (candidates: readonly RetainedAliasCandidate[]) => void,
 ): ChatAiCallResult => {
   const { stagedPlan, authority, serialized: serializedAliasedInput } = prepared;
@@ -2573,7 +2699,7 @@ const finishProtectedChatAiCall = (
   }
   if (onEgress) {
     try {
-      onEgress(serializedAliasedInput);
+      onEgress(serializedAliasedInput, result.egress_model);
     } catch {
       // A transparency sink cannot invalidate a provider send that already
       // succeeded.
@@ -2605,13 +2731,9 @@ const finishProtectedChatAiCall = (
 export const wrapExecuteAiCallForPii = (
   real: ExecuteChatAiCall,
   plan: PiiEgressPlan,
-  /** Egress-history sink — receives the ALIASED model-bound packet (exactly
-   *  what crossed to the cloud) once per AI call, for the "what we sent"
-   *  transparency surface. Fires only on the active-plan path (the aliased
-   *  cloud-chat case); an inactive external-egress plan returns the raw executor
-   *  untouched and is not captured. Best-effort: a throwing sink must not break
-   *  the turn (the caller guards it). */
-  onEgress?: (aliasedPrompt: string) => void,
+  /** Receives the aliased Chat input and completed call's destination. Only
+   *  the active privacy path is captured, before provider-specific formatting. */
+  onEgress?: (aliasedPrompt: string, model: ChatAiCallResult['egress_model']) => void,
   /** D-167 — the prompt-cache prefetch's structured entity parts (see
    *  `aliasChatAiInput`). Threaded from the orchestrator + forwarded into the
    *  seam so the prefetch aliases at the SINGLE enforcement point. An inactive

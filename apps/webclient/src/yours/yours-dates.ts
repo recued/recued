@@ -1,10 +1,16 @@
-import { isAssetDate, type EpisodeInput } from '@recued/contracts';
+import { isAssetDate, type EpisodeInput, type YoursServiceAppointmentEvent } from '@recued/contracts';
 
 export const yoursCalendarDate = (on: string): string => isAssetDate(on)
   ? new Date(`${on}T12:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : on;
 
 export const yoursDateTime = (at: number): string => new Date(at).toLocaleString(undefined,
   { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short' });
+
+export const serviceAppointmentDate = (event: Pick<YoursServiceAppointmentEvent, 'start_at' | 'is_all_day'>): string => {
+  const start = new Date(event.start_at);
+  return event.is_all_day ? `${yoursCalendarDate(start.toISOString().slice(0, 10))} · All day`
+    : start.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+};
 
 const midnight = (value: Date): boolean => value.getHours() === 0 && value.getMinutes() === 0 && value.getSeconds() === 0 && value.getMilliseconds() === 0;
 export const episodeDateWords = (when: EpisodeInput['when']): string => {

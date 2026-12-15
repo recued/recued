@@ -13,15 +13,17 @@ import {
   createGmailProvider,
   GMAIL_LOOKUP_QUOTA_WAIT_BUDGET_MS,
   GMAIL_QUOTA_WAIT_BUDGET_MS,
+  gmailPayloadFromRaw,
   gmailQuotaWaitMs,
   isGmailQuotaRefusal,
+  sameGmailLabels,
   waitUnlessStopped,
   type GmailProviderConfig,
 } from '../collections/mail/gmail-provider.js';
 import { CollectionStoppedError } from '../collections/stop-signal.js';
 import type { HttpFetcher, OAuthAccountStore, OAuthProviderConfig } from '../collections/mail/oauth.js';
 import type {
-  MailProvider, MailSentReconciliationQuery, MailSyncOutcome, ProviderSyncEvent,
+  MailProvider, MailSentReconciliationQuery, MailStoredMessages, MailSyncOutcome, ProviderSyncEvent,
 } from '../collections/mail/provider.js';
 
 // ────────────────────────────────────────────────────────────────
@@ -482,7 +484,9 @@ describe('GmailProvider — initialScan', () => {
     await provider.close();
   });
 
-  it('surfaces attachment parts with Gmail attachment fetch handles', async () => {
+  it('takes an attachment from the raw message: no read in full, no read of the attachment, named by its part number', async () => {
+    // 2026-12-01 — it took a second read in full (60 units) and a read of each attachment (20), and named the file by
+    // Gmail's `attachmentId`, which changes from one read of a message to the next.
     const bytes = Buffer.from('%PDF-1.4 gmail attachment bytes');
     const raw = makeRfc822WithAttachmentBase64Url({
       filename: '../report.pdf',
@@ -497,24 +501,6 @@ describe('GmailProvider — initialScan', () => {
           response: { status: 200, body: { messages: [{ id: 'id-attach', threadId: 't-1' }] } } },
         { match: (u) => u.includes('/messages/id-attach?format=raw'),
           response: { status: 200, body: { id: 'id-attach', threadId: 't-1', labelIds: ['INBOX'], raw, internalDate: '1700000000000' } } },
-        { match: (u) => u.includes('/messages/id-attach?format=full'),
-          response: { status: 200, body: {
-            id: 'id-attach',
-            threadId: 't-1',
-            labelIds: ['INBOX'],
-            payload: {
-              partId: '',
-              mimeType: 'multipart/mixed',
-              parts: [{
-                partId: '1',
-                mimeType: 'application/pdf',
-                filename: '../report.pdf',
-                body: { attachmentId: 'ATT-1', size: bytes.length },
-              }],
-            },
-          } } },
-        { match: (u) => u.includes('/messages/id-attach/attachments/ATT-1'),
-          response: { status: 200, body: { data: bytes.toString('base64url'), size: bytes.length } } },
       ],
     });
     await h.provider.connect();
@@ -523,71 +509,144 @@ describe('GmailProvider — initialScan', () => {
       backfill_days: 7,
       onMessage: async (m) => { message = m; return true; },
     });
+    expect(message!.attachments).toHaveLength(1);
     const part = message!.attachments![0];
     expect(part).toMatchObject({
       filename: 'report.pdf',
       mime_type: 'application/pdf',
       size: bytes.length,
-      source_part_id: 'ATT-1',
+      // The message is multipart/mixed: its body is part 0, the PDF part 1, as Gmail numbers them.
+      source_part_id: '1',
     });
     await expect(part.fetchBytes()).resolves.toEqual(bytes);
-    expect(h.calls.some((u) => u.includes('/messages/id-attach/attachments/ATT-1'))).toBe(true);
+    expect(h.calls.filter((u) => u.includes('format=full') || u.includes('/attachments/'))).toEqual([]);
+  });
+
+  it('reads a message that carries another message in full, as before: its parts are named as Gmail names them', async () => {
+    // Its inner parts' numbering was not checked against Gmail's, so it is not built from the raw message.
+    const inner = ['From: carol@example.com', 'To: alice@example.com', 'Subject: inner', '', 'inner body'].join('\r\n');
+    const raw = Buffer.from([
+      'From: alice@example.com', 'To: bob@example.com', 'Subject: forwarded', 'Message-ID: <fwd@example.com>',
+      'Date: Mon, 1 Jan 2024 10:00:00 +0000', 'Content-Type: multipart/mixed; boundary="B"', '',
+      '--B', 'Content-Type: text/plain', '', 'see attached', '',
+      '--B', 'Content-Type: message/rfc822', 'Content-Disposition: attachment; filename="inner.eml"', '', inner, '',
+      '--B--', '',
+    ].join('\r\n')).toString('base64url');
+    const eml = Buffer.from(inner);
+    h = newHarness({
+      routes: [
+        { match: (u) => u.includes('/profile'), response: { status: 200, body: { historyId: '1', emailAddress: 'a@x' } } },
+        { match: (u) => u.includes('/messages?'), response: { status: 200, body: { messages: [{ id: 'fwd', threadId: 't' }] } } },
+        { match: (u) => u.includes('/messages/fwd?format=raw'),
+          response: { status: 200, body: { id: 'fwd', threadId: 't', labelIds: ['INBOX'], raw, internalDate: '1' } } },
+        { match: (u) => u.includes('/messages/fwd?format=full'),
+          response: { status: 200, body: { id: 'fwd', threadId: 't', payload: { partId: '', mimeType: 'multipart/mixed', parts: [
+            { partId: '0', mimeType: 'text/plain', body: { size: 12, data: 'c2VlIGF0dGFjaGVk' } },
+            { partId: '1', mimeType: 'message/rfc822', filename: 'inner.eml', body: { attachmentId: 'ATT-EML', size: eml.length } },
+          ] } } } },
+        { match: (u) => u.includes('/messages/fwd/attachments/ATT-EML'),
+          response: { status: 200, body: { data: eml.toString('base64url'), size: eml.length } } },
+      ],
+    });
+    await h.provider.connect();
+    let message: { attachments?: Array<{ source_part_id: string; filename: string; fetchBytes(): Promise<Buffer> }> } | undefined;
+    await h.provider.initialScan({ backfill_days: 7, onMessage: async (m) => { message = m; return true; } });
+    expect(message!.attachments!.map((part) => [part.source_part_id, part.filename])).toEqual([['ATT-EML', 'inner.eml']]);
+    await expect(message!.attachments![0]!.fetchBytes()).resolves.toEqual(eml);
+    expect(h.calls.filter((u) => u.includes('format=full'))).toHaveLength(1);
+  });
+
+  it('D-315 slice 7 — keeps an invite’s nameless calendar part as invite.ics, named by its part number', async () => {
+    // As Outlook sends an invite: an empty text part, then the calendar, base64, with no name.
+    const ics = Buffer.from(['BEGIN:VCALENDAR', 'METHOD:REQUEST', 'BEGIN:VEVENT', 'UID:abc@example.com',
+      'DTSTART:20261015T140000Z', 'END:VEVENT', 'END:VCALENDAR', ''].join('\r\n'));
+    const raw = Buffer.from([
+      'From: organizer@example.com', 'To: alice@example.com', 'Subject: Meeting', 'Message-ID: <invite@example.com>',
+      'Date: Mon, 1 Jan 2024 10:00:00 +0000', 'Content-Type: multipart/alternative; boundary="_002_X"', '',
+      '--_002_X', 'Content-Type: text/plain; charset="iso-8859-1"', 'Content-Transfer-Encoding: quoted-printable', '', '',
+      '--_002_X', 'Content-Type: text/calendar; charset="utf-8"; method=REQUEST', 'Content-Transfer-Encoding: base64', '',
+      ics.toString('base64'), '',
+      '--_002_X--', '',
+    ].join('\r\n')).toString('base64url');
+    h = newHarness({
+      routes: [
+        { match: (u) => u.includes('/profile'), response: { status: 200, body: { historyId: '1', emailAddress: 'a@x' } } },
+        { match: (u) => u.includes('/messages?'), response: { status: 200, body: { messages: [{ id: 'inv', threadId: 't' }] } } },
+        { match: (u) => u.includes('/messages/inv?format=raw'),
+          response: { status: 200, body: { id: 'inv', threadId: 't', labelIds: ['INBOX'], raw, internalDate: '1' } } },
+      ],
+    });
+    await h.provider.connect();
+    let message: { attachments?: Array<{ source_part_id: string; filename: string; mime_type: string; size: number; fetchBytes(): Promise<Buffer> }> } | undefined;
+    await h.provider.initialScan({ backfill_days: 7, onMessage: async (m) => { message = m; return true; } });
+    expect(message!.attachments!.map((p) => ({ id: p.source_part_id, name: p.filename, type: p.mime_type, size: p.size })))
+      .toEqual([{ id: '1', name: 'invite.ics', type: 'text/calendar', size: ics.length }]);
+    await expect(message!.attachments![0]!.fetchBytes()).resolves.toEqual(ics);
+    expect(h.calls.filter((u) => u.includes('format=full') || u.includes('/attachments/'))).toEqual([]);
   });
 
   it('D-318 — an image of a multipart/related with no disposition is the HTML’s own: inline, as Outlook sends a logo', async () => {
-    // The structure of a real Outlook 16 reply (fixtures/mail-outlook-reply-in-zoho).
-    const source = readFileSync(new URL('./fixtures/mail-outlook-reply-in-zoho/reply.eml', import.meta.url));
-    const raw = source.toString('base64url');
-    const logo = Buffer.from('fixture firm logo bytes');
-    const contentId = { name: 'Content-ID', value: '<image001.jpg@01DD5A10.3C4F2E70>' };
-    const image = (partId: string, attachmentId: string, headers: Array<{ name: string; value: string }>) => ({
-      partId, mimeType: 'image/jpeg', filename: `${attachmentId}.jpg`,
-      headers: [{ name: 'Content-Type', value: `image/jpeg; name="${attachmentId}.jpg"` }, ...headers],
-      body: { attachmentId, size: logo.length },
-    });
+    // A real Outlook 16 reply (fixtures/mail-outlook-reply-in-zoho): multipart/related, its logo (part 1) with a
+    // Content-ID and no Content-Disposition. And one built beside it: an image a related part holds that says it is
+    // an attachment, and one outside a related part that says nothing.
+    const outlook = readFileSync(new URL('./fixtures/mail-outlook-reply-in-zoho/reply.eml', import.meta.url));
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64');
+    const built = Buffer.from([
+      'From: alice@example.com', 'To: owner@owner.example', 'Subject: images', 'Message-ID: <images@example.com>',
+      'Date: Mon, 1 Jan 2024 10:00:00 +0000', 'Content-Type: multipart/mixed; boundary="M"', '',
+      '--M', 'Content-Type: multipart/related; boundary="R"', '',
+      '--R', 'Content-Type: multipart/alternative; boundary="A"', '',
+      '--A', 'Content-Type: text/plain', '', 'x',
+      '--A', 'Content-Type: text/html', '', '<img src="cid:logo@x">',
+      '--A--', '',
+      '--R', 'Content-Type: image/jpeg; name="logo.jpg"', 'Content-ID: <logo@x>', 'Content-Transfer-Encoding: base64', '', jpeg,
+      '--R', 'Content-Type: image/jpeg; name="says-attached.jpg"', 'Content-ID: <att@x>',
+      'Content-Disposition: attachment; filename="says-attached.jpg"', 'Content-Transfer-Encoding: base64', '', jpeg,
+      '--R--', '',
+      '--M', 'Content-Type: image/jpeg; name="plain.jpg"', 'Content-Transfer-Encoding: base64', '', jpeg,
+      '--M--', '',
+    ].join('\r\n'));
+    const messageOf = { 'id-outlook': outlook, 'id-built': built };
     h = newHarness({
       routes: [
         { match: (u) => u.includes('/profile'),
           response: { status: 200, body: { historyId: '1000', emailAddress: 'owner@owner.example' } } },
         { match: (u) => u.includes('/messages?') || u.endsWith('/messages'),
-          response: { status: 200, body: { messages: [{ id: 'id-outlook', threadId: 't-9' }] } } },
-        { match: (u) => u.includes('/messages/id-outlook?format=raw'),
-          response: { status: 200, body: { id: 'id-outlook', threadId: 't-9', labelIds: ['INBOX'], raw, internalDate: '1790231736000' } } },
-        { match: (u) => u.includes('/messages/id-outlook?format=full'),
-          response: { status: 200, body: {
-            id: 'id-outlook', threadId: 't-9', labelIds: ['INBOX'],
-            payload: {
-              partId: '', mimeType: 'multipart/mixed',
-              parts: [
-                {
-                  partId: '0', mimeType: 'multipart/related',
-                  parts: [
-                    { partId: '0.0', mimeType: 'multipart/alternative', parts: [
-                      { partId: '0.0.0', mimeType: 'text/plain', body: { size: 1, data: 'eA' } },
-                      { partId: '0.0.1', mimeType: 'text/html', body: { size: 1, data: 'eA' } },
-                    ] },
-                    // Outlook's logo: a Content-ID, no Content-Disposition.
-                    image('0.1', 'LOGO', [contentId]),
-                    // One that says it is an attachment is one.
-                    image('0.2', 'SAYS-ATTACHED', [contentId, { name: 'Content-Disposition', value: 'attachment; filename="x.jpg"' }]),
-                  ],
-                },
-                // Outside a related part, an image with no disposition is an attachment.
-                image('1', 'PLAIN', []),
-              ],
-            },
-          } } },
-        { match: (u) => u.includes('/messages/id-outlook/attachments/'),
-          response: { status: 200, body: { data: logo.toString('base64url'), size: logo.length } } },
+          response: { status: 200, body: { messages: [{ id: 'id-outlook', threadId: 't-9' }, { id: 'id-built', threadId: 't-8' }] } } },
+        ...Object.entries(messageOf).map(([id, source]): Route => ({
+          match: (u) => u.includes(`/messages/${id}?format=raw`),
+          response: { status: 200, body: { id, threadId: 't', labelIds: ['INBOX'], raw: source.toString('base64url'), internalDate: '1790231736000' } },
+        })),
       ],
     });
     await h.provider.connect();
-    let message: { attachments?: Array<{ source_part_id: string; disposition?: string }> } | undefined;
-    await h.provider.initialScan({ backfill_days: 7, onMessage: async (m) => { message = m; return true; } });
-    const disposition = (id: string) => message!.attachments!.find((part) => part.source_part_id === id)?.disposition;
-    expect(disposition('LOGO')).toBe('inline');
-    expect(disposition('SAYS-ATTACHED')).toBeUndefined();
-    expect(disposition('PLAIN')).toBeUndefined();
+    const parts = new Map<string, Array<{ source_part_id: string; filename: string; disposition?: string }>>();
+    await h.provider.initialScan({ backfill_days: 7, onMessage: async (m) => { parts.set(m.source_id, m.attachments ?? []); return true; } });
+    expect(parts.get('id-outlook')!.map((p) => [p.source_part_id, p.filename, p.disposition])).toEqual([['1', 'image001.jpg', 'inline']]);
+    expect(parts.get('id-built')!.map((p) => [p.source_part_id, p.filename, p.disposition])).toEqual([
+      ['0.1', 'logo.jpg', 'inline'],
+      ['0.2', 'says-attached.jpg', undefined],
+      ['1', 'plain.jpg', undefined],
+    ]);
+    expect(h.calls.filter((u) => u.includes('format=full') || u.includes('/attachments/'))).toEqual([]);
+  });
+
+  it('leaves the line break that opens a boundary out of the part before it, wherever the message puts it', async () => {
+    // Gmail's sizes and bytes leave it out (41 real messages, 2026-12-01). An empty part stays empty; a part whose
+    // text ends with a line break keeps it; a part that does not, has none.
+    const raw = Buffer.from([
+      'Content-Type: multipart/mixed; boundary="B"', '',
+      '--B', 'Content-Type: text/plain', 'Content-Disposition: attachment; filename="empty.txt"', '', '',
+      '--B', 'Content-Type: text/plain', 'Content-Disposition: attachment; filename="ends-in-a-break.txt"', '', 'hello', '',
+      '--B', 'Content-Type: text/plain', 'Content-Disposition: attachment; filename="no-break.txt"', '', 'hello',
+      '--B--', '',
+    ].join('\r\n'));
+    const tree = await gmailPayloadFromRaw(raw);
+    expect(tree?.parts?.map((p) => [p.partId, p.filename, p.body?.bytes?.toString('latin1')])).toEqual([
+      ['0', 'empty.txt', ''],
+      ['1', 'ends-in-a-break.txt', 'hello\r\n'],
+      ['2', 'no-break.txt', 'hello'],
+    ]);
   });
 });
 
@@ -699,6 +758,9 @@ describe('GmailProvider — incremental sync', () => {
           async json() { return { historyId: 'replacement' }; },
           async text() { return '{}'; },
         };
+      }
+      if (url.includes('/labels')) {
+        return { status: 200, ok: true, async json() { return { labels: [] }; }, async text() { return '{}'; } };
       }
       if (url.includes('/messages?')) {
         return {
@@ -864,8 +926,8 @@ describe('GmailProvider — a recovery catches up on new mail between its pages'
     async json() { return body; }, async text() { return typeof body === 'string' ? body : JSON.stringify(body); } });
   const message = (id: string) => json(200, { id, threadId: 't', labelIds: ['INBOX'],
     raw: makeRfc822Base64Url({ subject: id, messageId: `${id}@x` }), internalDate: '1' });
-  /** An aged-out cursor; the re-read lists old-1 and old-2, then old-3; Gmail's history from the boundary ('100')
-   *  holds new-1, which arrived during the re-read. */
+  /** An aged-out cursor; the recovery lists old-1 and old-2, then old-3; Gmail's history from the boundary ('100')
+   *  holds new-1, which arrived during the recovery. */
   const recovering = (history: (from: string) => ReturnType<typeof json> | undefined) => {
     const calls: string[] = [];
     const fetcher: HttpFetcher = async (url) => {
@@ -876,6 +938,7 @@ describe('GmailProvider — a recovery catches up on new mail between its pages'
         return history(from) ?? json(404, 'nope');
       }
       if (url.includes('/profile')) return json(200, { historyId: '100' });
+      if (url.includes('/labels')) return json(200, { labels: [] });
       if (url.includes('/messages?')) {
         return new URL(url).searchParams.get('pageToken') === 'p2'
           ? json(200, { messages: [{ id: 'old-3' }] })
@@ -902,18 +965,18 @@ describe('GmailProvider — a recovery catches up on new mail between its pages'
   const seen = (events: ProviderSyncEvent[]) => events.map(e => [e.kind, (e as { source_id: string }).source_id,
     (e as { recovered?: boolean }).recovered === true]);
 
-  it('delivers mail that arrived during the re-read before its next page, and moves the cursor past it', async () => {
+  it('delivers mail that arrived during the recovery before it reads what it listed, and moves the cursor past it', async () => {
     const r = recovering(newMail);
     await r.provider.connect();
     const events: ProviderSyncEvent[] = [];
     const stop = await r.provider.startSync(async (event) => { events.push(event); });
     await stop();
+    // D-413 slice 1 — the year is listed first (two pages), then caught up on, then read.
     expect(seen(events)).toEqual([
-      ['updated', 'old-1', true], ['updated', 'old-2', true],
       ['created', 'new-1', false],
-      ['updated', 'old-3', true],
+      ['updated', 'old-1', true], ['updated', 'old-2', true], ['updated', 'old-3', true],
     ]);
-    // After each page: from the boundary, then from past what it delivered.
+    // After the listing and after each page read: from the boundary, then from past what it delivered.
     expect(r.catchUps()).toEqual(['100', '101']);
     expect(r.store.data.get('gmail.work.history_id')).toBe('101');
     await r.provider.close();
@@ -1055,6 +1118,7 @@ describe('GmailProvider — a sync read waits out a quota refusal and tries agai
       const refused = refuse(url);
       if (refused) return refused;
       if (url.includes('/profile')) return reply(200, { historyId: '1000' });
+      if (url.includes('/labels')) return reply(200, { labels: [] });
       if (url.includes('/messages?')) {
         return new URL(url).searchParams.get('pageToken') === 'p2'
           ? reply(200, { messages: [{ id: 'm3' }] })
@@ -1263,5 +1327,157 @@ describe('GmailProvider — a sent-mail lookup waits out a quota refusal, briefl
     await r.provider.close();
     await expect(lookup).resolves.toEqual({ status: 'unavailable', reason: 'provider_error' });
     expect(Date.now() - started).toBeLessThan(1_500);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// 2026-12-01 — a re-scan reads a message the mailbox holds for its labels only
+// ────────────────────────────────────────────────────────────────
+
+describe('GmailProvider — a re-scan reads what the mailbox holds for its labels only', () => {
+  const reply = (status: number, body: unknown) => ({ status, ok: status >= 200 && status < 300,
+    async json() { return body; }, async text() { return typeof body === 'string' ? body : JSON.stringify(body); } });
+  /** Gmail holding these messages with these labels now; a `gone` one answers 404. */
+  const mailbox = (labels: Record<string, string[]>, options: { gone?: string[]; cursor?: string; cfg?: Partial<GmailProviderConfig> } = {}) => {
+    const calls: string[] = [];
+    const fetcher: HttpFetcher = async (url) => {
+      calls.push(url);
+      if (url.includes('/profile')) return reply(200, { historyId: '100' });
+      if (url.includes('/history')) {
+        return new URL(url).searchParams.get('startHistoryId') === 'expired'
+          ? reply(404, 'historyId too old') : reply(200, { history: [], historyId: '100' });
+      }
+      // The mailbox's labels, Trash and Spam among them; a listing names what carries the label it asks for.
+      if (url.includes('/labels')) {
+        const all = new Set(['TRASH', 'SPAM', ...Object.values(labels).flat()]);
+        return reply(200, { labels: [...all].map((id) => ({ id, name: id })) });
+      }
+      if (url.includes('/messages?')) {
+        const label = new URL(url).searchParams.get('labelIds');
+        return reply(200, { messages: Object.entries(labels)
+          .filter(([, carried]) => label === null || carried.includes(label))
+          .map(([id]) => ({ id, threadId: 't' })) });
+      }
+      const read = /\/messages\/([^?/]+)\?format=(\w+)/u.exec(url);
+      if (!read) return reply(404, 'nope');
+      const [, id, format] = read as unknown as [string, string, string];
+      if (options.gone?.includes(id)) return reply(404, 'Requested entity was not found.');
+      if (format === 'minimal') return reply(200, { id, threadId: 't', labelIds: labels[id] });
+      if (format === 'raw') {
+        return reply(200, { id, threadId: 't', labelIds: labels[id], raw: makeRfc822Base64Url({ subject: id, messageId: `${id}@x` }), internalDate: '1' });
+      }
+      return reply(404, 'nope');
+    };
+    const logs: Array<{ msg: string; data: unknown }> = [];
+    const store = makeStore({ 'gmail.work.access_token': 'at', 'gmail.work.expires_at': String(Date.now() + 3600_000),
+      'gmail.work.refresh_token': 'rt', ...(options.cursor ? { 'gmail.work.history_id': options.cursor } : {}) });
+    const provider = createGmailProvider({ slug: 'work', config: () => mkConfig(options.cfg), accountStore: store, providerConfig,
+      fetcher, scheduler: () => () => undefined, log: (_level, msg, data) => { logs.push({ msg, data }); } });
+    /** The messages read in `format`, in order. */
+    const reads = (format: string) => calls.filter((u) => u.includes(`format=${format}`)).map((u) => /\/messages\/([^?/]+)/u.exec(u)![1]);
+    return { provider, reads, logs, store };
+  };
+  const holding = (held: Record<string, { labels: string[]; complete?: boolean }>): MailStoredMessages => async (ids) =>
+    new Map(ids.filter((id) => id in held).map((id) => [id, { labels: held[id]!.labels, complete: held[id]!.complete ?? true }]));
+  const scan = async (g: ReturnType<typeof mailbox>, storedMessages?: MailStoredMessages) => {
+    await g.provider.connect();
+    const got: Array<{ id: string; is_read: boolean; labels?: string[] }> = [];
+    await g.provider.initialScan({
+      backfill_days: 7,
+      ...(storedMessages ? { storedMessages } : {}),
+      onMessage: async (m) => { got.push({ id: m.subject, is_read: m.is_read, labels: m.labels }); return true; },
+    });
+    return got;
+  };
+
+  it('reads nothing of a message the mailbox holds whole, and in full only what it does not hold', async () => {
+    // D-413 slice 2 — a held copy is no longer read even for its labels: its later changes come through the history,
+    // whose position the read took before it listed.
+    const g = mailbox({ m1: ['INBOX'], m2: ['INBOX', 'UNREAD'], m3: ['SENT'] });
+    const got = await scan(g, holding({ m1: { labels: ['INBOX'] }, m3: { labels: ['SENT'] } }));
+    expect(got.map((m) => m.id)).toEqual(['m2']);
+    expect(g.reads('minimal')).toEqual([]);
+    expect(g.reads('raw')).toEqual(['m2']);
+    await g.provider.close();
+  });
+
+  it('leaves a held message whose labels changed to the history, which hands the change on', async () => {
+    // Read on the phone since: UNREAD went. The scan does not read it; the poll's history does.
+    const g = mailbox({ m1: ['INBOX'] });
+    expect(await scan(g, holding({ m1: { labels: ['INBOX', 'UNREAD'] } }))).toEqual([]);
+    expect(g.reads('minimal')).toEqual([]);
+    expect(g.reads('raw')).toEqual([]);
+    await g.provider.close();
+  });
+
+  it('takes the same labels in another order as unchanged', async () => {
+    expect(sameGmailLabels(['INBOX', 'UNREAD'], ['UNREAD', 'INBOX'])).toBe(true);
+    expect(sameGmailLabels(['INBOX'], ['INBOX', 'UNREAD'])).toBe(false);
+    expect(sameGmailLabels(['INBOX', 'UNREAD'], ['INBOX', 'STARRED'])).toBe(false);
+    const g = mailbox({ m1: ['INBOX', 'CATEGORY_UPDATES', 'UNREAD'] });
+    expect(await scan(g, holding({ m1: { labels: ['UNREAD', 'INBOX', 'CATEGORY_UPDATES'] } }))).toEqual([]);
+    expect(g.reads('raw')).toEqual([]);
+    await g.provider.close();
+  });
+
+  it('reads in full a held message that is not whole, which is the retry for its attachments', async () => {
+    const g = mailbox({ m1: ['INBOX'] });
+    expect((await scan(g, holding({ m1: { labels: ['INBOX'], complete: false } }))).map((m) => m.id)).toEqual(['m1']);
+    expect(g.reads('minimal')).toEqual([]);
+    expect(g.reads('raw')).toEqual(['m1']);
+    await g.provider.close();
+  });
+
+  it('lists only the label filter\'s labels, so it reads nothing outside the filter', async () => {
+    // D-413 slice 2 — m2 is not held but carries no filtered label: it is never listed, so never read.
+    const g = mailbox({ m1: ['CATEGORY_PROMOTIONS'], m2: ['CATEGORY_SOCIAL'], m3: ['INBOX'] }, { cfg: { label_filter: ['INBOX'] } });
+    expect((await scan(g, holding({ m1: { labels: ['INBOX'] } }))).map((m) => m.id)).toEqual(['m3']);
+    expect(g.reads('minimal')).toEqual([]);
+    expect(g.reads('raw')).toEqual(['m3']);
+    await g.provider.close();
+  });
+
+  it('skips a held message Gmail no longer has, and counts no failure', async () => {
+    const g = mailbox({ m1: ['INBOX'], m2: ['INBOX'] }, { gone: ['m1'] });
+    expect((await scan(g, holding({ m1: { labels: ['INBOX'] } }))).map((m) => m.id)).toEqual(['m2']);
+    expect(g.reads('raw')).toEqual(['m2']);
+    expect(g.provider.health().error_count_24h).toBe(0);
+    await g.provider.close();
+  });
+
+  it('reads everything in full when the mailbox cannot say what it holds, or is not asked', async () => {
+    const failing = mailbox({ m1: ['INBOX'], m2: ['INBOX'] });
+    expect((await scan(failing, async () => { throw new Error('database is locked'); })).map((m) => m.id)).toEqual(['m1', 'm2']);
+    expect(failing.reads('minimal')).toEqual([]);
+    expect(failing.reads('raw')).toEqual(['m1', 'm2']);
+    expect(failing.logs.some((l) => l.msg.includes('could not tell which messages the mailbox holds'))).toBe(true);
+    await failing.provider.close();
+    const unasked = mailbox({ m1: ['INBOX'] });
+    expect((await scan(unasked)).map((m) => m.id)).toEqual(['m1']);
+    expect(unasked.reads('minimal')).toEqual([]);
+    await unasked.provider.close();
+  });
+
+  it('a recovery reads none of what the mailbox holds unchanged, deletes nothing on absence alone, and says what it did', async () => {
+    // D-413 slice 1 — m1 is held with the labels Gmail lists, so nothing of it is read; m2 is not held and is read in
+    // full. The collection also holds m9, which Gmail no longer lists; without the stored copies' dates (`storedIds`)
+    // nothing is checked, and absence from a listing proves nothing, so nothing is deleted.
+    const g = mailbox({ m1: ['INBOX'], m2: ['INBOX'] }, { cursor: 'expired' });
+    await g.provider.connect();
+    const asked: string[][] = [];
+    const lookup = holding({ m1: { labels: ['INBOX'] }, m9: { labels: ['INBOX'] } });
+    const events: ProviderSyncEvent[] = [];
+    const stop = await g.provider.startSync(async (event) => { events.push(event); },
+      { storedMessages: async (ids) => { asked.push([...ids]); return lookup(ids); } });
+    await stop();
+    expect(events.map((e) => [e.kind, e.source_id, e.recovered === true])).toEqual([['updated', 'm2', true]]);
+    expect(asked).toEqual([['m1', 'm2']]);
+    expect(g.reads('minimal')).toEqual([]);
+    expect(g.reads('raw')).toEqual(['m2']);
+    expect(g.logs.find((l) => l.msg === 'gmail history recovery done')?.data).toMatchObject({
+      listed: 2, unchanged: 1, relabelled: 0, read: 1, checked: 0, deleted: 0,
+    });
+    expect(g.store.data.get('gmail.work.history_id')).toBe('100');
+    await g.provider.close();
   });
 });

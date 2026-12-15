@@ -316,7 +316,7 @@ const makeHarness = (): Harness => {
   // Real MailCollection (Lane B) with the file-read deps wired (the lazy getter
   // the boot composer uses) + a stub provider that captures the outgoing message.
   const stub = makeStubProvider();
-  const config: MailCollectionConfig = { backfill_days: 30, retention_days: 365, quota_bytes: BIG_QUOTA };
+  const config: MailCollectionConfig = { backfill_days: 30};
   const fileReadDeps = (): FileReadDeps => ({ registry, blobs, auditLog });
   const mailColl = createMailCollection({
     db,

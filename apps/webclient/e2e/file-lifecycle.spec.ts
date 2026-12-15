@@ -1,12 +1,13 @@
-import { test, expect, type Browser, type Page, type Request } from '@playwright/test';
+import { test, expect, type Browser, type BrowserContextOptions, type Locator, type Page, type Request } from '@playwright/test';
 import { build } from 'esbuild';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { decodeUploadChunkFrame, type UploadCreateRpcRequest } from '@recued/contracts';
+import { decodeUploadChunkFrame, remoteFileRecordId, type CloudFileSelection, type FileAttachmentSelection, type FileDownloadLinkCreated, type FileDownloadSetCreated, type UploadCreateRpcRequest } from '@recued/contracts';
 import type { createFileLifecycleFixture as Factory } from './harness/file-lifecycle-backend.js';
 
-const setup = async (browser: Browser, fullApp = false, libraryCount = 0, savedListSupported = true) => {
+const setup = async (browser: Browser, fullApp = false, libraryCount = 0, savedListSupported = true, cloudUpdate = false,
+  recipientDownloads = false, contextOptions?: BrowserContextOptions) => {
   const target = resolve(`node_modules/.cache/file-lifecycle-${crypto.randomUUID()}.mjs`);
   await mkdir(resolve(target, '..'), { recursive: true });
   await build({ entryPoints: [new URL('./harness/file-lifecycle-backend.ts', import.meta.url).pathname], outfile: target,
@@ -15,11 +16,22 @@ const setup = async (browser: Browser, fullApp = false, libraryCount = 0, savedL
   const pages: Page[] = [];
   const fixture = await createFileLifecycleFixture({ emit: event => { for (const page of pages) void page.evaluate(event => {
     (window as unknown as { queueTestEvent?(e: unknown): void }).queueTestEvent?.(event);
-  }, { ...event, cursor: Date.now() }).catch(() => {}); } });
+  }, { ...event, cursor: Date.now() }).catch(() => {}); } }, false, cloudUpdate, { recipientDownloads });
+  let fileId = fixture.fileId;
+  if (cloudUpdate) {
+    const cloud = fixture.cloudSource!, record_id = remoteFileRecordId('google.work.file', 'runbook');
+    cloud.add('runbook', 'Runbook.txt', { mime_type: 'text/plain' });
+    cloud.respond('Original cloud runbook.', 'text/plain');
+    const selected = await fixture.rpc('data.file.attachments.remote.get', { record_id }) as CloudFileSelection;
+    const imported = await fixture.rpc('data.file.attachments.import', { record_id, selection_revision: selected.selection_revision,
+      import_id: crypto.randomUUID() }) as FileAttachmentSelection;
+    fileId = imported.file_id;
+  }
   for (let i = 1; i < libraryCount; i++) await fixture.files!.ingest({ filename: `Invoice ${String(i).padStart(3, '0')}.txt`,
     bytes: Buffer.from(`Invoice body ${i}`), mime_type: 'text/plain', origin: 'webclient_upload', source_id: `saved-test-${i}`, scan_status: 'clean' });
-  const context = await browser.newContext();
+  const context = await browser.newContext(contextOptions);
   const calls: string[] = []; let loseAck = false, restoreSupport = true, failUsage = false;
+  let downloadLinkPageSize: number | undefined, failSetRevoke = false;
   let mutationGate: Promise<void> | undefined, releaseMutation: (() => void) | undefined;
   let listGate: Promise<void> | undefined, releaseList: (() => void) | undefined;
   let waitingForList = false;
@@ -37,7 +49,13 @@ const setup = async (browser: Browser, fullApp = false, libraryCount = 0, savedL
       if (method === 'data.file.attachments.list' && !savedListSupported) {
         await route.fulfill({ json: { error: { code: 'unknown_method', message: 'Unknown rpc method: data.file.attachments.list' } } }); return;
       }
-      let result = await fixture.rpc(method, args ?? {});
+      if (method === 'data.file.download_links.revoke_set' && failSetRevoke) {
+        failSetRevoke = false;
+        await route.fulfill({ json: { error: { code: 'unavailable', message: 'The server could not revoke this link. Try again.' } } });
+        return;
+      }
+      let result = await fixture.rpc(method, method === 'data.file.download_links.list_active' && downloadLinkPageSize
+        ? { ...args, limit: downloadLinkPageSize } : args ?? {});
       if (method === 'data.file.usage' && !restoreSupport && result && typeof result === 'object') {
         const legacy = { ...result }; Reflect.deleteProperty(legacy, 'can_restore'); result = legacy;
       }
@@ -47,9 +65,11 @@ const setup = async (browser: Browser, fullApp = false, libraryCount = 0, savedL
   });
   const data = await context.newPage(); const chat = await context.newPage(); pages.push(data, chat);
   if (fullApp) {
-    await data.addInitScript(() => {
+    await data.addInitScript(recipientDownloads => {
       Object.assign(window, { __connectionsFixture: async (method: string, args: unknown) => {
-        if (['collection.listInstances', 'collection.list', 'collection.get', 'data.file.usage', 'data.file.mutate', 'data.file.rename', 'data.file.versions.restore', 'data.file.read', 'data.file.attachments.list', 'data.file.attachments.preview', 'upload.create', 'upload.probe', 'upload.finalize', 'upload.delete'].includes(method)) {
+        if (['collection.listInstances', 'collection.list', 'collection.get', 'data.file.usage', 'data.file.mutate', 'data.file.rename', 'data.file.versions.restore', 'data.file.versions.text', 'data.file.read', 'data.file.attachments.list', 'data.file.attachments.preview', 'data.file.attachments.convert', 'data.file.attachments.cloud_update', 'upload.create', 'upload.probe', 'upload.finalize', 'upload.delete'].includes(method)
+          || method.startsWith('data.file.download_links.') || method.startsWith('reception.file_version_request.')
+          || (recipientDownloads && method === 'collection.mail.list')) {
           const response = await fetch('/file-lifecycle-rpc', { method: 'POST', body: JSON.stringify({ method, args }) });
           const envelope = await response.json();
           return envelope.error ? { error: typeof envelope.error === 'string' ? { code: 'bad_request', message: envelope.error } : envelope.error } : envelope;
@@ -57,8 +77,8 @@ const setup = async (browser: Browser, fullApp = false, libraryCount = 0, savedL
         if (method === 'data.file.attachments.sources') return { result: { sources: [] } };
         return undefined;
       } });
-    });
-    await data.goto(`/full-app-harness.html?journey=verification${libraryCount ? '#data/files' : `#data/files/record/received/${encodeURIComponent(fixture.fileId)}`}`);
+    }, recipientDownloads);
+    await data.goto(`/full-app-harness.html?journey=verification${libraryCount ? '#data/files' : `#data/files/record/received/${encodeURIComponent(fileId)}`}`);
     await data.waitForFunction(() => window.__app?.ready === true);
   } else {
     await data.goto(`/file-lifecycle-harness.html?file=${encodeURIComponent(fixture.fileId)}`);
@@ -66,7 +86,9 @@ const setup = async (browser: Browser, fullApp = false, libraryCount = 0, savedL
   }
   await chat.goto('/chat-queue-harness.html');
   await expect(chat.locator('body')).toHaveAttribute('data-ready', 'true');
-  return { data, chat, fixture, calls, loseAck: () => { loseAck = true; }, failUsage: () => { failUsage = true; },
+  return { data, chat, fileId, fixture, calls, loseAck: () => { loseAck = true; }, failUsage: () => { failUsage = true; },
+    downloadLinkPageSize: (size: number) => { downloadLinkPageSize = size; },
+    failSetRevoke: () => { failSetRevoke = true; },
     listSupport: (supported: boolean) => { savedListSupported = supported; },
     restoreSupport: (enabled: boolean) => { restoreSupport = enabled; },
     holdMutation: () => { mutationGate = new Promise(resolve => { releaseMutation = resolve; }); },
@@ -79,8 +101,95 @@ const setup = async (browser: Browser, fullApp = false, libraryCount = 0, savedL
     fixture.release(); await context.close(); fixture.close(); await rm(target, { force: true });
   } };
 };
+const moreFileActions = (page: Page) => page.getByLabel('More file actions', { exact: true });
+const openActiveFileLinks = async (page: Page) => {
+  await moreFileActions(page).click();
+  await page.getByRole('button', { name: 'Active download links', exact: true }).click();
+};
+
 const openUsage = async (page: Page) => { await page.getByRole('button', { name: 'Manage file', exact: true }).click();
   await expect(page.locator('[data-file-lifecycle]')).toContainText('1 message in 1 conversation'); };
+
+const saveTextVersion = async (fixture: Awaited<ReturnType<typeof Factory>>, filename: string, text: string) => {
+  const bytes = Buffer.from(text);
+  const record_id = fixture.fileId;
+  const files = fixture.files!;
+  await files.updateLibraryFile!({
+    record_id, revision: files.attachmentLifecycle!.preview(record_id).version_history!.revision, mode: 'add_version',
+  }, { upload_id: crypto.randomUUID(), filename, mime_type: 'text/plain',
+    content_hash: await fixture.blobs!.put(bytes), size_bytes: bytes.length }, () => {});
+};
+
+test('checks a saved cloud copy and saves the previewed update as a version of the same file', async ({ browser }) => {
+  const f = await setup(browser, true, 0, true, true);
+  try {
+    await f.data.setViewportSize({ width: 390, height: 844 });
+    const lifecycle = f.fixture.files!.attachmentLifecycle!;
+    const original = lifecycle.preview(f.fileId).version_history!;
+    await f.data.getByRole('button', { name: 'Manage file', exact: true }).click();
+    const checkOriginal = async () => {
+      await f.data.getByRole('button', { name: 'Update file', exact: true }).click();
+      await f.data.getByRole('button', { name: 'Check original', exact: true }).click();
+    };
+    await checkOriginal();
+    await expect(f.data.getByText('Already up to date.', { exact: true })).toBeVisible();
+    expect(lifecycle.preview(f.fileId).version_history!.older).toEqual([]);
+
+    const cloud = f.fixture.cloudSource!;
+    cloud.add('runbook', 'Runbook.txt', { mime_type: 'text/plain', revision: 'v2' });
+    cloud.respond('Revised cloud runbook.', 'text/plain');
+    await checkOriginal();
+    const dialog = f.data.getByRole('dialog', { name: 'Check original', exact: true });
+    await expect(dialog.getByText('Revised cloud runbook.', { exact: true })).toBeVisible();
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    expect(lifecycle.preview(f.fileId).version_history!.revision).toBe(original.revision);
+    await f.data.getByRole('button', { name: 'Check original', exact: true }).click();
+    await expect(dialog.getByText('Revised cloud runbook.', { exact: true })).toBeVisible();
+    cloud.respond('A newer change after preview.', 'text/plain');
+    await dialog.getByRole('button', { name: 'Save as new version', exact: true }).click();
+    await expect(f.data.getByText('New file version saved.', { exact: true })).toBeVisible();
+    await f.data.getByRole('button', { name: 'Version history', exact: true }).click();
+    await expect(f.data.getByRole('region', { name: 'Version history', exact: true })).toContainText('Current · Runbook.txt');
+    const history = lifecycle.preview(f.fileId).version_history!;
+    expect(history.older).toHaveLength(1);
+    expect(history.older[0]?.content_hash).toBe(original.current_content_hash);
+    const body = await f.fixture.rpc('data.file.read', { record_id: f.fileId }) as { bytes_b64: string };
+    expect(Buffer.from(body.bytes_b64, 'base64').toString()).toBe('Revised cloud runbook.');
+    expect(cloud.downloads()).toBe(4);
+  } finally { await f.close(); }
+});
+
+test('requests a new library version and reviews the upload against the changed current version', async ({ browser }) => {
+  const f = await setup(browser, true);
+  try {
+    await f.data.setViewportSize({ width: 390, height: 844 });
+    await openUsage(f.data);
+    await f.data.getByRole('button', { name: 'Update file', exact: true }).click();
+    await f.data.getByRole('button', { name: 'Request a new version', exact: true }).click();
+    const dialog = f.data.getByRole('dialog', { name: 'Request a new version' });
+    await dialog.getByRole('button', { name: 'Create upload link', exact: true }).click();
+    const link = dialog.getByLabel('One-time upload link');
+    await expect(link).toHaveValue(/^https:\/\/uploads\.example\.test\/reception\/drop\//);
+    const endpointId = new URL(await link.inputValue()).pathname.split('/').at(-1)!;
+    await f.fixture.receiveRequestedVersion(endpointId, 'Revised instructions from the supplier');
+    const record_id = f.fixture.fileId;
+    const lifecycle = f.fixture.files!.attachmentLifecycle!;
+    await f.fixture.rpc('data.file.rename', { record_id, revision: lifecycle.preview(record_id).revision, filename: 'Current instructions.pdf' });
+    await dialog.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(dialog).toContainText('The library file changed since you requested the upload.');
+    await expect(dialog).toContainText('Current instructions.pdf');
+    await dialog.getByRole('button', { name: 'Preview upload', exact: true }).click();
+    const preview = f.data.getByRole('dialog', { name: 'File preview' });
+    await expect(preview.getByLabel('File text')).toHaveText('Revised instructions from the supplier');
+    await preview.getByRole('button', { name: 'Close preview', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Add as new version', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(f.data.locator('[data-file-lifecycle-notice]')).toHaveText('New file version saved.');
+    await f.data.getByRole('button', { name: 'Version history', exact: true }).click();
+    await expect(f.data.getByRole('region', { name: 'Version history', exact: true })).toContainText('Current instructions.pdf');
+    expect((await f.fixture.files!.readBytes(record_id)).bytes.toString()).toBe('Revised instructions from the supplier');
+  } finally { await f.close(); }
+});
 
 test('reviews selected saved files, reports a changed review without retrying writes, and restores the confirmed archives', async ({ browser }, testInfo) => {
   const f = await setup(browser, true, 4);
@@ -177,19 +286,24 @@ test('Saved files pages past 100 and searches the complete retained library, wit
   } finally { await f.close(); }
 });
 
-test('Saved files keeps the searched page and reading position through preview and download on a narrow screen', async ({ browser }) => {
-  const f = await setup(browser, true, 137);
+test('Saved files exposes browsing on a short phone and keeps the searched page through preview and download', async ({ browser }) => {
+  const f = await setup(browser, true, 137, true, false, false, {
+    viewport: { width: 390, height: 620 }, isMobile: true, hasTouch: true,
+  });
   try {
-    await f.data.setViewportSize({ width: 390, height: 844 });
     const search = f.data.getByRole('searchbox', { name: 'Search saved files' });
-    await search.fill('Invoice'); await search.press('Enter');
-    const rows = f.data.locator('[data-collection-record]'); await expect(rows).toHaveCount(30);
+    const rows = f.data.locator('[data-collection-record]');
+    await expect(rows).toHaveCount(30);
+    await expect(search).toBeInViewport({ ratio: 1 });
+    await expect(rows.nth(1)).toBeInViewport({ ratio: 1 });
+    await search.fill('Invoice'); await f.data.getByRole('button', { name: 'Search files', exact: true }).tap();
+    await expect(f.data.locator('[data-saved-file-status]')).toContainText('for “Invoice”');
     for (const count of [60, 90]) { await f.data.getByRole('button', { name: 'Load more files', exact: true }).click(); await expect(rows).toHaveCount(count); }
     const row = rows.nth(79); const id = (await row.getAttribute('data-collection-record'))!;
     const filename = f.fixture.files!.get(id)!.hot_fields.filename;
     const reads = f.calls.filter(method => method === 'data.file.attachments.list').length;
     await search.fill('Unsubmitted search');
-    await row.scrollIntoViewIfNeeded(); await row.click();
+    await row.scrollIntoViewIfNeeded(); await row.tap();
     const preview = f.data.getByRole('dialog', { name: 'File preview' });
     await expect(preview.getByLabel('File text')).toContainText('Invoice body');
     const downloading = f.data.waitForEvent('download');
@@ -204,7 +318,7 @@ test('Saved files keeps the searched page and reading position through preview a
   } finally { await f.close(); }
 });
 
-test('Files uploads from its desktop picker and drop target and retains an in-flight upload when narrowed', async ({ browser }) => {
+test('Files uploads from the picker and drop target and retains an in-flight upload when narrowed', async ({ browser }) => {
   const f = await setup(browser, true, 5);
   let releaseFinalize!: () => void;
   const finalizing = new Promise<void>(resolve => { releaseFinalize = resolve; });
@@ -247,7 +361,7 @@ test('Files uploads from its desktop picker and drop target and retains an in-fl
     await chooser.setFiles({ name: 'Picked.txt', mimeType: 'text/plain', buffer: Buffer.from('Picked bytes') });
     await expect(widget.getByText('Finalizing…')).toBeVisible();
     await f.data.setViewportSize({ width: 390, height: 844 });
-    await expect(dropTarget).toHaveText('Drop a file here, or click to choose');
+    await expect(dropTarget).toHaveText('Upload file');
     await expect(widget.getByText('Finalizing…')).toBeVisible();
     releaseFinalize();
     await expect(f.data.getByRole('button', { name: /^Picked\.txt/ })).toBeVisible();
@@ -455,6 +569,429 @@ test('archive preserves the downloadable attachment and a lost deletion acknowle
     expect(await f.data.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   } finally { await f.close(); }
 });
+
+test('creates a download link for an older version and revokes it after reopening File management', async ({ browser }) => {
+  const f = await setup(browser, true);
+  try {
+    const id = f.fixture.fileId;
+    const files = f.fixture.files!;
+    const bytes = Buffer.from('a revised document');
+    await files.updateLibraryFile!({
+      record_id: id, revision: files.attachmentLifecycle!.preview(id).version_history!.revision, mode: 'add_version',
+    }, {
+      upload_id: crypto.randomUUID(), filename: 'Revised document.txt', mime_type: 'text/plain',
+      content_hash: await f.fixture.blobs!.put(bytes), size_bytes: bytes.length,
+    }, () => {});
+    await f.data.setViewportSize({ width: 390, height: 560 });
+    await openUsage(f.data);
+    const openLinks = f.data.getByRole('button', { name: 'Download links', exact: true });
+    await openLinks.click();
+    const dialog = f.data.getByRole('dialog', { name: 'Download links' });
+    const selected = files.attachmentLifecycle!.preview(id).version_history!.older[0]!;
+    await dialog.getByLabel('File version').selectOption(selected.file_id);
+    await dialog.getByLabel('Link expires in').selectOption('hour');
+    await dialog.getByRole('button', { name: 'Create download link' }).click();
+    await expect(dialog.getByRole('textbox', { name: 'Download link', exact: true })).toHaveValue(/^https:\/\/downloads\.example\.test\/reception\/download\//);
+    const active = dialog.getByRole('region', { name: 'Active download links' });
+    await expect(active).toContainText('Attachment.pdf');
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(openLinks).toBeFocused();
+
+    await openLinks.click();
+    await expect(active).toContainText('Attachment.pdf');
+    await active.getByRole('button', { name: 'Revoke link' }).click();
+    await expect(dialog.getByRole('status')).toHaveText('Download link revoked.');
+    await expect(active).toContainText('No active links for this file.');
+  } finally { await f.close(); }
+});
+
+test('creates and verifies a Specific recipient download link on a phone', async ({ browser }) => {
+  const f = await setup(browser, true, 0, true, false, true);
+  const guestContext = await browser.newContext({ viewport: { width: 390, height: 560 }, ignoreHTTPSErrors: true });
+  const forwardedContext = await browser.newContext({ ignoreHTTPSErrors: true });
+  try {
+    await f.fixture.serveDownloads();
+    await f.data.setViewportSize({ width: 390, height: 560 });
+    await openUsage(f.data);
+    await f.data.getByRole('button', { name: 'Download links', exact: true }).click();
+    const dialog = f.data.getByRole('dialog', { name: 'Download links', exact: true });
+    await dialog.getByLabel('Who can download').selectOption('recipient');
+    await dialog.getByLabel('Recipient email').fill('customer@example.test');
+    const sender = dialog.getByLabel('Send code from');
+    await expect(sender.getByRole('option')).toHaveCount(2);
+    await sender.selectOption('work');
+    const create = dialog.getByRole('button', { name: 'Create download link', exact: true });
+    await expect(create).toBeInViewport();
+    await create.click();
+    const link = dialog.getByRole('textbox', { name: 'Download link', exact: true });
+    await expect(link).toHaveValue(/^https:\/\/127\.0\.0\.1:\d+\/reception\/download\//);
+    const shared = await link.inputValue();
+    expect(f.calls).toContain('data.file.download_links.create_recipient');
+    expect(f.calls).not.toContain('data.file.download_links.create');
+
+    const guest = await guestContext.newPage();
+    await guest.goto(shared);
+    await expect(guest.getByRole('heading', { name: 'Verify to download' })).toBeVisible();
+    await expect(guest.locator('body')).not.toContainText('Attachment.pdf');
+    await expect(guest.locator('body')).not.toContainText('customer@example.test');
+    expect(f.fixture.deliveredCodes).toHaveLength(0);
+    await guest.getByRole('button', { name: 'Email a code', exact: true }).click();
+    await expect(guest.getByRole('status')).toHaveText('Code sent.');
+    expect(f.fixture.deliveredCodes).toMatchObject([{ email: 'customer@example.test', sender: 'work' }]);
+    await guest.getByLabel('Verification code', { exact: true }).fill(f.fixture.deliveredCodes[0]!.code);
+    await guest.getByRole('button', { name: 'Verify code', exact: true }).click();
+    await expect(guest.getByRole('heading', { name: 'Ready to download' })).toBeVisible();
+    const downloadLink = guest.getByRole('link', { name: 'Download file', exact: true });
+    const forwarded = await forwardedContext.newPage();
+    await forwarded.goto(new URL((await downloadLink.getAttribute('href'))!, shared).href);
+    await expect(forwarded.getByRole('heading', { name: 'Verify to download' })).toBeVisible();
+    await expect(forwarded.getByRole('link', { name: 'Download file', exact: true })).toHaveCount(0);
+    const [download] = await Promise.all([guest.waitForEvent('download'), downloadLink.click()]);
+    expect(download.suggestedFilename()).toBe('Attachment.pdf');
+    expect(await readFile((await download.path())!, 'utf8')).toBe('%PDF-original-file');
+
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await f.data.goto('/full-app-harness.html?journey=verification#data/files');
+    await openActiveFileLinks(f.data);
+    const active = f.data.getByRole('dialog', { name: 'Active download links', exact: true });
+    const row = active.getByRole('button', { name: /Attachment\.pdf Specific recipient/ });
+    await row.click();
+    const details = active.getByRole('region', { name: 'Selected download link', exact: true });
+    await expect(details).toContainText('Specific recipient · customer@example.test · Verified');
+    await expect(details).toContainText('1 verified download');
+    await details.getByRole('button', { name: 'Revoke link', exact: true }).click();
+    await expect(row).toHaveCount(0);
+    const ended = await guest.goto(shared);
+    expect(ended?.status()).toBe(404);
+  } finally {
+    await forwardedContext.close();
+    await guestContext.close();
+    await f.close();
+  }
+});
+
+test('finds and revokes a saved file link without affecting another file’s download', async ({ browser, request }) => {
+  const f = await setup(browser, true, 2);
+  try {
+    await f.data.setViewportSize({ width: 390, height: 560 });
+    await f.fixture.serveDownloads();
+    const files = f.fixture.files!;
+    const first = f.fixture.fileId;
+    const second = files.list({ platform: 'file', slug: 'received', limit: 10 })
+      .find(row => row.hot_fields.filename === 'Invoice 001.txt')!.record_id;
+    const bytes = Buffer.from('a revised document');
+    await files.updateLibraryFile!({
+      record_id: first, revision: files.attachmentLifecycle!.preview(first).version_history!.revision, mode: 'add_version',
+    }, {
+      upload_id: crypto.randomUUID(), filename: 'Revised document.txt', mime_type: 'text/plain',
+      content_hash: await f.fixture.blobs!.put(bytes), size_bytes: bytes.length,
+    }, () => {});
+    const histories = [first, second].map(id => files.attachmentLifecycle!.preview(id).version_history!);
+    const share = async (record_id: string, version: typeof histories[number]['current']) =>
+      await f.fixture.rpc('data.file.download_links.create', {
+        record_id, version_id: version.file_id, selection_revision: version.selection_revision,
+        request_id: crypto.randomUUID(), lifetime: 'day',
+      }) as FileDownloadLinkCreated;
+    const older = await share(first, histories[0]!.older[0]!);
+    const current = await share(second, histories[1]!.current);
+    const original = await request.get(older.share_url);
+    expect(original.ok()).toBe(true);
+    expect(await original.text()).toBe('%PDF-original-file');
+
+    const opener = moreFileActions(f.data);
+    const dialog = f.data.getByRole('dialog', { name: 'Active download links', exact: true });
+    const oldRow = dialog.getByRole('button', { name: /Revised document\.txt Older version/ });
+    const currentRow = dialog.getByRole('button', { name: /Invoice 001\.txt Current version/ });
+    const details = dialog.getByRole('region', { name: 'Selected download link', exact: true });
+    await openActiveFileLinks(f.data);
+    await expect(oldRow).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Close', exact: true })).toBeFocused();
+    await oldRow.click();
+    await expect(details).toContainText('Older version · Attachment.pdf');
+    await expect(details).toContainText('Expires');
+    await expect(details).toContainText(/1 completed download · Last /);
+    await f.data.keyboard.press('Escape');
+    await expect(opener).toBeFocused();
+
+    await openActiveFileLinks(f.data);
+    await currentRow.click();
+    await expect(details).toContainText('Current version');
+    await expect(details).toContainText('No recorded downloads');
+    await details.getByRole('button', { name: 'Open file', exact: true }).click();
+    const fileHeading = f.data.getByRole('heading', { name: 'Invoice 001.txt', exact: true });
+    await expect(fileHeading).toBeFocused();
+    await expect(f.data).toHaveURL(new RegExp(`#data/files/record/received/${encodeURIComponent(second)}$`));
+    await f.data.goBack();
+
+    await openActiveFileLinks(f.data);
+    await oldRow.click();
+    await details.getByRole('button', { name: 'Revoke link', exact: true }).click();
+    await expect(dialog.getByRole('status')).toHaveText('Download link revoked.');
+    await expect(oldRow).toHaveCount(0);
+    await expect(currentRow).toBeVisible();
+    expect((await request.get(older.share_url)).status()).toBe(404);
+    const remaining = await request.get(current.share_url);
+    expect(remaining.ok()).toBe(true);
+    expect(await remaining.text()).toBe('Invoice body 1');
+  } finally { await f.close(); }
+});
+
+test('shares selected saved versions and revokes their link from Files', async ({ browser }) => {
+  const f = await setup(browser, true, 3);
+  try {
+    await f.data.setViewportSize({ width: 390, height: 480 });
+    const share = f.data.getByRole('button', { name: 'Share selected files', exact: true });
+    const select = (name: string) => f.data.getByRole('checkbox', { name: `Select ${name}`, exact: true });
+    await select('Attachment.pdf').check();
+    await expect(share).toHaveCount(0);
+    await select('Invoice 001.txt').check();
+    await share.click();
+
+    const review = f.data.getByRole('dialog', { name: 'Share selected files', exact: true });
+    const list = review.getByRole('list', { name: 'Files to share' });
+    await expect(list.getByRole('listitem')).toHaveCount(2);
+    await expect(list).toContainText('Attachment.pdf');
+    await expect(list).toContainText('Invoice 001.txt');
+    await expect(list.getByRole('listitem').first()).toContainText('Saved');
+    await expect(review.getByRole('button', { name: 'Cancel' })).toBeInViewport();
+    const create = review.getByRole('button', { name: 'Create download link', exact: true });
+    await expect(create).toBeInViewport();
+    await review.getByLabel('Link expires in').selectOption('hour');
+    await create.click();
+    await expect(review.getByRole('textbox', { name: 'Download link', exact: true }))
+      .toHaveValue(/^https:\/\/downloads\.example\.test\/reception\/download\/set\/[^?]+\?t=/);
+    await expect(review.getByRole('status')).toContainText('Link created for 2 files.');
+    await review.getByRole('button', { name: 'Done', exact: true }).click();
+    await expect(share).toBeFocused();
+
+    await openActiveFileLinks(f.data);
+    const active = f.data.getByRole('dialog', { name: 'Active download links', exact: true });
+    await active.getByRole('button', { name: /^2 shared files/ }).click();
+    const details = active.getByRole('region', { name: 'Selected download link', exact: true });
+    const versions = details.getByRole('list', { name: 'Shared versions', exact: true });
+    await expect(versions.getByText('Attachment.pdf', { exact: true })).toBeVisible();
+    await expect(versions.getByText('Invoice 001.txt', { exact: true })).toBeVisible();
+    await details.getByRole('button', { name: 'Revoke shared link', exact: true }).click();
+    await expect(active.getByRole('status')).toHaveText('Download link revoked. No active download links.');
+    expect(f.calls.filter(method => method === 'data.file.download_links.create_set')).toHaveLength(1);
+    expect(f.calls.filter(method => method === 'data.file.download_links.revoke_set')).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
+test('keeps a shared set selected while paging and reports a refused revoke beside its control', async ({ browser }) => {
+  const f = await setup(browser, true, 4);
+  try {
+    await f.data.setViewportSize({ width: 1280, height: 620 });
+    const files = f.fixture.files!;
+    const share = async (filenames: string[], lifetime: 'hour' | 'day') => {
+      const records = files.list({ platform: 'file', slug: 'received', limit: 10 });
+      return await f.fixture.rpc('data.file.download_links.create_set', {
+        request_id: crypto.randomUUID(), lifetime,
+        files: filenames.map(filename => {
+          const record_id = records.find(row => row.hot_fields.filename === filename)!.record_id;
+          const version = files.attachmentLifecycle!.selection(record_id);
+          return { record_id, version_id: version.file_id, selection_revision: version.selection_revision };
+        }),
+      }) as FileDownloadSetCreated;
+    };
+    const first = await share(['Attachment.pdf', 'Invoice 001.txt'], 'hour');
+    await share(['Invoice 002.txt', 'Invoice 003.txt'], 'day');
+    f.downloadLinkPageSize(1);
+    await openActiveFileLinks(f.data);
+    const dialog = f.data.getByRole('dialog', { name: 'Active download links', exact: true });
+    const firstRow = dialog.getByRole('button', { name: /^2 shared files.*Attachment\.pdf.*Invoice 001\.txt/ });
+    const secondRow = dialog.getByRole('button', { name: /^2 shared files.*Invoice 002\.txt.*Invoice 003\.txt/ });
+    const detail = dialog.getByRole('region', { name: 'Selected download link', exact: true });
+    await firstRow.click();
+    await expect(detail).toContainText('Attachment.pdf');
+    const more = dialog.getByRole('button', { name: 'Load more links', exact: true });
+    await expect(more).toBeInViewport();
+    await more.click();
+    await expect(secondRow).toBeFocused();
+    await expect(firstRow).toHaveAttribute('aria-expanded', 'true');
+    await expect(detail).toContainText('Attachment.pdf');
+
+    await secondRow.click();
+    await expect(detail).toContainText('Invoice 003.txt');
+    const revoke = detail.getByRole('button', { name: 'Revoke shared link', exact: true });
+    f.failSetRevoke();
+    await revoke.click();
+    const error = detail.getByRole('alert');
+    await expect(error).toHaveText('The server could not revoke this link. Try again.');
+    await expect(error).toBeInViewport({ ratio: 1 });
+    await expect(revoke).toBeFocused();
+    await expect(secondRow).toHaveAttribute('aria-expanded', 'true');
+
+    await revoke.click();
+    await expect(dialog.getByRole('status')).toHaveText('Download link revoked.');
+    await expect(secondRow).toHaveCount(0);
+    await expect(firstRow).toBeFocused();
+    const active = await f.fixture.rpc('data.file.download_links.list_active', { include_sets: true }) as { sets: FileDownloadSetCreated['link'][] };
+    expect(active.sets.map(link => link.link_id)).toEqual([first.link.link_id]);
+  } finally { await f.close(); }
+});
+
+test('publishes a replacement on the shared file page and keeps both versions’ download history', async ({ browser }) => {
+  const f = await setup(browser, true, 2);
+  try {
+    await f.data.setViewportSize({ width: 390, height: 480 });
+    await f.fixture.serveDownloads();
+    const files = f.fixture.files!;
+    const invoice = files.list({ platform: 'file', slug: 'received', limit: 10 })
+      .find(row => row.hot_fields.filename === 'Invoice 001.txt')!.record_id;
+    const lifecycle = files.attachmentLifecycle!;
+    const shared = await f.fixture.rpc('data.file.download_links.create_set', {
+      request_id: crypto.randomUUID(), lifetime: 'hour',
+      files: [invoice, f.fileId].map(record_id => {
+        const selected = lifecycle.selection(record_id);
+        return { record_id, version_id: selected.file_id, selection_revision: selected.selection_revision };
+      }),
+    }) as FileDownloadSetCreated;
+    const guest = await f.data.context().newPage();
+    await guest.goto(shared.share_url);
+    const oldLink = await guest.getByRole('link', { name: 'Invoice 001.txt', exact: true }).getAttribute('href');
+    const prior = new URL(oldLink!, shared.share_url);
+    expect(await (await fetch(prior)).text()).toBe('Invoice body 1');
+
+    await openActiveFileLinks(f.data);
+    const active = f.data.getByRole('dialog', { name: 'Active download links', exact: true });
+    const sharedRow = active.getByRole('button', { name: /^2 shared files/ });
+    const details = active.getByRole('region', { name: 'Selected download link', exact: true });
+    await sharedRow.click();
+    const opener = details.getByRole('button', { name: 'Replace shared version of Invoice 001.txt', exact: true });
+    await expect(opener).toBeVisible();
+
+    const bytes = Buffer.from('Corrected invoice');
+    await files.updateLibraryFile!({
+      record_id: invoice, revision: lifecycle.preview(invoice).version_history!.revision, mode: 'add_version',
+    }, {
+      upload_id: crypto.randomUUID(), filename: 'Invoice corrected.txt', mime_type: 'text/plain',
+      content_hash: await f.fixture.blobs!.put(bytes), size_bytes: bytes.length,
+    }, () => {});
+    await opener.click();
+    const editor = f.data.getByRole('dialog', { name: 'Replace shared version', exact: true });
+    await expect(editor.getByText(/Currently shared.*Invoice 001\.txt/)).toBeVisible();
+    const choice = editor.getByRole('combobox', { name: 'Replacement version', exact: true });
+    await expect(choice).toBeVisible();
+    await choice.selectOption(invoice, { timeout: 10_000 });
+    const publish = editor.getByRole('button', { name: 'Replace shared version', exact: true });
+    await expect(publish).toBeInViewport();
+    expect(await (await fetch(prior)).text()).toBe('Invoice body 1');
+    await publish.click();
+    await expect(editor).toBeHidden();
+    await expect(active.getByRole('status')).toHaveText('Shared version replaced.');
+    await expect(active.getByRole('button', { name: 'Replace shared version of Invoice corrected.txt', exact: true })).toBeFocused();
+
+    await guest.goto(prior.href);
+    await guest.getByRole('link', { name: 'Reopen the shared page', exact: true }).click();
+    await expect(guest).toHaveURL(shared.share_url);
+    const updated = await guest.getByRole('link', { name: 'Invoice corrected.txt', exact: true }).getAttribute('href');
+    const response = await fetch(new URL(updated!, shared.share_url));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('Corrected invoice');
+
+    await active.getByRole('button', { name: 'Close', exact: true }).click();
+    await openActiveFileLinks(f.data);
+    await sharedRow.click();
+    await expect(details.getByText(/1 completed download · Last /)).toBeVisible();
+    await details.getByText('Earlier version downloads', { exact: true }).click();
+    const history = details.getByRole('list', { name: 'Earlier version downloads', exact: true });
+    await expect(history.getByRole('listitem')).toContainText('Invoice 001.txt');
+    await expect(history.getByRole('listitem')).toContainText(/2 completed downloads · Last /);
+    expect(f.calls.filter(method => method === 'data.file.download_links.replace_set_version')).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
+test('compares the selected saved copies after an upload and uses approval for a converted version', async ({ browser }) => {
+  const f = await setup(browser, true);
+  try {
+    await f.data.setViewportSize({ width: 390, height: 560 });
+    await saveTextVersion(f.fixture, 'Earlier scope.txt', 'Statement of work\nDue Friday\nReview on delivery');
+    await saveTextVersion(f.fixture, 'Reviewed scope.txt', 'Statement of work\nDue Monday\nReview on delivery');
+    await openUsage(f.data);
+    await f.data.getByRole('button', { name: 'Version history', exact: true }).click();
+    const opener = f.data.getByRole('button', { name: 'Compare versions', exact: true });
+    await opener.click();
+    const dialog = f.data.getByRole('dialog', { name: 'Compare versions', exact: true });
+    const result = dialog.getByRole('region', { name: 'Text changes', exact: true });
+    const compare = dialog.getByRole('button', { name: 'Compare text', exact: true });
+    const earlier = dialog.getByRole('combobox', { name: 'Earlier version', exact: true });
+    const later = dialog.getByRole('combobox', { name: 'Later version', exact: true });
+    expect(await earlier.evaluate((select: HTMLSelectElement) => select.selectedOptions[0]?.textContent)).toContain('Earlier scope.txt');
+    expect(await later.evaluate((select: HTMLSelectElement) => select.selectedOptions[0]?.textContent)).toContain('Reviewed scope.txt');
+
+    await saveTextVersion(f.fixture, 'New upload.txt', 'Due Thursday');
+    await compare.click();
+    await expect(result).toContainText('− Due Friday');
+    await expect(result).toContainText('+ Due Monday');
+    await expect(result).not.toContainText('Due Thursday');
+
+    const conversion = f.fixture.previewConversion;
+    conversion.readers = ['markitdown']; conversion.mode = 'hold'; conversion.text = 'Statement of work\nDue Wednesday\nReview on delivery';
+    await earlier.selectOption({ label: await earlier.locator('option').filter({ hasText: 'Attachment.pdf' }).textContent() ?? '' });
+    await compare.click();
+    await expect(dialog.getByRole('link', { name: /Review approval/ })).toBeVisible();
+    await conversion.approve();
+    await expect(result).toContainText('Compared extracted text');
+    await expect(result).toContainText('− Due Wednesday');
+    await expect(result).toContainText('+ Due Monday');
+    expect(conversion.runs).toBe(1);
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(opener).toBeFocused();
+  } finally { await f.close(); }
+});
+
+for (const layout of [
+  { name: 'desktop', viewport: { width: 1280, height: 620 }, touch: false },
+  { name: 'phone', viewport: { width: 390, height: 620 }, touch: true },
+]) {
+  test(`keeps both saved versions in reach while reading file changes on ${layout.name}`, async ({ browser }) => {
+    const f = await setup(browser, true, 0, true, false, false, {
+      viewport: layout.viewport, hasTouch: layout.touch, isMobile: layout.touch,
+    });
+    try {
+      const text = (date: string) => Array.from({ length: 16 }, (_, index) =>
+        `Section ${index + 1}\n${date} handover for section ${index + 1}\nConfirm acceptance with the project lead`).join('\n\n');
+      const prefix = 'Workshop refurbishment service agreement and provisional installation acceptance checklist ';
+      const tenderName = prefix + 'tender.txt';
+      const reviewedName = prefix + 'reviewed.txt';
+      const signedName = prefix + 'signed.txt';
+      await saveTextVersion(f.fixture, tenderName, text('Thursday'));
+      await saveTextVersion(f.fixture, reviewedName, text('Friday'));
+      await saveTextVersion(f.fixture, signedName, text('Monday'));
+      const activate = (control: Locator) => layout.touch ? control.tap() : control.click();
+      await openUsage(f.data);
+      await activate(f.data.getByRole('button', { name: 'Version history', exact: true }));
+      const opener = f.data.getByRole('button', { name: 'Compare versions', exact: true });
+      await activate(opener);
+      const dialog = f.data.getByRole('dialog', { name: 'Compare versions', exact: true });
+      const result = dialog.getByRole('region', { name: 'Text changes', exact: true });
+      const earlier = dialog.getByRole('combobox', { name: 'Earlier version', exact: true });
+      const later = dialog.getByRole('combobox', { name: 'Later version', exact: true });
+      const compare = dialog.getByRole('button', { name: 'Compare text', exact: true });
+      await activate(compare);
+      const lastChange = result.getByText('+ Monday handover for section 16', { exact: true });
+      await lastChange.scrollIntoViewIfNeeded();
+      await expect(lastChange).toBeInViewport({ ratio: 1 });
+      await expect(earlier).toBeInViewport({ ratio: 1 });
+      await expect(later).toBeInViewport({ ratio: 1 });
+      await expect(dialog.getByText(reviewedName, { exact: true })).toBeInViewport({ ratio: 1 });
+      await expect(dialog.getByText(signedName, { exact: true })).toBeInViewport({ ratio: 1 });
+      await expect(compare).toBeInViewport({ ratio: 1 });
+
+      const tender = earlier.locator('option').filter({ hasText: tenderName });
+      await earlier.selectOption(await tender.getAttribute('value') ?? '');
+      await expect(result).toBeHidden();
+      await expect(dialog.getByText(tenderName, { exact: true })).toBeInViewport({ ratio: 1 });
+      await activate(compare);
+      await expect(result.getByText('− Thursday handover for section 1', { exact: true })).toBeInViewport({ ratio: 1 });
+      await expect(result.getByText('+ Monday handover for section 1', { exact: true })).toBeVisible();
+      await expect(result.getByText(/Friday handover/)).toHaveCount(0);
+      await activate(dialog.getByRole('button', { name: 'Close', exact: true }));
+      await expect(opener).toBeFocused();
+    } finally { await f.close(); }
+  });
+}
 
 test('updates saved files on a phone with optional history, restores versions and reviews exact deletion scopes', async ({ browser }) => {
   const f = await setup(browser, true);

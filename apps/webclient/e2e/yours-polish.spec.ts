@@ -120,17 +120,21 @@ test('Refresh and a pending editor give feedback while another selection can sti
   await page.evaluate(() => window.__app.releaseRpcResponses?.('yours.read')); await expect(name).toHaveValue('My TV');
 });
 
-test('Episode history leads with its full span, people and inspectable evidence', async ({ page }) => {
+test('Episode history keeps its span, people and evidence when returning from Memory settings', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto(`${HARNESS_URL}?yours=demo&contact_history&occasion_history#yours/episodes`);
   const route = page.locator('[data-recued-yours]'); const episode = route.locator('[data-yours-episode="museum"]');
-  await route.getByRole('group', { name: 'Episode timeline', exact: true }).getByRole('button', { name: 'Museum afternoon', exact: true }).click();
+  const row = route.getByRole('group', { name: 'Episode timeline', exact: true }).getByRole('button', { name: 'Museum afternoon', exact: true });
+  await row.click();
   await expect(episode).toContainText('2025'); await expect(episode).toContainText(' – '); await expect(episode).toContainText('With Ana');
   await expect(episode.getByRole('link', { name: 'Open source record', exact: true })).toHaveAttribute('href', /personal.*flowers/u);
-  expect(await route.evaluate(root => {
-    const episode = root.querySelector('[data-yours-episode]')!; const management = [...root.querySelectorAll('section')].find(section => section.querySelector('h3')?.textContent === 'Memory settings')!;
-    return !!(episode.compareDocumentPosition(management) & Node.DOCUMENT_POSITION_FOLLOWING);
-  })).toBe(true);
+  const settings = route.getByRole('link', { name: 'Memory settings', exact: true });
+  await settings.click();
+  await expect(route.getByRole('heading', { name: 'Memory settings', exact: true })).toBeVisible();
+  await route.getByRole('link', { name: 'Back to episodes', exact: true }).click();
+  await expect(settings).toBeFocused();
+  await expect(row).toHaveAttribute('aria-current', 'true');
+  await expect(episode.getByRole('link', { name: 'Open source record', exact: true })).toHaveAttribute('href', /personal.*flowers/u);
 });
 
 test.describe('Phone usability', () => {

@@ -348,6 +348,15 @@ describe('one invite starts one run', () => {
     expect(created(box.fileEvents)).toEqual([{ filename: 'invite.ics', mime_type: 'text/calendar', wakes: false }]);
   });
 
+  it('D-413 ruling 5 — an invite its provider received after the first scan began wakes; one from before does not', async () => {
+    const began = 1_790_000_000_000;
+    const box = await openMailbox([
+      { ...message('before', [part('invite.ics', 'application/ics', INVITE, 'p1')]), provider_received_at: began - 86_400_000 },
+      { ...message('after', [part('invite.ics', 'application/ics', INVITE, 'p1')]), provider_received_at: began + 60_000 },
+    ]);
+    expect(created(box.fileEvents).map((e) => e.wakes)).toEqual([false, true]);
+  });
+
   it("a received file's event carries its hot fields, for a trigger filter to read before a run", async () => {
     const box = await openMailbox();
     await box.receive(message('m1', [part('invite.ics', 'application/ics', INVITE, 'p1')]));

@@ -320,6 +320,8 @@ describe('D-169 P2 Slice 5 notify toasts', () => {
     ['#data/reminder/%2F', false],
     ['#data/reminder/rem_1\n', false],
     ['#data/reminder/../settings', false],
+    ['#data/task/client%20proof%2F1', true],
+    ['#data/task/proof/edit', false],
     // D-325 — an occasion reminder and the last-time opt-in open their Yours page.
     ['#yours/occasions/occasion/occasion-anniversary', true],
     ['#yours/episodes/episode/vegas%20trip', true],
@@ -342,7 +344,13 @@ describe('D-169 P2 Slice 5 notify toasts', () => {
     ['#chat/carry-on/run%201%2Fa', true],
     ['#chat/carry-on/', false],
     ['#chat/carry-on/run-1/../../settings', false],
-    ['#chat/session/chat-1', false],
+    // D-410 slice 4a — an AI automation's case notice opens the case's Chat. One Chat, never a prefix, and never an
+    // answer inside one.
+    ['#chat/session/chat-1', true],
+    ['#chat/session/chat%2F1', true],
+    ['#chat/session/', false],
+    ['#chat/session/chat-1/answer/message-1', false],
+    ['#chat/session/chat-1/../../settings', false],
     // D-268 — a failure notice's links, as the server writes them: the automation's rules
     // (`automationRuleLink`, the recipe id encoded) and the pack where a need is fixed (`automationFixFor`).
     ['#automation/pub%2Frenewal-notice', true],
@@ -352,6 +360,13 @@ describe('D-169 P2 Slice 5 notify toasts', () => {
     ['#packs/hubspot', true],
     ['#packs/', false],
     ['#packs/hubspot/../../settings', false],
+    // D-410 slice 4b — an AI automation's unrated-messages notice opens its own page (`aiAutomationPageLink`). One dish,
+    // never a prefix, and never its log.
+    ['#automation/dishes/dish-1', true],
+    ['#automation/dishes/dish%201', true],
+    ['#automation/dishes/', false],
+    ['#automation/dishes/dish-1/log', false],
+    ['#automation/dishes/dish-1/../../settings', false],
     // ⛔ Neither spelling may be loosened into a general hash allowance.
     ['#views/../settings', false],
     ['#views/not-a-view-id', false],

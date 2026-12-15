@@ -7,6 +7,7 @@ import {
   LIVE_CONTROL_TOGGLE,
   installFullAppHooks,
 } from './helpers/full-app.js';
+import { openRecordsFilters } from './helpers/records.js';
 
 /** On a phone, everything a finger presses is at least 44px each way: the
  *  app's own phone control height (`--wc-control-h`). Checked on every route,
@@ -292,25 +293,37 @@ const STATES: State[] = [
   {
     name: 'Memory › Import',
     at: '?data=memory-rows#data/memory',
-    open: press('Import'),
+    open: async page => {
+      await press('Memory tools')(page);
+      await press('Import')(page);
+    },
     shows: (page) => page.getByRole('form', { name: 'Import memory' }),
   },
   {
     name: 'Memory › Hide from AI',
     at: '?data=memory-rows#data/memory',
-    open: press(/^Hide run from AI/),
+    open: async page => {
+      await press(/^View memory Recipe execution remembered/)(page);
+      await press(/^Hide run from AI/)(page);
+    },
     shows: (page) => page.getByRole('button', { name: 'Confirm' }),
   },
   {
     name: 'Records › Add filter',
     at: '?data=records#data/records',
-    open: press('Add filter'),
+    open: async page => {
+      await openRecordsFilters(page);
+      await press('Add filter')(page);
+    },
     shows: (page) => page.getByLabel('Filter 1 field', { exact: true }),
   },
   {
     name: 'a recipe › Schedule',
     at: '?recipe_connections=choice&recipes=installed#recipes/autorun-live-1',
-    open: press('Schedule'),
+    open: async (page) => {
+      await page.getByText('Recipe actions', { exact: true }).click();
+      await press('Schedule')(page);
+    },
     shows: (page) => page.getByRole('tab', { name: 'Schedule', selected: true }),
   },
   {

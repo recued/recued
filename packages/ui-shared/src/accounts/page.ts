@@ -39,7 +39,13 @@ import {
   oauthAppIssuerForProvider,
   selfServesOAuthCallback,
   type CollectionAuthState,
+  type CalendarFeedPreview,
+  type MailFirstRead,
+  type MailHistory,
+  type MailHistoryStart,
   type MailSyncStatus,
+  type MailboxSyncWatch,
+  type MailCheckerPin,
   type OAuthAppConfigSnapshot,
   type OAuthAppIssuer,
   type CloudFileSource,
@@ -72,7 +78,9 @@ export type AccountFieldType =
   | 'url'
   | 'number'
   | 'boolean'
-  | 'string-list';
+  | 'string-list'
+  /** D-413 slice 3 — one of a few options (`AccountField.choices`), as a `<select>`. */
+  | 'choice';
 
 /** Form values keyed by their flat field key — all strings, coerced at
  *  projection time (mirrors `ConnectionFormValues`). */
@@ -88,6 +96,8 @@ export interface AccountField {
   optional?: boolean;
   /** Seed value (string form) used when the form value is absent. */
   default?: string;
+  /** D-413 slice 3 — a `choice` field's options, built when the form renders (a label may show a date). */
+  choices?: (now: number) => ReadonlyArray<{ value: string; label: string }>;
 }
 
 /** How the mount routes this provider's projected payload to an rpc.
@@ -99,7 +109,8 @@ export type AccountEnrollTransport =
   | 'file-enroll'
   | 'mail-oauth'
   | 'calendar-oauth'
-  | 'calendar-caldav';
+  | 'calendar-caldav'
+  | 'calendar-feed';
 
 /** True for providers that authenticate via the OAuth consent popup
  *  rather than a field-form submit. */
@@ -183,14 +194,14 @@ export const validateAccountForm = (
       if (!Number.isInteger(n)) {
         return `${field.label} must be a whole number.`;
       }
-      if (field.key === 'backfill_days' && (n < 1 || n > 3650)) {
-        return 'Mail history must be between 1 and 3650 days.';
-      }
       if (field.key === 'port' || field.key === 'smtp_port') {
         if (n < 1 || n > 65535) {
           return `${field.label} must be between 1 and 65535.`;
         }
       }
+    }
+    if (field.type === 'choice' && !(field.choices?.(Date.now()) ?? []).some((choice) => choice.value === value)) {
+      return `${field.label} must be one of its choices.`;
     }
     if (field.type === 'string-list' && splitAccountList(value).length === 0) {
       return `${field.label} needs at least one entry.`;
@@ -203,9 +214,49 @@ export const validateAccountForm = (
 // Lane + provider definitions (Slice 1)
 // ════════════════════════════════════════════════════════════════
 
+const HISTORY_DAY_MS = 86_400_000;
+/** D-413 slice 3 (ruling 4) — the years setup offers; a year is 365 days. */
+export const MAIL_HISTORY_YEARS = [1, 3, 5, 10] as const;
+
+/** D-413 slice 3 — where a mailbox's history starts, from the setup's choice: `'all'`, or that many days back from
+ *  `now` (a year when the choice is missing). Sent as a date, which the mailbox keeps. */
+export const mailHistoryFromChoice = (choice: string | undefined, now: number): MailHistoryStart => {
+  if (choice === 'all') return 'all';
+  const days = Number(choice);
+  return now - (Number.isInteger(days) && days > 0 ? days : 365) * HISTORY_DAY_MS;
+};
+
+/** D-413 slice 3 — the setup's choices, each with the month it reaches back to ("1 year, from Dec 2025"): a phone's
+ *  select shows about 24 characters, and a whole date was cut in its year. */
+const mailHistoryChoices = (now: number): ReadonlyArray<{ value: string; label: string }> => [
+  ...MAIL_HISTORY_YEARS.map((years) => {
+    const from = new Date(now - years * 365 * HISTORY_DAY_MS).toLocaleDateString('en-GB', { month: 'short', year: 'numeric' });
+    return { value: String(years * 365), label: `${years} year${years === 1 ? '' : 's'}, from ${from}` };
+  }),
+  { value: 'all', label: 'All mail' },
+];
+
+/** D-413 slice 3 — where a mailbox's mail starts, as its page says it. */
+export const mailHistoryLabel = (history: MailHistory): string => history.from === null
+  ? 'All mail'
+  : `From ${new Date(history.from).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}`
+    + (history.purged ? ', where Storage purged older copies' : '');
+
+/** D-413 slice 3 — the year settings that reach further back than where a mailbox's mail starts now (ruling 4: the
+ *  same setting as at setup). None once it reads all its mail. */
+export const olderMailHistoryChoices = (history: MailHistory, now: number): ReadonlyArray<{ value: string; label: string }> => {
+  const from = history.from;
+  if (from === null) return [];
+  return mailHistoryChoices(now).filter((choice) => {
+    const start = mailHistoryFromChoice(choice.value, now);
+    return start === 'all' || start < from;
+  });
+};
+
 const MAIL_HISTORY_FIELD: AccountField = {
-  key: 'backfill_days', label: 'Mail history (days)', type: 'number', default: '400', optional: true,
-  help: 'Starts at 400 days for last year’s events; choose less if you prefer. Raw mail is normally kept for 365 days. Selected memory evidence is kept separately in Yours.',
+  // Blank is a year, as the server takes a missing start (ruling 4).
+  key: 'history', label: 'Mail history', type: 'choice', default: '365', optional: true, choices: mailHistoryChoices,
+  help: 'How far back Recued reads this mailbox. The newest mail comes in first; once it starts, the mailbox shows how many emails and about how long. You can bring in older mail later, from the mailbox\'s page. Recued keeps each copy until you purge it, in Storage.',
 };
 
 const SMTP_PROVIDER: AccountProvider = {
@@ -307,7 +358,7 @@ const IMAP_PROVIDER: AccountProvider = {
       username: (v['username'] ?? '').trim(),
       password: v['password'] ?? '',
       folders: splitAccountList(v['folders']),
-      ...(v.backfill_days?.trim() ? { backfill_days: Number(v.backfill_days) } : {}),
+      history_from: mailHistoryFromChoice(v.history, Date.now()),
     };
     const smtpHost = (v['smtp_host'] ?? '').trim();
     if (smtpHost.length > 0) {
@@ -386,7 +437,7 @@ const mailOAuthFields = (
  *  builder ignores it for Google rather than widening that consent. */
 const projectMailOAuth = (v: AccountFormValues): Record<string, unknown> => ({
   account_slug: (v['name'] ?? '').trim(),
-  ...(v.backfill_days?.trim() ? { backfill_days: Number(v.backfill_days) } : {}),
+  history_from: mailHistoryFromChoice(v.history, Date.now()),
   send_enabled: v['send_enabled'] === 'true',
   calendar_enabled: v['calendar_enabled'] === 'true',
 });
@@ -535,6 +586,18 @@ const CALDAV_PROVIDER: AccountProvider = {
   },
 };
 
+const CALENDAR_FEED_PROVIDER: AccountProvider = {
+  id: 'ics_feed',
+  label: 'Calendar feed',
+  description: 'Follow a published iCalendar schedule. Recued refreshes this read-only calendar automatically.',
+  transport: 'calendar-feed',
+  fields: [
+    { key: 'name', label: 'Calendar name', type: 'identifier', placeholder: 'school-dates' },
+    { key: 'url', label: 'HTTPS calendar feed link', type: 'secret', help: 'Paste the .ics subscription link from the calendar publisher.' },
+  ],
+  project: values => ({ slug: values.name?.trim(), url: values.url?.trim() }),
+};
+
 export const ACCOUNT_LANES: readonly AccountLane[] = [
   {
     id: 'mail',
@@ -560,6 +623,7 @@ export const ACCOUNT_LANES: readonly AccountLane[] = [
       GOOGLE_CALENDAR_PROVIDER,
       MICROSOFT_CALENDAR_PROVIDER,
       CALDAV_PROVIDER,
+      CALENDAR_FEED_PROVIDER,
     ],
   },
   {
@@ -618,6 +682,15 @@ export interface AccountRow {
   lastSyncedAt?: number | null;
   /** Mail read access is separate from completion of its initial import. */
   mailSync?: MailSyncStatus;
+  mailSyncWatch?: MailboxSyncWatch;
+  /** D-413 slice 2 — this lane can pause and resume the mailbox's first read. */
+  firstReadPausable?: boolean;
+  /** D-413 slice 3 — this lane can move the mailbox's start further back, from its page. */
+  historyMovable?: boolean;
+  /** D-410 ruling 28 — an IMAP mailbox's sender check: whether its server's checker is pinned. Absent: not read, or not
+   *  an IMAP mailbox, and its page shows no such section. */
+  checkerPin?: MailCheckerPin;
+  folderPathChangeAvailable?: boolean;
 }
 
 export type AccountsPanelStage =
@@ -699,6 +772,9 @@ export interface AccountsOAuthReloadRecovery {
 }
 
 export interface AccountsPanelState {
+  calendarFeedSupported?: boolean;
+  calendarFeedPreview?: CalendarFeedPreview;
+  calendarFeedNameConflict?: boolean;
   filters?: { query?: string; provider?: string; status?: string } | undefined;
   cloudFilesError?: string | undefined;
   localFilesError?: string | undefined;
@@ -759,6 +835,8 @@ export interface AccountsPanelState {
   rowBusy: ReadonlySet<string>;
   /** Most-recent per-row action error keyed by slug. */
   rowError: Readonly<Record<string, string>>;
+  /** D-413 slice 3 — the older start chosen on a mailbox's page (a year setting's value), before it is brought in. */
+  historyChoice?: { slug: string; value: string } | undefined;
 }
 
 export interface ManagedAccountConnection {
@@ -900,11 +978,17 @@ export const canSubmitAccountForm = (
 
 const fieldDomId = (key: string): string => `acct-field-${key.replace(/_/g, '-')}`;
 
-const renderField = (field: AccountField, values: AccountFormValues): string => {
+const renderField = (field: AccountField, values: AccountFormValues, error?: string | null): string => {
   const id = fieldDomId(field.key);
   const value = values[field.key] ?? field.default ?? '';
   let control: string;
-  if (field.type === 'boolean') {
+  if (field.type === 'choice') {
+    control = selectField({
+      id,
+      options: (field.choices?.(Date.now()) ?? []).map((choice) => ({ value: choice.value, label: choice.label, selected: value === choice.value })),
+      data: { 'acct-field': field.key },
+    });
+  } else if (field.type === 'boolean') {
     control = selectField({
       id,
       options: [
@@ -929,13 +1013,15 @@ const renderField = (field: AccountField, values: AccountFormValues): string => 
       ...(field.placeholder !== undefined ? { placeholder: field.placeholder } : {}),
       ...(field.type === 'secret' ? { autocomplete: 'off' as const } : {}),
       spellcheck: false,
+      ...(error ? { ariaInvalid: true, ariaErrormessage: `${id}-error` } : {}),
       data: { 'acct-field': field.key },
     });
   }
   return formRow({
-    label: field.optional ? `${field.label} (optional)` : field.label,
+    // A choice always shows a value: "(optional)" would say nothing true.
+    label: field.optional && field.type !== 'choice' ? `${field.label} (optional)` : field.label,
     htmlFor: id,
-    control,
+    control: error ? `${control}<p id="${e(id)}-error" class="rx-msg rx-msg-error" role="alert">${e(error)}</p>` : control,
     ...(field.help !== undefined ? { hint: field.help } : {}),
   });
 };
@@ -1122,11 +1208,59 @@ const renderOAuthAppSection = (
   `;
 };
 
+const renderCalendarFeedPreview = (preview: CalendarFeedPreview): string => `
+  <section class="accounts-calendar-feed-preview" aria-label="Calendar feed preview">
+    <h3 data-calendar-feed-preview-heading tabindex="-1">Upcoming events</h3>
+    ${preview.events.length === 0 ? '<p>No upcoming events in this feed.</p>' : `<ul role="list">${preview.events.map(event => {
+      const date = new Date(event.start_at);
+      const start = event.is_all_day
+        ? date.toLocaleDateString(undefined, { timeZone: 'UTC' })
+        : formatClientDateTime(event.start_at, { includeSeconds: false });
+      return `<li>
+        <span class="accounts-calendar-feed-event-title">${e(event.summary || 'Untitled event')}</span>
+        <time datetime="${date.toISOString()}">${e(start)}${event.is_all_day ? ' · All day' : ''}</time>
+      </li>`;
+    }).join('')}</ul>`}
+  </section>`;
+
+const renderCalendarFeedForm = (provider: AccountProvider, state: AccountsPanelState, backAction: string): string => {
+  const preview = state.calendarFeedPreview;
+  const nameError = state.calendarFeedNameConflict ? state.formError : null;
+  return `
+    <div class="accounts-form accounts-calendar-feed">
+      <h2 class="accounts-form-title" data-accounts-form-heading tabindex="-1">Connect ${e(provider.label)}</h2>
+      <p class="accounts-form-desc">${e(provider.description)}</p>
+      <div class="accounts-calendar-feed-layout">
+        <div class="accounts-form-fields"${state.saving ? ' inert' : ''}>
+          ${provider.fields.map(field => renderField(field, state.values, field.key === 'name' ? nameError : null)).join('')}
+        </div>
+        ${preview ? renderCalendarFeedPreview(preview)
+          : '<div class="accounts-calendar-feed-preview"><p>Preview the feed to see upcoming events.</p></div>'}
+        <div class="accounts-calendar-feed-controls" data-calendar-feed-controls>
+          ${state.formError && !nameError ? inlineError(state.formError) : ''}
+          <div class="accounts-form-actions">
+            ${button({
+              label: preview ? (state.saving ? 'Subscribing…' : 'Subscribe') : (state.saving ? 'Checking feed…' : 'Preview calendar'),
+              variant: 'primary', size: 'sm',
+              action: preview ? 'accounts-subscribe-calendar-feed' : 'accounts-preview-calendar-feed',
+              data: { 'calendar-feed-submit': 'true' },
+              disabled: !canSubmitAccountForm(provider, state), ariaDisabled: state.saving, ariaBusy: state.saving,
+            })}
+            ${button({ label: 'Back', size: 'sm', action: backAction, disabled: state.saving })}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+};
+
 const renderProviderForm = (
   lane: AccountLane,
   provider: AccountProvider,
   state: AccountsPanelState,
 ): string => {
+  const backAction = lane.providers.length > 1 ? 'accounts-open-add' : 'accounts-back-to-list';
+  if (provider.transport === 'calendar-feed') return renderCalendarFeedForm(provider, state, backAction);
   const managed = isOAuthAccountTransport(provider.transport) && state.values.auth_method === 'managed_oauth';
   const managedFields: AccountField[] = provider.transport === 'mail-oauth'
     ? [
@@ -1134,9 +1268,8 @@ const renderProviderForm = (
       { key: 'mutation_enabled', label: 'Allow moving, marking and deleting mail', type: 'boolean', default: 'false', optional: true },
     ]
     : [{ key: 'write_enabled', label: 'Allow calendar changes', type: 'boolean', default: 'false', optional: true }];
-  const fields = (managed ? [...provider.fields.filter(field => field.key === 'name' || field.key === 'backfill_days'), ...managedFields] : provider.fields)
+  const fields = (managed ? [...provider.fields.filter(field => field.key === 'name' || field.key === 'history'), ...managedFields] : provider.fields)
     .map((f) => renderField(f, state.values)).join('');
-  const backAction = lane.providers.length > 1 ? 'accounts-open-add' : 'accounts-back-to-list';
 
   const isOAuth = isOAuthAccountTransport(provider.transport);
   const issuer = issuerForProvider(provider);
@@ -1224,7 +1357,7 @@ const renderProviderForm = (
   `;
 };
 
-const renderProviderPicker = (lane: AccountLane): string => {
+const renderProviderPicker = (lane: AccountLane, calendarFeedSupported: boolean): string => {
   const title = lane.id === 'file'
     ? 'Choose a file source'
     : `Choose a ${lane.label.toLowerCase()} provider`;
@@ -1233,6 +1366,7 @@ const renderProviderPicker = (lane: AccountLane): string => {
     <h2 class="accounts-picker-title" data-accounts-picker-heading tabindex="-1">${e(title)}</h2>
     <div class="accounts-picker-grid">
       ${lane.providers
+        .filter(provider => provider.transport !== 'calendar-feed' || calendarFeedSupported)
         .map(
           (p) => `
         <button type="button" class="accounts-picker-card"
@@ -1257,6 +1391,37 @@ const providerLabelFor = (lane: AccountLane, adapterType: string): string => {
 
 type AccountDisplayState = CollectionAuthState | 'syncing';
 
+/** D-413 — about how long, in the largest unit that reads plainly. */
+const durationPhrase = (ms: number): string => {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 1) return 'less than a minute';
+  if (minutes < 90) return `about ${minutes} minute${minutes === 1 ? '' : 's'}`;
+  const hours = Math.round(ms / 3_600_000);
+  if (hours < 48) return `about ${hours} hours`;
+  return `about ${Math.round(ms / 86_400_000)} days`;
+};
+
+/** D-413 slice 2 — how long a first read has left. */
+const firstReadTimeLeft = (ms: number): string => `${durationPhrase(ms)} left`;
+
+/** D-413 slice 2 — a mailbox's first read as its owner reads it: "Bringing in mail: back to March 2019, about 6 hours
+ *  left", or that it is paused. */
+export const firstReadLabel = (read: MailFirstRead): string => {
+  const back = read.through === null
+    ? null
+    : `back to ${new Date(read.through).toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}`;
+  if (read.paused) return `Bringing in mail is paused${back === null ? '' : ` (${back})`}`;
+  const parts = [back, read.eta_ms === null ? null : firstReadTimeLeft(read.eta_ms)]
+    .filter((part): part is string => part !== null);
+  return parts.length > 0 ? `Bringing in mail: ${parts.join(', ')}` : 'Bringing in mail';
+};
+
+/** What the mailbox's page adds to its status line: how many of the emails it found missing it has brought in
+ *  ("read" would read as opened). */
+const firstReadDetail = (read: MailFirstRead): string => read.total === null
+  ? read.paused ? 'Paused' : 'Finding the emails to bring in'
+  : `${read.read.toLocaleString('en-US')} of ${read.total.toLocaleString('en-US')} emails brought in${read.paused ? ', paused' : ''}`;
+
 const displayStatusFor = (
   row: AccountRow,
 ): { state: AccountDisplayState; label: string } => {
@@ -1268,9 +1433,14 @@ const displayStatusFor = (
   }
   if (row.adapterType === 'smtp') return { state: row.authState,
     label: row.authState === 'healthy' ? 'Send only' : AUTH_STATE_LABEL[row.authState] };
+  if (row.adapterType === 'ics_feed' && row.authState === 'degraded') return { state: 'degraded', label: 'Sync failed' };
   if (row.mailSync !== undefined) {
     if (row.authState !== 'healthy') return { state: row.authState, label: row.authState === 'degraded' ? 'Sync interrupted' : AUTH_STATE_LABEL[row.authState] };
     if (!row.mailSync.access_verified) return { state: 'syncing', label: 'Checking mailbox access' };
+    // D-413 slice 3 — also older mail coming in after the first read.
+    if (row.mailSync.first_read) {
+      return { state: 'syncing', label: firstReadLabel(row.mailSync.first_read) };
+    }
     // After its first import a mailbox reads like any account: that milestone
     // has its own line on the detail page, and "Last mailbox read" says whether
     // mail still comes in. It used to read "Initial sync complete" for as long
@@ -1294,6 +1464,7 @@ const renderConnectionSuccess = (
 
   const row = state.rows.find((candidate) => candidate.slug === success.slug);
   const provider = findAccountProvider(lane, success.providerId);
+  const isFeed = provider?.transport === 'calendar-feed';
   const providerLabel = provider?.label
     ?? providerLabelFor(lane, row?.adapterType ?? success.providerId);
   const identity = row?.sublabel ?? success.slug;
@@ -1351,7 +1522,7 @@ const renderConnectionSuccess = (
     } else if (!row.mailSync.initial_sync_complete) {
       syncState = 'syncing';
       title = `${providerLabel} connected`;
-      badge = 'Connected — syncing';
+      badge = row.mailSync.first_read ? firstReadLabel(row.mailSync.first_read) : 'Connected — syncing';
       description = 'Mailbox access is verified. You can use mail already received while the rest syncs in the background.';
       detail = 'Large mailboxes can take longer. You can leave this page; syncing continues on your server.';
     } else {
@@ -1370,8 +1541,8 @@ const renderConnectionSuccess = (
   } else {
     syncState = 'ready';
     title = `${providerLabel} is ready`;
-    badge = 'Ready for Chat';
-    description = lane.id === 'mail'
+    badge = isFeed ? 'Calendar synced' : 'Ready for Chat';
+    description = isFeed ? 'This read-only feed is available in Calendar.' : lane.id === 'mail'
       ? 'Mail is available in Chat. The initial import may still be running.'
       : 'The first sync finished. This account is now available in Chat.';
     detail = `Last brought in ${new Date(row.lastSyncedAt).toLocaleString()}.`;
@@ -1392,13 +1563,15 @@ const renderConnectionSuccess = (
           action: 'accounts-open-detail',
           data: { slug: success.slug },
         })
-      : button({
+      : isFeed
+        ? '<a class="rx-btn rx-btn-primary rx-btn-sm" href="#data/calendar">Open Calendar</a>'
+        : button({
           label: syncState === 'ready' ? 'Ask about this account' : 'Continue to Chat',
           variant: 'primary',
           size: 'sm',
           action: 'accounts-success-go-chat',
         });
-  const adjacentLane = lane.id === 'mail'
+  const adjacentLane = isFeed ? null : lane.id === 'mail'
     ? { id: 'calendar', label: 'Connect a calendar' }
     : lane.id === 'calendar'
       ? { id: 'mail', label: 'Connect a mailbox' }
@@ -1669,6 +1842,112 @@ const renderList = (lane: AccountLane, state: AccountsPanelState, inWorkspace = 
   `;
 };
 
+/** D-413 slice 3 — the same year setting, later (ruling 4): on a mailbox's page, the settings that reach further back
+ *  and the button that brings that mail in (ruling 6: no count first; the read shows how many once it has listed). Only for a mailbox whose sign-in works and
+ *  that does not read all its mail yet. */
+/** D-410 ruling 28 — what an IMAP mailbox's sender check says, in the owner's words, by its pin: the line, and a hint. */
+export const checkerPinWords = (pin: MailCheckerPin, address: string): { readonly line: string; readonly hint?: string } => {
+  switch (pin.state) {
+    case 'unpinned':
+      return {
+        line: 'Not pinned. Recued cannot tell whether this mailbox\'s server checks who sent each email, so no sender here is'
+          + ' confirmed, and each AI automation\'s reply to its mail asks you.',
+        hint: `Pinning takes one email: Recued shows a code, and you send it to ${address} from another address of yours.`,
+      };
+    case 'waiting':
+      return {
+        line: `Send an email to ${address} from another address of yours, with this code in its subject:`,
+        hint: `The code works until ${formatClientDateTime(pin.expires_at, { includeSeconds: false })}. That email is yours: no`
+          + ' automation answers it. Once it arrives, check again.',
+      };
+    case 'pinned':
+      return {
+        line: `Pinned. This mailbox's server checks each sender as ${pin.checker}, so a sender who passes its check is confirmed.`,
+      };
+    case 'no_stamp':
+      return {
+        line: 'Your email came with no check on it: this mailbox\'s server does not check who sends its mail, so no sender'
+          + ' here can be confirmed, and each AI automation\'s reply to its mail asks you.',
+      };
+    case 'failed':
+      return {
+        line: pin.failure === 'foreign_check'
+          ? 'Not pinned: your email was checked only by its own provider, which says nothing about this mailbox\'s server.'
+            + ' Send the code from an address at another provider.'
+          : pin.failure === 'own_address'
+            ? 'Not pinned: that email came from this mailbox itself, which its server may not check. Send the code from'
+              + ' another address of yours.'
+            : pin.failure === 'expired'
+              ? 'Not pinned: the code ran out before its email came.'
+              : 'Not pinned: too many emails came with a wrong code, so that code no longer works.',
+      };
+  }
+};
+
+/** D-410 ruling 28 — on an IMAP mailbox's page, its sender check: whether its server's checker is pinned, and pinning
+ *  it with an email from another of the owner's addresses carrying a code. Until it is pinned, no sender who writes here
+ *  is confirmed, so each AI automation's reply to its mail asks. */
+const renderCheckerPin = (row: AccountRow, state: AccountsPanelState): string => {
+  const pin = row.checkerPin;
+  if (pin === undefined) return '';
+  const busy = state.rowBusy.has(`checker-pin:${row.slug}`);
+  const words = checkerPinWords(pin, row.sublabel ?? row.slug);
+  const act = (label: string, busyLabel: string, action: string, variant?: 'secondary'): string => button({
+    label: busy ? busyLabel : label, action, data: { slug: row.slug }, size: 'sm', ariaDisabled: busy, ariaBusy: busy,
+    ...(variant !== undefined ? { variant } : {}),
+  });
+  const actions = pin.state === 'waiting'
+    ? [act('Check again', 'Checking…', 'accounts-checker-pin-refresh'), act('Cancel', 'Saving…', 'accounts-checker-pin-forget', 'secondary')]
+    : pin.state === 'pinned'
+      ? [act('Pin again', 'Starting…', 'accounts-checker-pin-start', 'secondary'), act('Forget it', 'Saving…', 'accounts-checker-pin-forget', 'secondary')]
+      : [act(pin.state === 'unpinned' ? 'Pin it' : 'Pin again', 'Starting…', 'accounts-checker-pin-start')];
+  return `
+      <section class="accounts-checker-pin" data-accounts-checker-pin data-state="${e(pin.state)}">
+        <h3 class="accounts-checker-pin-title">Sender check</h3>
+        <p class="accounts-checker-pin-line">${e(words.line)}</p>
+        ${pin.state === 'waiting' ? `<p class="accounts-checker-pin-code" data-accounts-checker-pin-code>${e(pin.code)}</p>` : ''}
+        ${words.hint !== undefined ? inlineHint(words.hint) : ''}
+        <div class="accounts-form-actions">${actions.join('')}</div>
+      </section>`;
+};
+
+const renderOlderMail = (row: AccountRow, state: AccountsPanelState): string => {
+  const history = row.mailSync?.history;
+  if (!row.historyMovable || !history || row.authState !== 'healthy') return '';
+  const choices = olderMailHistoryChoices(history, Date.now());
+  if (choices.length === 0) return '';
+  const chosen = state.historyChoice?.slug === row.slug ? state.historyChoice.value : '';
+  const busy = state.rowBusy.has(`history:${row.slug}`);
+  const id = `acct-older-mail-${row.slug}`;
+  const hint = chosen === ''
+    ? 'Recued reads only the older part, newest first. It comes in as old mail: it starts no recipe and sends no reply.'
+    : 'Recued lists that mail first, then reads it newest first. This page then shows how many emails and about how long, and you can pause it.';
+  const control = selectField({
+    id,
+    options: [
+      { value: '', label: 'Choose how far back', selected: chosen === '' },
+      ...choices.map((choice) => ({ ...choice, selected: choice.value === chosen })),
+    ],
+    data: { 'acct-history': row.slug },
+    ...(busy ? { disabled: true } : {}),
+  });
+  return `
+      <section class="accounts-older-mail" data-accounts-older-mail>
+        <h3 class="accounts-older-mail-title">Bring in older mail</h3>
+        ${formRow({ label: 'Further back', htmlFor: id, control, hint })}
+        <div class="accounts-form-actions">
+          ${button({
+            label: busy ? 'Starting…' : 'Bring in older mail',
+            action: 'accounts-history-set',
+            data: { slug: row.slug },
+            size: 'sm',
+            ariaDisabled: busy || chosen === '',
+            ariaBusy: busy,
+          })}
+        </div>
+      </section>`;
+};
+
 const renderDetail = (lane: AccountLane, state: AccountsPanelState, inWorkspace = false): string => {
   const back = button({ label: inWorkspace ? 'Close details' : 'Back', size: 'sm', action: 'accounts-back-to-list' });
   const row = state.rows.find((r) => r.slug === state.detailSlug);
@@ -1689,6 +1968,7 @@ const renderDetail = (lane: AccountLane, state: AccountsPanelState, inWorkspace 
   const busyKey = (op: string): boolean => state.rowBusy.has(`${op}:${row.slug}`);
   const rowErr = Object.hasOwn(state.rowError, row.slug) ? state.rowError[row.slug] : undefined;
   const status = displayStatusFor(row);
+  const watch = lane.id === 'mail' ? row.mailSyncWatch : undefined;
   const lastSyncedAt = row.lastSyncedAt;
   const hasSynced = lastSyncedAt !== undefined && lastSyncedAt !== null;
   const synced =
@@ -1706,27 +1986,50 @@ const renderDetail = (lane: AccountLane, state: AccountsPanelState, inWorkspace 
       <dl class="accounts-detail-grid">
         <dt>Provider</dt><dd>${e(providerLabelFor(lane, row.adapterType))}</dd>
         <dt>Status</dt><dd><span class="accounts-status" data-state="${e(status.state)}">${e(status.label)}</span></dd>
+        ${row.adapterType === 'ics_feed' ? '<dt>Access</dt><dd>Read-only</dd>' : ''}
         ${row.sublabel ? `<dt>Account</dt><dd>${e(row.sublabel)}</dd>` : ''}
         ${apiConnection ? `<dt>API connection</dt><dd>${e(apiConnection)}</dd>` : ''}
         ${row.adapterType === 'smtp' ? '<dt>Mail history</dt><dd>Local Sent copies only. This account does not receive mail.</dd>' : `<dt>${hasSynced ? row.mailSync ? 'Last mailbox read' : 'Last synced' : 'Sync'}</dt><dd>${e(synced)}</dd>`}
-        ${row.mailSync ? `<dt>Initial sync</dt><dd>${row.mailSync.initial_sync_complete ? 'Complete' : row.mailSync.access_verified ? 'Importing mail in the background' : 'Waiting for mailbox access'}</dd>` : ''}
+        ${row.mailSync ? `<dt>Initial sync</dt><dd>${row.mailSync.initial_sync_complete ? 'Complete' : row.mailSync.access_verified ? row.mailSync.first_read ? e(firstReadDetail(row.mailSync.first_read)) : 'Importing mail in the background' : 'Waiting for mailbox access'}</dd>` : ''}
+        ${row.mailSync?.history ? `<dt>Mail history</dt><dd data-accounts-mail-history>${e(mailHistoryLabel(row.mailSync.history))}</dd>` : ''}
+        ${row.mailSync?.initial_sync_complete && row.mailSync.first_read ? `<dt>Older mail</dt><dd>${e(firstReadDetail(row.mailSync.first_read))}</dd>` : ''}
+        ${watch ? `<dt>Sync alerts</dt><dd>${watch.waiting_for_sync ? 'Starts after the next successful sync' : watch.enabled ? 'On' : 'Off'}</dd>` : ''}
       </dl>
+      ${row.adapterType === 'ics_feed' && row.authState === 'degraded'
+        ? inlineHint(hasSynced ? 'The last synced events are still available in Calendar.' : 'Check the feed link and refresh to load its events.') : ''}
+      ${renderOlderMail(row, state)}
+      ${renderCheckerPin(row, state)}
       ${rowErr ? inlineError(rowErr) : ''}
       ${['gmail', 'gcal', 'graph'].includes(row.adapterType) ? '<div data-account-oauth-help-host></div>' : ''}
       ${row.managedConnectionName ? inlineHint('Reconnect this account in Apps & APIs if authorization expires. Vendor permissions are checked when an action runs.') : ''}
 
       <div class="accounts-form-actions">
-        ${row.mailSync && !row.mailSync.initial_sync_complete
+        ${row.mailSync && (!row.mailSync.initial_sync_complete || row.mailSync.first_read)
           ? button({ label: 'Check sync status', action: 'accounts-success-refresh', size: 'sm' }) : ''}
+        ${row.firstReadPausable && row.mailSync?.first_read
+          ? button({
+              label: busyKey('first-read') ? 'Saving…' : row.mailSync.first_read.paused ? 'Resume' : 'Pause',
+              action: 'accounts-first-read',
+              data: { slug: row.slug },
+              size: 'sm',
+              ariaDisabled: busyKey('first-read'),
+              ariaBusy: busyKey('first-read'),
+            })
+          : ''}
         ${row.passwordRepairAvailable ? button({ label: 'Update credentials', action: 'accounts-update-credentials', size: 'sm', data: { slug: row.slug } }) : ''}
         ${lane.id === 'file' ? renderFileSourceLinks(row, inWorkspace) : ''}
+        ${row.folderPathChangeAvailable ? button({
+          label: 'Change folder path…', action: 'accounts-folder-path', size: 'sm', data: { slug: row.slug },
+          disabled: busyKey('resync') || busyKey('delete'),
+        }) : ''}
         ${(row.authenticationSwitchAvailable || row.oauthAppSwitchAvailable) && ((lane.id === 'mail' && ['gmail', 'graph'].includes(row.adapterType))
           || (lane.id === 'calendar' && ['gcal', 'graph'].includes(row.adapterType)))
           ? button({ label: 'Manage authentication', action: 'accounts-manage-authentication', size: 'sm', data: { slug: row.slug } }) : ''}
         ${
           lifecycle
             ? button({
-                label: busyKey('resync') ? 'Re-syncing…' : 'Re-sync',
+                label: row.adapterType === 'ics_feed' ? busyKey('resync') ? 'Refreshing…' : 'Refresh now'
+                  : busyKey('resync') ? 'Re-syncing…' : 'Re-sync',
                 size: 'sm',
                 action: 'accounts-resync',
                 data: { slug: row.slug },
@@ -1735,6 +2038,14 @@ const renderDetail = (lane: AccountLane, state: AccountsPanelState, inWorkspace 
               })
             : ''
         }
+        ${watch ? button({
+          label: busyKey('sync-watch') ? 'Saving…' : watch.enabled ? 'Stop watching sync' : 'Watch sync',
+          action: 'accounts-sync-watch',
+          data: { slug: row.slug },
+          size: 'sm',
+          ariaDisabled: busyKey('sync-watch'),
+          ariaBusy: busyKey('sync-watch'),
+        }) : ''}
         ${row.cloudSource ? '' : button({
           label: busyKey('delete') ? 'Removing…' : 'Remove',
           variant: 'danger',
@@ -2024,7 +2335,7 @@ export const renderAccountsPanel = (props: AccountsPanelProps): string => {
       state.providerId !== null ? findAccountProvider(lane, state.providerId) : undefined;
     stageHtml = renderOAuthFinishing(provider, state.oauthProgressStage);
   } else if (state.stage === 'provider-picker') {
-    stageHtml = renderProviderPicker(lane);
+    stageHtml = renderProviderPicker(lane, state.calendarFeedSupported === true);
   } else if (state.stage === 'form') {
     const provider =
       state.providerId !== null ? findAccountProvider(lane, state.providerId) : undefined;
@@ -2295,6 +2606,44 @@ ${AUTHENTICATION_MANAGEMENT_STYLES}
 }
 .accounts-form-fields { display: grid; gap: 12px; }
 .accounts-form-actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+.accounts-calendar-feed { max-width: 620px; }
+.accounts-calendar-feed .accounts-form-fields { gap: 10px; }
+.accounts-calendar-feed .accounts-form-fields input { scroll-margin-bottom: 72px; }
+.accounts-calendar-feed .rx-msg-error { margin: 0; }
+.accounts-calendar-feed-preview {
+  min-width: 0; margin-top: 14px; padding: 12px 14px;
+  border: 1px solid var(--border); border-radius: var(--wc-radius-lg, 12px); background: var(--surface-subtle);
+}
+.accounts-calendar-feed-preview h3 { margin: 0 0 6px; font-size: 14px; scroll-margin-bottom: 132px; }
+.accounts-calendar-feed-preview p { margin: 0; color: var(--muted); font-size: 13px; }
+.accounts-calendar-feed-preview ul { margin: 0; padding: 0; list-style: none; }
+.accounts-calendar-feed-preview li { display: grid; gap: 3px; padding: 8px 0; }
+.accounts-calendar-feed-preview li + li { border-top: 1px solid var(--border); }
+.accounts-calendar-feed-event-title { min-width: 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; }
+.accounts-calendar-feed-preview time { min-width: 0; color: var(--muted); font-size: 12px; }
+.accounts-calendar-feed-controls {
+  position: sticky; bottom: 0; z-index: 1; display: grid; gap: 8px;
+  margin-top: 10px; padding: 8px 0 max(8px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border); background: var(--surface);
+}
+.accounts-calendar-feed-controls .accounts-form-actions { margin: 0; }
+@media (min-width: 1100px) and (hover: hover) and (pointer: fine) {
+  .accounts-calendar-feed { max-width: none; }
+  .accounts-calendar-feed-layout {
+    display: grid; grid-template-columns: minmax(310px, 0.8fr) minmax(0, 1.2fr);
+    grid-template-rows: max-content 1fr; grid-template-areas: 'fields preview' 'actions preview';
+    gap: 0 24px; align-items: start;
+  }
+  .accounts-calendar-feed-layout .accounts-form-fields { grid-area: fields; }
+  .accounts-calendar-feed-preview { grid-area: preview; margin: 0; padding: 12px 16px; }
+  .accounts-calendar-feed-preview h3 { scroll-margin-bottom: 16px; }
+  .accounts-calendar-feed-preview li {
+    grid-template-columns: minmax(0, 1fr) minmax(152px, 30%); align-items: baseline; gap: 12px;
+  }
+  .accounts-calendar-feed-controls {
+    grid-area: actions; position: static; padding: 0; border: 0; background: transparent;
+  }
+}
 .accounts-finishing { display: grid; gap: 12px; justify-items: center; text-align: center; padding: 28px 0; }
 .accounts-finishing-progress { display: grid; gap: 12px; justify-items: center; }
 .accounts-finishing-spinner {
@@ -2413,6 +2762,14 @@ ${AUTHENTICATION_MANAGEMENT_STYLES}
 }
 .accounts-detail-grid dt { color: var(--muted); }
 .accounts-detail-grid dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.accounts-older-mail { min-width: 0; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.accounts-older-mail-title { margin: 0 0 8px; font-size: 13px; font-weight: 650; }
+.accounts-checker-pin { min-width: 0; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.accounts-checker-pin-title { margin: 0 0 8px; font-size: 13px; font-weight: 650; }
+.accounts-checker-pin-line { margin: 0 0 8px; font-size: 13px; overflow-wrap: anywhere; }
+.accounts-checker-pin-code { margin: 0 0 8px; font: 600 20px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.12em; }
+/* As wide as its longest setting, not the page: a 950px select for "3 years" reads as a text box. */
+.accounts-older-mail .rx-select { width: auto; max-width: 100%; justify-self: start; }
 .accounts-stage[data-accounts-workspace] {
   --accounts-workspace-pane-height: clamp(20rem, calc(100dvh - var(--wc-header-height, 64px) - var(--wc-connection-banner-h, 0px) - 14.5rem), 48rem);
   display: grid;

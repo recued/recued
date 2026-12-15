@@ -14,7 +14,7 @@ export type KitchenAddress =
   | { readonly kind: 'start-recipe' }
   | { readonly kind: 'import'; readonly draftId: string }
   | { readonly kind: 'pack'; readonly draftId: string | null }
-  | { readonly kind: 'recipe'; readonly recipeId: string }
+  | { readonly kind: 'recipe'; readonly recipeId: string; readonly failedRunId?: string; readonly stepId?: string }
   | { readonly kind: 'new-recipe'; readonly seed: KitchenNewRecipeSeed };
 
 export const kitchenPackAddress = (
@@ -44,10 +44,14 @@ export const kitchenWorkItemAddress = (draftId: string): HierarchicalAddress => 
 
 export const kitchenRecipeAddress = (
   recipeId: string,
+  failedRunId?: string,
+  stepId?: string,
 ): HierarchicalAddress => hierarchicalAddress(
   'kitchen',
   hierarchicalLevel('kitchen-surface:recipe', 'recipe'),
   hierarchicalLevel(`kitchen-recipe:${recipeId}`, recipeId),
+  ...(failedRunId ? [hierarchicalLevel('kitchen-failed-run', 'failed-run'), hierarchicalLevel(`run:${failedRunId}`, failedRunId)]
+    : stepId ? [hierarchicalLevel('kitchen-step', 'step'), hierarchicalLevel(`step:${stepId}`, stepId)] : []),
 );
 
 export const kitchenNewRecipeAddress = (
@@ -75,6 +79,11 @@ export const parseKitchenAddress = (route: ShellRoute): KitchenAddress | null =>
   if (surface === 'import' && route.segments[1]?.trim()) return { kind: 'import', draftId: route.segments[1] };
   const id = route.segments[1];
   if (surface === 'recipe' && typeof id === 'string' && id.trim().length > 0) {
+    const [target, value] = route.segments.slice(2);
+    if (value?.trim()) {
+      if (target === 'failed-run') return { kind: 'recipe', recipeId: id, failedRunId: value };
+      if (target === 'step') return { kind: 'recipe', recipeId: id, stepId: value };
+    }
     return { kind: 'recipe', recipeId: id };
   }
   if (
@@ -115,7 +124,7 @@ export const kitchenHierarchicalAddress = (
   if (address.kind === 'home') return kitchenHomeAddress();
   if (address.kind === 'start-recipe') return kitchenStartRecipeAddress();
   if (address.kind === 'import') return kitchenWorkItemAddress(address.draftId);
-  if (address.kind === 'recipe') return kitchenRecipeAddress(address.recipeId);
+  if (address.kind === 'recipe') return kitchenRecipeAddress(address.recipeId, address.failedRunId, address.stepId);
   if (address.kind === 'new-recipe') return kitchenNewRecipeAddress(address.seed);
   return kitchenPackAddress(address.draftId);
 };

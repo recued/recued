@@ -51,6 +51,7 @@ import type {
   AcceptFormResponseInput,
   AcceptFormResponseResult,
   FormResponse,
+  FormResponseFormChoice,
   FormResponseLifecycleState,
   FormResponseListQuery,
   FormResponseVisitor,
@@ -158,6 +159,7 @@ export interface FormResponseStore {
   /** Like {@link list} but returns the small Data-browser projection without
    *  decoding the frozen definition or full answer values of every row. */
   listSummaries(query?: FormResponseListQuery): readonly FormResponseListSummary[];
+  listFormChoices(): readonly FormResponseFormChoice[];
   /** Edit only the working answer/visitor content; immutable evidence lives in
    * reception_form_submission and is never touched by this method. */
   updateContent(
@@ -391,6 +393,16 @@ const buildListWhere = (
     );
     clauses.push('form_definition_id = @form_definition_id');
   }
+  if (query.search_email !== undefined) {
+    if (typeof query.search_email !== 'string') {
+      throw new FormResponseValidationError('search_email must be a string', 'search_email');
+    }
+    const search = query.search_email.trim().toLowerCase();
+    if (search !== '') {
+      params.search_email = search;
+      clauses.push("instr(form_response_lower(json_extract(visitor_blob, '$.email')), @search_email) > 0");
+    }
+  }
   if (query.before !== undefined) {
     if (query.before === null || typeof query.before !== 'object') {
       throw new FormResponseValidationError(
@@ -504,6 +516,8 @@ export const createFormResponseStore = (
   db: Database.Database,
 ): FormResponseStore => {
   ensureFormResponseSchema(db);
+  db.function('form_response_lower', { deterministic: true }, (value: unknown) =>
+    typeof value === 'string' ? value.toLowerCase() : '');
 
   const insertStmt = db.prepare(`
     INSERT INTO ${TABLE} (
@@ -634,6 +648,24 @@ export const createFormResponseStore = (
         LIMIT @limit
       `).all(params) as FormResponseSummaryRow[];
       return rows.map(rowToSummary);
+    },
+
+    listFormChoices() {
+      const forms = db.prepare(`
+        SELECT forms.form_definition_id, (
+          SELECT json_extract(response.metadata_blob, '$.template_ref')
+          FROM ${TABLE} AS response
+          WHERE response.form_definition_id = forms.form_definition_id
+          ORDER BY response.accepted_at DESC, response.submission_id DESC
+          LIMIT 1
+        ) AS template_ref
+        FROM (SELECT DISTINCT form_definition_id FROM ${TABLE}) AS forms
+        ORDER BY forms.form_definition_id
+      `).all() as { form_definition_id: string; template_ref: unknown }[];
+      return forms.map(({ form_definition_id, template_ref }) => ({
+        form_definition_id,
+        ...(typeof template_ref === 'string' && template_ref !== '' ? { template_ref } : {}),
+      }));
     },
 
     updateContent(submission_id, input, now) {

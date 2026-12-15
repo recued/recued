@@ -91,7 +91,9 @@ import {
   renderApprovalLinkPlaceholderHtml,
   renderApprovalLinkSuccessHtml,
   type ApprovalLinkRenderInput,
+  type CompletionDownloadLinks,
 } from './approval-link-render.js';
+import type { QuoteCompletionLinkFiles } from './quote-completion-download.js';
 import {
   writeReceptionLinkHtmlResponse as writeHtmlResponse,
   writeReceptionLinkUnavailableResponse,
@@ -286,7 +288,10 @@ const describeApprovalOutcome = (
 // ────────────────────────────────────────────────────────────────
 
 export interface ApprovalLinkPacketHandlerDeps {
+  readonly getPurchaseReviewFiles?: () => QuoteCompletionLinkFiles;
+  readonly checkPurchaseReviewLink?: (config: ApprovalLinkConfig, endpointId: string) => string | null;
   readonly checkQuoteCompletionLink?: (config: ApprovalLinkConfig, endpointId: string) => string | null;
+  readonly getQuoteCompletionFiles?: () => QuoteCompletionLinkFiles;
   readonly checkQuoteSignoffLink?: (config: ApprovalLinkConfig, endpointId: string) => string | null;
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getApprovalIntentStore: () => ApprovalIntentStore;
@@ -298,6 +303,20 @@ export interface ApprovalLinkPacketHandlerDeps {
    *  (`isProDdnsHost`). Absent ⇒ the handler renders no trust footer. */
   readonly receptionDeploymentMode?: TrustFooterDeploymentMode;
 }
+
+const completionDownloads = (
+  deps: Pick<ApprovalLinkPacketHandlerDeps, 'getQuoteCompletionFiles' | 'getPurchaseReviewFiles'>,
+  config: ApprovalLinkConfig, endpoint_id: string, bearer_secret: string,
+): CompletionDownloadLinks | undefined => {
+  const purchase = config.on_action.on_approve_action === 'purchase_request';
+  const getFiles = purchase ? deps.getPurchaseReviewFiles
+    : config.on_action.on_approve_action === 'quote_completion' ? deps.getQuoteCompletionFiles : undefined;
+  if (!getFiles || !bearer_secret) return;
+  const files = getFiles().deliverablesForLink(config, endpoint_id).map(({ number, file }) => ({
+    number, filename: file.filename,
+  }));
+  return files.length ? { endpoint_id, bearer_secret, files, ...(purchase ? { label: 'Supplier quote' } : {}) } : undefined;
+};
 
 export const createApprovalLinkPacketHandler = (
   deps: ApprovalLinkPacketHandlerDeps,
@@ -334,9 +353,11 @@ export const createApprovalLinkPacketHandler = (
       return;
     }
     if (intent.consumed_at !== null) {
+      const downloads = completionDownloads(deps, config, endpoint_id, extractBearer(req));
       writeHtmlResponse(
         res,
-        renderApprovalLinkAlreadyConsumedHtml({ display_name: config.display_name }),
+        renderApprovalLinkAlreadyConsumedHtml({ display_name: config.display_name,
+          ...(downloads ? { completion_downloads: downloads } : {}) }),
         200,
       );
       return;
@@ -352,6 +373,10 @@ export const createApprovalLinkPacketHandler = (
         (deps.checkQuoteSignoffLink ? null : 'This quote sign-off is unavailable. Ask the business for a new link.');
       if (refusal) { writeErrorPage(res, config.display_name, refusal, 409); return; }
     }
+    if (config.on_action.on_approve_action === 'purchase_request'
+      && deps.checkPurchaseReviewLink?.(config, endpoint_id) !== null) {
+      writeReceptionLinkUnavailableResponse(res); return;
+    }
     const now = deps.now();
     const expires_at = endpoint.expires_at ?? row.expires_at ?? null;
     const source = buildApprovalLinkSourceView(config, expires_at, now);
@@ -366,6 +391,7 @@ export const createApprovalLinkPacketHandler = (
 
     const nonce = deps.getApprovalLinkNonceStore().issue(endpoint_id, now);
     const bearer = extractBearer(req);
+    const downloads = completionDownloads(deps, config, endpoint_id, bearer);
 
     // D-149 P12 § A.20.7 — resolve the Public Trust Footer (reads the
     // per-server toggle off the reception_page singleton).
@@ -383,9 +409,12 @@ export const createApprovalLinkPacketHandler = (
       action_kind: config.action_kind,
       prompt: config.prompt,
       completion: config.on_action.on_approve_action === 'quote_completion',
+      ...(downloads ? { completion_downloads: downloads } : {}),
       quote: config.on_action.on_approve_action === 'quote_signoff',
       context_summary: config.context_raw.summary,
-      visitor_field_constraints: config.visitor_field_constraints,
+      visitor_field_constraints: config.on_action.on_approve_action === 'purchase_request'
+        ? { name: config.visitor_field_constraints.name, email: 'required' }
+        : config.visitor_field_constraints,
       expiry_display: source.expiry_display,
       submit_button_label:
         config.submit_button_label ?? APPROVAL_LINK_DEFAULT_SUBMIT_BUTTON_LABEL,
@@ -405,7 +434,10 @@ export const createApprovalLinkPacketHandler = (
 // ────────────────────────────────────────────────────────────────
 
 export interface ApprovalLinkConsumeHandlerDeps {
+  readonly getPurchaseReviewFiles?: () => QuoteCompletionLinkFiles;
+  readonly checkPurchaseReviewLink?: (config: ApprovalLinkConfig, endpointId: string) => string | null;
   readonly checkQuoteCompletionLink?: (config: ApprovalLinkConfig, endpointId: string) => string | null;
+  readonly getQuoteCompletionFiles?: () => QuoteCompletionLinkFiles;
   readonly checkQuoteSignoffLink?: (config: ApprovalLinkConfig, endpointId: string) => string | null;
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getPepper: () => Buffer;
@@ -645,7 +677,9 @@ export const createApprovalLinkConsumeHandler = (
         outcome_kind: built.kind,
         action_kind: config.action_kind,
       },
-    }, () => liveEndpoint() !== null);
+    }, () => liveEndpoint() !== null
+      && (config.on_action.on_approve_action !== 'quote_completion' || deps.checkQuoteCompletionLink?.(config, endpoint_id) === null)
+      && (config.on_action.on_approve_action !== 'purchase_request' || deps.checkPurchaseReviewLink?.(config, endpoint_id) === null));
 
     if (!result.ok) {
       if (result.reason === 'not_authorized') {
@@ -737,12 +771,14 @@ export const createApprovalLinkConsumeHandler = (
       fields_echo: fieldsEcho,
     });
 
+    const downloads = completionDownloads(deps, config, endpoint_id, extractBearer(req));
     writeHtmlResponse(
       res,
       renderApprovalLinkSuccessHtml({
         display_name,
         success_message: successMessage,
         ...(responseSummary ? {response_summary: responseSummary} : {}),
+        ...(downloads ? { completion_downloads: downloads } : {}),
         receipt,
       }),
       200,

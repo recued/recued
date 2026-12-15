@@ -104,6 +104,7 @@ export const resolveVisitorReceipt = (
  *  HTML-safe (see file header). Every other interpolation IS escaped. */
 export const renderVisitorReceiptBlock = (
   receipt: VisitorReceipt | null | undefined,
+  additionalDetailsPath?: string,
 ): string => {
   if (!receipt) return '';
   const submittedIso = htmlEscape(new Date(receipt.submitted_at).toISOString());
@@ -148,7 +149,11 @@ ${receipt.fields_echo
 <div class="rcp-receipt-summary">
 <p class="rcp-receipt-ref">Reference ID: <code>${htmlEscape(receipt.reference_id)}</code></p>
 <p class="rcp-receipt-meta">Submitted <time datetime="${submittedIso}">${submittedIso}</time></p>
-${lookupBlock}
+${lookupBlock}${additionalDetailsPath ? `
+<div class="rcp-receipt-lookup">
+<a class="rcp-button" href="${htmlEscape(additionalDetailsPath)}">Add details</a>
+<p class="rcp-meta">Save this private link to send one text update within seven days.</p>
+</div>` : ''}
 </div>
 ${fieldsBlock}
 </div>${footerBlock}

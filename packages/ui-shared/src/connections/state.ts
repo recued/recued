@@ -7,6 +7,7 @@
  *  internally to list / kind-picker / subtype-picker / form views. */
 
 import type { McpPackReviewView, McpPackStatusView } from './mcp-pack.js';
+import type { McpPackChangeReview } from '@recued/contracts';
 import type { InstalledPackScopes } from './pack-usage.js';
 import type { ConnectionRemovalEffect, ConnectionRemovalRecipeEffect } from '../connection-removal.js';
 import type {
@@ -582,6 +583,7 @@ export interface McpPackReviewState {
   error: string | null;
   pack_slug: string | null;
   view: McpPackReviewView | null;
+  changes?: McpPackChangeReview;
   /** Install in flight. */
   saving: boolean;
 }

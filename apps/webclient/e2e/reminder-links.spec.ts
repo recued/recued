@@ -144,7 +144,7 @@ test.describe('remind again', () => {
   const history = (page: Page) => host(page).locator('.reminders-history');
   const historyRow = (page: Page, id: string) => history(page).locator(`.reminders-row[data-reminder-id="${id}"]`);
   const again = (page: Page, id: string) => historyRow(page, id).getByRole('button', { name: 'Remind again', exact: true });
-  const showHistory = async (page: Page) => { await history(page).locator('summary').click(); };
+  const showHistory = (page: Page) => host(page).getByRole('button', { name: 'Recent history', exact: true }).click();
 
   test('copies terminal wording into a fresh declared-clock reminder, preserving history and clearing the next normal draft', async ({ page }, info) => {
     await page.clock.setFixedTime(new Date(REMINDER_WORKSPACE_NOW));
@@ -166,10 +166,11 @@ test.describe('remind again', () => {
       await time(page).fill('2026-11-02T09:30');
       await form(page).screenshot({ path: info.outputPath('remind-again-desktop.png') });
       await form(page).getByRole('button', { name: 'Set reminder', exact: true }).press('Enter'); await expect(form(page)).toHaveCount(0);
+      await host(page).getByRole('button', { name: 'Waiting', exact: true }).click();
       await expect(host(page).getByRole('list', { name: 'Reminders still to ring' }).getByRole('listitem')).toHaveCount(count + 1);
       expect(f.creates).toHaveLength(1); expect(f.creates[0]).toMatchObject({ text: before!.text, at: Date.parse('2026-11-02T14:30:00Z') });
       expect(f.createdId()).not.toBe(original); expect(f.get(f.createdId()!)).toMatchObject({ state: 'pending', time_zone: 'America/New_York' });
-      expect(f.get(original)).toEqual(before); await expect(historyRow(page, original)).toContainText('Rang');
+      expect(f.get(original)).toEqual(before); await showHistory(page); await expect(historyRow(page, original)).toContainText('Rang');
       await again(page, cancelled).click(); await expect(message(page)).toHaveValue(beforeCancelled!.text);
       await form(page).getByRole('button', { name: 'Cancel', exact: true }).click(); await expect(again(page, cancelled)).toBeFocused();
       expect(f.get(cancelled)).toEqual(beforeCancelled); expect(f.creates).toHaveLength(1);
@@ -285,15 +286,22 @@ test.describe('remind again', () => {
     } finally { f.dispose(); }
   });
 
-  test('keeps a typed filter and its focus when the fresh reuse lookup completes', async ({ page }) => {
+  test('keeps the waiting search draft and respects header focus when the fresh reuse lookup completes', async ({ page }) => {
     await page.clock.setFixedTime(new Date(REMINDER_WORKSPACE_NOW)); const f = await installReminderWorkspaceFixture(page, true);
     try {
       const id = f.seed({ text: 'Keep this confirmed wording', state: 'delivered' });
-      await boot(page, '#data/reminder'); await showHistory(page); f.holdNextDetailRead(id); await again(page, id).click();
+      await boot(page, '#data/reminder');
+      const query = host(page).getByRole('searchbox', { name: 'Search reminders', exact: true });
+      await query.fill('Keep my typed query');
+      await showHistory(page); f.holdNextDetailRead(id); await again(page, id).click();
       await expect.poll(f.detailReadPending).toBe(true);
-      const query = host(page).getByRole('searchbox', { name: 'Search reminders', exact: true }); await query.fill('Keep my typed query'); f.releaseDetailRead();
-      await expect(message(page)).toHaveValue('Keep this confirmed wording'); await expect(query).toHaveValue('Keep my typed query');
-      await expect(query).toBeFocused(); expect(f.creates).toEqual([]);
+      const refresh = host(page).getByRole('button', { name: 'Refresh', exact: true });
+      await refresh.focus(); f.releaseDetailRead();
+      await expect(message(page)).toHaveValue('Keep this confirmed wording');
+      await expect(refresh).toBeFocused(); expect(f.creates).toEqual([]);
+      await form(page).getByRole('button', { name: 'Cancel', exact: true }).click();
+      await host(page).getByRole('button', { name: 'Waiting', exact: true }).click();
+      await expect(query).toHaveValue('Keep my typed query');
     } finally { f.dispose(); }
   });
 });
@@ -346,20 +354,22 @@ test.describe('shared reminder search', () => {
       for (let i = 0; i < 64; i++) ids.push(f.seed({ text: `${q} completed ${i}`, state: 'delivered', at: REMINDER_WORKSPACE_NOW - 86_400_000 + i * 60_000 }));
       f.seed({ text: q + ' waiting' }); f.seed({ text: 'Unrelated old reminder', state: 'delivered' });
       await boot(page, '#data/reminder'); await filters(page).getByRole('searchbox', { name: 'Search reminders', exact: true }).fill(q);
+      await filters(page).getByRole('button', { name: 'Filters', exact: true }).click();
       await filters(page).getByRole('combobox', { name: 'Status', exact: true }).selectOption('delivered');
       await filters(page).getByRole('button', { name: 'Apply filters', exact: true }).click();
       const rows = host(page).getByRole('list', { name: 'Matching reminders', exact: true }).getByRole('listitem');
       await expect(rows).toHaveCount(50); await host(page).getByRole('button', { name: 'Load more', exact: true }).click(); await expect(rows).toHaveCount(64);
       await filters(page).screenshot({ path: info.outputPath('reminder-history-filters-phone.png') });
       const id = ids[63]!, before = f.get(id), selected = host(page).locator(`.reminders-row[data-reminder-id="${id}"]`);
-      await selected.getByRole('button', { name: 'Open reminder', exact: true }).click(); await expect(detail(page)).toContainText(before!.text);
+      const opener = selected.getByRole('button', { name: `Open reminder: ${before!.text}`, exact: true });
+      await opener.click(); await expect(detail(page)).toContainText(before!.text);
       await detail(page).getByRole('button', { name: 'Remind again', exact: true }).click();
       const form = host(page).locator('[data-reminder-create-form]'); await expect(form.getByRole('textbox', { name: 'Reminder', exact: true })).toHaveValue(before!.text);
       await host(page).getByRole('button', { name: 'Back to reminders', exact: true }).click(); await expect(form).toBeVisible();
       await expect(host(page)).toContainText('Save or discard your reminder changes');
       await form.getByRole('button', { name: 'Cancel', exact: true }).click(); await host(page).getByRole('button', { name: 'Back to reminders', exact: true }).click();
       await expect(rows).toHaveCount(64); await expect(filters(page).getByRole('searchbox')).toHaveValue(q);
-      await expect(filters(page).getByRole('combobox', { name: 'Status', exact: true })).toHaveValue('delivered'); await expect(selected).toBeFocused();
+      await expect(filters(page).getByRole('combobox', { name: 'Status', exact: true })).toHaveValue('delivered'); await expect(opener).toBeFocused();
       expect(f.get(id)).toEqual(before); expect(f.creates).toEqual([]);
     } finally { f.dispose(); }
   });
@@ -413,9 +423,12 @@ test.describe('shared reminder search', () => {
       const q = 'legacyclinic'; f.seed({ text: q + ' waiting' }); f.setLegacySearch(true);
       await boot(page, '#data/search'); await find(page, q); await expect(group(page)).toContainText('Update your Recued server');
       await expect(group(page)).not.toContainText('No reminders match');
+      await expect(status(page).locator('option[value="skipped"]')).toHaveCount(0);
       await page.evaluate(() => window.__app.setHash('#data/reminder')); await expect(host(page)).toBeVisible();
-      await filters(page).getByRole('searchbox').fill(q); await filters(page).getByRole('button', { name: 'Apply filters', exact: true }).click();
+      await filters(page).getByRole('searchbox').fill(q); await filters(page).getByRole('button', { name: 'Search', exact: true }).click();
       await expect(host(page).getByRole('list', { name: 'Reminders still to ring' })).toContainText(q);
+      await filters(page).getByRole('button', { name: 'Filters', exact: true }).click();
+      await expect(filters(page).getByRole('combobox', { name: 'Status', exact: true }).locator('option[value="skipped"]')).toHaveCount(0);
       await filters(page).getByRole('combobox', { name: 'Status', exact: true }).selectOption('delivered'); await filters(page).getByRole('button', { name: 'Apply filters', exact: true }).click();
       await expect(host(page).getByRole('alert')).toContainText('Update your Recued server');
       await filters(page).getByRole('combobox', { name: 'Status', exact: true }).selectOption('pending'); await filters(page).getByRole('button', { name: 'Apply filters', exact: true }).click();

@@ -71,6 +71,26 @@ const approve = async (f: Fixture, plan = planFor(f)) => {
 };
 
 describe('D-261 activation in actual automation stores', () => {
+  it('retires a captured event before claiming it when the owner paused that deal', async () => {
+    const f = connect(new Database(':memory:'));
+    const trigger = f.triggers.create({ trigger_id: 'paused-deal-trigger', recipe_id: fixtureRecipe.recipe_id, publisher_id: 'core',
+      enabled: true, pattern: 'data.connection.api.hubspot.deal.business.deal.updated', created_at: 1000 });
+    const plan = preparedPlan();
+    plan.request.activation = { kind: 'next_trigger', trigger_id: trigger.trigger_id, expected_revision: 1 };
+    plan.target = f.activations.prepareTarget(plan.request);
+    const review = await approve(f, plan);
+    const event: WarehouseEvent = { platform: 'connection.api.hubspot.deal', slug: 'business', entity_type: 'deal',
+      event_kind: 'updated', record_id: '123', at: 1001 };
+    expect(f.activations.captureTrigger(trigger, event, f.triggerIngress)).toMatchObject({ kind: 'preapproved' });
+    const { candidate } = await f.triggerIngress.read(review.future_execution_ref);
+    await expect(f.repository.claimRun({
+      future_execution_ref: review.future_execution_ref, run_id: 'would-have-run', worker_id: 'worker-1',
+      occurrence_key: candidate.event_key, occurrence_sequence: 1, payload_hash: candidate.payload_hash,
+    }, () => true)).rejects.toMatchObject({ code: 'automation_deal_paused' });
+    expect((await f.repository.inspect(review.proposal_id)).execution_status).toBe('cancelled');
+    expect(f.triggerIngress.pending()).toEqual([]);
+  });
+
   it('retains the first event and its acceptance sequence across a real SQLite reopen and competing root claims', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'd261-trigger-')); dirs.push(dir);
     const path = join(dir, 'realm.sqlite'); const f = connect(new Database(path));

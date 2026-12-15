@@ -38,7 +38,7 @@
  *
  *  Spec: D-169 § N.5 #3 (live surface). */
 
-import { isMailFollowUpLink, parseReminderLink } from '@recued/contracts';
+import { isMailFollowUpLink, parseReminderLink, savedWorkAddress } from '@recued/contracts';
 
 import type { BroadcastSubscriber } from './realtime/subscriber.js';
 import { safeMentions, setTextWithMentions, type TextMention } from './shell/text-with-mentions.js';
@@ -143,8 +143,10 @@ const safeNotifyLink = (value: unknown): string | undefined => {
   if (/^#data\/view\/view_[a-f0-9-]{36}$/.test(value)) return value;
   // New reminders open their record; previously sent list links still work.
   if (parseReminderLink(value)) return value;
+  if (value.startsWith('#data/task/') && savedWorkAddress(value)?.kind === 'task') return value;
   if (value === '#today') return value;
   if (value === '#settings/notifications') return value;
+  if (/^#connections\/mail\/[a-z0-9][a-z0-9_-]{0,63}$/.test(value)) return value;
   if (/^#yours\/asset\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   // D-325 — occasion reminders, the last-time opt-in and the extension's open link.
   if (/^#yours\/(?:occasions\/occasion|episodes\/episode)\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
@@ -156,11 +158,17 @@ const safeNotifyLink = (value: unknown): string | undefined => {
   if (value === '#reception/records') return value;
   // D-402 slice E4b — a hand-off's notice: its run carried on in Chat.
   if (/^#chat\/carry-on\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
+  // D-410 slice 4a — an AI automation's case notice: the case's Chat (`aiAutomationCaseLink`).
+  if (/^#chat\/session\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   // D-268 — an automation's failure notice: its rules (`automationRuleLink`, `#automation/<recipe-id>`),
   // or (D-346 follow-up) the pack page where what the run needed is fixed (`#packs/<slug>`). Both were
   // dropped here since they shipped, so a failure's toast showed no "Open". Each exact shape, never a prefix.
   if (/^#automation\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   if (/^#packs\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
+  // D-410 slice 4b — an AI automation's notice that the model could not rate its messages: its own page, whose What it
+  // does says which model it uses and where that is set (`aiAutomationPageLink`). One dish, never a prefix: its log
+  // (`/log`) is no notice's.
+  if (/^#automation\/dishes\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/.test(value)) return value;
   try {
     const url = new URL(value);
     return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : undefined;

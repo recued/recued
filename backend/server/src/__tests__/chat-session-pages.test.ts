@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 import { createChatMessengerBridge } from '../chat-messenger-bridge.js';
 import { createChatOrchestrator } from '../chat-orchestrator.js';
-import { handleSessionsList, makeChatHandlers, type ChatRpcDeps } from '../chat-handler.js';
+import { handleMessagesSearch, handleSessionsList, makeChatHandlers, type ChatAiCases, type ChatRpcDeps } from '../chat-handler.js';
+import { DEFAULT_CHAT_HISTORY_FILTERS, type ChatHistoryFilters, type ChatSessionAiCase } from '@recued/contracts';
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
@@ -153,3 +154,78 @@ describe('bounded Chat history batches', () => {
     expect((f.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'idx_chat_sessions_last_active'").get() as { sql: string }).sql).not.toContain('WHERE');
   });
 });
+
+describe('D-410 slice 4b — the Chats list by AI automation, and by what was handed over to you', () => {
+  /** Four chats: `plain`, and three cases; `tg` is a Telegram chat. Newest first: tg, c, b, a, plain. */
+  const casesFixture = (cases: ChatAiCases | undefined = undefined) => {
+    const f = fixture();
+    ['plain', 'a', 'b', 'c', 'tg'].forEach((id, i) => f.store.createSession({ id, now: i + 1 }));
+    f.bridge.bind('telegram', '42', 'bot', 'tg');
+    const marks = new Map<string, ChatSessionAiCase>([
+      ['a', { automation_id: 'dsh_desk', handed_over: false }],
+      ['b', { automation_id: 'dsh_desk', handed_over: true }],
+      ['c', { automation_id: 'dsh_sales', handed_over: true }],
+    ]);
+    const of = vi.fn((ids?: readonly string[]) => new Map([...marks].filter(([id]) => ids === undefined || ids.includes(id))));
+    const aiCases = cases ?? { of, automations: () => [{ automation_id: 'dsh_desk', name: 'Front desk' }, { automation_id: 'dsh_sales' }] };
+    return { ...f, of, deps: { ...f.deps, aiCases } satisfies ChatRpcDeps };
+  };
+  const ids = (deps: ChatRpcDeps, filters: Partial<ChatHistoryFilters>) =>
+    handleSessionsList(deps, { limit: 50, filters: { ...DEFAULT_CHAT_HISTORY_FILTERS, ...filters } }).sessions.map((row) => row.id);
+
+  it('keeps one automation\'s cases, every automation\'s, or the ones handed over, with the Messenger filters as well', () => {
+    const f = casesFixture();
+    expect(ids(f.deps, { automation: 'dsh_desk' })).toEqual(['b', 'a']);
+    expect(ids(f.deps, { automation: 'any' })).toEqual(['c', 'b', 'a']);
+    expect(ids(f.deps, { handed_over: true })).toEqual(['c', 'b']);
+    expect(ids(f.deps, { automation: 'dsh_desk', handed_over: true })).toEqual(['b']);
+    // A chat must be kept by both parts: no case is a Telegram chat, and every one is a webclient chat.
+    expect(ids(f.deps, { automation: 'any', source: 'messenger' })).toEqual([]);
+    expect(ids(f.deps, { automation: 'any', source: 'webclient' })).toEqual(['c', 'b', 'a']);
+    expect(ids(f.deps, { handed_over: true, vendor: 'telegram' })).toEqual([]);
+    // A refresh window is a filtered list's, which the case filters make.
+    expect(handleSessionsList(f.deps, { limit: 50, filters: { ...DEFAULT_CHAT_HISTORY_FILTERS, automation: 'any' }, refresh_count: 100 })
+      .sessions.map((row) => row.id)).toEqual(['c', 'b', 'a']);
+  });
+
+  it('marks each case\'s chat, says it keeps these filters, and names the automations to pick from', () => {
+    const f = casesFixture();
+    const page = handleSessionsList(f.deps, { limit: 50 });
+    expect(page.sessions.map((row) => [row.id, row.ai_case])).toEqual([
+      ['tg', undefined], ['c', { automation_id: 'dsh_sales', handed_over: true }], ['b', { automation_id: 'dsh_desk', handed_over: true }],
+      ['a', { automation_id: 'dsh_desk', handed_over: false }], ['plain', undefined],
+    ]);
+    expect(page).toMatchObject({ ai_case_filters_available: true, ai_automations: [{ automation_id: 'dsh_desk', name: 'Front desk' }, { automation_id: 'dsh_sales' }] });
+    // A page reads its own chats' cases, not every case.
+    expect(f.of).toHaveBeenLastCalledWith(['tg', 'c', 'b', 'a', 'plain']);
+    // The whole list too, which message search filters.
+    expect(handleSessionsList(f.deps).sessions.find((row) => row.id === 'b')?.ai_case).toEqual({ automation_id: 'dsh_desk', handed_over: true });
+    expect(handleSessionsList(f.deps)).toMatchObject({ ai_case_filters_available: true });
+  });
+
+  it('a case filter needs no Messenger status; a server with no automation has no case; cases it cannot read are said', () => {
+    const f = casesFixture();
+    const noBridge = { ...f.deps, orchestrator: { ...f.deps.orchestrator, messengerBridge: undefined } } as ChatRpcDeps;
+    expect(ids(noBridge, { automation: 'dsh_desk' })).toEqual(['b', 'a']);
+    const none = { ...f.deps, aiCases: undefined };
+    expect(ids(none, { automation: 'any' })).toEqual([]);
+    expect(handleSessionsList(none, { limit: 50 })).toMatchObject({ ai_case_filters_available: true, ai_automations: [] });
+    const broken = casesFixture({ of: () => { throw new Error('disk'); }, automations: () => { throw new Error('disk'); } });
+    expect(() => ids(broken.deps, { automation: 'any' })).toThrow(/Which chats are AI automation cases is unavailable/);
+    // Unfiltered, the list still comes, with no chat marked and no automation to pick.
+    const plain = handleSessionsList(broken.deps, { limit: 50 });
+    expect(plain.sessions.map((row) => row.id)).toEqual(['tg', 'c', 'b', 'a', 'plain']);
+    expect(plain.sessions.some((row) => row.ai_case !== undefined)).toBe(false);
+    expect(plain.ai_automations).toEqual([]);
+  });
+
+  it('message search keeps to the same chats', async () => {
+    const f = casesFixture();
+    for (const id of ['plain', 'a', 'b', 'c']) await f.message(id);
+    const found = await handleMessagesSearch(f.deps, { query: 'retained', filters: { ...DEFAULT_CHAT_HISTORY_FILTERS, automation: 'dsh_desk' } });
+    expect(found.matches.map((match) => match.session_id).sort()).toEqual(['a', 'b']);
+    const yours = await handleMessagesSearch(f.deps, { query: 'retained', filters: { ...DEFAULT_CHAT_HISTORY_FILTERS, handed_over: true } });
+    expect(yours.matches.map((match) => match.session_id).sort()).toEqual(['b', 'c']);
+  });
+});
+

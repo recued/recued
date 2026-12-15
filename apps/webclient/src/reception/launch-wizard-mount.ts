@@ -89,6 +89,7 @@ import {
   applyFieldDelegateEvent,
   attachFieldDelegator,
   buildAuthoringView,
+  intakeFormEditChangesControls,
   removeRepeaterRow,
   seedWorkingConfig,
   type FieldDelegateEvent,
@@ -101,7 +102,6 @@ import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
 import { buildViewAsVisitorModel, type ViewAsVisitorModel } from './view-as-visitor.js';
 import { renderViewAsVisitorView } from './page-render.js';
-import { INTAKE_FORM_CALENDAR_END_MODE_KEY } from './authoring.js';
 
 // ════════════════════════════════════════════════════════════════
 // Config-editing steps
@@ -288,7 +288,11 @@ export const mountLaunchWizard = (
     target.scrollIntoView?.({ block: 'nearest' });
   };
   const stepContentFor = (step: LaunchWizardStepId): string => {
-    if (isConfigStep(step)) return renderAuthoringForm(buildAuthoringView(step, configs[step], null, true));
+    if (isConfigStep(step)) return renderAuthoringForm(buildAuthoringView(step, configs[step], null, true), {
+      localCalendarBookingSupported: shell.getState?.()?.local_calendar_booking_supported === true,
+      oneBookingAtATimeSupported: shell.getState?.()?.one_booking_at_a_time_supported === true,
+      outlookBookingCalendars: shell.getState?.()?.outlook_booking_calendars,
+    });
     const supplied = opts.renderStepContent?.(step);
     if (supplied != null) return supplied;
     if (step === 'profile_check') {
@@ -355,7 +359,7 @@ export const mountLaunchWizard = (
     dispatchPlan = null; previewRevision++; previewLoading = false;
     const hadFeedback = validation !== null || error !== null || preview !== null || previewError !== null;
     validation = null; error = null; preview = null; previewError = null;
-    if (hadFeedback || step === 'intake_form' && (event.fieldKey === 'submission_processing_rule.target_kind' || event.fieldKey === INTAKE_FORM_CALENDAR_END_MODE_KEY)) render();
+    if (hadFeedback || step === 'intake_form' && intakeFormEditChangesControls(event)) render();
   };
   const handlers = {
     'reception-wizard-next': () => move(currentStepper().next_step),
@@ -447,6 +451,9 @@ export const mountLaunchWizard = (
   const detachFields = attachFieldDelegator(host, onFieldEdit);
   render();
   const unsubscribe = shell.subscribe?.(() => render());
+  if (shell.getState?.()?.local_calendar_booking_supported === undefined) {
+    void shell.loadPage?.().catch(() => {});
+  }
   return {
     update: render,
     hasInFlightWork: () => busy,

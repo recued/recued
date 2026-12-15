@@ -1,5 +1,6 @@
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
 import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { expect,test,type Page } from '@playwright/test';
 import type {} from './harness/quote-signoff-harness.js';
@@ -25,51 +26,81 @@ const prepare = async (page: Page,delivery = 'Delivered the drawings. <img src=x
 const publish = async (page: Page) => { await prepare(page);await page.getByRole('button',{ name: 'Publish completion link',exact: true }).click();await expect(page.getByLabel('Customer completion link',{ exact: true })).toBeVisible(); };
 const queue = (page: Page) => page.locator('[data-completion-history]');
 
-const publicForm = async (page: Page) => {
-  const origin = new URL(BASE).origin;
+const withPublicForm = async (page: Page, withDeliverable: boolean, check: (posts: URLSearchParams[]) => Promise<void>) => {
   const posts: URLSearchParams[] = [];
-  await page.route(origin+'/reception/_static/*',async route => {
-    const asset = lookupReceptionStaticAsset(new URL(route.request().url()).pathname);
-    await route.fulfill(asset ? { contentType: asset.content_type,body: asset.bytes } : { status: 404 });
-  });
-  await page.route(origin+'/reception/approve/browser-completion*',async route => {
-    if (route.request().method() === 'POST') {
-      posts.push(new URLSearchParams(route.request().postData() ?? ''));
-      await route.fulfill({ contentType: 'text/html',body: '<!doctype html><h1>Response received</h1>' });return;
+  const path = '/reception/approve/browser-completion';
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const asset = lookupReceptionStaticAsset(url.pathname);
+    if (asset) { res.writeHead(200,{ 'Content-Type': asset.content_type }); res.end(asset.bytes); return; }
+    if (withDeliverable && url.pathname === path + '/files/1' && url.searchParams.get('t') === 'fixture-token') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream',
+        'Content-Disposition': 'attachment; filename="Final drawing.txt"' });
+      res.end('the reviewed drawing');
+      return;
     }
-    await route.fulfill({ contentType: 'text/html',body: renderApprovalLinkHtml({
+    if (url.pathname !== path || url.searchParams.get('t') !== 'fixture-token') { res.writeHead(404).end(); return; }
+    if (req.method === 'POST') {
+      const parts: Buffer[] = [];
+      req.on('data', part => { parts.push(part); });
+      req.on('end', () => {
+        posts.push(new URLSearchParams(Buffer.concat(parts).toString('utf8')));
+        res.writeHead(200,{ 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><h1>Response received</h1>');
+      });
+      return;
+    }
+    res.writeHead(200,{ 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(renderApprovalLinkHtml({
       completion: true,display_name: 'Studio',action_kind: 'approve_wording',prompt: 'Review the delivered work.',
       context_summary: 'Agreed scope:\nThree drawings.\n\nDelivered work:\nDrawings delivered. <script>alert(1)</script>',
       visitor_field_constraints: { name: 'optional',email: 'optional' },expiry_display: 'Expires in 7 days',
       submit_button_label: 'Submit',endpoint_id: 'browser-completion',bearer_secret: 'fixture-token',form_nonce: 'fixture-nonce',
-    }) });
+      ...(withDeliverable ? { completion_downloads: { endpoint_id: 'browser-completion', bearer_secret: 'fixture-token',
+        files: [{ number: 1, filename: 'Final drawing.txt' }] } } : {}),
+    }));
   });
-  await page.goto(origin+'/reception/approve/browser-completion?t=fixture-token');
-  return posts;
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('The fixture listener did not start.');
+    await page.goto(`http://127.0.0.1:${address.port}${path}?t=fixture-token`);
+    await check(posts);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 };
 
-test('public completion preserves scope lines under the shipped CSP and accepts without corrections',async ({ page }) => {
+test('public completion downloads the deliverable and accepts without corrections under the shipped CSP',async ({ page }) => {
   const errors: string[] = [];page.on('pageerror',error => errors.push(error.message));
-  const posts = await publicForm(page);
-  const context = page.locator('.rcp-context');
-  await expect(context).toHaveCSS('white-space','pre-wrap');await expect(context).toHaveCSS('overflow-wrap','anywhere');
-  await expect(context.locator('script')).toHaveCount(0);
-  await page.getByRole('button',{ name: 'Accept completion',exact: true }).click();
-  await expect(page.getByRole('heading',{ name: 'Response received' })).toBeVisible();
-  expect(posts).toHaveLength(1);expect(posts[0]?.get('decision')).toBe('approve');expect(posts[0]?.get('comment')).toBe('');
-  expect(posts[0]?.get('form_nonce')).toBe('fixture-nonce');expect(errors).toEqual([]);
+  await withPublicForm(page, true, async posts => {
+    const context = page.locator('.rcp-context');
+    await expect(context).toHaveCSS('white-space','pre-wrap');await expect(context).toHaveCSS('overflow-wrap','anywhere');
+    await expect(context.locator('script')).toHaveCount(0);
+    const pending = page.waitForEvent('download');
+    await page.getByRole('region', { name: 'Delivered files' }).getByRole('link', { name: 'Final drawing.txt' }).click();
+    const download = await pending;
+    expect(download.suggestedFilename()).toBe('Final drawing.txt');
+    expect(await readFile((await download.path())!, 'utf8')).toBe('the reviewed drawing');
+    await page.getByRole('button',{ name: 'Accept completion',exact: true }).click();
+    await expect(page.getByRole('heading',{ name: 'Response received' })).toBeVisible();
+    expect(posts).toHaveLength(1);expect(posts[0]?.get('decision')).toBe('approve');expect(posts[0]?.get('comment')).toBe('');
+    expect(posts[0]?.get('form_nonce')).toBe('fixture-nonce');expect(errors).toEqual([]);
+  });
 });
 
 test('public completion blocks empty corrections before posting and sends the filled reply',async ({ page }) => {
-  const posts = await publicForm(page);
-  await page.getByRole('button',{ name: 'Request corrections',exact: true }).click();
-  await expect(page.getByLabel('Corrections (required when requesting changes)')).toBeFocused();
-  expect(posts).toHaveLength(0);
-  await page.getByLabel('Corrections (required when requesting changes)').fill('Please correct the scale.');
-  await page.getByRole('button',{ name: 'Request corrections',exact: true }).click();
-  await expect(page.getByRole('heading',{ name: 'Response received' })).toBeVisible();
-  expect(posts).toHaveLength(1);expect(posts[0]?.get('decision')).toBe('reject');
-  expect(posts[0]?.get('comment')).toBe('Please correct the scale.');
+  await withPublicForm(page, false, async posts => {
+    await page.getByRole('button',{ name: 'Request corrections',exact: true }).click();
+    await expect(page.getByLabel('Corrections (required when requesting changes)')).toBeFocused();
+    expect(posts).toHaveLength(0);
+    await page.getByLabel('Corrections (required when requesting changes)').fill('Please correct the scale.');
+    await page.getByRole('button',{ name: 'Request corrections',exact: true }).click();
+    await expect(page.getByRole('heading',{ name: 'Response received' })).toBeVisible();
+    expect(posts).toHaveLength(1);expect(posts[0]?.get('decision')).toBe('reject');
+    expect(posts[0]?.get('comment')).toBe('Please correct the scale.');
+  });
 });
 
 test('previews and shares exactly the delivery and released scope without executing work',async ({ page },info) => {

@@ -60,7 +60,9 @@
  *  `closeAsk` sends nothing: email cannot recall or edit a sent
  *  message. A stale reply-request email is harmless — a late reply
  *  re-correlates to the same `ask_id`, and the block's first-answer-
- *  wins dedup (I-6) makes the second answer a no-op.
+ *  wins dedup (I-6) makes the second answer a no-op. Save one close
+ *  (D-410 ruling 23, step 23f): when the owner is to be told why it
+ *  closed (`ChannelClose.tell`), a short email follows under its subject.
  *
  *  Which asks went out outlives the process when the server gives the
  *  channel a store (`promptRecords`, D-158 P3, 2026-11-02): a later
@@ -83,6 +85,7 @@ import type { Collection } from '@recued/storage';
 import { htmlEscape, safeHttpUrl } from '../html.js';
 import { ASK_ID_SOURCE } from '../correlation.js';
 import { normalizeEmailAnswerToken as normalizeToken } from '../ask-text-answer.js';
+import { mailAttributionAt, mailOwnLines } from '../mail-own-lines.js';
 import type { AskDeliveryDestination, AskDeliveryEnvelope, AskDeliveryOutcome } from '../ask-delivery-store.js';
 import type { Channel } from './channel.js';
 import type {
@@ -178,25 +181,32 @@ export const extractAskId = (subject: string): string | null => {
   return match === null ? null : match[1];
 };
 
-/** The first line that begins quoted history — everything from here on
- *  is the original message, not the user's typed reply. */
-const QUOTE_LINE = /^\s*>/;
-const ATTRIBUTION_LINE =
-  /^\s*(On .+ wrote:|-+\s*Original Message\s*-+|From:\s)/i;
+/** Outlook's rule above the original it quotes: a line of underscores, then the original's headers. Outlook quotes
+ *  with no `>`, so in a language whose headers `mailOwnLines` does not know, this line is all that marks the original.
+ *  Found live (D-410 ruling 16, part 5c): a reply from Outlook on the web read "approve ____…", which is no option. */
+const OUTLOOK_RULE_LINE = /^\s*_{10,}\s*$/;
 
-/** The user's typed reply text — the lines above the quoted original.
- *  An email reply carries the full original below an attribution line /
- *  `>`-quoted block; the original lists every option, so matching the
- *  whole body would match them all. Best-effort: a bottom-posted reply
- *  (typed below the quote) yields empty text → no answer → `ui`
- *  fallback. */
+/** What the person typed in a reply: the email chat's reader (`mailOwnLines`, D-318), read as a conversation that
+ *  continues. The quoted original lists every option, so matching the whole body would match them all. Dropped with
+ *  it: a signature after `-- ` and a phone's footer ("Sent from my iPhone", "Get Outlook for iOS"), which had made an
+ *  answer typed on a phone no answer, and Gmail's "On … wrote:" line wrapped over two lines. `>`-quoted lines go
+ *  wherever they are, so an answer typed below the quote, or between its lines, is still read; what remains must
+ *  still be exactly one option, so a reply that says two things is none.
+ *
+ *  Before the reader, what only an answer needs: the original ends at Outlook's rule; an "On … wrote:" line above a
+ *  quote goes, dated or not; and one with a date but no quote below it starts an original its mail app wrote out
+ *  unquoted, so the reply ends there. */
 export const emailReplyText = (body: string): string => {
+  const lines = body.split(/\r?\n/);
   const kept: string[] = [];
-  for (const line of body.split(/\r?\n/)) {
-    if (QUOTE_LINE.test(line) || ATTRIBUTION_LINE.test(line)) break;
-    kept.push(line);
+  for (let i = 0; i < lines.length; i++) {
+    if (OUTLOOK_RULE_LINE.test(lines[i]!)) break;
+    const attribution = mailAttributionAt(lines, i);
+    if (attribution?.quoted === true) { i += attribution.lines - 1; continue; }
+    if (attribution?.dated === true) break;
+    kept.push(lines[i]!);
   }
-  return kept.join('\n').trim();
+  return mailOwnLines(kept.join('\n'), { continuing: true }).text;
 };
 
 /** Match the user's reply to exactly one option. The match is *exact*,
@@ -445,7 +455,7 @@ export const createEmailChannel = (deps: EmailChannelDeps): Channel => {
       }
     },
 
-    async closeAsk(ask_id): Promise<void> {
+    async closeAsk(ask_id, note, close): Promise<void> {
       // Email cannot recall or edit a sent message — there is nothing
       // to strip; a stale reply-request email is harmless (see header).
       // D-158 P3 — its record goes, so the store holds open asks only. The
@@ -455,6 +465,19 @@ export const createEmailChannel = (deps: EmailChannelDeps): Channel => {
         await deps.promptRecords?.delete(recordKey(ask_id));
       } catch {
         // Left behind, it costs nothing: the boot sweep re-delivers open asks only.
+      }
+      // D-410 ruling 23, step 23f — when the owner is to be told why it closed (a newer version replaced it), a short
+      // email follows the one this channel sent, under its subject so the owner's mail keeps the two together.
+      const told = close?.tell === true && typeof note === 'string' && note.trim() !== '' ? note.trim() : undefined;
+      if (told === undefined || !delivered.has(ask_id)) return;
+      const title = close?.message !== undefined ? forTextChannel(close.message).title : undefined;
+      try {
+        await sendEmail({
+          subject: `Re: ${title ?? DEFAULT_ASK_SUBJECT} ${composeAskTag(ask_id)}`,
+          body_text: `${told} An answer to this request won't count.`,
+        });
+      } catch {
+        // Best-effort: the newer request still says what it replaces.
       }
     },
 

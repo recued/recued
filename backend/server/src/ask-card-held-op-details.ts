@@ -300,6 +300,30 @@ export const heldCallDetailRows = (
  *  over the same checkpoint: none for a hold that covers several calls (its ask lists them), a
  *  raw op's operation by the id its resume binds, a run's by the one it held. A run is read by
  *  the recipe its checkpoint names, which its anchor names too. */
+/** D-410 slice 4a, part 2 — rows a hold recorded (`preflight_context.held_details`, `ai_automation_rows`), read
+ *  defensively: stored JSON, display only. Whole, as a card shows them; a message clips them
+ *  (`renderHeldDetailsBlock`, `@recued/gateway`). */
+export const readRecordedAskRows = (rows: unknown): ServerPendingAskDetail[] => {
+  if (!Array.isArray(rows)) return [];
+  return rows.flatMap((row: unknown): ServerPendingAskDetail[] => {
+    if (row === null || typeof row !== 'object') return [];
+    const { label, value, ai_written } = row as { label?: unknown; value?: unknown; ai_written?: unknown };
+    if (typeof label !== 'string' || typeof value !== 'string' || label.trim() === '' || value.trim() === '') return [];
+    return [{ label, value, ...(ai_written === true ? { ai_written: true as const } : {}) }];
+  });
+};
+
+/** D-410 slice 4a, part 2 — a held AI tool call's rows as its host wrote them: an AI automation's reply, its text
+ *  whole with its line breaks, whom it goes to and its thread. A held AI tool call records rows only when its host
+ *  wrote them (`buildRawOpHold`), since no installed operation declares its fields. Not once the call was changed
+ *  (`arg_overrides`, from its card in Chat): the rows describe the call as it was written. */
+const hostWrittenRows = (checkpoint: Checkpoint): ServerPendingAskDetail[] => {
+  if (checkpoint.raw_op?.tier1_tool === undefined) return [];
+  const overrides = (checkpoint as { arg_overrides?: unknown }).arg_overrides;
+  if (overrides !== null && typeof overrides === 'object' && Object.keys(overrides).length > 0) return [];
+  return readRecordedAskRows(checkpoint.preflight_context?.held_details);
+};
+
 export const heldCheckpointDetails = (
   deps: Pick<
     AskCardDetailResolverDeps,
@@ -310,6 +334,8 @@ export const heldCheckpointDetails = (
   opts: { readonly hideSecrets?: boolean } = {},
 ): readonly ServerPendingAskDetail[] | null => {
   if (holdCoversSeveralItems(checkpoint)) return null;
+  const written = hostWrittenRows(checkpoint);
+  if (written.length > 0) return written;
   const rawOp = checkpoint.raw_op;
   const operation_id = rawOp !== undefined
     ? deps.rawOpOperationId?.(rawOp.catalog_slug, rawOp.operation) ?? rawOp.operation

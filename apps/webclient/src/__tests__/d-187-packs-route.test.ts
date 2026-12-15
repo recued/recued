@@ -29,6 +29,7 @@ import type {
   PackListEntry,
   ServerRecipeListEntry,
 } from '@recued/contracts';
+import { OWNER_SETTINGS_WORDS, type OwnerSettingsCount } from '@recued/contracts';
 
 import {
   PACKS_ROUTE_HEADING_ATTR,
@@ -42,8 +43,11 @@ import {
   resolvePackInput,
 } from '../packs/bootstrap-packs-route.js';
 import type { PackAppExecuteCaller } from '../packs/pack-app-view.js';
+import { PACKS_SURFACE_LIST_ATTR } from '../packs/packs-surface.js';
+import { PACKS_OWNER_SETTINGS_ATTR } from '../packs/owner-settings-line.js';
 import {
   PACKS_DETAIL_ADD_THING_ATTR,
+  PACKS_DETAIL_BACK_ATTR,
   PACKS_DETAIL_NEEDS_UPDATE_ATTR,
   PACKS_DETAIL_PIN_ATTR,
   PACKS_DETAIL_THINGS_ATTR,
@@ -84,6 +88,7 @@ interface FakeEl {
   getAttribute(k: string): string | null;
   hasAttribute(k: string): boolean;
   appendChild(c: FakeEl): FakeEl;
+  insertBefore(c: FakeEl, before: FakeEl | null): FakeEl;
   removeChild(c: FakeEl): FakeEl;
   addEventListener(type: string, fn: (ev: unknown) => void): void;
   removeEventListener(type: string, fn: (ev: unknown) => void): void;
@@ -133,8 +138,15 @@ const makeFakeEl = (tag: string): FakeEl => {
       return el.attrs.has(k);
     },
     appendChild(c) {
+      return el.insertBefore(c, null);
+    },
+    insertBefore(c, before) {
+      if (c === before) return c;
+      c.parent?.removeChild(c);
+      const index = before == null ? el.children.length : el.children.indexOf(before);
+      if (index < 0) throw new Error('insertBefore: not a child');
       c.parent = el;
-      el.children.push(c);
+      el.children.splice(index, 0, c);
       return c;
     },
     removeChild(c) {
@@ -1540,5 +1552,138 @@ describe('D-404 slice E — an installed pack with nothing in Yours to work on',
     expect(collectByAttr(fine.root, PACKS_DETAIL_THINGS_ATTR)).toHaveLength(0);
     expect(collectText(fine.root)).not.toContain('Needs a thing in Yours');
     fine.handle.dispose();
+  });
+});
+
+// ── D-410 slice 10 — the owner's settings apart from Recued's proposals ─────
+/** D-410 slice 10, the digest's third step, its second part (spec §8; §3.4, 9; §3.8): the Packs page, where the owner
+ *  sets them, says first in its list how many of the owner's own settings stand apart from Recued's proposals, in the
+ *  digest's own words, read again each time the list shows and when a pack is installed, updated or removed. */
+describe("D-410 slice 10 — the owner's settings apart from Recued's proposals, first in the list", () => {
+  const counted = (over: Partial<OwnerSettingsCount> = {}): OwnerSettingsCount =>
+    ({ ranked_below: 0, lifted: 0, checks_off: 0, checks_in_place: 0, checks_added: 0, ...over });
+  const hidden = (el: FakeEl | null): boolean | undefined => (el as unknown as { hidden?: boolean } | null)?.hidden;
+  const mount = (count: () => Promise<OwnerSettingsCount>, extra: Record<string, unknown> = {}) => {
+    const doc = makeFakeDocument();
+    const root = doc.createElement('div');
+    // A subscriber that forgets a handler once it is unsubscribed, as the real one does.
+    const handlers: Array<{ kind: string; handler: () => void }> = [];
+    const route = bootstrapPacksRoute({
+      root: root as unknown as HTMLElement,
+      document: doc as unknown as Document,
+      packsListCaller: vi.fn(async () => ({ packs: [
+        baseEntry({ manifest: baseManifest({ slug: 'pack-a', name: 'Pack A' }) }),
+        baseEntry({ manifest: baseManifest({ slug: 'pack-b', name: 'Pack B' }) }),
+      ] })),
+      ownerSettingsCountCaller: count,
+      subscribe: ((kind: string, handler: () => void) => {
+        const entry = { kind, handler };
+        handlers.push(entry);
+        return () => { handlers.splice(handlers.indexOf(entry), 1); };
+      }) as never,
+      ...extra,
+    });
+    return {
+      root, route,
+      line: (): FakeEl | null => findByAttr(root, PACKS_OWNER_SETTINGS_ATTR),
+      fire: (kind: string): void => { for (const entry of handlers.filter((e) => e.kind === kind)) entry.handler(); },
+      subscribed: (kind: string): number => handlers.filter((e) => e.kind === kind).length,
+    };
+  };
+
+  it("says the digest's own sentence first in the list, and nothing when every one is as Recued proposes", async () => {
+    const some = mount(async () => counted({ ranked_below: 1, checks_off: 1 }));
+    await vi.waitFor(() => expect(some.line()?.getAttribute(PACKS_OWNER_SETTINGS_ATTR)).toBe('said'));
+    expect(some.line()!.textContent).toBe("You have set one action below Recued's proposal and turned off one of Recued's checks.");
+    expect(hidden(some.line())).toBe(false);
+    const list = findByAttr(some.root, PACKS_SURFACE_LIST_ATTR)!;
+    expect(findByAttr(list, PACKS_OWNER_SETTINGS_ATTR)).toBe(some.line());
+    some.route.dispose();
+
+    const read = vi.fn(async () => counted());
+    const none = mount(read);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    await tick(20);
+    expect(none.line()!.getAttribute(PACKS_OWNER_SETTINGS_ATTR)).toBe('');
+    expect(none.line()!.textContent).toBe('');
+    expect(hidden(none.line())).toBe(true);
+    none.route.dispose();
+  });
+
+  it('is read again on the way back from a pack\'s page, and when a pack is installed, updated or removed', async () => {
+    const answers = [counted({ ranked_below: 1 }), counted({ ranked_below: 2 }), counted({ lifted: 1 }), counted()];
+    let reads = 0;
+    const m = mount(async () => answers[Math.min(reads++, answers.length - 1)]!, { initialPackSlug: 'pack-b' });
+    await m.route.packsPanel()!.whenLoaded();
+    await vi.waitFor(() => expect(m.line()?.textContent).toBe("You have set one action below Recued's proposal."));
+    // On a pack's page the list is hidden, and the line with it.
+    const list = findByAttr(m.root, PACKS_SURFACE_LIST_ATTR)!;
+    expect(hidden(list)).toBe(true);
+
+    findByAttr(m.root, PACKS_DETAIL_BACK_ATTR)!.click();
+    await vi.waitFor(() => expect(m.line()?.textContent).toBe("You have set 2 actions below Recued's proposal."));
+    expect(hidden(list)).toBe(false);
+
+    m.fire('pack_installed');
+    await vi.waitFor(() => expect(m.line()?.textContent).toBe('You have lifted one action so it may run without asking.'));
+    m.fire('pack_uninstalled');
+    await vi.waitFor(() => expect(hidden(m.line())).toBe(true));
+    expect(m.line()!.getAttribute(PACKS_OWNER_SETTINGS_ATTR)).toBe('');
+    expect(reads).toBe(4);
+
+    m.route.dispose();
+    // Nothing the route subscribed to is left behind.
+    expect(m.subscribed('pack_installed')).toBe(0);
+    expect(m.subscribed('pack_uninstalled')).toBe(0);
+  });
+
+  it('a count that cannot be read says so, never as none; a server with nothing to count shows nothing', async () => {
+    const failing = mount(async () => { throw Object.assign(new Error('The count failed'), { code: 'internal_error' }); });
+    await vi.waitFor(() => expect(failing.line()?.getAttribute(PACKS_OWNER_SETTINGS_ATTR)).toBe('unreadable'));
+    expect(failing.line()!.textContent).toBe(OWNER_SETTINGS_WORDS.unreadable);
+    expect(hidden(failing.line())).toBe(false);
+    failing.route.dispose();
+
+    // A server older than the count, or one that keeps none of the owner's settings.
+    for (const code of ['unknown_method', 'not_configured']) {
+      const read = vi.fn(async (): Promise<OwnerSettingsCount> => { throw Object.assign(new Error(code), { code }); });
+      const older = mount(read);
+      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+      await tick(20);
+      expect(older.line()!.getAttribute(PACKS_OWNER_SETTINGS_ATTR)).toBe('');
+      expect(hidden(older.line())).toBe(true);
+      older.route.dispose();
+    }
+  });
+
+  it('a host that cannot count mounts no line', async () => {
+    const doc = makeFakeDocument();
+    const root = doc.createElement('div');
+    const route = bootstrapPacksRoute({
+      root: root as unknown as HTMLElement,
+      document: doc as unknown as Document,
+      packsListCaller: vi.fn(async () => ({ packs: [] })),
+    });
+    await route.packsPanel()!.whenLoaded();
+    expect(findByAttr(root, PACKS_OWNER_SETTINGS_ATTR)).toBeNull();
+    route.dispose();
+
+    // A server that cannot list packs has no list to say it in, so nothing is counted, a pack's install included.
+    const count = vi.fn(async () => counted({ ranked_below: 1 }));
+    const installed: Array<() => void> = [];
+    const noList = bootstrapPacksRoute({
+      root: root as unknown as HTMLElement,
+      document: doc as unknown as Document,
+      ownerSettingsCountCaller: count,
+      subscribe: ((kind: string, handler: () => void) => {
+        if (kind === 'pack_installed') installed.push(handler);
+        return () => undefined;
+      }) as never,
+    });
+    for (const handler of installed) handler();
+    await tick(20);
+    expect(count).not.toHaveBeenCalled();
+    expect(findByAttr(root, PACKS_OWNER_SETTINGS_ATTR)).toBeNull();
+    noList.dispose();
   });
 });

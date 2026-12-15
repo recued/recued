@@ -20,7 +20,9 @@ export const createOwnerCompletionWriter = (db: Database.Database, work: WorkEnt
     const rule = asset?.rules.find(rule => rule.id === row.rule_id);
     const usage = rule?.when.kind === 'objective' && rule.when.mode === 'usage' ? rule.when : null;
     const reading = usage && asset ? work.assetReadingAt(asset.id, usage.field, at) : null;
-    rows.recordCompletion(row.id, at, reading, !row.question && (!usage || reading !== null), true);
+    // A vehicle's mileage interval advances from its actual service reading.
+    const mileageService = rule?.when.kind === 'interval' && !!rule.when.mileage;
+    rows.recordCompletion(row.id, at, reading, !row.question && !mileageService && (!usage || reading !== null), true);
     return result;
   })();
 };

@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { noteEditRevision } from '../../../backend/server/src/note-edit-revision.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
 import { serializeSourceRecordAddress } from '../src/shell/route.js';
@@ -69,6 +70,7 @@ test('the desktop Notes workspace switches rows directly and saves through the g
     await expect(selected).toHaveAttribute('aria-current', 'true');
     await expect(first).not.toHaveAttribute('aria-current');
 
+    const original = f.note('review-004');
     const edit = pane.getByRole('button', { name: 'Edit', exact: true });
     await expect(edit).toBeInViewport(); await edit.click();
     const editor = page.getByRole('dialog', { name: 'Edit Note', exact: true });
@@ -82,7 +84,9 @@ test('the desktop Notes workspace switches rows directly and saves through the g
     await expect(page.getByRole('searchbox', { name: 'Search notes', exact: true })).toHaveValue('Review');
     await expect(selected).toBeFocused();
     expect(f.note('review-004').body).toBe(body);
-    expect(f.writes).toEqual([{ method: 'work_entity.upsert', args: { kind: 'note', id: 'review-004', title: 'Review note revised' } }]);
+    expect(f.writes).toEqual([{ method: 'work_entity.upsert', args: {
+      kind: 'note', id: 'review-004', title: 'Review note revised', expected_revision: noteEditRevision(original),
+    } }]);
   } finally { f.dispose(); }
 });
 
@@ -150,7 +154,7 @@ test('the desktop Tasks pane keeps the filtered list live and preserves it on br
     const pane = reader(page, 'task');
     await selected.click(); await opened(page, 'task', 'review-000');
     // Reverse Tab from the first pane action can move back into the list.
-    await pane.getByRole('button', { name: 'Close', exact: true }).press('Shift+Tab');
+    await pane.getByText('Task tools', { exact: true }).press('Shift+Tab');
     await expect(page.locator('.work-entity-task-workspace .work-entity-page-body :focus')).toHaveCount(1);
     await page.setViewportSize({ width: 390, height: 900 });
     const modal = page.getByRole('dialog', { name: 'Review task 0', exact: true });
@@ -179,8 +183,13 @@ test('the desktop Tasks pane keeps the filtered list live and preserves it on br
 
 for (const kind of ['task', 'note'] as const) {
   test(`${kind} reader follows the list order, keeps keyboard focus, and returns to its last row and scroll`, async ({ page }, info) => {
+    if (kind === 'note') await page.setViewportSize({ width: 390, height: 620 });
     const f = await boot(page, kind);
     try {
+      if (kind === 'note') {
+        await expect(page.getByRole('searchbox', { name: 'Search notes', exact: true })).toBeInViewport({ ratio: 1 });
+        await expect(rows(page, kind).nth(1)).toBeInViewport({ ratio: 1 });
+      }
       const order = await ids(rows(page, kind)), first = row(page, kind, order[9]!), second = row(page, kind, order[10]!);
       await first.scrollIntoViewIfNeeded(); const scroll = await scrollPositions(first); expect(scroll.some(top => top > 100)).toBe(true);
       await first.click(); await opened(page, kind, order[9]!); await expect(navigation(page, kind)).toContainText('10 of 24 loaded');
@@ -208,6 +217,7 @@ for (const kind of ['task', 'note'] as const) {
       else f.seedNote('outside', { source_id: 'other.note', title: 'Review outside source', body });
     } });
     try {
+      await page.getByRole('button', { name: kind === 'note' ? 'Note filters' : 'Task filters', exact: true }).click();
       await page.getByRole('combobox', { name: 'Source', exact: true }).selectOption(`recued.${kind}`);
       await page.getByRole('searchbox', { name: `Search ${kind}s`, exact: true }).fill('Review');
       await expect.poll(() => f.queries.filter(call => call.method === 'work_entity.list' && call.args.kind === kind && call.args.source_id === `recued.${kind}`
@@ -315,7 +325,10 @@ test('note edits keep their reader order and navigation never writes unchanged n
     await expect(navigation(page, 'note')).toContainText('1 of 6 loaded'); await next(page, 'note').click(); await opened(page, 'note', order[1]!);
     await previous(page, 'note').click(); await opened(page, 'note', order[0]!);
     await expect(reader(page, 'note').getByRole('heading', { name: 'Review note revised', exact: true })).toBeVisible();
-    expect(f.note(order[0]!).body).toBe(original.body); expect(f.writes).toEqual([{ method: 'work_entity.upsert', args: { kind: 'note', id: order[0], title: 'Review note revised' } }]);
+    expect(f.note(order[0]!).body).toBe(original.body);
+    expect(f.writes).toEqual([{ method: 'work_entity.upsert', args: {
+      kind: 'note', id: order[0], title: 'Review note revised', expected_revision: noteEditRevision(original),
+    } }]);
   } finally { f.dispose(); }
 });
 
@@ -363,6 +376,7 @@ test('a removed neighboring note leaves the current reader available with a clea
 test('a task that moved to another source is not opened from the selected source reader', async ({ page }) => {
   const f = await boot(page, 'task', { count: 6, prepare: f => f.registerSource('other.task', 'task') });
   try {
+    await page.getByRole('button', { name: 'Task filters', exact: true }).click();
     await page.getByRole('combobox', { name: 'Source', exact: true }).selectOption('recued.task');
     await page.getByRole('searchbox', { name: 'Search tasks', exact: true }).fill('Review'); await expect(rows(page, 'task')).toHaveCount(6);
     const order = await ids(rows(page, 'task')); await row(page, 'task', order[0]!).click(); await opened(page, 'task', order[0]!);

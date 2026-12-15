@@ -12,8 +12,16 @@ export interface Schedule {
   publisher_id: string;
   /** Absent means legacy recurring cron schedule. */
   mode?: 'recurring' | 'one_shot';
-  /** 5-field cron: "minute hour dom month dow". */
+  /** Maximum model dispatches per UTC day for this recurring schedule. */
+  daily_ai_call_limit?: number;
+  /** Five-field cron, including monthly FW and LW selectors. */
   cron_expression: string;
+  /** Explicit closures in the schedule's local calendar. */
+  working_day_closed_dates?: string[];
+  /** Shared dates materialized with the schedule when the owner edits its calendar. */
+  working_day_calendar?: import('@recued/contracts').WorkingDayCalendarTiming;
+  /** Do not count outstanding occurrences earlier than a saved timing edit. */
+  recurrence_effective_at?: number;
   /** D-269 — the IANA zone the expression is read in.
    *  ⛔ Absent means THE SERVER'S DECLARED ZONE, resolved at evaluation time —
    *  not UTC, and not the host. Pre-D-269 rows all lack it. */
@@ -91,6 +99,17 @@ export interface Schedule {
    *  cycle — moves `last_run_at` past `at`, and the same comparison
    *  that made the answer live (`at > last_run_at`) makes it spent. */
   missed_answer?: { at: number; answer: 'run' | 'skip' };
+  /** Owner-selected cron minutes that neither regular ticks nor catch-up may run. */
+  skipped_occurrences?: number[];
+  /** Changes only when the owner sets or undoes a skip. */
+  occurrence_skip_revision?: string;
+  /** Cron slots before this instant were intentionally skipped. Keep the cutoff
+   * after it passes so a later catch-up never treats those slots as an outage. */
+  pause_until_at?: number;
+  /** Receipt for the last confirmed timed pause or early resume. */
+  pause_revision?: string;
+  mailbox_sync?: import('@recued/contracts').ScheduleMailboxSyncRequirement;
+  mailbox_sync_skip?: import('@recued/contracts').ScheduleMailboxSyncSkip;
   /** Status of the most recent run. */
   last_status: 'success' | 'error' | 'skipped' | null;
   last_error: string | null;

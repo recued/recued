@@ -1,4 +1,4 @@
-import { isBrowserReadState, type BrowserReadState } from '@recued/contracts';
+import { isBrowserDocumentResponseStatus, isBrowserReadState, type BrowserReadState } from '@recued/contracts';
 
 /** Only values supported by this actual response enter the model's scope header.
  * The header neither grants action authority nor changes stored source coverage. */
@@ -29,13 +29,15 @@ export const withBrowserReadState = (read: Record<string, unknown>, input: Recor
     scope = { ...rest, ...(Number(selected) === 1 ? { first_match: true } : {}), matched_count: Number(matches), selected_index: Number(selected) };
   } else if (scope.kind === 'element' && previous?.scope.kind === 'element' && scope.selector === previous.scope.selector
     && previous.scope.matched_count !== undefined) scope = { ...scope, matched_count: previous.scope.matched_count, selected_index: previous.scope.selected_index };
+  const { read_state: _previous, document_response_status: observedStatus, ...content } = read;
+  const status = source === 'bridge_read' && isBrowserDocumentResponseStatus(observedStatus) ? observedStatus : previous?.document_response_status;
   const state: BrowserReadState = { source: source ?? previous?.source ?? 'kept_snapshot', scope,
     loading: typeof read.loading === 'boolean' ? read.loading : previous?.loading ?? reportedLoading ?? 'unknown',
     complete: typeof read.complete === 'boolean' ? read.complete : previous?.complete ?? 'unknown',
     truncated: typeof read.truncated === 'boolean' ? read.truncated : previous?.truncated ?? 'unknown',
+    ...(status === undefined ? {} : { document_response_status: status }),
     // 2026-11-20 — whether the page had stopped changing when it was read: only from a read that waited for it.
     ...(typeof read.settled === 'boolean' ? { settled: read.settled }
       : previous?.settled !== undefined ? { settled: previous.settled } : {}) };
-  const { read_state: _previous, ...content } = read;
   return { read_state: state, ...content };
 };

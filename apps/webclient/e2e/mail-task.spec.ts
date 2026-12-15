@@ -29,6 +29,64 @@ const reload = async (page: Page) => {
   await page.waitForFunction(() => window.__app?.ready === true);
 };
 
+test('logs progress on an existing task once after a dropped reply and opens the exact source email', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 600 });
+  const f = await installMailTaskFixture(page, { taskUpdates: true });
+  try {
+    const task = f.seedTask('confirm-delivery-date', 'Confirm delivery date');
+    f.seedTask('confirm-provider-delivery', 'Confirm delivery with provider', 'other.task');
+    await page.goto(`${HARNESS_URL}?journey=verification#data/mail`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    await page.locator('[data-collection-record="mail-1"]').click();
+    await page.locator('.data-mail-conversation-toggle[data-mail-record="mail-2"]').click();
+    await expect(email(page)).toContainText('The second email needs a separate follow-up.');
+    await openMailActions(page);
+    await email(page).getByRole('button', { name: 'Add task update', exact: true }).click();
+    const modal = page.getByRole('dialog', { name: 'Add task update', exact: true });
+    await expect(modal.getByText('Quote 2', { exact: true })).toBeVisible();
+    await modal.getByRole('combobox', { name: 'Find a Recued task', exact: true }).fill('Confirm delivery');
+    const local = modal.getByRole('option', { name: /Confirm delivery date/ });
+    await expect(local).toBeVisible();
+    await expect(modal.getByRole('option', { name: /Confirm delivery with provider/ })).toHaveCount(0);
+    await local.click();
+    await modal.getByLabel('Progress update').fill('Supplier confirmed Friday. Waiting for dispatch.');
+    const save = modal.getByRole('button', { name: 'Save update', exact: true });
+    await expect(save).toBeInViewport();
+    await expect(modal.getByRole('button', { name: 'Cancel', exact: true })).toBeInViewport();
+    f.loseUpdateReply(); await save.click();
+    const failure = modal.getByRole('alert');
+    await expect(failure).toContainText('Retry uses the same request.');
+    await expect(failure).toBeInViewport();
+    await expect(failure).toBeFocused();
+    await modal.getByRole('button', { name: 'Retry save', exact: true }).click();
+    await expect(modal).toBeHidden();
+    await expect(email(page)).toContainText('Update saved to Confirm delivery date.');
+    expect(f.updateRequests).toHaveLength(2);
+    expect(f.updateRequests[1]).toEqual(f.updateRequests[0]);
+    expect(f.updateRequests[0]).toMatchObject({ task_id: task.id, task_created_at: task.created_at,
+      email: f.mailReference('work', 'mail-2') });
+    expect(f.tasks().find(row => row.id === task.id)).toEqual(task);
+
+    f.receiveReply();
+    await page.evaluate(id => window.__app.setHash('#data/task/' + id), task.id);
+    const updates = page.getByRole('region', { name: 'Updates', exact: true });
+    await expect(updates.getByRole('listitem')).toHaveCount(1);
+    await expect(updates).toContainText('Supplier confirmed Friday. Waiting for dispatch.');
+    const source = updates.getByRole('button', { name: /Open source email.*Quote 2/ });
+    await source.click();
+    await expect(page).toHaveURL(/#data\/mail\/record\/work\/mail-2$/);
+    await expect(email(page)).toContainText('The second email needs a separate follow-up.');
+    await page.goBack();
+    await expect(updates).toBeVisible();
+    await expect(source).toBeFocused();
+
+    f.replaceEmail('work', 'mail-2');
+    await page.reload();
+    await expect(updates).toContainText('Source email unavailable');
+    await expect(updates).toContainText('Supplier confirmed Friday. Waiting for dispatch.');
+  } finally { f.dispose(); }
+});
+
 test('creates a reviewed task from the selected conversation message and returns to that exact email on a phone', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 900 });
   const fixture = await boot(page);
@@ -62,10 +120,56 @@ test('creates a reviewed task from the selected conversation message and returns
   } finally { fixture.dispose(); }
 });
 
+test('links a mail thread to a project and opens its new synced reply on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixture = await installMailTaskFixture(page, { projectConversations: true });
+  try {
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/mail`);
+    await page.locator('[data-collection-record="mail-1"]').click();
+    await openMailActions(page);
+    await email(page).getByRole('button', { name: 'Link to project', exact: true }).click();
+    const link = page.getByRole('dialog', { name: 'Link conversation to project', exact: true });
+    const search = link.getByRole('combobox', { name: 'Search projects', exact: true });
+    await expect(search).toBeFocused();
+    await search.fill('Launch');
+    await link.getByRole('option', { name: 'Launch project · Recued', exact: true }).click();
+    expect(fixture.calls).not.toContain('work_entity.project.conversations.link');
+    await link.getByRole('button', { name: 'Link conversation', exact: true }).click();
+    await expect(email(page)).toContainText('Conversation linked to Launch project.');
+
+    await page.evaluate(() => window.__app.setHash('#data/project/launch'));
+    const conversations = page.getByRole('button', { name: 'Conversations', exact: true });
+    await conversations.click();
+    const list = page.getByRole('dialog', { name: 'Project conversations', exact: true });
+    await expect(list.getByRole('button', { name: 'Open conversation Quote 1', exact: true })).toBeVisible();
+    fixture.receiveReply();
+    await list.getByRole('button', { name: 'Refresh conversations', exact: true }).click();
+    const row = list.getByRole('listitem');
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText('Unread');
+    await expect(row).toContainText('Here is the revised quote.');
+    await row.getByRole('button', { name: 'Open conversation Re: Quote 1', exact: true }).click();
+    await expect(page).toHaveURL(/#data\/mail\/record\/work\/mail-reply$/);
+    await expect(email(page)).toContainText('Here is the revised quote.');
+    await expect(page.getByRole('region', { name: 'Email conversation', exact: true })
+      .getByRole('button', { name: /Quote 2.*Read email/ })).toBeVisible();
+
+    await page.goBack();
+    await expect(page).toHaveURL(/#data\/project\/launch$/);
+    await conversations.click();
+    await list.getByRole('button', { name: 'Remove link to Re: Quote 1', exact: true }).click();
+    await expect(list).toContainText('Conversation link removed.');
+    await expect(list.getByRole('listitem')).toHaveCount(0);
+    expect(fixture.calls).not.toContain('collection.mail.message.updateState');
+    expect(fixture.writes).toEqual([]);
+  } finally { fixture.dispose(); }
+});
+
 test('requires discard for a prefilled draft and restores reader Find, scroll, inbox pages, filters and row focus', async ({ page }) => {
   const fixture = await boot(page);
   try {
     await page.getByRole('button', { name: '← Back', exact: true }).click();
+    await page.getByRole('button', { name: 'Mail filters', exact: true }).click();
     await page.getByLabel('Message status', { exact: true }).selectOption('unread');
     await page.getByRole('button', { name: 'Load more messages', exact: true }).click();
     await expect(page.locator('[data-collection-record]')).toHaveCount(35);

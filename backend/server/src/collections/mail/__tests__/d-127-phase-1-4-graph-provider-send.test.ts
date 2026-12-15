@@ -653,6 +653,27 @@ describe('D-127 P1.4 — send() error taxonomy', () => {
     expect(deletes).toEqual(['/v1.0/me/messages/draft-1']);
   });
 
+  it('deletes the temporary draft if automated delivery is paused during draft creation', async () => {
+    const log: FetchCall[] = [];
+    const fetcher = makeChainFetcher({ createStatus: 201, createBody: { id: 'draft-paused' } }, log);
+    const refusal = new IngredientError('MAIL_AUTOMATION_PAUSED', 'Automated email is paused.', {
+      not_sent: true, dispatch_blocked: true,
+    });
+    let paused = false;
+    const provider = newSender({}, async (url, init) => {
+      const response = await fetcher(url, init);
+      if (init?.method === 'POST' && url.endsWith('/me/messages')) paused = true;
+      return response;
+    });
+    assertSendCapable(provider);
+
+    await expect(provider.send(minimalMsg, { assertActive() { if (paused) throw refusal; } })).rejects.toBe(refusal);
+    expect(log.map(call => [call.method, new URL(call.url).pathname])).toEqual([
+      ['POST', '/v1.0/me/messages'],
+      ['DELETE', '/v1.0/me/messages/draft-paused'],
+    ]);
+  });
+
   it('5xx on send-draft (after draft created) → MAIL_SEND_NETWORK_FAILED', async () => {
     const log: FetchCall[] = [];
     const fetcher = makeChainFetcher(

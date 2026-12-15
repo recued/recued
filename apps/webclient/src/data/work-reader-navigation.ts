@@ -117,4 +117,8 @@ export const WORK_READER_NAVIGATION_STYLES = `
 .work-reader-navigation span, .work-reader-navigation p { font-size:12px; overflow-wrap:anywhere; }
 .work-reader-navigation p { margin:8px 0 0; }
 .work-reader-navigation [role="alert"] { color:var(--danger,var(--fg)); }
+.work-entity-note-reading .work-reader-navigation { padding:0; border:0; min-width:0; max-width:100%; }
+.work-entity-note-reading .work-reader-navigation > div { gap:6px; }
+.work-entity-note-reading .work-reader-navigation button { min-height:36px; padding:6px 8px; font-size:13px; }
+.work-entity-note-reading .work-reader-navigation p { margin-top:4px; }
 `;

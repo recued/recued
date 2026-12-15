@@ -18,7 +18,7 @@
  */
 
 import type {
-  Dish,
+  DishListRow,
   EventTrigger,
   MailFactTypeSpec,
   PreparePreapproval,
@@ -28,6 +28,8 @@ import type {
   ServerRecipeListEntry,
   ServerSchedule,
   MissedSchedulePolicy,
+  WorkingDayCalendar,
+  WorkingDayCalendarSelection,
 } from '@recued/contracts';
 import type { RefPickerSearchCaller } from '../ref-picker/types.js';
 import type { ConnectionLineSlot } from '../connection-lines.js';
@@ -62,7 +64,13 @@ export type RunModalExecuteCaller = (args: {
 /** Lists ALL schedules; the modal filters to this recipe's. */
 export type RunModalSchedulesListCaller = () => Promise<{
   schedules: ServerSchedule[];
+  mailbox_sync_available?: true;
+  working_day_schedules_available?: true;
+  working_day_calendars?: WorkingDayCalendar[];
 }>;
+
+export type RunModalWorkingDayPreviewCaller = (input: import('@recued/contracts').ScheduleWorkingDayPreviewRequest) =>
+  Promise<import('@recued/contracts').ScheduleWorkingDayPreview>;
 
 export type RunModalSchedulesCreateCaller = (args: {
   recipe_id: string;
@@ -71,8 +79,11 @@ export type RunModalSchedulesCreateCaller = (args: {
   mode?: 'recurring' | 'one_shot';
   /** Required for `recurring`; the server synthesizes it for `one_shot`. */
   cron_expression?: string;
+  working_day_closed_dates?: string[];
+  working_day_calendar?: WorkingDayCalendarSelection;
   /** D-215 slice 5 — the one-shot fire time, epoch ms. */
   run_at?: number;
+  mailbox_sync?: import('@recued/contracts').ScheduleMailboxSyncRequirement;
   /** D-319 — the dish it runs as, with the dish's settings (a schedule has
    *  none of its own). Absent ⇒ the recipe's main dish. */
   dish_id?: string;
@@ -80,6 +91,9 @@ export type RunModalSchedulesCreateCaller = (args: {
 
 export type RunModalSchedulesUpdateCaller = (args: {
   schedule_id: string;
+  cron_expression?: string;
+  working_day_closed_dates?: string[];
+  working_day_calendar?: WorkingDayCalendarSelection | null;
   /** D-266 — the owner's missed-run policy for this schedule. */
   missed_policy?: MissedSchedulePolicy;
   enabled?: boolean;
@@ -211,6 +225,9 @@ export interface RunModalState {
   /** Loaded schedules (already filtered to this recipe), or null when not
    *  yet loaded / the caller is absent (→ "not available" note). */
   schedules: readonly ServerSchedule[] | null;
+  schedule_mailboxes?: readonly import('../mailbox-variable.js').MailboxChoice[];
+  schedule_mailbox?: string;
+  schedule_mailbox_age?: string;
   /** D-266 — the missed-run policy the next Add will arm the schedule
    *  with. Chosen WHEN THE SCHEDULE IS WRITTEN, which is the moment the
    *  owner actually knows whether a late run is worth having; editing it
@@ -218,6 +235,14 @@ export interface RunModalState {
   missed_policy: MissedSchedulePolicy;
   /** The selected "Add schedule" preset CRON expression. */
   preset_expression: string;
+  working_day_available?: boolean;
+  can_edit_working_day?: boolean;
+  working_day_time?: string;
+  working_day_dates?: string;
+  working_day_calendars?: WorkingDayCalendar[];
+  working_day_calendar_id?: string;
+  editing_working_day?: string;
+  working_day_preview?: import('@recued/contracts').ScheduleWorkingDayPreview | 'loading' | { error: string };
   /** D-215 slice 5 — the Repeat toggle. `true` (default) keeps the CRON
    *  preset picker; `false` swaps in the datetime control and creates a
    *  ONE-SHOT.
@@ -296,7 +321,7 @@ export interface WireRunModalOptions {
    *  to run as (its fields show that dish's settings; a change applies to
    *  this run alone) and the Schedule and Trigger tabs which to add to.
    *  Absent ⇒ runs and new rows are the main dish's. */
-  dishes?: readonly Dish[];
+  dishes?: readonly DishListRow[];
   /** D-319 — the dish it was opened from. Absent ⇒ the main dish. */
   dish_id?: string;
   /** D-320 §4 — the recipe's slots (`packs.connections.recipe`), read when the
@@ -310,6 +335,8 @@ export interface WireRunModalOptions {
   initialTab?: RunModalTab;
   /** Pair adjacent short Run fields when the viewport has desktop room. */
   desktopFieldGrid?: boolean;
+  /** A form label. Completed runs return to the host result when onRan is supplied. */
+  submitLabel?: string;
   /** `execute` rpc. Absent → Run shows a "not wired" note. */
   execute?: RunModalExecuteCaller;
   /** D-321 P2 — read a refused run's error for a next step to show in place of
@@ -339,6 +366,8 @@ export interface WireRunModalOptions {
    *  it opened on it). */
   schedulesList?: RunModalSchedulesListCaller;
   schedulesCreate?: RunModalSchedulesCreateCaller;
+  workingDaySchedulePreview?: RunModalWorkingDayPreviewCaller;
+  initialWorkingDayScheduleId?: string;
   schedulesUpdate?: RunModalSchedulesUpdateCaller;
   schedulesDelete?: RunModalSchedulesDeleteCaller;
   /** Prepare one future execution for owner review. This does not activate

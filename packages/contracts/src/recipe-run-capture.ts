@@ -2,7 +2,7 @@ import type { RecipeDefinition } from './recipe.js';
 import type { RecipeRegressionCase } from './recipe-regression.js';
 import type { ServerExecuteResponse } from './rpc/server-registry.js';
 
-/** Temporary, paired-owner capture. Only an explicitly imported test is durable. */
+/** Bounds for paired-owner capture reviews and their recorded inputs. */
 export const RECIPE_RUN_CAPTURE_LIMITS = /* @__PURE__ */ Object.freeze({ entries: 32, active: 2,
   ttl_ms: 10 * 60_000, bytes: 2_000_000, retained_bytes: 32_000_000 });
 export interface RecipeRunCaptureRequest {
@@ -17,6 +17,19 @@ export interface RecipeRunCaptureSummary {
   /** D-402 slice C — recorded from a trial of the recipe before it was saved ("Try it"), across its
    *  approvals: offered as its saved test once the owner saves it. */
   trial?: true;
+  scheduled?: true;
+}
+export interface ScheduleFailureTestStatus {
+  enabled: boolean;
+  latest?: { run_id: string; saved_at: number };
+}
+export interface ScheduleFailureTestSetting {
+  schedule_id: string;
+  enabled: boolean;
+}
+export interface ScheduleFailureTestReview {
+  recipe_id: string;
+  run_id: string;
 }
 export interface RecipeRunCaptureDraft {
   recipe: RecipeDefinition; recipe_digest: string; source_recipe_digest: string; case: RecipeRegressionCase;

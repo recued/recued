@@ -15,16 +15,22 @@
  *  chat orchestrator — same read, separate dispatcher, no shared rpc envelope. */
 
 import type Database from 'better-sqlite3';
-import { RpcError, isFileCloudCapture, isFileOlderVersionScope, type HandlerSlice, type ServerRpcRegistry, type FileContentReadRequest, type FileContentReadResponse } from '@recued/contracts';
+import type { DiskRoom } from '@recued/storage-gate';
+import { FILE_PREVIEW_MAX_BYTES, RpcError, filePreviewKind, isFileCloudCapture, isFileOlderVersionScope,
+  type HandlerSlice, type ServerRpcRegistry, type FileContentReadRequest, type FileContentReadResponse } from '@recued/contracts';
 import type { WsClient } from './ws-server.js';
 import { handleFileRead, type FileReadDeps } from './collections/file/file-read-handler.js';
 import { createCloudFileAttachments, type CloudFileAttachmentDeps } from './cloud-file-attachments.js';
-import type { InboundFileCollection } from './collections/file/inbound-file-collection.js';
+import { acceptsAttachmentVersion, type InboundFileCollection } from './collections/file/inbound-file-collection.js';
 import { parseWatchedFileRecordId } from './collections/file/watched-folder-collection.js';
 import { createFolderFileAttachments, watchedFileSelection } from './folder-file-attachments.js';
 import { previewFile, type PreviewSelection } from './file-preview.js';
 import { createFilePreviewConversions, type FilePreviewConversionDeps } from './file-preview-conversion.js';
+import { createFileSearchablePdfJobs } from './file-searchable-pdf.js';
 import type { FileUsage } from './storage/file-usage.js';
+import type { FileDownloadLinks } from './file-download-links.js';
+import type { FileRecipeBatches } from './file-recipe-batches.js';
+import { readFileVersionText } from './file-version-text.js';
 
 export interface FileReadRpcDeps {
   /** Lazy resolver for the shared file-read deps (collection registry + blob
@@ -36,6 +42,9 @@ export interface FileReadRpcDeps {
    *  copy; its import receipts live in this database. */
   folderAttachments?: { db: Database.Database };
   conversions?: FilePreviewConversionDeps;
+  diskRoom?: () => DiskRoom;
+  downloadLinks?: FileDownloadLinks;
+  recipeBatches?: FileRecipeBatches;
   changed?: (session: string, file: string, deleted: boolean) => void;
   deleted?: (file: string) => void;
   /** D-403 — what besides a conversation uses a file (`storage/file-usage.ts`): named in the usage
@@ -75,7 +84,11 @@ export const handleDataFileRead = async (
   return handleFileRead(fileReadDeps, args);
 };
 
-type FileReadRpcMethods = 'data.file.attachments.preview' | 'data.file.attachments.convert' | 'data.file.attachments.sources' | 'data.file.attachments.remote.list' | 'data.file.attachments.remote.get' | 'data.file.attachments.import' | 'data.file.read' | 'data.file.usage' | 'data.file.rename' | 'data.file.mutate' | 'data.file.versions.restore' | 'data.file.attachments.list' | 'data.file.attachments.get' | 'data.file.attachments.conversation';
+type FileReadRpcMethods = 'data.file.attachments.preview' | 'data.file.attachments.convert' | 'data.file.attachments.ocr' | 'data.file.attachments.sources' | 'data.file.attachments.remote.list' | 'data.file.attachments.remote.get' | 'data.file.attachments.import' | 'data.file.read' | 'data.file.usage' | 'data.file.rename' | 'data.file.mutate' | 'data.file.versions.restore' | 'data.file.attachments.list' | 'data.file.attachments.get' | 'data.file.attachments.conversation'
+  | 'data.file.attachments.cloud_update' | 'data.file.versions.text' | 'data.file.download_links.list' | 'data.file.download_links.list_active'
+  | 'data.file.download_links.create' | 'data.file.download_links.create_recipient' | 'data.file.download_links.revoke'
+  | 'data.file.download_links.create_set' | 'data.file.download_links.revoke_set' | 'data.file.download_links.replace_set_version'
+  | 'data.file.recipe_batch.list' | 'data.file.recipe_batch.preview' | 'data.file.recipe_batch.start' | 'data.file.recipe_batch.stop';
 
 export const makeFileReadRpcHandlers = (
   deps: FileReadRpcDeps | undefined,
@@ -125,7 +138,9 @@ export const makeFileReadRpcHandlers = (
     const capture = record?.hot_fields.cloud_capture;
     const origin = record?.hot_fields.origin;
     const labels: Record<string, string> = { webclient_upload: 'Uploaded to Recued', watched_folder: 'Copied from a watched folder',
-      mail_attachment: 'Email attachment', connection_download: 'Downloaded from a connection', tool_output: 'Tool output',
+      mail_attachment: 'Email attachment', mail_attachment_version: 'Added from an email attachment',
+      reception_drop_version: 'Version received through Reception',
+      connection_download: 'Downloaded from a connection', tool_output: 'Tool output',
       messenger_media: 'Messenger attachment', reception_drop: 'Received through Reception',
       browser_download: 'Saved from a web page', http_download: 'Downloaded from a web address' };
     return { ...selected, ...(record ? { created_at: record.received_at, modified_at: record.modified_at,
@@ -135,21 +150,108 @@ export const makeFileReadRpcHandlers = (
         : typeof origin === 'string' && Object.hasOwn(labels, origin) ? { origin: { label: labels[origin]! } } : {}) };
   };
   const conversions = deps.conversions ? createFilePreviewConversions(deps.conversions, select) : undefined;
+  const pdfOcr = deps.conversions && createFileSearchablePdfJobs({
+    ...deps.conversions,
+    source(id) {
+      const files = deps.getFileReadDeps()?.registry.get('file', 'received') as InboundFileCollection | undefined;
+      const lifecycle = files?.attachmentLifecycle;
+      if (!files?.updateLibraryFile || !lifecycle || lifecycle.rootId(id) !== id) return;
+      const record = files.get(id);
+      if (!record || !acceptsAttachmentVersion(record) || record.hot_fields.scan_status === 'flagged'
+        || record.size_bytes <= 0 || record.size_bytes > FILE_PREVIEW_MAX_BYTES
+        || filePreviewKind(record.hot_fields.mime_type, record.hot_fields.filename) !== 'pdf') return;
+      const { filename, selection_revision } = lifecycle.selection(id);
+      return { filename, selection_revision, content_hash: record.hot_fields.content_hash, versionRevision: () => {
+        const history = lifecycle.preview(id).version_history;
+        if (!history) throw new RpcError('resource_changed', 'The selected PDF is no longer in your library.', 409);
+        return history.revision;
+      } };
+    },
+    async save({ id, jobId, revision, filename, artifact }) {
+      const read = deps.getFileReadDeps();
+      const files = retainedFiles();
+      if (!read || !files.updateLibraryFile) throw new RpcError('not_configured', 'File versions are unavailable.', 503);
+      const disk = deps.diskRoom?.();
+      if (disk && (disk.level === 'full' || (disk.headroom !== null && artifact.bytes.length > disk.headroom))) {
+        throw new RpcError('insufficient_disk', 'Your server needs more free space to save the searchable PDF.', 507);
+      }
+      const release = files.attachmentLifecycle!.leaseBlob(id, artifact.hash);
+      try {
+        if (await read.blobs.put(artifact.bytes) !== artifact.hash) throw new Error('The searchable PDF failed its storage check.');
+        await files.updateLibraryFile({ record_id: id, revision, mode: 'add_version' },
+          { upload_id: jobId, filename, mime_type: 'application/pdf', content_hash: artifact.hash,
+            size_bytes: artifact.bytes.length, origin: 'tool_output' }, () => {});
+        return files.attachmentLifecycle!.selection(id);
+      } finally { release(); }
+    },
+  });
+  const downloadLinks = (client: WsClient): FileDownloadLinks => {
+    requireRegisteredClient(client);
+    if (!deps.downloadLinks) throw new RpcError('not_configured', 'Download links are unavailable on this server.', 503);
+    return deps.downloadLinks;
+  };
+  const recipeBatches = (client: WsClient) => {
+    const instance = client.token_instance_id ?? client.instance_id;
+    if (!client.instance_id || client.client_kind !== 'webclient' || !client.client_token_id || !instance)
+      throw new RpcError('unauthorized', 'Open file recipe batches in your paired webclient.', 403);
+    const batches = deps.recipeBatches;
+    if (!batches) throw new RpcError('not_configured', 'File recipe batches are unavailable on this server.', 503);
+    const actor = { token_id: client.client_token_id, instance_id: instance };
+    batches.requireActor(actor);
+    return { batches, actor };
+  };
   return {
-    methods: ['data.file.attachments.preview', 'data.file.attachments.convert', 'data.file.attachments.sources', 'data.file.attachments.remote.list', 'data.file.attachments.remote.get', 'data.file.attachments.import', 'data.file.read', 'data.file.usage', 'data.file.rename', 'data.file.mutate', 'data.file.versions.restore', 'data.file.attachments.list', 'data.file.attachments.get', 'data.file.attachments.conversation'],
+    methods: [
+      'data.file.recipe_batch.list', 'data.file.recipe_batch.preview', 'data.file.recipe_batch.start', 'data.file.recipe_batch.stop',
+      'data.file.attachments.preview', 'data.file.attachments.convert', 'data.file.attachments.ocr', 'data.file.attachments.sources',
+      'data.file.attachments.remote.list', 'data.file.attachments.remote.get', 'data.file.attachments.import', 'data.file.attachments.cloud_update',
+      'data.file.read', 'data.file.usage', 'data.file.rename', 'data.file.mutate', 'data.file.versions.restore', 'data.file.versions.text',
+      'data.file.attachments.list', 'data.file.attachments.get', 'data.file.attachments.conversation',
+      'data.file.download_links.list', 'data.file.download_links.list_active',
+      'data.file.download_links.create', 'data.file.download_links.create_recipient', 'data.file.download_links.revoke',
+      'data.file.download_links.create_set', 'data.file.download_links.revoke_set', 'data.file.download_links.replace_set_version',
+    ],
     handlers: {
+      'data.file.recipe_batch.list': async (args, client) => {
+        const { batches } = recipeBatches(client);
+        const id = args?.include_batch_id;
+        if (id !== undefined && (typeof id !== 'string' || id.length > 200))
+          throw new RpcError('bad_request', 'Choose a file recipe batch.', 400);
+        return { batches: batches.list(id) };
+      },
+      'data.file.recipe_batch.preview': async (args, client) => recipeBatches(client).batches.preview(args?.file_ids),
+      'data.file.recipe_batch.start': async (args, client) => {
+        const { batches, actor } = recipeBatches(client);
+        return batches.start(args, actor);
+      },
+      'data.file.recipe_batch.stop': async (args, client) => recipeBatches(client).batches.stopBatch(args?.batch_id),
+      'data.file.download_links.list': async (args, client) =>
+        downloadLinks(client).list(requireFileId(args?.record_id)),
+      'data.file.download_links.list_active': async (args, client) => downloadLinks(client).listActive(args),
+      'data.file.download_links.create': async (args, client) => downloadLinks(client).create(args),
+      'data.file.download_links.create_recipient': async (args, client) => downloadLinks(client).createRecipient(args),
+      'data.file.download_links.revoke': async (args, client) => downloadLinks(client).revoke(args),
+      'data.file.download_links.create_set': async (args, client) => downloadLinks(client).createSet(args),
+      'data.file.download_links.revoke_set': async (args, client) => downloadLinks(client).revokeSet(args),
+      'data.file.download_links.replace_set_version': async (args, client) => downloadLinks(client).replaceSetVersion(args),
       'data.file.attachments.preview': async (args, client) => {
         requireRegisteredClient(client);
         const read = deps.getFileReadDeps();
         if (!read) throw new RpcError('not_configured', 'File previews are unavailable.', 503);
         const result = await previewFile(read, args, select);
         const conversion = conversions?.availability(select(args.record_id));
-        return { ...result, ...(conversion ? { conversion } : {}) };
+        const canMakeSearchable = client.client_kind === 'webclient' && result.content?.kind === 'pdf' && result.selection_revision
+          && pdfOcr?.availability(result.record_id, result.selection_revision);
+        return { ...result, ...(conversion ? { conversion } : {}), ...(canMakeSearchable ? { can_make_searchable: true } : {}) };
       },
       'data.file.attachments.convert': async (args, client) => {
         requireRegisteredClient(client);
         if (!conversions) throw new RpcError('not_configured', 'Preview conversion is unavailable on this server.', 503);
         return conversions.call(args, client);
+      },
+      'data.file.attachments.ocr': async (args, client) => {
+        if (!pdfOcr) throw new RpcError('not_configured', 'PDF OCR is unavailable on this server.', 503);
+        return pdfOcr.call(args, client);
       },
       'data.file.attachments.sources': async (_args, client) => {
         requireRegisteredClient(client); return cloudFiles().sources();
@@ -164,6 +266,11 @@ export const makeFileReadRpcHandlers = (
       'data.file.attachments.import': async (args, client) => {
         requireRegisteredClient(client);
         return watchedId(args) ? folderFiles().importFile(args) : cloudFiles().importFile(args);
+      },
+      'data.file.attachments.cloud_update': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return cloudFiles().updateFromOriginal(args, client.client_token_id ?? client.instance_id!);
       },
       'data.file.attachments.conversation': async (args, client) => {
         requireRegisteredClient(client);
@@ -182,10 +289,22 @@ export const makeFileReadRpcHandlers = (
         const id = requireFileId(args?.record_id);
         if (args.delete_scope !== undefined && !isFileOlderVersionScope(args.delete_scope))
           throw new RpcError('bad_request', 'Choose which older versions to review.', 400);
-        const preview = retainedFiles().attachmentLifecycle!.preview(id, args.delete_scope);
+        const lifecycle = retainedFiles().attachmentLifecycle!;
+        const usage = lifecycle.preview(id, args.delete_scope);
+        if (usage.version_history && deps.downloadLinks?.recipientLinksSupported)
+          usage.version_history.recipient_links_supported = true;
+        const current = usage.version_history ? lifecycle.getLibraryFile(id) : undefined;
+        const preview = current && acceptsAttachmentVersion(current) ? {
+          ...usage, can_request_version: true as const,
+          ...(deps.cloudAttachments && retainedFiles().updateLibraryFile && isFileCloudCapture(current.hot_fields.cloud_capture)
+            ? { can_check_original: true as const } : {}),
+        } : usage;
         // D-403 — what else uses the whole file. A delete of older versions only is not asked about it.
         if (!deps.fileUsage || args.delete_scope !== undefined) return preview;
-        const held_by = await deps.fileUsage.heldBy(preview.record_id);
+        // Note attachments come from the exact versions in the lifecycle
+        // preview. The link scan still keeps them in the purge inventory.
+        const linked = await deps.fileUsage.heldBy(preview.record_id);
+        const held_by = [...linked.filter(held => held.kind !== 'note_attachment'), ...(preview.held_by ?? [])];
         return held_by.length === 0 ? preview
           : { ...preview, held_by, ...(held_by.some((held) => held.blocks) ? { in_use: true } : {}) };
       },
@@ -197,6 +316,14 @@ export const makeFileReadRpcHandlers = (
         const files = retainedFiles();
         if (!files.restoreLibraryVersion) throw new RpcError('not_configured', 'Restoring library versions is unavailable.', 503);
         return files.restoreLibraryVersion(args);
+      },
+      'data.file.versions.text': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind === 'bridge') throw new RpcError('unauthorized', 'Version comparison requires the paired web app.', 401);
+        requireFileId(args?.record_id);
+        const read = deps.getFileReadDeps();
+        if (!read) throw new RpcError('not_configured', 'File version reading is unavailable.', 503);
+        return readFileVersionText(args, { read, files: retainedFiles().attachmentLifecycle!, conversions }, client);
       },
       'data.file.rename': async (args, client) => {
         requireRegisteredClient(client);

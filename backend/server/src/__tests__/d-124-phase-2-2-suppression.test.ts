@@ -131,6 +131,32 @@ describe('D-124 Phase 2.2 — dispatcher backfill gate', () => {
     expect(h.store.get('t-mail')?.last_fired_at).toBeNull();
   });
 
+  it('D-413 ruling 5 — fans out mail received after the first read began while the mailbox still drains', async () => {
+    h.instances.upsert({
+      platform: 'mail', slug: 'work', adapter_type: 'gmail', config: {}, caps: fileCaps(), auth_state: 'healthy', last_synced_at: null,
+    });
+    h.store.create({
+      trigger_id: 't-mail', recipe_id: 'r-mail', publisher_id: 'local', pattern: 'data.mail.**.created', enabled: true, created_at: 1_000,
+    });
+    const dispatcher = createEventTriggerDispatcher({
+      bus: h.bus, store: h.store, runtime: { runRecipe: h.runRecipe }, backfillState: h.lookup, now: () => 10_000,
+    });
+    dispatcher.rebuild();
+    // The read's own mail stays the read's.
+    emit(h.bus, { platform: 'mail', slug: 'work', entity_type: 'message', event_kind: 'created', record_id: 'old' });
+    await flush();
+    expect(h.runRecipe).not.toHaveBeenCalled();
+    emit(h.bus, { platform: 'mail', slug: 'work', entity_type: 'message', event_kind: 'created', record_id: 'new',
+      received_during_first_read: true });
+    await flush();
+    expect(h.runRecipe).toHaveBeenCalledTimes(1);
+    // A drain's own event never fans out, whatever else it says.
+    emit(h.bus, { platform: 'mail', slug: 'work', entity_type: 'message', event_kind: 'created', record_id: 'both',
+      in_drain: true, received_during_first_read: true });
+    await flush();
+    expect(h.runRecipe).toHaveBeenCalledTimes(1);
+  });
+
   it('D-318 step 1 — a mail event from the chat mailbox starts no recipe; another mailbox’s does', async () => {
     h.store.create({
       trigger_id: 't-mail',
@@ -187,6 +213,35 @@ describe('D-124 Phase 2.2 — dispatcher backfill gate', () => {
     emit(h.bus, { platform: 'mail', slug: 'work', entity_type: 'message', event_kind: 'created', record_id: 'rec-2' });
     await flush();
     expect(h.runRecipe).toHaveBeenCalledTimes(1);
+  });
+
+  it('D-410 slice 3 — one worker per thread: a mail rule stands down where an AI automation holds the thread', async () => {
+    for (const [trigger_id, recipe_id] of [['t-desk', 'r-desk'], ['t-log', 'r-log']] as const) {
+      h.store.create({ trigger_id, recipe_id, publisher_id: 'local', pattern: 'data.mail.**.created', enabled: true, created_at: 1_000 });
+    }
+    const asked: Array<[string, string | undefined]> = [];
+    const dispatcher = createEventTriggerDispatcher({
+      bus: h.bus,
+      store: h.store,
+      runtime: { runRecipe: h.runRecipe },
+      // The desk's automation holds held-1's thread; nobody holds rec-2's.
+      threadWorker: (trigger_id, event) => {
+        asked.push([trigger_id, typeof event.record_id === 'string' ? event.record_id : undefined]);
+        return event.record_id !== 'held-1' || trigger_id === 't-desk';
+      },
+      now: () => 10_000,
+    });
+    dispatcher.rebuild();
+
+    emit(h.bus, { platform: 'mail', slug: 'work', entity_type: 'message', event_kind: 'created', record_id: 'held-1' });
+    await flush();
+    expect(h.runRecipe.mock.calls.map(([input]) => input.recipe_id)).toEqual(['r-desk']);
+    expect(h.store.get('t-log')?.last_fired_at).toBeNull();
+    expect(asked.map(([trigger_id]) => trigger_id).sort()).toEqual(['t-desk', 't-log']);
+
+    emit(h.bus, { platform: 'mail', slug: 'work', entity_type: 'message', event_kind: 'created', record_id: 'rec-2' });
+    await flush();
+    expect(h.runRecipe.mock.calls.map(([input]) => input.recipe_id).sort()).toEqual(['r-desk', 'r-desk', 'r-log']);
   });
 
   it('suppresses what a draining collection published on another’s behalf: a mailbox’s first scan and its attachments', async () => {

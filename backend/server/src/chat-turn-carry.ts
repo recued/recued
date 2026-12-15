@@ -26,9 +26,17 @@
  *  - a source read (`work.read`, `situation.query`, `document.read`, `document.search`): its result is a
  *    cited source the next turn re-validates against the source, through the brief's carry; riding raw
  *    it would present an earlier read as current;
- *  - the host's own notes (`context.brief`, `context.mail_work_evidence`), which are not results. */
-import { partitionPriorToolCalls, type ChatPriorToolCall } from '@recued/contracts';
+ *  - the host's own notes (`context.brief`, `context.mail_work_evidence`), which are not results;
+ *  - 2026-12-04 (the owner: "go ahead with the order of the fixes") — the model's own notes about its turn, D-214's
+ *    `request.dissection` and `outcome.report` ({@link D214_INTERNAL_TOOL_NAMES}), which say nothing a later turn reads
+ *    ("Classification recorded. … do not call request.dissection again in this turn"). The year time-lapse's "Your day"
+ *    carried every close's into every later one: 34 at the 50th check-in, 21.8k characters, the close's first prompt
+ *    630 characters larger each week, the conversation never nearing the closing threshold that folds them. */
+import { partitionPriorToolCalls, tier1CallTitle, type ChatPlanRecord, type ChatPriorToolCall } from '@recued/contracts';
+import { planApproval } from '@recued/gateway';
+import { declinedActionWords, type ActedOnAction } from './chat-rolling-brief.js';
 import { isNonTerminalToolResult } from './chat-tool-call-context.js';
+import { D214_INTERNAL_TOOL_NAMES } from './execution-case-vocabulary.js';
 
 /** The share of the turn's input budget the next packet may reach before the closing fold runs. */
 export const CLOSING_FOLD_SHARE = 0.8;
@@ -76,16 +84,155 @@ export const isPendingCall = (call: ChatPriorToolCall): boolean =>
   call.reason === 'awaiting_approval' || (call.reason as string | undefined) === 'not_asked_yet'
   || isNonTerminalToolResult(call.result) || isNonTerminalToolResult({ result: call.result });
 
+/** 2026-12-05 (the owner: "go ahead", the list's item 5) — the reasons a call is refused before it runs: nothing of it
+ *  happened. Not `execution_error` or `run_cancelled`, which come once it ran: what it did is not known. */
+const REFUSED_BEFORE_RUNNING: ReadonlySet<string> = new Set(['not_implemented', 'unknown_tool', 'invalid_args',
+  'identifier_evidence_missing', 'channel_denied', 'kind_gated', 'classification_blocked', 'connection_unavailable',
+  'capacity_gap', 'plan_cancelled']);
+/** Whether a call was refused before it ran (a call still waiting is not), so it changed nothing: a write so refused is
+ *  no reason for a turn to fold, and rides nowhere (a carry's read drops a write, D-347 § 9). The six-week year's one
+ *  fold of "Your day" was a turn's own ending, refused as already made: its note's `pending` ("Tell owner … could not be
+ *  ended") rode into every later evening. */
+export const refusedBeforeRunning = (call: ChatPriorToolCall): boolean =>
+  call.status === 'error' && !isPendingCall(call) && REFUSED_BEFORE_RUNNING.has(String(call.reason));
+
+/** 2026-12-06 (the owner: "yes take it"; D-343 §10.41) — whether a turn acted on the owner's message: one of its own
+ *  calls (as saved, `ChatToolCall`) is a write (`classify`; a tool it does not know is a read) that ran, or that was held
+ *  for the owner's yes, whatever came of it after (a no answers the request too). A write refused before it ran did
+ *  nothing. Read as the turn ends, and from the saved conversation after a restart. */
+export const turnActedOn = (
+  calls: ReadonlyArray<SavedTurnCall>,
+  classify: (tool_name: string) => string | undefined,
+): boolean => calls.some((call) => actsOnMessage(call, classify));
+
+/** A turn's own call as saved with its answer (`ChatToolCall`), as far as what it did for the message is read. */
+type SavedTurnCall = {
+  readonly tool_name: string; readonly status: string; readonly reason?: string; readonly awaiting_plan_id?: string; readonly args?: unknown;
+};
+/** Whether one of a turn's own calls acted on its message (`turnActedOn`). */
+const actsOnMessage = (call: SavedTurnCall, classify: (tool_name: string) => string | undefined): boolean =>
+  (classify(call.tool_name) ?? 'read') !== 'read'
+  && (call.awaiting_plan_id !== undefined || !(call.status === 'error' && REFUSED_BEFORE_RUNNING.has(String(call.reason))));
+
+/** The most writes one acted-on message lists (`actedOnActions`); a turn rarely makes more for one message. */
+export const ACTED_ON_ACTIONS_MAX = 8;
+
+/** 2026-12-06 (the owner: "give the "acted on" entry what was actually done"; D-343 §10.42) — what a turn did for the
+ *  owner's message: each of its own calls that acted on it (`turnActedOn`), in words (its tool, the card's title, its
+ *  arguments: `declinedActionWords`), and how it ended in that turn. Live (D-342 §41's drives), a request acted on rode
+ *  later turns as `acted_on_user_statements`, the owner's words alone: in the turn after an evening's record was
+ *  approved, whose chat tail no longer showed the morning's milestone kept, the model made the milestone again, on two
+ *  evenings (three alike). The approval's own record (`request_execution_context`) showed it only the day it was made. */
+export const actedOnActions = (
+  calls: ReadonlyArray<SavedTurnCall>,
+  classify: (tool_name: string) => string | undefined,
+  /** The owner's time zone, for the times the words carry (`declinedActionWords`). */
+  timeZone?: string,
+): ActedOnAction[] => calls.filter((call) => actsOnMessage(call, classify)).slice(0, ACTED_ON_ACTIONS_MAX).map((call) => {
+  // Held for the owner's yes: what came of it is still to come.
+  // 2026-12-13 (D-342 §77; the owner: "do #3 then #2") — a call sent back as not asked yet (an earlier call of its turn
+  //   waited for the owner) was never put to them: nothing was proposed, held or run for it (`notAskedYetMessage`). Read
+  //   as one kept for its round's approval (§10.42; such a call is a held run, settled by the round's ask), it said "held
+  //   for the owner's yes" on every turn after, made or not. It is `not_asked`, known by its tool and arguments, which a
+  //   turn carrying the request on may make (`remadeActedOnActions`).
+  const sentBack = call.awaiting_plan_id === undefined && call.reason === 'not_asked_yet';
+  const held = call.awaiting_plan_id !== undefined || call.reason === 'awaiting_approval';
+  return {
+    words: declinedActionWords(call.tool_name, tier1CallTitle(call.tool_name, call.args), call.args, timeZone),
+    ended: sentBack ? 'not_asked' : held ? 'held' : call.status === 'ok' ? 'done' : 'failed',
+    ...(call.awaiting_plan_id !== undefined ? { plan_id: call.awaiting_plan_id } : {}),
+    ...(sentBack ? { sent_back: { tool: call.tool_name, args_hash: planApproval.computePlanArgsHash(call.args) } } : {}),
+  };
+});
+
+/** 2026-12-13 (D-342 §77; the owner: "do #3 then #2") — a statement's writes once a turn carrying its request on (the turn
+ *  after the owner's answer, `turn_id`) made those its own turn sent back as not asked yet: each such write is what that
+ *  turn's calls of it came to, each try as the request's own turn lists its tries (one that failed and the one after it),
+ *  a card read from that turn (`plan_turn_id`). The same write is the same tool with the same arguments, as the model sent
+ *  them: a card's own are the host's, which adds to them (a zone, a qualified id). One sent back again stays as it was.
+ *  `undefined` when the turn made none of them. Live (the §75 season W), the evening's ending, sent back behind the
+ *  progress update's card, proposed again by the turn after its yes and approved, read "held for the owner's yes" on the
+ *  evening's next turns: its own turn's call had no card, and the card was that later turn's. */
+export const remadeActedOnActions = (
+  actions: readonly ActedOnAction[],
+  calls: ReadonlyArray<SavedTurnCall>,
+  classify: (tool_name: string) => string | undefined,
+  turn_id: string,
+  timeZone?: string,
+): ActedOnAction[] | undefined => {
+  let changed = false;
+  const remade = actions.flatMap((action) => {
+    const sent = action.ended === 'not_asked' ? action.sent_back : undefined;
+    if (sent === undefined) return [action];
+    const made = actedOnActions(calls.filter((call) => call.tool_name === sent.tool
+      && planApproval.computePlanArgsHash(call.args) === sent.args_hash), classify, timeZone)
+      .filter((now) => now.ended !== 'not_asked');
+    if (made.length === 0) return [action];
+    changed = true;
+    // Its words as its own turn had them: the same arguments, in the order the packets have said them.
+    return made.map((now) => ({ ...now, words: action.words, ...(now.plan_id !== undefined ? { plan_turn_id: turn_id } : {}) }));
+  });
+  return changed ? remade.slice(0, ACTED_ON_ACTIONS_MAX) : undefined;
+};
+
+/** 2026-12-06 (D-343 §10.42) — what came of a write an acted-on message's turn made, as the main packet says it beside
+ *  the write's words. ⚠ Model-facing strings — see `chat-prompt-optimization-log.md`. */
+export const ACTED_ON_OUTCOME_WORDS = {
+  done: 'done',
+  failed: 'it failed',
+  /** Held, and nothing on record says what came of it. */
+  held: 'held for the owner\'s yes',
+  /** 2026-12-13 (D-342 §77) — sent back as not asked yet (another write of its turn waited for the owner's answer), and no
+   *  turn carrying its request on made it: never put to the owner. */
+  not_asked: 'sent back as not asked yet, so it was not done',
+  waiting: 'waiting for the owner\'s yes',
+  approved: 'the owner said yes',
+  approved_done: 'done, on the owner\'s yes',
+  approved_failed: 'the owner said yes, but it failed',
+  /** D-410 slice 10 — held for its time by its AI automation (Notify first), and nobody stopped it: no one's yes. */
+  went: 'nobody stopped it, so it went when its time came',
+  went_done: 'done: nobody stopped it, so it went when its time came',
+  went_failed: 'nobody stopped it, so it went when its time came, but it failed',
+  declined: 'the owner said no, so it was not done',
+  expired: 'no answer came in time, so it was not done',
+  withdrawn: 'it was withdrawn, so it was not done',
+} as const;
+
+/** 2026-12-06 (D-343 §10.42) — one write of an acted-on message, as the main packet gives it: its words (`action`) and
+ *  what came of it (`outcome`), apart, so an outcome never reads as the end of an argument ("title: Listen to a podcast:
+ *  done"). One held for the owner's yes reads its approval's record (`record`: the plan of its `plan_id` in the turn that
+ *  made it, with its execution), whenever a packet is made: its arguments as they ran (the owner may change them on the
+ *  card) and its answer. With no record, it says it was held. */
+export const actedOnActionEntry = (
+  action: ActedOnAction, record?: Pick<ChatPlanRecord, 'plan' | 'execution'>, timeZone?: string,
+): { readonly action: string; readonly outcome: string } => {
+  if (action.ended !== 'held') return { action: action.words, outcome: ACTED_ON_OUTCOME_WORDS[action.ended] };
+  if (record === undefined) return { action: action.words, outcome: ACTED_ON_OUTCOME_WORDS.held };
+  const { plan, execution } = record;
+  const words = plan.args !== null && plan.args !== undefined
+    ? declinedActionWords(plan.tool, tier1CallTitle(plan.tool, plan.args), plan.args, timeZone) : action.words;
+  const outcome: keyof typeof ACTED_ON_OUTCOME_WORDS = plan.hold?.lapsed_at !== undefined ? 'expired'
+    : plan.status === 'cancelled'
+      ? (plan.hold?.replaced_at !== undefined || plan.hold?.withdrawn !== undefined ? 'withdrawn' : 'declined')
+      : plan.status === 'proposed' ? 'waiting'
+        : plan.hold?.unstopped_at !== undefined
+          ? (execution?.status === 'completed' ? 'went_done' : execution?.status === 'failed' ? 'went_failed' : 'went')
+          : execution?.status === 'completed' ? 'approved_done' : execution?.status === 'failed' ? 'approved_failed' : 'approved';
+  return { action: words, outcome: ACTED_ON_OUTCOME_WORDS[outcome] };
+};
+
 /** Why `calls` cannot ride raw, the first that holds: a recall's result, a write, a source read, a call
  *  still to come, a PII alias; `null` when they can. A host note is left out without counting against
  *  them. The turn's brief trail records it (`carry_refused:<reason>`). */
 export type CarryRefusal = 'recall' | 'write' | 'source_read' | 'pending' | 'alias';
+/** What no carry holds: the host's own notes, and the model's own notes about its turn. */
+const notAResult = (tool_name: string): boolean => tool_name.startsWith('context.') || D214_INTERNAL_TOOL_NAMES.has(tool_name);
 export const carryRefusal = (
   calls: readonly ChatPriorToolCall[],
   hasAlias: (text: string) => boolean,
   isWrite: (tool_name: string) => boolean = () => false,
 ): CarryRefusal | null => {
-  const results = calls.filter((call) => !call.tool_name.startsWith('context.'));
+  const results = calls.filter((call) => !notAResult(call.tool_name));
   if (partitionPriorToolCalls(results).recall.length > 0) return 'recall';
   if (results.some((call) => isWrite(call.tool_name))) return 'write';
   if (results.some((call) => SOURCE_READ_TOOLS.has(call.tool_name))) return 'source_read';
@@ -101,9 +248,42 @@ export const carryIsAllowed = (
   isWrite: (tool_name: string) => boolean = () => false,
 ): boolean => carryRefusal(calls, hasAlias, isWrite) === null;
 
-/** The calls a carry holds: the turn's results, without the host's own notes. */
+/** The calls a carry holds: the turn's results, without the host's own notes or the model's notes about its turn. */
 export const carriedResults = (calls: readonly ChatPriorToolCall[]): ChatPriorToolCall[] =>
-  calls.filter((call) => !call.tool_name.startsWith('context.'));
+  calls.filter((call) => !notAResult(call.tool_name));
+
+/** 2026-12-11 (D-343 §10.49; the owner: "do the open items") — what a write did, as far as anyone is told: it ran
+ *  (`done`), it ran and failed (`failed`), or nothing yet or at all (still waiting for the owner, refused before it ran,
+ *  or answered no: `undefined`). A call as saved (`ChatToolCall`) or as a turn reads it (`ChatPriorToolCall`). */
+export const writeOutcome = (call: {
+  readonly status: string; readonly reason?: string; readonly awaiting_plan_id?: string; readonly result?: unknown;
+}): 'done' | 'failed' | undefined => {
+  if (call.awaiting_plan_id !== undefined || call.reason === 'awaiting_approval' || call.reason === 'not_asked_yet'
+    || isNonTerminalToolResult(call.result) || isNonTerminalToolResult({ result: call.result })) return undefined;
+  if (call.status === 'ok') return 'done';
+  return call.status === 'error' && !REFUSED_BEFORE_RUNNING.has(String(call.reason)) ? 'failed' : undefined;
+};
+
+/** The kind of thing a tool reads or changes: its name before the first dot (`calendar` for `calendar.search` and
+ *  `calendar.update`). */
+export const toolKind = (tool_name: string): string => tool_name.split('.', 1)[0] ?? tool_name;
+
+/** 2026-12-11 (D-343 §10.49; the owner: "do the open items") — the reads an earlier turn carried that a write may since
+ *  have changed are dropped: a write of the same kind of thing ({@link toolKind}) that ran, or ran and failed
+ *  ({@link writeOutcome}), and finished after the read did. A read rode raw until a fold, and nothing retired it: in the
+ *  D-342 §36 seasons, Thursday's 08:06 search, made before the strength session moved, still showed it at 15:00 in every
+ *  turn to Monday, and in replay, the turn that proposed the move again had it to hand (the move's `source_id`, its old
+ *  time); without it, that turn searched first (8 of 8 → 0 of 8 proposing it). The next read is fresh. A write of
+ *  another kind (a day's record) retires nothing, and neither does one still waiting or refused before it ran. */
+export const withoutStaleReads = (
+  carried: readonly ChatPriorToolCall[],
+  calls: readonly ChatPriorToolCall[],
+  isWrite: (tool_name: string) => boolean,
+): ChatPriorToolCall[] => {
+  const changed = calls.filter((call) => isWrite(call.tool_name) && writeOutcome(call) !== undefined);
+  return changed.length === 0 ? [...carried] : carried.filter((read) => isWrite(read.tool_name) || !changed.some((write) =>
+    toolKind(write.tool_name) === toolKind(read.tool_name) && write.completed_at >= read.completed_at));
+};
 
 const isPriorToolCall = (value: unknown): value is ChatPriorToolCall => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -115,6 +295,11 @@ const isPriorToolCall = (value: unknown): value is ChatPriorToolCall => {
 };
 
 /** A stored carry read back: its calls, or none when it does not read as a carry. ⚠ Unreadable reads as
- *  empty, as an unreadable brief reads as no brief: the turn then runs on the brief alone. */
-export const parseStoredCarry = (raw: unknown): ChatPriorToolCall[] =>
-  Array.isArray(raw) && raw.every(isPriorToolCall) ? raw : [];
+ *  empty, as an unreadable brief reads as no brief: the turn then runs on the brief alone. 2026-12-04 — one saved
+ *  with the model's notes about its turn reads without them, the rest kept. */
+export const parseStoredCarry = (raw: unknown): ChatPriorToolCall[] => {
+  if (!Array.isArray(raw)) return [];
+  const calls = raw.filter((value: unknown) => !(value !== null && typeof value === 'object'
+    && typeof (value as { tool_name?: unknown }).tool_name === 'string' && D214_INTERNAL_TOOL_NAMES.has((value as { tool_name: string }).tool_name)));
+  return calls.every(isPriorToolCall) ? calls : [];
+};

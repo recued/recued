@@ -50,6 +50,8 @@ export const TIMELINE_SOURCES = [
   // renamed `model_used` → `ingredient_slug` and added `model_id`;
   // `stale: boolean` widened to `staleness_class: 'fresh' | 'stale' | 'expired'`.
   'enrichment',
+  // Owner-recorded contact interactions on the paired webclient.
+  'episode',
 ] as const;
 
 /** String-literal union derived from `TIMELINE_SOURCES`. */
@@ -133,7 +135,8 @@ export interface TimelineRequest {
  *    the (scope, target_id) pair; `meta` is populated only on
  *    platform-reference scopes per D-128 §A.2. D-136 P2 renamed
  *    `model_used` → `ingredient_slug` and added `model_id`; the
- *    binary `stale` widened to `staleness_class`. */
+ *    binary `stale` widened to `staleness_class`.
+ *  - `episode` / `contact_interaction` — an owner-recorded `ContactInteraction`. */
 export interface TimelineEntry {
   /** Epoch ms — when this event occurred. Newer first. */
   ts: number;
@@ -207,6 +210,8 @@ export interface TimelineRollup {
 export interface TimelineResponse {
   entries: TimelineEntry[];
   next_cursor?: string;
+  /** The paired webclient can record an interaction on this contact. */
+  can_log_contact_interaction?: true;
   /** D-226 — present only when something declares onto this identity's root.
    *  Absent (rather than `[]`) when the collection has no declared roots at
    *  all, so a consumer can tell "no pack has anything to say about Bob" from

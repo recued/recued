@@ -19,6 +19,7 @@ export {
   TRANSPARENCY_DECODER_UNAVAILABLE_SITES,
   TRANSPARENCY_MULTI_TURN_ROUND_OUTCOMES,
   TRANSPARENCY_MULTI_TURN_TERMINATION_REASONS,
+  TRANSPARENCY_HELD_FOR_ITS_TIME,
   TRANSPARENCY_FIXED_SLOT_VIOLATION_KINDS,
   TRANSPARENCY_STANDING_INSTRUCTION_CONFLICT_KINDS,
   isTransparencyEventKind,
@@ -40,6 +41,7 @@ export type {
   TransparencyDecoderUnavailableSite,
   TransparencyMultiTurnRoundOutcome,
   TransparencyMultiTurnTerminationReason,
+  TransparencyHeldForItsTime,
   TransparencyFixedSlotViolationKind,
   TransparencyStandingInstructionConflictKind,
 } from './events.js';

@@ -159,7 +159,7 @@ export const composePerPairStores = async (
   // project) + source_registry + note_access_ledger. PA2 widens this
   // step to instantiate the store + auto-register Recued built-in
   // Sources for each kind on first init.
-  const { ensureWorkEntitySchema, createWorkEntityStore } = await import(
+  const { ensureWorkEntitySchema, createWorkEntityStore, backfillReceptionBookingLinkAssociations } = await import(
     '../../storage/work-entity-store.js'
   );
   ensureWorkEntitySchema(db);
@@ -256,6 +256,7 @@ export const composePerPairStores = async (
   );
   const intakeRecipePairStore = createReceptionIntakeRecipePairStore(db);
   const intakeFormSubmissionStore = createReceptionFormSubmissionStore(db);
+  backfillReceptionBookingLinkAssociations(db);
   // Accepted form responses are a canonical data collection, not another
   // Reception queue table. The factory owns its idempotent schema ensure.
   const { createFormResponseStore } = await import(

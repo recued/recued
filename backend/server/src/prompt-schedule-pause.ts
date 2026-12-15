@@ -32,7 +32,7 @@ export const createPromptSchedulePause = (deps:{db:Database.Database;now():numbe
     return {schedule_id:a.schedule_id,expected_revision:Number(a.expected_revision),until_at:Number(a.until_at)};
   };
   const owner=(saved:PromptSchedule)=>{
-    if(saved.managed_by!==undefined)throw new RpcError('forbidden','This schedule belongs to the Agenda. Review it on the Agenda card.',403);
+    if(saved.managed_by!==undefined)throw new RpcError('forbidden','This schedule belongs to your daily or weekly stream. Its AI suggestions are changed in the stream\'s settings on Today.',403);
     if(saved.mode!=='recurring')return bad('Only recurring prompts can pause until a chosen time.');
   };
   const check=(request:PromptSchedulePauseRequest,saved:PromptSchedule)=>{

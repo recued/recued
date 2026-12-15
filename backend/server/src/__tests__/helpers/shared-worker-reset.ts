@@ -28,8 +28,17 @@
  *  ⚠ 2026-10-19 — and the folders' shared watch process
  *  (`collections/file/watch-host.ts`). Its closes run one at a time in that
  *  process, seconds each under load, so a file's closes would hold up the next
- *  file's watches. Letting it go is a few milliseconds. */
-import { afterAll } from 'vitest';
+ *  file's watches. Letting it go is a few milliseconds.
+ *
+ *  ⚠ 2026-12-04 — and globals a HELPER stubbed on a test's behalf. A test file that calls
+ *  `vi.stubGlobal` itself runs isolated (`SHARES_PROCESS_STATE`, `vitest.config.ts`), but that
+ *  check reads the test file only: the mail-facts helper's `firstSync` stubs `fetch` with a
+ *  scripted Gmail (`scriptGmail`) that answers anything else 404, and
+ *  `d-410-slice-9-owner-checks-composed` never unstubbed it. The next file in its worker
+ *  fetched its own local server through that fake: `chat-file-lifecycle`'s share links
+ *  answered 404 and one test hung, red in a 308-file run and green alone (reproduced with the
+ *  two files in one worker). Environment variables a helper stubbed go back too. */
+import { afterAll, vi } from 'vitest';
 import { setVendorAliasRegistryResolver } from '@recued/contracts';
 import { onEndpointCapabilityLearned, resetEndpointCapabilities } from '@recued/llm';
 import { __clearSessionBriefs, __clearUnfoldedUserMessages } from '../../chat-rolling-brief.js';
@@ -42,4 +51,6 @@ afterAll(() => {
   __clearSessionBriefs();
   __clearUnfoldedUserMessages();
   __stopSharedWatchHost();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });

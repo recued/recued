@@ -82,7 +82,12 @@ export const MCP_RESERVED_RPC_PREFIXES = [
   'server.archive.',
   // Retained conversation text belongs to the paired owner's History UI.
   'chat.messages.',
+  'chat.session.changes',
   'chat.session.branch',
+  'chat.plan.request_revision',
+  'chat.send_revision',
+  'chat.draft.',
+  'chat.egress.',
   'chat.turn.',
   'chat.turns.',
   // Paired-client schedule controls. AI tools use the governed schedule.* handlers.
@@ -90,21 +95,42 @@ export const MCP_RESERVED_RPC_PREFIXES = [
   'chat.deliveries.', 'chat.delivery.', 'chat.messenger.',
   // Private owner-authored Data navigation, never an agent capability.
   'data_views.',
+  'work_entity.note.files.',
+  'work_entity.note.markdown_import.',
+  'work_entity.note.procedures.acknowledgments.',
+  'work_entity.note.share.',
+  'work_entity.note.task_tracking.',
+  'work_entity.project.closeout.',
+  'work_entity.project.date_plan.',
+  'work_entity.project.files.',
+  'work_entity.project.replan.',
+  'work_entity.project.work_hold.',
+  'work_entity.project.time.',
+  'work_entity.task.checklist.',
+  'work_entity.task.deadlines.',
+  'work_entity.task.updates.',
+  'work_entity.task.handoff.',
+  'work_entity.task.pending_title.',
+  'work_entity.task.time.',
   // D-315 — a mail template decides what is read from the owner's mail and,
   // later, what an AI pass is shown. Only the owner writes one; an agent reads
   // facts through `core.mail.fact.*` under the mail grant.
   'mail_fact.',
-  // The paired owner's retained-file chooser; agents use governed file tools.
+  // Paired-owner file reads and share management. Agents use governed file tools.
   'data.file.attachments.',
+  'data.file.versions.text',
+  'data.file.download_links.',
   // D-261 decisions require a trusted owner response; the model only gets
   // the separately governed core.preapproval.request kernel operation.
   'preapproval.',
   'mail.drafts.',
+  'mail.compose.',
   'mail.work.',
   // D-259 §6.1 — Dishes are the owner's standing-work control plane. An
   // external agent can stop only its own attended run through the narrow
   // recued_stopRecipe capability; it cannot enumerate, mint, or mutate dishes.
   'dishes.',
+  'dish_groups.',
   // D-221 — pack-owned Records carry arbitrary pack-defined business data.
   // Listing, exporting, deleting, quota/retention changes, and accounting
   // repair are owner control-plane actions; external agents reach Records only
@@ -122,6 +148,10 @@ export const MCP_RESERVED_RPC_PREFIXES = [
   // `data.contact` collection grant); it may not decide who belongs in it.
   'contact.import.',
   'contact.merge.',
+  'contact.mail_automation.',
+  // D-410 slice 12a — only the owner takes a person off the stop list (Purpose, §3.2); no agent changes it.
+  'contact.stop_list.',
+  'contact.recipient_groups.',
   'housekeeping.',
   // LAN-URL kickstart — `network.local_urls` is a local-UI reachability read
   // (the server's own bind addresses). An MCP-channel agent has no need to
@@ -138,6 +168,10 @@ export const MCP_RESERVED_RPC_PREFIXES = [
   // admission would become self-granting). Reserve the whole contract.grant. family.
   'contract.grant.',
   'automation.rehearsal.', // Paired-owner fixture rehearsals and reviewed configuration writes.
+  'automation.trace.', // One paired owner's captured CRM event.
+  'automation.deal_pauses.', // Owner controls for a particular CRM deal.
+  // D-410 slice 4a — an AI automation's cases: reading one, taking it over and handing it back are the owner's (§15.7).
+  'ai_automation.',
   'contract.regression.', // Paired-owner permission tests and reviewed grant activation.
   // D-138 P5 — upstream-merge outbox is local-UI only; MCP agents
   // must never invoke a destructive vendor merge.
@@ -386,7 +420,9 @@ export const MCP_RESERVED_RPC_PREFIXES = [
   'collection.connection.',
   // Direct owner event edits never grant an agent a write path.
   'collection.calendar.event.',
+  'collection.calendar.feed.',
   'collection.file.document.',
+  'collection.file.folder_path.',
   // D-322: only the owner may activate a Mail/Calendar mirror against a saved
   // broker account. Agent reads/writes continue through the governed adapters.
   'collection.mail.enrollManagedOAuth',
@@ -395,9 +431,18 @@ export const MCP_RESERVED_RPC_PREFIXES = [
   // owner's door setting: mail there starts chat turns with the owner's
   // authority once the door is built. An agent may neither read nor move it.
   'collection.mail.chat_door.',
+  // D-410 ruling 28 — which checker an IMAP mailbox's senders are confirmed by is the owner's to pin: a pin an agent set
+  // would decide whose mail an AI automation answers on its own.
+  'collection.mail.checker_pin.',
   // The interactive message reader and reply handoff belong to the owner UI.
   'collection.mail.message.',
   'collection.mail.conversation.',
+  'collection.mail.sync_watch.',
+  // D-413 slice 2 — pausing a mailbox's first read is the owner's.
+  'collection.mail.first_read.',
+  // D-413 slice 3 — counting a mailbox's older mail and moving its start back are the owner's (the handlers also answer
+  // only a paired webclient).
+  'collection.mail.history.',
   // D-166 override-write path — the `collection.contract.*` rpc family authors
   // user `contract.override` rows (the tightening policy layer the catalog
   // gateway reads). This is the user's restrict-what-agents-can-do surface; an

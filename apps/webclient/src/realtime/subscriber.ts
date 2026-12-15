@@ -27,6 +27,12 @@ import type {
  *  `DEFAULT_SUBSCRIPTIONS` remains the paired-client catch-all in
  *  contracts; this list is the webclient display surface. */
 export const WEBCLIENT_DEFAULT_SUBSCRIPTIONS: ReadonlyArray<BroadcastEventKind> = [
+  // D-410 slice 4a — an AI automation's case changed (its rank, where it stands, its log): ids only, so the case's
+  // Chat re-reads it with `ai_automation.case.get`. Named with the kind, so the server's announcement is never dropped.
+  'ai_automation.case_changed',
+  // D-410 slice 10 — what waits to go changed (a call held for its time kept, told, gone or stopped): ids only, so
+  // Today's "Waiting to go" reads its list again with `ai_automation.waiting.list`.
+  'ai_automation.waiting_changed',
   // D-174 — #approvals deep queue. The route also opens the legacy
   // `approval.subscribe` push path, but the D-121 bus emits per-id
   // `approval` pending/resolved invalidations; subscribe so paired
@@ -214,7 +220,11 @@ export const WEBCLIENT_DEFAULT_SUBSCRIPTIONS: ReadonlyArray<BroadcastEventKind> 
   // `notification` approval-bus kind is intentionally not subscribed here:
   // the webclient has no listener for it.
   'notification.ask',
+  // D-410 ruling 19 — the AI's advice on an open ask, read after it was raised: the Approvals list reads again.
+  'notification.ask_advice',
   'notification.ask_closed',
+  // D-410 slice 10, part 3 — an ask listed with no notice anywhere: Approvals, the top bar and Reception read again.
+  'notification.ask_listed',
   // D-169 P2 Slice 4 follow-on — per-bridge notification mode change.
   // The server fans only the kinds each client subscribes to (D-169
   // TR-10), so the webclient must name this kind for the Settings →

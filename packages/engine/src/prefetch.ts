@@ -190,7 +190,7 @@ const executePrefetchStep = async (
     } else {
       input = (rawInput as Record<string, unknown>) ?? {};
     }
-    const stepOptions = ctx.preapprovalAddressing ? { cache: 'fresh' as const }
+    const stepOptions = ctx.preapprovalAddressing || ctx.allReadsFresh === true ? { cache: 'fresh' as const }
       : ps.cache !== undefined ? { cache: ps.cache }
       // A read before a write (`step-seed.ts`) skips the host's L1 cache too.
       : ctx.readFreshSteps?.has(id) ? { cache: 'fresh' as const }

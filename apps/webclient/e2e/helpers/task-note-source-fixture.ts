@@ -5,7 +5,7 @@ import { installTaskReaderFixture } from './task-reader-fixture.js';
 
 /** Native task CRUD with controlled mailbox/calendar reads. Both accounts have
  * matching provider ids so opening a source must retain the qualified address. */
-export const installTaskNoteSourceFixture = async (page: Page, opts: { searchable?: boolean; caller?: (method: string, args: Record<string, unknown>) => unknown | Promise<unknown>;
+export const installTaskNoteSourceFixture = async (page: Page, opts: { searchable?: boolean; bookingCalendarConflicts?: boolean; caller?: (method: string, args: Record<string, unknown>) => unknown | Promise<unknown>;
   calendarSources?: { get(slug: string, id: string): CollectionRecord | null; incarnation(slug: string): string | null;
     linkedMail: NonNullable<NonNullable<WorkEntityCrudRpcDeps['sourceRecords']>['linkedCalendar']> } } = {}) => {
   const now = Date.parse('2026-10-31T18:00:00Z');
@@ -32,7 +32,7 @@ export const installTaskNoteSourceFixture = async (page: Page, opts: { searchabl
   }
   const callKey = (method: string, slug: string) => `${method}:${slug}`;
   const incarnations = new Map(['work', 'home'].flatMap(slug => [['mail:' + slug, slug + '-mail-1'], ['calendar:' + slug, slug + '-calendar-1']]));
-  const tasks = await installTaskReaderFixture(page, { sourceRecords: {
+  const tasks = await installTaskReaderFixture(page, { bookingCalendarConflicts: opts.bookingCalendarConflicts, sourceRecords: {
     get: (platform, slug, id) => platform === 'calendar' && opts.calendarSources ? opts.calendarSources.get(slug, id) : records.get(key(platform, slug, id)) ?? null,
     getIncarnation: (platform, slug) => platform === 'calendar' && opts.calendarSources ? opts.calendarSources.incarnation(slug) : incarnations.get(platform + ':' + slug) ?? null,
     ...(opts.calendarSources ? { linkedCalendar: opts.calendarSources.linkedMail } : {}),
@@ -103,7 +103,10 @@ export const installTaskNoteSourceFixture = async (page: Page, opts: { searchabl
     replaceCalendar: () => { incarnations.set('calendar:work', 'replacement-calendar'); const value = calendar.get('work')!; calendar.set('work', { ...value, incarnation: 'replacement-calendar' }); },
     updateMail: (slug: string, patch: Partial<MailMessageSnapshot>) => mailPatches.set(slug, { ...mailPatches.get(slug), ...patch }),
     updateCalendar: (slug: string, patch: Partial<CalendarEventSnapshot['event']>) => { const value = calendar.get(slug)!; calendar.set(slug, { ...value, event: { ...value.event, ...patch } }); },
-    editableCalendar: () => { const value = calendar.get('work')!; calendar.set('work', { ...value, editable: true, provider_verified: true, editable_fields: ['summary', 'location', 'description'] }); },
+    editableCalendar: () => {
+      const value = calendar.get('work')!;
+      calendar.set('work', { ...value, occurrence_edit: 'allowed', provider_verified: true, editable_fields: ['summary', 'location', 'description'] });
+    },
     remove: (platform: string, slug: string, id: string) => records.delete(key(platform, slug, id)),
     wrongRecord: () => { const row = records.get(key('mail', 'work', mailId))!; records.set(key('mail', 'work', mailId), { ...row, record_id: 'different-message' }); },
     failSource: (method: string, slug: string, value = true) => { if (value) failed.add(callKey(method, slug)); else failed.delete(callKey(method, slug)); },

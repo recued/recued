@@ -678,15 +678,20 @@ describe('composeReceptionSubstrate always-on fields', () => {
     expect(bundle.receptionPortDeps.now()).toBe(Date.now());
   });
 
-  it('always wires the D-173 P4.2 cold-start scheduling calendar reader (no busy events)', async () => {
-    // The reader is stateless + unconditional — with the booking +
-    // form-nonce stores present, the dispatcher serves the visitor slot
-    // picker instead of the 503 stub. Cold-start returns no busy events
-    // (free/busy is out of scope per D7; availability = explicit_windows).
+  it('always wires the scheduling calendar reader: unavailable without a local calendar, else that calendar\'s', async () => {
+    // Always wired, so with the booking + form-nonce stores present the dispatcher serves the visitor slot picker
+    // instead of the 503 stub. Since 02de4a9608 only a link opted in to the owner's own calendar reads it, and
+    // without a local calendar source it reports unavailable (`null`), never "no busy events": an unreadable
+    // calendar must not turn into open slots (D-173 P4.2's cold-start `[]` reader is gone).
     const { bundle } = await composeDefined();
     expect('getSchedulingCalendarReader' in bundle.receptionPortDeps).toBe(true);
     const reader = bundle.receptionPortDeps.getSchedulingCalendarReader!();
-    expect(reader.list({ window_start: 0, window_end: 1_000_000 })).toEqual([]);
+    expect(reader.list({ window_start: 0, window_end: 1_000_000 })).toBeNull();
+
+    const busy = [{ start_at: 10, end_at: 20 }];
+    const schedulingCalendarReader = { list: () => busy };
+    const local = await composeDefined({ schedulingCalendarReader });
+    expect(local.bundle.receptionPortDeps.getSchedulingCalendarReader!().list({ window_start: 0, window_end: 1_000_000 })).toBe(busy);
   });
 
   it('threads auditLog directly and deployment mode only onto port deps', async () => {
@@ -861,9 +866,13 @@ describe('the follow-up sweeps while the server is paused', () => {
   it('read only the pause while paused, and sweep once resumed', async () => {
     const BetterSqlite = (await import('better-sqlite3')).default;
     const { createServerStateStore } = await import('../server-state.js');
+    const { ensureReceptionSchema } = await import('../storage/reception-store.js');
     const db = new BetterSqlite(':memory:');
     try {
       const state = createServerStateStore(db);
+      // A real boot creates the Reception schema before it composes this substrate
+      // (`composePerPairStores`); the intake reply deadlines (969642586e) prepare against it as they compose.
+      ensureReceptionSchema(db);
       const notify = vi.fn(async () => undefined);
       const { deps } = await composeDefined({
         db, recordsStore: {}, executeDeps: { preflightNotifier: { notify } },

@@ -124,7 +124,8 @@ export const prepareFutureExecution = (input: {
   request: PreparePreapproval; origin: PreapprovalOrigin; target: PreapprovalTargetBinding;
 }, deps: PreapprovalPreparationDeps): PreparedFutureExecution => {
   const request = parsePreparePreapproval(input.request);
-  if (request.activation.kind !== input.target.kind) return unresolved('The activation does not match its resolved target.');
+  const targetKind = request.activation.kind === 'mail_undo_send' ? 'one_shot' : request.activation.kind;
+  if (targetKind !== input.target.kind) return unresolved('The activation does not match its resolved target.');
   const subject = request.subject;
   const source = subject.kind === 'recipe'
     ? deps.loadRecipe(subject.recipe_id, subject.publisher_id)

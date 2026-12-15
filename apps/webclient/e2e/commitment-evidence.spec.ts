@@ -7,7 +7,7 @@ installFullAppHooks();
 test.use({ timezoneId: 'America/Los_Angeles' });
 type Fixture = Awaited<ReturnType<typeof installCommitmentFollowUpFixture>>;
 const captured = Date.parse('2026-11-20T20:00:00Z'), sourceAt = captured - 86_400_000;
-const evidence: readonly CommitmentEvidenceEntry[] = [
+const evidence = [
   { kind: 'mail', full_target_id: 'mail/source', source: 'mail', actor_email: 'riley@example.test', source_at: sourceAt,
     captured_at: captured, confidence: .8, snippet: 'Riley will send the proposal <team>.', vendor_url: 'https://evidence.example.test/email?a=1&b=2#promise' },
   { kind: 'message', full_target_id: 'slack/message', vendor: 'slack', actor_platform_id: 'person', captured_at: captured,
@@ -15,13 +15,13 @@ const evidence: readonly CommitmentEvidenceEntry[] = [
   { kind: 'crm_field', full_target_id: 'crm/deal', captured_at: captured, field: 'next_step', prev_value: 'Call tomorrow', value: 'Send the proposal' },
   { kind: 'message', full_target_id: 'slack/summary', vendor: 'slack', actor_platform_id: 'person', captured_at: captured,
     sent_at: sourceAt, snippet: 'Riley plans to send a proposal.', confidence: .9 },
-];
+] as const satisfies readonly CommitmentEvidenceEntry[];
 const reader = (page: Page) => page.locator('.work-entity-commitment-reader');
 const panel = (page: Page) => reader(page).locator('[data-commitment-section="evidence"]');
 const summary = (page: Page) => panel(page).locator('summary');
 const entries = (page: Page) => panel(page).locator('[data-commitment-evidence-entry]');
 const content = (page: Page) => reader(page).locator('.work-entity-commitment-content');
-const boot = async (page: Page, prepare?: (f: Fixture) => void, samples = evidence) => {
+const boot = async (page: Page, prepare?: (f: Fixture) => void, samples: readonly CommitmentEvidenceEntry[] = evidence) => {
   const f = await installCommitmentFollowUpFixture(page);
   if (samples.length) f.change({ derivation: 'evidence_captured', evidence_blob: samples });
   prepare?.(f);
@@ -107,7 +107,7 @@ test('keeps saved evidence through an edit and AI follow-up, then resets the pan
 
 test('explains a missing source link and renders hostile captured text as plain text', async ({ page }) => {
   const f = await boot(page, undefined, [{ ...evidence[0]!, vendor_url: 'javascript:alert(1)',
-    snippet: '<img src="https://unwanted.test/tracker" onerror="alert(1)">' } as CommitmentEvidenceEntry]);
+    snippet: '<img src="https://unwanted.test/tracker" onerror="alert(1)">' }]);
   try {
     await expand(page); await expect(panel(page)).toContainText('No source link is available.'); await expect(panel(page).getByRole('link')).toHaveCount(0);
     await expect(panel(page)).toContainText('<img src="https://unwanted.test/tracker" onerror="alert(1)">');

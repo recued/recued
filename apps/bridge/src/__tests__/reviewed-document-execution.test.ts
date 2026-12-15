@@ -138,6 +138,14 @@ describe('reviewed command acknowledgement and durable admission', () => {
     expect(out).toEqual({ status: 'error', error: { code: 'value_not_applied', message: 'It is disabled, so it was not clicked.' } });
   });
 
+  it.each([{ sent: true, form_outcome_watch: 1 }, { submit_attempted: true }, { form_dialog_closed: true }])
+    ('keeps the reviewed click acknowledgment with %j', async evidence => {
+      const out = await executeReviewedBridgeDocument({ executeScript: async () => [
+        { documentId: document.document_id, result: { outputs: { clicked: true, ...evidence } } },
+      ] }, document, 'click', { selector: '#save' });
+      expect(out).toEqual({ status: 'ok', outputs: { clicked: true } });
+    });
+
   it('carries bounded obstruction evidence only for a canonical reviewed click refusal', async () => {
     const obstruction = { operation: 'click', executed: false, reason: 'target_occluded', source: 'hit_test',
       target: { tag: 'button' }, blocker: { tag: 'div', role: 'dialog' }, waited_ms: 0 };

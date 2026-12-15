@@ -665,6 +665,21 @@ describe('installRecipeBySlug — marketplace-fetch path', () => {
     expect(recipeStore.listStored()).toHaveLength(0);
   });
 
+  // D-410 ruling 17 — the guard's two halves, each alone: the warning before the install reads the same row.
+  it('returns ok:false / validator_rejected when the row, or its recipe alone, names another recipe than the slug', async () => {
+    for (const row of [
+      marketplaceRow('other-id', 'recued-core', recipeDef('requested-slug')),
+      marketplaceRow('requested-slug', 'recued-core', recipeDef('other-id')),
+    ]) {
+      const { result } = await installRecipeBySlug(
+        { recipeStore, marketplaceFetch: makeMockFetch({ recipes: { 'requested-slug': row } }) },
+        { slug: 'requested-slug' },
+      );
+      expect(result.ok ? undefined : result.failure.code).toBe('validator_rejected');
+      expect(recipeStore.listStored()).toHaveLength(0);
+    }
+  });
+
   it('throws bad_request on a missing slug', async () => {
     await expect(
       installRecipeBySlug(

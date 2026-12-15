@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3';
 import { RpcError, AUTOMATION_REHEARSAL_LIMITS as LIMIT, parseRehearsalDocument, rehearsalBytes,
   type RehearsalTarget, type RehearsalDraft, type RehearsalProof, type RehearsalReview, type RehearsalActivation,
   type RehearsalView, type RehearsalSave, type RehearsalTest, type RehearsalPrepare, type RehearsalActivate,
-  type RehearsalMutation, type RehearsalComparison } from '@recued/contracts';
+  type RehearsalMutation, type RehearsalComparison, type RehearsalConfiguration } from '@recued/contracts';
 import type { AutomationRehearsalHost } from '../automation-rehearsal-host.js';
 import { REHEARSAL_COVERAGE } from '../automation-rehearsal-host.js';
 import type { PreapprovalCodec } from './preapproval-codec.js';
@@ -104,6 +104,15 @@ export const createAutomationRehearsalStore = (db: Database.Database, codec: Pre
       const draft = selected === undefined ? undefined : snapshot.state?.drafts.find(item => item.revision === selected);
       if (selected !== undefined && !draft) conflict('That saved version is no longer retained.');
       return { ...view(snapshot, actor), ...(draft ? { selected_draft: structuredClone(draft) } : {}) };
+    },
+    /** D-410 ruling 17, part 4c — the configuration an activation of `review_id` would apply: the newest draft's,
+     *  while that review is the one prepared. Read, never written: the warning before the activation reads it. The
+     *  other checks are the activation's own, as a preview that passes a review the activation refuses only warns of
+     *  a change that never comes; one that refused a review the activation passes would let it go unwarned. */
+    async reviewed(target: RehearsalTarget, review_id: string, check: () => void = () => {})
+      : Promise<RehearsalConfiguration | undefined> {
+      const state = (await load(target, check)).state, draft = state?.drafts.at(-1);
+      return state?.review?.review_id === review_id && draft ? structuredClone(draft.document.candidate) : undefined;
     },
     async save(raw: RehearsalSave, actor: string, check: () => void): Promise<RehearsalMutation> {
       const input = structuredClone(raw), snapshot = await load(input.target, check); assert(snapshot, input.target, check);

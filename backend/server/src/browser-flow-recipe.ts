@@ -41,7 +41,8 @@ const verb: Record<ExecutionBrowserFlowStep['do'], string> = {
   type: 'type into', pick: 'pick in', click: 'click', press: 'press a key in', seek: 'seek within', submit: 'send the form of',
 };
 const stepVerb = (step: ExecutionBrowserFlowStep): string =>
-  step.do === 'click' && step.count === 2 ? 'double-click'
+  step.do === 'click' && step.count === 3 ? 'triple-click'
+    : step.do === 'click' && step.count === 2 ? 'double-click'
     : step.do === 'type' && step.delivery === 'paste' ? 'paste into' : verb[step.do];
 
 export interface BrowserFlowRecipeDraft {
@@ -84,7 +85,7 @@ export const recipeFromBrowserFlow = (flow: { flow_id: string; steps: readonly E
       value = `{{config.${key}}}`;
     }
     if (step.do === 'seek') return { do: 'seek', selector, at_seconds: step.at_seconds };
-    return step.do === 'click' ? { do: 'click', selector, ...(step.count === 2 ? { count: 2 } : {}),
+    return step.do === 'click' ? { do: 'click', selector, ...(step.count === 2 || step.count === 3 ? { count: step.count } : {}),
       ...(step.point !== undefined ? { point: step.point } : {}),
       ...(step.modifiers !== undefined ? { modifiers: step.modifiers } : {}) }
       : step.do === 'press' ? { do: 'press', selector, key: step.key ?? 'Enter' }

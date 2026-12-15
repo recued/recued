@@ -30,6 +30,7 @@ export const createMailDraftService = (deps: {
     principalFor(origin, `core.mail.draft.${method === 'get' || method === 'list' ? 'read' : method}`);
   return {
     principal,
+    prepareUndoRestore: deps.store.prepareUndoRestore,
     /** D-264 — the principal a `core.mail.draft.save-to-mailbox` runs under. */
     saveToMailboxPrincipal: (origin: PreapprovalOrigin): MailDraftPrincipal =>
       principalFor(origin, 'core.mail.draft.save-to-mailbox'),

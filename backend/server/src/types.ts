@@ -63,6 +63,7 @@ export interface ExecuteRequest {
   recipe_id?: string;
   /** Inline recipe definition — takes priority over recipe_id. */
   recipe?: unknown;
+  expected_recipe_hash?: string;
   /** Vault overrides for this execution (plaintext key-value). Merged on
    *  top of server vault (populated via pair-sync from extension). */
   vault?: Record<string, unknown>;
@@ -235,7 +236,10 @@ export interface InternalExecuteOverrides {
    *  owner's "always ask" action, whatever would stand in for it. Set only by `recipe.try`, never by an
    *  ExecuteRequest; kept on a held run's checkpoint, so a resume is a trial too. */
   trial?: true;
-  /** Set only by paired-owner capture RPCs, never by an ExecuteRequest. */
+  /** D-410 ruling 16, part 5 — set ONLY by a check of the owner's own that reads a recipe's output: every read of the
+   *  run is fresh, above a step's own `cache` (§3.8: "read fresh, never from a cache"). */
+  fresh_reads?: true;
+  /** A recorder installed by the capture host or by a schedule with retention enabled. */
   regression_capture?: {
     input: NonNullable<import('@recued/engine').ExecutionContext['onTestCaptureInput']>;
     result(result: import('@recued/engine').ExecutionResult): void;
@@ -243,6 +247,13 @@ export interface InternalExecuteOverrides {
      *  owner declined it, its approval could no longer act, or it expired. No part reports a result
      *  after the hold, so this is how the trial's saved test learns it ended (`browser-trials.ts`). */
     ended?(): void;
+  };
+  /** D-410 slice 11 — steps whose results its host reads as the run ends, in-process and never in its response: a paid
+   *  document's AI draft, read for a placeholder before its send is decided (`ai-automation/paid-documents.ts`). Each
+   *  named step the run reached is handed over, run or skipped; one it never reached is not. */
+  step_results?: {
+    readonly ids: readonly string[];
+    readonly sink: (steps: ReadonlyArray<{ readonly id: string; readonly skipped: boolean; readonly result: unknown }>) => void;
   };
   /** D-261 opaque host-issued run handle. The private runtime WeakMap must
    * recognize it; a serialized future/grant id carries no execution authority. */
@@ -301,6 +312,8 @@ export interface InternalExecuteOverrides {
   /** Host-only durable subscriber receipt. Must commit before recipe execution;
    * a failed claim aborts rather than entering a second run. Never wire input. */
   beforeRunStart?: (run_id: string) => void | Promise<void>;
+  /** A durable owner workflow links each item to the run's retained outcome. */
+  retainRunAudit?: true;
   /** Stable receipt for the checkpointed gated STEP being resumed. It is not
    * the run id (a run can gate more than once) and not an ask id (one ask can
    * cover many steps and be re-rendered). Populated only by the host resumer. */
@@ -376,6 +389,7 @@ export interface InternalExecuteOverrides {
     resource_review?: import("@recued/contracts").ResourceReview;
     gated_step_id: string;
     step_state: Record<string, unknown>;
+    approval_recovery?: true;
     /** D-201 Slice 10N — the gated step's value from the run a restart
      *  stopped after the step returned. It stands in for the step's call
      *  (the engine's `resumeFrom.replayed_result`). Only the host resumer
@@ -548,7 +562,7 @@ export interface ExecuteResponse {
    *  reports `success: true` while producing nothing. */
   steps: {
     id: string; type: string; skipped: boolean; duration_ms: number; error: unknown;
-    foreach?: { items: number; failed: number };
+    foreach?: { items: number; failed: number; mail_paused?: number };
     /** On the step whose `stop_when` ended the run. */
     stopped?: true;
   }[];
@@ -616,6 +630,9 @@ export interface ExecuteResponse {
    *  anchor rule that an approval pause wins when both are somehow set: the
    *  response carries whichever the host wrote the checkpoint for, never both. */
   awaiting_peer?: boolean;
+  /** D-410 ruling 22, slice 1d — with `awaiting_peer`: it waits for a colleague's yes (one of the owner's checks: its
+   *  name, and until when), not for a peer server. Its chat says so, never that it failed. */
+  waiting_for_colleague?: { readonly name: string; readonly until: number };
   /** D-232 § 19.3 — the receipt for an exchange this run FIRED: the ref the
    *  caller asks about later, and where the rest of the answer arrives.
    *

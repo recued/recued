@@ -62,6 +62,7 @@ import type { RecipeDefinition } from './recipe.js';
 import { publisherMayDeclare } from './publisher-trust.js';
 import { validatePackAccessChecks, type PackAccessCheck } from './pack-access.js';
 import { isRecuedVersion } from './recued-version.js';
+import { LAST_RECUED_WITHOUT_OP_TERMS, minRecuedVersionReadsTerms } from './op-terms.js';
 import {
   BULK_PACK_MAX_CONNECTION_HINTS,
   validateConnectionHintShape,
@@ -1963,6 +1964,24 @@ export const parseBulkPackManifest = (input: unknown): BulkPackParseResult => {
   if (obj.min_recued_version !== undefined && !isRecuedVersion(obj.min_recued_version)) {
     add('error', 'pack_min_recued_version_invalid', 'min_recued_version',
       `min_recued_version must be a Recued version such as 26.10.12; got ${JSON.stringify(obj.min_recued_version)}`);
+  }
+  // D-410 slice 1b — an op that carries terms is refused by every server up to the last release without them
+  // (`composition_operation_unknown_key`), so a pack declaring any names a lowest Recued newer than that release, and an
+  // older server says "update Recued" instead of refusing a key it does not know (§15.7).
+  // ⚠ A WARNING HERE, AN ERROR FOR A SHIPPED PACK (`recued-version-floor-corpus.test.ts`). Slice 1c found the error
+  // refusing every server built before the release that carries terms: such a server reports the last release's
+  // version, so it can name no floor it meets, and could install no pack that declares terms, a test's included. The
+  // floor only words an older server's refusal, which that server makes anyway, and the release cut sets it.
+  const declaresTerms = Array.isArray(obj.contents) && obj.contents.some((content: unknown) => {
+    const composition = content !== null && typeof content === 'object'
+      ? (content as { composition?: { operations?: unknown } }).composition : undefined;
+    return Array.isArray(composition?.operations)
+      && composition.operations.some((op: unknown) => op !== null && typeof op === 'object' && 'terms' in op);
+  });
+  if (declaresTerms && !minRecuedVersionReadsTerms(obj.min_recued_version)) {
+    add('warning', 'pack_terms_need_min_recued_version', 'min_recued_version',
+      `this pack's operations declare terms, which no Recued up to ${LAST_RECUED_WITHOUT_OP_TERMS} reads; name a `
+        + `min_recued_version newer than ${LAST_RECUED_WITHOUT_OP_TERMS}`);
   }
   // v2 enables the `contents[]` / `dependencies[]` substrate + makes
   // `recipes[]` optional (recipes can live in contents). A non-2 value

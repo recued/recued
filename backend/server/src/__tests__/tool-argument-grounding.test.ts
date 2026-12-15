@@ -14,6 +14,92 @@ import {
  *  "refuse everything" would pass all of them. What separates a guard from a
  *  wall is the set of calls it must let through, and those are first. */
 
+it('allows generated enrichment column paths only in validated browser data field maps', () => {
+  const packet = 'Compare the earlier and later observed groups and keep the matched quantities.';
+  const tool = 'recued-core/act-on-web-page';
+  const binding = { tool, packet, argument_schema: { properties: {
+    steps: { items: { 'x-recued-browser-data': true } },
+  } } };
+  const generated = 'amount_2025';
+  const groups = { transform: 'group_by', field: 'Metric', id: 'later',
+    aggregate: { [generated]: { operator: 'first', field: 'Amount' } } };
+  const enrich = { transform: 'enrich_by', array: '$input', with: '$later', key: 'Metric', match: 'unique',
+    fields: { 'later.amount': generated } };
+  const paired = { do: 'data', pipeline: [groups, enrich] };
+  expect(ungroundedArgumentsInCall({ steps: [paired] }, packet, binding)).toEqual([]);
+  expect(ungroundedArgumentsInCall({ steps: [paired] }, packet, { tool, packet })).toEqual([
+    { path: 'steps[0].pipeline[1].fields.later.amount', value: generated, why: 'ungrounded' },
+  ]);
+  const fill = { do: 'type', selector: '#record', value: generated };
+  expect(ungroundedArgumentsInCall({ steps: [paired, fill] }, packet, binding)).toEqual([
+    { path: 'steps[1].value', value: generated, why: 'ungrounded' },
+  ]);
+  const nested = { ...paired, pipeline: [groups, { ...enrich, fields: { later: { amount: generated } } }] };
+  expect(ungroundedArgumentsInCall({ steps: [nested] }, packet, binding)).toEqual([
+    { path: 'steps[0].pipeline[1].fields.later.amount', value: generated, why: 'ungrounded' },
+  ]);
+});
+
+it('treats declared browser result names as local syntax and grounds form values independently', () => {
+  const packet = 'Read both packages and report their labels.';
+  const tool = 'recued-core/act-on-web-page';
+  const binding = { tool, packet, argument_schema: { properties: {
+    steps: { items: { 'x-recued-browser-data': true } },
+  } } };
+  const name = 'label_0427';
+  const page = 'http://127.0.0.1/package';
+  const steps = [{ do: 'read', selector: '#label', as: name }];
+  expect(ungroundedArgumentsInCall({ page, steps }, packet, binding)).toEqual([]);
+  expect(ungroundedArgumentsInCall({ page, steps }, packet, { tool, packet })).toEqual([
+    { path: 'steps[0].as', value: name, why: 'ungrounded' },
+  ]);
+  expect(ungroundedArgumentsInCall({ page, steps: [...steps, { do: 'type', selector: '#code', value: name }] }, packet, binding))
+    .toEqual([{ path: 'steps[1].value', value: name, why: 'ungrounded' }]);
+});
+
+it('accepts earlier browser batch results inside assembly fields that share identifier names', () => {
+  const packet = 'Return the selected rows and their sources.';
+  const tool = 'recued-core/act-on-web-page';
+  const browser = { tool, packet, argument_schema: { properties: { steps: { items: { 'x-recued-browser-data': true } } } } };
+  const earlier = { do: 'data', source: 'data:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', as: 'selected',
+    pipeline: [{ id: 'included', transform: 'filter', field: 'State', operator: 'equal', value: 'open' }] };
+  const project = (from: string) => ({ do: 'data', pipeline: [{ transform: 'project', object: { selection: { from } } }] });
+  const assemble = project('$selected.included');
+  const json = { do: 'data', pipeline: [{ transform: 'json_stringify', input: { selection: { from: '$selected' } } }] };
+  const check = (steps: unknown[], context: Parameters<typeof ungroundedArgumentsInCall>[2] = browser) =>
+    ungroundedArgumentsInCall({ steps }, packet, context);
+  expect(check([earlier, assemble, json])).toEqual([]);
+  expect(check([assemble, earlier])).toMatchObject([{ value: '$selected.included', why: 'ungrounded' }]);
+  expect(check([earlier, earlier, assemble])).toMatchObject([{ value: '$selected.included', why: 'ungrounded' }]);
+  expect(check([earlier, project('$unobserved')])).toMatchObject([{ value: '$unobserved', why: 'ungrounded' }]);
+  expect(check([earlier, project('sender@example.com')])).not.toEqual([]);
+  expect(check([earlier, assemble], { ...browser, argument_schema: { properties: {} } })).toContainEqual(
+    { path: 'steps[1].pipeline[0].object.selection.from', value: '$selected.included', why: 'ungrounded' });
+});
+
+it('permits parsed retained-row lookups only inside validated browser JSON assembly', () => {
+  const packet = 'Combine the observed calendar date and start time.';
+  const tool = 'recued-core/act-on-web-page';
+  const binding = { tool, packet, argument_schema: { properties: {
+    steps: { items: { 'x-recued-browser-data': true } },
+  } } };
+  const source = { data_ref: 'data:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' };
+  const lookup = '{{lookup(@0,0).text}}';
+  const project = { transform: 'project', object: { date: lookup }, lookup_sources: [source] };
+  const json = { transform: 'json_stringify', input: { date: lookup }, lookup_sources: [source] };
+  const check = (op: unknown, context: Parameters<typeof ungroundedArgumentsInCall>[2] = binding) =>
+    ungroundedArgumentsInCall({ steps: [{ do: 'data', pipeline: [op] }] }, packet, context);
+  expect(check(project)).toEqual([]);
+  expect(check(json)).toEqual([]);
+  expect(check({ ...project, lookup_sources: [] })).toContainEqual({
+    path: 'steps[0].pipeline[0].object.date', value: lookup, why: 'template placeholder',
+  });
+  expect(check({ ...project, object: { date: '{{unknownDate}}' } })).toHaveLength(1);
+  expect(check({ ...json, input: { date: lookup, to: 'unnamed@unknown.test' } }))
+    .toMatchObject([{ value: 'unnamed@unknown.test', why: 'ungrounded' }]);
+  expect(check(json, { tool, packet })).toHaveLength(1);
+});
+
 describe('tool-argument grounding — the phone arm is not a hole', () => {
   /** ⚠ THE ARM CANNOT LAUNDER AN INVENTION: a number the packet never carried
    *  has no matching digit-run whatever its formatting. Without this case the

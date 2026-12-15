@@ -1,5 +1,18 @@
 import { expect, test } from '@playwright/test';
+import Database from 'better-sqlite3';
+import { FORM_RESPONSE_ON_SHORTHAND, RpcError, type RecipeDefinition } from '@recued/contracts';
+import { createFormResponseBatches } from '../../../backend/server/src/form-response-batches.js';
+import { makeFormResponseHandlers } from '../../../backend/server/src/form-response-handler.js';
+import { createRecipeStore } from '../../../backend/server/src/recipe-store.js';
+import { createFormResponseStore } from '../../../backend/server/src/storage/form-response-store.js';
+import type { WsClient } from '../../../backend/server/src/ws-server.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
+
+declare global {
+  interface Window {
+    __responseBatchRpc(method: string, args: unknown): Promise<unknown>;
+  }
+}
 
 /** Reception Inbox, Records, and Responses browser journeys. */
 const RECEPTION_INBOX_ROW = 'data-recued-reception-inbox-row';
@@ -20,6 +33,202 @@ const RECEPTION_RESPONSE_DETAIL_RETRY =
 
 installFullAppHooks();
 
+test('opens a visitor update and its original response, then acknowledges it in Reception Inbox', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.addInitScript(() => {
+    const submission_id = 'visit-east-entrance';
+    const endpoint_id = 'service-request';
+    const received_at = 1_700_000_100_000;
+    let reviewed_at: number | null = null;
+    const summary = () => ({ submission_id, endpoint_id, received_at, reviewed_at,
+      form_name: 'Service request', has_form_response: true });
+    const note = () => ({ ...summary(), text: 'Gate code is <east>. Please ring twice.' });
+    Object.assign(window, { __receptionFixture: async (method: string, args: { submission_id?: string; received_at?: number }) => {
+      switch (method) {
+        case 'reception.inbox.list': return { result: { items: [] } };
+        case 'reception.intake_details.list': return { result: { notes: reviewed_at === null ? [summary()] : [] } };
+        case 'reception.intake_details.get': return { result: { note: args.submission_id === submission_id ? note() : null } };
+        case 'reception.intake_details.review': {
+          const reviewed = args.submission_id === submission_id && args.received_at === received_at;
+          if (reviewed) reviewed_at = received_at + 1;
+          return { result: { reviewed } };
+        }
+        case 'form_response.get':
+          if (args.submission_id !== submission_id) return undefined;
+          return { result: { response: {
+            submission_id, endpoint_id, form_definition_id: endpoint_id,
+            definition_snapshot: { fields: [{ name: 'job', label: 'Job', type: 'text' }] },
+            values: { job: 'Inspect the front entrance' }, visitor: { email: 'visitor@example.test' },
+            accepted_at: received_at - 1, submitted_at: received_at - 2, updated_at: received_at - 1,
+            origin_actor: 'anonymous', origin_surface: 'system', lifecycle_state: 'accepted', state_changed_at: received_at - 1,
+            metadata: {}, visitor_details: note(),
+          } } };
+        default: return undefined;
+      }
+    } });
+  });
+  await page.goto(`${HARNESS_URL}?data=form-responses-paged#reception/inbox`);
+  const queue = page.getByRole('region', { name: 'Visitor updates', exact: true });
+  const update = queue.getByRole('button', { name: /Open update for Service request/u });
+  await expect(update).toBeVisible();
+  await expect(queue.getByText('Gate code is <east>. Please ring twice.', { exact: true })).toHaveCount(0);
+  await update.press('Enter');
+  await expect(queue.getByRole('heading', { name: 'Update for Service request' })).toBeFocused();
+  await expect(queue.getByText('Gate code is <east>. Please ring twice.', { exact: true })).toBeVisible();
+  const original = queue.getByRole('link', { name: 'Open original response' });
+  await original.click();
+  await expect(page).toHaveURL(/#data\/form_response\/visit-east-entrance$/u);
+  const saved = page.getByRole('region', { name: 'Visitor update', exact: true });
+  await expect(saved).toContainText('Gate code is <east>. Please ring twice.');
+  await expect(page.getByText('Inspect the front entrance', { exact: true })).toBeVisible();
+  await page.goBack();
+  await update.click();
+  await queue.getByRole('button', { name: 'Mark reviewed', exact: true }).click();
+  await expect(queue.getByRole('status')).toHaveText('Marked reviewed.');
+  await expect(update).toHaveCount(0);
+  await page.evaluate(() => window.__app.setHash('#data/form_response/visit-east-entrance'));
+  await expect(saved).toContainText('Reviewed');
+  await expect(saved).toContainText('Gate code is <east>. Please ring twice.');
+});
+
+test('Reception Inbox previews the attachment bound to a submitted form', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    const fileId = 'file:' + 'a'.repeat(32);
+    const revision = 'b'.repeat(64);
+    const fileText = 'Evidence for order R-440';
+    const record = { kind: 'intake_form', record_id: 'submitted-damage-report', endpoint_id: 'damage-report',
+      received_at: Date.now(), form_definition_id: 'damage-report', form_name: 'Damage report', outcome: 'pending', resolved: [] };
+    Object.assign(window, { __receptionFixture: async (method: string, args: unknown) => {
+      if (method === 'reception.inbox.list') return { result: { items: [{
+        hold_id: 'hold-intake-file', operation_id: 'intake.materialize', top_tier_kind: 'form_response',
+        source: { kind: 'intake_form', endpoint_id: 'damage-report', record_ref: 'submitted-damage-report' },
+        args: { body: 'Order number: R-440\nDetails: One side of the parcel was torn.' },
+        arg_schema: { fields: [] },
+        preview: { title: 'Damage report' }, proposed_action: 'Accept the form response', status: 'requires_review',
+        attachment: { file_id: fileId, filename: 'damage-report.txt', mime_type: 'text/plain',
+          size: fileText.length, scan_status: 'unscanned', selection_revision: revision },
+      }] } };
+      if (method === 'reception.record.list') return { result: { records: [record], truncated: false } };
+      if (method === 'reception.record.open') return { result: { record, form_name: record.form_name, visitor_email: null,
+        answers: [{ label: 'Order number', value: 'R-440' }],
+        attachment: { file_id: fileId, filename: 'damage-report.txt', selection_revision: revision } } };
+      if (method === 'data.file.attachments.preview') {
+        const requested = args as { record_id: string; selection_revision?: string };
+        if (requested.record_id !== fileId || requested.selection_revision !== revision) {
+          return { error: { code: 'resource_changed', message: 'The requested file differs from the submission.' } };
+        }
+        return { result: { record_id: fileId, filename: 'damage-report.txt', mime_type: 'text/plain',
+          selection_revision: revision, size_bytes: fileText.length, transient: false, can_download: false,
+          content: { kind: 'text', bytes_b64: btoa(fileText) } } };
+      }
+      return undefined;
+    } });
+  });
+  await page.goto(`${HARNESS_URL}?reception=pending#reception`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const row = page.locator(`[${RECEPTION_INBOX_ROW}="hold-intake-file"]`);
+  await row.press('Enter');
+  const preview = page.getByRole('button', { name: 'Preview attachment' });
+  await expect(page.getByText('damage-report.txt - text/plain', { exact: false })).toBeVisible();
+  await preview.focus();
+  await preview.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'File preview' });
+  await expect(dialog).toContainText('Evidence for order R-440');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(preview).toBeFocused();
+  await page.evaluate(() => window.__app.setHash('#reception/records'));
+  await page.getByRole('button', { name: 'Show details' }).click();
+  await expect(page.getByText('R-440', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Preview damage-report.txt' }).click();
+  await expect(dialog).toContainText('Evidence for order R-440');
+});
+
+test('Reception batch keeps outcomes after leaving the webclient and retries only the refused response', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const db = new Database(':memory:');
+  try {
+    const responses = createFormResponseStore(db);
+    const at = Date.now();
+    for (const id of ['alex', 'sam', 'jordan']) {
+      responses.accept({ submission_id: id, endpoint_id: 'service-intake',
+        form_definition_id: id === 'jordan' ? 'other' : 'service',
+        values: {}, definition_snapshot: { fields: [] }, visitor: { email: `${id}@example.test` }, submitted_at: at, accepted_at: at });
+    }
+    const recipes = createRecipeStore('/nonexistent');
+    const recipe: RecipeDefinition = {
+      recipe_id: 'review-service', version: 1, ttl: 60,
+      metadata: { name: 'Review service requests', description: 'Review requests', author: 'test', supported_platforms: ['test'] },
+      event_triggers: [{ on: FORM_RESPONSE_ON_SHORTHAND, where: { form_definition_id: 'service' } }],
+      variables: {}, prefetch_steps: [],
+      steps: [{ id: 'review', transform: 'template', template: 'Reviewed' }], output: { render: [{ type: 'text', source: 'step.review' }] },
+    };
+    recipes.register(recipe);
+    const executed: string[] = [];
+    const service = createFormResponseBatches({
+      db, responses, recipes, tokens: { get: id => id === 'browser-token' ? {
+        token_id: id, client_kind: 'webclient', metadata: { instance_id: 'browser' }, issued_at: at,
+        client_label: null, revoked_at: null, revocation_reason: null, last_used_at: null,
+      } : null }, auditLog: { get: async () => null }, canRun: () => true,
+      execute: async (input, start) => {
+        const id = (input.context.event as { payload: { record_id: string } }).payload.record_id;
+        executed.push(id);
+        if (id === 'sam' && executed.filter(value => value === 'sam').length === 1)
+          throw new RpcError('connection_required', 'Connect a service before running this response.', 409);
+        start(`${id}-run`);
+        return { recipe_id: recipe.recipe_id, recipe_hash: 'fixture', success: true, output: { render: [], sidebar: [] },
+          steps: [], errors: [], duration_ms: 0 };
+      },
+    });
+    const handlers = makeFormResponseHandlers({ store: responses, batches: service })!.handlers;
+    const client = { ws: null, realm: 'fixture', instance_id: 'browser', connected_at: at, display_name: 'Browser',
+      client_kind: 'webclient', client_token_id: 'browser-token' } satisfies WsClient;
+    await page.exposeFunction('__responseBatchRpc', async (method: string, args: unknown) => {
+      if (!Object.hasOwn(handlers, method)) return undefined;
+      const handle = handlers[method as keyof typeof handlers] as (args: never, client: WsClient) => Promise<unknown>;
+      try { return { result: await handle(args as never, client) }; }
+      catch (error) {
+        if (error instanceof RpcError) return { error: { code: error.code, message: error.message } };
+        throw error;
+      }
+    });
+    await page.addInitScript(() => {
+      Object.assign(window, { __receptionFixture: (method: string, args: unknown) => window.__responseBatchRpc(method, args) });
+    });
+    const openResponses = async () => {
+      await page.goto(`${HARNESS_URL}?journey=verification#reception/records`);
+      await page.waitForFunction(() => window.__app?.ready === true);
+      await page.locator('[data-recued-reception-records-lens="responses"]').click();
+    };
+    await openResponses();
+    await page.getByRole('button', { name: 'Select responses' }).click();
+    await page.getByRole('checkbox', { name: 'Select alex@example.test' }).check();
+    await expect(page.getByRole('checkbox', { name: 'Select jordan@example.test' })).toBeDisabled();
+    await page.getByRole('checkbox', { name: 'Select sam@example.test' }).check();
+    await page.getByRole('button', { name: 'Review batch (2)' }).click();
+    await expect(page.getByRole('combobox', { name: 'Recipe', exact: true })).toHaveValue(recipe.recipe_id);
+    await page.getByRole('button', { name: 'Run batch', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Batch progress' })).toBeFocused();
+    await page.goto('about:blank');
+    await service.tick();
+    await service.tick();
+    await openResponses();
+    await page.getByRole('button', { name: 'Recent batches' }).click();
+    const progress = page.getByRole('region', { name: 'Response batch progress' });
+    const alex = progress.getByRole('listitem').filter({ hasText: 'alex@example.test' });
+    const sam = progress.getByRole('listitem').filter({ hasText: 'sam@example.test' });
+    await expect(alex).toContainText('Completed');
+    await expect(alex.getByRole('link', { name: 'View run' })).toHaveAttribute('href', '#logs/alex-run');
+    await expect(sam).toContainText('Could not start');
+    await sam.getByRole('button', { name: 'Retry response' }).click();
+    await expect(sam).toContainText('Queued');
+    await service.tick();
+    await expect(sam).toContainText('Completed');
+    expect(executed).toEqual(['alex', 'sam', 'sam']);
+  } finally { db.close(); }
+});
+
 test('Reception distinguishes its section navigation from the app drawer', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?reception=pending`);
   await page.waitForFunction(() => window.__app?.ready === true);
@@ -27,7 +236,7 @@ test('Reception distinguishes its section navigation from the app drawer', async
 
   const route = page.locator('[data-recued-reception-route]');
   await expect(route.getByRole('heading', {
-    name: 'Reception Inbox',
+    name: 'Inbox',
     level: 2,
   })).toBeVisible();
   await expect(route.getByRole('heading', {
@@ -45,6 +254,7 @@ test('Reception distinguishes its section navigation from the app drawer', async
   await expect(sections).toHaveCount(1);
   await expect(sections.getByRole('link')).toHaveText([
     'Inbox',
+    'Replies due',
     'Customer work',
     'Records',
     'Manage',
@@ -87,9 +297,6 @@ test('Reception contains long inbox identities across list and detail', async ({
     '[data-recued-reception-inbox-detail-heading="hold-reception-1"]',
   );
   await expect(row.locator('.reception-inbox-row-title')).toHaveText(longTitle);
-  await expect(heading).toHaveText(longTitle);
-  await expect(row).toHaveAttribute('aria-selected', 'true');
-
   const owners = route.locator(
     ':scope, [data-recued-reception-route-content], '
       + '.reception-inbox-shell, '
@@ -101,12 +308,14 @@ test('Reception contains long inbox identities across list and detail', async ({
       + '.reception-inbox-toolbar, .reception-inbox-chip, '
       + '.reception-inbox-form, .reception-inbox-field',
   );
-  expect(await owners.evaluateAll((elements) => elements.every(
+  const hasNoOverflow = () => owners.evaluateAll((elements) => elements.every(
     (element) => element.scrollWidth <= element.clientWidth + 1,
-  ))).toBe(true);
-  expect(await page.evaluate(
+  ));
+  const fitsViewport = () => page.evaluate(
     () => document.documentElement.scrollWidth <= window.innerWidth,
-  )).toBe(true);
+  );
+  expect(await hasNoOverflow()).toBe(true);
+  expect(await fitsViewport()).toBe(true);
 
   const tabs = route.locator(
     '[data-recued-reception-route-tabs] .reception-route-tab',
@@ -115,6 +324,12 @@ test('Reception contains long inbox identities across list and detail', async ({
   const active=rail.locator('[aria-current=page]');await expect(active).toBeInViewport();
   for(const tab of await tabs.all()){await tab.focus();const box=await tab.boundingBox();expect(box!.x).toBeGreaterThanOrEqual(0);expect(box!.x+box!.width).toBeLessThanOrEqual(280);}
 
+  await row.press('Enter');
+  await expect(heading).toBeVisible();
+  await expect(heading).toHaveText(longTitle);
+  await expect(row).toHaveAttribute('aria-selected', 'true');
+  expect(await hasNoOverflow()).toBe(true);
+  expect(await fitsViewport()).toBe(true);
 });
 
 test('Reception recovers destination inventory without losing query ownership', async ({ page }) => {
@@ -126,6 +341,7 @@ test('Reception recovers destination inventory without losing query ownership', 
     + '#reception',
   );
   await page.waitForFunction(() => window.__app?.ready === true);
+  await page.locator(`[${RECEPTION_INBOX_ROW}="hold-reception-1"]`).press('Enter');
 
   const picker = page.getByRole('combobox', { name: 'Destination' });
   await expect(picker).toBeVisible();
@@ -226,6 +442,8 @@ test('Reception preserves an unsaved decision draft through refresh', async ({ p
 
   const title = page.getByLabel('Title', { exact: true });
   const reason = page.getByLabel('Why you are saying no', { exact: true });
+  await page.locator(`[${RECEPTION_INBOX_ROW}="hold-reception-1"]`).press('Enter');
+  await page.locator('summary').filter({ hasText: 'Add a rejection reason' }).click();
   await expect(title).toBeVisible();
   await expect(reason).toBeVisible();
   await title.fill('Follow up with Morgan after review');
@@ -592,7 +810,7 @@ test('Reception Responses moves focus into detail and back to its row', async ({
   await expect(heading).toHaveText('visitor-0@example.test');
   await expect(heading).toBeFocused();
   const detailActions = detail.locator('button, a[href]');
-  await expect(detailActions).toHaveCount(3);
+  await expect(detail.getByRole('button', { name: 'Corrections', exact: true })).toBeVisible();
   const detailActionHeights = await detailActions.evaluateAll((nodes) =>
     nodes.map((node) => node.getBoundingClientRect().height)
   );
@@ -792,6 +1010,7 @@ test('Reception Responses keeps list Retry focused and single-flight', async ({ 
   const readsBefore = await page.evaluate(
     () => window.__app.rpcCallCount('form_response.list'),
   );
+  await page.evaluate(() => window.__app.holdRpcResponses?.('form_response.list'));
   await page.evaluate((retryAttr) => {
     document.querySelector<HTMLElement>(`[${retryAttr}]`)?.click();
     document.querySelector<HTMLElement>(`[${retryAttr}]`)?.click();
@@ -805,6 +1024,7 @@ test('Reception Responses keeps list Retry focused and single-flight', async ({ 
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('form_response.list')),
   ).toBe(readsBefore + 1);
+  await expect.poll(() => page.evaluate(() => window.__app.releaseRpcResponses?.('form_response.list'))).toBe(1);
 
   await expect(error).toHaveCount(0);
   await expect(page.getByRole('heading', {
@@ -829,9 +1049,11 @@ test('Reception Responses returns a failed list Retry to its alert action', asyn
 
   const retry = page.locator(`[${RECEPTION_RESPONSES_RETRY}]`);
   await expect(retry).toHaveText('Retry');
+  await page.evaluate(() => window.__app.holdRpcResponses?.('form_response.list'));
   await retry.focus();
   await page.keyboard.press('Enter');
   await expect(retry).toHaveText('Retrying…');
+  await expect.poll(() => page.evaluate(() => window.__app.releaseRpcResponses?.('form_response.list'))).toBe(1);
 
   await expect(retry).toHaveText('Retry');
   await expect(retry).toBeFocused();
@@ -862,6 +1084,7 @@ test('Reception Responses keeps detail Retry focused and single-flight', async (
   const readsBefore = await page.evaluate(
     () => window.__app.rpcCallCount('form_response.get'),
   );
+  await page.evaluate(() => window.__app.holdRpcResponses?.('form_response.get'));
   await page.evaluate((retryAttr) => {
     document.querySelector<HTMLElement>(`[${retryAttr}]`)?.click();
     document.querySelector<HTMLElement>(`[${retryAttr}]`)?.click();
@@ -875,6 +1098,7 @@ test('Reception Responses keeps detail Retry focused and single-flight', async (
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('form_response.get')),
   ).toBe(readsBefore + 1);
+  await expect.poll(() => page.evaluate(() => window.__app.releaseRpcResponses?.('form_response.get'))).toBe(1);
 
   const heading = page.locator(
     '[data-recued-reception-response-detail="submission-0"]',
@@ -900,9 +1124,11 @@ test('Reception Responses returns a failed detail Retry to its alert action', as
 
   const retry = page.locator(`[${RECEPTION_RESPONSE_DETAIL_RETRY}]`);
   await expect(retry).toHaveText('Retry');
+  await page.evaluate(() => window.__app.holdRpcResponses?.('form_response.get'));
   await retry.focus();
   await page.keyboard.press('Enter');
   await expect(retry).toHaveText('Retrying…');
+  await expect.poll(() => page.evaluate(() => window.__app.releaseRpcResponses?.('form_response.get'))).toBe(1);
 
   await expect(retry).toHaveText('Retry');
   await expect(retry).toBeFocused();

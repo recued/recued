@@ -108,6 +108,7 @@ export const mcpPackBadge = (status: McpPackStatusView): McpPackBadge => {
         tone: 'ok',
         label: 'Up to date',
         detail: 'The pack matches the tools this server published at the last probe.',
+        action: 'review',
       };
     case 'drifted': {
       const parts: string[] = [];

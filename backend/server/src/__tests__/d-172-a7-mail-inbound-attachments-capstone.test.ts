@@ -167,8 +167,6 @@ const newHarness = (scanMessages: CanonicalMessage[]): Harness => {
   const stub = makeStubProvider(scanMessages);
   const config: MailCollectionConfig = {
     backfill_days: 30,
-    retention_days: 365,
-    quota_bytes: BIG_QUOTA,
   };
   const attachDeps = { annotationDeps: { store } as AnnotationRpcDeps, registry };
   const collection = createMailCollection({

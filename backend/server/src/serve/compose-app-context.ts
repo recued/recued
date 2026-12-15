@@ -230,6 +230,7 @@ import {
   type SourceDependencyEntityStore,
 } from '../storage/source-dependency-entity-store.js';
 import { createFileViewResolverFromRegistry } from '../file-view-resolver.js';
+import { createCloudFileSelections } from '../cloud-file-attachments.js';
 import {
   createFileMetaStore,
   ensureFileMetaSchema,
@@ -397,9 +398,16 @@ export interface AppContext extends LlmSubstrate {
   bindMailboxIncarnation?: (read: MailboxIncarnation) => void;
   /** D-408 — whether a mailbox can take a copy of a draft, for the line under a reply draft on Telegram or Slack. */
   bindMailboxTakesDrafts?: (read: (slug: string) => boolean) => void;
+  /** D-410 slice 3 — the AI automation service, composed with the chat's mail work in the listeners: bound there, read
+   *  by the chat's held continuations and the executor's `core.mail.hand-to-ai-automation` step. */
+  bindAiAutomation?: (service: import('../ai-automation/ai-automation-service.js').AiAutomationService) => void;
+  getAiAutomation?: () => import('../ai-automation/ai-automation-service.js').AiAutomationService | undefined;
   /** D-315 §4.3 — one model call through the chat's privacy layer, for the
    *  mail facts' AI pass and Draft with AI. Undefined without the chat substrate. */
   privateAiCall: ExecuteChatAiCall | undefined;
+  /** D-410 slice 4a — the same call on a copy of one chat session's aliases (an AI automation's pass over its turn's
+   *  reply); undefined without the chat substrate, and for a session with none in this process. */
+  privateAiCallForSession?: ((session_id: string) => ExecuteChatAiCall | undefined) | undefined;
   executionCaseLifecycle: ExecutionCaseLifecycle | undefined;
   /** D-219 slice 9c — boot hand-off for the owner-facing execution-case offer.
    *  The notification block is composed in the EXECUTION context, after this
@@ -523,6 +531,7 @@ export interface AppContext extends LlmSubstrate {
    *  connection-Source writes then refuse with
    *  `SOURCE_NOT_WRITE_CAPABLE` (the pre-executor posture). */
   workEntityWriteExecutorRef: { current: WorkEntitySourceWriteExecutor | null };
+  getWorkEntityTargetedReadDeps: () => WorkEntityTargetedReadDeps | undefined;
   composeWorkEntityWriteExecutor: ((fetchDeps: SourceMirrorFetchDeps) => void) | undefined;
   /** D-192 — connection row → its bound catalog manifest's
    *  `work_entity_sources` declarations. The boot wire + write executor
@@ -689,6 +698,15 @@ export const composeAppContext = (
       byteResolvers: remoteByteResolversMemo,
       admitRemoteFetch,
     };
+  };
+  let cloudFileSelections: ReturnType<typeof createCloudFileSelections> | undefined;
+  const selectConnectedPdf = (record_id: string) => {
+    const remote = getRemoteFileReadDeps();
+    if (!db || !workEntityStore || !connectionStoreRef || !remote || remote.admitRemoteFetch?.() === false) return undefined;
+    cloudFileSelections ??= createCloudFileSelections({
+      db, connections: connectionStoreRef, sources: workEntityStore,
+    }, getRemoteFileReadDeps);
+    return cloudFileSelections.get({ record_id });
   };
   let workEntitySourceMirrorRef: WorkEntitySourceMirrorStore | undefined;
   let workEntitySourceSyncStateRef: WorkEntitySourceSyncStateStore | undefined;
@@ -937,6 +955,8 @@ export const composeAppContext = (
   let resolveLinkedMailThreads: ResolveLinkedMailThreads | undefined;
   let mailboxIncarnation: MailboxIncarnation | undefined;
   let mailboxTakesDrafts: ((slug: string) => boolean) | undefined;
+  // D-410 slice 3 — bound by the listeners (`bindAiAutomation`).
+  let aiAutomationRef: import('../ai-automation/ai-automation-service.js').AiAutomationService | undefined;
   if (db) {
     chatBundle = composeChatOrchestrator({
       db,
@@ -986,7 +1006,7 @@ export const composeAppContext = (
       // counter, so `isOverBudget` finally sees the largest consumer. Optional
       // chaining: a db-less or locked manager simply does not count, exactly as
       // the recipe executor's own wiring behaves.
-      addOwnerTokenUsage: (tokens) => { llmSubstrate.llmManager?.addUsage(tokens); },
+      addOwnerTokenUsage: (tokens, kind) => { llmSubstrate.llmManager?.addUsage(tokens, kind ? { kind } : undefined); },
       llmQuota,
       llmAdapterRegistry,
       emptyTabProbe,
@@ -995,6 +1015,7 @@ export const composeAppContext = (
       sharedStore: sharedStoreRef,
       getContactStore: () => contactStoreRef,
       getCollectionRegistry: () => chatLateBound.getCollectionRegistry(),
+      selectConnectedPdf,
       getEnrichmentStore: () => enrichmentStoreRef,
       // D-198 Slice 4 — the memory.write target + memory.search union source +
       // the redaction store so recall omits "forgotten" rows.
@@ -1034,6 +1055,8 @@ export const composeAppContext = (
       getExecutorConfig: () => chatLateBound.getExecutorConfig(),
       getExecuteDeps: () => chatLateBound.getExecuteDeps(),
       getScheduleDeps: () => chatLateBound.getScheduleDeps(),
+      // D-410 slice 3 — bound by the listeners once the mail work composes (`bindAiAutomation`).
+      getAiAutomation: () => aiAutomationRef,
       // D-177 rule 5 (5.c) — late-bound: contractStoreRef is created below.
       getContractStore: () => contractStoreRef,
       // D-192 read resolution — work.search / work.read. Both refs are
@@ -1877,7 +1900,10 @@ export const composeAppContext = (
     ...(chatBundle ? { bindLinkedMailThreads: (resolve: ResolveLinkedMailThreads) => { resolveLinkedMailThreads = resolve; } } : {}),
     ...(chatBundle ? { bindMailboxIncarnation: (read: MailboxIncarnation) => { mailboxIncarnation = read; } } : {}),
     ...(chatBundle ? { bindMailboxTakesDrafts: (read: (slug: string) => boolean) => { mailboxTakesDrafts = read; } } : {}),
+    bindAiAutomation: (service: import('../ai-automation/ai-automation-service.js').AiAutomationService) => { aiAutomationRef = service; },
+    getAiAutomation: () => aiAutomationRef,
     privateAiCall: chatBundle?.privateAiCall,
+    privateAiCallForSession: chatBundle?.privateAiCallForSession,
     executionCaseLifecycle: chatBundle?.executionCaseLifecycle,
     publishExecutionCaseOfferNotifier:
       chatBundle?.publishExecutionCaseOfferNotifier,
@@ -1916,6 +1942,7 @@ export const composeAppContext = (
     workEntityEdgeStoreRef,
     workEntitySourceDependencyStoreRef,
     workEntityWriteExecutorRef,
+    getWorkEntityTargetedReadDeps: () => workEntityTargetedReadDepsRef.current ?? undefined,
     commitmentEvidenceRuntimeRef,
     resolveCommitmentEvidenceCounterparty,
     composeWorkEntityWriteExecutor,

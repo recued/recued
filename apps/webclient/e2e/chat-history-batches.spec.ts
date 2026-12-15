@@ -49,8 +49,9 @@ for (const width of [1440, 390]) test(`Load more appends bounded batches and kee
     await boot(page, 'Keep this draft'); expect(requests[0]).toEqual({ limit: 50 });
     const firstIds = await rows(page).evaluateAll(nodes => nodes.map(row => row.getAttribute('data-recued-chat-route-session-row')));
     await more(page).scrollIntoViewIfNeeded();
-    const scroller = page.locator('[data-recued-chat-route-session-list]');
+    const scroller = page.locator('.chat-history-browse');
     const top = await scroller.evaluate(el => el.scrollTop);
+    expect(top).toBeGreaterThan(0);
     await more(page).click(); await expect(more(page)).toHaveAttribute('aria-disabled', 'true');
     await more(page).dispatchEvent('click'); await expect.poll(() => requests.filter(r => r.before).length).toBe(1);
     release(); await expect(rows(page)).toHaveCount(100);
@@ -123,7 +124,7 @@ test('one filtered refresh retains three loaded batches, focus and the parked dr
     await more(page).click(); await expect(rows(page)).toHaveCount(100);
     await more(page).click(); await expect(rows(page)).toHaveCount(150);
     await search(page).focus();
-    const scroller = page.locator('[data-recued-chat-route-session-list]');
+    const scroller = page.locator('.chat-history-browse');
     await scroller.evaluate(el => { el.scrollTop = 500; });
     const top = await scroller.evaluate(el => el.scrollTop);
     requests.length = 0; completed.length = 0; statusReads = 0;

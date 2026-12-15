@@ -3,6 +3,44 @@ import { isAssetDate } from './assets.js';
 import { zonedWallClockToEpochMs } from './zoned-wall-clock.js';
 import type { SituationBasis, SituationPlace, SituationRef, SituationWindow } from './situation.js';
 
+export const CONTACT_INTERACTION_EVENT = 'contact_interaction';
+export const CONTACT_INTERACTION_SUMMARY_LIMIT = 500;
+export type ContactInteractionKind = 'phone_call' | 'in_person_visit';
+
+export const isContactInteractionKind = (kind: unknown): kind is ContactInteractionKind =>
+  kind === 'phone_call' || kind === 'in_person_visit';
+
+export const contactInteractionLabel = (kind: ContactInteractionKind): string =>
+  kind === 'phone_call' ? 'Phone call' : 'In-person visit';
+
+export interface ContactInteractionDetails {
+  kind: ContactInteractionKind;
+  occurred_at: number;
+  summary: string;
+}
+
+export interface ContactInteraction extends ContactInteractionDetails {
+  episode_id: string;
+  updated_at: number;
+}
+
+export type ContactInteractionChange = { contact_id: string; episode_id: string } & (
+  | { action: 'contact_interaction.save'; interaction: ContactInteractionDetails; expected_updated_at?: number }
+  | { action: 'contact_interaction.remove'; expected_updated_at: number }
+);
+
+export const readContactInteraction = (
+  entry: import('./mcp.js').TimelineEntry,
+): ContactInteraction | undefined => {
+  if (entry.source !== 'episode' || entry.kind !== CONTACT_INTERACTION_EVENT || !entry.payload || typeof entry.payload !== 'object') return;
+  const { episode_id, updated_at, kind, occurred_at, summary } = entry.payload as Partial<ContactInteraction>;
+  if (typeof episode_id === 'string' && typeof updated_at === 'number' && Number.isSafeInteger(updated_at)
+    && isContactInteractionKind(kind) && typeof occurred_at === 'number' && Number.isSafeInteger(occurred_at)
+    && Math.abs(occurred_at) <= 8.64e15 && typeof summary === 'string') {
+    return { episode_id, updated_at, kind, occurred_at, summary };
+  }
+};
+
 export interface Episode {
   id: string;
   title: string;
@@ -14,6 +52,8 @@ export interface Episode {
   basis: SituationBasis;
   class_id?: string;
   notes?: string;
+  /** An interaction the owner recorded from Contacts. */
+  contact_interaction?: ContactInteractionKind;
   occasion_id?: string;
   /** Versioned assembly rule, so an owner correction scores that rule. */
   assembly_rule?: 'owner_record.v1' | 'plan_trace.v1' | 'trace_only.v1';
@@ -24,6 +64,18 @@ export interface Episode {
    *  for the day. A skipped record says what did not happen, so a reader that means "what
    *  you did" leaves it out, and the owner's own lists mark it. Absent on every other episode. */
   outcome?: 'done' | 'skipped';
+  /** 2026-12-06 (D-342 §36; the owner: "so how should a refusal be part of it, recorded and shown as it? (along with
+   *  reason if have)") — on a skipped closing record: the owner said no to it, a suggestion they turned down, rather than
+   *  something they meant to do and did not. Only with `outcome: 'skipped'`, so every reader that counts what was done
+   *  leaves it out as it leaves a skip out. */
+  declined?: true;
+  /** 2026-12-06 (D-342 §36) — why, in the owner's own words, when they said ("no time today", "I hated it, too dry"). */
+  reason?: string;
+  /** 2026-12-08 (D-342 §51; the owner: "is the dated pause just like a bad day or dont feel like doing on closing just more
+   *  specific so it can ride along with those?", then "go with the chat slice and dated pause") — on a no to a pursuit: the
+   *  first day it may come up again, YYYY-MM-DD, when the owner said not until then ("no piano until January"). Until then
+   *  it gets no step, evening question or milestone idea; a session of it after the no, or the no deleted, ends it. */
+  until?: string;
   created_at: number;
   updated_at: number;
 }

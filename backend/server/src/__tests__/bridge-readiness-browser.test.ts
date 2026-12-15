@@ -25,6 +25,12 @@ describe('Bridge readiness in real Chrome', () => {
         held.set(address.pathname.slice('/asset/'.length), res);
         return;
       }
+      if (address.pathname === '/map.svg') {
+        res.writeHead(200, { 'content-type': 'image/svg+xml' }).end(
+          '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><title>Ready</title>'
+          + '<text x="10" y="20">Available now</text><image href="/asset/map" width="30" height="30" y="35"/></svg>');
+        return;
+      }
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end(HTML + (address.searchParams.has('slow') ? `<img src="/asset/${address.searchParams.get('slow')}">` : ''));
     });
@@ -50,23 +56,27 @@ describe('Bridge readiness in real Chrome', () => {
     return result;
   };
 
-  it('opens and inspects an interactive document while its image is still pending, then refreshes after load', async () => {
+  it.each([
+    { format: 'HTML', path: '/?slow=dom', image: 'dom' },
+    { format: 'SVG', path: '/map.svg', image: 'map' },
+  ])('opens and inspects an interactive $format document while its image is pending, then refreshes after load', async ({ path, image }) => {
+    const url = base + path;
     try {
-      const opened = await send('open_tab', { url: `${base}/?slow=dom`, dom_ready: true }, ['page', 'url', 'title', 'loading']);
+      const opened = await send('open_tab', { url, dom_ready: true }, ['page', 'url', 'title', 'loading']);
       expect(opened.error).toBeUndefined();
-      expect(opened).toMatchObject({ status: 'ok', outputs: { loading: true } });
-      expect(held.has('dom')).toBe(true);
+      expect(opened).toMatchObject({ status: 'ok', outputs: { url, loading: true } });
+      expect(held.has(image)).toBe(true);
       const page = opened.outputs!.page;
       const partial = await send('inspect', { page, dom_ready: true }, ['page', 'url', 'title', 'html', 'truncated', 'loading']);
       expect(partial).toMatchObject({ status: 'ok', outputs: { page, loading: true } });
       expect(partial.outputs!.html).toContain('Available now');
-      release('dom');
-      const tab = fixture.browser.pages().find(p => p.url() === `${base}/?slow=dom`)!;
+      release(image);
+      const tab = fixture.browser.pages().find(p => p.url() === url)!;
       await tab.waitForLoadState('load');
       const loaded = await send('reread', { page, dom_ready: true }, ['page', 'url', 'title', 'html', 'truncated', 'loading']);
       expect(loaded).toMatchObject({ status: 'ok', outputs: { page } });
       expect(loaded.outputs!.loading).toBe(false);
-    } finally { release('dom'); }
+    } finally { release(image); }
   }, 90_000);
 
   it('retains full-load behavior when the server omits the readiness arguments', async () => {

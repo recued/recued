@@ -20,7 +20,7 @@ export const adoptRecipe = (
 
 /** JSON with every object's keys in order: a field the adoption adds comes
  *  last, where the recipe that had it keeps it in its place. */
-const canonicalJson = (value: unknown): string => {
+export const canonicalJson = (value: unknown): string => {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value !== null && typeof value === 'object') {
     const record = value as Record<string, unknown>;

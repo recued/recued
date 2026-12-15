@@ -6,7 +6,10 @@ import {
   type CallerPreapprovalPanelCallers,
   type CallerPreapprovalPanelMount,
 } from './caller-preapproval-panel.js';
-import type { Conn, ServerRpcRegistry } from '@recued/contracts';
+import type {
+  AiAutomationLearnedEnd, AiAutomationLearnedEndRequest, AiAutomationLearnedList, AiAutomationLearnedRequest, Conn,
+  ServerRpcRegistry,
+} from '@recued/contracts';
 /** Top-level Contracts route: Built-in / Customer / Others inventories, with a
  *  tabbed detail view for one editable contract at a time.
  *
@@ -94,6 +97,12 @@ import {
   type ChainRulesPanelCallers,
   type ChainRulesPanelMount,
 } from './chain-rules-panel.js';
+// D-410 slice 7, part 3 — what the owner's AI automations have learned, beside the chains' rules.
+import {
+  AI_AUTOMATION_LEARNED_STYLES,
+  mountAiAutomationLearnedPanel,
+  type AiAutomationLearnedPanel,
+} from '../automation/ai-automation-learned.js';
 import {
   mountScopedGrantPanel,
   type ScopedGrantPanelMount,
@@ -500,9 +509,11 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
 }
 [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-header {
   display: flex;
-  align-items: baseline;
-  gap: 12px;
-  margin-bottom: 14px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 10px;
 }
 [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-title {
   margin: 0;
@@ -541,23 +552,25 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
   color: var(--muted);
   line-height: 1.45;
 }
-[${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-intro {
-  max-width: 68ch;
-  margin: -4px 0 20px;
-}
 [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-inventory-section {
   margin: 0 0 24px;
 }
-[${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-toolbar { display: contents; }
+[${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-inventory-section > .contracts-section-copy {
+  margin: 0 0 10px;
+}
 [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
-  margin: 0 0 18px;
+  margin: 0 0 12px;
   border-bottom: 1px solid var(--border);
 }
 [${CONTRACTS_ROUTE_LIST_TAB_ATTR}] {
-  display: inline-block;
-  padding: 9px 13px;
+  box-sizing: border-box;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
   border-bottom: 2px solid transparent;
   color: var(--muted);
   font-size: 13px;
@@ -570,10 +583,19 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
 }
 [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-section-head {
   display: flex;
-  align-items: baseline;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 8px;
+  gap: 6px 12px;
+  margin-bottom: 4px;
+}
+[${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-section-head > .contracts-seller-link {
+  box-sizing: border-box;
+  min-height: 44px;
+  border: 1px solid var(--border);
+  border-radius: var(--wc-radius, 9px);
+  padding-inline: 12px;
+  font-weight: 600;
 }
 [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-section-title {
   margin: 0;
@@ -597,8 +619,8 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
 /* ── LIST ───────────────────────────────────────────────────────── */
 [${CONTRACTS_ROUTE_LIST_ATTR}] {
   display: grid;
-  gap: 8px;
-  margin: 6px 0;
+  gap: 6px;
+  margin: 6px 0 0;
   padding: 0;
   list-style: none;
 }
@@ -608,13 +630,15 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
 }
 [${CONTRACTS_ROUTE_ROW_ATTR}] {
   box-sizing: border-box;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   width: 100%;
   min-width: 0;
+  min-height: 48px;
   max-width: 100%;
   align-items: center;
-  gap: 10px;
-  padding: 12px 14px;
+  gap: 3px 8px;
+  padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface-subtle);
@@ -629,20 +653,32 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
   border-color: var(--accent);
 }
 [${CONTRACTS_ROUTE_ROW_ATTR}] .contracts-row-name {
-  min-width: 0;
-  max-width: 100%;
-  flex: 1 1 180px;
+  grid-area: 1 / 1;
   font-size: 14px;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
+[${CONTRACTS_ROUTE_ROW_ATTR}] > [${CONTRACTS_ROUTE_PILL_ATTR}] {
+  grid-area: 1 / 2;
+  justify-self: end;
+}
+[${CONTRACTS_ROUTE_ROW_ATTR}] > [${CONTRACTS_ROUTE_BADGE_ATTR}] {
+  display: none;
+}
+[${CONTRACTS_ROUTE_ROW_ATTR}] > [${CONTRACTS_ROUTE_BADGE_ATTR}][data-kind="door"] {
+  display: inline-block;
+  grid-area: 2 / 2;
+  justify-self: end;
+}
 [${CONTRACTS_ROUTE_ROW_ATTR}] .contracts-row-meta {
-  min-width: 0;
-  max-width: 100%;
-  margin-left: auto;
+  grid-column: 1 / -1;
+  grid-row: 2;
   font-size: 12px;
   color: var(--muted);
   overflow-wrap: anywhere;
+}
+[${CONTRACTS_ROUTE_ROW_ATTR}]:has(> [${CONTRACTS_ROUTE_BADGE_ATTR}][data-kind="door"]) .contracts-row-meta {
+  grid-column: 1;
 }
 [${CONTRACTS_ROUTE_ANONYMOUS_ATTR}] {
   cursor: pointer;
@@ -689,20 +725,22 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
 /* ── contract inventory paging ────────────────────────────────────── */
 [${CONTRACTS_ROUTE_PAGER_ATTR}] {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
-  margin-top: 10px;
+  gap: 4px 8px;
+  min-height: 44px;
 }
 [${CONTRACTS_ROUTE_PAGE_STATUS_ATTR}] {
-  margin-right: auto;
+  flex: 1 1 12ch;
   font-size: 12px;
   color: var(--muted);
 }
 [${CONTRACTS_ROUTE_PAGE_PREVIOUS_ATTR}],
 [${CONTRACTS_ROUTE_PAGE_NEXT_ATTR}] {
   box-sizing: border-box;
-  min-height: 36px;
+  min-height: 44px;
+  min-width: 44px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -724,40 +762,10 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
 
 [${CONTRACTS_PREVIEW_ATTR}], [${CONTRACTS_PINNED_SELF_ATTR}]:empty { display: none; }
 @media ${CONTRACTS_PREVIEW_MEDIA} {
-  [${CONTRACTS_ROUTE_LIST_PANEL_ATTR}]:is([data-tab="customer"], :has(> .contracts-list-workspace)) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    column-gap: 16px;
-  }
-  [${CONTRACTS_ROUTE_LIST_PANEL_ATTR}]:is([data-tab="customer"], :has(> .contracts-list-workspace)) > * { grid-column: 1 / -1; }
-  [${CONTRACTS_ROUTE_LIST_PANEL_ATTR}]:is([data-tab="customer"], :has(> .contracts-list-workspace))
-    > .contracts-section-title { grid-area: 1 / 1; }
-  [${CONTRACTS_ROUTE_LIST_PANEL_ATTR}]:is([data-tab="customer"], :has(> .contracts-list-workspace))
-    > .contracts-section-title + .contracts-section-copy { grid-area: 2 / 1; }
-  [${CONTRACTS_ROUTE_LIST_PANEL_ATTR}]:has(> .contracts-list-workspace)
-    > .contracts-new-wrap,
-  [${CONTRACTS_ROUTE_LIST_PANEL_ATTR}][data-tab="customer"] > .contracts-seller-link {
-    grid-area: 1 / 2 / 3 / 3;
-    align-self: center;
-    margin: 0;
-  }
-  [${CONTRACTS_ROUTE_LIST_PANEL_ATTR}][data-tab="customer"] > .contracts-seller-link {
-    border: 1px solid var(--border);
-    border-radius: var(--wc-radius, 9px);
-    padding-inline: 12px;
-    font-weight: 600;
-  }
-  [${CONTRACTS_ROUTE_LIST_PANEL_ATTR}][data-tab="customer"] > .contracts-seller-link + .contracts-section-copy {
-    margin-top: 12px;
-  }
-  [${CONTRACTS_ROUTE_LIST_PANEL_ATTR}][data-tab="customer"]
-    > [${CONTRACTS_ROUTE_PAGER_ATTR}]:has([${CONTRACTS_ROUTE_PAGE_PREVIOUS_ATTR}][disabled] + [${CONTRACTS_ROUTE_PAGE_NEXT_ATTR}][disabled]) {
-    display: none;
-  }
   [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-workspace {
     display: grid;
     grid-template-columns: minmax(300px, 38%) minmax(0, 1fr);
-    block-size: clamp(300px, calc(100dvh - 310px), 720px);
+    block-size: clamp(300px, calc(100dvh - 280px), 720px);
     gap: 16px;
     margin-top: 12px;
   }
@@ -781,10 +789,12 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
   [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-roster {
     display: grid;
     grid-area: 1 / 1;
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(0, 1fr);
   }
   .contracts-roster > .contracts-section-copy { padding: 12px; }
-  .contracts-roster:has(> [${CONTRACTS_PINNED_SELF_ATTR}]) { grid-template-rows: auto minmax(0, 1fr) auto; }
+  .contracts-roster:has(> [${CONTRACTS_PINNED_SELF_ATTR}]:not(:empty)) {
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
   [${CONTRACTS_PINNED_SELF_ATTR}] {
     list-style: none;
     margin: 0;
@@ -796,13 +806,13 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
     overflow: auto;
     overscroll-behavior: contain;
     scrollbar-gutter: stable;
-    gap: 4px;
+    gap: 2px;
     margin: 0;
-    padding: 6px;
+    padding: 4px;
   }
   .contracts-roster [${CONTRACTS_ROUTE_ROW_ATTR}] {
     min-height: 46px;
-    padding: 8px 12px;
+    padding: 4px 8px;
     border-color: transparent;
     background: var(--surface);
   }
@@ -815,22 +825,17 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
-  .contracts-roster :is(.contracts-row-meta, [${CONTRACTS_ROUTE_BADGE_ATTR}]) { display: none; }
-  .contracts-roster [${CONTRACTS_ROUTE_BADGE_ATTR}][data-kind="door"] {
-    display: inline-block;
-    flex-shrink: 0;
-  }
-  .contracts-roster .contracts-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .contracts-list-workspace [${CONTRACTS_ROUTE_PILL_ATTR}][data-state="active"] {
     color: var(--ok, var(--fg));
     background: var(--ok-soft, var(--surface-sunk));
     border: 1px solid var(--border);
   }
   .contracts-roster > [${CONTRACTS_ROUTE_PAGER_ATTR}] {
-    flex-wrap: wrap;
-    margin: 0;
-    border-top: 1px solid var(--border);
-    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    padding: 4px 8px;
+  }
+  .contracts-roster > [${CONTRACTS_ROUTE_PAGER_ATTR}] > button {
+    min-height: 36px;
   }
   [${CONTRACTS_PREVIEW_ATTR}] {
     display: grid;
@@ -1134,20 +1139,16 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
 
 /* ── New-contract flow ──────────────────────────────────────────── */
 [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-new-wrap {
-  box-sizing: border-box;
   display: grid;
-  width: 100%;
   min-width: 0;
   max-width: 100%;
-  gap: 10px;
-  margin: 4px 0 12px;
-}
-[${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-new-wrap:where(:has(> [${CONTRACTS_ROUTE_NEW_BUTTON_ATTR}][aria-expanded="true"]):not(:has(> [${CONTRACTS_ROUTE_NEW_FORM_ATTR}]))) {
-  margin-bottom: 10px;
+  gap: 8px;
 }
 [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-workspace > [${CONTRACTS_ROUTE_NEW_FORM_ATTR}] { margin-bottom: 12px; }
 [${CONTRACTS_ROUTE_NEW_BUTTON_ATTR}] {
+  box-sizing: border-box;
   justify-self: start;
+  min-height: 44px;
   appearance: none;
   border: 1px solid var(--accent);
   border-radius: 8px;
@@ -1355,16 +1356,6 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
 }
 
 @media (max-width: 720px) {
-  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-header {
-    display: grid;
-  }
-  [${CONTRACTS_ROUTE_ROW_ATTR}] {
-    flex-wrap: wrap;
-  }
-  [${CONTRACTS_ROUTE_ROW_ATTR}] .contracts-row-meta {
-    margin-left: 0;
-    flex-basis: 100%;
-  }
   [${CONTRACTS_ROUTE_CONNECT_HOST_ATTR}] .contracts-snippet-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1372,89 +1363,67 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
 `;
 
 const CONTRACTS_INVENTORY_WORKSPACE_STYLES = `
-[${CONTRACTS_ROUTE_RULES_ATTR}] {
-  margin-top: 24px;
-  padding: 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--wc-radius-lg, 10px);
-  background: var(--surface);
+[${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
 }
-[${CONTRACTS_ROUTE_RULES_ATTR}] > summary {
+[${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-actions:empty,
+[${CONTRACTS_ROUTE_HOST_ATTR}]:has([${CONTRACTS_ROUTE_RULES_ATTR}][open]) .contracts-list-actions,
+[${CONTRACTS_ROUTE_BODY_ATTR}]:has(> [${CONTRACTS_ROUTE_RULES_ATTR}][open]) > :not([${CONTRACTS_ROUTE_RULES_ATTR}]),
+[${CONTRACTS_ROUTE_RULES_ATTR}]:not([open]),
+[${CONTRACTS_ROUTE_RULES_ATTR}] > summary,
+[${CONTRACTS_ROUTE_HOST_ATTR}] [${CONTRACTS_GLOBAL_APPROVALS_ATTR}] .contracts-inventory-workspace-head {
+  display: none;
+}
+[${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-inventory-action:not([hidden]) {
+  box-sizing: border-box;
   min-height: 44px;
-  padding: 10px 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--wc-radius, 9px);
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
 }
-[${CONTRACTS_ROUTE_HOST_ATTR}] :is(.contracts-list-actions, .contracts-inventory-workspace-head) {
-  display: none;
+[${CONTRACTS_ROUTE_HOST_ATTR}] [${CONTRACTS_APPROVALS_OPEN_ATTR}] { display: none; }
+.contracts-inventory-action:hover:not(:disabled) { background: var(--surface-subtle); }
+.contracts-inventory-action:disabled { opacity: 0.6; cursor: default; }
+.contracts-inventory-action:focus-visible, .contracts-inventory-workspace-head h2:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
+[${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-inventory-workspace-head {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 4px 0 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg, var(--surface));
+}
+.contracts-inventory-workspace-head h2 { margin: 0; font-size: 17px; font-weight: 650; }
+[${CONTRACTS_ROUTE_RULES_ATTR}] > .contracts-section-copy { max-width: 78ch; margin: 12px 0 16px; }
 @media ${CONTRACTS_PREVIEW_MEDIA} {
-  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-toolbar:where(:has(> .contracts-list-actions > button:not([hidden]))) {
-    display: flex;
-    justify-content: space-between;
-    align-items: end;
-    gap: 16px;
-    margin-bottom: 18px;
-    border-bottom: 1px solid var(--border);
-  }
-  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-toolbar:where(:has(> .contracts-list-actions > button:not([hidden]))) > .contracts-list-tabs {
-    margin: 0;
-    border: 0;
-  }
-  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-actions:has(> button:not([hidden])) {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-bottom: 4px;
-  }
-  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-inventory-action:not([hidden]) {
+  [${CONTRACTS_ROUTE_HOST_ATTR}] [${CONTRACTS_APPROVALS_OPEN_ATTR}]:not([hidden]) {
     display: inline-flex;
     align-items: center;
-    min-height: 36px;
-    padding: 6px 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--wc-radius, 9px);
-    background: var(--surface);
-    color: var(--fg);
-    font: inherit;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
   }
-  .contracts-inventory-action:hover:not(:disabled) { background: var(--surface-subtle); }
-  .contracts-inventory-action:disabled { opacity: 0.6; cursor: default; }
-  .contracts-inventory-action:focus-visible, .contracts-inventory-workspace-head h2:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-  [${CONTRACTS_ROUTE_BODY_ATTR}]:has(> [${CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR}]) > :not([${CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR}]),
-  [${CONTRACTS_ROUTE_RULES_ATTR}]:not([open]),
-  [${CONTRACTS_ROUTE_RULES_ATTR}] > summary,
+  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-inventory-action:not([hidden]) { min-height: 36px; }
+  [${CONTRACTS_ROUTE_HOST_ATTR}]:has([${CONTRACTS_GLOBAL_APPROVALS_ATTR}][${CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR}]) .contracts-list-actions,
+  [${CONTRACTS_ROUTE_BODY_ATTR}]:has(> [${CONTRACTS_GLOBAL_APPROVALS_ATTR}][${CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR}]) > :not([${CONTRACTS_GLOBAL_APPROVALS_ATTR}]),
   [${CONTRACTS_GLOBAL_APPROVALS_ATTR}]:not([${CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR}]),
   [${CONTRACTS_GLOBAL_APPROVALS_ATTR}] [${CALLER_PREAPPROVAL_PANEL_ATTR}] > h2 { display: none; }
-  [${CONTRACTS_ROUTE_RULES_ATTR}] {
-    margin: 0;
-    padding: 0;
-    border: 0;
-    background: transparent;
-  }
-  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-inventory-workspace-head {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 1;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 4px 0 10px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg, var(--surface));
-  }
-  .contracts-inventory-workspace-head h2 { margin: 0; font-size: 17px; font-weight: 650; }
+  [${CONTRACTS_ROUTE_HOST_ATTR}] [${CONTRACTS_GLOBAL_APPROVALS_ATTR}] .contracts-inventory-workspace-head { display: flex; }
   [${CONTRACTS_GLOBAL_APPROVALS_ATTR}] [${CALLER_PREAPPROVAL_PANEL_ATTR}] { padding-block: 12px; }
   [${CONTRACTS_GLOBAL_APPROVALS_ATTR}] [${CALLER_PREAPPROVAL_PANEL_ATTR}] > .cpa-copy { max-width: 78ch; }
-  [${CONTRACTS_ROUTE_RULES_ATTR}] > .contracts-section-copy { max-width: 78ch; margin: 12px 0 16px; }
   [${CONTRACTS_ROUTE_RULES_ATTR}] .perm-layout:has([${PERMISSIONS_CREATE_FORM_ATTR}]) {
     display: grid;
     grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
@@ -1502,6 +1471,8 @@ export const CONTRACTS_ROUTE_STYLES = [
   // D-402 slice F4d — the recipes your chats and AI apps run without asking.
   CALLER_PREAPPROVAL_PANEL_STYLES,
   CHAIN_RULES_PANEL_STYLES,
+  // D-410 slice 7, part 3 — what the owner's AI automations have learned.
+  AI_AUTOMATION_LEARNED_STYLES,
   CONTRACT_GRANTS_PANEL_STYLES,
   CONTRACTS_ROUTE_CHROME_STYLES,
   // The list page mounts the rules editor and the Connect tab the key panel.
@@ -1581,6 +1552,12 @@ export interface BootstrapContractsRouteOptions {
   writeRules?: Omit<WriteRulesPanelCallers, 'listContracts'>;
   /** D-348 — the chains the owner's approvals teach: a request they repeat, and its rule. */
   chainRules?: ChainRulesPanelCallers;
+  /** D-410 slice 7, part 3 — what each AI automation has learned (`ai_automation.learned.list`), and End rule
+   *  (`.end`), listed beside the chains' rules (§17.1; ruling 24). Hidden while there are none. */
+  aiAutomationLearned?: {
+    readonly list: (request: AiAutomationLearnedRequest) => Promise<AiAutomationLearnedList>;
+    readonly end: (request: AiAutomationLearnedEndRequest) => Promise<AiAutomationLearnedEnd>;
+  };
   /** D-402 slice F4d (§7.9) — what your chats and AI apps run without asking, and ending it: listed on
    *  the list page, and on an AI app's page for that app. */
   callerPreapprovals?: CallerPreapprovalPanelCallers;
@@ -1936,6 +1913,7 @@ const appendBadgeAndPill = (
   doc: Document,
   host: HTMLElement,
   row: ContractRowVM,
+  showContractBadge = true,
 ): void => {
   const doorType = anonymousDoorType(row);
   const [badgeKind, badgeLabel] = row.is_self
@@ -1945,10 +1923,12 @@ const appendBadgeAndPill = (
       : doorType !== null
         ? ['door', DERIVED_DOOR_BADGES[doorType]]
         : ['contract', 'Contract'];
-  const badge = makeEl(doc, 'span', undefined, badgeLabel);
-  badge.setAttribute(CONTRACTS_ROUTE_BADGE_ATTR, '');
-  badge.setAttribute('data-kind', badgeKind);
-  host.appendChild(badge);
+  if (showContractBadge || badgeKind !== 'contract') {
+    const badge = makeEl(doc, 'span', undefined, badgeLabel);
+    badge.setAttribute(CONTRACTS_ROUTE_BADGE_ATTR, '');
+    badge.setAttribute('data-kind', badgeKind);
+    host.appendChild(badge);
+  }
   appendLifecyclePill(doc, host, row);
 };
 
@@ -2065,6 +2045,8 @@ export const bootstrapContractsRoute = (
   const heading = makeEl(doc, 'h1', 'contracts-title', 'Contracts');
   heading.setAttribute(CONTRACTS_ROUTE_HEADING_ATTR, '');
   header.appendChild(heading);
+  const inventoryActions = makeEl(doc, 'div', 'contracts-list-actions');
+  header.appendChild(inventoryActions);
   routeRoot.appendChild(header);
 
   const body = doc.createElement('div');
@@ -2104,7 +2086,6 @@ export const bootstrapContractsRoute = (
   let viewMode: ContractsViewMode = 'loading';
   let selectedContractId: string | null = null;
   let activeTab: string | null = null;
-  let inPageDetailParent: ContractsListTab | null = null;
   const view = doc.defaultView;
   const previewMedia = view?.matchMedia?.(CONTRACTS_PREVIEW_MEDIA);
   const canPreview = () => previewMedia?.matches === true;
@@ -2131,6 +2112,7 @@ export const bootstrapContractsRoute = (
   let scopedGrantPanel: ScopedGrantPanelMount | null = null;
   let writeRulesPanel: WriteRulesPanelMount | null = null;
   let chainRulesPanel: ChainRulesPanelMount | null = null;
+  let aiLearnedPanel: AiAutomationLearnedPanel | null = null;
   let callerPreapprovalPanel: CallerPreapprovalPanelMount | null = null;
   let appPreapprovalPanel: CallerPreapprovalPanelMount | null = null;
   let connectPanel: ContractKeyPanelMount | null = null;
@@ -2161,6 +2143,7 @@ export const bootstrapContractsRoute = (
     || scopedGrantPanel?.hasInFlightWork() === true
     || writeRulesPanel?.hasInFlightWork() === true
     || chainRulesPanel?.hasInFlightWork() === true
+    || aiLearnedPanel?.hasInFlightWork() === true
     || callerPreapprovalPanel?.pending() === true
     || appPreapprovalPanel?.pending() === true
     || connectPanel?.hasInFlightWork() === true
@@ -2183,6 +2166,7 @@ export const bootstrapContractsRoute = (
     }
     writeRulesPanel?.dispose(); writeRulesPanel = null;
     chainRulesPanel?.dispose(); chainRulesPanel = null;
+    aiLearnedPanel?.dispose(); aiLearnedPanel = null;
     callerPreapprovalPanel?.dispose(); callerPreapprovalPanel = null;
     appPreapprovalPanel?.dispose(); appPreapprovalPanel = null;
     if (connectPanel !== null) {
@@ -2194,7 +2178,8 @@ export const bootstrapContractsRoute = (
       detailGrantPanel.dispose();
       detailGrantPanel = null;
     }
-    while (body.firstChild !== null) body.removeChild(body.firstChild);
+    clearChildren(inventoryActions);
+    clearChildren(body);
   };
 
   const mountInventoryWorkspace = (options: {
@@ -2382,6 +2367,20 @@ export const bootstrapContractsRoute = (
       chainRulesPanel = mountChainRulesPanel({ host: section, document: doc, ...opts.chainRules });
       body.appendChild(section);
     }
+    // D-410 slice 7, part 3 — what the owner's AI automations have learned, each rule linking to its automation's page,
+    // with End rule. Dormant while there are none, as the rules above are.
+    if (opts.aiAutomationLearned !== undefined) {
+      aiLearnedPanel = mountAiAutomationLearnedPanel({
+        document: doc,
+        read: opts.aiAutomationLearned.list,
+        end: opts.aiAutomationLearned.end,
+        automationHref: (automation_id) => serializeShellRoute('automation', 'dishes', automation_id),
+        hideWhenEmpty: true,
+        headingLevel: 2,
+      });
+      aiLearnedPanel.host.setAttribute(CONTRACTS_ROUTE_PROPOSALS_ATTR, '');
+      body.appendChild(aiLearnedPanel.host);
+    }
   };
 
   // ── D-327 — the rules for every agreement (list view only) ──
@@ -2453,6 +2452,7 @@ export const bootstrapContractsRoute = (
   // (a wildcard `scope: {}` with NO grant rows + a default-deny door token).
   const mountNewContractAction = (
     parent: HTMLElement,
+    actions: HTMLElement,
     mintCaller: PermissionsMintContractCaller,
     workspace: HTMLElement | null,
   ): NewContractEditor => {
@@ -2708,7 +2708,7 @@ export const bootstrapContractsRoute = (
       void doSubmit();
     });
 
-    parent.appendChild(wrap);
+    actions.appendChild(wrap);
     return {
       pending: () => submitting,
       dismissForPreview: () => {
@@ -2740,35 +2740,30 @@ export const bootstrapContractsRoute = (
 
   const openListContract = (row: ContractRowVM): void => {
     if (listPageBusy || hasContractsInFlightWork()) return;
-    inPageDetailParent = activeListTab;
-    const address = contractDetailAddress(row.contract_id, activeListTab);
-    listReturn = null;
     closingDetail = false;
-    if (canPreview()) {
-      const roster = inventoryList();
-      const rosterScroll = roster ? readListScroll(roster) : undefined;
-      const key = Math.random().toString(36).slice(2);
-      const listHash = view?.location?.hash || contractsHistory.current().hash;
-      const pageScroll = readListScroll(opts.root);
-      const result = contractsHistory.navigate(address, { state: { recuedContractListVisit: key } });
-      listReturn = {
-        contractId: row.contract_id,
-        tab: activeListTab,
-        listHash,
-        key: result.committed && result.mode === 'push' ? key : null,
-        rosterScroll,
-        pageScroll,
-        rows,
-        cursor: currentListCursor,
-        previousCursors: previousListCursors,
-        nextCursor: nextListCursor,
-        total: totalContractsOnTab,
-        loadError: loadErrorMessage,
-      };
-      previewedContractId = row.contract_id;
-    } else {
-      contractsHistory.navigate(address);
-    }
+    const roster = canPreview() ? inventoryList() : null;
+    const rosterScroll = roster ? readListScroll(roster) : undefined;
+    const key = Math.random().toString(36).slice(2);
+    const listHash = view?.location?.hash || contractsHistory.current().hash;
+    const pageScroll = readListScroll(opts.root);
+    const result = contractsHistory.navigate(contractDetailAddress(row.contract_id, activeListTab), {
+      state: { recuedContractListVisit: key },
+    });
+    listReturn = {
+      contractId: row.contract_id,
+      tab: activeListTab,
+      listHash,
+      key: result.committed && result.mode === 'push' ? key : null,
+      rosterScroll,
+      pageScroll,
+      rows,
+      cursor: currentListCursor,
+      previousCursors: previousListCursors,
+      nextCursor: nextListCursor,
+      total: totalContractsOnTab,
+      loadError: loadErrorMessage,
+    };
+    if (roster) previewedContractId = row.contract_id;
     renderDetail(row);
   };
 
@@ -2874,15 +2869,6 @@ export const bootstrapContractsRoute = (
     selectedContractId = null;
     activeTab = null;
 
-    const intro = makeEl(
-      doc,
-      'p',
-      'contracts-section-copy contracts-intro',
-      'A contract says who or what can reach Recued, and which tools and things '
-        + 'they can use.',
-    );
-    body.appendChild(intro);
-
     const listTabs = makeEl(doc, 'nav', 'contracts-list-tabs');
     listTabs.setAttribute('role', 'tablist');
     listTabs.setAttribute('aria-label', 'Kinds of contract');
@@ -2948,11 +2934,7 @@ export const bootstrapContractsRoute = (
       tabLinks.push({ id: tab, link });
       listTabs.appendChild(link);
     }
-    const toolbar = makeEl(doc, 'div', 'contracts-list-toolbar');
-    toolbar.appendChild(listTabs);
-    const actions = makeEl(doc, 'div', 'contracts-list-actions');
-    toolbar.appendChild(actions);
-    body.appendChild(toolbar);
+    body.appendChild(listTabs);
 
     if (loadErrorMessage !== null) {
       const note = makeEl(
@@ -3094,10 +3076,11 @@ export const bootstrapContractsRoute = (
       ? opts.permissionsMintContractCaller : undefined;
     const showPreviewPane = previewMedia !== undefined && (isBuiltIn || rows.length > 0 || mintCaller !== undefined);
     const workspace = showPreviewPane ? makeEl(doc, 'div', 'contracts-list-workspace') : null;
+    const sectionHeading = makeEl(doc, 'div', 'contracts-section-head');
+    sectionHeading.appendChild(makeEl(doc, 'h2', 'contracts-section-title',
+      isBuiltIn ? 'Contracts Recued makes itself' : isCustomer ? 'Customer templates' : 'Other contracts'));
+    panel.appendChild(sectionHeading);
     if (isBuiltIn) {
-      panel.appendChild(
-        makeEl(doc, 'h2', 'contracts-section-title', 'Contracts Recued makes itself'),
-      );
       panel.appendChild(
         makeEl(
           doc,
@@ -3111,33 +3094,32 @@ export const bootstrapContractsRoute = (
       panel.appendChild(
         makeEl(
           doc,
-          'h2',
-          'contracts-section-title',
-          isCustomer ? 'Customer templates' : 'Other contracts',
-        ),
-      );
-      panel.appendChild(
-        makeEl(
-          doc,
           'p',
           'contracts-section-copy',
           isCustomer
             ? 'A template says what a customer may do and read. Recued copies it when you give someone '
               + 'access. The customers themselves live under Seller.'
-            : 'Contracts for AI apps, other programs, shared keys, and anything '
-              + 'else that reaches Recued.',
+            : 'Access for AI apps, programs, and shared keys.',
         ),
       );
       if (isCustomer) {
         const sellerLink = makeEl(doc, 'a', 'contracts-link contracts-seller-link', 'Open Seller →');
         sellerLink.setAttribute('href', serializeShellRoute('settings', 'seller'));
-        panel.appendChild(sellerLink);
+        sectionHeading.appendChild(sellerLink);
       } else if (mintCaller !== undefined) {
-        newContractEditor = mountNewContractAction(panel, mintCaller, workspace);
+        newContractEditor = mountNewContractAction(panel, sectionHeading, mintCaller, workspace);
       }
     }
 
     const listHost = showPreviewPane ? makeEl(doc, 'div', 'contracts-roster') : panel;
+    if (isBuiltIn) {
+      appendPager(listHost, 'No contracts you look after', ' contracts you look after');
+    } else {
+      appendPager(
+        listHost,
+        isCustomer ? 'No customer templates' : 'No other contracts',
+      );
+    }
     if (showPreviewPane && isBuiltIn) {
       const pinned = doc.createElement('ul');
       pinned.setAttribute(CONTRACTS_PINNED_SELF_ATTR, '');
@@ -3155,14 +3137,6 @@ export const bootstrapContractsRoute = (
         : 'No other contracts on this page.'));
     }
 
-    if (isBuiltIn) {
-      appendPager(listHost, 'No contracts you look after', ' contracts you look after');
-    } else {
-      appendPager(
-        listHost,
-        isCustomer ? 'No customer templates' : 'No other contracts',
-      );
-    }
     if (workspace !== null) {
       const pane = doc.createElement('section');
       pane.setAttribute(CONTRACTS_PREVIEW_ATTR, '');
@@ -3182,17 +3156,20 @@ export const bootstrapContractsRoute = (
 
     // Staged-trust proposals are user decisions, not contract inventory. Keep
     // their existing dormant-when-empty behavior after the active inventory.
-    mountProposals(actions, tabLinks.find((entry) => entry.id === activeListTab)?.link);
-    mountRules(actions);
+    mountProposals(inventoryActions, tabLinks.find((entry) => entry.id === activeListTab)?.link);
+    mountRules(inventoryActions);
 
     if (returnPosition !== undefined) {
       const target = findInventoryRow(returnPosition.contractId) ?? heading;
       if (target === heading) heading.tabIndex = -1;
       focusListTarget(target);
       restoreListScroll(opts.root, returnPosition.pageScroll);
-      const roster = inventoryList();
-      if (roster && canPreview()) restoreListScroll(roster, returnPosition.rosterScroll);
-      else target.scrollIntoView?.({ block: 'nearest' });
+      const roster = canPreview() ? inventoryList() : null;
+      if (roster) restoreListScroll(roster, returnPosition.rosterScroll);
+      // A resize across the preview breakpoint changes which element owns scroll.
+      if ((roster !== null) !== (returnPosition.rosterScroll !== undefined)) {
+        target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
       return;
     }
 
@@ -3238,14 +3215,19 @@ export const bootstrapContractsRoute = (
       const oppositeDirection = requestedDirection === 'previous'
         ? 'next'
         : 'previous';
-      const control = findEnabledPageControl(requestedDirection)
-        ?? findEnabledPageControl(oppositeDirection);
-      const firstRow = body.querySelector(
-        `[${CONTRACTS_ROUTE_ROW_ATTR}]`,
-      ) as HTMLElement | null;
-      const target = control ?? firstRow ?? heading;
+      const firstRow = loadErrorMessage === null && rows[0] !== undefined
+        ? findInventoryRow(rows[0].contract_id)
+        : undefined;
+      const target = firstRow
+        ?? findEnabledPageControl(requestedDirection)
+        ?? findEnabledPageControl(oppositeDirection)
+        ?? heading;
       if (target === heading) heading.setAttribute('tabindex', '-1');
-      target.focus({ preventScroll: true });
+      focusListTarget(target);
+      if (loadErrorMessage === null) {
+        restoreListScroll(opts.root, { top: 0, left: 0 });
+        target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
     }
   };
 
@@ -3272,15 +3254,14 @@ export const bootstrapContractsRoute = (
     }
     sibling?.setAttribute('disabled', '');
     body.querySelector(`[${CONTRACTS_PREVIEW_OPEN_ATTR}]`)?.setAttribute('aria-disabled', 'true');
-    body.querySelector(`[${CONTRACTS_RULES_OPEN_ATTR}]`)?.setAttribute('disabled', '');
-    body.querySelector(`[${CONTRACTS_APPROVALS_OPEN_ATTR}]`)?.setAttribute('disabled', '');
+    inventoryActions.querySelector(`[${CONTRACTS_RULES_OPEN_ATTR}]`)?.setAttribute('disabled', '');
+    inventoryActions.querySelector(`[${CONTRACTS_APPROVALS_OPEN_ATTR}]`)?.setAttribute('disabled', '');
     body.querySelector(`[${CONTRACTS_ROUTE_NEW_BUTTON_ATTR}]`)?.setAttribute('disabled', '');
     body.querySelector(`[${CONTRACTS_ROUTE_NEW_SUBMIT_ATTR}]`)?.setAttribute('aria-disabled', 'true');
   };
 
-  const restorePreviewList = (position: ContractListReturn): void => {
+  const restoreContractList = (position: ContractListReturn): void => {
     closingDetail = false;
-    inPageDetailParent = null;
     activeListTab = position.tab;
     rows = position.rows;
     currentListCursor = position.cursor;
@@ -3305,8 +3286,8 @@ export const bootstrapContractsRoute = (
     const back = doc.createElement('a');
     back.setAttribute(CONTRACTS_ROUTE_BACK_ATTR, '');
     const parentListTab = listTabForRow(row);
-    const previewVisit = listReturn?.contractId === row.contract_id ? listReturn : null;
-    const historyState = previewVisit?.key ? { recuedContractListVisit: previewVisit.key } : null;
+    const listVisit = listReturn?.contractId === row.contract_id ? listReturn : null;
+    const historyState = listVisit?.key ? { recuedContractListVisit: listVisit.key } : null;
     back.setAttribute('href', listTabRoute(parentListTab));
     back.textContent = `← Back to ${
       parentListTab === 'built-in'
@@ -3317,11 +3298,11 @@ export const bootstrapContractsRoute = (
     }`;
     back.addEventListener('click', (event) => {
       if (isModifiedClick(event)) return;
-      if (previewVisit && !hasContractsInFlightWork()) {
+      if (listVisit && !hasContractsInFlightWork()) {
         event.preventDefault();
         if (closingDetail) return;
         // Go through the owned list entry so Forward can reopen the same contract.
-        if (view && previewVisit.key && view.history.state?.recuedContractListVisit === previewVisit.key
+        if (view && listVisit.key && view.history.state?.recuedContractListVisit === listVisit.key
           && view.location.hash === contractsHistory.current().hash) {
           try {
             closingDetail = true;
@@ -3331,24 +3312,11 @@ export const bootstrapContractsRoute = (
             closingDetail = false;
           }
         }
-        contractsHistory.navigate(contractsListAddress(previewVisit.tab), { intent: 'replace' });
-        restorePreviewList(previewVisit);
+        contractsHistory.navigate(contractsListAddress(listVisit.tab), { intent: 'replace' });
+        restoreContractList(listVisit);
         return;
       }
       pendingListFocusByDocument.set(doc, row.contract_id);
-      if (
-        inPageDetailParent === parentListTab
-        && !hasContractsInFlightWork()
-      ) {
-        (event as (Event & { preventDefault?: () => void }) | undefined)
-          ?.preventDefault?.();
-        activeListTab = parentListTab;
-        inPageDetailParent = null;
-        contractsHistory.navigate(contractsListAddress(parentListTab), {
-          intent: 'replace',
-        });
-        renderList();
-      }
     });
     detail.appendChild(back);
 
@@ -3411,20 +3379,53 @@ export const bootstrapContractsRoute = (
       && currentRow.lifecycle_state !== 'revoked'
       && opts.grantSetLimitsCaller !== undefined;
 
-    const head = makeEl(doc, 'div', 'contracts-detail-head');
+    const head = makeEl(doc, 'header', 'contracts-detail-head');
+    const identity = makeEl(doc, 'div', 'contracts-detail-identity');
+    const meta = makeEl(doc, 'div', 'contracts-detail-meta');
+    const facts = makeEl(doc, 'dl', 'contracts-detail-facts');
+    const access = makeEl(doc, 'details', 'contracts-detail-access');
+    const accessSummary = makeEl(doc, 'summary', 'contracts-detail-disclosure');
+    accessSummary.appendChild(makeEl(doc, 'span', undefined, 'Access settings'));
+    const accessScope = makeEl(doc, 'span', 'contracts-detail-access-scope');
+    accessSummary.appendChild(accessScope);
+    const accessBody = makeEl(doc, 'div', 'contracts-detail-access-body');
+    access.appendChild(accessSummary);
+    access.appendChild(accessBody);
+    const actions = makeEl(doc, 'details', 'contracts-detail-actions');
+    const actionsSummary = makeEl(doc, 'summary', 'contracts-detail-disclosure', 'Contract actions');
+    const actionsBody = makeEl(doc, 'div', 'contracts-detail-actions-body');
+    actions.appendChild(actionsSummary);
+    actions.appendChild(actionsBody);
+    meta.appendChild(facts);
+    meta.appendChild(access);
+    meta.appendChild(actions);
+    head.appendChild(identity);
+    head.appendChild(meta);
+    let headErrorLine: HTMLElement | null = null;
     let sphereBusy = false;
-    const appendSphereControl = (host: HTMLElement): void => {
+    const sphereChoices = {
+      all: 'All, including unsorted',
+      personal: 'Personal only',
+      professional: 'Professional only',
+      both: 'Personal and professional',
+      none: 'None',
+    };
+    const appendSphereControl = (host: HTMLElement): string | undefined => {
       if (currentRow.is_self || !opts.grantSetReadSpheresCaller) return;
       const label = makeEl(doc, 'label', 'contracts-sphere-access');
       label.appendChild(makeEl(doc, 'span', '', 'Read spheres'));
       const select = doc.createElement('select');
       select.setAttribute('aria-label', 'Read spheres');
       select.disabled = sphereBusy || currentRow.lifecycle_state !== 'active';
-      for (const [value, text] of [['all', 'All, including unsorted'], ['personal', 'Personal only'], ['professional', 'Professional only'], ['both', 'Personal and professional'], ['none', 'None']]) {
-        const option = doc.createElement('option'); option.value = value!; option.textContent = text!; select.appendChild(option);
+      for (const [value, text] of Object.entries(sphereChoices)) {
+        const option = doc.createElement('option');
+        option.value = value;
+        option.textContent = text;
+        select.appendChild(option);
       }
-      select.value = currentRow.read_spheres === undefined ? 'all' : currentRow.read_spheres.length === 0 ? 'none'
+      const selection = currentRow.read_spheres === undefined ? 'all' : currentRow.read_spheres.length === 0 ? 'none'
         : currentRow.read_spheres.length === 2 ? 'both' : currentRow.read_spheres[0]!;
+      select.value = selection;
       select.addEventListener('change', async () => {
         if (sphereBusy) return;
         const ownedFocus = doc.activeElement === select;
@@ -3445,6 +3446,7 @@ export const bootstrapContractsRoute = (
       });
       label.appendChild(select); host.appendChild(label);
       host.appendChild(makeEl(doc, 'span', 'contracts-sphere-hint', 'Choosing a sphere withholds unsorted items. All also exposes unsorted items. Source grants still apply. Readers without item filtering refuse; use the situation tool or local work reads for scoped records.'));
+      return sphereChoices[selection];
     };
     let detailHeading: HTMLElement | null = null;
 
@@ -3758,10 +3760,10 @@ export const bootstrapContractsRoute = (
     // carries in; the helpers above reference it only in deferred callbacks (the
     // grant-matrix `renderCell` → `runToggleEntry` forward-ref precedent).
     const paintHead = (): HTMLElement => {
-      if (previewVisit && selectedContractId === row.contract_id && currentRow !== row
+      if (listVisit && selectedContractId === row.contract_id && currentRow !== row
         && currentRow.contract_id === row.contract_id) {
         rows = rows.map((entry) => entry.contract_id === currentRow.contract_id ? currentRow : entry);
-        previewVisit.rows = rows;
+        listVisit.rows = rows;
       }
       const headingOwnedFocus = doc.activeElement === detailHeading;
       const activeHeadElement = doc.activeElement as HTMLElement | null;
@@ -3783,14 +3785,13 @@ export const bootstrapContractsRoute = (
       ) ?? null;
       const requestedHeadFocusAttr = pendingHeadFocusAttr ?? focusedHeadAttr;
       pendingHeadFocusAttr = null;
-      clearChildren(head);
-      const summary = makeEl(doc, 'section', 'contracts-detail-summary');
-      summary.setAttribute('aria-label', 'Contract summary');
-      const identity = makeEl(doc, 'div', 'contracts-detail-identity');
-      summary.appendChild(identity);
+      clearChildren(identity);
+      clearChildren(facts);
+      clearChildren(accessBody);
+      clearChildren(actionsBody);
       const nextDetailHeading = makeEl(
         doc,
-        'h2',
+        'h1',
         'contracts-detail-name',
         currentRow.display_name,
       );
@@ -3803,52 +3804,41 @@ export const bootstrapContractsRoute = (
       identity.appendChild(nextDetailHeading);
       const tags = makeEl(doc, 'div', 'contracts-detail-tags');
       identity.appendChild(tags);
-      appendBadgeAndPill(doc, tags, currentRow);
-      const meta = makeEl(doc, 'div', 'contracts-detail-meta');
-      const facts = makeEl(doc, 'dl', 'contracts-detail-facts');
+      appendBadgeAndPill(doc, tags, currentRow, false);
       facts.appendChild(makeEl(doc, 'dt', undefined, 'Usage and expiry'));
       facts.appendChild(makeEl(doc, 'dd', 'contracts-detail-limits', limitsSummary(currentRow)));
-      meta.appendChild(facts);
-      if (canEditLimits()) appendLimitsControl(meta);
-      summary.appendChild(meta);
-      head.appendChild(summary);
 
-      const controls = makeEl(doc, 'div', 'contracts-detail-control-grid');
-      const access = makeEl(doc, 'section', 'contracts-detail-access');
-      access.setAttribute('aria-label', 'Access settings');
-      access.appendChild(makeEl(doc, 'h3', undefined, 'Access settings'));
-      const accessBody = makeEl(doc, 'div', 'contracts-detail-access-body');
       const scope = makeEl(doc, 'div', 'contracts-scope-group');
       accessBody.appendChild(scope);
-      access.appendChild(accessBody);
-      controls.appendChild(access);
-      appendSphereControl(scope);
+      const scopeLabel = appendSphereControl(scope);
       // L1 door open/close — editable only for an ACTIVE ordinary contract (a non-active
       // door can't dispatch, so its door types are moot).
-      if (canEditDoors() && currentRow.lifecycle_state === 'active') {
-        appendDoorControls(accessBody);
-      }
-      const lifecycle = makeEl(doc, 'section', 'contracts-detail-lifecycle');
-      lifecycle.setAttribute('aria-label', 'Contract actions');
-      lifecycle.appendChild(makeEl(doc, 'h3', undefined, 'Contract actions'));
-      controls.appendChild(lifecycle);
-      head.appendChild(controls);
-      // Revoke kill-switch — any non-revoked ordinary contract (mirrors
-      // `contracts-panel.ts`: an expired/exhausted one is still explicitly
-      // revocable; a revoked one has nothing left to revoke).
-      if (canRevoke && currentRow.lifecycle_state !== 'revoked') {
-        appendRevokeControl(lifecycle);
-      }
+      const hasDoorControls = canEditDoors() && currentRow.lifecycle_state === 'active';
+      if (hasDoorControls) appendDoorControls(accessBody);
+      access.hidden = scopeLabel === undefined && !hasDoorControls;
+      accessScope.textContent = scopeLabel ?? (hasDoorControls
+        ? SHOWN_DOOR_TYPES.filter((type) => doorTypeBacked(currentRow.door_types, type))
+          .map((type) => DOOR_TYPE_LABELS[type]).join(' · ')
+        : '');
+
+      const actionRow = makeEl(doc, 'div', 'contracts-detail-action-row');
+      actionsBody.appendChild(actionRow);
+      if (canEditLimits()) appendLimitsControl(limitsDraft === null ? actionRow : actionsBody);
       const activityLink = doc.createElement('a');
       activityLink.className = 'contracts-link';
       activityLink.setAttribute(CONTRACTS_ROUTE_ACTIVITY_LINK_ATTR, '');
       activityLink.setAttribute('href', serializeShellRoute('logs'));
       activityLink.textContent = 'Recent activity → Log';
-      meta.appendChild(activityLink);
+      actionRow.appendChild(activityLink);
+      // An expired or exhausted ordinary contract can still be revoked.
+      if (canRevoke && currentRow.lifecycle_state !== 'revoked') appendRevokeControl(actionRow);
+      if (headErrorLine !== null) head.removeChild(headErrorLine);
+      headErrorLine = null;
       if (headError !== null) {
-        const chip = makeEl(doc, 'p', undefined, headError);
-        chip.setAttribute(CONTRACTS_ROUTE_HEAD_ERROR_ATTR, '');
-        head.appendChild(chip);
+        headErrorLine = makeEl(doc, 'p', undefined, headError);
+        headErrorLine.setAttribute(CONTRACTS_ROUTE_HEAD_ERROR_ATTR, '');
+        headErrorLine.setAttribute('role', 'alert');
+        head.appendChild(headErrorLine);
       }
       if (requestedHeadFocusAttr !== null) {
         const nextControl = head.querySelector(
@@ -4024,7 +4014,7 @@ export const bootstrapContractsRoute = (
 
     const isApp = isAppContractRow(row);
     const permissionCall = isApp ? opts.permissionWorkbenchCall : undefined;
-    const permissionHost = permissionCall ? makeEl(doc, 'details', 'contracts-permission-tests') : null;
+    const permissionHost = permissionCall ? makeEl(doc, 'section', 'contracts-permission-tests') : null;
     const approvalCallers = isApp ? opts.callerPreapprovals : undefined;
     const approvalHost = approvalCallers ? doc.createElement('section') : null;
     const makeDetailPanel = (host: HTMLElement, id: string, label: string) => {
@@ -4039,12 +4029,23 @@ export const bootstrapContractsRoute = (
       permissions: permissionHost && makeDetailPanel(permissionHost, 'recued-contracts-permission-tests', 'Permission tests'),
       approvals: approvalHost && makeDetailPanel(approvalHost, 'recued-contracts-app-preapprovals', 'Runs without asking'),
     };
+    if (panels.permissions) panels.permissions.button.className = 'contracts-detail-action contracts-permission-action';
     if (panels.approvals) panels.approvals.button.hidden = true;
+    const toolbar = makeEl(doc, 'div', 'contracts-detail-toolbar');
+    toolbar.appendChild(tabStrip);
     type DetailPanel = keyof typeof panels;
     let activeDetailPanel: DetailPanel | null = null;
     let detailReturnScroll: ListScrollPosition | undefined;
-    // Follow the rendered entry when the viewport crosses the desktop breakpoint.
-    const showsDesktopEntry = (button: HTMLButtonElement): boolean => (button.getClientRects?.().length ?? 0) > 0;
+    const showsPanelEntry = (button: HTMLButtonElement): boolean => (button.getClientRects?.().length ?? 0) > 0;
+    const placeDetailActions = (): void => {
+      const opsToolbar = activeTab === 'ops' && activeDetailPanel === null
+        ? detailGrantPanel?.opsToolbar
+        : undefined;
+      const destination = opsToolbar ?? toolbar;
+      for (const panel of Object.values(panels)) {
+        if (panel && panel.button.parentElement !== destination) destination.appendChild(panel.button);
+      }
+    };
     const paintDetailActions = (): void => {
       for (const [name, panel] of Object.entries(panels)) {
         if (!panel) continue;
@@ -4059,11 +4060,12 @@ export const bootstrapContractsRoute = (
       activeDetailPanel = name;
       if (name === null) detail.removeAttribute('data-recued-contracts-detail-panel');
       else detail.setAttribute('data-recued-contracts-detail-panel', name);
-      if (permissionHost) permissionHost.open = name === 'permissions';
+      if (permissionHost) permissionHost.hidden = name !== 'permissions';
       paintDetailActions();
+      placeDetailActions();
     };
     const mountPermissionTests = (): void => {
-      if (!permissionCall || !permissionHost?.open || permissionPanel || disposed
+      if (!permissionCall || !permissionHost || permissionHost.hidden || permissionPanel || disposed
         || !body.contains(permissionHost) || selectedContractId !== row.contract_id) return;
       permissionPanel = mountPermissionRegressionPanel({
         host: permissionHost, contractId: row.contract_id, call: permissionCall,
@@ -4075,7 +4077,7 @@ export const bootstrapContractsRoute = (
     const tabButtons: Array<{ id: string; btn: HTMLButtonElement }> = [];
     const selectTab = (id: string, syncAddress = true): void => {
       const openPanel = activeDetailPanel === null ? null : panels[activeDetailPanel];
-      const wasReviewing = openPanel !== null && showsDesktopEntry(openPanel.button);
+      const wasReviewing = openPanel !== null && showsPanelEntry(openPanel.button);
       const returnScroll = wasReviewing && id === activeTab ? detailReturnScroll : undefined;
       if (wasReviewing) setDetailPanel(null);
       detailReturnScroll = undefined;
@@ -4121,6 +4123,7 @@ export const bootstrapContractsRoute = (
       } else {
         tabBody.appendChild(makeEl(doc, 'p', undefined, tabPlaceholder(id)));
       }
+      placeDetailActions();
       if (wasReviewing) {
         if (returnScroll) restoreListScroll(opts.root, returnScroll);
         else tabStrip.scrollIntoView({ block: 'nearest' });
@@ -4162,14 +4165,12 @@ export const bootstrapContractsRoute = (
     }
     const content = makeEl(doc, 'div', 'contracts-detail-content');
     if (panels.permissions || panels.approvals) {
-      const toolbar = makeEl(doc, 'div', 'contracts-detail-toolbar');
-      toolbar.appendChild(tabStrip);
       for (const name of ['permissions', 'approvals'] as const) {
         const panel = panels[name];
         if (!panel) continue;
         const { button, host } = panel;
         button.addEventListener('click', () => {
-          if (disposed || !showsDesktopEntry(button) || !body.contains(host)) return;
+          if (disposed || !showsPanelEntry(button) || !body.contains(host)) return;
           if (activeDetailPanel === name) {
             setDetailPanel(null);
             button.focus({ preventScroll: detailReturnScroll !== undefined });
@@ -4212,7 +4213,7 @@ export const bootstrapContractsRoute = (
         onVisibilityChange: (visible) => {
           const focused = doc.activeElement;
           const wasReviewing = !visible && activeDetailPanel === 'approvals';
-          const wasDesktop = wasReviewing && showsDesktopEntry(button);
+          const wasDesktop = wasReviewing && showsPanelEntry(button);
           button.hidden = !visible;
           if (wasReviewing) setDetailPanel(null);
           if (!visible && (focused === button
@@ -4230,19 +4231,14 @@ export const bootstrapContractsRoute = (
     }
 
     if (permissionHost) {
-      const summary = makeEl(doc, 'summary', undefined, 'Permission tests and reviewed grants');
-      permissionHost.appendChild(summary);
-      permissionHost.addEventListener('toggle', () => {
-        if (permissionHost.open && activeDetailPanel !== 'permissions') setDetailPanel('permissions');
-        if (!permissionHost.open && activeDetailPanel === 'permissions') setDetailPanel(null);
-        mountPermissionTests();
-      });
-      detail.append(permissionHost);
+      permissionHost.setAttribute('aria-label', 'Permission tests');
+      permissionHost.hidden = true;
+      detail.appendChild(permissionHost);
     }
     onDetailViewportChange = () => {
       const panel = activeDetailPanel === null ? null : panels[activeDetailPanel];
       if (panel === null) return;
-      if (!showsDesktopEntry(panel.button)) detailReturnScroll = undefined;
+      if (!showsPanelEntry(panel.button)) detailReturnScroll = undefined;
       const focused = doc.activeElement;
       if (focused && panel.host.contains(focused)) focused.scrollIntoView({ block: 'nearest' });
     };
@@ -4259,7 +4255,7 @@ export const bootstrapContractsRoute = (
     if (!visit?.key || disposed || listPageBusy || hasContractsInFlightWork()) return false;
     if (viewMode === 'detail' && selectedContractId === visit.contractId && hash === visit.listHash) {
       contractsHistory.adopt({ ...contractsListAddress(visit.tab), hash });
-      restorePreviewList(visit);
+      restoreContractList(visit);
       return true;
     }
     if (viewMode !== 'list' || contractsHistory.current().hash !== visit.listHash
@@ -4354,7 +4350,8 @@ export const bootstrapContractsRoute = (
     listPageBusy = true;
     pendingPageFocus = direction;
     const roster = canPreview() ? inventoryList() : null;
-    const position = roster ? readListScroll(roster) : undefined;
+    const rosterScroll = roster ? readListScroll(roster) : undefined;
+    const pageScroll = readListScroll(opts.root);
     // Keep the current inventory and its ambient proposal panels mounted while
     // the next page is in flight. Replacing the whole list here detached the
     // focused pager and restarted supporting reads before the page even settled.
@@ -4377,8 +4374,11 @@ export const bootstrapContractsRoute = (
       listPageBusy = false;
       if (!disposed) {
         renderList();
-        const list = canPreview() ? inventoryList() : null;
-        if (list && loadErrorMessage !== null) restoreListScroll(list, position);
+        if (loadErrorMessage !== null) {
+          restoreListScroll(opts.root, pageScroll);
+          const list = canPreview() ? inventoryList() : null;
+          if (list) restoreListScroll(list, rosterScroll);
+        }
       }
     }
   };
@@ -4515,6 +4515,7 @@ export const bootstrapContractsRoute = (
       }
       writeRulesPanel?.dispose(); writeRulesPanel = null;
       chainRulesPanel?.dispose(); chainRulesPanel = null;
+      aiLearnedPanel?.dispose(); aiLearnedPanel = null;
       callerPreapprovalPanel?.dispose(); callerPreapprovalPanel = null;
       appPreapprovalPanel?.dispose(); appPreapprovalPanel = null;
       if (connectPanel !== null) {

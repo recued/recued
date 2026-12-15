@@ -75,6 +75,7 @@ export {
 // D-225 Slice 2 — generate a pack composition from an MCP `tools/list`.
 export {
   mcpToolDescriptorHash,
+  mcpToolDescriptorFingerprint,
   mcpToolOpSegment,
   mcpGeneratedPackSlug,
   generateMcpPackComposition,

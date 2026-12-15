@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import type { ChatMessageSearchRequest, InstancePrefs } from '@recued/contracts';
 import type { createMessengerListFixture as CreateFixture } from './harness/chat-messenger-list-backend.js';
 import type { MessengerSessionListReply } from '../src/chat/messenger-session-list.js';
-import { openChatHistory, openChatHistoryFilters } from './helpers/chat-history.js';
+import { chatHistoryFilterToggle, openChatHistoryFilters } from './helpers/chat-history.js';
 
 let createFixture: typeof CreateFixture;
 test.beforeAll(async () => {
@@ -263,9 +263,10 @@ test('unavailable status clears scoped hits and a failed preference save can be 
     await boot(page); await filter(page, 'vendor').selectOption('telegram'); await search(page).fill('needle');
     await expect(hits(page)).toHaveCount(1);
     await expect(page.locator('.chat-history-filter-note')).toContainText('Recued will forget them');
-    const filterSummary = page.locator('.chat-history-filter-panel summary');
-    await filterSummary.click(); await expect(filterSummary).toContainText('Not saved');
-    await filterSummary.click();
+    const toggle = chatHistoryFilterToggle(page);
+    const filterSummary = page.locator('[data-chat-history-active-summary]');
+    await toggle.click(); await expect(filterSummary).toContainText('Not saved');
+    await openChatHistoryFilters(page);
     failSave = false; await filter(page, 'retry').click(); await expect(filter(page, 'retry')).toBeHidden();
     await expect(filterSummary).not.toContainText('Not saved');
     unavailable = true;
@@ -305,9 +306,7 @@ const withHeldPreferences = async (page: Page, run: (state: {
     });
     await page.goto('/chat-queue-harness.html');
     await expect(page.locator('body')).toHaveAttribute('data-ready', 'true');
-    await openChatHistory(page);
-    const panel = page.locator('.chat-history-filter-panel');
-    if (!await panel.evaluate(element => (element as HTMLDetailsElement).open)) await panel.locator('summary').click();
+    await openChatHistoryFilters(page);
     await run({ writes, release: async (index, outcome = 'success') => {
       await expect.poll(() => pending.length).toBeGreaterThan(index);
       pending[index]!.release(outcome); await pending[index]!.done;
@@ -357,7 +356,12 @@ for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 900 });
       await withHeldPreferences(page, async ({ release }) => {
         await filter(page, 'vendor').selectOption('telegram'); await release(0, 'error');
-        await expect(filter(page, 'retry')).toBeVisible(); await retrySave(page); await search(page).focus();
+        await expect(filter(page, 'retry')).toBeVisible(); await retrySave(page);
+        if (width === 390) {
+          await page.getByRole('dialog', { name: 'Chat filters', exact: true })
+            .getByRole('button', { name: 'Close', exact: true }).click();
+        }
+        await search(page).focus(); await expect(search(page)).toBeFocused();
         await release(1, outcome);
         await expect(saveNotice(page)).toHaveText(outcome === 'success' ? 'Chat filters saved.' : 'These work now, but Recued will forget them.');
         await expect(search(page)).toBeFocused(); await expect(filter(page, 'vendor')).toHaveValue('telegram');

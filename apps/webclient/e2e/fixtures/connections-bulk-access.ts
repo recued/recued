@@ -20,6 +20,7 @@ interface BulkAccessFixture {
   startNextInBackground(): void;
   complete(id: string): void;
   seedMixedResults(): void;
+  addMailboxAccounts(count: number): void;
   completeApiRead(): void;
   loseNextStartReply(): void;
   receipts(): AuthenticationAccessVerification[];
@@ -111,6 +112,21 @@ export const installBulkAccessFixture = (ids: typeof BULK_ACCESS_IDS): void => {
       const result = completed.get(id); if (!result) throw Error('No running fixture check ' + id);
       jobs.set(id, structuredClone(result)); completed.delete(id);
     },
+    addMailboxAccounts: count => {
+      for (let index = 1; index <= count; index++) {
+        const id = (32 + index).toString(16).padStart(64, '0');
+        const target: AuthenticationAccessTarget = {
+          id: index.toString(16).padStart(64, '0'),
+          target: { kind: 'collection', platform: 'mail', slug: 'branch-' + index },
+          label: 'Branch ' + index + ' mailbox',
+          authentication_revision: id,
+          check: 'collection_read',
+        };
+        targets.push(target);
+        groups.push({ id, kind: 'account', label: 'Branch ' + index + ' account', authentication: 'direct_oauth',
+          connection_names: ['branch-' + index], issues: [], uses: [], usage_available: true, targets: [target.target] });
+      }
+    },
     seedMixedResults: () => {
       save({ kind: 'group', id: ids.google }, targets.slice(0, 2), [{ target_id: ids.api, url: 'https://sheets.googleapis.com/v4/spreadsheets/earlier' }]);
       save({ kind: 'group', id: ids.files }, [targets[2]!], []);
@@ -133,8 +149,9 @@ export const installBulkAccessFixture = (ids: typeof BULK_ACCESS_IDS): void => {
     if (args.action === 'authentication_access_retire') return { result: { action: args.action } };
     if (args.action === 'authentication_access_preview') {
       const source = args.selection.kind === 'verification' ? jobs.get(args.selection.id) : undefined;
+      const group = groups.find(candidate => candidate.id === args.selection.id);
       const selected = source ? targets.filter(t => source.results.some(r => r.id === t.id && r.checks.some(c => c.kind !== 'write_permissions' && c.status !== 'passed')))
-        : targets.filter(t => args.selection.id === ids.google ? t.id !== ids.file : t.id === ids.file);
+        : targets.filter(t => group?.targets.some(target => JSON.stringify(target) === JSON.stringify(t.target)));
       const preview: AuthenticationAccessPreview = { id: 'p'.repeat(40) + (plans.size + 1).toString().padStart(3, '0'),
         fingerprint: ids.google, expires_at: Date.now() + 600_000, selection: args.selection, label: 'Selected saved account',
         targets: selected, targets_truncated: false, uses: [], usage_available: true };

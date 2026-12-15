@@ -121,6 +121,43 @@ export interface ArchiveManifest {
   includes_passport: boolean;
 }
 
+export interface ArchiveNoteRecoverySession {
+  session_id: string;
+  backup_at: string;
+  /** This preview also supports browsing and copying files. */
+  files_available?: true;
+}
+
+export interface ArchiveNoteRecoveryEntry {
+  note_id: string;
+  title: string | null;
+  updated_at: number;
+}
+
+export interface ArchiveNoteRecoveryPage {
+  notes: ArchiveNoteRecoveryEntry[];
+  next_offset: number | null;
+}
+
+export interface ArchiveNoteRecoveryPreview extends ArchiveNoteRecoveryEntry {
+  body: string;
+  truncated: boolean;
+}
+
+export interface ArchiveFileRecoveryEntry {
+  version_id: string;
+  filename: string;
+  saved_at: number;
+  size_bytes: number;
+  earlier_version: boolean;
+}
+
+export interface ArchiveFileRecoveryPage {
+  files: ArchiveFileRecoveryEntry[];
+  next_offset: number | null;
+  includes_file_contents: boolean;
+}
+
 /** M5 S2 — driving-client re-pair handoff returned by a COMMITTING
  *  `server.archive.import`. A restore swaps the db, wiping the import-driving
  *  client's bearer row (it lived in the now-discarded db) — so the server

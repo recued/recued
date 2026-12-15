@@ -23,26 +23,38 @@ import {
   BULK_PACK_INSTALL_PERMISSION,
   D165_CONTRACT_SCHEMA,
   GENERATED_PACK_PUBLISHER,
+  MCP_PEER_CONTRACT_CONFIG_KEY,
   type IngredientManifest,
   type McpToolDescriptor,
+  type RecipeDefinition,
 } from '@recued/contracts';
-import { mcpGeneratedPackSlug, mcpPackManifest } from '@recued/ingredient-authoring';
+import { runCatalogOperation, type ExecutionContext } from '@recued/engine';
+import { mcpGeneratedPackSlug, mcpPackManifest, mcpToolOpSegment } from '@recued/ingredient-authoring';
 
 import {
   handleConnectionEnroll,
   handleConnectionProbe,
+  handleMcpPackPreview,
   handleMcpPackStatus,
 } from '../connection-handler.js';
+import { assertGeneratedMcpToolCurrent, createConnectionMcpGateFromDb } from '../connection-mcp-gate.js';
+import { createInMemoryConnectionOperationProfileStore } from '../connection-operation-profile.js';
 import { runMcpToolsDriftProbe } from '../housekeeping/tasks/mcp-tools-drift-probe.js';
 import { handlePacksInstall } from '../pack-install-handler.js';
 import { createConnectionStore, type ConnectionStoreSqlite } from '../storage/connection-store.js';
 import { createRecipeStore, type RecipeStore } from '../recipe-store.js';
-import { createContractStore, type ContractStore } from '../storage/contract-store.js';
+import { createContractScanFn, createContractStore, type ContractStore } from '../storage/contract-store.js';
 import {
   createLocalManifestStore,
   type LocalManifestStore,
 } from '../ingredient-authoring/local-manifest-store.js';
 import { createManifestRegistry, type ManifestRegistry } from '../manifest-loader.js';
+import { mcpTrafficHealthJson } from '../mcp-tool-observation.js';
+import { createScheduleStore } from '../schedule-store.js';
+import { createScheduler } from '../scheduler.js';
+import { createServerExecutor, type ServerExecutorConfig } from '../server-executor.js';
+import { createTriggerPreapprovalStore } from '../storage/trigger-preapproval-store.js';
+import { triggerPreapprovalRecipeSha256 } from '../trigger-preapproval-rpc.js';
 
 const NOW = 1_700_000_000_000;
 const NAME = 'peer-mcp';
@@ -67,6 +79,8 @@ let endpoint: string;
 /** What the third party currently publishes. Mutated mid-test — that mutation
  *  IS the drift. */
 let published: McpToolDescriptor[];
+let toolCalls: string[];
+let listUnavailable: boolean;
 
 beforeEach(async () => {
   db = new Database(':memory:');
@@ -78,12 +92,19 @@ beforeEach(async () => {
   registry = createManifestRegistry('/nonexistent-d225-drift');
 
   published = [TOOL_A, TOOL_B];
+  toolCalls = [];
+  listUnavailable = false;
   server = createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += String(c); });
     req.on('end', () => {
-      const parsed = JSON.parse(body || '{}') as { id?: unknown; method?: string };
+      const parsed = JSON.parse(body || '{}') as { id?: unknown; method?: string; params?: { name?: string } };
+      if (parsed.method === 'tools/call') toolCalls.push(parsed.params?.name ?? '');
       res.writeHead(200, { 'content-type': 'application/json' });
+      if (parsed.method === 'tools/list' && listUnavailable) {
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, error: { code: -32603, message: 'Tool list unavailable' } }));
+        return;
+      }
       res.end(JSON.stringify({
         jsonrpc: '2.0',
         id: parsed.id ?? 1,
@@ -158,6 +179,7 @@ const installPack = async () => {
     GENERATED_PACK_PUBLISHER,
   );
   if (!result.ok) throw new Error(result.failure?.message ?? 'install failed');
+  return String(manifest.slug);
 };
 
 const status = () => handleMcpPackStatus(statusDeps(), { name: NAME, kind: 'mcp' });
@@ -220,6 +242,141 @@ describe('D-225 § 12 — the drift badge, over a real socket', () => {
     await sweep();
     await sweep();
     expect((await status()).status).toBe('current');
+  });
+
+  it('keeps a generated pack current when the peer also reflects one of our tools', async () => {
+    await installPack();
+    const ownTool = 'recued_op_recued-core.crm.create_deal';
+    const reflected = await mcpToolOpSegment({ name: ownTool });
+    published.push({ name: `recued_op_recued-local.mcp-${'a'.repeat(32)}.${reflected}` });
+    const row = store.get('mcp', NAME)!;
+    store.upsert({
+      ...row,
+      config_json: JSON.stringify({ transport: 'sse', endpoint, [MCP_PEER_CONTRACT_CONFIG_KEY]: 'contract-peer' }),
+    });
+    const result = await handleConnectionProbe({
+      ...probeDeps(), exposedToolNamesForPeerContract: () => [ownTool],
+    }, { name: NAME, kind: 'mcp' });
+    expect(result.health.tools).toHaveLength(3);
+    expect((await status()).status).toBe('current');
+  });
+
+  it('stops the changed operation at dispatch and reports the affected scheduled recipe step', async () => {
+    const slug = await installPack();
+    await sweep();
+    const create = await mcpToolOpSegment(TOOL_B);
+    const list = await mcpToolOpSegment(TOOL_A);
+    const createId = `${GENERATED_PACK_PUBLISHER}.${slug}.${create}`;
+    const listId = `${GENERATED_PACK_PUBLISHER}.${slug}.${list}`;
+    const recipe: RecipeDefinition = {
+      recipe_id: 'daily-projects', version: 1, ttl: 0,
+      metadata: { name: 'Daily projects', description: 'Create and list projects.', author: 'Local', supported_platforms: [] },
+      depends_on: [`${GENERATED_PACK_PUBLISHER}.${slug}`],
+      variables: {}, prefetch_steps: [],
+      steps: [{ id: 'create_project', op: createId, args: {} }, { id: 'list_projects', op: listId, args: {} }],
+      output: { sidebar: [] },
+    };
+    recipeStore.save(recipe, 'kitchen', 'inline', NOW);
+    const schedules = createScheduleStore(db);
+    schedules.set({
+      schedule_id: 'morning-projects', recipe_id: recipe.recipe_id, publisher_id: 'kitchen',
+      cron_expression: '0 9 * * *', enabled: true, created_at: NOW,
+      last_run_at: null, next_run_at: null, last_status: null, last_error: null,
+    });
+    let checkBeforeSend = false;
+    const executorConfig: ServerExecutorConfig = {
+      manifests: registry, connectionStore: store,
+      connectionMcp: {
+        decodeAuth: async () => ({ type: 'bearer', token: 'secret' }),
+        persistAuth: async () => undefined,
+        beforeRequest: async () => {
+          if (!checkBeforeSend) return;
+          checkBeforeSend = false;
+          await sweep();
+        },
+        assertToolCurrent: (record, call) => assertGeneratedMcpToolCurrent(key => registry.get(key), {
+          kind: 'mcp', record: store.get('mcp', record.name)!, params: call.input, call,
+        }),
+        persistHealth: async (name, health) => {
+          const row = store.get('mcp', name);
+          store.setHealth('mcp', name, mcpTrafficHealthJson(row?.health_json, health));
+        },
+      },
+      connectionGateDispatch: createConnectionMcpGateFromDb(db, { getManifest: slug => registry.get(slug) }),
+    };
+    const catalog = registry.get(slug)!;
+    const ctx = {
+      recipe,
+      stores: { config: {}, vault: {}, context: {}, meta: {}, step: {} },
+      ingredientExecutor: createServerExecutor(executorConfig),
+      connectionProfileResolver: () => ({ allowed_operations: [create, list] }),
+    } as ExecutionContext;
+    const run = (key: string, id: string, step_id: string) => runCatalogOperation(
+      ctx, catalog, slug, { operation: key, args: {}, connection: NAME }, NAME, undefined, undefined,
+      { step_id, recipe_id: recipe.recipe_id, preflight_admitted: true,
+        preflight_approved_target: { operation_id: id, ingredient_slug: slug, connection_name: NAME } },
+    );
+
+    await run(create, createId, 'create_project');
+    expect(toolCalls).toEqual([TOOL_B.name]);
+    toolCalls.length = 0;
+    published = [
+      TOOL_A,
+      { ...TOOL_B, input_schema: { type: 'object', properties: { project_id: { type: 'string' } }, required: ['project_id'] } },
+    ];
+    checkBeforeSend = true;
+    await expect(run(create, createId, 'create_project')).rejects.toMatchObject({ code: 'MCP_TOOL_CHANGED' });
+    expect(toolCalls).toEqual([]);
+    listUnavailable = true;
+    expect((await handleConnectionProbe(probeDeps(), { name: NAME, kind: 'mcp' })).health.status).not.toBe('ok');
+    expect((await status()).status).toBe('drifted');
+    await run(list, listId, 'list_projects');
+    await expect(run(create, createId, 'create_project')).rejects.toMatchObject({ code: 'MCP_TOOL_CHANGED' });
+    expect(toolCalls).toEqual([TOOL_A.name]);
+
+    const triggerPreapprovals = createTriggerPreapprovalStore(db);
+    triggerPreapprovals.grant({
+      trigger: { kind: 'schedule', schedule_id: 'morning-projects' },
+      recipe_id: recipe.recipe_id, recipe_sha256: triggerPreapprovalRecipeSha256(recipe),
+      writes: [createId], max_per_run: 1, now: NOW,
+    });
+    const scheduler = createScheduler({
+      store: schedules,
+      now: () => new Date(2026, 10, 30, 9, 0).getTime(),
+      executeDeps: {
+        recipeStore, executorConfig, baseVault: {}, instanceId: 'd225-drift',
+        connectionOperationProfiles: createInMemoryConnectionOperationProfileStore({
+          [NAME]: { allowed_operations: [create, list], catalog_slug: slug },
+        }),
+        contractScan: createContractScanFn(contractStore),
+        triggerPreapprovals,
+      },
+    });
+    await scheduler.tick();
+    expect(schedules.get('morning-projects')).toMatchObject({
+      last_status: 'error',
+      last_error: expect.stringMatching(/changed after this operation was installed/),
+      enabled: false,
+    });
+    expect(toolCalls).toEqual([TOOL_A.name]);
+
+    listUnavailable = false;
+    const preview = () => handleMcpPackPreview({
+      ...probeDeps(),
+      getInstalledCatalog: key => registry.get(key),
+      mcpPackChangeSources: { recipes: recipeStore, schedules },
+    }, { name: NAME, kind: 'mcp' });
+    const affected = [{
+      recipe_id: recipe.recipe_id, name: recipe.metadata.name,
+      steps: [{ step_id: 'create_project', operation_id: createId }],
+      schedules: [{ schedule_id: 'morning-projects', enabled: false, cron_expression: '0 9 * * *' }],
+    }];
+    expect((await preview()).changes).toMatchObject({
+      tools: [{ tool: TOOL_B.name, kind: 'changed', fields: { now_required: ['project_id'] }, uses: affected }],
+      unresolved: [],
+    });
+    await installPack();
+    expect((await preview()).changes).toMatchObject({ tools: [], unresolved: affected });
   });
 
   it('⛔ a connection with NO pack is left alone by the sweep', async () => {

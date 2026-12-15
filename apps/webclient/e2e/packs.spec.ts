@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import type {
   BulkPackManifest,
+  InvoiceHoursApplyRequest, InvoiceHoursReviewRequest, InvoiceHoursRow,
   PackRemovalApply, PackRemovalPlan, PackRemovalReview,
   PackRepairApply, PackRepairApplyResult, PackRepairEntry, PackRepairPlan, PackRepairReview,
   PackRestoreStage, PackUpdateTestResult, PackUpdateView, RecipeDefinition,
@@ -12,6 +13,8 @@ const PACKS_ADD_INPUT = 'data-recued-packs-surface-add-input';
 const PACKS_INSTALLED_ONLY = 'data-recued-packs-surface-installed-only';
 const LIST_PREVIEW_CLOSE = 'data-recued-list-preview-close';
 const LIST_PREVIEW_OPEN = 'data-recued-list-preview-open';
+const managePacks = (page: Page) => page.getByRole('button', { name: 'Manage', exact: true });
+const packFilters = (page: Page) => page.getByRole('button', { name: /^Filters(?: \(\d+\))?$/u });
 
 installFullAppHooks();
 
@@ -434,6 +437,7 @@ test('Packs reaches installation repair during a catalog failure and recovers th
   const browse = page.locator('[data-recued-packs-surface-list]');
   const catalogRetry = browse.locator('[data-recued-discover-retry]');
   await expect(catalogRetry).toBeVisible();
+  await managePacks(page).press('Enter');
   const opener = browse.getByRole('button', { name: 'Installation health and repair', exact: true });
   const panel = browse.getByRole('region', { name: 'Installation health and repair', exact: true });
   await opener.press('Enter');
@@ -502,6 +506,7 @@ test('A late catalog read preserves focus in installation repair', async ({ page
     window.__app.setHash('#packs');
   });
 
+  await managePacks(page).press('Enter');
   await browse.getByRole('button', { name: 'Installation health and repair', exact: true }).press('Enter');
   const heading = browse.getByRole('heading', { name: 'Installation health and repair', exact: true });
   await expect(heading).toBeFocused();
@@ -563,10 +568,15 @@ test('D-404 slice E — an installed pack with nothing in Yours to work on: Need
   await expect(page).toHaveURL(/#yours\/new\/travel_passport$/u);
 });
 
-test('Packs Add preserves a slug while its IME composition is active', async ({ page }) => {
-  await page.evaluate(() => window.__app.setHash('#packs'));
+test('Packs Add preserves IME composition and restores focus during a slow catalogue read', async ({ page }) => {
+  await page.goto(HARNESS_URL + '?packs=installed&hold_rpc=packs.list&settle_reads=1#packs');
+  await page.waitForFunction(() => window.__app?.ready === true);
 
+  const addPack = page.getByRole('button', { name: 'Add pack', exact: true });
   const input = page.locator(`[${PACKS_ADD_INPUT}]`);
+  await expect(input).toBeHidden();
+  await addPack.press('Enter');
+  await expect(input).toBeFocused();
   await input.fill('日本語パック');
   await input.focus();
   const composingEnter = await input.evaluate((field) => {
@@ -586,15 +596,25 @@ test('Packs Add preserves a slug while its IME composition is active', async ({ 
   });
   await expect(page).toHaveURL(/#packs$/);
   await expect(input).toHaveValue('日本語パック');
+  await input.press('Escape');
+  await expect(addPack).toBeFocused();
+  await expect(input).toBeHidden();
+  await addPack.press('Enter');
+  await expect(input).toHaveValue('日本語パック');
 
   await page.keyboard.press('Enter');
   await expect.poll(
     () => page.evaluate(() => location.hash),
   ).toBe(`#packs/${encodeURIComponent('日本語パック')}`);
   await expect(input).toHaveValue('');
+  await page.goBack();
+  await expect(page).toHaveURL(/#packs$/u);
+  await expect(addPack).toBeFocused();
+  await expect(page.locator('[data-recued-discover-status]')).toHaveText('Loading packs…');
+  await page.evaluate(() => window.__app.releaseRpcResponses?.('packs.list'));
 });
 
-test('Packs keeps the Installed only source toggle keyboard-owned', async ({ page }) => {
+test('Packs keeps both catalogue scope controls keyboard-owned during a source read', async ({ page }) => {
   let releaseCatalogSearch!: () => void;
   const catalogSearch = new Promise<void>((resolve) => { releaseCatalogSearch = resolve; });
   let catalogSearchCalls = 0;
@@ -659,51 +679,41 @@ test('Packs keeps the Installed only source toggle keyboard-owned', async ({ pag
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#packs'));
 
-  const toggle = page.locator(`[${PACKS_INSTALLED_ONLY}]`);
+  const installed = page.getByRole('button', { name: 'Installed', exact: true });
+  const all = page.getByRole('button', { name: 'All packs', exact: true });
   await expect(page.getByText('Installed Mail', { exact: true })).toBeVisible();
-  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  await expect(installed).toHaveAttribute('aria-pressed', 'true');
+  await expect(all).toHaveAttribute('aria-pressed', 'false');
   await expect(page.getByText('Available CRM', { exact: true })).toHaveCount(0);
   expect(catalogSearchCalls).toBe(0);
-  const restingStyle = await toggle.evaluate((button) => {
-    const style = getComputedStyle(button);
-    return {
-      height: button.getBoundingClientRect().height,
-      radius: Number.parseFloat(style.borderRadius),
-      cursor: style.cursor,
-    };
-  });
-  expect(restingStyle.height).toBeGreaterThanOrEqual(35.5);
-  expect(restingStyle.radius).toBeGreaterThanOrEqual(17);
-  expect(restingStyle.cursor).toBe('pointer');
-  await toggle.focus();
-  await page.keyboard.press('Enter');
-  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
-  await expect(toggle).toHaveAttribute('aria-disabled', 'true');
-  await expect(toggle).toHaveAttribute('aria-busy', 'true');
-  await expect(toggle).toBeFocused();
-  await expect(toggle).toHaveCSS('cursor', 'progress');
-  await page.keyboard.press('Enter');
-  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  await all.press('Enter');
+  await expect(installed).toHaveAttribute('aria-pressed', 'false');
+  await expect(installed).toHaveAttribute('aria-disabled', 'true');
+  await expect(all).toHaveAttribute('aria-pressed', 'true');
+  await expect(all).toHaveAttribute('aria-busy', 'true');
+  await expect(all).toBeFocused();
+  await all.press('Enter');
   await expect.poll(() => catalogSearchCalls).toBe(1);
 
   releaseCatalogSearch();
   await expect(page.getByText('Available CRM', { exact: true })).toBeVisible();
-  await expect(toggle).not.toHaveAttribute('aria-disabled');
-  await expect(toggle).not.toHaveAttribute('aria-busy');
-  await expect(toggle).toBeFocused();
+  await expect(all).not.toHaveAttribute('aria-disabled', 'true');
+  await expect(all).not.toHaveAttribute('aria-busy', 'true');
+  await expect(all).toBeFocused();
 
-  await page.keyboard.press('Enter');
-  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  await installed.press('Enter');
+  await expect(installed).toHaveAttribute('aria-pressed', 'true');
+  await expect(all).toHaveAttribute('aria-pressed', 'false');
   await expect(page.getByText('Installed Mail', { exact: true })).toBeVisible();
   await expect(page.getByText('Available CRM', { exact: true })).toHaveCount(0);
-  await expect(toggle).not.toHaveAttribute('aria-disabled');
-  await expect(toggle).not.toHaveAttribute('aria-busy');
-  await expect(toggle).toBeFocused();
+  await expect(installed).not.toHaveAttribute('aria-disabled', 'true');
+  await expect(installed).not.toHaveAttribute('aria-busy', 'true');
+  await expect(installed).toBeFocused();
   expect(catalogSearchCalls).toBe(1);
 });
 
 test('Packs preserves the catalogue through preview and both ways back from detail on desktop', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 420 });
+  await page.setViewportSize({ width: 1280, height: 340 });
   await page.route('https://recued.com/catalog/versions**', route => route.fulfill({
     json: { versions: { 'installed-mail': 1 } },
   }));
@@ -718,6 +728,7 @@ test('Packs preserves the catalogue through preview and both ways back from deta
   const filter = page.locator('[data-facet="service_kind"][data-value="workflow"]');
   const toggle = page.locator(`[${PACKS_INSTALLED_ONLY}]`);
   const content = page.locator('[data-recued-webclient-content]');
+  await packFilters(page).press('Enter');
   await filter.click();
   await expect(filter).toHaveAttribute('aria-pressed', 'true');
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
@@ -767,8 +778,7 @@ test('Packs preserves the catalogue through preview and both ways back from deta
   await expectRestoredCatalogue();
 });
 
-test('Desktop Packs switches previews in place and returns to the same filtered catalogue page', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 620 });
+const mockMailCatalogue = async (page: Page): Promise<void> => {
   const catalogue = Array.from({ length: 48 }, (_, index) => {
     const installed = index === 41;
     return {
@@ -806,14 +816,19 @@ test('Desktop Packs switches previews in place and returns to the same filtered 
       facets: { service_kind: [{ value: 'workflow', count: rows.length }] },
     } });
   });
+};
+
+test('Desktop Packs switches previews in place and returns to the same filtered catalogue page', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await mockMailCatalogue(page);
 
   await page.goto(HARNESS_URL + '?packs=installed&settle_reads=1#packs');
   await page.waitForFunction(() => window.__app?.ready === true);
   const installed = page.locator('[data-recued-discover-card][data-id="installed-mail"]');
   await expect(installed).toBeVisible();
-  const installedOnly = page.getByRole('button', { name: 'Installed only', exact: true });
+  const installedOnly = page.getByRole('button', { name: 'Installed', exact: true });
   await expect(installedOnly).toHaveAttribute('aria-pressed', 'true');
-  await installedOnly.click();
+  await page.getByRole('button', { name: 'All packs', exact: true }).click();
   await expect(page.getByText('Page 1 of 2', { exact: true })).toBeVisible();
 
   const search = page.getByRole('searchbox', { name: 'Search packs…' });
@@ -823,8 +838,10 @@ test('Desktop Packs switches previews in place and returns to the same filtered 
       && new URL(response.url()).searchParams.get('q') === 'Mail');
   await search.fill('Mail');
   await searchResponse;
+  await packFilters(page).press('Enter');
   await filter.click();
   await expect(filter).toHaveAttribute('aria-pressed', 'true');
+  await packFilters(page).press('Enter');
   await page.getByRole('button', { name: 'Next ›', exact: true }).click();
   await expect(page.getByText('Page 2 of 2', { exact: true })).toBeVisible();
   const sibling = page.locator('[data-recued-discover-card][data-id="mail-tool-41"]');
@@ -862,6 +879,90 @@ test('Desktop Packs switches previews in place and returns to the same filtered 
   await expect(preview).toBeHidden();
   await expect(installed).toBeFocused();
   await expect.poll(scrollTop).toBe(position);
+});
+
+test('Phone Packs keeps Open and Install in reach and returns to the exact action on a filtered page', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await mockMailCatalogue(page);
+  await page.goto(HARNESS_URL + '?packs=installed&settle_reads=1#packs');
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const installedCard = page.locator('[data-recued-discover-card][data-id="installed-mail"]');
+  const open = installedCard.getByRole('button', { name: 'Open', exact: true });
+  const signIns = page.locator('[data-authentication-repairs-summary]');
+  await expect(open).toBeInViewport({ ratio: 1 });
+  await expect(signIns).toHaveText('Authentication status · No recorded problems');
+  await expect(signIns).toBeHidden();
+  await managePacks(page).press('Enter');
+  await expect(signIns).toBeVisible();
+  await signIns.press('Escape');
+  await expect(managePacks(page)).toBeFocused();
+  await expect(signIns).toBeHidden();
+
+  const all = page.getByRole('button', { name: 'All packs', exact: true });
+  await all.press('Enter');
+  const pageOne = page.getByText('Page 1 of 2', { exact: true });
+  await expect(pageOne).toBeVisible();
+  const install = page.locator('[data-recued-discover-card][data-id="mail-tool-1"]')
+    .getByRole('button', { name: 'Install', exact: true });
+  await expect(install).toBeInViewport({ ratio: 1 });
+
+  const search = page.getByRole('searchbox', { name: 'Search packs…' });
+  const searchResponse = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname.endsWith('/catalog/search') && url.searchParams.get('q') === 'Mail';
+  });
+  await search.fill('Mail');
+  await searchResponse;
+  await packFilters(page).press('Enter');
+  const kind = page.locator('[data-facet="service_kind"][data-value="workflow"]');
+  await kind.press('Enter');
+  await expect(packFilters(page)).toHaveText('Filters (1)');
+  await kind.press('Escape');
+  await expect(packFilters(page)).toBeFocused();
+
+  await page.getByRole('button', { name: 'Next ›', exact: true }).press('Enter');
+  const pageTwo = page.getByText('Page 2 of 2', { exact: true });
+  await expect(pageTwo).toBeVisible();
+  await open.evaluate(button => button.scrollIntoView({ block: 'center' }));
+  const scroll = () => page.locator('[data-recued-webclient-content]').evaluate(node => node.scrollTop);
+  const position = await scroll();
+  expect(position).toBeGreaterThan(0);
+  await open.press('Space');
+  await expect(page).toHaveURL(/#packs\/installed-mail$/u);
+  await page.goBack();
+  await expect(pageTwo).toBeVisible();
+  await expect(search).toHaveValue('Mail');
+  await expect(all).toHaveAttribute('aria-pressed', 'true');
+  await expect(kind).toHaveAttribute('aria-pressed', 'true');
+  await expect(open).toBeFocused();
+  await expect.poll(scroll).toBe(position);
+});
+
+test('Packs exposes sign-in problems beside the catalogue while Manage is closed', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.addInitScript(() => {
+    Object.assign(window, { __connectionsFixture: async (method: string, args: { action?: string }) => {
+      if (method !== 'collection.connection.managedOAuth' || args?.action !== 'authentication_worklist') return;
+      return { result: { action: args.action, worklist: {
+        observed_at: Date.now(), unavailable: [], groups: [{
+          id: '1'.repeat(64), kind: 'account', label: 'Work mail', authentication: 'other', connection_names: [],
+          issues: [{ id: '2'.repeat(64), code: 'credential_rejected', message: 'The saved login needs attention.' }],
+          uses: [], usage_available: true, targets: [{ kind: 'collection', platform: 'mail', slug: 'work-mail' }],
+        }],
+      } } };
+    } });
+  });
+  await page.goto(HARNESS_URL + '?packs=installed&pack_things=1&settle_reads=1#packs');
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const alerts = page.locator('.packs-catalogue-attention');
+  await expect(managePacks(page)).toHaveAttribute('aria-expanded', 'false');
+  await expect(alerts.getByText('Needs attention (1)', { exact: true })).toBeInViewport({ ratio: 1 });
+  const signIns = alerts.getByText('Sign-ins and permissions (1)', { exact: true });
+  await expect(signIns).toBeInViewport({ ratio: 1 });
+  await signIns.press('Enter');
+  const fix = alerts.getByRole('link', { name: 'Fix in Mail: work-mail', exact: true });
+  await expect(fix).toBeVisible();
+  await expect(fix).toHaveAttribute('href', '#connections/mail/work-mail');
 });
 
 test('Packs keeps a failed detail Retry focused and single-flight', async ({ page }) => {
@@ -2132,7 +2233,9 @@ test('Packs contains marketplace resolve retry and preserves keyboard ownership'
   const slug = `market-${'identity'.repeat(30)}`;
   const route = page.locator('[data-recued-packs-route]');
   const surface = route.locator('[data-recued-packs-surface]');
+  await route.getByRole('button', { name: 'Add pack', exact: true }).press('Enter');
   const input = surface.locator('[data-recued-packs-surface-add-input]');
+  await expect(input).toBeFocused();
   await input.fill(slug);
   await input.focus();
   await page.keyboard.press('Enter');
@@ -2176,4 +2279,163 @@ test('Packs contains marketplace resolve retry and preserves keyboard ownership'
       (element) => element.scrollWidth <= element.clientWidth + 1,
     )).toBe(true);
   }
+});
+
+const installInvoiceHoursFixture = async (page: Page, entries: InvoiceHoursRow[], next: InvoiceHoursRow[] = []) => {
+  const refs = ['pull-billable-hours', 'list-pending-items'].map(slug => ({ slug, version: 1 }));
+  const manifest = { manifest_version: 1, slug: 'invoice-book', publisher: 'recued-core', name: 'Invoice Book',
+    description: 'Prepare and issue invoices.', version: 9, recipes: refs,
+    contents: refs.map(ref => ({ ...ref, type: 'recipe' })), service_kind: 'workflow' };
+  const pack = { ...manifest, manifest, installed: true, installed_any_version: true, pre_install: false,
+    requires: [], recipe_count: 2, recipe_refs: refs, body_visibility_grant_keys: [], body_visibility_grant_count: 0 };
+  const recipes = refs.map(({ slug, version }) => {
+    const pending = slug === 'list-pending-items';
+    return { recipe_id: slug, version, pack_slug: pack.slug, publisher_id: pack.publisher, recipe_hash: 'a'.repeat(64),
+      provably_read_only: pending, spends_per_run: false, recipe: { recipe_id: slug, steps: [], variables: {},
+        metadata: { name: pending ? 'Pending items' : 'Pull hours into pending items' },
+        ...(pending ? { output: { render: [{ type: 'table', rows: [] }] } } : {}) } };
+  });
+  const engagement = { id: 'support', label: 'Client support', client: 'Acme', currency: 'USD',
+    rate_per_hour: 100, revision: 'a'.repeat(64) };
+  const reviews: InvoiceHoursReviewRequest[] = [];
+  const submissions: InvoiceHoursApplyRequest[] = [];
+  await page.exposeFunction('__invoiceHoursRpc', (method: string, input: unknown) => {
+    if (method === 'packs.list') return { result: { packs: [pack], installed_versions: [{ slug: pack.slug, version: pack.version }] } };
+    if (method === 'recipe.list') return { result: { recipes } };
+    if (method === 'records.invoice_hours.engagements') return { result: { engagements: [engagement] } };
+    if (method === 'records.invoice_hours.review') {
+      const request = input as InvoiceHoursReviewRequest;
+      reviews.push(request);
+      return { result: { engagement, entries: request.cursor ? next : entries,
+        ...(!request.cursor && next.length ? { next_cursor: 'next-hours' } : {}) } };
+    }
+    if (method === 'records.invoice_hours.apply') {
+      const request = input as InvoiceHoursApplyRequest;
+      submissions.push(request);
+      if (submissions.length === 1) return { error: { code: 'connection_lost', message: 'Acknowledgement lost.' } };
+      const selected = [...entries, ...next].filter(row => request.entries.some(entry => entry.id === row.id));
+      return { result: { items: selected.map(row => ({ entry_id: row.id, item_id: 'pending-' + row.id })),
+        currency: 'USD', total_cents: selected.reduce((sum, row) => sum + row.amount_cents, 0) } };
+    }
+    return undefined;
+  });
+  await page.addInitScript(() => {
+    const bridge = window as unknown as { __invoiceHoursRpc(method: string, input: unknown): Promise<unknown> };
+    Object.assign(window, { __connectionsFixture: (method: string, input: unknown) => bridge.__invoiceHoursRpc(method, input) });
+  });
+  await page.goto(`${HARNESS_URL}?packs=installed#packs/invoice-book`);
+  const operation = page.locator('[data-recued-pack-app-operation="pull-billable-hours"]');
+  const dialog = page.getByRole('dialog', { name: 'Review hours before billing' });
+  return { operation, dialog, engagement, reviews, submissions };
+};
+
+test('Invoice Book reviews specific hours and retries the same selection after a lost response', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 640 });
+  const entries = [
+    { id: 'am', revision: 'b'.repeat(64), worked_on: '2026-12-02', task: 'Workshop',
+      description: 'Morning work', minutes: 45, amount_cents: 7500 },
+    { id: 'pm', revision: 'c'.repeat(64), worked_on: '2026-12-02', task: 'Workshop',
+      description: 'Afternoon work', minutes: 30, amount_cents: 5000 },
+  ];
+  const { operation, dialog, engagement, submissions } = await installInvoiceHoursFixture(page, entries);
+  await operation.click();
+  await dialog.getByRole('button', { name: 'Use recipe options' }).click();
+  const recipeModal = page.locator('[data-recued-run-modal]');
+  await expect(recipeModal).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(recipeModal).toHaveCount(0);
+  await operation.click();
+  await dialog.getByLabel('Engagement').selectOption('support');
+  await dialog.getByLabel('From', { exact: true }).fill('2026-12-01');
+  await dialog.getByLabel('Through', { exact: true }).fill('2026-12-31');
+  await dialog.getByRole('button', { name: 'Review hours', exact: true }).click();
+  const morning = dialog.getByRole('checkbox', { name: /Morning work/ });
+  const afternoon = dialog.getByRole('checkbox', { name: /Afternoon work/ });
+  const create = dialog.getByRole('button', { name: 'Create pending items' });
+  await expect(morning).toBeVisible();
+  await expect(create).toBeDisabled();
+  await morning.check();
+  await expect(afternoon).not.toBeChecked();
+  await expect(dialog.getByText(/1 selected.*75\.00/)).toBeVisible();
+  await expect(create).toBeInViewport();
+  expect(submissions).toHaveLength(0);
+  await create.click();
+  await expect(dialog.getByRole('alert')).toContainText('connection dropped');
+  await expect(morning).toBeChecked();
+  await create.click();
+  await expect(dialog.getByRole('status')).toContainText(/Created 1 pending item for USD\s+75\.00/);
+  expect(submissions).toHaveLength(2);
+  expect(submissions[0]).toEqual(submissions[1]);
+  expect(submissions[0]).toMatchObject({ engagement_id: 'support', engagement_revision: engagement.revision,
+    from: '2026-12-01', through: '2026-12-31', entries: [{ id: 'am', revision: entries[0]!.revision }] });
+  const pending = dialog.getByRole('link', { name: 'View pending items' });
+  await expect(pending).toHaveAttribute('href', '#packs/invoice-book/use/list-pending-items');
+  await pending.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page).toHaveURL(/#packs\/invoice-book\/use\/list-pending-items$/);
+  await expect(page.getByRole('tab', { name: 'Pending items' })).toHaveAttribute('aria-selected', 'true');
+});
+
+test('Invoice Book keeps billing scope and retry feedback in view while reviewing more hours', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  await page.setViewportSize(desktop);
+  const entries: InvoiceHoursRow[] = Array.from({ length: 12 }, (_, index) => ({
+    id: 'work-' + index, revision: String(index).padStart(64, '0'), worked_on: '2026-12-02',
+    task: 'Client rollout', description: 'Session ' + (index + 1), minutes: 45, amount_cents: 7500,
+  }));
+  const next: InvoiceHoursRow[] = [{
+    id: 'handoff', revision: 'd'.repeat(64), worked_on: '2026-12-03', task: 'Handoff',
+    description: 'Final review', minutes: 30, amount_cents: 5000,
+  }];
+  const { operation, dialog, engagement, reviews, submissions } = await installInvoiceHoursFixture(page, entries, next);
+  await operation.click();
+  await dialog.getByLabel('Engagement').selectOption('support');
+  const from = dialog.getByLabel('From', { exact: true });
+  const through = dialog.getByLabel('Through', { exact: true });
+  await from.fill('2026-12-01');
+  await through.fill('2026-12-31');
+  await dialog.getByRole('button', { name: 'Review hours', exact: true }).press('Enter');
+  const first = dialog.getByRole('checkbox', { name: 'Select Session 1 on 2026-12-02', exact: true });
+  await first.check();
+  await dialog.getByRole('button', { name: 'Load more hours', exact: true }).scrollIntoViewIfNeeded();
+  await dialog.getByRole('button', { name: 'Load more hours', exact: true }).press('Enter');
+  const last = dialog.getByRole('checkbox', { name: 'Select Final review on 2026-12-03', exact: true });
+  await expect(last).toBeFocused();
+  await last.check();
+  await expect(first).toBeChecked();
+  expect(reviews[1]).toEqual({ ...reviews[0], cursor: 'next-hours' });
+  const scroller = dialog.locator('.file-picker-body');
+  expect(await scroller.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+  await expect(from).toBeInViewport({ ratio: 1 });
+  await expect(through).toBeInViewport({ ratio: 1 });
+  await expect(dialog.getByRole('columnheader', { name: 'Work', exact: true })).toBeInViewport({ ratio: 1 });
+  const billing = dialog.getByRole('complementary', { name: 'Billing summary', exact: true });
+  await expect(billing.getByText('2026-12-01 to 2026-12-31', { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(billing.getByText(/2 selected.*125\.00/u)).toBeInViewport({ ratio: 1 });
+  expect(submissions).toHaveLength(0);
+
+  const create = dialog.getByRole('button', { name: 'Create pending items', exact: true });
+  await create.press('Enter');
+  const error = dialog.getByRole('alert');
+  await expect(billing.getByRole('alert')).toBeInViewport({ ratio: 1 });
+  await expect(error).toBeFocused();
+  for (const compact of [{ width: 1280, height: 500 }, { width: 390, height: 640 }]) {
+    await page.setViewportSize(compact);
+    await expect(billing).toBeHidden();
+    await expect(error).toBeInViewport({ ratio: 1 });
+    await expect(error).toBeFocused();
+    await expect(first).toBeChecked();
+    await expect(last).toBeChecked();
+    await page.setViewportSize(desktop);
+    await expect(billing.getByRole('alert')).toBeFocused();
+    await expect(create).toBeInViewport({ ratio: 1 });
+  }
+  await create.press('Enter');
+  await expect(dialog.getByRole('status')).toContainText(/Created 2 pending items for USD\s+125\.00/u);
+  expect(submissions).toHaveLength(2);
+  expect(submissions[0]).toMatchObject({ engagement_id: 'support', engagement_revision: engagement.revision,
+    from: '2026-12-01', through: '2026-12-31', entries: [
+      { id: entries[0]!.id, revision: entries[0]!.revision }, { id: next[0]!.id, revision: next[0]!.revision },
+    ] });
+  expect(submissions[1]).toEqual(submissions[0]);
 });

@@ -35,6 +35,7 @@ import { resolveRecordsMigrationAuthority } from './route-authority.js';
 import {
   recordsNamespaceReviewDigest,
   recordsOwnerPolicyDigest,
+  recordsReviewSchemas,
   recordsRoutePlanDigest,
 } from './review-fence.js';
 import { deriveRecordsSubscriberBindings } from './subscribers.js';
@@ -175,7 +176,8 @@ export const prepareRecordsReviewTarget = async (input: {
     owner,
     version: input.manifest.version,
     catalog: stamped.manifest,
-    schemas,
+    // One order whatever order the manifest's entities came in (the marketplace's database reorders keys).
+    schemas: recordsReviewSchemas(schemas),
     recipes: recipeDigests,
     migration_plans: migrationPlans,
   });
@@ -297,10 +299,14 @@ export const buildRecordsPackUpdateReview = (input: {
   const namespace = input.store.getNamespace(owner);
   if (namespace === null || namespace.state.state === 'incoherent') return null;
   const currentVersion = versionOf(namespace);
+  // Unchanged when the installed artifact's REVIEW digest (over the authored bodies, kept at install) equals this one.
+  // `artifact_digest` binds the lowered runtime bodies and never equals it, so before the review digest was kept
+  // every installed pack read as changed: its same-version re-install was fenced to the records' live counts, and
+  // one record written meanwhile refused it (2026-12-05). A namespace installed before then compares as it did.
   if (currentVersion === 0 || (
     namespace.state.state === 'ready'
     && currentVersion === input.manifest.version
-    && namespace.artifact_digest === input.target.target_artifact_digest
+    && (input.store.reviewArtifactDigest(owner) ?? namespace.artifact_digest) === input.target.target_artifact_digest
   )) return null;
 
   const retention = input.store.getRetention(owner);

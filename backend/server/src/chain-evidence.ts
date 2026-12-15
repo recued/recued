@@ -613,6 +613,14 @@ const chainRuleAdmission = (deps: {
   returned(call) {
     deps.found.addOwn(ownReadRecords(call.slug, call.args, call.result));
   },
+  // D-410 slice 1c — a refusal teaches nothing: the request's or recipe's count starts again (Q4).
+  refused(call) {
+    try {
+      deps.rules.resetForRefusal(deps.key_hash, (deps.now ?? Date.now)());
+    } catch (error) {
+      warn(`the learning of '${call.slug}' was not reset after its refusal`, error);
+    }
+  },
 });
 
 /** D-348 slice 5 — the gates' hook for a run the owner's chat started: a held call on the rule for

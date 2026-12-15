@@ -1,4 +1,4 @@
-import { CALENDAR_EVENT_EDIT_LIMITS, type WorkEntity } from '@recued/contracts';
+import { CALENDAR_EVENT_EDIT_LIMITS, canScheduleTask, type CalendarTaskIdentity, type WorkEntity } from '@recued/contracts';
 import { serializeShellRoute } from '../shell/route.js';
 
 type Task = Extract<WorkEntity, { _kind: 'task' }>;
@@ -20,7 +20,10 @@ export const readCalendarTaskOrigin = (value: unknown): CalendarTaskOrigin | nul
   return { id: row.id, sourceId: row.sourceId, sourceRecordId: row.sourceRecordId as string | null, createdAt: Number(row.createdAt), label: row.label };
 };
 export const calendarTaskHref = (origin: CalendarTaskOrigin): string => serializeShellRoute('data', 'task', origin.id);
-export const canScheduleTask = (task: Task): boolean => !task.done && task.sync_state === 'live' && task.deleted_at == null && !task.pending_write;
+export const calendarTaskReference = (origin: CalendarTaskOrigin): CalendarTaskIdentity => ({
+  id: origin.id, source_id: origin.sourceId, source_record_id: origin.sourceRecordId, created_at: origin.createdAt,
+});
+export { canScheduleTask };
 export const sameCalendarTask = (original: Task, current: WorkEntity | null): current is Task =>
   current?._kind === 'task' && current.id === original.id && current.source_id === original.source_id
   && (current.source_record_id ?? null) === (original.source_record_id ?? null) && current.created_at === original.created_at;

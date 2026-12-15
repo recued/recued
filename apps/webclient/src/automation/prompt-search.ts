@@ -1,4 +1,4 @@
-import { isChatModelSourceId, type PromptSchedule, type PromptScheduleRunOutcome } from '@recued/contracts';
+import { isChatModelSourceId, readReminderEventReference, type PromptSchedule, type PromptScheduleRunOutcome } from '@recued/contracts';
 import type { AutomationChip } from './by-recipe.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../shell/route.js';
@@ -6,7 +6,7 @@ import { promptSearchTimingFields } from './prompt-search-timing.js';
 
 export const promptScheduleHref = (id: string) => serializeShellRoute('automation', 'schedules', 'prompt', id);
 const fold = (text: string) => text.normalize('NFC').toLowerCase().replace(/\s+/gu, ' ').trim();
-export const promptMatchesQuery = (row: Pick<PromptSchedule, 'title' | 'prompt' | 'mode' | 'time_zone' | 'run_at' | 'cron_expression'>, query: string): boolean => {
+export const promptMatchesQuery = (row: Pick<PromptSchedule, 'title' | 'prompt' | 'mode' | 'time_zone' | 'run_at' | 'cron_expression' | 'calendar_follow_up'>, query: string): boolean => {
   const words = fold(query).split(' ').filter(Boolean), body = fold(row.title + ' ' + row.prompt);
   if (words.every(word => body.includes(word))) return true;
   const text = body + ' ' + fold(Object.values(promptSearchTimingFields(row)).join(' '));
@@ -14,7 +14,8 @@ export const promptMatchesQuery = (row: Pick<PromptSchedule, 'title' | 'prompt' 
 };
 /** A paused prompt can still have an older action waiting for its owner. */
 export const promptScheduleChip = (row: PromptSchedule): AutomationChip => {
-  if (row.pending_approvals?.count || row.pending_work?.status === 'needs_attention'
+  if (row.calendar_issue === 'unconfirmed' || row.calendar_issue === 'event_changed'
+    || row.pending_approvals?.count || row.pending_work?.status === 'needs_attention'
     || row.last_outcome?.status === 'needs_approval' || row.last_outcome?.status === 'needs_attention') return 'needs-you';
   if (row.scheduling_issue || ['failed', 'interrupted'].includes(row.last_outcome?.status ?? row.last_status ?? '')) return 'failing';
   return row.enabled ? 'on' : 'off';
@@ -71,6 +72,12 @@ export const readPromptSchedules = (input: unknown): PromptSchedule[] => {
       || row.run_history_available !== undefined && row.run_history_available !== true
       || row.timed_pause !== undefined && (row.mode !== 'recurring' || row.timed_pause !== null && (row.enabled || !at(row.timed_pause.until_at) || !at(row.timed_pause.first_run_at) || row.timed_pause.first_run_at < row.timed_pause.until_at))
       || !validSkipState(row)
+      || row.calendar_follow_up !== undefined && (row.mode !== 'one_shot' || !row.calendar_follow_up
+        || !readReminderEventReference(row.calendar_follow_up.event)
+        || !Number.isSafeInteger(row.calendar_follow_up.minutes_after_end)
+        || row.calendar_follow_up.minutes_after_end < 1 || row.calendar_follow_up.minutes_after_end > 10_080)
+      || row.calendar_resume_available !== undefined && (!row.calendar_follow_up || typeof row.calendar_resume_available !== 'boolean')
+      || row.calendar_issue !== undefined && (!row.calendar_follow_up || !['unconfirmed', 'event_cancelled', 'event_changed'].includes(row.calendar_issue))
       || row.run_request_scope !== undefined && !id(row.run_request_scope)
       || row.managed_by !== undefined && row.managed_by !== 'agenda'
       || row.pending_approvals != null && (!Number.isSafeInteger(row.pending_approvals.count) || row.pending_approvals.count < 1 || !id(row.pending_approvals.plan_id)

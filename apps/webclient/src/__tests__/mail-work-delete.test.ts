@@ -28,7 +28,7 @@ const open = async ({ separate = false }: { separate?: boolean } = {}) => {
   const listeners = new Map<string, EventListener>();
   const root = { innerHTML: '', ownerDocument: { activeElement: null, visibilityState: 'visible' },
     addEventListener: (name: string, listener: EventListener) => listeners.set(name, listener),
-    removeEventListener: (name: string) => listeners.delete(name), replaceChildren() {}, querySelector: () => null,
+    removeEventListener: (name: string) => listeners.delete(name), replaceChildren() {}, querySelector: () => null, querySelectorAll: () => [],
   };
   const navigate = vi.fn<(hash: string) => void>();
   const callers: MailWorkCallers = {
@@ -75,7 +75,7 @@ describe('Delete on the work page', () => {
     expect(separate.root.innerHTML).toContain(separateQuestion);
     expect(separate.root.innerHTML).not.toContain('following this email again');
   });
-  // The question sits at the end of a long page, so its answer is shown there.
+  // Refusals are shown next to the question.
   const besideQuestion = (html: string, text: string) => html.indexOf(text) > html.indexOf(question) && html.includes(question);
   it('tells the owner to update an older server and keeps the work', async () => {
     const f = await open();

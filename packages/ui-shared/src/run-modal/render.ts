@@ -12,6 +12,9 @@ import {
   buildTargetRequiredMessage,
   CRON_PRESETS,
   describeCron,
+  formatReminderWhen,
+  readMonthlyWorkingDay,
+  WORKING_DAY_CRON_PRESETS,
   DEFAULT_MISSED_SCHEDULE_POLICY,
   MAIL_FACT_BUILTIN_TYPES,
   MISSED_SCHEDULE_POLICIES,
@@ -23,6 +26,7 @@ import {
 } from '@recued/contracts';
 
 import { e } from '../template.js';
+import { renderScheduleMailboxSyncFields } from '../schedule-mailbox-sync.js';
 import { formatRecipeRunFacts } from '../run-facts.js';
 import { runFailureReason } from '../run-failure-reason.js';
 import {
@@ -56,6 +60,7 @@ export const RUN_MODAL_TAB_ATTR = 'data-recued-run-modal-tab';
 /** D-319 — the "Run as" / "Add to" dish choice. */
 export const RUN_MODAL_DISH_ATTR = 'data-recued-run-modal-dish';
 export const RUN_MODAL_CONFIG_ATTR = 'data-recued-run-modal-config';
+export const RUN_MODAL_ADVANCED_CONFIG_ATTR = 'data-recued-run-modal-advanced-config';
 /** D-320 §4 — a Connection line's select; the value is its slot. */
 export const RUN_MODAL_CONNECTION_ATTR = 'data-recued-run-modal-connection';
 export const RUN_MODAL_TARGET_ATTR = 'data-recued-run-modal-target';
@@ -63,6 +68,8 @@ export const RUN_MODAL_TARGET_WARNING_ATTR = 'data-recued-run-modal-target-warni
 export const RUN_MODAL_CONTEXT_ATTR = 'data-recued-run-modal-context';
 export const RUN_MODAL_IDENTITY_ATTR = 'data-recued-run-modal-identity';
 export const RUN_MODAL_RESULT_ATTR = 'data-recued-run-modal-result';
+export const RUN_MODAL_RESULT_SHORTCUT_ATTR = 'data-recued-run-modal-result-shortcut';
+export const RUN_MODAL_SCHEDULE_SECONDARY_ATTR = 'data-recued-run-modal-schedule-secondary';
 export const RUN_MODAL_FACTS_ATTR = 'data-recued-run-modal-facts';
 /** Why a run returned errors: the first error's message and step (D-312). */
 export const RUN_MODAL_REASON_ATTR = 'data-recued-run-modal-reason';
@@ -100,6 +107,7 @@ export const factControlId = (control: string): string => `run-modal-fact-${cont
 export interface RunModalCaps {
   desktopFieldGrid?: boolean;
   prefillSource?: string;
+  submitLabel?: string;
   canExecute: boolean;
   canSchedule: boolean;
   canPreapprove?: boolean;
@@ -199,6 +207,10 @@ const renderTabFrame = (state: RunModalState, body: string, primary = ''): strin
   `<div class="run-modal-scroll" data-run-modal-scroll-tab="${state.tab}">${body}</div><footer class="run-modal-footer run-modal-actions">
     <button type="button" class="run-modal-button" ${RUN_MODAL_ACTION_ATTR}="cancel"${state.executing || state.mutating || state.trigger_mutating ? ' aria-disabled="true"' : ''}>Cancel</button>${primary}</footer>`;
 
+const renderRuleErrorShortcut = (errorId: string): string =>
+  `<button type="button" class="run-modal-button" ${RUN_MODAL_ACTION_ATTR}="view-error"
+    aria-controls="${errorId}" hidden>View error</button>`;
+
 const renderRunTab = (
   state: RunModalState,
   recipe: ServerRecipeListEntry,
@@ -211,7 +223,7 @@ const renderRunTab = (
   // applies to this run alone.
   const shownConfig = configTextAsDish(
     state.config_text,
-    dishes.find((dish) => dish.dish_id === state.dish_id)?.config_overlay,
+    dishes.find((dish) => dish.dish_id === state.dish_id),
   );
   // D-320 — the Connection lines, preselected from the dish it runs as; the
   // settings they stand in for are not asked.
@@ -222,7 +234,12 @@ const renderRunTab = (
       <select id="run-modal-connection-${e(line.slot)}" class="run-modal-select" ${RUN_MODAL_CONNECTION_ATTR}="${e(line.slot)}">${line.options.map((option) => {
         const selected = (state.connection_choice[line.slot] ?? line.selected) === option.value;
         return `<option value="${e(option.value)}"${selected ? ' selected' : ''}>${e(option.label)}</option>`;
-      }).join('')}</select>`).join('');
+      }).join('')}</select>`);
+  const dishChoice = renderDishChoice(state, dishes, 'Run as');
+  const choices = dishChoice === '' ? connectionRows : [dishChoice, ...connectionRows];
+  const runChoices = caps.desktopFieldGrid && choices.length > 1
+    ? `<div class="run-modal-run-choices">${choices.map((choice) => `<div>${choice}</div>`).join('')}</div>`
+    : choices.join('');
   let hasConfigValues = false;
   try {
     hasConfigValues = Object.keys(parseRunConfig(state.config_text)).length > 0;
@@ -242,7 +259,9 @@ const renderRunTab = (
   const configBody = widgetRows.length > 0
     ? `
         <div class="run-modal-fields">${widgetRows}</div>
-        <details class="run-modal-advanced"${hasConfigValues ? ' open' : ''}>
+        <details class="run-modal-advanced" ${RUN_MODAL_ADVANCED_CONFIG_ATTR}${
+          hasConfigValues && caps.submitLabel === undefined ? ' open' : ''
+        }>
           <summary>Advanced — raw config JSON</summary>
           ${jsonField}
         </details>`
@@ -316,7 +335,7 @@ const renderRunTab = (
   const contextReview = contextJson === ''
     ? ''
     : `
-      <details class="run-modal-context-review" open>
+      <details class="run-modal-context-review"${caps.submitLabel === undefined ? ' open' : ''}>
         <summary>Context JSON (prefilled)</summary>
         <pre ${RUN_MODAL_CONTEXT_ATTR}>${e(contextJson)}</pre>
       </details>`;
@@ -324,10 +343,10 @@ const renderRunTab = (
   const runFacts = state.result === null
     ? null
     : formatRecipeRunFacts(state.result.run_facts);
+  const resultStatus = state.result === null ? '' : runResultStatusLabel(state.result);
   // Only where the status says "Run returned errors": a hold and a terminated
   // run say what they are already.
-  const failureReason = state.result !== null
-    && runResultStatusLabel(state.result) === 'Run returned errors'
+  const failureReason = state.result !== null && resultStatus === 'Run returned errors'
     ? runFailureReason(state.result.errors)
     : null;
   // D-321 P2 / C2 — what the failed step needed, read from this very result.
@@ -339,10 +358,10 @@ const renderRunTab = (
     ? state.run_next_step.step
     : null;
   const result = state.run_error !== null
-    ? `<div ${RUN_MODAL_RESULT_ATTR} role="alert">${nextStep === null ? e(state.run_error) : renderNextStep(nextStep, state)}</div>`
+    ? `<div id="run-modal-result" ${RUN_MODAL_RESULT_ATTR} tabindex="-1" role="alert">${nextStep === null ? e(state.run_error) : renderNextStep(nextStep, state)}</div>`
     : state.result !== null
-      ? `<div ${RUN_MODAL_RESULT_ATTR} role="status" aria-live="polite" aria-atomic="true">
-          <span>${e(runResultStatusLabel(state.result))}</span>
+      ? `<div id="run-modal-result" ${RUN_MODAL_RESULT_ATTR} tabindex="-1" role="status" aria-live="polite" aria-atomic="true">
+          <span>${e(resultStatus)}</span>
           ${runFacts === null
             ? `<span> · ${e(String(state.result.duration_ms))} ms · ${e(plural(state.result.steps.length, 'step'))}</span>`
             : `<span class="run-modal-facts" ${RUN_MODAL_FACTS_ATTR}>${e(runFacts)}</span>`}
@@ -352,27 +371,48 @@ const renderRunTab = (
           ${resultStep === null ? '' : `<div class="run-modal-next">${renderNextStep(resultStep, state)}</div>`}
         </div>`
       : '';
+  const outcome = state.run_error !== null ? 'Run error' : resultStatus;
+  const resultShortcut = !state.executing && outcome !== ''
+    ? `<div ${RUN_MODAL_RESULT_SHORTCUT_ATTR} hidden>
+        <span id="run-modal-outcome" class="run-modal-copy">${e(outcome)}</span>
+        <button type="button" class="run-modal-button" ${RUN_MODAL_ACTION_ATTR}="view-result"
+          aria-controls="run-modal-result" aria-describedby="run-modal-outcome">View result</button>
+      </div>`
+    : '';
+  const beforeRunId = 'run-modal-before-run';
+  const beforeRunNotice = state.before_run === null ? '' : `
+      <div id="${beforeRunId}" class="run-modal-before" ${RUN_MODAL_BEFORE_RUN_ATTR} tabindex="-1" role="status">
+        ${renderNextStep(state.before_run, state)}
+      </div>`;
+  const warningShortcut = beforeRunNotice !== '' && state.next_action_status !== 'done'
+    && !state.executing && outcome === ''
+    ? `<button type="button" class="run-modal-button" ${RUN_MODAL_ACTION_ATTR}="view-before-run"
+        aria-controls="${beforeRunId}" hidden>Review setup warning</button>`
+    : '';
+  const feedbackShortcut = resultShortcut || warningShortcut;
 
   const notWired = caps.canExecute
     ? ''
     : '<p class="run-modal-meta">Running is not available on this server yet.</p>';
 
-  return renderTabFrame(state, `
-      ${renderDishChoice(state, dishes, 'Run as')}
-      ${connectionRows}
-      ${targetBody}
-      ${configBody}
-      ${contextReview}
-      ${notWired}
-      ${state.before_run === null ? '' : `<div class="run-modal-before" ${RUN_MODAL_BEFORE_RUN_ATTR} role="status">${renderNextStep(state.before_run, state)}</div>`}
-      ${result}`, `
+  const runButton = `
         <button type="button" class="run-modal-button run-modal-button--primary"
           ${RUN_MODAL_ACTION_ATTR}="confirm-run"
           ${!caps.canExecute || !gate.assessment.ok ? 'disabled' : ''}
           ${state.executing ? 'aria-disabled="true" aria-busy="true"' : ''}>
-          ${state.executing ? 'Running...' : 'Run'}
-        </button>
-`);
+          ${state.executing ? 'Running...' : e(caps.submitLabel ?? 'Run')}
+        </button>`;
+  const footer = caps.canSchedule || caps.canTrigger
+    ? feedbackShortcut + runButton
+    : runButton + feedbackShortcut;
+  return renderTabFrame(state, `
+      ${runChoices}
+      ${targetBody}
+      ${configBody}
+      ${contextReview}
+      ${notWired}
+      ${beforeRunNotice}
+      ${result}`, footer);
 };
 
 /** D-215 slice 5 — a schedule's cadence line, MODE-FIRST.
@@ -391,7 +431,8 @@ const cadenceLine = (s: ServerSchedule): string =>
           ? new Date(s.run_at).toLocaleString()
           : 'time not set',
       )}`
-    : `${e(describeCron(s.cron_expression))} <code>${e(s.cron_expression)}</code>`;
+    : readMonthlyWorkingDay(s.cron_expression.trim().split(/\s+/)) ? e(describeCron(s.cron_expression))
+      : `${e(describeCron(s.cron_expression))} <code>${e(s.cron_expression)}</code>`;
 
 const scheduleActionName = (
   action: string,
@@ -454,21 +495,30 @@ const renderScheduleRow = (
   lastError: string | null,
   mutating: boolean,
   dishLabel: string,
+  canEditWorkingDay: boolean,
 ): string => {
   const scheduleId = schedule.schedule_id;
   const busyAttrs = mutating
     ? ' aria-disabled="true" aria-busy="true"'
     : '';
+  const zone = schedule.time_zone;
+  const workingDay = schedule.mode !== 'one_shot' && readMonthlyWorkingDay(schedule.cron_expression.trim().split(/\s+/));
+  const nextRun = (at: number): string => workingDay && zone
+    ? `${formatReminderWhen(at, zone, Date.now())} · ${zone}` : new Date(at).toLocaleString();
   return `
   <li class="run-modal-rule-row">
     <div>
       <div>${cadenceLine(schedule)}${enabled ? '' : ' — paused'}${dishLabel}</div>
       <div class="run-modal-meta">next ${
-        enabled && nextRunAt !== null ? e(new Date(nextRunAt).toLocaleString()) : '—'
+        enabled && nextRunAt !== null ? e(nextRun(nextRunAt)) : '—'
       }${lastError ? ` · ${e(lastError)}` : ''}</div>
+      ${schedule.working_day_closed_dates?.length ? `<div class="run-modal-meta">Closed dates · ${e(schedule.working_day_closed_dates.join(', '))}</div>` : ''}
       ${renderMissedPolicy(schedule, mutating)}
     </div>
     <div class="run-modal-actions">
+      ${canEditWorkingDay && readMonthlyWorkingDay(schedule.cron_expression.trim().split(/\s+/))
+        ? `<button type="button" class="run-modal-button" ${RUN_MODAL_ACTION_ATTR}="edit-working-day"
+          ${RUN_MODAL_RULE_ID_ATTR}="${e(scheduleId)}"${busyAttrs}>Edit timing</button>` : ''}
       <button type="button" class="run-modal-button"
         aria-label="${scheduleActionName(enabled ? 'Pause' : 'Resume', schedule)}"
         ${RUN_MODAL_ACTION_ATTR}="toggle-schedule:${enabled ? 'off' : 'on'}"
@@ -481,6 +531,16 @@ const renderScheduleRow = (
         ${RUN_MODAL_RULE_ID_ATTR}="${e(scheduleId)}"${busyAttrs}>Remove</button>
     </div>
   </li>`;
+};
+
+export const renderWorkingDayPreview = (value: RunModalState['working_day_preview']): string => {
+  if (value === undefined) return '';
+  if (value === 'loading') return 'Checking the next three runs…';
+  if ('error' in value) return `<p>${e(value.error)}</p><button type="button" class="run-modal-button"
+    ${RUN_MODAL_ACTION_ATTR}="preview-working-day">Retry dates</button>`;
+  return `<p class="run-modal-copy">Next runs · ${e(value.time_zone)}</p>`
+    + (value.next_runs.length ? `<ul>${value.next_runs.map(at => `<li>${e(formatReminderWhen(at, value.time_zone, Date.now()))}</li>`).join('')}</ul>`
+      : '<p>No upcoming run could be calculated.</p>');
 };
 
 const renderScheduleTab = (
@@ -505,29 +565,37 @@ const renderScheduleTab = (
         s.last_error,
         state.mutating,
         dishOfRow(dishes, s.dish_id),
+        state.working_day_available === true && state.can_edit_working_day === true,
       ),
     )
     .join('');
   const list = state.schedules.length === 0
     ? '<p class="run-modal-meta">No schedules for this recipe yet.</p>'
     : `<ul class="run-modal-rule-list" role="list">${rows}</ul>`;
+  const errorId = 'run-modal-schedule-error';
   const error = state.schedule_error !== null
-    ? `<div ${RUN_MODAL_SCHEDULE_ERROR_ATTR} role="alert" class="run-modal-target-warning">${e(state.schedule_error)}</div>`
+    ? `<div id="${errorId}" ${RUN_MODAL_SCHEDULE_ERROR_ATTR} tabindex="-1" role="alert" class="run-modal-target-warning">${e(state.schedule_error)}</div>`
     : '';
-  return renderTabFrame(state, `
-      ${error}
-      ${list}
-      ${renderDishChoice(state, dishes, 'Add to')}
+  const editTiming = state.editing_working_day !== undefined;
+  const workingDay = state.repeat && state.working_day_available
+    ? readMonthlyWorkingDay(state.preset_expression.trim().split(/\s+/)) : null;
+  const canSaveTiming = !workingDay || (typeof state.working_day_preview === 'object'
+    && 'next_runs' in state.working_day_preview && state.working_day_preview.next_runs.length > 0);
+  const workingDayOptions = state.working_day_available ? `<optgroup label="Monthly working days">
+    ${WORKING_DAY_CRON_PRESETS.map(p => `<option value="${p.expression}"${p.expression === state.preset_expression ? ' selected' : ''}>${p.label}</option>`).join('')}
+    </optgroup>` : '';
+  const timing = `
       <label class="run-modal-copy" for="run-modal-preset">Run on a schedule</label>
       <div class="run-modal-actions">
-        <label class="run-modal-copy">
+        ${editTiming ? '' : `<label class="run-modal-copy">
           <input type="checkbox" id="run-modal-repeat" ${RUN_MODAL_REPEAT_ATTR}
             ${state.repeat ? 'checked' : ''} />
           Repeat
-        </label>
+        </label>`}
         ${state.repeat
           ? `<select id="run-modal-preset" class="run-modal-select" ${RUN_MODAL_PRESET_ATTR}>
-          ${CRON_PRESETS.map((p) => `<option value="${e(p.expression)}"${p.expression === state.preset_expression ? ' selected' : ''}>${e(p.label)}</option>`).join('')}
+          ${editTiming ? '' : CRON_PRESETS.map((p) => `<option value="${e(p.expression)}"${p.expression === state.preset_expression ? ' selected' : ''}>${e(p.label)}</option>`).join('')}
+          ${workingDayOptions}
         </select>`
           : `<input type="datetime-local" id="run-modal-preset" class="run-modal-select"
              ${RUN_MODAL_RUN_AT_ATTR} value="${e(state.run_at_local)}"
@@ -542,21 +610,59 @@ const renderScheduleTab = (
                const note = describePickedInstantOnServer(picked, state.server_time_zone);
                return note === null ? '' : `<p class="run-modal-copy" ${RUN_MODAL_SERVER_TIME_ATTR}>${e(note)}</p>`;
              })()}`}
-        ${state.repeat ? `<label class="run-modal-copy" for="run-modal-new-missed-policy">
+        ${state.repeat && !editTiming ? `<label class="run-modal-copy" for="run-modal-new-missed-policy">
           If it is missed:
           <select id="run-modal-new-missed-policy" class="run-modal-select"
             ${RUN_MODAL_NEW_MISSED_POLICY_ATTR}>${
               missedPolicyOptions(state.missed_policy)
             }</select>
         </label>` : ''}
-      </div>`, `        <button type="button" class="run-modal-button run-modal-button--primary"
-          ${RUN_MODAL_ACTION_ATTR}="add-schedule"${state.mutating ? ' aria-disabled="true" aria-busy="true"' : ''}>
-          ${state.repeat ? 'Add schedule' : 'Schedule once'}
+      </div>`;
+  const editor = `
+      ${editTiming ? '<h3 class="run-modal-copy">Edit working-day timing</h3>' : renderDishChoice(state, dishes, 'Add to')}
+      ${editTiming ? timing : `<div class="run-modal-schedule-timing">${timing}</div>`}
+      ${workingDay ? `<div class="run-modal-actions run-modal-working-day-fields">
+        <div>
+          <label class="run-modal-copy" for="run-modal-working-day-time">Run at</label>
+          <input type="time" class="run-modal-select" id="run-modal-working-day-time" data-working-day-time
+            value="${e(state.working_day_time ?? workingDay.time)}"${state.mutating ? ' disabled' : ''}>
+        </div>
+        <div>
+          <label class="run-modal-copy" for="run-modal-working-day-dates">Closed dates (optional)</label>
+          <textarea class="run-modal-select" id="run-modal-working-day-dates" data-working-day-dates
+            placeholder="YYYY-MM-DD, YYYY-MM-DD" rows="2" maxlength="4026"${state.mutating ? ' disabled' : ''}>${e(state.working_day_dates ?? '')}</textarea>
+        </div>
+        ${state.working_day_calendars?.length ? `<div class="run-modal-working-day-calendar">
+          <label class="run-modal-copy" for="run-modal-closure-calendar">Closure calendar</label>
+          <select class="run-modal-select" id="run-modal-closure-calendar" data-working-day-calendar${state.mutating ? ' disabled' : ''}>
+            <option value="">None</option>
+            ${state.working_day_calendars.map(calendar => `<option value="${e(calendar.calendar_id)}"${calendar.calendar_id === state.working_day_calendar_id
+              ? ' selected' : ''}>${e(calendar.name)}</option>`).join('')}
+          </select>
+        </div>` : ''}
+      </div><div data-working-day-preview role="status" class="run-modal-meta">${renderWorkingDayPreview(state.working_day_preview)}</div>` : ''}
+      ${state.repeat && !editTiming && state.schedule_mailboxes && state.schedule_mailboxes.length > 0
+        ? `<div class="run-modal-actions">${renderScheduleMailboxSyncFields(
+            state.schedule_mailboxes, state.schedule_mailbox ?? '', state.schedule_mailbox_age ?? '30',
+            'run-modal-select', undefined, state.mutating,
+          )}</div>` : ''}`;
+  const cancelEdit = editTiming ? `<button type="button" class="run-modal-button"
+    ${RUN_MODAL_ACTION_ATTR}="cancel-working-day"${state.mutating ? ' disabled' : ''}>Cancel edit</button>` : '';
+  const review = caps.canPreapprove && !state.repeat ? `<button type="button" class="run-modal-button"
+    ${RUN_MODAL_ACTION_ATTR}="review-schedule"${state.mutating ? ' aria-disabled="true" aria-busy="true"' : ''}>
+    Review and pre-approve
+  </button>` : '';
+  const secondary = cancelEdit + review;
+  return renderTabFrame(state, `
+      ${error}
+      ${list}
+      <div class="run-modal-rule-editor">${editor}</div>`, `
+        ${error ? renderRuleErrorShortcut(errorId) : ''}
+        <button type="button" class="run-modal-button run-modal-button--primary"
+          ${RUN_MODAL_ACTION_ATTR}="add-schedule"${state.mutating ? ' aria-disabled="true" aria-busy="true"' : canSaveTiming ? '' : ' aria-disabled="true"'}>
+          ${editTiming ? 'Save timing' : state.repeat ? 'Add schedule' : 'Schedule once'}
         </button>
-        ${caps.canPreapprove && !state.repeat ? `<button type="button" class="run-modal-button"
-          ${RUN_MODAL_ACTION_ATTR}="review-schedule"${state.mutating ? ' aria-disabled="true" aria-busy="true"' : ''}>
-          Review and pre-approve
-        </button>` : ''}
+        ${secondary ? `<div ${RUN_MODAL_SCHEDULE_SECONDARY_ATTR}>${secondary}</div>` : ''}
 `);
 };
 
@@ -616,8 +722,9 @@ const renderTriggerTab = (
   const list = state.triggers.length === 0
     ? '<p class="run-modal-meta">No event triggers for this recipe yet.</p>'
     : `<ul class="run-modal-rule-list" role="list">${rows}</ul>`;
+  const errorId = 'run-modal-trigger-error';
   const error = state.trigger_error !== null
-    ? `<div ${RUN_MODAL_TRIGGER_ERROR_ATTR} role="alert" class="run-modal-target-warning">${e(state.trigger_error)}</div>`
+    ? `<div id="${errorId}" ${RUN_MODAL_TRIGGER_ERROR_ATTR} tabindex="-1" role="alert" class="run-modal-target-warning">${e(state.trigger_error)}</div>`
     : '';
   const kindButton = (kind: 'pattern' | 'mail_fact', label: string): string => `
         <button type="button" class="run-modal-button"
@@ -631,17 +738,19 @@ const renderTriggerTab = (
         <input id="run-modal-pattern" type="text" class="run-modal-select"
           ${RUN_MODAL_PATTERN_ATTR} value="${e(state.pattern_text)}"
           placeholder="e.g. data.mail.*" />
-
       </div>`;
   return renderTabFrame(state, `
       ${error}
       ${list}
-      ${renderDishChoice(state, dishes, 'Add to')}
-      <div class="run-modal-actions" role="group" aria-label="What sets it off">
-        ${kindButton('pattern', 'An event pattern')}
-        ${kindButton('mail_fact', 'A mail fact')}
-      </div>
-      ${form}`, `<button type="button" class="run-modal-button run-modal-button--primary"
+      <div class="run-modal-rule-editor">
+        ${renderDishChoice(state, dishes, 'Add to')}
+        <div class="run-modal-actions" role="group" aria-label="What sets it off">
+          ${kindButton('pattern', 'An event pattern')}
+          ${kindButton('mail_fact', 'A mail fact')}
+        </div>
+        ${form}
+      </div>`, `${error ? renderRuleErrorShortcut(errorId) : ''}
+      <button type="button" class="run-modal-button run-modal-button--primary"
         ${RUN_MODAL_ACTION_ATTR}="add-trigger"${state.trigger_kind === 'pattern' && state.pattern_text.trim().length === 0 ? ' disabled' : busyAttrs}>Add trigger</button>`);
 };
 
@@ -786,7 +895,7 @@ export const renderRunModal = (
       : renderRunTab(state, recipe, caps, dishes);
   return `
     <div ${RUN_MODAL_OVERLAY_ATTR}="${e(recipe.recipe_id)}">
-      <section class="${RUN_MODAL_PANEL_CLASS}" role="dialog" aria-modal="true" aria-label="Run a Recipe" tabindex="-1">
+      <section class="${RUN_MODAL_PANEL_CLASS}" role="dialog" aria-modal="true" aria-label="${caps.submitLabel === undefined ? 'Run a Recipe' : e(title)}" tabindex="-1">
         <header class="run-modal-header">
           <h2 class="run-modal-title">${e(title)}</h2>
           <div class="run-modal-recipe-id" ${RUN_MODAL_IDENTITY_ATTR}

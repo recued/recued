@@ -66,6 +66,22 @@ describe('canonical op tools — listing', () => {
     expect(names).not.toContain(`${CANONICAL_OP_TOOL_PREFIX}contact.update`);
     expect(names).toContain(`${CANONICAL_OP_TOOL_PREFIX}contact.read`);
   });
+
+  // 2026-12-01 (the owner: "do ... MCP tool labels for the Claude directory") — the
+  // directory's policy 5.E asks every tool for `title`, `readOnlyHint` and
+  // `destructiveHint`; a canonical tool carries all three on the door.
+  it("labels each one on the door: its title, and its verb's read or write hints", async () => {
+    const res = await _testing.handleToolsList(depsWith()) as {
+      tools: Array<{ name: string; annotations?: Record<string, unknown> }>;
+    };
+    const byName = new Map(res.tools.map((t) => [t.name, t.annotations]));
+    expect(byName.get(`${CANONICAL_OP_TOOL_PREFIX}contact.read`)).toEqual({
+      title: 'Read a contact in a connected app', readOnlyHint: true, destructiveHint: false,
+    });
+    expect(byName.get(`${CANONICAL_OP_TOOL_PREFIX}deal.delete`)).toEqual({
+      title: 'Delete a deal in a connected app', readOnlyHint: false, destructiveHint: true,
+    });
+  });
 });
 
 describe('canonical op tools — dispatch', () => {

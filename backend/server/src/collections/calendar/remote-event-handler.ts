@@ -1,12 +1,13 @@
 import {
-  CALENDAR_EVENT_EDIT_LIMITS, RpcError, type CalendarCollectionCaps, type CalendarEventPatch,
+  AVAILABILITY_POLL_LIMITS, CALENDAR_EVENT_EDIT_LIMITS, DAY_MS, RpcError, normalizeCalendarEventGuests,
+  type CalendarCollectionCaps, type CalendarEventPatch,
   type CalendarEventRef, type CalendarEventSnapshot, type CalendarEventUpdateRequest,
   type CalendarEventDeleteRequest, type CalendarEventDeleteResult,
   type CalendarEventDeletionCheckRequest, type CalendarEventDeletionState, type CanonicalEvent,
 } from '@recued/contracts';
 import type { CalendarDispatcherDeps } from './calendar-dispatcher.js';
 import type { CalendarCollection } from './calendar-collection.js';
-import type { ProviderEventEditContext, ProviderEventPayload } from './provider.js';
+import type { ProviderEventEditContext, ProviderEventPayload, ProviderOccurrenceTarget } from './provider.js';
 import {
   checkCalendarEventDeletion, deleteCalendarEvent, getCalendarEvent, refOf, updateCalendarEvent,
   validateCalendarEventPatch,
@@ -50,14 +51,14 @@ const updateError = ownerWriteError({
   quota_exceeded: ['Your calendar is busy. Check the saved event before trying again.', 429],
   upstream_error: ['The calendar could not confirm the save. Check the saved event before trying again.', 502],
 });
-// The event surface adds "Check the event before trying again." to each of these.
-const deleteError = ownerWriteError({
+// The event surface adds the status check to each of these errors.
+const deleteError = (occurrence = false) => ownerWriteError({
   resource_conflict: ['This event changed in its calendar.', 409],
   unauthorized: ['Reconnect this calendar.', 401],
-  forbidden: ['Your calendar no longer allows deleting this event.', 403],
+  forbidden: [occurrence ? 'Google no longer allows cancelling this occurrence.' : 'Your calendar no longer allows deleting this event.', 403],
   not_found: ['Its calendar no longer has this event.', 404],
   quota_exceeded: ['Your calendar is busy.', 429],
-  upstream_error: ['The calendar could not confirm the deletion.', 502],
+  upstream_error: [occurrence ? 'Google could not confirm the cancellation.' : 'The calendar could not confirm the deletion.', 502],
 });
 const binding = (deps: CalendarDispatcherDeps, ref: CalendarEventRef, collection: CalendarCollection, incarnation: string | null, version?: string) => {
   const row = collection.table.get(ref.source_id);
@@ -102,8 +103,39 @@ const checkPayload = (ref: CalendarEventRef, calendar: string, payload: Provider
     throw new RpcError('upstream_error', 'The calendar returned a different event. Your draft is kept.', 502);
   }
 };
+const googleOccurrenceParent = (collection: CalendarCollection, event: CanonicalEvent): string | undefined => {
+  const parent = event.recurring_event_id;
+  return collection.provider.kind === 'gcal' && typeof parent === 'string' && parent.trim() && parent !== event.source_id
+    ? parent : undefined;
+};
+const occurrenceTarget = (input: CalendarEventDeletionCheckRequest): ProviderOccurrenceTarget | undefined => {
+  const target = input?.occurrence;
+  if (target === undefined) return undefined;
+  if (!target || Array.isArray(target) || typeof target.calendar_id !== 'string' || !target.calendar_id.trim()
+    || target.calendar_id.length > 4096 || typeof target.series_id !== 'string' || !target.series_id.trim()
+    || target.series_id.length > 4096 || target.series_id === input.source_id) {
+    throw new RpcError('invalid_args', 'Review a single Google Calendar occurrence.', 400);
+  }
+  return { calendar_id: target.calendar_id, series_id: target.series_id, source_id: input.source_id };
+};
+const notifyEditGuests = (context: ProviderEventEditContext, event: CanonicalEvent): boolean =>
+  context.notify_attendees ?? Boolean(event.attendees?.length);
+
+const availabilityPollGuests = (event: CanonicalEvent, emails: readonly string[]) => {
+  const duration = event.end_at - event.start_at;
+  if (duration <= 0 || duration > DAY_MS || duration % 60_000 !== 0) return undefined;
+  try {
+    const organizer = event.organizer?.email.trim().toLowerCase();
+    const guests = normalizeCalendarEventGuests(emails.filter(email => email.trim().toLowerCase() !== organizer)
+      .map(email => ({ email })));
+    return guests.length && guests.length <= AVAILABILITY_POLL_LIMITS.max_guests ? guests : undefined;
+  } catch { return undefined; }
+};
+
 export const calendarEventEditView = (deps: CalendarDispatcherDeps, ref: CalendarEventRef, collection: CalendarCollection, context: ProviderEventEditContext): CalendarEventSnapshot => {
   const base = getCalendarEvent(deps, ref), { read_only_reason: _old, ...view } = base;
+  const occurrence = googleOccurrenceParent(collection, context.payload.event);
+  const recurringReadOnly = 'Edit recurring events in their connected calendar.';
   let allowed = fields.filter(key => context.editable_fields.includes(key));
   let validZone = true;
   try { new Intl.DateTimeFormat('en', { timeZone: base.event.timezone }); } catch { validZone = false; }
@@ -113,20 +145,34 @@ export const calendarEventEditView = (deps: CalendarDispatcherDeps, ref: Calenda
   const versionUsable = (collection.provider.kind === 'graph' ? /^(?:W\/)?"[^"\r\n]+"$/ : /^"[^"\r\n]+"$/).test(context.payload.etag ?? '');
   const reason = writeReason(deps, ref, collection) ?? context.read_only_reason
     ?? (base.event.status === 'cancelled' ? 'Cancelled events cannot be edited.' : undefined)
-    ?? (base.event.is_recurring ? 'Edit recurring events in their connected calendar.' : undefined)
+    ?? (base.event.is_recurring && !occurrence ? recurringReadOnly : undefined)
     ?? (!base.incarnation || !versionUsable ? 'This event has no verifiable provider version. Refresh its calendar before editing.' : undefined)
     ?? (oversized ? 'This event exceeds the editor’s text limit. Edit it in its connected calendar.' : undefined)
     ?? (!allowed.length ? 'This event does not allow these changes.' : undefined);
-  const notices = [context.edit_notice, !validZone && !base.event.is_all_day ? 'Date editing is unavailable for this event’s time zone.' : undefined].filter(Boolean);
   const row = collection.table.get(ref.source_id)!.event;
+  const occurrenceNotice = notifyEditGuests(context, row)
+    ? 'Google will be asked to notify existing guests.'
+    : 'Guest notification request is off for this save.';
+  const editNotice = occurrence ? occurrenceNotice : context.edit_notice;
+  const notices = [editNotice, !validZone && !base.event.is_all_day ? 'Date editing is unavailable for this event’s time zone.' : undefined].filter(Boolean);
   const guests = Boolean(row.attendees?.length);
-  const deletable = deleteReason(deps, ref, collection) === undefined && context.read_only_reason === undefined
-    && base.event.status !== 'cancelled' && !base.event.is_recurring && Boolean(base.incarnation) && versionUsable
-    && organizes(collection, row);
-  return { ...view, editable: !reason, editable_fields: allowed, provider_verified: true,
-    ...(deletable ? { provider_delete: { notice: deleteNotice(collection.provider.kind,
+  const pollGuests = !reason && collection.provider.kind === 'gcal' && context.poll_guest_emails
+    && !base.event.is_recurring && !row.is_all_day && organizes(collection, row)
+    && allowed.includes('start_at') && allowed.includes('end_at') ? availabilityPollGuests(row, context.poll_guest_emails) : undefined;
+  const canDelete = deleteReason(deps, ref, collection) === undefined && context.read_only_reason === undefined
+    && base.event.status !== 'cancelled' && Boolean(base.incarnation) && versionUsable;
+  const cancellable = canDelete && occurrence && context.can_cancel_occurrence === true
+    && collection.provider.cancelOccurrence && collection.provider.readOccurrenceForCancellation;
+  // Older clients only understand unscoped edits. The occurrence grant
+  // identifies the instance even when permissions no longer allow a save.
+  const unscopedReason = reason ?? (occurrence ? recurringReadOnly : undefined);
+  return { ...view, editable: !unscopedReason, editable_fields: allowed, provider_verified: true,
+    ...(pollGuests ? { availability_poll: { guests: pollGuests } } : {}),
+    ...(occurrence ? { occurrence_edit: reason ? 'read_only' : 'allowed' } : {}),
+    ...(cancellable ? { occurrence_cancel: { series_id: occurrence, notify_attendees: notifyEditGuests(context, row) } } : {}),
+    ...(canDelete && !base.event.is_recurring && organizes(collection, row) ? { provider_delete: { notice: deleteNotice(collection.provider.kind,
       collection.provider.kind === 'gcal' ? context.notify_attendees ?? guests : guests) } } : {}),
-    ...(reason ? { read_only_reason: reason } : {}), ...(notices.length ? { edit_notice: notices.join(' ') } : {}) };
+    ...(unscopedReason ? { read_only_reason: unscopedReason } : {}), ...(notices.length ? { edit_notice: notices.join(' ') } : {}) };
 };
 
 export const readCalendarEventForEdit = async (deps: CalendarDispatcherDeps, ref: CalendarEventRef): Promise<{
@@ -159,8 +205,14 @@ export const readCalendarEventForEdit = async (deps: CalendarDispatcherDeps, ref
 
 /** Editing retains the event's calendar and identity. It never creates, deletes,
  * moves, changes guests, or replaces the provider's unedited rich fields. */
-export const updateOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, input: CalendarEventUpdateRequest): Promise<CalendarEventSnapshot> => {
+export const updateOwnerCalendarEvent = async (
+  deps: CalendarDispatcherDeps, input: CalendarEventUpdateRequest,
+  review?: { check(fresh: CalendarEventSnapshot): void; beforeSend(): void },
+): Promise<CalendarEventSnapshot> => {
   const before = getCalendarEvent(deps, input), collection = deps.getCollection(input.slug)!;
+  if (input.scope !== undefined && (input.scope !== 'occurrence' || collection.provider.kind !== 'gcal')) {
+    throw new RpcError('invalid_args', 'This calendar does not support the selected edit scope.', 400);
+  }
   if (collection.provider.kind === 'local') return updateCalendarEvent(deps, input);
   if (typeof input.expected_version !== 'string' || !input.expected_version
     || typeof input.expected_incarnation !== 'string' || !input.expected_incarnation) {
@@ -179,10 +231,16 @@ export const updateOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, inp
     binding(deps, input, collection, input.expected_incarnation);
     if (!fresh.context || !fresh.view.provider_verified) throw new RpcError('upstream_error', fresh.view.refresh_error ?? 'The event could not be verified.', 502);
     const row = collection.table.get(input.source_id)!;
+    const occurrence = googleOccurrenceParent(collection, fresh.context.payload.event);
+    if (input.scope === 'occurrence' && !occurrence) changed();
+    if (occurrence && input.scope !== 'occurrence') {
+      throw new RpcError('invalid_args', 'Open Edit this occurrence to review the scope of these changes.', 400);
+    }
+    review?.check(fresh.view);
     // Recover a lost acknowledgement as a read, without notifying guests again.
     if (calendarPatchApplied(fresh.view.event, row.event, patch)) return fresh.view;
     if (before.resource_version !== input.expected_version || fresh.view.resource_version !== input.expected_version) changed();
-    if (!fresh.view.editable) throw new RpcError('forbidden', fresh.view.read_only_reason!, 403);
+    if (!fresh.view.editable && fresh.view.occurrence_edit !== 'allowed') throw new RpcError('forbidden', fresh.view.read_only_reason!, 403);
     if (Object.keys(patch).some(key => !fresh.view.editable_fields?.includes(key as keyof CalendarEventPatch))) {
       throw new RpcError('forbidden', 'One of these fields must be edited in the connected calendar. Your draft is kept.', 403);
     }
@@ -192,11 +250,12 @@ export const updateOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, inp
       const reason = writeReason(deps, input, collection);
       if (reason) throw new RpcError('forbidden', reason, 403);
     };
-    beforeSend();
+    const beforeProviderSend = () => { beforeSend(); review?.beforeSend(); };
+    beforeProviderSend();
     const received = await callCalendarAdapter(input.slug, 'calendar-update', () => collection.provider.updateEvent({
       calendar_id: before.event.calendar_id, source_id: input.source_id,
-      expected_etag: fresh.context!.payload.etag, before_send: beforeSend,
-      notify_attendees: fresh.context!.notify_attendees ?? Boolean(row.event.attendees?.length),
+      expected_etag: fresh.context!.payload.etag, before_send: beforeProviderSend,
+      notify_attendees: notifyEditGuests(fresh.context!, row.event),
       patch: normalizeCalendarMutationPatch(patch, row.event), scope: 'this_instance',
     })).catch(updateError);
     // An event PATCH response has no hosting-calendar display name. Keep the
@@ -204,6 +263,9 @@ export const updateOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, inp
     const payload = received.event.calendar_name === undefined && fresh.view.event.calendar_name !== undefined
       ? { ...received, event: { ...received.event, calendar_name: fresh.view.event.calendar_name } } : received;
     beforeSend(); checkPayload(input, before.event.calendar_id, payload);
+    if (occurrence && googleOccurrenceParent(collection, payload.event) !== occurrence) {
+      throw new RpcError('upstream_error', 'The calendar could not confirm the saved occurrence. Check the saved event.', 502);
+    }
     await collection.applyVerifiedUpsert(payload, fresh.view.resource_version, () => {
       binding(deps, input, collection, input.expected_incarnation); return true;
     });
@@ -218,6 +280,11 @@ export const updateOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, inp
  *  way. ⛔ Data → Calendar's Delete was local-only: nothing in it could delete a Google, Outlook
  *  or CalDAV event. */
 export const deleteOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, input: CalendarEventDeleteRequest): Promise<CalendarEventDeleteResult> => {
+  const occurrence = occurrenceTarget(input);
+  const ensureRunning = () => {
+    if (occurrence && deps.isPaused?.()) throw new RpcError('server_paused', 'Resume the server before cancelling this occurrence.', 409);
+  };
+  ensureRunning();
   const collection = deps.getCollection(input?.slug);
   if (!collection || collection.provider.kind === 'local') return deleteCalendarEvent(deps, input);
   const before = getCalendarEvent(deps, input);
@@ -239,26 +306,39 @@ export const deleteOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, inp
     if (before.resource_version !== input.expected_version || fresh.view.resource_version !== input.expected_version) {
       throw new RpcError('resource_changed', 'This event changed since you reviewed it.', 409);
     }
-    if (!fresh.view.provider_delete) throw new RpcError('forbidden', 'This event cannot be deleted here. Delete it in its connected calendar.', 403);
+    const grant = fresh.view.occurrence_cancel;
+    if (occurrence && (fresh.view.event.calendar_id !== occurrence.calendar_id
+      || googleOccurrenceParent(collection, fresh.context.payload.event) !== occurrence.series_id)) changed();
+    if (occurrence ? !grant : !fresh.view.provider_delete) {
+      throw new RpcError('forbidden', occurrence ? 'Google does not allow cancelling this occurrence from this connection.'
+        : 'This event cannot be deleted here. Delete it in its connected calendar.', 403);
+    }
     const beforeSend = () => {
+      ensureRunning();
       binding(deps, input, collection, input.expected_incarnation, fresh.view.resource_version);
       const reason = deleteReason(deps, input, collection);
       if (reason) throw new RpcError('forbidden', reason, 403);
     };
     beforeSend();
-    const tellsGuests = fresh.context.notify_attendees ?? Boolean(collection.table.get(input.source_id)!.event.attendees?.length);
-    await callCalendarAdapter(input.slug, 'calendar-delete', () => collection.provider.deleteEvent({
-      calendar_id: before.event.calendar_id, source_id: input.source_id, scope: 'this_instance',
-      expected_etag: fresh.context!.payload.etag, before_send: beforeSend,
-      ...(tellsGuests ? { notify_attendees: true } : {}),
-    })).catch(deleteError);
+    if (occurrence) {
+      await callCalendarAdapter(input.slug, 'cancel-occurrence', () => collection.provider.cancelOccurrence!({
+        ...occurrence, expected_etag: fresh.context!.payload.etag!, before_send: beforeSend, notify_attendees: grant!.notify_attendees,
+      })).catch(deleteError(true));
+    } else {
+      const tellsGuests = fresh.context.notify_attendees ?? Boolean(collection.table.get(input.source_id)!.event.attendees?.length);
+      await callCalendarAdapter(input.slug, 'calendar-delete', () => collection.provider.deleteEvent({
+        calendar_id: before.event.calendar_id, source_id: input.source_id, scope: 'this_instance',
+        expected_etag: fresh.context!.payload.etag, before_send: beforeSend,
+        ...(tellsGuests ? { notify_attendees: true } : {}),
+      })).catch(deleteError());
+    }
     // The calendar has deleted it. A sync may already have dropped the row; a replaced calendar
     // holds another event under this id.
     if (deps.getCollection(input.slug) !== collection
       || deps.instances.getIncarnation?.('calendar', input.slug) !== input.expected_incarnation) {
       throw new RpcError('resource_changed', 'This calendar was removed or replaced.', 409);
     }
-    collection.applyVerifiedDelete(input.source_id, fresh.view.resource_version);
+    if (!occurrence || collection.table.get(input.source_id)) collection.applyVerifiedDelete(input.source_id, fresh.view.resource_version);
     return { slug: input.slug, source_id: input.source_id, incarnation: input.expected_incarnation, deleted: true };
   } finally { pending.delete(input.source_id); }
 };
@@ -270,6 +350,7 @@ export const deleteOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, inp
 export const checkOwnerCalendarEventDeletion = async (
   deps: CalendarDispatcherDeps, input: CalendarEventDeletionCheckRequest,
 ): Promise<CalendarEventDeletionState> => {
+  const occurrence = occurrenceTarget(input);
   const collection = deps.getCollection(input?.slug);
   if (!collection || collection.provider.kind === 'local') return checkCalendarEventDeletion(deps, input);
   const ref = refOf(input);
@@ -281,6 +362,37 @@ export const checkOwnerCalendarEventDeletion = async (
   }
   if (collection.stopped) throw new RpcError('unavailable', 'This calendar is unavailable. Check again when it is running.', 503);
   const gone: CalendarEventDeletionState = { ...ref, incarnation: input.expected_incarnation, snapshot: null };
+  if (occurrence) {
+    if (collection.provider.kind !== 'gcal' || deps.instances.get('calendar', ref.slug)?.adapter_type !== 'gcal'
+      || !collection.provider.readOccurrenceForCancellation) {
+      throw new RpcError('forbidden', 'This connection cannot verify the Google Calendar occurrence.', 403);
+    }
+    const row = collection.table.get(ref.source_id);
+    if (row && (row.event.calendar_id !== occurrence.calendar_id
+      || googleOccurrenceParent(collection, row.event) !== occurrence.series_id)) changed();
+    const stillCurrent = () => {
+      if (deps.getCollection(ref.slug) !== collection || deps.instances.getIncarnation?.('calendar', ref.slug) !== input.expected_incarnation
+        || collection.stopped) changed();
+      return true;
+    };
+    // Retention can remove the mirror row while the occurrence still exists.
+    const context = await callCalendarAdapter(ref.slug, 'read-occurrence', () => collection.provider.readOccurrenceForCancellation!(occurrence))
+      .catch(() => { throw new RpcError('upstream_error', 'Google could not verify the occurrence. Check again before retrying.', 502); });
+    stillCurrent();
+    if (!context) {
+      const current = collection.table.get(ref.source_id);
+      if (current) {
+        if (current.resource_version !== row?.resource_version) changed();
+        collection.applyVerifiedDelete(ref.source_id, current.resource_version);
+      }
+      return gone;
+    }
+    checkPayload(ref, occurrence.calendar_id, context.payload);
+    if (googleOccurrenceParent(collection, context.payload.event) !== occurrence.series_id) changed();
+    await collection.applyVerifiedUpsert(context.payload, row?.resource_version ?? null, stillCurrent);
+    binding(deps, ref, collection, input.expected_incarnation);
+    return { ...gone, snapshot: calendarEventEditView(deps, ref, collection, context) };
+  }
   if (!collection.table.get(ref.source_id)) return gone;
   const fresh = await readCalendarEventForEdit(deps, ref);
   if (fresh.missing || collection.provider.kind === 'gcal' && fresh.context?.payload.event.status === 'cancelled') {

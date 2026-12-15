@@ -1,5 +1,5 @@
 import { handleContactMergeConfirm, handleContactMergeList, handleContactMergeSplit } from '../../../backend/server/src/contact-merge-handler.js';
-import type { ContactMergeSplitRequest } from '@recued/contracts';
+import type { ContactMergeSplitRequest, RecordsImportUndoRow, RecordsImportUndoSummary, RecordsImportUndoTarget } from '@recued/contracts';
 import Database from 'better-sqlite3';
 import { createContactStore } from '../../../backend/server/src/storage/contact-store.js';
 import { createProactiveHistoryStore } from '../../../backend/server/src/storage/proactive-history-store.js';
@@ -8,15 +8,16 @@ import { handleContactGet, handleContactList, handleContactSearchLocal } from '.
 import { applyContactFileImport, planContactFileImport } from '../../../backend/server/src/contact-import-file.js';
 import { parseContactFile } from '../../../backend/server/src/contact-import-parse.js';
 import { readFile } from 'node:fs/promises';
-import type { ContactImportOccasionSelection, YoursCommand, YoursSnapshot } from '@recued/contracts';
+import type { ContactImportFileApplyChanges, ContactImportOccasionSelection, YoursCommand, YoursSnapshot } from '@recued/contracts';
 import { installProjectOverviewFixture } from './helpers/project-overview-fixture.js';
 import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
 import { installCommitmentWorkspaceFixture } from './helpers/commitment-workspace-fixture.js';
 import { installDocumentSearchFixture } from './helpers/document-content-search-fixture.js';
 import { expect, test, type Page } from '@playwright/test';
-import { openRecordsManagement } from './helpers/records.js';
+import { openRecordsManagement, recordsResultRows } from './helpers/records.js';
 import { installSearchEverywhereFixture } from './helpers/search-everywhere-fixture.js';
 import type { ContactRecord, MailFactRow, MailFactRowsCursor, MailFactRowsQuery, MailFactSenderDismissal, MailFactSendersResult, ReminderView, WorkEntity } from '@recued/contracts';
+import type { MailTemplate, MailTemplatePreviewRequest, MailTemplatePreviewResult, MailTemplateUpdateRequest } from '@recued/contracts';
 import {
   DATA_DETAIL_HEADING, HARNESS_URL, SHARED_PROVENANCE, SHARED_PROVENANCE_DETAIL,
   SHARED_PROVENANCE_PRIMARY, SHARED_REFERENCE, SHARED_REFERENCE_ID, installFullAppHooks,
@@ -579,9 +580,13 @@ test.describe('Standalone Notes reader', () => {
     await page.setViewportSize({ width: 390, height: 844 });
     const body = `  needle — café 🧾\r\n<img src=x onerror="throw new Error('unsafe')">\r\n${'A complete line of saved note text.\r\n'.repeat(120)}  `;
     await boot(page, [note('imported-note', 'Imported note', body, 'imported.note'), note('other-note', 'Other note', 'Another independent note.')]);
-    const source = page.locator('.work-entity-source-dropdown-select');
+    const source = page.getByRole('combobox', { name: 'Source', exact: true });
     const search = page.locator('[data-action="search-work-entities"][data-kind="note"]');
-    await source.selectOption('imported.note'); await search.fill('needle'); await open(page, 'imported-note');
+    const filters = page.getByRole('button', { name: 'Note filters', exact: true });
+    await filters.click();
+    await source.selectOption('imported.note');
+    await filters.click();
+    await search.fill('needle'); await open(page, 'imported-note');
     const view = reader(page);
     await expect(view.getByRole('heading', { name: 'Imported note', exact: true })).toBeVisible();
     expect(await view.locator('[data-note-body]').textContent()).toBe(body.replace(/\r\n/g, '\n'));
@@ -599,8 +604,12 @@ test.describe('Standalone Notes reader', () => {
     await view.getByRole('button', { name: 'Copy', exact: true }).click();
     await expect(view.getByRole('button', { name: 'Copying…', exact: true })).toBeVisible();
     await view.getByRole('button', { name: 'Back to notes', exact: true }).click();
-    await expect(view).toHaveCount(0); await expect(source).toHaveValue('imported.note'); await expect(search).toHaveValue('needle');
-    await source.selectOption({ label: 'All Sources' }); await search.fill(''); await open(page, 'other-note');
+    await expect(view).toHaveCount(0); await expect(search).toHaveValue('needle');
+    await filters.click();
+    await expect(source).toHaveValue('imported.note');
+    await source.selectOption({ label: 'All Sources' });
+    await filters.click();
+    await search.fill(''); await open(page, 'other-note');
     await expect(reader(page).getByRole('heading', { name: 'Other note', exact: true })).toBeVisible();
     await page.evaluate(async () => {
       (window as unknown as ClipboardWindow).__releaseNoteCopy?.();
@@ -617,7 +626,8 @@ test.describe('Standalone Notes reader', () => {
     const related = reader(page).locator('details').filter({ has: page.getByText('Related records', { exact: true }) });
     await related.locator('summary').click();
     await expect(related.getByRole('button', { name: 'Manage related records', exact: true })).toBeVisible();
-    await reader(page).getByRole('button', { name: 'Copy', exact: true }).click();
+    await reader(page).getByText('Note actions', { exact: true }).click();
+    await reader(page).getByRole('button', { name: 'Copy text', exact: true }).click();
     await expect(reader(page).locator('[data-note-notice]')).toHaveText('Note text copied.');
     await expect(related.getByRole('button', { name: 'Manage related records', exact: true })).toBeVisible();
     await reader(page).getByRole('button', { name: 'Edit', exact: true }).click();
@@ -754,7 +764,8 @@ test.describe('Standalone Notes reader', () => {
     await expect(view.getByRole('link', { name: 'deadline', exact: true })).toHaveAttribute('rel', 'noopener noreferrer');
     await expect(view.locator('[data-note-body] img, [data-note-body] script')).toHaveCount(0);
     await page.screenshot({ animations: 'disabled', path: testInfo.outputPath('note-find-formatted.png') });
-    await view.getByRole('button', { name: 'Copy', exact: true }).click();
+    await view.getByText('Note actions', { exact: true }).click();
+    await view.getByRole('button', { name: 'Copy text', exact: true }).click();
     await expect(view.locator('[data-note-notice]')).toHaveText('Note text copied.');
     expect(await page.evaluate(() => (window as unknown as ClipboardWindow).__noteCopies)).toEqual([body]);
     await field.fill('secret-target'); await expect(status).toHaveText('No matches.');
@@ -779,7 +790,8 @@ test.describe('Standalone Notes reader', () => {
     const status = view.locator('[data-note-find-status]');
     await field.fill('needle'); await field.press('Enter'); await expect(status).toHaveText('2 of 2 matches.');
     await page.evaluate(() => { (window as unknown as ClipboardWindow).__holdNoteCopy = true; });
-    await view.getByRole('button', { name: 'Copy', exact: true }).click();
+    await view.getByText('Note actions', { exact: true }).click();
+    await view.getByRole('button', { name: 'Copy text', exact: true }).click();
     await expect(view.getByRole('button', { name: 'Copying…', exact: true })).toBeVisible();
     await field.focus(); await field.evaluate((element: HTMLInputElement) => element.setSelectionRange(1, 4, 'backward'));
     const scroll = await view.locator('.work-entity-note-content').evaluate(element => element.scrollTop);
@@ -938,6 +950,7 @@ test.describe('Task editing and due-date shortcuts', () => {
   test.use({ locale: 'en-US', timezoneId: 'America/Los_Angeles' });
   const log = (page: Page) => page.evaluate(() => JSON.parse(sessionStorage.getItem('recued-test-today-mutations') ?? '[]') as { method: string; args: Record<string, unknown> }[]);
   const boot = async (page: Page) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
     await page.clock.install({ time: new Date('2026-09-08T12:00:00-07:00') });
     await page.goto(`${HARNESS_URL}?data=today#today`);
     await page.waitForFunction(() => window.__app?.ready === true);
@@ -947,6 +960,8 @@ test.describe('Task editing and due-date shortcuts', () => {
   test('Today moves a timed due and requires source confirmation before clearing it', async ({ page }) => {
     await boot(page);
     const row = page.locator('[data-today-item="task:task-today"]');
+    const dueDate = row.getByRole('button', { name: 'Due date for Review the brief', exact: true });
+    await dueDate.click();
     await row.getByRole('button', { name: 'Due tomorrow: Review the brief', exact: true }).click();
     await expect(page.locator('[data-today-task-notice]')).toContainText('Rescheduled');
     expect((await log(page))[0]).toEqual({ method: 'work_entity.upsert', args: {
@@ -954,6 +969,7 @@ test.describe('Task editing and due-date shortcuts', () => {
     } });
 
     await page.evaluate(() => { document.documentElement.dataset.todayAwaitingVerify = '1'; });
+    await expect(dueDate).toHaveAttribute('aria-expanded', 'true');
     await row.getByRole('button', { name: 'Clear due date: Review the brief', exact: true }).click();
     await expect(row.locator('[data-today-task-error]')).toContainText('source has not confirmed');
     await expect(page.locator('[data-today-task-notice]')).toHaveCount(0);
@@ -972,7 +988,7 @@ test.describe('Task editing and due-date shortcuts', () => {
       last_seen_at: 1, created_at: 1, updated_at: 1,
     }])));
     await boot(page);
-    await page.getByRole('link', { name: 'Open task: File the return', exact: true }).click();
+    await page.getByRole('link', { name: 'File the return', exact: true }).click();
     await page.locator('.work-entity-task-reader').getByRole('button', { name: 'Edit', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Edit Task', exact: true });
     await expect(dialog).toBeVisible();
@@ -1021,7 +1037,7 @@ test.describe('Task editing and due-date shortcuts', () => {
       created_at: Date.parse('2026-09-08T12:00:00-07:00'), updated_at: Date.now(), last_seen_at: Date.now(),
     }])));
     await boot(page);
-    await page.getByRole('link', { name: 'Open task: Review the brief', exact: true }).click();
+    await page.getByRole('link', { name: 'Review the brief', exact: true }).click();
     await page.locator('.work-entity-task-reader').getByRole('button', { name: 'Edit', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Edit Task', exact: true });
     await dialog.getByLabel('Notes', { exact: true }).fill('Keep this draft');
@@ -1686,6 +1702,7 @@ test('Data task source selection retains refresh ownership', async ({ page }) =>
   await page.goto(`${HARNESS_URL}?data=work-entities-paged#data/task`);
   await page.waitForFunction(() => window.__app?.ready === true);
 
+  await page.getByRole('button', { name: 'Task filters', exact: true }).click();
   const source = page.locator('select[data-action="select-source"]');
   await expect(source).toHaveAccessibleName('Source');
   const callsBefore = await page.evaluate(
@@ -2468,9 +2485,8 @@ test('Data contains long Contact identity text on a narrow phone', async ({ page
 
   const row = page.locator(`[${DATA_CONTACT_ROW}]`).first();
   await expect(row.locator('.data-row-title')).toHaveText(longName);
-  await expect(row.locator('.data-row-meta')).toHaveText(
-    `${longEmail} - ${longCompany}`,
-  );
+  await expect(row.locator('.data-contact-company')).toHaveText(longCompany);
+  await expect(row.locator('.data-row-meta')).toHaveText(longEmail);
   const listGeometry = await row.evaluate((node) => {
     const route = node.closest<HTMLElement>('[data-recued-data-route]');
     const elements = [
@@ -2694,6 +2710,114 @@ test('Data keeps a scrolled contact roster in place on a short desktop viewport'
   expect(Math.abs(await scrollTop() - before)).toBeLessThan(2);
 });
 
+test.describe('Contacts directory on a touch viewport', () => {
+  test.use({ viewport: { width: 390, height: 620 }, isMobile: true, hasTouch: true });
+
+  test.beforeEach(async ({ page }) => {
+    await page.addInitScript(() => {
+      const contacts = Array.from({ length: 32 }, (_, index) => {
+        const number = index + 1;
+        return {
+          contact_id: `roster-${number}`, email: `person-${number}@example.test`, name: `Roster Person ${number}`,
+          company: number % 2 === 0 ? 'Directory' : 'Office', source: 'manual',
+          first_seen: 1, last_interaction: 1, interaction_count: index,
+        };
+      });
+      Object.assign(window, { __connectionsFixture: (method: string, args: Record<string, unknown>) => {
+        if (method === 'contact.list' || method === 'contact.search.local') {
+          const query = String(args.query ?? args.name_contains ?? '').toLowerCase();
+          const matches = contacts.filter(row => [row.name, row.email, row.company].some(value => value.toLowerCase().includes(query)));
+          return { result: { contacts: matches, total: matches.length, rollups: {} } };
+        }
+        if (method === 'contact.get') return { result: { contact: contacts.find(row => row.email === args.email) ?? null } };
+        if (method === 'contact.source.list') {
+          return { result: { sources: [{
+            source_id: 'book.team.contact', source_label: 'Team directory', degraded: true, stale: false,
+            last_success_at: null, last_error_code: 'unavailable', last_error_message: 'Team directory timed out.', last_cycle: null,
+          }] } };
+        }
+        if (method === 'yours.spheres') {
+          const refs = args.refs as { collection: string; id: string }[];
+          return { result: { placements: refs.map(ref => ({
+            ref, sphere: Number(ref.id.split('-').at(-1)) % 2 === 0 ? 'professional' : 'personal',
+            reason: 'User choice', pinned: true,
+          })) } };
+        }
+      } });
+    });
+    await page.goto(`${HARNESS_URL}?data=contacts&settle_reads=1&connection=source-answer#data/contact`);
+    await expect(page.locator(`[${DATA_CONTACT_ROW}]`)).toHaveCount(32);
+  });
+
+  test('shows a source warning above usable contacts and keeps diagnostics open during filtering', async ({ page }) => {
+    const rows = page.locator(`[${DATA_CONTACT_ROW}]`);
+    const sources = page.locator('[data-recued-data-contact-sources]');
+    const summary = sources.locator('summary').first();
+    await expect(summary).toContainText('Team directory');
+    await expect(summary).toContainText('1 of 1 need attention');
+    await expect(rows.first()).toBeInViewport({ ratio: 1 });
+    const diagnostic = sources.getByText('Team directory timed out.', { exact: true });
+    await expect(diagnostic).toBeHidden();
+
+    await summary.tap();
+    await sources.getByText('What went wrong', { exact: true }).tap();
+    await expect(diagnostic).toBeVisible();
+    const filters = page.getByRole('button', { name: /^Filters/ });
+    const sphere = page.getByRole('combobox', { name: 'Data sphere', exact: true });
+    await expect(sphere).toBeHidden();
+    await filters.tap();
+    await sphere.selectOption('professional');
+    await expect(rows).toHaveCount(16);
+    await expect(sphere).toBeFocused();
+    await expect(diagnostic).toBeVisible();
+    await sphere.press('Escape');
+    await expect(filters).toBeFocused();
+    await expect(filters).toHaveAccessibleName('Filters, Work sphere active');
+    await expect(sphere).toBeHidden();
+    await summary.tap();
+    await expect(diagnostic).toBeHidden();
+
+    const more = page.getByRole('button', { name: 'More', exact: true });
+    await more.tap();
+    const duplicates = page.getByRole('button', { name: 'Find duplicates', exact: true });
+    const importContacts = page.getByRole('button', { name: 'Import', exact: true });
+    await expect(duplicates).toBeVisible();
+    await importContacts.tap();
+    await expect(page).toHaveURL(/#data\/contact\/import$/);
+    await page.getByRole('button', { name: /Back to contacts/i }).tap();
+    await expect(importContacts).toBeFocused();
+    await expect(rows).toHaveCount(16);
+  });
+
+  test('restores a searched directory from both profile Back actions', async ({ page }) => {
+    const search = page.getByRole('searchbox', { name: 'Search contacts' });
+    await search.fill('Directory');
+    const rows = page.locator(`[${DATA_CONTACT_ROW}]`);
+    await expect(rows).toHaveCount(16);
+    const row = rows.filter({ hasText: 'Roster Person 24' }).getByRole('button');
+    const heading = page.locator(`[${DATA_CONTACT_DETAIL_HEADING}]`);
+    const scrollTop = () => page.locator('[data-recued-webclient-content]').evaluate(node => node.scrollTop);
+    const backActions = [
+      () => page.goBack(),
+      () => page.getByRole('button', { name: '← Back to contacts', exact: true }).tap(),
+    ];
+    for (const back of backActions) {
+      await row.scrollIntoViewIfNeeded();
+      const before = await scrollTop();
+      expect(before).toBeGreaterThan(0);
+      await row.tap();
+      await expect(heading).toHaveText('Roster Person 24');
+      await expect(heading).toBeFocused();
+      await back();
+      await expect(page).toHaveURL(/#data\/contact$/);
+      await expect(search).toHaveValue('Directory');
+      await expect(rows).toHaveCount(16);
+      await expect(row).toBeFocused();
+      await expect.poll(scrollTop).toBe(before);
+    }
+  });
+});
+
 test('Data hands keyboard focus from a contact row to its loaded detail', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${HARNESS_URL}?data=contacts`);
@@ -2831,24 +2955,23 @@ test('Data keeps narrow Booking filters usable', async ({ page }) => {
   await page.waitForFunction(() => window.__app?.ready === true);
 
   const search = page.getByRole('searchbox', { name: 'Search bookings' });
-  const filter = page.getByRole('combobox', {
-    name: 'Filter bookings by status',
-  });
-  const geometry = await Promise.all([search, filter].map((control) =>
-    control.evaluate((node) => ({
-      left: node.getBoundingClientRect().left,
-      right: node.getBoundingClientRect().right,
-      top: node.getBoundingClientRect().top,
-      bottom: node.getBoundingClientRect().bottom,
-      width: node.getBoundingClientRect().width,
-    }))
-  ));
-  for (const bounds of geometry) {
-    expect(bounds.left).toBeGreaterThanOrEqual(-0.5);
-    expect(bounds.right).toBeLessThanOrEqual(280.5);
-    expect(bounds.width).toBeGreaterThanOrEqual(200);
+  const filters = page.getByRole('button', { name: 'Booking filters', exact: true });
+  const status = page.getByRole('combobox', { name: 'Filter bookings by status', exact: true });
+  const source = page.getByRole('combobox', { name: 'Source', exact: true });
+  await expect(status).toBeHidden();
+  await filters.press('Enter');
+  await expect(status).toBeVisible();
+  await expect(source).toBeVisible();
+  await status.selectOption('confirmed');
+  for (const control of [search, filters, source, status]) {
+    const bounds = await control.boundingBox();
+    expect(bounds).not.toBeNull();
+    expect(bounds!.x).toBeGreaterThanOrEqual(0);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(280.5);
   }
-  expect(geometry[1]!.top).toBeGreaterThanOrEqual(geometry[0]!.bottom);
+  await status.press('Escape');
+  await expect(filters).toBeFocused();
+  await expect(filters).toHaveAccessibleDescription('Confirmed');
 });
 
 test('Data contains long work-entity text on a narrow phone', async ({ page }) => {
@@ -2871,6 +2994,8 @@ test('Data contains long work-entity text on a narrow phone', async ({ page }) =
     .toContainText(longBody.slice(0, 40));
   await expect(row.locator('.work-entity-list-row-source'))
     .toHaveText(longSource);
+  const filters = page.getByRole('button', { name: 'Task filters', exact: true });
+  await filters.click();
   const listGeometry = await page.locator('.work-entity-page').evaluate(
     (surface) => {
       const route = surface.closest<HTMLElement>('[data-recued-data-route]');
@@ -2904,6 +3029,7 @@ test('Data contains long work-entity text on a narrow phone', async ({ page }) =
     expect(bounds.right).toBeLessThanOrEqual(280.5);
   }
 
+  await filters.press('Escape');
   await row.click();
   await page.locator('.work-entity-task-reader').getByRole('button', { name: 'Edit', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Edit Task' });
@@ -3416,7 +3542,7 @@ test('Data hands form-response focus into detail and returns it to the row', asy
 });
 
 test('Data desktop form responses keep loaded rows and reading position through an edit and browser Back', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 768 });
+  await page.setViewportSize({ width: 1280, height: 620 });
   await page.goto(`${HARNESS_URL}?data=form-responses-paged&form_response_workspace=1#data/form_response`);
   await page.waitForFunction(() => window.__app?.ready === true);
   const rows = page.locator('[data-recued-data-form-response-row]');
@@ -3437,17 +3563,34 @@ test('Data desktop form responses keep loaded rows and reading position through 
   await expect(pane.locator('.data-response-fields')).toContainText('Project 25');
   await expect(pane.getByRole('button', { name: 'Run this response', exact: true })).toBeVisible();
   await expect(pane.getByRole('link', { name: 'Automate this form', exact: true })).toBeVisible();
-  for (const name of ['Export JSON', 'Export CSV']) await expect(page.getByRole('button', { name, exact: true })).toBeVisible();
+  await expect(page.locator('summary').filter({ hasText: /^Export all$/ })).toBeVisible();
   await expect(pane.getByRole('textbox', { name: 'Answers (JSON)', exact: true })).toHaveCount(0);
 
   await pane.getByRole('button', { name: 'Edit working record', exact: true }).click();
   const email = pane.getByRole('textbox', { name: 'Email', exact: true });
+  const answers = pane.getByRole('textbox', { name: 'Answers (JSON)', exact: true });
+  const save = pane.getByRole('button', { name: 'Save changes', exact: true });
+  const cancel = pane.getByRole('button', { name: 'Cancel editing', exact: true });
   await expect(email).toBeFocused();
+  await expect(save).toBeInViewport({ ratio: 1 });
+  await expect(cancel).toBeInViewport({ ratio: 1 });
+  const originalAnswers = await answers.inputValue();
+  await answers.fill('[]');
+  await pane.locator('[data-form-response-reader-scroll]').evaluate(node => { node.scrollTop = node.scrollHeight; });
+  await expect(save).toBeInViewport({ ratio: 1 });
+  await expect(cancel).toBeInViewport({ ratio: 1 });
+  await save.press('Enter');
+  await expect(answers).toBeFocused();
+  await expect(answers).toHaveValue('[]');
+  await expect(answers).toHaveAccessibleDescription('Answers have to be a JSON object.');
+  await expect(pane.getByRole('alert')).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => window.__app.rpcCallCount('form_response.update'))).toBe(0);
+  await answers.fill(originalAnswers);
   await email.fill('reviewed-25@example.test');
   await pane.getByRole('combobox', { name: 'Lifecycle', exact: true }).selectOption('in_review');
-  await pane.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await save.press('Enter');
   const updated = rows.filter({ has: page.getByText('reviewed-25@example.test', { exact: true }) }).getByRole('button');
-  await expect(updated).toContainText('in review');
+  await expect(updated).toContainText(/in review/i);
   await expect(rows).toHaveCount(34);
   const scrollTop = () => page.locator('[data-recued-webclient-content]').evaluate(node => node.scrollTop);
   const savedTop = await scrollTop();
@@ -3862,6 +4005,8 @@ test('Data keeps form-response export visible, focused, and single-flight', asyn
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/form_response'));
 
+  const exportMenu = page.locator('summary').filter({ hasText: /^Export all$/ });
+  await exportMenu.click();
   const csv = page.locator(
     'button[data-recued-data-action="export-form-responses"][data-format="csv"]',
   );
@@ -3888,6 +4033,9 @@ test('Data keeps form-response export visible, focused, and single-flight', asyn
 
   await expect(csv).toHaveText('Export CSV');
   await expect(csv).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(exportMenu).toBeFocused();
+  await expect(csv).toBeHidden();
   expect((await download).suggestedFilename()).toBe('form-responses.csv');
   await expect.poll(
     () => page.evaluate(
@@ -3895,6 +4043,66 @@ test('Data keeps form-response export visible, focused, and single-flight', asyn
     ),
   ).toBe(before + 1);
 });
+
+const memoryDetail = (page: Page) => page.getByRole('region', { name: 'Memory detail', exact: true });
+const memoryEntry = (page: Page, id: string) => page.locator(`.memory-list [data-memory-id="${id}"]`);
+const openMemoryTools = async (page: Page) => {
+  const tools = page.getByRole('button', { name: 'Memory tools', exact: true });
+  if (await tools.getAttribute('aria-expanded') !== 'true') await tools.click();
+};
+
+for (const [layout, width] of [['desktop', 1280], ['phone', 390]] as const) {
+  test(`Data keeps long Memory entries actionable and returns to the compact ${layout} list`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 620 });
+    await page.addInitScript(() => {
+      const body = 'Confirm the recipient and approval owner. Review the supporting record before submitting the invoice.\n\n'.repeat(44);
+      const entries = Array.from({ length: 15 }, (_, i) => ({
+        memory_id: `review-${i}`, origin_actor: 'user_self', kind: 'procedure',
+        summary: `Invoice review ${i + 1}`, body_preview: 'Confirm the recipient and approval owner.',
+        has_body: true, ts: 1_700_000_000_000 - i * 60_000,
+      }));
+      Object.assign(window, { __connectionsFixture: (method: string, args: { memory_id?: string }) => {
+        if (method === 'memory.list') return { result: { entries } };
+        if (method === 'memory.get') return { result: { ...entries.find(row => row.memory_id === args.memory_id), body } };
+        return undefined;
+      } });
+    });
+    await page.goto(`${HARNESS_URL}?data=memory-rows#data/memory`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    const list = page.locator('.memory-list');
+    const tools = page.getByRole('button', { name: 'Memory tools', exact: true });
+    const detail = memoryDetail(page);
+    const first = memoryEntry(page, 'review-0');
+    await expect(list.getByRole('listitem')).toHaveCount(15);
+    await expect(list.getByRole('button')).toHaveCount(15);
+    await expect(first).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole('button', { name: 'Import', exact: true })).toBeHidden();
+    await tools.press('Enter');
+    await expect(page.getByRole('button', { name: 'Export', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Export', exact: true }).press('Escape');
+    await expect(tools).toBeFocused();
+    await expect(tools).toHaveAttribute('aria-expanded', 'false');
+
+    const older = memoryEntry(page, 'review-11');
+    await older.scrollIntoViewIfNeeded();
+    await older.focus();
+    const scroll = page.locator('[data-recued-webclient-content]');
+    const originalTop = await scroll.evaluate(el => el.scrollTop);
+    expect(originalTop).toBeGreaterThan(0);
+    await older.press('Enter');
+    const edit = detail.getByRole('button', { name: /^Edit memory Invoice review 12/ });
+    await expect(edit).toBeInViewport({ ratio: 1 });
+    await edit.press('Enter');
+    const editor = page.getByRole('form', { name: 'Edit memory', exact: true });
+    await expect(editor.getByLabel('Summary')).toHaveValue('Invoice review 12');
+    await editor.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(edit).toBeFocused();
+    await detail.getByRole('button', { name: layout === 'desktop' ? 'Close reader' : '← Back', exact: true }).click();
+    await expect(older).toBeFocused();
+    await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeCloseTo(originalTop, 0);
+    expect(await page.evaluate(() => window.__app.rpcCallCount('memory.update'))).toBe(0);
+  });
+}
 
 test('Data protects an unfinished Memory compose from Cancel', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -4174,6 +4382,7 @@ test('Data protects an unfinished Memory import from Close', async ({ page }) =>
   const opener = page.locator(
     'button[data-recued-data-action="memory-import"]',
   );
+  await openMemoryTools(page);
   await opener.click();
   const form = page.getByRole('form', { name: 'Import memory' });
   const input = form.getByLabel('JSON');
@@ -4222,6 +4431,7 @@ test('Data keeps the desktop Memory import reachable through validation and one 
   await page.evaluate(() => window.__app.setHash('#data/memory'));
 
   const opener = page.locator('button[data-recued-data-action="memory-import"]');
+  await openMemoryTools(page);
   await opener.click();
   const form = page.getByRole('form', { name: 'Import memory' });
   const input = form.getByLabel('JSON');
@@ -4325,16 +4535,18 @@ test('Data owns Memory Delete and Hide from AI from review through completion', 
   const ownRow = page.locator('.memory-row').filter({
     hasText: 'Concise answers',
   });
-  const remove = ownRow.getByRole('button', {
+  const detail = memoryDetail(page);
+  await memoryEntry(page, 'memory-own-1').click();
+  const remove = detail.getByRole('button', {
     name: 'Delete memory Concise answers (memory-own-1)',
     exact: true,
   });
   await remove.focus();
   await page.keyboard.press('Enter');
-  const confirm = ownRow.locator(
+  const confirm = detail.locator(
     'button[data-recued-data-action="memory-delete-confirm"]',
   );
-  const cancel = ownRow.locator(
+  const cancel = detail.locator(
     'button[data-recued-data-action="memory-delete-cancel"]',
   );
   await expect(confirm).toHaveText('Confirm');
@@ -4367,19 +4579,18 @@ test('Data owns Memory Delete and Hide from AI from review through completion', 
   const add = page.getByRole('button', { name: 'Add memory', exact: true });
   await expect(add).toBeFocused();
 
-  // A run's record cannot be erased (the audit log is signed), so its row
-  // offers Hide from AI, not Delete (87fb85ce0, 2026-10-30), and says so.
   const systemRow = page.locator('.memory-row[data-origin="system"]');
   await expect(systemRow).toContainText('Recipe execution remembered');
-  const hide = systemRow.getByRole('button', {
+  await memoryEntry(page, 'memory-system-1').click();
+  const hide = detail.getByRole('button', {
     name: 'Hide run from AI Recipe execution remembered (memory-system-1)',
     exact: true,
   });
   await expect(hide).toHaveText('Hide from AI');
   await hide.focus();
   await page.keyboard.press('Enter');
-  await expect(systemRow).toContainText('Hide this run from AI? Your Logs still show it in full.');
-  const hideConfirm = systemRow.locator(
+  await expect(detail).toContainText('Hide this run from AI? Your Logs still show it in full.');
+  const hideConfirm = detail.locator(
     'button[data-recued-data-action="memory-delete-confirm"]',
   );
   await expect(hideConfirm).toBeFocused();
@@ -4402,11 +4613,13 @@ test('Data keeps a failed Memory Delete retryable and focused', async ({ page })
   await page.evaluate(() => window.__app.setHash('#data/memory'));
 
   const row = page.locator('.memory-row').filter({ hasText: 'Concise answers' });
-  await row.getByRole('button', {
+  await memoryEntry(page, 'memory-own-1').click();
+  const detail = memoryDetail(page);
+  await detail.getByRole('button', {
     name: 'Delete memory Concise answers (memory-own-1)',
     exact: true,
   }).click();
-  const confirm = row.locator(
+  const confirm = detail.locator(
     'button[data-recued-data-action="memory-delete-confirm"]',
   );
   await confirm.focus();
@@ -4414,12 +4627,12 @@ test('Data keeps a failed Memory Delete retryable and focused', async ({ page })
   await expect(confirm).toHaveText('Deleting…');
   await expect(confirm).toBeFocused();
 
-  await expect(row.getByRole('alert')).toHaveText(
+  await expect(detail.getByRole('alert')).toHaveText(
     'Memory delete temporarily unavailable.',
   );
   await expect(confirm).toHaveText('Confirm');
   await expect(confirm).toBeFocused();
-  await expect(row).toContainText('Concise answers');
+  await expect(detail).toContainText('Concise answers');
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('memory.delete')),
   ).toBe(1);
@@ -4537,7 +4750,7 @@ test('Data desktop Memory keeps loaded entries and gives the latest selection th
   await first.focus();
   await page.setViewportSize({ width: 1279, height: 768 });
   await expect(entries).toHaveCount(0);
-  await expect(reader.getByRole('heading', { name: 'Memory detail' })).toBeFocused();
+  await expect(heading).toBeFocused();
   await expect(reader).toContainText('Full text of note 15.');
   await page.setViewportSize({ width: 1280, height: 768 });
   await expect(heading).toBeFocused();
@@ -4692,11 +4905,12 @@ test('Data owns Memory Edit prefill and keeps it single-flight', async ({ page }
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/memory'));
 
-  const row = page.locator('.memory-row').filter({ hasText: 'Concise answers' });
-  const edit = row.locator(
+  await memoryEntry(page, 'memory-own-1').click();
+  const detail = memoryDetail(page);
+  const edit = detail.locator(
     'button[data-recued-data-action="memory-edit"]',
   );
-  const remove = row.locator(
+  const remove = detail.locator(
     'button[data-recued-data-action="memory-delete"]',
   );
   await edit.focus();
@@ -4716,7 +4930,7 @@ test('Data owns Memory Edit prefill and keeps it single-flight', async ({ page }
   await expect(edit).toBeFocused();
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('memory.get')),
-  ).toBe(1);
+  ).toBe(2);
 
   const form = page.getByRole('form', { name: 'Edit memory' });
   await expect(form).toBeVisible();
@@ -4731,25 +4945,33 @@ test('Data owns Memory Edit prefill and keeps it single-flight', async ({ page }
 });
 
 test('Data keeps a failed Memory Edit prefill local and retryable', async ({ page }) => {
-  await page.goto(
-    `${HARNESS_URL}?data=memory-rows&memory_get_response=fail-once-slow-retry`,
-  );
+  await page.addInitScript(() => {
+    let detailReads = 0;
+    Object.assign(window, { __connectionsFixture: (method: string) => {
+      if (method === 'memory.get' && ++detailReads === 2) {
+        return { error: { code: 'unavailable', message: 'Memory entry temporarily unavailable.' } };
+      }
+      return undefined;
+    } });
+  });
+  await page.goto(`${HARNESS_URL}?data=memory-rows&memory_get_response=slow`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/memory'));
 
-  const row = page.locator('.memory-row').filter({ hasText: 'Concise answers' });
-  const edit = row.locator(
+  await memoryEntry(page, 'memory-own-1').click();
+  const detail = memoryDetail(page);
+  const edit = detail.locator(
     'button[data-recued-data-action="memory-edit"]',
   );
   await edit.click();
   await expect(edit).toHaveText('Opening…');
   await expect(edit).toBeFocused();
-  await expect(row.getByRole('alert')).toHaveText(
+  await expect(detail.getByRole('alert')).toHaveText(
     'Memory entry temporarily unavailable.',
   );
   await expect(edit).toHaveText('Edit');
   await expect(edit).toBeFocused();
-  await expect(row).toContainText('Concise answers');
+  await expect(detail).toContainText('Concise answers');
 
   await page.keyboard.press('Enter');
   await expect(edit).toHaveText('Opening…');
@@ -4758,7 +4980,7 @@ test('Data keeps a failed Memory Edit prefill local and retryable', async ({ pag
   await expect(form.getByLabel('Kind')).toBeFocused();
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('memory.get')),
-  ).toBe(2);
+  ).toBe(3);
 });
 
 test('Data gives every visible Memory control full mobile targets', async ({ page }) => {
@@ -4773,7 +4995,7 @@ test('Data gives every visible Memory control full mobile targets', async ({ pag
   })).toBeVisible();
 
   const controls = page.locator(
-    '.memory-filter-chip, .memory-row-foot button, .memory-row-foot a',
+    '.memory-filter-chip, .memory-row-open, .memory-tools-trigger',
   );
   const heights = await controls.evaluateAll((elements) =>
     elements.map((element) => element.getBoundingClientRect().height)
@@ -4801,6 +5023,7 @@ test('Data gives every visible Memory control full mobile targets', async ({ pag
   expect(Math.min(...composeHeights)).toBeGreaterThanOrEqual(36);
   await compose.getByRole('button', { name: 'Cancel', exact: true }).click();
 
+  await openMemoryTools(page);
   await page.locator('[data-recued-data-action="memory-import"]').click();
   const importForm = page.getByRole('form', { name: 'Import memory' });
   await expect(importForm).toBeVisible();
@@ -4822,7 +5045,7 @@ test('Data gives every visible Memory control full mobile targets', async ({ pag
   const detail = page.getByRole('region', { name: 'Memory detail' });
   await expect(detail).toBeVisible();
   await expect(detail.getByRole('heading', {
-    name: 'Memory detail',
+    name: 'Concise answers',
     level: 3,
   })).toBeVisible();
   const detailHeights = await detail.locator('button').evaluateAll((buttons) =>
@@ -4879,63 +5102,49 @@ test('Data contains long Memory content and controls on a narrow phone', async (
     .toHaveText(longSystemKind);
   await expect(systemRow.locator('.memory-row-title'))
     .toHaveText(longSystemSummary);
-  const controlsGeometry = await page.locator(
-    '.memory-filter-chips, .memory-lens-actions',
-  ).evaluateAll((elements) => elements.map((element) => ({
-    top: element.getBoundingClientRect().top,
-    bottom: element.getBoundingClientRect().bottom,
-  })));
-  expect(controlsGeometry).toHaveLength(2);
-  expect(controlsGeometry[1]!.top)
-    .toBeGreaterThanOrEqual(controlsGeometry[0]!.bottom);
   await expectRouteContained();
   await expectViewportBounds(
-    '.memory-lens-controls, .memory-filter-chips, .memory-lens-actions,'
-      + ' .memory-row, .memory-row-head, .memory-row-title,'
-      + ' .memory-row-preview',
+    '.memory-lens-controls, .memory-filter-chips, .memory-tools-trigger,'
+      + ' .memory-row, .memory-row-head, .memory-row-title, .memory-row-preview',
   );
 
   const view = ownRow.locator('[data-recued-data-action="memory-open"]');
   await expect(view).toHaveAttribute('data-memory-id', longOwnId);
   await view.click();
-  let detail = page.getByRole('region', { name: 'Memory detail' });
+  const detail = memoryDetail(page);
   await expect(detail.getByRole('alert')).toHaveText(longGetError);
   await expectRouteContained();
   await expectViewportBounds('.memory-detail, .memory-lens-error');
 
-  await detail.getByRole('button', { name: '← Back', exact: true }).click();
-  await view.click();
-  detail = page.getByRole('region', { name: 'Memory detail' });
+  await detail.getByRole('button', { name: 'Retry reading memory', exact: true }).click();
   await expect(detail.locator('.memory-row-kind')).toHaveText(longOwnKind);
-  await expect(detail.locator('.memory-detail-summary'))
+  await expect(detail.locator('.memory-detail-title'))
     .toHaveText(longOwnSummary);
   await expect(detail.locator('.memory-detail-body')).toHaveText(longOwnBody);
   await expectRouteContained();
   await expectViewportBounds(
     '.memory-detail, .memory-detail-head, .memory-row-kind,'
-      + ' .memory-detail-summary, .memory-detail-body,'
+      + ' .memory-detail-title, .memory-detail-body,'
       + ' .memory-detail-actions',
   );
   expect(await detail.locator('.memory-detail-body').evaluate((node) => (
     node.scrollWidth <= node.clientWidth
   ))).toBe(true);
 
-  await detail.getByRole('button', { name: '← Back', exact: true }).click();
-  await ownRow.locator('[data-recued-data-action="memory-delete"]').click();
-  const confirm = ownRow.locator(
+  await detail.locator('[data-recued-data-action="memory-delete"]').click();
+  const confirm = detail.locator(
     '[data-recued-data-action="memory-delete-confirm"]',
   );
   await confirm.click();
-  await expect(ownRow.getByRole('alert')).toHaveText(longDeleteError);
+  await expect(detail.getByRole('alert')).toHaveText(longDeleteError);
   await expectRouteContained();
   await expectViewportBounds(
     '.memory-row-confirm, .memory-row-delete-error,'
       + ' [data-recued-data-action="memory-delete-confirm"],'
       + ' [data-recued-data-action="memory-delete-cancel"]',
   );
-  await ownRow.locator(
-    '[data-recued-data-action="memory-delete-cancel"]',
-  ).click();
+  await detail.locator('[data-recued-data-action="memory-delete-cancel"]').click();
+  await detail.getByRole('button', { name: '← Back', exact: true }).click();
 
   await page.locator('[data-recued-data-action="memory-add"]').click();
   const compose = page.getByRole('form', { name: 'New memory' });
@@ -4962,6 +5171,7 @@ test('Data contains long Memory content and controls on a narrow phone', async (
     exact: true,
   }).click();
 
+  await openMemoryTools(page);
   await page.locator('[data-recued-data-action="memory-import"]').click();
   const importForm = page.getByRole('form', { name: 'Import memory' });
   await importForm.getByLabel('JSON').fill(JSON.stringify([{
@@ -5006,12 +5216,10 @@ test('Data keeps Memory Export visible, focused, and single-flight', async ({ pa
   const memoryLens = page.getByRole('button', { name: 'Memory', exact: true });
   const allFilter = page.getByRole('button', { name: 'All', exact: true });
   const youFilter = page.getByRole('button', { name: 'You', exact: true });
-  const openRun = page.getByRole('link', {
-    name: 'Open run for memory Recipe execution remembered (memory-system-1)',
-    exact: true,
-  });
+  const runEntry = memoryEntry(page, 'memory-system-1');
   const download = page.waitForEvent('download');
 
+  await openMemoryTools(page);
   await exportButton.focus();
   await page.keyboard.press('Enter');
   await Promise.all([
@@ -5026,7 +5234,7 @@ test('Data keeps Memory Export visible, focused, and single-flight', async ({ pa
     expect(memoryLens).toHaveAttribute('aria-disabled', 'true'),
     expect(allFilter).toHaveAttribute('aria-disabled', 'true'),
     expect(youFilter).toHaveAttribute('aria-disabled', 'true'),
-    expect(openRun).toHaveAttribute('aria-disabled', 'true'),
+    expect(runEntry).toHaveAttribute('aria-disabled', 'true'),
   ]);
 
   await page.keyboard.press('Enter');
@@ -5034,7 +5242,7 @@ test('Data keeps Memory Export visible, focused, and single-flight', async ({ pa
   await addButton.dispatchEvent('click');
   await dataLens.dispatchEvent('click');
   await youFilter.dispatchEvent('click');
-  await openRun.dispatchEvent('click');
+  await runEntry.dispatchEvent('click');
   await expect(page).toHaveURL(/#data\/memory$/);
   await expect(memoryLens).toHaveAttribute('aria-pressed', 'true');
   await expect(allFilter).toHaveAttribute('aria-pressed', 'true');
@@ -5064,6 +5272,7 @@ test('Data keeps a failed Memory Export focused and retryable', async ({ page })
   const exportButton = page.locator(
     'button[data-recued-data-action="memory-export"]',
   );
+  await openMemoryTools(page);
   await exportButton.focus();
   await page.keyboard.press('Enter');
   await expect(exportButton).toHaveText('Exporting…');
@@ -5115,6 +5324,7 @@ test('Data owns Memory origin filtering and withholds stale rows', async ({ page
   const dataLens = page.getByRole('button', { name: 'Data', exact: true });
   const memoryLens = page.getByRole('button', { name: 'Memory', exact: true });
 
+  await openMemoryTools(page);
   await you.focus();
   await page.keyboard.press('Enter');
   await Promise.all([
@@ -5265,25 +5475,17 @@ test('Data contains long Records identities and diagnostics on a narrow phone', 
   // The pack by its name and publisher; the kind and field read as words. The identities
   // themselves stay in the data attributes, the record header and the purge confirmation.
   const longPackName = `Pack ${'Identifier'.repeat(10)}`;
-  const namespace = page.locator('.records-namespace');
-  await expect(namespace.locator('strong')).toHaveText(longPackName);
-  await expect(namespace.locator('span')).toHaveText(`by ${longPublisher}`);
-  await expect(page.locator('.records-pack-summary h3')).toHaveText(longPackName);
-  await expect(page.locator('[data-action="records-select-kind"]'))
-    .toContainText(`Entity ${'kind'.repeat(18)}`);
-  await expect(page.locator(`td[data-field="${longField}"]`))
-    .toHaveText(longTitle);
-  await expect(page.locator('td[data-field="id"]')).toHaveText(longRecordId);
+  const pack = page.getByRole('combobox', { name: 'Pack', exact: true });
+  await expect(pack.locator('option:checked')).toContainText(`${longPackName} · ${longPublisher}`);
+  await expect(page.getByRole('tab', { name: /^Entity kind/ })).toBeVisible();
+  const open = page.getByRole('button', { name: `Open record ${longRecordId}`, exact: true });
+  await expect(open).toContainText(longTitle.slice(0, 100));
+  await expect(open).toContainText(longRecordId);
   await expectRouteContained();
-  await expectViewportBounds(
-    '.records-explorer, .records-namespace, .records-pack-summary,'
-      + ' .records-kind-nav button, .records-table-scroll',
-  );
-  const tableScroll = page.locator('.records-table-scroll');
-  expect(await tableScroll.evaluate((node) => (
-    node.scrollWidth > node.clientWidth
-  ))).toBe(true);
+  await expectViewportBounds('.records-explorer, .records-pack-picker, .records-kind-nav button, .records-compact-list');
 
+  await openRecordsManagement(page);
+  await expect(page.locator('.records-pack-summary h3')).toHaveText(longPackName);
   await page.locator('.records-outbox > summary').click();
   const event = page.locator('.records-outbox-events > li');
   await expect(event.locator('strong')).toHaveText(longEventType);
@@ -5331,6 +5533,7 @@ test('Data contains long Records identities and diagnostics on a narrow phone', 
     `${HARNESS_URL}?data=records-orphaned&records_text=long#data/records`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
+  await openRecordsManagement(page);
   await page.locator('[data-action="records-purge"]').click();
   const purge = page.locator('.records-purge-confirm');
   await expect(purge.locator('strong')).toHaveText(longPackRef);
@@ -5346,6 +5549,7 @@ test('Data contains long Records identities and diagnostics on a narrow phone', 
 });
 
 test('Data opens Records with the keyboard and returns focus to the exact row', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`${HARNESS_URL}?data=records`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/records'));
@@ -5362,7 +5566,8 @@ test('Data opens Records with the keyboard and returns focus to the exact row', 
     () => page.evaluate(() => window.__app.rpcCallCount('records.get')),
   ).toBe(1);
   const heading = page.locator('#records-detail-title');
-  await expect(heading).toHaveText('job-1');
+  await expect(heading).toHaveText('Prepare quote');
+  await expect(page.locator('.records-detail header small')).toHaveText('publisher-a/same-board / job / job-1');
   await expect(heading).toBeFocused();
 
   const back = page.locator('[data-action="records-close-record"]');
@@ -5443,7 +5648,7 @@ test('Data keeps a Records delete owned and reconciles its list once', async ({ 
   await retire.dispatchEvent('click');
   await contactTab.dispatchEvent('click');
   await memoryLens.dispatchEvent('click');
-  await expect(page.locator('#records-detail-title')).toHaveText('job-1');
+  await expect(page.locator('#records-detail-title')).toHaveText('Prepare quote');
   await expect(outbox).not.toHaveAttribute('open');
   await expect(memoryLens).toHaveAttribute('aria-pressed', 'false');
   await expect.poll(
@@ -5769,50 +5974,31 @@ test('Data keeps Records namespace and kind switching focused and single-flight'
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/records'));
 
-  const namespaceA = page.locator(
-    '[data-action="records-select-namespace"][data-records-namespace="publisher-a/same-board"]',
-  );
-  const namespaceB = page.locator(
-    '[data-action="records-select-namespace"][data-records-namespace="publisher-b/same-board"]',
-  );
-  await expect(page.getByRole('button', {
-    name: 'Open record invoice-1',
-    exact: true,
-  })).toBeVisible();
-  const kindReads = await page.evaluate(
-    () => window.__app.rpcCallCount('records.kind.list'),
-  );
+  const pack = page.getByRole('combobox', { name: 'Pack', exact: true });
+  const invoice = page.getByRole('button', { name: 'Open record invoice-1', exact: true });
+  await expect(invoice).toBeVisible();
+  const kindReads = await page.evaluate(() => window.__app.rpcCallCount('records.kind.list'));
+  await pack.focus();
+  await pack.dispatchEvent('change');
+  expect(await page.evaluate(() => window.__app.rpcCallCount('records.kind.list'))).toBe(kindReads);
 
-  await namespaceA.focus();
-  await page.keyboard.press('Enter');
-  await page.waitForTimeout(100);
-  expect(await page.evaluate(
-    () => window.__app.rpcCallCount('records.kind.list'),
-  )).toBe(kindReads);
-  await expect(namespaceA).toBeFocused();
+  await pack.selectOption('publisher-b/same-board');
+  await expect(pack).toHaveAttribute('aria-disabled', 'true');
+  await expect(pack).toHaveAttribute('aria-busy', 'true');
+  await expect(pack).not.toHaveAttribute('disabled');
+  await expect(pack).toBeFocused();
+  await pack.evaluate(node => {
+    const select = node as HTMLSelectElement;
+    select.value = 'publisher-a/same-board';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await expect(pack).toHaveValue('publisher-b/same-board');
+  expect(await page.evaluate(() => window.__app.rpcCallCount('records.kind.list'))).toBe(kindReads + 1);
 
-  await namespaceB.focus();
-  await page.keyboard.press('Enter');
-  await expect(namespaceB).toHaveAttribute('aria-disabled', 'true');
-  await expect(namespaceB).toHaveAttribute('aria-busy', 'true');
-  await expect(namespaceB).not.toHaveAttribute('disabled');
-  await expect(namespaceB).toBeFocused();
-  await expect(namespaceA).toHaveAttribute('aria-disabled', 'true');
-  await expect(namespaceA).not.toHaveAttribute('aria-busy');
-  await namespaceB.dispatchEvent('click');
-  await namespaceB.dispatchEvent('click');
-  await namespaceA.dispatchEvent('click');
-  await expect.poll(
-    () => page.evaluate(() => window.__app.rpcCallCount('records.kind.list')),
-  ).toBe(kindReads + 1);
-
-  await expect(page.getByRole('button', {
-    name: 'Open record invoice-1',
-    exact: true,
-  })).toBeVisible();
-  await expect(namespaceB).not.toHaveAttribute('aria-disabled');
-  await expect(namespaceB).not.toHaveAttribute('aria-busy');
-  await expect(namespaceB).toBeFocused();
+  await expect(invoice).toBeVisible();
+  await expect(pack).not.toHaveAttribute('aria-disabled');
+  await expect(pack).not.toHaveAttribute('aria-busy');
+  await expect(pack).toBeFocused();
 
   const invoiceKind = page.locator(
     '[data-action="records-select-kind"][data-records-kind="invoice"]',
@@ -5883,12 +6069,12 @@ test('Data keeps Records namespace and kind switching focused and single-flight'
   await expect(jobKind).toBeFocused();
 });
 
-test('Data keeps the CRM timeline trigger focused through its load', async ({ page }) => {
-  await page.goto(`${HARNESS_URL}?data=timeline`);
+test('Data keeps the CRM lookup focused and the loaded record identified through resize and replacement', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.goto(`${HARNESS_URL}?data=timeline&hold_rpc=data.timeline#data/crm`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.evaluate(() => window.__app.setHash('#data/crm'));
 
-  const entity = page.getByRole('textbox', { name: 'Entity' });
+  const entity = page.getByRole('textbox', { name: 'Record ID', exact: true });
   await entity.fill('crm-1');
   const open = page.locator(
     'button[data-recued-data-action="load-timeline"]',
@@ -5908,13 +6094,33 @@ test('Data keeps the CRM timeline trigger focused through its load', async ({ pa
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('data.timeline')),
   ).toBe(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(entity).toHaveValue('crm-1');
+  await expect(open).toHaveText('Loading…');
+  await expect(open).toBeFocused();
+
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data.timeline'))).toBe(1);
+  const recordTitle = page.locator('.memory-entity-detail-title');
+  await expect(recordTitle).toHaveText('About crm:crm-1');
+  await expect(open).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(open).toBeFocused();
+
+  await page.evaluate(() => window.__app.holdRpcResponses?.('data.timeline'));
+  await entity.fill('crm-12');
+  await open.press('Enter');
+  await expect(open).toHaveText('Loading…');
+  await expect(recordTitle).toHaveText('About crm:crm-1');
+  await expect.poll(
+    () => page.evaluate(() => window.__app.rpcCallCount('data.timeline')),
+  ).toBe(2);
 
   await entity.focus();
   await entity.evaluate((input: HTMLInputElement) => {
     input.setSelectionRange(input.value.length, input.value.length);
   });
-  await page.keyboard.type('2');
-  await expect(entity).toHaveValue('crm-12');
+  await page.keyboard.type('3');
+  await expect(entity).toHaveValue('crm-123');
   await expect(entity).toBeFocused();
   await expect(open).toHaveText('Open timeline');
   await expect(open).not.toHaveAttribute('aria-disabled');
@@ -5924,12 +6130,17 @@ test('Data keeps the CRM timeline trigger focused through its load', async ({ pa
   await page.keyboard.press('Enter');
   await expect(open).toHaveText('Loading…');
   await expect(open).toBeFocused();
-
-  await expect(open).toHaveText('Open timeline');
-  await expect(open).toBeFocused();
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('data.timeline')),
-  ).toBe(2);
+  ).toBe(3);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data.timeline', 0))).toBe(1);
+  await expect(open).toHaveText('Loading…');
+  await expect(recordTitle).toHaveCount(0);
+
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data.timeline'))).toBe(1);
+  await expect(open).toHaveText('Open timeline');
+  await expect(open).toBeFocused();
+  await expect(recordTitle).toHaveText('About crm:crm-123');
 });
 
 test('Data renders outside-actor provenance in the CRM timeline', async ({ page }) => {
@@ -5938,7 +6149,7 @@ test('Data renders outside-actor provenance in the CRM timeline', async ({ page 
   );
   await page.waitForFunction(() => window.__app?.ready === true);
 
-  await page.getByRole('textbox', { name: 'Entity' }).fill('crm-1');
+  await page.getByRole('textbox', { name: 'Record ID', exact: true }).fill('crm-1');
   await page.getByRole('button', { name: 'Open timeline' }).click();
 
   const entry = page.locator('.memory-timeline-entry');
@@ -5950,6 +6161,212 @@ test('Data renders outside-actor provenance in the CRM timeline', async ({ page 
   );
   await expect(provenance.locator(`[${SHARED_PROVENANCE_DETAIL}]`))
     .toHaveCount(0);
+});
+
+test('Data reads annotations beside the selected row and hands off focus on resize', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.addInitScript(() => Object.assign(window, {
+    __connectionsFixture: (method: string) => {
+      if (method !== 'annotation.list') return undefined;
+      return { result: { annotations: Array.from({ length: 18 }, (_, index) => {
+        const number = index + 1;
+        return {
+          _id: `annotation-reader-${number}`,
+          _collection: 'annotation',
+          key: `Delivery note ${number}`,
+          target_collection: 'mail',
+          target_id: `message-${number}`,
+          value: number === 16 ? { approved: false, blockers: null, remaining: 0 } : `Review <draft> ${number} before sending.`,
+          authored_by_recipe_id: 'delivery-review',
+          source_record_hash: 'fixture-source',
+          recipe_hash: 'fixture-recipe',
+          authored_at: 1_700_000_000_000,
+        };
+      }) } };
+    },
+  }));
+  await page.goto(`${HARNESS_URL}?data=contacts&settle_reads=1#data/annotation`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const row = (number: number) => page.locator(`[data-collection-record="annotation-reader-${number}"]`);
+  const detail = page.getByRole('region', { name: 'Record detail' });
+  const value = detail.getByRole('region', { name: 'Annotation value' });
+  const sidebar = page.getByRole('navigation', { name: 'Annotations', exact: true });
+  const reads = () => page.evaluate(() => ['annotation.list', 'collection.get'].map(method => window.__app.rpcCallCount(method)));
+
+  await row(15).waitFor();
+  const before = await reads();
+  await row(15).press('Enter');
+  await expect(detail.getByRole('heading', { name: 'Delivery note 15' })).toBeFocused();
+  await expect(value).toHaveText('Review <draft> 15 before sending.');
+  await expect(value).toBeInViewport({ ratio: 0.95 });
+  await expect(detail.getByText('message-15', { exact: true })).toBeVisible();
+  await expect(detail.getByText('delivery-review', { exact: true })).toBeVisible();
+  await expect(row(15)).toHaveAttribute('aria-current', 'true');
+  await expect(row(15)).toBeInViewport({ ratio: 0.95 });
+  expect(await sidebar.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+
+  await row(16).press('Enter');
+  const heading = detail.getByRole('heading', { name: 'Delivery note 16' });
+  await expect(heading).toBeFocused();
+  await expect(value).toHaveText('{ "approved": false, "blockers": null, "remaining": 0 }');
+  await expect(row(16)).toHaveAttribute('aria-current', 'true');
+  await expect(row(15)).not.toHaveAttribute('aria-current');
+  const raw = detail.locator('details').filter({ hasText: 'Raw fields' });
+  await raw.getByText('Raw fields', { exact: true }).press('Enter');
+  await expect(raw).toHaveAttribute('open', '');
+  await row(16).press('Enter');
+  await expect(raw).toHaveAttribute('open', '');
+  await expect(row(16)).toBeFocused();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(sidebar).toBeHidden();
+  await expect(value).toBeHidden();
+  await expect(heading).toBeFocused();
+  await expect(raw).toHaveAttribute('open', '');
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(row(16)).toBeInViewport({ ratio: 0.95 });
+  await expect(heading).toBeFocused();
+  await expect(raw).toHaveAttribute('open', '');
+
+  await detail.getByRole('button', { name: '← Back', exact: true }).press('Enter');
+  await expect(detail).toBeHidden();
+  await expect(row(16)).toBeFocused();
+  await expect(row(16)).toBeInViewport({ ratio: 0.95 });
+  expect(await reads()).toEqual(before);
+});
+
+test('Data distinguishes links with the same role and restores their exact row', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const longId = `project-${'northstar'.repeat(14)}-delivery`;
+  await page.addInitScript(({ longId }) => Object.assign(window, {
+    __connectionsFixture: (method: string) => {
+      if (method !== 'link.list') return undefined;
+      return { result: { links: Array.from({ length: 18 }, (_, index) => {
+        const number = index + 1;
+        return {
+          _id: `link-reader-${number}`,
+          _collection: 'link',
+          role: 'follow_up_for',
+          from_collection: 'mail',
+          from_id: `delivery-thread-${number}`,
+          to_collection: 'project',
+          to_id: number === 16 ? longId : `project-delivery-${number}`,
+          authored_by_recipe_id: 'delivery-follow-up',
+          created_at: 1_700_000_000_000,
+        };
+      }) } };
+    },
+  }), { longId });
+  await page.goto(`${HARNESS_URL}?data=contacts&settle_reads=1#data/link`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const first = page.getByRole('button', { name: /follow_up_for.*delivery-thread-15.*project-delivery-15/ });
+  const second = page.getByRole('button', { name: /follow_up_for.*delivery-thread-16.*project-northstar/ });
+  const sidebar = page.getByRole('navigation', { name: 'Links', exact: true });
+  const detail = page.getByRole('region', { name: 'Record detail' });
+  const heading = detail.getByRole('heading', { name: 'follow_up_for', exact: true });
+  const from = detail.getByRole('region', { name: 'From', exact: true });
+  const to = detail.getByRole('region', { name: 'To', exact: true });
+  const raw = detail.locator('details').filter({ hasText: 'Raw fields' });
+  const reads = () => page.evaluate(() => ['link.list', 'collection.get'].map(method => window.__app.rpcCallCount(method)));
+
+  await first.waitFor();
+  const before = await reads();
+  await first.press('Enter');
+  await expect(heading).toBeFocused();
+  await expect(sidebar).toBeVisible();
+  await expect(first).toHaveAttribute('aria-current', 'true');
+  await expect(first).toBeInViewport({ ratio: 0.95 });
+  await expect(from.getByText('delivery-thread-15', { exact: true })).toBeVisible();
+  await expect(to.getByText('project-delivery-15', { exact: true })).toBeVisible();
+
+  await second.press('Enter');
+  await expect(page).toHaveURL(/#data\/link\/link-reader-16$/);
+  await expect(heading).toBeFocused();
+  await expect(first).not.toHaveAttribute('aria-current');
+  await expect(second).toHaveAttribute('aria-current', 'true');
+  await expect(from.getByRole('heading', { name: 'From mail' })).toBeVisible();
+  await expect(to.getByRole('heading', { name: 'To project' })).toBeVisible();
+  await expect(from.getByText('delivery-thread-16', { exact: true })).toBeInViewport({ ratio: 0.95 });
+  await expect(to.getByText(longId, { exact: true })).toBeInViewport({ ratio: 0.95 });
+  await expect(detail.getByText('delivery-follow-up', { exact: true })).toBeVisible();
+  await expect(raw).not.toHaveAttribute('open');
+  await raw.getByText('Raw fields', { exact: true }).press('Enter');
+  await second.focus();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(sidebar).toBeHidden();
+  await expect(from).toBeHidden();
+  await expect(heading).toBeFocused();
+  await expect(raw).toHaveAttribute('open', '');
+
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(second).toBeInViewport({ ratio: 0.95 });
+  await detail.getByRole('button', { name: '← Back', exact: true }).press('Enter');
+  await expect(detail).toBeHidden();
+  await expect(second).toBeFocused();
+  await expect(second).toBeInViewport({ ratio: 0.95 });
+  expect(await reads()).toEqual(before);
+});
+
+test('Data reads exact Shared storage values beside their keys and returns focus', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const objectValue = { routing: ['freight', 'parcel'], fallback: null, enabled: false, note: 'Review <release> before dispatch.' };
+  await page.addInitScript(({ objectValue }) => Object.assign(window, {
+    __connectionsFixture: (method: string) => {
+      if (method !== 'shared.list') return undefined;
+      const values = [objectValue, null, false, 0, ''];
+      return { result: { entries: Array.from({ length: 19 }, (_, index) => ({
+        key: `data.shared.fulfillment.entry-${index + 1}`,
+        value: index < 14 ? `warehouse-${index + 1}` : values[index - 14],
+      })) } };
+    },
+  }), { objectValue });
+  await page.goto(`${HARNESS_URL}?data=contacts&settle_reads=1#data/shared`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const key = (number: number) => `data.shared.fulfillment.entry-${number}`;
+  const row = (number: number) => page.locator(`[data-collection-record="${key(number)}"]`);
+  const sidebar = page.getByRole('navigation', { name: 'Shared storage', exact: true });
+  const detail = page.getByRole('region', { name: 'Record detail' });
+  const value = detail.getByRole('region', { name: 'Stored value' });
+  const raw = detail.locator('details').filter({ hasText: 'Raw fields' });
+  const reads = () => page.evaluate(() => ['shared.list', 'collection.get'].map(method => window.__app.rpcCallCount(method)));
+
+  await expect(row(15)).toContainText('4 fields');
+  const before = await reads();
+  await row(15).press('Enter');
+  await expect(detail.getByRole('heading', { name: key(15), exact: true })).toBeFocused();
+  await expect(sidebar).toBeVisible();
+  await expect(row(15)).toHaveAttribute('aria-current', 'true');
+  await expect(row(15)).toBeInViewport({ ratio: 0.95 });
+  await expect(value).toBeInViewport({ ratio: 0.95 });
+  expect(await value.locator('pre').textContent()).toBe(JSON.stringify(objectValue, null, 2));
+  await expect(raw).not.toHaveAttribute('open');
+
+  for (const [number, expected] of [[16, 'null'], [17, 'false'], [18, '0'], [19, '""']] as const) {
+    await row(number).press('Enter');
+    await expect(detail.getByRole('heading', { name: key(number), exact: true })).toBeFocused();
+    await expect(value).toHaveText(expected);
+    await expect(row(number)).toHaveAttribute('aria-current', 'true');
+    await expect(row(number - 1)).not.toHaveAttribute('aria-current');
+  }
+
+  await raw.getByText('Raw fields', { exact: true }).press('Enter');
+  await row(19).focus();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(sidebar).toBeHidden();
+  await expect(value).toBeHidden();
+  const heading = detail.getByRole('heading', { name: key(19), exact: true });
+  await expect(heading).toBeFocused();
+  await expect(raw).toHaveAttribute('open', '');
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(row(19)).toBeInViewport({ ratio: 0.95 });
+  await expect(heading).toBeFocused();
+  await expect(raw).toHaveAttribute('open', '');
+
+  await detail.getByRole('button', { name: '← Back', exact: true }).press('Enter');
+  await expect(detail).toBeHidden();
+  await expect(row(19)).toBeFocused();
+  await expect(row(19)).toBeInViewport({ ratio: 0.95 });
+  expect(await reads()).toEqual(before);
 });
 
 test('Data keeps file download visible, focused, and single-flight', async ({ page }) => {
@@ -6284,18 +6701,20 @@ for (const action of ['save', 'cancel'] as const) {
     }
   }
 
-  test(`Data Reminders ${action} respects history focus during its write`, async ({ page }) => {
+  test(`Data Reminders ${action} keeps the queue stable if Recent history is requested during its write`, async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await openReminderFocusFixture(page);
     await startReminderWrite(page, action);
     const history = page.locator('[data-recued-reminders-focus="history"]');
-    await history.focus();
-    await page.keyboard.press('Enter');
-    await expect(page.locator('.reminders-history')).toHaveAttribute('open', '');
+    await history.press('Enter');
+    await expect(page.locator('[data-recued-reminders-focus="notice"]')).toContainText('Wait for the result');
+    await expect(history).toHaveAttribute('aria-pressed', 'false');
     await page.evaluate(() => window.__reminderFocus.releaseWrite('success'));
     await expect(page.locator('[data-recued-reminders-focus="notice"]')).toHaveText(action === 'save' ? 'Reminder time changed.' : 'Reminder cancelled.');
+    await history.press('Enter');
     await expect(history).toBeFocused();
-    await expect(page.locator('.reminders-history')).toHaveAttribute('open', '');
+    await expect(history).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('list', { name: 'Recent history', exact: true })).toContainText('Stretch');
     await expectReminderWrite(page, action);
   });
 
@@ -6382,21 +6801,238 @@ for (const destination of ['email', 'run'] as const) {
   });
 }
 
-test('Data Mail facts keeps stacked cards on phones and transfers the focused fact at the desktop breakpoint', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+test('Data Mail facts keeps the selected reader and link focus when switching to desktop', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
   await openMailFactsWorkspaceFixture(page, 'email');
   const host = page.locator('[data-recued-mail-facts="facts"]');
-  const source = host.getByRole('link', { name: 'Parcel 1', exact: true });
+  const selected = host.getByRole('button', { name: /Parcel 1\b/ });
   const reader = host.getByRole('region', { name: 'Fact details', exact: true });
-  await expect(source).toBeVisible();
-  await expect(reader).toHaveCount(0);
-  await expect(source.locator('xpath=ancestor::li').getByText('1Z-shipment-1', { exact: true })).toBeVisible();
+  await expect(selected).toBeInViewport({ ratio: 1 });
+  await selected.click();
+  await expect(reader.getByRole('heading', { name: 'Shipment', exact: true })).toBeFocused();
+  const source = reader.getByRole('link', { name: 'Parcel 1', exact: true });
   await source.focus();
   await page.setViewportSize({ width: 1280, height: 900 });
-  await expect(reader.getByRole('link', { name: 'Parcel 1', exact: true })).toBeFocused();
+  await expect(source).toBeFocused();
+  await expect(selected).toHaveAttribute('aria-current', 'true');
   await reader.getByRole('button', { name: 'Close fact', exact: true }).click();
   await expect(reader).toHaveCount(0);
-  await expect(host.getByRole('button', { name: /Parcel 1\b/ })).toBeFocused();
+  await expect(selected).toBeFocused();
+});
+
+test.describe('Data Mail facts touch reader', () => {
+  test.use({ viewport: { width: 390, height: 620 }, hasTouch: true });
+
+  for (const destination of ['email', 'run'] as const) {
+    test(`restores a filtered page-two fact after opening the ${destination}`, async ({ page }) => {
+      await openMailFactsWorkspaceFixture(page, destination);
+      const host = page.locator('[data-recued-mail-facts="facts"]');
+      const rows = host.locator('[data-recued-mail-fact-row]');
+      const type = host.getByRole('combobox', { name: 'Type', exact: true });
+      const state = host.getByRole('combobox', { name: 'State', exact: true });
+      const pairing = host.getByRole('combobox', { name: 'Pairing', exact: true });
+      const moreFilters = host.getByRole('button', { name: /^More filters/ });
+      const scope = host.getByRole('list', { name: 'Applied filters', exact: true });
+      const selected = rows.locator('button[data-fact-id="shipment-27"]');
+      const reader = host.getByRole('region', { name: 'Fact details', exact: true });
+      const heading = reader.getByRole('heading', { name: 'Shipment', exact: true });
+      const raw = reader.getByText('Raw data', { exact: true });
+
+      await expect(rows).toHaveCount(20);
+      await expect(rows.first()).toBeInViewport({ ratio: 1 });
+      await expect(pairing).toHaveCount(0);
+      await type.selectOption('shipment');
+      await state.selectOption('in_transit');
+      await moreFilters.tap();
+      await pairing.selectOption('paired');
+      await expect(scope).toContainText('Pairing: Paired');
+      await expect(moreFilters).toHaveText('More filters (1)');
+      await moreFilters.tap();
+      await expect(pairing).toHaveCount(0);
+      await host.getByRole('button', { name: 'Load more', exact: true }).tap();
+      await expect(rows).toHaveCount(34);
+      await selected.scrollIntoViewIfNeeded();
+      const scroll = () => page.locator('[data-recued-webclient-content]').evaluate(node => node.scrollTop);
+      const listTop = await scroll();
+      expect(listTop).toBeGreaterThan(0);
+      const reads = await page.evaluate(() => window.__app.rpcCallCount('mail_fact.facts.list'));
+
+      await selected.tap();
+      await expect(heading).toBeFocused();
+      await expect(page).toHaveURL(/#data\/mail_fact\/facts\/review$/);
+      await expect(rows).toHaveCount(0);
+      await expect(reader).toContainText('1Z-shipment-27');
+      await raw.tap();
+      const link = destination === 'email'
+        ? reader.getByRole('link', { name: 'Quarterly planning', exact: true })
+        : reader.getByRole('link', { name: 'Schedule customer review', exact: true });
+      await link.scrollIntoViewIfNeeded();
+      const readerTop = await scroll();
+      await link.tap();
+      if (destination === 'email') {
+        await expect(page).toHaveURL(/#data\/mail\/record\/work\/mail-1$/);
+        await expect(page.getByText('Please review the quarterly plan before Friday.', { exact: true })).toBeVisible();
+      } else {
+        await expect(page).toHaveURL(/#logs\/run-verify$/);
+        await expect(page.locator('[data-recued-logs-detail="run-verify"]')).toContainText('Schedule customer review');
+      }
+
+      await page.goBack();
+      await expect(page).toHaveURL(/#data\/mail_fact\/facts\/review$/);
+      await expect(link).toBeFocused();
+      await expect(raw.locator('..')).toHaveAttribute('open', '');
+      await expect.poll(scroll).toBe(readerTop);
+      if (destination === 'email') await reader.getByRole('button', { name: 'Back to facts', exact: true }).tap();
+      else await page.goBack();
+      await expect(page).toHaveURL(/#data\/mail_fact\/facts$/);
+      await expect(rows).toHaveCount(34);
+      await expect(selected).toBeFocused();
+      await expect(selected).toBeInViewport({ ratio: 1 });
+      await expect.poll(scroll).toBe(listTop);
+      await expect(type).toHaveValue('shipment');
+      await expect(state).toHaveValue('in_transit');
+      await expect(scope).toContainText('Pairing: Paired');
+      expect(await page.evaluate(() => window.__app.rpcCallCount('mail_fact.facts.list'))).toBe(reads);
+      if (destination === 'email') {
+        await host.getByRole('button', { name: 'Clear filters', exact: true }).tap();
+        await expect(type).toHaveValue('');
+        await expect(state).toHaveValue('');
+        await expect(type).toBeFocused();
+        await expect(scope).toHaveCount(0);
+        await expect(rows).toHaveCount(20);
+      }
+    });
+  }
+});
+
+declare global { interface Window {
+  __mailTemplateEditor: {
+    previews: MailTemplatePreviewRequest[];
+    updates: MailTemplateUpdateRequest[];
+  };
+} }
+
+test('Data Mail facts template edits invalidate the visible preview without interrupting typing', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const sender = 'dispatch@example.test';
+  const tracking = '1Z999AA10123456784';
+  const replacement = '1Z999AA10123456785';
+  await page.addInitScript(({ sender }) => {
+    const at = Date.UTC(2026, 11, 7);
+    let template: MailTemplate = {
+      template_id: 'mtpl_warehouse', name: 'Warehouse dispatch', type: 'shipment',
+      entrance: { conditions: [{ field: 'from', op: 'is', value: sender }], variables: [] },
+      rules: [{ target: { variable: 'carrier' }, source: 'body', find: { kind: 'constant', value: 'ups' } }],
+      html: false, ai: { enabled: false }, origin: { kind: 'owner' }, active: true, revision: 1,
+      health: { matched: 0, entered: 0, not_entered: 0 }, created_at: at, updated_at: at,
+    };
+    const calls: Window['__mailTemplateEditor'] = { previews: [], updates: [] };
+    window.__mailTemplateEditor = calls;
+    Object.assign(window, { __connectionsFixture: (method: string, args: unknown) => {
+      if (method === 'mail_fact.facts.list') return { result: { rows: [] } };
+      if (method === 'mail_fact.backfill.get') return { result: { job: null, max_days: 1, oldest_at: at } };
+      if (method === 'mail_fact.standards.get') return { result: { standards: [] } };
+      if (method === 'mail_fact.type.list') return { result: { types: [] } };
+      if (method === 'mail_fact.template.list') return { result: { templates: [template] } };
+      if (method === 'mail_fact.template.get') return { result: { template } };
+      if (method === 'mail_fact.template.update') {
+        const request = args as MailTemplateUpdateRequest;
+        calls.updates.push(request);
+        template = { ...template, ...request.definition, revision: template.revision + 1 };
+        return { result: { template } };
+      }
+      if (method !== 'mail_fact.template.preview') return undefined;
+      const request = args as MailTemplatePreviewRequest;
+      calls.previews.push(request);
+      const sample = request.source && 'sample' in request.source ? request.source.sample : undefined;
+      const value = sample?.body.match(/Tracking Number: (\w+)/)?.[1];
+      const matches = sample !== undefined && request.definition.entrance.conditions[0]?.value === sample.from;
+      const result: MailTemplatePreviewResult = {
+        source: matches && value !== undefined
+          ? { read: 'sample', outcome: 'entered', facts: [{
+            position: 0, variables: { tracking_number: value }, passes: { tracking_number: 'rule' },
+            data: {}, missing: [], refused: [], complete: true,
+          }] }
+          : { read: 'sample', outcome: 'no_match', facts: [] },
+        recent: [], scanned: 0,
+      };
+      return { result };
+    } });
+  }, { sender });
+  await page.goto(`${HARNESS_URL}?mail_facts_paging=1#data/mail_fact/facts`);
+  await page.getByRole('group', { name: 'Mail facts views' }).getByRole('button', { name: 'Templates', exact: true }).click();
+  await page.getByRole('region', { name: 'Your templates' }).getByRole('button', { name: 'Edit', exact: true }).click();
+  const editor = page.getByRole('region', { name: 'Edit “Warehouse dispatch”' });
+  const email = editor.getByRole('region', { name: 'The email', exact: true });
+  const reference = editor.getByRole('group', { name: 'Template reference' });
+  const previewView = reference.getByRole('button', { name: 'Preview', exact: true });
+  const emailView = reference.getByRole('button', { name: 'Email', exact: true });
+  const run = editor.getByRole('button', { name: 'Run preview' });
+  const save = editor.getByRole('button', { name: 'Save template' });
+  const preview = editor.getByRole('region', { name: 'Preview', exact: true });
+  const stale = preview.getByRole('status').filter({ hasText: 'The template changed since this preview.' });
+  const condition = editor.getByRole('textbox', { name: 'Condition 1: value', exact: true });
+
+  await email.getByRole('textbox', { name: 'From', exact: true }).fill(sender);
+  await email.getByRole('textbox', { name: 'Subject', exact: true }).fill('Parcel dispatch');
+  await email.getByRole('textbox', { name: 'Text', exact: true }).fill(`Tracking Number: ${tracking}`);
+  await email.getByRole('button', { name: 'Use this email' }).click();
+  await email.getByRole('button', { name: tracking, exact: true }).click();
+  const pick = editor.getByRole('group', { name: 'What this value is' });
+  await pick.getByRole('combobox', { name: 'the', exact: true }).selectOption('tracking_number');
+  await pick.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(editor.getByRole('heading', { name: 'What it reads' })).toBeFocused();
+  await condition.scrollIntoViewIfNeeded();
+  await expect(run).toBeInViewport();
+  await expect(save).toBeInViewport();
+  await run.click();
+  await expect(previewView).toHaveAttribute('aria-pressed', 'true');
+  await expect(preview.getByText(tracking, { exact: false })).toBeVisible();
+
+  await emailView.click();
+  await email.getByText('Edit pasted email', { exact: true }).click();
+  await email.getByRole('textbox', { name: 'Text', exact: true }).fill(`Tracking Number: ${replacement}`);
+  await previewView.click();
+  await expect(preview.getByText(tracking, { exact: false })).toBeVisible();
+  await emailView.click();
+  await email.getByRole('button', { name: 'Use it again' }).click();
+  await previewView.click();
+  await expect(stale).toBeVisible();
+  await expect(preview.getByText(tracking, { exact: false })).toHaveCount(0);
+  await run.click();
+  await expect(preview.getByText(replacement, { exact: false })).toBeVisible();
+
+  await condition.focus();
+  await condition.evaluate((input: HTMLInputElement) => input.setSelectionRange(0, 0));
+  await condition.pressSequentially('review-');
+  const updatedSender = `review-${sender}`;
+  await expect(condition).toHaveValue(updatedSender);
+  await expect(condition).toBeFocused();
+  await expect(stale).toBeVisible();
+  await expect(preview.getByText(replacement, { exact: false })).toHaveCount(0);
+  expect(await condition.evaluate((input: HTMLInputElement) => input.selectionStart)).toBe('review-'.length);
+
+  await page.setViewportSize({ width: 390, height: 740 });
+  await expect(reference).toHaveCount(0);
+  await expect(email.getByRole('textbox', { name: 'Text', exact: true })).toHaveValue(`Tracking Number: ${replacement}`);
+  await expect(condition).toBeFocused();
+  expect(await condition.evaluate((input: HTMLInputElement) => input.selectionStart)).toBe('review-'.length);
+  await expect(stale).toBeVisible();
+  await preview.getByRole('button', { name: 'Preview', exact: true }).click();
+  await expect(preview.getByText('Not this kind of email', { exact: true })).toBeVisible();
+  const calls = await page.evaluate(() => window.__mailTemplateEditor);
+  expect(calls.updates).toHaveLength(0);
+  expect(calls.previews).toHaveLength(3);
+  expect(calls.previews[2]).toMatchObject({
+    source: { sample: { body: `Tracking Number: ${replacement}` } },
+    definition: { entrance: { conditions: [{ field: 'from', op: 'is', value: updatedSender }] },
+      rules: expect.arrayContaining([{ target: { variable: 'tracking_number' }, source: 'body', find: { kind: 'after_label', label: 'Tracking Number:' } }]) },
+  });
+  await save.click();
+  await expect(page.getByRole('region', { name: 'Your templates' }).getByText('Warehouse dispatch', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.__mailTemplateEditor.updates)).toEqual([{
+    template_id: 'mtpl_warehouse', definition: calls.previews[2]!.definition,
+  }]);
 });
 
 for (const width of [390, 1280]) {
@@ -6409,9 +7045,11 @@ for (const width of [390, 1280]) {
         const rows = host.locator('[data-recued-mail-fact-row]');
         const count = failure === 'third-page' ? 2 : 1;
         const failedQuery = await page.evaluate(() => window.__mailFactsPaging.queries.at(-1));
-        if (width === 1280) await host.getByRole('button', { name: /Parcel a/ }).click();
         const rawData = host.locator('[data-recued-mail-facts-focus="data:a"]');
-        await rawData.click();
+        if (width === 1280) {
+          await host.getByRole('button', { name: /Parcel a/ }).click();
+          await rawData.click();
+        }
         await retryMailFactsPage(page);
         await expect(rows).toHaveCount(count);
         await page.evaluate(() => window.__mailFactsPaging.release('error'));
@@ -6427,10 +7065,10 @@ for (const width of [390, 1280]) {
         await expect(rows).toHaveCount(3);
         expect(await rows.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-recued-mail-fact-row')))).toEqual(['a', 'b', 'c']);
         await expect(host.getByRole('alert')).toHaveCount(0);
-        await expect(rawData.locator('..')).toHaveAttribute('open', '');
+        if (width === 1280) await expect(rawData.locator('..')).toHaveAttribute('open', '');
         await expect(host.locator('[data-recued-mail-facts-focus="list-count"]')).toHaveText('3 facts shown');
         if (moveAway) await expect(outside).toBeFocused();
-        else await expect(host.locator(`[data-recued-mail-facts-focus="${width === 1280 ? 'row' : 'mail'}:${failure === 'third-page' ? 'c' : 'b'}"]`)).toBeFocused();
+        else await expect(host.locator(`[data-recued-mail-facts-focus="row:${failure === 'third-page' ? 'c' : 'b'}"]`)).toBeFocused();
         const queries = await page.evaluate(() => window.__mailFactsPaging.queries);
         expect(queries.slice(-3)).toEqual([failedQuery, failedQuery, failedQuery]);
         expect(queries).toHaveLength(failure === 'third-page' ? 5 : 4);
@@ -6447,8 +7085,7 @@ for (const width of [390, 1280]) {
       const host = page.locator('[data-recued-mail-facts]');
       await expect(host.getByRole('alert')).toHaveCount(0);
       await expect(host.locator('[data-recued-mail-fact-row]')).toHaveCount(reply === 'page' ? 1 : 0);
-      const firstFact = width === 1280 ? 'row:a' : 'mail:a';
-      await expect(host.locator(`[data-recued-mail-facts-focus="${reply === 'page' ? firstFact : 'view:facts'}"]`)).toBeFocused();
+      await expect(host.locator(`[data-recued-mail-facts-focus="${reply === 'page' ? 'row:a' : 'view:facts'}"]`)).toBeFocused();
       if (reply === 'empty') await expect(host).toContainText('No facts yet.');
       expect(await page.evaluate(() => window.__mailFactsPaging.queries)).toEqual([{ limit: 50 }, { limit: 50 }]);
     });
@@ -6491,6 +7128,7 @@ for (const reply of ['empty', 'missing-email', 'duplicates'] as const) {
       await expect(count).toHaveText(`${reply === 'missing-email' ? 3 : 2} facts shown`);
       await expect(host.getByRole('button', { name: 'Load more', exact: true })).toHaveCount(0);
       if (moveAway) await expect(outside).toBeFocused();
+      else if (reply === 'missing-email') await expect(host.locator('[data-recued-mail-facts-focus="row:c"]')).toBeFocused();
       else await expect(count).toBeFocused();
     });
   }
@@ -6586,23 +7224,81 @@ test('Data Mail senders retries the read after dismissal without repeating the w
 
 
 test.describe('Records CSV import', () => {
-  const rows = (page: Page) => page.locator('.records-table tbody tr');
+  const rows = recordsResultRows;
   const ready = async (page: Page) => {
     await page.waitForFunction(() => window.__app?.ready === true);
     await expect(page.locator('[data-recued-data-route]')).toBeVisible();
   };
-  const checkCsvImport = async (page: Page) => {
+  const openCsvMapping = async (page: Page) => {
     await page.getByRole('region', { name: 'Import records', exact: true }).getByRole('button', { name: 'Import CSV', exact: true }).click();
     const dialog = page.locator('[data-recued-sheet-import]');
     await dialog.getByRole('combobox').fill('Statement');
     await page.getByRole('option', { name: /Statement.csv/ }).click();
     await dialog.getByRole('button', { name: 'Next: match the columns', exact: true }).click();
+    return dialog;
+  };
+  const checkCsvImport = async (page: Page) => {
+    const dialog = await openCsvMapping(page);
     await dialog.locator('[data-var-key="account_label"]').fill('current-account');
     await expect(dialog.getByRole('button', { name: 'Import', exact: true })).toHaveCount(0);
     await dialog.getByRole('button', { name: 'Check the file', exact: true }).press('Enter');
     await expect(dialog).toContainText('Check only — nothing recorded');
     return dialog;
   };
+
+  test('Records CSV mapping keeps the edited field and file options in reach before checking', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await page.addInitScript(() => {
+      const csv = 'Date,Description,Amount,Running Balance,Available Balance\n2026-10-01,Coffee,-3.50,148.50,146.75\n';
+      Object.assign(window, { __connectionsFixture: (method: string, args: { record_id?: string }) => {
+        if (method !== 'data.file.read' || args.record_id !== 'file:statement') return undefined;
+        return { result: { bytes_b64: btoa(csv), filename: 'Statement.csv', size_bytes: csv.length } };
+      } });
+    });
+    await page.goto('/full-app-harness.html?data=records-navigation&records_import=1#data/records');
+    await ready(page);
+    await openRecordsManagement(page);
+    const dialog = await openCsvMapping(page);
+    const check = dialog.getByRole('button', { name: 'Check the file', exact: true });
+    const back = dialog.getByRole('button', { name: 'Back', exact: true });
+    const balance = dialog.getByRole('combobox', { name: /column holding the running balance/i });
+    const balanceRow = dialog.locator('[data-recued-sheet-import-row="column_balance"]');
+    const more = dialog.getByRole('button', { name: /More options/ });
+    const decimal = dialog.getByRole('combobox', { name: 'Decimal mark used in the amounts', exact: true });
+    await expect(check).toBeInViewport({ ratio: 1 });
+    await expect(back).toBeInViewport({ ratio: 1 });
+    await dialog.getByRole('textbox', { name: /which account is this/i }).fill('current-account');
+    await balance.scrollIntoViewIfNeeded();
+    await balance.focus();
+    await balance.selectOption('Running Balance');
+    await expect(balance).toBeFocused();
+    await expect(balanceRow.getByText('148.50', { exact: true })).toBeInViewport();
+    await expect(check).toBeInViewport({ ratio: 1 });
+
+    await page.setViewportSize({ width: 390, height: 740 });
+    await balance.scrollIntoViewIfNeeded();
+    await balance.focus();
+    await balance.selectOption('Available Balance');
+    await expect(balance).toBeFocused();
+    await expect(balance).toBeInViewport({ ratio: 1 });
+    await expect(balanceRow.getByText('146.75', { exact: true })).toBeVisible();
+    await more.scrollIntoViewIfNeeded();
+    await more.press('Enter');
+    await expect(more).toBeFocused();
+    await expect(more).toBeInViewport({ ratio: 1 });
+    await expect(decimal).toBeInViewport({ ratio: 1 });
+
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await expect(decimal).toBeVisible();
+    await expect(check).toBeInViewport({ ratio: 1 });
+    await expect(dialog.getByRole('button', { name: 'Import', exact: true })).toHaveCount(0);
+    expect(await page.evaluate(() => sessionStorage.getItem('recued-test-records-import-runs'))).toBeNull();
+    await check.click();
+    await expect(dialog.getByRole('region', { name: 'Import preview' })).toContainText('Check only — nothing recorded');
+    const runs = await page.evaluate(() => JSON.parse(sessionStorage.getItem('recued-test-records-import-runs') ?? '[]'));
+    expect(runs).toHaveLength(1);
+    expect(runs[0].config).toMatchObject({ account_label: 'current-account', column_balance: 'Available Balance', check_first: true });
+  });
 
   test('Records imports through its pack recipe only after a check, then shows the receipt and new rows', async ({ page }) => {
     await page.goto('/full-app-harness.html?data=records-navigation&records_import=1#data/records');
@@ -6629,6 +7325,107 @@ test.describe('Records CSV import', () => {
     expect(saved[0]).toMatchObject({ recipe_id: 'import-bank-statement', enabled: false });
     expect(saved[0].config_overlay).not.toHaveProperty('file');
     expect(saved[0].config_overlay).not.toHaveProperty('account_label');
+  });
+
+  test('Records import undo reviews the exact receipt again when a new reference blocks a row', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/full-app-harness.html?data=records-navigation&records_import=1&records_import_undo=1#data/records');
+    await ready(page);
+    await openRecordsManagement(page);
+    const importer = await checkCsvImport(page);
+    await importer.getByRole('button', { name: 'Import', exact: true }).click();
+    await expect(importer).toHaveCount(0);
+    const receipt = page.getByRole('region', { name: 'Last import result' });
+    await receipt.getByRole('button', { name: 'Review undo' }).click();
+    const review = page.getByRole('dialog', { name: 'Review import undo' });
+    await expect(review).toContainText('1 to restore · 1 to remove · 0 to keep');
+    await expect(review.getByRole('listitem').filter({ hasText: 'Tea' })).toContainText('After undo 12');
+    await page.setViewportSize({ width: 390, height: 420 });
+    const apply = review.getByRole('button', { name: 'Apply undo' });
+    await expect(apply).toBeInViewport();
+    await expect(review.getByRole('button', { name: 'Cancel' })).toBeInViewport();
+    await expect(review.getByRole('status')).toBeInViewport();
+    await apply.click();
+    await expect(review.getByRole('alert')).toBeVisible();
+    await expect(apply).toBeDisabled();
+    await review.getByRole('button', { name: 'Reload review' }).click();
+    await expect(review).toContainText('1 to restore · 0 to remove · 1 to keep');
+    await expect(review).toContainText('Another record uses it');
+    await apply.click();
+    await expect(review).toHaveCount(0);
+    await expect(receipt).toContainText('Undo applied. 1 restored · 0 removed · 1 kept.');
+    await expect(rows(page).filter({ hasText: 'Coffee' })).toHaveCount(1);
+    await expect(rows(page).filter({ hasText: 'Tea' })).toContainText('12');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await ready(page);
+    await openRecordsManagement(page);
+    await expect(page.getByRole('region', { name: 'Saved import receipt' })).toContainText('Undo applied.');
+  });
+
+  test('Records keeps the full undo scope in reach while paging through a saved import', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await page.addInitScript(() => {
+      sessionStorage.setItem('recued-test-records-imported', '1');
+      const summary: RecordsImportUndoSummary = {
+        receipt_id: '8cf3c8f0-5a9b-46b0-bb73-647997a2d12c', entity: 'line', started_at: Date.UTC(2026, 11, 2),
+        retained_until: Date.UTC(2027, 0, 1), changed_rows: 11, status: 'ready',
+      };
+      const rows: RecordsImportUndoRow[] = [
+        { id: 'existing-line', label: 'Tea', action: 'restore', fields: [
+          { field: 'amount', previous: { text: '12' }, current: { text: '13' } },
+        ] },
+        ...Array.from({ length: 9 }, (_, index): RecordsImportUndoRow => ({
+          id: 'imported-' + index, label: 'Statement entry ' + (index + 1), action: 'remove',
+        })),
+        { id: 'referenced-line', label: 'Linked entry', action: 'keep', reason: 'referenced' },
+      ];
+      const nextPage = new Promise<void>(resolve => {
+        window.addEventListener('release-import-undo-page', () => resolve(), { once: true });
+      });
+      Object.assign(window, { __connectionsFixture: async (method: string, raw: unknown) => {
+        const args = raw as (RecordsImportUndoTarget & { offset?: number }) | undefined;
+        if (method === 'records.import_undo.latest' && args?.owner.publisher === 'recued-core') {
+          return { result: summary };
+        }
+        if (method !== 'records.import_undo.review' || args?.receipt_id !== summary.receipt_id) return undefined;
+        const offset = args.offset ?? 0;
+        if (offset) await nextPage;
+        return { result: {
+          summary, revision: 'a'.repeat(64), counts: { restored: 1, removed: 9, kept: 1 },
+          rows: rows.slice(offset, offset + 10), next_offset: offset ? null : 10,
+        } };
+      } });
+    });
+    await page.goto('/full-app-harness.html?data=records-navigation&records_import=1&records_import_undo=1#data/records');
+    await ready(page);
+    await openRecordsManagement(page);
+    const opener = page.getByRole('region', { name: 'Saved import receipt' }).getByRole('button', { name: 'Review undo' });
+    await opener.click();
+    const review = page.getByRole('dialog', { name: 'Review import undo' });
+    const scope = review.getByRole('status');
+    const apply = review.getByRole('button', { name: 'Apply undo' });
+    const more = review.getByRole('button', { name: 'Show more rows' });
+    const totals = '1 to restore · 9 to remove · 1 to keep.';
+    await expect(scope).toHaveText(totals + ' 10 of 11 rows shown.');
+    await more.scrollIntoViewIfNeeded();
+    await expect(scope).toBeInViewport();
+    await expect(apply).toBeInViewport();
+
+    await more.click();
+    await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('records.import_undo.review'))).toBe(2);
+    await expect(scope).toHaveText(totals + ' 10 of 11 rows shown.');
+    await expect(scope).toBeInViewport();
+    await expect(apply).toBeDisabled();
+    await page.evaluate(() => window.dispatchEvent(new Event('release-import-undo-page')));
+    await expect(scope).toHaveText(totals + ' 11 of 11 rows shown.');
+    await expect(review.getByRole('listitem').filter({ hasText: 'Linked entry' })).toContainText('Another record uses it');
+    await expect(scope).toBeInViewport();
+    await expect(apply).toBeEnabled();
+    await review.getByRole('button', { name: 'Cancel' }).press('Escape');
+    await expect(review).toHaveCount(0);
+    await expect(opener).toBeFocused();
+    expect(await page.evaluate(() => window.__app.rpcCallCount('records.import_undo.apply'))).toBe(0);
   });
 
   test('Records keeps the confirmed import receipt when its refresh fails and recovers without importing again', async ({ page }) => {
@@ -6663,7 +7460,9 @@ test.describe('Records CSV import', () => {
         window.addEventListener('csv-import-release-settings', () => resolve(), { once: true });
       });
       let firstSettingsRead = true;
-      window.__connectionsFixture = async (method, args) => {
+      (window as Window & {
+        __connectionsFixture?: (method: string, args: unknown) => Promise<unknown>;
+      }).__connectionsFixture = async (method, args) => {
         if (method === 'dishes.list' && firstSettingsRead) {
           firstSettingsRead = false;
           await settingsReleased;
@@ -7457,14 +8256,21 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
   const phone = { width: 390, height: 844 };
   try {
     store.upsertManual({ email: 'pat@example.test', name: 'Pat', company: 'Current Company' });
+    store.upsertManual({ email: 'sam@example.test', name: 'Sam', company: 'Sam Company' });
+    store.upsertManual({ email: 'lee@example.test', name: 'Lee', company: 'Lee Company' });
     const fixtureRpc = async (method: string, raw: unknown) => {
       if (method === 'contact.get') return { result: await handleContactGet({ store }, raw as { email: string }) };
       if (method === 'contact.list') return { result: { contacts: store.list(), total: store.list().length } };
       if (method === 'contact.import.file_preview') return { result: planContactFileImport(deps, (raw as { text: string }).text) };
       if (method === 'contact.import.file_apply') {
         if (failApply) { failApply = false; return { error: { code: 'unavailable', message: 'The import was interrupted. Try again.' } }; }
-        const args = raw as { text: string; apply_changes: boolean; occasions?: ContactImportOccasionSelection[] };
-        return { result: applyContactFileImport(deps, args.text, args.apply_changes, args.occasions) };
+        const args = raw as { text: string; apply_changes: ContactImportFileApplyChanges; occasions?: ContactImportOccasionSelection[] };
+        try {
+          return { result: applyContactFileImport(deps, args.text, args.apply_changes, args.occasions) };
+        } catch (cause) {
+          return { error: { code: (cause as { code?: string }).code ?? 'bad_request',
+            message: cause instanceof Error ? cause.message : String(cause) } };
+        }
       }
       if (method === 'yours.read') {
         const snapshot: YoursSnapshot = { assets: [], related_assets: [], total_assets: 0, classes: [], proposals: [], total_proposals: 0,
@@ -7503,13 +8309,15 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
         'item4.X-ABDATE:2030-06-03', 'item4.X-ABLabel:Certification',
         'item5.X-ABDATE:2030-06-04', 'item5.X-ABLabel:Milestone',
         'item6.X-ABDATE:2030-06-05', 'item6.X-ABLabel:Move-in date',
-        'END:VCARD', 'BEGIN:VCARD', 'VERSION:4.0', 'FN:Pat', 'EMAIL:pat@example.test', 'ORG:Imported Company', 'END:VCARD'].join('\n')) };
+        'END:VCARD', 'BEGIN:VCARD', 'VERSION:4.0', 'FN:Pat', 'EMAIL:pat@example.test', 'ORG:Imported Company', 'END:VCARD',
+        'BEGIN:VCARD', 'VERSION:4.0', 'FN:Sam', 'EMAIL:sam@example.test', 'ORG:New Sam Company', 'END:VCARD',
+        'BEGIN:VCARD', 'VERSION:4.0', 'FN:Lee', 'EMAIL:lee@example.test', 'ORG:Outdated Lee Company', 'END:VCARD'].join('\n')) };
     const picker = page.getByLabel('Choose a vCard or CSV file');
     const decision = page.getByRole('complementary', { name: 'Import decision', exact: true });
     const apply = decision.locator('[data-recued-data-action="contact-import-file-apply"]');
     const cancel = decision.getByRole('button', { name: 'Cancel', exact: true });
     await picker.setInputFiles(upload);
-    await expect(decision.getByText('alex.vcf · VCARD · 1 new · 1 change · 0 already up to date')).toBeVisible();
+    await expect(decision.getByText('alex.vcf · VCARD · 1 new · 3 changes · 0 already up to date')).toBeVisible();
     await expect(apply).toBeInViewport({ ratio: 1 });
     await expect(cancel).toBeInViewport({ ratio: 1 });
     const lastDate = page.getByLabel('Remind Move-in date for Alex', { exact: true });
@@ -7522,7 +8330,18 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
     expect(await page.evaluate(() => window.__app.rpcCallCount('contact.import.file_apply'))).toBe(0);
     await picker.setInputFiles(upload);
 
-    const changes = page.getByRole('checkbox', { name: 'Also change 1 contact you already have', exact: true });
+    const allUpdates = page.getByRole('checkbox', { name: 'Select all updates', exact: true });
+    const pat = page.getByRole('checkbox', { name: /^Update Pat from line / });
+    const sam = page.getByRole('checkbox', { name: /^Update Sam from line / });
+    const lee = page.getByRole('checkbox', { name: /^Update Lee from line / });
+    await expect(pat).not.toBeChecked();
+    await expect(sam).not.toBeChecked();
+    await expect(lee).not.toBeChecked();
+    await allUpdates.check();
+    await expect(pat).toBeChecked();
+    await expect(sam).toBeChecked();
+    await lee.uncheck();
+    await expect(lee).toBeFocused();
     const graduation = page.getByRole('group', { name: 'Alex · Graduation', exact: true });
     const firstMet = page.getByRole('group', { name: 'Alex · First met', exact: true });
     await expect(graduation.getByRole('checkbox')).not.toBeChecked();
@@ -7536,24 +8355,40 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
     await graduation.getByRole('checkbox').check();
     await graduation.getByLabel('Repeat Graduation for Alex').selectOption('once');
     await graduation.getByLabel('Remind Graduation for Alex').selectOption('1');
-    await changes.check();
     await page.setViewportSize(phone);
     await expect(graduation.getByRole('checkbox')).toBeChecked();
-    await expect(changes).toBeChecked();
+    await expect(pat).toBeChecked();
+    await expect(sam).toBeChecked();
+    await expect(lee).not.toBeChecked();
     await page.setViewportSize(desktop);
-    await expect(apply).toHaveText('Import 1 new and 1 change · 1 occasion');
+    await expect(apply).toHaveText('Import 1 new and 2 changes · 1 occasion');
     await page.screenshot({ path: testInfo.outputPath('vcf-import-review.png'), fullPage: true });
     await apply.click();
     await expect(page.getByText('The import was interrupted. Try again.', { exact: true })).toBeVisible();
     await expect(graduation.getByRole('checkbox')).toBeChecked();
     await expect(graduation.getByLabel('Repeat Graduation for Alex')).toHaveValue('once');
     await expect(graduation.getByLabel('Remind Graduation for Alex')).toHaveValue('1');
-    await expect(changes).toBeChecked();
+    await expect(pat).toBeChecked();
+    await expect(sam).toBeChecked();
     expect(store.get('home@example.test')).toBeNull();
     expect(store.get('pat@example.test')?.company).toBe('Current Company');
+
+    store.upsertManual({ email: 'pat@example.test', company: 'New owner edit' });
     await apply.click();
-    await expect(page.locator(`[${DATA_CONTACT_IMPORT_RESULT}]`)).toContainText('1 added · 1 changed · 1 occasion saved');
+    await expect(page.getByText(/Review that update again/)).toBeVisible();
+    await expect(pat).not.toBeChecked();
+    await expect(sam).toBeChecked();
+    await expect(lee).not.toBeChecked();
+    await expect(graduation.getByRole('checkbox')).toBeChecked();
+    expect(store.get('home@example.test')).toBeNull();
+    expect(store.get('sam@example.test')?.company).toBe('Sam Company');
+
+    await pat.check();
+    await apply.click();
+    await expect(page.locator(`[${DATA_CONTACT_IMPORT_RESULT}]`)).toContainText('1 added · 2 changed · 1 occasion saved');
     expect(store.get('pat@example.test')?.company).toBe('Imported Company');
+    expect(store.get('sam@example.test')?.company).toBe('New Sam Company');
+    expect(store.get('lee@example.test')?.company).toBe('Lee Company');
     const contact = store.get('home@example.test')!;
     expect(contact.phone).toBe('+15550101');
     expect(store.resolveCanonicalEmail('work@example.test').canonical_email).toBe(contact.email);
@@ -7569,7 +8404,9 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
     await page.setViewportSize(phone);
     await page.goto(`${HARNESS_URL}?yours=demo&vcf_import=2&settle_reads=1#yours/occasions`);
     await page.waitForFunction(() => window.__app?.ready === true);
-    await page.getByRole('button', { name: 'Edit occasion', exact: true }).click();
+    const occasions = page.getByRole('group', { name: 'Occasion list', exact: true });
+    await occasions.getByRole('button', { name: history.occasions()[0]!.title, exact: true }).click();
+    await page.getByRole('region', { name: 'Occasion preview', exact: true }).getByRole('button', { name: 'Edit occasion', exact: true }).click();
     const form = page.locator('[data-yours-editor]');
     await expect(form.getByLabel('Repeat', { exact: true })).toHaveValue('once');
     await expect(form.getByLabel('Date', { exact: true })).toHaveValue('2030-06-01');
@@ -7596,7 +8433,9 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
 test.describe('Commitment workspace', () => {
   test.use({ locale: 'en-US', timezoneId: 'America/Los_Angeles' });
   const listRows = (page: Page) => page.locator('.work-entity-list-view[data-kind="commitment"] .work-entity-list-row');
+  const filters = (page: Page) => page.getByRole('button', { name: 'Commitment filters', exact: true });
   const selectView = async (page: Page, direction: string, status: string) => {
+    if (await filters(page).getAttribute('aria-expanded') === 'false') await filters(page).click();
     await page.getByRole('combobox', { name: 'Who owes', exact: true }).focus();
     await page.getByRole('combobox', { name: 'Who owes', exact: true }).selectOption(direction);
     await page.getByRole('combobox', { name: 'Commitment status', exact: true }).focus();
@@ -7669,11 +8508,56 @@ test.describe('Commitment workspace', () => {
       await expect(listRows(page).filter({ hasText: 'Send Maya the revised proposal' })).toHaveCount(1);
       await page.getByRole('link', { name: 'Saved views', exact: true }).click();
       await page.getByRole('link', { name: /Waiting on Maya/ }).click();
+      await expect(filters(page)).toHaveAccessibleDescription(/Waiting for others.*Overdue/);
+      await filters(page).click();
       await expect(page.getByRole('combobox', { name: 'Who owes', exact: true })).toHaveValue('inbound');
       await expect(page.getByRole('combobox', { name: 'Commitment status', exact: true })).toHaveValue('overdue');
       await expect(listRows(page)).toHaveCount(1);
       expect(f.writes).toEqual([]);
     } finally { f.close(); }
+  });
+
+  test.describe('on touch', () => {
+    test.use({ viewport: { width: 390, height: 620 }, isMobile: true, hasTouch: true });
+
+    test('both Back actions keep the applied scope and exact list position', async ({ page }) => {
+      const fixture = await installCommitmentWorkspaceFixture(page);
+      try {
+        await page.goto(`${HARNESS_URL}?data=contacts#data/commitment`);
+        const rows = listRows(page);
+        const search = page.getByRole('searchbox', { name: 'Search commitments', exact: true });
+        const source = page.getByRole('combobox', { name: 'Source', exact: true });
+        await expect(rows).toHaveCount(100);
+        await expect(rows.first()).toBeInViewport({ ratio: 1 });
+        await expect(source).toBeHidden();
+        await selectView(page, 'outbound', 'open');
+        await source.selectOption('recued.commitment');
+        await search.fill('ordinary-0');
+        await expect.poll(() => fixture.reads.at(-1)).toMatchObject({
+          search: 'ordinary-0', source_id: 'recued.commitment', commitment_filter: { direction: 'outbound', status: 'open' },
+        });
+        await expect(page.getByRole('button', { name: /Send Maya the revised proposal/ })).toHaveCount(0);
+        await filters(page).tap();
+        await expect(filters(page)).toHaveAccessibleDescription(/I owe.*Open.*Recued/);
+        const row = rows.filter({ hasText: 'Review promise ordinary-035' }).getByRole('button');
+        const reader = page.locator('.work-entity-commitment-reader');
+        const top = () => page.locator('[data-recued-webclient-content]').evaluate(node => node.scrollTop);
+        for (const back of [() => page.goBack(), () => reader.getByRole('button', { name: 'Back to commitments', exact: true }).tap()]) {
+          await row.scrollIntoViewIfNeeded();
+          const before = await top();
+          expect(before).toBeGreaterThan(0);
+          await row.tap();
+          await expect(reader).toContainText('Review promise ordinary-035');
+          await back();
+          await expect(page).toHaveURL(/#data\/commitment$/);
+          await expect(search).toHaveValue('ordinary-0');
+          await expect(filters(page)).toHaveAccessibleDescription(/I owe.*Open.*Recued/);
+          await expect(row).toBeFocused();
+          await expect.poll(top).toBe(before);
+        }
+        expect(fixture.writes).toEqual([]);
+      } finally { fixture.close(); }
+    });
   });
 
   test('Commitment workspace reader preserves drafts, confirms deadline edits and closes only writable promises', async ({ page }, testInfo) => {
@@ -7723,12 +8607,13 @@ test.describe('Commitment workspace', () => {
       await expect(reader).toContainText('This promise is read-only here.');
       await expect(reader.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
       await expect(reader.getByRole('button', { name: 'Mark fulfilled', exact: true })).toHaveCount(0);
-      await expect(reader.getByRole('button', { name: 'Cancel commitment', exact: true })).toHaveCount(0);
+      await expect(reader.getByRole('button', { name: 'Cancel commitment', exact: true, includeHidden: true })).toHaveCount(0);
       expect(f.writes).toHaveLength(3);
     } finally { f.close(); }
   });
 
   test('Commitment workspace admits cancellation of strict expired promises and blocks pending changes', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 620 });
     const f = await installCommitmentWorkspaceFixture(page);
     try {
       f.store.stagePendingWrite('commitment', 'maya-outbound', { staged_at: Date.now(), operation: 'update', dirty_fields: ['statement'], state: 'awaiting_verify' });
@@ -7738,7 +8623,7 @@ test.describe('Commitment workspace', () => {
       const reader = page.locator('.work-entity-commitment-reader');
       await expect(reader).toContainText('A change is waiting for source confirmation.');
       await expect(reader.getByRole('button', { name: 'Mark fulfilled', exact: true })).toHaveCount(0);
-      await expect(reader.getByRole('button', { name: 'Cancel commitment', exact: true })).toHaveCount(0);
+      await expect(reader.getByRole('button', { name: 'Cancel commitment', exact: true, includeHidden: true })).toHaveCount(0);
       await expect(reader.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
       expect(f.writes).toEqual([]);
       await reader.getByRole('button', { name: 'Close', exact: true }).click();
@@ -7751,6 +8636,7 @@ test.describe('Commitment workspace', () => {
       await expect(editor.getByRole('button', { name: 'Mark fulfilled', exact: true })).toHaveCount(0);
       await expect(editor.getByRole('button', { name: 'Cancel commitment', exact: true })).toBeVisible();
       await editor.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await reader.getByText('More actions', { exact: true }).press('Enter');
       await reader.getByRole('button', { name: 'Cancel commitment', exact: true }).click();
       await expect(reader.locator('[data-commitment-status]')).toHaveText('Cancelled');
       expect(f.writes).toEqual([{ method: 'work_entity.commitment.cancel', args: { id: 'maya-inbound' } }]);

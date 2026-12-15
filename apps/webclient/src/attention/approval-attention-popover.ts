@@ -12,17 +12,22 @@
 
 import { CONNECTION_NAME_REGEX } from '@recued/ui-shared';
 import { renderAttentionSlot } from '@recued/ui-shared/top-bar';
-import { askDetailLabel, formatAskAge, splitSessionGrantTerms } from '@recued/ui-shared/approval-card';
+import {
+  AI_AUTOMATION_LEAD_CASE_HELD_WORDS, askDetailLabel, formatAskAge, notifyFirstGoesLine, splitSessionGrantTerms,
+} from '@recued/ui-shared/approval-card';
 import {
   CONNECTION_AUTH_TYPES,
   connectionCredentialRejectionCorrection,
 } from '@recued/contracts';
 import type {
+  AiAutomationTakeOverResult,
   ConnectionKind,
   ConnectionView,
   ServerPendingApproval,
   ServerPendingAsk,
 } from '@recued/contracts';
+import { tookOverWords } from '../chat/ai-automation-case-bar.js';
+import { serializeChatSessionAddress } from '../shell/route.js';
 
 import type {
   ApprovalChangedSubscriber,
@@ -35,6 +40,7 @@ import type {
   AsksSubmitAnswerCaller,
 } from '../approvals/asks-panel.js';
 import {
+  aiAutomationAskLinks,
   heldAskChatLink,
   pendingChatPlanHref,
   pendingChatPlanResolutionCopy,
@@ -84,6 +90,28 @@ export const ATTENTION_GATEWAY_ASK_PAUSED_ATTR =
 /** …and on each answer that waits for Resume (shown, not sent). */
 export const ATTENTION_GATEWAY_ASK_PAUSED_OPTION_ATTR =
   'data-recued-attention-gateway-ask-paused-option';
+/** D-410 slice 4a, part 2 — why an AI automation's call asks, on its gateway-ask row. */
+export const ATTENTION_GATEWAY_ASK_WHY_ATTR =
+  'data-recued-attention-gateway-ask-why';
+/** …its Take over (ruling 15). */
+export const ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR =
+  'data-recued-attention-gateway-ask-take-over';
+/** D-410 slice 4b — …the case it is in, linked to its Chat, and the record its call acts on (value: the ask id). */
+export const ATTENTION_GATEWAY_ASK_CASE_ATTR =
+  'data-recued-attention-gateway-ask-case';
+export const ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR =
+  'data-recued-attention-gateway-ask-record-link';
+/** D-410 part 5b, step 4 — a lead's ask in a case the owner holds: the line saying so, in Take over's place (value: the
+ *  ask id). */
+export const ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR =
+  'data-recued-attention-gateway-ask-case-held';
+/** D-410 slice 10 — the notice of a call held for its time: the line saying when it goes, in place of how long it has
+ *  waited (value: the ask id). */
+export const ATTENTION_GATEWAY_ASK_GOES_ATTR =
+  'data-recued-attention-gateway-ask-goes';
+/** …and what taking it over did, with the case's Chat. */
+export const ATTENTION_CASE_TAKEN_ATTR =
+  'data-recued-attention-case-taken';
 export const ATTENTION_CHAT_PLAN_LINK_ATTR =
   'data-recued-attention-chat-plan-link';
 export const ATTENTION_CHAT_PLAN_RESOLUTION_ATTR =
@@ -415,6 +443,8 @@ export const ATTENTION_TOPBAR_STYLES = `
   margin: 0;
   min-width: 0;
   overflow-wrap: anywhere;
+  /* D-410 slice 4a, part 2 - a reply keeps its line breaks, as on the Approvals card. */
+  white-space: pre-wrap;
 }
 /* The argument payload, collapsed. The summary carries its own line count,
    so a reader can tell a short call from a wide one without opening it. */
@@ -462,6 +492,18 @@ export const ATTENTION_TOPBAR_STYLES = `
   cursor: pointer;
 }
 [${ATTENTION_TOPBAR_HOST_ATTR}] .attention-row-action--link {
+  color: var(--accent, #0e7490);
+}
+/* D-410 slice 4b - the case an AI automation's ask is in: a line of its own under the row's title, linked to the case's
+   Chat, as tall as the row's actions. */
+[${ATTENTION_TOPBAR_HOST_ATTR}] .attention-row-case {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+[${ATTENTION_TOPBAR_HOST_ATTR}] a.attention-row-case {
   color: var(--accent, #0e7490);
 }
 [${ATTENTION_TOPBAR_HOST_ATTR}] .attention-row-action--approve {
@@ -746,6 +788,8 @@ export interface MountApprovalAttentionPopoverOptions {
     plan_id: string;
     decision: 'approve' | 'reject';
   }) => Promise<unknown>;
+  /** D-410 slice 4a, part 2 — `ai_automation.case.take_over`: Take over on an AI automation's ask. Absent ⇒ none. */
+  runTakeOverCase?: (args: { case_id: string }) => Promise<AiAutomationTakeOverResult>;
   /** Existing authoritative connection-list read. Its privacy-safe post-ack
    * sidecar is projected into Attention without merging backend stores. */
   runConnectionRecoveryList?: ConnectionsEnrollListCaller;
@@ -1238,6 +1282,7 @@ const optionModifierClass = (label: string): string => {
  *  to get. */
 const splitGatewayAskBody = (
   fullText: string,
+  rowsShown = false,
 ): { prose: string; payload: string; fieldCount: number } => {
   // ⛔ NOT THE TERMS OF "ALLOW THIS SESSION". The #approvals card shows them; the
   // popover leaves them out. The owner, 2026-10-19: "for the popover … maybe not
@@ -1252,7 +1297,9 @@ const splitGatewayAskBody = (
   // (`renderGatewayAskDetails`), and in the open they would read twice.
   const isPayload = (line: string): boolean =>
     /^\s{2,}\S/.test(line) || /^Technical: /.test(line) || /^- \S/.test(line);
-  const payloadLines = lines.filter(isPayload);
+  // D-410 slice 4a, part 2 — an AI automation's ask: its rows (the reply, why it asks) are shown from the server, whole,
+  // so the text's clipped copies of them are left out, not listed a second time behind Details.
+  const payloadLines = lines.filter(isPayload).filter((line) => !(rowsShown && /^- \S/.test(line)));
   if (payloadLines.length === 0) {
     return { prose: text, payload: '', fieldCount: 0 };
   }
@@ -1284,8 +1331,14 @@ const splitGatewayAskBody = (
  *  panel; the popover was the one surface still rendering the whole
  *  document inline, which on a real intake hold pushed the buttons below
  *  a dozen lines of identifiers. */
-const renderGatewayAskBody = (text: string): string => {
-  const { prose, payload, fieldCount } = splitGatewayAskBody(text);
+const renderGatewayAskBody = (text: string, rowsShown = false, caseNamed = false, chatLinked = false): string => {
+  let shown = text;
+  // D-410 slice 4b — the row names the case on a line of its own, linked: the text's sentence would say it twice.
+  if (caseNamed) shown = shown.replace(/(?:^|\n\n)Its case is the chat “[^\n]+” in Recued\.(?=\n\n|$)/u, '');
+  // …and an AI automation's row links the Chat its call is changed in, as its card does, so the text's sentence
+  // naming that Chat is left out too.
+  if (chatLinked) shown = shown.replace(/(?:^|\n\n)To change it first, open the chat “[^\n]+” in Recued\.(?=\n\n|$)/u, '');
+  const { prose, payload, fieldCount } = splitGatewayAskBody(shown, rowsShown);
   const proseHtml =
     prose === ''
       ? ''
@@ -1316,10 +1369,29 @@ const renderGatewayAskDetails = (ask: ServerPendingAsk): string => {
         </dl>`;
 };
 
+/** D-410 slice 4a, part 2 — why an AI automation's call asks, collapsed as the payload is: the tray is the compact
+ *  surface, and the Approvals card shows them in the open. */
+const renderGatewayAskWhy = (ask: ServerPendingAsk): string => {
+  const why = ask.ai_automation?.why ?? [];
+  if (why.length === 0) return '';
+  const rows = why.map((row) => `
+            <div class="attention-row-detail">
+              <dt>${escapeHtml(askDetailLabel(row.label))}</dt>
+              <dd>${escapeHtml(row.value)}</dd>
+            </div>`).join('');
+  return `
+        <details class="attention-row-payload" ${ATTENTION_GATEWAY_ASK_WHY_ATTR}="${escapeHtml(ask.ask_id)}">
+          <summary>Why it asks (${String(why.length)})</summary>
+          <dl class="attention-row-details">${rows}
+          </dl>
+        </details>`;
+};
+
 const renderGatewayAskRow = (
   ask: ServerPendingAsk,
   resolving: ReadonlySet<string>,
   now: number,
+  canTakeOver = false,
 ): string => {
   const title = ask.title?.trim() || 'Gateway ask';
   // ⛔ This tag said "Connected action" on EVERY ask — a booking held on
@@ -1328,6 +1400,11 @@ const renderGatewayAskRow = (
   // is how the Approvals card says it (`formatAskAge`).
   const age = formatAskAge(ask.created_at, now);
   const waited = age === '' ? 'Waiting' : age === 'just now' ? 'Raised just now' : `Waiting ${age}`;
+  // D-410 slice 10 — the notice of a call held for its time waits for its time, not for an answer: it says when it goes.
+  const notice = ask.ai_automation?.notify_first;
+  const metaHtml = notice !== undefined
+    ? escapeHtml(notifyFirstGoesLine(notice.goes_at, now))
+    : `${escapeHtml(waited)} &middot; Answer to continue`;
   const showBody = ask.title !== undefined && ask.title.trim() !== '';
   const busy = resolving.has(ask.ask_id);
   // D-188 — an approval the owner's pause holds back: only its declining answers work until
@@ -1371,6 +1448,51 @@ const renderGatewayAskRow = (
           ${ATTENTION_GATEWAY_ASK_CHAT_LINK_ATTR}="${escapeHtml(ask.ask_id)}">
           ${chatLabel}
         </a>`;
+  // D-410 slice 4a, part 2 — Take over (ruling 15): the owner answers the case themselves. Not an answer: it withdraws
+  // every ask in the case, and keeps a reply among them in its Chat as a draft. A case already theirs withdraws them.
+  // D-410 part 5b, step 4 — but never a lead's ask, which waits for its own answer: in a case the owner holds it offers
+  // none, and says the case is theirs, which its text may not (it says how the case stood when it was raised).
+  const leadHeld = ask.ai_automation?.lead === true && ask.ai_automation.handed_over === true;
+  // D-410 part 5d, step 4a — nor an order's ask, which holds no call: Not this one hands the case over.
+  const automation = canTakeOver && !leadHeld && ask.ai_automation?.order !== true ? ask.ai_automation : undefined;
+  const takeOverLabel = automation?.handed_over === true ? 'Withdraw it' : 'Take over';
+  const takeOverWords = leadHeld ? `
+        <span class="attention-row-meta" ${ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR}="${escapeHtml(ask.ask_id)}">${escapeHtml(AI_AUTOMATION_LEAD_CASE_HELD_WORDS)}</span>`
+    : automation === undefined ? '' : `
+        <span class="attention-row-meta">${automation.handed_over === true
+          ? 'The case is yours already. Withdrawn, a reply stays in its Chat as a draft.'
+          : automation.lead === true
+            ? 'Take over to answer the case yourself: its other asks are withdrawn, and a reply stays in its Chat as a draft. This ask stays until you answer it.'
+            : notice !== undefined
+              ? 'Take over to answer the case yourself: it does not go, its other asks are withdrawn, and a reply stays in its Chat as a draft.'
+              : 'Take over to answer the case yourself: its asks are withdrawn, and a reply stays in its Chat as a draft.'}</span>`;
+  // D-410 slice 4b (§17.1) — the case it is in, by its Chat's name, linked to that Chat; and the record its call acts on,
+  // on its page in Data (a reply's email). Both close the tray, as the Chat's link does.
+  const { caseHref, recordHref } = aiAutomationAskLinks(ask);
+  const caseTitle = ask.ai_automation?.case_title?.replace(/\s+/gu, ' ').trim() ?? '';
+  const caseLine = caseTitle === '' ? '' : caseHref === undefined ? `
+        <span class="attention-row-case" ${ATTENTION_GATEWAY_ASK_CASE_ATTR}="${escapeHtml(ask.ask_id)}">Its case: “${escapeHtml(caseTitle)}”</span>` : `
+        <a class="attention-row-case" href="${escapeHtml(caseHref)}" data-action="open-chat-plan"
+          ${ATTENTION_GATEWAY_ASK_CASE_ATTR}="${escapeHtml(ask.ask_id)}">Its case: “${escapeHtml(caseTitle)}”</a>`;
+  // D-410 part 5d, step 4a — a send's ask on an order links the document it would send, read before it goes.
+  const recordIsFile = ask.ai_automation?.record?.kind === 'file';
+  const recordLink = recordHref === undefined ? '' : `
+        <a class="attention-row-action attention-row-action--link"
+          href="${escapeHtml(recordHref)}"
+          data-action="open-ask-record"
+          aria-label="${escapeHtml(`${recordIsFile ? 'Read the document it would send' : 'Open the email it answers'}: ${title}`)}"
+          ${ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR}="${escapeHtml(ask.ask_id)}">
+          ${recordIsFile ? 'Read the document' : 'Open the email'}
+        </a>`;
+  const takeOver = automation === undefined ? '' : `
+        <button type="button"
+          class="attention-row-action${busy ? ' is-busy' : ''}"
+          data-action="gateway-ask-take-over"
+          data-ask-id="${escapeHtml(ask.ask_id)}"
+          ${ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR}="${escapeHtml(ask.ask_id)}"
+          aria-label="${escapeHtml(`${takeOverLabel}: ${title}`)}"${busy ? ' aria-disabled="true" aria-busy="true"' : ''}>
+          ${takeOverLabel}
+        </button>`;
   // R20 — asks resolve INLINE via their options; the old per-row "Review"
   // route to #approvals is dropped (the footer "See all" still opens the full
   // queue).
@@ -1380,11 +1502,12 @@ const renderGatewayAskRow = (
       ${ATTENTION_GATEWAY_ASK_ROW_ATTR}="${escapeHtml(ask.ask_id)}">
       <div class="attention-row-body">
         <h3 class="attention-row-title">${escapeHtml(title)}</h3>
-        <span class="attention-row-meta">${escapeHtml(waited)} &middot; Answer to continue</span>
-        ${renderGatewayAskDetails(ask)}
-        ${showBody ? renderGatewayAskBody(ask.text) : ''}${pausedNote}
+        <span class="attention-row-meta"${notice !== undefined ? ` ${ATTENTION_GATEWAY_ASK_GOES_ATTR}="${escapeHtml(ask.ask_id)}"` : ''}>${metaHtml}</span>${caseLine}
+        ${renderGatewayAskDetails(ask)}${renderGatewayAskWhy(ask)}
+        ${showBody ? renderGatewayAskBody(ask.text, ask.ai_automation !== undefined, caseLine !== '',
+          ask.ai_automation !== undefined && chatHref !== undefined) : ''}${pausedNote}${takeOverWords}
       </div>
-      <div class="attention-row-actions">${chatLink}
+      <div class="attention-row-actions">${chatLink}${recordLink}${takeOver}
         ${optionButtons}
       </div>
     </li>
@@ -2339,6 +2462,9 @@ const renderUnifiedPopover = (state: {
   resolvingPlans: ReadonlySet<string>;
   armedApprovals: ReadonlySet<string>;
   planResolution: PendingChatPlanResolution | null;
+  /** D-410 slice 4a, part 2 — Take over is offered on an AI automation's ask, and what the last one did. */
+  canTakeOver: boolean;
+  caseTaken: { readonly words: string; readonly chatHref?: string } | null;
   connectionRecoveryHref: (
     target: ProfileBoundPostSafeStopRecoveryTarget,
   ) => string;
@@ -2435,7 +2561,7 @@ const renderUnifiedPopover = (state: {
                     state.armedApprovals,
                   )
                 : row.kind === 'ask'
-                  ? renderGatewayAskRow(row.ask, state.resolvingAsks, state.now)
+                  ? renderGatewayAskRow(row.ask, state.resolvingAsks, state.now, state.canTakeOver)
                   : row.kind === 'plan'
                     ? renderChatPlanRow(row.plan, state.resolvingPlans)
                     : row.kind === 'connection_recovery'
@@ -2581,6 +2707,17 @@ const renderUnifiedPopover = (state: {
               state.now,
             )}
         ${state.planResolution === null ? '' : renderPlanResolution(state.planResolution)}
+        ${state.caseTaken === null ? '' : `
+      <div class="attention-plan-resolution" ${ATTENTION_CASE_TAKEN_ATTR}="">
+        <div class="attention-plan-resolution-copy">
+          <span class="attention-plan-resolution-detail">${escapeHtml(state.caseTaken.words)}</span>
+        </div>${state.caseTaken.chatHref === undefined ? '' : `
+        <div class="attention-plan-resolution-actions">
+          <a class="attention-row-action attention-row-action--approve"
+            href="${escapeHtml(state.caseTaken.chatHref)}"
+            data-action="open-chat-plan">Open its Chat</a>
+        </div>`}
+      </div>`}
         ${pendingBody}
       </div>
       <div class="webclient-attention-footer">
@@ -2690,6 +2827,7 @@ export const mountApprovalAttentionPopover = (
   let approvalLiveError: SurfaceErrorEntry | null = null;
   let askListError: SurfaceErrorEntry | null = null;
   let askSubmitError: SurfaceErrorEntry | null = null;
+  let caseTaken: { readonly words: string; readonly chatHref?: string } | null = null;
   let connectionRecoveryListError: SurfaceErrorEntry | null = null;
   let inactiveRecoveryActionError: {
     profileId: string;
@@ -3444,6 +3582,8 @@ export const mountApprovalAttentionPopover = (
             resolvingPlans,
             armedApprovals,
             planResolution,
+            canTakeOver: opts.runTakeOverCase !== undefined,
+            caseTaken,
             connectionRecoveryHref,
             connectionRecoveryReview,
             recoveryExcursionReturn,
@@ -3692,6 +3832,44 @@ export const mountApprovalAttentionPopover = (
     }
   };
 
+  /** D-410 slice 4a, part 2 — Take over from an AI automation's ask (ruling 15): every ask in its case leaves, and the
+   *  tray says what it did, with the case's Chat, where a withdrawn reply is a draft. */
+  const takeOverGatewayAsk = async (ask_id: string): Promise<void> => {
+    const automation = asks.find((ask) => ask.ask_id === ask_id)?.ai_automation;
+    if (automation === undefined || opts.runTakeOverCase === undefined || resolvingAsks.has(ask_id)) return;
+    const alreadyYours = automation.handed_over === true;
+    resolvingAsks.add(ask_id);
+    askSubmitError = null;
+    render();
+    try {
+      const result = await opts.runTakeOverCase({ case_id: automation.case_id });
+      caseTaken = {
+        words: tookOverWords(result, alreadyYours, 'its Chat'),
+        ...(automation.chat_session_id !== undefined
+          ? { chatHref: serializeChatSessionAddress({ sessionId: automation.chat_session_id }) }
+          : {}),
+      };
+      planResolutionAnnouncer.textContent = caseTaken.words;
+      // Every ask in the case was withdrawn but a lead's (part 5b, step 4), which stays, now in a case the owner holds.
+      asks = asks.flatMap((each) => {
+        const its = each.ai_automation;
+        if (its?.case_id !== automation.case_id) return [each];
+        return its.lead === true ? [{ ...each, ai_automation: { ...its, handed_over: true as const } }] : [];
+      });
+      askPhase = 'ready';
+      render();
+      await refreshAsks();
+    } catch (err) {
+      askSubmitError = {
+        error: classifyRpcError(err), label: alreadyYours ? "Couldn't withdraw it" : "Couldn't take it over", origin: 'action',
+      };
+      render();
+    } finally {
+      resolvingAsks.delete(ask_id);
+      render();
+    }
+  };
+
   const submitGatewayAsk = async (
     ask_id: string,
     option_id: string,
@@ -3796,6 +3974,8 @@ export const mountApprovalAttentionPopover = (
       }, 0);
     }
     inactiveRecoveryActionError = null;
+    // A new opening starts without the last Take over's words.
+    caseTaken = null;
     if (approvalPhase !== 'ready') void refreshApprovals();
     if (askPhase !== 'ready') void refreshAsks();
     // The post-ack queue has no dedicated event stream. Opening Attention is
@@ -4271,6 +4451,12 @@ export const mountApprovalAttentionPopover = (
       }
       return;
     }
+    if (action === 'gateway-ask-take-over') {
+      event.preventDefault();
+      const askId = actionEl.getAttribute('data-ask-id');
+      if (askId !== null) void takeOverGatewayAsk(askId);
+      return;
+    }
     if (action === 'gateway-ask-answer') {
       event.preventDefault();
       // D-188 — an answer the pause holds back is shown, not sent.
@@ -4314,6 +4500,7 @@ export const mountApprovalAttentionPopover = (
     }
     if (
       action === 'open-chat-plan'
+      || action === 'open-ask-record'
       || action === 'open-approvals'
       || action === 'open-connections'
       || action === 'open-connection-recovery'
@@ -4432,10 +4619,26 @@ export const mountApprovalAttentionPopover = (
         void refreshAsks();
       }),
     );
+    // D-410 slice 10, part 3 — an ask listed with no notice anywhere counts here too.
+    unsubscribers.push(
+      opts.subscribe('notification.ask_listed', () => {
+        if (disposed) return;
+        void refreshAsks();
+      }),
+    );
     unsubscribers.push(
       opts.subscribe('notification.ask_closed', () => {
         if (disposed) return;
         void refreshAsks();
+      }),
+    );
+    // D-410 part 5b — an ask in an AI automation's case shows the case as it stands (a lead's card offers Take over
+    // only while the case is the automation's). A case taken over in its Chat with nothing waiting in it closes no ask,
+    // so its own change re-reads the asks when one listed is in that case; any other case's change reads nothing.
+    unsubscribers.push(
+      opts.subscribe('ai_automation.case_changed', (event) => {
+        if (disposed) return;
+        if (asks.some((ask) => ask.ai_automation?.case_id === event.case_id)) void refreshAsks();
       }),
     );
   }

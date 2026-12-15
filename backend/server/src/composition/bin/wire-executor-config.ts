@@ -39,7 +39,7 @@ import {
   deriveExchangeStatus,
 } from '@recued/contracts';
 import { createMailSendClaimStore } from '../../storage/mail-send-claim-store.js';
-import { RpcError,SIGNOFF_REMINDER_REFERENCE_PREFIX,PAYMENT_REMINDER_REFERENCE_PREFIX,isCustomerAccountPaymentReference,isCustomerAccountStatementReference,isCustomerJobPaymentStatementReference,isCustomerPaymentReceiptReference,isCustomerRefundReceiptReference,isGuardedCustomerMailReference } from '@recued/contracts';
+import { RpcError,SIGNOFF_REMINDER_REFERENCE_PREFIX,PAYMENT_REMINDER_REFERENCE_PREFIX,isBookingWaitlistOfferMailReference,isCustomerAccountPaymentReference,isCustomerAccountStatementReference,isCustomerJobPaymentStatementReference,isCustomerPaymentReceiptReference,isCustomerRefundReceiptReference,isGuardedCustomerMailReference,isIntakeReplyMailReference,isPurchaseOrderMailReference } from '@recued/contracts';
 import { raiseMailSendOutcomeAsk } from '../../mail-send-outcome-ask.js';
 import type { MailSentReconciliationResult } from '../../collections/mail/provider.js';
 import { createConnectionAccessObserver } from '../../connection-access-observer.js';
@@ -59,6 +59,7 @@ import type { LLMConfigManager } from '../../llm-config.js';
 import type { KeyManager } from '../../key-manager.js';
 import type { ServerExecutorConfig } from '../../server-executor.js';
 import { createRunTokenUsageSink, type RunTokenUsageSink } from '../../run-token-usage.js';
+import { currentRunAbortContext } from '../../execution/run-abort-context.js';
 import { createRunKnownValues } from '../../run-known-values.js';
 import type { ConnectionStoreSqlite } from '../../storage/connection-store.js';
 import { persistNativeOAuthRenewal, decodeCurrentNativeOAuth, withCurrentConnectionRenewal } from '../../native-oauth-renewal.js';
@@ -250,6 +251,8 @@ export interface ComposeExecutorConfigDeps {
    *  the door refuses rather than raising nothing silently. */
   getExecuteDeps?: () => { preflightNotifier?: unknown; auditLog?: unknown; mailFollowUpSend?: import('../../mail-follow-up-send-service.js').MailFollowUpSendService;
     getQuoteSignoffReminderService?: () => import('../../quote-signoff-reminder-service.js').QuoteSignoffReminderService;
+    getPurchaseRequests?: () => import('../../purchase-requests.js').PurchaseRequests;
+    getIntakeReplyDeadlines?: () => import('../../intake-reply-deadlines.js').IntakeReplyDeadlines;
     getCustomerJobPaymentStatementService?: () => import('../../customer-job-payment-statement-service.js').CustomerJobPaymentStatementService;
     getCustomerAccountStatementService?: () => import('../../customer-account-statement-service.js').CustomerAccountStatementService;
     getCustomerAccountPaymentService?: () => import('../../customer-account-payment-service.js').CustomerAccountPaymentService;
@@ -261,6 +264,7 @@ export interface ComposeExecutorConfigDeps {
     getQuotePaymentReminderService?: () => import('../../quote-payment-reminder-service.js').QuotePaymentReminderService;
     getCustomerAccountPaymentReminderService?: () => import('../../customer-account-payment-reminder-service.js').CustomerAccountPaymentReminderService;
     getQuoteCompletionReminderService?: () => import('../../quote-completion-reminder-service.js').QuoteCompletionReminderService;
+    getBookingWaitlist?: () => import('../../reception-booking-waitlist.js').ReceptionBookingWaitlist;
     mailDraft?: import('../../execute-handler.js').ExecuteHandlerDeps['mailDraft'];
     kitchenDraftImport?: import('../../execute-handler.js').ExecuteHandlerDeps['kitchenDraftImport'];
     kitchenDraftFromJob?: import('../../execute-handler.js').ExecuteHandlerDeps['kitchenDraftFromJob'];
@@ -423,6 +427,9 @@ export interface ComposeExecutorConfigDeps {
    *  Optional — when omitted the dom adapter slot falls through to the
    *  registry's `unsupported('dom', ...)` placeholder. */
   getBridgeDispatcher?: () => BridgeDispatcher | undefined;
+  /** D-410 slice 3 — the AI automation service behind `core.mail.hand-to-ai-automation`, late-bound: it is composed with the
+   *  chat and the mail work, after this config. Absent, or unpublished ⇒ the step refuses. */
+  getAiAutomation?: () => import('../../ai-automation/ai-automation-service.js').AiAutomationService | undefined;
 }
 
 /** Build the OAuth2-refresh write-back callback shared by the `connection.api`
@@ -710,7 +717,12 @@ export const composeExecutorConfig = async (
       ? (expected) => deps.llmManager!.isOverBudget(expected)
       : undefined,
     onTokenUsage: deps.llmManager
-      ? (tokens) => deps.llmManager!.addUsage(tokens)
+      ? (tokens) => {
+          const run = currentRunAbortContext();
+          if (run?.run_id) deps.llmManager!.addUsage(tokens, { kind: 'recipe',
+            ...(run.budget_schedule ? { schedule: run.budget_schedule } : {}) });
+          else deps.llmManager!.addUsage(tokens);
+        }
       : undefined,
     // D-250 § D — the run-scoped half of the same provider result.
     // ⛔ NOT GATED ON `llmManager`, unlike the two hooks above it. Those feed
@@ -805,9 +817,18 @@ export const composeExecutorConfig = async (
             const { createWsConnect } = await import('../../mcp-ws-connector.js');
             const { createStdioSpawn } = await import('../../mcp-stdio-spawner.js');
             const { mcpConnectionFetch } = await import('../../mcp-connection-trust.js');
+            const { assertGeneratedMcpToolCurrent } = await import('../../connection-mcp-gate.js');
+            const { mcpTrafficHealthJson } = await import('../../mcp-tool-observation.js');
             const keyProvider = deps.keys ? deps.keys.keyProvider('connection') : undefined;
             return {
               fetchForConnection: mcpConnectionFetch,
+              assertToolCurrent: (record, call) => {
+                if (call.stepMeta?.surface_dispatch !== true) return;
+                assertGeneratedMcpToolCurrent(slug => deps.manifests.get(slug), {
+                  kind: 'mcp', record: deps.connectionStore?.get('mcp', record.name) ?? record,
+                  params: call.input, call,
+                });
+              },
               decodeAuth: (row) =>
                 decodeAuthFromStorage(
                   row.auth_ciphertext,
@@ -835,7 +856,8 @@ export const composeExecutorConfig = async (
                   console.warn('[connection-health] no connectionStore; health not written');
                   return;
                 }
-                deps.connectionStore.setHealth('mcp', name, JSON.stringify(health));
+                const current = deps.connectionStore.get('mcp', name);
+                if (current) deps.connectionStore.setHealth('mcp', name, mcpTrafficHealthJson(current.health_json, health));
               },
               ...(deps.auditLog
                 ? { onPersistFailure: makeConnectionCredentialPersistFailureSink(deps.auditLog) }
@@ -1524,6 +1546,14 @@ export const composeExecutorConfig = async (
         const { handleMailGet } = await import('../../mail-get-handler.js');
         return handleMailGet({ registry: deps.collectionRegistry }, input);
       },
+      // D-410 slice 3 — an AI automation's step: the message goes to its case, whose turn the service starts. Wired
+      // always and resolved per call, as the payment services are: a server running no automation answers
+      // not_configured, never SERVER_NOT_REACHABLE for a server that is right here.
+      aiAutomationHand: async (input) => {
+        const service = deps.getAiAutomation?.();
+        if (service === undefined) throw new RpcError('not_configured', 'AI automations are unavailable on this server.', 503);
+        return service.hand(input);
+      },
       // D-239 — the mail write-back four. Wired unconditionally alongside
       // the reads: the capability question ("may this mailbox be written?")
       // belongs to the ENROLLMENT and is answered by the dispatcher's
@@ -1976,9 +2006,18 @@ export const composeExecutorConfig = async (
       mailSend: async (input) => {
         const { handleCollectionMailSend } = await import('../../collections/collection-handler.js');
         let before_dispatch: (() => void) | undefined;
-        if (isGuardedCustomerMailReference(input.reconciliation_id)) {
+        if (isPurchaseOrderMailReference(input.reconciliation_id)) {
+          const service = deps.getExecuteDeps?.()?.getPurchaseRequests?.();
+          if (!service) throw new RpcError('not_configured', 'Purchase order validation is unavailable.', 503);
+          before_dispatch = service.guardSend(input);
+        } else if (isIntakeReplyMailReference(input.reconciliation_id)) {
+          const service = deps.getExecuteDeps?.()?.getIntakeReplyDeadlines?.();
+          if (!service) throw new RpcError('not_configured', 'Intake reply validation is unavailable.', 503);
+          before_dispatch = await service.guardSend(input);
+        } else if (isGuardedCustomerMailReference(input.reconciliation_id)) {
           const live = deps.getExecuteDeps?.();
-          const getReminders = isCustomerAccountPaymentReminderReference(input.reconciliation_id) ? live?.getCustomerAccountPaymentReminderService
+          const getReminders = isBookingWaitlistOfferMailReference(input.reconciliation_id) ? live?.getBookingWaitlist
+            : isCustomerAccountPaymentReminderReference(input.reconciliation_id) ? live?.getCustomerAccountPaymentReminderService
             : isCustomerRefundReceiptReference(input.reconciliation_id) ? live?.getCustomerRefundService
             : isCustomerAccountPaymentReference(input.reconciliation_id) ? live?.getCustomerAccountPaymentService
             : isCustomerAccountStatementReference(input.reconciliation_id) ? live?.getCustomerAccountStatementService

@@ -1,9 +1,9 @@
 import {
   BROWSER_COLLECT_MAX_CHARS, BROWSER_COLLECT_MAX_ITEMS, BROWSER_COLLECT_MAX_PAGES, BROWSER_COLLECT_MAX_SECONDS,
-  BROWSER_COLLECT_VALUE_CHARS, browserCollectNeedsStructure, parseBrowserCollectSelector,
-  type BrowserCollectSpec, type BrowserCollectSelectorPart,
+  BROWSER_COLLECT_VALUE_CHARS, browserCollectNeedsStructure, isBrowserCalendarDate, parseBrowserCollectSelector,
+  type BrowserCollectSpec, type BrowserCollectSelectorPart, type BrowserLinkedRow, type BrowserLinkedTableFields,
 } from '@recued/contracts';
-import { parseInspectHtml, type OutlineElement } from './page-outline.js';
+import { outlinePage, parseInspectHtml, type OutlineElement } from './page-outline.js';
 
 type Value = string | string[] | null;
 type Values = Record<string, Value>;
@@ -16,7 +16,7 @@ export interface BrowserCollectPage {
   structure_root?: string;
 }
 export interface BrowserCollection {
-  records: Array<{ values: Values; sources: Array<{ page: number; item: number }> }>;
+  records: Array<{ values: Values; sources: Array<{ page: number; item: number }>; link_url?: string }>;
   pages: Array<{ page: string; url: string; title: string; items: number }>;
   count: number;
   scanned: number;
@@ -38,6 +38,8 @@ export interface BrowserCollection {
     note: string;
   };
   next_url?: string;
+  linked_targets?: { field: string; urls: string[] };
+  terminal_view?: { opening_text: string[]; closing_text: string[] };
   pagination_recovery?: {
     reason: 'same_page_address' | 'non_link_control';
     page: string;
@@ -69,6 +71,19 @@ const attribute = (node: OutlineElement, name: string): string | undefined => {
   const value = node.attrs[name]; return typeof value === 'string' ? value : value === true ? '' : undefined;
 };
 const words = (value: string) => value.replace(/\s+/g, ' ').trim();
+const terminalView = (page: BrowserCollectPage): BrowserCollection['terminal_view'] => {
+  const outline = outlinePage(page.html);
+  const lines = outline.lines.filter(line => !outline.hasMain || line.main)
+    .map(line => line.plain.trim()).filter(Boolean);
+  const opening = lines.slice(0, 4);
+  const closing = lines.slice(Math.max(opening.length, lines.length - 3));
+  // Keep whole observed lines. These excerpts can omit content between or
+  // within the two edges, so they do not describe the full page.
+  const fit = (edge: string[]) => edge.filter(line => JSON.stringify(line).length <= 112);
+  const opening_text = fit(opening), closing_text = fit(closing);
+  return opening_text.length || closing_text.length ? { opening_text, closing_text } : undefined;
+};
+
 const textOf = (node: OutlineElement): string => {
   const parts: string[] = [], pending = [...node.children].reverse();
   while (pending.length) {
@@ -84,15 +99,17 @@ const textOf = (node: OutlineElement): string => {
 /** Select only within a cleaned-tree scope. No DOM execution or network access. */
 type Position = readonly [number, number, number, number];
 type Positions = WeakMap<OutlineElement, Position>;
-const siblingPositions = (root: OutlineElement): Positions => {
+const siblingPositions = (root: OutlineElement, parents?: WeakMap<OutlineElement, OutlineElement>): Positions => {
   const positions: Positions = new WeakMap(), pending = [root];
   while (pending.length) {
-    const children = pending.pop()!.children.filter((child): child is OutlineElement => child.kind === 'element');
+    const parent = pending.pop()!;
+    const children = parent.children.filter((child): child is OutlineElement => child.kind === 'element');
     const counts = new Map<string, number>(), seen = new Map<string, number>();
     for (const child of children) counts.set(child.tag, (counts.get(child.tag) ?? 0) + 1);
     children.forEach((child, index) => {
       const typed = (seen.get(child.tag) ?? 0) + 1; seen.set(child.tag, typed);
       positions.set(child, [index + 1, children.length, typed, counts.get(child.tag)!]);
+      parents?.set(child, parent);
       if (!child.structuralOnly) pending.push(child);
     });
   }
@@ -163,6 +180,27 @@ const query = (scope: OutlineElement, selector: string, skipDisabled = false, po
   return found;
 };
 
+/** One pass per selector over the siblings of the chosen records. The latest
+ * match applies only to later items with the same parent. */
+const precedingFieldMatches = (items: OutlineElement[], selectors: string[],
+  parents: WeakMap<OutlineElement, OutlineElement>, positions: Positions) => {
+  const itemSet = new Set(items);
+  const groups = new Set(items.map(item => parents.get(item)));
+  return new Map(selectors.map(selector => {
+    const matches = new WeakMap<OutlineElement, OutlineElement[]>();
+    for (const parent of groups) {
+      let nearest: OutlineElement[] = [];
+      for (const sibling of parent?.children ?? []) {
+        if (sibling.kind !== 'element' || sibling.structuralOnly) continue;
+        if (itemSet.has(sibling)) matches.set(sibling, nearest);
+        const found = query(sibling, selector, false, positions);
+        if (found.length) nearest = found;
+      }
+    }
+    return [selector, matches] as const;
+  }));
+};
+
 const pageAddress = (value: string, base?: string): URL | undefined => {
   if (value.length > 4_096) return undefined;
   try {
@@ -171,45 +209,174 @@ const pageAddress = (value: string, base?: string): URL | undefined => {
     url.hash = ''; return url;
   } catch { return undefined; }
 };
+const linkedAddress = (node: OutlineElement | undefined, source: URL, sameOrigin = true): string | undefined => {
+  if (node?.tag !== 'a') return undefined;
+  const href = attribute(node, 'data-recued-resolved-href') ?? attribute(node, 'href');
+  if (!href || href.length > 512 || href.endsWith('…')) return undefined;
+  try {
+    const url = new URL(href, source);
+    return ['http:', 'https:'].includes(url.protocol) && (!sameOrigin || url.origin === source.origin)
+      && !url.username && !url.password && url.href.length <= 256 ? url.href : undefined;
+  } catch { return undefined; }
+};
 const disabled = (node: OutlineElement) => Object.hasOwn(node.attrs, 'disabled') || attribute(node, 'aria-disabled') === 'true'
   || (attribute(node, 'class') ?? '').split(/\s+/).includes('disabled');
 const linkName = (node: OutlineElement) => words(attribute(node, 'aria-label') ?? textOf(node) ?? '').toLowerCase()
   .replace(/\s*[→›»]+\s*$/u, '').trim();
 
+/** A simple native table binds its visible header to the same cells in each
+ * captured link row. Complex headers and merged or incomplete cells stay out. */
+const simpleTableCells = (table: OutlineElement, rows: OutlineElement[]) => {
+  if (table.attrs['data-recued-table-layout'] !== '1' || table.structuralIncomplete
+    || ['presentation', 'none', 'grid', 'treegrid'].includes(attribute(table, 'role') ?? '')) return;
+  const heads = query(table, ':scope > thead');
+  const header = heads.length === 1 && heads[0] && !heads[0].structuralIncomplete ? query(heads[0], ':scope > tr') : [];
+  if (header.length !== 1) return;
+  const cells = (row: OutlineElement, headings = false): OutlineElement[] => {
+    if (row.structuralIncomplete || row.attrs['aria-colindex'] !== undefined || row.attrs['aria-rowindex'] !== undefined) return [];
+    const items = row.children.filter((child): child is OutlineElement => child.kind === 'element');
+    return items.every(cell => (headings ? cell.tag === 'th' && ['', 'col'].includes(attribute(cell, 'scope') ?? '')
+      : cell.tag === 'td' || cell.tag === 'th' && attribute(cell, 'scope') === 'row')
+      && !cell.structuralOnly && !cell.structuralIncomplete && !['headers', 'aria-colindex', 'aria-colspan', 'aria-rowspan'].some(key => key in cell.attrs)
+      && ['colspan', 'rowspan'].every(key => (cell.attrs[key] ?? '1') === '1')) ? items : [];
+  };
+  const names = cells(header[0]!, true).map(textOf);
+  if (!names.length || names.length > 8 || new Set(names.map(name => name.toLowerCase())).size !== names.length
+    || names.some(name => !name || name.length > 80 || name.endsWith('…'))) return;
+  const body = rows.map(row => cells(row));
+  if (body.some(row => row.length !== names.length)) return;
+  return { names, body };
+};
+
+const linkedTableFields = (table: OutlineElement, rows: OutlineElement[]): BrowserLinkedTableFields | undefined => {
+  const cells = simpleTableCells(table, rows);
+  if (!cells) return;
+  const { names, body } = cells;
+  const date_columns = names.flatMap((column, position) => {
+    const dates = body.map(row => textOf(row[position]!));
+    return dates.every(isBrowserCalendarDate) ? [{ column, dates }] : [];
+  }).slice(0, 3);
+  const status = names.map((name, index) => /^(?:status|state)$/iu.test(name) ? index : -1).filter(index => index >= 0);
+  const [column] = status;
+  let status_column: BrowserLinkedTableFields['status_column'];
+  if (status.length === 1 && column !== undefined) {
+    const linkedColumns = body.map(row => row.flatMap((cell, index) => query(cell, 'a[href]').map(() => index)));
+    const link = linkedColumns[0]?.[0];
+    const values = body.map(row => textOf(row[column]!));
+    if (link !== undefined && link !== column && linkedColumns.every(indices => indices.length === 1 && indices[0] === link)
+      && values.every(value => value.length > 0 && value.length <= 48 && !value.endsWith('…'))) {
+      status_column = { column: names[column]!, link_column: names[link]!, values };
+    }
+  }
+  if (!date_columns.length && !status_column) return;
+  return { ...(date_columns.length ? { date_columns } : {}), ...(status_column ? { status_column } : {}) };
+};
+
+const linkedTableCaptureFields = (table: OutlineElement, rows: OutlineElement[]): BrowserCollectSpec['fields'] | undefined => {
+  const cells = simpleTableCells(table, rows);
+  if (!cells || cells.names.length > 4) return;
+  // The extraction summary holds four fields. Keep three text columns and
+  // the link column's href when its cells contain only their link labels.
+  let linkColumn = -1;
+  if (cells.names.length === 4) {
+    const labelColumn = (row: OutlineElement[]) => row.findIndex(cell => {
+      const links = query(cell, 'a[href]');
+      return links.length === 1 && textOf(cell) === textOf(links[0]!);
+    });
+    linkColumn = labelColumn(cells.body[0]!);
+    if (linkColumn === -1 || cells.body.some(row => labelColumn(row) !== linkColumn)) return;
+  }
+  const names = cells.names.map(name => name.toLowerCase().replace(/[^a-z0-9]+/gu, '_').replace(/^_|_$/gu, ''));
+  if (new Set(names).size !== names.length
+    || names.some(name => !/^[a-z][a-z0-9_]{0,31}$/u.test(name)
+      || ['link_href', 'constructor', 'prototype'].includes(name))) return;
+  const fields: Record<string, BrowserCollectSpec['fields'][string]> = {};
+  for (const [index, name] of names.entries()) {
+    if (index === linkColumn) continue;
+    const tag = cells.body[0]?.[index]?.tag;
+    if (!tag || cells.body.some(row => {
+      const cell = row[index]!;
+      const value = textOf(cell);
+      return cell.tag !== tag || !value || value.length > BROWSER_COLLECT_VALUE_CHARS || value.endsWith('…');
+    })) return;
+    fields[name] = { selector: `:scope > ${tag}:nth-child(${String(index + 1)})` };
+  }
+  return fields;
+};
+
 /** A grounded starting point for the existing collector, never an execution plan.
  * Every suggested selector is checked on the current cleaned snapshot. No AI,
  * navigation, task-specific site knowledge or newly invented selectors. */
-export const browserCollectHint = (html: string, url: string): {
+export const browserCollectHint = (html: string, url: string, options?: { minimumLinkedRows: 2 | 3; currentPageOnly?: boolean }): {
   step: BrowserCollectSpec & { do: 'collect' };
   rows_in_snapshot: number;
+  linked_rows?: BrowserLinkedRow[];
+  table_fields?: BrowserLinkedTableFields;
   note: string;
 } | undefined => {
   try {
     const root = parseInspectHtml(html), address = pageAddress(url);
     if (!address) return undefined;
-    const links = query(root, 'a[href]', true).filter(node => ['next', 'next page'].includes(linkName(node)));
+    const links = query(root, 'a[href]', true).filter(node => ['next', 'next page'].includes(linkName(node))
+      || (attribute(node, 'rel') ?? '').toLowerCase().split(/\s+/u).includes('next') && linkName(node) !== '');
     if (links.length > 1) return undefined;
     const next = links[0] ? pageAddress(attribute(links[0], 'href') ?? '', url) : undefined;
     if (links.length && (!next || next.origin !== address.origin || next.href === address.href)) return undefined;
+    const pagination = options?.currentPageOnly ? undefined : links[0];
     const safe = (value: string) => /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(value);
     const classes = (node: OutlineElement) => (attribute(node, 'class') ?? '').split(/\s+/).filter(safe);
+    const id = (node: OutlineElement | undefined) => {
+      const value = node && attribute(node, 'id');
+      return value && safe(value) && node && !Object.hasOwn(node.attrs, 'data-recued-id-unaddressable') ? `#${value}` : undefined;
+    };
     const selectors = new Set<string>();
-    const pending = [root];
+    const articleGroups = new Map<string, { scope: string; rows: OutlineElement[] }>();
+    const textLists: OutlineElement[] = [];
+    const linkedGroups = new Map<OutlineElement, OutlineElement | undefined>();
+    const pending: Array<{ node: OutlineElement; parent?: OutlineElement; embedded: boolean }> = [{ node: root, embedded: false }];
     let visited = 0;
     while (pending.length) {
-      const node = pending.pop()!;
+      const { node, parent, embedded } = pending.pop()!;
       if (++visited > 5_000) return undefined;
       if (['nav', 'header', 'footer'].includes(node.tag)) continue;
+      const inside = embedded || ['iframe', 'frame', 'object'].includes(node.tag);
+      if (!inside && !pagination && ['ul', 'ol', 'table'].includes(node.tag) && linkedGroups.size < 8) linkedGroups.set(node, parent);
+      if (!inside && !pagination && articleGroups.size < 8 && !node.structuralIncomplete) {
+        const articles = node.children.filter((child): child is OutlineElement => child.kind === 'element'
+          && child.tag === 'article' && !child.structuralOnly);
+        if (articles.length >= 3 && articles.length <= 50 && articles.every(article => !article.structuralIncomplete)) {
+          const owner = id(parent);
+          const scope = id(node) ?? (owner && safe(node.tag) ? `${owner} > ${node.tag}` : undefined);
+          if (scope) articleGroups.set(`${scope} > article`, { scope, rows: articles });
+        }
+      }
+      if (pagination && !inside && textLists.length < 2 && ['ul', 'ol'].includes(node.tag)
+        && safe(attribute(node, 'id') ?? '') && !Object.hasOwn(node.attrs, 'data-recued-id-unaddressable')) {
+        const items = node.children.filter((child): child is OutlineElement => child.kind === 'element');
+        if (items.length >= 2 && items.length <= 50 && items.every(item => {
+          if (item.tag !== 'li' || item.structuralOnly || item.children.some(child => child.kind !== 'text')) return false;
+          const text = textOf(item);
+          return text.length > 0 && text.length <= BROWSER_COLLECT_VALUE_CHARS && !text.endsWith('…');
+        })) textLists.push(node);
+      }
       if (['article', 'li', 'tr', 'div', 'section'].includes(node.tag) && selectors.size < 24) {
         for (const name of classes(node).slice(0, 2)) if (selectors.size < 24) selectors.add(`${node.tag}.${name}`);
         if (['article', 'tr'].includes(node.tag)) selectors.add(node.tag);
       }
-      pending.push(...node.children.filter((child): child is OutlineElement => child.kind === 'element').reverse());
+      for (const child of [...node.children].reverse()) if (child.kind === 'element') {
+        pending.push({ node: child, parent: node, embedded: inside });
+      }
     }
     let best: { step: BrowserCollectSpec & { do: 'collect' }; rows_in_snapshot: number; score: number } | undefined;
-    for (const items of selectors) {
+    for (const items of [...selectors, ...articleGroups.keys()]) {
+      const group = articleGroups.get(items);
+      // A semantic group supplies a fallback when the existing class-based
+      // candidates lack enough fields. Its direct article rows stay scoped.
+      if (group && best && !articleGroups.has(best.step.items)) break;
       const rows = query(root, items);
-      if (rows.length < 3 || rows.length > 50) continue;
+      if (rows.length < (next ? 2 : 3) || rows.length > 50) continue;
+      if (group && (query(root, group.scope).length !== 1 || rows.length !== group.rows.length
+        || rows.some((row, index) => row !== group.rows[index]))) continue;
       const fields: Record<string, BrowserCollectSpec['fields'][string]> = {};
       const offer = (name: string, selector: string, fieldAttribute?: BrowserCollectSpec['fields'][string]['attribute']) => {
         if (Object.keys(fields).length >= 4) return;
@@ -222,16 +389,29 @@ export const browserCollectHint = (html: string, url: string): {
         if (!/^[A-Za-z_][A-Za-z0-9_]{0,39}$/.test(key) || key in fields) return;
         fields[key] = { selector, ...(fieldAttribute ? { attribute: fieldAttribute } : {}), ...(many ? { many: true, required: false } : {}) };
       };
+      if (group) {
+        const headings = rows.map(row => row.children.filter((node): node is OutlineElement =>
+          node.kind === 'element' && /^h[1-6]$/.test(node.tag) && !node.structuralOnly && !node.structuralIncomplete));
+        const tag = headings[0]?.[0]?.tag;
+        if (!tag || !headings.every(nodes => nodes.length === 1 && nodes[0]!.tag === tag)) continue;
+        offer('heading', `:scope > ${tag}`);
+        if (!fields.heading) continue;
+      }
       const children = [...rows[0]!.children].reverse();
+      const linksInRows = new Map<string, string>();
       let examined = 0;
       while (children.length && Object.keys(fields).length < 4 && examined++ < 100) {
         const node = children.pop()!;
         if (node.kind !== 'element') continue;
         children.push(...[...node.children].reverse());
+        const name = classes(node)[0], selector = name ? `${node.tag}.${name}` : node.tag;
+        if (node.tag === 'a' && attribute(node, 'href')) {
+          linksInRows.set(name ? `${name}_href` : 'link_href', `${selector}[href]`);
+        }
         // Prefer the leaf fields over a wrapper that repeats their joined text.
         if (node.children.some(child => child.kind === 'element' && classes(child).length > 0)) continue;
-        const name = classes(node)[0], selector = name ? `${node.tag}.${name}` : node.tag;
         if (name) offer(name, selector);
+        else if (node.tag === 'time') offer('time', selector);
         if (attribute(node, 'title')) {
           offer(name ? `${name}_title_attribute` : 'title_attribute', `${selector}[title]`, 'title');
         }
@@ -240,13 +420,90 @@ export const browserCollectHint = (html: string, url: string): {
       }
       if (Object.keys(fields).length < 2 || !Object.values(fields).some(field => field.required !== false)) continue;
       const score = rows.length * Object.keys(fields).length;
+      for (const [name, selector] of linksInRows) offer(name, selector, 'href');
       if (!best || score > best.score) best = { step: { do: 'collect', items, fields,
-        ...(links[0] ? { next: { text: linkName(links[0]) } } : {}), max_pages: 1, max_items: 200, max_seconds: 60 }, rows_in_snapshot: rows.length, score };
+        ...(pagination ? { next: { text: linkName(pagination) } } : {}), max_pages: 1, max_items: 200, max_seconds: 60 }, rows_in_snapshot: rows.length, score };
     }
-    return best ? { step: best.step, rows_in_snapshot: best.rows_in_snapshot,
+    // A paginated text list has one useful field, the item itself. Preserve
+    // the list boundary so navigation and unrelated list items stay out.
+    if (!best && pagination && textLists.length === 1) {
+      const list = textLists[0]!;
+      const selector = `#${attribute(list, 'id')}`;
+      if (query(root, selector).length === 1) {
+        const items = `${selector} > li`;
+        const rows = query(root, items);
+        if (rows.length >= 2) best = { step: { do: 'collect', items, fields: { text: { selector: ':scope' } },
+          next: { text: linkName(pagination) }, max_pages: 1, max_items: 200, max_seconds: 60 }, rows_in_snapshot: rows.length, score: rows.length };
+      }
+    }
+    // A short native list or table with one link per row can carry its exact
+    // destinations without styled row selectors.
+    if (!best) for (const [group, parent] of linkedGroups) {
+      if (group.structuralOnly || group.structuralIncomplete) continue;
+      const table = group.tag === 'table';
+      const bodies = table ? query(group, ':scope > tbody') : [group];
+      const body = bodies[0];
+      if (bodies.length !== 1 || !body || body.structuralIncomplete) continue;
+      const rowTag = table ? 'tr' : 'li';
+      const direct = body.children.filter((child): child is OutlineElement => child.kind === 'element');
+      if (direct.length < (options?.minimumLinkedRows ?? 3) || direct.length > 8
+        || direct.some(item => item.tag !== rowTag || item.structuralIncomplete || disabled(item))) continue;
+      const parentScope = id(parent);
+      const scope = id(group) ?? (parentScope ? `${parentScope} > ${group.tag}` : group.tag);
+      const items = `${scope}${table ? ' > tbody' : ''} > ${rowTag}`;
+      const rows = query(root, items);
+      if (rows.length !== direct.length || rows.some((row, index) => row !== direct[index])) continue;
+      const selector = table ? 'a[href]' : ':scope > a[href]';
+      const addresses = rows.map(row => {
+        const children = query(row, 'a[href]');
+        const child = children[0];
+        const text = textOf(row);
+        if (children.length !== 1 || !child || disabled(child) || query(row, selector)[0] !== child
+          || Object.hasOwn(child.attrs, 'data-recued-download') || !text || text.length > 160 || text.endsWith('…')) return;
+        const role = attribute(child, 'role');
+        if (role && role !== 'link') return;
+        // A table capture can return the literal href as data. Navigation
+        // suggestions and resolved linked rows still require the same origin.
+        const url = linkedAddress(child, address, !table);
+        const document = url ? pageAddress(url) : undefined;
+        return document && document.href !== address.href ? document.href : undefined;
+      });
+      if (addresses.some(link => link === undefined) || new Set(addresses).size !== rows.length) continue;
+      const externalTable = table && addresses.some(link => pageAddress(link!)?.origin !== address.origin);
+      const fields = (externalTable ? linkedTableCaptureFields(group, rows) : undefined) ?? { text: { selector: ':scope' } };
+      best = { step: { do: 'collect', items, fields: { ...fields, link_href: { selector, attribute: 'href' } },
+        max_pages: 1, max_items: 200, max_seconds: 60 }, rows_in_snapshot: rows.length, score: rows.length };
+      break;
+    }
+    if (!best) return undefined;
+    let linked_rows: BrowserLinkedRow[] | undefined, table_fields: BrowserLinkedTableFields | undefined;
+    const hrefs = Object.values(best.step.fields).filter(field => field.attribute === 'href' && !field.many);
+    if (!best.step.next && hrefs.length === 1 && best.rows_in_snapshot <= 8) {
+      const selector = hrefs[0]!.selector;
+      const elements = query(root, best.step.items);
+      const rows = elements.map(row => {
+        const children = query(row, selector), link = children.length === 1 ? linkedAddress(children[0], address) : undefined;
+        const text = textOf(row);
+        return link && text && text.length <= 160 && !text.endsWith('…') ? { text, url: link, path: new URL(link).pathname } : undefined;
+      });
+      if (rows.length === best.rows_in_snapshot && rows.every((row): row is BrowserLinkedRow => row !== undefined)
+        && JSON.stringify(rows).length <= 1_200) {
+        linked_rows = rows;
+        const table = [...linkedGroups.keys()].find(group => {
+          if (group.tag !== 'table' || group.structuralOnly || group.structuralIncomplete) return false;
+          const bodies = query(group, ':scope > tbody');
+          if (bodies.length !== 1 || !bodies[0] || bodies[0].structuralIncomplete) return false;
+          const body = bodies[0].children.filter(child => child.kind === 'element');
+          return body.length === elements.length && body.every((row, index) => row === elements[index]);
+        });
+        if (table) table_fields = linkedTableFields(table, elements);
+      }
+    }
+    return { step: best.step, rows_in_snapshot: best.rows_in_snapshot, ...(linked_rows ? { linked_rows } : {}),
+      ...(table_fields ? { table_fields } : {}),
       note: 'For requested fields across repeated rows, use a collect step in Act on web pages. Set max_pages to the requested bound '
         + '(1 reads this page only), choose fields and any where filter. Attribute fields name their source; displayed text can be abbreviated. '
-        + 'These selectors were checked on this snapshot; later layouts may differ. No Next in this hint is not proof that no other page exists.' } : undefined;
+        + 'These selectors were checked on this snapshot; later layouts may differ. No Next in this hint is not proof that no other page exists.' };
   } catch { return undefined; }
 };
 
@@ -278,7 +535,7 @@ export const browserCollectionFacts = (html: string, hint: { step: BrowserCollec
   try {
     const rows = query(parseInspectHtml(html), hint.step.items);
     if (rows.length < 3 || rows.length > 50) return undefined;
-    const columns = Object.entries(hint.step.fields).filter(([, field]) => field.many !== true).map(([key, field]) => ({ key,
+    const columns = Object.entries(hint.step.fields).filter(([, field]) => field.many !== true && field.attribute !== 'href').map(([key, field]) => ({ key,
       values: rows.map((row) => {
         const nodes = query(row, field.selector);
         return nodes.length === 1 ? (field.attribute ? attribute(nodes[0]!, field.attribute) ?? '' : textOf(nodes[0]!)).trim() : '';
@@ -319,15 +576,16 @@ export const collectBrowserPages = async (options: {
   assertActive: () => void;
   now?: () => number;
   maxChars?: number;
-  /** Host-owned retention budget when a following data step consumes the rows.
+  /** Host-owned budget when rows are retained independently of the response.
    * Never accepted from a model-authored collection specification. */
   retainForData?: boolean;
 }): Promise<BrowserCollection> => {
   const { spec } = options, now = options.now ?? Date.now, positional = browserCollectNeedsStructure(spec);
-  // Positioning the items themselves or Next needs whole-page evidence. The
-  // scoped relaxation applies only to fields within already identified items.
+  // Positioning items or Next needs the whole page. A field from an earlier
+  // sibling needs the item's parent to be faithfully captured.
   const positionsIn = (selector: string) => parseBrowserCollectSelector(selector)?.some(group => group.some(part => part.positions?.length));
   const itemPositions = positionsIn(spec.items), nextPositions = spec.next && 'selector' in spec.next && positionsIn(spec.next.selector);
+  const preceding = [...new Set(Object.values(spec.fields).filter(field => field.from === 'preceding_sibling').map(field => field.selector))];
   const outerPositions = itemPositions || nextPositions;
   const deadline = now() + spec.max_seconds * 1000;
   const result: BrowserCollection = { records: [], pages: [], count: 0, scanned: 0, duplicates: 0, complete: false, stop_reason: 'not_started',
@@ -339,6 +597,9 @@ export const collectBrowserPages = async (options: {
   }
   let currentItem: { page: number; item: number } | undefined;
   const seenPages = new Set<string>(), kept = new Map<string, number>();
+  const hrefFields = Object.keys(spec.fields).filter(name => spec.fields[name]!.attribute === 'href');
+  const linkField = hrefFields.length === 1 && !spec.fields[hrefFields[0]!]!.many ? hrefFields[0] : undefined;
+  const linked: Array<string | undefined> = [];
   const ceiling = options.retainForData ? 4_000_000 : BROWSER_COLLECT_MAX_CHARS;
   const limit = Math.min(options.maxChars ?? ceiling, ceiling);
   const fits = () => JSON.stringify(result).length <= limit - 256;
@@ -363,13 +624,22 @@ export const collectBrowserPages = async (options: {
     }
     if (result.structural_failure && JSON.stringify(result).length > limit) delete result.structural_failure;
     if (result.field_failure && JSON.stringify(result).length > limit) delete result.field_failure;
+    if (complete && result.coverage.loading_pages === 0 && linkField && linked.length === result.records.length
+      && linked.length <= 8 && linked.length > 0 && linked.every((url): url is string => typeof url === 'string')) {
+      result.linked_targets = { field: linkField, urls: [...new Set(linked)] };
+      // Keep resolved navigation addresses tied to their records. The literal
+      // href remains one of the captured values and can differ from this URL.
+      const records = result.records.map((record, index) => ({ ...record, link_url: linked[index]! }));
+      if (JSON.stringify({ ...result, records }).length <= limit) result.records = records;
+      else if (JSON.stringify(result).length > limit) delete result.linked_targets;
+    }
     // Coverage and recovery precede potentially long records in agent previews.
     const { records, pages, ...summary } = result;
     return { ...summary, pages, records };
   };
   const structuralStop = (cause: NonNullable<BrowserCollection['structural_failure']>['cause'], page: BrowserCollectPage, item?: number) => {
     const note = cause === 'missing_structure_evidence' || cause === 'missing_scope_evidence'
-      ? 'The Bridge did not supply the structural evidence required by the requested positional selectors.'
+      ? 'The Bridge did not supply the structural evidence required by the requested positions or sibling fields.'
       : cause === 'whole_page_required'
         ? 'This selector positions whole items or Next and requires whole-page sibling fidelity, which the snapshot does not establish.'
         : cause === 'invalid_root_evidence' ? 'The snapshot does not establish the serialized root\'s original sibling position.'
@@ -446,7 +716,8 @@ export const collectBrowserPages = async (options: {
     if (positional && page.structure_complete !== true && !scoped) return structuralStop(page.structure_complete === undefined
       ? 'missing_structure_evidence' : page.structure_scoped === true && outerPositions ? 'whole_page_required' : 'missing_scope_evidence', page);
     const tree = parseInspectHtml(page.html, positional);
-    const positions = positional ? siblingPositions(tree) : undefined;
+    const parents = preceding.length ? new WeakMap<OutlineElement, OutlineElement>() : undefined;
+    const positions = positional ? siblingPositions(tree, parents) : undefined;
     let scopes: ReturnType<typeof incompleteScopes> | undefined;
     if (positions) {
       const elements = tree.children.filter((child): child is OutlineElement => child.kind === 'element');
@@ -463,8 +734,17 @@ export const collectBrowserPages = async (options: {
     let items: OutlineElement[];
     try { items = query(tree, spec.items, false, positions); } catch { return stop('page_too_complex'); }
     if (items.length === 0) return stop('items_not_found');
-    const incompleteItem = scopes ? items.findIndex(item => scopes!.unsafe.has(item)) : -1;
+    const incompleteItem = scopes ? items.findIndex(item => {
+      const parent = parents?.get(item);
+      return scopes!.unsafe.has(item)
+        || parents !== undefined && (parent === undefined || scoped && parent === tree || scopes!.unsafe.has(parent));
+    }) : -1;
     if (incompleteItem >= 0) return structuralStop('target_subtree_incomplete', page, incompleteItem + 1);
+    let siblingFields: ReturnType<typeof precedingFieldMatches> | undefined;
+    if (parents && positions) {
+      try { siblingFields = precedingFieldMatches(items, preceding, parents, positions); }
+      catch { return stop('page_too_complex'); }
+    }
     result.pages.push({ page: page.page, url: address.href, title: page.title.slice(0, 200), items: items.length });
     if (!fits()) { result.pages.pop(); return stop('output_limit'); }
     if (page.loading) result.coverage.loading_pages++;
@@ -474,10 +754,14 @@ export const collectBrowserPages = async (options: {
       if (remaining() === 0) return stop('max_seconds');
       if (result.scanned >= spec.max_items) return stop('max_items');
       const item = items[itemIndex]!, values: Values = {};
+      let link: string | undefined;
       result.scanned++;
       for (const [name, field] of Object.entries(spec.fields)) {
         let nodes: OutlineElement[];
-        try { nodes = query(item, field.selector, false, positions); } catch { return stop('page_too_complex'); }
+        try {
+          nodes = field.from === 'preceding_sibling' ? siblingFields?.get(field.selector)?.get(item) ?? []
+            : query(item, field.selector, false, positions);
+        } catch { return stop('page_too_complex'); }
         const fieldStop = (cause: 'missing_field' | 'ambiguous_field' | 'field_truncated', empty = 0) => {
           result.field_failure = { field: name, ...(field.selector.length <= 128 ? { selector: field.selector } : {}),
             many: field.many === true, required: field.required !== false, matches: nodes.length, empty_values: empty,
@@ -493,6 +777,7 @@ export const collectBrowserPages = async (options: {
         if (field.required !== false && (extracted.length === 0 || extracted.some(value => value === ''))) return fieldStop('missing_field', extracted.filter(value => value === '').length);
         if (extracted.some(value => value.length > BROWSER_COLLECT_VALUE_CHARS || value.endsWith('…'))) return fieldStop('field_truncated');
         values[name] = field.many ? extracted : extracted[0] ?? null;
+        if (linkField === name && linked.length <= 8) link = linkedAddress(nodes[0], address);
       }
       if (spec.where) {
         const value = values[spec.where.field];
@@ -507,10 +792,12 @@ export const collectBrowserPages = async (options: {
         if (JSON.stringify(row.values) !== JSON.stringify(values)) return stop('conflicting_duplicate');
         row.sources.push(source);
         if (!fits()) { row.sources.pop(); return stop('output_limit'); }
+        if (linked[previous] !== link && previous < linked.length) linked[previous] = undefined;
         result.duplicates++; result.coverage.items_processed++; continue;
       }
       result.records.push({ values, sources: [source] });
       if (!fits()) { result.records.pop(); return stop('output_limit'); }
+      if (linkField && linked.length <= 8) linked.push(link);
       kept.set(key, result.records.length - 1);
       result.coverage.items_processed++;
     }
@@ -518,7 +805,18 @@ export const collectBrowserPages = async (options: {
     result.coverage.pages_processed++;
     const next = nextOn(tree, positions);
     if (next === undefined) return stop('page_too_complex');
-    if (next.length === 0) return page.loading ? stop('page_loading') : stop(spec.next ? 'next_not_found' : 'single_page', true);
+    if (next.length === 0) {
+      if (page.loading) return stop('page_loading');
+      if (spec.next && page.loading === false) {
+        // The collector already has this document. Expose bounded text
+        // evidence without another navigation or browser read.
+        try {
+          const view = terminalView(page);
+          if (view && JSON.stringify(result).length + JSON.stringify(view).length + 64 <= limit) result.terminal_view = view;
+        } catch { /* Optional excerpt must not invalidate an acquired collection. */ }
+      }
+      return stop(spec.next ? 'next_not_found' : 'single_page', true);
+    }
     if (next.some(node => node.tag !== 'a' || !attribute(node, 'href'))) return stop('next_not_a_link', false, undefined, recoveryFor(page, next, 'non_link_control'));
     const urls = next.map(node => pageAddress(attribute(node, 'href')!, address.href));
     if (urls.some(url => !url)) return stop('invalid_next_address');

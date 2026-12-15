@@ -18,7 +18,6 @@ import type { MailFactEmailRef } from '@recued/contracts';
 import type { AuditLogStore } from '@recued/storage';
 
 import type { CollectionInstanceStore } from '../collections/instance-store.js';
-import { buildMailCollectionConfig } from '../collections/mail/compose.js';
 import { legacyAttachmentsAmbiguousIn } from '../collections/mail/mail-attachment-source-id.js';
 import type { MailCollection } from '../collections/mail/mail-collection.js';
 import type { CollectionRegistry } from '../collections/registry.js';
@@ -58,15 +57,11 @@ const storedFileTypeIn = (registry: CollectionRegistry) => (file_id: string): st
   return typeof type === 'string' ? type : undefined;
 };
 
-const retentionDaysOf = (instances: Pick<CollectionInstanceStore, 'get'>) => (slug: string): number | null => {
-  const row = instances.get('mail', slug);
-  return row === null ? null : buildMailCollectionConfig(row).retention_days;
-};
 
 export const createMailFactMailAccess = (deps: MailFactMailAccessDeps): MailFactMailAccess => ({
   get: (slug, record_id) => deps.registry.get('mail', slug)?.get(record_id) ?? null,
   body: (record) => materializeMailBody(record, deps.blobs),
-  retentionDays: retentionDaysOf(deps.instances),
+  mailboxExists: (slug) => deps.instances.get('mail', slug) !== null,
 });
 
 export interface MailFactScreensDeps {
@@ -136,7 +131,6 @@ export const mailFactScreensRpcDeps = (deps: MailFactScreensDeps): MailFactRpcDe
           editor: {
             mailboxes,
             ...storedEmailOf(deps.mail),
-            retentionDays: retentionDaysOf(deps.mail.instances),
             standardsOff: () => deps.store.standardsOff(),
           },
         }
@@ -164,7 +158,6 @@ export const mailFactScreensRpcDeps = (deps: MailFactScreensDeps): MailFactRpcDe
               ? { skip: (record: CollectionRecord) => deps.isConversationMail!(record.hot_fields) }
               : {}),
             ...storedEmailOf(deps.mail),
-            retentionDays: retentionDaysOf(deps.mail.instances),
             now,
             ...(progress ? { onProgress: () => progress('backfill') } : {}),
             ...(deps.triggerRoom !== undefined ? { triggerRoom: deps.triggerRoom } : {}),

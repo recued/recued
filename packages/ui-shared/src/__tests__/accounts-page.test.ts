@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildOpenerRelayRedirectUri,
   type OAuthAppConfigSnapshot,
@@ -10,10 +10,14 @@ import {
   ACCOUNT_LANES,
   ACCOUNT_SLUG_REGEX,
   canSubmitAccountForm,
+  firstReadLabel,
   findAccountLane,
   findAccountProvider,
   initialAccountsPanelState,
   isOAuthAccountTransport,
+  mailHistoryFromChoice,
+  mailHistoryLabel,
+  olderMailHistoryChoices,
   renderAccountsPanel,
   seedAccountFormValues,
   splitAccountList,
@@ -48,11 +52,12 @@ describe('ACCOUNT_LANES structure', () => {
       'graph',
     ]);
     expect(findAccountLane('mail')!.pending).toBeUndefined();
-    // Calendar = Google + Microsoft OAuth + CalDAV (Slice 2d).
+    // Calendar = Google + Microsoft OAuth + CalDAV (Slice 2d) + a read-only published feed (e3914fbc8a).
     expect(findAccountLane('calendar')!.providers.map((p) => p.id)).toEqual([
       'gcal',
       'graph',
       'caldav',
+      'ics_feed',
     ]);
     expect(findAccountLane('calendar')!.pending).toBeUndefined();
     // S3 is connected from Data → Files, which indexes it; this lane's bucket
@@ -210,7 +215,8 @@ describe('project()', () => {
       }),
     );
     expect(out).toEqual({
-      backfill_days: 400,
+      // D-413 slice 3 — the year setting, sent as the date it means (a year, by default).
+      history_from: expect.closeTo(Date.now() - 365 * 86_400_000, -4),
       name: 'fastmail',
       host: 'imap.fastmail.com',
       port: 993,
@@ -1335,16 +1341,178 @@ describe('unified account authentication controls', () => {
 });
 
 
-describe('D-325 mail history choice', () => {
+describe('D-325 mail history choice (D-413 slice 3: years, or all mail)', () => {
   it.each(['imap', 'gmail', 'graph'])('offers and projects history on %s', id => {
     const provider = findAccountProvider(findAccountLane('mail')!, id)!;
     const values: AccountFormValues = { ...seedAccountFormValues(provider), name: 'personal', host: 'imap.example.test', username: 'ana', password: 'fixture' };
-    expect(values.backfill_days).toBe('400');
-    expect(provider.project({ ...values, backfill_days: '400' }).backfill_days).toBe(400);
-    expect(validateAccountForm(provider, { ...values, backfill_days: '-1' })).toContain('Mail history');
+    // A year, chosen (ruling 4).
+    expect(values.history).toBe('365');
+    expect(provider.project({ ...values, history: '3650' }).history_from).toBeCloseTo(Date.now() - 3650 * 86_400_000, -4);
+    expect(provider.project({ ...values, history: 'all' }).history_from).toBe('all');
+    expect(validateAccountForm(provider, { ...values, history: '-1' })).toBe('Mail history must be one of its choices.');
     for (const method of ['direct_oauth', 'managed_oauth']) {
       const state = { ...initialAccountsPanelState('mail'), stage: 'form' as const, providerId: id, values: { ...values, auth_method: method } };
-      expect(renderAccountsPanel({ state })).toContain('acct-field-backfill-days');
+      expect(renderAccountsPanel({ state })).toContain('acct-field-history');
     }
+  });
+});
+
+describe('D-413 slice 2 — a mailbox\'s first read on the Accounts page', () => {
+  const base = (over: Partial<AccountsPanelState> = {}): AccountsPanelState => ({
+    ...initialAccountsPanelState('mail'),
+    loading: false,
+    ...over,
+  });
+  const MARCH_2019 = Date.UTC(2019, 2, 15);
+  const read = (o: Partial<import('@recued/contracts').MailFirstRead> = {}) => ({
+    through: MARCH_2019, read: 1_204, total: 48_000, eta_ms: 6 * 3_600_000, paused: false, ...o,
+  });
+
+  it('says how far back the read has come and about how long is left, in a unit that reads plainly', () => {
+    expect(firstReadLabel(read())).toBe('Bringing in mail: back to March 2019, about 6 hours left');
+    expect(firstReadLabel(read({ eta_ms: 40 * 60_000 }))).toBe('Bringing in mail: back to March 2019, about 40 minutes left');
+    expect(firstReadLabel(read({ eta_ms: 60_000 }))).toBe('Bringing in mail: back to March 2019, about 1 minute left');
+    expect(firstReadLabel(read({ eta_ms: 10_000 }))).toBe('Bringing in mail: back to March 2019, less than a minute left');
+    expect(firstReadLabel(read({ eta_ms: 4 * 86_400_000 }))).toBe('Bringing in mail: back to March 2019, about 4 days left');
+    // Still listing: how far back and how long are not known yet.
+    expect(firstReadLabel(read({ through: null, eta_ms: null }))).toBe('Bringing in mail');
+    expect(firstReadLabel(read({ paused: true, eta_ms: null }))).toBe('Bringing in mail is paused (back to March 2019)');
+    expect(firstReadLabel(read({ paused: true, through: null, eta_ms: null }))).toBe('Bringing in mail is paused');
+  });
+
+  const rows = (first_read: ReturnType<typeof read>, extra: Record<string, unknown> = {}) => [{
+    slug: 'work', adapterType: 'gmail', authState: 'healthy' as const, lastSyncedAt: 1_700_000_000_000,
+    mailSync: { access_verified: true, initial_sync_complete: false, first_read }, ...extra,
+  }];
+
+  it('shows it as the mailbox\'s status, and on its page how many of the missing emails it has brought in', () => {
+    const list = renderAccountsPanel({ state: base({ lane: 'mail', rows: rows(read()) }) });
+    expect(list).toContain('<span class="accounts-status" data-state="syncing">Bringing in mail: back to March 2019, about 6 hours left</span>');
+    const detail = (r: ReturnType<typeof read>) =>
+      renderAccountsPanel({ state: base({ lane: 'mail', stage: 'detail', detailSlug: 'work', rows: rows(r) }) });
+    expect(detail(read())).toContain('<dt>Status</dt><dd><span class="accounts-status" data-state="syncing">Bringing in mail: back to March 2019, about 6 hours left</span></dd>');
+    // The page adds the counts, not the status again.
+    expect(detail(read())).toContain('<dt>Initial sync</dt><dd>1,204 of 48,000 emails brought in</dd>');
+    expect(detail(read({ paused: true, eta_ms: null }))).toContain('<dt>Initial sync</dt><dd>1,204 of 48,000 emails brought in, paused</dd>');
+    expect(detail(read({ through: null, total: null, read: 0, eta_ms: null }))).toContain('<dt>Initial sync</dt><dd>Finding the emails to bring in</dd>');
+  });
+
+  it('offers Pause while it runs and Resume while paused, only where the lane can, and not once it is done', () => {
+    const detail = (first_read: ReturnType<typeof read>, extra: Record<string, unknown> = {}, busy = false) => renderAccountsPanel({
+      state: base({ lane: 'mail', stage: 'detail', detailSlug: 'work', rows: rows(first_read, extra),
+        ...(busy ? { rowBusy: new Set(['first-read:work']) } : {}) }),
+    });
+    expect(detail(read(), { firstReadPausable: true })).toMatch(/data-action="accounts-first-read"[^>]*>Pause</);
+    expect(detail(read({ paused: true }), { firstReadPausable: true })).toMatch(/data-action="accounts-first-read"[^>]*>Resume</);
+    expect(detail(read(), { firstReadPausable: true }, true)).toMatch(/data-action="accounts-first-read"[^>]*aria-busy="true"[^>]*>Saving…</);
+    expect(detail(read())).not.toContain('accounts-first-read');
+    // Done: the mailbox list sends no read.
+    const done = renderAccountsPanel({ state: base({ lane: 'mail', stage: 'detail', detailSlug: 'work', rows: [{
+      ...rows(read(), { firstReadPausable: true })[0]!, mailSync: { access_verified: true, initial_sync_complete: true },
+    }] }) });
+    expect(done).not.toContain('accounts-first-read');
+    // D-413 slice 3 — older mail coming in after the first read (its start moved back) pauses the same way, and its page
+    // says how far it has come.
+    const older = renderAccountsPanel({ state: base({ lane: 'mail', stage: 'detail', detailSlug: 'work', rows: [{
+      ...rows(read(), { firstReadPausable: true })[0]!, mailSync: { access_verified: true, initial_sync_complete: true, first_read: read() },
+    }] }) });
+    expect(older).toMatch(/data-action="accounts-first-read"[^>]*>Pause</);
+    expect(older).toContain('<dt>Status</dt><dd><span class="accounts-status" data-state="syncing">Bringing in mail: back to March 2019, about 6 hours left</span></dd>');
+    expect(older).toContain('<dt>Initial sync</dt><dd>Complete</dd>');
+    expect(older).toMatch(/<dt>Older mail<\/dt><dd>[^<]* emails brought in<\/dd>/);
+  });
+});
+
+describe('D-413 slice 3 — the setup\'s year setting', () => {
+  const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
+  const DAY = 86_400_000;
+
+  it('offers 1, 3, 5 or 10 years or all mail, each with the date it means, a year chosen', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    try {
+      const provider = gmail();
+      const html = renderAccountsPanel({ state: { ...initialAccountsPanelState('mail'), stage: 'form' as const, providerId: 'gmail',
+        values: seedAccountFormValues(provider) } });
+      const options = [...html.matchAll(/<option value="([^"]*)"( selected)?>([^<]*)<\/option>/gu)]
+        .filter((m) => ['365', '1095', '1825', '3650', 'all'].includes(m[1]!));
+      // The month each reaches back to: a whole date was cut in its year on a phone.
+      expect(options.map((m) => m[3])).toEqual([
+        '1 year, from Dec 2025', '3 years, from Dec 2023', '5 years, from Dec 2021', '10 years, from Dec 2016', 'All mail',
+      ]);
+      expect(Math.max(...options.map((m) => m[3]!.length))).toBeLessThanOrEqual(23);
+      expect(options.filter((m) => m[2]).map((m) => m[1])).toEqual(['365']);
+      expect(html).not.toContain('Mail history (days)');
+      expect(html).not.toContain('Mail history (optional)');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('sends the choice as the date it means, all mail as all, a year when none is chosen', () => {
+    expect(mailHistoryFromChoice('1825', NOW)).toBe(NOW - 1825 * DAY);
+    expect(mailHistoryFromChoice('all', NOW)).toBe('all');
+    expect(mailHistoryFromChoice(undefined, NOW)).toBe(NOW - 365 * DAY);
+    expect(mailHistoryFromChoice('soon', NOW)).toBe(NOW - 365 * DAY);
+  });
+});
+
+describe('D-413 slice 3 — the same year setting, later, on a mailbox\'s page', () => {
+  const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
+  const DAY = 86_400_000;
+  const page = (history: import('@recued/contracts').MailHistory, extra: Record<string, unknown> = {}, over: Record<string, unknown> = {}) =>
+    renderAccountsPanel({ state: { ...initialAccountsPanelState('mail'), loading: false, stage: 'detail' as const, detailSlug: 'work',
+      rows: [{ slug: 'work', adapterType: 'gmail', authState: 'healthy' as const, lastSyncedAt: NOW, historyMovable: true,
+        mailSync: { access_verified: true, initial_sync_complete: true, history }, ...extra }], ...over } });
+  const at = <T>(run: () => T): T => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    try { return run(); } finally { vi.useRealTimers(); }
+  };
+  const optionsOf = (html: string) => [...html.matchAll(/<option value="([^"]*)"( selected)?>([^<]*)<\/option>/gu)].map((m) => m[3]);
+
+  it('says where the mailbox\'s mail starts: a date, all mail, or a purge\'s date', () => {
+    expect(mailHistoryLabel({ from: NOW - 365 * DAY })).toBe('From 2 December 2025');
+    expect(mailHistoryLabel({ from: null })).toBe('All mail');
+    expect(mailHistoryLabel({ from: NOW - 100 * DAY, purged: true })).toBe('From 24 August 2026, where Storage purged older copies');
+    expect(page({ from: NOW - 365 * DAY })).toContain('<dt>Mail history</dt><dd data-accounts-mail-history>From 2 December 2025</dd>');
+  });
+
+  it('offers only the settings that reach further back, and none once it reads all its mail', () => {
+    const values = (from: number | null) => olderMailHistoryChoices({ from }, NOW).map((choice) => choice.value);
+    expect(values(NOW - 365 * DAY)).toEqual(['1095', '1825', '3650', 'all']);
+    expect(values(NOW - 300 * DAY)).toEqual(['365', '1095', '1825', '3650', 'all']);
+    expect(values(NOW - 3650 * DAY)).toEqual(['all']);
+    expect(values(null)).toEqual([]);
+    expect(at(() => optionsOf(page({ from: NOW - 365 * DAY })))).toEqual([
+      'Choose how far back', '3 years, from Dec 2023', '5 years, from Dec 2021', '10 years, from Dec 2016', 'All mail',
+    ]);
+    expect(page({ from: null })).not.toContain('data-accounts-older-mail');
+  });
+
+  it('brings in nothing until a setting is chosen; then says the read shows how many, with no count first (ruling 6)', () => {
+    const history = { from: NOW - 365 * DAY };
+    const unchosen = at(() => page(history));
+    expect(unchosen).toContain('<h3 class="accounts-older-mail-title">Bring in older mail</h3>');
+    expect(unchosen).toContain('it starts no recipe and sends no reply');
+    expect(unchosen).toMatch(/data-action="accounts-history-set"[^>]*aria-disabled="true"/);
+    const chosen = (busy = false) => at(() => page(history, {}, {
+      historyChoice: { slug: 'work', value: '3650' },
+      ...(busy ? { rowBusy: new Set(['history:work']) } : {}),
+    }));
+    expect(chosen()).toMatch(/<option value="3650" selected>10 years, from Dec 2016<\/option>/);
+    expect(chosen()).toContain('Recued lists that mail first, then reads it newest first. This page then shows how many emails and about how long, and you can pause it.');
+    expect(chosen()).not.toContain('Counting');
+    expect(chosen()).not.toMatch(/data-action="accounts-history-set"[^>]*aria-disabled="true"/);
+    const busy = chosen(true);
+    expect(busy).toMatch(/data-action="accounts-history-set"[^>]*aria-busy="true"[^>]*>Starting…</);
+    expect(busy).toMatch(/<select[^>]*disabled/);
+  });
+
+  it('is not offered where the lane cannot move it, for a sign-in that needs attention, nor for an account that only sends', () => {
+    const history = { from: NOW - 365 * DAY };
+    expect(page(history, { historyMovable: false })).not.toContain('data-accounts-older-mail');
+    expect(page(history, { authState: 'expired' })).not.toContain('data-accounts-older-mail');
+    expect(page(history, { adapterType: 'smtp', mailSync: undefined })).not.toContain('data-accounts-older-mail');
   });
 });

@@ -39,6 +39,7 @@ import { renderTaskDueActions } from '../task-due.js';
 import { renderNoteReader, type WorkEntityNoteView } from './note-reader.js';
 import { renderCommitmentReader, type WorkEntityCommitmentView } from './commitment-reader.js';
 import { renderTaskReader, type WorkEntityTaskView } from './task-reader.js';
+import { renderTaskChecklistForm } from './task-checklist.js';
 
 export const WORK_ENTITY_DIALOG_DISCARD_GUARD_ATTR =
   'data-recued-data-work-entity-discard-guard';
@@ -257,7 +258,7 @@ export const renderWorkEntityDialog = (props: WorkEntityDialogProps): string => 
   `;
 };
 
-const TASK_MAIN_FIELDS = ['title', 'body', 'priority', 'due_at'];
+const TASK_MAIN_FIELDS = ['title', 'body', 'priority', 'due_at', 'event_deadline_minutes'];
 
 const renderNoteForm = (props: WorkEntityDialogProps): string => {
   const main = ['title', 'body'].flatMap(name => props.definition.fields.filter(field => field.name === name));
@@ -278,7 +279,10 @@ const renderNoteForm = (props: WorkEntityDialogProps): string => {
 const renderTaskForm = (props: WorkEntityDialogProps): string => {
   const fields = props.definition.fields;
   const main = TASK_MAIN_FIELDS.flatMap(name => fields.filter(field => field.name === name));
-  const details = fields.filter(field => !TASK_MAIN_FIELDS.includes(field.name) && field.name !== 'repeat_frequency' && field.name !== 'repeat_mode');
+  const checklist = fields.find(field => field.name === 'checklist_steps' && field.origin === 'canonical');
+  const details = fields.filter(field => !TASK_MAIN_FIELDS.includes(field.name) && field.name !== 'repeat_frequency'
+    && field.name !== 'repeat_mode' && field !== checklist);
+  const task = props.task_view?.entity;
   const frequency = props.state.values.repeat_frequency ?? 'none';
   const repeatMode = props.state.values.repeat_mode ?? 'on_schedule';
   const repeat = fields.some(field => field.name === 'repeat_frequency') ? `
@@ -318,9 +322,14 @@ const renderTaskForm = (props: WorkEntityDialogProps): string => {
         hasDue: props.state.values.due_at != null && props.state.values.due_at !== '',
         disabled: props.state.submitting === true })}
       <p class="work-entity-task-date-hint">Today and Tomorrow keep an existing time. Times use your device’s time zone.</p>
-      ${props.task_view?.entity.repeat_series ? '<p class="work-entity-task-date-hint">Edits apply to this occurrence.</p>' : ''}
+      ${fields.some(field => field.name === 'event_deadline_minutes') ? '<p class="work-entity-task-date-hint">For a deadline that follows the event, enter minutes and leave the fixed due date blank.</p>' : ''}
+      ${task?.event_deadline ? '<p class="work-entity-task-date-hint">Editing the due date sets a fixed deadline.</p>' : ''}
+      ${task?.repeat_series ? '<p class="work-entity-task-date-hint">Date edits apply to this occurrence.</p>' : ''}
     </div>
     ${repeat}
+    ${checklist ? renderTaskChecklistForm(props.state.values.checklist_steps,
+      !!task?.repeat_series && task.repeat_series.head_task_id === task.id, props.state.submitting === true,
+      props.state.errors.checklist_steps) : ''}
     ${details.some(field => !field.hidden) ? `<button type="button" class="work-entity-task-details-toggle"
       data-action="toggle-work-entity-task-details" aria-expanded="${detailsOpen}"${props.state.submitting ? ' disabled' : ''}>${detailsOpen ? 'Fewer details' : 'More details'}</button>` : ''}
     ${details.map(field => renderField(field.name === 'blocks_task' ? { ...field, label: 'Depends on' } : field, options)).join('')}

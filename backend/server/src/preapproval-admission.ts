@@ -5,6 +5,10 @@ import {
   cliPrincipalFromExecutionSource, readOwnerOperationOverride, recordsPrincipalFromExecutionSource,
   resolveCatalogOperationPolicy, resolveCliReachabilityPolicy, resolveSimpleFormOperationPolicy,
   resolveTrustCeiling, type CatalogOperationResolution, type ExecutionSource, type RecordsExecutionBinding,
+  // D-410 slice 2 — the tripwires, as the catalog gate reads them.
+  operationTermsOf, runNobodyWatches,
+  // D-410 slice 12e, its fourth part — and the terms that hold for this call.
+  termsForCall,
 } from '@recued/contracts';
 import { applyCatalogOverrideTightening, describeCatalogAuthority } from '@recued/engine';
 import type { ExecuteHandlerDeps } from './execute-handler.js';
@@ -87,11 +91,17 @@ export const createPreapprovalAdmission = (deps: PreapprovalAdmissionDeps) => (
       ingredient_id: call.slug, operation_id: call.manifest.operations?.[opKey]?.operation_id ?? opKey });
     // D-177 §N.15.7 — as the catalog gate resolves it: the owner's own chat runs an author's `never`.
     const authoredNever = honorsAuthoredNever(source) ? { honor_authored_never: true } : {};
+    // D-410 slice 2 — as the catalog gate resolves it: a standing tripwire asks every time in a run nobody watches.
+    // D-410 slice 12e, its fourth part — and by the terms that hold for this call (`termsForCall`), as the gate takes them.
+    const operationTerms = termsForCall(operationTermsOf(call.manifest, opKey), call.input.args);
+    const tripwire = { ...(runNobodyWatches(source) ? { unwatched: true } : {}),
+      ...(operationTerms !== undefined ? { operation_terms: operationTerms } : {}) };
     resolution = target.cli ? resolveCliReachabilityPolicy({ operations: call.manifest.operations ?? {}, operation_id: opKey,
       reachable: execution.cliReachabilityResolver?.(cliPrincipalFromExecutionSource(source), call.slug, opKey) ?? false,
-      ceiling, owner_override, default_policy: call.manifest.default_policy, ...authoredNever })
+      ceiling, owner_override, default_policy: call.manifest.default_policy, ...authoredNever, ...tripwire })
       : resolveCatalogOperationPolicy({ operations: call.manifest.operations ?? {}, operation_id: opKey,
-        profile, catalog_slug: call.slug, ceiling, owner_override, default_policy: call.manifest.default_policy, ...authoredNever });
+        profile, catalog_slug: call.slug, ceiling, owner_override, default_policy: call.manifest.default_policy, ...authoredNever,
+        ...tripwire });
     resolution = applyCatalogOverrideTightening({ actor: source.actor, contractScan: execution.contractScan }, resolution, call.slug);
   }
   return { verdict: resolution.verdict === 'deny' ? 'deny'

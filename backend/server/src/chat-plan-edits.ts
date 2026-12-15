@@ -22,12 +22,18 @@
  *  - **No standing trust.** An approval the owner had to change says the proposal was not
  *    right, so it is no evidence for a standing write rule (D-177 N.14's ruling).
  *
+ *  D-410 slice 4a — an AI automation's reply (`case.reply`): the owner may rewrite its `body`, the words the sender
+ *  reads, before it goes. Never empty, and no longer than a reply may be. Whom it answers is the case's, and stays.
+ *
  *  ⚠ The ask is answered just after the change is written. An answer from another channel
  *  landing in between runs the change too; both answers are the owner's. Two cards answering
  *  are one at a time (`createHeldPlanAskAnswerer`, audit 2026-11-01): this runs inside that
  *  step, so what it takes back is what it read, and a second card finds the ask answered. */
 
-import { RpcError, type ChatPlanProposal } from '@recued/contracts';
+import {
+  DISCORD_REPLY_MAX_CHARS, DISCORD_REPLY_TOO_LONG, AI_AUTOMATION_COMMENT_REPLY_MAX_CHARS, AI_AUTOMATION_COMMENT_REPLY_TOOL, COMMENT_REPLY_TOO_LONG,
+  AI_AUTOMATION_REPLY_BODY_MAX_CHARS, AI_AUTOMATION_REPLY_TOOL, RpcError, type ChatPlanProposal,
+} from '@recued/contracts';
 import { planApproval } from '@recued/gateway';
 import type { CheckpointStore } from '@recued/storage';
 
@@ -35,6 +41,9 @@ import { ownerClaim, type ClaimRecordLookups } from './memory-claim.js';
 
 const EDITABLE: Readonly<Record<string, readonly string[]>> = {
   'memory.write': ['claim', 'summary'],
+  [AI_AUTOMATION_REPLY_TOOL]: ['body'],
+  // The comment and its thread are set by the case. Only the reply can change.
+  [AI_AUTOMATION_COMMENT_REPLY_TOOL]: ['text'],
 };
 
 /** The arguments of a held call of `tool` the owner may change while approving it. */
@@ -86,7 +95,24 @@ export const readHeldPlanEdit = (
   }
   const args: Record<string, unknown> = { ...(plan.args as Record<string, unknown>) };
   const overrides: Record<string, unknown> = {};
-  // `memory.write`'s are the only arguments any tool takes a change to today.
+  // `memory.write`'s, and an AI automation reply's text.
+  if (Object.hasOwn(edited, 'body')) {
+    const body = typeof edited.body === 'string' ? edited.body.trim() : '';
+    if (body.length === 0) throw new RpcError('bad_request', 'Write the reply, or say no to sending it.', 400);
+    if (body.length > AI_AUTOMATION_REPLY_BODY_MAX_CHARS) {
+      throw new RpcError('bad_request', 'The reply is too long for an email; shorten it.', 400);
+    }
+    args.body = body;
+    overrides.body = body;
+  }
+  if (Object.hasOwn(edited, 'text')) {
+    const text = typeof edited.text === 'string' ? edited.text.trim() : '';
+    if (!text) throw new RpcError('bad_request', 'Write the reply, or say no to sending it.', 400);
+    if (args.discord_channel && text.length > DISCORD_REPLY_MAX_CHARS) throw new RpcError('bad_request', DISCORD_REPLY_TOO_LONG, 400);
+    if (text.length > AI_AUTOMATION_COMMENT_REPLY_MAX_CHARS) throw new RpcError('bad_request', COMMENT_REPLY_TOO_LONG, 400);
+    args.text = text;
+    overrides.text = text;
+  }
   if (Object.hasOwn(edited, 'summary')) {
     const summary = typeof edited.summary === 'string' ? edited.summary.trim() : '';
     if (summary.length === 0) throw new RpcError('bad_request', 'Write what to remember, or say no to saving it.', 400);

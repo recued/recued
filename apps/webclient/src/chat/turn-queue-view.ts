@@ -165,6 +165,7 @@ export const createChatQueueView = (conn: ChatQueueClient, changed: () => void,
         completed: 'Already answered', failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted by a restart', withdrawn: 'Withdrawn' };
       const preview = readRecordChatMessage(turn.message)?.question ?? turn.message;
       text.textContent = `${labels[turn.status]}: ${preview.slice(0, 160)}${preview.length > 160 ? '…' : ''}`;
+      if (turn.read_only === true) text.textContent += ' · Read only';
       if (turn.failure_reason === 'attachment_deleted') text.textContent += ' — required attachment permanently deleted';
       row.appendChild(text);
       if (turn.duplicate_count > 0) {

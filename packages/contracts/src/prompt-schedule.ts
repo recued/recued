@@ -1,3 +1,25 @@
+import type { ReminderEventReference, ReminderEventIssue } from './reminder.js';
+
+/** Run once after the verified end of this exact calendar event. */
+export interface CalendarFollowUpPromptAnchor {
+  event: ReminderEventReference;
+  minutes_after_end: number;
+}
+
+export type CalendarFollowUpPromptIssue = Exclude<ReminderEventIssue, 'event_started'>;
+
+export interface CalendarFollowUpPromptCreate extends CalendarFollowUpPromptAnchor {
+  creation_id: string;
+  title: string;
+  prompt: string;
+  time_zone: string;
+  notify_on_done?: boolean;
+}
+
+export type CalendarFollowUpPromptRequest =
+  | { action: 'list'; event: ReminderEventReference }
+  | (CalendarFollowUpPromptCreate & { action: 'create' });
+
 /** Read-only outcome of the latest occurrence, including work held after its chat turn ended. */
 export interface PromptScheduleRunOutcome {
   status: 'queued' | 'running' | 'cancelling' | 'finished' | 'needs_approval'
@@ -15,6 +37,10 @@ export interface PromptSchedule {
   title: string;
   prompt: string;
   mode: 'one_shot' | 'recurring';
+  /** A calendar follow-up uses the event's current end and the saved delay as its clock. */
+  calendar_follow_up?: CalendarFollowUpPromptAnchor;
+  calendar_issue?: CalendarFollowUpPromptIssue;
+  calendar_resume_available?: boolean;
   time_zone: string;
   run_at?: number;
   cron_expression?: string;

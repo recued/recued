@@ -79,4 +79,32 @@ describe('D-325 reminder point outbox', () => {
       expect(() => store.answer({ ...answer, outcome: 'not_needed' })).toThrow('different answer');
     } finally { db.close(); }
   });
+
+  it('D-410 slice 10 — takes the daily stream\'s other asks after its reminders, named as carried, and refuses an ask it '
+    + 'cannot place', () => {
+    const db = new Database(':memory:');
+    try {
+      const store = createOccurrenceReminderStore(db);
+      const notice = { ask_id: 'ask-notice', message: { title: 'Goes in 1 hour: Reply to an email', text: 'Reply.' },
+        options: [{ id: 'stop', label: 'Stop' }], handler: { kind: 'ai_automation.notify_first', payload: { hold_run_id: 'run-1' } } };
+      const carrying = (over: Partial<OccurrenceReminderPlan> = {}): OccurrenceReminderPlan => {
+        const base = plan('stream', 'on_day');
+        return { ...base, delivery: { ...base.delivery, asks: [...base.delivery.asks, notice] }, carried: ['ask-notice'], ...over };
+      };
+      // An ask that is no reminder's, not named as carried, is refused, as before; so is one named that it does not
+      // hold, a reminder's own named as carried, and one named twice. Nothing of a refused plan is kept.
+      expect(() => store.reserve(carrying({ carried: undefined }), 1000)).toThrow('one question per occurrence');
+      expect(() => store.reserve(carrying({ carried: ['ask-elsewhere'] }), 1000)).toThrow('one question per occurrence');
+      expect(() => store.reserve(carrying({ carried: ['ask-stream'] }), 1000)).toThrow('one question per occurrence');
+      expect(() => store.reserve(carrying({ carried: ['ask-notice', 'ask-notice'] }), 1000)).toThrow('one question per occurrence');
+      expect(store.pending()).toEqual([]);
+      expect(store.point('occurrence', 'on_day')).toBeNull();
+      // Named, and held: kept with the plan, so a restart that replays it knows it; the points are the reminders' alone.
+      store.reserve(carrying(), 1000);
+      expect(store.pending()[0]!.plan.carried).toEqual(['ask-notice']);
+      expect(store.pending()[0]!.plan.delivery.asks.map(ask => ask.ask_id)).toEqual(['ask-stream', 'ask-notice']);
+      expect(store.point('occurrence', 'on_day')).toEqual({ group_id: 'stream', ask_id: 'ask-stream' });
+      expect(store.occurrenceForAsk('ask-notice')).toBeNull();
+    } finally { db.close(); }
+  });
 });

@@ -72,6 +72,14 @@ export const createMailReaderNavigation = (deps: {
     busy: () => moving,
     owns: (slug: string, id: string) => current()?.slug === slug && visit!.ids.includes(id),
     select(id: string) { if (visit && current()) { const index = visit.ids.indexOf(id); if (index >= 0) visit.index = index; } },
+    rekey(slug: string, previousId: string, recordId: string) {
+      if (!visit || current()?.slug !== slug) return;
+      const index = visit.ids.indexOf(previousId);
+      if (index < 0) return;
+      visit.ids[index] = recordId;
+      if (visit.selectedInPane === previousId) visit.selectedInPane = recordId;
+      if (visit.focusedRow === previousId) visit.focusedRow = recordId;
+    },
     start(slug: string, id: string): void {
       reset();
       const view = deps.inbox.snapshot();

@@ -507,6 +507,7 @@ export interface WorkEntitySourceWriteExecutor {
      *  admission. NOT used for update/complete/delete (create-only admission). */
     execution_source?: ExecutionSource;
   }): WorkEntityVendorWritePrepareResult;
+  isTaskDispatchActive?(taskId: string): boolean;
   dispatch(
     prepared: WorkEntityVendorWritePrepared,
     target?: WorkEntityVendorWriteTarget,
@@ -920,6 +921,30 @@ const compareVendorState = (
 // local-only fields
 // ────────────────────────────────────────────────────────────────
 
+export const composeVerifiedTaskUpsert = (
+  declaration: KernelWorkEntitySourceDeclaration,
+  cur: Task,
+  projected: Extract<ProjectedWorkEntityUpsert, { kind: 'task' }>,
+): Extract<ProjectedWorkEntityUpsert, { kind: 'task' }> => {
+  const declared = new Set(Object.keys(declaration.projection.canonical));
+  const write: TaskWriteInput & { source_record_id: string } = { ...projected.write };
+  if (cur.body !== undefined) write.body = cur.body;
+  if (!declared.has('done')) write.done = cur.done;
+  if (!declared.has('completed_at') && cur.completed_at !== undefined) write.completed_at = cur.completed_at;
+  if (!declared.has('state') && cur.state !== undefined) write.state = cur.state;
+  if (!declared.has('progress') && cur.progress !== undefined) write.progress = cur.progress;
+  if (!declared.has('due_at') && cur.due_at !== undefined) write.due_at = cur.due_at;
+  if (!declared.has('priority') && cur.priority !== undefined) write.priority = cur.priority;
+  if (cur.assigned_contact_id !== undefined) write.assigned_contact_id = cur.assigned_contact_id;
+  if (cur.parent_calendar_event_id !== undefined) write.parent_calendar_event_id = cur.parent_calendar_event_id;
+  if (cur.linked_mail_thread_id !== undefined) write.linked_mail_thread_id = cur.linked_mail_thread_id;
+  if (cur.parent_project_id !== undefined) write.parent_project_id = cur.parent_project_id;
+  if (cur.blocks_task_ids !== undefined) write.blocks_task_ids = cur.blocks_task_ids;
+  write.sync_state = cur.sync_state;
+  write.conflict_policy = cur.conflict_policy;
+  return { kind: 'task', write };
+};
+
 /** Compose the post-write mirror upsert: the projected vendor write
  *  (canonical lanes + identity/version fields + extension blob) with
  *  the CURRENT row's local-only fields preserved. The sync cycle's
@@ -941,25 +966,8 @@ const composeVerifiedUpsert = (
 ): ProjectedWorkEntityUpsert => {
   const declared = new Set(Object.keys(declaration.projection.canonical));
   switch (projected.kind) {
-    case 'task': {
-      const cur = current as Task;
-      const write: TaskWriteInput & { source_record_id: string } = { ...projected.write };
-      if (cur.body !== undefined) write.body = cur.body;
-      if (!declared.has('done')) write.done = cur.done;
-      if (!declared.has('completed_at') && cur.completed_at !== undefined) write.completed_at = cur.completed_at;
-      if (!declared.has('state') && cur.state !== undefined) write.state = cur.state;
-      if (!declared.has('progress') && cur.progress !== undefined) write.progress = cur.progress;
-      if (!declared.has('due_at') && cur.due_at !== undefined) write.due_at = cur.due_at;
-      if (!declared.has('priority') && cur.priority !== undefined) write.priority = cur.priority;
-      if (cur.assigned_contact_id !== undefined) write.assigned_contact_id = cur.assigned_contact_id;
-      if (cur.parent_calendar_event_id !== undefined) write.parent_calendar_event_id = cur.parent_calendar_event_id;
-      if (cur.linked_mail_thread_id !== undefined) write.linked_mail_thread_id = cur.linked_mail_thread_id;
-      if (cur.parent_project_id !== undefined) write.parent_project_id = cur.parent_project_id;
-      if (cur.blocks_task_ids !== undefined) write.blocks_task_ids = cur.blocks_task_ids;
-      write.sync_state = cur.sync_state;
-      write.conflict_policy = cur.conflict_policy;
-      return { kind: 'task', write };
-    }
+    case 'task':
+      return composeVerifiedTaskUpsert(declaration, current as Task, projected);
     case 'note': {
       const cur = current as Note;
       const write: NoteWriteInput & { source_record_id: string } = { ...projected.write };
@@ -2779,7 +2787,7 @@ export const createWorkEntitySourceWriteExecutor = (
     return outcome;
   };
 
-  const dispatch: WorkEntitySourceWriteExecutor['dispatch'] = async (
+  const dispatchOnce: WorkEntitySourceWriteExecutor['dispatch'] = async (
     prepared,
     target,
   ) => {
@@ -2818,6 +2826,20 @@ export const createWorkEntitySourceWriteExecutor = (
     }
     await recordDeterministicOutcome(prepared, outcome, target?.local_id ?? '');
     return outcome;
+  };
+
+  // The title review can fold a saved task only after its provider dispatch settles.
+  const activeTodoistTaskDispatches = new Map<string, number>();
+  const dispatch: WorkEntitySourceWriteExecutor['dispatch'] = async (prepared, target) => {
+    const taskId = prepared.kind === 'task' && prepared.catalogSlug === 'todoist' ? target?.local_id : undefined;
+    if (taskId === undefined) return dispatchOnce(prepared, target);
+    activeTodoistTaskDispatches.set(taskId, (activeTodoistTaskDispatches.get(taskId) ?? 0) + 1);
+    try { return await dispatchOnce(prepared, target); }
+    finally {
+      const remaining = activeTodoistTaskDispatches.get(taskId)! - 1;
+      if (remaining) activeTodoistTaskDispatches.set(taskId, remaining);
+      else activeTodoistTaskDispatches.delete(taskId);
+    }
   };
 
   const resolveCreateDependencies: WorkEntitySourceWriteExecutor['resolveCreateDependencies'] =
@@ -2999,6 +3021,7 @@ export const createWorkEntitySourceWriteExecutor = (
   return {
     prepare,
     dispatch,
+    isTaskDispatchActive: taskId => activeTodoistTaskDispatches.has(taskId),
     prepareReadThrough,
     dispatchReadThrough,
     dispatchReadThroughCreate,

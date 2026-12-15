@@ -170,6 +170,63 @@ test('a notification opens its exact email and returns to the same reminder with
   } finally { f.dispose(); }
 });
 
+test('an interrupted reminder follow-up save leaves one task that opens the original email', async ({ page }) => {
+  const f = await installMailTaskFixture(page, { reminders: true, followUps: true });
+  try {
+    const words = 'Confirm the delivery date', title = 'Confirm delivery for Quote 2', due = '2026-11-20';
+    const reminderId = f.seedReminder(f.mailReference('personal', 'mail-2'), words, 'delivered');
+    const hash = reminderDetailLink(reminderId);
+    const url = `${HARNESS_URL}?journey=verification&server_profiles=multiple${hash}`;
+    await page.goto(url);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    const detail = page.locator('.reminders-detail');
+    const start = detail.getByRole('button', { name: 'Create follow-up task', exact: true });
+    await start.click();
+    const draft = detail.getByRole('form', { name: 'Follow-up task draft' });
+    const taskTitle = draft.getByRole('textbox', { name: 'Task title', exact: true });
+    await expect(taskTitle).toBeFocused();
+    await expect(taskTitle).toHaveValue(words);
+    await taskTitle.fill(title);
+    const dueDate = draft.getByLabel('Due date (optional)', { exact: true });
+    await expect(dueDate).toHaveValue('');
+    await dueDate.fill(due);
+    f.loseReminderReply('reminder.follow_up.create');
+    await draft.getByRole('button', { name: 'Save task', exact: true }).click();
+    await expect(draft.getByRole('alert')).toContainText('save reply was lost');
+    await expect(taskTitle).toHaveValue(title);
+    await expect(dueDate).toHaveValue(due);
+    expect(f.tasks()).toMatchObject([{ title, due_at: Date.parse(due) }]);
+
+    await draft.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.reload();
+    const openTask = detail.getByRole('button', { name: 'Open task', exact: true });
+    await openTask.click();
+    const task = page.locator('.work-entity-task-reader');
+    await expect(task).toContainText(title);
+    await expect(task).toContainText(words);
+    const source = task.locator('a[data-task-note-link][href="#data/mail/record/personal/mail-2"]');
+    await source.click();
+    await expect(email(page)).toContainText('The second email needs a separate follow-up.');
+    await expect(page).toHaveURL(/#data\/mail\/record\/personal\/mail-2$/);
+    await page.getByRole('button', { name: 'Back to task', exact: true }).click();
+    await expect(source).toBeFocused();
+    // The mailbox has the same slug and message IDs after being reconnected.
+    f.reenroll('personal');
+    await task.getByRole('button', { name: 'Preview linked email', exact: true }).click();
+    const preview = page.getByRole('dialog', { name: 'Linked record preview' });
+    await expect(preview.getByRole('alert')).toContainText('could not be loaded');
+    await preview.getByRole('button', { name: 'Close preview', exact: true }).click();
+    await source.press('Enter');
+    await expect(page.getByText(/removed or replaced/)).toBeVisible();
+    await expect(email(page)).toHaveCount(0);
+    await page.getByRole('button', { name: 'Back to task', exact: true }).click();
+    await task.getByRole('button', { name: 'Back to reminder', exact: true }).click();
+    await expect(openTask).toBeFocused();
+    await expect(start).toHaveCount(0);
+    expect(f.tasks()).toHaveLength(1);
+  } finally { f.dispose(); }
+});
+
 test('a desktop reminder switch retires an email lookup even when the original row is selected again', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 768 });
   const f = await installMailTaskFixture(page, { reminders: true });

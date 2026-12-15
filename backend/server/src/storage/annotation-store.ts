@@ -162,6 +162,8 @@ export interface CascadeResult {
 export interface AnnotationStore {
   annotate(input: AnnotateInput): Promise<Annotation>;
   link(input: LinkInput): Promise<Link>;
+  /** Write a link inside a transaction that also binds a file version. */
+  linkSync?(input: LinkInput): Link;
   /** Atomic recipe-link upsert on the semantic endpoint tuple. Optional so
    * lightweight test doubles and older adapters can fall back to link(). */
   upsertLink?(input: LinkInput): Promise<Link>;
@@ -194,6 +196,7 @@ export interface AnnotationStore {
   listLinks(filter: LinkFilter): Promise<Link[]>;
   deleteLinks(filter: LinkFilter): Promise<number>;
   deleteLink(id: string): Promise<boolean>;
+  deleteLinkSync?(id: string): boolean;
 
   /** Per-record convenience read. Returns the latest row per
    *  `(target_collection, target_id, key)` triple — last write wins. */
@@ -750,7 +753,7 @@ export const createAnnotationStore = (
     return out;
   };
 
-  const link = async (input: LinkInput): Promise<Link> => {
+  const linkSync = (input: LinkInput): Link => {
     assertValidLinkInput(input);
     const id = newId();
     const ts = now();
@@ -809,6 +812,8 @@ export const createAnnotationStore = (
     if (originContractId !== null) out.origin_contract_id = originContractId;
     return out;
   };
+  const deleteLinkSync = (id: string): boolean =>
+    db.prepare(`DELETE FROM ${LINK_TABLE} WHERE id = ?`).run(id).changes > 0;
 
   /** D-200 Slice 1 fold — recipe link creation was documented as idempotent,
    * but the handler's delete-then-insert sequence could interleave across two
@@ -1386,7 +1391,8 @@ export const createAnnotationStore = (
 
   return {
     annotate,
-    link,
+    link: async (input) => linkSync(input),
+    linkSync,
     upsertLink,
     evictStaleAnnotations,
     listAnnotations,
@@ -1419,10 +1425,8 @@ export const createAnnotationStore = (
       return rows.map(linkFromRow);
     },
     deleteLinks: async (filter) => deleteLinksByFilter(filter),
-    deleteLink: async (id) => {
-      const res = db.prepare(`DELETE FROM ${LINK_TABLE} WHERE id = ?`).run(id);
-      return res.changes > 0;
-    },
+    deleteLink: async (id) => deleteLinkSync(id),
+    deleteLinkSync,
     annotationsForRecord,
     latestAnnotationProvenance,
     outboundLinks,

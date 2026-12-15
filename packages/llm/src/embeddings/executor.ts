@@ -66,6 +66,8 @@ export interface EmbeddingsExecutorDeps {
   timeout_ms?: number;
   /** Callback to report token usage after each successful embeddings call. */
   onTokenUsage?: (usage: TokenUsage) => void;
+  /** Synchronous host admission immediately before the adapter is called. */
+  beforeDispatch?: () => void;
 }
 
 /** Execute a single embeddings ingredient call.
@@ -138,6 +140,7 @@ export const executeEmbedding = async (
       dimensions: dimensionsHint,
       timeout_ms: resolveLLMTimeoutMs(deps.timeout_ms),
     };
+    deps.beforeDispatch?.();
     deps.quota.registerRequest(source.id);
     const result = await adapter.embed(source.slot, { input: text }, options);
 

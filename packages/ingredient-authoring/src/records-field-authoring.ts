@@ -8,6 +8,7 @@ const fields = {
   field_path: { type: 'string', required: true, description: 'One fixed Records storage slot. Each slot can be assigned once per entity. Changing an installed row shape requires migration review.' },
   type: { type: 'string', required: true, description: 'The shared warehouse type required by this storage slot. Decimal and reference slots use string; date slots use datetime plus date granularity.' },
   optional: { type: 'boolean', description: 'Whether this stored field may be absent. The protected id mapped to pk is required.' },
+  owner_editable: { type: 'boolean', description: 'Allow the owner to review and set this stored string field on selected Records rows.' },
   source_operation: { type: 'string', description: 'The declared read operation that exposes this entity field.' },
   pii: { type: 'string', description: 'The field privacy class. Choose the sensitivity of the data explicitly.' },
   label: { type: 'string', description: 'Display name for this field. Changing a label redeclares its presentation rather than migrating storage.' },
@@ -26,6 +27,7 @@ export const recordsFieldChoices = (key: string, field: Partial<IngredientEntity
   if (key === 'references') return kind === 'ref' ? [...entities] : [];
   if (key === 'date_granularity') return kind === 'date' || kind === 'datetime' ? [kind] : [];
   if (key === 'optional') return kind === 'id' ? [false] : [true, false];
+  if (key === 'owner_editable') return kind === 'string' ? [true, false] : [false];
   if (key === 'pii') return [...ENTITY_FIELD_PRIVACY_KINDS];
   return [];
 };

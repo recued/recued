@@ -61,6 +61,10 @@ export const DISPATCH_ROLES = [
   // D-321 — where the owner set a cli catalog's program. Same shape of role:
   // raw owner-authored inventory, read by exact catalog slug before it runs.
   'owner_tool_path',
+  // D-410 ruling 16 — the owner's own checks for an op (§3.8). Raw owner-authored
+  // inventory, read by exact `(ingredient, operation)` prefix at the gate; never
+  // policy-merged.
+  'owner_op_checks',
   'grant_resolution',
   'approval_composition',
   'risk_override',
@@ -165,6 +169,8 @@ export const INVENTORY_DISPATCH_ROLES = [
   'owner_tool_version',
   // D-321 — one raw global location per cli catalog's program.
   'owner_tool_path',
+  // D-410 ruling 16 — the owner's own checks, one row each.
+  'owner_op_checks',
   // D-166 `contract_definition` returns the contract row (keyed by contract_id),
   // not a merged policy — its value_shape is therefore NOT policy-projected (the
   // projection-completeness ratchet exempts inventory-only scopes).
@@ -543,15 +549,49 @@ const VALUE_SHAPES: Readonly<Record<string, ValueShape>> = {
     required: [],
   },
   /** D-211 global owner replacements for one pack operation. `op_hash` is the
-   * server-stamped staleness anchor, not part of the effective pair. */
+   * server-stamped staleness anchor, not part of the effective pair. D-410 slice
+   * 1b adds `rank`, the owner's action rank for the op (1 to 5), which only an AI
+   * automation's grid reads: moving `risk` would change which checks run. */
   owner_operation_policy: {
-    fields: ['risk', 'approval', 'op_hash'],
+    fields: ['risk', 'approval', 'rank', 'rank_words', 'lift', 'lift_on', 'lift_terms_hash', 'lift_words', 'ask_advice', 'op_hash'],
     types: {
       risk: 'enum:read|write|admin|destructive?',
       approval: 'enum:never|ask|always?',
+      rank: 'number?',
+      // D-410 slice 9 — for a rank below Recued's proposal, what the owner was told it unlocks, stamped by the server.
+      rank_words: 'string?',
+      // D-410 slice 9 — the owner's lift (§3.4, 9), stamped with the terms it was chosen for and the words they confirmed.
+      lift: 'enum:known|vouched?',
+      lift_on: 'enum:evidence|owner_word?',
+      lift_terms_hash: 'string?',
+      lift_words: 'string?',
+      // D-410 ruling 19 — the AI's advice on each ask of the op, which the owner switched on (absent: off).
+      ask_advice: 'bool?',
       op_hash: 'string',
     },
     required: ['op_hash'],
+  },
+  /** D-410 ruling 16 — one check of the owner's own for an op (§3.8): the Recued
+   * checks it replaces, its source and matches (validated by `ownerCheckProblems`
+   * when written, read again by `ownerCheckOfRow`), and the server's stamps: the
+   * op's terms it was written for, and the warning the owner confirmed. */
+  owner_op_check_policy: {
+    fields: ['name', 'replaces', 'source', 'matches', 'evidence_id', 'each_read', 'ai_confirm', 'fallback', 'terms_hash', 'words'],
+    types: {
+      name: 'string',
+      replaces: 'string[]?',
+      source: 'json?',
+      matches: 'json?',
+      evidence_id: 'string?',
+      each_read: 'bool?',
+      // D-410 ruling 18 — the AI's second confirmation: `{ watch_for? }`.
+      ai_confirm: 'json?',
+      // D-410 ruling 21 — the check to try when this one finds nothing, by its id.
+      fallback: 'string?',
+      terms_hash: 'string',
+      words: 'string?',
+    },
+    required: ['name', 'terms_hash'],
   },
   /** D-321 — the owner's choice for one cli catalog's tool outside the versions
    * its pack was tested with. `version_hash` is the server-stamped staleness
@@ -1235,6 +1275,17 @@ const COMPOSITE_KEYS: Readonly<Record<string, CompositeKeySchema>> = {
     required: ['ingredient_id', 'operation_id'],
     value_shape: 'owner_operation_policy',
     applies_to: ['owner_operation_defaults'],
+    merge_precedence: 0,
+    merge_rule: 'override',
+    writeable_by: 'user',
+  },
+  owner_op_check: {
+    // D-410 ruling 16 — global to the owner, like `owner_operation`, and kept apart
+    // from its row, which every writer replaces whole: one row per check.
+    segments: ['ingredient_id', 'operation_id', 'check_id'],
+    required: ['ingredient_id', 'operation_id', 'check_id'],
+    value_shape: 'owner_op_check_policy',
+    applies_to: ['owner_op_checks'],
     merge_precedence: 0,
     merge_rule: 'override',
     writeable_by: 'user',

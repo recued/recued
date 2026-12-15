@@ -1,13 +1,33 @@
 /** Transport-only owner fixture. SQLite tests establish atomicity and authority. */
-import type { LocalChangeSetInspection, LocalChangeSetReview, LocalChangeSetDecision,
+import type { ExecutionGetResponse, LocalChangeSetInspection, LocalChangeSetReview, LocalChangeSetDecision,
   PreapprovalReview, PreapprovalInspection } from '@recued/contracts';
 
 export const ATOMIC_SOURCE = 'pap_33333333-3333-4333-8333-333333333333';
 export const ATOMIC_SET = 'lcs_11111111-1111-4111-8111-111111111111';
 export const ATOMIC_UNDO = 'lcs_22222222-2222-4222-8222-222222222222';
+export const RECORDS_RUN = 'run-records-undo';
+export const RECORDS_RUN_UNDO = 'lcs_44444444-4444-4444-8444-444444444444';
 export const localChangesDemoReply = (method: string, args: unknown): { result?: unknown; error?: { code: string; message: string } } | null => {
   const query = new URLSearchParams(location.search);
   if (!query.has('local_changes')) return null;
+  const fromRun = query.get('local_changes') === 'run';
+  if (fromRun && method === 'execution.get' && (args as { run_id?: string }).run_id === RECORDS_RUN) {
+    const now = Date.now();
+    const response: ExecutionGetResponse = { run: {
+      audit: { run_id: RECORDS_RUN, recipe_id: 'Update customer notes', recipe_hash: 'fixture',
+        started_at: now - 1000, finished_at: now, duration_ms: 1000, status: 'succeeded',
+        origin: { actor: 'user_self', label: 'user_self', channel: 'user' },
+        trigger_source: 'manual', instance_id: 'fixture', errors: [] },
+      approvals: { checkpoints: [] }, errors: [], links: [],
+      gateway: { policy_result: 'allowed', per_call_trace: ['a', 'b'].map((item, index) => ({
+        commit_id: 'commit-' + item, kind: 'action', ingredient: 'notes', tool: 'update', decision: 'allowed',
+        verdict: 'succeeded', dispatched_at: now - 100 + index, completed_at: now,
+        local_receipt: { kind: 'records', committed_at: now,
+          receipt_id: `lmr_50000000-0000-4000-8000-00000000000${index + 1}` },
+      })) },
+    } };
+    return { result: response };
+  }
   if (!method.startsWith('local_changes.') && !['preapproval.get','preapproval.review','preapproval.list'].includes(method)) return null;
   const now = Date.now(), key = 'recued-test-local-changes';
   const review: LocalChangeSetReview = { change_set_id: ATOMIC_SET,source_proposal_id: ATOMIC_SOURCE,undo_of: null,
@@ -39,7 +59,26 @@ export const localChangesDemoReply = (method: string, args: unknown): { result?:
         parent_member_id: null,op_id: member.op_id,label: member.label,status: 'available',action_ref: null,commit_id: null,run_id: null,status_message: null,reconciled_outcome: null })) };
     return { result: method === 'preapproval.get' ? item : { proposals: [item],next_cursor: null } };
   }
-  const input = args as { change_set_id?: string; decision?: LocalChangeSetDecision['decision'] };
+  const input = args as { change_set_id?: string; run_id?: string; decision?: LocalChangeSetDecision['decision'] };
+  if (fromRun && input.run_id === RECORDS_RUN) {
+    if (method === 'local_changes.run_undo_status') {
+      return { result: records[RECORDS_RUN_UNDO] ? { change_set_id: RECORDS_RUN_UNDO } : { available: true } };
+    }
+    if (method === 'local_changes.prepare_run_undo') {
+      const first = review.changes[0]!.resource_review;
+      const runReview: LocalChangeSetReview = { ...review, change_set_id: RECORDS_RUN_UNDO, source_proposal_id: null,
+        source_run_id: RECORDS_RUN, title: 'Undo Records updates from this run', requested_through: 'You',
+        changes: ['a', 'b'].map(item => ({
+          member_id: 'records_' + item, label: 'Restore note ' + item,
+          resource_review: { ...first, resources: [{ ...first.resources[0]!, key: item, label: 'Note ' + item,
+            before: { title: 'Reviewed note ' + item }, after: { title: 'Original note ' + item } }] },
+        })) };
+      records[RECORDS_RUN_UNDO] ??= { change_set_id: RECORDS_RUN_UNDO, source_proposal_id: null,
+        source_run_id: RECORDS_RUN, undo_of: null, status: 'pending', created_at: now, decided_at: null,
+        receipts: [], undo_available: false, undo_change_set_id: null, review: runReview };
+      save(); return { result: records[RECORDS_RUN_UNDO] };
+    }
+  }
   if (method === 'local_changes.prepare') {
     records[ATOMIC_SET] ??= { change_set_id: ATOMIC_SET,source_proposal_id: ATOMIC_SOURCE,undo_of: null,status: 'pending',created_at: now,
       decided_at: null,receipts: [],undo_available: false,undo_change_set_id: null,review };
@@ -69,8 +108,10 @@ export const localChangesDemoReply = (method: string, args: unknown): { result?:
     row.decided_at = now;
     if (row.status === 'completed') {
       row.receipts = [{ member_id: 'records_a',local_receipt: { receipt_id: row.undo_of ? 'lmr_40000000-0000-4000-8000-000000000001' : 'lmr_30000000-0000-4000-8000-000000000001',kind: 'records',committed_at: now } },
-        { member_id: 'calendar_a',local_receipt: { receipt_id: row.undo_of ? 'lmr_40000000-0000-4000-8000-000000000002' : 'lmr_30000000-0000-4000-8000-000000000002',kind: 'local_calendar',committed_at: now } }];
-      row.undo_available = !row.undo_of;
+        { member_id: row.source_run_id ? 'records_b' : 'calendar_a',local_receipt: {
+          receipt_id: row.undo_of ? 'lmr_40000000-0000-4000-8000-000000000002' : 'lmr_30000000-0000-4000-8000-000000000002',
+          kind: row.source_run_id ? 'records' : 'local_calendar',committed_at: now } }];
+      row.undo_available = !row.undo_of && !row.source_run_id;
       if (row.undo_of) { records[row.undo_of]!.undo_available = false; records[row.undo_of]!.undo_change_set_id = row.change_set_id; }
     }
     delete row.review; save();

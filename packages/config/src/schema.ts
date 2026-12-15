@@ -408,6 +408,17 @@ export const RUNTIME_SCHEMA = [
     min: 0,
     description: 'Days a paused run may wait for preflight approval before the staleness guard expires it (the prompt is withdrawn and the run fails with "approval was not granted in time"). An approval the user already gave is never expired. Set to 0 to keep paused runs waiting forever. This governs the DECISION only — the public /ask link is separately capped at 48h by a fixed constant (ASK_LANDING_LINK_TTL_MS), so 0 does not leave a forwardable bearer URL alive forever.',
   },
+  {
+    // D-410 ruling 23, step 23c (the owner, §20.8: "a day's quiet", which they can change). `WORKFLOW_QUIET_SETTING`.
+    key: 'workflows.quiet_after_hours',
+    section: 'Recipes',
+    label: 'A workflow with nothing happening is stalled after (hours)',
+    type: 'number',
+    default: 24,
+    min: 0,
+    max: 8760,
+    description: 'A record\'s workflow (a bill, a deal, an order) whose steps all went through while its record is still open goes to Needs you after this many hours with nothing moving or waiting. One a refusal, a failure or an approval nobody answered left goes there at once. 0 shows each at once.',
+  },
 
   // ─── Lifecycle + supervisor (D-105 Phase C) ──────────────────
   {

@@ -40,7 +40,7 @@ import type { EventBus } from '../events/bus.js';
 import { emitAutomationRule } from '../events/emit-sites.js';
 import { settleWithin, STOP_GRACE_MS } from '../lifecycle/settle-within.js';
 import type { EventTriggersStore, ParkTriggerEventInput } from './store.js';
-import type { BackfillStateLookup } from './backfill-state.js';
+import { triggerSourceReady, type BackfillStateLookup } from './backfill-state.js';
 import {
   createTriggerDispatchQueue,
   TRIGGER_QUEUE_PRODUCER_DEPTH,
@@ -53,7 +53,8 @@ import {
   decideAutomationFailure,
   type AutomationUnitRef,
 } from '../automation-failure-reporter.js';
-import { selectTriggerEvent, isTriggerRunOutcomeLoop } from '../automation-start-decisions.js';
+import { selectTriggerEvent, triggerEventRejection, isTriggerRunOutcomeLoop } from '../automation-start-decisions.js';
+import { reportTrace, traceSkip, type AutomationTrace, type TraceProgress } from './trace.js';
 import { triggerEventContext } from './event-context.js';
 import type { PreapprovalDriver } from '../preapproval-driver.js';
 import type { ReadGrantChecker } from '../read-grant-checker.js';
@@ -92,8 +93,9 @@ export interface TriggerDispatchRuntime {
  *  name its run (`run_id`), and a thrown failure carries it the same way, so
  *  `trigger_fired` can link a fire to its run for every outcome (D-315 §6.4). */
 export type TriggerRunOutcome =
-  | { skipped: true }
+  | { skipped: true; skip_reason?: 'dish_off' | 'rule_off' | 'not_admitted' }
   | { total_refusal: true; run_id?: string }
+  | { mail_paused: true; run_id?: string }
   | {
       run_id?: string;
       /** Paused for the owner's approval or a peer's answer. */
@@ -186,6 +188,8 @@ export interface EventTriggerDispatcherDeps {
   bus: WarehouseEventBus;
   store: EventTriggersStore;
   runtime: TriggerDispatchRuntime;
+  trace?: Pick<AutomationTrace, 'observe'>;
+  isDealPaused?: (triggerId: string, event: WarehouseEvent) => boolean;
   readGrantsForSubscriber?: (trigger: EventTrigger) => ReadGrantChecker | undefined;
   readContextForSubscriber?: (trigger: EventTrigger) => SituationReadContext | undefined;
   /** The bus only wakes this feed consumer; it never dispatches a revision twice. */
@@ -260,6 +264,11 @@ export interface EventTriggerDispatcherDeps {
    *  mailboxes, the conversation with the chat mailbox (an answer, or the Sent
    *  copy of a request)? It starts no recipe either. Absent ⇒ none is. */
   isChatConversationRecord?: (slug: string, record_id: string) => boolean;
+  /** D-410 slice 3 — one worker per thread (§7, §15.4): does this rule work this mail event? A thread an AI automation
+   *  holds starts only that automation's rules, and one no automation holds yet is claimed before any rule runs on it.
+   *  `false`: the rule stands down, and the automation logs it. Read per event, after the rule's own filter. Absent ⇒
+   *  every rule. */
+  threadWorker?: (trigger_id: string, event: WarehouseEvent) => boolean;
 }
 
 interface Subscription {
@@ -481,6 +490,7 @@ export const createEventTriggerDispatcher = (
     trigger: EventTrigger,
     event: WarehouseEvent,
     candidate?: object,
+    trace?: TraceProgress,
   ): Promise<void | 'not_run'> => {
     // D-124 Phase 2.2 — suppress trigger fan-out for events emitted
     // while the source adapter is still in initial-backfill drain.
@@ -489,7 +499,8 @@ export const createEventTriggerDispatcher = (
     // broadcast bridge see this event. We just don't run the user
     // recipe (and don't audit / count / clear errors) until the
     // adapter has flipped `collection_instances.backfill_complete`.
-    if (event.in_drain === true || (deps.backfillState && !deps.backfillState.isComplete(event.platform, event.slug))) {
+    if (!triggerSourceReady(event, deps.backfillState)) {
+      if (trace) reportTrace(trace, traceSkip('source_syncing'));
       return;
     }
     // Vault-locked gate: drop the fan-out silently while the vault is
@@ -502,7 +513,10 @@ export const createEventTriggerDispatcher = (
       // D-315 — except a mail fact's: it is its fact's one announcement (read
       // again, the fact never fires again), so nothing would deliver it
       // later. Queued before the vault sealed, it waits for it to open.
-      if (event.platform !== MAIL_FACT_EVENT_PLATFORM) return;
+      if (event.platform !== MAIL_FACT_EVENT_PLATFORM) {
+        if (trace) reportTrace(trace, traceSkip('vault_locked'));
+        return;
+      }
       await vaultOpen();
     }
     // D-179 P4 — direct self-loop guard: the run-outcome event of a
@@ -518,6 +532,10 @@ export const createEventTriggerDispatcher = (
     // Stopped, or the server draining: start nothing. The queue hands the
     // event back, and a mail fact's is parked for the next start.
     if (disposed || draining()) return 'not_run';
+    if (deps.isDealPaused?.(trigger.trigger_id, event)) {
+      if (trace) reportTrace(trace, traceSkip('deal_paused'));
+      return;
+    }
     const settled = await settle(trigger, event, () => deps.runtime.runRecipe({
       recipe_id: trigger.recipe_id,
       publisher_id: trigger.publisher_id,
@@ -526,8 +544,9 @@ export const createEventTriggerDispatcher = (
       trigger_id: trigger.trigger_id,
       subscriber_contract_id: trigger.read_contract_id ?? null,
       ...(candidate ? { candidate } : {}),
+      ...(trace ? { beforeRunStart: (run_id: string) => reportTrace(trace, { state: 'started', run_id }) } : {}),
       ...(event.origin === 'backfill' ? { origin: 'backfill' as const } : {}),
-    }));
+    }), trace);
     return settled === NOT_RUN ? 'not_run' : undefined;
   };
 
@@ -539,11 +558,21 @@ export const createEventTriggerDispatcher = (
     trigger: EventTrigger,
     event: WarehouseEvent,
     run: () => Promise<void | TriggerRunOutcome>,
+    trace?: TraceProgress,
   ): Promise<boolean | typeof NOT_RUN> => {
     try {
       const outcome = await run();
-      if (outcome !== undefined && 'skipped' in outcome) return true;
+      if (outcome !== undefined && 'skipped' in outcome) {
+        if (trace) reportTrace(trace, traceSkip(outcome.skip_reason ?? 'not_admitted'));
+        return true;
+      }
       const runId = outcome !== undefined && 'run_id' in outcome ? outcome.run_id : undefined;
+      if (trace) reportTrace(trace, runId === undefined ? traceSkip('dispatch_unconfirmed') : { state: 'started', run_id: runId });
+      if (outcome !== undefined && 'mail_paused' in outcome) {
+        deps.store.update(trigger.trigger_id, { last_fired_at: now() });
+        await logFired(trigger, event, runId, 'declined');
+        return true;
+      }
       // D-268 — a run that reported success and refused every item it attempted.
       // It is a failure for the counter's sake and NOT for the row's: the run
       // completed, so `last_error` stays null and the status is untouched. What
@@ -579,6 +608,11 @@ export const createEventTriggerDispatcher = (
       if (isRunRefusedForNow(err)) return NOT_RUN;
       const raw = (err as { code?: unknown } | null)?.code;
       const code = typeof raw === 'string' ? raw : undefined;
+      if (code === 'automation_deal_paused') {
+        if (trace) reportTrace(trace, traceSkip('deal_paused'));
+        return true;
+      }
+      if (trace) reportTrace(trace, traceSkip('start_failed'));
       const failedRunId = (err as { run_id?: unknown } | null)?.run_id;
       // A run the restart killed: the drain stops what is still running once
       // its grace is up. That is the server going away, not the trigger
@@ -628,7 +662,17 @@ export const createEventTriggerDispatcher = (
   const queue = createTriggerDispatchQueue({
     processEvent: onEvent,
     // What will not start — a stop's, or a run the draining server refused.
-    onUnstarted: parkEntries,
+    onUnstarted: entries => {
+      for (const entry of entries) {
+        if (entry.trace) reportTrace(entry.trace, traceSkip(deps.isPaused?.() ? 'paused' : 'stopped'));
+      }
+      parkEntries(entries);
+    },
+    onCoalesced: (previous, incoming) => {
+      // The combined input has its own lineage, independent of either change.
+      if (previous.trace) reportTrace(previous.trace, traceSkip('coalesced'));
+      if (incoming.trace) reportTrace(incoming.trace, traceSkip('coalesced'));
+    },
     onOverflow: ({ dropped_events, retained_keys, max_keys }) => {
       // First drop is immediately actionable; thereafter rate-limit the warning
       // so an event storm cannot turn the safety fence into a log flood.
@@ -756,23 +800,34 @@ export const createEventTriggerDispatcher = (
     // their next execution can arm them without an asynchronous rebuild gap.
     // Every callback still checks the live row and captures only eligible work.
     for (const subscribed of deps.getPreapprovalDriver ? deps.store.list() : deps.store.listEnabled()) {
-      const receive = (incoming: WarehouseEvent, parked_seq?: number): void => {
+      const receive = (incoming: WarehouseEvent, parked_seq?: number, live = false): void => {
         const driver = deps.getPreapprovalDriver?.();
         const trigger = deps.getPreapprovalDriver ? deps.store.get(subscribed.trigger_id) : subscribed;
         if (!trigger) return;
+        // Older installed copies of the document matcher also subscribe to every
+        // new file. A targeted upload already has a destination. Keep the event
+        // available to scanners and other file consumers.
+        if (trigger.recipe_id === 'match-dropped-document'
+          && incoming.platform === 'file' && incoming.slug === 'received'
+          && incoming.record?.document_request_upload === true) return;
         if (incoming.platform === 'situation' && (deps.situations || deps.onSituationDoorbell)) {
           if (deps.situations) void pumpSituation(trigger.trigger_id).catch(() => {});
           else deps.onSituationDoorbell?.(trigger.trigger_id);
           return;
         }
         const context = deps.readContextForSubscriber?.(trigger);
-      const event = projectProactiveEvent(incoming, context?.grants ?? deps.readGrantsForSubscriber?.(trigger), context);
-        if (deps.getPreapprovalDriver && !driver && !trigger.enabled) return;
+        const event = projectProactiveEvent(incoming, context?.grants ?? deps.readGrantsForSubscriber?.(trigger), context);
+        const trace = live ? deps.trace?.observe(trigger, incoming, event, () => triggerSourceReady(event, deps.backfillState)) : undefined;
+        if (deps.getPreapprovalDriver && !driver && !trigger.enabled) {
+          if (trace) reportTrace(trace, traceSkip('rule_off'));
+          return;
+        }
         // Match is already guaranteed by the bus; this extra check
         // is a defense-in-depth for the disable race (a subscription
         // from a prior rebuild firing during the tear-down window).
         if (!matchesPattern(trigger.pattern,
           eventPath(event.platform, event.slug, event.entity_type, event.event_kind))) {
+          if (trace) reportTrace(trace, traceSkip('event_pattern'));
           return;
         }
         // D-318 step 1 — a chat-only mailbox's mail is the conversation with
@@ -807,16 +862,30 @@ export const createEventTriggerDispatcher = (
         // D-315 ruling 44 — a mail fact's event goes through the filter even
         // for a row with none: a change of the time alone wakes only a row
         // that names it in `fields`.
-        if (!selectTriggerEvent(trigger, event)) return;
+        const rejection = triggerEventRejection(trigger, event);
+        if (rejection) {
+          if (trace) reportTrace(trace, { state: 'skipped', ...rejection });
+          return;
+        }
+        // The automation trace observes CRM deals only: where a mail rule stood down is the AI automation's log line.
+        if (event.platform === 'mail' && deps.threadWorker?.(trigger.trigger_id, incoming) === false) return;
+        if (deps.isDealPaused?.(trigger.trigger_id, incoming)) {
+          if (trace) reportTrace(trace, traceSkip('deal_paused'));
+          return;
+        }
         // D-124 Phase 2.3 — replaces fire-and-forget `void onEvent(...)`.
         // Same `(trigger_id, record_id)` serializes; rapid edits to the
         // same record coalesce at depth 2 (in-flight + tail) preserving
         // the original prev anchor across collapses.
         // Capture only after the same suppression/self-loop rules that govern
         // execution. An initial backfill is not a qualifying future event.
+        let candidate: object | undefined;
         if (driver) {
-          if (event.in_drain === true || (deps.backfillState && !deps.backfillState.isComplete(event.platform, event.slug))
-            || isTriggerRunOutcomeLoop(trigger, event, id => deps.store.get(id))) return;
+          if (!triggerSourceReady(event, deps.backfillState)) {
+            if (trace) reportTrace(trace, traceSkip('source_syncing'));
+            return;
+          }
+          if (isTriggerRunOutcomeLoop(trigger, event, id => deps.store.get(id))) return;
           // A sealed vault drops a fire as it arrives — but a mail fact's
           // event is its fact's one announcement (D-315: read again, the fact
           // never fires again), so it is held, in the order it came, and
@@ -829,13 +898,20 @@ export const createEventTriggerDispatcher = (
             });
             return;
           }
-          if (deps.isVaultUnlocked && !deps.isVaultUnlocked()) return;
-          const candidate = driver.captureTrigger(trigger, event);
-          if (!candidate) return;
-          queue.enqueue(trigger, event, candidate, parked_seq);
-        } else queue.enqueue(trigger, event, undefined, parked_seq);
+          if (deps.isVaultUnlocked && !deps.isVaultUnlocked()) {
+            if (trace) reportTrace(trace, traceSkip('vault_locked'));
+            return;
+          }
+          candidate = driver.captureTrigger(trigger, event) ?? undefined;
+          if (!candidate) {
+            if (trace) reportTrace(trace, traceSkip('not_admitted'));
+            return;
+          }
+        }
+        const accepted = queue.enqueue(trigger, event, candidate, parked_seq, trace);
+        if (trace) reportTrace(trace, accepted ? { state: 'queued' } : traceSkip('queue_full'));
       };
-      const fromBus = deps.bus.subscribe(subscribed.pattern, receive);
+      const fromBus = deps.bus.subscribe(subscribed.pattern, event => receive(event, undefined, true));
       const fromLate = late.subscribe(subscribed.pattern, receive);
       subscriptions.push({ trigger_id: subscribed.trigger_id, unsubscribe: () => { fromBus(); fromLate(); } });
       receivers.set(subscribed.trigger_id, receive);

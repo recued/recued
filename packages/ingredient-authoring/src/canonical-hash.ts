@@ -4,7 +4,7 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> => {
   return proto === Object.prototype || proto === null;
 };
 
-const canonicalize = (value: unknown): string => {
+export const canonicalize = (value: unknown): string => {
   if (value === undefined) {
     throw new TypeError('canonicalize: top-level undefined is invalid');
   }

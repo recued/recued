@@ -184,4 +184,9 @@ export interface ReceptionRecordOpenResult {
   readonly visitor_email: string | null;
   /** What the visitor answered, in the form's order. A question they left blank is left out. */
   readonly answers: ReadonlyArray<ReceptionRecordAnswer>;
+  readonly attachment?: {
+    readonly file_id: string;
+    readonly filename: string;
+    readonly selection_revision?: string;
+  };
 }

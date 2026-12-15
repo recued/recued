@@ -38,7 +38,25 @@ export interface ChatToolCallRecord {
   /** D-348 §7.8 — the change a standing permission let this call make without asking, kept with
    *  its receipt in the same transaction, so its line offers Undo. Absent on every other call. */
   local_receipt?: LocalMutationReceiptSummary;
+  /** D-410 ruling 22 — held for a colleague's yes, not the owner's: the owner's check that asked them, and, once its
+   *  wait ended, how (`withdrawn`: the owner stopped waiting). A `denied` or `expired` call with it was the
+   *  colleague's no or silence, never the owner's. Absent on every other call. */
+  colleague?: ChatToolCallColleague;
 }
+
+/** D-410 ruling 22 — the colleague a call waited for. */
+export interface ChatToolCallColleague {
+  /** The owner's check that asked them ("The boss's yes"). */
+  name: string;
+  answer?: 'yes' | 'no' | 'expired' | 'withdrawn';
+}
+
+const isChatToolCallColleague = (value: unknown): value is ChatToolCallColleague => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const colleague = value as Record<string, unknown>;
+  return typeof colleague.name === 'string' && colleague.name.length > 0
+    && (colleague.answer === undefined || ['yes', 'no', 'expired', 'withdrawn'].includes(colleague.answer as string));
+};
 
 export const isChatToolCallRecord = (value: unknown): value is ChatToolCallRecord => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -55,5 +73,6 @@ export const isChatToolCallRecord = (value: unknown): value is ChatToolCallRecor
     && (row.progress === undefined || isToolProgress(row.progress))
     && (row.denied === undefined || row.denied === true)
     && (row.expired === undefined || row.expired === true)
-    && (row.local_receipt === undefined || isLocalMutationReceiptSummary(row.local_receipt));
+    && (row.local_receipt === undefined || isLocalMutationReceiptSummary(row.local_receipt))
+    && (row.colleague === undefined || isChatToolCallColleague(row.colleague));
 };

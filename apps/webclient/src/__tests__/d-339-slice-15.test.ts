@@ -46,7 +46,8 @@ describe('D-339 slice 15 — a goal in the owner\'s words', () => {
     const facts = pursuitFacts(pursuit, 'line', progress());
     expect(facts.map(([label]) => label)).toEqual(['Goal', 'Target date']);
     expect(facts[0]).toEqual(['Goal', 'Weight 58.1 kg now · goal 57 kg · 1.1 kg to go', 'settings.goal']);
-    expect(pursuitFacts(pursuit, 'page', progress()).map(([label]) => label)).toEqual(['Goal', 'Target date']);
+    // Its page also says How often (2026-11-30).
+    expect(pursuitFacts(pursuit, 'page', progress()).map(([label]) => label)).toEqual(['Goal', 'Target date', 'How often']);
     // Its kept goal is not listed again among the Facts.
     expect(PURSUIT_FACTS.has('settings.goal')).toBe(true);
   });

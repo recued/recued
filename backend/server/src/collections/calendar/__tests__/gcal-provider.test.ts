@@ -18,7 +18,7 @@
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { CalendarAdapterError } from '@recued/contracts';
+import { CalendarAdapterError, calendarEventWeeklyRule } from '@recued/contracts';
 import type { HttpFetcher, OAuthAccountStore, OAuthProviderConfig } from '../../mail/oauth.js';
 import {
   canonicalizeGcalEvent,
@@ -1146,8 +1146,9 @@ describe('GcalProvider — startSync', () => {
 // ────────────────────────────────────────────────────────────────
 
 describe('GcalProvider — createEvent', () => {
-  it('verifies organizer and guest modification permission and sends conditional owner edits without replacing guests', async () => {
-    const current: GcalEvent = { id: 'event', etag: '"e1"', iCalUID: 'same-uid', summary: 'Planning',
+  it('checks organizer permission and addresses a conditional edit to the exact occurrence', async () => {
+    const id = 'weekly_20261030T160000Z';
+    const current: GcalEvent = { id, recurringEventId: 'weekly', etag: '"e1"', iCalUID: 'same-uid', summary: 'Planning',
       organizer: { email: 'owner@example.com', self: true }, attendees: [{ email: 'guest@example.com', responseStatus: 'accepted' }],
       start: { dateTime: '2026-10-30T16:00:00Z', timeZone: 'UTC' }, end: { dateTime: '2026-10-30T17:00:00Z', timeZone: 'UTC' } };
     let guardCalled = false;
@@ -1162,17 +1163,20 @@ describe('GcalProvider — createEvent', () => {
     };
     const provider = createGcalProvider({ slug: 'work', config: mkConfig(), accountStore: seedStore(), providerConfig, fetcher });
     cleanup.push(() => provider.close());
-    expect((await provider.readEventForEdit!('team', 'event')).editable_fields).toContain('description');
+    expect(await provider.readEventForEdit!('team', id)).toMatchObject({
+      payload: { event: { source_id: id, recurring_event_id: 'weekly' } },
+      editable_fields: expect.arrayContaining(['description']),
+    });
     current.organizer!.self = false;
-    expect((await provider.readEventForEdit!('team', 'event')).editable_fields).toEqual([]);
+    expect((await provider.readEventForEdit!('team', id)).editable_fields).toEqual([]);
     current.guestsCanModify = true;
-    expect((await provider.readEventForEdit!('team', 'event')).editable_fields).toContain('summary');
+    expect((await provider.readEventForEdit!('team', id)).editable_fields).toContain('summary');
     current.locked = true;
-    expect((await provider.readEventForEdit!('team', 'event')).editable_fields).toEqual([]);
+    expect((await provider.readEventForEdit!('team', id)).editable_fields).toEqual([]);
     current.locked = false;
-    await provider.updateEvent({ calendar_id: 'team', source_id: 'event', patch: { summary: 'Review' }, expected_etag: '"e1"',
+    await provider.updateEvent({ calendar_id: 'team', source_id: id, scope: 'this_instance', patch: { summary: 'Review' }, expected_etag: '"e1"',
       notify_attendees: true, before_send: () => { guardCalled = true; } });
-    expect(writes).toEqual([{ url: 'https://www.googleapis.com/calendar/v3/calendars/team/events/event?sendUpdates=all', etag: '"e1"', body: { summary: 'Review' } }]);
+    expect(writes).toEqual([{ url: `https://www.googleapis.com/calendar/v3/calendars/team/events/${id}?sendUpdates=all`, etag: '"e1"', body: { summary: 'Review' } }]);
   });
 
   it('offers only selected calendars with a writable access role', async () => {
@@ -1183,7 +1187,10 @@ describe('GcalProvider — createEvent', () => {
     const provider = createGcalProvider({ slug: 'work', config: mkConfig({ calendar_filter: ['work', 'shared', 'read', 'unknown'] }),
       accountStore: seedStore(), providerConfig, fetcher });
     cleanup.push(() => provider.close());
-    expect(await provider.listWritableCalendars!()).toEqual([{ calendar_id: 'work', name: 'Work', can_invite: true }, { calendar_id: 'shared', name: 'Shared', can_invite: true }]);
+    expect(await provider.listWritableCalendars!()).toEqual([
+      { calendar_id: 'work', name: 'Work', can_invite: true, can_repeat_weekly: true },
+      { calendar_id: 'shared', name: 'Shared', can_invite: true, can_repeat_weekly: true },
+    ]);
   });
 
   it('marks the primary calendar as the account\'s main one (D-336 spec §48)', async () => {
@@ -1194,8 +1201,8 @@ describe('GcalProvider — createEvent', () => {
     const provider = createGcalProvider({ slug: 'work', config: mkConfig(), accountStore: seedStore(), providerConfig, fetcher });
     cleanup.push(() => provider.close());
     expect(await provider.listWritableCalendars!()).toEqual([
-      { calendar_id: 'team', name: 'Team', can_invite: true },
-      { calendar_id: 'me@example.com', name: 'Me', can_invite: true, is_default: true },
+      { calendar_id: 'team', name: 'Team', can_invite: true, can_repeat_weekly: true },
+      { calendar_id: 'me@example.com', name: 'Me', can_invite: true, can_repeat_weekly: true, is_default: true },
     ]);
   });
 
@@ -1249,6 +1256,33 @@ describe('GcalProvider — createEvent', () => {
     const postCall = calls.find((c) => c.method === 'POST');
     expect(postCall?.url).toMatch(/\/events\?sendUpdates=all$/);
     expect(posted).toEqual([expect.objectContaining({ attendees: [{ email: 'guest@example.com', displayName: 'Guest', responseStatus: 'needsAction' }] })]);
+  });
+
+  it.each([
+    { allDay: false, start: '2026-10-25T16:00:00.000Z', end: '2026-10-25T17:00:00.000Z', until: '20261102T075959Z',
+      googleStart: { dateTime: '2026-10-25T16:00:00.000Z' }, googleEnd: { dateTime: '2026-10-25T17:00:00.000Z' } },
+    { allDay: true, start: '2026-10-25T00:00:00.000Z', end: '2026-10-27T00:00:00.000Z', until: '20261101',
+      googleStart: { date: '2026-10-25' }, googleEnd: { date: '2026-10-27' } },
+  ])('sends the event time zone and an inclusive weekly cutoff (all-day $allDay)', async row => {
+    const zone = 'America/Los_Angeles';
+    const posts: unknown[] = [];
+    const fetcher: HttpFetcher = async (_url, init) => {
+      expect(init?.method).toBe('POST');
+      const body = JSON.parse(init?.body ?? '{}');
+      posts.push(body);
+      return new Response(JSON.stringify({ ...body, id: 'series', iCalUID: 'series@example.test' }), { status: 200 });
+    };
+    const provider = createGcalProvider({ slug: 'work', config: mkConfig(), accountStore: seedStore(), providerConfig, fetcher });
+    cleanup.push(() => provider.close());
+    const event = { calendar_id: 'primary', summary: 'Weekly review', start_at: Date.parse(row.start), end_at: Date.parse(row.end),
+      timezone: zone, is_all_day: row.allDay, status: 'confirmed' as const };
+    const recurrence_rule = calendarEventWeeklyRule({ frequency: 'weekly', until_date: '2026-11-01' }, event);
+    const saved = await provider.createEvent('primary', { ...event, recurrence_rule });
+    expect(posts).toEqual([expect.objectContaining({
+      start: { ...row.googleStart, timeZone: zone }, end: { ...row.googleEnd, timeZone: zone },
+      recurrence: [`RRULE:FREQ=WEEKLY;UNTIL=${row.until}`],
+    })]);
+    expect(saved.event).toMatchObject({ source_id: 'series', start_at: event.start_at, end_at: event.end_at, recurrence_rule });
   });
 
   it("D-315 slice 7 — an event that keeps an emailed invite's UID is IMPORTED, with the UID", async () => {
@@ -1542,6 +1576,71 @@ describe('GcalProvider — deleteEvent', () => {
       .rejects.toThrow('does not allow deleting');
     expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
   });
+});
+
+it('cancels the organizer’s exact occurrence with its reviewed ETag and checks the sparse cancellation later', async () => {
+  const target = { calendar_id: 'owner@example.com', source_id: 'weekly_20261030T160000Z', series_id: 'weekly' };
+  const cancelled = { id: target.source_id, recurringEventId: target.series_id, status: 'cancelled',
+    originalStartTime: { dateTime: '2026-10-30T16:00:00Z' } } as const;
+  const current: GcalEvent = { id: target.source_id, recurringEventId: target.series_id, etag: '"reviewed"', status: 'confirmed',
+    organizer: { email: 'owner@example.com', self: true }, attendees: [{ email: 'guest@example.com' }],
+    start: { dateTime: '2026-10-30T16:00:00Z' }, end: { dateTime: '2026-10-30T17:00:00Z' } };
+  const writes: Array<{ url: string; etag?: string; body: unknown }> = [];
+  let guard = false, live: unknown = current;
+  const fetcher: HttpFetcher = async (url, init) => {
+    if (url.includes('/users/me/calendarList')) return mkJson(200, { items: [{ id: target.calendar_id, primary: true, accessRole: 'owner' }] });
+    if (url.endsWith('/weekly?fields=recurrence')) return mkJson(200, { recurrence: ['RRULE:FREQ=WEEKLY'] });
+    if (init?.method === 'PATCH') {
+      expect(guard).toBe(true);
+      writes.push({ url, etag: init.headers?.['If-Match'], body: JSON.parse(init.body as string) });
+      live = cancelled;
+    }
+    return mkJson(200, live);
+  };
+  const provider = createGcalProvider({ slug: 'work', config: mkConfig(), accountStore: seedStore(), providerConfig, fetcher });
+  cleanup.push(() => provider.close());
+  const review = () => provider.readEventForEdit!(target.calendar_id, target.source_id);
+  expect(await review()).toMatchObject({ can_cancel_occurrence: true, notify_attendees: true, payload: { etag: '"reviewed"' } });
+  current.organizer = { email: 'host@example.com', self: false };
+  current.guestsCanModify = true;
+  expect((await review()).editable_fields).toContain('summary');
+  expect((await review()).can_cancel_occurrence).toBeUndefined();
+  current.organizer = { email: 'owner@example.com', self: true };
+  current.privateCopy = true;
+  expect((await review()).can_cancel_occurrence).toBeUndefined();
+  delete current.privateCopy;
+  await provider.cancelOccurrence!({ ...target, expected_etag: '"reviewed"', notify_attendees: true, before_send: () => { guard = true; } });
+  expect(writes).toEqual([{
+    url: `https://www.googleapis.com/calendar/v3/calendars/owner%40example.com/events/${target.source_id}?sendUpdates=all`,
+    etag: '"reviewed"', body: { status: 'cancelled' },
+  }]);
+  expect(await provider.readOccurrenceForCancellation!(target)).toBeNull();
+  await expect(provider.readOccurrenceForCancellation!({ ...target, series_id: 'other-series' })).rejects.toThrow('different calendar occurrence');
+  expect(writes).toHaveLength(1);
+});
+
+it('grants a poll only on a one-off invitation with a complete guest list from the organizing Google account', async () => {
+  const event: GcalEvent = { id: 'poll-meeting', etag: '"current"', status: 'confirmed',
+    organizer: { email: 'owner@example.com', self: true },
+    attendees: [{ email: 'guest@example.com' }, { email: 'room@example.com', resource: true }],
+    start: { dateTime: '2026-10-30T16:00:00Z' }, end: { dateTime: '2026-10-30T17:00:00Z' } };
+  const fetcher: HttpFetcher = async url => url.includes('/users/me/calendarList')
+    ? mkJson(200, { items: [{ id: 'owner@example.com', primary: true, accessRole: 'owner' }] })
+    : mkJson(200, event);
+  const provider = createGcalProvider({ slug: 'work', config: mkConfig(), accountStore: seedStore(), providerConfig, fetcher });
+  cleanup.push(() => provider.close());
+  const review = () => provider.readEventForEdit!('owner@example.com', event.id);
+  expect(await review()).toMatchObject({ poll_guest_emails: ['guest@example.com'], notify_attendees: true });
+  event.attendeesOmitted = true;
+  expect((await review()).poll_guest_emails).toBeUndefined();
+  delete event.attendeesOmitted;
+  event.recurringEventId = 'weekly';
+  expect((await review()).poll_guest_emails).toBeUndefined();
+  delete event.recurringEventId;
+  event.organizer = { email: 'host@example.com', self: false };
+  event.guestsCanModify = true;
+  expect((await review()).editable_fields).toContain('start_at');
+  expect((await review()).poll_guest_emails).toBeUndefined();
 });
 
 describe('GcalProvider — rsvpEvent', () => {

@@ -38,13 +38,17 @@ import {
   type ChatPlanExecutionReceipt,
   type ChatPlanMade,
   type ChatPlanProposal,
+  type ChatPlanWithdrawal,
   type Checkpoint,
   type ExecutionSource,
   type RecuedServerSignature,
 } from '@recued/contracts';
 import {
+  HELD_BATCH_HOLD_OPTION_ID,
+  isHeldBatchAsk,
   isPreflightApprovalKind,
   PREFLIGHT_GATHERED_HANDLER_KIND,
+  PREFLIGHT_HANDLER_KIND,
   preflightAskHolds,
   type planApproval,
 } from '@recued/gateway';
@@ -61,6 +65,7 @@ import type { PreflightRunSettled } from './preflight-resumer.js';
 import type { ChatStore } from './storage/chat-store.js';
 import { declinedActionWords, withDeclinedAction } from './chat-rolling-brief.js';
 import type { HeldResultContinuation, HeldResultOutcome } from './chat-held-results.js';
+import { heldCallUnstopped } from './held-call-colleague.js';
 import type { GatedActionStore } from './gated-action-store.js';
 
 /** How long a settled write's reply waits for its turn's answer. */
@@ -124,9 +129,12 @@ const resumeRefusalReason = (code: unknown): ChatDispatchReason =>
 export interface HeldChatWritesDeps {
   readonly plans: Pick<
     planApproval.PlanApprovalStore,
-    'resolve' | 'markConsumed' | 'recordExecution' | 'findByHoldRun' | 'answerMessageId' | 'lapseHold'
+    'resolve' | 'markConsumed' | 'recordExecution' | 'findByHoldRun' | 'answerMessageId' | 'lapseHold' | 'goUnstopped'
   >;
   /** The note's read and write are optional: a store without them notes no declined write (`withDeclinedAction`). */
+  /** 2026-12-06 — the owner's time zone (the server's setting, `resolveServerTimeZone`), for the times a declined write's
+   *  line in the note carries (`declinedActionWords`). Absent, they read in UTC, named. */
+  readonly timeZone?: () => string | undefined;
   readonly chatStore: Pick<ChatStore, 'appendMessage'> & Partial<Pick<ChatStore, 'readSessionBrief' | 'writeSessionBrief'>>;
   readonly broadcast: ChatBroadcastEmitter;
   readonly signature: RecuedServerSignature;
@@ -136,6 +144,19 @@ export interface HeldChatWritesDeps {
   /** D-337 — continue the conversation with the write's outcome, as an AI app would. `true` once
    *  a continuation is queued; the fixed reply below is then not written. */
   readonly continueConversation?: (continuation: HeldResultContinuation) => Promise<boolean>;
+  /** D-410 slice 4a — told what became of each held write, whatever its conversation: run, refused by the owner,
+   *  expired unanswered, or failed (a run the server stopped in counts as failed). With the plan as it settled, its
+   *  `args_hash` the owner's edit's when it was edited. A replaced or withdrawn one is not told: its withdrawer knows. */
+  readonly observeSettlement?: (settled: HeldWriteSettlement) => void;
+}
+
+/** D-410 slice 4a — one held write, settled (`observeSettlement`). */
+export interface HeldWriteSettlement {
+  readonly plan: ChatPlanProposal;
+  readonly run_id: string;
+  readonly outcome: 'ran' | 'denied' | 'expired' | 'failed';
+  /** D-410 slice 10 — it went because nobody stopped it in its time (Notify first): no one's approval. */
+  readonly unstopped?: true;
 }
 
 export interface HeldChatWrites {
@@ -244,12 +265,22 @@ export const createHeldChatWrites = (deps: HeldChatWritesDeps): HeldChatWrites =
         outcome,
         ...(outcome === 'ran' || outcome === 'failed' ? { result: settled.result } : {}),
         ...(title !== undefined ? { title } : {}),
+        // D-410 slice 10 — nobody stopped it: its conversation is told so, never that it was approved.
+        ...(heldCallUnstopped(settled.result) ? { unstopped: true as const } : {}),
         called_at: plan.created_at,
         settled_at: settled.ts,
       }).catch(() => false);
       if (continued) return;
     }
     replyOnceAnswered(plan, reply, source);
+  };
+
+  const observe = (settlement: HeldWriteSettlement): void => {
+    try {
+      deps.observeSettlement?.(settlement);
+    } catch (error) {
+      console.error(`[chat] held write ${settlement.plan.plan_id}'s settlement was not observed`, error);
+    }
   };
 
   const settle = async (settled: PreflightRunSettled): Promise<boolean> => {
@@ -277,12 +308,18 @@ export const createHeldChatWrites = (deps: HeldChatWritesDeps): HeldChatWrites =
       } catch (error) {
         console.error(`[chat] held write expiry for plan ${plan.plan_id} was not recorded`, error);
       }
+      observe({ plan, run_id: settled.run_id, outcome: 'expired' });
       if (source !== undefined) {
         await continueOrReply(plan, settled, 'expired', title, source, heldWriteExpiredText(title));
       }
       return true;
     }
     const { outcome, detail } = mailChatRunOutcome(settled);
+    observe({
+      plan, run_id: settled.run_id,
+      outcome: outcome === 'succeeded' ? 'ran' : outcome === 'denied' ? 'denied' : 'failed',
+      ...(heldCallUnstopped(settled.result) ? { unstopped: true as const } : {}),
+    });
     try {
       if (outcome === 'denied') {
         const resolved = plan.status === 'proposed'
@@ -295,16 +332,21 @@ export const createHeldChatWrites = (deps: HeldChatWritesDeps): HeldChatWrites =
         // own try: the refusal above is already durable, and a note that cannot be updated is not a failed one.
         try {
           const stored = await deps.chatStore.readSessionBrief?.(plan.session_id);
-          const noted = stored === undefined || stored === null ? null : withDeclinedAction(stored, declinedActionWords(plan.tool, title, plan.args));
+          const noted = stored === undefined || stored === null ? null : withDeclinedAction(stored, declinedActionWords(plan.tool, title, plan.args, deps.timeZone?.()));
           if (noted !== null) await deps.chatStore.writeSessionBrief?.(plan.session_id, noted);
         } catch (error) {
           console.error(`[chat] the declined write for plan ${plan.plan_id} was not noted`, error);
         }
       } else {
-        const approved = plan.status === 'proposed'
-          ? await deps.plans.resolve(plan.plan_id, 'approved', at)
-          : plan;
-        if (approved !== undefined && approved.status !== plan.status) {
+        // D-410 slice 10 — one nobody stopped in its time went: approved because it ran, by no one (§3.6), and so
+        // stamped, its dispatch's approval included, so that its card never says the owner approved it.
+        const approved = heldCallUnstopped(settled.result) && deps.plans.goUnstopped !== undefined
+          ? await deps.plans.goUnstopped(plan.plan_id, settled.run_id, at)
+          : plan.status === 'proposed'
+            ? await deps.plans.resolve(plan.plan_id, 'approved', at)
+            : plan;
+        if (approved !== undefined
+          && (approved.status !== plan.status || approved.hold?.unstopped_at !== plan.hold?.unstopped_at)) {
           emit({ kind: 'chat.plan_resolved', session_id: plan.session_id, turn_id: plan.turn_id, plan: approved });
         }
         // Spent, then settled: a receipt records only the dispatch that consumed it.
@@ -405,10 +447,21 @@ const SECOND_ANSWERS = [TRIGGER_PREAPPROVAL_OPTION_ID, KIND_GRANT_OPTION_ID] as 
  *  on device A" and memory saved the agent's words. Now the second finds the ask answered.
  *  The holds answered here are kept (the newest `ANSWERED_KEPT`): an ask whose handler has
  *  finished leaves the unresolved list, and the second would otherwise read as one not
- *  raised yet ("not ready yet; try again"). */
+ *  raised yet ("not ready yet; try again").
+ *
+ *  D-410 slice 10, part 3 — a batch its AI automation held past its limits takes Release or Hold, never one call's yes
+ *  or no: a card of one of its calls holds it, so each call keeps an approval of its own (the owner's ruling, "Each
+ *  waits for you"), and then answers its own call's, with the change the card made, and no other call with it. */
 export const createHeldPlanAskAnswerer = (
   block: Pick<NotificationBlock, 'listUnresolvedAsks' | 'submitAnswer'>,
   holdExpired?: (run_id: string) => Promise<boolean>,
+  /** D-410 slice 10 — raise now the ask of a hold kept for a later approval (an AI automation's batch past its
+   *  limits): true once it is out. A card answered before its batch is asked about answers through its own ask. */
+  raiseKept?: (run_id: string) => Promise<boolean>,
+  /** D-410 slice 10 — a call held for its time whose time came and nobody stopped it: going, or gone. Its plan is
+   *  stamped only once its run settles, so until then a card's Stop would find no ask and cancel a card whose call runs:
+   *  the answer finds it closed instead, and the card says what went. */
+  goneUnstopped?: (run_id: string) => boolean,
 ) => {
   const answering = new Map<string, Promise<void>>();
   const answered = new Set<string>();
@@ -420,13 +473,23 @@ export const createHeldPlanAskAnswerer = (
   ): Promise<'answered' | 'closed' | 'ignored' | 'no_ask' | 'expired'> => {
     if (answered.has(run_id)) return 'closed';
     // Its own ask, or (D-177 §N.15.9) its round's one approval, which lists every hold it answers.
-    const ask = (await block.listUnresolvedAsks()).find((candidate) =>
+    const askOf = async () => (await block.listUnresolvedAsks()).find((candidate) =>
       isPreflightApprovalKind(candidate.handler_kind)
       && preflightAskHolds(candidate).some((hold) => hold.run_id === run_id));
+    let ask = await askOf();
+    if (ask === undefined && raiseKept !== undefined && await raiseKept(run_id).catch(() => false)) ask = await askOf();
     if (ask === undefined) {
+      if (goneUnstopped?.(run_id) === true) return 'closed';
       return holdExpired !== undefined && await holdExpired(run_id) ? 'expired' : 'no_ask';
     }
     if (ask.status !== 'open') return 'closed';
+    if (isHeldBatchAsk(ask)) {
+      await block.submitAnswer({ ask_id: ask.ask_id, option: HELD_BATCH_HOLD_OPTION_ID, via: 'ui' });
+      ask = (await block.listUnresolvedAsks()).find((candidate) => candidate.handler_kind === PREFLIGHT_HANDLER_KIND
+        && preflightAskHolds(candidate).some((hold) => hold.run_id === run_id));
+      if (ask === undefined) return 'no_ask';
+      if (ask.status !== 'open') return 'closed';
+    }
     // An approval of several takes no change to one of them; its card offers none.
     const gathered = ask.handler_kind === PREFLIGHT_GATHERED_HANDLER_KIND;
     if (gathered && opts?.edited === true) return 'ignored';
@@ -469,7 +532,8 @@ export const createHeldPlanAskAnswerer = (
 export const createHoldTier1Write = (
   getDeps: () => RawOpDispatchDeps | undefined,
 ): NonNullable<ChatOrchestratorDeps['holdTier1Write']> =>
-  async ({ tool, args, plan_id, run_id, session_id, turn_id, execution_source, contract_snapshot, value_labels, memory_conflicts, change_in_chat, defer_ask }) => {
+  async ({ tool, args, plan_id, run_id, session_id, turn_id, execution_source, contract_snapshot, value_labels, memory_conflicts, change_in_chat, defer_ask,
+    waits_for_its_time, held_details, ai_automation_rows, ai_automation_names }) => {
     const deps = getDeps();
     if (deps === undefined) return { held: false, reason: 'execute_deps_unavailable' };
     const outcome = await holdTier1Call(deps, {
@@ -485,6 +549,13 @@ export const createHoldTier1Write = (
       ...(memory_conflicts !== undefined ? { memoryConflicts: memory_conflicts } : {}),
       ...(change_in_chat !== undefined ? { changeInChat: change_in_chat } : {}),
       ...(defer_ask !== undefined ? { deferAsk: defer_ask } : {}),
+      // D-410 slice 10 — held for its time (Notify first): its keeper is its automation's, and its checkpoint says so.
+      ...(waits_for_its_time === true ? { waitsForItsTime: true as const } : {}),
+      // D-410 slice 4a, part 2 — an AI automation's ask: what its host wrote of the call, and why it asks.
+      ...(held_details !== undefined ? { hostDetails: held_details } : {}),
+      ...(ai_automation_rows !== undefined ? { aiAutomationRows: ai_automation_rows } : {}),
+      // D-410 slice 4b — and whose call it is, and the case it is in, by name.
+      ...(ai_automation_names !== undefined ? { aiAutomationNames: ai_automation_names } : {}),
     });
     if (outcome.kind !== 'held') {
       return { held: false, reason: outcome.kind === 'ask' ? 'approval_not_wired' : outcome.kind };
@@ -505,7 +576,8 @@ export const createHoldTier1Write = (
  *  the outcome either way, on a proposal already spent changing nothing. ⚠ Reviewed, the change
  *  is refused when its record changed since it was proposed, as a card's is. */
 export const createRunApprovedTier1Write = (deps: {
-  readonly plans: Pick<planApproval.PlanApprovalStore, 'findByHoldRun' | 'resolve' | 'consumeForDispatch' | 'runLocalMutation'>;
+  readonly plans: Pick<planApproval.PlanApprovalStore,
+    'findByHoldRun' | 'resolve' | 'consumeForDispatch' | 'runLocalMutation' | 'goUnstopped'>;
   readonly getResourceReview: () => ResourceReviewHooks | undefined;
   readonly broadcast: ChatBroadcastEmitter;
   readonly now?: () => number;
@@ -517,7 +589,10 @@ export const createRunApprovedTier1Write = (deps: {
     || reviewedLocalMutationKind(review) === null || deps.plans.runLocalMutation === undefined) return dispatch();
   const at = now();
   if (plan.status === 'proposed') {
-    const approved = await deps.plans.resolve(plan.plan_id, 'approved', at);
+    // D-410 slice 10 — going because nobody stopped it in its time: approved by no one, and stamped so.
+    const approved = call.unstopped === true && deps.plans.goUnstopped !== undefined
+      ? await deps.plans.goUnstopped(plan.plan_id, call.run_id, at)
+      : await deps.plans.resolve(plan.plan_id, 'approved', at);
     if (approved?.status === 'approved') {
       try {
         deps.broadcast.emit({ kind: 'chat.plan_resolved', session_id: plan.session_id, turn_id: plan.turn_id, plan: approved });
@@ -562,10 +637,66 @@ export const createHoldExpiredReader = (deps: {
   }
 };
 
+/** D-329 — a held write's card answers its hold's ask as the server wires it: the composition root and the composed
+ *  tests' server both build it here, so a composed test runs the server's own wiring, never a copy of it. Their server
+ *  had a copy until 2026-12-08, which lacked slice 10's `goneUnstopped`: its composed test ran the copy, not the root.
+ *  `automation`: the AI automation service, read at each answer, since it is composed after the chat. */
+export const createChatCardAnswerer = (
+  block: Pick<NotificationBlock, 'listUnresolvedAsks' | 'submitAnswer'>,
+  holds: Parameters<typeof createHoldExpiredReader>[0],
+  automation: () => {
+    readonly raiseKeptNow: (run_id: string) => Promise<boolean>;
+    readonly goneUnstopped: (run_id: string) => boolean;
+  } | undefined,
+): ReturnType<typeof createHeldPlanAskAnswerer> => createHeldPlanAskAnswerer(
+  block,
+  createHoldExpiredReader(holds),
+  // D-410 slice 10 — a call an AI automation keeps past its limits, answered on its card before its batch is asked
+  // about: its own ask goes out first.
+  (run_id) => automation()?.raiseKeptNow(run_id) ?? Promise.resolve(false),
+  // A call held for its time that is going, or went, nobody having stopped it: its card's answer finds it closed.
+  (run_id) => automation()?.goneUnstopped(run_id) ?? false,
+);
+
 /** D-343 (the owner, 2026-11-14: "a way for model to ... chat more about it tuning the content
  *  before settling") — what a withdrawn approval says beneath what it asked, where its message can
  *  still be changed (Telegram, Slack). */
 export const HELD_WRITE_REPLACED_NOTE = 'Replaced by a newer version.';
+
+/** D-410 slice 4a — what an ask an AI automation withdrew says beneath what it asked, by why (§7; ruling 15). */
+export const HELD_WRITE_WITHDRAWN_NOTES: Readonly<Record<ChatPlanWithdrawal, string>> = {
+  owner_answered: 'Withdrawn: you answered in the thread yourself.',
+  taken_over: 'Withdrawn: you took the case over.',
+  newer_message: 'Withdrawn: the customer wrote again before it went.',
+};
+const WITHDRAWN_STATUS: Readonly<Record<ChatPlanWithdrawal, string>> = {
+  owner_answered: 'Withdrawn before it was answered: the owner answered in the thread; nothing ran.',
+  taken_over: 'Withdrawn before it was answered: the owner took the case over; nothing ran.',
+  newer_message: 'Withdrawn before it was answered: the customer wrote again; nothing ran.',
+};
+
+/** Cancel a single write's ask first. A click that already won owns the outcome. A pack approval
+ *  has its own receipt and checkpoint even when the original Chat plan has already been answered. */
+export const cancelHeldWrite = async (
+  deps: { readonly block: Pick<NotificationBlock, 'cancelAsk'>; readonly gatedActionStore: Pick<GatedActionStore, 'getBySubject' | 'finish'> },
+  run_id: string, ask_id: string | undefined, withdrawn?: ChatPlanWithdrawal,
+): Promise<boolean> => {
+  if (ask_id !== undefined) {
+    const note = withdrawn !== undefined ? HELD_WRITE_WITHDRAWN_NOTES[withdrawn] : HELD_WRITE_REPLACED_NOTE;
+    if (await deps.block.cancelAsk(ask_id, { note }) !== 'cancelled') return false;
+  }
+  const action = await deps.gatedActionStore.getBySubject(run_id, 'raw_op');
+  if (action !== null && !isGatedActionTerminal(action.status)) {
+    await deps.gatedActionStore.finish(action.action_ref, {
+      status: 'cancelled',
+      status_message: withdrawn !== undefined
+        ? WITHDRAWN_STATUS[withdrawn] : 'A newer version replaced it before it was answered; nothing ran.',
+      result: withdrawn !== undefined ? { code: 'WITHDRAWN', withdrawn } : { code: 'REPLACED', replaced: true },
+      observed: { items: 1, succeeded: 0, failed: 0 },
+    });
+  }
+  return true;
+};
 
 /** D-343 — withdraw a held write a newer version of the same call replaced before it was answered:
  *  its ask closed everywhere with `HELD_WRITE_REPLACED_NOTE`, its receipt cancelled (so an approval
@@ -573,7 +704,10 @@ export const HELD_WRITE_REPLACED_NOTE = 'Replaced by a newer version.';
  *  `hold.replaced_at`, its checkpoint gone. As an expiry is, in that order, and never a refusal:
  *  no continuation, no fixed reply, no write rule or chain counts it as a no.
  *  `'raced'` when an answer got there first (it settles as answered), or when its ask is a round's
- *  one approval of several writes, which this one cannot take back alone. */
+ *  one approval of several writes, which this one cannot take back alone.
+ *
+ *  D-410 slice 4a — an AI automation withdraws the same way, giving why (`withdrawn`): its ask's note and the
+ *  plan's `hold.withdrawn` say so in place of "replaced". */
 export const createHeldWriteWithdrawal = (deps: {
   readonly block: Pick<NotificationBlock, 'listUnresolvedAsks' | 'cancelAsk'>;
   readonly checkpointStore: Pick<CheckpointStore, 'listByRun' | 'delete'>;
@@ -581,25 +715,14 @@ export const createHeldWriteWithdrawal = (deps: {
   readonly plans: Pick<planApproval.PlanApprovalStore, 'replaceHold'>;
   readonly emit?: ChatBroadcastEmitter['emit'];
   readonly now?: () => number;
-}) => async (plan: ChatPlanProposal): Promise<'withdrawn' | 'raced'> => {
+}) => async (plan: ChatPlanProposal, withdrawn?: ChatPlanWithdrawal): Promise<'withdrawn' | 'raced'> => {
   const run_id = plan.hold?.run_id;
   if (run_id === undefined || plan.status !== 'proposed' || plan.hold?.group !== undefined) return 'raced';
   const ask = (await deps.block.listUnresolvedAsks()).find((candidate) =>
     isPreflightApprovalKind(candidate.handler_kind) && preflightAskHolds(candidate).some((hold) => hold.run_id === run_id));
-  if (ask !== undefined) {
-    if (ask.status !== 'open' || preflightAskHolds(ask).length > 1) return 'raced';
-    if (await deps.block.cancelAsk(ask.ask_id, { note: HELD_WRITE_REPLACED_NOTE }) !== 'cancelled') return 'raced';
-  }
-  const action = await deps.gatedActionStore.getBySubject(run_id, 'raw_op');
-  if (action !== null && !isGatedActionTerminal(action.status)) {
-    await deps.gatedActionStore.finish(action.action_ref, {
-      status: 'cancelled',
-      status_message: 'A newer version replaced it before it was answered; nothing ran.',
-      result: { code: 'REPLACED', replaced: true },
-      observed: { items: 1, succeeded: 0, failed: 0 },
-    });
-  }
-  const replaced = await deps.plans.replaceHold?.(plan.plan_id, run_id, (deps.now ?? Date.now)());
+  if (ask !== undefined && (ask.status !== 'open' || preflightAskHolds(ask).length > 1)) return 'raced';
+  if (!await cancelHeldWrite(deps, run_id, ask?.ask_id, withdrawn)) return 'raced';
+  const replaced = await deps.plans.replaceHold?.(plan.plan_id, run_id, (deps.now ?? Date.now)(), withdrawn);
   if (replaced !== undefined && replaced.status !== plan.status) {
     try { deps.emit?.({ kind: 'chat.plan_resolved', session_id: plan.session_id, turn_id: plan.turn_id, plan: replaced }); }
     catch { /* observability only */ }

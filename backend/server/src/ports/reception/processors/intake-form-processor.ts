@@ -52,6 +52,7 @@ import {
   RECUED_BUILTIN_SOURCE_ID,
   TASK_TITLE_MAX,
   intakeFormChoiceText,
+  intakeRequestedItemLabels,
   type IntakeFormConfig,
   type SourceTopTierKind,
 } from '@recued/contracts';
@@ -62,7 +63,7 @@ import type {
   ReceptionSubmissionProcessor,
 } from '../reception-drain.js';
 import { openFormSubmissionField } from '../form-pii.js';
-import { parseIntakeFormConfig } from '../transformations/intake-form.js';
+import { parseIntakeFormConfig, type IntakeFormReviewSnapshot } from '../transformations/intake-form.js';
 import type { PublicEndpointRegistryStore } from '../../../storage/public-endpoint-registry-store.js';
 import type { FormSubmissionStore } from '../../../storage/reception-form-store.js';
 import type { WorkEntityStore } from '../../../storage/work-entity-store.js';
@@ -135,13 +136,12 @@ interface DecodedSubmission {
   readonly fields: Readonly<Record<string, unknown>>;
 }
 
-/** Project the submission into the held-operation shape. Entity targets obey
- * the configured body/metadata mappings. A LOG-ONLY submission (no `target_kind`
- * — D-210 WS2) has no entity mapping, so its review body automatically includes
- * every visible, non-honeypot field; otherwise the owner would have nothing to
- * inspect before accepting it. Visitor email remains separately sealed. */
+type IntakeFormReviewConfig = IntakeFormReviewSnapshot & Pick<IntakeFormConfig, 'form_definition'>;
+
+/** Build review content from the destination's mapped fields. Form response
+ * reviews include every active answer. Visitor email remains sealed. */
 const buildEntityShape = (
-  config: IntakeFormConfig,
+  config: IntakeFormReviewConfig,
   decoded: DecodedSubmission,
   provenance: { submission_id: string; endpoint_id: string },
 ): { title: string; body: string; metadata: Record<string, unknown> } => {
@@ -158,6 +158,7 @@ const buildEntityShape = (
   const valueOf = (name: string): string => {
     const raw = decoded.fields[name];
     const field = fieldByName.get(name);
+    if (field?.type === 'requested_items') return intakeRequestedItemLabels(raw).join(', ');
     return field?.type === 'enum' && typeof raw === 'string'
       ? intakeFormChoiceText(field, raw)
       : asText(raw);
@@ -292,7 +293,7 @@ const topTierKindForTarget = (
  *  add" and "this cannot be built" are different answers and only one of them
  *  is safe to proceed on. */
 const resolveDestinationSlots = (
-  config: IntakeFormConfig,
+  config: IntakeFormReviewConfig,
   fields: Record<string, unknown>,
 ): Record<string, unknown> | null => {
   const rule = config.submission_processing_rule;
@@ -420,16 +421,9 @@ export const createIntakeFormSubmissionProcessor = (
       });
       budget -= pending.length;
 
-      const config = parseIntakeFormConfig(endpoint.metadata);
+      let legacyConfig: IntakeFormConfig | null | undefined;
 
       for (const row of pending) {
-        // A corrupt/unparseable config can never materialize — fail the
-        // row (retained for review) rather than retry forever.
-        if (!config) {
-          deps.submissionStore.markProcessed({ submission_id: row.submission_id, outcome: 'failed' });
-          failed += 1;
-          continue;
-        }
         // D-210 §3 — a paired row may not fall through to the DEFAULT review funnel: the
         // submit path already ran the owner's recipe through the gated runner. The one
         // exception is D-200's dying paid deferral. The rule (and why the payment admitter
@@ -464,7 +458,21 @@ export const createIntakeFormSubmissionProcessor = (
           const parsed = JSON.parse(blobJson) as {
             visitor_email?: unknown;
             fields?: unknown;
+            review?: IntakeFormReviewSnapshot;
           };
+          // Older rows carry no review snapshot. Their live default still applies.
+          // New rows have an effective rule sealed to the submission and the exact
+          // definition used to collect its answers.
+          if (parsed.review === undefined && legacyConfig === undefined) {
+            legacyConfig = parseIntakeFormConfig(endpoint.metadata);
+          }
+          const config = parsed.review === undefined
+            ? legacyConfig
+            : {
+                ...parsed.review,
+                form_definition: row.metadata.definition_snapshot as IntakeFormConfig['form_definition'],
+              };
+          if (!config) throw new Error('No intake form review config for the submission');
           const decoded: DecodedSubmission = {
             ...(typeof parsed.visitor_email === 'string'
               ? { visitor_email: parsed.visitor_email }

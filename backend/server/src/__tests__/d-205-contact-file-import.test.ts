@@ -395,6 +395,73 @@ describe('D-205 #5c — apply', () => {
     expect(store.get('bob@x.test')?.company).toBe('Acme Corporation'); // …Bob untouched
   });
 
+  const transactionalDeps = () => ({
+    ...deps(),
+    transaction: <T>(work: () => T): T => db.transaction(work).immediate(),
+  });
+  const selectUpdates = (plan: ReturnType<typeof planContactFileImport>, selected = plan.changes) => ({
+    review_revision: plan.review_revision!,
+    selected: selected.map(({ line, revision }) => ({ line, revision: revision! })),
+  });
+
+  it('imports new contacts and writes the reviewed values of the selected contact only', () => {
+    const bob = store.upsertManual({ email: 'bob@x.test', name: 'Bob', phone: '+15550100' });
+    const company = (value: string, at: number) => {
+      store.upsertContactAttribute({ contact_id: bob.contact_id!, kind: 'org', value, source: 'vendor_meta',
+        source_id: 'hubspot.work.contact', as_of: at });
+      store.materializeContactProjection(bob.contact_id!, at);
+    };
+    company('Acme', 1000);
+    store.upsertManual({ email: 'dee@x.test', name: 'Dee', phone: '+15550101' });
+    const file = ['Name,Email,Phone,Company', 'Bob,bob@x.test,+15550102,Acme', 'Dee,dee@x.test,+15550103,',
+      'New,new@x.test,,'].join('\n');
+    const d = transactionalDeps();
+    const plan = planContactFileImport(d, file);
+    expect(plan.changes).toHaveLength(2);
+    expect(plan.changes[0]?.email).toBe(bob.email);
+    expect(applyContactFileImport(d, file, selectUpdates(plan, plan.changes.slice(0, 1))))
+      .toMatchObject({ added: 1, changed: 1, skipped: 1, failures: [] });
+    expect(store.get(bob.email)?.phone).toBe('+15550102');
+    expect(store.get('dee@x.test')?.phone).toBe('+15550101');
+    expect(store.get('new@x.test')?.name).toBe('New');
+    company('Acme International', 6000);
+    expect(store.get(bob.email)?.company).toBe('Acme International');
+  });
+
+  it('requires a fresh review after a selected contact changes or merges before saving', () => {
+    const bob = store.upsertManual({ email: 'bob@x.test', name: 'Bob', company: 'Original Co' });
+    const dee = store.upsertManual({ email: 'dee@x.test', name: 'Dee', company: 'Dee Co' });
+    const file = ['Name,Email,Company', 'New,new@x.test,New Co', 'Bob,bob@x.test,Updated', 'Dee,dee@x.test,Other'].join('\n');
+    const d = transactionalDeps();
+    const plan = planContactFileImport(d, file);
+    store.upsertManual({ email: dee.email, company: 'Owner Edit' });
+    expect(() => applyContactFileImport(d, file, selectUpdates(plan))).toThrow(/line 4 changed/i);
+    expect(store.get('new@x.test')).toBeNull();
+    expect(store.get(bob.email)?.company).toBe('Original Co');
+    expect(store.get(dee.email)?.company).toBe('Owner Edit');
+
+    const latest = planContactFileImport(d, file);
+    expect(latest.changes[0]?.revision).toBe(plan.changes[0]?.revision);
+    store.setMergedInto([store.get(dee.email)!], bob.email, 6000);
+    const afterMerge = store.list();
+    expect(() => applyContactFileImport(d, file, selectUpdates(latest))).toThrow(/contact matches changed/i);
+    expect(store.get('new@x.test')).toBeNull();
+    expect(store.list()).toEqual(afterMerge);
+  });
+
+  it('rolls back a selective import when two approved rows give the same contact conflicting values', () => {
+    const bob = store.upsertManual({ email: 'bob@x.test', name: 'Bob', company: 'Original Co' });
+    const file = ['Name,Email,Company', 'New,new@x.test,New Co', 'Bob,bob@x.test,One Co', 'Bob,bob@x.test,Other Co'].join('\n');
+    const d = transactionalDeps();
+    const plan = planContactFileImport(d, file);
+    expect(() => applyContactFileImport(d, file, selectUpdates(plan))).toThrow(/line 4 conflicts/i);
+    expect(store.get(bob.email)?.company).toBe('Original Co');
+    expect(store.get('new@x.test')).toBeNull();
+    expect(applyContactFileImport(d, file, selectUpdates(plan, plan.changes.slice(1))))
+      .toMatchObject({ added: 1, changed: 1, skipped: 1, failures: [] });
+    expect(store.get(bob.email)?.company).toBe('Other Co');
+  });
+
   it('🔑 RE-UPLOAD is MODIFY — the manual contribution is REPLACED, never accumulated', () => {
     // The whole reason this works: `CONTACT_SOURCE_ID_MANUAL` is a SINGLETON ("there
     // is exactly one of the user"), and contributions upsert on

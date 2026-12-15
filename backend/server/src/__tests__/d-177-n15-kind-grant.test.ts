@@ -85,6 +85,8 @@ const fixture = (opts: {
   rounds?: readonly AIOutput[];
   /** Where an approval goes, as its ask's record reads (D-329). */
   channels?: readonly string[];
+  /** The registry's `checkBeforeAsking`: what a call's own arguments refuse it for (D-329). */
+  check?: (name: string, args: unknown) => ChatDispatchResult | null;
 } = {}) => {
   let clock = NOW;
   const now = () => clock;
@@ -104,6 +106,7 @@ const fixture = (opts: {
       calls.push({ name, args, ctx });
       return { ok: true, result: { created: true } };
     },
+    ...(opts.check !== undefined ? { checkBeforeAsking: async (name: string, args: unknown) => opts.check!(name, args) } : {}),
     subscribeRefresh: () => () => undefined,
   };
   const rows = new Map<string, Checkpoint>();
@@ -220,7 +223,7 @@ const fixture = (opts: {
     (await plans.listForSession!(session_id)).filter((record) => record.plan.turn_id === turn_id).map((record) => record.plan);
   return {
     calls, dispatch, open, answer, rows, definitions, kindGrants, activities, rpcDeps, planOf, plansOf, broadcasts,
-    orchestrator, events, packets,
+    orchestrator, events, packets, chatStore,
     tick: (ms: number) => { clock += ms; }, turn: () => `turn-${String(turns)}`,
   };
 };
@@ -565,8 +568,71 @@ describe('D-177 §N.15.9 (1c-b) — in a whole turn of the owner\'s chat', () =>
     const asks = await f.open();
     expect(asks.map((ask) => ask.handler_kind)).toEqual(['gateway.preflight.gathered']);
     expect(f.calls).toHaveLength(0);
-    // Each of the three, held, in the model's next round, and where its one approval went.
-    expect(f.packets[1]!.split('awaiting_approval').length - 1).toBe(3);
-    expect(f.packets[1]!.split('also goes to the user on Slack').length - 1).toBe(3);
+    // Each of the three, held, as the model reads them in the turn the approval's outcome starts, and where its one
+    // approval went. (D-347, 2026-12-05: a turn that ends waiting on the owner folds nothing; what it holds rides there
+    // raw. This read the closing fold's prompt, which no longer runs.)
+    const carried = await f.chatStore.readSessionCarry!('chat-a') ?? '';
+    expect(carried.split('awaiting_approval').length - 1).toBe(3);
+    expect(carried.split('also goes to the user on Slack').length - 1).toBe(3);
+  });
+});
+
+describe("2026-12-12 (D-342 §67) — a write behind a round's kept writes meets its own check first", () => {
+  // ⛔ Live (best_insist, 3 of 3): told only "Not asked … tell them it comes after", the chat promised a change
+  // its own check refused once the owner had answered the first.
+  const REFUSED: ChatDispatchResult = { ok: false, reason: 'invalid_args', detail: 'work.create: `type` applies to an asset only' };
+  const refusesNotes = (_name: string, args: unknown): ChatDispatchResult | null =>
+    ((args as { kind?: unknown }).kind === 'note' ? REFUSED : null);
+  const NOTE = { kind: 'note', title: 'Ann prefers mornings', type: 'pursuit' };
+
+  it('kept in the round: refused now, and the round still gathers the task after it, asked once', async () => {
+    const f = fixture({ check: refusesNotes });
+    const turn_id = 'turn-round';
+    const turn_state = new Map<string, unknown>();
+    const calls = [{ kind: 'task', title: 'Call Ann' }, NOTE, { kind: 'task', title: 'Call Ben' }]
+      .map((args) => ({ tool: 'work.create', args }));
+    beginRoundGather(turn_state, 0, calls);
+    const results: ChatDispatchResult[] = [];
+    for (const call of calls) {
+      results.push(await f.orchestrator.dispatch.dispatchTool({
+        session_id: 'chat-a', turn_id, tool_name: call.tool, arg_values: call.args, picker_target: 'self',
+        execution_source: owner('chat-a', turn_id), turn_state,
+      } as never));
+    }
+    await raiseRoundGather(takeRoundGather(turn_state));
+    expect(results.map((result) => (result.ok ? 'ok' : result.reason))).toEqual(['awaiting_approval', 'invalid_args', 'awaiting_approval']);
+    expect(results[1]).toEqual(REFUSED);
+    // A call that will not run waits for nothing, so nothing after it waits for it: the two tasks are one card.
+    const asks = await f.open();
+    expect(asks.map((ask) => ask.handler_kind)).toEqual(['gateway.preflight.gathered']);
+    expect(asks[0]!.message.title).toBe('Approve: Add a task, 2 actions');
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it("in a whole turn: refused in the round that keeps the tasks, and again in the next, once they are asked", async () => {
+    // A round whose every call waits ends the turn (D-343): the refused note is the round's other call, so the
+    // model reads on, and its next round's note meets the two tasks raised and waiting, by their arguments.
+    const LATER = { kind: 'note', title: 'Ben prefers evenings', type: 'pursuit' };
+    const f = fixture({
+      check: refusesNotes,
+      rounds: [
+        { response: '', events: [], tool_calls: [
+          ...['Call Ann', 'Call Ben'].map((title) => ({ tool: 'work.create', args: { kind: 'task', title } })),
+          { tool: 'work.create', args: NOTE },
+        ] },
+        { response: '', events: [], tool_calls: [{ tool: 'work.create', args: LATER }] },
+        { response: 'The two tasks wait for your approval; the notes were refused.', events: [], tool_calls: [] },
+      ],
+    });
+    await f.orchestrator.runTurn({ session_id: 'chat-a', picker_state: { current: 'self' },
+      message: 'Add a task to call Ann and one to call Ben, and note that Ann prefers mornings and Ben evenings.' } as never);
+    expect(f.packets).toHaveLength(3);
+    const refusedIn = (packet: string | undefined): string[] => ((JSON.parse(packet ?? '{}') as {
+      prior_tool_calls?: Array<{ args?: { title?: string }; reason?: string }>;
+    }).prior_tool_calls ?? []).filter((call) => call.reason === 'invalid_args').map((call) => call.args?.title ?? '');
+    expect(refusedIn(f.packets[1])).toEqual([NOTE.title]);
+    expect(refusedIn(f.packets[2])).toEqual([NOTE.title, LATER.title]);
+    expect(f.packets[2]).not.toContain('"reason":"not_asked_yet"');
+    expect((await f.open()).map((ask) => ask.handler_kind)).toEqual(['gateway.preflight.gathered']);
   });
 });

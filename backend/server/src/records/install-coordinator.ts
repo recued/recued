@@ -48,7 +48,7 @@ import {
 import { deriveRecordsSubscriberBindings } from './subscribers.js';
 import type { RecordsStore } from './store.js';
 import { copyLiteralJson } from './literal-json.js';
-import { recordsRoutePlanDigest } from './review-fence.js';
+import { recordsReviewSchemas, recordsRoutePlanDigest } from './review-fence.js';
 
 const CANARY_OP = 'core.records.require-runtime';
 const PRIVILEGED_RECORDS_OPS = new Set([
@@ -427,39 +427,46 @@ export const installRecordsPackAtomic = async (
         : existingNamespace.state.state === 'migrating'
           ? existingNamespace.state.from_version
           : 0;
+  // The digest the owner's review computes for this artifact (`prepareRecordsReviewTarget`), over the authored bodies
+  // seen before lowering. Checked against a review fence below, and kept on the namespace so the next review can tell
+  // this pack unchanged (`buildRecordsPackUpdateReview`): `artifactDigest` binds the lowered bodies and never equals
+  // it. Only from sources that are exactly the runtime set; otherwise none is kept.
+  const reviewSourceRecipes = input.review_source_recipes;
+  const runtimeIds = [...input.recipes].map((entry) => entry.recipe.recipe_id).sort();
+  const reviewIds = [...(reviewSourceRecipes ?? [])]
+    .map((entry) => entry.recipe.recipe_id)
+    .sort();
+  const reviewSources = reviewSourceRecipes !== undefined
+    && runtimeIds.join('\u0000') === reviewIds.join('\u0000')
+    && !reviewSourceRecipes.some((entry) =>
+      entry.publisher_id !== owner.publisher
+      || entry.version !== entry.recipe.version
+      || entry.recipe.metadata?.recipe_bundle !== bundle)
+    ? reviewSourceRecipes
+    : undefined;
+  const reviewArtifactDigest = reviewSources === undefined ? undefined : await canonicalHash({
+    owner,
+    version: input.manifest.version,
+    catalog: stamped.manifest,
+    // As the review computed it (`recordsReviewSchemas`); the stored `artifactDigest` above keeps manifest order.
+    schemas: recordsReviewSchemas(schemas),
+    recipes: Object.fromEntries(
+      (await Promise.all(reviewSources.map(async (entry) =>
+        [entry.recipe.recipe_id, await canonicalHash(entry.recipe)] as const)))
+        .sort(([a], [b]) => a.localeCompare(b)),
+    ),
+    migration_plans: input.migration_plans ?? [],
+  });
   // The two reserved external entry points require review before invoking this
   // coordinator. Direct coordinator callers are trusted internal recovery/test
   // code; whenever a fence is supplied it remains mandatory and fail-closed.
   if (input.review_fence !== undefined) {
-    const reviewSourceRecipes = input.review_source_recipes;
-    const runtimeIds = [...input.recipes].map((entry) => entry.recipe.recipe_id).sort();
-    const reviewIds = [...(reviewSourceRecipes ?? [])]
-      .map((entry) => entry.recipe.recipe_id)
-      .sort();
-    if (reviewSourceRecipes === undefined
-      || runtimeIds.join('\u0000') !== reviewIds.join('\u0000')
-      || reviewSourceRecipes.some((entry) =>
-        entry.publisher_id !== owner.publisher
-        || entry.version !== entry.recipe.version
-        || entry.recipe.metadata?.recipe_bundle !== bundle)) {
+    if (reviewArtifactDigest === undefined) {
       throw new RecordsPackInstallError(
         'validator_rejected',
         'Records update review source recipes are missing or divergent',
       );
     }
-    const reviewRecipeDigests = Object.fromEntries(
-      (await Promise.all(reviewSourceRecipes.map(async (entry) =>
-        [entry.recipe.recipe_id, await canonicalHash(entry.recipe)] as const)))
-        .sort(([a], [b]) => a.localeCompare(b)),
-    );
-    const reviewArtifactDigest = await canonicalHash({
-      owner,
-      version: input.manifest.version,
-      catalog: stamped.manifest,
-      schemas,
-      recipes: reviewRecipeDigests,
-      migration_plans: input.migration_plans ?? [],
-    });
     const expectedRouteDigest = recordsRoutePlanDigest({
       owner,
       current_version: existingVersion,
@@ -851,7 +858,8 @@ export const installRecordsPackAtomic = async (
       });
 
       if (migrationPromotion !== null) {
-        deps.recordsStore.promoteMigration({ owner, ...migrationPromotion });
+        deps.recordsStore.promoteMigration({ owner, ...migrationPromotion,
+          ...(reviewArtifactDigest !== undefined ? { review_artifact_digest: reviewArtifactDigest } : {}) });
       } else {
         deps.recordsStore.installNamespace({
           owner,
@@ -859,6 +867,7 @@ export const installRecordsPackAtomic = async (
           storage_schema_hash: stamped.hashes.storage_schema_hash,
           declaration_hash: stamped.hashes.declaration_hash,
           artifact_digest: artifactDigest,
+          ...(reviewArtifactDigest !== undefined ? { review_artifact_digest: reviewArtifactDigest } : {}),
           schema: stamped.manifest.surfaces!.records!.schema,
           bindings: bindings as Record<string, RecordsExecutionBinding>,
           migration_plans: input.migration_plans ?? [],

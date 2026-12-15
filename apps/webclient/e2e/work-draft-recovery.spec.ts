@@ -203,13 +203,16 @@ const install = async (page: Page, kind: Kind) => {
       const writes = JSON.parse(sessionStorage.getItem('work-drafts.writes') ?? '[]'); writes.push(args);
       sessionStorage.setItem('work-drafts.writes', JSON.stringify(writes));
       const rows = read(), current = rows.find(row => row._kind === args.kind && row.id === args.id);
-      const seed = current ?? { ...base(args.kind as Kind), id: `${args.kind}-created`,
-        ...(args.kind === 'task' ? { _kind: 'task', done: false, blocks_task_ids: [] } : { _kind: 'project', state: 'active', related_contact_ids: [], last_activity_at: now }) };
+      if (args.kind !== 'task' && args.kind !== 'project') throw new Error('Unexpected work draft kind');
+      const title = typeof args.title === 'string' ? args.title : '';
+      const seed: WorkEntity = current ?? (args.kind === 'task'
+        ? { ...base('task'), id: 'task-created', _kind: 'task', title, done: false, blocks_task_ids: [] }
+        : { ...base('project'), id: 'project-created', _kind: 'project', title, state: 'active', related_contact_ids: [], last_activity_at: now });
       const patch = Object.fromEntries(Object.entries(args).filter(([key]) => !['kind', 'id', 'clear_due_at'].includes(key)));
-      const saved = { ...seed, ...patch, updated_at: now + 60_000,
-        ...(args.clear_due_at ? { due_at: undefined } : {}),
+      const saved: WorkEntity = { ...seed, ...patch, updated_at: now + 60_000,
         ...(sessionStorage.getItem('work-drafts.pending') === '1' ? { pending_write: { staged_at: now, operation: args.id ? 'update' : 'create', dirty_fields: ['title'], state: 'awaiting_verify' } } : {}),
-      } as WorkEntity;
+      };
+      if (args.clear_due_at && saved._kind === 'task') delete saved.due_at;
       sessionStorage.setItem('work-drafts.rows', JSON.stringify([...rows.filter(row => row._kind !== args.kind || row.id !== saved.id), saved]));
       if (sessionStorage.getItem('work-drafts.lost') === '1') return { error: { code: 'timeout', message: 'The save reply was lost.' } };
       return { result: { entity: saved } };

@@ -21,6 +21,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { RPC_WS_MAX_IN_FLIGHT_PER_CLIENT, RpcError } from '@recued/contracts';
 import {
+  WebclientNotConnectedError,
   WebclientReauthRequiredError,
   type WebclientWsClient,
   type WebclientWsState,
@@ -70,7 +71,8 @@ const buildFakeWs = (): FakeWsControls => {
     },
     async connect() {},
     async disconnect() {},
-    send: vi.fn(async (msg: unknown) => {
+    send: vi.fn(async (msg: unknown, options?: { queue?: boolean }) => {
+      if (options?.queue === false && connState !== 'connected') throw new WebclientNotConnectedError('Disconnected');
       if (sendErr) {
         const err = sendErr;
         sendErr = null;
@@ -746,6 +748,36 @@ describe('webclient rpc conn: in-flight limit', () => {
     let seq = 0;
     return () => `req-${++seq}`;
   };
+
+  it('manual calls fail immediately at each send boundary and never replay', async () => {
+    vi.useFakeTimers();
+    const controls = buildFakeWs();
+    const conn = createWebclientRpcConn({ ws: controls.ws, max_in_flight: 1, randomId: sequence() });
+    const save = () => conn.call('work_entity.upsert', { kind: 'task', title: 'Call Sam' }, { replay: false });
+    try {
+      controls.transition('reconnecting');
+      await expect(save()).rejects.toMatchObject({ code: 'server_offline' });
+      controls.transition('connected');
+      expect(controls.sent()).toHaveLength(0);
+
+      const occupied = conn.call('work_entity.get', { kind: 'task', id: 'existing' });
+      await expect(save()).rejects.toMatchObject({ code: 'rpc_overloaded' });
+      answer(controls, ids(controls)[0]!, { entity: null });
+      await occupied;
+      expect(controls.sent()).toHaveLength(1);
+
+      const refused = failure(save());
+      refuse(controls, ids(controls)[1]!);
+      await expect(refused).resolves.toMatchObject({ code: 'rpc_overloaded' });
+      await vi.advanceTimersByTimeAsync(WEBCLIENT_RPC_OVERLOAD_RETRY_INITIAL_MS * 4);
+      controls.transition('reconnecting');
+      controls.transition('connected');
+      expect(controls.sent()).toHaveLength(2);
+    } finally {
+      conn.dispose();
+      vi.useRealTimers();
+    }
+  });
 
   it('by default sends as many calls at once as the server runs per socket, and holds the next', () => {
     const controls = buildFakeWs();

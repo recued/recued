@@ -1,11 +1,13 @@
 import { contactLinkedFromTarget } from './contact-linked-from-target.js';
 import { RpcError, savedWorkAddress, savedWorkLinks, savedWorkLinkMatches, savedWorkLinkIndexId,
+  calendarTaskIdentity, calendarTaskIdentityKey, readCalendarTaskIdentity,
   type WorkEntityLinkedFromRpcRequest, type WorkEntityLinkedFromRpcResponse } from '@recued/contracts';
 import type { WorkEntityCrudRpcDeps } from './work-entity-crud-handler.js';
 import { readThroughSourceIds } from './work-entity-read-resolution.js';
+import { readCalendarFollowUpRef } from './collections/calendar/meeting-follow-ups.js';
 
 export const handleWorkEntityLinkedFrom = (
-  deps: Pick<WorkEntityCrudRpcDeps, 'store' | 'resolver' | 'contactDisplay' | 'sourceRecords'>,
+  deps: Pick<WorkEntityCrudRpcDeps, 'store' | 'resolver' | 'contactDisplay' | 'sourceRecords' | 'scheduledTime' | 'calendarFollowUp'>,
   args: WorkEntityLinkedFromRpcRequest,
 ): WorkEntityLinkedFromRpcResponse => {
   const target = typeof args?.url === 'string' && args.url.length <= 8192 ? savedWorkAddress(args.url) : null;
@@ -17,6 +19,26 @@ export const handleWorkEntityLinkedFrom = (
   const calendarOffset = args.calendar_offset ?? 0;
   if (!Number.isSafeInteger(calendarOffset) || calendarOffset < 0 || calendarOffset > Number.MAX_SAFE_INTEGER - limit - 1) {
     throw new RpcError('bad_request', 'Choose a valid calendar-link page.');
+  }
+  if (args.meeting_follow_ups !== undefined) {
+    const ref = readCalendarFollowUpRef(args.meeting_follow_ups);
+    if (!ref || target.kind !== 'calendar' || ref.slug !== target.collection_slug || ref.record_id !== target.id || args.scheduled_task !== undefined)
+      throw new RpcError('bad_request', 'Choose the saved meeting to read its follow-ups.', 400);
+    if (!deps.calendarFollowUp) throw new RpcError('not_configured', 'Meeting follow-ups are unavailable here.', 503);
+    const current = deps.calendarFollowUp(ref);
+    if (!current) throw new RpcError('resource_changed', 'This meeting or its series changed. Reopen it to see its follow-ups.', 409);
+    const rows = deps.store.listCalendarFollowUps(current, limit + 1, offset);
+    return { items: [], offset, more: false, meeting_follow_ups: { items: rows.slice(0, limit), offset, more: rows.length > limit } };
+  }
+  if (args.scheduled_task !== undefined) {
+    const task = readCalendarTaskIdentity(args.scheduled_task);
+    if (!task || target.kind !== 'task' || target.id !== task.id) throw new RpcError('bad_request', 'Choose the saved task to read its scheduled time.');
+    const entity = deps.resolver.readEntity('task', task.id);
+    if (entity?._kind !== 'task' || calendarTaskIdentityKey(calendarTaskIdentity(entity)) !== calendarTaskIdentityKey(task)) {
+      throw new RpcError('resource_changed', 'The task changed. Reopen it to see its scheduled time.', 409);
+    }
+    const calendar = deps.scheduledTime?.(task, limit, calendarOffset);
+    return { items: [], offset, more: false, ...(calendar ? { calendar } : {}) };
   }
   let contactTarget: WorkEntityLinkedFromRpcResponse['contact_target'];
   let sourceTarget: WorkEntityLinkedFromRpcResponse['source_target'];

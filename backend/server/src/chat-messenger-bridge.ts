@@ -7,7 +7,7 @@ import { messengerInstallOfferLines } from './install-offers/messenger-lines.js'
 import type Database from 'better-sqlite3';
 import { RpcError, type ChatDeliverySnapshot, type ChatDeliveryListRequest, type ChatDeliveryState,
   type ChatMessengerSessionStatus, type ChatMessengerReceiveState } from '@recued/contracts';
-import type { OutboundAttachment, OutboundMessage, TransportSendResult } from '@recued/transport';
+import type { OutboundAttachment, OutboundMessage, TransportSendResult, TypingRef } from '@recued/transport';
 import { MessengerAttachmentError, parseMessengerAttachmentPlan, type MessengerAttachmentSource } from './chat-messenger-attachments.js';
 import { readChatDeliveries } from './chat-delivery-read.js';
 import { ensureChatNoticeTables, noticeQuoteText } from './chat-notices.js';
@@ -20,6 +20,8 @@ export interface MessengerDeliveryAdapter {
   send(message: OutboundMessage): Promise<TransportSendResult>;
   attachments?: MessengerAttachmentSource;
   sendAttachment?(attachment: OutboundAttachment): Promise<TransportSendResult>;
+  /** D-342 §72 — the vendor's "typing…" (`Transport.sendTyping`), for a turn that answers in the conversation. */
+  sendTyping?(ref: TypingRef): Promise<TransportSendResult>;
   /** Local credential/configuration version. Never exposed in Chat responses. */
   revision?(): string;
 }
@@ -63,7 +65,10 @@ export const createChatMessengerBridge = (options: { db: Database.Database; stor
   /** D-188 — true while the owner's pause holds: no reply is sent to a messenger until Resume
    *  (the emergency stop: nothing leaves). The pending replies keep their order. Absent ⇒ never
    *  paused. */
-  isPaused?: () => boolean }) => {
+  isPaused?: () => boolean;
+  /** D-342 §72 — shows a vendor's "typing…" until stopped (`composition/bin/messenger-typing.ts`), for `typing`.
+   *  Absent ⇒ `typing` shows nothing. */
+  startTyping?: (sender: { sendTyping(ref: TypingRef): Promise<TransportSendResult> }, ref: TypingRef) => () => void }) => {
   const { db, store, getKey } = options;
   /** D-408 — whether the mailbox a reply draft names can take Save's copy (`mailboxTakesDrafts`). */
   const takesDrafts = (draft: unknown): boolean => {
@@ -574,6 +579,27 @@ export const createChatMessengerBridge = (options: { db: Database.Database; stor
       return noticed?.role === 'notice' ? { message_id: noticed.id, role: noticed.role, text: noticeQuoteText(noticed),
         // D-408 slice 7b — the email the notice is about, for the enrolled owner's reply to read.
         ...(noticed.mail_refs?.length ? { mail_refs: noticed.mail_refs } : {}) } : undefined;
+    },
+    /** D-342 §72 — shows the bot typing in the conversation `session` is bound to while a turn other than a
+     *  message's own works on its answer there (the turn that carries on after an approval); the returned function
+     *  stops it. Nothing when the session is bound to no messenger, its vendor cannot show typing, or its connection
+     *  no longer matches the binding (as a delivery checks). */
+    typing(session: string): () => void {
+      let bound: Binding | undefined;
+      try { bound = binding(session); } catch { bound = undefined; }
+      const adapter = bound ? adapters.get(bound.vendor) : undefined;
+      const start = options.startTyping;
+      const sendTyping = adapter?.sendTyping;
+      if (bound === undefined || adapter === undefined || sendTyping === undefined || start === undefined) return () => undefined;
+      const to = bound;
+      let stopped = false;
+      let stop: () => void = () => undefined;
+      void adapter.resolve().then((credential) => {
+        if (stopped || !credential || credential.recipient !== to.recipient || credential.account !== to.account) return;
+        stop = start({ sendTyping: (ref) => sendTyping.call(adapter, ref) },
+          { recipient: to.recipient, token: credential.token, ...(to.default_thread ? { thread_id: to.default_thread } : {}) });
+      }).catch(() => undefined);
+      return () => { stopped = true; stop(); };
     },
     kick: pump,
     close() { closed = true; clearInterval(timer); },

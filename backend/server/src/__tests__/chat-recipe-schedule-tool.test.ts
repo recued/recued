@@ -53,8 +53,9 @@ const mcp = (contract_id: string): ExecutionSource => ({
   mcp_token_id: 'tok1',
   contract_id,
 });
-/** The owner's own local MCP client (stdio / canonical CLI): no token, so the
- *  reserved sentinel, and a synthetic contract id equal to it. */
+/** The owner's own local MCP client as it was: stdio with no token, so the reserved
+ *  sentinel, and a synthetic contract id equal to it. No door has made it since
+ *  D-411 slice 5; kept to show that even it is refused now ("cli: allows" retired). */
 const ownerLocalMcp: ExecutionSource = {
   channel: 'mcp',
   actor: 'contracted_user',
@@ -280,17 +281,16 @@ describe('recipe.schedule — only the owner, and only while granted', () => {
     expect(schedules.list()).toEqual([]);
   });
 
-  it("✅ the owner's own local MCP client (stdio / CLI) schedules (owner: \"cli: allows\")", async () => {
-    expect(gate.isOwnerGoverned(ownerLocalMcp)).toBe(false);
-    expect(await tool()(ARGS, ownerLocalMcp)).toMatchObject({ ok: true, result: { status: 'scheduled' } });
-    expect(schedules.list()).toHaveLength(1);
+  it("⛔ an MCP call is refused even with no token: the owner retired \"cli: allows\" (2026-12-05)", async () => {
+    expect(await tool()(ARGS, ownerLocalMcp)).toEqual(
+      refusedWith('classification_blocked', /^recipe\.schedule is only for the owner's own chat \(nothing was scheduled\)$/));
+    expect(schedules.list()).toEqual([]);
   });
 
-  it("…and no grant applies to it, as for every op on that connection: the owner's revoke governs their chat", async () => {
+  it("the owner's revoke of \"Schedule recipes\" refuses their chat", async () => {
     grants.set(OWNER_CONTRACT_ID, opGrantEntry(OP), false, NOW);
     expect(await tool()(ARGS)).toEqual(refusedWith('classification_blocked', /^'recipe\.schedule' needs "Schedule recipes", which is turned off for you, so it did not run\. To use it, turn on "Schedule recipes" under Self \(you\) → Ops on the Contracts page\.$/));
-    expect(await tool()(ARGS, ownerLocalMcp)).toMatchObject({ ok: true });
-    expect(schedules.list()).toHaveLength(1);
+    expect(schedules.list()).toEqual([]);
   });
 
   it('⛔ fails closed with no gate or no source', async () => {

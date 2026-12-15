@@ -60,6 +60,7 @@ import { buildPassportRecoverySummary, renderPassportRecoverySummary, PASSPORT_R
 import { mountArchiveImportReceipt, type ArchiveImportReceiptController } from './archive-import-receipt.js';
 import type { RestoreReadinessOptions } from './post-restore-readiness.js';
 import { BackupFormValidationError } from './backup-form-validation.js';
+import { createArchiveNoteRecoveryPanel, type ArchiveNoteRecoveryPorts } from './archive-note-recovery-panel.js';
 import type {
   ArchiveImportRebind,
   ArchiveJobStatus,
@@ -81,6 +82,8 @@ export const ARCHIVE_BACKUP_START_BTN_ATTR =
   'data-recued-archive-backup-start';
 export const ARCHIVE_RESTORE_START_BTN_ATTR =
   'data-recued-archive-restore-start';
+const ARCHIVE_NOTE_RECOVERY_START_ATTR = 'data-archive-note-recovery-start';
+const ARCHIVE_NOTE_RECOVERY_OPEN_ATTR = 'data-archive-note-recovery-open';
 // Export
 export const ARCHIVE_BACKUP_MNEMONIC_ATTR =
   'data-recued-archive-backup-mnemonic';
@@ -282,6 +285,7 @@ export type ArchiveBackupView =
   | 'restore-uploading'
   | 'restore-busy'
   | 'restore-preview'
+  | 'restore-notes'
   | 'restore-committed'
   | 'restore-error'
   // Passport-only export (support / audit JSON).
@@ -302,6 +306,7 @@ export interface MountArchiveBackupPanelOptions {
   runStatus: ArchiveStatusCaller;
   /** `server.archive.import` caller seam. */
   runImport: ArchiveImportCaller;
+  noteRecovery?: ArchiveNoteRecoveryPorts;
   /** `passport.export` caller seam. When omitted the "Export identity passport
    *  only" action is not rendered (the archive backup / restore flows still
    *  work). */
@@ -499,6 +504,26 @@ const COPY = {
 
 export const ARCHIVE_BACKUP_PANEL_STYLES = `
 ${PASSPORT_RECOVERY_SUMMARY_STYLES}
+[data-archive-note-recovery] ul {
+  list-style: none;
+  padding: 0;
+}
+[data-archive-note-recovery] li button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+[data-archive-note-recovery] :is(h4, pre) {
+  overflow-wrap: anywhere;
+}
+[data-archive-note-recovery] pre {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  max-height: min(40vh, 24rem);
+  overflow: auto;
+  white-space: pre-wrap;
+}
 [${ARCHIVE_BACKUP_ANOTHER_BTN_ATTR}][hidden] { display: none !important; }
 [${ARCHIVE_BACKUP_PANEL_ATTR}] .archive-backup-block {
   display: flex;
@@ -526,7 +551,7 @@ ${PASSPORT_RECOVERY_SUMMARY_STYLES}
   font-size: 12px;
   line-height: 1.5;
 }
-[${ARCHIVE_BACKUP_PANEL_ATTR}] input[type="text"] {
+[${ARCHIVE_BACKUP_PANEL_ATTR}] :is(input[type="text"], input[type="search"]) {
   width: 100%;
   box-sizing: border-box;
   padding: 8px 10px;
@@ -778,6 +803,8 @@ export const mountArchiveBackupPanel = (
   let restoreSchemaCompat: ArchiveSchemaCompat | null = null;
   let restoreArmed = false;
   let restoreBusyText: string = COPY.restore_preview_busy;
+  let noteRecoveryOnly = false;
+  let noteRecoveryPanel: ReturnType<typeof createArchiveNoteRecoveryPanel> | undefined;
   // M4b.2 restore-via-upload.
   let restoreUploadProgress = { sent: 0, total: 0 };
   let restoreUploadCancel: (() => void) | null = null;
@@ -976,14 +1003,14 @@ export const mountArchiveBackupPanel = (
         resultLine = [
           COPY.restore_upload_done_prefix,
           restoreUploadLabel,
-          COPY.restore_upload_done_suffix,
+          noteRecoveryOnly ? '— enter your recovery key and choose Find items.' : COPY.restore_upload_done_suffix,
         ].join(' ');
         resultTone = 'neutral';
         setView(
           'restore-entry',
           returnFromUpload
             ? isValidRecoveryKey(normalizeRecoveryKey(restoreMnemonic))
-              ? ARCHIVE_RESTORE_PREVIEW_BTN_ATTR
+              ? (noteRecoveryOnly ? ARCHIVE_NOTE_RECOVERY_OPEN_ATTR : ARCHIVE_RESTORE_PREVIEW_BTN_ATTR)
               : ARCHIVE_RESTORE_MNEMONIC_ATTR
             : undefined,
         );
@@ -1007,6 +1034,10 @@ export const mountArchiveBackupPanel = (
     // already settled it via onDone / onError, which null the cancel handle).
     if (view === 'restore-uploading' && next !== 'restore-uploading') {
       cancelUpload();
+    }
+    if (view === 'restore-notes' && next !== 'restore-notes') {
+      noteRecoveryPanel?.dispose();
+      noteRecoveryPanel = undefined;
     }
     view = next;
     wrapper.setAttribute(ARCHIVE_BACKUP_VIEW_ATTR, view);
@@ -1042,6 +1073,7 @@ export const mountArchiveBackupPanel = (
     restoreRealm = null;
     restoreSchemaCompat = null;
     restoreArmed = false;
+    noteRecoveryOnly = false;
     restoreBusyText = COPY.restore_preview_busy;
     cancelUpload();
     restoreUploadProgress = { sent: 0, total: 0 };
@@ -1185,25 +1217,31 @@ export const mountArchiveBackupPanel = (
   };
 
   // ── Restore ────────────────────────────────────────────────────
-  const startPreview = async (): Promise<void> => {
-    if (disposed || view !== 'restore-entry') return;
-    const returnFromPreview = controlHasFocus(ARCHIVE_RESTORE_PREVIEW_BTN_ATTR);
+  const readBackupEntry = (focusOnError: boolean): { path: string; recoveryKey: string } | undefined => {
     const path = restorePath.trim();
     const key = normalizeRecoveryKey(restoreMnemonic);
     if (path === '') {
       resultLine = COPY.missing_path;
       resultTone = 'bad';
       render();
-      if (returnFromPreview) focusControl(ARCHIVE_RESTORE_PATH_ATTR);
+      if (focusOnError) focusControl(ARCHIVE_RESTORE_PATH_ATTR);
       return;
     }
     if (!isValidRecoveryKey(key)) {
       resultLine = COPY.invalid_key;
       resultTone = 'bad';
       render();
-      if (returnFromPreview) focusControl(ARCHIVE_RESTORE_MNEMONIC_ATTR);
+      if (focusOnError) focusControl(ARCHIVE_RESTORE_MNEMONIC_ATTR);
       return;
     }
+    return { path, recoveryKey: key };
+  };
+
+  const startPreview = async (): Promise<void> => {
+    if (disposed || view !== 'restore-entry') return;
+    const returnFromPreview = controlHasFocus(ARCHIVE_RESTORE_PREVIEW_BTN_ATTR);
+    const entry = readBackupEntry(returnFromPreview);
+    if (!entry) return;
     clearResult();
     restoreBusyText = COPY.restore_preview_busy;
     setView(
@@ -1211,7 +1249,7 @@ export const mountArchiveBackupPanel = (
       returnFromPreview ? ARCHIVE_BACKUP_BUSY_ATTR : undefined,
     );
     try {
-      const res = await opts.runImport({ path, recoveryKey: key, dry_run: true });
+      const res = await opts.runImport({ ...entry, dry_run: true });
       if (disposed) return;
       restoreManifest = res.manifest;
       restoreRealm = res.realm;
@@ -1248,6 +1286,41 @@ export const mountArchiveBackupPanel = (
             : ARCHIVE_RESTORE_PATH_ATTR
           : undefined,
       );
+    }
+  };
+
+  const openNoteRecovery = async (): Promise<void> => {
+    const ports = opts.noteRecovery;
+    if (disposed || view !== 'restore-entry' || !ports) return;
+    const entry = readBackupEntry(controlHasFocus(ARCHIVE_NOTE_RECOVERY_OPEN_ATTR));
+    if (!entry) return;
+    noteRecoveryOnly = true;
+    restoreMnemonic = '';
+    clearResult();
+    restoreBusyText = 'Opening the backup for item recovery…';
+    setView('restore-busy', ARCHIVE_BACKUP_BUSY_ATTR);
+    try {
+      const session = await ports.open({ ...entry, ...(ports.files ? { include_files: true as const } : {}) });
+      if (disposed) {
+        await ports.close({ session_id: session.session_id }).catch(() => { /* the server expires the preview */ });
+        return;
+      }
+      noteRecoveryPanel = createArchiveNoteRecoveryPanel({
+        document: doc, ports, session,
+        onBack: () => setView('restore-entry', ARCHIVE_RESTORE_MNEMONIC_ATTR),
+        onDone: () => {
+          resetFlowState();
+          setView('menu', ARCHIVE_NOTE_RECOVERY_START_ATTR);
+        },
+      });
+      const focused = controlHasFocus(ARCHIVE_BACKUP_BUSY_ATTR);
+      setView('restore-notes');
+      if (focused) noteRecoveryPanel.focus();
+    } catch (error) {
+      if (disposed) return;
+      resultLine = messageOf(error);
+      resultTone = 'bad';
+      setView('restore-entry', controlHasFocus(ARCHIVE_BACKUP_BUSY_ATTR) ? ARCHIVE_RESTORE_MNEMONIC_ATTR : undefined);
     }
   };
 
@@ -1575,6 +1648,13 @@ export const mountArchiveBackupPanel = (
         },
       ),
     );
+    if (opts.noteRecovery) actions.appendChild(makeButton(
+      'Recover one item', ARCHIVE_NOTE_RECOVERY_START_ATTR, 'secondary', () => {
+        resetFlowState();
+        noteRecoveryOnly = true;
+        setView('restore-entry', opts.archiveUpload ? ARCHIVE_RESTORE_UPLOAD_INPUT_ATTR : ARCHIVE_RESTORE_PATH_ATTR);
+      },
+    ));
     block.appendChild(actions);
 
     // Separate lightweight action — a standalone identity-passport export for
@@ -1789,7 +1869,9 @@ export const mountArchiveBackupPanel = (
   };
 
   const renderRestoreEntry = (block: HTMLElement): void => {
-    block.appendChild(makeBody(COPY.restore_body));
+    block.appendChild(makeBody(noteRecoveryOnly
+      ? 'Choose a backup and enter its recovery key to find a saved item.'
+      : opts.noteRecovery ? 'Choose a backup and enter its recovery key.' : COPY.restore_body));
 
     // M4b.2 — the no-SSH path: upload a backup file from this device. Only when
     // the host wired the upload seam; otherwise restore stays server-path-only.
@@ -1831,15 +1913,22 @@ export const mountArchiveBackupPanel = (
 
     const actions = doc.createElement('div');
     actions.className = 'archive-backup-actions';
-    actions.appendChild(
+    if (!noteRecoveryOnly) actions.appendChild(
       makeButton(COPY.preview_cta, ARCHIVE_RESTORE_PREVIEW_BTN_ATTR, 'primary', () => {
         void startPreview();
       }),
     );
+    if (opts.noteRecovery) actions.appendChild(makeButton(
+      noteRecoveryOnly ? 'Find items' : 'Recover one item',
+      ARCHIVE_NOTE_RECOVERY_OPEN_ATTR,
+      noteRecoveryOnly ? 'primary' : 'secondary',
+      () => { void openNoteRecovery(); },
+    ));
     actions.appendChild(
       makeButton(COPY.cancel_cta, ARCHIVE_BACKUP_CANCEL_BTN_ATTR, 'secondary', () => {
+        const previous = noteRecoveryOnly ? ARCHIVE_NOTE_RECOVERY_START_ATTR : ARCHIVE_RESTORE_START_BTN_ATTR;
         resetFlowState();
-        setView('menu', ARCHIVE_RESTORE_START_BTN_ATTR);
+        setView('menu', previous);
       }),
     );
     block.appendChild(actions);
@@ -2170,6 +2259,9 @@ export const mountArchiveBackupPanel = (
       case 'restore-preview':
         renderRestorePreview(block);
         break;
+      case 'restore-notes':
+        if (noteRecoveryPanel) block.appendChild(noteRecoveryPanel.element);
+        break;
       case 'restore-committed':
         renderCommitted(block);
         break;
@@ -2226,6 +2318,7 @@ export const mountArchiveBackupPanel = (
       cancelPoll();
       cancelDownload();
       cancelUpload();
+      noteRecoveryPanel?.dispose();
       exportMnemonic = '';
       restoreMnemonic = '';
       restoreCurrentRealmKey = '';
@@ -2266,7 +2359,7 @@ export const mountArchiveBackupPanel = (
     },
     openStagedRestore: (stagedName: string) => {
       if (disposed || !/^recued-upload-[0-9a-f]{32}\.recued\.archive$/u.test(stagedName)
-        || ['export-running', 'restore-busy', 'restore-committed', 'passport-exporting'].includes(view)
+        || ['export-running', 'restore-busy', 'restore-committed', 'restore-notes', 'passport-exporting'].includes(view)
         || restoreUploadCancel !== null || downloading) return false;
       resetFlowState(); restorePath = stagedName;
       setView('restore-entry', ARCHIVE_RESTORE_MNEMONIC_ATTR); return true;

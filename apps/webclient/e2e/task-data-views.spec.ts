@@ -1,6 +1,5 @@
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
 import { expect, test, type Page } from '@playwright/test';
-import { openSavedViewList } from './helpers/saved-data-views.js';
 
 test.use({ timezoneId: 'America/Los_Angeles', viewport: { width: 390, height: 844 } });
 const URL_BASE = `${HARNESS_ORIGIN}/full-app-harness.html?data=work-entities-paged&task_filters=1`;
@@ -45,12 +44,14 @@ test('saved task filters survive reload and their relative dates advance on reop
   await expect(tools.locator('[data-view-notice]')).toContainText('Saved');
   // D-291 — the list lives on `#views`; `#data` keeps only "Save current view".
   await page.evaluate(() => window.__app.setHash('#views'));
-  await expect(tools.locator('details')).toBeVisible();
-  await openSavedViewList(page);
-  const link = tools.locator('details').getByRole('link', { name: 'Due today', exact: true });
+  const link = tools.getByRole('link', { name: 'Due today', exact: true });
   const href = await link.getAttribute('href');
   await link.click();
   await page.reload();
+  const filters = page.getByRole('button', { name: 'Task filters', exact: true });
+  await expect(filters).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('.work-entity-task-active-filters')).toContainText('Open tasks · Due today · Sorted by due date');
+  await filters.click();
   await expect(status).toHaveValue('open');
   await expect(due).toHaveValue('today');
   await expect(sort).toHaveValue('due_asc');
@@ -61,7 +62,7 @@ test('saved task filters survive reload and their relative dates advance on reop
   await expect(row(page, 3)).toHaveCount(0);
   await expect(page).toHaveURL(new RegExp(`${href}$`));
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await row(page, 0).scrollIntoViewIfNeeded();
+  await filters.click();
   const boxes = await page.getByRole('group', { name: 'Task filters' }).getByRole('combobox').evaluateAll((controls) =>
     controls.map((control) => { const rect = control.getBoundingClientRect(); return { left: rect.left, right: rect.right, height: rect.height }; }));
   for (const box of boxes) {

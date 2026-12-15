@@ -100,7 +100,7 @@ describe('D-340 §3.6 — the streams take over from the Agenda and Coming up, o
     f.scheduled.takeOverStreams();
     const { streams } = await f.agenda();
     expect(streams!.daily.settings).toEqual({ enabled: true, time: '07:00', day: 'today', weekday: 1, agenda: true, coming_up: true,
-      look_ahead_days: 3, suggestions: true, due_today: true, include_private: false, reminders: false, channels: null });
+      look_ahead_days: 3, suggestions: true, suggestions_notes: '', due_today: true, include_private: false, reminders: false, channels: null });
     expect(streams!.weekly.settings).toMatchObject({ enabled: false, agenda: false, coming_up: false });
     // Its 07:00 came before it took over: today's does not go late, and tomorrow's goes at 07:00.
     expect(streams!.daily.next_at).toBe(at('07:00', '2026-10-20'));
@@ -122,14 +122,14 @@ describe('D-340 §3.6 — the streams take over from the Agenda and Coming up, o
     f.scheduled.takeOverStreams();
     let { streams } = await f.agenda();
     expect(streams!.weekly.settings).toEqual({ enabled: true, time: '08:30', day: 'tomorrow', weekday: 7, agenda: true, coming_up: true,
-      look_ahead_days: 7, suggestions: true, due_today: false, include_private: false, reminders: false, channels: null });
+      look_ahead_days: 7, suggestions: true, suggestions_notes: '', due_today: false, include_private: false, reminders: false, channels: null });
     // The fresh server's weekly Coming up (Monday 08:00) went with its Agenda: it says so.
     expect(f.store.readSetting('situations.stream_fold_note.weekly', '')).toBe('Coming up now arrives with your weekly Agenda, on Sunday at 08:30.');
     // Its suggestions' conversation is the weekly stream's now.
     expect(f.store.readSetting('situations.weekly_suggestions', {})).toEqual({ schedule_id: 'the-agendas' });
     expect(f.store.readSetting('situations.agenda_suggestions', null)).toEqual({});
     expect(streams!.daily.settings).toEqual({ enabled: true, time: '08:00', day: 'today', weekday: 1, agenda: false, coming_up: false,
-      look_ahead_days: 7, suggestions: false, due_today: true, include_private: false, reminders: false, channels: null });
+      look_ahead_days: 7, suggestions: false, suggestions_notes: '', due_today: true, include_private: false, reminders: false, channels: null });
     // A server never set up: Due today each day, and Coming up on Mondays, both at 08:00, as before.
     const fresh = fixture(); fresh.scheduled.takeOverStreams();
     ({ streams } = await fresh.agenda());
@@ -398,7 +398,9 @@ describe('D-340 §3.7 — the preview of the next message', () => {
     await f.change({ action: 'stream.update', stream: 'daily', settings: { enabled: true, time: '07:30', day: 'today', agenda: true, coming_up: true,
       look_ahead_days: 3, due_today: false } });
     const { preview } = await f.change({ action: 'stream.preview', stream: 'daily' });
-    expect(preview).toEqual({ title: 'Your day · Mon 19 Oct', counts: { states: 1, agenda: 2, due_today: 0, coming_up: 2, reminders: 0, suggestions: 0 }, next_at: at('07:30'), time_zone: 'UTC',
+    expect(preview).toEqual({ title: 'Your day · Mon 19 Oct', counts: { states: 1, agenda: 2, due_today: 0, coming_up: 2, reminders: 0, suggestions: 0,
+      // D-410 slice 10 — what waits to go and the digest, none here.
+      waiting: 0, automations: 0 }, next_at: at('07:30'), time_zone: 'UTC',
       text: 'Short night · Oura ring · until 22:00\n\nAgenda\n07:00 Run 5 km\n13:00 Lunch with Sam\n\nComing up\nDentist · 2026-10-20\nFlight EI 158 · 2026-10-22' });
     // Nothing was marked sent: the stream itself still carries Coming up. And no group was kept, nor a
     // model asked for its summary, which the stream itself does, as Coming up always has.

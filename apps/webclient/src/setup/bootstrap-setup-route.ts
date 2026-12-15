@@ -15,12 +15,18 @@
  *  arriving each read again the lines they can change, and coming back to the page's tab reads every
  *  line: a mailbox connected in another tab shows here. A burst of events is one read. These reads are
  *  quiet: a line keeps what it says until the new answer lands, and the page is drawn again only when a
- *  line changed, with focus kept on the line it was on. */
+ *  line changed, with focus kept on the line it was on.
+ *
+ *  D-410 slice 4b — a line for each AI automation (§17.3; ruling 13), as the server words it from the
+ *  automation's What it does (`ai_automation.setup`): whether it is switched on, whether it is in rehearsal,
+ *  and each gap on its own line under it. Its step opens the automation's own page, or Switch on for one with
+ *  no dish. A server without the call has no AI automation (they ship together), so the page shows none. */
 import {
   chatHintsNotNowOf,
   chatSetupFeaturesOf,
   featureStepWords,
   isChatSetupFeature,
+  type AiAutomationSetup,
   type ChatHintNotNow,
   type ChatSetupFeature,
   type ChatSetupFeatureState,
@@ -28,6 +34,7 @@ import {
 
 import { chatHintUntilText } from '../chat/chat-hints.js';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
+import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../shell/route.js';
 import { watchPackNeeds, type PackNeedsReads, type PackNeedsView } from './setup-pack-needs.js';
 import { FOCUS_BLOCK_SETUP_STYLES, mountFocusBlockSetup, type FocusBlockSetupCallers } from './focus-block-setup.js';
@@ -36,7 +43,8 @@ import { FOCUS_BLOCK_SETUP_STYLES, mountFocusBlockSetup, type FocusBlockSetupCal
 export const SETUP_ROUTE_ATTR = 'data-recued-setup-route';
 /** On the page's heading: where a recovered landing puts focus. */
 export const SETUP_ROUTE_HEADING_ATTR = 'data-recued-setup-route-heading';
-/** On each line: what it is about (`chat`, `feature:mail`, `pack:<slug>`, `packs`, `recipes`, `hint:<key>`). */
+/** On each line: what it is about (`chat`, `feature:mail`, `pack:<slug>`, `packs`, `recipes`, `hint:<key>`, and an AI
+ *  automation's `automation:<dish id>`, `automation:recipe:<recipe id>` for one with no dish, or `automations`). */
 export const SETUP_ROW_ATTR = 'data-setup-row';
 /** On each line: `done`, `todo`, `unknown`, `checking`, or `aside` (a hint set aside). */
 export const SETUP_ROW_STATE_ATTR = 'data-setup-state';
@@ -59,6 +67,8 @@ export interface SetupRouteCallers {
   readonly focusBlocks?: FocusBlockSetupCallers;
   /** The Packs page's reads, for what each installed pack still needs. */
   readonly packs?: PackNeedsReads;
+  /** D-410 slice 4b — `ai_automation.setup`: a line for each AI automation. Absent: the page shows none. */
+  readonly aiAutomations?: () => Promise<AiAutomationSetup>;
   /** `chat.hints.list` and `chat.hints.restore`: the hints set aside, and "Show it again". */
   readonly hints?: {
     readonly list: () => Promise<{ readonly not_now?: unknown } | undefined>;
@@ -90,8 +100,48 @@ export interface SetupRoute {
 /** One read's state. */
 type Read<T> = { readonly state: 'checking' } | { readonly state: 'failed' } | { readonly state: 'ready'; readonly value: T };
 /** The page's lines, each read on its own. */
-type Line = 'features' | 'chat' | 'recipes' | 'packs' | 'hints';
-const EVERY_LINE: readonly Line[] = ['features', 'chat', 'recipes', 'packs', 'hints'];
+type Line = 'features' | 'chat' | 'recipes' | 'packs' | 'hints' | 'automations';
+const EVERY_LINE: readonly Line[] = ['features', 'chat', 'recipes', 'packs', 'hints', 'automations'];
+
+/** One AI automation's line as the page shows it: a state it does not know reads as `unknown`. */
+interface AutomationLine {
+  readonly key: string;
+  readonly state: 'done' | 'todo' | 'unknown';
+  readonly text: string;
+  readonly name: string;
+  readonly href: string;
+  readonly step: string;
+  readonly gaps: readonly string[];
+}
+
+/** The lines of an `ai_automation.setup` answer. ⛔ An answer without its list, or with a line the page cannot show,
+ *  is one that could not be read: it throws, and never reads as "no AI automation". */
+const automationLinesOf = (answer: unknown): AutomationLine[] => {
+  const list = (answer as { automations?: unknown } | null | undefined)?.automations;
+  if (!Array.isArray(list)) throw new Error('no AI automations');
+  const text = (value: unknown): string => {
+    if (typeof value !== 'string' || value.trim() === '') throw new Error('an AI automation the page cannot show');
+    return value;
+  };
+  return list.map((entry: unknown) => {
+    const line = (entry ?? {}) as Record<string, unknown>;
+    const recipe_id = text(line.recipe_id);
+    const name = text(line.name);
+    const dish = line.automation_id === undefined ? undefined : text(line.automation_id);
+    if (!Array.isArray(line.gaps)) throw new Error('an AI automation the page cannot show');
+    return {
+      key: `automation:${dish ?? `recipe:${recipe_id}`}`,
+      state: line.state === 'done' || line.state === 'todo' ? line.state : 'unknown',
+      text: text(line.text),
+      name,
+      // Its own page, which holds its What it does; with no dish, the Automation page at its recipe, which offers
+      // Switch on.
+      href: dish !== undefined ? serializeShellRoute('automation', 'dishes', dish) : serializeShellRoute('automation', recipe_id),
+      step: dish !== undefined ? 'Open automation' : 'Switch on',
+      gaps: line.gaps.map((gap: unknown) => text((gap as { text?: unknown } | null)?.text)),
+    };
+  });
+};
 
 /** What a feature is called on the page when it is connected, and the Connections lane it is managed in. */
 const FEATURE_DONE: Readonly<Record<ChatSetupFeature, string>> = {
@@ -102,34 +152,56 @@ const FEATURE_DONE: Readonly<Record<ChatSetupFeature, string>> = {
 const FEATURE_NAME: Readonly<Record<ChatSetupFeature, string>> = { mail: 'mail', calendar: 'calendar', file: 'files' };
 
 export const SETUP_ROUTE_STYLES = `
-[${SETUP_ROUTE_ATTR}] { box-sizing: border-box; max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; color: var(--fg);
-  display: grid; gap: 20px; min-width: 0; }
+[${SETUP_ROUTE_ATTR}] { box-sizing: border-box; max-width: 760px; margin: 0 auto; padding: 20px 16px 32px; color: var(--fg);
+  display: grid; gap: 16px; min-width: 0; }
 [${SETUP_ROUTE_ATTR}][data-setup-desktop] { max-width: var(--wc-content-max, 1160px); padding-inline: 24px;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; column-gap: var(--wc-space-lg, 24px); }
-[${SETUP_ROUTE_ATTR}][data-setup-desktop] > header { grid-column: 1 / -1; }
-[${SETUP_ROUTE_ATTR}] h1 { margin: 0; font-size: 22px; line-height: 1.3; }
-[${SETUP_ROUTE_ATTR}] .setup-intro { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
-[${SETUP_ROUTE_ATTR}] [${SETUP_SUMMARY_ATTR}] { margin: 8px 0 0; font-size: 14px; font-weight: 600; }
-.setup-checklist { display:grid; gap:20px; min-width:0; }
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  grid-template-areas: "heading heading" "priority workflow" "review workflow";
+  grid-template-rows: auto auto minmax(0, 1fr); align-items: start; column-gap: var(--wc-space-lg, 24px); }
+[${SETUP_ROUTE_ATTR}][data-setup-desktop]:has(> .setup-priority[hidden]) {
+  grid-template-areas: "heading heading" "review workflow"; grid-template-rows: auto auto;
+}
+[${SETUP_ROUTE_ATTR}][data-setup-desktop] > header { grid-area: heading; }
+[${SETUP_ROUTE_ATTR}][data-setup-desktop] > .setup-priority { grid-area: priority; }
+[${SETUP_ROUTE_ATTR}][data-setup-desktop] > .focus-block-setup { grid-area: workflow; }
+[${SETUP_ROUTE_ATTR}][data-setup-desktop] > .setup-review { grid-area: review; }
+[${SETUP_ROUTE_ATTR}] > header {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px;
+}
+[${SETUP_ROUTE_ATTR}] h1 { margin: 0; font-size: clamp(22px, 2vw, 28px); line-height: 1.3; }
+[${SETUP_ROUTE_ATTR}] [${SETUP_SUMMARY_ATTR}] { margin: 0; color: var(--muted); font-size: 14px; font-weight: 600; }
+.setup-checklist { display: grid; gap: 16px; min-width: 0; }
+.setup-checklist[hidden] { display: none; }
 .setup-section { display: grid; gap: 8px; min-width: 0; }
 .setup-section h2 { margin: 0; font-size: 15px; }
 .setup-rows { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; border: 1px solid var(--border);
-  border-radius: 0.5rem; background: var(--surface); }
-/* The mark, the words, and the step: the step under the words on a narrow screen, never under the mark. */
-.setup-row { display: grid; grid-template-columns: 1.2em minmax(0, 1fr) auto; align-items: baseline; gap: 4px 12px;
-  padding: 10px 12px; min-width: 0; }
+  border-radius: var(--wc-radius, 9px); background: var(--surface); }
+.setup-row {
+  display: grid; grid-template-columns: 1em minmax(0, 1fr) fit-content(9.5rem);
+  align-items: center; gap: 4px 10px; padding: 8px 12px; min-width: 0;
+}
 .setup-row + .setup-row { border-top: 1px solid var(--border); }
 .setup-row-mark { color: var(--muted); }
 .setup-row[${SETUP_ROW_STATE_ATTR}="done"] .setup-row-mark { color: var(--accent, var(--fg)); }
-.setup-row-text { min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+.setup-row-text { min-width: 0; font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; }
 .setup-row-detail { display: block; color: var(--muted); font-size: 13px; }
-.setup-row-action { font-size: 13px; font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
-.setup-row-action:hover, .setup-row-action:focus-visible { text-decoration: underline; }
-button.setup-row-action { font: inherit; font-size: 13px; font-weight: 600; padding: 4px 10px; border-radius: 0.375rem;
-  border: 1px solid var(--border); background: var(--surface); color: var(--fg); cursor: pointer; }
-button.setup-row-action[disabled] { opacity: 0.6; cursor: progress; }
+.setup-row-action {
+  box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center;
+  min-width: 0; max-width: 100%; min-height: var(--wc-control-h, 40px);
+  padding: 5px 10px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px);
+  background: var(--surface); color: var(--fg); font: inherit; font-size: 13px; font-weight: 600;
+  line-height: 1.3; text-decoration: none; text-align: center; white-space: normal; overflow-wrap: anywhere;
+  justify-self: end; cursor: pointer;
+}
+.setup-row-action:hover { background: var(--surface-subtle, var(--surface)); border-color: var(--border-strong, var(--border)); }
+.setup-row-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.setup-row-action[disabled] { opacity: 0.6; cursor: progress; }
+.setup-priority .setup-row[${SETUP_ROW_STATE_ATTR}="todo"] .setup-row-action { color: var(--accent, var(--fg)); }
 .setup-row-error { grid-column: 2 / -1; margin: 0; font-size: 12px; color: var(--danger, var(--fg)); }
-@media (max-width: 480px) {
+@media (max-width: 660px), (pointer: coarse) {
+  .setup-row-action { min-height: max(44px, var(--wc-control-h, 40px)); }
+}
+@media (max-width: 330px) {
   .setup-row { grid-template-columns: 1.2em minmax(0, 1fr); }
   .setup-row > .setup-row-action { grid-column: 2; justify-self: start; }
 }
@@ -150,12 +222,14 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
 
   let disposed = false;
   /** Each line's latest read: an answer to an older one is dropped, whatever another line reads meanwhile. */
-  const generations: Record<Line, number> = { features: 0, chat: 0, recipes: 0, packs: 0, hints: 0 };
+  const generations: Record<Line, number> = { features: 0, chat: 0, recipes: 0, packs: 0, hints: 0, automations: 0 };
   let features: Read<ChatSetupFeatureState[]> = { state: 'checking' };
   let chat: Read<boolean> = { state: 'checking' };
   let recipes: Read<boolean> = { state: 'checking' };
   let packs: Read<PackNeedsView> = { state: 'checking' };
   let hints: Read<ChatHintNotNow[]> = { state: 'checking' };
+  /** `older`: a server without the call, which has no AI automation. */
+  let automations: Read<AutomationLine[] | 'older'> = { state: 'checking' };
   /** A "Show it again" on its way, or the error it met, by key. */
   const restoring = new Map<string, { readonly state: 'running' } | { readonly state: 'failed'; readonly error: string }>();
   let stopPacks: (() => void) | null = null;
@@ -169,6 +243,7 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
   const link = (text: string, href: string, label?: string): HTMLAnchorElement => {
     const anchor = el('a', 'setup-row-action', text);
     anchor.setAttribute('href', href);
+    anchor.setAttribute('tabindex', '0');
     if (label !== undefined) anchor.setAttribute('aria-label', label);
     return anchor;
   };
@@ -177,7 +252,7 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
     state: 'done' | 'todo' | 'unknown' | 'checking' | 'aside',
     text: string,
     action?: HTMLElement,
-    detail?: string,
+    detail?: string | readonly string[],
   ): HTMLLIElement => {
     const item = el('li', 'setup-row');
     item.setAttribute(SETUP_ROW_ATTR, key);
@@ -186,7 +261,10 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
     mark.setAttribute('aria-hidden', 'true');
     item.appendChild(mark);
     const words = el('span', 'setup-row-text', text);
-    if (detail !== undefined) words.appendChild(el('span', 'setup-row-detail', detail));
+    // Each on its own line: an AI automation's gaps are sentences.
+    for (const each of detail === undefined ? [] : typeof detail === 'string' ? [detail] : detail) {
+      words.appendChild(el('span', 'setup-row-detail', each));
+    }
     item.appendChild(words);
     if (action !== undefined) item.appendChild(action);
     return item;
@@ -221,13 +299,14 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
     return (['mail', 'calendar', 'file'] as const).map((feature) => {
       const lane = serializeShellRoute('connections', feature);
       const connected = known.get(feature);
-      if (connected === true) return row(`feature:${feature}`, 'done', FEATURE_DONE[feature], link('Open', lane, `Open ${FEATURE_NAME[feature]} in Connections`));
+      const manage = () => link(`Open ${FEATURE_NAME[feature]}`, lane, `Open ${FEATURE_NAME[feature]} in Connections`);
+      if (connected === true) return row(`feature:${feature}`, 'done', FEATURE_DONE[feature], manage());
       if (connected === false) {
         const words = featureStepWords(feature);
         return row(`feature:${feature}`, 'todo', words.lead, link(words.link, lane));
       }
       return row(`feature:${feature}`, 'unknown', `Recued could not check your ${FEATURE_NAME[feature]}.`,
-        link('Open', lane, `Open ${FEATURE_NAME[feature]} in Connections`));
+        manage());
     });
   };
 
@@ -242,7 +321,20 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
         link('Packs', serializeShellRoute('packs')))];
     }
     return view.needs.map((need) => row(`pack:${need.slug}`, 'todo', need.name,
-      link('Open', serializeShellRoute('packs', need.slug), `Open ${need.name}`), need.labels.join(' · ')));
+      link('Open pack', serializeShellRoute('packs', need.slug), `Open pack ${need.name}`), need.labels.join(' · ')));
+  };
+
+  /** D-410 slice 4b — a line for each AI automation, its gaps under it. None while it is read: most servers have none, so
+   *  a line that would go again is never shown; the summary says the page is checking meanwhile. */
+  const automationRows = (): HTMLElement[] => {
+    if (opts.callers.aiAutomations === undefined || automations.state === 'checking') return [];
+    if (automations.state === 'failed') {
+      return [row('automations', 'unknown', 'Recued could not read your AI automations.',
+        link('Open Automation', serializeShellRoute('automation')))];
+    }
+    if (automations.value === 'older') return [];
+    return automations.value.map((line) =>
+      row(line.key, line.state, line.text, link(line.step, line.href, `${line.step} “${line.name}”`), line.gaps));
   };
 
   const recipeRows = (): HTMLElement[] => {
@@ -273,74 +365,68 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
     });
   };
 
-  /** What is left to set up, or null while a read that decides it is on its way. */
-  const outstanding = (): number | null => {
-    if (chat.state === 'checking' || features.state === 'checking'
-      || (opts.callers.packs !== undefined && packs.state === 'checking')
-      || (opts.callers.anyRecipe !== undefined && recipes.state === 'checking')) return null;
-    let left = 0;
-    if (chat.state === 'ready' && !chat.value) left += 1;
-    if (features.state === 'ready') left += features.value.filter((entry) => entry.connected === false).length;
-    if (packs.state === 'ready') left += packs.value.installed === 0 ? 1 : packs.value.needs.length;
-    if (recipes.state === 'ready' && !recipes.value) left += 1;
-    return left;
-  };
-  /** Whether a line could not be read: then "nothing left" cannot be said. */
-  const anyUnknown = (): boolean => chat.state === 'failed' || features.state === 'failed'
-    || (features.state === 'ready' && (features.value.length < 3 || features.value.some((entry) => entry.connected === null)))
-    || opts.callers.packs === undefined || packs.state === 'failed' || recipes.state === 'failed';
+  const checking = (): boolean => chat.state === 'checking' || features.state === 'checking'
+    || (opts.callers.packs !== undefined && packs.state === 'checking')
+    || (opts.callers.anyRecipe !== undefined && recipes.state === 'checking')
+    || (opts.callers.aiAutomations !== undefined && automations.state === 'checking');
 
   const header = el('header');
   const title = el('h1', undefined, 'Set up');
   title.setAttribute(SETUP_ROUTE_HEADING_ATTR, '');
   title.setAttribute('tabindex', '-1');
   header.appendChild(title);
-  header.appendChild(el('p', 'setup-intro', 'What Recued can reach, and what is still missing. Each step opens the page that does it.'));
   const summary = el('p');
   summary.setAttribute(SETUP_SUMMARY_ATTR, '');
   summary.setAttribute('role', 'status');
   header.appendChild(summary);
   root.appendChild(header);
+  const priority = el('div', 'setup-checklist setup-priority');
+  root.appendChild(priority);
   const focusBlocks = opts.callers.focusBlocks ? mountFocusBlockSetup(doc, opts.callers.focusBlocks) : null;
   if (focusBlocks) root.appendChild(focusBlocks.element);
-  const checklist = el('div', 'setup-checklist');
-  root.appendChild(checklist);
+  const review = el('div', 'setup-checklist setup-review');
+  root.appendChild(review);
   const desktop = focusBlocks ? doc.defaultView?.matchMedia?.(SETUP_DESKTOP_MEDIA) : undefined;
-  const placeSections = (): void => {
-    if (!focusBlocks || !desktop) return;
+  const updateDesktopLayout = (event?: MediaQueryListEvent): void => {
+    if (!desktop) return;
     root.toggleAttribute('data-setup-desktop', desktop.matches);
-    const [first, second] = desktop.matches ? [checklist, focusBlocks.element] : [focusBlocks.element, checklist];
-    if (first.nextElementSibling === second) return;
-    // Keep DOM order aligned with the layout. Move the sibling outside keyboard focus.
-    if (first.contains(doc.activeElement)) root.appendChild(second);
-    else root.insertBefore(first, second);
+    const active = doc.activeElement;
+    if (event && active && root.contains(active)) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   };
-  placeSections();
-  desktop?.addEventListener('change', placeSections);
+  updateDesktopLayout();
+  desktop?.addEventListener('change', updateDesktopLayout);
 
   const paint = (): void => {
     if (disposed) return;
     // D-405 slice 9 — the line focus was on, and whether on its step, so a page drawn again keeps it.
     const active = doc.activeElement as HTMLElement | null | undefined;
-    const focusedInside = active !== null && active !== undefined && checklist.contains?.(active) === true;
+    const focusedInside = active != null && (priority.contains?.(active) === true || review.contains?.(active) === true);
     const focusedRow = focusedInside ? active.closest?.(`[${SETUP_ROW_ATTR}]`)?.getAttribute(SETUP_ROW_ATTR) ?? null : null;
-    while (checklist.firstChild) checklist.removeChild(checklist.firstChild);
-    const left = outstanding();
-    summary.textContent = left === null ? 'Checking…'
+    for (const column of [priority, review]) while (column.firstChild) column.removeChild(column.firstChild);
+    const steps = [...chatRows(), ...featureRows(), ...packRows(), ...automationRows(), ...recipeRows(), ...hintRows()];
+    const needed = steps.filter(item => item.getAttribute(SETUP_ROW_STATE_ATTR) === 'todo');
+    const checks = steps.filter(item => {
+      const state = item.getAttribute(SETUP_ROW_STATE_ATTR);
+      return state === 'unknown' || state === 'checking';
+    });
+    const ready = steps.filter(item => item.getAttribute(SETUP_ROW_STATE_ATTR) === 'done');
+    const aside = steps.filter(item => item.getAttribute(SETUP_ROW_STATE_ATTR) === 'aside');
+    const left = needed.length;
+    const description = checking() ? 'Checking…'
       : left > 0 ? `${String(left)} ${left === 1 ? 'thing' : 'things'} to set up.`
-        : anyUnknown() ? 'Nothing else to set up that Recued could check.' : 'Everything here is set up.';
-    checklist.appendChild(section('chat', 'Chat', chatRows()));
-    checklist.appendChild(section('features', 'Mail, calendar and files', featureRows()));
-    checklist.appendChild(section('packs', 'Packs', packRows()));
-    const recipeLines = recipeRows();
-    if (recipeLines.length > 0) checklist.appendChild(section('recipes', 'Recipes', recipeLines));
-    const hintLines = hintRows();
-    if (hintLines.length > 0) checklist.appendChild(section('hints', 'Hints you set aside', hintLines));
+        : checks.length > 0 ? 'Nothing else to set up that Recued could check.' : 'Everything here is set up.';
+    if (summary.textContent !== description) summary.textContent = description;
+    if (needed.length > 0) priority.appendChild(section('needs-setup', 'Needs setup', needed));
+    if (checks.length > 0) priority.appendChild(section('checks', 'Setup checks', checks));
+    if (ready.length > 0) review.appendChild(section('ready', 'Ready', ready));
+    if (aside.length > 0) review.appendChild(section('hints', 'Hints you set aside', aside));
+    priority.hidden = needed.length === 0 && checks.length === 0;
+    review.hidden = ready.length === 0 && aside.length === 0;
     if (focusedInside) {
-      // The same line's step, else the heading: never lost to the page's body.
-      const again = focusedRow === null ? null
-        : root.querySelector?.(`[${SETUP_ROW_ATTR}="${focusedRow}"] .setup-row-action`) as HTMLElement | null | undefined;
-      (again ?? root.querySelector?.(`[${SETUP_ROUTE_HEADING_ATTR}]`) as HTMLElement | null | undefined)?.focus?.();
+      // A resolved line can move between groups while its action has focus.
+      const again = steps.find(item => item.getAttribute(SETUP_ROW_ATTR) === focusedRow)
+        ?.querySelector?.<HTMLElement>('.setup-row-action');
+      (again ?? title).focus?.();
     }
   };
 
@@ -380,6 +466,7 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
       if (lines.has('recipes')) recipes = { state: 'checking' };
       if (lines.has('packs')) packs = { state: 'checking' };
       if (lines.has('hints')) hints = { state: 'checking' };
+      if (lines.has('automations')) automations = { state: 'checking' };
       paint();
     }
     if (lines.has('features')) {
@@ -396,6 +483,15 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
     }
     if (lines.has('recipes') && opts.callers.anyRecipe !== undefined) {
       settle('recipes', opts.callers.anyRecipe(), () => recipes, (next) => { recipes = next; });
+    }
+    if (lines.has('automations') && opts.callers.aiAutomations !== undefined) {
+      settle('automations', opts.callers.aiAutomations().then(
+        (answer): AutomationLine[] | 'older' => automationLinesOf(answer),
+        (error: unknown): 'older' => {
+          if (classifyRpcError(error).code === 'unknown_method') return 'older';
+          throw error;
+        },
+      ), () => automations, (next) => { automations = next; });
     }
     if (lines.has('hints') && opts.callers.hints !== undefined) {
       settle('hints', opts.callers.hints.list().then((answer) => chatHintsNotNowOf(answer?.not_now)
@@ -432,11 +528,14 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
     }, opts.settleMs ?? SETUP_SETTLE_MS);
   };
   const stops: Array<() => void> = opts.subscribe === undefined ? [] : [
-    // A pack brings recipes, and needs of its own.
-    opts.subscribe('pack_installed', () => later(['packs', 'recipes'])),
-    opts.subscribe('pack_uninstalled', () => later(['packs', 'recipes'])),
+    // A pack brings recipes, and needs of its own, and may bring an AI automation or the app one looks up.
+    opts.subscribe('pack_installed', () => later(['packs', 'recipes', 'automations'])),
+    opts.subscribe('pack_uninstalled', () => later(['packs', 'recipes', 'automations'])),
     // A connection or a sign-in changed what a recipe can run: a pack's needs, and a cloud file source.
     opts.subscribe('recipe_runnability_changed', () => later(['packs', 'features'])),
+    // D-410 slice 4b — a dish made, switched, re-set or removed, or a trigger changed: whether an AI automation is on,
+    // its settings, and the mail it works.
+    opts.subscribe('automation_rule_changed', () => later(['automations'])),
     opts.subscribe('connection.vendor_oauth_completed', () => later(['packs', 'features'])),
     // Records of a feature arriving: one is connected. Once the page says so, a sync's many records say
     // nothing new, and read nothing.
@@ -461,7 +560,7 @@ export const bootstrapSetupRoute = (opts: BootstrapSetupRouteOptions): SetupRout
       if (timer !== undefined) clearTimeout(timer);
       for (const stop of stops) stop();
       doc.removeEventListener?.('visibilitychange', onShown);
-      desktop?.removeEventListener('change', placeSections);
+      desktop?.removeEventListener('change', updateDesktopLayout);
       stopPacks?.();
       focusBlocks?.dispose();
       root.remove?.();

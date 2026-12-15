@@ -12,6 +12,11 @@ import { bootstrapDataRoute, type BootstrapDataRouteOptions, type DataRoute } fr
 import { newSavedViewCreateAttempt, checkSavedViewCreation, submitSavedViewCreation, type SavedViewCreateAttempt, type SavedViewCreateResult } from './saved-view-creation.js';
 import { stampZone } from '@recued/ui-shared';
 import { serializeShellRoute } from '../shell/route.js';
+import { readListScroll, restoreListScroll } from '../shell/list-preview-continuity.js';
+import {
+  createSavedViewDirectoryHeader, SAVED_VIEW_DIRECTORY_STYLES,
+  type SavedViewDirectoryGroup, type SavedViewDirectoryNavigation,
+} from './saved-view-directory.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 
 export interface SavedDataViewsClient {
@@ -40,6 +45,7 @@ export interface SavedDataRouteOptions extends BootstrapDataRouteOptions {
   serverTimeZone?: () => string | undefined;
   savedViews: SavedDataViewsClient;
   savedViewId?: string;
+  directoryNavigation?: SavedViewDirectoryNavigation;
   viewSearchReturn?: { hash: string; destinationHash: string; selection: SavedViewSearchRow };
   /** D-291 — which half of this module the host wants.
    *
@@ -94,17 +100,22 @@ const alertUnavailable = (view: SavedDataView): string => view.alert?.enabled &&
   ? `<p class="saved-data-alert-help">Open this view to check its ${view.definition.tab === 'records' ? 'pack and filters' : 'source and filters'}. Alerts resume when the data is available.</p>`
   : '';
 
+const alertBadge = (view: SavedDataView): string => {
+  const state = !view.alert ? 'off' : !view.alert.enabled ? 'paused' : view.alert.status === 'unavailable' ? 'waiting' : 'on';
+  const [status] = alertSummary(view).split(' · ', 1);
+  return `<span class="saved-data-alert-state" data-alert-state="${state}">${e(status!)}</span>`;
+};
+
 const alertControls = (
   view: SavedDataView, disabled: boolean, pendingId: string | null,
-  placement: 'library' | 'inline' | 'toolbar' = 'library', expanded = false,
+  placement: 'library' | 'inline' | 'toolbar' | 'directory-actions' = 'library', expanded = false,
 ): string => {
   if (!savedDataViewSupportsAlerts(view.definition)) return '';
   const action = !view.alert ? 'Notify me' : view.alert.enabled ? 'Pause alerts' : 'Resume alerts';
   const pending = pendingId === view.id;
   const label = pending ? !view.alert ? 'Turning on alerts…' : view.alert.enabled ? 'Pausing alerts…' : 'Resuming alerts…' : action;
-  const state = !view.alert ? 'off' : !view.alert.enabled ? 'paused' : view.alert.status === 'unavailable' ? 'waiting' : 'on';
   const [status, ...activity] = alertSummary(view).split(' · ');
-  const badge = `<span class="saved-data-alert-state" data-alert-state="${state}">${e(status!)}</span>`;
+  const badge = alertBadge(view);
   const detail = activity.length ? `<span class="saved-data-alert-detail">${e(activity.join(' · '))}</span>` : '';
   const toolbar = placement === 'toolbar';
   const statusControl = toolbar ? `<details class="saved-data-reader-disclosure" data-view-alert-details${expanded ? ' open' : ''}>
@@ -112,15 +123,32 @@ const alertControls = (
     <div class="saved-data-reader-popover" data-view-alert-details-panel role="region" aria-label="Alert details" tabindex="0">
       ${detail}<p>${ALERT_GUIDANCE}</p>
     </div>
-  </details>` : badge;
-  return `<div class="saved-data-alert" data-view-alert="${e(view.id)}"${placement !== 'library' ? ` data-opened-view-alert="${placement}"` : ''} aria-busy="${pending}">
+  </details>` : placement === 'directory-actions' ? '' : badge;
+  return `<div class="saved-data-alert" data-view-alert="${e(view.id)}"${placement === 'inline' || toolbar ? ` data-opened-view-alert="${placement}"` : ''} aria-busy="${pending}">
     ${statusControl}
     <button type="button"${toolbar ? ' class="wc-button"' : ''} data-view-action="alert" data-view-id="${e(view.id)}"
       aria-label="${e(label)} for ${e(view.name)}"${placement !== 'library' && pending ? ' aria-disabled="true"' : disabled ? ' disabled' : ''}>${label}</button>
     ${toolbar ? '' : detail}
-    ${placement === 'inline' ? alertUnavailable(view) : ''}
+    ${placement === 'inline' || placement === 'directory-actions' ? alertUnavailable(view) : ''}
+    ${placement === 'directory-actions' ? `<p class="saved-data-alert-help">${ALERT_GUIDANCE}</p>` : ''}
   </div>`;
 };
+const viewName = (view: SavedDataView, includeSource = false): string => {
+  const name = e(view.name);
+  const sourceId = `saved-view-source-${e(view.id)}`;
+  const source = includeSource && view.pack ? `<small id="${sourceId}">From ${e(view.pack.slug)}</small>` : '';
+  return view.hidden ? `<span class="saved-data-pack-name">${name}${source}</span>`
+    : `<a href="${e(savedDataViewHref(view.id))}" tabindex="0" data-view-action="open" data-view-id="${e(view.id)}"${source
+      ? ` aria-label="${name}" aria-describedby="${sourceId}"` : ''}>${name}${source}</a>`;
+};
+
+const viewManagement = (view: SavedDataView, busy: boolean, popup: string, pendingHiddenId: string | null): string =>
+  view.pack === undefined ? `
+    <button type="button" data-view-action="rename" data-view-id="${e(view.id)}" aria-label="Rename ${e(view.name)}"${popup}${busy ? ' disabled' : ''}>Rename</button>
+    <button type="button" data-view-action="delete" data-view-id="${e(view.id)}" aria-label="Delete ${e(view.name)}"${popup}${busy ? ' disabled' : ''}>Delete</button>`
+    : `<button type="button" data-view-action="hide" data-view-id="${e(view.id)}" aria-label="${view.hidden ? 'Show' : 'Hide'} ${e(view.name)}"
+      ${pendingHiddenId === view.id ? 'aria-disabled="true" aria-busy="true"' : busy ? 'disabled' : ''}>${pendingHiddenId === view.id ? '…' : view.hidden ? 'Show' : 'Hide'}</button>`;
+
 const renderRouteTitle = (title: 'Data' | 'Saved views'): string =>
   `<h1 class="data-title" data-recued-data-route-heading tabindex="-1">${title}</h1>`;
 
@@ -310,18 +338,6 @@ const STYLES = `
   .saved-data-pack-origin { color:var(--muted, #667085); font-size:12px; white-space:nowrap; }
   .saved-data-library-groups, .saved-data-library-group { display:contents; }
   .saved-data-own-heading { display:none; }
-  @media ${DESKTOP_SAVED_VIEW_MEDIA} {
-    [data-view-directory] .saved-data-library-groups {
-      display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr)); align-items:start; gap:16px;
-    }
-    [data-view-directory] .saved-data-library-group {
-      display:block; min-width:0; padding:12px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface);
-    }
-    [data-view-directory] :is(.saved-data-own-heading,.saved-data-pack-heading) {
-      display:block; margin:0 0 8px; font-size:16px; line-height:1.35;
-    }
-    [data-view-directory] .saved-data-pack-origin { min-width:0; max-width:100%; white-space:normal; overflow-wrap:anywhere; }
-  }
   /* D-300 — a pack update replaced a view the owner had set up. */
   .saved-data-retired { display:flex; flex-direction:column; gap:8px; margin:12px 0; }
   .saved-data-retired-item { padding:10px 12px; border:1px solid var(--warn, #b54708); border-left-width:3px;
@@ -378,7 +394,7 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
   if (doc.head.querySelector('style[data-saved-data-styles]') === null) {
     const style = doc.createElement('style');
     style.setAttribute('data-saved-data-styles', '');
-    style.textContent = STYLES;
+    style.textContent = STYLES + SAVED_VIEW_DIRECTORY_STYLES;
     doc.head.appendChild(style);
   }
   const frame = doc.createElement('div');
@@ -392,10 +408,16 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
   opts.root.appendChild(frame);
   const chrome = opts.chrome ?? 'data';
   const isDirectory = chrome === 'views' && opts.savedViewId === undefined;
+  if (isDirectory) frame.setAttribute('data-saved-view-directory', '');
+  let directoryReturn = isDirectory ? opts.directoryNavigation?.restoreDirectory() : undefined;
+  let directoryGroup: SavedViewDirectoryGroup = directoryReturn?.group ?? 'all';
+  let directoryQuery = directoryReturn?.query ?? '';
+  let openActions = directoryReturn?.openActions ?? null;
+  const directory = isDirectory ? createSavedViewDirectoryHeader(doc, tools, directoryQuery) : undefined;
   // The header slots stay connected while the saved-view editor and messages repaint.
   const dataHeader = chrome === 'data' && opts.savedViewId === undefined && opts.viewSearchReturn === undefined
     && doc.defaultView?.matchMedia ? createDataHeader(doc, tools) : undefined;
-  const panels = dataHeader?.panels ?? tools;
+  const panels = directory?.panels ?? dataHeader?.panels ?? tools;
   let lastHeaderActions = '';
   let child: DataRoute | null = null;
   let viewSearchReturn = opts.viewSearchReturn;
@@ -449,7 +471,7 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
         if (target) break;
       }
     }
-    target ??= tools.querySelector<HTMLElement>('details > summary') ?? tools.querySelector<HTMLElement>('h1') ?? undefined;
+    target ??= directory?.search ?? tools.querySelector<HTMLElement>('details > summary') ?? tools.querySelector<HTMLElement>('h1') ?? undefined;
     target?.focus?.(reveal ? undefined : { preventScroll: true });
   };
   // A completed view write must not pull focus out of a Data action started
@@ -458,7 +480,8 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
   const canFocusCompletion = (): boolean => {
     const active = doc.activeElement;
     return active == null || active === doc.body || active === opts.root
-      || (tools.contains?.(active) === true && !dataHeader?.lens.contains(active) && !dataHeader?.rail.contains(active));
+      || (tools.contains?.(active) === true && !dataHeader?.lens.contains(active) && !dataHeader?.rail.contains(active)
+        && active !== directory?.search && active.getAttribute('data-view-action') !== 'directory-group');
   };
   const switcherBreakpoint = chrome === 'views' && opts.savedViewId !== undefined
     ? doc.defaultView?.matchMedia?.(DESKTOP_SAVED_VIEW_MEDIA) : undefined;
@@ -479,6 +502,47 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
    *  `selectedView = null` while its filters stay on screen, and hiding the
    *  button there strands the owner with settings they can see, cannot save,
    *  and lose on the next navigation. Caught by the e2e, not by a unit test. */
+  const renderDirectory = (own: SavedDataView[], packs: SavedDataView[], popup: string): string => {
+    const fold = (text: string): string => text.normalize('NFKC').toLowerCase();
+    const words = fold(directoryQuery).trim().split(/\s+/u).filter(Boolean);
+    const matches = (view: SavedDataView): boolean => {
+      const text = fold([view.name, view.pack?.slug, view.pack?.publisher].join(' '));
+      return words.every(word => text.includes(word));
+    };
+    const personal = directoryGroup === 'packs' ? [] : own.filter(matches);
+    const packaged = directoryGroup === 'own' ? [] : packs.filter(matches);
+    if (openActions !== null && !directoryReturn && ![...personal, ...packaged].some(view => view.id === openActions)) {
+      openActions = null;
+    }
+    const row = (view: SavedDataView): string => {
+      const opened = view.id === openActions;
+      const actionId = `saved-view-actions-${view.id}`;
+      const actions = opened ? `${viewManagement(view, busy, popup, pendingHiddenId)}
+        ${view.hidden ? '' : alertControls(view, busy, pendingAlertId, 'directory-actions')}` : '';
+      return `<li data-view-directory-row="${e(view.id)}"${view.hidden ? ' data-view-hidden' : ''}>
+        <div class="saved-view-directory-identity">${viewName(view, true)}</div>
+        <span class="saved-view-directory-meta">${view.hidden ? 'Hidden'
+          : savedDataViewSupportsAlerts(view.definition) ? alertBadge(view) : ''}</span>
+        <button type="button" data-view-action="row-actions" data-view-id="${e(view.id)}" aria-label="Actions for ${e(view.name)}"
+          aria-controls="${e(actionId)}" aria-expanded="${opened}">Actions</button>
+        <div class="saved-view-directory-actions" id="${e(actionId)}"${opened ? '' : ' hidden'}>${actions}</div>
+      </li>`;
+    };
+    const group = (id: string, name: string, rows: SavedDataView[]): string => rows.length === 0 ? '' : `
+      <section class="saved-data-library-group" aria-labelledby="${id}">
+        <h2 id="${id}">${name}</h2>
+        <ul>${rows.map(row).join('')}</ul>
+      </section>`;
+    if (views.length === 0) return '';
+    const empty = words.length ? 'No saved views match your search.'
+      : directoryGroup === 'packs' ? 'No saved views from packs yet.' : 'No personal views yet.';
+    return `<div class="saved-view-directory-list" data-view-library data-view-directory-group="${directoryGroup}">
+      ${personal.length || packaged.length ? `<div class="saved-data-library-groups">
+          ${group('saved-data-own-title', 'Your views', personal)}
+          ${group('saved-data-packs-title', 'From packs', packaged)}
+        </div>` : `<p role="status">${empty}</p>`}
+    </div>`;
+  };
   const render = (returnTo?: ViewFocus): void => {
     if (disposed) return;
     const active = doc.activeElement as HTMLInputElement | null;
@@ -504,6 +568,7 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       conflictReview = null;
     }
     const candidate = createAttempt?.input.request.definition ?? (edit?.kind === 'create' ? edit.reviewed : undefined) ?? definition;
+    directory?.setState(directoryGroup, listing, busy);
     const desktopManagement = canManageInDialog();
     const managePopup = desktopManagement ? ' aria-haspopup="dialog"' : '';
     const dialogKind: ViewDialogKind | null = edit?.kind === 'create' && canReviewInDialog(candidate) ? 'create'
@@ -567,13 +632,15 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       lastHeaderActions = actions;
       if (viewsLinkFocused) dataHeader.actions.querySelector<HTMLElement>('.saved-data-views-link')?.focus({ preventScroll: true });
     }
-    const header = dataHeader ? '' : `
+    const header = dataHeader || directory ? '' : `
       <header class="saved-data-header${desktopView ? ' saved-data-reader-header' : ''}">${desktopView === null ? title : `
         <div class="saved-data-reader-title">
           ${title}${renderViewSwitcher(desktopView, ownViews, packViews, previousSwitcher?.open === true)}
         </div>`}
       ${viewSearchReturn ? `<a class="rx-btn rx-btn-outline" data-search-saved-view-return href="${e(viewSearchReturn.hash)}">Back to search</a>` : ''}
         <div class="saved-data-header-actions">${actions}</div></header>`;
+    const noticeMarkup = notice === null ? '' : `<p role="status" tabindex="-1" data-view-notice>${e(notice)}</p>`;
+    const directoryError = isDirectory && edit === null && deleting === null;
     const html = `${header}
       ${chrome !== 'views' ? '' : `${listing ? '<p role="status">Loading saved views…</p>' : ''}
         ${listError === null || managementDialog || conflictDialog ? '' : `<p role="alert">${e(listError)}</p>`}
@@ -588,16 +655,16 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
           <button type="button" data-view-action="retired-dismiss" data-view-id="${e(view.id)}" ${busy ? 'disabled' : ''}>Dismiss</button>
         </div>`).join('')}
       </section>` : ''}
-      ${chrome === 'data' || desktopView !== null ? '' : `<details data-view-library${isDirectory ? ' data-view-directory' : ''} ${listOpen ? 'open' : ''}><summary>Saved views${views.length ? ` (${views.length})` : ''}</summary>
+      ${isDirectory ? noticeMarkup + (directoryError ? error : '') + renderDirectory(ownViews, packViews, managePopup)
+        : chrome === 'data' || desktopView !== null ? '' : `<details data-view-library ${listOpen ? 'open' : ''}><summary>Saved views${views.length ? ` (${views.length})` : ''}</summary>
         <p>Open a view to reload its current records on this server.</p>
         ${views.some(view => savedDataViewSupportsAlerts(view.definition)) ? '<p>Alerts notify you when additional tasks or records match the saved filters. Checks run every minute while this server runs. Enabling or resuming starts from the current matches.</p>' : ''}
         <div class="saved-data-library-groups">
           ${ownViews.length ? `<section class="saved-data-library-group" aria-labelledby="saved-data-own-title">
             <h3 class="saved-data-own-heading" id="saved-data-own-title">Your views</h3>
             <ul>${ownViews.map((view) => `<li>
-              <a href="${e(savedDataViewHref(view.id))}" data-view-action="open" data-view-id="${e(view.id)}">${e(view.name)}</a>
-              <button type="button" data-view-action="rename" data-view-id="${e(view.id)}" aria-label="Rename ${e(view.name)}"${managePopup}${busy ? ' disabled' : ''}>Rename</button>
-              <button type="button" data-view-action="delete" data-view-id="${e(view.id)}" aria-label="Delete ${e(view.name)}"${managePopup}${busy ? ' disabled' : ''}>Delete</button>
+              ${viewName(view)}
+              ${viewManagement(view, busy, managePopup, pendingHiddenId)}
               ${alertControls(view, busy, pendingAlertId)}
             </li>`).join('')}</ul>
           </section>` : ''}
@@ -605,13 +672,10 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
             <h3 class="saved-data-pack-heading" id="saved-data-packs-title">From packs</h3>
             <p class="saved-data-pack-help">A pack sets these names and settings, and resets them when it updates. Hide one to drop it from your list — hiding is yours and survives the update.</p>
             <ul class="saved-data-pack-views">${packViews.map((view) => `<li ${view.hidden ? 'data-view-hidden=""' : ''}>
-              ${view.hidden
-                ? `<span class="saved-data-pack-name">${e(view.name)}</span>`
-                : `<a href="${e(savedDataViewHref(view.id))}" data-view-action="open" data-view-id="${e(view.id)}">${e(view.name)}</a>`}
+              ${viewName(view)}
               <span class="saved-data-pack-origin">From ${e(view.pack!.slug)}</span>
               ${view.hidden ? '<span class="saved-data-pack-origin">Hidden</span>' : ''}
-              <button type="button" data-view-action="hide" data-view-id="${e(view.id)}" aria-label="${view.hidden ? 'Show' : 'Hide'} ${e(view.name)}"
-                ${pendingHiddenId === view.id ? 'aria-disabled="true" aria-busy="true"' : busy ? 'disabled' : ''}>${pendingHiddenId === view.id ? '…' : view.hidden ? 'Show' : 'Hide'}</button>
+              ${viewManagement(view, busy, managePopup, pendingHiddenId)}
               ${view.hidden ? '' : alertControls(view, busy, pendingAlertId)}
             </li>`).join('')}</ul>
           </section>` : ''}
@@ -628,8 +692,8 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       ${edit === null ? '' : renderViewEditor(edit, createAttempt, busy, dialogKind === 'create' || dialogKind === 'rename', error, reviewRefresh)}
       ${deleting === null ? '' : renderViewDelete(deleting, busy, dialogKind === 'delete', error, reviewRefresh)}
       ${conflictDialog && conflictReview ? renderConflictReview(conflictReview, busy, error) : ''}
-      ${modal ? '' : error}
-      ${notice === null ? '' : `<p role="status" tabindex="-1" data-view-notice>${e(notice)}</p>`}`;
+      ${modal || directoryError ? '' : error}
+      ${isDirectory ? '' : noticeMarkup}`;
     const previousDialog = panels.querySelector<HTMLDialogElement>(VIEW_DIALOG);
     const previousKind = previousDialog?.getAttribute('data-saved-view-dialog') ?? null;
     const restoreConflictFocus = previousKind === 'conflict' && canFocusCompletion();
@@ -700,7 +764,7 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
         if (selection !== null) input?.setSelectionRange(selection[0] ?? 0, selection[1] ?? 0, selection[2] ?? undefined);
       }
       if (!input && formOrigin) restoreViewFocus(formOrigin, false);
-    } else if (action !== null && action !== undefined) {
+    } else if (action !== null && action !== undefined && action !== 'directory-group') {
       const target = viewControls().find(element => element.getAttribute('data-view-action') === action
         && element.getAttribute('data-view-id') === id);
       if (target) target.focus(focusOptions);
@@ -761,7 +825,22 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       if (disposed || seq !== listSeq) return;
       listError = humanizeRpcError(error);
     } finally {
-      if (!disposed && seq === listSeq) { listing = false; render(); }
+      if (!disposed && seq === listSeq) {
+        listing = false;
+        render();
+        if (directoryReturn && listError === null) {
+          const origin = directoryReturn;
+          directoryReturn = undefined;
+          const link = viewControls().find(control => control.getAttribute('data-view-action') === 'open'
+            && control.getAttribute('data-view-id') === origin.id);
+          restoreListScroll(opts.root, origin.scroll);
+          if (link) {
+            link.focus({ preventScroll: true });
+            const rect = link.getBoundingClientRect(), bounds = opts.root.getBoundingClientRect();
+            if (rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1) link.scrollIntoView({ block: 'nearest' });
+          } else directory?.search.focus();
+        }
+      }
     }
   };
   const showLoadError = (message: string): void => {
@@ -786,6 +865,22 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       onViewChange: (definition) => {
         if (definition !== null) lastDefinition = definition;
         opts.onViewChange?.(definition);
+        render();
+      },
+      onSavedViewReviewed: (reviewed) => {
+        if (selectedView?.id !== reviewed.id || selectedView.revision >= reviewed.revision
+          || (conflictView !== null && conflictView.revision > reviewed.revision)) return;
+        views = views.map(entry => entry.id === reviewed.id ? reviewed : entry);
+        listSeq += 1;
+        listing = false;
+        if (sameSavedDataViewDefinition(selectedView.definition, reviewed.definition)) {
+          selectedView = reviewed;
+          conflictView = null;
+          conflictReview = null;
+        } else {
+          conflictView = reviewed;
+        }
+        opts.onSavedViewReviewed?.(reviewed);
         render();
       },
     };
@@ -836,7 +931,10 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       if (definition.tab === 'today') {
         const target = serializeShellRoute('today');
         const view_ = doc.defaultView;
-        if (view_ !== null && view_ !== undefined) viewSearchReturn ? view_.location.replace(target) : view_.location.hash = target;
+        if (view_ != null) {
+          if (viewSearchReturn || opts.directoryNavigation?.redirect(id, target)) view_.location.replace(target);
+          else view_.location.hash = target;
+        }
         return;
       }
       // ⛔ The same, for a view of the removed "Webhook deliveries" tab
@@ -845,7 +943,10 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       if (definition.tab === 'webhook') {
         const target = serializeShellRoute('connections', 'webhooks');
         const view_ = doc.defaultView;
-        if (view_ !== null && view_ !== undefined) viewSearchReturn ? view_.location.replace(target) : view_.location.hash = target;
+        if (view_ != null) {
+          if (viewSearchReturn || opts.directoryNavigation?.redirect(id, target)) view_.location.replace(target);
+          else view_.location.hash = target;
+        }
         return;
       }
       await mountData({ ...view, definition }).whenLoaded();
@@ -917,7 +1018,7 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
   };
   const finishManagement = (completed: boolean, startedInDialog: boolean): void => {
     const returnFocus = canFocusCompletion();
-    const focusRow = startedInDialog || panels.querySelector(VIEW_DIALOG) !== null;
+    const focusRow = isDirectory || startedInDialog || panels.querySelector(VIEW_DIALOG) !== null;
     busy = false;
     render(completed && focusRow && returnFocus ? formOrigin ?? undefined : undefined);
     if (completed && !focusRow && returnFocus) focus('[data-view-notice]');
@@ -1131,8 +1232,10 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       if (!disposed) {
         const returnFocus = canFocusCompletion();
         const active = doc.activeElement;
-        const keepFocus = fromToolbar && active?.closest('.saved-data-reader-header, [data-opened-view-alert]') != null
-          && (actionError === null || active.getAttribute('data-view-action') !== 'alert');
+        const keepFocus = (isDirectory && active?.getAttribute('data-view-action') === 'alert'
+          && active.getAttribute('data-view-id') === view.id)
+          || (fromToolbar && active?.closest('.saved-data-reader-header, [data-opened-view-alert]') != null
+            && (actionError === null || active.getAttribute('data-view-action') !== 'alert'));
         busy = false; pendingAlertId = null; render();
         if (returnFocus && !keepFocus) {
           if (notice !== null) focus('[data-view-notice]');
@@ -1177,6 +1280,9 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     if (busy || action === 'refresh' && listing) { event.preventDefault(); return; }
     if (action === 'manage') return;
     if (action === 'open') {
+      const pointer = event as MouseEvent;
+      const ordinary = !event.defaultPrevented && !pointer.altKey && !pointer.ctrlKey
+        && !pointer.metaKey && !pointer.shiftKey && !pointer.button;
       const switcher = control.closest<HTMLDetailsElement>(VIEW_SWITCHER);
       const sameAddress = doc.defaultView?.location.hash === control.getAttribute('href');
       if (switcher) {
@@ -1188,10 +1294,32 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
         event.preventDefault(); actionError = 'Finish or close what you are doing before you open a saved view.'; render();
       } else if (sameAddress) {
         event.preventDefault(); pending = loadView();
+      } else if (isDirectory && ordinary) {
+        const id = control.getAttribute('data-view-id'), href = control.getAttribute('href');
+        if (id && href) opts.directoryNavigation?.remember({
+          id, group: directoryGroup, query: directoryQuery, openActions, scroll: readListScroll(opts.root),
+        }, href);
       }
       return;
     }
     event.preventDefault();
+    if (action === 'directory-group') {
+      const group = control.getAttribute('data-view-group');
+      if (group === 'all' || group === 'own' || group === 'packs') {
+        directoryGroup = group;
+        openActions = null;
+        render();
+        restoreListScroll(opts.root, { top: 0, left: 0 });
+      }
+      return;
+    }
+    if (action === 'row-actions') {
+      const id = control.getAttribute('data-view-id');
+      openActions = id === openActions ? null : id;
+      control.focus({ preventScroll: true });
+      render();
+      return;
+    }
     actionError = null;
     notice = null;
     if (action === 'check-create') { pending = saveNewView(true); return; }
@@ -1231,7 +1359,7 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       const targetView = openedAlert ? selectedView : view;
       if (targetView && (!openedAlert || conflictView === null)) {
         const fromToolbar = openedAlert?.getAttribute('data-opened-view-alert') === 'toolbar';
-        if (fromToolbar) control.focus({ preventScroll: true });
+        if (fromToolbar || isDirectory) control.focus({ preventScroll: true });
         pending = toggleAlert(targetView, fromToolbar);
       }
       return;
@@ -1257,7 +1385,14 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
   };
   const input = (event: Event): void => {
     const target = event.target as HTMLInputElement | null;
-    if (!busy && edit !== null && !(edit.kind === 'create' && createAttempt) && target?.hasAttribute('data-view-name')) edit.name = target.value;
+    if (target !== null && target === directory?.search) {
+      directoryQuery = target.value;
+      openActions = null;
+      render();
+      restoreListScroll(opts.root, { top: 0, left: 0 });
+    } else if (!busy && edit !== null && !(edit.kind === 'create' && createAttempt) && target?.hasAttribute('data-view-name')) {
+      edit.name = target.value;
+    }
   };
   const submit = (event: Event): void => { event.preventDefault(); pending = save(); };
   const keydown = (event: KeyboardEvent): void => {
@@ -1270,9 +1405,17 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     if (disclosure) {
       event.preventDefault(); event.stopPropagation(); closeDisclosure(disclosure, true); return;
     }
-    if (busy || (edit === null && deleting === null)) return;
-    event.preventDefault();
-    dismissEditor();
+    if (busy) return;
+    if (edit !== null || deleting !== null) {
+      event.preventDefault();
+      dismissEditor();
+    } else if (openActions !== null && (event.target as HTMLElement | null)?.closest('[data-view-directory-row]')) {
+      event.preventDefault();
+      event.stopPropagation();
+      const id = openActions;
+      openActions = null;
+      render({ action: 'row-actions', id, order: viewOrder() });
+    }
   };
   const retry = (event: Event): void => {
     if ((event.target as HTMLElement | null)?.hasAttribute('data-view-load-retry')) pending = loadView();
@@ -1284,6 +1427,12 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
   if (switcherBreakpoint) {
     doc.addEventListener('pointerdown', dismissReaderDisclosuresOutside);
     doc.addEventListener('focusin', dismissReaderDisclosuresOutside);
+  }
+  const cancelDirectoryReturn = (): void => { directoryReturn = undefined; };
+  if (isDirectory) {
+    doc.addEventListener('pointerdown', cancelDirectoryReturn, true);
+    doc.addEventListener('keydown', cancelDirectoryReturn, true);
+    tools.addEventListener('focusin', cancelDirectoryReturn);
   }
   tools.addEventListener('click', click);
   tools.addEventListener('input', input);
@@ -1323,6 +1472,11 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       if (switcherBreakpoint) {
         doc.removeEventListener('pointerdown', dismissReaderDisclosuresOutside);
         doc.removeEventListener('focusin', dismissReaderDisclosuresOutside);
+      }
+      if (isDirectory) {
+        doc.removeEventListener('pointerdown', cancelDirectoryReturn, true);
+        doc.removeEventListener('keydown', cancelDirectoryReturn, true);
+        tools.removeEventListener('focusin', cancelDirectoryReturn);
       }
       tools.removeEventListener('click', click); tools.removeEventListener('input', input);
       tools.removeEventListener('submit', submit); content.removeEventListener('click', retry);

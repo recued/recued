@@ -13,6 +13,8 @@
  *    delivered to a chat app;
  *  - a chat app (Telegram, Slack) is connected to it: the app's conversation;
  *  - it follows an email thread, prepares a reply to one, or the mail door still watches a run of it;
+ *  - an AI automation's case in it has a message still waiting for its turn, or a contractor's answer still
+ *    waiting for its pass (D-410; the case itself, and its messages, go with the conversation);
  *  - a Records row keeps its chat in it.
  *  The owner's knowledge (`user_memory`) is never touched: what a conversation taught stays. */
 import type Database from 'better-sqlite3';
@@ -53,6 +55,13 @@ const IN_USE: ReadonlyArray<[table: string, clause: string]> = [
   ['mail_thread_reply_prepare', 'EXISTS (SELECT 1 FROM mail_thread_reply_prepare x WHERE x.session_id = s.session_id)'],
   ['mail_follow_up_reply_preparations', 'EXISTS (SELECT 1 FROM mail_follow_up_reply_preparations x WHERE x.chat_session_id = s.session_id)'],
   ['mail_chat_watched_runs', 'EXISTS (SELECT 1 FROM mail_chat_watched_runs x WHERE x.session_id = s.session_id AND x.followed_at IS NULL)'],
+  ['ai_automation_messages', "EXISTS (SELECT 1 FROM ai_automation_cases c JOIN ai_automation_messages m ON m.case_id = c.case_id WHERE c.chat_session_id = s.session_id AND m.state = 'waiting')"],
+  // D-410 slice 12e, its third part — a tenant's request whose contractor's answer still waits for its pass.
+  ['ai_automation_contractor_replies', "EXISTS (SELECT 1 FROM ai_automation_cases c JOIN ai_automation_contractor_replies r ON r.case_id = c.case_id WHERE c.chat_session_id = s.session_id AND r.state = 'waiting')"],
+  // D-410 slice 12g, its second part, its third step — a comment case's comment still waiting for its pass.
+  ['ai_automation_comments', "EXISTS (SELECT 1 FROM ai_automation_cases c JOIN ai_automation_comments m ON m.case_id = c.case_id WHERE c.chat_session_id = s.session_id AND m.state = 'waiting')"],
+  // D-410 slice 4a — a case waiting on its customer, whose reminder or close is still to come.
+  ['ai_automation_cases', 'EXISTS (SELECT 1 FROM ai_automation_cases c WHERE c.chat_session_id = s.session_id AND c.timer_at IS NOT NULL)'],
   ['record_chats', 'EXISTS (SELECT 1 FROM record_chats x WHERE x.chat_session_id = s.session_id)'],
 ];
 
@@ -62,6 +71,10 @@ export const createConversationsPurge = (deps: ConversationsPurgeDeps): Conversa
   const { db } = deps;
   const inUse = (): string => {
     const clauses = IN_USE.filter(([table]) => hasTable(db, table)).map(([, clause]) => clause);
+    // A contractor or visit can need fresh approval with no playbook timer. Older stores lack this column.
+    if (db.prepare("SELECT 1 FROM pragma_table_info('ai_automation_cases') WHERE name='reapproval'").get()) {
+      clauses.push("EXISTS (SELECT 1 FROM ai_automation_cases c WHERE c.chat_session_id=s.session_id AND c.state='open' AND c.reapproval IS NOT NULL)");
+    }
     return clauses.length ? `(${clauses.join(' OR ')})` : '0';
   };
   /** A conversation's bytes: its messages and the prompts sent for them. */

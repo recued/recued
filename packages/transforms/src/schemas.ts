@@ -135,6 +135,7 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
   unique: {
     array: REQ('array'),
     field: OPT('string'),
+    keys: OPT('array'),
   },
   flatten: {
     array: REQ('array'),
@@ -178,6 +179,7 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
     key: REQ('string'),
     with_key: OPT('string'),
     fields: REQ('object'),
+    match: OPT_ENUM(['first', 'unique']),
   },
   prefix_keys: {
     source: REQ('object'),
@@ -229,7 +231,7 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
   trim:      { input: REQ('string') },
   string_length: { input: REQ('string') },
   encode_base64: { input: REQ('string') },
-  url_encode: { input: REQ('string') },
+  url_encode: { input: REQ('string'), form: OPT('boolean') },
   decode_base64: { input: REQ('string') },
   split: {
     input: REQ('string'),
@@ -309,6 +311,12 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
     amount: REQ('number'),
     unit: REQ_ENUM(DATE_UNITS),
   },
+  date_align: {
+    date: REQ('string'),
+    min: OPT('string'),
+    max: OPT('string'),
+    interval_days: REQ('number'),
+  },
   date_parse: {
     input: REQ('any'),
     require_offset: OPT('boolean'),
@@ -334,6 +342,7 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
   // D-315 slice 7 — the time an English phrase names (../time-phrase.ts).
   date_from_text: {
     input: REQ('any'),
+    reference_date: OPT('string'),
     time_zone: OPT('string'),
     // "HH:MM", for a day named without a time; 09:00 when absent.
     default_time: OPT('string'),

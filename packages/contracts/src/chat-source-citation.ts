@@ -1,4 +1,5 @@
 import { parseAssetFactContextRequest, type AssetFieldRef, type AssetRuleRef } from './asset-fact-context.js';
+import { parseRemoteFileRecordId } from './remote-file-record-id.js';
 
 /** Host-kept sources that a successful native asset/document/field/graph read returned.
  * These locate evidence, never grant access or prove a model's interpretation.
@@ -26,6 +27,11 @@ export const CHAT_SOURCE_CITATION_LIMIT = 20;
 const text = (value: unknown, max: number): value is string => typeof value === 'string'
   && value.trim().length > 0 && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value);
 const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+const connectedFileCitation = (fileRef: unknown, slug: unknown): boolean => {
+  if (!text(fileRef, 12000) || !text(slug, 2055)) return false;
+  const source = parseRemoteFileRecordId(fileRef);
+  return source !== null && slug === `remote:${source.scope}`;
+};
 
 /** Rebuild the closed shape at every boundary; arbitrary hrefs never survive. */
 export const chatSourceCitationsOf = (value: unknown): ChatSourceCitation[] => {
@@ -56,8 +62,10 @@ export const chatSourceCitationsOf = (value: unknown): ChatSourceCitation[] => {
         } catch { continue; }
       } else continue;
     }
-    else if (row.kind === 'file' && text(row.file_ref, 2048) && text(row.collection_slug, 128)
-      && (/^file:[a-f0-9]{32}$/u.test(row.file_ref) || row.file_ref.startsWith('file:local:'))
+    else if (row.kind === 'file' && typeof row.file_ref === 'string' && typeof row.collection_slug === 'string'
+      && ((text(row.file_ref, 2048) && text(row.collection_slug, 128)
+        && (/^file:[a-f0-9]{32}$/u.test(row.file_ref) || row.file_ref.startsWith('file:local:')))
+        || connectedFileCitation(row.file_ref, row.collection_slug))
       && (row.content_hash === undefined || hash(row.content_hash))) {
       citation = { ...read, kind: 'file', file_ref: row.file_ref, collection_slug: row.collection_slug,
         ...(row.content_hash === undefined ? {} : { content_hash: row.content_hash }) };

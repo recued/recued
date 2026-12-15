@@ -2,7 +2,7 @@
  * adapter joins them to the same local transaction journal as future plans. */
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { isCommit, isTerminalCommitStatus, RpcError, type Commit, type LocalMutationHooks,
+import { isCommit, isTerminalCommitStatus, LOCAL_CHANGE_SET_LIMITS, RpcError, type Commit, type LocalMutationHooks,
   type LocalMutationReceiptSummary } from '@recued/contracts';
 import { canonicalPendingCommit, commitWithOutcome, type CommitStore } from '@recued/storage';
 import type { CommitRunIdentity } from '@recued/gateway';
@@ -33,6 +33,36 @@ export const createOrdinaryLocalMutations = (db: Database.Database, now: () => n
     return proof ? { ...history, local_receipt: localMutationSummary(proof) } : history;
   };
   return {
+    recordsUpdateOf(commit: Commit) {
+      if (commit.kind !== 'action' || commit.cached || commit.local_receipt?.kind !== 'records') return undefined;
+      const proof = proofFor(commit);
+      return proof?.receipt_id === commit.local_receipt.receipt_id ? proof.records_update : undefined;
+    },
+    /** Read the same durable run and receipts at preparation and under the
+     * reversal's write lock. The Runs projection is display data. */
+    recordsUndoSource(runId: string) {
+      const anchor = db.prepare(`SELECT json_extract(data, '$.recipe_id') AS recipe_id,
+        json_extract(data, '$.recipe_hash') AS recipe_hash, json_extract(data, '$.finished_at') AS finished_at
+        FROM audit_entries WHERE key=? AND json_extract(data, '$.run_id')=?
+          AND json_extract(data, '$.commit_status')='succeeded'`).get(runId, runId) as {
+            recipe_id: string; recipe_hash: string; finished_at: number;
+          } | undefined;
+      if (!anchor?.recipe_id || !anchor.recipe_hash || !Number.isFinite(anchor.finished_at)) return null;
+      const actions = db.prepare(`SELECT key FROM commits WHERE json_extract(data, '$.request_id')=?
+        AND json_extract(data, '$.kind')='action' ORDER BY json_extract(data, '$.dispatched_at') DESC, key DESC LIMIT ?`)
+        .all(runId, LOCAL_CHANGE_SET_LIMITS.members + 1) as { key: string }[];
+      if (actions.length < 2 || actions.length > LOCAL_CHANGE_SET_LIMITS.members) return null;
+      const originals = [];
+      for (const { key } of actions) {
+        const commit = read(key);
+        if (!commit || commit.commit_id !== key || commit.request_id !== runId || commit.status !== 'succeeded'
+          || commit.cached || commit.preapproval) return null;
+        const receipt = proofFor(commit);
+        if (receipt?.kind !== 'records') return null;
+        originals.push(receipt);
+      }
+      return { digest: localMutationHash({ runId, anchor, receipts: originals.map(receipt => receipt.digest) }), originals };
+    },
     forAction(action: GatedActionRecord): LocalMutationReceiptSummary | null {
       if (!action.resource_review || action.origin === 'preapproval_member') return null;
       try { const proof = receipts.forAction(action); return proof ? localMutationSummary(proof) : null; }

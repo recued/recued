@@ -27,10 +27,20 @@ import {
   type DiscoverSpec,
   type FacetValueCount,
 } from './discover-model.js';
+import {
+  LIST_PREVIEW_ATTR,
+  focusListTarget,
+  mountListPreview,
+  readListScroll,
+  restoreListScroll,
+  type ListPreviewFact,
+  type ListScrollPosition,
+} from '../shell/list-preview-continuity.js';
 
 export const DISCOVER_PANEL_HOST_ATTR = 'data-recued-discover-panel';
 export const DISCOVER_PANEL_SEARCH_ATTR = 'data-recued-discover-search';
 export const DISCOVER_PANEL_SORT_ATTR = 'data-recued-discover-sort';
+export const DISCOVER_PANEL_FILTER_TRIGGER_ATTR = 'data-recued-discover-filter-trigger';
 export const DISCOVER_PANEL_FILTERS_ATTR = 'data-recued-discover-filters';
 export const DISCOVER_PANEL_GRID_ATTR = 'data-recued-discover-grid';
 export const DISCOVER_PANEL_PAGER_ATTR = 'data-recued-discover-pager';
@@ -44,6 +54,9 @@ export const DISCOVER_PANEL_FACET_SEARCH_ATTR = 'data-recued-discover-facet-sear
 export const DISCOVER_PANEL_RETRY_ATTR = 'data-recued-discover-retry';
 export const DISCOVER_PANEL_NOTICE_ATTR = 'data-recued-discover-notice';
 export const DISCOVER_PANEL_PINNED_ATTR = 'data-recued-discover-pinned';
+export const DISCOVER_PANEL_PREVIEW_ATTR = 'data-recued-discover-preview';
+
+let filterPanelSequence = 0;
 
 /** How long a keystroke waits before it becomes a request. Sort / facet / page
  *  changes are single deliberate acts and fire immediately. */
@@ -79,6 +92,10 @@ export interface DiscoverInstallOutcome {
   /** Said once the install completes: what it did beside installing (D-315 —
    *  the mail template a recipe brought). */
   notice?: string;
+  /** D-410 ruling 17 — the owner cancelled it at the warning of what it would
+   *  let an AI automation's records start, before it was sent: nothing changed
+   *  and nothing failed, so the panel says nothing and the card stays as it was. */
+  cancelled?: boolean;
 }
 
 export interface DiscoverFilterGroup {
@@ -127,6 +144,7 @@ export type DiscoverSearchOutcome<Row> =
 export interface MountDiscoverPanelOptions<Row> {
   host: HTMLElement;
   document?: Document;
+  scrollRoot?: HTMLElement;
   /** The search/facet/sort engine spec for this row shape. */
   spec: DiscoverSpec<Row>;
   /** Download the corpus. Resolves `{ status: 'ok', rows }` or an error/no-op.
@@ -170,6 +188,10 @@ export interface MountDiscoverPanelOptions<Row> {
   metaLine: (row: Row) => string;
   /** Which facets render as chip groups + their headings. */
   filterGroups: readonly DiscoverFilterGroup[];
+  /** Keep sort and facets in a disclosure for a catalogue with a separate scope control. */
+  compactFilters?: boolean;
+  initialFiltersOpen?: boolean;
+  onFiltersOpenChange?: (open: boolean) => void;
   /** Sort options; the first is the default. */
   sortOptions: readonly DiscoverSortOption[];
   /** Install an available row. */
@@ -206,15 +228,20 @@ export interface MountDiscoverPanelOptions<Row> {
    *  and install/uninstall lives there (the detail owns the consent dialog +
    *  grants). Omitted ⇒ the classic inline-install behavior (the recipes
    *  Discover surface, where a row installs in place). */
-  onSelect?: (id: string) => void;
+  onSelect?: (id: string, opener?: HTMLElement) => void;
   /** Optional read-only preview. With both callbacks wired, pointer/Space opens
    *  preview while Enter and the card action continue to open full detail. */
   onPreview?: (row: Row, opener: HTMLElement) => void;
+  /** Show compact results with an in-place preview that owns the install action. */
+  previewFacts?: (row: Row) => readonly ListPreviewFact[];
 }
 
 export interface DiscoverPanelMount {
   /** Stable search and sort controls for the route that mounts this panel. */
   readonly controls: HTMLElement;
+  revealFilters(): void;
+  getPreviewOrigin(): { id: string; scroll: ListScrollPosition } | null;
+  closePreview(): void;
   getState(): 'loading' | 'ready' | 'error' | 'empty';
   /** Identities of the cards on screen, in render order (pinned rows first). */
   getRenderedIdentities(): string[];
@@ -268,6 +295,8 @@ export const mountDiscoverPanel = <Row>(
     throw new Error('mountDiscoverPanel: no document available — pass opts.document');
   }
   const facetLabel = opts.facetLabel ?? ((_k: string, v: string) => v);
+  const hasInlinePreview = opts.previewFacts !== undefined;
+  const scrollRoot = opts.scrollRoot ?? opts.host;
 
   // The corpus. In server mode this stays EMPTY unless a failed search made the
   // panel fall back to it — which is the whole point: not holding the catalogue
@@ -285,6 +314,8 @@ export const mountDiscoverPanel = <Row>(
   let degraded = false;
   let retrying = false;
   let pendingRetryFocus = false;
+  let previewReturnScroll: ListScrollPosition | undefined;
+  let installFeedback: { id: string; text: string; kind: 'error' | 'notice' } | null = null;
   const debounceMs = opts.searchDebounceMs ?? DISCOVER_SEARCH_DEBOUNCE_MS;
   /** Server mode right now — false once degraded, so every downstream branch
    *  reads one predicate rather than re-deriving the condition. */
@@ -325,6 +356,7 @@ export const mountDiscoverPanel = <Row>(
   // ── DOM scaffold ──────────────────────────────────────────────────
   const root = doc.createElement('div');
   root.setAttribute(DISCOVER_PANEL_HOST_ATTR, '');
+  if (hasInlinePreview) root.setAttribute('data-discover-inline-preview', '');
 
   const controls = doc.createElement('div');
   controls.className = 'discover-controls';
@@ -347,7 +379,6 @@ export const mountDiscoverPanel = <Row>(
   }
   sortSelect.value = query.sort;
   controls.appendChild(search);
-  controls.appendChild(sortSelect);
 
   const summary = doc.createElement('div');
   summary.setAttribute(DISCOVER_PANEL_SUMMARY_ATTR, '');
@@ -358,6 +389,50 @@ export const mountDiscoverPanel = <Row>(
   filters.setAttribute(DISCOVER_PANEL_FILTERS_ATTR, '');
   filters.className = 'discover-filters';
 
+  let filterTrigger: HTMLButtonElement | null = null;
+  let filterPanel: HTMLElement = filters;
+  const showFilters = (open: boolean, notify = true): void => {
+    if (filterTrigger === null) return;
+    filterPanel.hidden = !open;
+    filterTrigger.setAttribute('aria-expanded', String(open));
+    if (notify) opts.onFiltersOpenChange?.(open);
+  };
+  if (opts.compactFilters === true) {
+    root.setAttribute('data-discover-compact-filters', '');
+    const trigger = doc.createElement('button');
+    trigger.type = 'button';
+    trigger.setAttribute(DISCOVER_PANEL_FILTER_TRIGGER_ATTR, '');
+    trigger.className = 'discover-filter-trigger rx-btn rx-btn-secondary';
+    trigger.textContent = 'Filters';
+    filterTrigger = trigger;
+    filterPanel = doc.createElement('div');
+    filterPanel.className = 'discover-filter-panel';
+    filterPanel.id = `recued-discover-filters-${++filterPanelSequence}`;
+    trigger.setAttribute('aria-controls', filterPanel.id);
+    if (hasInlinePreview) {
+      controls.appendChild(sortSelect);
+    } else {
+      const order = doc.createElement('label');
+      order.className = 'discover-filter-order';
+      order.textContent = 'Sort';
+      order.appendChild(sortSelect);
+      filterPanel.appendChild(order);
+    }
+    filterPanel.appendChild(filters);
+    filterPanel.addEventListener('keydown', (e) => {
+      const event = e as KeyboardEvent;
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.stopPropagation();
+      showFilters(false);
+      trigger.focus();
+    });
+    trigger.addEventListener('click', () => showFilters(filterPanel.hidden));
+    controls.appendChild(trigger);
+    showFilters(opts.initialFiltersOpen === true, false);
+  } else {
+    controls.appendChild(sortSelect);
+  }
+
   const status = doc.createElement('div');
   status.setAttribute(DISCOVER_PANEL_STATUS_ATTR, '');
   status.className = 'discover-status';
@@ -366,16 +441,64 @@ export const mountDiscoverPanel = <Row>(
   grid.setAttribute(DISCOVER_PANEL_GRID_ATTR, '');
   grid.className = 'discover-grid';
 
-  const pager = doc.createElement('div');
+  const pager = doc.createElement(hasInlinePreview ? 'nav' : 'div');
   pager.setAttribute(DISCOVER_PANEL_PAGER_ATTR, '');
   pager.className = 'discover-pager';
+  if (hasInlinePreview) pager.setAttribute('aria-label', 'Catalogue pages');
 
   root.appendChild(controls);
-  root.appendChild(summary);
-  root.appendChild(filters);
-  root.appendChild(status);
-  root.appendChild(grid);
-  root.appendChild(pager);
+  const appliedFilters = hasInlinePreview ? doc.createElement('div') : null;
+  const resultBar = hasInlinePreview ? doc.createElement('div') : null;
+  const resultCount = hasInlinePreview ? doc.createElement('span') : null;
+  const results = hasInlinePreview ? doc.createElement('div') : root;
+  if (appliedFilters !== null && resultBar !== null && resultCount !== null) {
+    appliedFilters.className = 'discover-applied-filters';
+    appliedFilters.setAttribute('role', 'group');
+    appliedFilters.setAttribute('aria-label', 'Applied filters');
+    appliedFilters.hidden = true;
+    resultBar.className = 'discover-result-bar';
+    resultBar.hidden = true;
+    resultCount.className = 'discover-result-count';
+    resultCount.setAttribute('aria-live', 'polite');
+    results.className = 'discover-results';
+    root.appendChild(appliedFilters);
+    root.appendChild(filterPanel);
+    resultBar.appendChild(resultCount);
+    resultBar.appendChild(summary);
+    resultBar.appendChild(pager);
+    root.appendChild(resultBar);
+    root.appendChild(status);
+    root.appendChild(results);
+    results.appendChild(grid);
+  } else {
+    root.appendChild(summary);
+    root.appendChild(filterPanel);
+    root.appendChild(status);
+    root.appendChild(grid);
+    root.appendChild(pager);
+  }
+
+  const preview = hasInlinePreview ? mountListPreview({
+    host: results,
+    document: doc,
+    scrollRoot,
+    restoreOnClose: (id) => {
+      results.removeAttribute('data-preview-open');
+      const opener = renderedOpeners.get(id);
+      opener?.setAttribute('aria-expanded', 'false');
+      restoreListScroll(scrollRoot, previewReturnScroll);
+      focusListTarget(opener ?? search);
+      previewReturnScroll = undefined;
+    },
+  }) : null;
+  const previewFeedback = preview === null ? null : doc.createElement('p');
+  const previewAction = preview === null ? null : doc.createElement('div');
+  if (preview !== null && previewFeedback !== null && previewAction !== null) {
+    previewFeedback.className = 'discover-preview-feedback';
+    previewFeedback.hidden = true;
+    preview.actions.appendChild(previewFeedback);
+    preview.actions.appendChild(previewAction);
+  }
   opts.host.appendChild(root);
 
   // ── Derived install state ─────────────────────────────────────────
@@ -408,8 +531,10 @@ export const mountDiscoverPanel = <Row>(
 
   let view: DiscoverView<Row> | null = null;
   let renderedCards = new Map<string, HTMLElement>();
+  let renderedOpeners = new Map<string, HTMLButtonElement>();
   let renderedActions = new Map<string, HTMLElement>();
   let renderedPageButtons = new Map<'prev' | 'next', HTMLButtonElement>();
+  let renderedPage: number | null = null;
   let renderedRetry: HTMLButtonElement | null = null;
 
   /** The status line, optionally with an affordance that re-attempts the server.
@@ -616,6 +741,29 @@ export const mountDiscoverPanel = <Row>(
     summary.textContent = n === 0 ? '' : `↑ ${n} update${n === 1 ? '' : 's'} available`;
   };
 
+  const renderAppliedFilters = (): void => {
+    if (appliedFilters === null) return;
+    clear(appliedFilters);
+    let count = 0;
+    for (const group of opts.filterGroups) {
+      for (const value of query.filters[group.key] ?? []) {
+        const label = facetLabel(group.key, value);
+        const remove = doc.createElement('button');
+        remove.type = 'button';
+        remove.className = 'discover-chip discover-chip--active';
+        remove.textContent = label + ' ×';
+        remove.setAttribute('aria-label', 'Remove ' + group.label.toLocaleLowerCase() + ' filter ' + label);
+        remove.addEventListener('click', () => {
+          focusListTarget(filterTrigger);
+          toggleFilter(group.key, value);
+        });
+        appliedFilters.appendChild(remove);
+        count += 1;
+      }
+    }
+    appliedFilters.hidden = count === 0;
+  };
+
   const actionButton = (row: Row): HTMLElement => {
     const id = opts.identity(row);
     const st = installStateOf(row);
@@ -645,6 +793,10 @@ export const mountDiscoverPanel = <Row>(
         badge.setAttribute('data-id', id);
         badge.className = 'discover-action discover-action--installed';
         badge.textContent = 'Installed ✓';
+        if (hasInlinePreview) {
+          badge.tabIndex = -1;
+          badge.setAttribute('role', 'status');
+        }
         renderedActions.set(id, badge);
         return badge;
       }
@@ -654,10 +806,10 @@ export const mountDiscoverPanel = <Row>(
       open.setAttribute('data-state', 'installed');
       open.setAttribute('data-id', id);
       open.className = 'discover-action discover-action--installed';
-      open.textContent = 'Installed ✓';
+      open.textContent = 'Open';
       open.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        onActionClick(id);
+        onActionClick(id, open);
       });
       renderedActions.set(id, open);
       return open;
@@ -691,7 +843,7 @@ export const mountDiscoverPanel = <Row>(
     }
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      onActionClick(id);
+      onActionClick(id, btn);
     });
     renderedActions.set(id, btn);
     return btn;
@@ -700,12 +852,90 @@ export const mountDiscoverPanel = <Row>(
   // The action affordance's click — navigate to the detail (navigate mode) or
   // install inline. Shared by the card button + the `clickInstall` test seam so
   // the seam mirrors a real click in either mode.
-  const onActionClick = (id: string): void | Promise<void> => {
+  const onActionClick = (id: string, opener?: HTMLElement): void | Promise<void> => {
     if (opts.onSelect !== undefined) {
-      opts.onSelect(id);
+      opts.onSelect(id, opener);
       return;
     }
     return runInstall(id);
+  };
+
+  const previewContent = (row: Row) => ({
+    id: opts.identity(row),
+    eyebrow: '',
+    title: opts.title(row),
+    summary: opts.description(row),
+    ...(opts.previewFacts === undefined ? {} : { facts: opts.previewFacts(row) }),
+  });
+
+  const paintPreviewAction = (row: Row): void => {
+    if (previewFeedback === null || previewAction === null) return;
+    const feedback = installFeedback?.id === opts.identity(row) ? installFeedback : null;
+    previewFeedback.textContent = feedback?.text ?? '';
+    previewFeedback.hidden = feedback === null;
+    previewFeedback.setAttribute('role', feedback?.kind === 'error' ? 'alert' : 'status');
+    clear(previewAction);
+    previewAction.appendChild(actionButton(row));
+  };
+
+  const showPreview = (row: Row, opener: HTMLElement): void => {
+    if (preview === null) return;
+    const previous = preview.activeId();
+    if (previous !== null) renderedOpeners.get(previous)?.setAttribute('aria-expanded', 'false');
+    previewReturnScroll = readListScroll(scrollRoot);
+    opener.setAttribute('aria-expanded', 'true');
+    results.setAttribute('data-preview-open', '');
+    paintPreviewAction(row);
+    preview.open(previewContent(row), opener);
+  };
+
+  const hidePreview = (): void => {
+    const id = preview?.activeId();
+    if (id != null) renderedOpeners.get(id)?.setAttribute('aria-expanded', 'false');
+    preview?.close(false);
+    if (hasInlinePreview) results.removeAttribute?.('data-preview-open');
+    previewReturnScroll = undefined;
+  };
+
+  const renderPreviewRow = (row: Row, id: string, card: HTMLElement): void => {
+    const text = doc.createElement('div');
+    text.className = 'discover-result-text';
+    const title = doc.createElement('button');
+    title.type = 'button';
+    title.className = 'discover-card-title';
+    title.setAttribute(DISCOVER_PANEL_PREVIEW_ATTR, id);
+    title.setAttribute('aria-haspopup', 'dialog');
+    title.setAttribute('aria-expanded', preview?.activeId() === id ? 'true' : 'false');
+    title.textContent = opts.title(row);
+    title.addEventListener('click', () => showPreview(row, title));
+    renderedOpeners.set(id, title);
+    text.appendChild(title);
+    const description = opts.description(row);
+    if (description !== '') {
+      const copy = doc.createElement('p');
+      copy.className = 'discover-card-desc';
+      copy.textContent = description;
+      text.appendChild(copy);
+    }
+    const badges = opts.badges(row);
+    const state = installStateOf(row);
+    if (state === 'installed') badges.unshift({ label: 'Installed' });
+    if (state === 'update') badges.unshift({ label: 'Update available', tone: 'accent' });
+    card.appendChild(text);
+    if (badges.length > 0) {
+      const meta = doc.createElement('div');
+      meta.className = 'discover-result-badges';
+      for (const item of badges) meta.appendChild(renderBadge(item));
+      card.appendChild(meta);
+    }
+  };
+
+  const renderBadge = (badge: DiscoverBadge): HTMLElement => {
+    const chip = doc.createElement('span');
+    chip.className = 'discover-badge discover-badge--' + (badge.tone ?? 'muted');
+    chip.textContent = badge.label;
+    if (badge.title !== undefined) chip.title = badge.title;
+    return chip;
   };
 
   const renderCard = (row: Row): HTMLElement => {
@@ -715,6 +945,10 @@ export const mountDiscoverPanel = <Row>(
     card.setAttribute('data-id', id);
     card.className = 'discover-card';
     renderedCards.set(id, card);
+    if (hasInlinePreview) {
+      renderPreviewRow(row, id, card);
+      return card;
+    }
     // Navigate mode — pointer/Space may first open a non-destructive preview;
     // Enter and the explicit card action always open full detail. The action
     // stops propagation, so it cannot accidentally open both layers.
@@ -730,17 +964,18 @@ export const mountDiscoverPanel = <Row>(
       }
       card.addEventListener('click', () => {
         if (opts.onPreview !== undefined) opts.onPreview(row, card);
-        else opts.onSelect!(id);
+        else opts.onSelect!(id, card);
       });
       card.addEventListener('keydown', (ev) => {
+        if (ev.target !== card) return;
         const key = (ev as KeyboardEvent).key;
         if (key === 'Enter') {
           (ev as KeyboardEvent).preventDefault();
-          opts.onSelect!(id);
+          opts.onSelect!(id, card);
         } else if (key === ' ') {
           (ev as KeyboardEvent).preventDefault();
           if (opts.onPreview !== undefined) opts.onPreview(row, card);
-          else opts.onSelect!(id);
+          else opts.onSelect!(id, card);
         }
       });
     } else if (installStateOf(row) === 'installed') {
@@ -757,13 +992,11 @@ export const mountDiscoverPanel = <Row>(
     title.className = 'discover-card-title';
     title.textContent = opts.title(row);
     head.appendChild(title);
-    for (const b of opts.badges(row)) {
-      const badge = doc.createElement('span');
-      badge.className = `discover-badge discover-badge--${b.tone ?? 'muted'}`;
-      badge.textContent = b.label;
-      if (b.title !== undefined) badge.title = b.title;
-      head.appendChild(badge);
+    const badges = opts.badges(row);
+    if (opts.onSelect !== undefined && installStateOf(row) === 'installed') {
+      badges.unshift({ label: 'Installed', tone: 'muted' });
     }
+    for (const badge of badges) head.appendChild(renderBadge(badge));
     card.appendChild(head);
 
     const desc = opts.description(row);
@@ -807,6 +1040,7 @@ export const mountDiscoverPanel = <Row>(
 
   const renderPager = (result: DiscoverView<Row>): void => {
     clear(pager);
+    if (hasInlinePreview) pager.hidden = result.totalPages <= 1;
     if (result.totalPages <= 1) return;
     const prev = doc.createElement('button') as HTMLButtonElement;
     prev.type = 'button';
@@ -815,7 +1049,10 @@ export const mountDiscoverPanel = <Row>(
     renderedPageButtons.set('prev', prev);
     prev.textContent = '‹ Prev';
     prev.disabled = result.page <= 1;
-    prev.addEventListener('click', () => setPage(result.page - 1));
+    prev.addEventListener('click', () => {
+      if (hasInlinePreview) focusListTarget(prev);
+      setPage(result.page - 1);
+    });
     const label = doc.createElement('span');
     label.className = 'discover-page-label';
     label.textContent = `Page ${result.page} of ${result.totalPages}`;
@@ -826,7 +1063,10 @@ export const mountDiscoverPanel = <Row>(
     renderedPageButtons.set('next', next);
     next.textContent = 'Next ›';
     next.disabled = result.page >= result.totalPages;
-    next.addEventListener('click', () => setPage(result.page + 1));
+    next.addEventListener('click', () => {
+      if (hasInlinePreview) focusListTarget(next);
+      setPage(result.page + 1);
+    });
     pager.appendChild(prev);
     pager.appendChild(label);
     pager.appendChild(next);
@@ -859,13 +1099,18 @@ export const mountDiscoverPanel = <Row>(
   // caller (chip clicks, install completion, broadcasts) for no benefit, and
   // would flash the grid on each keystroke.
   const render = (): void => {
+    if (filterTrigger !== null) {
+      const count = Object.values(query.filters).reduce((sum, values) => sum + values.length, 0)
+        + Number(!hasInlinePreview && query.sort !== opts.sortOptions[0]?.key);
+      filterTrigger.textContent = count === 0 ? 'Filters' : `Filters (${count})`;
+    }
     const activeElement = doc.activeElement as HTMLElement | null | undefined;
     let focusedCardId: string | null = null;
     let focusedActionId: string | null = null;
     let focusedPageDirection: 'prev' | 'next' | null = null;
     if (activeElement !== null && activeElement !== undefined) {
       for (const [id, card] of renderedCards) {
-        if (card === activeElement) {
+        if (card === activeElement || renderedOpeners.get(id) === activeElement) {
           focusedCardId = id;
           break;
         }
@@ -884,6 +1129,7 @@ export const mountDiscoverPanel = <Row>(
       }
     }
     renderedCards = new Map();
+    renderedOpeners = new Map();
     renderedActions = new Map();
     renderedPageButtons = new Map();
     if (state === 'loading') {
@@ -891,6 +1137,8 @@ export const mountDiscoverPanel = <Row>(
       clear(pager);
       clear(filters);
       summary.hidden = true;
+      if (resultBar !== null) resultBar.hidden = true;
+      hidePreview();
       setStatus(`Loading ${opts.copy.kindPlural}…`, 'info', retrying);
       return;
     }
@@ -899,7 +1147,10 @@ export const mountDiscoverPanel = <Row>(
       clear(pager);
       clear(filters);
       summary.hidden = true;
+      if (resultBar !== null) resultBar.hidden = true;
+      hidePreview();
       setStatus(error ?? 'Recued could not load the Marketplace.', 'error', true);
+      if (hasInlinePreview && focusedPageDirection !== null) focusListTarget(renderedRetry);
       return;
     }
     const result = usingServer() ? view : localView();
@@ -909,7 +1160,14 @@ export const mountDiscoverPanel = <Row>(
       return;
     }
     view = result;
+    const pageChanged = renderedPage !== null && renderedPage !== result.page;
+    renderedPage = result.page;
     renderSummary();
+    if (resultBar !== null && resultCount !== null) {
+      resultCount.textContent = result.total === 0 ? '' : result.total.toLocaleString()
+        + ' ' + (result.total === 1 ? opts.copy.kindPlural.slice(0, -1) : opts.copy.kindPlural);
+      resultBar.hidden = result.total === 0 && summary.hidden;
+    }
     renderFilters(result);
     clear(grid);
     if (result.pinned.length > 0) {
@@ -934,24 +1192,42 @@ export const mountDiscoverPanel = <Row>(
       setStatus('');
     }
     for (const row of result.pageRows) grid.appendChild(renderCard(row));
+    const previewId = preview?.activeId();
+    if (preview !== null && previewId != null) {
+      const selected = result.pageRows.find(row => opts.identity(row) === previewId);
+      if (selected === undefined) {
+        hidePreview();
+        if (activeElement && preview.element.contains?.(activeElement)) focusListTarget(search);
+      } else {
+        preview.update(previewContent(selected));
+        paintPreviewAction(selected);
+      }
+    }
     renderPager(result);
     const firstCard = renderedCards.values().next().value as HTMLElement | undefined;
+    const firstOpener = renderedOpeners.values().next().value;
     if (focusedActionId !== null) {
       const replacement = renderedActions.get(focusedActionId);
       if (
         replacement !== undefined
-        && replacement.tagName === 'BUTTON'
+        && (replacement.tagName === 'BUTTON' || hasInlinePreview)
       ) {
         replacement.focus?.({ preventScroll: true });
       } else {
-        (renderedCards.get(focusedActionId) ?? firstCard ?? search)
+        (renderedOpeners.get(focusedActionId) ?? firstOpener
+          ?? renderedCards.get(focusedActionId) ?? firstCard ?? search)
           .focus?.({ preventScroll: true });
       }
     } else if (focusedCardId !== null) {
-      const replacement = renderedCards.get(focusedCardId)
+      const replacement = renderedOpeners.get(focusedCardId)
+        ?? firstOpener
+        ?? renderedCards.get(focusedCardId)
         ?? firstCard
         ?? search;
       replacement.focus?.({ preventScroll: true });
+    } else if (focusedPageDirection !== null && hasInlinePreview && pageChanged) {
+      root.scrollIntoView?.({ block: 'start' });
+      (firstOpener ?? search).focus?.();
     } else if (focusedPageDirection !== null) {
       const same = renderedPageButtons.get(focusedPageDirection);
       const opposite = renderedPageButtons.get(
@@ -961,7 +1237,7 @@ export const mountDiscoverPanel = <Row>(
         ? same
         : opposite !== undefined && !opposite.disabled
           ? opposite
-          : firstCard ?? search;
+          : firstOpener ?? firstCard ?? search;
       replacement.focus?.({ preventScroll: true });
     }
     if (pendingRetryFocus && !retrying) {
@@ -972,7 +1248,7 @@ export const mountDiscoverPanel = <Row>(
         : firstCard?.querySelector?.<HTMLElement>(
             `button[${DISCOVER_PANEL_ACTION_ATTR}]`,
           ) ?? search;
-      firstResultTarget?.focus?.({ preventScroll: true });
+      (firstOpener ?? firstResultTarget).focus?.({ preventScroll: true });
     }
   };
 
@@ -993,8 +1269,10 @@ export const mountDiscoverPanel = <Row>(
     const st = installStateOf(row);
     if (st === 'installed') return;
     installing.add(id);
+    if (installFeedback?.id === id) installFeedback = null;
     render();
     let notice: string | undefined;
+    let failure: string | undefined;
     try {
       const runner = st === 'update' ? (opts.upgrade?.run ?? opts.install.run) : opts.install.run;
       const outcome = await runner(row);
@@ -1008,16 +1286,20 @@ export const mountDiscoverPanel = <Row>(
         const prev = installedLookup;
         const catV = opts.catalogVersion(row);
         installedLookup = (slug) => (slug === id ? catV : prev(slug));
-      } else if (!outcome.ok) {
-        setStatus(outcome.message ?? 'Install failed.', 'error');
+      } else if (!outcome.ok && outcome.cancelled !== true) {
+        failure = outcome.message ?? 'Install failed.';
       }
     } catch (err) {
-      setStatus((err as Error)?.message ?? 'Install failed.', 'error');
+      failure = (err as Error)?.message ?? 'Install failed.';
     } finally {
       installing.delete(id);
-      if (!disposed) render();
-      // After the repaint, which sets the line for the list.
-      if (!disposed && notice !== undefined) setStatus(notice, 'notice');
+      if (!disposed) {
+        const message = failure ?? notice;
+        const kind = failure === undefined ? 'notice' : 'error';
+        if (message !== undefined && hasInlinePreview) installFeedback = { id, text: message, kind };
+        render();
+        if (message !== undefined && preview?.activeId() !== id) setStatus(message, kind);
+      }
     }
   };
 
@@ -1054,6 +1336,7 @@ export const mountDiscoverPanel = <Row>(
       : [...current, value];
     query.filters = { ...query.filters, [facetKey]: next };
     query.page = 1;
+    renderAppliedFilters();
     applyQueryChange(0);
   };
 
@@ -1203,10 +1486,17 @@ export const mountDiscoverPanel = <Row>(
   search.addEventListener('input', onSearch);
   sortSelect.addEventListener('change', onSort);
 
+  renderAppliedFilters();
   let loaded = opts.search === undefined ? load() : refetch(false);
 
   return {
     controls,
+    revealFilters: () => showFilters(true),
+    getPreviewOrigin: () => {
+      const id = preview?.activeId();
+      return id != null && previewReturnScroll !== undefined ? { id, scroll: previewReturnScroll } : null;
+    },
+    closePreview: hidePreview,
     getState: () => state,
     getRenderedIdentities: () =>
       [...(view?.pinned ?? []), ...(view?.pageRows ?? [])].map(opts.identity),
@@ -1237,7 +1527,9 @@ export const mountDiscoverPanel = <Row>(
     },
     focusAction: (id) => {
       const action = renderedActions.get(id);
-      const target = action?.tagName === 'BUTTON'
+      const target = hasInlinePreview
+        ? (preview?.activeId() === id ? action : undefined) ?? renderedOpeners.get(id)
+        : action?.tagName === 'BUTTON'
         ? action
         : renderedCards.get(id);
       if (target === undefined || typeof target.focus !== 'function') {
@@ -1249,6 +1541,11 @@ export const mountDiscoverPanel = <Row>(
     clickSelect: (id) => opts.onSelect?.(id),
     clickPreview: (id) => {
       const row = findRow(id);
+      const title = renderedOpeners.get(id);
+      if (row !== undefined && title !== undefined) {
+        showPreview(row, title);
+        return;
+      }
       const opener = renderedCards.get(id);
       if (row !== undefined && opener !== undefined) opts.onPreview?.(row, opener);
     },
@@ -1286,6 +1583,7 @@ export const mountDiscoverPanel = <Row>(
       cancelDebouncedRefetch();
       search.removeEventListener('input', onSearch);
       sortSelect.removeEventListener('change', onSort);
+      preview?.dispose();
       try {
         opts.host.removeChild(root);
       } catch {
@@ -1493,5 +1791,95 @@ export const DISCOVER_PANEL_STYLES = `
   [${DISCOVER_PANEL_HOST_ATTR}] .discover-grid { grid-template-columns: minmax(0, 1fr); }
   [${DISCOVER_PANEL_HOST_ATTR}] .discover-chip,
   [${DISCOVER_PANEL_HOST_ATTR}] .discover-page-btn { min-height: 44px; }
+}
+
+[data-discover-inline-preview] { gap: 10px; }
+[data-discover-inline-preview] .discover-controls {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 160px) auto;
+  padding: 8px; border-radius: 10px;
+}
+[data-discover-inline-preview] :is(.discover-search, .discover-sort, .discover-filter-trigger) {
+  box-sizing: border-box; min-width: 0; height: 44px;
+}
+[data-discover-inline-preview] .discover-filter-trigger {
+  padding: 0 12px; border: 1px solid var(--border-strong); border-radius: var(--wc-radius, 6px);
+  color: var(--fg); background: var(--surface); font: inherit; font-size: 13px; font-weight: 650; cursor: pointer;
+}
+[data-discover-inline-preview] .discover-filter-trigger:hover { background: var(--surface-sunk); }
+[data-discover-inline-preview] .discover-filter-trigger[aria-expanded="true"] { border-color: var(--accent); }
+[data-discover-inline-preview] :is(.discover-filter-trigger, .discover-sort, .discover-page-btn):focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+[data-discover-inline-preview] .discover-filter-panel {
+  padding: 10px 12px 4px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface);
+}
+[data-discover-inline-preview] .discover-applied-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+[data-discover-inline-preview] :is(.discover-applied-filters, .discover-pager, .discover-result-bar)[hidden] { display: none; }
+[data-discover-inline-preview] .discover-applied-filters button { min-height: 36px; }
+[data-discover-inline-preview] .discover-result-bar {
+  position: sticky; top: 0; z-index: 2;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+  min-width: 0; padding: 2px 8px; border-radius: 6px; background: var(--bg);
+}
+[data-discover-inline-preview] .discover-result-count {
+  color: var(--fg-muted); font-size: 13px; font-weight: 650;
+}
+[data-discover-inline-preview] .discover-pager {
+  justify-content: flex-end; gap: 4px; margin: 0 0 0 auto; padding: 0;
+}
+[data-discover-inline-preview] .discover-page-btn { min-height: 44px; }
+[data-discover-inline-preview] .discover-results { display: grid; min-width: 0; align-items: start; gap: 14px; }
+[data-discover-inline-preview] .discover-grid { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+[data-discover-inline-preview] .discover-card {
+  grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  gap: 6px 12px; border-radius: 8px; padding: 4px 12px 8px; box-shadow: none;
+}
+[data-discover-inline-preview] .discover-card:has(.discover-card-title[aria-expanded="true"]) {
+  border-color: var(--accent); background: var(--surface-sunk);
+}
+[data-discover-inline-preview] .discover-result-text { min-width: 0; }
+[data-discover-inline-preview] .discover-card-title {
+  display: block; max-width: 100%; min-height: 36px;
+  padding: 3px 2px; border: 0; border-radius: 4px; text-align: start;
+  color: var(--fg); background: transparent; cursor: pointer;
+}
+[data-discover-inline-preview] .discover-card-title:hover { text-decoration: underline; }
+[data-discover-inline-preview] .discover-card-title:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+[data-discover-inline-preview] .discover-card-desc {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+[data-discover-inline-preview] .discover-result-badges {
+  display: flex; flex-wrap: wrap; align-items: start; gap: 4px;
+  min-width: 0; max-width: min(30vw, 300px);
+}
+[data-discover-inline-preview] [${LIST_PREVIEW_ATTR}] { z-index: 50; }
+[data-discover-inline-preview] .list-preview-footer {
+  flex-wrap: wrap; align-items: center; gap: 8px 12px;
+}
+[data-discover-inline-preview] .discover-preview-feedback {
+  flex: 1 1 170px; min-width: 0; margin: 0; overflow-wrap: anywhere;
+  color: var(--fg-muted); font-size: 13px;
+}
+[data-discover-inline-preview] .discover-preview-feedback[role="alert"] { color: var(--danger); }
+[data-discover-inline-preview] .list-preview-footer button { min-height: 44px; }
+@media (min-width: 1024px) and (hover: hover) and (pointer: fine) {
+  [data-discover-inline-preview] .discover-results[data-preview-open] {
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 0.65fr);
+  }
+  [data-discover-inline-preview] [${LIST_PREVIEW_ATTR}] {
+    position: sticky; inset: 56px auto auto; z-index: 1;
+    width: 100%; max-height: calc(100dvh - var(--wc-header-height, 56px) - 76px);
+    border: 1px solid var(--border); border-radius: 10px; box-shadow: none;
+  }
+}
+@media (max-width: 560px) {
+  [data-discover-inline-preview] .discover-controls { grid-template-columns: minmax(0, 1fr) auto; }
+  [data-discover-inline-preview] .discover-search { grid-column: 1 / -1; }
+  [data-discover-inline-preview] .discover-card { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  [data-discover-inline-preview] .discover-result-badges { max-width: 100%; }
+  [data-discover-inline-preview] :is(.discover-card-title, .discover-applied-filters button) { min-height: 44px; }
 }
 `;

@@ -47,6 +47,30 @@ describe('bounded owner request evidence storage', () => {
     expect((await store.readRequestEvidenceWindow!('s', 'door', ['t0'])).messages).toEqual([]);
   });
 
+  // 2026-12-01 (the owner, of D-412: "yes", to their enrolled Telegram account's messages counting as theirs for these
+  // records only) — a messenger turn whose own message came from the connection's enrolled owner is read whole; another
+  // sender's turn in the same conversation, and a stamp on a row that is not that message, are not.
+  it('reads a messenger turn whose own message was the enrolled owner\'s, whole, and no other sender\'s turn', async () => {
+    const { db, store, append } = setup();
+    const telegram = { channel: 'messenger', actor: 'user_self', vendor: 'telegram', from: '42' } as ExecutionSource;
+    await append('own-q', 'own', 'user', 'Add the weekly review task.', { execution_source: telegram, sender_verified: true });
+    await append('own-call', 'own', 'tool', 'work.create({"kind":"task","title":"Weekly review"}): held', { execution_source: telegram });
+    await append('own-a', 'own', 'assistant', 'It waits for your approval.', { execution_source: telegram });
+    await append('guest-q', 'guest', 'user', 'Guest secret.', { execution_source: { ...telegram, from: '77' } as ExecutionSource });
+    await append('guest-a', 'guest', 'assistant', 'Guest answer secret.', { execution_source: telegram, sender_verified: true });
+    await append('now', 'now', 'user', 'Also remind me to stretch.', { execution_source: telegram, sender_verified: true });
+    const window = await store.readRequestEvidenceWindow!('s', 'now', ['own', 'guest']);
+    expect(window.messages.map((m) => m.id)).toEqual(expect.arrayContaining(['own-q', 'own-call', 'own-a', 'now']));
+    expect(JSON.stringify(window)).not.toContain('secret');
+    // Never anything recall reads (`chat:owner_authenticated`): the enrolled owner's own message has its own stamp, every
+    // other row of the turn the messenger's as before, and a stamp asked for on an answer is not given.
+    const stamps = Object.fromEntries((db.prepare("SELECT message_id, recall_eligibility FROM chat_messages WHERE session_id='s'").all() as
+      Array<{ message_id: string; recall_eligibility: string }>).map((row) => [row.message_id, row.recall_eligibility]));
+    expect(stamps).toEqual({ 'own-q': 'messenger:owner_verified', 'own-call': 'messenger:not_owner_authenticated',
+      'own-a': 'messenger:not_owner_authenticated', 'guest-q': 'messenger:not_owner_authenticated',
+      'guest-a': 'messenger:not_owner_authenticated', now: 'messenger:owner_verified' });
+  });
+
   it('bounds encrypted reads and whole-turn reply coverage before a large or truncated record', async () => {
     const { store, append } = setup();
     await append('large-q', 'large', 'user', 'Tell me the result.');

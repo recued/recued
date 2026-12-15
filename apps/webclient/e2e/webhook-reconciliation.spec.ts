@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
-import { installFullAppHooks } from './helpers/full-app.js';
+import type { WebhookDeliveryDetailView } from '@recued/contracts';
+import { FIXED_NOW, installFullAppHooks } from './helpers/full-app.js';
 import {
   DISABLE_WEBHOOK, DISMISS_STRAYS, LIST_WEBHOOKS, RECOVERY_INGRESS, RECONCILE_WEBHOOK, RETIRE_WEBHOOK,
   SET_WEBHOOK_DOOR, mixedStrays, openWebhookRecovery, recipeRecoveryRow, recoveryRow, webhookAction, webhookCard, webhookWrites,
@@ -7,6 +8,65 @@ import {
 
 installFullAppHooks();
 test.beforeEach(async ({ page }) => { await page.setViewportSize({ width: 390, height: 850 }); });
+
+test('A webhook expectation saves its local cutoff and opens the exact late receipt', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 420 });
+  const delivery: WebhookDeliveryDetailView = {
+    delivery: {
+      ingress_id: RECOVERY_INGRESS, delivery_id: 'whd_39d54a63eacf49aca38d92354d625ba0',
+      profile_id: 'stripe.event.v1', environment: 'live', received_at: FIXED_NOW,
+      raw_body_sha256: '7'.repeat(64), raw_body_retained: false,
+      decoded_content_type: 'application/json', decoded_schema_id: 'stripe.event.v1',
+      transport_assurance: 'authenticated', minimum_source_truth_policy: 'provider_readback_required',
+      credential_version: '1', admission_method: 'hmac_sha256', freshness_checked: true,
+      event_count: 1, metadata_expires_at: FIXED_NOW + 86_400_000,
+    },
+    events: [],
+  };
+  await openWebhookRecovery(page, {
+    row: recoveryRow({ environment: 'live', intake_state: 'enabled', registration_state: 'registered',
+      selected_event_types: ['invoice.paid', 'invoice.created'], delivery_expectation: null }),
+    delivery,
+  });
+  await webhookAction(page, 'expectation-edit').click();
+  const editor = page.getByRole('dialog', { name: 'Expect a delivery' });
+  await editor.getByLabel('Event type').selectOption('invoice.created');
+  await editor.getByRole('checkbox', { name: 'Friday' }).uncheck();
+  await editor.getByLabel('Cutoff').fill('17:00');
+  await editor.getByLabel('Time zone').selectOption('America/Los_Angeles');
+  const save = editor.getByRole('button', { name: 'Save expectation' });
+  await expect(save).toBeInViewport();
+  await expect(editor.getByRole('button', { name: 'Cancel' })).toBeInViewport();
+  await save.click();
+  await expect(editor).toHaveCount(0);
+  const expectation = webhookCard(page).getByRole('region', { name: 'Expected delivery' });
+  await expect(expectation.getByRole('heading', { name: 'Delivery missing' })).toBeVisible();
+  await expect(webhookAction(page, 'expectation-receipt')).toHaveCount(0);
+  expect(await webhookWrites(page)).toEqual([{
+    method: 'webhook.delivery.expectation.set',
+    args: { ingress_id: RECOVERY_INGRESS, expected_revision: null,
+      settings: { event_type: 'invoice.created', weekdays: [1, 2, 3, 4], cutoff: '17:00', time_zone: 'America/Los_Angeles' } },
+  }]);
+
+  await page.evaluate((receipt) => {
+    const expectation = window.__webhookRecovery.rows[0]?.delivery_expectation;
+    if (!expectation) throw new Error('Missing expectation');
+    Object.assign(expectation, { status: 'received_late', receipt });
+  }, { delivery_id: delivery.delivery.delivery_id, received_at: delivery.delivery.received_at });
+  await webhookAction(page, 'expectation-refresh').click();
+  await expect(expectation.getByRole('heading', { name: 'Received late' })).toBeVisible();
+  const receipt = webhookAction(page, 'expectation-receipt');
+  await receipt.click();
+  const opened = webhookCard(page).getByRole('heading', { name: 'About this message' });
+  await expect(opened).toBeFocused();
+  await expect(opened).toBeInViewport();
+  expect((await webhookWrites(page)).at(-1)).toEqual({
+    method: 'webhook.delivery.get',
+    args: { ingress_id: RECOVERY_INGRESS, delivery_id: delivery.delivery.delivery_id },
+  });
+  await webhookAction(page, 'deliveries-back').click();
+  await expect(receipt).toBeFocused();
+});
 
 test('Webhook recovery distinguishes changed endpoints from owned cleanup without writing on inspection', async ({ page }) => {
   await openWebhookRecovery(page, { row: recoveryRow({ stray_endpoints: 2, stray_endpoints_given_up: 2, strays: mixedStrays() }) });

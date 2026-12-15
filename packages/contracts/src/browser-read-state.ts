@@ -16,6 +16,8 @@ export interface BrowserReadState {
   loading: boolean | 'unknown';
   complete: boolean | 'unknown';
   truncated: boolean | 'unknown';
+  /** HTTP response observed for this read's document URL, when available. */
+  document_response_status?: number;
   /** 2026-11-20 — whether the page's content had stopped changing when it was read (`BRIDGE_READ_QUIET_MS`): absent
    *  when the read did not wait for it (an older Bridge, a snapshot kept from before). */
   settled?: boolean;
@@ -23,10 +25,13 @@ export interface BrowserReadState {
 const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const keys = (v: Record<string, unknown>, allowed: readonly string[]) => Object.keys(v).every(k => allowed.includes(k));
 const flag = (v: unknown) => typeof v === 'boolean' || v === 'unknown';
+export const isBrowserDocumentResponseStatus = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 200 && v <= 599;
 export const isBrowserReadState = (v: unknown): v is BrowserReadState => {
-  if (!record(v) || !keys(v, ['source', 'scope', 'loading', 'complete', 'truncated', 'settled'])
+  if (!record(v) || !keys(v, ['source', 'scope', 'loading', 'complete', 'truncated', 'document_response_status', 'settled'])
     || !['bridge_read', 'kept_snapshot'].includes(String(v.source)) || !flag(v.loading) || !flag(v.complete) || !flag(v.truncated)
     || (v.settled !== undefined && typeof v.settled !== 'boolean')
+    || (v.document_response_status !== undefined && !isBrowserDocumentResponseStatus(v.document_response_status))
     || !record(v.scope)) return false;
   const scope = v.scope;
   const fields: Record<string, readonly string[]> = { page: [], page_text: [], page_part: ['from'],

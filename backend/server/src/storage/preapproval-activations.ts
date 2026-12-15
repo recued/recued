@@ -4,11 +4,12 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { RpcError, matchesTriggerDispatchFilter, type AutoRunStatusEntry, type Checkpoint, type EventTrigger, type PreparePreapproval } from '@recued/contracts';
 import { eventPath, matchesPattern, type WarehouseEvent } from '@recued/warehouse-events';
-import { nextCronMatch, scheduleCronZone, type Schedule } from '@recued/scheduler';
+import { isScheduleOccurrenceSkipped, nextScheduleMatch, type Schedule } from '@recued/scheduler';
 import type { AutoRunSettingsStore, CircuitBreakerStore } from '../auto-run-scheduler.js';
 import { triggerPreapprovalMaterial, type EventTriggersStore } from '../triggers/store.js';
 import type { RecipeStore } from '../recipe-store.js';
 import { schedulePreapprovalMaterial, type ScheduleStore } from '../schedule-store.js';
+import { nextScheduledOccurrence, SCHEDULE_REVIEW_SLOT_CHANGED } from '../schedule-occurrence-skip.js';
 import type { PreparedFutureExecution, PreapprovalActivationRecord, PreapprovalTargetBinding } from '../preapproval-model.js';
 import type { PreapprovalTriggerIngress } from './preapproval-trigger-ingress.js';
 import { triggerEventContext } from '../triggers/event-context.js';
@@ -130,11 +131,11 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
     prepareTarget(request: PreparePreapproval): PreapprovalTargetBinding {
       return db.transaction((): PreapprovalTargetBinding => {
         const activation = request.activation;
-        if (activation.kind === 'one_shot') {
+        if (activation.kind === 'one_shot' || activation.kind === 'mail_undo_send') {
           const key = `pa_schedule_${randomUUID()}`;
           // No resource is created until the owner accepts this proposal.
           return { kind: 'one_shot', key, incarnation: randomUUID(), revision: 1,
-            qualifying_sequence: 0, due_at: activation.run_at, was_enabled: false };
+            qualifying_sequence: 0, due_at: activation.kind === 'one_shot' ? activation.run_at : null, was_enabled: false };
         }
         const key = activation.kind === 'next_schedule' ? activation.schedule_id
           : activation.kind === 'next_trigger' ? activation.trigger_id : activation.dish_id;
@@ -145,9 +146,12 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
         const identity = synchronizePreapprovalIdentity(db, activation.kind, key, current.value)!;
         if (identity.revision !== activation.expected_revision) stale();
         const schedule = activation.kind === 'next_schedule' ? deps.schedules.get(key)! : null;
+        if (schedule?.pause_until_at !== undefined && schedule.pause_until_at > now()) {
+          throw new RpcError('conflict', 'Resume this schedule before reviewing its next execution.', 409);
+        }
         const due = schedule ? (schedule.mode === 'one_shot' ? schedule.run_at ?? schedule.next_run_at
-          : nextCronMatch(schedule.cron_expression.trim().split(/\s+/), Math.floor(now() / 60_000) * 60_000 + 60_000,
-            undefined, scheduleCronZone(schedule, deps.serverTimeZone?.()))) : null;
+          : nextScheduledOccurrence(schedule, now(),
+            at => deps.schedules.wasPreapprovalOccurrenceConsumed?.(key, `due:${at}`) === true, deps.serverTimeZone?.())) : null;
         if (schedule && (due === null || due === undefined || due <= now())) stale();
         return { kind: activation.kind, key, incarnation: identity.incarnation, revision: identity.revision,
           qualifying_sequence: identity.qualifying_sequence, due_at: due ?? null, was_enabled: current.enabled };
@@ -228,24 +232,32 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
       if (!db.inTransaction) throw new Error('Activation must be part of the owner decision transaction.');
       validate(plan);
       const target = plan.target;
+      const dueAt = plan.request.activation.kind === 'mail_undo_send' ? record.not_before : target.due_at;
       if (active(target.kind, target.key)) throw new RpcError('preapproval_already_claimed', 'Another approval owns this automation.', 409);
       if (target.kind === 'one_shot'
         && !db.prepare('SELECT 1 FROM preapproval_resource_identity WHERE kind=? AND key=?').get(target.kind, target.key)) {
         createPreapprovalOwnedIdentity(db, target.kind, target.key, target.incarnation,
-          schedulePreapprovalMaterial(oneShotSchedule(plan, record.accepted_at)));
+          schedulePreapprovalMaterial(oneShotSchedule(plan, record)));
       }
       db.prepare(`INSERT INTO preapproval_activations(future_ref,target_kind,target_key,target_incarnation,
         target_revision,original_enabled,owner_mode,due_at,selector_sequence) VALUES(?,?,?,?,?,?,?,?,?)`)
         .run(record.future_execution_ref, target.kind, target.key, target.incarnation, target.revision,
-          target.was_enabled ? 1 : 0, plan.origin.mode, target.due_at, target.qualifying_sequence);
+          target.was_enabled ? 1 : 0, plan.origin.mode, dueAt, target.qualifying_sequence);
       if (target.kind === 'next_trigger') db.prepare(`INSERT INTO preapproval_trigger_windows(future_ref,after_ingress_sequence)
         SELECT ?,COALESCE(MAX(ingress_sequence),0) FROM preapproval_trigger_ingress`).run(record.future_execution_ref);
       projectPreapprovalAutomation(db, () => {
-        if (target.kind === 'one_shot') deps.schedules.set(oneShotSchedule(plan, record.accepted_at));
+        if (target.kind === 'one_shot') deps.schedules.set(oneShotSchedule(plan, record));
         else if (target.kind === 'next_schedule') deps.schedules.updateRun(target.key, { enabled: false });
         else if (target.kind === 'next_trigger') deps.triggers.update(target.key, { enabled: false });
         else deps.autoRun.setEnabled(target.key, plan.recipe.recipe_id, false);
       });
+    },
+    nextOneShotDueAt(after: number): number | null {
+      const row = db.prepare(`SELECT MIN(a.due_at) AS due_at FROM preapproval_activations a
+        JOIN preapproval_executions e ON e.future_ref=a.future_ref WHERE a.target_kind='one_shot'
+        AND a.retired_at IS NULL AND a.owner_changed=0 AND e.state='active' AND e.stop_requested=0 AND a.due_at>?`)
+        .get(after) as { due_at: number | null };
+      return row.due_at;
     },
     /** All scheduler and UI readers use this projection. The physical row
      * remains disabled for readers that do not implement this protocol. */
@@ -266,6 +278,10 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
       const target = plan.target;
       const activation = active(target.kind, target.key);
       if (!activation || activation.future_ref !== futureRef || activation.owner_changed) stale();
+      if (target.kind === 'next_schedule' && activation.due_at !== null) {
+        const schedule = deps.schedules.get(target.key);
+        if (!schedule || isScheduleOccurrenceSkipped(schedule, activation.due_at, deps.serverTimeZone?.())) stale();
+      }
       if (target.kind === 'next_trigger') {
         const selected = db.prepare(`SELECT c.event_key,c.payload_hash,c.trigger_id,c.ingress_sequence,w.after_ingress_sequence
           FROM preapproval_trigger_candidates c JOIN preapproval_trigger_windows w ON w.future_ref=c.future_ref
@@ -304,7 +320,7 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
           && (row.target_kind !== 'next_schedule' || deps.schedules.get(row.target_key)?.mode !== 'one_shot')
           && identity?.incarnation === row.target_incarnation && identity.revision === row.target_revision
           && (row.target_kind !== 'next_auto_run' || !deps.circuits.get(row.target_key)?.auto_disabled);
-        if (row.due_at !== null) {
+        if (row.due_at !== null && execution.status_reason !== SCHEDULE_REVIEW_SLOT_CHANGED) {
           // A cancelled selected occurrence is also retired. This tombstone
           // skips it without inventing a future last_run_at statistic.
           db.prepare(`INSERT OR IGNORE INTO preapproval_occurrences(target_kind,target_key,incarnation,
@@ -338,12 +354,14 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
           // ⚠ `cancelled` DELIBERATELY STAYS SILENT. The owner cancelled it; they
           // do not need to be told. Only outcomes they did not choose are reported.
           const ranTerminal = execution.occurrence_key !== null && row.due_at !== null;
+          const mailPaused = execution.state === 'failed' && execution.status_reason === 'mail_recipient_paused';
           const missedUnrun = !ranTerminal && row.due_at !== null
             && (execution.state === 'expired' || execution.state === 'invalidated');
           const outcome = ranTerminal ? {
             last_run_at: row.due_at,
-            last_status: execution.state === 'succeeded' ? 'success' as const : 'error' as const,
-            last_error: execution.state === 'succeeded' ? null : execution.status_reason ?? execution.state,
+            last_status: execution.state === 'succeeded' ? 'success' as const : mailPaused ? 'skipped' as const : 'error' as const,
+            last_error: execution.state === 'succeeded' ? null
+              : mailPaused ? 'Automated email is paused for a recipient in Contacts.' : execution.status_reason ?? execution.state,
           } : missedUnrun ? {
             // `skipped`, not `error`: nothing ran and nothing failed. The reason
             // carries the explanation, and the breaker is untouched — this writes
@@ -368,8 +386,7 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
               enabled: restore,
               ...outcome,
               next_run_at: schedule.mode === 'one_shot' ? null
-                : nextCronMatch(schedule.cron_expression.trim().split(/\s+/), Math.max(now(), row.due_at ?? 0) + 60_000,
-                  undefined, scheduleCronZone(schedule, deps.serverTimeZone?.())),
+                : nextScheduleMatch(schedule, Math.max(now(), row.due_at ?? 0) + 60_000, deps.serverTimeZone?.()),
             });
           } else if (row.target_kind === 'next_trigger' && current) deps.triggers.update(row.target_key, { enabled: restore });
           else if (row.target_kind === 'next_auto_run' && current) deps.autoRun.setEnabled(row.target_key, current.recipe_id, restore);
@@ -379,6 +396,18 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
         return true;
       }).immediate();
     },
+    releaseScheduleReview(futureRef: string, cancel: (futureRef: string, reason: string) => void): void {
+      if (!db.inTransaction) throw new Error('A schedule skip and review retirement must be atomic.');
+      const execution = db.prepare(`SELECT e.occurrence_key,e.state FROM preapproval_executions e
+        JOIN preapproval_activations a ON a.future_ref=e.future_ref
+        WHERE e.future_ref=? AND a.target_kind='next_schedule' AND a.retired_at IS NULL`)
+        .get(futureRef) as { occurrence_key: string | null; state: string } | undefined;
+      if (!execution || execution.occurrence_key !== null || execution.state !== 'active') {
+        throw new RpcError('conflict', 'The reviewed run changed. Check its status before changing the skip.', 409);
+      }
+      cancel(futureRef, SCHEDULE_REVIEW_SLOT_CHANGED);
+      if (!this.retire(futureRef)) stale();
+    },
     listManaged(): Array<{ future_execution_ref: string; target_kind: PreapprovalTargetBinding['kind']; target_key: string }> {
       return db.prepare('SELECT future_ref AS future_execution_ref,target_kind,target_key FROM preapproval_activations WHERE retired_at IS NULL')
         .all() as Array<{ future_execution_ref: string; target_kind: PreapprovalTargetBinding['kind']; target_key: string }>;
@@ -386,10 +415,10 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
   };
 };
 
-const oneShotSchedule = (plan: PreparedFutureExecution, createdAt: number): Schedule => ({
+const oneShotSchedule = (plan: PreparedFutureExecution, record: PreapprovalActivationRecord): Schedule => ({
   schedule_id: plan.target.key, recipe_id: plan.recipe.recipe_id, publisher_id: plan.recipe.publisher_id,
-  mode: 'one_shot', cron_expression: '', run_at: plan.target.due_at!, enabled: false,
-  created_at: createdAt, last_run_at: null, next_run_at: plan.target.due_at,
+  mode: 'one_shot', cron_expression: '', run_at: record.not_before, enabled: false,
+  created_at: record.accepted_at, last_run_at: null, next_run_at: record.not_before,
   last_status: null, last_error: null,
 });
 export type PreapprovalActivations = ReturnType<typeof createPreapprovalActivations>;

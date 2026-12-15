@@ -58,6 +58,41 @@ describe('actual entries in ordinary browser read responses', () => {
     expect(h.dispatch).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps an associated multiline value out of an excerpt until its full range is shown', async () => {
+    const h = fixture('<main><dl><dt data-recued-description-group="description-1:1">Lining</dt>'
+      + '<dd data-recued-description-group="description-1:1"><p>Cotton sateen</p><p>Cold wash</p></dd>'
+      + '<dt>Trim</dt><dt>Size</dt></dl></main>');
+    const { entry_view } = await h.read();
+    expect(entry_view.groups[0].entries[0]).toMatchObject({ text: 'Lining', values: ['Cotton sateen Cold wash'] });
+    const snapshot = h.store.dataSnapshot(PAGE)!.entries!;
+    const range = snapshot.value_ranges![0]![0]!;
+    expect(range.to).toBeGreaterThan(range.from);
+    const view = browserEntryView(snapshot, [{ from: 1, to: range.from }], true);
+    expect(view).toMatchObject({ groups: [{ entries: [{ text: 'Lining' }] }] });
+    expect(JSON.stringify(view)).not.toMatch(/values|Cotton sateen|Cold wash/);
+    expect(snapshot.rows[0]).toMatchObject({ values: ['Cotton sateen Cold wash'] });
+  });
+
+  it('preserves definition values by their exact labels across complete repeated records', async () => {
+    const term = (group: number, label: string, value: string) => {
+      const marker = ` data-recued-description-group="description-${group}:1"`;
+      return `<dt${marker}>${label}</dt><dd${marker}>${value}</dd>`;
+    };
+    const cards = '<main><h2>Providers</h2>'
+      + '<h3>Alder</h3><dl>' + term(1, 'Office', 'Room 1') + term(2, 'Rate', '$50') + '</dl>'
+      + '<h3>Birch</h3><dl>' + term(3, 'Rate', '$51') + term(4, 'Office', 'Room 2') + '</dl>'
+      + '<h3>Hawthorn</h3><dl>' + term(5, 'Office', 'Room 3') + term(6, 'Rate', '$52') + '</dl></main>';
+    const h = fixture(cards);
+    const { entry_view } = await h.read();
+    expect(entry_view.definition_records).toEqual([
+      { heading_path: ['Providers', 'Alder'], fields: { Office: 'Room 1', Rate: '$50' } },
+      { heading_path: ['Providers', 'Birch'], fields: { Office: 'Room 2', Rate: '$51' } },
+      { heading_path: ['Providers', 'Hawthorn'], fields: { Office: 'Room 3', Rate: '$52' } },
+    ]);
+    const later = await h.read({ from: 4 });
+    expect(later.entry_view.definition_records).toBeUndefined();
+  });
+
   it('keeps view/source completeness separate and discloses view limits without cutting records', async () => {
     for (const flags of [{ loading: true }, { truncated: true }]) {
       const out = await fixture(html, flags).read();

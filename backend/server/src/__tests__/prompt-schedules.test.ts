@@ -8,14 +8,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, createHmac } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { OWNER_CONTRACT_ID, opGrantEntry, isExecutionSource, CHAT_RPC_METHODS, SERVER_RPC_METHODS, isReservedLocalRpc,
-  TIER1_TOOL_DESCRIPTORS, type InternalToolRegistry, type ExecutionSource, type PromptSchedule } from '@recued/contracts';
+import { OWNER_CONTRACT_ID, STDIO_MCP_TOKEN_ID, opGrantEntry, isExecutionSource, CHAT_RPC_METHODS, SERVER_RPC_METHODS, isReservedLocalRpc,
+  TIER1_TOOL_DESCRIPTORS, type InternalToolRegistry, type CalendarFollowUpPromptRequest, type ExecutionSource, type PromptSchedule } from '@recued/contracts';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 import { createSqliteChatPlanStore } from '../storage/chat-plan-store.js';
 import { createHeldResultTurnStore } from '../storage/chat-held-result-store.js';
 import { planApproval } from '@recued/gateway';
 import { createChatOrchestrator, type ChatTurnInput } from '../chat-orchestrator.js';
 import { withQueuedChatTurns } from '../chat-turn-queue.js';
+import { pickedCalendarReads } from '../chat-picked-mail.js';
 import { createPromptSchedules } from '../prompt-schedules.js';
 import { handleSend, handleSessionDelete, makeChatHandlers } from '../chat-handler.js';
 import type { QueuedChatCommand } from '../storage/chat-turn-queue-store.js';
@@ -76,6 +77,96 @@ const fixture = (options: { beforeRun?: (input: ChatTurnInput) => Promise<void>;
   });
   return { db, store, plans, service, queue, orchestrator, runTurn: run, inputs, settled, clock: (at: number) => { now = at; } };
 };
+
+describe('calendar follow-up prompts', () => {
+  const minute = 60_000;
+  const event = { slug: 'work', calendar_id: 'planning', source_id: 'site-visit', record_id: 'cal:work:visit',
+    incarnation: 'planning-first-lifetime' };
+  const create: Extract<CalendarFollowUpPromptRequest, { action: 'create' }> = {
+    action: 'create', event, minutes_after_end: 30, creation_id: 'site-follow-up', title: 'Site visit follow-up',
+    prompt: 'Summarize the open commitments from this meeting.', time_zone: 'America/Los_Angeles',
+  };
+  const calendar = (f: ReturnType<typeof fixture>) => {
+    let saved = { startAt: NOW + 60 * minute, endAt: NOW + 120 * minute, title: 'Site visit' };
+    let verified: ReturnType<import('../reminders/calendar-event-reminders.js').CalendarReminderReader['saved']> = saved;
+    const verify = vi.fn(async () => verified);
+    f.service.setCalendarReader({ saved: () => saved, verify });
+    return { verify, moveEnd(at: number, sync = true) {
+      const moved = { ...saved, endAt: at };
+      verified = moved;
+      if (sync) saved = moved;
+    }, issue(issue: 'event_cancelled' | 'unconfirmed') { verified = { issue }; } };
+  };
+  const ownerCreate = async (f: ReturnType<typeof fixture>) => (await f.service.forEvent(create)) as PromptSchedule;
+
+  it('tracks a moved end, recovers a lost creation response and supplies the exact event to the run', async () => {
+    const f = fixture(); const c = calendar(f);
+    const slice = makeChatHandlers({ store: f.store, orchestrator: f.orchestrator, selfSignature: signature })!;
+    const handlers = slice.handlers as unknown as Record<string,
+      (args: unknown, client: { instance_id: string | null }) => Promise<unknown>>;
+    const handler = handlers['chat.schedule.event_follow_up']!;
+    await expect(handler(create, { instance_id: null })).rejects.toMatchObject({ code: 'unauthorized' });
+    expect(isReservedLocalRpc('chat.schedule.event_follow_up')).toBe(true);
+    const saved = await handler(create, { instance_id: 'owner' }) as PromptSchedule;
+    expect(saved.next_run_at).toBe(NOW + 150 * minute);
+
+    c.moveEnd(NOW + 90 * minute);
+    await f.service.tick();
+    expect(await ownerCreate(f)).toMatchObject({ schedule_id: saved.schedule_id, next_run_at: NOW + 120 * minute });
+    expect(c.verify).toHaveBeenCalledTimes(1);
+    await expect(f.service.forEvent({ ...create, prompt: 'An unrelated request' })).rejects.toMatchObject({ code: 'conflict' });
+    expect(await f.service.forEvent({ action: 'list', event: { ...event, incarnation: 'replacement' } })).toEqual([]);
+    const started = await f.service.forEvent({ action: 'list', event }) as PromptSchedule[];
+    expect(started.map(row => row.schedule_id)).toEqual([saved.schedule_id]);
+    await expect(f.service.runNow({ schedule_id: saved.schedule_id, expected_revision: 1,
+      submission_id: 'too-soon' })).rejects.toMatchObject({ code: 'conflict' });
+    f.clock(NOW + 120 * minute); await f.service.tick(); await f.settled(saved.session_id);
+    expect(f.inputs).toHaveLength(1);
+    const input = f.inputs[0]!;
+    expect(input).toMatchObject({ message: create.prompt, calendar_refs: [{ slug: event.slug, record_id: event.record_id }],
+      scheduled_prompt: { due_at: NOW + 120 * minute } });
+    const executionSource = (await f.store.listMessages(saved.session_id))[0]!.execution_source!;
+    expect(pickedCalendarReads({ picker_target: 'self', execution_source: executionSource, calendar_refs: input.calendar_refs }))
+      .toEqual([{ slug: event.slug, record_id: event.record_id }]);
+    expect((await f.service.forEvent({ action: 'list', event }) as PromptSchedule[])[0]?.last_outcome).toMatchObject({ status: 'finished' });
+    await expect(f.service.control('resume', { schedule_id: saved.schedule_id })).rejects.toMatchObject({ code: 'conflict' });
+  });
+
+  it('checks the live end again after admission and safely defers the run when the saved mirror is behind', async () => {
+    const f = fixture({ loseAck: true }); const c = calendar(f);
+    const saved = await ownerCreate(f);
+    c.moveEnd(NOW + 180 * minute, false);
+    f.clock(NOW + 150 * minute); await f.service.tick(); await f.settled(saved.session_id);
+    expect(f.inputs).toHaveLength(0);
+    expect(await f.service.get(saved.schedule_id)).toMatchObject({ enabled: true, next_run_at: NOW + 210 * minute });
+    c.moveEnd(NOW + 180 * minute);
+    f.clock(NOW + 210 * minute); await f.service.tick(); await f.settled(saved.session_id); await f.service.tick();
+    expect(f.inputs).toHaveLength(1);
+    expect(await f.service.get(saved.schedule_id)).toMatchObject({ enabled: false, next_run_at: null, last_outcome: { status: 'finished' } });
+  });
+
+  it('skips a cancelled event and keeps an unconfirmed event for an explicit recheck', async () => {
+    const f = fixture(); const c = calendar(f);
+    const cancelled = await ownerCreate(f);
+    c.issue('event_cancelled');
+    f.clock(NOW + 150 * minute); await f.service.tick(); await f.settled(cancelled.session_id);
+    expect(await f.service.get(cancelled.schedule_id)).toMatchObject({ calendar_issue: 'event_cancelled', calendar_resume_available: false });
+    await expect(f.service.control('resume', { schedule_id: cancelled.schedule_id })).rejects.toMatchObject({ code: 'conflict' });
+
+    c.moveEnd(NOW + 180 * minute);
+    const waiting = await f.service.forEvent({ ...create, creation_id: 'unconfirmed-site-visit' }) as PromptSchedule;
+    c.issue('unconfirmed');
+    f.clock(NOW + 210 * minute); await f.service.tick(); await f.settled(waiting.session_id);
+    expect(await f.service.get(waiting.schedule_id)).toMatchObject({ calendar_issue: 'unconfirmed', calendar_resume_available: true });
+    expect(f.inputs).toHaveLength(0);
+    await expect(f.service.control('resume', { schedule_id: waiting.schedule_id })).rejects.toMatchObject({ code: 'resource_changed' });
+    c.moveEnd(NOW + 180 * minute);
+    await f.service.control('resume', { schedule_id: waiting.schedule_id });
+    await f.service.tick(); await f.settled(waiting.session_id);
+    expect(f.inputs).toHaveLength(1);
+    expect((await f.service.get(waiting.schedule_id)).calendar_issue).toBeUndefined();
+  });
+});
 
 describe('scheduled prompts use durable conversations', () => {
   it('runs the saved request now without moving its recurring timing, and works while paused', async () => {
@@ -606,6 +697,40 @@ describe('scheduled prompts use durable conversations', () => {
     expect((await f.service.get(s.schedule_id)).next_run_at).toBe(NOW + 2100000);
   });
 
+  // 2026-12-01 (the year time-lapse) — a gated daily clock the server missed for days (the Agenda's suggestions): its
+  // first tick came just after the time, the occurrence due days before was gated as that day's, and the run worked out
+  // from a minute on was tomorrow's, so today's passed unrun.
+  it('gates the latest occurrence passed when the server missed days of a gated clock, runs it once and goes on from it', async () => {
+    const f = fixture(); const daily = { ...recurring, cron_expression: '30 7 * * *' };
+    const gated: number[] = [];
+    f.service.setRunGate('agenda', (_schedule, due_at) => { gated.push(due_at); return 'run'; });
+    const s = (await f.service.create(daily, 'missed-days', false, { managed_by: 'agenda' }))!;
+    const morning = (day: string) => Date.parse(`${day}T07:30:00Z`);
+    f.clock(morning('2026-10-30') + 20_000); await f.service.tick(); await f.settled(s.session_id);
+    // A week off: the first tick comes 20 seconds after the morning's time.
+    f.clock(morning('2026-11-06') + 20_000); await f.service.tick(); await f.settled(s.session_id);
+    expect(gated).toEqual([morning('2026-10-30'), morning('2026-11-06')]);
+    const due = (f.db.prepare('SELECT due_at FROM chat_prompt_occurrences WHERE schedule_id=? ORDER BY due_at').all(s.schedule_id) as Array<{ due_at: number }>)
+      .map((row) => row.due_at);
+    expect(due).toEqual([morning('2026-10-30'), morning('2026-11-06')]);
+    expect(f.inputs).toHaveLength(2);
+    expect((await f.service.get(s.schedule_id)).next_run_at).toBe(morning('2026-11-07'));
+  });
+
+  it('gates the occurrence a late tick is late for, when no later one has passed; an owner\'s own prompt keeps its first missed one', async () => {
+    const f = fixture(); const daily = { ...recurring, cron_expression: '30 7 * * *' };
+    const gated: number[] = [];
+    f.service.setRunGate('agenda', (_schedule, due_at) => { gated.push(due_at); return 'run'; });
+    const managed = (await f.service.create(daily, 'late-tick', false, { managed_by: 'agenda' }))!;
+    const own = (await f.service.create(daily, 'own-prompt'))!;
+    f.clock(Date.parse('2026-10-30T09:10:00Z')); await f.service.tick(); await f.settled(managed.session_id); await f.settled(own.session_id);
+    expect(gated).toEqual([Date.parse('2026-10-30T07:30:00Z')]);
+    // Days later, the owner's own prompt runs once, dated by the first time it missed, as before.
+    f.clock(Date.parse('2026-11-03T09:10:00Z')); await f.service.tick(); await f.settled(own.session_id);
+    expect((f.db.prepare('SELECT due_at FROM chat_prompt_occurrences WHERE schedule_id=? ORDER BY due_at').all(own.schedule_id) as Array<{ due_at: number }>)
+      .map((row) => row.due_at)).toEqual([Date.parse('2026-10-30T07:30:00Z'), Date.parse('2026-10-31T07:30:00Z')]);
+  });
+
   it('rotates past a full busy batch, including equal due times, then revisits earlier work after it settles', async () => {
     const held = latch(); cleanup.push(held.release);
     const f = fixture();
@@ -885,6 +1010,16 @@ it('model schedule tools check owner authority and the grant before asking or wr
   expect(await tools.tier1Handlers['schedule.run_prompt']!(once, { channel: 'mcp_wire',
     execution_source: { channel: 'mcp', actor: 'contracted_user', mcp_token_id: 'remote', contract_id: 'remote', agent_id: 'remote', tool_call_id: 'remote' } })).toMatchObject({ ok: false });
   expect(await f.service.list()).toHaveLength(1);
+  // 2026-12-05 — nor the owner's local client's old source (the stdio sentinel), whose route no door has made since
+  // D-411 slice 5: refused with every other MCP source, in words that name only the owner's chat.
+  const refused = { ok: false, reason: 'classification_blocked', detail: 'Scheduled prompts require your own chat and the Scheduled prompts grant.' };
+  for (const name of ['schedule.run_prompt', 'schedule.list'] as const) {
+    expect(await tools.tier1Handlers[name]!(name === 'schedule.list' ? { all: true } : { ...once, title: 'Local' }, { channel: 'mcp_wire',
+      execution_source: { channel: 'mcp', actor: 'contracted_user', mcp_token_id: STDIO_MCP_TOKEN_ID, contract_id: OWNER_CONTRACT_ID,
+        agent_id: 'cli', tool_call_id: `local-${name}` } })).toEqual(refused);
+  }
+  expect(await tools.tier1Handlers['schedule.list']!({ all: true }, { ...ctx, turn_id: 'listed' })).toMatchObject({ ok: true, result: [{ title: once.title }] });
+  expect(await f.service.list()).toHaveLength(1);
 });
 
 
@@ -940,11 +1075,46 @@ it('a model may leave the zone out, and the turn\'s is the one stored; a call st
   expect(await tools.tier1Handlers['schedule.run_prompt']!(withTurnZone('schedule.run_prompt', unzoned, 'Europe/Dublin'), ctx))
     .toMatchObject({ ok: true });
   expect(await f.service.list()).toMatchObject([{ time_zone: 'Europe/Dublin', cron_expression: recurring.cron_expression }]);
-  // Without a turn (an external MCP client), nothing fills it, and the refusal says what to send.
+  // A call no zone filled (none a chat makes) is told to name one.
   expect(withTurnZone('schedule.run_prompt', unzoned, undefined)).toBe(unzoned);
-  expect(await tools.tier1Handlers['schedule.run_prompt']!({ ...unzoned, title: 'Other' }, { ...ctx, turn_id: 'zone-mcp' }))
-    .toMatchObject({ ok: false, detail: 'An external MCP client must supply time_zone, an IANA zone such as America/New_York.' });
+  expect(await tools.tier1Handlers['schedule.run_prompt']!({ ...unzoned, title: 'Other' }, { ...ctx, turn_id: 'zone-none' }))
+    .toMatchObject({ ok: false, detail: 'time_zone is required: an IANA zone such as America/New_York.' });
   expect(await f.service.list()).toHaveLength(1);
+});
+
+it('a scheduled prompt is made once per call, keyed by its turn; no creation_id is offered (2026-12-05)', async () => {
+  const f = fixture();
+  const contracts = createContractStore(f.db), grants = createContractGrantEntryStore(contracts);
+  const gate = createOpAdmissionGate({ grantEntryStore: grants, definitionStore: createContractDefinitionStore(contracts) });
+  const deps: ChatToolHandlerDeps = {
+    getContactStore: () => undefined, getCollectionRegistry: () => undefined, getAuditLog: () => undefined,
+    getEnrichmentStore: () => undefined, getRecipeStore: () => { throw new Error('unused'); },
+    getExecutorConfig: () => { throw new Error('unused'); }, getExecuteRecipe: () => undefined,
+    getOpAdmissionGate: () => gate, getPromptSchedules: () => f.service,
+  };
+  const tools = buildChatToolRegistryInputs(deps);
+  const source = { channel: 'chat' as const, actor: 'user_self' as const, chat_session_id: 'owner', user_id: 'owner' };
+  const ctx = (turn_id?: string) => ({ channel: 'internal_function_call' as const, session_id: 'owner',
+    ...(turn_id !== undefined ? { turn_id } : {}), execution_source: source });
+  // Only an MCP client sent one, in place of a turn; that route is gone, and the model is not offered it, nor told of
+  // an MCP client anywhere in the tool.
+  expect(Object.keys((TIER1_TOOL_DESCRIPTORS['schedule.run_prompt'].arg_schema as { properties: Record<string, unknown> }).properties))
+    .not.toContain('creation_id');
+  expect(JSON.stringify(TIER1_TOOL_DESCRIPTORS['schedule.run_prompt'])).not.toMatch(/MCP/u);
+  // The same call run again (its check, its approval) makes one schedule; another turn's makes its own.
+  await tools.tier1Checks['schedule.run_prompt'](once, ctx('turn-1'));
+  expect(await tools.tier1Handlers['schedule.run_prompt']!(once, ctx('turn-1'))).toMatchObject({ ok: true });
+  expect(await tools.tier1Handlers['schedule.run_prompt']!(once, ctx('turn-1'))).toMatchObject({ ok: true });
+  expect(await f.service.list()).toHaveLength(1);
+  expect(await tools.tier1Handlers['schedule.run_prompt']!(once, ctx('turn-2'))).toMatchObject({ ok: true });
+  expect(await f.service.list()).toHaveLength(2);
+  // And a second prompt asked for in the same turn is a schedule of its own.
+  expect(await tools.tier1Handlers['schedule.run_prompt']!({ ...once, title: 'Evening summary' }, ctx('turn-2'))).toMatchObject({ ok: true });
+  expect((await f.service.list()).map((made) => made.title).sort()).toEqual(['Evening summary', 'Mail summary', 'Mail summary']);
+  // A call that came without its turn makes none.
+  expect(await tools.tier1Handlers['schedule.run_prompt']!({ ...once, title: 'No turn' }, ctx()))
+    .toMatchObject({ ok: false, detail: 'Nothing was scheduled: the call came without its conversation turn.' });
+  expect(await f.service.list()).toHaveLength(3);
 });
 
 it('chat.send cannot forge scheduled provenance', async () => {

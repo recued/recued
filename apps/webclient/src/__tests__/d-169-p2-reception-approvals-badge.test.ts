@@ -392,6 +392,13 @@ describe('D-169 P2 — Approvals count badge: route wiring', () => {
     await flush();
     expect(opts.pageHost.innerHTML).toContain(`${RECEPTION_APPROVALS_COUNT_ATTR}="4"`);
     expect(opts.pageHost.innerHTML).not.toContain(`${RECEPTION_APPROVALS_COUNT_ATTR}="1"`);
+
+    // D-410 slice 10, part 3 — an ask listed with no notice anywhere counts too.
+    fc.set('notification.pending_asks', () => Promise.resolve(asksResult(5)));
+    sub.fire('notification.ask_listed');
+    await flush();
+    await flush();
+    expect(opts.pageHost.innerHTML).toContain(`${RECEPTION_APPROVALS_COUNT_ATTR}="5"`);
     route.dispose();
   });
 
@@ -463,9 +470,11 @@ describe('D-169 P2 — Approvals count badge: route wiring', () => {
     await flush();
     expect(sub.count('notification.ask')).toBe(1);
     expect(sub.count('notification.ask_closed')).toBe(1);
+    expect(sub.count('notification.ask_listed')).toBe(1);
     route.dispose();
     expect(sub.count('notification.ask')).toBe(0);
     expect(sub.count('notification.ask_closed')).toBe(0);
+    expect(sub.count('notification.ask_listed')).toBe(0);
   });
 
   it('suppresses a re-fetch resolving after dispose — the disposed guard returns before reading the result', async () => {

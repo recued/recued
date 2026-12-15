@@ -11,6 +11,8 @@ export {
 export {
   projectRowText,
   renderWorkEntityListView,
+  type NoteListLayout,
+  type WorkEntityListScopeLayout,
 } from './list-view.js';
 export {
   renderWorkEntityDialog,
@@ -33,7 +35,7 @@ export {
 } from './booking-detail.js';
 export { WORK_ENTITY_PAGE_STYLES } from './styles.js';
 export { commitmentCounterpartyLabel, commitmentDeadlineLabel, commitmentDirectionLabel, commitmentReaderWarning, commitmentStatusLabel, type WorkEntityCommitmentView } from './commitment-reader.js';
-export { renderProjectOverview, PROJECT_OVERVIEW_STYLES, type ProjectOverviewProps, type ProjectWorkSection } from './project-overview.js';
+export { renderProjectOverview, formatLoggedMinutes, formatProjectForecast, PROJECT_OVERVIEW_STYLES, type ProjectOverviewProps, type ProjectWorkSection } from './project-overview.js';
 export { renderProjectLinkReview, type ProjectLinkReviewProps } from './project-link-review.js';
 export type { NoteRelatedRecordView } from './note-reader.js';
 export { renderTaskReader, taskDeadlineLabel, taskReaderWarning, type WorkEntityTaskView } from './task-reader.js';

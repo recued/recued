@@ -118,6 +118,24 @@ const sendChunk = (
 };
 
 describe('webclient upload service — happy path', () => {
+  it('reuses the same Markdown folder file across upload sessions and checks the reviewed bytes', async () => {
+    const bytes = Buffer.from('Reviewed project brief');
+    const markdown_import = { key: sha(Buffer.from('Handbook/assets/Brief.txt')), content_hash: sha(bytes) };
+    const save = async (body: Buffer) => {
+      const upload_id = await createA(body, { filename: 'Brief.txt', mime: 'text/plain' });
+      await sendChunk(upload_id, 0, body, { checksum: sha(body) });
+      return service.finalize({ scope_key: SCOPE_A, upload_id, markdown_import });
+    };
+    const first = await save(bytes);
+    expect(first.status).toBe('finalized');
+    expect(await save(bytes)).toEqual(first);
+    await expect(save(Buffer.from('Different bytes'))).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(files.list({ platform: 'file', slug: 'received' })).toHaveLength(1);
+    if (first.status === 'finalized') {
+      expect((await files.readBytes(first.record_id)).bytes).toEqual(bytes);
+    }
+  });
+
   it('create -> chunk -> finalize lands a data.file.received record (origin webclient_upload)', async () => {
     const body = Buffer.from('hello resumable webclient upload world');
     const upload_id = await createA(body, { filename: 'note.txt', mime: 'text/plain' });
@@ -270,12 +288,16 @@ describe('webclient upload service — create rejections + finalize states', () 
     ).toEqual({ resumable: false, reason: 'not_found' });
   });
 
-  it('a second finalize after success is gone/not_found (the row was reaped)', async () => {
+  it('recovers a lost finalize reply after scratch is removed, for the original scope only', async () => {
     const body = Buffer.from('once');
     const upload_id = await createA(body);
     await sendChunk(upload_id, 0, body);
-    expect((await service.finalize({ scope_key: SCOPE_A, upload_id })).status).toBe('finalized');
-    expect(await service.finalize({ scope_key: SCOPE_A, upload_id })).toEqual({ status: 'gone', reason: 'not_found' });
+    const saved = await service.finalize({ scope_key: SCOPE_A, upload_id });
+    expect(saved).toMatchObject({ status: 'finalized', content_hash: sha(body), size_bytes: body.length });
+    expect(service.probe({ scope_key: SCOPE_A, upload_id, filename: 'photo.bin', declared_size: body.length }))
+      .toEqual({ resumable: false, reason: 'not_found' });
+    expect(await service.finalize({ scope_key: SCOPE_B, upload_id })).toEqual({ status: 'gone', reason: 'not_found' });
+    expect(await service.finalize({ scope_key: SCOPE_A, upload_id })).toEqual(saved);
   });
 });
 

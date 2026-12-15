@@ -46,8 +46,6 @@ export const WEBCLIENT_POLISH_STYLES = `
   --wc-radius-lg: 14px;
   --wc-radius-pill: 999px;
   --wc-control-h: 40px;
-  --wc-task-action-width: 7.5rem;
-  --wc-task-filter-width: 6.5rem;
   --wc-pad-x: 14px;
   --wc-gap: 14px;
   --wc-space-sm: 8px;
@@ -679,9 +677,6 @@ export const WEBCLIENT_POLISH_STYLES = `
 [data-recued-webclient-shell] [data-recued-webclient-content] .authentication-access > article {
   display: block; margin: 0; padding: 16px 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: transparent;
 }
-[data-recued-webclient-shell] [data-recued-webclient-content] .bulk-authentication-access > article {
-  margin: 12px 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); background: var(--surface);
-}
 [data-recued-webclient-shell] [data-recued-webclient-content] .authentication-incidents > article {
   padding: 16px; border-radius: var(--wc-radius, 9px);
 }
@@ -872,7 +867,6 @@ export const WEBCLIENT_POLISH_STYLES = `
 }
 @media (max-width: 640px) {
   [data-recued-webclient-shell] [data-recued-webclient-content] :is(.authentication-access, .authentication-history-filters, .authentication-history-file, .authentication-history-preview, .access-comparison) { padding: 12px; }
-  [data-recued-webclient-shell] [data-recued-webclient-content] .bulk-authentication-access > article { padding: 12px; }
   [data-recued-webclient-shell] [data-recued-webclient-content] .authentication-history-filter-fields { grid-template-columns: minmax(0, 1fr); gap: 12px; }
 }
 /* A field's border, and on a field the border names mean the field edge.
@@ -1195,6 +1189,20 @@ export const WEBCLIENT_POLISH_STYLES = `
   background: transparent;
   gap: 4px;
 }
+[data-recued-webclient-shell] [data-recued-webclient-content] :is(.work-entity-page--compact-note,.work-entity-page--compact-task) .work-entity-list .work-entity-list-row-button {
+  padding: 7px 12px;
+  gap: 3px;
+}
+[data-recued-webclient-shell] [data-recued-webclient-content] :is(.work-entity-page--compact-commitment,.work-entity-page--compact-project,.work-entity-page--compact-booking) .work-entity-list .work-entity-list-row-button {
+  padding: 7px 12px;
+  gap: 3px 12px;
+}
+[data-recued-webclient-shell] [data-recued-webclient-content] :is(.work-entity-page--compact-note,.work-entity-page--compact-task) .work-entity-list-row-secondary {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 [data-recued-webclient-shell] [data-recued-webclient-content] .work-entity-list-row:has(.work-entity-list-row-button:hover) {
   background: var(--surface-sunk);
 }
@@ -1202,7 +1210,7 @@ export const WEBCLIENT_POLISH_STYLES = `
   border-color: transparent;
   background: transparent;
 }
-[data-recued-webclient-shell] [data-recued-webclient-content] .work-entity-list-row:has(.work-entity-task-select input:checked) {
+[data-recued-webclient-shell] [data-recued-webclient-content] .work-entity-list-row:has(:is(.work-entity-task-select,.work-entity-note-select) input:checked) {
   background: var(--accent-weak);
   box-shadow: inset 3px 0 var(--accent);
 }
@@ -1326,26 +1334,6 @@ export const WEBCLIENT_POLISH_STYLES = `
     outline-offset: 1px;
   }
 
-  /* The library's title and actions share a row. List content and read notices
-     use the whole frame. Recipe detail keeps its own internal layout. */
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-recipes-route]:has(> .recipes-header + .recipes-actions) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: start;
-    column-gap: var(--wc-space-lg, 24px);
-  }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-recipes-route] > :not(.recipes-header, .recipes-actions) {
-    grid-column: 1 / -1;
-  }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-recipes-route] > .recipes-header {
-    grid-area: 1 / 1;
-    margin: 0;
-  }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-recipes-route] > .recipes-actions {
-    grid-area: 1 / 2;
-    justify-content: flex-end;
-    margin: 0 0 var(--wc-space-md, 16px);
-  }
   [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-recipes-route] > .recipes-actions > :is(button, a) {
     min-height: var(--wc-control-h, 40px);
   }
@@ -1372,39 +1360,6 @@ export const WEBCLIENT_POLISH_STYLES = `
   }
   [data-recued-webclient-shell] [data-recued-webclient-content] .logs-page-header > .logs-intro {
     grid-area: 2 / 1 / 3 / -1;
-  }
-
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-packs-route] .packs-surface-add {
-    margin-bottom: var(--wc-space-md, 16px);
-  }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-packs-route] .packs-surface-add-submit {
-    min-height: var(--wc-control-h, 40px);
-  }
-  [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-packs-route] .packs-catalogue-toolbar {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    align-items: center;
-    gap: var(--wc-space-sm, 8px);
-    padding: 10px;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    background: var(--surface);
-  }
-  [data-recued-webclient-shell] [data-recued-webclient-content] .packs-catalogue-toolbar > .packs-catalogue-actions {
-    margin: 0;
-  }
-  [data-recued-webclient-shell] [data-recued-webclient-content] .packs-catalogue-actions .packs-surface-installed-toggle {
-    min-height: var(--wc-control-h, 40px);
-  }
-  [data-recued-webclient-shell] [data-recued-webclient-content] .packs-catalogue-toolbar > .discover-controls {
-    grid-area: 1 / 2;
-    padding: 0;
-    border: 0;
-    background: transparent;
-  }
-  [data-recued-webclient-shell] [data-recued-webclient-content] .packs-catalogue-toolbar > [data-recued-packs-surface-installed-only-error] {
-    grid-area: 2 / 1 / 3 / -1;
-    margin: 0;
   }
 
   [data-recued-webclient-shell] [data-recued-webclient-content] [data-recued-automation-route] > .automation-page-header {
@@ -1642,7 +1597,7 @@ export const WEBCLIENT_POLISH_STYLES = `
   html[data-recued-owner-surface] :is(button, [role="button"], [role="tab"], select, input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="hidden"], [type="file"])):not([data-recued-webclient-topbar] *, [data-recued-webclient-drawer] *) {
     min-height: var(--wc-control-h, 44px);
   }
-  html[data-recued-owner-surface] :is([data-recued-live-control-close], [data-recued-live-control-run-control], .work-entity-dialog-close, .logs-row-open, .ref-picker-clear, .memory-filter-chip, .recipes-chip, .connections-row-actions > .rx-btn) {
+  html[data-recued-owner-surface] :is([data-recued-live-control-close], [data-recued-live-control-run-control], .work-entity-dialog-close, .logs-row-open, .ref-picker-clear, .memory-filter-chip, .connections-row-actions > .rx-btn) {
     min-width: 44px;
   }
 

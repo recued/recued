@@ -17,9 +17,12 @@ export const completedBrowserReads = (reads: readonly CompletedBrowserRead[], fa
   for (const capture of [...data].reverse()) {
     if (capture.step >= failedStep) continue;
     const { value: _value, ...metadata } = capture;
+    if (keptData.length === 8) { dataTruncated = true; continue; }
     const reference = { ...metadata, value_omitted: true };
-    if (keptData.length === 8 || JSON.stringify([...keptData, reference]).length > BROWSER_COMPLETED_DATA_CHARS) { dataTruncated = true; continue; }
-    keptData.push(reference);
+    if (JSON.stringify([...keptData, reference]).length <= BROWSER_COMPLETED_DATA_CHARS) { keptData.push(reference); continue; }
+    const { filter_branch, ...basic } = reference;
+    if (filter_branch && JSON.stringify([...keptData, basic]).length <= BROWSER_COMPLETED_DATA_CHARS) keptData.push(basic);
+    else dataTruncated = true;
   }
   // Keep references first. Inline whole small results only from confirmed
   // earlier steps and only when the existing aggregate budget still permits.

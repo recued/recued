@@ -84,20 +84,21 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  * permissive descriptor for that malformed/unrepresentable edge rather than
  * silently overwriting the operation's declaration. */
 const rawOpInputSchema = (
-  manifest: IngredientManifest,
+  needsConnection: boolean,
   requestSchema: unknown,
+  descriptiveOnly = false,
 ): unknown => {
   if (!isRecord(requestSchema)
     || !isRecord(requestSchema.properties)
     || Object.prototype.hasOwnProperty.call(requestSchema.properties, 'connection')) {
     return RAW_OP_TOOL_INPUT_SCHEMA;
   }
-  const closed = isClosedRequestSchema(requestSchema);
+  const closed = !descriptiveOnly && isClosedRequestSchema(requestSchema);
   const declaredRequired = Array.isArray(requestSchema.required)
     ? requestSchema.required.filter((value): value is string => typeof value === 'string')
     : [];
   const required = [
-    ...(manifest.kind === 'connection' ? ['connection'] : []),
+    ...(needsConnection ? ['connection'] : []),
     ...declaredRequired,
   ].filter((value, index, all) => all.indexOf(value) === index);
   // ⛔ PROJECT BEFORE SPREADING. The closed subset's `file_ref` / `file_ref[]`
@@ -126,11 +127,28 @@ export interface RawOpToolDescriptor {
   /** the Tier-P op id `<publisher>.<pack>.<operation>`. */
   opId: string;
   description: string;
+  /** 2026-12-01 — its title (MCP `annotations.title`, the Claude directory's 5.E): {@link rawOpToolTitle}. */
+  title: string;
   inputSchema: unknown;
   classification: 'read' | 'write' | 'unknown';
+  /** The installed operation's upstream MCP identity, used by Chat search. */
+  mcpBinding?: { tool: string; catalogSlug: string; upstreamInputSchema?: unknown };
   /** D-192 Slice 7 — the container reads granting THIS op transitively admits. */
   also_reads?: ReadonlyArray<DependencyReadAdmission>;
 }
+
+/** A title longer than this is cut, with "…": a title names the tool; its description says the rest. */
+export const RAW_OP_TOOL_TITLE_MAX = 80;
+
+/** 2026-12-01 — a raw op's title: its app's name and the first sentence of what the op does
+ *  ("Qdrant: Search points"). An op with no description has its key in its place. */
+export const rawOpToolTitle = (appName: string, description: string | undefined, operation: string): string => {
+  const first = (description ?? '').trim().split(/(?<=\.)\s|\n/u)[0]?.trim().replace(/\.$/u, '') ?? '';
+  const what = first !== '' ? first : operation;
+  const app = appName.trim();
+  const title = app !== '' ? `${app}: ${what}` : what;
+  return title.length > RAW_OP_TOOL_TITLE_MAX ? `${title.slice(0, RAW_OP_TOOL_TITLE_MAX - 1).trimEnd()}…` : title;
+};
 
 export const ingredientRiskToGrantClassification = (
   risk: RiskTier,
@@ -231,14 +249,25 @@ export const buildRawOpToolDescriptors = (
       // are unaffected (AI-open).
       if (classification === 'write' && recipeOpCoverage?.has(opId)) continue;
       const also_reads = perOpReads.get(operation);
+      const apiBinding = manifest.surfaces?.api?.executes?.[operation];
       out.push({
         wireName: `${OP_TOOL_PREFIX}${opId}`,
         opId,
         description:
           `[${opSpec.risk_tier}] ${opSpec.description ?? operation} (pack ${packRef}) `
           + '— raw catalog operation; pass "connection" to bind an enrolled connection.',
-        inputSchema: rawOpInputSchema(manifest, opSpec.request_schema),
+        title: rawOpToolTitle(typeof manifest.name === 'string' ? manifest.name : '', opSpec.description, operation),
+        inputSchema: rawOpInputSchema(manifest.kind === 'connection', opSpec.request_schema),
         classification,
+        ...(apiBinding?.kind === 'mcp' ? {
+          mcpBinding: {
+            tool: apiBinding.tool,
+            catalogSlug: binding.catalog_slug,
+            ...(opSpec.request_schema === undefined && apiBinding.arguments_schema !== undefined
+              ? { upstreamInputSchema: apiBinding.arguments_schema }
+              : {}),
+          },
+        } : {}),
         ...(also_reads !== undefined ? { also_reads } : {}),
       });
     }
@@ -250,10 +279,8 @@ export const buildRawOpToolDescriptors = (
  *  catalogs consume.
  *
  *  🔑 D-225 § 9.5.1 — factored out of `buildMcpGrantCatalogLegacyEntries` so the
- *  CHAT catalog gets byte-identical entries rather than a second mapping that
- *  can drift. A raw op that described itself differently to chat than to the
- *  door would be the same op wearing two faces, and the owner's grant covers
- *  both.
+ *  CHAT catalog gets the same callable definitions, with optional MCP binding
+ *  metadata for exact lookup.
  *
  *  `tier: 2` matches what the door stamps: a raw op is a pack operation, and
  *  `buildDefaultMcpInboundTokenGrants` keys its read-on / write-off default off
@@ -266,6 +293,7 @@ export const buildRawOpToolDescriptors = (
  *  `rawOpToolEntries` that runs AFTER a caller-facing filter (§ 9.8). */
 export const rawOpToolEntriesFrom = (
   descriptors: readonly RawOpToolDescriptor[],
+  { includeMcpBinding = false }: { includeMcpBinding?: boolean } = {},
 ): RawOpToolEntry[] =>
   descriptors.map((d) => ({
     name: d.wireName,
@@ -275,6 +303,7 @@ export const rawOpToolEntriesFrom = (
     topic_tags: [],
     classification: d.classification,
     concurrency_safe: false,
+    ...(includeMcpBinding && d.mcpBinding !== undefined ? { mcpBinding: d.mcpBinding } : {}),
     ...(d.also_reads !== undefined ? { also_reads: d.also_reads } : {}),
   }));
 
@@ -298,8 +327,18 @@ export interface RawOpToolEntry {
   topic_tags: readonly string[];
   classification: 'read' | 'write' | 'unknown';
   concurrency_safe: boolean;
+  mcpBinding?: RawOpToolDescriptor['mcpBinding'];
   also_reads?: ReadonlyArray<DependencyReadAdmission>;
 }
+
+/** Generated MCP operations keep the upstream arguments on their binding. A
+ * known-tool lookup can describe them without treating the upstream schema as
+ * a closed Recued gateway contract. Authored request schemas already take
+ * precedence in the projected entry. */
+export const rawOpLookupInputSchema = (entry: Pick<RawOpToolEntry, 'arg_schema' | 'mcpBinding'>): unknown =>
+  entry.mcpBinding?.upstreamInputSchema === undefined
+    ? entry.arg_schema
+    : rawOpInputSchema(true, entry.mcpBinding.upstreamInputSchema, true);
 
 /** D-225 § 9.8 — the facilitated function: derive a CALLER-FACING catalog from
  *  the contract.

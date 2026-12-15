@@ -43,7 +43,7 @@ const runUpload = async (mode: Mode) => {
   const first = new Input('A'); const target = new Input('B');
   let replacement: Input | undefined;
   if (mode === 'missing-ref') target.isConnected = false;
-  const doc = Object.assign(new EventTarget(), { title: 'Uploads', documentElement: { hasAttribute: () => owner },
+  const doc = Object.assign(new EventTarget(), { URL: url, title: 'Uploads', documentElement: { hasAttribute: () => owner },
     querySelector: () => missing ? null : target,
     querySelectorAll: (selector: string) => selector === 'input' && replacement ? [replacement]
       : selector === '#upload' && !missing ? [target] : [],

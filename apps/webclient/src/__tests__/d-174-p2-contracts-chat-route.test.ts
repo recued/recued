@@ -3,6 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('../automation/prompt-schedules-panel.js', () => import('./fixtures/prompt-schedules-panel-stub.js'));
 import { createMailWorkFixture } from '../../e2e/harness/mail-work-backend.js';
 import { CHAIN_SUGGESTION_ATTR } from '../contracts/chain-rules-panel.js';
+import {
+  AI_AUTOMATION_LEARNED_ATTR, AI_AUTOMATION_LEARNED_RULE_ATTR, AI_AUTOMATION_LEARNED_WORDS,
+} from '../automation/ai-automation-learned.js';
 import { mailWorkChatPrompt } from '../mail/mail-work-investigation.js';
 import {
   type ChatDataDiagnosisContext,
@@ -154,8 +157,15 @@ import {
   type ChatConnectedSource,
 } from '../chat/connected-source-handoff.js';
 
+/** Inline style as the route writes it: camelCase properties, plus the
+ *  hyphenated `removeProperty` a browser's CSSStyleDeclaration also has. */
+interface FakeStyle {
+  [property: string]: string | ((name: string) => string);
+  removeProperty(name: string): string;
+}
+
 interface FakeEl {
-  style: Record<string, string>;
+  style: FakeStyle;
   tagName: string;
   className: string;
   innerHTML: string;
@@ -194,6 +204,10 @@ interface FakeEl {
   querySelector(selector: string): FakeEl | null;
   querySelectorAll(selector: string): FakeEl[];
   contains(candidate: FakeEl): boolean;
+  // D-410 slice 7, part 3 — what keeps a list's rows in order without moving those already in place.
+  insertBefore(c: FakeEl, ref: FakeEl | null): FakeEl;
+  readonly firstElementChild: FakeEl | null;
+  readonly nextElementSibling: FakeEl | null;
 }
 
 interface FakeDomEvent {
@@ -233,8 +247,16 @@ const makeFakeEl = (
   onFocus: (element: FakeEl) => void = () => {},
 ): FakeEl => {
   let html = '', text = '';
+  const style: FakeStyle = {
+    removeProperty(name) {
+      const property = name.replace(/-([a-z])/g, (_match, letter: string) => letter.toUpperCase());
+      const previous = style[property];
+      delete style[property];
+      return typeof previous === 'string' ? previous : '';
+    },
+  };
   const el: FakeEl = {
-    style: {},
+    style,
     tagName: tag.toUpperCase(),
     className: '',
     get innerHTML() { return html; },
@@ -259,6 +281,21 @@ const makeFakeEl = (
     listeners: new Map(),
     get firstChild() {
       return el.children[0] ?? null;
+    },
+    get firstElementChild() {
+      return el.children[0] ?? null;
+    },
+    get nextElementSibling() {
+      const siblings = el.parent?.children ?? [];
+      return siblings[siblings.indexOf(el) + 1] ?? null;
+    },
+    insertBefore(c, ref) {
+      if (c.parent !== null) c.parent.removeChild(c);
+      const at = ref === null ? el.children.length : el.children.indexOf(ref);
+      if (at < 0) throw new Error('insertBefore: not a child');
+      el.children.splice(at, 0, c);
+      c.parent = el;
+      return c;
     },
     setAttribute(k, v) {
       el.attrs.set(k, v);
@@ -456,7 +493,7 @@ describe('D-174 contracts route — list → detail shell', () => {
     expect(CONTRACTS_ROUTE_STYLES).toContain(
       `[${CONTRACTS_ROUTE_PAGE_PREVIOUS_ATTR}],\n`
       + `[${CONTRACTS_ROUTE_PAGE_NEXT_ATTR}] {\n`
-      + '  box-sizing: border-box;\n  min-height: 36px;',
+      + '  box-sizing: border-box;\n  min-height: 44px;',
     );
     expect(CONTRACTS_ROUTE_STYLES).toMatch(
       /\[data-recued-contracts-route\]\s*\{[^}]*box-sizing:\s*border-box[^}]*min-width:\s*0[^}]*max-width:/s,
@@ -465,7 +502,7 @@ describe('D-174 contracts route — list → detail shell', () => {
       /\[data-recued-contracts-row\]\s*\{[^}]*width:\s*100%[^}]*min-width:\s*0[^}]*max-width:\s*100%/s,
     );
     expect(CONTRACTS_ROUTE_STYLES).toMatch(
-      /\.contracts-row-name\s*\{[^}]*flex:\s*1 1 180px[^}]*overflow-wrap:\s*anywhere/s,
+      /\.contracts-row-name\s*\{[^}]*overflow-wrap:\s*anywhere/s,
     );
     expect(CONTRACTS_ROUTE_STYLES).toMatch(
       /\.contracts-detail-name\s*\{[^}]*flex:\s*1 1 180px[^}]*overflow-wrap:\s*anywhere/s,
@@ -531,6 +568,36 @@ describe('D-174 contracts route — list → detail shell', () => {
     await route.whenLoaded();
     await vi.waitFor(() => expect(collectByAttr(root, CHAIN_SUGGESTION_ATTR)).toHaveLength(1));
     expect(listSuggestions).toHaveBeenCalledTimes(1);
+  });
+
+  it('D-410 slice 7, part 3 — lists what the AI automations have learned beside the chains\' rules; hidden with none', async () => {
+    const list = vi.fn(async () => ({ rules: [{
+      automation_id: 'dsh_desk', automation_name: 'Front desk', key_hash: 'a'.repeat(64), what: 'Replies to ana@shop.example',
+      where: 'Reply, in Routine cases', learned_at: 1, lapses_at: 2, rehearsal: true as const, taught_by: [],
+    }] }));
+    const { root, route } = mount({
+      contractsListCaller: async () => ({ contracts: [], total: 0, next_cursor: null }),
+      aiAutomationLearned: { list, end: vi.fn() },
+    });
+    await route.whenLoaded();
+    await vi.waitFor(() => expect(collectByAttr(root, AI_AUTOMATION_LEARNED_RULE_ATTR)).toHaveLength(1));
+    // Every automation's, asked with none named; each rule linked to its automation's page.
+    expect(list).toHaveBeenCalledWith({});
+    const panel = collectByAttr(root, AI_AUTOMATION_LEARNED_ATTR)[0]!;
+    expect((panel as unknown as { hidden: boolean }).hidden).toBe(false);
+    expect(allText(panel)).toContain(AI_AUTOMATION_LEARNED_WORDS.headingAll);
+    expect(allText(panel)).toContain('Replies to ana@shop.example');
+    const links = collectByTag(panel, 'a').map((link) => (link as unknown as { href: string }).href);
+    expect(links).toContain('#automation/dishes/dsh_desk');
+    // With none, it says nothing at all.
+    const none = mount({
+      contractsListCaller: async () => ({ contracts: [], total: 0, next_cursor: null }),
+      aiAutomationLearned: { list: async () => ({ rules: [] }), end: vi.fn() },
+    });
+    await none.route.whenLoaded();
+    await Promise.resolve();
+    const quiet = collectByAttr(none.root, AI_AUTOMATION_LEARNED_ATTR)[0]!;
+    expect((quiet as unknown as { hidden: boolean }).hidden).toBe(true);
   });
 
   it('defaults to addressable Built-in / Customer / Others tabs', async () => {
@@ -644,7 +711,7 @@ describe('D-174 contracts route — list → detail shell', () => {
     )).toEqual(['door_alpha', 'door_beta']);
     expect(collectByAttr(root, CONTRACTS_ROUTE_BADGE_ATTR).map((badge) => badge.textContent))
       .toEqual(['Contract', 'Contract']);
-    expect(allText(root)).toContain('AI apps, other programs, shared keys');
+    expect(allText(root)).toContain('Access for AI apps, programs, and shared keys.');
     expect(allText(root)).not.toContain('Agent contracts');
     expect(allText(collectByAttr(root, CONTRACTS_ROUTE_ROW_ATTR)[1]!))
       .toContain('4 of 10 uses left');
@@ -742,18 +809,14 @@ describe('D-174 contracts route — list → detail shell', () => {
     expect(
       collectByAttr(root, CONTRACTS_ROUTE_PAGE_NEXT_ATTR)[0]!.getAttribute('disabled'),
     ).toBe('');
-    expect(doc.activeElement).toBe(
-      collectByAttr(root, CONTRACTS_ROUTE_PAGE_PREVIOUS_ATTR)[0],
-    );
+    expect(doc.activeElement).toBe(collectByAttr(root, CONTRACTS_ROUTE_ROW_ATTR)[0]);
 
     collectByAttr(root, CONTRACTS_ROUTE_PAGE_PREVIOUS_ATTR)[0]!.click();
     await tick(10);
     expect(route.getContracts()).toHaveLength(25);
     expect(collectByAttr(root, CONTRACTS_ROUTE_PAGE_STATUS_ATTR)[0]?.textContent)
       .toBe('Showing 1–25 of 26');
-    expect(doc.activeElement).toBe(
-      collectByAttr(root, CONTRACTS_ROUTE_PAGE_NEXT_ATTR)[0],
-    );
+    expect(doc.activeElement).toBe(collectByAttr(root, CONTRACTS_ROUTE_ROW_ATTR)[0]);
     route.dispose();
   });
 
@@ -809,9 +872,7 @@ describe('D-174 contracts route — list → detail shell', () => {
       total: 26,
     });
     await tick(10);
-    expect(doc.activeElement).toBe(
-      collectByAttr(root, CONTRACTS_ROUTE_PAGE_PREVIOUS_ATTR)[0],
-    );
+    expect(doc.activeElement).toBe(collectByAttr(root, CONTRACTS_ROUTE_ROW_ATTR)[0]);
     route.dispose();
   });
 
@@ -1097,7 +1158,7 @@ describe('D-174 contracts route — list → detail shell', () => {
       root,
       CONTRACTS_ROUTE_DETAIL_HEADING_ATTR,
     )[0]!;
-    expect(detailHeading.tagName).toBe('H2');
+    expect(detailHeading.tagName).toBe('H1');
     expect(detailHeading.getAttribute(CONTRACTS_ROUTE_DETAIL_HEADING_ATTR))
       .toBe('door_alpha');
     expect(detailHeading.getAttribute('tabindex')).toBe('-1');
@@ -6007,13 +6068,14 @@ describe('D-174 P2 chat route — shell-frame Step 3 (composer L1 upgrades)', ()
     const root = doc.createElement('div');
     const calls: Array<{ method: string; payload?: unknown }> = [];
     const listMailInstances = vi.fn(async () => ({ instances: [] }));
-    const listFiles = vi.fn(async () => new Promise<never>(() => {}));
+    // A Data read that never answers: the compose dialog reads files by id (`getFiles`, since it stopped listing them).
+    const getFiles = vi.fn(async () => new Promise<never>(() => {}));
     const runExecute = vi.fn(async () => ({}));
     const route = bootstrapChatRoute({
       root: root as unknown as HTMLElement,
       document: doc as unknown as Document,
       conn: stepConn({ calls }),
-      mailCompose: { listMailInstances, listFiles, runExecute },
+      mailCompose: { listMailInstances, getFiles, runExecute },
     });
     await tick(8);
 
@@ -6037,7 +6099,7 @@ describe('D-174 P2 chat route — shell-frame Step 3 (composer L1 upgrades)', ()
     expect(listMailInstances).toHaveBeenCalledOnce();
     // Readiness is only a mail capability check. An unrelated/stuck Data read
     // must not delay the owner-facing connection reminder.
-    expect(listFiles).not.toHaveBeenCalled();
+    expect(getFiles).not.toHaveBeenCalled();
     route.dispose();
     expect(doc.body.children).toHaveLength(0);
   });

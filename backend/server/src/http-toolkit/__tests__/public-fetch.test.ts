@@ -130,6 +130,46 @@ describe('D-345 slice A — a fetch of a public address', () => {
     expect(whole.body.toString()).toBe(big);
   });
 
+  it.each([
+    { changed: false, name: 'assembles a large download from validated byte ranges' },
+    { changed: true, name: 'discards ranged bytes and fetches the whole file when a validator changes' },
+  ])('$name', async ({ changed }) => {
+    const bytes = Buffer.concat([1, 2, 3, 4].map(value => Buffer.alloc(2 * 1024 * 1024, value)));
+    const etag = '"file-v1"';
+    const ranges: string[] = [];
+    const validators: (string | undefined)[] = [];
+    let fullRequests = 0;
+    const port = await serve((req, res) => {
+      const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
+      res.setHeader('accept-ranges', 'bytes');
+      res.setHeader('etag', etag);
+      if (!range) {
+        fullRequests++;
+        res.setHeader('content-length', bytes.length);
+        res.end(bytes);
+        return;
+      }
+      ranges.push(range[0]);
+      validators.push(req.headers['if-match']);
+      const start = Number(range[1]), end = Number(range[2]);
+      const different = changed && start === 0;
+      res.writeHead(206, { 'content-range': `bytes ${start}-${end}/${bytes.length}`,
+        etag: different ? '"different-file"' : etag });
+      res.end(different ? Buffer.alloc(end - start + 1) : bytes.subarray(start, end + 1));
+    });
+    const result = await publicFetch(`http://site.test:${port}/file`, asSite({ parallelDownload: true, maxBytes: bytes.length }));
+    expect(result.status).toBe(200);
+    expect(result.truncated).toBe(false);
+    expect(result.body.equals(bytes)).toBe(true);
+    expect(fullRequests).toBe(changed ? 2 : 1);
+    if (!changed) {
+      expect(ranges.sort()).toEqual(['bytes=0-2097151', 'bytes=2097152-4194303', 'bytes=4194304-6291455', 'bytes=6291456-8388607']);
+      expect(validators).toEqual([etag, etag, etag, etag]);
+    } else {
+      expect(ranges).toContain('bytes=0-2097151');
+    }
+  });
+
   it('answers headers only to HEAD, and gives up on a site that does not answer in time', async () => {
     const port = await serve((req, res) => {
       if (req.url === '/slow') return;

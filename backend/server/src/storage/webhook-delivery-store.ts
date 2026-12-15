@@ -9,6 +9,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { createWebhookDeliveryExpectationStore, type WebhookDeliveryExpectationStore } from './webhook-delivery-expectation-store.js';
 import {
   decodeCiphertext,
   decrypt,
@@ -263,6 +264,7 @@ export interface WebhookDeliveryStoreOptions {
 
 export interface WebhookDeliveryStore {
   accept(input: WebhookAcceptedDeliveryInput): Promise<WebhookAcceptResult>;
+  deliveryExpectations?: WebhookDeliveryExpectationStore;
   getDelivery(deliveryId: string): AcceptedWebhookDeliveryRecord | null;
   /** D-201 (2026-11-28) — the owner keeps one delivery, its events and what was sent past retention
    *  (`keep: true`), or lets retention take it again (`keep: false`). Idempotent: keeping a kept delivery
@@ -901,6 +903,8 @@ export const createWebhookDeliveryStore = (
   }
 
   createSchema(db);
+  let expectationStore: WebhookDeliveryExpectationStore | undefined;
+  const getDeliveryExpectations = () => expectationStore ??= createWebhookDeliveryExpectationStore(db, now);
 
   const newDeliveryId = options.newDeliveryId ?? defaultDeliveryId;
   const newEventId = options.newEventId ?? defaultEventId;
@@ -1207,6 +1211,9 @@ export const createWebhookDeliveryStore = (
       forgetRefusalsStampedAhead(input);
       return duplicateResult(existing);
     }
+    // Embedded callers can construct a delivery store before the ingress
+    // schema. Initialize this optional feature outside the accept transaction.
+    const deliveryExpectations = input.environment === 'test' ? undefined : getDeliveryExpectations();
     const initialSelection = parseSelectedEventTypes(
       initialIngress.selected_event_types_json,
     );
@@ -1388,6 +1395,9 @@ export const createWebhookDeliveryStore = (
           expires_at: dedupExpiresAt,
         }));
       }
+
+      deliveryExpectations?.observeReceipt(input.ingress_id, deliveryId, input.received_at,
+        freshEvents.map(event => event.provider_event_type));
 
       db.prepare(`
         UPDATE webhook_ingresses
@@ -2198,6 +2208,7 @@ export const createWebhookDeliveryStore = (
 
   return {
     accept,
+    get deliveryExpectations() { return getDeliveryExpectations(); },
     getDelivery,
     findDeliveryByRawBodySha256(ingressId, rawBodySha256) {
       if (!/^[0-9a-f]{64}$/.test(rawBodySha256)) {

@@ -117,6 +117,20 @@ describe('startPostHousekeepingTail', () => {
     expect(tailMocks.startRetentionPruners.mock.calls.at(-1)![0]).not.toHaveProperty('receptionInboxCleanup');
   });
 
+  it('D-410 ruling 23, step 23a — passes the decisions store and the warehouse bus: an expired approval ends its knot', () => {
+    const runDecisionStore = { tag: 'run-decision-store' };
+    const warehouseBus = { tag: 'warehouse-bus' };
+    // Step 23b — and the workflow store, whose workflow the expired run's outcome names.
+    const workflowStore = { tag: 'workflow-store' };
+    // Step 23c — and the workflows' states, for the expired run's knot and the hourly sweep.
+    const workflowStates = { tag: 'workflow-states' };
+    const options = makeOptions();
+    startPostHousekeepingTail({ ...options, app: { ...options.app, warehouseBus }, workflowStates,
+      storage: { ...options.storage, runDecisionStore, workflowStore } } as unknown as StartPostHousekeepingTailOptions);
+    expect(tailMocks.startRetentionPruners).toHaveBeenCalledWith(expect.objectContaining({
+      runDecisions: runDecisionStore, warehouseBus, workflows: workflowStore, workflowStates }));
+  });
+
   it('passes the engagement store and the plan store, whose cleanups had no caller', () => {
     const engagementStoreRef = { tag: 'engagement-store' };
     const recuedPlanStore = { tag: 'plan-store' };

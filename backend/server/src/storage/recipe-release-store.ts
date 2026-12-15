@@ -4,7 +4,8 @@ import { RpcError, RECIPE_RELEASE_LIMITS as LIMIT, regressionBytes,
   type RecipeDefinition, type RecipeReleaseActivate, type RecipeReleaseDraft,
   type RecipeReleaseMutation, type RecipeReleasePrepare, type RecipeReleaseQualification,
   type RecipeReleaseRestore, type RecipeReleaseReview, type RecipeReleaseSave,
-  type RecipeReleaseVersion, type RecipeReleaseView, type RecipeRegressionResult } from '@recued/contracts';
+  type RecipeReleaseCallerImpact, type RecipeReleaseScheduleImpact, type RecipeReleaseVersion, type RecipeReleaseView,
+  type RecipeRegressionResult } from '@recued/contracts';
 import { normalizeRegressionRecipe } from '@recued/engine';
 import type { RecipeStore } from '../recipe-store.js';
 import { hasNonEmptyWebhookDeclarations } from '../webhook-declaration-gate.js';
@@ -15,7 +16,7 @@ import { initializeRecipeReleases, recipeReleaseDigest as digest, withRecipeRele
 interface Row { recipe_id: string; revision: number; active_digest: string; active_sequence: number; deleted: number; encrypted: string; attempt_id: string }
 interface RequestRecord { id: string; hash: string; kind: 'save' | 'restore' | 'activate'; revision: number; target: number }
 interface Qualification extends RecipeReleaseQualification { actor: string; attempt_id: string }
-interface Review extends RecipeReleaseReview { actor: string; receipt_id: string; revision: number }
+interface Review extends Omit<RecipeReleaseReview, 'schedule_impact' | 'caller_impact'> { actor: string; receipt_id: string; revision: number }
 interface State {
   schema_version: 1; recipe_id: string; revision: number; active_digest: string; active_sequence: number;
   drafts: RecipeReleaseDraft[]; releases: RecipeReleaseVersion[]; requests: RequestRecord[];
@@ -27,7 +28,12 @@ const conflict = (message = 'The recipe or its release draft changed. Load the l
 };
 const unsupported = (message: string): never => { throw new RpcError('recipe_release_unsupported',message,409); };
 export const createRecipeReleaseStore = (db: Database.Database, codec: PreapprovalCodec, recipes: RecipeStore,
-  suites: RecipeRegressionStore, validateLive: (recipe: RecipeDefinition) => void, now: () => number = Date.now) => {
+  suites: RecipeRegressionStore, validateLive: (recipe: RecipeDefinition) => void, options: {
+    now?: () => number;
+    checkSchedules?: (active: RecipeDefinition, draft: RecipeDefinition) => RecipeReleaseScheduleImpact;
+    checkCallers?: (active: RecipeDefinition, draft: RecipeDefinition) => RecipeReleaseCallerImpact;
+  } = {}) => {
+  const now = options.now ?? Date.now;
   initializeRecipeReleases(db);
   const row = (id: string): Row | undefined => db.prepare('SELECT * FROM recipe_release_tracks WHERE recipe_id=?').get(id) as Row | undefined;
   const inspect = (id: string): { active: RecipeDefinition | null; json: string | null; reason?: string } => {
@@ -165,6 +171,14 @@ export const createRecipeReleaseStore = (db: Database.Database, codec: Preapprov
     async read(id: string, actor: string, check: () => void): Promise<RecipeReleaseView> {
       const result = view(await load(id,check),actor); return { ...result,recipe_id: id };
     },
+    /** D-410 ruling 17, part 4c — the recipe an activation of `review_id` would write: the draft there is, while
+     *  `review_id` is the review prepared for it (a draft saved since, a test begun, or the activation itself clears
+     *  it). Undefined otherwise, as `activate` then writes nothing. Reads, sets none: the warning before an
+     *  activation previews it. */
+    async reviewed(id: string, review_id: string, check: () => void): Promise<RecipeDefinition | undefined> {
+      const state = (await load(id,check)).state;
+      return state?.review?.review_id === review_id ? structuredClone(state.drafts.at(-1)?.recipe) : undefined;
+    },
     save,
     async beginTest(id: string, expected: number, draftRevision: number, check: () => void): Promise<RecipeReleaseDraft & { test_attempt: string }> {
       const attempt = randomUUID();
@@ -212,7 +226,11 @@ export const createRecipeReleaseStore = (db: Database.Database, codec: Preapprov
         expires_at: Math.min(now() + LIMIT.review_ms,state.qualification!.expires_at),changes,truncated,actor,receipt_id: request.receipt_id,revision: state.revision };
       state.review = review; const encrypted = await sealed(state);
       db.transaction(() => { if (!qualificationValid(state,actor)) conflict('The test result expired or its suite changed. Run the tests again.'); persist(snapshot,state,encrypted,check); }).immediate();
-      const { actor: _actor,receipt_id: _receipt,revision: _revision,...result } = review; return result;
+      const { actor: _actor,receipt_id: _receipt,revision: _revision,...result } = review;
+      const scheduleImpact = options.checkSchedules?.(snapshot.active!,draft.recipe);
+      const callerImpact = options.checkCallers?.(snapshot.active!,draft.recipe);
+      return { ...result,...(scheduleImpact ? { schedule_impact: scheduleImpact } : {}),
+        ...(callerImpact ? { caller_impact: callerImpact } : {}) };
     },
     async activate(request: RecipeReleaseActivate, actor: string, check: () => void): Promise<RecipeReleaseMutation> {
       request = structuredClone(request);
@@ -227,6 +245,16 @@ export const createRecipeReleaseStore = (db: Database.Database, codec: Preapprov
           || review.active_digest !== snapshot.row!.active_digest || draft.base_digest !== snapshot.row!.active_digest
           || !qualificationValid({ ...state,active_digest: snapshot.row!.active_digest },actor) || review.receipt_id !== state.qualification!.receipt_id) conflict('The activation review is stale. Run tests and review the current draft again.');
         validateLive(draft!.recipe);
+        const scheduleImpact = options.checkSchedules?.(snapshot.active!,draft!.recipe);
+        if (scheduleImpact && scheduleImpact.affected_count > 0) {
+          throw new RpcError('recipe_release_schedule_conflict',
+            'Enabled schedules need settings for this draft. Review activation again to see which ones.',409);
+        }
+        const callerImpact = options.checkCallers?.(snapshot.active!,draft!.recipe);
+        if (callerImpact && callerImpact.affected_count > 0) {
+          throw new RpcError('recipe_release_caller_conflict',
+            'Saved recipes need input changes for this draft. Review activation again to see the affected steps.',409);
+        }
       };
       valid();
       const next = structuredClone(state!); next.revision++; next.active_sequence++; next.active_digest = draft!.digest;

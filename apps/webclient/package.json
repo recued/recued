@@ -16,7 +16,8 @@
     "@recued/crypto": "*",
     "@recued/renderer": "*",
     "@recued/transforms": "*",
-    "@recued/ui-shared": "*"
+    "@recued/ui-shared": "*",
+    "jsonc-parser": "^3.3.1"
   },
   "dependencies": {
     "fflate": "0.8.3",

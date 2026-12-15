@@ -18,6 +18,11 @@ const MISSED_RUNS_ASK_LINK = '#automation/schedules';
 
 import type { BackgroundServiceRegistry } from '../composition/bin/wire-background-services.js';
 import { wireReminderDelivery } from '../composition/bin/wire-reminders.js';
+import { createCalendarReminderReader } from '../reminders/calendar-event-reminders.js';
+import type { TaskReadyReminders } from '../reminders/task-ready-reminders.js';
+import type { FormResponseBatches } from '../form-response-batches.js';
+import type { FileRecipeBatches } from '../file-recipe-batches.js';
+import type { RecordsRecipeBatches } from '../records-recipe-batches.js';
 import {
   composeServerHeartbeatEmitter,
   type ServerHealthSnapshot,
@@ -26,7 +31,7 @@ import type { SchedulersBundle } from '../composition/bin/wire-schedulers.js';
 import type { EventTriggerDispatcher } from '../triggers/dispatcher.js';
 import type { PollManagerHandle } from '../watch/poll-manager.js';
 import type { MessengerIngressSupervisor } from '../messenger-ingress/supervisor.js';
-import { renderQuietHoursDigest, resolveServerTimeZone } from '@recued/contracts';
+import { mayHoldAskForQuietHours, renderQuietHoursDigest, resolveServerTimeZone } from '@recued/contracts';
 import type { UpstreamMergeRegistry } from '../data/vendor-boot-registry.js';
 import type { EvictionCascade } from '../eviction-cascade.js';
 import { composeProCertEnrollment } from '../composition/bin/wire-pro-cert-enrollment.js';
@@ -59,6 +64,7 @@ import { recoverPeerAskDeliveries } from '../peer-ask-delivery-recovery.js';
 import { classifyRunFailure } from '@recued/engine';
 import { composeExchangeRetry } from '../composition/bin/wire-exchange-retry.js';
 import { composePeerAskTimeoutSweep } from '../composition/bin/wire-peer-ask-timeout.js';
+import { composeOwnerCheckPersonSweep } from '../composition/bin/wire-owner-check-person-sweep.js';
 import { RUN_INGREDIENT_RECIPE } from '../run-ingredient-recipe.js';
 import { liveVendorRegistry } from '../connection-convention-families.js';
 import { buildSellerAccessReconcileDepsIfReady } from '../seller/access-reconcile-deps.js';
@@ -95,7 +101,10 @@ export type PostListenerRuntimeStorageContext =
   // `publicAddress` — its probe rounds run on a timer registered here.
   & Pick<StorageContext, 'recordsStore' | 'recipeStore' | 'serverInstanceId' | 'publicAddress'>
   // D-335 slice Z — the logins remembered for browser steps, for the secrets installed here.
-  & Partial<Pick<StorageContext, 'browserLoginStore'>>;
+  & Partial<Pick<StorageContext, 'browserLoginStore' | 'browserReminders' | 'browserApprovals'>>
+  // D-410 ruling 16, part 5c — a colleague's asks, whose sweep is registered here, and (5c-3) the checks' tests a test
+  // ask's lapse is recorded in.
+  & Partial<Pick<StorageContext, 'ownerCheckPersonAskStore' | 'ownerCheckTestStore'>>;
 
 export type PostListenerRuntimeAppContext =
   Partial<Pick<AppContext, 'chatOrchestratorRef'>>
@@ -150,7 +159,8 @@ export type PostListenerRuntimeCollectionContext =
   StartHousekeepingStartupOptions['collection']
   & StartPostHousekeepingTailOptions['collection']
   // D-324 — the reminders ring through the notification channels.
-  & Pick<CollectionContext, 'channelDispatchers' | 'assetOccurrences' | 'assetReminders' | 'yours' | 'scheduledSituations' | 'episodeRuntime' | 'proactiveLearning' | 'proactiveRetention'>;
+  & Pick<CollectionContext, 'channelDispatchers' | 'assetOccurrences' | 'assetReminders' | 'yours' | 'scheduledSituations' | 'episodeRuntime' | 'proactiveLearning' | 'proactiveRetention'>
+  & Partial<Pick<CollectionContext, 'calendarStack' | 'taskEventDeadlines'>>;
 
 export interface StartPostListenerRuntimeOptions {
   readonly unattendedBackups?: import('../archive/unattended-backups.js').UnattendedBackups;
@@ -189,6 +199,10 @@ export interface StartPostListenerRuntimeOptions {
    *  polls; maintenance exit re-arms via the maintenance context's
    *  late-bound recompute hook. */
   readonly watchManager: PollManagerHandle | undefined;
+  readonly taskReadyReminders?: TaskReadyReminders;
+  readonly formResponseBatches?: FormResponseBatches;
+  readonly recordsRecipeBatches?: RecordsRecipeBatches;
+  readonly fileRecipeBatches?: FileRecipeBatches;
   /** Outbound-established messenger connections stay live during scheduler-only
    * maintenance and stop during whole-process shutdown. */
   readonly messengerIngressSupervisor?: MessengerIngressSupervisor;
@@ -531,6 +545,7 @@ export const startPostListenerRuntime = async (
     const auditLog = options.storage.auditLog;
     await wireReminderDelivery({
       db: options.storage.db,
+      ...(options.collection.calendarStack ? { calendar: createCalendarReminderReader(options.collection.calendarStack) } : {}),
       serverTimeZoneStore: options.storage.serverTimeZoneStore,
       quietHoursStore: options.storage.quietHoursStore,
       registry: options.backgroundServices,
@@ -539,9 +554,61 @@ export const startPostListenerRuntime = async (
       isVaultUnlocked: options.app.isVaultUnlocked,
       // D-188 — due reminders wait for Resume.
       isPaused: isServerPaused,
+      browserReminders: options.storage.browserReminders,
+      ...(options.taskReadyReminders ? { taskReady: options.taskReadyReminders } : {}),
       ...(options.storage.workEntityStoreRef ? { workEntityStore: options.storage.workEntityStoreRef } : {}),
       ...(auditLog ? { logActivity: (entry) => auditLog.logActivity(entry) } : {}),
     });
+  }
+
+  if (options.storage.browserApprovals && options.notificationBlock) {
+    const push = options.storage.browserApprovals;
+    const asks = options.notificationBlock;
+    const stop = new AbortController();
+    options.backgroundServices.registerInterval({
+      name: 'browser-approval-alerts',
+      intervalMs: 15_000,
+      fireImmediate: true,
+      tick: () => push.tick({
+        asks, now: Date.now, signal: stop.signal,
+        maySend: instant => !isServerPaused() && options.app.isVaultUnlocked() && !mayHoldAskForQuietHours({
+          policy: options.storage.quietHoursStore.read(), instant,
+          timeZone: resolveServerTimeZone(options.storage.serverTimeZoneStore.read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
+        }),
+      }).catch(() => { console.warn('[approvals] browser delivery could not be checked.'); }),
+    });
+    options.backgroundServices.register({
+      name: 'browser-approval-alerts-drain', kind: 'emitter', stop: () => { stop.abort(); },
+    });
+  }
+
+  const recordsTrash = options.storage.recordsStore?.trash;
+  if (recordsTrash) {
+    options.backgroundServices.registerInterval({
+      name: 'records-trash-retention',
+      intervalMs: 60 * 60_000,
+      fireImmediate: true,
+      tick: () => {
+        recordsTrash.prune();
+        options.storage.recordsStore?.duplicates?.prune();
+      },
+    });
+  }
+
+  if (options.collection.taskEventDeadlines) {
+    const reconcile = options.collection.taskEventDeadlines;
+    options.backgroundServices.registerInterval({ name: 'task-event-deadlines', intervalMs: 60_000,
+      fireImmediate: true, tick: () => reconcile(() => !isServerPaused() && options.app.isVaultUnlocked()) });
+  }
+
+  for (const [name, batches] of [
+    ['form-response-batches', options.formResponseBatches],
+    ['records-recipe-batches', options.recordsRecipeBatches],
+    ['file-recipe-batches', options.fileRecipeBatches],
+  ] as const) {
+    if (!batches) continue;
+    options.backgroundServices.registerInterval({ name, intervalMs: 1_000, fireImmediate: true, tick: () => batches.tick() });
+    options.backgroundServices.register({ name: `${name}-drain`, kind: 'emitter', stop: () => batches.stop() });
   }
 
   if (options.collection.assetReminders || options.collection.assetOccurrences) {
@@ -927,6 +994,10 @@ export const startPostListenerRuntime = async (
     ...(options.executeDeps.mcpActionStore !== undefined
       ? { mcpActionStore: options.executeDeps.mcpActionStore }
       : {}),
+    // D-410 ruling 23, step 23c — the workflows' states, for the expiry sweep and the hourly check.
+    ...(options.executeDeps.workflowStates !== undefined
+      ? { workflowStates: options.executeDeps.workflowStates }
+      : {}),
     runUpdateBootReconcile: options.runUpdateBootReconcile,
     // D-148 § A.5.6 — the last hop of the lapse-recovery wiring. Resolved
     // LAZILY: the cert stack fills `handleStateMachineRef` in `composeLate`,
@@ -960,6 +1031,28 @@ export const startPostListenerRuntime = async (
   // § 20.19 already had to make the same argument for the nested carrier run.
   // No anchor identity ⇒ NO RESEND: an exchange we cannot re-authorize is one we
   // must leave alone.
+  // D-410 ruling 16, part 5c — A COLLEAGUE'S YES ENDS ITS HOLD, AND SO DOES NO ANSWER. What nobody answered in time
+  // expires, and every run an answer or an expiry left waiting continues, unapproved, as a peer's does. Here, beside
+  // the peer deadline, for the same reason: a hold must end when its time does, not when the server is idle.
+  const personAsks = options.storage.ownerCheckPersonAskStore;
+  const personAuditLog = options.storage.auditLog;
+  const personCheckpoints = options.executeDeps?.checkpointStore;
+  if (personAsks !== undefined && personAuditLog !== undefined && personCheckpoints !== undefined) {
+    composeOwnerCheckPersonSweep({
+      registry: options.backgroundServices,
+      store: personAsks,
+      auditLog: personAuditLog,
+      checkpoints: personCheckpoints,
+      getExecuteDeps: () => options.executeDeps,
+      // D-410 ruling 16, part 5c-2 — and emails again an ask that could not be emailed.
+      ...(options.executeDeps?.deliverOwnerCheckPersonAsk !== undefined
+        ? { deliver: options.executeDeps.deliverOwnerCheckPersonAsk } : {}),
+      // Part 5c-3 — a test ask that lapses fails the check's test, saying whose answer never came; one emailed at last
+      // no longer says it could not be.
+      ...(options.storage.ownerCheckTestStore !== undefined ? { tests: options.storage.ownerCheckTestStore } : {}),
+      isPaused: isServerPaused,
+    });
+  }
   // D-234 § 234.4m — THE DEADLINE FIRES. Registered here rather than in
   // housekeeping because housekeeping is IDLE-driven: a deadline that lands while
   // the server is busy would wait for a lull, and "your question expires at 5pm

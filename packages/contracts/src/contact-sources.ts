@@ -224,6 +224,8 @@ export interface ContactImportFileChange {
   name: string;
   /** 1-based line (vCard) / row (CSV) — so the user can find it in their file. */
   line: number;
+  /** Present when the importer can bind an individual update to its review. */
+  revision?: string;
   /** ⚠ `from` is what the contact currently PROJECTS — what is on screen — not their
    *  previous manual value. If HubSpot supplies the phone today and the file
    *  disagrees, applying it changes what they SEE, and the review must say so. */
@@ -231,6 +233,11 @@ export interface ContactImportFileChange {
 }
 
 /** A labelled date from the file. Values are always re-read from the file on apply. */
+export type ContactImportFileApplyChanges = boolean | {
+  review_revision: string;
+  selected: ReadonlyArray<{ line: number; revision: string }>;
+};
+
 export interface ContactImportOccasion {
   key: string;
   line: number;
@@ -250,11 +257,11 @@ export interface ContactImportOccasionSelection {
   reminder_days?: 0 | 1 | 7 | 30 | null;
 }
 
-/** The plan a `contact.import.file_preview` returns. Purely derived — no writes, no
- *  server state between the two rpcs: `apply` re-parses the SAME bytes and re-derives
- *  the SAME plan, so the client cannot hand back one it edited. */
+/** Apply re-parses the file and verifies the reviewed matches and selected updates. */
 export interface ContactImportFilePlan {
   format: 'vcard' | 'csv';
+  /** Binds the file and its contact matches for a selective apply. */
+  review_revision?: string;
   /** People Recued does not know. Nothing to overwrite ⇒ nothing to review. */
   adds: number;
   /** The file agrees with what Recued already shows. Counted, so the user can see the

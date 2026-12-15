@@ -16,12 +16,12 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => { await rm(target, { force: true }); });
 
-const setup = async (browser: Browser, messenger = false) => {
+const setup = async (browser: Browser, messenger = false, connectedPdf = false) => {
   const context = await browser.newContext(); const page = await context.newPage();
   const pageErrors: string[] = []; page.on('pageerror', error => { pageErrors.push(error.message); });
   const fixture = await createFixture({ emit: event => { void page.evaluate(event => {
     (window as unknown as { queueTestEvent?(e: unknown): void }).queueTestEvent?.(event);
-  }, { ...event, cursor: Date.now() }).catch(() => {}); } }, messenger, true);
+  }, { ...event, cursor: Date.now() }).catch(() => {}); } }, messenger, true, { connectedPdf });
   const calls: Array<{ method: string; args: Record<string, unknown> }> = []; let loseAck = false;
   const failures = new Map<string, string>(); const holds = new Map<string, Promise<void>>();
   await context.route('**/existing-files-rpc', async route => {
@@ -267,6 +267,38 @@ test('Data browses connected files and imports into the shared Messenger convers
   } finally { await f.close(); }
 });
 
+test('Chat reads a selected connected PDF temporarily and cites the original in Files', async ({ browser }) => {
+  const f = await setup(browser, false, true);
+  try {
+    await f.page.setViewportSize({ width: 390, height: 844 });
+    f.fixture.previewConversion.text = 'Effective date: December 15, 2026.';
+    await f.page.evaluate(() => { location.hash = '#data/files'; });
+    await f.page.getByRole('button', { name: 'Google Drive · Work drive', exact: true }).click();
+    await f.page.getByRole('button', { name: 'Details for Cloud report.pdf', exact: true }).click();
+    const address = new URL(f.page.url()).hash;
+    const retained = f.fixture.files!.totalBytes();
+    await f.page.getByRole('button', { name: 'Ask about this file', exact: true }).click();
+    const selected = f.page.getByRole('group', { name: 'Selected PDF', exact: true });
+    await expect(selected.getByRole('link', { name: 'Cloud report.pdf' })).toHaveAttribute('href', address);
+    await expect(f.input).toHaveValue('');
+    expect(f.fixture.cloudSource!.downloads()).toBe(0);
+    expect(f.calls.some(call => call.method === 'chat.send')).toBe(false);
+
+    await f.input.fill('When does this supplier price list take effect?');
+    await f.page.locator('[data-recued-chat-route-send]').click();
+    f.fixture.release();
+    const source = f.page.getByRole('region', { name: 'Sources for this answer' }).getByRole('link', { name: 'Cloud report.pdf' });
+    await expect(f.page.getByText('Effective date: December 15, 2026.', { exact: false })).toBeVisible();
+    await expect(source).toBeVisible();
+    expect(f.fixture.cloudSource!.downloads()).toBe(1);
+    expect(f.fixture.files!.totalBytes()).toBe(retained);
+    expect(f.calls.some(call => call.method === 'data.file.attachments.import')).toBe(false);
+    await source.click();
+    await expect(f.page.getByRole('button', { name: 'Ask about this file', exact: true })).toBeVisible();
+    expect(new URL(f.page.url()).hash.startsWith(address)).toBe(true);
+  } finally { await f.close(); }
+});
+
 test('Data imports to a new draft only after confirmation and restores an exact remote file link on reload', async ({ browser }) => {
   const f = await setup(browser);
   try {
@@ -370,13 +402,18 @@ test('Data searches and pages source metadata, and a source-list failure keeps s
     await expect(f.page.getByRole('alert')).toContainText('Sources temporarily unavailable');
     await expect(f.page.locator('[data-collection-record]').filter({ hasText: 'Attachment.pdf' })).toBeVisible();
     const toolbar = f.page.getByRole('group', { name: 'File actions', exact: true });
+    const more = toolbar.getByLabel('More file actions', { exact: true });
     const connect = toolbar.getByText('Connect a source', { exact: true });
-    const google = toolbar.getByRole('link', { name: /^Google Drive/ });
+    const google = toolbar.getByRole('link', { name: 'Google Drive', exact: true });
+    await expect(connect).toBeHidden();
     await expect(google).toBeHidden();
+    await more.press('Enter');
     await connect.press('Enter');
     await expect(google).toHaveAttribute('href', '#connections/others/enroll/google');
     await google.press('Escape'); await expect(connect).toBeFocused();
     await expect(google).toBeHidden();
+    await connect.press('Escape'); await expect(more).toBeFocused();
+    await expect(connect).toBeHidden();
     await f.page.getByRole('button', { name: 'Reload file sources', exact: true }).click();
     const drive = toolbar.getByRole('button', { name: 'Google Drive · Work drive', exact: true });
     await drive.click();

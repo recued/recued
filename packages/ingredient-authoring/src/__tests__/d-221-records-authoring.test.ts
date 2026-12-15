@@ -102,6 +102,28 @@ const keyJobCreate = (value: CompositionIngredient): void => {
 };
 
 describe('D-221 existing-composition Records authoring', () => {
+  it('stamps opt-in owner editing as a declaration and protects natural keys and other slots', async () => {
+    const composition = jobStatusBoard();
+    const original = await hashRecordsDeclaration(composition);
+    const fields = composition.ingredients[0]!.entities!.job!.fields;
+    const status = fields.find(field => field.maps_to === 'status')!;
+    status.owner_editable = true;
+    expect(validateComposition(composition).valid).toBe(true);
+    expect(recordsSchemaSnapshot(composition).entities.job!.fields.find(field => field.key === 'status')?.owner_editable).toBe(true);
+    const declared = await hashRecordsDeclaration(composition);
+    expect(declared.storage_schema_hash).toBe(original.storage_schema_hash);
+    expect(declared.declaration_hash).not.toBe(original.declaration_hash);
+    keyJobCreate(composition);
+    expect(validateComposition(composition).issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'records_owner_editable', path: expect.stringContaining('fields[3].owner_editable') }),
+    ]));
+    delete status.owner_editable;
+    fields.find(field => field.maps_to === 'archived')!.owner_editable = true;
+    expect(validateComposition(composition).issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'records_owner_editable', path: expect.stringContaining('fields[5].owner_editable') }),
+    ]));
+  });
+
   it('accepts and always lowers the one-storage canary to a catalog plus local PII carrier', () => {
     const composition = jobStatusBoard();
     const validation = validateComposition(composition);

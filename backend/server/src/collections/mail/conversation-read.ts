@@ -11,7 +11,11 @@ export interface MailConversationReadDeps {
 }
 const PAGE_SIZE = 30;
 const bounded = (value: unknown, max: number): string => typeof value === 'string' ? value.slice(0, max) : '';
-const item = (record: CollectionRecord): MailConversationItem => {
+export const mailConversationThreadId = (record: CollectionRecord): string | null => {
+  const raw = record.hot_fields.thread_id;
+  return typeof raw === 'string' && raw.trim() && raw.length <= 4096 ? raw : null;
+};
+export const mailConversationItem = (record: CollectionRecord): MailConversationItem => {
   const hot = record.hot_fields;
   return {
     record_id: record.record_id, source_id: record.source_id, modified_at: record.modified_at ?? record.received_at,
@@ -36,11 +40,12 @@ export const getMailConversation = (
   const collection = deps.getCollection(input.slug);
   const anchor = collection?.get(input.record_id);
   if (!collection || !anchor) throw new RpcError('not_found', 'This email is unavailable. Open another message or refresh Mail.', 404);
-  const rawThread = anchor.hot_fields.thread_id;
-  const thread = typeof rawThread === 'string' && rawThread.trim() && rawThread.length <= 4096 ? rawThread : null;
+  const thread = mailConversationThreadId(anchor);
   const incarnation = deps.getIncarnation(input.slug);
+  const single = input.conversation?.single_message;
   if ((input.expected_thread_id !== undefined && input.expected_thread_id !== thread)
-    || (input.expected_incarnation !== undefined && input.expected_incarnation !== incarnation)) {
+    || (input.expected_incarnation !== undefined && input.expected_incarnation !== incarnation)
+    || (single && (thread !== null || anchor.source_id !== single.source_id || anchor.received_at !== single.received_at))) {
     throw new RpcError('resource_changed', 'This conversation or mailbox changed. Open it again from Mail.', 409);
   }
   if (input.before && (!thread || !incarnation || input.expected_thread_id !== thread || input.expected_incarnation !== incarnation)) {
@@ -58,8 +63,8 @@ export const getMailConversation = (
   const page = rows.slice(0, PAGE_SIZE);
   const last = page.at(-1);
   return {
-    slug: input.slug, anchor: item(anchor), thread_id: thread, incarnation,
-    mailbox_address: collection.accountEmail, messages: page.map(item),
+    slug: input.slug, anchor: mailConversationItem(anchor), thread_id: thread, incarnation,
+    mailbox_address: collection.accountEmail, messages: page.map(mailConversationItem),
     ...(last && rows.length > PAGE_SIZE && incarnation ? {
       next_before: { received_at: last.received_at, record_id: last.record_id },
     } : {}),

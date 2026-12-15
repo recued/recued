@@ -11,6 +11,7 @@ export const withBrowserTableGoal = <T>(message: string, execute: () => T): T =>
 export const tableReadAfterScroll = (steps: readonly BrowserActStep[], index: number, page: string, url?: string) => {
   const scroll = steps[index];
   if (tableGoal.getStore() !== true || scroll?.do !== 'scroll' || scroll.screen !== undefined
+    || scroll.percent !== undefined || scroll.viewports !== undefined
     || (scroll.to !== undefined && scroll.to !== 'next' && scroll.to !== 'bottom')) return undefined;
   let next = index + 1;
   const wait = steps[next];

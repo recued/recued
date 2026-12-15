@@ -105,6 +105,7 @@ const PRIVATE_NOTES = [
 ];
 
 const goodConfig: SchedulingLinkConfig = {
+  check_local_calendar: true,
   display_name: 'Mary Smith',
   duration_options_minutes: [30, 60],
   available_window_definition: {

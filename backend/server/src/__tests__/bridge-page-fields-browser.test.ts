@@ -19,7 +19,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { BRIDGE_INSPECT_OUTPUT_KEYS, type BridgeCommand, type BridgeIngredientRef, type BridgeResult } from '@recued/contracts';
+import { BRIDGE_INSPECT_OUTPUT_KEYS, BRIDGE_PRESS_OUTPUT_KEYS, type BridgeCommand, type BridgeIngredientRef, type BridgeResult } from '@recued/contracts';
 import { createReviewedBrowserFixture } from './d-261-browser-fixture.js';
 
 /** A Bridge answer as a check that page content is absent reads it: without the command id and the time
@@ -175,13 +175,73 @@ describe('Bridge field read and write in real Chrome', () => {
   let target = '';
   let ingredient: BridgeIngredientRef;
   let browser: Awaited<ReturnType<typeof createReviewedBrowserFixture>> | undefined;
+  let witnessedForm: { destination: string; abandoned: boolean; requests: string[] } | undefined;
+  let popupRequests: string[] | undefined;
 
   // ⚠ 240s: the fixture bounds Chrome's MV3 worker start at 180s with a named
   // error, and an outer bound below that would hide it (see the fixture).
   beforeAll(async () => {
     server = createServer((request, response) => {
-      response.writeHead(200, { 'content-type': 'text/html' });
+      const witness = witnessedForm;
+      if (witness && (request.url === '/witnessed-form' || request.url === '/separate-navigation')) {
+        witness.requests.push(`${request.method} ${request.url}`);
+        request.resume();
+        request.on('end', () => {
+          if (request.url === '/witnessed-form' && witness.abandoned) response.writeHead(204).end();
+          else response.writeHead(303, { location: witness.destination }).end();
+        });
+        return;
+      }
+      if (request.url === '/popup-reuse-receipt' || request.url === '/popup-reuse-receipt?other=1') {
+        const chunks: Buffer[] = [];
+        request.on('data', chunk => chunks.push(chunk));
+        request.on('end', () => {
+          const body = Buffer.concat(chunks).toString();
+          popupRequests?.push(body);
+          if (request.url?.endsWith('?other=1') && body !== 'entry=Other') {
+            response.writeHead(204).end();
+          } else response.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><h1>Submission accepted</h1>');
+        });
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'text/html',
+        ...(request.url === '/enforce-form-policy' ? { 'content-security-policy': "form-action 'none'" } : {}),
+        ...(request.url === '/report-form-policy' ? { 'content-security-policy-report-only': "form-action 'none'" } : {}) });
       const pages: Record<string, string> = { '/owner': OWNER, '/clicks': CLICKS, '/tracked': TRACKED, '/submitters': SUBMITTERS };
+      if (request.url === '/popup-holder') {
+        response.end('<!doctype html><h1>Waiting for submission</h1>');
+        return;
+      }
+      if (request.url === '/popup-form?reuse' || request.url === '/popup-form?reuse-other') {
+        const decoy = request.url.endsWith('-other');
+        const action = '/popup-reuse-receipt' + (decoy ? '?other=1' : '');
+        response.end('<!doctype html><form id="first" method="post" target="report" action="' + action + '">'
+          + '<input id="entry" name="entry" value="Dock"><button>Dispatch</button></form>'
+          + (decoy ? '<form hidden id="second" method="post" target="report" action="' + action + '">'
+            + '<input name="entry" value="Other"></form><script>document.querySelector("#first").addEventListener("submit",'
+            + '()=>setTimeout(()=>document.querySelector("#second").requestSubmit(),80));</script>' : ''));
+        return;
+      }
+      if (request.url === '/popup-form' || request.url === '/popup-form?close') {
+        const action = request.url.endsWith('?close') ? '/popup-close' : '/popup-transition';
+        response.end('<form method="post" target="_blank" action="' + action + '">'
+          + '<input id="entry" name="entry" value="Dock"><button>Dispatch</button></form>');
+        return;
+      }
+      if (request.url === '/popup-transition' || request.url === '/popup-result' || request.url === '/popup-close') {
+        popupRequests?.push(`${request.method} ${request.url}`);
+        if (request.url === '/popup-close') {
+          response.end('<!doctype html><title>Form accepted</title><script>setTimeout(() => window.close(), 75)</script>');
+        } else if (request.url === '/popup-transition') {
+          response.end('<!doctype html><title>Form accepted</title>'
+            + '<script>setTimeout(() => location.assign("/popup-result"), 75)</script>');
+        } else response.end('<!doctype html><title>Receipt</title><h1>Dispatch receipt</h1>');
+        return;
+      }
+      if (request.url === '/late-form-receipt') {
+        setTimeout(() => response.end('<title>Receipt</title><h1>Received</h1>'), 150);
+        return;
+      }
       response.end(pages[request.url ?? ''] ?? FIELDS);
     });
     await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
@@ -209,12 +269,13 @@ describe('Bridge field read and write in real Chrome', () => {
       ? (await fixture.documents()).find(document => document.url === base + at)
       : undefined;
     if (path === 'reviewed' && !reviewed) throw new Error(`the bridge did not inventory ${at}`);
-    const send = async (action: 'read_dom' | 'fill' | 'click' | 'inspect' | 'submit', args: Record<string, unknown>) => {
-      const keys = { read_dom: ['text'], fill: ['filled'], click: ['clicked'], inspect: BRIDGE_INSPECT_OUTPUT_KEYS,
+    const send = async (action: 'read_dom' | 'fill' | 'click' | 'press' | 'inspect' | 'submit', args: Record<string, unknown>,
+      additionalOutputs: readonly string[] = []) => {
+      const keys = { read_dom: ['text'], fill: ['filled'], click: ['clicked'], press: ['pressed'], inspect: BRIDGE_INSPECT_OUTPUT_KEYS,
         submit: ['submitted', 'filled'] };
       const command: BridgeCommand = { command_id: randomUUID(), recipe_run_id: 'page-fields', step_id: 'field',
         ingredient, action, target_domain_pattern: target, args,
-        expects_output_keys: [...keys[action]], timeout_ms: 30_000,
+        expects_output_keys: [...keys[action], ...additionalOutputs], timeout_ms: 30_000,
         idempotency_key: randomUUID(), ...(reviewed ? { reviewed_document: reviewed } : {}) };
       return (path === 'reviewed' ? await fixture.command(command) : await fixture.ordinaryCommand(command)).result;
     };
@@ -252,7 +313,7 @@ describe('Bridge field read and write in real Chrome', () => {
   }, 60_000);
 
   it.each(PATHS)('%s: inputs, lists and checkboxes take a value the page hears', async path => {
-    const { fill, page, heard } = await open(path);
+    const { fill, page, heard, send } = await open(path);
     expect(await fill('#name', 'Grace')).toMatchObject({ status: 'ok', outputs: { filled: true } });
     expect(await page.locator('#name').inputValue()).toBe('Grace');
     // A list takes an option by its value or by the text a person sees.
@@ -267,6 +328,11 @@ describe('Bridge field read and write in real Chrome', () => {
       options.map(option => (option as HTMLOptionElement).value))).toEqual(['a', 'c']);
     expect(await fill('#vip', 'true')).toMatchObject({ status: 'ok' });
     expect(await page.locator('#vip').isChecked()).toBe(true);
+    for (const [selector, value] of [['#stage', 'appt'], ['#vip', 'true']]) {
+      expect(await send('fill', { selector, value }, ['selection_unchanged']))
+        .toMatchObject({ status: 'ok', outputs: { filled: true, selection_unchanged: true } });
+    }
+    expect(await fill('#stage', 'appt')).toMatchObject({ status: 'ok', outputs: { filled: true } });
     expect(await fill('#amount', '12.5')).toMatchObject({ status: 'ok' });
     expect(await page.locator('#amount').inputValue()).toBe('12.5');
     expect(await heard()).toEqual(['name', 'stage', 'stage', 'stage', 'tags', 'vip']);
@@ -279,19 +345,428 @@ describe('Bridge field read and write in real Chrome', () => {
     expect(inspected.status, JSON.stringify(inspected.error)).toBe('ok');
     const submit = (selector: string, value?: string) => send('submit', {
       page: inspected.outputs!.page, selector, ...(value !== undefined ? { value } : {}),
-    });
+    }, ['submit_attempted']);
     const publish = await submit('#publish');
     expect(publish.status).toBe('error');
     expect(publish.error?.message).toContain('The form was not sent: number:');
-    expect(await submit('#draft')).toMatchObject({ status: 'ok', outputs: { submitted: true } });
+    expect(await submit('#draft')).toMatchObject({ status: 'ok', outputs: { submit_attempted: true } });
     const typedDraft = await submit('#note', 'Hold for dispatch');
-    expect(typedDraft, JSON.stringify(typedDraft.error)).toMatchObject({ status: 'ok', outputs: { filled: true, submitted: true } });
+    expect(typedDraft, JSON.stringify(typedDraft.error)).toMatchObject({ status: 'ok', outputs: { filled: true, submit_attempted: true } });
     const state = await page.evaluate(() => {
       const fixture = window as unknown as { submissions: unknown[]; invalidFields: string[] };
       return { submissions: fixture.submissions, invalid: fixture.invalidFields };
     });
     expect(state).toEqual({ submissions: [['draft', { number: '' }], ['quick-draft', { number: '', note: 'Hold for dispatch' }]],
       invalid: ['number'] });
+  }, 60_000);
+
+  it.each([
+    { label: 'a canceled click', synthetic: false, combined: false },
+    { label: 'a synthetic submit event', synthetic: true, combined: false },
+    { label: 'a canceled trusted submit', canceledSubmit: true, combined: false },
+    { label: 'a canceled click after filling', synthetic: false, combined: true },
+    { label: 'a canceled click for a caller without attempt receipts', synthetic: false, combined: false, legacy: true },
+  ])('ordinary: $label leaves native submission unconfirmed', async ({ synthetic, canceledSubmit, combined, legacy }) => {
+    const { page, send } = await open('ordinary');
+    const name = page.locator('#name');
+    const events = await name.evaluateHandle((input: HTMLInputElement, { dispatchSynthetic, cancelOnSubmit }) => {
+      const form = document.createElement('form');
+      input.before(form);
+      form.append(input);
+      const button = document.createElement('button');
+      button.textContent = 'Submit';
+      form.append(button);
+      const state = { clicks: 0, trustedSubmits: [] as boolean[] };
+      button.addEventListener('click', event => {
+        state.clicks += 1;
+        if (!cancelOnSubmit) event.preventDefault();
+        if (dispatchSynthetic) form.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: button }));
+      });
+      window.addEventListener('submit', event => {
+        if (event.target !== form) return;
+        event.preventDefault();
+        state.trustedSubmits.push(event.isTrusted);
+      });
+      return state;
+    }, { dispatchSynthetic: synthetic, cancelOnSubmit: canceledSubmit });
+    const inspected = await send('inspect', {});
+    expect(inspected.status, JSON.stringify(inspected.error)).toBe('ok');
+    const outcome = await send('submit', { page: inspected.outputs!.page, selector: '#name',
+      ...(combined ? { value: 'Ada Lovelace' } : {}) }, legacy ? [] : ['submit_attempted']);
+    if (legacy) expect(outcome).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+    else {
+      expect(outcome).toMatchObject({ status: 'ok', outputs: { submit_attempted: true, ...(combined ? { filled: true } : {}) } });
+      expect(outcome.outputs?.submitted).toBeUndefined();
+    }
+    expect(await events.jsonValue()).toEqual({ clicks: 1, trustedSubmits: canceledSubmit ? [true] : synthetic ? [false] : [] });
+    expect(await name.inputValue()).toBe(combined ? 'Ada Lovelace' : 'Ada');
+  }, 60_000);
+
+  it('ordinary: reports a dialog closure from a selector-only click', async () => {
+    const { page, send } = await open('ordinary');
+    await page.evaluate(() => {
+      document.body.innerHTML = '<dialog open id="dialog"><form method="dialog"><button id="accept" value="yes">'
+        + 'Accept</button></form></dialog>';
+    });
+    const result = await send('click', { selector: '#accept' }, ['sent', 'form_dialog_closed']);
+    expect(result).toMatchObject({ status: 'ok', outputs: { clicked: true, form_dialog_closed: true } });
+    expect(result.outputs?.sent).toBeUndefined();
+    expect(await page.locator('#dialog').evaluate((dialog: HTMLDialogElement) =>
+      ({ open: dialog.open, reply: dialog.returnValue }))).toEqual({ open: false, reply: 'yes' });
+  }, 60_000);
+
+  it('ordinary: reports only an attempt when a formdata handler detaches the submitting form', async () => {
+    const { page, send } = await open('ordinary');
+    await page.evaluate(() => {
+      document.body.innerHTML = '<form id="dispatch" action="/fields" target="receipt"><input name="id" value="North">'
+        + '<button>Send</button></form><iframe id="receipt" name="receipt"></iframe>';
+      const form = document.querySelector('#dispatch')!;
+      form.addEventListener('formdata', () => form.remove());
+    });
+    const inspected = await send('inspect', {});
+    expect(inspected.status).toBe('ok');
+    const result = await send('submit', { page: inspected.outputs!.page, selector: '#dispatch', watch_ms: 150 },
+      ['submit_attempted', 'moved', 'page']);
+    expect(result).toMatchObject({ status: 'ok', outputs: { submit_attempted: true, moved: false } });
+    expect(result.outputs?.submitted).toBeUndefined();
+    expect(await page.locator('#dispatch').count()).toBe(0);
+    expect(await page.locator('#receipt').evaluate((frame: HTMLIFrameElement) => frame.contentDocument?.URL)).toBe('about:blank');
+  }, 60_000);
+
+  it.each([
+    { disposition: 'enforce', path: '/enforce-form-policy' },
+    { disposition: 'report', path: '/report-form-policy' },
+  ])('ordinary: uses a form-action policy event with $disposition disposition for the receipt', async ({ disposition, path }) => {
+    const { page, send } = await open('ordinary', path);
+    const violations = await page.evaluateHandle(() => {
+      document.body.innerHTML = '<form id="dispatch" action="/fields" target="receipt"><input name="id" value="North">'
+        + '<button>Send</button></form><iframe id="receipt" name="receipt"></iframe>';
+      const seen: string[] = [];
+      window.addEventListener('securitypolicyviolation', event => {
+        if (event.isTrusted && event.effectiveDirective === 'form-action') seen.push(event.disposition);
+      });
+      return seen;
+    });
+    const inspected = await send('inspect', {});
+    expect(inspected.status).toBe('ok');
+    const result = await send('submit', { page: inspected.outputs!.page, selector: '#dispatch' }, ['submit_attempted', 'problem']);
+    await expect.poll(() => violations.jsonValue()).toEqual([disposition]);
+    if (disposition === 'enforce') {
+      expect(result).toMatchObject({ status: 'ok', outputs: {
+        submit_attempted: true, problem: expect.stringContaining('Content Security Policy'),
+      } });
+      expect(result.outputs?.submitted).toBeUndefined();
+      expect(await page.locator('#receipt').evaluate((frame: HTMLIFrameElement) => frame.contentDocument?.URL)).toBe('about:blank');
+    } else {
+      expect(result).toMatchObject({ status: 'ok', outputs: { submitted: true } });
+      expect(result.outputs?.submit_attempted).toBeUndefined();
+      await page.frameLocator('#receipt').locator('#name').waitFor();
+    }
+    expect(result.outputs?.form_outcome_watch).toBeUndefined();
+  }, 60_000);
+
+  it.each([
+    { target: 'self', precommit: false },
+    { target: 'receipt', precommit: false },
+    { target: 'self', precommit: true },
+  ])('ordinary: reports only an attempt when the $target form navigation stops before commit (precommit $precommit)', async ({ target, precommit }) => {
+    const { page, send } = await open('ordinary');
+    await page.evaluate(frameTarget => {
+      document.body.innerHTML = '<form id="dispatch" method="post" action="/late-form-receipt">'
+        + '<input name="reference" value="Dock"><button id="send">Send</button></form>'
+        + '<iframe id="receipt" name="receipt" src="/fields?awaiting"></iframe>';
+      document.querySelector<HTMLFormElement>('form')!.target = frameTarget;
+    }, target === 'self' ? '_self' : target);
+    await page.frameLocator('#receipt').locator('#name').waitFor();
+    const sightings = await page.evaluateHandle(({ destination, rejecting }) => {
+      const view = destination === 'self' ? window : document.querySelector<HTMLIFrameElement>('#receipt')!.contentWindow!;
+      const navigation = (view as Window & { navigation: EventTarget }).navigation;
+      const seen: Array<{ source: string | undefined; trusted: boolean }> = [];
+      navigation.addEventListener('navigate', received => {
+        const event = received as Event & { sourceElement?: Element;
+          intercept: (options: { precommitHandler: () => Promise<never> }) => void };
+        if (event.sourceElement?.id !== 'send') return;
+        seen.push({ source: event.sourceElement.id, trusted: event.isTrusted });
+        if (rejecting) event.intercept({ precommitHandler: () => Promise.reject(new DOMException('Not proceeding', 'AbortError')) });
+        else event.preventDefault();
+      });
+      return seen;
+    }, { destination: target, rejecting: precommit });
+    const inspected = await send('inspect', {});
+    expect(inspected.status).toBe('ok');
+    const result = await send('submit', { page: inspected.outputs!.page, selector: '#dispatch' }, ['submit_attempted']);
+    expect(result).toMatchObject({ status: 'ok', outputs: { submit_attempted: true } });
+    expect(result.outputs?.submitted).toBeUndefined();
+    expect(result.outputs?.form_outcome_watch).toBeUndefined();
+    expect(await sightings.jsonValue()).toEqual([{ source: 'send', trusted: true }]);
+    expect(page.url()).toBe(`${base}/fields`);
+    expect(await sightings.evaluate(() => document.querySelector<HTMLIFrameElement>('#receipt')!.contentDocument?.URL))
+      .toBe(`${base}/fields?awaiting`);
+  }, 60_000);
+
+  it.each([false, true])('ordinary: checks the witnessed form across a cross-origin redirect with abandoned=$0', async abandoned => {
+    const fixture = browser!;
+    const landing = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'text/html' }).end('<title>Receipt</title><h1>Dispatch receipt</h1>');
+    });
+    await new Promise<void>(resolve => landing.listen(0, '127.0.0.1', resolve));
+    const destination = `http://127.0.0.1:${(landing.address() as { port: number }).port}/receipt`;
+    const requests: string[] = [];
+    witnessedForm = { destination, abandoned, requests };
+    try {
+      const pattern = 'http://*/*';
+      const grant = { ...ingredient, domain_allowlist: [pattern] };
+      await fixture.reset(base + '/fields');
+      await fixture.grant(grant);
+      await fixture.page.evaluate(abandoned => {
+        const frame = document.createElement('iframe');
+        frame.setAttribute('sandbox', 'allow-same-origin allow-forms allow-top-navigation');
+        frame.srcdoc = '<form method="post" action="/witnessed-form" target="_top">'
+          + '<input id="entry" name="entry" value="Dock"><button id="send">Dispatch</button></form>';
+        if (abandoned) frame.addEventListener('load', () => {
+          frame.contentDocument!.querySelector('form')!.addEventListener('submit', () => {
+            setTimeout(() => location.assign('/separate-navigation'), 200);
+          }, { once: true });
+        }, { once: true });
+        document.body.replaceChildren(frame);
+      }, abandoned);
+      await fixture.page.frameLocator('iframe').locator('#entry').focus();
+      const send = async (action: 'inspect' | 'press', args: Record<string, unknown>, expects_output_keys: readonly string[]) => {
+        const { result } = await fixture.ordinaryCommand({ command_id: randomUUID(), recipe_run_id: 'page-fields', step_id: 'field',
+          ingredient: grant, action, target_domain_pattern: pattern, args,
+          expects_output_keys: [...expects_output_keys], timeout_ms: 20_000, idempotency_key: randomUUID() });
+        return result;
+      };
+      const source = await send('inspect', {}, BRIDGE_INSPECT_OUTPUT_KEYS);
+      expect(source.status).toBe('ok');
+      const result = await send('press', { page: source.outputs!.page, selector: ':focus', key: 'Enter', watch_ms: 650 },
+        BRIDGE_PRESS_OUTPUT_KEYS);
+      expect(result).toMatchObject({ status: 'ok', outputs: { pressed: 'Enter', url: destination, moved: true,
+        ...(abandoned ? { submit_attempted: true } : { sent: true }) } });
+      expect(result.outputs?.[abandoned ? 'sent' : 'submit_attempted']).toBeUndefined();
+      expect(await fixture.page.evaluate(() =>
+        (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming).redirectCount)).toBe(0);
+      expect(requests).toEqual(abandoned ? ['POST /witnessed-form', 'GET /separate-navigation'] : ['POST /witnessed-form']);
+    } finally {
+      witnessedForm = undefined;
+      await new Promise<void>(resolve => landing.close(() => resolve()));
+    }
+  }, 60_000);
+
+  it.each([false, true])('ordinary: attributes a popup receipt before it changes pages with blocked=$0', async blocked => {
+    const { page, send } = await open('ordinary');
+    const requests: string[] = [];
+    popupRequests = requests;
+    try {
+      await page.evaluate(blocked => {
+        const frame = document.createElement('iframe');
+        frame.setAttribute('sandbox', blocked ? 'allow-forms allow-same-origin allow-scripts'
+          : 'allow-forms allow-same-origin allow-scripts allow-popups');
+        frame.src = '/popup-form';
+        if (blocked) frame.addEventListener('load', () => {
+          const form = frame.contentDocument!.querySelector('form')!;
+          form.rel = 'noreferrer';
+          form.addEventListener('submit', () => {
+            // A separate visit to the form address can commit the same two URLs.
+            setTimeout(() => window.open('/popup-transition', '_blank', 'noreferrer'), 90);
+          }, { once: true });
+        }, { once: true });
+        document.body.replaceChildren(frame);
+      }, blocked);
+      await page.frameLocator('iframe').locator('#entry').focus();
+      const source = await send('inspect', {});
+      expect(source.status).toBe('ok');
+      const result = await send('press', { page: source.outputs!.page, selector: ':focus', key: 'Enter', watch_ms: 650,
+        send_watch_ms: 700 }, BRIDGE_PRESS_OUTPUT_KEYS.filter(key => key !== 'pressed'));
+      const destination = base + '/popup-result';
+      expect(result).toMatchObject({ status: 'ok', outputs: { pressed: 'Enter',
+        opened_tabs: [{ url: destination }], ...(blocked ? { submit_attempted: true } : { sent: true }) } });
+      expect(result.outputs?.[blocked ? 'sent' : 'submit_attempted']).toBeUndefined();
+      expect(requests).toEqual([`${blocked ? 'GET' : 'POST'} /popup-transition`, 'GET /popup-result']);
+    } finally {
+      popupRequests = undefined;
+    }
+  }, 60_000);
+
+  it('ordinary: keeps a form receipt when its confirmed popup closes', async () => {
+    const { page, send } = await open('ordinary');
+    const requests: string[] = [];
+    popupRequests = requests;
+    try {
+      await page.evaluate(() => {
+        const frame = document.createElement('iframe');
+        frame.setAttribute('sandbox', 'allow-forms allow-same-origin allow-scripts allow-popups');
+        frame.src = '/popup-form?close';
+        document.body.replaceChildren(frame);
+      });
+      await page.frameLocator('iframe').locator('#entry').focus();
+      const source = await send('inspect', {});
+      expect(source.status).toBe('ok');
+      const result = await send('press', { page: source.outputs!.page, selector: ':focus', key: 'Enter', watch_ms: 650,
+        send_watch_ms: 700 }, BRIDGE_PRESS_OUTPUT_KEYS.filter(key => key !== 'pressed'));
+      expect(result).toMatchObject({ status: 'ok', outputs: { pressed: 'Enter', sent: true } });
+      expect(result.outputs?.submit_attempted).toBeUndefined();
+      expect(result.outputs?.opened_tabs).toBeUndefined();
+      expect(requests).toEqual(['POST /popup-close']);
+      expect(page.context().pages().filter(tab => tab !== page && !tab.isClosed())).toEqual([]);
+    } finally {
+      popupRequests = undefined;
+    }
+  }, 60_000);
+
+  it.each([false, true])('ordinary: attributes a reused popup to the submitting form with a later form=$0', async laterForm => {
+    const { page, send } = await open('ordinary');
+    const requests: string[] = [];
+    popupRequests = requests;
+    try {
+      await page.evaluate(later => {
+        const frame = document.createElement('iframe');
+        frame.setAttribute('sandbox', 'allow-forms allow-same-origin allow-scripts allow-popups');
+        frame.src = '/popup-form?reuse' + (later ? '-other' : '');
+        document.body.replaceChildren(frame);
+      }, laterForm);
+      const entry = page.frameLocator('iframe').locator('#entry');
+      await entry.focus();
+      const source = await send('inspect', {});
+      expect(source.status).toBe('ok');
+      const creating = page.context().waitForEvent('page');
+      await entry.evaluate(() => { window.open('/popup-holder', 'report'); });
+      const holder = await creating;
+      await holder.getByText('Waiting for submission').waitFor();
+      await page.bringToFront();
+      await entry.focus();
+      const result = await send('press', { page: source.outputs!.page, selector: ':focus', key: 'Enter', watch_ms: 650,
+        send_watch_ms: 700 }, BRIDGE_PRESS_OUTPUT_KEYS.filter(key => key !== 'pressed'));
+      await holder.getByText('Submission accepted').waitFor();
+      expect(page.context().pages().filter(tab => tab !== page)).toEqual([holder]);
+      expect(result).toMatchObject({ status: 'ok', outputs: { pressed: 'Enter',
+        ...(laterForm ? { submit_attempted: true } : { sent: true }) } });
+      expect(result.outputs?.[laterForm ? 'sent' : 'submit_attempted']).toBeUndefined();
+      expect(result.outputs?.opened_tabs).toBeUndefined();
+      expect(requests).toEqual(laterForm ? ['entry=Dock', 'entry=Other'] : ['entry=Dock']);
+    } finally {
+      popupRequests = undefined;
+    }
+  }, 60_000);
+
+  it('ordinary: confirms a submission into a named popup after their opener closes', async () => {
+    const { page, send } = await open('ordinary');
+    const requests: string[] = [];
+    popupRequests = requests;
+    try {
+      const formTab = page.context().waitForEvent('page');
+      await page.evaluate(() => { window.open('/popup-form?reuse', 'dispatch'); });
+      const source = await formTab;
+      await source.locator('#entry').waitFor();
+      await page.bringToFront();
+      const receiptTab = page.context().waitForEvent('page');
+      await page.evaluate(() => { window.open('/popup-holder', 'report'); });
+      const holder = await receiptTab;
+      await holder.getByText('Waiting for submission').waitFor();
+      await page.close();
+      await source.bringToFront();
+      await source.locator('#entry').focus();
+      const address = (await browser!.documents([target])).find(document => document.url === source.url());
+      if (!address) throw new Error('The Bridge could not identify the form tab');
+      const result = await send('press', { page: `${address.tab_id}:${address.document_id}`, selector: ':focus',
+        key: 'Enter', watch_ms: 650, send_watch_ms: 700 }, BRIDGE_PRESS_OUTPUT_KEYS.filter(key => key !== 'pressed'));
+      await holder.getByText('Submission accepted').waitFor();
+      expect(requests).toEqual(['entry=Dock']);
+      expect(result).toMatchObject({ status: 'ok', outputs: { pressed: 'Enter', sent: true } });
+      expect(result.outputs?.submit_attempted).toBeUndefined();
+      expect(result.outputs?.opened_tabs).toBeUndefined();
+      expect(source.context().pages()).toHaveLength(2);
+    } finally {
+      popupRequests = undefined;
+    }
+  }, 60_000);
+
+  it.each([false, true])('ordinary: confirms a form into a blank popup only when it has a navigation entry (reset=$0)', async reset => {
+    const { page, send } = await open('ordinary', '/popup-form?reuse');
+    const requests: string[] = [];
+    popupRequests = requests;
+    try {
+      const popup = page.context().waitForEvent('page');
+      await page.evaluate(url => { window.open(url, 'report'); }, reset ? '/popup-holder' : 'about:blank');
+      const holder = await popup;
+      if (reset) {
+        await holder.getByText('Waiting for submission').waitFor();
+        const blank = holder.waitForURL('about:blank');
+        await holder.evaluate(() => location.replace('about:blank'));
+        await blank;
+      }
+      await page.bringToFront();
+      await page.locator('#entry').focus();
+      const source = await send('inspect', {});
+      expect(source.status).toBe('ok');
+      const result = await send('press', { page: source.outputs!.page, selector: ':focus', key: 'Enter', watch_ms: 650,
+        send_watch_ms: 700 }, BRIDGE_PRESS_OUTPUT_KEYS.filter(key => key !== 'pressed'));
+      await holder.getByText('Submission accepted').waitFor();
+      expect(requests).toEqual(['entry=Dock']);
+      expect(result).toMatchObject({ status: 'ok', outputs: { pressed: 'Enter',
+        ...(reset ? { sent: true } : { submit_attempted: true }) } });
+      expect(result.outputs?.[reset ? 'submit_attempted' : 'sent']).toBeUndefined();
+      expect(result.outputs?.opened_tabs).toBeUndefined();
+      expect(page.context().pages()).toHaveLength(2);
+    } finally {
+      popupRequests = undefined;
+    }
+  }, 60_000);
+
+  it('ordinary: keeps a real named-frame receipt when the finished navigation event is canceled late', async () => {
+    const { page, send } = await open('ordinary');
+    await page.evaluate(() => {
+      document.body.innerHTML = '<form id="dispatch" action="/late-form-receipt" method="post" target="receipt">'
+        + '<button id="send">Send</button></form><iframe id="receipt" name="receipt" src="/fields?awaiting"></iframe>';
+    });
+    await page.frameLocator('#receipt').locator('#name').waitFor();
+    const evidence = await page.locator('#receipt').evaluateHandle((frame: HTMLIFrameElement) => {
+      const view = frame.contentWindow as Window & { navigation: EventTarget };
+      const observed: { prevented?: boolean; aborted?: boolean } = {};
+      view.navigation.addEventListener('navigate', received => {
+        const event = received as Event & { sourceElement?: Element; signal: AbortSignal };
+        if (event.sourceElement?.id !== 'send') return;
+        view.setTimeout(() => {
+          event.preventDefault();
+          observed.prevented = event.defaultPrevented;
+          observed.aborted = event.signal.aborted;
+        }, 0);
+      });
+      return observed;
+    });
+    const inspected = await send('inspect', {});
+    expect(inspected.status).toBe('ok');
+    const result = await send('submit', { page: inspected.outputs!.page, selector: '#dispatch', watch_ms: 500 },
+      ['submit_attempted', 'moved', 'page', 'url']);
+    expect(result).toMatchObject({ status: 'ok', outputs: { submitted: true, moved: true, url: `${base}/late-form-receipt` } });
+    expect(await evidence.jsonValue()).toEqual({ prevented: true, aborted: false });
+    expect(await page.frameLocator('#receipt').getByRole('heading', { name: 'Received' }).textContent()).toBe('Received');
+  }, 60_000);
+
+  it('ordinary: a formdata handler can cancel the finished event without stopping the native submission', async () => {
+    const { page, send } = await open('ordinary');
+    await page.locator('#name').evaluate((input: HTMLInputElement) => {
+      const form = document.createElement('form');
+      form.id = 'manifest';
+      form.action = '/fields';
+      input.name = 'entry';
+      input.before(form);
+      form.append(input);
+      let submission: SubmitEvent | undefined;
+      form.addEventListener('submit', event => { submission = event; });
+      form.addEventListener('formdata', () => {
+        if (submission?.eventPhase !== Event.NONE) return;
+        submission.preventDefault();
+        sessionStorage.setItem('canceled-after-submit', String(submission.defaultPrevented));
+      });
+    });
+    const inspected = await send('inspect', {});
+    expect(inspected.status).toBe('ok');
+    const result = await send('submit', { page: inspected.outputs!.page, selector: '#manifest' },
+      ['submit_attempted', 'page', 'url', 'moved']);
+    expect(result).toMatchObject({ status: 'ok', outputs: { submitted: true, moved: true, url: `${base}/fields?entry=Ada` } });
+    expect(result.outputs?.submit_attempted).toBeUndefined();
+    expect(await page.evaluate(() => sessionStorage.getItem('canceled-after-submit'))).toBe('true');
   }, 60_000);
 
   it.each(PATHS)('%s: a value the field does not end up holding is reported, not filled', async path => {
@@ -398,6 +873,114 @@ describe('Bridge field read and write in real Chrome', () => {
     }
     expect(await fill('#restricted', 'b')).toMatchObject({ status: 'ok' });
     expect(await page.locator('#restricted').inputValue()).toBe('b');
+  }, 60_000);
+
+  it.each(PATHS)('%s: verifies rebuilt select options against the live choice', async path => {
+    const { fill, page } = await open(path);
+    const stage = page.locator('#stage');
+    await stage.evaluate((select: HTMLSelectElement) => {
+      select.addEventListener('change', () => select.replaceChildren(
+        new Option('Appointment scheduled', 'appt', true, true),
+        new Option('Closed won', 'won'),
+      ));
+    });
+    expect(await fill('#stage', 'Appointment scheduled')).toMatchObject({ status: 'ok', outputs: { filled: true } });
+    expect(await stage.inputValue()).toBe('appt');
+
+    expect(await fill('#stage', 'Closed won')).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await stage.inputValue()).toBe('appt');
+  }, 60_000);
+
+  it('ordinary: a reverted selection stops a combined fill and submit', async () => {
+    const { page, send } = await open('ordinary');
+    const stage = page.locator('#stage');
+    const submissions = await stage.evaluateHandle((select: HTMLSelectElement) => {
+      const form = document.createElement('form');
+      select.before(form);
+      form.append(select);
+      select.name = 'stage';
+      const button = document.createElement('button');
+      button.textContent = 'Submit';
+      form.append(button);
+      const values: FormDataEntryValue[] = [];
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        values.push(...new FormData(form).getAll('stage'));
+      });
+      select.addEventListener('change', () => select.replaceChildren(
+        new Option('Appointment scheduled', 'appt'),
+        new Option('Closed won', 'won', true, true),
+      ));
+      return values;
+    });
+    const inspected = await send('inspect', {});
+    expect(inspected.status, JSON.stringify(inspected.error)).toBe('ok');
+    const submit = await send('submit', { page: inspected.outputs!.page, selector: '#stage', value: 'appt' });
+    expect(submit).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await stage.inputValue()).toBe('won');
+    expect(await submissions.jsonValue()).toEqual([]);
+  }, 60_000);
+
+  it.each(PATHS)('%s: confirms an edited value from the live replacement input', async path => {
+    const { fill, page } = await open(path);
+    const name = page.locator('#name');
+    const replaceAfterInput = (keep: boolean) => name.evaluate((input: HTMLInputElement, retain) => {
+      const previous = input.value;
+      input.addEventListener('input', () => {
+        const next = input.cloneNode() as HTMLInputElement;
+        next.value = retain ? input.value : previous;
+        input.replaceWith(next);
+      }, { once: true });
+    }, keep);
+    await replaceAfterInput(true);
+    expect(await fill('#name', 'Ada Lovelace')).toMatchObject({ status: 'ok', outputs: { filled: true } });
+    expect(await name.inputValue()).toBe('Ada Lovelace');
+    await replaceAfterInput(false);
+    expect(await fill('#name', 'Grace Hopper')).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await name.inputValue()).toBe('Ada Lovelace');
+  }, 60_000);
+
+  it.each(['input', 'form'] as const)('ordinary: combined submit after a rebuilt %s checks the original form', async rebuilt => {
+    const { page, send } = await open('ordinary');
+    const name = page.locator('#name');
+    const submissions = await name.evaluateHandle((input: HTMLInputElement, replace) => {
+      const form = document.createElement('form');
+      form.id = 'profile';
+      input.before(form);
+      form.append(input);
+      input.name = 'name';
+      const button = document.createElement('button');
+      button.textContent = 'Submit';
+      form.append(button);
+      const values: FormDataEntryValue[] = [];
+      document.addEventListener('submit', event => {
+        event.preventDefault();
+        values.push(...new FormData(event.target as HTMLFormElement).getAll('name'));
+      });
+      input.addEventListener('input', () => {
+        if (replace === 'form') {
+          const next = form.cloneNode(true) as HTMLFormElement;
+          (next.elements.namedItem('name') as HTMLInputElement).value = input.value;
+          form.replaceWith(next);
+        } else {
+          const next = input.cloneNode() as HTMLInputElement;
+          next.value = input.value;
+          input.replaceWith(next);
+        }
+      }, { once: true });
+      return values;
+    }, rebuilt);
+    const inspected = await send('inspect', {});
+    expect(inspected.status, JSON.stringify(inspected.error)).toBe('ok');
+    const submit = await send('submit', { page: inspected.outputs!.page, selector: '#name', value: 'Ada Lovelace' }, ['submit_attempted']);
+    expect(await name.inputValue()).toBe('Ada Lovelace');
+    if (rebuilt === 'form') {
+      expect(submit).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+      expect(await submissions.jsonValue()).toEqual([]);
+    } else {
+      expect(submit).toMatchObject({ status: 'ok', outputs: { filled: true, submit_attempted: true } });
+      expect(await submissions.jsonValue()).toEqual(['Ada Lovelace']);
+    }
   }, 60_000);
 
   it.each(PATHS)('%s: field writes stay in the active dialog', async path => {

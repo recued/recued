@@ -840,6 +840,9 @@ const canonicalKey = (value: unknown): string | undefined => {
 export const renderBatchItemsBlock = (
   items: ReadonlyArray<Pick<BatchedApprovalItem, 'summary' | 'args_preview'>>,
   labels?: ApprovalValueLabels,
+  /** D-410 slice 10, part 3 — what answers every item, as the tail past the shown ones says it: "approving" for an
+   *  approval of several, "your answer" for a held batch, which is answered Release or Hold. */
+  answering = 'approving',
 ): string => {
   // A batch row always carries at least one member, so this is
   // unreachable — but every branch below indexes `items[0]`, and an
@@ -864,7 +867,7 @@ export const renderBatchItemsBlock = (
   // The approval covers every member, shown or not — say which number.
   const overflowLine =
     overflow > 0
-      ? `  …and ${overflow} more (approving covers all ${items.length})`
+      ? `  …and ${overflow} more (${answering} covers all ${items.length})`
       : undefined;
 
   if (perItem === undefined) {

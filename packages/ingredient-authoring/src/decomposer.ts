@@ -183,6 +183,9 @@ const operationSpec = (composition: CompositionIngredient, op: PackOperationRow)
   // dispatch. Inert without this: the router reads `OperationSpec.record_id_arg`,
   // and an authored row that never lowers is a declaration nothing consults.
   record_id_arg: op.record_id_arg,
+  // D-410 slice 1b — LOWER the authored terms: the gate reads `OperationSpec.terms` (the resolver's lift for a term
+  // that asks every time, and an AI automation's rank), so a row that never lowered would declare to nothing.
+  terms: op.terms,
 });
 
 const operationsRecord = (

@@ -204,6 +204,16 @@ export interface ReceptionEndpointsListFilter {
 
 export interface ReceptionEndpointsListResult {
   readonly endpoints: ReadonlyArray<EndpointSummary>;
+  readonly intake_details_supported?: true;
+  readonly local_calendar_booking_supported?: true;
+  readonly one_booking_at_a_time_supported?: true;
+  readonly special_hours_supported?: true;
+  readonly booking_waitlist_supported?: true;
+  readonly booking_intake_supported?: true;
+  readonly booking_closure_calendars?: ReadonlyArray<Pick<import('./schedule-working-days.js').WorkingDayCalendar, 'calendar_id' | 'revision' | 'name'>>;
+  readonly outlook_booking_calendars?: ReadonlyArray<import('./scheduling-link-config.js').OutlookBookingCalendarOption>;
+  readonly booking_team_mailboxes?: readonly string[];
+  readonly booking_cover_supported?: true;
 }
 
 export interface ReceptionEndpointPreviewInput {
@@ -211,9 +221,14 @@ export interface ReceptionEndpointPreviewInput {
   readonly packet_declaration: PacketDeclaration;
   readonly expires_at?: number;
   readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly intake_request_type?: string;
 }
 
 export interface ReceptionEndpointPreviewResult {
+  readonly intake_request_types?: {
+    readonly values: ReadonlyArray<{ readonly value: string; readonly label: string }>;
+    readonly selected?: string;
+  };
   /** Owner-only description of the frozen downstream action. */
   readonly approval_workflow_summary?: string;
   /** Server-rendered visitor view (same code path as the production
@@ -307,6 +322,30 @@ export interface ReceptionEndpointRevokeInput {
 export interface ReceptionEndpointExtendInput {
   readonly endpoint_id: string;
   readonly new_expires_at: number | null;
+}
+
+export interface ReceptionEndpointSetCalendarCheckInput {
+  readonly endpoint_id: string;
+  readonly check_local_calendar?: boolean;
+  readonly one_booking_at_a_time?: boolean;
+  /** Null clears the connected calendar. Omitted fields retain their settings. */
+  readonly outlook_calendar?: import('./scheduling-link-config.js').OutlookBookingCalendarRef | null;
+  readonly team?: {
+    readonly value: import('./scheduling-link-config.js').SchedulingLinkTeam | null;
+    readonly expected: import('./scheduling-link-config.js').SchedulingLinkTeam | null;
+  };
+  readonly closure_calendar?: {
+    readonly calendar: import('./schedule-working-days.js').WorkingDayCalendarSelection | null;
+    readonly expected_calendar_id: string | null;
+  };
+  readonly pre_appointment_form?: {
+    readonly form_id: string | null;
+    readonly expected_form_id: string | null;
+  };
+  readonly special_hours?: {
+    readonly dates: ReadonlyArray<import('./scheduling-link-config.js').SchedulingLinkSpecialHours>;
+    readonly expected_dates: ReadonlyArray<import('./scheduling-link-config.js').SchedulingLinkSpecialHours>;
+  };
 }
 
 export interface ReceptionEndpointAccessLogInput {
@@ -465,8 +504,22 @@ export const RECEPTION_RPC_METHODS = [
   'reception.jobs.archive',
   'reception.jobs.restore',
   'reception.jobs.list',
+  'reception.jobs.project.start',
+  // 969642586e — an intake form's replies due (the handler and the server registry already serve them).
+  'reception.intake_replies.list',
+  'reception.intake_replies.read',
+  'reception.intake_replies.settings',
+  'reception.intake_replies.change',
+  'reception.jobs.purchase.list',
+  'reception.jobs.purchase.change',
+  // 61e6ccf72d — supplier quotes compared before a purchase request (served the same way).
+  'reception.jobs.purchase.comparisons.list',
+  'reception.jobs.purchase.comparisons.change',
+  'reception.jobs.balance.preview',
+  'reception.jobs.balance.issue',
   'reception.accounts.list',
   'reception.accounts.get',
+  'reception.accounts.work',
   'reception.accounts.save',
   'reception.accounts.contact.get',
   'reception.accounts.contact.set',
@@ -522,11 +575,25 @@ export const RECEPTION_RPC_METHODS = [
   'reception.endpoints.list',
   'reception.endpoint.preview_draft',
   'reception.endpoint.create',
+  'reception.document_upload.get',
+  'reception.document_upload.expiring',
+  'reception.document_upload.change',
+  'reception.file_version_request.get',
+  'reception.file_version_request.change',
+  // dc408f285e — a document request's shared checklist (the handler and the server registry already serve them).
+  'reception.document_checklist.get',
+  'reception.document_checklist.change',
+  'reception.document_checklist.monthly_get',
+  'reception.document_checklist.monthly_change',
   'reception.endpoint.rotate_token',
   'reception.endpoint.enable',
   'reception.endpoint.disable',
   'reception.endpoint.revoke',
   'reception.endpoint.extend',
+  'reception.endpoint.set_calendar_check',
+  'reception.booking_cover.review',
+  'reception.booking_cover.apply',
+  'reception.endpoint.set_intake_details',
   'reception.endpoint.access_log',
   // D-200 Slice 6g.3 — owner-only exact intake-form/recipe authoring.
   'reception.intake_recipe_pair.get',
@@ -540,6 +607,41 @@ export const RECEPTION_RPC_METHODS = [
   // with their own deps. They are still reserved + admin-only — the MCP fence is the
   // `'reception.'` PREFIX (`MCP_RESERVED_RPC_PREFIXES`), never membership of this array.
   // D-200 Slice 6g.14 — owner-local exact-submission provider recovery.
+  'reception.calendar_busy.state',
+  'reception.calendar_busy.preview',
+  'reception.calendar_busy.create',
+  'reception.calendar_busy.link',
+  'reception.calendar_busy.revoke',
+  'reception.availability_poll.get',
+  'reception.availability_poll.list',
+  'reception.availability_poll.create',
+  'reception.availability_poll.link',
+  'reception.availability_poll.close',
+  'reception.availability_poll.choose',
+  'reception.availability_poll.draft',
+  'reception.availability_poll.reschedule',
+  'reception.session_signup.events',
+  'reception.session_signup.list',
+  'reception.session_signup.get',
+  'reception.session_signup.create',
+  'reception.session_signup.release',
+  'reception.session_signup.move',
+  'reception.session_signup.set_attendance',
+  'reception.session_signup.offer_next',
+  'reception.session_signup.close',
+  'reception.session_signup.pages',
+  'reception.booking_waitlist.get',
+  'reception.booking_waitlist.set_enabled',
+  'reception.booking_waitlist.offer',
+  'reception.booking_waitlist.draft_email',
+  'reception.form_correction.list',
+  'reception.form_correction.get',
+  'reception.form_correction.create',
+  'reception.form_correction.apply',
+  'reception.form_correction.cancel',
+  'reception.intake_details.list',
+  'reception.intake_details.get',
+  'reception.intake_details.review',
   'reception.emergency_disable_all',
   // D-149 P4 § A.5.1 — reception_page singleton config rpcs. Read +
   // upsert the per-server singleton row's config blob; the rpc surface

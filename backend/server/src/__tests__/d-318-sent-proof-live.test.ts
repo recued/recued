@@ -493,7 +493,9 @@ describe('D-318 step 3, live — a proven request runs as a chat turn', () => {
       const recall = live.storage.db!.prepare(
         'SELECT recall_eligibility AS r FROM chat_messages WHERE session_id = ? ORDER BY ts',
       ).all(session) as Array<{ r: string }>;
-      expect(recall.map((row) => row.r)).toEqual(['messenger:not_owner_authenticated', 'messenger:not_owner_authenticated']);
+      // D-412 ruling 9 — the door's turns run as the enrolled owner's (ruling 7), so their own request is stamped as the
+      // enrolled owner's, for the request records only; the answer keeps the channel's stamp. Recall reads neither.
+      expect(recall.map((row) => row.r)).toEqual(['messenger:owner_verified', 'messenger:not_owner_authenticated']);
 
       // The owner replies to their own request: the same conversation.
       await live.mailStack.pauseSync();

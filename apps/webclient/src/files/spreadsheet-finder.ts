@@ -7,6 +7,7 @@ export const spreadsheetAddress = (row: number, column: number) => `${xlsxColumn
 export const mountSpreadsheetFinder = (opts: {
   doc: Document; root: HTMLElement; table: HTMLTableElement; grid: HTMLElement; signal: AbortSignal;
   csv?: boolean;
+  disclosure?: HTMLDetailsElement;
   sheets: readonly string[];
   currentSheet(): number;
   read(sheet: number): SpreadsheetSheetData | Promise<SpreadsheetSheetData>;
@@ -122,11 +123,13 @@ export const mountSpreadsheetFinder = (opts: {
       event.preventDefault(); event.stopPropagation(); clearTimeout(timer); manualNavigation(); target = undefined; input.value = ''; search.setQuery('');
     }
   }, { signal });
-  const keyboardOwner = opts.root.closest('[data-file-preview]') ?? opts.root;
+  const keyboardOwner = opts.root.closest(opts.disclosure ? '.saved-file-preview' : '[data-file-preview]') ?? opts.root;
   keyboardOwner.addEventListener('keydown', event => {
     if (event instanceof KeyboardEvent && (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f'
       && !element.closest('[hidden],[aria-hidden="true"]')) {
-      event.preventDefault(); input.focus(); input.select();
+      event.preventDefault();
+      if (opts.disclosure) opts.disclosure.open = true;
+      input.focus(); input.select();
     }
   }, { signal });
   signal.addEventListener('abort', () => { clearTimeout(timer); search.dispose(); jumpGeneration++; }, { once: true });

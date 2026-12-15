@@ -9,6 +9,7 @@ export const regressionHarnessRecipe: RecipeDefinition = { recipe_id: 'regressio
 interface FixtureState { head: number; versions: RecipeRegressionVersion[]; requests: Record<string,{ fingerprint: string; revision: number }> }
 export const createRegressionHarnessCaller = (): RecipeRegressionCaller => {
   const key = 'recued-regression-browser', scenario = new URLSearchParams(location.search).get('regression');
+  const lostSaveRevision = scenario === 'lost' ? 1 : scenario === 'lost-update' ? 2 : undefined;
   const state = (): FixtureState => JSON.parse(sessionStorage.getItem(key) ?? '{"head":0,"versions":[],"requests":{}}');
   const write = (value: FixtureState) => sessionStorage.setItem(key,JSON.stringify(value));
   const read = (revision?: number): RecipeRegressionRead => {
@@ -29,7 +30,7 @@ export const createRegressionHarnessCaller = (): RecipeRegressionCaller => {
         peer.suite.title = 'Other tab tests'; peer.suite.cases[0]!.name = 'Other tab case';
         current.head = 2; current.versions.push(peer); write(current);
       }
-      if (scenario === 'lost' && revision === 1) throw new Error('Save reply lost. Retry saving this version.');
+      if (revision === lostSaveRevision) throw new Error('Save reply lost. Retry saving this version.');
       return read(revision);
     },
     async remove(request) {
@@ -45,6 +46,20 @@ export const createRegressionHarnessCaller = (): RecipeRegressionCaller => {
         const abort = () => { clearTimeout(timer); reject(signal.reason); };
         const timer = setTimeout(() => { signal.removeEventListener('abort',abort); resolve(); },scenario === 'slow' ? 20_000 : 800);
         if (signal.aborted) abort(); else signal.addEventListener('abort',abort,{ once: true });
+      });
+      if (scenario === 'hold-rerun' && request.revision > 1) await new Promise<void>((resolve, reject) => {
+        const event = 'recued-e2e-release-regression-run';
+        const release = (reply: Event) => {
+          signal.removeEventListener('abort', abort);
+          if (reply instanceof CustomEvent && reply.detail === 'error') reject(new Error('Test service unavailable.'));
+          else resolve();
+        };
+        const abort = () => { window.removeEventListener(event, release); reject(signal.reason); };
+        if (signal.aborted) abort();
+        else {
+          window.addEventListener(event, release, { once: true });
+          signal.addEventListener('abort', abort, { once: true });
+        }
       });
       const result = await runRecipeRegression(saved.suite,candidate,signal);
       return { ...result,recipe_id: request.recipe_id,revision: request.revision,suite_digest: saved.digest,baseline_hash: 'fixture-baseline',candidate_hash: 'fixture-candidate' };

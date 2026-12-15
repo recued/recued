@@ -23,6 +23,7 @@ export const createReconnectWorklistPanel = (deps: {
    *  per-pack "Needs attention", so this one is named for what it holds there.
    *  Default: "Needs attention". */
   attentionLabel?: string;
+  onAttentionChange?: (needsAttention: boolean) => void;
 }) => {
   const doc = deps.document;
   let host: HTMLElement | null = null;
@@ -62,6 +63,8 @@ export const createReconnectWorklistPanel = (deps: {
     if (!host || disposed) return;
     const disclosureBeforeRender = host.querySelector<HTMLDetailsElement>('.reconnect-worklist-disclosure');
     if (disclosureBeforeRender) expanded = disclosureBeforeRender.open;
+    const previousSummary = disclosureBeforeRender?.querySelector('summary');
+    const summaryFocused = previousSummary != null && previousSummary === doc.activeElement;
     const expandedAccess = new Set((repairs?.groups ?? []).filter(group => host?.querySelector<HTMLDetailsElement>('[data-authentication-access-disclosure="' + group.id + '"]')?.open).map(group => group.id));
     accessRepairs?.beginRender();
     const bulkFocus = bulkHost.contains(doc.activeElement) ? doc.activeElement as HTMLElement | null : null;
@@ -238,6 +241,8 @@ export const createReconnectWorklistPanel = (deps: {
     }
     disclosure.appendChild(section); host.appendChild(disclosure);
     if (bulkFocus && bulkHost.contains(bulkFocus) && (doc.activeElement === bulkFocus || doc.activeElement === doc.body)) bulkFocus.focus({ preventScroll: true });
+    if (summaryFocused) summary.focus({ preventScroll: true });
+    deps.onAttentionChange?.(count > 0 || unavailable);
   };
   const accept = (result: PackReconnectResponse, action: PackReconnectRequest['action']): void => {
     if (result.action !== action || !isPackReconnectWorklist(result)) throw new Error('The reconnect worklist could not be read. Update the server or refresh.');

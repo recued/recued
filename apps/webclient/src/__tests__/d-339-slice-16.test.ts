@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { rangeAskWords, rangeDaysWords, rangeDue, rangeLineWords, rangePlaceWords, rangeWords } from '../yours/body-goal-words.js';
-import { bodyNumbersText } from '../yours/body-numbers-text.js';
+import { bodyNumbersDefaults, bodyNumbersText } from '../yours/body-numbers-text.js';
 import { readingDayDate } from '../yours/reading-words.js';
 
 const NOW = new Date(2026, 10, 18, 9, 0, 0);
@@ -78,7 +78,8 @@ describe('⛔ D-339 slice 16 — the seams on the page', () => {
   });
 
   it('Ask ticks the ranges to start, unless one is past its review', () => {
-    expect(route).toMatch(/goals: true, ranges: !ranges\.some\(range => range\.due\) \}/u);
+    expect(bodyNumbersDefaults([], [{ due: false }]).ranges).toBe(true);
+    expect(bodyNumbersDefaults([], [{ due: false }, { due: true }]).ranges).toBe(false);
     expect(route).toMatch(/\.\.\.\(state\.include\.ranges && ranges\.length > 0 \? \{ ranges \} : \{\}\),/u);
   });
 });

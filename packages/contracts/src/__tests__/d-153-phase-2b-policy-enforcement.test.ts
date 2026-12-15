@@ -43,6 +43,12 @@ const EXPECTED_DENY_CODES: readonly AdmissionDenyCode[] = [
   // distinct from `server_paused` — that is a whole-server condition that clears
   // itself; this is a durable, per-peer, per-recipe decision.
   'peer_admission_refused',
+  // D-410 slice 1a — inside an AI automation: its grid's cell is Not allowed for the action, or Pause AI (or the
+  // automation's own pause) holds it. ⛔ Neither is `server_paused`, which the whole server's pause keeps.
+  'ai_automation_not_allowed',
+  'ai_automation_paused',
+  // D-410 slice 4a — an action more than a look or a draft in a case handed over to the owner (ruling 15).
+  'ai_automation_case_held',
 ] as const;
 
 const expectDeny = (
@@ -56,7 +62,7 @@ const expectDeny = (
 };
 
 describe('D-153 / D-187 — closed-list invariants', () => {
-  it('ADMISSION_DENY_CODES is the ordered eight-code closed list', () => {
+  it('ADMISSION_DENY_CODES is the ordered ten-code closed list', () => {
     expect(ADMISSION_DENY_CODES).toEqual(EXPECTED_DENY_CODES);
   });
 

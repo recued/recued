@@ -178,11 +178,18 @@ export const workEntityIdFromIdempotencyKey = (
 /** D-179 fork (a) RESOLVED — cap on the free-form `state` string. */
 export const TASK_STATE_MAX = 100;
 
+export interface TaskCommitmentBlocker {
+  id: string;
+  statement: string;
+  state: CommitmentLifecycleState | 'unconfirmed';
+}
+
 export interface Task extends SourceRowIdentity {
   id: string;
   title: string;
   body?: string;
   done: boolean;
+  checklist?: import('./task-checklist.js').TaskChecklist;
   /** D-179 fork (a) — free-form domain state ("open" / "success" /
    *  "fail_timeout" / whatever the pipeline's vocabulary is). NO
    *  closed enum and NO transition validation by design — the
@@ -198,6 +205,13 @@ export interface Task extends SourceRowIdentity {
   due_at?: number;
   /** Returned with task detail and mutations on a Recued repeat series. */
   repeat_series?: import('./task-repeat.js').TaskRepeatSnapshot;
+  /** Returned with local task detail and mutations when completion evidence is available. */
+  completion_evidence?: import('./task-completion-evidence.js').TaskCompletionHistory;
+  /** Dated updates attached to a local task from retained email. */
+  updates?: import('./task-updates.js').TaskUpdateHistory;
+  event_deadline?: import('./task-event-deadline.js').TaskEventDeadline;
+  /** Occurrence from which this local task was created. */
+  calendar_follow_up?: import('./calendar-follow-up.js').CalendarFollowUpRef;
   priority?: TaskPriority;
   created_at: number;
   updated_at: number;
@@ -206,10 +220,19 @@ export interface Task extends SourceRowIdentity {
   parent_calendar_event_id?: string;
   linked_mail_thread_id?: string;
   parent_project_id?: string;
+  /** Read projection of this task's active Recued project hold. */
+  project_work_hold?: { project_id: string; title: string };
+  /** 2026-12-06 (the owner: "a completed tasks contribute to the pursuit", then "or pursuits if benefit more than one") —
+   *  the pursuits this task is for (D-342 §35, §37): Recued-local links, kept by every write that does not set or clear
+   *  them, so a repeat, a sync or a deadline rewrite never drops them. Done, the task counts as a session on each, and on
+   *  every pursuit each is part of. At most {@link TASK_PURSUITS_MAX}. */
+  pursuit_ids?: readonly string[];
   /** Self-referential dependencies — task ids this task is blocked on.
    *  Stored as JSON array on the row at PA1; junction-table lift can
    *  follow if PA4 reactive triggers need indexed reverse lookup. */
   blocks_task_ids: readonly string[];
+  /** Read projection of local commitments that link to this local task. */
+  commitment_blockers?: readonly TaskCommitmentBlocker[];
   source_extension_blob?: Record<string, unknown>;
 }
 
@@ -615,9 +638,13 @@ export interface Project extends SourceRowIdentity {
   title: string;
   description?: string;
   state: ProjectState;
+  /** Present while the owner has put this project's work on hold. */
+  work_hold_at?: number;
   created_at: number;
   updated_at: number;
   target_completion_at?: number;
+  /** Optional lifetime budget, in whole minutes, for a Recued project. */
+  time_budget_minutes?: number;
   /** Auto-updated when child task / note / commitment changes. PA4
    *  reactive triggers populate this. */
   last_activity_at: number;
@@ -693,6 +720,7 @@ export interface Booking extends SourceRowIdentity {
   updated_at: number;
   /** Last `lifecycle_state` change — mirrors `commitment`. */
   state_changed_at: number;
+  assigned_host?: { name: string; notice: 'pending' | 'sent' | 'unconfirmed' };
   /** The customer. Nullable: a visitor who booked without ever
    *  resolving to a contact is a real, common state (D-138's
    *  reconciliation is best-effort, and the F1 nullable-counterparty
@@ -805,6 +833,7 @@ export interface SourceSelectInput {
 
 export interface TaskCreateInput extends SourceSelectInput {
   title: string;
+  checklist_edit?: import('./task-checklist.js').TaskChecklistEdit;
   /** Create-or-reuse one Recued-local task under this stable business key.
    * Idempotent creates never route to a sticky/vendor Source. */
   idempotency_key?: string;
@@ -820,12 +849,16 @@ export interface TaskCreateInput extends SourceSelectInput {
   parent_calendar_event_id?: string;
   linked_mail_thread_id?: string;
   parent_project_id?: string;
+  /** 2026-12-06 (D-342 §35, §37) — the pursuits this task is for, each still worked toward. Recued-local links; a
+   *  read-through task cannot carry them. */
+  pursuit_ids?: readonly string[];
   blocks_task_ids?: readonly string[];
   source_extension_blob?: Record<string, unknown>;
 }
 
 export interface TaskUpdateInput {
   id: string;
+  checklist_edit?: import('./task-checklist.js').TaskChecklistEdit;
   title?: string;
   body?: string;
   due_at?: number;
@@ -848,7 +881,15 @@ export interface TaskUpdateInput {
   /** Remove the local assigned contact. Omitted/null contact ids preserve it;
    * cannot be combined with a new assigned_contact_id. */
   clear_assigned_contact?: boolean;
+  /** 2026-12-06 (D-342 §35, §37) — the pursuits this task is for, each still worked toward; they replace its own.
+   *  Omitted keeps the task's own. */
+  pursuit_ids?: readonly string[];
+  /** Take the task off its pursuits; cannot be combined with `pursuit_ids`. */
+  clear_pursuits?: boolean;
 }
+
+/** 2026-12-06 (D-342 §37) — the most pursuits one task is for. */
+export const TASK_PURSUITS_MAX = 5;
 
 export interface TaskDeleteInput {
   id: string;
@@ -871,6 +912,8 @@ export interface TaskMarkDoneInput {
 // ── note-* ──────────────────────────────────────────────────────
 
 export interface NoteCreateInput extends SourceSelectInput {
+  /** Create or reuse one Recued-local note under this stable caller key. */
+  idempotency_key?: string;
   body: string;
   title?: string;
   related_contact_ids?: readonly string[];
@@ -960,6 +1003,7 @@ export interface ProjectCreateInput extends SourceSelectInput {
   description?: string;
   state?: ProjectState;
   target_completion_at?: number;
+  time_budget_minutes?: number;
   related_contact_ids?: readonly string[];
   parent_project_id?: string;
   source_extension_blob?: Record<string, unknown>;
@@ -971,6 +1015,8 @@ export interface ProjectUpdateInput {
   description?: string;
   state?: ProjectState;
   target_completion_at?: number;
+  /** Omit to preserve the budget. Set to null to clear it. */
+  time_budget_minutes?: number | null;
   related_contact_ids?: readonly string[];
   parent_project_id?: string;
   /** Remove the saved parent project. Omit to preserve it during other edits. */

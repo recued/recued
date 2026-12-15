@@ -47,6 +47,7 @@ import type { DiskRoomReading } from './storage/disk-room.js';
 import { ReceivedFilesPurgeError, type ReceivedFilesPurge } from './storage/received-files-purge.js';
 import type { ConversationsPurge } from './storage/conversations-purge.js';
 import { RUN_NOT_HELD_SQL, runCommits } from './storage/run-commits.js';
+import { ensureKeptRunsSchema, keptRunIdsBefore, RUN_NOT_KEPT_SQL } from './storage/kept-runs.js';
 import { VISITS_KEPT_DAYS, type VisitsPurge } from './storage/visits-purge.js';
 import type { WebhookDeliveryStore } from './storage/webhook-delivery-store.js';
 
@@ -56,8 +57,12 @@ const ONCE_TABLES = [
   'mail_send_claims', 'commitment_evidence_ledger', 'commitment_extraction_ledger', 'message_commitment_ledger',
   'trigger_preapproval_decisions', 'kind_grant_decisions', 'session_grant_decisions', 'browser_pass_decisions',
   'preflight_owner_override_decisions', 'preapproval_vendor_decisions', 'file_lifecycle_receipts', 'project_copy_receipts',
+  'project_closeout_receipts',
   'calendar_event_creations', 'email_close_day_replies', 'reminder_triage_receipts', 'reminder_creation_requests',
+  'reminder_follow_up_tasks',
   'saved_data_view_creations', 'data_repairs', 'claim_link_made',
+  // D-410 slice 12a — the stop list: deleting an entry would let the outreach it holds back go (Purpose, §3.2).
+  'contact_stop_list',
 ] as const;
 const READ_TTL_MS = 60_000;
 const RUN_BATCH = 1_000;
@@ -70,6 +75,7 @@ const NOT_RESERVE = `(json_extract(data, '$.reserve') IS NULL OR json_extract(da
 const NOT_AWAITING = RUN_NOT_HELD_SQL;
 const STARTED = `json_extract(data, '$.started_at')`;
 const AT = `json_extract(data, '$.timestamp')`;
+const RUNS_BEFORE = `${STARTED} < ? AND ${NOT_RESERVE} AND ${NOT_AWAITING}`;
 
 export class OwnerStorageError extends Error {
   constructor(readonly code: 'unknown_kind' | 'not_purgeable' | 'bad_cutoff' | 'stale_preview' | 'unavailable', message: string) {
@@ -117,7 +123,10 @@ interface Counted { items: number; bytes?: number; oldest_at?: number; newest_at
   /** The received files a purge takes: the run deletes exactly those it counted. Never in a preview. */
   ids?: readonly string[];
   /** A mailbox's: the attachments that go with its messages, read before any message is deleted. */
-  attachmentIds?: readonly string[] }
+  attachmentIds?: readonly string[];
+  /** Owner-kept run ids bind a purge to the protection decisions it showed. */
+  keptRunIds?: readonly string[];
+}
 
 /** The received files' kind (`collection:file:received`). */
 const RECEIVED_FILES = 'files:received';
@@ -158,8 +167,9 @@ const finite = (value: unknown): number | undefined => (typeof value === 'number
 
 export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
   const { db } = deps;
+  ensureKeptRunsSchema(db);
   const now = deps.now ?? Date.now;
-  const tokens = new Map<string, { kind: string; before: number; items: number; expires_at: number; by?: string }>();
+  const tokens = new Map<string, { kind: string; before: number; items: number; expires_at: number; by?: string; keptRunIds?: readonly string[] }>();
   let cached: StorageKindsResponse | undefined;
 
   /** A read of a table that may not exist on this server (a dbless boot, a store not composed). */
@@ -167,6 +177,10 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
     try { return read(); } catch { return undefined; }
   };
   const one = <T>(sql: string, ...params: unknown[]): T => db.prepare(sql).get(...params) as T;
+  const hasReadingCorrections = () => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='asset_reading_correction'").get();
+  const readingHistorySource = () => hasReadingCorrections()
+    ? '(SELECT as_of,value FROM asset_reading_history UNION ALL SELECT as_of,value FROM asset_reading_correction WHERE restored_at IS NULL)'
+    : 'asset_reading_history';
 
   const database = () => {
     const pageSize = Number(db.pragma('page_size', { simple: true }));
@@ -228,7 +242,7 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
   const readingsKind = (since: number): StorageKindRow | undefined => optional(() => {
     const row = one<{ items: number; bytes: number; oldest: number | null; added: number; added_bytes: number }>(`SELECT count(*) AS items,
       coalesce(sum(length(value)),0) AS bytes, min(as_of) AS oldest, coalesce(sum(as_of >= ?),0) AS added,
-      coalesce(sum(CASE WHEN as_of >= ? THEN length(value) ELSE 0 END),0) AS added_bytes FROM asset_reading_history`, since, since);
+      coalesce(sum(CASE WHEN as_of >= ? THEN length(value) ELSE 0 END),0) AS added_bytes FROM ${readingHistorySource()}`, since, since);
     return { kind: 'reading_history', group: 'assets', label: 'Reading history', items: row.items, item_words: 'readings',
       bytes: row.bytes, ...(row.oldest !== null ? { oldest_at: row.oldest } : {}), added_30d: row.added, added_bytes_30d: row.added_bytes,
       purge: { by: 'taken' } };
@@ -329,12 +343,17 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
   });
   /** Whether a mailbox's or a calendar's copies can be purged now. */
   const copyState = (platform: 'mail' | 'calendar', slug: string) => optional(() => deps.copies?.state(platform, slug));
-  /** How far back a start date can usefully move: a mailbox lists no further than its window
-   *  (`backfill_days`), a calendar reaches back to whatever date it is given. */
+  /** How far back a start date can usefully move: a mailbox lists no further than where its history starts
+   *  (D-413 slice 3: its year setting, `history_from`; all mail reaches back to any date; a mailbox enrolled
+   *  before slice 3, its `backfill_days` counted back from now), a calendar reaches back to whatever date it is given. */
   const refetchOf = (platform: 'mail' | 'calendar', slug: string): { earliest_at?: number } => {
     if (platform !== 'mail') return {};
-    const days = optional(() => one<{ days: unknown } | undefined>(`SELECT json_extract(config_json, '$.backfill_days') AS days
-      FROM collection_instances WHERE platform = 'mail' AND slug = ?`, slug)?.days);
+    const row = optional(() => one<{ days: unknown; history: unknown } | undefined>(`SELECT
+      json_extract(config_json, '$.backfill_days') AS days, json_extract(config_json, '$.history_from') AS history
+      FROM collection_instances WHERE platform = 'mail' AND slug = ?`, slug));
+    if (row?.history === 'all') return {};
+    if (typeof row?.history === 'number' && row.history > 0) return { earliest_at: row.history };
+    const days = row?.days;
     return typeof days === 'number' && days > 0 ? { earliest_at: now() - days * DAY } : {};
   };
   /** Whether received files can be purged now. */
@@ -453,14 +472,17 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
         ...(row.newest !== null ? { newest_at: row.newest } : {}) };
     }
     if (kind === 'runs') {
+      const purgeable = `${RUNS_BEFORE} AND ${RUN_NOT_KEPT_SQL}`;
       const runs = one<{ items: number; bytes: number; oldest: number | null; newest: number | null }>(`SELECT count(*) AS items,
         coalesce(sum(length(data)),0) AS bytes, min(${STARTED}) AS oldest, max(${STARTED}) AS newest FROM audit_entries
-        WHERE ${STARTED} < ? AND ${NOT_RESERVE} AND ${NOT_AWAITING}`, before);
+        WHERE ${purgeable}`, before);
       const activities = one<{ bytes: number }>(`SELECT coalesce(sum(length(data)),0) AS bytes FROM audit_activities
         WHERE ${AT} < ? AND ${NOT_RESERVE}`, before);
       // Slice 5 — and the commits that go with those runs: each action they took, with its arguments and output.
-      const commits = optional(() => runCommits(db)?.bytesOfRuns(`${STARTED} < ? AND ${NOT_RESERVE} AND ${NOT_AWAITING}`, before)) ?? 0;
-      return { items: runs.items, bytes: runs.bytes + activities.bytes + commits, ...(finite(runs.oldest) !== undefined ? { oldest_at: runs.oldest! } : {}),
+      const commits = optional(() => runCommits(db)?.bytesOfRuns(purgeable, before)) ?? 0;
+      const keptRunIds = keptRunIdsBefore(db, before);
+      return { items: runs.items, bytes: runs.bytes + activities.bytes + commits, keptRunIds,
+        ...(keptRunIds.length ? { kept: keptRunIds.length } : {}), ...(finite(runs.oldest) !== undefined ? { oldest_at: runs.oldest! } : {}),
         ...(finite(runs.newest) !== undefined ? { newest_at: runs.newest! } : {}) };
     }
     const webhooks = kind === 'webhook_deliveries' ? optional(() => deps.webhooks?.()) : undefined;
@@ -485,7 +507,7 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
     }
     if (kind === 'reading_history') {
       const row = one<{ items: number; bytes: number; oldest: number | null; newest: number | null }>(`SELECT count(*) AS items,
-        coalesce(sum(length(value)),0) AS bytes, min(as_of) AS oldest, max(as_of) AS newest FROM asset_reading_history WHERE as_of < ?`, before);
+        coalesce(sum(length(value)),0) AS bytes, min(as_of) AS oldest, max(as_of) AS newest FROM ${readingHistorySource()} WHERE as_of < ?`, before);
       return { items: row.items, bytes: row.bytes, ...(row.oldest !== null ? { oldest_at: row.oldest } : {}), ...(row.newest !== null ? { newest_at: row.newest } : {}) };
     }
     const calendar = /^calendar:(.+)$/u.exec(kind);
@@ -524,12 +546,12 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
 
   const preview = async (kind: string, before: number, by?: string): Promise<StoragePurgePreview> => {
     checkCutoff(before);
-    const { ids: _ids, attachmentIds: _attachments, ...counted } = await count(kind, before, by);
+    const { ids: _ids, attachmentIds: _attachments, keptRunIds, ...counted } = await count(kind, before, by);
     const at = now();
     for (const [token, held] of tokens) if (held.expires_at <= at) tokens.delete(token);
     const token = randomBytes(16).toString('hex');
     const expires_at = at + STORAGE_PURGE_PREVIEW_TTL_MS;
-    tokens.set(token, { kind, before, items: counted.items, expires_at, ...(by !== undefined ? { by } : {}) });
+    tokens.set(token, { kind, before, items: counted.items, expires_at, keptRunIds, ...(by !== undefined ? { by } : {}) });
     return { kind, before, ...(by !== undefined ? { by } : {}), ...counted, token, expires_at };
   };
 
@@ -562,30 +584,47 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
     return { deleted, blocked, bytes_freed: bytes };
   };
 
-  const purgeRuns = async (before: number) => {
+  const purgeRuns = async (before: number, reviewedKeeps: readonly string[]) => {
     const usage = () => optional(() => readAuditUsageBytes(db));
     const startBytes = usage();
+    // A keep added during a purge takes effect immediately. Releasing a
+    // reviewed keep makes that run eligible for the next purge.
+    const protectedAtReview = JSON.stringify(reviewedKeeps);
     const pick = db.prepare(`SELECT key, json_extract(data, '$.commit_status') AS status FROM audit_entries
-      WHERE ${STARTED} < ? AND ${NOT_RESERVE} AND ${NOT_AWAITING} LIMIT ${RUN_BATCH}`);
+      WHERE ${RUNS_BEFORE} AND ${RUN_NOT_KEPT_SQL}
+        AND key NOT IN (SELECT value FROM json_each(?)) LIMIT ${RUN_BATCH}`);
     const dropRun = db.prepare('DELETE FROM audit_entries WHERE key = ?');
     // Each run's provenance links go with it: `links.memory_id` is the run's id.
     const dropLinks = optional(() => db.prepare('DELETE FROM links WHERE memory_id = ?'));
     // Slice 5 — and its commits, but those a failed run, a reviewed execution or the owner still needs.
     const commits = optional(() => runCommits(db));
-    const commitBytes = optional(() => commits?.bytesOfRuns(`${STARTED} < ? AND ${NOT_RESERVE} AND ${NOT_AWAITING}`, before)) ?? 0;
+    let commitBytes = 0;
     let deleted = 0;
+    const batch = db.transaction(() => {
+      const runs = pick.all(before, protectedAtReview) as Array<{ key: string; status: unknown }>;
+      if (runs.length === 0) return 0;
+      const freed = commits?.bytesOfRuns('key IN (SELECT value FROM json_each(?))', JSON.stringify(runs.map(run => run.key))) ?? 0;
+      for (const run of runs) {
+        dropRun.run(run.key);
+        dropLinks?.run(run.key);
+        commits?.drop(run.key, run.status);
+      }
+      commitBytes += freed;
+      return runs.length;
+    });
     for (;;) {
-      const runs = pick.all(before) as Array<{ key: string; status: unknown }>;
-      if (!runs.length) break;
-      db.transaction(() => { for (const run of runs) { dropRun.run(run.key); dropLinks?.run(run.key); commits?.drop(run.key, run.status); } })();
-      deleted += runs.length;
+      const removed = batch.immediate();
+      if (!removed) break;
+      deleted += removed;
       await yieldToLoop();
     }
     const dropActivities = db.prepare(`DELETE FROM audit_activities WHERE rowid IN
       (SELECT rowid FROM audit_activities WHERE ${AT} < ? AND ${NOT_RESERVE} LIMIT ${RUN_BATCH})`);
     while (dropActivities.run(before).changes > 0) await yieldToLoop();
     const endBytes = usage();
-    return { deleted, blocked: 0,
+    const { kept } = one<{ kept: number }>(`SELECT count(*) AS kept FROM audit_entries
+      WHERE ${STARTED} < ? AND (NOT (${RUN_NOT_KEPT_SQL}) OR key IN (SELECT value FROM json_each(?)))`, before, protectedAtReview);
+    return { deleted, blocked: 0, ...(kept ? { kept } : {}),
       ...(startBytes !== undefined && endBytes !== undefined ? { bytes_freed: Math.max(0, startBytes - endBytes) + commitBytes } : {}) };
   };
 
@@ -598,6 +637,16 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
       if (!changes) break;
       deleted += changes;
       await yieldToLoop();
+    }
+    if (hasReadingCorrections()) {
+      const dropMarked = db.prepare(`DELETE FROM asset_reading_correction WHERE rowid IN
+        (SELECT rowid FROM asset_reading_correction WHERE as_of < ? LIMIT 2000) RETURNING restored_at`);
+      for (;;) {
+        const removed = dropMarked.all(before) as Array<{ restored_at: number | null }>;
+        if (!removed.length) break;
+        deleted += removed.filter(row => row.restored_at === null).length;
+        await yieldToLoop();
+      }
     }
     return { deleted, blocked: 0, ...(bytes !== undefined ? { bytes_freed: bytes } : {}) };
   };
@@ -622,9 +671,12 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
     if (counted.items !== held.items) {
       throw new OwnerStorageError('stale_preview', `The items changed since the preview (${String(held.items)}, now ${String(counted.items)}). Preview again.`);
     }
+    if (JSON.stringify(counted.keptRunIds) !== JSON.stringify(held.keptRunIds)) {
+      throw new OwnerStorageError('stale_preview', 'The kept runs changed. Preview again.');
+    }
     const copy = /^(mail|calendar):(.+)$/u.exec(kind);
     const result: Omit<StoragePurgeRunResult, 'kind' | 'before'> = parseRecordsStorageKind(kind) ? await purgeRecords(kind, before, by)
-      : kind === 'runs' ? await purgeRuns(before)
+      : kind === 'runs' ? await purgeRuns(before, counted.keptRunIds ?? [])
         : kind === 'conversations' ? await deps.conversations!.purge(before)
           : kind === 'webhook_deliveries' ? (() => {
             const pruned = deps.webhooks!()!.pruneReceivedBefore(before, now());
@@ -640,6 +692,7 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
       try {
         await deps.auditLog.logActivity({ activity_id: '', timestamp: now(), action: 'source_data_purged', target: `storage:${kind}`,
           detail: JSON.stringify({ by: 'owner', kind, before, ...(by !== undefined ? { dated_by: by } : {}), deleted: result.deleted, blocked: result.blocked,
+            ...(result.kept !== undefined ? { kept: result.kept } : {}),
             ...(result.bytes_freed !== undefined ? { bytes_freed: result.bytes_freed } : {}),
             ...(result.attachments ? { attachments: result.attachments } : {}) }) });
       } catch { /* the purge happened; its record is best-effort, as a connection teardown's is */ }

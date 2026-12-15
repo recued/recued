@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { BRIDGE_NOTE_CLIP_HASH_PREFIX } from '@recued/contracts';
 import { HARNESS_URL, SHELL_CONTENT, installFullAppHooks } from './helpers/full-app.js';
 import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
 import { serializeShellRoute, serializeSourceRecordAddress } from '../src/shell/route.js';
@@ -46,6 +47,64 @@ const existing = async (p: Page) => {
   await picker(p).getByRole('button', { name: 'Use note Project research', exact: true }).click(); await expect(editor(p)).toBeVisible();
 };
 const selected = (p: Page) => p.evaluate(() => window.getSelection()?.toString());
+
+test('a Bridge clip opens Notes, offers local destinations and saves only after review', async ({ page }) => {
+  const id = 'aedfba9cf590421eb8b3879ae4c51662';
+  const source = 'https://supplier.example/terms';
+  const taken: unknown[] = [];
+  const f = await installTaskNoteSourceFixture(page, { searchable: true, caller: (method, args) => {
+    if (method !== 'bridge.noteClip.take') return;
+    taken.push(args.id);
+    return { result: { clip: { text: quote, title: 'Supplier warranty', url: source } } };
+  } });
+  try {
+    f.registerSource('another.note', 'note');
+    f.seedNote('external', { title: 'Project external note', source_id: 'another.note', body: 'Existing external note.' });
+    f.seedNote('destination', { title: 'Project research', body: 'Existing research.', related_project_ids: ['project-one'] });
+    await page.goto(HARNESS_URL + '?journey=verification&settle_reads=1' + BRIDGE_NOTE_CLIP_HASH_PREFIX + id);
+    await expect(picker(page)).toBeVisible();
+    await picker(page).getByRole('searchbox').fill('Project');
+    await picker(page).getByRole('button', { name: 'Search notes', exact: true }).click();
+    await expect(picker(page).getByRole('button', { name: 'Use note Project research', exact: true })).toBeVisible();
+    await expect(picker(page).getByRole('button', { name: 'Use note Project external note', exact: true })).toHaveCount(0);
+    await picker(page).getByRole('button', { name: 'Use note Project research', exact: true }).click();
+    await expect(text(page)).toHaveValue(`Existing research.\n\nSelected passage from Supplier warranty\n<${source}>\n\n> ${quote}`);
+    expect(f.writes).toEqual([]);
+    expect(taken).toEqual([id]);
+    await expect(page).toHaveURL(/#data\/note\/destination$/u);
+    await editor(page).getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.locator('.work-entity-note-reader')).toContainText(quote);
+    expect(f.writes).toHaveLength(1);
+    expect(f.note('destination').related_project_ids).toEqual(['project-one']);
+  } finally { f.dispose(); }
+});
+
+test('a temporary failure opening a Bridge clip can be retried and the new note remains a draft until Save', async ({ page }) => {
+  const id = 'fde74d78505448d7b01906d613bb857c';
+  let attempts = 0;
+  const f = await installTaskNoteSourceFixture(page, { searchable: true, caller: (method) => {
+    if (method !== 'bridge.noteClip.take') return;
+    attempts++;
+    if (attempts === 1) return { error: { code: 'not_found', message: 'Clip unavailable.' } };
+    return { result: { clip: { text: quote, title: 'Supplier warranty', url: 'https://supplier.example/terms' } } };
+  } });
+  try {
+    await page.goto(HARNESS_URL + '?journey=verification&settle_reads=1' + BRIDGE_NOTE_CLIP_HASH_PREFIX + id);
+    const review = page.getByRole('region', { name: 'Browser selection' });
+    await expect(review.getByRole('alert')).toContainText('same server as Bridge');
+    await review.getByRole('button', { name: 'Retry', exact: true }).click();
+    await picker(page).getByRole('button', { name: 'Create a new note', exact: true }).click();
+    await expect(editor(page)).toHaveAttribute('data-mode', 'create');
+    await expect(editor(page).locator('[data-form-field="title"]')).toHaveValue(quote);
+    await expect(text(page)).toHaveValue(`Selected passage from Supplier warranty\n<https://supplier.example/terms>\n\n> ${quote}`);
+    await editor(page).getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes', exact: true }).click();
+    await expect(editor(page)).toHaveCount(0);
+    await expect(page).toHaveURL(/#data\/note$/u);
+    expect(attempts).toBe(2);
+    expect(f.writes).toEqual([]);
+  } finally { f.dispose(); }
+});
 
 for (const kind of ['mail', 'note'] as const) {
   test(kind + ': reviews a new quoted note and returns to the same selection, Find and position after Save', async ({ page }, info) => {
@@ -105,13 +164,26 @@ test('a concurrent destination edit rejects Save and leaves the reviewed passage
   } finally { f.dispose(); }
 });
 
-test('a recovered append keeps its original revision guard against an edit made after resuming', async ({ page }) => {
+test('a recovered append keeps its revision guard and quotation when the destination changes again', async ({ page }) => {
   const f = await boot(page, 'mail');
   try {
-    await open(page, 'mail'); await existing(page); const draft = await text(page).inputValue(); await page.reload(); await page.waitForFunction(() => window.__app?.ready === true);
-    await page.getByRole('region', { name: 'Unfinished notes', exact: true }).getByRole('button', { name: 'Resume draft', exact: true }).click(); await expect(text(page)).toHaveValue(draft);
+    await open(page, 'mail'); await existing(page);
+    const draft = await text(page).inputValue();
+    // Resume from the list while the initial note link is still waiting for it.
+    f.hold('work_entity.list', '');
+    await page.reload();
+    await expect.poll(f.waiting).toBe(true);
+    await page.getByRole('region', { name: 'Unfinished notes', exact: true })
+      .getByRole('button', { name: 'Resume draft', exact: true }).click();
+    await expect(text(page)).toHaveValue(draft);
+    f.release();
+    await expect(page.getByText('Loading data...', { exact: true })).toHaveCount(0);
+    await expect(text(page)).toHaveValue(draft);
     f.updateNote('destination', { body: 'Changed after resuming.' }); await editor(page).getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(editor(page).getByRole('alert')).toContainText('note changed'); expect(f.note('destination').body).toBe('Changed after resuming.'); await expect(text(page)).toHaveValue(draft);
+    const comparison = page.getByRole('dialog', { name: 'Resolve note draft', exact: true });
+    await expect(comparison.locator('[data-saved-text]')).toHaveText('Changed after resuming.');
+    await expect(comparison.getByLabel('Resolved text', { exact: true })).toHaveValue(draft);
+    expect(f.note('destination').body).toBe('Changed after resuming.');
   } finally { f.dispose(); }
 });
 

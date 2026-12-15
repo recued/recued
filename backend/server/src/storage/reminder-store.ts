@@ -4,7 +4,7 @@
  *  task-ness cost the owner (D-324 §2): D-269 took it for a deadline, it stayed
  *  open in Tasks and Today, and its "delivered" mark was a task write. Here a
  *  reminder has no vendor, no container and no `done`; its whole life is
- *  `pending` → `delivered` (or `cancelled`), then 30 days of history.
+ *  `pending` → `delivered`, `cancelled` or `skipped`, then 30 days of history.
  *
  *  ⚠ EVERY CHANGE IS TO A PENDING ROW ONLY. A delivered reminder is history: a
  *  change to its time would read as a reminder that never rang, and a cancel as
@@ -18,6 +18,14 @@ import {
   REMINDER_PENDING_MAX,
   readReminderRecordReference,
   readReminderMailReference,
+  readReminderEventAnchor,
+  isReminderEventIssue,
+  isLocalTaskReminderReference,
+  isReminderLeadMinutes,
+  REMINDER_TASK_DEADLINE_ISSUES,
+  type ReminderTaskDeadlineIssue,
+  type ReminderEventAnchor,
+  type ReminderEventIssue,
   type ReminderMailReference,
   type ReminderRecordReference,
   isReminderState,
@@ -26,6 +34,7 @@ import {
   type ReminderListPageInput,
   type ReminderListCursor,
   type ReminderSearchStatus,
+  type ReminderSkipReason,
 } from '@recued/contracts';
 
 const referenceKey = (ref: ReminderRecordReference): string =>
@@ -71,9 +80,12 @@ export const ensureReminderSchema = (db: Database.Database): void => {
     );
   `);
   const columns = new Set((db.prepare('PRAGMA table_info(reminders)').all() as { name: string }[]).map(row => row.name));
-  for (const name of ['clock_occurrence_id', 'clock_point_key', 'clock_ask_id', 'record_ref_json', 'mail_ref_json']) {
+  for (const name of ['clock_occurrence_id', 'clock_point_key', 'clock_ask_id', 'record_ref_json', 'mail_ref_json',
+    'event_anchor_json', 'event_issue', 'skip_reason', 'task_deadline_issue']) {
     if (!columns.has(name)) db.exec(`ALTER TABLE reminders ADD COLUMN ${name} TEXT`);
   }
+  if (!columns.has('only_if_task_open')) db.exec('ALTER TABLE reminders ADD COLUMN only_if_task_open INTEGER');
+  if (!columns.has('task_deadline_lead_minutes')) db.exec('ALTER TABLE reminders ADD COLUMN task_deadline_lead_minutes INTEGER');
   // Resume safely after interrupted upgrades and normalize old JSON field
   // order into one indexed identity. Corrupt legacy references stay unlinked.
   db.transaction(() => {
@@ -117,6 +129,9 @@ export class ReminderCreationConflictError extends Error {}
 export interface ReminderCreateInput {
   creation_id?: string;
   record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference;
+  event_anchor?: ReminderEventAnchor;
+  task_deadline_lead_minutes?: number;
+  only_if_task_open?: true;
   text: string;
   at: number;
   time_zone: string | null;
@@ -137,11 +152,30 @@ export interface ReviewedReminderChange {
 }
 export type ReviewedReminderChangeResult = { applied: boolean; replayed?: true; reminder: Reminder | null };
 
+type ReminderCreationDetails = Pick<ReminderCreateInput, 'text' | 'record_ref' | 'mail_ref' | 'event_anchor' | 'only_if_task_open' | 'task_deadline_lead_minutes'>
+  & { at?: number };
+
+export interface ReminderEventChange {
+  at: number;
+  lead_minutes: number;
+  issue?: ReminderEventIssue;
+  /** Treat a verification failure like a checked row when ordering the next batch. */
+  checked?: true;
+  text?: string;
+}
+
+export interface ReminderTaskDeadlineChange {
+  at: number;
+  lead_minutes: number;
+  issue?: ReminderTaskDeadlineIssue;
+  text?: string;
+}
+
 export interface ReminderStore {
   /** Checks content and pending/personal eligibility under an immediate write lock.
    * A success and its retained receipt commit together; retries never re-arm it. */
   applyReviewed(input: ReviewedReminderChange, now: number): ReviewedReminderChangeResult;
-  findCreated(creationId: string, input: { text: string; at: number; record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference }): Reminder | undefined;
+  findCreated(creationId: string, input: ReminderCreationDetails): Reminder | undefined;
   /** ⛔ Throws `ReminderLimitError` at the cap, counted in the same transaction
    *  as the insert. `uncapped` is for moving D-193's tasks only (§6): the owner
    *  set those already, and leaving the overflow behind as tasks would leave it
@@ -160,12 +194,17 @@ export interface ReminderStore {
   pageSearch(input: ReminderListPageInput & { state: ReminderSearchStatus; history_since: number; limit: number }): {
     reminders: Reminder[]; matched_count: number; next_cursor: ReminderListCursor | null;
   };
-  /** Delivered and cancelled ones, most recent first. */
+  /** Terminal reminders, most recent first. */
   listHistory(limit: number): Reminder[];
   /** Pending reminders whose time has come. The ones tried least recently come
    *  first (never tried first of all), so one that cannot be delivered does not
    *  hold up the rest. */
   listDue(now: number, limit: number): Reminder[];
+  pendingEvents(): Reminder[];
+  /** Compare and update one pending event reminder in the same write transaction. */
+  updateEvent(reminder: Reminder, change: ReminderEventChange, now: number): Reminder | null;
+  pendingTaskDeadlines(): Reminder[];
+  updateTaskDeadline(reminder: Reminder, change: ReminderTaskDeadlineChange, now: number): Reminder | null;
   /** Pending only; `null` when there is no such pending reminder. A new time
    *  starts its tries afresh. */
   update(reminder_id: string, patch: { text?: string; at?: number }, now: number): Reminder | null;
@@ -176,7 +215,8 @@ export interface ReminderStore {
   recordAttempt(reminder_id: string, now: number, expected_revision?: string): boolean;
   /** Pending only. */
   markDelivered(reminder_id: string, now: number, delivered_to: readonly string[]): boolean;
-  /** Drops delivered and cancelled reminders that finished before `before`. */
+  markSkipped(reminder_id: string, now: number, expected_revision: string, reason: ReminderSkipReason, at?: number): boolean;
+  /** Drops terminal reminders that finished before `before`. */
   prune(before: number): number;
   /** Whether a D-193 task was moved here already (D-324 §6). */
   hasFromTask(task_id: string): boolean;
@@ -200,6 +240,12 @@ interface Row {
   clock_ask_id: string | null;
   record_ref_json: string | null;
   mail_ref_json: string | null;
+  event_anchor_json: string | null;
+  event_issue: string | null;
+  task_deadline_lead_minutes: number | null;
+  task_deadline_issue: string | null;
+  only_if_task_open: number | null;
+  skip_reason: string | null;
   state: string;
   created_at: number;
   updated_at: number;
@@ -223,30 +269,47 @@ const recordReference = (raw: string | null): ReminderRecordReference | undefine
 const mailReference = (raw: string | null): ReminderMailReference | undefined => {
   try { return raw ? readReminderMailReference(JSON.parse(raw)) : undefined; } catch { return; }
 };
-const toReminder = (row: Row): Reminder => ({
-  ...(recordReference(row.record_ref_json) ? { record_ref: recordReference(row.record_ref_json)! } : {}),
-  ...(mailReference(row.mail_ref_json) ? { mail_ref: mailReference(row.mail_ref_json)! } : {}),
-  reminder_id: row.reminder_id,
-  text: row.text,
-  at: row.at,
-  time_zone: row.time_zone,
-  origin: {
-    ...(row.origin_channel !== null ? { channel: row.origin_channel } : {}),
-    ...(row.origin_vendor !== null ? { vendor: row.origin_vendor } : {}),
-    ...(row.origin_recipe_id !== null ? { recipe_id: row.origin_recipe_id } : {}),
-  },
-  ...(row.clock_occurrence_id && row.clock_point_key && row.clock_ask_id ? { clock: {
-    occurrence_id: row.clock_occurrence_id, point_key: row.clock_point_key, ask_id: row.clock_ask_id,
-  } } : {}),
-  // A row this server wrote holds one of the three; anything else reads as
-  // cancelled, which is never sent.
-  state: isReminderState(row.state) ? row.state : 'cancelled',
-  created_at: row.created_at,
-  updated_at: row.updated_at,
-  delivered_at: row.delivered_at,
-  delivered_to: readDeliveredTo(row.delivered_to),
-  attempts: row.attempts,
-});
+const eventAnchor = (raw: string | null): ReminderEventAnchor | undefined => {
+  try { return raw ? readReminderEventAnchor(JSON.parse(raw)) : undefined; } catch { return; }
+};
+const toReminder = (row: Row): Reminder => {
+  const anchor = eventAnchor(row.event_anchor_json);
+  const record = recordReference(row.record_ref_json);
+  const lead = row.task_deadline_lead_minutes;
+  const deadline = isReminderLeadMinutes(lead) && isLocalTaskReminderReference(record)
+    && row.only_if_task_open === 1 && row.event_anchor_json === null && row.mail_ref_json === null && row.clock_occurrence_id === null;
+  const deadlineIssue = REMINDER_TASK_DEADLINE_ISSUES.find(issue => issue === row.task_deadline_issue);
+  return {
+    ...(record ? { record_ref: record } : {}),
+    ...(mailReference(row.mail_ref_json) ? { mail_ref: mailReference(row.mail_ref_json)! } : {}),
+    ...(anchor ? { event_anchor: anchor } : {}),
+    ...(isReminderEventIssue(row.event_issue) ? { event_issue: row.event_issue } : {}),
+    ...(deadline ? { task_deadline_lead_minutes: lead } : {}),
+    ...(deadlineIssue ? { task_deadline_issue: deadlineIssue } : {}),
+    ...(row.only_if_task_open === 1 ? { only_if_task_open: true as const } : {}),
+    ...(row.skip_reason === 'task_completed' || row.skip_reason === 'task_unavailable' || row.skip_reason === 'project_hold_elapsed'
+      ? { skip_reason: row.skip_reason } : {}),
+    reminder_id: row.reminder_id,
+    text: row.text,
+    at: row.at,
+    time_zone: row.time_zone,
+    origin: {
+      ...(row.origin_channel !== null ? { channel: row.origin_channel } : {}),
+      ...(row.origin_vendor !== null ? { vendor: row.origin_vendor } : {}),
+      ...(row.origin_recipe_id !== null ? { recipe_id: row.origin_recipe_id } : {}),
+    },
+    ...(row.clock_occurrence_id && row.clock_point_key && row.clock_ask_id ? { clock: {
+      occurrence_id: row.clock_occurrence_id, point_key: row.clock_point_key, ask_id: row.clock_ask_id,
+    } } : {}),
+    state: isReminderState(row.state) && (row.event_anchor_json === null || anchor)
+      && (lead === null || deadline) ? row.state : 'cancelled',
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    delivered_at: row.delivered_at,
+    delivered_to: readDeliveredTo(row.delivered_to),
+    attempts: row.attempts,
+  };
+};
 
 export const createReminderStore = (db: Database.Database): ReminderStore => {
   ensureReminderSchema(db);
@@ -259,7 +322,7 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
     const values: Record<string, string | number> = {};
     if (input.record_ref) { clauses.push('record_ref_key = @record_key'); values.record_key = referenceKey(input.record_ref); }
     if (input.mail_ref) { clauses.push('mail_ref_key = @mail_key'); values.mail_key = mailKey(input.mail_ref); }
-    if (input.history_only) clauses.push("state IN ('delivered','cancelled')");
+    if (input.history_only) clauses.push("state IN ('delivered','cancelled','skipped')");
     if (state !== 'all') { clauses.push('state = @state'); values.state = state; }
     if (state !== 'pending') {
       clauses.push("(state = 'pending' OR COALESCE(delivered_at, updated_at) >= @history_since)");
@@ -286,11 +349,11 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
     INSERT INTO reminders (
       reminder_id, text, at, time_zone, origin_channel, origin_vendor, origin_recipe_id,
       state, created_at, updated_at, from_task_id
-      ,clock_occurrence_id,clock_point_key,clock_ask_id,record_ref_json,record_ref_key,mail_ref_json,mail_ref_key
+      ,clock_occurrence_id,clock_point_key,clock_ask_id,record_ref_json,record_ref_key,mail_ref_json,mail_ref_key,event_anchor_json,only_if_task_open,task_deadline_lead_minutes
     ) VALUES (
       @reminder_id, @text, @at, @time_zone, @origin_channel, @origin_vendor, @origin_recipe_id,
       'pending', @now, @now, @from_task_id
-      ,@clock_occurrence_id,@clock_point_key,@clock_ask_id,@record_ref_json,@record_ref_key,@mail_ref_json,@mail_ref_key
+      ,@clock_occurrence_id,@clock_point_key,@clock_ask_id,@record_ref_json,@record_ref_key,@mail_ref_json,@mail_ref_key,@event_anchor_json,@only_if_task_open,@task_deadline_lead_minutes
     )
   `);
   const getStmt = db.prepare(`SELECT * FROM reminders WHERE reminder_id = ?`);
@@ -303,7 +366,29 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
   `);
   const listDueStmt = db.prepare(`
     SELECT * FROM reminders WHERE state = 'pending' AND at <= ? AND clock_occurrence_id IS NULL
+      AND task_deadline_issue IS NULL
     ORDER BY COALESCE(last_attempt_at, 0) ASC, at ASC, reminder_id ASC LIMIT ?
+  `);
+  const pendingEventsStmt = db.prepare(`
+    SELECT * FROM reminders WHERE state = 'pending' AND event_anchor_json IS NOT NULL
+  `);
+  const changeEventStmt = db.prepare(`
+    UPDATE reminders SET text = @text, event_anchor_json = @anchor, event_issue = @issue,
+      state = @state, updated_at = @now,
+      attempts = CASE WHEN at <> @at THEN 0 ELSE attempts END,
+      last_attempt_at = CASE WHEN at <> @at THEN NULL WHEN @checked THEN @now ELSE last_attempt_at END,
+      at = @at
+    WHERE reminder_id = @id AND state = 'pending'
+  `);
+  const pendingTaskDeadlinesStmt = db.prepare(`
+    SELECT * FROM reminders WHERE state = 'pending' AND task_deadline_lead_minutes IS NOT NULL
+  `);
+  const changeTaskDeadlineStmt = db.prepare(`
+    UPDATE reminders SET text = @text, task_deadline_lead_minutes = @lead, task_deadline_issue = @issue,
+      attempts = CASE WHEN at <> @at THEN 0 ELSE attempts END,
+      last_attempt_at = CASE WHEN at <> @at THEN NULL ELSE last_attempt_at END,
+      at = @at, updated_at = @now
+    WHERE reminder_id = @id AND state = 'pending'
   `);
   const updateTextStmt = db.prepare(`
     UPDATE reminders SET text = ?, updated_at = ? WHERE reminder_id = ? AND state = 'pending'
@@ -313,7 +398,8 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
     WHERE reminder_id = ? AND state = 'pending'
   `);
   const cancelStmt = db.prepare(`
-    UPDATE reminders SET state = 'cancelled', updated_at = ? WHERE reminder_id = ? AND state = 'pending'
+    UPDATE reminders SET state = 'cancelled', event_issue = NULL, task_deadline_issue = NULL, updated_at = ?
+    WHERE reminder_id = ? AND state = 'pending'
   `);
   const attemptStmt = db.prepare(`
     UPDATE reminders SET attempts = attempts + 1, last_attempt_at = ?
@@ -321,6 +407,10 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
   `);
   const deliveredStmt = db.prepare(`
     UPDATE reminders SET state = 'delivered', delivered_at = ?, delivered_to = ?, updated_at = ?
+    WHERE reminder_id = ? AND state = 'pending'
+  `);
+  const skipStmt = db.prepare(`
+    UPDATE reminders SET state = 'skipped', skip_reason = ?, task_deadline_issue = NULL, updated_at = ?, at = COALESCE(?, at)
     WHERE reminder_id = ? AND state = 'pending'
   `);
   const pruneStmt = db.prepare(`
@@ -338,13 +428,19 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
     return row ? toReminder(row) : null;
   };
   const countPending = (): number => (countPendingStmt.get() as { n: number }).n;
-  const fingerprint = (input: { text: string; at: number; record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference }): string =>
-    createHash('sha256').update(JSON.stringify(input.mail_ref
+  const fingerprint = (input: ReminderCreationDetails): string =>
+    createHash('sha256').update(JSON.stringify(input.event_anchor
+      ? ['event', input.text, input.event_anchor.slug, input.event_anchor.source_id, input.event_anchor.record_id,
+        input.event_anchor.calendar_id, input.event_anchor.incarnation, input.event_anchor.lead_minutes]
+      : input.task_deadline_lead_minutes !== undefined && input.record_ref
+      ? ['task_deadline', input.text, referenceKey(input.record_ref), input.task_deadline_lead_minutes]
+      : input.mail_ref
       ? ['mail', input.text, input.at, input.mail_ref.slug, input.mail_ref.record_id, input.mail_ref.source_id, input.mail_ref.received_at, input.mail_ref.incarnation]
       : input.record_ref
-      ? [input.text, input.at, input.record_ref.kind, input.record_ref.id, input.record_ref.source_id, input.record_ref.source_record_id, input.record_ref.created_at]
+      ? [input.text, input.at, input.record_ref.kind, input.record_ref.id, input.record_ref.source_id, input.record_ref.source_record_id, input.record_ref.created_at,
+        ...(input.only_if_task_open ? ['only_if_task_open'] : [])]
       : [input.text, input.at])).digest('hex');
-  const findCreated = (creationId: string, input: { text: string; at: number; record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference }): Reminder | undefined => {
+  const findCreated = (creationId: string, input: ReminderCreationDetails): Reminder | undefined => {
     const receipt = db.prepare('SELECT reminder_id, fingerprint FROM reminder_creation_requests WHERE creation_id=?')
       .get(creationId) as { reminder_id: string; fingerprint: string } | undefined;
     if (!receipt) return undefined;
@@ -377,6 +473,9 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
       record_ref_key: input.record_ref ? referenceKey(input.record_ref) : null,
       mail_ref_json: input.mail_ref ? JSON.stringify(input.mail_ref) : null,
       mail_ref_key: input.mail_ref ? mailKey(input.mail_ref) : null,
+      event_anchor_json: input.event_anchor ? JSON.stringify(input.event_anchor) : null,
+      only_if_task_open: input.only_if_task_open ? 1 : null,
+      task_deadline_lead_minutes: input.task_deadline_lead_minutes ?? null,
     });
     if (input.creation_id) db.prepare('INSERT INTO reminder_creation_requests VALUES (?, ?, ?)')
       .run(input.creation_id, reminder_id, fingerprint(input));
@@ -387,11 +486,40 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
     (reminder_id: string, patch: { text?: string; at?: number }, now: number): Reminder | null => {
       const current = get(reminder_id);
       if (current === null || current.state !== 'pending') return null;
+      if ((current.event_anchor || current.task_deadline_lead_minutes) && patch.at !== undefined) return null;
       if (patch.text !== undefined) updateTextStmt.run(patch.text, now, reminder_id);
       if (patch.at !== undefined) updateAtStmt.run(patch.at, now, reminder_id);
       return get(reminder_id);
     },
   );
+
+  const updateEvent = db.transaction((before: Reminder, change: ReminderEventChange, now: number): Reminder | null => {
+    const current = get(before.reminder_id);
+    if (!current?.event_anchor || current.state !== 'pending'
+      || reminderRevision(current) !== reminderRevision(before)) return null;
+    const text = change.text ?? current.text;
+    if (current.at === change.at && current.event_issue === change.issue
+      && current.event_anchor.lead_minutes === change.lead_minutes && current.text === text && !change.checked) return current;
+    changeEventStmt.run({
+      id: current.reminder_id, now, at: change.at, text,
+      anchor: JSON.stringify({ ...current.event_anchor, lead_minutes: change.lead_minutes }),
+      issue: change.issue ?? null, checked: change.checked === true ? 1 : 0,
+      state: change.issue && change.issue !== 'unconfirmed' ? 'cancelled' : 'pending',
+    });
+    return get(current.reminder_id);
+  });
+
+  const updateTaskDeadline = db.transaction((before: Reminder, change: ReminderTaskDeadlineChange, now: number): Reminder | null => {
+    const current = get(before.reminder_id);
+    if (!current?.task_deadline_lead_minutes || current.state !== 'pending'
+      || reminderRevision(current) !== reminderRevision(before)) return null;
+    const text = change.text ?? current.text;
+    if (current.at === change.at && current.task_deadline_issue === change.issue
+      && current.task_deadline_lead_minutes === change.lead_minutes && current.text === text) return current;
+    changeTaskDeadlineStmt.run({ id: current.reminder_id, now, at: change.at, text,
+      lead: change.lead_minutes, issue: change.issue ?? null });
+    return get(current.reminder_id);
+  });
 
   const applyReviewed = db.transaction((input: ReviewedReminderChange, now: number): ReviewedReminderChangeResult => {
     const receipt = db.prepare('SELECT fingerprint FROM reminder_triage_receipts WHERE request_id=? AND reminder_id=?')
@@ -401,6 +529,7 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
       ...(receipt.fingerprint === input.fingerprint ? { replayed: true as const } : {}), reminder: current };
     if (!current || current.state !== 'pending' || current.clock || !input.expected_revision
       || reminderRevision(current) !== input.expected_revision) return { applied: false, reminder: current };
+    if (input.at !== undefined && (current.event_anchor || current.task_deadline_lead_minutes)) return { applied: false, reminder: current };
     if (input.at !== undefined) updateAtStmt.run(input.at, now, input.reminder_id);
     else cancelStmt.run(now, input.reminder_id);
     db.prepare('INSERT INTO reminder_triage_receipts VALUES (?, ?, ?)').run(input.request_id, input.reminder_id, input.fingerprint);
@@ -409,9 +538,15 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
 
   const recordAttempt = db.transaction((id: string, now: number, expected?: string): boolean => {
     const row = get(id);
-    if (expected !== undefined && (!row || reminderRevision(row) !== expected)) return false;
+    if (!row || row.state !== 'pending' || row.event_issue || row.task_deadline_issue
+      || expected !== undefined && reminderRevision(row) !== expected) return false;
     return attemptStmt.run(now, id).changes === 1;
   });
+  const markSkipped = db.transaction((id: string, now: number, expected: string, reason: ReminderSkipReason, at?: number): boolean => {
+    const row = get(id);
+    return !!row?.only_if_task_open && row.state === 'pending' && (row.at <= now || row.task_deadline_lead_minutes !== undefined)
+      && reminderRevision(row) === expected && skipStmt.run(reason, now, at ?? null, id).changes === 1;
+  }).immediate;
 
   return {
     applyReviewed: (input, now) => applyReviewed.immediate(input, now),
@@ -437,12 +572,17 @@ export const createReminderStore = (db: Database.Database): ReminderStore => {
     pageSearch: input => page(input),
     listHistory: (limit) => (listHistoryStmt.all(limit) as Row[]).map(toReminder),
     listDue: (now, limit) => (listDueStmt.all(now, limit) as Row[]).map(toReminder),
+    pendingEvents: () => (pendingEventsStmt.all() as Row[]).map(toReminder),
+    updateEvent: (reminder, change, now) => updateEvent.immediate(reminder, change, now),
+    pendingTaskDeadlines: () => (pendingTaskDeadlinesStmt.all() as Row[]).map(toReminder),
+    updateTaskDeadline: (reminder, change, now) => updateTaskDeadline.immediate(reminder, change, now),
     update: (reminder_id, patch, now) => update(reminder_id, patch, now),
     cancel: (reminder_id, now) =>
       cancelStmt.run(now, reminder_id).changes === 1 ? get(reminder_id) : null,
     recordAttempt: (reminder_id, now, expected) => recordAttempt.immediate(reminder_id, now, expected),
     markDelivered: (reminder_id, now, delivered_to) =>
       deliveredStmt.run(now, JSON.stringify([...delivered_to]), now, reminder_id).changes === 1,
+    markSkipped,
     prune: (before) => pruneStmt.run(before).changes,
     hasFromTask: (task_id) => fromTaskStmt.get(task_id) !== undefined,
     recordTaskMove: (task_id, outcome, now) => recordMoveStmt.run(task_id, outcome, now).changes === 1,

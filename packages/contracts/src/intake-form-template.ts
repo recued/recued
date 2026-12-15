@@ -136,6 +136,7 @@ export interface IntakeFormTemplateBody {
    *  `intakeFormConfigFromTemplate` accepts a per-endpoint override. */
   readonly form_definition: {
     readonly form_definition_id: string;
+    readonly request_type_field?: string;
     readonly fields: ReadonlyArray<IntakeFormConfigField>;
     readonly user_only_field_names?: ReadonlyArray<string>;
   };
@@ -419,6 +420,8 @@ export const intakeFormConfigFromTemplate = (
     form_definition: {
       form_definition_id: formDefinitionId,
       fields: template.form_definition.fields,
+      ...(template.form_definition.request_type_field !== undefined
+        ? { request_type_field: template.form_definition.request_type_field } : {}),
       ...(template.form_definition.user_only_field_names !== undefined
         ? { user_only_field_names: template.form_definition.user_only_field_names }
         : {}),

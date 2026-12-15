@@ -27,6 +27,7 @@ const setup = async (browser: Browser) => {
       try {
         if (method === 'chat.turn.withdraw') await delayRequest;
         const result = await fixture.rpc(method, args);
+        if (legacy && method === 'chat.sessions.list') delete (result as { read_only_send_available?: true }).read_only_send_available;
         if (legacy && method === 'chat.turns.list') for (const turn of (result as { turns: Array<Record<string, unknown>> }).turns) delete turn.withdraw_to_edit_available;
         if (method === 'chat.turn.withdraw') {
           await delayAck;
@@ -55,17 +56,25 @@ const send = async (page: Page, text: string) => {
   await expect(input(page)).toHaveValue('');
 };
 
-test('withdraws a quoted message across two browsers and sends the edited text at the queue tail', async ({ browser }) => {
+const selectReadOnly = async (page: Page) => {
+  await page.locator('[data-recued-chat-route-composer-more] > summary').click();
+  await page.getByRole('button', { name: 'Read only for this message', exact: true }).click();
+  await expect(page.locator('.chat-composer-read-only')).toHaveText('Read only');
+};
+
+test('withdraws a quoted message across two browsers and sends the read-only edit at the queue tail', async ({ browser }) => {
   const f = await setup(browser); const [a, b] = f.pages;
   try {
     await send(a, 'first');
     await b.locator('[data-chat-reply-action="question-2"]').click();
+    await selectReadOnly(b);
     await send(b, 'Original queued text');
     await send(a, 'next');
     const original = (await f.fixture.snapshot()).turns[1]!;
     await row(b, original.turn_id).getByRole('button', { name: 'Withdraw to edit', exact: true }).click();
     await expect(input(b)).toHaveValue('Original queued text'); await expect(input(b)).toBeFocused();
     await expect(b.locator('[data-chat-reply-draft="question-2"]')).toContainText('Second question');
+    await expect(b.locator('.chat-composer-read-only')).toHaveText('Read only');
     for (const page of f.pages) await expect(row(page, original.turn_id)).toHaveAttribute('data-chat-turn-status', 'withdrawn');
     await expect(a.locator('[data-chat-turn-status="running"] [data-chat-withdraw]')).toHaveCount(0);
     await send(b, 'Edited queued text');
@@ -74,9 +83,10 @@ test('withdraws a quoted message across two browsers and sends the edited text a
     await expect.poll(async () => (await f.fixture.snapshot()).turns.map(turn => turn.status))
       .toEqual(['completed', 'withdrawn', 'completed', 'completed']);
     for (const page of f.pages) await expect.poll(() => page.evaluate(() => (window as unknown as { queueTestHasInFlight(): boolean }).queueTestHasInFlight())).toBe(false);
-    expect(f.calls.filter(call => call.method === 'chat.send').at(-1)?.args.reply_to_message_id).toBe('question-2');
-    expect((await f.fixture.messages()).filter(message => message.role === 'user').map(message => message.content))
-      .toEqual(['first', 'next', 'Edited queued text']);
+    expect(f.calls.filter(call => call.method === 'chat.send_read_only').at(-1)?.args.reply_to_message_id).toBe('question-2');
+    const submitted = (await f.fixture.messages()).filter(message => message.role === 'user');
+    expect(submitted.map(message => message.content)).toEqual(['first', 'next', 'Edited queued text']);
+    expect(submitted.at(-1)?.read_only).toBe(true);
   } finally { await f.close(); }
 });
 
@@ -167,12 +177,43 @@ test('restores attachment-only input without uploading again and keeps it throug
   } finally { await f.close(); }
 });
 
-test('older queue servers omit withdrawal without breaking normal queue controls', async ({ browser }) => {
+test('read-only sending keeps the choice through retry and marks the retained question', async ({ browser }) => {
+  const f = await setup(browser); const [a, b] = f.pages;
+  const question = 'Check the customer thread and tell me what needs attention.';
+  try {
+    await b.setViewportSize({ width: 390, height: 650 });
+    await send(a, 'Hold the first turn');
+    await input(b).fill(question);
+    await selectReadOnly(b);
+    await send(b, question);
+    await expect(b.locator('.chat-composer-read-only')).toHaveCount(0);
+
+    const queued = (await f.fixture.snapshot()).turns.at(-1)!;
+    expect(queued).toMatchObject({ status: 'queued', read_only: true });
+    await row(b, queued.turn_id).getByRole('button', { name: 'Cancel queued message' }).click();
+    await expect.poll(async () => (await f.fixture.snapshot()).turns.at(-1)?.status).toBe('cancelled');
+    f.fixture.release();
+    await b.getByRole('button', { name: 'Try again', exact: true }).click();
+
+    const questionRow = b.locator('article[data-role="user"]').filter({ hasText: question });
+    await expect(questionRow.locator('.chat-message-role')).toContainText('Read only');
+    await b.reload();
+    await expect(questionRow.locator('.chat-message-role')).toContainText('Read only');
+
+    await send(b, 'Thanks. I will review that.');
+    const methods = f.calls.filter(call => call.method === 'chat.send' || call.method === 'chat.send_read_only'
+      || call.method === 'chat.turn.retry').map(call => call.method);
+    expect(methods).toEqual(['chat.send', 'chat.send_read_only', 'chat.turn.retry', 'chat.send']);
+  } finally { await f.close(); }
+});
+
+test('older queue servers retain normal sends and omit unsupported actions', async ({ browser }) => {
   const f = await setup(browser); const [a] = f.pages;
   try {
     f.legacy(); await send(a, 'first'); await send(a, 'queued');
     await a.reload(); await expect(a.locator('body')).toHaveAttribute('data-ready', 'true');
     await expect(a.getByRole('button', { name: 'Cancel queued message', exact: true })).toBeVisible();
     await expect(a.locator('[data-chat-withdraw]')).toHaveCount(0);
+    await expect(a.locator('[data-recued-chat-route-composer-action="read-only"]')).toHaveCount(0);
   } finally { await f.close(); }
 });

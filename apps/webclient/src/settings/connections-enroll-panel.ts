@@ -209,6 +209,7 @@ import {
   type ConnectionSetupGuideRequest,
   type ConnectionSetupGuideResult,
   type ConnectionOAuthCredentialFieldKey,
+  type McpPackStatusView,
   mcpPackReviewView,
 } from '@recued/ui-shared';
 import {
@@ -387,10 +388,16 @@ export type ConnectionsMcpPackPreviewCaller = (args: {
 }) => Promise<{
   pack_slug: string;
   rows: McpPackReviewRow[];
+  changes?: import('@recued/contracts').McpPackChangeReview;
   /** D-294 — for a pack already installed, what it holds now: where a re-review starts. */
   current_access?: InstallAccessTier;
   current_audience?: InstallAudienceSelection;
 }>;
+
+export type ConnectionsMcpPackStatusCaller = (args: {
+  name: string;
+  kind: 'mcp';
+}) => Promise<McpPackStatusView>;
 
 /** D-225 Slice 2 — `collection.connection.mcpPackCommit` caller. `reviewed_ops`
  *  is the TOCTOU guard: the server refuses if its tools changed while the owner
@@ -665,6 +672,7 @@ export interface MountConnectionsEnrollPanelOptions {
    *  at all, which beats a button that fails. */
   runMcpPackPreview?: ConnectionsMcpPackPreviewCaller;
   runMcpPackCommit?: ConnectionsMcpPackCommitCaller;
+  runMcpPackStatus?: ConnectionsMcpPackStatusCaller;
   /** D-192 M4c-UI — messenger trigger read + merge-write. Present → the
    *  slack/telegram "Message triggers" editor pre-populates (on edit) and
    *  saves alongside the connection. Absent → the editor renders but triggers
@@ -2037,8 +2045,37 @@ export const mountConnectionsEnrollPanel = (
     if (slot !== null && grids !== null) slot.appendChild(grids);
   };
 
+  let mcpPackStatusSignature: string | undefined;
+  let mcpPackStatusGeneration = 0;
+  const refreshMcpPackStatuses = (): void => {
+    const statusCaller = opts.runMcpPackStatus;
+    if (!statusCaller || !opts.runMcpPackPreview) return;
+    const rows = state.connections.filter(row => row.kind === 'mcp');
+    const signature = JSON.stringify(rows.map(({ name, updated_at, health }) => [
+      name, updated_at, (health as ConnectionHealth | undefined)?.last_probed_at,
+    ]));
+    if (mcpPackStatusSignature === signature) return;
+    mcpPackStatusSignature = signature;
+    const generation = ++mcpPackStatusGeneration;
+    if (rows.length === 0) {
+      state.mcpPackStatus = undefined;
+      return;
+    }
+    const results = Promise.allSettled(rows.map(async ({ name }) => [
+      connectionRowKey('mcp', name), await statusCaller({ name, kind: 'mcp' }),
+    ] as const));
+    void results.then(settled => {
+      if (disposed || mcpPackStatusGeneration !== generation) return;
+      state.mcpPackStatus = Object.fromEntries(
+        settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : []),
+      );
+      render();
+    });
+  };
+
   const render = (): void => {
     if (disposed) return;
+    refreshMcpPackStatuses();
     const previousRows = inventoryRows();
     const previousDetail = inventoryDetail();
     if (previousRows) inventoryRowsScroll = readListScroll(previousRows);
@@ -2054,7 +2091,7 @@ export const mountConnectionsEnrollPanel = (
     const ownControl = activeControl && host.contains(activeControl)
       && (activeControl.dataset?.action || activeControl.dataset?.connField || activeControl.dataset?.connInventoryFilter
         || activeControl.hasAttribute?.('data-connection-dialog-heading') || activeControl.hasAttribute?.('data-manage-authentication-heading')
-        || activeControl.hasAttribute?.('data-connection-detail-heading'));
+        || activeControl.hasAttribute?.('data-connection-detail-heading') || activeControl.hasAttribute?.('data-mcp-pack-review-heading'));
     if (ownControl) pendingControlFocus = { ...activeControl.dataset };
     else if (activeControl && !['BODY', 'MAIN'].includes(activeControl.tagName)) pendingControlFocus = undefined;
     if (renderedDialogStage === 'closed' && ownControl && activeControl.dataset.action) returnControlFocus = { ...activeControl.dataset };
@@ -2135,7 +2172,7 @@ export const mountConnectionsEnrollPanel = (
       host.querySelector(SUBMIT_SELECTOR)?.setAttribute('disabled', '');
     }
     const restore = (dataset: Record<string, string | undefined> | undefined) => dataset
-      ? [...host.querySelectorAll?.<HTMLElement>('[data-action],[data-conn-field],[data-conn-inventory-filter],[data-connection-dialog-heading],[data-manage-authentication-heading],[data-connection-detail-heading]') ?? []]
+      ? [...host.querySelectorAll?.<HTMLElement>('[data-action],[data-conn-field],[data-conn-inventory-filter],[data-connection-dialog-heading],[data-manage-authentication-heading],[data-connection-detail-heading],[data-mcp-pack-review-heading]') ?? []]
         .find(node => Object.entries(dataset).every(([key, value]) => node.dataset[key] === value) && !node.hasAttribute('disabled')) : undefined;
     if (stageChanged) {
       if (state.dialog.stage !== 'closed') { const heading = host.querySelector<HTMLElement>('[data-connection-dialog-heading]'); heading?.focus(); heading?.scrollIntoView?.({ block: 'nearest' }); }
@@ -7658,19 +7695,23 @@ export const mountConnectionsEnrollPanel = (
   const openMcpPackReview = async (name: string): Promise<void> => {
     if (disposed || !opts.runMcpPackPreview) return;
     resetMcpPackGrantSelection();
-    state.mcpPackReview = {
-      connection: { kind: 'mcp', name },
+    const loadingReview = {
+      connection: { kind: 'mcp' as const, name },
       loading: true,
       error: null,
       pack_slug: null,
       view: null,
       saving: false,
     };
+    state.mcpPackReview = loadingReview;
     render();
+    const heading = host.querySelector<HTMLElement>('[data-mcp-pack-review-heading]');
+    heading?.focus();
+    heading?.scrollIntoView?.({ block: 'nearest' });
     try {
       const preview = await opts.runMcpPackPreview({ name, kind: 'mcp' });
       const { pack_slug, rows } = preview;
-      if (disposed || state.mcpPackReview?.connection.name !== name) return;
+      if (disposed || state.mcpPackReview !== loadingReview) return;
       mcpPackGrantModel = installGrantModelFromMcpReviewRows(rows);
       // ⛔ D-294 — a RE-review starts where the owner left the pack. It started at a first
       // install's answers (Read, only you) and Save committed them as a choice, which
@@ -7686,9 +7727,10 @@ export const mountConnectionsEnrollPanel = (
         loading: false,
         pack_slug,
         view: mcpPackReviewView(rows),
+        ...(preview.changes !== undefined ? { changes: preview.changes } : {}),
       };
     } catch (err) {
-      if (disposed || state.mcpPackReview?.connection.name !== name) return;
+      if (disposed || state.mcpPackReview !== loadingReview) return;
       // ⛔ Surfaced, never swallowed into an empty list: zero rows reads as
       // "this server has no tools", and an owner could Save that believing
       // they had reviewed something.
@@ -7698,6 +7740,7 @@ export const mountConnectionsEnrollPanel = (
         error: errMessage(err),
       };
     }
+    mcpPackStatusSignature = undefined;
     render();
   };
 
@@ -7736,6 +7779,7 @@ export const mountConnectionsEnrollPanel = (
         // Best-effort: the install SUCCEEDED, and failing the whole action over
         // a refresh would tell the owner the opposite of what happened.
       }
+      mcpPackStatusSignature = undefined;
       render();
     } catch (err) {
       if (disposed || state.mcpPackReview === null) return;

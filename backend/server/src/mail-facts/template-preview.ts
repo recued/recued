@@ -44,7 +44,6 @@ import { runStandardsPass, type MailFactEnvelope } from './standards-pass.js';
 import { readStoredEmail, storedCopyEmail, type StoredEmailDeps } from './stored-email.js';
 import { sentByRecued } from './own-mail.js';
 
-const DAY_MS = 86_400_000;
 /** At most this many stored emails are walked for one preview. */
 export const PREVIEW_SCAN_CAP = 2_000;
 const PAGE = 200;
@@ -61,8 +60,6 @@ export class MailPreviewSecurityNotice extends Error {
 export interface TemplatePreviewDeps extends StoredEmailDeps {
   /** Every mailbox. */
   readonly mailboxes: () => readonly MailCollection[];
-  /** The days a mailbox keeps mail (§5.3); `null` when unknown. */
-  readonly retentionDays?: (slug: string) => number | null;
   /** The standards types the owner switched off (ruling 10). */
   readonly standardsOff: () => ReadonlySet<string>;
 }
@@ -80,21 +77,14 @@ const hotString = (record: CollectionRecord, key: string): string => {
 const ingestSkips = (record: CollectionRecord, isOwnSend: TemplatePreviewDeps['isOwnSend']): boolean =>
   record.hot_fields.direction === 'draft' || sentByRecued(record.hot_fields.reconciliation_id, isOwnSend);
 
-export const summaryOf = (
-  deps: Pick<TemplatePreviewDeps, 'retentionDays'>,
-  slug: string,
-  record: CollectionRecord,
-): MailFactEmailSummary => {
-  const days = deps.retentionDays?.(slug) ?? null;
-  return {
-    slug,
-    record_id: record.record_id,
-    from: hotString(record, 'from'),
-    subject: hotString(record, 'subject'),
-    at: record.received_at,
-    ...(days !== null && days > 0 ? { goes_at: record.received_at + days * DAY_MS } : {}),
-  };
-};
+/** D-413 slice 4 — no "goes" date: since D-403 an email stays until its owner purges it, so nothing knows when it goes. */
+export const summaryOf = (slug: string, record: CollectionRecord): MailFactEmailSummary => ({
+  slug,
+  record_id: record.record_id,
+  from: hotString(record, 'from'),
+  subject: hotString(record, 'subject'),
+  at: record.received_at,
+});
 
 /** `Name <address>`, or a bare address. */
 export const parseSampleSender = (from: string): { readonly address: string; readonly name: string } => {
@@ -237,7 +227,7 @@ export const previewTemplate = async (
     if (stored !== null) {
       sourceResult = previewOne(
         deps, definition, spec, stored.email, stored.envelope, stored.read,
-        summaryOf(deps, source.email.slug, stored.record),
+        summaryOf(source.email.slug, stored.record),
       );
     }
   }
@@ -265,7 +255,7 @@ export const previewTemplate = async (
     if (stored === null || looksLikeSecurityNotice(stored.email)) continue;
     const result = previewOne(
       deps, definition, spec, stored.email, stored.envelope, stored.read,
-      summaryOf(deps, walker.mailbox.slug, stored.record),
+      summaryOf(walker.mailbox.slug, stored.record),
     );
     if (result.outcome === 'no_match') continue;
     recent.push(result);

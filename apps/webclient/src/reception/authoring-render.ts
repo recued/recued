@@ -76,7 +76,7 @@ import {
   select,
 } from '@recued/ui-shared/primitives';
 
-import type { ReceptionEndpointKind } from '@recued/contracts';
+import type { OutlookBookingCalendarOption, ReceptionEndpointKind } from '@recued/contracts';
 // D-210 WS3 — the field-builder's type select DERIVES from this closed list.
 import { INTAKE_FORM_VISITOR_FIELD_TYPES, intakeFormChoiceText } from '@recued/contracts';
 
@@ -84,7 +84,7 @@ import {
   RECEPTION_KIND_COPY,
   isReceptionEndpointKindAvailable,
 } from './spine.js';
-import { INTAKE_FORM_FIELD_TYPE_COPY } from './authoring.js';
+import { INTAKE_FORM_FIELD_TYPE_COPY, buildOutlookBookingCalendarField } from './authoring.js';
 import { renderViewAsVisitorView } from './page-render.js';
 import type { ViewAsVisitorModel } from './view-as-visitor.js';
 import { RECEPTION_AUTHORING_WORKSPACE_STYLES } from './authoring-workspace-styles.js';
@@ -209,7 +209,7 @@ const fieldChrome = (args: {
   labelHtml: `<span class="reception-form-label">${e(args.label)}${
     args.required ? '<span class="reception-form-req" aria-hidden="true"> *</span>' : ''
   }</span>`,
-  helpHtml: `<p class="reception-form-help">${e(args.help)}</p>`,
+  helpHtml: args.help ? `<p class="reception-form-help">${e(args.help)}</p>` : '',
 });
 
 // ════════════════════════════════════════════════════════════════
@@ -685,6 +685,7 @@ const renderIntakeFieldCells = (
   key: string,
   row: IntakeFormFieldRow,
   index: number,
+  chooser?: IntakeFormFieldRow,
 ): string =>
   repeaterTextCell({
     repeaterKey: key,
@@ -722,7 +723,19 @@ const renderIntakeFieldCells = (
     label: 'The choices, separated by commas. Only for a Choice box',
     // As visitors read them: a template's "Under 10k", not its stored `under_10k`.
     value: row.values.map((value) => intakeFormChoiceText(row, value)).join(', '),
-  });
+  }) + (chooser && chooser.name !== row.name ? repeaterSelectCell({
+    repeaterKey: key,
+    rowIndex: index,
+    rowField: 'show_for_request_type',
+    label: 'Show for request type',
+    value: row.show_for_request_type ?? '',
+    options: [
+      { value: '', label: 'Every request type' },
+      ...chooser.values.map(value => ({ value, label: intakeFormChoiceText(chooser, value) })),
+      ...(row.show_for_request_type && !chooser.values.includes(row.show_for_request_type)
+        ? [{ value: row.show_for_request_type, label: `${row.show_for_request_type} (unavailable)` }] : []),
+    ],
+  }) : '');
 
 /** § A.5.5 — `approval_link.options` row: id, label, description. */
 const renderApprovalOptionCells = (
@@ -807,8 +820,9 @@ const renderReceptionPageBody = (m: ReceptionPageFormModel): string =>
     formSection('Inbox notifications', [renderSelectField(m.inbox_fanout_mode)]),
   ].join('');
 
-const renderSchedulingLinkBody = (m: SchedulingLinkFormModel): string =>
-  [
+const renderSchedulingLinkBody = (m: SchedulingLinkFormModel, feedback: AuthoringFeedback): string => {
+  const outlook = buildOutlookBookingCalendarField(feedback.outlookBookingCalendars, m.outlook_calendar);
+  return [
     formSection('Basics', [
       renderTextField(m.display_name),
       renderTextField(m.instructions),
@@ -820,6 +834,9 @@ const renderSchedulingLinkBody = (m: SchedulingLinkFormModel): string =>
       renderRepeaterField(m.explicit_windows, (row, i) =>
         renderExplicitWindowCells(m.explicit_windows.key, row, i),
       ),
+      ...(feedback.localCalendarBookingSupported ? [renderToggleField(m.check_local_calendar)] : []),
+      ...(feedback.oneBookingAtATimeSupported ? [renderToggleField(m.one_booking_at_a_time)] : []),
+      ...(outlook ? [renderSelectField(outlook)] : []),
     ]),
     formSection(
       'Visitor fields',
@@ -834,14 +851,10 @@ const renderSchedulingLinkBody = (m: SchedulingLinkFormModel): string =>
       renderTextField(m.notify_visitor_sender),
     ]),
   ].join('');
+};
 
 const renderIntakeFormBody = (m: IntakeFormFormModel): string => {
-  // D-210 A.8 slice 2b step 3 — was `value === ''` (the retired log-only
-  // sentinel). The controls it hides are the entity-projection knobs, and those
-  // are ignored for `form_response` for the same reason they were ignored for
-  // "no destination": the answers ARE the record, so there is no projection to
-  // configure. Re-pointed rather than deleted.
-  const answersAreTheRecord = m.target_kind.value === 'form_response';
+  const chooser = m.fields.rows.find(row => row.name === m.request_type_field?.value);
   const answersAreTheRecordHint = `<p class="reception-form-help">
     Every submitted answer and the frozen form definition are kept as the response record itself.
     Nothing else is created — you work the responses directly.
@@ -851,13 +864,15 @@ const renderIntakeFormBody = (m: IntakeFormFormModel): string => {
       renderTextField(m.display_name),
       renderTextField(m.instructions),
       renderTextField(m.success_message),
+      renderToggleField(m.allow_additional_details),
       renderTextField(m.submit_button_label),
       renderTextField(m.template_ref),
       renderTextField(m.form_definition_id),
     ]),
     formSection('Form fields', [
+      ...(m.request_type_field ? [renderSelectField(m.request_type_field)] : []),
       renderRepeaterField(m.fields, (row, i) =>
-        renderIntakeFieldCells(m.fields.key, row, i),
+        renderIntakeFieldCells(m.fields.key, row, i, chooser),
       ),
       // D-220 Slice B (follow-up) — owner-only field names, editable at last.
       renderRepeaterField(m.user_only_field_names, (row, i) =>
@@ -871,7 +886,13 @@ const renderIntakeFormBody = (m: IntakeFormFormModel): string => {
     ]),
     formSection('What happens when someone sends it', [
       renderSelectField(m.target_kind),
-      ...(answersAreTheRecord ? [answersAreTheRecordHint] : []),
+      ...(m.request_type_targets.length > 0 ? [
+        `<fieldset class="reception-form-request-type-destinations">
+          <legend>Destinations by request type</legend>
+          ${m.request_type_targets.map(renderSelectField).join('')}
+        </fieldset>`,
+      ] : []),
+      ...(!m.has_entity_destination ? [answersAreTheRecordHint] : []),
       // D-210 WS3 — the calendar mapping. An intake's fields are role-agnostic,
       // so without these controls a `calendar` destination could be selected
       // and never configured. Only the end control matching the chosen mode is
@@ -911,12 +932,12 @@ const renderIntakeFormBody = (m: IntakeFormFormModel): string => {
   </p>`,
           ]
         : []),
-      ...(answersAreTheRecord
-        ? []
-        : [
+      ...(m.has_entity_destination
+        ? [
             renderMultiSelectField(m.fields_to_include_in_target),
             renderMultiSelectField(m.fields_to_attach_as_metadata),
-          ]),
+          ]
+        : []),
     ]),
     formSection('Anti-spam', [
       renderMultiSelectField(m.honeypot_fields),
@@ -1053,12 +1074,12 @@ const renderStatusLinkBody = (m: StatusLinkFormModel): string =>
 /** Resolve the per-kind body + the `is_new` flag from the view. The
  *  switch is exhaustive over the six `ReceptionEndpointKind`s — tsc
  *  enforces it through the discriminated `AuthoringFormView`. */
-const renderFormBody = (view: AuthoringFormView): { body: string; isNew: boolean } => {
+const renderFormBody = (view: AuthoringFormView, feedback: AuthoringFeedback): { body: string; isNew: boolean } => {
   switch (view.kind) {
     case 'reception_page':
       return { body: renderReceptionPageBody(view.model), isNew: view.model.is_new };
     case 'scheduling_link':
-      return { body: renderSchedulingLinkBody(view.model), isNew: view.model.is_new };
+      return { body: renderSchedulingLinkBody(view.model, feedback), isNew: view.model.is_new };
     case 'intake_form':
       return { body: renderIntakeFormBody(view.model), isNew: view.model.is_new };
     case 'drop_link':
@@ -1076,6 +1097,9 @@ const renderFormBody = (view: AuthoringFormView): { body: string; isNew: boolean
  *  binds value edits to; every discrete button carries a typed
  *  `data-action`. */
 export interface AuthoringFeedback {
+  localCalendarBookingSupported?: boolean;
+  oneBookingAtATimeSupported?: boolean;
+  outlookBookingCalendars?: readonly OutlookBookingCalendarOption[];
   busy?: 'preview' | 'save' | null;
   error?: string | null;
   preview?: ViewAsVisitorModel | null;
@@ -1084,7 +1108,7 @@ export interface AuthoringFeedback {
 }
 
 export const renderAuthoringForm = (view: AuthoringFormView, feedback: AuthoringFeedback = {}): string => {
-  const { body, isNew } = renderFormBody(view);
+  const { body, isNew } = renderFormBody(view, feedback);
   return `
     <div class="reception-form" ${dataAttrs({ kind: view.kind })} aria-busy="${Boolean(feedback.busy)}">
       ${renderFormHeader(view.kind, isNew)}
@@ -1175,6 +1199,20 @@ export const RECEPTION_AUTHORING_STYLES = `
   margin: 0;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--border);
+}
+.reception-form-request-type-destinations {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.reception-form-request-type-destinations legend {
+  color: var(--fg-muted);
+  font-size: 12px;
+  padding-inline: 4px;
 }
 .reception-form-field {
   display: flex;

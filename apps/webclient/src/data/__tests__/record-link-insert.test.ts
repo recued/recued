@@ -3,9 +3,11 @@ import { expect, it, vi } from 'vitest';
 import type { ContactRecord, CollectionSearchGroup, WorkEntitySearchRpcResponse } from '@recued/contracts';
 import { createRecordLinkInsert, insertRecordLinkText, searchRecordLinks, type LinkKind, type LinkOption, type LinkPage } from '../record-link-insert.js';
 import { serializeSourceRecordAddress, serializeShellRoute } from '../../shell/route.js';
+import { noteProcedureHref } from '../note-procedure-route.js';
 
 const row = (kind: LinkKind = 'task', id = 'one'): LinkOption => ({ key: JSON.stringify([kind, id]), title: kind + ' ' + id, detail: 'Recued',
   target: kind === 'mail' || kind === 'calendar' ? { tab: kind, collectionSlug: 'work', recordId: id, hash: serializeSourceRecordAddress({ tab: kind, collectionSlug: 'work', recordId: id }) }
+    : kind === 'procedure' ? { tab: kind, id, approval_id: 'approval-' + id, hash: noteProcedureHref(id, 'approval-' + id) }
     : { tab: kind, id, hash: serializeShellRoute('data', kind, id) } });
 const page = (kind: LinkKind = 'task', id = 'one'): LinkPage => ({ options: [row(kind, id)], more: false });
 const workPage = (kind: 'task' | 'note' | 'commitment', patch = {}): WorkEntitySearchRpcResponse => ({ groups: [{ kind, offset: 0, more: false,

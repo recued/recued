@@ -1069,8 +1069,13 @@ interface DelegatedEventTarget {
 const PAIR_CODE_INPUT_STYLES_MARKER = 'data-recued-pair-code-input-styles';
 
 export const PAIR_CODE_INPUT_STYLES = `
+.webclient-boot-splash:has(.pair-code-input-form) {
+  justify-content: flex-start;
+  box-sizing: border-box;
+  padding-block: clamp(14px, 3vh, 32px);
+}
 .pair-code-input-form {
-  width: min(420px, calc(100vw - 32px));
+  width: min(32rem, calc(100vw - 32px));
   margin: 0 auto;
   text-align: left;
 }
@@ -1079,7 +1084,7 @@ export const PAIR_CODE_INPUT_STYLES = `
 }
 .pair-code-input-title {
   margin: 0 0 8px;
-  font-size: 18px;
+  font-size: 22px;
   font-weight: 650;
   color: var(--fg);
 }
@@ -1089,6 +1094,23 @@ export const PAIR_CODE_INPUT_STYLES = `
   font-size: 13px;
   line-height: 1.45;
 }
+.pair-code-input-server,
+.pair-code-input-key {
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.pair-code-input-key { margin-top: 12px; }
+.pair-code-input-section-title {
+  margin: 0 0 10px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--fg);
+}
+.pair-code-input-form .form-row:last-child { margin-bottom: 0; }
 .pair-code-input-help code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   background: var(--surface-sunk);
@@ -1275,6 +1297,7 @@ export const PAIR_CODE_INPUT_STYLES = `
   color: var(--fg-muted);
   min-height: 1em;
 }
+.pair-code-input-status:empty { min-height: 0; margin: 0; }
 .pair-code-input-requirement {
   margin: 0 0 8px;
   color: var(--fg-muted);
@@ -1534,6 +1557,12 @@ export const PAIR_CODE_INPUT_STYLES = `
   opacity: 0.55;
   cursor: default;
 }
+.pair-code-input-actions button:focus-visible,
+.pair-code-input-secondary-btn:focus-visible,
+.pair-code-input-linkbtn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .pair-code-input-actions .pair-code-input-restart-after-interruption {
   min-height: 44px;
   margin-top: 9px;
@@ -1549,13 +1578,16 @@ export const PAIR_CODE_INPUT_STYLES = `
   text-align: center;
 }
 .pair-code-input-mode {
-  display: flex;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 6px;
-  margin-bottom: 12px;
+  max-width: 34rem;
+  margin-bottom: 16px;
 }
 .pair-code-input-mode-btn {
-  flex: 1;
-  padding: 7px 10px;
+  min-height: 44px;
+  padding: 7px 6px;
   font: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -1613,7 +1645,14 @@ export const PAIR_CODE_INPUT_STYLES = `
   color: var(--fg);
 }
 .pair-code-input-restore-file {
+  display: grid;
+  gap: 4px;
   margin: 0 0 12px;
+}
+.pair-code-input-restore-file label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
 }
 .pair-code-input-restore-file input[type='file'] {
   width: 100%;
@@ -1622,6 +1661,17 @@ export const PAIR_CODE_INPUT_STYLES = `
   font-size: 12px;
   color: var(--fg);
 }
+.pair-code-input-restore-file input::file-selector-button {
+  margin-inline-end: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-sunk);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+.pair-code-input-restore-file input:disabled::file-selector-button { cursor: default; }
 .pair-code-input-restore-file-name {
   margin: 6px 0 0;
   font-size: 11px;
@@ -1644,7 +1694,34 @@ export const PAIR_CODE_INPUT_STYLES = `
   overflow: hidden;
   text-overflow: ellipsis;
 }
-@media (max-width: 520px) {
+@media (min-width: 1024px) and (hover: hover) and (pointer: fine) {
+  .pair-code-input-form--standard { width: min(64rem, calc(100vw - 48px)); }
+  .pair-code-input-form--standard .pair-code-input-workspace {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    grid-template-rows: auto auto auto minmax(0, 1fr);
+    grid-template-areas:
+      "server key"
+      "feedback key"
+      "actions key"
+      ". key";
+    align-items: start;
+    column-gap: 16px;
+  }
+  .pair-code-input-form--standard .pair-code-input-fields { display: contents; }
+  .pair-code-input-form--standard .pair-code-input-server { grid-area: server; }
+  .pair-code-input-form--standard .pair-code-input-key { grid-area: key; margin: 0; }
+  .pair-code-input-form--standard .pair-code-input-feedback { grid-area: feedback; min-width: 0; }
+  .pair-code-input-form--standard .pair-code-input-actions { grid-area: actions; }
+  .pair-code-input-form--standard .rx-recovery-words { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+@media (max-width: 520px), (pointer: coarse) {
+  .webclient-boot-splash:has(.pair-code-input-form--standard) { padding-block: 12px; }
+  .pair-code-input-form--standard .pair-code-input-mode { margin-bottom: 12px; }
+  .pair-code-input-form--standard :is(.pair-code-input-server, .pair-code-input-key) { padding: 10px 12px; }
+  .pair-code-input-form--standard .pair-code-input-server .pair-code-input-section-title { display: none; }
+  .pair-code-input-form--standard .pair-code-input-server .form-row:not(:last-child) { margin-bottom: 8px; }
+  .pair-code-input-form--standard .pair-code-input-key { margin-top: 8px; }
   .pair-code-input-form input,
   .pair-code-input-secondary-btn,
   .pair-code-input-linkbtn,
@@ -1652,6 +1729,28 @@ export const PAIR_CODE_INPUT_STYLES = `
   .pair-code-input-change-server {
     min-height: 44px;
   }
+  .pair-code-input-form input,
+  .pair-code-input-form .rx-recovery-words input { font-size: 16px; }
+  .pair-code-input-actions--pinned {
+    position: sticky;
+    inset-block-end: var(--pair-code-input-viewport-inset, 0px);
+    z-index: 1;
+    padding: 8px 10px max(8px, env(safe-area-inset-bottom));
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  .pair-code-input-actions--pinned .pair-code-input-requirement { margin-bottom: 5px; }
+  .pair-code-input-form:has(.pair-code-input-actions--pinned) {
+    /* Leave room to scroll the last word above the action when the keyboard is open. */
+    padding-block-end: var(--pair-code-input-viewport-inset, 0px);
+  }
+  .pair-code-input-form:has(.pair-code-input-actions--pinned) input {
+    scroll-margin-block-end: calc(7rem + var(--pair-code-input-viewport-inset, 0px));
+  }
+}
+@media (max-width: 440px) {
+  .pair-code-input-form .rx-recovery-words { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 340px) {
   .pair-code-input-recovery-triage-paths {
@@ -2332,6 +2431,8 @@ export const mountPairCodeInputHost = (
       restoreNotice: null,
       error: null,
     });
+    splashEl.querySelector?.<HTMLElement>(`[data-action="${MODE_TOGGLE_ACTION[mode]}"]`)
+      ?.focus?.({ preventScroll: true });
   };
 
   // ── Delegated `change` listener — the `<input type=file>` picker ──
@@ -3496,6 +3597,18 @@ export const mountPairCodeInputHost = (
     }
   };
 
+  const viewport = doc?.defaultView?.visualViewport;
+  const syncActionInset = (): void => {
+    if (!viewport) return;
+    // The keyboard can shrink the visual viewport while leaving the layout viewport intact.
+    const bottom = viewport.scale === 1
+      ? Math.max(0, doc.documentElement.clientHeight - viewport.height - viewport.offsetTop)
+      : 0;
+    splashEl.style?.setProperty('--pair-code-input-viewport-inset', `${Math.ceil(bottom)}px`);
+  };
+  viewport?.addEventListener('resize', syncActionInset);
+  viewport?.addEventListener('scroll', syncActionInset);
+  syncActionInset();
   render();
 
   return {
@@ -3546,6 +3659,9 @@ export const mountPairCodeInputHost = (
       splashEl.removeEventListener('change', onChange);
       splashEl.removeEventListener('click', onClick);
       splashEl.removeEventListener('submit', onSubmit);
+      viewport?.removeEventListener('resize', syncActionInset);
+      viewport?.removeEventListener('scroll', syncActionInset);
+      splashEl.style?.removeProperty('--pair-code-input-viewport-inset');
       splashEl.innerHTML = '';
     },
     submit: doSubmit,
@@ -3808,6 +3924,9 @@ const renderForm = (
     state.replacementServerStage === 'fresh_key';
   const replacementCodeAccepted =
     replacementRecoveryReady && state.pairingCode.trim().length === 0;
+  const standardLayout = !state.recoveryPaused && state.replacementServerStage === null && !showRecoveryCorrection;
+  const pinAction = standardLayout
+    && (state.recoveryMode !== 'generate' || state.generateStage === 'challenging' || state.finalizePending);
   // Keep the clicked primary in the tab order during potentially-perceptible
   // cross-tab lock contention. `aria-disabled` communicates the blocked state
   // while delegated submit guards still make repeat activation a no-op.
@@ -4302,7 +4421,7 @@ const renderForm = (
       : '';
 
   return `
-    <form id="${e(PAIR_CODE_INPUT_FORM_ID)}" class="pair-code-input-form" aria-labelledby="${e(PAIR_CODE_INPUT_TITLE_ID)}"${state.submitting || siblingSuccession ? ' aria-busy="true"' : ''} novalidate>
+    <form id="${e(PAIR_CODE_INPUT_FORM_ID)}" class="pair-code-input-form${standardLayout ? ' pair-code-input-form--standard' : ''}" aria-labelledby="${e(PAIR_CODE_INPUT_TITLE_ID)}"${state.submitting || siblingSuccession ? ' aria-busy="true"' : ''} novalidate>
       <h2 id="${e(PAIR_CODE_INPUT_TITLE_ID)}" class="pair-code-input-title">${state.recoveryPaused
         ? safeStopReentry
           ? 'Still paused'
@@ -4323,6 +4442,7 @@ const renderForm = (
       ${reauthNotice}
       ${interruptedNotice}
       ${secureResumeNotice}
+      ${!standardLayout || isRestore || state.reauthOnly || state.sameOriginResume ? `
       <p class="pair-code-input-help">
         ${state.recoveryPaused
           ? safeStopReentry
@@ -4345,107 +4465,112 @@ const renderForm = (
           : isRestore
             ? state.sameOriginResume
               ? "Put a Recued backup onto this server. Its address is ready. Check the pairing code, choose your backup file, then type the backup\'s 24-word recovery key."
-              : "Put a Recued backup onto a new server. Type the server\'s address and pairing code, choose your backup file, then type the backup\'s 24-word recovery key."
+              : 'Restore your Recued data onto a new server.'
             : state.reauthOnly
               ? reauthRecovery?.recoveryReentry === true
                 ? 'Start with the server address, then type your 24-word recovery key. Only add a pairing code if your server asks for one.'
                 : 'Enter your existing 24-word recovery key. If you need a fresh pairing code, run <code>recued pair</code> on your server.'
-              : state.sameOriginResume
-                ? "Finish pairing with the recovery key you already have. If this is a brand new server, make a new key instead."
-                : "Connect this browser to your Recued server. Type its address, then your recovery key. If this is a brand new server, make a new key instead."}
-      </p>
+              : 'The server address is set. Choose how you want to continue.'}
+      </p>` : ''}
       ${recoveryResumeNotice}
       ${recoveryMaterialHelp}
+      ${state.restoreOnly || state.reauthOnly ? '' : renderRecoveryModeToggle(state)}
 
-      <div class="pair-code-input-fields"${state.recoveryPaused || replacementServerReviewing ? ' hidden aria-hidden="true"' : ''}>
-      <div class="form-row"${state.replacementServerStage !== null && !replacementServerDetails ? ' hidden aria-hidden="true"' : ''}>
-        <label for="${e(PAIR_CODE_INPUT_SERVER_URL_ID)}">Server address${state.sameOriginResume
-          ? ' <span class="pair-code-input-optional">(this secure page)</span>'
-          : ''}</label>
-        <input id="${e(PAIR_CODE_INPUT_SERVER_URL_ID)}"
-          type="url"
-          data-${e(PAIR_CODE_INPUT_FIELD_NAME)}="server-url"
-          value="${e(state.recoveryPaused || (state.replacementServerStage !== null && !replacementServerDetails) ? '' : state.serverUrl)}"
-          placeholder="https://your-server.recued.net"
-          autocomplete="off"
-          ${reauthRecovery?.recoveryReentry === true
-            && state.serverUrl.trim().length === 0
-            && !editingDisabled
-            ? 'autofocus'
-            : ''}
-          ${state.sameOriginResume
-            ? `readonly${state.reauthOnly
-              ? ''
-              : ` aria-describedby="${PAIR_CODE_INPUT_SECURE_RESUME_NOTICE_ID}"`}`
-            : ''}
-          ${editingDisabled || (state.replacementServerStage !== null && !replacementServerDetails) ? 'disabled' : ''} />
-        <p class="field-hint pair-code-input-insecure-address" id="${PAIR_CODE_INPUT_INSECURE_ADDRESS_ID}"${
-          isCertainlyBlockedServerAddress(state.serverUrl, readPageProtocol()) ? '' : ' hidden'
-        }>This page is secure (https) and that server address is not, so this browser will refuse the connection. Open the webclient from the server itself — its own address, ending in /webclient/. Or give the server its own name and certificate.</p>
-        ${state.sameOriginResume
-          ? `<button type="button" class="pair-code-input-change-server" data-action="${PAIR_CODE_INPUT_CHANGE_SERVER_ACTION}" aria-describedby="${PAIR_CODE_INPUT_CHANGE_SERVER_NOTE_ID}" ${editingDisabled ? 'disabled' : ''}>Use a different server address</button>
-            <span id="${PAIR_CODE_INPUT_CHANGE_SERVER_NOTE_ID}" class="pair-code-input-change-server-note">Changing servers also clears any pairing code.</span>`
-          : ''}
-      </div>
+      <div class="pair-code-input-workspace">
+        <div class="pair-code-input-fields"${state.recoveryPaused || replacementServerReviewing ? ' hidden aria-hidden="true"' : ''}>
+          <section class="pair-code-input-server" aria-labelledby="webclient-pair-server-details-title"${state.replacementServerStage !== null && !replacementServerDetails ? ' hidden aria-hidden="true"' : ''}>
+            <h3 id="webclient-pair-server-details-title" class="pair-code-input-section-title">Server details</h3>
+            <div class="form-row">
+              <label for="${e(PAIR_CODE_INPUT_SERVER_URL_ID)}">Server address${state.sameOriginResume
+                ? ' <span class="pair-code-input-optional">(this secure page)</span>'
+                : ''}</label>
+              <input id="${e(PAIR_CODE_INPUT_SERVER_URL_ID)}"
+                type="url"
+                data-${e(PAIR_CODE_INPUT_FIELD_NAME)}="server-url"
+                value="${e(state.recoveryPaused || (state.replacementServerStage !== null && !replacementServerDetails) ? '' : state.serverUrl)}"
+                placeholder="https://your-server.recued.net"
+                autocomplete="off"
+                ${reauthRecovery?.recoveryReentry === true
+                  && state.serverUrl.trim().length === 0
+                  && !editingDisabled
+                  ? 'autofocus'
+                  : ''}
+                ${state.sameOriginResume
+                  ? `readonly${state.reauthOnly
+                    ? ''
+                    : ` aria-describedby="${PAIR_CODE_INPUT_SECURE_RESUME_NOTICE_ID}"`}`
+                  : ''}
+                ${editingDisabled || (state.replacementServerStage !== null && !replacementServerDetails) ? 'disabled' : ''} />
+              <p class="field-hint pair-code-input-insecure-address" id="${PAIR_CODE_INPUT_INSECURE_ADDRESS_ID}"${
+                isCertainlyBlockedServerAddress(state.serverUrl, readPageProtocol()) ? '' : ' hidden'
+              }>This page is secure (https) and that server address is not, so this browser will refuse the connection. Open the webclient from the server itself — its own address, ending in /webclient/. Or give the server its own name and certificate.</p>
+              ${state.sameOriginResume
+                ? `<button type="button" class="pair-code-input-change-server" data-action="${PAIR_CODE_INPUT_CHANGE_SERVER_ACTION}" aria-describedby="${PAIR_CODE_INPUT_CHANGE_SERVER_NOTE_ID}" ${editingDisabled ? 'disabled' : ''}>Use a different server address</button>
+                  <span id="${PAIR_CODE_INPUT_CHANGE_SERVER_NOTE_ID}" class="pair-code-input-change-server-note">Changing servers also clears any pairing code.</span>`
+                : ''}
+            </div>
 
-      <div class="form-row"${state.replacementServerStage !== null && !replacementServerDetails ? ' hidden aria-hidden="true"' : ''}>
-        <label for="${e(PAIR_CODE_INPUT_CODE_ID)}">
-          Pairing code ${isRestore
-            ? '<span class="pair-code-input-optional">(from your server’s terminal)</span>'
-            : replacementServerDetails
-              ? '<span class="pair-code-input-optional">(a new one from your server’s terminal)</span>'
-              : !state.reauthOnly && state.sameOriginResume && state.pairingCode.trim().length > 0
-                ? '<span class="pair-code-input-optional">(carried over)</span>'
-                : '<span class="pair-code-input-optional">(only the first time this server is paired)</span>'}
-        </label>
-        <input id="${e(PAIR_CODE_INPUT_CODE_ID)}"
-          type="text"
-          data-${e(PAIR_CODE_INPUT_FIELD_NAME)}="pairing-code"
-          value="${e(state.replacementServerStage !== null && !replacementServerDetails ? '' : state.pairingCode)}"
-          placeholder="From your server’s terminal"
-          autocomplete="off"
-          style="text-transform:uppercase; letter-spacing:0.15em; font-family:monospace"
-          ${editingDisabled || (state.replacementServerStage !== null && !replacementServerDetails) ? 'disabled' : ''} />
-      </div>
+            <div class="form-row">
+              <label for="${e(PAIR_CODE_INPUT_CODE_ID)}">
+                Pairing code ${isRestore
+                  ? '<span class="pair-code-input-optional">(from your server’s terminal)</span>'
+                  : replacementServerDetails
+                    ? '<span class="pair-code-input-optional">(a new one from your server’s terminal)</span>'
+                    : !state.reauthOnly && state.sameOriginResume && state.pairingCode.trim().length > 0
+                      ? '<span class="pair-code-input-optional">(carried over)</span>'
+                      : '<span class="pair-code-input-optional">(only the first time this server is paired)</span>'}
+              </label>
+              <input id="${e(PAIR_CODE_INPUT_CODE_ID)}"
+                type="text"
+                data-${e(PAIR_CODE_INPUT_FIELD_NAME)}="pairing-code"
+                value="${e(state.replacementServerStage !== null && !replacementServerDetails ? '' : state.pairingCode)}"
+                placeholder="Server terminal"
+                autocomplete="off"
+                style="text-transform:uppercase; letter-spacing:0.15em; font-family:monospace"
+                ${editingDisabled || (state.replacementServerStage !== null && !replacementServerDetails) ? 'disabled' : ''} />
+            </div>
+          </section>
 
-      <div class="form-row form-row-recovery"${state.replacementServerStage !== null && !replacementRecoveryReady ? ' hidden aria-hidden="true"' : ''}>
-        <label>${isRestore
-          ? "The backup\'s recovery key"
-          : replacementFreshKey
-            ? 'New recovery key for this server'
-            : state.replacementServerStage === 'existing_key'
-              ? 'This server\'s recovery key'
-              : 'Recovery key'}</label>
-        ${state.restoreOnly || state.reauthOnly
-          ? ''
-          : renderRecoveryModeToggle(state)}
-        <div class="pair-code-input-recovery">
-          ${state.replacementServerStage !== null && !replacementRecoveryReady ? '' : recoveryBody}
+          <section class="pair-code-input-key" aria-labelledby="webclient-pair-key-title"${state.replacementServerStage !== null && !replacementRecoveryReady ? ' hidden aria-hidden="true"' : ''}>
+            <h3 id="webclient-pair-key-title" class="pair-code-input-section-title">${isRestore
+              ? 'Backup and recovery key'
+              : replacementFreshKey
+                ? 'New recovery key for this server'
+                : state.replacementServerStage === 'existing_key'
+                  ? 'This server\'s recovery key'
+                  : state.recoveryMode === 'generate'
+                    ? 'New recovery key'
+                    : 'Recovery key'}</h3>
+            <div class="pair-code-input-recovery">
+              ${state.replacementServerStage !== null && !replacementRecoveryReady ? '' : recoveryBody}
+            </div>
+          </section>
         </div>
-      </div>
-      </div>
 
-      ${state.recoveryPaused ? '' : statusBlock}
-      ${recoveryCorrection}
-      ${recoveryStop}
-      ${replacementServerReview}
+        <div class="pair-code-input-feedback">
+          ${state.recoveryPaused ? '' : statusBlock}
+          ${recoveryCorrection}
+          ${recoveryStop}
+          ${replacementServerReview}
+        </div>
 
-      <div class="pair-code-input-actions"${state.recoveryPaused || replacementServerReviewing ? ' hidden aria-hidden="true"' : ''}>
-        <p id="${e(PAIR_CODE_INPUT_REQUIREMENT_ID)}" class="pair-code-input-requirement">${e(disabledReason ?? '')}</p>
-        <button id="${e(PAIR_CODE_INPUT_SUBMIT_ID)}"
-          type="button"
-          data-action="${e(PAIR_CODE_INPUT_SUBMIT_ACTION)}"
-          ${siblingTakeover || siblingSuccession || recoveryOwnerHere || recoveryOwnerElsewhere ? `aria-describedby="${PAIR_CODE_INPUT_INTERRUPTED_NOTICE_ID}"` : ''}
-          ${disabledReason ? `title="${e(disabledReason)}"` : ''}
-          ${focusableTakeoverProgress
-            ? 'aria-disabled="true"'
-            : disabled
-              ? 'disabled'
-              : ''}>${e(submitLabel)}</button>
-        ${state.finalizePending && !siblingSuccession && !recoveryOwnerElsewhere
-          ? `<button type="button" class="pair-code-input-restart-after-interruption" data-action="${PAIR_CODE_INPUT_RESTART_AFTER_INTERRUPTION_ACTION}" aria-describedby="${PAIR_CODE_INPUT_RESTART_NOTE_ID}" ${state.submitting ? 'disabled' : ''}>Pair again with the recovery key</button>
-            <p id="${PAIR_CODE_INPUT_RESTART_NOTE_ID}" class="pair-code-input-restart-note">Use this only if saving keeps failing. Recued will discard the in-memory response and clear the old one-time code.</p>`
-          : ''}
+        <div class="pair-code-input-actions${pinAction ? ' pair-code-input-actions--pinned' : ''}"${state.recoveryPaused || replacementServerReviewing ? ' hidden aria-hidden="true"' : ''}>
+          <p id="${e(PAIR_CODE_INPUT_REQUIREMENT_ID)}" class="pair-code-input-requirement">${e(disabledReason ?? '')}</p>
+          <button id="${e(PAIR_CODE_INPUT_SUBMIT_ID)}"
+            type="button"
+            data-action="${e(PAIR_CODE_INPUT_SUBMIT_ACTION)}"
+            ${siblingTakeover || siblingSuccession || recoveryOwnerHere || recoveryOwnerElsewhere ? `aria-describedby="${PAIR_CODE_INPUT_INTERRUPTED_NOTICE_ID}"` : ''}
+            ${disabledReason ? `title="${e(disabledReason)}"` : ''}
+            ${focusableTakeoverProgress
+              ? 'aria-disabled="true"'
+              : disabled
+                ? 'disabled'
+                : ''}>${e(submitLabel)}</button>
+          ${state.finalizePending && !siblingSuccession && !recoveryOwnerElsewhere
+            ? `<button type="button" class="pair-code-input-restart-after-interruption" data-action="${PAIR_CODE_INPUT_RESTART_AFTER_INTERRUPTION_ACTION}" aria-describedby="${PAIR_CODE_INPUT_RESTART_NOTE_ID}" ${state.submitting ? 'disabled' : ''}>Pair again with the recovery key</button>
+              <p id="${PAIR_CODE_INPUT_RESTART_NOTE_ID}" class="pair-code-input-restart-note">Use this only if saving keeps failing. Recued will discard the in-memory response and clear the old one-time code.</p>`
+            : ''}
+        </div>
       </div>
     </form>
   `;
@@ -4470,9 +4595,9 @@ const renderRecoveryModeToggle = (state: PairCodeInputState): string => {
       ${dis}>${e(label)}</button>`;
   };
   return `
-    <div class="pair-code-input-mode" role="group" aria-label="Recovery key source">
-      ${tab('enter', 'I have a recovery key')}
-      ${tab('generate', 'Make a new one')}
+    <div class="pair-code-input-mode" role="group" aria-label="Pairing options">
+      ${tab('enter', 'Use a recovery key')}
+      ${tab('generate', 'Create a recovery key')}
       ${state.restoreEnabled ? tab('restore', 'Restore a backup') : ''}
     </div>
   `;
@@ -4480,11 +4605,11 @@ const renderRecoveryModeToggle = (state: PairCodeInputState): string => {
 
 const renderRestoreBody = (state: PairCodeInputState): string => `
   <p class="field-hint">
-    Restore a <code>.recued.archive</code> backup onto this fresh server. Choose
-    the file, then enter the 24-word recovery key the backup was sealed with — it
-    decrypts the archive and is never sent to the server's pairing endpoint.
+    Choose a <code>.recued.archive</code> file and paste the backup’s 24-word recovery key into any box.
+    Recued uses the key to decrypt the archive. The pairing request uses the server’s pairing code.
   </p>
   <div class="pair-code-input-restore-file">
+    <label for="${e(PAIR_CODE_INPUT_RESTORE_FILE_ID)}">Backup file</label>
     <input id="${e(PAIR_CODE_INPUT_RESTORE_FILE_ID)}"
       type="file"
       data-${e(PAIR_CODE_INPUT_RESTORE_FILE_NAME)}
@@ -4505,8 +4630,7 @@ const renderRestoreBody = (state: PairCodeInputState): string => `
 
 const renderEnterBody = (state: PairCodeInputState): string => `
   <p class="field-hint">
-    Enter the 24-word recovery key. Every pair confirms this key against your
-    server's sealed verifier — never the key itself.
+    Paste all 24 words into any box or type them one at a time. Pairing checks the key against your server’s sealed verifier.
   </p>
   ${recoveryGrid({
     words: state.recoveryWords,

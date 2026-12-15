@@ -192,6 +192,11 @@ body {
   font-weight: 600;
 }
 .rcp-link:hover { border-color: var(--accent); }
+.rcp-sessions { list-style:none; display:grid; gap:14px; padding:0; margin:16px 0 0; }
+.rcp-sessions > li { border-top:1px solid var(--border); padding-top:14px; }
+.rcp-sessions h2 { font-size:1.15rem; margin:0 0 6px; overflow-wrap:anywhere; }
+.rcp-download-files { list-style: none; padding-inline-start: 0; overflow-wrap: anywhere; }
+.rcp-shared-note { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 
 /* D-207 slice 2 — the shared @recued/renderer block classes.
  *
@@ -491,6 +496,22 @@ body {
 .rcp-intake-form .rcp-field > :is(input, select, textarea) { min-width: 0; }
 .rcp-intake-form .rcp-field > label,
 .rcp-intake-actions > .rcp-button { overflow-wrap: anywhere; }
+.rcp-intake-items,
+.rcp-intake-item-rows { display: grid; gap: 12px; }
+.rcp-intake-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 5.5rem auto;
+  align-items: end;
+  gap: 8px;
+}
+.rcp-intake-item > label { font-size: 13px; font-weight: 650; }
+.rcp-intake-items > button { justify-self: start; }
+.rcp-intake-items [hidden] { display: none; }
+@media (max-width: 480px) {
+  .rcp-intake-item > label:first-child { grid-column: 1 / -1; }
+  .rcp-intake-item { grid-template-columns: 5.5rem minmax(0, 1fr); }
+  .rcp-intake-item > button { justify-self: start; }
+}
 .rcp-button {
   appearance: none;
   display: inline-flex;
@@ -870,6 +891,12 @@ body {
   .rcp-intake-form .rcp-field > :is(select, input[type="date"], input[type="datetime-local"]) { height: 44px; }
   .rcp-intake-actions { border-top: 1px solid var(--border); padding-top: 14px; gap: 16px; }
   .rcp-intake-actions:has(.rcp-ai-notice) { grid-template-columns: minmax(0, 1fr) minmax(160px, 25%); align-items: center; }
+  .rcp-intake-actions:has(.rcp-intake-save) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rcp-intake-actions:has(.rcp-ai-notice):has(.rcp-intake-save) {
+    grid-template-columns: minmax(0, 1fr) minmax(140px, 24%) minmax(125px, 22%);
+  }
   .rcp-intake-actions > .rcp-ai-notice { margin: 0; }
 }
 @media (max-width: 600px) {

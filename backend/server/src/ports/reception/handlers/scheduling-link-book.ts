@@ -51,7 +51,7 @@
  *  Spec: D-149 § A.5.2 + § Must Hold I-12 + I-12b. */
 
 import { randomUUID } from 'node:crypto';
-import { readLiveReceptionEndpoint } from '../endpoint-authority.js';
+import { extractReceptionBearer, readLiveReceptionEndpoint } from '../endpoint-authority.js';
 import { verifyReceptionSameOrigin } from './same-origin.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
@@ -73,6 +73,12 @@ import {
   parseSchedulingLinkConfig,
 } from '../transformations/scheduling-link.js';
 import { buildReceptionPacket } from '../redacted-packet.js';
+import {
+  readSchedulingAvailability,
+  teamCanTakeSlot,
+  SCHEDULING_AVAILABILITY_UNAVAILABLE,
+  type SchedulingCalendarEventsReader,
+} from '../scheduling-calendar-reader.js';
 import { sealBookingSubmissionBlob } from '../booking-blob.js';
 import { sealFormSubmissionField } from '../form-pii.js';
 import type { SchedulingFormNonceStore } from './scheduling-link.js';
@@ -87,11 +93,12 @@ import type {
   ReceptionManageCredentialStore,
 } from '../../../storage/reception-manage-credential-store.js';
 import type { ReceptionEndpointContext } from '../redacted-packet.js';
-import type { SchedulingCalendarEventsReader } from './scheduling-link.js';
 import type { PublicEndpointRegistryStore } from '../../../storage/public-endpoint-registry-store.js';
 import type { FormSubmissionStore } from '../../../storage/reception-form-store.js';
+import type { ReceptionBookingWaitlist } from '../../../reception-booking-waitlist.js';
 
 const FALLBACK_TZ_LABEL = 'UTC' as const;
+const BOOKING_SLOT_UNAVAILABLE = 'That time is no longer available. Please pick another slot.';
 
 /** Max POST body bytes the handler accepts. Slot picker fields are
  *  small (≤ 2KB total); we cap conservatively to prevent DoS via a
@@ -108,7 +115,7 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 // Response helpers
 // ────────────────────────────────────────────────────────────────
 
-const writeHtmlResponse = (
+export const writeSchedulingBookingHtml = (
   res: ServerResponse,
   body: string,
   status: number,
@@ -126,17 +133,22 @@ const writeHtmlResponse = (
   res.end(body);
 };
 
-const writeErrorPage = (
+const writeBookingErrorPage = (
   res: ServerResponse,
   config: SchedulingLinkConfig | null,
   message: string,
   status: number,
+  retry?: Parameters<typeof renderSchedulingLinkErrorHtml>[0]['retry'],
+  claim_path?: string,
 ): void => {
   const display_name = config?.display_name ?? 'this person';
   const tz_label = config?.available_window_definition.tz ?? FALLBACK_TZ_LABEL;
-  writeHtmlResponse(
+  writeSchedulingBookingHtml(
     res,
-    renderSchedulingLinkErrorHtml({ display_name, tz_label, message }),
+    renderSchedulingLinkErrorHtml({
+      display_name, tz_label, message,
+      ...(claim_path ? { claim_path } : retry ? { retry } : {}),
+    }),
     status,
   );
 };
@@ -145,7 +157,7 @@ const writeErrorPage = (
 // Body parsing
 // ────────────────────────────────────────────────────────────────
 
-const readBody = async (req: IncomingMessage): Promise<string> => {
+export const readSchedulingBookingBody = async (req: IncomingMessage): Promise<string> => {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -165,6 +177,7 @@ const readBody = async (req: IncomingMessage): Promise<string> => {
       resolve(Buffer.concat(chunks).toString('utf8'));
     });
     req.on('error', (err) => reject(err));
+    req.on('aborted', () => reject(new Error('body_aborted')));
   });
 };
 
@@ -226,6 +239,9 @@ const parseSlotPipe = (
 // ────────────────────────────────────────────────────────────────
 
 export interface SchedulingLinkBookHandlerDeps {
+  readonly bookingIntakePath?: (bookingRequestId: string) => string | undefined;
+  readonly waitlist?: ReceptionBookingWaitlist;
+  readonly onWaitlistBooking?: (endpointId: string, at: number) => void;
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getPepper: () => Buffer;
   /** Trust the forwarded public scheme only behind the configured proxy. */
@@ -257,8 +273,12 @@ export interface SchedulingLinkBookHandlerDeps {
 
 export const createSchedulingLinkBookHandler = (
   deps: SchedulingLinkBookHandlerDeps,
-): ((req: IncomingMessage, res: ServerResponse, endpoint: ReceptionEndpointContext) => Promise<void>) => {
-  return async (req, res, endpoint) => {
+) => {
+  return async (req: IncomingMessage, res: ServerResponse, endpoint: ReceptionEndpointContext,
+    claim?: { token: string; path: string }) => {
+    const currentOffer = () => claim ? deps.waitlist?.resolve(claim.token) : null;
+    const writeErrorPage: typeof writeBookingErrorPage = (response, config, message, status, retry) =>
+      writeBookingErrorPage(response, config, message, status, retry, config ? claim?.path : undefined);
     const endpoint_id = endpoint.endpoint_id;
     if (!endpoint_id) {
       writeErrorPage(res, null, 'Booking unavailable.', 503);
@@ -275,7 +295,7 @@ export const createSchedulingLinkBookHandler = (
     // Body parse
     let bodyRaw: string;
     try {
-      bodyRaw = await readBody(req);
+      bodyRaw = await readSchedulingBookingBody(req);
     } catch (err) {
       const message = err instanceof Error && err.message === 'body_too_large'
         ? 'Submission was too large.'
@@ -300,7 +320,21 @@ export const createSchedulingLinkBookHandler = (
     }
 
     // Dispatch preceded the body wait. Reauthorize before consuming its nonce.
-    const liveEndpoint = () => readLiveReceptionEndpoint(req, endpoint_id, 'scheduling_link', deps);
+    const writeAlreadySubmitted = (config: SchedulingLinkConfig) => writeSchedulingBookingHtml(res,
+      renderSchedulingLinkSuccessHtml({
+        display_name: config.display_name, tz_label: config.available_window_definition.tz,
+        success_message: 'This appointment request has already been received.', slot_display_label: '',
+      }), 200);
+    const liveEndpoint = () => {
+      if (!claim) return readLiveReceptionEndpoint(req, endpoint_id, 'scheduling_link', deps);
+      const offer = currentOffer();
+      return offer && !offer.submitted && offer.endpoint.endpoint_id === endpoint_id ? offer.endpoint : null;
+    };
+    const offer = currentOffer();
+    if (offer?.submitted) {
+      writeAlreadySubmitted(offer.config);
+      return;
+    }
     const row = liveEndpoint();
     if (!row) {
       writeErrorPage(res, null, 'This booking link is no longer available. Ask for a new link.', 410);
@@ -316,7 +350,7 @@ export const createSchedulingLinkBookHandler = (
     const formNonce = form.get('form_nonce') ?? '';
     if (
       formNonce.length === 0 ||
-      !deps.getFormNonceStore().consume(endpoint_id, formNonce, deps.now())
+      !deps.getFormNonceStore().consume(offer ? `booking-offer:${offer.id}` : endpoint_id, formNonce, deps.now())
     ) {
       writeErrorPage(
         res,
@@ -329,11 +363,16 @@ export const createSchedulingLinkBookHandler = (
 
     // Slot parse
     const slotRaw = form.get('slot') ?? '';
-    const slotParsed = parseSlotPipe(slotRaw);
+    const slotParsed = offer?.slot ?? parseSlotPipe(slotRaw);
     if (!slotParsed) {
       writeErrorPage(res, config, 'Please choose a valid slot.', 400);
       return;
     }
+    const retry = {
+      endpoint_id,
+      bearer_secret: extractReceptionBearer(req),
+      active_duration_minutes: slotParsed.duration_minutes,
+    };
 
     // Re-enumerate slot candidates server-side + verify the visitor's
     // pick is among them. Defense in depth — the client could craft
@@ -342,9 +381,18 @@ export const createSchedulingLinkBookHandler = (
     // current free-window snapshot at POST time + rejects mismatches.
     const now = deps.now();
     const { window_start, window_end } = computeSchedulingLookAheadWindow({ config, now });
-    const calendarEvents = deps.getCalendarReader().list({ window_start, window_end });
+    const availability = readSchedulingAvailability(deps.getCalendarReader, config, {
+      endpoint_id,
+      window_start,
+      window_end,
+      ...(offer ? { exclude_offer_id: offer.id } : {}),
+    }, deps.waitlist?.busy);
+    if (availability === null) {
+      writeErrorPage(res, config, SCHEDULING_AVAILABILITY_UNAVAILABLE, 503, retry);
+      return;
+    }
     const rawInput = buildSchedulingLinkPacketRawInput({
-      calendar_events: calendarEvents,
+      calendar_events: availability.busy,
       window_start,
       window_end,
       tz: config.available_window_definition.tz,
@@ -369,17 +417,22 @@ export const createSchedulingLinkBookHandler = (
     const availabilityRestricted = intersectWithAvailabilityWindows({
       free_windows: built.payload.free_windows,
       explicit_windows: config.available_window_definition.explicit_windows ?? [],
+      special_hours: config.available_window_definition.special_hours,
+      closed_dates: availability.closed_dates,
       tz: built.payload.tz,
       window_start,
       window_end,
     });
     const candidates = enumerateSchedulingSlots({
-      free_windows: availabilityRestricted,
+      free_windows: offer
+        ? availabilityRestricted.map(window => ({ ...window, start_at: Math.max(window.start_at, offer.slot.start_at) }))
+        : availabilityRestricted,
       duration_minutes: slotParsed.duration_minutes,
       tz: built.payload.tz,
       min_advance_notice_hours: built.payload.min_advance_notice_hours,
       max_lead_time_days: built.payload.max_lead_time_days,
       now,
+      allows_slot: slot => teamCanTakeSlot(availability, slot),
     });
     if (
       !isSlotAmongCandidates({
@@ -389,12 +442,7 @@ export const createSchedulingLinkBookHandler = (
         duration_minutes: slotParsed.duration_minutes,
       })
     ) {
-      writeErrorPage(
-        res,
-        config,
-        'That time is no longer available. Please pick another slot.',
-        409,
-      );
+      writeErrorPage(res, config, BOOKING_SLOT_UNAVAILABLE, 409, retry);
       return;
     }
 
@@ -412,9 +460,17 @@ export const createSchedulingLinkBookHandler = (
     // owner-set VOLUME knob) + the pre-verify rate limiter at the listener.
 
     // Build booking input + validate per-config requirements.
+    const waitlistEmail = offer ? await deps.waitlist!.claimEmail(offer.id) : null;
+    if (offer && !waitlistEmail) {
+      const liveOffer = currentOffer();
+      if (liveOffer?.submitted) writeAlreadySubmitted(liveOffer.config);
+      else writeErrorPage(res, config, 'This offer is no longer available.', 410);
+      return;
+    }
+    const email = waitlistEmail ?? form.get('visitor_email');
     const input: SchedulingLinkBookingInput = {
       visitor_name: form.get('visitor_name') ?? '',
-      ...(form.has('visitor_email') ? { visitor_email: form.get('visitor_email')! } : {}),
+      ...(email !== undefined ? { visitor_email: email } : {}),
       ...(form.has('visitor_phone') ? { visitor_phone: form.get('visitor_phone')! } : {}),
       ...(form.has('visitor_topic') ? { visitor_topic: form.get('visitor_topic')! } : {}),
       ...(form.has('visitor_notes') ? { visitor_notes: form.get('visitor_notes')! } : {}),
@@ -498,7 +554,8 @@ export const createSchedulingLinkBookHandler = (
     // sentinel would be a value two live equality checks collide on (4a).
     // `slot` present is what MAKES this row a booking: the store derives the
     // kind from it, and with it the outcome vocabulary this row may carry.
-    const insertResult = deps.getSubmissionStore().insertIfAvailable({
+    let calendarRejection: { message: string; status: number } | undefined;
+    const insert = () => deps.getSubmissionStore().insertIfAvailable({
       submission_id: request_id,
       endpoint_id,
       form_definition_id: null,
@@ -510,6 +567,8 @@ export const createSchedulingLinkBookHandler = (
       // no form, still has one.
       schema_version: 1,
       processing_outcome: 'pending',
+      ...(deps.bookingIntakePath && config.pre_appointment_form_id
+        ? { metadata: { pre_appointment_form_id: config.pre_appointment_form_id } } : {}),
       slot: {
         start_at: input.selected_slot_start_at,
         end_at: input.selected_slot_end_at,
@@ -518,9 +577,71 @@ export const createSchedulingLinkBookHandler = (
       max_bookings_per_day: config.max_bookings_per_day,
       day_window_start_at: now - ONE_DAY_MS,
       now,
-    }, () => liveEndpoint() !== null);
+    }, () => {
+      const live = liveEndpoint();
+      if (!live) return false;
+      if (offer) {
+        const liveOffer = currentOffer();
+        if (!liveOffer || !deps.waitlist!.isClaimable(liveOffer)) {
+          calendarRejection = { message: 'This offered time is no longer available.', status: 409 };
+          return false;
+        }
+      }
+
+      // The owner can change availability while the submission is being sealed.
+      // Recheck just the selected slot in the same transaction as the insert.
+      const liveConfig = parseSchedulingLinkConfig(live.metadata);
+      if (!liveConfig) {
+        calendarRejection = { message: SCHEDULING_AVAILABILITY_UNAVAILABLE, status: 503 };
+        return false;
+      }
+      if (deps.bookingIntakePath && liveConfig.pre_appointment_form_id !== config.pre_appointment_form_id) {
+        calendarRejection = { message: 'This booking link changed. Reload the page and try again.', status: 409 };
+        return false;
+      }
+      const slot = { start_at: slotParsed.start_at, end_at: slotParsed.end_at };
+      const current = readSchedulingAvailability(deps.getCalendarReader, liveConfig, {
+        endpoint_id,
+        window_start: slot.start_at,
+        window_end: slot.end_at,
+        ...(offer ? { exclude_offer_id: offer.id } : {}),
+      }, deps.waitlist?.busy);
+      if (current === null) {
+        calendarRejection = { message: SCHEDULING_AVAILABILITY_UNAVAILABLE, status: 503 };
+        return false;
+      }
+      const availability = liveConfig.available_window_definition;
+      const withinHours = intersectWithAvailabilityWindows({
+        free_windows: [slot],
+        explicit_windows: availability.explicit_windows ?? [],
+        special_hours: availability.special_hours,
+        closed_dates: current.closed_dates,
+        tz: availability.tz,
+        window_start: slot.start_at,
+        window_end: slot.end_at,
+      }).some(window => window.start_at === slot.start_at && window.end_at === slot.end_at);
+      if (!withinHours) {
+        calendarRejection = { message: BOOKING_SLOT_UNAVAILABLE, status: 409 };
+        return false;
+      }
+      if (!teamCanTakeSlot(current, slot) || current.busy.some(event => event.start_at < slot.end_at && event.end_at > slot.start_at)) {
+        calendarRejection = { message: BOOKING_SLOT_UNAVAILABLE, status: 409 };
+        return false;
+      }
+      return true;
+    });
+    const insertResult = offer ? deps.waitlist!.commit(offer.id, request_id, insert) : insert();
     if ('conflict' in insertResult) {
       if (insertResult.conflict === 'not_authorized') {
+        const liveOffer = currentOffer();
+        if (liveOffer?.submitted) {
+          writeAlreadySubmitted(liveOffer.config);
+          return;
+        }
+        if (calendarRejection) {
+          writeErrorPage(res, config, calendarRejection.message, calendarRejection.status, retry);
+          return;
+        }
         writeErrorPage(res, null, 'This booking link is no longer available. Ask for a new link.', 410);
         return;
       }
@@ -532,6 +653,8 @@ export const createSchedulingLinkBookHandler = (
       );
       return;
     }
+
+    if (offer) deps.onWaitlistBooking?.(endpoint_id, now);
 
     // Audit row — D-120 signed `form_submission.received` per § A.5.2
     // line 652 + § N.3 (one per booking).
@@ -610,7 +733,7 @@ export const createSchedulingLinkBookHandler = (
       lookup_path: lookupPath,
     });
 
-    writeHtmlResponse(
+    writeSchedulingBookingHtml(
       res,
       renderSchedulingLinkSuccessHtml({
         display_name: config.display_name,
@@ -618,6 +741,7 @@ export const createSchedulingLinkBookHandler = (
         success_message: successMessage,
         slot_display_label: slotLabel,
         receipt,
+        booking_intake_path: deps.bookingIntakePath?.(request_id),
       }),
       200,
     );

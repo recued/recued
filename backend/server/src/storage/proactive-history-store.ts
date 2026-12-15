@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { isAssetDate, isOccasionAlertMinutes, isOccasionTimeZone, nextAnnualDate, OCCASION_TIME, validateAssetRule, type Episode, type EpisodeInput, type Occasion, type OccasionInput,
   type ProactiveSuppression, type SituationPlace, type SituationRef } from '@recued/contracts';
+import { CONTACT_INTERACTION_EVENT, isContactInteractionKind, timelineEntryKey, type TimelineCursor } from '@recued/contracts';
 import type { ProactiveProposalStore } from './proactive-proposal-store.js';
 
 const validText = (value: unknown, maximum: number): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= maximum;
@@ -15,9 +16,19 @@ const list = <T>(db: Database.Database, table: string, limit: number, offset = 0
 const validatePeople = (people: string[]) => {
   if (!Array.isArray(people) || people.length > 100 || people.some(id => !validText(id, 2000))) throw new Error('People must be contact identities');
 };
+export interface ContactInteractionPage {
+  axis: 'event' | 'ingestion';
+  since: number | undefined;
+  until: number | undefined;
+  cursor: TimelineCursor | null;
+  limit: number;
+}
+
 export const episodeCandidateId = (sources: readonly SituationRef[]): string => `episode-${createHash('sha256')
   .update(JSON.stringify([...new Set(sources.map(ref => JSON.stringify([ref.collection, ref.id])))].sort())).digest('hex')}`;
 
+/** 2026-12-06 (D-342 §36) — the longest reason a record keeps. */
+export const EPISODE_REASON_MAX = 300;
 export const createProactiveHistoryStore = (db: Database.Database, proposals: ProactiveProposalStore) => {
   db.exec(`CREATE TABLE IF NOT EXISTS proactive_episodes (id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS proactive_occasions (id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, value TEXT NOT NULL);
@@ -51,7 +62,13 @@ export const createProactiveHistoryStore = (db: Database.Database, proposals: Pr
     if (input.where && (!validText(input.where.key, 2000) || !validText(input.where.name, 500))) throw new Error('Invalid episode place');
     if (input.evidence.length > 100 || input.subjects.length > 100 || [...input.evidence, ...input.subjects].some(ref => !validText(ref.collection, 200) || !validText(ref.id, 2000))) throw new Error('Invalid episode evidence');
     if (input.sphere !== undefined && !['personal', 'professional'].includes(input.sphere)) throw new Error('Invalid episode sphere');
+    if (input.contact_interaction !== undefined && !isContactInteractionKind(input.contact_interaction)) throw new Error('Invalid interaction type');
     if (input.outcome !== undefined && !['done', 'skipped'].includes(input.outcome)) throw new Error('Invalid episode outcome');
+    // 2026-12-06 (D-342 §36) — a no is a skip the owner turned down, and why is their own words.
+    if (input.declined !== undefined && (input.declined !== true || input.outcome !== 'skipped')) throw new Error('Invalid episode refusal');
+    if (input.reason !== undefined && !validText(input.reason, EPISODE_REASON_MAX)) throw new Error('Invalid episode reason');
+    // 2026-12-08 (D-342 §51) — a no until a day names the day.
+    if (input.until !== undefined && (input.declined !== true || typeof input.until !== 'string' || !isAssetDate(input.until))) throw new Error('Invalid episode pause');
     const old = input.id ? episode(input.id) : null;
     const id = input.id ?? `episode-${randomUUID()}`;
     const value: Episode = { ...structuredClone(input), id, created_at: old?.created_at ?? at, updated_at: at };
@@ -81,17 +98,43 @@ export const createProactiveHistoryStore = (db: Database.Database, proposals: Pr
      * retention still read it, and the exclusion list names it. D-343 slice 5: they read in the
      * order things happened, the latest first, so a day closed days later sits on its own day
      * (Episodes groups them by day). `subject` keeps the episodes that cite an item. */
-    listedEpisodes: (scope: { person?: string; occasion?: string; subject?: SituationRef }, limit = 50, offset = 0): Episode[] => {
+    listedEpisodes: (scope: { person?: string; occasion?: string; subject?: SituationRef; excludeContactInteractions?: boolean }, limit = 50, offset = 0): Episode[] => {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000 || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid history page');
       return (db.prepare(`SELECT p.value FROM proactive_episodes p WHERE p.id NOT IN (SELECT value FROM json_each(@hidden))
         ${scope.person !== undefined ? "AND EXISTS (SELECT 1 FROM json_each(p.value,'$.people') WHERE json_each.value=@person)" : ''}
         ${scope.occasion !== undefined ? "AND json_extract(p.value,'$.occasion_id')=@occasion" : ''}
+        ${scope.excludeContactInteractions === true ? "AND json_extract(p.value,'$.contact_interaction') IS NULL" : ''}
         ${scope.subject !== undefined ? `AND EXISTS (SELECT 1 FROM json_each(p.value,'$.subjects') s
           WHERE json_extract(s.value,'$.collection')=@subject_collection AND json_extract(s.value,'$.id')=@subject_id)` : ''}
         ORDER BY ${EPISODE_LIST_ORDER} LIMIT @limit OFFSET @offset`)
         .all({ hidden: hiddenEpisodes(), limit, offset, ...(scope.person !== undefined ? { person: scope.person } : {}), ...(scope.occasion !== undefined ? { occasion: scope.occasion } : {}),
           ...(scope.subject !== undefined ? { subject_collection: scope.subject.collection, subject_id: scope.subject.id } : {}) }) as { value: string }[])
         .map(row => JSON.parse(row.value));
+    },
+    /** Same keyset ordering as the merged timeline, including entries logged at the same time. */
+    contactInteractions(people: readonly string[], page: ContactInteractionPage): Episode[] {
+      if (people.length === 0 || page.limit === 0) return [];
+      const time = page.axis === 'event' ? "json_extract(p.value,'$.when.from')" : "json_extract(p.value,'$.created_at')";
+      const rows = db.prepare(`WITH interactions AS (
+        SELECT p.id, p.value, ${time} AS ts FROM proactive_episodes p
+        WHERE json_extract(p.value,'$.contact_interaction') IS NOT NULL
+          AND p.id NOT IN (SELECT value FROM json_each(@hidden))
+          AND EXISTS (SELECT 1 FROM json_each(p.value,'$.people') WHERE value IN (SELECT value FROM json_each(@people)))
+      )
+      SELECT value FROM interactions
+      WHERE ts >= @since AND ts < @until
+        AND (ts < @cursor_ts OR (ts = @cursor_ts AND @key_prefix || id < @cursor_key))
+      ORDER BY ts DESC, id DESC LIMIT @limit`).all({
+        hidden: hiddenEpisodes(), people: JSON.stringify(people),
+        since: page.since ?? -Infinity, until: page.until ?? Infinity,
+        cursor_ts: page.cursor?.last_ts ?? Infinity, cursor_key: page.cursor?.last_key ?? '',
+        key_prefix: timelineEntryKey('episode', CONTACT_INTERACTION_EVENT, ''), limit: page.limit,
+      }) as Array<{ value: string }>;
+      return rows.map(row => JSON.parse(row.value));
+    },
+    reserveContactInteractionId(id: string, at: number): boolean {
+      return db.prepare('INSERT OR IGNORE INTO proactive_history_receipts(source_key,at) VALUES(?,?)')
+        .run(`contact-interaction:${id}`, at).changes === 1;
     },
     /** The episode's position in the owner's unscoped list, using the same ordering and exclusions. */
     listedEpisodeOffset: (id: string): number | null => {

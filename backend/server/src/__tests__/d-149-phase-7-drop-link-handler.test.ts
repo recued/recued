@@ -162,8 +162,8 @@ const fakeReq = (
   if (body !== undefined) {
     const buf = typeof body === 'string' ? Buffer.from(body, 'utf8') : body;
     setImmediate(() => {
-      req.emit('data', buf);
-      req.emit('end');
+      req.push(buf);
+      req.push(null);
     });
   }
   return req;

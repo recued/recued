@@ -6,6 +6,7 @@ import {
 import { serializeShellRoute, serializeSourceRecordAddress } from '../shell/route.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { MAIL_WORK_INTENTS, mailWorkChatPrompt, type MailWorkChatHandoff, type MailWorkIntent } from './mail-work-investigation.js';
+import { MAIL_WORK_STYLES } from './mail-work-styles.js';
 import type { PreparedRecordLink } from '../data/record-link-insert.js';
 
 export interface MailWorkCallers {
@@ -45,28 +46,10 @@ const labels: Record<MailWorkClaimKind, string> = {
   request: 'What is being asked', agreement: 'What is agreed', progress: 'Progress and changes', dependency: 'Waiting on',
   question: 'Uncertainties and questions', next_action: 'Possible next steps', completion_condition: 'What would count as done',
 };
-const STYLES = `
-.mail-work { max-width: 960px; margin: 0 auto; padding: 24px; color: var(--fg); }
-.mail-work header, .mail-work .work-actions { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:14px 0; }
-.mail-work h1 { font-size:24px; margin:12px 0; } .mail-work h2 { font-size:19px; margin:24px 0 10px; }
-.mail-work h3 { font-size:15px; margin:18px 0 8px; }
-.mail-work p, .mail-work li { line-height:1.55; } .mail-work small { color:var(--fg-muted); }
-.mail-work label { display:block; font-weight:500; margin:12px 0; }
-.mail-work input, .mail-work textarea, .mail-work select { box-sizing:border-box; display:block; width:100%; margin-top:6px; padding:10px; border:1px solid var(--border); border-radius:6px; color:inherit; background:var(--surface); font:inherit; }
-.mail-work textarea { min-height:84px; resize:vertical; }
-.mail-work a { color:var(--rx-accent, var(--accent, #0e7490)); }
-.mail-work button { padding:8px 14px; cursor:pointer; border:1px solid var(--border); border-radius:6px; background:var(--surface, white); color:inherit; font:inherit; }
-.mail-work button[data-work-action=explore], .mail-work button[data-work-action=create] { color:var(--on-accent); background:var(--accent, #0e7490); border-color:transparent; }
-.mail-work button[data-work-action=confirm-delete] { color:var(--on-danger); background:var(--danger, #b84138); border-color:transparent; }
-.mail-work button:hover:not(:disabled) { filter:brightness(.96); } .mail-work button:disabled { cursor:wait; opacity:.6; }
-.mail-work .work-card { border:1px solid var(--border); border-radius:8px; padding:16px; margin:10px 0; overflow-wrap:anywhere; }
-.mail-work .work-card a { text-decoration:underline; } .mail-work .work-meta { display:block; margin-top:5px; }
-.mail-work .work-notice { border-left:3px solid var(--accent, #7182bb); padding:10px 14px; background:var(--surface); }
-.mail-work [role=alert] { color:var(--danger, #b84138); } .mail-work ul { padding-left:22px; }
-.mail-work .work-evidence { display:flex; flex-wrap:wrap; gap:8px; font-size:12px; margin:4px 0 12px; }
-.mail-work :focus-visible { outline:2px solid var(--accent, #7182bb); outline-offset:3px; }
-@media(max-width:600px) { .mail-work { padding:14px; } }
-`;
+interface WorkFocus {
+  key: string;
+  selection?: [number, number, 'forward' | 'backward' | 'none'];
+}
 
 /** What Delete asks. A Chat stays with whatever "Investigate in Chat" gave it, the work's notes among them; the
  *  conversation's own Chat is the one following the email again opens (D-408 follow-up). */
@@ -104,23 +87,159 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
   let deleteError = '';
   let deleted = false;
   let focusAction: string | null = null;
+  const expanded = new Map<string, boolean>();
   const setCurrent = (detail: MailWorkDetail): void => {
     current = detail;
     const work = detail.work;
     draft = { title: work.title, goal: work.goal, owner_notes: work.owner_notes, resolution_note: work.resolution_note };
     dirty = false; remoteChanged = false;
   };
-  const button = (action: string, label: string, attrs = ''): string => `<button type="button" data-work-action="${action}" ${attrs} ${busy || loading ? 'disabled' : ''}>${e(label)}</button>`;
+  const button = (action: string, label: string, attrs = '', focusKey = action): string =>
+    `<button type="button" data-work-action="${action}" data-work-focus="${e(focusKey)}" ${attrs} ${busy || loading ? 'disabled' : ''}>${e(label)}</button>`;
   const field = (name: keyof typeof draft, label: string, max: number, multiline = true): string => `<label>${e(label)}${multiline
-    ? `<textarea data-work-field="${name}" maxlength="${max}" ${busy ? 'disabled' : ''}>${e(draft[name])}</textarea>`
-    : `<input data-work-field="${name}" maxlength="${max}" value="${e(draft[name])}" ${busy ? 'disabled' : ''}>`}</label>`;
+    ? `<textarea data-work-field="${name}" data-work-focus="field:${name}" maxlength="${max}" ${busy ? 'disabled' : ''}>${e(draft[name])}</textarea>`
+    : `<input data-work-field="${name}" data-work-focus="field:${name}" maxlength="${max}" value="${e(draft[name])}" ${busy ? 'disabled' : ''}>`}</label>`;
   const link = (email: MailWorkEmailRef, label: string): string => `<a href="${e(mailWorkEmailHref(email))}">${e(label)}</a>`;
-  const intentField = (): string => `<label>What would help now? (optional)<select data-work-intent ${busy ? 'disabled' : ''}>${Object.entries(MAIL_WORK_INTENTS).map(([key, label]) => `<option value="${key}" ${key === intent ? 'selected' : ''}>${e(label)}</option>`).join('')}</select></label>`;
-  const paint = (): void => {
+  const intentField = (): string => `<label>What would help now? (optional)<select data-work-intent data-work-focus="intent" ${busy ? 'disabled' : ''}>${Object.entries(MAIL_WORK_INTENTS).map(([key, label]) => `<option value="${key}" ${key === intent ? 'selected' : ''}>${e(label)}</option>`).join('')}</select></label>`;
+  const disclosure = (key: string, label: string, content: string, options: {
+    className?: string;
+    accessibleLabel?: string;
+    initiallyOpen?: boolean;
+  } = {}): string => `<details data-work-panel="${e(key)}"
+    ${options.className ? `class="${options.className}"` : ''}
+    ${options.className === 'work-command' ? 'name="work-commands"' : ''}
+    ${(expanded.get(key) ?? options.initiallyOpen) ? 'open' : ''}>
+    <summary data-work-focus="panel:${e(key)}"${options.accessibleLabel ? ` aria-label="${e(options.accessibleLabel)}"` : ''}>${e(label)}</summary>
+    ${content}</details>`;
+
+  const updatesText = (detail: MailWorkDetail): string => {
+    if (remoteChanged) return 'This work was edited elsewhere. Use More actions to reload the saved version before saving.';
+    if (!detail.work.brief) return 'Linked mail has not been reviewed yet.';
+    return detail.needs_review ? 'Mail or context has changed since the last review.' : 'The current mail matches the last review.';
+  };
+
+  const renderReview = ({ work, sources, warnings }: MailWorkDetail): string => {
+    const { brief } = work;
+    const reviewWarnings = [...new Set([...warnings, ...(brief?.warnings ?? [])])];
+    const findings = brief ? MAIL_WORK_CLAIM_KINDS.map(kind => {
+      const claims = brief.claims.filter(claim => claim.kind === kind);
+      if (!claims.length) return '';
+      return `<section class="work-review-claim"><h3>${labels[kind]}</h3><ul>${claims.map(claim => `<li>${e(claim.text)}
+        <div class="work-evidence"><span>${claim.basis === 'inference' ? 'AI inference' : claim.basis === 'owner' ? 'Your context' : 'Email evidence'}</span>
+        ${claim.evidence.map(ref => link(ref, sources.find(source => source.slug === ref.slug && source.record_id === ref.record_id)?.subject || 'Source email')).join('')}</div></li>`).join('')}</ul></section>`;
+    }).join('') : '';
+    return `<section class="work-panel" aria-labelledby="followed-work-review">
+      <div class="work-review-header"><h2 id="followed-work-review">Linked mail review</h2>
+        ${button('review', 'Review with AI', work.status !== 'active' ? 'disabled' : '')}</div>
+      <p><small>This review covers the linked conversations. The wider investigation is saved in Chat.</small></p>
+      ${brief ? `<p><small>AI interpretation · Reviewed ${e(new Date(brief.reviewed_at).toLocaleString())}.
+        Check the evidence and add corrections under Your outcome and context.</small></p>` : ''}
+      ${findings}
+      ${reviewWarnings.length ? disclosure('limits', `Limits of this review (${reviewWarnings.length})`,
+        `<ul>${reviewWarnings.map(warning => `<li>${e(warning)}</li>`).join('')}</ul>`) : ''}
+    </section>`;
+  };
+
+  const renderSources = ({ work, sources }: MailWorkDetail): string => {
+    const rows = work.threads.map((thread, index) => {
+      const key = `thread:${JSON.stringify([thread.slug, thread.thread_id, thread.seed_record_id])}`;
+      return `<li class="work-source-row"><div>${link({ slug: thread.slug, record_id: thread.seed_record_id }, thread.subject)}
+        <small>${e(thread.slug)}</small></div>
+        ${work.threads.length > 1 ? disclosure(key, 'Manage', button('unlink', 'Remove from this work',
+          `data-index="${index}"`, `unlink:${key}`), { accessibleLabel: `Manage ${thread.subject}` }) : ''}</li>`;
+    }).join('');
+    const messages = disclosure('messages', `Messages in scope (${sources.length})`,
+      `<ul>${sources.map(source => `<li>${link(source, source.subject || 'Untitled email')} <small>${e(source.from)} · ${e(source.date)}${source.changed ? ' · New or changed since review' : ''}</small></li>`).join('')}</ul>`);
+    const suggestions = work.brief?.search_queries.map((term, index) =>
+      button('suggested-search', term, `data-index="${index}"`, `suggested-search:${index}`)).join('') ?? '';
+    const matches = found?.emails.map((email, index) => {
+      const linked = work.threads.some(thread => thread.slug === email.slug && (thread.thread_id === null ? thread.seed_record_id === email.record_id : thread.thread_id === email.thread_id));
+      return `<div class="work-card">${link(email, email.subject || 'Untitled email')}<small class="work-meta">${e(email.from)} · ${e(email.slug)}</small>
+        ${linked ? '<small>Already linked</small>' : button('link', 'Link conversation', `data-index="${index}"`, `link:${index}`)}</div>`;
+    }).join('');
+    const search = disclosure('search', 'Find related conversations', `<div>
+      ${suggestions ? `<div class="work-actions">${suggestions}</div>` : ''}
+      <label>Search mail<input data-work-search data-work-focus="search-field" value="${e(query)}" maxlength="240" ${busy ? 'disabled' : ''}></label>
+      ${button('search', 'Search conversations')}
+      ${found ? `${found.warnings.map(warning => `<p class="work-notice">${e(warning)}</p>`).join('')}
+        ${matches || '<p>No matching conversations were found.</p>'}` : ''}
+      </div>`, { className: 'work-source-search' });
+    return `<section class="work-panel work-sources" aria-labelledby="followed-work-conversations">
+      <h2 id="followed-work-conversations">Linked conversations</h2>
+      <ul class="work-source-list">${rows}</ul>${messages}${search}
+    </section>`;
+  };
+
+  const renderDetail = (detail: MailWorkDetail): string => {
+    const { work } = detail;
+    const started = detail.investigation_started !== false;
+    const continuation = button('open-chat', 'Open investigation', started ? 'data-work-primary' : '');
+    const analysis = button('explore', 'Investigate in Chat', started ? '' : 'data-work-primary');
+    const analysisOptions = disclosure('analysis', started ? 'New analysis' : 'Analysis options', `<div class="work-command-panel">
+      ${intentField()}
+      ${started ? `${analysis}<p><small>Starts a new Chat turn using the current linked mail and saved context.</small></p>` : ''}
+      </div>`, { className: 'work-command' });
+    const moreActions = disclosure('actions', 'More actions', `<div class="work-command-panel">
+      ${started ? '' : continuation}
+      ${button('separate-current', 'Start a separate investigation')}
+      ${button('reload', 'Reload saved version')}
+      ${work.status === 'active' ? button('archive', 'Archive') : ''}
+      ${button('delete', 'Delete followed work')}
+      </div>`, { className: 'work-command' });
+    const context = disclosure('context', 'Your outcome and context', `
+      ${field('title', 'Name', 200, false)}
+      ${field('goal', 'Desired outcome', 4000)}
+      ${field('owner_notes', 'Your context, corrections and offline decisions', 12000)}
+      ${button('save', 'Save context')}`, { className: 'work-panel', initiallyOpen: !work.brief || dirty });
+    const resolution = disclosure('resolution', 'Resolution', `
+      ${field('resolution_note', 'How was this resolved, or what changed?', 4000)}
+      ${work.status === 'active' ? button('resolve', 'Mark resolved', '', 'resolution-status') : button('reopen', 'Reopen work', '', 'resolution-status')}
+      <p><small>Any separate commitments keep their own status.</small></p>`, { className: 'work-panel' });
+    const confirmDelete = deleteAsked === work.revision
+      ? `<div class="work-notice" role="group" aria-label="Delete followed work"><p>${e(deleteQuestion(detail.thread_chat === true))}</p>
+        ${deleteError ? `<p role="alert">${e(deleteError)}</p>` : ''}<div class="work-actions">${button('confirm-delete', 'Delete')}${button('cancel-delete', 'Cancel')}</div></div>`
+      : '';
+    const status = { active: 'Active', resolved: 'Resolved', archived: 'Archived' }[work.status];
+    return `<div class="work-heading"><div><h1>${e(work.title)}</h1><small>${status} · ${e(updated(work.updated_at))}</small>
+        ${work.goal ? `<p>${e(work.goal)}</p>` : ''}</div>
+      <div class="work-commands">${started ? continuation : analysis}${analysisOptions}${moreActions}</div></div>
+      <p class="work-notice" role="status" data-work-updates ${remoteChanged || (detail.needs_review && work.brief !== null) ? 'data-work-stale' : ''}>${e(updatesText(detail))}</p>
+      ${confirmDelete}
+      <div class="work-detail-grid">${renderReview(detail)}
+        <aside class="work-detail-side" aria-label="Sources and work details">${renderSources(detail)}${context}${resolution}</aside>
+      </div>`;
+  };
+
+  const captureFocus = (active: Element | null): WorkFocus | undefined => {
+    if (!active || !root.contains(active)) return;
+    const key = active.getAttribute('data-work-focus');
+    if (!key) return;
+    if ((active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)
+      && active.selectionStart !== null && active.selectionEnd !== null) {
+      return { key, selection: [active.selectionStart, active.selectionEnd, active.selectionDirection ?? 'none'] };
+    }
+    return { key };
+  };
+  const restoreFocus = (focus: WorkFocus, reveal = false): void => {
+    const target = Array.from(root.querySelectorAll<HTMLElement>('[data-work-focus]'))
+      .find(node => node.getAttribute('data-work-focus') === focus.key);
+    if (!target || target.matches(':disabled')) return;
+    const panel = target.closest<HTMLDetailsElement>('details[data-work-panel]');
+    if (reveal && panel) panel.open = true;
+    if (!target.getClientRects().length) return;
+    target.focus({ preventScroll: !reveal });
+    if (focus.selection && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
+      target.setSelectionRange(...focus.selection);
+    }
+  };
+
+  const paint = (fallback?: string): void => {
     if (disposed) return;
     const active = doc.activeElement;
-    const focused = active && root.contains(active) ? active.getAttribute('data-work-field') : null;
-    const selection = focused && active instanceof HTMLTextAreaElement ? [active.selectionStart, active.selectionEnd] : null;
+    const focus = captureFocus(active);
+    for (const panel of root.querySelectorAll<HTMLDetailsElement>('details[data-work-panel]')) {
+      expanded.set(panel.dataset.workPanel!, panel.open);
+    }
     let content = '';
     if (!valid) content = '<p role="alert">This work address is incomplete. Open an email to start following it.</p>';
     else if (seed) {
@@ -132,52 +251,7 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
       if (current && error) content += `<p>Your work is saved: <a href="${e(workHref(current.work.id))}">${e(current.work.title)}</a>.</p>`;
       if (error) content += button('retry-entry', 'Try again');
     } else if (id && current) {
-      const { work } = current;
-      content = `<h1>${e(work.title)}</h1><small>${e(work.status)} · Updated ${e(new Date(work.updated_at).toLocaleString())}</small>
-        ${work.goal ? `<p>${e(work.goal)}</p>` : ''}
-        <p class="work-notice" data-work-updates>${remoteChanged ? 'This work was edited elsewhere. Reload the saved version before saving.' : current.needs_review ? 'Mail or context has changed. Review it to update the current understanding.' : 'The current mail matches the last review.'}</p>
-        ${intentField()}<div class="work-actions">${button('explore', 'Investigate in Chat')}${button('open-chat', 'Open investigation')}${button('separate-current', 'Start a separate investigation')}${button('reload', 'Reload saved version')}</div>
-        <p><small>Investigate rereads the current context and starts a new Chat turn. Open investigation returns to the saved conversation.</small></p>
-        <details ${!work.brief || dirty ? 'open' : ''}><summary>Your outcome and context</summary>${field('title', 'Name', 200, false)}
-          ${field('goal', 'Desired outcome', 4000)}${field('owner_notes', 'Your context, corrections and offline decisions', 12000)}
-          ${button('save', 'Save context')}</details>
-        <h2>Linked mail review</h2><p><small>This review covers the conversations linked below. The wider investigation and its findings are saved in Chat.</small></p>
-        ${button('review', busy ? 'Working…' : 'Review with AI', work.status !== 'active' ? 'disabled' : '')}`;
-      if (!work.brief) content += '<p>No review yet. Ask Recued to reconstruct the work from the linked conversations.</p>';
-      else {
-        content += `<p><small>AI interpretation · Reviewed ${e(new Date(work.brief.reviewed_at).toLocaleString())}. Check the evidence and add corrections above.</small></p>`;
-        for (const kind of MAIL_WORK_CLAIM_KINDS) {
-          const claims = work.brief.claims.filter(claim => claim.kind === kind);
-          if (!claims.length) continue;
-          content += `<section><h3>${labels[kind]}</h3><ul>${claims.map(claim => `<li>${e(claim.text)}
-            <div class="work-evidence"><span>${claim.basis === 'inference' ? 'AI inference' : claim.basis === 'owner' ? 'Your context' : 'Email evidence'}</span>
-            ${claim.evidence.map(ref => link(ref, current!.sources.find(source => source.slug === ref.slug && source.record_id === ref.record_id)?.subject || 'Source email')).join('')}</div></li>`).join('')}</ul></section>`;
-        }
-      }
-      const warnings = [...new Set([...current.warnings, ...(work.brief?.warnings ?? [])])];
-      if (warnings.length) content += `<details><summary>Limits of this review (${warnings.length})</summary><ul>${warnings.map(warning => `<li>${e(warning)}</li>`).join('')}</ul></details>`;
-      content += `<h2>Linked conversations</h2><p><small>Each conversation can belong to more than one work item. Remove a link if it belongs to different work.</small></p>
-        ${work.threads.map((thread, index) => `<div class="work-card">${link({ slug: thread.slug, record_id: thread.seed_record_id }, thread.subject)}
-          <small class="work-meta">${e(thread.slug)}</small>${work.threads.length > 1 ? button('unlink', 'Remove from this work', `data-index="${index}"`) : ''}</div>`).join('')}
-        <details><summary>Messages in scope (${current.sources.length})</summary><ul>${current.sources.map(source => `<li>${link(source, source.subject || 'Untitled email')} <small>${e(source.from)} · ${e(source.date)}${source.changed ? ' · New or changed since review' : ''}</small></li>`).join('')}</ul></details>
-        <h3>Find related conversations</h3><p>Search client names, project references or phrases coworkers might use. Check each match before linking it.</p>
-        ${work.brief?.search_queries.length ? `<div class="work-actions">${work.brief.search_queries.map((term, index) => button('suggested-search', term, `data-index="${index}"`)).join('')}</div>` : ''}
-        <label>Search mail<input data-work-search value="${e(query)}" maxlength="240" ${busy ? 'disabled' : ''}></label>${button('search', 'Search conversations')}`;
-      if (found) {
-        content += found.warnings.map(warning => `<p class="work-notice">${e(warning)}</p>`).join('');
-        content += found.emails.length ? found.emails.map((email, index) => {
-          const linked = work.threads.some(thread => thread.slug === email.slug && (thread.thread_id === null ? thread.seed_record_id === email.record_id : thread.thread_id === email.thread_id));
-          return `<div class="work-card">${link(email, email.subject || 'Untitled email')}<small class="work-meta">${e(email.from)} · ${e(email.slug)}</small>
-            ${linked ? '<small>Already linked</small>' : button('link', 'Link conversation', `data-index="${index}"`)}</div>`;
-        }).join('') : '<p>No matching conversations were found.</p>';
-      }
-      content += `<h2>Resolution</h2>${field('resolution_note', 'How was this resolved, or what changed?', 4000)}
-        <div class="work-actions">${work.status === 'active' ? button('resolve', 'Mark resolved') + button('archive', 'Archive') : button('reopen', 'Reopen work')}</div>
-        <p><small>Resolving this work records your decision. Any separate commitments keep their own status.</small></p>`;
-      content += deleteAsked === work.revision
-        ? `<div class="work-notice" role="group" aria-label="Delete followed work"><p>${e(deleteQuestion(current?.thread_chat === true))}</p>
-          ${deleteError ? `<p role="alert">${e(deleteError)}</p>` : ''}<div class="work-actions">${button('confirm-delete', 'Delete')}${button('cancel-delete', 'Cancel')}</div></div>`
-        : `<div class="work-actions">${button('delete', 'Delete followed work')}</div>`;
+      content = renderDetail(current);
     } else if (id && deleted) {
       content = '<p role="status">This followed work was deleted.</p>';
     } else if (!id) {
@@ -186,14 +260,12 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
         ${page.works.map(work => `<article class="work-card"><a href="${e(workHref(work.id))}">${e(work.title)}</a><small class="work-meta">${e(work.status)} · ${e(updated(work.updated_at))}${work.needs_review ? ' · Needs review' : ''}</small></article>`).join('')}
         ${!loading && !page.works.length && !error ? '<p>No work is being followed yet.</p>' : ''}${page.next_cursor ? button('more', 'More work') : ''}`;
     }
-    root.innerHTML = `<style>${STYLES}</style><section class="mail-work"><header><a href="${serializeShellRoute('mail')}">Mail</a> / <a href="${serializeShellRoute('mail', 'work')}">Following work</a></header>
+    root.innerHTML = `<style>${MAIL_WORK_STYLES}</style><section class="mail-work${id && current ? ' mail-work--detail' : ''}"><header><a href="${serializeShellRoute('mail')}">Mail</a> / <a href="${serializeShellRoute('mail', 'work')}">Following work</a></header>
       ${error ? `<p role="alert">${e(error)}</p>${!current && id ? button('reload', 'Try again') : ''}` : ''}
       ${loading ? '<p role="status">Loading work…</p>' : ''}${busy ? '<p role="status">Working…</p>' : ''}${content}</section>`;
-    if (focused) {
-      const input = root.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[data-work-field="${focused}"]`);
-      input?.focus();
-      if (selection && input instanceof HTMLTextAreaElement) input.setSelectionRange(selection[0]!, selection[1]!);
-    } else if (focusAction) root.querySelector<HTMLElement>(`[data-work-action="${focusAction}"]`)?.focus();
+    if (focusAction) restoreFocus({ key: focusAction }, true);
+    else if (focus) restoreFocus(focus);
+    else if (fallback && active === doc.body) restoreFocus({ key: fallback });
     focusAction = null;
   };
   const load = async (more = false, workId?: string): Promise<void> => {
@@ -290,7 +362,7 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
           && (selectedThread !== null || seed.record_id === thread.seed_record_id) ? seed.record_id : thread.seed_record_id,
       })) } } : {}), ...(seed ? { replace: true } : {}), ...(record ? { record } : {}) });
   };
-  const run = async (action: string, index: number): Promise<void> => {
+  const run = async (action: string, index: number, actionFocus?: string): Promise<void> => {
     if (busy || loading) return;
     busy = true; error = ''; paint();
     try {
@@ -332,11 +404,12 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
       else if ((action === 'delete' || action === 'cancel-delete') && current) {
         deleteAsked = action === 'delete' ? current.work.revision : null;
         deleteError = '';
+        if (action === 'delete') root.querySelector('details[data-work-panel="actions"]')?.removeAttribute('open');
         focusAction = action === 'delete' ? 'cancel-delete' : 'delete';
       } else if (action === 'confirm-delete' && current && deleteAsked === current.work.revision) {
         try { await callers.delete({ id: current.work.id, expected_revision: current.work.revision }); }
         catch (caught) {
-          // Shown beside the question: it sits at the end of a long page.
+          // Keep the refusal beside the confirmation.
           if (!disposed) deleteError = classifyRpcError(caught).code === 'unknown_method'
             ? 'Update your server to delete followed work.' : humanizeRpcError(caught);
           focusAction = 'cancel-delete';
@@ -350,13 +423,23 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
         else { const location = doc.defaultView?.location; if (location) location.hash = list; }
       }
     } catch (caught) { if (!disposed) error = errorCopy(caught); }
-    finally { if (!disposed) { busy = false; paint(); } }
+    finally { if (!disposed) { busy = false; paint(actionFocus); } }
   };
   const click = (event: Event): void => {
     const target = event.target;
     if (!(target instanceof Element)) return;
     const control = target.closest<HTMLElement>('[data-work-action]');
-    if (control) void run(control.dataset.workAction!, Number(control.dataset.index ?? -1));
+    if (control) void run(control.dataset.workAction!, Number(control.dataset.index ?? -1), control.dataset.workFocus);
+  };
+  const keydown = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape' || event.defaultPrevented || !(event.target instanceof HTMLElement)) return;
+    if (event.target.matches('select')) return;
+    const command = event.target.closest<HTMLDetailsElement>('.work-command[open]');
+    if (!command) return;
+    command.open = false;
+    command.querySelector<HTMLElement>('summary')?.focus({ preventScroll: true });
+    event.preventDefault();
+    event.stopPropagation();
   };
   const input = (event: Event): void => {
     const target = event.target;
@@ -369,7 +452,9 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     const name = target.getAttribute('data-work-field');
     if (name === 'title' || name === 'goal' || name === 'owner_notes' || name === 'resolution_note') { draft[name] = target.value; dirty = true; }
   };
-  root.addEventListener('click', click); root.addEventListener('input', input);
+  root.addEventListener('click', click);
+  root.addEventListener('input', input);
+  root.addEventListener('keydown', keydown);
   paint();
   const loaded = load();
   let polling = false;
@@ -385,11 +470,16 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
       else { current = value; }
       // Polling never replaces form controls or discards unsaved context.
       const notice = root.querySelector('[data-work-updates]');
-      if (notice) notice.textContent = remoteChanged ? 'This work was edited elsewhere. Reload the saved version before saving.'
-        : value.needs_review ? 'Mail or context has changed. Review it to update the current understanding.' : 'The current mail matches the last review.';
+      if (notice) {
+        notice.textContent = updatesText(value);
+        notice.toggleAttribute('data-work-stale', remoteChanged || (value.needs_review && value.work.brief !== null));
+      }
     }, () => {
       const notice = root.querySelector('[data-work-updates]');
-      if (!disposed && !busy && !loading && turn === generation && current?.work.revision === revision && notice) notice.textContent = 'Could not check for new mail. Reload to try again.';
+      if (!disposed && !busy && !loading && turn === generation && current?.work.revision === revision && notice) {
+        notice.textContent = 'Could not check for new mail. Use More actions to reload and try again.';
+        notice.setAttribute('data-work-stale', '');
+      }
     }).finally(() => { polling = false; });
   }, opts.pollMs ?? 30_000);
   return {
@@ -398,6 +488,12 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     unsavedChangesPrompt: () => dirty ? 'Your work context has unsaved changes. Leave without saving?' : null,
     hasInFlightWork: () => busy,
     inFlightWorkPrompt: () => busy ? 'This work is still being saved or reviewed. Leave anyway?' : null,
-    dispose() { disposed = true; generation++; clearInterval(timer); root.removeEventListener('click', click); root.removeEventListener('input', input); root.replaceChildren(); },
+    dispose() {
+      disposed = true; generation++; clearInterval(timer);
+      root.removeEventListener('click', click);
+      root.removeEventListener('input', input);
+      root.removeEventListener('keydown', keydown);
+      root.replaceChildren();
+    },
   };
 };

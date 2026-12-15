@@ -104,6 +104,12 @@ export const createMailThreadReplyPrepareStore = (db: Database.Database, now: ()
       db.prepare("UPDATE mail_thread_reply_prepare SET state = 'idle', turn_id = NULL, updated_at = ? WHERE session_id = ?")
         .run(now(), sessionId);
     },
+    /** D-410 slice 3 — the burst whose newest reply arrived at `newestAt` is an AI automation's to answer: moved past
+     *  with no turn, and not counted against the day's cap, which bounds what the Chat's own turns cost. */
+    pass(sessionId: string, newestAt: number): void {
+      db.prepare(`UPDATE mail_thread_reply_prepare SET handled_until = ?, updated_at = ?
+        WHERE session_id = ? AND state = 'idle' AND handled_until < ?`).run(newestAt, now(), sessionId, newestAt);
+    },
   };
 };
 export type MailThreadReplyPrepareStore = ReturnType<typeof createMailThreadReplyPrepareStore>;
@@ -127,6 +133,9 @@ export const createMailThreadReplyPrepareRuntime = (deps: {
   title(sessionId: string): string | undefined;
   /** Start the read-only turn with the newest reply attached. */
   send(args: { session_id: string; title: string; message: string; reply: ReminderMailReference }): Promise<{ turn_id: string }>;
+  /** D-410 slice 3 — an AI automation works the reply's thread: the Chat's preparation stands down for it, the burst
+   *  passed over without a turn and without counting against the day (§7, §15.4). Absent ⇒ none does. */
+  threadHeld?(reply: ReminderMailReference): boolean;
   /** Whether the turn has an answer with text. */
   answered(sessionId: string, turnId: string): Promise<boolean>;
   auditLog: Pick<AuditLogStore, 'logActivity'>;
@@ -170,7 +179,10 @@ export const createMailThreadReplyPrepareRuntime = (deps: {
       if (!newest || now() - newest.received_at < MAIL_THREAD_REPLY_PREPARE_QUIET_MS) continue;
       let authorized: () => void;
       try { authorized = deps.validateOwner(row.enabled_by); } catch { continue; }
-      if (!available() || !deps.store.claim(row.session_id, newest.received_at, newest)) continue;
+      if (!available()) continue;
+      // D-410 slice 3 — an AI automation works the thread: the burst is its to answer, and costs the Chat's day nothing.
+      if (deps.threadHeld?.(newest) === true) { deps.store.pass(row.session_id, newest.received_at); continue; }
+      if (!deps.store.claim(row.session_id, newest.received_at, newest)) continue;
       starts += 1;
       try {
         authorized();

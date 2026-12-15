@@ -57,6 +57,8 @@ import {
   REST_METHODS,
   OPERATION_ARG_TYPES as OPERATION_ARG_VOCABULARY,
 } from '@recued/contracts';
+// D-410 slice 1b — an op's terms, checked against its own arguments and its pack's other ops.
+import { opTermDeclarationIssues, type RiskTier } from '@recued/contracts';
 import type {
   BulkPackIssue,
   BulkPackManifest,
@@ -1945,7 +1947,16 @@ const PACK_OPERATION_ROW_KEYS = new Set([
   'required_scopes', 'operation_bound_webhook', 'idempotency', 'accepts_media', 'produces_media',
   'request_schema', 'response_schema', 'editable_args', 'result_path', 'pagination',
   'timeout_ms', 'cache_ttl_ms', 'tags', 'record_id_arg',
+  // D-410 slice 1b — what the op does, as Recued's terms (`op-terms.ts`). An older server refuses this key, so a pack
+  // declaring it names a `min_recued_version` newer than `LAST_RECUED_WITHOUT_OP_TERMS` (`validateBulkPack`).
+  'terms',
 ]);
+
+/** An op row's argument names, from bare strings and `{ key }` entries alike. */
+const operationArgKeysOf = (args: unknown): ReadonlySet<string> => new Set(Array.isArray(args)
+  ? args.flatMap((arg) => (typeof arg === 'string' ? [arg]
+    : isPlainObject(arg) && typeof arg.key === 'string' ? [arg.key] : []))
+  : []);
 
 const validateOperations = (
   raw: Record<string, unknown>,
@@ -2159,6 +2170,21 @@ const validateOperations = (
           'pagination may only be declared on read-tier operations');
       }
       validateOperationPagination(row.pagination, `${path}.pagination`, add);
+    }
+  });
+  // D-410 slice 1b — each op's terms, against its own arguments and the pack's other ops: Prepared elsewhere reads
+  // with one of the pack's reads, and Undo is one of its ops that change something (§3.2).
+  const packOps = new Map<string, { readonly risk: RiskTier; readonly argKeys: ReadonlySet<string> }>();
+  for (const entry of raw.operations) {
+    if (isPlainObject(entry) && isNonEmptyString(entry.op)) {
+      packOps.set(entry.op, { risk: entry.risk as RiskTier, argKeys: operationArgKeysOf(entry.args) });
+    }
+  }
+  raw.operations.forEach((entry, idx) => {
+    if (!isPlainObject(entry) || entry.terms === undefined) return;
+    const context = { argKeys: operationArgKeysOf(entry.args), risk: entry.risk as RiskTier, packOps };
+    for (const issue of opTermDeclarationIssues(entry.terms, context, `operations[${idx}].terms`)) {
+      add(issue.severity, `composition_operation_${issue.code}`, issue.path, issue.message);
     }
   });
   return operations;

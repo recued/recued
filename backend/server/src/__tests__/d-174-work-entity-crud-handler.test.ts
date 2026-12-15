@@ -564,7 +564,7 @@ describe('D-174 work_entity.list / get', () => {
     expect(out.entity).toBeNull();
   });
 
-  it('applies booking search/lifecycle filters before pagination and keeps total honest', async () => {
+  it('filters booking pages and resolves customer labels for the returned rows', async () => {
     store.writeBooking({
       id: 'booking-match-1', source_id: RECUED_BUILTIN_SOURCE_ID('booking'),
       title: 'Discovery call', lifecycle_state: 'completed',
@@ -572,22 +572,29 @@ describe('D-174 work_entity.list / get', () => {
     }, NOW);
     store.writeBooking({
       id: 'booking-match-2', source_id: RECUED_BUILTIN_SOURCE_ID('booking'),
-      title: 'Needle review', lifecycle_state: 'completed',
+      title: 'Needle review', lifecycle_state: 'completed', counterparty_contact_id: 'contact-second',
     }, NOW + 1);
     store.writeBooking({
       id: 'booking-open', source_id: RECUED_BUILTIN_SOURCE_ID('booking'),
-      title: 'Needle pending', lifecycle_state: 'confirmed',
+      title: 'Needle pending', lifecycle_state: 'confirmed', counterparty_contact_id: 'contact-outside-page',
     }, NOW + 2);
 
-    const page = await handleWorkEntityList(deps, {
-      kind: 'booking',
-      search: 'needle',
-      booking_lifecycle_states: ['completed'],
-      limit: 1,
-    });
-    expect(page.entities).toHaveLength(1);
-    expect(page.total).toBe(2);
-    expect(page.entities[0]?._kind).toBe('booking');
+    const contacts = {
+      'contact-needle': { name: 'Current customer', email: 'current@example.test', contact_id: 'survivor' },
+      'contact-second': { name: 'Second customer', email: 'second@example.test', contact_id: 'contact-second' },
+    };
+    const resolveContact = vi.fn((id: string) => contacts[id as keyof typeof contacts] ?? null);
+    deps.contactDisplay = { getByContactIdResolved: resolveContact };
+    const query = { kind: 'booking', search: 'needle', booking_lifecycle_states: ['completed'], limit: 1 } as const;
+    const first = await handleWorkEntityList(deps, query);
+    const second = await handleWorkEntityList(deps, { ...query, offset: 1 });
+    expect(first.total).toBe(2);
+    expect(second.total).toBe(2);
+    expect(first.entities).toMatchObject([{ _kind: 'booking', id: 'booking-match-2', counterparty_contact_id: 'contact-second' }]);
+    expect(second.entities).toMatchObject([{ _kind: 'booking', id: 'booking-match-1', counterparty_contact_id: 'contact-needle' }]);
+    expect(first.counterparty_labels).toEqual({ 'contact-second': 'Second customer' });
+    expect(second.counterparty_labels).toEqual({ 'contact-needle': 'Current customer' });
+    expect(resolveContact.mock.calls).toEqual([['contact-second'], ['contact-needle']]);
   });
 
   it('rejects search on unsupported kinds and booking lifecycle on other kinds', async () => {
@@ -1150,6 +1157,130 @@ describe('Start from a local project', () => {
       expect(task.body).toBeUndefined();
     }
   });
+
+  it('copies a reviewed selection into a separate store atomically and confirms the same copy on retry', async () => {
+    seed();
+    const { handlers: source } = makeWorkEntityCrudHandlers(deps)!;
+    const reviewed = await source['work_entity.project.copy.source']({ project_id: 'starter' }, owner);
+    const selection = {
+      project_id: 'starter', revision: reviewed.project.revision, title: 'Onboarding on Work', include_descriptions: true,
+      tasks: reviewed.tasks.filter(task => task.id !== 'skipped').map(task =>
+        ({ id: task.id, revision: task.revision!, due_at: task.due_at })),
+    };
+    await expect(source['work_entity.project.copy.export']({
+      ...selection, tasks: selection.tasks.map(task => ({ ...task, due_at: undefined })),
+    }, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    const copy = await source['work_entity.project.copy.export'](selection, owner);
+    expect(copy.target_completion_at).toBe(originalTarget);
+    expect(copy.tasks.map(task => task.id).sort()).toEqual(['documents', 'kickoff']);
+    expect(copy.tasks.find(task => task.id === 'kickoff')?.blocks_task_ids).toEqual(['documents']);
+
+    const targetDb = new Database(':memory:');
+    try {
+      ensureWorkEntitySchema(targetDb);
+      const destination = createWorkEntityStore(targetDb);
+      for (const source of store.listSources()) destination.registerSource(source);
+      const resolver = createWorkEntityResolver(destination);
+      const { handlers: target } = makeWorkEntityCrudHandlers({
+        store: destination, resolver, dispatchers: createWorkEntityDispatchers({ store: destination, resolver }),
+      })!;
+      const request = { request_id: randomUUID(), copy };
+      await expect(target['work_entity.project.copy.import'](request, ctx('unpaired-copy')))
+        .rejects.toMatchObject({ code: 'unauthorized' });
+      targetDb.exec(`CREATE TEMP TRIGGER fail_transfer BEFORE INSERT ON data_task WHEN new.title = 'Kickoff'
+        BEGIN SELECT RAISE(ABORT, 'test copy failure'); END;`);
+      await expect(target['work_entity.project.copy.import'](request, owner)).rejects.toThrow('test copy failure');
+      expect(destination.listProjects()).toEqual([]);
+      expect(destination.listTasks()).toEqual([]);
+      targetDb.exec('DROP TRIGGER fail_transfer');
+
+      const created = await target['work_entity.project.copy.import'](request, owner);
+      await handleWorkEntityTaskMarkDone(deps, { id: 'documents', done: true });
+      expect(await target['work_entity.project.copy.import'](request, owner)).toEqual(created);
+      await expect(target['work_entity.project.copy.import']({ ...request, copy: { ...copy, title: 'Different copy' } }, owner))
+        .rejects.toMatchObject({ code: 'bad_request' });
+      expect(destination.listProjects()).toEqual([expect.objectContaining({
+        id: created.project_id, title: 'Onboarding on Work', target_completion_at: originalTarget,
+      })]);
+      const tasks = destination.listTasks({ parent_project_id: created.project_id });
+      expect(tasks).toHaveLength(2);
+      const documents = tasks.find(task => task.title === 'Collect documents')!;
+      expect(documents.id).not.toBe('documents');
+      expect(documents).toMatchObject({ due_at: Date.parse('2026-03-04'), body: 'Verify the checklist' });
+      expect(tasks.find(task => task.title === 'Kickoff')).toMatchObject({
+        due_at: Date.parse('2026-03-05T18:00:00Z'), blocks_task_ids: [documents.id],
+      });
+      expect(store.listProjects().map(project => project.id)).toEqual(['starter']);
+    } finally { targetDb.close(); }
+  });
+});
+
+describe('Recently deleted work', () => {
+  const owner = { instance_id: 'owner-browser', client_kind: 'webclient' } as WsClient;
+
+  it('restores the original rows, confirms a retry and rejects an earlier deletion at the same time', async () => {
+    const { handlers } = makeWorkEntityCrudHandlers(deps)!;
+    const note = store.writeNote({ id: 'note', source_id: 'recued.note', title: 'Meeting notes',
+      body: 'Keep the original renewal evidence.' }, NOW - 1);
+    const task = store.writeTask({ id: 'task', source_id: 'recued.task', title: 'Sign the agreement',
+      done: true, completed_at: NOW - 2, due_at: NOW + 10_000, body: 'Send the signed terms.' }, NOW - 1);
+    const move = {
+      kind: 'note' as const, id: note.id,
+      recoverable: { created_at: note.created_at, updated_at: note.updated_at },
+    };
+    expect(await handlers['work_entity.delete'](move, owner)).toMatchObject({ id: note.id, tombstoned: true });
+    expect(await handlers['work_entity.delete'](move, owner)).toMatchObject({ id: note.id, tombstoned: true });
+    expect(eventsFor('note', 'deleted')).toHaveLength(1);
+    await handlers['work_entity.delete']({ kind: 'task', id: task.id }, owner);
+    expect(await handlers['work_entity.get']({ kind: 'note', id: note.id }, owner)).toMatchObject({ entity: null });
+    // Older retained rows have only a deletion timestamp.
+    db.prepare('UPDATE data_note SET deletion_id = NULL WHERE id = ?').run(note.id);
+    const first = await handlers['work_entity.deleted.list']({ limit: 1 }, owner);
+    expect(first.items).toEqual([{ kind: 'task', id: task.id, title: task.title,
+      deleted_at: NOW, deletion_id: expect.any(String) }]);
+    const second = await handlers['work_entity.deleted.list']({ limit: 1, before: first.next! }, owner);
+    expect(second).toEqual({ items: [{ kind: 'note', id: note.id, title: note.title,
+      deleted_at: NOW, deletion_id: `legacy:${NOW}` }], next: null });
+
+    const restoreNote = { kind: 'note' as const, id: note.id, deletion_id: second.items[0]!.deletion_id };
+    expect(await handlers['work_entity.deleted.restore'](restoreNote, owner)).toEqual({ state: 'restored' });
+    expect(await handlers['work_entity.deleted.restore'](restoreNote, owner)).toEqual({ state: 'already_restored' });
+    expect(eventsFor('note', 'updated')).toHaveLength(1);
+    expect(await handlers['work_entity.get']({ kind: 'note', id: note.id }, owner))
+      .toMatchObject({ entity: { id: note.id, body: note.body, created_at: note.created_at } });
+    expect((await handleWorkEntitySearch(deps, { kind: 'note', query: 'renewal' })).groups[0]?.matches)
+      .toEqual([expect.objectContaining({ id: note.id })]);
+    await expect(handlers['work_entity.delete'](move, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+
+    await handlers['work_entity.delete']({ kind: 'note', id: note.id }, owner);
+    await expect(handlers['work_entity.deleted.restore'](restoreNote, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(store.readNote(note.id)?.deleted_at).toBe(NOW);
+    const taskEntry = first.items[0]!;
+    await handlers['work_entity.deleted.restore']({ kind: 'task', id: task.id, deletion_id: taskEntry.deletion_id }, owner);
+    expect(store.listTasks()).toEqual([expect.objectContaining({ id: task.id, done: true,
+      completed_at: task.completed_at, due_at: task.due_at, body: task.body })]);
+    expect(eventsFor('task', 'completed')).toHaveLength(0);
+  });
+
+  it('keeps provider records and repeating occurrences out of recovery and fences browser-only actions', async () => {
+    const { handlers } = makeWorkEntityCrudHandlers(deps)!;
+    store.registerSource({ id: 'provider.note', top_tier_kind: 'note', source_kind: 'connection',
+      source_label: 'Imported notes', write_capable: true, registered_at: NOW });
+    store.writeNote({ id: 'imported', source_id: 'provider.note', body: 'Provider data' }, NOW);
+    store.deleteNote('imported', { tombstone: true, now: NOW });
+    const repeat = store.writeTask({ id: 'repeat', source_id: 'recued.task', title: 'Weekly pickup',
+      due_at: NOW + 86_400_000, repeat: { mode: 'after_completion', frequency: 'weekly', time_zone: 'UTC' } }, NOW);
+    await expect(handlers['work_entity.delete']({ kind: 'task', id: repeat.id,
+      recoverable: { created_at: repeat.created_at, updated_at: repeat.updated_at } }, owner))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+    expect(store.readTask(repeat.id)?.deleted_at).toBeUndefined();
+    store.deleteTask(repeat.id, { tombstone: true, now: NOW });
+    expect(await handlers['work_entity.deleted.list']({}, owner)).toEqual({ items: [], next: null });
+    await expect(handlers['work_entity.deleted.restore']({ kind: 'note', id: 'imported', deletion_id: 'receipt' }, owner))
+      .rejects.toMatchObject({ code: 'not_found' });
+    await expect(handlers['work_entity.deleted.list']({}, { instance_id: 'cli', client_kind: 'cli' } as WsClient))
+      .rejects.toMatchObject({ code: 'unauthorized' });
+  });
 });
 
 describe('D-174 makeWorkEntityCrudHandlers slice', () => {
@@ -1165,17 +1296,86 @@ describe('D-174 makeWorkEntityCrudHandlers slice', () => {
       'work_entity.project.items',
       'work_entity.project.copy.source',
       'work_entity.project.copy.create',
+      'work_entity.project.copy.export',
+      'work_entity.project.copy.import',
+      'work_entity.project.closeout.review',
+      'work_entity.project.closeout.apply',
+      'work_entity.project.closeout.history',
+      'work_entity.project.replan.review',
+      'work_entity.project.replan.apply',
+      'work_entity.project.work_hold.review',
+      'work_entity.project.work_hold.apply',
+      'work_entity.project.date_plan.read',
+      'work_entity.project.date_plan.save',
+      'work_entity.project.conversations.list',
+      'work_entity.project.conversations.link',
+      'work_entity.project.conversations.unlink',
+      'work_entity.project.files.list',
+      'work_entity.project.files.attach',
+      'work_entity.project.files.detach',
+      'work_entity.note.files.list',
+      'work_entity.note.files.attach',
+      'work_entity.note.files.detach',
+      'work_entity.project.time.read',
+      'work_entity.project.time.estimate',
       'work_entity.linked_from',
+      'work_entity.meeting_note.get',
+      'work_entity.meeting_note.change',
       'work_entity.search',
       'work_entity.list',
       'work_entity.get',
+      'work_entity.note.share.review',
+      'work_entity.note.share.create',
+      'work_entity.note.share.revoke',
+      'work_entity.note.versions.list',
+      'work_entity.note.versions.preview',
+      'work_entity.note.versions.restore',
+      'work_entity.note.procedures.read',
+      'work_entity.note.procedures.list',
+      'work_entity.note.procedures.approve',
+      'work_entity.note.procedures.acknowledgments.list',
+      'work_entity.note.procedures.acknowledgments.send',
+      'work_entity.note.append.review',
+      'work_entity.note.append.apply',
+      'work_entity.note.shared_append',
+      'work_entity.note.task_tracking.review',
+      'work_entity.note.task_tracking.apply',
+      'work_entity.note.task_tracking.start',
+      'work_entity.note.markdown_import.preview',
+      'work_entity.note.markdown_import.apply',
+      'work_entity.note.markdown_import.relink',
       'work_entity.upsert',
       'work_entity.task.mark_done',
+      'work_entity.task.checklist.set_checked',
       'work_entity.task.repeat.change',
+      'work_entity.task.deadlines.review',
+      'work_entity.task.deadlines.apply',
+      'work_entity.task.date_batch.write',
+      'work_entity.task.date_batch.review',
+      'work_entity.task.date_batch.undo',
+      'work_entity.task.pending_title.review',
+      'work_entity.task.pending_title.use_source',
+      'work_entity.task.time.read',
+      'work_entity.task.time.pending',
+      'work_entity.task.time.engagements',
+      'work_entity.task.time.move_review',
+      'work_entity.task.time.split_review',
+      'work_entity.task.time.change',
+      'work_entity.task.updates.add',
+      'work_entity.task.handoff.read',
+      'work_entity.task.handoff.create',
+      'work_entity.task.handoff.revoke',
+      'work_entity.task.handoff.batch.review',
+      'work_entity.task.handoff.batch.create',
+      'work_entity.task.handoff.batch.revoke',
+      'work_entity.task.duplicates.review',
+      'work_entity.task.duplicates.change',
       'work_entity.commitment.fulfill',
       'work_entity.commitment.cancel',
       'work_entity.refund_credits.read',
       'work_entity.refund_credits.change',
+      'work_entity.deleted.list',
+      'work_entity.deleted.restore',
       'work_entity.delete',
     ]);
   });

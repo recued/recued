@@ -53,6 +53,76 @@ const DATA_CHAT_RETURN = 'data-recued-data-route-chat-return';
 
 installFullAppHooks();
 
+test('a changed MCP tool leads to the exact Kitchen step after the pack is updated', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.addInitScript(() => {
+    const name = 'project-server';
+    const pack_slug = 'mcp-07a36a5207a36a5207a36a5207a36a52';
+    const recipe_id = 'morning-projects';
+    const operation_id = `recued-local.${pack_slug}.project_create_c93d3170`;
+    const uses = [{
+      recipe_id, name: 'Morning projects',
+      steps: [{ step_id: 'create_project', operation_id }],
+      schedules: [{ schedule_id: 'weekday-projects', enabled: true, cron_expression: '0 9 * * 1-5' }],
+    }];
+    let installed = false;
+    window.__connectionsFixture = async (method, args) => {
+      if (method === 'collection.connection.list') return { result: { connections: [{
+        kind: 'mcp', name, display_name: 'Project server', updated_at: 10, health: { status: 'ok', last_probed_at: 11 },
+      }] } };
+      if (method === 'collection.connection.mcpPackStatus') return { result: {
+        pack_slug, status: installed ? 'current' : 'drifted', added: 1, removed: 1,
+      } };
+      if (method === 'collection.connection.mcpPackPreview') return { result: {
+        pack_slug,
+        rows: [{ op: 'project_create_1b929b60', tool: 'project.create', stored: { risk: 'write', approval: 'ask' } }],
+        changes: installed ? { tools: [], unresolved: uses } : {
+          tools: [{
+            tool: 'project.create', kind: 'changed', uses,
+            fields: { added: ['project_id'], removed: [], changed: [], now_required: ['project_id'], now_optional: [] },
+          }], unresolved: [],
+        },
+      } };
+      if (method === 'collection.connection.mcpPackCommit') {
+        installed = true;
+        return { result: { pack_slug, operations: 1 } };
+      }
+      if (method === 'recipe.webhook.status') return { result: {
+        webhook: { declared: false, configured: false, armed: false, bindings: [] },
+      } };
+      if (method === 'recipe.get' && (args as { recipe_id: string }).recipe_id === recipe_id) {
+        return { result: { recipe: { recipe_id, version: 1, publisher_id: 'kitchen', recipe: {
+          recipe_id, version: 1, ttl: 0, output: { sidebar: [] },
+          metadata: { name: 'Morning projects', description: 'Project setup', author: 'Local', supported_platforms: [] },
+          variables: {}, prefetch_steps: [],
+          steps: [
+            { id: 'another_step', op: 'core.document.read', args: {} },
+            { id: 'create_project', op: operation_id, args: {} },
+          ],
+        } } } };
+      }
+      return undefined;
+    };
+  });
+  await page.goto(`${HARNESS_URL}?settle_reads=1&oauth=ready&connection=webhooks#connections/others`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const route = page.locator(`[${CONNECTIONS_ROUTE}]`);
+  const details = route.getByRole('region', { name: 'Connection details', exact: true });
+  await route.locator('[data-connections-inventory-workspace]').getByRole('button', { name: /^Project server/ }).click();
+  await details.getByRole('button', { name: 'Review changed tools' }).click();
+  const review = route.locator('[data-mcp-pack-review]');
+  await expect(review.getByText('Required now — project_id')).toBeVisible();
+  await expect(review.getByText('Schedule weekday-projects · Enabled', { exact: false })).toBeVisible();
+  await review.getByRole('button', { name: 'Install pack' }).click();
+  await details.getByRole('button', { name: 'Review tools', exact: true }).click();
+  await expect(review.getByRole('heading', { name: 'Recipe steps to repair' })).toBeVisible();
+  await review.getByRole('link', { name: 'Open step create_project' }).click();
+  await expect(page).toHaveURL(/#kitchen\/recipe\/morning-projects\/step\/create_project$/);
+  const step = page.locator('[data-recued-recipe-editor-step="create_project"]');
+  await expect(step).toHaveAttribute('open', '');
+  await expect(step.locator('[data-recued-recipe-editor-field="op"]')).toBeFocused();
+});
+
 test('the Connections landing explains the choices and starts with one clear action', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => window.__app.setHash('#connections'));
@@ -1726,7 +1796,8 @@ test('the first mailbox enrolment ends by opening Proposals', async ({ page }) =
   await expect(page).toHaveURL(/#yours\/proposals$/);
   await expect(route).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'Yours', level: 1 })).toBeVisible();
-  // "What is read" is a disclosure on Yours since df90904f4, not a heading.
+  await page.getByLabel('More actions for Proposals', { exact: true }).click();
+  await page.getByRole('button', { name: 'What is read', exact: true }).click();
   await expect(page.locator('summary').filter({ hasText: /^What is read$/u })).toBeVisible();
 });
 
@@ -1752,6 +1823,8 @@ test('D-405 slice 7 — the first mailbox, from a chat answer\'s "Connect your m
   await route.getByRole('button', { name: 'Connect account' }).click();
 
   await expect(page).toHaveURL(/#yours\/proposals\/return\/chat\/chat_1\/message_mail_answer$/u);
+  await page.getByLabel('More actions for Proposals', { exact: true }).click();
+  await page.getByRole('button', { name: 'What is read', exact: true }).click();
   await expect(page.locator('summary').filter({ hasText: /^What is read$/u })).toBeVisible();
   const proposalsBack = page.locator('[data-yours-back-to-chat]');
   await expect(proposalsBack).toHaveText('Back to chat');
@@ -1764,6 +1837,8 @@ test('⛔ D-405 slice 7 — Proposals opened any other way offer no way back to 
   await page.goto(`${HARNESS_URL}`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#yours/proposals'));
+  await page.getByLabel('More actions for Proposals', { exact: true }).click();
+  await page.getByRole('button', { name: 'What is read', exact: true }).click();
   await expect(page.locator('summary').filter({ hasText: /^What is read$/u })).toBeVisible();
   await expect(page.locator('[data-yours-back-to-chat]')).toHaveCount(0);
 });

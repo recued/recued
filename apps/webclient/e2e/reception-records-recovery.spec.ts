@@ -99,24 +99,27 @@ for (const action of ['approve', 'approve-allow', 'reject'] as const) test(`Rece
   const first = reviewInboxItem();
   await openReceptionReview(page, { section: 'inbox', items: [first, reviewInboxItem({ hold_id: HOLD_B, args: first.args,
     preview: { title: 'Prepare the customer project brief', subtitle: 'Partner intake' } })] });
+  await inboxRow(page).press('Enter');
   const oldButton = await inboxDecision(page, action).elementHandle();
   const oldForm = await page.getByRole('form', { name: 'Review customer billing request' }).elementHandle();
+  await page.getByRole('button', { name: 'Back to Inbox', exact: true }).press('Enter');
   await inboxRow(page, HOLD_B).focus(); await page.keyboard.press('Enter');
   await expect(page.getByRole('heading', { name: 'Prepare the customer project brief', exact: true })).toBeFocused();
   await oldButton!.evaluate(node => (node as HTMLButtonElement).click());
   if (action === 'approve') await oldForm!.evaluate(node => node.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
   expect(await receptionWrites(page)).toEqual([]);
-  await expect(inboxRow(page, HOLD_A)).toBeVisible();
+  await expect(inboxRow(page, HOLD_A)).toHaveCount(1);
   await expect(inboxRow(page, HOLD_B)).toHaveAttribute('aria-selected', 'true');
 });
 
 test('Reception pending decision guards departure and does not relist after accepted departure', async ({ page }) => {
   await openReceptionReview(page, { section: 'inbox', held: [INBOX_REJECT] });
+  await inboxRow(page).press('Enter');
   await inboxDecision(page, 'reject').focus(); await page.keyboard.press('Enter');
   await expect.poll(() => page.evaluate(method => window.__receptionReview.pending(method), INBOX_REJECT)).toBe(1);
   const decline = page.waitForEvent('dialog').then(dialog => dialog.dismiss());
   await page.evaluate(() => window.__app.setHash('#settings')); await decline;
-  await expect(inboxRow(page)).toBeVisible();
+  await expect(inboxDecision(page, 'reject')).toBeVisible();
   const accept = page.waitForEvent('dialog').then(dialog => dialog.accept());
   await page.evaluate(() => window.__app.setHash('#settings')); await accept;
   await expect(inboxRow(page)).toHaveCount(0);
@@ -129,6 +132,7 @@ test('Reception pending decision guards departure and does not relist after acce
 
 for (const outcome of ['failed', 'saved', 'saved-read-failed'] as const) test(`Reception ${outcome} decision preserves later shell focus`, async ({ page }) => {
   await openReceptionReview(page, { section: 'inbox', held: [INBOX_APPROVE] });
+  await inboxRow(page).press('Enter');
   await inboxDecision(page, 'approve').focus(); await page.keyboard.press('Enter');
   await expect.poll(() => page.evaluate(method => window.__receptionReview.pending(method), INBOX_APPROVE)).toBe(1);
   if (outcome === 'saved-read-failed') await page.evaluate(method => window.__receptionReview.failing.push(method), INBOX_LIST);
@@ -146,11 +150,13 @@ test('Reception attachment acknowledgment preserves keyboard focus and applies o
     attachment: { file_id: 'review-file', filename: 'Customer brief.pdf', mime_type: 'application/pdf', size: 1200, scan_status: 'unscanned' },
   }), reviewInboxItem({ hold_id: HOLD_B, preview: { title: 'Second attachment' },
     attachment: { file_id: 'review-file-2', filename: 'Second brief.pdf', mime_type: 'application/pdf', size: 2400, scan_status: 'unscanned' } })] });
-  const acknowledge = page.getByRole('checkbox', { name: 'I have looked at this file. Attach it anyway' });
+  const acknowledge = page.getByRole('checkbox', { name: 'I have reviewed the attachment and want to continue.' });
+  await inboxRow(page).press('Enter');
   await expect(inboxDecision(page, 'approve')).toBeDisabled();
   await acknowledge.focus(); await page.keyboard.press('Space');
   await expect(acknowledge).toBeChecked(); await expect(acknowledge).toBeFocused();
   await expect(inboxDecision(page, 'approve')).toBeEnabled();
+  await page.getByRole('button', { name: 'Back to Inbox', exact: true }).press('Enter');
   await inboxRow(page, HOLD_B).focus(); await page.keyboard.press('Enter');
   await expect(acknowledge).not.toBeChecked();
   await expect(inboxDecision(page, 'approve')).toBeDisabled();
@@ -175,6 +181,7 @@ test('Reception checkbox label and cleared optional field reach the exact approv
     args: { ...item.args, confirmed: true }, arg_schema: { fields: [...item.arg_schema.fields,
       { key: 'confirmed', type: 'boolean', label: 'Confirmed', required: false }] },
   })] });
+  await inboxRow(page).press('Enter');
   await page.getByText('Confirmed', { exact: true }).click();
   await expect(page.getByRole('checkbox', { name: 'Confirmed', exact: true })).not.toBeChecked();
   await page.getByRole('textbox', { name: 'Note', exact: true }).fill('');
@@ -184,4 +191,66 @@ test('Reception checkbox label and cleared optional field reach the exact approv
     args: { hold_id: HOLD_A, edits: { note: null, confirmed: false } } }]);
   await page.evaluate(method => window.__receptionReview.release(method), INBOX_APPROVE);
   await expect(inboxRow(page)).toHaveCount(0);
+});
+
+test('Reception phone review keeps decisions in reach and returns to the same queue row and draft', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 620 });
+  const fields = reviewInboxItem().arg_schema.fields;
+  const items = Array.from({ length: 18 }, (_, index) => {
+    const title = `Customer request ${index + 1}`;
+    return reviewInboxItem({
+      hold_id: `hold-queue-${index}`,
+      preview: { title },
+      args: { title },
+      arg_schema: { fields: [...fields, ...Array.from({ length: 8 }, (_, field) => ({
+        key: `detail_${field}`, type: 'string' as const, label: `Detail ${field + 1}`, required: false,
+      }))] },
+    });
+  });
+  await openReceptionReview(page, { section: 'inbox', items });
+
+  const scroller = page.locator('[data-recued-webclient-content]');
+  const scrollTop = () => scroller.evaluate(element => element.scrollTop);
+  const row = inboxRow(page, 'hold-queue-12');
+  const heading = page.getByRole('heading', { name: 'Customer request 13', exact: true });
+  const title = page.getByLabel('Title', { exact: true });
+  const reason = page.getByLabel('Why you are saying no', { exact: true });
+  const back = page.getByRole('button', { name: 'Back to Inbox', exact: true });
+  await row.scrollIntoViewIfNeeded();
+  await row.focus();
+  const queuePosition = await scrollTop();
+  expect(queuePosition).toBeGreaterThan(0);
+  await expect(inboxDecision(page, 'approve')).toBeHidden();
+  await row.press('Enter');
+
+  await expect(heading).toBeFocused();
+  for (const target of [heading, title, inboxDecision(page, 'approve'), inboxDecision(page, 'reject')]) {
+    await expect(target).toBeInViewport({ ratio: 1 });
+  }
+  expect(await scrollTop()).toBe(0);
+  await expect(row).toBeHidden();
+  await title.fill('Customer request 13 revised');
+  for (const label of ['Note', 'Detail 1', 'Detail 2', 'Detail 3', 'Detail 4']) {
+    await page.keyboard.press('Tab');
+    const field = page.getByLabel(label, { exact: true });
+    await expect(field).toBeFocused();
+    await expect.poll(() => field.evaluate(element => {
+      const box = element.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.bottom - 2);
+      return element.contains(hit);
+    })).toBe(true);
+  }
+  await page.locator('summary').filter({ hasText: 'Add a rejection reason' }).click();
+  await reason.fill('Confirm the billing details first.');
+  await back.press('Enter');
+
+  await expect(row).toBeFocused();
+  await expect(row).toBeInViewport({ ratio: 1 });
+  expect(await scrollTop()).toBe(queuePosition);
+  await row.press('Enter');
+  await expect(heading).toBeFocused();
+  await expect(title).toHaveValue('Customer request 13 revised');
+  await expect(reason).toBeVisible();
+  await expect(reason).toHaveValue('Confirm the billing details first.');
+  expect(await receptionWrites(page)).toEqual([]);
 });

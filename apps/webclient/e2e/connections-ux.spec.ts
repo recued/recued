@@ -334,6 +334,26 @@ test('IMAP credentials can fail verification, retry and save while retaining the
   await expect(route(page).getByRole('button', { name: 'Update credentials', exact: true })).toBeFocused();
 });
 
+test('D-410 ruling 28 — an IMAP mailbox\'s sender check draws once its read lands, keeping focus; Pin it hands focus on', async ({ page }) => {
+  // Held, so the page is seen before the read lands and again after: a read that never lands tests only the first.
+  await page.goto(origin + '/full-app-harness.html?settle_reads=1&oauth=ready&connection=webhooks&hold_rpc=collection.mail.checker_pin.get'
+    + '#connections/mail/work-imap');
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const heading = route(page).locator('[data-accounts-detail-heading]');
+  await expect(heading).toHaveText('work-imap');
+  await heading.focus();
+  const section = route(page).locator('[data-accounts-checker-pin]');
+  await expect(section).toHaveCount(0);
+  await page.evaluate(() => window.__app.releaseRpcResponses?.('collection.mail.checker_pin.get'));
+  await expect(section).toHaveAttribute('data-state', 'unpinned');
+  await expect(heading).toBeFocused();
+  // Pin it from the keyboard: the code shows, and focus moves on to what comes next rather than falling to the page.
+  await section.getByRole('button', { name: 'Pin it', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(section.locator('[data-accounts-checker-pin-code]')).toHaveText('204811');
+  await expect(section.getByRole('button', { name: 'Check again', exact: true })).toBeFocused();
+});
+
 test('CalDAV credential repair retains its calendar and hides SMTP fields', async ({ page }) => {
   await go(page, '#connections/calendar/work-caldav'); await route(page).getByRole('button', { name: 'Update credentials', exact: true }).click();
   await expect(route(page).locator('[data-account-password-field="smtp"]')).toHaveCount(0);
@@ -368,6 +388,75 @@ test('Files lists local and cloud sources with direct browse and authentication 
   await expect(route(page).getByRole('link', { name: 'Amazon S3', exact: true })).toHaveAttribute('href', '#connections/others/enroll/s3');
   await route(page).getByRole('searchbox').fill('Work Drive'); await expect(route(page).locator('.accounts-row')).toHaveCount(1);
   await expect(route(page).getByRole('searchbox')).toBeFocused();
+});
+
+test('changes the path of a local folder only after reviewing the current preview', async ({ page }) => {
+  await go(page, '#chat');
+  await page.evaluate(() => {
+    const base = window.__connectionsFixture!;
+    let applied = false;
+    const requests: unknown[] = [];
+    Object.assign(window, { __folderPathChanges: requests });
+    window.__connectionsFixture = async (method, input) => {
+      if (method === 'collection.listInstances') {
+        const response = await base(method, input);
+        const { instances } = response!.result as { instances: Array<{ slug: string }> };
+        return { result: { instances: instances.map(row => row.slug === 'documents' ? { ...row, file_folder_path_available: true } : row) } };
+      }
+      const request = input as { slug: string; path: string; revision?: string };
+      if (method === 'collection.file.folder_path.preview') {
+        if (!request.path.startsWith('/volume/'))
+          return { error: { code: 'probe_failed', message: 'Recued could not read the destination folder.' } };
+        return { result: { current_path: '/original/documents', path: request.path, revision: request.path,
+          present: 2, changed: 1, missing: 1, added: 0,
+          examples: [{ path: 'old.txt', change: 'missing' }, { path: 'brief.txt', change: 'changed' }] } };
+      }
+      if (method === 'collection.file.folder_path.apply') {
+        requests.push(request);
+        if (!applied) {
+          applied = true;
+          return { error: { code: 'resource_changed', message: 'The destination changed. Preview the folder again.' } };
+        }
+        return { result: { path: request.path } };
+      }
+      return base(method, input);
+    };
+    window.__app.setHash('#connections/file/documents');
+  });
+
+  const opener = route(page).getByRole('button', { name: 'Change folder path…', exact: true });
+  await opener.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Change folder path', exact: true });
+  const input = dialog.getByRole('searchbox', { name: 'New folder path' });
+  const preview = dialog.getByRole('button', { name: 'Preview folder', exact: true });
+  const confirm = dialog.getByRole('button', { name: 'Change folder path', exact: true });
+  await expect(input).toBeFocused();
+  await input.fill('/missing/path');
+  await preview.click();
+  await expect(dialog.getByRole('status')).toContainText('could not read the destination');
+  await input.fill('/volume/documents');
+  await preview.click();
+  await expect(dialog.getByText('old.txt', { exact: true })).toBeVisible();
+  await expect(confirm).toBeFocused();
+  await input.fill('/volume/moved');
+  await expect(confirm).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Cancel' }).press('Enter');
+  await expect(opener).toBeFocused();
+
+  await opener.press('Enter');
+  await input.fill('/volume/moved');
+  await preview.click();
+  await confirm.click();
+  await expect(dialog.getByRole('status')).toContainText('Preview the folder again');
+  await expect(confirm).toHaveCount(0);
+  await preview.click();
+  await confirm.click();
+  await expect(dialog.getByRole('status')).toContainText('Folder path changed to /volume/moved');
+  await dialog.getByRole('button', { name: 'Close', exact: true }).press('Enter');
+  await expect(opener).toBeFocused();
+  const requests = await page.evaluate(() => (window as Window & { __folderPathChanges?: unknown[] }).__folderPathChanges);
+  expect(requests).toEqual(Array.from({ length: 2 }, () => ({ slug: 'documents', path: '/volume/moved', revision: '/volume/moved' })));
+  await expect(route(page).getByRole('link', { name: 'Browse files', exact: true }).first()).toHaveAttribute('href', '#data/files/source/documents');
 });
 
 test('desktop Files opens the exact local and cloud sources and restores the workspace on Back', async ({ page }) => {

@@ -7,6 +7,8 @@
 
 import { totalRecord } from '@recued/contracts';
 import { AI_MODELS_WORKSPACE_STYLES } from './ai-models-workspace-styles.js';
+import { mountRecipeModelComparisonPanel, RECIPE_MODEL_COMPARISON_STYLES, type RecipeModelComparisonPorts } from './recipe-model-comparison-panel.js';
+import { renderAiBudgetUsage } from './ai-budget-usage.js';
 import type { ServerLlmSourceLastCall, ServerLlmUsageResponse } from '@recued/contracts';
 import {
   resolveFreePoolDataUse, freePoolDataUseNotice, suggestFreePoolEntryId,
@@ -590,6 +592,7 @@ export interface MountAiModelsPageOptions {
   runGetInstallOffers?: () => Promise<{ enabled: boolean }>;
   runSetInstallOffers?: (args: { enabled: boolean }) => Promise<{ enabled: boolean }>;
   runProbeLlmSource?: AiModelsProbeSourceCaller;
+  modelComparison?: RecipeModelComparisonPorts;
   runGetLlmPrompts?: AiModelsLlmPromptsGetCaller;
   runSetLlmPrompt?: AiModelsLlmPromptSetCaller;
   runGetConfigSchema?: AiModelsConfigSchemaGetCaller;
@@ -620,6 +623,7 @@ export interface AiModelsPageMount {
   whenLoaded(): Promise<void>;
   /** True while any user-started AI configuration write is unresolved. */
   hasInFlightWork(): boolean;
+  closeModelComparison(): void;
   /** Set the global default to a configured source (slot id or `'free_pool'`,
    *  from the resolved model's options). Persists the source's layer + § A.14
    *  slot hint. */
@@ -1628,6 +1632,11 @@ export const mountAiModelsPage = (
     });
   }
 
+  const comparisonHost = !chatSetupMode && opts.modelComparison ? doc.createElement('section') : null;
+  if (comparisonHost) markControl(comparisonHost, 'model_comparison');
+  const comparison = comparisonHost && opts.modelComparison
+    ? mountRecipeModelComparisonPanel(doc, comparisonHost, opts.modelComparison) : null;
+
   const hasAiModelsInFlightWork = (): boolean =>
     !disposed
     && (
@@ -1646,6 +1655,7 @@ export const mountAiModelsPage = (
       || embeddingsSlotSavePending
       || transcriptionSlotSavePending
       || chatSetupSubmitting
+      || comparison?.hasInFlightWork() === true
       || cacheCard?.hasInFlightWork() === true
     );
 
@@ -4858,6 +4868,7 @@ export const mountAiModelsPage = (
   };
 
   const activateAiTab = (tab: AiModelsTab, focus = false): void => {
+    if (tab !== 'providers') comparison?.close();
     aiTab = tab;
     for (const item of aiTabItems) {
       const active = item.id === tab;
@@ -4902,6 +4913,7 @@ export const mountAiModelsPage = (
     // The cache sub-mount keeps its DOM, but detaching its host below still
     // drops native focus. Restore the same child after re-parenting it.
     const cacheFocus = active != null && cacheHost?.contains?.(active) ? active : null;
+    const comparisonFocus = active != null && comparisonHost?.contains?.(active) ? active : null;
     const focusedTab = active !== undefined && active !== null
       ? active.getAttribute?.(AI_MODELS_TAB_ATTR) ?? null
       : null;
@@ -5023,10 +5035,12 @@ export const mountAiModelsPage = (
     renderChatBehaviour(panels.preference);
     renderByok(panels.providers);
     renderFreePool(panels.providers);
+    if (comparisonHost) panels.providers.appendChild(comparisonHost);
     renderEmbeddingsSlot(panels.providers);
     renderTranscriptionSlot(panels.providers);
     renderSlotClearDialog(panels.providers);
     renderPrompts(panels.prompts);
+    if (llmUsage) renderAiBudgetUsage(panels.usage, llmUsage);
     renderAiPolicy(panels.usage);
     renderBudget(panels.usage);
     // The LLM result cache card is a persistent sub-mount — re-parent its
@@ -5076,6 +5090,10 @@ export const mountAiModelsPage = (
       });
     }
     if (!focusRestored) focusRestored = restoreOwnedFocus(ownedFocus);
+    if (!focusRestored && comparisonFocus && aiTab === 'providers') {
+      comparisonFocus.focus?.({ preventScroll: true });
+      focusRestored = true;
+    }
     if (!focusRestored && cacheFocus !== null && aiTab === 'usage') {
       cacheFocus.focus?.({ preventScroll: true });
       focusRestored = true;
@@ -5302,6 +5320,7 @@ export const mountAiModelsPage = (
     },
     whenLoaded: () => pendingLoad,
     hasInFlightWork: hasAiModelsInFlightWork,
+    closeModelComparison: () => comparison?.close(),
     setModelPreference: async (sourceId) => {
       // D-174 R28 Slice A — the picker and the rpc both speak `source_id`, so
       // we persist the chosen id directly (no layer/hint round-trip; the server
@@ -5880,6 +5899,7 @@ export const mountAiModelsPage = (
       sourceProbeVersions.clear();
       for (const unsubscribe of unsubscribers) unsubscribe();
       if (cacheCard !== null) cacheCard.dispose();
+      comparison?.dispose();
       poolRemoveFocusTrap?.release();
       poolRemoveFocusTrap = null;
       slotClearFocusTrap?.release();
@@ -6380,4 +6400,5 @@ export const AI_MODELS_PAGE_STYLES = `
   }
 }
 ${AI_MODELS_WORKSPACE_STYLES}
+${RECIPE_MODEL_COMPARISON_STYLES}
 `;

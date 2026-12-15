@@ -1,6 +1,6 @@
 import type { RuntimeConfigStore } from '@recued/config';
 import type { NotificationBlock } from '@recued/notification';
-import type { AuditLogStore, CheckpointStore } from '@recued/storage';
+import type { AuditLogStore, CheckpointStore, CommitStore } from '@recued/storage';
 import type { AuditRetention } from '../audit-retention.js';
 import type { BackgroundServiceRegistry } from '../composition/bin/wire-background-services.js';
 import { composeRetentionPruners } from '../composition/bin/wire-retention-pruners.js';
@@ -58,10 +58,18 @@ export interface StartRetentionPrunersOptions {
    *  missing block skips prompt bookkeeping only). */
   readonly checkpointStore: CheckpointStore | undefined;
   readonly auditLog: AuditLogStore | undefined;
+  readonly commitStore?: CommitStore | undefined;
   readonly gatedActionStore?: GatedActionStore | undefined;
   /** D-329 — an expired raw-op hold settles the AI app's action, and the chat's held write. */
   readonly mcpActionStore?: Pick<import('../mcp-action-store.js').McpActionStore, 'finish'> | undefined;
   readonly chatRunSettledSink?: ((settled: import('../preflight-resumer.js').PreflightRunSettled) => void) | undefined;
+  /** D-410 ruling 23, step 23a — an expired approval ends its knot: its exit, and a held run's run-outcome event. */
+  readonly runDecisions?: import('../knot-exits.js').KnotExitStore | undefined;
+  readonly warehouseBus?: Pick<import('@recued/warehouse-events').WarehouseEventBus, 'emit'> | undefined;
+  /** D-410 ruling 23, step 23b — the workflow an expired held run is a knot of, which its outcome names. */
+  readonly workflows?: Pick<import('../storage/workflow-store.js').WorkflowStore, 'knotOf'> | undefined;
+  /** D-410 ruling 23, step 23c — each workflow's state: an expired approval's knot, and the hourly sweep. */
+  readonly workflowStates?: Pick<import('../workflow-states.js').WorkflowStates, 'knotEnded' | 'sweep'> | undefined;
   readonly executionCaseLifecycle: ExecutionCaseLifecycle | undefined;
   readonly notificationBlock:
     | Pick<

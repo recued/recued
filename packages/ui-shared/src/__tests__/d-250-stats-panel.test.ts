@@ -252,7 +252,7 @@ describe('D-250 § D7 — coverage is shown, not assumed', () => {
       diagnostics: { unclassified_runs: 2, streak_reset_for_gap: true } } }));
     expect(html).toContain('Coverage and diagnostics');
     expect(html).toContain('unclassified runs');
-    expect(html).toContain('not zero');
+    expect(html).toContain('A measured zero appears as a number.');
   });
 
   it('says so plainly when there are no gaps', () => {
@@ -261,8 +261,8 @@ describe('D-250 § D7 — coverage is shown, not assumed', () => {
 
   it('⛔ RAW COUNTS ARE BEHIND A DISCLOSURE, not the headline (§ D5.1)', () => {
     const html = render(out({ snapshot: { ...out().snapshot!, diagnostics: { unclassified_runs: 2 } } }));
-    expect(html).toContain('<details');
-    expect(html.indexOf('stats-cards')).toBeLessThan(html.indexOf('<details'));
+    expect(html).toMatch(/aria-controls="recued-stats-coverage" aria-expanded="false"/);
+    expect(html).toMatch(/id="recued-stats-coverage"[^>]* hidden>/);
   });
 });
 

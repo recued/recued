@@ -52,13 +52,15 @@ it.each([
     expect(run.errors[0].message).toBe(message);
   });
 
-const fixture = (changed: 'none' | 'url' | 'document' | 'loading' | 'truncated' | 'editable' | 'read-failed' | 'uncertain' | 'unknown-url' = 'none') => {
+const fixture = (changed: 'none' | 'url' | 'document' | 'loading' | 'truncated' | 'editable' | 'read-failed' | 'uncertain' | 'unknown-url'
+  | 'gone' = 'none') => {
   let reads = 0;
   const dispatch = vi.fn(async (request: DispatchRequest): Promise<DispatchOutcome> => {
     const reply = { kind: 'completed' as const, bridge_client_token_id: 'owner', attempts: 1,
       result: { command_id: 'c', duration_ms: 1, bridge_version: '0.0.12', idempotency_key_seen: false, status: 'ok' as const, outputs: {} } };
     if (request.action === 'fill') return { ...reply, result: { ...reply.result, status: 'error',
       error: changed === 'uncertain' ? { code: 'delivery_uncertain', message: 'No acknowledgment' }
+        : changed === 'gone' ? { code: 'selector_not_found', message: BRIDGE_PAGE_GONE_MESSAGE }
         : { code: 'value_not_applied', message: 'The element is not a field or an editor.' } } };
     reads++;
     if (reads > 1 && changed === 'read-failed') throw Error('No observation');
@@ -98,6 +100,18 @@ it('adds the existing control correction from a refused fill\'s passive observat
   expect(dispatch.mock.calls.map(([request]) => request.action)).toEqual(['inspect', 'fill', 'reread']);
 });
 
+it('preserves the Bridge document refusal without rereading the unavailable handle', async () => {
+  const { run, dispatch } = await failedFill('gone');
+  expect(run.success).toBe(false);
+  const failure = readBrowserFailure({ ...run.errors[0], browser_failure: { slug: 'dom-act', details: run.errors[0]?.details } });
+  expect(failure?.details.batch_progress).toMatchObject({ failed_step: 1, completed_steps: [],
+    effects: [{ step: 1, attempted: 1, acknowledged: 0 }], page_state: 'unknown' });
+  expect(native(run).browser_state).toMatchObject({ before_page: page, action_status: 'refused',
+    transition: 'unknown', view_status: 'unavailable', reason: 'document_unavailable' });
+  expect(native(run).browser_state).not.toHaveProperty('current_page');
+  expect(dispatch.mock.calls.map(([request]) => request.action)).toEqual(['inspect', 'fill']);
+});
+
 it.each(['url', 'document', 'loading', 'truncated', 'editable', 'read-failed', 'uncertain', 'unknown-url'] as const)(
   'does not infer a clickable replacement after a %s observation', async changed => {
     const { run, dispatch } = await failedFill(changed);
@@ -109,6 +123,60 @@ it.each(['url', 'document', 'loading', 'truncated', 'editable', 'read-failed', '
     if (changed === 'uncertain') expect(native(run).browser_state).toMatchObject({ action_status: 'uncertain', view_status: 'unavailable', reason: 'delivery_uncertain' });
     expect(dispatch.mock.calls.filter(([request]) => request.action === 'fill')).toHaveLength(1);
     expect(dispatch.mock.calls.some(([request]) => request.action === 'click')).toBe(false);
+  });
+
+it.each(['one region', 'two regions', 'new document'] as const)(
+  'offers a scoped read after an acknowledged click and absent wait with %s', async kind => {
+    const prior = '<main><h1>Details</h1><button ref="e14">Show options</button></main>';
+    const regions = kind === 'two regions' ? 'e18 e19' : 'e18';
+    const visible = `<main><h1>Details</h1><button ref="e14" data-recued-controls-refs="${regions}">Show options</button>
+      <section data-recued-controls-target="e18"><h2>Options</h2><p>Current options.</p></section>
+      <section data-recued-controls-target="e19"><h2>History</h2><p>Earlier choices.</p></section></main>`;
+    let opened = false;
+    const dispatch = vi.fn(async (request: DispatchRequest): Promise<DispatchOutcome> => {
+      const view = { page: opened && kind === 'new document' ? '7:NEW' : page, url, title: 'Details',
+        html: opened ? visible : prior, loading: false, truncated: false };
+      let outputs: Record<string, unknown> = view;
+      if (request.action === 'click') {
+        opened = true;
+        outputs = { page, url, title: 'Details', clicked: true };
+      } else if (request.action === 'wait_for_element') {
+        outputs = { page, url, found: false, waited_ms: 1_000, match_counts: { matched: 0, visible: 0, text_matched: 0 } };
+      }
+      return { kind: 'completed', bridge_client_token_id: 'owner', attempts: 1, result: {
+        command_id: 'c', duration_ms: 1, bridge_version: '0.0.16', idempotency_key_seen: false, status: 'ok', outputs,
+      } };
+    });
+    const adapter = createBridgeDomAdapter({ pageReads: createPageReadStore(),
+      getDispatcher: () => ({ dispatch, canResolve: () => true, cancel: vi.fn() }),
+      manifests: { get: slug => KERNEL_MANIFESTS.find(manifest => manifest.slug === slug) ?? null } });
+    await adapter({ slug: 'dom-inspect', input: { target: '*://*/*', page, form: 'outline' }, output: {}, risk_tier: 'read' });
+    const steps = [{ do: 'click', ref: 'e14' }, { do: 'wait', seconds: 1, success_when: { shows: '#unknown' } },
+      { do: 'read', form: 'text', selector: '#unknown' }];
+    const args = { page, steps };
+    const recipe: RecipeDefinition = { recipe_id: 'act-on-web-page', version: 54, ttl: 0,
+      metadata: { name: 'Act', description: 'Controlled read fixture', author: 'recued-core', supported_platforms: [] },
+      variables: {}, prefetch_steps: [], steps: [{ id: 'act', ingredient: 'dom-act', input: { target: '*://*/*', ...args } }],
+      output: { render: [{ type: 'json', source: 'step.act' }] } };
+    const run = await executeRecipe({ recipe, stores: { vault: {}, config: {}, context: {}, meta: {}, step: {} },
+      ingredientExecutor: async (slug, input) => adapter({ slug, input, output: {}, risk_tier: 'write' }) });
+    expect(run.success).toBe(false);
+    expect(run.errors[0]?.details?.batch_progress).toMatchObject({ failed_step: 2, completed_steps: [1],
+      effects: [{ step: 1, attempted: 1, acknowledged: 1 }] });
+    const call: ChatPriorToolCall = { tool_name: 'recued-core/act-on-web-page', tier: 2, status: 'ok', args,
+      result: run, started_at: 1, completed_at: 2 };
+    const prompt = JSON.parse(composeChatMainTurnPromptParts({ available_tools: [], deduplicate_browser_reads: true,
+      content: { chat_tail: [], user_message: 'Read the current options.' }, prior_tool_calls: [call] }).body);
+    if (kind === 'one region') {
+      expect(run.errors[0]?.details?.post_action).toMatchObject({ controlled_region_ref: 'e18', action_status: 'acknowledged',
+        check_status: 'failed', transition: 'same_document', application_outcome: 'unverified' });
+      expect(prompt.browser_recovery).toMatchObject({ state: 'controlled_region_available', failed_step: 2,
+        next_call: { tool: call.tool_name, args: { page, steps: [{ do: 'read', ref: 'e18', form: 'text' }] } } });
+    } else {
+      expect(run.errors[0]?.details?.post_action).not.toHaveProperty('controlled_region_ref');
+      expect(prompt.browser_recovery?.state).not.toBe('controlled_region_available');
+    }
+    expect(dispatch.mock.calls.filter(([request]) => request.action === 'click')).toHaveLength(1);
   });
 
 // 2026-11-21 (the owner: "c yes", the notice) — text sent to a field behind the dialog open on the page: the Bridge's

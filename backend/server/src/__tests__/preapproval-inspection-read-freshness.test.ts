@@ -44,6 +44,8 @@ it('reads newly committed reconciliation evidence in the existing time and ident
   await f.repository.settleMember(claim, { status: 'in_doubt', message: '', result: null });
   const inspect = () => f.repository.inspect(f.proposal.proposal_id, false);
   expect((await inspect()).members[0]!.reconciled_outcome).toBeNull();
+  const needsChecking = () => f.repository.list('', 1, 'needs_checking');
+  expect((await needsChecking()).proposals.map(row => row.proposal_id)).toEqual([f.proposal.proposal_id]);
   const executionBefore = f.reader.prepare('SELECT * FROM preapproval_executions').all();
   const insert = f.writer.prepare(`INSERT INTO preapproval_reconciliations
     (evidence_id,future_ref,member_id,attempt_id,action_ref,adapter,evidence_digest,outcome,observed_at)
@@ -52,6 +54,7 @@ it('reads newly committed reconciliation evidence in the existing time and ident
     claim.member_id, claim.attempt_id, claim.action_ref, 'read-freshness-fixture', preapprovalHash(id), outcome, at);
   evidence('evidence_a', 'succeeded', 10000);
   expect((await inspect()).members[0]!.reconciled_outcome).toBe('succeeded');
+  expect(await needsChecking()).toEqual({ proposals: [], next_cursor: null });
   evidence('evidence_z', 'failed', 10000);
   expect((await inspect()).members[0]!.reconciled_outcome).toBe('failed');
   evidence('evidence_zz', 'succeeded', 9999);
@@ -60,6 +63,37 @@ it('reads newly committed reconciliation evidence in the existing time and ident
   f.reader.close();
   const reopened = repositoryFixture(f.open(), f.state).repository;
   expect((await reopened.inspect(f.proposal.proposal_id, false)).members[0]!.reconciled_outcome).toBe('failed');
+});
+
+it('pages reviewed runs by time and immutable identity while retaining the legacy cursor order', async () => {
+  const { reader } = databasePair();
+  const clock = { now: 1000, locked: false };
+  const { repository } = repositoryFixture(reader, clock);
+  const oldest = await repository.prepare(preparedPlan(), false);
+  clock.now = 3000;
+  const tieA = await repository.prepare(preparedPlan(), false);
+  const tieB = await repository.prepare(preparedPlan(), false);
+  const [firstTie, secondTie] = [tieA.proposal_id, tieB.proposal_id].sort().reverse();
+  clock.now = 5000;
+  const newest = await repository.prepare(preparedPlan(), false);
+
+  const first = await repository.list('', 2, 'recent');
+  expect(first.proposals.map(row => row.proposal_id)).toEqual([newest.proposal_id, firstTie]);
+  expect(first.next_cursor).toBe(firstTie);
+  expect(first.proposals[0]).toMatchObject({ run_title: 'Reviewed mail', created_at: 5000 });
+  expect(first.proposals[0]).not.toHaveProperty('reviewed');
+  expect(JSON.stringify(first)).not.toContain('private reviewed content');
+
+  // Inserting a newer review must not move the continuation point or repeat a row with a tied timestamp.
+  clock.now = 6000;
+  const inserted = await repository.prepare(preparedPlan(), false);
+  const second = await repository.list(first.next_cursor!, 2, 'recent');
+  expect(second.proposals.map(row => row.proposal_id)).toEqual([secondTie, oldest.proposal_id]);
+  expect(second.next_cursor).toBeNull();
+  expect((await repository.list('', 1, 'recent')).proposals[0]?.proposal_id).toBe(inserted.proposal_id);
+  expect((await repository.list('', 10)).proposals.map(row => row.proposal_id)).toEqual(
+    [oldest, tieA, tieB, newest, inserted].map(row => row.proposal_id).sort(),
+  );
 });
 
 it('observes receipt creation, corruption, repair and deletion across connections and a reader reopen', () => {

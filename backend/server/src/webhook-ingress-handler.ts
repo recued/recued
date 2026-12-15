@@ -37,6 +37,7 @@ import {
   type WebhookDeadLetterListResponse,
   type WebhookDeadLetterRef,
   type WebhookDeliveryDetailView,
+  type WebhookDeliveryExpectationSetRequest,
   type WebhookDeliveryEventGetRequest,
   type WebhookDeliveryEventPayloadView,
   type DishWebhookDoorChange,
@@ -137,6 +138,7 @@ export interface WebhookIngressRpcDeps {
    * registry is the compatibility default for tests and embedded callers. */
   profilePolicies?: WebhookProfileControlPlanePolicyRegistry;
   deliveryStore?: WebhookDeliveryStore;
+  deliveryExpectations?: import('./storage/webhook-delivery-expectation-store.js').WebhookDeliveryExpectationStore;
   /** Retirement is destructive to every logical webhook binding. Production
    * supplies the consumer store's exact reference count; absence fails closed. */
   countConsumerBindings?: (ingressId: string) => number;
@@ -202,6 +204,7 @@ type WebhookIngressMethods =
   | 'webhook.ingress.registration.reconcile'
   | 'webhook.ingress.enable'
   | 'webhook.ingress.disable'
+  | 'webhook.delivery.expectation.set'
   | 'webhook.ingress.door.set'
   | 'webhook.ingress.strays.dismiss'
   | 'webhook.ingress.test.deliver'
@@ -1006,6 +1009,8 @@ const project = async (
   return {
     ...view,
     ...(deps.deadLetters ? { dead_letters_unresolved: deps.deadLetters.unresolvedForIngress(row.ingress_id) } : {}),
+    ...(deps.deliveryExpectations && row.environment !== 'test' && row.intake_state !== 'retired'
+      ? { delivery_expectation: deps.deliveryExpectations.read(row.ingress_id) } : {}),
     ...(strays > 0 ? { stray_endpoints: strays } : {}),
     ...(givenUp > 0 ? { stray_endpoints_given_up: givenUp } : {}),
     ...(named !== undefined ? { strays: named } : {}),
@@ -2543,6 +2548,32 @@ export const handleWebhookDeadLetterResolve = (
   caller,
 );
 
+export const handleWebhookDeliveryExpectationSet = async (
+  deps: WebhookIngressRpcDeps,
+  args: WebhookDeliveryExpectationSetRequest,
+  caller: { instance_id: string | null | undefined } | undefined,
+): Promise<{ ingress: WebhookIngressView }> => {
+  const method = 'webhook.delivery.expectation.set';
+  requireOwnerClient(method, caller);
+  const store = deps.deliveryExpectations;
+  if (!store) throw new RpcError('not_configured', 'Delivery expectations are unavailable on this server.', 501);
+  const input = ensureRecord(method, args);
+  ensureOnlyKeys(method, input, new Set(['ingress_id', 'expected_revision', 'settings']));
+  const ingress_id = ensureIngressId(method, ownValue(input, 'ingress_id'));
+  const expected_revision = ownValue(input, 'expected_revision');
+  if (expected_revision !== null && (typeof expected_revision !== 'string' || !/^[0-9a-f-]{36}$/u.test(expected_revision))) {
+    throw badRequest(`${method}: expected_revision is invalid`);
+  }
+  const settings = ownValue(input, 'settings');
+  if (settings !== null) {
+    ensureOnlyKeys(method, ensureRecord(method, settings), new Set(['event_type', 'weekdays', 'cutoff', 'time_zone']), 'settings');
+  }
+  store.set({ ingress_id, expected_revision, settings });
+  const row = withStoreErrors(method, () => deps.store.get(ingress_id));
+  if (!row) throw new RpcError('not_found', 'This webhook is no longer available.', 404);
+  return { ingress: await project(deps, method, row) };
+};
+
 export const makeWebhookIngressHandlers = (
   deps: WebhookIngressRpcDeps | undefined,
 ): HandlerSlice<ServerRpcRegistry, WebhookIngressMethods, WsClient> | undefined => {
@@ -2561,6 +2592,7 @@ export const makeWebhookIngressHandlers = (
       'webhook.ingress.registration.reconcile',
       'webhook.ingress.enable',
       'webhook.ingress.disable',
+      'webhook.delivery.expectation.set',
       'webhook.ingress.door.set',
       'webhook.ingress.strays.dismiss',
       'webhook.ingress.test.deliver',
@@ -2596,6 +2628,8 @@ export const makeWebhookIngressHandlers = (
         handleWebhookIngressEnable(deps, args, caller(client)),
       'webhook.ingress.disable': (args, client) =>
         handleWebhookIngressDisable(deps, args, caller(client)),
+      'webhook.delivery.expectation.set': (args, client) =>
+        handleWebhookDeliveryExpectationSet(deps, args, caller(client)),
       'webhook.ingress.door.set': (args, client) =>
         handleWebhookIngressDoorSet(deps, args, caller(client)),
       'webhook.ingress.strays.dismiss': (args, client) =>

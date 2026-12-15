@@ -42,6 +42,7 @@ import type {
 import type { MetaFieldType } from './entity-schema.js';
 import { isLockedInputKey } from './locked-input-keys.js';
 import type { EntityFieldPrivacy } from './pii-alias.js';
+import type { OpTermDeclaration } from './op-terms.js';
 import type { AcctAlias, CrmAlias, DateGranularity, EngagementEntityFacet, FieldDerivation } from './connection-vendors.js';
 import { SLUG_RE, type CanonicalWorkflowTemplate } from './bulk-pack.js';
 
@@ -442,6 +443,8 @@ export interface IngredientEntityField {
    *  `{key, slot, kind, required}` — so it is a re-declaration, never a data
    *  migration. The pack still needs a version bump to re-activate. */
   label?: string;
+  /** Opt a local Records string field into confirmed manual edits by the owner. */
+  owner_editable?: boolean;
   /** For a `ref` slot (`r1`..`r5`): the entity kind this reference points at.
    *
    *  ⛔ Without it a reference declares only that it IS one — the TARGET was
@@ -1350,6 +1353,10 @@ export interface PackOperationRow {
    *  (`contact_id` for `PATCH /crm/v3/objects/contacts/{{contact_id}}`).
    *  Targeted ops only — a `list` walks a collection and a `create` has no id. */
   record_id_arg?: string;
+  /** D-410 slice 1b — what the op does, as Recued's terms, each with the arguments or fields that fill its pieces
+   *  (`op-terms.ts`). Lowered verbatim onto the installed `OperationSpec.terms`. A pack that declares any names the
+   *  lowest Recued it runs on (`min_recued_version`), since an older server refuses the key (D-410 §15.7). */
+  terms?: OpTermDeclaration[];
   /** Free-form labels on the operation, in the same spirit as pack and ingredient tags.
    *
    *  ⚠ DECLARED HERE BECAUSE 3,703 SHIPPED OPERATIONS ALREADY CARRY IT AND THIS TYPE DID NOT

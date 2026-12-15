@@ -11,7 +11,13 @@ import { createMailFollowUpStore } from '../../storage/mail-follow-up-store.js';
 import { createMailFollowUpService } from '../../mail-follow-up-service.js';
 
 export const MAIL_FOLLOW_UP_NOW = Date.parse('2026-11-23T18:00:00Z');
-export const createMailFollowUpFixture = (ownerToken: () => string = () => 'paired-owner', tasks?: Parameters<typeof createMailFollowUpService>[0]['tasks']) => {
+export const createMailFollowUpFixture = (ownerToken: () => string = () => 'paired-owner', tasks?: Parameters<typeof createMailFollowUpService>[0]['tasks'],
+  /** D-410 slice 12a — whether the mailbox's AI automation holds a watch it was given (ruling 29). */
+  opts: {
+    readonly automationHolds?: Parameters<typeof createMailFollowUpService>[0]['automationHolds'];
+    readonly automationFor?: Parameters<typeof createMailFollowUpService>[0]['automationFor'];
+    readonly automationSent?: Parameters<typeof createMailFollowUpService>[0]['automationSent'];
+  } = {}) => {
   const db = new Database(':memory:');
   let clock = MAIL_FOLLOW_UP_NOW, unlocked = true, allowed = true, running = true;
   let inboundSyncAt: number | null = null;
@@ -51,6 +57,9 @@ export const createMailFollowUpFixture = (ownerToken: () => string = () => 'pair
   };
   const makeService = () => createMailFollowUpService({ store, mailbox,
     ...(tasks ? { tasks } : {}),
+    ...(opts.automationHolds ? { automationHolds: opts.automationHolds } : {}),
+    ...(opts.automationFor ? { automationFor: opts.automationFor } : {}),
+    ...(opts.automationSent ? { automationSent: opts.automationSent } : {}),
     incarnation: slug => instances.getIncarnation!('mail', slug), now: () => clock, canRun: () => running && unlocked,
     readReplacement: createMailReplacementSourceReader({
       mailbox: slug => {

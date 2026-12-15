@@ -1358,8 +1358,8 @@ export interface ExecutionBrowserFlowStep {
   key?: string;
   /** Requested playback position in seconds, for a seek. */
   at_seconds?: number;
-  /** An acknowledged double-click gesture, for a click. */
-  count?: 2;
+  /** The number of presses in an acknowledged multi-click gesture. */
+  count?: 2 | 3;
   /** The position used for a click, when specified. */
   point?: BrowserClickPoint;
   /** Keys held during the acknowledged click gesture. */

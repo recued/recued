@@ -36,8 +36,8 @@ interface FocusResult {
   runId?: string;
 }
 
-const blockList = (blocks: Block[]): string => '<ul>' + blocks.map(block =>
-  `<li>${e(block.start)}–${e(block.end)} · ${e(String(block.minutes))} minutes</li>`).join('') + '</ul>';
+const blockList = (blocks: Block[]): string => '<ul role="list">' + blocks.map(block =>
+  `<li><span>${e(block.start)}–${e(block.end)}</span><span><span class="focus-block-separator"> · </span>${e(String(block.minutes))} minutes</span></li>`).join('') + '</ul>';
 
 // The same four one-hour meetings used to drive the recipe on the owner's clock.
 const EXAMPLE: Block[] = [
@@ -88,6 +88,7 @@ export const FOCUS_BLOCK_SETUP_STYLES = `
 .focus-block-setup { display:grid; gap:8px; border:1px solid var(--border); border-radius:.5rem; background:var(--surface); padding:12px; }
 .focus-block-setup h2, .focus-block-setup h3, .focus-block-setup p, .focus-block-setup ul { margin:0; }
 .focus-block-setup h2 { font-size:16px; }
+.focus-block-setup :focus { scroll-margin-block:var(--wc-space-sm, 8px); }
 .focus-block-setup details > p, .focus-block-setup details > ul { margin-top:6px; }
 .focus-block-setup ul { padding-inline-start:20px; }
 .focus-block-setup [data-focus-stage], .focus-block-setup form { display:grid; justify-items:start; gap:8px; min-width:0; }
@@ -95,6 +96,45 @@ export const FOCUS_BLOCK_SETUP_STYLES = `
 .focus-block-setup button, .focus-block-setup select { font:inherit; min-height:44px; max-width:100%; padding:6px 10px; color:var(--fg); background:var(--surface); border:1px solid var(--border); border-radius:6px; }
 .focus-block-setup button:disabled { opacity:.6; }
 .focus-block-setup .focus-block-result { display:grid; gap:6px; min-width:0; overflow-wrap:anywhere; }
+.focus-block-setup .focus-block-result-summary { display:grid; gap:6px; min-width:0; }
+[data-setup-desktop] .focus-block-setup form {
+  justify-self:stretch; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:6px 10px;
+}
+[data-setup-desktop] .focus-block-setup form label { width:100%; min-width:0; font-weight:600; }
+[data-setup-desktop] .focus-block-setup form select { width:100%; min-width:0; font-weight:400; }
+[data-setup-desktop] .focus-block-setup form button { grid-column:2; grid-row:1; }
+[data-setup-desktop] .focus-block-setup form p { grid-column:1/-1; grid-row:2; color:var(--muted); font-size:13px; }
+[data-setup-desktop] .focus-block-setup :is(button, select) {
+  min-height:var(--wc-control-h,40px); border-radius:var(--wc-radius,9px);
+}
+[data-setup-desktop] .focus-block-setup button { font-weight:600; cursor:pointer; }
+[data-setup-desktop] .focus-block-setup button:disabled { cursor:not-allowed; }
+[data-setup-desktop] .focus-block-setup .focus-block-primary {
+  color:var(--on-accent); background:var(--accent); border-color:var(--accent);
+}
+[data-setup-desktop] .focus-block-setup .focus-block-primary:hover:enabled { background:var(--accent-dim,var(--accent)); }
+[data-setup-desktop] .focus-block-setup :is(button, select, summary, a):focus-visible {
+  outline:2px solid var(--accent); outline-offset:2px;
+}
+[data-setup-desktop] .focus-block-setup .focus-block-result {
+  justify-self:stretch; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:8px 12px;
+  padding:12px; border:1px solid var(--border); border-radius:var(--wc-radius,9px);
+}
+[data-setup-desktop] .focus-block-setup .focus-block-result-summary { grid-column:1; grid-row:1; gap:3px; }
+[data-setup-desktop] .focus-block-result-summary p { color:var(--muted); font-size:13px; }
+[data-setup-desktop] .focus-block-next { grid-column:2; grid-row:1; }
+[data-setup-desktop] .focus-block-result > :is(ul, p, a) { grid-column:1/-1; }
+[data-setup-desktop] .focus-block-result ul { list-style:none; padding:0; }
+[data-setup-desktop] .focus-block-result li {
+  display:flex; justify-content:space-between; gap:8px; padding-block:3px;
+  border-top:1px solid var(--border); font-size:13px; font-variant-numeric:tabular-nums;
+}
+[data-setup-desktop] .focus-block-result li > span:last-child { color:var(--muted); }
+[data-setup-desktop] .focus-block-result .focus-block-separator { display:none; }
+[data-setup-desktop] .focus-block-setup .focus-block-refresh {
+  color:var(--accent); background:none; border-color:transparent; padding-inline:0;
+}
+[data-setup-desktop] .focus-block-setup a { color:var(--accent); }
 `;
 
 export const mountFocusBlockSetup = (doc: Document, callers: FocusBlockSetupCallers) => {
@@ -102,12 +142,14 @@ export const mountFocusBlockSetup = (doc: Document, callers: FocusBlockSetupCall
   element.className = 'focus-block-setup';
   element.setAttribute('aria-labelledby', 'setup-focus-blocks');
   element.innerHTML = '<h2 id="setup-focus-blocks">Try Focus block proposer</h2>'
-    + '<p>Find time for focused work on a meeting-heavy day.</p><details><summary>See a worked example</summary>'
+    + '<p>Find time for focused work on a meeting-heavy day.</p>';
+  const example = doc.createElement('details');
+  example.innerHTML = '<summary>See a worked example</summary>'
     + '<p>Four hour-long meetings start at 09:00, 10:00, 14:00 and 16:00. The workflow looks for gaps of at least an hour before 18:00.</p>'
-    + blockList(EXAMPLE) + '</details>';
+    + blockList(EXAMPLE);
   const stage = doc.createElement('div');
   stage.setAttribute('data-focus-stage', '');
-  element.appendChild(stage);
+  element.append(stage, example);
 
   let disposed = false, started = false, busy = false, loaded = false;
   let entry: ServerRecipeFullEntry | null = null;
@@ -121,18 +163,20 @@ export const mountFocusBlockSetup = (doc: Document, callers: FocusBlockSetupCall
   const paint = (focus?: string) => {
     if (disposed) return;
     const resultHtml = result ? `<section class="focus-block-result" aria-label="Focus block preview">
-      <h3 tabindex="-1" data-focus-result>Focus blocks for ${e(result.day)}</h3>
-      <p>${e(slug)} · ${e(result.verdict)}</p>
+      <div class="focus-block-result-summary">
+        <h3 tabindex="-1" data-focus-result>Focus blocks for ${e(result.day)}</h3>
+        <p>${e(slug)} · ${e(result.verdict)}</p>
+      </div>
       ${result.blocks.length ? blockList(result.blocks) : '<p>No focus blocks proposed.</p>'}
       ${needsSettings
         ? `<p>Save run settings for ${e(slug)} before choosing a schedule.</p>
-           <button type="button" data-focus-action="save-settings"${busy ? ' disabled' : ''}>Save these run settings</button>`
-        : `<button type="button" data-focus-action="schedule"${busy ? ' disabled' : ''}>Set up a recurring run</button>`}
+           <button type="button" class="focus-block-next focus-block-primary" data-focus-action="save-settings"${busy ? ' disabled' : ''}>Save these run settings</button>`
+        : `<button type="button" class="focus-block-next focus-block-primary" data-focus-action="schedule"${busy ? ' disabled' : ''}>Set up a recurring run</button>`}
       ${result.runId ? `<a href="${e(serializeShellRoute('logs', result.runId))}">View this run</a>` : ''}
     </section>` : '';
     const options = calendars.map(calendar =>
       `<option value="${e(calendar.slug)}"${calendar.slug === slug ? ' selected' : ''}>${e(calendar.slug)}</option>`).join('');
-    let content = '<button type="button" data-focus-action="load">Use my calendar</button>';
+    let content = '<button type="button" class="focus-block-primary" data-focus-action="load">Use my calendar</button>';
     if (started) {
       if (!loaded) {
         content = busy ? '<p role="status">Checking the workflow and calendars…</p>'
@@ -147,13 +191,19 @@ export const mountFocusBlockSetup = (doc: Document, callers: FocusBlockSetupCall
         content = `<form><label>Calendar<select name="calendar"${busy ? ' disabled' : ''}>
           <option value="">Choose a calendar</option>${options}</select></label>
           <p>Preview tomorrow using the selected calendar’s synced events and the server’s time zone.</p>
-          <button type="submit"${busy || !slug ? ' disabled' : ''}>Preview focus blocks</button></form>${resultHtml}`;
+          <button type="submit"${result ? '' : ' class="focus-block-primary"'}${busy || !slug ? ' disabled' : ''}>Preview focus blocks</button></form>${resultHtml}`;
       }
-      if (loaded && !busy) content += '<button type="button" data-focus-action="load">Refresh setup</button>';
+      if (loaded && !busy) content += '<button type="button" class="focus-block-refresh" data-focus-action="load">Refresh setup</button>';
     }
     stage.innerHTML = content + (busy && loaded ? '<p role="status">Working…</p>' : '')
       + (error ? `<p role="alert">${e(error)}</p>` : '') + (notice ? `<p role="status">${e(notice)}</p>` : '');
-    if (focus) (stage.querySelector<HTMLElement>(focus) ?? stage.querySelector<HTMLElement>('button, a'))?.focus();
+    if (focus) {
+      const target = stage.querySelector<HTMLElement>(focus) ?? stage.querySelector<HTMLElement>('button, a');
+      target?.focus();
+      if (target?.hasAttribute('data-focus-result') && element.closest('[data-setup-desktop]')) {
+        stage.querySelector('.focus-block-next')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    }
   };
 
   const load = async () => {

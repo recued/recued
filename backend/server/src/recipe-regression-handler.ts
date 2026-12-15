@@ -1,12 +1,18 @@
 import { RpcError, regressionObject, regressionText, regressionBytes, RECIPE_REGRESSION_LIMITS,
   type HandlerSlice, type ServerRpcRegistry, type RecipeRegressionRun, type RecipeRegressionResult } from '@recued/contracts';
 import { normalizeRegressionRecipe, runRecipeRegression } from '@recued/engine';
+import { makeRecipeModelComparisonHandlers, type RecipeModelComparisonDeps } from './recipe-model-comparison.js';
 import type { ClientTokenStore } from './pairing/client-tokens.js';
 import type { WsClient } from './ws-server.js';
 import { regressionDigest, type RecipeRegressionStore } from './storage/recipe-regression-store.js';
 
-export interface RecipeRegressionDeps { store: RecipeRegressionStore; clientTokens: Pick<ClientTokenStore,'get'> }
-type Methods = 'recipe.regression.get' | 'recipe.regression.save' | 'recipe.regression.delete' | 'recipe.regression.run' | 'recipe.regression.cancel';
+export interface RecipeRegressionDeps {
+  store: RecipeRegressionStore;
+  clientTokens: Pick<ClientTokenStore,'get'>;
+  modelComparison?: RecipeModelComparisonDeps;
+}
+type Methods = 'recipe.modelComparison.catalog' | 'recipe.modelComparison.preview' | 'recipe.modelComparison.run'
+  | 'recipe.regression.get' | 'recipe.regression.save' | 'recipe.regression.delete' | 'recipe.regression.run' | 'recipe.regression.cancel';
 const revision = (value: unknown, zero = false): number => {
   if (!Number.isSafeInteger(value) || typeof value !== 'number' || value < (zero ? 0 : 1) || value >= Number.MAX_SAFE_INTEGER) throw new RpcError('bad_request','Choose a valid test revision.',400);
   return value;
@@ -71,7 +77,9 @@ export const makeRecipeRegressionHandlers = (deps?: RecipeRegressionDeps): Handl
   };
   const runPrepared: RecipeRegressionRunner['runPrepared'] = (runId,client,prepare,complete) =>
     runBatchPrepared(runId,client,async check => [await prepare(check)],async (results,check) => complete(results[0]!,check));
-  return { runPrepared,runBatchPrepared,methods: ['recipe.regression.get','recipe.regression.save','recipe.regression.delete','recipe.regression.run','recipe.regression.cancel'], handlers: {
+  const comparison = makeRecipeModelComparisonHandlers(client => owner(client).store, deps?.modelComparison);
+  return { runPrepared,runBatchPrepared,methods: [...comparison.methods, 'recipe.regression.get','recipe.regression.save','recipe.regression.delete','recipe.regression.run','recipe.regression.cancel'], handlers: {
+    ...comparison.handlers,
     'recipe.regression.get': async (raw,client) => {
       const current = owner(client), value = input(raw,['recipe_id','revision']);
       return current.store.read(recipeId(value.recipe_id),value.revision === undefined ? undefined : revision(value.revision),() => { owner(client); });

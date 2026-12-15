@@ -7,9 +7,10 @@ declare global {
     __mailDraftsFixture: {
       rows: MailDraft[];
       failLists: number;
+      failGets: number;
       failListAfterDelete: boolean;
       failMailboxRead: boolean;
-      deleteOutcome: 'ok' | 'refused' | 'lost';
+      deleteOutcome: 'ok' | 'refused' | 'lost' | 'stale';
       deletes: MailDraftDeleteRequest[];
       lists: ServerRpcRegistry['mail.drafts.list']['request'][];
       gets: string[];
@@ -41,31 +42,35 @@ test.afterEach(() => {
   expect(popups, 'popups').toEqual([]);
 });
 
-const openDrafts = async (page: Page, mailboxUnavailable = false): Promise<void> => {
-  await page.addInitScript(unavailable => {
+const openDrafts = async (page: Page, { mailboxUnavailable = false, populated = false } = {}): Promise<void> => {
+  await page.addInitScript(({ mailboxUnavailable, populated }) => {
+    const boxes = populated ? ['work', 'personal', 'ops', 'accounts', 'sales', 'support'] : ['work', 'personal'];
+    const scanSize = populated ? 25 : 2;
     window.__mailDraftsFixture = {
-      rows: [1, 2, 3].map(n => ({
+      rows: Array.from({ length: populated ? 48 : 3 }, (_, index) => index + 1).map(n => ({
         draft_id: `mad_00000000-0000-4000-8000-${String(n).padStart(12, '0')}`,
         incarnation: 'fixture-generation', revision: 1, origin_contract_id: null,
         created_at: Date.parse('2026-10-24T08:00:00Z'), updated_at: Date.parse('2026-10-24T08:00:00Z') + n * 86_400_000,
-        content: { sender_mail_instance: 'work', to: [n === 1 ? 'alex@example.test' : 'sam@example.test'],
-          subject: n === 3 ? 'Another saved message' : 'Meeting follow-up', body: `Saved message ${n}.`, body_format: 'text' },
-      })), failLists: 0, failListAfterDelete: false, failMailboxRead: unavailable, deleteOutcome: 'ok', deletes: [],
+        content: { sender_mail_instance: populated ? boxes[(n - 1) % boxes.length]! : 'work',
+          to: [populated ? `customer-${n}@example.test` : n === 1 ? 'alex@example.test' : 'sam@example.test'],
+          subject: populated ? `Customer follow-up ${n}` : n === 3 ? 'Another saved message' : 'Meeting follow-up',
+          body: `Saved message ${n}.`, body_format: 'text' },
+      })), failLists: 0, failGets: 0, failListAfterDelete: false, failMailboxRead: mailboxUnavailable, deleteOutcome: 'ok', deletes: [],
       lists: [], gets: [], holdListQuery: null, listPending: false, releaseList() {}, holdGet: false, getPending: false, releaseGet() {},
     };
-    window.__connectionsFixture = async (method, raw) => {
+    const rpc = async (method: string, raw: unknown) => {
       const state = window.__mailDraftsFixture;
       const args = (raw ?? {}) as ServerRpcRegistry['mail.drafts.list']['request'] & { draft_id?: string; expected_revision?: number; content?: MailDraft['content'] };
       if (method === 'collection.mail.list' && state.failMailboxRead) return { error: { code: 'fixture_mailbox_unavailable', message: 'Mailbox status is unavailable.' } };
-      if (method === 'collection.mail.list') return { result: { instances: [{ slug: 'work', adapter_type: 'imap',
-        send_capable: true, draft_capable: true, account_email: 'owner@example.test' }, { slug: 'personal', adapter_type: 'imap',
-        send_capable: true, draft_capable: true, account_email: 'personal@example.test' }] } };
+      if (method === 'collection.mail.list') return { result: { instances: boxes.map(slug => ({ slug, adapter_type: 'imap',
+        send_capable: true, draft_capable: true, account_email: `${slug === 'work' ? 'owner' : slug}@example.test`,
+      })) } };
       if (method === 'mail.drafts.list') {
         state.lists.push(structuredClone(args));
         if (state.failLists > 0) { state.failLists--; return { error: { code: 'fixture_read_unavailable', message: 'Draft list refresh unavailable.' } }; }
         const found = state.rows.filter(draft => draft.draft_id > (args.cursor ?? '')).sort((a, b) => a.draft_id.localeCompare(b.draft_id));
         const page: MailDraft[] = []; let examined = 0;
-        for (const draft of found.slice(0, 2)) {
+        for (const draft of found.slice(0, scanSize)) {
           examined++;
           const { content } = draft;
           const fold = (value: string): string => value.normalize('NFKC').toLowerCase();
@@ -84,6 +89,7 @@ const openDrafts = async (page: Page, mailboxUnavailable = false): Promise<void>
       }
       if (method === 'mail.drafts.get') {
         state.gets.push(args.draft_id!);
+        if (state.failGets > 0) { state.failGets--; return { error: { code: 'fixture_read_unavailable', message: 'Draft check unavailable.' } }; }
         const draft = state.rows.find(item => item.draft_id === args.draft_id);
         const result = draft ? { result: structuredClone(draft) } : { error: { code: 'mail_draft_not_found', message: 'Draft missing.' } };
         if (state.holdGet) {
@@ -104,6 +110,11 @@ const openDrafts = async (page: Page, mailboxUnavailable = false): Promise<void>
         if (!draft || draft.revision !== args.expected_revision) return { error: { code: 'mail_draft_stale', message: 'This draft changed.' } };
         const outcome = state.deleteOutcome; state.deleteOutcome = 'ok';
         if (outcome === 'refused') return { error: { code: 'fixture_delete_refused', message: 'The draft could not be deleted.' } };
+        if (outcome === 'stale') {
+          draft.revision++;
+          draft.content.subject += ' updated';
+          return { error: { code: 'mail_draft_stale', message: 'This draft changed.' } };
+        }
         state.rows = state.rows.filter(item => item !== draft);
         if (outcome === 'lost') return { error: { code: 'fixture_delete_lost', message: 'Delete response was lost.' } };
         if (state.failListAfterDelete) { state.failLists++; state.failListAfterDelete = false; }
@@ -111,11 +122,12 @@ const openDrafts = async (page: Page, mailboxUnavailable = false): Promise<void>
       }
       return undefined;
     };
-  }, mailboxUnavailable);
+    Object.assign(window, { __connectionsFixture: rpc });
+  }, { mailboxUnavailable, populated });
   await page.goto(`${HARNESS_ORIGIN}/full-app-harness.html#mail`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await expect(drafts(page)).toHaveAttribute('aria-busy', 'false');
-  await expect(drafts(page).locator('[data-mail-draft-id]')).toHaveCount(2);
+  await expect(drafts(page).locator('[data-mail-draft-id]')).toHaveCount(populated ? 25 : 2);
 };
 
 const chooseDelete = async (page: Page, n: number): Promise<void> => {
@@ -287,7 +299,7 @@ test('similar drafts have useful context and inline cancellation never deletes',
   await openDrafts(page);
   for (const n of [1, 2]) {
     const open = row(page, n).getByRole('button', { name: 'Meeting follow-up', exact: true });
-    await expect(open).toHaveAccessibleDescription(/From owner@example.test · Edited/);
+    await expect(open).toHaveAccessibleDescription(/From owner@example\.test Edited.*To: /);
     await expect(row(page, n).getByRole('button', { name: 'Delete', exact: true })).toHaveAccessibleDescription(/Meeting follow-up.*From owner@example.test/);
     await expect(row(page, n).locator('time')).toHaveAttribute('datetime', `2026-10-${24 + n}T08:00:00.000Z`);
   }
@@ -321,27 +333,77 @@ test('a confirmed deletion stays removed when its follow-up refresh fails and Re
 });
 
 for (const outcome of ['refused', 'lost'] as const) {
-  test(`a ${outcome} delete response requires a read before another deletion`, async ({ page }) => {
+  test(`a ${outcome} delete response requires an exact draft check before another deletion`, async ({ page }) => {
     await openDrafts(page);
     await page.evaluate(mode => { window.__mailDraftsFixture.deleteOutcome = mode; }, outcome);
     await chooseDelete(page, 1); await confirmDelete(page, 1);
-    await expect(drafts(page).getByRole('alert')).toContainText('confirm deletion');
+    const check = row(page, 1).getByRole('button', { name: 'Check draft', exact: true });
+    await expect(row(page, 1).getByRole('alert')).toContainText('confirm deletion');
+    await expect(check).toBeFocused();
     const remove = row(page, 1).getByRole('button', { name: 'Delete', exact: true });
     await expect(remove).toBeDisabled(); await remove.dispatchEvent('click');
     expect(await page.evaluate(() => window.__mailDraftsFixture.deletes.length)).toBe(1);
-    if (outcome === 'refused') await page.evaluate(() => { window.__mailDraftsFixture.failLists = 1; });
     await drafts(page).getByRole('button', { name: 'More drafts', exact: true }).click();
-    if (outcome === 'refused') await expect(drafts(page).getByRole('alert').filter({ hasText: 'Draft list refresh unavailable.' })).toBeVisible();
-    else await expect(row(page, 3)).toBeVisible();
+    await expect(row(page, 3)).toBeVisible();
     await expect(remove).toBeDisabled();
-    await expect(drafts(page).getByRole('alert').filter({ hasText: 'confirm deletion' })).toBeVisible();
-    await drafts(page).getByRole('button', { name: 'Retry', exact: true }).click();
+    if (outcome === 'refused') {
+      await page.evaluate(() => { window.__mailDraftsFixture.failGets = 1; });
+      await check.press('Enter');
+      await expect(row(page, 1).getByRole('alert')).toContainText('Draft check unavailable.');
+      await expect(check).toBeFocused();
+      await expect(remove).toBeDisabled();
+    }
+    const reads = await page.evaluate(() => window.__mailDraftsFixture.lists.length);
+    await check.press('Enter');
     await expect(drafts(page).getByRole('alert')).toHaveCount(0);
     await expect(row(page, 1)).toHaveCount(outcome === 'lost' ? 0 : 1);
     if (outcome === 'refused') await expect(remove).toBeEnabled();
+    else await expect(row(page, 2).getByRole('button', { name: 'Meeting follow-up', exact: true })).toBeFocused();
+    await expect(row(page, 3)).toBeVisible();
+    expect(await page.evaluate(() => window.__mailDraftsFixture.lists.length)).toBe(reads);
+    expect(await page.evaluate(() => window.__mailDraftsFixture.gets)).toEqual(outcome === 'refused' ? [id(1), id(1)] : [id(1)]);
     expect(await page.evaluate(() => window.__mailDraftsFixture.deletes.length)).toBe(1);
   });
 }
+
+test('checks a stale second-page deletion in place and keeps the loaded drafts after deleting the new revision', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await openDrafts(page, { populated: true });
+  const search = drafts(page).getByRole('searchbox', { name: 'Search saved drafts' });
+  const refresh = drafts(page).getByRole('button', { name: 'Refresh drafts', exact: true });
+  const chosen = row(page, 43);
+  await expect(row(page, 1)).toBeInViewport({ ratio: 1 });
+  await search.fill('Customer follow-up');
+  await expect(drafts(page).locator('[data-mail-draft-id]')).toHaveCount(25);
+  await drafts(page).getByRole('button', { name: 'More drafts', exact: true }).click();
+  await expect(drafts(page).locator('[data-mail-draft-id]')).toHaveCount(48);
+  await page.evaluate(() => { window.__mailDraftsFixture.deleteOutcome = 'stale'; });
+  await chooseDelete(page, 43); await confirmDelete(page, 43);
+  const check = chosen.getByRole('button', { name: 'Check draft', exact: true });
+  await expect(chosen.getByRole('alert')).toBeInViewport({ ratio: 1 });
+  await expect(check).toBeFocused(); await expect(check).toBeInViewport({ ratio: 1 });
+  await expect(refresh).toBeInViewport({ ratio: 1 });
+  await expect(search).toBeInViewport({ ratio: 1 });
+  const reads = await page.evaluate(() => window.__mailDraftsFixture.lists.length);
+  await check.press('Enter');
+  const updated = chosen.getByRole('button', { name: 'Customer follow-up 43 updated', exact: true });
+  await expect(updated).toBeFocused(); await expect(updated).toBeInViewport({ ratio: 1 });
+  await expect(chosen.getByRole('status')).toHaveText('The draft changed. Review this version before deleting.');
+  await expect(drafts(page).locator('[data-mail-draft-id]')).toHaveCount(48);
+  await expect(search).toHaveValue('Customer follow-up');
+  expect(await page.evaluate(() => window.__mailDraftsFixture.lists.length)).toBe(reads);
+  expect(await page.evaluate(() => window.__mailDraftsFixture.gets)).toEqual([id(43)]);
+  expect(await page.evaluate(() => window.__mailDraftsFixture.deletes)).toEqual([{ draft_id: id(43), expected_revision: 1 }]);
+  await chooseDelete(page, 43); await confirmDelete(page, 43);
+  await expect(chosen).toHaveCount(0);
+  await expect(drafts(page)).toHaveAttribute('aria-busy', 'false');
+  await expect(drafts(page).locator('[data-mail-draft-id]')).toHaveCount(47);
+  const next = row(page, 44).getByRole('button', { name: 'Customer follow-up 44', exact: true });
+  await expect(next).toBeFocused(); await expect(next).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => window.__mailDraftsFixture.deletes)).toEqual([
+    { draft_id: id(43), expected_revision: 1 }, { draft_id: id(43), expected_revision: 2 },
+  ]);
+});
 
 test('a changed or recreated draft retires its old confirmation before a write', async ({ page }) => {
   await openDrafts(page); await chooseDelete(page, 1);
@@ -370,7 +432,7 @@ test('Retry continues a failed More drafts read without restarting the loaded li
 });
 
 test('an older delete refresh cannot unlock a later pending deletion', async ({ page }) => {
-  await openDrafts(page, true);
+  await openDrafts(page, { mailboxUnavailable: true });
   await page.evaluate(() => window.__app.holdRpcResponses?.('mail.drafts.list'));
   await chooseDelete(page, 1); await confirmDelete(page, 1);
   await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('mail.drafts.list'))).toBe(2);

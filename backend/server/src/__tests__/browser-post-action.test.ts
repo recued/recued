@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { BRIDGE_PAGE_GONE_MESSAGE, isBrowserPostActionState, readBrowserFailure, type ChatPriorToolCall, type RecipeDefinition, type BrowserPageObservation } from '@recued/contracts';
 import { executeRecipe, type ExecutionContext } from '@recued/engine';
+import { IngredientError } from '@recued/ingredients';
 import { createBridgeDomAdapter } from '../bridges/dom-adapter.js';
 import { browserPostActionState } from '../bridges/browser-post-action.js';
 import { limitBrowserFailureDetails } from '../bridges/browser-failure-budget.js';
@@ -8,6 +9,7 @@ import { createPageReadStore } from '../bridges/page-outline.js';
 import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
 import { withRunAbortContext } from '../execution/run-abort-context.js';
 import { composeChatMainTurnPromptParts } from '../chat-turn-executor.js';
+import { generatedBrowserFileDownload, requestedGeneratedFiles, withGeneratedFileObservation } from '../chat-browser-file-output.js';
 import { projectRunResultForAgent } from '../run-result-agent-projection.js';
 import type { DispatchOutcome, DispatchRequest } from '../bridges/dispatcher.js';
 
@@ -30,10 +32,10 @@ const setup = (answer?: (request: DispatchRequest) => DispatchOutcome) => {
   return { dispatch, adapter, act };
 };
 
-it('keeps the acknowledged submission, failed check and fresh same-document view separate through engine and native packet', async () => {
+it.each([0.1, 30])('keeps an acknowledged action, failed %s-second check and fresh view separate through engine and native packet', async seconds => {
   const { dispatch, adapter } = setup();
   const old = await adapter({ slug: 'dom-inspect', risk_tier: 'read', input: { target: '*://*/*', page, form: 'outline' }, output: {} });
-  const steps = [{ do: 'click', selector: 'button' }, { do: 'wait', selector: '.guessed-note-card', seconds: 0.1 }, { do: 'read' }];
+  const steps = [{ do: 'click', selector: 'button' }, { do: 'wait', selector: '.guessed-note-card', seconds }, { do: 'read' }];
   const recipe: RecipeDefinition = { recipe_id: 'act-on-web-page', version: 25, ttl: 0,
     metadata: { name: 'Act', description: 'Fixture', author: 'recued-core', supported_platforms: [] }, variables: {}, prefetch_steps: [],
     steps: [{ id: 'act', ingredient: 'dom-act', input: { target: '*://*/*', page, steps } }],
@@ -43,6 +45,7 @@ it('keeps the acknowledged submission, failed check and fresh same-document view
   const run = await executeRecipe(context);
   expect(run.success).toBe(false);
   const details = run.errors[0]!.details as any;
+  expect(details.check_failure).toMatchObject({ step: 2, timeout_ms: seconds * 1000, status: 'failed' });
   expect(details.batch_progress).toMatchObject({ failed_step: 2, completed_steps: [1], effects: [{ step: 1, attempted: 1, acknowledged: 1 }] });
   expect(details.completed_reads).toBeUndefined();
   expect(details.post_action).toMatchObject({ after_step: 1, action_status: 'acknowledged', check_status: 'failed',
@@ -74,6 +77,35 @@ it('accepts an acknowledged AJAX submission without claiming application success
   expect(dispatch.mock.calls.map(([r]) => r.action)).toEqual(['submit', 'inspect']);
 });
 
+it('observes dependent choices once after the checked table read, separately from the table', async () => {
+  const title = 'Configuration';
+  const { act, dispatch } = setup(request => {
+    switch (request.action) {
+      case 'fill': return ok({ filled: true, acted_on: { url, title, role: 'list', label: 'Plan', protected: false } });
+      case 'wait_for_element': return ok({ page, url, title, found: true });
+      case 'read_table': return ok({ page, url, title, columns: ['Total'], rows: [['120.00']], truncated: false });
+      default: return ok({ page, url, title, truncated: false, loading: false,
+        html: '<select ref="e1" aria-label="Plan"><option selected>Studio</option></select>'
+          + '<select ref="e2" aria-label="Option"><option disabled>Display</option><option>Precision</option></select>' });
+    }
+  });
+  const result = await act([{ do: 'type', selector: '#plan', value: 'Studio' },
+    { do: 'wait', selector: '#quote[aria-busy="false"]' }, { do: 'table', selector: '#quote-table' }]);
+  expect(result).toMatchObject({
+    done: 3, post_action: { after_step: 1, action_status: 'acknowledged', check_status: 'passed', view_status: 'fresh',
+      transition: 'same_document', application_outcome: 'unverified',
+      view: { page, read_state: { source: 'bridge_read', loading: false }, control_evidence: { items: expect.arrayContaining([
+        expect.objectContaining({ ref: 'e2', options: [
+          expect.objectContaining({ value: 'Display', disabled: true }),
+          expect.objectContaining({ value: 'Precision', disabled: false }),
+        ] }),
+      ]) } } },
+    tabs: [{ page, reads: [{ step: 3, table: { columns: ['Total'], rows: [['120.00']] } }] }],
+  });
+  expect(dispatch.mock.calls.map(([request]) => request.action)).toEqual(['fill', 'wait_for_element', 'read_table', 'reread']);
+  expect(dispatch.mock.lastCall?.[0]).toMatchObject({ args: { page }, timeout_ms: 4_000 });
+});
+
 it.each(['value_not_applied', 'selector_not_found'])('reads a confirmed %s refusal once, without repeating a write', async code => {
   const { act, dispatch } = setup(request => request.action === 'submit'
     ? { ...ok({}), result: { command_id: 'c', status: 'error', bridge_version: '0.0.12', duration_ms: 1,
@@ -92,6 +124,84 @@ it('does not read or replay an uncertain delivery, and never changes its origina
   expect(error).toMatchObject({ code: 'ACTION_DELIVERY_UNCERTAIN' });
   expect(readBrowserFailure(error)?.details.post_action).toMatchObject({ action_status: 'uncertain', view_status: 'unavailable', reason: 'delivery_uncertain' });
   expect(dispatch).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a selector-bound build confirmed when malformed click refs follow its file checks', async () => {
+  let built = false;
+  const button = '<button ref="e1" id="build">Build reports</button>';
+  const files = '<a ref="e4" href="/detail.csv" download="detail.csv">Download detail</a>'
+    + '<a ref="e5" href="/summary.csv" download="summary.csv">Download summary</a>';
+  const { act, dispatch } = setup(request => {
+    if (request.action === 'click') {
+      if (request.args.ref === 'e1' || request.args.selector === '#build') {
+        built = true;
+        return ok({ page, url, clicked: true });
+      }
+      return { ...ok({}), result: { command_id: 'bad', status: 'error', bridge_version: '0.0.16', duration_ms: 1,
+        idempotency_key_seen: false, error: { code: 'unknown', message: 'bridge: A ref looks like e12.' } } };
+    }
+    if (request.action === 'wait_for_element') return ok({ page, url, found: true });
+    const scoped = request.args.selector === '#build';
+    const html = scoped ? button.replace('>', ' data-recued-selector-root>') : button + (built ? files : '');
+    return ok({ page, url, title: 'Reports', html, loading: false, settled: true, truncated: false,
+      ...(scoped ? { selector_matches: 1, selected_index: 1 } : {}) });
+  });
+  const steps = [
+    { do: 'click', selector: '#build' }, { do: 'wait', selector: 'a[download]', until: 'shown', seconds: 1 },
+    { do: 'click', ref: 'e_download_detail' }, { do: 'wait', seconds: 1 }, { do: 'click', ref: 'e_download_summary' },
+  ];
+  const error = await withGeneratedFileObservation(true, () => act(steps)).catch(caught => caught);
+  if (!(error instanceof IngredientError)) throw error;
+  const details = readBrowserFailure(error)?.details;
+  expect(error.code).toBe('DOM_CHECK_FAILED');
+  expect(dispatch.mock.calls.filter(([request]) => request.action === 'click').map(([request]) => request.args.ref)).toEqual(['e1']);
+  expect(details?.batch_progress).toMatchObject({ failed_step: 3, completed_steps: [1, 2], current_page: page,
+    effects: [{ step: 1, attempted: 1, acknowledged: 1 }] });
+  expect(details?.post_action).toMatchObject({ after_step: 1, action_status: 'acknowledged', transition: 'same_document',
+    view_status: 'fresh', target: { label: 'Build reports', ref: 'e1' }, file_links_absent_before: true });
+  const args = { page: url, steps };
+  const call: ChatPriorToolCall = { tool_name: 'recued-core/act-on-web-page', tier: 2, status: 'ok', started_at: 1, completed_at: 2,
+    args, result: { recipe_id: 'act-on-web-page', success: false, errors: [
+      { code: error.code, source: { ingredient_slug: 'dom-act' }, details },
+    ] } };
+  const requested = requestedGeneratedFiles('Build and attach both the detail CSV and the summary CSV.')!;
+  expect(generatedBrowserFileDownload(requested, [call])).toEqual({ tool: call.tool_name, args: { page, steps: [
+    { do: 'download', ref: 'e4' }, { do: 'download', ref: 'e5' },
+  ] } });
+  const anotherAction = { ...call, args: { ...args, steps: [...steps.slice(0, -1), { do: 'click', selector: '#publish' }] } };
+  expect(generatedBrowserFileDownload(requested, [anotherAction])).toBeUndefined();
+});
+
+it('uses the document confirmed by a generated-file click that inherits its page from the batch', async () => {
+  let built = false;
+  const title = 'Reports';
+  const { adapter } = setup(request => {
+    if (request.action === 'list_tabs') return ok({ tabs: [{ page, url, title }], truncated: false });
+    if (request.action === 'click') {
+      expect(request.args).toMatchObject({ page, ref: 'e1' });
+      built = true;
+      return ok({ page, url, clicked: true });
+    }
+    const button = '<button ref="e1">Build reports</button>';
+    const files = '<a ref="e4" href="/detail.csv" download="detail.csv">Download detail</a>'
+      + '<a ref="e5" href="/summary.csv" download="summary.csv">Download summary</a>';
+    return ok({ page, url, title, html: button + (built ? files : ''), loading: false, settled: true, truncated: false });
+  });
+  const args = { page: '', steps: [{ do: 'read', url, form: 'outline' }, { do: 'click', ref: 'e1' }, { do: 'read' }] };
+  const result = await withGeneratedFileObservation(true, () => adapter({
+    slug: 'dom-act', risk_tier: 'write', input: { target: '*://*/*', ...args }, output: {},
+    stepMeta: { run_id: 'inherited-report-page', recipe_id: 'act-on-web-page', step_id: 'act' },
+  }));
+  expect(result).toMatchObject({ post_action: { after_step: 2, before_page: page, current_page: page,
+    file_links_absent_before: true, view_status: 'fresh' } });
+  const call: ChatPriorToolCall = { tool_name: 'recued-core/act-on-web-page', tier: 2, status: 'ok', started_at: 1, completed_at: 2,
+    args, result: { recipe_id: 'act-on-web-page', success: true, errors: [], output: { render: [{ type: 'json', data: result }] } } };
+  const requested = requestedGeneratedFiles('Build and attach both the detail CSV and the summary CSV.')!;
+  expect(generatedBrowserFileDownload(requested, [call])).toEqual({ tool: call.tool_name, args: { page, steps: [
+    { do: 'download', ref: 'e4' }, { do: 'download', ref: 'e5' },
+  ] } });
+  const conflictingPage = { ...call, args: { ...args, page: 'bridge:work:8:OTHER' } };
+  expect(generatedBrowserFileDownload(requested, [conflictingPage])).toBeUndefined();
 });
 
 it('does not send a diagnostic read after cancellation', async () => {

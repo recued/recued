@@ -1718,6 +1718,52 @@ describe('D-164 P6.3 abort-exit provider-failure fail-loud', () => {
   const toolsRanNeedle = 'tools had already run';
   const noSourceNeedle = 'No AI model is available';
 
+  it('delivers a requested single JSON object without asking the model to restate its fields', async () => {
+    const answer = { complete: false, sources: [{ id: 'one', status: 'unavailable' }] };
+    const calls: CapturedAiCall[] = [];
+    const dispatchImpl = vi.fn(async () => ({ ok: true as const, result: { sources: answer.sources } }));
+    const { orchestrator, sessionId } = setup({
+      catalog: [mkTool('mail.search', 1)],
+      dispatchImpl,
+      executeAiCall: mkExecuteAiCall([
+        { body: aiOutput('', [toolCall()]) },
+        { body: { response: answer, events: [], tool_calls: [], nothing_outstanding: true } },
+      ], calls),
+    });
+    await orchestrator.runTurn({ session_id: sessionId, message: 'Check the sources. Return one JSON object with completeness and source statuses.',
+      picker_state: { current: 'self' } });
+    expect(await finalAssistant(sessionId)).toMatchObject({ content: JSON.stringify(answer) });
+    expect(dispatchImpl).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('recovers an artifact-only reply without executing the completed tool again', async () => {
+    const file = 'file:' + 'a'.repeat(32);
+    const manifest = JSON.stringify({ exports: [{ file_ref: file, view: 'Dispatch' }] });
+    const calls: CapturedAiCall[] = [];
+    const dispatchImpl = vi.fn(async (): Promise<ChatDispatchResult> => ({ ok: true, result: { success: true, output: {
+      render: [{ type: 'file_artifact', data: { record_id: file, filename: 'export.csv', mime_type: 'text/csv',
+        size_bytes: 12, sha256: 'b'.repeat(64) } }],
+    } } }));
+    const { orchestrator, sessionId } = setup({
+      catalog: [mkTool('mail.search', 1)],
+      dispatchImpl,
+      executeAiCall: mkExecuteAiCall([
+        { body: aiOutput('', [toolCall()]) },
+        { body: { ...aiOutput(''), output_files: [file] } },
+        { body: { ...aiOutput(manifest), output_files: [file] } },
+      ], calls),
+    });
+    await orchestrator.runTurn({ session_id: sessionId, message: 'Attach the export and return its JSON manifest.',
+      picker_state: { current: 'self' } });
+    expect(await finalAssistant(sessionId)).toMatchObject({ content: manifest });
+    expect(dispatchImpl).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(3);
+    const retry = JSON.parse(calls[2]!.input['llm.prompt'] as string);
+    expect(retry.output_feedback).toContain('Your previous reply selected files and omitted the answer.');
+    expect(retry.output_feedback).toContain('The "response" field must be a JSON string.');
+  });
+
   it('saves an unreadable model-output failure after bounded repair without dispatching its tool calls', async () => {
     let dispatched = 0;
     const calls: CapturedAiCall[] = [];
@@ -1742,7 +1788,11 @@ describe('D-164 P6.3 abort-exit provider-failure fail-loud', () => {
     expect(assistant?.tool_calls).toHaveLength(1);
     expect(dispatched).toBe(1);
     expect(calls).toHaveLength(3);
-    expect(JSON.parse(calls[2]!.input['llm.prompt'] as string).output_feedback).toContain('response_not_string');
+    const feedback = JSON.parse(calls[2]!.input['llm.prompt'] as string).output_feedback;
+    expect(feedback).toContain('response_not_string');
+    expect(feedback).toContain('The "response" field must be a JSON string.');
+    expect(feedback).toContain('Keep selected file references in "output_files".');
+    expect(feedback).not.toContain('MODEL-TRACE-731');
     expect(eventsByKind('engine.budget_exceeded')).toMatchObject([{ total_calls: 3 }]);
     expect(eventsByKind('engine.decoder_unavailable')).toMatchObject([{ reason: 'invalid_output', site: 'tool_loop' }]);
     expect(eventsByKind('recued.multi_turn.loop_terminated')).toMatchObject([{ termination_reason: 'aborted' }]);

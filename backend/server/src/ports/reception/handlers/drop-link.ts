@@ -47,13 +47,15 @@ import { admitDropBlob } from '../drop-admission.js';
 import { verifyReceptionSameOrigin } from './same-origin.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createBoundedNonceStore } from '../../../bounded-nonce-store.js';
-import { Readable } from 'node:stream';
+import { extractMultipartBoundary, parseMultipartForm } from '../multipart-form.js';
 import {
   DROP_LINK_DEFAULT_SUBMIT_BUTTON_LABEL,
   DROP_LINK_DEFAULT_SUCCESS_MESSAGE,
   DROP_LINK_VISITOR_DESCRIPTION_MAX,
   DROP_LINK_VISITOR_EMAIL_MAX,
   DROP_LINK_VISITOR_NAME_MAX,
+  isDocumentUploadEndpoint,
+  isFileVersionRequestEndpoint,
   validateDropLinkConfig,
   validateDropLinkUpload,
   type DropLinkProcessingOutcome,
@@ -101,14 +103,6 @@ import type { BlobStore } from '../../../storage/blob-store.js';
  *  parses these BEFORE the file part to enforce. */
 const MAX_TEXT_FIELDS_BYTES = 16 * 1024;
 
-/** Hard ceiling on the raw parse buffer BEFORE the file part starts
- *  streaming (the preamble + part headers + leading text fields). Past
- *  that point the file pump drains `buf` every iteration, so it stays
- *  bounded; before it, a body with no boundary or an unterminated header
- *  block would otherwise grow `buf` without limit (memory-exhaustion
- *  DoS). 1 MiB is far above any legitimate pre-file framing yet caps the
- *  flood. Exceeding it aborts the upload with 413. */
-const MAX_PREFILE_BUFFER_BYTES = 1024 * 1024;
 
 /** Form-nonce TTL — visitors have 30 minutes to upload after loading.
  *  Mirrors the intake_form nonce. */
@@ -167,7 +161,7 @@ const buildDropLinkCsp = (scriptNonce?: string): string => {
   ].join('; ');
 };
 
-const writeHtmlResponse = (
+export const writeDropHtmlResponse = (
   res: ServerResponse,
   body: string,
   status = 200,
@@ -183,6 +177,8 @@ const writeHtmlResponse = (
   res.setHeader('content-length', String(Buffer.byteLength(body, 'utf8')));
   res.end(body);
 };
+
+const writeHtmlResponse = writeDropHtmlResponse;
 
 const writeErrorPage = (
   res: ServerResponse,
@@ -217,80 +213,10 @@ const extractBearer = (req: IncomingMessage): string => {
 const verifyOrigin = verifyReceptionSameOrigin;
 
 // ────────────────────────────────────────────────────────────────
-// Multipart split — small focused parser for the closed shape
+// Multipart input
 // ────────────────────────────────────────────────────────────────
 
-/** Extract the boundary token from the `content-type` header. Returns
- *  `null` for malformed / missing values; caller treats as 400. */
-export const extractMultipartBoundary = (
-  contentType: string | undefined,
-): string | null => {
-  if (typeof contentType !== 'string') return null;
-  if (!contentType.toLowerCase().startsWith('multipart/form-data')) return null;
-  const m = /boundary=("([^"]+)"|([^;]+))/i.exec(contentType);
-  if (!m) return null;
-  const raw = (m[2] ?? m[3] ?? '').trim();
-  if (raw.length === 0 || raw.length > 70) return null;
-  return raw;
-};
-
-interface PartHeaders {
-  readonly name: string;
-  readonly filename: string | null;
-  readonly content_type: string | null;
-}
-
-/** Parse the header block of a single multipart part. Returns null on
- *  malformed headers / missing `name`. */
-const parsePartHeaders = (raw: string): PartHeaders | null => {
-  const lines = raw.split(/\r?\n/);
-  let disposition: string | null = null;
-  let content_type: string | null = null;
-  for (const line of lines) {
-    const idx = line.indexOf(':');
-    if (idx < 0) continue;
-    const key = line.slice(0, idx).trim().toLowerCase();
-    const value = line.slice(idx + 1).trim();
-    if (key === 'content-disposition') disposition = value;
-    else if (key === 'content-type') content_type = value;
-  }
-  if (disposition === null) return null;
-  const nameMatch = /name="([^"]*)"/i.exec(disposition);
-  if (!nameMatch || !nameMatch[1]) return null;
-  const filenameMatch = /filename="([^"]*)"/i.exec(disposition);
-  return {
-    name: nameMatch[1],
-    filename: filenameMatch?.[1] ?? null,
-    content_type: content_type,
-  };
-};
-
-/** Streaming multipart split. Calls `onTextField` for each text field
- *  (buffered) + `onFilePart` ONCE for the first `name="blob"` file part
- *  (the substrate accepts a single file per upload).
- *
- *  The text-field buffer cap is the same `MAX_TEXT_FIELDS_BYTES` ceiling
- *  shared across all surrounding fields combined — exceeding it throws.
- *  The file part is delivered as a `Readable` so the caller can stream
- *  it directly to disk without buffering the full blob.
- *
- *  Single-file constraint: extra file parts after `blob` raise
- *  `extra_file_part`. Substrate-reserved field names rejected.
- *
- *  Reads from `req` directly. Caller is responsible for setting up
- *  `req.on('aborted')` defenses; the parser surfaces stream errors as
- *  exceptions. */
-interface MultipartParseInput {
-  readonly req: IncomingMessage;
-  readonly boundary: string;
-  readonly onTextField: (name: string, value: string) => void;
-  readonly onFilePart: (input: {
-    name: string;
-    filename: string | null;
-    content_type: string | null;
-    stream: Readable;
-  }) => Promise<void>;
-}
+export { extractMultipartBoundary };
 
 const ALLOWED_TEXT_FIELD_NAMES: ReadonlySet<string> = new Set([
   'form_nonce',
@@ -299,245 +225,21 @@ const ALLOWED_TEXT_FIELD_NAMES: ReadonlySet<string> = new Set([
   'visitor_description',
 ]);
 
-const FILE_PART_NAME = 'blob' as const;
-
-/** Find the index of `needle` in `haystack` starting at `from`. Returns
- *  -1 when not present. */
-const findIndex = (haystack: Buffer, needle: Buffer, from: number): number => {
-  return haystack.indexOf(needle, from);
-};
-
-/** Streaming-ish multipart parser. Buffers up to MAX_TEXT_FIELDS_BYTES
- *  for the leading text parts + treats the first `name="blob"` file
- *  part as a `Readable` so the caller streams directly to disk. The
- *  parser pulls subsequent file-part data from the underlying request
- *  stream as it arrives.
- *
- *  This is intentionally a focused parser for the closed shape D-149
- *  ships — not a general multipart implementation. Adding a new field
- *  requires touching ALLOWED_TEXT_FIELD_NAMES + this parser.
- *
- *  Algorithm:
- *    1. Buffer chunks until we hit the file part's header CRLF CRLF.
- *    2. Emit text-field callbacks for fields encountered before the
- *       file part.
- *    3. Wrap the remaining buffer + the rest of the stream in a
- *       Readable that yields blob bytes up to (but not including) the
- *       closing `\r\n--boundary` delimiter; pass to onFilePart.
- *    4. After onFilePart resolves, drain any trailing text-field
- *       segments + the closing `--boundary--` epilogue. */
-export const parseMultipartUpload = async (input: MultipartParseInput): Promise<void> => {
-  const { req, boundary, onTextField, onFilePart } = input;
-  const delimiter = Buffer.from(`--${boundary}`, 'utf8');
-  const crlf = Buffer.from('\r\n', 'utf8');
-  const doubleCrlf = Buffer.from('\r\n\r\n', 'utf8');
-
-  let buf: Buffer = Buffer.alloc(0);
-  let textBytesSeen = 0;
-  let fileEmitted = false;
-
-  // Accumulate chunks until the first delimiter line; ignore preamble.
-  const readUntil = (target: Buffer, fromHint = 0): number => {
-    return findIndex(buf, target, fromHint);
-  };
-
-  // Sequential generator over multipart parts. We pull one chunk at a
-  // time + advance `buf`. Helper closure used inside the main loop.
-  const consumeText = (
-    partBuf: Buffer,
-    headers: PartHeaders,
-  ): void => {
-    if (!ALLOWED_TEXT_FIELD_NAMES.has(headers.name)) {
-      throw new Error(`unknown_field:${headers.name}`);
-    }
-    textBytesSeen += partBuf.length;
-    if (textBytesSeen > MAX_TEXT_FIELDS_BYTES) {
-      throw new Error('text_fields_too_large');
-    }
-    onTextField(headers.name, partBuf.toString('utf8'));
-  };
-
-  // Pull next chunk into buf; resolves false at stream end.
-  let streamEnded = false;
-  let streamError: Error | null = null;
-  const pendingDataResolvers: Array<() => void> = [];
-  req.on('data', (chunk: Buffer) => {
-    // Once the stream has ended or overflowed, stop buffering — otherwise
-    // `buf` keeps growing on the bytes still in flight after the cap trips.
-    if (streamEnded) return;
-    buf = Buffer.concat([buf, chunk]);
-    // Bound the pre-file accumulation: once the blob part is streaming the
-    // pump drains `buf`, but until then (preamble / part headers / text
-    // fields) an attacker could send unbounded bytes with no boundary. The
-    // 1 MiB ceiling is ~16x a default socket read, so the fast parse loop
-    // flips `fileEmitted` (lifting the cap) long before a legitimate upload
-    // could reach it.
-    if (!fileEmitted && buf.length > MAX_PREFILE_BUFFER_BYTES) {
-      streamError = new Error('prefile_buffer_overflow');
-      streamEnded = true;
-      req.pause(); // stop the flood at the source
-    }
-    const resolvers = pendingDataResolvers.splice(0, pendingDataResolvers.length);
-    for (const r of resolvers) r();
+export const parseMultipartUpload = (input: Pick<Parameters<typeof parseMultipartForm>[0],
+  'req' | 'boundary' | 'onTextField' | 'onFilePart'>): Promise<void> =>
+  parseMultipartForm({
+    ...input,
+    fileField: 'blob',
+    textFields: ALLOWED_TEXT_FIELD_NAMES,
+    maxTextBytes: MAX_TEXT_FIELDS_BYTES,
   });
-  req.on('end', () => {
-    streamEnded = true;
-    const resolvers = pendingDataResolvers.splice(0, pendingDataResolvers.length);
-    for (const r of resolvers) r();
-  });
-  req.on('error', (err) => {
-    streamError = err instanceof Error ? err : new Error(String(err));
-    streamEnded = true;
-    const resolvers = pendingDataResolvers.splice(0, pendingDataResolvers.length);
-    for (const r of resolvers) r();
-  });
-  const waitForData = async (): Promise<boolean> => {
-    if (streamError) throw streamError;
-    if (streamEnded) return false;
-    await new Promise<void>((resolve) => pendingDataResolvers.push(resolve));
-    if (streamError) throw streamError;
-    return !(streamEnded && buf.length === 0);
-  };
-
-  // Skip preamble until we find the first delimiter.
-  while (true) {
-    const idx = readUntil(delimiter);
-    if (idx >= 0) {
-      buf = buf.slice(idx + delimiter.length);
-      break;
-    }
-    if (streamEnded) throw new Error('no_initial_boundary');
-    if (!(await waitForData())) {
-      throw new Error('no_initial_boundary');
-    }
-  }
-
-  // Each iteration: read the trailing `\r\n` after the delimiter, then
-  // collect headers up to `\r\n\r\n`, then collect the body up to the
-  // next delimiter prefixed by `\r\n`.
-  while (true) {
-    // Check for closing `--` immediately after the delimiter — denotes
-    // the end of the multipart payload.
-    while (buf.length < 2 && !streamEnded) await waitForData();
-    if (buf.length >= 2 && buf[0] === 0x2d && buf[1] === 0x2d) {
-      return; // final boundary
-    }
-    // Skip `\r\n` after the delimiter.
-    while (buf.length < 2 && !streamEnded) await waitForData();
-    if (buf.length < 2) throw new Error('malformed_part_header');
-    if (buf[0] !== 0x0d || buf[1] !== 0x0a) {
-      throw new Error('malformed_part_header');
-    }
-    buf = buf.slice(2);
-
-    // Read part headers until `\r\n\r\n`.
-    let headerEnd = -1;
-    while (true) {
-      headerEnd = findIndex(buf, doubleCrlf, 0);
-      if (headerEnd >= 0) break;
-      if (streamEnded) throw new Error('malformed_part_header');
-      if (!(await waitForData())) {
-        throw new Error('malformed_part_header');
-      }
-    }
-    const headerRaw = buf.slice(0, headerEnd).toString('utf8');
-    buf = buf.slice(headerEnd + doubleCrlf.length);
-    const headers = parsePartHeaders(headerRaw);
-    if (!headers) throw new Error('malformed_part_header');
-
-    // Closing delimiter is `\r\n--boundary`; the leading CRLF is part
-    // of the boundary syntax, NOT the body.
-    const closingDelim = Buffer.concat([crlf, delimiter]);
-
-    if (headers.name === FILE_PART_NAME) {
-      if (fileEmitted) throw new Error('extra_file_part');
-      fileEmitted = true;
-      // Build a Readable that pumps body bytes (excluding the trailing
-      // CRLF + delimiter) into the file writer. We emit chunks as they
-      // are confirmed to NOT contain the closing delimiter; the residual
-      // tail is held back so we don't emit a partial delimiter.
-      const stream = new Readable({ read() { /* pull-based via close vars below */ } });
-      let pumpDone = false;
-      const pump = async (): Promise<void> => {
-        try {
-          while (!pumpDone) {
-            const idx = findIndex(buf, closingDelim, 0);
-            if (idx >= 0) {
-              if (idx > 0) stream.push(buf.slice(0, idx));
-              buf = buf.slice(idx + closingDelim.length);
-              stream.push(null);
-              pumpDone = true;
-              break;
-            }
-            // No delimiter found — emit up to (buf.length - closingDelim.length)
-            // bytes so we never split the delimiter across pushes.
-            const safeEmit = buf.length - closingDelim.length;
-            if (safeEmit > 0) {
-              stream.push(buf.slice(0, safeEmit));
-              buf = buf.slice(safeEmit);
-            }
-            if (streamEnded) {
-              // No closing delimiter encountered → malformed; surface to
-              // file callback via stream error.
-              stream.destroy(new Error('truncated_multipart'));
-              pumpDone = true;
-              break;
-            }
-            await waitForData();
-          }
-        } catch (err) {
-          stream.destroy(err instanceof Error ? err : new Error(String(err)));
-        }
-      };
-      // Run pump concurrently; await the file-write callback completion.
-      const pumpPromise = pump();
-      await onFilePart({
-        name: headers.name,
-        filename: headers.filename,
-        content_type: headers.content_type,
-        stream,
-      });
-      await pumpPromise;
-      continue;
-    }
-
-    // Text part — buffer until the closing delimiter. Codex review
-    // P1 #1 fold (2026-05-13) — enforce the MAX_TEXT_FIELDS_BYTES
-    // ceiling during the READ loop, not only after the part is fully
-    // assembled. Without the in-loop check, an attacker can stream
-    // arbitrarily many bytes without a closing delimiter + buffer
-    // them in `buf` indefinitely (the closing-delimiter scan never
-    // finds a match). The cap is enforced cumulatively across all
-    // text parts so the worst-case memory footprint stays bounded.
-    while (true) {
-      const idx = findIndex(buf, closingDelim, 0);
-      if (idx >= 0) {
-        const part = buf.slice(0, idx);
-        buf = buf.slice(idx + closingDelim.length);
-        consumeText(part, headers);
-        break;
-      }
-      // Hard cap — `buf` always carries the current text part's bytes
-      // (file parts hand off to the streaming pump above, so this
-      // branch only fires for text parts). A buf > MAX_TEXT_FIELDS_BYTES
-      // means a single text part is oversize OR the closing delimiter
-      // is being withheld; either way abort.
-      if (textBytesSeen + buf.length > MAX_TEXT_FIELDS_BYTES) {
-        throw new Error('text_fields_too_large');
-      }
-      if (streamEnded) throw new Error('truncated_multipart');
-      if (!(await waitForData())) {
-        throw new Error('truncated_multipart');
-      }
-    }
-  }
-};
 
 // ────────────────────────────────────────────────────────────────
 // GET handler
 // ────────────────────────────────────────────────────────────────
 
 export interface DropLinkGetHandlerDeps {
+  readonly canReceiveDocumentUpload?: (endpoint_id: string) => boolean;
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getDropLinkNonceStore: () => DropLinkNonceStore;
   readonly now: () => number;
@@ -555,6 +257,10 @@ export const createDropLinkPacketHandler = (
     const endpoint_id = endpoint.endpoint_id;
     if (!endpoint_id) {
       writeHtmlResponse(res, renderDropLinkPlaceholderHtml(), 503);
+      return;
+    }
+    if (deps.canReceiveDocumentUpload?.(endpoint_id) === false) {
+      writeErrorPage(res, 'this drop link', 'This upload link is no longer available. Ask for a new link.', 410);
       return;
     }
 
@@ -600,6 +306,7 @@ export const createDropLinkPacketHandler = (
 
     const renderInput: DropLinkRenderInput = {
       display_name: config.display_name,
+      document_request: isDocumentUploadEndpoint(row) || isFileVersionRequestEndpoint(row),
       ...(config.instructions ? { instructions: config.instructions } : {}),
       visitor_name_requirement: config.required_visitor_fields.name,
       visitor_email_requirement: config.required_visitor_fields.email,
@@ -628,6 +335,7 @@ export const createDropLinkPacketHandler = (
 // ────────────────────────────────────────────────────────────────
 
 export interface DropLinkUploadHandlerDeps {
+  readonly canReceiveDocumentUpload?: (endpoint_id: string) => boolean;
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getPepper: () => Buffer;
   /** Trust the forwarded public scheme only behind the configured proxy. */
@@ -654,10 +362,19 @@ export interface DropLinkUploadHandlerDeps {
   readonly invalidateRegistryCache?: (endpoint_id: string) => void;
 }
 
+export interface ChecklistDropUpload {
+  readLiveEndpoint: () => import('@recued/contracts').EndpointSummary | null;
+  nonceScope: string;
+  returnHref: string;
+}
+
 export const createDropLinkUploadHandler = (
   deps: DropLinkUploadHandlerDeps,
-): ((req: IncomingMessage, res: ServerResponse, endpoint: ReceptionEndpointContext) => Promise<void>) => {
-  return async (req, res, endpoint) => {
+): ((req: IncomingMessage, res: ServerResponse, endpoint: ReceptionEndpointContext, checklist?: ChecklistDropUpload) => Promise<void>) => {
+  return async (req, res, endpoint, checklist) => {
+    const writeErrorPage = (response: ServerResponse, display_name: string, message: string, status: number) =>
+      writeHtmlResponse(response, renderDropLinkErrorHtml({ display_name, message,
+        ...(checklist ? { return_href: checklist.returnHref } : {}) }), status);
     const endpoint_id = endpoint.endpoint_id;
     if (!endpoint_id) {
       writeErrorPage(res, 'this drop link', 'Upload unavailable.', 503);
@@ -672,7 +389,8 @@ export const createDropLinkUploadHandler = (
       return;
     }
 
-    const liveEndpoint = () => readLiveReceptionEndpoint(req, endpoint_id, 'drop_link', deps);
+    const liveEndpoint = checklist?.readLiveEndpoint ?? (() => deps.canReceiveDocumentUpload?.(endpoint_id) === false
+      ? null : readLiveReceptionEndpoint(req, endpoint_id, 'drop_link', deps));
     const row = liveEndpoint();
     if (!row) {
       writeErrorPage(res, 'this drop link', 'This upload link is no longer available. Ask for a new link.', 410);
@@ -769,7 +487,7 @@ export const createDropLinkUploadHandler = (
           }
           if (name === 'form_nonce') {
             if (nonceConsumed) throw new Error('duplicate_form_nonce');
-            const ok = deps.getDropLinkNonceStore().consume(endpoint_id, value, now);
+            const ok = deps.getDropLinkNonceStore().consume(checklist?.nonceScope ?? endpoint_id, value, now);
             nonceConsumed = true;
             if (!ok) throw new Error('invalid_form_nonce');
           }
@@ -1008,6 +726,15 @@ export const createDropLinkUploadHandler = (
     }
     if (magicMismatch) {
       writeErrorPage(res, display_name, 'Uploaded file type did not match what was declared.', 415);
+      return;
+    }
+
+    if (checklist) {
+      res.statusCode = 303;
+      res.setHeader('Location', checklist.returnHref);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.end();
       return;
     }
 

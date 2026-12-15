@@ -79,6 +79,7 @@ export const ownerCalendarWriter = (deps: { calendar: CalendarDispatcherDeps; cr
       const { marked_private, ...rest } = fields;
       const made = await createOwnerCalendarEvent(deps.calendar, deps.creations, { slug: choice.slug, calendar_id: choice.calendar_id,
         expected_incarnation: incarnation, creation_id, ...rest, ...(marked_private ? { marked_private: true as const } : {}) });
+      if (!('snapshot' in made)) throw new Error('An occasion needs one calendar event.');
       return { source_id: made.snapshot.event.source_id, marked_private: kept(choice.slug, made.snapshot.event.source_id) };
     },
     async update(slug, source_id, patch) {

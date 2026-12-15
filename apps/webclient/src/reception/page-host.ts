@@ -105,6 +105,7 @@ import type {
   ReceptionPageConfig,
 } from '@recued/contracts';
 import {
+  INTAKE_FORM_DISPLAY_NAME_MAX,
   LAUNCH_WIZARD_DROP_CONFIG_ID,
   RECEPTION_ENDPOINT_KIND_TO_PACKET_KIND,
   isReceptionEndpointKind,
@@ -120,6 +121,7 @@ import {
   type AuthoringFormMount,
   type AuthoringFormMountOptions,
 } from './authoring-mount.js';
+import { readIntakeFormCopySource } from './authoring.js';
 import {
   mountLaunchWizard,
   type LaunchWizardMount,
@@ -152,6 +154,7 @@ import type {
 export const RECEPTION_HOST_MOUNT_ACTIONS = [
   'reception-launch-wizard',
   'reception-new-endpoint',
+  'reception-duplicate-form',
   'reception-edit-page',
   'reception-pair-intake-recipe',
   'reception-open-templates',
@@ -337,6 +340,7 @@ export const buildShareInputForCreate = (
 
 /** Options for `mountReceptionPageHost`. */
 export interface ReceptionPageHostOptions {
+  bookingOfferMail?: import('./booking-offer-mail.js').BookingOfferMail;
   /** Host element where `mountReceptionPage` renders the spine list view.
    *  The page mount stays mounted here for the host's full lifetime —
    *  satellite mounts go into `modalHost`, not this one. */
@@ -777,6 +781,21 @@ export const mountReceptionPageHost = (
         enterNewAuthoring(kind, null);
         return;
       }
+      case 'reception-duplicate-form': {
+        const { detail, loading } = shell.getState();
+        if (loading || detail?.row.kind !== 'intake_form' || detail.row.endpoint_id !== dataset.endpointId) return;
+        const source = readIntakeFormCopySource(detail.metadata);
+        if (source === null) return;
+        const copy = structuredClone(source);
+        const suffix = ' (copy)';
+        const name = copy.display_name.trim().slice(0, INTAKE_FORM_DISPLAY_NAME_MAX - suffix.length);
+        enterNewAuthoring('intake_form', {
+          ...copy,
+          display_name: name.replace(/[\uD800-\uDBFF]$/, '').trimEnd() + suffix,
+          form_definition: { ...copy.form_definition, form_definition_id: `form-${crypto.randomUUID()}` },
+        } satisfies IntakeFormConfig);
+        return;
+      }
       case 'reception-pair-intake-recipe':
         if (dataset.endpointId !== undefined) {
           opts.onEnterPairing?.(dataset.endpointId);
@@ -792,6 +811,7 @@ export const mountReceptionPageHost = (
   const pageView: ReceptionPageView = mountReceptionPage({
     host: pageHost,
     shell,
+    bookingOfferMail: opts.bookingOfferMail,
     now,
     onUnhandledAction: dispatch,
     ...(opts.gateEditPage !== undefined ? { gateEditPage: opts.gateEditPage } : {}),

@@ -118,6 +118,10 @@ export interface LLMCompletionOptions {
   /** D-343 — the caller's cancel: aborting it ends the provider request at once (`AI_TIMEOUT`, "LLM
    *  call was cancelled"), and the executor tries no other provider for it. */
   signal?: AbortSignal;
+  /** D-342 §70 (2026-12-12) — the connection the request goes out on, passed to `fetch` as its `dispatcher` (an undici
+   *  `Dispatcher`; opaque here). The chat sends one with no header or body timeout for an owner's turn, whose call
+   *  waits for its answer however long: Node's own gives up after 300 s with no response. */
+  dispatcher?: unknown;
   /** Enable provider's built-in web search tool when supported. */
   search?: boolean;
   /** Request the provider's native JSON-object response mode
@@ -625,6 +629,7 @@ export class LLMError extends Error {
       | 'AI_TIMEOUT'
       | 'AI_OUTPUT_INVALID'
       | 'AI_TOKEN_BUDGET_EXCEEDED'
+      | 'AI_SCHEDULE_CALL_LIMIT_REACHED'
       | 'AI_RESPONSE_PARSE_FAILED'
       | 'AI_RESPONSE_VALIDATION_FAILED'
       /** D-172 P5 / N.8 / Q4 — the chosen/configured model(s) cannot see the

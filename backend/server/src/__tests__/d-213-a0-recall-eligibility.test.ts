@@ -177,6 +177,28 @@ describe('D-213 A0 — chat message recall-eligibility stamp', () => {
     );
   });
 
+  // 2026-12-01 (the owner: "yes", to their enrolled Telegram account's messages counting as theirs for the approval
+  // records only) — its own stamp, which no recall scope names.
+  it('stamps the enrolled owner\'s own messenger message for the request records only, never owner-authenticated', async () => {
+    const at = async (id: string, execution_source: ExecutionSource | undefined, role: 'user' | 'assistant') => store.appendMessage({
+      id, session_id: 'sess-1', role, content: `secret ${id}`, target_server: 'self', picker_at_send: picker, model_used: model,
+      execution_source, sender_verified: true, ts: 1_000 });
+    await at('enrolled', MESSENGER, 'user');
+    await at('answer', MESSENGER, 'assistant');
+    await at('owner-chat', OWNER_CHAT, 'user');
+    await at('absent', undefined, 'user');
+    const rows = db.prepare('SELECT message_id, recall_eligibility FROM chat_messages ORDER BY message_id').all();
+    expect(rows).toEqual([
+      { message_id: 'absent', recall_eligibility: CHAT_MESSAGE_RECALL_ELIGIBILITY.INELIGIBLE },
+      { message_id: 'answer', recall_eligibility: CHAT_MESSAGE_RECALL_ELIGIBILITY.UNAUTHENTICATED_MESSENGER },
+      { message_id: 'enrolled', recall_eligibility: CHAT_MESSAGE_RECALL_ELIGIBILITY.OWNER_VERIFIED_MESSENGER },
+      { message_id: 'owner-chat', recall_eligibility: CHAT_MESSAGE_RECALL_ELIGIBILITY.OWNER_AUTHENTICATED_CHAT },
+    ]);
+    // What recall reads: the owner's chat alone.
+    expect(db.prepare('SELECT message_id FROM chat_messages WHERE recall_eligibility = ?')
+      .all(CHAT_MESSAGE_RECALL_ELIGIBILITY.OWNER_AUTHENTICATED_CHAT)).toEqual([{ message_id: 'owner-chat' }]);
+  });
+
   it('fails closed for contracted chat, absent, and malformed sources', async () => {
     await append('restricted', RESTRICTED_CHAT);
     await append('absent');

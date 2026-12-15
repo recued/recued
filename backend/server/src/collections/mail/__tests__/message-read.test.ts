@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { CollectionRecord } from '@recued/contracts';
+import type { MailAttachmentVersionRequest } from '@recued/contracts';
 import type { CanonicalMessage } from '../provider.js';
 import { getMailMessage, type MailMessageReadDeps } from '../message-read.js';
 import { makeCollectionHandlers } from '../../collection-handler.js';
@@ -37,6 +38,14 @@ describe('owner message read and reply context', () => {
     await expect(slice.handlers['collection.mail.message.get'](ref, client)).rejects.toMatchObject({ code: 'unauthorized' });
     await expect(slice.handlers['collection.mail.conversation.get'](ref, client)).rejects.toMatchObject({ code: 'unauthorized' });
     await expect(slice.handlers['collection.mail.message.attachments'](ref, client)).rejects.toMatchObject({ code: 'unauthorized' });
+    const save = slice.handlers['collection.mail.message.attachment.version'];
+    const args = { action: 'save' } as MailAttachmentVersionRequest;
+    await expect(save(args, client)).rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(save(args, { ...client, instance_id: 'bridge', client_kind: 'bridge' })).rejects.toMatchObject({ code: 'unauthorized' });
+    const listAttachments = slice.handlers['collection.mail.conversation.attachments'];
+    await expect(listAttachments({ action: 'list', anchor: ref }, client)).rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(listAttachments({ action: 'list', anchor: ref }, { ...client, instance_id: 'bridge', client_kind: 'bridge' }))
+      .rejects.toMatchObject({ code: 'unauthorized' });
     await expect(slice.handlers['collection.mail.message.get'](ref, { ...client, instance_id: 'owner' }))
       .rejects.toMatchObject({ code: 'not_found' });
   });

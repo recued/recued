@@ -55,6 +55,15 @@ test('finds a note-only project search match through the desktop work switcher',
     await search(page, 'Launch note 29');
     await expect(task).toHaveAccessibleName('Tasks, 0 matches');
     await expect(note).toHaveAccessibleName('Notes, 1 match');
+    await expect(query(page)).toBeFocused();
+    const submittedQueryFits = await query(page).evaluate((input: HTMLInputElement) => {
+      const style = getComputedStyle(input);
+      const text = document.createElement('canvas').getContext('2d')!;
+      text.font = `${style.fontSize} ${style.fontFamily}`;
+      const availableWidth = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      return availableWidth >= text.measureText(input.value).width;
+    });
+    expect(submittedQueryFits).toBe(true);
     await expect(task).toHaveAttribute('aria-pressed', 'true');
     await note.press('Enter');
     await expect(note).toHaveAttribute('aria-pressed', 'true');

@@ -27,7 +27,7 @@ const createReaderContinuity = (kind: 'note' | 'task' | 'commitment') => {
     const renderedFormat: NoteFormat = reader.getAttribute(`data-${kind}-format`) === 'formatted' ? 'formatted' : 'plain';
     const retained = pendingLayout ? positions.get(renderedFormat) : undefined;
     const position: ReadingPosition = { top: retained?.top ?? content.scrollTop,
-      sections: new Map(kind === 'commitment' ? positions.get(renderedFormat)?.sections : undefined),
+      sections: new Map(positions.get(renderedFormat)?.sections),
       outlineTop: reader.querySelector<HTMLElement>(`.work-entity-${kind}-outline nav`)?.scrollTop ?? 0 };
     reader.querySelectorAll<HTMLDetailsElement>(`details[data-${kind}-section]`).forEach(section => {
       position.sections.set(section.getAttribute(`data-${kind}-section`)!, section.open);
@@ -71,6 +71,25 @@ const createReaderContinuity = (kind: 'note' | 'task' | 'commitment') => {
       if (position.sections.has(key)) section.open = position.sections.get(key)!;
       if (position.summary === key) focusTarget = section.querySelector('summary');
     });
+    if (position.focus) {
+      const { attribute, value } = position.focus;
+      focusTarget = Array.from(reader.querySelectorAll<HTMLElement>(`[${attribute}]`))
+        .find(control => control.getAttribute(attribute) === value) ?? null;
+    }
+    if (position.summary && !focusTarget) {
+      focusTarget = reader.querySelector(kind === 'task' ? '[data-task-find-title]' : '.work-entity-dialog-title');
+    }
+    if (focusTarget && position.focus) {
+      // A control from the stacked reader may now sit inside a desktop disclosure.
+      const selector = `details[data-${kind}-section]`;
+      for (
+        let panel: HTMLDetailsElement | null | undefined = focusTarget.closest?.<HTMLDetailsElement>(selector);
+        panel;
+        panel = panel.parentElement?.closest<HTMLDetailsElement>(selector)
+      ) {
+        panel.open = true;
+      }
+    }
     const outline = reader.querySelector<HTMLElement>(`.work-entity-${kind}-outline nav`);
     if (outline) outline.scrollTop = position.outlineTop;
     content.scrollTop = position.top;
@@ -78,11 +97,6 @@ const createReaderContinuity = (kind: 'note' | 'task' | 'commitment') => {
       const headings = Array.from(reader.querySelectorAll<HTMLElement>(`[data-${kind}-heading]`));
       const anchor = position.anchor.id ? headings.find(heading => heading.getAttribute(`data-${kind}-heading`) === position.anchor!.id) : headings[position.anchor.index];
       if (anchor) content.scrollTop += anchor.getBoundingClientRect().top - content.getBoundingClientRect().top - position.anchor.offset;
-    }
-    if (position.focus) {
-      const { attribute, value } = position.focus;
-      focusTarget = Array.from(reader.querySelectorAll<HTMLElement>(`[${attribute}]`))
-        .find(control => control.getAttribute(attribute) === value) ?? null;
     }
     focusTarget?.focus({ preventScroll: true });
   };

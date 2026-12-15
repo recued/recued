@@ -1,4 +1,5 @@
-import { REMINDER_TEXT_MAX, readReminderRecordReference, sameReminderRecordReference, type ReminderRecordReference, type WorkEntity } from '@recued/contracts';
+import { REMINDER_TEXT_MAX, isLocalTaskReminderReference, isReminderTaskDueTime, readReminderRecordReference, sameReminderRecordReference,
+  type ReminderRecordReference, type WorkEntity } from '@recued/contracts';
 import { e } from '@recued/ui-shared';
 import { mountReminderCreateForm } from '../reminders/reminder-create-form.js';
 import type { ReminderRecoveryStore } from '../reminders/reminder-draft-recovery.js';
@@ -29,13 +30,20 @@ export const createWorkReminder = (deps: {
   let host: HTMLElement | undefined;
   let form: ReturnType<typeof mountReminderCreateForm> | undefined;
   let focus: HTMLElement | undefined;
-  let linked: { key: string; model: ReturnType<typeof createRecordReminders> } | undefined;
+  let linked: { key: string; due: number | undefined; model: ReturnType<typeof createRecordReminders> } | undefined;
   const owns = (owner: Operation) => op === owner && owner.current();
   const available = (record: Record) => !!deps.get && !!deps.callers.create && !!deps.callers.list
     && record.deleted_at == null && record.sync_state === 'live' && !record.pending_write;
   const resetForm = () => { op = undefined; form?.dispose(); form = undefined; host = undefined; focus = undefined; };
   const reset = () => { resetForm(); linked?.model.dispose(); linked = undefined; };
-  const focusDraft = () => (host?.querySelector<HTMLElement>('textarea') ?? host?.querySelector<HTMLElement>('button'))?.focus();
+  const revealTiming = () => {
+    const timing = deps.root.querySelector<HTMLDetailsElement>('details[data-task-section="timing"]');
+    if (timing) timing.open = true;
+  };
+  const focusDraft = () => {
+    revealTiming();
+    (host?.querySelector<HTMLElement>('textarea') ?? host?.querySelector<HTMLElement>('button'))?.focus();
+  };
   return {
     reset, dispose: reset,
     initialReadPending: () => linked?.model.current() === true && linked.model.initialReadPending(),
@@ -43,6 +51,7 @@ export const createWorkReminder = (deps: {
     hasDraft: () => form?.hasDraft() === true || linked?.model.hasDraft() === true,
     block(): boolean {
       if (form?.hasDraft()) { focusDraft(); return true; }
+      if (linked?.model.hasDraft()) revealTiming();
       return linked?.model.beforeLeave() === false;
     },
     preservedHost: () => linked?.model.current() ? linked.model.preservedHost() : undefined,
@@ -53,6 +62,7 @@ export const createWorkReminder = (deps: {
     restore() {
       if (op && !owns(op) && !form?.pending()) resetForm();
       if (op && owns(op)) {
+        if (op.opening || focus || form?.hasDraft()) revealTiming();
         const slot = deps.root.querySelector('[data-work-reminder-slot]');
         if (slot && host) {
           slot.append(host);
@@ -61,19 +71,25 @@ export const createWorkReminder = (deps: {
       }
       focus = undefined;
       if (linked && !linked.model.current()) { linked.model.dispose(); linked = undefined; }
+      if (linked?.model.preservedHost()) revealTiming();
       linked?.model.restore();
       linked?.model.start();
     },
     render(record: Record, context: { visit: string; current(): boolean }): string {
       if (deps.callers.list) {
         const reference = reminderRecordReference(record), key = JSON.stringify([context.visit, reference]);
+        const due = record._kind === 'task' ? record.due_at : undefined;
         if (linked?.key !== key) {
           linked?.model.dispose();
-          linked = { key, model: createRecordReminders({ root: deps.root, reference, callers: deps.callers,
+          linked = { key, due, model: createRecordReminders({ root: deps.root, reference, callers: deps.callers,
             recovery: deps.recovery,
             actionAttr: deps.actionAttr, current: context.current, changed: deps.changed,
             ...(deps.now ? { now: deps.now } : {}), ...(deps.timeZone ? { timeZone: deps.timeZone } : {}),
           }) };
+        } else if (linked.due !== due) {
+          linked.due = due;
+          const model = linked.model;
+          queueMicrotask(() => { if (linked?.model === model && model.current()) void model.refresh(); });
         }
       }
       const current = op?.record === record && owns(op) ? op : undefined;
@@ -81,7 +97,7 @@ export const createWorkReminder = (deps: {
       return `<section data-recued-reminders aria-label="Reminder for ${record._kind}">
         ${form?.hasDraft() ? '<p>Set or cancel this reminder before using other record actions.</p>' : available(record) ? `<button type="button" class="work-entity-dialog-cancel" data-action="remind-work-record" data-work-reminder-trigger${current?.opening ? ' disabled aria-busy="true"' : ''}>${current?.opening ? 'Checking record…' : 'Remind me about this'}</button>` : ''}
         ${current?.error ? `<p role="alert">${e(current.error)}</p>` : ''}
-        ${current?.notice ? `<p role="status" data-work-reminder-notice tabindex="-1">${e(current.notice)}</p>` : ''}
+        ${current?.notice ? `<p role="status" data-work-reminder-notice data-${record._kind}-focus="reminder-notice" tabindex="-1">${e(current.notice)}</p>` : ''}
         <div data-work-reminder-slot></div>
         ${linked?.model.render() ?? ''}
       </section>`;
@@ -113,6 +129,8 @@ export const createWorkReminder = (deps: {
         host = deps.root.ownerDocument.createElement('div');
         form = mountReminderCreateForm({ host, ...(deps.now ? { now: deps.now } : {}), ...(deps.timeZone ? { timeZone: deps.timeZone } : {}),
           recovery: deps.recovery,
+          allowTaskCondition: capabilities.task_open_condition_supported === true,
+          createForTaskDeadline: capabilities.task_deadline_supported === true ? deps.callers.createForTaskDeadline : undefined,
           create: async args => {
             // Identical retries must reach the server even after the source
             // disappears: it reconciles the creation receipt before reading it.
@@ -137,7 +155,10 @@ export const createWorkReminder = (deps: {
         const title = saved._kind === 'task' ? saved.title : saved.statement;
         let text = `Follow up: ${title.trim()}`.slice(0, REMINDER_TEXT_MAX);
         if (/[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
-        form.open({ text, record_ref: ref });
+        const due = saved._kind === 'task' && !saved.done && !saved.repeat_series && isLocalTaskReminderReference(ref)
+          && capabilities.task_deadline_supported === true && deps.callers.createForTaskDeadline && isReminderTaskDueTime(saved.due_at)
+          ? saved.due_at : undefined;
+        form.open({ text, record_ref: ref, taskDeadlineDueAt: due });
         deps.changed();
       } catch (error) {
         if (owns(owner)) { owner.error = humanizeRpcError(error); owner.opening = false; deps.changed(); }

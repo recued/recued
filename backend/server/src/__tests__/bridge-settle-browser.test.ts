@@ -4,7 +4,7 @@
  *  fade to end, and an endless spinner on the same page does not hold it. chrome.scripting serializes the probe into the
  *  page as the shipped Bridge does. */
 import { randomUUID } from 'node:crypto';
-import { createServer, type Server } from 'node:http';
+import { createServer, type Server, type ServerResponse } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BRIDGE_COMMAND_DEFAULT_TIMEOUT_MS, type BridgeAction, type BridgeCommand, type BridgeIngredientRef } from '@recued/contracts';
 import { createReviewedBrowserFixture } from './d-261-browser-fixture.js';
@@ -27,6 +27,20 @@ const LOADING = `<!doctype html><title>Load</title><style>
 rows.innerHTML = '<div class="spinner"></div><p>Loading</p>';
 setTimeout(() => { rows.innerHTML = '<p>Rows loaded: 3 orders</p>'; }, 1500); });</script>`;
 
+const BUILD = `<!doctype html><title>Build</title><main>
+<button id="build" type="button"><span>Build file</span></button>
+<p role="status">Ready to build</p><div id="files"></div></main>
+<script>const button = document.querySelector('#build'), status = document.querySelector('[role=status]');
+button.addEventListener('click', async () => {
+  button.disabled = true;
+  if (location.search === '?disable') return;
+  status.textContent = 'Building file';
+  await fetch('/build-result');
+  document.querySelector('#files').innerHTML = '<a href="/file" download>Result file</a>';
+  status.textContent = 'File available';
+  button.disabled = false;
+});</script>`;
+
 let pattern: string;
 const ingredient: BridgeIngredientRef = { publisher_id: 'fixture', slug: 'settle', version: '1',
   surface_kind: 'reading', domain_allowlist: [], domain_allowlist_signature: '' };
@@ -36,8 +50,16 @@ describe('a settled read in real Chrome', () => {
   let server: Server;
   let base: string;
   let fixture: Awaited<ReturnType<typeof createReviewedBrowserFixture>>;
+  let heldBuild: ServerResponse | undefined;
   beforeAll(async () => {
-    server = createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(req.url?.startsWith('/load') ? LOADING : HTML); });
+    server = createServer((req, res) => {
+      if (req.url === '/build-result') {
+        heldBuild = res;
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(req.url?.startsWith('/build') ? BUILD : req.url?.startsWith('/load') ? LOADING : HTML);
+    });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
     pattern = `${base}/*`;
@@ -46,6 +68,7 @@ describe('a settled read in real Chrome', () => {
     await fixture.grant(ingredient);
   }, 240_000);
   afterAll(async () => {
+    heldBuild?.end();
     await fixture?.close();
     await new Promise<void>(resolve => server?.close(() => resolve()));
   }, 120_000);
@@ -73,6 +96,70 @@ describe('a settled read in real Chrome', () => {
     expect(String(settled.outputs!.html)).not.toContain('Saving your note');
     expect(Date.now() - started).toBeLessThan(3_000);
     expect(await fixture.page.locator('#modal').isVisible()).toBe(false);
+  }, 90_000);
+
+  it('keeps a settled read pending while the activated button is disabled and its live status changed', async () => {
+    await fixture.reset(`${base}/build`);
+    await fixture.grant(ingredient);
+    const page = (await send('inspect', {}, READ_KEYS)).outputs!.page;
+    expect(await send('click', { page, selector: '#build' }, ['clicked'])).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    try {
+      await expect.poll(() => heldBuild !== undefined).toBe(true);
+      expect(await fixture.page.evaluate(() => document.readyState)).toBe('complete');
+      const pending = await send('inspect', { page, settle_ms: 1_000 }, [...READ_KEYS, 'settled']);
+      expect(pending).toMatchObject({ status: 'ok', outputs: { page, settled: false } });
+      expect(pending.outputs!.html).toContain('Building file');
+    } finally {
+      heldBuild?.end();
+      heldBuild = undefined;
+    }
+    await fixture.page.getByRole('link', { name: 'Result file' }).waitFor();
+    const complete = await send('inspect', { page, settle_ms: 3_000 }, [...READ_KEYS, 'settled']);
+    expect(complete).toMatchObject({ status: 'ok', outputs: { page, settled: true } });
+    expect(complete.outputs!.html).toContain('Result file');
+  }, 90_000);
+
+  it('reports validation text reissued after progress and ignores a status redrawn with the same text', async () => {
+    await fixture.reset(base);
+    await fixture.grant(ingredient);
+    const error = 'Check the selection and try again.';
+    await fixture.page.evaluate(message => {
+      document.body.innerHTML = '<main><p role="status"></p><button id="retry">Retry</button>'
+        + '<button id="redraw">Redraw</button><button id="sync">Synchronous retry</button></main>';
+      const status = document.querySelector('[role="status"]')!;
+      status.textContent = message;
+      document.querySelector('#retry')!.addEventListener('click', () => {
+        status.textContent = 'Checking selection';
+        setTimeout(() => { status.textContent = message; }, 40);
+      });
+      document.querySelector('#redraw')!.addEventListener('click', () => {
+        status.replaceChildren(document.createTextNode(message));
+        status.setAttribute('data-redrawn', 'yes');
+      });
+      document.querySelector('#sync')!.addEventListener('click', () => {
+        const text = status.firstChild as Text;
+        text.data = 'Checking selection';
+        text.data = message;
+      });
+    }, error);
+    const page = (await send('inspect', {}, READ_KEYS)).outputs!.page;
+    const click = (selector: string) => send('click', { page, selector, watch_ms: 900 }, ['clicked', 'page', 'problem']);
+    expect(await click('#retry')).toMatchObject({ status: 'ok', outputs: { clicked: true, page, problem: error } });
+    const unchanged = await click('#redraw');
+    expect(unchanged).toMatchObject({ status: 'ok', outputs: { clicked: true, page } });
+    expect(unchanged.outputs?.problem).toBeUndefined();
+    expect(await fixture.page.getByRole('status').getAttribute('data-redrawn')).toBe('yes');
+    expect(await click('#sync')).toMatchObject({ status: 'ok', outputs: { clicked: true, page, problem: error } });
+  }, 30_000);
+
+  it('settles when an activated button disables itself without changing any live status', async () => {
+    await fixture.reset(`${base}/build?disable`);
+    await fixture.grant(ingredient);
+    const page = (await send('inspect', {}, READ_KEYS)).outputs!.page;
+    expect(await send('click', { page, selector: '#build' }, ['clicked'])).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    expect(await fixture.page.locator('#build').isDisabled()).toBe(true);
+    const read = await send('inspect', { page, settle_ms: 1_000 }, [...READ_KEYS, 'settled']);
+    expect(read).toMatchObject({ status: 'ok', outputs: { page, settled: true } });
   }, 90_000);
 
   it('waits for a change since its last read, holding while a spinner that came with it runs, and says when nothing changed', async () => {

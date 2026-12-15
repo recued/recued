@@ -13,18 +13,19 @@ import { createChatOrchestrator, type ChatBroadcastEmitter } from '../../../../b
 import { createChatMessengerBridge } from '../../../../backend/server/src/chat-messenger-bridge.js';
 import { createNoticeConversationOpener } from '../../../../backend/server/src/chat-notices.js';
 import { withQueuedChatTurns } from '../../../../backend/server/src/chat-turn-queue.js';
-import { handleChatDelivery, handleChatQueue, handleClearSessionBrief, handleGetSessionBrief, handleSessionCreate, handleSend, handleSessionGet, handleSessionsList } from '../../../../backend/server/src/chat-handler.js';
+import { handleChatDelivery, handleChatQueue, handleClearSessionBrief, handleGetSessionBrief, handleSessionCreate, handleSend, handleSessionGet, handleSessionsList, makeChatHandlers } from '../../../../backend/server/src/chat-handler.js';
 import { ownedTempFolder, reapOrphanedFolders } from './live-binary.js';
 
 /** The folder a backend with attachment delivery keeps its received files in. */
 const CHAT_FILES_PREFIX = 'chat-file-browser-';
 
 export const createQueueFixture = (broadcast: ChatBroadcastEmitter, delivery = false, attachmentDelivery = false,
-  options: { holdInModel?: boolean; holdClosingBrief?: boolean; answer?: string; beforeAnswer?: () => Promise<void>; registry?: InternalToolRegistry;
+  options: { holdInModel?: boolean; holdClosingBrief?: boolean; savedDrafts?: boolean; answer?: string; beforeAnswer?: () => Promise<void>; registry?: InternalToolRegistry;
     pickedMail?: (ref: ChatMailRefInput) => ChatMailRef | null;
     resolveLinkedMailThreads?: import('../../../../backend/server/src/chat-linked-mail.js').ResolveLinkedMailThreads;
     modelResponse?: (packet: Record<string, unknown>) => unknown | Promise<unknown> } = {}) => {
-  const db = new Database(':memory:'); ensureChatSchema(db); const store = createChatStore(db);
+  const getKey = options.savedDrafts ? () => new Uint8Array(32).fill(59) : undefined;
+  const db = new Database(':memory:'); ensureChatSchema(db); const store = createChatStore(db, getKey);
   store.createSession({ id: 's', title: 'Shared conversation' });
   if (options.holdClosingBrief) store.setRollingBriefEnabled(true);
 
@@ -123,8 +124,9 @@ export const createQueueFixture = (broadcast: ChatBroadcastEmitter, delivery = f
   }
   const orchestrator = withQueuedChatTurns({ ...raw, runTurn: async input => {
     executions.push(input.message); if (executions.length === 1 && !options.holdInModel && !options.holdClosingBrief) await held; return raw.runTurn(input);
-  } }, { db, store, broadcast, pollMs: 20, ...(bridge ? { messengerBridge: bridge } : {}) });
-  const deps = { store, orchestrator, selfSignature, pickedMail: options.pickedMail };
+  } }, { db, store, getKey, broadcast, pollMs: 20, ...(bridge ? { messengerBridge: bridge } : {}) });
+  const deps = { store, orchestrator, selfSignature, pickedMail: options.pickedMail, broadcast };
+  const chatHandlers = makeChatHandlers(deps)!.handlers;
   return { executions, release, modelInputs, deliveryCount: () => deliveries, snapshot: () => orchestrator.turnQueue!.snapshot('s'),
     uploads, files, blobs, db, store,
     messages: () => store.listMessages('s'),
@@ -182,7 +184,17 @@ export const createQueueFixture = (broadcast: ChatBroadcastEmitter, delivery = f
     },
     allowAttachment: () => { files!.setScanStatus(fileId!, 'clean'); },
     close: () => { orchestrator.turnQueue!.close(); db.close(); if (dir) rmSync(dir, { recursive: true, force: true }); },
-    async rpc(method: string, args: unknown): Promise<unknown> {
+    async rpc(method: string, args: unknown, instanceId = 'paired-fixture'): Promise<unknown> {
+      const client = { instance_id: instanceId, client_kind: 'webclient' } as never;
+      if (method === 'chat.send_read_only') {
+        return chatHandlers[method](args as Parameters<typeof chatHandlers[typeof method]>[0], client);
+      }
+      if (options.savedDrafts) {
+        if (method === 'chat.draft.get') return chatHandlers[method](args as Parameters<typeof chatHandlers[typeof method]>[0], client);
+        if (method === 'chat.draft.save') return chatHandlers[method](args as Parameters<typeof chatHandlers[typeof method]>[0], client);
+        if (method === 'chat.draft.discard') return chatHandlers[method](args as Parameters<typeof chatHandlers[typeof method]>[0], client);
+        if (method === 'chat.send') return chatHandlers[method](args as Parameters<typeof chatHandlers[typeof method]>[0], client);
+      }
       if (method === 'chat.session.create') return handleSessionCreate(deps, args as Parameters<typeof handleSessionCreate>[1]);
       if (method === 'chat.sessions.list') return handleSessionsList(deps);
       if (method === 'chat.session.get') return handleSessionGet(deps, args as Parameters<typeof handleSessionGet>[1]);

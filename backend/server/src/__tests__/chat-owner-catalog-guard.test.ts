@@ -152,3 +152,46 @@ describe('buildCatalog — the surface reaches the guard', () => {
     db.close();
   });
 });
+
+describe('D-410 — an AI automation\'s own turn reads its tools past the guard; one bound to a contract does not', () => {
+  /** The guard's calls on a turn of the given source, through the real orchestrator. */
+  const guardedOn = async (automation_source: Record<string, unknown>) => {
+    const db = new Database(':memory:');
+    try {
+      ensureChatSchema(db);
+      const store = createChatStore(db);
+      store.createSession({ id: 'sess-1', now: 1_000 });
+      const ownerCatalogGuard = vi.fn();
+      const registry = {
+        list: () => [], listByTier: () => [], getByName: () => null,
+        dispatch: async () => ({ ok: true as const, result: {} }),
+        subscribeRefresh: () => () => undefined,
+      } as never;
+      const orchestrator = createChatOrchestrator({
+        chatStore: store, registry, selfSignature: { server_id: 'srv', name: 'test', public_key: 'k' } as never,
+        ownerCatalogGuard, now: () => 2_000,
+      } as never);
+      await orchestrator.runTurn({
+        session_id: 'sess-1', message: '[AI automation case case_1] A new email.', picker_state: { current: 'self' },
+        automation_source,
+      } as never);
+      return ownerCatalogGuard.mock.calls.map((call) => call[0] as Record<string, unknown> | undefined);
+    } finally {
+      db.close();
+    }
+  };
+  const automation = {
+    channel: 'reactive', actor: 'system', event_kind: 'ai_automation.turn', source_recipe: 'recued-core/front-desk',
+    ai_automation: { automation_id: 'dsh_desk', case_id: 'case_1', incident_rank: 'normal', grid: { preset: 'hands_off' } },
+  };
+
+  it('the owner\'s automation is no second tenant: its turn never meets the guard, which would refuse it', async () => {
+    expect(await guardedOn(automation)).toEqual([]);
+  });
+
+  it('a source carrying an automation but bound to a contract meets it, as any contracted source does', async () => {
+    const calls = await guardedOn({ ...automation, contract_id: 'door-alice' });
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls[0]).toMatchObject({ contract_id: 'door-alice' });
+  });
+});

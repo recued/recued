@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import type { WorkEntity, WorkEntityListRpcRequest, WorkEntityProjectItemsRpcRequest, WorkEntityUpsertRpcRequest } from '@recued/contracts';
+import type { TaskEventDeadlineInput, WorkEntity, WorkEntityListRpcRequest, WorkEntityProjectItemsRpcRequest, WorkEntityUpsertRpcRequest } from '@recued/contracts';
 
 export const installProjectOverviewFixture = async (page: Page, failNotes = false): Promise<void> => {
   await page.addInitScript(({ failNotes }) => {
@@ -146,7 +146,10 @@ export const installProjectOverviewFixture = async (page: Page, failNotes = fals
         let saved: WorkEntity;
         if (args.kind === 'task') {
           const prior = existing?._kind === 'task' ? existing : undefined;
-          saved = { ...base('task', id), done: false, blocks_task_ids: [], ...prior, ...args,
+          // A new task's event deadline is kept following its event, as the server keeps it.
+          const { event_deadline: deadline, ...fields } = args as typeof args & { event_deadline?: TaskEventDeadlineInput };
+          saved = { ...base('task', id), done: false, blocks_task_ids: [], ...prior, ...fields,
+            ...(deadline !== undefined ? { event_deadline: { ...deadline, status: 'following' as const } } : {}),
             title: args.title ?? prior?.title ?? '', id, _kind: 'task', updated_at: now + writes.length };
         } else if (args.kind === 'note') {
           const prior = existing?._kind === 'note' ? existing : undefined;
@@ -155,8 +158,12 @@ export const installProjectOverviewFixture = async (page: Page, failNotes = fals
             ...prior, ...args, body: args.body ?? prior?.body ?? '', id, _kind: 'note', updated_at: now + writes.length };
         } else if (args.kind === 'project') {
           const prior = existing?._kind === 'project' ? existing : undefined;
+          // A null budget clears it, as the server clears it; omitted, the saved one stays.
+          const { time_budget_minutes: budget, ...fields } = args;
+          const time_budget_minutes = budget === null ? undefined : budget ?? prior?.time_budget_minutes;
           saved = { ...base('project', id), state: 'active', last_activity_at: now, related_contact_ids: [],
-            ...prior, ...args, title: args.title ?? prior?.title ?? '', id, _kind: 'project', updated_at: now + writes.length };
+            ...prior, ...fields, time_budget_minutes, title: args.title ?? prior?.title ?? '', id, _kind: 'project',
+            updated_at: now + writes.length };
         } else if (args.kind === 'commitment') {
           const prior = existing?._kind === 'commitment' ? existing : undefined;
           saved = { ...promise(id, ''), ...prior, ...args, statement: args.statement ?? prior?.statement ?? '',

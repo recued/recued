@@ -27,7 +27,8 @@ import {
   type PackOperationRow,
 } from '@recued/contracts';
 
-import { canonicalHash } from './canonical-hash.js';
+import { sha256Hex } from '@recued/crypto';
+import { canonicalHash, canonicalize } from './canonical-hash.js';
 
 /** How much of a hash rides in an id. 8 hex = 32 bits. These are not secrets
  *  and not adversarially collision-resistant on their own — they disambiguate
@@ -66,12 +67,16 @@ const ID_HASH_LEN = 8;
  *
  *  An ABSENT `input_schema` hashes as an explicit `null`, so "declares no
  *  arguments" is one stable identity rather than an undefined one. */
-export const mcpToolDescriptorHash = async (
+export const mcpToolDescriptorFingerprint = (
   descriptor: McpToolDescriptor,
-): Promise<string> => canonicalHash({
+): string => sha256Hex(canonicalize({
   name: descriptor.name,
   input_schema: descriptor.input_schema ?? null,
-});
+}));
+
+export const mcpToolDescriptorHash = async (
+  descriptor: McpToolDescriptor,
+): Promise<string> => mcpToolDescriptorFingerprint(descriptor);
 
 /** The readable half of an op segment: the tool name, reduced to the alphabet
  *  `OP_SEGMENT_RE` admits (`[a-z0-9][a-z0-9_-]*[a-z0-9]`).

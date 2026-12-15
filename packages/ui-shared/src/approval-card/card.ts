@@ -46,6 +46,14 @@ export interface AskCardOption {
 
 /** The renderable subset of a pending ask. Satisfied by the bridge
  *  side-panel store's approval row and the contracts `ServerPendingAsk`. */
+/** D-410 slice 10, part 3 — one call of a held batch: its number in the ask's text, and its case. */
+export interface AskCardHeldCall {
+  n: number;
+  case_id: string;
+  chat_session_id?: string;
+  case_title?: string;
+}
+
 export interface AskCardModel {
   resource_review?: import('@recued/contracts').ResourceReview;
   ask_id: string;
@@ -138,6 +146,41 @@ export interface AskCardModel {
    *  `allowed_options` (declining); the others stay visible but unavailable. The server
    *  refuses them while paused whatever the card does. Mirrors `ServerPendingAsk.paused`. */
   paused?: { message: string; allowed_options: ReadonlyArray<string> };
+  /** D-410 slice 4a, part 2 — an AI automation's held call, asked in one of its cases (§7, §15.5): the card says what
+   *  the call does and why it asks, from these rows and its text, and offers Take over (`AskCardHandlers.onTakeOver`).
+   *  Mirrors `ServerPendingAsk.ai_automation` structurally. */
+  ai_automation?: {
+    case_id: string;
+    chat_session_id?: string;
+    /** The owner holds the case already: what still waits in it can be withdrawn. */
+    handed_over?: true;
+    /** D-410 part 5b, step 4 — a lead's ask, which holds no call: Take over leaves it, and with the case the owner's
+     *  the card says so instead of offering it. */
+    lead?: true;
+    why: ReadonlyArray<{ label: string; value: string }>;
+    /** D-410 slice 4b — the case by its Chat's title: the card names it, linked to its Chat (`AskCardOptions.caseHref`). */
+    case_title?: string;
+    /** D-410 slice 4b — the record the call acts on: an `email` is linked as "Open the email"
+     *  (`AskCardOptions.recordHref`); D-410 part 5d, step 4a — a `file`, the document a send's ask would send, as "Read
+     *  the document". Any other kind is shown as nothing. */
+    record?: { kind: string };
+    /** D-410 part 5d, step 4a — an order's ask, which holds no call: no Take over (Not this one hands the case over). */
+    order?: true;
+    /** D-410 slice 10 — the notice of a call held for its time: it goes at `goes_at` unless the owner stops it, which
+     *  the card says in place of how long it has waited, never asking for an answer to go on. */
+    notify_first?: { goes_at?: number };
+  };
+  /** D-410 slice 10, part 3 — a batch an AI automation held past its limits: each of its calls' cases, by the call's
+   *  number in the text, which the card lists under the text, each linked to its Chat (`AskCardOptions.heldCallHref`).
+   *  Mirrors `ServerPendingAsk.held_batch` structurally. */
+  held_batch?: { calls: ReadonlyArray<AskCardHeldCall> };
+  /** D-410 ruling 19 — the AI's advice on the ask, for an action the owner switched it on for: still being read, its
+   *  points and lean with what it read, or why there is none. It changes nothing; the card never shows the lean as a
+   *  pass. Mirrors `ServerPendingAsk.advice` structurally. */
+  advice?:
+    | { state: 'reading' }
+    | { state: 'ready'; lean: 'routine' | 'closer'; points: ReadonlyArray<string>; read: { message?: { from: string } } }
+    | { state: 'unread'; reason: string };
 }
 
 export interface AskCardHandlers {
@@ -153,6 +196,11 @@ export interface AskCardHandlers {
   /** D-335 slice Z — gives the secret an ask asks for (`notification.giveSecret`): resolves true
    *  when the waiting step took it. Absent ⇒ the card says where to give it instead. */
   onSecret?: (value: string, remember: boolean) => Promise<boolean>;
+  /** D-410 slice 4a, part 2 — takes the ask's case over (`ai_automation.case.take_over`, ruling 15): every ask in it is
+   *  withdrawn, this one too, and a reply among them is kept in its Chat as a draft. Resolves once it is done: the host
+   *  says what it did and drops the withdrawn asks. Rejects ⇒ the card says it could not, and it can be tried again.
+   *  Absent ⇒ no Take over on the card (the Bridge's panel). */
+  onTakeOver?: () => Promise<void>;
 }
 
 /** Optional host-owned async state. A composed queue can rebuild the card
@@ -187,11 +235,27 @@ export interface AskCardOptions {
    *  Bridge's panel, passes none. */
   chatHref?: string;
   chatChangeable?: boolean;
+  /** D-410 slice 4a, part 2 — the ask's case is being taken over: survives a host repaint, as `busy` does. */
+  takingOver?: boolean;
+  /** D-410 slice 4b (§17.1) — an AI automation's ask: its case's Chat (`#chat/…`) and the page in Data of the record it
+   *  acts on (`#data/…`), in-app routes the host builds from `ServerPendingAsk.ai_automation`. Anything else is not the
+   *  host's link, and is dropped. A host with no Chat or Data, the Bridge's panel, passes none: the case is named. */
+  caseHref?: string;
+  recordHref?: string;
+  /** D-410 slice 10, part 3 (§17.1) — a held batch's call's case Chat (`#chat/…`), an in-app route the host builds from
+   *  the call's Chat. Anything else is dropped. A host with no Chat passes none: each case is named. */
+  heldCallHref?: (call: AskCardHeldCall) => string | undefined;
 }
 
 /** Stable hook on the card root — the value is the `ask_id` so a host can
  *  query a specific card. */
 export const ASK_CARD_ATTR = 'data-recued-ask-card';
+/** D-410 slice 10, part 3 — a held batch's list of its calls' cases (value: the ask id); each entry carries the call's
+ *  number (`ASK_CARD_HELD_CALL_ATTR`). */
+export const ASK_CARD_HELD_CALLS_ATTR = 'data-recued-ask-held-calls';
+export const ASK_CARD_HELD_CALL_ATTR = 'data-recued-ask-held-call';
+/** What heads a held batch's list of its calls' cases. */
+export const ASK_CARD_HELD_CALLS_HEADING = 'Each call\'s case';
 /** Stable hook on each option button — the value is the `AskOption.id`. */
 export const ASK_CARD_OPTION_ATTR = 'data-recued-ask-option';
 /** D-234 § 234.4e — stable hook on the written-reason field; the value is the
@@ -227,6 +291,32 @@ export const ASK_CARD_GRANT_ATTR = 'data-recued-ask-grant';
 export const ASK_CARD_STANDING_ATTR = 'data-recued-ask-standing';
 /** D-335 slice Z — stable hook on a secret ask's form; the value is the `ask_id`. */
 export const ASK_CARD_SECRET_ATTR = 'data-recued-ask-secret';
+/** D-410 slice 4a, part 2 — why an AI automation's call asks (value: the ask id). */
+export const ASK_CARD_WHY_ATTR = 'data-recued-ask-why';
+/** D-410 ruling 19 — the AI's advice on the ask (value: the ask id). */
+export const ASK_CARD_ADVICE_ATTR = 'data-recued-ask-advice';
+/** D-410 slice 4a, part 2 — Take over, on an AI automation's ask (value: the ask id). */
+export const ASK_CARD_TAKE_OVER_ATTR = 'data-recued-ask-take-over';
+/** D-410 slice 4b — an AI automation's ask: the line naming its case (a link to its Chat), and the link to its record
+ *  (value: the ask id). */
+export const ASK_CARD_CASE_ATTR = 'data-recued-ask-case';
+/** D-410 part 5b, step 4 — a lead's ask in a case the owner holds: the line saying so, in Take over's place (value: the
+ *  ask id). */
+export const ASK_CARD_CASE_HELD_ATTR = 'data-recued-ask-case-held';
+
+/** D-410 part 5b, step 4 — a lead's ask's Take over, in the words of the card and the tray: what it withdraws, and that
+ *  this ask is not among them. */
+export const AI_AUTOMATION_LEAD_TAKE_OVER_WORDS = 'You answer the case yourself: its other asks are withdrawn, and a reply'
+  + ' stays in its Chat as a draft. This ask stays until you answer it.';
+/** …and in a case the owner holds, in its place: the automation's words for such a case, as its ask says them. */
+export const AI_AUTOMATION_LEAD_CASE_HELD_WORDS = 'The case is yours: the automation only drafts in it.';
+/** D-410 slice 10 — the notice of a call held for its time: the line saying when it goes, in place of its age (value:
+ *  the ask id). */
+export const ASK_CARD_GOES_ATTR = 'data-recued-ask-goes';
+/** …and its Take over's words: the call it tells of does not go, as none of the case's asks does. */
+export const AI_AUTOMATION_NOTICE_TAKE_OVER_WORDS = 'You answer the case yourself: it does not go, its other asks are'
+  + ' withdrawn, and a reply stays in its Chat as a draft.';
+export const ASK_CARD_RECORD_LINK_ATTR = 'data-recued-ask-record-link';
 
 /** D-335 slice Z — an ask for a secret a browser step types takes the value in a field of its own,
  *  given with its own button: never as an option's answer or a note, both of which are kept. The
@@ -424,6 +514,24 @@ export const formatAskAge = (created_at: number, now: number): string => {
   return `${Math.floor(days / 7)}w`;
 };
 
+/** D-410 slice 10 — when a call held for its time goes, in words, as its notice's card, its card in Chat and the tray
+ *  all say it: "at 2:05 PM" on the day it is shown, else "on Tue, 9 Dec at 2:05 PM", in the viewer's locale and zone. */
+export const formatGoesAt = (at: number, now: number): string => {
+  const when = new Date(at);
+  try {
+    const time = when.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    if (when.toDateString() === new Date(now).toDateString()) return `at ${time}`;
+    return `on ${when.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })} at ${time}`;
+  } catch {
+    return `at ${formatClientDateTime(at, { includeSeconds: false })}`;
+  }
+};
+
+/** …and the line a notice's card and the tray say it on: "Goes at 2:05 PM unless you stop it", or, before its time is
+ *  kept (its notice going out starts it), "Goes unless you stop it". Never an answer it waits for: it needs none. */
+export const notifyFirstGoesLine = (goes_at: number | undefined, now: number): string =>
+  goes_at === undefined || !Number.isFinite(goes_at) ? 'Goes unless you stop it' : `Goes ${formatGoesAt(goes_at, now)} unless you stop it`;
+
 /** Treat a blank / whitespace-only title as absent (matches the bridge
  *  side panel's `nonBlankTitle`) so a present-but-empty title doesn't
  *  render a blank heading line. */
@@ -595,11 +703,25 @@ const projectGeneratedApprovalAsk = (text: string): ProjectedApprovalAsk | null 
     if (originLine !== null) origin ??= originLine[1]!.trim().replace(/\.$/, '');
   }
 
+  return {
+    ...identity,
+    reason,
+    origin,
+    aiWrites,
+    fields,
+    highlights: askHighlights(fields),
+    consequence: askConsequence(text),
+  };
+};
+
+/** The few values a projected ask shows in the open, the rest left to the technical bits. `statement` names a
+ *  commitment and `event.summary` a calendar event: without them those cards showed only the action, their subject
+ *  hidden in the technical bits. (Server-resolved rows replace this list when they resolve.) */
+const askHighlights = (
+  fields: ReadonlyArray<{ key: string; value: string }>,
+): Array<{ key: string; value: string }> => {
   const fieldByKey = new Map(fields.map((field) => [field.key, field.value]));
   const highlights: Array<{ key: string; value: string }> = [];
-  // `statement` names a commitment and `event.summary` a calendar event: without
-  // them those cards showed only the action, their subject hidden in the
-  // technical bits. (Server-resolved rows replace this list when they resolve.)
   for (const key of ['to', 'subject', 'title', 'statement', 'summary', 'event.summary', 'body', 'top_tier_kind']) {
     const value = fieldByKey.get(key);
     if (value !== undefined && value !== '' && value !== '(null)') {
@@ -607,16 +729,66 @@ const projectGeneratedApprovalAsk = (text: string): ProjectedApprovalAsk | null 
     }
     if (highlights.length === 3) break;
   }
+  return highlights;
+};
 
-  return {
-    ...identity,
-    reason,
-    origin,
-    aiWrites,
-    fields,
-    highlights,
-    consequence: askConsequence(text),
-  };
+/** D-410 slice 4a, part 2 — an AI automation's held call, as its ask's text says it (a held AI tool call's ask,
+ *  `buildPreflightAsk`, `@recued/gateway`): its opening ("Your AI automation wants to reply to an email."), why Recued
+ *  held it, its tool on the `Technical:` line, and its arguments where no host wrote its rows. A paragraph of rows the
+ *  card shows whole from the server goes (the reply, why it asks: the text clips them), and so does the question, which
+ *  the buttons answer, and "To change it first, open the chat …" where the card links that Chat. Every other paragraph
+ *  is kept as written: a projected card shows only what it projects, so a line it does not claim is shown. Null when
+ *  the text does not open as a held call's: the card shows it as it is. */
+interface ProjectedAiAutomationAsk {
+  readonly opening: string;
+  readonly consequence: string | null;
+  readonly tool: string | null;
+  readonly fields: ReadonlyArray<{ key: string; value: string }>;
+  readonly prose: readonly string[];
+}
+
+const projectAiAutomationAsk = (
+  text: string,
+  shownLabels: ReadonlySet<string>,
+  chatLinked: boolean,
+  /** D-410 slice 4b — the card names the case on a line of its own, so the text's sentence naming it is left out. */
+  caseNamed = false,
+): ProjectedAiAutomationAsk | null => {
+  const [head = [], ...rest] = text.split(/\r?\n[ \t]*\r?\n/u).map((paragraph) => paragraph.split(/\r?\n/u));
+  const opening = head[0]?.trim() ?? '';
+  if (!/^\S.* wants to .+\.$/u.test(opening)) return null;
+  let consequence: string | null = null;
+  let tool: string | null = null;
+  const prose: string[] = [];
+  const headProse: string[] = [];
+  for (const [i, line] of head.slice(1).entries()) {
+    // Line 2 only, as on a recipe's ask: the composer's clause, before any text a call carries.
+    const held = i === 0 ? line.trim().match(/^(.+), so Recued held (?:it|them) for you\.$/u) : null;
+    const technical: RegExpMatchArray | null = tool === null ? line.trim().match(/^Technical: tool (\S+)\.$/u) : null;
+    if (held !== null) consequence = `${held[1]!}.`;
+    else if (technical !== null) tool = technical[1]!;
+    else if (line.trim() !== '') headProse.push(line);
+  }
+  if (headProse.length > 0) prose.push(headProse.join('\n'));
+  const fields: Array<{ key: string; value: string }> = [];
+  for (const [i, lines] of rest.entries()) {
+    const whole = lines.join('\n').trim();
+    if (whole === '') continue;
+    const shown = lines.every((line) => /^- and \d+ more in Recued$/u.test(line)
+      || shownLabels.has(line.match(/^- ([^:]+): /u)?.[1] ?? ''));
+    if (shown) continue;
+    // The call's own arguments, as a held call lists them.
+    const args = lines.map((line) => line.match(/^\s{2,}([^:\s][^:]*):\s*(\S.*)$/u));
+    if (args.every((arg) => arg !== null)) {
+      for (const arg of args) fields.push({ key: arg![1]!.trim(), value: arg![2]!.trim() });
+      continue;
+    }
+    if (i === rest.length - 1 && /^Approve(?: all \d+| all of them)?\?$/u.test(whole)) continue;
+    if (chatLinked && /^To change it first, open the chat “.+” in Recued\.$/u.test(whole)) continue;
+    if (caseNamed && /^Its case is the chat “.+” in Recued\.$/u.test(whole)) continue;
+    prose.push(whole);
+  }
+  return { opening, consequence, tool, fields, prose };
 };
 
 /** The label a D-270 detail row is shown under. It lives in contracts since the
@@ -628,7 +800,9 @@ type AskOptionIntent = 'approve' | 'reject' | 'neutral';
 
 const askOptionIntent = (option: AskCardOption): AskOptionIntent => {
   const value = `${option.id} ${option.label}`.toLocaleLowerCase();
-  if (/\b(approve|allow|accept|send|confirm|yes)\b/.test(value)) return 'approve';
+  // D-410 slice 10, part 3 — a held batch's Release lets every call in it go: an approving answer, confirmed as one.
+  // Its Hold lets none go and refuses none: neither.
+  if (/\b(approve|allow|accept|send|confirm|yes|release)\b/.test(value)) return 'approve';
   if (/\b(deny|reject|decline|discard|cancel|no)\b/.test(value)) return 'reject';
   return 'neutral';
 };
@@ -688,6 +862,16 @@ export const renderAskCard = (
   const actionSubject = askActionSubject(model);
 
   const projected = projectGeneratedApprovalAsk(model.text);
+  // D-410 slice 4a, part 2 — an AI automation's held call, laid out from its text and the rows the server gives whole.
+  const automationAsk = model.ai_automation;
+  // D-410 slice 4b — the case it is in, by its Chat's name, which the card says on a line of its own.
+  const caseTitle = automationAsk?.case_title?.replace(/\s+/gu, ' ').trim() ?? '';
+  const automation = automationAsk === undefined ? null : projectAiAutomationAsk(
+    model.text,
+    new Set([...(model.details ?? []), ...automationAsk.why].map((row) => askDetailLabel(row.label))),
+    typeof options.chatHref === 'string' && /^#chat\//.test(options.chatHref),
+    caseTitle !== '',
+  );
   const titledRisk = askRisk(model.title);
   const risk = titledRisk ?? consequenceRisk(model.text);
   // An older server's title names the operation and its tier, so the card says
@@ -702,7 +886,17 @@ export const renderAskCard = (
     card.appendChild(heading);
   }
 
-  if (model.created_at !== undefined) {
+  // D-410 slice 10 — a notice says when its call goes in place of how long it has waited: it waits for its time, not
+  // for the owner.
+  const noticeOf = automationAsk?.notify_first;
+  if (noticeOf !== undefined) {
+    const goes = doc.createElement('div');
+    goes.className = 'rx-ask-card-age';
+    goes.setAttribute(ASK_CARD_GOES_ATTR, model.ask_id);
+    goes.textContent = notifyFirstGoesLine(noticeOf.goes_at, options.now ?? Date.now());
+    if (noticeOf.goes_at !== undefined && Number.isFinite(noticeOf.goes_at)) goes.title = new Date(noticeOf.goes_at).toLocaleString();
+    card.appendChild(goes);
+  } else if (model.created_at !== undefined) {
     const age = doc.createElement('div');
     age.className = 'rx-ask-card-age';
     age.setAttribute(ASK_CARD_AGE_ATTR, String(model.created_at));
@@ -714,11 +908,182 @@ export const renderAskCard = (
     card.appendChild(age);
   }
 
-  if (projected === null) {
+  const appendRows = (
+    host: HTMLElement, rows: ReadonlyArray<{ label: string; value: string }>, rowClass: string,
+  ): void => {
+    for (const row of rows) {
+      const line = doc.createElement('div');
+      line.className = rowClass;
+      const label = doc.createElement('dt');
+      label.textContent = row.label;
+      const value = doc.createElement('dd');
+      value.textContent = row.value;
+      line.appendChild(label);
+      line.appendChild(value);
+      host.appendChild(line);
+    }
+  };
+
+  /** D-410 ruling 19 — the AI's advice, after what the call does and before the technical bits: its lean in words, in
+   *  the card's own colours (never a pass), its points, and what it read, the sender's email named as theirs. */
+  const appendAdvice = (): void => {
+    const advice = model.advice;
+    if (advice === undefined) return;
+    const box = doc.createElement('div');
+    box.className = `rx-ask-card-advice rx-ask-card-advice--${advice.state === 'ready' ? advice.lean : advice.state}`;
+    box.setAttribute(ASK_CARD_ADVICE_ATTR, model.ask_id);
+    const title = doc.createElement('p');
+    title.className = 'rx-ask-card-advice-title';
+    title.textContent = advice.state === 'reading' ? 'Recued\'s AI is reading this ask…'
+      : advice.state === 'unread' ? `No advice from Recued's AI: ${advice.reason}.`
+        : advice.lean === 'routine' ? 'Recued\'s AI: looks routine' : 'Recued\'s AI: look closer';
+    box.appendChild(title);
+    if (advice.state === 'ready') {
+      if (advice.points.length > 0) {
+        const list = doc.createElement('ul');
+        list.className = 'rx-ask-card-advice-points';
+        for (const point of advice.points) {
+          const item = doc.createElement('li');
+          item.textContent = point;
+          list.appendChild(item);
+        }
+        box.appendChild(list);
+      }
+      const read = doc.createElement('p');
+      read.className = 'rx-ask-card-advice-read';
+      read.textContent = advice.read.message !== undefined
+        ? `It read the action and the email from ${advice.read.message.from}, which they wrote. It decides nothing: you do.`
+        : 'It read the action. It decides nothing: you do.';
+      box.appendChild(read);
+    }
+    card.appendChild(box);
+  };
+
+  /** D-410 slice 4b (§15.5, §17.1) — the case an AI automation's ask is in, by its Chat's name and linked to that
+   *  Chat. Named without a link where the host has no Chat to open. */
+  const appendCaseLine = (): void => {
+    if (caseTitle === '') return;
+    const caseHref = typeof options.caseHref === 'string' && /^#chat\//u.test(options.caseHref) ? options.caseHref : null;
+    const line = doc.createElement(caseHref !== null ? 'a' : 'p');
+    line.className = 'rx-ask-card-case';
+    line.setAttribute(ASK_CARD_CASE_ATTR, model.ask_id);
+    if (caseHref !== null) line.setAttribute('href', caseHref);
+    line.textContent = `Its case: “${caseTitle}”`;
+    card.appendChild(line);
+  };
+
+  /** D-410 slice 10, part 3 (§17.1) — a held batch's calls, each by its number in the text, with its case linked to its
+   *  Chat. A case with no Chat, or a host with none, is named. */
+  const appendHeldCalls = (): void => {
+    const calls = model.held_batch?.calls ?? [];
+    if (calls.length === 0) return;
+    const box = doc.createElement('div');
+    box.className = 'rx-ask-card-held-calls';
+    box.setAttribute(ASK_CARD_HELD_CALLS_ATTR, model.ask_id);
+    const heading = doc.createElement('p');
+    heading.className = 'rx-ask-card-held-calls-title';
+    heading.textContent = ASK_CARD_HELD_CALLS_HEADING;
+    box.appendChild(heading);
+    const list = doc.createElement('ul');
+    list.className = 'rx-ask-card-held-calls-list';
+    for (const call of calls) {
+      const item = doc.createElement('li');
+      item.setAttribute(ASK_CARD_HELD_CALL_ATTR, String(call.n));
+      const number = doc.createElement('span');
+      number.className = 'rx-ask-card-held-call-n';
+      number.textContent = `${String(call.n)}.`;
+      const href = options.heldCallHref?.(call);
+      const linked = typeof href === 'string' && /^#chat\//u.test(href) ? href : null;
+      const name = doc.createElement(linked !== null ? 'a' : 'span');
+      name.className = 'rx-ask-card-held-call-case';
+      if (linked !== null) name.setAttribute('href', linked);
+      const title = call.case_title?.replace(/\s+/gu, ' ').trim() ?? '';
+      name.textContent = title !== '' ? `“${title}”` : 'Its case';
+      item.appendChild(number);
+      item.appendChild(name);
+      list.appendChild(item);
+    }
+    box.appendChild(list);
+    card.appendChild(box);
+  };
+
+  if (automation !== null && automationAsk !== undefined) {
+    // D-410 slice 4a, part 2 (§7, §15.5) — what the call does, in its opening's words and the rows the server gives
+    // whole (a reply keeps its line breaks); why it asks; then the technical bits. The Action row a recipe's ask shows
+    // is left out: why it asks has an Action row of its own, the action's term and rank.
+    const lead = doc.createElement('p');
+    lead.className = 'rx-ask-card-text';
+    lead.textContent = automation.opening;
+    card.appendChild(lead);
+    if (automation.consequence !== null) {
+      const consequence = doc.createElement('p');
+      consequence.className = automation.consequence === `${WRITE_STAYS_IN_RECUED_CLAUSE}.`
+        ? 'rx-ask-card-consequence rx-ask-card-consequence--local'
+        : 'rx-ask-card-consequence';
+      consequence.textContent = automation.consequence;
+      card.appendChild(consequence);
+    }
+    // Which conversation it is, read before what it would send.
+    appendCaseLine();
+    const shown = model.details !== undefined && model.details.length > 0
+      ? model.details.map((row) => ({ label: askDetailLabel(row.label), value: row.value }))
+      : askHighlights(automation.fields).map((field) => ({ label: humanizeAskField(field.key), value: field.value }));
+    if (shown.length > 0) {
+      const summary = doc.createElement('dl');
+      summary.className = 'rx-ask-card-summary';
+      summary.setAttribute(ASK_CARD_SUMMARY_ATTR, '');
+      appendRows(summary, shown, 'rx-ask-card-summary-row');
+      card.appendChild(summary);
+    }
+    if (automationAsk.why.length > 0) {
+      const why = doc.createElement('div');
+      why.className = 'rx-ask-card-why';
+      why.setAttribute(ASK_CARD_WHY_ATTR, model.ask_id);
+      const heading = doc.createElement('p');
+      heading.className = 'rx-ask-card-why-title';
+      heading.textContent = 'Why it asks';
+      const list = doc.createElement('dl');
+      list.setAttribute('aria-label', 'Why it asks');
+      appendRows(list, automationAsk.why.map((row) => ({ label: askDetailLabel(row.label), value: row.value })),
+        'rx-ask-card-detail-row');
+      why.appendChild(heading);
+      why.appendChild(list);
+      card.appendChild(why);
+    }
+    appendAdvice();
+    for (const paragraph of automation.prose) {
+      const text = doc.createElement('p');
+      text.className = 'rx-ask-card-text';
+      text.textContent = paragraph;
+      card.appendChild(text);
+    }
+    const technical = [
+      ...(automation.tool !== null ? [{ label: 'Tool', value: automation.tool }] : []),
+      ...automation.fields.map((field) => ({ label: humanizeAskField(field.key), value: field.value })),
+    ];
+    if (technical.length > 0) {
+      const details = doc.createElement('details');
+      details.className = 'rx-ask-card-details';
+      details.setAttribute(ASK_CARD_DETAILS_ATTR, '');
+      const detailsSummary = doc.createElement('summary');
+      detailsSummary.textContent = `The technical bits (${String(technical.length)})`;
+      detailsSummary.setAttribute('aria-label', `The technical bits for ${actionSubject} (${String(technical.length)})`);
+      const list = doc.createElement('dl');
+      appendRows(list, technical, 'rx-ask-card-detail-row');
+      details.appendChild(detailsSummary);
+      details.appendChild(list);
+      card.appendChild(details);
+    }
+  } else if (projected === null) {
     const body = doc.createElement('div');
     body.className = 'rx-ask-card-text';
     body.textContent = model.text;
     card.appendChild(body);
+    // D-410 part 5b, step 4 — an AI automation's ask that is not a held call (a lead's) names its case too.
+    if (automationAsk !== undefined) appendCaseLine();
+    // D-410 slice 10, part 3 — a held batch, each of its calls' cases.
+    appendHeldCalls();
+    appendAdvice();
   } else {
     if (projected.consequence !== null) {
       const consequence = doc.createElement('p');
@@ -791,6 +1156,7 @@ export const renderAskCard = (
       }
     }
     card.appendChild(summary);
+    appendAdvice();
 
     const details = doc.createElement('details');
     details.className = 'rx-ask-card-details';
@@ -878,6 +1244,21 @@ export const renderAskCard = (
     chat.setAttribute('aria-label', contextualActionLabel(chat.textContent, actionSubject));
     card.appendChild(chat);
   }
+  // D-410 slice 4b (§17.1) — and the record an AI automation's call acts on, on its page in Data: a reply's email, read
+  // before the reply goes. An in-app route only, as the Chat's is. D-410 part 5d, step 4a — or the document a send's ask
+  // would send, read before it goes.
+  const recordKind = model.ai_automation?.record?.kind;
+  if ((recordKind === 'email' || recordKind === 'file')
+    && typeof options.recordHref === 'string' && /^#data\//u.test(options.recordHref)) {
+    const record = doc.createElement('a');
+    record.className = 'rx-ask-card-link';
+    record.setAttribute(ASK_CARD_RECORD_LINK_ATTR, model.ask_id);
+    record.setAttribute('href', options.recordHref);
+    record.textContent = recordKind === 'file' ? 'Read the document' : 'Open the email';
+    record.setAttribute('aria-label', contextualActionLabel(
+      recordKind === 'file' ? 'Read the document it would send' : 'Open the email it answers', actionSubject));
+    card.appendChild(record);
+  }
 
   // Inline error line — hidden until a submit fails. Created up front so
   // the click handlers can toggle it; appended after the action row.
@@ -887,6 +1268,7 @@ export const renderAskCard = (
   errorEl.setAttribute('role', 'alert');
   errorEl.textContent = options.errorMessage ?? 'Recued could not send that. Try again.';
   errorEl.hidden = options.errorMessage == null;
+  const answerErrorText = errorEl.textContent;
 
   // D-234 § 234.4f — the document behind the question, in a disclosure. ⛔ It is
   // rendered from the ASK RECORD, never from `message.text` — the notification
@@ -973,8 +1355,11 @@ export const renderAskCard = (
   const pausedAllowed = model.paused !== undefined ? new Set(model.paused.allowed_options) : undefined;
   const heldByPause = (option: AskCardOption): boolean =>
     pausedAllowed !== undefined && !pausedAllowed.has(option.id);
-  let pending = options.busy === true;
+  let pending = options.busy === true || options.takingOver === true;
   let armedOptionId: string | null = null;
+  // D-410 slice 4a, part 2 — Take over, guarded with the answers: one of them at a time.
+  let takeOverButton: HTMLButtonElement | null = null;
+  let takeOverLabel = '';
   const setOptionLabel = (
     button: HTMLButtonElement,
     label: string,
@@ -986,6 +1371,9 @@ export const renderAskCard = (
     );
   };
   const pendingLabel = (option: AskCardOption): string => {
+    // D-410 slice 10, part 3 — a held batch's two answers, by what they do.
+    if (option.id === 'release') return 'Releasing…';
+    if (option.id === 'hold') return 'Holding…';
     const intent = askOptionIntent(option);
     return intent === 'approve'
       ? 'Approving…'
@@ -994,6 +1382,7 @@ export const renderAskCard = (
         : 'Submitting…';
   };
   const setBusy = (optionId: string | undefined): void => {
+    takeOverButton?.setAttribute('aria-disabled', 'true');
     for (const row of buttonOptions) {
       row.button.setAttribute('aria-disabled', 'true');
       if (row.option.id === optionId) {
@@ -1006,6 +1395,11 @@ export const renderAskCard = (
     }
   };
   const clearBusy = (): void => {
+    if (takeOverButton !== null) {
+      takeOverButton.removeAttribute('aria-disabled');
+      takeOverButton.removeAttribute('aria-busy');
+      setOptionLabel(takeOverButton, takeOverLabel);
+    }
     for (const row of buttonOptions) {
       if (!heldByPause(row.option)) row.button.removeAttribute('aria-disabled');
       row.button.removeAttribute('aria-busy');
@@ -1089,11 +1483,16 @@ export const renderAskCard = (
           const typed = model.note_prompt !== undefined ? noteEl.value.trim() : '';
           if (typed === '') await handlers.onAnswer(option.id);
           else await handlers.onAnswer(option.id, typed);
-        } catch {
+        } catch (cause) {
           pending = false;
           clearBusy();
           setOptionLabel(btn, settledLabel);
-          errorEl.hidden = false;
+          // D-410 ruling 17 — an answer the owner cancelled in the warning before it (an AI automation's records start
+          // the recipe it would always allow) sent nothing and failed at nothing: the card stays as it was, unanswered.
+          if ((cause as { code?: unknown } | null | undefined)?.code !== 'aborted') {
+            errorEl.textContent = answerErrorText;
+            errorEl.hidden = false;
+          }
           if (ownedFocus && doc.activeElement === focusAfterBusy) {
             btn.focus({ preventScroll: true });
           }
@@ -1103,7 +1502,74 @@ export const renderAskCard = (
     buttonOptions.push({ button: btn, option });
     actions.appendChild(btn);
   }
+  // D-410 slice 4a, part 2 — Take over (ruling 15): the owner answers the case themselves. Not one of the answers: it
+  // withdraws this ask and every other in the case, and keeps a reply among them in its Chat as a draft. A case the
+  // owner holds already (an escalation) offers to withdraw what still waits in it, the same call.
+  // D-410 part 5b, step 4 — a lead's ask is not withdrawn by it: whether the sender is a lead waits for its own answer.
+  // In a case the owner holds, there is nothing for it to do here, so the card says the case is theirs instead, which
+  // its text may not: the text says how the case stood when the ask was raised.
+  const onTakeOver = handlers.onTakeOver;
+  const leadAsk = automationAsk?.lead === true;
+  const takeOverRow = leadAsk && automationAsk?.handed_over === true ? (() => {
+    const row = doc.createElement('div');
+    row.className = 'rx-ask-card-take-over';
+    const note = doc.createElement('span');
+    note.className = 'rx-ask-card-take-over-hint';
+    note.setAttribute(ASK_CARD_CASE_HELD_ATTR, model.ask_id);
+    note.textContent = AI_AUTOMATION_LEAD_CASE_HELD_WORDS;
+    row.appendChild(note);
+    return row;
+  })() : automationAsk !== undefined && automationAsk.order !== true && onTakeOver !== undefined ? (() => {
+    const yours = automationAsk.handed_over === true;
+    takeOverLabel = yours ? 'Withdraw it' : 'Take over';
+    const busyLabel = yours ? 'Withdrawing…' : 'Taking over…';
+    const failed = yours ? 'Recued could not withdraw it. Try again.' : 'Recued could not take it over. Try again.';
+    const row = doc.createElement('div');
+    row.className = 'rx-ask-card-take-over';
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'rx-ask-card-btn rx-ask-card-btn--neutral';
+    button.setAttribute(ASK_CARD_TAKE_OVER_ATTR, model.ask_id);
+    setOptionLabel(button, takeOverLabel);
+    const hint = doc.createElement('span');
+    hint.className = 'rx-ask-card-take-over-hint';
+    hint.id = `rx-ask-take-over-${model.ask_id}`;
+    hint.textContent = yours
+      ? 'The case is yours already. Withdrawn, a reply stays in its Chat as a draft.'
+      : leadAsk ? AI_AUTOMATION_LEAD_TAKE_OVER_WORDS
+        : noticeOf !== undefined ? AI_AUTOMATION_NOTICE_TAKE_OVER_WORDS
+          : 'You answer the case yourself: its asks are withdrawn, and a reply stays in its Chat as a draft.';
+    button.setAttribute('aria-describedby', hint.id);
+    button.addEventListener('click', () => {
+      if (pending) return;
+      pending = true;
+      setBusy(undefined);
+      button.setAttribute('aria-busy', 'true');
+      // Its name says what it is doing, as an answer's does: the visible words stay part of what a reader hears.
+      setOptionLabel(button, busyLabel);
+      errorEl.hidden = true;
+      void (async () => {
+        try {
+          await onTakeOver();
+        } catch {
+          pending = false;
+          clearBusy();
+          errorEl.textContent = failed;
+          errorEl.hidden = false;
+        }
+      })();
+    });
+    takeOverButton = button;
+    if (options.takingOver === true) {
+      button.setAttribute('aria-busy', 'true');
+      setOptionLabel(button, busyLabel);
+    }
+    row.appendChild(button);
+    row.appendChild(hint);
+    return row;
+  })() : null;
   if (pending) setBusy(options.busyOptionId);
+  if (takeOverRow !== null) card.appendChild(takeOverRow);
   card.appendChild(confirmation);
   // D-234 § 234.4e — the reason sits ABOVE the buttons, deliberately: a field
   // discovered after the decision is a field nobody fills. Hidden entirely when
@@ -1557,6 +2023,7 @@ export interface ChatPlanCardHandlers {
    *  MAY be async: actions stay focusable but guarded while the promise is
    *  pending; a rejection clears the guard + shows the inline error. */
   onResolve: (decision: ChatPlanCardDecision) => void | Promise<void>;
+  onRequestRevision?: () => void;
 }
 
 export interface ChatPlanCardOptions {
@@ -1775,6 +2242,17 @@ export const renderChatPlanCard = (
   actions.appendChild(
     makeButton('reject', 'Reject', 'rx-approval-card-btn rx-approval-card-btn--reject'),
   );
+  if (handlers.onRequestRevision && payloadAvailable) {
+    const revise = doc.createElement('button');
+    revise.type = 'button';
+    revise.className = 'rx-approval-card-btn';
+    revise.disabled = options.disabled === true || pending;
+    setActionLabel(revise, 'Request a revision');
+    revise.addEventListener('click', () => {
+      if (!pending && !revise.disabled) handlers.onRequestRevision?.();
+    });
+    actions.appendChild(revise);
+  }
   actions.appendChild(
     makeButton('approve', 'Approve', 'rx-approval-card-btn rx-approval-card-btn--approve'),
   );
@@ -2087,6 +2565,44 @@ export const ASK_CARD_STYLES = `
   margin-top: 6px;
   font-size: 12px;
   color: var(--accent, #2563eb);
+  overflow-wrap: anywhere;
+}
+/* D-410 slice 4b - the case an AI automation's call is in, on a line of its own under what the call does; a link to
+   its Chat where the host has one. */
+.rx-ask-card-case {
+  display: block;
+  min-width: 0;
+  margin: 0 0 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+a.rx-ask-card-case { color: var(--accent, #2563eb); }
+/* D-410 slice 4a, part 2 - why an AI automation's call asks: rows as the technical bits', under their own heading. */
+.rx-ask-card-why { min-width: 0; margin: 0 0 10px; }
+.rx-ask-card-why-title { margin: 0 0 6px; color: var(--fg-muted); font-size: 12px; font-weight: 600; }
+.rx-ask-card-why dl { display: grid; gap: 7px; margin: 0; }
+/* D-410 ruling 19 - the AI's advice: the card's own muted colours whatever its lean, so it never reads as a pass. */
+.rx-ask-card-advice { min-width: 0; margin: 0 0 10px; padding: 8px 10px; border-left: 3px solid var(--border, #d0d7de); }
+.rx-ask-card-advice--closer { border-left-color: var(--fg-muted, #57606a); }
+.rx-ask-card-advice-title { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--fg-muted); }
+.rx-ask-card-advice-points { margin: 0 0 4px; padding-left: 18px; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.rx-ask-card-advice-read { margin: 0; font-size: 12px; color: var(--fg-muted); overflow-wrap: anywhere; }
+/* Take over, beside its words: on its own row, never among the answers. */
+.rx-ask-card-take-over {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  margin-top: 10px;
+}
+.rx-ask-card-take-over-hint {
+  flex: 1 1 14em;
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
 `;

@@ -1,6 +1,6 @@
 import { createAccountContactFixture,type AccountContactFixtureControls } from './customer-account-contacts-fixture.js';
 import type { CustomerAccountContactDefaultsSetInput } from '@recued/contracts';
-import { customerAccountPaymentReceiptLines,CUSTOMER_ACCOUNT_PAYMENT_RECIPE,CUSTOMER_ACCOUNT_PAYMENT_CORRECTION_RECIPE,
+import { customerAccountPaymentReceiptLines,CUSTOMER_ACCOUNT_PAYMENT_RECIPE,CUSTOMER_ACCOUNT_PAYMENT_CORRECTION_RECIPE,RpcError,
   type CustomerAccountPaymentCorrectionPrepareInput,type CustomerAccountPaymentCorrectionPreview,type CustomerAccountPaymentCorrectionRecord,type CustomerPaymentEntry,type CustomerAccount,type CustomerAccountStatement,
   type CustomerJobPaymentStatement,type CustomerAccountPaymentPrepareInput,type CustomerAccountPaymentPreview,type CustomerAccountPaymentReceipt,
   type CustomerAccountPaymentRecord,type MailDraft,type MailDraftContent,type Recipe } from '@recued/contracts';
@@ -9,7 +9,7 @@ import type { MailComposeDeps } from '../../src/mail/mail-compose-host.js';
 const NOW = Date.parse('2026-10-15T10:00:00Z');const id = (n: number) => `aaaaaaaa-aaaa-aaaa-aaaa-${String(n).padStart(12,'0')}`;
 const clone = <T>(v: T): T => structuredClone(v);const calls: Array<{ method: string;payload?: unknown }> = [];
 let revision = 1;let hold = '';let pending: (() => void) | undefined;let mode = 'approval';let mailFails = false;let failPrepare = false;
-let prepared: CustomerAccountPaymentPreview | null = null;let draft: MailDraft | undefined;let reservedRevision = 0;let core = '';let many = false;let hasRefund = false;let otherAccount = false;let billingFails = false;let receiptFails = false;
+let prepared: CustomerAccountPaymentPreview | null = null;let draft: MailDraft | undefined;let reservedRevision = 0;let core = '';let many = false;let hasRefund = false;let otherAccount = false;let billingFails = false;let receiptFails: boolean | 'stale' = false;
 const account: CustomerAccount = { account_id: id(100),revision: 1,customer: 'Morgan <studio>',job_ids: [id(1),id(2),id(3)],created_at: NOW,updated_at: NOW };
 const payments: CustomerAccountPaymentRecord[] = [];
 let correction: CustomerAccountPaymentCorrectionPreview | null = null;
@@ -58,7 +58,7 @@ const conn = (async (method: string,payload?: unknown) => {
   }
   if (method === 'reception.accounts.payment.correction.prepare') {
     if (failPrepare) throw new Error('The correction could not be prepared. Try again.');const p = payload as CustomerAccountPaymentCorrectionPrepareInput;
-    if (p.expected_receipt_hash !== digest()) throw new Error('The payment or invoice entries changed. Refresh the correction.');
+    if (p.expected_receipt_hash !== digest()) throw new RpcError('customer_account_correction_stale', 'The payment or invoice entries changed. Refresh the correction.');
     const original = payments.find(a=>a.account_payment_id===p.account_payment_id)!;const copy = receipt(original);const active = copy.allocations.filter(a=>a.current_payment);
     if (!p.reason.trim()) throw new Error('Give a correction reason.');
     if (p.action==='correct' && p.allocations!.reduce((n,a)=>n+units(a.amount),0n)!==units(p.amount!)) throw new Error('Allocate the exact corrected total.');
@@ -86,6 +86,7 @@ const conn = (async (method: string,payload?: unknown) => {
     payments.splice(0,payments.length,clone(payment));return clone(prepared);
   }
   if (method === 'reception.accounts.payment.receipt') {
+    if (receiptFails === 'stale') throw new RpcError('customer_account_payment_stale', 'The account, invoice balances or saved payment changed.');
     if (receiptFails) throw new Error('The selected payment receipt is unavailable.');
     const p = payments.find(p => p.account_payment_id === input.account_payment_id);if (!p || p.applied_at === null) throw new Error('Approve this account payment before preparing a receipt.');return receipt(p);
   }
@@ -126,7 +127,7 @@ void panel.open();
 export interface AccountPaymentsFixture extends AccountContactFixtureControls {
   contactSenderMode(mode: 'normal' | 'missing' | 'read_only'): void;
   calls: typeof calls;hold(method: string): void;release(): void;pending(): boolean;mode(value: string): void;change(): void;fail(): void;
-  dispose(): void;dirty(): boolean;busy(): boolean;failMail(): void;many(): void;refund(): void;otherAccount(): void;failBilling(value: boolean): void;manyCorrections(): void;failReceipt(value: boolean): void;
+  dispose(): void;dirty(): boolean;busy(): boolean;failMail(): void;many(): void;refund(): void;otherAccount(): void;failBilling(value: boolean): void;manyCorrections(): void;failReceipt(value: boolean | 'stale'): void;
 }
 declare global { interface Window { __accountPayments: AccountPaymentsFixture } }
 window.__accountPayments = { calls,...contacts.controls,contactSenderMode: mode => { contactSenderMode = mode; },hold: method => { hold = method; },release: () => { pending?.();pending = undefined; },pending: () => !!pending,

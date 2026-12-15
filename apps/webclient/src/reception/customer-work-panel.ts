@@ -7,13 +7,16 @@ import { mountQuoteSignoffReminders } from './quote-signoff-reminders.js';
 import { mountQuoteCompletionReminders } from './quote-completion-reminders.js';
 import { mountQuotePaymentReminders } from './quote-payment-reminders.js';
 import { mountCustomerAccountPaymentReminders } from './customer-account-payment-reminders.js';
+import { mountCustomerAccountWork } from './customer-account-work.js';
 type WorkAddress = Extract<ReceptionAddress, {
-    kind: 'customer-job';
+    kind: 'customer-job' | 'customer-account-work';
 }> | {
     kind: 'section';
     section: 'jobs' | 'accounts' | 'receivables' | 'followups';
 };
-const isWorkAddress = (a: ReceptionAddress | null): a is WorkAddress => !!a && (a.kind === 'customer-job' || a.kind === 'section' && ['jobs', 'accounts', 'receivables', 'followups'].includes(a.section));
+const isWorkAddress = (a: ReceptionAddress | null): a is WorkAddress => !!a && (
+    a.kind === 'customer-job' || a.kind === 'customer-account-work'
+    || a.kind === 'section' && ['jobs', 'accounts', 'receivables', 'followups'].includes(a.section));
 const labels = { overview: 'Overview', activity: 'Activity', billing: 'Billing', followups: 'Follow-ups', closeout: 'Closeout' };
 /** Own the board and its return position while a routed job workspace is open. */
 export const mountCustomerWorkPanel = (opts: CustomerJobsPanelOptions & {
@@ -157,6 +160,10 @@ export const mountCustomerWorkPanel = (opts: CustomerJobsPanelOptions & {
             detail = followups();
             return;
         }
+        if (next.kind === 'customer-account-work') {
+            detail = mountCustomerAccountWork({ host: detailHost, document: doc, conn: opts.conn, accountId: next.accountId });
+            return;
+        }
         if (next.kind === 'customer-job') {
             returnJob = next.jobId;
             const header = doc.createElement('header');
@@ -166,11 +173,17 @@ export const mountCustomerWorkPanel = (opts: CustomerJobsPanelOptions & {
             back.href = '#reception/jobs';
             back.textContent = '← Back to jobs';
             header.appendChild(back);
+            let identity: HTMLElement = header;
+            if (next.tab === 'overview') {
+                header.setAttribute('data-job-overview-header', '');
+                identity = doc.createElement('div');
+                identity.className = 'customer-job-identity';
+                header.appendChild(identity);
+            }
             headerTitle = doc.createElement('h2');
             headerTitle.textContent = 'Customer job';
-            header.appendChild(headerTitle);
             headerSummary = doc.createElement('p');
-            header.appendChild(headerSummary);
+            identity.append(headerTitle, headerSummary);
             primary = doc.createElement('a');
             primary.className = 'customer-job-primary';
             primary.hidden = true;
@@ -197,13 +210,23 @@ export const mountCustomerWorkPanel = (opts: CustomerJobsPanelOptions & {
         }
         detail = mountCustomerJobsPanel({ ...opts, host: detailHost, jobId: next.kind === 'customer-job' ? next.jobId : undefined,
             tab: next.kind === 'customer-job' ? next.tab : undefined, workspace: next.kind === 'section' ? next.section as 'accounts' | 'receivables' : undefined,
-            onJobLoaded: job => { if (headerTitle)
-                headerTitle.textContent = job.customer + ' — ' + job.quote_label; if (headerSummary)
-                headerSummary.textContent = [job.quote_reference, job.payment.status==='not_invoiced' ? 'No invoice released' : job.payment.outstanding === null ? 'Balance needs review' : job.payment.outstanding + ' ' + job.currency + ' outstanding'].filter(Boolean).join(' · '); if (primary) {
-                primary.hidden = false;
-                primary.textContent = job.needs_owner_review ? 'Review customer reply' : job.agreement?.task_id ? 'Open task' : 'View sign-off';
-                primary.href = job.needs_owner_review ? receptionInboxTargetAddress(job.completion_matches_agreement && job.completion?.review === 'waiting' ? job.completion.completion_id : job.offer.signoff_id) : job.agreement?.task_id ? '#data/task/' + encodeURIComponent(job.agreement.task_id) : '#reception/signoffs/' + encodeURIComponent(job.offer.signoff_id);
-            } revealTab(); },
+            onJobLoaded: job => {
+                if (headerTitle) headerTitle.textContent = job.customer + ' — ' + job.quote_label;
+                if (headerSummary) {
+                    const balance = job.payment.status === 'not_invoiced' ? 'No invoice released'
+                        : job.payment.outstanding === null ? 'Balance needs review' : job.payment.outstanding + ' ' + job.currency + ' outstanding';
+                    headerSummary.textContent = [job.quote_reference, balance].filter(Boolean).join(' · ');
+                }
+                if (primary) {
+                    primary.hidden = false;
+                    primary.textContent = job.needs_owner_review ? 'Review customer reply' : job.agreement?.task_id ? 'Open task' : 'View sign-off';
+                    primary.href = job.needs_owner_review ? receptionInboxTargetAddress(job.completion_matches_agreement && job.completion?.review === 'waiting' ? job.completion.completion_id : job.offer.signoff_id)
+                        : job.agreement?.task_id ? '#data/task/' + encodeURIComponent(job.agreement.task_id) : '#reception/signoffs/' + encodeURIComponent(job.offer.signoff_id);
+                    primary.classList.toggle('customer-job-review', job.needs_owner_review);
+                }
+                revealTab();
+                return primary?.getAttribute('href') ?? undefined;
+            },
             onCloseWorkspace: () => opts.navigate('#reception/jobs'), onOpenJob: openJob });
     };
     const scroller = opts.host.closest<HTMLElement>('[data-recued-webclient-content]');

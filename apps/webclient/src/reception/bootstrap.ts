@@ -72,7 +72,9 @@ import {
 import {
   RECEPTION_TEMPLATES_BROWSER_STYLES,
 } from './templates-mount.js';
-import { isReceptionEndpointKind } from '@recued/contracts';
+import { isReceptionEndpointKind, type AvailabilityPollEventDraft } from '@recued/contracts';
+import { AVAILABILITY_POLL_STYLES, mountAvailabilityPollPanel, type AvailabilityPollConn, type AvailabilityPollRescheduleSeed } from './availability-poll-panel.js';
+import { SESSION_SIGNUP_STYLES, mountSessionSignupPanel, type SessionSignupConn } from './session-signup-panel.js';
 
 import {
   mountReceptionRoute,
@@ -121,9 +123,12 @@ import {
   mountReceptionRecordsSection,
 } from './records-section.js';
 import { mountQuoteSignoffPanel } from './quote-signoff-panel.js';
+import type { CompletionFileCallers } from './quote-completion-panel.js';
 import { mountCustomerWorkPanel } from './customer-work-panel.js';
+import type { PurchaseRequestOptions } from './purchase-requests.js';
 import type { QuoteSignoffPaymentOptions } from './quote-signoff-payment.js';
 import type { QuoteSignoffReminderOptions } from './quote-signoff-reminders.js';
+import { INTAKE_REPLY_STYLES, mountIntakeReplies, type IntakeReplyOptions } from './intake-reply-deadlines.js';
 import {
   mountReceptionInboxPanel,
 } from './inbox-panel.js';
@@ -164,6 +169,9 @@ export const RECEPTION_BOOTSTRAP_STYLES = [
   // D-341 slice B4 — "What it may do without asking", beside the pairing.
   TRIGGER_PREAPPROVAL_PANEL_STYLES,
   RECEPTION_INBOX_RECORDS_WORKSPACE_STYLES,
+  AVAILABILITY_POLL_STYLES,
+  SESSION_SIGNUP_STYLES,
+  INTAKE_REPLY_STYLES,
 ].join('\n');
 
 // ════════════════════════════════════════════════════════════════
@@ -186,6 +194,15 @@ export interface BootstrapReceptionRouteOptions
   /** Installed Invoice Book workflow, using the shell's normal run caller. */
   signoffPayment?: QuoteSignoffPaymentOptions;
   signoffReminders?: QuoteSignoffReminderOptions;
+  intakeReplies?: Omit<IntakeReplyOptions, 'host' | 'workspace' | 'address'>;
+  signoffCompletionFiles?: CompletionFileCallers;
+  purchaseRequests?: Omit<PurchaseRequestOptions, 'document' | 'changed'>;
+  availabilityPolls?: {
+    conn: AvailabilityPollConn;
+    openEvent(draft: AvailabilityPollEventDraft): void;
+    rescheduleFrom?: AvailabilityPollRescheduleSeed;
+  };
+  sessionSignups?: SessionSignupConn;
   /** Root element where the route chrome (header + tab bar + content) is
    *  appended. The caller chooses the root's width / height / position
    *  (in the PWA this is the app shell's content root). */
@@ -334,7 +351,12 @@ export const bootstrapReceptionRoute = (
 
   const subnav = doc.createElement('nav');subnav.className = 'customer-work-tabs';
   subnav.setAttribute('aria-label',RECEPTION_CUSTOMER_SECTIONS.includes(section) ? 'Customer work' : 'Manage Reception');
-  const subSections = RECEPTION_CUSTOMER_SECTIONS.includes(section) ? RECEPTION_CUSTOMER_SECTIONS : section === 'endpoints' || section === 'abuse' ? ['endpoints','abuse'] as const : [];
+  const manageSections: ReceptionSection[] = ['endpoints'];
+  if (opts.availabilityPolls) manageSections.push('polls');
+  if (opts.sessionSignups) manageSections.push('sessions');
+  manageSections.push('abuse');
+  const subSections = RECEPTION_CUSTOMER_SECTIONS.includes(section) ? RECEPTION_CUSTOMER_SECTIONS
+    : receptionNavGroup(section) === 'endpoints' ? manageSections : [];
   let currentSection=section;
   const paintSubnav = (active: ReceptionSection) => {
     currentSection=active;
@@ -584,6 +606,7 @@ export const bootstrapReceptionRoute = (
       shell: opts.shell,
       conn: opts.conn,
       exposureProfile: opts.exposureProfile,
+      bookingMail: opts.bookingMail ?? opts.signoffReminders?.mail,
       // R19 Slice 2 — the create / edit / template entries navigate to the
       // routed authoring page (above) instead of opening the modal.
       onEnterAuthoring,
@@ -618,13 +641,23 @@ export const bootstrapReceptionRoute = (
     }) satisfies ReceptionRoute;
   } else if (['jobs','accounts','receivables','followups'].includes(section)) {
     mount = mountCustomerWorkPanel({ host: content,conn: opts.conn,document: doc,initialAddress: mountedAddress,navigate,
+      ...(opts.purchaseRequests ? { purchases: opts.purchaseRequests } : {}),
       ...(opts.signoffPayment ? { payment: opts.signoffPayment } : {}),
+      ...(opts.signoffCompletionFiles ? { completionFiles: opts.signoffCompletionFiles } : {}),
       ...(opts.signoffReminders ? { reminders: opts.signoffReminders } : {}) });
   } else if (section === 'signoffs') {
     mount = mountQuoteSignoffPanel({ host: content, conn: opts.conn, document: doc,initialSignoffId: mountedAddress.kind === 'signoff' && mountedAddress.signoffId !== 'new' ? mountedAddress.signoffId : undefined,startNew: mountedAddress.kind === 'signoff' && mountedAddress.signoffId === 'new',
       ...(opts.signoffPayment ? { payment: opts.signoffPayment } : {}),
+      ...(opts.signoffCompletionFiles ? { completionFiles: opts.signoffCompletionFiles } : {}),
       ...(opts.signoffReminders ? { reminders: opts.signoffReminders } : {}),
     });
+  } else if (section === 'replies') {
+    if (opts.intakeReplies) {
+      mount = mountIntakeReplies({ ...opts.intakeReplies, host: content, workspace: opts.root, address: mountedAddress });
+    } else {
+      content.textContent = 'Reply deadlines are unavailable.';
+      mount = { dispose: () => {} };
+    }
   } else if (section === 'records') {
     // D-210 §4c — the IMMUTABLE reception layers: Requests (sealed, redacted)
     // + Responses (accepted `form_response`, moved from `#data` on the owner's
@@ -641,6 +674,17 @@ export const bootstrapReceptionRoute = (
       ...(opts.document !== undefined ? { document: opts.document } : {}),
       ...(opts.now !== undefined ? { now: opts.now } : {}),
     });
+  } else if (section === 'polls' && opts.availabilityPolls) {
+    mount = mountAvailabilityPollPanel({
+      host: content, document: doc, navigate, ...opts.availabilityPolls,
+      ...(mountedAddress.kind === 'poll' ? { pollId: mountedAddress.pollId } : {}),
+      ...(opts.now ? { now: opts.now } : {}),
+    });
+  } else if (section === 'sessions' && opts.sessionSignups) {
+    mount = mountSessionSignupPanel({
+      host: content, document: doc, navigate, conn: opts.sessionSignups,
+      ...(mountedAddress.kind === 'session-signup' ? { signupId: mountedAddress.signupId } : {}),
+    });
   } else if (section === 'abuse') {
     mount = mountReceptionAbuseSection({
       host: content,
@@ -653,6 +697,7 @@ export const bootstrapReceptionRoute = (
       host: content,
       conn: opts.conn,
       headingLevel: 2,
+      pageScrollRoot: opts.root,
       initialTargetId: mountedAddress.kind === 'inbox-target' ? mountedAddress.targetId : undefined,
       ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
       ...(opts.document !== undefined ? { document: opts.document } : {}),

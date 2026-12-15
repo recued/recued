@@ -4,6 +4,7 @@ import { withheldValuesOf } from '../situations/values-on-request.js';
 import { markPrivateSituationItems } from '../situations/model-projection.js';
 import { withBodyNumbers } from '../body-numbers-setting.js';
 import type { BatchAskRecord, ExecutionSource } from '@recued/contracts';
+import { WORKFLOW_QUIET_SETTING } from '@recued/contracts';
 import type { PreflightRunSettled } from '../preflight-resumer.js';
 import type { BatchApprovalCoordinator } from '../batch-approval.js';
 import type { BridgeSink, Channel, NotificationBlock, RemoteChannel } from '@recued/notification';
@@ -41,7 +42,15 @@ import { composeEmailChannel } from '../composition/bin/wire-email-channel.js';
 import { createOwnerEmailConnection, createOwnerNotificationConnection, ownerEmailConnectionProblem } from '../composition/bin/owner-email-connection.js';
 import { createReminderMailReconciler } from '../reminders/mail-delivery-reconcile.js';
 import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
-import type { MailCollection } from '../collections/mail/mail-collection.js';
+import { MAIL_SENDER_CHECK_FIELD, storedSenderCheck, type MailCollection } from '../collections/mail/mail-collection.js';
+import { listMailFacts } from '../mail-facts/mail-fact-reads.js';
+import { createOwnerCheckSourceReader } from '../owner-check-sources.js';
+import { createContactStopListStore } from '../storage/contact-stop-list-store.js';
+import { createOwnerCheckAiConfirmer, OWNER_CHECK_AI_CONFIRM_MANIFEST } from '../owner-check-ai-confirm.js';
+import { mailFactAiCallThrough, readMailFactAiEmail } from '../mail-facts/ai-pass.js';
+import { isAiPaused, isByokAllowedForBackground } from '../housekeeping/trust-store.js';
+import { createOwnerCheckPersonMailer } from '../owner-check-person-mail.js';
+import { runOwnerCheckRecipe } from '../owner-check-recipe.js';
 import type { PreflightResumer, TornSagaSweepResult } from '@recued/gateway';
 import type { ServerPreflightResumer } from '../preflight-resumer.js';
 import { runTornSagaSweep } from '../saga-server-wiring.js';
@@ -52,6 +61,7 @@ import {
 } from '../seller/permanent-pass-repair.js';
 import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
 import { createDataRepairLedger } from '../storage/data-repair-ledger.js';
+import { gateCallLedgers } from '../storage/automation-gate-ledger-store.js';
 import {
   noticeWorkEntityTextDatesRepairAtBoot,
   type WorkEntityTextDatesNoticeResult,
@@ -80,6 +90,7 @@ import { resolveReceptionInboxFanoutModeFromStore } from '../ports/reception/han
 import { createPaidDocumentDirectCheckoutReviewAdmission } from '../paid-document-direct-checkout-review-admission.js';
 import { emitFormResponseCreatedEvents } from '../form-response-events.js';
 import { createScopedWebhookEventReader } from '../webhook-recipe-consumer.js';
+import { createWorkflowStates } from '../workflow-states.js';
 import {
   deriveBoundCrmMirrorSources,
   liveVendorRegistry,
@@ -168,6 +179,9 @@ export const createExecutionLateBoundRefs = (): ExecutionLateBoundRefs => {
 };
 
 export interface ComposeExecutionContextOptions {
+  /** D-410 ruling 23, step 23c — the server's settings, for the owner's quiet period before a workflow stalls. Absent:
+   *  its default. */
+  runtimeConfig?: Pick<import('@recued/config').RuntimeConfigStore, 'get'>;
   storage: Pick<
     StorageContext,
     | 'db'
@@ -185,6 +199,16 @@ export interface ComposeExecutionContextOptions {
     | 'writeRuleStore'
     | 'chainEvidenceStore'
     | 'chainRuleStore'
+    | 'runRecordLedgerStore'
+    | 'payoutLedgerStore'
+    | 'opProofStore'
+    | 'ownerCheckEvidenceStore'
+    | 'ownerCheckTestStore'
+    | 'ownerWordLedgerStore'
+    | 'automationGateLedgerStore'
+    | 'runDecisionStore'
+    | 'workflowStore'
+    | 'ownerCheckPersonAskStore'
     | 'browserPassStore'
     | 'triggerPreapprovalStore'
     | 'bodyNumbers'
@@ -229,6 +253,8 @@ export interface ComposeExecutionContextOptions {
     | 'chatInboundTokenStoreRef'
     // D-338 — the messenger channels make a notify to a linked chat a notice in it.
     | 'chatNoticesRef'
+    // D-410 slice 3 — the AI automation service behind `core.mail.hand-to-ai-automation`.
+    | 'getAiAutomation'
     | 'clientTokensRef'
     | 'keys'
     | 'sharedStoreRef'
@@ -252,6 +278,8 @@ export interface ComposeExecutionContextOptions {
     | 'workEntityWriteExecutorRef'
     // D-179 P4 — run-outcome events emit onto the trigger-source bus.
     | 'warehouseBus'
+    // D-410 ruling 23, step 23c — a mail fact's thing, read for whether its workflow ended.
+    | 'mailFactsRef'
     // D-177 N.11 rule 5 (slice D) — the chat forwarded-sender index for the
     // gateway's scoped-grant candidate lookup.
     | 'chatForwardedSenderIndexRef'
@@ -263,6 +291,8 @@ export interface ComposeExecutionContextOptions {
     | 'publishExecutionCaseOfferNotifier'
   > & Partial<Pick<
     AppContext,
+    // D-410 ruling 18 — the chat's privacy layer, read when a check's AI confirmation is asked.
+    | 'privateAiCall'
     | 'situationAccessRef'
     | 'internalRegistryRef'
     // D-336 slice O's open item — the chat bundle's "a Tier-1 call was held" step.
@@ -305,6 +335,9 @@ export interface ComposeExecutionContextOptions {
 }
 
 export interface ExecutionContext {
+  /** D-410 ruling 19 — where the listeners publish the AI's advice on the owner's asks, once they compose it; the
+   *  notification block reads it through a getter when an ask is raised or answered. */
+  publishAskAdvisor?: (advisor: import('../owner-ask-advice.js').OwnerAskAdvisor | undefined) => void;
   situationAccess?: import('../situations/access.js').SituationAccess;
   executorConfig: ServerExecutorConfig;
   executeDeps: ExecuteHandlerDeps;
@@ -341,6 +374,9 @@ export interface ExecutionContext {
    *  and the pre-existing raise-failed accident). Same instance every other
    *  approval surface uses — see `ExecuteDepsBundle.preflightResumer`. */
   preflightResumer: PreflightResumer | undefined;
+  /** D-410 slice 10, part 2 — the go of a call held for its time that nobody stopped, for an automation's Notify first
+   *  (`ExecuteDepsBundle.goUnstopped`). */
+  goUnstopped: ServerPreflightResumer['goUnstopped'] | undefined;
   /** D-201 Slice 10W — the owner's try again of a held approved webhook run,
    *  for the webhook runner (`ExecuteDepsBundle.continueHeldRun`). */
   continueHeldRun: ServerPreflightResumer['continueHeldRun'] | undefined;
@@ -436,10 +472,23 @@ export const composeExecutionContext = async (
           readsPursuits: source => collection.scheduledSituations!.readsPursuits(source),
           // D-343 slice 4 — a reply to the evening notice lists the pursuits it asked about.
           eveningPursuits: () => collection.scheduledSituations!.eveningPursuits(),
+          // 2026-11-30 — and every pursuit still worked toward, with its progress, for a record to cite.
+          closingPursuits: (day) => collection.scheduledSituations!.closingPursuits(day),
+          // 2026-12-07 (D-343 §10.43) — and the owner's open tasks that are not the day's, for a record of one done early.
+          closingTasks: (day) => collection.scheduledSituations!.closingTasks(day),
+          // 2026-12-13 (D-342 §77) — and how a pursuit a close listed ended, once it ends while the close is open.
+          endedPursuits: (ids) => collection.scheduledSituations!.endedPursuits(ids),
           // D-340 slice 5 — and names the private items a quoted stream named.
           namesPrivateIn: title => collection.scheduledSituations!.namesPrivateIn(title),
           // D-340 slice 4 — and the suggestions' own run takes its own tool rounds.
-          toolRoundCap: source => collection.scheduledSituations!.suggestionsToolRounds(source) } : {}),
+          toolRoundCap: source => collection.scheduledSituations!.suggestionsToolRounds(source),
+          // 2026-11-30 — and opens fresh, listing only the reads it uses.
+          runStartsFresh: source => collection.scheduledSituations!.suggestionsStartFresh(source),
+          runTools: source => collection.scheduledSituations!.suggestionsRunTools(source),
+          // 2026-11-30 — and waits out a short pause of its AI source, the stream counting the wait.
+          runPauseWait: source => collection.scheduledSituations!.suggestionsPauseWait(source),
+          // 2026-12-12 (D-342 §68) — and says when each model call starts, the stream counting a call in progress.
+          runModelCall: source => collection.scheduledSituations!.suggestionsModelCall(source) } : {}),
         isVaultUnlocked: app.isVaultUnlocked ?? (() => false) }) : undefined;
   if (app.situationAccessRef) app.situationAccessRef.current = situationAccess;
   if (situationAccess) collection.scheduledSituations?.bindAccess(situationAccess);
@@ -639,6 +688,8 @@ export const composeExecutionContext = async (
     // Reads through the ref every call so the DOM-runner sees the live
     // handle without needing the executor to be rebuilt.
     getBridgeDispatcher: lateBound.getBridgeDispatcher,
+    // D-410 slice 3 — the AI automation service, bound by the listeners once the mail work composes.
+    getAiAutomation: () => app.getAiAutomation?.(),
   });
   lateBound.publishExecutorConfig(executorConfig);
 
@@ -824,7 +875,34 @@ export const composeExecutionContext = async (
           : {}),
       })
     : undefined;
+  // D-410 ruling 16, part 5 — a check's recipe runs through the deps it is part of, bound once they exist.
+  let executeDepsForChecks: ExecuteHandlerDeps | undefined;
+  // D-410 ruling 23, step 23c — each workflow's state, and what ends it: checked as a knot ends (the runs), as a record
+  // changes inside a workflow or outside one (the warehouse bus, below), as the owner closes one, and by the hourly
+  // sweep (`wire-retention-pruners.ts`).
+  const mailFactsRef = app.mailFactsRef;
+  const workflowStates = createWorkflowStates({
+    workflows: storage.workflowStore,
+    records: {
+      ...(storage.workEntityStoreRef !== undefined ? { work: storage.workEntityStoreRef } : {}),
+      ...(storage.recordsStore !== undefined ? { records: storage.recordsStore } : {}),
+      ...(app.crmRecordMirrorStoreRef !== undefined ? { vendorMirror: app.crmRecordMirrorStoreRef } : {}),
+      // Read through its ref: the mail facts publish it later. Unpublished, a thing is not known yet.
+      ...(mailFactsRef !== undefined ? { mailFacts: { read: (thing_id: string) => {
+        if (mailFactsRef.current === undefined) throw new Error('mail facts are not up yet');
+        return mailFactsRef.current.read(thing_id);
+      } } } : {}),
+      ...(storage.mailFactStoreRef !== undefined ? { mailFactThings: storage.mailFactStoreRef } : {}),
+    },
+    auditLog: storage.auditLog,
+    ...(options.runtimeConfig !== undefined
+      ? { quietAfterHours: () => options.runtimeConfig!.get(WORKFLOW_QUIET_SETTING) as number } : {}),
+  });
+  app.warehouseBus?.subscribe('data.**', (event) => { void workflowStates.recordChanged(event); });
+  // D-410 ruling 19 — the AI's advice on the owner's asks, published by the listeners (`publishAskAdvisor`).
+  let askAdvisorRef: import('../owner-ask-advice.js').OwnerAskAdvisor | undefined;
   const executeDepsBundle = composeExecuteDeps({
+    getAskAdvisor: () => askAdvisorRef,
     ...(app.isVaultUnlocked ? { isVaultUnlocked: app.isVaultUnlocked } : {}),
     // D-137 — the late-bound chat sink for a run that settles after its turn.
     // Read through the refs bag, so it resolves whenever chat published it.
@@ -871,6 +949,80 @@ export const composeExecutionContext = async (
     writeRules: storage.writeRuleStore,
     chainEvidence: storage.chainEvidenceStore,
     chainRules: storage.chainRuleStore,
+    // D-410 slice 2 — which records each run nobody watched made or changed.
+    runRecordLedger: storage.runRecordLedgerStore,
+    payoutLedger: storage.payoutLedgerStore,
+    // D-410 slice 9, part 2 — each op's proof, which a lift on evidence holds on.
+    opProofs: storage.opProofStore,
+    // D-410 ruling 16 — the evidence the owner's own checks vouched with, each piece once.
+    ownerCheckEvidence: storage.ownerCheckEvidenceStore,
+    // D-410 ruling 16, part 3 — and their tests: only a tested check vouches.
+    ownerCheckTests: storage.ownerCheckTestStore,
+    // D-410 slice 9, piece 3 — and the actions that ran on the owner's word, kept from each call's audit. D-410 slice
+    // 10 — and each AI automation's calls its checks refused or that ran on the owner's word, for its digest.
+    ownerWordLedger: gateCallLedgers(storage.ownerWordLedgerStore, storage.automationGateLedgerStore),
+    // D-410 ruling 22, step 3a — and who let each held action of a chain through.
+    runDecisions: storage.runDecisionStore,
+    // D-410 ruling 23, step 23b — and the workflows runs are knots of.
+    workflows: storage.workflowStore,
+    // D-410 ruling 23, step 23c — and their states.
+    workflowStates,
+    // D-410 ruling 16, part 5c — and a colleague's yes: the asks a run waits on, and their answers, which the gate reads.
+    ownerCheckPersonAsks: storage.ownerCheckPersonAskStore,
+    // D-410 ruling 16, part 5c-2 — emailed to each colleague, from the mailbox the owner's own asks go out from.
+    ...(emailMailRpc !== undefined && app.connectionStoreRef !== undefined && storage.db !== undefined
+      ? ((mailer) => ({
+        deliverOwnerCheckPersonAsk: mailer.deliver,
+        // D-410 ruling 22, slice 1c — and reminded, when the owner asks, from the same mailbox.
+        remindOwnerCheckPersonAsk: mailer.remind,
+        // D-410 ruling 23, step 23f — and told, in its thread, when a newer version replaced one.
+        tellOwnerCheckPersonReplaced: mailer.replaced,
+      }))(createOwnerCheckPersonMailer({
+        mailRpc: emailMailRpc,
+        ownerConnection: createOwnerEmailConnection(storage.db, app.connectionStoreRef),
+        problem: ownerEmailConnectionProblem,
+        store: storage.ownerCheckPersonAskStore,
+      })) : {}),
+    // D-410 ruling 18 — the AI's second confirmation on a check that vouched: through the chat's privacy layer, read
+    // when it is asked (the chat publishes it later); no answer is a no, so the call asks the owner.
+    ownerCheckAiConfirm: createOwnerCheckAiConfirmer({
+      readEmail: (ref) => (app.cacheBlobs === undefined ? Promise.resolve(null) : readMailFactAiEmail({
+        blobs: app.cacheBlobs,
+        mailboxes: () => collection.collectionRegistry.list().filter((entry): entry is MailCollection => entry.platform === 'mail'),
+      })(ref)),
+      call: (input, opts) => mailFactAiCallThrough(app.privateAiCall, OWNER_CHECK_AI_CONFIRM_MANIFEST)(input, opts),
+      isPaused: () => (storage.db !== undefined && isAiPaused(storage.db, Date.now())) || (app.serverState?.isPaused() ?? false),
+      byokAllowed: () => storage.db !== undefined && isByokAllowedForBackground(storage.db),
+      now: () => Date.now(),
+      log: (message, detail) => console.log(`[owner-check-ai] ${message}`, detail ?? ''),
+    }),
+    // D-410 ruling 16, part 2 — and their evidence that is not a pack's read: an email's mail fact, with its sender.
+    // D-410 slice 12a, step 1 — the owner's stop list, which the gate reads for every message declared outreach.
+    ...(storage.db !== undefined ? { outreachStopListed: ((list) => (email: string) => list.entryOf(email))(createContactStopListStore(storage.db)) } : {}),
+    readOwnerCheckSource: createOwnerCheckSourceReader({
+      ...(storage.mailFactStoreRef ? { findFacts: (type: string, identity: Readonly<Record<string, string>>) => {
+        const facts = storage.mailFactStoreRef!;
+        return listMailFacts(facts, { of: 'things', type: type as import('@recued/contracts').MailFactTypeId, identity, limit: 20 })
+          .flatMap((thing) => ('thing_id' in thing && !('fact_id' in thing) ? facts.factsForThing(thing.thing_id) : []));
+      } } : {}),
+      // D-410 ruling 16, part 5 — and a recipe's output, run through these very deps once they exist.
+      runRecipe: (input) => (executeDepsForChecks === undefined
+        ? Promise.resolve({ unreadable: 'the server is still starting' })
+        : runOwnerCheckRecipe(executeDepsForChecks, input)),
+      readMail: (ref) => {
+        const box = collection.collectionRegistry.get('mail', ref.slug) as MailCollection | undefined;
+        const row = box?.get(ref.record_id) ?? null;
+        if (box === undefined || row === null) return null;
+        return {
+          from: typeof row.hot_fields.from === 'string' ? row.hot_fields.from : '',
+          sender_check: storedSenderCheck(row.hot_fields[MAIL_SENDER_CHECK_FIELD]),
+          mailbox_address: box.accountEmail,
+          automatic: row.hot_fields.reply_automation === 'v1:automatic',
+        };
+      },
+    }),
+    // D-410 slice 6 — the AI automation service, for a case's sender (bound by the listeners).
+    getAiAutomation: () => app.getAiAutomation?.(),
     browserPasses: storage.browserPassStore,
     triggerPreapprovals: storage.triggerPreapprovalStore,
     // D-339 slice 12a — the owner's chats' "Allow" for a Body's numbers, at the catalog gate.
@@ -1031,6 +1183,7 @@ export const composeExecutionContext = async (
   });
 
   const executeDeps = executeDepsBundle.executeDeps;
+  executeDepsForChecks = executeDeps;
   lateBound.publishExecuteDeps(executeDeps);
 
   // D-219 slice 9c — hand the chat substrate its notification surface. This is
@@ -1042,6 +1195,19 @@ export const composeExecutionContext = async (
   // answered-but-unhandled asks ONCE, so an offer the owner answered while the
   // server was down is recorded only if the handler is already registered —
   // publishing registers it.
+  // D-410 ruling 23, step 23d — a newer version of a record withdraws the held run of the same automation for the
+  // earlier one: its ask closed with why, then the run. Bound here, where the approvals are composed.
+  if (executeDepsBundle.notificationBlock !== undefined && executeDepsBundle.withdrawHeldRun !== undefined
+    && storage.checkpointStore !== undefined) {
+    const block = executeDepsBundle.notificationBlock;
+    const withdraw = executeDepsBundle.withdrawHeldRun;
+    workflowStates.bindReplacement({
+      getAsk: async (ask_id) => (await block.getAsk(ask_id)) ?? null,
+      cancelAsk: (ask_id, options) => block.cancelAsk(ask_id, options),
+      checkpoints: storage.checkpointStore,
+      withdrawHeldRun: withdraw,
+    });
+  }
   if (executeDepsBundle.notificationBlock) {
     collection.assetReminders?.bind(executeDepsBundle.notificationBlock, { publicBaseUrl: () => storage.publicAddress.baseUrl('root') });
     collection.yours?.bind(executeDepsBundle.notificationBlock);
@@ -1052,6 +1218,7 @@ export const composeExecutionContext = async (
   }
 
   return {
+    publishAskAdvisor: (advisor) => { askAdvisorRef = advisor; },
     executorConfig,
     executeDeps,
     ...(situationAccess ? { situationAccess } : {}),
@@ -1180,6 +1347,7 @@ export const composeExecutionContext = async (
       }
       : {}),
     preflightResumer: executeDepsBundle.preflightResumer,
+    goUnstopped: executeDepsBundle.goUnstopped,
     continueHeldRun: executeDepsBundle.continueHeldRun,
     settleDiedTryAgain: executeDepsBundle.settleDiedTryAgain,
     isResumingRun: executeDepsBundle.isResumingRun,

@@ -1,25 +1,49 @@
-import { ASSET_CHAT_CONVERSATION, BODY_CHAT_SENT_KEPT, BODY_CLASS_ID, BODY_SUMMARY_RECIPE_ID, WEARABLE_CHECK_RECIPE_ID, WEARABLE_CLASS_ID, BODY_MEASURE_FIELDS, BODY_RANGES_SETTING, isBodyGoalField, readBodyGoal, readBodyRanges, readAssetChatConversation, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, ASSET_EXPECTED_PATTERNS, ASSET_IDENTIFYING_FIELD_NOTE, ASSET_STATUSES, HOME_ASSISTANT_WRITER_SETUP, PROACTIVE_PROPOSAL_KINDS, PURSUIT_CLASS_ID, assetConditionHolds, assetDocumentDetails, isAssetDate, occasionIsPrivate, occasionNextDate, occasionWaitingForNext, type Asset, type OccasionCalendarChoice, type AssetClassPreset, type FileAttachmentSelection,
+import { YOURS_PURSUIT_HISTORY_DEFAULT, shiftAssetDate, ASSET_CHAT_CONVERSATION, BODY_CHAT_SENT_KEPT, BODY_CLASS_ID, BODY_SUMMARY_RECIPE_ID, WEARABLE_CHECK_RECIPE_ID, WEARABLE_CLASS_ID, BODY_MEASURE_FIELDS, BODY_RANGES_SETTING, isBodyGoalField, readBodyGoal, readBodyRanges, readAssetChatConversation, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, ASSET_EXPECTED_PATTERNS, ASSET_IDENTIFYING_FIELD_NOTE, ASSET_STATUSES, HOME_ASSISTANT_WRITER_SETUP, PROACTIVE_PROPOSAL_KINDS, PURSUIT_CLASS_ID, assetConditionHolds, assetDocumentDetails, isAssetDate, occasionIsPrivate, occasionNextDate, occasionWaitingForNext, type Asset, type OccasionCalendarChoice, type AssetClassPreset, type FileAttachmentSelection,
   type AssetEvidence, type AssetPatch, type AssetRule, type ContactRecord, type Episode, type EpisodeInput, type Link, type Occasion, type ProactiveProposal, type PursuitEnding, type SituationRef,
-  type TimelineRequest, type TimelineResponse, type TripDetails, type YoursAssetFilter, type YoursAssetSphere, type YoursCommand, type YoursCommandResult, type YoursReadRequest, type YoursSnapshot,
-  type AssetReading, type BodyChatAbout, type BodyChatRequest, type BodyChatSent, type BodyGoalField, type BodyNumbersMode, type BodyRange, type ChatModelSourceId } from '@recued/contracts';
+  type TimelineRequest, type TimelineResponse, type TripDetails, type YoursAssetFilter, type YoursAssetLoan, type YoursAssetReservation, type YoursAssetSphere,
+  asCurrencyCode, assetInventoryHref, assetOdometerUnit, assetServiceDueReason, formatMinorAmount, isAssetOdometer, toMinorUnits, YOURS_SERVICE_COST_MAX_MINOR_DIGITS,
+  type AssetOdometer,
+  type YoursAssetServiceCorrectionInput, type YoursAssetServiceCorrectionReview, type YoursAssetServiceCost, type YoursAssetServiceVisit,
+  type YoursServiceAppointmentChoices, type YoursServiceAppointmentRef, type YoursServiceDue,
+  type YoursAssetLendingBlock, type YoursAssetLendingBlockReview, type YoursAssetLendingBlockReviewRequest,
+  type YoursAssetLendingAvailability, type YoursAssetLendingSearch, type YoursAssetReservationDates,
+  type YoursAssetLoanTransferReview, type YoursAssetLoanTransferReviewRequest,
+  type YoursAssetRepairHold, type YoursKitReservationPart, type YoursKitReservationReview, type YoursKitReservationReviewRequest,
+  type AssetContentsReview, type YoursAssetLendingPauseReview, type YoursAssetLendingPauseReviewRequest, type YoursKitReturnReview,
+  type YoursCommand, type YoursCommandResult, type YoursOpenAssetLoan, type YoursReadRequest, type YoursSnapshot,
+  type AssetReading, type BodyChatAbout, type BodyChatRequest, type BodyChatSent, type BodyGoalField, type BodyNumbersMode, type BodyRange, type CalendarEventDestinations, type ChatModelSourceId } from '@recued/contracts';
 import {
   claimEndNamingInWords, memoryClaimSentence, type MemoryClaim, type MemoryClaimsResult, type MemoryGetRequest,
   type MemoryGetResponse, type MemoryReplaceRequest, type MemoryUpdateRequest,
+  isAssetReplacementCandidate, type AssetReplacementRequest, type AssetReplacementReview, type AssetReplacementReviewRequest,
+  type AssetReadingCorrectionReview, type AssetReadingCorrectionReviewRequest, type AssetReadingHistoryCursor,
+  type AssetReadingHistoryPage, type AssetReadingHistoryRequest, type AssetReadingTarget,
 } from '@recued/contracts';
 import { isOwnMemoryEntry, isReplaceableEntry } from '../data/memory-lens.js';
-import type { DataCommitmentCloseCaller } from '../data/bootstrap-data-route.js';
+import type { DataCommitmentCloseCaller, DataContactListCaller } from '../data/bootstrap-data-route.js';
+import { contactRefOption, searchContactReferences } from '../data/contact-reference-picker.js';
+import { RefPicker } from '@recued/ui-shared';
 import { renderActionLabel, type IconName } from '@recued/ui-shared/icon-render';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { serializeChatAnswerAddress, serializeLogsRunAddress, serializeShellRoute, serializeSourceRecordAddress, type ChatAnswerAddress } from '../shell/route.js';
 import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { runPageObject, type RunPageContext } from '../shell/run-page-context.js';
 import { openFilePreview, type FilePreviewCallers } from '../files/file-preview.js';
+import { openExistingFilePicker } from '../chat/existing-file-picker.js';
+import { calendarEventContextHref } from '../calendar/event-context.js';
 import { mountAssetFactsEditor } from './asset-facts-editor.js';
+import { contentsFindings, contentsOutcomeLabel, openAssetContentsCheck, openReturnContentsCheck } from './asset-contents-check.js';
+import { lendingDatesWords, openAssetLendingBlock } from './asset-lending-block.js';
+import { assetAvailabilityWords, chooseAssetLendingDates } from './asset-lending-availability.js';
+import { openAssetLendingPause } from './asset-lending-pause.js';
+import { openAssetLoanTransfer } from './asset-loan-transfer.js';
+import { openAssetReservationMove } from './asset-reservation-move.js';
+import { openAssetRepairDialog } from './asset-repair-hold.js';
 import { assetRuleWhenWords, mountAssetRuleEditor, parseReminderOffsets, ruleOffsetWords } from './asset-rule-editor.js';
 import { assetObservationFieldName, mountAssetObservationEditor } from './asset-observation-editor.js';
 import { renderReadingSparkline } from './reading-sparkline.js';
 import { assetFieldName, bodySignalsRow, nameInSentence, readingDayDate, readingOriginWords, readingValueWords } from './reading-words.js';
-import { BODY_NUMBERS_DAYS, WHO_ADULT_BMI, ageOn, bodyMassIndex, bodyNumbersText, staleWords, type BodyNumbersAbout, type BodyNumbersDays } from './body-numbers-text.js';
+import { BODY_NUMBERS_DAYS, WHO_ADULT_BMI, ageOn, bodyMassIndex, bodyNumbersDefaults, bodyNumbersText, staleWords, type BodyNumbersAbout, type BodyNumbersDays } from './body-numbers-text.js';
 import { goalAskWords, goalLineWords, rangeAskWords, rangeDue, rangeLineWords } from './body-goal-words.js';
 import { BODY_NUMBERS_CHOICES, BODY_NUMBERS_INTRO, BODY_NUMBERS_TITLE, bodyNumbersSetWords } from './body-numbers-words.js';
 import { trendNumber } from './reading-sparkline.js';
@@ -36,7 +60,7 @@ import { lastTimeClassName } from './last-time-words.js';
 import { dayAfter, dueOnText, groupDueOccurrences, renewalDateWords, taskDueWords } from './due-words.js';
 export { parseReminderOffsets } from './asset-rule-editor.js';
 import { proposalSourceWords, proposalWhyLine } from './proposal-why-words.js';
-import { mountAssetPicker, type AssetPicker } from './asset-picker.js';
+import { ensureYoursPickerStyles, keepInlinePickerActionsInPlace, mountAssetPicker, type AssetPicker } from './asset-picker.js';
 import { assetChatContext, type ChatAssetContext } from '../chat/asset-context.js';
 import { YOURS_STYLES } from './yours-styles.js';
 import { yoursActions, yoursDisclosure, yoursEmpty, yoursList, yoursMenu, yoursNavigation, yoursPageHeader, yoursToolbar } from './yours-view.js';
@@ -45,24 +69,37 @@ import { mountAssetContextInspector } from './asset-context-inspector.js';
 import { mountAssetWriterSetup, type AssetWriterSetupCallers } from './asset-writer-setup.js';
 import { mountAssetTextFactEditor } from './asset-text-fact-editor.js';
 import { mountAssetWriterEditor } from './asset-writer-editor.js';
-import { mountAssetEvidenceEditor } from './asset-evidence-editor.js';
+import { mountAssetEvidenceEditor, mountAssetEvidenceReview } from './asset-evidence-editor.js';
 import { clearYoursFieldErrors, yoursFieldError } from './yours-field-errors.js';
 import { factName } from './fact-words.js';
 import { mountClassFieldsEditor } from './class-fields-editor.js';
 import { proposalPreview, reminderTimingWords } from './proposal-preview.js';
-import { episodeDateWords, episodeDay, episodeDayWords, yoursCalendarDate, yoursDateTime } from './yours-dates.js';
+import { episodeDateWords, episodeDay, episodeDayWords, serviceAppointmentDate, yoursCalendarDate, yoursDateTime } from './yours-dates.js';
 import { mountCountryChoice } from './country-choice.js';
 import { renderAssetComparisons } from './asset-comparisons.js';
 import { ASSET_STATUS_WORDS } from './asset-status.js';
 import { readSearchAssetReturn } from '../shell/search-asset-return.js';
-import { PURSUIT_FACTS, endedPursuits, isPursuit, pursuitActive, pursuitEndingWords, pursuitFacts, pursuitPartsEnding, pursuitTree } from './pursuits.js';
+import { PURSUIT_FACTS, endedPursuits, isPursuit, pursuitActive, pursuitEndingWords, pursuitFacts, pursuitPartsEnding, pursuitTree, schedulePausable, schedulePausedUntil } from './pursuits.js';
 import { mountPursuitEditor } from './pursuit-editor.js';
+import { mountPursuitOverviewLayout } from './pursuit-overview-layout.js';
 
 const TABS = ['assets', 'pursuits', 'proposals', 'occurrences', 'occasions', 'episodes'] as const;
 type Tab = typeof TABS[number];
 // §15.2 amendment — the occurrences tab reads "Due": what is listed is due, overdue
 // or coming up. Its address stays `#yours/occurrences`, which links already use.
 const TAB_LABELS: Readonly<Record<Tab, string>> = { assets: 'Assets', pursuits: 'Pursuits', proposals: 'Proposals', occurrences: 'Due', occasions: 'Occasions', episodes: 'Episodes' };
+const ASSET_FILTER_LABELS: Readonly<Record<YoursAssetFilter, string>> = { missing_facts: 'Missing facts', overdue: 'Overdue dates', on_loan: 'On loan' };
+const sphereLabel = (sphere: YoursAssetSphere | undefined) =>
+  sphere === 'personal' ? 'Personal' : sphere === 'professional' ? 'Work' : 'Unsorted';
+const formatOdometer = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format;
+const loanBorrowerWords = (loan: YoursAssetLoan): string => `Lent to ${loan.borrower.name ?? 'a contact no longer on file'}`;
+const loanDueWords = (loan: YoursOpenAssetLoan): string => {
+  if (!loan.due_on) return 'No return date';
+  const date = yoursCalendarDate(loan.due_on);
+  const label = loan.due_state === 'overdue' ? 'Overdue' : loan.due_state === 'today' ? 'Due today' : 'Due back';
+  return `${label} ${date}`;
+};
+const loanSummary = (loan: YoursOpenAssetLoan): string => `${loanBorrowerWords(loan)} · ${loanDueWords(loan)}`;
 const continuityScopes = new WeakMap<object, string>(); let nextContinuityScope = 0;
 const YOURS_DESKTOP_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
 const YOURS_DESKTOP_EDITOR_MEDIA = `${YOURS_DESKTOP_MEDIA} and (min-height: 560px)`;
@@ -72,11 +109,24 @@ const PROPOSAL_PREVIEW_ID = 'recued-yours-proposal-preview';
 const DUE_PREVIEW_ID = 'recued-yours-due-preview';
 const OCCASION_PREVIEW_ID = 'recued-yours-occasion-preview';
 const EPISODE_PREVIEW_ID = 'recued-yours-episode-preview';
+const EPISODE_SETTINGS_HASH = '#yours/episodes/settings';
 const NO_EPISODES = 'Only episodes you record, correct, annotate or keep for a proposal or occasion are stored here.';
-const ENDED_PURSUITS = 'pursuits:ended';
+type AssetListView = { hash: string; revealFirstOn?: string };
 type SphereListView = { sphere: string; outlineTop?: number };
-type PursuitListView = SphereListView & { endedOpen: boolean };
-type PagedListView = SphereListView & { hash: string; episodeFrom?: number };
+type CompactListView = SphereListView & {
+  compactListScroll?: ListScrollPosition;
+  draft?: { id: string; values: readonly (readonly [string, string])[] };
+  reviewScroll?: ListScrollPosition;
+};
+type PursuitListView = CompactListView & { ended: boolean; compact: boolean; notice?: string };
+type DueListView = CompactListView & { reminderOpen?: boolean };
+type PagedListView = CompactListView & {
+  hash: string;
+  episodeFrom?: number;
+  episodeNotice?: string;
+  revealFirstEpisode?: boolean;
+  nextProposalView?: { hash: string; revealFirst: boolean };
+};
 type QueueWriteHandoff = { from?: string; selected?: string; order: readonly string[]; failed?: YoursCommandResult['failed']; moved?: boolean };
 type QueueWrite = { proposalGroup?: readonly string[]; savedFields?: readonly string[] };
 const QUEUE_ITEM = '[data-yours-proposal], [data-yours-occurrence]';
@@ -91,11 +141,29 @@ export interface YoursRouteOptions {
   segments?: readonly string[];
   read(input: YoursReadRequest): Promise<YoursSnapshot>;
   change(input: YoursCommand): Promise<YoursCommandResult>;
+  /** 2026-12-06 (D-342 §35) — a task for a pursuit, added and ticked done from its page (`work_entity.upsert`,
+   *  `work_entity.task.mark_done`). Absent: the page lists its tasks only. */
+  pursuitTasks?: {
+    add(input: { title: string; pursuit_id: string }): Promise<unknown>;
+    done(id: string): Promise<unknown>;
+  };
+  reviewAssetReplacement?(input: AssetReplacementReviewRequest): Promise<AssetReplacementReview>;
+  reviewServiceCorrection?(input: YoursAssetServiceCorrectionInput): Promise<YoursAssetServiceCorrectionReview>;
+  reviewLendingBlock?(input: YoursAssetLendingBlockReviewRequest): Promise<YoursAssetLendingBlockReview>;
+  reviewLendingPause?(input: YoursAssetLendingPauseReviewRequest): Promise<YoursAssetLendingPauseReview>;
+  reviewKitReservation?(input: YoursKitReservationReviewRequest): Promise<YoursKitReservationReview>;
+  reviewLoanTransfer?(input: YoursAssetLoanTransferReviewRequest): Promise<YoursAssetLoanTransferReview>;
+  serviceAppointmentChoices?(query: string): Promise<YoursServiceAppointmentChoices>;
+  readingHistory?: {
+    list(input: AssetReadingHistoryRequest): Promise<AssetReadingHistoryPage>;
+    review(input: AssetReadingCorrectionReviewRequest): Promise<AssetReadingCorrectionReview>;
+  };
   /** D-407 slice 4 — the calendars an event can be written to, for the occasions' calendar chosen once. Absent: the
    *  page offers no choice. */
-  calendarDestinations?(): Promise<import('@recued/contracts').CalendarEventDestinations>;
+  calendarDestinations?(): Promise<CalendarEventDestinations>;
   closeCommitment: DataCommitmentCloseCaller;
   contacts?(): Promise<ContactRecord[]>;
+  searchContacts?: DataContactListCaller;
   links?(id: string): Promise<Link[]>;
   timeline?(input: TimelineRequest): Promise<TimelineResponse>;
   /** D-336 slice D — the notes whose claim names this thing (`memory.claims`). */
@@ -140,8 +208,21 @@ type Editor = { type: 'asset'; asset?: Asset; proposal?: ProactiveProposal; corr
     /** D-404 slice B2 — the chat answer the form was opened from (`…/return/chat/<session>/<message>`): it
      *  offers "Back to chat", and saving returns there, where the answer's line says the thing is in Yours. */
     returnToChat?: ChatAnswerAddress }
+  | { type: 'lend'; asset: Asset; borrower?: RefPicker.RefPickerSelection | null; dueOn?: string;
+    attempt?: { id: string; signature: string } }
+  | { type: 'reservation'; asset: Asset; reservation?: YoursAssetReservation; borrower?: RefPicker.RefPickerSelection | null; expectedAssetCreatedAt?: number;
+    pickupOn: string; dueOn: string; attempt?: { id: string; signature: string } }
+  | { type: 'loan_due'; asset: Asset; loan: YoursAssetLoan; dueOn: string }
+  | { type: 'service_visit'; asset: Asset; today: string; canAttachReceipt: boolean; trackCosts: boolean;
+    visit?: YoursAssetServiceVisit & { revision: number };
+    attempt?: { id: string; signature: string } }
+  | { type: 'service_appointment'; asset: Asset; due: YoursServiceDue & { appointment_revision: string }; selection?: RefPicker.RefPickerSelection | null }
+  | { type: 'replace_asset'; asset: Asset; target?: string; loading?: boolean; review?: AssetReplacementReview;
+    moveIds?: Set<string>; attempt?: AssetReplacementRequest }
   /** D-342 — `pursuits` are what "Part of" offers; `part_of` starts a new pursuit under one. */
   | { type: 'pursuit'; asset?: Asset; pursuits: readonly Asset[]; part_of?: string; creation_key?: string }
+  /** 2026-12-11 (D-342 §53) — a pause started on a pursuit's page, from `today`, the owner's day its page reckons from. */
+  | { type: 'pursuit_pause'; asset: Asset; today: string; until?: string; reason?: string }
   | { type: 'rule'; asset: Asset; rule?: AssetRule; proposal?: ProactiveProposal; classPreset?: AssetClassPreset; classCreating?: boolean; classDirty?: boolean; classFocus?: EditorReturnFocus; initialField?: { group: 'dates' | 'readings' | 'observations'; field: string } }
   | { type: 'trip'; proposal: ProactiveProposal }
   | { type: 'relation'; proposal: ProactiveProposal }
@@ -164,16 +245,20 @@ type Editor = { type: 'asset'; asset?: Asset; proposal?: ProactiveProposal; corr
   | { type: 'date'; asset: Asset; field: string }
   | { type: 'fact'; asset: Asset; field?: string; group: 'attributes' | 'settings' }
   | { type: 'attribute_reading'; asset: Asset; attribute: string; request_id: string }
+  | { type: 'reading_history'; asset: Asset; field: string; page?: AssetReadingHistoryPage; before?: AssetReadingHistoryCursor;
+      review?: { target: AssetReadingTarget; result: AssetReadingCorrectionReview }; requestId?: string; loading?: boolean }
   | { type: 'context'; request: import('@recued/contracts').AssetFactContextRequest }
   | { type: 'writer'; asset: Asset; field?: string; recipe_id?: string }
   | { type: 'writer_setup'; asset: Asset; field?: string }
   | { type: 'evidence'; asset: Asset; group: 'readings' | 'observations'; field: string }
+  | { type: 'evidence_review'; asset: Asset; group: 'readings' | 'observations'; field: string; cited: AssetEvidence }
   | { type: 'document'; asset: Asset; file: Link; filename: string }
   | { type: 'parent'; asset: Asset }
   | { type: 'same_thing'; asset: Asset }
   | { type: 'class'; preset: AssetClassPreset; creating?: boolean }
   | { type: 'occasion'; occasion?: Occasion; proposal?: ProactiveProposal }
   | { type: 'occasion_rule'; occasion: Occasion; rule?: AssetRule; proposal?: ProactiveProposal }
+  | { type: 'occasion_calendar'; chosen: OccasionCalendarChoice | null; destinations?: CalendarEventDestinations['destinations'] }
   | { type: 'episode'; episode?: EpisodeInput; correction?: ProactiveProposal };
 type EditorReturnFocus = { key: string; asset_id: string; queueId?: string; scope?: string; menu?: string };
 /** D-339 slice 13 — what the owner has chosen and typed in "Ask with the numbers", kept on the editor so
@@ -248,6 +333,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   const dueContinuityKey = `${continuityKey}-due`;
   const occasionContinuityKey = `${continuityKey}-occasions`;
   const episodeContinuityKey = `${continuityKey}-episodes`;
+  const episodePageKey = (hash: string) => `${episodeContinuityKey}:${hash}`;
   const scrollHost = options.container;
   const workspaceRoster = () => root.querySelector<HTMLElement>('[data-yours-asset-roster], [data-yours-pursuit-roster], [data-yours-proposal-roster], [data-yours-due-roster], [data-yours-occasion-roster], [data-yours-episode-roster]');
   const queueRow = (id: string | undefined) => id === undefined ? undefined
@@ -261,8 +347,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   };
   const assetRow = (id: string | undefined) => id === undefined ? undefined
     : [...root.querySelectorAll<HTMLElement>('[data-yours-asset]')].find(row => row.dataset.yoursAsset === id);
-  const pursuitRow = (id: string | undefined) => id === undefined ? undefined
-    : [...root.querySelectorAll<HTMLElement>('[data-yours-pursuit]')].find(row => row.dataset.yoursPursuit === id);
+  const pursuitTrigger = (id: string | undefined) => id === undefined ? undefined
+    : [...root.querySelectorAll<HTMLButtonElement>('[data-yours-preview-pursuit]')].find(row => row.dataset.yoursPreviewPursuit === id);
   let restoreListPosition = true;
   let openedAsset: { id: string; kind: 'name' | 'open' } | undefined;
   let openedPursuitId: string | undefined;
@@ -282,7 +368,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   let openingTrigger: EditorReturnFocus | undefined;
   const openDisclosures = new Map<string, boolean>();
   let refreshContext: (() => Promise<void>) | undefined;
-  let layoutPursuitProgress: (() => void) | undefined;
+  let layoutPursuitOverview: (() => void) | undefined;
+  let pursuitTaskDraft: { owner: string; text: string } | undefined;
   let writerSetup: ReturnType<typeof mountAssetWriterSetup> | undefined; let writerBusy = false;
   let inputAddressFocused = false;
   let refreshingFocus: EditorReturnFocus | undefined;
@@ -296,25 +383,40 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   const selectedOccasion = segments[0] === 'occasions' && segments[1] === 'occasion' ? segments[2] : undefined;
   const selectedEpisode = segments[0] === 'episodes' && segments[1] === 'episode' ? segments[2] : undefined;
   const selectedTrace = segments[0] === 'episodes' && segments[1] === 'trace' ? segments[2] : undefined;
+  const episodeSettings = segments[0] === 'episodes' && segments[1] === 'settings';
   const classesView = segments[0] === 'classes' || segments[1] === 'classes';
   const assetList = tab === 'assets' && !selected && !classesView;
   const pursuitList = tab === 'pursuits';
   const proposalList = tab === 'proposals';
   const dueList = tab === 'occurrences';
   const occasionList = tab === 'occasions' && !selectedOccasion && !classesView;
-  const episodeList = tab === 'episodes' && !selectedEpisode && !selectedTrace && !classesView;
+  const episodeList = tab === 'episodes' && !selectedEpisode && !selectedTrace && !episodeSettings && !classesView;
   const queueList = proposalList || dueList || occasionList || episodeList;
-  const desktopMedia = assetList || pursuitList || queueList || desktopAssetDetail
+  const reviewWorkspace = pursuitList || queueList;
+  const desktopMedia = assetList || reviewWorkspace || desktopAssetDetail
     ? doc.defaultView?.matchMedia?.(desktopAssetDetail ? YOURS_DESKTOP_EDITOR_MEDIA : YOURS_DESKTOP_MEDIA) : undefined;
   const desktopQueue = () => queueList && !!desktopMedia?.matches;
+  const compactReview = () => reviewWorkspace && !desktopMedia?.matches;
   const queueCardSelector = episodeList ? '[data-yours-episode]' : occasionList ? '[data-yours-occasion]' : QUEUE_ITEM;
   const queueFilter = () => root.querySelector<HTMLElement>(proposalList ? '[name="proposal-kind"]' : '[name="sphere-filter"]');
-  const pagedQueueKey = proposalList ? proposalContinuityKey : occasionList ? occasionContinuityKey : episodeList ? episodeContinuityKey : undefined;
-  const pagedQueueHash = pagedQueueKey ? doc.defaultView?.location.hash : undefined;
-  const rememberedPagedQueue = pagedQueueKey && desktopQueue() ? readListContinuity<PagedListView>(doc, pagedQueueKey) : null;
-  const rememberedDue = dueList && desktopQueue() ? readListContinuity<SphereListView>(doc, dueContinuityKey) : null;
+  const pagedQueueHash = queueList ? doc.defaultView?.location.hash : undefined;
+  const pagedQueueKey = proposalList ? proposalContinuityKey : occasionList ? occasionContinuityKey
+    : episodeList && pagedQueueHash ? episodePageKey(pagedQueueHash) : undefined;
+  const rememberedPagedQueue = pagedQueueKey ? readListContinuity<PagedListView>(doc, pagedQueueKey) : null;
+  const returnedPagedQueue = rememberedPagedQueue?.filter?.hash === pagedQueueHash ? rememberedPagedQueue : null;
+  const continuedProposalView = proposalList && rememberedPagedQueue?.filter?.nextProposalView?.hash === pagedQueueHash
+    ? rememberedPagedQueue?.filter?.nextProposalView : undefined;
+  let nextProposalView: PagedListView['nextProposalView'];
+  let revealPagedProposal = continuedProposalView?.revealFirst === true;
+  let revealPagedEpisode = episodeList && returnedPagedQueue?.filter?.revealFirstEpisode === true;
+  const rememberedDue = dueList ? readListContinuity<DueListView>(doc, dueContinuityKey) : null;
   const rememberedPursuits = pursuitList ? readListContinuity<PursuitListView>(doc, pursuitContinuityKey) : null;
-  if (rememberedPursuits?.filter?.endedOpen) openDisclosures.set(ENDED_PURSUITS, true);
+  let showingEndedPursuits = rememberedPursuits?.filter?.ended ?? false;
+  const rememberedReview = returnedPagedQueue ?? rememberedDue ?? rememberedPursuits;
+  let compactListScroll = rememberedReview?.filter?.compactListScroll;
+  let lastReviewFocus = rememberedReview?.focusedId;
+  if (rememberedDue?.previewId && rememberedDue.filter?.reminderOpen)
+    openDisclosures.set(`due:${rememberedDue.previewId}:reminder`, true);
   let proposalKind: import('@recued/contracts').ProactiveProposalKind | '' = segments[1] === 'kind' && PROACTIVE_PROPOSAL_KINDS.includes(segments[2] as import('@recued/contracts').ProactiveProposalKind) ? segments[2] as import('@recued/contracts').ProactiveProposalKind : '';
   const pageAt = proposalKind ? 3 : 1;
   // D-405 slice 7 — `#yours/proposals/return/chat/<session>/<message>`: the first mailbox's Proposals (D-325's
@@ -325,25 +427,36 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   const pageNumber = (value: string | undefined) => { const number = Number(value); return Number.isSafeInteger(number) && number > 0 && Number.isSafeInteger((number - 1) * 50) ? number - 1 : 0; };
   let page = segments[pageAt] === 'page' ? pageNumber(segments[pageAt + 1]) : 0;
   const episodeListHash = (targetPage: number) => targetPage ? `#yours/episodes/page/${targetPage + 1}` : '#yours/episodes';
+  const proposalListHash = (targetPage = 0) => `#yours/proposals${proposalKind ? `/kind/${proposalKind}` : ''}${targetPage ? `/page/${targetPage + 1}` : ''}`;
   let assetFilter: YoursAssetFilter | '' = ''; let assetSphere: YoursAssetSphere | '' = ''; let search = '';
+  let lendingDates: YoursAssetReservationDates | undefined;
   if (segments[0] === 'assets' && !classesView) for (let at = 1; at + 1 < segments.length; at += 2) {
     const value = segments[at + 1]!;
-    if (segments[at] === 'filter' && (value === 'missing_facts' || value === 'overdue')) assetFilter = value;
+    if (segments[at] === 'filter' && Object.hasOwn(ASSET_FILTER_LABELS, value)) assetFilter = value as YoursAssetFilter;
     if (segments[at] === 'sphere' && (value === 'personal' || value === 'professional' || value === 'unsorted')) assetSphere = value;
     if (segments[at] === 'search') search = value;
+    if (segments[at] === 'lending') {
+      const [pickup_on, due_on, extra] = value.split('~');
+      if (extra === undefined && isAssetDate(pickup_on) && isAssetDate(due_on) && due_on >= pickup_on) lendingDates = { pickup_on, due_on };
+    }
     if (segments[at] === 'page') page = pageNumber(value);
   }
-  const assetListHash = (targetPage = 0, filter = assetFilter) => `#yours/assets${filter ? `/filter/${filter}` : ''}${assetSphere ? `/sphere/${assetSphere}` : ''}${search ? `/search/${encodeURIComponent(search)}` : ''}${targetPage ? `/page/${targetPage + 1}` : ''}`;
-  const rememberedAssetList = assetList ? readListContinuity<string>(doc, continuityKey) : null;
-  let previewId = (rememberedAssetList?.filter === assetListHash(page) ? rememberedAssetList.previewId
-    : rememberedPursuits?.previewId ?? rememberedPagedQueue?.previewId ?? rememberedDue?.previewId) ?? undefined;
+  if (lendingDates) assetFilter = '';
+  const assetListHash = (targetPage = 0, filter = assetFilter) => `#yours/assets${filter ? `/filter/${filter}` : ''}${assetSphere ? `/sphere/${assetSphere}` : ''}${search ? `/search/${encodeURIComponent(search)}` : ''}${lendingDates ? `/lending/${lendingDates.pickup_on}~${lendingDates.due_on}` : ''}${targetPage ? `/page/${targetPage + 1}` : ''}`;
+  const rememberedAssetList = assetList ? readListContinuity<AssetListView>(doc, continuityKey) : null;
+  let revealPagedAsset = rememberedAssetList?.filter?.revealFirstOn === assetListHash(page);
+  let pagingDestination: string | undefined;
+  let previewId = (rememberedAssetList?.filter?.hash === assetListHash(page) ? rememberedAssetList.previewId
+    : rememberedReview?.previewId) ?? undefined;
   let renderedAssetListHash: string | undefined;
   let renderedPursuitWorkspace = false;
   let renderedPagedQueue = false;
   let renderedDueWorkspace = false;
-  let allOccasions = false;
   let queueOrder: readonly string[] = [];
-  let queueDraft: { id: string; values: Map<string, string> } | undefined;
+  const restoredDraft = rememberedReview?.filter?.draft;
+  let queueDraft: { id: string; values: Map<string, string> } | undefined = restoredDraft
+    ? { id: restoredDraft.id, values: new Map(restoredDraft.values) } : undefined;
+  let queueRecordLink: { id: string; hash: string } | undefined;
   let queueErrorId: string | undefined;
   let queueConfirmation: QueueWriteHandoff | undefined;
   let workspacePosition: {
@@ -351,8 +464,15 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     page: ListScrollPosition;
     outlineTop?: number;
     preview?: { id: string; scroll: ListScrollPosition };
+    compactQueueReview?: boolean;
   } | undefined;
-  const assetFiltersApplied = (result: YoursSnapshot) => (!assetFilter || result.asset_filter?.kind === assetFilter) && (!assetSphere || result.asset_sphere === assetSphere);
+  const lendingSearchFor = (result: YoursSnapshot): YoursAssetLendingSearch | undefined => {
+    const lending = result.asset_lending_availability?.search;
+    return lending && lendingDates && lending.dates.pickup_on === lendingDates.pickup_on && lending.dates.due_on === lendingDates.due_on
+      ? lending : undefined;
+  };
+  const assetFiltersApplied = (result: YoursSnapshot) => (!assetFilter || result.asset_filter?.kind === assetFilter)
+    && (!assetSphere || result.asset_sphere === assetSphere) && (!lendingDates || !!lendingSearchFor(result));
   const navigateAssets = (targetPage = 0, replaceHistory = false) => {
     const hash = assetListHash(targetPage); const win = doc.defaultView;
     dirty = false; typing = false;
@@ -369,17 +489,25 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   let relationships: (MemoryClaimsResult & { more?: true }) | undefined; let relationshipsFailed = false;
   let editorReturnFocus: EditorReturnFocus | undefined;
   let disposed = false; let dirty = false; let typing = false; let busy = false; let loading = false; let generation = 0;
+  // Opening the selected item's record retains its draft in this connection's list continuity.
+  const retainsQueueDraft = () => queueRecordLink !== undefined && queueRecordLink.id === previewId
+    && queueRecordLink.id === queueDraft?.id && queueRecordLink.hash === doc.defaultView?.location.hash
+    && !busy && !queueConfirmation;
   let draftVersion = 0;
   let editorIntent = 0;
   let openingIntent = 0;
   root.addEventListener('input', () => { draftVersion++; });
-  let message = ''; let error = ''; let errorVersion = 0; let pending = Promise.resolve();
-  let openedRecorded = false; let sphereFilter = rememberedPursuits?.filter?.sphere ?? rememberedPagedQueue?.filter?.sphere ?? rememberedDue?.filter?.sphere ?? '';
+  let message = (episodeList ? returnedPagedQueue?.filter?.episodeNotice : rememberedPursuits?.filter?.notice) ?? '';
+  let error = ''; let errorVersion = 0; let pending = Promise.resolve();
+  let openedRecorded = false;
+  let sphereFilter = rememberedPursuits?.filter?.sphere
+    ?? (continuedProposalView ? rememberedPagedQueue : returnedPagedQueue)?.filter?.sphere
+    ?? rememberedDue?.filter?.sphere ?? '';
   const routeAbort = new AbortController();
   doc.addEventListener('pointerdown', event => {
     for (const menu of root.querySelectorAll<HTMLDetailsElement>('[data-yours-menu][open]')) if (!menu.contains(event.target as Node)) menu.open = false;
   }, { signal: routeAbort.signal });
-  const assetPickers: AssetPicker[] = [];
+  const referencePickers: RefPicker.RefPickerHandle[] = [];
   const navigationDisposers: Array<() => void> = [];
   const fileMetadata = new Map<string, Promise<FileAttachmentSelection>>();
   // Four metadata reads at a time; queued reads from a replaced snapshot never
@@ -399,10 +527,20 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     }
     return result;
   };
+  const refreshFileMetadata = (id: string) => {
+    fileMetadata.delete(id);
+    return readFileMetadata(id);
+  };
   const el = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, parent?: HTMLElement): HTMLElementTagNameMap[K] => {
     const node = doc.createElement(tag); if (text !== undefined) node.textContent = text; parent?.append(node); return node;
   };
   const link = (parent: HTMLElement, label: string, hash: string) => { const node = el('a', label, parent); node.href = hash; return node; };
+  const keepDraftOnRecordLink = (node: HTMLAnchorElement, id: string, hash: string) => {
+    node.addEventListener('click', event => {
+      if (!event.defaultPrevented && event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey)
+        queueRecordLink = { id, hash };
+    });
+  };
   const focusTarget = (node: HTMLElement | null | undefined): EditorReturnFocus | undefined => {
     if (!node || !root.contains(node) || !node.dataset.yoursFocus) return;
     const assetId = node.closest<HTMLElement>('[data-yours-asset]')?.dataset.yoursAsset
@@ -452,55 +590,35 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     if (!target) return;
     const action = focusAction(target);
     let more = action?.closest<HTMLDetailsElement>('details');
+    if (action?.tagName === 'SUMMARY' && action.parentElement === more) more = more?.parentElement?.closest<HTMLDetailsElement>('details');
     while (more) { more.open = true; more = more.parentElement?.closest<HTMLDetailsElement>('details'); }
     const asset = assetRow(target.asset_id);
-    const pursuit = pursuitList ? pursuitRow(target.asset_id) : undefined;
+    const pursuitTarget = pursuitList && target.asset_id ? (root.dataset.yoursQueueReview === 'true' && previewId === target.asset_id
+      ? root.querySelector<HTMLElement>('[data-yours-focus="queue-review-heading"]')
+      : pursuitTrigger(target.asset_id) ?? queueFilter()) : undefined;
     const menu = target.menu ? [...root.querySelectorAll<HTMLDetailsElement>('[data-yours-menu]')].find(node => node.dataset.yoursMenu === target.menu && !node.closest('[hidden]')) : undefined;
     const scope = target.scope ? [...root.querySelectorAll<HTMLElement>('[data-yours-focus-scope]')].find(node => node.dataset.yoursFocusScope === target.scope && !node.closest('[hidden]')) : undefined;
     const fallback = action ?? menu?.querySelector<HTMLElement>('summary') ?? asset?.querySelector<HTMLElement>('[data-yours-open-asset]')
       ?? scope?.querySelector<HTMLElement>('[data-yours-open-asset], [data-yours-comparison-reading]') ?? asset?.querySelector<HTMLElement>('[data-yours-preview-asset]')
-      ?? pursuit?.querySelector<HTMLElement>('[data-yours-preview-pursuit], [data-yours-asset-name]')
-      ?? (pursuitList && target.asset_id ? root.querySelector<HTMLElement>('[name="sphere-filter"]') : null)
-      ?? (desktopQueue() && target.queueId ? queueRow(target.queueId) ?? queueFilter() : null)
+      ?? pursuitTarget
+      ?? (queueList && target.queueId ? (root.dataset.yoursQueueReview === 'true' && previewId === target.queueId
+        ? root.querySelector<HTMLElement>('[data-yours-focus="queue-review-heading"]') : queueRow(target.queueId) ?? queueFilter()) : null)
       ?? (desktopMedia?.matches && target.asset_id ? root.querySelector<HTMLElement>('[name="search"]') : null)
       ?? scope?.querySelector<HTMLElement>('h2,h3') ?? root.querySelector<HTMLElement>('[data-yours-heading]');
     if (fallback?.matches('h2,h3')) fallback.tabIndex = -1;
     if (desktopMedia?.matches && !desktopAssetDetail) focusListTarget(fallback); else fallback?.focus();
   };
-  /** D-407 slice 4 (Q3) — the one calendar occasions put their events in: chosen once, a personal one, or none (every
-   *  occasion Recued only). A calendar that dropped an event's private marking says so: private occasions stay out. */
-  const occasionCalendarChoice = (parent: HTMLElement, chosen: OccasionCalendarChoice | null): void => {
-    const box = el('section', undefined, parent); box.setAttribute(YOURS_OCCASION_CALENDAR_ATTR, ''); box.className = 'yours-card';
-    el('h3', 'Your occasions\' calendar', box);
-    el('p', chosen ? `Occasions you tick In my calendar go in ${chosen.name}.`
-      : 'None chosen: every occasion stays in Recued only, with no entry in your phone\'s calendar.', box);
-    if (chosen?.keeps_private === false) el('p', `${chosen.name} did not keep an event private, so private occasions stay in Recued only.`, box);
-    if (!options.calendarDestinations) return;
-    const actions = yoursActions(box);
-    button(actions, chosen ? 'Change calendar' : 'Choose a calendar', async () => {
-      const found = await options.calendarDestinations!();
-      actions.replaceChildren();
-      const list = select(box, 'Calendar for occasions', 'occasion-calendar', [['', 'None: Recued only'],
-        ...found.destinations.map(row => [JSON.stringify([row.slug, row.calendar_id]), row.name] as [string, string])],
-        chosen ? JSON.stringify([chosen.slug, chosen.calendar_id]) : '');
-      el('p', 'Choose a personal calendar, not one other people can see.', box);
-      const done = yoursActions(box);
-      button(done, 'Save', () => write(() => {
-        const row = found.destinations.find(item => JSON.stringify([item.slug, item.calendar_id]) === list.value);
-        return options.change({ action: 'settings.update', occasion_calendar: row ? { slug: row.slug, calendar_id: row.calendar_id, name: row.name } : null });
-      }), 'occasion-calendar-save').className = 'yours-primary';
-    }, 'occasion-calendar-choose');
-  };
-  const write = async (action: () => Promise<YoursCommandResult>, keepEditor = false, pendingSave?: QueueWrite) => {
+  const write = async (action: () => Promise<YoursCommandResult>, keepEditor = false, pendingSave?: QueueWrite,
+    focusAfterWrite?: EditorReturnFocus) => {
     if (busy || disposed) return;
     const origin = editorReturnFocus ?? openingTrigger;
     const proposalGroup = pendingSave?.proposalGroup;
     if (queueConfirmation && (origin?.queueId || proposalGroup)) return;
     editorIntent++;
-    const pursuitAction = pursuitList && desktopMedia?.matches ? openingTrigger : undefined;
-    const queueAction = desktopQueue() ? origin : undefined;
-    const queueId = queueAction?.queueId;
-    const handoff: QueueWriteHandoff | undefined = desktopQueue() && (queueId || proposalGroup)
+    const pursuitAction = pursuitList ? openingTrigger : undefined;
+    const queueAction = queueList ? origin : undefined;
+    const queueId = queueAction?.queueId ?? (pursuitList && origin?.asset_id === previewId ? previewId : undefined);
+    const handoff: QueueWriteHandoff | undefined = queueList && (queueId || proposalGroup)
       ? { from: previewId ?? proposalGroup?.at(-1), selected: previewId, order: queueOrder } : undefined;
     // A read that started before this decision must not replace its disabled controls.
     if (handoff && loading) { generation++; loading = false; }
@@ -532,7 +650,10 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       if (createdAsset && doc.defaultView) { busy = false; doc.defaultView.location.hash = `#yours/asset/${encodeURIComponent(createdAsset)}`; return; }
       if (handoff) queueConfirmation = handoff;
       else busy = false;
-      await refresh(true);
+      await refresh(true, focusAfterWrite && (() => {
+        const active = doc.activeElement;
+        return !active || active === focus || active === doc.body ? focusAfterWrite : undefined;
+      }));
       if (!handoff?.moved) restoreEditorFocus(returnFocus);
     } catch (value) { if (!disposed) showError(value, queueId); }
     finally { busy = false; if (!disposed) {
@@ -545,6 +666,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     } }
   };
   const change = (input: YoursCommand, keep = false) => write(() => options.change(input), keep);
+  /** 2026-12-06 (D-342 §37) — how many History lines the open pursuit's page reads, once "Show earlier" asked for more. */
+  let pursuitHistoryLimit: { id: string; limit: number } | undefined;
   /** D-339 slice 21 — make or finish the Apple Health webhook. The form stays open with where it now stands, and with
    *  the token made, which it shows until it closes: the server never returns it. */
   const prepareAppleHealth = (value: Extract<Editor, { type: 'apple_health' }>) => write(async (): Promise<YoursCommandResult> => {
@@ -584,6 +707,9 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     if (parts.length && doc.defaultView?.confirm && !doc.defaultView.confirm(`${named} ${parts.length === 1 ? 'is part of it and ends' : 'are part of it and end'} with it. End ${asset.name}?`)) return;
     return change({ action: 'asset.update', id: asset.id, patch: { status: 'retired', attributes: { ended_as: ending } }, confirm_retirement: true });
   };
+  /** 2026-12-11 (D-342 §52; the owner: "yes do the pause lift") — a pause ended before its day: its no stays in History, and
+   *  from now the pursuit comes up as its How often says (the server holds the time to its own clock). */
+  const endPause = (asset: Asset) => change({ action: 'asset.update', id: asset.id, patch: { settings: { pause_lifted_at: Date.now() } } });
   /** Bringing one back clears its ending; its parts stay as they are. */
   const bringBack = (asset: Asset) => change({ action: 'asset.update', id: asset.id,
     patch: { status: 'active', ...(asset.attributes.ended_as != null ? { attributes: { ended_as: null } } : {}) } });
@@ -624,7 +750,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     editor = value; editorReturnFocus = origin; dirty = false; render();
     const control = value.type === 'fact' && value.field ? '[name=fact-value]' : value.type === 'reading' && value.field ? '[name=observation-value]'
       : value.type === 'condition' && value.field ? '[name=observation-state]' : 'form input:enabled,form select:enabled';
-    root.querySelector<HTMLElement>(value.type === 'context' ? '[data-yours-context-heading]' : value.type === 'writer_setup' ? '[data-yours-writer-setup] h2' : control)?.focus();
+    root.querySelector<HTMLElement>(value.type === 'context' ? '[data-yours-context-heading]' : value.type === 'writer_setup' ? '[data-yours-writer-setup] h2'
+      : value.type === 'evidence_review' || value.type === 'reading_history' ? '[data-yours-editor] h2' : control)?.focus();
   };
   const loadEditor = (read: () => Promise<Editor | undefined>) => async (origin: EditorReturnFocus) => {
     if (disposed) return;
@@ -640,7 +767,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     const current = () => !disposed && intent === editorIntent && draftAtStart === draftVersion;
     let value: Editor | undefined;
     try { value = await read(); if (current() && value) open(value, origin); }
-    catch (error) { if (current()) showError(error, desktopQueue() ? origin.queueId : undefined); }
+    catch (error) { if (current()) showError(error, queueList ? origin.queueId : undefined); }
     finally {
       if (openingIntent === intent) openingIntent = 0;
       if (control?.isConnected) { delete control.dataset.yoursOpening; setButtonLabel(control, title); control.disabled = busy; }
@@ -653,17 +780,20 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   };
   const placementFor = (ref: import('@recued/contracts').SituationRef) => snapshot?.sphere_placements.find(row => row.ref.collection === ref.collection && row.ref.id === ref.id);
   const matchesSphere = (ref: import('@recued/contracts').SituationRef) => !sphereFilter || (placementFor(ref)?.sphere ?? 'unsorted') === sphereFilter;
-  const leaveQueueItem = () => {
-    if (queueDraft && doc.defaultView?.confirm && !doc.defaultView.confirm('Discard these unsaved Yours changes?')) return false;
-    queueDraft = undefined; dirty = false; editorIntent++;
+  const leaveQueueItem = (keepDraft = false) => {
+    if (!keepDraft) {
+      if (queueDraft && doc.defaultView?.confirm && !doc.defaultView.confirm('Discard these unsaved Yours changes?')) return false;
+      queueDraft = undefined; dirty = false;
+    }
+    editorIntent++;
     if (queueErrorId && !queueConfirmation) setError('');
-    const why = root.querySelector<HTMLDetailsElement>('[data-yours-proposal-preview-pane] [data-yours-disclosure]');
-    if (why?.dataset.yoursDisclosure) openDisclosures.set(why.dataset.yoursDisclosure, why.open);
+    for (const disclosure of root.querySelectorAll<HTMLDetailsElement>(':is([data-yours-proposal-preview-pane],[data-yours-due-preview]) [data-yours-disclosure]'))
+      openDisclosures.set(disclosure.dataset.yoursDisclosure!, disclosure.open);
     return true;
   };
   const placementChip = (parent: HTMLElement, ref: import('@recued/contracts').SituationRef) => {
     const placement = placementFor(ref); const host = el('details', undefined, parent); host.dataset.yoursSphere = '';
-    el('summary', placement?.sphere === 'personal' ? 'Personal' : placement?.sphere === 'professional' ? 'Work' : 'Unsorted', host);
+    el('summary', sphereLabel(placement?.sphere), host);
     el('p', `Placement: ${placement?.reason ?? 'unknown'}`, host).className = 'yours-muted';
     el('p', 'Placement controls which AI contracts may read this record.', host);
     const choice = select(host, 'This record’s sphere', `sphere-${ref.collection}-${ref.id}`, [['', 'Use source placement'], ['personal', 'Personal'], ['professional', 'Work']], placement?.pinned ? placement.sphere : '');
@@ -719,16 +849,17 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       editorIntent++; const returnFocus = editorReturnFocus; editor = undefined; dirty = false; editorReturnFocus = undefined; render(); restoreEditorFocus(returnFocus); });
     return actions;
   };
-  const keepFocusAboveActions = (scope: HTMLElement, actions: HTMLElement) => {
+  const keepFocusAboveActions = (scope: HTMLElement, actions: HTMLElement, alwaysPinned = false) => {
     const view = doc.defaultView;
     const media = view?.matchMedia?.(YOURS_DESKTOP_EDITOR_MEDIA);
-    if (!view || !media) return;
+    if (!view) return;
+    const pinned = () => alwaysPinned || media?.matches === true;
     scope.addEventListener('focusin', event => {
       const control = event.target;
-      if (!(control instanceof view.HTMLElement) || actions.contains(control) || !media.matches) return;
+      if (!(control instanceof view.HTMLElement) || actions.hidden || actions.contains(control) || !pinned()) return;
       // Let the browser finish its focus scroll before checking the pinned footer.
       view.requestAnimationFrame(() => {
-        if (doc.activeElement !== control || !media.matches) return;
+        if (doc.activeElement !== control || !pinned()) return;
         const overlap = control.getBoundingClientRect().bottom + 8 - actions.getBoundingClientRect().top;
         if (overlap > 0) scrollHost.scrollTop += overlap;
       });
@@ -753,10 +884,583 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       assets: [...(snapshot?.assets ?? []), ...(snapshot?.related_assets ?? [])], classes: snapshot?.classes ?? [],
       read: options.read, ...(allowed ? { allowed } : {}), onInput: () => { typing = true; },
       onChange: selection => { dirty = true; onChange?.(selection); } });
-    assetPickers.push(picker); return picker;
+    referencePickers.push(picker); return picker;
   };
   const renderEditor = () => {
     const value = editor!;
+    if (value.type === 'reading_history') {
+      const calls = options.readingHistory;
+      if (!calls) return;
+      const subject = { asset_id: value.asset.id, field: value.field };
+      const reviewing = value.review;
+      const undoing = reviewing?.result.entry.correction !== undefined;
+      const current = () => !disposed && editor === value;
+      const focusHeading = () => root.querySelector<HTMLElement>('[data-yours-reading-history] h2')?.focus();
+      const readPage = (before?: AssetReadingHistoryCursor) =>
+        calls.list({ ...subject, ...(before && { before }) });
+      const load = async (read: () => Promise<void>) => {
+        if (!current() || busy || value.loading) return;
+        value.loading = true; setError(''); render();
+        let failure: unknown;
+        try { await read(); }
+        catch (cause) { failure = cause; }
+        finally { value.loading = false; }
+        if (!current()) return;
+        render(); focusHeading();
+        if (failure !== undefined) showError(failure);
+      };
+      const showPage = (before?: AssetReadingHistoryCursor) => load(async () => {
+        const page = await readPage(before);
+        if (!current()) return;
+        value.page = page; value.before = before;
+        value.review = undefined; value.requestId = undefined;
+      });
+      const review = (target: AssetReadingTarget) => load(async () => {
+        const result = await calls.review({ ...subject, target });
+        if (!current()) return;
+        value.review = { target, result }; value.requestId = undefined;
+      });
+      const node = form(`Reading history · ${assetObservationFieldName(value.field)}`, async () => {
+        if (!reviewing || value.loading || busy) return;
+        value.requestId ??= globalThis.crypto.randomUUID();
+        const request_id = value.requestId;
+        await write(async () => {
+          const result = await options.change({
+            action: 'asset.reading.correct', ...subject, target: reviewing.target,
+            review_revision: reviewing.result.revision, request_id,
+          });
+          if (!current()) return result;
+          value.review = undefined; value.requestId = undefined; value.page = undefined;
+          try { value.page = await readPage(value.before); }
+          catch { /* Refresh remains available after a saved correction. */ }
+          return result;
+        }, true);
+        if (current() && !value.review) focusHeading();
+      });
+      node.dataset.yoursReadingHistory = '';
+      const heading = node.querySelector('h2')!;
+      heading.tabIndex = -1; heading.dataset.yoursFocus = 'reading-history-heading';
+      node.setAttribute('aria-busy', String(value.loading === true));
+      if (value.loading) el('p', 'Loading reading history…', node).setAttribute('role', 'status');
+      const words = (reading: AssetReading | null) => reading
+        ? `${readingValueWords(reading.value, reading.unit)} · ${yoursDateTime(reading.as_of)}` : 'No current reading';
+      if (reviewing) {
+        const { entry, current_before, current_after } = reviewing.result;
+        el('h3', undoing ? 'Restore this reading' : 'Mark this reading incorrect', node);
+        el('p', words(entry.reading), node);
+        const effect = section(node, 'Current reading');
+        el('p', `Before · ${words(current_before)}`, effect);
+        el('p', `After · ${words(current_after)}`, effect);
+        el('p', undoing ? 'This reading will be included in trends and future rule checks.'
+          : 'Trends and future rule checks will skip this reading. Its evidence stays in history.', node);
+        renderEvidence(node, entry.reading.evidence);
+      } else if (value.page) {
+        el('p', `Current reading · ${words(value.page.current)}`, node);
+        const list = el('ul', undefined, node);
+        list.setAttribute('aria-label', 'Saved readings');
+        for (const row of value.page.entries) {
+          const item = el('li', undefined, list);
+          item.className = 'yours-section';
+          el('h3', words(row.reading), item);
+          if (row.correction) el('p', `Marked incorrect · ${yoursDateTime(row.correction.at)}`, item);
+          else if (row.current) el('p', 'Current', item);
+          if (row.source) renderAssetSource(item, row.source, `reading-history:${row.revision}`);
+          renderEvidence(item, row.reading.evidence);
+          if (value.page.can_correct) {
+            const target = row.correction ? { correction_id: row.correction.id } : { as_of: row.reading.as_of, revision: row.revision };
+            button(yoursActions(item), row.correction ? 'Undo correction' : 'Mark incorrect', () => review(target),
+              `reading-correction:${row.correction?.id ?? row.revision}`);
+          }
+        }
+        if (!value.page.entries.length) el('p', 'No readings here.', node);
+        const navigation = yoursActions(node);
+        if (value.before) button(navigation, 'Newest readings', () => showPage(), 'reading-history-newest');
+        const older = value.page.next_cursor;
+        if (older) button(navigation, 'Older readings', () => showPage(older), 'reading-history-older');
+      } else {
+        el('p', 'Reload history to see the saved readings.', node);
+        button(node, 'Reload history', () => showPage(value.before), 'reading-history-reload');
+      }
+      const actions = formActions(node, undoing ? 'Restore reading' : 'Confirm correction',
+        reviewing ? () => { void showPage(value.before); } : undefined, null);
+      const save = actions.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      const cancel = actions.querySelector<HTMLButtonElement>('button[type="button"]')!;
+      save.hidden = !reviewing;
+      save.disabled = !reviewing || value.loading === true;
+      setButtonLabel(cancel, reviewing ? 'Back to history' : 'Close');
+      if (value.loading) for (const action of node.querySelectorAll<HTMLButtonElement>('button')) {
+        if (action !== cancel || reviewing) action.disabled = true;
+      }
+      keepFocusAboveActions(node, actions);
+      return;
+    }
+    if (value.type === 'replace_asset') {
+      const review = value.review;
+      const node = form(`Replace ${review?.asset.name ?? value.asset.name}`, async () => {
+        if (disposed || busy || value.loading) return;
+        if (review) {
+          const moveIds = [...(value.moveIds ?? [])].sort();
+          value.attempt ??= { asset_id: review.asset.id, replacement_id: review.replacement.id, move_ids: moveIds,
+            expected_revision: review.revision, request_id: `replacement:${globalThis.crypto.randomUUID()}` };
+          const input = value.attempt;
+          let needsReview = false;
+          await write(async () => {
+            try { return await options.change({ ...input, action: 'asset.replace' }); }
+            catch (error) {
+              needsReview = classifyRpcError(error).code === 'resource_changed';
+              throw error;
+            }
+          });
+          if (needsReview && !disposed && editor === value) {
+            value.review = undefined; value.attempt = undefined; value.moveIds = undefined;
+            render();
+            root.querySelector<HTMLElement>('[data-yours-editor] [data-ref-picker-input]')?.focus();
+          }
+          return;
+        }
+        const replacement_id = picker?.read();
+        if (!replacement_id || !options.reviewAssetReplacement) return;
+        value.target = replacement_id;
+        value.loading = true; save.disabled = true; setButtonLabel(save, 'Reviewing…'); setError(''); paintStatus();
+        if (pickerHost) pickerHost.inert = true;
+        try {
+          const next = await options.reviewAssetReplacement({ asset_id: value.asset.id, replacement_id });
+          if (disposed || editor !== value || value.target !== replacement_id) return;
+          value.review = next; value.moveIds = new Set();
+        } catch (error) {
+          if (!disposed && editor === value) showError(error);
+        } finally {
+          value.loading = false;
+          if (!disposed && editor === value) {
+            render();
+            const selector = value.review ? '[data-yours-replacement-heading]' : '[data-yours-editor] [data-ref-picker-input]';
+            root.querySelector<HTMLElement>(selector)?.focus();
+          }
+        }
+      });
+      let picker: AssetPicker | undefined;
+      let pickerHost: HTMLElement | null = null;
+      if (!review) {
+        picker = assetPicker(node, 'replacement', 'Replacement asset', value.target,
+          candidate => candidate.id !== value.asset.id && isAssetReplacementCandidate(candidate),
+          selection => { value.target = selection?.id; save.disabled = value.loading === true || !selection; });
+        pickerHost = node.querySelector<HTMLElement>('[data-yours-asset-picker]');
+        if (pickerHost) pickerHost.inert = value.loading === true;
+      } else {
+        const heading = el('h3', `Replacement is ${review.replacement.name}`, node);
+        heading.tabIndex = -1; heading.dataset.yoursReplacementHeading = '';
+        button(node, 'Choose a different asset', () => {
+          value.review = undefined; value.moveIds = undefined; value.attempt = undefined;
+          render(); root.querySelector<HTMLElement>('[data-yours-editor] [data-ref-picker-input]')?.focus();
+        }, 'choose-replacement');
+        const moves = value.moveIds ??= new Set();
+        const optionsToMove = review.links.filter(row => row.can_move);
+        const impact = el('section', undefined, node);
+        impact.setAttribute('aria-label', 'Retirement effects');
+        const paintImpact = () => {
+          impact.replaceChildren();
+          const remaining = review.links.filter(row => !moves.has(row.item.id));
+          el('h3', 'Will retire', impact);
+          const retired = el('ul', undefined, impact);
+          for (const item of [review.asset, ...remaining.flatMap(row => row.retire)]) el('li', item.name, retired);
+          const contracts = remaining.flatMap(row => row.cancel_or_transfer);
+          if (contracts.length) {
+            el('h3', 'Will get a cancel-or-transfer task', impact);
+            const tasks = el('ul', undefined, impact);
+            for (const item of contracts) el('li', item.name, tasks);
+          }
+        };
+        if (optionsToMove.length) {
+          const fields = el('fieldset', undefined, node);
+          impact.before(fields);
+          el('legend', 'Linked items to move', fields);
+          el('p', 'Each selected item moves with its own linked items.', fields);
+          for (const { item } of optionsToMove) {
+            const input = checked(fields, `Move ${item.name}`, `replacement-item-${item.id}`, moves.has(item.id));
+            input.addEventListener('change', () => {
+              if (input.checked) moves.add(item.id); else moves.delete(item.id);
+              value.attempt = undefined; dirty = true; paintImpact();
+            });
+          }
+        }
+        paintImpact();
+      }
+      const actions = formActions(node, review ? 'Replace asset' : value.loading ? 'Reviewing…' : 'Review replacement', undefined, null);
+      const save = actions.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      save.disabled = value.loading === true || (!review && !value.target);
+      keepFocusAboveActions(node, actions);
+      return;
+    }
+    if (value.type === 'service_visit') {
+      const visit = value.visit;
+      const mileage = value.asset.rules.flatMap(rule => rule.enabled && rule.when.kind === 'interval' && rule.when.mileage
+        ? [rule.when.mileage] : [])[0];
+      const savedCost = visit?.cost && formatMinorAmount(visit.cost.amount_minor, visit.cost.currency);
+      const decimalMark = new Intl.NumberFormat(undefined, { numberingSystem: 'latn' }).formatToParts(1.1)
+        .find(part => part.type === 'decimal')?.value ?? '.';
+      let review: YoursAssetServiceCorrectionReview | undefined;
+      let reviewing = false;
+      let receipt: FileAttachmentSelection | undefined;
+      const node = form(visit ? `Correct service for ${value.asset.name}` : `Log service for ${value.asset.name}`, async () => {
+        if (reviewing || busy) return;
+        const work_performed = work.value.trim();
+        if (!work_performed) yoursFieldError(work, 'Enter the work performed.');
+        const serviced_on = date.value;
+        const odometerText = odometerValue?.value.trim();
+        const unit = odometerUnit?.value;
+        let odometer: AssetOdometer | null = null;
+        if (odometerValue && odometerText) {
+          const reading = { value: Number(odometerText), unit };
+          if (!isAssetOdometer(reading)) yoursFieldError(odometerValue, 'Enter an actual odometer reading in miles or kilometers.');
+          odometer = reading;
+        }
+        const amountText = costAmount?.value.trim();
+        const currencyText = costCurrency?.value;
+        let cost: YoursAssetServiceCost | null = null;
+        if (costAmount && costCurrency && amountText) {
+          const currency = asCurrencyCode(currencyText);
+          if (!currency) yoursFieldError(costCurrency, 'Enter a three-letter currency code, such as USD.');
+          const minor = decimalMark !== '.' && amountText.includes('.') ? undefined
+            : toMinorUnits(amountText.replace(decimalMark, '.').replace(/^\./u, '0.'), 'major', currency);
+          if (minor === undefined || minor < 0n || String(minor).length > YOURS_SERVICE_COST_MAX_MINOR_DIGITS) {
+            yoursFieldError(costAmount, 'Enter a non-negative amount with the decimal places used by this currency and omit thousands separators.');
+          }
+          cost = { amount_minor: String(minor), currency };
+        }
+        const selection = receipt ? { file_id: receipt.file_id, selection_revision: receipt.selection_revision } : undefined;
+        const signature = JSON.stringify([serviced_on, work_performed, selection, cost, odometer]);
+        if (value.attempt?.signature !== signature) value.attempt = { id: `service:${globalThis.crypto.randomUUID()}`, signature };
+        if (visit && options.reviewServiceCorrection) {
+          const input: YoursAssetServiceCorrectionInput = { asset_id: value.asset.id, visit_id: visit.id,
+            expected_revision: visit.revision, request_id: value.attempt.id, serviced_on, work_performed,
+            ...(value.trackCosts ? { cost } : {}), ...(odometerValue ? { odometer } : {}) };
+          if (review) {
+            await change({ action: 'asset.service.correct', ...input, review_revision: review.revision });
+            if (node.isConnected && editor === value) reviewAgain.hidden = false;
+            return;
+          }
+          reviewing = true; submit.disabled = true;
+          setButtonLabel(submit, 'Reviewing…');
+          try {
+            const result = await options.reviewServiceCorrection(input);
+            if (!node.isConnected || editor !== value || date.value !== serviced_on || work.value.trim() !== work_performed
+              || costAmount?.value.trim() !== amountText || costCurrency?.value !== currencyText
+              || odometerValue?.value.trim() !== odometerText || odometerUnit?.value !== unit) return;
+            review = result;
+            preview.hidden = false;
+            for (const item of result.due_dates) {
+              const before = item.before ? yoursCalendarDate(item.before) : 'No date';
+              const after = item.after ? yoursCalendarDate(item.after) : 'No date';
+              el('p', `${item.title} · ${before} → ${after}`, preview);
+            }
+            if (result.cost_change) {
+              const { before, after } = result.cost_change;
+              const beforeText = before ? formatMinorAmount(before.amount_minor, before.currency) : 'No cost recorded';
+              const afterText = after ? formatMinorAmount(after.amount_minor, after.currency) : 'No cost recorded';
+              el('p', `Service cost · ${beforeText} → ${afterText}`, preview);
+            }
+            for (const item of result.mileage_targets ?? []) {
+              const before = item.before !== null ? `${formatOdometer(item.before)} ${item.unit}` : 'No target';
+              const after = item.after !== null ? `${formatOdometer(item.after)} ${item.unit}` : 'No target';
+              el('p', `${item.title} mileage target · ${before} → ${after}`, preview);
+            }
+            if (!result.due_dates.length && !result.cost_change && !result.mileage_targets?.length) el('p', 'Save this correction to service history.', preview);
+            if (doc.activeElement === doc.body || node.contains(doc.activeElement)) reviewHeading.focus({ preventScroll: true });
+          } finally {
+            reviewing = false;
+            if (node.isConnected && editor === value) {
+              submit.disabled = false;
+              setButtonLabel(submit, review ? 'Save correction' : 'Review correction', review ? 'save' : undefined);
+            }
+          }
+          return;
+        }
+        await change({ action: 'asset.service.log', asset_id: value.asset.id, request_id: value.attempt.id, serviced_on,
+          work_performed, ...(selection ? { receipt: selection } : {}), ...(cost ? { cost } : {}), ...(odometer ? { odometer } : {}) });
+      });
+      const date = label(node, 'Service date', 'service-date', visit?.serviced_on ?? value.today, 'date');
+      date.required = true;
+      date.max = value.today;
+      const work = el('textarea', undefined, el('label', 'Work performed', node));
+      work.name = 'service-work'; work.dataset.yoursFocus = 'service-work'; work.rows = 4;
+      work.required = true; work.maxLength = 2000;
+      work.value = visit?.work_performed ?? '';
+      const vehicle = value.asset.class_id === 'vehicle';
+      const odometerValue = vehicle ? label(node, 'Odometer at service', 'service-odometer',
+        visit?.odometer ? String(visit.odometer.value) : '', 'number') : undefined;
+      const odometerUnit = vehicle ? el('select', undefined, el('label', 'Odometer unit', node)) : undefined;
+      if (odometerValue && odometerUnit) {
+        odometerValue.min = '0';
+        odometerValue.step = 'any';
+        const updateRequired = () => { odometerValue.required = !visit && !!mileage && date.value > (value.asset.dates.last_serviced_on ?? ''); };
+        updateRequired();
+        date.addEventListener('input', updateRequired);
+        odometerUnit.name = 'service-odometer-unit';
+        odometerUnit.dataset.yoursFocus = 'service-odometer-unit';
+        el('option', 'Miles', odometerUnit).value = 'mi';
+        el('option', 'Kilometers', odometerUnit).value = 'km';
+        odometerUnit.value = visit?.odometer?.unit ?? mileage?.unit ?? assetOdometerUnit(value.asset.readings.odometer?.unit) ?? 'mi';
+      }
+      const costAmount = value.trackCosts
+        ? label(node, 'Service cost (optional)', 'service-cost', savedCost?.split(' ')[0]?.replace('.', decimalMark)) : undefined;
+      const costCurrency = value.trackCosts
+        ? label(node, 'Currency code', 'service-currency', visit?.cost?.currency) : undefined;
+      if (costAmount && costCurrency) {
+        costAmount.inputMode = 'decimal';
+        costAmount.maxLength = YOURS_SERVICE_COST_MAX_MINOR_DIGITS + 1;
+        costCurrency.maxLength = 3;
+        costCurrency.placeholder = 'USD';
+        costCurrency.autocapitalize = 'characters';
+        costCurrency.spellcheck = false;
+      }
+      const files = options.files;
+      if (visit?.receipt) el('p', `Receipt · ${visit.receipt.filename}`, node);
+      if (!visit && files && value.canAttachReceipt) {
+        const receiptName = el('p', undefined, node);
+        receiptName.setAttribute('role', 'status'); receiptName.hidden = true;
+        const actions = yoursActions(node);
+        const choose = button(actions, 'Choose receipt from Files', async () => {
+          choose.focus({ preventScroll: true });
+          const selected = await openExistingFilePicker(doc, files.list, [], routeAbort.signal,
+            undefined, files, { single: true, title: 'Choose a service receipt' });
+          if (!node.isConnected || !selected?.[0]) return;
+          receipt = selected[0]; dirty = true;
+          receiptName.textContent = receipt.filename; receiptName.hidden = false; remove.hidden = false;
+        }, 'service-receipt');
+        const remove = button(actions, 'Remove receipt', () => {
+          receipt = undefined; dirty = true;
+          receiptName.hidden = true; remove.hidden = true; choose.focus();
+        }, 'remove-service-receipt');
+        remove.hidden = true;
+      }
+      const preview = el('section', undefined, node);
+      const reviewHeading = el('h3', 'Review service correction', preview); reviewHeading.tabIndex = -1;
+      preview.hidden = true;
+      const reviewAgain = button(node, 'Review again', () => { clearReview(); node.requestSubmit(); });
+      reviewAgain.hidden = true;
+      const actions = formActions(node, visit ? 'Review correction' : 'Save service', undefined, visit ? null : 'save');
+      const submit = actions.querySelector<HTMLButtonElement>('button[type=submit]')!;
+      const clearReview = () => {
+        review = undefined; preview.hidden = true; preview.replaceChildren(reviewHeading); reviewAgain.hidden = true;
+        setButtonLabel(submit, 'Review correction');
+      };
+      if (visit) {
+        const invalidate = () => { dirty = true; clearReview(); };
+        node.addEventListener('input', invalidate);
+        odometerUnit?.addEventListener('change', invalidate);
+      }
+      keepFocusAboveActions(node, actions);
+      return;
+    }
+    if (value.type === 'service_appointment') {
+      const { asset, due } = value;
+      const search = options.serviceAppointmentChoices;
+      if (!search) return;
+      const save = (event: YoursServiceAppointmentRef | null) => change({ action: 'asset.service.appointment.set',
+        asset_id: asset.id, rule_id: due.rule_id, expected_revision: due.appointment_revision, event });
+      const node = form(due.appointment ? 'Change service appointment' : 'Link a service appointment', async () => {
+        const choice = picker.getValue();
+        if (!choice || picker.getQuery() !== choice.label) yoursFieldError(input, 'Choose an event from the Calendar results.');
+        await save(JSON.parse(choice.id) as YoursServiceAppointmentRef);
+      });
+      el('p', `${due.title} · ${asset.name} · Due ${yoursCalendarDate(due.due_on)}`, node);
+      ensureYoursPickerStyles(doc);
+      const config = { pickerId: 'yours-service-appointment', ariaLabel: 'Find a Calendar event',
+        placeholder: 'Search Calendar events…', emptyText: 'No matching one-time events.',
+        truncatedText: 'More events may match. Try a more specific search.' };
+      const caption = el('label', config.ariaLabel, node);
+      caption.htmlFor = `${config.pickerId}-input`;
+      const host = el('div', undefined, node);
+      const initial = value.selection ?? null;
+      host.innerHTML = RefPicker.renderRefPicker(RefPicker.initialRefPickerState(initial), config);
+      const input = host.querySelector<HTMLInputElement>('[data-ref-picker-input]')!;
+      input.id = caption.htmlFor;
+      input.dataset.yoursFocus = config.pickerId;
+      input.maxLength = 256;
+      const picker = RefPicker.wireRefPicker(host, { config, initialValue: initial, minChars: 0,
+        search: async query => {
+          const found = await search(query);
+          return { options: found.events.map(event => ({ id: JSON.stringify(event.ref), label: event.title,
+            sublabel: `${serviceAppointmentDate(event)} · ${event.calendar_name}` })),
+            truncated: found.more, ...(!query.trim() ? { emptyText: 'No upcoming one-time events. Search Calendar for other dates.' } : {}),
+            ...(found.unavailable_sources?.length ? { retryableError: 'Some calendars are unavailable. Retry to check them again.' } : {}) };
+        },
+        onChange: selection => { value.selection = selection; dirty = true; },
+      });
+      referencePickers.push(picker);
+      navigationDisposers.push(keepInlinePickerActionsInPlace(node, host));
+      const actions = formActions(node, 'Link appointment');
+      if (due.appointment) button(actions, 'Unlink appointment', () => save(null));
+      keepFocusAboveActions(node, actions);
+      return;
+    }
+    if (value.type === 'lend' || value.type === 'reservation') {
+      const reserving = value.type === 'reservation';
+      const reviewKit = reserving && !value.reservation ? options.reviewKitReservation : undefined;
+      let includeParts: HTMLInputElement | undefined;
+      let kitReview: YoursKitReservationReview | undefined;
+      let reviewBlocked = false;
+      let reviewGeneration = 0;
+      let reviewing = false;
+      const title = reserving ? value.reservation ? 'Change reservation' : `Reserve ${value.asset.name}` : `Lend ${value.asset.name}`;
+      const node = form(title, async () => {
+        const borrower = picker.getValue();
+        if (!borrower || picker.getQuery() !== borrower.label) yoursFieldError(input, 'Choose a saved contact from the matches.');
+        const details = { id: value.asset.id, borrower_id: borrower.id };
+        if (reserving && value.reservation) {
+          await change({ action: 'asset.reservation.edit', ...details, reservation_id: value.reservation.id,
+            expected_revision: value.reservation.revision, pickup_on: value.pickupOn, due_on: dueBack.value });
+          return;
+        }
+        if (includeParts?.checked && (!kitReview || reviewBlocked)) return reviewParts();
+        const revision = includeParts?.checked ? kitReview?.revision : undefined;
+        const signature = JSON.stringify([borrower.id, reserving ? value.pickupOn : null, dueBack.value, revision]);
+        if (value.attempt?.signature !== signature)
+          value.attempt = { id: `${reserving ? 'reserve' : 'loan'}:${globalThis.crypto.randomUUID()}`, signature };
+        const request_id = value.attempt.id;
+        const command: YoursCommand = reserving
+          ? { action: 'asset.reserve', ...details, pickup_on: value.pickupOn, due_on: dueBack.value, request_id,
+              ...(revision ? { kit_review_revision: revision } : {}),
+              ...(value.expectedAssetCreatedAt !== undefined ? { expected_asset_created_at: value.expectedAssetCreatedAt } : {}) }
+          : { action: 'asset.lend', ...details, request_id, ...(dueBack.value ? { due_on: dueBack.value } : {}) };
+        if (!revision) return change(command);
+        let needsReview = false;
+        await write(async () => {
+          try { return await options.change(command); }
+          catch (cause) {
+            needsReview = classifyRpcError(cause).code === 'resource_changed';
+            throw cause;
+          }
+        });
+        if (needsReview && active()) resetReview();
+      });
+      ensureYoursPickerStyles(doc);
+      const config = { pickerId: 'yours-borrower', ariaLabel: 'Borrower', placeholder: 'Search contacts by name or email…',
+        emptyText: 'No matching contacts.', truncatedText: 'More contacts match. Enter a more specific name or email.' };
+      const caption = el('label', 'Borrower', node);
+      caption.htmlFor = config.pickerId + '-input';
+      const host = el('div', undefined, node);
+      const initial = value.borrower ?? null;
+      host.innerHTML = RefPicker.renderRefPicker(RefPicker.initialRefPickerState(initial), config);
+      const input = host.querySelector<HTMLInputElement>('[data-ref-picker-input]')!;
+      input.id = caption.htmlFor;
+      input.dataset.yoursFocus = config.pickerId;
+      const toOption = (contact: ContactRecord) => ({ ...contactRefOption(contact), id: contact.contact_id ?? contact.email });
+      const picker = RefPicker.wireRefPicker(host, { config, initialValue: initial, search: query => {
+        if (options.searchContacts) return searchContactReferences(options.searchContacts, query, toOption);
+        const term = query.trim().toLowerCase();
+        return Promise.resolve(contacts.filter(contact => !contact.merged_into
+          && [contact.name, contact.email].some(field => field?.toLowerCase().includes(term))).map(toOption));
+      }, onChange: borrower => { value.borrower = borrower; dirty = true; } });
+      referencePickers.push(picker);
+      const pickup = reserving ? label(node, 'Pickup date', 'reservation-pickup-on', value.pickupOn, 'date') : undefined;
+      const dueBack = label(node, reserving ? 'Return date' : 'Due back (optional)', 'loan-due-on', value.dueOn ?? '', 'date');
+      if (pickup && value.type === 'reservation') {
+        dueBack.min = pickup.value;
+        dueBack.required = pickup.required = true;
+        pickup.addEventListener('input', () => { value.pickupOn = pickup.value; dueBack.min = pickup.value; });
+      }
+      dueBack.addEventListener('input', () => { value.dueOn = dueBack.value; });
+      const booked = reserving ? value.reservation?.included_parts : undefined;
+      if (booked?.length) el('p', `Includes ${booked.map(part => part.name).join(', ')}`, node);
+      const kitOptions = reviewKit ? el('div', undefined, node) : undefined;
+      if (kitOptions) {
+        kitOptions.hidden = true;
+        includeParts = checked(kitOptions, 'Include kit parts', 'include-kit-parts', false);
+      }
+      const preview = kitOptions ? el('section', undefined, kitOptions) : undefined;
+      if (preview) preview.hidden = true;
+      const actions = formActions(node, reserving ? value.reservation ? 'Save reservation' : 'Reserve asset'
+        : value.asset.status === 'lent' ? 'Record loan' : 'Lend');
+      const submit = actions.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      const active = () => !disposed && editor === value && node.isConnected;
+      const paintReviewAction = () => {
+        const title = reviewing ? 'Reviewing kit…' : kitReview ? reviewBlocked ? 'Review kit again' : 'Reserve kit' : 'Review kit';
+        setButtonLabel(submit, includeParts?.checked ? title : 'Reserve asset', includeParts?.checked && (!kitReview || reviewBlocked) ? undefined : 'save');
+        submit.disabled = busy || reviewing;
+      };
+      const resetReview = () => {
+        reviewGeneration++;
+        reviewing = false;
+        kitReview = undefined;
+        reviewBlocked = false;
+        if (preview) { preview.hidden = true; preview.replaceChildren(); }
+        paintReviewAction();
+      };
+      const reviewParts = async () => {
+        if (!reviewKit || !pickup || !preview || reviewing || busy || !active()) return;
+        if (!node.reportValidity()) return;
+        const generation = ++reviewGeneration;
+        reviewing = true;
+        paintReviewAction();
+        try {
+          const review = await reviewKit({ asset_id: value.asset.id, asset_created_at: value.asset.created_at,
+            pickup_on: pickup.value, due_on: dueBack.value });
+          if (!active() || generation !== reviewGeneration) return;
+          kitReview = review;
+          reviewBlocked = review.kit.status === 'blocked' || review.parts.some(part => part.availability.status === 'blocked');
+          preview.replaceChildren();
+          preview.hidden = false;
+          const heading = el('h3', 'Kit parts', preview);
+          heading.tabIndex = -1;
+          if (review.kit.status === 'blocked') el('p', review.kit.reason, preview).className = 'yours-notice';
+          const list = el('ul', undefined, preview);
+          for (const part of review.parts) {
+            const availability = part.availability;
+            el('li', `${part.name} · ${availability.status === 'blocked' ? availability.reason : assetAvailabilityWords(availability)}`, list);
+          }
+          heading.focus();
+        } catch (cause) {
+          if (active() && generation === reviewGeneration) throw cause;
+        } finally {
+          if (active() && generation === reviewGeneration) {
+            reviewing = false;
+            paintReviewAction();
+          }
+        }
+      };
+      if (kitOptions) {
+        includeParts?.addEventListener('input', resetReview);
+        pickup?.addEventListener('input', resetReview);
+        dueBack.addEventListener('input', resetReview);
+        const enableFor = (loans: YoursSnapshot['asset_loans']) => {
+          if (active() && loans?.asset_id === value.asset.id && loans.reservations?.can_include_parts) kitOptions.hidden = false;
+        };
+        if (snapshot?.asset_loans?.asset_id === value.asset.id) enableFor(snapshot.asset_loans);
+        else void options.read({ asset_id: value.asset.id, mark_shown: false }).then(result => enableFor(result.asset_loans), () => {});
+      }
+      keepFocusAboveActions(node, actions);
+      return;
+    }
+    if (value.type === 'loan_due') {
+      const node = form('Change return date', async () => {
+        await change({ action: 'asset.change_return_date', id: value.asset.id, loan_id: value.loan.id,
+          expected_due_on: value.loan.due_on, due_on: dueBack.value || null });
+      });
+      el('p', value.asset.name, node);
+      const dueBack = label(node, 'Due back (optional)', 'loan-due-on', value.dueOn, 'date');
+      dueBack.addEventListener('input', () => { value.dueOn = dueBack.value; });
+      keepFocusAboveActions(node, formActions(node, 'Save return date'));
+      return;
+    }
+    // 2026-12-11 (D-342 §53; the owner: "yes go ahead with 1") — a pause started here: the no until a day the chat records,
+    //   on today's record. The day is the first it may come up again, after today and within a year, as the server holds it.
+    if (value.type === 'pursuit_pause') {
+      const node = form(`Pause ${value.asset.name}`, async () => {
+        const reason = why.value.trim();
+        await change({ action: 'pursuit.pause', id: value.asset.id, until: until.value, ...(reason ? { reason } : {}) });
+      });
+      el('p', 'It comes up again on the day you pick. Until then nothing suggests it and the evening does not ask about it. Its History keeps the pause.', node);
+      const until = label(node, 'Paused until', 'pause-until', value.until ?? '', 'date');
+      until.required = true;
+      until.min = shiftAssetDate(value.today, { amount: 1, unit: 'days' });
+      until.max = shiftAssetDate(value.today, { amount: 12, unit: 'months' });
+      until.addEventListener('input', () => { value.until = until.value; });
+      const why = label(node, 'Why (optional)', 'pause-reason', value.reason ?? '');
+      why.addEventListener('input', () => { value.reason = why.value; });
+      keepFocusAboveActions(node, formActions(node, 'Pause', undefined, null));
+      return;
+    }
     if (value.type === 'writer_setup') {
       if (!options.writerSetup) { el('p', 'Automatic source setup is unavailable.', content); return; }
       const host = el('section', undefined, content); host.className = 'yours-editor';
@@ -771,10 +1475,34 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     if (value.type === 'evidence') {
       let evidence: ReturnType<typeof mountAssetEvidenceEditor>;
       const node = form(`Add evidence · ${assetObservationFieldName(value.field)}`, async () => { await change(evidence.read()); });
-      evidence = mountAssetEvidenceEditor(node, value.asset, value.group, value.field, files, () => { dirty = true; }, options.files ? (id, retry) => {
-        if (retry) fileMetadata.delete(id); return readFileMetadata(id);
-      } : undefined, () => !disposed && editor === value && node.isConnected);
+      evidence = mountAssetEvidenceEditor(node, value.asset, value.group, value.field, files, () => { dirty = true; },
+        options.files ? refreshFileMetadata : undefined, () => !disposed && editor === value && node.isConnected);
       formActions(node, 'Add evidence'); return;
+    }
+    if (value.type === 'evidence_review') {
+      const fileCallers = options.files;
+      if (!fileCallers) return;
+      let review: ReturnType<typeof mountAssetEvidenceReview>;
+      const node = form('Review document evidence', async () => {
+        const confirmation = review.read();
+        if (confirmation) await change(confirmation);
+      });
+      node.querySelector('h2')!.tabIndex = -1;
+      const observed = value.asset[value.group][value.field];
+      if (observed) {
+        const fact = 'value' in observed ? readingValueWords(observed.value, observed.unit)
+          : `${assetConditionHolds(observed, Date.now()) ? 'Present' : observed.active ? 'Ended' : 'Clear'} · ${observed.certainty}`;
+        el('p', `${value.asset.name} · ${assetObservationFieldName(value.field)} · ${fact}`, node);
+        el('small', `Observed ${yoursDateTime(observed.as_of)}`, node).className = 'yours-muted';
+      }
+      const body = el('div', undefined, node);
+      const actions = formActions(node, 'Confirm current version', undefined, null);
+      const submit = actions.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      review = mountAssetEvidenceReview(body, { ...value, links: files, submit, readMetadata: refreshFileMetadata,
+        preview: target => openFilePreview(doc, target, fileCallers, routeAbort.signal),
+        isCurrent: () => !disposed && editor === value && node.isConnected });
+      keepFocusAboveActions(node, actions);
+      return;
     }
     if (value.type === 'writer') {
       let writer: ReturnType<typeof mountAssetWriterEditor>;
@@ -937,8 +1665,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         request: trends.length > 0 ? 'explain' : 'diet', other: '',
         birth: birthHeld,
         height: heightOnBody?.unit === 'cm' ? String(heightOnBody.value) : '', weight: '', gender: genderOnBody,
-        include: { age: true, height: !staleOf('height'), weight: !staleOf('weight'), bmi: !staleOf('weight'), gender: true,
-          ...Object.fromEntries(BODY_MEASURE_FIELDS.map(field => [field, !staleOf(field)])), goals: true, ranges: !ranges.some(range => range.due) } as Record<BodyChatAbout, boolean>,
+        include: bodyNumbersDefaults(staleness, ranges),
         fields: trends.map(trend => trend.field), days: 7, lenses: true, message: '', edited: false,
         source: lastSource !== undefined && sources.some(source => source.id === lastSource) ? lastSource : sources[0]?.id,
         conversation: 'body',
@@ -1300,7 +2027,9 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         message = 'No changes to save.'; render(); restoreEditorFocus(target);
       });
       const parentName = own?.belongs_to ? [...value.pursuits, ...(snapshot?.related_assets ?? [])].find(row => row.id === own.belongs_to)?.name : undefined;
-      fields = mountPursuitEditor(node, own, value.pursuits, { ...(value.part_of ? { partOf: value.part_of } : {}), ...(parentName ? { parentName } : {}), changed: () => { dirty = true; } });
+      // 2026-12-05 — Days of week only for a server that goes by them (`pursuit_days`); an older one would store them unread.
+      fields = mountPursuitEditor(node, own, value.pursuits, { ...(value.part_of ? { partOf: value.part_of } : {}), ...(parentName ? { parentName } : {}),
+        days: snapshot?.pursuit_days === true, off: snapshot?.pursuit_off === true, kinds: snapshot?.pursuit_target_kinds === true, changed: () => { dirty = true; } });
       formActions(node, own ? 'Save' : 'Add pursuit'); return;
     }
     if (value.type === 'asset') {
@@ -1415,7 +2144,15 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         detailsHost = el('div', undefined, more); detailsHost.className = 'yours-asset-details';
       }
       const statusFields = simpleCreation ? assetGroup('yours-asset-create-status', detailsHost) : detailsHost;
-      select(statusFields, 'Status', 'status', ASSET_STATUSES.map(status => [status, ASSET_STATUS_WORDS[status]] as [string, string]), own.status ?? 'active');
+      const statusInput = select(statusFields, 'Status', 'status', ASSET_STATUSES.map(status => [status, ASSET_STATUS_WORDS[status]] as [string, string]), own.status ?? 'active');
+      if (snapshot?.asset_loans?.asset_id === value.asset?.id && snapshot?.asset_loans?.current) {
+        const available = [...statusInput.options].find(option => option.value === 'active');
+        if (available) available.disabled = true;
+        const hint = el('small', 'Use Record return on the asset page when it comes back.', statusFields);
+        hint.className = 'yours-muted';
+        hint.id = 'yours-loan-status-hint';
+        statusInput.setAttribute('aria-describedby', hint.id);
+      }
       const holderChoices = personChoices(); if (own.holder_contact && !holderChoices.some(([id]) => id === own.holder_contact)) holderChoices.push([own.holder_contact, holderName(own.holder_contact)]);
       const holder = select(statusFields, 'Holder', 'holder', holderChoices, own.holder_contact);
       const nationalityHost = el('div', undefined, statusFields);
@@ -1598,7 +2335,10 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         if (value.classPreset) { open({ type: 'class', creating: value.classCreating, preset: { ...value.classPreset, rules: [...value.classPreset.rules.filter(row => row.id !== rule.id), { ...rule, pinned: false }] } }); dirty = true; restoreEditorFocus(value.classFocus); }
         else if (value.proposal) await change({ action: 'proposal.edit', id: value.proposal.id, payload: { ...value.proposal.payload,
           ...(value.proposal.kind === 'schedule' ? { rule_id: rule.id, schedule: rule.schedule } : { rule: { ...rule, enabled: false, pinned: false } }) } });
-        else await change({ action: 'rule.save', asset_id: value.asset.id, rule, confirm_floor_mute: !!stopsFloor });
+        else await change({ action: 'rule.save', asset_id: value.asset.id, rule, confirm_floor_mute: !!stopsFloor,
+          ...((rule.when.kind === 'interval' && rule.when.mileage) || (own?.when.kind === 'interval' && own.when.mileage)
+            ? { expected_mileage_service: { serviced_on: value.asset.dates.last_serviced_on ?? null,
+              mileage: (own?.when.kind === 'interval' ? own.when.mileage : undefined) ?? null } } : {}) });
       });
       if (!value.classPreset && !value.proposal) node.dataset.yoursAssetRuleEditor = '';
       fields = mountAssetRuleEditor(node, value.asset, own, () => { dirty = true; }, {
@@ -1645,6 +2385,38 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         button(row, 'Edit preset rule', origin => editRule(rule, origin)); button(row, 'Remove preset rule', () => { const preset = draft(node); open({ type: 'class', creating, preset: { ...preset, rules: preset.rules.filter(row => row.id !== rule.id) } }); dirty = true; }); }
       button(node, 'Add preset rule', origin => editRule(undefined, origin));
       el('p', 'Search keywords apply to assets of this type immediately. Existing assets keep their own fact and reminder rows until you accept applying the preset.', node); formActions(node); return;
+    }
+    if (value.type === 'occasion_calendar') {
+      const { chosen, destinations } = value;
+      const calendarKey = (row: { slug: string; calendar_id: string }) => JSON.stringify([row.slug, row.calendar_id]);
+      const available = new Map(destinations?.map(row => [calendarKey(row), row]));
+      const current = chosen ? calendarKey(chosen) : '';
+      const node = form('Occasions calendar', async node => {
+        if (!destinations) return;
+        const key = field(node, 'occasion-calendar');
+        const row = available.get(key);
+        if (key && !row) yoursFieldError(choice, 'Choose an available calendar or keep occasions in Recued only.');
+        await change({ action: 'settings.update', occasion_calendar: row ? { slug: row.slug, calendar_id: row.calendar_id, name: row.name } : null });
+      });
+      node.setAttribute(YOURS_OCCASION_CALENDAR_ATTR, '');
+      el('p', chosen ? `Occasions you tick In my calendar go in ${chosen.name}.`
+        : 'Occasions stay in Recued until you choose a calendar.', node);
+      if (chosen?.keeps_private === false) el('p', `${chosen.name} did not keep an event private, so private occasions stay in Recued only.`, node);
+      if (!destinations) {
+        const back = button(yoursActions(node), 'Back to occasions', () => {
+          const origin = editorReturnFocus;
+          editor = undefined; editorReturnFocus = undefined; render(); restoreEditorFocus(origin);
+        });
+        back.focus();
+        return;
+      }
+      const choices: Array<[string, string]> = [['', 'Recued only']];
+      for (const [key, row] of available) choices.push([key, row.name]);
+      if (chosen && !available.has(current)) choices.push([current, `${chosen.name} (unavailable)`]);
+      const choice = select(node, 'Calendar for occasions', 'occasion-calendar', choices, current);
+      el('p', 'Choose a calendar only you can see.', node).className = 'yours-muted';
+      keepFocusAboveActions(node, formActions(node, 'Save calendar'));
+      return;
     }
     if (value.type === 'occasion') {
       const own = value.occasion;
@@ -1822,29 +2594,40 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   const occurrenceRef = (item: Occurrence): import('@recued/contracts').SituationRef => item.commitment
     ? { collection: 'commitment', id: item.commitment.id } : { collection: item.subject_kind === 'occasion' ? 'occasion' : 'asset', id: item.asset_id };
 
-  const queueCardParts = (item: HTMLElement, closePreview: () => void) => {
+  const queueCardParts = (item: HTMLElement, closePreview: () => void, backLabel = 'Close preview') => {
     const header = el('header'); header.className = 'yours-preview-header';
-    header.append(item.querySelector('h3')!); item.prepend(header);
-    button(header, 'Close preview', closePreview, 'close-preview');
+    const heading = item.querySelector('h3')!;
+    if (compactReview()) {
+      heading.tabIndex = -1;
+      heading.dataset.yoursFocus = 'queue-review-heading';
+    }
+    header.append(heading); item.prepend(header);
+    const back = button(header, backLabel, closePreview, 'close-preview');
     const body = el('div', undefined, item); body.className = 'yours-preview-body';
     const placement = item.querySelector<HTMLElement>('[data-yours-sphere]');
     if (placement) body.append(placement);
     const alert = el('p', undefined, item); alert.dataset.yoursQueueError = '';
     alert.setAttribute('role', 'alert');
     const footer = yoursActions(item); footer.classList.add('yours-preview-actions');
-    return { body, footer };
+    return { header, body, footer, alert, back };
   };
 
   const renderOccurrence = (parent: HTMLElement, occurrence: Occurrence, closePreview?: () => void, occasionId?: string) => {
     const item = card(parent, occurrence.title, occurrenceRef(occurrence), ['occurrence', occurrence.id]);
     item.dataset.yoursOccurrence = occurrence.id;
-    const { body, footer } = closePreview ? queueCardParts(item, closePreview) : { body: item, footer: undefined };
+    const dueReview = dueList && !!closePreview;
+    const { body, footer } = closePreview ? queueCardParts(item, closePreview, compactReview() ? 'Back to Due' : undefined) : { body: item, footer: undefined };
+    if (footer && compactReview()) keepFocusAboveActions(item, footer, true);
     const fieldOwner = occasionId ?? occurrence.id;
     const keepsDraft = !!(closePreview || occasionId);
     const save = (input: YoursCommand, field: HTMLInputElement) => write(() => options.change(input), false, { savedFields: [field.name] });
     const meta = closePreview ? el('div', undefined, body) : body;
-    if (!occasionId || !desktopQueue()) link(meta, occurrence.subject_kind === 'occasion' ? 'Open occasion' : 'Open asset', occurrence.subject_kind === 'occasion'
-      ? `#yours/occasions/occasion/${encodeURIComponent(occurrence.asset_id)}` : `#yours/asset/${encodeURIComponent(occurrence.asset_id)}`);
+    if (!occasionId) {
+      const isOccasion = occurrence.subject_kind === 'occasion';
+      const hash = isOccasion ? `#yours/occasions/occasion/${encodeURIComponent(occurrence.asset_id)}` : `#yours/asset/${encodeURIComponent(occurrence.asset_id)}`;
+      const openRecord = link(meta, isOccasion ? 'Open occasion' : 'Open asset', hash);
+      if (dueReview) keepDraftOnRecordLink(openRecord, occurrence.id, hash);
+    }
     if (closePreview) {
       meta.className = 'yours-due-meta';
       const placement = body.querySelector<HTMLElement>('[data-yours-sphere]');
@@ -1866,10 +2649,18 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       const date = renewal ? queueField(body, fieldOwner, renewalDateWords(renewal.field), `renewal-${occurrence.id}`, '', 'date', keepsDraft) : null;
       if (date && renewal) date.min = dayAfter(renewal.current) ?? '';
       const actions = footer ?? yoursActions(item);
-      if (commitment.lifecycle_state === 'pending') for (const outcome of ['fulfill', 'cancel'] as const) button(actions, outcome === 'fulfill' ? 'Done' : 'Cancel', () => write(async () => {
-        if (outcome === 'fulfill' && date) return options.change({ action: 'occurrence.renewed', id: occurrence.id, on: date.value });
-        await options.closeCommitment({ id: commitment.id, outcome }); return { message: outcome === 'fulfill' ? 'Completed.' : 'Cancelled.' };
-      }, false, outcome === 'fulfill' && date ? { savedFields: [date.name] } : undefined), `${occurrence.id}-${outcome}`).className = outcome === 'fulfill' ? 'yours-primary' : '';
+      if (commitment.lifecycle_state === 'pending') {
+        button(actions, dueReview && date ? 'Save renewal' : 'Done', () => write(async () => {
+          if (date) return options.change({ action: 'occurrence.renewed', id: occurrence.id, on: date.value });
+          await options.closeCommitment({ id: commitment.id, outcome: 'fulfill' });
+          return { message: 'Completed.' };
+        }, false, date ? { savedFields: [date.name] } : undefined), `${occurrence.id}-fulfill`).className = 'yours-primary';
+        const secondary = dueReview ? yoursMenu(actions, occurrence.title, ['due', occurrence.id]) : actions;
+        button(secondary, dueReview ? 'Cancel task' : 'Cancel', () => write(async () => {
+          await options.closeCommitment({ id: commitment.id, outcome: 'cancel' });
+          return { message: 'Cancelled.' };
+        }), `${occurrence.id}-cancel`);
+      }
     }
     // Its next reminder at any day and time (`occurrence.later`): a reminder's "Later" offers a day, a week or a month,
     // and points here for the rest. Its deadline and schedule stay as they are.
@@ -1877,14 +2668,23 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       el('p', `Next reminder ${new Date(occurrence.later_until).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`, body)
         .setAttribute(YOURS_OCCURRENCE_LATER_ATTR, '');
     }
-    const reminder = closePreview && commitment?.lifecycle_state === 'pending' ? el('div', undefined, body) : body;
-    if (reminder !== body) reminder.className = 'yours-due-reminder';
-    const again = queueField(reminder, fieldOwner, 'Remind me again on', `later-${occurrence.id}`, '', 'datetime-local', keepsDraft);
+    const reminderDisclosure = dueReview ? yoursDisclosure(body, 'Remind me again') : undefined;
+    const reminder = reminderDisclosure ?? (closePreview && commitment?.lifecycle_state === 'pending' ? el('div', undefined, body) : body);
+    if (reminderDisclosure) {
+      reminderDisclosure.classList.add('yours-due-reminder');
+      reminderDisclosure.dataset.yoursDisclosure = `due:${occurrence.id}:reminder`;
+      reminderDisclosure.open = openDisclosures.get(reminderDisclosure.dataset.yoursDisclosure) ?? false;
+      reminderDisclosure.querySelector('summary')!.dataset.yoursFocus = 'due-reminder';
+    } else if (reminder !== body) reminder.className = 'yours-due-reminder';
+    const reminderFields = reminderDisclosure ? el('div', undefined, reminderDisclosure) : reminder;
+    if (reminderDisclosure) reminderFields.className = 'yours-due-reminder-fields';
+    const again = queueField(reminderFields, fieldOwner, 'Remind me again on', `later-${occurrence.id}`, '', 'datetime-local', keepsDraft);
     const soon = new Date(Date.now() + 60_000);
     again.min = `${soon.getFullYear()}-${String(soon.getMonth() + 1).padStart(2, '0')}-${String(soon.getDate()).padStart(2, '0')}T${
       String(soon.getHours()).padStart(2, '0')}:${String(soon.getMinutes()).padStart(2, '0')}`;
-    const reminderActions = reminder !== body ? reminder : footer ?? item;
+    const reminderActions = reminder !== body ? reminderFields : footer ?? item;
     button(reminderActions, 'Save reminder time', () => save({ action: 'occurrence.later', id: occurrence.id, until: Date.parse(again.value) }, again));
+    if (dueReview && footer && !footer.childElementCount) footer.hidden = true;
   };
   /** Opens a cited record where the app can; false when it cannot. */
   const sourceLink = (parent: HTMLElement, source: { collection: string; id: string }): boolean => {
@@ -1900,7 +2700,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   /** §15.3 — what an observation rests on: each item says what it showed and opens where it can. A
    * Body signals row opens in Records, and the days before a state's newest fold away (D-339). */
   const renderEvidence = (parent: HTMLElement, evidence: readonly AssetEvidence[],
-    of?: { key: string; unitOf: (metric: string) => string | undefined }) => {
+    of?: ReturnType<typeof fieldEvidence>) => {
     if (!evidence.length) return;
     const { lines, earlier } = assetEvidenceLines(evidence, of?.unitOf ?? (() => undefined), new Date());
     const draw = (into: HTMLElement, label: string, rows: readonly AssetEvidenceLine[]) => {
@@ -1908,7 +2708,18 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       for (const line of rows) {
         const item = el('li', line.text, list);
         if (line.records) link(item, 'Open in Records', recordsRecordAddress(line.records));
-        else if (line.item) sourceLink(item, line.item);
+        else if (line.item) {
+          const cited = line.item;
+          if (of && cited.collection === 'file') {
+            if (!cited.file_version) el('span', ' · Version unconfirmed', item).className = 'yours-muted';
+            const actions = yoursActions(item);
+            sourceLink(actions, cited);
+            if (options.files && of.asset.sync_state === 'live' && ['active', 'lent'].includes(of.asset.status)) {
+              button(actions, 'Review document evidence', () => open({ type: 'evidence_review', asset: of.asset, group: of.group, field: of.field, cited }),
+                JSON.stringify(['review-evidence', of.key, cited.file_version?.source_id ?? cited.id, cited.field, cited.value]));
+            }
+          } else sourceLink(item, cited);
+        }
       }
     };
     draw(parent, 'Evidence', lines);
@@ -1918,25 +2729,30 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     draw(more, 'Earlier evidence', earlier);
   };
   /** A reading's or condition's evidence, with its asset's units for the rows it cites. */
-  const fieldEvidence = (asset: Asset, path: string) => ({ key: `${asset.id}:${path}`,
+  const fieldEvidence = (asset: Asset, group: 'readings' | 'observations', field: string) => ({ key: `${asset.id}:${group}.${field}`, asset, group, field,
     unitOf: (metric: string) => (Object.hasOwn(asset.readings, metric) ? asset.readings[metric]?.unit : undefined) });
   /** P44 — an episode where it is cited (an occasion's history, a pursuit's), with Correct and Hide.
    * A hidden episode leaves every list and is named under Memory exclusions (P17). `here` is the
    * record whose page shows it, which its evidence does not link back to. */
-  const renderEpisodeSummary = (item: HTMLElement, episode: EpisodeInput, here?: SituationRef) => {
+  const renderEpisodeSummary = (item: HTMLElement, episode: EpisodeInput, here?: SituationRef, through?: string) => {
     item.classList.add('yours-event');
     // D-343 slice 5 — a record the owner made in Close the day has no place to be unknown.
     const place = episode.where?.name ?? (episode.assembly_rule === 'owner_record.v1' ? undefined : 'place unknown');
     el('p', `${episodeDateWords(episode.when)}${place ? ` · ${place}` : ''}`, item).className = 'yours-event-date';
     // D-343 slice 2 — a record from closing a day says what was skipped too: never what was done.
-    el('p', episode.outcome === 'skipped' ? 'Skipped · your record' : EPISODE_BASIS_WORDS[episode.basis], item).className = 'yours-muted';
+    // 2026-12-06 (D-342 §36) — a no is shown as one, with the owner's reason when they gave one.
+    // 2026-12-08 (D-342 §51) — and until when, for a no until a day.
+    el('p', episode.declined ? `Said no${episode.until ? ` until ${yoursCalendarDate(episode.until)}` : ''} · your record` : episode.outcome === 'skipped' ? 'Skipped · your record' : EPISODE_BASIS_WORDS[episode.basis], item).className = 'yours-muted';
     if (episode.people.length) el('p', `With ${episode.people.map(id => holderName(id)).join(', ')}`, item);
     if (episode.notes) el('p', episode.notes, item);
+    if (episode.reason) el('p', `Why: ${episode.reason}`, item).className = 'yours-muted';
+    // 2026-12-06 (D-342 §37) — on a pursuit's History, the part it came through.
+    if (through) el('p', `Through ${through}`, item).className = 'yours-muted';
     renderEvidence(item, here ? episode.evidence.filter(ref => ref.collection !== here.collection || ref.id !== here.id) : episode.evidence);
   };
-  const renderCitedEpisode = (parent: HTMLElement, episode: Episode, here?: SituationRef, groupActions = false) => {
+  const renderCitedEpisode = (parent: HTMLElement, episode: Episode, here?: SituationRef, groupActions = false, through?: string) => {
     const item = card(parent, episode.title, { collection: 'episode', id: episode.id }); item.dataset.yoursCitedEpisode = episode.id;
-    renderEpisodeSummary(item, episode, here);
+    renderEpisodeSummary(item, episode, here, through);
     const actions = groupActions ? yoursActions(item) : item;
     button(actions, 'Correct', () => open({ type: 'episode', episode }), `correct-${episode.id}`);
     button(actions, 'Hide', () => change({ action: 'episode.hide', id: episode.id }), `hide-${episode.id}`);
@@ -1945,7 +2761,9 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     const item = card(parent, proposal.title, proposal.subject ?? proposal.sources[0], ['proposal', proposal.id]);
     item.dataset.yoursProposal = proposal.id;
     item.classList.add('yours-proposal');
-    const { body, footer } = closePreview ? queueCardParts(item, closePreview) : { body: item, footer: undefined };
+    const compact = proposalList && !desktopQueue();
+    const { body, footer } = closePreview ? queueCardParts(item, closePreview, compact ? 'Back to proposals' : undefined) : { body: item, footer: undefined };
+    if (footer && compact) keepFocusAboveActions(item, footer, true);
     const draftField = (title: string, name: string, value: string, type: 'date' | 'number') =>
       queueField(body, proposal.id, title, name, value, type, !!closePreview);
     const preview = proposalPreview(proposal, { assets: [...snapshot!.assets, ...snapshot!.related_assets], classes: snapshot!.classes, occasions: snapshot!.occasions });
@@ -1966,6 +2784,10 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     el('p', proposal.explanation, why);
     el('small', proposalWhyLine(proposal), why);
     for (const source of proposal.sources) if (!sourceLink(body, source)) el('small', proposalSourceWords(source), body);
+    if (closePreview) {
+      const placement = body.querySelector<HTMLElement>('[data-yours-sphere]');
+      if (placement) body.append(placement);
+    }
     if (proposal.kind === 'last_done') { const date = draftField('Actual last-done date', `proposal-${proposal.id}-date`, '', 'date');
       button(footer ?? item, 'Save date', () => change({ action: 'occurrence.last_done', id: String(proposal.payload.occurrence_id), on: date.value }));
       button(footer ?? item, 'I don’t know', () => change({ action: 'occurrence.last_done', id: String(proposal.payload.occurrence_id), on: null })); return;
@@ -2030,8 +2852,11 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     [result.classes.find(preset => preset.id === asset.class_id)?.name ?? asset.class_id, ASSET_STATUS_WORDS[asset.status]]
       .filter(Boolean).join(' · ');
 
-  const renderAssetSummary = (parent: HTMLElement, asset: Asset, result: YoursSnapshot) => {
-    mountAssetSummary(parent, asset, result.asset_summaries?.find(summary => summary.asset_id === asset.id), fact => {
+  const renderAssetSummary = (parent: HTMLElement, asset: Asset, result: YoursSnapshot, compact = false) => {
+    const summary = result.asset_summaries?.find(row => row.asset_id === asset.id);
+    if (compact && asset.sync_state === 'live' && asset.status === 'active' && summary
+      && !summary.open_tasks && !summary.active_rules && !summary.next_due && !summary.missing.length) return;
+    mountAssetSummary(parent, asset, summary, fact => {
       const [kind, field] = fact.path.split('.');
       open({ type: kind === 'dates' ? 'date' : kind === 'readings' ? 'reading' : 'condition', asset, field: field! },
         { key: `missing:${asset.id}:${fact.path}`, asset_id: asset.id, scope: JSON.stringify(['asset', asset.id]) });
@@ -2039,7 +2864,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   };
 
   const connectWorkspaceSelection = (roster: HTMLElement, pane: HTMLElement, controls: ReadonlyMap<string, HTMLButtonElement>,
-    renderPreview: (id: string | undefined, closePreview: () => void) => void, beforeChange?: () => boolean) => {
+    renderPreview: (id: string | undefined, closePreview: () => void) => void, beforeChange?: (next?: string) => boolean,
+    focusCompact?: (row: HTMLButtonElement, reviewing: boolean) => void) => {
     if (previewId && !controls.has(previewId)) previewId = undefined;
     const visible = (control: HTMLButtonElement) => !control.closest('details:not([open])');
     const updateTabStops = (focusedId = previewId) => {
@@ -2050,7 +2876,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         if (visible(control) && (control === current || !tabStops.has(group))) tabStops.set(group, control);
       }
       for (const [id, control] of controls) {
-        control.tabIndex = control === tabStops.get(control.closest('details')) ? 0 : -1;
+        control.tabIndex = focusCompact || control === tabStops.get(control.closest('details')) ? 0 : -1;
         if (id === previewId) control.setAttribute('aria-current', 'true');
         else control.removeAttribute('aria-current');
       }
@@ -2066,18 +2892,23 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       const previous = previewId;
       previewId = undefined;
       repaint(previous);
-      focusListTarget(controls.get(previous));
+      const row = controls.get(previous);
+      if (focusCompact && row) focusCompact(row, false);
+      else focusListTarget(row);
     };
     const select = (id: string) => {
       const control = controls.get(id);
       if (busy || !control || !visible(control)) return;
       if (id !== previewId) {
-        if (beforeChange?.() === false) { if (previewId) focusListTarget(controls.get(previewId)); return; }
+        if (beforeChange?.(id) === false) { if (previewId) focusListTarget(controls.get(previewId)); return; }
         previewId = id;
         repaint();
       }
-      focusListTarget(control);
-      control.scrollIntoView({ block: 'nearest' });
+      if (focusCompact) focusCompact(control, true);
+      else {
+        focusListTarget(control);
+        control.scrollIntoView({ block: 'nearest' });
+      }
     };
     const escapePreview = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || !previewId || busy) return;
@@ -2086,7 +2917,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     };
     roster.addEventListener('keydown', event => {
       escapePreview(event);
-      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (focusCompact || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
       const rows = [...controls].filter(([, control]) => visible(control));
       const index = rows.findIndex(([, control]) => control === event.target);
@@ -2097,14 +2928,25 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     });
     pane.addEventListener('keydown', escapePreview);
     repaint();
-    return { select, disclosureChanged() {
-      const current = previewId === undefined ? undefined : controls.get(previewId);
-      if (current && !visible(current)) { previewId = undefined; repaint(); }
-      else updateTabStops();
-    } };
+    return { select };
   };
 
+  const showAvailability = (parent: HTMLElement, entry: YoursAssetLendingAvailability) => {
+    el('p', assetAvailabilityWords(entry), parent).className = 'yours-muted';
+    if (entry.status === 'blocked') el('p', entry.reason, parent);
+  };
+  const reserveCheckedAsset = (
+    parent: HTMLElement, asset: Asset, dates: YoursAssetReservationDates, entry: YoursAssetLendingAvailability,
+  ) => {
+    if (entry.status === 'blocked') return;
+    button(parent, 'Reserve for these dates', origin => open({
+      type: 'reservation', asset, pickupOn: dates.pickup_on, dueOn: dates.due_on, expectedAssetCreatedAt: asset.created_at,
+    }, origin), `reserve-checked-asset:${asset.id}`).setAttribute('aria-label', `Reserve ${asset.name} for these dates`);
+  };
   const renderAssetWorkspace = (listParent: HTMLElement, pane: HTMLElement, assets: readonly Asset[], result: YoursSnapshot) => {
+    const loans = new Map(result.asset_open_loans?.map(loan => [loan.asset_id, loan]));
+    const lending = lendingSearchFor(result);
+    const availability = new Map(lending?.entries.map(entry => [entry.asset_id, entry]));
     const roster = el('div', undefined, listParent);
     roster.dataset.yoursAssetRoster = '';
     roster.setAttribute('role', 'group');
@@ -2115,7 +2957,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       pane.dataset.yoursAssetPreview = asset?.id ?? '';
       if (!asset) {
         delete pane.dataset.yoursFocusScope;
-        yoursEmpty(pane, 'Select an asset to see what needs attention.');
+        yoursEmpty(pane, lending ? 'Select an asset to see its availability.' : 'Select an asset to see what needs attention.');
         return;
       }
       pane.dataset.yoursFocusScope = JSON.stringify(['asset', asset.id]);
@@ -2125,7 +2967,11 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       el('p', assetIdentity(asset, result), title).className = 'yours-muted';
       button(header, 'Close preview', closePreview, 'close-preview');
       const body = el('div', undefined, pane); body.className = 'yours-preview-body';
-      renderAssetSummary(body, asset, result);
+      const entry = availability.get(asset.id);
+      const loan = loans.get(asset.id);
+      if (entry) showAvailability(body, entry);
+      else if (loan) el('p', loanSummary(loan), body);
+      else renderAssetSummary(body, asset, result);
       const moreFacts = body.querySelector<HTMLDetailsElement>('[data-yours-more-facts]');
       if (moreFacts) {
         moreFacts.dataset.yoursDisclosure = `missing-facts:${asset.id}`;
@@ -2134,6 +2980,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       }
       placementChip(body, { collection: 'asset', id: asset.id });
       const actions = yoursActions(pane); actions.classList.add('yours-preview-actions');
+      if (lending && entry) reserveCheckedAsset(actions, asset, lending.dates, entry);
       const openAsset = link(actions, 'Open asset', `#yours/asset/${encodeURIComponent(asset.id)}`);
       openAsset.className = 'yours-button';
       openAsset.dataset.yoursOpenAsset = '';
@@ -2153,80 +3000,98 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       el('strong', asset.name, trigger).title = asset.name;
       const summary = summaries.get(asset.id);
       const due = summary?.next_due;
+      const loan = loans.get(asset.id);
       const attention = asset.sync_state !== 'live' ? 'Source unavailable'
         : due?.state === 'overdue' ? (due.estimated ? 'Estimated overdue' : 'Overdue')
         : summary?.missing.length ? 'Missing facts' : '';
-      if (attention) el('span', attention, trigger).className = 'yours-roster-attention';
-      el('small', assetIdentity(asset, result), trigger);
+      const entry = availability.get(asset.id);
+      if (entry) {
+        const words = assetAvailabilityWords(entry);
+        el('span', words, trigger).className = 'yours-roster-attention';
+        trigger.setAttribute('aria-description', entry.status === 'blocked' ? entry.reason : words);
+      } else if (attention) el('span', attention, trigger).className = 'yours-roster-attention';
+      const sphere = sphereLabel(placementFor({ collection: 'asset', id: asset.id })?.sphere);
+      if (loan) {
+        const borrower = loanBorrowerWords(loan);
+        el('small', borrower, trigger).title = borrower;
+        el('small', `${loanDueWords(loan)} · ${sphere}`, trigger);
+        trigger.setAttribute('aria-description', `${loanSummary(loan)} · ${sphere}`);
+      } else el('small', `${assetIdentity(asset, result)} · ${sphere}`, trigger);
       controls.set(asset.id, trigger);
     }
     const selection = connectWorkspaceSelection(roster, pane, controls, renderPreview);
   };
 
-  const renderPursuitFacts = (parent: HTMLElement, pursuit: Asset, result: YoursSnapshot) => {
-    const lastOn = result.pursuit_activity?.[pursuit.id]?.last_on;
-    const goal = result.goal_progress?.find(row => row.pursuit_id === pursuit.id);
-    const facts = pursuitFacts(pursuit, 'line', goal);
-    if (!facts.length && !lastOn) return;
-    const terms = el('dl', undefined, parent); terms.className = 'yours-pursuit-facts';
-    for (const [name, value] of facts) { el('dt', name, terms); el('dd', value, terms); }
-    if (lastOn) { el('dt', 'Last worked on', terms); el('dd', yoursCalendarDate(lastOn), terms); }
-    return terms;
-  };
-
-  const renderPursuitActions = (actions: HTMLElement, asset: Asset, pursuits: readonly Asset[]) => {
-    if (!pursuitActive(asset)) {
-      button(actions, 'Bring back', () => bringBack(asset), `bring-back-${asset.id}`).setAttribute('aria-label', `Bring back ${asset.name}`);
-      return;
-    }
-    button(actions, 'Edit', () => open({ type: 'pursuit', asset, pursuits }), `edit-pursuit-${asset.id}`, 'rename').setAttribute('aria-label', `Edit ${asset.name}`);
-    button(actions, 'Add a part', () => open({ type: 'pursuit', pursuits, part_of: asset.id }), `part-pursuit-${asset.id}`).setAttribute('aria-label', `Add a part to ${asset.name}`);
-    const more = yoursMenu(actions, asset.name, ['pursuit', asset.id]);
-    button(more, 'Reached', () => endPursuit(asset, 'reached', pursuits), `reached-${asset.id}`);
-    button(more, 'Let go', () => endPursuit(asset, 'let_go', pursuits), `let-go-${asset.id}`);
-  };
-
-  const renderPursuitWorkspace = (index: HTMLElement, pane: HTMLElement, result: YoursSnapshot) => {
+  const renderPursuitWorkspace = (toolbar: HTMLElement, index: HTMLElement, pane: HTMLElement, result: YoursSnapshot) => {
     const pursuits = result.assets;
     const byId = new Map(pursuits.map(pursuit => [pursuit.id, pursuit]));
+    const goals = new Map(result.goal_progress?.map(goal => [goal.pursuit_id, goal]));
+    const factsFor = (asset: Asset) => pursuitFacts(asset, 'line', goals.get(asset.id));
     const shown = (asset: Asset) => matchesSphere({ collection: 'asset', id: asset.id });
-    const active = pursuitTree(pursuits).filter(({ asset }) => shown(asset));
-    const ended = endedPursuits(pursuits).filter(shown);
+    const ended = endedPursuits(pursuits);
+    const scopedEnded = ended.filter(shown);
+    const picked = previewId === undefined ? undefined : byId.get(previewId);
+    const previousSection = showingEndedPursuits;
+    if (picked && shown(picked)) showingEndedPursuits = !pursuitActive(picked);
+    const moved = showingEndedPursuits !== previousSection;
+    if (moved && compactReview()) compactListScroll = undefined;
+    const rows = showingEndedPursuits ? scopedEnded.map(asset => ({ asset, depth: 0 }))
+      : pursuitTree(pursuits).filter(({ asset }) => shown(asset));
     const roster = el('div', undefined, index); roster.dataset.yoursPursuitRoster = '';
+    roster.id = 'recued-yours-pursuit-outline';
     roster.setAttribute('role', 'group'); roster.setAttribute('aria-label', 'Pursuit outline');
-    const list = yoursList(roster); list.dataset.yoursPursuits = '';
-    if (!active.length) yoursEmpty(list, ended.length ? 'No active pursuits.' : sphereFilter ? 'No pursuits match this sphere.' : 'Nothing yet. Add a goal for this year, or a habit for life.');
+
+    if (ended.length || showingEndedPursuits) {
+      const sections = el('div', undefined, toolbar); sections.className = 'yours-pursuit-sections';
+      sections.setAttribute('role', 'group'); sections.setAttribute('aria-label', 'Pursuit state');
+      const sectionButton = (label: string, showEnded: boolean) => {
+        const switchSection = button(sections, label, () => {
+          if (showingEndedPursuits === showEnded) return;
+          showingEndedPursuits = showEnded;
+          previewId = undefined; compactListScroll = undefined; lastReviewFocus = undefined;
+          if (queueErrorId) setError('');
+          render();
+          const nextRoster = workspaceRoster();
+          if (nextRoster) restoreListScroll(nextRoster, { top: 0, left: 0 });
+          restoreListScroll(scrollHost, { top: 0, left: 0 });
+        }, showEnded ? 'ended-pursuits' : 'active-pursuits');
+        switchSection.setAttribute('aria-pressed', String(showingEndedPursuits === showEnded));
+        switchSection.setAttribute('aria-controls', roster.id);
+      };
+      sectionButton('Active', false);
+      sectionButton(`Ended · ${scopedEnded.length}`, true);
+    }
+
+    const state = showingEndedPursuits ? 'ended' : 'active';
+    const list = yoursList(roster); list.dataset.yoursPursuits = state;
+    if (!rows.length) yoursEmpty(list, sphereFilter ? `No ${state} pursuits match this sphere.`
+      : showingEndedPursuits ? 'No ended pursuits.' : ended.length ? 'No active pursuits.' : 'Add a pursuit to get started.');
     const controls = new Map<string, HTMLButtonElement>();
-    const renderRow = (parent: HTMLElement, asset: Asset, depth = 0) => {
-      const row = el('article', undefined, parent); row.className = 'yours-pursuit'; row.dataset.yoursPursuit = asset.id;
+    for (const { asset, depth } of rows) {
+      const row = el('article', undefined, list); row.className = 'yours-pursuit'; row.dataset.yoursPursuit = asset.id;
       row.dataset.yoursFocusScope = JSON.stringify(['pursuit', asset.id]);
       if (depth) row.style.setProperty('--yours-pursuit-depth', String(Math.min(depth, 4)));
       const trigger = button(row, '', () => selection.select(asset.id), `preview-pursuit:${asset.id}`);
-      trigger.className = 'yours-pursuit-roster-row'; trigger.dataset.yoursPreviewPursuit = '';
+      trigger.className = 'yours-pursuit-roster-row'; trigger.dataset.yoursPreviewPursuit = asset.id;
       trigger.setAttribute('aria-label', asset.name);
       trigger.setAttribute('aria-controls', PURSUIT_PREVIEW_ID);
-      trigger.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
+      if (!compactReview()) trigger.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
       el('strong', asset.name, trigger);
-      const partOf = asset.belongs_to ? byId.get(asset.belongs_to) : undefined;
-      const description = !pursuitActive(asset) ? pursuitEndingWords(asset) : partOf ? `Part of ${partOf.name}` : '';
-      if (description) {
-        const meta = el('small', description, trigger); meta.id = `recued-yours-pursuit-parent-${encodeURIComponent(asset.id)}`;
-        if (partOf && pursuitActive(asset)) meta.dataset.yoursPursuitParent = partOf.id;
+      const parent = asset.belongs_to ? byId.get(asset.belongs_to) : undefined;
+      const facts = factsFor(asset);
+      const cue = facts.find(([name]) => name === 'Goal' || name === 'Progress')
+        ?? facts.find(([name]) => name === 'Target date') ?? facts.find(([name]) => name === 'Target');
+      const summary = [parent && `Part of ${parent.name}`,
+        showingEndedPursuits ? pursuitEndingWords(asset) : cue && `${cue[0]} ${cue[1]}`].filter(Boolean).join(' · ');
+      if (summary) {
+        const meta = el('small', summary, trigger); meta.id = `recued-yours-pursuit-summary-${encodeURIComponent(asset.id)}`;
+        if (parent) meta.dataset.yoursPursuitParent = parent.id;
         trigger.setAttribute('aria-describedby', meta.id);
       }
       controls.set(asset.id, trigger);
-    };
-    for (const { asset, depth } of active) renderRow(list, asset, depth);
-    let disclosure: HTMLDetailsElement | undefined;
-    if (ended.length) {
-      disclosure = yoursDisclosure(roster, `Ended · ${ended.length}`);
-      disclosure.dataset.yoursDisclosure = ENDED_PURSUITS;
-      if (ended.some(asset => asset.id === previewId)) openDisclosures.set(ENDED_PURSUITS, true);
-      disclosure.open = openDisclosures.get(ENDED_PURSUITS) ?? false;
-      const endedList = yoursList(disclosure);
-      for (const asset of ended) renderRow(endedList, asset);
     }
-    const renderPreview = (id: string | undefined, closePreview: () => void) => {
+
+    const selection = connectReviewWorkspace(index, roster, pane, controls, (id, closePreview) => {
       const asset = id === undefined ? undefined : byId.get(id);
       pane.dataset.yoursPursuitPreview = asset?.id ?? '';
       if (!asset) {
@@ -2235,23 +3100,47 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         return;
       }
       pane.dataset.yoursFocusScope = JSON.stringify(['pursuit', asset.id]);
-      const header = el('header', undefined, pane); header.className = 'yours-preview-header';
-      const title = el('div', undefined, header);
-      el('h3', asset.name, title);
-      const partOf = asset.belongs_to ? byId.get(asset.belongs_to) : undefined;
-      if (partOf) el('p', `Part of ${partOf.name}`, title).className = 'yours-muted';
-      if (!pursuitActive(asset)) el('p', pursuitEndingWords(asset), title).className = 'yours-muted';
-      button(header, 'Close preview', closePreview, 'close-preview');
-      const body = el('div', undefined, pane); body.className = 'yours-preview-body';
-      if (!renderPursuitFacts(body, asset, result)) yoursEmpty(body, 'No progress or target recorded.');
-      if (pursuitActive(asset)) placementChip(body, { collection: 'asset', id: asset.id });
-      const actions = yoursActions(pane); actions.classList.add('yours-preview-actions');
-      renderPursuitActions(actions, asset, pursuits);
-      const openPursuit = link(actions, 'Open pursuit', `#yours/asset/${encodeURIComponent(asset.id)}`);
-      openPursuit.className = 'yours-button'; openPursuit.dataset.yoursFocus = 'open-preview-pursuit';
-    };
-    const selection = connectWorkspaceSelection(roster, pane, controls, renderPreview);
-    disclosure?.addEventListener('toggle', selection.disclosureChanged);
+      const active = pursuitActive(asset);
+      el('h3', asset.name, pane);
+      const { header, body, footer, alert, back } = queueCardParts(pane, closePreview, compactReview() ? 'Back to pursuits' : undefined);
+      const reviewActions = el('div', undefined, header); reviewActions.className = 'yours-pursuit-review-controls';
+      reviewActions.append(back);
+      if (active) {
+        const more = yoursMenu(reviewActions, asset.name, ['pursuit', asset.id]);
+        button(more, 'Add a part', () => open({ type: 'pursuit', pursuits, part_of: asset.id }), `part-pursuit-${asset.id}`)
+          .setAttribute('aria-label', `Add a part to ${asset.name}`);
+        button(more, 'Reached', () => endPursuit(asset, 'reached', pursuits), `reached-${asset.id}`);
+        button(more, 'Let go', () => endPursuit(asset, 'let_go', pursuits), `let-go-${asset.id}`);
+      }
+      footer.prepend(alert);
+      if (compactReview()) keepFocusAboveActions(pane, footer, true);
+      const parent = asset.belongs_to ? byId.get(asset.belongs_to) : undefined;
+      const context = [parent && `Part of ${parent.name}`, !active && pursuitEndingWords(asset)].filter(Boolean).join(' · ');
+      if (context) el('p', context, body).className = 'yours-muted';
+      const facts = factsFor(asset);
+      const lastOn = result.pursuit_activity?.[asset.id]?.last_on;
+      if (lastOn) facts.push(['Last worked on', yoursCalendarDate(lastOn)]);
+      if (facts.length) {
+        const first = ['Goal', 'Progress', 'Target', 'Target date', 'Last worked on'];
+        const terms = el('dl', undefined, body); terms.className = 'yours-pursuit-facts';
+        for (const [name, value] of [...first.flatMap(name => facts.filter(fact => fact[0] === name)), ...facts.filter(fact => !first.includes(fact[0]))]) {
+          el('dt', name, terms); el('dd', value, terms);
+        }
+      } else if (active) yoursEmpty(body, 'No progress or target recorded.');
+      if (active) {
+        placementChip(body, { collection: 'asset', id: asset.id });
+        button(footer, 'Edit', () => open({ type: 'pursuit', asset, pursuits }), `edit-pursuit-${asset.id}`, 'rename')
+          .setAttribute('aria-label', `Edit ${asset.name}`);
+      }
+      const openPursuit = link(footer, 'Open pursuit', `#yours/asset/${encodeURIComponent(asset.id)}`);
+      openPursuit.className = active ? 'yours-button yours-primary' : 'yours-button';
+      openPursuit.dataset.yoursFocus = 'open-preview-pursuit';
+      if (!active) {
+        const bring = button(footer, 'Bring back', () => bringBack(asset), `bring-back-${asset.id}`);
+        bring.className = 'yours-primary'; bring.setAttribute('aria-label', `Bring back ${asset.name}`);
+      }
+    });
+    if (moved && previewId) return compactReview() ? pane.querySelector<HTMLElement>('h3') : controls.get(previewId);
   };
 
   const groupedProposals = (proposals: readonly ProactiveProposal[]) => PROPOSAL_LANES.map(([lane, title]) => ({
@@ -2262,11 +3151,12 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     }),
   })).filter(group => group.rows.length);
 
-  const acceptProposalGroup = (host: HTMLElement, lane: typeof PROPOSAL_LANES[number][0], rows: readonly ProactiveProposal[]) => {
+  const acceptProposalGroup = (host: HTMLElement, lane: typeof PROPOSAL_LANES[number][0], title: string, rows: readonly ProactiveProposal[]) => {
     if (lane === 'other' || rows.length < 2) return;
     const ids = rows.map(proposal => proposal.id);
-    const accept = button(host, `Accept all ${ids.length} proposals`, () => {
-      if (desktopQueue() && !leaveQueueItem()) return;
+    const menu = yoursMenu(host, title, ['proposal-group', lane]);
+    const accept = button(menu, `Accept all ${ids.length} proposals`, () => {
+      if (!leaveQueueItem()) return;
       return write(() => options.change({ action: 'proposal.accept', ids }), false, { proposalGroup: ids });
     }, `accept-proposal-group:${lane}`);
     if (queueConfirmation) accept.disabled = true;
@@ -2287,50 +3177,90 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         ?? handoff.order.slice(0, Math.max(0, at)).reverse().find(id => visible.has(id)) ?? queueOrder[0];
       handoff.moved = true;
     }
+    if (compactReview() && handoff?.moved && !handoff.failed?.length) {
+      lastReviewFocus = previewId;
+      previewId = undefined;
+    }
   };
 
-  const renderProposalWorkspace = (index: HTMLElement, pane: HTMLElement, result: YoursSnapshot, handoff?: QueueWriteHandoff) => {
-    const groups = groupedProposals(result.proposals);
+  const connectReviewWorkspace = (index: HTMLElement, roster: HTMLElement, pane: HTMLElement, controls: ReadonlyMap<string, HTMLButtonElement>,
+    renderPreview: (id: string | undefined, closePreview: () => void) => void) => {
+    const compact = compactReview();
+    return connectWorkspaceSelection(roster, pane, controls, (id, closePreview) => {
+      const reviewing = compact && id !== undefined;
+      root.dataset.yoursQueueReview = String(reviewing);
+      index.hidden = reviewing;
+      if (compact) pane.hidden = !reviewing;
+      renderPreview(id, closePreview);
+      paintStatus();
+    }, next => {
+      const keepDraft = (compact && next === undefined) || (!!next && queueDraft?.id === next);
+      if (!leaveQueueItem(keepDraft)) return false;
+      if (compact && next) compactListScroll ??= readListScroll(scrollHost);
+      return true;
+    }, compact ? (row, reviewing) => {
+      lastReviewFocus = row.dataset.yoursPreviewPursuit ?? queueRowId(row);
+      if (reviewing) {
+        restoreListScroll(scrollHost, { top: 0, left: 0 });
+        focusListTarget(pane.querySelector('h3'));
+      } else {
+        focusListTarget(row);
+        if (compactListScroll) restoreListScroll(scrollHost, compactListScroll);
+        else row.scrollIntoView({ block: 'nearest' });
+        compactListScroll = undefined;
+      }
+    } : undefined);
+  };
+
+  const reviewQueueFocus = (pane: HTMLElement, handoff: QueueWriteHandoff | undefined) => handoff?.moved
+    ? (compactReview() && previewId ? pane.querySelector<HTMLElement>('h3') : queueRow(previewId ?? lastReviewFocus)) ?? queueFilter()
+    : undefined;
+
+  const renderProposalWorkspace = (index: HTMLElement, pane: HTMLElement, result: YoursSnapshot,
+    groups: ReturnType<typeof groupedProposals>, handoff?: QueueWriteHandoff) => {
+    const compact = !desktopQueue();
     const proposals = new Map(groups.flatMap(({ rows }) => rows.map(proposal => [proposal.id, proposal] as const)));
+    const assets = new Map([...result.assets, ...result.related_assets].map(asset => [asset.id, asset.name]));
+    const occasions = new Map(result.occasions.map(occasion => [occasion.id, occasion.title]));
     reconcileQueueSelection([...proposals.keys()], handoff);
     const roster = el('div', undefined, index); roster.dataset.yoursProposalRoster = '';
     roster.setAttribute('role', 'group'); roster.setAttribute('aria-label', 'Proposal queue');
-    if (!proposals.size) yoursEmpty(roster, result.proposals.length ? 'No proposals match this sphere.' : 'No proposals waiting.');
+    if (!proposals.size) yoursEmpty(roster, result.proposals.length ? 'No proposals match this sphere.'
+      : proposalKind ? 'No proposals match this kind.' : 'No proposals waiting.');
     const controls = new Map<string, HTMLButtonElement>();
     for (const { lane, title, rows } of groups) {
       const group = el('section', undefined, roster); group.className = 'yours-queue-group';
       const heading = el('header', undefined, group);
       const label = el('h3', title, heading); label.id = `recued-yours-proposals-${lane}`; group.setAttribute('aria-labelledby', label.id);
-      acceptProposalGroup(heading, lane, rows);
+      acceptProposalGroup(heading, lane, title, rows);
       const list = yoursList(group);
       for (const proposal of rows) {
         const trigger = button(list, '', () => selection.select(proposal.id), `preview-proposal:${proposal.id}`);
         trigger.dataset.yoursProposalRow = proposal.id; trigger.className = 'yours-queue-row';
         trigger.setAttribute('aria-controls', PROPOSAL_PREVIEW_ID);
-        trigger.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
+        if (!compact) trigger.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
         trigger.setAttribute('aria-label', proposal.title);
         el('strong', proposal.title, trigger);
-        const detail = proposal.merchant ?? (lane === 'other' ? proposal.kind.replaceAll('_', ' ') : undefined);
-        if (detail) {
-          const meta = el('small', detail, trigger); meta.id = `recued-yours-proposal-meta-${encodeURIComponent(proposal.id)}`;
-          trigger.setAttribute('aria-describedby', meta.id);
-        }
+        const subject = proposal.subject?.collection === 'asset' ? assets.get(proposal.subject.id)
+          : proposal.subject?.collection === 'occasion' ? occasions.get(proposal.subject.id) : undefined;
+        const source = proposal.merchant ?? (proposal.sources[0] ? proposalSourceWords(proposal.sources[0]) : undefined);
+        const detail = [proposal.kind.replaceAll('_', ' '), subject === proposal.title ? undefined : subject, source].filter(Boolean).join(' · ');
+        const meta = el('small', detail, trigger); meta.id = `recued-yours-proposal-meta-${encodeURIComponent(proposal.id)}`;
+        trigger.setAttribute('aria-describedby', meta.id);
         controls.set(proposal.id, trigger);
       }
     }
-    const selection = connectWorkspaceSelection(roster, pane, controls, (id, closePreview) => {
+    const selection = connectReviewWorkspace(index, roster, pane, controls, (id, closePreview) => {
       const proposal = id === undefined ? undefined : proposals.get(id);
       pane.dataset.yoursProposalPreviewPane = proposal?.id ?? '';
       if (proposal) renderProposal(pane, proposal, closePreview);
       else yoursEmpty(pane, 'Select a proposal to review its changes.');
-      paintStatus();
-    }, leaveQueueItem);
-    return handoff?.moved ? controls.get(previewId ?? '') ?? queueFilter() : undefined;
+    });
+    return reviewQueueFocus(pane, handoff);
   };
 
-  const renderDueWorkspace = (index: HTMLElement, pane: HTMLElement, result: YoursSnapshot, handoff?: QueueWriteHandoff) => {
-    const visible = result.occurrences.filter(item => matchesSphere(occurrenceRef(item)));
-    const groups = groupDueOccurrences(visible, Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const renderDueWorkspace = (index: HTMLElement, pane: HTMLElement, result: YoursSnapshot,
+    groups: ReturnType<typeof groupDueOccurrences>, handoff?: QueueWriteHandoff) => {
     const occurrences = new Map(groups.flatMap(({ rows }) => rows.map(item => [item.id, item] as const)));
     reconcileQueueSelection([...occurrences.keys()], handoff);
     const roster = el('div', undefined, index); roster.dataset.yoursDueRoster = '';
@@ -2346,32 +3276,35 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const trigger = button(list, '', () => selection.select(item.id), `preview-due:${item.id}`);
         trigger.className = 'yours-queue-row'; trigger.dataset.yoursDueRow = item.id;
         trigger.setAttribute('aria-controls', DUE_PREVIEW_ID);
-        trigger.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
+        if (!compactReview()) trigger.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
         trigger.setAttribute('aria-label', item.title);
         el('strong', item.title, trigger);
-        const detail = item.question ? 'Last-done date unknown' : item.commitment ? taskDueWords(item.commitment)
+        const detail = item.question ? 'Question · Last-done date unknown' : item.commitment ? `Task · ${taskDueWords(item.commitment)}`
           : item.due_on ? `Notice · ${dueOnText(item.due_on)}` : 'Notice';
         const meta = el('small', detail, trigger); meta.id = `recued-yours-due-meta-${encodeURIComponent(item.id)}`;
         trigger.setAttribute('aria-describedby', meta.id);
         controls.set(item.id, trigger);
       }
     }
-    const selection = connectWorkspaceSelection(roster, pane, controls, (id, closePreview) => {
+    const selection = connectReviewWorkspace(index, roster, pane, controls, (id, closePreview) => {
       const item = id === undefined ? undefined : occurrences.get(id);
       pane.dataset.yoursDuePreview = item?.id ?? '';
       if (item) renderOccurrence(pane, item, closePreview);
       else yoursEmpty(pane, 'Select an item to see its deadline and actions.');
-      paintStatus();
-    }, leaveQueueItem);
-    return handoff?.moved ? controls.get(previewId ?? '') ?? queueFilter() : undefined;
+    });
+    return reviewQueueFocus(pane, handoff);
   };
 
   const renderOccasion = (parent: HTMLElement, occasion: Occasion, result: YoursSnapshot, day: string, closePreview?: () => void) => {
     const item = card(parent, occasion.title, { collection: 'occasion', id: occasion.id });
     item.classList.add('yours-event'); item.dataset.yoursOccasion = occasion.id;
-    const { body, footer } = closePreview ? queueCardParts(item, closePreview) : { body: item, footer: undefined };
+    const { header, body, footer, alert } = closePreview ? queueCardParts(item, closePreview, compactReview() ? 'Back to occasions' : undefined)
+      : { header: undefined, body: item, footer: undefined, alert: undefined };
+    if (footer && alert) footer.prepend(alert);
+    if (footer && compactReview()) keepFocusAboveActions(item, footer, true);
     const next = occasionNextDate(occasion, day);
     const waiting = result.occasion_next === true ? occasionWaitingForNext(occasion, day) : undefined;
+    const needsDate = !!waiting && !occasion.muted;
     const held = result.occasion_events?.[occasion.id];
     const calendar = result.settings.occasion_calendar;
     const inChosenCalendar = occasion.in_calendar === true && calendar && !occasion.source && occasion.source_active !== false
@@ -2391,39 +3324,56 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       if (placement) timing.append(placement);
     }
     // The next date is answered here as in Today: a date, or "No next one".
-    if (waiting && !occasion.muted) {
+    if (needsDate) {
       const ask = el('div', undefined, body); ask.setAttribute(YOURS_OCCASION_NEXT_ATTR, occasion.id);
       el('p', 'When is the next one?', ask).className = 'yours-event-date';
-      const fields = closePreview ? el('div', undefined, ask) : ask;
-      if (closePreview) fields.className = 'yours-occasion-date-fields';
+      const fields = el('div', undefined, ask); fields.className = 'yours-occasion-date-fields';
       const dateName = `occasion-next-${occasion.id}`;
-      const nextField = (title: string, name: string, value: string, type: 'date' | 'time') => closePreview || queueDraft?.id === occasion.id
-        ? queueField(fields, occasion.id, title, name, value, type, !!closePreview)
+      const nextField = (title: string, name: string, value: string, type: 'date' | 'time') => footer
+        ? queueField(fields, occasion.id, title, name, value, type, true)
         : label(fields, title, name, value, type, true);
       const on = nextField('Date of the next one', dateName, '', 'date');
       const at = nextField('Time (optional)', `${dateName}-time`, occasion.time ?? '', 'time');
       on.min = day;
-      const answers = yoursActions(ask); const savedFields = [on.name, at.name];
-      button(answers, 'Save', () => write(() => {
-        if (!on.value) throw new Error(`Choose the date of the next “${occasion.title}”, or No next one.`);
-        return options.change({ action: 'occasion.next', id: occasion.id, on: on.value, time: at.value || null });
-      }, false, { savedFields }), `${dateName}-save`).className = 'yours-primary';
+      const answers = footer ?? yoursActions(ask); const savedFields = [on.name, at.name];
+      button(answers, 'Save next date', () => {
+        if (!isAssetDate(on.value) || on.value < day) {
+          showError('Choose today or a later date, or select No next one.', footer ? occasion.id : undefined);
+          on.focus();
+          return;
+        }
+        return write(() => options.change({ action: 'occasion.next', id: occasion.id, on: on.value, time: at.value || null }), false, { savedFields });
+      }, `${dateName}-save`).className = 'yours-primary';
       button(answers, 'No next one', () => write(() => options.change({ action: 'occasion.next', id: occasion.id, on: null }), false, { savedFields }), `${dateName}-none`);
     }
     if (occasion.people.length) el('p', occasion.people.map(id => holderName(id)).join(', '), body);
     if (occasion.source_active === false) el('p', 'Its source was removed or hidden. Reminders are suspended.', body);
     const actions = footer ?? yoursActions(body);
-    button(actions, 'Edit occasion', () => open({ type: 'occasion', occasion }));
-    button(yoursMenu(actions, occasion.title, ['occasion', occasion.id]), 'Delete occasion', () => {
+    const editOccasion = () => open({ type: 'occasion', occasion });
+    const addReminder = occasion.source_next_on !== undefined && !occasion.source ? 'Add reminder' : 'Add habit';
+    const addRule = () => open({ type: 'occasion_rule', occasion });
+    const openOccasion = (host: HTMLElement) => {
+      const hash = `#yours/occasions/occasion/${encodeURIComponent(occasion.id)}`;
+      const record = link(host, 'Open occasion', hash);
+      record.className = 'yours-button'; record.dataset.yoursFocus = 'open-preview-occasion';
+      keepDraftOnRecordLink(record, occasion.id, hash);
+    };
+    if (footer && !needsDate) openOccasion(footer);
+    if (!footer || !needsDate) button(actions, 'Edit occasion', editOccasion);
+    if (!footer) button(actions, addReminder, addRule);
+    const menu = yoursMenu(header ?? actions, occasion.title, ['occasion', occasion.id]);
+    if (footer) {
+      if (needsDate) {
+        openOccasion(menu);
+        button(menu, 'Edit occasion', editOccasion);
+      }
+      button(menu, addReminder, addRule);
+    }
+    button(menu, 'Delete occasion', () => {
       const floor = occasion.rules.some(rule => rule.enabled && rule.consequence === 'floor');
       if (floor && doc.defaultView?.confirm && !doc.defaultView.confirm('Confirm removing this safety, legal or travel clock?')) return;
       return change({ action: 'occasion.delete', id: occasion.id, confirm_floor_delete: floor });
-    });
-    button(actions, occasion.source_next_on !== undefined && !occasion.source ? 'Add reminder' : 'Add habit', () => open({ type: 'occasion_rule', occasion }));
-    if (footer) {
-      const openOccasion = link(footer, 'Open occasion', `#yours/occasions/occasion/${encodeURIComponent(occasion.id)}`);
-      openOccasion.className = 'yours-button'; openOccasion.dataset.yoursFocus = 'open-preview-occasion';
-    }
+    }).className = 'yours-danger';
     const occurrences = result.occurrences.filter(row => row.subject_kind === 'occasion' && row.asset_id === occasion.id);
     const reminders = closePreview ? section(body, 'Reminders') : body;
     if (closePreview && !occasion.rules.length && !occurrences.length) el('p', 'No reminders set.', reminders).className = 'yours-muted';
@@ -2438,8 +3388,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         return change({ action: 'occasion.save', occasion: { ...occasion, rules: occasion.rules.map(value => value.id === rule.id ? { ...value, muted: !value.muted, pinned: true } : value) }, confirm_floor_mute: needs });
       });
     }
-    for (const occurrence of occurrences) renderOccurrence(reminders, occurrence, undefined,
-      closePreview || queueDraft?.id === occasion.id ? occasion.id : undefined);
+    for (const occurrence of occurrences) renderOccurrence(reminders, occurrence, undefined, footer ? occasion.id : undefined);
     // The server reads the history and suggestions for the occasion's own address.
     if (occasion.id === selectedOccasion) {
       if (held?.appointment) {
@@ -2457,7 +3406,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     }
   };
 
-  const renderOccasionWorkspace = (index: HTMLElement, pane: HTMLElement, result: YoursSnapshot, day: string, handoff?: QueueWriteHandoff) => {
+  const renderOccasionWorkspace = (toolbar: HTMLElement, index: HTMLElement, pane: HTMLElement,
+    result: YoursSnapshot, day: string, handoff?: QueueWriteHandoff) => {
     type OccasionRow = { occasion: Occasion; next: string | null };
     const upcoming: OccasionRow[] = []; const needsDate: OccasionRow[] = []; const undated: OccasionRow[] = [];
     for (const occasion of result.occasions) {
@@ -2469,7 +3419,10 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     upcoming.sort((a, b) => a.next!.localeCompare(b.next!) || a.occasion.title.localeCompare(b.occasion.title));
     const occasions = new Map([...upcoming, ...needsDate, ...undated].map(({ occasion }) => [occasion.id, occasion] as const));
     reconcileQueueSelection([...occasions.keys()], handoff);
-    if (handoff?.from && handoff.from === previewId && handoff.order.indexOf(previewId) !== queueOrder.indexOf(previewId)) handoff.moved = true;
+    if (handoff?.from && handoff.from === previewId && handoff.order.indexOf(previewId) !== queueOrder.indexOf(previewId)) {
+      handoff.moved = true;
+      if (compactReview()) compactListScroll = undefined;
+    }
     const roster = el('div', undefined, index); roster.dataset.yoursOccasionRoster = '';
     roster.setAttribute('role', 'group'); roster.setAttribute('aria-label', 'Occasion list');
     if (!occasions.size) yoursEmpty(roster, result.occasions.length ? 'No occasions match this sphere.'
@@ -2484,7 +3437,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const trigger = button(list, '', () => selection.select(occasion.id), `preview-occasion:${occasion.id}`);
         trigger.className = 'yours-queue-row'; trigger.dataset.yoursOccasionRow = occasion.id;
         trigger.setAttribute('aria-controls', OCCASION_PREVIEW_ID);
-        trigger.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
+        if (!compactReview()) trigger.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
         trigger.setAttribute('aria-label', occasion.title);
         el('strong', occasion.title, trigger);
         const past = occasion.source_next_on;
@@ -2497,32 +3450,54 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         controls.set(occasion.id, trigger);
       }
     }
-    const selection = connectWorkspaceSelection(roster, pane, controls, (id, closePreview) => {
+    const followUp = needsDate[0];
+    if (followUp) button(toolbar, `Needs a date · ${needsDate.length}`, () => {
+      const row = controls.get(followUp.occasion.id);
+      if (focusListTarget(row)) row?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }, 'occasion-needs-date');
+    const selection = connectReviewWorkspace(index, roster, pane, controls, (id, closePreview) => {
       const occasion = id === undefined ? undefined : occasions.get(id);
       pane.dataset.yoursOccasionPreview = occasion?.id ?? '';
       if (occasion) renderOccasion(pane, occasion, result, day, closePreview);
       else yoursEmpty(pane, 'Select an occasion to see its date, reminders and calendar status.');
-      paintStatus();
-    }, leaveQueueItem);
-    return handoff?.moved ? controls.get(previewId ?? '') ?? queueFilter() : undefined;
+    });
+    return reviewQueueFocus(pane, handoff);
   };
 
   const renderEpisodeCard = (parent: HTMLElement, episode: EpisodeInput, result: YoursSnapshot, closePreview?: () => void) => {
     const item = card(parent, episode.title, episode.id ? { collection: 'episode', id: episode.id } : undefined);
     item.dataset.yoursEpisode = episode.id ?? '';
-    const { body, footer } = closePreview ? queueCardParts(item, closePreview) : { body: item, footer: undefined };
+    const { header, body, footer, alert } = closePreview ? queueCardParts(item, closePreview, compactReview() ? 'Back to episodes' : undefined)
+      : { header: undefined, body: item, footer: undefined, alert: undefined };
+    if (footer && alert) footer.prepend(alert);
+    if (footer && compactReview()) keepFocusAboveActions(item, footer, true);
     renderEpisodeSummary(body, episode);
-    if (footer && episode.id) {
-      const openEpisode = link(footer, 'Open episode', `#yours/episodes/episode/${encodeURIComponent(episode.id)}`);
-      openEpisode.className = 'yours-button'; openEpisode.dataset.yoursFocus = 'open-preview-episode';
-      return;
+    if (footer) {
+      const date = body.querySelector('.yours-event-date');
+      const sphere = body.querySelector('[data-yours-sphere]');
+      if (date && sphere) {
+        const timing = el('div'); timing.className = 'yours-episode-timing';
+        timing.append(date, sphere); body.prepend(timing);
+      }
     }
-    if (!result.episodes.some(row => row.id === episode.id)) el('p', 'Assembled for this view. Kept only when you correct or annotate it, or a proposal cites it.', item);
+    if (!result.episodes.some(row => row.id === episode.id)) el('p', 'Assembled for this view. Kept only when you correct or annotate it, or a proposal cites it.', body);
     // The record's own address still opens a hidden episode and explains its exclusion.
-    if (result.suppressions.some(row => row.kind === 'episode' && !row.of && row.value === episode.id)) el('p', 'You hid this episode. Remove its exclusion above to show it again.', item);
-    const actions = yoursActions(item);
-    button(actions, 'Correct or annotate', () => open({ type: 'episode', episode }));
-    button(yoursMenu(actions, episode.title, ['episode', episode.id!]), 'Delete and stop suggesting', () => change({ action: 'episode.delete', id: episode.id!, suppress: true })).className = 'yours-danger';
+    if (result.suppressions.some(row => row.kind === 'episode' && !row.of && row.value === episode.id)) {
+      const hidden = el('p', 'You hid this episode. ', body);
+      link(hidden, 'Manage memory exclusions', `${EPISODE_SETTINGS_HASH}/exclusions`);
+    }
+    const actions = footer ?? yoursActions(item);
+    const correction = button(actions, 'Correct or annotate', () => open({ type: 'episode', episode }));
+    if (footer) correction.className = 'yours-primary';
+    const id = episode.id;
+    if (id) {
+      const menu = yoursMenu(header ?? actions, episode.title, ['episode', id]);
+      if (footer) {
+        const openEpisode = link(menu, 'Open episode', `#yours/episodes/episode/${encodeURIComponent(id)}`);
+        openEpisode.className = 'yours-button'; openEpisode.dataset.yoursFocus = 'open-preview-episode';
+      }
+      button(menu, 'Delete and stop suggesting', () => change({ action: 'episode.delete', id, suppress: true })).className = 'yours-danger';
+    }
   };
 
   // Group by the day each episode happened, even when it was recorded later.
@@ -2545,35 +3520,79 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     const visible = result.episodes.filter(episode => matchesSphere({ collection: 'episode', id: episode.id }));
     const episodes = new Map(visible.map(episode => [episode.id, episode] as const));
     reconcileQueueSelection([...episodes.keys()], handoff);
+    if (handoff?.from && handoff.from === previewId && handoff.order.indexOf(previewId) !== queueOrder.indexOf(previewId)) {
+      handoff.moved = true;
+      if (compactReview()) compactListScroll = undefined;
+    }
     const roster = el('div', undefined, index); roster.dataset.yoursEpisodeRoster = '';
     roster.setAttribute('role', 'group'); roster.setAttribute('aria-label', 'Episode timeline');
-    if (!visible.length) yoursEmpty(roster, result.episodes.length ? 'No episodes match this sphere.' : NO_EPISODES);
+    if (!visible.length) yoursEmpty(roster, result.episodes.length ? 'No episodes match this sphere on this page.' : NO_EPISODES);
     const controls = new Map<string, HTMLButtonElement>();
     renderEpisodeDays(roster, visible, (list, episode) => {
       const trigger = button(list, '', () => selection.select(episode.id), `preview-episode:${episode.id}`);
       trigger.className = 'yours-queue-row'; trigger.dataset.yoursEpisodeRow = episode.id;
       trigger.setAttribute('aria-controls', EPISODE_PREVIEW_ID);
-      trigger.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
+      if (!compactReview()) trigger.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
       trigger.setAttribute('aria-label', episode.title);
       el('strong', episode.title, trigger);
-      const detail = [episode.outcome === 'skipped' ? 'Skipped' : undefined, episode.where?.name].filter(Boolean).join(' · ');
+      const detail = [episode.declined ? `Said no${episode.until ? ` until ${yoursCalendarDate(episode.until)}` : ''}` : episode.outcome === 'skipped' ? 'Skipped' : undefined, episode.where?.name].filter(Boolean).join(' · ');
       if (detail) {
         const meta = el('small', detail, trigger); meta.id = `recued-yours-episode-meta-${encodeURIComponent(episode.id)}`;
         trigger.setAttribute('aria-describedby', meta.id);
       }
       controls.set(episode.id, trigger);
     });
-    const selection = connectWorkspaceSelection(roster, pane, controls, (id, closePreview) => {
+    const selection = connectReviewWorkspace(index, roster, pane, controls, (id, closePreview) => {
       const episode = id === undefined ? undefined : episodes.get(id);
       pane.dataset.yoursEpisodePreview = episode?.id ?? '';
       if (episode) renderEpisodeCard(pane, episode, result, closePreview);
       else yoursEmpty(pane, 'Select an episode to see its notes and evidence.');
-      paintStatus();
-    }, leaveQueueItem);
-    return handoff?.moved ? controls.get(previewId ?? '') ?? queueFilter() : undefined;
+    });
+    return reviewQueueFocus(pane, handoff);
   };
 
-  const render = (queueHandoff?: QueueWriteHandoff) => {
+  const renderEpisodeSettings = (parent: HTMLElement, snapshot: YoursSnapshot) => {
+    const management = el('section', undefined, parent); management.className = 'yours-episode-settings';
+    const privacy = yoursDisclosure(management, 'Memory exclusions');
+    privacy.open = segments[2] === 'exclusions';
+    el('p', 'These people, places and date ranges are excluded from every memory suggestion.', privacy);
+    const suppressionKind = select(privacy, 'Exclude', 'exclude-kind', [['person', 'Person'], ['place', 'Place'], ['date_range', 'Date range']], 'person');
+    const excludedPerson = select(privacy, 'Person to exclude', 'exclude-person', personChoices());
+    const excludedPlace = label(privacy, 'Place to exclude', 'exclude-place', '');
+    const blockedFrom = label(privacy, 'Block from', 'exclude-from', '', 'date'); const blockedTo = label(privacy, 'Block through', 'exclude-to', '', 'date');
+    button(privacy, 'Add exclusion', () => write(async () => {
+      if (suppressionKind.value === 'place') { const placed = await options.change({ action: 'place.save', name: excludedPlace.value, aliases: [] });
+        if (!placed.id) throw new Error('Choose a place'); return options.change({ action: 'suppression.save', suppression: { kind: 'place', value: placed.id } }); }
+      if (suppressionKind.value === 'date_range') return options.change({ action: 'suppression.save', suppression: { kind: 'date_range',
+        from: Date.parse(`${blockedFrom.value}T00:00`), to: Date.parse(`${blockedTo.value}T23:59:59.999`) } });
+      return options.change({ action: 'suppression.save', suppression: { kind: 'person', value: excludedPerson.value } });
+    }));
+    // A hidden episode is one row, by its title: the rows for its evidence go with it.
+    for (const suppression of snapshot.suppressions.filter(row => ['person', 'place', 'date_range', 'episode', 'proposal_kind'].includes(row.kind) && !row.of)) {
+      const row = card(privacy, suppression.kind === 'date_range' ? `${new Date(suppression.from!).toLocaleDateString()} – ${new Date(suppression.to!).toLocaleDateString()}`
+        : suppression.kind === 'proposal_kind' ? `Suggestion class: ${suppression.value?.replace(/^recall:/u, '')}`
+        : suppression.kind === 'episode' ? `Episode: ${suppression.label ?? 'one you hid or deleted'}`
+        : `${suppression.kind === 'person' ? 'Person' : 'Place'}: ${contacts.find(contact => (contact.contact_id ?? contact.email) === suppression.value)?.name ?? suppression.value}`);
+      button(row, 'Remove exclusion', () => change({ action: 'suppression.delete', id: suppression.id }));
+    }
+    const aliases = yoursDisclosure(management, 'Place names'); const placeName = label(aliases, 'Place name', 'place-name', ''); const placeAliases = label(aliases, 'Other names (comma-separated)', 'place-aliases', '');
+    button(aliases, 'Save place names', () => change({ action: 'place.save', name: placeName.value, aliases: placeAliases.value.split(',').map(value => value.trim()).filter(Boolean) }));
+    // §15.7 — the switch's home is Settings → Privacy → Learning; the rates are kept here.
+    const recall = yoursDisclosure(management, 'Last time in your overview');
+    el('p', `${snapshot.settings.last_time === 'on' ? 'On.' : snapshot.settings.last_time === 'off' ? 'Off.' : 'Off until you allow it.'} A kind of offer reaches your overview only after at least five scored candidates, at a rate you accept. Settings → Privacy has the same switch.`, recall);
+    for (const rate of snapshot.recall_rates ?? []) {
+      const row = card(recall, lastTimeClassName(rate.class_id)); el('p', `${rate.relevant} relevant of ${rate.scored} scored · ${Math.round(rate.rate * 100)}%${rate.qualified ? ' · your rate is met' : ''}`, row);
+      const minimum = label(row, 'Minimum rate (%)', `rate-${rate.class_id}`, String(Math.round((rate.minimum_rate ?? rate.rate) * 100)), 'number'); minimum.min = '0'; minimum.max = '100';
+      const accept = button(row, 'Accept this rate', () => change({ action: 'recall.class', class_id: rate.class_id, minimum_rate: Number(minimum.value) / 100 })); accept.disabled ||= rate.scored < 5;
+    }
+    if (!(snapshot.recall_rates ?? []).length) el('p', 'Nothing has been measured yet. Recued measures in private and shows no offer meanwhile.', recall);
+    button(recall, snapshot.settings.last_time === 'on' ? 'Turn last time off' : 'Allow last time', () => change({ action: 'settings.update', last_time: snapshot.settings.last_time === 'on' ? 'off' : 'on' }));
+    if (snapshot.history_receipts?.length) { const receipts = section(management, 'Evidence kept before mail retention'); for (const receipt of snapshot.history_receipts) el('p', `${receipt.mailbox} · ${receipt.candidates} candidates · ${new Date(receipt.at).toLocaleDateString()}`, receipts); }
+    button(recall, 'Forget retained memory evidence', () => { if (doc.defaultView?.confirm && !doc.defaultView.confirm('Forget retained memory evidence, dark scores and unaccepted recall offers? Your own records remain.')) return;
+      return change({ action: 'history.forget', confirmed: true }); });
+  };
+
+  const render = (queueHandoff?: QueueWriteHandoff, repaintFocus?: EditorReturnFocus) => {
     if (disposed) return;
     const previousRoster = workspaceRoster();
     if (previousRoster) {
@@ -2581,19 +3600,21 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       const body = pane?.querySelector<HTMLElement>('.yours-preview-body');
       const id = pane?.dataset.yoursAssetPreview ?? pane?.dataset.yoursPursuitPreview ?? pane?.dataset.yoursProposalPreviewPane ?? pane?.dataset.yoursDuePreview ?? pane?.dataset.yoursOccasionPreview ?? pane?.dataset.yoursEpisodePreview;
       const page = readListScroll(scrollHost);
+      const compactQueueReview = root.dataset.yoursQueueReview === 'true';
       workspacePosition = { list: readListScroll(previousRoster), page,
-        ...((pursuitList || queueList) && page.top > 0 ? { outlineTop: readOutlineTop(previousRoster) } : {}),
+        ...(reviewWorkspace && !compactQueueReview && page.top > 0 ? { outlineTop: readOutlineTop(previousRoster) } : {}),
+        ...(reviewWorkspace ? { compactQueueReview } : {}),
         ...(id && body ? { preview: { id, scroll: readListScroll(body) } } : {}) };
     }
     typing = false;
     refreshContext = undefined;
-    layoutPursuitProgress = undefined;
-    assetPickers.splice(0).forEach(picker => picker.destroy());
+    layoutPursuitOverview = undefined;
+    referencePickers.splice(0).forEach(picker => picker.destroy());
     navigationDisposers.splice(0).forEach(dispose => dispose());
     const active = doc.activeElement as HTMLElement | null;
     const focusedElement = active && root.contains(active) ? active : undefined;
-    const focused = focusTarget(focusedElement) ?? (active === doc.body ? refreshingFocus : undefined);
-    const focusedMenu = focusedElement?.closest<HTMLDetailsElement>('[data-yours-menu]')?.dataset.yoursMenu;
+    const focused = repaintFocus ?? focusTarget(focusedElement) ?? (active === doc.body ? refreshingFocus : undefined);
+    const focusedMenu = repaintFocus ? undefined : focusedElement?.closest<HTMLDetailsElement>('[data-yours-menu]')?.dataset.yoursMenu;
     // Carry interaction state only into this repaint, by entity and full field
     // identity. An editor, removed field or closed menu must not leave a cache.
     const openMenus = new Set([...root.querySelectorAll<HTMLDetailsElement>('[data-yours-menu][open]')].map(menu => menu.dataset.yoursMenu!));
@@ -2603,6 +3624,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     }
     writerSetup?.dispose(); writerSetup = undefined;
     root.replaceChildren(); root.dataset.yoursDetail = String(!!selected);
+    root.dataset.yoursAssetDirectory = String(assetList && !editor);
+    root.dataset.yoursQueueReview = 'false';
     const masthead = el('header', undefined, root); masthead.className = 'yours-masthead';
     const introduction = el('div', undefined, masthead); const heading = el('h1', 'Yours', introduction); heading.tabIndex = -1; heading.dataset.yoursHeading = '';
     if (selected) { introduction.className = 'yours-breadcrumb';
@@ -2611,7 +3634,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       // D-342 — a pursuit's page goes back to the Pursuits tab, which lists it.
       const pursuitPage = !!snapshot?.assets[0] && isPursuit(snapshot.assets[0]);
       const back = link(introduction, fromSearch ? 'Back to search' : pursuitPage ? 'Pursuits' : 'Assets',
-        fromSearch ? search.returnHash : pursuitPage ? '#yours/pursuits' : readListContinuity<string>(doc, continuityKey)?.filter ?? '#yours/assets');
+        fromSearch ? search.returnHash : pursuitPage ? '#yours/pursuits' : readListContinuity<AssetListView>(doc, continuityKey)?.filter?.hash ?? '#yours/assets');
       back.setAttribute('aria-label', fromSearch ? 'Back to search' : pursuitPage ? 'Back to pursuits' : 'Back to assets'); }
     const restoreInteraction = () => {
       const menus = new Map([...root.querySelectorAll<HTMLDetailsElement>('[data-yours-menu]')].map(menu => [menu.dataset.yoursMenu!, menu]));
@@ -2622,7 +3645,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         (action ?? menu?.querySelector<HTMLElement>('summary') ?? heading).focus();
       } else if (focused) restoreEditorFocus(focused);
     };
-    el('p', 'Your things, the facts, and what comes next.', introduction);
+    if ((!assetList && !reviewWorkspace && tab !== 'episodes') || editor) el('p', 'Your things, the facts, and what comes next.', introduction);
     button(masthead, 'Refresh', () => editor?.type === 'context' ? refreshContext?.() : editor?.type === 'writer_setup' ? writerSetup?.refresh() : refresh(!editor), 'refresh', 'refresh').classList.add('yours-quiet');
     const navigation = yoursNavigation(root, 'Yours'); navigationDisposers.push(navigation.dispose); const nav = navigation.nav;
     // A pursuit's page sits under the Pursuits tab, which lists it.
@@ -2638,30 +3661,41 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     });
     const status = el('p', message, root); status.setAttribute('role', 'status'); status.dataset.yoursStatus = '';
     const alert = el('p', error, root); alert.setAttribute('role', 'alert'); alert.dataset.yoursError = '';
-    if (!snapshot) { yoursEmpty(root, loading ? 'Loading Yours…' : 'Yours is unavailable. Try Refresh.'); paintStatus(); restoreInteraction(); return; }
-    if (!snapshot.phone_ready && (tab === 'occurrences' || tab === 'occasions' || selected && segments[3] === 'rules')) { const warning = el('p', 'Reminders currently reach only the app. ', root); warning.className = 'yours-notice'; link(warning, 'Choose a phone channel', '#settings/notifications'); }
+    if (!snapshot) {
+      yoursEmpty(root, loading ? 'Loading Yours…' : 'Yours is unavailable. Try Refresh.');
+      if (!loading && lendingDates) button(root, 'Clear lending dates', () => { lendingDates = undefined; return navigateAssets(); });
+      paintStatus(); restoreInteraction(); return;
+    }
+    if (!snapshot.phone_ready && (selectedOccasion || occasionList && editor || selected && segments[3] === 'rules')) {
+      const warning = el('p', 'Reminders currently reach only the app. ', root);
+      warning.className = 'yours-notice'; link(warning, 'Choose a phone channel', '#settings/notifications');
+    }
     content = el('div', undefined, root); content.className = 'yours-content';
     if (editor) { renderEditor(); paintStatus(); return; }
-    const pageHeader = !selected ? yoursPageHeader(content, classesView ? 'Classes' : TAB_LABELS[tab],
+    const queueIntro = reviewWorkspace ? el('div', undefined, content) : undefined;
+    if (queueIntro) queueIntro.setAttribute(`data-yours-${pursuitList ? 'pursuit' : proposalList ? 'proposal' : occasionList ? 'occasion' : episodeList ? 'episode' : 'due'}-intro`, '');
+    const pageTitle = classesView ? 'Classes' : episodeSettings ? 'Memory settings' : selectedTrace ? 'Retained evidence' : TAB_LABELS[tab];
+    const pageHeader = !selected ? yoursPageHeader(queueIntro ?? content, pageTitle,
       classesView ? 'Reusable starting points for the things you keep.' : {
-        assets: 'Keep the useful details. Add reminders when you need them.',
-        pursuits: 'What you are working toward, and where you are with it.',
-        proposals: 'Review suggestions before they become part of your records.',
-        occurrences: 'Tasks, notices and questions your rules made due, overdue first.',
-        occasions: 'Dates and traditions you want to remember.',
-        episodes: 'Experiences you chose to keep, with the evidence behind them.',
+        assets: undefined,
+        pursuits: undefined,
+        proposals: undefined,
+        occurrences: undefined,
+        occasions: undefined,
+        episodes: undefined,
       }[tab]) : undefined;
     // D-405 slice 7 — back to the chat answer that asked for the mailbox, which now says one is connected.
     if (proposalsReturnToChat && tab === 'proposals' && !classesView) {
-      const back = link(content, 'Back to chat', serializeChatAnswerAddress(proposalsReturnToChat)); back.dataset.yoursBackToChat = '';
+      const back = link(queueIntro ?? content, 'Back to chat', serializeChatAnswerAddress(proposalsReturnToChat)); back.dataset.yoursBackToChat = '';
     }
     let filterToolbar: HTMLElement | undefined;
-    let assetListParent = content;
-    let pagedQueueIndex: HTMLElement | undefined;
     let queueFocus: HTMLElement | null | undefined;
-    if (!assetList && !selected && !selectedOccasion && !selectedEpisode && !classesView) {
-      const toolbar = filterToolbar = yoursToolbar(content); toolbar.classList.add('yours-compact-filter');
-      const filter = select(toolbar, 'Sphere on this page', 'sphere-filter', [['', 'All spheres'], ['personal', 'Personal'], ['professional', 'Work'], ['unsorted', 'Unsorted']], sphereFilter);
+    if (!assetList && !selected && !selectedOccasion && !selectedEpisode && !episodeSettings && !selectedTrace && !classesView) {
+      const toolbar = filterToolbar = yoursToolbar(queueIntro ?? content);
+      toolbar.classList.add(proposalList ? 'yours-proposal-toolbar' : dueList ? 'yours-due-toolbar' : 'yours-compact-filter');
+      const filter = select(toolbar, pursuitList || occasionList || episodeList ? 'Sphere' : 'Sphere on this page', 'sphere-filter',
+        [['', 'All spheres'], ['personal', 'Personal'], ['professional', 'Work'], ['unsorted', 'Unsorted']], sphereFilter);
+      if (pursuitList || episodeList) filter.setAttribute('aria-label', 'Sphere on this page');
       filter.addEventListener('change', () => {
         if (queueList && (desktopQueue() || queueDraft) && !leaveQueueItem()) { filter.value = sphereFilter; return; }
         sphereFilter = filter.value; dirty = false; render(); root.querySelector<HTMLSelectElement>('[name=sphere-filter]')?.focus();
@@ -2681,6 +3715,51 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         : button(assetHeader.actions, 'Edit asset', () => open({ type: 'asset', asset }), undefined, 'rename');
       setButtonLabel(editAsset, 'Edit'); editAsset.setAttribute('aria-label', pursuitPage ? 'Edit pursuit' : 'Edit asset');
       if (options.askAsset) { const ask = button(assetHeader.actions, 'Ask about this asset', () => options.askAsset!(assetChatContext(asset, files, filesAvailable))); ask.textContent = 'Ask'; ask.setAttribute('aria-label', 'Ask about this asset'); }
+      const serviceVisits = snapshot.asset_service_visits;
+      const repairs = snapshot.asset_repairs?.asset_id === asset.id ? snapshot.asset_repairs : undefined;
+      const repairPhotos = repairs?.can_attach_photo ? options.files : undefined;
+      const contentsChecks = snapshot.asset_contents_checks?.asset_id === asset.id ? snapshot.asset_contents_checks : undefined;
+      const checkContents = async (origin: EditorReturnFocus, review: AssetContentsReview, returning?: YoursKitReturnReview) => {
+        if (busy || disposed) return;
+        let refreshAfter = false;
+        let repairAssetId: string | undefined;
+        const result = await openAssetContentsCheck(doc, {
+          asset, review, returning, repairPhotos, signal: routeAbort.signal,
+          reload: async () => {
+            refreshAfter = true;
+            const latest = await options.read({ asset_id: asset.id });
+            const kit = latest.assets.find(row => row.id === asset.id && row.created_at === asset.created_at);
+            if (!kit || selected !== asset.id) return;
+            const check = latest.asset_contents_checks;
+            return { name: kit.name, review: check?.asset_id === kit.id ? check.review : undefined,
+              returning: latest.asset_loans?.asset_id === kit.id ? latest.asset_loans.return_review : undefined };
+          },
+          save: async (input, returnReview, repair) => {
+            refreshAfter = true;
+            busy = true;
+            repairAssetId = repair?.asset_id;
+            try {
+              if (returnReview) return await options.change({ action: 'asset.return_with_check', id: asset.id,
+                loan_id: returnReview.loan_id, review_revision: returnReview.revision, request_id: input.request_id,
+                findings: input.findings, ...(repair ? { repair } : {}) });
+              return await options.change({ action: 'asset.check_contents', ...input });
+            } finally { busy = false; }
+          },
+        });
+        if (disposed || selected !== asset.id) return;
+        if (result && repairAssetId && repairAssetId !== asset.id && doc.defaultView) {
+          doc.defaultView.location.hash = `#yours/asset/${encodeURIComponent(repairAssetId)}`;
+          return;
+        }
+        if (result) message = result.message;
+        if (refreshAfter) await refresh(true);
+        if (!disposed) restoreEditorFocus(origin);
+      };
+      const trackServiceCosts = serviceVisits?.cost_summary !== undefined;
+      if (serviceVisits?.asset_id === asset.id && serviceVisits.can_log) {
+        button(assetHeader.actions, 'Log service', () => open({ type: 'service_visit', asset, today: serviceVisits.today,
+          canAttachReceipt: serviceVisits.can_attach_receipt, trackCosts: trackServiceCosts }), 'log-service');
+      }
       // D-339 slice 11 (§5.6) — on a Body, whose numbers the model reads only when the owner allows it:
       // the owner hands over the days the page holds, after seeing them. Slice 18: on every Body, readings or
       // none. The owner: the form is "for early adopt user that hasn't setup fullly or without a paired scale
@@ -2695,11 +3774,37 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       if (pursuitPage && pursuitActive(asset)) {
         button(assetMenu, 'Reached', () => endPursuit(asset, 'reached', snapshot!.related_assets));
         button(assetMenu, 'Let go', () => endPursuit(asset, 'let_go', snapshot!.related_assets));
+        if (schedulePausedUntil(snapshot.pursuit_schedule) !== undefined) button(assetMenu, 'End the pause', () => endPause(asset), 'end-pause');
+        // 2026-12-11 (D-342 §53; the owner: "yes go ahead with 1") — or paused from here, until a day, as the chat can.
+        else if (snapshot.pursuit_schedule && schedulePausable(snapshot.pursuit_schedule)) {
+          const today = snapshot.pursuit_schedule.today;
+          button(assetMenu, 'Pause', origin => open({ type: 'pursuit_pause', asset, today }, origin), 'pause');
+        }
       } else if (pursuitPage) button(assetMenu, 'Bring back', () => bringBack(asset));
+      const replacement = snapshot.asset_replacement;
+      if (options.reviewAssetReplacement && replacement?.can_replace) {
+        button(assetMenu, 'Replace asset', origin => open({ type: 'replace_asset', asset }, origin), 'replace-asset');
+      }
       button(assetMenu, 'Save as class', () => open({ type: 'class', preset: presetForAsset(asset), creating: true }), undefined, 'save');
-      button(assetMenu, 'Delete asset', () => { if (doc.defaultView?.confirm && !doc.defaultView.confirm(`Remove ${asset.name}, its open clocks and bindings? Its ${snapshot!.retirement_impact?.parts ?? 0} parts and ${snapshot!.retirement_impact?.contracts ?? 0} contracts are shown below.`)) return; return change({ action: 'asset.delete', id: asset.id, confirmed: true }); }, undefined, 'delete').classList.add('yours-danger');
+      button(assetMenu, 'Delete asset', () => {
+        const serviceHistory = serviceVisits?.visits.length ? ' Its service history will also be removed.' : '';
+        const checkHistory = contentsChecks?.checks.length ? ' Its contents checks will also be removed.' : '';
+        if (doc.defaultView?.confirm && !doc.defaultView.confirm(`Remove ${asset.name}, its open clocks and bindings?${serviceHistory}${checkHistory} Its ${snapshot!.retirement_impact?.parts ?? 0} parts and ${snapshot!.retirement_impact?.contracts ?? 0} contracts are shown below.`)) return;
+        return change({ action: 'asset.delete', id: asset.id, confirmed: true });
+      }, undefined, 'delete').classList.add('yours-danger');
       const metadata = el('div', undefined, assetHeader.text); metadata.className = 'yours-asset-identity';
       if (asset.holder_contact) el('p', `Held by ${holderName(asset.holder_contact)}`, metadata).setAttribute('data-yours-holder', '');
+      for (const [label, relatives] of [
+        ['Replaced by', replacement?.replaced_by ? [replacement.replaced_by] : []],
+        ['Replaces', replacement?.replaces ?? []],
+      ] as const) {
+        for (const relative of relatives) {
+          const row = el('p', undefined, metadata);
+          const text = `${label} ${relative.name}`;
+          if (relative.available) link(row, text, `#yours/asset/${encodeURIComponent(relative.id)}`);
+          else row.textContent = `${text} (unavailable)`;
+        }
+      }
       placementChip(metadata, { collection: 'asset', id: asset.id });
       const view = assetView;
       const localNavigation = yoursNavigation(content, 'Asset'); navigationDisposers.push(localNavigation.dispose); const localNav = localNavigation.nav; localNav.setAttribute('aria-label', 'Asset sections');
@@ -2719,6 +3824,268 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         overviewSide.dataset.yoursAssetOverviewSide = '';
         overviewSide.setAttribute('aria-label', 'Attention and comparisons');
       }
+      const loans = snapshot.asset_loans;
+      if (assetOverview && loans?.asset_id === asset.id) {
+        const lending = section(overviewMain, 'Lending');
+        lending.setAttribute('aria-label', 'Lending');
+        const actions = sectionActions(lending);
+        const pause = loans.lending_pause;
+        if (pause) {
+          el('p', 'Lending is paused.', lending).className = 'yours-notice';
+          el('p', `${pause.missing_parts.map(part => part.name).join(', ')} reported missing.`, lending);
+          el('p', pause.resume_check_id ? 'Contents verified. Resume lending when ready.'
+            : 'Run a new contents check before resuming lending.', lending).className = 'yours-muted';
+        }
+        const current = loans.current;
+        const loanedWithKit = loans.kit_holds?.some(hold => hold.kind === 'loan');
+        const activeRepair = repairs?.active;
+        const manageRepair = async (origin: EditorReturnFocus, hold?: YoursAssetRepairHold, loanId?: string) => {
+          if (busy || disposed || selected !== asset.id) return;
+          let attempted = false;
+          const result = await openAssetRepairDialog(doc, {
+            asset, hold, loanId, files: repairPhotos, signal: routeAbort.signal,
+            save: async input => {
+              if (busy || disposed || selected !== asset.id) throw new Error('Reopen the asset to manage its repair hold.');
+              busy = true; attempted = true; paintStatus();
+              try { return await options.change(input); }
+              finally { busy = false; if (!disposed) paintStatus(); }
+            },
+          });
+          if (disposed || selected !== asset.id) return;
+          if (result) message = result.message;
+          if (attempted) await refresh(true);
+          if (!disposed) restoreEditorFocus(result && hold ? { ...origin, key: 'asset-report-damage' } : origin);
+        };
+        const moveReservation = async (origin: EditorReturnFocus, source: YoursKitReservationPart,
+          reservation: YoursAssetReservation, today: string, replaceKit = false) => {
+          if (busy || disposed || selected !== asset.id) return;
+          let attempted = false;
+          const result = await openAssetReservationMove(doc, {
+            asset: source, reservation, today, signal: routeAbort.signal,
+            read: options.read, reviewReplacementKit: replaceKit ? options.reviewKitReservation : undefined,
+            save: async input => {
+              if (disposed || busy || selected !== asset.id) throw new Error('Reopen the reservation to move it.');
+              busy = true; attempted = true; paintStatus();
+              try { return await options.change(input); }
+              finally { busy = false; if (!disposed) paintStatus(); }
+            },
+          });
+          if (disposed || selected !== asset.id) return;
+          if (result) message = result.message;
+          if (attempted) await refresh(true);
+          if (!disposed) restoreEditorFocus(result && activeRepair ? { ...origin, key: 'asset-recheck' } : origin);
+        };
+        if (current) {
+          button(actions, 'Record return', async origin => {
+            const review = loans.return_review;
+            if (review?.loan_id === current.id) return checkContents(origin, review.contents, review);
+            await change({ action: 'asset.return', id: asset.id, loan_id: current.id });
+            restoreEditorFocus(origin);
+          }, 'asset-loan');
+          if (loans.can_change_return_date) button(actions, 'Change return date', () =>
+            open({ type: 'loan_due', asset, loan: current, dueOn: current.due_on ?? '' }), 'asset-loan-date');
+          el('p', loanBorrowerWords(current), lending);
+          if (current.included_parts?.length)
+            el('p', `Includes ${current.included_parts.map(part => part.name).join(', ')}`, lending);
+          if (current.due_on) el('p', `Due back ${yoursCalendarDate(current.due_on)}`, lending).className = 'yours-muted';
+        } else if (loans.can_lend) {
+          button(actions, asset.status === 'lent' ? 'Record loan' : 'Lend', () => open({ type: 'lend', asset }), 'asset-loan');
+        }
+        if (repairs?.can_report && !activeRepair) {
+          const openLoan = current && !loans.return_review ? current.id : undefined;
+          button(actions, openLoan ? 'Return with damage…' : 'Report damage…',
+            origin => manageRepair(origin, undefined, openLoan), 'asset-report-damage');
+        }
+        const describeRepair = (parent: HTMLElement, hold: YoursAssetRepairHold) => {
+          el('p', `Reported ${yoursDateTime(hold.reported_at)}`, parent).className = 'yours-muted';
+          el('p', hold.description, parent).style.whiteSpace = 'pre-wrap';
+          const photo = hold.photo;
+          if (photo && options.files) button(parent, `Open damage photo · ${photo.filename}`, () => openFilePreview(doc,
+            { record_id: photo.file_id, filename: photo.filename }, options.files!, routeAbort.signal), `damage-photo:${hold.id}`);
+          else if (photo) el('p', photo.filename, parent);
+          if (hold.recheck) {
+            el('p', `Returned to service ${yoursDateTime(hold.recheck.checked_at)}`, parent).className = 'yours-muted';
+            el('p', hold.recheck.note, parent).style.whiteSpace = 'pre-wrap';
+          }
+        };
+        if (repairs && activeRepair) {
+          const repair = section(lending, 'Lending paused for repair');
+          repair.setAttribute('aria-label', 'Repair hold');
+          describeRepair(repair, activeRepair);
+          if (repairs.can_report) button(repair, 'Return to service…', origin => manageRepair(origin, activeRepair), 'asset-recheck');
+          el('h4', 'Affected reservations', repair);
+          if (!repairs.affected_reservations.length) el('p', 'No upcoming reservations.', repair).className = 'yours-muted';
+          else {
+            const list = el('ul', undefined, repair);
+            for (const booking of repairs.affected_reservations) {
+              const item = el('li', undefined, list);
+              const { reservation } = booking;
+              el('p', `${booking.asset.name} · ${reservation.borrower.name ?? 'Contact no longer on file'} · ${yoursCalendarDate(reservation.pickup_on)} to ${yoursCalendarDate(reservation.due_on)}`, item);
+              const replaceKit = !!reservation.included_parts?.length;
+              if (!replaceKit || options.reviewKitReservation) button(item, 'Move reservation', origin =>
+                moveReservation(origin, booking.asset, reservation, repairs.today, replaceKit), `repair-move:${reservation.id}`);
+            }
+          }
+        }
+        if (repairs?.history.length) {
+          const history = yoursDisclosure(lending, 'Repair history');
+          history.open = openDisclosures.get('Repair history') ?? false;
+          const list = el('ul', undefined, history);
+          const append = (holds: readonly YoursAssetRepairHold[]) => {
+            for (const hold of holds) describeRepair(el('li', undefined, list), hold);
+          };
+          append(repairs.history);
+          let offset = repairs.next_offset;
+          if (offset !== undefined) {
+            const more = button(history, 'Show earlier repairs', async () => {
+              if (offset === undefined) return;
+              more.disabled = true;
+              try {
+                const page = (await options.read({ asset_id: asset.id, repair_offset: offset, mark_shown: false })).asset_repairs;
+                if (disposed || !more.isConnected || page?.asset_id !== asset.id) return;
+                append(page.history);
+                offset = page.next_offset;
+                more.hidden = offset === undefined;
+              } finally { if (more.isConnected) more.disabled = false; }
+            }, 'more-asset-repairs');
+          }
+        }
+        for (const hold of loans.kit_holds ?? []) {
+          const words = hold.kind === 'reservation'
+            ? `Reserved with ${hold.kit_name} · ${yoursCalendarDate(hold.pickup_on)} to ${yoursCalendarDate(hold.due_on)}`
+            : `On loan with ${hold.kit_name}${hold.due_on ? ` · Due back ${yoursCalendarDate(hold.due_on)}` : ''}`;
+          el('p', words, lending);
+        }
+        const blocks = loans.lending_blocks;
+        const reviewBlock = options.reviewLendingBlock;
+        if (blocks && reviewBlock) {
+          const editBlock = async (origin: EditorReturnFocus, block?: YoursAssetLendingBlock) => {
+            if (busy || disposed || selected !== asset.id) return;
+            const appointments = serviceVisits?.asset_id === asset.id ? serviceVisits.next_due.flatMap(due => {
+              const appointment = due.appointment;
+              if (appointment?.state !== 'booked' || appointment.stale) return [];
+              const dates = appointment.event.lending_dates;
+              return dates && dates.through_on >= blocks.today ? [{ title: appointment.event.title, dates }] : [];
+            }) : [];
+            let attempted = false;
+            const result = await openAssetLendingBlock(doc, {
+              asset, today: blocks.today, block, appointments, review: reviewBlock, signal: routeAbort.signal,
+              save: async input => {
+                busy = true; attempted = true; paintStatus();
+                try { return await options.change(input); }
+                finally { busy = false; if (!disposed) paintStatus(); }
+              },
+            });
+            if (disposed || selected !== asset.id) return;
+            if (result) message = result.message;
+            if (attempted) await refresh(true);
+            if (!disposed) restoreEditorFocus(origin);
+          };
+          if (blocks.can_block) button(actions, 'Block dates', origin => editBlock(origin), 'asset-block-dates');
+          const currentBlock = blocks.entries.find(block => block.id === blocks.current_loan_block_id);
+          if (currentBlock) el('p', `The open loan overlaps blocked dates ${lendingDatesWords(currentBlock)}.`, lending).className = 'yours-notice';
+          if (blocks.entries.length) {
+            el('h4', 'Blocked dates', lending);
+            const list = el('ul', undefined, lending);
+            for (const block of blocks.entries) {
+              const entry = el('li', undefined, list);
+              el('p', lendingDatesWords(block), entry);
+              if (block.reason) el('p', block.reason, entry);
+              const blockActions = yoursActions(entry);
+              if (blocks.can_block) button(blockActions, 'Edit blocked dates', origin => editBlock(origin, block), `asset-block-edit:${block.id}`);
+              button(blockActions, 'Clear block', async origin => {
+                await change({ action: 'asset.lending_block.clear', asset_id: asset.id, asset_created_at: asset.created_at,
+                  block_id: block.id, expected_revision: block.revision });
+                if (!disposed) restoreEditorFocus({ ...origin, key: 'asset-block-dates' });
+              }, `asset-block-clear:${block.id}`);
+            }
+          }
+        }
+        const reservations = loans.reservations;
+        if (reservations?.can_reserve) {
+          button(actions, 'Reserve', () => open({ type: 'reservation', asset, pickupOn: '', dueOn: '' }), 'asset-reserve');
+        }
+        if (reservations?.entries.length) {
+          el('h4', 'Reservations', lending);
+          const list = el('ul', undefined, lending);
+          for (const reservation of reservations.entries) {
+            const entry = el('li', undefined, list);
+            const borrower = reservation.borrower;
+            el('p', `Reserved for ${borrower.name ?? 'a contact no longer on file'}`, entry);
+            el('p', `${yoursCalendarDate(reservation.pickup_on)} to ${yoursCalendarDate(reservation.due_on)}`, entry).className = 'yours-muted';
+            if (reservation.included_parts?.length)
+              el('p', `Includes ${reservation.included_parts.map(part => part.name).join(', ')}`, entry);
+            if (reservation.part_conflict) el('p', reservation.part_conflict, entry).className = 'yours-notice';
+            const blocked = blocks?.entries.find(block => block.id === reservation.blocked_by);
+            if (blocked) el('p', `Overlaps blocked dates ${lendingDatesWords(blocked)}. Change the reservation before checkout.`, entry).className = 'yours-notice';
+            if (pause && reservations.today <= reservation.due_on) el('p', 'Checkout is paused for this kit.', entry).className = 'yours-notice';
+            if (activeRepair && reservations.today <= reservation.due_on) el('p', 'Checkout is paused for repair.', entry).className = 'yours-notice';
+            const rowActions = yoursActions(entry);
+            const ref = { id: asset.id, reservation_id: reservation.id, expected_revision: reservation.revision };
+            if (reservations.can_reserve || reservations.can_edit) {
+              if (reservations.today > reservation.due_on) el('p', 'Reservation dates have passed.', entry).className = 'yours-muted';
+              else if (reservations.today >= reservation.pickup_on) {
+                if (asset.status === 'active' && !current && !loanedWithKit) {
+                  const checkout = button(rowActions, 'Check out', () => change({ action: 'asset.reservation.checkout', ...ref }), `asset-checkout:${reservation.id}`);
+                  checkout.disabled ||= !!blocked || !!pause || !!activeRepair || !!reservation.part_conflict;
+                } else if (current && loans.transfer_reservation_id === reservation.id && options.reviewLoanTransfer) {
+                  const review = options.reviewLoanTransfer;
+                  button(rowActions, 'Review transfer', async origin => {
+                    if (busy || disposed || selected !== asset.id) return;
+                    let attempted = false;
+                    const result = await openAssetLoanTransfer(doc, {
+                      request: { ...ref, loan_id: current.id, asset_created_at: asset.created_at },
+                      review, signal: routeAbort.signal,
+                      save: async input => {
+                        if (disposed || busy || selected !== asset.id) throw new Error('Reopen the asset to review this transfer.');
+                        busy = true; attempted = true; paintStatus();
+                        try { return await options.change(input); }
+                        finally { busy = false; if (!disposed) paintStatus(); }
+                      },
+                    });
+                    if (disposed || selected !== asset.id) return;
+                    if (result) message = result.message;
+                    if (attempted) await refresh(true);
+                    if (!disposed) restoreEditorFocus(origin);
+                  }, `asset-transfer:${reservation.id}`);
+                } else {
+                  el('p', 'Waiting for the asset to be returned.', entry).className = 'yours-muted';
+                }
+              }
+              button(rowActions, 'Change reservation', () => open({ type: 'reservation', asset, reservation,
+                borrower: borrower.name ? { id: borrower.contact_id, label: borrower.name } : null,
+                pickupOn: reservation.pickup_on, dueOn: reservation.due_on }), `asset-reservation-edit:${reservation.id}`);
+            }
+            if (reservations.can_move && reservations.today <= reservation.due_on) {
+              button(rowActions, 'Move to another asset', origin => moveReservation(origin, asset, reservation, reservations.today),
+                `asset-reservation-move:${reservation.id}`);
+            }
+            button(rowActions, 'Cancel reservation', () => change({ action: 'asset.reservation.cancel', ...ref }), `asset-reservation-cancel:${reservation.id}`);
+          }
+        }
+        if (loans.history.length) {
+          const history = yoursDisclosure(lending, 'Loan history');
+          history.open = openDisclosures.get('Loan history') ?? false;
+          const list = el('ul', undefined, history);
+          for (const loan of loans.history) {
+            const entry = el('li', undefined, list);
+            el('p', `Lent to ${loan.borrower.name ?? 'a contact no longer on file'} on ${yoursCalendarDate(episodeDay(loan.lent_at))}`, entry);
+            if (loan.due_on) el('p', `Due back ${yoursCalendarDate(loan.due_on)}`, entry).className = 'yours-muted';
+            const outcome = loan.transfer_to ? `Transferred to ${loan.transfer_to.borrower.name ?? 'a contact no longer on file'}`
+              : loan.outcome === 'returned' ? 'Returned' : `Loan ended · ${ASSET_STATUS_WORDS[loan.outcome]}`;
+            el('p', `${outcome} on ${yoursCalendarDate(episodeDay(loan.closed_at))}`, entry).className = 'yours-muted';
+            const checkId = loan.return_check_id;
+            if (checkId) button(entry, 'View return check', () => openReturnContentsCheck(doc, {
+              signal: routeAbort.signal,
+              read: async () => {
+                const reply = await options.read({ asset_id: asset.id, contents_check_id: checkId });
+                const sameAsset = reply.assets.some(row => row.id === asset.id && row.created_at === asset.created_at);
+                if (sameAsset && selected === asset.id && reply.asset_contents_check?.id === checkId) return reply.asset_contents_check;
+              },
+            }), `return-check:${loan.id}`);
+          }
+        }
+      }
       const pursuitWorkspace = pursuitPage && assetOverview ? el('div', undefined, panels.overview) : undefined;
       if (pursuitWorkspace) pursuitWorkspace.dataset.yoursPursuitOverview = '';
       const pursuitAbout = pursuitPage ? section(pursuitWorkspace ?? panels.overview, 'Pursuit') : undefined;
@@ -2727,7 +4094,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const about = pursuitAbout; about.dataset.yoursPursuitFacts = '';
         // D-339 slice 15 — a goal on a Body: where it stands, from the Body's reading.
         const goalProgress = snapshot.goal_progress?.find(row => row.pursuit_id === asset.id);
-        const rows: Array<[string, string, string?]> = [...pursuitFacts(asset, 'page', goalProgress), ...(pursuitActive(asset) ? [] : [['Ended', pursuitEndingWords(asset)] as [string, string]])];
+        const rows: Array<[string, string, string?]> = [...pursuitFacts(asset, 'page', goalProgress, snapshot.pursuit_schedule, snapshot.pursuit_outline), ...(pursuitActive(asset) ? [] : [['Ended', pursuitEndingWords(asset)] as [string, string]])];
         if (!rows.length) el('p', 'Edit it to add its horizon, why it matters and where you are with it.', about).className = 'yours-muted';
         else { const facts = el('dl', undefined, about); facts.className = 'yours-facts';
           for (const [name, value, path] of rows) {
@@ -2747,6 +4114,81 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           link(goalActions, 'Open its Body', `#yours/asset/${encodeURIComponent(kept.asset_id)}`).dataset.yoursGoalBody = kept.asset_id;
         }
       }
+      // 2026-12-06 (the owner: "yes go ahead", to milestones as dated parts; D-342 §39) — its path: the milestones under it,
+      // by date, reached ones ticked, the next one marked, and a field to add one. A server older than this sends none.
+      if (pursuitPage && snapshot.pursuit_milestones && asset.settings.milestone !== true) {
+        const path = section(pursuitWorkspace ?? panels.overview, 'Path'); path.dataset.yoursPursuitPath = '';
+        if (pursuitWorkspace) path.setAttribute('aria-label', 'Path');
+        const milestones = snapshot.pursuit_path ?? [];
+        if (milestones.length) {
+          const list = el('ol', undefined, path); list.className = 'yours-pursuit-path';
+          for (const milestone of milestones) {
+            const row = el('li', undefined, list); row.dataset.yoursMilestone = milestone.id; row.dataset.status = milestone.status;
+            el('span', `${milestone.status === 'reached' ? '✓ ' : milestone.status === 'let_go' ? '– ' : ''}${milestone.name}`, row);
+            const words = [milestone.on ? yoursCalendarDate(milestone.on) : 'No date yet', milestone.status === 'reached' ? 'Reached'
+              : milestone.status === 'let_go' ? 'Let go' : milestone.next ? 'Next' : '', milestone.through ? `Under ${milestone.through.name}` : '']
+              .filter(Boolean).join(' · ');
+            el('span', ` · ${words}`, row).className = 'yours-muted';
+          }
+        } else el('p', 'No milestones yet. A milestone is a date to reach on the way, such as an exam or an application.', path).className = 'yours-muted';
+        const form = el('form', undefined, path); form.className = 'yours-pursuit-milestone-add';
+        const name = el('input', undefined, form); name.type = 'text'; name.placeholder = 'Add a milestone'; name.setAttribute('aria-label', 'Milestone');
+        const on = el('input', undefined, form); on.type = 'date'; on.setAttribute('aria-label', 'Milestone date');
+        const add = el('button', 'Add', form); add.type = 'submit';
+        form.addEventListener('submit', event => {
+          event.preventDefault(); const title = name.value.trim(); if (!title) return;
+          const day = isAssetDate(on.value) ? on.value : undefined;
+          void change({ action: 'asset.create', class_id: PURSUIT_CLASS_ID, input: { name: title, belongs_to: asset.id, settings: { milestone: true },
+            ...(day ? { dates: { target_on: day } } : {}), idempotency_key: `yours:${globalThis.crypto.randomUUID()}` } });
+        });
+      }
+      // 2026-12-06 (D-342 §35; the owner: "a completed tasks contribute to the pursuit") — its tasks: the open ones to tick
+      // done, then the done ones, each a day worked on it. A server older than this sends none, and none shows.
+      const tasks = pursuitPage && snapshot.pursuit_tasks ? section(pursuitWorkspace ?? panels.overview, 'Tasks') : undefined;
+      if (tasks && snapshot.pursuit_tasks) {
+        tasks.dataset.yoursPursuitTasks = '';
+        if (pursuitWorkspace) tasks.setAttribute('aria-label', 'Tasks');
+        const composerFocus = () => desktopMedia?.matches
+          ? focusTarget(tasks.querySelector<HTMLElement>('[data-yours-pursuit-task-title]')) : undefined;
+        const localDay = (at: number) => { const day = new Date(at);
+          return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`; };
+        if (snapshot.pursuit_tasks.length) {
+          const list = el('ul', undefined, tasks); list.className = 'yours-pursuit-tasks';
+          for (const task of snapshot.pursuit_tasks) {
+            const row = el('li', undefined, list); row.dataset.yoursPursuitTask = task.id; row.dataset.done = String(task.done);
+            el('span', task.title, row);
+            const when = task.done ? task.completed_at !== undefined ? `Done ${yoursCalendarDate(localDay(task.completed_at))}` : 'Done'
+              : task.due_at !== undefined ? `Due ${yoursCalendarDate(localDay(task.due_at))}` : '';
+            if (when) el('span', ` · ${when}`, row).className = 'yours-muted';
+            if (!task.done && options.pursuitTasks) button(row, 'Done', () => write(async () => {
+              await options.pursuitTasks!.done(task.id); return { message: `${task.title}: done. It counts as a day worked on it.` };
+            }, false, undefined, composerFocus()), `pursuit-task-done:${task.id}`);
+          }
+        } else el('p', 'No tasks yet. A task for it counts as a day worked on it once it is done.', tasks).className = 'yours-muted';
+        if (options.pursuitTasks) {
+          const owner = JSON.stringify([asset.id, asset.source_id, asset.created_at]);
+          if (pursuitTaskDraft?.owner !== owner) pursuitTaskDraft = undefined;
+          const form = el('form', undefined, tasks); form.className = 'yours-pursuit-task-add';
+          const input = el('input', undefined, form); input.type = 'text'; input.placeholder = 'Add a task for it';
+          input.setAttribute('aria-label', 'Add a task for it'); input.dataset.yoursPursuitTaskTitle = '';
+          input.dataset.yoursFocus = 'pursuit-task-title';
+          input.value = pursuitTaskDraft?.text ?? '';
+          input.addEventListener('input', () => {
+            pursuitTaskDraft = { owner, text: input.value };
+            typing = !!input.value;
+          });
+          const add = el('button', 'Add', form); add.type = 'submit';
+          form.addEventListener('submit', event => {
+            event.preventDefault(); const title = input.value.trim(); if (!title) return;
+            const submitted = pursuitTaskDraft;
+            void write(async () => {
+              await options.pursuitTasks!.add({ title, pursuit_id: asset.id });
+              if (pursuitTaskDraft === submitted) pursuitTaskDraft = undefined;
+              return { message: `Added: ${title}.` };
+            }, false, undefined, composerFocus());
+          });
+        }
+      }
       // D-343 slice 5 — its history: what the owner recorded doing or skipping on it in Close the day,
       // the latest first, each to correct or hide as an occasion's history is. A server older than
       // the slice sends a pursuit's page no history of its own (no `pursuit_activity`), so none shows.
@@ -2756,9 +4198,28 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const activity = snapshot.pursuit_activity[asset.id];
         if (activity) el('p', `Last worked on ${yoursCalendarDate(activity.last_on)}${activity.days_30 > 0
           ? ` · ${activity.days_30 === 1 ? '1 day' : `${activity.days_30} days`} in the last 30` : ''}`, history).className = 'yours-muted';
-        // The server lists a pursuit's page the episodes that cite it.
-        for (const episode of snapshot.episodes) renderCitedEpisode(history, episode, { collection: 'asset', id: asset.id }, !!pursuitWorkspace);
-        if (!snapshot.episodes.length) el('p', 'Nothing recorded yet. What you tell Close the day about it is kept here.', history).className = 'yours-muted';
+        // 2026-12-06 (the owner: "and the history shows that?"; D-342 §37) — its History from a server that keeps one: what
+        // Close the day recorded and the tasks finished, of it and of its parts, newest first.
+        if (snapshot.pursuit_history) {
+          for (const line of snapshot.pursuit_history) {
+            if (line.kind === 'record') renderCitedEpisode(history, line.episode, { collection: 'asset', id: asset.id }, !!pursuitWorkspace, line.through?.name);
+            else {
+              const item = card(history, line.task.title); item.classList.add('yours-event'); item.dataset.yoursHistoryTask = line.task.id;
+              el('p', episodeDateWords({ from: line.at, to: line.at }), item).className = 'yours-event-date';
+              el('p', 'Done · task', item).className = 'yours-muted';
+              if (line.through) el('p', `Through ${line.through.name}`, item).className = 'yours-muted';
+            }
+          }
+          if (snapshot.pursuit_history_more) button(history, 'Show earlier', () => {
+            pursuitHistoryLimit = { id: asset.id, limit: (pursuitHistoryLimit?.id === asset.id ? pursuitHistoryLimit.limit : YOURS_PURSUIT_HISTORY_DEFAULT) + YOURS_PURSUIT_HISTORY_DEFAULT };
+            void refresh(true);
+          }, 'pursuit-history-more');
+          if (!snapshot.pursuit_history.length) el('p', 'Nothing recorded yet. What you tell Close the day about it, and the tasks for it you finish, are kept here.', history).className = 'yours-muted';
+        } else {
+          // The server lists a pursuit's page the episodes that cite it.
+          for (const episode of snapshot.episodes) renderCitedEpisode(history, episode, { collection: 'asset', id: asset.id }, !!pursuitWorkspace);
+          if (!snapshot.episodes.length) el('p', 'Nothing recorded yet. What you tell Close the day about it is kept here.', history).className = 'yours-muted';
+        }
       }
       const openItems = section(overviewSide, 'Needs attention');
       const attention = yoursDisclosure(openItems, 'Open items'); attention.className = 'yours-attention'; attention.dataset.yoursDisclosure = `attention:${asset.id}`;
@@ -2801,7 +4262,9 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const actions = yoursActions(item); button(actions, 'Edit rule', () => open({ type: 'rule', asset, rule }), undefined, 'rename');
         if (options.context) button(actions, 'Explain this rule', () => open({ type: 'context', request: { root: { kind: 'rule', asset_id: asset.id, rule_id: rule.id } } }), `explain-rule-${rule.id}`);
         button(actions, rule.muted ? 'Unmute' : 'Mute', () => { const confirmed = rule.consequence !== 'floor' || rule.muted || !doc.defaultView?.confirm || doc.defaultView.confirm('Stop reminders for this safety, legal or travel clock? Its obligation stays open.');
-          if (confirmed) return change({ action: 'rule.save', asset_id: asset.id, rule: { ...rule, muted: !rule.muted }, confirm_floor_mute: true }); });
+          if (confirmed) return change({ action: 'rule.save', asset_id: asset.id, rule: { ...rule, muted: !rule.muted }, confirm_floor_mute: true,
+            ...(rule.when.kind === 'interval' && rule.when.mileage ? { expected_mileage_service: {
+              serviced_on: asset.dates.last_serviced_on ?? null, mileage: rule.when.mileage } } : {}) }); });
         button(yoursMenu(actions, rule.title, ['rule', asset.id, rule.id]), 'Delete rule', () => { if (rule.consequence === 'floor' && doc.defaultView?.confirm && !doc.defaultView.confirm('Remove this safety, legal or travel clock and cancel its open occurrence?')) return;
           return change({ action: 'rule.delete', asset_id: asset.id, rule_id: rule.id, confirm_floor_delete: true }); }).className = 'yours-danger';
       }
@@ -2945,6 +4408,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         unset.dataset.yoursDisclosure = JSON.stringify(['body-readings-unset', asset.id]);
         el('summary', `No value yet (${String(unknownReadings)})`, unset).dataset.yoursFocus = 'body-readings-unset';
       }
+      let pursuitProgress: HTMLElement | undefined;
       for (const [name, reading] of Object.entries(asset.readings)) {
         // A goal pursuit's progress is its Body's reading (D-339 slice 15), shown in its Pursuit section.
         if (name === 'progress' && pursuitGoal) continue;
@@ -2986,7 +4450,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const trends = snapshot?.reading_trends;
         const trend = trends?.asset_id === asset.id ? trends.readings.find(row => row.field === name) : undefined;
         if (reading && trend) renderReadingSparkline(item, assetObservationFieldName(name), trend);
-        if (reading) renderEvidence(item, reading.evidence, fieldEvidence(asset, `readings.${name}`));
+        if (reading) renderEvidence(item, reading.evidence, fieldEvidence(asset, 'readings', name));
         const actions = yoursActions(item); const update = button(actions, 'Update reading', () => open({ type: 'reading', asset, field: name }), `reading-${name}`); update.textContent = 'Update'; update.setAttribute('aria-label', 'Update reading');
         if (goalField && reading) button(actions, goal ? 'Change goal' : 'Set a goal', () => open({ type: 'goal', body_id: asset.id, body_name: asset.name, field: goalField,
           now: { value: reading.value, unit: reading.unit },
@@ -2995,6 +4459,15 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         if (goalField && reading) button(actions, range ? 'Change range' : 'Set your range', () => open({ type: 'range', body_id: asset.id, field: goalField,
           now: { value: reading.value, unit: reading.unit }, ...(range ? { own: range } : {}) }), `range-${name}`).dataset.yoursRangeAction = name;
         const more = yoursMenu(actions, `${assetObservationFieldName(name)} reading`, ['field', asset.id, 'readings', name]);
+        if (options.readingHistory) button(more, 'Reading history', loadEditor(async () => {
+          try {
+            const page = await options.readingHistory!.list({ asset_id: asset.id, field: name });
+            return { type: 'reading_history', asset, field: name, page };
+          } catch (cause) {
+            if (classifyRpcError(cause).code === 'unknown_method') throw new Error('Update your Recued server to open reading history.');
+            throw cause;
+          }
+        }), `reading-history-${name}`);
         button(more, 'Use in a rule', () => open({ type: 'rule', asset, initialField: { group: 'readings', field: name } }), `use-reading-${name}`);
         button(more, 'Keep updated from a source', () => open({ type: writerEditor(`readings.${name}`), asset, field: `readings.${name}` }), `writer-reading-${name}`);
         if (reading) button(more, 'Add evidence', () => open({ type: 'evidence', asset, group: 'readings', field: name }), `evidence-reading-${name}`);
@@ -3002,21 +4475,12 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         observationControls(item, `readings.${name}`, reading);
         if (name === 'progress' && pursuitWorkspace && pursuitAbout && desktopMedia) {
           item.dataset.yoursPursuitProgress = '';
-          // Keep the original card and its open controls when the layout changes.
-          const slot = doc.createComment('Pursuit progress');
-          item.before(slot);
-          layoutPursuitProgress = () => {
-            const desktop = desktopMedia.matches;
-            if (desktop === (item.parentElement === pursuitAbout)) return;
-            const active = doc.activeElement as HTMLElement | null;
-            if (desktop) pursuitAbout.append(item); else slot.after(item);
-            if (active && item.contains(active)) {
-              active.focus({ preventScroll: true });
-              active.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-            }
-          };
-          layoutPursuitProgress();
+          pursuitProgress = item;
         }
+      }
+      if (pursuitWorkspace && pursuitAbout && desktopMedia && (tasks || pursuitProgress)) {
+        layoutPursuitOverview = mountPursuitOverviewLayout({ workspace: pursuitWorkspace, about: pursuitAbout,
+          assetId: asset.id, media: desktopMedia, tasks, progress: pursuitProgress });
       }
       // D-339 slice 14 — BMI, worked out from the latest height and weight, never stored. WHO's range is an
       // adult's, so it shows for an adult, or when the Body has no birth date to say otherwise.
@@ -3045,7 +4509,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         }
         if (source) renderAssetSource(item, source, `${asset.id}:observations.${name}`, source.kind === 'observation' ? writerName(source.ref) : undefined);
         else el('small', 'Source not recorded.', item);
-        if (observation) renderEvidence(item, observation.evidence, fieldEvidence(asset, `observations.${name}`));
+        if (observation) renderEvidence(item, observation.evidence, fieldEvidence(asset, 'observations', name));
         const actions = yoursActions(item); button(actions, 'Update condition', () => open({ type: 'condition', asset, field: name }), `condition-${name}`);
         const more = yoursMenu(actions, `${assetObservationFieldName(name)} condition`, ['field', asset.id, 'observations', name]);
         button(more, 'Use in a rule', () => open({ type: 'rule', asset, initialField: { group: 'observations', field: name } }), `use-condition-${name}`);
@@ -3101,6 +4565,43 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       }
       if (!factRows.length) yoursEmpty(facts, 'No facts recorded yet. Add a name and a value, such as length and 25 meters.');
       const related = section(overviewMain, 'Belongs to, parts and contracts');
+      const contentsReview = contentsChecks?.review;
+      if (contentsReview) {
+        const actions = sectionActions(related);
+        button(actions, 'Check contents', origin => checkContents(origin, contentsReview), 'check-contents');
+        const lending = loans?.asset_id === asset.id ? loans : undefined;
+        const pause = lending?.lending_pause;
+        const reviewPause = options.reviewLendingPause;
+        const checkId = lending?.pause_from_check_id;
+        if (reviewPause && checkId) button(actions, 'Pause lending', async origin => {
+          if (busy || disposed || selected !== asset.id) return;
+          let refreshAfterReview = false;
+          const result = await openAssetLendingPause(doc, {
+            asset, checkId, signal: routeAbort.signal,
+            review: async input => {
+              try { return await reviewPause(input); }
+              catch (cause) { refreshAfterReview ||= classifyRpcError(cause).code === 'resource_changed'; throw cause; }
+            },
+            save: async input => {
+              busy = true; refreshAfterReview = true; setError(''); paintStatus();
+              try { return await options.change(input); }
+              finally { busy = false; if (!disposed) paintStatus(); }
+            },
+          });
+          if (disposed || selected !== asset.id) return;
+          if (result) message = result.message;
+          if (refreshAfterReview) await refresh(true);
+          if (!disposed) restoreEditorFocus(refreshAfterReview ? { ...origin, key: 'check-contents' } : origin);
+        }, 'pause-lending');
+        if (pause?.resume_check_id) {
+          const check_id = pause.resume_check_id;
+          button(actions, 'Resume lending', async origin => {
+            await change({ action: 'asset.lending.resume', asset_id: asset.id, asset_created_at: asset.created_at,
+              pause_id: pause.id, check_id });
+            if (!disposed) restoreEditorFocus({ ...origin, key: 'check-contents' });
+          }, 'resume-lending');
+        }
+      }
       const parent = snapshot.related_assets.find(row => row.id === asset.belongs_to);
       if (parent) link(related, `Belongs to ${parent.name}`, `#yours/asset/${encodeURIComponent(parent.id)}`);
       else el('p', asset.belongs_to ? 'The parent asset is unavailable.' : 'No parent asset.', related);
@@ -3221,6 +4722,195 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           layout();
         }
       }
+      if (view === 'activity' && contentsChecks?.checks.length) {
+        const checks = section(panels.activity, 'Contents checks');
+        checks.setAttribute('aria-label', 'Contents checks');
+        const list = yoursList(checks);
+        const seen = new Set<string>();
+        const append = (rows: typeof contentsChecks.checks) => {
+          let first: HTMLElement | undefined;
+          for (const check of rows) {
+            if (seen.has(check.id)) continue;
+            seen.add(check.id);
+            const details = el('details', undefined, list);
+            details.className = 'yours-card';
+            const summary = el('summary', undefined, details);
+            first ??= summary;
+            el('time', yoursDateTime(check.checked_at), summary).dateTime = new Date(check.checked_at).toISOString();
+            const counts = (['missing', 'found', 'on_loan'] as const).map(outcome => {
+              const count = check.parts.filter(part => part.outcome === outcome).length;
+              return count ? `${count} ${contentsOutcomeLabel[outcome].toLowerCase()}` : '';
+            }).filter(Boolean);
+            summary.append(` · ${counts.join(' · ')}`);
+            details.append(contentsFindings(doc, check));
+          }
+          return first;
+        };
+        append(contentsChecks.checks);
+        let offset = contentsChecks.next_offset;
+        if (offset !== undefined) {
+          const older = button(checks, 'Show older checks', async () => {
+            if (offset === undefined) return;
+            older.disabled = true;
+            try {
+              const page = (await options.read({ asset_id: asset.id, contents_check_offset: offset })).asset_contents_checks;
+              if (!older.isConnected || page?.asset_id !== asset.id) return;
+              const first = append(page.checks);
+              offset = page.next_offset;
+              older.hidden = offset === undefined;
+              first?.focus();
+            } finally { older.disabled = false; }
+          }, 'older-contents-checks');
+        }
+      }
+      if (view === 'activity' && serviceVisits?.asset_id === asset.id) {
+        const services = section(panels.activity, 'Service history');
+        services.setAttribute('aria-label', 'Service history');
+        const workspace = el('div', undefined, services);
+        workspace.dataset.yoursServiceWorkspace = '';
+        const plan = el('section', undefined, workspace);
+        plan.dataset.yoursServicePlan = '';
+        plan.setAttribute('aria-label', 'Next service');
+        plan.hidden = !serviceVisits.next_due.length;
+        if (serviceVisits.next_due.length > 1) el('h4', 'Next service', plan);
+        for (const due of serviceVisits.next_due) {
+          const label = serviceVisits.next_due.length === 1 ? 'Next service due' : `${due.title} due`;
+          const row = el('div', undefined, plan);
+          row.dataset.yoursServiceDue = '';
+          const line = el('p', `${label} `, row);
+          line.className = 'yours-service-due-date';
+          el('time', yoursCalendarDate(due.due_on), line).dateTime = due.due_on;
+          if (due.mileage) {
+            const { target, remaining, unit, calendar_due_on } = due.mileage;
+            const reason = assetServiceDueReason(due.mileage);
+            if (reason) el('p', reason, row);
+            el('p', target === null ? 'Add the odometer at the last service to set the mileage limit.'
+              : `Mileage limit · ${formatOdometer(target)} ${unit}${remaining !== null && remaining > 0
+                ? ` · ${formatOdometer(remaining)} ${unit} remaining` : ''}`, row);
+            if (target !== null && remaining === null) el('p', 'Record the current odometer to check the mileage limit.', row);
+            if (calendar_due_on !== due.due_on) el('p', `Calendar limit · ${yoursCalendarDate(calendar_due_on)}`, row);
+          }
+          const appointment = due.appointment;
+          const revision = due.appointment_revision;
+          if (!appointment && !(revision && options.serviceAppointmentChoices)) continue;
+          const booking = el('div', undefined, row);
+          booking.dataset.yoursServiceBooking = '';
+          if (appointment?.state === 'booked') {
+            const { event } = appointment;
+            el('p', `${event.tentative ? 'Tentative for' : 'Booked for'} ${serviceAppointmentDate(event)} · ${event.title}`, booking);
+            if (appointment.stale) el('small', 'Calendar sync is out of date. This is the last saved time.', booking);
+          } else if (appointment) {
+            const messages = {
+              cancelled: 'Appointment cancelled. Rebooking needed.',
+              missing: 'Appointment missing from Calendar. Rebook or link another event.',
+              unavailable: 'Appointment unavailable. Check the Calendar connection or try again.',
+            };
+            el('p', messages[appointment.state], booking).className = 'yours-notice';
+          }
+          if (appointment?.state === 'booked' || (revision && options.serviceAppointmentChoices)) {
+            const actions = yoursActions(booking);
+            if (appointment?.state === 'booked') {
+              const { slug, record_id } = appointment.event.ref;
+              link(actions, 'Open appointment', calendarEventContextHref({ slug, recordId: record_id }));
+            }
+            if (revision && options.serviceAppointmentChoices) {
+              button(actions, appointment ? 'Change appointment' : 'Link appointment', origin =>
+                open({ type: 'service_appointment', asset, due: { ...due, appointment_revision: revision } }, origin),
+                `service-appointment:${due.rule_id}`);
+            }
+          }
+        }
+        const visits = el('section', undefined, workspace);
+        visits.dataset.yoursServiceVisits = '';
+        visits.setAttribute('aria-label', 'Service visits');
+        const top = el('header', undefined, visits);
+        top.dataset.yoursServiceVisitsHeader = '';
+        el('h4', 'Visits', top);
+        const costs = serviceVisits.cost_summary;
+        if (costs && (costs.totals.length || costs.missing_count)) {
+          const totals = el('div', undefined, top);
+          totals.dataset.yoursServiceTotals = '';
+          if (costs.totals.length) {
+            const amounts = costs.totals.map(cost => formatMinorAmount(cost.amount_minor, cost.currency));
+            el('p', `Recorded service costs · ${amounts.join(' · ')}`, totals);
+          }
+          if (costs.missing_count) {
+            const count = costs.missing_count;
+            el('p', `${count} ${count === 1 ? 'visit' : 'visits'} without a recorded cost`, totals).className = 'yours-muted';
+          }
+        }
+        if (!serviceVisits.visits.length) yoursEmpty(visits, 'No service visits recorded.');
+        const list = yoursList(visits);
+        const seen = new Set<string>();
+        const append = (entries: typeof serviceVisits.visits) => {
+          let first: HTMLElement | undefined;
+          for (const visit of entries) {
+            if (seen.has(visit.id)) continue;
+            seen.add(visit.id);
+            const item = card(list, yoursCalendarDate(visit.serviced_on)); first ??= item.querySelector('h3')!;
+            item.dataset.yoursServiceVisit = '';
+            el('p', visit.work_performed, item).className = 'yours-service-work';
+            if (visit.odometer) {
+              el('p', `Odometer · ${formatOdometer(visit.odometer.value)} ${visit.odometer.unit}`, item).className = 'yours-service-odometer';
+            }
+            if (visit.cost) el('p', `Cost · ${formatMinorAmount(visit.cost.amount_minor, visit.cost.currency)}`, item).className = 'yours-service-cost';
+            const receipt = visit.receipt;
+            const revision = visit.revision;
+            const canCorrect = serviceVisits.can_correct && revision !== undefined && options.reviewServiceCorrection;
+            if (receipt || canCorrect) {
+              const sources = el('div', undefined, item);
+              sources.className = 'yours-service-visit-actions';
+              const actions = canCorrect || (receipt && options.files) ? yoursActions(sources) : sources;
+              if (receipt && options.files) {
+                const open = button(actions, 'Open receipt', () =>
+                  openFilePreview(doc, { record_id: receipt.file_id, filename: receipt.filename }, options.files!, routeAbort.signal));
+                open.setAttribute('aria-label', `Open receipt · ${receipt.filename}`);
+              }
+              if (canCorrect) {
+                button(actions, 'Correct visit', origin =>
+                  open({ type: 'service_visit', asset, today: serviceVisits.today, canAttachReceipt: false,
+                    trackCosts: trackServiceCosts, visit: { ...visit, revision } }, origin),
+                `correct-service:${visit.id}`);
+              }
+              if (receipt) el('small', receipt.filename, sources).className = 'yours-muted';
+            }
+            if (visit.last_correction) {
+              const history = el('details', undefined, item);
+              el('summary', 'Last correction', history);
+              el('p', `Corrected ${yoursDateTime(visit.last_correction.corrected_at)}`, history);
+              el('p', `Previous service date · ${yoursCalendarDate(visit.last_correction.serviced_on)}`, history);
+              el('p', visit.last_correction.work_performed, history).style.whiteSpace = 'pre-wrap';
+              const previousOdometer = visit.last_correction.odometer;
+              if (previousOdometer || visit.odometer) {
+                const previous = previousOdometer ? `${formatOdometer(previousOdometer.value)} ${previousOdometer.unit}` : 'None recorded';
+                el('p', `Previous odometer · ${previous}`, history);
+              }
+              const previousCost = visit.last_correction.cost;
+              if (previousCost || visit.cost) {
+                const previousAmount = previousCost ? formatMinorAmount(previousCost.amount_minor, previousCost.currency) : 'No cost recorded';
+                el('p', `Previous cost · ${previousAmount}`, history);
+              }
+            }
+          }
+          return first;
+        };
+        append(serviceVisits.visits);
+        let offset = serviceVisits.next_offset;
+        if (offset !== undefined) {
+          const older = button(visits, 'Show older services', async () => {
+            if (offset === undefined) return;
+            older.disabled = true;
+            try {
+              const page = (await options.read({ asset_id: asset.id, service_visit_offset: offset })).asset_service_visits;
+              if (!older.isConnected || page?.asset_id !== asset.id) return;
+              const first = append(page.visits);
+              offset = page.next_offset;
+              older.hidden = offset === undefined;
+              if (first) { first.tabIndex = -1; first.focus(); }
+            } finally { older.disabled = false; }
+          }, 'older-services');
+        }
+      }
       const events = timeline?.entries ?? [];
       const handoffs = snapshot.observation_handoffs ?? [];
       const activityWorkspace = view === 'activity' && !pursuitPage && events.length && handoffs.length
@@ -3253,8 +4943,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         el('p', `Recorded by you · ${yoursDateTime(entry.source.at)}${value ? ` · observed ${yoursDateTime(value.as_of)}` : ''}`, item);
       }
     } else if (tab === 'assets') {
-      link(pageHeader!.actions, classesView ? 'Assets' : 'Classes', classesView ? '#yours/assets' : '#yours/assets/classes');
       if (classesView) {
+        link(pageHeader!.actions, 'Assets', '#yours/assets');
         button(pageHeader!.actions, 'Create class', () => open({ type: 'class', creating: true, preset: { id: newClassId(), name: '', version: 1, origin: 'owner', fields: { dates: {}, readings: {}, observations: {}, settings: {} }, rules: [], audience: 'owner', retirement: 'part' } })).className = 'yours-primary';
         const list = yoursList(content);
         for (const preset of snapshot.classes) { const item = card(list, `${preset.name} · v${preset.version}`, undefined, ['class', preset.id]);
@@ -3268,117 +4958,219 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           const actions = yoursActions(item); button(actions, preset.origin === 'owner' ? 'Edit class' : 'Make my own copy', () => open({ type: 'class', preset: structuredClone(preset) }));
           if (preset.origin === 'owner') button(yoursMenu(actions, preset.name, ['class', preset.id]), 'Delete class', () => { if (!doc.defaultView?.confirm || doc.defaultView.confirm('Delete this preset? Existing assets keep their own rules.')) return change({ action: 'class.delete', id: preset.id }); }).className = 'yours-danger'; }
       }
-      else { button(pageHeader!.actions, 'Create asset', () => open({ type: 'asset' })).className = 'yours-primary';
+      else {
+        button(pageHeader!.actions, 'Create asset', () => open({ type: 'asset' })).className = 'yours-primary';
+        const actions = yoursMenu(pageHeader!.actions, 'Assets', ['assets', 'directory']);
+        link(actions, 'Classes', '#yours/assets/classes').className = 'yours-button';
+        link(actions, 'Equipment inventory', assetInventoryHref()).className = 'yours-button';
         renderedAssetListHash = assetListHash(page);
-        let preview: HTMLElement | undefined;
-        if (desktopMedia?.matches) {
-          const workspace = el('div', undefined, content); workspace.dataset.yoursAssetWorkspace = '';
-          assetListParent = el('div', undefined, workspace); assetListParent.className = 'yours-asset-index';
-          preview = el('section', undefined, workspace);
-          preview.id = ASSET_PREVIEW_ID;
-          preview.setAttribute('aria-label', 'Asset preview');
-        }
-        const toolbar = yoursToolbar(assetListParent); toolbar.classList.add('yours-asset-toolbar');
+        const usePreview = desktopMedia?.matches === true;
+        const toolbar = yoursToolbar(content);
+        toolbar.classList.add('yours-asset-toolbar');
         const searchRow = el('div', undefined, toolbar); searchRow.className = 'yours-search-row';
         const query = label(searchRow, 'Find assets', 'search', search, 'search', true);
+        query.placeholder = 'Find assets';
+        query.parentElement!.replaceChildren(query);
         const applySearch = () => { search = query.value.trim(); return navigateAssets(); };
         button(searchRow, 'Search', applySearch);
         query.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); void applySearch(); } });
         const filters = yoursDisclosure(searchRow, 'Filters'); filters.classList.add('yours-asset-filters');
-        const filter = select(filters, 'Show assets', 'asset-filter', [['', 'All assets'], ['missing_facts', 'Missing facts'], ['overdue', 'Overdue dates']], assetFilter);
-        filter.addEventListener('change', () => { assetFilter = filter.value as typeof assetFilter; search = query.value.trim(); void navigateAssets(); });
+        const filter = select(filters, 'Show assets', 'asset-filter', [['', 'All assets'], ...Object.entries(ASSET_FILTER_LABELS)], assetFilter);
+        filter.addEventListener('change', () => {
+          assetFilter = filter.value as typeof assetFilter;
+          lendingDates = undefined;
+          search = query.value.trim();
+          void navigateAssets();
+        });
         const sphere = select(filters, 'Asset sphere', 'asset-sphere', [['', 'All spheres'], ['personal', 'Personal'], ['professional', 'Work'], ['unsorted', 'Unsorted']], assetSphere);
         sphere.addEventListener('change', () => { assetSphere = sphere.value as typeof assetSphere; search = query.value.trim(); void navigateAssets(); });
         const applied = assetFiltersApplied(snapshot);
-        if (assetFilter && snapshot.asset_filter?.kind !== assetFilter) el('p', 'Asset filters are unavailable on this server. Choose All assets to view your assets.', assetListParent);
-        if (assetSphere && snapshot.asset_sphere !== assetSphere) el('p', 'Asset sphere filters are unavailable on this server. Choose All spheres to view your assets.', assetListParent);
-        const meta = el('div', undefined, assetListParent); meta.className = 'yours-list-meta';
+        const lending = lendingSearchFor(snapshot);
+        const availability = new Map(lending?.entries.map(entry => [entry.asset_id, entry]));
+        const lendingToday = snapshot.asset_lending_availability?.today;
+        if (lendingToday) button(searchRow, lendingDates ? 'Change lending dates' : 'Check lending dates', async () => {
+          const term = query.value.trim();
+          const dates = await chooseAssetLendingDates(doc, lendingToday, lendingDates, routeAbort.signal);
+          if (!dates || disposed) return;
+          lendingDates = dates;
+          assetFilter = '';
+          search = term;
+          await navigateAssets();
+        }, 'check-lending-dates');
+        const results = el('div', undefined, toolbar);
+        results.className = 'yours-asset-results';
         if (applied) {
-          const count = el('p', `${snapshot.total_assets} ${search || assetFilter || assetSphere ? 'matching ' : ''}asset${snapshot.total_assets === 1 ? '' : 's'}`, meta); count.dataset.yoursAssetCount = '';
+          const count = el('p', `${snapshot.total_assets} ${search || assetFilter || assetSphere ? 'matching ' : ''}asset${snapshot.total_assets === 1 ? '' : 's'}`, results);
+          count.dataset.yoursAssetCount = '';
+          const more = (page + 1) * 50 < snapshot.total_assets;
+          if (page > 0 || more) {
+            const pages = el('nav', undefined, results);
+            pages.className = 'yours-pages yours-asset-pages';
+            pages.setAttribute('aria-label', 'Pages');
+            const addPageLink = (label: string, target: number) => {
+              const hash = assetListHash(target);
+              const anchor = link(pages, label, hash);
+              anchor.className = 'yours-button';
+              anchor.addEventListener('click', event => {
+                if (!event.defaultPrevented && event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+                  pagingDestination = hash;
+                }
+              });
+            };
+            if (page > 0) addPageLink('Previous', page - 1);
+            if (more) addPageLink('Next', page + 1);
+          }
         }
-        for (const text of [assetFilter === 'missing_facts' ? 'Missing facts' : assetFilter ? 'Overdue dates' : '', assetSphere === 'personal' ? 'Personal' : assetSphere === 'professional' ? 'Work' : assetSphere ? 'Unsorted' : '', search ? `“${search}”` : ''].filter(Boolean)) el('span', text, meta).className = 'yours-filter-chip';
-        if (assetFilter || assetSphere || search) button(meta, 'Clear filters', () => { assetFilter = ''; assetSphere = ''; search = ''; return navigateAssets(); }).className = 'yours-quiet';
+        const meta = el('div', undefined, toolbar);
+        meta.className = 'yours-list-meta yours-asset-facets';
+        if (assetFilter) {
+          const remove = link(meta, `${ASSET_FILTER_LABELS[assetFilter]} ×`, assetListHash(0, ''));
+          remove.className = 'yours-button';
+          remove.setAttribute('aria-label', assetFilter === 'on_loan' ? 'Remove filter' : 'Remove attention filter');
+        }
+        if (assetSphere) el('span', sphereLabel(assetSphere), meta).className = 'yours-filter-chip';
+        if (lendingDates) {
+          el('span', `${yoursCalendarDate(lendingDates.pickup_on)} to ${yoursCalendarDate(lendingDates.due_on)}`, meta).className = 'yours-filter-chip';
+          button(meta, 'Clear lending dates', () => { lendingDates = undefined; return navigateAssets(); }).className = 'yours-quiet';
+        }
+        if (assetFilter || assetSphere || search) button(meta, 'Clear filters', () => {
+          assetFilter = ''; assetSphere = ''; search = ''; lendingDates = undefined; return navigateAssets();
+        }).className = 'yours-quiet';
+        if (lendingDates && !lending) el('p', 'Lending dates could not be checked. Refresh or clear the dates to see assets.', content);
+        if (assetFilter && snapshot.asset_filter?.kind !== assetFilter) el('p', 'Asset filters are unavailable on this server. Choose All assets to view your assets.', content);
+        if (assetSphere && snapshot.asset_sphere !== assetSphere) el('p', 'Asset sphere filters are unavailable on this server. Choose All spheres to view your assets.', content);
+        if (lending && snapshot.total_assets > 0) el('p',
+          `${lending.counts.available} available · ${lending.counts.due_back} due back before pickup · ${lending.counts.blocked} unavailable`, content);
         if (applied) {
-          if (assetFilter) el('p', assetFilter === 'missing_facts' ? 'Facts required by enabled rules.'
-            : preview ? 'Due dates before today. Estimated dates are labelled in the preview.'
-            : 'Due dates before today. Estimates are labelled on each card.', assetListParent);
-          if (assetFilter && snapshot.asset_filter?.unavailable) el('p', `${snapshot.asset_filter.unavailable} asset${snapshot.asset_filter.unavailable === 1 ? '' : 's'} could not be checked. Choose All assets to review ${snapshot.asset_filter.unavailable === 1 ? 'it' : 'them'}.`, assetListParent);
-          if (!snapshot.assets.length) yoursEmpty(assetListParent, search || assetFilter || assetSphere ? 'No assets match these filters.' : 'No assets yet. Create one, or review the proposals from local receipts.');
+          if (assetFilter && assetFilter !== 'on_loan') el('p', assetFilter === 'missing_facts' ? 'Facts required by enabled rules.'
+            : usePreview ? 'Due dates before today. Estimated dates are labelled in the preview.'
+            : 'Due dates before today. Estimates are labelled on each card.', content);
+          if (assetFilter && snapshot.asset_filter?.unavailable) el('p', `${snapshot.asset_filter.unavailable} asset${snapshot.asset_filter.unavailable === 1 ? '' : 's'} could not be checked. Choose All assets to review ${snapshot.asset_filter.unavailable === 1 ? 'it' : 'them'}.`, content);
+          if (!snapshot.assets.length) yoursEmpty(content, lending ? 'No lending assets match this search.' : assetFilter === 'on_loan' ? 'No matching loans.'
+            : search || assetFilter || assetSphere ? 'No assets match these filters.' : 'No assets yet. Create one, or review the proposals from local receipts.');
         }
-        if (assetFilter) link(assetListParent, 'Remove attention filter', assetListHash(0, ''));
         const assets = applied ? snapshot.assets : [];
-        if (preview) renderAssetWorkspace(assetListParent, preview, assets, snapshot);
-        else {
+        if (usePreview) {
+          const workspace = el('div', undefined, content);
+          workspace.dataset.yoursAssetWorkspace = '';
+          const index = el('div', undefined, workspace);
+          index.className = 'yours-asset-index';
+          const preview = el('section', undefined, workspace);
+          preview.id = ASSET_PREVIEW_ID;
+          preview.setAttribute('aria-label', 'Asset preview');
+          renderAssetWorkspace(index, preview, assets, snapshot);
+        } else {
           const list = yoursList(content);
+          list.classList.add('yours-asset-directory-list');
+          const loans = new Map(snapshot.asset_open_loans?.map(loan => [loan.asset_id, loan]));
           for (const asset of assets) {
             const item = card(list, '', { collection: 'asset', id: asset.id }); item.dataset.yoursAsset = asset.id;
             const href = `#yours/asset/${encodeURIComponent(asset.id)}`;
-            link(item.querySelector('h3')!, asset.name, href).dataset.yoursAssetName = '';
-            const identity = el('div', undefined, item); identity.className = 'yours-asset-identity';
+            const heading = item.querySelector('h3')!;
+            link(heading, asset.name, href).dataset.yoursAssetName = '';
+            const identity = el('div', undefined, item);
+            identity.className = 'yours-asset-identity';
+            identity.append(heading);
             el('p', assetIdentity(asset, snapshot), identity).className = 'yours-asset-meta';
-            const sphere = item.querySelector<HTMLElement>('[data-yours-sphere]'); if (sphere) identity.append(sphere);
-            renderAssetSummary(item, asset, snapshot);
+            item.prepend(identity);
             const openAsset = link(item, '›', href);
             openAsset.setAttribute('aria-label', 'Open asset'); openAsset.title = `Open ${asset.name}`; openAsset.dataset.yoursOpenAsset = '';
+            const entry = availability.get(asset.id);
+            const loan = loans.get(asset.id);
+            if (lending && entry) {
+              const details = el('div', undefined, item);
+              details.className = 'yours-asset-row-details';
+              showAvailability(details, entry);
+              reserveCheckedAsset(details, asset, lending.dates, entry);
+            } else if (loan) el('p', loanSummary(loan), item).className = 'yours-asset-row-details';
+            else renderAssetSummary(item, asset, snapshot, true);
           }
         }
       }
     } else if (tab === 'pursuits') {
-      // D-342 §7 — active pursuits as a tree by parent; ended ones folded away below. A server
-      // that does not echo the filter has no pursuits, and its list would hold every asset.
-      if (snapshot.pursuits !== 'only') yoursEmpty(content, 'Your Recued server needs an update to keep pursuits.');
-      else {
+      // A server that does not echo the filter cannot distinguish pursuits from other assets.
+      if (snapshot.pursuits !== 'only') {
+        filterToolbar?.remove();
+        yoursEmpty(content, 'Your Recued server needs an update to keep pursuits.');
+      } else {
         const pursuits = snapshot.assets;
         button(pageHeader!.actions, 'Add pursuit', () => open({ type: 'pursuit', pursuits })).className = 'yours-primary';
-        if (desktopMedia?.matches) {
-          renderedPursuitWorkspace = true;
-          const workspace = el('div', undefined, content); workspace.dataset.yoursPursuitWorkspace = '';
-          const index = el('div', undefined, workspace); index.className = 'yours-pursuit-index';
-          if (filterToolbar) index.append(filterToolbar);
-          const preview = el('section', undefined, workspace); preview.id = PURSUIT_PREVIEW_ID;
-          preview.setAttribute('aria-label', 'Pursuit preview');
-          renderPursuitWorkspace(index, preview, snapshot);
-        } else {
-          const pursuitLink = (item: HTMLElement, asset: Asset) => {
-            const name = link(item.querySelector('h3')!, asset.name, `#yours/asset/${encodeURIComponent(asset.id)}`);
-            name.dataset.yoursAssetName = ''; name.dataset.yoursFocus = `preview-pursuit:${asset.id}`;
-          };
-          const rows = pursuitTree(pursuits);
-          if (!rows.length) yoursEmpty(content, 'Nothing yet. Add a goal for this year, or a habit for life.');
-          const list = yoursList(content); list.dataset.yoursPursuits = '';
-          for (const { asset, depth } of rows) {
-            const item = card(list, '', { collection: 'asset', id: asset.id }, ['pursuit', asset.id]); item.dataset.yoursPursuit = asset.id;
-            item.classList.add('yours-pursuit'); if (depth) item.style.setProperty('--yours-pursuit-depth', String(Math.min(depth, 4)));
-            pursuitLink(item, asset);
-            // The indent shows a part; the words say it for a screen reader too.
-            const parent = depth ? pursuits.find(row => row.id === asset.belongs_to) : undefined;
-            if (parent) { const part = el('p', `Part of ${parent.name}`); part.className = 'yours-muted'; part.dataset.yoursPursuitParent = parent.id; item.querySelector('h3')!.after(part); }
-            renderPursuitFacts(item, asset, snapshot);
-            renderPursuitActions(yoursActions(item), asset, pursuits);
-          }
-          const ended = endedPursuits(pursuits);
-          if (ended.length) {
-            const host = yoursDisclosure(content, `Ended · ${ended.length}`); host.dataset.yoursDisclosure = ENDED_PURSUITS;
-            for (const asset of ended) {
-              const item = card(host, '', undefined, ['pursuit', asset.id]); item.dataset.yoursPursuit = asset.id;
-              pursuitLink(item, asset);
-              el('p', pursuitEndingWords(asset), item).className = 'yours-state';
-              renderPursuitActions(yoursActions(item), asset, pursuits);
-            }
-          }
+        const toolbar = filterToolbar!; toolbar.classList.add('yours-pursuit-toolbar');
+        renderedPursuitWorkspace = true;
+        const workspace = el('div', undefined, content); workspace.dataset.yoursPursuitWorkspace = '';
+        workspace.toggleAttribute('data-yours-compact-queue', compactReview());
+        const index = el('div', undefined, workspace); index.className = 'yours-pursuit-index';
+        const preview = el('section', undefined, workspace); preview.id = PURSUIT_PREVIEW_ID;
+        preview.setAttribute('aria-label', 'Pursuit preview');
+        queueFocus = renderPursuitWorkspace(toolbar, index, preview, snapshot);
+        if (snapshot.total_assets > pursuits.length) {
+          el('p', `The first ${pursuits.length} of ${snapshot.total_assets} pursuits are shown.`, queueIntro).className = 'yours-muted';
         }
-        if (snapshot.total_assets > pursuits.length) el('p', `The first ${pursuits.length} of ${snapshot.total_assets} pursuits are shown.`, content).className = 'yours-muted';
       }
     } else if (tab === 'proposals') {
-      const desktop = desktopQueue();
-      const management = desktop ? el('div') : content; if (desktop) management.className = 'yours-proposal-settings';
-      const kind = select(filterToolbar ?? content, 'Proposal kind', 'proposal-kind', [['', 'All kinds'], ...PROACTIVE_PROPOSAL_KINDS.map(value => [value, value.replaceAll('_', ' ')] as [string, string])], proposalKind);
+      const intro = queueIntro!;
+      const toolbar = filterToolbar!;
+      const kind = select(toolbar, 'Proposal kind', 'proposal-kind', [['', 'All kinds'], ...PROACTIVE_PROPOSAL_KINDS.map(value => [value, value.replaceAll('_', ' ')] as [string, string])], proposalKind);
+      toolbar.prepend(kind.parentElement!);
       kind.addEventListener('change', () => {
-        if ((desktop || queueDraft) && !leaveQueueItem()) { kind.value = proposalKind; return; }
-        proposalKind = kind.value as typeof proposalKind; page = 0; dirty = false;
-        if (doc.defaultView?.location) doc.defaultView.location.hash = `#yours/proposals${proposalKind ? `/kind/${proposalKind}` : ''}`; else void refresh(true); });
+        if (!leaveQueueItem()) { kind.value = proposalKind; return; }
+        proposalKind = kind.value as typeof proposalKind; page = 0;
+        const hash = proposalListHash();
+        nextProposalView = { hash, revealFirst: false };
+        if (doc.defaultView?.location) doc.defaultView.location.hash = hash; else void refresh(true);
+      });
+      const groups = groupedProposals(snapshot.proposals);
+      const results = el('div', undefined, toolbar); results.className = 'yours-proposal-results';
+      const total = snapshot.matching_proposals ?? snapshot.total_proposals;
+      const pageCount = groups.reduce((count, group) => count + group.rows.length, 0);
+      const pageOnly = !!sphereFilter || (!!proposalKind && snapshot.matching_proposals === undefined);
+      const count = pageOnly ? pageCount : total;
+      el('p', `${count} proposal${count === 1 ? '' : 's'}${pageOnly ? ' on this page' : ''}`, results).dataset.yoursProposalCount = '';
+      const hasNext = (page + 1) * 50 < total;
+      if (page > 0 || hasNext) {
+        const pages = el('nav', undefined, results); pages.className = 'yours-pages yours-proposal-pages';
+        pages.setAttribute('aria-label', 'Pages');
+        const pageLink = (title: string, target: number) => {
+          const hash = proposalListHash(target);
+          const anchor = link(pages, title, hash); anchor.className = 'yours-button';
+          anchor.addEventListener('click', event => {
+            if (!event.defaultPrevented && event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+              nextProposalView = { hash, revealFirst: true };
+            }
+          });
+        };
+        if (page > 0) pageLink('Previous', page - 1);
+        if (hasNext) pageLink('Next', page + 1);
+      }
+
+      const actions = yoursMenu(pageHeader!.actions, 'Proposals', ['proposals', 'settings']);
+      const menu = actions.parentElement as HTMLDetailsElement;
+      const management = el('div', undefined, intro); management.className = 'yours-proposal-settings';
+      const managementPanel = (title: string, id: string) => {
+        const host = yoursDisclosure(management, title);
+        host.dataset.yoursDisclosure = `proposals:${id}`;
+        host.open = openDisclosures.get(host.dataset.yoursDisclosure) ?? false;
+        host.hidden = !host.open;
+        button(actions, title, () => {
+          menu.open = false;
+          host.hidden = false; host.open = true;
+          host.querySelector('summary')?.focus();
+        });
+        host.addEventListener('toggle', () => {
+          if (!host.open && host.contains(doc.activeElement)) menu.querySelector('summary')?.focus();
+          host.hidden = !host.open;
+        });
+        return host;
+      };
+      const trust = managementPanel('What is read', 'intake');
+      el('p', 'Recued checks stored mail facts on this server for likely durable purchases. Unaccepted proposals stay here until you decide. Pharmacy and health purchases are excluded. Accepted assets remain yours.', trust);
+      el('p', `${snapshot.intake.emails_read} emails read locally · ${snapshot.intake.receipts_found} source records checked · ${snapshot.intake.likely_assets} likely assets`, trust);
+      for (const source of snapshot.sources) { const input = checked(trust, source.name, `source-${source.id}`, source.enabled); input.addEventListener('change', () => { void change({ action: 'source.set', id: source.id, enabled: input.checked }); }); }
+      for (const suppression of snapshot.suppressions.filter(row => row.kind === 'merchant')) { const item = el('p', `Stopped: ${suppression.value}`, trust); button(item, 'Allow again', () => change({ action: 'suppression.delete', id: suppression.id })); }
+      button(trust, 'Check local receipts', () => change({ action: 'intake.scan' }));
+      button(trust, 'Forget unaccepted extractions', () => { if (doc.defaultView?.confirm && !doc.defaultView.confirm('Forget unaccepted extractions? Emails and assets you accepted remain yours.')) return; return change({ action: 'intake.forget', confirmed: true }); });
       if (snapshot.subscribers?.length) {
-        const host = el('details', undefined, management); el('summary', 'Event subscribers', host);
+        const host = managementPanel('Event subscribers', 'subscribers');
         el('p', 'Select the contract each subscriber uses for event values and subsequent reads. A revoked selection stops access. Review grants in Contracts.', host);
         for (const subscriber of snapshot.subscribers) {
           const choices: Array<[string, string]> = [['', 'Ordinary owner automation'], ...(snapshot.subscriber_contracts ?? []).map(row => [row.id, row.name] as [string, string])];
@@ -3389,7 +5181,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       }
       // §15.4 — what the owner answered on Today stays restorable here.
       if (snapshot.situation_dismissals?.length) {
-        const host = el('details', undefined, management); host.dataset.yoursDismissals = ''; el('summary', `Hidden from Today · ${snapshot.situation_dismissals.length}`, host);
+        const host = managementPanel(`Hidden from Today · ${snapshot.situation_dismissals.length}`, 'dismissals');
+        host.dataset.yoursDismissals = '';
         for (const row of snapshot.situation_dismissals) {
           const item = el('p', `${row.scope === 'kind' ? `Every ${row.kind.replaceAll('_', ' ')} item` : row.label} · ${row.code === 'not_now' && row.until
             ? `until ${new Date(row.until).toLocaleString()}` : row.code === 'never_this_kind' ? 'never this kind' : 'not this one'}`, host);
@@ -3397,7 +5190,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         }
       }
       for (const issue of snapshot.subscriber_issues ?? []) {
-        const item = card(content, 'A situation subscriber needs reconciliation');
+        const item = card(intro, 'A situation subscriber needs reconciliation');
         el('p', 'This run may have performed an action before its result was lost. It will not run again automatically. Review its effects before acknowledging it.', item);
         link(item, 'Review run', serializeLogsRunAddress({ runId: issue.run_id }));
         button(item, 'I reconciled this run', () => {
@@ -3405,146 +5198,136 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           return change({ action: 'subscriber.reconciled', subscriber_id: issue.subscriber_id, revision: issue.revision, run_id: issue.run_id });
         });
       }
-      const trust = yoursDisclosure(management, 'What is read'); el('p', 'Recued checks stored mail facts on this server for likely durable purchases. Unaccepted proposals stay here until you decide. Pharmacy and health purchases are excluded. Accepted assets remain yours.', trust);
-      el('p', `${snapshot.intake.emails_read} emails read locally · ${snapshot.intake.receipts_found} source records checked · ${snapshot.intake.likely_assets} likely assets`, trust);
-      for (const source of snapshot.sources) { const input = checked(trust, source.name, `source-${source.id}`, source.enabled); input.addEventListener('change', () => { void change({ action: 'source.set', id: source.id, enabled: input.checked }); }); }
-      for (const suppression of snapshot.suppressions.filter(row => row.kind === 'merchant')) { const item = el('p', `Stopped: ${suppression.value}`, trust); button(item, 'Allow again', () => change({ action: 'suppression.delete', id: suppression.id })); }
-      button(trust, 'Check local receipts', () => change({ action: 'intake.scan' }));
-      button(trust, 'Forget unaccepted extractions', () => { if (doc.defaultView?.confirm && !doc.defaultView.confirm('Forget unaccepted extractions? Emails and assets you accepted remain yours.')) return; return change({ action: 'intake.forget', confirmed: true }); });
-      if (desktop) {
-        renderedPagedQueue = true;
-        const workspace = el('div', undefined, content); workspace.dataset.yoursProposalWorkspace = '';
-        const index = pagedQueueIndex = el('div', undefined, workspace); index.className = 'yours-proposal-index';
-        if (filterToolbar) { filterToolbar.prepend(kind.parentElement!); index.append(filterToolbar); }
-        const preview = el('section', undefined, workspace); preview.id = PROPOSAL_PREVIEW_ID;
-        preview.setAttribute('aria-label', 'Proposal preview');
-        queueFocus = renderProposalWorkspace(index, preview, snapshot, queueHandoff);
-        content.append(management);
-      } else {
-        for (const { lane, title, rows } of groupedProposals(snapshot.proposals)) {
-          const host = section(content, title);
-          acceptProposalGroup(host, lane, rows);
-          rows.forEach(proposal => renderProposal(host, proposal));
-        }
-        if (!snapshot.proposals.length) yoursEmpty(content, 'No proposals waiting.');
-        content.append(trust);
-      }
+      renderedPagedQueue = true;
+      const workspace = el('div', undefined, content); workspace.dataset.yoursProposalWorkspace = '';
+      workspace.toggleAttribute('data-yours-compact-queue', compactReview());
+      const index = el('div', undefined, workspace); index.className = 'yours-proposal-index';
+      const preview = el('section', undefined, workspace); preview.id = PROPOSAL_PREVIEW_ID;
+      preview.setAttribute('aria-label', 'Proposal preview');
+      queueFocus = renderProposalWorkspace(index, preview, snapshot, groups, queueHandoff);
     } else if (tab === 'occurrences') {
-      if (desktopQueue()) {
-        renderedDueWorkspace = true;
-        const workspace = el('div', undefined, content); workspace.dataset.yoursDueWorkspace = '';
-        const index = el('div', undefined, workspace); index.className = 'yours-due-index';
-        if (filterToolbar) index.append(filterToolbar);
-        const preview = el('section', undefined, workspace); preview.id = DUE_PREVIEW_ID;
-        preview.setAttribute('aria-label', 'Due preview');
-        queueFocus = renderDueWorkspace(index, preview, snapshot, queueHandoff);
-      } else {
-        el('p', 'Everything still open, including what is more than seven days away.', content);
-        [...snapshot.occurrences].sort((a, b) => (a.due_on ?? '9999').localeCompare(b.due_on ?? '9999')).forEach(item => renderOccurrence(content, item));
-        if (!snapshot.occurrences.length) yoursEmpty(content, 'Nothing is due. Tasks and notices from your rules appear here when they come up.');
+      const visible = snapshot.occurrences.filter(item => matchesSphere(occurrenceRef(item)));
+      const groups = groupDueOccurrences(visible, Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone);
+      const toolbar = filterToolbar!;
+      const count = el('p', `${visible.length} item${visible.length === 1 ? '' : 's'}`, toolbar);
+      count.dataset.yoursDueCount = '';
+      if (!snapshot.phone_ready) {
+        const notice = el('p', 'App-only reminders. ', toolbar);
+        notice.className = 'yours-due-delivery';
+        link(notice, 'Choose a phone channel', '#settings/notifications');
       }
+      renderedDueWorkspace = true;
+      const workspace = el('div', undefined, content); workspace.dataset.yoursDueWorkspace = '';
+      workspace.toggleAttribute('data-yours-compact-queue', compactReview());
+      const index = el('div', undefined, workspace); index.className = 'yours-due-index';
+      const preview = el('section', undefined, workspace); preview.id = DUE_PREVIEW_ID;
+      preview.setAttribute('aria-label', 'Due preview');
+      queueFocus = renderDueWorkspace(index, preview, snapshot, groups, queueHandoff);
     } else if (tab === 'occasions') {
-      button(pageHeader!.actions, 'Create occasion', () => open({ type: 'occasion' })).className = 'yours-primary';
-      // This device's day, as Today's: a UTC day is tomorrow's for an evening west of Greenwich.
+      // As in Today, use this device's calendar day for the next date.
       const day = localDay(new Date());
-      if (desktopQueue()) {
+      if (occasionList) {
+        button(pageHeader!.actions, 'Create occasion', () => open({ type: 'occasion' })).className = 'yours-primary';
+        if (snapshot.occasion_calendar_events === true) {
+          const menu = yoursMenu(pageHeader!.actions, 'Occasions', ['occasions', 'settings']);
+          button(menu, 'Calendar settings', loadEditor(async () => {
+            const calendars = await options.calendarDestinations?.();
+            return { type: 'occasion_calendar', chosen: snapshot?.settings.occasion_calendar ?? null,
+              destinations: calendars?.destinations };
+          }));
+        }
+        const toolbar = filterToolbar!;
+        toolbar.classList.add('yours-occasion-toolbar');
         renderedPagedQueue = true;
         const workspace = el('div', undefined, content); workspace.dataset.yoursOccasionWorkspace = '';
+        workspace.toggleAttribute('data-yours-compact-queue', compactReview());
         const index = el('div', undefined, workspace); index.className = 'yours-occasion-index';
-        if (filterToolbar) index.append(filterToolbar);
         const preview = el('section', undefined, workspace); preview.id = OCCASION_PREVIEW_ID;
         preview.setAttribute('aria-label', 'Occasion preview');
-        queueFocus = renderOccasionWorkspace(index, preview, snapshot, day, queueHandoff);
-        if (snapshot.occasion_calendar_events === true) occasionCalendarChoice(content, snapshot.settings.occasion_calendar ?? null);
+        queueFocus = renderOccasionWorkspace(toolbar, index, preview, snapshot, day, queueHandoff);
+        if (!snapshot.phone_ready) {
+          const notice = el('p', 'App-only reminders. ', toolbar);
+          notice.className = 'yours-occasion-delivery';
+          link(notice, 'Choose a phone channel', '#settings/notifications');
+        }
       } else {
-        if (snapshot.occasion_calendar_events === true) occasionCalendarChoice(content, snapshot.settings.occasion_calendar ?? null);
-        const occasions = allOccasions ? snapshot.occasions.slice(page * 50, (page + 1) * 50) : snapshot.occasions;
-        for (const occasion of occasions) renderOccasion(content, occasion, snapshot, day);
-        if (!occasions.length) yoursEmpty(content, 'Add a yearly or one-time occasion. Birthdays also come from your contacts.');
+        const prior = readListContinuity<PagedListView>(doc, occasionContinuityKey);
+        const hash = prior?.previewId === selectedOccasion ? prior?.filter?.hash : undefined;
+        link(pageHeader!.actions, 'Back to occasions', hash ?? '#yours/occasions').className = 'yours-button';
+        const occasion = snapshot.occasions.find(row => row.id === selectedOccasion);
+        if (occasion) renderOccasion(content, occasion, snapshot, day);
+        else yoursEmpty(content, 'Occasion not found.');
       }
-    } else {
+    } else if (episodeList) {
       button(pageHeader!.actions, 'Record episode', () => open({ type: 'episode' })).className = 'yours-primary';
-      const management = section(content, 'Memory settings');
-      const privacy = yoursDisclosure(management, 'Memory exclusions');
-      el('p', 'These people, places and date ranges are excluded from every memory suggestion.', privacy);
-      const suppressionKind = select(privacy, 'Exclude', 'exclude-kind', [['person', 'Person'], ['place', 'Place'], ['date_range', 'Date range']], 'person');
-      const excludedPerson = select(privacy, 'Person to exclude', 'exclude-person', personChoices());
-      const excludedPlace = label(privacy, 'Place to exclude', 'exclude-place', '');
-      const blockedFrom = label(privacy, 'Block from', 'exclude-from', '', 'date'); const blockedTo = label(privacy, 'Block through', 'exclude-to', '', 'date');
-      button(privacy, 'Add exclusion', () => write(async () => {
-        if (suppressionKind.value === 'place') { const placed = await options.change({ action: 'place.save', name: excludedPlace.value, aliases: [] });
-          if (!placed.id) throw new Error('Choose a place'); return options.change({ action: 'suppression.save', suppression: { kind: 'place', value: placed.id } }); }
-        if (suppressionKind.value === 'date_range') return options.change({ action: 'suppression.save', suppression: { kind: 'date_range',
-          from: Date.parse(`${blockedFrom.value}T00:00`), to: Date.parse(`${blockedTo.value}T23:59:59.999`) } });
-        return options.change({ action: 'suppression.save', suppression: { kind: 'person', value: excludedPerson.value } });
-      }));
-      // A hidden episode is one row, by its title: the rows for its evidence go with it.
-      for (const suppression of snapshot.suppressions.filter(row => ['person', 'place', 'date_range', 'episode', 'proposal_kind'].includes(row.kind) && !row.of)) {
-        const row = card(privacy, suppression.kind === 'date_range' ? `${new Date(suppression.from!).toLocaleDateString()} – ${new Date(suppression.to!).toLocaleDateString()}`
-          : suppression.kind === 'proposal_kind' ? `Suggestion class: ${suppression.value?.replace(/^recall:/u, '')}`
-          : suppression.kind === 'episode' ? `Episode: ${suppression.label ?? 'one you hid or deleted'}`
-          : `${suppression.kind === 'person' ? 'Person' : 'Place'}: ${contacts.find(contact => (contact.contact_id ?? contact.email) === suppression.value)?.name ?? suppression.value}`);
-        button(row, 'Remove exclusion', () => change({ action: 'suppression.delete', id: suppression.id }));
+      const settings = link(pageHeader!.actions, 'Memory settings', EPISODE_SETTINGS_HASH);
+      settings.className = 'yours-button'; settings.dataset.yoursFocus = 'episode-memory-settings';
+      const toolbar = filterToolbar!;
+      toolbar.classList.add('yours-episode-toolbar');
+      const more = snapshot.episodes.length === 50;
+      if (page > 0 || more) {
+        const pagination = el('nav', undefined, toolbar);
+        pagination.className = 'yours-pages yours-episode-pages';
+        pagination.setAttribute('aria-label', 'Pages');
+        const pageLink = (label: string, target: number) => {
+          const hash = episodeListHash(target);
+          const anchor = link(pagination, label, hash);
+          anchor.className = 'yours-button';
+          anchor.dataset.yoursFocus = label === 'Newer' ? 'episode-newer' : 'episode-earlier';
+          anchor.addEventListener('click', event => {
+            if (!event.defaultPrevented && event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey)
+              pagingDestination = hash;
+          });
+        };
+        if (page > 0) pageLink('Newer', page - 1);
+        if (more) pageLink('Earlier', page + 1);
       }
-      const aliases = yoursDisclosure(management, 'Place names'); const placeName = label(aliases, 'Place name', 'place-name', ''); const placeAliases = label(aliases, 'Other names (comma-separated)', 'place-aliases', '');
-      button(aliases, 'Save place names', () => change({ action: 'place.save', name: placeName.value, aliases: placeAliases.value.split(',').map(value => value.trim()).filter(Boolean) }));
-      // §15.7 — the switch's home is Settings → Privacy → Learning; the rates are kept here.
-      const recall = yoursDisclosure(management, 'Last time in your overview');
-      el('p', `${snapshot.settings.last_time === 'on' ? 'On.' : snapshot.settings.last_time === 'off' ? 'Off.' : 'Off until you allow it.'} A kind of offer reaches your overview only after at least five scored candidates, at a rate you accept. Settings → Privacy has the same switch.`, recall);
-      for (const rate of snapshot.recall_rates ?? []) {
-        const row = card(recall, lastTimeClassName(rate.class_id)); el('p', `${rate.relevant} relevant of ${rate.scored} scored · ${Math.round(rate.rate * 100)}%${rate.qualified ? ' · your rate is met' : ''}`, row);
-        const minimum = label(row, 'Minimum rate (%)', `rate-${rate.class_id}`, String(Math.round((rate.minimum_rate ?? rate.rate) * 100)), 'number'); minimum.min = '0'; minimum.max = '100';
-        const accept = button(row, 'Accept this rate', () => change({ action: 'recall.class', class_id: rate.class_id, minimum_rate: Number(minimum.value) / 100 })); accept.disabled ||= rate.scored < 5;
-      }
-      if (!(snapshot.recall_rates ?? []).length) el('p', 'Nothing has been measured yet. Recued measures in private and shows no offer meanwhile.', recall);
-      button(recall, snapshot.settings.last_time === 'on' ? 'Turn last time off' : 'Allow last time', () => change({ action: 'settings.update', last_time: snapshot!.settings.last_time === 'on' ? 'off' : 'on' }));
-      if (snapshot.history_receipts?.length) { const receipts = section(management, 'Evidence kept before mail retention'); for (const receipt of snapshot.history_receipts) el('p', `${receipt.mailbox} · ${receipt.candidates} candidates · ${new Date(receipt.at).toLocaleDateString()}`, receipts); }
-      button(recall, 'Forget retained memory evidence', () => { if (doc.defaultView?.confirm && !doc.defaultView.confirm('Forget retained memory evidence, dark scores and unaccepted recall offers? Your own records remain.')) return;
-        return change({ action: 'history.forget', confirmed: true }); });
-      for (const evidence of snapshot.history_evidence ?? []) { const row = card(content, evidence.title); el('p', `${episodeDateWords(evidence.when)} · ${evidence.where?.name ?? 'place unknown'} · retained ${evidence.retained_at ? new Date(evidence.retained_at).toLocaleDateString() : 'unknown'}`, row);
-        el('p', 'Kept before raw mail retention.', row); renderEvidence(row, evidence.sources); }
-      if (episodeList && desktopQueue()) {
-        renderedPagedQueue = true;
-        const workspace = el('div', undefined, content); workspace.dataset.yoursEpisodeWorkspace = '';
-        const index = pagedQueueIndex = el('div', undefined, workspace); index.className = 'yours-episode-index';
-        if (filterToolbar) index.append(filterToolbar);
-        const preview = el('section', undefined, workspace); preview.id = EPISODE_PREVIEW_ID;
-        preview.setAttribute('aria-label', 'Episode preview');
-        queueFocus = renderEpisodeWorkspace(index, preview, snapshot, queueHandoff);
+      renderedPagedQueue = true;
+      const workspace = el('div', undefined, content); workspace.dataset.yoursEpisodeWorkspace = '';
+      workspace.toggleAttribute('data-yours-compact-queue', compactReview());
+      const index = el('div', undefined, workspace); index.className = 'yours-episode-index';
+      const preview = el('section', undefined, workspace); preview.id = EPISODE_PREVIEW_ID;
+      preview.setAttribute('aria-label', 'Episode preview');
+      queueFocus = renderEpisodeWorkspace(index, preview, snapshot, queueHandoff);
+    } else {
+      const prior = readListContinuity<PagedListView>(doc, episodeContinuityKey);
+      const returnHash = episodeSettings || prior?.previewId === selectedEpisode ? prior?.filter?.hash : undefined;
+      link(pageHeader!.actions, 'Back to episodes', returnHash ?? episodeListHash(0)).className = 'yours-button';
+      if (episodeSettings) renderEpisodeSettings(content, snapshot);
+      else if (selectedTrace) {
+        const evidence = snapshot.history_evidence ?? [];
+        for (const record of evidence) {
+          const row = card(content, record.title);
+          el('p', `${episodeDateWords(record.when)} · ${record.where?.name ?? 'place unknown'} · retained ${record.retained_at ? new Date(record.retained_at).toLocaleDateString() : 'unknown'}`, row);
+          el('p', 'Kept before raw mail retention.', row);
+          renderEvidence(row, record.sources);
+        }
+        if (!evidence.length) yoursEmpty(content, 'Retained evidence is unavailable.');
       } else {
-        // P44 — the journal shows stored episodes. A derived one opens at its cited address.
-        const result = snapshot;
-        const derived = selectedEpisode ? (result.derived_episodes ?? []).filter(row => !result.episodes.some(value => value.id === row.id)) : [];
-        const episodes = [...result.episodes, ...derived];
-        const list = yoursList(content); content.insertBefore(list, management);
-        if (selectedEpisode) for (const episode of episodes) renderEpisodeCard(list, episode, result);
-        else renderEpisodeDays(list, episodes, (day, episode) => renderEpisodeCard(day, episode, result));
-        if (!episodes.length) yoursEmpty(list, NO_EPISODES);
-      }
-      content.append(management);
-    }
-    if (!selected && !classesView && !((pursuitList || dueList || occasionList) && desktopMedia?.matches) && assetFiltersApplied(snapshot)) {
-      const more = tab === 'proposals' ? (page + 1) * 50 < (snapshot.matching_proposals ?? snapshot.total_proposals)
-        : tab === 'assets' ? (page + 1) * 50 < snapshot.total_assets
-        : tab === 'occasions' ? (allOccasions ? (page + 1) * 50 < snapshot.occasions.length : snapshot.occasions.length === 50)
-        : tab === 'episodes' && snapshot.episodes.length + (snapshot.derived_episodes?.length ?? 0) === 50;
-      const pagesParent = pagedQueueIndex ?? assetListParent;
-      if (page > 0 || more || pagesParent === content) {
-        const pageRoute = tab === 'proposals' && proposalKind ? `${tab}/kind/${proposalKind}` : tab;
-        const pagination = el('nav', undefined, pagesParent);
-        pagination.className = 'yours-pages'; pagination.setAttribute('aria-label', 'Pages');
-        const pageHref = (target: number) => assetList ? assetListHash(target) : episodeList && desktopQueue() ? episodeListHash(target) : `#yours/${pageRoute}/page/${target + 1}`;
-        if (page > 0) link(pagination, 'Previous', pageHref(page - 1));
-        if (more) link(pagination, 'Next', pageHref(page + 1));
+        // P44 — assembled episodes can open at their cited address.
+        link(pageHeader!.actions, 'Memory settings', EPISODE_SETTINGS_HASH).className = 'yours-button';
+        const episode = snapshot.episodes.find(row => row.id === selectedEpisode)
+          ?? snapshot.derived_episodes?.find(row => row.id === selectedEpisode);
+        if (episode) renderEpisodeCard(content, episode, snapshot);
+        else yoursEmpty(content, 'Episode not found.');
       }
     }
     if (snapshot.unmatched_replies.length) { const replies = section(content, 'Unmatched replies'); for (const reply of snapshot.unmatched_replies) { const item = card(replies, reply.reason.replaceAll('_', ' ')); el('p', reply.text, item); button(item, 'Dismiss reply', () => change({ action: 'unmatched.dismiss', id: reply.id })); } }
     for (const disclosure of root.querySelectorAll<HTMLDetailsElement>('[data-yours-disclosure]')) if (openDisclosures.has(disclosure.dataset.yoursDisclosure!)) disclosure.open = openDisclosures.get(disclosure.dataset.yoursDisclosure!)!;
     paintStatus(); restoreInteraction();
     const roster = workspaceRoster();
+    const compactQueueReview = root.dataset.yoursQueueReview === 'true';
     if (roster && workspacePosition) {
-      restoreListScroll(roster, workspacePosition.list);
-      restoreWorkspaceScroll(roster, workspacePosition.page, workspacePosition.outlineTop);
+      if (reviewWorkspace && (workspacePosition.compactQueueReview !== compactQueueReview
+        || (compactQueueReview && workspacePosition.preview?.id !== previewId))) {
+        restoreListScroll(scrollHost, compactReview() && !compactQueueReview && compactListScroll
+          ? compactListScroll : { top: 0, left: 0 });
+        if (!previewId) compactListScroll = undefined;
+        if (pursuitList && workspacePosition.compactQueueReview && !compactReview()) pursuitTrigger(previewId)?.scrollIntoView({ block: 'center' });
+      } else {
+        restoreListScroll(roster, workspacePosition.list);
+        restoreWorkspaceScroll(roster, workspacePosition.page, workspacePosition.outlineTop);
+      }
       if (workspacePosition.preview?.id === previewId) {
         const previewBody = root.querySelector<HTMLElement>('.yours-preview-body');
         if (previewBody) restoreListScroll(previewBody, workspacePosition.preview?.scroll);
@@ -3564,36 +5347,64 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       if (target) { target.tabIndex = -1; target.focus({ preventScroll: true }); target.scrollIntoView({ block: 'nearest' }); }
       else { message = 'That saved input is no longer on file. Review the current item below.'; paintStatus(); }
     }
+    if ((assetList && revealPagedAsset) || (proposalList && revealPagedProposal) || (episodeList && revealPagedEpisode)) {
+      revealPagedAsset = false;
+      revealPagedProposal = false;
+      revealPagedEpisode = false;
+      const first = queueList ? root.querySelector<HTMLElement>(episodeList ? '[data-yours-episode-row]' : '[data-yours-proposal-row]') ?? queueFilter()
+        : root.querySelector<HTMLElement>('[data-yours-preview-asset], [data-yours-asset-name]');
+      const focusOwner = doc.activeElement;
+      if (first && (!active || active === doc.body || active === doc.documentElement || active === scrollHost)) {
+        doc.defaultView?.requestAnimationFrame(() => {
+          if (disposed || editor || doc.activeElement !== focusOwner || !first.isConnected) return;
+          restoreListScroll(scrollHost, { top: 0, left: 0 });
+          focusListTarget(first);
+          first.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        });
+      }
+    }
     if ((assetList || pursuitList || queueList) && restoreListPosition) {
       restoreListPosition = false;
-      const remembered = dueList ? rememberedDue : pagedQueueKey ? rememberedPagedQueue?.filter?.hash === pagedQueueHash ? rememberedPagedQueue : null
-        : pursuitList ? rememberedPursuits : rememberedAssetList?.filter === assetListHash(page) ? rememberedAssetList : null;
+      const remembered = dueList ? rememberedDue : pagedQueueKey ? returnedPagedQueue
+        : pursuitList ? rememberedPursuits : rememberedAssetList?.filter?.hash === assetListHash(page) ? rememberedAssetList : null;
       const initialFocus = doc.activeElement;
       if (remembered) doc.defaultView?.requestAnimationFrame(() => {
         if (disposed || editor || doc.activeElement !== initialFocus) return;
         const list = workspaceRoster();
         const row = queueList ? queueRow(remembered.focusedId) : undefined;
-        if (queueList) {
+        const pursuit = pursuitList ? pursuitTrigger(remembered.focusedId) : undefined;
+        if (compactQueueReview) {
+          focusListTarget(root.querySelector<HTMLElement>('[data-yours-focus="queue-review-heading"]'));
+        } else if (episodeList && remembered.focusKind === 'settings') {
+          focusListTarget(root.querySelector<HTMLElement>('[data-yours-focus="episode-memory-settings"]'));
+        } else if (queueList) {
           if (remembered.focusedId) focusListTarget(row ?? queueFilter());
         }
         else if (pursuitList) {
-          const target = pursuitRow(remembered.focusedId)?.querySelector<HTMLElement>(list ? '[data-yours-preview-pursuit]' : '[data-yours-asset-name]');
-          if (target && !target.closest('[hidden], details:not([open])')) focusListTarget(target);
-          else if (remembered.focusedId) focusListTarget(root.querySelector<HTMLElement>('[name="sphere-filter"]'));
+          if (remembered.focusedId) focusListTarget(pursuit ?? queueFilter());
         } else {
           const selector = list ? '[data-yours-preview-asset]' : remembered.focusKind === 'name' ? '[data-yours-asset-name]' : '[data-yours-open-asset]';
           focusListTarget(assetRow(remembered.focusedId)?.querySelector<HTMLElement>(selector));
         }
         if (list) restoreListScroll(list, remembered.listScroll);
         restoreWorkspaceScroll(list, remembered.scroll, rememberedPursuits?.filter?.outlineTop ?? rememberedPagedQueue?.filter?.outlineTop ?? rememberedDue?.filter?.outlineTop);
+        // The narrow outline scrolls with the page. Reveal the row when its saved position belongs to that layout.
+        if (rememberedPursuits?.filter?.compact && !compactReview()) pursuit?.scrollIntoView({ block: 'center' });
+        if (rememberedReview?.previewId && rememberedReview.previewId === previewId) {
+          const body = root.querySelector<HTMLElement>('.yours-preview-body');
+          if (body) restoreListScroll(body, rememberedReview.filter?.reviewScroll);
+        }
         // A corrected episode may have moved outside the saved scroll position.
-        const previousFrom = rememberedPagedQueue?.filter?.episodeFrom;
+        const previousFrom = returnedPagedQueue?.filter?.episodeFrom;
         if (episodeList && row && previousFrom !== undefined
-          && snapshot?.episodes.find(episode => episode.id === remembered.focusedId)?.when.from !== previousFrom) row.scrollIntoView({ block: 'nearest' });
+          && snapshot?.episodes.find(episode => episode.id === remembered.focusedId)?.when.from !== previousFrom) {
+          if (compactQueueReview) compactListScroll = undefined;
+          else row.scrollIntoView({ block: 'nearest' });
+        }
       });
     }
   };
-  // The server pages by last update. Read the later pages before sorting by date on desktop.
+  // The server pages by last update. Read the later pages before sorting by date.
   const readRemainingOccasions = async (first: YoursSnapshot, current: () => boolean): Promise<YoursSnapshot> => {
     const occasions = [...first.occasions];
     const spherePlacements = [...first.sphere_placements];
@@ -3612,7 +5423,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     }
     return { ...first, occasions, sphere_placements: spherePlacements };
   };
-  const refresh = (force = false): Promise<void> => {
+  const refresh = (force = false, repaintFocus?: () => EditorReturnFocus | undefined): Promise<void> => {
     if (disposed) return Promise.resolve();
     if (queueList && busy && !force) return Promise.resolve();
     // A broadcast never rebuilds the page over what the owner is typing, in an
@@ -3629,35 +5440,49 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     pending = (async () => {
       let received = false;
       try {
-        const desktopOccasions = occasionList && desktopQueue();
-        const episodeReturn = episodeList && desktopQueue() && restoreListPosition && rememberedPagedQueue?.filter?.hash === pagedQueueHash
-          ? rememberedPagedQueue : null;
-        const episodeAnchor = episodeReturn?.previewId;
+        const episodeReturn = episodeList && restoreListPosition ? returnedPagedQueue : null;
+        const episodeAnchor = episodeList ? queueHandoff?.from ?? episodeReturn?.previewId : undefined;
         const current = () => !disposed && version === generation && !newerDraft();
-        let result = await options.read({ ...(selected ? { asset_id: selected, include_reading_trends: true } : {}), ...(selectedOccasion ? { occasion_id: selectedOccasion } : {}),
+        const input: YoursReadRequest = { ...(selected ? { asset_id: selected, include_reading_trends: true } : {}), ...(selectedOccasion ? { occasion_id: selectedOccasion } : {}),
+          // 2026-12-06 (D-342 §37) — the History lines "Show earlier" asked for, on the pursuit it asked on.
+          ...(selected && pursuitHistoryLimit?.id === selected ? { history_limit: pursuitHistoryLimit.limit } : {}),
           // D-342 — the Assets tab leaves pursuits out, and the Pursuits tab reads all of them at once.
-          ...(assetList ? { include_asset_summaries: true, pursuits: 'exclude' as const, ...(assetFilter ? { asset_filter: assetFilter } : {}), ...(assetSphere ? { asset_sphere: assetSphere } : {}) } : {}),
+          ...(assetList ? { include_asset_summaries: assetFilter !== 'on_loan' && !lendingDates, pursuits: 'exclude' as const,
+            ...(assetFilter ? { asset_filter: assetFilter } : {}), ...(assetSphere ? { asset_sphere: assetSphere } : {}),
+            ...(lendingDates ? { asset_lending_dates: lendingDates } : {}) } : {}),
           ...(pursuitList ? { pursuits: 'only' as const } : {}),
           ...(selectedEpisode ? { episode_id: selectedEpisode } : {}), ...(selectedTrace ? { trace_id: selectedTrace } : {}), ...(tab === 'episodes' && selectedEpisode ? { include_derived: true } : {}),
-          ...(episodeAnchor ? { episode_anchor: episodeAnchor } : {}),
-          limit: pursuitList ? 200 : 50, offset: pursuitList || desktopOccasions ? 0 : page * 50,
-          proposal_offset: tab === 'proposals' ? page * 50 : 0, ...(proposalKind ? { proposal_kind: proposalKind } : {}), ...(search ? { search } : {}), mark_shown: tab === 'proposals' || !!selected || !!selectedOccasion });
+          limit: pursuitList ? 200 : 50, offset: pursuitList || occasionList ? 0 : page * 50,
+          proposal_offset: tab === 'proposals' ? page * 50 : 0, ...(proposalKind ? { proposal_kind: proposalKind } : {}), ...(search ? { search } : {}), mark_shown: tab === 'proposals' || !!selected || !!selectedOccasion };
+        let result = await options.read(episodeAnchor ? { ...input, episode_anchor: episodeAnchor } : input);
         if (!current()) return;
         const view = doc.defaultView;
         const episodeOffset = result.episode_page_offset;
-        if (view && episodeReturn?.filter && episodeAnchor && episodeOffset !== undefined && Number.isSafeInteger(episodeOffset)
-          && episodeOffset >= 0 && episodeOffset % 50 === 0 && episodeOffset !== page * 50
-          && result.episodes.some(episode => episode.id === episodeAnchor)) {
-          const targetPage = episodeOffset / 50;
-          const hash = episodeListHash(targetPage);
-          updateListContinuity<PagedListView>(doc, episodeContinuityKey, { page: targetPage, filter: { ...episodeReturn.filter, hash } });
-          // Replace the return entry so Back still leaves the list in one step.
-          generation++;
-          view.location.replace(hash);
-          return;
+        if (view && pagedQueueKey && episodeAnchor && episodeOffset !== undefined && Number.isSafeInteger(episodeOffset)
+          && episodeOffset >= 0 && episodeOffset % 50 === 0 && episodeOffset !== page * 50) {
+          const placement = result.sphere_placements.find(row => row.ref.collection === 'episode' && row.ref.id === episodeAnchor);
+          if (result.episodes.some(episode => episode.id === episodeAnchor) && (!sphereFilter || (placement?.sphere ?? 'unsorted') === sphereFilter)) {
+            const targetPage = episodeOffset / 50;
+            const hash = episodeListHash(targetPage);
+            const episodeFrom = snapshot?.episodes.find(episode => episode.id === episodeAnchor)?.when.from ?? episodeReturn?.filter?.episodeFrom;
+            updateListContinuity<PagedListView>(doc, episodePageKey(hash), {
+              page: targetPage,
+              filter: { hash, sphere: sphereFilter, episodeFrom, episodeNotice: message },
+              focusedId: episodeAnchor, previewId: episodeAnchor, scroll: undefined, listScroll: undefined, focusKind: undefined,
+            });
+            updateListContinuity<PagedListView>(doc, pagedQueueKey, { focusedId: undefined, previewId: null });
+            previewId = undefined; lastReviewFocus = undefined;
+            if (queueHandoff) queueHandoff.moved = true;
+            busy = false; queueConfirmation = undefined; generation++;
+            // Replace the journal entry so Back follows the user's original navigation.
+            view.location.replace(hash);
+            return;
+          }
+          // The correction may also have put this episode outside the selected sphere.
+          result = await options.read(input);
+          if (!current()) return;
         }
-        const firstPageComplete = occasionList && page === 0 && result.occasions.length < 50;
-        if (desktopOccasions && result.occasions.length >= 50) result = await readRemainingOccasions(result, current);
+        if (occasionList && result.occasions.length >= 50) result = await readRemainingOccasions(result, current);
         if (!current()) return;
         if (assetList && page > 0 && assetFiltersApplied(result) && page * 50 >= result.total_assets) {
           // Back must not reopen this invalid page and redirect again.
@@ -3678,7 +5503,6 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         relationships = 'found' in claimsRead && Array.isArray(claimsRead.found?.claims) ? claimsRead.found : undefined;
         relationshipsFailed = 'failed' in claimsRead && claimsRead.failed === true;
         snapshot = result;
-        allOccasions = desktopOccasions || firstPageComplete;
         received = true;
         contacts = extra[0].status === 'fulfilled' ? extra[0].value : []; files = extra[1].status === 'fulfilled' ? extra[1].value : []; timeline = extra[2].status === 'fulfilled' ? extra[2].value : undefined;
         filesAvailable = options.links !== undefined && extra[1].status === 'fulfilled';
@@ -3738,8 +5562,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
             void options.appleHealth.state().then(state => { if (!disposed && !editor) open({ type: 'apple_health', asset: setupFor, state, ...(back ? { returnToChat: back } : {}) }); },
               value => { if (!disposed) showError(value); });
           }
-          render(received ? queueHandoff : undefined);
-          if (received && occasionList && desktopQueue() && !allOccasions) void refresh(true);
+          render(received ? queueHandoff : undefined, repaintFocus?.());
           if (!openedRecorded && selected && snapshot?.assets.some(asset => asset.id === selected)) { openedRecorded = true; options.recordOpened?.({ collection: 'asset', id: selected }); }
         }
       } }
@@ -3756,24 +5579,12 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   const onDesktopMediaChange = () => {
     if (disposed || editor || !snapshot) return;
     if (desktopAssetDetail && snapshot.assets.some(asset => asset.id === selected && isPursuit(asset))) {
-      layoutPursuitProgress?.();
+      layoutPursuitOverview?.();
       return;
     }
     if (busy) return;
-    if (desktopQueue()) {
-      const card = doc.activeElement?.closest<HTMLElement>(queueCardSelector);
-      const id = queueItemId(card ?? null);
-      if (card && root.contains(card) && id) {
-        previewId = id;
-        if ((dirty || occasionList && typing) && !queueDraft) {
-          const values = new Map([...card.querySelectorAll<HTMLInputElement>('input[type="date"], input[type="time"], input[type="number"], input[type="datetime-local"]')].map(input => [input.name, input.value]));
-          if (values.size) queueDraft = { id: previewId, values };
-        }
-      }
-    }
     const query = assetList && typing ? root.querySelector<HTMLInputElement>('input[name="search"]') : null;
     render();
-    if (occasionList && desktopQueue() && !allOccasions) void refresh(true);
     if (query) {
       const input = root.querySelector<HTMLInputElement>('input[name="search"]');
       if (input) {
@@ -3792,7 +5603,9 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     if (renderedAssetListHash) {
       const list = workspaceRoster();
       const active = doc.activeElement as HTMLElement | null;
-      updateListContinuity(doc, continuityKey, { filter: renderedAssetListHash, page,
+      const revealFirstOn = pagingDestination === doc.defaultView?.location.hash ? pagingDestination : undefined;
+      updateListContinuity<AssetListView>(doc, continuityKey, {
+        filter: { hash: renderedAssetListHash, ...(revealFirstOn ? { revealFirstOn } : {}) }, page,
         focusedId: openedAsset?.id ?? active?.closest<HTMLElement>('[data-yours-asset]')?.dataset.yoursAsset ?? previewId,
         focusKind: openedAsset?.kind, previewId: openedAsset?.id ?? previewId ?? null,
         listScroll: list ? readListScroll(list) : desktopMedia?.matches ? workspacePosition?.list : undefined,
@@ -3800,39 +5613,78 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     }
     if (renderedPursuitWorkspace) {
       const list = workspaceRoster();
-      const ended = root.querySelector<HTMLDetailsElement>(`[data-yours-disclosure="${ENDED_PURSUITS}"]`);
+      const active = doc.activeElement as HTMLElement | null;
+      const reviewBody = root.querySelector<HTMLElement>('[data-yours-pursuit-preview] .yours-preview-body');
       const id = openedPursuitId ?? previewId;
       const scroll = readListScroll(scrollHost);
+      const reviewing = root.dataset.yoursQueueReview === 'true';
       updateListContinuity<PursuitListView>(doc, pursuitContinuityKey, {
-        filter: { sphere: sphereFilter, endedOpen: ended?.open ?? openDisclosures.get(ENDED_PURSUITS) ?? false,
-          ...(list && scroll.top > 0 ? { outlineTop: readOutlineTop(list) } : {}) },
-        focusedId: id, previewId: id ?? null,
+        filter: { sphere: sphereFilter, ended: showingEndedPursuits, compact: compactReview(), compactListScroll,
+          ...(openedPursuitId && message ? { notice: message } : {}),
+          ...(reviewBody ? { reviewScroll: readListScroll(reviewBody) } : {}),
+          ...(list && !reviewing && scroll.top > 0 ? { outlineTop: readOutlineTop(list) } : {}) },
+        focusedId: id ?? active?.dataset.yoursPreviewPursuit ?? lastReviewFocus, previewId: id ?? null,
         listScroll: list ? readListScroll(list) : workspacePosition?.list,
         scroll,
       });
     }
+    const draft = retainsQueueDraft() ? queueDraft : undefined;
     if (renderedPagedQueue && pagedQueueKey !== undefined && pagedQueueHash !== undefined) {
       const list = workspaceRoster(); const scroll = readListScroll(scrollHost);
       const episodeFrom = episodeList ? snapshot?.episodes.find(episode => episode.id === previewId)?.when.from : undefined;
+      const queueVisible = root.dataset.yoursQueueReview !== 'true';
+      const next = nextProposalView?.hash === doc.defaultView?.location.hash ? nextProposalView : undefined;
+      const reviewBody = root.querySelector<HTMLElement>(':is([data-yours-occasion-preview],[data-yours-episode-preview]) .yours-preview-body');
+      const destination = doc.defaultView?.location.hash;
+      const active = doc.activeElement as HTMLElement | null;
       updateListContinuity<PagedListView>(doc, pagedQueueKey, {
         filter: { hash: pagedQueueHash, sphere: sphereFilter, ...(episodeFrom !== undefined ? { episodeFrom } : {}),
-          ...(list && scroll.top > 0 ? { outlineTop: readOutlineTop(list) } : {}) },
-        focusedId: previewId, previewId: previewId ?? null,
+          ...(list && queueVisible && scroll.top > 0 ? { outlineTop: readOutlineTop(list) } : {}),
+          ...(compactListScroll ? { compactListScroll } : {}), ...(next ? { nextProposalView: next } : {}),
+          ...(reviewBody ? { reviewScroll: readListScroll(reviewBody) } : {}),
+          ...(draft ? { draft: { id: draft.id, values: [...draft.values] } } : {}),
+        },
+        focusedId: previewId ?? (episodeList && active ? queueRowId(active) : undefined) ?? lastReviewFocus,
+        focusKind: episodeList && destination === EPISODE_SETTINGS_HASH ? 'settings' : undefined,
+        previewId: previewId ?? null,
         listScroll: list ? readListScroll(list) : workspacePosition?.list, scroll,
       });
+      if (episodeList) {
+        updateListContinuity<PagedListView>(doc, episodeContinuityKey, {
+          filter: { hash: pagedQueueHash, sphere: sphereFilter }, previewId: previewId ?? null,
+        });
+        if (destination && pagingDestination === destination) {
+          updateListContinuity<PagedListView>(doc, episodePageKey(destination), {
+            filter: { hash: destination, sphere: sphereFilter, revealFirstEpisode: true },
+            previewId: null, focusedId: undefined, focusKind: undefined, scroll: undefined, listScroll: undefined,
+          });
+        }
+      }
     }
     if (renderedDueWorkspace) {
       const list = workspaceRoster(); const scroll = readListScroll(scrollHost);
-      updateListContinuity<SphereListView>(doc, dueContinuityKey, {
-        filter: { sphere: sphereFilter, ...(list && scroll.top > 0 ? { outlineTop: readOutlineTop(list) } : {}) },
-        focusedId: previewId, previewId: previewId ?? null,
+      const queueVisible = root.dataset.yoursQueueReview !== 'true';
+      const pane = root.querySelector<HTMLElement>('[data-yours-due-preview]');
+      const reviewBody = pane?.querySelector<HTMLElement>('.yours-preview-body');
+      const reminder = pane?.querySelector<HTMLDetailsElement>('details.yours-due-reminder');
+      const active = doc.activeElement as HTMLElement | null;
+      updateListContinuity<DueListView>(doc, dueContinuityKey, {
+        filter: {
+          sphere: sphereFilter,
+          ...(list && queueVisible && scroll.top > 0 ? { outlineTop: readOutlineTop(list) } : {}),
+          ...(compactListScroll ? { compactListScroll } : {}),
+          ...(reviewBody ? { reviewScroll: readListScroll(reviewBody) } : {}),
+          ...(reminder?.open ? { reminderOpen: true } : {}),
+          ...(draft ? { draft: { id: draft.id, values: [...draft.values] } } : {}),
+        },
+        focusedId: previewId ?? active?.dataset.yoursDueRow ?? lastReviewFocus, previewId: previewId ?? null,
         listScroll: list ? readListScroll(list) : workspacePosition?.list, scroll,
       });
     }
-    assetPickers.splice(0).forEach(picker => picker.destroy());
+    referencePickers.splice(0).forEach(picker => picker.destroy());
     navigationDisposers.splice(0).forEach(dispose => dispose());
     writerSetup?.dispose(); unsubscribe.forEach(unsubscribe => unsubscribe()); root.remove(); }, refresh,
-    whenLoaded: () => pending, hasUnsavedChanges: () => dirty, hasInFlightWork: () => busy || writerBusy,
+    whenLoaded: () => pending, hasUnsavedChanges: () => dirty && !retainsQueueDraft(), hasInFlightWork: () => busy || writerBusy,
     getRunPageContext: (): RunPageContext | null => {
       if (disposed || loading || error || !snapshot || editor) return null;
       const asset = selected ? snapshot.assets.find(row => row.id === selected) : undefined;

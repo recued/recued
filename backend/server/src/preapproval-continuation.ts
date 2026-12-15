@@ -8,6 +8,7 @@ import type { PreapprovalRecipeSource } from './preapproval-prepare.js';
 import type { ServerExecutorConfig } from './server-executor.js';
 import type { RecordsStore } from './records/store.js';
 import { supportsPreapprovalMailProof } from './preapproval-mail-attempt.js';
+import { readReviewedCalendarCreate } from './preapproval-calendar-create.js';
 
 export const continuationShapeReason = (plan: PreparedFutureExecution, selected: readonly string[]): string | null => {
   const root = plan.recipe_snapshots[0];
@@ -22,6 +23,7 @@ export const continuationShapeReason = (plan: PreparedFutureExecution, selected:
       const step = root.definition.steps[index];
       const path = member.invocation_path;
       return !step || !('ingredient' in step) || (!member.resource_review
+          && !(member.ingredient_slug === 'calendar-create' && readReviewedCalendarCreate(member.dispatch_snapshot))
           && !(member.ingredient_slug === 'mail-send' && supportsPreapprovalMailProof(member.input)))
         || member.parent_member_id !== null || member.required_child_ids.length !== 0
         || path.length !== 2 || path[1]?.kind !== 'step' || path[1].phase !== 'sequential' || path[1].step_id !== step.id
@@ -84,7 +86,8 @@ NonNullable<PreparedFutureExecution['continuation']> => {
     }
     const review = member.resource_review;
     let input: Record<string, PreapprovalJson>;
-    if (member.ingredient_slug === 'mail-send' && supportsPreapprovalMailProof(member.input)) {
+    if (member.ingredient_slug === 'mail-send' && supportsPreapprovalMailProof(member.input)
+      || member.ingredient_slug === 'calendar-create' && readReviewedCalendarCreate(member.dispatch_snapshot)) {
       input = structuredClone(member.input);
     } else if (review && review.resources.every(resource => resource.kind === 'records')) {
       const raw = 'input' in original ? original.input : undefined;

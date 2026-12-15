@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { HARNESS_URL, LIST_PREVIEW, SHELL_CONTENT, installFullAppHooks } from './helpers/full-app.js';
 import { clickActionGlyph } from './helpers/action-glyph.js';
+import { installedRecipeOpener, openDiscoveredRecipe } from './helpers/recipes.js';
 
 /** Recipes browser journeys against the deterministic full-app harness. */
 installFullAppHooks();
@@ -51,81 +52,99 @@ test('Recipes hands focus into detail and back to the exact desktop row', async 
   await expect(card).toBeFocused();
 });
 
-test('Recipes cards use Space for preview and Enter for durable detail', async ({ page }) => {
+test('Recipes returns from a compact preview to More and opens the detail from the title', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${HARNESS_URL}?recipes=installed#recipes`);
   await page.waitForFunction(() => window.__app?.ready === true);
-
-  const card = page.locator(
-    '[data-recued-recipes-card="autorun-live-1"]',
-  );
-  const open = card.getByRole('button', {
-    name: 'Open Watch pipeline details',
-    exact: true,
-  });
-  await card.focus();
-  await page.keyboard.press('Space');
+  const row = page.locator('[data-recued-recipes-card="autorun-live-1"]');
+  const more = row.locator('summary');
+  const open = installedRecipeOpener(page, 'autorun-live-1');
+  await more.press('Enter');
+  await row.getByRole('button', { name: 'Preview Watch pipeline', exact: true }).press('Enter');
 
   const preview = page.locator(`[${LIST_PREVIEW}]`);
-  await expect(preview).toBeVisible();
-  await expect(preview.getByRole('heading', { name: 'Watch pipeline' }))
-    .toBeVisible();
+  await expect(preview.getByRole('heading', { name: 'Watch pipeline' })).toBeVisible();
   await expect(page).toHaveURL(/#recipes$/);
+  await page.evaluate(() => window.__app.fireMessage({
+    type: 'server_event',
+    event: { kind: 'recipe_runnability_changed', recipes: [], cursor: 65 },
+  }));
   await page.keyboard.press('Escape');
   await expect(preview).toBeHidden();
-  await expect(card).toBeFocused();
+  await expect(more).toBeFocused();
 
-  await page.keyboard.press('Enter');
+  await open.press('Enter');
   await expect(page).toHaveURL(/#recipes\/autorun-live-1$/);
-  await expect(page.locator(
-    '[data-recued-recipes-detail="autorun-live-1"]',
-  )).toBeVisible();
   await page.goBack();
-  await expect(page).toHaveURL(/#recipes$/);
   await expect(open).toBeFocused();
 });
 
-test('Recipes restores filter, page, focus, and scroll through browser Back', async ({ page }) => {
-  await page.setViewportSize({ width: 1100, height: 620 });
-  await page.goto(`${HARNESS_URL}?recipes=paged#recipes`);
+test.describe('Installed recipes on a short phone', () => {
+  test.use({ viewport: { width: 390, height: 620 }, isMobile: true, hasTouch: true });
+
+  test('keeps paging in reach and restores the selected recipe through both Back paths', async ({ page }) => {
+    await page.goto(`${HARNESS_URL}?recipes=paged#recipes`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    const search = page.getByRole('searchbox', { name: 'Search installed recipes' });
+    const type = page.getByRole('combobox', { name: 'Type', exact: true });
+    const pager = page.getByRole('navigation', { name: 'Installed recipes pages', exact: true });
+    const next = pager.getByRole('button', { name: 'Next', exact: true });
+    const rows = page.getByRole('list', { name: 'Installed recipes', exact: true }).getByRole('listitem');
+    const content = page.locator(`[${SHELL_CONTENT}]`);
+    const scrollTop = () => content.evaluate(element => element.scrollTop);
+
+    await expect(rows).toHaveCount(24);
+    await expect(rows.first()).toBeInViewport({ ratio: 1 });
+    await expect(next).toBeInViewport({ ratio: 1 });
+    await search.fill('Paged recipe');
+    await type.selectOption('manual');
+    await content.evaluate(element => { element.scrollTop = element.scrollHeight; });
+    expect(await scrollTop()).toBeGreaterThan(200);
+    await expect(next).toBeInViewport({ ratio: 1 });
+    await next.tap();
+    await expect(pager).toContainText('Page 2 of 3');
+    await expect(next).toBeFocused();
+    await expect(rows.first()).toContainText('Paged recipe 25');
+    await expect(rows.first()).toBeInViewport({ ratio: 1 });
+
+    const open = installedRecipeOpener(page, 'paged-recipe-31');
+    for (const back of ['in-app', 'browser'] as const) {
+      await open.evaluate(node => node.scrollIntoView({ block: 'center' }));
+      const position = await scrollTop();
+      await open.tap();
+      await expect(page).toHaveURL(/#recipes\/paged-recipe-31$/);
+      if (back === 'browser') await page.goBack();
+      else await page.locator('[data-recued-recipes-back]').tap();
+      await expect(page).toHaveURL(/#recipes$/);
+      await expect(search).toHaveValue('Paged recipe');
+      await expect(type).toHaveValue('manual');
+      await expect(pager).toContainText('Page 2 of 3');
+      await expect(open).toBeFocused();
+      await expect(open).toBeInViewport();
+      await expect.poll(scrollTop).toBe(position);
+    }
+  });
+});
+
+test('Installed Pack filters distinguish the same pack name from different publishers', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?recipes=installed&run_prefill=1#recipes`);
   await page.waitForFunction(() => window.__app?.ready === true);
-
-  const search = page.getByRole('searchbox', {
-    name: 'Search installed recipes',
-  });
-  const manual = page.getByRole('group', { name: 'Filter by type' })
-    .getByRole('button', { name: 'Manual', exact: true });
-  const pager = page.getByRole('navigation', {
-    name: 'Installed recipes pages',
-  });
-  await search.fill('Paged recipe');
-  await manual.click();
-  await pager.getByRole('button', { name: 'Next', exact: false }).click();
-  await expect(pager).toContainText('Page 2 of 3');
-
-  const content = page.locator(`[${SHELL_CONTENT}]`);
-  const open = page.getByRole('button', {
-    name: 'Open Paged recipe 25 details',
-    exact: true,
-  });
-  // Capture the position at activation time. Playwright, like a pointer user,
-  // first reveals an off-screen target; the continuity contract starts from
-  // the settled position where the action can actually be pressed.
-  await open.scrollIntoViewIfNeeded();
-  const savedScroll = await content.evaluate((element) => element.scrollTop);
-  expect(savedScroll).toBeGreaterThan(0);
-  await open.click();
-  await expect(page).toHaveURL(/#recipes\/paged-recipe-25$/);
-
+  const pack = page.getByRole('combobox', { name: 'Pack', exact: true });
+  await pack.selectOption({ label: 'Same board · publisher-b' });
+  const rows = page.getByRole('list', { name: 'Installed recipes', exact: true }).getByRole('listitem');
+  const foreign = installedRecipeOpener(page, 'foreign-job-follow-up');
+  await expect(rows).toHaveCount(1);
+  await expect(foreign).toBeInViewport();
+  await foreign.press('Enter');
   await page.goBack();
-  await expect(page).toHaveURL(/#recipes$/);
-  await expect(search).toHaveValue('Paged recipe');
-  await expect(manual).toHaveAttribute('aria-pressed', 'true');
-  await expect(pager).toContainText('Page 2 of 3');
-  await expect(open).toBeFocused();
-  await expect.poll(
-    () => content.evaluate((element) => element.scrollTop),
-  ).toBe(savedScroll);
+  await expect(pack).toHaveValue('publisher-b.same-board');
+  await expect(foreign).toBeFocused();
+  await expect(rows).toHaveCount(1);
+
+  await pack.selectOption({ label: 'Same board · publisher-a' });
+  await expect(installedRecipeOpener(page, 'job-follow-up')).toBeVisible();
+  await expect(foreign).toHaveCount(0);
 });
 
 test('Recipes desktop keeps the list beside the preview and restores the exact selection on Back', async ({ page }) => {
@@ -134,11 +153,11 @@ test('Recipes desktop keeps the list beside the preview and restores the exact s
   await page.waitForFunction(() => window.__app?.ready === true);
   const workspace = page.locator(`[${RECIPE_WORKSPACE}]`);
   const index = workspace.getByRole('group', { name: 'Installed recipe list' });
-  const search = workspace.getByRole('searchbox', { name: 'Search installed recipes' });
-  const manual = workspace.getByRole('group', { name: 'Filter by type' }).getByRole('button', { name: 'Manual', exact: true });
+  const search = page.getByRole('searchbox', { name: 'Search installed recipes' });
+  const type = page.getByRole('combobox', { name: 'Type', exact: true });
   const pager = workspace.getByRole('navigation', { name: 'Installed recipes pages' });
   await search.fill('Paged recipe');
-  await manual.click();
+  await type.selectOption('manual');
   await pager.getByRole('button', { name: /Next/ }).click();
   await expect(pager).toContainText('Page 2 of 3');
 
@@ -168,7 +187,7 @@ test('Recipes desktop keeps the list beside the preview and restores the exact s
 
   await expect(page).toHaveURL(/#recipes$/);
   await expect(search).toHaveValue('Paged recipe');
-  await expect(manual).toHaveAttribute('aria-pressed', 'true');
+  await expect(type).toHaveValue('manual');
   await expect(pager).toContainText('Page 2 of 3');
   await expect(selected).toHaveAttribute('aria-current', 'true');
   await expect(selected).toBeFocused();
@@ -189,14 +208,16 @@ test('Recipes gives mobile navigation full-size targets', async ({ page }) => {
   const card = page.locator('[data-recued-recipes-card]').first();
   await expect(page.locator(`[${RECIPE_WORKSPACE}]`)).toHaveCount(0);
   await expect(card).toBeVisible();
-  const listLinks = page.locator(
-    '[data-recued-recipes-route] .recipes-actions > .recipes-inline-link',
-  );
-  const listHeights = await listLinks.evaluateAll((links) => links.map(
-    (link) => link.getBoundingClientRect().height,
-  ));
-  expect(listHeights.length).toBeGreaterThan(0);
-  expect(Math.min(...listHeights)).toBeGreaterThanOrEqual(36);
+  const library = page.locator('[data-recued-recipes-menu="library"]');
+  const actions = library.locator('summary');
+  await actions.press('Enter');
+  for (const link of ['Author in Kitchen', 'Manage packs']) {
+    const target = library.getByRole('link', { name: link, exact: true });
+    await expect(target).toBeInViewport();
+    expect((await target.boundingBox())?.height).toBeGreaterThanOrEqual(36);
+  }
+  await actions.press('Escape');
+  await expect(actions).toBeFocused();
 
   await card.getByRole('button', { name: /Open .+ details/ }).click();
   const detail = page.locator('[data-recued-recipes-detail]');
@@ -220,29 +241,22 @@ test('Recipes gives mobile navigation full-size targets', async ({ page }) => {
   )).toBe(true);
 });
 
-test('Recipes contains long installed cards at a narrow viewport', async ({ page }) => {
+test('Recipes contains long installed rows at a narrow viewport', async ({ page }) => {
   await page.setViewportSize({ width: 280, height: 844 });
   await page.goto(`${HARNESS_URL}?recipes=installed&run_palette=long#recipes`);
   await page.waitForFunction(() => window.__app?.ready === true);
 
   const route = page.locator('[data-recued-recipes-route]');
   const section = route.locator('[data-recued-recipes-section]');
-  const grid = route.locator('.recipes-card-grid');
+  const list = route.getByRole('list', { name: 'Installed recipes', exact: true });
   const card = route.locator('[data-recued-recipes-card]').first();
-  await expect(card.locator('.recipe-card-name')).toContainText('RecipeNN');
-  const owners = [route, section, grid, card];
+  await expect(card.getByRole('button', { name: /^Open .*RecipeNN/ })).toContainText('RecipeNN');
+  const owners = [route, section, list, card];
   for (const owner of owners) {
     expect(await owner.evaluate(
       (element) => element.scrollWidth <= element.clientWidth + 1,
     )).toBe(true);
   }
-  const textOwners = card.locator(
-    '.recipe-card, .recipe-card-header, .recipe-card-name, '
-    + '.recipe-card-footer, .recipe-card-footer > *',
-  );
-  expect(await textOwners.evaluateAll((elements) => elements.every(
-    (element) => element.scrollWidth <= element.clientWidth + 1,
-  ))).toBe(true);
   const targets = await card.getByRole('button').evaluateAll(
     (buttons) => buttons.map((button) => button.getBoundingClientRect().height),
   );
@@ -359,16 +373,8 @@ test('Recipes gives list Open and Run separate focus ownership', async ({ page }
   const card = page.locator(
     '[data-recued-recipes-card="autorun-live-1"]',
   );
-  await expect(card).toHaveAttribute('role', 'group');
-  await expect(card).toHaveAttribute('tabindex', '0');
-  await expect(card.getByRole('button', {
-    name: 'Preview Watch pipeline',
-    exact: true,
-  })).toHaveCount(1);
-  await expect(card.getByRole('button', {
-    name: 'Open Watch pipeline details',
-    exact: true,
-  })).toHaveCount(1);
+  await expect(card.getByRole('button', { name: 'Open Watch pipeline details', exact: true })).toBeVisible();
+  await expect(card.locator('summary')).toBeVisible();
   const run = card.getByRole('button', {
     name: 'Run Watch pipeline',
     exact: true,
@@ -504,20 +510,20 @@ test('Recipes offers a missing pack before Run and recovers live', async ({ page
 
 test('Recipes preserves direct default Run focus through execution', async ({ page }) => {
   await page.goto(
-    `${HARNESS_URL}?recipes=installed&recipe_default_run=1`
-    + '&recipe_execute_delay_ms=2500',
+    `${HARNESS_URL}?recipes=installed&recipe_default_run=1&hold_rpc=execute`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#recipes'));
 
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
   await expect(detail).toBeVisible();
 
   const defaultRun = detail.locator('[data-recued-recipes-action="run-defaults"]');
-  const executeCallsBefore = await page.evaluate(
-    () => window.__app.rpcCallCount('execute'),
-  );
+  const executeCallsBefore = await page.evaluate(() => {
+    window.__app.fireMessage({ type: 'server_heartbeat', ts: Date.now() });
+    return window.__app.rpcCallCount('execute');
+  });
   await defaultRun.focus();
   await page.keyboard.press('Enter');
 
@@ -572,6 +578,7 @@ test('Recipes preserves direct default Run focus through execution', async ({ pa
   await expect(detail).toBeVisible();
   await expect(defaultRun).toBeFocused();
 
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses!('execute'))).toBe(1);
   await expect(detail.getByRole('status')).toContainText('Run completed');
   await expect(defaultRun).toHaveText('Run');
   await expect(defaultRun).not.toHaveAttribute('aria-disabled');
@@ -584,10 +591,11 @@ test('Recipes preserves direct default Run focus through execution', async ({ pa
   await expect(html).toHaveAttribute('data-audit-confirm-count', '2');
 });
 
-test('Recipes opens Schedule from its glyph without running the recipe', async ({ page }) => {
+test('Recipes opens Schedule from Recipe actions without running the recipe', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?recipes=installed#recipes/autorun-live-1`);
   await page.waitForFunction(() => window.__app?.ready === true);
   const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
+  await detail.getByText('Recipe actions', { exact: true }).click();
   const schedule = detail.getByRole('button', { name: 'Schedule', exact: true });
   const executions = await page.evaluate(() => window.__app.rpcCallCount('execute'));
   await clickActionGlyph(page, schedule);
@@ -626,7 +634,7 @@ test('Recipes protects editable result work through its save', async ({ page }) 
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#recipes'));
 
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
   await detail.getByRole('button', { name: 'Run', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Run a Recipe' });
@@ -734,7 +742,7 @@ test('Recipes owns result search and paging through every repaint', async ({ pag
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#recipes'));
 
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
   await detail.getByRole('button', { name: 'Run', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Run a Recipe' });
@@ -935,7 +943,7 @@ test('Recipes restores the replaced detail Run opener after execution', async ({
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#recipes'));
 
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
   const opener = detail.getByRole('button', { name: 'Run', exact: true });
   await opener.focus();
@@ -964,7 +972,7 @@ test('Recipes keeps Save settings owned while reading what a first dish starts f
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#recipes'));
 
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
   await expect(detail.locator('[data-recued-recipes-action="open-recipe-config"]')).toHaveCount(0);
   const switchOn = detail.locator(
@@ -1007,7 +1015,7 @@ test('Recipes returns a failed Save settings read to its action with a retryable
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#recipes'));
 
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
   const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
   const switchOn = detail.locator(
     '[data-recued-running-as-action="save-settings"][data-recued-running-as-recipe="autorun-live-1"]',
@@ -1033,15 +1041,17 @@ test('Recipes returns a failed Save settings read to its action with a retryable
 });
 
 test('Recipes keeps Save settings owned through failure and retry', async ({ page }) => {
+  await page.setViewportSize({ width: 1120, height: 220 });
   await page.goto(
     `${HARNESS_URL}?recipes=installed&recipe_default_run=1`
     + '&dishes_create_response=fail-once-slow-retry'
-    + '&dishes_create_delay_ms=2500',
+    + '&hold_rpc=dishes.create',
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#recipes'));
 
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await page.locator('[data-recued-recipes-card="autorun-live-1"]')
+    .getByRole('button', { name: 'Open Watch pipeline details', exact: true }).press('Enter');
   const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
   await detail.locator(
     '[data-recued-running-as-action="save-settings"]'
@@ -1050,11 +1060,16 @@ test('Recipes keeps Save settings owned through failure and retry', async ({ pag
 
   const editor = page.getByRole('dialog', { name: 'Edit config' });
   const limit = editor.locator('[data-var-key="limit"]');
-  await limit.fill('40');
   const confirm = editor.locator(
     '[data-recued-config-editor-action="confirm"]',
   );
   const close = editor.getByRole('button', { name: 'Close', exact: true });
+  const expectActionsVisible = async () => {
+    await expect(confirm).toBeInViewport({ ratio: 0.99 });
+    await expect(close).toBeInViewport({ ratio: 0.99 });
+  };
+  await expectActionsVisible();
+  await limit.fill('40');
   const callsBefore = await page.evaluate(
     () => window.__app.rpcCallCount('dishes.create'),
   );
@@ -1069,6 +1084,7 @@ test('Recipes keeps Save settings owned through failure and retry', async ({ pag
   await expect(limit).toBeDisabled();
   await expect(close).toHaveAttribute('aria-disabled', 'true');
   await expect(close).not.toHaveAttribute('disabled');
+  await expectActionsVisible();
   await page.keyboard.press('Escape');
   await expect(editor).toBeVisible();
   await confirm.evaluate((button) => {
@@ -1099,9 +1115,13 @@ test('Recipes keeps Save settings owned through failure and retry', async ({ pag
   await expect(editor).toBeVisible();
   await expect(confirm).toBeFocused();
 
-  await expect(editor.getByRole('alert')).toHaveText(
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses!('dishes.create'))).toBe(1);
+  const error = editor.getByRole('alert');
+  await expect(error).toHaveText(
     "Recued could not save that. What you typed is still here. Try again.",
   );
+  await expect(error).toBeInViewport({ ratio: 0.99 });
+  await expectActionsVisible();
   await expect(limit).toHaveValue('40');
   await expect(limit).toBeEnabled();
   await expect(confirm).toHaveText('Save');
@@ -1114,6 +1134,7 @@ test('Recipes keeps Save settings owned through failure and retry', async ({ pag
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('dishes.create')),
   ).toBe(callsBefore + 2);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses!('dishes.create'))).toBe(1);
   await expect(editor).toHaveCount(0);
   // Saved: the dish's line is drawn, and its switch has the focus.
   const dishSwitch = detail.locator('[data-recued-running-as-dish][role="switch"]');
@@ -1345,7 +1366,7 @@ test('Recipes keeps workflow-pack recovery focused and single-flight', async ({ 
   await page.goto(`${HARNESS_URL}?recipes=related-autorun`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#recipes'));
-  await page.locator('[data-recued-recipes-card="autorun-live-1"]').press('Enter');
+  await installedRecipeOpener(page, 'autorun-live-1').press('Enter');
 
   const status = page.locator(
     '[data-recued-recipes-bundle-status="pipeline-response"]',
@@ -1409,18 +1430,16 @@ test('Recipes preserves installed search focus through a live repaint', async ({
     (input as HTMLInputElement).selectionStart)).toBe(2);
 });
 
-test('Recipes preserves an installed filter chip through repaints', async ({ page }) => {
+test('Recipes preserves the installed Type selection and focus through repaints', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?recipes=installed`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#recipes'));
 
-  const chip = page.getByRole('group', { name: 'Filter by type' })
-    .getByRole('button', { name: 'Manual', exact: true });
-  expect((await chip.boundingBox())?.height).toBeGreaterThanOrEqual(36);
-  await chip.focus();
-  await page.keyboard.press('Enter');
-  await expect(chip).toHaveAttribute('aria-pressed', 'true');
-  await expect(chip).toBeFocused();
+  const type = page.getByRole('combobox', { name: 'Type', exact: true });
+  await type.focus();
+  await type.selectOption('manual');
+  await expect(type).toHaveValue('manual');
+  await expect(type).toBeFocused();
 
   await page.evaluate(() => window.__app.fireMessage({
     type: 'server_event',
@@ -1430,7 +1449,8 @@ test('Recipes preserves an installed filter chip through repaints', async ({ pag
       cursor: 64,
     },
   }));
-  await expect(chip).toBeFocused();
+  await expect(type).toBeFocused();
+  await expect(type).toHaveValue('manual');
 });
 
 test('Recipes keeps paging controls reachable across page repaints', async ({ page }) => {
@@ -1539,6 +1559,7 @@ test('Recipes Discover keeps focus on a facet chip through query repaints', asyn
   await page.evaluate(() => window.__app.setHash('#recipes'));
   await page.locator('[data-recued-discovery-tab="discover"]').click();
 
+  await page.getByRole('button', { name: 'Filters', exact: true }).click();
   const gmail = page.locator('[data-facet="platform"][data-value="gmail"]');
   await expect(gmail).toBeVisible();
   expect((await gmail.boundingBox())?.height).toBeGreaterThanOrEqual(36);
@@ -1549,6 +1570,152 @@ test('Recipes Discover keeps focus on a facet chip through query repaints', asyn
   await expect(gmail).toHaveAttribute('aria-pressed', 'true');
   await expect(gmail).toBeFocused();
   await expect(page.locator('[data-recued-discover-card]')).toHaveCount(1);
+  await gmail.press('Escape');
+  await expect(gmail).toBeHidden();
+  const filters = page.getByRole('button', { name: 'Filters (1)', exact: true });
+  await expect(filters).toBeFocused();
+  await page.getByRole('button', { name: 'Remove platform filter gmail', exact: true }).press('Enter');
+  await expect(page.getByRole('button', { name: 'Filters', exact: true })).toBeFocused();
+  await expect(page.locator('[data-recued-discover-card]')).toHaveCount(2);
+});
+
+test.describe('Recipes Discover on a short phone', () => {
+  test.use({ viewport: { width: 390, height: 620 }, isMobile: true, hasTouch: true });
+
+  test('keeps browsing controls in reach and focuses new results after paging', async ({ page }) => {
+    const recipes = Array.from({ length: 32 }, (_, index) => ({
+      recipe_id: 'catalogue-' + (index + 1),
+      name: 'Browse recipe ' + (index + 1),
+      publisher_id: 'recued-core',
+      description: 'Review the latest records and prepare a short digest.',
+      version: 1,
+      platforms: ['gmail'],
+      tags: ['document-review'],
+      depends_on: [],
+    }));
+    await page.route('https://recued.com/catalog/**', async route => {
+      const url = new URL(route.request().url());
+      if (url.pathname.endsWith('/versions')) {
+        await route.fulfill({ json: { versions: {} } });
+        return;
+      }
+      const currentPage = Number(url.searchParams.get('page') ?? '1');
+      const offset = (currentPage - 1) * 24;
+      await route.fulfill({ json: {
+        rows: recipes.slice(offset, offset + 24),
+        total: recipes.length, totalPages: 2, page: currentPage,
+        facets: {
+          platform: [{ value: 'gmail', count: 32 }],
+          tag: [{ value: 'document-review', count: 32 }],
+        },
+      } });
+    });
+    await page.goto(`${HARNESS_URL}?recipes=installed#recipes`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    await page.getByRole('tab', { name: 'Discover', exact: true }).tap();
+    const panel = page.getByRole('tabpanel', { name: 'Discover', exact: true });
+    const cards = panel.locator('[data-recued-discover-card]');
+    await expect(cards).toHaveCount(24);
+    const pager = panel.getByRole('navigation', { name: 'Catalogue pages' });
+    const next = pager.getByRole('button', { name: 'Next ›', exact: true });
+    await expect(next).toBeInViewport({ ratio: 1 });
+    await expect(cards.nth(1)).toBeInViewport({ ratio: 1 });
+    await expect(panel.getByRole('button', { name: 'Install', exact: true })).toHaveCount(0);
+
+    await next.tap();
+    const first = panel.getByRole('button', { name: 'Browse recipe 25', exact: true });
+    await expect(first).toBeFocused();
+    await expect(first).toBeInViewport({ ratio: 1 });
+    await expect(pager).toContainText('Page 2 of 2');
+    const before = await page.evaluate(() => window.__app.rpcCallCount('recipe.installBySlug'));
+    await first.tap();
+    const preview = panel.getByRole('dialog', { name: 'Browse recipe 25', exact: true });
+    await expect(preview).toContainText('Review the latest records and prepare a short digest.');
+    await expect(preview.getByRole('button', { name: 'Install', exact: true })).toBeInViewport({ ratio: 1 });
+    expect(await page.evaluate(() => window.__app.rpcCallCount('recipe.installBySlug'))).toBe(before);
+    await preview.getByRole('button', { name: 'Close preview', exact: true }).tap();
+    await expect(first).toBeFocused();
+    await expect(pager).toContainText('Page 2 of 2');
+  });
+});
+
+test('Recipes Discover retries bundle verification and restores the filtered page from Packs', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const bundle = {
+    recipe_id: 'pipeline-review', publisher_id: 'recued-core', name: 'Pipeline review',
+    description: 'Review the work waiting in the sales pipeline.', version: 1,
+    platforms: ['gmail'], tags: ['sales'], depends_on: [],
+    recipe_bundle: 'recued-core/pipeline-review-pack',
+  };
+  const pack = {
+    slug: 'pipeline-review-pack', publisher_id: 'recued-core', name: 'Pipeline Review Pack',
+    description: 'Recipes for reviewing a sales pipeline.', version: 1, pack_kind: 'app_pack',
+    tags: ['sales'], item_count: 1, recipe_refs: [],
+  };
+  let packRequests = 0;
+  await page.route('https://recued.com/**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/catalog/search' && url.searchParams.get('kind') === 'recipe') {
+      const currentPage = Number(url.searchParams.get('page') ?? '1');
+      const rows = Array.from({ length: currentPage === 1 ? 24 : 12 }, (_, index) => ({
+        recipe_id: `pipeline-${currentPage}-${index}`, name: `Pipeline checklist ${index + 1}`,
+        publisher_id: 'recued-core', description: 'Prepare a checklist for a sales review.',
+        version: 1, platforms: ['gmail'], tags: ['sales'], depends_on: [],
+      }));
+      await route.fulfill({ json: {
+        rows: currentPage === 1 ? rows : [...rows, bundle], total: 37, totalPages: 2, page: currentPage,
+        facets: { platform: [{ value: 'gmail', count: 37 }] },
+      } });
+    } else if (url.pathname === '/catalog/recipes.json') {
+      await route.fulfill({ json: [bundle] });
+    } else if (url.pathname === '/catalog/packs.json') {
+      await route.fulfill({ json: [pack] });
+    } else if (url.pathname === '/packs/pipeline-review-pack.json') {
+      packRequests += 1;
+      await route.fulfill(packRequests === 1
+        ? { status: 503, json: { error: 'temporarily unavailable' } }
+        : { json: { slug: pack.slug, publisher: pack.publisher_id, recipes: [{ slug: bundle.recipe_id, version: 1 }] } });
+    } else {
+      await route.fulfill({ json: url.pathname.endsWith('/versions') ? { versions: {} } : [] });
+    }
+  });
+  await page.goto(`${HARNESS_URL}?recipes=installed#recipes`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const discover = page.getByRole('tab', { name: 'Discover', exact: true });
+  await discover.click();
+  const search = page.getByRole('searchbox', { name: 'Search Recipes…', exact: true });
+  await search.fill('pipeline');
+  await page.getByRole('button', { name: 'Filters', exact: true }).click();
+  const gmail = page.getByRole('button', { name: 'gmail 37', exact: true });
+  await gmail.press('Enter');
+  await expect(gmail).toHaveAttribute('aria-pressed', 'true');
+  await gmail.press('Escape');
+  const pager = page.getByRole('navigation', { name: 'Catalogue pages' });
+  await pager.getByRole('button', { name: 'Next ›', exact: true }).press('Enter');
+  await expect(pager).toContainText('Page 2 of 2');
+
+  const opener = page.getByRole('button', { name: 'Pipeline review', exact: true });
+  await opener.scrollIntoViewIfNeeded();
+  const scroll = () => page.locator(`[${SHELL_CONTENT}]`).evaluate(el => el.scrollTop);
+  const before = await scroll();
+  const preview = await openDiscoveredRecipe(page, 'Pipeline review');
+  const workflow = preview.getByRole('button', { name: 'Install workflow', exact: true });
+  await workflow.press('Enter');
+  await expect(preview.getByRole('alert')).toContainText('missing or out of date');
+  await expect(workflow).toBeFocused();
+  await workflow.press('Enter');
+  await expect(page).toHaveURL(/#packs\/pipeline-review-pack$/);
+  expect(packRequests).toBeGreaterThanOrEqual(2);
+  await page.goBack();
+
+  await expect(discover).toHaveAttribute('aria-selected', 'true');
+  await expect(search).toHaveValue('pipeline');
+  await expect(page.getByRole('button', { name: 'Remove platform filter gmail', exact: true })).toBeVisible();
+  await expect(pager).toContainText('Page 2 of 2');
+  await expect(opener).toBeFocused();
+  await expect.poll(scroll).toBe(before);
+  await expect(opener).toBeInViewport();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('recipe.installBySlug'))).toBe(0);
 });
 
 test('Recipes Discover contains long facets and results at a narrow viewport', async ({ page }) => {
@@ -1586,6 +1753,8 @@ test('Recipes Discover contains long facets and results at a narrow viewport', a
 
   const panel = page.locator('[data-recued-discover-panel]');
   const card = panel.locator('[data-recued-discover-card]');
+  const filters = panel.getByRole('button', { name: 'Filters', exact: true });
+  await filters.click();
   await expect(card.locator('.discover-card-title')).toContainText('DiscoverNN');
   const owners = panel.locator(
     ':scope, .discover-controls, .discover-filters, .discover-chip-group, '
@@ -1605,8 +1774,11 @@ test('Recipes Discover contains long facets and results at a narrow viewport', a
   );
   expect(facetHeights).toHaveLength(2);
   expect(Math.min(...facetHeights)).toBeGreaterThanOrEqual(44);
-  expect((await card.locator('[data-recued-discover-action]').boundingBox())?.height)
-    .toBeGreaterThanOrEqual(36);
+  await filters.click();
+  const preview = await openDiscoveredRecipe(page, /^DiscoverNN/);
+  const install = preview.getByRole('button', { name: 'Install', exact: true });
+  await expect(install).toBeInViewport();
+  expect(await preview.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
 });
 
 test('Recipes Discover keeps dependency install ownership through a slow failure', async ({ page }) => {
@@ -1649,9 +1821,8 @@ test('Recipes Discover keeps dependency install ownership through a slow failure
   await page.evaluate(() => window.__app.setHash('#recipes'));
   await page.locator('[data-recued-discovery-tab="discover"]').click();
 
-  const action = page.locator(
-    '[data-recued-discover-action][data-id="mail-digest"]',
-  );
+  const preview = await openDiscoveredRecipe(page, 'Mail digest');
+  const action = preview.getByRole('button', { name: 'Install', exact: true });
   await action.focus();
   await page.keyboard.press('Enter');
 
@@ -1771,12 +1942,16 @@ test('Desktop Recipes keeps install actions in reach while reviewing and retryin
   await expect(page.locator('[data-recued-discover-card][data-id="filtered-1-0"]')).toBeVisible();
   await pager.getByRole('button', { name: 'Next ›' }).click();
   await expect(pager).toContainText('Page 2 of 2');
-  const action = page.locator('[data-recued-discover-action][data-id="project-handoff-check"]');
+  const opener = page.getByRole('button', { name: 'Project handoff check', exact: true });
   const content = page.locator(`[${SHELL_CONTENT}]`);
   const catalogueScroll = () => content.evaluate(el => el.scrollTop);
-  await action.focus();
-  expect(await catalogueScroll()).toBeGreaterThan(0);
-  await page.keyboard.press('Enter');
+  await opener.scrollIntoViewIfNeeded();
+  const beforePreview = await catalogueScroll();
+  expect(beforePreview).toBeGreaterThan(0);
+  const preview = await openDiscoveredRecipe(page, 'Project handoff check');
+  await expect(preview).toContainText('recued-core.project-files');
+  const action = preview.getByRole('button', { name: 'Install', exact: true });
+  await action.press('Enter');
 
   const dialog = page.getByRole('dialog', { name: 'Install Project handoff check' });
   const install = dialog.locator('[data-recued-recipe-dialog-install]');
@@ -1854,7 +2029,9 @@ test('Desktop Recipes keeps install actions in reach while reviewing and retryin
   await expect(action).toBeInViewport({ ratio: 0.99 });
   await expect(search).toHaveValue('handoff');
   await expect(pager).toContainText('Page 2 of 2');
-  await expect.poll(catalogueScroll).toBeGreaterThan(0);
+  await preview.getByRole('button', { name: 'Close preview', exact: true }).press('Escape');
+  await expect(opener).toBeFocused();
+  await expect.poll(catalogueScroll).toBe(beforePreview);
 });
 
 test('Recipes gives a missing dependency a named mobile install target', async ({ page }) => {
@@ -1897,9 +2074,8 @@ test('Recipes gives a missing dependency a named mobile install target', async (
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#recipes'));
   await page.locator('[data-recued-discovery-tab="discover"]').click();
-  await page.locator(
-    '[data-recued-discover-action][data-id="mail-digest"]',
-  ).click();
+  const preview = await openDiscoveredRecipe(page, 'Mail digest');
+  await preview.getByRole('button', { name: 'Install', exact: true }).click();
 
   const dialog = page.getByRole('dialog', { name: 'Install Mail digest' });
   const dependency = dialog.getByRole('checkbox', {
@@ -1917,6 +2093,9 @@ test('Recipes gives a missing dependency a named mobile install target', async (
   await page.keyboard.press('Space');
   await expect(dependency).not.toBeChecked();
   await expect(dependency).toBeFocused();
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(preview.getByRole('button', { name: 'Install', exact: true })).toBeFocused();
 });
 
 test('Recipes contains long dependency consent content at a narrow viewport', async ({ page }) => {
@@ -1948,7 +2127,8 @@ test('Recipes contains long dependency consent content at a narrow viewport', as
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.locator('[data-recued-discovery-tab="discover"]').click();
-  await page.locator('[data-recued-discover-action]').click();
+  const preview = await openDiscoveredRecipe(page, /^InstallNN/);
+  await preview.getByRole('button', { name: 'Install', exact: true }).click();
 
   const dialog = page.getByRole('dialog', { name: /^Install InstallN/ });
   await expect(dialog).toBeVisible();
@@ -1982,6 +2162,10 @@ test('Recipes contains long dependency consent content at a narrow viewport', as
 
 test('Recipes Discover keeps marketplace recovery focused and single-flight', async ({ page }) => {
   let searchCalls = 0;
+  let releaseSearch!: () => void;
+  const searchReleased = new Promise<void>((resolve) => {
+    releaseSearch = resolve;
+  });
   await page.route('https://recued.com/catalog/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith('/catalog/versions')) {
@@ -1997,7 +2181,7 @@ test('Recipes Discover keeps marketplace recovery focused and single-flight', as
         });
         return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 750));
+      await searchReleased;
       await route.fulfill({
         json: {
           rows: [{
@@ -2032,23 +2216,27 @@ test('Recipes Discover keeps marketplace recovery focused and single-flight', as
   await expect(retry).toHaveText('Retry');
   expect((await retry.boundingBox())?.height).toBeGreaterThanOrEqual(36);
   await retry.focus();
-  await page.keyboard.press('Enter');
-
-  await expect(retry).toHaveText('Retrying…');
-  await expect(retry).toHaveAttribute('aria-disabled', 'true');
-  await expect(retry).toHaveAttribute('aria-busy', 'true');
-  await expect(retry).not.toHaveAttribute('disabled');
-  await expect(retry).toBeFocused();
-  await retry.dispatchEvent('click');
-  await retry.dispatchEvent('click');
-  await expect.poll(() => searchCalls).toBe(2);
+  try {
+    await page.keyboard.press('Enter');
+    await expect(retry).toHaveText('Retrying…');
+    await expect(retry).toHaveAttribute('aria-disabled', 'true');
+    await expect(retry).toHaveAttribute('aria-busy', 'true');
+    await expect(retry).not.toHaveAttribute('disabled');
+    await expect(retry).toBeFocused();
+    await retry.dispatchEvent('click');
+    await retry.dispatchEvent('click');
+    await expect.poll(() => searchCalls).toBe(2);
+  } finally {
+    releaseSearch();
+  }
 
   const card = page.locator(
     '[data-recued-discover-card][data-id="mail-digest"]',
   );
   await expect(card).toBeVisible();
-  await expect(card.locator('[data-recued-discover-action]')).toBeFocused();
+  await expect(card.getByRole('button', { name: 'Mail digest', exact: true })).toBeFocused();
   await expect(retry).toHaveCount(0);
+  expect(searchCalls).toBe(2);
 });
 
 test('Recipes discovery tabs form one arrow-key keyboard stop', async ({ page }) => {

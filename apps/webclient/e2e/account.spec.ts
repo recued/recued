@@ -1899,7 +1899,7 @@ test('Add another server keeps a visible way back to the server that still works
   await expect(back).toBeInViewport();
 
   // A different way to pair redraws the form's whole slot.
-  await page.getByRole('button', { name: 'Make a new one' }).click();
+  await page.getByRole('button', { name: 'Create a recovery key' }).click();
   await expect(
     page.getByRole('button', { name: 'Generate a new recovery key' }),
   ).toBeVisible();
@@ -2328,7 +2328,7 @@ test('Devices, Connect a device and the server rename box read in the light them
   expect(await drawnContrast(todo)).toBeGreaterThanOrEqual(4.5);
 });
 
-test('pairing and start-up recovery draw a solid focus ring', async ({ page }) => {
+test('pairing and start-up recovery draw a solid focus ring', async ({ page, browserName }) => {
   // ⛔ Their rings were the accent at 38% (1.76:1 on white), and the recovery
   // key source buttons drew the browser's default ring.
   await page.emulateMedia({ colorScheme: 'light' });
@@ -2352,9 +2352,10 @@ test('pairing and start-up recovery draw a solid focus ring', async ({ page }) =
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.locator(`[${ACCOUNT_MENU_TRIGGER}]`).click();
   await page.locator(`[${ACCOUNT_MENU_POPOVER}]`).getByRole('button', { name: 'Add another server…' }).click();
-  await page.getByRole('button', { name: 'I have a recovery key' }).focus();
-  await page.keyboard.press('Tab');
-  const makeOne = page.getByRole('button', { name: 'Make a new one' });
+  await page.getByRole('button', { name: 'Use a recovery key' }).focus();
+  const nextControl = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+  await page.keyboard.press(nextControl);
+  const makeOne = page.getByRole('button', { name: 'Create a recovery key' });
   await expect(makeOne).toBeFocused();
   await expectSolidRing(makeOne);
 

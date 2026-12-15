@@ -1,6 +1,7 @@
 import { nativeBrowserPageKey, nativeBrowserPageContext, nativeBrowserPageSchemas, resolveNativeBrowserPages } from './browser-native-pages.js';
 import {withoutUnsuccessfulAttemptEchoes} from './chat-request-evidence.js';
-import { outputFilesFromResults, outputFileSelectionValid, OUTPUT_FILE_GUIDANCE } from './chat-output-files.js';
+import { acknowledgedSavedOutputFile, outputFilePromptContext, outputFilesFromResults, outputFileSelectionValid, OUTPUT_FILE_GUIDANCE,
+  RESPONSE_STRING_GUIDANCE, type OutputFilePromptContext } from './chat-output-files.js';
 import { visibleSourceFacts, renderSourceFacts, sourceFactOutputSchema, SOURCE_FACT_GUIDANCE, SOURCE_FACT_REPAIR, SOURCE_FACT_FAILURE } from './chat-source-facts.js';
 /** D-160 spec-O-5 — the chat turn MECHANICS.
  *
@@ -92,6 +93,15 @@ import {
   foldableToolResults,
   buildBriefPrompt,
   appendUnfoldedUserMessage,
+  dropStatementsAfter,
+  dropStatementsSaidBefore,
+  markStatementActedOn,
+  peekActedOnUserStatements,
+  remakeStatementActions,
+  peekOpenUserMessages,
+  statementMark,
+  type ActedOnAction,
+  type StatementMark,
   peekUnfoldedUserMessages,
   pendingStatementsFull,
   restoreUnfoldedUserMessages,
@@ -104,6 +114,7 @@ import {
   shouldBrief,
   type RollingBrief,
 } from './chat-rolling-brief.js';
+import { withoutClosingNotes } from './chat-closing-day.js';
 import {
   groundingCorpusFromPacket,
   identifierArgumentValues,
@@ -134,6 +145,7 @@ import {
   type ChatModelSourceId,
   type ChatPickerTarget,
   type ChatSourceCitation,
+  type ChatPlanRecord,
   type ChatPriorToolCall,
   type ChatProvenanceRef,
   type ChatTailMessage,
@@ -158,17 +170,27 @@ import {
   tier1CallTitle,
 } from '@recued/contracts';
 import { dispatchToolCalls } from '@recued/middleware';
-import { requestsJsonResponse, serializeJsonResponse } from './chat-json-response.js';
+import { activeBrowserDataArgumentRecovery, activeBrowserRecovery, browserFormSourceLedger, checkedBrowserDataContinuation, recoverControlledBrowserRegion, recoverPreparedBrowserFill, scopeBrowserAddressSaves, scopeBrowserJsonInput, scopeBrowserLinkReads } from './browser-agent-guidance.js';
+import { browserEnrichmentInputRecovery, browserObservedMatchRecovery, browserTableInputs, preparedBrowserRateSourceRead, projectObservedMatchRefusal } from './browser-table-inputs.js';
+import { browserFormCoverageRecovery, browserFormCoverageScope, projectBrowserCoverageRefusal, requestsBrowserDecisionCoverage,
+  withBrowserFormCoverage } from './browser-form-coverage.js';
+import { browserJsonAnswerReview, browserJsonBindingRepair, browserJsonCollectionReview, browserJsonDelivery, browserJsonLiteralReportRepair, reconcileBrowserAbsenceReport,
+  reconcileBrowserComparedOptionValues, reconcileBrowserDisplayedOrder, reconcileBrowserFormInventories, reconcileBrowserLabelLists, reconcileBrowserNamedEmptyArrays, reconcileBrowserSourceFields, requestsJsonResponse,
+  serializeJsonResponse } from './chat-json-response.js';
 import { withBrowserTableGoal } from './bridges/browser-table-continuation.js';
 import { conversationCarriesOn } from './chat-carries-on.js';
+import { ChatModelCallStopped, HUNG_MODEL_CALL_MS, watchedModelCall, type ModelCallStopReason } from './chat-model-call-watch.js';
 import { keptTabPdfs, withTabPdfReadNote } from './chat-tab-pdf-read.js';
-import { carriedResults, carryRefusal, closingFoldLimit, estimatedTokens, nextPacketTokens } from './chat-turn-carry.js';
-import { failedRunEffectsKnown } from './chat-failed-run-outcome.js';
+import { generatedBrowserFileDownload, requestedGeneratedFiles, withGeneratedFileObservation } from './chat-browser-file-output.js';
+import { actedOnActionEntry, actedOnActions, carriedResults, carryRefusal, closingFoldLimit, estimatedTokens, isPendingCall, nextPacketTokens, refusedBeforeRunning, remadeActedOnActions, turnActedOn, withoutStaleReads, writeOutcome } from './chat-turn-carry.js';
+import { failedRunEffectsKnown, refusedCallEffectsKnown } from './chat-failed-run-outcome.js';
 import { estimateConservativeMessagesTokens, isContextOverflowRejection, LLMError, stoppedAtOutputLimit } from '@recued/llm';
 import type { LLMMessageRole, UnavailableModel } from '@recued/llm';
 import { CHAT_OUTPUT_SHAPE, browserActionContext } from './chat-output-policy.js';
 import { BROWSER_COMPLETION_GUIDANCE, BROWSER_COMPLETION_INCOMPLETE, BROWSER_COMPLETION_REPAIR,
-  createBrowserTaskCompletion, type BrowserTaskContext } from './browser-task-completion.js';
+  browserComparisonCoverageReview, createBrowserTaskCompletion, nextListingComparisonRead, requestedListingComparison,
+  type BrowserTaskContext } from './browser-task-completion.js';
+import { browserDocumentComparison, nextBrowserDocumentAssessment, preparedBrowserDocumentAssessment } from './browser-document-comparison.js';
 import type {
   BroadcastChatEvent,
   ChatCatalogDeliveryMode,
@@ -188,9 +210,15 @@ import type {
 } from './execution-case-critic.js';
 import { noteBrowserImagesForChat } from './mcp-browser-images.js';
 import { approvalChannelWords, withoutRenderAlias } from './run-result-agent-projection.js';
-import { projectBrowserReadContext, projectBrowserObservationOrder, type BrowserReadContextStats } from './browser-read-context.js';
+import { projectBrowserTableViews } from './browser-agent-evidence.js';
+import { projectBrowserReadContext, projectBrowserObservationOrder, projectBrowserActionHistory, compactBrowserSourceRetries,
+  checkedRetiredBrowserFillRead, compactRepeatedBrowserData, currentBatchFilterBranch, currentBrowserDataProgress, currentOrderedRowsRecovery, type BrowserReadContextStats } from './browser-read-context.js';
 import { browserCurrentContext, compactBrowserPassiveViews, compactBrowserReadFields } from './browser-current-context.js';
-import { browserActArgumentError, browserActBindingRefusal, browserActPreflightGuidance, browserInspectArgumentError, browserInspectArgumentGuidance } from './browser-tool-arguments.js';
+import { BROWSER_MEDIA_EVIDENCE_GUIDANCE, browserMediaContext, hasVideoFrameReader, projectBrowserMediaReceipt,
+  reconcileBrowserPlaybackVerification } from './browser-media-context.js';
+import { browserActArgumentError, browserActBindingRefusal, browserActMapInputRefusal, browserActPreflightGuidance, browserInspectArgumentError, browserInspectArgumentGuidance, browserTableCaptureAfterRefusal, requestedBrowserReportDate, resolveBrowserTableInput } from './browser-tool-arguments.js';
+import { requestedBrowserCents } from './browser-observed-currency-report.js';
+import { requestedBrowserCurrencyOrder } from './browser-ordered-currency-report.js';
 
 /** D-164 P6.3 — per-channel default tier baseline for the chat surface.
  *  The chat channel pins `'fast'` directly; SI / session preference /
@@ -409,15 +437,34 @@ const INVALID_AI_OUTPUT_MID_TURN_MESSAGE =
  *  — see `chat-prompt-optimization-log.md`. */
 const WAITING_FOR_APPROVAL_MESSAGE =
   'The rest of this request waits for your answer to the approval. Once you answer it, this conversation carries on by itself.';
+/** D-410 slice 10 — the same, when only a call its AI automation's Notify first holds for its time waits: nobody is
+ *  asked to approve it, and it goes unless the owner stops it (§4.1). ⚠ Owner- and model-facing, as above. */
+const WAITING_FOR_ITS_TIME_MESSAGE =
+  'The rest of this request waits for what goes unless you stop it. Once it goes or you stop it, this conversation carries on by itself.';
 /** D-343 (the owner, 2026-11-14) — the answer to a round whose every call waits for the owner's
  *  approval: what waits, in their words, and no further model call. That call only wrote that the
  *  calls wait, for ~30–45 s, and the round's own reply was written before they were held (it said
  *  "I've recorded your day" of a record waiting for a yes). A held call is only ever made in a
  *  conversation that carries on once it is answered (the owner's chat, messenger or scheduled
  *  prompt), where the model then says how it went.
- *  ⚠ Owner- and model-facing — see `chat-prompt-optimization-log.md`. */
-export const heldRoundReply = (titles: readonly string[]): string =>
-  `Waiting for your approval: ${[...new Set(titles)].join('; ')}. Once you answer it, this conversation carries on by itself.`;
+ *  ⚠ Owner- and model-facing — see `chat-prompt-optimization-log.md`.
+ *  2026-12-11 (D-343 §10.49; the owner: "do the open items") — and first, the writes the turn already made (`done`):
+ *  those it opened holding, answered, and its own from an earlier round, that ran, each by its title ("Done: Change a
+ *  calendar event."). The round's own reply had said both ("I moved the strength session to tomorrow at 16:00. I
+ *  recorded your day…"), and replacing it dropped the true half with the false: the owner was never told the move ran,
+ *  and no later turn's messages said so. One that failed is not named: the answer already opens with the host's notice
+ *  that an attempt returned an error (`presentAnswer`), which says no more than is known. */
+export const heldRoundReply = (titles: readonly string[], going: readonly string[] = [], done: readonly string[] = []): string => {
+  const asked = [...new Set(titles)];
+  const goes = [...new Set(going)];
+  const before = done.length > 0 ? `Done: ${[...new Set(done)].join('; ')}. ` : '';
+  if (goes.length === 0) return `${before}Waiting for your approval: ${asked.join('; ')}. Once you answer it, this conversation carries on by itself.`;
+  // D-410 slice 10 — a call its AI automation's Notify first holds for its time (§4.1, §3.6): nobody approves it.
+  const told = `Goes unless you stop it: ${goes.join('; ')}.`;
+  return asked.length === 0
+    ? `${before}${told} Once it goes or you stop it, this conversation carries on by itself.`
+    : `${before}Waiting for your approval: ${asked.join('; ')}. ${told} This conversation carries on by itself as each is answered, goes or is stopped.`;
+};
 /** Fail-loud message for the trim-livelock exit.
  *
  *  ⛔⛔ WHY THE TURN ENDS HERE RATHER THAN CARRYING ON. Measured 2026-09-05
@@ -569,6 +616,24 @@ export const NETWORK_RETRY_FAST_MS = 30_000;
 export const isFastNetworkFailure = (error: unknown, elapsedMs: number): boolean =>
   error instanceof LLMError && error.code === 'AI_LLM_UNAVAILABLE' && error.details?.status === undefined
   && error.message.startsWith('LLM call failed: ') && elapsedMs <= NETWORK_RETRY_FAST_MS;
+/** 2026-11-30 (the season drive) — the longest pause of its AI source that a turn nobody is there to try
+ *  again waits out, once, before calling it again. A turn closing a day answered "Try again after 21:02"
+ *  and its day stayed unrecorded: the owner who replied to Close the day from Telegram had gone, and
+ *  nothing sent it again. The owner, the same day: "add the wait to the morning suggestions too": a
+ *  stream's AI suggestions run at its time, with no one there, and a pause left the day's message saying
+ *  "Not made this time" (`RunChatTurnInputs.waits_out_source_pause`). Every other turn still ends on the
+ *  pause, as D-164 P6.3 has it: its owner is there to try again. */
+export const SOURCE_PAUSE_WAIT_MS = 3 * 60_000;
+/** How long such a turn waits before calling a paused source again: until the pause the failure names
+ *  ends, and a second more. `undefined` for a failure that names no pause, and for a pause that ends
+ *  later than {@link SOURCE_PAUSE_WAIT_MS} from `now`. */
+export const sourcePauseWait = (error: unknown, now: number): number | undefined => {
+  const reason = llmFailureReason(error);
+  if (reason !== 'cooldown' && reason !== 'provider_failure') return undefined;
+  const retryAt: unknown = error instanceof LLMError ? error.details?.retry_at : undefined;
+  if (!isLlmRetryTime(retryAt) || retryAt - now > SOURCE_PAUSE_WAIT_MS) return undefined;
+  return Math.max(0, retryAt - now) + 1_000;
+};
 /** PB7 — classify a failed main-turn call for the dedicated
  *  `engine.decoder_unavailable` transparency event (the variant the
  *  in-code "renderer can paint 'AI decoder unavailable'" note deferred).
@@ -583,6 +648,8 @@ interface ReplyFailure {
   readonly validation_issues?: ReadonlyArray<AIOutputValidationIssue>;
   readonly context_overflow?: true;
   readonly context_trim_livelock?: true;
+  /** D-342 §70 — the watch stopped the call (`chat-model-call-watch.ts`). */
+  readonly stopped?: ModelCallStopReason;
 }
 const decoderUnavailableReason = (failure: ReplyFailure): TransparencyDecoderUnavailableReason =>
   failure.decoder_reason ?? (failure.validation_issues !== undefined ? 'invalid_output' : 'provider_failure');
@@ -695,7 +762,19 @@ export const modelUnavailableMessage = (model: UnavailableModel | undefined): st
 export const OUTPUT_LIMIT_NO_ANSWER_MESSAGE =
   'The AI model used its whole output allowance before it wrote an answer, most likely on thinking. '
   + 'If this keeps happening, turn its thinking off in Settings → AI / Models.';
+/** D-342 §70 — said when the watch stopped the turn's model call (`chat-model-call-watch.ts`): it had run 10 minutes
+ *  with no answer while a newer message of the owner's, or another conversation's turn, waited on it. A turn the owner
+ *  cancelled is not answered at all; the words are there for one that is. */
+export const modelCallStoppedMessage = (why: ModelCallStopReason): string => {
+  const minutes = Math.round(HUNG_MODEL_CALL_MS / 60_000);
+  if (why === 'cancelled') return 'Stopped, as you asked: the AI had not answered yet.';
+  return why === 'queue_full'
+    ? `Stopped: the AI had not answered in ${String(minutes)} minutes, and other conversations were waiting for their turn.`
+    : `Stopped: the AI had not answered in ${String(minutes)} minutes, and you sent a new message.`;
+};
 const failedReplyMessage = (failure: ReplyFailure, toolsRan = false): string => {
+  if (failure.stopped !== undefined) return modelCallStoppedMessage(failure.stopped)
+    + (toolsRan ? ' Some tools had already run; check their results before trying again.' : '');
   if (failure.context_trim_livelock) return CONTEXT_TRIM_LIVELOCK_MESSAGE;
   const reason = decoderUnavailableReason(failure);
   if (reason === 'no_source') return NO_LLM_SOURCE_MESSAGE;
@@ -882,7 +961,10 @@ export const buildEmptyAiOutputFeedback = (
       ? `, so nothing was shown to the user. Your earlier tool calls and their results are in "prior_tool_calls" — synthesize your answer from them.`
       : `, so nothing was shown to the user and no tool ran.`;
   const recap = mailWork ? ' Use mail_work_plan for a final work proposal, using the Follow this work shape declared in the system instructions.' : '';
-  return `Your previous output was ${observed}${situation} If you meant to call a tool, re-emit it as {"tool_calls":[{"tool":"<name from available_tools>","args":{...}}]}. Otherwise answer the user in "response".${recap} Emit AIOutput JSON only.`;
+  const fileAnswer = site === 'tool_loop' && output.output_files?.length
+    ? ` Your previous reply selected files and omitted the answer. ${RESPONSE_STRING_GUIDANCE} Keep the selected file references in "output_files".`
+    : '';
+  return `Your previous output was ${observed}${situation} If you meant to call a tool, re-emit it as {"tool_calls":[{"tool":"<name from available_tools>","args":{...}}]}. Otherwise answer the user in "response".${recap}${fileAnswer} Emit AIOutput JSON only.`;
 };
 
 /** Feedback for an output the decoder PARSED but could not accept.
@@ -909,7 +991,11 @@ export const buildInvalidAiOutputFeedback = (
   const kinds = [...new Set(issues.map((i) => i.kind))].join(', ');
   const shape = mailWork ? 'the Follow this work AIOutput shape declared in the system instructions, with mail_work_plan for a final proposal'
     : '{"response":"<text>","events":[],"tool_calls":[{"tool":"<name from available_tools>","args":{...}}]}';
-  return `Your previous output could not be read as AIOutput (${kinds}), so nothing was shown to the user. Re-emit it as ${shape}. Emit AIOutput JSON only — no bare strings, no arrays, no other envelope.`;
+  const responseRepair = issues.some(issue => issue.kind === 'response_not_string' && issue.detail === 'object')
+    ? ` ${RESPONSE_STRING_GUIDANCE}`
+      + ' Keep selected file references in "output_files". If the work is complete, use "tool_calls":[] and answer from the results already shown.'
+    : '';
+  return `Your previous output could not be read as AIOutput (${kinds}), so nothing was shown to the user. Re-emit it as ${shape}.${responseRepair} Emit AIOutput JSON only — no bare strings, no arrays, no other envelope.`;
 };
 
 /** THE EDITABLE BLOCK — the owner's role + focus + pre-answer procedure.
@@ -1173,7 +1259,7 @@ export const CHAT_MAIN_TURN_SYSTEM_PROMPT = composeSystemPromptBlocks({
  *  cannot call one of these directly yet" — FACTUALLY WRONG: with the catalog
  *  still LISTING every recipe (slug+summary, only the arg schema withheld), the
  *  model invokes a listed recipe fine, either directly by slug or via the
- *  always-present `recipe.run` umbrella; the `{full,index}×{75,218}×2` A/B on
+ *  `recipe.run` umbrella when granted; the `{full,index}×{75,218}×2` A/B on
  *  qwen3.7-plus called `tools.search` 0/44 times yet routing HELD (report
  *  internal benchmarks).
  *  So `tools.search` is a FALLBACK ("if you need a recipe's arguments, or no
@@ -1192,7 +1278,7 @@ export const CHAT_MAIN_TURN_SYSTEM_PROMPT = composeSystemPromptBlocks({
  *  backtick collisions). Phrased to avoid the D-177 negative granting-vocabulary
  *  pin (`/you (can|may) (grant|approve|allow)/i`). */
 export const CHAT_INDEX_MODE_CATALOG_GUIDANCE =
-  'Tool catalog (index mode): "available_tools" lists installed recipes by "recipe_slug" and summary. Entries with "args_schema" already define their arguments; call those directly. To use a listed tool, call it by its "recipe_slug". For a listed entry without its schema, if you need exact arguments, or if no listed tool fits, call "tools.search" with a short capability query (for example "draft a follow-up email" or "summarize a PDF") to look one up — it returns matching recipes with their "args_schema". The always-listed core tools already carry their arguments (contact, mail, calendar, memory, enrichment, deal, account, and work search, plus "recipe.run") — call those directly and never search for them. Always emit the tool call you decide on — do not just describe what you would do. If a "tools.search" you actually ran comes back with no match, do not reword the query and search again: satisfy the request with the core tools, answer from your own knowledge, or tell the user that no matching recipe is installed, naming any it lists as "installable" that fits (the owner installs it; you cannot). Never say a recipe is not installed, and never offer to search instead of searching, unless you have already called "tools.search" for it in this turn and it returned nothing. Write every "tools.search" query in English, whatever language you are speaking with the user — the recipe names and summaries it searches are written in English, and a query in another script matches nothing at all. Translate the capability, search in English, then answer in the user\'s language. That rule is about \"tools.search\" ONLY, because the recipe catalog is written in English. The user\'s OWN records — mail, calendar, memory, contacts, deals — are written in whatever language the user writes in, so search THOSE in the language of the request and of the records: an English query against a Chinese or Japanese mailbox matches nothing at all.';
+  'Tool catalog (index mode): "available_tools" lists installed recipes by "recipe_slug" and summary. Entries with "args_schema" already define their arguments; call those directly. To use a listed tool, call it by its "recipe_slug". For a listed entry without its schema, if you need exact arguments, or if no listed tool fits, call "tools.search" with a short capability query (for example "draft a follow-up email" or "summarize a PDF") to look one up — it returns matching recipes with their "args_schema". Core tools listed in "available_tools" carry their arguments. Call those directly and never search for them. Always emit the tool call you decide on — do not just describe what you would do. If a "tools.search" you actually ran comes back with no match, do not reword the query and search again: satisfy the request with the core tools, answer from your own knowledge, or tell the user that no matching recipe is installed, naming any it lists as "installable" that fits (the owner installs it; you cannot). Never say a recipe is not installed, and never offer to search instead of searching, unless you have already called "tools.search" for it in this turn and it returned nothing. Write every "tools.search" query in English, whatever language you are speaking with the user — the recipe names and summaries it searches are written in English, and a query in another script matches nothing at all. Translate the capability, search in English, then answer in the user\'s language. That rule is about \"tools.search\" ONLY, because the recipe catalog is written in English. The user\'s OWN records — mail, calendar, memory, contacts, deals — are written in whatever language the user writes in, so search THOSE in the language of the request and of the records: an English query against a Chinese or Japanese mailbox matches nothing at all.';
 
 /** Lever-2 v2 (2026-07-03) — the LEAN-CORE catalog guidance, a SEPARATE
  *  variant from the index copy. Emitted under the same `tools.search`-injecting
@@ -1251,7 +1337,7 @@ export const CHAT_INDEX_MODE_CATALOG_GUIDANCE =
  *  named `recipe_slug`. It now says the slug goes in "tool", and that it is the
  *  field's VALUE. No example slug: a quoted one is a name to guess. */
 export const CHAT_LEAN_CORE_MODE_CATALOG_GUIDANCE =
-  'Tool catalog (lean-core mode): "available_tools" lists the always-available core tools — contact, mail, calendar, memory, enrichment, deal, and account search, work search and read, plus "recipe.run" and "tools.search". Those are fully defined; call them directly and never search for them. Any recipe also listed with "args_schema" is fully defined too: call it directly. Beyond these listed tools, the user has installed MANY recipe tools that are NOT listed here — these produce prepared, curated, or actioned results that the core searches (which only return raw records) do not. Their absence from "available_tools" is a deliberate space saving, NOT evidence that they are missing: if the user names a routine, or asks for something a recipe would do, assume it IS installed and search for it. So: for a plain record lookup (for example "find Pat\'s email" or "what meetings are today") call the core search tool directly. The core tools cover only their own subjects — contacts, mail, calendar, memory, enrichment, deals, accounts, work items. For a subject beyond those core searches, including a web page or browser tabs, use an appropriate recipe already listed with its arguments, or call "tools.search" to find one. Core searches do not cover those subjects.  But if the request asks for a prepared view, digest, briefing, triage, or a specific named routine over the user\'s data — even one a core search could partly answer — call "tools.search" FIRST with a short capability query to find the recipe built for it, then invoke it with the slug the search returned as the "tool" in "tool_calls" — the value of its "recipe_slug", not the field name. Do not wrap a recipe in "recipe.run", because two different recipes sent through "recipe.run" record as the same tool called twice, which reads as a retry rather than a procedure; fall back to a core search tool only if no recipe matches. If a core search comes back EMPTY for something that belongs to a routine — a customer, a tenant, a unit, an invoice, a job — that is not proof the record does not exist; the core tools only see their own subjects, and the record may live in a recipe\'s own store. Search for the recipe that lists it before telling the user it is missing. In particular, a request to review or act on the user\'s own items that need attention or follow-up — not just look one up — usually has a purpose-built recipe: search for it before settling for a raw core-search list. Always emit the tool call you decide on — do not just describe what you would do. Never guess a "recipe_slug": use an entry actually listed in "available_tools" or returned by "tools.search". If "tools.search" finds no match, do not reword the query and search again: satisfy the request with the core tools, answer from your own knowledge, or tell the user that no matching recipe is installed, naming any it lists as "installable" that fits (the owner installs it; you cannot). Never tell the user a capability is missing, and never offer to search instead of searching, unless you have already called "tools.search" for it in this turn and it returned nothing. Write every "tools.search" query in English, whatever language you are speaking with the user — the recipe names and summaries it searches are written in English, and a query in another script matches nothing at all. Translate the capability, search in English, then answer in the user\'s language. That rule is about \"tools.search\" ONLY, because the recipe catalog is written in English. The user\'s OWN records — mail, calendar, memory, contacts, deals — are written in whatever language the user writes in, so search THOSE in the language of the request and of the records: an English query against a Chinese or Japanese mailbox matches nothing at all. Whatever you decide, your reply is ALWAYS the AIOutput shape ({"response", "events", "tool_calls"}) and never any other envelope — not a chat message, not an error object, not a copy of "available_tools" or of a tool result.';
+  'Tool catalog (lean-core mode): "available_tools" lists the core tools available for this turn and "tools.search". Those are fully defined; call them directly and never search for them. Any recipe also listed with "args_schema" is fully defined too: call it directly. Beyond these listed tools, the user has installed MANY recipe tools that are NOT listed here — these produce prepared, curated, or actioned results that the core searches (which only return raw records) do not. Their absence from "available_tools" is a deliberate space saving, NOT evidence that they are missing: if the user names a routine, or asks for something a recipe would do, assume it IS installed and search for it. So: for a plain record lookup (for example "find Pat\'s email" or "what meetings are today") call the core search tool directly when it is listed. The core tools cover only their own subjects — contacts, mail, calendar, memory, enrichment, deals, accounts, work items. For a subject beyond those core searches, including a web page or browser tabs, use an appropriate recipe already listed with its arguments, or call "tools.search" to find one. Core searches do not cover those subjects.  But if the request asks for a prepared view, digest, briefing, triage, or a specific named routine over the user\'s data — even one a core search could partly answer — call "tools.search" FIRST with a short capability query to find the recipe built for it, then invoke it with the slug the search returned as the "tool" in "tool_calls" — the value of its "recipe_slug", not the field name. Do not wrap a recipe in "recipe.run", because two different recipes sent through "recipe.run" record as the same tool called twice, which reads as a retry rather than a procedure; fall back to a core search tool only if no recipe matches. If a core search comes back EMPTY for something that belongs to a routine — a customer, a tenant, a unit, an invoice, a job — that is not proof the record does not exist; the core tools only see their own subjects, and the record may live in a recipe\'s own store. Search for the recipe that lists it before telling the user it is missing. In particular, a request to review or act on the user\'s own items that need attention or follow-up — not just look one up — usually has a purpose-built recipe: search for it before settling for a raw core-search list. Always emit the tool call you decide on — do not just describe what you would do. Never guess a "recipe_slug": use an entry actually listed in "available_tools" or returned by "tools.search". If "tools.search" finds no match, do not reword the query and search again: satisfy the request with the core tools, answer from your own knowledge, or tell the user that no matching recipe is installed, naming any it lists as "installable" that fits (the owner installs it; you cannot). Never tell the user a capability is missing, and never offer to search instead of searching, unless you have already called "tools.search" for it in this turn and it returned nothing. Write every "tools.search" query in English, whatever language you are speaking with the user — the recipe names and summaries it searches are written in English, and a query in another script matches nothing at all. Translate the capability, search in English, then answer in the user\'s language. That rule is about \"tools.search\" ONLY, because the recipe catalog is written in English. The user\'s OWN records — mail, calendar, memory, contacts, deals — are written in whatever language the user writes in, so search THOSE in the language of the request and of the records: an English query against a Chinese or Japanese mailbox matches nothing at all. Whatever you decide, your reply is ALWAYS the AIOutput shape ({"response", "events", "tool_calls"}) and never any other envelope — not a chat message, not an error object, not a copy of "available_tools" or of a tool result.';
 
 /** Compose the chat main-turn system prompt for the turn's catalog delivery
  *  mode. `'index'` appends {@link CHAT_INDEX_MODE_CATALOG_GUIDANCE};
@@ -1404,6 +1490,15 @@ export interface ChatPriorToolPointers {
 
 /** D-164 prompt-cache restructure — the chat main-turn prompt packet
  *  `composeChatMainTurnPromptParts` consumes. */
+/** 2026-12-06 (D-343 §10.42) — an acted-on message as the main packet gives it: what the owner said (`said`), and what its
+ *  own turn did for it (`actions`): each write's words (`action`: its tool, the card's title, its arguments) and what came
+ *  of it (`outcome`: "done", "done, on the owner's yes", "the owner said no, so it was not done", …,
+ *  `ACTED_ON_OUTCOME_WORDS`). */
+export interface ActedOnUserStatementEntry {
+  readonly said: string;
+  readonly actions?: ReadonlyArray<{ readonly action: string; readonly outcome: string }>;
+}
+
 interface ChatMainTurnPromptPacket {
   readonly native_browser_page_key?: string;
   readonly attachment_refs?: readonly { file_ref: string; filename: string }[];
@@ -1413,6 +1508,8 @@ interface ChatMainTurnPromptPacket {
   readonly content: RunChatTurnPromptContent;
   readonly source_citations?: readonly ChatSourceCitation[];
   readonly prior_tool_calls?: ReadonlyArray<ChatPriorToolCall>;
+  /** Positions in prior_tool_calls backed by successful dispatches of this turn. */
+  readonly browser_json_calls?: ReadonlySet<number>;
   readonly request_execution_context?: ReaderRequestRecords;
   /** D-160 O-5 (light slice) — the `correction-learning` middleware's
    *  `before-turn` prompt contributions (flat "recent corrections — …"
@@ -1482,6 +1579,8 @@ interface ChatMainTurnPromptPacket {
    *  the wire shape when absent. Also carries the final-call instruction when
    *  no tool rounds remain, including during an existing output repair. */
   readonly output_feedback?: string;
+  /** Opaque references to completed output files and files read as sources. */
+  readonly output_file_context?: OutputFilePromptContext;
   /** EXPERIMENT, MEASURED AND NEGATIVE (env-gated, `RECUED_CARRY_REASONING=1`,
    *  OFF BY DEFAULT) — the PREVIOUS turn's own `reasoning` text, carried into
    *  this packet.
@@ -1578,6 +1677,15 @@ interface ChatMainTurnPromptPacket {
    *  the implementation does: these are AWAITING capture, not a record of the
    *  conversation. */
   readonly pending_user_statements?: readonly string[];
+  /** 2026-12-06 (the owner: "yes take it"; D-343 §10.41) — the same window's statements that their own turn ACTED ON: a
+   *  write ran or was held for the owner's yes (`turnActedOn`). Given apart, so the model keeps what the owner said in
+   *  them (a fact, a wish) without doing it again. In `pending_user_statements`, with nothing to say what "pending"
+   *  meant, a morning's "Please add a task …", made, was made again by the evening's close; a session moved was moved
+   *  again; a milestone kept was offered again (D-342 §36, §40 live). ⇒ in the PII egress enumeration with it.
+   *  2026-12-06 (the owner: "give the "acted on" entry what was actually done"; D-343 §10.42) — each with what its turn did
+   *  (`ActedOnUserStatementEntry.actions`): the owner's words alone, a milestone made on a morning's yes was made again
+   *  two evenings later, once nothing else in the packet showed it kept. The egress walk aliases inside both. */
+  readonly acted_on_user_statements?: readonly ActedOnUserStatementEntry[];
   readonly prior_working_unverified?: string;
   /** Previous proposal only; never evidence. Included in the PII egress scan. */
   readonly mail_work_edit_target?: ReturnType<typeof mailWorkEditPrompt>;
@@ -1795,6 +1903,8 @@ export interface ChatMainTurnPromptParts {
   readonly cacheable_prefix: string;
   readonly body: string;
   readonly browser_read_context?: BrowserReadContextStats;
+  readonly browser_json_delivery?: NonNullable<ReturnType<typeof browserJsonDelivery>>;
+  readonly browser_document_comparison?: Parameters<typeof reconcileBrowserComparedOptionValues>[2];
 }
 
 /** Current-instant date+time stamp for the main-turn packet — e.g.
@@ -1919,15 +2029,82 @@ export const composeChatMainTurnPromptParts = (
   const orderedBrowserObservations = projectBrowserObservationOrder(browserReads?.calls ?? once);
   const capturedBrowserContext = browserCurrentContext(orderedBrowserObservations,
     packet.available_tools.find(tool => /^(recued-core|kitchen)\/act-on-web-page$/.test(tool.recipe_slug))?.recipe_slug,
-    packet.attachment_refs, packet.content.user_message);
+    packet.attachment_refs, packet.content.user_message,
+    packet.available_tools.find(tool => /^(recued-core|kitchen)\/save-web-screenshot$/.test(tool.recipe_slug))?.recipe_slug);
   const browserContext = packet.native_browser_page_key ? nativeBrowserPageContext(capturedBrowserContext, packet.native_browser_page_key) : capturedBrowserContext;
   const nativeTools = packet.native_browser_page_key ? nativeBrowserPageSchemas(packet.available_tools) : packet.available_tools;
+  const browserActTool = nativeTools.find(tool => /^(recued-core|kitchen)\/act-on-web-page$/u.test(tool.recipe_slug))?.recipe_slug;
+  const tableEvidence = browserActTool ? browserTableInputs(once, packet.content.user_message) : undefined;
+  const documentComparison = browserActTool ? browserDocumentComparison(once, packet.content.user_message, browserActTool) : undefined;
+  const tableInputs = tableEvidence?.input;
+  const continuation = tableEvidence?.listing_continuation;
+  const listingRecovery = browserActTool && continuation ? { state: 'listing_continuation_available',
+    source_page: continuation.source_page,
+    next_call: { tool: browserActTool, args: { steps: [continuation.read] } },
+    note: 'The observed next listing page is still unread. Use this read if the requested comparison needs the rest of this listing.' } : undefined;
+  const sourceLedger = browserFormSourceLedger(capturedBrowserContext, tableEvidence, once);
+  const formScope = browserFormCoverageScope(packet.content.user_message, tableEvidence, capturedBrowserContext);
+  const formRecovery = browserFormCoverageRecovery(formScope, once);
+  const observedMatchRecovery = browserObservedMatchRecovery(once, tableInputs, packet.content.user_message);
   const compactedViews = packet.deduplicate_browser_reads ? compactBrowserPassiveViews(orderedBrowserObservations) : undefined;
   const compactedFields = compactedViews ? compactBrowserReadFields(compactedViews.calls) : undefined;
   const browserObservations = compactedFields?.calls ?? compactedViews?.calls ?? orderedBrowserObservations;
+  const media = browserMediaContext(browserObservations, packet.available_tools, packet.content.user_message);
+  const actionHistory = projectBrowserActionHistory(browserObservations);
+  const repeatedSourceFailures = browserReads ? compactBrowserSourceRetries(actionHistory) : undefined;
+  const promptCalls = (repeatedSourceFailures?.calls ?? actionHistory).map((call, index) => {
+    const reading = projectBrowserMediaReceipt(call, index === browserObservations.length - 1 ? media : undefined);
+    const scoped = scopeBrowserAddressSaves(scopeBrowserLinkReads(reading, packet.content.user_message), packet.content.user_message);
+    const form = formRecovery ? projectBrowserCoverageRefusal(scoped, formScope) : scoped;
+    const current = index === browserObservations.length - 1 && form === scoped
+      ? scopeBrowserJsonInput(scoped, capturedBrowserContext, once, tableEvidence) : form;
+    const offset = observedMatchRecovery?.state === 'captured_matches_needed' ? 1 : 2;
+    const projected = observedMatchRecovery && index === browserObservations.length - offset
+      ? projectObservedMatchRefusal(current) : current;
+    return projected.result === undefined ? projected : { ...projected, result: projectBrowserTableViews(projected.result) };
+  });
+  // A view reference is enough for presentation. The typed linked-read
+  // receipt still needs the original checked post-action view.
+  const retainedLinkRecovery = () => {
+    const original = activeBrowserRecovery(once.at(-1));
+    return original?.state === 'retained_row_links_available' ? original : undefined;
+  };
+  const recovery = recoverPreparedBrowserFill(once.at(-1), capturedBrowserContext)
+    ?? recoverControlledBrowserRegion(once.at(-1))
+    ?? formRecovery
+    ?? observedMatchRecovery
+    ?? currentOrderedRowsRecovery(once)
+    ?? browserEnrichmentInputRecovery(once.at(-1), tableInputs)
+    ?? activeBrowserRecovery(promptCalls.at(-1)) ?? retainedLinkRecovery() ?? listingRecovery ?? currentBrowserDataProgress(promptCalls);
+  const checkedFilter = currentBatchFilterBranch(once.at(-1));
+  const browserRecovery = recovery && checkedFilter
+    ? recovery.state === 'ordered_rows_needed' ? { ...checkedFilter, row_order_recovery: recovery }
+      : { ...recovery, checked_filter_branch: checkedFilter }
+    : recovery ?? checkedFilter;
+  const browserJsonCalls = packet.browser_json_calls;
+  // Use the dispatched arguments to validate result positions. History turns
+  // resolved navigation into receipts without changing the observed results.
+  const browserJson = browserJsonCalls?.size
+    ? browserJsonDelivery(
+      promptCalls.flatMap((call, index) => browserJsonCalls.has(index)
+        ? [{ ...call, args: browserObservations[index]!.args }] : []),
+      packet.content.user_message,
+      browserRecovery === undefined && browserJsonCalls.has(promptCalls.length - 1),
+    ) : undefined;
+  const repeatedData = browserReads ? compactRepeatedBrowserData(promptCalls) : undefined;
+  const visibleToolCalls = (repeatedData?.calls ?? promptCalls).map(call => activeBrowserDataArgumentRecovery(call)
+    ? { ...call, args: {}, result: { preflight: { dispatched: false } } } : call);
   if (browserReads && compactedViews) {
     browserReads.stats.snapshot_copies_elided += compactedViews.copies;
     browserReads.stats.chars_saved += compactedViews.chars;
+    if (repeatedSourceFailures?.copies) {
+      browserReads.stats.failed_batch_copies_elided = repeatedSourceFailures.copies;
+      browserReads.stats.chars_saved += repeatedSourceFailures.chars;
+    }
+    if (repeatedData?.copies) {
+      browserReads.stats.data_batch_copies_elided = repeatedData.copies;
+      browserReads.stats.chars_saved += repeatedData.chars;
+    }
     if (compactedFields?.copies) {
       browserReads.stats.field_copies_elided = compactedFields.copies;
       browserReads.stats.chars_saved += compactedFields.chars;
@@ -1958,6 +2135,9 @@ export const composeChatMainTurnPromptParts = (
       && packet.pending_user_statements.length > 0
       ? { pending_user_statements: packet.pending_user_statements }
       : {}),
+    ...(packet.acted_on_user_statements && packet.acted_on_user_statements.length > 0
+      ? { acted_on_user_statements: packet.acted_on_user_statements }
+      : {}),
     ...(packet.execution_case_context
       && packet.execution_case_context.cards.length > 0
       ? { execution_case_context: packet.execution_case_context }
@@ -1978,13 +2158,19 @@ export const composeChatMainTurnPromptParts = (
       : {}),
     // D-335 slice Q — each result's output once: the engine's `sidebar` copy of `render` doubled
     // every recipe result the model read (`withoutRenderAlias`). The calls themselves keep it.
-    ...(prior.length > 0 ? { prior_tool_calls: browserObservations } : {}),
+    ...(browserRecovery ? { browser_recovery: browserRecovery } : {}),
+    ...(tableInputs ? { browser_table_inputs: tableInputs } : {}),
+    ...(sourceLedger ? { browser_source_ledger: sourceLedger } : {}),
+    ...(prior.length > 0 ? { prior_tool_calls: visibleToolCalls } : {}),
     // Re-read every round, each record stamped with its read (`observed_at`): kept after the retained history
     // so it does not invalidate the provider's otherwise reusable prefix, as browser_context below.
     ...(packet.request_execution_context ? { request_execution_context: packet.request_execution_context } : {}),
     // This summary changes each round. Keep it after retained history so it
     // does not invalidate the provider's otherwise reusable history prefix.
     ...(browserContext ? { browser_context: browserContext } : {}),
+    ...(documentComparison ? { browser_document_comparison: documentComparison } : {}),
+    ...(browserJson ? { browser_json_delivery: browserJson.guidance } : {}),
+    ...packet.output_file_context,
     ...(packet.tool_round_budget ? { tool_round_budget: packet.tool_round_budget } : {}),
     ...(packet.output_feedback ? { output_feedback: packet.output_feedback } : {}),
     ...(packet.draft_for_review ? { draft_for_review: packet.draft_for_review } : {}),
@@ -1992,7 +2178,10 @@ export const composeChatMainTurnPromptParts = (
   // Byte-identical to the legacy merged `JSON.stringify`: head sans `}`, a
   // joining comma, then tail sans `{`.
   const body = `${cacheable_prefix},${tailJson.slice(1)}`;
-  return { cacheable_prefix, body, ...(browserReads ? { browser_read_context: browserReads.stats } : {}) };
+  return { cacheable_prefix, body, ...(browserReads ? { browser_read_context: browserReads.stats } : {}),
+    ...(browserJson ? { browser_json_delivery: browserJson } : {}),
+    ...(browserJson && documentComparison && 'candidate_values' in documentComparison
+      ? { browser_document_comparison: documentComparison } : {}) };
 };
 
 /** D-137 P1.4 — Build a `ChatToolCall` provenance entry from the
@@ -2100,11 +2289,15 @@ const priorToolCallEntry = (
   tier_override?: ToolTier,
   preflight?: true,
   attachmentRefs: readonly { file_ref: string; filename: string }[] = [],
+  browserHistory: readonly ChatPriorToolCall[] = [],
+  reportDate?: string,
+  reportCurrency?: string,
+  reportOrder?: readonly string[],
 ): ChatPriorToolCall => {
   const tier: ToolTier = tier_override
     ?? registry.getByName(tc.tool)?.tier
     ?? (isTier1ToolName(tc.tool as Tier1ToolName) ? 1 : 2);
-  const guidance = !result.ok && preflight ? browserActPreflightGuidance(registry.getByName(tc.tool), tc.args, attachmentRefs)
+  const guidance = !result.ok && preflight ? browserActPreflightGuidance(registry.getByName(tc.tool), tc.args, attachmentRefs, browserHistory, reportDate, reportCurrency, reportOrder)
     ?? browserInspectArgumentGuidance(registry.getByName(tc.tool), tc.args) : undefined;
   if (result.ok) {
     return {
@@ -2119,13 +2312,18 @@ const priorToolCallEntry = (
       completed_at,
     };
   }
+  const recoveryOptions = guidance?.options;
+  const captureAvailable = Array.isArray(recoveryOptions) && recoveryOptions.some(option => option?.kind === 'capture_before_data');
+  const detail = captureAvailable && result.detail !== undefined
+    ? 'To obtain the source records, use the checked capture_before_data call in browser_guidance.options. Use sufficient returned rows directly or query their data_ref separately. ' + result.detail
+    : result.detail;
   return {
     tool_name: tc.tool,
     tier,
     args: tc.args,
     status: 'error',
     reason: result.reason,
-    ...(result.detail !== undefined ? { detail: result.detail } : {}),
+    ...(detail !== undefined ? { detail } : {}),
     ...(guidance ? { result: { browser_guidance: guidance } } : {}),
     started_at,
     completed_at,
@@ -2154,9 +2352,29 @@ export interface RunChatTurnInputs {
   /** D-337 — host-only: the calls this conversation was waiting on, now answered, each with its
    *  outcome. The turn opens holding them, as if they had returned in the turn that made them. */
   readonly held_results?: ReadonlyArray<ChatPriorToolCall>;
+  /** 2026-12-05 (the owner: "build together") — host-only: a close's turn, or the turn after its record's yes: the
+   *  conversation's waiting statements after `from` are the close's (its reply, the answers to its questions), and leave
+   *  the list once the turn holds its record of a day from `day_from` to `day_to` made, which holds them. No `from` yet:
+   *  the close's first turn marks the list just before its own statement joins, and says where
+   *  (`RunChatTurnResult.closing_statements_from`). `recorded` (the owner: "go ahead"): the record is made already, and
+   *  the turn's message is one the owner sent the close after it; the statements after `from` leave as it begins. */
+  readonly closing_statements?: { readonly from?: StatementMark; readonly day_from: string; readonly day_to: string;
+    readonly recorded?: true;
+    /** 2026-12-11 (D-343 §10.47; the owner: "go ahead with the proposed approaches") — a close that ends its days (the
+     *  evening's): when they end. Its record, made, also takes off the list what was said before then, served or not. */
+    readonly said_until?: number };
   /** D-337 — host-only: the turn's message is Recued's note that an approval was answered (a
    *  continuation's), not the owner's. A turn that carries calls on an owner's message has none. */
   readonly host_message?: true;
+  /** 2026-11-30 — host-only: the turn opens with nothing the conversation carried: no brief, no results
+   *  kept raw, no waiting statements (the tail is the orchestrator's). The streams' AI suggestions are a
+   *  daily read whose request holds what it needs; carried, a bad night's Body state became the next
+   *  good morning's ("short sleep last night (344 min)", the season drive's day 7). */
+  readonly fresh_context?: true;
+  /** 2026-11-30 (the owner: "add the wait to the morning suggestions too") — host-only: a run nobody is
+   *  there to try again, the streams' AI suggestions, waits out one short pause of its AI source
+   *  ({@link sourcePauseWait}), as a turn that closes a day does. */
+  readonly waits_out_source_pause?: true;
   /** D-335 slice AK — host-only: the pages the request names, each read with this recipe tool before
    *  the first round, as calls of the turn's own. The orchestrator chose them: none asks the owner. */
   readonly named_pages?: ReadonlyArray<{ readonly tool_name: string; readonly page: string }>;
@@ -2168,6 +2386,7 @@ export interface RunChatTurnInputs {
   readonly picked_events?: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>;
   /** Correlation-only origin for an owner-sent verify-before-retry turn. */
   readonly retry_of_plan_id?: string;
+  readonly revision_of_plan_id?: string;
   readonly picker_target: ChatPickerTarget;
   /** The bare peer name when the picker is on a `connection.mcp.<name>`
    *  target, else `null` (Self). The orchestrator resolves this once. */
@@ -2313,6 +2532,9 @@ export interface RunChatTurnDeps {
    *  dbless test-harness / pre-LLM-config boot path (the no-executor
    *  case stays a quiet substrate signal). */
   readonly executeAiCall?: ExecuteChatAiCall;
+  /** D-342 §70 — a turn the owner's own message started: each main model call is watched, waits for its answer
+   *  however long, and fails as `ChatModelCallStopped` when the watch stops it (`chat-model-call-watch.ts`). */
+  readonly watchModelCall?: (started_at: number) => { readonly signal: AbortSignal; end(): void };
   readonly registry: InternalToolRegistry;
   /** An installed recipe's name (`ChatOrchestratorDeps.recipeTitle`): a call that ran one keeps it
    *  in its provenance (`ChatToolCall.recipe_name`), which its line shows. */
@@ -2409,10 +2631,20 @@ export interface RunChatTurnDeps {
   /** D-347 follow-up 3 — what a restarted server rebuilds the owner's waiting statements from: when a
    *  fold last took them, and the conversation's saved user messages (no copy of them is kept).
    *  Absent, a restarted session's list starts empty, as before. */
+  /** 2026-12-06 (the owner: "give the "acted on" entry what was actually done"; D-343 §10.42) — the plans one turn
+   *  proposed, with their executions (the plan store's `listForTurn`): what came of the writes a turn held for the owner's
+   *  yes. Absent, such a write says it was held. */
+  readonly readTurnPlans?: (session_id: string, turn_id: string) => Promise<ReadonlyArray<ChatPlanRecord>>;
+  /** 2026-12-13 (D-342 §77) — the turn whose request a continuation's chain began with (`HeldResultTurnStore.rootTurnOf`),
+   *  `undefined` for a turn that is no continuation: the statement whose sent-back writes a continuation may make. */
+  readonly requestRootTurnOf?: (turn_id: string) => string | undefined;
   readonly statementStore?: {
     foldedAt(session_id: string): number | null;
     recordFold(session_id: string): void;
-    savedUserMessages(session_id: string): Promise<ReadonlyArray<{ text: string; ts: number; turn_id?: string }>>;
+    /** `acted_on` (2026-12-06, D-343 §10.41): its own turn acted on it, by the calls saved with that turn's answer. */
+    savedUserMessages(session_id: string): Promise<ReadonlyArray<{ text: string; ts: number; turn_id?: string; acted_on?: true;
+      /** 2026-12-06 (D-343 §10.42) — and what that turn did for it (`actedOnActions`). */
+      actions?: readonly ActedOnAction[] }>>;
   };
   /** Owner Chat only, encrypted and bound to the current session. */
   readonly mailWorkEvidenceStore?: {
@@ -2426,6 +2658,14 @@ export interface RunChatTurnDeps {
    *  here. */
   readonly currentAssetAttachment?: CurrentAssetAttachment;
   readonly assertActive?: () => void;
+  /** 2026-11-30 — told when a run that waits out a pause of its AI source starts waiting, with when the
+   *  wait ends: a stream waiting for its suggestions counts the wait as their progress. */
+  readonly onSourcePauseWait?: (until: number) => void;
+  /** 2026-12-12 (D-342 §68; the owner: "5 min for a call") — told when each of the turn's model calls starts (`started`,
+   *  ms), its retries and a brief's too: a call writes no row until it answers, and a stream waiting for its suggestions
+   *  counts a call in progress as their progress. A brief folded between rounds holds the answer up like any call; the
+   *  closing one runs after the reply (`defer_closing_fold`), when the run has finished. */
+  readonly onModelCall?: (started: number) => void;
   /** Already exposed, native per-turn prefetch receipts; never caller markers. */
   readonly currentProjectionSources?: () => readonly ChatSourceCitation[];
   readonly revalidateProjectionRead?: (source: Extract<ChatSourceCitation, { kind: 'asset_projection' }>, time_zone: string) => Promise<boolean>;
@@ -2536,6 +2776,9 @@ export interface RunChatTurnResult {
    *  limit: its last call had no round left and it answered there, or still asked for tools. The owner driver keeps it
    *  on the answer's row (`ChatMessage.reached_round_limit`), and Chat offers Continue under it. */
   readonly reached_round_limit?: true;
+  /** 2026-12-05 (the owner: "build together") — a close's first turn: where the waiting statements stood just before its
+   *  own statement joined (`statementMark`). The orchestrator keeps it on the close, for the turn that makes its record. */
+  readonly closing_statements_from?: StatementMark;
   /** Present when a provider/decoder failure ended a cooperative tool loop
    * after dispatch. Gateway callers use this signal to return a non-retryable
    * post-effect outcome instead of misrepresenting the turn as successful. */
@@ -2580,6 +2823,7 @@ export const runChatTurn = async (
 ): Promise<RunChatTurnResult> => {
   const { session_id, turn_id, picker_target } = inputs;
   const dispatchPeerName = inputs.dispatch_peer_name;
+  const browserPageKey = dispatchPeerName === null ? nativeBrowserPageKey(inputs.available_tools) : undefined;
   const now = deps.now;
   // A call that ran an installed recipe keeps the recipe's name with it, for its line.
   // 2026-11-20 — the failed runs of this turn whose actions are all accounted for: nothing ran, or every attempted
@@ -2594,7 +2838,9 @@ export const runChatTurn = async (
     const row = recipe_name === undefined && !browser ? call
       : { ...call, ...(recipe_name !== undefined ? { recipe_name } : {}), ...(browser ? { browser: true as const } : {}) };
     const dispatched = entry[1];
-    if (dispatched.ok && dispatched.run_failed !== undefined && failedRunEffectsKnown(dispatched.result)) knownOutcomeCalls.add(row);
+    if ((dispatched.ok && dispatched.run_failed !== undefined && failedRunEffectsKnown(dispatched.result))
+      // D-410 slice 1c — a direct call refused at its record did nothing.
+      || refusedCallEffectsKnown(dispatched)) knownOutcomeCalls.add(row);
     return row;
   };
   const briefEnabled = deps.rollingBriefEnabled?.() ?? false;
@@ -2727,9 +2973,15 @@ export const runChatTurn = async (
   // across tool-loop rounds) from the injected clock.
   const currentDate = formatChatCurrentDate(now(), turnTimeZone);
   const ownerRequest = inputs.content.user_message;
+  const reportDate = picker_target === 'self' && dispatchPeerName === null && inputs.llm_gateway_tool_usage === undefined
+    ? requestedBrowserReportDate(ownerRequest) : undefined;
+  const reportCurrency = reportDate && requestedBrowserCents(ownerRequest);
+  const reportOrder = reportCurrency ? requestedBrowserCurrencyOrder(ownerRequest) : undefined;
   const jsonResponse = requestsJsonResponse(ownerRequest);
   const dispatchTool: OrchestratorDispatch['dispatchTool'] = (args) =>
-    withBrowserTableGoal(ownerRequest, () => deps.dispatchTool({ ...args, time_zone: turnTimeZone }));
+    withBrowserTableGoal(ownerRequest, () => deps.dispatchTool({ ...args, time_zone: turnTimeZone,
+      ...(inputs.revision_of_plan_id !== undefined ? { revision_of_plan_id: inputs.revision_of_plan_id } : {}),
+    }));
 
   // Inline AI-packet composer. Per D-164 P6.0 (b) the chat
   // orchestrator owns the packet shape directly + calls
@@ -2835,8 +3087,10 @@ export const runChatTurn = async (
     completed_at: number,
     tier_override?: ToolTier,
     preflight?: true,
+    browserHistory?: readonly ChatPriorToolCall[],
   ): ChatPriorToolCall => {
-    const observed = priorToolCallEntry(tc, result, deps.registry, started_at, completed_at, tier_override, preflight, inputs.attachment_refs);
+    const observed = priorToolCallEntry(tc, result, deps.registry, started_at, completed_at, tier_override, preflight,
+      inputs.attachment_refs, browserHistory, reportDate, reportCurrency, reportOrder);
     if (result.ok && result.run_failed === undefined && !isNonTerminalToolResult(result)
       && result.result !== undefined) successfulAnswerCalls.add(observed);
     return observed;
@@ -2994,6 +3248,8 @@ export const runChatTurn = async (
       const attemptFold = async (): Promise<RollingBrief | null> => {
         const call_index = ++briefCallIndex;
         const started_at = now();
+        // 2026-12-12 (D-342 §68) — a model call like the turn's own (`onModelCall`): folded between rounds, it writes no row.
+        deps.onModelCall?.(started_at);
         const metrics = { call_index, closing: opts?.force === true, input_chars: prompt.length,
           source_calls: nonRecall.length };
         const emitCall = (details: Record<string, unknown>): void => deps.emit({
@@ -3156,8 +3412,13 @@ export const runChatTurn = async (
     && picker_target === 'self' && dispatchPeerName === null;
   const invalidSourceAnswers = new WeakSet<AIOutput>();
   const outputLengthStops = new WeakSet<AIOutput>();
-  let outputFileGuidanceActive = false;
+  let fileOutputContext: OutputFilePromptContext | undefined;
   let mainCallCount = 0;
+  // 2026-11-30 — a turn whose message carries a closing note closes a day, and the streams' AI suggestions
+  // run with no one there: each waits out one short pause of its AI source ({@link sourcePauseWait}).
+  const closesADay = withoutClosingNotes(inputs.content.user_message) !== inputs.content.user_message;
+  const waitsOutPause = closesADay || inputs.waits_out_source_pause === true;
+  let pauseWaitedOut = false;
   let sourceFactRepairUsed = false;
   // D-378 — one accounting state for enforcement and every native packet,
   // including the opening call and output-repair calls. Count dispatched batches,
@@ -3200,10 +3461,13 @@ export const runChatTurn = async (
         usage?: TokenUsageReport;
         validation_issues?: ReadonlyArray<AIOutputValidationIssue>;
         context_overflow?: true;
+        stopped?: ModelCallStopReason;
       }
   > => {
     refreshInputTokenBudget();
-    const executeAiCall = deps.executeAiCall;
+    // D-342 §70 — an owner's turn: each main call waits however long, until the watch stops it.
+    const executeAiCall = deps.executeAiCall !== undefined && deps.watchModelCall !== undefined
+      ? watchedModelCall(deps.executeAiCall, deps.watchModelCall) : deps.executeAiCall;
     if (!executeAiCall) {
       // Substrate-reachable path. No executor wired → no provider
       // call attempted; ships the empty-assistant scaffold so dbless
@@ -3236,7 +3500,8 @@ export const runChatTurn = async (
     const systemPrompt = mainSystemPrompt + (activeEditTarget ? `\n\n${MAIL_WORK_EDIT_SHAPE}` : '')
       + (sourceFactDemand ? `\n\n${SOURCE_FACT_GUIDANCE}` : '')
       + (browserCompletionActive ? `\n\n${BROWSER_COMPLETION_GUIDANCE}` : '')
-      + (outputFileGuidanceActive ? `\n\n${OUTPUT_FILE_GUIDANCE}` : '');
+      + (hasVideoFrameReader(inputs.available_tools) ? `\n\n${BROWSER_MEDIA_EVIDENCE_GUIDANCE}` : '')
+      + (fileOutputContext ? `\n\n${OUTPUT_FILE_GUIDANCE}` : '');
     const systemRole: LLMMessageRole = inputs.system_role ?? 'system';
     let fittedChatTail = inputs.content.chat_tail.map(message => mailEvidence && message.role === 'assistant'
       ? { ...message, content: `Earlier AI proposal, not source evidence; check it against the supplied observations before refining:\n${message.content}` }
@@ -3274,10 +3539,14 @@ export const runChatTurn = async (
         : fittedChatTail,
       user_message: inputs.content.user_message,
     });
-    const browserPageKey = dispatchPeerName === null ? nativeBrowserPageKey(inputs.available_tools) : undefined;
+    // 2026-12-06 (D-343 §10.42) — the owner's acted-on messages with what their turns did, read once for this call.
+    const actedOnStatements = await actedOnEarlierUserStatements();
     const composePrompt = (): ChatMainTurnPromptParts => composeChatMainTurnPromptParts({
         ...(browserPageKey ? { native_browser_page_key: browserPageKey } : {}),
         ...(inputs.attachment_refs ? { attachment_refs: inputs.attachment_refs } : {}),
+        ...(jsonResponse && picker_target === 'self' && !sourceFactDemand && !mailEvidence
+          ? { browser_json_calls: new Set(settledSourceToolCalls.flatMap((call, index) => successfulAnswerCalls.has(call) ? [index] : [])) }
+          : {}),
         deduplicate_browser_reads: process.env.RECUED_BROWSER_READ_DEDUP !== '0',
         available_tools: inputs.available_tools,
         content: contentForPrompt(),
@@ -3311,11 +3580,15 @@ export const runChatTurn = async (
         //   fold input — see `pending_user_statements` on the packet type. This
         //   is the FREE half of what the fold was doing: preserving a statement
         //   verbatim needs no model call, only compression does.
-        ...(earlierUserStatements().length > 0
-          ? { pending_user_statements: earlierUserStatements() }
+        ...(openEarlierUserStatements().length > 0
+          ? { pending_user_statements: openEarlierUserStatements() }
+          : {}),
+        ...(actedOnStatements.length > 0
+          ? { acted_on_user_statements: actedOnStatements }
           : {}),
         ...(carriedWorking ? { prior_working_unverified: carriedWorking } : {}),
         ...(activeEditTarget ? { mail_work_edit_target: mailWorkEditPrompt(activeEditTarget) } : {}),
+        ...(fileOutputContext ? { output_file_context: fileOutputContext } : {}),
         tool_round_budget: chatToolRoundBudget(roundCapNow(), chargedRounds, discoveryRounds,
           inputs.previous_turn_reached_round_limit === true && chargedRounds === 0),
         ...((projectionRefreshFeedback || output_feedback || lastRound || refusalLoopStopped)
@@ -3752,16 +4025,33 @@ export const runChatTurn = async (
         turn_id, main_call: mainCallCount, ...promptParts.browser_read_context,
       })}`);
       const started = Date.now();
+      deps.onModelCall?.(started);
       // D-347 follow-up (2026-11-08) — a call that failed fast before any answer is tried once more
       // ({@link isFastNetworkFailure}); the line says so, so a record shows it even when the retry answers.
       const callOptions = browserActionContext(inputs.named_pages, prior_tool_calls) ? { browser_action_mode: true } : undefined;
       const result = await executeAiCall(manifest, aiInput, callOptions).catch(async (error: unknown) => {
+        const pause = waitsOutPause && !pauseWaitedOut ? sourcePauseWait(error, Date.now()) : undefined;
+        if (pause !== undefined) {
+          pauseWaitedOut = true;
+          console.warn(`[chat] the AI source is paused and ${closesADay ? 'this turn closes a day' : 'nobody is there to try this run again'}: `
+            + `waiting it out once (${String(Math.ceil(pause / 1_000))} s) — turn ${turn_id}: ` + failureDetailForRecord((error as Error).message));
+          deps.onSourcePauseWait?.(Date.now() + pause);
+          // A second at a time, so a turn stopped or a server shutting down meanwhile ends here.
+          for (let left = pause; left > 0; left -= 1_000) {
+            await new Promise((resolve) => setTimeout(resolve, Math.min(1_000, left)));
+            deps.assertActive?.();
+          }
+          mainCallCount += 1;
+          deps.onModelCall?.(Date.now());
+          return executeAiCall(manifest, aiInput, callOptions);
+        }
         if (!isFastNetworkFailure(error, Date.now() - started)) throw error;
         console.warn(`[chat] model call failed before any answer, trying once more — turn ${turn_id}: `
           + failureDetailForRecord((error as Error).message));
         await new Promise((resolve) => setTimeout(resolve, NETWORK_RETRY_DELAY_MS));
         deps.assertActive?.();
         mainCallCount += 1;
+        deps.onModelCall?.(Date.now());
         return executeAiCall(manifest, aiInput, callOptions);
       });
       // Executor return is wire-level untrusted. Coerce a real model's
@@ -3771,7 +4061,8 @@ export const runChatTurn = async (
       // (Codex P1.4 review P1-A fold). Coercion fills absent optional fields.
       // The text envelope carries an explicitly requested JSON answer as serialized text.
       const coerced = coerceAIOutput(result.body);
-      const body = jsonResponse && result.finish_reason !== 'length' ? serializeJsonResponse(coerced) : coerced;
+      const body = jsonResponse && result.finish_reason !== 'length'
+        ? serializeJsonResponse(coerced, promptParts.browser_json_delivery) : coerced;
       const validation_issues = validateAIOutput(body);
       if (validation_issues.length > 0) {
         if (result.finish_reason === 'length') {
@@ -3824,10 +4115,54 @@ export const runChatTurn = async (
         output = { ...output, response: plan.text, ...(inputs.mail_work !== undefined || !plan.ok ? { events: [] } : {}) };
         renderedMailPlans.set(output, plan);
       }
+      let usage = result.usage;
+      const delivery = promptParts.browser_json_delivery;
+      const completedBrowserJson = delivery && result.finish_reason !== 'length'
+        && output.tool_calls.length === 0 && !sourceFacts?.active && !mailEvidence;
+      const valueReview = completedBrowserJson
+        ? browserJsonLiteralReportRepair(inputs.content.user_message, coerced, output.response, delivery)
+          ?? browserJsonCollectionReview(inputs.content.user_message, coerced, output.response, delivery,
+            browserJsonBindingRepair(inputs.content.user_message, coerced, delivery)
+              ?? browserJsonAnswerReview(inputs.content.user_message, output.response, delivery, output.output_files)) : undefined;
+      if (valueReview) {
+        deps.assertActive?.();
+        try {
+          mainCallCount += 1;
+          const reviewed = await executeAiCall(manifest, {
+            'llm.system_prompt': valueReview.instruction,
+            'llm.system_role': systemRole,
+            'llm.prompt': valueReview.prompt,
+            'llm.output_format': 'json',
+            ...(valueReview.output_schema ? { 'llm.output_schema': valueReview.output_schema } : {}),
+            'llm.model_hint': hint,
+            'llm.force_layer': forceLayer,
+            ...(pinSlot ? { 'llm.pin_slot': pinSlot } : {}),
+          }, { ...callOptions, timeout_ms: valueReview.timeout_ms ?? 15_000 });
+          usage = aggregateTokenUsageReports(usage, reviewed.usage);
+          if (reviewed.finish_reason !== 'length') {
+            output = { ...output, response: valueReview.apply(reviewed.body) };
+          }
+        } catch {
+          // Formatting review is optional. Deliver the draft if the provider fails.
+        }
+        deps.assertActive?.();
+      }
+      if (completedBrowserJson) {
+        const requested = inputs.content.user_message;
+        const comparedResponse = reconcileBrowserComparedOptionValues(requested, output.response, promptParts.browser_document_comparison);
+        const formResponse = reconcileBrowserFormInventories(requested, comparedResponse, delivery);
+        const labelResponse = reconcileBrowserLabelLists(requested, formResponse, delivery);
+        const sourceResponse = reconcileBrowserSourceFields(requested, labelResponse, delivery);
+        const playbackResponse = reconcileBrowserPlaybackVerification(requested, sourceResponse, settledSourceToolCalls);
+        const arrayResponse = reconcileBrowserNamedEmptyArrays(requested, playbackResponse);
+        const absenceResponse = reconcileBrowserAbsenceReport(arrayResponse, delivery);
+        const response = reconcileBrowserDisplayedOrder(requested, absenceResponse, delivery);
+        if (response !== output.response) output = { ...output, response };
+      }
       return {
         kind: 'ok',
         output,
-        ...(result.usage !== undefined ? { usage: result.usage } : {}),
+        ...(usage !== undefined ? { usage } : {}),
       };
     } catch (e) {
       // D-188 — the owner paused while this turn ran. It ends here, in plain words rather than as
@@ -3835,6 +4170,9 @@ export const runChatTurn = async (
       if (e instanceof ChatServerPausedError) {
         return { kind: 'ok', output: { response: SERVER_PAUSED_TURN_RESPONSE, events: [], tool_calls: [] } };
       }
+      // D-342 §70 — stopped by the watch: a newer message, a full queue or the owner's cancel waited on it. A failure,
+      // so nothing reads it as an answer or tries the call again.
+      if (e instanceof ChatModelCallStopped) return { kind: 'failed', detail: e.message, stopped: e.why };
       const contextOverflow = isContextOverflowRejection(e);
       if (
         inputs.propagate_typed_errors === true
@@ -3932,7 +4270,7 @@ export const runChatTurn = async (
    *  ⚠ It is threaded through `tryMainTurn`'s `prior_tool_calls` parameter
    *  rather than mutated into a shared array, because the retry paths below
    *  each call `tryMainTurn` again and must see the same opening state. */
-  const storedBrief = briefEnabled
+  const storedBrief = briefEnabled && inputs.fresh_context !== true
     ? await readCarriedBrief()
     : null;
   // D-337 slice Z — a turn that opens holding calls the conversation waited on: they have settled,
@@ -3942,17 +4280,50 @@ export const runChatTurn = async (
   //   the call is still writing its closing brief. A continuation that answers without calling a tool
   //   writes no brief of its own, so the next turns read the wait as still on: a scheduled prompt's
   //   second run took its own request for the one waiting, and added nothing (2026-11-09).
-  const carriedBrief = storedBrief !== null && (inputs.held_results?.length ?? 0) > 0
+  // D-347 — the results earlier turns kept raw, under the closing brief's threshold: they open this
+  //   turn after the brief, unfolded, so the brief within the turn folds them with its own.
+  // 2026-11-30 (the owner: "fix the still open items") — never a call still waiting (`isPendingCall`), which no turn
+  //   carries (`carryRefusal`). A turn that took a brief over carried one in, and the continuation it was, with no
+  //   tool work of its own, never closed: the season drive's "awaiting_approval" rode on for days after the owner
+  //   approved ("Wednesday and Thursday are still waiting for your approval"). What waits is the host's to say (its
+  //   request records), and the outcome comes as a held call's. One saved before this goes from the store too.
+  // 2026-12-05 (the owner: "do the still open items") — nor a write (§ 3: a write never rides raw; the brief records it
+  //   as completed). A turn that takes a brief over writes all its turn held, a write too (§ 7), and the six-week year's
+  //   "Your day", none of whose folds completed, carried the half marathon's ending and Spanish's progress update into
+  //   each later evening (271 characters, then 645). Read so, the write joins the brief's completed record, in code with
+  //   no model call, so nothing waits for it; with no brief, the host's request records keep it, as every approved write.
+  const isWriteTool = (name: string): boolean => deps.registry.getByName(name)?.classification === 'write';
+  const carriedWrites: ChatPriorToolCall[] = [];
+  const carriedRaw: readonly ChatPriorToolCall[] = briefEnabled && inputs.fresh_context !== true && deps.carryStore !== undefined && inputs.mail_work === undefined
+    ? await (async () => {
+      const stored = await deps.carryStore!.read(session_id).catch(() => [] as readonly ChatPriorToolCall[]);
+      const settled = stored.filter((call) => !isPendingCall(call));
+      const writes = settled.filter((call) => isWriteTool(call.tool_name));
+      carriedWrites.push(...writes);
+      // 2026-12-11 (D-343 §10.49; the owner: "do the open items") — nor a read a write of its kind may have changed since
+      //   (`withoutStaleReads`): one the carry holds, or one this turn opens holding, answered. Thursday's morning search
+      //   rode to Monday, the moved session still at 15:00 in it.
+      const kept = withoutStaleReads(settled.filter((call) => !isWriteTool(call.tool_name)),
+        [...writes, ...(inputs.held_results ?? [])], isWriteTool);
+      if (kept.length < stored.length) {
+        try {
+          if (kept.length > 0) await deps.carryStore!.write(session_id, kept);
+          else deps.carryStore!.clear(session_id);
+        } catch { /* read without them all the same: the next turn drops them again */ }
+      }
+      return kept;
+    })()
+    : [];
+  const waited = storedBrief !== null && (inputs.held_results?.length ?? 0) > 0
     ? briefAfterWait(storedBrief)
     : storedBrief;
+  // A write the carry held, as completed — unless it bears an alias, which no saved brief keeps (`stripAliasBearing`).
+  const withWrites = waited !== null && carriedWrites.length > 0 ? withCompletedActions(waited, carriedWrites) : waited;
+  const carriedBrief = withWrites !== null && withWrites !== waited && piiEgress.hasPotentialPiiAliasLiteral(JSON.stringify(withWrites))
+    ? waited : withWrites;
   if (carriedBrief !== null && carriedBrief !== storedBrief) {
     try { await saveCarriedBrief(carriedBrief); } catch { /* this turn reads it cleared; a later fold rebuilds it */ }
   }
-  // D-347 — the results earlier turns kept raw, under the closing brief's threshold: they open this
-  //   turn after the brief, unfolded, so the brief within the turn folds them with its own.
-  const carriedRaw: readonly ChatPriorToolCall[] = briefEnabled && deps.carryStore !== undefined && inputs.mail_work === undefined
-    ? await deps.carryStore.read(session_id).catch(() => [])
-    : [];
   // ⛔⛔ RECORD THE USER'S MESSAGE BEFORE ANYTHING CAN DECIDE NOT TO FOLD.
   //   A turn that does no tool work runs no closing fold (27% of measured
   //   turns) and writes no trail line, so this is the only point at which the
@@ -3975,9 +4346,76 @@ export const runChatTurn = async (
   //   saved as a system row, so a rebuild after a restart never takes it for the owner's, and neither
   //   does this list: riding into later turns ("Carry on with the work in progress … The owner sent no
   //   new message."), it made a scheduled prompt's next run take its request for the one approved.
-  if (briefEnabled && inputs.host_message !== true) {
-    appendUnfoldedUserMessage(session_id, inputs.content.user_message);
+  // 2026-11-30 (the season drive) — what the OWNER said, without Recued's closing note on its end
+  //   (`withoutClosingNotes`): kept with it, a day's "which is not recorded yet … Close it now" rode into
+  //   every later turn of "Your day", and the chat asked about days long recorded. And not a scheduled
+  //   run's request: it is the saved one again, and its earlier copies rode into each next run.
+  const ownStatement = withoutClosingNotes(inputs.content.user_message);
+  // 2026-12-05 — a close's first turn marks where the list stands before its statement joins: after a rebuild, not before.
+  const closingMarked: StatementMark | undefined = briefEnabled && inputs.closing_statements !== undefined
+    && inputs.closing_statements.from === undefined ? statementMark(session_id) : undefined;
+  // 2026-12-06 (D-343 §10.41) — where this turn's own statement stands on the list, once it joins: the request this turn
+  //   may carry out.
+  let ownMark: StatementMark | undefined;
+  if (briefEnabled && inputs.host_message !== true && inputs.execution_source?.channel !== 'schedule') {
+    const before = statementMark(session_id);
+    // 2026-12-11 (D-343 §10.47) — with when it was said: an evening close's record takes what was said on its days.
+    appendUnfoldedUserMessage(session_id, ownStatement, now());
+    const after = statementMark(session_id);
+    if (after.seq !== before.seq || after.gen !== before.gen) ownMark = after;
   }
+  // 2026-12-05 (the owner: "build together", the year on all fixes) — a close's record, made, holds what its turns said:
+  //   the reply to its notice and the answers to its questions leave the waiting list, as a fold's capture would take
+  //   them. No fold of "Your day" was ever stored (each was taken over by the turn the record's yes started), so its
+  //   first eight evenings' replies waited all year, and its 48th evening recorded five of those days again. A list
+  //   left empty records it, so a restart does not rebuild what the records hold.
+  let closingStatementsTaken = false;
+  const takeClosingStatements = (calls: ReadonlyArray<ChatPriorToolCall>): void => {
+    const close = inputs.closing_statements;
+    const from = closingMarked ?? close?.from;
+    if (closingStatementsTaken || !briefEnabled || close === undefined || from === undefined) return;
+    // 2026-12-05 (the owner: "go ahead", the year on `ff288013de`) — a message sent the close after its record was made
+    //   (`recorded`): the answer to whether a pursuit is reached joined the list after the turn holding the record had
+    //   taken it, and rode into every later evening ("Yes, that was the whole course…", the piano proposed ended 10 times).
+    const made = close.recorded === true || calls.some((call) => {
+      const day = call.args !== null && typeof call.args === 'object' ? (call.args as { day?: unknown }).day : undefined;
+      return call.tool_name === 'episode.record' && call.status === 'ok' && !isPendingCall(call)
+        && typeof day === 'string' && day >= close.day_from && day <= close.day_to;
+    });
+    if (!made) return;
+    closingStatementsTaken = true;
+    const after = dropStatementsAfter(session_id, from);
+    // 2026-12-11 (D-343 §10.47; the owner: "go ahead with the proposed approaches") — and an evening close's record ends its
+    //   days' requests: what was said before they ended, served or not (`said_until`). Said before the close's mark, a
+    //   request rode every later evening as pending, and they made a move again or moved the wrong session.
+    const said = close.said_until !== undefined ? dropStatementsSaidBefore(session_id, close.said_until)
+      : { dropped: 0, left: after.left };
+    if (after.dropped + said.dropped > 0 && said.left === 0) recordStatementsFold();
+  };
+  takeClosingStatements(inputs.held_results ?? []);
+  /** 2026-12-06 (the owner: "yes take it"; D-343 §10.41) — the owner's message this turn acted on, by its OWN calls (not
+   *  those carried in from earlier turns): a write that ran or was held for their yes. Its later turns read it as acted
+   *  on, not pending. A message no write followed (a question, a standing word) stays pending, as before. */
+  const markOwnStatementActedOn = (ownCalls: ReadonlyArray<ChatToolCall>): void => {
+    if (!briefEnabled || ownMark === undefined) return;
+    const classify = (tool_name: string) => deps.registry.getByName(tool_name)?.classification;
+    // 2026-12-06 (D-343 §10.42) — with this turn and what it did for the message (`actedOnActions`).
+    // 2026-12-06 — its times on the owner's clock (`serverTimeZone`, the server's setting), not the server process's.
+    if (turnActedOn(ownCalls, classify)) {
+      markStatementActedOn(session_id, ownMark, { turn_id, actions: actedOnActions(ownCalls, classify, deps.serverTimeZone?.()) });
+    }
+  };
+  /** 2026-12-13 (D-342 §77; the owner: "do #3 then #2") — a turn carrying a request on after the owner's answer, which has no
+   *  message of its own: a write the request's own turn sent back as not asked yet, that this turn made, is this turn's call
+   *  on that statement now (`remadeActedOnActions`), so what came of it is read from this turn's card. */
+  const markRemadeStatementActions = (ownCalls: ReadonlyArray<ChatToolCall>): void => {
+    if (!briefEnabled || inputs.held_results === undefined) return;
+    let root: string | undefined;
+    try { root = deps.requestRootTurnOf?.(turn_id); } catch { root = undefined; }
+    if (root === undefined || root === turn_id) return;
+    const classify = (tool_name: string) => deps.registry.getByName(tool_name)?.classification;
+    remakeStatementActions(session_id, root, (actions) => remadeActedOnActions(actions, ownCalls, classify, turn_id, deps.serverTimeZone?.()));
+  };
   /** The backlog MINUS this turn's own message.
    *
    *  ⛔ "EARLIER" MUST MEAN EARLIER. The append above runs at turn START, so the
@@ -3987,12 +4425,53 @@ export const runChatTurn = async (
    *  `user_request` into `pending_user_statements`. Caught by the permitting
    *  witness on the main-packet test, which is the case that would otherwise
    *  have shipped as silent per-packet waste. */
-  const earlierUserStatements = (): readonly string[] =>
+  const earlierUserStatements = (): readonly string[] => inputs.fresh_context === true ? [] :
     peekUnfoldedUserMessages(session_id)
-      .filter((m) => m !== inputs.content.user_message)
+      .filter((m) => m !== ownStatement)
       // D-408 follow-up — on a mail-work turn an earlier work's handoff reaches the packet and the fold marked as history.
       .map((m) => mailEvidence !== null && isEarlierWorkHandoff(m, currentMailWorkId)
         ? `${MAIL_WORK_EARLIER_WORK_LABEL}\n${m}` : m);
+  /** 2026-12-06 (the owner: "yes take it"; D-343 §10.41) — the same for the MAIN packet, in two: those no turn acted on
+   *  yet (`pending_user_statements`) and those their own turn acted on (`acted_on_user_statements`). The fold still reads
+   *  them all as one (`earlierUserStatements`). */
+  const mainPacketStatements = (statements: readonly string[]): readonly string[] => inputs.fresh_context === true ? [] :
+    statements
+      .filter((m) => m !== ownStatement)
+      .map((m) => mailEvidence !== null && isEarlierWorkHandoff(m, currentMailWorkId)
+        ? `${MAIL_WORK_EARLIER_WORK_LABEL}\n${m}` : m);
+  const openEarlierUserStatements = (): readonly string[] => mainPacketStatements(peekOpenUserMessages(session_id));
+  /** 2026-12-06 (the owner: "give the "acted on" entry what was actually done"; D-343 §10.42) — each with what its turn
+   *  did (`actions`): each write's words and what came of it (`actedOnActionEntry`), a held one's read from its approval's
+   *  record whenever a packet is made. Live, a milestone made on the owner's morning yes rode the evenings after as the
+   *  owner's words alone, once the chat tail and the request's own records had let it go, and the turn after an evening's
+   *  record made it again. Read once per model call; a turn's plans once per call. */
+  const actedOnEarlierUserStatements = async (): Promise<readonly ActedOnUserStatementEntry[]> => {
+    if (inputs.fresh_context === true) return [];
+    const statements = peekActedOnUserStatements(session_id).filter((statement) => statement.text !== ownStatement);
+    const timeZone = deps.serverTimeZone?.();
+    const plans = new Map<string, Promise<ReadonlyArray<ChatPlanRecord>>>();
+    const plansOf = (turn: string): Promise<ReadonlyArray<ChatPlanRecord>> => {
+      let read = plans.get(turn);
+      if (read === undefined) {
+        // Unreadable (a store without it, a locked vault): the write says it was held, as with no record.
+        read = Promise.resolve().then(async () => await deps.readTurnPlans?.(session_id, turn) ?? [])
+          .catch((): ReadonlyArray<ChatPlanRecord> => []);
+        plans.set(turn, read);
+      }
+      return read;
+    };
+    return Promise.all(statements.map(async (statement) => {
+      // 2026-12-13 (D-342 §77) — a write a later turn of the chain made is on that turn's card (`plan_turn_id`).
+      const actions = await Promise.all(statement.actions.map(async (action) => {
+        const planTurn = action.plan_turn_id ?? statement.turn_id;
+        return actedOnActionEntry(action, action.ended === 'held' && action.plan_id !== undefined && planTurn !== undefined
+          ? (await plansOf(planTurn)).find((record) => record.plan.plan_id === action.plan_id) : undefined, timeZone);
+      }));
+      const said = mailEvidence !== null && isEarlierWorkHandoff(statement.text, currentMailWorkId)
+        ? `${MAIL_WORK_EARLIER_WORK_LABEL}\n${statement.text}` : statement.text;
+      return { said, ...(actions.length > 0 ? { actions } : {}) };
+    }));
+  };
   // A prepared work investigation cannot answer from an earlier Chat tail.
   // Run the fixed read sequence through dispatch before the first AI call;
   // results are ordinary prior_tool_calls, aliased at the existing wire seam.
@@ -4091,12 +4570,50 @@ export const runChatTurn = async (
     && picker_target === 'self' && dispatchPeerName === null && nativeRead('situation.query')
     ? createProjectionDemand(inputs.source_citations ?? [], { nativeFacts: sourceFactReadOnly }) : undefined;
   let projectionSources = (): readonly ChatSourceCitation[] => deps.currentProjectionSources?.() ?? [];
+  const requestedComparison = /\bcompar(?:e|ing|ison)\b/iu.test(inputs.content.user_message.replace(/https?:\/\/\S+/giu, ''));
+  const listing = requestedListingComparison(inputs.content.user_message);
+  const comparedListings = new Set(listing ? [listing] : []);
+  const attemptedComparisonRows = new Set<string>();
+  const attemptedDocumentAssessments = new Set<string>();
+  let comparisonReviewUsed = false;
   const tryMainTurn: typeof callMainTurn = async (prior, feedback, draft) => {
     let calls = [...prior ?? []]; let usage: TokenUsageReport | undefined;
     let repairFeedback = feedback;
     for (let revision = 0; ; revision++) {
-      const result = await callMainTurn(calls, repairFeedback, sourceFactRepairUsed ? undefined : draft);
+      let result = await callMainTurn(calls, repairFeedback, sourceFactRepairUsed ? undefined : draft);
       usage = aggregateTokenUsageReports(usage, result.usage);
+      const assessment = !browserCompletionActive && picker_target === 'self' && chargedRounds < roundCapNow()
+        && result.kind === 'ok' && !outputLengthStops.has(result.output)
+        ? nextBrowserDocumentAssessment(lastSourcePacket, result.output, attemptedDocumentAssessments) : undefined;
+      if (assessment && inputs.available_tools.some(tool => tool.recipe_slug === assessment.call.tool)) {
+        deps.assertActive?.();
+        attemptedDocumentAssessments.add(assessment.source);
+        return { kind: 'ok', output: { response: '', events: [], tool_calls: [assessment.call] }, ...(usage ? { usage } : {}) };
+      }
+      const completingComparison = !browserCompletionActive
+        && picker_target === 'self' && chargedRounds < roundCapNow() && result.kind === 'ok'
+        && !outputLengthStops.has(result.output) && result.output.response.trim() !== ''
+        && !result.output.tool_calls.length && !result.output.events.length && !result.output.output_files?.length;
+      const nextListing = completingComparison && comparedListings.size && result.kind === 'ok' && !result.output.response.trimEnd().endsWith('?')
+        ? nextListingComparisonRead(lastSourcePacket, comparedListings, attemptedComparisonRows) : undefined;
+      if (nextListing && inputs.available_tools.some(tool => tool.recipe_slug === nextListing.call.tool)) {
+        deps.assertActive?.();
+        if ('url' in nextListing) comparedListings.add(nextListing.url);
+        else {
+          comparedListings.add(nextListing.listing);
+          for (const row of nextListing.rows) attemptedComparisonRows.add(row);
+        }
+        return { kind: 'ok', output: { response: '', events: [], tool_calls: [nextListing.call] }, ...(usage ? { usage } : {}) };
+      }
+      const comparisonReview = completingComparison && requestedComparison && !comparisonReviewUsed
+        ? browserComparisonCoverageReview(lastSourcePacket) : undefined;
+      if (comparisonReview) {
+        comparisonReviewUsed = true;
+        deps.assertActive?.();
+        const reviewed = await callMainTurn(calls, [repairFeedback, comparisonReview].filter(Boolean).join('\n\n'));
+        usage = aggregateTokenUsageReports(usage, reviewed.usage);
+        if (reviewed.kind === 'ok' && !outputLengthStops.has(reviewed.output)) result = reviewed;
+      }
       if (result.kind === 'ok' && browserCompletionActive && !outputLengthStops.has(result.output)) {
         const completion = browserCompletion.check(result.output, lastSourcePacket);
         if (process.env.RECUED_CHAT_OUTPUT_DIAGNOSTICS === '1') console.info(`[chat] browser completion ${JSON.stringify({
@@ -4466,7 +4983,13 @@ export const runChatTurn = async (
     // unrecovered-empty guard is load-bearing for CONTENT, not dispatch
     // (an empty output has no tool_calls by definition): it pins that the
     // fail-loud message is never overwritten by a loop synthesis pass.
-    if (!initialReplyStopped && (currentAiOutput.tool_calls.length > 0 || freshCalls.length > 0 || mailEvidence !== null)) {
+    // 2026-12-05 (the owner: "build together") — and a turn that opens holding the outcome of calls it waited on
+    //   (`held_results`), though it answers in one go: it closes what it holds, as any turn with tool work does. Answered in
+    //   one go, it ran no closing step, and a fold the turn before had left to it was never made (D-347 § 7: "a newer turn
+    //   took these results raw, and folds them"): no fold of the year's "Your day" was ever stored, and the owner's
+    //   statements waited all year.
+    if (!initialReplyStopped && (currentAiOutput.tool_calls.length > 0 || freshCalls.length > 0 || mailEvidence !== null
+      || (briefEnabled && heldResults.length > 0))) {
       // D-137 Trio #B — cooperative tool loop. Each round = dispatch
       // one batch of tool_calls + reinvoke the main turn with the
       // accumulated prior_tool_calls so the AI synthesises over the
@@ -4540,11 +5063,22 @@ export const runChatTurn = async (
       // rejection is temporary: a later lookup in THIS turn may supply exactly
       // the missing identifier, so it must be checked against each new input.
       const refusedCallCounts = new Map<string, number>();
+      const browserExecutionRefusals = new Map<string, string>();
+      const rejectedBrowserTables = new Map<string, ToolCall['args']>();
+      const attemptedBrowserTableCaptures = new Set<string>();
       const groundingRefusalCounts = new Map<string, number>();
+      const preparedBrowserContinuations = new Set<string>();
+      const generatedFiles = picker_target === 'self' && dispatchPeerName === null ? requestedGeneratedFiles(ownerRequest) : undefined;
+      let attemptedGeneratedFile = false;
       // D-337 — rounds of this turn in which a call was not asked because one
       // before it waits for the owner's approval (`not_asked_yet`). The second
       // such round ends the turn: see `WAITING_FOR_APPROVAL_MESSAGE`.
       let notAskedRounds = 0;
+      // D-410 slice 10 — whether this turn held a call for the owner's yes, and one for its time (Notify first): what
+      // waits is told apart when the turn ends waiting (`held_for_its_time` on its end, and its saved explanation).
+      let heldForApprovalInTurn = false;
+      let heldForItsTimeInTurn = false;
+      let endHeldForItsTime: 'all' | 'some' | undefined;
       // `roundIndex` remains the true ordinal, including discovery-only rounds:
       // D-219's flow compiler keys `round_index` and `nonCoreRoundDepth` off it.
       // Loop-final empty recovery state — the deferred second site of the
@@ -4721,11 +5255,30 @@ export const runChatTurn = async (
         };
         const browserPageResolutions = new Map<ToolCall, ReturnType<typeof resolveNativeBrowserPages>>();
         nextToolCalls = nextToolCalls.map(tc => {
-          const resolution = resolveNativeBrowserPages(deps.registry.getByName(tc.tool), tc.args, lastSourcePacket);
-          const call = resolution.resolved ? { ...tc, args: resolution.args as ToolCall['args'] } : tc;
+          const tool = deps.registry.getByName(tc.tool);
+          const resolution = resolveNativeBrowserPages(tool, tc.args, lastSourcePacket);
+          const args = resolution.error ? resolution.args : resolveBrowserTableInput(tool, resolution.args, lastSourcePacket);
+          const call = args !== tc.args ? { ...tc, args: args as ToolCall['args'] } : tc;
           browserPageResolutions.set(call, resolution);
           return call;
         });
+        // An unchanged retry can recover its originally requested table
+        // through the ordinary dispatch path. The invalid batch stays refused.
+        if (nextToolCalls.length === 1) {
+          const retry = nextToolCalls[0]!;
+          const capture = rejectedBrowserTables.get(toolCallIdentity(retry.tool, retry.args));
+          const resolution = browserPageResolutions.get(retry);
+          if (capture && resolution && !resolution.error) {
+            const identity = toolCallIdentity(retry.tool, capture);
+            if (!attemptedBrowserTableCaptures.has(identity)
+              && browserActArgumentError(deps.registry.getByName(retry.tool), retry.args, inputs.available_tools, priorToolCalls, reportDate, reportCurrency, reportOrder)) {
+              attemptedBrowserTableCaptures.add(identity);
+              const recovered = { ...retry, args: capture };
+              browserPageResolutions.set(recovered, resolution);
+              nextToolCalls = [recovered];
+            }
+          }
+        }
         const sourceReadBatch = nextToolCalls.every(tc => nativeRead(tc.tool)
           && ['work.read', 'document.read', 'situation.query'].includes(tc.tool));
         if (!nextToolCalls.every(tc => nativeRead(tc.tool))) sourceFactReadOnly = false;
@@ -4796,9 +5349,10 @@ export const runChatTurn = async (
             // evidence is handled separately below and may recover after lookup.
             const identity = toolCallIdentity(tc.tool, tc.args);
             const browserArgumentError = browserPageResolutions.get(tc)?.error
-              ?? browserActArgumentError(deps.registry.getByName(tc.tool), tc.args)
+              ?? browserActArgumentError(deps.registry.getByName(tc.tool), tc.args, inputs.available_tools, priorToolCalls, reportDate, reportCurrency, reportOrder)
               ?? browserInspectArgumentError(deps.registry.getByName(tc.tool), tc.args);
             if ((refusedCallCounts.get(identity) ?? 0) > REPEAT_REFUSAL_LIMIT - 1) {
+              const browserError = browserArgumentError ?? browserExecutionRefusals.get(identity);
               const completed_at = now();
               return {
                 result: {
@@ -4809,12 +5363,12 @@ export const runChatTurn = async (
                     + 'and was not sent again. Repeating it unchanged cannot succeed. '
                     + 'Either call it with different arguments, or answer using what you '
                     + 'already have and say which part you could not complete.'
-                    + (browserArgumentError ? ` Correct the browser arguments: ${browserArgumentError}` : ''),
+                    + (browserError ? ` Correct the browser arguments: ${browserError}` : ''),
                 },
                 started_at,
                 completed_at,
                 preflight: true,
-                ...(browserArgumentError ? { repeated_browser_argument_refusal: true as const } : {}),
+                ...(browserError ? { repeated_browser_argument_refusal: true as const } : {}),
               };
             }
 
@@ -4822,6 +5376,11 @@ export const runChatTurn = async (
             // a malformed data plan receives its actual actionable error.
             if (browserArgumentError) {
               refusedCallCounts.set(identity, 1);
+              if (nextToolCalls.length === 1 && picker_target === 'self' && dispatchPeerName === null
+                && inputs.llm_gateway_tool_usage === undefined && !browserPageResolutions.get(tc)?.error) {
+                const capture = browserTableCaptureAfterRefusal(deps.registry.getByName(tc.tool), tc.args);
+                if (capture) rejectedBrowserTables.set(identity, capture);
+              }
               return { result: { ok: false as const, reason: 'invalid_args' as const,
                 detail: `Not dispatched: no batch steps ran. Correct the browser arguments: ${browserArgumentError}` },
                 started_at, completed_at: now(), preflight: true };
@@ -4889,7 +5448,13 @@ export const runChatTurn = async (
                 }
               }
             }
-            const result = await dispatchTool({
+            const formScope = /^(recued-core|kitchen)\/act-on-web-page$/u.test(tc.tool) && requestsBrowserDecisionCoverage(ownerRequest)
+              ? browserFormCoverageScope(ownerRequest, browserTableInputs(priorToolCalls, ownerRequest),
+                browserCurrentContext(projectBrowserObservationOrder(priorToolCalls), tc.tool, undefined, ownerRequest))
+              : undefined;
+            const observeGeneratedFiles = (generatedFiles?.length ?? 0) > 1 && !attemptedGeneratedFile
+              && /^(recued-core|kitchen)\/act-on-web-page$/u.test(tc.tool);
+            const result = await withGeneratedFileObservation(observeGeneratedFiles, () => withBrowserFormCoverage(formScope, () => dispatchTool({
               session_id,
               turn_id,
               ...(inputs.retry_of_plan_id !== undefined
@@ -4919,7 +5484,7 @@ export const runChatTurn = async (
               ...(inputs.dispatch_depth !== undefined
                 ? { dispatch_depth: inputs.dispatch_depth }
                 : {}),
-            });
+            })));
             const completed_at = now();
             // ⚠ THE GATE IS NOT THE ONLY SOURCE OF AN UNACTIONABLE REFUSAL. A
             // dispatcher `invalid_args` (bad shape, unknown enum, a tool that
@@ -4927,9 +5492,12 @@ export const runChatTurn = async (
             // again, so it feeds the same ledger. Other failures — a timeout, an
             // upstream outage — are NOT counted: those can genuinely succeed on a
             // retry, and blocking them would turn a transient fault into a refusal.
+            const tool = deps.registry.getByName(tc.tool);
+            const mapRefusal = browserActMapInputRefusal(tool, tc.args, result);
+            if (mapRefusal) browserExecutionRefusals.set(identity, mapRefusal);
             if ((result.ok === false && result.reason === 'invalid_args')
               || (result.ok === true && result.run_failed !== undefined && browserArgumentError !== undefined)
-              || browserActBindingRefusal(deps.registry.getByName(tc.tool), tc.args, result) !== undefined) {
+              || mapRefusal || browserActBindingRefusal(tool, tc.args, result) !== undefined) {
               refusedCallCounts.set(identity, (refusedCallCounts.get(identity) ?? 0) + 1);
             }
             if (sourceReadBatch && tc.tool === 'work.read') assetReadReuse?.remember(tc.args, result);
@@ -4954,7 +5522,7 @@ export const runChatTurn = async (
         let toolCallsExecuted = 0;
         let notAskedThisRound = false;
         // D-343 — the round's calls that wait for the owner's approval, by title, and its others.
-        const heldThisRound: string[] = []; let otherThisRound = 0;
+        const heldThisRound: string[] = []; const goingThisRound: string[] = []; let otherThisRound = 0;
         let reusedAssetRead = false;
         let repeatedBrowserArgumentsOnly = nextToolCalls.length > 0;
         const mailSearchResults: ChatDispatchResult[] = [];
@@ -4990,8 +5558,11 @@ export const runChatTurn = async (
           // A write held for the owner's yes. ⚠ Not a held RUN (`run_held`): the email door, the held-run
           // watch and a round's gathered ask read the model's answer after it (11 tests red with it).
           if (!execution.result.ok && execution.result.reason === 'awaiting_approval') {
-            // A built-in tool by its title, a recipe by its own ("Send the weekly digest").
-            heldThisRound.push(tier1CallTitle(tc.tool, tc.args) ?? deps.recipeTitle?.(tc.tool) ?? 'an action');
+            // A built-in tool by its title, a recipe by its own ("Send the weekly digest"); one held for its time
+            // apart, since nobody is asked to approve it (D-410 slice 10).
+            (execution.result.held_for_its_time === true ? goingThisRound : heldThisRound)
+              .push(tier1CallTitle(tc.tool, tc.args) ?? deps.recipeTitle?.(tc.tool) ?? 'an action');
+            if (execution.result.held_for_its_time === true) heldForItsTimeInTurn = true; else heldForApprovalInTurn = true;
           // The model's note of how it read the request is no step of its own: a round of it and a
           // held write still waits for the owner alone (the owner's day, 2026-11-14: 33 s more).
           } else if (tc.tool !== 'request.dissection') otherThisRound += 1;
@@ -5078,12 +5649,14 @@ export const runChatTurn = async (
             // for peer-routed rounds.
             dispatchPeerName !== null ? 3 : undefined,
             execution.preflight,
+            priorToolCalls,
           );
           const resolvedPages = browserPageResolutions.get(tc)?.resolved ?? 0;
           const observed = resolvedPages ? { ...observedBase, result: {
             ...(observedBase.result && typeof observedBase.result === 'object' && !Array.isArray(observedBase.result) ? observedBase.result : {}),
             browser_document_resolution: { resolved: resolvedPages, preflight: execution.preflight === true },
           } } : observedBase;
+          if (resolvedPages && successfulAnswerCalls.has(observedBase)) successfulAnswerCalls.add(observed);
           // A successful reread is only a candidate until a settled prompt
           // loses its answer. Failures and holds have not recovered an answer.
           if (
@@ -5134,6 +5707,68 @@ export const runChatTurn = async (
           mailEvidence?.record(observed);
           toolCallsExecuted += 1;
         });
+        // Keep checked browser continuations in the round that exposed them.
+        // Each uses ordinary tool dispatch and is recorded as its own action.
+        const browserTool = nextToolCalls[0]?.tool;
+        if (dispatchPeerName === null && browserTool && /^(recued-core|kitchen)\/act-on-web-page$/u.test(browserTool)
+          && nextToolCalls.every(call => call.tool === browserTool) && priorToolCalls.length === roundStart + nextToolCalls.length) {
+          const single = nextToolCalls.length === 1;
+          let tc: ToolCall | undefined;
+          if (single && requestsBrowserDecisionCoverage(ownerRequest)) {
+            const scope = browserFormCoverageScope(ownerRequest, browserTableInputs(priorToolCalls, ownerRequest),
+              browserCurrentContext(projectBrowserObservationOrder(priorToolCalls), browserTool, undefined, ownerRequest));
+            const recovery = browserFormCoverageRecovery(scope, priorToolCalls);
+            if (recovery?.next_call && !preparedBrowserContinuations.has(recovery.state)) {
+              preparedBrowserContinuations.add(recovery.state);
+              tc = recovery.next_call;
+            }
+          }
+          if (single && !tc) {
+            const prepared = checkedBrowserDataContinuation(priorToolCalls.at(-1)) ?? checkedRetiredBrowserFillRead(priorToolCalls)
+              ?? (picker_target === 'self' && !notAskedThisRound && !heldThisRound.length
+                ? preparedBrowserRateSourceRead(priorToolCalls, ownerRequest) : undefined);
+            const key = prepared && canonicalArgs(prepared.args);
+            if (prepared && key && !preparedBrowserContinuations.has(key)) {
+              preparedBrowserContinuations.add(key);
+              tc = prepared;
+            }
+          }
+          if (single && !tc && generatedFiles && !attemptedGeneratedFile && !outputFilesFromResults(toolResultsAccum).length) {
+            tc = generatedBrowserFileDownload(generatedFiles, priorToolCalls);
+            attemptedGeneratedFile = tc !== undefined;
+          }
+          if (!tc && !browserCompletionActive && picker_target === 'self' && !notAskedThisRound && !heldThisRound.length) {
+            const prepared = preparedBrowserDocumentAssessment(priorToolCalls, roundStart, ownerRequest, browserTool, attemptedDocumentAssessments);
+            if (prepared && inputs.available_tools.some(tool => tool.recipe_slug === prepared.call.tool)) {
+              attemptedDocumentAssessments.add(prepared.source);
+              tc = prepared.call;
+            }
+          }
+          if (tc) {
+            const { tool, args } = tc;
+            deps.assertActive?.();
+            const started_at = now();
+            const result = await dispatchTool({ session_id, turn_id, tool_name: tool, arg_values: args,
+              picker_target, round_index: roundIndex,
+              ...(inputs.execution_source === undefined ? {} : { execution_source: inputs.execution_source }),
+              ...(inputs.contract_snapshot === undefined ? {} : { contract_snapshot: inputs.contract_snapshot }),
+              ...(inputs.dispatch_depth === undefined ? {} : { dispatch_depth: inputs.dispatch_depth }),
+            }).catch(error => chatToolCallFailureResult(error) ?? { ok: false as const, reason: 'execution_error' as const });
+            deps.assertActive?.();
+            const completed_at = now();
+            const held = isNonTerminalToolResult(result);
+            const run = held ? runIdOf(result) : undefined;
+            if (!result.ok && result.reason === 'not_asked_yet') notAskedThisRound = true;
+            if (!result.ok && result.reason === 'awaiting_approval') heldThisRound.push(deps.recipeTitle?.(tool) ?? 'an action');
+            else otherThisRound += 1;
+            recordPreparedRead(observeToolCall(tc, result, started_at, completed_at), {
+              message_id: savedChatToolCallId(result), tool_name: tool, args, ts: completed_at,
+              ...(held ? (run === undefined ? {} : { pair_id: run }) : { result }),
+            }, provenanceEntry(tc, result, deps.registry, started_at, completed_at, session_id, turn_id));
+            collectProvenance(tool, result);
+            toolCallsExecuted += 1;
+          }
+        }
         openRound.tool_calls_executed = toolCallsExecuted;
         // Read before a fold rebuilds the calls: this round's own results.
         const roundReachedNew = earns && reachedSomethingNew(priorToolCalls.slice(roundStart), reached);
@@ -5152,7 +5787,8 @@ export const runChatTurn = async (
         //   model is called again, which would cost a round for the same call.
         if (notAskedThisRound && ++notAskedRounds > 1) {
           terminationReason = 'waiting_for_approval';
-          assistantContent = WAITING_FOR_APPROVAL_MESSAGE;
+          endHeldForItsTime = !heldForItsTimeInTurn ? undefined : heldForApprovalInTurn ? 'some' : 'all';
+          assistantContent = endHeldForItsTime === 'all' ? WAITING_FOR_ITS_TIME_MESSAGE : WAITING_FOR_APPROVAL_MESSAGE;
           // As at the round cap: the round ran, and the model wanted more.
           completeRound('continue');
           break toolLoop;
@@ -5160,9 +5796,16 @@ export const runChatTurn = async (
         // D-343 (the owner, 2026-11-14) — every call of the round waits for the owner: say so and
         // end the turn, rather than call the model again only to write that. The conversation
         // carries on by itself once they answer.
-        if (heldThisRound.length > 0 && otherThisRound === 0 && conversationCarriesOn(inputs.execution_source)) {
+        if (heldThisRound.length + goingThisRound.length > 0 && otherThisRound === 0
+          && conversationCarriesOn(inputs.execution_source)) {
           terminationReason = 'waiting_for_approval';
-          assistantContent = heldRoundReply(heldThisRound);
+          endHeldForItsTime = goingThisRound.length === 0 ? undefined : heldThisRound.length > 0 ? 'some' : 'all';
+          // 2026-12-11 (D-343 §10.49) — and first, the writes the turn made that ran: those it opened holding, answered,
+          //   and its own from an earlier round (this round's all wait).
+          const done = [...heldResults, ...toolCallsAccum]
+            .filter((call) => isWriteTool(call.tool_name) && writeOutcome(call) === 'done')
+            .map((call) => tier1CallTitle(call.tool_name, call.args) ?? deps.recipeTitle?.(call.tool_name) ?? 'an action');
+          assistantContent = heldRoundReply(heldThisRound, goingThisRound, done);
           completeRound('continue');
           break toolLoop;
         }
@@ -5244,7 +5887,7 @@ export const runChatTurn = async (
         // passing the live reference would let those mutations leak
         // into the earlier round's wire input.
         if (!sourceReadBatch) projectionReadBarrier = toolResultsAccum.length;
-        outputFileGuidanceActive ||= outputFilesFromResults(toolResultsAccum).length > 0;
+        fileOutputContext = outputFilePromptContext(toolResultsAccum);
         // Account for THIS dispatched batch before composing the next request,
         // so normal synthesis and every output repair see the enforced budget.
         // Search-only rounds remain free only within the discovery allowance;
@@ -5367,13 +6010,18 @@ export const runChatTurn = async (
         }
 
         const outputFiles = outputFilesFromResults(toolResultsAccum);
+        if (!loopReplyStopped && picker_target === 'self' && dispatchPeerName === null
+          && currentAiOutput.tool_calls.length === 0 && currentAiOutput.output_files === undefined) {
+          const file = acknowledgedSavedOutputFile(ownerRequest, currentAiOutput.response, outputFiles, fileOutputContext);
+          if (file) currentAiOutput = { ...currentAiOutput, output_files: [file] };
+        }
         if (!loopReplyStopped && currentAiOutput.tool_calls.length === 0
           && (outputFiles.length > 0 || currentAiOutput.output_files !== undefined)
           && !outputFileSelectionValid(currentAiOutput, outputFiles)) {
           if (!outputFileRepairUsed) {
             outputFileRepairUsed = true;
             const repair = await tryMainTurn(priorToolCalls.slice(),
-              `${OUTPUT_FILE_GUIDANCE} Select from these completed outputs: ${JSON.stringify(outputFiles)}. Return your final answer with output_files.`);
+              `${OUTPUT_FILE_GUIDANCE} Return the final answer. Choose strings from ${JSON.stringify(outputFiles.map(file => file.file_ref))}. Use [] if there are no requested files available.`);
             totalUsage = aggregateTokenUsageReports(totalUsage, repair.usage);
             if (stopForContextTrim(repair)) break toolLoop;
             if (repair.kind === 'ok') {
@@ -5418,8 +6066,10 @@ export const runChatTurn = async (
         lastCallAtRoundLimit = atCap;
         if (refusalLoopStopped && moreTools && !currentAiOutput.tool_calls.every(call => {
           const tool = deps.registry.getByName(call.tool), normalized = resolveNativeBrowserPages(tool, call.args, lastSourcePacket);
-          return (refusedCallCounts.get(toolCallIdentity(call.tool, normalized.args)) ?? 0) > 0
-            && (normalized.error ?? browserActArgumentError(tool, normalized.args) ?? browserInspectArgumentError(tool, normalized.args)) !== undefined;
+          const args = normalized.error ? normalized.args : resolveBrowserTableInput(tool, normalized.args, lastSourcePacket);
+          return (refusedCallCounts.get(toolCallIdentity(call.tool, args)) ?? 0) > 0
+            && (normalized.error ?? browserActArgumentError(tool, args, inputs.available_tools, priorToolCalls, reportDate, reportCurrency, reportOrder)
+              ?? browserInspectArgumentError(tool, args)) !== undefined;
         })) {
           refusalLoopStopped = false;
           repeatedBrowserRefusalRounds = 0;
@@ -5548,6 +6198,12 @@ export const runChatTurn = async (
       // last round is not one either.
       reachedRoundLimit = lastCallAtRoundLimit
         && (terminationReason === 'completed' || terminationReason === 'max_rounds_exhausted');
+      // 2026-12-05 — a close's record the turn made itself: its statements leave the waiting list (see the turn's start).
+      takeClosingStatements(priorToolCalls);
+      // 2026-12-06 (the owner: "yes take it"; D-343 §10.41) — and the owner's message, acted on by the turn's own calls.
+      markOwnStatementActedOn(toolCallsAccum);
+      // 2026-12-13 (D-342 §77) — and a request this turn carries on: the writes its turn sent back that this turn made.
+      markRemadeStatementActions(toolCallsAccum);
 
       deps.emit({
         kind: 'chat.transparency',
@@ -5558,6 +6214,8 @@ export const runChatTurn = async (
           // A critique can stop the next proposal before its round starts.
           total_rounds: startedRounds,
           termination_reason: terminationReason,
+          ...(terminationReason === 'waiting_for_approval' && endHeldForItsTime !== undefined
+            ? { held_for_its_time: endHeldForItsTime } : {}),
         },
       });
 
@@ -5693,11 +6351,24 @@ export const runChatTurn = async (
         let carriedForward = false;
         if (deps.carryStore === undefined || inputs.mail_work !== undefined) settleSizeFold(false);
         if (deps.carryStore !== undefined && inputs.mail_work === undefined) {
+          const hasAlias = (text: string): boolean => piiEgress.hasPotentialPiiAliasLiteral(text);
+          const isWrite = (name: string): boolean => deps.registry.getByName(name)?.classification === 'write';
+          // 2026-12-05 (the owner: "build together", the year on all fixes) — the writes the turn opened holding, answered
+          //   (`held_results`): the host holds their outcome, so they are recorded as completed beside the brief, in code,
+          //   and are no reason to fold. Folded, every approval would cost a model call to write down what its card said.
+          const heldSet = new Set<ChatPriorToolCall>(heldResults);
+          const heldWrites = unfolded.filter((call) => heldSet.has(call) && isWrite(call.tool_name) && !isPendingCall(call));
+          // 2026-12-05 (the owner: "go ahead", the list's item 5) — and a write the turn made that was refused before it
+          //   ran changed nothing: no reason to fold, and nothing to carry (a carry's read drops a write). The six-week
+          //   year's one fold of "Your day" was such a write, an ending already made, and its note's `pending` ("Tell
+          //   owner … could not be ended") rode into every later evening.
+          const refusedWrites = unfolded.filter((call) => !heldSet.has(call) && isWrite(call.tool_name) && refusedBeforeRunning(call));
+          const toClose = heldWrites.length === 0 && refusedWrites.length === 0 ? unfolded
+            : unfolded.filter((call) => !heldWrites.includes(call) && !refusedWrites.includes(call));
           const refused = statementsFull ? 'statements_full'
             : (deps.hasRegisteredRecall?.() ?? false) ? 'recall'
-              : carryRefusal(unfolded, (text) => piiEgress.hasPotentialPiiAliasLiteral(text),
-                (name) => deps.registry.getByName(name)?.classification === 'write');
-          const carry = carriedResults(unfolded);
+              : carryRefusal(toClose, hasAlias, isWrite);
+          const carry = carriedResults(toClose);
           const next = nextPacketTokens({
             catalogTokens: estimatedTokens(JSON.stringify(inputs.available_tools).length),
             overheadTokens: estimatedTokens(mainSystemPrompt.length) + requestEvidenceTokens,
@@ -5712,7 +6383,25 @@ export const runChatTurn = async (
           const limit = Math.round(closingFoldLimit(activeInputTokenBudget));
           // Decided here, for every outcome: a newer turn waiting on it must not wait for the fold itself.
           settleSizeFold(refused === null && next >= limit);
-          if (refused !== null) {
+          // 2026-12-05 — a turn that ends with a call still waiting (the owner's approval, a run) leaves its fold to the
+          //   turn that call's outcome starts, which closes what it holds (above, and the loop's door for `held_results`).
+          //   Folded here, it was taken over by that turn and thrown away whenever the owner answered within its minute
+          //   (every evening of the year's "Your day", 53 of 53: 209k prompt and 273k completion tokens), and it wrote
+          //   down a wait the outcome then had to clear (`briefAfterWait`). Not when what it holds may not ride raw
+          //   (recall, a source read, an alias), the statements fill the list, or the next packet would pass the
+          //   closing limit: then it folds, as before.
+          const waitsForOutcome = (refused === 'pending' || refused === 'write') && toClose.some(isPendingCall) && next < limit
+            && carryRefusal(carry.filter((call) => !isPendingCall(call) && !isWrite(call.tool_name)), hasAlias, isWrite) === null
+            && !carry.some((call) => hasAlias(JSON.stringify(call)));
+          if (waitsForOutcome) {
+            try {
+              await deps.carryStore.write(session_id, carry);
+              carriedForward = true;
+              briefTrail.push(`awaiting_outcome:${String(carry.length)} result(s) ride to the turn the waiting call's outcome starts, which closes them`);
+            } catch {
+              briefTrail.push('carry_failed:the closing brief folds them instead');
+            }
+          } else if (refused !== null) {
             briefTrail.push(`carry_refused:${refused}`);
           } else if (next >= limit) {
             briefTrail.push(`carry_due:${String(next)} estimated tokens next, the closing limit ${String(limit)}`);
@@ -5722,6 +6411,14 @@ export const runChatTurn = async (
               else deps.carryStore.clear(session_id);
               carriedForward = true;
               briefTrail.push(`carried_raw:${String(carry.length)} result(s) ride to the next turn, under the closing threshold (${String(next)} estimated tokens next, the closing limit ${String(limit)})`);
+              // 2026-12-05 — and the answered writes, completed beside the brief (none kept with an alias, as no saved brief is).
+              if (heldWrites.length > 0 && rollingBrief !== null) {
+                const done = withCompletedActions(rollingBrief, heldWrites);
+                if (done !== rollingBrief && !hasAlias(JSON.stringify(done))) {
+                  await saveCarriedBrief(done);
+                  briefTrail.push(`completed_in_code:${String(heldWrites.length)} answered write(s) recorded beside the brief`);
+                }
+              }
             } catch {
               briefTrail.push('carry_failed:the closing brief folds them instead');
             }
@@ -5861,6 +6558,7 @@ export const runChatTurn = async (
           if (committing) { await closed; return; }
           superseded = true;
           try {
+            // A call still waiting rides in with the rest; the newer turn reads the carry without it (2026-11-30).
             await deps.carryStore.write(session_id, carriedResults(priorToolCalls.slice(briefedCallCount)));
           } catch {
             // Without the carry the results would be lost to the next turn: let the brief finish.
@@ -5900,5 +6598,6 @@ export const runChatTurn = async (
     ...(decoderFailure !== undefined ? { decoder_failure: decoderFailure } : {}),
     ...(finalAiOutput !== undefined ? { final_ai_output: finalAiOutput } : {}),
     ...(reachedRoundLimit ? { reached_round_limit: true as const } : {}),
+    ...(closingMarked !== undefined ? { closing_statements_from: closingMarked } : {}),
   };
 };

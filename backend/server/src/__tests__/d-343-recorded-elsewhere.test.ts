@@ -60,6 +60,9 @@ describe('D-343 — what a day already holds, from any conversation', () => {
       expect.objectContaining({ title: 'Went for a walk', outcome: 'done' }),
     ]));
     expect(f.closing.recorded('2026-11-06', 'Europe/Dublin')).toEqual([]);
+    // 2026-11-30 — and which assets that day's records cite, from any conversation.
+    expect([...f.closing.citedOn('2026-11-07', 'Europe/Dublin')]).toEqual([f.spanishRef.id]);
+    expect(f.closing.citedOn('2026-11-06', 'Europe/Dublin').size).toBe(0);
     // The app closes the same day: the item's record is replaced, not doubled.
     await f.record({ day: '2026-11-07', ...DUBLIN, records: [{ title: 'Spanish, skipped after all', outcome: 'skipped', item: f.spanishRef }] }, fromTelegram);
     const day = f.closing.recorded('2026-11-07', 'Europe/Dublin');
@@ -86,9 +89,23 @@ describe('D-343 — what a day already holds, from any conversation', () => {
     expect(closingToolSteps('2026-11-07')).not.toContain('already_recorded');
   });
 
+  // 2026-11-30 (the owner: "a pursuit … is actually just a tool call away, from any where and whenever") — a record kept
+  // at noon on its event, for the pursuit it served: the evening's close does not ask about that pursuit again.
+  it('marks a pursuit recorded as the one an item served, and keeps a done over a skipped one the same day', () => {
+    const items: ClosingItem[] = [{ title: 'Run a half marathon', ref: { collection: 'asset', id: 'run' } }, { title: 'Stand-up', ref: { collection: 'calendar', id: 'c1' } }];
+    const day = withRecorded(items, [
+      { title: 'parkrun', outcome: 'done', ref: { collection: 'calendar', id: 'park' }, pursuit: { collection: 'asset', id: 'run' } },
+      { title: 'No evening run', outcome: 'skipped', ref: { collection: 'asset', id: 'run' } }]);
+    expect(day[0]).toMatchObject({ title: 'Run a half marathon', recorded: 'done' });
+    expect(day[1]).not.toHaveProperty('recorded');
+    expect((day as { recorded_other?: unknown }).recorded_other).toBeUndefined();
+  });
+
   it('names it on the record\'s approval, and nothing on a day with none', async () => {
     const f = harness();
-    const labels = buildChatToolRegistryInputs(f.deps).tier1AskLabels['episode.record']!;
+    const ask = buildChatToolRegistryInputs(f.deps).tier1AskLabels['episode.record']!;
+    // The owner's chat, as the held call's ask is labelled.
+    const labels = (args: unknown) => ask(args, { channel: 'internal_function_call', session_id: 'sess-1', execution_source: owner, time_zone: 'Europe/Dublin' } as never);
     const call = { day: '2026-11-07', ...DUBLIN, records: [{ title: 'Read 20 pages', outcome: 'done' }] };
     expect(await labels(call)).toBeUndefined();
     await f.record({ day: '2026-11-07', ...DUBLIN, records: [{ title: 'Spanish, unit 5', outcome: 'done', item: f.spanishRef },

@@ -282,33 +282,25 @@ describe('GraphProvider — initialScan', () => {
   });
 
   it('follows @odata.nextLink for pagination', async () => {
-    let page = 0;
+    // D-413 slice 2 — the read lists ids first (`$select=id`), then reads whole messages: each listing pages.
+    const idsPage2 = 'https://graph.microsoft.com/v1.0/me/messages?$skiptoken=IDS2';
     const page2Url = 'https://graph.microsoft.com/v1.0/me/messages?$skiptoken=PAGE2';
-    const routes: Route[] = [
-      { match: (u) => u.includes('/messages/delta'),
-        response: { status: 200, body: { value: [], '@odata.deltaLink': graphDeltaLink('paged') } } },
-    ];
+    let idListings = 0;
+    let wholeListings = 0;
+    const json = (body: unknown) => ({ status: 200, ok: true, async json() { return body; }, async text() { return '{}'; } });
     const fetcher: HttpFetcher = async (url) => {
-      if (url.includes('/messages?')) {
-        page++;
-        if (page === 1) {
-          return { status: 200, ok: true,
-            async json() { return { value: [mkGraphMsg({ id: '1', subject: 'p1' })], '@odata.nextLink': page2Url }; },
-            async text() { return '{}'; } };
-        }
-        return { status: 200, ok: true,
-          async json() { return { value: [mkGraphMsg({ id: '2', subject: 'p2' })] }; },
-          async text() { return '{}'; } };
+      if (url === idsPage2) return json({ value: [{ id: '2' }] });
+      if (url === page2Url) return json({ value: [mkGraphMsg({ id: '2', subject: 'p2' })] });
+      if (url.includes('/messages/delta')) return json({ value: [], '@odata.deltaLink': graphDeltaLink('paged') });
+      if (url.includes('/messages?') && url.includes('$select=id&') || url.endsWith('$select=id')) {
+        idListings++;
+        return json(idListings === 1 ? { value: [{ id: '1' }], '@odata.nextLink': idsPage2 } : { value: [] });
       }
-      if (url.includes('/messages/delta') || url === page2Url) {
-        if (url === page2Url) {
-          return { status: 200, ok: true,
-            async json() { return { value: [mkGraphMsg({ id: '2', subject: 'p2' })] }; },
-            async text() { return '{}'; } };
-        }
-        return { status: 200, ok: true,
-          async json() { return { value: [], '@odata.deltaLink': graphDeltaLink('paged') }; },
-          async text() { return '{}'; } };
+      if (url.includes('/messages?')) {
+        wholeListings++;
+        return json(wholeListings === 1
+          ? { value: [mkGraphMsg({ id: '1', subject: 'p1' })], '@odata.nextLink': page2Url }
+          : { value: [] });
       }
       return { status: 404, ok: false, async json() { return {}; }, async text() { return 'nope'; } };
     };

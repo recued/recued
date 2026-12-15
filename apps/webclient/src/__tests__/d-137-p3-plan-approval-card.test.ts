@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('../automation/prompt-schedules-panel.js', () => import('./fixtures/prompt-schedules-panel-stub.js'));
 import type {
+  AiAutomationCaseView,
   BroadcastEventKind,
   ChatMessage,
   ChatPlanRecord,
@@ -54,8 +55,12 @@ import {
   CHAT_ROUTE_ACTIVITY_ATTR,
   CHAT_ROUTE_ACTIVITY_ROW_ATTR,
   CHAT_ROUTE_ACTIVITY_TOGGLE_ATTR,
+  CHAT_ROUTE_CALL_SETTLED_ATTR,
+  CHAT_ROUTE_COLLEAGUE_WAIT_ATTR,
 } from '../chat/bootstrap-chat-route.js';
+import { aiCaseGoesAt } from '../chat/ai-automation-case-bar.js';
 import { PLAN_CLAIM_ACTION_ATTR, PLAN_CLAIM_ATTR, PLAN_SUMMARY_EMPTY, PLAN_SUMMARY_NOTE } from '../chat/plan-claim-editor.js';
+import { PLAN_REPLY_ATTR, PLAN_REPLY_EMPTY, PLAN_REPLY_FIELD_ATTR, PLAN_REPLY_NOTE } from '../chat/plan-reply-editor.js';
 import type { LocalUpdateUndoCallers } from '../approvals/local-update-undo.js';
 import {
   CHAT_STOP_ALLOWING_ATTR,
@@ -1101,6 +1106,39 @@ describe('D-348 §7.8 — a change a standing permission let the chat make, undo
     expect(opened(h.root)).toBe('true');
     expect(collectByAttr(h.root, CHAT_ROUTE_ACTIVITY_ROW_ATTR)).toHaveLength(1);
     expect(undoControls(h.root)).toEqual([]);
+  });
+});
+
+describe('D-410 ruling 22 — a chat call waiting for a colleague, on its line', () => {
+  const record = (extra: Partial<ChatToolCallRecord> = {}): ChatToolCallRecord => ({
+    message_id: 'tool:pay', session_id: 'chat_1', turn_id: 'turn_1', tool_name: 'recued_op_acme.payout.create',
+    run_id: 'hold-1', state: 'held', started_at: 1, updated_at: 2, held_at: 2, colleague: { name: 'The boss\'s yes' }, ...extra,
+  });
+  const callRow = (call: ChatToolCallRecord): ChatMessage => ({ ...assistantMessage('tool:pay'),
+    role: 'tool', content: 'recued_op_acme.payout.create({"body.bill_id":"b1"})', turn_id: 'turn_1', tool_call: call });
+  const answer = (): ChatMessage => ({ ...assistantMessage('answer_1', 'It waits for the boss.'), turn_id: 'turn_1',
+    tool_calls: [{ tool_name: 'recued_op_acme.payout.create', tier: 2, args: {}, status: 'ok', started_at: 1,
+      call_id: 'tool:pay', run_id: 'hold-1' }] });
+
+  it('says whom it waits for, opened, with where to stop waiting; once the colleague says no, it says so, and no more', async () => {
+    const held = mountChatRoute({ messages: [callRow(record()), answer()] });
+    await openMountedRoute(held);
+    expect(collectByAttr(held.root, CHAT_ROUTE_ACTIVITY_TOGGLE_ATTR)[0]?.getAttribute('aria-expanded')).toBe('true');
+    const [line] = collectByAttr(held.root, CHAT_ROUTE_ACTIVITY_ROW_ATTR);
+    expect(allText(line!)).toContain('waiting for "The boss\'s yes"');
+    const [link] = collectByAttr(line!, CHAT_ROUTE_COLLEAGUE_WAIT_ATTR);
+    expect(link!.getAttribute('href')).toBe('#approvals');
+    expect(allText(link!)).toBe('Remind them, or stop waiting, in Approvals');
+
+    const refused = mountChatRoute({ messages: [
+      callRow(record({ state: 'failed', denied: true, colleague: { name: 'The boss\'s yes', answer: 'no' } })), answer()] });
+    await openMountedRoute(refused);
+    const [after] = collectByAttr(refused.root, CHAT_ROUTE_ACTIVITY_ROW_ATTR);
+    expect(allText(after!)).toContain('the colleague asked for "The boss\'s yes" said no');
+    expect(allText(after!)).not.toContain('you said no');
+    expect(collectByAttr(refused.root, CHAT_ROUTE_COLLEAGUE_WAIT_ATTR)).toEqual([]);
+    expect(collectByAttr(refused.root, CHAT_ROUTE_CALL_SETTLED_ATTR).map(allText))
+      .toEqual([expect.stringContaining('Update: the colleague asked for "The boss\'s yes" said no')]);
   });
 });
 
@@ -2510,6 +2548,33 @@ describe('D-329 — a held write\'s card', () => {
     expect(onlyPlanCard(recovered)).toMatchObject({ plan_id: 'plan_held', held: true });
   });
 
+  it('D-410 slice 10 — carries a held write\'s hold run, live and on a reload, and the mark of one nobody stopped, '
+    + 'even when it comes after its approval', () => {
+    const live = reduceChatThreadEvent(hydrated(), planProposed({ plan_id: 'plan_held', held: true, hold_run_id: 'run-1' }));
+    expect(onlyPlanCard(live)).toMatchObject({ held: true, hold_run_id: 'run-1' });
+    // A plain proposal's is never kept: only a held write has a hold.
+    expect(onlyPlanCard(reduceChatThreadEvent(hydrated(), planProposed({ plan_id: 'plan_plain', hold_run_id: 'run-2' })))
+      .hold_run_id).toBeUndefined();
+    const recovered = hydrateThreadFromSnapshot(initialChatThreadState(), {
+      ...chatSession(),
+      messages: [],
+      plans: [{ plan: chatPlan({ plan_id: 'plan_held', status: 'approved', hold: { run_id: 'run-1', unstopped_at: 5_000 } }),
+        payload_available: true }],
+    } as never);
+    expect(onlyPlanCard(recovered)).toMatchObject({ hold_run_id: 'run-1', unstopped: true });
+    const approved = applyPlanResolution(live, chatPlan({
+      plan_id: 'plan_held', status: 'approved', resolved_at: 4_000, hold: { run_id: 'run-1' },
+    }));
+    expect(onlyPlanCard(approved).unstopped).toBeUndefined();
+    const went = chatPlan({ plan_id: 'plan_held', status: 'approved', resolved_at: 4_000, hold: { run_id: 'run-1', unstopped_at: 5_000 } });
+    const marked = applyPlanResolution(approved, went);
+    expect(onlyPlanCard(marked)).toMatchObject({ status: 'approved', unstopped: true });
+    // Read again, it changes nothing.
+    expect(applyPlanResolution(marked, went)).toBe(marked);
+    // A card first known by its resolution.
+    expect(onlyPlanCard(applyPlanResolution(hydrated(), { ...went, plan_id: 'plan_new' }))).toMatchObject({ unstopped: true });
+  });
+
   it('an approval that expired unanswered reads Expired, says no one answered, and offers nothing', async () => {
     const h = mountChatRoute();
     await openMountedRoute(h);
@@ -2530,6 +2595,60 @@ describe('D-329 — a held write\'s card', () => {
     expect(allText(card)).toContain('No one answered in time');
     expect(collectByAttr(card, CHAT_ROUTE_PLAN_APPROVE_ATTR)).toHaveLength(0);
     h.route.dispose();
+  });
+
+  // D-410 slice 4a — an AI automation stood down for the owner: no one said no, and no newer version took its place.
+  it('an ask an automation withdrew reads Withdrawn and says why; a reason this app does not know is the automation\'s, never a newer version', async () => {
+    const h = mountChatRoute();
+    await openMountedRoute(h);
+    for (const [plan_id, withdrawn] of [
+      ['plan_answered', 'owner_answered'], ['plan_newer', 'newer_message'], ['plan_unknown', 'a_reason_from_a_newer_server'],
+    ] as const) {
+      h.publish(planProposed({ plan_id, turn_id: `turn_${plan_id}`, args: { subject: 'Review me' }, held: true }));
+      h.publish(messageComplete(`turn_${plan_id}`, assistantMessage(`msg_${plan_id}`, 'Needs approval.')));
+      await tick();
+      h.publish(planResolved(chatPlan({
+        plan_id, turn_id: `turn_${plan_id}`, status: 'cancelled', resolved_at: 9_000,
+        hold: { run_id: `run-${plan_id}`, replaced_at: 9_000, withdrawn: withdrawn as never },
+      })));
+      await tick();
+    }
+    const answered = requirePlanCard(h.root, 'plan_answered');
+    expect(answered.getAttribute('data-status')).toBe('cancelled');
+    expect(answered.getAttribute('aria-label')).toMatch(/^Withdrawn: /);
+    expect(planHint(answered)?.textContent)
+      .toBe('You replied in the case’s email thread yourself, so the automation withdrew it and nothing ran.');
+    expect(allText(answered)).toContain('Withdrawn when you replied');
+    expect(collectByAttr(answered, CHAT_ROUTE_PLAN_APPROVE_ATTR)).toHaveLength(0);
+    // D-410 slice 10 — a reply waiting for its time the customer wrote past.
+    const newer = requirePlanCard(h.root, 'plan_newer');
+    expect(newer.getAttribute('aria-label')).toMatch(/^Withdrawn: /);
+    expect(planHint(newer)?.textContent).toBe('The customer wrote again before it went, so the automation withdrew it and nothing ran.');
+    expect(allText(newer)).toContain('Withdrawn when the customer wrote again');
+    const unknown = requirePlanCard(h.root, 'plan_unknown');
+    expect(unknown.getAttribute('aria-label')).toMatch(/^Withdrawn: /);
+    expect(planHint(unknown)?.textContent).toBe('The automation withdrew it before anyone answered, so nothing ran.');
+    expect(allText(unknown)).toContain('Withdrawn by the automation');
+    for (const card of [answered, newer, unknown]) expect(allText(card)).not.toContain('newer version');
+    h.route.dispose();
+  });
+
+  it('a withdrawn ask keeps why when the Chat is opened again, and one only replaced keeps none', () => {
+    const recovered = hydrateThreadFromSnapshot(initialChatThreadState(), {
+      ...chatSession(),
+      messages: [],
+      plans: [{ plan: chatPlan({ plan_id: 'plan_w', status: 'cancelled', hold: { run_id: 'run-1', replaced_at: 9_000, withdrawn: 'taken_over' } }),
+        payload_available: true }],
+    } as never);
+    expect(onlyPlanCard(recovered)).toMatchObject({ plan_id: 'plan_w', replaced: true, withdrawn: 'taken_over' });
+    const replaced = hydrateThreadFromSnapshot(initialChatThreadState(), {
+      ...chatSession(),
+      messages: [],
+      plans: [{ plan: chatPlan({ plan_id: 'plan_r', status: 'cancelled', hold: { run_id: 'run-1', replaced_at: 9_000 } }),
+        payload_available: true }],
+    } as never);
+    expect(onlyPlanCard(replaced)).toMatchObject({ plan_id: 'plan_r', replaced: true });
+    expect(onlyPlanCard(replaced).withdrawn).toBeUndefined();
   });
 
   it('says approving does it now, and offers no "Continue in Chat" once approved', async () => {
@@ -3230,6 +3349,28 @@ describe('D-343 slice 5 — a day’s records, once kept, read as the day’s ch
   const checklistOf = (card: FakeEl): Array<[string | null, string]> => collectByAttr(card, CHAT_ROUTE_PLAN_CHECKLIST_ATTR)[0]!.children
     .map(item => [item.getAttribute('data-outcome'), item.children.map(part => part.textContent).join(' ')]);
 
+  // 2026-12-06 (D-342 §36) — a no is asked about and kept as one, with why.
+  it('asks with what they said no to, and why, and once kept lists it as said no', async () => {
+    const said = { day: '2026-11-06', records: [{ title: 'Ran 5 km', outcome: 'done' },
+      { title: 'Grammar drills', outcome: 'said_no', reason: 'I hated it' }] };
+    const h = mountChatRoute();
+    await openMountedRoute(h);
+    h.publish(planProposed({ plan_id: 'plan_no', turn_id: 'turn_no', tool: 'episode.record', tier: 1, held: true, args: said }));
+    h.publish(messageComplete('turn_no', assistantMessage('msg_plan_no', 'Shall I record your day?')));
+    await tick();
+    expect(requireChildClass(requirePlanCard(h.root, 'plan_no'), 'chat-plan-card-details').children.map(row => row.children.map(cell => cell.textContent)))
+      .toEqual([['Done', 'Ran 5 km'], ['Said no', 'Grammar drills (I hated it)']]);
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_APPROVE_ATTR)[0]!.click();
+    await vi.waitFor(() => { expect(requirePlanCard(h.root, 'plan_no').getAttribute('data-status')).toBe('approved'); });
+    h.publish({ kind: 'chat.tool_call_started', session_id: 'chat_1', turn_id: 'turn_rec', tool_name: 'episode.record', tier: 1, args: said,
+      plan_id: 'plan_no', cursor: 4 });
+    h.publish({ kind: 'chat.tool_call_completed', session_id: 'chat_1', turn_id: 'turn_rec', tool_name: 'episode.record', tier: 1, status: 'ok',
+      result_ref: 'chat_1:turn_rec:episode.record', plan_id: 'plan_no', cursor: 5 });
+    await tick();
+    expect(checklistOf(requirePlanCard(h.root, 'plan_no'))).toEqual([['done', '✓ Ran 5 km'], ['said_no', '– Grammar drills (I hated it), said no']]);
+    h.route.dispose();
+  });
+
   it('asks with the day’s Done and Skipped, and once they are kept shows them ticked off in its result, in place of its details', async () => {
     const h = mountChatRoute();
     await openMountedRoute(h);
@@ -3471,5 +3612,403 @@ describe('D-402 slice F5 — "Stop allowing" on the line of a call a standing pe
     await openMountedRoute(h);
     expect(opened(h.root)).toBe('false');
     expect(controls(h.root)).toEqual([]);
+  });
+});
+
+describe("D-410 slice 4a, part 2 — an AI automation's held reply, changed on its card as part of approving it", () => {
+  const BODY = 'Hello Ana,\n\nWe open 9 to 1 on Saturdays, & the order ships Monday <3>.\n\nSam';
+  const ARGS = { body: BODY, to: 'ana@shop.example', answers: { slug: 'work', record_id: 'mail:1' } };
+  const held = (overrides: Partial<Omit<PlanProposedEvent, 'kind'>> = {}) => planProposed({
+    plan_id: 'plan_reply', turn_id: 'turn_reply', tool: 'case.reply', tier: 1, held: true,
+    args: ARGS, editable_args: ['body'], ...overrides,
+  });
+  const stage = async (h: RouteHarness, event = held()): Promise<void> => {
+    await openMountedRoute(h);
+    h.publish(event);
+    h.publish(messageComplete('turn_reply', assistantMessage('msg_reply', 'Waiting for your approval: Reply to an email.')));
+    await tick();
+  };
+  /** The card's reply, as last drawn: a redraw replaces it. */
+  const replyHost = (h: RouteHarness): FakeEl | undefined =>
+    collectByAttr(requirePlanCard(h.root, 'plan_reply'), PLAN_REPLY_ATTR)[0];
+  const typeIn = (h: RouteHarness, value: string): void => {
+    const target = { value, getAttribute: (k: string) => (k === PLAN_REPLY_FIELD_ATTR ? 'body' : null) };
+    for (const fn of replyHost(h)!.listeners.get('input') ?? []) (fn as unknown as (event: unknown) => void)({ target });
+  };
+  const approved = (h: RouteHarness) => h.connSpy.mock.calls.filter(([method]) => method === 'chat.plan.approve').map(([, payload]) => payload);
+  const cancelled = (h: RouteHarness) => h.connSpy.mock.calls.filter(([method]) => method === 'chat.plan.cancel').map(([, payload]) => payload);
+  const heldApproval = async () => ({
+    plan: chatPlan({ plan_id: 'plan_reply', turn_id: 'turn_reply', tool: 'case.reply', status: 'approved', hold: { run_id: 'run-1' } }),
+  });
+  const rows = (card: FakeEl): string[] => requireChildClass(card, 'chat-plan-card-details').children
+    .map((row) => row.children[0]!.textContent);
+  const approve = (h: RouteHarness): void => { collectByAttr(h.root, CHAT_ROUTE_PLAN_APPROVE_ATTR)[0]!.click(); };
+
+  it('labels a saved YouTube draft and preserves its words when the case is reopened', async () => {
+    const message = { ...assistantMessage('draft', 'We open **Sunday**.'), model_used: { provider: 'recued', model_id: 'ai-automation-comment-draft' } };
+    const h = mountChatRoute({ messages: [message] });
+    await openMountedRoute(h);
+    const [row] = collectByAttr(h.root, CHAT_ROUTE_MESSAGE_ATTR);
+    expect(allText(row!)).toContain('YouTube draft');
+    expect(allText(row!)).toContain(message.content);
+    expect(collectByAttr(h.root, CHAT_ROUTE_PLAN_APPROVE_ATTR)).toEqual([]);
+    h.route.dispose();
+  });
+
+  it.each(['YouTube', 'Discord'])('%s shows the original message, caps the edit and sends only its text', async provider => {
+    const discord = provider === 'Discord';
+    const channel = '1397654321012345678';
+    const h = mountChatRoute({ approvePlan: heldApproval });
+    await stage(h, held({ tool: 'case.comment_reply', editable_args: ['text'],
+      args: { comment: '<b>Open Sunday?</b>', text: 'Yes', parent_id: 'Ugx1', reply_to: 'Ugx1.r3', ...(discord ? { discord_channel: channel } : {}) } }));
+    const card = requirePlanCard(h.root, 'plan_reply');
+    if (discord) expect(allText(card)).toContain(channel);
+    else expect(rows(card)).toEqual(['Comment']);
+    expect(allText(card)).toContain('<b>Open Sunday?</b>');
+    expect(replyHost(h)!.innerHTML).toContain(discord ? 'on Discord' : 'publicly on YouTube');
+    typeIn(h, 'x'.repeat(discord ? 2_001 : 10_001));
+    approve(h);
+    await tick();
+    expect(approved(h)).toEqual([]);
+    typeIn(h, '  Yes, 8 to 4.  ');
+    approve(h);
+    await vi.waitFor(() => expect(approved(h)).toEqual([{ plan_id: 'plan_reply', edited_args: { text: 'Yes, 8 to 4.' } }]));
+    h.route.dispose();
+  });
+
+  it('shows the reply whole in a field of its own, and leaves it and the email it answers out of the details', async () => {
+    const h = mountChatRoute();
+    await stage(h);
+    const card = requirePlanCard(h.root, 'plan_reply');
+    expect(allText(card)).toContain('Reply to an email');
+    const html = replyHost(h)!.innerHTML;
+    expect(html).toContain(PLAN_REPLY_NOTE);
+    expect(html).toContain(`${PLAN_REPLY_FIELD_ATTR}="body">Hello Ana,\n\nWe open 9 to 1 on Saturdays, &amp; the order ships Monday &lt;3&gt;.\n\nSam</textarea>`);
+    // Whom it goes to stays a detail; the text is the field, and the email it answers is a technical bit.
+    expect(rows(card)).toEqual(['To']);
+    h.route.dispose();
+  });
+
+  it('a reply changed on the card is sent with the yes, trimmed; typed in place, with nothing redrawn under the caret', async () => {
+    const h = mountChatRoute({ approvePlan: heldApproval });
+    await stage(h);
+    const card = requirePlanCard(h.root, 'plan_reply');
+    typeIn(h, '  Hello Ana,\n\nWe open 9 to 1 on Saturdays.\n\nSam\n');
+    expect(requirePlanCard(h.root, 'plan_reply')).toBe(card);
+    approve(h);
+    await vi.waitFor(() => expect(approved(h)).toHaveLength(1));
+    expect(approved(h)[0]).toEqual({ plan_id: 'plan_reply', edited_args: { body: 'Hello Ana,\n\nWe open 9 to 1 on Saturdays.\n\nSam' } });
+    h.route.dispose();
+  });
+
+  it('a reply left as it was sends no change: the automation\'s reply goes as it wrote it', async () => {
+    const h = mountChatRoute({ approvePlan: heldApproval });
+    await stage(h);
+    typeIn(h, `${BODY}  `);
+    approve(h);
+    await vi.waitFor(() => expect(approved(h)).toHaveLength(1));
+    expect(approved(h)[0]).toEqual({ plan_id: 'plan_reply' });
+    h.route.dispose();
+  });
+
+  it('a reply cleared on the card is not sent: the card asks for words, and still waits', async () => {
+    const h = mountChatRoute({ approvePlan: heldApproval });
+    await stage(h);
+    typeIn(h, ' \n ');
+    approve(h);
+    await tick();
+    expect(approved(h)).toHaveLength(0);
+    expect(replyHost(h)!.innerHTML).toContain(PLAN_REPLY_EMPTY);
+    expect(requirePlanCard(h.root, 'plan_reply').getAttribute('data-status')).toBe('proposed');
+    h.route.dispose();
+  });
+
+  it('a change the server refuses is shown under the reply, which keeps what the owner wrote, and the card still waits', async () => {
+    const refusal = 'The reply is too long for an email; shorten it.';
+    const h = mountChatRoute({ approvePlan: async () => { throw Object.assign(new Error(refusal), { code: 'bad_request' }); } });
+    await stage(h);
+    typeIn(h, 'Hello Ana, we open at 9.');
+    approve(h);
+    await vi.waitFor(() => expect(replyHost(h)?.innerHTML ?? '').toContain(refusal));
+    expect(requirePlanCard(h.root, 'plan_reply').getAttribute('data-status')).toBe('proposed');
+    expect(collectByAttr(h.root, CHAT_ROUTE_ERROR_ATTR)).toHaveLength(0);
+    expect(replyHost(h)!.innerHTML).toContain('>Hello Ana, we open at 9.</textarea>');
+    h.route.dispose();
+  });
+
+  it('while the yes is answered the reply cannot be changed; a refusal gives it back to change', async () => {
+    let refuse: (error: unknown) => void = () => {};
+    const h = mountChatRoute({ approvePlan: () => new Promise((_resolve, reject) => { refuse = reject; }) });
+    await stage(h);
+    // An empty reply's words go once the owner writes one and says yes.
+    typeIn(h, '');
+    approve(h);
+    await tick();
+    expect(replyHost(h)!.innerHTML).toContain(PLAN_REPLY_EMPTY);
+    typeIn(h, 'Hello Ana, we open at 9.');
+    approve(h);
+    await tick();
+    expect(replyHost(h)!.innerHTML).toContain(' readonly>Hello Ana, we open at 9.</textarea>');
+    expect(replyHost(h)!.innerHTML).not.toContain(PLAN_REPLY_EMPTY);
+    // Typing that reaches it anyway changes nothing.
+    typeIn(h, 'Something else');
+    refuse(Object.assign(new Error('This was answered already, so your change was not made.'), { code: 'bad_request' }));
+    await vi.waitFor(() => expect(replyHost(h)?.innerHTML ?? '').toContain('This was answered already'));
+    expect(replyHost(h)!.innerHTML).toContain('"body">Hello Ana, we open at 9.</textarea>');
+    h.route.dispose();
+  });
+
+  it('saying no sends no change with it', async () => {
+    const h = mountChatRoute();
+    await stage(h);
+    typeIn(h, 'Hello Ana, we open at 9.');
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_CANCEL_ATTR)[0]!.click();
+    await vi.waitFor(() => expect(cancelled(h)).toHaveLength(1));
+    expect(cancelled(h)[0]).toEqual({ plan_id: 'plan_reply' });
+    h.route.dispose();
+  });
+
+  it('once approved, the card shows the reply that was sent, as a detail', async () => {
+    const sent = 'Hello Ana,\n\nWe open at 9.';
+    const h = mountChatRoute({
+      approvePlan: async () => ({ plan: chatPlan({
+        plan_id: 'plan_reply', turn_id: 'turn_reply', tool: 'case.reply', status: 'approved', hold: { run_id: 'run-1' },
+        args: { ...ARGS, body: sent }, args_hash: 'hash_sent',
+      }) }),
+    });
+    await stage(h);
+    typeIn(h, sent);
+    approve(h);
+    await vi.waitFor(() => expect(requirePlanCard(h.root, 'plan_reply').getAttribute('data-status')).toBe('approved'));
+    const card = requirePlanCard(h.root, 'plan_reply');
+    expect(replyHost(h)).toBeUndefined();
+    expect(rows(card)).toEqual(['Message', 'To']);
+    const details = allText(requireChildClass(card, 'chat-plan-card-details'));
+    expect(details).toContain('We open at 9.');
+    expect(details).not.toContain('Saturdays');
+    h.route.dispose();
+  });
+
+  it('a reply whose server takes no change has no field: its text is a detail, and the email it answers is not', async () => {
+    const h = mountChatRoute();
+    await stage(h, held({ editable_args: undefined }));
+    const card = requirePlanCard(h.root, 'plan_reply');
+    expect(replyHost(h)).toBeUndefined();
+    expect(rows(card)).toEqual(['Message', 'To']);
+    h.route.dispose();
+  });
+});
+
+// D-410 slice 10 — Notify first (§4.1): a call its AI automation holds for its time goes unless the owner stops it, so its
+// card in the case's Chat says when, with Stop, and never asks for a yes; and one that went, nobody having stopped it,
+// never says anyone approved it (§3.6). Which calls wait is the case's view (`ai_automation.case.get`'s `waiting`).
+describe('D-410 slice 10 — a call held for its time, on its card in the case\'s Chat', () => {
+  const goesAt = new Date().setHours(12, 5, 0, 0);
+  const caseWith = (waiting: AiAutomationCaseView['waiting']): AiAutomationCaseView => ({
+    case_id: 'case_1', automation_id: 'dsh_desk', chat_session_id: 'chat_1', rank: 'normal',
+    life: { playbook: 'support', state: 'open', closed: false, handed_over: false, reopened: 0 },
+    variables: {}, actions: [], created_at: 1, updated_at: 2, ...(waiting !== undefined ? { waiting } : {}),
+  });
+  const mountCase = (waiting: () => AiAutomationCaseView['waiting'], options: RouteHarnessOptions = {}): RouteHarness =>
+    mountChatRoute({ ...options, rpc: { 'ai_automation.case.get': () => caseWith(waiting()), ...options.rpc } });
+  const propose = async (h: RouteHarness, plan_id: string, hold_run_id?: string): Promise<void> => {
+    h.publish(planProposed({
+      plan_id, turn_id: `turn_${plan_id}`, args: { subject: 'Review me' }, held: true,
+      ...(hold_run_id !== undefined ? { hold_run_id } : {}),
+    }));
+    h.publish(messageComplete(`turn_${plan_id}`, assistantMessage(`msg_${plan_id}`, 'Goes unless you stop it: Send email.')));
+    await tick();
+  };
+  const caseChanged = (cursor: number): ServerEvent => ({
+    kind: 'ai_automation.case_changed', case_id: 'case_1', automation_id: 'dsh_desk', chat_session_id: 'chat_1', cursor,
+  });
+  const buttons = (card: FakeEl, attr: string): string[] => collectByAttr(card, attr).map((button) => button.textContent);
+
+  it('says when it goes unless you stop it, never asking for a yes; Stop answers it no', async () => {
+    const answered = deferred<{ plan: ChatPlanProposal }>();
+    const h = mountCase(() => [{ hold_run_id: 'run-wait', state: 'waiting', goes_at: goesAt }],
+      { cancelPlan: () => answered.promise });
+    await openMountedRoute(h);
+    await propose(h, 'plan_wait', 'run-wait');
+    const at = aiCaseGoesAt(goesAt, Date.now());
+    let card = requirePlanCard(h.root, 'plan_wait');
+    expect(card.getAttribute('data-waiting')).toBe('waiting');
+    expect(card.getAttribute('aria-label')).toBe('Waiting to go: Send email');
+    expect(allText(card)).toContain(`Goes ${at} unless you stop it`);
+    expect(planHint(card)?.textContent)
+      .toBe(`It goes ${at} unless you stop it. Stop it, or let it go now, with exactly these details.`);
+    expect(buttons(card, CHAT_ROUTE_PLAN_APPROVE_ATTR)).toEqual(['Go ahead now']);
+    expect(buttons(card, CHAT_ROUTE_PLAN_CANCEL_ATTR)).toEqual(['Stop']);
+    expect(allText(card)).not.toMatch(/one-off yes|Say yes|Don’t approve|Needs a look/);
+
+    collectByAttr(card, CHAT_ROUTE_PLAN_CANCEL_ATTR)[0]!.click();
+    await tick();
+    card = requirePlanCard(h.root, 'plan_wait');
+    expect(buttons(card, CHAT_ROUTE_PLAN_CANCEL_ATTR)).toEqual(['Stopping…']);
+    expect(allText(card)).toContain('Stopping…');
+    expect(allText(card)).not.toContain('Cancelling…');
+    expect(h.connSpy.mock.calls.filter(([method]) => method === 'chat.plan.cancel').map(([, payload]) => payload))
+      .toEqual([expect.objectContaining({ plan_id: 'plan_wait' })]);
+    answered.resolve({ plan: chatPlan({
+      plan_id: 'plan_wait', turn_id: 'turn_plan_wait', status: 'cancelled', resolved_at: 9_000, hold: { run_id: 'run-wait' },
+    }) });
+    await tick();
+    expect(requirePlanCard(h.root, 'plan_wait').getAttribute('data-status')).toBe('cancelled');
+    h.route.dispose();
+  });
+
+  it('Go ahead now answers it yes, and says so while it saves', async () => {
+    const answered = deferred<{ plan: ChatPlanProposal }>();
+    const h = mountCase(() => [{ hold_run_id: 'run-wait', state: 'waiting', goes_at: goesAt }],
+      { approvePlan: () => answered.promise });
+    await openMountedRoute(h);
+    await propose(h, 'plan_wait', 'run-wait');
+    collectByAttr(requirePlanCard(h.root, 'plan_wait'), CHAT_ROUTE_PLAN_APPROVE_ATTR)[0]!.click();
+    await tick();
+    expect(buttons(requirePlanCard(h.root, 'plan_wait'), CHAT_ROUTE_PLAN_APPROVE_ATTR)).toEqual(['Going ahead…']);
+    expect(h.connSpy.mock.calls.filter(([method]) => method === 'chat.plan.approve').map(([, payload]) => payload))
+      .toEqual([expect.objectContaining({ plan_id: 'plan_wait' })]);
+    answered.resolve({ plan: chatPlan({
+      plan_id: 'plan_wait', turn_id: 'turn_plan_wait', status: 'approved', resolved_at: 9_000, hold: { run_id: 'run-wait' },
+    }) });
+    await tick();
+    const card = requirePlanCard(h.root, 'plan_wait');
+    // The owner's own yes: approved, as any held write the owner said yes to, whatever the case last listed.
+    expect(card.getAttribute('data-status')).toBe('approved');
+    expect(card.getAttribute('aria-label')).toBe('Approved once: Send email');
+    expect(card.getAttribute('data-waiting')).toBeNull();
+    expect(allText(card)).not.toContain('unless you stop it');
+    h.route.dispose();
+  });
+
+  it('once its time came it is going, offering nothing; then it went, and never says anyone said yes', async () => {
+    let waiting: AiAutomationCaseView['waiting'] = [{ hold_run_id: 'run-wait', state: 'going', goes_at: goesAt }];
+    const h = mountCase(() => waiting);
+    await openMountedRoute(h);
+    await propose(h, 'plan_wait', 'run-wait');
+    let card = requirePlanCard(h.root, 'plan_wait');
+    expect(card.getAttribute('data-waiting')).toBe('going');
+    expect(card.getAttribute('aria-label')).toBe('Going ahead: Send email');
+    expect(allText(card)).toContain('Nobody stopped it, so it is going');
+    expect(planHint(card)?.textContent)
+      .toBe('Nobody stopped it in its time, so Recued is doing it now, and Chat will say when it is done.');
+    expect(collectByAttr(card, CHAT_ROUTE_PLAN_APPROVE_ATTR)).toEqual([]);
+    expect(collectByAttr(card, CHAT_ROUTE_PLAN_CANCEL_ATTR)).toEqual([]);
+
+    // It went: the server marks it, and its case lists it no more.
+    waiting = undefined;
+    h.publish(planResolved(chatPlan({
+      plan_id: 'plan_wait', turn_id: 'turn_plan_wait', status: 'approved', resolved_at: 9_000,
+      hold: { run_id: 'run-wait', unstopped_at: 9_000 },
+    })));
+    h.publish(caseChanged(9));
+    await tick();
+    card = requirePlanCard(h.root, 'plan_wait');
+    expect(card.getAttribute('data-status')).toBe('approved');
+    expect(card.getAttribute('data-waiting')).toBeNull();
+    expect(card.getAttribute('aria-label')).toBe('Going ahead: Send email');
+    expect(allText(card)).toContain('Nobody stopped it, so it went');
+    expect(planHint(card)?.textContent)
+      .toBe('Nobody stopped it in its time, so Recued is doing it now, and Chat will say when it is done.');
+
+    h.publish({
+      kind: 'chat.tool_call_started', session_id: 'chat_1', turn_id: 'turn_go', tool_name: 'mail.send', tier: 2,
+      args: { subject: 'Review me' }, plan_id: 'plan_wait', cursor: 10,
+    });
+    await tick();
+    card = requirePlanCard(h.root, 'plan_wait');
+    let receipt = collectByAttr(card, CHAT_ROUTE_PLAN_RECEIPT_ATTR)[0]!;
+    expect(allText(receipt)).toContain('Going ahead: nobody stopped it');
+    expect(allText(receipt)).toContain('Nobody stopped it in its time, so your server is doing it, with exactly these details.');
+    expect(planHint(card)?.textContent).toBe('Nobody stopped it in its time, so Recued is doing it now.');
+
+    h.publish({
+      kind: 'chat.tool_call_completed', session_id: 'chat_1', turn_id: 'turn_go', tool_name: 'mail.send', tier: 2,
+      status: 'ok', result_ref: 'chat_1:turn_go:mail.send', run_id: 'run-go', plan_id: 'plan_wait', cursor: 11,
+    });
+    await tick();
+    card = requirePlanCard(h.root, 'plan_wait');
+    receipt = collectByAttr(card, CHAT_ROUTE_PLAN_RECEIPT_ATTR)[0]!;
+    expect(card.getAttribute('aria-label')).toBe('Completed: Send email');
+    expect(allText(card)).toContain('Nobody stopped it, so it went');
+    expect(planHint(card)?.textContent).toBe('Nobody stopped it in its time, so it went. It is done.');
+    expect(allText(receipt)).toContain('Done');
+    expect(allText(card)).not.toMatch(/\byes\b|Approved/);
+    h.route.dispose();
+  });
+
+  it('a card of another call, one an older server sent, or one before its case is read, is any held write\'s', async () => {
+    const read = deferred<AiAutomationCaseView | null>();
+    const h = mountChatRoute({ rpc: { 'ai_automation.case.get': () => read.promise } });
+    await openMountedRoute(h);
+    await propose(h, 'plan_wait', 'run-wait');
+    await propose(h, 'plan_other', 'run-other');
+    await propose(h, 'plan_old');
+    for (const plan_id of ['plan_wait', 'plan_other', 'plan_old']) {
+      const card = requirePlanCard(h.root, plan_id);
+      expect(card.getAttribute('aria-label')).toBe('Needs a look: Send email');
+      expect(buttons(card, CHAT_ROUTE_PLAN_APPROVE_ATTR)).toEqual(['Say yes, once']);
+    }
+    // Its case read: the one it lists says when it goes, and the others are as they were.
+    read.resolve(caseWith([{ hold_run_id: 'run-wait', state: 'waiting' }]));
+    await tick();
+    expect(requirePlanCard(h.root, 'plan_wait').getAttribute('aria-label')).toBe('Waiting to go: Send email');
+    expect(planHint(requirePlanCard(h.root, 'plan_wait'))?.textContent).toBe('It goes unless you stop it: its time starts '
+      + 'once Recued has told you. Stop it, or let it go now, with exactly these details.');
+    for (const plan_id of ['plan_other', 'plan_old']) {
+      expect(requirePlanCard(h.root, plan_id).getAttribute('aria-label')).toBe('Needs a look: Send email');
+      expect(buttons(requirePlanCard(h.root, plan_id), CHAT_ROUTE_PLAN_CANCEL_ATTR)).toEqual(['Don’t approve']);
+    }
+    h.route.dispose();
+  });
+
+  it('read back, one that went and did not finish, or whose end is unknown, says nobody stopped it, never that you said yes',
+    async () => {
+    const went = (plan_id: string, execution: ChatPlanRecord['execution']): ChatPlanRecord => ({
+      plan: chatPlan({ plan_id, turn_id: `turn_${plan_id}`, status: 'approved', resolved_at: 9_000,
+        hold: { run_id: `run-${plan_id}`, unstopped_at: 9_000 } }),
+      message_id: 'msg_went', payload_available: true, ...(execution !== undefined ? { execution } : {}),
+    });
+    const h = mountCase(() => undefined, { messages: [assistantMessage('msg_went', 'It went.')], plans: [
+      went('plan_failed', { status: 'failed', turn_id: 't', reason: 'execution_error' }),
+      went('plan_refused', { status: 'failed', turn_id: 't', reason: 'connection_unavailable' }),
+      went('plan_unknown', { status: 'unknown', turn_id: 't' }),
+      went('plan_stopped', { status: 'failed', turn_id: 't', reason: 'run_cancelled' }),
+    ] });
+    await openMountedRoute(h);
+    await tick();
+    const hint = (plan_id: string) => planHint(requirePlanCard(h.root, plan_id))?.textContent;
+    expect(hint('plan_failed')).toBe('Nobody stopped it in its time, so it went, but Recued is not sure it finished. '
+      + 'Check the other side before you try again.');
+    expect(hint('plan_unknown')).toBe('Nobody stopped it in its time, so it went, but Recued could not find out how it '
+      + 'ended. Check the other side before you try again.');
+    expect(hint('plan_stopped')).toBe('You stopped this. Nothing will run again by itself.');
+    expect(allText(collectByAttr(requirePlanCard(h.root, 'plan_refused'), CHAT_ROUTE_PLAN_RECEIPT_ATTR)[0]!))
+      .toContain('It did not go through. Recued will not try again by itself.');
+    for (const plan_id of ['plan_failed', 'plan_refused', 'plan_unknown', 'plan_stopped']) {
+      const card = requirePlanCard(h.root, plan_id);
+      expect(allText(card)).toContain('Nobody stopped it, so it went');
+      expect(allText(card)).not.toMatch(/one-off yes|said yes|you gave/i);
+    }
+    h.route.dispose();
+  });
+
+  it('read back, its card still says when it goes, and its call\'s line goes unless you stop it', async () => {
+    const h = mountCase(() => [{ hold_run_id: 'run-wait', state: 'waiting', goes_at: goesAt }], {
+      messages: [{ ...assistantMessage('msg_wait', 'Goes unless you stop it: Send email.'), turn_id: 'turn_1',
+        tool_calls: [{ tool_name: 'mail.send', tier: 1, args: { subject: 'Review me' }, status: 'error',
+          reason: 'awaiting_approval', awaiting_plan_id: 'plan_wait', started_at: 1 }] }],
+      plans: [{ plan: chatPlan({ plan_id: 'plan_wait', turn_id: 'turn_1', hold: { run_id: 'run-wait' } }),
+        payload_available: true }],
+    });
+    await openMountedRoute(h);
+    await tick();
+    const card = requirePlanCard(h.root, 'plan_wait');
+    expect(card.getAttribute('aria-label')).toBe('Waiting to go: Send email');
+    expect(allText(card)).toContain(`Goes ${aiCaseGoesAt(goesAt, Date.now())} unless you stop it`);
+    const lines = collectByAttr(h.root, CHAT_ROUTE_ACTIVITY_ROW_ATTR).map(allText);
+    expect(lines).toEqual([expect.stringContaining('goes unless you stop it: ')]);
+    expect(lines.join(' ')).not.toContain('waiting for your yes');
+    h.route.dispose();
   });
 });

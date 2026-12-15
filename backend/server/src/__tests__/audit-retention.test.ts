@@ -11,6 +11,7 @@ import { createSQLiteCollection } from '../sqlite-collection.js';
 import { ensureAuditIndexes } from '../audit-indexes.js';
 import { createAuditRetention, type AuditRetentionConfig } from '../audit-retention.js';
 import { ensureCommitSchema } from '../memory-schema.js';
+import { createKeptRuns } from '../storage/kept-runs.js';
 
 const QUOTA = 50 * 1024 * 1024;
 
@@ -679,6 +680,42 @@ describe('createAuditRetention', () => {
 
 // D-403 slice 5 (2026-11-28) — a run's commits go with it, and a run held for a peer's answer is held.
 describe('createAuditRetention — a run\'s commits, and a run held for a peer', () => {
+  it('keeps a selected run and its commits through both retention passes until released', async () => {
+    const db = new Database(':memory:');
+    try {
+      const auditLog = createAuditLogStore(
+        createSQLiteCollection<AuditEntry>(db, 'audit_entries'), createSQLiteCollection<ActivityEntry>(db, 'audit_activities'));
+      const commits = createSQLiteCollection(db, 'commits');
+      ensureCommitSchema(db);
+      const now = 1_800_000_000_000, old = now - 60 * 86_400_000;
+      const keptEntry = mkEntry({ run_id: 'kept', started_at: old });
+      await auditLog.append(keptEntry);
+      await auditLog.append(mkEntry({ run_id: 'old', started_at: old + 1 }));
+      await auditLog.append(mkEntry({ run_id: 'recent', started_at: now - 100 }));
+      for (const runId of ['kept', 'old', 'recent']) {
+        await commits.set(runId, { commit_id: runId, request_id: runId, status: 'succeeded', dispatched_at: old });
+      }
+      const keeps = createKeptRuns(db, () => now);
+      keeps.change('kept', true);
+      // Audit writers can replace the anchor as late evidence arrives.
+      await auditLog.append({ ...keptEntry, output_string: 'Recorded output' });
+      let config = mkConfig({ retentionDays: 30 });
+      const retention = createAuditRetention({ db, auditLog, config: () => config, now: () => now });
+      await retention.run();
+      expect(await auditLog.get('old')).toBeNull();
+      expect(await auditLog.get('recent')).not.toBeNull();
+      config = mkConfig({ retentionDays: null, quotaBytes: 10, pruneAtPct: 1, reservePct: 0 });
+      await retention.run();
+      expect(await auditLog.get('recent')).toBeNull();
+      expect(await auditLog.get('kept')).toMatchObject({ output_string: 'Recorded output' });
+      expect(await commits.listKeys()).toEqual(['kept']);
+      keeps.change('kept', false);
+      await retention.run();
+      expect(await auditLog.get('kept')).toBeNull();
+      expect(await commits.listKeys()).toEqual([]);
+    } finally { db.close(); }
+  });
+
   it('the age prune takes a pruned run\'s finished commits; never one in flight, in doubt, reviewed, or a failed run\'s', async () => {
     const db = new Database(':memory:');
     const auditLog = createAuditLogStore(

@@ -6,7 +6,7 @@ import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 import { createSqliteChatPlanStore } from '../storage/chat-plan-store.js';
 import { createChatOrchestrator, type ExecuteChatAiCall } from '../chat-orchestrator.js';
 import { STANDARD_BRIEF_ACTION_GUIDANCE } from '../chat-turn-executor.js';
-import { BRIEF_INSTRUCTION, __clearSessionBriefs, __clearUnfoldedUserMessages, parseStoredBrief } from '../chat-rolling-brief.js';
+import { BRIEF_INSTRUCTION, __clearSessionBriefs, __clearUnfoldedUserMessages } from '../chat-rolling-brief.js';
 import { approvedActionState, boundRequestEvidence, pendingApprovalState, PENDING_APPROVAL_LIMITS,
   withoutUnsuccessfulAttemptEchoes, type RequestExecutionEvidence } from '../chat-request-evidence.js';
 import { groundingCorpusFromPacket, ungroundedArgumentsInCall } from '../tool-argument-grounding.js';
@@ -239,8 +239,10 @@ it('uses native pending state in reader packets, then retires it after cancellat
     message: 'Change the summary of event with source_id "evt_native_735ad" to "New summary".',
     picker_state: { current: 'self' } });
   const pending = await plans.readPendingEvidenceRows('s');
-  expect(pending.plans).toHaveLength(1); expect(folds).toBeGreaterThan(0);
-  expect(parseStoredBrief(JSON.parse((await chat.readSessionBrief('s'))!))?.intent).toBe('Wait for approval.');
+  // D-347 (2026-12-05): a turn that ends waiting on the owner folds nothing; the held write rides raw to the turn the
+  // answer starts. (This turn folded before, and the fold wrote the wait down.)
+  expect(pending.plans).toHaveLength(1); expect(folds).toBe(0);
+  expect(await chat.readSessionCarry!('s') ?? '').toContain('awaiting_approval');
   await plans.resolve(pending.plans[0]!.plan_id, 'cancelled', ++time);
   // Age the original request out of the recent window; the closed-plan anchor
   // must recover the actual authorized owner row rather than trusting arguments.

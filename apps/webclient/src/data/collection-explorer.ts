@@ -32,6 +32,7 @@ import {
   type CollectionRecord,
 } from '@recued/contracts';
 import { formatClientDateTime, renderReferenceIdentity } from '@recued/ui-shared';
+import type { BrowsedMailRecord } from './mail-inbox.js';
 
 /** Click-dispatch contract with the route's `onClick` (keyed on
  *  `DATA_ROUTE_ACTION_ATTR`). The route adds one arm per action value. */
@@ -43,6 +44,7 @@ export const COLLECTION_DETAIL_RETRY_ACTION = 'collection-detail-retry';
 /** `slug` of the instance the user picked / the `record_id` of the opened row. */
 export const COLLECTION_INSTANCE_SLUG_ATTR = 'data-collection-slug';
 export const COLLECTION_RECORD_ID_ATTR = 'data-collection-record';
+export const COLLECTION_READER_LIST_ATTR = 'data-collection-reader-list';
 /** Programmatic focus target for an exact record deep-link. */
 export const COLLECTION_DETAIL_HEADING_ATTR =
   'data-recued-collection-detail-heading';
@@ -66,6 +68,7 @@ export interface CollectionExplorerProps {
    *  filtered to `platform === collection` by the route). */
   instances: readonly CollectionInstanceRow[];
   instanceLabels?: ReadonlyMap<string, string>;
+  additionalInstanceHtml?: string;
   /** The host supplies its own source controls above the explorer. */
   hideInstanceBar?: boolean;
   /** The selected instance's `slug` (null → the picker when >1; the route
@@ -279,7 +282,7 @@ const renderStateBadge = (record: CollectionRecord, stateField: StateField | und
 
 /** Mail keeps the familiar sender / subject / preview reading order. */
 export const renderMailRow = (
-  record: CollectionRecord, actionAttr: string, controls = '', disabled = false,
+  record: BrowsedMailRecord, actionAttr: string, controls = '', disabled = false,
   reader?: { action: string; focusAttr: string; current: boolean; tabStop: boolean; busy: boolean },
 ): string => {
   const hot = record.hot_fields;
@@ -292,7 +295,9 @@ export const renderMailRow = (
   const starred = hot.is_flagged === true || hot.is_flagged === 1;
   const attachments = hot.has_attachments === true || hot.has_attachments === 1;
   const status = [sent ? 'Sent' : reader ? '' : 'Received', unread ? 'Unread' : '', starred ? 'Starred' : '',
-    attachments ? 'Attachments' : ''].filter(Boolean).join(' · ');
+    attachments ? 'Attachments' : '', record.snoozed_until !== undefined
+      ? `Snoozed until ${formatClientDateTime(record.snoozed_until, { includeSeconds: false })}`
+      : record.returned_at !== undefined ? 'Returned to Inbox' : ''].filter(Boolean).join(' · ');
   const date = formatClientDateTime(record.received_at);
   const instant = reader ? new Date(record.received_at) : null;
   const compactDate = instant && Number.isFinite(instant.getTime())
@@ -300,19 +305,42 @@ export const renderMailRow = (
   const readerAttrs = reader ? ` ${reader.focusAttr}="inbox:${e(record.record_id)}" tabindex="${reader.tabStop ? 0 : -1}"
     ${reader.current ? ' aria-current="true"' : ''}${reader.busy ? ' aria-disabled="true"' : ''}` : '';
   return `<li class="col-explorer-row${controls ? ' col-explorer-row--controlled' : ''}">${controls}
-    <button type="button"${disabled ? ' disabled' : ''} class="col-explorer-row-btn col-explorer-mail-row${unread ? ' is-unread' : ''}" ${actionAttr}="${reader?.action ?? COLLECTION_OPEN_RECORD_ACTION}" ${COLLECTION_RECORD_ID_ATTR}="${e(record.record_id)}"${readerAttrs}>
+    <button type="button"${disabled ? ' disabled' : ''} class="col-explorer-row-btn col-explorer-mail-row${reader ? '' : ' col-explorer-mail-summary'}${unread ? ' is-unread' : ''}" ${actionAttr}="${reader?.action ?? COLLECTION_OPEN_RECORD_ACTION}" ${COLLECTION_RECORD_ID_ATTR}="${e(record.record_id)}"${readerAttrs}>
       <span class="col-explorer-mail-sender">${e(sender)}</span>
       <time class="col-explorer-mail-date"${reader ? ` title="${e(date)}"` : ''}>${e(compactDate)}</time>
       <span class="col-explorer-mail-subject"${reader ? ` title="${e(subject)}"` : ''}>${e(subject)}</span>
       ${preview ? `<span class="col-explorer-mail-preview">${e(preview)}</span>` : ''}
-      ${status ? `<span class="col-explorer-mail-status">${status}${!reader && typeof hot.folder === 'string' && hot.folder && hot.folder.toLowerCase() !== (sent ? 'sent' : 'received') ? ` · ${e(hot.folder)}` : ''}</span>` : ''}
+      ${status ? `<span class="col-explorer-mail-status">${e(status)}${!reader && typeof hot.folder === 'string' && hot.folder && hot.folder.toLowerCase() !== (sent ? 'sent' : 'received') ? ` · ${e(hot.folder)}` : ''}</span>` : ''}
     </button>
   </li>`;
+};
+
+const readLinkEndpoints = (record: CollectionRecord) => {
+  const { from_collection, from_id, to_collection, to_id } = record.hot_fields;
+  if (typeof from_collection !== 'string' || !from_collection
+    || typeof from_id !== 'string' || !from_id
+    || typeof to_collection !== 'string' || !to_collection
+    || typeof to_id !== 'string' || !to_id) return null;
+  return [
+    { label: 'From', collection: from_collection, id: from_id },
+    { label: 'To', collection: to_collection, id: to_id },
+  ] as const;
+};
+
+const sharedValuePreview = (value: unknown): string => {
+  if (Array.isArray(value)) return value.length === 1 ? '1 item' : `${value.length} items`;
+  if (value !== null && typeof value === 'object') {
+    const count = Object.keys(value).length;
+    return count === 1 ? '1 field' : `${count} fields`;
+  }
+  if (typeof value === 'string') return JSON.stringify(value.length > 120 ? `${value.slice(0, 120)}…` : value);
+  return value === null || typeof value === 'number' || typeof value === 'boolean' ? JSON.stringify(value) : '';
 };
 
 /** One list row — the primary field as title + the summary fields as sub-text. */
 const renderRow = (
   record: CollectionRecord,
+  collection: CanonicalCollectionName,
   titleFields: readonly string[],
   summaryFields: readonly string[],
   stateField: StateField | undefined,
@@ -323,9 +351,15 @@ const renderRow = (
   disabled = false,
   openAction = COLLECTION_OPEN_RECORD_ACTION,
   secondaryHtml = '',
+  current = false,
 ): string => {
   const title = recordTitle(record, titleFields);
   const days = allDayValues(record, allDay, now);
+  const endpoints = collection === 'link' ? readLinkEndpoints(record) : null;
+  const preview = collection === 'shared' ? sharedValuePreview(record.hot_fields.value) : '';
+  const readerSummary = endpoints
+    ? `<span class="col-explorer-reader-summary"><span title="${e(endpoints[0].collection)}">${e(endpoints[0].id)}</span> → <span title="${e(endpoints[1].collection)}">${e(endpoints[1].id)}</span></span>`
+    : preview ? `<span class="col-explorer-reader-summary col-explorer-shared-preview">${e(preview)}</span>` : '';
   const summary = summaryFields
     .map((f) => {
       const val = days?.get(f) ?? formatFieldValue(
@@ -340,9 +374,10 @@ const renderRow = (
     .filter((s) => s.length > 0)
     .join('');
   return `<li class="col-explorer-row${controlHtml ? ' col-explorer-row--controlled' : ''}">${controlHtml}
-    ${secondaryHtml ? '<div class="col-explorer-file-row">' : ''}<button type="button" class="col-explorer-row-btn" ${actionAttr}="${openAction}" ${COLLECTION_RECORD_ID_ATTR}="${e(record.record_id)}"${disabled ? ' disabled' : ''}>
+    ${secondaryHtml ? '<div class="col-explorer-file-row">' : ''}<button type="button" class="col-explorer-row-btn" ${actionAttr}="${openAction}" ${COLLECTION_RECORD_ID_ATTR}="${e(record.record_id)}"${disabled ? ' disabled' : ''}${current ? ' aria-current="true"' : ''}>
       <span class="col-explorer-row-head"><span class="col-explorer-row-title">${e(title)}</span>${renderStateBadge(record, stateField)}</span>
-      ${summary ? `<span class="col-explorer-row-summary">${summary}</span>` : ''}
+      ${summary ? `<span class="col-explorer-row-summary${readerSummary ? ' col-explorer-row-summary--stacked' : ''}">${summary}</span>` : ''}
+      ${readerSummary}
     </button>
     ${secondaryHtml ? `${secondaryHtml}</div>` : ''}
   </li>`;
@@ -357,8 +392,9 @@ export const renderCollectionInstanceBar = (
   labels?: ReadonlyMap<string, string>,
   disabled = false,
   groupLabel = 'Choose an instance',
+  additionalInstanceHtml = '',
 ): string => {
-  if (instances.length === 0 || (instances.length === 1 && instances[0]!.slug === selectedSlug)) return '';
+  if (!additionalInstanceHtml && (instances.length === 0 || (instances.length === 1 && instances[0]!.slug === selectedSlug))) return '';
   const chips = instances
     .map((inst) => {
       const active = inst.slug === selectedSlug;
@@ -385,7 +421,19 @@ export const renderCollectionInstanceBar = (
         aria-pressed="${active ? 'true' : 'false'}"${disabled ? ' disabled' : ''}>${e(label)}${owned !== '' ? ` ${owned}` : ''}</button>`;
     })
     .join('');
-  return `<div class="col-explorer-instances" role="group" aria-label="${e(groupLabel)}">${chips}</div>`;
+  return `<div class="col-explorer-instances" role="group" aria-label="${e(groupLabel)}">${additionalInstanceHtml}${chips}</div>`;
+};
+
+const renderReaderValue = (value: unknown, collection: 'annotation' | 'shared'): string => {
+  const shared = collection === 'shared';
+  let text: string | undefined;
+  try {
+    text = !shared && typeof value === 'string' && value.length > 0 ? value : JSON.stringify(value, null, 2);
+  } catch {
+    return '';
+  }
+  return text === undefined ? '' : `
+    <section class="col-explorer-reader-value${shared ? ' col-explorer-shared-value' : ''}" aria-label="${shared ? 'Stored value' : 'Annotation value'}"><pre>\n${e(text)}</pre></section>`;
 };
 
 /** The per-record detail — a schema-driven field list + the body (inline text)
@@ -437,15 +485,22 @@ const renderDetail = (
     const record = detail.record;
     const rec = record as unknown as Record<string, unknown>;
     const title = recordTitle(record, titleFields);
+    const endpoints = collection === 'link' ? readLinkEndpoints(record) : null;
+    const sharedStorage = collection === 'shared' && compact;
+    const readerValue = collection === 'annotation' || sharedStorage ? renderReaderValue(record.hot_fields.value, collection) : '';
     // Field list: the schema's summary fields + the always-present meta.
     const days = allDayValues(record, allDay, now);
-    const metaFields: Array<[string, string]> = [
+    const metaFields: Array<[label: string, value: string, className?: string]> = [
       ...summaryFields.map(
-        (f) => {
+        (f): [string, string, string?] => {
           const value = readDisplayField(rec, f);
           const precise = collection === 'calendar' && days === null && (f === 'start_at' || f === 'end_at') && typeof value === 'number'
             ? `${new Date(value).toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'long' })} (device time: ${Intl.DateTimeFormat().resolvedOptions().timeZone})` : undefined;
-          return [fieldLabel(f), days?.get(f) ?? precise ?? formatFieldValue(f, value, now)] as [string, string];
+          return [
+            fieldLabel(f),
+            days?.get(f) ?? precise ?? formatFieldValue(f, value, now),
+            endpoints && (f === 'from_collection' || f === 'to_collection') ? ' col-explorer-link-collection-field' : '',
+          ];
         },
       ),
     ];
@@ -520,14 +575,24 @@ const renderDetail = (
     const fields = metaFields
       .filter(([, v]) => typeof v === 'string' && v.length > 0)
       .map(
-        ([label, v]) =>
-          `<div class="col-explorer-detail-field"><dt>${e(label)}</dt><dd>${
+        ([label, v, className = '']) =>
+          `<div class="col-explorer-detail-field${className}"><dt>${e(label)}</dt><dd>${
             label === 'Record id' || label === 'Source id'
               ? renderReferenceIdentity({ value: v })
               : e(v)
           }</dd></div>`,
       )
       .join('');
+    const provenance = collection === 'annotation' || collection === 'link'
+      ? ([
+        ['Recipe ID', record.hot_fields.authored_by_recipe_id],
+        ['Model', collection === 'annotation' ? record.hot_fields.model_used : undefined],
+      ] as const)
+        .map(([label, value]) =>
+          typeof value === 'string' && value.length > 0
+            ? `<div class="col-explorer-detail-field col-explorer-provenance-field"><dt>${label}</dt><dd>${e(value)}</dd></div>`
+            : '').join('')
+      : '';
     const bodyBlock =
       typeof record.body_inline === 'string' && record.body_inline.length > 0
         ? `<pre class="col-explorer-detail-body">${e(record.body_inline)}</pre>`
@@ -544,7 +609,13 @@ const renderDetail = (
         <span class="col-explorer-detail-scope">${e(collection)}</span>
         <h2 class="col-explorer-detail-title" ${COLLECTION_DETAIL_HEADING_ATTR} tabindex="-1">${e(title)}</h2>${renderStateBadge(record, stateField)}
       </div>
-      ${fields ? `<dl class="col-explorer-detail-fields">${fields}</dl>` : ''}
+      ${readerValue}
+      ${endpoints ? `<div class="col-explorer-link-endpoints">${endpoints.map(endpoint => `
+        <section class="col-explorer-link-endpoint" aria-label="${endpoint.label}">
+          <h3>${endpoint.label} <span>${e(endpoint.collection)}</span></h3>
+          ${renderReferenceIdentity({ value: endpoint.id })}
+        </section>`).join('')}</div>` : ''}
+      ${fields || provenance ? `<dl class="col-explorer-detail-fields${sharedStorage && readerValue ? ' col-explorer-shared-fields' : ''}">${fields}${provenance}</dl>` : ''}
       ${collection === 'file' ? renderFileCloudCapture(record.hot_fields?.cloud_capture) : ''}
       ${bodyBlock}
       ${raw && raw !== '{}' ? `<details class="col-explorer-detail-raw"><summary>Raw fields</summary><pre>${e(raw)}</pre></details>` : ''}`;
@@ -569,10 +640,25 @@ export const renderCollectionExplorer = (props: CollectionExplorerProps): string
   const stateField = schema?.state_field;
   const allDay = schema?.all_day;
   const detail = props.detail ?? null;
+  const renderList = (currentId?: string): string =>
+    `<ul class="col-explorer-list" role="list">${props.records.map(record =>
+      props.collection === 'mail'
+        ? renderMailRow(record, props.actionAttr, props.rowControlHtml?.(record), props.disabled)
+        : renderRow(record, props.collection, titleFields, summaryFields, stateField, allDay, props.now, props.actionAttr,
+          props.rowControlHtml?.(record), props.disabled, props.rowOpenAction, props.rowSecondaryHtml?.(record),
+          record.record_id === currentId),
+    ).join('')}</ul>`;
 
-  // View stack: detail > list.
+  // Single-collection readers keep their list available on wide desktops.
   if (detail !== null) {
-    return `<section class="col-explorer" data-recued-collection-explorer>${renderDetail(
+    const readerLabel = props.collection === 'annotation' ? 'Annotations'
+      : props.collection === 'link' ? 'Links'
+      : props.collection === 'shared' ? 'Shared storage' : null;
+    const showList = readerLabel !== null && props.records.length > 0;
+    const list = showList
+      ? `<nav class="col-explorer-reader-list" ${COLLECTION_READER_LIST_ATTR} aria-label="${readerLabel}">${renderList(detail.record_id)}</nav>`
+      : '';
+    return `<section class="col-explorer${showList ? ' col-explorer--reader' : ''}" data-recued-collection-explorer>${list}${renderDetail(
       detail,
       props.collection,
       titleFields,
@@ -592,7 +678,8 @@ export const renderCollectionExplorer = (props: CollectionExplorerProps): string
 
   const instanceBar = props.singleCollection || props.hideInstanceBar
     ? ''
-    : renderCollectionInstanceBar(props.instances, props.selectedSlug, props.actionAttr, props.instanceLabels, props.disabled);
+    : renderCollectionInstanceBar(props.instances, props.selectedSlug, props.actionAttr, props.instanceLabels, props.disabled,
+      props.collection === 'mail' && props.additionalInstanceHtml ? 'Mailboxes' : undefined, props.additionalInstanceHtml);
 
   let body: string;
   if (props.error !== undefined) {
@@ -617,9 +704,7 @@ export const renderCollectionExplorer = (props: CollectionExplorerProps): string
   } else if (props.records.length === 0) {
     body = `<p class="col-explorer-empty">${e(props.emptyCopy ?? 'No records in this collection yet.')}</p>`;
   } else {
-    body = `<ul class="col-explorer-list" role="list">${props.records
-      .map((r) => props.collection === 'mail' ? renderMailRow(r, props.actionAttr, props.rowControlHtml?.(r), props.disabled) : renderRow(r, titleFields, summaryFields, stateField, allDay, props.now, props.actionAttr, props.rowControlHtml?.(r), props.disabled, props.rowOpenAction, props.rowSecondaryHtml?.(r)))
-      .join('')}</ul>`;
+    body = renderList();
   }
 
   return `<section class="col-explorer" data-recued-collection-explorer>
@@ -680,6 +765,12 @@ export const COLLECTION_EXPLORER_STYLES = `
   .col-explorer-mail-sender { white-space: normal; overflow-wrap: anywhere; }
   .col-explorer-mail-date { grid-row: 4; }
 }
+.col-explorer-mail-summary {
+  grid-template-columns:minmax(0,1fr) auto; gap:2px 8px; padding:7px 12px; line-height:1.25;
+}
+.col-explorer-mail-summary .col-explorer-mail-sender { grid-column:1; grid-row:1; white-space:nowrap; }
+.col-explorer-mail-summary .col-explorer-mail-date { grid-column:2; grid-row:1; white-space:nowrap; }
+.col-explorer-mail-summary .col-explorer-mail-subject { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 
 .col-explorer-row-head { min-width: 0; display: flex; align-items: baseline; gap: 0.375rem; }
 .col-explorer-row-title {
@@ -704,6 +795,11 @@ export const COLLECTION_EXPLORER_STYLES = `
 .col-explorer-detail-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .col-explorer-detail-fields { margin: 0; display: grid; grid-template-columns: minmax(6rem, auto) 1fr; gap: 0.25rem 0.75rem; }
 .col-explorer-detail-field { display: contents; }
+.col-explorer-reader-list,
+.col-explorer-reader-value,
+.col-explorer-reader-summary,
+.col-explorer-link-endpoints,
+.col-explorer-detail-field.col-explorer-provenance-field { display: none; }
 .col-explorer-detail-field dt { font-size: 0.75rem; font-weight: 600; color: var(--fg-muted); }
 .col-explorer-detail-field dd { margin: 0; font-size: 0.8125rem; color: var(--fg); word-break: break-word; }
 .col-explorer-detail-body {

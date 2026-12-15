@@ -35,7 +35,7 @@ export {
   type IcsClock, type IcsZone, type IcsContentLine,
 } from './ics.js';
 import { round, clamp, to_number, math, decimal_math, weighted_score } from './numeric.js';
-import { date_diff, date_format, date_add, date_parse, is_past, is_future, date_period, to_recent_date, event_when } from './date.js';
+import { date_diff, date_format, date_add, date_align, date_parse, is_past, is_future, date_period, to_recent_date, event_when } from './date.js';
 import { date_from_text } from './time-phrase.js';
 import { compare, coalesce, switch_, all, any, count, default_, defaults_, not_, ternary, pluralize } from './logic.js';
 import { hash_replace, hash_restore, redact } from './privacy.js';
@@ -61,6 +61,7 @@ export type { TransformFn, TransformContext, EnrichmentRowSnapshot } from './typ
 export type { ReduceOp, MathOp, DateUnit, SortDirection, SortField, TableColumn,
   ChecklistItem, SummaryField } from './types.js';
 export { evaluateOp, getField } from './evaluate.js';
+export { GROUP_BY_AGGREGATE_OPERATORS } from './collection.js';
 export { checklistUnknownWhenMissing } from './display.js';
 export {
   TRANSFORM_SCHEMAS,
@@ -178,7 +179,7 @@ export const TRANSFORMS: ReadonlyMap<string, TransformFn> = new Map([
   // Numeric
   ['round', round], ['clamp', clamp], ['to_number', to_number], ['math', math], ['decimal_math', decimal_math], ['weighted_score', weighted_score],
   // Date
-  ['date_diff', date_diff], ['date_format', date_format], ['date_add', date_add],
+  ['date_diff', date_diff], ['date_format', date_format], ['date_add', date_add], ['date_align', date_align],
   ['date_parse', date_parse], ['is_past', is_past], ['is_future', is_future], ['date_period', date_period],
   ['to_recent_date', to_recent_date], ['event_when', event_when], ['date_from_text', date_from_text],
   // Logic

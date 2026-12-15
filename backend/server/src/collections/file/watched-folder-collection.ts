@@ -48,6 +48,7 @@ import { changedHotFields, createCollectionEmitter } from '../events.js';
 import { createCollectionRetention } from '../retention.js';
 import { createCollectionTable, INLINE_CUTOFF_BYTES, type CollectionTable } from '../table.js';
 import type { Collection, CollectionPruneResult, CollectionSyncAdapter } from '../types.js';
+import type { IndexedFolderFile } from './folder-path.js';
 import type { FileAdapterEvent, FileMutationCapable } from './adapter-registry.js';
 
 /** The largest text file whose text is kept for search: the table's inline
@@ -173,7 +174,8 @@ export interface WatchedFolderCollection extends Collection {
   /** Tells a watched folder from the received files, the other `file` collection. */
   readonly watchedFolder: true;
   /** One adapter event. Events are applied one at a time, in arrival order. */
-  ingest(event: FileAdapterEvent): Promise<WatchedFileIngest>;
+  ingest(event: FileAdapterEvent, active?: () => boolean, refresh?: boolean): Promise<WatchedFileIngest>;
+  indexedFiles(): IndexedFolderFile[];
   /** The adapter is about to walk the folder: remember what is stored. */
   beginWalk(): void;
   /** The walk is over. `complete`: it read every directory. Only then is a
@@ -291,7 +293,8 @@ export const createWatchedFolderCollection = (
     return removed ? { outcome: 'removed' } : file;
   };
 
-  const apply = async (event: FileAdapterEvent): Promise<WatchedFileIngest> => {
+  const apply = async (event: FileAdapterEvent, active: () => boolean, refresh: boolean): Promise<WatchedFileIngest> => {
+    if (!active()) return { outcome: 'outside' };
     const rootAbs = resolve(opts.root());
     const absPath = resolve(event.path);
     const rel = relative(rootAbs, absPath);
@@ -305,11 +308,12 @@ export const createWatchedFolderCollection = (
     try {
       info = await stat(absPath);
     } catch (err) {
+      if (!active()) return { outcome: 'outside' };
       // Gone between the watcher's look and ours: that is a removal.
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return removeRecord(recordId);
       return failed(absPath, err);
     }
-    if (!info.isFile()) return { outcome: 'outside' };
+    if (!active() || !info.isFile()) return { outcome: 'outside' };
     try {
       const mime_type = sniffMimeType(absPath);
       const mtime = Math.floor(info.mtimeMs);
@@ -317,7 +321,7 @@ export const createWatchedFolderCollection = (
       // Unchanged since it was stored: nothing to read and nothing to write. A
       // restart's walk meets every stored file, so this is what keeps a large
       // folder's restart cheap.
-      if (prev && prev.hot_fields.mtime === mtime && prev.hot_fields.size === info.size) {
+      if (!refresh && prev && prev.hot_fields.mtime === mtime && prev.hot_fields.size === info.size) {
         return { outcome: 'stored', mtime };
       }
       let body_inline: string | undefined;
@@ -329,6 +333,7 @@ export const createWatchedFolderCollection = (
           if (growth <= 0 || gate.canWrite(growth).ok) body_inline = text;
         }
       }
+      if (!active()) return { outcome: 'outside' };
       const record: CollectionRecord = {
         record_id: recordId,
         received_at: prev?.received_at ?? nowOf(),
@@ -398,7 +403,11 @@ export const createWatchedFolderCollection = (
     health,
     runRetention: async (): Promise<CollectionPruneResult> => retention.run(),
     async close() {},
-    ingest: (event) => serial(() => apply(event)),
+    ingest: (event, active = () => true, refresh = false) => serial(() => apply(event, active, refresh)),
+    indexedFiles: () => db.prepare(
+      'SELECT source_id AS path, json_extract(hot_fields, \'$.size\') AS size, modified_at AS mtime'
+      + ' FROM ' + quoteSqliteIdent(table.tableName) + ' ORDER BY source_id',
+    ).all() as IndexedFolderFile[],
     beginWalk() {
       walking = true;
       walked.clear();

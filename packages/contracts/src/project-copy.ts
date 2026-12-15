@@ -1,5 +1,6 @@
 import { isDateOnlyDue, localDayAsDateOnly, timedDueMs } from './due-day.js';
 import { zonedWallClockToEpochMs, zoneOffsetMsAt } from './zoned-wall-clock.js';
+import type { Task } from './work-entities.js';
 
 export interface ProjectCopySourceRequest {
   project_id: string;
@@ -26,6 +27,22 @@ export interface ProjectCopyRequest {
 export interface ProjectCopyResult {
   project_id: string;
   task_count: number;
+}
+
+export type ProjectCopyExportRequest = Pick<ProjectCopyRequest,
+  'project_id' | 'revision' | 'title' | 'include_descriptions' | 'tasks'>;
+
+export interface ProjectCopySnapshot {
+  title: string;
+  description?: string;
+  target_completion_at?: number;
+  /** IDs here identify tasks within this copy. The destination assigns its own IDs. */
+  tasks: Array<Pick<Task, 'id' | 'title' | 'body' | 'due_at' | 'priority' | 'blocks_task_ids'>>;
+}
+
+export interface ProjectCopyImportRequest {
+  request_id: string;
+  copy: ProjectCopySnapshot;
 }
 
 /** The new target is a date-only due. Preserve the old task's local time of

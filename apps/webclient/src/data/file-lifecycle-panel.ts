@@ -1,5 +1,5 @@
 import type { FileLifecycleMutation, FileLifecyclePreview, FileOlderVersionScope, FileVersionUpdateTarget } from '@recued/contracts';
-import { serializeChatAnswerAddress, serializeChatSessionAddress } from '../shell/route.js';
+import { serializeChatAnswerAddress, serializeChatSessionAddress, serializeShellRoute } from '../shell/route.js';
 
 export interface FileLifecyclePanelState {
   fileId: string;
@@ -17,7 +17,8 @@ export interface FileLifecyclePanelState {
 const escape = (value: string): string => value.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 
 export const renderFileLifecyclePanel = (state: FileLifecyclePanelState, actionAttr: string, canRename = false, caps?: {
-  upload: boolean; restore: boolean; preview: boolean; download: boolean;
+  upload: boolean; restore: boolean; preview: boolean; download: boolean; downloadLinks?: boolean; compareVersions?: boolean;
+  requestVersion?: boolean; checkOriginal?: boolean;
 }): string => {
   const p = state.preview;
   const history = p?.version_history;
@@ -26,6 +27,8 @@ export const renderFileLifecyclePanel = (state: FileLifecyclePanelState, actionA
   const button = (action: string, label: string, unavailable = false, versionId?: string): string =>
     `<button type="button" class="data-button" ${actionAttr}="${action}"${versionId ? ` data-file-version-id="${escape(versionId)}"` : ''}${disabled}${unavailable && !state.busy ? ' disabled' : ''}>${label}</button>`;
   const showVersions = history && !state.rename && !state.confirmDelete && !state.versionDelete && !p?.deleted;
+  const requestVersion = caps?.requestVersion && p?.can_request_version;
+  const checkOriginal = caps?.checkOriginal && p?.can_check_original;
   const uploading = state.operation === 'upload-version';
   const picking = state.updateMode === 'add_version' || state.updateMode === 'replace_current';
   const progress = state.progress;
@@ -37,9 +40,11 @@ export const renderFileLifecyclePanel = (state: FileLifecyclePanelState, actionA
     ? button('file-update-open', 'Update file')
     : `<div class="data-file-version-update" role="group" aria-label="Update file">
       ${state.updateMode === 'choose' ? `<p>Choose what happens to the current copy.</p>
-        ${button('file-update-add', 'Add new version')} ${button('file-update-replace', 'Replace current')}` : `
+        ${caps?.upload ? `${button('file-update-add', 'Add new version')} ${button('file-update-replace', 'Replace current')}` : ''}
+        ${requestVersion ? button('file-update-request-version', 'Request a new version') : ''}
+        ${checkOriginal ? button('file-update-check-original', 'Check original') : ''}` : `
         <p>${state.updateMode === 'add_version' ? 'The current copy will move into version history.'
-          : 'The upload will replace the current library copy. Existing Chat attachments keep their exact copies.'}</p>
+          : 'The upload will replace the current library copy. Chat attachments keep their exact copies. Versions shared in an active file set stay in version history.'}</p>
         ${uploading ? `<p role="status">${progress && progress.sent < progress.total
           ? `Uploading ${Math.floor(progress.sent / progress.total * 100)}%` : 'Saving file…'}</p>`
           : picking ? `<label>Choose file to upload <input class="data-input" type="file" ${actionAttr}="file-update-input" /></label>` : ''}`}
@@ -48,14 +53,16 @@ export const renderFileLifecyclePanel = (state: FileLifecyclePanelState, actionA
         : button('file-update-cancel', 'Cancel update')}
     </div>`;
   const versions = showVersions && history ? `<div class="data-file-versions">
-    ${caps?.upload ? uploadControls : ''}
+    ${caps?.upload || requestVersion || checkOriginal ? uploadControls : ''}
     ${!state.updateMode ? `<button type="button" class="data-button" ${actionAttr}="file-version-history" aria-expanded="${state.historyOpen === true}"${disabled}>Version history</button>` : ''}
+    ${caps?.downloadLinks && !state.updateMode ? button('file-download-links', 'Download links') : ''}
     ${state.historyOpen && !state.updateMode ? `<div role="region" aria-label="Version history">
       <p>Current · ${escape(history.current.filename)}</p>
+      ${caps?.compareVersions && history.older.some(version => version.content_hash) ? button('file-compare-versions', 'Compare versions') : ''}
       ${history.older.length ? `<ul>${history.older.map(version => {
         const date = new Date(version.saved_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
         return `<li><details data-file-version-details="${escape(version.file_id)}">
-          <summary>${escape(version.filename)} · ${escape(date)}${version.can_restore ? '' : ' · Retained by Chat'}</summary>
+          <summary>${escape(version.filename)} · ${escape(date)}${version.can_restore ? '' : ' · Retained for reference'}</summary>
           ${caps?.preview ? button('file-version-preview', 'Preview', false, version.file_id) : ''}
           ${caps?.download ? button('file-version-download', 'Download', false, version.file_id) : ''}
           ${caps?.restore && version.can_restore ? button('file-version-restore', 'Restore this version', false, version.file_id) : ''}
@@ -73,8 +80,22 @@ export const renderFileLifecyclePanel = (state: FileLifecyclePanelState, actionA
         ? serializeChatAnswerAddress({ sessionId: u.session_id, messageId: u.message_id })
         : serializeChatSessionAddress({ sessionId: u.session_id }))}">${u.message_id ? 'Open message' : 'Open conversation'}</a>${u.turn_id ? ` · ${escape(u.state)}` : ''}</li>`).join('')}</ul>` : ''}
       ${impact.usages_truncated ? '<p>Showing the first 100 uses. The counts and deletion include every use.</p>' : ''}
-      ${impact.held_by?.length ? `<p>Also used outside your conversations. Deleting the file leaves each without it:</p>
-      <ul data-file-held-by>${impact.held_by.map(held => `<li>${escape(held.label)}</li>`).join('')}</ul>` : ''}
+      ${impact.held_by?.length ? `<p>${versionDelete ? 'These notes use the selected versions.' : 'Also used outside your conversations. Deleting the file leaves each without it:'}</p>
+      <ul data-file-held-by aria-label="Where used">${impact.held_by.map(held => `<li>${held.note_id
+        ? `<a href="${escape(serializeShellRoute('data', 'note', held.note_id))}">${escape(held.label)}</a>`
+        : escape(held.label)}</li>`).join('')}</ul>` : ''}
+      ${impact.retained_as_evidence && (state.confirmDelete || versionDelete)
+        ? '<p>Permanent deletion makes citations to these versions unavailable in Yours.</p>' : ''}
+      ${impact.retained_for_mail && (state.confirmDelete || versionDelete)
+        ? '<p>Drafts that use these versions will need a replacement attachment.</p>' : ''}
+      ${impact.project_attachment_count && (state.confirmDelete || versionDelete)
+        ? `<p>Permanent deletion makes ${impact.project_attachment_count} project attachment${impact.project_attachment_count === 1 ? '' : 's'} unavailable.</p>` : ''}
+      ${impact.note_attachment_count && (state.confirmDelete || versionDelete)
+        ? `<p>Permanent deletion makes ${impact.note_attachment_count} note attachment${impact.note_attachment_count === 1 ? '' : 's'} unavailable.</p>` : ''}
+      ${impact.task_completion_attachment_count && (state.confirmDelete || versionDelete)
+        ? `<p>Permanent deletion makes the file unavailable in ${impact.task_completion_attachment_count} task completion${impact.task_completion_attachment_count === 1 ? '' : 's'}.</p>` : ''}
+      ${impact.document_checklist_attachment_count && (state.confirmDelete || versionDelete)
+        ? `<p>Permanent deletion makes the file unavailable in ${impact.document_checklist_attachment_count} checklist item${impact.document_checklist_attachment_count === 1 ? '' : 's'}.</p>` : ''}
       ${impact.in_use ? '<p role="status">File currently in use. Permanent deletion is available after the active operation finishes.</p>' : ''}` : '<p role="status">Checking impact for the selected versions…</p>'}
       ${state.rename ? `<div data-file-rename>
         <p>Current name: ${escape(p.filename)}</p>

@@ -1,4 +1,4 @@
-import { assetConditionHolds, validateAssetRule, type Asset, type AssetRule } from '@recued/contracts';
+import { assetConditionHolds, assetOdometerUnit, assetOdometerValue, validateAssetRule, type Asset, type AssetOdometerUnit, type AssetRule } from '@recued/contracts';
 
 export const parseReminderOffsets = (value: string): AssetRule['schedule']['before'] => value.trim() ? value.split(',').map(part => {
   const match = /^\s*(\d+)\s+(days?|weeks?|months?)\s*$/u.exec(part);
@@ -13,7 +13,9 @@ export const assetRuleWhenWords = (when: AssetRule['when']): string => {
   const field = when.field.replaceAll('_', ' ');
   switch (when.kind) {
     case 'expiry': return when.offset ? `${ruleOffsetWords(when.offset)} before “${field}”` : `On the date in “${field}”`;
-    case 'interval': return `Every ${ruleOffsetWords(when.every)} after ${field}`;
+    case 'interval': return when.mileage
+      ? `Every ${ruleOffsetWords(when.every)} or ${when.mileage.every} ${when.mileage.unit}, whichever comes first`
+      : `Every ${ruleOffsetWords(when.every)} after ${field}`;
     case 'objective': return `As ${field} ${when.direction === 'rising' ? 'rises' : 'falls'} toward ${when.target} ${when.unit}`;
     case 'condition': return `When ${field} is ${when.certainty === 'confirmed' ? 'confirmed' : 'possibly'} present`;
   }
@@ -71,6 +73,48 @@ export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: A
   const interval = group(trigger, 'Service interval', 'interval'); interval.className = 'yours-rule-amounts';
   const every = amount(interval, 'Interval amount', 'every', when?.kind === 'interval' ? String(when.every.amount) : '12', 1);
   const everyUnit = select(interval, 'Interval unit', 'unit', units, when?.kind === 'interval' ? when.every.unit : 'months');
+  const mileageBox = node('fieldset', trigger);
+  const mileage = when?.kind === 'interval' ? when.mileage : undefined;
+  const useMileage = check(mileageBox, 'Also due by mileage', 'use-mileage', !!mileage);
+  const mileageDetails = node('fieldset', mileageBox);
+  mileageDetails.className = 'yours-rule-amounts';
+  const mileageEvery = amount(mileageDetails, 'Mileage interval', 'mileage-every', mileage ? String(mileage.every) : '', 0, false, true);
+  const mileageUnit = select(mileageDetails, 'Mileage unit', 'mileage-unit', [
+    ['mi', 'Miles'], ['km', 'Kilometers'],
+  ], mileage?.unit ?? assetOdometerUnit(asset.readings.odometer?.unit) ?? 'mi');
+  const lastServiceOn = asset.dates.last_serviced_on;
+  const baseline = amount(mileageDetails, 'Odometer at last service', 'last-service-odometer',
+    mileage?.last_service && mileage.last_service.on === lastServiceOn ? String(mileage.last_service.value) : '', 0, true, true);
+  const baselineHint = node('p', mileageDetails, lastServiceOn
+    ? 'Use the reading taken on the last service date.'
+    : 'Log a service visit to set the service date and starting odometer.');
+  baselineHint.className = 'yours-muted';
+  const updateMileage = () => {
+    const active = !options.classPreset && !options.proposal && asset.class_id === 'vehicle'
+      && kind.value === 'interval' && fact.value === 'last_serviced_on';
+    mileageBox.hidden = !active;
+    mileageBox.disabled = !active;
+    mileageDetails.hidden = !useMileage.checked;
+    mileageDetails.disabled = !useMileage.checked;
+    baseline.disabled = !lastServiceOn;
+  };
+  useMileage.addEventListener('change', updateMileage);
+  let displayedMileageUnit = mileageUnit.value;
+  mileageUnit.addEventListener('change', () => {
+    for (const input of [mileageEvery, baseline]) {
+      if (!input.value.trim()) continue;
+      const converted = assetOdometerValue({ value: Number(input.value), unit: displayedMileageUnit }, mileageUnit.value as AssetOdometerUnit);
+      if (converted !== undefined) input.value = String(converted);
+    }
+    displayedMileageUnit = mileageUnit.value;
+  });
+  const intervalWhen = (): Extract<AssetRule['when'], { kind: 'interval' }> => ({
+    kind: 'interval', field: fact.value, every: { amount: Number(every.value), unit: everyUnit.value as 'days' | 'weeks' | 'months' },
+    ...(!mileageBox.hidden && useMileage.checked ? { mileage: {
+      every: Number(mileageEvery.value), unit: mileageUnit.value as AssetOdometerUnit,
+      ...(lastServiceOn && baseline.value.trim() ? { last_service: { on: lastServiceOn, value: Number(baseline.value) } } : {}),
+    } } : {}),
+  });
   const objective = group(trigger, 'Reading target', 'objective'); objective.className = 'yours-rule-amounts';
   const target = input(objective, 'Target', 'target', when?.kind === 'objective' ? String(when.target) : '', 'number'); target.step = 'any'; target.required = true;
   const readingUnit = input(objective, 'Reading unit', 'reading-unit', when?.kind === 'objective' ? when.unit : ''); readingUnit.required = true; readingUnit.maxLength = 80;
@@ -188,8 +232,9 @@ export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: A
       const unavailable = node('option', fact, `${readable(selected)} · No longer on this asset`); unavailable.value = ''; unavailable.disabled = true; fact.value = '';
     }
     updateFactHint();
+    updateMileage();
   };
-  fact.addEventListener('change', () => { savedFields.set(category(kind.value), fact.value); updateFactHint(); });
+  fact.addEventListener('change', () => { savedFields.set(category(kind.value), fact.value); updateFactHint(); updateMileage(); });
   reaction.addEventListener('change', updateState);
   kind.addEventListener('change', updateKind); updateKind();
   if (scheduleRule) {
@@ -202,7 +247,8 @@ export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: A
     if (fact.value) {
       if (kind.value === 'objective' && target.value && readingUnit.value) trigger = assetRuleWhenWords({ kind: 'objective', field: fact.value, target: Number(target.value), unit: readingUnit.value,
         direction: direction.value as 'rising' | 'falling', mode: mode.value as 'usage' | 'condition', lead_days: Number(leadDays.value) });
-      else if (kind.value === 'interval' && every.value) trigger = assetRuleWhenWords({ kind: 'interval', field: fact.value, every: { amount: Number(every.value), unit: everyUnit.value as 'days' | 'weeks' | 'months' } });
+      else if (kind.value === 'interval' && every.value) trigger = !mileageBox.hidden && useMileage.checked && !mileageEvery.value
+        ? 'Enter a mileage interval' : assetRuleWhenWords(intervalWhen());
       else if (kind.value === 'condition') trigger = assetRuleWhenWords({ kind: 'condition', field: fact.value, certainty: certainty.value as 'confirmed' | 'conditional' });
       else if (kind.value === 'expiry') trigger = assetRuleWhenWords({ kind: 'expiry', field: fact.value, ...(offset.value ? { offset: { amount: Number(offset.value), unit: offsetUnit.value as 'days' | 'weeks' | 'months' } } : {}) });
     }
@@ -214,7 +260,7 @@ export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: A
   host.addEventListener('input', updatePreview); host.addEventListener('change', updatePreview); updatePreview();
   return { read(): AssetRule {
     if (!scheduleRule && (!fact.value || !Object.hasOwn(asset[category(kind.value)], fact.value))) throw new Error('Choose an existing asset fact for this rule.');
-    const ruleWhen: AssetRule['when'] = kind.value === 'interval' ? { kind: 'interval', field: fact.value, every: { amount: Number(every.value), unit: everyUnit.value as 'days' | 'weeks' | 'months' } }
+    const ruleWhen: AssetRule['when'] = kind.value === 'interval' ? intervalWhen()
       : kind.value === 'objective' ? { kind: 'objective', field: fact.value, target: Number(target.value), unit: readingUnit.value, direction: direction.value as 'rising' | 'falling',
         mode: mode.value as 'usage' | 'condition', lead_days: Number(leadDays.value), ...(leadValue.value.trim() ? { lead_value: Number(leadValue.value) } : {}),
         ...(mode.value === 'usage' && usageEvery.value.trim() ? { every: Number(usageEvery.value) } : {}) }

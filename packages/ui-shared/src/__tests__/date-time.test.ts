@@ -41,6 +41,14 @@ describe('formatClientDateTime', () => {
       includeTimeZone: false,
     })).toBe(quietExpected);
     expect(formatClientDateTime(null, { emptyText: 'Never' })).toBe('Never');
+    // D-410 part 5c, step 4c — a booking's time names its weekday; nothing else does unless it asks.
+    const withWeekday = formatClientDateTime(instant, { ...options, includeSeconds: false, includeTimeZone: false, includeWeekday: true });
+    expect(withWeekday).toBe(new Intl.DateTimeFormat('en-US', {
+      year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', weekday: 'short',
+      timeZone: 'America/Los_Angeles',
+    }).format(new Date(instant)));
+    expect(withWeekday).toContain('Sat');
+    expect(formatClientDateTime(instant, { ...options, includeSeconds: false, includeTimeZone: false })).not.toContain('Sat');
     expect(formatClientDateTime('not-a-date', { invalidText: 'Unknown' })).toBe('Unknown');
   });
 });

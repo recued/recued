@@ -9,7 +9,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { ServerSchedule } from '@recued/contracts';
-import { MISSED_RUNS_ACTION_ATTR } from '@recued/ui-shared';
+import { formatClientDateTime, MISSED_RUNS_ACTION_ATTR } from '@recued/ui-shared';
 import {
   AUTOMATION_ROUTE_STATUS_FILTER_ATTR,
   bootstrapAutomationRoute,
@@ -168,16 +168,17 @@ describe('D-266 — the schedule ROW, not just the card', () => {
     // `next_run_at` in the past IS the missed slot. Rendering it under
     // the word "next" reads as healthy, which is the one thing an
     // overdue row must not do.
+    const missed = NOW - 29 * 60_000;
     const rig = mountRoute({
       schedulesListCaller: async () => ({
-        schedules: [schedule({ next_run_at: NOW - 29 * 60_000 })],
+        schedules: [schedule({ next_run_at: missed })],
       }),
       schedulesMissedCaller: async () => emptyReport(),
     });
     await rig.route.whenLoaded();
-    expect(rig.host.innerHTML).toContain('29 min late');
-    expect(rig.host.innerHTML).toContain('due ');
-    expect(rig.host.innerHTML).not.toMatch(/next [A-Z0-9]/);
+    const slot = formatClientDateTime(missed, { includeSeconds: false });
+    expect(rig.host.innerHTML).toContain(`Due ${slot} · 29 min late`);
+    expect(rig.host.innerHTML).not.toContain(`Next run ${slot}`);
   });
 
   it('a PAUSED schedule is not called late', async () => {

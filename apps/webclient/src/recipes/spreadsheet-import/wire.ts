@@ -55,6 +55,7 @@ import {
   SHEET_IMPORT_DELIMITER_ATTR,
   SHEET_IMPORT_DROP_ATTR,
   SHEET_IMPORT_FILE_ATTR,
+  SHEET_IMPORT_FORMATS_ATTR,
   SHEET_IMPORT_ID_PREFIX,
   SHEET_IMPORT_PREVIEW_ID,
   SHEET_IMPORT_PROGRESS_ATTR,
@@ -220,9 +221,17 @@ export const wireSheetImport = (opts: WireSheetImportOptions): SheetImportHandle
 
   const overlay = doc.createElement('div');
   overlay.className = 'sheet-import-overlay-root';
+  let paintedStep: SheetImportState['step'] | null = null;
   let paintedPreview: ServerExecuteResponse | null = null;
 
-  type FocusIdentity = { kind: 'action' | 'column' | 'id'; value: string };
+  const firstFormatField = () => overlay.querySelector?.<HTMLElement>(
+    `[${SHEET_IMPORT_FORMATS_ATTR}]:not([hidden]) :is(input:not([type="hidden"]), select, textarea)`,
+  );
+  type FocusIdentity = {
+    kind: 'action' | 'column' | 'id';
+    value: string;
+    selection?: { start: number; end: number; direction: HTMLInputElement['selectionDirection'] };
+  };
   const captureFocus = (): FocusIdentity | null => {
     const active = (doc as Document & { activeElement?: HTMLElement | null }).activeElement;
     if (active == null) return null;
@@ -233,19 +242,32 @@ export const wireSheetImport = (opts: WireSheetImportOptions): SheetImportHandle
     const column = active.getAttribute?.(SHEET_IMPORT_COLUMN_ATTR);
     if (column) return { kind: 'column', value: column };
     const id = active.getAttribute?.('id');
-    return id ? { kind: 'id', value: id } : null;
+    if (!id) return null;
+    const field = active as HTMLInputElement;
+    const { selectionStart: start, selectionEnd: end, selectionDirection: direction } = field;
+    return {
+      kind: 'id', value: id,
+      ...(typeof start === 'number' && typeof end === 'number' ? { selection: { start, end, direction } } : {}),
+    };
   };
-  const restoreFocus = (identity: FocusIdentity | null): void => {
-    if (identity === null || typeof overlay.querySelector !== 'function') return;
+  const restoreFocus = (identity: FocusIdentity | null): HTMLElement | null => {
+    if (identity === null || typeof overlay.querySelector !== 'function') return null;
     const attr = identity.kind === 'action' ? SHEET_IMPORT_ACTION_ATTR
       : identity.kind === 'column' ? SHEET_IMPORT_COLUMN_ATTR : 'id';
     const all = Array.from(overlay.querySelectorAll(`[${attr}]`) ?? []) as HTMLElement[];
     const target = all.find((el) => el.getAttribute(attr) === identity.value)
+      ?? (identity.kind === 'action' && identity.value === 'more' ? firstFormatField() : null)
       // Check can become Import, and an invalidated preview can disappear.
       ?? (identity.kind === 'action' || (identity.kind === 'id' && identity.value === SHEET_IMPORT_PREVIEW_ID)
         ? overlay.querySelector('.sheet-import-button--primary') as HTMLElement | null
         : null);
     target?.focus?.({ preventScroll: true });
+    const field = target as HTMLInputElement | null;
+    if (identity.selection && typeof field?.selectionStart === 'number') {
+      const { start, end, direction } = identity.selection;
+      field.setSelectionRange(start, end, direction ?? undefined);
+    }
+    return target;
   };
 
   const mountPickers = (): void => {
@@ -279,20 +301,40 @@ export const wireSheetImport = (opts: WireSheetImportOptions): SheetImportHandle
 
   const paint = (focus: FocusIdentity | null = captureFocus()): void => {
     if (destroyed) return;
+    const mapping = state.step === 'columns' && paintedStep === 'columns';
     const preview = state.step === 'check' && canImport(state) ? state.checkResult : null;
-    const scroll = preview !== null && preview === paintedPreview
-      ? overlay.querySelector?.<HTMLElement>('.sheet-import-body')?.scrollTop ?? 0
-      : 0;
+    const priorPanel = mapping ? overlay.querySelector?.<HTMLElement>('.sheet-import-panel') : null;
+    const priorBody = mapping || preview !== null && preview === paintedPreview
+      ? overlay.querySelector?.<HTMLElement>('.sheet-import-body') : null;
+    const panelTop = priorPanel?.scrollTop ?? 0;
+    const bodyTop = priorBody?.scrollTop ?? 0;
+    const active = doc.activeElement;
+    // Mapping scrolls in the body on desktop and in the panel on touch.
+    // Keep a visible control in view when its row grows or shrinks.
+    let revealFocus = false;
+    if (priorPanel && priorBody?.contains(active) && active) {
+      const panelBox = priorPanel.getBoundingClientRect();
+      const bodyBox = priorBody.getBoundingClientRect();
+      const activeBox = active.getBoundingClientRect();
+      revealFocus = activeBox.bottom > Math.max(panelBox.top, bodyBox.top)
+        && activeBox.top < Math.min(panelBox.bottom, bodyBox.bottom);
+    }
     for (const picker of pickers) picker.destroy();
     pickers = [];
     overlay.innerHTML = renderSheetImport(state, ctx);
+    paintedStep = state.step;
     paintedPreview = preview;
-    if (scroll !== 0) {
+    if (panelTop !== 0) {
+      const panel = overlay.querySelector?.<HTMLElement>('.sheet-import-panel');
+      if (panel) panel.scrollTop = panelTop;
+    }
+    if (bodyTop !== 0) {
       const body = overlay.querySelector?.<HTMLElement>('.sheet-import-body');
-      if (body) body.scrollTop = scroll;
+      if (body) body.scrollTop = bodyTop;
     }
     mountPickers();
-    restoreFocus(focus);
+    const target = restoreFocus(focus);
+    if (revealFocus) target?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   };
 
   /** Move the upload bar without repainting — see `SHEET_IMPORT_PROGRESS_ATTR`. */
@@ -478,7 +520,12 @@ export const wireSheetImport = (opts: WireSheetImportOptions): SheetImportHandle
 
     toggleMore() {
       // Not an edit: nothing that would run changes, so a shown check stands.
-      set({ moreOpen: !state.moreOpen });
+      const moreOpen = !state.moreOpen;
+      set({ moreOpen });
+      if (moreOpen && state.step === 'columns') {
+        const first = firstFormatField();
+        (first?.closest('.var-row') ?? first)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
     },
 
     next() {

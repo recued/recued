@@ -14,6 +14,7 @@ import {
   LEDGER_RETENTION_BATCHES_PER_TICK,
 } from '../composition/bin/wire-retention-pruners.js';
 import { HELD_WRITE_EXPIRED_MESSAGE } from '../chat-held-writes.js';
+import { createGatedActionStore, type GatedActionRecord } from '../gated-action-store.js';
 
 type RegisteredInterval = {
   name: string;
@@ -423,6 +424,108 @@ describe('composeRetentionPruners D-337 slice R — a held recipe run that expir
     const { chatRunSettledSink, retired } = await expireOne(undefined);
     expect(retired().commit_status).toBe('failed');
     expect(chatRunSettledSink).not.toHaveBeenCalled();
+  });
+});
+
+describe('composeRetentionPruners D-410 ruling 23, step 23a — an expired approval ends its knot', () => {
+  // A held run whose approval expired was retired `failed` and published nothing: a workflow listening for its failure
+  // never heard. Its outcome is now published, with why, and the knot keeps its exit, whether or not a chat is there.
+  const NOW = 4_000_000_000;
+  const exits = () => ({ forChain: vi.fn(() => []), recordExit: vi.fn() });
+
+  it('a held run: its run-outcome event, `failed` because nobody answered, and its exit', async () => {
+    const cp: Checkpoint = {
+      checkpoint_id: 'cp-recipe', run_id: 'run-recipe', recipe_id: 'kitchen/remove-event',
+      gated_step_id: 'remove', step_state: {}, created_at: 1,
+    };
+    let deleted = false;
+    let current = { ...buildAuditEntry({
+      recipe_id: 'kitchen/remove-event', recipe_hash: 'hash', commit_status: 'awaiting_approval',
+      duration_ms: 1, errors: [], config_snapshot: {}, trigger_url: null, trigger_source: 'manual',
+      instance_id: 'server', run_id: 'run-recipe', now: 1, checkpoint_id: 'cp-recipe',
+    }), dish_id: 'dsh_rm' };
+    const runDecisions = exits();
+    const emit = vi.fn();
+    const workflowStates = { knotEnded: vi.fn(async () => undefined), sweep: vi.fn(async () => 0) };
+    const registrations = composeWithDeps({
+      checkpointStore: {
+        list: vi.fn(async () => [cp]),
+        get: vi.fn(async () => deleted ? null : cp),
+        delete: vi.fn(async () => { deleted = true; }),
+      },
+      auditLog: {
+        get: vi.fn(async () => current),
+        append: vi.fn(async (entry) => { current = entry; }),
+        logActivity: vi.fn(async () => undefined),
+      },
+      runDecisions,
+      warehouseBus: { emit },
+      // D-410 ruling 23, step 23b — the run is a knot of a bill's workflow, which its outcome names.
+      workflows: { knotOf: vi.fn((chain_id: string) => (chain_id === 'run-recipe'
+        ? { chain_id, workflow_id: 'wf_bill', branch_id: 'run-first', at: 1 } : undefined)) },
+      // D-410 ruling 23, step 23c — and its knot ends, nobody having answered.
+      workflowStates,
+      runtimeConfig: { get: vi.fn(() => 30) },
+      now: () => NOW,
+    });
+    await registrations.find((r) => r.name === 'checkpoint-stale-prune')!.tick();
+    expect(deleted).toBe(true);
+    expect(current.commit_status).toBe('failed');
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit.mock.calls[0]![0]).toMatchObject({ platform: 'run', slug: 'kitchen/remove-event', entity_type: 'dsh_rm',
+      event_kind: 'failed', record_id: 'run-recipe', record: { outcome: 'failed', reason: 'nobody_answered',
+        workflow_id: 'wf_bill', branch_id: 'run-first' } });
+    expect(runDecisions.recordExit).toHaveBeenCalledWith({ chain_id: 'run-recipe', kind: 'run', reason: 'nobody_answered',
+      recipe_id: 'kitchen/remove-event', dish_id: 'dsh_rm' });
+    expect(workflowStates.knotEnded).toHaveBeenCalledWith('run-recipe', 'nobody_answered');
+  });
+
+  it('step 23c: the workflows not ended are checked hourly, never while the server is paused', async () => {
+    const sweep = vi.fn(async () => 3);
+    let paused = false;
+    const registrations = composeWithDeps({ workflowStates: { knotEnded: vi.fn(), sweep }, isPaused: () => paused });
+    const tick = registrations.find((r) => r.name === 'workflow-states')!;
+    expect(tick).toMatchObject({ intervalMs: 3_600_000 });
+    await tick.tick();
+    expect(sweep).toHaveBeenCalledTimes(1);
+    paused = true;
+    await tick.tick();
+    expect(sweep).toHaveBeenCalledTimes(1);
+    // A sweep that throws is the next pass's to retry.
+    paused = false;
+    sweep.mockRejectedValueOnce(new Error('disk I/O error'));
+    await expect(tick.tick()).resolves.toBeUndefined();
+    expect(composeWithDeps().some((r) => r.name === 'workflow-states')).toBe(false);
+  });
+
+  it('a held call: its exit, nobody having answered, and the conversation it came from', async () => {
+    const raw: Checkpoint = {
+      checkpoint_id: 'cp-raw', run_id: 'run-raw', step_state: {}, created_at: NOW - 40 * 86_400_000,
+      raw_op: {
+        op_id: 'seller.mail.send', catalog_slug: 'mail', operation: 'send', connection_name: 'work-mail',
+        op_args: { to: 'team@example.test' }, risk_tier: 'write',
+        execution_source: { channel: 'chat', actor: 'user_self', chat_session_id: 's1', user_id: 'owner' },
+      },
+    } as Checkpoint;
+    let deleted = false;
+    const runDecisions = exits();
+    const registrations = composeWithDeps({
+      checkpointStore: {
+        list: vi.fn(async () => [raw]),
+        get: vi.fn(async () => deleted ? null : raw),
+        delete: vi.fn(async () => { deleted = true; }),
+      },
+      auditLog: { get: vi.fn(async () => null), append: vi.fn(async () => undefined), logActivity: vi.fn(async () => undefined) },
+      gatedActionStore: createGatedActionStore(createInMemoryCollection<GatedActionRecord>(),
+        { newActionRef: () => 'action-raw', now: () => NOW }),
+      runDecisions,
+      runtimeConfig: { get: vi.fn(() => 30) },
+      now: () => NOW,
+    });
+    await registrations.find((r) => r.name === 'checkpoint-stale-prune')!.tick();
+    expect(deleted).toBe(true);
+    expect(runDecisions.recordExit).toHaveBeenCalledWith({ chain_id: 'run-raw', kind: 'call', reason: 'nobody_answered',
+      conversation: { channel: 'chat', session_id: 's1' } });
   });
 });
 

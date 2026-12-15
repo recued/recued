@@ -23,10 +23,13 @@
  *  switched off for the owner is a switch, and the run dialog turns it on in one click
  *  (`ProgramSwitchSet`). The result panel still links to the pack. */
 
-import type { RunBrowserNeed, RunNeed, RunProgramNeed, RunSwitchNeed, ServerExecuteResponse } from '@recued/contracts';
+import type {
+  RunBrowserNeed, RunNeed, RunProgramNeed, RunRecordNeed, RunSwitchNeed, ServerExecuteResponse,
+} from '@recued/contracts';
 import type { RunModal } from '@recued/ui-shared';
 
 import { connectionsLaneAddress, connectionsReviewAccessAddress } from '../connections/connections-navigation.js';
+import { recordsRecordAddress } from '../data/records-navigation.js';
 import { connectionSetupLead, connectionSetupLink } from './connection-setup-offer.js';
 import { serializeShellRoute } from './route.js';
 
@@ -85,9 +88,37 @@ const browserNeedStep = (need: RunBrowserNeed): { lead: string; link: { text: st
   link: need.dish_id === undefined ? null : { text: 'Choose a browser', href: serializeShellRoute('automation', 'dishes', need.dish_id) },
 });
 
+/** D-410 slice 1c — a call refused at the record it settles: what is wrong and what fixes it, at the record (§3.4,
+ *  12). The link opens the record in Data when it is one of Recued's own Records; a vendor's record is fixed in the
+ *  vendor's app, and a record that is not there has no page, so the pack's page is offered instead, where the owner
+ *  finds the right one or adds it (found by the slice's live drive). It links, it does not repair: there is no "do it
+ *  anyway". */
+export const recordNeedStep = (need: Pick<RunRecordNeed, 'refusal'> & Partial<Pick<RunRecordNeed, 'pack_slug' | 'label'>>): { lead: string; link: { text: string; href: string } | null } => {
+  const { refusal } = need;
+  // D-410 slice 12a, step 1 — a message nobody asked for, held back by the stop list: fixed on the person's contact page,
+  // where only the owner takes them off (Purpose, §3.2).
+  if (refusal.cause === 'stop_list') {
+    return { lead: `${refusal.words} ${refusal.fix}`, link: refusal.record.id !== undefined
+      ? { text: 'Open the contact', href: serializeShellRoute('data', 'contact', refusal.record.id) } : null };
+  }
+  const place = refusal.record.in_records;
+  const pack_slug = need.pack_slug ?? place?.pack_slug;
+  return {
+    lead: `${refusal.words} ${refusal.fix}`,
+    link: place !== undefined && refusal.record.id !== undefined && refusal.cause !== 'record_missing'
+      ? { text: `Open the ${refusal.record.kind}`, href: recordsRecordAddress({
+          owner: { publisher: place.publisher, pack_slug: place.pack_slug }, entity: place.entity, id: refusal.record.id,
+        }) }
+      : pack_slug !== undefined
+        ? { text: need.label !== undefined ? `Open ${need.label}` : 'Open its pack', href: serializeShellRoute('packs', pack_slug) }
+        : null,
+  };
+};
+
 /** A need's sentence, and where its link goes (none when the server could not
  *  name the pack of a program). */
 export const runNeedStep = (need: RunNeed): { lead: string; link: { text: string; href: string } | null } => {
+  if (need.kind === 'record') return recordNeedStep(need);
   if (need.kind === 'program') return programNeedStep(need);
   if (need.kind === 'switch') return switchNeedStep(need);
   if (need.kind === 'browser') return browserNeedStep(need);

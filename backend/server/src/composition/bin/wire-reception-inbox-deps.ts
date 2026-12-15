@@ -183,6 +183,9 @@ export interface ComposeReceptionInboxDepsInput {
    *  `unscanned` and the advisory gate still warns — a missing scanner never
    *  blocks review. */
   readonly readFileScanStatus?: (file_id: string) => ReceptionInboxScanStatus | undefined;
+  readonly readIntakeAttachment?: (
+    recordId: string, endpointId?: string,
+  ) => ReturnType<typeof import('../../reception-form-attachment.js').resolveIntakeFormAttachment>;
   /** Deterministic clock seam. Production passes `Date.now`. */
   readonly now?: () => number;
 }
@@ -325,7 +328,20 @@ export const composeReceptionInboxDeps = (
   // `unscanned` — the advisory gate still warns, so a down scanner never blocks
   // review. (The wrapper is a pure helper on the handler so it is unit-tested.)
   const resolveSource: ResolveInboxSource = withLiveAttachmentScanStatus(
-    defaultResolveInboxSource,
+    held => {
+      const resolved = defaultResolveInboxSource(held);
+      if (!resolved || !input.readIntakeAttachment) return resolved;
+      const { anchor } = held;
+      const origin = anchor.execution_source;
+      // Paired intake runs use the submission id as the host's run id.
+      const paired = origin?.channel === 'reception' && anchor.run_id.startsWith('reception:');
+      if (!paired && resolved.source.kind !== 'intake_form') return resolved;
+      const recordRef = paired ? anchor.run_id.slice('reception:'.length) : resolved.source.record_ref;
+      const attachment = input.readIntakeAttachment(recordRef, paired ? origin.reception_id : undefined);
+      return attachment === undefined ? resolved : {
+        ...resolved, attachment, source: { ...resolved.source, kind: 'intake_form', record_ref: recordRef },
+      };
+    },
     input.readFileScanStatus,
   );
 
@@ -376,11 +392,7 @@ export const composeReceptionInboxDeps = (
     // this time is fine. Absent ⇒ the item carries no count and the surface
     // renders nothing.
     //
-    // ⛔ This is NOT the visitor path. The slot picker keeps
-    // `NULL_SCHEDULING_CALENDAR_EVENTS_READER` (`wire-reception-substrate.ts`):
-    // free/busy-vs-your-calendar stays out of scope for the visitor per D7, and
-    // event intervals are a free/busy disclosure. Same data, opposite audience —
-    // do not cross-wire these two.
+    // The visitor slot picker has its own opt-in reader for the local calendar.
     ...(input.countCalendarOverlap !== undefined
       ? { countCalendarOverlap: input.countCalendarOverlap }
       : {}),

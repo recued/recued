@@ -886,6 +886,8 @@ export type RecipeOutputAction = {
   context?: Record<string, unknown>;
   variant?: 'primary' | 'secondary' | 'danger';
   confirm?: string;
+  /** Use this label on the Pack Use form, then show its result on the pack page. */
+  submit_label?: string;
 };
 
 export interface RecipeMetadata {
@@ -902,6 +904,10 @@ export interface RecipeMetadata {
    *  the recipe in should name the same floor, so its install dialog can say so
    *  before Install. Absent ⇒ any server. */
   min_recued_version?: string;
+  /** D-410 slice 3 — the recipe supports D-410: a dish of it is an AI automation once the owner switches it over
+   *  (ruling 10, ruling 15). `{ "version": 1 }`; a server older than D-410, or one that does not know the version,
+   *  ignores it, so its dishes keep today's rules. Read through `recipeDeclaresAiAutomation`. */
+  ai_automation?: import('./ai-automation.js').RecipeAiAutomationDeclaration;
   /** D-195 — namespaced identity of the BulkPackManifest that owns this
    *  recipe's install flow. Shape: <pack.publisher>/<pack.slug>; omit when the
    *  recipe is independently installable or has no single carrier. */

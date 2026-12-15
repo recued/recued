@@ -6,6 +6,7 @@ installFullAppHooks();
 test.use({ timezoneId: 'Asia/Tokyo' });
 const host = (page: Page) => page.locator('[data-recued-reminders]');
 const bulk = (page: Page) => host(page).getByRole('region', { name: 'Bulk reminder actions' });
+const selectMode = (page: Page) => host(page).getByRole('button', { name: 'Select', exact: true });
 const boot = async (page: Page) => {
   await page.goto(`${HARNESS_URL}?journey=verification#data/reminder`);
   await page.waitForFunction(() => window.__app?.ready === true);
@@ -20,9 +21,9 @@ test('selects only loaded personal matches, preserves selection on Load more, an
   f.seed({ text: 'Call client clock', managed: true, at: NOW + 60_000 });
   f.seed({ text: 'Call client history', state: 'delivered' }); f.seed({ text: 'Other personal reminder' });
   try {
-    await boot(page);
+    await boot(page); await selectMode(page).click();
     await host(page).getByRole('searchbox', { name: 'Search reminders', exact: true }).fill('Call client');
-    await host(page).getByRole('button', { name: 'Apply filters', exact: true }).click();
+    await host(page).getByRole('button', { name: 'Search', exact: true }).click();
     await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).press('Enter');
     await expect(bulk(page).getByRole('status')).toHaveText('49 selected.');
     await expect(host(page).getByRole('checkbox', { name: 'Select reminder: Call client clock', exact: true })).toHaveCount(0);
@@ -31,6 +32,7 @@ test('selects only loaded personal matches, preserves selection on Load more, an
     await expect(host(page).getByRole('checkbox', { checked: true })).toHaveCount(49);
     await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).press('Enter');
     await expect(bulk(page).getByRole('status')).toHaveText('55 selected.');
+    await host(page).getByRole('button', { name: 'Filters', exact: true }).click();
     await host(page).getByRole('button', { name: 'Clear filters', exact: true }).click();
     await expect(bulk(page).getByRole('status')).toHaveText('0 selected.');
     expect(f.triageWrites).toEqual([]);
@@ -42,7 +44,7 @@ test('reviews a chosen time and owner quiet-hours delay before moving, then reta
   const f = await installReminderWorkspaceFixture(page, true);
   const a = f.seed({ text: 'Call the dentist', timeZone: 'Asia/Tokyo' }), b = f.seed({ text: 'Confirm the invoice' });
   try {
-    await boot(page);
+    await boot(page); await selectMode(page).click();
     await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).click();
     await bulk(page).getByRole('button', { name: 'Choose a time', exact: true }).press('Enter');
     const time = bulk(page).getByLabel('New reminder time', { exact: true }); await expect(time).toBeFocused();
@@ -72,11 +74,11 @@ test('keeps desktop bulk review actions in reach while keyboard users inspect th
     f.seed({ text: `Call client ${index + 1}`, at: NOW + 3_600_000 + index * 60_000 }));
   const outsideFilter = f.seed({ text: 'Confirm the invoice' });
   try {
-    await boot(page);
+    await boot(page); await selectMode(page).click();
     const surface = host(page), actions = bulk(page);
     const query = surface.getByRole('searchbox', { name: 'Search reminders', exact: true });
     await query.fill('Call client');
-    await surface.getByRole('button', { name: 'Apply filters', exact: true }).click();
+    await surface.getByRole('button', { name: 'Search', exact: true }).click();
     await actions.getByRole('button', { name: 'Select loaded personal reminders', exact: true }).press('Enter');
     const tomorrow = actions.getByRole('button', { name: 'Move to tomorrow', exact: true });
     const review = actions.getByRole('heading', { name: 'Review reminder move', exact: true });
@@ -127,7 +129,7 @@ test('moves to tomorrow on the declared clock and retries only failures at the o
   await page.clock.setFixedTime(new Date(NOW));
   const f = await installReminderWorkspaceFixture(page, true), a = f.seed({ text: 'Success' }), b = f.seed({ text: 'Try again' });
   try {
-    await boot(page); await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).click();
+    await boot(page); await selectMode(page).click(); await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).click();
     await bulk(page).getByRole('button', { name: 'Move to tomorrow', exact: true }).press('Enter');
     await expect(bulk(page)).toContainText('Nov 2, 2026'); await expect(bulk(page)).toContainText('9:00 AM GMT-5');
     f.failTriageFor(b);
@@ -149,7 +151,8 @@ test('retries an uncertain cancellation safely, blocks navigation while applying
   await page.clock.setFixedTime(new Date(NOW));
   const f = await installReminderWorkspaceFixture(page, true), a = f.seed({ text: 'Cancel me' });
   try {
-    await boot(page); await host(page).getByRole('checkbox', { name: 'Select reminder: Cancel me', exact: true }).check();
+    await boot(page); await selectMode(page).click(); await host(page).getByRole('checkbox', { name: 'Select reminder: Cancel me', exact: true }).check();
+    await host(page).getByRole('button', { name: 'Filters', exact: true }).click();
     await bulk(page).getByRole('button', { name: 'Cancel selected', exact: true }).press('Enter');
     await expect(bulk(page).getByRole('heading', { name: 'Review reminder cancellation', exact: true })).toBeFocused();
     expect(f.get(a)?.state).toBe('pending'); f.holdNextTriageReply(); f.loseNextTriageReply();
@@ -174,7 +177,7 @@ test('requires a new review for reminders changed or delivered after preview, re
   await page.clock.setFixedTime(new Date(NOW));
   const f = await installReminderWorkspaceFixture(page, true), a = f.seed({ text: 'Old wording' }), b = f.seed({ text: 'Already sent' }), c = f.seed({ text: 'Still pending' });
   try {
-    await boot(page); await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).click();
+    await boot(page); await selectMode(page).click(); await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).click();
     await bulk(page).getByRole('button', { name: 'Cancel selected', exact: true }).press('Enter');
     await expect(bulk(page).getByRole('button', { name: 'Cancel 3 reminders', exact: true })).toBeVisible();
     f.edit(a, 'New wording'); f.deliver(b);
@@ -194,16 +197,18 @@ test('requires a new review for reminders changed or delivered after preview, re
 });
 
 test('preserves a dirty singular edit and rejects nonexistent or past bulk times before any write', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 844 });
   const now = Date.parse('2027-03-13T17:00:00Z'); await page.clock.setFixedTime(new Date(now));
   const f = await installReminderWorkspaceFixture(page, true); f.setNow(now); const id = f.seed({ text: 'Keep my words', at: now + 3_600_000 });
   try {
-    await boot(page);
-    const item = host(page).locator(`.reminders-row[data-reminder-id="${id}"]`);
+    await boot(page); await selectMode(page).click();
+    await host(page).getByRole('button', { name: 'Open reminder: Keep my words', exact: true }).click();
+    const item = host(page).getByRole('region', { name: 'Keep my words', exact: true });
     await item.getByRole('button', { name: 'Edit reminder', exact: true }).click();
     await item.locator('[data-recued-reminders-field="text"]').fill('Unsaved words');
     await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).click();
     await expect(item.locator('[data-recued-reminders-field="text"]')).toHaveValue('Unsaved words');
-    await expect(bulk(page).getByRole('status')).toHaveText('0 selected.');
+    await expect(host(page).getByRole('checkbox', { checked: true })).toHaveCount(0);
     await item.getByRole('button', { name: 'Discard changes', exact: true }).click();
     await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).click();
     await bulk(page).getByRole('button', { name: 'Choose a time', exact: true }).click();
@@ -220,9 +225,10 @@ test('retires a late review when filters change and never restores the previous 
   await page.clock.setFixedTime(new Date(NOW));
   const f = await installReminderWorkspaceFixture(page, true); f.seed({ text: 'Call client' });
   try {
-    await boot(page); await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).click();
+    await boot(page); await selectMode(page).click(); await bulk(page).getByRole('button', { name: 'Select loaded personal reminders', exact: true }).click();
     f.holdNextTriageReview(); await bulk(page).getByRole('button', { name: 'Move to tomorrow', exact: true }).press('Enter');
     await expect.poll(() => f.triageReviewPending()).toBe(true);
+    await host(page).getByRole('button', { name: 'Filters', exact: true }).click();
     await host(page).getByRole('button', { name: 'Clear filters', exact: true }).press('Enter');
     await expect(bulk(page).getByRole('status')).toHaveText('0 selected.');
     f.releaseTriageReview();

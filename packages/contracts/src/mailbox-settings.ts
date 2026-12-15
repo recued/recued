@@ -68,6 +68,8 @@ export const MAILBOX_ARGUMENT_OPS: Readonly<Record<string, MailboxArgument>> = {
   'core.mail.flag': mailRead('slug'),
   'core.mail.move': mailRead('slug'),
   'core.mail.delete': mailRead('slug'),
+  // D-410 slice 3 — hands the message `slug` names to the dish's AI automation.
+  'core.mail.hand-to-ai-automation': mailRead('slug'),
   'core.mail.send': mailSend,
   'core.mail.notify-booking-visitor': mailSend,
   'core.data.calendar.get': calendar,

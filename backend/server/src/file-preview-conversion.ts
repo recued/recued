@@ -5,13 +5,13 @@ import { FILE_PREVIEW_MAX_BYTES, FILE_PREVIEW_TEXT_CHARACTERS, RpcError,
   type FilePreviewConverter, type FilePreviewConversionAvailability, type FilePreviewConversionRequest,
   type FilePreviewConversionResult, type RunAnchorStatus } from '@recued/contracts';
 import { documentReadRecipe } from './document-read-recipe.js';
+import { MAX_DOCUMENT_TEXT_BYTES as MAX_OUTPUT_BYTES, documentTextPrefix } from './document-text.js';
 import { PREVIEW_CONVERSION_RECIPE_PREFIX, registerPreviewConversionInput } from './file-preview-conversion-guard.js';
 import type { PreviewSelection } from './file-preview.js';
 import { registerResumedRunFinisher, takeResumedRunFinisher } from './resumed-run-finishers.js';
 import { executeResponseAuditRunId, type ExecuteRequest, type ExecuteResponse } from './types.js';
 import type { WsClient } from './ws-server.js';
 
-const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_JOBS = 16;
 const RESULT_TTL = 15 * 60 * 1000;
 const HOLD_TTL = 24 * 60 * 60 * 1000;
@@ -22,6 +22,7 @@ const object = (value: unknown): Record<string, unknown> | undefined =>
 export interface PreviewReader { converter: FilePreviewConverter; fingerprint: string }
 export interface FilePreviewConversionDeps {
   readers(): PreviewReader[];
+  ocrReader?(): string | undefined;
   execute(request: Pick<ExecuteRequest, 'recipe' | 'config'>, client: WsClient): Promise<ExecuteResponse>;
   runStatus?(run: string): Promise<RunAnchorStatus | undefined>;
   now?: () => number;
@@ -120,10 +121,8 @@ export const createFilePreviewConversions = (
     let text: string;
     try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { fail(job, FAILED); return; }
     if (text.includes('\0')) { fail(job, FAILED); return; }
-    let visible = text.slice(0, FILE_PREVIEW_TEXT_CHARACTERS);
-    if (/[\uD800-\uDBFF]$/u.test(visible)) visible = visible.slice(0, -1);
     job.result = { conversion_id: job.result.conversion_id, record_id: job.record_id, selection_revision: job.revision, converter: job.reader.converter, state: 'ready',
-      ...(job.result.run_id ? { run_id: job.result.run_id } : {}), text: visible, truncated: visible.length < text.length, source_content_hash: job.sourceHash,
+      ...(job.result.run_id ? { run_id: job.result.run_id } : {}), ...documentTextPrefix(text, FILE_PREVIEW_TEXT_CHARACTERS), source_content_hash: job.sourceHash,
       message: text.trim() ? 'Converted document text. Images, layout and other content may be omitted.'
         : 'The reader returned no text. Download the original file to view its complete contents.' };
     job.at = now(); job.disposeInput?.(); expire(job, RESULT_TTL);

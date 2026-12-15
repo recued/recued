@@ -43,6 +43,7 @@ const BOOKING_ID = 'booking-1';
 const ENDPOINT_ID = 'ep-scheduling-1';
 
 const goodConfig: SchedulingLinkConfig = {
+  check_local_calendar: true,
   display_name: 'Mary Smith',
   instructions: 'Book a 30-minute consult.',
   duration_options_minutes: [30, 60],
@@ -152,8 +153,8 @@ const fakeRequest = (input: {
 
 // A minimal endpoint-registry stub: the resolve path reads only `.metadata`,
 // the access log only `.appendAccessLog`. Both served from one object.
-const stubRegistry = (appendAccessLog: (row: unknown) => void) =>
-  ({ findById: () => ({ metadata: goodConfig }), appendAccessLog } as never);
+const stubRegistry = (metadata: SchedulingLinkConfig, appendAccessLog: (row: unknown) => void) =>
+  ({ findById: () => ({ metadata }), appendAccessLog } as never);
 
 type RunInput = {
   calendar_slug: string;
@@ -176,6 +177,7 @@ const buildEnv = (opts: {
   const accessLogs: Array<Record<string, unknown>> = [];
   let now = opts.now ?? NOW;
   let events: ReadonlyArray<AvailabilityRawCalendarEvent> = [];
+  let config = goodConfig;
   const calendarReader = { list: () => events };
   const runReschedule = vi.fn(async (input: RunInput) => {
     runCalls.push(input);
@@ -187,7 +189,7 @@ const buildEnv = (opts: {
       : { ok: true as const },
   );
   const handler = createReceptionPortHandler({
-    getStore: () => stubRegistry((row) => accessLogs.push(row as Record<string, unknown>)),
+    getStore: () => stubRegistry(config, (row) => accessLogs.push(row as Record<string, unknown>)),
     getCache: () => ({} as never),
     getRateLimiter: () => ({ consumePreVerify } as never),
     getPepper: () => deriveReceptionPepper(Buffer.alloc(32, 5)),
@@ -204,6 +206,7 @@ const buildEnv = (opts: {
   });
   return { db, credStore, formNonce, runCalls, runReschedule, calendarReader, accessLogs, consumePreVerify, handler,
     get now() { return now; }, setNow: (value: number) => { now = value; },
+    setConfig: (value: SchedulingLinkConfig) => { config = value; },
     setEvents: (value: ReadonlyArray<AvailabilityRawCalendarEvent>) => { events = value; } };
 };
 
@@ -333,6 +336,22 @@ describe('D-210 Appendix B — /reception/manage dispatch', () => {
     expect(env.runCalls[0]).toMatchObject({ booking_id: MINTED_BOOKING_ID, new_start_at: freshStart, new_end_at: freshEnd });
     expect((await getManageForm(env, secret)).statusCode).toBe(404);
     expect(JSON.stringify(env.accessLogs)).not.toContain(secret);
+  });
+
+  it('refreshes a reschedule form after its chosen date is closed', async () => {
+    env = buildEnv();
+    const secret = issue(), initial = await getManageForm(env, secret);
+    const nonce = initial.body.match(NONCE_RE)![1]!, slot = initial.body.match(SLOT_RE)![1]!;
+    env.setConfig({ ...goodConfig, available_window_definition: {
+      ...goodConfig.available_window_definition,
+      special_hours: [{ date: '2023-11-14', hours: null }],
+    } });
+    const stale = await postManageForm(env, secret, nonce, slot);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.body).toContain('Availability has been refreshed.');
+    expect(stale.body).not.toContain(slot);
+    expect(env.runCalls).toHaveLength(0);
+    expect(env.credStore.peek(secret, NOW, 'manage').status).toBe('ok');
   });
 
   it('keeps the link usable when no replacement slots remain and offers a non-consuming availability refresh', async () => {

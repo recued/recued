@@ -533,6 +533,21 @@ const consumeApprovedPlanOnce = async (
 };
 
 describe('D-137 § A.11 — orchestrator dispatchTool approval consumption', () => {
+  it('asks again for the revised email even when its exact recipient already has an unused approval', async () => {
+    const h = buildOrchestratorHarness();
+    const alternative = expectAwaitingApproval(await dispatchMail(h, 'earlier', mailArgsB));
+    approvePlan(h.planApprovalStore, alternative, 4_999);
+    const original = expectAwaitingApproval(await dispatchMail(h, 'original', mailArgsA));
+    h.planApprovalStore.resolve(original, 'cancelled', 5_000);
+    const revised = expectAwaitingApproval(await h.orchestrator.dispatch.dispatchTool({
+      session_id: h.session_id, turn_id: 'revision', revision_of_plan_id: original,
+      tool_name: 'mail.send', arg_values: mailArgsB, picker_target: 'self',
+    }));
+    expect(revised).not.toBe(alternative);
+    expect(h.planApprovalStore.get(revised)).toMatchObject({ status: 'proposed', args: mailArgsB });
+    expect(h.planApprovalStore.get(alternative)?.consumed_at).toBeUndefined();
+    expect(h.dispatchFn).not.toHaveBeenCalled();
+  });
   it('persists and broadcasts a trusted SELF run address with the execution receipt', async () => {
     const h = buildOrchestratorHarness();
     h.dispatchFn.mockResolvedValueOnce({

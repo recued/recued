@@ -1,5 +1,6 @@
 import { expect, type Page } from '@playwright/test';
-import { WEBHOOK_PROFILE_REGISTRY, type WebhookIngressView, type WebhookProfileRuntimeCapabilityView } from '@recued/contracts';
+import { WEBHOOK_PROFILE_REGISTRY, type WebhookDeliveryDetailView, type WebhookDeliveryExpectationSettings,
+  type WebhookIngressView, type WebhookProfileRuntimeCapabilityView } from '@recued/contracts';
 import { FIXED_NOW, HARNESS_URL } from './full-app.js';
 
 type Reply = { result?: unknown; error?: { code: string; message: string } };
@@ -57,9 +58,10 @@ export const webhookWrites = (page: Page) => page.evaluate(() => window.__webhoo
 
 export const openWebhookRecovery = async (page: Page, options: {
   row?: WebhookIngressView; held?: string[]; profiles?: boolean; multipleServers?: boolean;
+  delivery?: WebhookDeliveryDetailView;
 } = {}) => {
   const profile = WEBHOOK_PROFILE_REGISTRY['stripe.event.v1'];
-  await page.addInitScript(({ rows, profiles, held }) => {
+  await page.addInitScript(({ rows, profiles, held, delivery }) => {
     const waiting = new Map<string, Array<(failed: boolean) => void>>();
     const fixture: WebhookRecoveryFixture = {
       rows, profiles, held, calls: [], failing: [], pending: method => waiting.get(method)?.length ?? 0,
@@ -80,6 +82,16 @@ export const openWebhookRecovery = async (page: Page, options: {
       if (method === 'webhook.ingress.list') return { result: { ingresses: fixture.rows, profiles: fixture.profiles } };
       const row = fixture.rows.find(item => item.ingress_id === args.ingress_id);
       if (!row) return { error: { code: 'NOT_FOUND', message: 'Webhook no longer exists.' } };
+      if (method === 'webhook.delivery.expectation.set') {
+        const settings = args.settings as WebhookDeliveryExpectationSettings | null;
+        const updated: WebhookIngressView = { ...row, delivery_expectation: settings && {
+          revision: '1e9ef760-082e-4a2e-9b98-8069f1312abf', settings, status: 'missing', cutoff_at: row.updated_at - 60_000,
+        } };
+        fixture.rows = fixture.rows.map(item => item === row ? updated : item);
+        return { result: { ingress: updated } };
+      }
+      if (method === 'webhook.delivery.get' && delivery?.delivery.delivery_id === args.delivery_id
+        && delivery?.delivery.ingress_id === args.ingress_id) return { result: { detail: delivery } };
       if (method === 'webhook.ingress.door.set') {
         const updated: WebhookIngressView = { ...row, recipes: (row.recipes ?? []).map(recipe => recipe.recipe_id === args.recipe_id
           ? { ...recipe, door: args.open === true ? 'open' : 'closed' } : recipe) };
@@ -101,7 +113,7 @@ export const openWebhookRecovery = async (page: Page, options: {
       return { error: { code: 'FIXTURE_MISSING_METHOD', message: `Unexpected webhook method ${method}` } };
     } });
   }, { rows: [options.row ?? recoveryRow()], profiles: options.profiles === false ? [] : [{ profile_id: profile.profile_id,
-    registration_modes: [...profile.registration_modes], deduplication: profile.deduplication }], held: options.held ?? [] });
+    registration_modes: [...profile.registration_modes], deduplication: profile.deduplication }], held: options.held ?? [], delivery: options.delivery });
   await page.goto(`${HARNESS_URL}?connection=webhooks&settle_reads=1${options.multipleServers ? '&server_profiles=multiple' : ''}#connections/webhooks`);
   await page.waitForFunction(() => window.__app?.ready === true);
   if (!options.held?.includes(LIST_WEBHOOKS)) await expect(webhookCard(page)).toBeVisible();

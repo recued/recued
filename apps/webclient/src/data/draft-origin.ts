@@ -1,4 +1,4 @@
-import type { CalendarEventRef, CalendarEventSnapshot, ContactAdditionalIdentifiers, ContactRecord,
+import type { CalendarEventRef, CalendarEventSnapshot, CalendarFollowUpRef, ContactAdditionalIdentifiers, ContactRecord,
   MailMessageRef, MailMessageSnapshot, WorkEntity, WorkEntityGetRpcResponse } from '@recued/contracts';
 import { serializeShellRoute, serializeSourceRecordAddress } from '../shell/route.js';
 
@@ -8,7 +8,7 @@ export type DraftOrigin = { label: string } & (
   | { kind: 'contact'; id: string; createdAt: number }
   | { kind: 'note'; id: string; sourceId: string; sourceRecordId: string | null; createdAt: number }
   | { kind: 'mail'; slug: string; recordId: string; receivedAt: number; identity: string | null; conversation?: { thread_id: string | null; incarnation: string } }
-  | { kind: 'calendar'; slug: string; recordId: string; sourceId: string; receivedAt: number; incarnation: string | null }
+  | { kind: 'calendar'; slug: string; recordId: string; sourceId: string; receivedAt: number; incarnation: string | null; followUp?: CalendarFollowUpRef }
 );
 const object = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const id = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 2048 && !/[\u0000-\u001f\u007f]/u.test(value);
@@ -30,8 +30,17 @@ export const readDraftOrigin = (input: unknown): DraftOrigin | undefined => {
     return { kind: row.kind, slug: row.slug, recordId: row.recordId, receivedAt: row.receivedAt, identity: row.identity, label: title,
       ...(scope ? { conversation: { thread_id: scope.thread_id as string | null, incarnation: scope.incarnation as string } } : {}) };
   }
-  if (row.kind === 'calendar' && id(row.slug) && id(row.recordId) && id(row.sourceId) && time(row.receivedAt) && nullableId(row.incarnation))
-    return { kind: row.kind, slug: row.slug, recordId: row.recordId, sourceId: row.sourceId, receivedAt: row.receivedAt, incarnation: row.incarnation, label: title };
+  if (row.kind === 'calendar' && id(row.slug) && id(row.recordId) && id(row.sourceId) && time(row.receivedAt) && nullableId(row.incarnation)) {
+    const followUp = object(row.followUp);
+    const series_key = followUp?.series_key;
+    const meeting = row.incarnation && followUp?.slug === row.slug && followUp.record_id === row.recordId
+      && followUp.source_id === row.sourceId && followUp.incarnation === row.incarnation && followUp.received_at === row.receivedAt
+      && typeof series_key === 'string' && /^[0-9a-f]{64}$/u.test(series_key)
+      ? { slug: row.slug, source_id: row.sourceId, record_id: row.recordId, incarnation: row.incarnation, received_at: row.receivedAt, series_key }
+      : undefined;
+    return { kind: row.kind, slug: row.slug, recordId: row.recordId, sourceId: row.sourceId, receivedAt: row.receivedAt,
+      incarnation: row.incarnation, label: title, ...(meeting ? { followUp: meeting } : {}) };
+  }
 };
 export const contactDraftOrigin = (contact: ContactRecord) => readDraftOrigin({ kind: 'contact', id: contact.contact_id,
   createdAt: contact.created_at, label: label(contact.name?.trim() || contact.email) });
@@ -40,9 +49,9 @@ export const noteDraftOrigin = (note: Extract<WorkEntity, { _kind: 'note' }>) =>
 export const mailDraftOrigin = (message: MailMessageSnapshot) => readDraftOrigin({ kind: 'mail', slug: message.slug, recordId: message.record_id,
   receivedAt: message.received_at, identity: message.state?.identity ?? null, label: label(message.subject.trim() || 'Email'),
   ...(message.conversation ? { conversation: message.conversation } : {}) });
-export const calendarDraftOrigin = (ref: CalendarEventRef, snapshot: CalendarEventSnapshot) => readDraftOrigin({ kind: 'calendar',
+export const calendarDraftOrigin = (ref: CalendarEventRef, snapshot: CalendarEventSnapshot, followUp?: CalendarFollowUpRef) => readDraftOrigin({ kind: 'calendar',
   slug: ref.slug, recordId: snapshot.record.record_id, sourceId: snapshot.event.source_id, receivedAt: snapshot.record.received_at,
-  incarnation: snapshot.incarnation, label: label(snapshot.event.summary.trim() || 'Calendar event') });
+  incarnation: snapshot.incarnation, label: label(snapshot.event.summary.trim() || 'Calendar event'), followUp });
 export const draftOriginNoun = (origin: DraftOrigin) => origin.kind === 'mail' ? 'email' : origin.kind === 'calendar' ? 'event' : origin.kind;
 export const draftOriginHash = (origin: DraftOrigin): string => origin.kind === 'contact' || origin.kind === 'note'
   ? serializeShellRoute('data', origin.kind, origin.id)

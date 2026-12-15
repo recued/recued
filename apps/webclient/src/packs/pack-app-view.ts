@@ -261,7 +261,7 @@ export interface MountPackAppViewOptions {
      *  `later` rides a result that arrives after the modal closed — a held run
      *  the owner has since approved — naming the result it replaces. */
     onRan?: (result: ServerExecuteResponse, later?: LaterRunResult) => void,
-    prefill?: { config?: Record<string, unknown>; context?: Record<string, unknown> },
+    prefill?: Pick<RecipeOutputAction, 'config' | 'context' | 'submit_label'>,
   ) => void;
   /** The full installed roster. The result panel validates every row action
    *  against it, so an action naming a recipe this server does not have renders
@@ -1531,7 +1531,7 @@ export const mountPackAppView = (
 
   const openPackRecipe = (
     entry: ServerRecipeListEntry,
-    prefill?: { config?: Record<string, unknown>; context?: Record<string, unknown> },
+    prefill?: Pick<RecipeOutputAction, 'config' | 'context' | 'submit_label'>,
     sourceRecipeId: string | null = entry.recipe_id,
     returnOpener?: HTMLElement | null,
   ): void => {
@@ -1705,6 +1705,7 @@ export const mountPackAppView = (
     openPackRecipe(entry, {
       config,
       context: action.context ?? {},
+      ...(action.submit_label === undefined ? {} : { submit_label: action.submit_label }),
     }, resultPanel?.render_recipe_id ?? null, opener);
   };
 

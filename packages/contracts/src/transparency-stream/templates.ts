@@ -208,7 +208,10 @@ export const TRANSPARENCY_TEMPLATES_EN: Readonly<{
       return `stopped after ${e.total_rounds} round${e.total_rounds === 1 ? '' : 's'} — results were repeatedly removed to fit the context window`;
     }
     if (e.termination_reason === 'waiting_for_approval') {
-      return `stopped after ${e.total_rounds} round${e.total_rounds === 1 ? '' : 's'} — the rest waits for an approval`;
+      // D-410 slice 10 — a call held for its time waits for no approval: it goes unless the owner stops it.
+      const waits = e.held_for_its_time === 'all' ? 'what goes unless you stop it'
+        : e.held_for_its_time === 'some' ? 'an approval, and what goes unless you stop it' : 'an approval';
+      return `stopped after ${e.total_rounds} round${e.total_rounds === 1 ? '' : 's'} — the rest waits for ${waits}`;
     }
     return `stopped after ${e.total_rounds} round${e.total_rounds === 1 ? '' : 's'}`;
   },

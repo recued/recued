@@ -1,4 +1,4 @@
-import { OWNER_CONTRACT_ID, parseAssetFactContextRequest, parseSituationQueryInput, type AssetFactContext, type AssetFactContextRequest, type ExecutionSource, type SituationItem, type SituationQueryInput, type SituationRef, type SituationResult } from '@recued/contracts';
+import { aiAutomationOf, aiAutomationRunDecisionOf, OWNER_CONTRACT_ID, parseAssetFactContextRequest, parseSituationQueryInput, type AssetFactContext, type AssetFactContextRequest, type ExecutionSource, type SituationItem, type SituationQueryInput, type SituationRef, type SituationResult } from '@recued/contracts';
 import { resolveGrantGoverningContractId } from '../grant-governing-contract.js';
 import { withContractDispatchReservation } from '../contract-dispatch-reservation.js';
 import { createGatedReadGrantResolver, type ReadGrantChecker } from '../read-grant-checker.js';
@@ -44,6 +44,26 @@ export const createSituationAccess = (deps: {
   /** D-340 slice 4 — a managed run's own tool rounds: the streams' AI suggestions
    *  (`ScheduledSituations.suggestionsToolRounds`). */
   toolRoundCap?: (source: ExecutionSource | undefined) => number | undefined;
+  /** 2026-11-30 — every pursuit still worked toward, for a close (`ScheduledSituations.closingPursuits`). */
+  closingPursuits?: (day?: string) => ReadonlyArray<{ id: string; name: string; private: boolean; evening: boolean; progress?: string; past_date?: string;
+    has_target?: true }>;
+  /** 2026-12-13 (D-342 §77) — how those of these pursuits that ended were ended (`ScheduledSituations.endedPursuits`). */
+  endedPursuits?: (ids: readonly string[]) => ReadonlyArray<{ id: string; ended_as: 'reached' | 'let_go' }>;
+  /** 2026-12-07 (D-343 §10.43) — the owner's open tasks a close's record may cite (`ScheduledSituations.closingTasks`). */
+  closingTasks?: (day?: string) => ReadonlyArray<{ id: string; name: string; private: boolean; due?: string }>;
+  /** 2026-11-30 — whether a turn from this source opens with nothing its conversation carried: the
+   *  streams' AI suggestions (`ScheduledSituations.suggestionsStartFresh`). */
+  runStartsFresh?: (source: ExecutionSource | undefined) => boolean;
+  /** 2026-11-30 — the only tools a managed run lists, when it names them: the streams' AI suggestions
+   *  (`ScheduledSituations.suggestionsRunTools`). */
+  runTools?: (source: ExecutionSource | undefined) => ReadonlySet<string> | undefined;
+  /** 2026-11-30 — for a managed run nobody is there to try again, which waits out a short pause of its
+   *  AI source, where it says when the wait ends: the streams' AI suggestions
+   *  (`ScheduledSituations.suggestionsPauseWait`). */
+  runPauseWait?: (source: ExecutionSource | undefined) => ((turn_id: string, until: number) => void) | undefined;
+  /** 2026-12-12 (D-342 §68) — for the same runs, where they say when each model call starts: a call writes no row until
+   *  it answers, and the stream waiting for them counts one in progress (`ScheduledSituations.suggestionsModelCall`). */
+  runModelCall?: (source: ExecutionSource | undefined) => ((turn_id: string, started: number) => void) | undefined;
   /** D-339 slice 6 (§5.3) — the names an asset keeps when it withholds its values from a model's
    *  general reads (`values_on_request`, a Body), or undefined. Absent ⇒ nothing is withheld. Slice 12a:
    *  given the reader, so the owner's chats are told their switch for a Body's numbers. */
@@ -70,6 +90,19 @@ export const createSituationAccess = (deps: {
   const ownerHost: ExecutionSource = { channel: 'chat', actor: 'user_self', user_id: 'owner', chat_session_id: 'situation-host-read' };
   const noReads: ReadGrantChecker = { isTopicReadGranted: () => false, isCollectionReadGranted: () => false, isVerbOpGranted: () => false };
   const resolve = (source: ExecutionSource | undefined) => {
+    // ⛔ D-410 slice 3 — an AI automation's turn is a `reactive` `system` source, the shape the owner's own automation
+    // takes just below, and it is never the owner's (§15.1): it reads nothing of theirs, the situations, the pursuits
+    // and the contact lookup included, and is no live reader, so every read that asks for one refuses it.
+    // D-410 slice 11 — a run its automation decided at its case is no turn: D-200's own recipe, its steps the recipe's
+    // and its files the ones its dish's settings name, run on the owner's yes or the grid's. No model picks what it
+    // reads, and a visitor's answers reach it only as values. So it reads as the owner's own run of that dish (§7.6:
+    // "D-200's steps accept the automation's source alongside the owner's own run"), as D-200's run did before D-410;
+    // its writes are still held to what the case decided (`aiAutomationRunDecisionCovers`). Read as a turn, it could
+    // not read the template its dish names, and no paid document was ever made (found by slice 11, driven live).
+    if (aiAutomationOf(source) !== undefined && aiAutomationRunDecisionOf(source) === undefined) {
+      const none: SituationReadContext = { owner: false, grants: noReads, spheres: [] };
+      return { context: none, live: false };
+    }
     // Direct HID and the engine's authenticated owner automation have no door
     // definition. D-209 stamps the owner sentinel on schedule/reactive sources;
     // only these system variants may carry it. An MCP/chat bound id never can.
@@ -133,12 +166,51 @@ export const createSituationAccess = (deps: {
     /** D-340 slice 4 — the tool rounds a turn from this source may take, when it is a managed run
      *  with a budget of its own; otherwise the chat's. */
     toolRoundCap: (source: ExecutionSource | undefined): number | undefined => deps.toolRoundCap?.(source),
+    /** 2026-11-30 — a managed run that opens with no tail, brief, results kept raw or waiting statements:
+     *  the streams' AI suggestions, a daily read whose request holds what it needs. */
+    runStartsFresh: (source: ExecutionSource | undefined): boolean => deps.runStartsFresh?.(source) === true,
+    /** 2026-11-30 — the tools a managed run lists, when it names its own; otherwise the turn's catalog. */
+    runTools: (source: ExecutionSource | undefined): ReadonlySet<string> | undefined => deps.runTools?.(source),
+    /** 2026-11-30 — a managed run that waits out a short pause of its AI source, and where it says when
+     *  that wait ends; `undefined` for every other turn, which ends on the pause. */
+    runPauseWait: (source: ExecutionSource | undefined): ((turn_id: string, until: number) => void) | undefined => deps.runPauseWait?.(source),
+    /** 2026-12-12 (D-342 §68) — and where it says when each model call starts; `undefined` for every other turn. */
+    runModelCall: (source: ExecutionSource | undefined): ((turn_id: string, started: number) => void) | undefined => deps.runModelCall?.(source),
     /** D-343 slice 4 — the pursuits the evening notice asks about, each with the ref a record cites,
      *  for the owner's own reads only: the evening notice is theirs alone, and an AI app reads none,
      *  whatever it may read of assets. */
     eveningPursuits(source: ExecutionSource | undefined): Array<{ title: string; ref: SituationRef; private: boolean }> {
       if (!context(source).owner) return [];
       return (deps.eveningPursuits?.() ?? []).map(pursuit => ({ title: pursuit.name, ref: { collection: 'asset', id: pursuit.id }, private: pursuit.private }));
+    },
+    /** 2026-11-30 — every pursuit still worked toward, for a close: the evening ones it asks about, and
+     *  the others a record may cite, each with its progress as it stands. The owner's own reads only, as
+     *  `eveningPursuits`. */
+    closingPursuits(source: ExecutionSource | undefined, day?: string): Array<{ title: string; ref: SituationRef; private: boolean; evening: boolean;
+      progress?: string; past_date?: string; has_target?: true }> {
+      if (!context(source).owner) return [];
+      // 2026-11-30 — `day`: the close's own, whose evening asked about a weekly pursuit or did not (How often).
+      // 2026-12-02 — and the target date that evening asked how one went by.
+      return (deps.closingPursuits?.(day) ?? []).map(pursuit => ({ title: pursuit.name, ref: { collection: 'asset', id: pursuit.id }, private: pursuit.private,
+        evening: pursuit.evening, ...(pursuit.progress !== undefined ? { progress: pursuit.progress } : {}),
+        ...(pursuit.past_date !== undefined ? { past_date: pursuit.past_date } : {}), ...(pursuit.has_target ? { has_target: true as const } : {}) }));
+    },
+    /** 2026-12-13 (D-342 §77) — how those of these pursuits that ended were ended, for a close that listed them while they
+     *  were worked toward: it keeps one, marked ended, once it ends while the close is open. The owner's own reads only, as
+     *  `closingPursuits`. */
+    endedPursuits(source: ExecutionSource | undefined, ids: readonly string[]): Array<{ ref: SituationRef; ended_as: 'reached' | 'let_go' }> {
+      if (!context(source).owner || ids.length === 0) return [];
+      return (deps.endedPursuits?.(ids) ?? []).map(pursuit => ({ ref: { collection: 'asset', id: pursuit.id }, ended_as: pursuit.ended_as }));
+    },
+    /** 2026-12-07 (D-343 §10.43) — the owner's open tasks a close's record may cite, beside the day's own: each with the
+     *  ref a record cites (its record as done ticks it off) and the day it is due. The owner's own reads only, as
+     *  `closingPursuits`, and none while their switch for reading tasks is off: a record citing one would be refused. */
+    closingTasks(source: ExecutionSource | undefined, day?: string): Array<{ title: string; ref: SituationRef; private: boolean; due?: string }> {
+      const current = context(source);
+      const reads = situationSourceAccess('task');
+      if (!current.owner || reads === undefined || !current.grants.isVerbOpGranted(reads.verb_op) || !current.grants.isCollectionReadGranted(reads.collection)) return [];
+      return (deps.closingTasks?.(day) ?? []).map(task => ({ title: task.name, ref: { collection: 'task', id: task.id }, private: task.private,
+        ...(task.due !== undefined ? { due: task.due } : {}) }));
     },
     /** `time_zone` is the clock a named day is read on: the chat turn's. Without it, the server's. */
     async read(raw: unknown, source: ExecutionSource | undefined, signal?: AbortSignal, time_zone?: string,
@@ -161,7 +233,10 @@ export const createSituationAccess = (deps: {
         return { clusters: [], omitted: 0, ambiguous: [], fact_context: names ? withholdFactContextValues(packet, names) : packet };
       }
       const input: SituationQueryInput = parseSituationQueryInput(raw, time_zone ?? deps.timeZone?.());
-      const result = await deps.query({ ...input, surface: 'tool', ...(deps.readsPursuits?.(source) === true ? { include_pursuits: true } : {}) },
+      // 2026-11-30 — and whether the run names private items (its stream's Include private items, as for a Body's values),
+      //   so a private pursuit may be offered a step or a milestone too.
+      const result = await deps.query({ ...input, surface: 'tool', ...(deps.readsPursuits?.(source) === true ? { include_pursuits: true,
+        ...(deps.showsWithheldValues?.(source) === true ? { pursuits_name_private: true } : {}) } : {}) },
         { ...access, ...(signal ? { signal } : {}) });
       if (before !== snapshot()) throw new SituationAccessError('Permissions changed during the situation read. Ask the owner to refresh before relying on it.');
       const names = withheld(source);

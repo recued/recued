@@ -2909,7 +2909,7 @@ const MANIFESTS = [
   {
     "slug": "dom-inspect",
     "name": "DOM Inspect",
-    "description": "Kernel backing ingredient for the Tier-K `core.dom.inspect` op (D-335). Given a `target` URL pattern (op arg), reads the page open in the paired Browser Bridge as cleaned HTML: no styles, scripts, frames, SVG drawing data, comments or hidden elements; a closed list of attributes, at most three readable class names per element, and each form field's current value (a password, hidden, sign-in code or payment card field comes back without its value). Every element a person can act on carries `ref=\"eN\"`. To read one region instead, pass `selector`, or `page` (the handle an earlier inspect returned) with a `ref` from that page. Returns `{ page, url, title, html, truncated }`: at most 40,000 characters, cut at an element boundary, with `truncated: true` when the page did not fit. With `form: \"outline\"` it returns `{ page, url, title, outline, truncated }` instead (D-335 slice O): the same read as one line per block of text, cut at 100 characters, with what a person can act on as `[label](eN)` and `…(bN)` where a line is cut (at its end), or where only a picture's description in it is; the server keeps the read, so `block` (such as `b12`) returns `{ page, url, title, block, text }`, that line in full, and `find` returns `{ page, url, title, find, matches, lines, truncated }`, every line holding that text (ignoring case), both without reading the page again. Since D-335 slice P the outline is of the whole page, as much as the Bridge carries in one answer (the server names the size; a Bridge before 0.0.8 reads 40,000 characters), answered in parts: the `outline` holds the first and `next` the line to pass as `from` for the one after. With `form: \"text\"` (D-335 slice Q) the same read answers as the page's `text`: each line in full, links as their words, no fields or buttons, only the page's main content when it marks one, in parts on the same line numbers. `find` and `from` read the page again once what was kept is 15 seconds old or an action on the page came after it. D-335 slice V: `chars` (at most 60,000) sizes one part of the outline or the text, for a recipe that sends it on to a model of its own (Ask a web page). A ref from a page that has since navigated or reloaded fails DOM_SELECTOR_NOT_FOUND: inspect again.",
+    "description": "Kernel backing ingredient for the Tier-K `core.dom.inspect` op (D-335). Given a `target` URL pattern (op arg), reads the page open in the paired Browser Bridge as cleaned HTML: no styles, scripts, frames, SVG drawing data, comments or hidden elements; a closed list of attributes, at most three readable class names per element, and each form field's current value (a password, hidden, sign-in code or payment card field comes back without its value). Every element a person can act on carries `ref=\"eN\"`. To read one region instead, pass `selector`, or `page` (the handle an earlier inspect returned) with a `ref` from that page. Returns `{ page, url, title, html, truncated }`: at most 40,000 characters, cut at an element boundary, with `truncated: true` when the page did not fit. With `form: \"outline\"` it returns `{ page, url, title, outline, truncated }` instead (D-335 slice O): the same read as one line per block of text, cut at 100 characters, with what a person can act on as `[label](eN)` and `…(bN)` where a line is cut (at its end), or where only a picture's description in it is; the server keeps the read, so `block` (such as `b12`) returns `{ page, url, title, block, text }`, that line in full, and `find` returns `{ page, url, title, find, matches, lines, truncated }`, every line holding that text (ignoring case), both without reading the page again. Since D-335 slice P the outline is of the whole page, as much as the Bridge carries in one answer (the server names the size; a Bridge before 0.0.8 reads 40,000 characters), answered in parts: the `outline` holds the first and `next` the line to pass as `from` for the one after. With `form: \"text\"` (D-335 slice Q) the same read answers as the page's `text`: each line in full, links as their words, no fields or buttons, only the page's main content when it marks one, in parts on the same line numbers. `find` and `from` read the page again once what was kept is 15 seconds old or an action on the page came after it. D-335 slice V: `chars` (at most 60,000) sizes one part of the outline or the text, for a recipe that sends it on to a model of its own (Ask a web page). An exact frame_path, given with the parent page handle, returns the unique current embedded document as { page, url, frame_path }. The surrounding site is read with the ordinary grants for that site. A ref from a page that has since navigated or reloaded fails DOM_SELECTOR_NOT_FOUND: inspect again.",
     "author": "recued",
     "kind": "dom",
     "surface_kind": "reading",
@@ -2927,6 +2927,7 @@ const MANIFESTS = [
       "bridge_id": null,
       "target": null,
       "page": null,
+      "frame_path": null,
       "ref": null,
       "selector": null,
       "form": null,
@@ -2947,6 +2948,7 @@ const MANIFESTS = [
       "matches": "matches",
       "lines": "lines",
       "next": "next",
+      "transcript": "transcript",
       "truncated": "truncated"
     }
   },
@@ -3014,7 +3016,8 @@ const MANIFESTS = [
       "url": "url",
       "title": "title",
       "changes": "changes",
-      "tabs": "tabs"
+      "tabs": "tabs",
+      "video_frames": "video_frames"
     }
   },
   {
@@ -3056,7 +3059,7 @@ const MANIFESTS = [
   {
     "slug": "dom-open",
     "name": "DOM Open",
-    "description": "Kernel backing ingredient for the Tier-K `core.dom.open` op (D-335). Given a `target` URL pattern and an `address` on it (op args; not `url`, which a manifest reserves for an HTTP ingredient's fixed endpoint), opens the address in a new background tab of the browser of the paired Browser Bridge, never in a tab already open, waits for the page to load, and returns `{ page, url, title }` of the loaded page; `page` is the handle `core.dom.inspect` takes next. Only an http or https address on `target` is opened (DOM_PAGE_NOT_MATCHING otherwise); a page that redirects off `target` has its tab closed. read-tier: does not ask (the owner, 2026-11-23), though the page is asked for as the owner, signed in, and an address can carry data to its site. A tab that opened but could not be read in time fails ACTION_DELIVERY_UNCERTAIN: list the tabs before opening it again.",
+    "description": "Kernel backing ingredient for the Tier-K `core.dom.open` op (D-335). Given a `target` URL pattern and an `address` on it (op args; not `url`, which a manifest reserves for an HTTP ingredient's fixed endpoint), opens the address in a new background tab of the browser of the paired Browser Bridge, never in a tab already open, waits for the page to load, and returns `{ page, url, title }` of the loaded page; `page` is the handle `core.dom.inspect` takes next. Only an http or https address on `target` is opened (DOM_PAGE_NOT_MATCHING otherwise); a page that redirects off `target` has its tab closed. A recorded redirect may supply an exact `landing_origin` within the Browser Bridge's grants. In that case the new tab must land on that origin and the opening address must still be on `target`. read-tier: does not ask (the owner, 2026-11-23), though the page is asked for as the owner, signed in, and an address can carry data to its site. A tab that opened but could not be read in time fails ACTION_DELIVERY_UNCERTAIN: list the tabs before opening it again.",
     "author": "recued",
     "kind": "dom",
     "surface_kind": "reading",
@@ -3073,7 +3076,8 @@ const MANIFESTS = [
     "input": {
       "bridge_id": null,
       "target": null,
-      "address": null
+      "address": null,
+      "landing_origin": null
     },
     "output": {
       "page": "page",
@@ -3152,7 +3156,7 @@ const MANIFESTS = [
   {
     "slug": "dom-screenshot",
     "name": "DOM Screenshot",
-    "description": "Kernel backing ingredient for the Tier-K `core.dom.screenshot` op (D-335 slice H). Needs Browser Bridge 0.0.5 with \"Allow screenshots\" turned on in its side panel (Chrome captures a tab only for an extension holding `<all_urls>`, which the owner grants there); without it the step fails ROLE_RESTRICTION, saying how to turn it on, and no tab moves. Given a `target` URL pattern and a `page` (the handle `core.dom.tabs`, `core.dom.open` or `core.dom.inspect` answered), takes a picture of that page as Chrome draws it in the browser of the paired Browser Bridge: the visible part of the page, or the element `ref` or `selector` names, scrolled into view when it is not. Chrome only pictures the tab in front, so the Bridge brings the tab forward for a moment and then puts back the tab the owner was on. The picture is a JPEG of at most 1568 pixels on its longer side, and it pictures the page as shown, embedded frames and form fields included. Pass `screen` for one screen of a long page, counted from 1 at its top, each a Page Down (seven eighths of a window) below the one before: of the page, of the panel an app scrolls instead, or of the element `ref` or `selector` names when it scrolls its content or is taller than what shows; whatever the screenshot scrolled is put back once the picture is taken (Browser Bridge 0.0.8; an older one fails ROLE_RESTRICTION, saying to update it). Returns `{ page, url, title, image, width, height, screen, screens }`, where `screen` is the screen pictured (for the page as shown, the one it begins in) of `screens`, and `image` is `{ type: \"image\", image_id, mime_type, width, height }`: the server keeps the picture for 10 minutes, an AI app connected over MCP receives it as an image beside the result, and the run's history keeps only this reference. A minimized Chrome window fails ROLE_RESTRICTION. read-tier: does not ask.",
+    "description": "Kernel backing ingredient for the Tier-K `core.dom.screenshot` op (D-335 slice H). Needs Browser Bridge 0.0.5 with \"Allow screenshots\" turned on in its side panel (Chrome captures a tab only for an extension holding `<all_urls>`, which the owner grants there); without it the step fails ROLE_RESTRICTION, saying how to turn it on, and no tab moves. Given a `target` URL pattern and a `page` (the handle `core.dom.tabs`, `core.dom.open` or `core.dom.inspect` answered), takes a picture of that page as Chrome draws it in the browser of the paired Browser Bridge: the visible part of the page, or the element `ref` or `selector` names, scrolled into view when it is not. Chrome only pictures the tab in front, so the Bridge brings the tab forward for a moment and then puts back the tab the owner was on. The picture is a JPEG of at most 1568 pixels on its longer side, and it pictures the page as shown, embedded frames and form fields included. Pass `screen` for one screen of a long page, counted from 1 at its top, each a Page Down (seven eighths of a window) below the one before: of the page, of the panel an app scrolls instead, or of the element `ref` or `selector` names when it scrolls its content or is taller than what shows; whatever the screenshot scrolled is put back once the picture is taken (Browser Bridge 0.0.8; an older one fails ROLE_RESTRICTION, saying to update it). Returns `{ page, url, title, image, width, height, screen, screens }`, where `screen` is the screen pictured (for the page as shown, the one it begins in) of `screens`, and `image` is `{ type: \"image\", image_id, mime_type, width, height }`: the server keeps the picture for 10 minutes, an AI app connected over MCP receives it as an image beside the result, and the run's history keeps only this reference. A minimized Chrome window fails ROLE_RESTRICTION. Pass filename to save a PNG or JPEG to the owner’s files and return its file descriptor. read-tier: does not ask.",
     "author": "recued",
     "kind": "dom",
     "surface_kind": "reading",
@@ -3172,17 +3176,62 @@ const MANIFESTS = [
       "page": null,
       "ref": null,
       "selector": null,
-      "screen": null
+      "screen": null,
+      "capture": null,
+      "crop": null,
+      "filename": null
     },
     "output": {
       "page": "page",
       "url": "url",
       "title": "title",
       "image": "image",
+      "file": "file",
       "width": "width",
       "height": "height",
       "screen": "screen",
-      "screens": "screens"
+      "screens": "screens",
+      "crop": "crop",
+      "video_frame": "video_frame",
+      "ocr_regions": "ocr_regions"
+    }
+  },
+  {
+    "slug": "dom-read-image-line",
+    "name": "Read a line in a browser image",
+    "description": "Capture one observed page with the Browser Bridge's screenshot grant. Find a unique visible line using local Tesseract, crop that same PNG with local ImageMagick, and ask a configured vision model for the requested parts. Keep visible presence and literal transcription separate. Return the captured page and URL, image dimensions, capture and crop digests, and observations. An ambiguous or missing OCR match returns its status without sending an image to a model.",
+    "author": "recued",
+    "kind": "dom",
+    "surface_kind": "reading",
+    "version": 1,
+    "category": "data",
+    "risk_tier": "read",
+    "tags": ["kernel", "dom", "core.dom", "extension", "read"],
+    "input": {
+      "bridge_id": null,
+      "target": null,
+      "page": null,
+      "ref": null,
+      "selector": null,
+      "screen": null,
+      "find": null,
+      "parts": null
+    },
+    "output": {
+      "page": "page",
+      "url": "url",
+      "title": "title",
+      "screen": "screen",
+      "screens": "screens",
+      "width": "width",
+      "height": "height",
+      "status": "status",
+      "matches": "matches",
+      "find": "find",
+      "region": "region",
+      "capture_sha256": "capture_sha256",
+      "crop_sha256": "crop_sha256",
+      "parts": "parts"
     }
   },
   {
@@ -4011,6 +4060,32 @@ const MANIFESTS = [
       "found": "found",
       "size_bytes": "size_bytes",
       "truncated": "truncated"
+    }
+  },
+  {
+    "slug": "mail-hand-to-ai-automation",
+    "name": "Hand a message to its AI automation",
+    "description": "D-410 — the step of a recipe that declares AI automation support (metadata.ai_automation). Hands one message in data.mail.{slug} (address it by record_id, from a mail trigger's context.event.payload) to the AI automation the run's dish is: the automation rates it, works out the floors under its rank from what the message cannot fake, and starts its case's turn in the thread's Chat, under its own grid. Only a run its dish's trigger started hands a message; a dish its owner has not switched over keeps today's rules and hands nothing. Returns { handed, outcome, case_id, reason }: outcome is handed (the message waits for its turn), stood_down (another automation works this thread), or not_handled, with the reason (not_from_trigger, not_switched_over, model_unset, mail_gone, no_sender, own_mail, blocked_sender, automatic_mail; thread_held when stood down).",
+    "author": "recued",
+    "kind": "storage",
+    "version": 1,
+    "category": "action",
+    "risk_tier": "write",
+    "tags": [
+      "kernel",
+      "ai",
+      "ai-automation",
+      "mail"
+    ],
+    "input": {
+      "slug": null,
+      "record_id": null
+    },
+    "output": {
+      "handed": "handed",
+      "outcome": "outcome",
+      "case_id": "case_id",
+      "reason": "reason"
     }
   },
   {
@@ -5185,7 +5260,7 @@ const MANIFESTS = [
   {
     "slug": "reminder-list",
     "name": "List reminders",
-    "description": "The owner's reminders still to ring, soonest first, each with `when`, its time worded on the owner's clock, and `count`, how many wait in all. `include_delivered: true` adds `delivered`, the ones rung or cancelled in the last 30 days.",
+    "description": "The owner's reminders still to ring, soonest first, each with `when`, its time worded on the owner's clock, and `count`, how many wait in all. `include_delivered: true` adds `delivered`, the ones that rang, were cancelled, or were skipped in the last 30 days.",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -5209,7 +5284,7 @@ const MANIFESTS = [
   {
     "slug": "reminder-update",
     "name": "Change a reminder",
-    "description": "Changes a reminder still to ring: its `text`, its `at` (an ISO 8601 date-time with its offset, or epoch milliseconds), or both. A reminder already rung or cancelled is not changed (`updated: false`, `reason: not_pending`); an unknown id gives `reason: not_found`. Returns the reminder, its new `when`, and `message`, what happened in a line for the owner.",
+    "description": "Changes a waiting reminder's `text`, its `at` (an ISO 8601 date-time with its offset, or epoch milliseconds), or both. A reminder that rang, was cancelled, or was skipped returns `updated: false` and `reason: not_pending`. An unknown id gives `reason: not_found`. Returns the reminder, its new `when`, and a `message` for the owner.",
     "author": "recued",
     "kind": "storage",
     "version": 1,

@@ -1,8 +1,8 @@
 import {
   zonedWallClockToEpochMs,
-  mailFollowUpLabel, mailFollowUpAutomaticReplyNotice, type MailFollowUpList, type MailFollowUpAddress, type MailFollowUp, type MailFollowUpCursor, type MailFollowUpGet, type MailFollowUpPage,
+  AI_AUTOMATION_OUTREACH_WORDS, mailFollowUpLabel, mailFollowUpAutomaticReplyNotice, type MailFollowUpList, type MailFollowUpAddress, type MailFollowUp, type MailFollowUpCursor, type MailFollowUpGet, type MailFollowUpPage,
   type MailFollowUpStart, type MailFollowUpReschedule, type MailFollowUpReplyTarget, type MailFollowUpReplyNotification, type ReminderMailReference,
-  type MailFollowUpSendIntent,
+  type MailFollowUpSendIntent, type MailFollowUpAutomationFollowUp,
 } from '@recued/contracts';
 import { e, stampZone } from '@recued/ui-shared';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
@@ -33,6 +33,9 @@ export interface MailFollowUpCallers {
   setReplyNotification(args: MailFollowUpReplyNotification): Promise<MailFollowUp>;
   /** D-408 slice 4 — absent on a client wired without it: the option is not offered. */
   setReplyPreparation?(args: import('@recued/contracts').MailFollowUpReplyPreparation): Promise<MailFollowUp>;
+  /** D-410 slice 12a, part 4 — give a watch to its mailbox's AI automation, or take it back (ruling 29). Absent on a client
+   *  wired without it: the choice is not offered. */
+  setAutomationFollowUp?(args: MailFollowUpAutomationFollowUp): Promise<MailFollowUp>;
   list(args?: MailFollowUpList): Promise<MailFollowUpPage>;
 }
 const active = (watch: MailFollowUp): boolean => ['waiting', 'needs_attention', 'draft_ready'].includes(watch.state);
@@ -53,6 +56,10 @@ export const createMailFollowUpSurface = (options: {
   interface Session {
     dialog: HTMLDialogElement; body: HTMLElement; footer: HTMLElement; title: HTMLElement;
     ref: ReminderMailReference | null; watch: MailFollowUp | null; eligible: boolean; reason?: string; recipients?: string[];
+    /** D-410 slice 12a, part 4 — the mailbox's AI automation that would follow the watch up, as `get` named it. */
+    automation?: { name: string };
+    /** Part 4 — the watch was given while this dialog showed it: its switch stays, to give it again once taken back. */
+    automationOffered?: boolean;
     intent: MailFollowUpSendIntent | null; pendingRows: MailFollowUpSendIntent[];
     zone: string; busy: boolean; editing: boolean; dirty: boolean; suspended: boolean;
     cursor: MailFollowUpCursor | null; rows: MailFollowUp[]; timer?: ReturnType<typeof setTimeout>;
@@ -98,6 +105,9 @@ export const createMailFollowUpSurface = (options: {
   };
   const focusReplyPreparation = (s: Session): void => {
     (s.body.querySelector<HTMLInputElement>('.mail-watch-reply-preparation input') ?? s.footer.querySelector<HTMLButtonElement>('button'))?.focus();
+  };
+  const focusAutomationFollowUp = (s: Session): void => {
+    (s.body.querySelector<HTMLInputElement>('.mail-watch-automation input') ?? s.footer.querySelector<HTMLButtonElement>('button'))?.focus();
   };
   /** D-408 slice 4 — what the option does, under it: unticked, nothing runs. */
   const PREPARATION_LABEL = 'Prepare a reply in Chat when they reply';
@@ -171,6 +181,25 @@ export const createMailFollowUpSurface = (options: {
       }));
       const hint = doc.createElement('small'); hint.textContent = PREPARATION_HINT;
       label.append(toggle, PREPARATION_LABEL, hint); s.body.append(label);
+    }
+    // D-410 slice 12a, part 4 — given to the mailbox's AI automation, or taken back (ruling 29): offered on a watch still
+    // waiting for one person where an automation would follow it up; and shown while it is given, to take it back, then
+    // for as long as this dialog shows the watch, to give it again (opened from its link, no automation is named).
+    if (watch.automation_follows_up === true) s.automationOffered = true;
+    if (options.callers.setAutomationFollowUp && (s.automationOffered === true
+      || active(watch) && s.automation !== undefined && (watch.waiting_for !== undefined || s.recipients?.length === 1))) {
+      const name = s.automation?.name;
+      const label = doc.createElement('label'); label.className = 'mail-watch-automation';
+      const toggle = doc.createElement('input'); toggle.type = 'checkbox'; toggle.checked = watch.automation_follows_up === true;
+      toggle.addEventListener('change', () => void run(s, async () => {
+        try {
+          const updated = await options.callers.setAutomationFollowUp!({ id: watch.id, expected_revision: watch.revision, enabled: toggle.checked });
+          if (owns(s)) { s.watch = updated; renderWatch(s); focusAutomationFollowUp(s); }
+        } catch (cause) { if (owns(s)) { renderWatch(s); focusAutomationFollowUp(s); } throw cause; }
+      }));
+      const hint = doc.createElement('small');
+      hint.textContent = toggle.checked ? AI_AUTOMATION_OUTREACH_WORDS.give_on(name) : AI_AUTOMATION_OUTREACH_WORDS.give_off;
+      label.append(toggle, AI_AUTOMATION_OUTREACH_WORDS.give(name), hint); s.body.append(label);
     }
     if (watch.state === 'delivery_failed' && watch.delivery_failure && options.callers.createReplacement) actions.append(button(watch.replacement_draft_id ? 'Open replacement draft' : 'Draft replacement', () => void prepareReplacement(s)));
     if (watch.state === 'delivery_failed' && watch.delivery_failure && options.openReceivedReply) actions.append(button('Open delivery report', () => void openReport(s)));
@@ -356,11 +385,32 @@ export const createMailFollowUpSurface = (options: {
       responder.value = pending?.waiting_for?.address ?? ''; responder.disabled = Boolean(pending);
       responder.addEventListener('change', () => { s.dirty = true; }); label.append(responder); s.body.append(label);
     }
+    // D-410 slice 12a, part 4 — given to the mailbox's AI automation at its start (ruling 29): offered only where one would
+    // follow it up, and only for one person, its only recipient or the one it waits for. Off as it starts.
+    let follows: HTMLInputElement | undefined;
+    if (options.callers.setAutomationFollowUp && s.automation) {
+      const name = s.automation.name;
+      const label = doc.createElement('label'); label.className = 'mail-watch-automation';
+      const box = doc.createElement('input'); box.type = 'checkbox'; box.checked = pending?.automation_follows_up === true;
+      const hint = doc.createElement('small');
+      const onePerson = (): boolean => s.recipients?.length === 1 || (responder?.value ?? '') !== '';
+      const sync = (): void => {
+        if (!onePerson()) box.checked = false;
+        box.disabled = !!pending || !onePerson();
+        hint.textContent = !onePerson() ? AI_AUTOMATION_OUTREACH_WORDS.one_person(name)
+          : box.checked ? AI_AUTOMATION_OUTREACH_WORDS.give_on(name) : AI_AUTOMATION_OUTREACH_WORDS.give_off;
+      };
+      box.addEventListener('change', () => { s.dirty = true; sync(); });
+      responder?.addEventListener('change', sync);
+      label.append(box, AI_AUTOMATION_OUTREACH_WORDS.give(name), hint); s.body.append(label); sync();
+      follows = box;
+    }
     const save = button(pending ? 'Check save' : 'Start reply watch', () => {
       if (s.busy) return;
       if (!pendingStarts.has(key) && (chosenAt === null || chosenAt <= now())) { error(s, 'Choose a future check time.'); time.focus(); return; }
       const request = pendingStarts.get(key) ?? { creation_id: doc.defaultView!.crypto.randomUUID(), mail_ref: s.ref!, check_at: chosenAt!, ...(notify.checked ? { notify_on_reply: true } : {}),
         ...(prepare?.checked ? { prepare_in_chat: true } : {}),
+        ...(follows?.checked ? { automation_follows_up: true } : {}),
         ...(responder?.value ? { waiting_for: { address: responder.value, recipients: s.recipients!.slice() } } : {}) };
       pendingStarts.set(key, request); s.dirty = true;
       void run(s, async () => {
@@ -373,6 +423,10 @@ export const createMailFollowUpSurface = (options: {
             if (request.prepare_in_chat && !watch.prepare_in_chat) {
               const note = doc.createElement('p'); note.setAttribute('role', 'status');
               note.textContent = 'The watch is started. This server cannot prepare replies in Chat yet: update Recued to use it.'; s.body.append(note);
+            }
+            if (request.automation_follows_up && !watch.automation_follows_up) {
+              const note = doc.createElement('p'); note.setAttribute('role', 'status');
+              note.textContent = AI_AUTOMATION_OUTREACH_WORDS.dropped; s.body.append(note);
             }
           }
         } catch (cause) {
@@ -501,6 +555,7 @@ export const createMailFollowUpSurface = (options: {
       else if (ref) void run(s, async () => {
         const result = await options.callers.get({ mail_ref: ref }); if (!owns(s)) return;
         s.eligible = result.eligible; s.reason = result.reason; s.watch = result.watch; s.recipients = result.recipients;
+        s.automation = result.automation;
         if (result.watch) pendingStarts.delete(JSON.stringify(ref));
         if (s.watch) renderWatch(s); else if (result.eligible) renderCreate(s);
         else { s.body.textContent = result.reason ?? 'Choose a sent email with confirmed reply headers.'; footer(s); }

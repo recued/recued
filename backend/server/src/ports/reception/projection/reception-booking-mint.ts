@@ -157,6 +157,7 @@ export interface ReceptionBookingMintSeamDeps {
   readonly readBooking: WorkEntityStore['readBooking'];
   /** Load the sealed reservation row by `request_id`. Server-side store only. */
   readonly findBooking: (request_id: string) => FormSubmissionSummary | null;
+  readonly bookingIntakeUrl?: (requestId: string) => string | undefined;
   /** Write the resolved pointer back onto the reception row. Best-effort — the
    *  booking carries `reception_record_id`, so the pair stays joinable without
    *  it and a retry repairs it. Absent → no back-pointer.
@@ -475,6 +476,11 @@ export const createReceptionBookingMintSeam = (
       error: err instanceof Error ? err.name : 'unknown',
     });
   }
+  // Contact resolution awaited. Another approval may have written the same
+  // booking in the meantime, including its host and confirmed slot.
+  const resolved = deps.readBooking(booking_id);
+  if (resolved) return resolved.id;
+
   // ⚠ NOT wrapped. A write failure PROPAGATES (3b) — see the header: this row
   // is the entire materialization, so swallowing would report a successful
   // approve that created nothing, and the pre-check above makes the retry safe.
@@ -527,11 +533,12 @@ export const createReceptionBookingMintSeam = (
       resolveEndpointTimezone(deps, row.endpoint_id),
     );
     try {
+      const intakeUrl = deps.bookingIntakeUrl?.(booking_request_id);
       const sent = await deps.notifyVisitor({
         booking_id: booking.id,
         sender_mail_instance: notifySender,
         subject,
-        body,
+        body: intakeUrl ? `${body}\n\nComplete your pre-appointment form: ${intakeUrl}` : body,
       });
       if (sent.notified !== true) {
         console.error('[reception] booking minted but the visitor was NOT told', {

@@ -4,6 +4,7 @@ import {
   MAIL_COMPOSE_REWRITE_ACTIONS,
   MAIL_DRAFT_BRIEF_MAX,
   type MailComposeAiAction,
+  type MailComposeModelSlot,
   type MailComposeMode,
   type MailComposeRewriteAction,
 } from '@recued/contracts';
@@ -16,6 +17,8 @@ export interface AiAssistSidebarProps {
   /** The one transformation awaiting its governed execute response. */
   busyAction?: MailComposeAiAction | null;
   brief?: string;
+  draftModels?: readonly { id: MailComposeModelSlot; label: string }[];
+  draftModelSlot?: MailComposeModelSlot;
   mode?: MailComposeMode;
   hasBody?: boolean;
   refineOpen?: boolean;
@@ -73,6 +76,12 @@ export const renderAiAssistSidebar = (props: AiAssistSidebarProps): string => {
       <label class="mail-compose-ai-brief-label">${props.mode === 'reply' ? 'What should your reply say?' : 'What should this email say?'}
         <textarea data-mail-compose-ai-brief rows="4" maxlength="${MAIL_DRAFT_BRIEF_MAX}"${disabledAttr}>${e(props.brief ?? '')}</textarea>
       </label>
+      ${props.draftModels?.length ? `<label class="mail-compose-ai-model">Model
+        <select data-mail-compose-ai-model${disabledAttr}>
+          <option value="">Automatic</option>
+          ${props.draftModels.map(model => `<option value="${model.id}"${model.id === props.draftModelSlot ? ' selected' : ''}>${e(model.label)}</option>`).join('')}
+        </select>
+      </label>` : ''}
       <button type="button" class="mail-compose-ai-action" data-action="mail-compose-ai-draft"${disabled || props.draftUnavailableReason ? ' disabled aria-disabled="true"' : ''}${drafting ? ' aria-busy="true"' : ''}>${draftLabel}</button>
       ${props.draftUnavailableReason ? `<p class="mail-compose-ai-help" role="status">${e(props.draftUnavailableReason)}</p>` : ''}
       ${props.askChat ? `<button type="button" class="mail-compose-ai-action" data-action="mail-compose-ai-chat"${disabled || props.askChatBusy ? ' disabled aria-disabled="true"' : ''}${props.askChatBusy ? ' aria-busy="true"' : ''}>${props.askChatBusy ? 'Opening Chat…' : 'Ask Chat about this draft'}</button>

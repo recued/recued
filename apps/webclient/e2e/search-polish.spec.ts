@@ -119,7 +119,10 @@ test('Today puts overdue and due-today work ahead of empty reminders and retains
   const reminderBounds = (await reminders.boundingBox())!;
   expect(overdueBounds.y + overdueBounds.height).toBeLessThanOrEqual(todayBounds.y);
   expect(todayBounds.y + todayBounds.height).toBeLessThanOrEqual(reminderBounds.y);
-  await expect(page.locator('.today-notice')).toBeVisible(); await expect(page.locator('.today-sources summary')).toContainText('need attention');
+  const sources = page.locator('.today-sources summary');
+  await expect(sources).toContainText('1 issue');
+  await sources.press('Enter');
+  await expect(page.locator('.today-notice')).toBeVisible();
   await expect(reminders).toContainText('No one-off reminders waiting');
   expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('recued-test-today-mutations') ?? '[]'))).toEqual([]);
   await page.screenshot({ path: info.outputPath('today-phone.png'), animations: 'disabled' });

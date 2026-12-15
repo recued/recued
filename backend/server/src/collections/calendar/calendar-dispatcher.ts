@@ -1,7 +1,7 @@
 import { normalizeCalendarMutationPatch } from './mutation-patch.js';
 import { assertReviewedResource, currentResourceReview } from '../../resource-review.js';
 import { captureCalendarResource } from './resource-review.js';
-import { currentPreapprovalIo } from '../../preapproval-io-context.js';
+import { currentPreapprovalIo, type ReviewedCalendarCreateDispatch } from '../../preapproval-io-context.js';
 /** D-117 Phase 6 — calendar dispatcher.
  *
  *  Eight kernel ingredients route through this module:
@@ -448,36 +448,90 @@ export const checkCalendarUpdate = (
   return { collection, existing, patch };
 };
 
-export const handleCalendarCreate = async (
+/** 2026-12-07 (the owner: "go ahead with A") — what an event update would change, as the chat's `calendar.update` asks
+ *  before the owner is: the fields whose value is not the event's already (`changes`), and the event as it stands, for a
+ *  refusal to name. */
+export interface CalendarUpdateCheck {
+  readonly changes: readonly string[];
+  readonly event: { readonly summary?: string; readonly start_at: number; readonly end_at: number; readonly is_all_day?: boolean;
+    readonly marked_private?: boolean };
+}
+/** 2026-12-07 (the owner: "go ahead with A") — the fields of a checked update (`checkCalendarUpdate`'s patch) whose value
+ *  is not what the event has already. A zone the event has none of is no change by itself: its times read the same. An
+ *  empty description is none. In the §36 season, the strength session moved to Friday at 16:00 on Thursday was moved
+ *  there again on three later evenings, each time on a new approval card. 2026-12-11 (D-343 §10.47; the owner: "go ahead
+ *  with the proposed approaches") — nor is another zone sent with times: the times are instants, and they decide a move.
+ *  In the season's 12-11 run, Sunday's and Monday's evenings sent the times the event had already with a zone it did not
+ *  have ("UTC", then "Europe/Dublin"), and each went to the owner as a new card. A zone sent alone is still a change. */
+export const calendarUpdateChanges = (existing: CanonicalEvent, patch: CalendarProviderPatch): string[] =>
+  Object.entries(patch).filter(([key, value]) => {
+    if (value === undefined) return false;
+    const now = (existing as unknown as Record<string, unknown>)[key];
+    if (key === 'timezone') return typeof now === 'string' && now !== '' && now !== value
+      && patch.start_at === undefined && patch.end_at === undefined;
+    if (key === 'description') return (now ?? '') !== (value ?? '');
+    return JSON.stringify(now) !== JSON.stringify(value);
+  }).map(([key]) => key);
+
+interface CalendarCreateInput {
+  slug: string;
+  calendar_id: string;
+  event: CreateEventInput;
+  /** Owner form's calendar binding, rechecked at handoff and before mirroring. */
+  beforeSend?: () => void;
+  onStored?: Parameters<CalendarCollection['applyVerifiedUpsert']>[3];
+}
+
+export const createCalendarAtProvider = async (
   deps: CalendarDispatcherDeps,
-  input: {
-    slug: string;
-    calendar_id: string;
-    event: CreateEventInput;
-    /** Owner form's calendar binding, rechecked at handoff and before mirroring. */
-    beforeSend?: () => void;
-  },
-): Promise<{ source_id: string; ical_uid: string }> => {
+  input: CalendarCreateInput,
+  reviewed?: ReviewedCalendarCreateDispatch,
+) => {
   const { collection } = checkCalendarCreate(deps, input);
+  const calendarId = reviewed?.calendar_id ?? input.calendar_id;
+  const checkCollection = () => {
+    if (deps.isPaused?.() || deps.getCollection(input.slug) !== collection) {
+      throw new RpcError('preapproval_stale', 'The reviewed calendar changed or is paused.', 409);
+    }
+  };
+  const check = reviewed ? () => { checkCollection(); reviewed.assertCurrent(); } : input.beforeSend;
   const event = withAllDayDays(input.event);
-  const payload = await callCalendarAdapter(input.slug, 'calendar-create', () =>
-    collection.provider.createEvent(input.calendar_id, event, input.beforeSend),
-  );
-  input.beforeSend?.();
-  if (!payload.event.source_id || payload.event.calendar_id !== input.calendar_id) {
+  const payload = await callCalendarAdapter(input.slug, 'calendar-create', () => {
+    if (!reviewed) return collection.provider.createEvent(calendarId, event, input.beforeSend);
+    if (!collection.provider.createReviewedEvent) throw new RpcError('preapproval_stale', 'The calendar can no longer create a verifiable event.', 409);
+    return collection.provider.createReviewedEvent(calendarId, event, reviewed.proof, () => {
+      checkCollection();
+      reviewed.beforeSend();
+    });
+  });
+  reviewed?.afterReturn();
+  check?.();
+  if (!payload.event.source_id || payload.event.calendar_id !== calendarId) {
     throw new RpcError('upstream_error', 'The calendar returned an event outside the selected calendar. Check that calendar before creating another event.', 502);
   }
+  return { collection, payload, check };
+};
+
+export const handleCalendarCreate = async (
+  deps: CalendarDispatcherDeps,
+  input: CalendarCreateInput,
+): Promise<{ source_id: string; ical_uid: string }> => {
+  const io = currentPreapprovalIo();
+  const reviewed = io?.prepareCalendarCreate ? await io.prepareCalendarCreate({
+    slug: input.slug, calendar_id: input.calendar_id, event: input.event,
+  }) : undefined;
+  const { collection, payload, check } = await createCalendarAtProvider(deps, input, reviewed);
   // ⛔ A UID asked for and not kept: Graph's `iCalUId` is read-only, so an
   // Outlook event made from an invite carries Exchange's own id, and the
   // Calendar Invites recipe never found it again by the invite's UID: every
   // update or cancellation added another event. Recued's copy keeps the UID
   // asked for, across every later sync (2026-11-26).
-  const asked = typeof event.ical_uid === 'string' && event.ical_uid !== '' ? event.ical_uid : undefined;
+  const asked = typeof input.event.ical_uid === 'string' && input.event.ical_uid !== '' ? input.event.ical_uid : undefined;
   const stored = asked === undefined || payload.event.ical_uid === asked
     ? payload
     : { ...payload, event: { ...payload.event, ical_uid: asked }, kept_ical_uid: asked };
   await collection.applyVerifiedUpsert(stored, undefined,
-    input.beforeSend ? () => { input.beforeSend!(); return true; } : undefined);
+    check ? () => { check(); return true; } : undefined, input.onStored);
   return { source_id: stored.event.source_id, ical_uid: stored.event.ical_uid };
 };
 

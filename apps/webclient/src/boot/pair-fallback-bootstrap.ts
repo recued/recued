@@ -80,6 +80,7 @@ import {
   type PairFinalizeLockProvider,
 } from '../auth/pair-code-success.js';
 import { createBrowserWebclientTransport } from '../realtime/browser-transport.js';
+import type { BrowserPushClick } from '../runtime/browser-reminder-routing.js';
 import {
   WEBCLIENT_LOCAL_KEYS,
   retireActiveProfile,
@@ -408,6 +409,7 @@ export interface PairFallbackBootstrapDeps {
    *  simply gets no switcher, which is the right reading for a host that has
    *  no roster to switch between. */
   profileStore?: WebclientProfileStore;
+  browserPushClick?: BrowserPushClick;
   tokenStore: WebclientTokenStore;
   transport: ReturnType<typeof createBrowserWebclientTransport>;
   handleRef: { current: WebclientHandle | null };
@@ -1443,6 +1445,7 @@ export const runBootstrapWithPairFallback = async (
         : {}),
       tokenStore: deps.tokenStore,
       transport: deps.transport,
+      browserPushClick: deps.browserPushClick,
       ...(currentInstanceId !== undefined ? { currentInstanceId } : {}),
       // The pair flow does not yet thread the active exposure profile
       // through `pair_metadata`. The Reception page renders "(none)"

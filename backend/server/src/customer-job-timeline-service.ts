@@ -73,7 +73,8 @@ export const createCustomerJobTimelineService = (deps: {
         .all(input.job_id,input.job_id) as Array<{ signoff_id: string }>).map(row => row.signoff_id);
       if (ids.length > 250) limit();
       if (!ids.includes(input.job_id)) fail('The original customer request is unavailable.');
-      const marks = ids.map(() => '?').join(',');
+      const invoiceTargets = [...new Set([...ids, ...job.invoices.map(invoice => invoice.signoff_id)])];
+      const marks = invoiceTargets.map(() => '?').join(',');
       const requests = ids.map(id => {
         const value = signoffs.receipt(id,readIntent);
         if (value.receipt.root_signoff_id !== input.job_id) fail('A saved request belongs to another job.');
@@ -99,26 +100,28 @@ export const createCustomerJobTimelineService = (deps: {
             if (refund.reversal) entries.push({ id: 'refund-reversal:'+refund.reversal.correction_id,title: 'Refund reversal entry last saved',amount: refund.amount,date: refund.reversal.reversed_on,label: 'Reversed on',state: 'Reversed',record: deps.records.ownerGet(OWNER,'refund_reversal',refund.reversal.correction_id) });
           }
         }
-        return { history,payments,entries };
+        const balanceIssue = invoice.billing_stage === 'balance'
+          ? { recorded_at: invoice.released_at, issued_on: invoice.issued_on, due_on: invoice.due_on } : undefined;
+        return { history,payments,entries,...(balanceIssue ? { balanceIssue } : {}) };
       });
       if (financial.reduce((n,f) => n+f.payments.length,0) > MAX) limit();
       const journals = ['customer_payment_corrections','customer_invoice_credits','customer_credit_corrections','customer_refund_actions','customer_refund_corrections']
-        .map(table => jobArchiveTableExists(deps.db,table) ? deps.db.prepare(`SELECT * FROM ${table} WHERE signoff_id IN (${marks}) ORDER BY rowid LIMIT 5001`).all(...ids) : []);
+        .map(table => jobArchiveTableExists(deps.db,table) ? deps.db.prepare(`SELECT * FROM ${table} WHERE signoff_id IN (${marks}) ORDER BY rowid LIMIT 5001`).all(...invoiceTargets) : []);
       if (journals.reduce((n,rows) => n+rows.length,0) > MAX) limit();
       const scheduleRows: Array<CustomerJobTimelineSchedule & { notified_at: number | null;drafted_at: number | null;last_draft_reference: string | null }> = [];
       for (const [table,kind] of [['quote_signoff_reminders','offer'],['quote_payment_reminders','payment']] as const) {
-        if (jobArchiveTableExists(deps.db,table)) scheduleRows.push(...deps.db.prepare(`SELECT ? AS kind,signoff_id AS request_id,due_at,revision,notified_at,drafted_at,last_draft_reference FROM ${table} WHERE signoff_id IN (${marks}) ORDER BY signoff_id`).all(kind,...ids) as typeof scheduleRows);
+        if (jobArchiveTableExists(deps.db,table)) scheduleRows.push(...deps.db.prepare(`SELECT ? AS kind,signoff_id AS request_id,due_at,revision,notified_at,drafted_at,last_draft_reference FROM ${table} WHERE signoff_id IN (${marks}) ORDER BY signoff_id`).all(kind,...invoiceTargets) as typeof scheduleRows);
       }
       if (jobArchiveTableExists(deps.db,'quote_completion_reminders')) scheduleRows.push(...deps.db.prepare(`SELECT 'completion' AS kind,r.completion_id AS request_id,r.due_at,r.revision,r.notified_at,r.drafted_at,r.last_draft_reference
         FROM quote_completion_reminders r JOIN quote_completion_signoffs c USING(completion_id) WHERE c.root_signoff_id=? ORDER BY r.completion_id`).all(input.job_id) as typeof scheduleRows);
       const references = new Set(scheduleRows.flatMap(row => row.last_draft_reference ? [row.last_draft_reference] : []));
       if (jobArchiveTableExists(deps.db,'customer_account_payment_reminder_invoices')) {
-        const reserved = deps.db.prepare(`SELECT DISTINCT reference FROM customer_account_payment_reminder_invoices WHERE signoff_id IN (${marks}) ORDER BY reference LIMIT 5001`).all(...ids) as Array<{ reference: string }>;
+        const reserved = deps.db.prepare(`SELECT DISTINCT reference FROM customer_account_payment_reminder_invoices WHERE signoff_id IN (${marks}) ORDER BY reference LIMIT 5001`).all(...invoiceTargets) as Array<{ reference: string }>;
         if (reserved.length > MAX) limit();reserved.forEach(row => references.add(row.reference));
       }
       const documents: Array<{ kind: string;reference: string;created_at: number;signoff_id: string | null;settings_ciphertext: string }> = [];
       for (const [table,kind] of [['customer_payment_receipt_drafts','Payment receipt'],['customer_refund_receipt_drafts','Refund or paid-credit receipt']] as const) {
-        if (jobArchiveTableExists(deps.db,table)) documents.push(...deps.db.prepare(`SELECT ? AS kind,reference,created_at,signoff_id,settings_ciphertext FROM ${table} WHERE signoff_id IN (${marks}) ORDER BY reference LIMIT 5001`).all(kind,...ids) as typeof documents);
+        if (jobArchiveTableExists(deps.db,table)) documents.push(...deps.db.prepare(`SELECT ? AS kind,reference,created_at,signoff_id,settings_ciphertext FROM ${table} WHERE signoff_id IN (${marks}) ORDER BY reference LIMIT 5001`).all(kind,...invoiceTargets) as typeof documents);
       }
       if (jobArchiveTableExists(deps.db,'customer_job_payment_statement_drafts')) documents.push(...deps.db.prepare("SELECT 'Job payment statement' AS kind,reference,created_at,NULL AS signoff_id,settings_ciphertext FROM customer_job_payment_statement_drafts WHERE job_id=? ORDER BY reference LIMIT 5001").all(input.job_id) as typeof documents);
       if (documents.length > MAX) limit();documents.forEach(row => references.add(row.reference));
@@ -170,8 +173,8 @@ export const createCustomerJobTimelineService = (deps: {
       if (entry.release) {
         add({ event_id: `request:${entry.signoff_id}:released`,category: 'work',recorded_at: entry.release.recorded_at,title: entry.revision ? 'Owner released added work' : 'Owner released work',
           details: [entry.scope],signoff_id: entry.signoff_id,action: 'receipt' });
-        add({ event_id: `invoice:${entry.signoff_id}`,category: 'money',recorded_at: entry.release.recorded_at,title: 'Invoice issued — '+entry.release.invoice_ref,
-          details: [money(entry.amount,entry.currency),'Due '+entry.release.due_on],business_date: { label: 'Issued on',value: entry.release.issued_on },signoff_id: entry.signoff_id,action: 'payment_history' });
+        add({ event_id: `invoice:${entry.signoff_id}`,category: 'money',recorded_at: entry.release.recorded_at,title: (entry.release.amount ? 'Deposit invoice issued — ' : 'Invoice issued — ')+entry.release.invoice_ref,
+          details: [money(entry.release.amount ?? entry.amount,entry.currency),'Due '+entry.release.due_on],business_date: { label: 'Issued on',value: entry.release.issued_on },signoff_id: entry.signoff_id,action: 'payment_history' });
       }
     }
     for (const [index,entry] of saved.completion.entries.entries()) {
@@ -188,7 +191,13 @@ export const createCustomerJobTimelineService = (deps: {
         title: entry.owner_action.action === 'close' ? 'Owner closed work after review' : 'Owner reopened work after review',
         details: ['This records the owner action on the saved completion request.'],signoff_id: entry.signoff_id,action: 'receipt' });
     }
-    for (const { history,payments,entries } of saved.financial) {
+    for (const { history,payments,entries,balanceIssue } of saved.financial) {
+      if (balanceIssue) add({
+        event_id: 'invoice:'+history.signoff_id, category: 'money', recorded_at: balanceIssue.recorded_at,
+        title: 'Balance invoice issued — '+history.invoice_ref,
+        details: [money(history.total,history.currency),'Due '+balanceIssue.due_on],
+        business_date: { label: 'Issued on', value: balanceIssue.issued_on }, signoff_id: history.signoff_id, action: 'payment_history',
+      });
       if (history.consistency !== 'matched') issues.push('Invoice '+history.invoice_ref+': current payment records need review in Records.');
       for (const { entry,record } of payments) add({
         event_id: `payment:${history.signoff_id}:${entry.payment_id}`,category: 'money',recorded_at: record ? record._record.updated_at : null,

@@ -84,10 +84,13 @@ export const createPreapprovalOriginAuthority = (deps: PreapprovalOriginAuthorit
      * of an existing target; an op grant does not confer that ownership. */
     validateActivationPermission(origin: PreapprovalOrigin, activation: PreapprovalActivation): void {
       resolve(origin);
+      if (activation.kind === 'mail_undo_send' && (origin.mode !== 'owner' || origin.entry !== 'owner_ui' || !origin.credential_id)) {
+        refuse('Undo Send requires your paired webclient.');
+      }
       if (origin.mode === 'contract' && (activation.kind === 'next_auto_run' || activation.kind === 'next_trigger')) {
         throw new RpcError('preapproval_unsupported', 'This contract has no grantable Arm or Trigger operation.', 409);
       }
-      if ((activation.kind === 'one_shot' || activation.kind === 'next_schedule')
+      if ((activation.kind === 'one_shot' || activation.kind === 'next_schedule' || activation.kind === 'mail_undo_send')
         && !deps.opAdmissionGate.isOpGranted(origin.source, 'core.schedule.recipe')) {
         refuse('The original contract does not permit scheduling this execution.');
       }

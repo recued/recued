@@ -29,6 +29,7 @@
  *        action) */
 
 import { describe, expect, it } from 'vitest';
+import { RpcError } from '@recued/contracts';
 
 import {
   PACKS_DISCLOSURE_ATTR,
@@ -760,5 +761,52 @@ describe('D-145 PA10 Slice K — notice lifecycle (DD#15)', () => {
     const second = rig.mount.getDisclosure()!;
     expect(second.blocks).toHaveLength(1);
     expect(second.blocks[0]!.items[0]!.detail).toBe('');
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════
+// D-410 ruling 17 — an install cancelled at the warning
+// ══════════════════════════════════════════════════════════════════
+
+describe('D-410 ruling 17 — an install cancelled at the warning of what it would let an AI automation\'s records start', () => {
+  it('keeps the notice of the last completed action and the dialog as the owner left it, saying nothing; Install then '
+    + 'installs', async () => {
+    const answers: Array<'cancel' | 'install'> = ['cancel', 'install'];
+    const rig = setupMount(
+      [
+        installedEntry(),
+        baseEntry({ slug: 'other-pack', manifest: baseManifest({ slug: 'other-pack', name: 'Other Pack' }) }),
+      ],
+      {
+        runUninstall: async () => ({
+          result: { ...okUninstallResult(), would_disable: [{ recipe_id: 'dependent-a', before: 'runnable', after: 'blocked' }] },
+        }),
+        runInstall: async () => {
+          // The warning's Cancel ends the call before it is sent, as the caller's own abort.
+          if (answers.shift() === 'cancel') throw new RpcError('aborted', 'Nothing was changed.', undefined, 'packs.install');
+          return { result: okInstallResult() };
+        },
+      },
+    );
+    await rig.mount.whenLoaded();
+    await driveUninstall(rig);
+    const notice = rig.mount.getDisclosure();
+    expect(notice).not.toBeNull();
+
+    rig.mount.clickSelectPack('other-pack');
+    await driveInstall(rig, 'other-pack');
+    // Nothing was sent: the uninstall's notice stands, nothing is said, and the dialog waits for Install again.
+    expect(answers).toEqual(['install']);
+    expect(rig.mount.getDisclosure()).toEqual(notice);
+    expect(findByAttr(rig.host, PACKS_DISCLOSURE_ATTR)).not.toBeNull();
+    expect(rig.mount.getDialogError()).toBeNull();
+    expect(rig.mount.getDialogOpenFor()).toBe('other-pack');
+    expect(rig.mount.isInstalling()).toBe(false);
+
+    await rig.mount.clickConfirmInstall();
+    expect(answers).toEqual([]);
+    expect(rig.mount.getDialogOpenFor()).toBeNull();
+    // The install completed, so its notice replaces the uninstall's: it has none.
+    expect(rig.mount.getDisclosure()).toBeNull();
   });
 });

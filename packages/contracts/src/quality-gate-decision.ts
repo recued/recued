@@ -25,6 +25,7 @@
  *  independence) + D-202 (§4 the 4a wiring). */
 
 import type { AuthorizationProvenance } from './ingredient-catalog.js';
+import { isEveryTimeLiftReason } from './op-terms.js';
 import {
   evaluateThreeConjunctGate,
   type AuthorizationVerdict,
@@ -66,7 +67,11 @@ export const resolveQualityGateDecision = (
 ): ThreeConjunctResult => {
   const { pre_lift_approval, lift_reason } = inputs.authorization_provenance;
   const mandatoryBusinessReview = lift_reason === 'review_commitment'
-    || lift_reason === 'review_quote_signoff' || lift_reason === 'review_approval_workflow' || lift_reason === 'review_customer_payment';
+    || lift_reason === 'review_quote_signoff' || lift_reason === 'review_approval_workflow' || lift_reason === 'review_customer_payment'
+    // D-410 slice 1a — an AI automation's cell asked: no quality delegation stands in for it either.
+    || lift_reason === 'ai_automation_cell'
+    // D-410 slice 1b — nor for a term that asks every time.
+    || isEveryTimeLiftReason(lift_reason);
   const authorization: AuthorizationVerdict =
     pre_lift_approval === 'never' && !mandatoryBusinessReview
       ? 'admit'

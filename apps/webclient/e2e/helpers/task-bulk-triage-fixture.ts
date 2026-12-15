@@ -6,12 +6,13 @@ import { createWorkEntityStore, ensureWorkEntitySchema } from '../../../../backe
 import { createWorkEntityResolver } from '../../../../backend/server/src/work-entity-resolver.js';
 import { createWorkEntityDispatchers } from '../../../../backend/server/src/work-entity-ingredients.js';
 import { makeWorkEntityCrudHandlers } from '../../../../backend/server/src/work-entity-crud-handler.js';
+import { createTaskDateBatches } from '../../../../backend/server/src/work-entity-task-date-batches.js';
 import { createContactStore } from '../../../../backend/server/src/storage/contact-store.js';
 import { handleContactGet, handleContactList, handleContactSearchLocal, handleContactResolve, handleContactUpsert } from '../../../../backend/server/src/contact-handler.js';
 
 /** Real owner CRUD and lifecycle handlers over SQLite. Only lost replies,
  * pending Source receipts, interruptions and read timing are simulated. */
-export const installTaskBulkTriageFixture = async (page: Page, options: { includeUndated?: boolean } = {}) => {
+export const installTaskBulkTriageFixture = async (page: Page, options: { includeUndated?: boolean; dateUndo?: boolean } = {}) => {
   const db = new Database(':memory:'); ensureWorkEntitySchema(db);
   const store = createWorkEntityStore(db), bus = createWarehouseEventBus(), resolver = createWorkEntityResolver(store);
   const now = Date.parse('2026-11-15T12:00:00Z');
@@ -38,7 +39,9 @@ export const installTaskBulkTriageFixture = async (page: Page, options: { includ
   store.writeTask({ id: 'done-b', source_id: 'recued.task', title: 'Finished approval', done: true, completed_at: now - 2000, priority: 'high', due_at: now - 86400000 }, now);
   store.writeTask({ id: 'readonly', source_id: 'readonly.task', title: 'Read-only task', done: true }, now);
   const dispatchers = createWorkEntityDispatchers({ store, resolver, bus, now: () => now + 1000 });
-  const handlers = makeWorkEntityCrudHandlers({ store, resolver, dispatchers, contactDisplay: contacts })!.handlers;
+  const taskDateBatches = options.dateUndo
+    ? createTaskDateBatches({ db, store, now: () => now + 1000, publish: dispatchers.ownerTaskWritten }) : undefined;
+  const handlers = makeWorkEntityCrudHandlers({ store, resolver, dispatchers, contactDisplay: contacts, taskDateBatches })!.handlers;
   const writes: Array<{ method: string; args: Record<string, unknown> }> = [];
   let hold: { method: string; id: string } | null = null, release: (() => void) | undefined;
   const failures = new Map<string, 'lost' | 'pending' | 'before' | 'unchanged'>(), pending = new Set<string>();
@@ -46,14 +49,16 @@ export const installTaskBulkTriageFixture = async (page: Page, options: { includ
   const client = { instance_id: 'task-triage-browser', client_kind: 'webclient' } as never;
   const pendingEntity = (entity: WorkEntity) => ({ ...entity, pending_write: { staged_at: now + 1000, operation: 'update', dirty_fields: ['priority', 'done', 'due_at', 'parent_project_id', 'assigned_contact_id'], state: 'awaiting_verify' } });
   await page.exposeFunction('__taskTriageRpc', async (method: string, raw: Record<string, unknown>) => {
-    const args = raw ?? {}, id = String(args.id ?? args.email ?? '');
+    const args = raw ?? {}, id = String(args.id ?? args.task_id ?? args.email ?? '');
     try {
       if (method === 'work_entity.get' && args.kind === 'project' && failedProjectReads.has(id)) throw new Error('Project lookup interrupted.');
       if (method === 'work_entity.search' && args.kind === 'project' && failedProjectSearch) throw new Error('Project search interrupted.');
       if (hold && ['work_entity.get', 'contact.get'].includes(hold.method) && method === hold.method && id === hold.id) {
         hold = null; await new Promise<void>(done => { release = done; });
       }
-      if (method === 'work_entity.source.list') return { result: { sources: store.listSources() } };
+      if (method === 'work_entity.source.list') return { result: {
+        sources: store.listSources(), ...(taskDateBatches ? { task_date_batch_available: true } : {}),
+      } };
       if (method === 'contact.get') {
         if (failedContactReads.has(id)) throw new Error('Contact lookup interrupted.');
         return { result: contactReplies.has(id) ? { contact: contactReplies.get(id)! } : await handleContactGet(contactDeps, args as { email: string }) };
@@ -65,7 +70,7 @@ export const installTaskBulkTriageFixture = async (page: Page, options: { includ
       }
       if (method === 'contact.resolve') return { result: await handleContactResolve(contactDeps, args) };
       const handler = handlers[method as keyof typeof handlers]; if (!handler) return undefined;
-      const mutation = method === 'work_entity.upsert' || method === 'work_entity.task.mark_done';
+      const mutation = method === 'work_entity.upsert' || method === 'work_entity.task.mark_done' || method === 'work_entity.task.date_batch.write';
       if (mutation) writes.push({ method, args: structuredClone(args) });
       const failure = mutation ? failures.get(id) : undefined;
       if (mutation) failures.delete(id);

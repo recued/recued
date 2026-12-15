@@ -17,6 +17,7 @@ const outcomes = {
   accepted: 'accepted the observation', confirmed: 'confirmed the saved observation with a fresh sample', unchanged: 'kept the saved observation unchanged',
   manual_priority: 'kept your manual entry because it has priority', protected_source: 'kept a protected source',
   before_handoff: 'declined an observation dated at or before automatic updates were allowed', older_observation: 'declined an older observation',
+  marked_incorrect: 'declined a reading marked incorrect',
 } as const;
 
 /** Minted only after native graph attestation. Human-readable text crosses the

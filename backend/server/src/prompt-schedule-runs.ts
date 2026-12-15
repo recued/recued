@@ -25,7 +25,7 @@ export const createPromptScheduleRuns = (deps: {
     if (Object.keys(args).some(key => !['schedule_id', 'cursor'].includes(key)) || typeof args.schedule_id !== 'string'
       || !args.schedule_id.trim() || args.schedule_id.length > 100) return bad('A schedule ID is required.');
     const saved = await deps.get(args.schedule_id);
-    if (saved.managed_by !== undefined) throw new RpcError('forbidden', 'This schedule belongs to the Agenda. Review it on the Agenda card.', 403);
+    if (saved.managed_by !== undefined) throw new RpcError('forbidden', 'This schedule belongs to your daily or weekly stream. Review its AI suggestions in the stream\'s settings on Today.', 403);
     let before = Number.MAX_SAFE_INTEGER;
     if (args.cursor !== undefined) {
       if (typeof args.cursor !== 'string' || !/^[A-Za-z0-9_-]{1,1024}$/.test(args.cursor)) return bad('Invalid scheduled prompt history cursor.');

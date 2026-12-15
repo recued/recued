@@ -132,6 +132,7 @@ export {
   isChannelCapability,
   type Channel,
   type ChannelCapability,
+  type ChannelClose,
 } from './channels/channel.js';
 export {
   createUiChannel,
@@ -175,6 +176,7 @@ export {
   type EmailSender,
   type OutboundEmail,
 } from './channels/email.js';
+export { mailOwnLines, type MailOwnLines } from './mail-own-lines.js';
 export {
   ASK_LANDING_RESPONSE_HEADERS,
   ASK_LANDING_VIA_KEY,
@@ -431,7 +433,12 @@ export interface NotificationBlock {
    *  UX half). Serialized against `submitAnswer` for the same `ask_id`:
    *  a reply that wins the race is processed normally and the cancel
    *  degrades to a no-op (`'not_open'`). Never throws on state. */
-  cancelAsk(ask_id: string, options?: { readonly note?: string }): Promise<'cancelled' | 'not_open'>;
+  cancelAsk(ask_id: string, options?: {
+    readonly note?: string;
+    /** D-410 ruling 23, step 23f — the owner is told why, wherever the ask went, even where its message cannot be
+     *  edited: the in-app card says it where the ask was, an email follows in its thread (`ChannelClose.tell`). */
+    readonly tell?: true;
+  }): Promise<'cancelled' | 'not_open'>;
 
   /** Boot recovery sweep (I-2 / I-4). Re-delivers still-`open` asks and
    *  re-dispatches `answered`-but-unhandled asks. Idempotent. Intended
@@ -812,11 +819,14 @@ export const createNotificationBlock = (
   /** Strip host-only ask controls before crossing a channel boundary. */
   const channelAskExtras = (extras: AskExtras | undefined, channel: Channel): AskExtras | undefined => {
     const review = channel.name === 'ui' ? extras?.resource_review : undefined;
-    if (extras?.note_prompt === undefined && extras?.body === undefined && !review) return undefined;
+    // D-410 slice 10, part 3 — a listed ask reaches the app's list alone, which says it is listed.
+    const listed = channel.name === 'ui' && extras?.listed_only === true;
+    if (extras?.note_prompt === undefined && extras?.body === undefined && !review && !listed) return undefined;
     return {
       ...(extras?.note_prompt !== undefined ? { note_prompt: extras.note_prompt } : {}),
       ...(extras?.body !== undefined ? { body: extras.body } : {}),
       ...(review ? { resource_review: review } : {}),
+      ...(listed ? { listed_only: true as const } : {}),
     };
   };
 
@@ -921,7 +931,7 @@ export const createNotificationBlock = (
     if (/^allow in this chat$/iu.test(label)) return 'Allowed in this chat.';
     return label === '' ? undefined : `Answered: ${label}.`;
   };
-  const closeOnAllChannels = async (ask: PendingAsk, note?: string): Promise<void> => {
+  const closeOnAllChannels = async (ask: PendingAsk, note?: string, tell?: true): Promise<void> => {
     if (ask.delivery_group_id) {
       if (!deliveries) throw new Error('Reminder delivery store is unavailable');
       await deliveries.withdraw(ask);
@@ -929,7 +939,7 @@ export const createNotificationBlock = (
     }
     for (const channel of channelsForAsk(ask)) {
       try {
-        await channel.closeAsk(ask.ask_id, note);
+        await channel.closeAsk(ask.ask_id, note, tell === true ? { tell, message: ask.message } : undefined);
       } catch {
         // best-effort — a stale prompt on an unreachable channel is
         // tolerable; the answer is already durably recorded.
@@ -1096,7 +1106,8 @@ export const createNotificationBlock = (
               extras?.body !== undefined && extras.body !== ''
                 ? extras.body.slice(0, ASK_BODY_MAX)
                 : undefined
-            );
+            )
+            && (existing.listed_only === true) === (extras?.listed_only === true);
           if (!same) {
             throw new Error(
               `NotificationBlock.ask: ask_id "${ask_id}" is already stored for a different ask`,
@@ -1119,7 +1130,10 @@ export const createNotificationBlock = (
           return { ask_id };
         }
         const resolved = await resolveAskChannels(channels);
-        const deliver = eligibleChannels(resolved.deliver);
+        // D-410 slice 10, part 3 — a listed ask goes to the app's list alone (`AskExtras.listed_only`): no messenger, no
+        // passive notice and no Bridge below, whatever the owner's settings; its one channel is what closes it.
+        const listed = extras?.listed_only === true;
+        const deliver = eligibleChannels(listed ? allChannels.filter((channel) => channel.name === 'ui') : resolved.deliver);
         // ⛔ THE PASSIVE NOTICE IS AUTHORITY-GATED TOO, AND IT WAS NOT.
         // `composePassiveAskBody` carries the ask's own TITLE AND TEXT, so
         // an unfiltered `passiveNotify` puts a protected review's content
@@ -1133,12 +1147,12 @@ export const createNotificationBlock = (
         // A module that wants awareness elsewhere while the answer stays
         // in one place has to say so; inferring that permission from
         // "it is only a notice" is the authority deciding itself.
-        const passiveNotify = eligibleChannels(resolved.passiveNotify);
+        const passiveNotify = listed ? [] : eligibleChannels(resolved.passiveNotify);
         const bridgeIneligible = protectedAuthority !== undefined
           && bridgeChannel !== undefined
           && !protectedAuthority.canDeliverTo(bridgeChannel);
-        const bridgePassiveNotify = bridgeIneligible ? 0 : resolved.bridgePassiveNotify;
-        const bridgeAsk = bridgeIneligible ? 0 : resolved.bridgeAsk;
+        const bridgePassiveNotify = bridgeIneligible || listed ? 0 : resolved.bridgePassiveNotify;
+        const bridgeAsk = bridgeIneligible || listed ? 0 : resolved.bridgeAsk;
         const fresh: NewPendingAsk = {
           ask_id,
           message,
@@ -1153,6 +1167,7 @@ export const createNotificationBlock = (
             ? { note_prompt: extras.note_prompt }
             : {}),
           ...(resourceReview ? { resource_review: resourceReview } : {}),
+          ...(listed ? { listed_only: true as const } : {}),
         // D-234 § 234.4f — TRUNCATED at entry, not refused: the far side wrote
         // it, and a reviewer who can read four pages of five is better served
         // than one who gets an error where the draft should be.
@@ -1195,7 +1210,8 @@ export const createNotificationBlock = (
         // ⚠ The predicate owns the expiry rule: an ask whose work expires inside
         // the window answers false and is delivered anyway, because holding it
         // would be a deletion wearing a deferral's clothes.
-        const held = deps.shouldHoldAsk?.(extras?.expires_at) ?? false;
+        // D-410 slice 10, part 3 — a listed ask wakes nobody: there is nothing of it to hold.
+        const held = !listed && (deps.shouldHoldAsk?.(extras?.expires_at) ?? false);
         if (!held) {
           await fanOutAsk(deliver, ask_id, message, options, extras, isProtectedAskKind(handler.kind));
         }
@@ -1277,7 +1293,7 @@ export const createNotificationBlock = (
           // Resolve the now-stale prompt on every delivered surface —
           // same close-broadcast the answered path runs (idempotent per
           // channel; best-effort inside `closeOnAllChannels`).
-          await closeOnAllChannels(ask, options?.note);
+          await closeOnAllChannels(ask, options?.note, options?.tell);
         }
       });
       return outcome;
@@ -1465,6 +1481,8 @@ export const createNotificationBlock = (
                 : {}),
               ...(current.body !== undefined ? { body: current.body } : {}),
               ...(current.resource_review ? { resource_review: current.resource_review } : {}),
+              // D-410 slice 10, part 3 — listed again, never delivered.
+              ...(current.listed_only === true ? { listed_only: true as const } : {}),
             },
           );
         });

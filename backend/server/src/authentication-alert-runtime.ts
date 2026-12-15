@@ -78,6 +78,7 @@ export const createAuthenticationAlertRuntime = (deps: {
   getPublicBaseUrl?: () => string | null;
   canRun?: () => boolean;
   intervalMs?: number;
+  mailboxWatchOwnsNotice?: (notice: AuthenticationAlertNotice) => boolean;
 }) => {
   let timer: ReturnType<typeof setInterval> | undefined;
   let running: Promise<void> | undefined; let stopped = false;
@@ -102,6 +103,9 @@ export const createAuthenticationAlertRuntime = (deps: {
         if (delivered >= 10) break;
         if (stopped || deps.canRun?.() === false) return;
         if (!deliverable(snapshot, notice)) continue;
+        // Keep a covered notice pending. If independent issues appear in
+        // this shared grant before recovery, the update can still be sent.
+        if (deps.mailboxWatchOwnsNotice?.(notice)) continue;
         const { message, hash } = authenticationAlertMessage(notice, deps.getPublicBaseUrl?.());
         await deps.auditLog.logActivity({ activity_id: notice.id, timestamp: notice.created_at, action: 'notification_fired', target: notice.group_id,
           detail: JSON.stringify({ ...message, link_url: message.link_url ?? hash }) });
@@ -112,7 +116,8 @@ export const createAuthenticationAlertRuntime = (deps: {
         deps.store.evaluate(snapshot);
         const currentGroup = snapshot.worklist.groups.find(group => group.id === notice.group_id);
         if (currentGroup && authenticationAlertGroupSignature(currentGroup) !== authenticationAlertGroupSignature(notice.group)) continue;
-        if (!deliverable(snapshot, notice) || !deps.store.claim(notice.id)) continue;
+        if (!deliverable(snapshot, notice) || deps.mailboxWatchOwnsNotice?.(notice)) continue;
+        if (!deps.store.claim(notice.id)) continue;
         delivered += 1;
         const push = (async () => deps.notifier.notify(message, undefined, { persisted_activity_id: notice.id, ui_link_url: hash }))();
         pushing = push;

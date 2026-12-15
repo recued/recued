@@ -39,9 +39,11 @@ import {
 } from '../collections/mail/imap-provider.js';
 import { CollectionStoppedError } from '../collections/stop-signal.js';
 import type {
+  InitialScanProgress,
   MailProvider,
   ProviderSyncCallback,
   ProviderSyncEvent,
+  ProviderSyncOptions,
 } from '../collections/mail/provider.js';
 import type { OAuthAccountStore } from '../collections/mail/oauth.js';
 
@@ -81,6 +83,13 @@ interface FakeState {
   mailboxOpenErrorPath?: string;
   fetchThrows?: boolean;
   fetches: Array<{ range: string | number[]; uidMode: boolean }>;
+  /** D-413 slice 2 — the ranges of the FETCHes that asked for bodies (`source`), in order. */
+  bodies?: Array<string | number[]>;
+  /** D-413 slice 2 — a FETCH answers in sequence order, as a server does, not in the order its UIDs were asked. */
+  fetchInSequenceOrder?: boolean;
+  /** D-413 slice 2 — the server drops the connection after this many messages of a FETCH of bodies (`bodies`) or of
+   *  UIDs and flags: the FETCH ends without an error, and the client is no longer usable. */
+  fetchEndsAfter?: { after: number; bodies: boolean };
   /** UIDVALIDITY as SELECT reports it; 1 when unset. */
   uidValidity?: number;
   /** Messages the open folder claims beyond those it holds: a FETCH then
@@ -90,7 +99,7 @@ interface FakeState {
   logoutHangs?: boolean;
   /** CONNECT never completes (until the client closes). */
   connectHolds?: boolean;
-  /** A FETCH stalls after this many messages (until the client closes). */
+  /** A FETCH of bodies stalls after this many messages (until the client closes). */
   fetchHoldsAfter?: number;
 }
 
@@ -190,6 +199,7 @@ class FakeClient extends EventEmitter implements ImapClient {
   ): AsyncIterable<FetchMessageObject> {
     if (this.state.fetchThrows) throw new Error('boom');
     this.state.fetches.push({ range, uidMode: _o?.uid === true });
+    if (_q.source === true) (this.state.bodies ??= []).push(range);
     const folder = this.state.folders.get(this.path);
     if (!folder) return;
     const highest = Math.max(0, ...folder.messages.map((m) => m.uid));
@@ -210,17 +220,31 @@ class FakeClient extends EventEmitter implements ImapClient {
           return message ? [message] : [];
         });
     let yielded = 0;
+    if (this.state.fetchInSequenceOrder) {
+      selected.sort((a, b) => (a && b ? folder.messages.indexOf(a) - folder.messages.indexOf(b) : 0));
+    }
     for (const m of selected) {
       if (!m) continue;
-      if (this.state.fetchHoldsAfter !== undefined && yielded >= this.state.fetchHoldsAfter) await this.held();
+      const ends = this.state.fetchEndsAfter;
+      if (ends && ends.bodies === (_q.source === true) && yielded >= ends.after) {
+        this.usable = false;
+        this.closed = true;
+        return;
+      }
+      // D-413 slice 2 — a first read lists UIDs and flags first, then fetches bodies: the hold is on the bodies.
+      if (this.state.fetchHoldsAfter !== undefined && _q.source === true && yielded >= this.state.fetchHoldsAfter) await this.held();
       yielded += 1;
       const index = folder.messages.indexOf(m);
+      const wanted = Array.isArray(_q.headers) ? _q.headers.map((name) => name.toLowerCase()) : null;
       yield {
         seq: m.seq ?? index + 1,
         uid: m.uid,
         source: m.source,
         flags: m.flags,
         internalDate: m.internalDate,
+        // D-413 slice 1 — `headers: [...]`: those lines of the header block alone, as imapflow hands them back.
+        ...(wanted ? { headers: Buffer.from(`${m.source.toString('utf8').split('\r\n\r\n', 1)[0]!.split('\r\n')
+          .filter((line) => wanted.includes(line.slice(0, line.indexOf(':')).toLowerCase())).join('\r\n')}\r\n\r\n`) } : {}),
       } as unknown as FetchMessageObject;
     }
   }
@@ -805,13 +829,93 @@ describe('ImapProvider — catching up on what it missed', () => {
       expect(await waitForCondition(() => cursorOf(store) === 3)).toBe(true);
     });
 
-    it('does not resume a mailbox renumbered while the server was down', async () => {
-      const store = makeDeliveryStore();
+    // D-413 slice 1 — a renumbered folder used to make the next start list the whole window and read every message in
+    // full, under new ids beside the old rows. Its rows are now matched to its messages by Message-ID.
+    const validityOf = (store: ReturnType<typeof makeDeliveryStore>): string | undefined => {
+      const raw = store.data.get(`imap.work.cursor.${Buffer.from('INBOX', 'utf8').toString('base64url')}`);
+      return raw === undefined ? undefined : (JSON.parse(raw) as { uid_validity: string }).uid_validity;
+    };
+    const lettered = (uid: number, letter: string, at: number): FakeMessage => ({
+      uid, source: makeRfc822({ subject: letter, messageId: `${letter}@example.com` }), internalDate: new Date(at),
+    });
+    /** The rows the collection holds, by source id: each one's Message-ID. */
+    const rows = (held: Record<string, string>): ProviderSyncOptions => ({
+      storedIds: async (_from, _to, folder) => (folder === 'INBOX' ? Object.keys(held) : []),
+      storedMessages: async (ids) => new Map(ids.filter((id) => id in held)
+        .map((id) => [id, { labels: [], complete: true, rfc_message_id: `${held[id]}@example.com` }])),
+      listingStart: () => Date.now() - 30 * DAY,
+    });
+    const renumbered = async (store: ReturnType<typeof makeDeliveryStore>): Promise<void> => {
       await firstSession(store);
-      h = newHarness({ seed: { INBOX: [mail(5, Date.now())] }, deliveryStore: store });
+      // While down, the server renumbered INBOX, reusing UIDs: B is now 1, A is 2; C was deleted; D arrived; E is old
+      // mail the mailbox never held.
+      h = newHarness({ seed: { INBOX: [
+        lettered(1, 'b', Date.now() - 5 * DAY),
+        lettered(2, 'a', Date.now() - 6 * DAY),
+        lettered(3, 'd', Date.now()),
+        lettered(4, 'e', Date.now() - 100 * DAY),
+      ] }, deliveryStore: store });
       h.state.uidValidity = 2;
       await h.provider.connect();
-      expect(h.provider.resumesFromCursor).toBe(false);
+    };
+
+    it('resumes a mailbox renumbered while the server was down, and lists none of its mail in full', async () => {
+      const store = makeDeliveryStore();
+      await renumbered(store);
+      expect(h.provider.resumesFromCursor).toBe(true);
+      const scanned: string[] = [];
+      await h.provider.initialScan({ backfill_days: 2, onMessage: async (m) => { scanned.push(m.source_id); return true; } });
+      expect(scanned).toEqual([]);
+    });
+
+    it('matches a renumbered folder\'s rows by Message-ID, in two steps, and reads in full only what no row held', async () => {
+      const store = makeDeliveryStore();
+      await renumbered(store);
+      await scan(2);
+      await h.provider.startSync(h.cb, rows({ '1@INBOX': 'a', '2@INBOX': 'b', '3@INBOX': 'c' }));
+      expect(await waitForCondition(() => validityOf(store) === '2')).toBe(true);
+      const seen = h.events.map((e) => [e.kind, e.source_id, e.state?.source_id ?? null]);
+      expect(seen).toEqual([
+        // Each matched row first to a key no UID can take: 1 and 2 swap.
+        ['state', '2@INBOX', 'renumbering-2-1@INBOX'],
+        ['state', '1@INBOX', 'renumbering-2-2@INBOX'],
+        // The row nothing matched: C is gone.
+        ['deleted', '3@INBOX', null],
+        // Then each to its new UID.
+        ['state', 'renumbering-2-1@INBOX', '1@INBOX'],
+        ['state', 'renumbering-2-2@INBOX', '2@INBOX'],
+        // D, which no row held, read in full; E is older than the window, and left.
+        ['updated', '3@INBOX', null],
+      ]);
+      expect(h.events.filter((e) => e.kind === 'state').every((e) => e.recovered === true)).toBe(true);
+      expect(h.events.at(-1)).toMatchObject({ recovered: true, message: { subject: 'd' } });
+      // One FETCH of headers for the folder, one in full for D, and nothing else read.
+      expect(h.state.fetches.filter((f) => f.range === '1:*')).toHaveLength(1);
+      expect(cursorOf(store)).toBe(5);
+    });
+
+    it('reads the window in full and deletes nothing when the mailbox cannot say what it holds', async () => {
+      const store = makeDeliveryStore();
+      await renumbered(store);
+      await scan(30);
+      await h.provider.startSync(h.cb);
+      expect(await waitForCondition(() => validityOf(store) === '2')).toBe(true);
+      expect(h.events.map((e) => [e.kind, e.source_id]).sort()).toEqual([
+        ['updated', '1@INBOX'], ['updated', '2@INBOX'], ['updated', '3@INBOX'],
+      ]);
+    });
+
+    it('keeps the cursor under the old numbering when the collection refuses a step, so the next start matches again', async () => {
+      const store = makeDeliveryStore();
+      await renumbered(store);
+      await scan(2);
+      await h.provider.startSync(async (event) => {
+        if (event.kind === 'deleted') throw new Error('collection unavailable');
+        h.events.push(event);
+      }, rows({ '1@INBOX': 'a', '2@INBOX': 'b', '3@INBOX': 'c' }));
+      expect(await waitForCondition(() => h.events.some((e) => e.kind === 'updated'))).toBe(true);
+      await sleep(50);
+      expect(validityOf(store)).toBe('1');
     });
 
     it('moves past what IDLE delivers, and holds after a batch it could not deliver', async () => {
@@ -1058,7 +1162,8 @@ describe('ImapProvider — close returns within the grace', () => {
     vi.useRealTimers();
     // A scan that did not reach the end of the folder is not complete.
     await expect(scanning).rejects.toBeInstanceOf(CollectionStoppedError);
-    expect(scanned).toEqual(['1@INBOX']);
+    // D-413 slice 2 — highest UID first: the newest mail comes in first.
+    expect(scanned).toEqual(['3@INBOX']);
   });
 
   it('reaches a folder still connecting, and the connect it cut short fails', async () => {
@@ -1284,5 +1389,148 @@ describe('canonicalizeImap', () => {
       source_part_id: 'part-0',
     });
     await expect(part.fetchBytes()).resolves.toEqual(bytes);
+  });
+});
+
+describe('D-413 slice 2 — an IMAP first read lists first, then reads only what is missing, newest first', () => {
+  const at = (daysAgo: number): Date => new Date(Date.now() - daysAgo * 86_400_000);
+  /** `n` messages, a day apart (or `stepDays` apart), the newest a day old: all inside a 30-day window when n ≤ 30. */
+  const inbox = (n: number, flags: Record<number, string[]> = {}, stepDays = 1): FakeMessage[] => Array.from({ length: n }, (_, i) => ({
+    uid: i + 1, source: makeRfc822({ messageId: `m${i + 1}@example.com` }), internalDate: at((n - i) * stepDays),
+    ...(flags[i + 1] ? { flags: new Set(flags[i + 1]) } : {}),
+  }));
+  /** The mailbox holds these, by UID: whole unless `complete: false`, with the flags it stored. */
+  const holding = (held: Record<number, { complete?: boolean; is_read?: boolean; is_flagged?: boolean }>) =>
+    async (ids: readonly string[]) => new Map(ids.flatMap((id) => {
+      const row = held[Number(id.split('@')[0])];
+      return row ? [[id, { labels: [], complete: row.complete ?? true, is_read: row.is_read ?? false, is_flagged: row.is_flagged ?? false }] as const] : [];
+    }));
+  const read = async (stored?: Parameters<typeof holding>[0], opts: { stopAt?: string; lookupFails?: boolean } = {}) => {
+    const scanned: string[] = [];
+    const progress: InitialScanProgress[] = [];
+    await h.provider.initialScan({
+      backfill_days: 30,
+      ...(opts.lookupFails ? { storedMessages: async () => { throw new Error('database unavailable'); } }
+        : stored ? { storedMessages: holding(stored) } : {}),
+      onProgress: (p) => { progress.push(p); },
+      onMessage: async (message) => {
+        if (message.source_id === opts.stopAt) return false;
+        scanned.push(message.source_id);
+        return true;
+      },
+    });
+    return { scanned, progress };
+  };
+
+  it('lists every UID with its flags, no bodies, then fetches bodies only for what the mailbox does not hold whole', async () => {
+    h = newHarness({ seed: { INBOX: inbox(5) } });
+    await h.provider.connect();
+    // 2 and 4 held whole with the flags they have; 3 held without its attachments.
+    const { scanned } = await read({ 2: {}, 3: { complete: false }, 4: {} });
+    expect(h.state.bodies).toEqual([[5, 3, 1]]);
+    expect(scanned).toEqual(['5@INBOX', '3@INBOX', '1@INBOX']);
+  });
+
+  it('reads again a held copy whose flags changed on the server, so the read leaves them right', async () => {
+    // Read and flagged on the phone since it was stored.
+    h = newHarness({ seed: { INBOX: inbox(3, { 2: ['\\Seen', '\\Flagged'] }) } });
+    await h.provider.connect();
+    const { scanned } = await read({ 1: {}, 2: { is_read: false, is_flagged: false }, 3: {} });
+    expect(scanned).toEqual(['2@INBOX']);
+  });
+
+  it('reads everything, newest first, when the mailbox cannot say what it holds', async () => {
+    h = newHarness({ seed: { INBOX: inbox(3) } });
+    await h.provider.connect();
+    const { scanned } = await read(undefined, { lookupFails: true });
+    expect(scanned).toEqual(['3@INBOX', '2@INBOX', '1@INBOX']);
+  });
+
+  it('tells the mailbox what it listed, what is missing, and how far back it has come by the server\'s own date', async () => {
+    h = newHarness({ seed: { INBOX: inbox(4) } });
+    await h.provider.connect();
+    const { progress } = await read({ 4: {} });
+    expect(progress[0]).toEqual({ listed: 4, missing: 3, read: 0, through: null });
+    // INTERNALDATE, not the Date header every message here shares.
+    expect(progress.slice(1).map((p) => [p.read, p.through])).toEqual([
+      [1, at(2).getTime()], [2, at(3).getTime()], [3, at(4).getTime()],
+    ].map(([n, t]) => [n, expect.closeTo(t as number, -3)]));
+  });
+
+  it('stopped partway (paused) and started again, reads no email twice and nothing it holds', async () => {
+    h = newHarness({ seed: { INBOX: inbox(5) } });
+    await h.provider.connect();
+    const held: Record<number, object> = {};
+    const first = await read(held, { stopAt: '3@INBOX' });
+    expect(first.scanned).toEqual(['5@INBOX', '4@INBOX']);
+    for (const id of first.scanned) held[Number(id.split('@')[0])] = {};
+    const second = await read(held);
+    expect(second.scanned).toEqual(['3@INBOX', '2@INBOX', '1@INBOX']);
+    expect(h.state.bodies).toEqual([[5, 4, 3, 2, 1], [3, 2, 1]]);
+  });
+
+  it('says how far back it has come only ever further back, when the server answers a batch oldest first', async () => {
+    h = newHarness({ seed: { INBOX: inbox(3) } });
+    h.state.fetchInSequenceOrder = true;
+    await h.provider.connect();
+    const { scanned, progress } = await read({});
+    expect(scanned).toEqual(['1@INBOX', '2@INBOX', '3@INBOX']);
+    const oldest = at(3).getTime();
+    expect(progress.slice(1).map((p) => p.through)).toEqual([0, 0, 0].map(() => expect.closeTo(oldest, -3)));
+  });
+
+  it('does not call a folder read when the connection closed while the read listed it', async () => {
+    h = newHarness({ seed: { INBOX: inbox(3) } });
+    h.state.fetchEndsAfter = { after: 1, bodies: false };
+    await h.provider.connect();
+    // The one UID it listed is held, so no FETCH of bodies follows to notice the closed connection.
+    await expect(read({ 1: {} })).rejects.toThrow('imap initial scan was incomplete');
+  });
+
+  it('does not call a folder read when the connection closed while its bodies came in', async () => {
+    h = newHarness({ seed: { INBOX: inbox(3) } });
+    h.state.fetchEndsAfter = { after: 1, bodies: true };
+    await h.provider.connect();
+    await expect(read({})).rejects.toThrow('imap initial scan was incomplete');
+  });
+
+  it('reads a large folder a batch at a time, the newest batch first', async () => {
+    h = newHarness({ seed: { INBOX: inbox(150, {}, 1 / 24) } });
+    await h.provider.connect();
+    const { scanned } = await read({});
+    expect(scanned).toHaveLength(150);
+    expect(h.state.bodies!.map((range) => (range as number[]).length)).toEqual([100, 50]);
+    expect((h.state.bodies![0] as number[])[0]).toBe(150);
+    expect((h.state.bodies![1] as number[])[0]).toBe(50);
+  });
+});
+
+describe('D-413 slice 3 — an IMAP first read from the mailbox\'s start, all mail included', () => {
+  const DAY_IN_MS = 86_400_000;
+  const message = (uid: number, daysAgo: number): FakeMessage => ({
+    uid, source: makeRfc822({ messageId: `s3-${uid}@example.com` }), internalDate: new Date(Date.now() - daysAgo * DAY_IN_MS),
+  });
+  const scanned = async (since: number | null | undefined): Promise<string[]> => {
+    h = newHarness({ seed: { INBOX: [message(1, 15 * 365), message(2, 50), message(3, 2)] } });
+    await h.provider.connect();
+    const got: string[] = [];
+    await h.provider.initialScan({
+      backfill_days: 30,
+      ...(since !== undefined ? { since } : {}),
+      onMessage: async (m) => { got.push(m.source_id); return true; },
+    });
+    return got;
+  };
+
+  it('all mail: every message the folder holds, the oldest included', async () => {
+    expect(await scanned(null)).toEqual(['3@INBOX', '2@INBOX', '1@INBOX']);
+  });
+
+  it('a stored start: nothing from before it', async () => {
+    expect(await scanned(Date.now() - 100 * DAY_IN_MS)).toEqual(['3@INBOX', '2@INBOX']);
+  });
+
+  it('without one, its days back, as a start\'s short scan asks', async () => {
+    expect(await scanned(undefined)).toEqual(['3@INBOX']);
   });
 });

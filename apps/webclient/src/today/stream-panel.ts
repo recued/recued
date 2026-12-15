@@ -1,5 +1,5 @@
 import {
-  getMessengerVendorDeclaration, MESSENGER_VENDOR_SLUGS,
+  getMessengerVendorDeclaration, MESSENGER_VENDOR_SLUGS, SITUATION_SUGGESTIONS_NOTES_MAX,
   type NotificationChannelToggleView, type NotificationDeliveryChannel, type SituationAgendaStatus, type SituationCloseDaySettings,
   type SituationDigestLookAhead, type SituationStreamKind, type SituationStreamPreview, type SituationStreamSettings, type SituationStreamStatus,
 } from '@recued/contracts';
@@ -8,6 +8,9 @@ import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { agendaWeekChoices } from '../settings/agenda-panel.js';
 import { CLOSE_DAY_PANEL_STYLES, mountCloseDayPanel } from '../settings/close-day-panel.js';
 import { deliveryCardStyles, nextDigestText } from '../settings/situation-delivery-panel.js';
+// D-410 slice 10 — what it sent links as it did in the app: a birthday's name, a digest's sentence (D-338 §11).
+import { situationRefHref } from '../data/situation-ref-href.js';
+import { safeMentions, setTextWithMentions } from '../shell/text-with-mentions.js';
 
 export const STREAM_PANEL_ATTR = 'data-today-stream';
 export const STREAM_DIALOG_ATTR = 'data-today-stream-dialog';
@@ -18,13 +21,14 @@ export interface StreamChannel { channel: NotificationDeliveryChannel; label: st
 
 /** D-340 slice 2 (§3.1, §3.7, ruling 11) — the streams' settings on Today: Daily and Weekly tabs,
  *  each its own schedule, with its parts, the channels it goes to, Save and Send now, and a preview
- *  of its next message with its full text on request (ruling 10). Close the day sits under the tabs
+ *  of its next message with its full text on request (ruling 10). Close the day has its own tab
  *  (D-343 §3.1). It reads the Agenda's status (`yours.agenda`), which names the streams on a server
  *  that keeps them. */
 export interface StreamPanelOptions {
   host: HTMLElement; document?: Document;
   read: () => Promise<SituationAgendaStatus>;
-  save: (stream: SituationStreamKind, settings: Partial<SituationStreamSettings>) => Promise<unknown>;
+  /** D-410 slice 10 — `automations`: whether this stream's message holds the digest, when the owner changed it. */
+  save: (stream: SituationStreamKind, settings: Partial<SituationStreamSettings>, automations?: boolean) => Promise<unknown>;
   sendNow: (stream: SituationStreamKind) => Promise<unknown>;
   preview: (stream: SituationStreamKind) => Promise<SituationStreamPreview>;
   /** The channels set up, for Send to. One that cannot be read leaves only "Every channel". */
@@ -34,10 +38,23 @@ export interface StreamPanelOptions {
 }
 
 const KINDS = ['daily', 'weekly'] as const;
+const CLOSE_DAY_TAB = 'close-day';
+type StreamTabKind = SituationStreamKind | typeof CLOSE_DAY_TAB;
 const TAB_NAMES: Readonly<Record<SituationStreamKind, string>> = { daily: 'Daily', weekly: 'Weekly' };
 const SEND_ME: Readonly<Record<SituationStreamKind, string>> = { daily: 'Send me my day', weekly: 'Send me my week' };
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
 const LOOK_AHEAD: ReadonlyArray<SituationDigestLookAhead> = [2, 3, 7, 14];
+/** D-410 slice 10 (§8, §17.1) — where the digest goes, said under its box: in a message of its own while this one is off,
+ *  in the other message, or nowhere. */
+const AUTOMATIONS_OWN: Readonly<Record<SituationStreamKind, string>> = {
+  daily: 'With “Send me my day” off, it comes in a message of its own at this time, on a day it has something to say.',
+  weekly: 'With “Send me my week” off, it comes in a message of its own on this day at this time, in a week it has something to say.',
+};
+const AUTOMATIONS_ELSEWHERE: Readonly<Record<SituationStreamKind, string>> = {
+  daily: 'It goes in Your week. Checking it here moves it to Your day.',
+  weekly: 'It goes in Your day. Checking it here moves it to Your week.',
+};
+const AUTOMATIONS_OFF = 'Off: Recued sends nothing about what they did.';
 const RUN_MODE: Readonly<Record<string, string>> = { stream: 'Daily', stream_manual: 'Send now', stream_week: 'Weekly', stream_week_manual: 'Send now' };
 const RUN_STATE: Readonly<Record<string, string>> = {
   sent: 'Sent', skipped: 'Nothing on, so nothing was sent', pending: 'Waiting to retry', sending: 'Sending',
@@ -86,6 +103,9 @@ export const streamCountsText = (counts: SituationStreamPreview['counts']): stri
     counts.agenda ? `${counts.agenda} agenda ${counts.agenda === 1 ? 'item' : 'items'}` : '',
     counts.due_today ? `${counts.due_today} due` : '',
     counts.reminders ? `${counts.reminders} ${counts.reminders === 1 ? 'reminder' : 'reminders'}` : '',
+    // D-410 slice 10 — what waits to go, and what the AI automations did, as the message has them.
+    counts.waiting ? `${counts.waiting} waiting to go` : '',
+    counts.automations ? `what ${counts.automations} AI ${counts.automations === 1 ? 'automation' : 'automations'} did` : '',
     counts.coming_up ? `${counts.coming_up} coming up` : '',
   ].filter(Boolean);
   return parts.length ? parts.join(', ') : 'nothing to send yet';
@@ -104,7 +124,7 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
     parent.appendChild(element);
     return element;
   };
-  node('p', LEDE, root, 'sd-lede');
+  const lede = node('p', LEDE, root, 'sd-lede');
   const tablist = node('div', undefined, root, 'stream-tabs');
   tablist.setAttribute('role', 'tablist');
   tablist.setAttribute('aria-label', 'Streams');
@@ -120,7 +140,7 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
   retry.hidden = true;
   let status: SituationAgendaStatus['streams'];
   let channels: StreamChannel[] = [];
-  let selected: SituationStreamKind = 'daily';
+  let selected: StreamTabKind = 'daily';
   let disposed = false;
   let busy = false;
   let generation = 0;
@@ -129,14 +149,19 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
     notice.setAttribute('role', error ? 'alert' : 'status');
   };
 
-  /** One tab: its button, and the form it shows. */
-  const tab = (kind: SituationStreamKind) => {
-    const button = node('button', TAB_NAMES[kind], tablist, 'stream-tab');
+  const tabButton = (kind: StreamTabKind, title: string) => {
+    const button = node('button', title, tablist, 'stream-tab');
     button.type = 'button';
     button.id = `stream-tab-${kind}`;
     button.setAttribute('role', 'tab');
     button.setAttribute('aria-controls', `stream-${kind}`);
     button.setAttribute('data-stream-tab', kind);
+    return button;
+  };
+
+  /** One stream tab: its button, and the form it shows. */
+  const tab = (kind: SituationStreamKind) => {
+    const button = tabButton(kind, TAB_NAMES[kind]);
     const form = doc.createElement('form');
     form.id = `stream-${kind}`;
     form.setAttribute('role', 'tabpanel');
@@ -177,6 +202,20 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
     const suggestions = check('suggestions', 'AI suggestions', parts);
     node('p', 'Recued’s AI looks the Agenda over, with times for what has none, clashes and what to prepare, and they come '
       + 'inside this message. If they cannot be made, the message says so, and ones that finish later are in Today.', parts, 'sd-hint');
+    // 2026-12-05 (the owner: "add the notes box and read-only view to the list", then "go ahead with item 7") — the
+    //   owner's own words for the suggestions, added after Recued's rules, and the request as it runs, to read: the
+    //   request itself is Recued's, since How often, Days of week and private items depend on its rules.
+    const notesField = node('label', undefined, parts, 'sd-field stream-notes');
+    node('span', 'My notes for suggestions', notesField);
+    const notes = node('textarea', undefined, notesField, 'rx-input');
+    notes.name = 'suggestions_notes'; notes.rows = 3; notes.maxLength = SITUATION_SUGGESTIONS_NOTES_MAX;
+    notes.placeholder = 'For example: keep it short, nothing before 8:00.';
+    const notesHint = node('p', 'Added after Recued’s own rules for the suggestions, which hold where the two differ: what '
+      + 'stays private, and which pursuits get a step.', parts, 'sd-hint');
+    const told = node('details', undefined, parts, 'stream-prompt');
+    node('summary', 'What the AI is told', told);
+    const toldText = node('p', undefined, told, 'sd-sent');
+    toldText.setAttribute('data-stream-prompt', '');
     const comingUp = check('coming_up', 'Coming up', parts);
     const ahead = select('look_ahead_days', 'Looks ahead', LOOK_AHEAD.filter(days => kind === 'daily' || days >= 7)
       .map(days => [String(days), `${days} days`] as const), node('label', undefined, parts, 'sd-field stream-ahead'));
@@ -187,6 +226,19 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
       + 'one. Urgent ones, and those for things you share with your household, still go at once.', parts, 'sd-hint') : undefined;
     const dueToday = kind === 'daily' ? check('due_today', 'Due today', parts) : undefined;
     const dueHint = kind === 'daily' ? node('p', 'What is due that day, on a day with no Agenda or reminders in it.', parts, 'sd-hint') : undefined;
+    // D-410 slice 10 (§8, §11 Q3, §17.1) — what the AI automations did, in this message, in the other one, or in neither:
+    // one choice for both tabs, offered while the server names it, as it does while the owner has an AI automation.
+    // Unchecked, it says which: in the other message, or off. Only a click here changes it, so a Save of this tab after the
+    // other moved it does not take it back.
+    const automationsBox = check('automations', 'What your AI automations did', parts);
+    const automationsHint = node('p', `A line for each of your AI automations: what it did on its own in the ${kind === 'weekly' ? '7 days' : '24 hours'} `
+      + 'before, the cases it resolved or handed to you, its new leads, and the calls it refused.', parts, 'sd-hint');
+    // Where it goes, in the same hint, so it sits under its box as the hint does.
+    automationsHint.append(' ');
+    const automationsWhere = node('span', undefined, automationsHint);
+    automationsWhere.setAttribute('data-stream-automations', '');
+    let automationsTouched = false;
+    automationsBox.addEventListener('change', () => { automationsTouched = true; });
     // D-340 slice 5 (§3.4) — one switch for every part, in every channel it goes to.
     const privateItems = check('include_private', 'Include private items', parts);
     const privateHint = node('p', `Private items, such as how you slept or a passport’s expiry, will be named in the channels this goes to${
@@ -233,6 +285,7 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
       weekday: weekday ? Number(weekday.value) : current()?.settings.weekday ?? 1, agenda: agenda.checked, coming_up: comingUp.checked,
       look_ahead_days: Number(ahead.value) as SituationDigestLookAhead, suggestions: agenda.checked && suggestions.checked,
       due_today: dueToday ? !agenda.checked && !reminding() && dueToday.checked : false, include_private: privateItems.checked,
+      suggestions_notes: notes.value.trim(),
       reminders: reminding(),
       channels: everyChannel.checked ? null : boxes.filter(box => box.checked).map(box => box.value as NotificationDeliveryChannel) });
     /** Only what the owner changed, and only what the server names, so a save keeps what it holds of
@@ -243,6 +296,14 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
       return Object.fromEntries(Object.entries(next).filter(([key, value]) => key in saved
         && JSON.stringify(value) !== JSON.stringify(saved[key as keyof SituationStreamSettings])));
     };
+    /** D-410 slice 10 — what a Save says of the digest: what its box holds, when that is not where it goes. A box not
+     *  clicked holds where it goes (`paintAutomations`), so only a click can make it differ. */
+    const automationsChange = (): boolean | undefined => {
+      const where = status?.ai_automation_digest;
+      return where !== undefined && automationsBox.checked !== (where === kind) ? automationsBox.checked : undefined;
+    };
+    /** Its box as the server holds it, unless clicked: after either tab's Save. */
+    const paintAutomations = () => { if (!automationsTouched) automationsBox.checked = status?.ai_automation_digest === kind; };
     const shape = () => {
       // AI suggestions come with the Agenda; Due today is for a day with none.
       suggestions.disabled = busy || !agenda.checked;
@@ -256,6 +317,18 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
       }
       if (dueToday && dueHint) { dueToday.parentElement!.hidden = agenda.checked || reminding(); dueHint.hidden = agenda.checked || reminding(); }
       privateItems.parentElement!.hidden = !named('include_private'); privateHint.hidden = !named('include_private');
+      // D-410 slice 10 — the digest's box, from a server that names where it goes, saying where it is when not here.
+      const where = status?.ai_automation_digest;
+      automationsBox.parentElement!.hidden = where === undefined; automationsHint.hidden = where === undefined;
+      automationsBox.disabled = busy || where === undefined;
+      automationsWhere.textContent = where === undefined ? '' : automationsBox.checked ? (enabled.checked ? '' : AUTOMATIONS_OWN[kind])
+        : where === (kind === 'daily' ? 'weekly' : 'daily') ? AUTOMATIONS_ELSEWHERE[kind] : AUTOMATIONS_OFF;
+      automationsWhere.hidden = automationsWhere.textContent === '';
+      // The notes and the request go with the AI suggestions, from a server that names them.
+      const suggesting = agenda.checked && suggestions.checked;
+      notesField.hidden = !(suggesting && named('suggestions_notes')); notesHint.hidden = notesField.hidden;
+      notes.disabled = busy || notesField.hidden;
+      told.hidden = !(suggesting && typeof current()?.suggestions_prompt === 'string');
       channelList.hidden = !someChannels.checked;
       if (weekday) for (const [index, [value, words]] of agendaWeekChoices(Number(weekday.value)).entries()) {
         const option = day.options[index]; if (option) { option.value = value; option.textContent = words; }
@@ -276,13 +349,15 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
     const paint = () => {
       const row = current(); if (!row || disposed) return;
       button.textContent = `${TAB_NAMES[kind]} · ${row.settings.enabled ? 'On' : 'Off'}`;
-      if (dirty && JSON.stringify(changes()) === '{}') dirty = false;
+      if (dirty && JSON.stringify(changes()) === '{}' && automationsChange() === undefined) dirty = false;
       if (!dirty) {
+        automationsTouched = false;
         const saved = row.settings;
         enabled.checked = saved.enabled; agenda.checked = saved.agenda; comingUp.checked = saved.coming_up;
         suggestions.checked = saved.suggestions; ahead.value = String(saved.look_ahead_days);
         if (dueToday) dueToday.checked = saved.due_today;
         privateItems.checked = saved.include_private === true;
+        notes.value = saved.suggestions_notes ?? '';
         if (remindersBox) remindersBox.checked = saved.reminders === true;
         if (weekday) weekday.value = String(saved.weekday);
         day.value = saved.day;
@@ -291,10 +366,17 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
         everyChannel.checked = saved.channels === null; someChannels.checked = saved.channels !== null;
         paintChannels(saved.channels);
       }
+      paintAutomations();
+      // The request as it runs now: the saved notes in it, not the draft's.
+      toldText.textContent = row.suggestions_prompt ?? '';
       shape();
       const { last_run: run, last_sent: sent } = row;
       const timing = runTimingText(run);
       results.innerHTML = `${run ? `<p>Last sent ${e(new Date(run.at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))} · ${e(RUN_MODE[run.mode] ?? run.mode)} · ${e(RUN_STATE[run.state] ?? run.state)}</p>${timing ? `<p class="sd-timing">${e(timing)}</p>` : ''}${sent?.text ? `<details><summary>What it sent</summary><p class="sd-sent">${e(sent.text)}</p></details>` : ''}` : '<p>Nothing has been sent yet.</p>'}`;
+      // D-410 slice 10 — the links it carried open from here too, as they did in its notice.
+      const sentText = results.querySelector('.sd-sent');
+      const sentMentions = safeMentions(sent?.mentions);
+      if (sentText !== null && sent?.text && sentMentions) setTextWithMentions(doc, sentText, sent.text, sentMentions, situationRefHref);
     };
     const showPreview = async () => {
       const own = generation;
@@ -309,12 +391,13 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
         next.textContent = 'Recued could not preview it just now.'; full.hidden = true;
       }
     };
-    const controls = () => [enabled, time, day, ...weekday ? [weekday] : [], agenda, suggestions, comingUp, ahead,
-      ...remindersBox ? [remindersBox] : [], ...dueToday ? [dueToday] : [], privateItems, everyChannel, someChannels, ...boxes, save, sendNow];
+    const controls = () => [enabled, time, day, ...weekday ? [weekday] : [], agenda, suggestions, notes, comingUp, ahead,
+      ...remindersBox ? [remindersBox] : [], ...dueToday ? [dueToday] : [], automationsBox, privateItems, everyChannel, someChannels, ...boxes, save, sendNow];
     const lock = (value: boolean) => { busy = value; for (const control of controls()) control.disabled = value; if (!value) shape(); };
     const write = async (what: 'save' | 'send') => {
       if (busy || disposed || !current()) return;
       const patch = what === 'save' ? changes() : undefined;
+      const automations = what === 'save' ? automationsChange() : undefined;
       if (patch && everyChannel.checked === false && boxes.every(box => !box.checked)) {
         message('Pick a channel, or send it to every channel you set up.', true); return;
       }
@@ -323,9 +406,9 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
       lock(true); retry.hidden = true;
       message(what === 'save' ? 'Saving…' : 'Sending…');
       if (owner) notice.focus({ preventScroll: true });
-      let reading = false;
+      let reading = false; let followed = false;
       try {
-        if (patch) { if (Object.keys(patch).length) await opts.save(kind, patch); }
+        if (patch) { if (Object.keys(patch).length || automations !== undefined) await opts.save(kind, patch, automations); }
         else await opts.sendNow(kind);
         if (disposed) return;
         reading = true;
@@ -333,16 +416,19 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
         if (disposed) return;
         status = read.streams;
         if (patch) dirty = false;
-        paint();
+        paint(); followed = true;
         message(what === 'save' ? `${TAB_NAMES[kind]} stream saved.` : 'Checked. It is sent only when something is on.');
         void showPreview();
       } catch (error) {
         if (!disposed) { message(error instanceof Error ? error.message : String(error), true); retry.hidden = !reading; }
       } finally {
         if (!disposed) { lock(false); if (doc.activeElement === notice) owner?.focus({ preventScroll: true }); }
+        // D-410 slice 10 — the other tab's digest box follows where it now goes, once the lock lifts.
+        if (!disposed && followed) for (const one of tabs) if (one.kind !== kind) one.followAutomations();
       }
     };
-    const edited = () => { if (!disposed && !busy) { dirty = JSON.stringify(changes()) !== '{}' || time.validity.badInput; shape(); } };
+    const edited = () => { if (!disposed && !busy) {
+      dirty = JSON.stringify(changes()) !== '{}' || automationsChange() !== undefined || time.validity.badInput; shape(); } };
     form.addEventListener('input', edited);
     form.addEventListener('change', edited);
     form.addEventListener('submit', event => { event.preventDefault(); void write('save'); });
@@ -353,32 +439,63 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
       paintChannels(everyChannel.checked ? null : boxes.filter(box => box.checked).map(box => box.value));
       if (busy) for (const box of boxes) box.disabled = true;
     };
-    return { kind, button, form, delivery, actions, preview, paint, showPreview, channelsArrived, dirty: () => dirty || time.validity.badInput };
+    const followAutomations = () => { if (disposed) return; paintAutomations(); shape(); };
+    return { kind, button, form, delivery, actions, preview, paint, showPreview, channelsArrived, followAutomations,
+      dirty: () => dirty || time.validity.badInput };
   };
   const tabs = KINDS.map(tab);
-  const choose = (kind: SituationStreamKind, focus = false) => {
+  const closeDayButton = opts.closeDay ? tabButton(CLOSE_DAY_TAB, 'Close the day') : undefined;
+  const closeDayHost = node('div', undefined, body, 'stream-close-day');
+  closeDayHost.hidden = true;
+  closeDayHost.id = `stream-${CLOSE_DAY_TAB}`;
+  closeDayHost.setAttribute('role', 'tabpanel');
+  const navigation: Array<{ kind: StreamTabKind; button: HTMLButtonElement; form: HTMLElement; actions?: HTMLElement }> = [...tabs];
+  if (closeDayButton) {
+    closeDayButton.hidden = true;
+    closeDayHost.setAttribute('aria-labelledby', closeDayButton.id);
+    navigation.push({ kind: CLOSE_DAY_TAB, button: closeDayButton, form: closeDayHost });
+  }
+  const footer = node('div', undefined, root, 'stream-footer');
+  const choose = (kind: StreamTabKind, focus = false) => {
+    const target = navigation.find(one => one.kind === kind && !one.button.hidden);
+    if (!target) return;
     const changed = kind !== selected;
     selected = kind;
-    for (const one of tabs) {
-      const on = one.kind === kind;
-      one.button.setAttribute('aria-selected', String(on)); one.button.tabIndex = on ? 0 : -1; one.form.hidden = !on;
-      one.actions.hidden = !on;
+    for (const one of navigation) {
+      const on = one === target;
+      one.button.setAttribute('aria-selected', String(on));
+      one.button.tabIndex = on ? 0 : -1;
+      one.form.hidden = !on;
+      if (one.actions) one.actions.hidden = !on;
     }
+    lede.hidden = feedback.hidden = footer.hidden = kind === CLOSE_DAY_TAB;
     if (changed && desktop?.matches) body.scrollTop = 0;
-    if (focus) tabs.find(one => one.kind === kind)!.button.focus();
-    void tabs.find(one => one.kind === kind)!.showPreview();
+    if (focus) target.button.focus();
+    if (kind !== CLOSE_DAY_TAB) void tabs.find(one => one.kind === kind)!.showPreview();
   };
-  for (const one of tabs) {
+  for (const one of navigation) {
     one.button.addEventListener('click', () => { choose(one.kind); });
-    // Arrow keys move between the tabs, as a tab list does.
     one.button.addEventListener('keydown', event => {
       if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
-      event.preventDefault(); choose(one.kind === 'daily' ? 'weekly' : 'daily', true);
+      const available = navigation.filter(entry => !entry.button.hidden);
+      const current = available.indexOf(one);
+      if (current < 0) return;
+      event.preventDefault();
+      const step = event.key === 'ArrowRight' ? 1 : -1;
+      choose(available[(current + step + available.length) % available.length]!.kind, true);
     });
   }
-  const closeDayHost = node('div', undefined, body, 'stream-close-day');
-  const closeDay = opts.closeDay ? mountCloseDayPanel({ host: closeDayHost, document: doc, read: opts.read, ...opts.closeDay, onToday: true }) : null;
-  const footer = node('div', undefined, root, 'stream-footer');
+  const closeDay = opts.closeDay && closeDayButton ? mountCloseDayPanel({
+    host: closeDayHost, document: doc, read: opts.read, ...opts.closeDay, onToday: true,
+    onAvailabilityChange(available) {
+      if (disposed) return;
+      if (!available && selected === CLOSE_DAY_TAB) {
+        const focused = doc.activeElement;
+        choose('daily', focused === closeDayButton || closeDayHost.contains(focused));
+      }
+      closeDayButton.hidden = !available;
+    },
+  }) : null;
   const placeActions = () => {
     const focused = doc.activeElement as HTMLElement | null;
     // Move the original actions and status. Each tab keeps its form and the same submit button.
@@ -481,7 +598,13 @@ ${CLOSE_DAY_PANEL_STYLES}
 [${STREAM_PANEL_ATTR}] .stream-channel-list { display: flex; flex-wrap: wrap; gap: 4px 16px; padding-left: 24px; }
 [${STREAM_PANEL_ATTR}] .stream-preview { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--fg-muted); }
 [${STREAM_PANEL_ATTR}] .stream-close-day { margin-top: 8px; }
+[${STREAM_PANEL_ATTR}] .stream-notes { align-self: stretch; }
+[${STREAM_PANEL_ATTR}] .stream-notes textarea { box-sizing: border-box; width: 100%; min-height: 64px; resize: vertical; font: inherit; }
+[${STREAM_PANEL_ATTR}] .stream-prompt { align-self: stretch; font-size: 12px; color: var(--fg-muted); }
+[${STREAM_PANEL_ATTR}] .stream-prompt summary { cursor: pointer; }
+[${STREAM_PANEL_ATTR}] .stream-prompt .sd-sent { max-height: 240px; overflow: auto; }
 @media (max-width: 640px) { [${STREAM_PANEL_ATTR}] .stream-tab { min-height: 44px; } }
+@media (max-width: 360px) { [${STREAM_PANEL_ATTR}] .stream-tab { padding-inline: 7px; } }
 dialog[${STREAM_DIALOG_ATTR}] { box-sizing: border-box; width: min(720px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); padding: 16px 20px 20px;
   border: 1px solid var(--border); border-radius: 10px; background: var(--bg); color: var(--fg); overflow: auto; }
 dialog[${STREAM_DIALOG_ATTR}]::backdrop { background: #0008; }

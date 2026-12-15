@@ -97,6 +97,7 @@ export interface ReceptionRecordOpenDeps {
   readonly open: (row: FormSubmissionSummary) => Promise<ReceptionSealedRecord>;
   /** The endpoint's name as the owner set it, or null when the endpoint is gone. */
   readonly formName: (endpoint_id: string) => string | null;
+  readonly readAttachment?: (row: FormSubmissionSummary) => ReceptionRecordOpenResult['attachment'];
 }
 
 const badRequest = (method: string, code: string, message: string): ReceptionRecordRpcError =>
@@ -459,11 +460,16 @@ export const openReceptionRecord = async (
     form_name = null;
   }
   const summary: ReceptionRecordSummary = booking ? toBookingSummary(row) : toSubmissionSummary(row);
+  const file = deps.readAttachment?.(row);
   return {
     record: form_name === null ? summary : { ...summary, form_name },
     form_name,
     visitor_email: emailField === '' ? null : emailField,
     answers,
+    ...(file ? { attachment: {
+      file_id: file.file_id, filename: file.filename,
+      ...(file.selection_revision ? { selection_revision: file.selection_revision } : {}),
+    } } : {}),
   };
 };
 

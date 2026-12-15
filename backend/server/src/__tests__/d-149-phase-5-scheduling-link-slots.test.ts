@@ -5,6 +5,7 @@ import type { FreeWindow } from '@recued/contracts';
 import {
   computeSchedulingLookAheadWindow,
   enumerateSchedulingSlots,
+  intersectWithAvailabilityWindows,
   isSlotAmongCandidates,
 } from '../ports/reception/transformations/scheduling-link-slots.js';
 import type { SchedulingLinkConfig } from '@recued/contracts';
@@ -17,6 +18,26 @@ const DAY = 24 * HOUR;
 // assertions below to hold (a non-aligned NOW makes the first candidate snap
 // forward). `1_700_000_000_000` is 800_000 ms past a 30-min boundary.
 const NOW = 1_700_000_000_000 - (1_700_000_000_000 % (30 * 60 * 1000)); // 1_699_999_200_000
+
+describe('scheduling link special hours', () => {
+  it('uses the local date and the changed offset across a daylight saving weekend', () => {
+    const window_start = Date.parse('2024-03-09T05:00:00Z');
+    const window_end = Date.parse('2024-03-11T05:00:00Z');
+    const windows = intersectWithAvailabilityWindows({
+      window_start, window_end, tz: 'America/New_York',
+      free_windows: [{ start_at: window_start, end_at: window_end }],
+      explicit_windows: [6, 0, 1].map(day_of_week => ({ day_of_week, start_minute: 0, end_minute: 1440 })),
+      special_hours: [
+        { date: '2024-03-09', hours: null },
+        { date: '2024-03-10', hours: { start_minute: 9 * 60, end_minute: 10 * 60 } },
+      ],
+    });
+    expect(windows).toEqual([
+      { start_at: Date.parse('2024-03-10T13:00:00Z'), end_at: Date.parse('2024-03-10T14:00:00Z') },
+      { start_at: Date.parse('2024-03-11T04:00:00Z'), end_at: window_end },
+    ]);
+  });
+});
 
 describe('D-149 P5 § A.5.2 — enumerateSchedulingSlots', () => {
   it('returns no slots when free_windows is empty', () => {

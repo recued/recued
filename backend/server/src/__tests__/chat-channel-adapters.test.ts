@@ -135,6 +135,7 @@ const createFakeChatStore = (): ChatStore & {
       messages.filter((row) => row.session_id === session_id),
     ),
     appendEgress: vi.fn(async () => {}),
+    listEgress: vi.fn(() => []),
     getEgress: vi.fn(async () => []),
   };
 };

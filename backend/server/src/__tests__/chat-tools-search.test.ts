@@ -336,6 +336,110 @@ describe('wrapRegistryWithToolsSearch — no imposed result cap (2026-08-20)', (
   });
 });
 
+describe('tools.search — exact lookup', () => {
+  const nativeName = 'officeroutines_apply_recipe';
+  const mcpAction = (catalogSlug: string, tool: string, op: string) => ({
+    ...mkEntry(`recued_op_recued-local.${catalogSlug}.${op}`, 2),
+    mcpBinding: { tool, catalogSlug },
+  });
+  const apply = mcpAction('office-catalog', nativeName, 'apply-in-office');
+  const other = mcpAction('other-catalog', nativeName, 'apply-in-other-office');
+  const list = mcpAction('office-catalog', 'officeroutines_list_recipes', 'list-office-recipes');
+  const match = ({ name, description, arg_schema }: ToolEntry) => ({ recipe_slug: name, description, args_schema: arg_schema });
+  const result = (res: ChatDispatchResult) => {
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error('lookup failed');
+    return res.result as Record<string, unknown>;
+  };
+
+  it('returns just the exact callable definition by slug or upstream MCP name', async () => {
+    let offerSearches = 0;
+    const reg = wrapRegistryWithToolsSearch(mkInner(CATALOG), {
+      enabled: true,
+      rawOpSource: () => [apply, list],
+      installOffers: async () => { offerSearches++; return []; },
+    });
+    for (const query of [nativeName, apply.name]) {
+      const res = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query }, CTX));
+      expect(res).toEqual({ query, match_count: 1, matches: [match(apply)], guidance: expect.any(String) });
+    }
+    expect(offerSearches).toBe(0);
+  });
+
+  it('keeps same-name choices visible and resolves the one on the requested connection', async () => {
+    const reg = wrapRegistryWithToolsSearch(mkInner([]), {
+      enabled: true,
+      rawOpSource: () => [apply, other, list],
+      mcpCatalogsForConnection: (connection) => new Set(connection === 'other-office' ? ['other-catalog'] : []),
+    });
+    const ambiguous = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: nativeName, limit: 1 }, CTX));
+    expect(ambiguous.matches).toEqual([match(apply), match(other)]);
+    expect(ambiguous.guidance).toContain('Identify the intended connection and action');
+    const scoped = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: nativeName, connection: 'other-office' }, CTX));
+    expect(scoped).toMatchObject({ connection: 'other-office', match_count: 1, matches: [match(other)] });
+    const miss = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: apply.name, connection: 'other-office' }, CTX));
+    expect(miss).toEqual({
+      query: apply.name, connection: 'other-office', match_count: 0, matches: [], guidance: expect.any(String),
+    });
+  });
+
+  it('finds a tool by keywords within the requested MCP connection', async () => {
+    const candidate = mcpAction('office-cli', 'officecli', 'officecli-command');
+    const command = { type: 'array', items: { type: 'string' } };
+    const cli = {
+      ...candidate,
+      mcpBinding: {
+        ...candidate.mcpBinding,
+        upstreamInputSchema: { type: 'object', properties: { command }, required: ['command'] },
+      },
+    };
+    let offerSearches = 0;
+    const reg = wrapRegistryWithToolsSearch(mkInner([]), {
+      enabled: true,
+      rawOpSource: () => [cli, mcpAction('other-cli', 'officecli', 'officecli-command')],
+      mcpCatalogsForConnection: (connection) => new Set(connection === 'office' ? ['office-cli'] : []),
+      installOffers: async () => { offerSearches++; return []; },
+    });
+    const query = 'OfficeCLI office MCP connection';
+    const res = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query, connection: 'office' }, CTX));
+    expect(res).toEqual({
+      query, connection: 'office', match_count: 1,
+      matches: [{
+        recipe_slug: cli.name, description: cli.description,
+        args_schema: expect.objectContaining({
+          required: ['connection', 'command'],
+          properties: { connection: expect.objectContaining({ type: 'string' }), command },
+        }),
+      }],
+      guidance: expect.stringContaining('connection argument'),
+    });
+    expect(offerSearches).toBe(0);
+  });
+
+  it('names the exact switched-off operation for the owner without returning its arguments', async () => {
+    const source = { channel: 'chat', actor: 'user_self', chat_session_id: 'cs1', user_id: 'owner' } as const;
+    const owner = { ...CTX, execution_source: source } as ChatDispatchContext;
+    const reg = wrapRegistryWithToolsSearch(mkInner([]), {
+      enabled: true,
+      rawOpSource: () => [other],
+      ownerTurnedOff: (source) => source === owner.execution_source
+        ? [{ entry: apply, tab: 'Ops' }, { entry: list, tab: 'Ops' }]
+        : [],
+      mcpCatalogsForConnection: (connection) => new Set(connection === 'office' ? ['office-catalog'] : []),
+    });
+    const res = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: nativeName, connection: 'office' }, owner));
+    expect(res.matches).toEqual([]);
+    expect(res.turned_off).toEqual([{
+      recipe_slug: apply.name, description: apply.description,
+      turn_on_under: 'Self (you) → Ops on the Contracts page',
+    }]);
+    const otherCaller = result(await reg.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: nativeName, connection: 'office' }, CTX));
+    expect(otherCaller).toEqual({
+      query: nativeName, connection: 'office', match_count: 0, matches: [], guidance: expect.any(String),
+    });
+  });
+});
+
 describe('wrapRegistryWithToolsSearch — D-247 D8 owner Tier-2 projection', () => {
   // Search is an exposure surface in its own right: a hidden recipe the owner
   // granted must be findable here too, or the grant works in the catalog and

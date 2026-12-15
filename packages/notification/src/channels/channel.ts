@@ -55,6 +55,14 @@ export const isChannelCapability = (s: unknown): s is ChannelCapability =>
 /** A delivery surface. The block calls every channel uniformly — a
  *  channel adapter names its vendor by construction (a leaf, not a flow
  *  controller), but the block treats them all the same. */
+/** D-410 ruling 23, step 23f — how a close is said beyond its note. `tell`: the owner is to be told why it closed, even
+ *  where its message cannot be edited (the in-app card says it where the ask was; an email follows in its thread);
+ *  `message`, the ask's own, for a channel that names it again. Absent: the close says nothing more than its note. */
+export interface ChannelClose {
+  readonly tell?: true;
+  readonly message?: NotificationMessage;
+}
+
 export interface Channel {
   /** Which channel this is. */
   readonly name: ChannelName;
@@ -117,7 +125,7 @@ export interface Channel {
    *  close). MUST be idempotent: closing an already-closed or unknown
    *  prompt is a no-op. D-343 — `note`: why it closed when no one answered it ("Replaced by a newer
    *  version."), which a channel that edits its message shows beneath it; others ignore it. */
-  closeAsk(ask_id: string, note?: string): Promise<void>;
+  closeAsk(ask_id: string, note?: string, close?: ChannelClose): Promise<void>;
 
   /** D-325's receipt-aware path. A definite refusal is not_delivered; a timeout,
    * disconnect or lost acknowledgement is unknown. Never silently fall back to

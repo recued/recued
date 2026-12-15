@@ -1287,6 +1287,8 @@ export interface ConnectionMcpHandlerDeps {
   /** Host gate at the tool/resource egress, after asynchronous credentials and
    * protocol negotiation. A refusal is not a delivery-uncertain result. */
   beforeRequest?: (call: ResolvedCall) => Promise<void>;
+  /** Recheck the installed tool at send time, after asynchronous admission. */
+  assertToolCurrent?: (record: ConnectionRow, call: ResolvedCall) => void;
   /** Decrypt at-rest `auth_ciphertext` to a typed `ConnectionAuth`.
    *  Boot site closes over `decodeAuthFromStorage` from
    *  `backend/server/src/connection-handler.ts` + the connection
@@ -2000,6 +2002,7 @@ export const createConnectionMcpHandler = (
       throw mapStreamDispatchError(error, record, call, d);
     }
     await deps.beforeRequest?.(call);
+    deps.assertToolCurrent?.(record, call);
     try {
       const reqId = nextRequestId++;
       const envelope = await session.requestMcp(reqId, d.method, d.jsonRpcParams, d.timeoutMs, d.onProgress);
@@ -2095,6 +2098,7 @@ export const createConnectionMcpHandler = (
       throw mapStreamDispatchError(error, record, call, d);
     }
     await deps.beforeRequest?.(call);
+    deps.assertToolCurrent?.(record, call);
     try {
       const reqId = nextRequestId++;
       const envelope = await session.requestMcp(reqId, d.method, d.jsonRpcParams, d.timeoutMs, d.onProgress);
@@ -2486,6 +2490,7 @@ export const createConnectionMcpHandler = (
         );
       }
       await deps.beforeRequest?.(call);
+      deps.assertToolCurrent?.(record, call);
       try {
         const envelope = await session.requestMcp(
           requestId,
@@ -2576,6 +2581,7 @@ export const createConnectionMcpHandler = (
     const bytesOut = new TextEncoder().encode(requestBody).byteLength;
 
     await deps.beforeRequest?.(call);
+    deps.assertToolCurrent?.(record, call);
     // ────────────── fetch with timeout ──────────────
     // `timeoutMs`, `subjectMeta`, `isWrite` are hoisted above the
     // transport branch (shared with the websocket path).

@@ -163,6 +163,17 @@ export const createPackUpdateStore = (db: Database.Database, codec: PreapprovalC
     async read(slug: string, actor: string, check: () => void): Promise<PackUpdateView> {
       const snapshot = await load(slug,check); return view(slug,snapshot.row,snapshot.state,actor,snapshot.history);
     },
+    /** D-410 ruling 17 — the plan `applyGroup` would write for `request`, read as it reads it and never written: none
+     *  where it writes nothing (a request naming the plan's stage, another revision, a plan of one pack, or a review
+     *  not the one tested; an apply or a release ends the test, so a plan applied or released has none). Who tested it,
+     *  and whether that test still holds, are the apply's own checks: a warning may name an apply that then fails,
+     *  never miss one that goes. */
+    async staged(request: PackUpdateApply, check: () => void): Promise<PreparedPackUpdate | undefined> {
+      const { state } = await load(request.pack_slug,check);
+      if (!state || state.request_id === request.request_id || state.revision !== request.expected_revision
+        || !state.target.dependencies?.length || state.qualification?.review_id !== request.review_id) return undefined;
+      return structuredClone(state.target);
+    },
     async stage(request: PackUpdateStage, actor: string, check: () => void, prepare: () => Promise<PreparedPackUpdate>): Promise<PackUpdateView> {
       request = structuredClone(request); const snapshot = await load(request.pack_slug,check), hash = digest(request);
       if (snapshot.state?.receipts?.some(item => item.receipt.request_id === request.request_id)) conflict('That request ID already names a completed apply.');

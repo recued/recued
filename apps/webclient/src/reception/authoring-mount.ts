@@ -70,7 +70,15 @@
 
 import { createActionDispatcher } from '@recued/ui-shared/action-dispatcher';
 // D-210 WS3 — the authoring default a fresh calendar end-mode seeds.
-import { INTAKE_FORM_CALENDAR_DEFAULT_DURATION_MINUTES, intakeFormChoiceText } from '@recued/contracts';
+import {
+  INTAKE_FORM_CALENDAR_DEFAULT_DURATION_MINUTES,
+  INTAKE_FORM_TARGET_KIND_SET,
+  intakeFormChoiceText,
+  intakeFormFieldsForRequestType,
+  intakeFormRequestType,
+  intakeFormTargetForRequestType,
+  type IntakeFormTargetKind,
+} from '@recued/contracts';
 
 import type {
   ApprovalLinkConfig,
@@ -87,6 +95,7 @@ import type {
 
 import {
   buildApprovalLinkFormModel,
+  parseOutlookBookingCalendarValue,
   buildDropLinkFormModel,
   buildEndpointCreateDispatch,
   buildEndpointPreviewDispatch,
@@ -98,6 +107,8 @@ import {
   buildStatusLinkSourceRef,
   readStatusLinkSourceId,
   INTAKE_FORM_CALENDAR_END_MODE_KEY,
+  INTAKE_FORM_REQUEST_TYPE_TARGET_KEY,
+  intakeFormRouteChoices,
   type IntakeFormCalendarEndMode,
   validateApprovalLinkFormConfig,
   validateDropLinkFormConfig,
@@ -115,7 +126,7 @@ import {
 } from './authoring-render.js';
 import type { ReceptionPageShell } from './page-shell.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
-import { buildViewAsVisitorModel, type ViewAsVisitorModel } from './view-as-visitor.js';
+import { buildViewAsVisitorModel, INTAKE_PREVIEW_REQUEST_TYPE_FIELD, type ViewAsVisitorModel } from './view-as-visitor.js';
 import { trackCustomerWorkspaceFocus } from './customer-workspace-focus.js';
 
 // ════════════════════════════════════════════════════════════════
@@ -241,6 +252,10 @@ const setConfigValue = (
   if (kind === 'intake_form' && key === 'form_definition.user_only_field_names' && Array.isArray(value)) {
     value = value.filter((row) => typeof row === 'string' && row.trim().length > 0).map((row) => (row as string).trim());
   }
+  if (kind === 'intake_form' && key === 'allow_additional_details' && value === false) {
+    delete config.allow_additional_details;
+    return;
+  }
   setPath(config, resolveConfigPath(kind, key), value);
 };
 
@@ -270,22 +285,59 @@ const firstEligibleCalendarField = (
   config: Record<string, unknown>,
   mode: 'end_field' | 'duration_field',
 ): string | undefined => {
-  const fields = getPath(config, 'form_definition.fields');
-  if (!Array.isArray(fields)) return undefined;
-  const start = getPath(config, 'submission_processing_rule.calendar_mapping.start_field');
-  const wanted = mode === 'duration_field'
-    ? (t: unknown) => t === 'number'
-    : (t: unknown) => t === 'date' || t === 'datetime';
-  for (const f of fields) {
-    if (f === null || typeof f !== 'object') continue;
-    const row = f as Record<string, unknown>;
-    if (typeof row.name !== 'string' || !wanted(row.type)) continue;
-    // An end field must differ from the start — the same rule the contract
-    // validator enforces, applied here so the seeded value is never DOA.
-    if (mode === 'end_field' && row.name === start) continue;
-    return row.name;
+  const model = buildIntakeFormFormModel(config as unknown as IntakeFormConfig);
+  const field = mode === 'end_field' ? model.calendar_end_field : model.calendar_duration_field;
+  return field?.options.find(option => option.value !== '')?.value;
+};
+
+const seedCalendarMapping = (config: Record<string, unknown>): void => {
+  if (getPath(config, 'submission_processing_rule.calendar_mapping') === undefined) {
+    setPath(config, 'submission_processing_rule.calendar_mapping.default_duration_minutes',
+      INTAKE_FORM_CALENDAR_DEFAULT_DURATION_MINUTES);
   }
-  return undefined;
+};
+
+const updateIntakePlacementField = (
+  config: Record<string, unknown>,
+  previous: unknown,
+  replacement?: string,
+): void => {
+  if (typeof previous !== 'string') return;
+  for (const path of [
+    'submission_processing_rule.fields_to_include_in_target',
+    'submission_processing_rule.fields_to_attach_as_metadata',
+  ]) {
+    const placements = getPath(config, path);
+    if (!Array.isArray(placements) || !placements.includes(previous)) continue;
+    setPath(config, path, replacement === undefined
+      ? placements.filter(name => name !== previous)
+      : placements.map(name => name === previous ? replacement : name));
+  }
+};
+
+const applyIntakeRequestTypeTarget = (config: Record<string, unknown>, index: number, value: unknown): void => {
+  const working = config as unknown as IntakeFormConfig;
+  const rule = working.submission_processing_rule;
+  const choice = intakeFormRouteChoices(working)[index];
+  if (!rule || choice === undefined) return;
+  const target = value as IntakeFormTargetKind;
+  const available = intakeFormRequestType(working.form_definition)?.values?.includes(choice);
+  if (value !== '' && (!INTAKE_FORM_TARGET_KIND_SET.has(target) || !available)) return;
+  const previousTarget = intakeFormTargetForRequestType(rule, choice);
+  const routes = (rule.request_type_targets ?? []).filter(route => route.request_type !== choice);
+  if (value !== '') routes.push({ request_type: choice, target_kind: target });
+  if (routes.length > 0) setPath(config, INTAKE_FORM_REQUEST_TYPE_TARGET_KEY, routes);
+  else deletePath(config, INTAKE_FORM_REQUEST_TYPE_TARGET_KEY);
+
+  if (target === 'calendar') seedCalendarMapping(config);
+  const nextTarget = value === '' ? rule.target_kind : target;
+  if (!available || previousTarget !== 'form_response' || nextTarget === 'form_response') return;
+  const include = rule.fields_to_include_in_target;
+  const placed = new Set([...include, ...rule.fields_to_attach_as_metadata, ...working.anti_spam.honeypot_fields]);
+  // Fill newly projected answers in the body while preserving any explicit placements.
+  const unplaced = intakeFormFieldsForRequestType(working.form_definition, choice)
+    .filter(field => !placed.has(field.name) && field.name !== '').map(field => field.name);
+  setPath(config, 'submission_processing_rule.fields_to_include_in_target', [...include, ...unplaced]);
 };
 
 const putConfigField = (
@@ -332,6 +384,26 @@ const putConfigField = (
     return;
   }
 
+  if (kind === 'intake_form' && key === 'form_definition.request_type_field') {
+    const previous = getPath(config, key);
+    const rows = getPath(config, 'form_definition.fields');
+    if (previous !== value && Array.isArray(rows)) {
+      deletePath(config, INTAKE_FORM_REQUEST_TYPE_TARGET_KEY);
+      for (const row of rows) {
+        if (row === null || typeof row !== 'object') continue;
+        delete row.show_for_request_type;
+        if (row.name === value) row.required = true;
+      }
+    }
+    if (typeof value === 'string' && value.length > 0) setPath(config, key, value);
+    else deletePath(config, key);
+    return;
+  }
+  if (kind === 'intake_form' && key.startsWith(`${INTAKE_FORM_REQUEST_TYPE_TARGET_KEY}.`)) {
+    applyIntakeRequestTypeTarget(config, Number(key.slice(INTAKE_FORM_REQUEST_TYPE_TARGET_KEY.length + 1)), value);
+    return;
+  }
+
   // D-210 WS3 — switching the intake TARGET to `calendar` seeds a usable
   // mapping. Without it the destination is born invalid: the end-mode control
   // derives to "a fixed length" but no end-spec key exists, so the owner would
@@ -341,14 +413,9 @@ const putConfigField = (
     kind === 'intake_form'
     && key === 'submission_processing_rule.target_kind'
     && value === 'calendar'
-    && getPath(config, 'submission_processing_rule.calendar_mapping') === undefined
   ) {
     setConfigValue(kind, config, key, value);
-    setPath(
-      config,
-      'submission_processing_rule.calendar_mapping.default_duration_minutes',
-      INTAKE_FORM_CALENDAR_DEFAULT_DURATION_MINUTES,
-    );
+    seedCalendarMapping(config);
     return;
   }
 
@@ -491,6 +558,8 @@ const applyFieldToConfig = (
 ): void => {
   const control = field.control as FieldDelegateEvent['control'] | 'repeater';
   const key = field.key as string;
+  if (kind === 'intake_form' && (key.startsWith(`${INTAKE_FORM_REQUEST_TYPE_TARGET_KEY}.`)
+    || key.startsWith('submission_processing_rule.calendar_mapping.'))) return;
   if (control === 'repeater') {
     const rows = (field.rows as ReadonlyArray<unknown>).map((row) =>
       row !== null && typeof row === 'object'
@@ -500,6 +569,8 @@ const applyFieldToConfig = (
     setConfigValue(kind, config, key, rows);
   } else if (control === 'multiselect') {
     setConfigValue(kind, config, key, [...(field.value as ReadonlyArray<unknown>)]);
+  } else if (kind === 'intake_form' && key === 'form_definition.request_type_field') {
+    if (field.value) setPath(config, key, field.value);
   } else {
     putConfigField(kind, config, key, control, field.value);
   }
@@ -534,6 +605,10 @@ export const seedWorkingConfig = (
     }
     // `is_new` (boolean) — skipped; it is a model flag, not a config field.
   }
+  if (kind === 'scheduling_link') {
+    const calendar = (initial as SchedulingLinkConfig | null)?.outlook_calendar;
+    if (calendar) config.outlook_calendar = { ...calendar };
+  }
   // D-220 Slice B (audit) — a template seed carries `template_version`
   // (provenance the endpoint row records), which the model has no field for.
   // Rebuilding the config from editable fields alone dropped it before
@@ -541,9 +616,18 @@ export const seedWorkingConfig = (
   // the kind's validator still bounds it at preview. (Owner-only field names
   // were carried the same way until the model grew its own repeater.)
   if (kind === 'intake_form' && initial !== null) {
-    const seed = initial as { template_version?: unknown };
+    const seed = initial as IntakeFormConfig;
+    if (seed.visitor_receipt) config.visitor_receipt = { ...seed.visitor_receipt };
+    if (seed.visitor_lookup) config.visitor_lookup = { ...seed.visitor_lookup };
     if (typeof seed.template_version === 'string' && config.template_version === undefined) {
       config.template_version = seed.template_version;
+    }
+    const rule = seed.submission_processing_rule;
+    if (rule?.request_type_targets?.length) {
+      setPath(config, INTAKE_FORM_REQUEST_TYPE_TARGET_KEY, rule.request_type_targets.map(route => ({ ...route })));
+    }
+    if (rule?.calendar_mapping) {
+      setPath(config, 'submission_processing_rule.calendar_mapping', { ...rule.calendar_mapping });
     }
   }
   if (kind === 'approval_link' && config.action_kind !== 'pick_time' && config.action_kind !== 'confirm_attendance') delete config.options;
@@ -610,6 +694,13 @@ export const removeRepeaterRow = (
   const arr = getPath(config, repeaterKey);
   if (!Array.isArray(arr)) return;
   if (Number.isInteger(rowIndex) && rowIndex >= 0 && rowIndex < arr.length) {
+    if (repeaterKey === 'form_definition.fields') {
+      const name = arr[rowIndex]?.name;
+      if (typeof name === 'string' && name === getPath(config, 'form_definition.request_type_field')) {
+        putConfigField('intake_form', config, 'form_definition.request_type_field', 'select', '');
+      }
+      updateIntakePlacementField(config, name);
+    }
     arr.splice(rowIndex, 1);
   }
 };
@@ -637,6 +728,14 @@ export interface FieldDelegateEvent {
   /** `el.checked` — meaningful for the `toggle` / `multiselect` controls. */
   readonly checked: boolean;
 }
+
+export const intakeFormEditChangesControls = (event: FieldDelegateEvent): boolean =>
+  event.fieldKey === 'submission_processing_rule.target_kind'
+  || event.fieldKey === 'form_definition.request_type_field'
+  || event.fieldKey === INTAKE_FORM_CALENDAR_END_MODE_KEY
+  || event.fieldKey?.startsWith(`${INTAKE_FORM_REQUEST_TYPE_TARGET_KEY}.`) === true
+  || (event.repeaterKey === 'form_definition.fields'
+    && ['name', 'label', 'type', 'values', 'show_for_request_type'].includes(event.rowField ?? ''));
 
 const FIELD_CONTROLS: ReadonlySet<string> = new Set([
   'text',
@@ -799,14 +898,31 @@ export const applyFieldDelegateEvent = (
     }
     if (row === null || typeof row !== 'object') return;
     const target = row as Record<string, unknown>;
+    if (event.repeaterKey === 'form_definition.fields' && event.rowField === 'name') {
+      updateIntakePlacementField(config, target.name, event.value);
+      if (typeof target.name === 'string' && target.name === getPath(config, 'form_definition.request_type_field')) {
+        setPath(config, 'form_definition.request_type_field', event.value);
+      }
+    }
     if (event.repeaterKey === 'form_definition.fields' && event.rowField === 'values') {
       setIntakeChoicesFromCell(target, event.value);
+      return;
+    }
+    if (event.repeaterKey === 'form_definition.fields' && event.rowField === 'show_for_request_type') {
+      if (typeof event.value === 'string' && event.value.length > 0) target.show_for_request_type = event.value;
+      else delete target.show_for_request_type;
       return;
     }
     target[event.rowField] = coerceCellValue(event, target[event.rowField]);
     return;
   }
   if (event.fieldKey === null) return;
+  if (kind === 'scheduling_link' && event.fieldKey === 'outlook_calendar' && typeof event.value === 'string') {
+    const calendar = parseOutlookBookingCalendarValue(event.value);
+    if (calendar) config.outlook_calendar = calendar;
+    else if (event.value === '') delete config.outlook_calendar;
+    return;
+  }
   // Multiselect — a checkbox per option carrying `data-option-value`.
   if (event.control === 'multiselect' && event.optionValue !== null) {
     const path = resolveConfigPath(kind, event.fieldKey);
@@ -979,7 +1095,8 @@ export const mountAuthoringForm = (
   opts: AuthoringFormMountOptions,
 ): AuthoringFormMount => {
   const { host, shell, kind } = opts;
-  const isNew = opts.initialConfig === undefined || opts.initialConfig === null;
+  // Prefilled link editors still create a new endpoint. Only the page is updated in place.
+  const isNew = kind !== 'reception_page' || opts.initialConfig == null;
   const workingConfig = seedWorkingConfig(kind, opts.initialConfig ?? null);
   let validation: AuthoringValidationSummary<string> | null = null;
   let disposed = false;
@@ -1046,11 +1163,16 @@ export const mountAuthoringForm = (
     if (disposed) return;
     const html = renderAuthoringForm(
       buildAuthoringView(kind, workingConfig, validation, isNew, approvalTargets),
-      { busy, error, preview, targetsLoading, targetsError },
+      { busy, error, preview, targetsLoading, targetsError,
+        localCalendarBookingSupported: shell.getState?.()?.local_calendar_booking_supported === true,
+        oneBookingAtATimeSupported: shell.getState?.()?.one_booking_at_a_time_supported === true,
+        outlookBookingCalendars: shell.getState?.()?.outlook_booking_calendars },
     );
     if (html !== lastHtml) {
       const active = host.ownerDocument?.activeElement as HTMLInputElement | null;
       const identity = active && host.contains(active) ? { ...active.dataset } : null;
+      const choicesText = identity?.repeaterKey === 'form_definition.fields' && identity.rowField === 'values'
+        ? active?.value : undefined;
       const selection = identity && typeof active?.selectionStart === 'number'
         ? { start: active.selectionStart, end: active.selectionEnd!, direction: active.selectionDirection ?? 'none' } : null;
       host.innerHTML = html;
@@ -1061,6 +1183,7 @@ export const mountAuthoringForm = (
       if (identity && !pendingFocus) {
         const next = Array.from(host.querySelectorAll?.<HTMLInputElement>('[data-field-key],[data-row-field],[data-action]') ?? []).find(el =>
           ['fieldKey', 'repeaterKey', 'rowIndex', 'rowField', 'action', 'optionValue'].every(key => el.dataset[key] === identity[key]) && !el.disabled);
+        if (next && choicesText !== undefined) next.value = choicesText;
         next?.focus({ preventScroll: true });
         if (next && selection && typeof next.selectionStart === 'number') next.setSelectionRange(selection.start, selection.end, selection.direction);
       }
@@ -1105,6 +1228,10 @@ export const mountAuthoringForm = (
   // `innerHTML` + loses focus, so keep the exception list explicit.
   const onFieldEdit = (event: FieldDelegateEvent): void => {
     if (busy || disposed) return;
+    if (event.fieldKey === INTAKE_PREVIEW_REQUEST_TYPE_FIELD) {
+      openPreview(event.value || undefined);
+      return;
+    }
     applyFieldDelegateEvent(kind, workingConfig, event);
     const clearsFeedback = error !== null || preview !== null;
     error = null; preview = null;
@@ -1114,12 +1241,7 @@ export const mountAuthoringForm = (
       if (getPath(workingConfig, 'on_action.target_kind')) loadApprovalTargets();
       else { targetsRevision++; targetsRequested = false; targetsLoading = false; targetsError = null; }
     }
-    const changesVisibleControls =
-      kind === 'intake_form'
-      && (event.fieldKey === 'submission_processing_rule.target_kind'
-        // D-210 WS3 — the destination mapping controls appear/disappear with the
-        // target, and the end-spec control swaps with the mode.
-        || event.fieldKey === INTAKE_FORM_CALENDAR_END_MODE_KEY);
+    const changesVisibleControls = kind === 'intake_form' && intakeFormEditChangesControls(event);
     if (validation !== null || changesVisibleControls || approvalChoice || clearsFeedback) {
       validation = null;
       render();
@@ -1186,6 +1308,23 @@ export const mountAuthoringForm = (
     });
   };
 
+  const openPreview = (requestType?: string): void => {
+    if (busy || kind === 'reception_page') return;
+    const packet = resolvePacketDeclaration();
+    if (packet === null) return;
+    const expiresAt = resolveExpiresAt();
+    runAction('preview', async () => {
+      const result = await shell.runPreview(buildEndpointPreviewDispatch({
+        kind,
+        packet_declaration: packet,
+        metadata: structuredClone(workingConfig),
+        ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+        ...(requestType !== undefined ? { intake_request_type: requestType } : {}),
+      }));
+      return { preview: buildViewAsVisitorModel({ result, now: now() }) };
+    });
+  };
+
   const handlers = {
     'reception-form-add-row': (dataset: DOMStringMap) => {
       if (busy) return;
@@ -1210,22 +1349,7 @@ export const mountAuthoringForm = (
     'reception-form-preview': () => {
       // The `reception_page` singleton has no preview path — its
       // `page.upsert` is a plain config write, no preview-hash gate.
-      if (kind === 'reception_page') return;
-      if (busy) return;
-      const packet = resolvePacketDeclaration();
-      if (packet === null) return;
-      const expiresAt = resolveExpiresAt();
-      runAction('preview', async () => {
-        const result = await shell.runPreview(
-          buildEndpointPreviewDispatch({
-            kind,
-            packet_declaration: packet,
-            metadata: structuredClone(workingConfig),
-            ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
-          }),
-        );
-        return { preview: buildViewAsVisitorModel({ result, now: now() }) };
-      });
+      openPreview();
     },
     'reception-form-submit': () => {
       if (busy) return;
@@ -1262,6 +1386,10 @@ export const mountAuthoringForm = (
   });
   const detachFields = attachFieldDelegator(host, onFieldEdit);
   render();
+  const unsubscribe = kind === 'scheduling_link' ? shell.subscribe?.(render) : undefined;
+  if (kind === 'scheduling_link' && shell.getState?.()?.local_calendar_booking_supported === undefined) {
+    void shell.loadPage?.().catch(() => {});
+  }
   if (kind === 'approval_link' && getPath(workingConfig, 'on_action.target_kind')) loadApprovalTargets();
 
   return {
@@ -1275,6 +1403,7 @@ export const mountAuthoringForm = (
       focusOwner?.dispose();
       detachActions();
       detachFields();
+      unsubscribe?.();
       host.innerHTML = '';
     },
   };

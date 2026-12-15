@@ -19,7 +19,7 @@ import {
   buildRecipeOpCoverage,
 } from '../mcp-server.js';
 import { buildPackOpResolution } from '../pack-inventory.js';
-import { buildRawOpToolDescriptors, visibleRawOps } from '../raw-op-tool-catalog.js';
+import { buildRawOpToolDescriptors, RAW_OP_TOOL_TITLE_MAX, rawOpToolTitle, visibleRawOps } from '../raw-op-tool-catalog.js';
 import {
   createChatRawOpDispatch,
   createChatRawOpSource,
@@ -877,5 +877,36 @@ describe('D-225 § 9.8.1 — chat’s catalog FILTERS by the turn’s contract',
     // why it is pinned: it must be a decision someone reads, not a hole.
     const entries = chatSource({ source: sourceful });
     expect(entries.length).toBeGreaterThan(0);
+  });
+});
+
+/** 2026-12-01 (the owner: "do ... MCP tool labels for the Claude directory") — the
+ *  directory's policy 5.E asks every tool for `title`, `readOnlyHint` and
+ *  `destructiveHint`. A raw op's title is its app's name and what it does. */
+describe('a raw op is titled by its app and what it does', () => {
+  it("titles an op with its app's name and the first sentence of its description", () => {
+    const titles = new Map(
+      buildRawOpToolDescriptors(scanInstalledPacks, (slug) => registry().get(slug)).map((d) => [d.wireName, d.title]),
+    );
+    expect(titles.get(READ_OP)).toBe('CRM: Search deals');
+    expect(titles.get(WRITE_OP)).toBe('CRM: Create a deal');
+  });
+
+  it('uses the op key without a description, leaves out a nameless app, and cuts a long title', () => {
+    expect(rawOpToolTitle('Qdrant', undefined, 'points.search')).toBe('Qdrant: points.search');
+    expect(rawOpToolTitle('Qdrant', 'Search points. Returns the closest first.', 'points.search')).toBe('Qdrant: Search points');
+    expect(rawOpToolTitle('Qdrant', 'Search points\nby vector.', 'points.search')).toBe('Qdrant: Search points');
+    expect(rawOpToolTitle('  ', 'Search points.', 'points.search')).toBe('Search points');
+    const long = rawOpToolTitle('App', 'x'.repeat(200), 'op');
+    expect(long).toHaveLength(RAW_OP_TOOL_TITLE_MAX);
+    expect(long.endsWith('…')).toBe(true);
+  });
+
+  it("puts the title on the door's tools/list, with the op's read or write hints", async () => {
+    type Listed = { tools: Array<{ name: string; annotations?: Record<string, unknown> }> };
+    const res = (await _testing.handleToolsList(depsFor())) as Listed;
+    const byName = new Map(res.tools.map((t) => [t.name, t.annotations]));
+    expect(byName.get(READ_OP)).toEqual({ title: 'CRM: Search deals', readOnlyHint: true, destructiveHint: false });
+    expect(byName.get(WRITE_OP)).toEqual({ title: 'CRM: Create a deal', readOnlyHint: false, destructiveHint: true });
   });
 });

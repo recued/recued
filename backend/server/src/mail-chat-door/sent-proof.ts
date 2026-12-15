@@ -1178,8 +1178,9 @@ export const createMailChatSentProof = (deps: MailChatSentProofDeps): MailChatSe
           log?.('info', 'chat mailbox message ignored: a later copy of an email already there', { chat_slug: ctx.slug });
           return;
         }
-        // The chat mailbox's first sync is a backfill: old mail, never a request.
-        if (!ctx.backfill_complete) return;
+        // The chat mailbox's first sync is a backfill: old mail, never a request. D-413 ruling 5: what its provider
+        // received after that sync began is new, so a request.
+        if (!ctx.backfill_complete && ctx.received_during_first_read !== true) return;
         // Recued's own answers, drafts, and what the chat mailbox itself sent —
         // but with one mailbox, the owner's email to themselves, which Gmail
         // files as sent.

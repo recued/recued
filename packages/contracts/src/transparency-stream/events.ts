@@ -289,6 +289,12 @@ export type TransparencyEvent =
       readonly kind: 'recued.multi_turn.loop_terminated';
       readonly total_rounds: number;
       readonly termination_reason: TransparencyMultiTurnTerminationReason;
+      /** D-410 slice 10 — with `waiting_for_approval`: what waits includes a call its AI automation's
+       *  Notify first holds for its time, which nobody is asked to approve and which goes unless the
+       *  owner stops it (§4.1). `all`: every held call does; `some`: others wait for an approval.
+       *  Absent: each waits for an approval. A field, not a reason, so an app that does not know it
+       *  still shows the line (its check refuses a reason it does not know). */
+      readonly held_for_its_time?: TransparencyHeldForItsTime;
     }
   | {
       /** D-137 Trio #E follow-on — per-turn token usage aggregate. Fires
@@ -429,6 +435,9 @@ export type TransparencyMultiTurnTerminationReason =
   | 'context_trim_livelock'
   /** The rest of the turn waits for an approval the owner has not answered. */
   | 'waiting_for_approval';
+/** D-410 slice 10 — `recued.multi_turn.loop_terminated`'s `held_for_its_time`. */
+export type TransparencyHeldForItsTime = 'all' | 'some';
+export const TRANSPARENCY_HELD_FOR_ITS_TIME: ReadonlyArray<TransparencyHeldForItsTime> = ['all', 'some'];
 export const TRANSPARENCY_MULTI_TURN_TERMINATION_REASONS: ReadonlyArray<TransparencyMultiTurnTerminationReason> = [
   'completed',
   'max_rounds_exhausted',
@@ -992,6 +1001,7 @@ export const validateTransparencyEvent = (
         TRANSPARENCY_MULTI_TURN_TERMINATION_REASONS,
         issues,
       );
+      if (ev.held_for_its_time !== undefined) requireEnum(ev, 'held_for_its_time', TRANSPARENCY_HELD_FOR_ITS_TIME, issues);
       break;
     case 'recued.token_usage':
       requireFiniteNumber(ev, 'input_tokens', issues);

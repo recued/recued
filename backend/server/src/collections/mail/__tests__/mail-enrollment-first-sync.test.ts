@@ -32,7 +32,10 @@ afterEach(async () => {
 
 /** Real OAuth exchange, Gmail provider, SQLite instance store, and collection
  * lifecycle. Only Google's HTTP responses and the WS delivery are fixtures. */
-const setup = (opts: { vaultLocked?: boolean; emptyFirstPage?: boolean; backfillDays?: number } = {}) => {
+/** D-413 slice 3 — the list shows where the mailbox's mail starts: here, the year it stored when it was enrolled. */
+const storedHistory = (h: ReturnType<typeof setup>) => ({ from: h.stack.instances.get('mail', 'work')!.config.history_from as number });
+
+const setup = (opts: { vaultLocked?: boolean; emptyFirstPage?: boolean; backfillDays?: number; historyFrom?: number | 'all' } = {}) => {
   const db = new Database(':memory:');
   const bus = createWarehouseEventBus();
   const registry = createCollectionRegistry();
@@ -102,6 +105,7 @@ const setup = (opts: { vaultLocked?: boolean; emptyFirstPage?: boolean; backfill
   const enroll = () => handleCollectionEnrollOAuth({ registry, mailEnroll: stack.enrollDeps }, {
     provider: 'gmail', account_slug: 'work', code: 'fixture-code', redirect_uri: 'https://fixture.example/oauth',
     ...(opts.backfillDays !== undefined ? { backfill_days: opts.backfillDays } : {}),
+    ...(opts.historyFrom !== undefined ? { history_from: opts.historyFrom } : {}),
   });
   const listeners = new Set<(message: unknown) => void>();
   const ws: WebclientWsClient = {
@@ -136,15 +140,41 @@ const setup = (opts: { vaultLocked?: boolean; emptyFirstPage?: boolean; backfill
   };
 };
 
+/** D-413 slice 2 — the listings a first read of `days` makes as of `now`: a month at a time from a day ahead of now,
+ *  newest first, each reaching a day into the next older one, never before the window's start. */
+const windowQueries = (days: number, now = Date.now()): string[] => {
+  const DAY_MS = 86_400_000;
+  const start = now - days * DAY_MS;
+  const out: string[] = [];
+  for (let to = now + DAY_MS; to > start;) {
+    const from = Math.max(start, to - 30 * DAY_MS);
+    out.push(`after:${Math.floor(Math.max(start, from - DAY_MS) / 1000)} before:${Math.ceil(to / 1000)}`);
+    to = from;
+  }
+  return out;
+};
+
 describe('Mail enrollment does not wait for the first sync', () => {
   it('D-325 carries the chosen history window through the RPC bridge into the actual Gmail scan', async () => {
     const h = setup({ backfillDays: 400 });
     await h.enroll();
     await vi.advanceTimersByTimeAsync(0);
     expect(h.stack.instances.get('mail', 'work')?.config.backfill_days).toBe(400);
-    expect(h.scanQueries).toEqual(['newer_than:400d']);
     h.releaseScan(200);
     await vi.advanceTimersByTimeAsync(0);
+    // D-413 slice 2 — the window is listed a month at a time, newest first, back to its start, 400 days ago.
+    expect(h.scanQueries).toEqual(windowQueries(400));
+  });
+
+  it('D-413 slice 3 — carries the year setting through the OAuth bridge: all mail lists with no lower date', async () => {
+    const h = setup({ historyFrom: 'all' });
+    await h.enroll();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.stack.instances.get('mail', 'work')?.config.history_from).toBe('all');
+    h.releaseScan(200);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.scanQueries.filter((q) => !q.includes('after:'))).toHaveLength(1);
+    expect(h.scanQueries.at(-1)).toMatch(/^before:\d+$/u);
   });
 
   it('answers the OAuth RPC before a slow Gmail backfill reaches the webclient deadline', async () => {
@@ -161,8 +191,10 @@ describe('Mail enrollment does not wait for the first sync', () => {
     expect(h.conn.pendingCount()).toBe(0);
     expect(h.stack.instances.get('mail', 'work')).toMatchObject({ last_synced_at: null, backfill_complete: false });
     expect(h.credentials.get('gmail.work.refresh_token')).toBe('fixture-refresh');
-    expect((await handleMailList(h.stack.enrollDeps)).instances[0]?.sync_status).toEqual({
+    expect((await handleMailList(h.stack.enrollDeps)).instances[0]?.sync_status).toEqual({ history: storedHistory(h),
       access_verified: false, initial_sync_complete: false,
+      // D-413 slice 2 — the first read, still listing: nothing read yet, its total not known.
+      first_read: { through: null, read: 0, total: null, eta_ms: null, paused: false },
     });
 
     await vi.advanceTimersByTimeAsync(WEBCLIENT_RPC_DEFAULT_TIMEOUT_MS + 5_000);
@@ -178,7 +210,7 @@ describe('Mail enrollment does not wait for the first sync', () => {
     expect(h.stack.instances.get('mail', 'work')).toMatchObject({ auth_state: 'healthy', backfill_complete: true });
     expect(h.stack.instances.get('mail', 'work')?.last_synced_at).toBeGreaterThan(0);
     expect(h.counts().historyRequests).toBe(1);
-    expect((await handleMailList(h.stack.enrollDeps)).instances[0]?.sync_status).toEqual({
+    expect((await handleMailList(h.stack.enrollDeps)).instances[0]?.sync_status).toEqual({ history: storedHistory(h),
       access_verified: true, initial_sync_complete: true,
     });
   });
@@ -206,15 +238,39 @@ describe('Mail enrollment does not wait for the first sync', () => {
     await expect(h.enroll()).resolves.toMatchObject({ ok: true });
     await vi.advanceTimersByTimeAsync(0);
     expect(h.counts().scanRequests).toBe(2);
-    expect(h.stack.instances.get('mail', 'work')?.last_synced_at).toBeNull();
-    expect((await handleMailList(h.stack.enrollDeps)).instances[0]?.sync_status).toEqual({
-      access_verified: true, initial_sync_complete: false,
+    // D-413 slice 2 — the page showed the mailbox readable, so live sync started beside the read, and its first poll
+    // read the mailbox's history: mail that arrives during a read that takes a day comes in.
+    expect(h.counts().historyRequests).toBe(1);
+    expect(h.stack.instances.get('mail', 'work')?.last_synced_at).not.toBeNull();
+    expect((await handleMailList(h.stack.enrollDeps)).instances[0]?.sync_status).toEqual({ history: storedHistory(h),
+      access_verified: true, initial_sync_complete: false, first_read: { through: null, read: 0, total: null, eta_ms: null, paused: false },
     });
     await vi.advanceTimersByTimeAsync(90_000);
     expect(h.stack.instances.get('mail', 'work')?.backfill_complete).toBe(false);
     h.releaseScan(200);
     await vi.advanceTimersByTimeAsync(0);
-    expect((await handleMailList(h.stack.enrollDeps)).instances[0]?.sync_status).toEqual({
+    expect((await handleMailList(h.stack.enrollDeps)).instances[0]?.sync_status).toEqual({ history: storedHistory(h),
+      access_verified: true, initial_sync_complete: true,
+    });
+  });
+
+  it('D-413 slice 2 — pauses a first read through the mailbox stack, which the mailbox list shows', async () => {
+    const h = setup({ emptyFirstPage: true });
+    await h.enroll();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(h.stack.enrollDeps.setFirstReadPaused!('work', true)).resolves.toBe(true);
+    await expect(h.stack.enrollDeps.setFirstReadPaused!('home', true)).resolves.toBe(false);
+    expect(h.stack.instances.get('mail', 'work')?.config.first_read_paused).toBe(true);
+    expect((await handleMailList(h.stack.enrollDeps)).instances[0]?.sync_status).toEqual({ history: storedHistory(h),
+      access_verified: true, initial_sync_complete: false,
+      first_read: { through: null, read: 0, total: null, eta_ms: null, paused: true },
+    });
+    // Nothing was there to read: the read ends, and the pause goes with it.
+    h.releaseScan(200);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.stack.instances.get('mail', 'work')?.backfill_complete).toBe(true);
+    expect(h.stack.instances.get('mail', 'work')?.config.first_read_paused).toBeUndefined();
+    expect((await handleMailList(h.stack.enrollDeps)).instances[0]?.sync_status).toEqual({ history: storedHistory(h),
       access_verified: true, initial_sync_complete: true,
     });
   });
@@ -230,7 +286,11 @@ describe('Mail enrollment does not wait for the first sync', () => {
     });
     expect(h.stack.instances.get('mail', 'work')?.backfill_complete).toBe(false);
     expect(h.credentials.get('gmail.work.refresh_token')).toBe('fixture-refresh');
-    expect(h.counts().historyRequests).toBe(0);
+    // D-413 slice 2 — live sync started once the first page showed the mailbox readable, and polled once; the refusal
+    // stopped it, so the refused permission is not tried again on every poll.
+    expect(h.counts().historyRequests).toBe(1);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(h.counts().historyRequests).toBe(1);
   });
 
   it('reports a background sync failure through the mailbox without losing the saved sign-in', async () => {
@@ -336,6 +396,7 @@ describe('Boot does not wait for the first scan either', () => {
   // missed.
   it('a restart lists the days since the mailbox last synced, not the whole window', async () => {
     const h = setup();
+    const enrolledAt = Date.now();
     await h.enroll();
     h.releaseScan(200);
     await vi.advanceTimersByTimeAsync(0);
@@ -348,7 +409,9 @@ describe('Boot does not wait for the first scan either', () => {
     const next = await h.restart();
     await next.startAll('background');
     await next.firstScans();
-    expect(h.scanQueries).toEqual(['newer_than:400d', 'newer_than:2d']);
+    // D-413 slice 2 — the first read listed its window a month at a time; the restart lists only the days since
+    // the mailbox last synced, plus one. Slice 3: a mailbox enrolled with no setting stores a year (ruling 4).
+    expect(h.scanQueries).toEqual([...windowQueries(365, enrolledAt), ...windowQueries(2)]);
   });
 
   it('with no argument waits for the first scan, as before', async () => {

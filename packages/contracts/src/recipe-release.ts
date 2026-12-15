@@ -15,9 +15,35 @@ export interface RecipeReleaseQualification {
   suite_revision: number; suite_digest: string; passed: number; expires_at: number;
 }
 export interface RecipeReleaseDifference { path: string[]; before_present: boolean; after_present: boolean; before: unknown; after: unknown }
+export interface RecipeReleaseScheduleIssue {
+  schedule_id: string;
+  dish_name: string | null;
+  timing: { kind: 'once'; run_at: number } | { kind: 'recurring'; cron_expression: string; time_zone?: string; working_day_closed_dates?: string[] };
+  missing_settings: string[];
+}
+export interface RecipeReleaseScheduleImpact {
+  checked_count: number;
+  affected_count: number;
+  affected: RecipeReleaseScheduleIssue[];
+}
+export interface RecipeReleaseCallerIssue {
+  recipe_id: string;
+  recipe_name: string;
+  phase: 'trigger' | 'prefetch' | 'run';
+  step_id: string;
+  missing_inputs: string[];
+  removed_inputs: string[];
+}
+export interface RecipeReleaseCallerImpact {
+  checked_count: number;
+  affected_count: number;
+  affected: RecipeReleaseCallerIssue[];
+}
 export interface RecipeReleaseReview {
   review_id: string; draft_revision: number; candidate_digest: string; active_digest: string;
   expires_at: number; changes: RecipeReleaseDifference[]; truncated: boolean;
+  schedule_impact?: RecipeReleaseScheduleImpact;
+  caller_impact?: RecipeReleaseCallerImpact;
 }
 export interface RecipeReleaseView {
   recipe_id: string; supported: boolean; reason?: string; managed: boolean; revision: number;

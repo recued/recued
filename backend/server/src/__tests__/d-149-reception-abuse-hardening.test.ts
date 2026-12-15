@@ -12,7 +12,7 @@
  *       `X-Forwarded-Proto` makes the public scheme known (no regression
  *       when it's absent). */
 
-import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import type { IncomingMessage } from 'node:http';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
@@ -59,7 +59,8 @@ describe('#1 rate-limiter map is bounded under an IP-rotation flood', () => {
 // ════════ #2 drop multipart — bounded pre-file buffer ════════
 describe('#2 drop multipart parser bounds the pre-file buffer', () => {
   it('aborts with prefile_buffer_overflow on a no-boundary flood', async () => {
-    const req = Object.assign(new EventEmitter(), { pause: () => {} }) as unknown as IncomingMessage;
+    const body = new PassThrough();
+    const req = body as unknown as IncomingMessage;
     const parsing = parseMultipartUpload({
       req,
       boundary: 'thisboundarynevercomes',
@@ -68,8 +69,7 @@ describe('#2 drop multipart parser bounds the pre-file buffer', () => {
     });
     // Stream > 1 MiB of preamble with no boundary delimiter.
     setImmediate(() => {
-      req.emit('data', Buffer.alloc(1024 * 1024 + 1, 0x41));
-      req.emit('end');
+      body.end(Buffer.alloc(1024 * 1024 + 100, 0x41));
     });
     await expect(parsing).rejects.toThrow('prefile_buffer_overflow');
   });

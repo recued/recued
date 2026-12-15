@@ -34,15 +34,8 @@
  *      "2" when it means "2 that I could see". [[bounded_read_is_a_leak_for_security_seed_sets]]
  *      is the same shape: a capped read where correctness needs completeness.
  *
- *  ## Scope — why this is not a re-litigation of D7
- *
- *  D7's out-of-scope is the **visitor-facing slot picker**: slots come from the
- *  owner's declared windows, and `NULL_SCHEDULING_CALENDAR_EVENTS_READER` stays
- *  the correct posture there (`wire-reception-substrate.ts`). Nothing here
- *  touches that path. This reader serves the **owner**, at the **gate**, about
- *  **their own** calendar — a different surface, a different audience, and
- *  literally what "confirmed at approval" asks for. Do not wire this into the
- *  visitor path: event intervals are a free/busy disclosure. */
+ *  This count spans calendars and is reserved for the owner's approval view.
+ *  The visitor slot picker has its own opt-in reader for the local calendar. */
 
 import type { CollectionInstanceStore } from '../instance-store.js';
 import type { CalendarCollectionTable } from './calendar-table.js';

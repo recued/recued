@@ -89,6 +89,7 @@ test.afterEach(() => { expect(errors).toEqual([]); expect(dialogs).toEqual([]); 
 
 test('moves the same one-off run with visible browser and server clocks, preserving settings and history', async ({ page }) => {
   await open(page);
+  await expect(input(page)).toBeFocused();
   const before = await page.evaluate(() => structuredClone(window.__oneOffFixture.schedule));
   await expect(page.getByText('Scheduled local writes', { exact: true })).toHaveCount(0);
   await expect(page.getByText('Rehearsal and reviewed activation', { exact: true })).toHaveCount(0);
@@ -104,6 +105,7 @@ test('moves the same one-off run with visible browser and server clocks, preserv
   for (const method of ['schedules.create', 'schedules.update', 'schedules.delete']) expect(await calls(page, method)).toHaveLength(0);
   await editor(page).getByRole('button', { name: 'Done' }).click();
   await expect(editor(page)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Reschedule', exact: true })).toBeFocused();
 });
 
 test('moving a paused run keeps it paused and does not re-arm old reviewed authority', async ({ page }) => {

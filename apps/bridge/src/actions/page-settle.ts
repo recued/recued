@@ -1,4 +1,5 @@
 import { BRIDGE_READ_SETTLE_MAX_MS, BRIDGE_WAIT_CHANGE_MAX_MS } from '@recued/contracts';
+import type { PageInteractionWorld } from './page-inspect.js';
 
 /** 2026-11-20 — whether a page has stopped changing, for a read asked to settle (`settle_ms`, `executor.ts`).
  *
@@ -6,7 +7,8 @@ import { BRIDGE_READ_SETTLE_MAX_MS, BRIDGE_WAIT_CHANGE_MAX_MS } from '@recued/co
  *  removed or changed content: a `MutationObserver` kept on the window of the extension's own world, where later
  *  calls in the same document find it. A change to attributes alone, such as an animation's or a focus ring's, does
  *  not count. Each call answers how long the content has been still, whether a shown region says it is busy
- *  (`aria-busy="true"`), and whether a finite animation is running on a shown element (`animating`).
+ *  (`aria-busy="true"` or a recent activation waiting for its control to re-enable), and whether a finite
+ *  animation is running on a shown element (`animating`).
  *
  *  A document is read at once on a click that loads nothing (`BRIDGE_CLICK_SETTLE_MS` watches only for a page that
  *  starts loading). So a dialog, a list a script draws, or a route change was read as it was drawn, and the model
@@ -49,7 +51,12 @@ export const pageSettleProbe = (mark = false): PageSettleState => {
     const visible = (element as Element & { checkVisibility?: (options: object) => boolean }).checkVisibility;
     return typeof visible !== 'function' || visible.call(element, { checkVisibilityCSS: true });
   };
-  const busy = Array.from(document.querySelectorAll('[aria-busy="true"]')).some(shown);
+  const interaction = window as Window & PageInteractionWorld;
+  const activation = interaction.recuedPendingActivation;
+  const pending = activation !== undefined && activation.url === location.href
+    && performance.now() - activation.started < 5_000 && activation.control.isConnected && activation.control.matches(':disabled');
+  if (!pending && activation) delete interaction.recuedPendingActivation;
+  const busy = pending || Array.from(document.querySelectorAll('[aria-busy="true"]')).some(shown);
   // 2026-11-20 (the owner: "go ahead", the animated modal) — a modal fading out changes only its style, which the watch
   //   above leaves out on purpose, so a read could land mid-fade with the modal still shown. The browser lists the
   //   animations it runs (CSS transitions and animations included). One with an end, on a shown element, counts. An

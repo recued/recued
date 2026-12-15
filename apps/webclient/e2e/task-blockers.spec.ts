@@ -13,6 +13,33 @@ const boot = async (page: Page, surface: 'tasks' | 'today' = 'tasks', prepare?: 
 };
 const expand = async (page: Page) => { await blockers(page).locator('summary').click(); await expect(blockers(page)).toHaveAttribute('open', ''); };
 
+test('shows linked commitments with task blockers in Tasks and rechecks them on Today', async ({ page }) => {
+  const fixture = await boot(page, 'tasks', fixture => { fixture.saveArtworkCommitment('pending'); });
+  try {
+    await expect(blockers(page).locator('summary')).toHaveText('Waiting on 1 task and 1 commitment');
+    await expect(blockers(page, 'owner-two').locator('summary')).toHaveText('Waiting on 1 task');
+    await expand(page);
+    await expect(blockers(page).getByRole('link', { name: 'Deliver final artwork', exact: true }))
+      .toHaveAttribute('href', '#data/commitment/artwork%2F1');
+    fixture.update('owner-one', { blocks_task_ids: [] });
+    await page.evaluate(() => { window.location.hash = '#today'; });
+    await expect(blockers(page).locator('summary')).toHaveText('Waiting on 1 commitment');
+    await expand(page);
+    fixture.saveArtworkCommitment('expired');
+    await blockers(page).getByRole('button', { name: 'Check dependencies again', exact: true }).click();
+    await expect(blockers(page).locator('summary')).toHaveText('Needs review');
+    await expect(blockers(page)).toContainText('Commitment · Expired · Needs review');
+    const row = page.locator('[data-today-item="task:owner-one"]');
+    await row.getByRole('button', { name: 'Due date for Ship launch', exact: true }).click();
+    await row.getByRole('button', { name: 'Reschedule Ship launch', exact: true }).click();
+    const due = row.locator('[data-recued-today-action="today-task-due"]');
+    await due.fill('2026-11-18T10:15');
+    await blockers(page).getByRole('link', { name: 'Deliver final artwork', exact: true }).click();
+    await expect(blockers(page).getByRole('alert')).toContainText('Finish or cancel');
+    await expect(due).toHaveValue('2026-11-18T10:15');
+  } finally { fixture.dispose(); }
+});
+
 test('shows named blockers, returns to the filtered task list, and refreshes after completing a dependency', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 900 }); const fixture = await boot(page);
   try {
@@ -147,6 +174,7 @@ test('keeps a Today reschedule editor intact when opening a dependency would lea
   try {
     await expect(blockers(page).locator('summary')).toHaveText('Waiting on 1 task'); await expand(page);
     const row = page.locator('[data-today-item="task:owner-one"]');
+    await row.getByRole('button', { name: 'Due date for Ship launch', exact: true }).click();
     await row.getByRole('button', { name: 'Reschedule Ship launch', exact: true }).click();
     const due = row.locator('[data-recued-today-action="today-task-due"]'); await due.fill('2026-11-18T10:15');
     await blockers(page).getByRole('link', { name: 'Review launch', exact: true }).click();

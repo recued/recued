@@ -381,6 +381,15 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   op('core.mail.mark', 'mail', 'mail-mark', 'write', 'mail', 'owner'),
   op('core.mail.flag', 'mail', 'mail-flag', 'write', 'mail', 'owner'),
   op('core.mail.move', 'mail', 'mail-move', 'write', 'mail', 'owner'),
+  /** D-410 slice 3 — an AI automation's step: hands one message to its case's turn (§12, slice 3). A `write` whose
+   *  effect only the owner sees (a case, and a turn in the thread's Chat), so a trigger's run hands a message without
+   *  asking; what the turn then does, the automation's grid decides action by action. Only a run its dish's trigger
+   *  started hands anything: any other caller, a door included, gets `not_from_trigger`.
+   *
+   *  ⛔ Not `core.ai.*` and not an `ai-*` slug: either marks a step as one that ASKS AN AI (`recipeAiSteps`), whose
+   *  write takes the AI's ceiling, so every message would wait for the owner. The step asks no AI; the rating and
+   *  the turn run after it, on the model the dish chose. */
+  op('core.mail.hand-to-ai-automation', 'mail', 'mail-hand-to-ai-automation', 'write', 'mail', 'owner'),
   /** `destructive` — the always-class. No trust ceiling can relax it (the FLOOR
    *  can't cross an always), so deleting mail asks EVERY time, for every actor,
    *  including the owner's own unattended automation. Same tier as
@@ -1160,6 +1169,7 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   op('core.dom.wait', 'dom', 'dom-wait', 'read', 'browser'),
   op('core.dom.table', 'dom', 'dom-table', 'read', 'browser'),
   op('core.dom.screenshot', 'dom', 'dom-screenshot', 'read', 'browser'),
+  op('core.dom.read-image-line', 'dom', 'dom-read-image-line', 'read', 'browser'),
   // Slice U (2026-11-05): `core.dom.scroll(target, page, ref?, selector?, to?, screen?)` → a `scroll`
   // → `{ page, url, title, screen, screens }`, a screen at a time; a read, as a person scrolling is.
   op('core.dom.scroll', 'dom', 'dom-scroll', 'read', 'browser'),

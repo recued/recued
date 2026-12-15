@@ -33,6 +33,9 @@ const startManage = async () => {
     display_name: 'Fixture scheduling', instructions: 'Choose a new time for your booking.', duration_options_minutes: [30, 60],
     available_window_definition: { tz: 'UTC', explicit_windows: ([0, 1, 2, 3, 4, 5, 6] as const)
       .map(day_of_week => ({ day_of_week, start_minute: 0, end_minute: 1440 })) },
+    // The owner's "Check my Recued calendar" setting. A link without it never
+    // reads the calendar, so the events below could not take a time.
+    check_local_calendar: true,
     required_visitor_fields: { name: 'required', email: 'required', topic: 'optional', phone: 'omit', notes: 'optional' },
     min_advance_notice_hours: 1, max_lead_time_days: 7, max_bookings_per_day: 0,
     on_booking: { create_calendar_event: true, create_commitment_entity: true },

@@ -18,6 +18,7 @@ import type { ClientTokenStore } from '../../pairing/client-tokens.js';
 import type { ContractDefinitionStore } from '../../storage/contract-definition-store.js';
 import type { ChatInboundTokenStore } from '../../storage/chat-inbound-token-store.js';
 import { createPreapprovalMail } from '../../preapproval-mail.js';
+import { createPreapprovalCalendar } from '../../preapproval-calendar-create.js';
 import { createMailDraftService } from '../../mail-draft-service.js';
 import { createLocalUpdateUndo } from '../../local-update-undo.js';
 import { createLocalChangeSets } from '../../local-change-sets.js';
@@ -35,6 +36,7 @@ export const composePreapproval = (deps: {
   notifications: NotificationBlock; reviewLink(proposalId: string): string | null;
   keys?: Parameters<typeof createPreapprovalTelegramDelivery>[0]['keys'];
   mail?: Pick<Parameters<typeof createPreapprovalMail>[0], 'registry' | 'instances' | 'blobs'>;
+  calendar?: Omit<Parameters<typeof createPreapprovalCalendar>[0], 'db'>;
   now?: () => number;
   /** D-269 — the server's declared zone, for an approved schedule's next run.
    *  ⛔ REQUIRED, so no composition can leave it out: optional, the approved
@@ -43,6 +45,7 @@ export const composePreapproval = (deps: {
   onActivationChanged?: () => void | Promise<void>;
   /** D-315 §6.4 — the recovery clock's runs go on the trigger dispatcher's books. */
   settleRecoveredTrigger?: Parameters<typeof createPreapprovalDriver>[0]['settleRecovered'];
+  isDealPaused?: Parameters<typeof createPreapprovalDriver>[0]['isDealPaused'];
 }) => {
   if (!deps.execution.opAdmissionGate || !deps.execution.approvalResumeAuthority
     || !deps.execution.commitStore || !deps.execution.checkpointStore || !deps.execution.gatedActionStore) {
@@ -55,6 +58,7 @@ export const composePreapproval = (deps: {
     serverTimeZone: deps.serverTimeZone });
   const mail = deps.mail ? createPreapprovalMail({ ...deps.mail, db: deps.sources.db,
     manifest: slug => deps.execution.executorConfig.manifests.get(slug) }) : undefined;
+  const calendar = deps.calendar ? createPreapprovalCalendar({ ...deps.calendar, db: deps.sources.db }) : undefined;
   const drafts = createMailDraftService({ store: deps.storage.drafts, authority, gate: deps.execution.opAdmissionGate,
     origin: { ownerId: deps.ownerId, recipes: deps.sources.recipes, definitions: deps.definitions,
       clientTokens: deps.clientTokens, inboundTokens: deps.inboundTokens } });
@@ -72,6 +76,7 @@ export const composePreapproval = (deps: {
     workers: deps.storage.workers, execution: deps.execution, now: deps.now, validate: validateLocalCall }) : undefined;
   const localChanges = deps.storage.localUndo ? createLocalChangeSets({ db: deps.sources.db, undo: deps.storage.localUndo,
     repository: deps.storage.repository, workers: deps.storage.workers, execution: deps.execution, now: deps.now,
+    undoFeedback: localUndo?.undoFeedback,
     validateOwner: origin => { authority.resolve(origin); }, validate: validateLocalCall }) : undefined;
   let composed = false;
   const service = createPreapprovalService({ storage: deps.storage, sources: deps.sources,
@@ -81,8 +86,9 @@ export const composePreapproval = (deps: {
       ...deps.execution, ...(packs !== undefined ? { packs } : {}), dishChoices: dish,
     }),
     ...(mail ? { mail } : {}),
+    ...(calendar ? { calendar } : {}),
     executionCapabilities: () => composed ? {
-      activation_kinds: ['one_shot', 'next_schedule', 'next_auto_run', 'next_trigger'],
+      activation_kinds: ['one_shot', 'next_schedule', 'next_auto_run', 'next_trigger', ...(mail ? ['mail_undo_send' as const] : [])],
       bindings: [{ family: 'http', identity_version: 1 }, { family: 'graphql', identity_version: 1 },
         ...(deps.execution.executorConfig.bridgeDispatcherRef?.()?.describeDocument
           ? [{ family: 'dom' as const, identity_version: 1 }] : []),
@@ -90,7 +96,7 @@ export const composePreapproval = (deps: {
           ? [{ family: 'ai' as const, identity_version: 1 }] : []),
         ...(deps.execution.cliReachabilityResolver ? [{ family: 'cli' as const, identity_version: 1 }] : []),
         ...(deps.execution.executorConfig.connectionMcp ? [{ family: 'mcp' as const, identity_version: 1 }] : []),
-        ...(mail || (deps.execution.executorConfig.resourceReview && (deps.execution.recordsStore
+        ...(mail || calendar || (deps.execution.executorConfig.resourceReview && (deps.execution.recordsStore
           || deps.execution.executorConfig.kernelDispatchers?.calendarUpdate))
           ? [{ family: 'kernel' as const, identity_version: 1 }] : [])],
       child_calls: mail ? ['mail_attachments', 'ai_input', 'http_upload'] : [], decision_channels: deps.keys ? ['webclient', 'telegram'] : ['webclient'],
@@ -110,6 +116,7 @@ export const composePreapproval = (deps: {
     maintain: async () => { mail?.releaseExpired(deps.now?.() ?? Date.now()); localUndo?.prune(); localChanges?.prune(); await runtime.maintain(); } });
   const driver = createPreapprovalDriver({ storage: deps.storage, activations, runtime,
     execution: deps.execution, pumpOutbox: () => outbox.drain(),
+    ...(deps.isDealPaused ? { isDealPaused: deps.isDealPaused } : {}),
     ...(deps.settleRecoveredTrigger ? { settleRecovered: deps.settleRecoveredTrigger } : {}) });
   deps.execution.preapprovalRuntime = runtime;
   deps.execution.mailDraft = async (method, raw, meta) => drafts.kernel(method, raw, meta);
@@ -137,10 +144,15 @@ export const composePreapproval = (deps: {
   };
   const handlers: PreapprovalHandlerDeps = { ownerId: deps.ownerId, repository: deps.storage.repository,
     clientTokens: deps.clientTokens, prepare: service.prepare, continuePlan: service.continuePlan, capabilities: service.capabilities, drafts,
+    onApproved: () => deps.execution.refreshReviewedScheduleWake?.(),
     reconcile: createPreapprovalReconciliation({ db: deps.sources.db, repository: deps.storage.repository,
-      registry: deps.mail?.registry, validateRead: service.validateReconciliationRead, now: deps.now }),
+      registry: deps.mail?.registry, validateRead: service.validateReconciliationRead, now: deps.now,
+      ...(calendar ? { calendar } : {}) }),
     ...(localUndo ? { localUndo } : {}), ...(localChanges ? { localChanges } : {}) };
   composed = true;
   return { service, runtime, driver, outbox, handlers, autoRunStatus: activations.describeAutoRun,
-    triggerStatus: activations.describeTrigger, scheduleStatus: activations.describeSchedule };
+    triggerStatus: activations.describeTrigger, scheduleStatus: activations.describeSchedule,
+    releaseScheduleReview: (futureRef: string) => activations.releaseScheduleReview(futureRef,
+      (ref, reason) => deps.storage.repository.cancelExecution(ref, reason)),
+  };
 };

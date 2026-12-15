@@ -12,12 +12,17 @@
  */
 
 import Database from 'better-sqlite3';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createQuotaTracker } from '@recued/llm';
 import type { ServerLlmUsageResponse } from '@recued/contracts';
 import { createLLMConfigManager } from '../llm-config.js';
 import { makeConfigHandlers } from '../config-schema.js';
+import { createScheduleStore } from '../schedule-store.js';
+import type { WsClient } from '../ws-server.js';
 
 const slot = (over: Record<string, unknown> = {}) => ({
   provider: 'openai' as const, model: 'gpt-4.1-mini', api_key: 'sk',
@@ -40,6 +45,58 @@ const setup = () => {
 };
 
 describe('D-262 — server.getLLMUsage', () => {
+  it('reconciles work and ranked schedules with the budget after reopening the database', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'llm-work-usage-'));
+    const filename = join(dir, 'realm.db');
+    let db = new Database(filename);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2030-01-01T12:00:00Z'));
+    try {
+      const llm = createLLMConfigManager(db);
+      llm.addUsage(11); // Recorded by an older version or a caller without an origin.
+      llm.addUsage(30, { kind: 'chat' });
+      llm.addUsage(20, { kind: 'scheduled_prompt' });
+      llm.addUsage(10, { kind: 'recipe' });
+      llm.addUsage(7, { kind: 'housekeeping' });
+      const schedules = createScheduleStore(db);
+      for (const [schedule_id, cron_expression] of [['early', '0 9 * * *'], ['late', '0 16 * * *']] as const) {
+        schedules.set({ schedule_id, recipe_id: 'daily-brief', publisher_id: 'owner', cron_expression,
+          enabled: true, created_at: Date.now(), last_run_at: null, next_run_at: null, last_status: null, last_error: null });
+      }
+      for (const [schedule_id, tokens] of [['late', 20], ['early', 60], ['early', 15], ['removed', 17]] as const) {
+        llm.addUsage(tokens, { kind: 'recipe', schedule: { schedule_id, recipe_id: 'daily-brief' } });
+      }
+      db.close();
+      db = new Database(filename);
+      const manager = createLLMConfigManager(db);
+      const slice = makeConfigHandlers(manager, undefined, { adapters: (() => ({})) as never, quota: createQuotaTracker() }, {
+        schedules: { store: createScheduleStore(db), serverTimeZone: () => 'America/Los_Angeles' },
+        recipeName: id => id === 'daily-brief' ? 'Daily brief' : undefined,
+      })!;
+      const read = slice.handlers['server.getLLMUsage']!;
+      const owner = { client_kind: 'webclient', client_token_id: 'token', token_instance_id: 'instance' } as WsClient;
+      const snapshot = await read(undefined, owner);
+      expect(snapshot).toMatchObject({ day: '2030-01-01', server_tokens_today: 190,
+        by_work: { tokens: { chat: 30, scheduled_prompt: 20, recipe: 122, housekeeping: 7, unattributed: 11 } } });
+      expect(snapshot.by_work?.schedules).toEqual([
+        { schedule_id: 'early', recipe_id: 'daily-brief', recipe_name: 'Daily brief', tokens: 75,
+          schedule: { cron_expression: '0 9 * * *', time_zone: 'America/Los_Angeles' } },
+        { schedule_id: 'late', recipe_id: 'daily-brief', recipe_name: 'Daily brief', tokens: 20,
+          schedule: { cron_expression: '0 16 * * *', time_zone: 'America/Los_Angeles' } },
+        { schedule_id: 'removed', recipe_id: 'daily-brief', recipe_name: 'Daily brief', tokens: 17 },
+      ]);
+      expect((await read(undefined, { ...owner, client_kind: 'cli' })).by_work).toBeUndefined();
+      vi.setSystemTime(new Date('2030-01-02T00:00:00Z'));
+      expect(await read(undefined, owner)).toMatchObject({ day: '2030-01-02', server_tokens_today: 0, by_work: {
+        tokens: { chat: 0, scheduled_prompt: 0, recipe: 0, housekeeping: 0, unattributed: 0 }, schedules: [],
+      } });
+    } finally {
+      vi.useRealTimers();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   /** ⛔ A background call that failed (a recipe's AI step, an enrichment) used to leave a run-log line
    *  and nothing else. Each chat source now carries its last call. */
   it('says how a source\'s last call ended, while the source still has that model', async () => {

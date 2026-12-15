@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installCalendarTaskFixture } from './helpers/calendar-task-fixture.js';
+import type { CalendarEventSnapshot } from '@recued/contracts';
 
 installFullAppHooks(); test.use({ timezoneId: 'Asia/Tokyo' });
 const detail = (page: Page) => page.locator('.calendar-event');
@@ -10,8 +11,8 @@ const create = async (page: Page) => {
   await detail(page).getByRole('button', { name: 'Create follow-up task', exact: true }).click();
   await expect(editor(page)).toHaveAttribute('data-mode', 'create'); await expect(editor(page).getByLabel('Title')).toBeFocused();
 };
-const boot = async (page: Page, allDay = false, prepare?: (fixture: Awaited<ReturnType<typeof installCalendarTaskFixture>>) => void) => {
-  const fixture = await installCalendarTaskFixture(page, allDay); prepare?.(fixture);
+const boot = async (page: Page, allDay = false, prepare?: (fixture: Awaited<ReturnType<typeof installCalendarTaskFixture>>) => void, eventDeadline = false) => {
+  const fixture = await installCalendarTaskFixture(page, allDay, eventDeadline); prepare?.(fixture);
   await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/calendar`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.getByLabel('Agenda start date', { exact: true }).fill(allDay ? '2026-10-31' : '2026-10-29');
@@ -23,6 +24,80 @@ const reload = async (page: Page) => {
   const accept = (dialog: import('@playwright/test').Dialog) => { void dialog.accept(); }; page.on('dialog', accept);
   try { await page.reload(); } finally { page.off('dialog', accept); } await page.waitForFunction(() => window.__app?.ready === true);
 };
+
+test('opens the original unfinished task from the next meeting in the series', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixture = await boot(page, false, f => f.repeatMeeting());
+  try {
+    const [first, unrelated, next] = fixture.snapshots;
+    const title = 'Confirm the delivery date';
+    const open = async (meeting: CalendarEventSnapshot) => {
+      const ref = meeting.calendar_follow_up!;
+      const count = fixture.followUpReads.length;
+      await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/calendar/record/${ref.slug}/${encodeURIComponent(ref.record_id)}`);
+      await expect(detail(page).getByRole('heading', { name: 'Customer planning', exact: true })).toBeVisible();
+      await expect.poll(() => fixture.followUpReads.slice(count)).toContain(ref.record_id);
+    };
+    const followUps = page.getByRole('region', { name: 'Open follow-ups from earlier meetings', exact: true });
+    const taskLink = followUps.getByRole('link', { name: title, exact: true });
+    await create(page);
+    await editor(page).getByLabel('Source', { exact: true }).selectOption('recued.task');
+    await editor(page).getByLabel('Title').fill(title);
+    await editor(page).getByLabel('Notes', { exact: true }).fill('Ask the vendor to confirm.');
+    await editor(page).locator('[data-form-field="due_at"]').fill('2026-10-30T09:45');
+    await editor(page).getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(detail(page)).toContainText('Task created: ' + title);
+    expect(fixture.writes).toMatchObject([{ calendar_follow_up: first!.calendar_follow_up }]);
+    const original = fixture.tasks()[0]!;
+
+    await open(unrelated!);
+    await expect(taskLink).toHaveCount(0);
+    await open(next!);
+    await expect(taskLink).toBeVisible();
+    await expect(followUps).toContainText(/Due.*Oct.*30/u);
+    await expect(followUps).toContainText(/From Customer planning.*October 28/u);
+    await taskLink.click();
+    await expect(page).toHaveURL(new RegExp(`#data/task/${original.id}$`));
+    const reader = page.locator('.work-entity-task-reader');
+    await expect(reader.getByRole('heading', { name: title, exact: true })).toBeVisible();
+    await reader.getByRole('button', { name: 'Complete', exact: true }).click();
+    await expect(reader.getByRole('button', { name: 'Reopen', exact: true })).toBeVisible();
+    const count = fixture.followUpReads.length;
+    await page.goBack();
+    await expect(detail(page).getByRole('heading', { name: 'Customer planning', exact: true })).toBeVisible();
+    await expect.poll(() => fixture.followUpReads.slice(count)).toContain(next!.record.record_id);
+    await expect(taskLink).toHaveCount(0);
+    expect(fixture.tasks()).toMatchObject([{ id: original.id, done: true }]);
+    expect(fixture.calendarWrites).toEqual([]);
+  } finally { fixture.dispose(); }
+});
+
+test('An event deadline moves the same prep task in Today and flags a cancellation', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixture = await boot(page, false, undefined, true);
+  try {
+    await create(page);
+    await editor(page).getByLabel('Source', { exact: true }).selectOption('recued.task');
+    await editor(page).getByLabel('Title').fill('Prepare demo slides');
+    await editor(page).getByLabel('Due before this event (minutes)', { exact: true }).fill('120');
+    await editor(page).getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(detail(page)).toContainText('Task created: Prepare demo slides');
+    expect(fixture.writes).toMatchObject([{ event_deadline: { event: fixture.snapshots[0]!.reminder_event, lead_minutes: 120 } }]);
+    const task = fixture.tasks()[0]!;
+    expect(task.due_at).toBe(Date.parse('2026-10-28T14:00:12.345Z'));
+
+    const moved = Date.parse('2026-10-29T18:00:00Z');
+    await fixture.reschedule(moved);
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#today`);
+    const row = page.locator(`[data-today-item="task:${task.id}"]`);
+    await expect(row.locator('time')).toHaveAttribute('datetime', '2026-10-29T16:00:00.000Z');
+    await fixture.cancelEvent();
+    await reload(page);
+    await expect(row).toContainText('The event was cancelled or removed. Review this task’s due date.');
+    expect(fixture.tasks()).toMatchObject([{ id: task.id, due_at: moved - 120 * 60_000, done: false }]);
+    expect(fixture.calendarWrites).toEqual([]);
+  } finally { fixture.dispose(); }
+});
 
 test('reviews a follow-up from a read-only event, saves to the chosen task source, and returns to its agenda date', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 900 }); const fixture = await boot(page);
@@ -73,6 +148,24 @@ test('recovers an unfinished calendar follow-up after immediate reload with its 
     await editor(page).getByRole('button', { name: 'Save', exact: true }).click(); await expect(editor(page)).toHaveCount(0);
     expect(fixture.tasks()).toHaveLength(1); expect(fixture.tasks()[0]?.body).toContain('#data/calendar/record/work/cal%3Awork%3Ashared-uid');
     expect(fixture.calendarWrites).toEqual([]);
+  } finally { fixture.dispose(); }
+});
+
+test('resumes an event deadline draft against the same event’s new time', async ({ page }) => {
+  const fixture = await boot(page, false, undefined, true);
+  try {
+    await create(page);
+    await editor(page).getByLabel('Source', { exact: true }).selectOption('recued.task');
+    await editor(page).getByLabel('Due before this event (minutes)', { exact: true }).fill('45');
+    const moved = Date.parse('2026-10-29T17:00:00Z');
+    await fixture.reschedule(moved);
+    await reload(page);
+    await recovery(page).getByRole('button', { name: 'Resume draft', exact: true }).click();
+    await expect(editor(page).getByLabel('Due before this event (minutes)', { exact: true })).toHaveValue('45');
+    await editor(page).getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(editor(page)).toHaveCount(0);
+    expect(fixture.tasks()).toMatchObject([{ due_at: moved - 45 * 60_000,
+      event_deadline: { event: fixture.snapshots[0]!.reminder_event, lead_minutes: 45, status: 'following' } }]);
   } finally { fixture.dispose(); }
 });
 

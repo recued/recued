@@ -1,17 +1,19 @@
 import {
-  RECORDS_MAX_PREDICATES, parseRecordsViewSettings, recordFieldLabel,
-  type RecordsEntitySnapshot, type RecordsFieldSnapshot, type RecordsViewSettings,
+  RECORDS_MAX_PREDICATES, isRecordsViewGroupField, parseRecordsViewSettings, recordFieldLabel,
+  type RecordsEntitySnapshot, type RecordsFieldSnapshot, type RecordsGroupCounts, type RecordsGroupKey, type RecordsViewSettings,
 } from '@recued/contracts';
 import { e } from '@recued/ui-shared';
 
 export interface RecordsFilterDraft { field: string; op: string; value: string }
-export interface RecordsViewDraft { filters: RecordsFilterDraft[]; sort: string }
+export interface RecordsViewDraft { filters: RecordsFilterDraft[]; sort: string; groupBy: string }
 export interface RecordsBrowseState {
   view: RecordsViewSettings;
   viewDraft: RecordsViewDraft;
   nextCursor: string | null;
   prevCursor: string | null;
   page: number;
+  groupCounts: RecordsGroupCounts | null;
+  selectedGroup: { key: RecordsGroupKey } | null;
 }
 
 export const recordsViewDraft = (view: RecordsViewSettings): RecordsViewDraft => ({
@@ -21,9 +23,11 @@ export const recordsViewDraft = (view: RecordsViewSettings): RecordsViewDraft =>
     value: filter.op === 'is_null' ? '' : filter.op === 'in' ? JSON.stringify(filter.value) : String(filter.value),
   })),
   sort: view.sort ?? 'id',
+  groupBy: view.group_by ?? '',
 });
 export const initialRecordsBrowseState = (view: RecordsViewSettings = {}): RecordsBrowseState => ({
   view, viewDraft: recordsViewDraft(view), nextCursor: null, prevCursor: null, page: 1,
+  groupCounts: null, selectedGroup: null,
 });
 export const recordsViewHasDraft = (state: RecordsBrowseState): boolean =>
   JSON.stringify(state.viewDraft) !== JSON.stringify(recordsViewDraft(state.view));
@@ -44,6 +48,8 @@ export const recordsSortFields = (entity: RecordsEntitySnapshot): Array<{ key: s
   { key: '_record.updated_at', label: 'Updated' },
   ...entity.fields.filter(ordered).map(field => ({ key: field.key, label: recordsFieldLabel(field) })),
 ];
+const recordsGroupFields = (entity: RecordsEntitySnapshot): RecordsFieldSnapshot[] =>
+  entity.fields.filter(isRecordsViewGroupField);
 
 const filterValue = (field: RecordsFieldSnapshot, value: unknown): string | number | boolean | null => {
   if (value === null) return null;
@@ -87,7 +93,12 @@ export const parseRecordsViewDraft = (draft: RecordsViewDraft, entity: RecordsEn
   }
   const sortField = draft.sort.startsWith('-') ? draft.sort.slice(1) : draft.sort;
   if (!recordsSortFields(entity).some(field => field.key === sortField)) throw new Error(`The sort field ${sortField} cannot be used. Pick another order.`);
-  const view = parseRecordsViewSettings({ filters, sort: draft.sort });
+  if (draft.groupBy && !recordsGroupFields(entity).some(field => field.key === draft.groupBy)) {
+    throw new Error(`The grouping field ${draft.groupBy} cannot be used. Choose another field or ungroup the view.`);
+  }
+  const view = parseRecordsViewSettings({
+    filters, sort: draft.sort, ...(draft.groupBy ? { group_by: draft.groupBy } : {}),
+  });
   if (view === null) throw new Error('Check what you typed before using this view.');
   return view;
 };
@@ -101,7 +112,7 @@ const option = (value: string, label: string, selected: string): string =>
   `<option value="${e(value)}"${selected === value ? ' selected' : ''}>${e(label)}</option>`;
 
 /** Describe the query that was applied, independently of unfinished edits. */
-const renderAppliedView = (view: RecordsViewSettings, entity: RecordsEntitySnapshot): string => {
+export const renderRecordsAppliedView = (view: RecordsViewSettings, entity: RecordsEntitySnapshot): string => {
   const filters = Object.entries(view.filters ?? {}).map(([key, filter]) => {
     const field = entity.fields.find(field => field.key === key);
     const label = field ? recordsFieldLabel(field) : `${recordFieldLabel(key)} (unavailable)`;
@@ -113,21 +124,24 @@ const renderAppliedView = (view: RecordsViewSettings, entity: RecordsEntitySnaps
   const sortKey = sort.startsWith('-') ? sort.slice(1) : sort;
   const sortLabel = recordsSortFields(entity).find(field => field.key === sortKey)?.label
     ?? `${recordFieldLabel(sortKey)} (unavailable)`;
-  return `<section class="records-applied-view" data-records-applied-view aria-label="Applied filters and sorting">
-    <p><strong>Applied filters:</strong>${filters.length ? ' match all' : ' none'}</p>
+  const defaults = filters.length === 0 && sort === 'id' && !view.group_by;
+  return `<section class="records-applied-view${defaults ? ' records-applied-view--default' : ''}" data-records-applied-view aria-label="Applied filters and sorting">
+    ${filters.length === 0 ? '<p><strong>Applied filters:</strong> none</p>' : filters.length > 1 ? '<p>Match all filters</p>' : ''}
     ${filters.length ? `<ul class="records-applied-filters">${filters.join('')}</ul>` : ''}
     <p>Sort: ${e(sortLabel)} — ${sort.startsWith('-') ? 'descending' : 'ascending'}</p>
   </section>`;
 };
 
-export const renderRecordsViewControls = (state: RecordsBrowseState, entity: RecordsEntitySnapshot, loading: boolean): string => {
+export const renderRecordsViewForm = (state: RecordsBrowseState, entity: RecordsEntitySnapshot, loading: boolean): string => {
   const fields = entity.fields.filter(field => field.kind !== 'id');
   const disabled = loading ? ' disabled' : '';
   const sorts = recordsSortFields(entity).flatMap(field => [
     { key: field.key, label: `${field.label} — ascending` },
     { key: `-${field.key}`, label: `${field.label} — descending` },
   ]);
-  return `<form class="records-view-controls" data-records-view-form aria-label="Filter and sort Records">
+  const groupFields = recordsGroupFields(entity);
+  const groupedBy = state.viewDraft.groupBy;
+  return `<form class="records-view-controls" data-records-view-form aria-label="Records view options">
     <p class="records-help">Match all filters. Apply to refresh results.</p>
     ${state.viewDraft.filters.map((row, index) => {
       const field = fields.find(field => field.key === row.field);
@@ -153,12 +167,19 @@ export const renderRecordsViewControls = (state: RecordsBrowseState, entity: Rec
       <label>Sort records<select data-action="records-view-sort" aria-label="Sort records"${disabled}>
         ${sorts.some(sort => sort.key === state.viewDraft.sort) ? '' : option(state.viewDraft.sort, `${state.viewDraft.sort} (unavailable)`, state.viewDraft.sort)}
         ${sorts.map(sort => option(sort.key, sort.label, state.viewDraft.sort)).join('')}</select></label>
+      ${groupFields.length || groupedBy ? `<label>Group by<select data-action="records-view-group"${disabled}>
+        ${option('', 'No grouping', groupedBy)}
+        ${groupedBy && !groupFields.some(field => field.key === groupedBy) ? option(groupedBy, `${groupedBy} (unavailable)`, groupedBy) : ''}
+        ${groupFields.map(field => option(field.key, recordsFieldLabel(field), groupedBy)).join('')}</select></label>` : ''}
       </div>
       <div class="records-view-apply-actions">
-      <button type="submit" data-action="records-apply-view"${loading ? ' aria-disabled="true"' : ''}>Apply filters and sorting</button>
-      <button type="button" data-action="records-reset-view"${loading ? ' aria-disabled="true"' : ''}>Reset filters and sorting</button>
+      <button type="submit" data-action="records-apply-view"${loading ? ' aria-disabled="true"' : ''}>Apply view</button>
+      <button type="button" data-action="records-reset-view"${loading ? ' aria-disabled="true"' : ''}>Reset view</button>
       </div>
     </div>
-    <p class="records-help" data-records-draft-status role="status"${recordsViewHasDraft(state) ? '' : ' hidden'}>Unapplied changes. Apply filters and sorting before saving this view.</p>
-  </form>${renderAppliedView(state.view, entity)}`;
+    <p class="records-help" data-records-draft-status role="status"${recordsViewHasDraft(state) ? '' : ' hidden'}>Unapplied changes. Apply them before saving this view.</p>
+  </form>`;
 };
+
+export const renderRecordsViewControls = (state: RecordsBrowseState, entity: RecordsEntitySnapshot, loading: boolean): string =>
+  renderRecordsViewForm(state, entity, loading) + renderRecordsAppliedView(state.view, entity);

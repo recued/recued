@@ -50,6 +50,10 @@ export const PAIRING_CODE_REGEX = /^[2-9A-HJ-NP-Za-km-z]{8}$/;
  *  2026-08-11. Adding a broadcast handler is not done until the kind is in that
  *  client's list. */
 export const DEFAULT_SUBSCRIPTIONS: BroadcastEventKind[] = [
+  // D-410 slice 4a — an AI automation's case changed; a client showing the case reads it again.
+  'ai_automation.case_changed',
+  // D-410 slice 10 — what waits to go changed; Today reads its list again.
+  'ai_automation.waiting_changed',
   'approval',
   // Reactive-substrate slice 1 — automation rule mutations (trigger
   // CRUD / auto-run toggle / dispatcher auto-disable). Paired clients
@@ -127,7 +131,11 @@ export const DEFAULT_SUBSCRIPTIONS: BroadcastEventKind[] = [
   // so a webclient that comes online during an outstanding ask
   // re-renders it from the bus replay.
   'notification.ask',
+  // D-410 ruling 19 — the AI's advice on an open ask, read after the ask was raised.
+  'notification.ask_advice',
   'notification.ask_closed',
+  // D-410 slice 10, part 3 — an ask listed with no notice anywhere.
+  'notification.ask_listed',
   // D-169 P2 Slice 4 (live-mode propagation) — per-bridge notification
   // mode change. Default-subscribed so the bus ratchet (DEFAULT_SUBSCRIPTIONS
   // covers every kind) holds; the bridge opts in via its own

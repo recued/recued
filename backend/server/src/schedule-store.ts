@@ -15,6 +15,10 @@ import { afterLocalCommit } from './local-transaction.js';
 import type { Schedule } from '@recued/scheduler';
 import { RpcError } from '@recued/contracts';
 import { preapprovalHash } from './preapproval-invocations.js';
+import { createScheduleSkipClock } from './schedule-occurrence-skip.js';
+import { createSchedulePauseClock } from './schedule-pause.js';
+import { createScheduleAiCalls, type ScheduleAiCalls } from './storage/schedule-ai-calls.js';
+import { createWorkingDayCalendarStore } from './storage/working-day-calendar-store.js';
 import {
   assertPreapprovalLegacyEnable, initializePreapprovalLifecycle, mutatePreapprovalResource,
   notePreapprovalOwnerMutation, preapprovalLogicalEnabled,
@@ -27,13 +31,22 @@ export const schedulePreapprovalMaterial = (schedule: Schedule): Record<string, 
   missed_policy: schedule.missed_policy ?? 'auto', time_zone: schedule.time_zone ?? null,
   mode: schedule.mode ?? 'recurring', cron_expression: schedule.cron_expression,
   run_at: schedule.run_at ?? null, enabled: schedule.enabled,
+  ...(schedule.working_day_closed_dates ? { working_day_closed_dates: schedule.working_day_closed_dates } : {}),
+  ...(schedule.working_day_calendar ? { working_day_calendar: schedule.working_day_calendar } : {}),
   instance_id: schedule.instance_id ?? null, dish_id: schedule.dish_id ?? null,
+  ...(schedule.occurrence_skip_revision ? { occurrence_skip_revision: schedule.occurrence_skip_revision } : {}),
+  ...(schedule.pause_until_at !== undefined ? { pause_until_at: schedule.pause_until_at } : {}),
+  ...(schedule.mailbox_sync ? { mailbox_sync: schedule.mailbox_sync } : {}),
 });
 
 export interface OneShotRescheduleState { identity: string; revision?: string }
 
 export interface ScheduleStore {
   readonly realmDatabase?: Database.Database;
+  readonly aiCalls?: ScheduleAiCalls;
+  readonly workingDayCalendars?: ReturnType<typeof createWorkingDayCalendarStore>;
+  readonly occurrenceSkips?: ReturnType<typeof createScheduleSkipClock>;
+  readonly timedPauses?: ReturnType<typeof createSchedulePauseClock>;
   list(): Schedule[];
   listByRecipe(recipe_id: string): Schedule[];
   get(schedule_id: string): Schedule | null;
@@ -68,7 +81,7 @@ export interface ScheduleStore {
     // notes an owner mutation unconditionally and would bump a
     // pre-approval's lifecycle revision for what is not a change to
     // what was reviewed.
-    | 'missed_answer'
+    | 'missed_answer' | 'mailbox_sync_skip'
   >>): void;
 }
 
@@ -104,6 +117,12 @@ export const createScheduleStore = (
   const rowToSchedule = (row: { data: string }): Schedule =>
     JSON.parse(row.data) as Schedule;
 
+  const selectSchedule = db.prepare('SELECT data FROM schedules WHERE schedule_id = ?');
+  const get = (scheduleId: string): Schedule | null => {
+    const row = selectSchedule.get(scheduleId) as { data: string } | undefined;
+    return row ? rowToSchedule(row) : null;
+  };
+
   const priorBytes = (schedule_id: string): number => {
     const row = db
       .prepare(`SELECT length(data) AS len FROM schedules WHERE schedule_id = ?`)
@@ -138,8 +157,27 @@ export const createScheduleStore = (
     return admitted ? state : { ...state, revision: `${identity.incarnation}:${identity.revision}` };
   };
 
-  return {
+  const store: ScheduleStore = {
     realmDatabase: db,
+    workingDayCalendars: createWorkingDayCalendarStore(db, reportDelta),
+    occurrenceSkips: createScheduleSkipClock(db, {
+      get, set: schedule => store.set(schedule),
+      identity: schedule => synchronizePreapprovalIdentity(db, kindFor(schedule.schedule_id),
+        schedule.schedule_id, material(schedule.schedule_id)),
+      consumed: (id, key) => store.wasPreapprovalOccurrenceConsumed!(id, key),
+    }),
+    timedPauses: createSchedulePauseClock(db, {
+      get, set: schedule => store.set(schedule),
+      identity: schedule => synchronizePreapprovalIdentity(db, kindFor(schedule.schedule_id),
+        schedule.schedule_id, material(schedule.schedule_id)),
+      consumed: (id, key) => store.wasPreapprovalOccurrenceConsumed!(id, key),
+    }),
+    aiCalls: createScheduleAiCalls(db, get, (schedule, limit) => {
+      const prev = priorBytes(schedule.schedule_id);
+      const data = JSON.stringify({ ...schedule, daily_ai_call_limit: limit ?? undefined });
+      db.prepare('UPDATE schedules SET data = ? WHERE schedule_id = ?').run(data, schedule.schedule_id);
+      reportDelta(data.length - prev);
+    }),
     list() {
       const rows = db.prepare(`SELECT data FROM schedules ORDER BY schedule_id`).all() as { data: string }[];
       return rows.map(rowToSchedule);
@@ -150,10 +188,7 @@ export const createScheduleStore = (
       return rows.map(rowToSchedule);
     },
 
-    get(schedule_id) {
-      const row = db.prepare(`SELECT data FROM schedules WHERE schedule_id = ?`).get(schedule_id) as { data: string } | undefined;
-      return row ? rowToSchedule(row) : null;
-    },
+    get,
 
     wasPreapprovalOccurrenceConsumed(schedule_id, occurrence_key) {
       return !!db.prepare(`SELECT o.occurrence_key FROM preapproval_occurrences o
@@ -219,9 +254,15 @@ export const createScheduleStore = (
       mutatePreapprovalResource(db, kind, schedule.schedule_id, () => material(schedule.schedule_id), () => {
         assertPreapprovalLegacyEnable(db, kind, schedule.schedule_id, schedule.enabled);
         notePreapprovalOwnerMutation(db, kind, schedule.schedule_id);
-        const serialized = JSON.stringify(schedule);
+        // Carry the latest limit through ordinary edits. The limit has its
+        // own compare-and-set path on schedules that already exist.
+        const current = get(schedule.schedule_id);
+        const serialized = JSON.stringify(current
+          ? { ...schedule, daily_ai_call_limit: current.daily_ai_call_limit }
+          : schedule);
         const prev = priorBytes(schedule.schedule_id);
-        db.prepare(`INSERT OR REPLACE INTO schedules (schedule_id, recipe_id, data) VALUES (?, ?, ?)`)
+        db.prepare(`INSERT INTO schedules (schedule_id, recipe_id, data) VALUES (?, ?, ?)
+          ON CONFLICT (schedule_id) DO UPDATE SET recipe_id = excluded.recipe_id, data = excluded.data`)
           .run(schedule.schedule_id, schedule.recipe_id, serialized);
         reportDelta(serialized.length - prev);
       });
@@ -268,12 +309,19 @@ export const createScheduleStore = (
           ...patch,
           ...(rollPrev ? { prev_run_at: schedule.last_run_at ?? null } : {}),
         };
+        if (rollPrev && updated.skipped_occurrences?.length) {
+          const latest = updated.skipped_occurrences.at(-1);
+          // A fixed local minute can repeat after a clock change.
+          const historyFloor = patch.last_run_at! - 86_400_000;
+          updated.skipped_occurrences = updated.skipped_occurrences.filter(at => at === latest || at > historyFloor);
+        }
         const serialized = JSON.stringify(updated);
         const prev = existing.data.length;
-        db.prepare(`INSERT OR REPLACE INTO schedules (schedule_id, recipe_id, data) VALUES (?, ?, ?)`)
-          .run(updated.schedule_id, updated.recipe_id, serialized);
+        db.prepare('UPDATE schedules SET recipe_id = ?, data = ? WHERE schedule_id = ?')
+          .run(updated.recipe_id, serialized, schedule_id);
         reportDelta(serialized.length - prev);
       });
     },
   };
+  return store;
 };

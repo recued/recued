@@ -299,11 +299,13 @@ const ROUTE_LANDING_POLICIES: Record<WebclientRouteId, RouteLandingPolicy> = {
     choose_again: [
       control('data-recued-recipes-search'),
       control('data-recued-recipes-filters'),
+      control('data-recued-recipes-open-button'),
       control('data-recued-recipes-card'),
       heading('data-recued-recipes-route-heading'),
     ],
     continue: [
       control('data-recued-recipes-run-button'),
+      control('data-recued-recipes-open-button'),
       control('data-recued-recipes-card'),
       control('data-recued-recipes-search'),
       heading('data-recued-recipes-route-heading'),

@@ -9,6 +9,8 @@ import type { createPreapprovalExecutionRuntime } from './preapproval-execution.
 import type { ExecuteRequest, ExecuteResponse, InternalExecuteOverrides } from './types.js';
 import { triggerEventContext } from './triggers/event-context.js';
 import { isRunRefusedForNow } from './pause-approval.js';
+import { withScheduleFailureTest } from './storage/schedule-failure-tests.js';
+import { emitSchedule } from './events/emit-sites.js';
 
 export const createPreapprovalDriver = (deps: {
   storage: PreapprovalStorage;
@@ -17,6 +19,7 @@ export const createPreapprovalDriver = (deps: {
   execution: ExecuteHandlerDeps;
   onError?: (futureRef: string, error: unknown) => void;
   pumpOutbox?: () => Promise<void>;
+  isDealPaused?: (triggerId: string, event: WarehouseEvent) => boolean;
   /** D-315 §6.4 — a sealed event the recovery clock runs itself is kept on
    *  the trigger dispatcher's books (`trigger_fired`, the run's link to the
    *  email that caused it), as a fire the dispatcher queued is. */
@@ -61,7 +64,8 @@ export const createPreapprovalDriver = (deps: {
       if (selected.kind !== 'preapproved' || selected.future_execution_ref !== futureRef || selected.status !== 'active') return null;
       refuseWhileDraining();
       const claimed = await deps.runtime.claim({ future_execution_ref: futureRef, occurrence_key: candidate.event_key,
-        occurrence_sequence: selected.selector_sequence + 1, payload_hash: candidate.payload_hash });
+        occurrence_sequence: selected.selector_sequence + 1, payload_hash: candidate.payload_hash },
+      deps.isDealPaused ? () => deps.isDealPaused!(candidate.trigger_id, event) : undefined);
       handle = claimed.handle;
       const plan = claimed.plan;
       return await handleExecute(deps.execution, { recipe_id: plan.recipe.recipe_id,
@@ -226,7 +230,8 @@ export const createPreapprovalDriver = (deps: {
       await deps.pumpOutbox?.();
     }
   },
-  async tickSchedules(now: number): Promise<string[]> {
+  nextOneShotDueAt: (after: number): number | null => deps.storage.isReady() ? deps.activations.nextOneShotDueAt(after) : null,
+  async tickSchedules(now: number, skipForMailboxSync?: (scheduleId: string, at: number) => boolean): Promise<string[]> {
     if (!deps.storage.isReady() || draining()) return [];
     deps.storage.repository.expire();
     await deps.pumpOutbox?.();
@@ -269,29 +274,39 @@ export const createPreapprovalDriver = (deps: {
         || selected.due_at === null || selected.due_at > now) continue;
       if (draining()) break;
       let handle: object | undefined;
+      let mailboxSyncSkipped = false;
+      const dueAt = selected.due_at;
       try {
         const claimed = await deps.runtime.claim({ future_execution_ref: selected.future_execution_ref,
-          occurrence_key: `due:${selected.due_at}`, occurrence_sequence: selected.selector_sequence + 1 });
+          occurrence_key: `due:${dueAt}`, occurrence_sequence: selected.selector_sequence + 1 },
+        skipForMailboxSync ? () => skipForMailboxSync(managed.target_key, dueAt) : undefined);
         handle = claimed.handle;
         const plan = claimed.plan;
         const origin = deps.runtime.resolveOrigin(claimed.handle);
         // A new future run is always scheduled under the original principal.
         // Physical delivery and the owner's earlier decision supply no source.
-        await handleExecute(deps.execution, { recipe_id: plan.recipe.recipe_id,
+        await withScheduleFailureTest(deps.execution.scheduleFailureTests, {
+          schedule_id: managed.target_key, recipe_id: plan.recipe.recipe_id,
+        }, observer => handleExecute(deps.execution, { recipe_id: plan.recipe.recipe_id,
           config: plan.recipe_snapshots[0]!.effective_config, trigger_source: 'schedule',
           execution_source: plan.origin.source, ...origin,
-        }, { run_id: claimed.run_id, preapproval_run: claimed.handle });
+        }, { run_id: claimed.run_id, preapproval_run: claimed.handle,
+          ...(observer ? { regression_capture: observer } : {}) }));
         fired.push(managed.target_key);
       } catch (error) {
         if (handle) await handBackRefused(handle, error);
         // A competing worker, cancellation or material drift never falls
         // through to the ordinary scheduler. The durable state explains why.
-        if (!(error instanceof RpcError && ['preapproval_already_claimed', 'preapproval_cancelled',
+        mailboxSyncSkipped = error instanceof RpcError && error.code === 'schedule_mailbox_sync_skipped';
+        if (!mailboxSyncSkipped && !(error instanceof RpcError && ['preapproval_already_claimed', 'preapproval_cancelled',
           'preapproval_expired', 'preapproval_stale', 'preapproval_authority_changed', 'draining', 'server_paused'].includes(error.code))) {
           if (deps.onError) deps.onError(managed.future_execution_ref, error);
           else console.warn('[preapproval] scheduled execution failed', managed.future_execution_ref, error);
         }
-      } finally { deps.activations.retire(managed.future_execution_ref); }
+      } finally {
+        deps.activations.retire(managed.future_execution_ref);
+        if (mailboxSyncSkipped) emitSchedule(deps.execution.eventBus, 'updated');
+      }
     }
     await deps.pumpOutbox?.();
     return fired;

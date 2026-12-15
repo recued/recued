@@ -6,26 +6,30 @@
  *  be worded and held by the new one. */
 
 import type Database from 'better-sqlite3';
-import { resolveServerTimeZone, shouldSuppressForQuietHours, reminderMailReference } from '@recued/contracts';
+import { resolveServerTimeZone, shouldSuppressForQuietHours, reminderMailReference, type Task } from '@recued/contracts';
 
 import { handleNotificationSend, type NotificationDeps } from '../../notification-handler.js';
 import {
   REMINDER_DELIVERY_INTERVAL_MS,
   createReminderDelivery,
   type ReminderDelivery,
+  type ReminderDeliveryDeps,
 } from '../../reminders/reminder-delivery.js';
 import { createReminderDispatchers, type ReminderDispatchers } from '../../reminders/reminder-service.js';
 import { moveReminderTasks, type ReminderTaskMoveDeps } from '../../reminders/reminder-task-move.js';
 import { createQuietHoursStore, type QuietHoursStore } from '../../storage/quiet-hours-store.js';
 import { createReminderStore } from '../../storage/reminder-store.js';
 import { createServerTimeZoneStore, type ServerTimeZoneStore } from '../../storage/server-timezone-store.js';
-import { createWorkEntityStore } from '../../storage/work-entity-store.js';
+import { createWorkEntityStore, type WorkEntityStore } from '../../storage/work-entity-store.js';
 import { createInstanceStore } from '../../collections/instance-store.js';
 import { collectionTableName, createCollectionTable } from '../../collections/table.js';
 import type { BackgroundServiceRegistry } from './wire-background-services.js';
+import type { BrowserReminderPush } from '../../reminders/browser-reminder-push.js';
+import { reminderTimeBeforeEvent, type CalendarReminderReader } from '../../reminders/calendar-event-reminders.js';
 
 export interface ReminderWiringDeps {
   db: Database.Database;
+  calendar?: CalendarReminderReader;
   /** Absent ⇒ read from `db`, as Reception's reminders read them. */
   serverTimeZoneStore?: Pick<ServerTimeZoneStore, 'read'>;
   quietHoursStore?: Pick<QuietHoursStore, 'read'>;
@@ -35,6 +39,11 @@ export interface ReminderWiringDeps {
 
 const ownerZone = (store: Pick<ServerTimeZoneStore, 'read'>): string =>
   resolveServerTimeZone(store.read(), Intl.DateTimeFormat().resolvedOptions().timeZone);
+
+const withTaskRepeat = <T extends Task>(store: WorkEntityStore, task: T) => {
+  const repeat = store.taskRepeats.read(task.id);
+  return repeat ? { ...task, repeat_series: repeat } : task;
+};
 
 const settingsOf = (deps: ReminderWiringDeps): {
   zone: Pick<ServerTimeZoneStore, 'read'>;
@@ -64,9 +73,11 @@ export const wireReminderDispatchers = (deps: ReminderWiringDeps): ReminderDispa
     readRecord: (kind, id) => {
       work ??= createWorkEntityStore(deps.db);
       const record = work.readByKind(kind, id);
-      return record && work.listSources().some(source => source.id === record.source_id && source.sync_posture !== 'read_through') ? record : null;
+      if (!record || !work.listSources().some(source => source.id === record.source_id && source.sync_posture !== 'read_through')) return null;
+      return record._kind === 'task' ? withTaskRepeat(work, record) : record;
     },
     store: createReminderStore(deps.db),
+    ...(deps.calendar ? { calendar: deps.calendar } : {}),
     timeZone: () => ownerZone(zone),
     quietHours: () => quiet.read(),
     ...(deps.now ? { now: deps.now } : {}),
@@ -88,6 +99,8 @@ export const wireReminderDelivery = async (
     isVaultUnlocked?: () => boolean;
     /** D-188 — due reminders wait while the owner's pause holds. */
     isPaused?: () => boolean;
+    taskReady?: NonNullable<ReminderDeliveryDeps['taskReady']>;
+    browserReminders?: BrowserReminderPush;
     workEntityStore?: ReminderTaskMoveDeps['workEntityStore'];
     logActivity?: ReminderTaskMoveDeps['logActivity'];
   },
@@ -106,17 +119,49 @@ export const wireReminderDelivery = async (
       console.warn('[reminders] moving the reminder tasks failed; they stay tasks until the next start', err);
     }
   }
+  const store = createReminderStore(deps.db);
+  let work: ReturnType<typeof createWorkEntityStore> | undefined;
+  const readTask = (id: string) => {
+    work ??= createWorkEntityStore(deps.db);
+    const task = work.readTask(id);
+    return task ? withTaskRepeat(work, task) : null;
+  };
+  const isQuiet = (instant: number) => shouldSuppressForQuietHours({ policy: quiet.read(), instant, timeZone: ownerZone(zone) });
+  const browser = deps.browserReminders;
+  const stopBrowser = new AbortController();
+  const mayDeliver = (at: number) => !isQuiet(at) && deps.isVaultUnlocked?.() !== false && deps.isPaused?.() !== true;
+  const flushBrowser = () => browser?.flush({
+    store,
+    readTask,
+    maySend: mayDeliver,
+    now: deps.now ?? Date.now,
+    signal: stopBrowser.signal,
+    ...(deps.calendar ? { verifyEvent: async reminder => {
+      if (!reminder.event_anchor) return 'send';
+      const now = deps.now ?? Date.now;
+      const timing = await deps.calendar!.verify(reminder.event_anchor,
+        () => !stopBrowser.signal.aborted && mayDeliver(now()));
+      if ('issue' in timing) return timing.issue === 'unconfirmed' ? 'retry' : 'retire';
+      return timing.startAt > now() && reminderTimeBeforeEvent(timing.startAt, reminder.event_anchor.lead_minutes) === reminder.at
+        ? 'send' : 'retire';
+    } } : {}),
+  }).catch(() => { console.warn('[reminders] browser delivery could not be checked.'); });
   const delivery = createReminderDelivery({
-    store: createReminderStore(deps.db),
+    store,
+    readTask,
+    ...(deps.calendar ? { calendar: deps.calendar } : {}),
     send: (message) => handleNotificationSend(deps.notification, message),
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
-    isQuiet: (at) => shouldSuppressForQuietHours({
-      policy: quiet.read(),
-      instant: at,
-      timeZone: ownerZone(zone),
-    }),
+    isQuiet,
+    ...(browser ? { onTimedReminder: (reminder, at) => {
+      try {
+        browser.enqueue(reminder, at);
+        void flushBrowser();
+      } catch { console.warn('[reminders] a browser notification could not be queued.'); }
+    } } : {}),
     ...(deps.isVaultUnlocked ? { isVaultUnlocked: deps.isVaultUnlocked } : {}),
     ...(deps.isPaused ? { isPaused: deps.isPaused } : {}),
+    ...(deps.taskReady ? { taskReady: deps.taskReady } : {}),
     ...(deps.now ? { now: deps.now } : {}),
   });
   deps.registry.registerInterval({
@@ -126,12 +171,15 @@ export const wireReminderDelivery = async (
     // minute later.
     fireImmediate: true,
     tick: async () => {
-      await delivery.tick();
+      await Promise.all([delivery.tick(), flushBrowser()]);
     },
   });
   // ⛔ The interval's own stop only waits for its tick. This one ends the check
   // in progress (no further send), so that wait ends within the grace too: the
   // shutdown's `stop_timers` starts both at once.
-  deps.registry.register({ name: 'reminders-drain', kind: 'emitter', stop: () => delivery.stop() });
+  deps.registry.register({ name: 'reminders-drain', kind: 'emitter', stop: () => {
+    stopBrowser.abort();
+    return delivery.stop();
+  } });
   return delivery;
 };

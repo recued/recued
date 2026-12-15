@@ -14,6 +14,11 @@ const key = 'recipe-capture-fixture';
 interface State { requests: Record<string,RecipeRunCaptureRequest>; captures: Record<string,RecipeRunCaptureRead>; runs: number; imports: number; suite: RecipeRegressionRead; receipts: Record<string,RecipeRegressionRead> }
 const read = (): State => JSON.parse(sessionStorage.getItem(key) ?? JSON.stringify({ requests: {},captures: {},runs: 0,imports: 0,suite: { head_revision: 0,versions: [],version: null },receipts: {} }));
 const write = (state: State) => sessionStorage.setItem(key,JSON.stringify(state));
+type HeldRead = 'captures' | 'capture' | 'tests';
+const heldReads = new Map<HeldRead, () => void>();
+const holdRead = (kind: HeldRead): Promise<void> => new Promise(resolve => heldReads.set(kind, resolve));
+const holdNextReads = new Set<HeldRead>();
+let captureListReads = 0;
 const caller: RecipeRunCaptureCaller = {
   async prepare(request) {
     const state = read(), capture_id = crypto.randomUUID(), capture: RecipeRunCaptureSummary = { capture_id,recipe_id: request.recipe_id,created_at: Date.now(),expires_at: Date.now() + 600_000,state: 'prepared' };
@@ -35,8 +40,12 @@ const caller: RecipeRunCaptureCaller = {
     write(state); if (scenario === 'lost-run') throw new Error('Run reply lost.'); return { execution: { recipe_id: execution.recipe_id,recipe_hash: execution.recipe_hash,success: execution.success,
       output: execution.output,steps: execution.steps,errors: execution.errors,duration_ms: execution.duration_ms },capture: captured.capture };
   },
-  async list() { return { captures: Object.values(read().captures).map(item => item.capture) }; },
+  async list() {
+    if (scenario === 'outline-navigation' && ++captureListReads === 2) await holdRead('captures');
+    return { captures: Object.values(read().captures).map(item => item.capture) };
+  },
   async get({ capture_id }) {
+    if (holdNextReads.delete('capture')) await holdRead('capture');
     const value = read().captures[capture_id]; if (!value || value.capture.expires_at <= Date.now()) throw new Error('Capture expired.'); return value;
   },
   async remove({ capture_id }) { const state = read(); delete state.captures[capture_id]; write(state); return { deleted: true }; },
@@ -55,7 +64,10 @@ const caller: RecipeRunCaptureCaller = {
   },
 };
 const tests: RecipeRegressionCaller = {
-  async get() { return read().suite; },
+  async get() {
+    if (scenario === 'outline-navigation' || holdNextReads.delete('tests')) await holdRead('tests');
+    return read().suite;
+  },
   async save(request) { const state = read(); if (state.suite.head_revision !== request.expected_revision) throw new Error('Saved tests changed.');
     const revision = request.expected_revision + 1,version = { recipe_id: recipe.recipe_id,revision,digest: 'suite-' + revision,created_at: Date.now(),suite: request.suite };
     state.suite = { head_revision: revision,versions: [{ revision,digest: version.digest,created_at: version.created_at }],version }; write(state); return state.suite;
@@ -66,4 +78,14 @@ const tests: RecipeRegressionCaller = {
 const route = bootstrapRecipeEditorRoute({ root: document.querySelector<HTMLElement>('#root')!,document,initialRecipe: recipe,
   captureCaller: caller,regressionCaller: tests,simulateCaller: ({ recipe,sample },signal) => simulateRecipe(recipe,sample,signal),
   validateCaller: async () => ({ ok: true,issues: [] }),saveCaller: async () => ({ saved: true,recipe_id: recipe.recipe_id,version: recipe.version,name: recipe.metadata.name }) });
-Object.assign(window,{ captureFixture: { hasUnsavedChanges: () => route.hasUnsavedChanges(),hasInFlightWork: () => route.hasInFlightWork() } });
+Object.assign(window, { captureFixture: {
+  hasUnsavedChanges: () => route.hasUnsavedChanges(),
+  hasInFlightWork: () => route.hasInFlightWork(),
+  holdNextRead(kind: 'capture' | 'tests') { holdNextReads.add(kind); },
+  releaseRead(kind: HeldRead) {
+    const release = heldReads.get(kind);
+    heldReads.delete(kind);
+    release?.();
+    return release !== undefined;
+  },
+} });

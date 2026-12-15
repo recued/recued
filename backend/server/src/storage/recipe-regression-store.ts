@@ -55,6 +55,8 @@ export const createRecipeRegressionStore = (db: Database.Database, codec: Preapp
   };
   return {
     codec, history, read,
+    listActiveRecipeIds: () => db.prepare('SELECT recipe_id FROM recipe_regression_heads WHERE deleted=0 ORDER BY recipe_id')
+      .pluck().all() as string[],
     async save(request: RecipeRegressionSave, check: () => void): Promise<RecipeRegressionRead> {
       check(); codec.assertUnlocked();
       const suite = normalizeRecipeRegressionSuite(request.suite);

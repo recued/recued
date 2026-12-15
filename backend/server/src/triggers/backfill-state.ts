@@ -85,6 +85,16 @@ export interface CreateBackfillStateLookupOptions {
   instances: CollectionInstanceStore;
 }
 
+/** D-124 — an event fans out once its source has finished its first backfill. D-413 ruling 5 (2026-12-02): mail
+ *  its provider received after the mailbox's first read began is news while that read still runs
+ *  (`received_during_first_read`), so it fans out at once; mail from before stays the backfill's. A drain's own
+ *  event (`in_drain`) never fans out. */
+export const triggerSourceReady = (
+  event: { platform: string; slug: string; in_drain?: true; received_during_first_read?: true },
+  state?: BackfillStateLookup,
+): boolean => event.in_drain !== true
+  && (event.received_during_first_read === true || (state?.isComplete(event.platform, event.slug) ?? true));
+
 export const createBackfillStateLookup = (
   opts: CreateBackfillStateLookupOptions,
 ): BackfillStateLookup => {

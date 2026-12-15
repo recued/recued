@@ -1,7 +1,9 @@
 import Database from 'better-sqlite3';
+import { createReminderDelivery } from '../../../../backend/server/src/reminders/reminder-delivery.js';
 import type { Page } from '@playwright/test';
-import { WORK_ENTITY_KINDS, RECUED_BUILTIN_SOURCE_ID, defaultQuietHoursPolicy, type ReminderRecordReference, type ReminderState, type Booking, type Commitment, type ContactRecord, type Note, type Project, type Task, type WorkEntityGetRpcResponse, type WorkEntityProjectAttentionRpcResponse } from '@recued/contracts';
+import { WORK_ENTITY_KINDS, RECUED_BUILTIN_SOURCE_ID, defaultQuietHoursPolicy, type SourceRegistration, type WorkEntityPendingWrite, type ReminderRecordReference, type ReminderState, type ContactInteractionChange, type Booking, type Commitment, type ContactRecord, type Note, type Project, type Task, type WorkEntityGetRpcResponse, type WorkEntityProjectAttentionRpcResponse } from '@recued/contracts';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
+import { createAuditLogStore, createInMemoryCollection } from '@recued/storage';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../../../../backend/server/src/storage/work-entity-store.js';
 import { createContactStore } from '../../../../backend/server/src/storage/contact-store.js';
 import { handleContactGet, handleContactList, handleContactResolve, handleContactUpsert } from '../../../../backend/server/src/contact-handler.js';
@@ -12,11 +14,20 @@ import { handleWorkEntitySourceList } from '../../../../backend/server/src/work-
 import { createReminderStore } from '../../../../backend/server/src/storage/reminder-store.js';
 import { createReminderDispatchers } from '../../../../backend/server/src/reminders/reminder-service.js';
 import { makeReminderHandlers } from '../../../../backend/server/src/reminders/reminder-rpc-handler.js';
+import { createTaskReadyReminders } from '../../../../backend/server/src/reminders/task-ready-reminders.js';
+import { createTaskHandoffs } from '../../../../backend/server/src/task-handoffs.js';
+import { createTaskCompletionEvidence } from '../../../../backend/server/src/work-entity-task-completion.js';
+import { createProactiveProposalStore } from '../../../../backend/server/src/storage/proactive-proposal-store.js';
+import { createProactiveHistoryStore } from '../../../../backend/server/src/storage/proactive-history-store.js';
+import { createContactInteractions } from '../../../../backend/server/src/situations/contact-interactions.js';
+import { makeTimelineRpcHandlers } from '../../../../backend/server/src/timeline-rpc-handler.js';
 
 /** Real task/contact/project handlers over SQLite; faults are injected at the
  * transport boundary. Related record labels deliberately contain markup. */
-export const installTaskReaderFixture = async (page: Page, options: { sourceRecords?: WorkEntityCrudRpcDeps['sourceRecords']; reminders?: boolean; taskRepeats?: boolean } = {}) => {
-  const now = Date.parse('2026-10-31T18:00:00Z'); await page.clock.setFixedTime(new Date(now));
+export const installTaskReaderFixture = async (page: Page, options: { sourceRecords?: WorkEntityCrudRpcDeps['sourceRecords']; scheduledTime?: WorkEntityCrudRpcDeps['scheduledTime'];
+  reminders?: boolean; taskReadyReminders?: boolean; taskRepeats?: boolean; taskChecklists?: boolean; deletedWork?: boolean; noteMarkdownImport?: boolean; noteVersions?: boolean; bookingCalendarConflicts?: boolean; taskPendingTitleReview?: boolean;
+  noteTaskTracking?: boolean; handoffBaseUrl?: () => string; contactInteractions?: boolean } = {}) => {
+  let now = Date.parse('2026-10-31T18:00:00Z'); await page.clock.setFixedTime(new Date(now));
   const db = new Database(':memory:'); ensureWorkEntitySchema(db);
   const store = createWorkEntityStore(db), contacts = createContactStore(db), bus = createWarehouseEventBus();
   const contactDeps = { store: contacts, now: () => now };
@@ -32,13 +43,35 @@ export const installTaskReaderFixture = async (page: Page, options: { sourceReco
     due_at: Date.parse('2026-11-01T08:30:12.345Z'), assigned_contact_id: person.contact_id, parent_project_id: 'project-one' }, now);
   store.writeTask({ id: 'task-two', source_id: 'recued.task', title: 'Other task', done: false, parent_project_id: 'project-one' }, now);
   const resolver = createWorkEntityResolver(store), dispatchers = createWorkEntityDispatchers({ store, resolver, bus, now: () => now + 1000 });
-  const handlers = makeWorkEntityCrudHandlers({ store, resolver, dispatchers, contactDisplay: contacts, now: () => now, ...options })!.handlers;
+  const taskHandoffs = options.handoffBaseUrl ? createTaskHandoffs({
+    db, work: store, resolveContact: id => contacts.getByContactIdResolved(id) ?? contacts.get(id),
+    getPepper: () => Buffer.alloc(32, 6), getShareBaseUrl: options.handoffBaseUrl,
+    now: () => now, taskWritten: dispatchers.ownerTaskWritten,
+  }) : undefined;
+  // `taskPendingTitleReview` is this fixture's switch for the feature (its review is answered by `fixtureCaller`), not
+  // the handlers' review service of the same name.
+  const { taskPendingTitleReview: _pendingTitleReview, ...handlerOptions } = options;
+  const handlers = makeWorkEntityCrudHandlers({ store, resolver, dispatchers, contactDisplay: contacts, now: () => now, ...handlerOptions,
+    ...(taskHandoffs ? { taskHandoffs, taskCompletionEvidence: createTaskCompletionEvidence({ db, store }) } : {}) })!.handlers;
   const client = { instance_id: 'task-reader-browser', client_kind: 'webclient' } as never;
-  const reminderStore = options.reminders ? createReminderStore(db) : undefined;
+  const contactHistory = options.contactInteractions ? createProactiveHistoryStore(db, createProactiveProposalStore(db)) : undefined;
+  const interactions = contactHistory ? createContactInteractions(db, contactHistory, contacts, () => now) : undefined;
+  const timelineHandlers = interactions ? makeTimelineRpcHandlers({
+    timelineDeps: { loadCollectionRecord: async (kind, id) => kind === 'contact' && id === person.email
+      ? { ts: now - 3_600_000, source: 'calendar', kind: 'Recent appointment', origin_actor: 'system', payload: {} }
+      : null },
+    loadContactInteractions: interactions.read,
+  })?.handlers : undefined;
+  const taskReady = options.taskReadyReminders ? createTaskReadyReminders({
+    db, work: store, resolver, now: () => now,
+    auditLog: createAuditLogStore(createInMemoryCollection(), createInMemoryCollection()),
+    notifier: { notify: async () => {} },
+  }) : undefined;
+  const reminderStore = options.reminders || taskReady ? createReminderStore(db) : undefined;
   const reminderHandlers = reminderStore ? makeReminderHandlers({ dispatchers: createReminderDispatchers({
     store: reminderStore, readRecord: (kind, id) => store.readByKind(kind, id), timeZone: () => 'America/Los_Angeles',
     now: () => now, quietHours: defaultQuietHoursPolicy,
-  }) })!.handlers : undefined;
+  }), ...(taskReady ? { taskReady } : {}) })!.handlers : undefined;
   const reminderRequests: Array<Record<string, unknown>> = [];
   const reminderWrites: Array<{ method: string; args: Record<string, unknown> }> = [];
   let lostReminderUpdate = false, lostReminderCancel = false, failReminderPages = false, reminderSeed = 0;
@@ -52,6 +85,7 @@ export const installTaskReaderFixture = async (page: Page, options: { sourceReco
     releases.clear();
   };
   let reply: 'confirmed' | 'lost' | 'pending' = 'confirmed';
+  let lostNoteTrackingReply = false;
   let attentionPatch: Partial<WorkEntityProjectAttentionRpcResponse> | undefined;
   let pendingTask: Task['pending_write'];
   const contactReplies = new Map<string, ContactRecord | null>();
@@ -66,20 +100,38 @@ export const installTaskReaderFixture = async (page: Page, options: { sourceReco
         const callbacks = releases.get(key) ?? new Set<() => void>(); callbacks.add(done); releases.set(key, callbacks);
       });
       if (failed.has(key)) throw new Error('This read was interrupted.');
-      if (['work_entity.upsert', 'work_entity.task.mark_done', 'work_entity.task.repeat.change', 'contact.upsert'].includes(method)) writes.push({ method, args: structuredClone(args) });
-      if (method === 'work_entity.source.list') return { result: await handleWorkEntitySourceList({ resolver, taskRepeatAvailable: options.taskRepeats }) };
+      if (['work_entity.upsert', 'work_entity.task.mark_done', 'work_entity.task.repeat.change',
+        'work_entity.task.checklist.set_checked', 'work_entity.note.task_tracking.apply', 'work_entity.note.task_tracking.start',
+        'contact.upsert'].includes(method)) writes.push({ method, args: structuredClone(args) });
+      if (method === 'work_entity.source.list') return { result: await handleWorkEntitySourceList({
+        resolver, taskRepeatAvailable: options.taskRepeats, taskChecklistAvailable: options.taskChecklists,
+        taskCalendarBlocksAvailable: options.scheduledTime !== undefined,
+        noteMarkdownImportAvailable: options.noteMarkdownImport,
+        noteVersionsAvailable: options.noteVersions,
+        noteTaskTrackingAvailable: options.noteTaskTracking,
+        bookingCalendarConflictsAvailable: options.bookingCalendarConflicts,
+        taskPendingTitleReviewAvailable: options.taskPendingTitleReview,
+        deletedWorkAvailable: options.deletedWork,
+      }) };
       if (options.reminders && method === 'server.timezone.get') return { result: { resolved_zone: 'America/Los_Angeles' } };
       if (method === 'contact.get') return { result: contactReplies.has(id) ? { contact: contactReplies.get(id)! } : await handleContactGet(contactDeps, args as { email: string }) };
       if (method === 'contact.list' || method === 'contact.search.local') return { result: await handleContactList(contactDeps, args) };
       if (method === 'contact.resolve') return { result: await handleContactResolve(contactDeps, args) };
+      if (method === 'data.timeline' && timelineHandlers) return { result: await timelineHandlers['data.timeline'](args as never, client) };
+      if (method === 'yours.change' && interactions && String(args.action).startsWith('contact_interaction.'))
+        return { result: interactions.change(args as ContactInteractionChange) };
+      if (method === 'yours.read' && contactHistory && typeof args.contact_id === 'string')
+        return { result: { episodes: contactHistory.listedEpisodes({ person: args.contact_id,
+          excludeContactInteractions: args.exclude_contact_interactions === true }), occasions: [] } };
       if (reminderHandlers && Object.hasOwn(reminderHandlers, method)) {
         if (method === 'reminder.list' && failReminderPages && (args.page as { cursor?: unknown } | undefined)?.cursor)
           throw new Error('A later reminder page was interrupted.');
-        if (method === 'reminder.create') reminderRequests.push(structuredClone(args));
+        const creating = ['reminder.create', 'reminder.create_if_task_open', 'reminder.create_for_task_deadline'].includes(method);
+        if (creating) reminderRequests.push(structuredClone(args));
         if (method === 'reminder.update' || method === 'reminder.cancel') reminderWrites.push({ method, args: structuredClone(args) });
         const handle = reminderHandlers[method as keyof typeof reminderHandlers] as (args: never, client: never) => Promise<unknown>;
         const result = await handle(args as never, client);
-        if (method === 'reminder.create' && loseReminderReply) { loseReminderReply = false; throw new Error('Reminder reply was lost.'); }
+        if (creating && loseReminderReply) { loseReminderReply = false; throw new Error('Reminder reply was lost.'); }
         if (method === 'reminder.update' && lostReminderUpdate) { lostReminderUpdate = false; throw new Error('The move reply was lost.'); }
         if (method === 'reminder.cancel' && lostReminderCancel) { lostReminderCancel = false; throw new Error('The cancellation reply was lost.'); }
         if (method === 'reminder.list' && !reminderRecordFiltering) {
@@ -93,6 +145,14 @@ export const installTaskReaderFixture = async (page: Page, options: { sourceReco
       if (method === 'collection.listInstances') return { result: { instances: [] } };
       const handler = handlers[method as keyof typeof handlers]; if (!handler) return undefined;
       const result = await handler(args as never, client);
+      if (method === 'work_entity.note.task_tracking.apply' && lostNoteTrackingReply) {
+        lostNoteTrackingReply = false;
+        throw new Error('The checklist save reply was lost.');
+      }
+      if (method === 'work_entity.note.task_tracking.start' && lostNoteTrackingReply) {
+        lostNoteTrackingReply = false;
+        return { error: { code: 'connection_lost', message: 'The checklist save reply was lost.' } };
+      }
       if (method === 'work_entity.project.attention' && attentionPatch) return { result: { ...(result as WorkEntityProjectAttentionRpcResponse), ...attentionPatch } };
       if (method === 'work_entity.get' && args.kind === 'task' && taskReplies.has(id)) {
         return { result: { ...(result as WorkEntityGetRpcResponse), ...taskReplies.get(id) } };
@@ -118,7 +178,10 @@ export const installTaskReaderFixture = async (page: Page, options: { sourceReco
       return reply;
     } });
   });
-  return { rpc, person, reads, writes, queries, reminderRequests, reminderWrites,
+  return { rpc, person, reads, writes, queries, reminderRequests, reminderWrites, taskHandoffs,
+    setNow: async (at: number) => { now = at; await page.clock.setFixedTime(new Date(now)); },
+    contactEpisodes: () => contactHistory?.listedEpisodes({ person: person.contact_id! }) ?? [],
+    loseNoteTrackingReply: () => { lostNoteTrackingReply = true; },
     loseReminderUpdate: () => { lostReminderUpdate = true; },
     loseReminderCancel: () => { lostReminderCancel = true; },
     failReminderPages: (fail: boolean) => { failReminderPages = fail; },
@@ -134,6 +197,10 @@ export const installTaskReaderFixture = async (page: Page, options: { sourceReco
     reminder: (id: string) => reminderStore!.get(id),
     cancelReminder: (id: string) => reminderStore!.cancel(id, now),
     deliverReminder: (id: string) => reminderStore!.markDelivered(id, now, ['in_app']),
+    checkDueReminders: (at: number) => createReminderDelivery({
+      store: reminderStore!, readTask: id => store.readTask(id), now: () => at, isQuiet: () => false,
+      send: async () => ({ delivered_to: ['in_app'] }),
+    }).tick(),
     loseReminderReply: () => { loseReminderReply = true; },
     reminderLinks: (supported: boolean) => { reminderLinks = supported; },
     reminderRecordFiltering: (supported: boolean) => { reminderRecordFiltering = supported; },
@@ -164,9 +231,11 @@ export const installTaskReaderFixture = async (page: Page, options: { sourceReco
     seedNote: (id: string, patch: Partial<Note> = {}) => store.writeNote({ id, source_id: 'recued.note', body: '', ...patch }, now),
     updateNote: (id: string, patch: Partial<Note>) => store.writeNote({ ...store.readNote(id)!, ...patch }, now + 1000),
     removeNote: (id: string) => store.deleteNote(id, { tombstone: false }),
-    registerSource: (id: string, kind: 'task' | 'note' | 'commitment' | 'booking', writable = true) => store.registerSource({ id, top_tier_kind: kind, source_kind: 'builtin', source_label: `Other ${kind}s`, write_capable: writable, registered_at: now }),
+    registerSource: (id: string, kind: 'task' | 'note' | 'commitment' | 'booking', writable = true, sourceKind: SourceRegistration['source_kind'] = 'builtin') =>
+      store.registerSource({ id, top_tier_kind: kind, source_kind: sourceKind, source_label: `Other ${kind}s`, write_capable: writable, registered_at: now }),
     updateTask: (id: string, patch: Partial<Task>) => store.writeTask({ ...store.readTask(id)!, ...patch }, now + 1000),
     seedTask: (id: string, patch: Partial<Task> = {}, at = now) => store.writeTask({ id, source_id: 'recued.task', title: id, done: false, ...patch }, at),
+    taskPending: (id: string, pending?: WorkEntityPendingWrite) => pending ? store.stagePendingWrite('task', id, pending) : store.clearPendingWrite('task', id),
     removeTask: (id: string) => store.deleteTask(id, { tombstone: false }),
     taskReply: (id: string, value?: Partial<WorkEntityGetRpcResponse>) => { if (value) taskReplies.set(id, value); else taskReplies.delete(id); },
     update: (patch: Partial<Task>) => { if ('pending_write' in patch) pendingTask = patch.pending_write; return store.writeTask({ ...store.readTask('task-one')!, ...patch }, now + 1000); },

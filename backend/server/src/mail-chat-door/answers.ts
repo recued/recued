@@ -48,7 +48,7 @@
 import { createHash } from 'node:crypto';
 
 import type Database from 'better-sqlite3';
-import { MAIL_CHAT_DOOR_VENDOR, type ExecutionSource } from '@recued/contracts';
+import { chatMailReplyDraftOf, MAIL_CHAT_DOOR_VENDOR, type ExecutionSource } from '@recued/contracts';
 import { IngredientError } from '@recued/ingredients';
 import type { NotificationMessage } from '@recued/notification';
 import type { AuditLogStore } from '@recued/storage';
@@ -56,6 +56,7 @@ import type { AuditLogStore } from '@recued/storage';
 import type { MailCollection } from '../collections/mail/mail-collection.js';
 import { normalizeRfcMessageId } from '../collections/mail/provider.js';
 import { messengerInstallOfferLines } from '../install-offers/messenger-lines.js';
+import { messengerReplyDraftLine } from '../chat-reply-draft-messenger-line.js';
 import { PUSH_GRACE_MS, settleWithin, STOP_GRACE_MS } from '../lifecycle/settle-within.js';
 import type { PreflightRunSettled } from '../preflight-resumer.js';
 import type { ChatStore } from '../storage/chat-store.js';
@@ -146,6 +147,9 @@ export interface ComposeMailChatAnswersDeps {
   readonly closeOwnerQuestion?: (reconciliation_id: string) => Promise<void>;
   /** D-323 — the server's public web app address, read at send time. */
   readonly publicBaseUrl?: () => string | null;
+  /** D-410 slice 3 — an AI automation works the thread of the email a reply draft answers: the draft is not offered
+   *  (one worker per thread, §7, §15.4). Absent ⇒ none does. */
+  readonly replyDraftThreadHeld?: (ref: { slug: string; record_id: string }) => boolean;
   /** Answers are read and sent only while the vault is open. */
   readonly isUnlocked?: () => boolean;
   /** D-188 — true while the owner's pause holds: no answer is sent until Resume, as while the
@@ -254,11 +258,19 @@ export const mailChatAnswerNotice = (chat: string, unknown: boolean): Notificati
       + 'Recued.',
 });
 
+/** D-410 slice 3 — what an answer says in place of a reply draft whose email one of the owner's AI automations works. */
+export const MAIL_CHAT_DRAFT_THREAD_HELD_LINE = '\n\nOne of your AI automations works that email\'s conversation, so no reply '
+  + 'draft is offered here. Answer it from its case in Recued.';
+
 /** The text an answer is sent with: the chat message, a line naming any files
- *  (they stay in Recued), and D-323's install offers. */
+ *  (they stay in Recued), D-323's install offers, and for a reply draft where to review and save it (D-408 slice 7;
+ *  on this door since D-412, the owner: "Email door lookups: yes and reply draft too"). An emailed "Save" would be a
+ *  new request here, not the save Telegram's reply is, so the line points at the conversation in Recued. */
 export const mailChatAnswerBody = (
-  message: { content: string; attachments?: ReadonlyArray<{ filename?: string }>; install_offers?: unknown },
+  message: { content: string; attachments?: ReadonlyArray<{ filename?: string }>; install_offers?: unknown;
+    mail_reply_draft?: unknown; session_id?: string },
   publicBaseUrl: string | null,
+  replyDraftThreadHeld?: (ref: { slug: string; record_id: string }) => boolean,
 ): string => {
   const files = message.attachments ?? [];
   const names = files.map((file) => file.filename).filter((name): name is string => typeof name === 'string' && name !== '');
@@ -268,7 +280,13 @@ export const mailChatAnswerBody = (
       : `\n\n(${files.length === 1 ? 'A file comes' : `${files.length} files come`} with this answer. Open the conversation in Recued to see ${files.length === 1 ? 'it' : 'them'}.)`;
   const text = message.content.trim();
   if (text.length === 0 && files.length === 0) return '';
-  return `${text}${filesLine}${messengerInstallOfferLines(message.install_offers, publicBaseUrl)}`.trim();
+  const draft = chatMailReplyDraftOf(message.mail_reply_draft);
+  const draftLine = message.session_id === undefined ? ''
+    // D-410 slice 3 — one worker per thread: an AI automation works this email's conversation, so no draft is offered.
+    : draft !== undefined && replyDraftThreadHeld?.({ slug: draft.slug, record_id: draft.record_id }) === true
+      ? MAIL_CHAT_DRAFT_THREAD_HELD_LINE
+      : messengerReplyDraftLine(message.mail_reply_draft, message.session_id, publicBaseUrl);
+  return `${text}${filesLine}${messengerInstallOfferLines(message.install_offers, publicBaseUrl)}${draftLine}`.trim();
 };
 
 /** A send result's id that is already a Message-ID (IMAP's, Graph's); Gmail's
@@ -597,7 +615,7 @@ export const composeMailChatAnswers = (deps: ComposeMailChatAnswersDeps): MailCh
     }
     // Part 2 — the runs it names, whose result may follow after an approval.
     followUps.watch(message, now());
-    const body = mailChatAnswerBody(message, deps.publicBaseUrl?.() ?? null);
+    const body = mailChatAnswerBody(message, deps.publicBaseUrl?.() ?? null, deps.replyDraftThreadHeld);
     if (body.length === 0) {
       settleUnsent(row, 'dropped', 'the answer is empty');
       return;

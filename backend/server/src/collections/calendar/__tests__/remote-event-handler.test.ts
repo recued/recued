@@ -15,6 +15,14 @@ import { getOwnerCalendarEvent } from '../invitation-handler.js';
 import { checkOwnerCalendarEventDeletion, deleteOwnerCalendarEvent, updateOwnerCalendarEvent } from '../remote-event-handler.js';
 import { createOwnerCalendarEvent, listCalendarEventDestinations } from '../event-create-handler.js';
 import { createCalendarEventCreationStore } from '../../../storage/calendar-event-creations.js';
+import { createPreapprovalCodec } from '../../../storage/preapproval-codec.js';
+import { createReceptionAvailabilityPolls } from '../../../reception-availability-poll.js';
+import { checkAvailabilityPollCalendar, createAvailabilityPollRescheduleCalendar } from '../availability-poll-calendar.js';
+import { createCalendarReminderReader } from '../../../reminders/calendar-event-reminders.js';
+import { createReminderDelivery } from '../../../reminders/reminder-delivery.js';
+import { makeReminderHandlers } from '../../../reminders/reminder-rpc-handler.js';
+import { wireReminderDispatchers } from '../../../composition/bin/wire-reminders.js';
+import { createReminderStore } from '../../../storage/reminder-store.js';
 
 const NOW = Date.parse('2026-10-30T16:00:00Z');
 const ref = { slug: 'work', source_id: 'event-1' };
@@ -63,6 +71,87 @@ beforeEach(async () => {
 });
 afterEach(async () => { await collection?.close(); db?.close(); rmSync(dir, { recursive: true, force: true }); });
 
+const HOUR = 3_600_000;
+const owner = { instance_id: 'owner', client_kind: 'webclient' } as never;
+const setRemoteTime = (start_at: number) => {
+  remote = { ...remote, etag: `"${start_at}"`, event: { ...remote.event, start_at, end_at: start_at + HOUR } };
+};
+const calendarReminderFixture = async () => {
+  let current = NOW;
+  const now = () => current;
+  const calendar = createCalendarReminderReader({ instances, listLive: () => [collection] });
+  const rpc = () => makeReminderHandlers({ dispatchers: wireReminderDispatchers({ db, calendar, now }) })!.handlers;
+  const sends: string[] = [];
+  const delivery = () => createReminderDelivery({
+    store: createReminderStore(db), calendar, now, isQuiet: () => false,
+    send: async message => { sends.push(message.ui_link_url); return { delivered_to: ['ui'] }; },
+  });
+  setRemoteTime(NOW + 2 * HOUR);
+  await collection.applyVerifiedUpsert(remote);
+  const event = (await getOwnerCalendarEvent(deps(), ref)).reminder_event!;
+  const input = { event, lead_minutes: 60, text: 'Review the proposal', creation_id: 'event-reminder' };
+  return { rpc, sends, delivery, input, advance: (at: number) => { current = at; } };
+};
+
+it('keeps one reminder as an exact remote event moves before and after its initial reminder time', async () => {
+  const f = await calendarReminderFixture();
+  const rpc = f.rpc();
+  await expect(rpc['reminder.create_for_event'](f.input, { instance_id: 'bridge', client_kind: 'bridge' } as never))
+    .rejects.toMatchObject({ code: 'unauthorized' });
+  await expect(rpc['reminder.create_for_event']({ ...f.input, event: { ...f.input.event, incarnation: 'replaced' } }, owner))
+    .rejects.toMatchObject({ code: 'bad_request' });
+  const { reminder } = await rpc['reminder.create_for_event'](f.input, owner);
+  expect(reminder).toMatchObject({ at: NOW + HOUR, event_anchor: { ...f.input.event, lead_minutes: 60 } });
+  const id = reminder.reminder_id;
+  // The calendar moves before its next sync. Delivery must refresh the exact
+  // event before the old time can ring.
+  setRemoteTime(NOW + 4 * HOUR);
+  f.advance(NOW + HOUR);
+  expect((await f.delivery().tick()).delivered).toBe(0);
+  expect(f.sends).toEqual([]);
+  expect((await f.rpc()['reminder.create_for_event'](f.input, owner)).reminder)
+    .toMatchObject({ reminder_id: id, at: NOW + 3 * HOUR });
+  await expect(rpc['reminder.update']({ reminder_id: id, at: NOW + 2 * HOUR }, owner))
+    .rejects.toMatchObject({ code: 'bad_request' });
+  const edited = await rpc['reminder.update']({ reminder_id: id, lead_minutes: 30 }, owner);
+  expect(edited.reminder).toMatchObject({ reminder_id: id, at: NOW + 3.5 * HOUR, event_anchor: { lead_minutes: 30 } });
+
+  // An earlier synced start must be found before the former due time, even
+  // by a newly composed timer.
+  setRemoteTime(NOW + 2.5 * HOUR);
+  await collection.applyVerifiedUpsert(remote);
+  f.advance(NOW + 2 * HOUR);
+  expect((await f.delivery().tick()).delivered).toBe(1);
+  expect((await f.delivery().tick()).delivered).toBe(0);
+  expect(f.sends).toEqual([`#data/reminder/${id}`]);
+  expect((await f.rpc()['reminder.get']({ reminder_id: id }, owner)).reminder)
+    .toMatchObject({ reminder_id: id, at: NOW + 2 * HOUR, state: 'delivered' });
+});
+
+it('holds an unverified event at delivery and retires the reminder only after confirmed removal', async () => {
+  const f = await calendarReminderFixture();
+  const { reminder } = await f.rpc()['reminder.create_for_event'](f.input, owner);
+  const reminder_id = reminder.reminder_id;
+  vi.mocked(provider.readEventForEdit!).mockRejectedValueOnce(new CalendarAdapterError('io_error', 'Unavailable'));
+  f.advance(NOW + HOUR);
+  await f.delivery().tick();
+  const held = await f.rpc()['reminder.list']({ page: { state: 'pending' } }, owner);
+  expect(held.reminders).toEqual([expect.objectContaining({ reminder_id, state: 'pending', event_issue: 'unconfirmed' })]);
+  expect(f.sends).toEqual([]);
+
+  removed = true;
+  // An ordinary sync may already have removed the mirror when the provider
+  // confirms that the event was deleted.
+  collection.applyVerifiedDelete(ref.source_id);
+  f.advance(NOW + HOUR + 60_000);
+  await f.delivery().tick();
+  expect((await f.rpc()['reminder.get']({ reminder_id }, owner)).reminder)
+    .toMatchObject({ state: 'cancelled', event_issue: 'event_cancelled' });
+  expect((await f.rpc()['reminder.create_for_event'](f.input, owner)).reminder)
+    .toMatchObject({ reminder_id, state: 'cancelled' });
+  expect(f.sends).toEqual([]);
+});
+
 it('writes only supported fields to the original calendar and preserves event, guest and conference identity', async () => {
   const create = vi.spyOn(provider, 'createEvent'), remove = vi.spyOn(provider, 'deleteEvent');
   const original = structuredClone(remote.event), input = await request({ summary: 'Customer review', end_at: NOW + 5_400_000 });
@@ -73,6 +162,66 @@ it('writes only supported fields to the original calendar and preserves event, g
   expect(collection.table.get('event-1')?.event).toMatchObject({ ical_uid: original.ical_uid, organizer: original.organizer,
     attendees: original.attendees, conference_url: original.conference_url, reminders: original.reminders });
   expect(create).not.toHaveBeenCalled(); expect(remove).not.toHaveBeenCalled();
+});
+
+it('moves only the reviewed Google occurrence and reads back the series and neighboring week unchanged', async () => {
+  const parent = { slug: 'work', source_id: 'series-1' };
+  const nextWeek = { slug: 'work', source_id: 'series-1_20261106T160000Z' };
+  const week = 7 * 86_400_000;
+  const master: ProviderEventPayload = { ...remote, etag: '"master"', event: {
+    ...remote.event, source_id: parent.source_id, recurrence_rule: 'RRULE:FREQ=WEEKLY',
+  } };
+  remote = { ...remote, event: { ...remote.event, recurring_event_id: parent.source_id } };
+  const neighbor: ProviderEventPayload = { ...remote, etag: '"next"', event: {
+    ...remote.event, source_id: nextWeek.source_id, start_at: NOW + week, end_at: NOW + week + 3_600_000,
+  } };
+  const others = new Map([[parent.source_id, master], [nextWeek.source_id, neighbor]]);
+  vi.mocked(provider.readEventForEdit!).mockImplementation(async (_calendar, id) => ({
+    ...context, payload: structuredClone(others.get(id) ?? remote),
+  }));
+  for (const value of [remote, master, neighbor]) await collection.applyVerifiedUpsert(value);
+  const start_at = NOW + 86_400_000, end_at = start_at + 3_600_000;
+  const view = await getOwnerCalendarEvent(deps(), ref);
+  expect(view).toMatchObject({ editable: false, occurrence_edit: 'allowed', provider_verified: true,
+    edit_notice: 'Google will be asked to notify existing guests.' });
+  const input = await request({ start_at, end_at });
+  await expect(updateOwnerCalendarEvent(deps(), input)).rejects.toMatchObject({ code: 'invalid_args' });
+  expect(provider.updateEvent).not.toHaveBeenCalled();
+  const scoped = { ...input, scope: 'occurrence' as const };
+  const saved = await updateOwnerCalendarEvent(deps(), scoped);
+  expect(saved).toMatchObject({ occurrence_edit: 'allowed', event: { ...view.event, start_at, end_at, updated_at: NOW + 1 } });
+  expect(provider.updateEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    calendar_id: 'team', source_id: ref.source_id, expected_etag: '"e1"', scope: 'this_instance', notify_attendees: true,
+    patch: { start_at, end_at, timezone: 'America/Los_Angeles', is_all_day: false },
+  }));
+  const reloaded = await getOwnerCalendarEvent(deps(), ref);
+  expect(reloaded.event).toMatchObject({ source_id: ref.source_id, start_at, end_at, is_recurring: true });
+  expect((await getOwnerCalendarEvent(deps(), nextWeek)).event).toMatchObject({
+    start_at: neighbor.event.start_at, end_at: neighbor.event.end_at,
+  });
+  expect((await getOwnerCalendarEvent(deps(), parent)).editable).toBe(false);
+  expect(collection.table.get(parent.source_id)?.event).toEqual(master.event);
+  expect((await updateOwnerCalendarEvent(deps(), scoped)).event.start_at).toBe(start_at);
+  expect(provider.updateEvent).toHaveBeenCalledTimes(1);
+});
+
+it('requires current permission and instance identity for a scoped edit', async () => {
+  remote.event.recurring_event_id = 'series-1';
+  context.notify_attendees = false;
+  const scoped = { ...await request(), scope: 'occurrence' as const };
+  expect((await getOwnerCalendarEvent(deps(), ref)).edit_notice).toBe('Guest notification request is off for this save.');
+  context.read_only_reason = 'The organizer has not allowed changes to this event.';
+  expect(await getOwnerCalendarEvent(deps(), ref)).toMatchObject({ editable: false, occurrence_edit: 'read_only' });
+  await expect(updateOwnerCalendarEvent(deps(), scoped)).rejects.toMatchObject({ code: 'forbidden' });
+  delete context.read_only_reason;
+  delete remote.event.recurring_event_id;
+  remote.event.recurrence_rule = 'RRULE:FREQ=WEEKLY';
+  remote.etag = '"master-2"';
+  const master = await getOwnerCalendarEvent(deps(), ref);
+  expect(master.occurrence_edit).toBeUndefined();
+  await expect(updateOwnerCalendarEvent(deps(), { ...scoped, expected_version: master.resource_version }))
+    .rejects.toMatchObject({ code: 'resource_changed' });
+  expect(provider.updateEvent).not.toHaveBeenCalled();
 });
 
 it('D-407 — takes a private marking and an alert away: neither is read as already written', async () => {
@@ -205,12 +354,172 @@ it('creates only the reviewed guests once and recovers a completed invitation wi
   expect(write.mock.calls[0]?.[1]).toMatchObject({ send_invitations: true,
     attendees: [{ email: 'ada@example.com', display_name: 'Ada', response_status: 'needs_action' }] });
   expect(saved.invitations_requested).toBe(true);
-  expect(saved.snapshot.event.attendees).toEqual([{ email: 'ada@example.com', display_name: 'Ada', response_status: 'needs_action' }]);
+  expect('snapshot' in saved && saved.snapshot.event.attendees).toEqual([{ email: 'ada@example.com', display_name: 'Ada', response_status: 'needs_action' }]);
   provider.listWritableCalendars = vi.fn(async () => []);
   expect(await createOwnerCalendarEvent(deps(), createCalendarEventCreationStore(db), input)).toEqual(saved);
   await expect(createOwnerCalendarEvent(deps(), store, { ...input, guests: [{ email: 'different@example.com' }] }))
     .rejects.toMatchObject({ code: 'conflict' });
   expect(write).toHaveBeenCalledTimes(1);
+});
+
+it('claims a verified weekly series once and recovers the acknowledgment independently of synced occurrences', async () => {
+  provider.listWritableCalendars = vi.fn(async () => [{ calendar_id: 'team', name: 'Team', can_invite: true as const }]);
+  const store = createCalendarEventCreationStore(db);
+  const input = { ...meeting(), repeat: { frequency: 'weekly' as const, until_date: '2026-11-06' } };
+  const write = vi.spyOn(provider, 'createEvent').mockImplementation(async (_calendar, event, beforeSend) => {
+    beforeSend?.();
+    const confirmed = invitationPayload(event);
+    confirmed.event.recurrence_rule = event.recurrence_rule;
+    return confirmed;
+  });
+  await expect(createOwnerCalendarEvent(deps(), store, input)).rejects.toMatchObject({ code: 'forbidden' });
+  expect(store.get(input.creation_id)).toBeUndefined();
+  provider.listWritableCalendars = vi.fn(async () => [{ calendar_id: 'team', name: 'Team', can_invite: true as const, can_repeat_weekly: true as const }]);
+  expect((await listCalendarEventDestinations(deps())).destinations[0]?.can_repeat_weekly).toBe(true);
+  await expect(createOwnerCalendarEvent(deps(), store, { ...input, repeat: { ...input.repeat, until_date: '2026-10-29' } }))
+    .rejects.toMatchObject({ code: 'invalid_args' });
+  expect(write).not.toHaveBeenCalled();
+
+  const saved = await createOwnerCalendarEvent(deps(), store, input);
+  expect(saved).toEqual({ slug: 'work', invitations_requested: true,
+    series: { source_id: 'created-meeting', calendar_id: 'team', incarnation: input.expected_incarnation,
+      creation_id: input.creation_id, start_at: NOW, is_all_day: false },
+  });
+  expect(write.mock.calls[0]?.[1]).toMatchObject({
+    recurrence_rule: 'RRULE:FREQ=WEEKLY;UNTIL=20261107T075959Z', send_invitations: true,
+  });
+  expect(collection.table.get('created-meeting')).toBeNull();
+  provider.listWritableCalendars = vi.fn(async () => []);
+  expect(await createOwnerCalendarEvent(deps(), createCalendarEventCreationStore(db), input)).toEqual(saved);
+  await expect(createOwnerCalendarEvent(deps(), store, { ...input, repeat: { frequency: 'weekly' } }))
+    .rejects.toMatchObject({ code: 'conflict' });
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it('checks a poll time against Calendar and records only the reviewed invitation save', async () => {
+  const clock = () => NOW - 60_000;
+  const calendarDeps = { ...deps(), now: clock };
+  provider.listWritableCalendars = vi.fn(async () => [{ calendar_id: 'team', name: 'Team', can_invite: true as const }]);
+  const write = vi.spyOn(provider, 'createEvent').mockImplementation(async (_calendar, event, beforeSend) => {
+    beforeSend?.();
+    return invitationPayload(event);
+  });
+  const creations = createCalendarEventCreationStore(db);
+  const polls = createReceptionAvailabilityPolls({
+    db, creations, now: clock, shareBaseUrl: () => 'https://poll.example.test',
+    getPepper: () => Buffer.alloc(32, 7), codec: createPreapprovalCodec(() => Buffer.alloc(32, 3)),
+  });
+  const row = await polls.create({
+    request_id: 'a072c253-35a0-4070-a15b-64fa7e78fdd0',
+    title: 'Review together', timezone: 'America/Los_Angeles',
+    times: [
+      { start_at: NOW, end_at: NOW + 30 * 60_000 },
+      { start_at: NOW + 3_600_000, end_at: NOW + 90 * 60_000 },
+    ],
+    guests: [{ email: 'ada@example.com' }, { email: 'sam@example.com' }],
+  });
+  const input = meeting();
+  const pick = { poll_id: row.poll_id, expected_revision: row.revision, time_index: 0,
+    calendar: { slug: input.slug, calendar_id: input.calendar_id, incarnation: input.expected_incarnation } };
+  const check = (event: Parameters<typeof checkAvailabilityPollCalendar>[1]) => checkAvailabilityPollCalendar(calendarDeps, event);
+  await expect(polls.choose(pick, check)).rejects.toMatchObject({ code: 'unavailable' });
+  instances.markBackfillComplete('calendar', 'work');
+  vi.spyOn(collection, 'health').mockReturnValue({ ...collection.health(), last_indexed_at: clock(), state: 'idle' });
+  await expect(polls.choose(pick, check)).rejects.toMatchObject({ code: 'conflict' });
+  expect((await polls.get(row.poll_id)).status).toBe('open');
+  const selected = await polls.choose({ ...pick, time_index: 1 }, check);
+  expect(write).not.toHaveBeenCalled();
+  expect(creations.get(row.poll_id)).toBeUndefined();
+  const request = { ...input, ...selected.time, summary: 'Reviewed title', creation_id: row.poll_id, guests: selected.guests };
+  await expect(createOwnerCalendarEvent(calendarDeps, creations, { ...request, guests: [{ email: 'other@example.com' }] }, polls.checkCalendarSave))
+    .rejects.toMatchObject({ code: 'invalid_args' });
+  expect(write).not.toHaveBeenCalled();
+  const result = await createOwnerCalendarEvent(calendarDeps, creations, request, polls.checkCalendarSave);
+  expect(await createOwnerCalendarEvent(calendarDeps, creations, request, polls.checkCalendarSave)).toEqual(result);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(result.invitations_requested).toBe(true);
+  if (!('snapshot' in result)) throw new Error('A poll schedules one event.');
+  expect(await polls.get(row.poll_id)).toMatchObject({ chosen: { event: { status: 'created', source_id: result.snapshot.event.source_id } } });
+});
+
+it('reschedules the original poll meeting once, with a fresh review of the meeting and guests', async () => {
+  const clock = () => NOW - 60_000;
+  const calendarDeps = { ...deps(), now: clock };
+  context.poll_guest_emails = ['guest@example.com'];
+  context.notify_attendees = true;
+  instances.markBackfillComplete('calendar', 'work');
+  vi.spyOn(collection, 'health').mockReturnValue({ ...collection.health(), last_indexed_at: clock(), state: 'idle' });
+  const calendar = createAvailabilityPollRescheduleCalendar(calendarDeps);
+  const creations = createCalendarEventCreationStore(db);
+  const openPolls = () => createReceptionAvailabilityPolls({
+    db, creations, now: clock, shareBaseUrl: () => 'https://poll.example.test',
+    getPepper: () => Buffer.alloc(32, 7), codec: createPreapprovalCodec(() => Buffer.alloc(32, 3)),
+  });
+  const polls = openPolls();
+  const snapshot = await getOwnerCalendarEvent(calendarDeps, ref);
+  const target = { slug: ref.slug, calendar_id: snapshot.event.calendar_id, incarnation: snapshot.incarnation! };
+  const time = { start_at: NOW + HOUR / 2, end_at: NOW + 3 * HOUR / 2 };
+  const times = [time, { start_at: NOW + 2 * HOUR, end_at: NOW + 3 * HOUR }];
+  const input = {
+    request_id: 'a072c253-35a0-4070-a15b-64fa7e78fdd0', title: snapshot.event.summary,
+    timezone: snapshot.event.timezone, times, guests: snapshot.availability_poll!.guests,
+    reschedule: { calendar: target, source_id: ref.source_id, expected_version: snapshot.resource_version },
+  };
+  await expect(polls.create({ ...input, guests: [{ email: 'other@example.com' }] }, calendar))
+    .rejects.toMatchObject({ code: 'resource_changed' });
+  const poll = await polls.create(input, calendar);
+  const pick = { poll_id: poll.poll_id, expected_revision: poll.revision, time_index: 0, calendar: target };
+  const check = (event: Parameters<typeof checkAvailabilityPollCalendar>[1]) => checkAvailabilityPollCalendar(calendarDeps, event);
+  await collection.applyVerifiedUpsert({ ...remote, event: { ...remote.event, ...time,
+    source_id: 'conflict', ical_uid: 'conflict@example.com', summary: 'Other meeting' } });
+  await expect(polls.choose(pick, check, calendar)).rejects.toMatchObject({ code: 'conflict' });
+  expect((await polls.get(poll.poll_id)).status).toBe('open');
+  collection.applyVerifiedDelete('conflict');
+  const chosen = await polls.choose(pick, check, calendar);
+  expect(chosen.reschedule).toMatchObject({
+    summary: 'Planning', guests: [{ email: 'guest@example.com' }],
+    current: { start_at: NOW, end_at: NOW + HOUR },
+  });
+  const create = vi.spyOn(provider, 'createEvent');
+  await expect(polls.checkCalendarSave({
+    ...meeting(), ...time, creation_id: poll.poll_id, guests: input.guests,
+  })).rejects.toMatchObject({ code: 'invalid_args' });
+  expect(provider.updateEvent).not.toHaveBeenCalled();
+
+  // A fresh Google read at save discovers a changed meeting and guest list.
+  remote = { ...remote, etag: '"changed"', event: { ...remote.event, summary: 'Planning with Sam',
+    attendees: [{ email: 'sam@example.com', response_status: 'needs_action' }] } };
+  context.poll_guest_emails = ['sam@example.com'];
+  const save = { poll_id: poll.poll_id, expected_version: chosen.reschedule!.expected_version };
+  await expect(polls.reschedule(save, calendar)).rejects.toMatchObject({ code: 'resource_changed' });
+  expect(provider.updateEvent).not.toHaveBeenCalled();
+  const next = (await polls.reopenDraft(save.poll_id, calendar)).reschedule!;
+  expect(next).toMatchObject({ summary: 'Planning with Sam', guests: [{ email: 'sam@example.com' }] });
+
+  // Google commits the patch but its reply is lost. A fresh review finds the
+  // chosen time and can finish the poll without another notification.
+  vi.mocked(provider.updateEvent).mockImplementationOnce(async request => {
+    request.before_send?.();
+    remote = { ...remote, etag: '"saved"', event: { ...remote.event,
+      start_at: request.patch.start_at!, end_at: request.patch.end_at! } };
+    throw new CalendarAdapterError('io_error', 'Reply lost after the update');
+  });
+  const applied = { ...save, expected_version: next.expected_version };
+  await expect(polls.reschedule(applied, calendar)).rejects.toMatchObject({ code: 'upstream_error' });
+  const recovered = (await polls.reopenDraft(save.poll_id, calendar)).reschedule!;
+  expect(recovered.current).toMatchObject(time);
+  const confirmed = await polls.reschedule({ ...save, expected_version: recovered.expected_version }, calendar);
+  expect(confirmed.chosen?.event).toEqual({ status: 'rescheduled', source_id: ref.source_id });
+  expect(await openPolls().reschedule(applied, calendar)).toEqual(confirmed);
+  expect(provider.updateEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    calendar_id: 'team', source_id: 'event-1', expected_etag: '"changed"', notify_attendees: true,
+    patch: { ...time, timezone: snapshot.event.timezone, is_all_day: false },
+  }));
+  expect(remote.event).toMatchObject({ ...time, source_id: 'event-1', ical_uid: 'meeting@example.com',
+    summary: 'Planning with Sam', location: 'Room 2', conference_url: 'https://meeting.example.com/original',
+    attendees: [{ email: 'sam@example.com', response_status: 'needs_action' }],
+  });
+  expect(create).not.toHaveBeenCalled();
 });
 
 it('rechecks invitation capability before claiming a save and refuses unreviewed recipients', async () => {
@@ -252,6 +561,86 @@ const deletion = async () => {
   const view = await getOwnerCalendarEvent(deps(), ref);
   return { ...ref, expected_version: view.resource_version, expected_incarnation: view.incarnation! };
 };
+
+const occurrenceDeletion = async () => {
+  const occurrence = { calendar_id: 'team', series_id: 'series-1' };
+  remote.event.recurring_event_id = occurrence.series_id;
+  context.can_cancel_occurrence = true;
+  const cancel = vi.fn<NonNullable<CalendarProvider['cancelOccurrence']>>(async args => {
+    args.before_send();
+    if (args.expected_etag !== remote.etag) throw new CalendarAdapterError('version_conflict', 'Changed');
+    remote.event.status = 'cancelled';
+  });
+  const check = vi.fn<NonNullable<CalendarProvider['readOccurrenceForCancellation']>>(async () =>
+    remote.event.status === 'cancelled' ? null : { ...context, payload: structuredClone(remote) });
+  provider.cancelOccurrence = cancel;
+  provider.readOccurrenceForCancellation = check;
+  return { input: { ...await deletion(), occurrence }, cancel, check };
+};
+
+it('requires the exact reviewed organizer occurrence and cancels only that occurrence', async () => {
+  const { input, cancel } = await occurrenceDeletion();
+  const master = { ...remote.event, source_id: input.occurrence.series_id, recurrence_rule: 'RRULE:FREQ=WEEKLY' };
+  delete master.recurring_event_id;
+  const next = { ...remote.event, source_id: 'next-week', start_at: NOW + 604_800_000, end_at: NOW + 608_400_000 };
+  await collection.applyVerifiedUpsert({ ...remote, event: master });
+  await collection.applyVerifiedUpsert({ ...remote, event: next });
+  expect(await getOwnerCalendarEvent(deps(), ref)).toMatchObject({ occurrence_cancel: { series_id: 'series-1', notify_attendees: true } });
+  await expect(deleteOwnerCalendarEvent(deps(), await deletion())).rejects.toMatchObject({ code: 'forbidden' });
+  await expect(deleteOwnerCalendarEvent(deps(), { ...input, occurrence: { ...input.occurrence, series_id: 'another-series' } }))
+    .rejects.toMatchObject({ code: 'resource_changed' });
+  delete context.can_cancel_occurrence;
+  expect((await getOwnerCalendarEvent(deps(), ref)).occurrence_cancel).toBeUndefined();
+  await expect(deleteOwnerCalendarEvent(deps(), input)).rejects.toMatchObject({ code: 'forbidden' });
+  context.can_cancel_occurrence = true;
+  remote.etag = '"e2"';
+  await expect(deleteOwnerCalendarEvent(deps(), input)).rejects.toMatchObject({ code: 'resource_changed' });
+  expect(cancel).not.toHaveBeenCalled();
+  const reviewed = { ...await deletion(), occurrence: input.occurrence };
+  expect(await deleteOwnerCalendarEvent(deps(), reviewed)).toEqual({ ...ref, incarnation: reviewed.expected_incarnation, deleted: true });
+  expect(cancel).toHaveBeenCalledExactlyOnceWith({ ...input.occurrence, source_id: ref.source_id, expected_etag: '"e2"',
+    before_send: expect.any(Function), notify_attendees: true });
+  expect(provider.deleteEvent).not.toHaveBeenCalled();
+  expect(collection.table.get(ref.source_id)).toBeNull();
+  expect(collection.table.get(master.source_id)?.event).toEqual(master);
+  expect(collection.table.get(next.source_id)?.event).toEqual(next);
+});
+
+it('checks a lost cancellation with Google even after the mirror row disappears', async () => {
+  const { input, cancel, check } = await occurrenceDeletion();
+  // A retention or sync removal cannot prove a cancellation.
+  collection.applyVerifiedDelete(ref.source_id);
+  expect((await checkOwnerCalendarEventDeletion(deps(), input)).snapshot).toMatchObject({ provider_verified: true,
+    event: { source_id: ref.source_id, status: 'confirmed' } });
+  expect(collection.table.get(ref.source_id)).not.toBeNull();
+  cancel.mockImplementationOnce(async args => {
+    args.before_send(); remote.event.status = 'cancelled';
+    throw new CalendarAdapterError('io_error', 'Reply lost');
+  });
+  const reviewed = { ...await deletion(), occurrence: input.occurrence };
+  await expect(deleteOwnerCalendarEvent(deps(), reviewed)).rejects.toMatchObject({ code: 'upstream_error' });
+  expect(collection.table.get(ref.source_id)).not.toBeNull();
+  collection.applyVerifiedDelete(ref.source_id);
+  check.mockRejectedValueOnce(new CalendarAdapterError('event_not_found', 'Unconfirmed absence'));
+  await expect(checkOwnerCalendarEventDeletion(deps(), reviewed)).rejects.toMatchObject({ code: 'upstream_error' });
+  expect(await checkOwnerCalendarEventDeletion(deps(), reviewed)).toEqual({ ...ref, incarnation: input.expected_incarnation, snapshot: null });
+  expect(check.mock.calls.map(([target]) => target)).toEqual(Array.from({ length: 3 }, () => ({ ...input.occurrence, source_id: ref.source_id })));
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a newer sync result when a cancellation check started with an absent mirror row', async () => {
+  const { input, check } = await occurrenceDeletion();
+  collection.applyVerifiedDelete(ref.source_id);
+  check.mockImplementationOnce(async () => {
+    const before = structuredClone(remote);
+    remote.event.summary = 'Updated by Google sync';
+    remote.etag = '"new-sync"';
+    await collection.applyVerifiedUpsert(remote);
+    return { ...context, payload: before };
+  });
+  await expect(checkOwnerCalendarEventDeletion(deps(), input)).rejects.toMatchObject({ code: 'resource_conflict' });
+  expect(collection.table.get(ref.source_id)?.event.summary).toBe('Updated by Google sync');
+});
 
 it('deletes an event the owner organizes from its connected calendar, the reviewed version, telling its guests', async () => {
   const view = await getOwnerCalendarEvent(deps(), ref);

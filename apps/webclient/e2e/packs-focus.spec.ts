@@ -116,7 +116,7 @@ test('Packs never paints a stale search response beneath a newer query', async (
   await expect(page.locator(`[${PACK_CARD}][data-id="${PACK_SLUG}"]`)).toBeVisible();
   const installedOnly = page.locator(`[${PACK_INSTALLED_ONLY}]`);
   await expect(installedOnly).toHaveAttribute('aria-pressed', 'true');
-  await installedOnly.click();
+  await page.getByRole('button', { name: 'All packs', exact: true }).click();
   await expect(installedOnly).toHaveAttribute('aria-pressed', 'false');
   await page.evaluate(() => {
     const originalFetch = globalThis.fetch.bind(globalThis);
@@ -270,7 +270,7 @@ test('Packs preserves the focused card through a live catalog repaint', async ({
 test('Packs keeps keyboard ownership when paging reaches the final page', async ({ page }) => {
   const installedOnly = page.locator(`[${PACK_INSTALLED_ONLY}]`);
   await expect(installedOnly).toHaveAttribute('aria-pressed', 'true');
-  await installedOnly.click();
+  await page.getByRole('button', { name: 'All packs', exact: true }).click();
   const next = page.getByRole('button', { name: 'Next ›' });
   await expect(next).toBeVisible();
   await next.focus();

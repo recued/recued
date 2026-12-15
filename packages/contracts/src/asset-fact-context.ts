@@ -10,7 +10,7 @@ export type AssetFactContextRoot = AssetFieldRef | AssetRuleRef;
 export type AssetReadingComparison =
   | { kind: 'compared'; value: number; target: number; unit: string; observed_at: number; relation: 'below' | 'equal' | 'above'; difference?: string }
   | { kind: 'unavailable'; reason: 'unreturned_input' | 'unknown' | 'omitted' | 'invalid_reading' | 'unit_mismatch' | 'future' };
-export type AssetWriterDeliveryOutcome = 'accepted' | 'confirmed' | 'unchanged' | 'manual_priority' | 'protected_source' | 'before_handoff' | 'older_observation';
+export type AssetWriterDeliveryOutcome = 'accepted' | 'confirmed' | 'unchanged' | 'manual_priority' | 'protected_source' | 'before_handoff' | 'older_observation' | 'marked_incorrect';
 /** Only settled, admitted native submissions for this binding and field.
  * No receipt does not prove no execution; rejected/undispatched calls and
  * pre-receipt history are outside this ledger. No recipe lifecycle claim. */
@@ -99,7 +99,7 @@ export interface AssetAttributeReadingCommand {
   reading: Omit<AssetReading, 'evidence'>;
 }
 
-/** Add support to a saved observation without taking over its writer. */
+/** Cite an exact file selection for a saved observation, or update one citation after review. */
 export interface AssetAddEvidenceCommand {
   action: 'asset.add_evidence';
   id: string;
@@ -107,6 +107,8 @@ export interface AssetAddEvidenceCommand {
   expected: { value: NonNullable<Asset['readings'][string] | Asset['observations'][string]>; source: AssetFactSource | null };
   evidence: { collection: 'file'; id: string };
   attachment_id: string;
+  selection_revision: string;
+  replace_evidence?: AssetEvidence;
 }
 
 export const assetRuleInput = (asset_id: string, rule: AssetRule): AssetFieldRef => ({

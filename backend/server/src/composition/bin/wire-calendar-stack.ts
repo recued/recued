@@ -15,7 +15,7 @@
 import type Database from 'better-sqlite3';
 import type { WarehouseEventBus } from '@recued/warehouse-events';
 import type { AuditLogStore } from '@recued/storage';
-import { resolveServerTimeZone } from '@recued/contracts';
+import { resolveServerTimeZone, RpcError } from '@recued/contracts';
 
 import type { ServerAccountStore } from '../../account-store.js';
 import type { GateRegistry } from '../../storage-gates.js';
@@ -30,6 +30,7 @@ import { createCalendarTable } from '../../collections/calendar/calendar-table.j
 import { createGcalAdapterFactory } from '../../collections/calendar/gcal-provider.js';
 import { createGraphCalAdapterFactory } from '../../collections/calendar/graph-provider.js';
 import { createCalDavAdapterFactory } from '../../collections/calendar/caldav-provider.js';
+import { createCalendarFeedAdapterFactory, createCalendarFeedReader } from '../../collections/calendar/feed-provider.js';
 import { createServerTimeZoneStore } from '../../storage/server-timezone-store.js';
 import {
   createLocalCalendarAdapterFactory,
@@ -116,6 +117,13 @@ export const composeCalendarBoot = (
     timeZoneStore ??= createServerTimeZoneStore(db);
     return resolveServerTimeZone(timeZoneStore.read(), Intl.DateTimeFormat().resolvedOptions().timeZone);
   };
+  const readCalendarFeed = accountStore ? createCalendarFeedReader({
+    timeZone: ownerTimeZone,
+    assertMayFetch() {
+      if (isPaused?.()) throw new RpcError('server_paused', 'Resume the server to check a calendar feed.', 409);
+      if (isVaultUnlocked?.() === false) throw new RpcError('vault_locked', 'Unlock the server vault to check a calendar feed.', 409);
+    },
+  }) : undefined;
 
   // gcal / graph factories take the OAuth account store as their
   // token-persistence backend. Tests + dbless harnesses skip OAuth
@@ -194,7 +202,9 @@ export const composeCalendarBoot = (
       ...(isStorageHeld ? { isStorageHeld } : {}),
       // `calendar-list` reads a day on the owner's clock, all-day events too.
       ownerTimeZone,
+      ...(readCalendarFeed ? { readCalendarFeed } : {}),
       factories: [
+        ...(readCalendarFeed ? [createCalendarFeedAdapterFactory(readCalendarFeed)] : []),
         // D-173 P4.3 — the credential-free local calendar. Always
         // registered (no OAuth client / vault key to gate on); backs the
         // auto-created default local instance so a user has a calendar to

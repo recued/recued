@@ -43,7 +43,7 @@ import {
   type ChatBroadcastEmitter,
 } from '../chat-orchestrator.js';
 import { handlePlanApprove, handlePlanCancel, type ChatRpcDeps } from '../chat-handler.js';
-import { notAskedYetMessage } from '../chat-carries-on.js';
+import { checkableWhileWaiting, notAskedYetMessage, noteWaitingInTurn, ROUND_GATHER_STATE } from '../chat-carries-on.js';
 import type { HeldResultContinuation } from '../chat-held-results.js';
 import {
   createHeldChatWrites,
@@ -384,7 +384,9 @@ describe('D-329 B — a chat\'s Tier-1 write is held', () => {
     expect(checkpoint!.run_id).toBe(stored!.hold!.run_id);
     expect(checkpoint!.raw_op).toMatchObject({ tier1_tool: 'calendar.create', op_args: EVENT, correlation_id: plan_id });
     expect(result).toMatchObject({ ok: false, detail: `plan_id=${plan_id}. ${HELD_WRITE_CARRIES_ON_DETAIL}` });
-    expect(h.broadcasted.find((e) => e.kind === 'chat.plan_proposed')).toMatchObject({ plan_id, held: true });
+    // D-410 slice 10 — with its hold's run, by which a case lists a call held for its time for its card.
+    expect(h.broadcasted.find((e) => e.kind === 'chat.plan_proposed'))
+      .toMatchObject({ plan_id, held: true, hold_run_id: stored!.hold!.run_id });
     // D-337 — a step the user asked for after it waits too, even one that would ask itself (the
     // held run's words, `HELD_CARRIES_ON_MESSAGE`).
     expect(HELD_WRITE_CARRIES_ON_DETAIL).toContain('do not take a step that should only happen after it');
@@ -791,6 +793,131 @@ describe('D-337 slice K — while a call of its turn waits for the owner, a furt
     await h.dispatch('turn-1', { query: 'x' }, 'calendar.search', turn);
     const write = await h.dispatch('turn-1', EVENT, 'calendar.create', turn);
     expect(write.ok === false && write.reason).toBe('awaiting_approval');
+  });
+});
+
+describe('2026-12-12 (D-342 §67) — a call not asked meets its own check first, when nothing waiting could change what it reads', () => {
+  // ⛔ Live (best_insist, 3 of 3): told only "Not asked … tell them it comes after", the chat promised
+  // "I'll update your 100 m best to 10.4 s", which the update's own check refused once the owner had
+  // approved the day's record.
+  const BEST = { kind: 'asset', id: 'asset-100m', readings: { progress: { value: 10.4, unit: 's' } } };
+  const NOT_BEATEN: ChatDispatchResult = {
+    ok: false, reason: 'invalid_args',
+    detail: "work.update: Run 100 m's progress is its best, 10.2 s (lower is better), and 10.4 s does not beat it, so it stays.",
+  };
+  const DAY = {
+    day: '2026-12-12',
+    records: [
+      { title: 'Ran a 100 m time trial: 10.4 s', outcome: 'done', pursuit: { collection: 'asset', id: 'asset-100m' } },
+      { title: 'Called the plumber', outcome: 'done', item: { collection: 'task', id: 'task-plumber' } },
+    ],
+  };
+  const notAsked = (waiting: string): ChatDispatchResult => ({ ok: false, reason: 'not_asked_yet', detail: notAskedYetMessage(waiting) });
+  /** A check that refuses what `refuses` names, keeping the tools it was asked about. */
+  const checking = (refuses: (name: string, args: Record<string, unknown>) => boolean) => {
+    const asked: string[] = [];
+    return {
+      asked,
+      check: (name: string, args: unknown): ChatDispatchResult | null => {
+        asked.push(name);
+        return refuses(name, args as Record<string, unknown>) ? NOT_BEATEN : null;
+      },
+    };
+  };
+  const tenFour = (name: string, args: Record<string, unknown>): boolean =>
+    name === 'work.update' && (args.readings as { progress?: { value?: unknown } } | undefined)?.progress?.value === 10.4;
+
+  it("a day's record held: an update of the pursuit it counts toward is refused now, not \"Not asked\"", async () => {
+    const c = checking(tenFour);
+    const h = harness({ tools: ['episode.record', 'work.update'], check: c.check });
+    const turn = new Map<string, unknown>();
+    planIdOf(await h.dispatch('turn-1', DAY, 'episode.record', turn));
+    expect(await h.dispatch('turn-1', BEST, 'work.update', turn)).toEqual(NOT_BEATEN);
+    expect(c.asked).toEqual(['episode.record', 'work.update']);
+    // Nothing more is proposed, held or asked: the day's record still waits alone.
+    expect(await h.plans.listForSession!(h.session_id)).toHaveLength(1);
+    expect(h.holdCalls()).toBe(1);
+    expect(h.asks).toHaveLength(1);
+    expect(h.calls).toEqual([]);
+    expect(h.broadcasted.filter((e) => e.kind === 'chat.tool_call_completed').at(-1))
+      .toMatchObject({ tool_name: 'work.update', status: 'error', reason: 'invalid_args', detail: NOT_BEATEN.ok ? '' : NOT_BEATEN.detail });
+  });
+
+  it('one its check lets through is still "Not asked", as before', async () => {
+    const c = checking(tenFour);
+    const h = harness({ tools: ['episode.record', 'work.update'], check: c.check });
+    const turn = new Map<string, unknown>();
+    planIdOf(await h.dispatch('turn-1', DAY, 'episode.record', turn));
+    const faster = { ...BEST, readings: { progress: { value: 10.1, unit: 's' } } };
+    expect(await h.dispatch('turn-1', faster, 'work.update', turn)).toEqual(notAsked('episode.record'));
+    expect(c.asked).toEqual(['episode.record', 'work.update']);
+    expect(h.asks).toHaveLength(1);
+  });
+
+  it('a task the held record ticks off is not checked early: what its check reads may change', async () => {
+    const c = checking((name) => name === 'work.update');
+    const h = harness({ tools: ['episode.record', 'work.update'], check: c.check });
+    const turn = new Map<string, unknown>();
+    planIdOf(await h.dispatch('turn-1', DAY, 'episode.record', turn));
+    // Named in another case: the same task.
+    expect(await h.dispatch('turn-1', { kind: 'task', id: 'TASK-PLUMBER', due: '2026-12-13' }, 'work.update', turn))
+      .toEqual(notAsked('episode.record'));
+    expect(c.asked).toEqual(['episode.record']);
+  });
+
+  it("a second record of the held record's day is not checked early: the day's records are what its check reads", async () => {
+    const c = checking((name, args) => name === 'episode.record' && (args.records as unknown[]).length === 1);
+    const h = harness({ tools: ['episode.record'], check: c.check });
+    const turn = new Map<string, unknown>();
+    planIdOf(await h.dispatch('turn-1', DAY, 'episode.record', turn));
+    const more = { day: '2026-12-12', records: [{ title: 'Spanish lesson', outcome: 'done' }] };
+    expect(await h.dispatch('turn-1', more, 'episode.record', turn)).toEqual(notAsked('episode.record'));
+    expect(c.asked).toEqual(['episode.record']);
+  });
+
+  it('a write naming the record a held write changes is not checked early', async () => {
+    const c = checking(tenFour);
+    const h = harness({ tools: ['work.update'], check: c.check });
+    const turn = new Map<string, unknown>();
+    planIdOf(await h.dispatch('turn-1', { kind: 'asset', id: 'asset-100m', attributes: { target: '10 s' } }, 'work.update', turn));
+    expect(await h.dispatch('turn-1', BEST, 'work.update', turn)).toEqual(notAsked('work.update'));
+    expect(c.asked).toEqual(['work.update']);
+    // Another record's update is checked, and refused now.
+    expect(await h.dispatch('turn-1', { ...BEST, id: 'asset-200m' }, 'work.update', turn)).toEqual(NOT_BEATEN);
+  });
+
+  it('a run held for approval holds a write back unchecked: it may change anything', async () => {
+    const c = checking(() => true);
+    const h = harness({
+      run: async () => ({ ok: true, run_held: { kind: 'approval' }, run_id: 'run-held-1', result: { status: 'awaiting_approval', awaiting_approval: true } }),
+      check: c.check,
+    });
+    const turn = new Map<string, unknown>();
+    expect(await h.dispatch('turn-1', { query: 'x' }, 'calendar.search', turn)).toMatchObject({ run_held: { kind: 'approval' } });
+    expect(await h.dispatch('turn-1', EVENT, 'calendar.create', turn)).toEqual(notAsked('calendar.search'));
+    expect(c.asked).toEqual([]);
+  });
+
+  describe('checkableWhileWaiting', () => {
+    it("reads the waiting writes' arguments; a waiting call with none holds every check back", () => {
+      const turn = new Map<string, unknown>();
+      noteWaitingInTurn(turn, 'episode.record', 'run-1', DAY);
+      expect(checkableWhileWaiting(turn, 'work.update', BEST)).toBe(true);
+      expect(checkableWhileWaiting(turn, 'work.update', { kind: 'task', id: 'Task-Plumber' })).toBe(false);
+      expect(checkableWhileWaiting(turn, 'episode.record', { day: '2026-12-12', records: [] })).toBe(false);
+      expect(checkableWhileWaiting(turn, 'episode.record', { day: '2026-12-11', records: [] })).toBe(true);
+      expect(checkableWhileWaiting(turn, 'episode.record', { day: '2026-12-11', records: [{ title: 'x', day: '2026-12-12' }] })).toBe(false);
+      noteWaitingInTurn(turn, 'recipe.run', 'run-2');
+      expect(checkableWhileWaiting(turn, 'work.update', BEST)).toBe(false);
+    });
+
+    it("a round's kept writes wait by their arguments too", () => {
+      const turn = new Map<string, unknown>([[ROUND_GATHER_STATE, { members: [{ tool_name: 'contact.write', args: { email: 'Ana@Example.com' } }] }]]);
+      expect(checkableWhileWaiting(turn, 'contact.write', { email: 'ana@example.com', note: 'met at the fair' })).toBe(false);
+      expect(checkableWhileWaiting(turn, 'work.update', BEST)).toBe(true);
+      turn.set(ROUND_GATHER_STATE, { members: [{ tool_name: 'recipe.run' }] });
+      expect(checkableWhileWaiting(turn, 'work.update', BEST)).toBe(false);
+    });
   });
 });
 

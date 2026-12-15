@@ -2,8 +2,9 @@
  *  what a site is least likely to change, checked to match that one element in the read, never a
  *  place among siblings; and the plan keeping each read's HTML within its own budget. */
 import { describe, expect, it } from 'vitest';
+import { isCanonicalOpStep } from '@recued/contracts';
 import { BROWSER_PLAN_MAX_READ_BYTES, createBrowserFlowRecorder, type BrowserPlanCallWithSteps } from '../bridges/browser-flow-record.js';
-import { countShowing, selectorForRef, textForRef } from '../bridges/html-selector.js';
+import { controlledRegionReadiness, countShowing, selectorForRef, textForRef } from '../bridges/html-selector.js';
 import { compilePlan } from '../plan-compiler.js';
 
 const PAGE = `<header id="mw-head"><form id="searchform" action="/w/index.php"><input id="searchInput" name="search" ref="e4" placeholder="Search Wikipedia">
@@ -15,6 +16,18 @@ const PAGE = `<header id="mw-head"><form id="searchform" action="/w/index.php"><
 <input id="ember98765432" name="phone" ref="e13"></main>`;
 
 describe('D-402 slice B2 — a selector from what was read', () => {
+  it('rebinds a controlled read and waits for its observed added content', () => {
+    const root = '<div id="current" data-recued-controls-target="e18">';
+    const before = '<main>' + root + '</div></main>';
+    const after = '<main>' + root + '<h2>Current options</h2><p id="terms">Current terms</p></div></main>';
+    expect(selectorForRef(after, 'e18', 'read')).toBe('#current');
+    expect(selectorForRef(after, 'e18')).toBeUndefined();
+    expect(controlledRegionReadiness(before, after, 'e18')).toEqual({ selector: '#current', ready: '#current #terms' });
+    const ambiguous = after + '<aside id="archive" data-recued-controls-target="e18">Earlier terms</aside>';
+    expect(selectorForRef(ambiguous, 'e18', 'read')).toBeUndefined();
+    expect(controlledRegionReadiness(before, ambiguous, 'e18')).toBeUndefined();
+  });
+
   it('names an element by what lasts: an id written by hand, a field\'s name, its label, a class', () => {
     expect(selectorForRef(PAGE, 'e4')).toBe('#searchInput');
     expect(selectorForRef(PAGE, 'e5')).toBe('button.cdx-button');
@@ -47,10 +60,16 @@ describe('D-402 slice B2 — a selector from what was read', () => {
         bridge_ids: ['work'], acted: [], results: [{ step_id: 'save', result: { page, url: MAIN } }] },
     ];
     const { recipe, notes } = compilePlan({ calls, by: 'chat' });
-    expect((recipe.steps[0] as unknown as { args: { steps: unknown[] } }).args.steps).toEqual([
-      { url: MAIN, do: 'read', selector: 'button[aria-label="Send now"]' },
-      { do: 'download', text: 'More' },
-    ]);
+    const inspect = recipe.steps.findIndex(step => isCanonicalOpStep(step) && step.op === 'core.dom.inspect');
+    const act = recipe.steps.findIndex(step => isCanonicalOpStep(step) && step.op === 'core.dom.act');
+    expect(inspect).toBeGreaterThanOrEqual(0);
+    expect(act).toBeGreaterThan(inspect);
+    expect(recipe.steps[inspect]).toMatchObject({
+      args: { selector: 'button[aria-label="Send now"]', form: 'html' },
+    });
+    expect(recipe.steps[act]).toMatchObject({
+      args: { steps: [{ url: MAIN, do: 'download', text: 'More' }] },
+    });
     // Slice B3 (rule 3): a download's link is named by its text, which another day's file keeps.
     expect(notes).toEqual([]);
   });

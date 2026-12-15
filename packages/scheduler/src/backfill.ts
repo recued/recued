@@ -27,9 +27,9 @@
  *  is exact for irregular crons too — see `countOutstandingOccurrences`
  *  for why every arithmetic substitute is not. */
 
-import { DEFAULT_MISSED_SCHEDULE_POLICY } from '@recued/contracts';
+import { DEFAULT_MISSED_SCHEDULE_POLICY, workingDayClosedDates } from '@recued/contracts';
 import type { Schedule } from './types.js';
-import { nextCronMatch } from './cron-interval.js';
+import { isFixedTimeCron, localMinuteAt, nextCronMatch } from './cron-interval.js';
 
 /** System-wide catch-up window in minutes. 30 is the conservative
  *  default — failures of catch-up (skipped catch-up) are silent and
@@ -41,7 +41,19 @@ export const BACKFILL_WINDOW_MIN = 30;
 /** Minimal shape `shouldCatchUp` needs. Accepts the server-local
  *  `Schedule` directly and the cloud cron's `ScheduleRow` after
  *  string-to-ms conversion of timestamps — same logic, two callers. */
-export type ScheduleForCatchUp = Pick<Schedule, 'cron_expression' | 'last_run_at' | 'time_zone'>;
+type ScheduleTiming = Pick<Schedule, 'cron_expression' | 'time_zone' | 'skipped_occurrences' | 'pause_until_at'
+  | 'working_day_closed_dates' | 'working_day_calendar' | 'recurrence_effective_at'>;
+type ScheduleProgress = Pick<Schedule, 'last_run_at' | 'mailbox_sync_skip' | 'pause_until_at' | 'recurrence_effective_at'>;
+export type ScheduleForCatchUp = ScheduleTiming & ScheduleProgress;
+
+/** Mailbox skips and pauses advance the cursor independently of actual runs. */
+export const scheduleHandledThrough = (schedule: ScheduleProgress): number | null => {
+  const pause = schedule.pause_until_at === undefined ? Number.NEGATIVE_INFINITY
+    : Math.ceil(schedule.pause_until_at / 60_000) * 60_000 - 60_000;
+  const latest = Math.max(schedule.last_run_at ?? Number.NEGATIVE_INFINITY, schedule.mailbox_sync_skip?.at ?? Number.NEGATIVE_INFINITY,
+    pause, schedule.recurrence_effective_at ?? Number.NEGATIVE_INFINITY);
+  return Number.isFinite(latest) ? latest : null;
+};
 
 /** The zone a schedule's cron is read in (D-269): its own `time_zone`,
  *  else the zone declared for the server, else host-local (`undefined`).
@@ -67,6 +79,49 @@ export const scheduleCronZone = (
   return serverTimeZone !== undefined && serverTimeZone.length > 0 ? serverTimeZone : undefined;
 };
 
+const skippedMinute = (parts: string[], skipped: readonly number[], at: number, zone?: string): boolean =>
+  skipped.includes(at) || (isFixedTimeCron(parts) && skipped.some(time =>
+    Math.abs(time - at) < 86_400_000 && localMinuteAt(time, zone) === localMinuteAt(at, zone)));
+
+const pausedMinute = (parts: string[], until: number | undefined, at: number, zone?: string): boolean => {
+  if (until === undefined) return false;
+  if (at < until) return true;
+  if (at - until >= 86_400_000 || !isFixedTimeCron(parts)) return false;
+  // Fixed-time cron treats a repeated local minute as one slot. If its
+  // first copy fell before resume, the second copy stays skipped too.
+  const local = localMinuteAt(at, zone);
+  const offsetDrop = localMinuteAt(at - 86_400_000, zone) + 1_440 - local;
+  const first = at - offsetDrop * 60_000;
+  return offsetDrop > 0 && first < until && localMinuteAt(first, zone) === local;
+};
+
+export const isScheduleOccurrenceSkipped = (schedule: ScheduleTiming, at: number, serverTimeZone?: string): boolean => {
+  if (schedule.pause_until_at === undefined && !schedule.skipped_occurrences?.length) return false;
+  const parts = schedule.cron_expression.trim().split(/\s+/);
+  const zone = scheduleCronZone(schedule, serverTimeZone);
+  return pausedMinute(parts, schedule.pause_until_at, at, zone)
+    || skippedMinute(parts, schedule.skipped_occurrences ?? [], at, zone);
+};
+
+/** Find a cron minute on or after `from`, excluding owner skips. For a
+ * fixed-time cron, the two copies of a repeated local minute are one slot. */
+export function nextScheduleMatch(schedule: ScheduleTiming, from: number, serverTimeZone?: string): number | null {
+  const parts = schedule.cron_expression.trim().split(/\s+/);
+  if (parts.length !== 5) return null;
+  const zone = scheduleCronZone(schedule, serverTimeZone);
+  const skipped = schedule.skipped_occurrences ?? [];
+  const resume = schedule.pause_until_at === undefined ? from : Math.ceil(schedule.pause_until_at / 60_000) * 60_000;
+  const nextAfterEdit = schedule.recurrence_effective_at === undefined ? from : schedule.recurrence_effective_at + 60_000;
+  let cursor = Math.max(from, resume, nextAfterEdit);
+  const dates = workingDayClosedDates(schedule);
+  for (;;) {
+    const match = nextCronMatch(parts, cursor, undefined, zone, dates);
+    if (match === null) return null;
+    if (!pausedMinute(parts, schedule.pause_until_at, match, zone) && !skippedMinute(parts, skipped, match, zone)) return match;
+    cursor = match + 60_000;
+  }
+}
+
 /** Should the scheduler fire a catch-up for this schedule on this
  *  tick? `true` only when (1) the schedule has fired before, (2) at
  *  least one cron-matched minute passed since the last fire, and
@@ -91,13 +146,13 @@ export function shouldCatchUp(
   // matches, so step strictly forward by 1 min from the last fire.
   // If the next expected match is still in the future, the regular
   // tick handles it — no catch-up.
-  const nextExpected = nextCronMatch(parts, schedule.last_run_at + 60_000, undefined, zone);
+  const nextExpected = nextScheduleMatch(schedule, scheduleHandledThrough(schedule)! + 60_000, zone);
   if (nextExpected === null || nextExpected > now) return false;
 
   // (3) Catch up only when the wait until the next regular cycle is
   // longer than the window. Step forward by 1 min for the same
   // reason — we want strictly future matches.
-  const nextFromNow = nextCronMatch(parts, now + 60_000, undefined, zone);
+  const nextFromNow = nextScheduleMatch(schedule, now + 60_000, zone);
   if (nextFromNow === null) return false;
   return (nextFromNow - now) / 60_000 > BACKFILL_WINDOW_MIN;
 }
@@ -157,6 +212,9 @@ export function countOutstandingOccurrences(
   now: number,
   limit: number,
   timeZone?: string,
+  skipped: readonly number[] = [],
+  pauseUntil?: number,
+  closedDates?: readonly string[],
 ): { count: number; capped: boolean } {
   const parts = cronExpression.trim().split(/\s+/);
   if (parts.length !== 5 || limit <= 0) return { count: 0, capped: false };
@@ -165,10 +223,11 @@ export function countOutstandingOccurrences(
   for (;;) {
     // Step strictly forward: `nextCronMatch` returns the current minute
     // when it matches, so starting at `at` would count it again.
-    const match = nextCronMatch(parts, at + 60_000, undefined, timeZone);
+    const match = nextCronMatch(parts, at + 60_000, undefined, timeZone, closedDates);
     if (match === null || match > now) return { count, capped: false };
-    count += 1;
     at = match;
+    if (pausedMinute(parts, pauseUntil, match, timeZone) || skippedMinute(parts, skipped, match, timeZone)) continue;
+    count += 1;
     if (count >= limit) return { count, capped: true };
   }
 }
@@ -189,17 +248,18 @@ export function countOutstandingOccurrences(
  *  `countOutstandingOccurrences` itself and render its `capped` as
  *  "N+". */
 export function countMissedCycles(
-  schedule: Pick<Schedule, 'last_run_at' | 'cron_expression' | 'time_zone'>,
+  schedule: ScheduleForCatchUp,
   now: number,
   serverTimeZone?: string,
 ): number | 'unknown' {
-  const last = schedule.last_run_at;
+  const last = scheduleHandledThrough(schedule);
   if (last === null) return 'unknown';
   const parts = schedule.cron_expression.trim().split(/\s+/);
   if (parts.length !== 5) return 'unknown';
   const { count } = countOutstandingOccurrences(
     schedule.cron_expression, last, now, AUDIT_OCCURRENCE_LIMIT,
-    scheduleCronZone(schedule, serverTimeZone),
+    scheduleCronZone(schedule, serverTimeZone), schedule.skipped_occurrences, schedule.pause_until_at,
+    workingDayClosedDates(schedule),
   );
   return Math.max(0, count - 1);
 }
@@ -217,7 +277,7 @@ export interface BackfillMetadata {
 }
 
 export function buildBackfillMetadata(
-  schedule: Pick<Schedule, 'last_run_at' | 'cron_expression' | 'time_zone'>,
+  schedule: ScheduleForCatchUp,
   now: number,
   serverTimeZone?: string,
 ): BackfillMetadata {
@@ -253,7 +313,10 @@ const isStale = (
   lastRunAt: number,
   now: number,
   timeZone: string | undefined,
-): boolean => countOutstandingOccurrences(cronExpression, lastRunAt, now, 2, timeZone).count >= 2;
+  skipped?: readonly number[],
+  pauseUntil?: number,
+  closedDates?: readonly string[],
+): boolean => countOutstandingOccurrences(cronExpression, lastRunAt, now, 2, timeZone, skipped, pauseUntil, closedDates).count >= 2;
 
 /** What the scheduler should do about this schedule's missed cycle.
  *
@@ -301,10 +364,11 @@ export function resolveMissedAction(
   // outstanding on the next tick and the ask the owner just answered is
   // raised again, forever.
   const answered = schedule.missed_answer;
+  const handledThrough = scheduleHandledThrough(schedule)!;
   if (
     answered !== undefined
     && schedule.last_run_at !== null
-    && answered.at > schedule.last_run_at
+    && answered.at > Math.max(schedule.last_run_at, schedule.pause_until_at ?? schedule.last_run_at)
   ) return answered.answer === 'run' ? 'fire' : 'none';
 
   const policy = schedule.missed_policy ?? DEFAULT_MISSED_SCHEDULE_POLICY;
@@ -314,8 +378,8 @@ export function resolveMissedAction(
   // `shouldCatchUp` above already returned false for a null `last_run_at`
   // (a schedule that never fired can have missed nothing), so this is a
   // number by the time we reach it — narrowed rather than asserted.
-  const lastRunAt = schedule.last_run_at ?? 0;
-  const stale = isStale(schedule.cron_expression, lastRunAt, now, scheduleCronZone(schedule, serverTimeZone));
+  const stale = isStale(schedule.cron_expression, handledThrough, now,
+    scheduleCronZone(schedule, serverTimeZone), schedule.skipped_occurrences, schedule.pause_until_at, workingDayClosedDates(schedule));
 
   // `'ask'` gets its trigger for free: a fresh miss is not a question,
   // a stale one is. Without this the strongest option would fire a
@@ -411,8 +475,9 @@ export function buildMissedRunReport(
     for (const schedule of group) {
       if (schedule.last_run_at === null) continue;
       const scan = countOutstandingOccurrences(
-        schedule.cron_expression, schedule.last_run_at, now, DISPLAY_OCCURRENCE_LIMIT,
-        scheduleCronZone(schedule, serverTimeZone),
+        schedule.cron_expression, scheduleHandledThrough(schedule)!, now, DISPLAY_OCCURRENCE_LIMIT,
+        scheduleCronZone(schedule, serverTimeZone), schedule.skipped_occurrences, schedule.pause_until_at,
+        workingDayClosedDates(schedule),
       );
       const count = Math.max(0, scan.count - 1);
       if (missed === 'unknown' || count > missed) {

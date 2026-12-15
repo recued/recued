@@ -1,44 +1,7 @@
-/** D-145 PA7 / D-172 P2 — the `#mail` route: the compose dialog's first host.
- *
- *  Deliberately thin. Everything that decides anything lives in
- *  `mail-compose-host.ts` (state + dispatch) or in the substrate it drives;
- *  this file owns a heading, a mailbox roster, a Compose button, and the
- *  element the dialog mounts into.
- *
- *  ⚠ NOT A MAIL CLIENT. There is no message list, no thread view, no inbox —
- *  the webclient has never had one, and building one is not what wiring the
- *  compose dialog means. The roster exists so the owner can see WHICH account
- *  a message would leave from before they open the window, and so the
- *  "no send-capable account" case has somewhere honest to say so.
- *
- *  ── The two blocked states, both said out loud ────────────────────
- *  A surface that renders a Compose button which cannot work is worse than one
- *  that explains itself, so both are rendered rather than hidden:
- *
- *    · NO SEND-CAPABLE ACCOUNT — mail is enrolled read-only (IMAP without
- *      SMTP, or an OAuth grant without `gmail.send` / `Mail.Send`). Points at
- *      Settings → Connections.
- *    · NO MAILBOX AT ALL — nothing enrolled yet.
- *
- *  The third failure — the `send-composed-mail` recipe not being installed —
- *  cannot be detected here without guessing, so it is not pre-empted: it
- *  surfaces as the dispatch error on the dialog's own banner, which is where
- *  the user is when it happens.
- *
- *  ✅ 2026-09-07 — that third failure is now unreachable on a running server.
- *  `mail-compose-foundation` is classified a CORE FEATURE (owner ruling, see
- *  internal design notes): the boot wire installs it on every start and
- *  `packs.uninstall` refuses to remove it. The branch stays, because a dispatch
- *  error is still the honest place for any other run failure to land. */
+/** The #mail workspace owns the saved draft list, mailbox readiness and same-tab
+ * recovery. The compose mount owns writing, saving and sending a message. */
 
 import { MAIL_COMPOSE_STYLES, FORM_RENDERER_STYLES, formatClientDateTime } from '@recued/ui-shared';
-
-import {
-  FILE_PICK_STYLES,
-  listComposeFiles,
-  openFilePickPanel,
-  type MirrorFileSearchCaller,
-} from './file-pick-panel.js';
 
 import {
   mountMailCompose,
@@ -46,8 +9,8 @@ import {
   type MailComposeMount,
 } from './mail-compose-host.js';
 import { serializeShellRoute } from '../shell/route.js';
-import { humanizeRpcError } from '../shell/rpc-error-copy.js';
-import type { MailFollowUpAddress, MailDraftSummary } from '@recued/contracts';
+import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { readStoredMailDraftContent, type MailDraft, type MailDraftSummary, type MailFollowUpAddress } from '@recued/contracts';
 import { readMailDraftPage, mailDraftRecipients } from './mail-draft-search.js';
 import { createMailFollowUpSurface, type MailFollowUpCallers } from './mail-follow-up-surface.js';
 import { mailRecoveryStatusText } from './compose-recovery.js';
@@ -63,54 +26,75 @@ export const MAIL_ROUTE_STYLES_MARKER = 'data-recued-mail-styles';
 export const MAIL_ROUTE_STYLES = `
 ${FORM_RENDERER_STYLES}
 ${MAIL_COMPOSE_STYLES}
-${FILE_PICK_STYLES}
-[${MAIL_ROUTE_HOST_ATTR}] { display: flex; flex-direction: column; gap: 16px; padding: 16px; max-width: var(--wc-content-max, 1080px); margin: 0 auto; color: var(--fg); }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-header {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
-}
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-title { margin: 0; font-size: 20px; font-weight: 600; }
-/* A finger's height on a phone. ⛔ Only as tall as its text. */
-@media (max-width: 640px) {
-  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-header > a { display: inline-flex; align-items: center; min-height: 44px; }
-}
-[${MAIL_ROUTE_HOST_ATTR}] a { color: var(--accent); }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-compose-recoveries] { display: grid; gap: 12px; }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-compose-recoveries][hidden] { display: none; }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-compose-recoveries] h2 { margin: 0; font-size: 18px; }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-compose-recoveries] button { min-height: 44px; }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-saved-drafts] { display: grid; gap: 12px; }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-saved-drafts] h2 { margin: 0; font-size: 18px; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); background: var(--surface); }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 12px 0; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-filters label { display: grid; gap: 6px; flex: 1 1 220px; min-width: 0; }
+[${MAIL_ROUTE_HOST_ATTR}] { display:flex; flex-direction:column; gap:16px; padding:16px; max-width:var(--wc-content-max,1080px); margin:0 auto; color:var(--fg); }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-header,
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-drafts-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-title { margin:0; font-size:20px; font-weight:600; }
+[${MAIL_ROUTE_HOST_ATTR}] a { color:var(--accent); }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-workspace,
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-sidebar { display:grid; gap:16px; min-width:0; align-content:start; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-sidebar[hidden],
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-compose-recoveries][hidden] { display:none; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-sidebar h2,
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-saved-drafts] h2 { margin:0; font-size:18px; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-sidebar section { min-width:0; }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-compose-recoveries] { display:grid; gap:8px; }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-compose-recoveries] > p { margin:0; }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-compose-recoveries] button { min-block-size:44px; }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-saved-drafts] { min-width:0; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-toolbar { display:grid; gap:8px; padding-block:0 12px; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-filters { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:end; margin:0; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-filters label { display:grid; gap:4px; flex:1 1 200px; min-width:0; }
 [${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-filters input,
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-filters select { min-width: 0; width: 100%; box-sizing: border-box; padding: 8px; color: var(--fg); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-drafts-header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-drafts-list { display: grid; gap: 8px; list-style: none; margin: 0; padding: 0; min-width: 0; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft { min-width: 0; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-summary { flex: 1 1 240px; min-width: 0; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-open { display: block; max-width: 100%; min-height: 44px; padding: 4px 0; border: 0; background: none; color: var(--accent); text-align: left; font: inherit; font-weight: 600; cursor: pointer; overflow-wrap: anywhere; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-context { margin: 0; color: var(--fg-muted); font-size: 13px; overflow-wrap: anywhere; }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action] { min-height: 44px; }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action][aria-disabled="true"] { opacity: .6; cursor: default; }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action]:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex-basis: 100%; border-top: 1px solid var(--border); padding-top: 8px; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-confirm p { flex: 1 1 240px; margin: 0; overflow-wrap: anywhere; }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action="confirm-delete"] { color: var(--danger, #b42318); }
-[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-feedback] { margin: 0; overflow-wrap: anywhere; }
-
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-mailboxes {
-  list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px;
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-filters select { min-width:0; width:100%; box-sizing:border-box; min-block-size:40px; padding:6px 8px; color:var(--fg); background:var(--surface); border:1px solid var(--border); border-radius:6px; font:inherit; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface); min-width:0; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-summary { flex:1 1 240px; min-width:0; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-drafts-list { display:grid; gap:6px; list-style:none; margin:0; padding:0; min-width:0; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-drafts-list > li { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 10px; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-drafts-list .mail-route-draft-summary { grid-column:1; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-drafts-list [data-mail-draft-action="delete"] { grid-column:2; grid-row:1; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-sender,
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-edited,
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-confirm,
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-check,
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-row-notice { grid-column:1 / -1; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-open { display:block; max-width:100%; padding:4px 0; border:0; background:none; color:var(--accent); text-align:left; font:inherit; font-weight:600; cursor:pointer; overflow-wrap:anywhere; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-context { min-width:0; margin:0; color:var(--fg-muted); font-size:13px; overflow-wrap:anywhere; }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action] { min-block-size:40px; }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action][aria-disabled="true"] { opacity:.6; cursor:default; }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action]:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+[${MAIL_ROUTE_HOST_ATTR}] :is(.mail-route-draft-confirm,.mail-route-draft-check) { display:flex; flex-wrap:wrap; align-items:center; gap:8px; border-top:1px solid var(--border); padding-top:8px; }
+[${MAIL_ROUTE_HOST_ATTR}] :is(.mail-route-draft-confirm,.mail-route-draft-check) p { flex:1 1 240px; margin:0; overflow-wrap:anywhere; }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action="confirm-delete"],
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-check [role=alert] { color:var(--danger); }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-feedback] { margin:0; overflow-wrap:anywhere; }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-results] { display:grid; gap:8px; justify-items:start; }
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-results] > ul,
+[${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-results] > .mail-route-draft-check { inline-size:100%; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-mailboxes { list-style:none; margin:4px 0 0; padding:0; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-mailbox { display:flex; align-items:baseline; gap:6px 10px; flex-wrap:wrap; padding:7px 0; border-bottom:1px solid var(--border); }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-mailbox-email { flex:1 1 110px; min-width:0; overflow-wrap:anywhere; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-mailbox-cap { font-size:12px; color:var(--fg-muted); }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-empty { margin:4px 0 0; color:var(--fg-muted); }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-empty :is(a,button) { margin-inline-start:4px; }
+@media (max-width:640px), (pointer:coarse) {
+  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-actions > a { display:inline-flex; align-items:center; }
+  [${MAIL_ROUTE_HOST_ATTR}] :is(.mail-route-actions a,.mail-route-actions button,[data-mail-draft-action],.mail-route-draft-filters input,.mail-route-draft-filters select,[data-mail-draft-clear]) { min-block-size:44px; }
 }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-mailbox {
-  display: flex; align-items: center; gap: 10px;
-  padding: 8px 10px; border: 1px solid var(--rx-border, var(--border)); border-radius: 4px;
+@media (min-width:1280px) and (min-height:520px) and (hover:hover) and (pointer:fine) {
+  [${MAIL_ROUTE_HOST_ATTR}][data-mail-draft-workspace] .mail-route-workspace { grid-template-columns:minmax(0,15rem) minmax(0,1fr); align-items:start; gap:24px; }
+  [${MAIL_ROUTE_HOST_ATTR}][data-mail-draft-workspace] .mail-route-sidebar { border-inline-end:1px solid var(--border); padding-inline-end:16px; }
+  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-toolbar { position:sticky; inset-block-start:0; z-index:1; padding-block:8px 12px; background:var(--surface); border-bottom:1px solid var(--border); }
+  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-filters { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(0,1fr) auto; }
+  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-filters:not(:has(select)) { grid-template-columns:minmax(0,1fr) auto; }
+  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-drafts-list { gap:0; }
+  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-drafts-list > li { grid-template-columns:minmax(0,1.6fr) minmax(8rem,1fr) minmax(8rem,1fr) 4.5rem; padding:6px 8px; gap:6px 12px; border:0; border-bottom:1px solid var(--border); border-radius:0; }
+  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-sender,
+  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-edited { grid-column:auto; }
+  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-drafts-list [data-mail-draft-action="delete"] { grid-column:4; justify-self:end; }
+  [${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-edited { font-variant-numeric:tabular-nums; }
 }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-mailbox-email { flex: 1 1 auto; min-width: 0; }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-mailbox-cap { font-size: 12px; color: var(--rx-muted, var(--fg-muted)); }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-empty { margin: 0; color: var(--rx-muted, var(--fg-muted)); }
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-empty a,
-[${MAIL_ROUTE_HOST_ATTR}] .mail-route-empty button { margin-left: 4px; }
 `;
 
 export interface MailRouteOptions extends MailComposeDeps {
@@ -121,10 +105,6 @@ export interface MailRouteOptions extends MailComposeDeps {
   openReceivedReply?(ref: import('@recued/contracts').ReminderMailReference): void;
   root: HTMLElement;
   document?: Document;
-  /** `data.mirror.search` — the owner's file inventory, for the attachment
-   *  chooser. Absent ⇒ the Attach control stays inert rather than opening an
-   *  empty panel, which would read as "you have no files". */
-  searchFiles?: MirrorFileSearchCaller;
 }
 
 export interface MailRoute {
@@ -154,6 +134,17 @@ const esc = (s: string): string =>
   s.replace(/[&<>"']/gu, (c) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
 
+const checkedDraftSummary = (draft: MailDraft, id: string): MailDraftSummary => {
+  if (!draft || draft.draft_id !== id || typeof draft.incarnation !== 'string' || !draft.incarnation
+    || !Number.isSafeInteger(draft.revision) || draft.revision < 1) {
+    throw new Error('The saved draft could not be confirmed. Check it again.');
+  }
+  const { content, ...summary } = draft;
+  const { subject, sender_mail_instance, to, cc, bcc } = readStoredMailDraftContent(content);
+  return { ...summary, subject, sender_mail_instance, to,
+    ...(Array.isArray(cc) ? { cc: cc as string[] } : {}), ...(Array.isArray(bcc) ? { bcc: bcc as string[] } : {}) };
+};
+
 export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
   const doc = options.document ?? options.root.ownerDocument;
   const root = options.root;
@@ -166,18 +157,24 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
   }
 
   root.innerHTML = `
-    <section ${MAIL_ROUTE_HOST_ATTR}>
+    <section ${MAIL_ROUTE_HOST_ATTR}${options.drafts && draftMailbox === undefined ? ' data-mail-draft-workspace' : ''}>
       <header class="mail-route-header">
         <h1 class="mail-route-title">${draftMailbox !== undefined ? 'Drafts' : 'Mail'}</h1>
-        ${draftMailbox !== undefined ? `<a class="wc-button" href="${esc(serializeShellRoute('data', 'mail', 'source', draftMailbox))}">Back to mailbox</a>` : `
-        <a href="${serializeShellRoute('mail', 'work')}">Work you’re following</a>
-        ${options.followUps ? '<button type="button" class="wc-button" data-mail-reply-watches-open>Reply watches</button>' : ''}
-        <button type="button" ${MAIL_ROUTE_COMPOSE_ATTR} class="wc-button mail-route-compose">New mail</button>`}
+        <div class="mail-route-actions">
+          ${draftMailbox !== undefined ? `<a class="wc-button" href="${esc(serializeShellRoute('data', 'mail', 'source', draftMailbox))}">Back to mailbox</a>` : `
+          <a href="${serializeShellRoute('mail', 'work')}">Work you’re following</a>
+          ${options.followUps ? '<button type="button" class="wc-button" data-mail-reply-watches-open>Reply watches</button>' : ''}
+          <button type="button" ${MAIL_ROUTE_COMPOSE_ATTR} class="wc-button data-button--primary mail-route-compose">New mail</button>`}
+        </div>
       </header>
       ${options.invalidFollowUpTarget ? '<p role="alert">This reply watch link is incomplete. Open Reply watches to choose a watch.</p>' : ''}
-      <div class="mail-route-roster"></div>
-      <section data-mail-compose-recoveries${draftMailbox !== undefined ? ' hidden' : ''}></section>
-      <div data-mail-saved-drafts></div>
+      <div class="mail-route-workspace">
+        <aside class="mail-route-sidebar"${draftMailbox !== undefined ? ' hidden' : ''}>
+          <section><h2>Mailboxes</h2><div class="mail-route-roster"></div></section>
+          <section data-mail-compose-recoveries hidden></section>
+        </aside>
+        <section data-mail-saved-drafts${options.drafts ? ' aria-label="Saved drafts"' : ' hidden'}></section>
+      </div>
       <div ${MAIL_ROUTE_DIALOG_ATTR}></div>
     </section>
   `;
@@ -192,47 +189,67 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
   let draftGeneration = 0;
   let draftQuery = '', draftSender = draftMailbox ?? '';
   let draftSearchTimer: ReturnType<typeof setTimeout> | null = null;
-  if (options.drafts) draftsHost.innerHTML = `${draftMailbox === undefined ? '<h2>Saved drafts</h2>' : '<p data-mail-draft-mailbox></p>'}
+  if (options.drafts) draftsHost.innerHTML = `<div class="mail-route-draft-toolbar">
+    <header class="mail-route-drafts-header">
+      ${draftMailbox === undefined ? '<h2>Saved drafts</h2>' : '<p class="mail-route-draft-context" data-mail-draft-mailbox></p>'}
+      <button type="button" class="wc-button" aria-label="Refresh drafts" data-mail-draft-action="refresh">Refresh drafts</button>
+    </header>
     <form class="mail-route-draft-filters" data-mail-draft-filters>
       <label>Search saved drafts<input type="search" maxlength="200" autocomplete="off" placeholder="Subject or recipient" data-mail-draft-query></label>
       ${draftMailbox === undefined ? '<label>Sender mailbox<select data-mail-draft-sender><option value="">All mailboxes</option></select></label>' : ''}
       <button type="button" class="wc-button" data-mail-draft-clear>${draftMailbox === undefined ? 'Clear filters' : 'Clear search'}</button>
-    </form><div data-mail-draft-results></div>`;
+    </form></div><div data-mail-draft-results></div>`;
+  const draftToolbar = draftsHost.querySelector<HTMLElement>('.mail-route-draft-toolbar');
+  const draftRefresh = draftsHost.querySelector<HTMLButtonElement>('[data-mail-draft-action="refresh"]');
   const draftResults = draftsHost.querySelector<HTMLElement>('[data-mail-draft-results]');
   const draftQueryInput = draftsHost.querySelector<HTMLInputElement>('[data-mail-draft-query]');
   const draftSenderSelect = draftsHost.querySelector<HTMLSelectElement>('[data-mail-draft-sender]');
   let draftRows: MailDraftSummary[] = [];
   let draftCursor: string | null = null;
+  let draftPages = 0;
   let draftLoading = false;
   let deletingDraftId: string | null = null;
   let deleteCandidate: MailDraftSummary | null = null;
   let draftListError: string | null = null;
   let retryDraftsMore = false;
   let draftActionError: string | null = null;
-  let draftNotice: string | null = null;
-  let deletionNeedsCheck = false;
+  let draftNotice: { text: string; id?: string } | null = null;
+  type DraftDeletionCheck = { draft: MailDraftSummary; message: string };
+  let deletionCheck: DraftDeletionCheck | null = null;
+  let checkingDeletion = false;
+  let refreshAfterCheck = false;
+  let restoringDraftFocus = false;
   type DraftFocus = { action: string; id: string | null };
   const sameDraft = (a: MailDraftSummary, b: MailDraftSummary): boolean =>
     a.draft_id === b.draft_id && a.incarnation === b.incarnation && a.revision === b.revision;
-
-  // The file half is wired ONLY when a search caller exists, so a host without
-  // one leaves the Attach control inert instead of opening an empty chooser.
-  const fileDeps: Pick<MailComposeDeps, 'listFiles' | 'pickFiles'> =
-    options.searchFiles === undefined
-      ? {}
-      : {
-        listFiles: () => listComposeFiles(options.searchFiles!),
-        pickFiles: async (selected, signal) => {
-          const inventory = await listComposeFiles(options.searchFiles!);
-          if (signal?.aborted === true) return [];
-          return openFilePickPanel(doc, inventory, selected, signal);
-        },
-      };
+  const draftBusy = (): boolean => draftLoading || deletingDraftId !== null || checkingDeletion;
+  const draftRowId = (element: Element): string | null => element.closest('[data-mail-draft-id]')?.getAttribute('data-mail-draft-id') ?? null;
+  const focusedDraft = (): DraftFocus | undefined => {
+    const active = doc.activeElement;
+    const action = active?.getAttribute('data-mail-draft-action');
+    if (active && action && draftsHost.contains(active)) return { action, id: draftRowId(active) };
+  };
+  const revealDraftFocus = (control: HTMLElement) => {
+    if (draftRowId(control) === null) return;
+    const scroller = root.closest<HTMLElement>('[data-recued-webclient-content]');
+    if (!scroller) { control.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }); return; }
+    const frame = scroller.getBoundingClientRect();
+    const pinned = draftToolbar && doc.defaultView?.getComputedStyle(draftToolbar).position === 'sticky';
+    const top = Math.max(frame.top, pinned ? draftToolbar.getBoundingClientRect().bottom : frame.top) + 6;
+    const bottom = frame.bottom - 6;
+    const group = control.closest('.mail-route-draft-check, .mail-route-draft-confirm') ?? control;
+    const bounds = group.getBoundingClientRect();
+    const target = bounds.height <= bottom - top ? bounds : control.getBoundingClientRect();
+    if (target.top < top) scroller.scrollTop += target.top - top;
+    else if (target.bottom > bottom) scroller.scrollTop += target.bottom - bottom;
+  };
+  const onDraftFocus = (event: FocusEvent) => {
+    if (!restoringDraftFocus && event.target instanceof HTMLElement) revealDraftFocus(event.target);
+  };
 
   let watchDraftClosed: (() => void) | undefined, watchDraftWasOpen = false;
   const compose = mountMailCompose(dialogHost, {
     ...options,
-    ...fileDeps,
     onStateChanged: () => {
       options.onStateChanged?.(); paintRecoveries();
       if (watchDraftClosed) {
@@ -272,7 +289,7 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
     } : null);
     recoveryHost.replaceChildren();
     const entries = options.recovery.list();
-    if (!entries.length) { if (focus) composeButton.focus(); return; }
+    if (!entries.length) { recoveryHost.hidden = true; if (focus) composeButton.focus(); return; }
     const heading = doc.createElement('h2'); heading.textContent = 'Unfinished messages in this tab'; recoveryHost.append(heading);
     const note = doc.createElement('p'); note.textContent = 'Recovery copies stay in this tab for up to 7 days. Sending, scheduling, and saving to a mailbox still require your action.'; recoveryHost.append(note);
     if (recoveryError) { const error = doc.createElement('p'); error.setAttribute('role', 'alert'); error.textContent = recoveryError; recoveryHost.append(error); }
@@ -313,18 +330,15 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
     }
   }
   const paintDrafts = (returnTo?: DraftFocus): void => {
-    if (disposed || !options.drafts) return;
-    const active = doc.activeElement as HTMLElement | null;
-    const held = active && draftsHost.contains(active) ? active : null;
-    const action = held?.getAttribute('data-mail-draft-action');
-    const origin = returnTo ?? (action ? {
-      action, id: held?.closest('[data-mail-draft-id]')?.getAttribute('data-mail-draft-id') ?? null,
-    } : null);
+    if (disposed || !draftResults || !draftRefresh) return;
+    const origin = returnTo ?? focusedDraft();
     const priorOrder = Array.from(draftsHost.querySelectorAll<HTMLElement>('[data-mail-draft-id]'))
-      .map(row => row.getAttribute('data-mail-draft-id')!);
-    const busy = draftLoading || deletingDraftId !== null;
+      .map(row => row.dataset.mailDraftId!);
+    const busy = draftBusy();
     draftsHost.setAttribute('aria-busy', String(busy));
-    draftResults!.replaceChildren();
+    draftRefresh.textContent = draftLoading ? 'Refreshing…' : 'Refresh drafts';
+    draftRefresh.setAttribute('aria-disabled', String(busy));
+    draftResults.replaceChildren();
     const button = (label: string, key: string, run: () => void | Promise<unknown>, blocked = busy): HTMLButtonElement => {
       const el = doc.createElement('button'); el.type = 'button'; el.textContent = label; el.className = 'wc-button';
       el.setAttribute('data-mail-draft-action', key);
@@ -338,18 +352,30 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
       };
       return el;
     };
-    const header = doc.createElement('div'); header.className = 'mail-route-drafts-header';
-    const refresh = button(draftLoading ? 'Refreshing…' : 'Refresh drafts', 'refresh', () => refreshDrafts());
-    refresh.setAttribute('aria-label', 'Refresh drafts');
-    header.append(refresh); draftResults!.append(header);
-    for (const [text, alert] of [[draftNotice, false], [draftActionError, true], [draftListError, true]] as const) {
-      if (!text) continue;
+    const feedback = (text: string, alert: boolean): HTMLParagraphElement => {
       const message = doc.createElement('p'); message.setAttribute('data-mail-draft-feedback', ''); message.textContent = text;
-      if (alert) message.setAttribute('role', 'alert');
-      draftResults!.append(message);
+      message.setAttribute('role', alert ? 'alert' : 'status');
+      return message;
+    };
+    const checkPanel = (check: DraftDeletionCheck, inRow: boolean): HTMLElement => {
+      const panel = doc.createElement('div'); panel.className = 'mail-route-draft-check';
+      const checkButton = button(checkingDeletion ? 'Checking…' : 'Check draft', 'check-delete', () => checkDeletion(check));
+      checkButton.setAttribute('aria-label', 'Check draft');
+      panel.append(feedback(inRow ? check.message : `“${check.draft.subject || 'Untitled draft'}” · ${check.message}`, true), checkButton);
+      return panel;
+    };
+    if (draftNotice && !draftRows.some(row => row.draft_id === draftNotice?.id)) draftResults.append(feedback(draftNotice.text, false));
+    if (draftActionError) draftResults.append(feedback(draftActionError, true));
+    if (draftListError) {
+      draftResults.append(feedback(draftListError, true), button('Retry', 'retry', () => refreshDrafts(retryDraftsMore)));
     }
-    if (draftListError || deletionNeedsCheck) draftResults!.append(button('Retry', 'retry', () => refreshDrafts(deletionNeedsCheck ? false : retryDraftsMore)));
-    const list = doc.createElement('ul'); list.className = 'mail-route-drafts-list'; draftResults!.append(list);
+    if (deletionCheck && !draftRows.some(row => row.draft_id === deletionCheck?.draft.draft_id)) {
+      draftResults.append(checkPanel(deletionCheck, false));
+    }
+    const list = doc.createElement('ul');
+    list.className = 'mail-route-drafts-list';
+    list.setAttribute('role', 'list');
+    draftResults.append(list);
     const readiness = compose.readiness();
     const mailboxes = 'mailboxes' in readiness ? readiness.mailboxes : [];
     const mailboxLabel = draftsHost.querySelector<HTMLElement>('[data-mail-draft-mailbox]');
@@ -366,7 +392,9 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
         draftSenderSelect.value = draftSender;
       }
     }
-    for (const control of draftsHost.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('[data-mail-draft-filters] input, [data-mail-draft-filters] select, [data-mail-draft-clear]')) control.disabled = deletingDraftId !== null;
+    for (const control of draftsHost.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('[data-mail-draft-filters] input, [data-mail-draft-filters] select, [data-mail-draft-clear]')) {
+      control.disabled = deletingDraftId !== null || checkingDeletion;
+    }
     for (const row of draftRows) {
       const subject = row.subject || 'Untitled draft';
       const item = doc.createElement('li'); item.dataset.mailDraftId = row.draft_id; item.className = 'mail-route-draft';
@@ -381,19 +409,27 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
         } catch (error) { if (current()) throw error; }
       });
       open.className = 'mail-route-draft-open'; open.id = `mail-draft-title-${row.draft_id}`;
-      const context = doc.createElement('p'); context.className = 'mail-route-draft-context'; context.id = `mail-draft-context-${row.draft_id}`;
-      const sender = mailboxes.find(mailbox => mailbox.mail_instance_slug === row.sender_mail_instance);
-      context.append(`From ${sender?.account_email || row.sender_mail_instance} · Edited `);
-      const edited = doc.createElement('time'); const date = new Date(row.updated_at);
-      if (!Number.isNaN(date.getTime())) edited.dateTime = date.toISOString();
-      edited.textContent = formatClientDateTime(row.updated_at, { includeSeconds: false }); context.append(edited);
-      const recipients = mailDraftRecipients(row);
-      if (recipients) context.append(` · ${recipients}`);
-      open.setAttribute('aria-describedby', context.id);
-      const describeAction = (control: HTMLButtonElement): HTMLButtonElement => {
-        control.setAttribute('aria-describedby', `${open.id} ${context.id}`); return control;
+      const contextIds: string[] = [];
+      const context = (kind: string, text: string): HTMLParagraphElement => {
+        const paragraph = doc.createElement('p'); paragraph.className = `mail-route-draft-context mail-route-draft-${kind}`;
+        paragraph.id = `mail-draft-${kind}-${row.draft_id}`; paragraph.textContent = text;
+        contextIds.push(paragraph.id);
+        return paragraph;
       };
-      summary.append(open, context); item.append(summary);
+      const sender = mailboxes.find(mailbox => mailbox.mail_instance_slug === row.sender_mail_instance);
+      const from = context('sender', `From ${sender?.account_email || row.sender_mail_instance}`);
+      const edited = context('edited', 'Edited ');
+      const time = doc.createElement('time'); const date = new Date(row.updated_at);
+      if (!Number.isNaN(date.getTime())) time.dateTime = date.toISOString();
+      time.textContent = formatClientDateTime(row.updated_at, { includeSeconds: false }); edited.append(time);
+      const recipients = mailDraftRecipients(row);
+      summary.append(open);
+      if (recipients) summary.append(context('recipients', recipients));
+      item.append(summary, from, edited);
+      open.setAttribute('aria-describedby', contextIds.join(' '));
+      const describeAction = (control: HTMLButtonElement): HTMLButtonElement => {
+        control.setAttribute('aria-describedby', [open.id, ...contextIds].join(' ')); return control;
+      };
       if (deleteCandidate?.draft_id === row.draft_id) {
         const candidate = deleteCandidate;
         const confirm = doc.createElement('div'); confirm.className = 'mail-route-draft-confirm';
@@ -407,64 +443,81 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
       } else item.append(describeAction(button('Delete', 'delete', () => {
         draftActionError = null; draftNotice = null; deleteCandidate = { ...row };
         paintDrafts({ action: 'cancel-delete', id: row.draft_id });
-      }, busy || deletionNeedsCheck)));
+      }, busy || deletionCheck !== null)));
+      if (deletionCheck?.draft.draft_id === row.draft_id) item.append(checkPanel(deletionCheck, true));
+      if (draftNotice?.id === row.draft_id) {
+        const notice = feedback(draftNotice.text, false);
+        notice.className = 'mail-route-draft-row-notice';
+        item.append(notice);
+      }
       list.append(item);
     }
     if (!draftRows.length && !draftListError && !draftActionError) {
       const empty = doc.createElement('p');
       empty.textContent = draftLoading ? 'Searching drafts…' : draftQuery || draftSender && draftMailbox === undefined
         ? 'No saved drafts match these filters.' : draftMailbox !== undefined ? 'No saved drafts for this mailbox.' : 'No saved drafts.';
-      draftResults!.append(empty);
+      draftResults.append(empty);
     }
-    if (draftCursor) draftResults!.append(button('More drafts', 'more', () => refreshDrafts(true)));
+    if (draftCursor) draftResults.append(button('More drafts', 'more', () => refreshDrafts(true)));
     if (origin) {
       const controls = Array.from(draftsHost.querySelectorAll<HTMLElement>('[data-mail-draft-action]'));
-      const rowId = (control: HTMLElement): string | null => control.closest('[data-mail-draft-id]')?.getAttribute('data-mail-draft-id') ?? null;
-      let target = controls.find(control => control.getAttribute('data-mail-draft-action') === origin.action && rowId(control) === origin.id);
+      let target = controls.find(control => control.getAttribute('data-mail-draft-action') === origin.action && draftRowId(control) === origin.id);
       if (!target && origin.id !== null) {
         const index = priorOrder.indexOf(origin.id);
         const nearby = [origin.id, ...priorOrder.slice(index + 1), ...priorOrder.slice(0, Math.max(index, 0)).reverse()];
         for (const id of nearby) {
-          target = controls.find(control => control.getAttribute('data-mail-draft-action') === 'open' && rowId(control) === id);
+          target = controls.find(control => control.getAttribute('data-mail-draft-action') === 'open' && draftRowId(control) === id);
           if (target) break;
         }
       }
-      (target ?? refresh).focus({ preventScroll: returnTo === undefined });
+      const control = target ?? draftRefresh;
+      restoringDraftFocus = true;
+      try { control.focus({ preventScroll: true }); }
+      finally { restoringDraftFocus = false; }
+      if (returnTo) revealDraftFocus(control);
     }
   };
   const refreshDrafts = async (more = false): Promise<void> => {
     if (!options.drafts || disposed) return;
-    const generation = ++draftGeneration; draftLoading = true; draftListError = null; paintDrafts();
+    if (checkingDeletion) { refreshAfterCheck = true; return; }
+    const generation = ++draftGeneration;
+    const current = () => !disposed && generation === draftGeneration;
+    const targetPages = more ? 1 : Math.max(1, draftPages);
+    const request = { limit: 25, ...(draftQuery.trim() ? { query: draftQuery.trim() } : {}),
+      ...(draftSender ? { sender_mail_instance: draftSender } : {}) };
+    draftLoading = true; draftListError = null; paintDrafts();
     try {
-      const result = await readMailDraftPage(options.drafts.list, {
-        ...(more && draftCursor ? { cursor: draftCursor } : {}), limit: 25,
-        ...(draftQuery.trim() ? { query: draftQuery.trim() } : {}),
-        ...(draftSender ? { sender_mail_instance: draftSender } : {}),
-      }, () => !disposed && generation === draftGeneration);
-      if (!result || disposed || generation !== draftGeneration) return;
-      if (draftMailbox !== undefined && result.drafts.some(row => row.sender_mail_instance !== draftMailbox)) {
-        throw new Error('The saved drafts could not be confirmed for this mailbox.');
-      }
-      const rows = more ? [...draftRows, ...result.drafts] : result.drafts;
-      draftRows = [...new Map(rows.map(row => [row.draft_id, row])).values()]; draftCursor = result.next_cursor;
+      const rows = new Map((more ? draftRows : []).map(row => [row.draft_id, row]));
+      let cursor = more ? draftCursor : null;
+      let pages = 0;
+      do {
+        const result = await readMailDraftPage(options.drafts.list, { ...request, ...(cursor ? { cursor } : {}) }, current);
+        if (!result || !current()) return;
+        if (draftMailbox !== undefined && result.drafts.some(row => row.sender_mail_instance !== draftMailbox)) {
+          throw new Error('The saved drafts could not be confirmed for this mailbox.');
+        }
+        for (const row of result.drafts) rows.set(row.draft_id, row);
+        cursor = result.next_cursor;
+        pages++;
+      } while (cursor !== null && pages < targetPages);
+      draftRows = [...rows.values()]; draftCursor = cursor; draftPages = more ? draftPages + pages : pages;
       if (deleteCandidate && deletingDraftId === null && !draftRows.some(row => sameDraft(row, deleteCandidate!))) {
         deleteCandidate = null; draftActionError = 'The draft list changed. Choose the draft again before deleting.';
-      } else if (!deletionNeedsCheck || !more) draftActionError = null;
-      if (!more) deletionNeedsCheck = false;
+      } else draftActionError = null;
     } catch (error) {
-      if (!disposed && generation === draftGeneration) { draftListError = humanizeRpcError(error); retryDraftsMore = more; }
+      if (current()) { draftListError = humanizeRpcError(error); retryDraftsMore = more; }
     } finally {
-      if (!disposed && generation === draftGeneration) { draftLoading = false; paintDrafts(); }
+      if (current()) { draftLoading = false; paintDrafts(); }
     }
   };
+  draftRefresh?.addEventListener('click', () => { if (!draftBusy()) void refreshDrafts(); });
   const filterDrafts = (immediate = false): void => {
-    if (disposed || deletingDraftId !== null) return;
+    if (disposed || deletingDraftId !== null || checkingDeletion) return;
     if (draftSearchTimer !== null) clearTimeout(draftSearchTimer);
     draftSearchTimer = null;
     draftQuery = draftQueryInput?.value ?? ''; draftSender = draftMailbox ?? draftSenderSelect?.value ?? '';
-    draftGeneration++; draftRows = []; draftCursor = null; draftLoading = true;
-    deleteCandidate = null; draftListError = null; draftNotice = null;
-    if (!deletionNeedsCheck) draftActionError = null;
+    draftGeneration++; draftRows = []; draftCursor = null; draftPages = 0; draftLoading = true;
+    deleteCandidate = null; draftListError = null; draftNotice = null; draftActionError = null;
     paintDrafts();
     if (immediate) void refreshDrafts();
     else draftSearchTimer = setTimeout(() => { draftSearchTimer = null; void refreshDrafts(); }, 250);
@@ -477,32 +530,82 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
     if (draftSenderSelect) draftSenderSelect.value = '';
     filterDrafts(true); draftQueryInput?.focus();
   });
+  const removeDraftRow = (id: string, text: string): void => {
+    const index = draftRows.findIndex(row => row.draft_id === id);
+    const neighbor = index < 0 ? undefined : draftRows[index + 1] ?? draftRows[index - 1];
+    draftRows = draftRows.filter(row => row.draft_id !== id);
+    draftNotice = { text, id: neighbor?.draft_id };
+  };
+  const checkDeletion = async (check: DraftDeletionCheck): Promise<void> => {
+    if (!options.drafts || disposed || draftBusy() || deletionCheck !== check) return;
+    const id = check.draft.draft_id;
+    const key = draftRows.some(row => row.draft_id === id) ? id : null;
+    const subject = check.draft.subject || 'Untitled draft';
+    draftGeneration++;
+    checkingDeletion = true;
+    paintDrafts({ action: 'check-delete', id: key });
+    try {
+      const draft = await options.drafts.get({ draft_id: id });
+      if (disposed) return;
+      const latest = checkedDraftSummary(draft, id);
+      const term = draftQuery.trim().normalize('NFKC').toLowerCase();
+      const matches = (!draftSender || latest.sender_mail_instance === draftSender)
+        && (!term || [latest.subject, ...(latest.to ?? []), ...(latest.cc ?? []), ...(latest.bcc ?? [])]
+          .some(value => value.normalize('NFKC').toLowerCase().includes(term)));
+      if (matches) {
+        draftRows = draftRows.map(row => row.draft_id === id ? latest : row);
+        draftNotice = { id, text: sameDraft(latest, check.draft)
+          ? 'The draft is still saved. Review it before deleting.'
+          : 'The draft changed. Review this version before deleting.' };
+      } else removeDraftRow(id, `“${subject}” no longer matches this view.`);
+      deletionCheck = null;
+    } catch (error) {
+      if (disposed) return;
+      if (classifyRpcError(error).code === 'mail_draft_not_found') {
+        removeDraftRow(id, `“${subject}” is no longer available.`);
+        deletionCheck = null;
+      } else deletionCheck = { draft: check.draft, message: `Couldn’t confirm deletion. ${humanizeRpcError(error)}` };
+    } finally {
+      checkingDeletion = false;
+      if (!disposed) {
+        const focused = focusedDraft();
+        const ownsFocus = focused?.action === 'check-delete' && focused.id === key;
+        const action = deletionCheck ? 'check-delete' : key === null ? 'refresh' : 'open';
+        paintDrafts(ownsFocus ? { action, id: key } : undefined);
+        if (refreshAfterCheck) { refreshAfterCheck = false; void refreshDrafts(); }
+      }
+    }
+  };
   const deleteDraft = async (candidate: MailDraftSummary): Promise<void> => {
-    if (!options.drafts || disposed || draftLoading || deletingDraftId !== null || deletionNeedsCheck || deleteCandidate !== candidate) return;
+    if (!options.drafts || disposed || draftBusy() || deletionCheck || deleteCandidate !== candidate) return;
     if (!draftRows.some(row => sameDraft(row, candidate))) {
       deleteCandidate = null; draftActionError = 'The draft changed. Refresh drafts before deleting it.'; paintDrafts(); return;
     }
+    const id = candidate.draft_id;
     let deleted = false;
-    deletingDraftId = candidate.draft_id; draftActionError = null; draftNotice = null; paintDrafts();
+    deletingDraftId = id; draftActionError = null; draftNotice = null;
+    paintDrafts({ action: 'confirm-delete', id });
     try {
-      const result = await options.drafts.delete({ draft_id: candidate.draft_id, expected_revision: candidate.revision });
+      const result = await options.drafts.delete({ draft_id: id, expected_revision: candidate.revision });
       if (disposed) return;
       if (result.deleted !== true) throw new Error('The server did not confirm deletion.');
-      // The acknowledged write is authoritative even when the next list read
-      // fails. Invalidate older snapshots before removing this known row.
+      // A confirmed delete invalidates the older snapshot even if the list read fails.
       draftGeneration++; draftLoading = false;
-      draftRows = draftRows.filter(row => row.draft_id !== candidate.draft_id);
-      deleteCandidate = null; deleted = true; draftNotice = `Deleted “${candidate.subject || 'Untitled draft'}”.`;
+      removeDraftRow(id, `Deleted “${candidate.subject || 'Untitled draft'}”.`);
+      deleteCandidate = null; deleted = true;
     } catch (error) {
       if (!disposed) {
-        draftGeneration++; draftLoading = false; deleteCandidate = null; deletionNeedsCheck = true;
-        draftActionError = `Couldn’t confirm deletion. ${humanizeRpcError(error)} Refresh drafts to check before deleting again.`;
+        draftGeneration++; draftLoading = false; deleteCandidate = null;
+        deletionCheck = { draft: candidate, message: `Couldn’t confirm deletion. ${humanizeRpcError(error)}` };
       }
     } finally {
-      if (!disposed) { deletingDraftId = null; paintDrafts(); }
+      if (!disposed) {
+        const ownedFocus = focusedDraft()?.id === id;
+        deletingDraftId = null;
+        paintDrafts(ownedFocus ? { action: deleted ? 'open' : 'check-delete', id } : undefined);
+      }
     }
-    // End this mutation before awaiting a read: that read may be superseded
-    // while another deletion starts, and must not clear its pending state.
+    // End this mutation before awaiting a read that a later action can supersede.
     if (deleted && !disposed) await refreshDrafts();
   };
   const cancelDraftDelete = (event: KeyboardEvent): void => {
@@ -510,6 +613,7 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
     event.preventDefault(); const id = deleteCandidate.draft_id; deleteCandidate = null; paintDrafts({ action: 'delete', id });
   };
   draftsHost.addEventListener('keydown', cancelDraftDelete);
+  draftsHost.addEventListener('focusin', onDraftFocus);
 
   const renderRoster = (): void => {
     if (!composeButton) return;
@@ -631,6 +735,7 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
       if (draftSearchTimer !== null) clearTimeout(draftSearchTimer);
       root.removeEventListener('click', onClick);
       draftsHost.removeEventListener('keydown', cancelDraftDelete);
+      draftsHost.removeEventListener('focusin', onDraftFocus);
       followUps?.dispose(); watchDraftClosed = undefined; compose.destroy();
       root.innerHTML = '';
     },

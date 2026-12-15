@@ -26,6 +26,11 @@ const rpc = (code: string, message: string): RpcError =>
  *  answering. These pin the refinement AND its blast radius: only `offline`
  *  moves, and only while the page/address combination actually explains it. */
 describe('classifyRpcError — a browser-blocked connection', () => {
+  // ⛔ The page these stubs stand in for is put back after each test. `apps/` runs its files in one shared worker, so
+  // a `location` left as `{ protocol: 'https:' }` (no `href`) reached a later file: with a Bridge test's
+  // `fake-indexeddb/auto` there too, `clearThisBrowser` took its IndexedDB branch and threw on `new URL('./',
+  // location.href)` (the full suite's red at b062cab63, 7 tests).
+  const pageBefore = Object.getOwnPropertyDescriptor(globalThis, 'location');
   const stubSecurePage = (): void => {
     Object.defineProperty(globalThis, 'location', {
       value: { protocol: 'https:' },
@@ -43,6 +48,8 @@ describe('classifyRpcError — a browser-blocked connection', () => {
 
   afterEach(() => {
     resetInsecureOriginProbeForTest();
+    if (pageBefore !== undefined) Object.defineProperty(globalThis, 'location', pageBefore);
+    else delete (globalThis as { location?: unknown }).location;
   });
 
   it('names the browser when an https page dialled a NON-loopback ws:// address', () => {

@@ -1,11 +1,14 @@
 import {
-  CALENDAR_EVENT_EDIT_LIMITS, DAY_MS, RpcError, isCalendarEventAlertMinutes, normalizeCalendarEventGuests,
+  CALENDAR_EVENT_EDIT_LIMITS, DAY_MS, RpcError, calendarEventWeeklyRule, canScheduleTask, calendarTaskIdentity, calendarTaskIdentityKey, isCalendarEventAlertMinutes,
+  normalizeCalendarEventGuests, normalizeCalendarEventWeeklyRepeat, readCalendarTaskIdentity,
   type CalendarEventCreateRequest, type CalendarEventCreateResult, type CalendarEventDestinations,
+  type CalendarEventSeriesCreated, type CanonicalEvent, type Task,
 } from '@recued/contracts';
 import { resourceReviewHash } from '../../resource-review.js';
 import type { CalendarEventCreationStore } from '../../storage/calendar-event-creations.js';
-import { checkCalendarCreate, handleCalendarCreate, type CalendarDispatcherDeps } from './calendar-dispatcher.js';
+import { checkCalendarCreate, createCalendarAtProvider, handleCalendarCreate, type CalendarDispatcherDeps } from './calendar-dispatcher.js';
 import { getCalendarEvent } from './local-event-handler.js';
+import { saveLocalWeeklySeries } from './local-weekly-series.js';
 import type { CalendarCollection } from './calendar-collection.js';
 
 const invalid = (message: string): never => { throw new RpcError('invalid_args', message, 400); };
@@ -23,6 +26,9 @@ const assertBinding = (deps: CalendarDispatcherDeps, slug: string, incarnation: 
   if (deps.getCollection(slug) !== collection || deps.instances.getIncarnation?.('calendar', slug) !== incarnation) changed();
   writableCollection(deps, slug);
 };
+const canRepeatWeekly = (collection: CalendarCollection, supported?: true): boolean =>
+  supported === true && (collection.provider.kind === 'gcal'
+    || collection.provider.kind === 'local' && !!collection.prepareVerifiedUpsert && !collection.stopped);
 
 export const listCalendarEventDestinations = async (deps: CalendarDispatcherDeps): Promise<CalendarEventDestinations> => {
   const results = await Promise.all(deps.instances.list('calendar').map(async instance => {
@@ -38,6 +44,7 @@ export const listCalendarEventDestinations = async (deps: CalendarDispatcherDeps
         slug: instance.slug, calendar_id: cal.calendar_id, name: cal.name.slice(0, 1024),
         provider: collection.provider.kind, incarnation,
         ...(cal.can_invite === true && collection.provider.kind !== 'local' ? { can_invite: true as const } : {}),
+        ...(canRepeatWeekly(collection, cal.can_repeat_weekly) ? { can_repeat_weekly: true as const } : {}),
         ...(cal.invitation_unavailable_reason ? { invitation_unavailable_reason: cal.invitation_unavailable_reason } : {}),
       }));
       return destinations.length ? { destinations, unavailable: [] } : unavailable('No writable calendars are available on this connection.');
@@ -71,28 +78,49 @@ const validate = (input: CalendarEventCreateRequest): CalendarEventCreateRequest
   if (input.end_at <= input.start_at) return invalid('The end must be after the start.');
   if (typeof input.is_all_day !== 'boolean' || input.is_all_day && (input.start_at % DAY_MS !== 0 || input.end_at % DAY_MS !== 0)) return invalid('All-day events must use whole calendar dates.');
   let guests: NonNullable<CalendarEventCreateRequest['guests']>;
-  try { guests = normalizeCalendarEventGuests(input.guests ?? []); }
-  catch (cause) { return invalid(cause instanceof Error ? cause.message : 'Check the guest list.'); }
+  let repeat: CalendarEventCreateRequest['repeat'];
+  try {
+    guests = normalizeCalendarEventGuests(input.guests ?? []);
+    if (input.repeat !== undefined) repeat = normalizeCalendarEventWeeklyRepeat(input.repeat);
+  } catch (cause) { return invalid(cause instanceof Error ? cause.message : 'Check the event details.'); }
   if ((input.send_invitations !== undefined && input.send_invitations !== true)
     || Boolean(guests.length) !== (input.send_invitations === true)) {
     return invalid('Review the guests and choose Create and send invitations.');
   }
-  // Bind only the owner form's supported fields. Raw attendees, organizer and
-  // recurrence cannot silently add recipients or change the event's identity.
+  const task = input.task === undefined ? null : readCalendarTaskIdentity(input.task);
+  if (input.task !== undefined && (!task || input.is_all_day || repeat)) return invalid('Schedule a single timed event for the saved task.');
+  // Bind only the owner form's supported fields, including its structured repeat.
   return { slug: input.slug, calendar_id: input.calendar_id, expected_incarnation: input.expected_incarnation,
     creation_id: input.creation_id, summary: input.summary, description: input.description, location: input.location,
     start_at: input.start_at, end_at: input.end_at, timezone: input.timezone, is_all_day: input.is_all_day,
+    ...(repeat ? { repeat } : {}), ...(task ? { task } : {}),
     ...(guests.length ? { guests, send_invitations: true as const } : {}),
     ...(input.marked_private ? { marked_private: true as const } : {}), ...(input.alert_minutes !== undefined ? { alert_minutes: input.alert_minutes } : {}) };
 };
 
 export const createOwnerCalendarEvent = async (
   deps: CalendarDispatcherDeps, store: CalendarEventCreationStore, raw: CalendarEventCreateRequest,
+  beforeClaim?: (input: CalendarEventCreateRequest) => Promise<void>,
+  readTask?: (id: string) => Task | null,
 ): Promise<CalendarEventCreateResult> => {
   const input = validate(raw), hash = resourceReviewHash(input);
   const collection = deps.getCollection(input.slug);
   if (!collection) throw new RpcError('not_found', 'This calendar is unavailable. Reload calendars.', 404);
+  const local = collection.provider.kind === 'local';
+  let recurrenceRule: string | undefined;
+  try {
+    if (input.repeat && !local) recurrenceRule = calendarEventWeeklyRule(input.repeat, input);
+  } catch (cause) { return invalid(cause instanceof Error ? cause.message : 'Check the repeat dates.'); }
   const binding = () => assertBinding(deps, input.slug, input.expected_incarnation, collection);
+  const invitations = input.send_invitations ? { invitations_requested: true as const } : {};
+  const task = input.task;
+  const taskBlock = task ? { task_block: true as const } : {};
+  const confirmedSeries = (source_id: string): CalendarEventSeriesCreated => ({
+    slug: input.slug,
+    series: { source_id, calendar_id: input.calendar_id, incarnation: input.expected_incarnation,
+      creation_id: input.creation_id, start_at: input.start_at, is_all_day: input.is_all_day, ...(local ? { local: true as const } : {}) },
+    ...invitations,
+  });
   const priorResult = (): CalendarEventCreateResult | undefined => {
     const receipt = store.get(input.creation_id);
     if (!receipt) return undefined;
@@ -101,8 +129,16 @@ export const createOwnerCalendarEvent = async (
     // A completed request is a read, so it remains recoverable if write access
     // was revoked after the save. It must still refer to the same connection.
     if (deps.instances.getIncarnation?.('calendar', input.slug) !== input.expected_incarnation) changed();
-    return { slug: input.slug, snapshot: getCalendarEvent(deps, { slug: input.slug, source_id: receipt.source_id }),
-      ...(input.send_invitations ? { invitations_requested: true as const } : {}) };
+    if (input.repeat) return confirmedSeries(receipt.source_id);
+    const snapshot = getCalendarEvent(deps, { slug: input.slug, source_id: receipt.source_id });
+    if (task) {
+      const link = store.getTaskBlock(input.creation_id);
+      if (!link || snapshot.record.record_id !== link.record_id || snapshot.record.received_at !== link.received_at
+        || snapshot.event.calendar_id !== link.calendar_id) {
+        throw new RpcError('resource_changed', 'The saved calendar block is no longer available. Reopen the task to see its scheduled time.', 409);
+      }
+    }
+    return { slug: input.slug, snapshot, ...invitations, ...taskBlock };
   };
   const prior = priorResult();
   if (prior) return prior;
@@ -112,26 +148,71 @@ export const createOwnerCalendarEvent = async (
   binding();
   const destination = calendars.find(cal => cal.calendar_id === input.calendar_id);
   if (!destination) throw new RpcError('forbidden', 'This calendar is no longer writable. Reload calendars and choose another.', 403);
+  if (input.repeat && !canRepeatWeekly(collection, destination.can_repeat_weekly)) {
+    throw new RpcError('forbidden', 'Choose a calendar that supports weekly events, or turn off repeat.', 403);
+  }
   if (input.send_invitations && (collection.provider.kind === 'local' || destination.can_invite !== true)) {
     throw new RpcError('forbidden', 'This calendar cannot send guest invitations here. Reload calendars and choose a calendar that supports invitations.', 403);
   }
-  if (!store.claim(input.creation_id, hash, (deps.now ?? Date.now)())) return priorResult()!;
+  if (beforeClaim) {
+    await beforeClaim(input);
+    binding();
+  }
+  if (task) {
+    if (!readTask) throw new RpcError('not_configured', 'Task scheduling links are unavailable on this server.', 503);
+    const current = readTask(task.id);
+    if (!current || !canScheduleTask(current) || calendarTaskIdentityKey(calendarTaskIdentity(current)) !== calendarTaskIdentityKey(task)) {
+      throw new RpcError('resource_changed', 'The task changed or can no longer be scheduled. Reopen it before saving a calendar block.', 409);
+    }
+  }
+  const createInput = { slug: input.slug, calendar_id: input.calendar_id,
+    event: { calendar_id: input.calendar_id, summary: input.summary, description: input.description, location: input.location,
+      start_at: input.start_at, end_at: input.end_at, timezone: input.timezone, is_all_day: input.is_all_day, status: 'confirmed' as const,
+      ...(recurrenceRule ? { recurrence_rule: recurrenceRule } : {}),
+      ...(input.marked_private ? { marked_private: true as const } : {}),
+      ...(input.alert_minutes !== undefined ? { reminders: input.alert_minutes === null ? [] : [{ method: 'popup' as const, minutes: input.alert_minutes }] } : {}),
+      ...(input.guests?.length ? { attendees: input.guests.map(guest => ({ ...guest, response_status: 'needs_action' as const })),
+        send_invitations: true as const } : {}) },
+    beforeSend: binding,
+  };
+  const now = (deps.now ?? Date.now)();
+  if (local && input.repeat) {
+    const series = await saveLocalWeeklySeries(store, collection, input, createInput.event, hash, now, binding);
+    return series ? confirmedSeries(series) : priorResult()!;
+  }
+  if (!store.claim(input.creation_id, hash, now)) return priorResult()!;
+  const guestsConfirmed = (attendees: CanonicalEvent['attendees'] = []): boolean =>
+    (input.guests ?? []).every(guest => attendees.some(attendee => attendee.email.trim().toLowerCase() === guest.email));
   let source: string;
   try {
-    const created = await handleCalendarCreate(deps, { slug: input.slug, calendar_id: input.calendar_id,
-      event: { calendar_id: input.calendar_id, summary: input.summary, description: input.description, location: input.location,
-        start_at: input.start_at, end_at: input.end_at, timezone: input.timezone, is_all_day: input.is_all_day, status: 'confirmed',
-        ...(input.marked_private ? { marked_private: true as const } : {}),
-        ...(input.alert_minutes !== undefined ? { reminders: input.alert_minutes === null ? [] : [{ method: 'popup' as const, minutes: input.alert_minutes }] } : {}),
-        ...(input.guests?.length ? { attendees: input.guests.map(guest => ({ ...guest, response_status: 'needs_action' as const })),
-          send_invitations: true as const } : {}) },
-      beforeSend: binding,
+    if (recurrenceRule) {
+      // The insert acknowledges the master. Sync reads the occurrences, so
+      // mirroring the master as an event here would duplicate the first date.
+      const { payload: { event } } = await createCalendarAtProvider(deps, createInput);
+      if (!event.recurrence_rule || event.recurring_event_id || event.status !== 'confirmed'
+        || event.start_at !== input.start_at || event.end_at !== input.end_at || event.is_all_day !== input.is_all_day
+        || !guestsConfirmed(event.attendees)) return unknown();
+      store.complete(input.creation_id, hash, event.source_id);
+      return confirmedSeries(event.source_id);
+    }
+    const created = await handleCalendarCreate(deps, {
+      ...createInput,
+      ...(task ? { onStored: (db, row) => {
+        const { event } = row;
+        if (event.is_all_day || event.recurrence_rule || event.recurring_event_id || event.status === 'cancelled'
+          || event.calendar_id !== input.calendar_id || event.start_at !== input.start_at || event.end_at !== input.end_at
+          || !guestsConfirmed(event.attendees)) return unknown();
+        store.completeTaskBlock(db, input.creation_id, hash, task, {
+          slug: input.slug, incarnation: input.expected_incarnation, calendar_id: event.calendar_id,
+          record_id: row.record_id, source_id: row.source_id, received_at: row.received_at,
+        });
+      } } : {}),
     });
     source = created.source_id;
-    const attendees = collection.table.get(source)?.event.attendees ?? [];
-    if (input.guests?.some(guest => !attendees.some(attendee => attendee.email.trim().toLowerCase() === guest.email))) return unknown();
-    store.complete(input.creation_id, hash, source);
+    if (!task) {
+      if (!guestsConfirmed(collection.table.get(source)?.event.attendees)) return unknown();
+      store.complete(input.creation_id, hash, source);
+    }
   } catch { return unknown(); }
-  return { slug: input.slug, snapshot: getCalendarEvent(deps, { slug: input.slug, source_id: source }),
-    ...(input.send_invitations ? { invitations_requested: true as const } : {}) };
+  return { slug: input.slug, snapshot: getCalendarEvent(deps, { slug: input.slug, source_id: source }), ...invitations, ...taskBlock };
 };

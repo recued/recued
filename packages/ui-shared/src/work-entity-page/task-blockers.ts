@@ -1,11 +1,31 @@
+import type { TaskCommitmentBlocker } from '@recued/contracts';
 import { e } from '../template.js';
+
+const commitmentStatus = {
+  pending: 'Pending',
+  fulfilled: 'Fulfilled',
+  cancelled: 'Cancelled · Needs review',
+  expired: 'Expired · Needs review',
+  unconfirmed: 'Status unconfirmed',
+} satisfies Record<TaskCommitmentBlocker['state'], string>;
+
+export const renderTaskCommitmentBlocker = (blocker: TaskCommitmentBlocker, reader = false): string => {
+  const focus = e(`commitment:${blocker.id}`);
+  return `<li><a href="#data/commitment/${e(encodeURIComponent(blocker.id))}"${reader
+    ? ` data-task-commitment-link data-task-focus="${focus}"`
+    : ` data-task-blocker-commitment data-task-blocker-focus="${focus}"`}>${e(blocker.statement)}</a>
+    <small class="task-blocker-meta">Commitment · ${e(commitmentStatus[blocker.state] ?? commitmentStatus.unconfirmed)}</small></li>`;
+};
 
 /** A host fills the status from exact task reads. The saved ids remain on the
  * shell so a missing dependency can never look like an empty dependency list. */
-export const renderTaskBlockers = (owner: string, ids: readonly string[], uncertain = false): string => ids.length === 0 ? ''
-  : `<details class="task-blockers" data-task-blockers="${e(owner)}" data-task-blocker-ids="${e(JSON.stringify([...new Set(ids)]))}"${uncertain ? ' data-task-blocker-uncertain' : ''}>
+export const renderTaskBlockers = (
+  owner: string, ids: readonly string[], uncertain = false, commitments: readonly TaskCommitmentBlocker[] = [],
+): string => ids.length === 0 && commitments.length === 0 ? ''
+  : `<details class="task-blockers" data-task-blockers="${e(owner)}" data-task-blocker-ids="${e(JSON.stringify([...new Set(ids)]))}"${commitments.length
+    ? ` data-task-commitment-blockers="${e(JSON.stringify(commitments))}"` : ''}${uncertain ? ' data-task-blocker-uncertain' : ''}>
     <summary data-task-blocker-focus="summary"><span data-task-blocker-summary>Checking dependencies…</span></summary>
-    <div data-task-blocker-body><p role="status">Checking linked tasks…</p></div>
+    <div data-task-blocker-body><p role="status">Checking dependencies…</p></div>
   </details>`;
 
 export const TASK_BLOCKERS_STYLES = `

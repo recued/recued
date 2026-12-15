@@ -8,6 +8,7 @@ const bindings: Readonly<Record<string, Readonly<Record<string, BrowserArgumentK
   'core.dom.wait': { selector: 'selector', text: 'text' },
   'core.dom.scroll': { selector: 'selector', text: 'text' },
   'core.dom.screenshot': { selector: 'selector' },
+  'core.dom.read-image-line': { selector: 'selector' },
   'core.dom.download': { selector: 'selector', text: 'text' },
   'core.dom.click': { selector: 'selector', text: 'text' },
   'core.dom.write': { selector: 'selector', text: 'text' },

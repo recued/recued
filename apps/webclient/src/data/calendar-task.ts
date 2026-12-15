@@ -1,6 +1,14 @@
-import { TASK_TITLE_MAX, type CalendarEventRef, type CalendarEventSnapshot } from '@recued/contracts';
+import { readReminderEventReference, TASK_TITLE_MAX, type CalendarEventRef, type CalendarEventSnapshot } from '@recued/contracts';
 import { calendarEventContextHref, selectedCalendarEventContext } from '../calendar/event-context.js';
 import { calendarEventCopyText } from './calendar-event-actions.js';
+
+export const calendarTaskDeadlineEvent = (snapshot: CalendarEventSnapshot) => {
+  const event = readReminderEventReference(snapshot.reminder_event);
+  if (snapshot.task_event_deadline_available && !snapshot.refresh_error && event
+    && event.incarnation === snapshot.incarnation && event.source_id === snapshot.event.source_id
+    && event.record_id === snapshot.event.record_id && event.calendar_id === snapshot.event.calendar_id
+    && !snapshot.event.is_all_day && !snapshot.event.is_recurring && snapshot.event.status !== 'cancelled') return event;
+};
 
 const bounded = (value: string, limit: number): string => {
   let result = '';

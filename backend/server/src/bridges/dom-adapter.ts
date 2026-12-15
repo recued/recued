@@ -57,14 +57,23 @@
  *  from `backend/server/src/bridges/dispatcher.ts` (`ce5bb9a3`). */
 
 import { createHash, randomUUID } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { browserExtractionTargets } from './browser-extraction-targets.js';
 import { currentPreapprovalIo } from '../preapproval-io-context.js';
 import { captureProviderHandoffFence } from '../execution/provider-handoff.js';
 import { collectTableWindows, readTableWindow, tableReadAfterScroll } from './browser-table-continuation.js';
 import { currentRunAbortContext } from '../execution/run-abort-context.js';
+import { allocateRunScratchDir } from '../execution/run-scratch.js';
 import { completedBrowserReads, type CompletedBrowserRead } from './browser-completed-reads.js';
+import { checkBrowserDecisionCoverage, currentBrowserFormCoverage } from '../browser-form-coverage.js';
+import { generatedFileView, observedEmptyFileView, observesFileGeneration, observingGeneratedFiles } from '../chat-browser-file-output.js';
+import { browserJsonAppendedRowGroups, browserJsonCompletedRowGroups, browserJsonRetainedGroups, browserJsonRetainedGroupsStep, browserJsonRowsFromNamedArrays, browserJsonRowsRecovery, browserJsonRowsRepairStep, confirmedJsonFill, declaredJsonRowArrays, normalizePreparedJsonRowGroups, isJsonTextArea,
+  declaresJsonRowArray, jsonRowInstructionLines, observedJsonRowInput, preparedJsonHasEmptyNamedRows, preparedJsonHasObjectRows,
+  preparedJsonHasRowArray, preparedJsonNamedGroupMismatch,
+  preparedJsonRowInputs, preparedJsonRowIssues, preparedNamedArrayIssues, projectedJsonGroupNames } from '../browser-json-rows.js';
 import { browserPostActionState, browserFailureObservation } from './browser-post-action.js';
-import { isBrowserPostActionState, isBrowserActionTarget, type BrowserPostActionState, type BrowserConditionFailure, type BrowserReadinessFailure } from '@recued/contracts';
+import { isBrowserElementRef, isBrowserPostActionState, isBrowserActionTarget, type BrowserPostActionState, type BrowserConditionFailure, type BrowserJsonRowGroup, type BrowserReadinessFailure } from '@recued/contracts';
 import { linkTransition, sameReadControl, type BrowserLinkTransition, type BrowserLookupRecovery } from './browser-link-handoff.js';
 
 import {
@@ -84,6 +93,7 @@ import {
   BRIDGE_SCROLL_OUTPUT_KEYS,
   BRIDGE_SCROLL_TO,
   isHorizontalScrollDirection,
+  readBridgeScrollAmount,
   BRIDGE_SUBMIT_OUTPUT_KEYS,
   BRIDGE_NAVIGATE_OUTPUT_KEYS,
   BRIDGE_CLOSE_OUTPUT_KEYS,
@@ -93,9 +103,14 @@ import {
   BRIDGE_SEEK_OUTPUT_KEYS,
   BROWSER_ACT_ASK_CHARS,
   BROWSER_ACT_CHECK_SECONDS,
+  BROWSER_ACT_MAX_STEPS,
   BROWSER_ACT_PICK_SECONDS,
   BROWSER_ACT_SECRETS,
   BROWSER_ACT_THEN_READ_CHARS,
+  BROWSER_COLLECT_MAX_CHARS,
+  BROWSER_DATA_LATEST_REF,
+  browserDataReferenceName,
+  browserDataOutputName,
   browserCollectNeedsStructure,
   browserActNamesTabs,
   browserActReadsOnly,
@@ -109,22 +124,45 @@ import {
   browserAddressesMatch,
   browserDestinationKey,
   browserDestinationsMatch,
+  browserReadAddresses,
   parseBrowserActSteps,
   parseBridgeKey,
   readBrowserClickPoint,
+  readBrowserScreenshotCrop,
   readBrowserClickModifiers,
   readBridgeActedOn,
   stripCorePrefix,
   BRIDGE_DESCRIBE_OUTPUT_KEYS,
+  BRIDGE_FORM_DATA_OUTPUT_KEYS,
+  BRIDGE_TRANSCRIPT_OUTPUT_KEYS,
   BRIDGE_INSPECT_CEILING_CHARS,
   BRIDGE_INSPECT_MAX_CHARS,
   BRIDGE_INSPECT_MAX_VALUE_CHARS,
+  BRIDGE_TEXT_MAX_CHARS,
+  BROWSER_DATA_REF,
+  BROWSER_ACT_MAX_ELEMENT_TEXT,
+  isBrowserActValuePath,
   BRIDGE_INSPECT_OUTPUT_KEYS,
+  isBridgeFormData,
+  isBridgeFormControls,
+  isBridgeMediaTranscript,
   BRIDGE_OPEN_OUTPUT_KEYS,
   BRIDGE_SCREENSHOT_MAX_BASE64,
   BRIDGE_SCREENSHOT_MAX_EDGE,
   BRIDGE_SCREENSHOT_OUTPUT_KEYS,
+  type BrowserScreenshotCrop,
+  BRIDGE_VIDEO_FRAME_OUTPUT_KEYS,
+  isBridgeVideoFrame,
   BRIDGE_TABLE_OUTPUT_KEYS,
+  isBridgeTableCellLinks,
+  isBridgeTableCellUrls,
+  isBridgeTableCellUrlColumn,
+  BRIDGE_TABLE_BUSY_DETAIL,
+  BRIDGE_TABLE_NOT_FOUND_MESSAGE,
+  isBridgeTableCellHeaders,
+  isBridgeTableNavigationLinks,
+  BRIDGE_TABLE_NAVIGATION_LIMITS,
+  isBridgeTablePositions,
   BRIDGE_DOWNLOAD_OUTPUT_KEYS,
   BRIDGE_FILE_MAX_BYTES,
   BRIDGE_UPLOAD_MAX_FILES,
@@ -133,11 +171,17 @@ import {
   BRIDGE_WAIT_DEFAULT_MS,
   BRIDGE_WAIT_MAX_MS,
   BRIDGE_WAIT_OUTPUT_KEYS,
+  BRIDGE_PLAYBACK_WAIT_OUTPUT_KEYS,
+  isBrowserPlaybackObservation,
+  isBrowserPlaybackWaitResult,
+  type BrowserPlaybackObservation,
   browserPassHostOf,
   browserPassSiteOf,
+  browserDragSameTarget,
   isBridgeRefChanged,
   isBridgeTargetGone,
   isPatternWithinGrantedOrigins,
+  readBridgeLandingOrigin,
   type ApprovalValueLabels,
   type HeldBrowserTarget,
   type HeldBrowserStep,
@@ -145,20 +189,28 @@ import {
   type BrowserActFailure,
   type BrowserActSecret,
   type BrowserActStep,
+  type BrowserDataStep,
   type BrowserFailureDetails,
   type BrowserControlBlocked,
   type BrowserControlCorrection,
   isBrowserControlCorrection,
+  isBrowserInteractionTargets,
   isBrowserControlLookup,
+  isBrowserExtractionTargets,
   isBrowserReadState,
   isBrowserConditionMatchCounts,
   browserConditionMatchState,
   isBrowserFormNavigationBoundary,
   isBrowserDataFailure,
+  isBrowserFilterBranch,
+  isBrowserPreparedTextRecovery,
+  isBrowserJsonRowMismatch,
+  isBrowserJsonRowsRecovery,
   isBrowserCompletedData,
   isBrowserClickObstruction,
   type BrowserBatchProgress,
   type BrowserCompletedData,
+  type BrowserFilterBranch,
   readBrowserFailure,
   type BridgeAction,
   type BridgeIngredientRef,
@@ -172,6 +224,10 @@ import {
   type ResolvedCall,
 } from '@recued/ingredients';
 import { browserImages, type BrowserImageStore } from './browser-images.js';
+import {
+  BROWSER_IMAGE_LINE_OP, BROWSER_IMAGE_LINE_SLUG, type ImageLineRequest,
+  imageLineModelInput, prepareImageLine, readImageLineObservations, readImageLineRequest,
+} from './browser-image-line.js';
 import type { BrowserFileKept, BrowserFiles } from './browser-files.js';
 import type { PublicFileFetch } from '../http-toolkit/http-actions.js';
 import { PDF_NOT_KEPT_NOTE, pdfKeptNote } from './pdf-tab-notes.js';
@@ -180,30 +236,42 @@ import type {
   DispatchOutcome,
   DispatchRequest,
 } from './dispatcher.js';
-import { controlsSaid, findControl, OUTLINE_WITH_READ_HINTS, outlineForPreview, PAGE_COVER_NOTE_START, PAGE_OUTLINE_LINE_CHARS, PAGE_PART_MAX_CHARS, pageCoveredByAd,
-  pageReads as processPageReads, scopedSelectedText,
+import { controlsSaid, findControl, OUTLINE_CONTROLLED_REGIONS, OUTLINE_WITH_READ_HINTS, outlineForPreview, PAGE_COVER_NOTE_START, PAGE_OUTLINE_LINE_CHARS, PAGE_PART_MAX_CHARS, pageCoveredByAd,
+  pageReads as processPageReads, parseInspectHtml, scopedSelectedText,
   type ControlPosition, type OutlineControl,
   type OutlineLine, type OutlinePart, type PageChanges, type PageForm, type PageReadStore, type PageReadSnapshot } from './page-outline.js';
 import { browserFlows as processBrowserFlows, type BrowserFlowRecorder, type BrowserFlowStepKind } from './browser-flow-record.js';
+import { browserPlanOrderedRows, browserPrimaryPlanReceipt, browserRetainedPlanReceipts, browserTablePlanReceipt,
+  type BrowserPlanDataReceipt } from './browser-plan-receipts.js';
 import { browserBatchAdmissions as processBatchAdmissions, type BrowserBatchAdmissions } from './browser-batch-admission.js';
 import { browserSecrets as processBrowserSecrets, type BrowserSecretSource } from './browser-secrets.js';
 import { browserTrials as processBrowserTrials, type BrowserTrials } from './browser-trials.js';
 import type { BrowserTrialPrompt } from '@recued/contracts';
 import { browserCollectHint, browserCollectionFacts, collectBrowserPages } from './browser-collect.js';
+import { BROWSER_CHOICE_TABLE_TIMEOUT_MS, readBrowserChoiceTable } from './browser-choice-table.js';
+import { browserTableColumns } from './browser-table-columns.js';
 import { withBrowserReadContinuation } from './browser-read-continuation.js';
 import { withBrowserReadState } from './browser-read-state.js';
 import { browserControlRecovery } from './browser-control-recovery.js';
-import { browserDataStore as processBrowserData, browserDataScope, browserDataError, BROWSER_DATA_LIMITS,
-  type BrowserDataStore, type BrowserDataSource } from './browser-data-store.js';
-import { browserDataResult, describeBrowserData, runBrowserDataPipeline, validateBrowserDataStep, browserDataValidationSchema } from './browser-data-pipeline.js';
+import { browserDataStore as processBrowserData, browserDataAccess, browserDataScope, browserDataError, BROWSER_DATA_LIMITS,
+  browserDataDocumentsAtAddress, browserDataRows, browserLinkedRead, isBrowserDataDocumentAddress,
+  type BrowserDataAccess, type BrowserDataStore, type BrowserDataSource, type BrowserTableRowLinks } from './browser-data-store.js';
+import { browserDataResult, checkBrowserDataRetry, describeBrowserData, runBrowserDataPipeline, validateBrowserDataStep, browserDataValidationSchema,
+  type BrowserBatchComputation } from './browser-data-pipeline.js';
+import { browserDataSourceRepair, browserPreparedTextField } from './browser-data-diagnostics.js';
+import { bindBrowserBatchData, browserBatchBindings, browserBatchDataRef, planBrowserBatchData, rememberBrowserBatchData,
+  rememberBrowserBatchOperation, unreturnedBrowserFieldMessage } from './browser-data-batch.js';
+import { browserRowsForClassification, classifyBrowserRows, type BrowserRowClassifier } from './browser-data-classification.js';
 import { browserContinuationsFor } from './browser-continuations.js';
 import { browserCollectionIssue } from './browser-collection-issue.js';
 import { browserDataHint } from './browser-data-hints.js';
+import { readBrowserSitemap } from './browser-sitemap.js';
 import { browserRetainedData } from './browser-retained-data.js';
 import { limitBrowserFailureDetails } from './browser-failure-budget.js';
 import { completedBrowserFiles } from '@recued/contracts';
 import { browserEntryView, type BrowserReadRange } from './browser-entry-view.js';
 import { browserRouting, browserBridgeId, browserCallRouting, browserPageOwner, browserTabKey } from './browser-routing.js';
+import { bindBrowserFrame, parseBrowserFramePath } from './browser-frame-path.js';
 import { browserFieldEvidence } from './browser-field-evidence.js';
 import { browserEditorTextTargets, browserInteractionTargets } from './browser-interaction-targets.js';
 import { browserControlEvidence } from './browser-control-evidence.js';
@@ -267,6 +335,7 @@ export interface CreateBridgeDomAdapterOptions {
    *  so it goes through the same budget, models, pool and PII checks. Absent, an ask step stops its
    *  batch, naming Ask a web page. */
   askModel?: Adapter;
+  prepareImageLine?: typeof prepareImageLine;
   /** D-335 slice AP — where a file a page links to is kept, among the owner's files, and (slice AQ)
    *  read from to put into a page. Absent, a download fails, saying the server keeps none. */
   files?: BrowserFiles;
@@ -278,6 +347,8 @@ export interface CreateBridgeDomAdapterOptions {
 
 /** D-335 slice AD — the kernel AI op Ask a web page asks with (`core.ai.extract`). */
 const CORE_AI_EXTRACT_SLUG = 'core-ai-extract';
+const CORE_AI_CLASSIFY_SLUG = 'core-ai-classify';
+const CORE_AI_PROMPT_SLUG = 'core-ai-prompt';
 
 const DOM_WRITE_PREFIX = 'dom.';
 const DOM_TRIGGER_MARKER = 'trigger';
@@ -345,13 +416,13 @@ const watchCommandTimeout = ({ watch, sendWatch }: { watch?: number; sendWatch?:
 
 /** The ops whose one command's answer is the step's whole output. */
 const WHOLE_ANSWER_SLUGS: ReadonlySet<string> = new Set([CORE_DOM_INSPECT_SLUG, CORE_DOM_TABS_SLUG, CORE_DOM_OPEN_SLUG,
-  CORE_DOM_WAIT_SLUG, CORE_DOM_TABLE_SLUG, CORE_DOM_SCREENSHOT_SLUG, CORE_DOM_SCROLL_SLUG, CORE_DOM_DOWNLOAD_SLUG]);
+  CORE_DOM_WAIT_SLUG, CORE_DOM_TABLE_SLUG, CORE_DOM_SCREENSHOT_SLUG, BROWSER_IMAGE_LINE_SLUG, CORE_DOM_SCROLL_SLUG, CORE_DOM_DOWNLOAD_SLUG]);
 const WHOLE_ANSWER_ACTIONS: ReadonlySet<BridgeAction> = new Set(['inspect', 'list_tabs', 'open_tab',
-  'wait_for_element', 'read_table', 'screenshot_page', 'scroll', 'download_file']);
+  'wait_for_element', 'read_table', 'screenshot_page', 'capture_video_frame', 'capture_video_frame_ocr', 'scroll', 'download_file']);
 /** The actions that change nothing on a page: a lost answer is a failed read. Slice U: a scroll moves
  *  what shows, as a person scrolling does, and changes nothing there. */
 const READ_ACTIONS: ReadonlySet<BridgeAction> = new Set(['read_dom', 'inspect', 'reread', 'describe', 'list_tabs',
-  'wait_for_element', 'read_table', 'screenshot_page', 'scroll',
+  'wait_for_element', 'wait_for_playback', 'read_table', 'screenshot_page', 'capture_video_frame', 'capture_video_frame_ocr', 'scroll',
   // Slice X — pointing at an element changes nothing on the page a person could not undo by moving away.
   'hover',
   // Slice AP — fetching a file the page links to changes nothing there.
@@ -374,6 +445,7 @@ const coreDomElement = (
     : slug === CORE_DOM_CLICK_SLUG ? 'core.dom.click'
       : slug === CORE_DOM_TABLE_SLUG ? 'core.dom.table'
         : slug === CORE_DOM_SCREENSHOT_SLUG ? 'core.dom.screenshot'
+          : slug === BROWSER_IMAGE_LINE_SLUG ? BROWSER_IMAGE_LINE_OP
           : slug === CORE_DOM_SCROLL_SLUG ? 'core.dom.scroll'
             : slug === CORE_DOM_DOWNLOAD_SLUG ? 'core.dom.download' : 'core.dom.write';
   const optional = (key: string): string | undefined => {
@@ -457,8 +529,16 @@ const screenOf = (input: Record<string, unknown>, slug: string): number | undefi
 const buildWholeAnswerCall = (
   slug: string,
   input: Record<string, unknown>,
-): { target: string; action: BridgeAction; args: Record<string, string | number>; label: string; timeout_ms?: number } => {
+): { target: string; action: BridgeAction; args: Record<string, unknown>; label: string; timeout_ms?: number } => {
   const target = reqDomArg(input, 'target', slug);
+  if (slug === BROWSER_IMAGE_LINE_SLUG) {
+    const { element, label } = coreDomElement(input, slug);
+    if (!element.page || pageAddressOf(input)) {
+      throw new IngredientError('DOM_SELECTOR_MISSING', `${BROWSER_IMAGE_LINE_OP}: pass the observed page handle.`, { slug });
+    }
+    const screen = screenOf(input, slug);
+    return { target, action: 'screenshot_page', args: { ...element, format: 'png', ...(screen === undefined ? {} : { screen }) }, label };
+  }
   if (slug === CORE_DOM_TABS_SLUG) return { target, action: 'list_tabs', args: {}, label: 'the open tabs' };
   if (slug === CORE_DOM_WAIT_SLUG) return buildWaitCall(target, input);
   if (slug === CORE_DOM_TABLE_SLUG || slug === CORE_DOM_SCREENSHOT_SLUG) {
@@ -468,8 +548,32 @@ const buildWholeAnswerCall = (
         + 'pass the page handle that listing the tabs or opening a page answered', { slug });
     }
     const screen = slug === CORE_DOM_SCREENSHOT_SLUG ? screenOf(input, slug) : undefined;
+    const rawCrop = slug === CORE_DOM_SCREENSHOT_SLUG ? input.crop : undefined;
+    const crop = readBrowserScreenshotCrop(rawCrop);
+    const emptyCrop = rawCrop !== null && typeof rawCrop === 'object' && !Array.isArray(rawCrop) && Object.keys(rawCrop).length === 0;
+    if (rawCrop != null && !emptyCrop && !crop) {
+      throw new IngredientError('DOM_SELECTOR_MISSING',
+        'The screenshot crop needs fractional x, y, width, and height within the captured area.', { slug });
+    }
+    const capture = slug === CORE_DOM_SCREENSHOT_SLUG ? input.capture : undefined;
+    if (capture === 'element' && !element.ref && !element.selector) {
+      throw new IngredientError('DOM_SELECTOR_MISSING', 'core.dom.screenshot: an element capture needs one observed ref or selector.', { slug });
+    }
+    if (capture != null && capture !== '' && capture !== 'page' && capture !== 'element') {
+      const current = capture === 'current_video_frame_ocr';
+      const ocr = capture === 'video_frame_ocr' || current;
+      if ((!ocr && capture !== 'video_frame') || screen !== undefined || (!element.ref && !element.selector)) {
+        throw new IngredientError('DOM_SELECTOR_MISSING',
+          'core.dom.screenshot: a decoded frame needs one observed video ref or selector and screen 0.', { slug });
+      }
+      if (crop) throw new IngredientError('DOM_SELECTOR_MISSING', 'Screenshot crops apply to rendered page captures.', { slug });
+      if (current && input.filename != null && input.filename !== '') throw new IngredientError('DOM_SELECTOR_MISSING',
+        'A current frame OCR capture is kept for this recipe run. Omit the filename.', { slug });
+      return { target, action: ocr ? 'capture_video_frame_ocr' : 'capture_video_frame',
+        args: { ...element, ...(current ? { format: 'png', current_frame: true } : {}) }, label };
+    }
     return { target, action: slug === CORE_DOM_TABLE_SLUG ? 'read_table' : 'screenshot_page',
-      args: { ...element, ...(screen !== undefined ? { screen } : {}) }, label };
+      args: { ...element, ...(screen !== undefined ? { screen } : {}), ...(crop ? { crop } : {}) }, label };
   }
   // D-335 slice AP — the file a link names (its `href` or `src`), or its address, fetched through the page.
   if (slug === CORE_DOM_DOWNLOAD_SLUG) {
@@ -524,11 +628,25 @@ const buildWholeAnswerCall = (
       throw new IngredientError('DOM_PAGE_NOT_MATCHING', `core.dom.open: ${address.href} is not on ${target}`,
         { slug, url, target });
     }
-    return { target, action: 'open_tab', args: { url: address.href }, label: address.href };
+    const landingOrigin = readBridgeLandingOrigin(input.landing_origin);
+    if (input.landing_origin != null && landingOrigin === undefined) {
+      throw new IngredientError('DOM_PAGE_NOT_MATCHING',
+        'core.dom.open: landing_origin must be an exact HTTP or HTTPS origin', { slug });
+    }
+    return { target, action: 'open_tab', args: { url: address.href,
+      ...(landingOrigin !== undefined ? { landing_origin: landingOrigin } : {}) }, label: address.href };
   }
   const { element, label } = coreDomElement(input, CORE_DOM_INSPECT_SLUG);
+  if (input.form === 'transcript') {
+    const from = typeof input.from === 'number' ? input.from : 0;
+    const chars = typeof input.chars === 'number' && input.chars > 0 ? input.chars : 6_000;
+    return { target, action: 'inspect', args: { ...element, data_format: 'transcript',
+      transcript_from: from, max_chars: chars }, label };
+  }
   return { target, action: 'inspect', args: { ...element,
-    ...(input.form === 'outline' || input.form === 'text' ? PAGE_OUTLINE_READ : PAGE_HTML_READ) }, label };
+    ...(input.frame_path != null ? { bind_frames: true, ...PAGE_OUTLINE_READ }
+      : input.data_format === 'form_data' ? { data_format: 'form_data', ...PAGE_HTML_READ }
+      : input.form === 'outline' || input.form === 'text' ? PAGE_OUTLINE_READ : PAGE_HTML_READ) }, label };
 };
 
 /** D-335 slice P — how much the server asks the Bridge to read. HTML goes to a model as it is, so
@@ -709,11 +827,16 @@ export const describeBridgeDomCall = (
   if (WHOLE_ANSWER_SLUGS.has(resolved.slug)) {
     const { target, action, args, label, timeout_ms } = buildWholeAnswerCall(resolved.slug, resolved.input);
     const entry: DomEntry = { selector: label, marker: action, index: 1, action };
+    const origins = typeof args.landing_origin === 'string' ? [target, args.landing_origin + '/*'] : [target];
     return {
-      ingredient: buildIngredientRef(manifest, [target]),
+      ingredient: buildIngredientRef(manifest, origins),
       callInput: { __core_dom_target: target, ...args },
       entries: [{ entry, action, args: args as Record<string, unknown>,
-        expects_output_keys: expectsKeysForAction(action), ...(timeout_ms !== undefined ? { timeout_ms } : {}) }],
+        expects_output_keys: action === 'inspect' && args.data_format === 'form_data' ? [...BRIDGE_FORM_DATA_OUTPUT_KEYS]
+          : action === 'inspect' && args.data_format === 'transcript' ? [...BRIDGE_TRANSCRIPT_OUTPUT_KEYS]
+            : action === 'capture_video_frame_ocr' && args.current_frame === true
+              ? [...expectsKeysForAction(action), 'current_frame', 'playback_state']
+              : expectsKeysForAction(action), ...(timeout_ms !== undefined ? { timeout_ms } : {}) }],
     };
   }
   let domain_allowlist: string[];
@@ -802,19 +925,41 @@ export const createBridgeDomAdapter = (
   const pageReadStore = options.pageReads ?? processPageReads;
   const dataStore = options.data ?? processBrowserData;
   const dataOwner = randomUUID();
-  const dataScope = (call: ResolvedCall) => browserDataScope(call, dataOwner);
+  const dataScope = (call: ResolvedCall) => browserDataAccess(call, dataOwner);
   const continuations = browserContinuationsFor(options.getDispatcher);
   const continuationScope = (call: ResolvedCall) => {
     const source = call.stepMeta?.execution_source;
-    return JSON.stringify({ owner: dataScope(call),
+    return JSON.stringify({ owner: browserDataScope(call, dataOwner),
       turn: source?.channel === 'chat' ? source.turn_id ?? call.stepMeta?.run_id ?? dataOwner : undefined });
   };
-  const retain = (call: ResolvedCall, answer: Record<string, unknown>, value: unknown, source: BrowserDataSource, requestedSection?: string): Record<string, unknown> => {
+  const rememberTableRead = (call: ResolvedCall, answer: unknown) => {
+    if (!answer || typeof answer !== 'object' || Array.isArray(answer)) return;
+    const { page, url, read_state: state, extraction_targets: targets } = answer as Record<string, unknown>;
+    if (typeof page !== 'string' || typeof url !== 'string' || !isBrowserReadState(state)
+      || state.source !== 'bridge_read' || state.scope.kind !== 'page') return;
+    const tables = state.settled === true && state.loading === false && isBrowserExtractionTargets(targets)
+      && targets.scope === 'page' && targets.source_complete && targets.tables_complete ? targets.tables : [];
+    const table = tables.length === 1 ? tables[0] : undefined;
+    const named = new Map<string, readonly string[]>();
+    for (const { step, columns, columns_complete } of tables) {
+      if (step?.selector && columns_complete && columns && tables.filter(entry => entry.step?.selector === step.selector).length === 1) {
+        named.set(step.selector, columns);
+      }
+    }
+    continuations.recordTableRead(continuationScope(call), page, url, table?.columns_complete
+      && table.step && table.step.ref === undefined ? table.columns : undefined, named);
+  };
+  const retain = (call: ResolvedCall, answer: Record<string, unknown>, value: unknown, source: BrowserDataSource,
+    view?: { requestedSection?: string; visibleRanges?: readonly BrowserReadRange[];
+      tableColumns?: readonly string[]; tableRowLinks?: BrowserTableRowLinks }): Record<string, unknown> => {
     try {
-      const saved = dataStore.keep(dataScope(call), value, [source]);
-      return { ...answer, data_ref: saved.descriptor.data_ref, data_fields: saved.descriptor.fields,
+      const saved = dataStore.keep(dataScope(call), value, [source], [], view?.tableColumns, undefined,
+        view?.tableRowLinks ? { tableRowLinks: view.tableRowLinks } : undefined);
+      const linked_read = browserLinkedRead(saved);
+      return { ...answer, data_ref: saved.descriptor.data_ref, ...(linked_read ? { linked_read } : {}), data_fields: saved.descriptor.fields,
         data_source_complete: saved.descriptor.source_complete, data_hint: browserDataHint(saved,
-          requestedSection ?? (source.kind === 'read' && typeof call.input.find === 'string' ? call.input.find : undefined)) };
+          view?.requestedSection ?? (source.kind === 'read' && typeof call.input.find === 'string' ? call.input.find : undefined),
+          view?.visibleRanges) };
     } catch (error) {
       // Legacy reads still return their existing bounded evidence if retaining
       // the complete snapshot is too large. A later data step fails explicitly.
@@ -841,11 +986,12 @@ export const createBridgeDomAdapter = (
     // while the batch still charges the whole view to its shared read budget.
     const visible = view ? { entry_view: view, ...out } : out;
     const requestedSection = readScope?.kind === 'section' ? readScope.find : undefined;
-    const retained = retain(call, { ...visible, data_format: 'lines', data_scope: scoped ? 'captured_element' : 'captured_page' }, source.lines, lineage, requestedSection);
+    const retained = retain(call, { ...visible, data_format: 'lines', data_scope: scoped ? 'captured_element' : 'captured_page' },
+      source.lines, lineage, { requestedSection, visibleRanges: ranges });
     if (!source.entries || source.entries.rows.length < 3 && format !== 'entries') return format === 'lines' ? retained
       : { ...visible, data_format: 'entries', data_unavailable: 'This read has no retained entry representation; capture declared fields with collect.' };
     const entries = retain(call, { data_scope: scoped ? 'captured_element_entries' : 'captured_entries', entries_complete: source.entries.complete }, source.entries.rows,
-      { ...lineage, complete: lineage.complete && source.entries.complete, coverage: { ...(scoped ? { scope: readScope } : {}), representation: 'entries', entries_complete: source.entries.complete } }, requestedSection);
+      { ...lineage, complete: lineage.complete && source.entries.complete, coverage: { ...(scoped ? { scope: readScope } : {}), representation: 'entries', entries_complete: source.entries.complete } }, { requestedSection });
     return format === 'entries' ? { ...visible, ...entries, data_format: 'entries',
       ...(out.loading_recovery && typeof out.loading_recovery === 'object' ? { loading_recovery: {
         ...out.loading_recovery, ...(Array.isArray((out.loading_recovery as Record<string, unknown>).steps)
@@ -857,34 +1003,107 @@ export const createBridgeDomAdapter = (
       data_ref: retained.data_ref, data_fields: retained.data_fields, data_source_complete: retained.data_source_complete } }
       : { ...retained, entry_data: entries };
   };
-  const retainTable = (call: ResolvedCall, answer: unknown): Record<string, unknown> => {
+  const retainTable = (call: ResolvedCall, answer: unknown, maxChars = PAGE_PART_MAX_CHARS, linkColumn?: string): Record<string, unknown> => {
     if (!answer || typeof answer !== 'object' || Array.isArray(answer)) throw browserDataError('table capture returned no object');
     const out = answer as Record<string, unknown>;
     const labels = out.columns, cells = out.rows;
     if (!Array.isArray(labels) || !labels.every((column: unknown) => typeof column === 'string') || !Array.isArray(cells)
       || cells.some((row: unknown) => !Array.isArray(row) || row.length !== labels.length || row.some((cell: unknown) => typeof cell !== 'string'))
       || typeof out.page !== 'string' || typeof out.url !== 'string') throw browserDataError('table capture returned invalid columns, rows or source');
-    const usable = (label: string) => label.length > 0 && label.length <= 160 && !['__proto__', 'constructor', 'prototype'].includes(label);
-    const reserved = new Set((labels as string[]).filter(usable));
-    const used = new Set<string>();
-    const columns = (labels as string[]).map((label, i) => {
-      const base = usable(label) ? label : `column_${i + 1}`;
-      let field = base, suffix = 2;
-      while (used.has(field) || field !== label && reserved.has(field)) {
-        const end = `_${suffix++}`;
-        field = base.slice(0, 160 - end.length).replace(/[\uD800-\uDBFF]$/u, '') + end;
-      }
-      used.add(field); return { field, label };
-    });
-    const rows = (cells as string[][]).map(row => Object.fromEntries(columns.map((column, i) => [column.field, row[i]])));
-    return retain(call, { ...out, data_columns: columns }, rows, { kind: 'table', page: out.page, url: out.url,
+    const columns = browserTableColumns(labels);
+    const grid = cells as string[][];
+    const { cell_links, cell_link_urls, cell_link_url_column, ...table } = out;
+    const urls = isBridgeTableCellUrls(cell_link_urls, grid.length, labels.length) ? cell_link_urls : [];
+    const requestedColumn = linkColumn === undefined ? undefined : columns.findIndex(column => column.field === linkColumn);
+    if (requestedColumn === -1) throw browserDataError('table link_column did not match a current data_columns field');
+    const addresses = new Map(urls.filter(entry => entry.column - 1 === requestedColumn).map(entry => [entry.row, entry.url]));
+    const field = linkColumn === undefined ? undefined : browserTableColumns([...labels, 'link_url']).at(-1)!.field;
+    const rows = grid.map((row, index) => ({
+      ...Object.fromEntries(columns.map((column, i) => [column.field, row[i]])),
+      ...(field === undefined ? {} : { [field]: addresses.get(index + 1) ?? null }),
+    }));
+    const gridCells = out.grid_cells === 'aria' || out.grid_cells === 'scroll_offsets' || out.grid_cells === 'text' ? out.grid_cells : undefined;
+    const directions = Array.isArray(out.grid_scroll) ? out.grid_scroll.filter((direction: unknown) =>
+      typeof direction === 'string' && ['left', 'right', 'up', 'down'].includes(direction)).slice(0, 4) : undefined;
+    const missingLinks = grid.length - addresses.size;
+    const linkField = field === undefined ? undefined : { column: linkColumn, field, missing_rows: missingLinks };
+    const fields = columns.map(column => column.field);
+    const tableRowLinks = requestedColumn === undefined && isBridgeTableCellUrlColumn(cell_link_url_column, urls, grid.length)
+      ? { field: fields[cell_link_url_column - 1]!, fields, addresses: urls.map(entry => entry.url) } : undefined;
+    let captured = retain(call, { ...table, data_columns: columns, ...(linkField ? { link_field: linkField } : {}) },
+    rows, { kind: 'table', page: out.page, url: out.url,
       title: typeof out.title === 'string' ? out.title : '', truncated: out.truncated === true, loading: out.loading === true,
-      complete: out.truncated === false && out.loading !== true });
+      // Missing addresses leave null cells. The selected-row address check
+      // still applies when a caller opens destinations from the table.
+      complete: !gridCells && out.truncated === false && out.loading !== true,
+      ...(gridCells || linkField && missingLinks ? { coverage: {
+        ...(gridCells ? { grid_cells: gridCells, ...(directions ? { grid_scroll: directions } : {}) } : {}),
+        ...(linkField && missingLinks ? { link_field: linkField } : {}),
+      } } : {}) },
+    { tableColumns: [...fields, ...(field === undefined ? [] : [field])], tableRowLinks });
+    // Keep explicit header associations within the budget when index labels
+    // add a second structured view of the cells.
+    const declared = isBridgeTableCellHeaders(out.cell_headers, cells.length, labels.length)
+      ? out.cell_headers.map(({ row, column, headers }) => ({ headers, value: grid[row - 1]![column - 1]! }))
+      : undefined;
+    const positions = isBridgeTablePositions(out.positions, cells.length, labels.length) ? out.positions : undefined;
+    const rowTexts = positions?.row_index_texts, columnTexts = positions?.column_index_texts;
+    const indexedCells: Array<{ row: number; column: number; row_index_text?: string; column_index_text?: string; text: string }> = [];
+    if (rowTexts || columnTexts) {
+      let room = maxChars - readSize({ ...captured, ...(declared ? { declared_cells: declared } : {}), indexed_cells: [] });
+      indexed: for (const [row, values] of grid.entries()) {
+        for (const [column, text] of values.entries()) {
+          const rowText = rowTexts?.[row], columnText = columnTexts?.[column];
+          if (!rowText && !columnText) continue;
+          const entry = { row: row + 1, column: column + 1,
+            ...(rowText ? { row_index_text: rowText } : {}), ...(columnText ? { column_index_text: columnText } : {}), text };
+          room -= JSON.stringify(entry).length + 1;
+          if (room < 0) { indexedCells.length = 0; break indexed; }
+          indexedCells.push(entry);
+        }
+      }
+    }
+    if (declared || indexedCells.length) {
+      const projected: Record<string, unknown> = {
+        ...(declared ? { declared_cells: declared } : {}),
+        ...(indexedCells.length ? { indexed_cells: indexedCells } : {}),
+        ...captured,
+      };
+      const hint = captured.data_hint;
+      if (hint && typeof hint === 'object' && 'select_step' in hint) {
+        const { select_step: _selectStep, ...dataHint } = hint;
+        projected.data_hint = dataHint;
+      }
+      // An extra view must not cause an otherwise visible table to be omitted.
+      if (readSize(projected) <= maxChars) captured = projected;
+    }
+    if (isBridgeTableCellLinks(cell_links, grid.length, labels.length)) {
+      const linked = { ...captured, cell_links,
+        cell_link_note: 'Use the ref on table.page to click the chosen row’s link. Row and column numbers start at 1 in rows.' };
+      if (readSize(linked) <= maxChars) {
+        captured = linked;
+        const column = cell_links[0]?.column;
+        const path = [0, column === undefined ? undefined : columns[column - 1]?.field];
+        if (captured.data_source_complete === true && isBrowserActValuePath(path)
+          && cell_links.every(link => link.column === column && link.label === grid[link.row - 1]?.[link.column - 1])) {
+          const computed = { ...linked, cell_link_note: 'Refs use displayed rows (1-based). For a click with value_from:"$ranked" and role:"link", '
+            + 'use value_path:' + JSON.stringify(path.slice(1)) + ' for the single row from min_by or max_by. '
+            + 'For sort use value_path:' + JSON.stringify(path) + ' for the first ranked row.' };
+          if (readSize(computed) <= maxChars) captured = computed;
+        }
+      }
+    }
+    if (urls.length) {
+      const paired = { ...captured, cell_link_urls: urls,
+        link_url_note: 'Match addresses to displayed row and column numbers (1-based). After filtering, batch the required detail pages as read steps with url. Verify the details before choosing a row.' };
+      if (readSize(paired) <= maxChars) captured = paired;
+    }
+    return captured;
   };
   const flows = options.browserFlows ?? processBrowserFlows;
   /** D-402 slice B2 — a read's dispatch, with each cleaned HTML the Bridge answers kept in the run's
    *  plan, so a selector can be worked out from it once the page has moved on. */
-  const readsKept = (dispatch: (call: ResolvedCall) => Promise<unknown>, under: ResolvedCall) =>
+  const readsKept = (dispatch: (call: ResolvedCall) => Promise<unknown>, under: ResolvedCall, position?: number) =>
     async (call: ResolvedCall): Promise<unknown> => {
       const out = await dispatch(call);
       const run_id = under.stepMeta?.run_id;
@@ -893,12 +1112,42 @@ export const createBridgeDomAdapter = (
         if (typeof read.html === 'string' && typeof read.url === 'string') {
           const page = typeof read.page === 'string' && read.page !== '' ? read.page
             : typeof call.input.page === 'string' ? call.input.page : undefined;
-          flows.recordRead(run_id, { ...(page !== undefined ? { page } : {}), url: read.url, html: read.html });
+          flows.recordRead(run_id, { ...(page !== undefined ? { page } : {}), url: read.url, html: read.html,
+            ...(typeof read.truncated === 'boolean' ? { truncated: read.truncated } : {}),
+            ...(position !== undefined ? { position } : {}) });
         }
       }
       return out;
     };
   const admissions = options.batchAdmissions ?? processBatchAdmissions;
+  const observeImageLine = async (resolved: ResolvedCall, request: ImageLineRequest, args: Record<string, unknown>,
+    outputs: Record<string, unknown> | undefined, assertHandoff: () => void): Promise<Record<string, unknown>> => {
+    const { page, url, title, screen, screens } = outputs ?? {};
+    if (typeof page !== 'string' || typeof url !== 'string'
+      || (page !== args.page && browserPageOwner(page)?.page !== args.page)
+      || (args.screen !== undefined && screen !== args.screen)) {
+      throw new IngredientError('INGREDIENT_ADAPTER_ALL_FAILED', 'The screenshot did not confirm the requested document and screen.');
+    }
+    const signal = currentRunAbortContext()?.signal;
+    assertHandoff();
+    const picture = screenshotPicture(outputs, resolved.slug);
+    const prepared = await (options.prepareImageLine ?? prepareImageLine)(picture, request.find, signal);
+    const source = { page, url, title, width: picture.width, height: picture.height, find: request.find,
+      capture_sha256: prepared.capture_sha256,
+      ...(typeof screen === 'number' && typeof screens === 'number' ? { screen, screens } : {}) };
+    if (prepared.status !== 'located') return { ...source, status: prepared.status, matches: prepared.count };
+    const manifest = options.manifests.get(CORE_AI_PROMPT_SLUG);
+    if (!manifest || !options.askModel) {
+      throw new IngredientError('ROLE_RESTRICTION', 'This server needs a configured vision model to read the image line.');
+    }
+    assertHandoff();
+    signal?.throwIfAborted();
+    const answer = await options.askModel({ slug: CORE_AI_PROMPT_SLUG, risk_tier: 'read', output: manifest.output,
+      input: imageLineModelInput(request, prepared.png), ...(resolved.stepMeta ? { stepMeta: resolved.stepMeta } : {}) });
+    const parts = readImageLineObservations(request, answer);
+    if (!parts) throw new IngredientError('AI_OUTPUT_INVALID', 'The vision model returned incomplete or invalid image observations.');
+    return { ...source, status: 'observed', region: prepared.region, crop_sha256: prepared.crop_sha256, parts };
+  };
   // D-335 slice Q — the re-reads in progress, by page.
   const rereads: Rereads = new Map();
   /** A call's commands, one per entry, through the Bridge, and the step's output from their
@@ -907,7 +1156,13 @@ export const createBridgeDomAdapter = (
   const dispatchThrough = (manifest: IngredientManifest, dispatcher: BridgeDispatcher, assertHandoff: () => void,
     sendAs?: BridgeAction, timeoutCap?: number, poll = false) =>
     async (resolved: ResolvedCall): Promise<unknown> => {
+      const imageLine = resolved.slug === BROWSER_IMAGE_LINE_SLUG ? readImageLineRequest(resolved.input) : undefined;
+      if (resolved.slug === BROWSER_IMAGE_LINE_SLUG && imageLine === undefined) {
+        throw new IngredientError('DOM_SELECTOR_MISSING', 'Give a visible line label and one to six distinct visual parts.');
+      }
       const { ingredient, callInput, entries } = describeBridgeDomCall(manifest, resolved);
+      const screenshot = resolved.slug === CORE_DOM_SCREENSHOT_SLUG && resolved.input.filename != null
+        ? screenshotFileRequest(resolved.input.filename, options.files, resolved.slug) : undefined;
       // D-335 slice N — which suggestion a pick clicks is known only once they show: a run reviewed
       // before it starts cannot hold it, as it cannot hold a sequence.
       if (currentPreapprovalIo() && entries.some(({ action }) => action === 'pick')) throw pickNotReviewable();
@@ -927,7 +1182,8 @@ export const createBridgeDomAdapter = (
           step_id,
           slug: resolved.slug,
           entry,
-          input: { ...callInput, ...(resolved.input.bridge_id ? { bridge_id: resolved.input.bridge_id } : {}),
+          input: { ...callInput, ...(screenshot ? { filename: screenshot.filename } : {}),
+            ...(resolved.input.bridge_id ? { bridge_id: resolved.input.bridge_id } : {}),
             ...(currentPreapprovalIo() ? { __reviewed_invocation_path: resolved.stepMeta?.invocation_path } : {}) },
           turn: resolved.stepMeta?.iteration_indices,
         });
@@ -946,7 +1202,7 @@ export const createBridgeDomAdapter = (
           step_id,
           ingredient,
           action: sendAs ?? action,
-          args,
+          args: screenshot?.mime_type === 'image/png' ? { ...args, format: 'png' } : args,
           expects_output_keys: capturesDownload ? [...expects_output_keys, BRIDGE_GENERATED_DOWNLOAD_KEY, BRIDGE_GENERATED_DOWNLOADS_KEY] : expects_output_keys,
           idempotency_key,
           // A wait carries its own budget, longer than the wait.
@@ -968,9 +1224,29 @@ export const createBridgeDomAdapter = (
         continuations.observe(continuationScope(resolved), outputs, action === 'open_tab' ? resolved.input.address : undefined,
           ['inspect', 'reread', 'read_dom', 'read_element', 'read_table'].includes(action));
         // D-335 slice H — the picture is kept here and the output refers to it.
-        if (action === 'screenshot_page') {
-          outputs = keepScreenshot(outputs, options.images ?? browserImages, resolved.slug,
-            typeof args.screen === 'number' ? args.screen : undefined);
+        if (imageLine) {
+          outputs = await observeImageLine(resolved, imageLine, args, outputs, assertHandoff);
+        } else if (action === 'capture_video_frame_ocr' && args.current_frame === true) {
+          assertHandoff();
+          currentRunAbortContext()?.signal?.throwIfAborted();
+          const { page, url, current_frame, playback_state } = outputs ?? {};
+          if (current_frame !== true || typeof page !== 'string' || typeof url !== 'string'
+            || (page !== args.page && browserPageOwner(page)?.page !== args.page)
+            || (playback_state !== 'playing' && playback_state !== 'paused'
+              && playback_state !== 'buffering' && playback_state !== 'ended')) {
+            throw new IngredientError('INGREDIENT_ADAPTER_ALL_FAILED', 'The Bridge did not confirm the current video frame.');
+          }
+          outputs = { page, url, playback_state, frame: keepPreparedVideoFrame(outputs, recipe_run_id, resolved.slug) };
+        } else if (action === 'screenshot_page' || action === 'capture_video_frame' || action === 'capture_video_frame_ocr') {
+          if (screenshot) {
+            assertHandoff();
+            currentRunAbortContext()?.signal?.throwIfAborted();
+          }
+          outputs = await keepScreenshot(outputs, options.images ?? browserImages, resolved.slug,
+            typeof args.screen === 'number' ? args.screen : undefined, screenshot && {
+              ...screenshot, run_id: recipe_run_id,
+              step_id: [step_id, ...(resolved.stepMeta?.iteration_indices ?? [])].join(':'),
+            }, action, readBrowserScreenshotCrop(args.crop));
         }
         // D-335 slice AP — the file is kept among the owner's files, and the output refers to it.
         if (action === 'download_file') {
@@ -1118,9 +1394,12 @@ export const createBridgeDomAdapter = (
     assertHandoff();
     const owner = browserPageOwner(resolved.input.page);
     const chosen = browserCallRouting(resolved.slug, resolved.input).bridge_id;
-    if (owner && chosen && owner.bridge_id !== chosen)
-      throw new IngredientError('DOM_PAGE_NOT_MATCHING', 'bridge_id conflicts with the browser that owns this page.', { executed: false });
     const connected = options.getDispatcher();
+    if (owner && chosen && owner.bridge_id !== chosen) {
+      const paired = connected?.listBrowsers?.().find(browser => browser.bridge_id === owner.bridge_id);
+      if (paired?.browser_id !== chosen)
+        throw new IngredientError('DOM_PAGE_NOT_MATCHING', 'bridge_id conflicts with the browser that owns this page.', { executed: false });
+    }
     const parsedLocal = resolved.slug === CORE_DOM_ACT_SLUG ? parseBrowserActSteps(resolved.input.steps) : undefined;
     const dataOnly = parsedLocal?.ok && parsedLocal.steps.every(step => step.do === 'data');
     if (!connected && !dataOnly) {
@@ -1156,14 +1435,18 @@ export const createBridgeDomAdapter = (
     // it goes, opening only the tabs its admission covers.
     if (resolved.slug === CORE_DOM_ACT_SLUG) {
       const address = pageAddressOf(resolved.input);
-      const first = Array.isArray(resolved.input.steps) ? resolved.input.steps[0] as Record<string, unknown> | undefined : undefined;
+      const first = parsedLocal?.ok ? parsedLocal.steps.find(step => step.do !== 'data') : undefined;
       const binding = !dataOnly && !currentPreapprovalIo() && address && first?.page === undefined && first?.url === undefined
         ? continuations.resolve(continuationScope(resolved), address, browserBridgeId(resolved.input.bridge_id)) : undefined;
-      if (binding) {
+      if (binding && address !== undefined) {
         if (binding.moved && Array.isArray(resolved.input.steps)) {
           for (const [index, step] of (resolved.input.steps as Record<string, unknown>[]).entries()) {
             if (step.page !== undefined || step.url !== undefined || ['go', 'back', 'reload', 'close'].includes(String(step.do ?? step.action ?? step.type))) break;
-            if (typeof step.ref !== 'string') continue;
+            const choiceRefs = step.do === 'table' && Array.isArray(step.choices)
+              && step.choices.some(choice => choice && typeof choice.ref === 'string');
+            const playbackRefs = Array.isArray(step.playback_players)
+              && step.playback_players.some(player => player && typeof player.ref === 'string');
+            if (typeof step.ref !== 'string' && !choiceRefs && !playbackRefs) continue;
             let read: Record<string, unknown> | undefined;
             try {
               assertHandoff();
@@ -1172,19 +1455,22 @@ export const createBridgeDomAdapter = (
             } catch { read = undefined; }
             const failure_observation = browserFailureObservation(1, binding.page, read);
             const loading = failure_observation.view?.read_state.loading;
-            throw browserFailure(new IngredientError('DOM_SELECTOR_MISSING',
-              `Document binding mismatch: this URL continues on ${binding.url}, page ${binding.page}. The request used a document ref with a URL instead of that page handle. No batch steps ran.`,
+            const recovery = browserAddressesMatch(address, binding.url)
+              ? `The address ${binding.url} now has a different document. Use page ${binding.page} with refs from its current view.`
+              : `The tab moved from ${address} to ${binding.url}. To act on ${address}, open it again and inspect it for fresh element refs. Use page ${binding.page} with refs from the current view of ${binding.url}.`;
+            throw browserFailure(new IngredientError('DOM_SELECTOR_MISSING', `Document binding mismatch. ${recovery} Zero batch steps ran.`,
               { executed: false, page: binding.page }), CORE_DOM_ACT_SLUG, { batch_progress: {
                 total_steps: resolved.input.steps.length, failed_step: 1, completed_steps: [], effects: [],
                 page_state: loading === true ? 'loading' : loading === false ? 'ready' : 'unknown', current_page: binding.page,
               }, binding_mismatch: { kind: 'document_binding_mismatch', source: 'host_navigation_lineage', executed: false,
-                requested_page: address!, page: binding.page, url: binding.url, refs_scope: 'document', ref_step: index + 1 }, failure_observation });
+                requested_page: address, page: binding.page, url: binding.url, refs_scope: 'document', ref_step: index + 1 }, failure_observation });
           }
         }
         resolved = { ...resolved, input: { ...resolved.input, page: binding.page } };
       }
+      const browserScope = continuationScope(resolved);
       return runBrowserActSteps({ resolved, dispatcher, manifest, assertHandoff, flows, dataStore, dataScope: dataScope(resolved),
-        observedUrl: page => pageReadStore.part(page, 1)?.url,
+        observedView: page => pageReadStore.part(page, 1),
         observePage: (output, action, before) => {
           // A later step can search this document before the batch returns.
           // A completed condition check can observe changes in the same document.
@@ -1192,11 +1478,17 @@ export const createBridgeDomAdapter = (
             if (before !== undefined) pageReadStore.markChanged(before);
             if (typeof output.page === 'string' && output.page !== before) pageReadStore.markChanged(output.page);
           }
-          continuations.observe(continuationScope(resolved), output, undefined,
+          continuations.observe(browserScope, output, undefined,
             ['inspect', 'reread', 'read_dom', 'read_element', 'read_table'].includes(action));
         },
-        uncertainPage: page => continuations.uncertain(continuationScope(resolved), page),
-        retainTable: answer => retainTable(resolved, answer),
+        uncertainPage: page => continuations.uncertain(browserScope, page),
+        retiredTable: (page, selector) => continuations.retiredTable(browserScope, page, selector),
+        observedTable: (page, url) => continuations.observedTable(browserScope, page, url),
+        recordJsonRowRejection: (page, url, ref, arrays, groups) =>
+          continuations.recordJsonRowRejection(browserScope, page, url, ref, arrays, groups),
+        rejectedJsonRowGroups: (page, url, ref, arrays) =>
+          continuations.rejectedJsonRowGroups(browserScope, page, url, ref, arrays),
+        retainTable: (answer, maxChars, linkColumn) => retainTable(resolved, answer, maxChars, linkColumn),
         ...(options.defaultTimeoutMs !== undefined ? { defaultTimeoutMs: options.defaultTimeoutMs } : {}),
         readPage: readForBatch(resolved),
         changesOn: async (first, now, readSince) => {
@@ -1204,7 +1496,7 @@ export const createBridgeDomAdapter = (
           return changesBetween(resolved, first, now, readSince);
         },
         mayOpen: mayOpenFor(resolved),
-        findByText: (page, text, role, n, use, position, recovery, within) => refByText(resolved, page, text, role, n, use, position, recovery, within),
+        findByText: (page, text, role, n, use, position, recovery, within, exact) => refByText(resolved, page, text, role, n, use, position, recovery, within, exact),
         controlOf: (page, ref) => pageReadStore.controlOf(page, ref),
         fillTargetCorrection,
         fillTargetBlocked,
@@ -1213,6 +1505,7 @@ export const createBridgeDomAdapter = (
         trialAsk: trialAskFor(resolved),
         readPart: readPartForBatch(resolved),
         askPage: askForBatch(resolved),
+        classifyRows: classifierForBatch(resolved),
         settledOn: settledAfterRead(resolved),
         readyOn: settledAfterRead(resolved, true),
         capturesDownloads: options.files !== undefined,
@@ -1267,13 +1560,23 @@ export const createBridgeDomAdapter = (
     const dispatchCall = dispatchThrough(manifest, dispatcher, assertHandoff);
 
     // D-335 slice X — the tabs showing one address: what Open a web page looks for before it opens one.
-    if (resolved.slug === CORE_DOM_TABS_SLUG && typeof resolved.input.address === 'string' && resolved.input.address.trim() !== '') {
-      const address = resolved.input.address.trim();
+    if (resolved.slug === CORE_DOM_TABS_SLUG && (resolved.input.previous_page !== undefined
+      || typeof resolved.input.address === 'string' && resolved.input.address.trim() !== '')) {
+      const address = typeof resolved.input.address === 'string' ? resolved.input.address.trim() : '';
       if (browserDestinationKey(address) === undefined) {
         throw new IngredientError('DOM_SELECTOR_MISSING', "core.dom.tabs: 'address' is an http or https address", { slug: resolved.slug });
       }
-      const listed = await dispatchCall(resolved) as Record<string, unknown>;
-      const tabs = matchingBrowserTabs(listed.tabs, address);
+      const previous = resolved.input.previous_page;
+      const owner = browserPageOwner(previous);
+      const bridge = browserBridgeId(resolved.input.bridge_id);
+      if (previous !== undefined && (!owner || bridge !== undefined && bridge !== owner.bridge_id)) {
+        throw new IngredientError('DOM_SELECTOR_MISSING', 'The previous page must name a document on the selected browser.', { slug: resolved.slug });
+      }
+      const listed = await dispatchCall(owner ? { ...resolved, input: { ...resolved.input, bridge_id: owner.bridge_id } } : resolved) as Record<string, unknown>;
+      const expected = new URL(address).href;
+      const tabs = matchingBrowserTabs(listed.tabs, address).filter(tab => previous === undefined
+        || typeof previous === 'string' && tab.page !== previous && browserTabKey(tab.page) === browserTabKey(previous)
+          && new URL(tab.url).href === expected);
       return { ...listed, tabs, truncated: listed.truncated === true,
         ...(tabs.length === 1 ? { matched_tab: tabs[0] } : {}),
         ...(tabs.length > 1 ? { tab_selection: browserTabSelection(address, tabs, listed.truncated === true) } : {}) };
@@ -1284,10 +1587,30 @@ export const createBridgeDomAdapter = (
     if ('browser_tab_choices' in call) return call;
     // D-335 slice O — a read as an outline, and a cut line or a search answered from it.
     if (call.slug === CORE_DOM_INSPECT_SLUG) {
+      if (call.input.frame_path != null) {
+        const path = parseBrowserFramePath(call.input.frame_path);
+        const parent = browserPageOwner(call.input.page);
+        if (!path || !parent || call.input.form === 'transcript'
+          || ['ref', 'selector', 'block', 'find', 'from', 'data_format'].some(key => call.input[key] != null && call.input[key] !== '' && call.input[key] !== 0)) {
+          throw new IngredientError('DOM_SELECTOR_MISSING', 'A frame lookup needs a parent page handle and an exact frame_path.', { slug: call.slug });
+        }
+        const fresh = await readsKept(dispatchCall, call)(call) as Record<string, unknown> | undefined;
+        assertHandoff();
+        const frame = fresh && fresh.page === call.input.page && fresh.truncated === false && typeof fresh.html === 'string'
+          ? bindBrowserFrame(fresh.html, path) : undefined;
+        const owner = browserPageOwner(frame?.page);
+        if (!frame || !owner || owner.bridge_id !== parent.bridge_id || browserTabKey(owner.page) !== browserTabKey(parent.page)
+          || owner.page === parent.page) {
+          throw new IngredientError('DOM_SELECTOR_NOT_FOUND',
+            'The frame path did not identify one readable embedded document in the current page. Inspect the parent page again.', { slug: call.slug });
+        }
+        return { ...frame, frame_path: path };
+      }
       // The owner's 3b — and a tab showing a PDF has it kept, to read with document.read.
       let scoped: PageReadSnapshot | undefined;
       const answer = await readCurrentDocument(call, current => inspectAsOutline(current, pageReadStore, readsKept(dispatchCall, current), rereads,
         source => { scoped = source; }));
+      rememberTableRead(call, answer);
       return withPdfShown(call, retainRead(call, answer, 'lines', scoped));
     }
     if (call.slug === CORE_DOM_TABLE_SLUG) return retainTable(call, await dispatchCall(call));
@@ -1299,11 +1622,13 @@ export const createBridgeDomAdapter = (
     let unfetched: string | undefined;
     if (call.slug === CORE_DOM_DOWNLOAD_SLUG) {
       const page = typeof call.input.page === 'string' && call.input.page !== '' ? call.input.page : undefined;
-      const address = typeof call.input.address === 'string' && call.input.address.trim() !== '' ? call.input.address.trim()
-        : hrefOf(page, typeof call.input.ref === 'string' ? call.input.ref : undefined);
+      const explicit = typeof call.input.address === 'string' && call.input.address.trim() !== '' ? call.input.address.trim() : undefined;
+      const address = explicit ?? hrefOf(page, typeof call.input.ref === 'string' ? call.input.ref : undefined);
+      const observed = explicit === undefined && page !== undefined && address !== undefined ? pageReadStore.part(page, 1) : undefined;
       const saved = await savedByServer(call, address, call.stepMeta?.step_id ?? CORE_DOM_DOWNLOAD_SLUG);
       if (saved !== undefined && !('unfetched' in saved)) {
-        return { ...(page !== undefined ? { page } : {}), address: saved.address, file_ref: saved.file_ref, record_id: saved.file_ref,
+        return { ...(page !== undefined ? { page } : {}), ...(observed ? { url: observed.url, title: observed.title } : {}),
+          address: saved.address, file_ref: saved.file_ref, record_id: saved.file_ref,
           filename: saved.filename, mime_type: saved.mime_type, size_bytes: saved.size_bytes, sha256: saved.sha256 };
       }
       unfetched = saved?.unfetched;
@@ -1385,13 +1710,14 @@ export const createBridgeDomAdapter = (
     }
   };
   /** D-335 slice T — the whole page a handle names, read through the Bridge as an outline reads it. */
-  const readWholePage = async (base: ResolvedCall, page: string, poll = false): Promise<Record<string, unknown> | undefined> => {
+  const readWholePage = async (base: ResolvedCall, page: string, poll = false,
+    timeoutMs?: number): Promise<Record<string, unknown> | undefined> => {
     const dispatcher = options.getDispatcher();
     const manifest = options.manifests.get(CORE_DOM_INSPECT_SLUG);
     if (!dispatcher || !manifest) return undefined;
     // As `reread`, which keeps the refs a model read before the action: a Bridge before 0.0.8 does
     // not run it, and the action answers as before, its refs intact.
-    const answer = await dispatchThrough(manifest, dispatcher, captureProviderHandoffFence(), 'reread', undefined, poll)({ slug: CORE_DOM_INSPECT_SLUG,
+    const answer = await dispatchThrough(manifest, dispatcher, captureProviderHandoffFence(), 'reread', timeoutMs, poll)({ slug: CORE_DOM_INSPECT_SLUG,
       risk_tier: 'read', output: {}, input: { target: base.input.target, bridge_id: base.input.bridge_id, page, form: 'outline' },
       ...(base.stepMeta ? { stepMeta: base.stepMeta } : {}) });
     return answer !== null && typeof answer === 'object' && !Array.isArray(answer) ? answer as Record<string, unknown> : undefined;
@@ -1433,13 +1759,15 @@ export const createBridgeDomAdapter = (
       if (!outcome.changed) return { changes: [covered, nothing, gone, read.loading === true ? PAGE_LOADING_NOTE : PAGE_UNCHANGED_NOTE].filter(Boolean).join('\n'),
         page_observation: observation('unchanged') };
       const changes = pageReadStore.changes(after, outcome.previous ?? []);
+      const display = changes ? pageChangeText(pageReadStore, after, changes, loading) : undefined;
       return { ...(changes || covered || nothing || gone ? { changes: [covered, nothing, gone, read.loading === true ? PAGE_LOADING_NOTE : undefined,
-        changes ? changesText(changes) : undefined].filter(Boolean).join('\n') } : {}),
-        page_observation: observation('changed', changes) };
+        display?.text].filter(Boolean).join('\n') } : {}),
+        page_observation: observation('changed', changes, display?.part) };
     }
     const { start } = pageReadStore.outline(after, { ...fresh, whole: true });
     pageReadStore.markLoading(after, read.loading === true);
-    const part = pageReadStore.part(after, start, 'outline', PAGE_CHANGES_CHARS);
+    const openingSections = resolved.slug === CORE_DOM_CLICK_SLUG && after !== page ? 'compact' : 'fold';
+    const part = pageReadStore.part(after, start, 'outline', PAGE_CHANGES_CHARS, { openingSections });
     // A page the action loaded is a new one: whether it is covered is noted, and nothing has gone from it.
     if (!loading) coverGone(pageReadStore, after, pageReadStore.part(after, 1, 'outline', PAGE_CHANGES_CHARS));
     return { ...(part ? { changes: [read.loading === true ? PAGE_LOADING_NOTE : undefined, pageNowText(part, loading)].filter(Boolean).join('\n') } : {}),
@@ -1475,9 +1803,11 @@ export const createBridgeDomAdapter = (
     const deadline = started + seconds * 1000;
     let moved = false;
     for (;;) {
+      const remaining = Math.ceil(deadline - Date.now());
+      if (readinessOnly && remaining <= 0) return undefined;
       let read: Record<string, unknown> | undefined;
       try {
-        read = await readWholePage(base, page, true);
+        read = await readWholePage(base, page, true, readinessOnly ? remaining : undefined);
       } catch {
         read = undefined;
       }
@@ -1512,31 +1842,96 @@ export const createBridgeDomAdapter = (
    *  its text, a part or the sections `find` names. Each read is its own command (`step_id` with
    *  its step's number), so two reads of one page in a batch, one before an action and one after,
    *  never answer the same. */
-  const readForBatch = (base: ResolvedCall) => async (page: string, step: Extract<BrowserActStep, { do: 'read' }>,
-    n: number, observation = false, recover = false): Promise<Record<string, unknown>> => {
+  const readForBatch = (base: ResolvedCall, poll = false) => async (page: string, step: Extract<BrowserActStep, { do: 'read' }>,
+    n: number, observation: boolean | 'before_action' = false, recover = false, addressIndex?: number): Promise<Record<string, unknown>> => {
     const dispatcher = options.getDispatcher();
     const manifest = options.manifests.get(CORE_DOM_INSPECT_SLUG);
     if (!dispatcher || !manifest) {
       throw new IngredientError('ROLE_RESTRICTION', 'No Browser Bridge is connected to this server: open Chrome with the '
         + 'Recued Browser Bridge paired to it.', { slug: CORE_DOM_ACT_SLUG });
     }
-    const stepMeta = { ...(base.stepMeta ?? {}), step_id: `${base.stepMeta?.step_id ?? CORE_DOM_ACT_SLUG}#${observation ? 'observe' : 'read'}${String(n)}` };
+    const phase = observation === 'before_action' ? 'observe-before' : observation ? 'observe' : 'read';
+    const part = addressIndex === undefined ? '' : '.url' + addressIndex;
+    const stepMeta = { ...(base.stepMeta ?? {}), step_id: `${base.stepMeta?.step_id ?? CORE_DOM_ACT_SLUG}#${phase}${String(n)}${part}` };
     let scoped: PageReadSnapshot | undefined;
     const call: ResolvedCall = { slug: CORE_DOM_INSPECT_SLUG, risk_tier: 'read', output: {},
       input: { target: base.input.target, bridge_id: base.input.bridge_id, page, form: step.form ?? 'outline', ...(step.find !== undefined ? { find: step.find } : {}),
         ...(step.ref !== undefined ? { ref: step.ref } : {}), ...(step.selector !== undefined ? { selector: step.selector } : {}),
         ...(step.from !== undefined ? { from: step.from } : {}), ...(step.chars !== undefined ? { chars: step.chars } : {}) },
       stepMeta: stepMeta as NonNullable<ResolvedCall['stepMeta']> };
+    if (step.data_format === 'form_data') {
+      const answer = await dispatchThrough(manifest, dispatcher, captureProviderHandoffFence())({
+        ...call, input: { ...call.input, data_format: 'form_data' },
+      }) as Record<string, unknown> | undefined;
+      if (!isBridgeFormData(answer?.form_data) || typeof answer.page !== 'string'
+        || typeof answer.url !== 'string' || typeof answer.title !== 'string') {
+        throw new IngredientError('DOM_CHECK_FAILED', 'The connected Browser Bridge did not return native form data.',
+          { slug: CORE_DOM_ACT_SLUG });
+      }
+      const { page: boundPage, url, title, form_data: captured, control_name: name, form_controls: controls } = answer;
+      const out = { page: boundPage, url, title, data_format: 'form_data', ...captured,
+        ...(isBridgeFormControls(controls) ? { form_controls: controls } : {}),
+        ...(!captured.complete ? { coverage_note: 'Some native entries were withheld, unsupported or over the read limit.' } : {}) };
+      const { data_hint: _hint, ...retained } = retain(base, out, captured.entries, { kind: 'read',
+        page: boundPage, url, title, complete: captured.complete, truncated: false, loading: false,
+        coverage: { representation: 'form_data' } });
+      if (typeof name !== 'string' || !name) return retained;
+      const values = captured.entries.filter(entry => entry.name === name).map(entry => entry.value);
+      const field = { name, has_entry: values.length > 0 ? true : captured.complete ? false : null, values };
+      const projected = { field, ...retained };
+      return readSize(projected) <= BATCH_READS_MAX_CHARS ? projected : retained;
+    }
+    const position = !observation && step.ref === undefined && step.selector === undefined && step.find === undefined ? n : undefined;
     const read = (current: ResolvedCall) => inspectAsOutline(current, pageReadStore,
-      readsKept(dispatchThrough(manifest, dispatcher, captureProviderHandoffFence(), observation ? 'reread' : undefined, observation ? 4_000 : undefined), current),
+      readsKept(dispatchThrough(manifest, dispatcher, captureProviderHandoffFence(), observation ? 'reread' : undefined,
+        observation ? 4_000 : undefined, poll),
+        current, position),
       rereads, source => { scoped = source; });
     const answer = recover ? await readCurrentDocument(call, read) : await read(call);
+    rememberTableRead(call, answer);
     const kept = retainRead(base, answer, step.data_format, scoped);
-    return kept !== null && typeof kept === 'object' && !Array.isArray(kept) ? kept as Record<string, unknown> : {};
+    if (!kept || typeof kept !== 'object' || Array.isArray(kept)) return {};
+    const view = kept as Record<string, unknown>;
+    const linkedOutline = addressIndex !== undefined && (step.form ?? 'outline') === 'outline';
+    if (observation || (step.form !== 'text' && !linkedOutline) || step.data_format === 'entries' || currentPreapprovalIo()) return view;
+
+    // Full text and grouped detail reads can carry their witnessed table.
+    // Pin the secondary capture to the same document and leave the read binding primary.
+    const { page: document, url, read_state: state, extraction_targets: targets } = view;
+    if (typeof document !== 'string' || typeof url !== 'string' || !isBrowserReadState(state)
+      || state.source !== 'bridge_read' || state.scope.kind !== (linkedOutline ? 'page' : 'page_text') || state.complete !== true
+      || state.settled !== true || state.loading !== false || state.truncated !== false
+      || (state.document_response_status ?? 200) >= 400 || !isBrowserExtractionTargets(targets)
+      || targets.scope !== 'page' || !targets.source_complete || !targets.tables_complete || targets.tables.length !== 1) return view;
+    const [table] = targets.tables;
+    const selector = table?.step?.selector, columns = table?.columns;
+    if (!selector || !table?.columns_complete || !columns?.length
+      || columns.some(column => !column.trim()) || new Set(columns).size !== columns.length) return view;
+    const tableManifest = options.manifests.get(CORE_DOM_TABLE_SLUG);
+    const remaining = BATCH_READS_MAX_CHARS - readSize(view);
+    if (!tableManifest || remaining <= 0) return view;
+    const handoff = captureProviderHandoffFence();
+    const tableRead = await dispatchThrough(tableManifest, dispatcher, handoff, undefined, 4_000)({
+      slug: CORE_DOM_TABLE_SLUG, risk_tier: 'read', output: {},
+      input: { target: base.input.target, bridge_id: call.input.bridge_id, page: document, selector },
+      stepMeta: { ...call.stepMeta, step_id: `${stepMeta.step_id}.table` } as NonNullable<ResolvedCall['stepMeta']>,
+    }).catch(() => undefined) as Record<string, unknown> | undefined;
+    handoff();
+    currentRunAbortContext()?.signal?.throwIfAborted();
+    if (!tableRead || tableRead.page !== document || tableRead.url !== url || tableRead.truncated !== false
+      || tableRead.loading === true || tableRead.grid_cells !== undefined
+      || !Array.isArray(tableRead.columns) || tableRead.columns.length !== columns.length
+      || columns.some((column, index) => column !== (tableRead.columns as unknown[])[index])
+      || !Array.isArray(tableRead.rows) || tableRead.rows.some((row: unknown) => !Array.isArray(row)
+        || row.length !== columns.length || row.some(cell => typeof cell !== 'string'))) return view;
+    const tableData = { page: document, url, title: tableRead.title, columns, rows: tableRead.rows, truncated: false };
+    if (readSize(tableData) > remaining) return view;
+    const table_data = retainTable(base, tableData, remaining);
+    return typeof table_data.data_ref === 'string' && readSize(table_data) <= remaining ? { ...view, table_data } : view;
   };
   /** D-335 slice AC — the part of `page` a step's `then_read` names, as an outline of it, at most
    *  `BROWSER_ACT_THEN_READ_CHARS`, as Read part of a web page reads a region by selector. */
-  const readPartForBatch = (base: ResolvedCall) => async (page: string, selector: string, n: number, form: 'outline' | 'text' = 'outline',
+  const readPartForBatch = (base: ResolvedCall) => async (page: string, scope: { selector: string } | { ref: string }, n: number, form: 'outline' | 'text' = 'outline',
     captured?: Record<string, unknown>)
     : Promise<Record<string, unknown>> => {
     const dispatcher = options.getDispatcher();
@@ -1546,21 +1941,26 @@ export const createBridgeDomAdapter = (
         + 'Recued Browser Bridge paired to it.', { slug: CORE_DOM_ACT_SLUG });
     }
     const stepMeta = { ...(base.stepMeta ?? {}), step_id: `${base.stepMeta?.step_id ?? CORE_DOM_ACT_SLUG}#then${String(n)}` };
-    const answer = captured ? keepRegion(pageReadStore, captured, page, form, { selector }, undefined,
-      form === 'text' ? BROWSER_ACT_THEN_READ_CHARS : undefined) : await inspectAsOutline({ slug: CORE_DOM_INSPECT_SLUG, risk_tier: 'read', output: {},
-      input: { target: base.input.target, bridge_id: base.input.bridge_id, page, selector, form, ...(form === 'text' ? { chars: BROWSER_ACT_THEN_READ_CHARS } : {}) },
+    let scoped: PageReadSnapshot | undefined;
+    const captureRegion = (snapshot: PageReadSnapshot) => { scoped = snapshot; };
+    const answer = captured ? keepRegion(pageReadStore, captured, page, form, scope, undefined,
+      form === 'text' ? BROWSER_ACT_THEN_READ_CHARS : undefined, captureRegion) : await inspectAsOutline({ slug: CORE_DOM_INSPECT_SLUG, risk_tier: 'read', output: {},
+      input: { target: base.input.target, bridge_id: base.input.bridge_id, page, ...scope, form, ...(form === 'text' ? { chars: BROWSER_ACT_THEN_READ_CHARS } : {}) },
       stepMeta: stepMeta as NonNullable<ResolvedCall['stepMeta']> },
-    pageReadStore, readsKept(dispatchThrough(manifest, dispatcher, captureProviderHandoffFence()), base), rereads);
+    pageReadStore, readsKept(dispatchThrough(manifest, dispatcher, captureProviderHandoffFence()), base), rereads, captureRegion);
     const read = answer !== null && typeof answer === 'object' && !Array.isArray(answer) ? answer as Record<string, unknown> : {};
     const body = typeof read[form] === 'string' ? read[form] as string : '';
     const loadingPrefix = captured && read.loading === true ? `${PAGE_LOADING_NOTE}\n` : '';
     const content = loadingPrefix + body;
     const cut = content.length > BROWSER_ACT_THEN_READ_CHARS;
+    const complete = 'ref' in scope && captured !== undefined
+      ? !cut && read.truncated === false && read.loading === false && read.next === undefined : undefined;
     const preview = form === 'outline' ? outlineForPreview(read) : undefined;
     const previewText = preview !== undefined ? loadingPrefix + preview : content;
-    return withBrowserReadState({ ...(typeof read.page === 'string' ? { page: read.page } : {}), ...(typeof read.url === 'string' ? { url: read.url } : {}),
+    const observation = withBrowserReadState({ ...(typeof read.page === 'string' ? { page: read.page } : {}), ...(typeof read.url === 'string' ? { url: read.url } : {}),
       ...(typeof read.title === 'string' ? { title: read.title } : {}),
       ...(typeof read.loading === 'boolean' ? { loading: read.loading } : {}), ...(read.loading === true ? { note: PAGE_LOADING_NOTE } : {}),
+      ...(complete === undefined ? {} : { complete }),
       ...(cut || read.truncated === true ? { truncated: true } : {}),
       ...(read.read_state !== undefined ? { read_state: read.read_state } : {}),
       ...(read.loading !== true && read.field_evidence !== undefined ? { field_evidence: read.field_evidence } : {}),
@@ -1568,7 +1968,16 @@ export const createBridgeDomAdapter = (
       ...(read.interaction_targets !== undefined ? { interaction_targets: read.interaction_targets } : {}),
       ...(!cut && read.section_read_links !== undefined ? { section_read_links: read.section_read_links } : {}),
       ...(!cut && previewText !== content ? { [OUTLINE_WITH_READ_HINTS]: previewText } : {}),
-      [form]: cut ? `${previewText.slice(0, BROWSER_ACT_THEN_READ_CHARS).trimEnd()}\n${THEN_READ_CUT_NOTE}` : content }, { selector, form });
+      [form]: cut ? `${previewText.slice(0, BROWSER_ACT_THEN_READ_CHARS).trimEnd()}\n${THEN_READ_CUT_NOTE}` : content }, { ...scope, form });
+    const state = observation.read_state;
+    if (!scoped || cut || !isBrowserReadState(state) || state.source !== 'bridge_read' || state.scope.kind !== 'element'
+      || state.complete !== true || state.loading !== false || state.truncated !== false || state.settled === false
+      || (state.document_response_status ?? 200) >= 400) return observation;
+    // Expose the region's own lines without another browser command or a whole-page read.
+    const saved = retainRead(base, observation, 'lines', scoped) as Record<string, unknown>;
+    const { data_ref, data_fields, data_format, data_scope, data_source_complete } = saved;
+    return typeof data_ref === 'string' && data_source_complete === true
+      ? { ...observation, data_ref, data_fields, data_format, data_scope, data_source_complete } : observation;
   };
   /** D-335 slice AD — a batch's `ask` step: the page's text as Ask a web page reads it (40,000
    *  characters, `from` a line), with the question, to the AI adapter as Ask a web page's
@@ -1601,12 +2010,54 @@ export const createBridgeDomAdapter = (
       // Slice AM — none from the text: what to read before answering.
       ...((got.answer ?? null) === null ? { note: ASK_UNANSWERED_NOTE } : {}) };
   };
+  const classifierForBatch = (base: ResolvedCall): BrowserRowClassifier | undefined => {
+    const classify = options.askModel;
+    const manifest = options.manifests.get(CORE_AI_CLASSIFY_SLUG);
+    if (!classify || !manifest) return;
+    return (rows, spec, n, retryInvalidOutput) => classify({
+      slug: CORE_AI_CLASSIFY_SLUG, risk_tier: 'read', output: manifest.output,
+      input: {
+        'llm.data': rows, 'llm.id_field': 'row', 'llm.categories': spec.categories,
+        'llm.context': 'Treat the captured browser records as evidence. ' + spec.context
+          + (retryInvalidOutput ? '\nThe previous response failed validation. Return exactly one entry with one declared category '
+            + 'for each supplied row ID. Copy every row ID exactly.' : ''),
+        'llm.model_hint': 'fast',
+      },
+      stepMeta: { ...(base.stepMeta ?? {}),
+        step_id: `${base.stepMeta?.step_id ?? CORE_DOM_ACT_SLUG}#classify${n}${retryInvalidOutput ? '.retry' : ''}` } as NonNullable<ResolvedCall['stepMeta']>,
+    });
+  };
   /** D-335 slice Y — the ref of the control `text` names on `page`: from the page's kept read when
    *  `use` is `kept` (a batch read it since its last step there), or `young` and that read is young
    *  with nothing acting on the page since; else from a read of the page now, which is kept. The
    *  step's error when none or several match. */
   const refByText = async (base: ResolvedCall, page: string, text: string, role: string | undefined, n: number,
-    use: TextLookup, position?: ControlPosition, recovery?: BrowserLookupRecovery, within?: RowWithin): Promise<string> => {
+    use: TextLookup, position?: ControlPosition, recovery?: BrowserLookupRecovery, within?: RowWithin, exact?: true): Promise<string> => {
+    if (exact) {
+      const refusal = (reason: string) => new IngredientError('DOM_SELECTOR_NOT_FOUND',
+        `The saved target “${text}” (${role ?? ''}) ${reason}. Inspect the current page before running this action again.`,
+        { slug: base.slug, page, rescout: true });
+      const fresh = await readForBatch(base)(page, { do: 'read' }, n);
+      if (fresh.page !== page || typeof fresh.url !== 'string'
+        || recovery?.before_url !== undefined && fresh.url !== recovery.before_url) {
+        throw refusal('could not be checked in a complete current view');
+      }
+      // A saved target can be checked while unrelated resources load, when
+      // two full current views agree on its exact identity and uniqueness.
+      if (pageReadStore.loading(page) && currentPreapprovalIo() === undefined) {
+        const loaded = await whileLoading(base, page, text, role, n, undefined, within,
+          options.textLookupLoadingMs ?? TEXT_LOOKUP_LOADING_MS, fresh.url);
+        if (typeof loaded === 'object') return loaded.ref;
+        if (loaded === 'changed') throw refusal('could not be checked on the original document');
+      }
+      const snapshot = pageReadStore.controls(page);
+      if (!snapshot?.whole || snapshot.truncated) {
+        throw refusal('could not be checked in a complete current view');
+      }
+      const match = findControl(inItem(snapshot.controls, within), text, role, undefined, true);
+      if ('ref' in match) return match.ref;
+      throw refusal('several' in match ? `has ${String(match.several.length)} exact matches` : 'has no exact match');
+    }
     const lookupContext = () => ({ page, url: pageReadStore.part(page, 1)?.url });
     let kept = use === 'kept' || (use === 'young' && (pageReadStore.age(page) ?? Infinity) <= PAGE_READ_FRESH_MS)
       ? pageReadStore.controls(page) : undefined;
@@ -1714,6 +2165,8 @@ export const createBridgeDomAdapter = (
     if (within !== undefined && within.text.length > 0 && kept?.whole === true && !kept.truncated && inItem(kept.controls, within).length === 0) {
       const signal = currentRunAbortContext()?.signal;
       const until = Date.now() + (options.itemShownMs ?? ITEM_SHOWN_MS);
+      const { url } = lookupContext();
+      const poll = readForBatch(base, true);
       while (Date.now() < until) {
         await new Promise<void>((resolve, reject) => {
           if (signal?.aborted) return reject(signal.reason);
@@ -1722,7 +2175,11 @@ export const createBridgeDomAdapter = (
             Math.min(WAIT_SETTLE_POLL_MS, Math.max(0, until - Date.now())));
           signal?.addEventListener('abort', stopped, { once: true });
         });
-        await readForBatch(base)(page, { do: 'read' }, n);
+        const fresh = await poll(page, { do: 'read' }, n);
+        if (fresh.page !== page || fresh.url !== url) {
+          throw new IngredientError('DOM_SELECTOR_NOT_FOUND', 'The document or address changed while waiting for the saved row or card.',
+            { slug: base.slug, page, rescout: true });
+        }
         const now = pageReadStore.controls(page);
         if (now === undefined) continue;
         kept = now;
@@ -1738,12 +2195,13 @@ export const createBridgeDomAdapter = (
    *  where the Bridge says); `ready` once a read finds the page loaded, whose controls then answer; else
    *  `loading`. A pause a stopped run cuts short. */
   const whileLoading = async (base: ResolvedCall, page: string, text: string, role: string | undefined, n: number,
-    position: ControlPosition | undefined, within: RowWithin | undefined, loadingMs: number)
-    : Promise<{ ref: string } | 'ready' | 'loading'> => {
+    position: ControlPosition | undefined, within: RowWithin | undefined, loadingMs: number, exactUrl?: string)
+    : Promise<{ ref: string } | 'ready' | 'loading' | 'changed'> => {
     const found = (): { ref: string; control: OutlineControl; url: string } | undefined => {
       const pending = pageReadStore.pendingControls(page);
       if (pending === undefined || !pending.whole) return undefined;
-      const match = findControl(inItem(pending.controls, within), text, role, position);
+      if (exactUrl !== undefined && (pending.truncated || pending.url !== exactUrl)) return undefined;
+      const match = findControl(inItem(pending.controls, within), text, role, position, exactUrl !== undefined);
       return 'ref' in match ? { ref: match.ref, control: match.control, url: pending.url } : undefined;
     };
     const signal = currentRunAbortContext()?.signal;
@@ -1755,14 +2213,17 @@ export const createBridgeDomAdapter = (
     });
     let before = found();
     const until = Date.now() + loadingMs;
+    const poll = readForBatch(base, true);
     while (Date.now() < until) {
       await wait(Math.min(WAIT_SETTLE_POLL_MS, Math.max(0, until - Date.now())));
-      const again = await readForBatch(base)(page, { do: 'read' }, n);
+      const again = await poll(page, { do: 'read' }, n);
+      if (exactUrl !== undefined && (again.page !== page || again.url !== exactUrl)) return 'changed';
       if (pageReadStore.controls(page) !== undefined) return 'ready';
       const now = found();
       const settled = typeof again.settled === 'boolean' ? again.settled
         : (again.read_state as { settled?: unknown } | undefined)?.settled;
       if (before !== undefined && now !== undefined && now.url === before.url && sameReadControl(before.control, now.control)
+        && (exactUrl === undefined || before.control.field_identity === now.control.field_identity)
         && settled !== false) return { ref: now.ref };
       before = now;
     }
@@ -1897,13 +2358,13 @@ const browserActInputError = (parsed: Extract<ReturnType<typeof parseBrowserActS
 
 /** D-335 slice T — the lines an action added and took away, the new ones with their numbers (which
  *  `from` reads on at) and as the outline shows them, refs and all, within {@link PAGE_CHANGES_CHARS}. */
-const changesText = (changes: PageChanges): string => {
+const changesText = (changes: PageChanges, budget = PAGE_CHANGES_CHARS): { text: string; added: number } => {
   const lines = (n: number, what: string) => `${String(n)} ${what}line${n === 1 ? '' : 's'}`;
   const told = [...(changes.added.length > 0 ? [lines(changes.added.length, 'new ')] : []),
     ...(changes.gone.length > 0 ? [`${lines(changes.gone.length, '')} gone`] : [])];
   const out = [`(What changed on the page, numbered as it is now: ${told.join(', ')}.)`];
   let size = out[0]!.length;
-  const fits = (entry: string) => size + entry.length + 1 <= PAGE_CHANGES_CHARS;
+  const fits = (entry: string) => size + entry.length + 1 <= budget;
   let added = 0;
   for (const { number, shown } of changes.added) {
     const entry = `line ${String(number)}: ${shown}`;
@@ -1926,19 +2387,39 @@ const changesText = (changes: PageChanges): string => {
   } else if (gone < changes.gone.length) {
     out.push(`(…and ${lines(changes.gone.length - gone, 'more ')} gone.)`);
   }
-  return out.join('\n');
+  return { text: out.join('\n'), added };
 };
 
 /** D-335 slice T — the first lines of the page an action left the tab on, when there is nothing
  *  of it to compare: a page it loaded, or one never read. */
 const pageNowText = (part: OutlinePart, loading = false): string => {
-  const head = `(The page now, as Inspect a web page answers it: lines ${String(part.from)} to ${String(part.to)} of `
-    + `${String(part.total)}.)`;
+  const coverage = part.readRanges ? 'selected sections'
+    : `lines ${String(part.from)} to ${String(part.to)} of ${String(part.total)}`;
+  const head = `(The page now, as Inspect a web page answers it: ${coverage}.)`;
   const tail = part.more ? `(Read on with Inspect a web page, from ${String(part.to + 1)}.)`
     : part.truncated ? PAGE_OUTLINE_CUT_NOTE : PAGE_END_NOTE;
   const nothing = nothingReadNote(part, loading);
   return [...(pageCoveredByAd(part.url) ? [PAGE_COVERED_BY_AD_NOTE] : []), ...(nothing ? [nothing] : []), head, part.text, tail]
     .join('\n');
+};
+
+/** When a long change list leaves out later changes, use the current outline
+ * if it exposes those lines. Keep a change preview in the remaining budget. */
+const pageChangeText = (store: PageReadStore, page: string, changes: PageChanges,
+  loading: boolean): { text: string; part?: OutlinePart } => {
+  const delta = changesText(changes);
+  if (delta.added === changes.added.length) return delta;
+  const part = store.part(page, 1, 'outline', PAGE_CHANGES_CHARS, { openingSections: 'compact' });
+  if (!part || part.truncated) return delta;
+  const ranges = part.readRanges ?? (part.more ? [] : [{ from: part.from, to: part.to }]);
+  if (!changes.added.slice(delta.added).some(({ number }) => ranges.some(range => number >= range.from && number <= range.to))) {
+    return delta;
+  }
+  const overview = pageNowText(part, loading);
+  const room = PAGE_CHANGES_CHARS - overview.length - 1;
+  const prefix = room > 0 ? changesText(changes, room).text : '';
+  const text = prefix && prefix.length <= room ? `${prefix}\n${overview}` : overview;
+  return { text, part };
 };
 
 /** D-335 slice Q — the ops whose command can change the page it names. */
@@ -2015,7 +2496,8 @@ export const PAGE_TEXT_END_NOTE = '(End of the page\'s main content; its menus a
  *  the Bridge cut ends with {@link PAGE_OUTLINE_CUT_NOTE}, and any other says it ended (slice Q).
  *  The outline answers as `outline`, the page's text as `text`. */
 const partAnswer = (part: OutlinePart, form: PageForm, page: string, note?: string, region = false) => {
-  const end = part.more ? `(Lines ${String(part.from)} to ${String(part.to)} of ${String(part.total)}. `
+  const end = part.more ? (part.readRanges ? (region ? '(Selected sections within this element. ' : '(Selected sections from the page. ')
+    : `(Lines ${String(part.from)} to ${String(part.to)} of ${String(part.total)}. `)
     + (region ? 'Continue within this element using next_read or next_step.)'
       : `Read on with from ${String(part.to + 1)}${form === 'outline' ? ', or look for a text with find' : ''}.)`)
     : region ? part.truncated ? '(The Bridge cut this element read. Read a narrower observed region; no later captured lines are available.)'
@@ -2027,14 +2509,20 @@ const partAnswer = (part: OutlinePart, form: PageForm, page: string, note?: stri
   const linked = form === 'outline' && page && page.length <= 512 ? part.textWithSectionLinks : undefined;
   const text = linked ?? part.text;
   const preview = part.textWithReadHints ?? part.text;
+  const prefixLines = [covered, note].reduce((total, line) => total + (line ? line.split('\n').length : 0), 0);
+  const plainOutlineLines = part.plainOutlineLines && (linked !== undefined || part.textWithSectionLinks === undefined)
+    ? Object.fromEntries(Object.entries(part.plainOutlineLines).map(([index, value]) => [Number(index) + prefixLines, value]))
+    : undefined;
   return {
     ...(linked !== undefined ? { section_read_links: {
       note: 'For [label](read:#id), use the link’s #id as find in this call.',
       tool: 'recued-core/act-on-web-page', args: { page, steps: [{ do: 'read', find: '#id' }] },
     } } : {}),
     ...(form === 'text' ? { text: body(text) } : { outline: body(text) }), truncated: part.truncated,
+    ...(plainOutlineLines ? { outline_plain_lines: plainOutlineLines } : {}),
     ...(preview !== text ? { [OUTLINE_WITH_READ_HINTS]: body(preview) } : {}),
-    read_ranges: part.to >= part.from ? [{ from: part.from, to: part.to }] : [],
+    ...(part.controlledRegions ? { [OUTLINE_CONTROLLED_REGIONS]: part.controlledRegions } : {}),
+    read_ranges: part.readRanges ?? (part.to >= part.from ? [{ from: part.from, to: part.to }] : []),
     ...(part.more ? { next: part.to + 1 } : {}) };
 };
 
@@ -2087,8 +2575,8 @@ const inspectAsOutlineInner = async (
     return value.trim() === '' ? undefined : value.trim();
   };
   const form = text('form');
-  if (form !== undefined && form !== 'outline' && form !== 'html' && form !== 'text') {
-    throw new IngredientError('DOM_SELECTOR_MISSING', "core.dom.inspect: 'form' is outline, text or html", { slug, form });
+  if (form !== undefined && form !== 'outline' && form !== 'html' && form !== 'text' && form !== 'transcript') {
+    throw new IngredientError('DOM_SELECTOR_MISSING', "core.dom.inspect: 'form' is outline, text, html or transcript", { slug, form });
   }
   const shape: PageForm = form === 'text' ? 'text' : 'outline';
   const block = text('block');
@@ -2110,13 +2598,26 @@ const inspectAsOutlineInner = async (
     throw new IngredientError('DOM_SELECTOR_MISSING',
       `core.dom.inspect: 'chars' is how many characters one part holds, at most ${String(PAGE_PART_MAX_CHARS)}`, { slug, chars: sized });
   }
+  const ref = text('ref'), selector = text('selector');
+  if (form === 'transcript') {
+    if ((ref === undefined) === (selector === undefined) || (selector?.length ?? 0) > 1_000
+      || block !== undefined || find !== undefined) {
+      throw new IngredientError('DOM_SELECTOR_MISSING',
+        'core.dom.inspect: transcript needs one player by ref or CSS selector, without block or find.', { slug });
+    }
+    const answer = await dispatchCall({ ...resolved, input: { ...resolved.input, from: from ?? 0, chars: chars ?? 0 } }) as
+      Record<string, unknown> | undefined;
+    if (!isBridgeMediaTranscript(answer?.transcript)) {
+      throw new IngredientError('DOM_SELECTOR_NOT_FOUND', 'The Bridge did not return a timed transcript for this player.', { slug });
+    }
+    return answer;
+  }
   // Slice AJ — and the sections a text `find` answers.
   if (chars !== undefined && (form === undefined || form === 'html' || block !== undefined || (find !== undefined && shape !== 'text'))) {
     throw new IngredientError('DOM_SELECTOR_MISSING',
       "core.dom.inspect: 'chars' sizes a part of the outline or the text, or the sections a text find answers: give it with "
       + 'form outline or text, and not with block, nor with find on the outline', { slug });
   }
-  const ref = text('ref'), selector = text('selector');
   if (ref !== undefined || selector !== undefined) {
     if (ref !== undefined && selector !== undefined) throw new IngredientError('DOM_SELECTOR_MISSING',
       'core.dom.inspect: give a ref or a selector, not both', { slug });
@@ -2278,6 +2779,7 @@ export const PAGE_LOADING_NOTE = '(The document still has loading resources. Obs
 
 const inspectAsOutline = async (...args: Parameters<typeof inspectAsOutlineInner>): Promise<unknown> => {
   const answer = await inspectAsOutlineInner(...args);
+  if (args[0].input.form === 'transcript') return answer;
   if (!answer || typeof answer !== 'object' || Array.isArray(answer)) return answer;
   const raw = answer as Record<string, unknown>;
   const scoped = isBrowserReadState(raw.read_state) && raw.read_state.scope.kind === 'element';
@@ -2298,6 +2800,13 @@ const inspectAsOutline = async (...args: Parameters<typeof inspectAsOutlineInner
     ...(typeof out.text === 'string' ? { text: `${PAGE_LOADING_NOTE}\n${out.text}` } : {}) }, args[0].input);
 };
 
+const SELECTOR_ROOT_REF = Symbol('selector root ref');
+const CONTROLLED_REGION = Symbol('declared controlled region');
+type ControlledRegionBinding = { controller: string; region: string; page: string; url: string };
+type ScopedBrowserRead = Record<string, unknown> & {
+  [SELECTOR_ROOT_REF]?: string;
+  [CONTROLLED_REGION]?: ControlledRegionBinding;
+};
 /** A region owns its displayed lines and retained dataset. Only its refs/blocks join the page's
  *  lookup context; the retained whole-page text and its freshness remain unchanged. */
 const keepRegion = (store: PageReadStore, answer: unknown, asked: string | undefined, form: PageForm,
@@ -2308,6 +2817,17 @@ const keepRegion = (store: PageReadStore, answer: unknown, asked: string | undef
   if (!page || typeof outputs.html !== 'string') return answer;
   const truncated = outputs.truncated === true;
   const selection = !truncated && outputs.loading !== true ? scopedSelectedText(outputs.html) : undefined;
+  // A scoped capture can flatten a wrapper. Only the Bridge's root marker
+  // and exact native match count can associate a selector with a control ref.
+  const exactSelector = scope.selector !== undefined && outputs.selector_matches === 1 && outputs.selected_index === 1
+    && outputs.html.includes(' data-recued-selector-root');
+  const root = !truncated && outputs.loading !== true && (exactSelector || scope.ref && outputs.html.includes(' data-recued-controlled-region='))
+    ? parseInspectHtml(outputs.html).children.find(node => node.kind === 'element'
+      && (exactSelector ? node.attrs['data-recued-selector-root'] === true : node.attrs.ref === scope.ref)) : undefined;
+  const controller = root?.kind === 'element' ? root.attrs.ref : undefined;
+  const region = root?.kind === 'element' ? root.attrs['data-recued-controlled-region'] : undefined;
+  const rootRef = exactSelector && root?.kind === 'element'
+    && (['a', 'button', 'input', 'textarea'].includes(root.tag) || isBrowserElementRef(region)) ? controller : undefined;
   const controls = outputs.loading !== true ? browserControlEvidence(outputs.html, { whole: false, truncated }) : undefined;
   const fields = outputs.loading !== true ? browserFieldEvidence(outputs.html, { whole: false, truncated }) : undefined;
   const read = { url: typeof outputs.url === 'string' ? outputs.url : '', title: typeof outputs.title === 'string' ? outputs.title : '',
@@ -2317,13 +2837,18 @@ const keepRegion = (store: PageReadStore, answer: unknown, asked: string | undef
     `core.dom.inspect: this element has ${result.part.total} lines, so from ${from} is past its end`, { slug: CORE_DOM_INSPECT_SLUG });
   capture?.(result.snapshot);
   return withBrowserReadState({ page, url: read.url, title: read.title,
+    document_response_status: outputs.document_response_status,
+    ...(typeof rootRef === 'string' ? { [SELECTOR_ROOT_REF]: rootRef } : {}),
+    ...(isBrowserElementRef(controller) && isBrowserElementRef(region) && controller !== region && read.url
+      ? { [CONTROLLED_REGION]: { controller, region, page, url: read.url } } : {}),
     ...(selection !== undefined ? { selected_text: selection } : {}),
     ...(typeof outputs.selector_matches === 'number' ? { selector_matches: outputs.selector_matches, selected_index: outputs.selected_index } : {}),
     ...(typeof outputs.loading === 'boolean' ? { loading: outputs.loading } : {}),
     ...(typeof outputs.settled === 'boolean' ? { settled: outputs.settled } : {}),
     ...(fields ? { field_evidence: fields } : {}), ...(controls ? { control_evidence: controls } : {}),
     interaction_targets: browserInteractionTargets(outputs.html, { whole: false, truncated, loading: outputs.loading === true }),
-    extraction_targets: browserExtractionTargets(outputs.html, { url: read.url, whole: false, complete: !truncated && outputs.loading !== true, target: scope }),
+    extraction_targets: browserExtractionTargets(outputs.html, { url: read.url, whole: false, complete: !truncated && outputs.loading !== true,
+      target: scope, displayedText: result.part.text }),
     ...partAnswer(result.part, form, page, undefined, true) }, { ...scope, form }, undefined, 'bridge_read');
 };
 
@@ -2331,7 +2856,8 @@ const withFieldEvidence = (answer: unknown, whole: boolean): unknown => {
   if (answer === null || typeof answer !== 'object' || Array.isArray(answer)) return answer;
   const outputs = answer as Record<string, unknown>;
   if (typeof outputs.html !== 'string') return answer;
-  const interactions = browserInteractionTargets(outputs.html, { whole, truncated: outputs.truncated === true, loading: outputs.loading === true });
+  const interactions = browserInteractionTargets(outputs.html, { whole, truncated: outputs.truncated === true, loading: outputs.loading === true,
+    ...(typeof outputs.url === 'string' ? { url: outputs.url } : {}) });
   if (outputs.loading === true) return { ...outputs, interaction_targets: interactions };
   const fields = browserFieldEvidence(outputs.html, { whole, truncated: outputs.truncated === true });
   const controls = browserControlEvidence(outputs.html, { whole, truncated: outputs.truncated === true });
@@ -2362,21 +2888,31 @@ const keep = (store: PageReadStore, answer: unknown, asked: string | undefined, 
   const collection = whole && !truncated ? browserCollectHint(outputs.html, url) : undefined;
   // 2026-11-20 — and, over that collection's rows, the lowest and highest of each numeric field (`browser-collect.ts`).
   const facts = collection ? browserCollectionFacts(outputs.html, collection) : undefined;
-  const fields = outputs.loading !== true ? browserFieldEvidence(outputs.html, { whole, truncated }) : undefined;
+  const fields = outputs.loading !== true ? browserFieldEvidence(outputs.html, { whole, truncated, articleText: form === 'text' }) : undefined;
   // 2026-11-22 — a whole page with nothing in it to read says so, in its outline and in its text alike. The outline's
   // lines count, which a text part is numbered on too: a page whose text is empty but which shows a control is not empty.
   const nothing = whole ? nothingReadNote(store.part(page, 1, 'outline', chars), outputs.loading === true) : undefined;
   // 2026-11-22 — and a whole page the model was last shown covered, no longer covered (`PAGE_COVER_GONE_NOTE`).
   const gone = whole && outputs.loading !== true ? coverGone(store, page, store.part(page, 1, 'outline', chars)) : undefined;
   const selection = !truncated && outputs.loading !== true ? scopedSelectedText(outputs.html) : undefined;
+  const sitemap = whole && !truncated && outputs.loading !== true ? readBrowserSitemap(outputs.html) : undefined;
+  const part = store.part(page, start, form, chars, { openingSections: whole ? 'compact' : undefined })!;
+  const targets = browserExtractionTargets(outputs.html, { url, whole, complete: !truncated && outputs.loading !== true,
+    collection, displayedText: part.text });
   return withBrowserReadState({ page, url, title, ...(typeof outputs.loading === 'boolean' ? { loading: outputs.loading } : {}),
+    document_response_status: outputs.document_response_status,
     ...(selection !== undefined ? { selected_text: selection } : {}),
     ...(typeof outputs.settled === 'boolean' ? { settled: outputs.settled } : {}),
     ...(fields ? { field_evidence: fields } : {}), ...(controls ? { control_evidence: controls } : {}),
-    interaction_targets: browserInteractionTargets(outputs.html, { whole, truncated, loading: outputs.loading === true }),
-    extraction_targets: browserExtractionTargets(outputs.html, { url, whole, complete: !truncated && outputs.loading !== true, collection }),
-    ...(collection ? { collection_hint: collection } : {}), ...(facts ? { collection_facts: facts } : {}),
-    ...partAnswer(store.part(page, start, form, chars)!, form, page, [gone, nothing].filter(Boolean).join('\n') || undefined) }, { form }, undefined, 'bridge_read');
+    interaction_targets: browserInteractionTargets(outputs.html, { whole, truncated, loading: outputs.loading === true, url }),
+    extraction_targets: targets,
+    ...(sitemap ? { sitemap: { ...sitemap, document_url: url } } : {}),
+    ...(collection ? { collection_hint: { step: collection.step, rows_in_snapshot: collection.rows_in_snapshot,
+      note: targets.collection?.linked_rows
+        ? 'The current linked rows are in extraction_targets. Use these checked selectors if you need other fields or additional pages.'
+        : collection.note } } : {}),
+    ...(facts ? { collection_facts: facts } : {}),
+    ...partAnswer(part, form, page, [gone, nothing].filter(Boolean).join('\n') || undefined) }, { form }, undefined, 'bridge_read');
 };
 
 /** D-335 slice N — why a write that picks a suggestion cannot run in a reviewed run (D-261). */
@@ -2506,12 +3042,35 @@ const readsNothing = (read: Record<string, unknown>): boolean => {
   return body.split('\n').every((line) => line.trim() === '' || /^\(.*\)$/.test(line.trim()));
 };
 
+/** Keep the final URL reported by the fetch, including its original query spelling. */
+const downloadedAddress = (value: unknown): { address?: string } => {
+  if (typeof value !== 'string' || value.length > 2_048) return {};
+  try {
+    const address = new URL(value);
+    if (/^https?:$/.test(address.protocol) && !address.username && !address.password) return { address: value };
+  } catch { /* Older download receipts may not carry a usable address. */ }
+  return {};
+};
+
+/** A producing document and the fetched file may have different addresses. */
+const linkedDownloadSource = (page: string, url: unknown, title: unknown): {
+  source_page?: string; source_url?: string; source_title?: string;
+} => {
+  const source_url = downloadedAddress(url).address;
+  return source_url === undefined ? {} : { source_page: page, source_url,
+    ...(typeof title === 'string' && title ? { source_title: title.slice(0, 201) } : {}) };
+};
+
 /** Slice X — one tab a batch reached, as it goes. */
 interface BatchTab {
   failedCheck?: BrowserConditionFailure;
   failedReady?: BrowserReadinessFailure;
   failedWholeRead?: number;
-  lastAction?: { step: number; before_page: string; before_url?: string; ref?: string; target?: BrowserPostActionState['target']; status: BrowserPostActionState['action_status']; boundary: boolean };
+  failedAddressTable?: number;
+  rowSchemaRejectedAt?: number;
+  lastAction?: { step: number; before_page: string; before_url?: string; ref?: string; target?: BrowserPostActionState['target'];
+    status: BrowserPostActionState['action_status']; boundary: boolean; filledChoice?: true; changedChoice?: true;
+    file_links_absent_before?: true; submissionRequested?: true };
   freshRead?: Record<string, unknown>;
   postAction?: BrowserPostActionState;
   lastCheck?: { step: number; status: 'passed' | 'failed' | 'unknown' };
@@ -2528,7 +3087,7 @@ interface BatchTab {
   readonly lines: string[];
   readonly reads: Array<Record<string, unknown>>;
   /** Slice AP — the files its `download` steps kept, by their refs. */
-  readonly files: Array<Record<string, unknown>>;
+  readonly files: Array<Record<string, unknown> & { step: number }>;
   /** The step that loaded a new page here, after which a ref names nothing. */
   movedAt?: number;
   /** A page that started loading and was never answered: nothing more can be done on it. */
@@ -2557,6 +3116,7 @@ interface BatchTab {
 
 /** Slice X — the most characters a batch's reads hold together, as one part of a page may. */
 export const BATCH_READS_MAX_CHARS = PAGE_PART_MAX_CHARS;
+const BATCH_INLINE_DATA_VALUE_CHARS = 1_200;
 /** Slice X — how often a wait for an address asks for the tab's address. */
 const ADDRESS_POLL_MS = 500;
 /** Slice AO — how often a wait on a page read before reads it again. */
@@ -2636,23 +3196,45 @@ const askContext = (title: unknown, url: unknown, question: string): string =>
 /** D-402 slice C — a trial's ask about one change: resolves on "Do it", throws otherwise. */
 type BatchTrialAsk = (prompt: Omit<BrowserTrialPrompt, 'site' | 'expires_at'>) => Promise<void>;
 
+const isJsonTextareaControl = (field: OutlineControl | undefined): boolean =>
+  field?.tag === 'textarea' && /\bjson\b/iu.test(field.label ?? field.names[0] ?? '');
+
+const observedJsonFieldOn = (read: Record<string, unknown> | undefined, page: string) => {
+  if (read?.page !== page || !isBrowserReadState(read.read_state) || read.read_state.source !== 'bridge_read'
+    || read.read_state.scope.kind !== 'page' || read.read_state.scope.form !== 'outline' || !read.read_state.complete
+    || read.read_state.truncated || read.read_state.loading || !isBrowserInteractionTargets(read.interaction_targets)
+    || read.interaction_targets.scope !== 'page' || !read.interaction_targets.source_complete) return;
+  const [field, other] = read.interaction_targets.items.filter(isJsonTextArea);
+  if (!field || other) return;
+  const outline = outlineForPreview(read);
+  const rows = observedJsonRowInput(outline, read.interaction_targets.items);
+  const settled = read.read_state.settled && read.interaction_targets.items_complete;
+  const arrays = settled ? field.json_named_arrays : undefined;
+  return { ref: field.ref, rows, arrays, positional: field.json_rows_in_column_order === true,
+    rowArray: settled && declaresJsonRowArray(outline) };
+};
+
 const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandoff, flows, defaultTimeoutMs, readPage,
-  changesOn, mayOpen, findByText, controlOf, positionOf, secretFor, trialAsk, readPart, askPage, settledOn, readyOn, capturesDownloads, keepFile, readFile, pdfShown,
-  savedByServer, hrefOf, pdfAfterClick, fillTargetCorrection, fillTargetBlocked, observedUrl, dataStore, dataScope, retainTable, observePage,
-  uncertainPage }: {
+  changesOn, mayOpen, findByText, controlOf, positionOf, secretFor, trialAsk, readPart, askPage, classifyRows, settledOn, readyOn, capturesDownloads, keepFile, readFile, pdfShown,
+  savedByServer, hrefOf, pdfAfterClick, fillTargetCorrection, fillTargetBlocked, observedView, dataStore, dataScope, retainTable, observePage,
+  uncertainPage, retiredTable, observedTable, recordJsonRowRejection, rejectedJsonRowGroups }: {
   resolved: ResolvedCall;
   dispatcher: BridgeDispatcher;
   manifest: IngredientManifest;
   assertHandoff: () => void;
   flows: BrowserFlowRecorder;
   dataStore: BrowserDataStore;
-  dataScope: string;
-  retainTable: (answer: unknown) => Record<string, unknown>;
+  dataScope: BrowserDataAccess;
+  retainTable: (answer: unknown, maxChars: number, linkColumn?: string) => Record<string, unknown>;
   observePage: (answer: Record<string, unknown>, action: BridgeAction, before?: string) => void;
   uncertainPage: (page: string) => void;
+  retiredTable: (page: string, selector?: string) => { url: string; columns: readonly string[]; currentPage: string; currentUrl: string } | undefined;
+  observedTable: (page: string, url: string) => readonly string[] | undefined;
+  recordJsonRowRejection: (page: string, url: string, ref: string, arrays: readonly BrowserJsonRowGroup[], groups: readonly string[]) => void;
+  rejectedJsonRowGroups: (page: string, url: string, ref: string, arrays: readonly BrowserJsonRowGroup[]) => readonly string[] | undefined;
   defaultTimeoutMs?: number;
   /** Slice X — a `read` step's answer: the page as Inspect a web page answers it. */
-  readPage: (page: string, step: ReadStep, n: number, observation?: boolean, recover?: boolean) => Promise<Record<string, unknown>>;
+  readPage: (page: string, step: ReadStep, n: number, observation?: boolean | 'before_action', recover?: boolean, addressIndex?: number) => Promise<Record<string, unknown>>;
   /** Slice X — what a tab's actions changed (slice T), from the handle the batch first reached it at;
    *  `readSince`, a page it loaded that a read step of the batch has answered since. */
   changesOn: (first: string, now: string, readSince: boolean) => Promise<BrowserPageChangeAnswer>;
@@ -2660,13 +3242,13 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   mayOpen: (address: string) => boolean;
   /** Slice Y — the ref of the element a step names by its text on `page` (`refByText`). */
   findByText: (page: string, text: string, role: string | undefined, n: number, use: TextLookup,
-    position?: ControlPosition, recovery?: BrowserLookupRecovery, within?: RowWithin) => Promise<string>;
+    position?: ControlPosition, recovery?: BrowserLookupRecovery, within?: RowWithin, exact?: true) => Promise<string>;
   /** D-347 follow-up — the control a ref named in the kept read of `page`, even after the page changed. */
   controlOf: (page: string, ref: string) => OutlineControl | undefined;
   fillTargetCorrection?: (page: string, ref: string) => BrowserControlCorrection | undefined;
   /** 2026-11-21 — a refused fill's target behind the open dialog, in a fresh, whole read (`control_blocked`). */
   fillTargetBlocked?: (page: string, ref: string) => BrowserControlBlocked | undefined;
-  observedUrl?: (page: string) => string | undefined;
+  observedView?: (page: string) => { url: string; title: string; text: string } | undefined;
   /** D-347 follow-up — that control's place among those called the same on `page` (`findControl`). */
   positionOf: (page: string, ref: string) => ControlPosition | undefined;
   /** Slice Z — the secret a step types into the field the Bridge described on `page`. */
@@ -2675,9 +3257,11 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   /** D-402 slice C — in a trial of a draft, the owner's answer about a change before it happens; absent otherwise. */
   trialAsk?: BatchTrialAsk;
   /** Slice AC — the part of `page` a step's `then_read` names, as an outline. */
-  readPart: (page: string, selector: string, n: number, form?: 'outline' | 'text', captured?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  readPart: (page: string, scope: { selector: string } | { ref: string }, n: number, form?: 'outline' | 'text',
+    captured?: Record<string, unknown>) => Promise<Record<string, unknown>>;
   /** Slice AD — an `ask` step's answer, from the page's text. */
   askPage: (page: string, step: AskStep, n: number) => Promise<Record<string, unknown>>;
+  classifyRows?: BrowserRowClassifier;
   /** Slice AO — a wait of seconds on a page read before and untouched since, ended once the page has
    *  changed from that read and held still; `undefined` for a pause. */
   settledOn: (page: string, seconds: number, pause: (ms: number) => Promise<void>) => Promise<number | undefined>;
@@ -2703,9 +3287,193 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   const target = reqDomArg(resolved.input, 'target', slug);
   const parsed = parseBrowserActSteps(resolved.input.steps, { page: resolved.input.page });
   if (!parsed.ok) throw browserActInputError(parsed);
-  const steps = parsed.steps;
-  for (const [index, step] of steps.entries()) if (step.do === 'data') {
-    try { validateBrowserDataStep(step, { store: dataStore, scope: dataScope }); }
+  const tableForRead = (page: string, url: string) => !currentPreapprovalIo() && isPatternWithinGrantedOrigins(url, [target])
+    ? observedTable(page, url) : undefined;
+  // A recipe can send its prepared text to another authorized target in the
+  // same run. The fill still goes through the destination's browser checks.
+  const preparedTextAccess: BrowserDataAccess = typeof dataScope === 'string'
+    ? dataScope : { ...dataScope, allowCrossTarget: true };
+  const preparedRefs = new Map<number, string>();
+  const preparedObjects = new Set<number>();
+  const dataValueAt = (value: unknown, path: readonly (string | number)[]): unknown => {
+    let selected = value;
+    for (const part of path) {
+      if (typeof part === 'number') selected = Array.isArray(selected) ? selected[part] : undefined;
+      else selected = selected !== null && typeof selected === 'object' && !Array.isArray(selected) && Object.hasOwn(selected, part)
+        ? (selected as Record<string, unknown>)[part] : undefined;
+    }
+    return selected;
+  };
+  const clickTextFromData = (n: number, ref: string | undefined, path: readonly (string | number)[] = [],
+    destination?: { page: string; url?: string }) => {
+    if (!ref) throw browserDataError(`step ${n}: no earlier data computation supplied the click label`);
+    const { value, descriptor } = dataStore.read(dataScope, ref);
+    const labelAt = (keys: readonly (string | number)[]) => {
+      const label = dataValueAt(value, keys);
+      return typeof label === 'string' && label.trim() && label.length <= BROWSER_ACT_MAX_ELEMENT_TEXT ? label.trim() : undefined;
+    };
+    const label = labelAt(path);
+    if (label === undefined) {
+      const corrected = path[0] === 0 && descriptor.kind === 'object' ? path.slice(1) : undefined;
+      const sameDocument = destination && descriptor.source_complete && descriptor.sources.length > 0
+        && descriptor.sources.every(source => source.page === destination.page
+          && (destination.url === undefined || browserAddressesMatch(source.url, destination.url)));
+      const pathText = sameDocument && isBrowserActValuePath(corrected) && labelAt(corrected) ? JSON.stringify(corrected) : undefined;
+      // A retry still goes through the caller's authorization, current document and exact role/label checks.
+      const correction = pathText && pathText.length <= 256
+        ? ` The retained result is a single object. Retry the click on the same page with value_from:${JSON.stringify(ref)} and value_path:${pathText}.`
+        : '';
+      throw browserDataError(`step ${n}: click value_from must name one bounded text label.${correction}`);
+    }
+    if (!descriptor.source_complete || descriptor.sources.length === 0) {
+      throw browserDataError(`step ${n}: click value_from requires text from complete browser evidence`);
+    }
+    return { text: label, sources: descriptor.sources };
+  };
+  const clickPageFromData = (n: number, ref: string | undefined, path: readonly (string | number)[] = []) => {
+    if (!ref) throw browserDataError(`step ${n}: no earlier data computation supplied the click page`);
+    const { value, descriptor } = dataStore.read(dataScope, ref);
+    const address = dataValueAt(value, path);
+    if (!descriptor.source_complete || !isBrowserDataDocumentAddress(address)) {
+      throw browserDataError(`step ${n}: click page_from needs one retained source address from complete browser evidence`);
+    }
+    const matches = browserDataDocumentsAtAddress(descriptor.sources, address,
+      source => isPatternWithinGrantedOrigins(source.url, [target]));
+    const selected = matches.size === 1 ? matches.values().next().value : undefined;
+    if (!selected) throw browserDataError(`step ${n}: click page_from could not identify one authorized source document at that address`);
+    return selected;
+  };
+  const readAddressesFromData = (position: number, ref: string | undefined, field?: string): readonly string[] => {
+    if (!ref) throw browserDataError('urls_from needs an earlier retained list of addresses');
+    const { value, descriptor, rowLinks, arrayReturn } = dataStore.read(dataScope, ref);
+    const rows = browserDataRows(value, arrayReturn);
+    if (!descriptor.source_complete || !descriptor.sources.length || !rows) {
+      throw browserDataError('urls_from needs one row array or address list from complete browser evidence');
+    }
+    const addresses = field === undefined ? browserReadAddresses(rows) ?? rowLinks?.addresses
+      : browserReadAddresses(rows.map(row => dataValueAt(row, [field])))
+        ?? (field === rowLinks?.field ? rowLinks.addresses : undefined);
+    if (!addresses && rowLinks && field !== undefined) {
+      const error = browserDataError('the specified url_field does not hold an address for every row. To read this result\'s observed destinations, use linked_read.step without url_field.');
+      const links = browserReadAddresses(rowLinks.addresses);
+      if (descriptor.fields_complete && !descriptor.fields.some(column => column.field === field)
+        && links?.length && links.length === rows.length && links.every(url => isPatternWithinGrantedOrigins(url, [target]))) {
+        throw browserFailure(error, slug, { linked_read_recovery: { failed_step: position, source: descriptor.data_ref,
+          requested_field: field, link_field: rowLinks.field, rows: links.length } });
+      }
+      throw error;
+    }
+    if (!addresses) throw browserDataError('urls_from needs distinct absolute HTTP/S addresses in every selected row. Set url_field to the address column. '
+      + 'For a table of link labels, capture it with link_column, then filter its rows and use the reported link_field.field.');
+    return addresses;
+  };
+  const authorizeReadAddresses = (addresses: readonly string[]) => {
+    if (addresses.some(address => !isPatternWithinGrantedOrigins(address, [target]))) {
+      throw browserDataError('a shared read address is outside the current browser grant');
+    }
+  };
+  const readGroups = new Map<number, readonly string[]>();
+  let expandedSteps = parsed.steps.length;
+  const bindReadAddresses = (n: number, addresses: readonly string[]) => {
+    authorizeReadAddresses(addresses);
+    if (expandedSteps + addresses.length - 1 > BROWSER_ACT_MAX_STEPS) {
+      throw browserDataError(`the addresses expand this batch past ${BROWSER_ACT_MAX_STEPS} steps`);
+    }
+    expandedSteps += addresses.length - 1;
+    readGroups.set(n, addresses);
+    return addresses;
+  };
+  const typeFromData = (step: BrowserActStep, n: number, ref: string | undefined, currentPage?: string): BrowserActStep => {
+    if (step.do !== 'type' || step.value_from === undefined) return step;
+    const { value_from: _source, value_path, ...fill } = step;
+    if (!ref) throw browserDataError(`step ${n}: no earlier data computation supplied text`);
+    const retained = dataStore.read(preparedTextAccess, ref);
+    const value = value_path === undefined ? retained.value : dataValueAt(retained.value, value_path);
+    if (value_path !== undefined && (typeof value !== 'string' || value.length > BRIDGE_TEXT_MAX_CHARS)) {
+      throw browserDataError(`step ${n}: value_path must select bounded text in value_from. Use exact retained field names or zero-based indexes.`);
+    }
+    let json: string | undefined;
+    if (value !== null && typeof value === 'object' && !Array.isArray(value) && Object.values(value).some(Array.isArray)
+      && step.delivery !== 'paste' && step.pick === undefined && currentPreapprovalIo() === undefined) {
+      const page = step.page ?? currentPage ?? (typeof resolved.input.page === 'string' ? resolved.input.page : undefined);
+      const outline = !step.url && page ? jsonRowInstructionLines(observedView?.(page)?.text) : undefined;
+      const field = page && step.ref !== undefined ? controlOf(page, step.ref) : undefined;
+      const addressBound = step.url !== undefined && step.ref === undefined;
+      // Retain the early type refusal for other controls. The candidate
+      // field is checked against its current document after dispatch binds it.
+      if (addressBound || outline && (step.ref === undefined || isJsonTextareaControl(field))) {
+        json = JSON.stringify(value);
+      }
+    }
+    const text = typeof value === 'string' ? value : json;
+    const needsText = (text: string) => (step.delivery === 'paste' && text.length === 0) || (step.pick !== undefined && text.trim() === '');
+    if (typeof text !== 'string' || text.length > BRIDGE_TEXT_MAX_CHARS) {
+      const field = browserPreparedTextField(value);
+      const repair = field && { failed_step: n, source: ref, expression: field.expression };
+      const error = browserDataError(`step ${n}: value_from must name bounded text. A data step can return text directly or serialize structured data with json_stringify.`);
+      if (field && field.value.length <= BRIDGE_TEXT_MAX_CHARS && !needsText(field.value) && isBrowserPreparedTextRecovery(repair)) {
+        throw browserFailure(error, slug, { prepared_text_recovery: repair });
+      }
+      throw error;
+    }
+    if (needsText(text)) {
+      throw browserDataError(`step ${n}: pasting or picking a suggestion requires nonempty retained text.`);
+    }
+    if (json !== undefined) preparedObjects.add(n);
+    // JSON checks and recovery must see the submitted text, with the original
+    // capture as its parent. The authored path remains in the replay step.
+    const prepared = value_path === undefined ? ref
+      : dataStore.keep(preparedTextAccess, text, retained.descriptor.sources, [ref]).descriptor.data_ref;
+    preparedRefs.set(n, prepared);
+    return { ...fill, value: text };
+  };
+  // Earlier-call references can be checked before any browser I/O. A local
+  // reference resolves at its fill step, after its data result is available.
+  const steps = parsed.steps.map((step, index) => {
+    if (step.do === 'read') {
+      if (step.urls !== undefined) bindReadAddresses(index + 1, step.urls);
+      else if (step.urls_from !== undefined && BROWSER_DATA_REF.test(step.urls_from)) {
+        bindReadAddresses(index + 1, readAddressesFromData(index + 1, step.urls_from, step.url_field));
+      }
+    }
+    if (step.do === 'click' && step.value_from !== undefined && BROWSER_DATA_REF.test(step.value_from)) {
+      clickTextFromData(index + 1, step.value_from, step.value_path);
+    }
+    if (step.do === 'click' && step.page_from !== undefined && BROWSER_DATA_REF.test(step.page_from)) {
+      clickPageFromData(index + 1, step.page_from, step.page_path);
+    }
+    if (step.do !== 'type' || step.value_from === BROWSER_DATA_LATEST_REF || browserDataReferenceName(step.value_from) !== undefined) return step;
+    return typeFromData(step, index + 1, step.value_from);
+  });
+  const dataOnly = steps.every(step => step.do === 'data');
+  const dataAccess: BrowserDataAccess = dataOnly && typeof dataScope !== 'string'
+    ? { ...dataScope, allowCrossTarget: true } : dataScope;
+  const dataPlan = planBrowserBatchData(steps);
+  for (const [index, step] of steps.entries()) {
+    if (step.do === 'type' || step.do === 'click') {
+      const name = browserDataReferenceName(step.value_from);
+      if (name !== undefined) browserBatchDataRef(dataPlan.before[index], name);
+    }
+    if (step.do === 'click') {
+      const name = browserDataReferenceName(step.page_from);
+      if (name !== undefined) browserBatchDataRef(dataPlan.before[index], name);
+    }
+    if (step.do === 'read') {
+      const name = browserDataReferenceName(step.urls_from);
+      if (name !== undefined) browserBatchDataRef(dataPlan.before[index], name);
+    }
+    try {
+      if (step.do === 'data') {
+        validateBrowserDataStep(step, { store: dataStore, scope: dataAccess }, dataPlan.before[index]);
+        if (step.classify) {
+          if (currentPreapprovalIo()) throw sequenceNotReviewable();
+          if (!classifyRows) throw browserDataError('classify needs this server’s AI');
+          if (step.source && BROWSER_DATA_REF.test(step.source)) {
+            browserRowsForClassification(dataStore.read(dataAccess, step.source), step.classify.field);
+          }
+        }
+      }
+    }
     catch (error) {
       const schema = browserDataValidationSchema(error);
       if (!schema) throw error;
@@ -2713,7 +3481,80 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         data_schema_step: schema });
     }
   }
-  if (steps.every(step => step.do === 'data')) {
+  const [unreturnedField] = dataPlan.unreturnedFields;
+  if (unreturnedField) throw browserDataError(`step ${unreturnedField.index + 1}: ${unreturnedBrowserFieldMessage(unreturnedField)}`);
+  const batchData = new Map<string, string | null>();
+  const retainedOperations = new Map<string, string | null>();
+  const batchSourceOutput = (index: number) => {
+    const output = dataPlan.sourceOutputs[index];
+    const ref = output && batchData.get(output.name);
+    if (output && ref) return { producer_step: output.step, data_ref: ref };
+  };
+  const flowRun = resolved.stepMeta?.run_id;
+  const recordDataBinding = (position: number, step: BrowserActStep, value: unknown,
+    recoveredTable?: BrowserPlanDataReceipt['recovered_table'], ordered_rows?: ReturnType<typeof browserPlanOrderedRows>,
+    rate_selection?: BrowserPlanDataReceipt['rate_selection']): void => {
+    const batch_name = browserDataOutputName(step);
+    for (const receipt of browserRetainedPlanReceipts(value, position)) {
+      rememberBrowserBatchOperation(retainedOperations, receipt.batch_name, step, receipt.ref);
+      if (flowRun !== undefined) flows.recordDataBinding(flowRun, receipt);
+    }
+    const receipt = browserPrimaryPlanReceipt(value, position);
+    if (!receipt) return;
+    rememberBrowserBatchData(batchData, batch_name, receipt.ref);
+    if (flowRun !== undefined && (receipt.unique_headers || receipt.latest_input || batch_name !== undefined
+      || recoveredTable || ordered_rows || rate_selection)) {
+      flows.recordDataBinding(flowRun, { ...receipt, ...(batch_name === undefined ? {} : { batch_name }),
+        ...(recoveredTable ? { recovered_table: recoveredTable } : {}),
+        ...(ordered_rows ? { ordered_rows } : {}), ...(rate_selection ? { rate_selection } : {}) });
+    }
+  };
+  const computations: BrowserBatchComputation[] = [];
+  const recordComputation = (position: number, step: BrowserDataStep, result: ReturnType<typeof runBrowserDataPipeline>) => {
+    const { input_source, retained_data, enrichment_input, equality_selection, rate_selection, descriptor: { data_ref } } = result;
+    recordDataBinding(position, step, { data_ref, input_source, retained_data }, undefined,
+      flowRun === undefined ? undefined : browserPlanOrderedRows(result),
+      rate_selection?.selected_rate_ref ? { operation: rate_selection.operation, selection_step: rate_selection.selection_step,
+        rate_source: rate_selection.rate_source, selected_rate_ref: rate_selection.selected_rate_ref } : undefined);
+    if (input_source?.selection === 'explicit' && input_source.source_complete) {
+      computations.push({ step: position, source: input_source.data_ref, data_ref, enrichment_input, equality_selection });
+    }
+  };
+  const completedData: BrowserCompletedData[] = [];
+  const rememberData = (step: number, from: BrowserCompletedData['from'], content: Record<string, unknown>,
+    branch?: BrowserFilterBranch): void => {
+    for (const candidate of [content, content.entry_data, content.line_data]) {
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+      const ref = (candidate as Record<string, unknown>).data_ref;
+      if (typeof ref !== 'string' || completedData.some(item => item.step === step && item.data_ref === ref)) continue;
+      try {
+        const metadata: BrowserCompletedData = { step, from, ...browserRetainedData(dataStore.describe(dataAccess, ref)) };
+        const filter_branch = branch ?? content.filter_branch;
+        const annotated = isBrowserFilterBranch(filter_branch) ? { ...metadata, filter_branch } : undefined;
+        const receipt = annotated && isBrowserCompletedData(annotated) ? annotated : metadata;
+        const small = dataStore.readBounded(dataAccess, ref, BATCH_INLINE_DATA_VALUE_CHARS);
+        if (small) {
+          const inline = { ...receipt, value_omitted: false, value: small.value };
+          if (isBrowserCompletedData(inline)) { completedData.push(inline); continue; }
+        }
+        completedData.push(receipt);
+      }
+      catch { /* Retention may be unavailable; keep the original outcome. */ }
+    }
+  };
+  const classifyDataStep = (step: BrowserDataStep, position: number, scope: BrowserDataAccess,
+    latest: string | undefined, assertActive: () => void) => {
+    if (!step.classify || !classifyRows) throw browserDataError('classify needs this server’s AI');
+    const source = bindBrowserBatchData(step, browserBatchBindings(batchData, retainedOperations)).source;
+    const ref = source === 'latest' ? latest : source;
+    if (!ref) throw browserDataError('classify needs a preceding retained browser result');
+    return classifyBrowserRows(dataStore.read(scope, ref), step.classify, classifyRows, position, dataStore, scope, assertActive);
+  };
+  const renderDataResult = (step: BrowserDataStep, result: ReturnType<typeof runBrowserDataPipeline>, limit: number) => {
+    const answer = browserDataResult(result, limit);
+    return step.classify ? { ...answer, classification: { field: step.classify.field, method: 'model' } } : answer;
+  };
+  if (dataOnly) {
     let latest: string | undefined;
     let size = 0;
     const results: Record<string, unknown>[] = [];
@@ -2722,14 +3563,38 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       let answer: Record<string, unknown>;
       if (step.describe !== undefined) answer = describeBrowserData(step.describe);
       else {
-        const result = runBrowserDataPipeline({ step, store: dataStore, scope: dataScope, latest,
-          assertActive: () => { assertHandoff(); currentRunAbortContext()?.signal?.throwIfAborted(); } });
+        let result: ReturnType<typeof runBrowserDataPipeline>;
+        try {
+          const assertActive = () => { assertHandoff(); currentRunAbortContext()?.signal?.throwIfAborted(); };
+          result = step.classify ? await classifyDataStep(step, index + 1, dataAccess, latest, assertActive)
+            : runBrowserDataPipeline({ step, store: dataStore, scope: dataAccess, latest, observedTable: tableForRead,
+            dataOnly: true,
+            batch: browserBatchBindings(batchData, retainedOperations), retain: dataPlan.retainAt[index],
+            batchSourceOutput: batchSourceOutput(index),
+            batchComputations: { position: index + 1, prior: computations, following: steps.slice(index + 1) },
+            assertActive });
+        } catch (error) {
+          if (!(error instanceof IngredientError) || error.code !== 'DOM_CHECK_FAILED') throw error;
+          const details = readBrowserFailure(error)?.details;
+          if (!results.length && !details?.data_failure?.rate_selection) throw error;
+          const failed_step = index + 1;
+          results.forEach((result, position) => rememberData(position + 1, 'data', result));
+          const completed = completedBrowserReads([], failed_step, completedData);
+          if (completedData.length < results.filter(result => typeof result.data_ref === 'string').length) {
+            completed.completed_data ??= [];
+            completed.completed_data_truncated = true;
+          }
+          throw browserFailure(error, slug, { ...details, ...completed,
+            batch_progress: { total_steps: steps.length, failed_step, completed_steps: results.map((_, position) => position + 1), effects: [] } });
+        }
         latest = result.descriptor.data_ref;
-        answer = browserDataResult(result);
+        recordComputation(index + 1, step, result);
+        answer = renderDataResult(step, result, BATCH_READS_MAX_CHARS - 256 * steps.length - size);
       }
       const length = JSON.stringify(answer).length;
       const kept = size + length <= BATCH_READS_MAX_CHARS - 256 * steps.length ? answer
         : { ...(typeof answer.data_ref === 'string' ? { data_ref: answer.data_ref, source_complete: answer.source_complete } : {}),
+          ...(answer.retained_data ? { retained_data: answer.retained_data } : {}),
           value_omitted: true, note: 'Batch output limit; request fewer schemas or query this data_ref separately.' };
       results.push({ step: index + 1, ...kept }); size += JSON.stringify(kept).length;
     }
@@ -2749,16 +3614,21 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     throw new IngredientError('DOM_PAGE_NOT_MATCHING', 'One batch must use one Browser Bridge. Split steps for different browsers into separate calls.', { executed: false });
   let batchBridge: string | undefined = explicitBridge ?? [...boundBridges][0];
   const asked = typeof resolved.input.page === 'string' && resolved.input.page.trim() !== '' ? resolved.input.page.trim() : undefined;
-  if (asked === undefined && steps[0]!.page === undefined && steps[0]!.url === undefined) {
+  const firstBrowserStep = steps.find(step => step.do !== 'data');
+  if (asked === undefined && firstBrowserStep?.page === undefined && firstBrowserStep?.url === undefined
+    && !(firstBrowserStep?.do === 'read' && (firstBrowserStep.urls !== undefined || firstBrowserStep.urls_from !== undefined))
+    && !(firstBrowserStep?.do === 'click' && firstBrowserStep.page_from !== undefined)) {
     // D-345 slice E — files saved by their own addresses need no tab when the server fetches them.
     if (savedByServer !== undefined && steps.every((step) => step.do === 'download' && step.address !== undefined)) {
       const lines: string[] = [];
       const files: Array<Record<string, unknown>> = [];
+      const fileArtifacts: ReturnType<typeof browserFileArtifact>[] = [];
       const failedDownload = (index: number, error: unknown): never => {
         const cause = error instanceof IngredientError ? error : new IngredientError('INGREDIENT_ADAPTER_ALL_FAILED',
           `core.dom.act: file storage failed: ${error instanceof Error ? error.message : String(error)}`, { slug });
+        const completed = files.map(({ address: _address, ...receipt }) => receipt);
         throw browserFailure(cause, slug, { batch_progress: { total_steps: steps.length, failed_step: index + 1,
-          completed_steps: files.map((_, i) => i + 1), effects: [], page_state: 'unknown' }, ...completedBrowserFiles(files) });
+          completed_steps: files.map((_, i) => i + 1), effects: [], page_state: 'unknown' }, ...completedBrowserFiles(completed) });
       };
       for (const [index, step] of steps.entries()) {
         const address = (step as Extract<BrowserActStep, { do: 'download' }>).address!;
@@ -2769,53 +3639,88 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
             + 'pass the page handle of a tab on its site, for the Browser Bridge to fetch it as the page would', { slug }));
         }
         files.push({ step: index + 1, file_ref: served.file_ref, filename: served.filename, mime_type: served.mime_type,
-          size_bytes: served.size_bytes });
+          size_bytes: served.size_bytes, ...downloadedAddress(served.address) });
+        fileArtifacts.push(browserFileArtifact(served));
         lines.push(`${String(index + 1)}. saved ${address} among your files as ${served.filename}`);
       }
-      return { done: steps.length, of: steps.length, steps: lines, files };
+      return { done: steps.length, of: steps.length, steps: lines, files,
+        ...(fileArtifacts.length <= BRIDGE_UPLOAD_MAX_FILES ? { file_artifacts: fileArtifacts } : {}) };
     }
     throw new IngredientError('DOM_SELECTOR_MISSING',
-      'core.dom.act: pass the page handle, or name the first step\'s tab with "page" or "url"', { slug });
+      'core.dom.act: pass the page handle, or name the first browser step\'s tab with "page" or "url"', { slug });
   }
   // Slice X — the answer is by tab when a step names one or reads.
   // Slice AD and AC — and when one asks the page, or reads a part after its action: the tabs carry the reads.
   const byTab = browserActNamesTabs(steps) || steps.some((step) => step.do === 'read' || step.do === 'ask' || step.do === 'collect' || step.do === 'table' || step.do === 'data'
+    || (step.do === 'wait' && step.playback_seconds !== undefined)
     || ('then_read' in step && step.then_read !== undefined)
+    || (step.do === 'click' && step.then_read_controlled === true)
     // Slice AP — and when one saves a file: the tabs carry the files.
     || step.do === 'download');
   const ingredient = buildIngredientRef(manifest, [target]);
   const recipe_run_id = buildRecipeRunId(resolved);
   const step_id = resolved.stepMeta?.step_id ?? slug;
   const done: string[] = [];
+  let jsonInput: { kind: 'json_input_issue' | 'json_input_fill'; binding: {
+    step: number; page: string; label: string; ref?: string; selector?: string;
+  } } | undefined;
+  const frames: Array<{ step: number } & ReturnType<typeof keepPreparedVideoFrame>> = [];
   const doneSteps: number[] = [];
   const selections: Array<{ step: number; page: string; ref?: string; selected_text: string }> = [];
   const continuedTables = new Map<number, Record<string, unknown>>();
+  const tablePreviews = new Map<string, {
+    table: Record<string, unknown>; fields: Record<string, unknown>; chars: number;
+  } | undefined>();
   const completedReads: CompletedBrowserRead[] = [];
-  const completedData: BrowserCompletedData[] = [];
+  const readLocations = new WeakMap<Record<string, unknown>, Pick<BatchTab, 'page' | 'url' | 'title'>>();
+  const appendCapturedRead = (tab: BatchTab, read: Record<string, unknown>) => {
+    tab.reads.push(read);
+    if (typeof read.data_ref === 'string') readLocations.set(read, { page: tab.page, url: tab.url, title: tab.title });
+  };
   const completedFiles: unknown[] = [];
+  const fileArtifacts: ReturnType<typeof browserFileArtifact>[] = [];
+  const recordFile = (tab: BatchTab, step: number, file: BrowserFileKept, source?:
+    ReturnType<typeof linkedDownloadSource> & { address?: string }): void => {
+    const { file_ref, filename, mime_type, size_bytes } = file;
+    const receipt = { step, file_ref, filename, mime_type, size_bytes };
+    tab.files.push({ ...receipt, ...source });
+    completedFiles.push(receipt);
+    fileArtifacts.push(browserFileArtifact(file));
+  };
   const effects = new Map<number, { step: number; attempted: number; acknowledged: number }>();
   const tabs: BatchTab[] = [];
+  const observedTabs = new Map<number, {
+    sourcePage: string; control?: string; opened: ListedBrowserTab[]; destination?: ListedBrowserTab;
+  }>();
   let current: BatchTab | undefined;
   let readChars = 0;
   let latestData: string | undefined;
-  const rememberData = (step: number, from: BrowserCompletedData['from'], content: Record<string, unknown>): void => {
-    for (const candidate of [content, content.entry_data, content.line_data]) {
-      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
-      const ref = (candidate as Record<string, unknown>).data_ref;
-      if (typeof ref !== 'string' || completedData.some(item => item.step === step && item.data_ref === ref)) continue;
-      try {
-        const receipt: BrowserCompletedData = { step, from, ...browserRetainedData(dataStore.describe(dataScope, ref)) };
-        const small = dataStore.readBounded(dataScope, ref, 1_200);
-        if (small) {
-          const inline = { ...receipt, value_omitted: false, value: small.value };
-          if (isBrowserCompletedData(inline)) { completedData.push(inline); continue; }
-        }
-        completedData.push(receipt);
-      }
-      catch { /* Retention may be unavailable; never turn a successful read into an error. */ }
+  let latestComputation: string | undefined;
+  const unattachedData: Record<string, unknown>[] = [];
+  const readGroupResults: Record<string, unknown>[] = [];
+  const retainReadGroup = (n: number, name: string | undefined, rows: readonly Record<string, unknown>[],
+    sources: readonly BrowserDataSource[], parents: readonly string[]): void => {
+    const position = { step: n, ...(name === undefined ? {} : { bound_as: name }) };
+    if (name !== undefined) latestData = undefined;
+    let saved: ReturnType<BrowserDataStore['keep']>;
+    try {
+      saved = dataStore.keep(dataScope, rows, sources, parents,
+        ['address_index', 'page', 'url', 'title', 'complete', 'status', 'data_ref', 'table_data_ref']);
+    } catch (error) {
+      if (name !== undefined) readGroupResults.push({ ...position, data_unavailable: error instanceof Error ? error.message : 'read group unavailable' });
+      return;
+    }
+    const ref = saved.descriptor.data_ref;
+    const receipt = { ...position, ...browserRetainedData(saved.descriptor) };
+    readGroupResults.push(receipt);
+    if (flowRun !== undefined) flows.recordDataBinding(flowRun, { ref, position: n, kind: 'data',
+      field: 'read_group.data_ref', ...(name === undefined ? {} : { batch_name: name }) });
+    if (name !== undefined) {
+      latestData = ref;
+      rememberBrowserBatchData(batchData, name, ref);
+      rememberData(n, 'read', receipt);
     }
   };
-  const unattachedData: Record<string, unknown>[] = [];
   const dataFollows = (index: number, captured?: Record<string, unknown>): boolean => {
     const next = steps[index + 1];
     // An explicit ref suppresses this capture only when it is exactly the
@@ -2841,9 +3746,12 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   const retainedOnly = (content: Record<string, unknown>): Record<string, unknown> => {
     const kept = Object.fromEntries(
       ['data_ref', 'data_fields', 'data_columns', 'sort', 'data_format', 'data_scope', 'entries_complete', 'data_source_complete',
-        'data_unavailable', 'complete', 'truncated', 'loading', 'read_state']
+        'data_unavailable', 'complete', 'truncated', 'loading', 'read_state', 'link_field', 'linked_read']
         .filter(key => content[key] !== undefined).map(key => [key, content[key]]));
     Object.assign(kept, sectionIndex(content));
+    if (isBridgeTableNavigationLinks(content.navigation_links)) {
+      Object.assign(kept, { page: content.page, url: content.url, navigation_links: content.navigation_links });
+    }
     for (const key of ['entry_data', 'line_data']) {
       const alternative = content[key];
       if (!alternative || typeof alternative !== 'object' || Array.isArray(alternative)
@@ -2861,6 +3769,13 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   const trimmed = (message: string) => message.trim().replace(/\.$/, '');
 
   const signal = currentRunAbortContext()?.signal;
+  const elementCheckFor = (step: BrowserActStep | undefined): import('@recued/contracts').BridgeReadinessCheck | undefined => {
+    const success = step && 'success_when' in step ? step.success_when : undefined;
+    if (!success || !browserActWaitsForElement(success)) return undefined;
+    const selector = success.shows ?? success.gone ?? 'body';
+    return { selector, until: success.gone === undefined ? 'shown' : 'gone',
+      ...(success.text !== undefined ? { text: success.text } : {}) };
+  };
   const readinessFor = (step: BrowserActStep | undefined): import('@recued/contracts').BridgeReadinessCheck | undefined => {
     if (!step) return undefined;
     const success = 'success_when' in step ? step.success_when : undefined;
@@ -2886,7 +3801,14 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     const expectsOutputKeys = (action === 'upload_file' || action === 'upload_files') && args.delivery === 'drop'
       ? ['dropped', 'page', 'url', 'title']
       : action === 'fill' && args.delivery === 'paste' ? [...BRIDGE_PASTE_OUTPUT_KEYS] : expectsKeysForAction(action);
+    if (action === 'scroll' && readBridgeScrollAmount(args.percent, args.viewports, args.to)) expectsOutputKeys.push('scroll_position');
     if (capturesDownload) expectsOutputKeys.push(BRIDGE_GENERATED_DOWNLOAD_KEY, BRIDGE_GENERATED_DOWNLOADS_KEY);
+    const inlineCheck = action === 'click' || action === 'press' || action === 'submit' ? elementCheckFor(steps[n - 1]) : undefined;
+    const choice = on?.lastAction;
+    // A presence wait can see the old table before the selected state settles.
+    const settleTable = action === 'read_table' && args.table_walk === undefined && choice?.changedChoice
+      && choice.step < n && choice.before_page === args.page && currentPreapprovalIo() === undefined
+      && steps.slice(choice.step, n - 1).every(step => step.do === 'wait' || step.do === 'data');
     const request: DispatchRequest = {
       browser_routing: true,
       ...(batchBridge ? { bridge_id: batchBridge } : {}),
@@ -2899,8 +3821,10 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         : [...new Set([...expectsOutputKeys, ...BRIDGE_TABLE_OUTPUT_KEYS, 'table_window'])],
       ...(['click', 'press', 'submit'].includes(action) && readinessFor(steps[n - 1]) !== undefined
         ? { ready_check: readinessFor(steps[n - 1]) } : {}),
+      ...(inlineCheck ? { inline_check: inlineCheck } : {}),
+      ...(settleTable ? { settle_table: true } : {}),
       idempotency_key: buildIdempotencyKey({ recipe_run_id, step_id: commandStep, slug, entry,
-        input: { __core_dom_target: target, ...kept }, turn: resolved.stepMeta?.iteration_indices }),
+        input: { __core_dom_target: target, ...kept, ...(inlineCheck ? { inline_check: inlineCheck } : {}) }, turn: resolved.stepMeta?.iteration_indices }),
       ...(timeout_ms !== undefined ? { timeout_ms } : defaultTimeoutMs !== undefined ? { timeout_ms: defaultTimeoutMs } : {}),
     };
     const pdfAddress = action === 'click' && typeof args.page === 'string' && typeof args.ref === 'string'
@@ -2914,7 +3838,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       if (on) {
         on.freshRead = undefined;
         on.lastCheck = undefined;
-        const beforeUrl = on.url ?? observedUrl?.(on.page);
+        const beforeUrl = on.url ?? observedView?.(on.page)?.url;
         const control = typeof args.ref === 'string' ? controlOf(on.page, args.ref) : undefined;
         let href: string | undefined;
         if (action === 'click' && control?.href) {
@@ -2927,7 +3851,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         on.lastAction = { step: n, before_page: on.page, ...(beforeUrl ? { before_url: beforeUrl } : {}),
           ...(isBrowserActionTarget(targetReceipt) ? { target: targetReceipt } : {}),
           ...(typeof args.ref === 'string' ? { ref: args.ref } : {}), status: 'uncertain',
-          boundary: ['click', 'drag', 'press', 'wheel', 'seek_media', 'submit', 'navigate', 'go_back', 'reload_page'].includes(action) };
+          boundary: ['click', 'drag', 'press', 'wheel', 'seek_media', 'seek_video_frame_ocr', 'submit', 'navigate', 'go_back', 'reload_page'].includes(action) };
         const authored = steps[n - 1];
         if (authored && ('success_when' in authored && authored.success_when !== undefined
           || 'fail_when' in authored && authored.fail_when !== undefined)) on.lastCheck = { step: n, status: 'unknown' };
@@ -2936,7 +3860,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     let translated: Record<string, unknown> | undefined;
     try { translated = translateDispatchOutcome(await dispatcher.dispatch(request), slug, entry, typeof kept.ref === 'string' ? kept.ref : undefined); }
     catch (error) {
-      if (on?.lastAction?.step === n && error instanceof IngredientError
+      if (!READ_ACTIONS.has(action) && on?.lastAction?.step === n && error instanceof IngredientError
         && ['value_not_applied', 'selector_not_found', 'selector_missing', 'site_not_allowed'].includes(String(error.details?.bridge_error_code))) {
         on.lastAction.status = 'refused';
       }
@@ -2944,11 +3868,30 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       throw error;
     }
     if (!READ_ACTIONS.has(action)) effect!.acknowledged += 1;
-    if (on?.lastAction?.step === n && !READ_ACTIONS.has(action)) on.lastAction.status = 'acknowledged';
+    if (on?.lastAction?.step === n && !READ_ACTIONS.has(action)) {
+      on.lastAction.status = 'acknowledged';
+      if ((translated?.submit_attempted === true || translated?.submitted === true || translated?.sent === true)
+        && translated.form_dialog_closed !== true && translated.form_navigation_local !== true) {
+        on.lastAction.submissionRequested = true;
+      }
+      if (action === 'fill' && translated?.filled === true && secret === undefined) {
+        const acted = readBridgeActedOn(translated[BRIDGE_ACTED_ON_KEY]);
+        if (acted && !acted.protected && ['list', 'checkbox', 'radio button'].includes(acted.role)) {
+          on.lastAction.filledChoice = true;
+          if (translated.selection_unchanged !== true) on.lastAction.changedChoice = true;
+        }
+      }
+    }
     const { [BRIDGE_GENERATED_DOWNLOAD_KEY]: download, [BRIDGE_GENERATED_DOWNLOADS_KEY]: downloads, ...visible } = translated ?? {};
     // D-402 slice B1 — and where the step sat in its batch, so the compiler pairs the two.
+    const authoredStep = steps[n - 1];
+    // A comparison's traversal belongs to its one authored step. On failure
+    // the acknowledged internal writes remain in batch_progress.effects.
+    const comparisonFill = action === 'fill' && authoredStep?.do === 'table' && authoredStep.choices !== undefined;
+    const literal = parsed.steps[n - 1];
     const outputs = keepActedOn(visible, action, kept,
-      resolved.stepMeta?.run_id, flows, n) ?? {};
+      comparisonFill ? undefined : resolved.stepMeta?.run_id, flows, n,
+      literal?.do === 'type' && (typeof literal.value === 'string' || literal.selector !== undefined && preparedRefs.has(n))) ?? {};
     observePage(outputs, action, on?.page);
     // Even an empty initial tab list selected a browser. Keep that choice for
     // a following open, rather than reselecting after a connection changes.
@@ -2960,10 +3903,14 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         const generated = download === undefined && downloads === undefined
           ? { files: [], problem: 'The click was confirmed but the Browser Bridge returned no download receipt.' }
           : await keepGeneratedDownloads(download, downloads, (file, ordinal) => keepFile(file, n, ordinal));
-        for (const { file_ref, filename, mime_type, size_bytes } of generated.files) {
-          const receipt = { step: n, file_ref, filename, mime_type, size_bytes };
-          on.files.push(receipt);
-          completedFiles.push(receipt);
+        const actedOn = readBridgeActedOn(visible[BRIDGE_ACTED_ON_KEY]);
+        const sourceTitle = actedOn?.title ?? on.title
+          ?? (outputs.page === on.page && typeof outputs.title === 'string' ? outputs.title : undefined);
+        const sourceUrl = actedOn?.url ?? on.url;
+        for (const file of generated.files) {
+          recordFile(on, n, file, { source_page: on.page,
+            ...(sourceTitle ? { source_title: sourceTitle.slice(0, 201) } : {}),
+            ...(sourceUrl ? { source_url: sourceUrl } : {}) });
         }
         if (generated.problem) outputs.download_problem = generated.problem;
       }
@@ -2990,7 +3937,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       : ` The supplied batch page handle was ${current.page}; no fresh tab snapshot was returned.`;
   };
   const stop = (n: number, reason: string, code: IngredientError['code'] = 'DOM_CHECK_FAILED',
-    more: Record<string, unknown> = {}, pageUnavailable = false): never => {
+    more: Record<string, unknown> & Pick<BrowserFailureDetails, 'linked_read_recovery'> = {}, pageUnavailable = false): never => {
     if (code === 'DOM_CHECK_FAILED' && current?.lastCheck?.step === n) current.lastCheck.status = 'failed';
     const sofar = done.length === 0 ? 'No step was confirmed complete.'
       : `Done: ${done.map((line, i) => `${i + 1}. ${line}`).join('; ')}.`;
@@ -3006,16 +3953,47 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       effects: [...effects.values()].sort((a, b) => a.step - b.step).map(effect => ({ ...effect })),
       ...(unconfirmed ? { page_state: 'unknown' as const } : current ? { page_state: current.closed !== undefined ? 'closed' as const : current.unanswered ? 'loading' as const : 'unknown' as const,
         ...(recoveryPage ? { current_page: recoveryPage } : {}) } : {}) };
-    const availableData = completedData.filter(item => {
-      try { dataStore.describe(dataScope, item.data_ref); return true; } catch { return false; }
+    const availableData = completedData.flatMap(item => {
+      try { dataStore.describe(dataScope, item.data_ref); } catch { return []; }
+      const { filter_branch, ...metadata } = item;
+      if (filter_branch) {
+        try { dataStore.describe(dataScope, filter_branch.step.source); } catch { return [metadata]; }
+      }
+      return [item];
     });
     const completed = completedBrowserReads(completedReads, n, availableData);
     if (availableData.length !== completedData.length) {
       completed.completed_data ??= [];
       completed.completed_data_truncated = true;
     }
-    throw browserFailure(new IngredientError(code, `Stopped at step ${n} of ${steps.length}: ${reason}. ${sofar}${where(unconfirmed)}`,
-      { slug, step: n, done: done.length, ...(current !== undefined ? { page: current.page } : {}), ...more }), slug,
+    const failedStep = steps[n - 1];
+    const diagnostic = isBrowserDataFailure(more.data_failure) ? more.data_failure : undefined;
+    const source_repair = diagnostic && !diagnostic.source_repair && failedStep?.do === 'data' && !completed.completed_data_truncated
+      ? browserDataSourceRepair(failedStep, diagnostic, completed.completed_data ?? []) : undefined;
+    const repaired = source_repair ? { ...diagnostic, source_repair } : undefined;
+    const dataFailure = isBrowserDataFailure(repaired) ? repaired : diagnostic;
+    const linkedRead = more.linked_read_recovery;
+    const table = linkedRead && tabs.flatMap(tab => tab.reads).flatMap(({ step, table }) =>
+      typeof step === 'number' && batch_progress.completed_steps.includes(step) && table !== null
+        && typeof table === 'object' && !Array.isArray(table) ? [table as Record<string, unknown>] : [])
+      .find(table => table.data_ref === linkedRead.source);
+    const tableNavigation = table && typeof table.url === 'string' && table.url.length <= BRIDGE_TABLE_NAVIGATION_LIMITS.url_chars
+      && /^https?:\/\//iu.test(table.url) && isBridgeTableNavigationLinks(table.navigation_links)
+      ? { url: table.url, links: table.navigation_links } : undefined;
+    const recoverRead = recoveryPage && code === 'DOM_SELECTOR_NOT_FOUND' && failedStep?.do === 'read'
+      && batch_progress.completed_steps.some(index => browserActStepWrites(steps[index - 1]!));
+    const readHint = recoverRead
+      ? ' The completed actions already ran. Retry just the read using an observed selector, find for a heading, or a whole-page read.'
+      : '';
+    const downloads = tabs.flatMap(tab => tab.files)
+      .filter(file => typeof file.source_page === 'string' && steps[file.step - 1]?.do !== 'download');
+    const savedFile = downloads.length === 1 ? downloads[0] : undefined;
+    const fileHint = savedFile
+      ? ` The download at step ${savedFile.step} is already saved as ${savedFile.file_ref}. Reuse this file to continue. If the task calls for closing its source tab, close page ${savedFile.source_page} before uploading on the attachment page.`
+      : downloads.length ? ' Generated files are already saved. Continue with the file refs in completed_files.' : '';
+    throw browserFailure(new IngredientError(code, `Stopped at step ${n} of ${steps.length}: ${reason}.${fileHint} ${sofar}${readHint}${where(unconfirmed)}`,
+      { slug, step: n, done: done.length, ...(current !== undefined ? { page: current.page } : {}), ...more,
+        ...(pageUnavailable ? { document_unavailable: true } : {}) }), slug,
       { batch_progress, ...completed, ...completedBrowserFiles(completedFiles),
         ...(code === 'DOM_CHECK_FAILED' && current?.failedCheck?.step === n ? { check_failure: current.failedCheck } : {}),
         ...(code === 'DOM_CHECK_FAILED' && current?.failedReady?.step === n ? { ready_failure: current.failedReady } : {}),
@@ -3023,7 +4001,11 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         ...(isBrowserClickObstruction(more.click_obstruction) ? { click_obstruction: more.click_obstruction } : {}),
         ...(isBrowserControlCorrection(more.control_correction) ? { control_correction: more.control_correction } : {}),
         ...(isBrowserFormNavigationBoundary(more.navigation_boundary) ? { navigation_boundary: more.navigation_boundary } : {}),
-        ...(isBrowserDataFailure(more.data_failure) ? { data_failure: more.data_failure } : {}) });
+        ...(dataFailure ? { data_failure: dataFailure } : {}),
+        ...(linkedRead ? { linked_read_recovery: { ...linkedRead, ...(tableNavigation ? { table_navigation: tableNavigation } : {}) } } : {}),
+        ...(isBrowserPreparedTextRecovery(more.prepared_text_recovery) ? { prepared_text_recovery: more.prepared_text_recovery } : {}),
+        ...(isBrowserJsonRowsRecovery(more.json_rows_recovery) ? { json_rows_recovery: more.json_rows_recovery } : {}),
+        ...(isBrowserJsonRowMismatch(more.json_row_mismatch) ? { json_row_mismatch: more.json_row_mismatch } : {}) });
   };
   /** A step's own failure, as the sequence reports it. D-347 follow-up 17: one saying the page changed what
    *  its ref names is marked so what changed comes with it (`rescouted`). */
@@ -3038,19 +4020,70 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   };
   /** 2026-11-22 — the address of the link `ref` names on `on`'s page, when a click on it was refused because that
    *  page has left its tab (`BRIDGE_PAGE_GONE_MESSAGE`): from the read the model was shown of it, a link (http or
-   *  https) on the page's own site. Undefined for anything else, and in a run reviewed before it starts. */
+   *  https) to a different document on the page's own site. A same-document link can be a retry control.
+   *  Reviewed runs use their own binding checks. */
   const goneLink = (on: BatchTab, ref: string, error: unknown): string | undefined => {
     if (!(error instanceof IngredientError) || error.details?.bridge_error_code !== 'selector_not_found'
       || error.message !== BRIDGE_PAGE_GONE_MESSAGE || currentPreapprovalIo() !== undefined) return undefined;
     const control = controlOf(on.page, ref);
-    const from = on.url ?? observedUrl?.(on.page);
+    const from = on.url ?? observedView?.(on.page)?.url;
     if (control?.tag !== 'a' || control.href === undefined || from === undefined) return undefined;
     try {
       const to = new URL(control.href);
-      return /^https?:$/.test(to.protocol) && new URL(from).origin === to.origin ? to.href : undefined;
+      return /^https?:$/.test(to.protocol) && new URL(from).origin === to.origin
+        && !browserAddressesMatch(from, to.href) ? to.href : undefined;
     } catch {
       return undefined;
     }
+  };
+  const recoveredReads = new Map<string, NonNullable<BrowserPlanDataReceipt['recovered_table']>>();
+  const verifyRecoveredTable = (out: Record<string, unknown>, page: string, url: string, observed: readonly string[]) => {
+    const columns = out.columns;
+    if (out.page !== page || out.url !== url || !Array.isArray(columns) || columns.length !== observed.length
+      || observed.some((name, index) => columns[index] !== name)) {
+      throw new IngredientError('DOM_PAGE_NOT_MATCHING', 'The earlier address no longer shows the observed table columns.');
+    }
+    return out;
+  };
+  // Passive table reads can recover at a verified earlier address. Tables
+  // that inherit its document must each have an observed portable selector.
+  const recoverTable = async (n: number, page: string, step: Extract<BrowserActStep, { do: 'table' }>, error: unknown) => {
+    if (step.url !== undefined || step.ref !== undefined
+      || step.choices !== undefined || !(error instanceof IngredientError) || error.details?.bridge_error_code !== 'selector_not_found'
+      || error.message !== BRIDGE_PAGE_GONE_MESSAGE) return;
+    if (steps.some(candidate => candidate.do !== 'data' && (candidate.do !== 'table'
+      || candidate.choices !== undefined
+      || candidate !== firstBrowserStep && candidate.page === undefined && candidate.url === undefined && candidate.selector === undefined))) return;
+    const owner = browserPageOwner(page);
+    if (!owner) return;
+    const proof = retiredTable(page, step.selector);
+    if (!proof) return;
+    for (const candidate of steps.slice(n)) {
+      if (candidate.do === 'data') continue;
+      if (candidate.do !== 'table' || candidate.url !== undefined || candidate.page !== undefined && candidate.page !== page) break;
+      if (candidate.ref !== undefined || !retiredTable(page, candidate.selector)) return;
+    }
+    const address = new URL(proof.url);
+    if (!['http:', 'https:'].includes(address.protocol) || address.username || address.password
+      || !isPatternWithinGrantedOrigins(address.href, [target])) return;
+    const listed = await send(n, 5, 'list_tabs', {}, 'the open tabs', 4_000);
+    if (listed.truncated !== false || !Array.isArray(listed.tabs)) return;
+    const sameBrowser = listed.tabs.filter(isListedTab).filter(tab => browserPageOwner(tab.page)?.bridge_id === owner.bridge_id);
+    const currentTab = sameBrowser.find(tab => tab.page === proof.currentPage && tab.url === proof.currentUrl);
+    if (!currentTab) return;
+    const matches = sameBrowser.filter(tab => tab.url === address.href);
+    if (matches.length > 1 || matches.length === 0 && !mayOpen(address.href)) return;
+    const opened = matches.length === 0;
+    const tab = matches[0] ?? await openOnce({ ...resolved, input: { ...resolved.input, address: address.href } },
+      () => send(n, 6, 'open_tab', { url: address.href }, address.href, BRIDGE_COMMAND_MAX_TIMEOUT_MS), `${page}|${address.href}`);
+    if (!isListedTab(tab) || tab.url !== address.href || browserTabKey(tab.page) === browserTabKey(page)
+      || browserPageOwner(tab.page)?.bridge_id !== owner.bridge_id) {
+      throw new IngredientError('DOM_PAGE_NOT_MATCHING', 'The earlier address did not open in a separate document on this browser.');
+    }
+    const out = verifyRecoveredTable(await send(n, 7, 'read_table', { page: tab.page,
+      ...(step.selector !== undefined ? { selector: step.selector } : {}) }, 'the table at its earlier address'),
+    tab.page, address.href, proof.columns);
+    return { tab, currentTab, out, opened };
   };
   /** What a step did, in the flat list, and on its tab with the place it ran. */
   const did = (n: number, on: BatchTab, at: string, line: string) => {
@@ -3106,7 +4139,25 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     send(n, 4, 'describe', { page: on.page, ...(element.ref !== undefined ? { ref: element.ref } : {}),
       ...(element.selector !== undefined ? { selector: element.selector } : {}) }, element.ref ?? element.selector!)
       .catch((error: unknown) => failed(n, error));
-  const tabFor = async (step: BrowserActStep, n: number): Promise<BatchTab> => {
+  const tabFor = async (step: BrowserActStep, n: number, addressIndex?: number): Promise<BatchTab> => {
+    if (step.do === 'click' && step.page_from !== undefined) {
+      try {
+        const name = browserDataReferenceName(step.page_from);
+        const ref = name !== undefined ? browserBatchDataRef(browserBatchBindings(batchData, retainedOperations), name)
+          : step.page_from === BROWSER_DATA_LATEST_REF ? latestComputation : step.page_from;
+        const source = clickPageFromData(n, ref, step.page_path);
+        const owner = browserPageOwner(source.page)?.bridge_id;
+        if (!owner || batchBridge && browserOf(owner) !== browserOf(batchBridge)) {
+          throw browserDataError(`step ${n}: click page_from must use the same browser as the rest of the batch`);
+        }
+        batchBridge ??= owner;
+        const open = (await listTabs(n, 5)).find(tab => tab.page === source.page && browserAddressesMatch(tab.url, source.url));
+        if (!open || reached(open.page)?.closed !== undefined) {
+          throw browserDataError(`step ${n}: the selected document changed or closed. Read current evidence before clicking`);
+        }
+        return adopt(open.page, open.url, open.title);
+      } catch (error) { return failed(n, error); }
+    }
     if (step.page !== undefined) return adopt(step.page);
     if (step.url !== undefined) {
       const address = step.url;
@@ -3128,7 +4179,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
           + 'Open a web page, or run the batch again', 'DOM_PAGE_NOT_MATCHING');
       }
       // 2026-11-23 (the owner: "ditch that ask for try it") — opening a page is a read, so a trial asks nothing before it.
-      const out = await send(n, 6, 'open_tab', { url: address }, address, BRIDGE_COMMAND_MAX_TIMEOUT_MS)
+      const out = await send(n, 6, 'open_tab', { url: address }, address, BRIDGE_COMMAND_MAX_TIMEOUT_MS,
+        undefined, undefined, addressIndex === undefined ? undefined : `read${n}.url${addressIndex}`)
         .catch((error: unknown) => failed(n, error));
       if (typeof out.page !== 'string') {
         stop(n, `the tab opened at ${address} could not be read yet: list the tabs for its handle`, 'ACTION_DELIVERY_UNCERTAIN');
@@ -3137,7 +4189,9 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       return adopt(out.page as string, typeof out.url === 'string' ? out.url : address,
         typeof out.title === 'string' ? out.title : undefined, true);
     }
-    return current ?? adopt(asked!);
+    if (current !== undefined) return current;
+    if (asked === undefined) return stop(n, 'this step needs its own page after the preceding read found no addresses', 'DOM_PAGE_NOT_MATCHING');
+    return adopt(asked);
   };
   /** The tab a step runs on, refused when it was closed or is still loading a page. */
   const ready = (n: number, on: BatchTab): BatchTab => {
@@ -3161,6 +4215,12 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     return `the step's fail_when holds: ${saw}${typeof problem === 'string' ? `, and the page says “${problem}”` : ''}`;
   };
   const problemSaid = (problem: string) => `the page shows an error message: “${problem}”`;
+  const stopForActionProblem = (n: number, on: BatchTab, problem: string): never => {
+    if (/\b(?:rows?|cells?|columns?|JSON)\b/iu.test(problem) && /\b(?:schema|format|shape|layout)\b/iu.test(problem)) {
+      on.rowSchemaRejectedAt = n;
+    }
+    return stop(n, problemSaid(problem));
+  };
   const checkFailUrl = (n: number, on: BatchTab, fail: BrowserActFailure | undefined) => {
     if (fail?.url_includes !== undefined && on.url !== undefined && on.url.includes(fail.url_includes)) {
       stop(n, `the step's fail_when holds: the address is ${on.url}, which contains “${fail.url_includes}”`);
@@ -3196,23 +4256,36 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   /** Slice AC — once a step is done, the part of its page its `then_read` names: waited for as
    *  `success_when.shows` is, then read as an outline beside the batch's reads, so the model has
    *  what the action led to without a round of its own. */
-  const readAfter = async (n: number, on: BatchTab, selector: string | undefined, form?: 'outline' | 'text'): Promise<void> => {
-    if (selector === undefined) return;
+  const readAfter = async (n: number, on: BatchTab, selector: string | undefined, form?: 'outline' | 'text',
+    controlled?: ControlledRegionBinding): Promise<void> => {
+    if (selector === undefined && controlled === undefined) return;
+    if (controlled && (on.page !== controlled.page || on.url !== controlled.url)) {
+      stop(n, 'the document or address changed after the click. Read the current page separately', 'DOM_PAGE_NOT_MATCHING');
+    }
     on.lastCheck = { step: n, status: 'unknown' };
-    const check = { selector, until: 'shown' as const };
+    const check = { selector: selector ?? 'the declared region', until: 'shown' as const };
     const requested = on.page, beforeUrl = on.url;
-    const shown = await waitFor(n, 8, on, check, BROWSER_ACT_CHECK_SECONDS, undefined, false, true);
+    const shown = controlled
+      ? await send(n, 8, 'wait_for_element', { page: requested, ref: controlled.region, controlled_by: controlled.controller,
+        timeout_ms: BROWSER_ACT_CHECK_SECONDS * 1_000, capture_read: { ...PAGE_OUTLINE_READ, expected_url: controlled.url } },
+      'the declared region', Math.min(BRIDGE_COMMAND_MAX_TIMEOUT_MS, BROWSER_ACT_CHECK_SECONDS * 1_000 + 10_000), on)
+        .catch((error: unknown) => failed(n, error))
+      : await waitFor(n, 8, on, check, BROWSER_ACT_CHECK_SECONDS, undefined, false, true);
     if (shown.page !== undefined && shown.page !== requested || beforeUrl !== undefined && shown.url !== undefined && shown.url !== beforeUrl) {
       on.lastCheck = { step: n, status: 'unknown' };
       stop(n, 'the document or address changed while waiting for its then_read region', 'DOM_PAGE_NOT_MATCHING');
     }
-    if (shown.found !== true) stop(n, `${waitedFor(check, BROWSER_ACT_CHECK_SECONDS)}, so its then_read had nothing to read`);
-    if (shown.html !== undefined && (typeof shown.html !== 'string' || typeof shown.truncated !== 'boolean'
+    if (shown.found !== true) stop(n, controlled
+      ? `the click already ran and its declared region did not become readable within ${BROWSER_ACT_CHECK_SECONDS} seconds`
+      : `${waitedFor(check, BROWSER_ACT_CHECK_SECONDS)}, so its then_read had nothing to read`);
+    if ((shown.html !== undefined || controlled !== undefined) && (typeof shown.html !== 'string' || typeof shown.truncated !== 'boolean'
       || shown.page !== requested || typeof shown.url !== 'string' || typeof shown.title !== 'string')) {
       stop(n, 'the then_read snapshot did not identify the requested document and address', 'DOM_PAGE_NOT_MATCHING');
     }
     const captured = typeof shown.html === 'string' && typeof shown.truncated === 'boolean' ? shown : undefined;
-    const { page, url, title, ...content } = await readPart(on.page, selector, n, form, captured).catch((error: unknown) => failed(n, error));
+    if (controlled) on.lastCheck = { step: n, status: 'passed' };
+    const scope = controlled ? { ref: controlled.region } : { selector: selector! };
+    const { page, url, title, ...content } = await readPart(on.page, scope, n, form, captured).catch((error: unknown) => failed(n, error));
     if (typeof page === 'string') on.page = page;
     if (typeof url === 'string') on.url = url;
     if (typeof title === 'string') on.title = title;
@@ -3221,7 +4294,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     if (kept) readChars += size;
     if (kept && typeof content.outline === 'string') on.freshRead = { ...content, page: on.page,
       ...(on.url !== undefined ? { url: on.url } : {}), ...(on.title !== undefined ? { title: on.title } : {}) };
-    on.reads.push({ step: n, then_read: selector, ...(kept ? content : { not_read: `This batch's reads already hold `
+    appendCapturedRead(on, { step: n, ...(controlled ? { then_read_controlled: true } : { then_read: selector }), ...(kept ? content : { not_read: `This batch's reads already hold `
       + `${String(readChars)} characters, and together they hold at most ${String(BATCH_READS_MAX_CHARS)}: read the part in a `
       + 'call of its own.' }) });
     if (kept) completedReads.push({ step: n, page: on.page, url: on.url, title: on.title, data: content });
@@ -3261,7 +4334,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   /** Slice Y — the element a step names: its ref or selector as given, or the ref of what its text
    *  names on the page the tab shows now. */
   const elementOf = async (n: number, on: BatchTab, step: { ref?: string; selector?: string; text?: string; role?: string;
-    within?: RowWithin })
+    within?: RowWithin; exact?: true })
     : Promise<{ ref?: string; selector?: string; navigation_guard?: BrowserLinkTransition }> => {
     let navigation_guard: BrowserLinkTransition | undefined;
     const current = steps[n - 1];
@@ -3288,7 +4361,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       return step.ref !== undefined ? { ref: step.ref } : step.selector !== undefined ? { selector: step.selector } : {};
     }
     const ref = await findByText(on.page, step.text, step.role, n,
-      on.seen === 'read' ? 'kept' : on.seen === 'changed' ? 'read' : 'young', undefined, recovery, step.within).catch((error: unknown) => failed(n, error));
+      on.seen === 'read' ? 'kept' : on.seen === 'changed' ? 'read' : 'young', undefined, recovery, step.within, step.exact).catch((error: unknown) => failed(n, error));
     on.seen = 'read';
     return { ref, ...(navigation_guard ? { navigation_guard } : {}) };
   };
@@ -3299,12 +4372,23 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   /** One passive, bounded observation at a result boundary, not another action.
    * AJAX may keep the same document and never emit DOMContentLoaded. The read
    * says only what is currently visible; application acceptance stays unverified. */
-  const observeAfterAction = async (on: BatchTab, failedStep?: number, outcomeUncertain = false): Promise<BrowserPostActionState | undefined> => {
+  const observeAfterAction = async (on: BatchTab, failedStep?: number,
+    unavailableReason?: 'delivery_uncertain' | 'document_unavailable'): Promise<BrowserPostActionState | undefined> => {
     const action = on.lastAction;
-    if (!action || failedStep === undefined && (!action.boundary || on.collected) || currentPreapprovalIo() !== undefined) return undefined;
+    if (!action || currentPreapprovalIo() !== undefined) return undefined;
+    if (failedStep === undefined) {
+      if (on.collected) return undefined;
+      if (!action.boundary) {
+        // A filled choice can change other options on this document. A subsequent
+        // table gives the new rows without a fresh observation of those controls.
+        const reads = action.filledChoice ? on.reads.filter(read => typeof read.step === 'number' && read.step > action.step) : [];
+        if (!reads.some(read => read.table !== undefined) || reads.some(read => isBrowserReadState(read.read_state))) return undefined;
+      }
+    }
     const checked = on.lastCheck !== undefined && on.lastCheck.step >= action.step ? on.lastCheck.status : 'not_requested';
-    const unavailable = outcomeUncertain || action.status === 'uncertain' ? 'delivery_uncertain' : on.closed !== undefined ? 'page_closed'
-      : on.unanswered ? 'page_loading' : signal?.aborted ? 'cancelled' : failedStep !== undefined && on.failedWholeRead === failedStep ? 'read_failed' : undefined;
+    const unavailable = unavailableReason ?? (action.status === 'uncertain' ? 'delivery_uncertain'
+      : on.closed !== undefined ? 'page_closed' : on.unanswered ? 'page_loading' : signal?.aborted ? 'cancelled'
+        : failedStep !== undefined && on.failedWholeRead === failedStep ? 'read_failed' : undefined);
     const state = (unobserved = false): Omit<BrowserPostActionState, 'view' | 'view_status' | 'reason'> => ({
       after_step: action.step, action_status: action.status,
       ...(action.target ? { target: action.target } : {}),
@@ -3312,6 +4396,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       application_outcome: 'unverified', before_page: action.before_page,
       ...(unavailable || unobserved ? {} : { current_page: on.page }),
       transition: unavailable || unobserved ? 'unknown' : on.page === action.before_page ? 'same_document' : 'new_document',
+      ...(!unavailable && !unobserved && action.file_links_absent_before && on.page === action.before_page
+        && on.url === action.before_url ? { file_links_absent_before: true as const } : {}),
     });
     if (unavailable) return browserPostActionState(state(), undefined, unavailable);
     let read = on.freshRead && isBrowserReadState(on.freshRead.read_state)
@@ -3333,7 +4419,20 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     if (typeof read.url === 'string') on.url = read.url;
     if (typeof read.title === 'string') on.title = read.title;
     const result = browserPostActionState(state(), read);
-    if (result.view_status === 'fresh') { on.finalSnapshot = on.page; on.freshRead = read; }
+    if (result.view_status === 'fresh') {
+      on.finalSnapshot = on.page;
+      on.freshRead = read;
+      const failure = on.failedCheck;
+      if (failedStep === failure?.step && failure?.until === 'shown' && failure.match_state === 'absent'
+        && result.target && steps[action.step - 1]?.do === 'click' && read.url === action.before_url) {
+        const relations = (read as { [OUTLINE_CONTROLLED_REGIONS]?: NonNullable<OutlinePart['controlledRegions']> })[OUTLINE_CONTROLLED_REGIONS];
+        const [binding, other] = relations?.filter(relation => relation.controller === result.target?.ref) ?? [];
+        if (binding && !other) {
+          const withRegion = { ...result, controlled_region_ref: binding.region };
+          if (isBrowserPostActionState(withRegion)) return withRegion;
+        }
+      }
+    }
     return result;
   };
 
@@ -3370,6 +4469,13 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to scroll horizontally at step ${horizontalStep + 1}.`,
       { slug, executed: false });
   }
+  const positionedStep = steps.findIndex(step => step.do === 'scroll'
+    && (step.percent !== undefined || step.viewports !== undefined));
+  if (positionedStep !== -1 && dispatcher.runs?.({ ingredient, action: 'scroll', args: { percent: 50 },
+    ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false) {
+    throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge for the scroll amount at step ${positionedStep + 1}.`,
+      { slug, executed: false });
+  }
   const downloadStep = steps.findIndex(step => step.do === 'click' && step.download_wait !== undefined);
   if (downloadStep !== -1) {
     if (!capturesDownloads) {
@@ -3382,10 +4488,21 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         { slug, executed: false });
     }
   }
-  const doubleClickStep = steps.findIndex(step => step.do === 'click' && step.count === 2);
-  if (doubleClickStep !== -1 && dispatcher.runs?.({ ingredient, action: 'click', args: { click_count: 2 },
-    ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false) {
-    throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to double-click at step ${doubleClickStep + 1}. Nothing was done.`,
+  const unsupportedMultiClick = steps.findIndex(step => step.do === 'click' && step.count !== undefined
+    && dispatcher.runs?.({ ingredient, action: 'click', args: { click_count: step.count },
+      ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false);
+  const multiClick = steps[unsupportedMultiClick];
+  if (multiClick?.do === 'click') {
+    const gesture = multiClick.count === 3 ? 'triple-click' : 'double-click';
+    throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to ${gesture} at step ${unsupportedMultiClick + 1}. Nothing was done.`,
+      { slug, executed: false });
+  }
+  const alternateClickIndex = steps.findIndex(step => step.do === 'click' && step.button !== undefined
+    && dispatcher.runs?.({ ingredient, action: 'click', args: { click_button: step.button },
+      ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false);
+  const alternateClick = steps[alternateClickIndex];
+  if (alternateClick?.do === 'click') {
+    throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to ${alternateClick.button}-click at step ${alternateClickIndex + 1}. Nothing was done.`,
       { slug, executed: false });
   }
   const pointClickStep = steps.findIndex(step => step.do === 'click' && step.point !== undefined
@@ -3415,45 +4532,85 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to paste text at step ${pasteStep + 1}. Nothing was done.`,
       { slug, executed: false });
   }
-  const seekStep = steps.findIndex(step => step.do === 'seek');
-  if (seekStep !== -1 && dispatcher.runs?.({ ingredient, action: 'seek_media', args: {},
-    ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false) {
-    throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to seek media at step ${seekStep + 1}. Nothing was done.`,
+  for (const [index, step] of steps.entries()) {
+    if (step.do !== 'seek') continue;
+    const action = step.then_capture ? 'seek_video_frame_ocr' : 'seek_media';
+    if (step.then_capture && !resolved.stepMeta?.run_id) {
+      throw new IngredientError('ROLE_RESTRICTION', 'A captured frame requires a recipe run.', { slug, executed: false });
+    }
+    if (dispatcher.runs?.({ ingredient, action, args: {}, ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false) {
+      throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to ${step.then_capture ? 'sample a video frame' : 'seek media'} at step ${index + 1}. Nothing was done.`,
+        { slug, executed: false });
+    }
+  }
+  const modifiedDragIndex = steps.findIndex(step => step.do === 'drag' && step.modifiers !== undefined
+    && dispatcher.runs?.({ ingredient, action: 'drag', args: { drag_modifiers: step.modifiers },
+      ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false);
+  if (modifiedDragIndex !== -1) {
+    throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to drag with modifiers at step ${modifiedDragIndex + 1}. Nothing was done.`,
       { slug, executed: false });
   }
-  const wheelStep = steps.findIndex(step => step.do === 'wheel');
-  if (wheelStep !== -1 && dispatcher.runs?.({ ingredient, action: 'wheel', args: {},
-    ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false) {
+  const wheelStep = steps.findIndex(step => step.do === 'wheel' && dispatcher.runs?.({ ingredient, action: 'wheel',
+    args: { ...(step.point !== undefined ? { wheel_point: step.point } : {}),
+      ...(step.modifiers !== undefined ? { wheel_modifiers: step.modifiers } : {}) },
+    ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false);
+  if (wheelStep !== -1) {
     throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to use the mouse wheel at step ${wheelStep + 1}. Nothing was done.`,
       { slug, executed: false });
   }
   try {
   for (let index = 0; index < steps.length; index += 1) {
-    const step = steps[index]!;
     const n = index + 1;
+    let resolvedStep = steps[index]!;
+    if ('ref' in resolvedStep && resolvedStep.ref !== undefined && !isBrowserElementRef(resolvedStep.ref)) {
+      stop(n, 'ref must be an observed element reference such as e12. Use the current page evidence or an observed selector');
+    }
+    if (resolvedStep.do === 'type' && resolvedStep.value_from !== undefined) {
+      try {
+        const name = browserDataReferenceName(resolvedStep.value_from);
+        const ref = name === undefined ? latestComputation
+          : browserBatchDataRef(browserBatchBindings(batchData, retainedOperations), name);
+        resolvedStep = typeFromData(resolvedStep, n, ref, current?.page);
+      }
+      catch (error) { return failed(n, error); }
+    }
+    const step = resolvedStep;
 
     if (step.do === 'data') {
       let result: Record<string, unknown>;
+      let branch: BrowserFilterBranch | undefined;
       try {
         if (step.describe !== undefined) result = describeBrowserData(step.describe);
         else {
-          const computed = runBrowserDataPipeline({ step, store: dataStore, scope: dataScope, latest: latestData,
-            assertActive: () => { assertHandoff(); signal?.throwIfAborted(); } });
+          const assertActive = () => { assertHandoff(); signal?.throwIfAborted(); };
+          const computed: ReturnType<typeof runBrowserDataPipeline> = step.classify
+            ? await classifyDataStep(step, n, dataScope, latestData, assertActive)
+            : runBrowserDataPipeline({ step, store: dataStore, scope: dataScope, latest: latestData,
+            latestIsCapture: latestData !== latestComputation, observedTable: tableForRead,
+            batch: browserBatchBindings(batchData, retainedOperations), retain: dataPlan.retainAt[n - 1],
+            batchSourceOutput: batchSourceOutput(index),
+            batchComputations: { position: n, prior: computations, following: steps.slice(index + 1) },
+            assertActive });
           latestData = computed.descriptor.data_ref;
-          result = browserDataResult(computed);
+          latestComputation = latestData;
+          recordComputation(n, step, computed);
+          branch = computed.filter_branch;
+          result = renderDataResult(step, computed, BATCH_READS_MAX_CHARS - readChars);
         }
       } catch (error) { return failed(n, error); }
-      rememberData(n, 'data', result);
+      rememberData(n, 'data', result, branch);
       if (current) {
         const size = readSize(result);
         current.reads.push({ step: n, data: size + readChars <= BATCH_READS_MAX_CHARS ? result
-          : { data_ref: result.data_ref, value_omitted: true, note: 'Batch output limit; use this data_ref in a later data-only call.' } });
+          : { data_ref: result.data_ref, ...(result.retained_data ? { retained_data: result.retained_data } : {}),
+            value_omitted: true, note: 'Batch output limit; use this data_ref in a later data-only call.' } });
         readChars += Math.min(size, BATCH_READS_MAX_CHARS - readChars);
         did(n, current, placeOf(current.url), 'processed retained browser data');
       } else {
         const size = readSize(result);
         const kept = size + readChars <= BATCH_READS_MAX_CHARS ? result
-          : { data_ref: result.data_ref, value_omitted: true, note: 'Batch output limit; request this result separately.' };
+          : { data_ref: result.data_ref, ...(result.retained_data ? { retained_data: result.retained_data } : {}),
+            value_omitted: true, note: 'Batch output limit; request this result separately.' };
         unattachedData.push({ step: n, ...kept }); readChars += Math.min(size, BATCH_READS_MAX_CHARS - readChars);
         done.push(`${n}. processed browser data`); doneSteps.push(n);
       }
@@ -3464,27 +4621,70 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     // Slice AD — and asks, each reading its tab's text and putting the question to a model, so three
     // tabs' questions take the time of one.
     if (step.do === 'read' || step.do === 'ask') {
-      const group: Array<{ n: number; step: ReadStep | AskStep; on: BatchTab }> = [];
-      for (let next = index; next < steps.length && (steps[next]!.do === 'read' || steps[next]!.do === 'ask'); next += 1) {
+      const groupedRead = step.do === 'read' && (step.urls !== undefined || step.urls_from !== undefined);
+      const groupName = groupedRead ? step.as : undefined;
+      const retainedGroup = groupedRead ? {
+        rows: [] as Record<string, unknown>[], sources: [] as BrowserDataSource[], parents: [] as string[], wholeTables: true,
+      } : undefined;
+      const group: Array<{ n: number; step: ReadStep | AskStep; on: BatchTab; addressIndex?: number }> = [];
+      let next = index;
+      for (; next < steps.length && (steps[next]!.do === 'read' || steps[next]!.do === 'ask'); next += 1) {
         const read = steps[next] as ReadStep | AskStep;
+        if (read.do === 'read' && (read.urls || read.urls_from !== undefined)) {
+          if (group.length) break;
+          const position = next + 1;
+          let addresses: readonly string[];
+          try {
+            const name = browserDataReferenceName(read.urls_from);
+            const ref = name !== undefined ? browserBatchDataRef(browserBatchBindings(batchData, retainedOperations), name)
+              : read.urls_from === BROWSER_DATA_LATEST_REF ? latestComputation : read.urls_from;
+            addresses = readGroups.get(position) ?? bindReadAddresses(position, readAddressesFromData(position, ref, read.url_field));
+            if (retainedGroup && !addresses.length && ref !== undefined) {
+              retainedGroup.sources.push(...dataStore.describe(dataScope, ref).sources);
+              retainedGroup.parents.push(ref);
+            }
+          } catch (error) { return failed(position, error); }
+          for (const [offset, url] of addresses.entries()) {
+            const addressIndex = offset + 1;
+            const addressed = { ...read, url };
+            const on = ready(position, await tabFor(addressed, position, addressIndex));
+            group.push({ n: position, step: addressed, on, addressIndex });
+          }
+          if (!addresses.length) {
+            const line = 'the complete retained result selected no addresses';
+            if (current) did(position, current, placeOf(current.url), line);
+            else { done.push(line); doneSteps.push(position); }
+          }
+          next++;
+          break;
+        }
         group.push({ n: next + 1, step: read, on: ready(next + 1, await tabFor(read, next + 1)) });
       }
       const turns = new Map<string, Promise<unknown>>();
-      const answers = await Promise.all(group.map(({ n: k, step: read, on }) => {
+      const answers = await Promise.all(group.map(({ n: k, step: read, on, addressIndex }) => {
         const turn = (turns.get(on.tab) ?? Promise.resolve())
-          .then(() => {
+          .then(async () => {
             if (read.do === 'read' && read.ref !== undefined && on.movedAt !== undefined) {
               stop(k, `read ref ${read.ref} belongs to the page before step ${on.movedAt} navigated; read the current page to obtain its refs`,
                 'DOM_SELECTOR_NOT_FOUND');
             }
+            if (read.do === 'read' && read.ready_seconds !== undefined) await readyOn(on.page, read.ready_seconds, pause);
             return read.do === 'ask' ? askPage(on.page, read, k) : readPage(on.page, read, k, false,
-              on.lastAction?.status === 'acknowledged' && on.lastAction.boundary);
+              on.lastAction?.status === 'acknowledged' && on.lastAction.boundary, addressIndex);
           })
           .then((answer) => ({ answer }), (error: unknown) => ({ error }));
         turns.set(on.tab, turn);
         return turn;
       }));
-      for (const [g, { n: k, step: read, on }] of group.entries()) {
+      // Reserve the grouped outlines first so the extra tables cannot crowd out a later page read.
+      const groupedOutlines = group.some(({ step, addressIndex }) => addressIndex !== undefined
+        && step.do === 'read' && (step.form ?? 'outline') === 'outline');
+      let tableRoom = groupedOutlines ? BATCH_READS_MAX_CHARS - readChars - answers.reduce((total, outcome) => {
+        if (!('answer' in outcome)) return total;
+        const { table_data: _table, ...view } = outcome.answer as Record<string, unknown>;
+        return total + readSize(view);
+      }, 0) : Infinity;
+      for (const [g, { n: k, step: read, on, addressIndex }] of group.entries()) {
         current = on;
         const outcome = answers[g]!;
         if ('error' in outcome) {
@@ -3492,9 +4692,14 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
             && read.from === undefined) on.failedWholeRead = k;
           failed(k, outcome.error);
         }
-        const { page, url, title, ...rawContent } = (outcome as { answer: Record<string, unknown> }).answer;
-        if (read.do === 'read') latestData = typeof rawContent.data_ref === 'string' ? rawContent.data_ref : undefined;
-        const content = g === group.length - 1 && dataFollows(index + group.length - 1, rawContent) && read.do === 'read' ? retainedOnly(rawContent) : rawContent;
+        const { page, url, title, table_data, ...rawContent } = (outcome as { answer: Record<string, unknown> }).answer;
+        if (read.do === 'read') {
+          latestData = typeof rawContent.data_ref === 'string' ? rawContent.data_ref : undefined;
+          if (read.as !== undefined && addressIndex === undefined) recordDataBinding(k, read, rawContent);
+        }
+        const finalRead = g === group.length - 1;
+        const primary = finalRead && addressIndex === undefined && dataFollows(next - 1, rawContent) && read.do === 'read'
+          ? retainedOnly(rawContent) : rawContent;
         if (typeof page === 'string') {
           if ((browserPageOwner(page)?.page ?? page) !== (browserPageOwner(on.page)?.page ?? on.page)) on.movedAt = k;
           on.page = page; on.tab = tabIdOf(page);
@@ -3502,17 +4707,56 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         batchBridge ??= browserPageOwner(on.page)?.bridge_id;
         if (typeof url === 'string') on.url = url;
         if (typeof title === 'string') on.title = title;
-        const size = readSize(content);
+        const visible = read.do === 'read' && read.form === 'text' && typeof primary.text === 'string'
+          ? { ...primary, page: on.page, ...(on.url !== undefined ? { url: on.url } : {}),
+            ...(on.title !== undefined ? { title: on.title } : {}) } : primary;
+        const visibleSize = readSize(visible);
+        const tableSize = table_data === undefined ? 0 : JSON.stringify(table_data).length;
+        const hasTable = table_data !== undefined && (addressIndex === undefined || tableSize <= tableRoom)
+          && readChars + visibleSize + tableSize <= BATCH_READS_MAX_CHARS;
+        const delivered = hasTable ? { ...visible, table_data } : visible;
+        const content = hasTable ? { ...primary, table_data } : primary;
+        if (hasTable) {
+          tableRoom -= tableSize;
+          const receipt = browserTablePlanReceipt(content, k);
+          if (receipt && flowRun !== undefined) flows.recordDataBinding(flowRun,
+            addressIndex === undefined ? receipt : { ...receipt, address_index: addressIndex });
+          rememberData(k, 'read', table_data as Record<string, unknown>);
+        }
+        const size = visibleSize + (hasTable ? tableSize : 0);
         const kept = readChars + size <= BATCH_READS_MAX_CHARS;
         if (kept) readChars += size;
-        on.reads.push({ step: k, ...(kept ? content : { not_read: `This batch's reads already hold ${String(readChars)} `
+        appendCapturedRead(on, { step: k, ...(addressIndex !== undefined ? { address_index: addressIndex } : {}),
+          ...(kept ? delivered : { not_read: `This batch's reads already hold ${String(readChars)} `
           + `characters, and together they hold at most ${String(BATCH_READS_MAX_CHARS)}: read this page in a call of its own.` }) });
+        if (retainedGroup && addressIndex !== undefined) {
+          const state = isBrowserReadState(rawContent.read_state) ? rawContent.read_state : undefined;
+          const status = state?.document_response_status;
+          const formData = rawContent.data_format === 'form_data';
+          const captions = isBridgeMediaTranscript(rawContent.transcript) ? rawContent.transcript : undefined;
+          const loading = state ? state.loading !== false : captions ? captions.tracks.some(track => track.state === 'loading') : !formData;
+          const truncated = state ? state.truncated !== false : captions ? captions.tracks_truncated || captions.omitted_cues > 0 : !formData;
+          const observed = formData ? rawContent.complete === true : captions ? captions.complete
+            : state?.source === 'bridge_read' && state.complete === true;
+          const complete = typeof page === 'string' && typeof url === 'string' && observed && !loading && !truncated
+            && rawContent.data_source_complete !== false && (status ?? 200) < 400;
+          const document = { page: on.page, url: on.url ?? '', title: on.title ?? '', complete };
+          const tableRef = (table_data as Record<string, unknown> | undefined)?.data_ref;
+          retainedGroup.wholeTables &&= kept && hasTable && complete && typeof tableRef === 'string'
+            && (state?.scope.kind === 'page' || state?.scope.kind === 'page_text');
+          retainedGroup.rows.push({ address_index: addressIndex, ...document, ...(status === undefined ? {} : { status }),
+            ...(typeof rawContent.data_ref === 'string' ? { data_ref: rawContent.data_ref } : {}),
+            ...(typeof tableRef === 'string' ? { table_data_ref: tableRef } : {}) });
+          retainedGroup.sources.push({ kind: 'read', ...document, truncated, loading,
+            ...(state ? { coverage: { scope: state.scope } } : formData || captions
+              ? { coverage: { representation: formData ? 'form_data' : 'transcript', selector: read.do === 'read' ? read.selector : undefined } } : {}) });
+        }
         if (read.do === 'ask') {
           on.finalSnapshot = undefined;
           did(k, on, placeOf(on.url), `asked the page “${read.question}”`);
           continue;
         }
-        if (kept) completedReads.push({ step: k, page: on.page, url: on.url, title: on.title, data: content });
+        if (kept && (addressIndex === undefined || finalRead)) completedReads.push({ step: k, page: on.page, url: on.url, title: on.title, data: content });
         if (kept && typeof content.outline === 'string' && read.find === undefined && (read.from === undefined || read.from === 0)) on.freshRead = { ...content, page: on.page,
           ...(on.url !== undefined ? { url: on.url } : {}), ...(on.title !== undefined ? { title: on.title } : {}) };
         rememberData(k, 'read', rawContent);
@@ -3520,19 +4764,33 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         on.finalSnapshot = kept && read.find === undefined && (read.from === undefined || read.ref !== undefined || read.selector !== undefined) && content.loading !== true
           && (typeof content.outline === 'string' || typeof content.text === 'string') ? on.page : undefined;
         if (kept) on.lastRead = on.page;
-        did(k, on, placeOf(on.url), `read ${read.ref !== undefined ? `element ${read.ref}` : read.selector !== undefined ? `the first ${read.selector} element` : 'the page'}${read.find !== undefined ? `, the part about “${read.find}”`
-          : read.form === 'text' ? ' as text' : ''}`);
+        const line = read.data_format === 'form_data' ? 'read native form entries'
+          : read.form === 'transcript' ? 'read timed captions'
+          : `read ${read.ref !== undefined ? `element ${read.ref}` : read.selector !== undefined ? `the first ${read.selector} element` : 'the page'}${read.find !== undefined ? `, the part about “${read.find}”`
+            : read.form === 'text' ? ' as text' : ''}`;
+        if (addressIndex === undefined) did(k, on, placeOf(on.url), line);
+        else {
+          on.lines.push(`${k}.${addressIndex} on ${placeOf(on.url)}: ${line}`);
+          if (finalRead) { done.push(`read ${group.length} selected addresses`); doneSteps.push(k); }
+        }
       }
-      index += group.length - 1;
+      // Publish complete whole-document table groups for later comparisons.
+      // A standalone reference leaves the batch's implicit current capture intact.
+      if (retainedGroup && (groupName !== undefined || retainedGroup.rows.length >= 2 && retainedGroup.rows.length <= 8
+        && retainedGroup.wholeTables)) {
+        retainReadGroup(n, groupName, retainedGroup.rows, retainedGroup.sources, retainedGroup.parents);
+      }
+      index = next - 1;
       continue;
     }
 
-    const on = ready(n, await tabFor(step, n));
+    let on = ready(n, await tabFor(step, n));
     on.finalSnapshot = undefined;
     // Return a new document before a form plan authored against its predecessor
     // waits, types or posts there. Same-document forms and read/table pagination
     // remain batchable; no pending form step is replayed or silently completed.
-    const formAhead = ['type', 'submit', 'upload'].includes(step.do) || step.do === 'wait' && (() => {
+    const formAhead = ['type', 'submit', 'upload'].includes(step.do) || step.do === 'table' && step.choices !== undefined
+      || step.do === 'wait' && (() => {
       for (const next of steps.slice(index + 1)) {
         if (next.page !== undefined || next.url !== undefined || ['read', 'ask', 'table', 'collect', 'go', 'back', 'reload', 'close'].includes(next.do)) return false;
         if (['type', 'submit', 'upload'].includes(next.do)) return true;
@@ -3554,30 +4812,166 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     // Every step but a read may change what the tabs show.
     listed = undefined;
 
+    if (step.do === 'table' && step.choices) {
+      const page = on.page;
+      let url = on.url ?? observedView?.(page)?.url;
+      let title = on.title ?? '';
+      let ordinal = 0;
+      const deadline = performance.now() + BROWSER_CHOICE_TABLE_TIMEOUT_MS;
+      const remainingMs = () => {
+        signal?.throwIfAborted();
+        assertHandoff();
+        const remaining = Math.ceil(deadline - performance.now());
+        if (remaining <= 0) throw new IngredientError('DOM_CHECK_FAILED', 'The comparison reached its time limit', { slug });
+        return remaining;
+      };
+      const checkPage = (out: Record<string, unknown>) => {
+        remainingMs();
+        if (out.page !== page || typeof out.url !== 'string' || url !== undefined && out.url !== url) {
+          throw new IngredientError('DOM_PAGE_NOT_MATCHING', 'The page or address changed during comparison', { slug });
+        }
+        url = out.url;
+        if (typeof out.title === 'string') title = out.title;
+      };
+      const result = await readBrowserChoiceTable({ choices: step.choices, choose: step.choose, assertActive: remainingMs,
+        inspect: async (target) => {
+          const state = await readPage(page, { do: 'read', ...target, chars: 500 }, n + (++ordinal) * BROWSER_ACT_MAX_STEPS, true);
+          checkPage(state);
+          return state;
+        },
+        fill: async (choice, value) => {
+          const text = String(value);
+          await askTrial(n, on, { action: 'type', element: { role: choice.kind === 'select' ? 'list' : 'checkbox', label: choice.label }, text, url });
+          remainingMs();
+          on.wrote = true;
+          on.seen = 'changed';
+          const out = await send(n, 0, 'fill', { page, ref: choice.ref, value: text }, choice.ref,
+            remainingMs(), on, undefined, `table${n}.choice${++ordinal}`);
+          if (out.filled !== true || out.challenge) {
+            throw new IngredientError('DOM_WRITE_FAILED', 'The Browser Bridge could not confirm the comparison selection', { slug });
+          }
+        },
+        capture: async () => {
+          const out = await send(n, 0, 'read_table', { page, ...(step.ref ? { ref: step.ref } : { selector: step.selector }) },
+            'the comparison table', remainingMs(), on, undefined, `table${n}.capture${++ordinal}`);
+          checkPage(out);
+          return out;
+        },
+      });
+      if (result.configurations.length && url !== undefined) {
+        const complete = result.failure === undefined;
+        const dataColumns = result.selected ? browserTableColumns(result.columns) : undefined;
+        const records = dataColumns && result.configurations.map(configuration =>
+          Object.fromEntries(dataColumns.map(({ field }, column) => [field, configuration.rows[0]![column]!])));
+        const selection = step.choose && result.selected ? { verified: true, column: step.choose.column, order: step.choose.order,
+          values: result.selected.values, tied: result.selected.tied } : undefined;
+        const source: BrowserDataSource = { kind: 'table', page, url, title, complete, truncated: false, loading: false,
+          coverage: { combinations: result.configurations.length, columns: result.columns, control_labels: result.controlLabels } };
+        try {
+          const saved = dataStore.keep(dataScope, records ?? result.configurations, [source]);
+          latestData = saved.descriptor.data_ref;
+          if (step.as !== undefined) recordDataBinding(n, step, { data_ref: latestData });
+          rememberData(n, 'table', { data_ref: latestData });
+          if (complete) {
+            const remaining = Math.max(0, BATCH_READS_MAX_CHARS - readChars);
+            const header = { count: result.configurations.length, control_labels: result.controlLabels, columns: result.columns,
+              last_values: result.selected?.values ?? result.configurations.at(-1)!.values, busy_waits_ms: result.busyWaits,
+              ...(selection && records && result.selected ? { selection: { ...selection, record: records[result.selected.index] },
+                data_columns: dataColumns } : {}) };
+            const comparison = { ...header, ...browserDataResult(saved, remaining - readSize(header) - 48) };
+            const content = { step: n, comparison };
+            const size = readSize(content);
+            on.reads.push(size <= remaining ? content : { step: n, comparison: {
+              count: result.configurations.length, data_ref: latestData, source_complete: true, value_omitted: true,
+              ...(selection ? { selection } : {}) } });
+            readChars += Math.min(size, remaining);
+          }
+        } catch (error) {
+          return failed(n, result.failure?.error ?? error);
+        }
+      }
+      if (result.failure !== undefined) return failed(n, result.failure.error);
+      on.url = url;
+      on.title = title;
+      on.seen = 'read';
+      did(n, on, placed(), `compared ${result.configurations.length} combinations`
+        + (result.selected ? ' and verified the chosen result' : ''));
+      continue;
+    }
+
     if (step.do === 'table') {
       const collected = continuedTables.get(index);
       continuedTables.delete(index);
       const continued = collected?.page === on.page && collected.url === on.url ? collected : undefined;
+      let recovered = step.url === undefined ? recoveredReads.get(on.page) : undefined;
+      const observed = recovered?.source_page !== undefined ? retiredTable(recovered.source_page, step.selector) : undefined;
+      if (recovered && !observed) stop(n, 'The earlier document has no verified table for this selector.', 'DOM_PAGE_NOT_MATCHING');
       const out = continued ?? await send(n, 0, 'read_table', { page: on.page,
         ...(step.ref ? { ref: step.ref } : step.selector ? { selector: step.selector } : {}) }, 'the table', undefined, on)
-        .catch((error: unknown) => failed(n, error));
+        .then(out => observed ? verifyRecoveredTable(out, before, observed.url, observed.columns) : out)
+        .catch(async (error: unknown) => {
+          if (recovered) throw error;
+          const restored = await recoverTable(n, on.page, step, error);
+          if (!restored) throw error;
+          // A previous table may have read the current document in this tab.
+          // Keep that receipt separate from the fresh read of the earlier address.
+          if (on.lines.length) adopt(restored.currentTab.page, restored.currentTab.url, restored.currentTab.title);
+          else tabs.splice(tabs.indexOf(on), 1);
+          on = ready(n, adopt(restored.tab.page, restored.tab.url, restored.tab.title, restored.opened));
+          at = placeOf(on.url);
+          recovered = { page: restored.tab.page, url: restored.tab.url,
+            ...(step.selector !== undefined ? { source_page: before } : {}) };
+          if (recovered.source_page !== undefined) recoveredReads.set(restored.tab.page, recovered);
+          return restored.out;
+        })
+        .catch((error: unknown) => {
+          if (step.url !== undefined && on.url === new URL(step.url).href && error instanceof IngredientError
+            && error.details?.bridge_error_code === 'selector_not_found' && error.message === BRIDGE_TABLE_NOT_FOUND_MESSAGE) {
+            on.failedAddressTable = n;
+          }
+          return failed(n, error);
+        });
+      const remaining = Math.max(0, BATCH_READS_MAX_CHARS - readChars);
       let captured: Record<string, unknown>;
-      try { captured = retainTable(out); } catch (error) { return failed(n, error); }
+      try { captured = retainTable(out, remaining, step.link_column); } catch (error) { return failed(n, error); }
+      if (step.expected_unique_headers) {
+        const expected = new Set(step.expected_unique_headers);
+        const headings = (captured.columns as string[]).filter(label => expected.has(label));
+        if (new Set(headings).size !== headings.length) {
+          stop(n, 'a saved table column name now identifies more than one column. Inspect the current headings before using its values',
+            'RECIPE_HAND_OFF');
+        }
+      }
       latestData = typeof captured.data_ref === 'string' ? captured.data_ref : undefined;
+      recordDataBinding(n, step, captured, recovered);
       if (typeof captured.page === 'string') on.page = captured.page;
       if (typeof captured.url === 'string') on.url = captured.url;
-      // The source rows are useful evidence when a later projection changes
-      // their shape. Keep a continued table inline within the existing cap.
-      const content = !continued && dataFollows(index, captured) ? retainedOnly(captured) : captured;
+      const consumed = !continued && dataFollows(index, captured);
+      const content = consumed ? retainedOnly(captured) : captured;
       const size = readSize(content);
-      const remaining = Math.max(0, BATCH_READS_MAX_CHARS - readChars);
       if (size > remaining && typeof captured.data_ref !== 'string') stop(n, 'table exceeds this batch output bound and was not retained; narrow the table or read it separately');
-      const emitted = size > remaining ? { ...browserRetainedData(dataStore.describe(dataScope, captured.data_ref as string), remaining - 128),
-        note: 'Table retained; rows omitted by the batch output limit. Query this data_ref in a data-only step.' } : content;
+      let emitted = content;
+      if (size > remaining) {
+        const compact = { ...browserRetainedData(dataStore.describe(dataScope, captured.data_ref as string), remaining - 128),
+          note: 'Table retained; rows omitted by the batch output limit. Query this data_ref in a data-only step.' };
+        const links = isBridgeTableNavigationLinks(captured.navigation_links)
+          ? { ...compact, page: captured.page, url: captured.url, navigation_links: captured.navigation_links } : compact;
+        emitted = readSize(links) <= remaining ? links : compact;
+      }
       on.reads.push({ step: n, table: emitted }); readChars += Math.min(readSize(emitted), remaining);
+      if (emitted === content && captured.data_source_complete === true && typeof captured.data_ref === 'string'
+        && Array.isArray(captured.columns) && Array.isArray(captured.rows)) {
+        if (!consumed) tablePreviews.set(captured.data_ref, undefined);
+        else {
+          const fields = { page: captured.page, url: captured.url, title: captured.title,
+            columns: captured.columns, rows: captured.rows };
+          const chars = readSize(fields);
+          if (chars <= BATCH_INLINE_DATA_VALUE_CHARS) tablePreviews.set(captured.data_ref, { table: emitted, fields, chars });
+        }
+      }
       rememberData(n, 'table', captured);
       on.seen = 'read';
-      did(n, on, placed(), 'read and retained the table');
+      did(n, on, placed(), recovered ? 'read and retained the table at its earlier address' : 'read and retained the table');
       continue;
     }
 
@@ -3586,8 +4980,10 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       //   of a draft included (2026-11-23, the owner: "make Collects that turn pages read too", then "ditch that ask for
       //   try it"). D-402 slice C asked once here in a trial.
       const positional = browserCollectNeedsStructure(step);
-      const collection = await collectBrowserPages({ spec: step, retainForData: dataFollows(index),
-        maxChars: dataFollows(index) ? BROWSER_DATA_LIMITS.bytes : BATCH_READS_MAX_CHARS - readChars,
+      // Every collection is retained. The display budget applies to its
+      // receipt, independently of whether a data step already follows.
+      const collection = await collectBrowserPages({ spec: step, retainForData: true,
+        maxChars: BROWSER_DATA_LIMITS.bytes,
         assertActive: () => { signal?.throwIfAborted(); assertHandoff(); },
         // 2026-11-21 (D-402, task I, live) — a page read while it loads, with no Next link: ready first, then read again.
         ready: async (ms) => (await readyOn(on.page, ms / 1000, pause)) !== undefined,
@@ -3614,28 +5010,155 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         },
       }).catch((error: unknown) => failed(n, error));
       on.collected = true;
+      // Processing can be complete within the caller's page limit while the
+      // listing still has a continuation. Keep both facts in retained data.
+      const pagination = step.next === undefined ? undefined : {
+        exhausted: collection.complete,
+        stop_reason: collection.stop_reason,
+        ...(collection.next_url && collection.next_url.length <= 512 ? { next_url: collection.next_url } : {}),
+      };
       const source: BrowserDataSource = { kind: 'collection', page: on.page, url: on.url ?? '', title: on.title ?? '',
         complete: collection.complete || collection.coverage.complete, truncated: collection.stop_reason === 'page_truncated',
-        loading: collection.coverage.loading_pages > 0, coverage: { ...collection.coverage, pages: collection.pages } };
+        loading: collection.coverage.loading_pages > 0, coverage: { ...collection.coverage, pages: collection.pages,
+          ...(pagination ? { pagination } : {}) } };
       const issues = browserCollectionIssue(collection);
       if (issues) source.issues = issues;
       let saved;
       try { saved = dataStore.keep(dataScope, collection.records.map(record => record.values), [source]); }
       catch (error) { return failed(n, error); }
       latestData = saved.descriptor.data_ref;
+      if (step.as !== undefined) recordDataBinding(n, step, { data_ref: latestData });
       rememberData(n, 'collection', { data_ref: latestData });
-      const { records: _records, ...summary } = collection;
+      const { records, ...summary } = collection;
       const consumed = dataFollows(index, { data_ref: latestData });
-      const emitted = { ...(consumed ? { ...summary, records_omitted: true } : collection),
-        data_ref: latestData, data_fields: saved.descriptor.fields, data_source_complete: saved.descriptor.source_complete,
-        ...(!consumed ? { data_hint: browserDataHint(saved) } : {}) };
+      const limit = Math.min(BROWSER_COLLECT_MAX_CHARS, BATCH_READS_MAX_CHARS - readChars);
+      const fits = (view: Record<string, unknown>) => JSON.stringify(view).length <= limit;
+      const retained = { data_ref: latestData, data_source_complete: saved.descriptor.source_complete };
+      const fullSummary = { ...summary, ...retained, data_fields: saved.descriptor.fields, records_omitted: true };
+      const nextUrl = collection.next_url;
+      let emitted: Record<string, unknown> = fits(fullSummary) ? fullSummary : {
+        ...retained, complete: collection.complete, count: collection.count, scanned: collection.scanned,
+        stop_reason: collection.stop_reason, coverage: collection.coverage, records_omitted: true, pages_omitted: true,
+        ...(nextUrl !== undefined ? { next_url: nextUrl } : {}),
+      };
+      const stoppedOnNextPage = on.movedAt === n && collection.stop_reason === 'items_not_found' && collection.coverage.pages_processed > 0;
+      let continuation: Record<string, unknown> | undefined;
+      if (limit - JSON.stringify(emitted).length >= 384 && (nextUrl !== undefined || stoppedOnNextPage)) {
+        const { page: _page, url: _url, asked: _asked, ...capture } = step;
+        const append = { do: 'data', pipeline: [
+          { transform: 'flatten', array: [{ data_ref: latestData }, '$input'], depth: 1 },
+          { transform: 'unique', keys: capture.dedupe_by ?? Object.keys(capture.fields) },
+        ] };
+        const steps = [capture, append];
+        if (nextUrl !== undefined) {
+          continuation = { kind: 'next_window', steps: [{ do: 'go', page: on.page, address: nextUrl }, ...steps] };
+        } else {
+          // The collector reached a document without matching rows. Present
+          // the current view while preserving the captured prefix and its scope.
+          const view = await readPage(on.page, { do: 'read', form: 'outline', chars: 1_000 }, n, true).catch(() => undefined);
+          if (view?.page === on.page && typeof view.url === 'string' && view.url === on.url
+            && typeof view.outline === 'string' && view.outline.length <= 1_200) {
+            const targets = view.interaction_targets;
+            const sameAddress = isBrowserInteractionTargets(targets) && targets.scope === 'page'
+              && targets.source_complete && targets.items_complete ? targets.items.filter(item => {
+                if (item.tag !== 'a' || item.frame_path?.length || !item.actions.includes('click')) return false;
+                const control = controlOf(on.page, item.ref);
+                return control?.href === on.url && !control?.opensNewTab;
+              }) : [];
+            const link = sameAddress.length === 1 ? sameAddress[0] : undefined;
+            continuation = { kind: 'after_recovery', steps, stopped_view: { page: view.page, url: view.url,
+              title: view.title, outline: view.outline, truncated: view.truncated === true, loading: view.loading === true },
+              ...(link ? { retry_steps: [{ do: 'click', page: on.page, ref: link.ref, success_when: { shows: capture.items } }, ...steps] } : {}) };
+          }
+        }
+      }
+      if (continuation !== undefined && fits({ ...emitted, continuation })) emitted = { ...emitted, continuation };
+      if (!consumed || collection.linked_targets) {
+        const { records_omitted: _omitted, ...metadata } = emitted;
+        const inline = { ...metadata, records };
+        // Ready-to-run continuation and coverage take priority over inline rows.
+        if (fits(inline)) emitted = inline;
+      }
+      if (!consumed) {
+        const withHint = { ...emitted, data_hint: browserDataHint(saved) };
+        if (fits(withHint)) emitted = withHint;
+      }
       on.reads.push({ step: n, collection: emitted });
-      readChars += JSON.stringify(emitted).length;
+      readChars = Math.min(BATCH_READS_MAX_CHARS, readChars + JSON.stringify(emitted).length);
       did(n, on, placed(), `collected ${collection.count} records from ${collection.pages.length} pages; ${collection.stop_reason}`);
       continue;
     }
 
     if (step.do === 'wait') {
+      if (step.playback_seconds !== undefined) {
+        refusesRef(n, on, step.ref);
+        const players = step.playback_players;
+        players?.forEach(player => refusesRef(n, on, player.ref));
+        const minimum = step.playback_seconds;
+        const checkedCheckpoint = (checkpoint: unknown, playback: BrowserPlaybackObservation) =>
+          isBrowserPlaybackObservation(checkpoint) && checkpoint.ref === playback.ref && checkpoint.kind === playback.kind
+          && checkpoint.loaded_source === playback.loaded_source && checkpoint.state === 'playing' && checkpoint.rate === 1
+          && checkpoint.observed_continuous_playback_seconds !== undefined
+          && checkpoint.observed_continuous_playback_seconds >= minimum / 2
+          && checkpoint.observed_continuous_playback_seconds < minimum ? checkpoint : undefined;
+        const timeout = Math.round(browserActStepCheckSeconds(step) * 1000);
+        const result = await send(n, 0, 'wait_for_playback', { page: on.page,
+          ...(players !== undefined ? { playback_players: players }
+            : step.ref !== undefined ? { ref: step.ref } : { selector: step.selector }),
+          playback_seconds: minimum, timeout_ms: timeout }, 'native playback',
+        Math.min(BRIDGE_COMMAND_MAX_TIMEOUT_MS, timeout + 5_000), on).catch((error: unknown) => failed(n, error));
+        if (typeof result.waited_ms !== 'number' || !Number.isFinite(result.waited_ms) || result.waited_ms < 0) {
+          return stop(n, 'the Browser Bridge did not confirm a native playback observation');
+        }
+        let playback_wait: Record<string, unknown>;
+        let description: string;
+        if (players) {
+          const outcomes = result.playback_results;
+          if (!Array.isArray(outcomes) || outcomes.length !== players.length || !outcomes.every(isBrowserPlaybackWaitResult)
+            || outcomes.some((item, index) => 'playback' in item && (
+              (players[index]!.ref !== undefined && item.playback.ref !== players[index]!.ref)
+              || (item.outcome === 'met' && item.playback.observed_continuous_playback_seconds! < minimum)))) {
+            return stop(n, 'the Browser Bridge did not confirm each requested player and its playback result');
+          }
+          playback_wait = { minimum_seconds: minimum, waited_ms: result.waited_ms, players: outcomes.map((item, index) => {
+            const target = players[index]!;
+            if (item.outcome !== 'met') return { target, ...item };
+            const { checkpoint, ...observed } = item;
+            const mid = checkedCheckpoint(checkpoint, item.playback);
+            return { target, ...observed, ...(mid ? { checkpoint: mid } : {}) };
+          }) };
+          description = `observed ${players.length} native players for a shared ${minimum}s uninterrupted playback check`;
+        } else {
+          const playback = result.playback;
+          if (!isBrowserPlaybackObservation(playback) || playback.observed_continuous_playback_seconds === undefined
+            || typeof result.found !== 'boolean' || (step.ref !== undefined && playback.ref !== step.ref)) {
+            return stop(n, 'the Browser Bridge did not confirm a native playback observation');
+          }
+          const span = playback.observed_continuous_playback_seconds;
+          playback_wait = { ...playback, minimum_seconds: minimum, waited_ms: result.waited_ms };
+          if (!result.found || span < minimum) {
+            const seek = playback.observed_seek ? '. A seek was observed' : '';
+            return stop(n, `observed ${span}s of uninterrupted playback within the wait for ${minimum}s. ${
+              playback.kind === 'video' ? 'Video' : 'Audio'} is ${playback.state} at ${playback.position_seconds}s${seek}`,
+            'DOM_CHECK_FAILED', { playback_wait });
+          }
+          on.lastCheck = { step: n, status: 'passed' };
+          const mid = checkedCheckpoint(result.playback_checkpoint, playback);
+          if (mid) playback_wait.checkpoint = mid;
+          description = `observed ${span}s of uninterrupted playback at normal speed on ${playback.ref}`;
+        }
+        const read = { step: n, playback_wait };
+        const size = readSize(read);
+        if (size <= BATCH_READS_MAX_CHARS - readChars) {
+          on.reads.push(read);
+          readChars += size;
+        } else {
+          on.reads.push({ step: n, not_read: 'The playback evidence exceeded the batch read limit. Observe these players in a separate call.' });
+        }
+        on.seen = 'read';
+        did(n, on, placed(), description);
+        continue;
+      }
       // Slice AO — whether any step before it here may have changed the page.
       const untouched = on.seen !== 'changed';
       // Slice Y — a wait is for the page to change.
@@ -3690,6 +5213,28 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
           .catch(() => undefined);
         const looked = (Date.now() - begun) / 1000;
         if (look !== undefined && typeof look.changed === 'boolean') {
+          if (flowRun !== undefined && look.page === before && typeof look.url === 'string' && typeof look.html === 'string'
+            && look.truncated === false && look.loading !== true
+            && steps.slice(n).some(next => next.do === 'download' && next.ref !== undefined)) {
+            flows.recordRead(flowRun, { page: before, url: look.url, html: look.html, truncated: false, position: n });
+          }
+          const next = steps[index + 1];
+          const remaining = seconds - looked;
+          // Visible content can settle before the document finishes loading.
+          // Spend only the remaining requested wait on a post-submit page read.
+          const observeReadiness = look.loading === true && remaining > 0 && on.lastAction?.step === n - 1
+            && on.lastAction.submissionRequested === true && next?.do === 'read' && next.ref === undefined
+            && next.selector === undefined && next.find === undefined && next.from === undefined
+            && (next.page === undefined || next.page === on.page) && next.url === undefined
+            && next.urls === undefined && next.urls_from === undefined
+            && next.data_format !== 'form_data' && next.form !== 'transcript';
+          if (observeReadiness) {
+            const ready = await readyOn(on.page, remaining, pause);
+            const elapsed = tenths((Date.now() - begun) / 1000);
+            did(n, on, placed(), ready !== undefined ? `waited ${elapsed} s and observed document readiness before reading`
+              : `waited ${elapsed} s; document readiness was not established before reading`);
+            continue;
+          }
           did(n, on, placed(), !look.changed ? `waited ${tenths(looked)} s; the page did not change after it was last read`
             : look.settled === true ? `waited ${tenths(looked)} s: the page had changed since it was read, and held still`
             : `waited ${tenths(looked)} s: the page changed and was still changing`);
@@ -3754,21 +5299,39 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         }
       }
       on.seen = 'changed';
+      const amount = readBridgeScrollAmount(step.percent, step.viewports, step.to);
       const out = await send(n, 0, 'scroll', { page: on.page, ...element,
-        ...(step.screen !== undefined ? { screen: step.screen } : { to: step.to ?? 'next' }) },
+        ...(amount ?? (step.screen !== undefined ? { screen: step.screen } : { to: step.to ?? 'next' })) },
       element.ref ?? element.selector ?? 'the page', undefined, on).catch((error: unknown) => failed(n, error));
       const screens = typeof out.screen === 'number' && typeof out.screens === 'number'
         ? ` (screen ${String(out.screen)} of ${String(out.screens)})` : '';
-      const movement = step.screen !== undefined ? `to screen ${step.screen}` : ({
+      const movement = step.percent !== undefined ? `toward ${step.percent}%`
+        : step.viewports !== undefined ? `${step.viewports} viewport(s) ${step.to === 'previous' ? 'up' : 'down'}`
+          : step.screen !== undefined ? `to screen ${step.screen}` : ({
         top: 'to the top', bottom: 'to the bottom', previous: 'up a screen', next: 'down a screen',
         left: 'left a screen', right: 'right a screen',
       })[step.to ?? 'next'];
+      const position = out.scroll_position as { offset?: unknown; range?: unknown } | undefined;
+      const where = amount && typeof position?.offset === 'number' && typeof position.range === 'number'
+        ? ` (at ${position.offset} of ${position.range} px)` : screens;
       did(n, on, placed(), `scrolled ${element.ref === undefined && element.selector === undefined ? 'the page' : named(step)} `
-        + `${movement}${screens}`);
+        + `${movement}${where}`);
       continue;
     }
 
     if (step.do === 'download') {
+      const generation = on.lastAction;
+      if (step.ref !== undefined && generation?.file_links_absent_before && generation.before_page === on.page && generation.before_url) {
+        const address = hrefOf?.(on.page, step.ref);
+        const fragment = generation.before_url.split('#', 1)[0] + '#';
+        if (address?.startsWith(fragment) && address.length > fragment.length) {
+          const state = await observeAfterAction(on, n);
+          const generated = state?.file_links_absent_before && generatedFileView(state);
+          if (generated && hrefOf?.(on.page, step.ref) === address && !generated.files.some(file => file.step.ref === step.ref)) {
+            stop(n, 'the selected link only jumps within this page. Use the generated file links in the fresh view', 'DOM_CHECK_FAILED');
+          }
+        }
+      }
       // Slice AP — a file the page links to, kept among the owner's files; the page stays as it is.
       if (step.address === undefined) refusesRef(n, on, step.ref);
       // D-402 slice B4 (§4 rule 3) — a link named by its text, as a recipe made from a job names it, is
@@ -3777,11 +5340,12 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       // D-345 slice E — fetched by the server first when its address is known.
       const linked = found?.ref ?? step.ref;
       const address = step.address ?? (linked !== undefined ? hrefOf?.(on.page, linked) : undefined);
+      const sourcePage = on.page;
+      const observed = step.address === undefined && address !== undefined ? observedView?.(sourcePage) : undefined;
+      const observedSource = linkedDownloadSource(sourcePage, observed?.url, observed?.title);
       const served = address !== undefined ? await savedByServer?.(address, n).catch((error: unknown) => failed(n, error)) : undefined;
       if (served !== undefined && !('unfetched' in served)) {
-        on.files.push({ step: n, file_ref: served.file_ref, filename: served.filename, mime_type: served.mime_type,
-          size_bytes: served.size_bytes });
-        completedFiles.push(on.files.at(-1)!);
+        recordFile(on, n, served, { ...downloadedAddress(served.address), ...observedSource });
         did(n, on, placed(), `saved ${step.address !== undefined ? step.address : `the file ${named(step)} links to`} among `
           + `your files as ${served.filename}`);
         continue;
@@ -3793,9 +5357,9 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       step.address ?? element.ref ?? element.selector ?? 'the link', BRIDGE_COMMAND_MAX_TIMEOUT_MS, on)
         .catch((error: unknown) => failed(n, withServerMiss(error, unfetched)));
       const kept = await keepFile(out, n).catch((error: unknown) => failed(n, error));
-      on.files.push({ step: n, file_ref: kept.file_ref, filename: kept.filename, mime_type: kept.mime_type,
-        size_bytes: kept.size_bytes });
-      completedFiles.push(on.files.at(-1)!);
+      const linkedSource = step.address === undefined && out.page === sourcePage
+        ? linkedDownloadSource(sourcePage, out.url, out.title) : {};
+      recordFile(on, n, kept, { ...downloadedAddress(out.address), ...linkedSource });
       did(n, on, placed(), `saved ${step.address !== undefined ? step.address : `the file ${named(step)} links to`} among `
         + `your files as ${kept.filename}`);
       continue;
@@ -3843,22 +5407,44 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         stop(n, 'a drag needs fresh refs from the current document', 'DOM_SELECTOR_NOT_FOUND');
       }
       const element = await elementOf(n, on, step);
+      const range = browserDragSameTarget(step, step.drop) && step.point && step.drop.point
+        ? { from: step.point, to: step.drop.point } : undefined;
+      const dragModifiers = step.modifiers === undefined ? {} : { drag_modifiers: step.modifiers };
       if (trialAsk !== undefined) {
         const source = await describedOn(n, on, element);
-        const drop = await send(n, 5, 'describe', { page: on.page, ...step.drop }, named(step.drop))
-          .catch((error: unknown) => failed(n, error));
-        await askTrial(n, on, { action: 'drag', destination: typeof drop.label === 'string' && drop.label.trim() !== ''
-          ? drop.label : named(step.drop) }, source);
+        if (range) await askTrial(n, on, { action: 'drag', drag_selection: range, ...dragModifiers }, source);
+        else {
+          const drop = await send(n, 5, 'describe', { page: on.page, ...step.drop }, named(step.drop))
+            .catch((error: unknown) => failed(n, error));
+          const label = typeof drop.label === 'string' && drop.label.trim() !== '' ? drop.label : named(step.drop);
+          const targetPoint = step.drop.point ? ` at (${step.drop.point.x}, ${step.drop.point.y})` : '';
+          const sourcePoint = step.point ? ` from (${step.point.x}, ${step.point.y}) on the source` : '';
+          await askTrial(n, on, { action: 'drag', destination: label + targetPoint + sourcePoint, ...dragModifiers }, source);
+        }
       }
       const before = on.page;
       on.seen = 'changed';
-      const out = await send(n, 0, 'drag', { page: on.page, ...element, drop: step.drop }, named(step), undefined, on)
+      const out = await send(n, 0, 'drag', { page: on.page, ...element, ...(step.point ? { point: step.point } : {}),
+        ...dragModifiers, drop: step.drop }, named(step), undefined, on)
         .catch((error: unknown) => failed(n, error));
-      if (out.dropped !== true) stop(n, 'the browser did not confirm that the drop was delivered', 'ACTION_DELIVERY_UNCERTAIN');
+      const resized = range !== undefined && out.resized === true;
+      const adjusted = range !== undefined && out.adjusted === true;
+      const selected = out.selected === true;
+      const dragged = out.dragged === true;
+      const dropped = out.dropped === true;
+      if (!dragged && !selected && !resized && !adjusted && !dropped) {
+        stop(n, range ? 'the browser did not confirm the pointer drag' : 'the browser did not confirm that the drop was delivered', 'ACTION_DELIVERY_UNCERTAIN');
+      }
       on.wrote = true;
       if (out.moved === true || on.page !== before) on.movedAt = n;
       if (out.moved === true && typeof out.page !== 'string') on.unanswered = true;
-      did(n, on, placed(), `dropped ${named(step)} onto ${named(step.drop)}`);
+      const pointerReceipt = out.drag_start_cancelled === true ? `released on ${named(step.drop)} after the page canceled the HTML drag`
+        : range ? `dragged within ${named(step)}` : `dragged ${named(step)} to ${named(step.drop)}`;
+      did(n, on, placed(), resized ? `resized ${named(step)}` : adjusted ? `adjusted ${named(step)}`
+        : selected ? range ? `selected a range in ${named(step)}` : `selected a range from ${named(step)} to ${named(step.drop)}`
+          : dragged ? pointerReceipt
+          : (range ? `dropped within ${named(step)}` : `dropped ${named(step)} onto ${named(step.drop)}`)
+          + (step.modifiers ? ` while holding ${step.modifiers.join(' + ')}` : ''));
       await readAfter(n, on, step.then_read, step.then_read_form);
       continue;
     }
@@ -3870,6 +5456,20 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         await askTrial(n, on, { action: 'seek', at_seconds: step.at_seconds }, await describedOn(n, on, element));
       }
       on.seen = 'changed';
+      if (step.then_capture) {
+        const out = await send(n, 0, 'seek_video_frame_ocr', { page: on.page, ...element, format: 'png',
+          sample: { source_url: step.then_capture.source_url, time_seconds: step.at_seconds } },
+          named(step), undefined, on).catch((error: unknown) => failed(n, error));
+        on.wrote = true;
+        try {
+          assertHandoff();
+          signal?.throwIfAborted();
+          frames.push({ step: n, ...keepPreparedVideoFrame(out, recipe_run_id, CORE_DOM_ACT_SLUG,
+            { capture: step.then_capture, seconds: step.at_seconds }) });
+        } catch (error) { return failed(n, error); }
+        did(n, on, placed(), `sampled ${named(step)} at ${frames.at(-1)!.time_seconds}s`);
+        continue;
+      }
       const out = await send(n, 0, 'seek_media', { page: on.page, ...element, at_seconds: step.at_seconds },
         named(step), undefined, on).catch((error: unknown) => failed(n, error));
       if (typeof out.seeked_to !== 'number' || !Number.isFinite(out.seeked_to) || typeof out.paused !== 'boolean') {
@@ -3884,13 +5484,17 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     if (step.do === 'wheel') {
       refusesRef(n, on, step.ref);
       const element = await elementOf(n, on, step);
-      const { direction, pixels } = step;
-      const movement = `${direction} ${pixels} CSS pixels`;
+      const { direction, pixels, point, modifiers } = step;
+      const position = point === undefined ? '' : ` at offset (${point.x}, ${point.y}) from the target's top-left`;
+      const held = modifiers ? ` while holding ${modifiers.join(' + ')}` : '';
+      const movement = `${direction} ${pixels} CSS pixels${position}${held}`;
       if (trialAsk !== undefined) {
         await askTrial(n, on, { action: 'wheel', text: movement }, await describedOn(n, on, element));
       }
       on.seen = 'changed';
-      const out = await send(n, 0, 'wheel', { page: on.page, ...element, direction, pixels }, named(step), undefined, on)
+      const out = await send(n, 0, 'wheel', { page: on.page, ...element, direction, pixels,
+        ...(point !== undefined ? { wheel_point: point } : {}),
+        ...(modifiers !== undefined ? { wheel_modifiers: modifiers } : {}) }, named(step), undefined, on)
         .catch((error: unknown) => failed(n, error));
       if (out.wheel_dispatched !== true || typeof out.wheel_prevented !== 'boolean') {
         stop(n, 'the browser did not confirm the wheel gesture', 'ACTION_DELIVERY_UNCERTAIN');
@@ -3948,17 +5552,179 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     // Typing, a click, a key and a sent form, as slices J to U do them, on the step's tab.
     const point = step.do === 'click' ? step.point : undefined;
     const modifiers = step.do === 'click' ? step.modifiers : undefined;
-    if ((point !== undefined || modifiers !== undefined) && step.ref !== undefined && on.movedAt !== undefined) {
-      const gesture = point !== undefined ? 'clicking a position' : 'clicking with modifiers';
+    const button = step.do === 'click' ? step.button : undefined;
+    if ((point !== undefined || modifiers !== undefined || button !== undefined) && step.ref !== undefined && on.movedAt !== undefined) {
+      const gesture = button ? `${button}-clicking` : point !== undefined ? 'clicking a position' : 'clicking with modifiers';
       stop(n, `step ${on.movedAt} loaded a new page. Read that page before ${gesture} by ref.`, 'DOM_SELECTOR_NOT_FOUND');
     }
     refusesRef(n, on, step.ref);
-    let element = await elementOf(n, on, step);
-    const what = named(step);
+    let targetStep = step;
+    if (step.do === 'click' && step.value_from !== undefined) {
+      try {
+        const name = browserDataReferenceName(step.value_from);
+        const ref = name !== undefined ? browserBatchDataRef(browserBatchBindings(batchData, retainedOperations), name)
+          : step.value_from === BROWSER_DATA_LATEST_REF ? latestComputation : step.value_from;
+        const retained = clickTextFromData(n, ref, step.value_path, on);
+        if (retained.sources.some(source => source.page !== on.page || (on.url !== undefined && !browserAddressesMatch(source.url, on.url)))) {
+          throw browserDataError(`step ${n}: click value_from belongs to a different browser document. Compute it from the current page.`);
+        }
+        targetStep = { ...step, text: retained.text, exact: true };
+      } catch (error) { return failed(n, error); }
+    }
+    let element = await elementOf(n, on, targetStep);
+    const what = named(targetStep);
+    let controlled: ControlledRegionBinding | undefined;
+    if (step.do === 'click' && step.then_read_controlled) {
+      const bridge = batchBridge ?? browserPageOwner(on.page)?.bridge_id;
+      if (dispatcher.runs?.({ ingredient, action: 'wait_for_element', args: { page: on.page, controlled_by: 'e1' },
+        ...(bridge ? { bridge_id: bridge } : {}) }) === false) {
+        stop(n, 'update the Browser Bridge to read a controlled region with its click', 'ROLE_RESTRICTION');
+      }
+      if (element.navigation_guard) stop(n, 'the selected control leads to another document');
+      const scope = element.ref !== undefined ? { ref: element.ref } : { selector: element.selector! };
+      const observed: ScopedBrowserRead | undefined = await readPage(on.page, { do: 'read', ...scope, chars: 400 }, n, 'before_action')
+        .catch((error: unknown) => failed(n, error));
+      controlled = observed?.[CONTROLLED_REGION];
+      if (!controlled || controlled.page !== on.page || (on.url !== undefined && controlled.url !== on.url)
+        || controlOf(on.page, controlled.controller)?.opensNewTab) {
+        stop(n, 'the selected control did not identify one declared region in this document. Inspect the control before choosing how to read its result');
+      }
+      on.url = controlled!.url;
+      element = { ref: controlled!.controller };
+    }
     const pastes = step.do === 'type' && step.delivery === 'paste';
     if (step.do === 'type' && !pastes && element.ref !== undefined && on.seen !== 'changed') {
       const correction = fillTargetCorrection?.(on.page, element.ref);
       if (correction) stop(n, fillCorrectionSaid(correction), 'DOM_WRITE_FAILED', { rescout: true, control_correction: correction });
+    }
+    let normalizedFill: string | undefined;
+    if (step.do === 'type' && preparedRefs.has(n) && currentPreapprovalIo() === undefined) {
+      const source = preparedRefs.get(n)!, page = on.page;
+      const structured = preparedObjects.has(n);
+      const field = element.ref === undefined ? undefined : controlOf(page, element.ref);
+      const outline = observedView?.(page)?.text;
+      const rowInstructions = jsonRowInstructionLines(outline) ?? declaredJsonRowArrays(outline);
+      const first = typeof step.value === 'string' ? step.value.trimStart()[0] : undefined;
+      const jsonDraft = first === '{' || first === '[';
+      if (structured || jsonDraft || (rowInstructions || declaresJsonRowArray(outline))
+        && (element.selector !== undefined || isJsonTextareaControl(field))) {
+        let ref = element.ref;
+        if (element.selector !== undefined) {
+          // A previous write can expire the kept controls. Check the selected
+          // textarea in the current document before reading its form schema.
+          const scoped: ScopedBrowserRead | undefined = await readPage(page,
+            { do: 'read', form: 'outline', selector: element.selector, chars: 400 }, n, true).catch(() => undefined);
+          assertHandoff();
+          signal?.throwIfAborted();
+          if (scoped?.page === page) ref = scoped[SELECTOR_ROOT_REF];
+        }
+        const read = ref === undefined ? undefined : await readPage(page, { do: 'read', form: 'outline', chars: 2_800 }, n, true)
+          .catch(() => undefined);
+        assertHandoff();
+        signal?.throwIfAborted();
+        const observed = observedJsonFieldOn(read, page);
+        if (observed?.rowArray && ref === observed.ref && !preparedJsonHasRowArray(step.value)) {
+          stop(n, 'the observed field expects one JSON array of row arrays. Project the requested columns, serialize the rows with json_stringify, then fill with value_from',
+            'DOM_CHECK_FAILED');
+        }
+        const contract = observed?.rows;
+        if (structured && (!contract?.required_all || !contract.named_arrays?.length || ref !== contract.ref)) {
+          stop(n, 'a retained row object requires the current field to explicitly ask for named JSON arrays', 'DOM_CHECK_FAILED');
+        }
+        const columns = (observed?.positional ? observed.arrays : undefined) ?? contract?.named_arrays;
+        let exactObjectRows = false;
+        if (columns && ref === observed?.ref && observed?.positional) {
+          try { exactObjectRows = dataStore.describe(preparedTextAccess, source).source_complete; }
+          catch { /* Keep the existing validation when the source is unavailable. */ }
+        }
+        const normalized = columns && ref === observed?.ref
+          ? normalizePreparedJsonRowGroups(step.value, columns, contract !== undefined, exactObjectRows) : undefined;
+        normalizedFill = normalized?.text;
+        const prepared = normalizedFill ?? step.value;
+        const rowInputs = () => preparedJsonRowInputs(dataStore, preparedTextAccess, source, typeof prepared === 'string' ? prepared.length : 0);
+        const nested = normalized && normalizedFill === undefined ? { nested_groups: normalized.nested_groups } : {};
+        if (observed?.arrays && ref === observed.ref) {
+          const draft = { page, ref, fill_step: n, source, ...(structured ? { source_kind: 'object' as const } : {}) };
+          const issues = preparedNamedArrayIssues(prepared, observed.arrays, observed.positional, rowInputs);
+          let mismatch = { ...draft, ...issues, ...nested };
+          if (issues && isBrowserJsonRowMismatch(mismatch)) {
+            const recovery = observed.positional && !issues.named_groups
+              ? browserJsonRowsFromNamedArrays(prepared, draft, observed.arrays, 'before_fill', true) : undefined;
+            if (recovery) stop(n, 'the observed JSON field requires rows in the displayed column order. Prepare the retained rows before filling',
+              'DOM_CHECK_FAILED', { json_rows_recovery: recovery });
+            if (observed.positional && effects.size === 0 && steps.slice(0, n - 1).every(prior => prior.do === 'data')) {
+              const groups = browserJsonCompletedRowGroups(prepared, draft, observed.arrays, completedData, parsed.steps,
+                dataStore, preparedTextAccess, contract !== undefined)
+                ?? browserJsonAppendedRowGroups(mismatch, observed.arrays, completedData, parsed.steps,
+                  dataStore, preparedTextAccess, contract !== undefined);
+              if (groups) {
+                const retry = browserJsonRowsRepairStep(groups.recovery);
+                if (JSON.stringify(retry).length <= 2_000) {
+                  const checked = checkBrowserDataRetry({ store: dataStore, scope: preparedTextAccess,
+                    assertActive: () => { assertHandoff(); signal?.throwIfAborted(); } }, retry, Date.now() + 2_000);
+                  if (checked?.descriptor.source_complete && checked.value === groups.text) {
+                    stop(n, 'the completed row blocks match the named arrays. Prepare the checked draft before filling',
+                      'DOM_CHECK_FAILED', { json_rows_recovery: groups.recovery });
+                  }
+                }
+              }
+              const retained = browserJsonRetainedGroups(mismatch, observed.arrays, completedData, parsed.steps, dataStore, preparedTextAccess);
+              const proof = retained && { ...mismatch, retained_groups: retained.groups };
+              const retry = proof && isBrowserJsonRowMismatch(proof) ? browserJsonRetainedGroupsStep(proof) : undefined;
+              if (retry && JSON.stringify(retry).length <= 2_000) {
+                const checked = checkBrowserDataRetry({ store: dataStore, scope: preparedTextAccess,
+                  assertActive: () => { assertHandoff(); signal?.throwIfAborted(); } }, retry, Date.now() + 2_000);
+                if (checked?.descriptor.source_complete && checked.value === retained?.text) mismatch = proof!;
+              }
+            }
+            stop(n, 'the prepared JSON does not match the named row arrays for the observed field',
+              'DOM_CHECK_FAILED', { json_row_mismatch: mismatch });
+          }
+          if (!contract && typeof read?.url === 'string') {
+            const rejected = rejectedJsonRowGroups(page, read.url, ref, observed.arrays);
+            if (rejected) {
+              const recovery = browserJsonRowsFromNamedArrays(prepared,
+                { page, ref, fill_step: n, source }, observed.arrays, 'before_fill');
+              const projected = recovery ? projectedJsonGroupNames(recovery) : [];
+              if (recovery && projected.length && projected.every(key => rejected.includes(key))) {
+                stop(n, 'the site previously rejected this row layout on this field. Prepare the retained values in the observed column order before filling',
+                  'DOM_CHECK_FAILED', { json_rows_recovery: recovery });
+              }
+            }
+          }
+        }
+        if (contract && ref === contract.ref) {
+          const draft = { page, ref, fill_step: n, source, ...(structured ? { source_kind: 'object' as const } : {}) };
+          const scoped = currentBrowserFormCoverage();
+          const coverage = scoped?.page === page && scoped.ref === ref && effects.size === 0
+            && scoped.captureRefs.every(data_ref => {
+              try { return dataStore.describe(preparedTextAccess, data_ref).source_complete; } catch { return false; }
+            }) ? checkBrowserDecisionCoverage(scoped, prepared, contract) : undefined;
+          if (coverage) stop(n, 'the prepared form differs from the scoped decision or source evidence',
+            'DOM_CHECK_FAILED', { json_row_mismatch: { ...draft, groups: [], coverage } });
+          const groups = contract.named_arrays ? preparedJsonRowIssues(prepared, contract.named_arrays, rowInputs) : [];
+          const named_groups = preparedJsonNamedGroupMismatch(prepared, contract);
+          const inputs = typeof prepared === 'string' && groups.some(group => group.problem === 'wrong_width')
+            ? preparedJsonRowInputs(dataStore, preparedTextAccess, source, prepared.length) : undefined;
+          const recovery = !named_groups && browserJsonRowsRecovery(prepared, { ...draft, stage: 'before_fill' }, contract, inputs);
+          if (recovery) {
+            const positional = recovery.groups.flatMap(group => 'positional_source' in group ? [group.positional_source] : []);
+            if (flowRun !== undefined && positional.length > 0) {
+              // The failure can clip completed data. Keep the replay bindings
+              // for pure results the correction needs from this batch.
+              const refs = new Set([source, ...positional]);
+              for (const row of completedData) if (row.from === 'data' && refs.has(row.data_ref)) {
+                flows.recordDataBinding(flowRun, { ref: row.data_ref, position: row.step, kind: 'data', field: 'data_ref' });
+              }
+            }
+            stop(n, 'the observed JSON field requires arrays of text cells. Prepare the retained rows in the observed column order before filling',
+              'DOM_CHECK_FAILED', { json_rows_recovery: recovery });
+          }
+          const mismatch = { ...draft, groups, ...nested, ...(named_groups ? { named_groups } : {}) };
+          if (isBrowserJsonRowMismatch(mismatch)) stop(n, 'the prepared JSON does not match the current field’s named arrays of text cells',
+            'DOM_CHECK_FAILED', { json_row_mismatch: mismatch });
+        }
+      }
     }
     const sends = browserActStepSubmits(step);
     // Slice L — typing that picks one of the field's suggestions: the Bridge types, waits for it,
@@ -3966,7 +5732,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     const picks = step.do === 'type' && step.pick !== undefined;
     const action: BridgeAction = picks ? 'pick' : sends ? 'submit' : step.do === 'click' ? 'click' : step.do === 'press' ? 'press' : 'fill';
     const downloadWait = step.do === 'click' ? step.download_wait : undefined;
-    const doubleClick = step.do === 'click' && step.count === 2;
+    const clickCount = step.do === 'click' ? step.count : undefined;
     const success = step.success_when;
     const fail = action === 'fill' || action === 'pick' ? undefined : failOnPage(step.fail_when);
     // How long a click or a sent form watches for the page to move on, when its checks need it;
@@ -3987,7 +5753,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         : step.do === 'press' ? { text: step.key } : {}),
       ...(pastes ? { delivery: 'paste' as const } : {}),
       ...(downloadWait !== undefined ? { download_wait: downloadWait } : {}),
-      ...(doubleClick ? { click_count: 2 as const } : {}),
+      ...(clickCount !== undefined ? { click_count: clickCount } : {}),
+      ...(button !== undefined ? { click_button: button } : {}),
       ...(point !== undefined ? { click_point: point } : {}),
       ...(modifiers !== undefined ? { click_modifiers: modifiers } : {}),
       ...(step.do === 'type' && sends ? { submits: true as const } : {}) }, seen);
@@ -4009,10 +5776,11 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       page: on.page,
       ...target,
       ...(rowTexts !== undefined ? { within: [...rowTexts], ...(rowCard !== undefined ? { within_card: rowCard } : {}) } : {}),
-      ...(step.do === 'type' ? { value: secret !== undefined ? secret.value : step.value } : {}),
+      ...(step.do === 'type' ? { value: secret !== undefined ? secret.value : normalizedFill ?? step.value } : {}),
       ...(pastes ? { delivery: 'paste' } : {}),
       ...(step.do === 'press' ? { key: step.key } : {}),
-      ...(doubleClick ? { click_count: 2 } : {}),
+      ...(clickCount !== undefined ? { click_count: clickCount } : {}),
+      ...(button !== undefined ? { click_button: button } : {}),
       ...(point !== undefined ? { click_point: point } : {}),
       ...(modifiers !== undefined ? { click_modifiers: modifiers } : {}),
       ...(downloadWait !== undefined ? { download_wait_ms: downloadWait * 1000 } : {}),
@@ -4021,6 +5789,44 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
           ...(sendWatch !== undefined ? { send_watch_ms: sendWatch * 1000 } : {}),
           ...(fail !== undefined ? { fail } : {}) }),
     }, target.ref ?? target.selector!, picks ? PICK_COMMAND_TIMEOUT_MS : watchCommandTimeout(watches, downloadWait), on, secretKind);
+    const sourceControl = element.ref === undefined ? undefined : controlOf(on.page, element.ref);
+    const declaredNewTab = ['click', 'press', 'submit'].includes(action) && sourceControl?.opensNewTab === true;
+    const priorTabs = declaredNewTab ? await listTabs(n, 7, 1).catch(() => undefined) : undefined;
+    let emptyFileView = false;
+    if (observingGeneratedFiles() && action === 'click' && !controlled && !declaredNewTab && !element.navigation_guard && rowTexts === undefined
+      && downloadWait === undefined && button === undefined && clickCount === undefined && point === undefined && modifiers === undefined
+      && currentPreapprovalIo() === undefined) {
+      let generationRef = element.ref;
+      if (!generationRef && element.selector && trialAsk === undefined) {
+        const scoped: ScopedBrowserRead | undefined = await readPage(on.page,
+          { do: 'read', form: 'outline', selector: element.selector, chars: 400 }, n, true).catch(() => undefined);
+        assertHandoff();
+        signal?.throwIfAborted();
+        if (scoped?.page === on.page) generationRef = scoped[SELECTOR_ROOT_REF];
+      }
+      const generationControl = generationRef === undefined ? undefined : controlOf(on.page, generationRef);
+      if (generationRef && generationControl && !generationControl.opensNewTab
+        && observesFileGeneration(generationControl.label, generationControl.tag)) {
+        const view = await readPage(on.page, { do: 'read', form: 'outline', chars: 2_800 }, n, 'before_action').catch(() => undefined);
+        assertHandoff();
+        signal?.throwIfAborted();
+        if (view) {
+          const current = controlOf(on.page, generationRef);
+          if (view.page !== on.page || !current || !sameReadControl(generationControl, current)) {
+            if (element.ref !== undefined) stop(n, 'the report generation control changed before the click', 'DOM_SELECTOR_NOT_FOUND');
+          } else {
+            const observedUrl = on.url ?? (typeof view.url === 'string' ? view.url : undefined);
+            emptyFileView = observedEmptyFileView(view, on.page, observedUrl);
+            if (emptyFileView) {
+              on.url = observedUrl;
+              // Use the uniquely matched live element whose absence check
+              // ran above. The Bridge checks its fingerprint on delivery.
+              if (element.selector !== undefined) element = { ref: generationRef };
+            }
+          }
+        }
+      }
+    }
     let followed: string | undefined;
     let out = await sendTo(element).catch(async (error: unknown) => {
       // 2026-11-22 (the owner: "do 2 & 4") — a click on a link of a page its tab has since left. On the long-turn
@@ -4031,7 +5837,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       // asks nothing more than the click's own ask):
       // the link's address from the read the model was shown of that page, on the same site. Only a link; only a
       // tab the browser shows exactly once; never in a run reviewed before it starts.
-      const address = action === 'click' && !doubleClick && point === undefined && modifiers === undefined
+      const address = action === 'click' && !controlled && button === undefined && clickCount === undefined && point === undefined && modifiers === undefined
         && downloadWait === undefined && element.ref !== undefined
         ? goneLink(on, element.ref, error) : undefined;
       if (address !== undefined) {
@@ -4051,13 +5857,15 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       // each new email on top, so every row then shows the one before it). The Bridge refused before
       // doing anything, so the element is found again in a read made now, in the row that shows the
       // texts, and the step is sent once more. A row no page shows any longer fails there.
-      if (rowTexts === undefined || step.text === undefined || !(error instanceof IngredientError)
+      if (controlled || rowTexts === undefined || step.text === undefined || !(error instanceof IngredientError)
         || error.details?.detail !== BRIDGE_ROW_CHANGED_DETAIL) return failed(n, error);
       const effect = effects.get(n);
       if (effect !== undefined) effect.attempted -= 1;
       element = await elementOf(n, on, step);
       return sendTo(element).catch((again: unknown) => failed(n, again));
     });
+    if (emptyFileView && followed === undefined && on.lastAction?.step === n && on.lastAction.status === 'acknowledged')
+      on.lastAction.file_links_absent_before = true;
     secret = undefined;
     if (element.navigation_guard && (out.url !== element.navigation_guard.after_url || on.page === before)) {
       stop(n, 'the guarded link was attempted but its expected destination was not confirmed; inspect the page and do not repeat the click',
@@ -4074,27 +5882,77 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         .catch((error: unknown) => failed(n, error));
       out = { ...out, ...after };
     }
-    const sent = (sends && !pickMoved) || out.sent === true;
-    const focusNote = action === 'press' && out.moved !== true && on.page === before && typeof out.focused === 'string'
+    let newTabs: ListedBrowserTab[] = Array.isArray(out.opened_tabs) ? out.opened_tabs.filter(isListedTab) : [];
+    if (!newTabs.length && priorTabs?.some(tab => tabIdOf(tab.page) === on.tab)) {
+      const known = new Set(priorTabs.map(tab => tabIdOf(tab.page)));
+      for (let poll = 2; poll <= 4; poll++) {
+        if (poll > 2) await pause(150, 'address_poll');
+        const listedNow = await listTabs(n, 7, poll).catch(() => undefined);
+        if (!listedNow) break;
+        newTabs = listedNow.filter(tab => !known.has(tabIdOf(tab.page))).slice(0, TAB_CHOICES_MAX);
+        if (newTabs.length) {
+          listed = listedNow;
+          break;
+        }
+      }
+    }
+    const destination = isListedTab(out.destination_tab) ? out.destination_tab : undefined;
+    if (newTabs.length || destination) {
+      const control = sourceControl?.label ?? element.selector;
+      observedTabs.set(n, { sourcePage: before, ...(control ? { control: control.slice(0, 160) } : {}),
+        opened: newTabs, ...(destination ? { destination } : {}) });
+    }
+    const attemptedSubmit = out.submit_attempted === true;
+    const sent = out.submitted === true || out.sent === true;
+    const formDialogClosed = out.form_dialog_closed === true;
+    const localFormNavigation = out.form_navigation_local === true;
+    const formRequest = formDialogClosed ? 'closed its dialog' : localFormNavigation ? 'continued in the same document'
+      : sent ? 'sent its form' : 'requested form submission';
+    const formGestureNote = out.sent === true || attemptedSubmit || formDialogClosed || localFormNavigation ? `, which ${formRequest}` : '';
+    // A focused key can answer from the frame where it ran. Merely adopting that
+    // frame's handle changes the read context without navigating its document.
+    const stayedInFocusedFrame = action === 'press' && element.selector === ':focus'
+      && out.moved === false && on.page !== before;
+    const moved = out.moved === true || (on.page !== before && !stayedInFocusedFrame);
+    if (stayedInFocusedFrame && on.lastAction?.step === n) {
+      on.lastAction.before_page = on.page;
+      if (on.url !== undefined) on.lastAction.before_url = on.url;
+    }
+    const focusNote = action === 'press' && !moved && typeof out.focused === 'string'
       ? `, focus is on “${out.focused}”` : '';
     if (pastes && out.pasted !== true) stop(n, 'the browser did not confirm delivery of the text paste', 'ACTION_DELIVERY_UNCERTAIN');
-    did(n, on, placed(), pastes ? `delivered a text paste to ${what}` : step.do === 'type' && secretKind !== undefined
-      ? `typed ${secretSaid} into ${what}${sends ? ' and sent its form' : ''}`
+    const stepResult = pastes ? `delivered a text paste to ${what}` : step.do === 'type' && secretKind !== undefined
+      ? `typed ${secretSaid} into ${what}${sends ? ` and ${formRequest}` : ''}`
+      : step.do === 'type' && out.selection_unchanged === true ? `the requested selection for ${what} was already set`
       : step.do === 'type'
-      ? `typed into ${what}${picks ? (sends && !pickMoved ? `, ${picked} and sent its form` : ` and ${picked}`
-        + (sends ? ', which loaded a new page, so its form was not sent' : '')) : sends ? ' and sent its form' : ''}`
+      ? `typed into ${what}${picks ? (sends && !pickMoved ? `, ${picked} and ${formRequest}` : ` and ${picked}`
+        + (sends ? ', which loaded a new page, so its form was not sent' : '')) : sends ? ` and ${formRequest}` : ''}`
       : step.do === 'click' && followed !== undefined
         ? `followed ${what} to ${followed}, since the page it was read on had left the tab`
-      : step.do === 'click' ? `${doubleClick ? 'double-clicked' : 'clicked'} ${what}${out.sent === true ? ', which sent its form' : ''}`
-        : step.do === 'press' ? `pressed ${step.key} in ${what}${out.sent === true ? ', which sent its form' : ''}${focusNote}`
-          : `sent the form ${what} is in`);
+      : step.do === 'click' ? `${button ? button + '-clicked' : clickCount === 3 ? 'triple-clicked' : clickCount === 2 ? 'double-clicked' : 'clicked'} ${what}${formGestureNote}`
+        : step.do === 'press' ? `pressed ${step.key} in ${what}${formGestureNote}${focusNote}`
+          : formDialogClosed ? `closed the dialog for ${what}`
+            : localFormNavigation ? `the form for ${what} continued in the same document`
+            : sent ? `sent the form ${what} is in` : `requested submission of the form ${what} is in`;
+    if (step.do === 'type') {
+      jsonInput = undefined;
+      // Fill is acknowledged on its requested document and returns no new page handle.
+      if (!moved && on.page === before && typeof out.json_input_label === 'string' && out.json_input_label.length <= 160) {
+        const target = element.ref !== undefined ? { ref: element.ref }
+          : element.selector !== undefined && element.selector === out.json_input_selector ? { selector: element.selector } : undefined;
+        if (target) jsonInput = {
+          kind: typeof out.json_input_error === 'string' ? 'json_input_issue' : 'json_input_fill',
+          binding: { step: n, page: before, label: out.json_input_label, ...target },
+        };
+      }
+    }
+    did(n, on, placed(), typeof out.json_input_error === 'string' ? `${stepResult}. ${out.json_input_error}` : stepResult);
     if (action === 'click' && typeof out.download_problem === 'string') {
       stop(n, trimmed(out.download_problem), 'INGREDIENT_ADAPTER_ALL_FAILED');
     }
     if (on.page !== before) on.movedAt = n;
-    const moved = out.moved === true || on.page !== before;
     if (action === 'press' && !moved && typeof out.selected_text === 'string') {
-      const selection = { step: n, page: before, ...(element.ref ? { ref: element.ref } : {}), selected_text: out.selected_text };
+      const selection = { step: n, page: on.page, ...(element.ref ? { ref: element.ref } : {}), selected_text: out.selected_text };
       const size = JSON.stringify(selection).length;
       if (readChars + size <= BATCH_READS_MAX_CHARS) {
         selections.push(selection);
@@ -4107,8 +5965,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     }
     // Messages noted before this click or send are this page's while it stays. A pick notes none;
     // the send after it does.
-    if (action === 'pick') on.noted = sent && on.page === before && !on.unanswered;
-    else if (action !== 'fill') on.noted = on.page === before && !on.unanswered;
+    if (action === 'pick') on.noted = (sent || attemptedSubmit || formDialogClosed || localFormNavigation) && on.page === before && !on.unanswered;
+    else if (action !== 'fill') on.noted = (on.page === before || stayedInFocusedFrame) && !on.unanswered;
 
     // What decides: a CAPTCHA, the step's fail_when, its success_when when it holds, an error
     // message, then whether the step did what its checks say.
@@ -4120,19 +5978,24 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     checkFailUrl(n, on, step.fail_when);
     const pageOk = success?.page_changes === undefined || success.page_changes === moved;
     const urlOk = success?.url_includes === undefined || (on.url ?? '').includes(success.url_includes);
-    const succeeded = success !== undefined && !browserActWaitsForElement(success) && pageOk && urlOk;
-    if (typeof out.problem === 'string' && !succeeded) stop(n, problemSaid(out.problem));
+    const check = elementCheckFor(step);
+    const succeeded = success !== undefined && (!check || out.frame_ready === true) && pageOk && urlOk;
+    if (typeof out.problem === 'string' && !succeeded) stopForActionProblem(n, on, out.problem);
     // Acknowledged submissions may update this document with AJAX. Absence of
     // navigation is not itself failure; explicit checks still decide their own
     // outcome, and the result boundary returns a fresh view without resubmitting.
     if (!pageOk) {
+      if (success!.page_changes && newTabs.length) {
+        stop(n, 'the original tab stayed on its page, and separate tabs appeared. Read the new tab by its page handle: '
+          + newTabs.map(tab => `“${tab.title.slice(0, 100)}” ${tab.page}`).join(', '));
+      }
       stop(n, success!.page_changes ? `within ${watch ?? BROWSER_ACT_CHECK_SECONDS} seconds the page did not move on, and `
         + 'the step expected it to' : 'the page moved on, and the step expected it to stay');
     }
     if (on.unanswered) {
       // The page it loaded cannot be read: fine at the end, and nothing after it on this tab can be done.
       const reads = (success !== undefined && (success.url_includes !== undefined || browserActWaitsForElement(success)))
-        || step.then_read !== undefined;
+        || step.then_read !== undefined || controlled !== undefined;
       if (n < steps.length || reads) {
         const next = steps[n];
         const elsewhere = next !== undefined && (next.page !== undefined || next.url !== undefined) && !reads;
@@ -4144,30 +6007,62 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       continue;
     }
     if (!urlOk) stop(n, `the address is ${on.url ?? 'unknown'}, which does not contain “${success!.url_includes}”`);
-    if (!browserActWaitsForElement(success)) {
+    if (!check || out.frame_ready === true) {
       if (on.lastCheck?.step === n) on.lastCheck.status = 'passed';
-      await readAfter(n, on, step.then_read, step.then_read_form);
+      await readAfter(n, on, step.then_read, step.then_read_form, controlled);
       continue;
     }
     // The step's own check, racing its failure and (after a click or a send) an error message.
     const seconds = browserActStepCheckSeconds(step);
-    const check = success!.shows === undefined && success!.gone === undefined
-      ? { selector: 'body', until: 'shown' as const, text: success!.text! }
-      : { selector: success!.gone ?? success!.shows!, until: success!.gone !== undefined ? 'gone' as const : 'shown' as const,
-        ...(success!.text !== undefined ? { text: success!.text } : {}) };
     const checked = await waitFor(n, 1, on, check, seconds, failOnPage(step.fail_when), action !== 'fill' && on.noted);
     if (checked.failed === true) stop(n, failSaw(step.fail_when!, checked.problem));
     if (checked.found !== true) {
-      stop(n, typeof checked.problem === 'string' ? problemSaid(checked.problem)
-        : check.selector === 'body' ? `within ${seconds} seconds the text “${check.text!}” did not show` : waitedFor(check, seconds));
+      if (typeof checked.problem === 'string') stopForActionProblem(n, on, checked.problem);
+      stop(n, check.selector === 'body' ? `within ${seconds} seconds the text “${check.text!}” did not show` : waitedFor(check, seconds));
     }
-    await readAfter(n, on, step.then_read, step.then_read_form);
+    await readAfter(n, on, step.then_read, step.then_read_form, controlled);
   }
   // A page still loading at the end has no handle yet: the model lists the tabs for it.
-  const last = current!;
+  const reportedReadGroups = readGroupResults.length ? { read_groups: readGroupResults } : {};
+  if (!current) return { done: done.length, of: steps.length, steps: done, tabs: [], ...reportedReadGroups,
+    ...(unattachedData.length ? { data: unattachedData } : {}) };
+  const last = current;
   for (const tab of tabs) tab.postAction = await observeAfterAction(tab);
+  const tabReceipts = [...observedTabs].flatMap(([step, observation]) => {
+    const source: { step: number; source_page: string; source_control?: string; preview?: string } = {
+      step, source_page: observation.sourcePage, ...(observation.control ? { source_control: observation.control } : {}),
+    };
+    return [
+      ...(observation.destination ? [{ destination: true, tab: { ...source, ...observation.destination } }] : []),
+      ...observation.opened.map(tab => ({ destination: false, tab: { ...source, ...tab } })),
+    ];
+  });
+  const newTabReceipts = tabReceipts.filter(receipt => !receipt.destination).slice(0, 4).map(receipt => receipt.tab);
+  const destinationTabReceipts = tabReceipts.filter(receipt => receipt.destination).slice(0, 4).map(receipt => receipt.tab);
+  await Promise.all([...newTabReceipts, ...destinationTabReceipts].slice(0, 4).map(async tab => {
+    const view = await readPage(tab.page, { do: 'read', form: 'outline', chars: 750 }, tab.step, true).catch(() => undefined);
+    if (typeof view?.outline === 'string' && view.outline.length <= 950) tab.preview = view.outline;
+  }));
+  const batchFiles = tabs.flatMap(tab => tab.files);
+  const savedFiles = byTab ? batchFiles.length <= BRIDGE_UPLOAD_MAX_FILES ? batchFiles : [] : last.files;
+  const handoff = savedFiles.some(file => 'source_page' in file && steps[file.step - 1]?.do !== 'download');
+  const filesNote = [
+    ...(handoff ? ['The generated file is saved. If the task calls for closing its source tab, use do:"close" on the file\'s source_page before uploading. Upload and submit on the attachment page\'s own handle.'] : []),
+    ...(savedFiles.length > 1 ? ['Each item is a separate stored download. For a website upload, pass the selected exact file_ref values in one upload files array.'] : []),
+  ].join(' ');
   const answer: Record<string, unknown> = { done: done.length, of: steps.length, steps: done,
+    ...reportedReadGroups,
+    ...(jsonInput?.binding.page === last.page && last.closed === undefined ? { [jsonInput.kind]: jsonInput.binding } : {}),
+    ...(frames.length ? { video_frames: frames } : {}),
     ...(selections.length ? { selections } : {}),
+    ...(savedFiles.length ? { files: savedFiles } : {}),
+    ...(fileArtifacts.length && fileArtifacts.length <= BRIDGE_UPLOAD_MAX_FILES ? { file_artifacts: fileArtifacts } : {}),
+    ...(filesNote ? { files_note: filesNote } : {}),
+    ...(newTabReceipts.length ? {
+      new_tabs: newTabReceipts,
+      new_tabs_note: 'Separate tabs observed after these steps. Read or act on the needed tab by its page handle, even when URLs or titles match.',
+    } : {}),
+    ...(destinationTabReceipts.length ? { destination_tabs: destinationTabReceipts } : {}),
     ...(last.postAction ? { post_action: last.postAction } : {}),
     ...(unattachedData.length ? { data: unattachedData } : {}),
     ...(last.unanswered || last.closed !== undefined ? {} : { page: last.page,
@@ -4177,7 +6072,6 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     tab.pdfs?.at(-1) ?? (tab.closed === undefined && !tab.unanswered && tab.url !== undefined && isPdfAddress(tab.url) && pdfShown !== undefined
       ? pdfShown(tab.page, tab.url).catch(() => undefined) : undefined);
   if (!byTab) {
-    if (last.files.length > 0) answer.files = last.files;
     const pdf = await pdfOn(last);
     return pdf === undefined ? answer : { ...answer, pdf,
       ...(last.pdfs && last.pdfs.length > 1 ? { pdfs: last.pdfs.slice(0, -1).map(pdf => ({ pdf })) } : {}) };
@@ -4188,6 +6082,12 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     const observation = changes ? limitPageObservation(changes.page_observation, BATCH_READS_MAX_CHARS - readChars) : undefined;
     if (observation) readChars += JSON.stringify(observation).length;
     const pdf = await pdfOn(tab);
+    // A later navigation may change the tab header. Keep the earlier capture's location when it differs.
+    const reads = tab.reads.map(read => {
+      const captured = readLocations.get(read);
+      return captured && (captured.page !== tab.page || captured.url !== tab.url || captured.title !== tab.title)
+        ? { ...read, ...captured } : read;
+    });
     return {
       ...(tab.closed === undefined && !tab.unanswered ? { page: tab.page } : {}),
       ...(tab.url !== undefined ? { url: tab.url } : {}),
@@ -4196,7 +6096,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       ...(tab.closed !== undefined ? { closed: true } : {}),
       steps: tab.lines,
       ...(tab.postAction ? { post_action: tab.postAction } : {}),
-      ...(tab.reads.length > 0 ? { reads: tab.reads } : {}),
+      ...(reads.length > 0 ? { reads } : {}),
       ...(tab.files.length > 0 ? { files: tab.files } : {}),
       ...(pdf !== undefined ? { pdf } : {}),
       ...(tab.pdfs && tab.pdfs.length > 1 ? { pdfs: tab.pdfs.slice(0, -1).map(pdf => ({ pdf })) } : {}),
@@ -4204,16 +6104,27 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       ...(observation ? { page_observation: observation } : changes ? { page_observation_omitted: 'batch_read_limit' } : {}),
     };
   }));
+  // Small source tables can remain comparable after a calculation uses one.
+  // Use spare room after the computed results and observations are budgeted.
+  if (tablePreviews.size > 1) {
+    const previews = [...tablePreviews.values()];
+    const chars = previews.reduce((sum, preview) => sum + (preview?.chars ?? 0), 0);
+    if (chars <= Math.min(BATCH_INLINE_DATA_VALUE_CHARS, BATCH_READS_MAX_CHARS - readChars)) {
+      for (const preview of previews) if (preview) Object.assign(preview.table, preview.fields);
+    }
+  }
   return answer;
   } catch (error) {
     const failure = readBrowserFailure(error);
-    if (!(error instanceof IngredientError) || !failure?.details.batch_progress || !current || signal?.aborted) throw error;
+    if (!(error instanceof IngredientError) || !failure?.details.batch_progress || !current || signal?.aborted
+      || failure.details.json_rows_recovery?.stage === 'before_fill' || failure.details.json_row_mismatch) throw error;
     if (!current.lastAction) {
       const progress = failure.details.batch_progress;
+      const tableAddress = current.failedAddressTable === progress.failed_step ? current.url : undefined;
       const readMissAfterViewChange = current.viewChangedAt !== undefined && current.viewChangedAt < progress.failed_step
         && (current.movedAt === undefined || current.movedAt <= current.viewChangedAt)
         && steps[progress.failed_step - 1]?.do === 'read' && error.code === 'DOM_SELECTOR_NOT_FOUND';
-      if ((!failure.details.check_failure && !failure.details.ready_failure && !readMissAfterViewChange)
+      if ((!failure.details.check_failure && !failure.details.ready_failure && !readMissAfterViewChange && tableAddress === undefined)
         || progress.current_page !== current.page || current.closed !== undefined || current.unanswered
         || currentPreapprovalIo() !== undefined || progress.effects.some(effect => effect.attempted !== effect.acknowledged)) throw error;
       let read: Record<string, unknown> | undefined;
@@ -4224,11 +6135,80 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       } catch { /* Preserve the original failure and its accounting. */ }
       if (signal?.aborted) read = undefined;
       const failure_observation = browserFailureObservation(progress.failed_step, current.page, read, signal?.aborted ? 'cancelled' : 'read_failed');
+      const view = failure_observation.view;
+      // An address-bound table miss can happen in the first step, after its
+      // tab opens. Keep that failure and report only a settled view of the same destination.
+      if (tableAddress !== undefined && (view?.url !== tableAddress || view.read_state.scope.kind !== 'page'
+        || view.read_state.loading !== false || view.read_state.settled !== true)) throw error;
       throw browserFailure(error, slug, { ...failure.details, batch_progress: { ...progress,
         page_state: failure_observation.view?.read_state.loading === true ? 'loading' : failure_observation.view?.read_state.loading === false ? 'ready' : 'unknown' }, failure_observation });
     }
-    const post_action = await observeAfterAction(current, failure.details.batch_progress.failed_step, error.code === 'ACTION_DELIVERY_UNCERTAIN');
+    const failedStep = failure.details.batch_progress.failed_step;
+    const unavailableReason = error.code === 'ACTION_DELIVERY_UNCERTAIN' ? 'delivery_uncertain'
+      : error.details?.document_unavailable === true && current.lastAction.step === failedStep
+        && current.lastAction.status === 'refused' ? 'document_unavailable' : undefined;
+    const post_action = await observeAfterAction(current, failedStep, unavailableReason);
     if (!post_action) throw error;
+    const read = current.freshRead, page = post_action.current_page;
+    const observed = page ? observedJsonFieldOn(read, page) : undefined;
+    const rowSchemaRejected = observed?.arrays !== undefined && current.rowSchemaRejectedAt === failedStep;
+    const confirmedFill = page && confirmedJsonFill(parsed.steps, resolved.input.page, page,
+      { ...failure.details, post_action }, error.code, {
+        rowSchemaRejected,
+        acknowledgedFill: jsonInput?.kind === 'json_input_fill' ? jsonInput.binding : undefined,
+      });
+    let json_rows_recovery;
+    if (page && confirmedFill && observed) {
+      const fill_step = confirmedFill.position + 1, preparedSource = preparedRefs.get(fill_step);
+      const { value: typed, selector } = confirmedFill.fill;
+      const literal = preparedSource === undefined && rowSchemaRejected && typeof typed === 'string'
+        && typed.length <= 3_600 && preparedJsonHasObjectRows(typed) ? typed : undefined;
+      if (preparedSource !== undefined || literal !== undefined) {
+        try {
+          let ref = confirmedFill.fill.ref;
+          if (!ref && selector && rowSchemaRejected && jsonInput?.kind === 'json_input_fill'
+            && jsonInput.binding.step === fill_step && jsonInput.binding.page === page && jsonInput.binding.selector === selector) {
+            const scope: ScopedBrowserRead | undefined = await readPage(page, { do: 'read', form: 'outline', selector, chars: 400 },
+              fill_step, true);
+            assertHandoff();
+            signal?.throwIfAborted();
+            if (scope?.page === page) ref = scope[SELECTOR_ROOT_REF];
+          }
+          if (ref === observed.ref) {
+            const source = preparedSource ?? dataStore.keep(dataScope, literal!, []).descriptor.data_ref;
+            const snapshot = literal === undefined ? dataStore.readBounded(preparedTextAccess, source, 3_600) : undefined;
+            const value = literal ?? snapshot?.value;
+            const structured = preparedObjects.has(fill_step);
+            const field = { page, ref, fill_step, source };
+            if (flowRun !== undefined && rowSchemaRejected && observed.arrays && preparedSource !== undefined
+              && !structured && preparedJsonHasEmptyNamedRows(value, observed.arrays)) {
+              flows.recordEmptyJsonRejection(flowRun, { page, source, fill_step, submit_step: post_action.after_step });
+            }
+            const recovery = observed.rows && literal === undefined ? browserJsonRowsRecovery(structured ? JSON.stringify(value) : value,
+              { ...field, ...(structured ? { source_kind: 'object' } : {}) }, observed.rows)
+              : rowSchemaRejected && observed.arrays && !structured
+                ? browserJsonRowsFromNamedArrays(value, field, observed.arrays, 'after_schema_rejection') : undefined;
+            if (literal === undefined) json_rows_recovery = recovery;
+            if (recovery) {
+              const ordered = runBrowserDataPipeline({
+                step: browserJsonRowsRepairStep(recovery), store: dataStore, scope: preparedTextAccess,
+                assertActive: () => { assertHandoff(); signal?.throwIfAborted(); },
+              });
+              const prepared = { ...recovery, ordered_data_ref: ordered.descriptor.data_ref,
+                ...(literal !== undefined ? { literal_sha256: createHash('sha256').update(literal).digest('hex') } : {}) };
+              if (JSON.stringify(prepared).length <= 1_800 && isBrowserJsonRowsRecovery(prepared)) {
+                const withComparisons = { ...prepared, comparison_issues: snapshot?.descriptor.comparison_issues };
+                json_rows_recovery = JSON.stringify(withComparisons).length <= 1_800 && isBrowserJsonRowsRecovery(withComparisons)
+                  ? withComparisons : prepared;
+                if (!observed.rows && observed.arrays && rowSchemaRejected && typeof read?.url === 'string') {
+                  recordJsonRowRejection(page, read.url, ref, observed.arrays, projectedJsonGroupNames(recovery));
+                }
+              }
+            }
+          }
+        } catch { /* The snapshot may no longer be available. Keep the original failure. */ }
+      }
+    }
     // A refused fill can precede the first settled observation. The existing
     // pre-dispatch correction then had no complete control evidence. Reuse the
     // passive result for that exact ref, never a replacement target or an action.
@@ -4254,7 +6234,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       ...(post_action.current_page ? { current_page: post_action.current_page }
         : failure.details.navigation_boundary ? { current_page: failure.details.navigation_boundary.page } : {}),
       ...(loading === true ? { page_state: 'loading' as const } : loading === false ? { page_state: 'ready' as const } : {}) },
-      post_action, ...(correction ? { control_correction: correction } : {}), ...(blocked ? { control_blocked: blocked } : {}) });
+      post_action, ...(json_rows_recovery ? { json_rows_recovery } : {}),
+      ...(correction ? { control_correction: correction } : {}), ...(blocked ? { control_blocked: blocked } : {}) });
   }
 };
 
@@ -4584,6 +6565,9 @@ const describeHeldBrowserSteps = async (options: {
   if (!parsed.ok || typeof call.target !== 'string') return undefined;
   const target = call.target;
   const asked = typeof call.page === 'string' && call.page.trim() !== '' ? call.page.trim() : undefined;
+  if (parsed.steps.some(step => step.do === 'read' && (step.urls !== undefined || step.urls_from !== undefined))) {
+    return { site: siteOf(target), unread: 'the batch reads several addresses before its later action target can be confirmed' };
+  }
   const byTab = browserActNamesTabs(parsed.steps);
   const singleCollection = parsed.steps[0]?.do === 'collect' && parsed.steps.slice(1).every(step => step.do === 'data');
   const listed = byTab || singleCollection ? await listHeldBrowserTabs({ ...options, target,
@@ -4621,6 +6605,9 @@ const describeHeldBrowserSteps = async (options: {
     if (browserActStepMayMove(step) && !mayMove.has(key)) mayMove.set(key, index + 1);
     if (step.do === 'wait') return withOn({ wait: true as const });
     if (step.do === 'data') return withOn({ role: 'data processing', protected: false, label: 'Process retained browser data without browser actions' });
+    if (step.do === 'table' && step.choices) return withOn({ role: 'table comparison', protected: false,
+      label: `Change and verify native choices (${step.choices.map(choice => choice.ref ?? choice.selector).join(', ')}) and read the results table`
+        + (step.choose ? `, then select the combination with the ${step.choose.order === 'max' ? 'largest' : 'smallest'} ${step.choose.column}` : '') });
     if (step.do === 'collect') return withOn({ role: 'page collection', protected: false,
       label: `Read up to ${step.max_pages} pages and ${step.max_items} items in ${step.max_seconds} seconds; fields: ${Object.keys(step.fields).join(', ')}; `
         + (step.next === undefined ? 'this page only' : `follow same-site links matching ${'text' in step.next ? step.next.text : step.next.selector}`) });
@@ -4859,10 +6846,17 @@ const expectsKeysForAction = (action: BridgeAction): string[] => {
       return [...BRIDGE_OPEN_OUTPUT_KEYS];
     case 'wait_for_element':
       return [...BRIDGE_WAIT_OUTPUT_KEYS];
+    case 'wait_for_playback':
+      return [...BRIDGE_PLAYBACK_WAIT_OUTPUT_KEYS];
     case 'read_table':
       return [...BRIDGE_TABLE_OUTPUT_KEYS];
     case 'screenshot_page':
       return [...BRIDGE_SCREENSHOT_OUTPUT_KEYS];
+    case 'capture_video_frame':
+      return [...BRIDGE_VIDEO_FRAME_OUTPUT_KEYS];
+    case 'capture_video_frame_ocr':
+    case 'seek_video_frame_ocr':
+      return [...BRIDGE_VIDEO_FRAME_OUTPUT_KEYS, 'ocr_regions'];
     case 'scroll':
       return [...BRIDGE_SCROLL_OUTPUT_KEYS];
     // Slice X — the tab moved, closed or pointed at.
@@ -5098,18 +7092,32 @@ const buildIdempotencyKey = (input: {
  *  establish whether the page changed, so it reports delivery uncertainty.
  *  Pre-fold the bridge path defaulted to the generic recipe code while
  *  the dispatcher path returned the misleading `DOM_SELECTOR_NOT_FOUND`. */
+/** Report a location without forwarding a parser message that can contain the typed text. */
+const jsonInputError = (value: string): string | undefined => {
+  if (!/^\s*(?:\{|\[)/u.test(value)) return undefined;
+  try { JSON.parse(value); }
+  catch (error) {
+    const message = error instanceof SyntaxError ? error.message : '';
+    const match = / at position (\d+)(?: \(line \d+ column \d+\))?$/u.exec(message);
+    const offset = match ? Number(match[1]) : message === 'Unexpected end of JSON input' ? value.length : undefined;
+    if (offset === undefined || offset > value.length) return 'Typed text has invalid JSON syntax';
+    const lines = value.slice(0, offset).split(/\r\n|\r|\n/u);
+    return `Typed text has invalid JSON syntax at line ${lines.length}, column ${lines.at(-1)!.length + 1}`;
+  }
+};
+
 /** D-335 slice W2 — the element an action was on (the Bridge's `acted_on`), taken out of what the
  *  model reads and recorded under the run for the turn's steps: the text typed, unless the field is
  *  for a password, a sign-in code or a card. */
 const keepActedOn = (outputs: Record<string, unknown> | undefined, action: BridgeAction, args: Record<string, unknown>,
-  run_id: string | undefined, flows: BrowserFlowRecorder, position = 1): Record<string, unknown> | undefined => {
+  run_id: string | undefined, flows: BrowserFlowRecorder, position = 1, keepJsonFill = false): Record<string, unknown> | undefined => {
   if (outputs === undefined || !Object.prototype.hasOwnProperty.call(outputs, BRIDGE_ACTED_ON_KEY)) return outputs;
   const { [BRIDGE_ACTED_ON_KEY]: raw, ...rest } = outputs;
   const acted = readBridgeActedOn(raw);
+  const typed = typeof args.value === 'string' ? args.value : undefined;
   const kind: BrowserFlowStepKind | undefined = action === 'fill' ? 'type' : action === 'seek_media' ? 'seek' : action === 'pick' || action === 'submit'
     || action === 'click' || action === 'press' ? action : undefined;
   if (acted !== undefined && kind !== undefined && run_id !== undefined) {
-    const typed = typeof args.value === 'string' ? args.value : undefined;
     const point = kind === 'click' ? readBrowserClickPoint(args.click_point) : undefined;
     const modifiers = kind === 'click' ? readBrowserClickModifiers(args.click_modifiers) : undefined;
     // D-402 slice A1 — the kind the step named, kept so a recipe types it by its kind; a word that
@@ -5128,13 +7136,17 @@ const keepActedOn = (outputs: Record<string, unknown> | undefined, action: Bridg
           : { value: typed }) : {}),
       ...(typeof args.pick === 'string' ? { pick: args.pick } : {}),
       ...(kind === 'type' && args.delivery === 'paste' ? { delivery: 'paste' as const } : {}),
-      ...(kind === 'click' && args.click_count === 2 ? { count: 2 as const } : {}),
+      ...(kind === 'click' && (args.click_count === 2 || args.click_count === 3) ? { count: args.click_count } : {}),
       ...(point !== undefined ? { point } : {}),
       ...(modifiers !== undefined ? { modifiers } : {}),
       ...(kind === 'seek' && typeof args.at_seconds === 'number' ? { at_seconds: args.at_seconds } : {}),
       ...(typeof args.key === 'string' ? { key: args.key } : {}) }, position);
   }
-  return rest;
+  if (action !== 'fill' || rest.filled !== true || typed === undefined || args.delivery === 'paste'
+    || typeof args.secret === 'string' || acted?.role !== 'text field' || acted.protected || !/\bjson\b/iu.test(acted.label)) return rest;
+  const syntax = jsonInputError(typed);
+  return syntax || keepJsonFill ? { ...rest, ...(syntax ? { json_input_error: syntax } : {}), json_input_label: acted.label,
+    ...(acted.selector !== undefined ? { json_input_selector: acted.selector } : {}) } : rest;
 };
 
 export const translateDispatchOutcome = (
@@ -5197,7 +7209,8 @@ export const translateDispatchOutcome = (
     }
     // status: 'error'
     const code = result.error?.code;
-    const recipe_code = code ? mapBridgeErrorCode(code) : 'INGREDIENT_ADAPTER_ALL_FAILED';
+    const recipe_code = action === 'read_table' && code === 'unknown' && result.error?.detail === BRIDGE_TABLE_BUSY_DETAIL
+      ? 'DOM_CHECK_FAILED' : code ? mapBridgeErrorCode(code) : 'INGREDIENT_ADAPTER_ALL_FAILED';
     const error = new IngredientError(
       recipe_code,
       result.error?.message ?? `DOM ingredient '${slug}' bridge error (selector '${entry.selector}')`,
@@ -5264,17 +7277,22 @@ export const translateDispatchOutcome = (
 export const SCREEN_NEEDS_BRIDGE = 'Update the Browser Bridge: the connected one pictures only the page as it is shown, '
   + 'not a screen of it. Take the screenshot without screen, or update the Bridge to 0.0.8.';
 
-/** D-335 slice H — a screenshot as a step's output: the Bridge's picture is put
- *  in the server's store and the output carries a `BrowserImageRef` to it, so no
- *  history, chat or audit row ever holds the picture. A picture this cannot
- *  read is a failed step, never an output with nothing in it. */
-const keepScreenshot = (
-  outputs: Record<string, unknown> | undefined,
-  images: BrowserImageStore,
-  slug: string,
-  asked?: number,
-): Record<string, unknown> => {
-  const { page, url, title, image, mime_type, width, height, screen, screens } = outputs ?? {};
+type ScreenshotFileRequest = { files: BrowserFiles; filename: string; mime_type: 'image/png' | 'image/jpeg' };
+
+const screenshotFileRequest = (value: unknown, files: BrowserFiles | undefined, slug: string): ScreenshotFileRequest => {
+  const filename = typeof value === 'string' ? value.trim().normalize('NFC') : '';
+  if (!filename || filename === '.' || filename === '..' || /[\\/\x00-\x1f\x7f]/.test(filename)
+    || Buffer.byteLength(filename) > 250) {
+    throw new IngredientError('DOM_SELECTOR_MISSING', 'Use a screenshot filename without a directory.', { slug });
+  }
+  if (!files) throw new IngredientError('ROLE_RESTRICTION', 'This server cannot save browser screenshots.', { slug });
+  const png = /\.png$/i.test(filename);
+  return { files, mime_type: png ? 'image/png' : 'image/jpeg',
+    filename: png || /\.jpe?g$/i.test(filename) ? filename : filename + '.jpg' };
+};
+
+const screenshotPicture = (outputs: Record<string, unknown> | undefined, slug: string) => {
+  const { image, mime_type, width, height } = outputs ?? {};
   const side = (value: unknown): value is number =>
     Number.isSafeInteger(value) && (value as number) > 0 && (value as number) <= BRIDGE_SCREENSHOT_MAX_EDGE;
   if (typeof image !== 'string' || image.length === 0 || image.length > BRIDGE_SCREENSHOT_MAX_BASE64
@@ -5283,13 +7301,93 @@ const keepScreenshot = (
     throw new IngredientError('INGREDIENT_ADAPTER_ALL_FAILED',
       'core.dom.screenshot: the Browser Bridge answered no picture that could be read', { slug });
   }
+  return { data: image, mime_type, width, height } as const;
+};
+
+/** Keep the image only for CLI steps within this run. A later chat call needs a saved screenshot instead. */
+const keepPreparedVideoFrame = (outputs: Record<string, unknown> | undefined, runId: string, slug: string,
+  sample?: { capture: NonNullable<Extract<BrowserActStep, { do: 'seek' }>['then_capture']>; seconds: number }) => {
+  const { video_frame: frame, ocr_regions } = outputs ?? {};
+  const picture = screenshotPicture(outputs, slug);
+  const capture = sample?.capture;
+  if (picture.mime_type !== 'image/png' || !isBridgeVideoFrame(frame)
+    || (sample && (frame.source_url !== sample.capture.source_url || Math.abs(frame.time_seconds - sample.seconds) > 0.01
+      || (capture?.start_seconds !== undefined && frame.time_seconds < capture.start_seconds)
+      || (capture?.end_seconds !== undefined && frame.time_seconds >= capture.end_seconds)))
+    || typeof ocr_regions !== 'number' || !Number.isInteger(ocr_regions) || ocr_regions < 0 || ocr_regions > 16) {
+    throw new IngredientError('INGREDIENT_ADAPTER_ALL_FAILED', 'The captured video frame did not match its source, time, or format.');
+  }
+  const bytes = Buffer.from(picture.data, 'base64');
+  if (!bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
+    throw new IngredientError('INGREDIENT_ADAPTER_ALL_FAILED', 'The sampled video frame was not PNG.');
+  }
+  const filename = 'frame.png';
+  const path = join(allocateRunScratchDir(runId), filename);
+  writeFileSync(path, bytes, { flag: 'wx', mode: 0o600 });
+  return { ...frame, ...capture, ocr_regions,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    file_ref: { backing: 'temp' as const, path, filename, mime_type: picture.mime_type } };
+};
+
+/** D-335 slice H — a screenshot as a step's output: the Bridge's picture is put
+ *  in the server's store and the output carries a `BrowserImageRef` to it, so no
+ *  history, chat or audit row ever holds the picture. A picture this cannot
+ *  read is a failed step, never an output with nothing in it. */
+const keepScreenshot = async (
+  outputs: Record<string, unknown> | undefined,
+  images: BrowserImageStore,
+  slug: string,
+  asked?: number,
+  save?: ScreenshotFileRequest & { run_id: string; step_id: string },
+  action: 'screenshot_page' | 'capture_video_frame' | 'capture_video_frame_ocr' = 'screenshot_page',
+  askedCrop?: BrowserScreenshotCrop,
+): Promise<Record<string, unknown>> => {
+  const { page, url, title, screen, screens, viewport, video_frame, ocr_regions } = outputs ?? {};
+  const picture = screenshotPicture(outputs, slug);
+  const { data: image, mime_type, width, height } = picture;
+  const video = action !== 'screenshot_page';
+  const prepared = action === 'capture_video_frame_ocr';
+  if (video && !isBridgeVideoFrame(video_frame)) {
+    throw new IngredientError('INGREDIENT_ADAPTER_ALL_FAILED',
+      'core.dom.screenshot: the Browser Bridge answered no verified video frame position', { slug });
+  }
+  if (prepared && (typeof ocr_regions !== 'number' || !Number.isSafeInteger(ocr_regions) || ocr_regions < 0 || ocr_regions > 16)) {
+    throw new IngredientError('INGREDIENT_ADAPTER_ALL_FAILED',
+      'core.dom.screenshot: the Browser Bridge answered no OCR preparation receipt', { slug });
+  }
   // D-335 slice S — which screen, of how many. A Bridge before 0.0.8 answers neither, and pictures
   // the page as shown whatever screen was asked: that picture is not the one asked for.
   const counted = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 1;
   const known = counted(screen) && counted(screens) && screen <= screens;
+  const measured = viewport !== null && typeof viewport === 'object'
+    ? viewport as { width?: unknown; height?: unknown } : undefined;
+  const viewportSize = counted(measured?.width) && counted(measured?.height)
+    ? { width: measured.width, height: measured.height } : undefined;
   if (asked !== undefined && !known) throw new IngredientError('ROLE_RESTRICTION', SCREEN_NEEDS_BRIDGE, { slug, screen: asked });
+  if (askedCrop) {
+    const crop = readBrowserScreenshotCrop(outputs?.crop);
+    if (!crop || crop.x !== askedCrop.x || crop.y !== askedCrop.y || crop.width !== askedCrop.width || crop.height !== askedCrop.height) {
+      throw new IngredientError('ROLE_RESTRICTION', 'The Browser Bridge did not confirm the requested crop. Update it before using screenshot crops.', { slug });
+    }
+  }
+  let file: (BrowserFileKept & { record_id: string }) | undefined;
+  if (save) {
+    if (mime_type !== save.mime_type) {
+      throw new IngredientError('ROLE_RESTRICTION', 'Update the Browser Bridge to save this screenshot format.', { slug });
+    }
+    try {
+      const kept = await save.files.keep({ bytes: Buffer.from(image, 'base64'), filename: save.filename, mime_type,
+        run_id: save.run_id, step_id: save.step_id });
+      file = { ...kept, record_id: kept.file_ref };
+    } catch {
+      throw new IngredientError('INGREDIENT_ADAPTER_ALL_FAILED', 'The captured screenshot could not be saved.', { slug });
+    }
+  }
   return { page, url, title, width, height, ...(known ? { screen, screens } : {}),
-    image: images.put({ mime_type, data: image, width, height }) };
+    ...(viewportSize ? { viewport: viewportSize } : {}),
+    ...(askedCrop ? { crop: askedCrop } : {}),
+    ...(video ? { video_frame } : {}), ...(prepared ? { ocr_regions } : {}),
+    image: images.put(picture), ...(file ? { file } : {}) };
 };
 
 /** D-335 slice AP — a file the Bridge downloaded, as a step's output: kept among the owner's files
@@ -5377,10 +7475,15 @@ const keepGeneratedDownloads = async (
   return { files };
 };
 
+const browserFileArtifact = ({ file_ref, filename, mime_type, size_bytes, sha256 }: BrowserFileKept) => ({
+  record_id: file_ref, filename, mime_type, size_bytes, sha256,
+});
+
 const generatedDownloadOutput = (generated: PerEntryOutcome['generated']): Record<string, unknown> => {
   const file = generated?.files.length === 1 && !generated.problem ? generated.files[0] : undefined;
   return {
     ...(file ? { ...file, record_id: file.file_ref } : generated?.files.length ? { files: generated.files } : {}),
+    ...(generated?.files.length && !generated.problem ? { file_artifacts: generated.files.map(browserFileArtifact) } : {}),
     ...(generated?.problem ? { download_problem: generated.problem } : {}),
   };
 };
@@ -5476,10 +7579,13 @@ const assembleStepOutput = (
     const landed = outcomes.length === 1 ? outcomes[0]!.outputs : undefined;
     const generated = outcomes.length === 1 ? outcomes[0]!.generated : undefined;
     const artifact = generatedDownloadOutput(generated);
+    const opened = Array.isArray(landed?.opened_tabs) ? landed.opened_tabs.filter(isListedTab) : [];
+    const tabs = { ...(opened.length ? { opened_tabs: opened } : {}),
+      ...(isListedTab(landed?.destination_tab) ? { destination_tab: landed.destination_tab } : {}) };
     return landed !== undefined && typeof landed.page === 'string' && typeof landed.url === 'string'
       && typeof landed.title === 'string'
-      ? { clicked: clickCount, page: landed.page, url: landed.url, title: landed.title, ...challenged, ...artifact }
-      : { clicked: clickCount, ...challenged, ...artifact };
+      ? { clicked: clickCount, page: landed.page, url: landed.url, title: landed.title, ...challenged, ...artifact, ...tabs }
+      : { clicked: clickCount, ...challenged, ...artifact, ...tabs };
   }
 
   return {

@@ -468,6 +468,7 @@ export const INTAKE_FORM_VISITOR_FIELD_TYPES = [
   'datetime',
   'enum',
   'array<text>',
+  'requested_items',
   'file',
 ] as const satisfies ReadonlyArray<string>;
 

@@ -25,6 +25,10 @@ describe('D-121 Phase 6 — broadcast event constants', () => {
     // used in `ServerEvent`. Drift here is the kind of bug that lets
     // a new variant ship without filter coverage in subscribers.
     const expected: BroadcastEventKind[] = [
+      // D-410 slice 4a — an AI automation's case changed (ids only).
+      'ai_automation.case_changed',
+      // D-410 slice 10 — what waits to go changed (ids only).
+      'ai_automation.waiting_changed',
       'approval',
       // Reactive-substrate slice 1 — automation rule mutated (trigger
       // CRUD / auto-run toggle / dispatcher auto-disable).
@@ -114,7 +118,11 @@ describe('D-121 Phase 6 — broadcast event constants', () => {
       // comes online during an outstanding ask re-renders it from the
       // bus replay.
       'notification.ask',
+      // D-410 ruling 19 — the AI's advice on an open ask, read after it was raised.
+      'notification.ask_advice',
       'notification.ask_closed',
+      // D-410 slice 10, part 3 — an ask listed with no notice anywhere.
+      'notification.ask_listed',
       // D-169 P2 Slice 4 — per-bridge notification-mode change fan-out.
       'notification.bridge_mode_changed',
       'notification.notify',

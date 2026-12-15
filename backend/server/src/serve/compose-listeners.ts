@@ -1,6 +1,17 @@
 import { createMailReplacementSourceReader } from '../mail-follow-up-replacement-source.js';
+import type { AiAutomationService } from '../ai-automation/ai-automation-service.js';
+import { aiAutomationNoticeInputs, aiAutomationNotifyFirstInputs, composeAiAutomation, aiAutomationErrandsInputs, aiAutomationHiringInputs, aiAutomationStoreOrdersInputs, aiAutomationCommentsInputs, aiAutomationInvoiceRemindersInputs, aiAutomationTenantRequestsInputs, aiAutomationPaidDocumentsInputs,
+  aiAutomationOwnerSettingsInput,
+} from './compose-ai-automation.js';
 import { getMailMessageAttachments } from '../collections/mail/message-attachments.js';
 import { createMailAttachmentReader } from '../mail-attachment-evidence.js';
+import { createPayoutReadBackNotice } from '../payout-read-back-notice.js';
+import { createOpProofRecordReader } from '../op-proof-read.js';
+import { createBookingAppRead } from '../ai-automation/booking-app-read.js';
+import { withdrawProofOnDiffers } from '../storage/op-proof-store.js';
+import { withdrawOwnerCheckTestsOnDiffers } from '../storage/owner-check-test-store.js';
+import { ownRecipeIdsOf, runOwnerCheckRecipe, type OwnerCheckRecipeDeps } from '../owner-check-recipe.js';
+import { createAiAutomationPrices } from '../ai-automation/price-source.js';
 import { legacyAttachmentsAmbiguousIn } from '../collections/mail/mail-attachment-source-id.js';
 import { createMailFollowUpAlertRuntime, createMailFollowUpAlertStore } from '../mail-follow-up-alerts.js';
 import { createMailFollowUpReplyAlertRuntime, createMailFollowUpReplyAlertStore } from '../mail-follow-up-reply-alerts.js';
@@ -13,11 +24,18 @@ import { createKitchenDraftStore, describeKitchenDraftOrigin } from '../kitchen-
 import { createKitchenPackSourceStore } from '../ingredient-authoring/kitchen-pack-source-store.js';
 import { installedPackInstalledAt } from '../pack-inventory.js';
 import { mailAccountCapabilities } from '@recued/contracts';
+// D-410 slice 12a — a stop-list entry is keyed by the canonical address.
+import { canonicalizeEmail } from '@recued/contracts';
 import { handleExecute, buildRpcUserExecutionSource } from '../execute-handler.js';
 import { createAutomationRehearsalHost } from '../automation-rehearsal-host.js';
 import { browserPassBrowserFrom } from '../browser-pass-rpc.js';
+import { createCalendarTimeBlocks } from '../collections/calendar/time-blocks.js';
 import { createCalendarEventCreationStore } from '../storage/calendar-event-creations.js';
+import { checkAvailabilityPollCalendar, createAvailabilityPollRescheduleCalendar } from '../collections/calendar/availability-poll-calendar.js';
+import type { CalendarCollection } from '../collections/calendar/calendar-collection.js';
 import { readCalendarMailLinks } from '../collections/calendar/linked-mail-reader.js';
+import { readTaskCalendarBlocks } from '../collections/calendar/task-block-reader.js';
+import { readCalendarFollowUp } from '../collections/calendar/meeting-follow-ups.js';
 import { createAutomationRehearsalStore } from '../storage/automation-rehearsal-store.js';
 import { connectionViewFromRow } from '@recued/contracts';
 import { randomBytes } from 'node:crypto';
@@ -32,9 +50,13 @@ import { createAuthenticationAlertStore } from '../authentication-alert-store.js
 import { sourceIdConnectionName } from '../work-entity-source-boot.js';
 import { collectionOAuthSourceName } from '../collection-oauth-sources.js';
 import { createAuthenticationAlertRuntime } from '../authentication-alert-runtime.js';
+import { createMailboxSyncAlertRuntime, createMailboxSyncWatchStore, watchCoversAuthenticationNotice } from '../mailbox-sync-alerts.js';
 import { createPromptScheduleAlertRuntime } from '../prompt-schedule-alert-runtime.js';
 import { createPromptScheduleDoneRuntime } from '../prompt-schedule-done.js';
 import { shouldSuppressForQuietHours, defaultQuietHoursPolicy } from '@recued/contracts';
+import { recipeAiAutomationWorks, recipeDeclaresAiAutomation } from '@recued/contracts';
+// D-410 ruling 16, part 2 — the mail fact types a check of the owner's own may read.
+import { getMailFactBuiltinType } from '@recued/contracts';
 import { createFormDefinitionReader } from '../form-contract-gate.js';
 import { join, dirname } from 'node:path';
 
@@ -42,6 +64,13 @@ import { createCertChainHolder, DEFAULT_PUBLIC_PORT } from '@recued/server-tls';
 import { createCliBinaryReachabilityProbe } from '../cli-binary-reachability.js';
 import { createSqliteHandleStateStore } from '../handle/sqlite-store.js';
 import { wireReminderDispatchers } from '../composition/bin/wire-reminders.js';
+import { createCalendarReminderReader } from '../reminders/calendar-event-reminders.js';
+import { createTaskReadyReminders, type TaskReadyReminders } from '../reminders/task-ready-reminders.js';
+import { createReminderFollowUps } from '../reminders/reminder-follow-ups.js';
+import { createReminderStore } from '../storage/reminder-store.js';
+import { createFormResponseBatches, type FormResponseBatches } from '../form-response-batches.js';
+import { createFileRecipeBatches, type FileRecipeBatches } from '../file-recipe-batches.js';
+import { createRecordsRecipeBatches, type RecordsRecipeBatches } from '../records-recipe-batches.js';
 import { composeWebhookListeners } from '../composition/bin/wire-webhook-listeners.js';
 import { createWebhookPublicReachable } from '../composition/bin/webhook-public-reachable.js';
 import { composeVendorWebhookPort } from '../composition/bin/wire-vendor-webhook-port.js';
@@ -50,13 +79,21 @@ import { createPreapprovalTelegramIngress } from '../preapproval-telegram-ingres
 import { composePreapproval } from '../composition/bin/wire-preapproval.js';
 import { createRecipeRegressionStore } from '../storage/recipe-regression-store.js';
 import { createRecipeRunCaptureStore } from '../storage/recipe-run-capture-store.js';
+import { createScheduleFailureTests } from '../storage/schedule-failure-tests.js';
 import { createRecipeReleaseStore } from '../storage/recipe-release-store.js';
+import { createRecipeReleaseScheduleCheck } from '../recipe-release-schedule-check.js';
+import { createRecipeReleaseCallerCheck } from '../recipe-release-caller-check.js';
+import { bundledPackManifestOf } from '../pack-connection-slots.js';
+import { catalogSignInReader } from '@recued/recipes';
 import { createPermissionRegressionStore } from '../storage/permission-regression-store.js';
 import { createPermissionRegressionHost } from '../permission-regression-host.js';
 import { createPackUpdateStore } from '../storage/pack-update-store.js';
 import { assertRecipeAuthoringGates } from '../recipe-save-handler.js';
 import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
 import { composeInboundEmailAnswer, emailAnswerAccountsOf } from '../composition/bin/wire-inbound-email-answer.js';
+import { createOwnerCheckPersonAnswersFor } from '../composition/bin/wire-owner-check-person-sweep.js';
+import { heldCallConversationOf } from '../owner-check-person-chat-call.js';
+import { createOwnerCheckPersonTests } from '../owner-check-person-tests.js';
 import { createEmailCloseDay, emailQuotedLines } from '../email-close-day.js';
 import { repliedClosingTitle } from '../chat-closing-day.js';
 import { emailReplyText } from '@recued/notification';
@@ -71,9 +108,9 @@ import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
 import { linkMailFactRuns, mailFactScreensRpcDeps } from '../mail-facts/screens-wiring.js';
 import { createMailWorkService, MAIL_WORK_MANIFEST } from '../mail-work-service.js';
 import { lastChatAnswerAt } from '../chat-linked-mail.js';
-import { createRecordChatService, createRecordChatStore } from '../record-chat-service.js';
 import { createMailFollowUpReplyPrepareRuntime, createMailFollowUpReplyPrepareStore, sendReplyPreparationTurn } from '../mail-follow-up-reply-prepare.js';
 import { createMailThreadReplyPrepareRuntime, createMailThreadReplyPrepareStore } from '../mail-thread-reply-prepare.js';
+import { createRecordChatService, createRecordChatStore } from '../record-chat-service.js';
 import { createOwnerStorage } from '../owner-storage.js';
 import { buildStorageSurfaceLink, createDiskRoomNotifier } from '../storage/disk-room-notice.js';
 import { createCopiesPurge, restartUnderCollectionLock } from '../storage/copies-purge.js';
@@ -85,11 +122,14 @@ import {
   assetFileUses, createFileUsage, dishFileUses, downloadLinkFileUses, draftFileUses, linkFileUses, mailFactFileUses,
   pausedRunFileUses, recipeTemplateFileUses, recordsFileUses, replyWatchSendFileUses, reviewedSendFileUses, suggestionFileUses,
 } from '../storage/file-usage.js';
-import { mailFactAiCallThrough } from '../mail-facts/ai-pass.js';
+import { mailFactAiCallThrough, readMailFactAiEmail } from '../mail-facts/ai-pass.js';
+import { createOwnerAskAdvisor, OWNER_ASK_ADVICE_MANIFEST } from '../owner-ask-advice.js';
+import { createOwnerAskAdviceStore } from '../storage/owner-ask-advice-store.js';
+import { isAiPaused, isByokAllowedForBackground } from '../housekeeping/trust-store.js';
 import { wireRecipeMailTemplates } from '../mail-facts/recipe-templates-wiring.js';
 import { composeMessengerTurnIngest } from '../composition/bin/wire-messenger-turn.js';
 import { createChatReplyDraftSaver } from '../chat-reply-draft-save.js';
-import { parseMailDraftCreate, type StepMeta } from '@recued/contracts';
+import { parseMailDraftCreate } from '@recued/contracts';
 import { getMailMessage } from '../collections/mail/message-read.js';
 import { getMailConversation } from '../collections/mail/conversation-read.js';
 import { handleMailList } from '../collections/mail/enroll.js';
@@ -97,6 +137,7 @@ import { composeMessengerLiveControl } from '../composition/bin/wire-messenger-l
 import { getMessengerNotificationRefresher } from '../composition/bin/wire-messenger-refresher.js';
 import { composeSessionGrantPasses } from '../composition/bin/wire-session-grant-passes.js';
 import { composeReceptionInboxDeps } from '../composition/bin/wire-reception-inbox-deps.js';
+import { resolveIntakeFormAttachment } from '../reception-form-attachment.js';
 import { countCalendarOverlap } from '../collections/calendar/overlap-counter.js';
 import type { MailCollection } from '../collections/mail/mail-collection.js';
 import { createInMemoryAskLandingNonceStore } from '../ask-landing-nonce-store.js';
@@ -130,6 +171,7 @@ import {
 import { createWebhookTestDeliveryService } from '../webhook-test-delivery.js';
 import { createWebhookManagedRegistrationService } from '../webhook-registration-reconciler.js';
 import { createWebhookUnsettledCreateSweepRuntime } from '../webhook-unsettled-create-sweep.js';
+import { createWebhookDeliveryExpectationAlerts } from '../webhook-delivery-expectation-alerts.js';
 import { setRefusedSecretsAgain } from '../webhook-refusal-run.js';
 import {
   createBuiltinWebhookRegistrationProfileRegistry,
@@ -171,6 +213,8 @@ import { assertRecordsNonOwnerRecipeExposure } from '../records/non-owner-exposu
 import { readRootProjections, readRootProjectionsBatch, toTimelineRollup } from '../records/root-projection.js';
 import type { BulkPackManifest, DishWebhookDoorChange, TimelineRollup } from '@recued/contracts';
 import type { ContactRpcDeps } from '../contact-handler.js';
+import { createContactMailAutomationStore } from '../storage/contact-mail-automation-store.js';
+import { createContactStopListStore } from '../storage/contact-stop-list-store.js';
 import { createReceptionInboxSubviewStore } from '../storage/reception-inbox-subview-store.js';
 import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
 import { createContractDefinitionStore } from '../storage/contract-definition-store.js';
@@ -188,6 +232,13 @@ import { openReceptionRecord } from '../reception-record-handler.js';
 import { deriveDropBlobPiiKeyFromSubDek } from '../ports/reception/drop-pii.js';
 import { composeReceptionVisitorRecords, openReceptionDrop } from '../reception-visitor-records.js';
 import { createReceptionAttachFileSeam } from '../ports/reception/projection/reception-attach-file.js';
+import { createCalendarBusyShares } from '../calendar-busy-share.js';
+import { createCalendarBusyShareReader } from '../collections/calendar/busy-share-reader.js';
+import { createFileDownloadLinks } from '../file-download-links.js';
+import { RECIPIENT_CODE_MINUTES } from '../reception-recipient-verification.js';
+import { withRunAbortContext } from '../execution/run-abort-context.js';
+import { createTaskHandoffs } from '../task-handoffs.js';
+import { createTaskPendingTitleReview } from '../task-pending-title.js';
 import { composeTelegramCallbackAck } from '../composition/bin/wire-telegram-callback-ack.js';
 import { composeSlackPressReply } from '../composition/bin/wire-slack-press-reply.js';
 import { createMessengerIngressStateStore } from '../storage/messenger-ingress-state-store.js';
@@ -236,8 +287,13 @@ import {
   createMissingPackDepsForRecipe,
   privateByoDropIds,
 } from '../pack-inventory.js';
+import { PDF_OCR_OPERATION } from '../file-searchable-pdf.js';
 import type { ContractBroadcastEvent } from '../contract-handler.js';
-import { createAskChatPlanFinder, type HistoryDeps } from '../history-handler.js';
+import {
+  aiAutomationAskDeps, createAskAiAutomationFinder, createAskChatPlanFinder, createHeldBatchCallsFinder,
+  type AskAiAutomationDeps, type HistoryDeps,
+} from '../history-handler.js';
+import { composeAiAutomationAsksApproval } from '../ai-automation/asks-rpc-handler.js';
 import { askWaitsForResume } from '../pause-approval.js';
 import type { WsServerHandle } from '../ws-server.js';
 import type { BridgeDispatcher } from '../bridges/dispatcher.js';
@@ -249,6 +305,16 @@ import {
   createVendorOAuthResultStore,
 } from '../connection-vendor-oauth-flow.js';
 import { createWorkEntityResolver } from '../work-entity-resolver.js';
+import { createNoteFiles, createProjectFiles } from '../work-entity-files.js';
+import { createProjectConversations } from '../work-entity-project-conversations.js';
+import { createProjectWorkHold } from '../work-entity-project-work-hold.js';
+import { createTaskUpdates } from '../work-entity-task-updates.js';
+import { createTaskCompletionEvidence } from '../work-entity-task-completion.js';
+import { BILLABLE_HOURS_OWNER, createTaskTimeTracking } from '../work-entity-task-time.js';
+import { createTaskDateBatches } from '../work-entity-task-date-batches.js';
+import { createInvoiceHoursReview } from '../records/invoice-hours-review.js';
+import { createBillableRetainers } from '../records/billable-retainers.js';
+import { INVOICE_BOOK_OWNER } from '../records/store.js';
 import { createRefundCreditsService } from '../refund-credits-service.js';
 import {
   buildLoadFileCollectionRecord,
@@ -279,11 +345,13 @@ import { removeRetiredShippedRecipes } from '../retired-recipe-removal.js';
 import { forgetTimeRelativeWatcherRecipe } from '../watchers/time-relative-watcher.js';
 import { forgetHttpWatcherRecipe } from '../watchers/http-watcher-memory.js';
 import { createDishAutomation } from '../dish-automation.js';
-import { mainDishFor } from '../dish-handler.js';
-import { bundledPackName, bundledPacksShippingRecipe, resolveBundledPackManifest } from '../bundled-pack-source.js';
+import { mainDishFor, setDishAuto, setDishPriceSource } from '../dish-handler.js';
+import { bundledPackName, bundledPacksShippingRecipe, loadBundledPackManifests, resolveBundledPackManifest } from '../bundled-pack-source.js';
 import { startsOnItsOwn } from '@recued/contracts';
 import { createUnattendedSettingsGate } from '../unattended-settings-gate.js';
 import { deleteSchedule, listSchedules, updateSchedule } from '../schedule-handler.js';
+import { createScheduleMailboxSyncReader } from '../schedule-mailbox-sync.js';
+import { createReceptionClosureReview } from '../reception-closure-calendars.js';
 import type { EventTriggerDispatcher } from '../triggers/dispatcher.js';
 import { switchOffUserTriggers } from '../triggers/handler.js';
 import type { PollManagerHandle } from '../watch/poll-manager.js';
@@ -310,7 +378,8 @@ import {
 // D-201 Slice 10AW (10AS finding 8) — a paired connection, under its profile's kind.
 import { pairedConnectionStands } from '../webhook-paired-connection.js';
 // D-225 Slice 2 — the generated-pack install closure handed to connectionDeps.
-import { handlePacksInstall } from '../pack-install-handler.js';
+import { handlePacksInstall, packInstallWrites, recipeInstallBySlugRow } from '../pack-install-handler.js';
+import { packUpdateApplyWrites } from '../pack-update-handler.js';
 import { currentGeneratedPackChoices } from '../pack-update-carry-over.js';
 import { connectionPackUsageDeps } from '../pack-connection-borrowing.js';
 import { handlePacksUninstall } from '../pack-uninstall-handler.js';
@@ -336,10 +405,10 @@ import {
 import type { McpPackFirstMintDeps } from '../housekeeping/tasks/mcp-pack-first-mint.js';
 import { removePackOwnerRulings } from '../pack-inventory.js';
 import { curatedCatalogsFor, retireSupersededGeneratedPacks } from '../mcp-curated-pack.js';
-import { createConnectionCatalogBindingStore } from '../storage/connection-catalog-binding-store.js';
-import { mcpConnectionForPackSlug } from '@recued/ingredient-authoring';
+import { catalogBindingsOf, createConnectionCatalogBindingStore } from '../storage/connection-catalog-binding-store.js';
+import { mcpConnectionForPackSlug, recordsCatalogSlug } from '@recued/ingredient-authoring';
 import { executeLLM } from '@recued/llm';
-import { createDayRecordReplacer, createHeldPlanAskAnswerer, createHeldWriteWithdrawal, createHoldExpiredReader } from '../chat-held-writes.js';
+import { createChatCardAnswerer, createDayRecordReplacer, createHeldWriteWithdrawal } from '../chat-held-writes.js';
 import { createHeldPlanEditor } from '../chat-plan-edits.js';
 import { createChatSavesReader } from '../memory-save-count.js';
 import { ownerClaimRecords } from '../memory-claim.js';
@@ -360,6 +429,9 @@ import { runUpdateBootReconcile as runUpdateBootReconcileImpl } from '../update/
 import { createUpdateOwnerAlertSink } from '../update/owner-alert.js';
 import { SERVER_VERSION } from '../server-version.js';
 import { createTriggerPreapprovalGranter, createTriggerPreapprovalTargets } from '../trigger-preapproval-rpc.js';
+import { recipeDefinitionMakesOf, recipeMakesOf, type RecipeMakesDeps } from '../ai-automation/record-starts.js';
+import { askAlwaysAllowsRulesOf, previewShorthand } from '../ai-automation/record-starts-preview.js';
+import { createAiAutomationLeadCrmRunner } from '../ai-automation/lead-crm.js';
 import type { RpcContext } from './compose-rpc-context.js';
 import type { StorageContext } from './compose-storage-context.js';
 
@@ -396,6 +468,10 @@ export interface ComposeListenersResult {
    *  post-listener runtime registers its stop closure; maintenance
    *  exit recomputes via the late-bound getter. */
   watchManager: PollManagerHandle | undefined;
+  taskReadyReminders?: TaskReadyReminders;
+  formResponseBatches?: FormResponseBatches;
+  recordsRecipeBatches?: RecordsRecipeBatches;
+  fileRecipeBatches?: FileRecipeBatches;
   /** Local-first Slack/Telegram/Discord ingress. Starts after the shared
    * inbound dispatcher is composed and stops with the listener lifecycle. */
   messengerIngressSupervisor?: MessengerIngressSupervisor;
@@ -479,6 +555,17 @@ export interface ComposeListenersOptions {
     // D-329 §3.4 — the owner's write-rule rpc.
     | 'writeRuleStore'
     | 'chainRuleStore'
+    | 'runRecordLedgerStore'
+    // D-410 slice 8, part 3 — the ledger of payouts, told what a payout that read back different does.
+    | 'payoutLedgerStore'
+    // D-410 slice 9, part 2 — each op's proof, withdrawn by a payout that reads back different.
+    | 'opProofStore'
+    // D-410 ruling 16, part 3 — each of the owner's own checks' test, withdrawn by a payout that reads back different.
+    | 'ownerCheckTestStore'
+    // D-410 slice 9, piece 3 — the actions that ran on the owner's word, for each op's row on its pack's page.
+    | 'ownerWordLedgerStore'
+    // D-410 slice 10 — and each AI automation's calls its checks refused or that ran on the owner's word, for its digest.
+    | 'automationGateLedgerStore'
     | 'browserPassStore'
     // D-335 slice Z — the owner's rpc over the logins remembered for browser steps.
     | 'browserLoginStore'
@@ -486,7 +573,9 @@ export interface ComposeListenersOptions {
     | 'triggerPreapprovalStore'
     // D-339 slice 12a — the owner's chats' switch for a Body's numbers.
     | 'bodyNumbers'
-  >;
+  >
+  // D-410 ruling 16, part 5c-2 — a colleague's asks, whose emailed replies the inbound funnel takes.
+  & Partial<Pick<StorageContext, 'ownerCheckPersonAskStore' | 'browserReminders'>>;
   app: Pick<
     AppContext,
     | 'authDeps'
@@ -535,6 +624,8 @@ export interface ComposeListenersOptions {
     // resolver.
     | 'workEntitySourceSyncStateRef'
     | 'workEntityCrudDepsRef'
+    | 'getWorkEntityTargetedReadDeps'
+    | 'workEntityWriteExecutorRef'
     | 'calendarWriteDepsRef'
     // D-192 P5 — work-graph edges for the CRUD rpc's `get` decoration.
     | 'workEntityEdgeStoreRef'
@@ -566,6 +657,8 @@ export interface ComposeListenersOptions {
     | 'bindLinkedMailThreads'
     | 'bindMailboxIncarnation'
     | 'bindMailboxTakesDrafts'
+    // D-410 slice 3 — the AI automation service, composed below with the mail work.
+    | 'bindAiAutomation'
     | 'ownerDocumentSearch'
     // D-315 §6.1 — Draft with AI's call through the chat's privacy layer.
     | 'privateAiCall'
@@ -612,6 +705,8 @@ export interface ComposeListenersOptions {
     | 'emailAnswerHook'
     // D-318 step 1 — the email chat door's settings (the chat mailbox).
     | 'mailChatDoor'
+    // D-410 ruling 28 — each IMAP mailbox's pinned checker.
+    | 'mailCheckerPins'
     // D-318 step 2 — the Sent-record proof, started here with the owner's notice.
     | 'mailChatProof'
     // D-318 §4.13 — the door's conversations, shared with the proof.
@@ -657,6 +752,8 @@ export interface ComposeListenersOptions {
     | 'getBatch'
     // D-210 Phase C — the decorated resumer, for the inbox's no-ask release.
     | 'preflightResumer'
+    // D-410 slice 10, part 2 — the bare resumer's go of a call held for its time that nobody stopped.
+    | 'goUnstopped'
     // D-201 Slice 10W — the owner's try again of a held approved webhook run.
     | 'continueHeldRun'
     // D-201 Slice 10AB — and the settle of one the process went during.
@@ -666,6 +763,8 @@ export interface ComposeListenersOptions {
     | 'messengerChannels'
     | 'executorConfig'
     | 'connectionOperationProfileStore'
+    // D-410 ruling 19 — where the AI's advice on the owner's asks is published.
+    | 'publishAskAdvisor'
     | 'reconcileConnectionProfile'
     // D-209 #1 W2b — the webhook door mint writes into the SAME contract
     // stores the Gateway reads (threaded, never rebuilt here).
@@ -763,8 +862,13 @@ const buildContactDeps = (
   recordsStore: StorageContext['recordsStore'],
   /** D-336 slice R — what a contact's changed address carries outside the contact store. */
   app?: Pick<AppContext, 'annotationStoreRef' | 'enrichmentCascadeRef'>,
+  mailAutomation?: ContactRpcDeps['mailAutomation'],
+  /** D-410 slice 12a, step 1 — the owner's stop list, beside the pause. */
+  stopList?: ContactRpcDeps['stopList'],
 ): ContactRpcDeps => ({
   store: contactStore,
+  ...(mailAutomation ? { mailAutomation } : {}),
+  ...(stopList ? { stopList } : {}),
   // As a merge carries them: the notes and typed links on the contact, keyed on its address,
   // and its enrichment, recomputed under the new address and the old one's dropped.
   onEmailChanged: async ({ from_email, to_email }) => {
@@ -819,6 +923,13 @@ export const composeListeners = async (
     mcpHttpDeps,
     llmGatewayDeps,
   } = options;
+
+  // D-410 slice 3 — the AI automation service, composed with the mail work below. The paths that check a thread's claim
+  // (the door's reply drafts, the trigger dispatcher, D-408's watches and preparations) compose before it and read it
+  // late; until it is there, none is held.
+  let aiAutomationService: AiAutomationService | undefined;
+  const aiAutomationHolds = (ref: { slug: string; record_id: string }): boolean =>
+    aiAutomationService?.threadHolder(ref) != null;
 
   // D-259 launch gate — this is the FIRST stateful work in this composer. Repair
   // only the hash-pinned, authority-equivalent CLI migrations before any mail,
@@ -896,6 +1007,8 @@ export const composeListeners = async (
   // (process-wide default; salesforce CometD boot + the reception
   // substrate reach the same instance module-globally).
   const watchSourceRegistry = getDefaultWatchSourceRegistry();
+  const contactMailAutomationStore = app.contactStoreRef ? createContactMailAutomationStore(storage.db) : undefined;
+  const contactStopListStore = app.contactStoreRef ? createContactStopListStore(storage.db) : undefined;
   // Push sources (webhook / messenger / reception / salesforce CometD)
   // are pull-based in the registry, so a fire only bumps `last_event_at`
   // — the #automation surface wouldn't refresh until a manual reload.
@@ -1009,12 +1122,16 @@ export const composeListeners = async (
     createDraft: async (input, source) => {
       const drafts = execution.executeDeps.mailDraft;
       if (!drafts) throw new Error('Saved drafts are unavailable on this server');
-      return await drafts('create', parseMailDraftCreate(input), { execution_source: source } as StepMeta) as { draft_id: string };
+      const draft = await drafts('create', parseMailDraftCreate(input), {
+        step_id: 'core.mail.draft.create', execution_source: source,
+      });
+      if (!('draft_id' in draft)) throw new Error('Creating a saved draft returned no draft ID');
+      return draft;
     },
     copyToMailbox: async (draftId, source) => {
       const copy = execution.executeDeps.mailDraftSaveToMailbox;
       if (!copy) throw new Error('This server cannot copy a draft into the mailbox');
-      return copy({ draft_id: draftId }, { execution_source: source } as StepMeta);
+      return copy({ draft_id: draftId }, { step_id: 'core.mail.draft.save-to-mailbox', execution_source: source });
     },
   }) : undefined;
   const messengerTurnIngest = composeMessengerTurnIngest({
@@ -1194,7 +1311,51 @@ export const composeListeners = async (
     log: (level, msg, data) => (level === 'warn' ? console.warn : console.log)(`[email-reply] ${msg}`, data ?? ''),
   }) : undefined;
   if (emailCloseDay) collection.yours?.bindEmailCloseDay(emailCloseDay);
+  // D-410 ruling 16, part 5c-2 — the owner's own addresses (every mailbox Recued reads as theirs, and each email
+  // notification connection's sender and recipient): none of them answers a colleague's ask, or is written as one.
+  const ownerAddresses = (): string[] => [
+    ...collection.collectionRegistry.list().filter((c) => c.platform === 'mail')
+      .map((c) => (c as { accountEmail?: unknown }).accountEmail)
+      .filter((address): address is string => typeof address === 'string' && address.length > 0),
+    ...(emailReplyConnStore !== undefined && typeof emailReplyConnStore.list === 'function'
+      ? emailReplyConnStore.list({ kind: 'notification' })
+        .filter((row) => row.subtype === 'email' || (row.name === 'email' && !row.subtype))
+        .flatMap((row) => {
+          const accounts = emailAnswerAccountsOf(row, mailboxEmail);
+          return accounts ? [accounts.sender_address, accounts.recipient_address] : [];
+        })
+      : []),
+  ];
+  // A colleague's answer continues its run as the sweep continues it (`wire-owner-check-person-sweep.ts`).
+  const personAskStore = storage.ownerCheckPersonAskStore;
+  const personCheckpoints = execution.executeDeps.checkpointStore;
+  // D-410 ruling 16, part 5c-3 — and an answer to a test ask is the check's test, which the owner sent from its page
+  // (only where a test ask can be emailed: the page's button is refused, saying why, elsewhere).
+  const personTests = personAskStore !== undefined && storage.ownerCheckTestStore !== undefined
+    ? createOwnerCheckPersonTests({ store: personAskStore, tests: storage.ownerCheckTestStore,
+      manifestOf: (slug: string) => execution.executeDeps.executorConfig.manifests.get(slug),
+      ...(execution.executeDeps.deliverOwnerCheckPersonAsk !== undefined
+        ? { deliver: execution.executeDeps.deliverOwnerCheckPersonAsk } : {}) })
+    : undefined;
+  const personAnswers = personAskStore !== undefined && storage.auditLog !== undefined && personCheckpoints !== undefined
+    ? createOwnerCheckPersonAnswersFor({ store: personAskStore, auditLog: storage.auditLog, checkpoints: personCheckpoints,
+      getExecuteDeps: () => execution.executeDeps,
+      ...(execution.executeDeps.deliverOwnerCheckPersonAsk !== undefined
+        ? { deliver: execution.executeDeps.deliverOwnerCheckPersonAsk } : {}),
+      ...(storage.ownerCheckTestStore !== undefined ? { tests: storage.ownerCheckTestStore } : {}) })
+    : undefined;
   const inboundEmailAnswer = composeInboundEmailAnswer({
+    ...(personAskStore !== undefined && personAnswers !== undefined ? { personAsks: {
+      get: (ask_id: string) => personAskStore.get(ask_id),
+      answer: (input: { readonly ask_id: string; readonly by: string; readonly answer: 'yes' | 'no' }) => personAnswers.answer(input),
+      unread: (input: { readonly ask_id: string; readonly by: string; readonly text: string }) => personAnswers.unread(input),
+      // D-410 ruling 23, step 23f — and a reply to one a newer version replaced is answered, saying so, once.
+      ...(execution.executeDeps.tellOwnerCheckPersonReplaced !== undefined ? { replaced: ((tell) =>
+        (input: { readonly ask_id: string; readonly to: string; readonly in_reply_to?: string }) =>
+          tell(input.ask_id, { to: input.to, ...(input.in_reply_to !== undefined ? { in_reply_to: input.in_reply_to } : {}) })
+      )(execution.executeDeps.tellOwnerCheckPersonReplaced) } : {}),
+    } } : {}),
+    ownerAddresses,
     ...(execution.notificationBlock ? { block: execution.notificationBlock } : {}),
     ...(emailReplyConnStore
       ? {
@@ -1298,6 +1459,8 @@ export const composeListeners = async (
           closeOwnerQuestion: (reconciliation_id) =>
             closeMailSendOutcomeAsk({ notifier: execution.notificationBlock, reconciliation_id }),
           publicBaseUrl: () => storage.publicAddress.baseUrl('root'),
+          // D-410 slice 3 — no reply draft for an email whose thread an AI automation works.
+          replyDraftThreadHeld: aiAutomationHolds,
           isUnlocked: app.isVaultUnlocked,
           // D-188 — no answer leaves while the owner's pause holds.
           ...(app.serverState !== undefined ? { isPaused: () => app.serverState!.isPaused() } : {}),
@@ -1348,16 +1511,17 @@ export const composeListeners = async (
   // D-329 — a held write's chat card answers its hold's ask, as any approval channel does,
   // and a card whose hold expired unawares lapses instead of erroring.
   if (app.chatDeps && execution.notificationBlock) {
-    app.chatDeps.answerHeldPlanAsk = createHeldPlanAskAnswerer(
+    app.chatDeps.answerHeldPlanAsk = createChatCardAnswerer(
       execution.notificationBlock,
-      createHoldExpiredReader({
+      {
         ...(execution.executeDeps.checkpointStore !== undefined
           ? { checkpointStore: execution.executeDeps.checkpointStore }
           : {}),
         ...(execution.executeDeps.gatedActionStore !== undefined
           ? { gatedActionStore: execution.executeDeps.gatedActionStore }
           : {}),
-      }),
+      },
+      () => aiAutomationService,
     );
     // D-336 slice E — the owner's change to a held save, made on its card while approving
     // it: checked by the owner's lookups, then written onto the hold and the proposal.
@@ -1434,7 +1598,69 @@ export const composeListeners = async (
     });
   }
 
+  const pollCalendarDeps = collection.calendarStack ? {
+    instances: collection.calendarStack.instances,
+    getCollection: (slug: string) => collection.collectionRegistry.get('calendar', slug) as CalendarCollection | undefined,
+    ...(app.serverState ? { isPaused: () => app.serverState!.isPaused() } : {}),
+  } : undefined;
+  const calendarBusyShares = storage.db && pollCalendarDeps && receptionPortDeps && receptionRpcDeps
+    ? createCalendarBusyShares({
+        db: storage.db,
+        calendars: createCalendarBusyShareReader(pollCalendarDeps.instances, pollCalendarDeps.getCollection, receptionPortDeps.now),
+        getPepper: receptionPortDeps.getPepper,
+        getShareBaseUrl: receptionRpcDeps.getShareBaseUrl,
+        now: receptionPortDeps.now,
+        auditLog: receptionRpcDeps.auditLog,
+      })
+    : undefined;
+  const handoffContacts = app.contactStoreRef;
+  const taskHandoffs = storage.db && storage.workEntityStoreRef && handoffContacts && collection.workEntityDispatchers
+    && receptionPortDeps && receptionRpcDeps
+    ? createTaskHandoffs({
+        db: storage.db,
+        work: storage.workEntityStoreRef,
+        resolveContact: ref => handoffContacts.getByContactIdResolved(ref) ?? handoffContacts.get(ref),
+        getPepper: receptionPortDeps.getPepper,
+        getShareBaseUrl: receptionRpcDeps.getShareBaseUrl,
+        now: receptionPortDeps.now,
+        taskWritten: collection.workEntityDispatchers.ownerTaskWritten,
+      })
+    : undefined;
+  const calendarStack = collection.calendarStack;
+  const calendarEventCreations = calendarStack && storage.db ? createCalendarEventCreationStore(storage.db) : undefined;
+  const readTaskForCalendar = calendarEventCreations && collection.workEntityDispatchers ? storage.workEntityStoreRef?.readTask : undefined;
+  const mailboxSyncWatch = collection.mailStack && storage.db && storage.auditLog && execution.notificationBlock
+    ? createMailboxSyncWatchStore(storage.db, collection.mailStack.enrollDeps.instances) : undefined;
+  const mailboxSyncAlerts = mailboxSyncWatch && storage.auditLog && execution.notificationBlock
+    ? createMailboxSyncAlertRuntime({ store: mailboxSyncWatch, auditLog: storage.auditLog, notifier: execution.notificationBlock,
+      canRun: () => (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false),
+      getPublicBaseUrl: () => storage.publicAddress.baseUrl('root') }) : undefined;
+  // D-410 slice 8, part 3 — a payout that read back different from what Recued checked pauses the AI automation that
+  // made it, saying why, and tells the owner (§3.6, §17).
+  if (dishDeps && storage.auditLog && execution.notificationBlock && storage.payoutLedgerStore !== undefined) {
+    storage.payoutLedgerStore.onRecorded(createPayoutReadBackNotice({
+      dishes: dishDeps, notifier: execution.notificationBlock, auditLog: storage.auditLog,
+      recipeNameOf: (recipe_id) => {
+        const name = storage.recipeStore.get(recipe_id)?.metadata?.name;
+        return typeof name === 'string' && name.length > 0 ? name : undefined;
+      },
+      getPublicBaseUrl: () => storage.publicAddress.baseUrl('root'),
+    }));
+  }
+  // D-410 slice 9, part 2 — and withdraws its op's proof until its test passes again (§3.6).
+  if (storage.payoutLedgerStore !== undefined && storage.opProofStore !== undefined) {
+    storage.payoutLedgerStore.onRecorded(withdrawProofOnDiffers(storage.opProofStore));
+    // D-410 ruling 16, part 3 — and the tests of the owner's own checks on that op, until each is tested again.
+    if (storage.ownerCheckTestStore !== undefined) {
+      storage.payoutLedgerStore.onRecorded(withdrawOwnerCheckTestsOnDiffers(storage.ownerCheckTestStore));
+    }
+  }
+  const taskUpdates = storage.db && storage.workEntityStoreRef && collection.workEntityDispatchers
+    ? createTaskUpdates({ db: storage.db, work: storage.workEntityStoreRef, getIncarnation: incarnationOf,
+      getMail: (slug, id) => mailOf(slug)?.get(id) ?? null })
+    : undefined;
   const collectionDeps: CollectionDeps = {
+    ...(receptionRpcDeps?.availabilityPolls ? { availabilityPolls: receptionRpcDeps.availabilityPolls } : {}),
     ...(app.ownerDocumentSearch ? { ownerDocumentSearch: app.ownerDocumentSearch } : {}),
     registry: collection.collectionRegistry,
     // D-192 Fork B — surface vendor-mirrored files (`file_meta_ref`) in the
@@ -1445,16 +1671,22 @@ export const composeListeners = async (
     ...(collection.calendarStack
       ? { calendarEnroll: collection.calendarStack.enrollDeps }
       : {}),
-    ...(collection.calendarStack && storage.db ? { calendarEventCreations: createCalendarEventCreationStore(storage.db) } : {}),
+    ...(calendarEventCreations ? { calendarEventCreations } : {}),
+    ...(calendarStack && storage.db ? { calendarTimeBlocks: createCalendarTimeBlocks(storage.db) } : {}),
+    ...(readTaskForCalendar ? { readTaskForCalendar } : {}),
+    ...(storage.workEntityStoreRef ? { readBookingsForCalendar: storage.workEntityStoreRef.listConfirmedBookingOverlaps } : {}),
     // D-407 slice 5 — an event's Occasion tick, beside the event's own read.
     ...(collection.occasionEventAdoption ? { calendarEventOccasion: (slug: string, source_id: string) =>
       collection.occasionEventAdoption!.block(slug, source_id) } : {}),
-    ...(collection.mailStack ? { mailEnroll: collection.mailStack.enrollDeps } : {}),
+    ...(collection.mailStack ? { mailEnroll: { ...collection.mailStack.enrollDeps, ...(mailboxSyncWatch ? { syncWatch: mailboxSyncWatch } : {}) } } : {}),
     ...(app.cacheBlobs ? { mailBodyBlobs: app.cacheBlobs } : {}),
+    ...(taskUpdates ? { mailTaskUpdates: true as const } : {}),
     ...(app.annotationStoreRef ? { mailAttachmentLinks: app.annotationStoreRef } : {}),
     // D-318 step 1 — `collection.mail.chat_door.*`, and the chat mailbox's flag
     // in `collection.mail.list`.
     ...(collection.mailChatDoor ? { mailChatDoor: collection.mailChatDoor } : {}),
+    // D-410 ruling 28 — `collection.mail.checker_pin.*`.
+    ...(collection.mailCheckerPins ? { mailCheckerPins: collection.mailCheckerPins } : {}),
     // Step 7 — the test round trip's view of each request: the proof's record
     // and its answer.
     ...(mailChatProof ? { mailChatRequests: mailChatProof } : {}),
@@ -1784,6 +2016,45 @@ export const composeListeners = async (
     })
     : undefined;
 
+  // D-410 ruling 19 — the AI's advice on the owner's asks: begun as each ask is stored (the notification block, through
+  // the getter published here), read from the held call's checkpoint and the email its run started from, through the
+  // chat's privacy layer, and shown on the ask's card. A server with no database or no checkpoints advises on nothing.
+  const askAdviceDb = storage.db;
+  const askAdvisor = askAdviceDb !== undefined && execution.executeDeps.checkpointStore !== undefined
+    ? createOwnerAskAdvisor({
+      store: createOwnerAskAdviceStore(askAdviceDb),
+      getCheckpoint: (checkpoint_id) => execution.executeDeps.checkpointStore!.get(checkpoint_id),
+      getManifest: (slug) => execution.executorConfig.manifests.get(slug),
+      scan: () => execution.executeDeps.contractScan,
+      runContextOf: async (run_id) => (await storage.auditLog?.get(run_id))?.context_snapshot,
+      readEmail: (ref) => (app.cacheBlobs === undefined ? Promise.resolve(null) : readMailFactAiEmail({
+        blobs: app.cacheBlobs,
+        mailboxes: () => collection.collectionRegistry.list().filter((entry): entry is MailCollection => entry.platform === 'mail'),
+      })(ref)),
+      // Read when it is made: the chat publishes its privacy layer once it is composed.
+      call: (input, opts) => mailFactAiCallThrough(app.privateAiCall, OWNER_ASK_ADVICE_MANIFEST)(input, opts),
+      isPaused: () => isAiPaused(askAdviceDb, Date.now()) || (app.serverState?.isPaused() ?? false),
+      byokAllowed: () => isByokAllowedForBackground(askAdviceDb),
+      told: (ask_id) => { storage.eventBus.emit({ kind: 'notification.ask_advice', ask_id }); },
+      now: () => Date.now(),
+      log: (message, detail) => console.log(`[ask-advice] ${message}`, detail ?? ''),
+    })
+    : undefined;
+  execution.publishAskAdvisor?.(askAdvisor);
+
+  // D-410 slice 4a, part 2 — what an AI automation's held call's ask is read from: its card's case and kind, and the
+  // approval of every ask of one kind. The service is composed further down this file, so it is read when an ask is.
+  const askAiAutomationDeps: AskAiAutomationDeps | undefined = execution.executeDeps.checkpointStore !== undefined
+    ? aiAutomationAskDeps({
+        getCheckpoint: (id: string) => execution.executeDeps.checkpointStore!.get(id),
+        service: () => aiAutomationService,
+        dishOf: (dish_id: string) => dishDeps?.store.get(dish_id),
+        recipeNameOf: (recipe_id: string) => execution.executeDeps.recipeStore.get(recipe_id)?.metadata.name,
+        // D-410 slice 4b — the case's Chat by its title as it is now, the case's name on its ask.
+        chatTitleOf: (chat_session_id: string) => app.chatDeps?.store.getSession(chat_session_id)?.title,
+      })
+    : undefined;
+
   const historyDeps: HistoryDeps = {
     ...(storage.auditLog ? { auditLog: storage.auditLog } : {}),
     heldNotificationIds: () => app.chatOrchestratorRef?.promptSchedules?.heldNoticeIds() ?? new Set(),
@@ -1799,6 +2070,13 @@ export const composeListeners = async (
     ...(app.chatDeps?.planApprovalStore?.findByHoldRun !== undefined
       ? { findAskChatPlan: createAskChatPlanFinder(app.chatDeps.planApprovalStore) }
       : {}),
+    // D-410 slice 4a, part 2 — an AI automation's held call's case, so its card names the case, links its Chat, offers
+    // Take over, and says its kind, so every ask of that kind can be approved at once.
+    ...(askAiAutomationDeps !== undefined ? { findAskAiAutomation: createAskAiAutomationFinder(askAiAutomationDeps) } : {}),
+    // D-410 slice 10, part 3 — a held batch's calls' cases, read as an automation's own ask's case is.
+    ...(askAiAutomationDeps !== undefined ? { findHeldBatchCalls: createHeldBatchCallsFinder(askAiAutomationDeps) } : {}),
+    // D-410 ruling 19 — the AI's advice on an ask, for an action the owner switched it on for.
+    ...(askAdvisor !== undefined ? { askAdviceOf: (ask: PendingAsk) => askAdvisor.adviceOf(ask) } : {}),
     // D-188 — an approval the owner's pause holds back, so its card says so (the owner's rulings
     // of 2026-11-08: no held run can be approved until Resume).
     ...(app.serverState !== undefined
@@ -1879,6 +2157,13 @@ export const composeListeners = async (
           findBooking: (request_id) =>
             storage.intakeFormSubmissionStoreRef!.findById(request_id),
           markProcessed: (input) => storage.intakeFormSubmissionStoreRef!.markProcessed(input),
+          ...(receptionPortDeps?.bookingIntake && receptionRpcDeps ? { bookingIntakeUrl: (id: string) => {
+            try {
+              const base = receptionRpcDeps!.getShareBaseUrl();
+              const path = receptionPortDeps?.bookingIntake?.issue(id);
+              return path ? new URL(path, base).href : undefined;
+            } catch { return undefined; }
+          } } : {}),
           ...(storage.publicEndpointRegistryStoreRef
             ? {
                 findEndpoint: (endpoint_id) =>
@@ -1892,7 +2177,7 @@ export const composeListeners = async (
           getFormSubmissionPiiKey: () =>
             deriveFormSubmissionPiiKeyFromSubDek(app.keys!.getSubDEK('reception')),
           ...(app.contactStoreRef
-      ? { contactDeps: buildContactDeps(app.contactStoreRef, storage.recordsStore, app) }
+      ? { contactDeps: buildContactDeps(app.contactStoreRef, storage.recordsStore, app, contactMailAutomationStore, contactStopListStore) }
       : {}),
         })
       : undefined;
@@ -2120,11 +2405,19 @@ export const composeListeners = async (
       ? { formResponseStore: storage.formResponseStoreRef }
       : {}),
     ...(app.contactStoreRef
-      ? { contactDeps: buildContactDeps(app.contactStoreRef, storage.recordsStore, app) }
+      ? { contactDeps: buildContactDeps(app.contactStoreRef, storage.recordsStore, app, contactMailAutomationStore, contactStopListStore) }
       : {}),
     ...(receptionCalendarSeam ? { createCalendarEvent: receptionCalendarSeam } : {}),
     ...(receptionBookingSeam ? { createBooking: receptionBookingSeam } : {}),
     ...(receptionAttachSeam ? { attachFile: receptionAttachSeam } : {}),
+    ...(storage.intakeFormSubmissionStoreRef && collection.inboundFileCollection ? {
+      readIntakeAttachment: (recordId: string, endpointId?: string) => {
+        const row = storage.intakeFormSubmissionStoreRef!.findById(recordId);
+        return row && (endpointId === undefined || row.endpoint_id === endpointId)
+          ? resolveIntakeFormAttachment(row, collection.inboundFileCollection!)
+          : undefined;
+      },
+    } : {}),
     // D-173 P5 (scan-gate part B) — surface a drop attachment's LIVE
     // data.file.received scan_status (the ClamAV pack writes the verdict via
     // core.storage.file.set-scan-status) in the inbox, instead of the static
@@ -2356,6 +2649,12 @@ export const composeListeners = async (
   const eventTriggersBundle = composeEventTriggers({
     db: storage.db,
     warehouseBus: app.warehouseBus,
+    // D-410 slice 3 — one worker per thread: a thread an AI automation holds starts only its rules.
+    aiAutomationThreadWorker: (trigger_id, ref, rulesTaking) =>
+      aiAutomationService?.dispatchWorks(trigger_id, ref, rulesTaking) ?? true,
+    ...(app.connectionStoreRef && app.crmRecordMirrorStoreRef ? {
+      traceSources: { connections: app.connectionStoreRef, mirror: app.crmRecordMirrorStoreRef },
+    } : {}),
     executeDeps: execution.executeDeps,
     ...(collection.situationStore ? { situations: collection.situationStore } : {}),
     ...(execution.situationAccess ? { readContextForSubscriber: (trigger: import('@recued/contracts').EventTrigger) => {
@@ -2449,6 +2748,12 @@ export const composeListeners = async (
     });
   }
 
+  if (scheduleDeps && collection.mailStack) {
+    const readMailbox = createScheduleMailboxSyncReader(collection.mailStack.instances);
+    scheduleDeps.mailboxSync = readMailbox;
+    execution.executeDeps.scheduleMailboxSync = readMailbox;
+  }
+
   let refreshPreapprovalAutomations: (() => void | Promise<void>) | undefined;
   const preapproval = storage.preapprovalStorage && app.clientTokensRef && app.connectionStoreRef
     && scheduleDeps && dishDeps?.groupStore && rpc.autoRunDeps && eventTriggersBundle
@@ -2471,8 +2776,13 @@ export const composeListeners = async (
       // D-315 §6.4 — a sealed event the recovery clock runs is kept on the
       // dispatcher's books, so its run is linked to the email that caused it.
       settleRecoveredTrigger: eventTriggersBundle.settleRecovered,
+      ...(eventTriggersBundle.dealPauses ? { isDealPaused: eventTriggersBundle.dealPauses.blocks } : {}),
       ...(collection.mailStack && app.cacheBlobs ? { mail: {
         registry: collection.collectionRegistry, instances: collection.mailStack.instances, blobs: app.cacheBlobs,
+      } } : {}),
+      ...(collection.calendarStack ? { calendar: {
+        registry: collection.collectionRegistry, instances: collection.calendarStack.instances,
+        isPaused: () => app.serverState?.isPaused() === true,
       } } : {}),
       reviewLink: proposalId => {
         const base = storage.publicAddress.baseUrl('root');
@@ -2480,7 +2790,10 @@ export const composeListeners = async (
       },
     }) : undefined;
   if (preapproval) {
-    if (scheduleDeps) scheduleDeps.preapprovalStatus = preapproval.scheduleStatus;
+    if (scheduleDeps) {
+      scheduleDeps.preapprovalStatus = preapproval.scheduleStatus;
+      scheduleDeps.releaseSkipReview = preapproval.releaseScheduleReview;
+    }
     if (eventTriggersBundle) eventTriggersBundle.triggersDeps.preapprovalStatus = preapproval.triggerStatus;
   }
   if (preapproval && await storage.preapprovalStorage!.recover()) await preapproval.outbox.drain();
@@ -2806,6 +3119,10 @@ export const composeListeners = async (
    *  mint and the owner's manual Save must be the SAME probe, or a connection
    *  behaves one way when the owner looks and another when nobody does. */
   const connectionGeneratedPackDeps = {
+    mcpPackChangeSources: {
+      recipes: storage.recipeStore,
+      ...(scheduleDeps ? { schedules: scheduleDeps.store } : {}),
+    },
     // ⛔ Whenever a key manager exists — never gated on its state at COMPOSE
     // time. A new server composes 'uninitialized' and its first pairing
     // unlocks the vault in-process; a gate here stored that whole first
@@ -3614,6 +3931,12 @@ export const composeListeners = async (
   }
 
   let mailFollowUpsRunning = true;
+  // D-410 slice 12a — the AI automation, composed below: D-408 asks it whether it holds a watch (ruling 29).
+  let automationForWatches: {
+    holdsWatch(watch: import('@recued/contracts').MailFollowUp): boolean;
+    followerOf(mailbox_slug: string): { readonly name: string } | undefined;
+    sentByAutomation(reconciliation_id: string | undefined): boolean;
+  } | undefined;
   const replyWatchTaskRead = (id: string): import('../mail-follow-up-task-read.js').MailFollowUpTaskRead => {
     const deps = app.workEntityCrudDepsRef.current;
     if (!deps) throw new RpcError('unavailable', 'Tasks are unavailable.', 503);
@@ -3625,6 +3948,10 @@ export const composeListeners = async (
   const mailFollowUpService = storage.mailFollowUpStore && preapproval?.handlers.drafts && storage.preapprovalStorage && collection.mailStack
     ? createMailFollowUpService({
       store: storage.mailFollowUpStore,
+      automationHolds: (watch) => automationForWatches?.holdsWatch(watch) ?? false,
+      automationFor: (slug) => automationForWatches?.followerOf(slug),
+      automationSent: (row) => automationForWatches?.sentByAutomation(
+        typeof row.hot_fields.reconciliation_id === 'string' ? row.hot_fields.reconciliation_id : undefined) ?? false,
       ...(storage.workEntityStoreRef ? { tasks: { read: async (id: string) => replyWatchTaskRead(id), current: replyWatchTaskRead,
         create: createMailFollowUpTaskWriter(() => app.workEntityCrudDepsRef.current) } } : {}),
       mailbox: slug => collection.collectionRegistry.get('mail', slug) as MailCollection | undefined,
@@ -3692,7 +4019,7 @@ export const composeListeners = async (
     }) : undefined;
   const mailReplyAlerts = mailFollowUpService && storage.db && storage.auditLog && execution.notificationBlock && preapproval
     ? createMailFollowUpReplyAlertRuntime({ store: createMailFollowUpReplyAlertStore(storage.db), service: mailFollowUpService,
-      auditLog: storage.auditLog, notifier: execution.notificationBlock,
+      auditLog: storage.auditLog, notifier: execution.notificationBlock, threadHeld: aiAutomationHolds,
       canRun: () => mailFollowUpsRunning && (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false),
       isQuiet: at => shouldSuppressForQuietHours({ policy: storage.quietHoursStore?.read() ?? defaultQuietHoursPolicy(), instant: at,
         timeZone: resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) }),
@@ -3765,9 +4092,26 @@ export const composeListeners = async (
   const authenticationAlerts = authenticationRepairSnapshot && authenticationAlertStore && execution.notificationBlock && storage.auditLog
     ? createAuthenticationAlertRuntime({ store: authenticationAlertStore, read: authenticationRepairSnapshot,
       auditLog: storage.auditLog, notifier: execution.notificationBlock,
+      ...(mailboxSyncWatch ? { mailboxWatchOwnsNotice: notice => watchCoversAuthenticationNotice(mailboxSyncWatch, notice) } : {}),
       canRun: () => (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false),
       getPublicBaseUrl: () => storage.publicAddress.baseUrl('root') }) : undefined;
   const promptSchedules = app.chatOrchestratorRef?.promptSchedules;
+  if (promptSchedules && calendarStack) {
+    const calendarReader = createCalendarReminderReader(calendarStack, { includeEnd: true });
+    promptSchedules.setCalendarReader({
+      saved: calendarReader.saved,
+      verify: (ref, active) => calendarReader.verify(ref, () =>
+        (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false) && (active?.() ?? true)),
+    });
+  }
+  const deliveryExpectations = app.webhookDeliveryStoreRef?.deliveryExpectations;
+  const webhookExpectationAlerts = deliveryExpectations && storage.auditLog && execution.notificationBlock
+    ? createWebhookDeliveryExpectationAlerts({ store: deliveryExpectations, auditLog: storage.auditLog, notifier: execution.notificationBlock,
+      canRun: () => (!lifecycle || lifecycle.machine.state === 'running')
+        && (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false),
+      isQuiet: at => shouldSuppressForQuietHours({ policy: storage.quietHoursStore?.read() ?? defaultQuietHoursPolicy(), instant: at,
+        timeZone: resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) }),
+      getPublicBaseUrl: () => storage.publicAddress.baseUrl('root') }) : undefined;
   const promptScheduleAlerts = storage.db && promptSchedules && execution.notificationBlock && storage.auditLog
     ? createPromptScheduleAlertRuntime({ db: storage.db, schedules: promptSchedules,
       auditLog: storage.auditLog, notifier: execution.notificationBlock, events: storage.eventBus,
@@ -3806,13 +4150,115 @@ export const composeListeners = async (
   // through a different instance than the click that the owner can see. One
   // object keeps the warehouse events, the enrichment cascade and the audit
   // trail identical whichever surface asked.
+  const fileAttachmentLifecycle = collection.inboundFileCollection?.attachmentLifecycle;
+  const workEntityFilesDeps = storage.db && storage.workEntityStoreRef && app.annotationDeps && fileAttachmentLifecycle
+    ? { db: storage.db, store: storage.workEntityStoreRef, links: app.annotationDeps.store, files: fileAttachmentLifecycle }
+    : undefined;
+  const projectFiles = workEntityFilesDeps && createProjectFiles(workEntityFilesDeps);
+  const noteFiles = workEntityFilesDeps && createNoteFiles(workEntityFilesDeps);
+  const fileDownloadLinks = storage.db && app.cacheBlobs && receptionPortDeps && receptionRpcDeps
+    ? createFileDownloadLinks({
+        db: storage.db,
+        blobs: app.cacheBlobs,
+        getFiles: () => {
+          const files = collection.collectionRegistry.get('file', 'received') as
+            import('../collections/file/inbound-file-collection.js').InboundFileCollection | undefined;
+          return files?.attachmentLifecycle;
+        },
+        getPepper: receptionPortDeps.getPepper,
+        getShareBaseUrl: receptionRpcDeps.getShareBaseUrl,
+        now: receptionPortDeps.now,
+        auditLog: receptionRpcDeps.auditLog,
+        ...(collection.mailStack ? { recipientMailer: {
+          senderIdentity: (slug: string) => {
+            const instance = collection.mailStack?.instances.get('mail', slug);
+            const mailbox = mailOf(slug);
+            const incarnation = incarnationOf(slug);
+            if (!instance || instance.auth_state === 'expired' || instance.auth_state === 'unauthorized'
+              || !mailbox?.sendCapable || !incarnation) return null;
+            return JSON.stringify([incarnation, instance.adapter_type, mailbox.accountEmail]);
+          },
+          sendCode: async (recipient, code, beforeDispatch) => {
+            const mailbox = mailOf(recipient.sender);
+            if (!mailbox) throw new Error('The download code mailbox is unavailable.');
+            await withRunAbortContext({ unattended_mail: true }, () => mailbox.send({
+              to: [recipient.email],
+              subject: 'Your Recued download code',
+              body_text: `Your verification code is ${code}. It expires within ${RECIPIENT_CODE_MINUTES} minutes.`,
+              before_dispatch: () => {
+                if (mailOf(recipient.sender) !== mailbox) throw new Error('The download code mailbox changed.');
+                beforeDispatch();
+              },
+              self_addressed: true, redact_audit_recipients: true, verification_code: true,
+            }));
+          },
+        } } : {}),
+        ...(storage.workEntityStoreRef && noteFiles ? {
+          notes: { read: storage.workEntityStoreRef.readNote, listFiles: noteFiles.list },
+        } : {}),
+      })
+    : undefined;
+  const projectConversations = storage.db && storage.workEntityStoreRef && collection.mailStack
+    ? createProjectConversations({ db: storage.db, work: storage.workEntityStoreRef, getCollection: mailOf, getIncarnation: incarnationOf })
+    : undefined;
+  const [taskTimeCatalog, invoiceBookCatalog] = storage.db
+    ? await Promise.all([recordsCatalogSlug(BILLABLE_HOURS_OWNER), recordsCatalogSlug(INVOICE_BOOK_OWNER)])
+    : [];
+  const invoiceHours = storage.db && taskTimeCatalog && invoiceBookCatalog ? createInvoiceHoursReview({
+    db: storage.db, records: storage.recordsStore,
+    manifest: owner => execution.executorConfig.manifests.get(owner.pack_slug === INVOICE_BOOK_OWNER.pack_slug ? invoiceBookCatalog : taskTimeCatalog),
+    ...(storage.workEntityStoreRef ? { work: storage.workEntityStoreRef } : {}),
+  }) : undefined;
+  const retainers = storage.db ? createBillableRetainers({
+    db: storage.db, records: storage.recordsStore,
+    timeZone: () => resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
+  }) : undefined;
+  const taskTime = storage.db && storage.workEntityStoreRef && taskTimeCatalog ? createTaskTimeTracking({
+    db: storage.db, work: storage.workEntityStoreRef, records: storage.recordsStore,
+    manifest: () => execution.executorConfig.manifests.get(taskTimeCatalog),
+  }) : undefined;
+  const taskSourceConnections = app.connectionStoreRef;
+  const taskPendingTitleReview = storage.db && storage.workEntityStoreRef && taskSourceConnections && collection.workEntityDispatchers
+    ? createTaskPendingTitleReview({
+        db: storage.db,
+        store: storage.workEntityStoreRef,
+        targetedReads: app.getWorkEntityTargetedReadDeps,
+        connectionRevision: name => connectionRevision(connectionIdentity(taskSourceConnections.get('api', name),
+          taskSourceConnections.getAuthSourceId?.('api', name))),
+        taskDispatchActive: id => app.workEntityWriteExecutorRef.current?.isTaskDispatchActive?.(id) === true,
+        publish: collection.workEntityDispatchers.taskSourceVersionAccepted,
+      }) : undefined;
   const workEntityCrudDepsShared =
     storage.workEntityStoreRef && collection.workEntityDispatchers
       ? {
           store: storage.workEntityStoreRef,
+          ...(projectFiles ? { projectFiles } : {}),
+          ...(projectConversations ? { projectConversations } : {}),
+          ...(storage.db ? { projectWorkHold: createProjectWorkHold({
+            db: storage.db, work: storage.workEntityStoreRef, reminders: createReminderStore(storage.db),
+            ...(storage.browserReminders ? { retireQueued: storage.browserReminders.retireQueued } : {}),
+          }) } : {}),
+          ...(taskUpdates ? { taskUpdates } : {}),
+          ...(noteFiles ? { noteFiles } : {}),
+          ...(fileDownloadLinks?.noteSharingAvailable ? { noteShares: fileDownloadLinks } : {}),
+          ...(receptionPortDeps?.procedureAcknowledgments ? { procedureAcknowledgments: receptionPortDeps.procedureAcknowledgments } : {}),
+          ...(storage.db ? { taskCompletionEvidence: createTaskCompletionEvidence({
+            db: storage.db, store: storage.workEntityStoreRef,
+            ...(fileAttachmentLifecycle ? { files: fileAttachmentLifecycle } : {}),
+          }) } : {}),
+          ...(taskHandoffs ? { taskHandoffs } : {}),
+          ...(taskPendingTitleReview ? { taskPendingTitleReview } : {}),
+          ...(taskTime ? { taskTime } : {}),
+          ...(storage.db ? { taskDateBatches: createTaskDateBatches({
+            db: storage.db, store: storage.workEntityStoreRef, publish: collection.workEntityDispatchers.ownerTaskWritten,
+          }) } : {}),
+          ...(receptionPortDeps?.bookingIntake ? { bookingIntake: receptionPortDeps.bookingIntake.view } : {}),
           ...(storage.db ? { refundCredits: createRefundCreditsService({
             db: storage.db, work: storage.workEntityStoreRef, records: storage.recordsStore,
           }) } : {}),
+          // D-410 slice 4b — a work record an AI automation's turn makes goes into the ledger of what runs nobody
+          // watched made, so a run it starts can name the automation (`stampAiAutomationCreate`).
+          runRecordLedger: storage.runRecordLedgerStore,
           // The owner's zone, for the Tasks filter's reading of a date-only due.
           timeZone: (): string => resolveServerTimeZone(
             storage.serverTimeZoneStore?.read(),
@@ -3828,6 +4274,12 @@ export const composeListeners = async (
               : {},
           ),
           dispatchers: collection.workEntityDispatchers,
+          ...(calendarStack ? { calendarFollowUp: (ref: import('@recued/contracts').CalendarFollowUpRef) =>
+            readCalendarFollowUp(calendarStack, ref) } : {}),
+          ...(calendarStack && calendarEventCreations ? { scheduledTime: (task: import('@recued/contracts').CalendarTaskIdentity, limit: number, offset: number) =>
+            readTaskCalendarBlocks({ instances: calendarStack.instances,
+              getCollection: slug => collection.collectionRegistry.get('calendar', slug) as CalendarCollection | undefined },
+            calendarEventCreations, task, limit, offset) } : {}),
           sourceRecords: {
             get: (platform: 'mail' | 'calendar', slug: string, id: string) => collection.collectionRegistry.get(platform, slug)?.get(id) ?? null,
             getIncarnation: (platform: 'mail' | 'calendar', slug: string) =>
@@ -3849,6 +4301,45 @@ export const composeListeners = async (
   // Publish for the chat tool. Set BEFORE the handler set is built so no
   // ordering question exists between the two consumers.
   app.workEntityCrudDepsRef.current = workEntityCrudDepsShared ?? null;
+  const taskReadyReminders = storage.db && workEntityCrudDepsShared && collection.channelDispatchers && storage.auditLog && execution.notificationBlock
+    ? createTaskReadyReminders({ db: storage.db, work: workEntityCrudDepsShared.store, resolver: workEntityCrudDepsShared.resolver,
+      auditLog: storage.auditLog, notifier: execution.notificationBlock, publicBaseUrl: () => storage.publicAddress.baseUrl('root') })
+    : undefined;
+  const ownerBatchDeps = storage.db && storage.auditLog && app.clientTokensRef
+    ? {
+        db: storage.db, recipes: execution.executeDeps.recipeStore,
+        ...(execution.executeDeps.dishStore ? { dishes: execution.executeDeps.dishStore } : {}),
+        tokens: app.clientTokensRef, auditLog: storage.auditLog,
+        isRunActive: (runId: string) => execution.executeDeps.inFlightRegistry?.isActive(runId) ?? false,
+        canRun: () => (!lifecycle || lifecycle.machine.state === 'running')
+          && (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false)
+          && !execution.executeDeps.isDraining?.(),
+      }
+    : undefined;
+  const formResponseBatches = ownerBatchDeps && storage.formResponseStoreRef
+    ? createFormResponseBatches({
+        ...ownerBatchDeps, responses: storage.formResponseStoreRef,
+        execute: ({ actor, recipe_id, context }, beforeRunStart) => handleExecute(execution.executeDeps, {
+          recipe_id, context, trigger_source: 'manual', instance_id: actor.instance_id,
+          execution_source: buildRpcUserExecutionSource({ client_token_id: actor.token_id, instance_id: actor.instance_id }),
+        }, { beforeRunStart, retainRunAudit: true }),
+      })
+    : undefined;
+  const executeBatchRecipe = (
+    { actor, recipe_id, config }: { actor: { token_id: string; instance_id: string }; recipe_id: string; config: Record<string, unknown> },
+    beforeRunStart: (runId: string) => void,
+  ) => handleExecute(execution.executeDeps, {
+    recipe_id, config, trigger_source: 'manual', instance_id: actor.instance_id,
+    execution_source: buildRpcUserExecutionSource({ client_token_id: actor.token_id, instance_id: actor.instance_id }),
+  }, { beforeRunStart, retainRunAudit: true });
+  const fileRecipeBatches = ownerBatchDeps && fileAttachmentLifecycle
+    ? createFileRecipeBatches({ ...ownerBatchDeps, files: fileAttachmentLifecycle, execute: executeBatchRecipe })
+    : undefined;
+  const recordsRecipeBatches = ownerBatchDeps
+    ? createRecordsRecipeBatches({
+        ...ownerBatchDeps, records: storage.recordsStore, execute: executeBatchRecipe,
+      })
+    : undefined;
   // Slice 2 — publish the SAME calendar dispatchers the recipe step and the
   // reception booking seam use, so a chat mutation is not a third path into the
   // provider with its own mirroring behaviour.
@@ -3867,17 +4358,60 @@ export const composeListeners = async (
   const recipeRegressionDeps = app.clientTokensRef && app.keys ? {
     store: createRecipeRegressionStore(storage.db,createPreapprovalCodec(app.keys.keyProvider('vault'),'Unlock Recued before using saved recipe tests.')),
     clientTokens: app.clientTokensRef,
+    ...(app.llmManager ? { modelComparison: {
+      config: () => app.llmManager!.getConfig(),
+      recipeTitle: (id: string) => storage.recipeStore.get(id)?.metadata.name,
+      isPaused: () => app.serverState?.isPaused() ?? false,
+      isOverBudget: (expected: number) => app.llmManager!.isOverBudget(expected),
+      reportUsage: (usage: import('@recued/llm').TokenUsage) => { app.llmManager!.addUsage(usage.total_tokens, { kind: 'recipe' }); },
+      adapters: app.llmAdapterRegistry, quota: app.llmQuota, tabProbe: app.emptyTabProbe,
+      piiKnownValues: execution.executorConfig.piiKnownValues,
+    } } : {}),
   } : undefined;
-  const recipeRunCaptureDeps = recipeRegressionDeps && app.keys ? {
-    store: createRecipeRunCaptureStore(createPreapprovalCodec(app.keys.keyProvider('vault'),'Unlock Recued before capturing recipe runs.'),recipeRegressionDeps.store),
-    clientTokens: recipeRegressionDeps.clientTokens,
-  } : undefined;
+  const recipeRunCaptureDeps = recipeRegressionDeps && app.keys ? (() => {
+    const codec = createPreapprovalCodec(app.keys.keyProvider('vault'), 'Unlock Recued before capturing recipe runs.');
+    const scheduled = scheduleDeps?.store.realmDatabase === storage.db
+      && storage.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_entries'").get()
+      ? createScheduleFailureTests(storage.db, codec, () => emitSchedule(scheduleDeps?.eventBus, 'updated'))
+      : undefined;
+    if (scheduled && scheduleDeps) {
+      scheduleDeps.failedRunTests = scheduled;
+      execution.executeDeps.scheduleFailureTests = scheduled;
+      if (rpc.observabilityBundle.executionFeedDeps) rpc.observabilityBundle.executionFeedDeps.failedRunTests = scheduled;
+    }
+    return { store: createRecipeRunCaptureStore(codec, recipeRegressionDeps.store), clientTokens: recipeRegressionDeps.clientTokens, scheduled };
+  })() : undefined;
   const releaseFormReader = storage.publicEndpointRegistryStoreRef
     ? createFormDefinitionReader(filter => storage.publicEndpointRegistryStoreRef!.list(filter),parseIntakeFormConfig) : undefined;
+  const releaseScheduleCheck = scheduleDeps && scheduleDeps.store.realmDatabase === storage.db
+    ? createRecipeReleaseScheduleCheck({
+        db: storage.db, schedules: scheduleDeps.store,
+        ...(execution.executeDeps.dishStore ? { dishes: execution.executeDeps.dishStore } : {}),
+        ...(execution.executeDeps.dishGroupStore ? { groups: execution.executeDeps.dishGroupStore } : {}),
+      })
+    : undefined;
+  const releaseCallerCheck = createRecipeReleaseCallerCheck({
+    recipes: rpc.observabilityBundle.recipeListDeps.store,
+    manifestOf: (slug, version) => execution.executorConfig.manifests.get(slug, version),
+    ...(execution.executeDeps.dishStore ? { dishes: execution.executeDeps.dishStore } : {}),
+    slotSettings: () => {
+      const scan = execution.executeDeps.contractScan;
+      const packs = scan
+        ? buildPackOpResolution(() => scan('installed_pack', []), slug => execution.executorConfig.manifests.get(slug))
+        : undefined;
+      const signInOf = catalogSignInReader({
+        ...(scan ? { bindingsOf: catalogBindingsOf(scan) } : {}),
+        ...(packs ? { packs } : {}),
+        packManifestOf: execution.executeDeps.packManifestOf ?? bundledPackManifestOf,
+      });
+      return { ...(packs ? { packs } : {}), signInOf };
+    },
+  });
   const recipeReleaseDeps = recipeRegressionDeps && app.keys ? {
     store: createRecipeReleaseStore(storage.db,createPreapprovalCodec(app.keys.keyProvider('vault'),'Unlock Recued before using reviewed recipe releases.'),
       rpc.observabilityBundle.recipeListDeps.store,recipeRegressionDeps.store,
-      recipe => { assertRecipeAuthoringGates({ ...(releaseFormReader ? { formDefinitionReader: releaseFormReader } : {}) },recipe,'recipe.release.activate'); }),
+      recipe => { assertRecipeAuthoringGates({ ...(releaseFormReader ? { formDefinitionReader: releaseFormReader } : {}) },recipe,'recipe.release.activate'); },
+      { checkCallers: releaseCallerCheck, ...(releaseScheduleCheck ? { checkSchedules: releaseScheduleCheck } : {}) }),
     suites: recipeRegressionDeps.store,clientTokens: recipeRegressionDeps.clientTokens,
   } : undefined;
 
@@ -3904,6 +4438,20 @@ export const composeListeners = async (
         })),
     } : undefined;
 
+  if (scheduleDeps) execution.executeDeps.scheduleAiCalls = scheduleDeps.store.aiCalls;
+  if (scheduleDeps && scheduleDeps.store.realmDatabase === storage.db
+    && storage.publicEndpointRegistryStoreRef && storage.workEntityStoreRef) {
+    scheduleDeps.reviewBookingClosures = createReceptionClosureReview(storage.publicEndpointRegistryStoreRef, storage.workEntityStoreRef);
+  }
+  if (app.clientTokensRef && scheduleDeps) {
+    scheduleDeps.localAutomationOwner = client => {
+      const token = client.client_token_id ? app.clientTokensRef!.get(client.client_token_id) : null;
+      const instance = client.token_instance_id ?? client.instance_id;
+      if (!token || token.client_kind !== 'webclient' || client.client_kind !== 'webclient' || token.revoked_at !== null
+        || !instance || token.metadata?.instance_id !== instance) throw new RpcError('forbidden', 'Use your paired owner webclient to manage these schedule settings.', 403);
+      return JSON.stringify([token.token_id, instance]);
+    };
+  }
   if (app.clientTokensRef && scheduleDeps && storage.workEntityStoreRef && execution.executeDeps.recordsStore
     && execution.executeDeps.dishStore && execution.executeDeps.connectionStore) {
     const authority = createScheduledLocalAuthority({ db: storage.db, execution: {
@@ -3915,13 +4463,6 @@ export const composeListeners = async (
         () => execution.executeDeps.contractScan!('installed_pack', []), slug => execution.executorConfig.manifests.get(slug)).get(ref)?.catalog_slug : undefined });
     execution.executeDeps.localAutomation = authority;
     scheduleDeps.localAutomation = authority;
-    scheduleDeps.localAutomationOwner = client => {
-      const token = client.client_token_id ? app.clientTokensRef!.get(client.client_token_id) : null;
-      const instance = client.token_instance_id ?? client.instance_id;
-      if (!token || token.client_kind !== 'webclient' || client.client_kind !== 'webclient' || token.revoked_at !== null
-        || !instance || token.metadata?.instance_id !== instance) throw new RpcError('forbidden', 'Use your paired owner webclient to authorize local writes.', 403);
-      return JSON.stringify([token.token_id, instance]);
-    };
   }
   // D-341 slices B1/B2 — triggers' standing pre-approvals: one granter for the owner's rpc and for
   // an ask's answer (the resumer grants what a held write offered), so both are checked alike.
@@ -3971,6 +4512,8 @@ export const composeListeners = async (
   const automationRehearsalDeps = app.keys && app.clientTokensRef && scheduleDeps && eventTriggersBundle && rpc.autoRunDeps
     && execution.executeDeps.dishStore && contractStore ? {
       clientTokens: app.clientTokensRef,
+      ...(eventTriggersBundle.trace ? { trace: eventTriggersBundle.trace } : {}),
+      ...(eventTriggersBundle.dealPauses ? { dealPauses: eventTriggersBundle.dealPauses } : {}),
       store: createAutomationRehearsalStore(storage.db, createPreapprovalCodec(app.keys.keyProvider('vault'), 'Unlock Recued before rehearsing automation.'),
         createAutomationRehearsalHost({ db: storage.db, recipes: execution.executeDeps.recipeStore, dishes: execution.executeDeps.dishStore,
           schedules: { ...scheduleDeps, missingPackDepsForRecipe: createMissingPackDepsForRecipe(storage.recipeStore,
@@ -3999,6 +4542,241 @@ export const composeListeners = async (
     ...(app.privateAiCall ? { ai: mailFactAiCallThrough(app.privateAiCall, MAIL_WORK_MANIFEST) } : {}),
   }) : undefined;
   if (mailWorkService) app.bindLinkedMailThreads?.(mailWorkService.linkedChatThreadReader);
+  // D-410 slice 3 — a dish's AI automation settings exist only for a recipe that declares the protocol (ruling 10).
+  // Set on the dish deps themselves, before the rpc handlers copy them, so Yours' direct saves check the same.
+  if (dishDeps) {
+    const recipeStore = execution.executeDeps.recipeStore;
+    dishDeps.recipeAiAutomation = recipe_id => recipeDeclaresAiAutomation(recipeStore.get(recipe_id));
+    dishDeps.recipeDiscordMessages = recipe_id => recipeAiAutomationWorks(recipeStore.get(recipe_id)) === 'discord';
+  }
+  // D-410 ruling 17 — where a recipe's steps' ops are read from, for the records it makes: installed (What it does), or
+  // as a change would write it (the warning, part 4c slice 2c).
+  const recipeOps: RecipeMakesDeps = {
+    manifestOf: slug => execution.executorConfig.manifests.get(slug),
+    ...(execution.executeDeps.contractScan
+      ? { packs: () => buildPackOpResolution(() => execution.executeDeps.contractScan!('installed_pack', []),
+          slug => execution.executorConfig.manifests.get(slug)) }
+      : {}),
+  };
+  const recipeReleases = recipeReleaseDeps?.store;
+  // D-410 ruling 16, part 5 — what proves a recipe may be a check's evidence: the recipe, the packs the read-only proof
+  // walks (as `recipe.list` builds it), and what tells an AI step from a read. Part 5e — and a sales price's recipe.
+  const ownerCheckRecipeDeps: OwnerCheckRecipeDeps = {
+    recipeOf: (recipe_id: string) => execution.executeDeps.recipeStore.get(recipe_id),
+    // Part 5b — the owner's own: installed or saved here, never a bundled recipe they have not taken.
+    ownRecipeIds: () => ownRecipeIdsOf(execution.executeDeps.recipeStore),
+    packRoster: () => loadBundledPackManifests(rpc.packInstallDeps?.packDir).map((manifest) => ({
+      slug: manifest.slug, publisher: manifest.publisher, name: manifest.name, manifest,
+    })),
+    opDeps: () => ({
+      manifestOf: (slug: string) => execution.executorConfig.manifests.get(slug),
+      ...(execution.executeDeps.contractScan
+        ? { packs: buildPackOpResolution(() => execution.executeDeps.contractScan!('installed_pack', []),
+          (slug) => execution.executorConfig.manifests.get(slug) ?? null) }
+        : {}),
+    }),
+  };
+  // D-410 slice 3 — the AI automation on a dish: its step hands each message to its case, its own pass rates it, and
+  // the case's turn runs in the thread's Chat under the source the host fills from the dish.
+  const aiAutomation = storage.db && mailWorkService && execution.executeDeps.dishStore && eventTriggersBundle
+    ? composeAiAutomation({
+        db: storage.db, app, registry: collection.collectionRegistry,
+        // D-410 ruling 28 — which IMAP mailboxes' checkers are pinned, and the pin's own email, which it leaves alone.
+        ...(collection.mailCheckerPins ? { checkerPins: collection.mailCheckerPins } : {}),
+        dishes: execution.executeDeps.dishStore, triggers: eventTriggersBundle.store,
+        // D-410 slice 12a — the reply watches the owner gives it to follow up (ruling 29), and the stop list.
+        ...(storage.mailFollowUpStore ? { mailFollowUps: storage.mailFollowUpStore } : {}),
+        ...(contactStopListStore ? { stopListed: (email: string) => contactStopListStore.entryOf(email),
+          stopListAdd: (email: string, by: Parameters<typeof contactStopListStore.addByAutomation>[1]) => {
+            const address = canonicalizeEmail(email);
+            if (address) contactStopListStore.addByAutomation(address, by, Date.now());
+          } } : {}),
+        // Slice 4b — the recipes, for a case whose automation's dish has no name of its own.
+        recipes: execution.executeDeps.recipeStore,
+        // Slice 4b — an automation's What it does: whether a lookup's app is installed, and where its asks go.
+        manifestOf: slug => execution.executorConfig.manifests.get(slug) ?? undefined,
+        // D-410 slice 10 — what the gate kept of each automation's calls, for its digest.
+        automationGate: storage.automationGateLedgerStore,
+        // ...and how many of the owner's own settings stand apart from Recued's proposals, as the gate reads them.
+        ...aiAutomationOwnerSettingsInput(app.contractStoreRef, slug => execution.executorConfig.manifests.get(slug)),
+        // D-410 part 5d — paid documents: an order confirmed paid opens its case (the payer read from Stripe as the owner's
+        // own read of the order's session), its asks in the owner's asks, and the runs its decisions start, as any run
+        // the server starts. The composed test's server takes the same function.
+        ...aiAutomationPaidDocumentsInputs({
+          orders: app.sellerOrderStoreRef, offers: app.sellerStoreRef, responses: storage.formResponseStoreRef,
+          block: execution.notificationBlock, executeDeps: () => execution.executeDeps,
+          manifestOf: slug => execution.executorConfig.manifests.get(slug) ?? undefined,
+          collections: collection.collectionRegistry,
+        }),
+        // D-410 slice 12f — hiring tracker membership.
+        ...aiAutomationHiringInputs({
+          executeDeps: () => execution.executeDeps,
+          manifestOf: (slug) => execution.executorConfig.manifests.get(slug) ?? undefined,
+        }),
+        // D-410 slice 12d, its second part — a store's orders: Shopify's, read by a sweep through its pack as the owner's
+        // own server reads its own store (ruling 31). The composed test's server takes the same function.
+        ...aiAutomationStoreOrdersInputs({
+          executeDeps: () => execution.executeDeps,
+          manifestOf: slug => execution.executorConfig.manifests.get(slug) ?? undefined,
+        }),
+        // D-410 slice 12g, its second part — the comments on the owner's YouTube channel, read by a sweep through YouTube's
+        // pack as the owner's own server reads its own channel (ruling 35). The composed test's server takes the same function.
+        ...aiAutomationCommentsInputs({
+          executeDeps: () => execution.executeDeps,
+          manifestOf: slug => execution.executorConfig.manifests.get(slug) ?? undefined,
+        }),
+        // D-410 slice 12b — getting paid: Invoice Book's open invoices, read from the owner's records, and the reminders'
+        // asks in the owner's asks. The composed test's server takes the same function.
+        ...aiAutomationInvoiceRemindersInputs({
+          records: storage.recordsStore, block: execution.notificationBlock, executeDeps: () => execution.executeDeps,
+        }),
+        // D-410 slice 12e, its second part — tenants' requests: Rental Book's tenants and tenancies, read from the owner's
+        // records as getting paid reads Invoice Book. The composed test's server takes the same function. Its third part —
+        // and the asks its contractor's email and its day told to the tenant ask in (ruling 34).
+        ...aiAutomationTenantRequestsInputs({
+          records: storage.recordsStore, block: execution.notificationBlock, executeDeps: () => execution.executeDeps,
+        }),
+        // D-410 slice 12c — errands: the owner's bills and renewals from the work-entity store, Keep it and Paid closed as
+        // the owner's own close closes one, and the asks in the owner's asks.
+        ...aiAutomationErrandsInputs({
+          work: storage.workEntityStoreRef, dispatchers: collection.workEntityDispatchers, facts: storage.mailFactStoreRef,
+          block: execution.notificationBlock,
+        }),
+        // D-410 part 5c, step 4a — a booking app's reads, as the owner's own call, for where an automation books.
+        bookingAppRead: createBookingAppRead({
+          manifestOf: slug => execution.executorConfig.manifests.get(slug) ?? undefined,
+          contractScan: () => execution.executeDeps.contractScan,
+          enrolled: () => {
+            const profiles = execution.executeDeps.connectionOperationProfiles;
+            return profiles === undefined ? undefined : new Set(profiles.list().map(([name]) => name));
+          },
+          readRecord: createOpProofRecordReader(() => execution.executeDeps),
+        }),
+        ...(execution.notificationBlock ? { askSettings: execution.notificationBlock } : {}),
+        // Ruling 17 — and the owner's recipes its records can start: what a recipe's own steps make, each step's op as a
+        // pre-approval names it, the Contracts page's list, and the ledger's starts (9d's counts).
+        recordStarts: {
+          makes: recipeMakesOf({ recipes: execution.executeDeps.recipeStore, ...recipeOps }),
+          preapprovals: () => triggerPreapprovalGranter.list('ai_automation.what_it_does'),
+          ledger: storage.runRecordLedgerStore,
+        },
+        // Ruling 17, part 4c's second step — what a change's preview reads, each where its handler reads it: the
+        // reconcile's recipes and vendors, a group's settings, whether a recipe declares support, a rule's `on`.
+        recordStartsPreview: {
+          stored: () => execution.executeDeps.recipeStore.listStored(),
+          vendorEntities: eventTriggersBundle.getVendorEntities,
+          groupOverlay: group_id => execution.executeDeps.dishGroupStore?.get(group_id)?.config_overlay,
+          recipeAiAutomation: recipe_id => recipeDeclaresAiAutomation(execution.executeDeps.recipeStore.get(recipe_id)),
+          shorthand: previewShorthand(eventTriggersBundle.triggersDeps.mailFactTypes !== undefined
+            ? { mailFactTypes: eventTriggersBundle.triggersDeps.mailFactTypes } : {}),
+          // Slice 2b — the trigger a rehearsal's activation would apply, as reviewed; and the rules an ask's "Always
+          // allow for this trigger" names, off its held run's checkpoint, as `grantOffer` reads them.
+          ...(automationRehearsalDeps !== undefined ? {
+            rehearsalReviewed: async (target, review_id) => {
+              const reviewed = await automationRehearsalDeps.store.reviewed(target, review_id);
+              return reviewed?.kind === 'trigger' ? { enabled: reviewed.enabled, pattern: reviewed.pattern } : undefined;
+            },
+          } : {}),
+          ...(execution.notificationBlock !== undefined && execution.executeDeps.checkpointStore !== undefined ? {
+            askAlwaysAllowsRules: askAlwaysAllowsRulesOf({
+              getAsk: ask_id => execution.notificationBlock!.getAsk(ask_id),
+              getCheckpoint: checkpoint_id => execution.executeDeps.checkpointStore!.get(checkpoint_id),
+            }),
+          } : {}),
+          // Slice 2c — what a recipe written would make, read as What it does reads one installed; and the draft a
+          // reviewed release's activation would write, from the store the activation writes from. The preview's own
+          // rpc is the paired webclient's alone.
+          recipeMakes: recipeDefinitionMakesOf(recipeOps),
+          ...(recipeReleases !== undefined ? {
+            releaseReviewed: (recipe_id, review_id) => recipeReleases.reviewed(recipe_id, review_id, () => {}),
+          } : {}),
+          // Slice 2d — the recipe Discover's install would save: the install's own read of the marketplace and its
+          // checks, from the deps its rpc is handed, unmarked (a preview is no install started).
+          ...(packInstallDepsWithComposition !== undefined ? {
+            recipeInstallBySlug: slug => recipeInstallBySlugRow(packInstallDepsWithComposition, slug, { install: false }),
+            // A pack's install: its own walk, from the same deps, run as a plan (nothing written, nothing counted).
+            packInstalled: (method, raw) => packInstallWrites(packInstallDepsWithComposition, method, raw),
+          } : {}),
+          // Slice 2d — the recipes a reviewed dependency update's apply would write: its staged plan, from the store the
+          // apply reads, its request read as the apply reads it.
+          ...(packUpdateDeps !== undefined ? {
+            packUpdateApplied: raw => packUpdateApplyWrites(packUpdateDeps.store, raw),
+          } : {}),
+        },
+        threadChat: request => mailWorkService.threadChat(request),
+        // D-410 part 5b — a lead's ask in the owner's asks, and what Create the lead makes: a task in Recued, or the
+        // conversation added to the person's open lead as a dated update with its email (§7.3).
+        ...(execution.notificationBlock !== undefined && collection.workEntityDispatchers !== undefined
+          && storage.workEntityStoreRef !== undefined
+          ? {
+              leads: {
+                block: execution.notificationBlock,
+                createTask: input => collection.workEntityDispatchers!.taskCreate(input),
+                readTask: id => storage.workEntityStoreRef!.readTask(id),
+                ...(taskUpdates !== undefined ? { addTaskUpdate: input => taskUpdates.add(input) } : {}),
+                // Part 5b, step 2 — a lead in the owner's CRM: the owner's own run, its anchor read before it is sent.
+                ...(storage.auditLog !== undefined ? {
+                  crm: createAiAutomationLeadCrmRunner({
+                    execute: (request, internal) => handleExecute(execution.executeDeps, request, internal),
+                    anchor: run_id => storage.auditLog!.get(run_id),
+                  }),
+                } : {}),
+              },
+            }
+          : {}),
+        // Slice 4b — each notice kept before it goes, its place linked in the app, and through the public address
+        // elsewhere (D-408's reply notice the same).
+        ...aiAutomationNoticeInputs({
+          block: execution.notificationBlock, auditLog: storage.auditLog, publicAddress: storage.publicAddress,
+        }),
+        // Slice 4a — what withdraws a case's asks when the owner answers in its thread or takes it over (ruling 15).
+        ...(execution.notificationBlock !== undefined && execution.executeDeps.checkpointStore !== undefined
+          && execution.executeDeps.gatedActionStore !== undefined
+          ? {
+              heldWrites: {
+                block: execution.notificationBlock,
+                checkpointStore: execution.executeDeps.checkpointStore,
+                gatedActionStore: execution.executeDeps.gatedActionStore,
+                emit: (event) => rpc.observabilityBundle.eventsDeps.bus.emit(event as never),
+              },
+            }
+          : {}),
+        // D-410 slice 10, part 2 — Notify first's items (§4.1, §15.5), through the one wiring the composed test takes too.
+        ...aiAutomationNotifyFirstInputs({
+          block: execution.notificationBlock, checkpointStore: execution.executeDeps.checkpointStore,
+          gatedActionStore: execution.executeDeps.gatedActionStore, resumer: execution.preflightResumer,
+          goUnstopped: execution.goUnstopped, quietHoursStore: storage.quietHoursStore,
+          serverTimeZoneStore: storage.serverTimeZoneStore,
+          // Step 2d — "Your day", which carries the calls that wait for it (§4.1).
+          dayMessage: collection.scheduledSituations,
+        }),
+        // Slice 4a, part 1's sixth step — a case whose view changed, and a draft kept in its Chat, told to the paired
+        // apps; a kept draft carries its mailbox's enrollment and Recued's own signature, as a Chat's reply draft does.
+        bus: storage.eventBus,
+        mailboxIncarnation: slug => collection.mailStack?.instances?.getIncarnation?.('mail', slug) ?? null,
+        signature: { server_kind: 'recued', version: process.env.RECUED_VERSION ?? '0.0.0', instance_id: storage.serverInstanceId },
+        // D-410 part 5e — a sales price's recipe, proven as a check's recipe is and run as the owner's own, every read
+        // fresh; and the dish's one write for its price source.
+        prices: {
+          prices: createAiAutomationPrices({
+            recipeCheck: ownerCheckRecipeDeps, runRecipe: (run) => runOwnerCheckRecipe(execution.executeDeps, run),
+          }),
+          ...(dishDeps ? { keepPriceSource: (dish_id: string, source) => setDishPriceSource(dishDeps, dish_id, source) !== null } : {}),
+        },
+        // D-410 slice 10, part 4 — the dish's one write for its Auto, made by Auto's switch and Turn off Auto.
+        ...(dishDeps ? { keepAuto: (dish_id: string, auto) => setDishAuto(dishDeps, dish_id, auto) !== null } : {}),
+      })
+    : undefined;
+  aiAutomationService = aiAutomation?.service;
+  automationForWatches = aiAutomation === undefined ? undefined : {
+    holdsWatch: (watch) => aiAutomation.service.holdsWatch(watch),
+    followerOf: (slug) => aiAutomation.watches.followerOf(slug),
+    sentByAutomation: (reconciliation_id) => aiAutomation.watches.sentByAutomation(reconciliation_id),
+  };
+  // A deleted dish's cases go with it (§15.6).
+  if (aiAutomation && dishDeps) dishDeps.forgetAiAutomation = dish_id => aiAutomation.service.forgetDish(dish_id);
+  // D-410 slice 10, part 4 — a save that switched an automation back to today's rules turned its Auto off.
+  if (aiAutomation && dishDeps) dishDeps.aiAutomationAutoEnded = dish_id => aiAutomation.service.autoEnded(dish_id);
   // D-408 — a reply draft proposed in any Chat carries its mailbox's enrollment.
   if (collection.mailStack) app.bindMailboxIncarnation?.(slug => collection.mailStack?.instances?.getIncarnation?.('mail', slug) ?? null);
   // D-408 — the line under a reply draft names the mailbox only when its live collection can take Save's copy.
@@ -4013,7 +4791,7 @@ export const composeListeners = async (
   const mailReplyPrepare = mailFollowUpService && mailWorkService && app.chatDeps && storage.db && storage.auditLog
     && execution.notificationBlock && preapproval
     ? createMailFollowUpReplyPrepareRuntime({ store: createMailFollowUpReplyPrepareStore(storage.db), service: mailFollowUpService,
-      auditLog: storage.auditLog, notifier: execution.notificationBlock,
+      auditLog: storage.auditLog, notifier: execution.notificationBlock, threadHeld: aiAutomationHolds,
       canRun: () => mailFollowUpsRunning && (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false),
       isQuiet: at => shouldSuppressForQuietHours({ policy: storage.quietHoursStore?.read() ?? defaultQuietHoursPolicy(), instant: at,
         timeZone: resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) }),
@@ -4041,7 +4819,7 @@ export const composeListeners = async (
   // a few a day, kept with the paired owner who turned it on; same run conditions and quiet hours as the alerts.
   const mailThreadReplyPrepare = mailWorkService && mailThreadReplyPrepareStore && app.chatDeps && storage.auditLog
     && execution.notificationBlock && preapproval
-    ? createMailThreadReplyPrepareRuntime({ store: mailThreadReplyPrepareStore,
+    ? createMailThreadReplyPrepareRuntime({ store: mailThreadReplyPrepareStore, threadHeld: aiAutomationHolds,
       newReplies: (sessionId, after) => mailWorkService.newRepliesForChat(sessionId, after),
       validateOwner: tokenId => {
         const current = () => {
@@ -4126,7 +4904,7 @@ export const composeListeners = async (
           const title = (entity as { title?: unknown; name?: unknown } | null)?.title ?? (entity as { name?: unknown } | null)?.name;
           return typeof title === 'string' && title ? title : undefined;
         } }),
-      ...(storage.workEntityStoreRef ? [assetFileUses({ listAssets: (query) => storage.workEntityStoreRef!.listAssets(query) })] : []),
+      ...(storage.workEntityStoreRef ? [assetFileUses({ db: storage.db, listAssets: (query) => storage.workEntityStoreRef!.listAssets(query) })] : []),
       suggestionFileUses({ listProposed: (query) => createProactiveProposalStore(storage.db!).list({ state: 'proposed', ...query }) }),
       recordsFileUses({ db: storage.db, packName: (owner) => bundledPackName(owner, rpc.packInstallDeps?.packDir) }),
       recipeTemplateFileUses({ ids: () => storage.recipeStore.ids(), get: (id) => storage.recipeStore.get(id) }),
@@ -4192,7 +4970,7 @@ export const composeListeners = async (
     // Scope-B (D-108/D-109) — the live `server.archive.*` runtime,
     // assembled upstream (start-lifecycle-recovery-pre-listener-runtime)
     // where the restart-drain lifecycle + db + version + exit coexist.
-    ...(archiveDeps ? { archiveDeps } : {}),
+    ...(archiveDeps ? { archiveDeps: { ...archiveDeps, fileRecovery: collection.inboundFileCollection } } : {}),
     // D-172 resumable uploads — wire the webclient upload service (built in
     // compose-collection-context where the CAS + file collection are born) so
     // the `upload.*` rpc + the binary `/ws/upload` socket dispatch. Absent on a
@@ -4237,6 +5015,7 @@ export const composeListeners = async (
             ...(app.webhookDeliveryStoreRef
               ? { deliveryStore: app.webhookDeliveryStoreRef }
               : {}),
+            ...(webhookExpectationAlerts ? { deliveryExpectations } : {}),
             ...(webhookDeadLetters ? { deadLetters: webhookDeadLetters } : {}),
             ...(app.webhookConsumerStoreRef
               ? {
@@ -4371,7 +5150,7 @@ export const composeListeners = async (
     approvalDeps: rpc.observabilityBundle.approvalDeps,
     ...(app.annotationDeps ? { annotationDeps: app.annotationDeps } : {}),
     ...(app.contactStoreRef
-      ? { contactDeps: buildContactDeps(app.contactStoreRef, storage.recordsStore, app) }
+      ? { contactDeps: buildContactDeps(app.contactStoreRef, storage.recordsStore, app, contactMailAutomationStore, contactStopListStore) }
       : {}),
     ...(rpc.contactMergeDeps ? { contactMergeDeps: rpc.contactMergeDeps } : {}),
     ...(app.connectionStoreRef
@@ -4637,6 +5416,10 @@ export const composeListeners = async (
             writeRules: storage.writeRuleStore,
             // D-348 — the chains the owner's approvals teach, each call named as its approval names it.
             chainRules: storage.chainRuleStore,
+            // D-410 slice 9, part 2 — whether an op's proof stands, for the words a lift is chosen with.
+            ...(storage.opProofStore !== undefined ? { opProofs: storage.opProofStore } : {}),
+            // D-410 slice 9, piece 3 — and how many of its actions ran on the owner's word, for its row.
+            ...(storage.ownerWordLedgerStore !== undefined ? { ownerWord: storage.ownerWordLedgerStore } : {}),
             nameChainCall: (signature) => chainCallName(signature, (slug) => execution.executorConfig.manifests.get(slug)),
             // ... and the values it names as its approval card does, on the owner's clock.
             labelChainCall: (signature) => chainCallPinLabels(signature, app.internalRegistryRef,
@@ -4749,8 +5532,14 @@ export const composeListeners = async (
     ...(storage.db
       ? {
           reminderDeps: {
+            ...(taskReadyReminders ? { taskReady: taskReadyReminders } : {}),
+            ...(workEntityCrudDepsShared ? { followUps: createReminderFollowUps({
+              db: storage.db, reminders: createReminderStore(storage.db), work: workEntityCrudDepsShared.store,
+              publish: workEntityCrudDepsShared.dispatchers.ownerTaskWritten,
+            }) } : {}),
             dispatchers: wireReminderDispatchers({
               db: storage.db,
+              ...(collection.calendarStack ? { calendar: createCalendarReminderReader(collection.calendarStack) } : {}),
               serverTimeZoneStore: storage.serverTimeZoneStore,
               quietHoursStore: storage.quietHoursStore,
             }),
@@ -5229,6 +6018,21 @@ export const composeListeners = async (
           workEntitySourceDeps: {
             resolver: createWorkEntityResolver(storage.workEntityStoreRef),
             taskRepeatAvailable: collection.workEntityDispatchers !== undefined,
+            taskChecklistAvailable: collection.workEntityDispatchers !== undefined,
+            taskTimeAvailable: workEntityCrudDepsShared?.taskTime !== undefined,
+            taskDateBatchAvailable: workEntityCrudDepsShared?.taskDateBatches !== undefined,
+            projectDatePlanAvailable: workEntityCrudDepsShared !== undefined,
+            taskPendingTitleReviewAvailable: taskPendingTitleReview !== undefined,
+            taskCalendarBlocksAvailable: Boolean(readTaskForCalendar),
+            bookingCalendarConflictsAvailable: collection.calendarStack !== undefined,
+            deletedWorkAvailable: collection.workEntityDispatchers !== undefined,
+            noteVersionsAvailable: collection.workEntityDispatchers !== undefined,
+            noteSharingAvailable: workEntityCrudDepsShared?.noteShares !== undefined,
+            noteTaskTrackingAvailable: workEntityCrudDepsShared !== undefined,
+            noteMarkdownImportAvailable: collection.workEntityDispatchers !== undefined,
+            noteIdempotentCreateAvailable: collection.workEntityDispatchers !== undefined,
+            noteSharedAppendAvailable: workEntityCrudDepsShared !== undefined,
+            noteAppendAvailable: workEntityCrudDepsShared?.noteFiles !== undefined,
           },
         }
       : {}),
@@ -5257,7 +6061,7 @@ export const composeListeners = async (
             mirror: app.crmRecordMirrorStoreRef,
             ...(storage.db ? {
               history: createProactiveHistoryStore(storage.db, createProactiveProposalStore(storage.db)),
-              transaction: <T>(work: () => T): T => storage.db!.transaction(work)(),
+              transaction: <T>(work: () => T): T => storage.db!.transaction(work).immediate(),
             } : {}),
           },
         }
@@ -5279,7 +6083,9 @@ export const composeListeners = async (
     // downstream materialization plan. Expose their immutable store through a
     // dedicated registered-client read slice for Data → Form responses.
     ...(storage.formResponseStoreRef
-      ? { formResponseDeps: { store: storage.formResponseStoreRef } }
+      ? { formResponseDeps: { store: storage.formResponseStoreRef, ...(formResponseBatches ? { batches: formResponseBatches } : {}),
+        ...(receptionPortDeps?.intakeDetails ? { intakeDetails: receptionPortDeps.intakeDetails } : {}),
+      } }
       : {}),
     // D-315 — the owner's mail templates and the reads behind Data → Received →
     // Mail facts. Recipes read facts through the kernel's `core.mail.fact.*`; this
@@ -5339,15 +6145,76 @@ export const composeListeners = async (
     // `data.records.*` resolver or the agent-facing Tier-P executor.
     recordsRpcDeps: {
       store: storage.recordsStore,
+      ...(invoiceHours ? { invoiceHours } : {}),
+      ...(retainers ? { retainers } : {}),
+      ...(preapproval?.handlers.localUndo ? { changeReview: {
+        available: preapproval.handlers.localUndo.reviewableRecordEvents,
+        read: (input, client) => {
+          const { origin } = requirePreapprovalOwner(client, preapproval.handlers.clientTokens, storage.serverInstanceId);
+          return preapproval.handlers.localUndo!.readRecordChange(input, origin);
+        },
+      } } : {}),
       ...(customerWatches ? { customerWatches } : {}),
+      ...(recordsRecipeBatches ? { recipeBatches: recordsRecipeBatches } : {}),
       // The owning pack's name for Data → Records, from the same roster the Packs screen
       // reads. Only when the publisher matches: two packs may share a slug (D-221 full refs).
       packName: (owner) => bundledPackName(owner, rpc.packInstallDeps?.packDir),
+      // D-410 slice 2 — what runs nobody watched made or changed each record, on its page.
+      runLedger: storage.runRecordLedgerStore,
+      recipeName: (recipe_id) => {
+        const name = storage.recipeStore.get(recipe_id)?.metadata?.name;
+        return typeof name === 'string' && name.length > 0 ? name : undefined;
+      },
     },
     // D-403 — what takes space, by kind, and the purge the owner runs. Only with a database.
     ...(ownerStorage ? { ownerStorageRpcDeps: { storage: ownerStorage } } : {}),
     ...(mailWorkService ? { mailWorkService } : {}),
     ...(recordChatService ? { recordChatService } : {}),
+    // D-410 slice 4a — the owner's controls on an AI automation's case.
+    ...(aiAutomationService ? { aiAutomationCases: aiAutomationService } : {}),
+    // D-410 slice 4a, part 2's last step — every ask of one kind, approved at once, each as its card's Approve is.
+    ...(aiAutomationService && askAiAutomationDeps !== undefined && execution.notificationBlock ? {
+      aiAutomationAsks: composeAiAutomationAsksApproval({
+        block: execution.notificationBlock, askDeps: askAiAutomationDeps, log: aiAutomationService,
+      }),
+    } : {}),
+    // D-410 slice 9, part 2 — an op's proof: its test reads a record through the pack's own read, as the owner's call.
+    ...(storage.opProofStore !== undefined ? { opProofs: {
+      proofs: storage.opProofStore,
+      getManifest: (slug: string) => execution.executeDeps.executorConfig.manifests.get(slug),
+      readRecord: createOpProofRecordReader(() => execution.executeDeps),
+      ...(storage.auditLog ? { auditLog: storage.auditLog } : {}),
+    } } : {}),
+    // D-410 ruling 16 — the owner's own checks for an op, kept with the owner's other rulings (the contract store).
+    ...(app.contractStoreRef !== undefined ? { ownerChecks: {
+      store: app.contractStoreRef,
+      getManifest: (slug: string) => execution.executeDeps.executorConfig.manifests.get(slug),
+      ...(storage.auditLog ? { auditLog: storage.auditLog } : {}),
+      // D-410 ruling 16, part 5c-2 — a colleague is someone else: the owner's own addresses cannot be named as one.
+      ownerAddresses,
+      // D-410 ruling 16, part 5c-3 — and a colleague's yes is tested by a test ask to each of them.
+      ...(personTests !== undefined && execution.executeDeps.deliverOwnerCheckPersonAsk !== undefined ? { personTests } : {}),
+      // D-410 ruling 16, part 5c-3 — the runs waiting for a colleague's yes, and stopping one: continued through the same
+      // answers the email funnel and the sweep continue them through.
+      ...(personAskStore !== undefined && personAnswers !== undefined
+        ? { personWaits: { store: personAskStore, cancel: personAnswers.cancel,
+          // D-410 ruling 22, slice 1c — reminding a colleague, and a chat call's conversation, from its held call.
+          ...(execution.executeDeps.remindOwnerCheckPersonAsk !== undefined
+            ? { remind: execution.executeDeps.remindOwnerCheckPersonAsk } : {}),
+          ...(personCheckpoints !== undefined ? { conversationOf: async (ask: { readonly checkpoint_id: string }) =>
+            heldCallConversationOf(await personCheckpoints.get(ask.checkpoint_id)) } : {}),
+        } } : {}),
+      // D-410 ruling 16, part 2 — the mail fact types a check may read, built in or the owner's own.
+      ...(storage.mailFactStoreRef ? { mailFactType: (type: string) =>
+        getMailFactBuiltinType(type) ?? storage.mailFactStoreRef!.getCustomType(type) ?? undefined } : {}),
+      // D-410 ruling 16, part 3 — each check's test, which reads its evidence as the gate does.
+      ...(storage.ownerCheckTestStore !== undefined ? { tests: storage.ownerCheckTestStore } : {}),
+      readRecord: createOpProofRecordReader(() => execution.executeDeps),
+      ...(execution.executeDeps.readOwnerCheckSource !== undefined
+        ? { readOwnerCheckSource: execution.executeDeps.readOwnerCheckSource } : {}),
+      // D-410 ruling 16, part 5 — what proves a recipe may be a check's evidence (built once, above).
+      recipeCheck: ownerCheckRecipeDeps,
+    } } : {}),
     ...(mailFollowUpService && preapproval ? { mailFollowUpDeps: { service: mailFollowUpService, send: mailFollowUpSend,
       authorize: (client: import('../ws-server.js').WsClient) => requirePreapprovalOwner(client, preapproval.handlers.clientTokens, storage.serverInstanceId).origin.credential_id! } } : {}),
     savedDataViewStore,
@@ -5391,6 +6258,7 @@ export const composeListeners = async (
     ...(storage.db && storage.auditLog && app.annotationStoreRef
       ? {
           timelineRpcDeps: {
+            ...(collection.yours ? { loadContactInteractions: collection.yours.contactInteractions } : {}),
             timelineDeps: {
               db: storage.db,
               auditLog: storage.auditLog,
@@ -5432,7 +6300,10 @@ export const composeListeners = async (
     // rather than half-reading. Owner-trusted (registered-client boundary in the
     // handler) — the contract/egress gate is only for the AI/recipe channels.
     fileReadRpcDeps: {
+      ...(fileRecipeBatches ? { recipeBatches: fileRecipeBatches } : {}),
       ...(fileUsage ? { fileUsage } : {}),
+      ...(fileDownloadLinks ? { downloadLinks: fileDownloadLinks } : {}),
+      diskRoom: () => storage.diskRoom.read(),
       conversions: {
         readers: () => {
           const config = execution.executeDeps.executorConfig;
@@ -5445,6 +6316,21 @@ export const composeListeners = async (
             if (!binding?.operations.has('document.to_markdown')) return [];
             return [{ converter, fingerprint: JSON.stringify([binding.catalog_slug, config.manifests.get(binding.catalog_slug)]) }];
           });
+        },
+        ocrReader: () => {
+          const config = execution.executeDeps.executorConfig;
+          const pack = buildPackOpResolution(
+            () => execution.executeDeps.contractScan?.('installed_pack', []) ?? [],
+            slug => config.manifests.get(slug),
+          ).get('recued-core.ocrmypdf');
+          if (!pack?.operations.has(PDF_OCR_OPERATION)) return;
+          const manifest = config.manifests.get(pack.catalog_slug);
+          const binding = manifest?.surfaces?.connector?.executes?.[PDF_OCR_OPERATION];
+          const capture = binding?.kind === 'cli_invocation' ? binding.output_capture : undefined;
+          if (binding?.kind !== 'cli_invocation' || binding.shape !== 'ref' || (binding.storage ?? 'temp') !== 'temp'
+            || !capture || !('dir_arg' in capture) || capture.mime_type !== 'application/pdf'
+            || binding.input_materialize?.kind !== 'file_ref' || binding.input_materialize.arg !== 'source') return;
+          return JSON.stringify([pack.catalog_slug, manifest]);
         },
         execute: (request, client) => handleExecute(execution.executeDeps, { ...request, trigger_source: 'manual',
           instance_id: client.instance_id!, execution_source: buildRpcUserExecutionSource(client) }),
@@ -5489,15 +6375,29 @@ export const composeListeners = async (
           },
         }
       : {}),
-    ...(receptionRpcDeps ? { receptionRpcDeps } : {}),
+    ...(receptionRpcDeps ? { receptionRpcDeps: {
+      ...receptionRpcDeps,
+      ...(calendarBusyShares ? { calendarBusyShares } : {}),
+      ...(fileDownloadLinks ? { fileDownloadLinks } : {}),
+      ...(taskHandoffs ? { taskHandoffs } : {}),
+      ...(pollCalendarDeps ? {
+        checkAvailabilityPollCalendar: (event: import('@recued/contracts').AvailabilityPollEventDraft) =>
+          checkAvailabilityPollCalendar(pollCalendarDeps, event),
+        reschedulePollCalendar: createAvailabilityPollRescheduleCalendar(pollCalendarDeps),
+      } : {}),
+    } } : {}),
     // D-188 — augment the reception port deps with the master pause flag so
     // a paused server closes the public reception door (intake bypasses the
     // op-admission gate). Injected here, where `app.serverState` is in scope.
     ...(receptionPortDeps
       ? {
-          receptionPortDeps: app.serverState
-            ? { ...receptionPortDeps, isPaused: (): boolean => app.serverState!.isPaused() }
-            : receptionPortDeps,
+          receptionPortDeps: {
+            ...receptionPortDeps,
+            ...(calendarBusyShares ? { calendarBusyShares } : {}),
+            ...(fileDownloadLinks ? { fileDownloadLinks } : {}),
+            ...(taskHandoffs ? { taskHandoffs } : {}),
+            ...(app.serverState ? { isPaused: (): boolean => app.serverState!.isPaused() } : {}),
+          },
         }
       : {}),
     // D-173 INT-3 — Reception Inbox rpc deps (the convergence). Absent
@@ -5573,6 +6473,10 @@ export const composeListeners = async (
                         row,
                       }),
                     formName: receptionFormName,
+                    ...(collection.inboundFileCollection ? {
+                      readAttachment: (row: Parameters<typeof resolveIntakeFormAttachment>[0]) =>
+                        resolveIntakeFormAttachment(row, collection.inboundFileCollection!),
+                    } : {}),
                   },
                 }
               : {}),
@@ -6143,6 +7047,7 @@ export const composeListeners = async (
     : undefined;
   webhookOutboxRuntime?.start();
   webhookUnsettledCreateSweep?.start();
+  webhookExpectationAlerts?.start();
   mailFollowUpRuntime?.start();
   mailFollowUpAlerts?.start();
   mailReplyAlerts?.start();
@@ -6150,6 +7055,7 @@ export const composeListeners = async (
   mailThreadReplyPrepare?.start();
   savedDataViewAlerts?.start();
   customerWatches?.start();
+  mailboxSyncAlerts?.start();
   authenticationAlerts?.start();
   promptScheduleAlerts?.start();
   promptScheduleDone?.start();
@@ -6258,13 +7164,16 @@ export const composeListeners = async (
       ...(mailReplyAlerts ? [begin(() => mailReplyAlerts.stop())] : []),
       ...(mailReplyPrepare ? [begin(() => mailReplyPrepare.stop())] : []),
       ...(mailThreadReplyPrepare ? [begin(() => mailThreadReplyPrepare.stop())] : []),
+      ...(aiAutomation ? [begin(() => aiAutomation.dispose())] : []),
       ...(mailFollowUpRuntime ? [begin(() => mailFollowUpRuntime.stop())] : []),
       ...(savedDataViewAlerts ? [begin(() => savedDataViewAlerts.stop())] : []),
+      ...(mailboxSyncAlerts ? [begin(() => mailboxSyncAlerts.stop())] : []),
       ...(authenticationAlerts ? [begin(() => authenticationAlerts.stop())] : []),
       ...(promptScheduleAlerts ? [begin(() => promptScheduleAlerts.stop())] : []),
       ...(promptScheduleDone ? [begin(() => promptScheduleDone.stop())] : []),
       ...(webhookOutboxRuntime ? [begin(() => webhookOutboxRuntime.stop())] : []),
       ...(webhookUnsettledCreateSweep ? [begin(() => webhookUnsettledCreateSweep.stop())] : []),
+      ...(webhookExpectationAlerts ? [begin(() => webhookExpectationAlerts.stop())] : []),
       ...(messengerIngressSupervisor
         ? [begin(() => messengerIngressSupervisor.stop())]
         : []),
@@ -6330,6 +7239,10 @@ export const composeListeners = async (
     server,
     eventTriggerDispatcher: eventTriggersBundle?.dispatcher,
     watchManager: watchBundle?.manager,
+    ...(taskReadyReminders ? { taskReadyReminders } : {}),
+    ...(formResponseBatches ? { formResponseBatches } : {}),
+    ...(recordsRecipeBatches ? { recordsRecipeBatches } : {}),
+    ...(fileRecipeBatches ? { fileRecipeBatches } : {}),
     messengerIngressSupervisor,
     runUpdateBootReconcile,
     mcpPackFirstMintDeps,

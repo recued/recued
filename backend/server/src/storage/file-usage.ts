@@ -309,8 +309,12 @@ export const linkFileUses = (deps: {
           email: { table, record_id: row.from_id, received_at: row.received_at } });
       }
     }
-    const rows = deps.db.prepare(`SELECT from_collection, from_id, to_id FROM link
-      WHERE to_collection = 'file' AND from_collection NOT IN ('mail', 'file')`).all() as Array<{ from_collection: string; from_id: string; to_id: string }>;
+    const noteBinding = hasTable(deps.db, 'file_attachment_bindings')
+      ? "EXISTS (SELECT 1 FROM file_attachment_bindings b WHERE b.kind='note_file' AND b.owner_id=l.id)" : '0';
+    const rows = deps.db.prepare(`SELECT from_collection, from_id, to_id, ${noteBinding} AS note_attachment FROM link l
+      WHERE to_collection = 'file' AND from_collection NOT IN ('mail', 'file')`).all() as Array<{
+      from_collection: string; from_id: string; to_id: string; note_attachment: number;
+    }>;
     for (const row of rows) {
       const label = row.from_collection === 'contact'
         ? `Contact ${deps.contactName?.(row.from_id) || row.from_id}`
@@ -318,14 +322,14 @@ export const linkFileUses = (deps: {
           const title = deps.entityTitle?.(row.from_collection, row.from_id);
           return `${storageKeyWords(row.from_collection)}${title ? ` ${quoted(title)}` : ''}`;
         })();
-      found.push({ file_id: row.to_id, use: { kind: 'linked', label } });
+      found.push({ file_id: row.to_id, use: { kind: row.note_attachment ? 'note_attachment' : 'linked', label } });
     }
     return found.filter((entry) => FILE_ID.test(entry.file_id));
   },
 });
 
-/** An asset's documents, readings and observations that name the file. */
-export const assetFileUses = (deps: { listAssets(query: { offset: number; limit: number }): Asset[] }): FileUsageSource => ({
+/** An asset's documents, readings, observations and completed services that name the file. */
+export const assetFileUses = (deps: { db?: Database.Database; listAssets(query: { offset: number; limit: number }): Asset[] }): FileUsageSource => ({
   what: 'assets', kind: 'asset',
   scan() {
     const found: FileUseFound[] = [];
@@ -333,6 +337,12 @@ export const assetFileUses = (deps: { listAssets(query: { offset: number; limit:
       for (const file_id of fileIdsIn([asset.attributes, asset.readings, asset.observations])) {
         found.push({ file_id, use: { kind: 'asset', label: `Asset ${quoted(asset.name)}` } });
       }
+    }
+    if (deps.db) {
+      const receipts = deps.db.prepare(`SELECT DISTINCT visit.receipt_id AS file_id, asset.name
+        FROM asset_service_visit visit JOIN data_asset asset ON asset.id=visit.asset_id
+        WHERE visit.receipt_id IS NOT NULL AND asset.deleted_at IS NULL`).all() as Array<{ file_id: string; name: string }>;
+      for (const { file_id, name } of receipts) found.push({ file_id, use: { kind: 'asset', label: `Service history for ${quoted(name)}` } });
     }
     return found;
   },
@@ -403,8 +413,13 @@ export const downloadLinkFileUses = (deps: { db: Database.Database; now?: () => 
   what: 'download links', kind: 'download_link',
   scan() {
     if (!hasTable(deps.db, 'reception_file_download_link')) return [];
-    const rows = deps.db.prepare(`SELECT record_id, expires_at FROM reception_file_download_link
-      WHERE revoked_at IS NULL AND expires_at > ?`).all((deps.now ?? Date.now)()) as Array<{ record_id: string; expires_at: number }>;
+    const sets = hasTable(deps.db, 'reception_file_download_set_member')
+      ? `UNION ALL SELECT member.record_id FROM reception_file_download_set_member AS member
+        JOIN reception_file_download_set AS grant ON grant.link_id = member.link_id
+        WHERE grant.revoked_at IS NULL AND grant.expires_at > @now`
+      : '';
+    const rows = deps.db.prepare(`SELECT record_id FROM reception_file_download_link
+      WHERE revoked_at IS NULL AND expires_at > @now ${sets}`).all({ now: (deps.now ?? Date.now)() }) as Array<{ record_id: string }>;
     return rows.filter((row) => FILE_ID.test(row.record_id)).map((row) => ({ file_id: row.record_id,
       use: { kind: 'download_link' as const, label: 'A download link someone can still open' } }));
   },

@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AIOutput, InternalToolRegistry, RecuedServerSignature } from '@recued/contracts';
 
 import { createChatOrchestrator, type BroadcastChatEvent, type ChatOrchestratorDeps } from '../chat-orchestrator.js';
-import { featureStepSentence, type PromptSetupStep } from '../next-steps/prompt-steps.js';
+import { featureStepSentence, replyDeskStepSentence, type PromptSetupStep } from '../next-steps/prompt-steps.js';
 import { thingStepsSentence } from '../next-steps/thing-steps.js';
 import { createChatStore, ensureChatSchema, type ChatStore } from '../storage/chat-store.js';
 
@@ -112,6 +112,25 @@ describe('D-405 slice 1 — a setup hint on the owner\'s turn', () => {
     const again = await ask('Any new email from Anna?');
     expect(again.answer).not.toHaveProperty('fixes');
     expect(again.sent.some((input) => input.includes('No mailbox is connected yet'))).toBe(false);
+  });
+
+  it('D-410 slice 4b — an offer alone ("Get Reply Desk") joins the answer\'s offers and is never given twice', async () => {
+    const DESK: PromptSetupStep = {
+      fixes: [],
+      offers: [{ kind: 'pack', slug: 'customer-support-reply-desk', name: 'Customer Support / Reply Desk', publisher: 'recued-core', recipes: [] }],
+      line: replyDeskStepSentence('Customer Support / Reply Desk'),
+      key: 'offer:pack:customer-support-reply-desk',
+    };
+    const DESK_MARK = 'its AI automation answers emails from the owner';
+    const { ask } = chat(vi.fn(async () => DESK));
+    const first = await ask('Can you help me answer my customers\' emails faster?');
+    expect(first.answer?.install_offers).toEqual(DESK.offers);
+    expect(first.answer).not.toHaveProperty('fixes');
+    expect(first.sent.some((input) => input.includes(DESK_MARK))).toBe(true);
+    // Keyed by the offer the earlier answer carried: neither the row nor the line again.
+    const again = await ask('And how do I reply to a customer who wants a refund?');
+    expect(again.answer).not.toHaveProperty('install_offers');
+    expect(again.sent.some((input) => input.includes(DESK_MARK))).toBe(false);
   });
 
   it('a hint that fails, finds nothing or runs past its budget leaves the turn as it was', async () => {

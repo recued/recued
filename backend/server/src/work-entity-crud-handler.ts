@@ -1,5 +1,10 @@
+import { applyNoteAppend, reviewNoteAppend } from './work-entity-note-append.js';
 import { NoteEditConflictError, noteEditRevision } from './note-edit-revision.js';
+import type { FileDownloadLinks } from './file-download-links.js';
 import { handleWorkEntityLinkedFrom } from './work-entity-linked-from.js';
+import { changeCalendarMeetingNote, readCalendarMeetingNote } from './work-entity-meeting-note.js';
+import { readCalendarFollowUpRef } from './collections/calendar/meeting-follow-ups.js';
+import { applyNoteMarkdownImport, previewNoteMarkdownImport, relinkNoteMarkdownImport } from './work-entity-note-markdown-import.js';
 /** D-174 #22 — rpc handlers for `work_entity.{list,get,upsert,delete}`.
  *
  *  The webclient Data route's warehouse-CRUD surface over the four
@@ -30,13 +35,20 @@ import { handleWorkEntityLinkedFrom } from './work-entity-linked-from.js';
 import {
   RpcError,
   AssetValidationError,
+  isTaskChecklistStepId,
   RECUED_BUILTIN_SOURCE_ID,
   readTaskRepeatOptions,
-  type TaskRepeatChangeRequest,
+  readTaskEventDeadlineInput,
+  type TaskRepeatChangeRequest, type TaskRepeatChangeResult,
   WORK_ENTITY_KIND_SET,
   type Commitment,
+  type DeletedWorkCursor,
+  type DeletedWorkKind,
+  type DeletedWorkListRequest,
+  type DeletedWorkRestoreRequest,
   type ExecutionSource,
   type HandlerSlice,
+  type NoteVersionRequest,
   type Task,
   type ServerRpcRegistry,
   type WorkEntity,
@@ -53,14 +65,27 @@ import {
   type WorkEntityTaskMarkDoneRpcResponse,
   type WorkEntityDeleteRpcRequest,
   type WorkEntityDeleteRpcResponse,
+  aiAutomationOf,
 } from '@recued/contracts';
+import type { RunRecordLedgerStore } from './storage/run-record-ledger-store.js';
 
 import type { WsClient } from './ws-server.js';
 import { handleWorkEntitySearch } from './work-entity-search.js';
 import { handleWorkEntityProjectAttention } from './work-entity-project-attention.js';
 import { handleWorkEntityProjectItems } from './work-entity-project-items.js';
-import { createProjectCopy, readProjectCopySource } from './work-entity-project-copy.js';
-import { commitmentCounterparties } from './work-entity-contact-labels.js';
+import { applyProjectCloseout, readProjectCloseoutHistory, readProjectCloseoutReview } from './work-entity-project-closeout.js';
+import { applyNoteTaskTracking, readNoteTaskTracking, startNoteChecklist } from './work-entity-note-task-tracking.js';
+import { applyProjectReplan, reviewProjectReplan } from './work-entity-project-replan.js';
+import type { ProjectWorkHold } from './work-entity-project-work-hold.js';
+import { readProjectDatePlan, saveProjectDatePlan } from './work-entity-project-date-plan.js';
+import type { NoteFiles, ProjectFiles } from './work-entity-files.js';
+import type { ProjectConversations } from './work-entity-project-conversations.js';
+import type { TaskCompletionEvidence } from './work-entity-task-completion.js';
+import type { TaskTimeTracking } from './work-entity-task-time.js';
+import { applyTaskDeadlineReview, readTaskDeadlineReview } from './work-entity-task-deadlines.js';
+import type { TaskDateBatches } from './work-entity-task-date-batches.js';
+import { createProjectCopy, readProjectCopySource, exportProjectCopy, importProjectCopy } from './work-entity-project-copy.js';
+import { workEntityCounterpartyLabels } from './work-entity-contact-labels.js';
 import {
   SourceRegistrationError,
   WorkEntityValidationError,
@@ -85,7 +110,23 @@ import {
 type WorkEntityDispatchers = ReturnType<typeof createWorkEntityDispatchers>;
 
 export interface WorkEntityCrudRpcDeps {
+  bookingIntake?: (booking: import('@recued/contracts').Booking) => import('@recued/contracts').BookingIntakeSummary | undefined;
+  projectFiles?: ProjectFiles;
+  projectConversations?: ProjectConversations;
+  projectWorkHold?: ProjectWorkHold;
+  noteFiles?: NoteFiles;
+  noteShares?: Pick<FileDownloadLinks, 'reviewNote' | 'shareNote' | 'revokeNote'>;
+  procedureAcknowledgments?: Pick<import('./procedure-acknowledgments.js').ProcedureAcknowledgments, 'list' | 'send'>;
+  taskCompletionEvidence?: TaskCompletionEvidence;
+  taskUpdates?: import('./work-entity-task-updates.js').TaskUpdates;
+  taskTime?: TaskTimeTracking;
+  taskDateBatches?: TaskDateBatches;
+  taskHandoffs?: import('./task-handoffs.js').TaskHandoffs;
+  taskPendingTitleReview?: import('./task-pending-title.js').TaskPendingTitleReviewService;
   refundCredits?: import('./refund-credits-service.js').RefundCreditsService;
+  /** D-410 slice 4b — the ledger of what runs nobody watched made: an AI automation's turn's create is stamped in it
+   *  (`stampAiAutomationCreate`). Absent ⇒ nothing is stamped. */
+  runRecordLedger?: Pick<RunRecordLedgerStore, 'stamp'>;
   /** Read path for `list` count + (via the resolver below) the rows. */
   store: WorkEntityStore;
   /** The owner's zone: a DATE-ONLY due's day is read in it by the Tasks
@@ -106,6 +147,9 @@ export interface WorkEntityCrudRpcDeps {
     getIncarnation(platform: 'mail' | 'calendar', slug: string): string | null;
     linkedCalendar?: (target: import('@recued/contracts').SavedWorkAddress, limit: number, offset: number) => import('@recued/contracts').LinkedCalendarPage;
   };
+  scheduledTime?: (task: import('@recued/contracts').CalendarTaskIdentity, limit: number, offset: number) => import('@recued/contracts').LinkedCalendarPage;
+  calendarFollowUp?: (ref: import('@recued/contracts').CalendarFollowUpRef) =>
+    import('./collections/calendar/meeting-follow-ups.js').StoredCalendarFollowUp | undefined;
   /** D-192 P5 — work-graph edges: `get` responses carry the row's live
    *  relationship edges when wired. Optional (older composition / no
    *  edge substrate → the field stays absent). */
@@ -230,9 +274,17 @@ const withEntityMutation = async <T>(mutations: WeakMap<WorkEntityStore, Map<str
 const withTaskMutation = <T>(store: WorkEntityStore, id: string, mutate: () => Promise<T>): Promise<T> =>
   withEntityMutation(taskMutations, store, id, mutate);
 
-const taskEntity = (store: WorkEntityStore, task: Task): Extract<WorkEntity, { _kind: 'task' }> => {
-  const repeat = task.source_id === RECUED_BUILTIN_SOURCE_ID('task') ? store.taskRepeats.read(task.id) : null;
-  return { _kind: 'task', ...task, ...(repeat ? { repeat_series: repeat } : {}) };
+const isLocalTask = (task: Task): boolean => task.source_id === RECUED_BUILTIN_SOURCE_ID('task');
+
+const taskEntity = (deps: WorkEntityCrudRpcDeps, task: Task, before?: number, updatesBefore?: number): Extract<WorkEntity, { _kind: 'task' }> => {
+  const local = isLocalTask(task);
+  const repeat = local ? task.repeat_series ?? deps.store.taskRepeats.read(task.id) : null;
+  const blockers = local ? deps.store.listTaskCommitmentBlockers([task.id]).get(task.id) : undefined;
+  const evidence = deps.taskCompletionEvidence?.read(task, before);
+  const updates = deps.taskUpdates?.read(task, updatesBefore);
+  return { _kind: 'task', ...task, ...(repeat ? { repeat_series: repeat } : {}),
+    ...(blockers ? { commitment_blockers: blockers } : {}),
+    ...(evidence ? { completion_evidence: evidence } : {}), ...(updates ? { updates } : {}) };
 };
 
 /** ⛔⛔ THE COMPLETION GUARD FOR THE SURFACES THAT ARE NOT THE RPC — the chat
@@ -249,8 +301,9 @@ const taskEntity = (store: WorkEntityStore, task: Task): Extract<WorkEntity, { _
  *  look identical and serialise nothing across surfaces.
  *
  *  ⛔ IT IS DELIBERATELY NOT `handleWorkEntityTaskMarkDone`, AND THAT IS NOT AN
- *  OVERSIGHT. That handler is the rpc DOOR: it rejects anything but `{id, done}`
- *  with a boolean `done`, and refuses a non-`live` row or a read-through Source.
+ *  OVERSIGHT. That handler is the rpc DOOR: it requires a boolean `done`,
+ *  accepts optional evidence from a paired webclient on local tasks,
+ *  and refuses a non-`live` row or a read-through Source.
  *  The shipped `task-mark-done` ingredient contract is wider on both counts —
  *  `done` is optional and defaults to true, `completed_at` is an accepted input
  *  (`kernel-manifests.ts`), and a qualified id addressing a read-through Source
@@ -377,6 +430,19 @@ const requireId = (method: string, id: unknown): string => {
   return id;
 };
 
+const requireWorkEntityWebclient = (client: WsClient): void => {
+  requireRegisteredClient(client);
+  if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+};
+
+const readNoteVersionRequest = (args: NoteVersionRequest, method: string): NoteVersionRequest => {
+  const id = requireId(method, args?.id);
+  if (!Number.isSafeInteger(args.version) || args.version < 1) {
+    throw new RpcError('bad_request', 'Choose a saved note version.', 400);
+  }
+  return { id, version: args.version };
+};
+
 /** Decide create vs update from the wire payload's `id`, validating it
  *  when present. `id` absent / undefined / null → create; a non-empty
  *  string → update; a present-but-malformed `id` (empty string, number,
@@ -414,6 +480,10 @@ export const handleWorkEntityList = async (
       'work_entity.list: search requires tasks, bookings, assets or commitments; task_filter requires tasks; commitment_filter requires commitments; booking_lifecycle_states requires bookings',
     );
   }
+  if (args.collapse_task_duplicates !== undefined
+    && (args.collapse_task_duplicates !== true || kind !== 'task' || args.source_id !== undefined || args.include_deleted === true)) {
+    throw new RpcError('bad_request', 'Grouped tasks require the combined task list.', 400);
+  }
   // Build the store-layer query from the wire request. The resolver
   // applies the default `live` + `stale_unreachable`
   // filters; `count` reuses the same filters but drops limit/offset.
@@ -422,6 +492,7 @@ export const handleWorkEntityList = async (
   if (args.sync_states !== undefined) filters.sync_states = args.sync_states;
   if (args.include_deleted !== undefined) filters.include_deleted = args.include_deleted;
   if (args.search !== undefined) filters.search = args.search;
+  if (args.collapse_task_duplicates) filters.collapse_task_duplicates = true;
   if (args.commitment_filter !== undefined) filters.commitment_filter = args.commitment_filter;
   if (args.task_filter !== undefined) {
     filters.task_filter = args.task_filter;
@@ -453,7 +524,15 @@ export const handleWorkEntityList = async (
     const listQuery: WorkEntityListQuery = { ...filters };
     if (args.limit !== undefined) listQuery.limit = args.limit;
     if (args.offset !== undefined) listQuery.offset = args.offset;
-    const entities = deps.resolver.listByKind(kind, listQuery);
+    let entities = deps.resolver.listByKind(kind, listQuery);
+    if (kind === 'task') {
+      const localIds = entities.flatMap(entity => entity._kind === 'task' && isLocalTask(entity) ? [entity.id] : []);
+      const byTask = deps.store.listTaskCommitmentBlockers(localIds);
+      entities = entities.map(entity => {
+        const blockers = byTask.get(entity.id);
+        return entity._kind === 'task' && blockers ? { ...entity, commitment_blockers: blockers } : entity;
+      });
+    }
     const total = deps.store.countByKind(kind, filters);
     // D-192 read resolution — per-Source freshness for the query's
     // scope (same filter composition as the rows), so the client
@@ -467,7 +546,7 @@ export const handleWorkEntityList = async (
     return {
       entities,
       total,
-      ...(kind === 'commitment' ? { counterparty_labels: commitmentCounterparties(entities, deps.contactDisplay) } : {}),
+      ...(kind === 'commitment' || kind === 'booking' ? { counterparty_labels: workEntityCounterpartyLabels(kind, entities, deps.contactDisplay) } : {}),
       ...(source_freshness !== null ? { source_freshness } : {}),
     };
   } catch (err) {
@@ -486,8 +565,8 @@ export const handleWorkEntityGet = async (
     if (entity === null && kind === 'task' && args.include_task_repeat_history === true) {
       const task = deps.store.readTask(id);
       if (task?.source_id === RECUED_BUILTIN_SOURCE_ID('task') && task.sync_state === 'tombstoned') {
-        const historical = taskEntity(deps.store, task);
-        if (historical.repeat_series) entity = historical;
+        const repeat_series = deps.store.taskRepeats.read(task.id);
+        if (repeat_series) entity = { _kind: 'task', ...task, repeat_series };
       }
     }
     if (entity === null) return { entity };
@@ -515,20 +594,57 @@ export const handleWorkEntityGet = async (
             limit: 10,
           })
         : undefined;
+    const booking_intake = entity._kind === 'booking' ? deps.bookingIntake?.(entity) : undefined;
     return {
-      entity: entity._kind === 'task' && !entity.repeat_series ? taskEntity(deps.store, entity) : entity,
+      entity: entity._kind === 'task' ? taskEntity(deps, entity, args.task_completion_before, args.task_updates_before) : entity,
       ...(entity._kind === 'note' && deps.store.readNote(entity.id) ? { note_edit_revision: noteEditRevision(entity) } : {}),
-      ...(kind === 'commitment' ? { counterparty_labels: commitmentCounterparties([entity], deps.contactDisplay) } : {}),
+      ...(kind === 'commitment' ? { counterparty_labels: workEntityCounterpartyLabels(kind, [entity], deps.contactDisplay) } : {}),
       ...(source_freshness !== undefined ? { source_freshness } : {}),
       ...(relationship_edges !== undefined ? { relationship_edges } : {}),
       ...(booking_history !== undefined ? { booking_history } : {}),
+      ...(booking_intake !== undefined ? { booking_intake } : {}),
     };
   } catch (err) {
     return mapCrudError('work_entity.get', err);
   }
 };
 
+/** D-410 slice 4b — a work record an AI automation's turn made goes into the ledger of what runs nobody watched made
+ *  (§8, §15.6; §6): its case is its run (`RunLedgerEntry.run_id`), the automation its `dish_id`, so a run the record
+ *  starts can name the automation that made it. A record the store keeps only: a read-through Source's record is the
+ *  vendor's and keeps no row here, so nothing would forget its entry. An update, the owner's own create and an app's
+ *  are not stamped, nor a create that failed (it threw first). The ledger never fails the write. */
+const stampAiAutomationCreate = (
+  deps: WorkEntityCrudRpcDeps,
+  response: WorkEntityUpsertRpcResponse,
+  callerSource: ExecutionSource | undefined,
+): void => {
+  const automation = aiAutomationOf(callerSource);
+  if (automation === undefined || deps.runRecordLedger === undefined) return;
+  const { _kind: kind, id } = response.entity;
+  if (typeof id !== 'string' || id.length === 0 || deps.store.readByKind(kind, id) === null) return;
+  const recipe_id = (callerSource as { source_recipe?: unknown }).source_recipe;
+  try {
+    deps.runRecordLedger.stamp([{ action: 'made', record: { kind: 'work', entity: kind, id }, operation_id: 'work.create' }], {
+      run_id: automation.case_id ?? automation.automation_id, run_kind: 'ai_automation', at: Date.now(),
+      dish_id: automation.automation_id,
+      ...(typeof recipe_id === 'string' && recipe_id.length > 0 ? { recipe_id } : {}),
+    });
+  } catch { /* the ledger never fails a write */ }
+};
+
 export const handleWorkEntityUpsert = async (
+  deps: WorkEntityCrudRpcDeps,
+  args: WorkEntityUpsertRpcRequest,
+  callerSource?: ExecutionSource,
+): Promise<WorkEntityUpsertRpcResponse> => {
+  const response = await upsertWorkEntity(deps, args, callerSource);
+  // After the write, whose checks ran first and in their own order: `upsertMode` cannot throw now.
+  if (upsertMode('work_entity.upsert', args) === 'create') stampAiAutomationCreate(deps, response, callerSource);
+  return response;
+};
+
+const upsertWorkEntity = async (
   deps: WorkEntityCrudRpcDeps,
   args: WorkEntityUpsertRpcRequest,
   /** D-192 baseline-admission (S2b follow-on) — the SERVER-DERIVED execution source of
@@ -580,11 +696,28 @@ export const handleWorkEntityUpsert = async (
         const repeat = 'repeat' in safeArgs ? readTaskRepeatOptions(safeArgs.repeat) : undefined;
         if ('repeat' in safeArgs && !repeat)
           throw new RpcError('bad_request', 'Choose a weekly or monthly repeat and a time zone.', 400);
+        const eventDeadline = 'event_deadline' in safeArgs ? readTaskEventDeadlineInput(safeArgs.event_deadline) : undefined;
+        if ('event_deadline' in safeArgs) {
+          if (callerSource?.channel !== 'user' || callerSource.actor !== 'user_self') {
+            throw new RpcError('unauthorized', 'A paired owner is required to follow an event deadline.', 401);
+          }
+          if (update || !eventDeadline) throw new RpcError('bad_request', 'Create a new task with a valid event and lead time.', 400);
+        }
+        const followUp = 'calendar_follow_up' in safeArgs ? readCalendarFollowUpRef(safeArgs.calendar_follow_up) : undefined;
+        if ('calendar_follow_up' in safeArgs) {
+          if (callerSource?.channel !== 'user' || callerSource.actor !== 'user_self')
+            throw new RpcError('unauthorized', 'A paired owner is required to create a meeting follow-up.', 401);
+          if (update || !followUp) throw new RpcError('bad_request', 'Create a new task from a saved meeting occurrence.', 400);
+        }
         const confirm = (task: Task) => {
-          const entity = taskEntity(deps.store, task);
+          const entity = taskEntity(deps, task);
           if (repeat && (!entity.repeat_series || entity.repeat_series.frequency !== repeat.frequency
             || entity.repeat_series.mode !== repeat.mode || entity.repeat_series.time_zone !== repeat.time_zone))
             throw new RpcError('resource_changed', 'This save request already belongs to a different task or repeat schedule.', 409);
+          if (eventDeadline && JSON.stringify(readTaskEventDeadlineInput(entity.event_deadline)) !== JSON.stringify(eventDeadline))
+            throw new RpcError('resource_changed', 'This save request already belongs to a different task deadline.', 409);
+          if (followUp && JSON.stringify(readCalendarFollowUpRef(entity.calendar_follow_up)) !== JSON.stringify(followUp))
+            throw new RpcError('resource_changed', 'This save request already belongs to a different meeting follow-up.', 409);
           return { entity };
         };
         if (update) {
@@ -597,6 +730,8 @@ export const handleWorkEntityUpsert = async (
         }
         const { task } = await deps.dispatchers.taskCreate(
           safeArgs as unknown as Parameters<WorkEntityDispatchers['taskCreate']>[0],
+          eventDeadline,
+          followUp,
         );
         return confirm(task);
       }
@@ -652,6 +787,15 @@ export const handleWorkEntityDelete = async (
 ): Promise<WorkEntityDeleteRpcResponse> => {
   const kind = requireKind('work_entity.delete', args.kind);
   const id = requireId('work_entity.delete', args.id);
+  const recoveryVersion = args.recoverable;
+  if (recoveryVersion !== undefined) {
+    if ((kind !== 'task' && kind !== 'note') || args.tombstone === false || !recoveryVersion
+      || !Number.isSafeInteger(recoveryVersion.created_at) || !Number.isSafeInteger(recoveryVersion.updated_at)) {
+      throw new RpcError('bad_request', 'Choose a saved task or note to delete.', 400);
+    }
+    const move = async () => deps.dispatchers.moveWorkToDeleted(kind, id, recoveryVersion);
+    return kind === 'task' ? withTaskMutation(deps.store, id, move) : move();
+  }
   const input: { id: string; tombstone?: boolean } = { id };
   if (args.tombstone !== undefined) input.tombstone = args.tombstone;
   try {
@@ -673,6 +817,45 @@ export const handleWorkEntityDelete = async (
   }
 };
 
+const deletedWorkIdentity = (input: unknown): { kind: DeletedWorkKind; id: string } => {
+  const value = input as Partial<DeletedWorkRestoreRequest> | null | undefined;
+  if (value?.kind !== 'task' && value?.kind !== 'note') {
+    throw new RpcError('bad_request', 'Choose a deleted task or note.', 400);
+  }
+  return { kind: value.kind, id: requireId('work_entity.deleted', value.id) };
+};
+
+const handleDeletedWorkList = (deps: WorkEntityCrudRpcDeps, args: DeletedWorkListRequest) => {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw new RpcError('bad_request', 'Invalid deleted work list request.', 400);
+  }
+  const limit = args.limit === undefined ? 40 : args.limit;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new RpcError('bad_request', 'Choose a page size from 1 to 100.', 400);
+  }
+  let before: DeletedWorkCursor | undefined;
+  if (args.before !== undefined) {
+    const identity = deletedWorkIdentity(args.before);
+    if (!Number.isSafeInteger(args.before.deleted_at)) {
+      throw new RpcError('bad_request', 'Invalid deleted work cursor.', 400);
+    }
+    before = { ...identity, deleted_at: args.before.deleted_at };
+  }
+  return deps.store.listDeletedWork(before, limit);
+};
+
+const handleDeletedWorkRestore = async (deps: WorkEntityCrudRpcDeps, args: DeletedWorkRestoreRequest) => {
+  const identity = deletedWorkIdentity(args);
+  if (typeof args.deletion_id !== 'string' || args.deletion_id.length === 0 || args.deletion_id.length > 64) {
+    throw new RpcError('bad_request', 'Choose a deletion from the list.', 400);
+  }
+  const request = { ...identity, deletion_id: args.deletion_id };
+  if (request.kind === 'task') {
+    return withTaskMutation(deps.store, request.id, async () => deps.dispatchers.restoreDeletedWork(request));
+  }
+  return deps.dispatchers.restoreDeletedWork(request);
+};
+
 /** Do not route completion through upsert: it intentionally drops `done`.
  * Re-read the task and Source at dispatch, since the Today snapshot can be old. */
 export const handleWorkEntityTaskMarkDone = async (
@@ -681,17 +864,27 @@ export const handleWorkEntityTaskMarkDone = async (
 ): Promise<WorkEntityTaskMarkDoneRpcResponse> => {
   const method = 'work_entity.task.mark_done';
   const id = requireId(method, args?.id);
-  if (typeof args.done !== 'boolean' || Object.keys(args).some(key => key !== 'id' && key !== 'done')) {
-    throw new RpcError('bad_request', `${method}: provide only id and a boolean done value`, 400);
+  const { done, evidence } = args;
+  if (typeof done !== 'boolean' || Object.keys(args).some(key => key !== 'id' && key !== 'done' && key !== 'evidence')) {
+    throw new RpcError('bad_request', `${method}: provide only id and a boolean done value, with optional completion evidence`, 400);
+  }
+  if (!done && evidence !== undefined) {
+    throw new RpcError('bad_request', 'Add evidence when completing a task.', 400);
   }
   try {
     return await withTaskMutation(deps.store, id, async () => {
       const entity = requireWritableStoredTask(deps, id);
+      if (evidence !== undefined) {
+        if (!deps.taskCompletionEvidence) throw new RpcError('not_configured', 'Task completion evidence is unavailable on this server.', 503);
+        const task = await deps.taskCompletionEvidence.complete(entity, evidence,
+          write => deps.dispatchers.taskMarkDone({ id: entity.id, done: true }, write));
+        return { entity: taskEntity(deps, task), completion_evidence_id: evidence.request_id };
+      }
       // A retry after a lost response must retain the original completion
       // time. Pending vendor writes still need their normal retry path.
-      if (entity.done === args.done && !entity.pending_write) return { entity: taskEntity(deps.store, entity) };
-      const { task } = await deps.dispatchers.taskMarkDone({ id, done: args.done });
-      return { entity: taskEntity(deps.store, task) };
+      if (entity.done === done && !entity.pending_write) return { entity: taskEntity(deps, entity) };
+      const { task } = await deps.dispatchers.taskMarkDone({ id, done });
+      return { entity: taskEntity(deps, task) };
     });
   } catch (error) {
     return mapCrudError(method, error);
@@ -700,19 +893,54 @@ export const handleWorkEntityTaskMarkDone = async (
 
 export const handleTaskRepeatChange = async (
   deps: WorkEntityCrudRpcDeps, args: TaskRepeatChangeRequest,
-): Promise<{ entity: Extract<WorkEntity, { _kind: 'task' }> }> => {
+): Promise<TaskRepeatChangeResult> => {
   const id = requireId('work_entity.task.repeat.change', args?.id);
-  if (!Number.isSafeInteger(args.expected_revision) || args.expected_revision < 1
-    || (args.action !== 'pause' && args.action !== 'resume' && args.action !== 'skip')
-    || Object.keys(args).some(key => key !== 'id' && key !== 'action' && key !== 'expected_revision'))
+  const fields = ['id', 'action', 'expected_revision'];
+  if (args.action === 'reschedule') {
+    if (!Number.isSafeInteger(args.due_at)
+      || (args.expected_due_at !== null && !Number.isFinite(args.expected_due_at))
+      || (args.expected_next_due_at !== undefined && !Number.isSafeInteger(args.expected_next_due_at))) {
+      throw new RpcError('bad_request', 'Choose a valid due date and review the next occurrence.', 400);
+    }
+    fields.push('due_at', 'expected_due_at', 'expected_next_due_at');
+  } else if (args.action === 'undo_completion') {
+    if (args.review_revision !== undefined && (typeof args.review_revision !== 'string' || !/^[a-f0-9]{64}$/u.test(args.review_revision)))
+      throw new RpcError('bad_request', 'Review both occurrences before undoing completion.', 400);
+    fields.push('review_revision');
+  } else if (args.action !== 'pause' && args.action !== 'resume' && args.action !== 'skip') {
+    throw new RpcError('bad_request', 'Choose a repeat action.', 400);
+  }
+  if (!Number.isSafeInteger(args.expected_revision) || args.expected_revision < 1 || Object.keys(args).some(key => !fields.includes(key)))
     throw new RpcError('bad_request', 'Choose a repeat action and the current revision.', 400);
   return withTaskMutation(deps.store, id, async () => {
     if (!deps.store.readTask(id)) throw new RpcError('not_found', 'This task occurrence is unavailable.', 404);
-    const repeat_series = deps.dispatchers.taskRepeatChange({ ...args, id });
+    const { repeat_series, reschedule_preview, undo_preview } = deps.dispatchers.taskRepeatChange({ ...args, id });
     const task = deps.store.readTask(id);
     if (!task) throw new RpcError('not_found', 'This task occurrence is unavailable.', 404);
-    return { entity: { _kind: 'task', ...task, repeat_series } };
+    return { entity: taskEntity(deps, { ...task, repeat_series }), ...(reschedule_preview ? { reschedule_preview } : {}),
+      ...(undo_preview ? { undo_preview } : {}) };
   });
+};
+
+export const handleTaskChecklistSetChecked = async (
+  deps: WorkEntityCrudRpcDeps, args: import('@recued/contracts').TaskChecklistSetCheckedRequest,
+): Promise<import('@recued/contracts').TaskChecklistSetCheckedResponse> => {
+  const method = 'work_entity.task.checklist.set_checked';
+  const id = requireId(method, args?.id);
+  if (!isTaskChecklistStepId(args.step_id) || typeof args.checked !== 'boolean'
+    || Object.keys(args).some(key => key !== 'id' && key !== 'step_id' && key !== 'checked')) {
+    throw new RpcError('bad_request', 'Choose a checklist step and whether it is checked.', 400);
+  }
+  try {
+    return await withTaskMutation(deps.store, id, async () => {
+      const before = requireWritableStoredTask(deps, id);
+      if (before.source_id !== RECUED_BUILTIN_SOURCE_ID('task')) {
+        throw new RpcError('bad_request', 'Checklists are available for Recued tasks.', 400);
+      }
+      const task = deps.dispatchers.taskChecklistSetChecked({ id, step_id: args.step_id, checked: args.checked });
+      return { entity: taskEntity(deps, task) };
+    });
+  } catch (error) { return mapCrudError(method, error); }
 };
 
 /** Whether a commitment's Source can confirm a close of it: a local one, or one that writes
@@ -730,7 +958,9 @@ export const withCommitmentMutation = <T>(store: WorkEntityStore, id: string, mu
 /** A semantic close, shared by Today, Data and Yours. The server sets its time.
  * Same-state retries retain that first time and emit no second outcome. */
 export const handleWorkEntityCommitmentClose = async (
-  deps: WorkEntityCrudRpcDeps,
+  // D-410 slice 12c — it reads only the store and the dispatchers, so an errand's owner answer closes through here too,
+  // and the callers that hand it their whole deps still may.
+  deps: Pick<WorkEntityCrudRpcDeps, 'store' | 'dispatchers'> & Partial<WorkEntityCrudRpcDeps>,
   args: { id: string },
   to: 'fulfilled' | 'cancelled',
   ownerAction = false,
@@ -768,17 +998,67 @@ type WorkEntityCrudMethods =
   | 'work_entity.project.items'
   | 'work_entity.project.copy.source'
   | 'work_entity.project.copy.create'
+  | 'work_entity.project.copy.export'
+  | 'work_entity.project.copy.import'
+  | 'work_entity.project.closeout.review'
+  | 'work_entity.project.closeout.apply'
+  | 'work_entity.project.closeout.history'
+  | 'work_entity.project.replan.review'
+  | 'work_entity.project.replan.apply'
+  | 'work_entity.project.work_hold.review'
+  | 'work_entity.project.work_hold.apply'
+  | 'work_entity.project.date_plan.read'
+  | 'work_entity.project.date_plan.save'
+  | 'work_entity.project.conversations.list'
+  | 'work_entity.project.conversations.link'
+  | 'work_entity.project.conversations.unlink'
+  | 'work_entity.project.files.list'
+  | 'work_entity.project.files.attach'
+  | 'work_entity.project.files.detach'
+  | 'work_entity.note.files.list'
+  | 'work_entity.note.files.attach'
+  | 'work_entity.note.files.detach'
+  | 'work_entity.project.time.read' | 'work_entity.project.time.estimate'
   | 'work_entity.linked_from'
+  | 'work_entity.meeting_note.get'
+  | 'work_entity.meeting_note.change'
   | 'work_entity.search'
   | 'work_entity.list'
   | 'work_entity.get'
+  | 'work_entity.note.share.review' | 'work_entity.note.share.create' | 'work_entity.note.share.revoke'
+  | 'work_entity.note.versions.list'
+  | 'work_entity.note.versions.preview'
+  | 'work_entity.note.versions.restore'
+  | 'work_entity.note.procedures.read' | 'work_entity.note.procedures.list' | 'work_entity.note.procedures.approve'
+  | 'work_entity.note.procedures.acknowledgments.list' | 'work_entity.note.procedures.acknowledgments.send'
+  | 'work_entity.note.append.review'
+  | 'work_entity.note.append.apply'
+  | 'work_entity.note.shared_append'
+  | 'work_entity.note.task_tracking.review'
+  | 'work_entity.note.task_tracking.apply'
+  | 'work_entity.note.task_tracking.start'
+  | 'work_entity.note.markdown_import.preview'
+  | 'work_entity.note.markdown_import.apply'
+  | 'work_entity.note.markdown_import.relink'
   | 'work_entity.upsert'
   | 'work_entity.task.mark_done'
+  | 'work_entity.task.checklist.set_checked'
   | 'work_entity.task.repeat.change'
+  | 'work_entity.task.deadlines.review' | 'work_entity.task.deadlines.apply'
+  | 'work_entity.task.date_batch.write' | 'work_entity.task.date_batch.review' | 'work_entity.task.date_batch.undo'
+  | 'work_entity.task.pending_title.review' | 'work_entity.task.pending_title.use_source'
+  | 'work_entity.task.time.read' | 'work_entity.task.time.pending' | 'work_entity.task.time.engagements'
+  | 'work_entity.task.time.move_review' | 'work_entity.task.time.split_review' | 'work_entity.task.time.change'
+  | 'work_entity.task.updates.add'
+  | 'work_entity.task.handoff.read' | 'work_entity.task.handoff.create' | 'work_entity.task.handoff.revoke'
+  | 'work_entity.task.handoff.batch.review' | 'work_entity.task.handoff.batch.create' | 'work_entity.task.handoff.batch.revoke'
+  | 'work_entity.task.duplicates.review' | 'work_entity.task.duplicates.change'
   | 'work_entity.commitment.fulfill'
   | 'work_entity.commitment.cancel'
   | 'work_entity.refund_credits.read'
   | 'work_entity.refund_credits.change'
+  | 'work_entity.deleted.list'
+  | 'work_entity.deleted.restore'
   | 'work_entity.delete';
 
 export const makeWorkEntityCrudHandlers = (
@@ -787,29 +1067,152 @@ export const makeWorkEntityCrudHandlers = (
   | HandlerSlice<ServerRpcRegistry, WorkEntityCrudMethods, WsClient>
   | undefined => {
   if (!deps) return undefined;
+  const projectFilesFor = (client: WsClient): ProjectFiles => {
+    requireRegisteredClient(client);
+    if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+    if (!deps.projectFiles) throw new RpcError('not_configured', 'Project files are unavailable on this server.', 503);
+    return deps.projectFiles;
+  };
+  const projectConversationsFor = (client: WsClient): ProjectConversations => {
+    requireWorkEntityWebclient(client);
+    if (!deps.projectConversations) throw new RpcError('not_configured', 'Project conversations are unavailable on this server.', 503);
+    return deps.projectConversations;
+  };
+  const noteSharesFor = (client: WsClient) => {
+    requireWorkEntityWebclient(client);
+    if (!deps.noteShares) throw new RpcError('not_configured', 'Note sharing is unavailable on this server.', 503);
+    return deps.noteShares;
+  };
+  const noteFilesFor = (client: WsClient): NoteFiles => {
+    requireWorkEntityWebclient(client);
+    if (!deps.noteFiles) throw new RpcError('not_configured', 'Note files are unavailable on this server.', 503);
+    return deps.noteFiles;
+  };
+  const taskDuplicates = (client: WsClient) => {
+    requireRegisteredClient(client);
+    if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+    return deps.store.taskDuplicates;
+  };
+  const duplicateAssignee = (id: string) => {
+    const contact = deps.contactDisplay?.getByContactIdResolved(id) ?? deps.contactDisplay?.get?.(id);
+    return contact?.name || contact?.email;
+  };
+  const time = (client: WsClient) => {
+    requireWorkEntityWebclient(client);
+    if (!deps.taskTime) throw new RpcError('not_configured', 'Task time is unavailable on this server.', 503);
+    return deps.taskTime;
+  };
+  const dateBatches = (client: WsClient): TaskDateBatches => {
+    requireWorkEntityWebclient(client);
+    if (!deps.taskDateBatches) throw new RpcError('not_configured', 'Date change receipts are unavailable on this server.', 503);
+    return deps.taskDateBatches;
+  };
+  const handoffs = (client: WsClient) => {
+    requireRegisteredClient(client);
+    if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+    if (!deps.taskHandoffs) throw new RpcError('not_configured', 'Task handoffs are unavailable on this server.', 503);
+    return deps.taskHandoffs;
+  };
   return {
     methods: [
       'work_entity.project.attention',
       'work_entity.project.items',
       'work_entity.project.copy.source',
       'work_entity.project.copy.create',
+      'work_entity.project.copy.export',
+      'work_entity.project.copy.import',
+      'work_entity.project.closeout.review',
+      'work_entity.project.closeout.apply',
+      'work_entity.project.closeout.history',
+      'work_entity.project.replan.review',
+      'work_entity.project.replan.apply',
+      'work_entity.project.work_hold.review',
+      'work_entity.project.work_hold.apply',
+      'work_entity.project.date_plan.read',
+      'work_entity.project.date_plan.save',
+      'work_entity.project.conversations.list',
+      'work_entity.project.conversations.link',
+      'work_entity.project.conversations.unlink',
+      'work_entity.project.files.list',
+      'work_entity.project.files.attach',
+      'work_entity.project.files.detach',
+      'work_entity.note.files.list',
+      'work_entity.note.files.attach',
+      'work_entity.note.files.detach',
+      'work_entity.project.time.read',
+      'work_entity.project.time.estimate',
       'work_entity.linked_from',
+      'work_entity.meeting_note.get',
+      'work_entity.meeting_note.change',
       'work_entity.search',
       'work_entity.list',
       'work_entity.get',
+      'work_entity.note.share.review',
+      'work_entity.note.share.create',
+      'work_entity.note.share.revoke',
+      'work_entity.note.versions.list',
+      'work_entity.note.versions.preview',
+      'work_entity.note.versions.restore',
+      'work_entity.note.procedures.read',
+      'work_entity.note.procedures.list',
+      'work_entity.note.procedures.approve',
+      'work_entity.note.procedures.acknowledgments.list',
+      'work_entity.note.procedures.acknowledgments.send',
+      'work_entity.note.append.review',
+      'work_entity.note.append.apply',
+      'work_entity.note.shared_append',
+      'work_entity.note.task_tracking.review',
+      'work_entity.note.task_tracking.apply',
+      'work_entity.note.task_tracking.start',
+      'work_entity.note.markdown_import.preview',
+      'work_entity.note.markdown_import.apply',
+      'work_entity.note.markdown_import.relink',
       'work_entity.upsert',
       'work_entity.task.mark_done',
+      'work_entity.task.checklist.set_checked',
       'work_entity.task.repeat.change',
+      'work_entity.task.deadlines.review',
+      'work_entity.task.deadlines.apply',
+      'work_entity.task.date_batch.write',
+      'work_entity.task.date_batch.review',
+      'work_entity.task.date_batch.undo',
+      'work_entity.task.pending_title.review',
+      'work_entity.task.pending_title.use_source',
+      'work_entity.task.time.read',
+      'work_entity.task.time.pending',
+      'work_entity.task.time.engagements',
+      'work_entity.task.time.move_review',
+      'work_entity.task.time.split_review',
+      'work_entity.task.time.change',
+      'work_entity.task.updates.add',
+      'work_entity.task.handoff.read',
+      'work_entity.task.handoff.create',
+      'work_entity.task.handoff.revoke',
+      'work_entity.task.handoff.batch.review',
+      'work_entity.task.handoff.batch.create',
+      'work_entity.task.handoff.batch.revoke',
+      'work_entity.task.duplicates.review',
+      'work_entity.task.duplicates.change',
       'work_entity.commitment.fulfill',
       'work_entity.commitment.cancel',
       'work_entity.refund_credits.read',
       'work_entity.refund_credits.change',
+      'work_entity.deleted.list',
+      'work_entity.deleted.restore',
       'work_entity.delete',
     ],
     handlers: {
       'work_entity.linked_from': async (args, client) => {
         requireRegisteredClient(client);
         return handleWorkEntityLinkedFrom(deps, args);
+      },
+      'work_entity.meeting_note.get': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        return readCalendarMeetingNote(deps, args);
+      },
+      'work_entity.meeting_note.change': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        return changeCalendarMeetingNote(deps, args);
       },
       'work_entity.project.attention': async (args, client) => {
         requireRegisteredClient(client);
@@ -830,9 +1233,102 @@ export const makeWorkEntityCrudHandlers = (
         try { return createProjectCopy(deps, args); }
         catch (error) { return mapCrudError('work_entity.project.copy.create', error); }
       },
+      'work_entity.project.copy.export': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        try { return exportProjectCopy(deps.store, args); }
+        catch (error) { return mapCrudError('work_entity.project.copy.export', error); }
+      },
+      'work_entity.project.copy.import': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        try { return importProjectCopy(deps, args); }
+        catch (error) { return mapCrudError('work_entity.project.copy.import', error); }
+      },
+      'work_entity.project.closeout.review': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return readProjectCloseoutReview(deps, args);
+      },
+      'work_entity.project.closeout.apply': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        try { return applyProjectCloseout(deps, args); }
+        catch (error) { return mapCrudError('work_entity.project.closeout.apply', error); }
+      },
+      'work_entity.project.closeout.history': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return readProjectCloseoutHistory(deps.store, args);
+      },
+      'work_entity.project.replan.review': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return reviewProjectReplan(deps.store, args);
+      },
+      'work_entity.project.replan.apply': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        try { return applyProjectReplan(deps, args); }
+        catch (error) { return mapCrudError('work_entity.project.replan.apply', error); }
+      },
+      'work_entity.project.work_hold.review': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        if (!deps.projectWorkHold) throw new RpcError('not_configured', 'Project work holds are unavailable on this server.', 503);
+        return deps.projectWorkHold.review(args);
+      },
+      'work_entity.project.work_hold.apply': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        if (!deps.projectWorkHold) throw new RpcError('not_configured', 'Project work holds are unavailable on this server.', 503);
+        return deps.projectWorkHold.apply(args, deps.dispatchers.ownerProjectWritten);
+      },
+      'work_entity.project.date_plan.read': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return readProjectDatePlan(deps.store, args);
+      },
+      'work_entity.project.date_plan.save': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return saveProjectDatePlan(deps.store, args, deps.now?.());
+      },
+      'work_entity.project.conversations.list': async (args, client) => projectConversationsFor(client).list(args),
+      'work_entity.project.conversations.link': async (args, client) => projectConversationsFor(client).link(args),
+      'work_entity.project.conversations.unlink': async (args, client) => projectConversationsFor(client).unlink(args),
+      'work_entity.project.files.list': async (args, client) => projectFilesFor(client).list(args),
+      'work_entity.project.files.attach': async (args, client) => projectFilesFor(client).attach(args),
+      'work_entity.project.files.detach': async (args, client) => projectFilesFor(client).detach(args),
+      'work_entity.note.files.list': async (args, client) => noteFilesFor(client).list(args),
+      'work_entity.note.files.attach': async (args, client) => noteFilesFor(client).attach(args),
+      'work_entity.note.files.detach': async (args, client) => noteFilesFor(client).detach(args),
+      'work_entity.project.time.read': async (args, client) => time(client).readProject(args),
+      'work_entity.project.time.estimate': async (args, client) => time(client).estimateProjectTask(args),
       'work_entity.search': async (args, client) => {
         requireRegisteredClient(client);
         return handleWorkEntitySearch(deps, args);
+      },
+      'work_entity.task.deadlines.review': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return readTaskDeadlineReview(deps.store, args);
+      },
+      'work_entity.task.deadlines.apply': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        try {
+          const result = applyTaskDeadlineReview(deps, args);
+          return { entity: taskEntity(deps, result.task), moved_count: result.moved_count };
+        } catch (error) { return mapCrudError('work_entity.task.deadlines.apply', error); }
+      },
+      'work_entity.task.date_batch.write': async (args, client) => {
+        try {
+          return { entity: taskEntity(deps, dateBatches(client).write(args)) };
+        } catch (error) { return mapCrudError('work_entity.task.date_batch.write', error); }
+      },
+      'work_entity.task.date_batch.review': async (args, client) => dateBatches(client).review(args),
+      'work_entity.task.date_batch.undo': async (args, client) => {
+        try { return dateBatches(client).undo(args); }
+        catch (error) { return mapCrudError('work_entity.task.date_batch.undo', error); }
       },
       // Registered-client gate (the WS-rpc local-UI boundary) is enforced
       // at the slice arrow — the exported handlers stay client-agnostic +
@@ -845,6 +1341,103 @@ export const makeWorkEntityCrudHandlers = (
       'work_entity.get': async (args, client) => {
         requireRegisteredClient(client);
         return handleWorkEntityGet(deps, args as WorkEntityGetRpcRequest);
+      },
+      'work_entity.note.share.review': async (args, client) => noteSharesFor(client).reviewNote(args),
+      'work_entity.note.share.create': async (args, client) => noteSharesFor(client).shareNote(args),
+      'work_entity.note.share.revoke': async (args, client) => noteSharesFor(client).revokeNote(args),
+      'work_entity.note.versions.list': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        return deps.store.listNoteVersions(requireId('work_entity.note.versions.list', args?.id));
+      },
+      'work_entity.note.versions.preview': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        const { id, version } = readNoteVersionRequest(args, 'work_entity.note.versions.preview');
+        return deps.store.previewNoteVersion(id, version);
+      },
+      'work_entity.note.versions.restore': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        const method = 'work_entity.note.versions.restore';
+        const request = readNoteVersionRequest(args, method);
+        if (typeof args.expected_revision !== 'string' || !/^[a-f0-9]{64}$/u.test(args.expected_revision)
+          || args.restore_attachments !== undefined && args.restore_attachments !== true) {
+          throw new RpcError('bad_request', 'Review this note version before restoring.', 400);
+        }
+        return deps.dispatchers.restoreNoteVersion({
+          ...request, expected_revision: args.expected_revision, ...(args.restore_attachments ? { restore_attachments: true } : {}),
+        });
+      },
+      'work_entity.note.procedures.read': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        const view = deps.store.noteProcedures.review({ ...args, note_id: requireId('work_entity.note.procedures.read', args?.note_id) }, deps.now?.());
+        return { ...view, ...(deps.procedureAcknowledgments ? { acknowledgments_available: true as const } : {}) };
+      },
+      'work_entity.note.procedures.list': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        return deps.store.noteProcedures.list(args ?? {}, deps.now?.());
+      },
+      'work_entity.note.procedures.approve': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        const note_id = requireId('work_entity.note.procedures.approve', args?.note_id);
+        return deps.store.noteProcedures.approve({ ...args, note_id }, client.instance_id!, deps.now?.());
+      },
+      'work_entity.note.procedures.acknowledgments.list': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        if (!deps.procedureAcknowledgments) throw new RpcError('not_configured', 'Procedure acknowledgments are unavailable.', 503);
+        return deps.procedureAcknowledgments.list(args);
+      },
+      'work_entity.note.procedures.acknowledgments.send': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        if (!deps.procedureAcknowledgments) throw new RpcError('not_configured', 'Procedure acknowledgments are unavailable.', 503);
+        return deps.procedureAcknowledgments.send(args, client.instance_id!);
+      },
+      'work_entity.note.append.review': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        return reviewNoteAppend(deps, args);
+      },
+      'work_entity.note.append.apply': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        try { return applyNoteAppend(deps, args); }
+        catch (error) { return mapCrudError('work_entity.note.append.apply', error); }
+      },
+      'work_entity.note.shared_append': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        requireId('work_entity.note.shared_append', args?.id);
+        if (typeof args.request_id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(args.request_id)
+          || typeof args.expected_revision !== 'string' || !/^[a-f0-9]{64}$/u.test(args.expected_revision)
+          || typeof args.body !== 'string' || args.body.length > 100_000 || !args.body.trim()) {
+          throw new RpcError('bad_request', 'Choose a saved note and review the shared content before appending.', 400);
+        }
+        const { result, written } = deps.store.appendSharedNote(args, deps.now?.());
+        if (written) deps.dispatchers.ownerNoteWritten(written.after, written.before);
+        return result;
+      },
+      'work_entity.note.markdown_import.preview': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        return previewNoteMarkdownImport(deps.store, args, deps.noteFiles);
+      },
+      'work_entity.note.task_tracking.review': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        return readNoteTaskTracking(deps.store, args);
+      },
+      'work_entity.note.task_tracking.apply': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        try { return applyNoteTaskTracking(deps, args); }
+        catch (error) { return mapCrudError('work_entity.note.task_tracking.apply', error); }
+      },
+      'work_entity.note.task_tracking.start': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        try { return startNoteChecklist(deps, args); }
+        catch (error) { return mapCrudError('work_entity.note.task_tracking.start', error); }
+      },
+      'work_entity.note.markdown_import.apply': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        try { return applyNoteMarkdownImport(deps, args); }
+        catch (error) { return mapCrudError('work_entity.note.markdown_import.apply', error); }
+      },
+      'work_entity.note.markdown_import.relink': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        try { return relinkNoteMarkdownImport(deps, args); }
+        catch (error) { return mapCrudError('work_entity.note.markdown_import.relink', error); }
       },
       'work_entity.upsert': async (args, client) => {
         requireRegisteredClient(client);
@@ -859,13 +1452,54 @@ export const makeWorkEntityCrudHandlers = (
       },
       'work_entity.task.mark_done': async (args, client) => {
         requireRegisteredClient(client);
+        if (args?.evidence !== undefined && client.client_kind !== 'webclient') {
+          throw new RpcError('unauthorized', 'A paired webclient is required to record task completion evidence.', 401);
+        }
         return handleWorkEntityTaskMarkDone(deps, args);
+      },
+      'work_entity.task.checklist.set_checked': async (args, client) => {
+        requireRegisteredClient(client);
+        return handleTaskChecklistSetChecked(deps, args);
       },
       'work_entity.task.repeat.change': async (args, client) => {
         requireRegisteredClient(client);
         if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
         return handleTaskRepeatChange(deps, args);
       },
+      'work_entity.task.pending_title.review': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        const id = requireId('work_entity.task.pending_title.review', args?.task_id);
+        if (!deps.taskPendingTitleReview) throw new RpcError('not_configured', 'Pending Todoist title review is unavailable.', 503);
+        return deps.taskPendingTitleReview.review(id, buildOwnerHidSource(client));
+      },
+      'work_entity.task.pending_title.use_source': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        const id = requireId('work_entity.task.pending_title.use_source', args?.task_id);
+        const review = deps.taskPendingTitleReview;
+        if (!review) throw new RpcError('not_configured', 'Pending Todoist title review is unavailable.', 503);
+        return withTaskMutation(deps.store, id, async () => ({
+          entity: taskEntity(deps, await review.useSource(id, args.expected_revision, buildOwnerHidSource(client))),
+        }));
+      },
+      'work_entity.task.time.read': async (args, client) => time(client).read(args),
+      'work_entity.task.time.pending': async (args, client) => time(client).readPending(args),
+      'work_entity.task.time.engagements': async (args, client) => time(client).engagements(args),
+      'work_entity.task.time.move_review': async (args, client) => time(client).reviewMove(args),
+      'work_entity.task.time.split_review': async (args, client) => time(client).reviewSplit(args),
+      'work_entity.task.time.change': async (args, client) => time(client).change(args),
+      'work_entity.task.updates.add': async (args, client) => {
+        requireWorkEntityWebclient(client);
+        if (!deps.taskUpdates) throw new RpcError('not_configured', 'Task updates are unavailable on this server.', 503);
+        return deps.taskUpdates.add(args);
+      },
+      'work_entity.task.handoff.read': async (args, client) => handoffs(client).read(args?.task_id),
+      'work_entity.task.handoff.create': async (args, client) => handoffs(client).create(args),
+      'work_entity.task.handoff.revoke': async (args, client) => handoffs(client).revoke(args?.task_id, args?.handoff_id),
+      'work_entity.task.handoff.batch.review': async (args, client) => handoffs(client).reviewBatch(args?.task_ids),
+      'work_entity.task.handoff.batch.create': async (args, client) => handoffs(client).createBatch(args),
+      'work_entity.task.handoff.batch.revoke': async (args, client) => handoffs(client).revokeBatch(args?.batch_id),
+      'work_entity.task.duplicates.review': async (args, client) => taskDuplicates(client).review(args?.task_id, duplicateAssignee),
+      'work_entity.task.duplicates.change': async (args, client) => taskDuplicates(client).change(args, duplicateAssignee),
       'work_entity.commitment.fulfill': async (args, client) => {
         requireRegisteredClient(client);
         if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
@@ -890,7 +1524,20 @@ export const makeWorkEntityCrudHandlers = (
       },
       'work_entity.delete': async (args, client) => {
         requireRegisteredClient(client);
+        if (args?.recoverable !== undefined && client.client_kind !== 'webclient') {
+          throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        }
         return handleWorkEntityDelete(deps, args as WorkEntityDeleteRpcRequest);
+      },
+      'work_entity.deleted.list': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return handleDeletedWorkList(deps, args);
+      },
+      'work_entity.deleted.restore': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return handleDeletedWorkRestore(deps, args);
       },
     },
   };

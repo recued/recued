@@ -109,7 +109,6 @@ const recordIdOf = (collection: MailCollection, source_id: string): string =>
 const deps = (collection: MailCollection): TemplatePreviewDeps => ({
   mailboxes: () => [collection],
   blobs,
-  retentionDays: () => 365,
   standardsOff: () => new Set(),
 });
 
@@ -142,7 +141,8 @@ describe('Preview (§6.2)', () => {
     // Newest first; the other sender left out; the source not repeated.
     expect(result.recent.map((r) => r.email?.subject)).toEqual(['UPS Update: On the way', 'UPS Update: On the way']);
     expect(result.recent.map((r) => r.email?.record_id)).toEqual([recordIdOf(box, 'm3'), recordIdOf(box, 'm4')]);
-    expect(result.recent[0]?.email?.goes_at).toBe(NOW - DAY + 365 * DAY);
+    // D-413 slice 4 — no "goes" date: an email stays until its owner purges it (D-403).
+    expect(result.recent[0]?.email).not.toHaveProperty('goes_at');
     expect(result.scanned).toBe(4);
 
     const one = await previewTemplate(deps(box), ups(), shipment, source, 1);

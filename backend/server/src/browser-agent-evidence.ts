@@ -1,9 +1,44 @@
-import { BROWSER_DATA_REF, BRIDGE_PAGE_CHANGED_MESSAGE, BRIDGE_PAGE_GONE_MESSAGE, isBrowserReadState, isBrowserSourceIssues, isBrowserPostActionState, parseBrowserActSteps, readBrowserFailure,
+import { BROWSER_DATA_REF, BRIDGE_PAGE_CHANGED_MESSAGE, BRIDGE_PAGE_GONE_MESSAGE, isBrowserReadState, isBrowserSourceIssues, isBrowserPostActionState, isBrowserExtractionTargets, parseBrowserActSteps, readBrowserFailure,
   type BrowserPostActionState, type BrowserConditionFailure, type BrowserReadinessFailure, type BrowserFailureObservation, type BrowserControlCorrection, BROWSER_TOOLKIT_RECIPE_SLUGS } from '@recued/contracts';
 import { browserAgentGuidance } from './browser-agent-guidance.js';
+import { collectionSourceCounts } from './bridges/browser-data-store.js';
 
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const integer = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0;
+
+const declaredCellsNote = 'Match all requested declared header labels within one declared_cells record to get its value. columns and rows give the displayed grid positions.';
+
+/** The native prompt presents the declared associations and displayed grid as
+ *  distinct evidence. The recipe result still carries its positional schema. */
+export const projectBrowserTableViews = (result: unknown): unknown => {
+  if (!object(result) || result.success !== true || !['act-on-web-page', 'read-web-table'].includes(String(result.recipe_id))
+    || !object(result.output) || !Array.isArray(result.output.render)) return result;
+  let changed = false;
+  const tableView = (table: unknown): unknown => {
+    if (!object(table) || !Array.isArray(table.declared_cells) || !table.declared_cells.length
+      || !Array.isArray(table.columns) || !Array.isArray(table.rows)) return table;
+    const { declared_cells, columns, rows, cell_headers: _headers, data_columns: _dataColumns, ...metadata } = table;
+    changed = true;
+    return { declared_cells, declared_cells_note: declaredCellsNote, visual_grid: { columns, rows }, ...metadata };
+  };
+  const render = result.output.render.map(section => {
+    if (!object(section) || section.type !== 'json' || !object(section.data)) return section;
+    const data = section.data;
+    if (result.recipe_id === 'read-web-table') return { ...section, data: tableView(data) };
+    if (!Array.isArray(data.tabs)) return section;
+    const tabs = data.tabs.map(tab => object(tab) && Array.isArray(tab.reads) ? {
+      ...tab, reads: tab.reads.map(read => object(read) && object(read.table) ? { ...read, table: tableView(read.table) } : read),
+    } : tab);
+    return { ...section, data: { ...data, tabs } };
+  });
+  if (!changed) return result;
+  const guidance = result.browser_guidance;
+  const tableGuidance = object(guidance) && object(guidance.result_use) && guidance.result_use.table_rows_returned === true
+    ? { ...guidance, result_use: { ...guidance.result_use, note: declaredCellsNote } } : undefined;
+  return { ...result, output: { ...result.output, render },
+    ...(tableGuidance ? { browser_guidance: tableGuidance } : {}) };
+};
+
 const readCursor = (value: unknown): Record<string, unknown> | undefined => {
   if (!object(value) || value.do !== 'read' || typeof value.page !== 'string' || /^https?:/i.test(value.page)) return undefined;
   const parsed = parseBrowserActSteps([value]);
@@ -57,6 +92,69 @@ const factualFailures = <T extends Record<string, unknown>>(result: T): T => {
     && typeof step.error === 'string' && messages.has(step.error) ? { ...step, error: messages.get(step.error) } : step) } : {}) };
 };
 
+/** Use one complete page-text capture per destination. A recurring table
+ * schema is a comparison of captured structure, independent of page readiness
+ * and of whether the user's facts are available in another representation. */
+const detailTableCoverage = (tabs: Record<string, unknown>[]) => {
+  if (tabs.length < 3) return;
+  const documents = new Set<string>(), addresses = new Set<string>(), steps = new Set<number>();
+  const groups = new Map<string, { columns: string[]; count: number }>();
+  const captures: Array<{ step: number; page: string; title?: string; columns: string[] }> = [];
+  for (const tab of tabs) {
+    if (!Array.isArray(tab.reads) || tab.reads.length !== 1) return;
+    const [read] = tab.reads;
+    if (!object(read) || typeof read.page !== 'string' || !read.page || read.page.length > 512
+      || read.page !== tab.page || documents.has(read.page)
+      || typeof read.url !== 'string' || !read.url || addresses.has(read.url)
+      || typeof read.step !== 'number' || !integer(read.step) || read.step === 0 || steps.has(read.step)
+      || typeof read.text !== 'string' || read.complete !== true) return;
+    if (!object(read.read_state)) return;
+    const { context, ...state } = read.read_state;
+    const targets = read.extraction_targets;
+    if (!isBrowserReadState(state) || state.source !== 'bridge_read' || state.scope.kind !== 'page_text'
+      || state.loading !== false || state.complete !== true || state.truncated !== false || state.settled === false
+      || (object(context) && context.latest_for_same_scope === false)
+      || !isBrowserExtractionTargets(targets) || targets.scope !== 'page' || !targets.source_complete || !targets.tables_complete
+      || targets.tables.length > 1) return;
+    const table = targets.tables[0];
+    const columns = table?.columns ?? [];
+    if (table && (table.columns_complete !== true || columns.some(column => !column) || new Set(columns).size !== columns.length)) return;
+    if (columns.length) {
+      const signature = JSON.stringify([...columns].sort());
+      const group = groups.get(signature) ?? { columns, count: 0 };
+      group.count++;
+      groups.set(signature, group);
+    }
+    documents.add(read.page);
+    addresses.add(read.url);
+    steps.add(read.step);
+    captures.push({ step: read.step, page: read.page, columns,
+      ...(typeof read.title === 'string' && read.title.length <= 120 && read.title ? { title: read.title } : {}) });
+  }
+  const shared = [...groups.values()].find(group => group.count > tabs.length / 2);
+  if (!shared) return;
+  const missing = captures.flatMap<{ step: number; page: string; title?: string; table: 'absent' | 'different'; missing_columns?: string[] }>(({ columns, ...destination }) => {
+    if (!columns.length) return [{ ...destination, table: 'absent' }];
+    const missing_columns = shared.columns.filter(column => !columns.includes(column));
+    return missing_columns.length ? [{ ...destination, table: 'different', missing_columns }] : [];
+  }).sort((left, right) => left.step - right.step);
+  if (!missing.length) return;
+  return { kind: 'detail_table_coverage', text_reads: tabs.length, shared_columns: shared.columns,
+    reads_missing_table_evidence: missing,
+    note: 'The listed destinations lack captured table evidence for these shared columns. Review their returned content for the required facts before reporting absence across the full set.' };
+};
+
+/** A table gap corroborates an unavailable detail named by the report. */
+export function missingBrowserTableTitles(tabs: unknown, stepCount: number): string[] {
+  if (!Array.isArray(tabs) || tabs.length !== stepCount || !tabs.every(object)) return [];
+  const coverage = detailTableCoverage(tabs);
+  if (!coverage) return [];
+  const reads = tabs.flatMap(tab => Array.isArray(tab.reads) ? tab.reads.filter(object) : []);
+  if (reads.some(read => Number(read.step) > stepCount)) return [];
+  return coverage.reads_missing_table_evidence.flatMap(({ table, title }) =>
+    table === 'absent' && title && reads.filter(read => read.title === title).length === 1 ? [title] : []);
+}
+
 /** A bounded agent-facing header from host browser evidence. Never scans page
  * strings, captured values, arbitrary data results or another recipe's output.
  * The original run and its audit are not mutated. */
@@ -64,7 +162,7 @@ export const projectBrowserAgentEvidence = <T>(input: T): T => {
   if (!object(input) || typeof input.recipe_id !== 'string'
     || !BROWSER_TOOLKIT_RECIPE_SLUGS.has(input.recipe_id)) return input;
   const result = factualFailures(input);
-  const guidance = browserAgentGuidance(result);
+  let guidance = browserAgentGuidance(result);
   let attention: Record<string, unknown> | undefined;
   let state: BrowserPostActionState | undefined;
   let check: BrowserConditionFailure | undefined;
@@ -91,11 +189,39 @@ export const projectBrowserAgentEvidence = <T>(input: T): T => {
         ...(progress.page_state ? { page_state: progress.page_state } : {}),
         ...(progress.current_page ? { current_page: progress.current_page } : {}),
         note: 'The batch stopped at the recorded failed step. Completed steps and command effect counts are recorded separately; the overall request did not complete.' };
+      const mismatch = failure?.details.json_row_mismatch;
+      if (mismatch) {
+        attention.json_row_mismatch = mismatch;
+        attention.note = 'The batch stopped before the fill. The observed field requires the listed groups as arrays of rows containing text cells.';
+      }
       if (state?.view_status === 'fresh') {
-        attention.note = 'browser_state contains a fresh observation after the attempted action. The action and result check retain their recorded statuses. Application acceptance is unverified.';
+        attention.note = state.action_status === 'acknowledged' && state.check_status === 'failed'
+          ? 'The action ran and the check failed. Use browser_state.view as current evidence and browser_state.current_page for remaining calls. Retry only a check still needed after reading that view. Application acceptance is unverified.'
+          : 'browser_state contains a fresh observation after the attempted action. The action and result check retain their recorded statuses. Application acceptance is unverified.';
+        const dates = state.view?.control_evidence?.items.filter(item => item.kind === 'date'
+          && item.form_owned && !item.disabled && item.date_range);
+        const date = dates?.length === 1 ? dates[0] : undefined;
+        if (date && state.after_step === progress.failed_step && state.action_status === 'acknowledged') {
+          attention.native_date_constraint = { field: date.ref, ...date.date_range };
+          guidance = { tool: 'recued-core/act-on-web-page', options: [{
+            kind: 'align_date',
+            when: 'For an authorized recurring date substitute, date_align uses date, min, max and interval_days. It returns the closest ISO calendar date in the inclusive bounds on that schedule, or null if none. Calculate first, then fill with the result. Use interval_days:7 to preserve the weekday.',
+            step: { do: 'data', describe: ['date_align'] },
+          }] };
+        }
       }
       if (observation?.view_status === 'fresh' && !binding) {
         attention.note = 'The batch stopped at the failed step. browser_observation shows a fresh diagnostic read performed outside the planned steps.';
+      }
+      const lookupView = state?.view_status === 'fresh' && state.action_status === 'acknowledged' && state.after_step < progress.failed_step
+        ? state.view : observation?.view_status === 'fresh' && !binding ? observation.view : undefined;
+      const status = lookupView?.read_state.document_response_status;
+      if (error.code === 'DOM_SELECTOR_NOT_FOUND' && progress.page_state === 'ready'
+        && lookupView?.read_state.settled === true && lookupView.read_state.loading === false
+        && lookupView.read_state.scope.kind === 'page' && lookupView.page === progress.current_page
+        && status !== undefined && status >= 400) {
+        attention.document_response = { status, page: lookupView.page, ...(lookupView.url ? { url: lookupView.url } : {}), source_complete: false };
+        attention.note = `The reached document returned HTTP ${status}. Coverage for this failed lookup is incomplete. Keep successful earlier captures and continue with any remaining work.`;
       }
       if (binding) attention.note = 'Document refs are scoped to browser_binding.page. The requested URL is recorded separately. No planned step ran; browser_observation is diagnostic evidence.';
       if (navigation) attention.note = 'The batch entered a new document before the pending form steps were observed. Those steps did not run. browser_state records the new view without claiming application acceptance.';
@@ -110,25 +236,71 @@ export const projectBrowserAgentEvidence = <T>(input: T): T => {
       const candidate = root.post_action;
       if (isBrowserPostActionState(candidate)) state = candidate;
     }
-    const reads = result.recipe_id === 'act-on-web-page' ? roots.flatMap(root => Array.isArray(root.tabs)
-      ? root.tabs.filter(object).flatMap(tab => Array.isArray(tab.reads) ? tab.reads.filter(object) : []) : []) : roots;
+    const tabs = roots.flatMap(root => Array.isArray(root.tabs) ? root.tabs.filter(object) : []);
+    const reads = result.recipe_id === 'act-on-web-page'
+      ? tabs.flatMap(tab => Array.isArray(tab.reads) ? tab.reads.filter(object) : []) : roots;
+    const linkedRows = state?.view?.extraction_targets?.collection?.linked_rows;
+    if (linkedRows && !reads.length) attention = { kind: 'current_linked_rows', current_page: state?.current_page, row_count: linkedRows.length,
+      note: 'browser_state.view contains the captured linked rows for this document. Keep its row values and use each selected row url for a detail read.' };
     // Most recent actual read wins within this result. This is evidence about
     // one returned view, not a global task-completion judgement.
     for (const read of [...reads].reverse()) {
       const collection = read.collection;
-      if (object(collection) && collection.complete === false && object(collection.coverage) && collection.coverage.complete === false
+      if (object(collection) && collection.complete === false && object(collection.coverage)
         && integer(collection.count) && integer(collection.scanned) && typeof collection.stop_reason === 'string' && collection.stop_reason.length <= 128) {
-        const field = collection.field_failure;
-        attention = { kind: 'partial_collection', complete: false, returned_records: collection.count, scanned: collection.scanned,
-          stop_reason: collection.stop_reason, note: 'These are partial records. They do not establish the requested whole-set count or prove omitted items absent.' };
-        if (object(field) && typeof field.field === 'string' && field.field.length <= 40 && integer(field.matches)
-          && typeof field.required === 'boolean' && typeof field.many === 'boolean') {
-          attention.field = field.field; attention.required = field.required; attention.many = field.many; attention.matches = field.matches;
-          const next = readCursor(field.read_step); if (next) attention.continuation = next;
-          if (typeof field.restart_url === 'string' && field.restart_url.length <= 2_048) attention.restart_url = field.restart_url;
-          attention.note = 'A declared field stopped collection. Its required/many settings and match count are recorded. Returned records and coverage are partial; the source page and initial collection URL are recorded separately.';
+        const continuation = object(collection.continuation) ? collection.continuation : undefined;
+        const parsed = continuation && parseBrowserActSteps(continuation.steps);
+        const steps = parsed?.ok ? parsed.steps : [];
+        const captured = typeof collection.data_ref === 'string' && BROWSER_DATA_REF.test(collection.data_ref)
+          ? { data_ref: collection.data_ref } : {};
+        const items = integer(collection.coverage.items_processed) ? { items_processed: collection.coverage.items_processed } : {};
+        if (continuation?.kind === 'next_window' && steps.length === 3 && steps[0]?.do === 'go'
+          && steps[0].address === collection.next_url && steps[1]?.do === 'collect' && steps[2]?.do === 'data') {
+          attention = { kind: 'collection_continuation', complete: false, window_complete: collection.coverage.complete,
+            retained_records: collection.count, ...items, ...captured, stop_reason: collection.stop_reason,
+            next_call: { tool: 'recued-core/act-on-web-page', args: { steps: continuation.steps } },
+            note: 'For more requested pages, run next_call as one batch. It combines the windows in listing order using the collection keys. Use items_processed for the raw row count before filtering and deduplication.' };
+          break;
         }
-        break;
+        if (collection.coverage.complete === false) {
+          const field = collection.field_failure;
+          attention = { kind: 'partial_collection', complete: false, returned_records: collection.count, scanned: collection.scanned,
+            ...items, ...captured, stop_reason: collection.stop_reason,
+            note: 'These are partial records. Whole-set counts and absence require complete source coverage.' };
+          const pagination = object(collection.pagination_recovery) ? collection.pagination_recovery : undefined;
+          const advance = pagination && parseBrowserActSteps(pagination.steps);
+          if (pagination && object(pagination.control) && pagination.control.submission_possible === false
+            && advance?.ok && advance.steps.length === 2 && advance.steps[0]?.do === 'click'
+            && typeof advance.steps[0].page === 'string' && advance.steps[0].page === pagination.page && advance.steps[1]?.do === 'read') {
+            attention.next_call = { tool: 'recued-core/act-on-web-page', args: { steps: pagination.steps } };
+            attention.note = 'The latest capture shows an enabled pagination control. When more rows are requested, keep the rows already captured, '
+              + 'use next_call to advance once, and collect the new rows. For the entire list, continue until the control is disabled or absent in a complete read.';
+          }
+          const view = continuation?.stopped_view;
+          if (continuation?.kind === 'after_recovery' && object(view) && typeof view.page === 'string' && typeof view.outline === 'string'
+            && steps.length === 2 && steps[0]?.do === 'collect' && steps[1]?.do === 'data') {
+            attention.status = 'partial';
+            attention.stopped_page = view.page;
+            attention.after_recovery_steps = continuation.steps;
+            attention.note = 'The collection stopped on the page shown in stopped_view. Use that view to decide whether recovery is allowed. Once the listing is observed again, after_recovery_steps captures and combines the windows using the collection keys.';
+            const retry = Array.isArray(continuation.retry_steps) ? parseBrowserActSteps(continuation.retry_steps) : undefined;
+            const first = retry?.ok ? retry.steps[0] : undefined;
+            if (retry?.ok && retry.steps.length === 3 && first?.do === 'click' && first.page === view.page
+              && retry.steps[1]?.do === 'collect' && retry.steps[2]?.do === 'data') {
+              attention.retry_call = { tool: 'recued-core/act-on-web-page', args: { steps: continuation.retry_steps } };
+              delete attention.after_recovery_steps;
+              attention.note = 'The stopped view shows a single link to the reached address. If it offers the requested retry, use retry_call once. It checks that the rows returned and combines the windows using the collection keys.';
+            }
+          }
+          if (object(field) && typeof field.field === 'string' && field.field.length <= 40 && integer(field.matches)
+            && typeof field.required === 'boolean' && typeof field.many === 'boolean') {
+            attention.field = field.field; attention.required = field.required; attention.many = field.many; attention.matches = field.matches;
+            const next = readCursor(field.read_step); if (next) attention.continuation = next;
+            if (typeof field.restart_url === 'string' && field.restart_url.length <= 2_048) attention.restart_url = field.restart_url;
+            attention.note = 'A declared field stopped collection. Its required/many settings and match count are recorded. Returned records and coverage are partial; the source page and initial collection URL are recorded separately.';
+          }
+          break;
+        }
       }
       if (!isBrowserReadState(read.read_state) || read.read_state.complete !== false
         || !['outline', 'text', 'lines'].some(key => typeof read[key] === 'string')) continue;
@@ -150,8 +322,8 @@ export const projectBrowserAgentEvidence = <T>(input: T): T => {
     if (!attention) for (const read of [...reads].reverse()) {
       if (!isBrowserReadState(read.read_state) || read.read_state.scope.kind !== 'element'
         || !read.read_state.scope.matched_count || read.read_state.scope.matched_count < 2) continue;
-      const page = typeof read.page === 'string' ? read.page : roots.flatMap(root => Array.isArray(root.tabs) ? root.tabs.filter(object) : [])
-        .find(tab => Array.isArray(tab.reads) && tab.reads.includes(read))?.page;
+      const page = typeof read.page === 'string' ? read.page
+        : tabs.find(tab => Array.isArray(tab.reads) && tab.reads.includes(read))?.page;
       const index = read.read_state.scope.selected_index;
       const ordinal = index === 1 ? 'the first matching element' : index === 2 ? 'the second matching element' : `matching element ${index}`;
       attention = { kind: 'element_selection', scope: read.read_state.scope,
@@ -173,6 +345,12 @@ export const projectBrowserAgentEvidence = <T>(input: T): T => {
         const selection = object(input) && input.selection === 'explicit' && typeof input.data_ref === 'string' && BROWSER_DATA_REF.test(input.data_ref)
           && typeof input.latest_in_batch === 'string' && BROWSER_DATA_REF.test(input.latest_in_batch) && input.data_ref !== input.latest_in_batch
           ? { selected_ref: input.data_ref, newer_ref: input.latest_in_batch } : undefined;
+        const windowCounts = Array.isArray(data.sources) && data.sources.length > 1 ? collectionSourceCounts(data.sources) : undefined;
+        if (windowCounts) {
+          attention = { kind: 'collection_window_counts', ...windowCounts, ...(selection ? { source_selection: selection } : {}),
+            note: 'Use rows_processed_by_window and observed_rows for counts before filtering and deduplication. A computed count covers the rows passed to that pipeline operation.' };
+          break;
+        }
         if (data.source_complete === false && isBrowserSourceIssues(data.source_issues)) {
           attention = { kind: 'partial_data', complete: false, source_issues: data.source_issues.slice(0, 1),
             ...(selection ? { source_selection: selection } : {}),
@@ -185,6 +363,7 @@ export const projectBrowserAgentEvidence = <T>(input: T): T => {
           break;
         }
       }
+      attention ??= detailTableCoverage(tabs);
     }
   }
   if (attention && JSON.stringify(attention).length > 1_800) attention = undefined;

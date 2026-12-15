@@ -34,6 +34,7 @@ import { RESERVE_ACTIONS } from '@recued/storage';
 
 import { readAuditUsageBytes } from './audit-usage-counter.js';
 import { RUN_NOT_HELD_SQL, runCommits } from './storage/run-commits.js';
+import { ensureKeptRunsSchema, RUN_NOT_KEPT_SQL } from './storage/kept-runs.js';
 
 export interface AuditRetentionConfig {
   /** Keep all entries younger than this. `null` disables age-based
@@ -90,6 +91,7 @@ export interface AuditRetention {
 }
 
 export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention => {
+  ensureKeptRunsSchema(deps.db);
   let inflight: Promise<PruneResult> | null = null;
 
   const cutoffMs = (now: number, retentionDays: number): number =>
@@ -108,7 +110,7 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
   // and outstanding-approval volume is a handful of rows at most.
   // ⛔ D-403 slice 5 — and a run held for a PEER'S answer (`awaiting_peer`, D-234): the same checkpoint
   // waits on it. This kept only `awaiting_approval` before (`storage/run-commits.ts`).
-  const nonAwaitingSql = RUN_NOT_HELD_SQL;
+  const removableRuns = `${reserveSql} AND ${RUN_NOT_HELD_SQL} AND ${RUN_NOT_KEPT_SQL}`;
   // A run's commits go with it, but those a failed run, a reviewed execution or the owner still needs.
   // Looked up at each pass: the commits table may be made after this pruner.
   const commitsNow = () => { try { return runCommits(deps.db); } catch { return undefined; } };
@@ -153,7 +155,7 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
     const entriesBytes = deps.db
       .prepare(
         `SELECT COALESCE(SUM(length(data)), 0) AS total FROM audit_entries
-           WHERE json_extract(data, '$.started_at') < ? AND ${reserveSql} AND ${nonAwaitingSql}`,
+           WHERE json_extract(data, '$.started_at') < ? AND ${removableRuns}`,
       )
       .get(cutoff) as { total: number };
     const activitiesBytes = deps.db
@@ -166,14 +168,14 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
     const commits = commitsNow();
     if (commits) {
       for (const run of deps.db.prepare(`SELECT key, json_extract(data, '$.commit_status') AS status FROM audit_entries
-          WHERE json_extract(data, '$.started_at') < ? AND ${reserveSql} AND ${nonAwaitingSql}`).all(cutoff) as Array<{ key: string; status: unknown }>) {
+          WHERE json_extract(data, '$.started_at') < ? AND ${removableRuns}`).all(cutoff) as Array<{ key: string; status: unknown }>) {
         commits.drop(run.key, run.status);
       }
     }
     const entriesRes = deps.db
       .prepare(
         `DELETE FROM audit_entries
-           WHERE json_extract(data, '$.started_at') < ? AND ${reserveSql} AND ${nonAwaitingSql}`,
+           WHERE json_extract(data, '$.started_at') < ? AND ${removableRuns}`,
       )
       .run(cutoff);
     const activitiesRes = deps.db
@@ -215,7 +217,7 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
     const entriesOldest = deps.db
       .prepare(
         `SELECT key, length(data) AS len, json_extract(data, '$.commit_status') AS status FROM audit_entries
-           WHERE ${reserveSql} AND ${nonAwaitingSql}
+           WHERE ${removableRuns}
            ORDER BY json_extract(data, '$.started_at') ASC
            LIMIT ?`,
       )
@@ -254,7 +256,7 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
     //  ⚠ The loops stay SYNCHRONOUS inside `db.transaction()`. better-sqlite3
     //  transactions are synchronous by construction; an `await` in here would
     //  silently break atomicity rather than fail.
-    const deleteEntry = deps.db.prepare(`DELETE FROM audit_entries WHERE key = ?`);
+    const deleteEntry = deps.db.prepare(`DELETE FROM audit_entries WHERE key = ? AND ${removableRuns}`);
     const commits = commitsNow();
     const deleteActivity = deps.db.prepare(`DELETE FROM audit_activities WHERE key = ?`);
 
@@ -262,7 +264,7 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
       for (const row of entriesOldest) {
         // Check floor BEFORE deleting.
         if (nonReserveBytes - row.len < minNonReserveFloor) break;
-        deleteEntry.run(row.key);
+        if (!deleteEntry.run(row.key).changes) continue;
         commits?.drop(row.key, row.status);
         nonReserveBytes -= row.len;
         rowsRemoved++;
@@ -299,7 +301,7 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
     // Age-based pass no-ops when retention is null — user has opted
     // into "keep forever." Size-based reclaim still runs below
     // because it protects the quota, not the retention window.
-    const ageRes = ageBasedPrune(cfg, start);
+    const ageRes = deps.db.transaction(() => ageBasedPrune(cfg, start)).immediate();
     const pruneTrigger = Math.floor(cfg.quotaBytes * (cfg.pruneAtPct / 100));
     let sizeRes = { rowsRemoved: 0, bytesFreed: 0 };
     let size_pass_ran = false;

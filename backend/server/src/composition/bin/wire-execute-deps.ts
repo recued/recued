@@ -29,6 +29,7 @@
  */
 
 import { stopAllowing } from '../../stop-allowing.js';
+import { aiAutomationCaseOfRun } from '../../ai-automation/run-case.js';
 import { createKitchenDraftStore } from '../../kitchen-draft-store.js';
 import { createKitchenDraftImporter, createKitchenDraftAccess } from '../../kitchen-draft-service.js';
 import { createKitchenDraftFromJob } from '../../kitchen-draft-from-job.js';
@@ -48,6 +49,8 @@ import {
   NOTIFICATION_CHANNEL_NAMES,
   OWNER_TOOL_PATH_SCOPE,
   OWNER_TOOL_VERSION_SCOPE,
+  aiAutomationAutoOn,
+  switchedOverAiAutomation,
 } from '@recued/contracts';
 import type {
   AuditLogStore,
@@ -145,6 +148,7 @@ import type { WebhookConsumerStore } from '../../storage/webhook-consumer-store.
 import { createWebhookResumeDoorResolver } from '../../webhook-resume-door.js';
 import { createPreflightOwnerOverride } from '../../preflight-owner-override.js';
 import { createApprovalRestartContinuationStore } from '../../storage/approval-restart-continuation-store.js';
+import { isAiPaused } from '../../housekeeping/trust-store.js';
 
 /** Inputs to compose the executeDeps surface.
  *
@@ -160,7 +164,7 @@ import { createApprovalRestartContinuationStore } from '../../storage/approval-r
 
 /** The owner's zone, read per call: the owner's setting when there is one,
  *  else the host's (`resolveServerTimeZone`). */
-const ownerTimeZoneOf = (db: Database.Database): (() => string) => {
+export const ownerTimeZoneOf = (db: Database.Database): (() => string) => {
   const store = createServerTimeZoneStore(db);
   return () => resolveServerTimeZone(store.read(), Intl.DateTimeFormat().resolvedOptions().timeZone);
 };
@@ -173,6 +177,8 @@ export interface ComposeExecuteDepsDeps {
    *  execution context; the sink does not exist when this runs. */
   readonly getRunSettledSink?: () =>
     ((settled: PreflightRunSettled) => void) | undefined;
+  /** D-410 ruling 19 — the AI's advice on the owner's asks, late-bound for the same reason: the listeners compose it. */
+  readonly getAskAdvisor?: () => import('../../owner-ask-advice.js').OwnerAskAdvisor | undefined;
   /** D-329 — late-bound, like the sink: the Tier-1 tool registry a held tool call resumes
    *  through. Chat builds it after these deps. */
   readonly tier1Registry?: ExecuteHandlerDeps['tier1Registry'];
@@ -227,6 +233,36 @@ export interface ComposeExecuteDepsDeps {
   chainEvidence?: ExecuteHandlerDeps['chainEvidence'];
   /** D-348 slice 2 — what it teaches. */
   chainRules?: ExecuteHandlerDeps['chainRules'];
+  /** D-410 slice 2 — which records each run nobody watched made or changed. */
+  runRecordLedger?: ExecuteHandlerDeps['runRecordLedger'];
+  /** D-410 slice 8 — Recued's own ledger of payouts. */
+  payoutLedger?: ExecuteHandlerDeps['payoutLedger'];
+  /** D-410 slice 9, part 2 — each op's proof. */
+  opProofs?: ExecuteHandlerDeps['opProofs'];
+  /** D-410 ruling 16 — the evidence the owner's own checks vouched with. */
+  ownerCheckEvidence?: ExecuteHandlerDeps['ownerCheckEvidence'];
+  /** D-410 ruling 16, part 2 — the owner's own checks' mail fact evidence. */
+  readOwnerCheckSource?: ExecuteHandlerDeps['readOwnerCheckSource'];
+  outreachStopListed?: ExecuteHandlerDeps['outreachStopListed'];
+  /** D-410 ruling 18 — the AI's second confirmation on a check that vouched. */
+  ownerCheckAiConfirm?: ExecuteHandlerDeps['ownerCheckAiConfirm'];
+  /** D-410 ruling 16, part 3 — the owner's own checks' tests. */
+  ownerCheckTests?: ExecuteHandlerDeps['ownerCheckTests'];
+  /** D-410 slice 9, piece 3 — the ledger of actions that ran on the owner's word. */
+  ownerWordLedger?: ExecuteHandlerDeps['ownerWordLedger'];
+  runDecisions?: ExecuteHandlerDeps['runDecisions'];
+  /** D-410 ruling 23, step 23b — the workflows runs are knots of. */
+  workflows?: ExecuteHandlerDeps['workflows'];
+  /** D-410 ruling 23, step 23c — and their states. */
+  workflowStates?: ExecuteHandlerDeps['workflowStates'];
+  /** D-410 ruling 16, part 5c — the asks a check whose evidence is a colleague's yes makes, and their answers. */
+  ownerCheckPersonAsks?: ExecuteHandlerDeps['ownerCheckPersonAsks'];
+  /** D-410 ruling 16, part 5c-2 — and the email that puts one to a colleague. */
+  deliverOwnerCheckPersonAsk?: ExecuteHandlerDeps['deliverOwnerCheckPersonAsk'];
+  remindOwnerCheckPersonAsk?: ExecuteHandlerDeps['remindOwnerCheckPersonAsk'];
+  tellOwnerCheckPersonReplaced?: ExecuteHandlerDeps['tellOwnerCheckPersonReplaced'];
+  /** D-410 slice 6 — the AI automation service, bound once the mail work composes: the case's sender for a lookup. */
+  getAiAutomation?: () => import('../../ai-automation/ai-automation-service.js').AiAutomationService | undefined;
   /** D-335 slice F — see `ExecuteHandlerDeps.browserPasses`. */
   browserPasses?: ExecuteHandlerDeps['browserPasses'];
   /** D-341 slice B1 — see `ExecuteHandlerDeps.triggerPreapprovals`. */
@@ -459,6 +495,10 @@ export interface ExecuteDepsBundle {
   /** D-201 Slice 10W — `NotificationBlockBundle.continueHeldRun`, for the
    *  webhook runner. Undefined alongside `preflightResumer`. */
   continueHeldRun: ServerPreflightResumer['continueHeldRun'] | undefined;
+  /** D-410 ruling 23, step 23d — `NotificationBlockBundle.withdrawHeldRun`, for a newer version's replacement. */
+  withdrawHeldRun: ServerPreflightResumer['withdrawHeldRun'] | undefined;
+  /** D-410 slice 10, part 2 — `NotificationBlockBundle.goUnstopped`, for an automation's Notify first. */
+  goUnstopped: ServerPreflightResumer['goUnstopped'] | undefined;
   /** D-201 Slice 10AB — `NotificationBlockBundle.settleDiedTryAgain`, for the
    *  webhook runner. Undefined alongside `preflightResumer`. */
   settleDiedTryAgain: ServerPreflightResumer['settleDiedTryAgain'] | undefined;
@@ -493,7 +533,7 @@ const approvalAskChannelsOf = (block: Pick<NotificationBlock, 'getAsk'>) =>
 
 /** The channels an approval ask would go to now, by the rule the block's own fan-out applies to
  *  each channel (`channelApprovalEnabled`). */
-const approvalChannelsNowOf = (block: Pick<NotificationBlock, 'getNotificationSettings'>) =>
+export const approvalChannelsNowOf = (block: Pick<NotificationBlock, 'getNotificationSettings'>) =>
   async (): Promise<readonly string[]> => {
     const settings = await block.getNotificationSettings();
     return NOTIFICATION_CHANNEL_NAMES.filter((channel) => channelApprovalEnabled(settings, channel));
@@ -616,6 +656,8 @@ export const composeExecuteDeps = (
   // D-210 Phase C — retained for the inbox's no-ask release path.
   let preflightResumer: PreflightResumer | undefined;
   let continueHeldRun: ServerPreflightResumer['continueHeldRun'] | undefined;
+  let withdrawHeldRun: ServerPreflightResumer['withdrawHeldRun'] | undefined;
+  let goUnstopped: ServerPreflightResumer['goUnstopped'] | undefined;
   let settleDiedTryAgain: ServerPreflightResumer['settleDiedTryAgain'] | undefined;
   let isResumingRun: ServerPreflightResumer['isResumingRun'] | undefined;
   if (deps.db && deps.auditLog && deps.checkpointStore && deps.annotationStore) {
@@ -636,6 +678,10 @@ export const composeExecuteDeps = (
       ...(deps.getRunSettledSink !== undefined
         ? { getRunSettledSink: deps.getRunSettledSink }
         : {}),
+      // D-410 ruling 19 — the getter, not the advisor: the listeners compose it later.
+      ...(deps.getAskAdvisor !== undefined ? { getAskAdvisor: deps.getAskAdvisor } : {}),
+      // D-410 ruling 22, step 3a — the owner's answer to a held action, kept as a decision of its chain.
+      ...(deps.runDecisions !== undefined ? { runDecisions: deps.runDecisions } : {}),
       ...(deps.settledRunResults !== undefined
         ? { settledRunResults: deps.settledRunResults }
         : {}),
@@ -690,6 +736,8 @@ export const composeExecuteDeps = (
     batchApprovals = bundle.batchApprovals;
     preflightResumer = bundle.resumer;
     continueHeldRun = bundle.continueHeldRun;
+    withdrawHeldRun = bundle.withdrawHeldRun;
+    goUnstopped = bundle.goUnstopped;
     settleDiedTryAgain = bundle.settleDiedTryAgain;
     isResumingRun = bundle.isResumingRun;
   }
@@ -885,7 +933,7 @@ export const composeExecuteDeps = (
   // refuses mirrored files for its own reason (`upload-staging.ts:100`).
   const remoteFileReadDeps = deps.getRemoteFileReadDeps;
   const readFileBytes = inboundFileCollection
-    ? async (record_id: string, maxBytes?: number) => {
+    ? async (record_id: string, maxBytes?: number, assertCurrent?: () => void) => {
         const watched = parseWatchedFileRecordId(record_id);
         if (watched !== null) {
           const folder = deps.collectionRegistry?.get('file', watched.slug);
@@ -907,8 +955,15 @@ export const composeExecuteDeps = (
             `cli input_materialize: '${record_id}' is a mirrored provider file and no remote byte reader is wired`,
           );
         }
-        const { bytes, mime_type, filename } = await resolveRemoteFileBytes(maxBytes === undefined ? remote
-          : { ...remote, maxBytes: Math.min(maxBytes, remote.maxBytes ?? maxBytes) }, record_id);
+        const scopedRemote = maxBytes === undefined ? remote : { ...remote, maxBytes: Math.min(maxBytes, remote.maxBytes ?? maxBytes) };
+        const { bytes, mime_type, filename } = await resolveRemoteFileBytes(assertCurrent ? {
+          ...scopedRemote,
+          resolveConnection: async name => {
+            const credential = await scopedRemote.resolveConnection(name);
+            assertCurrent();
+            return credential;
+          },
+        } : scopedRemote, record_id);
         return { bytes, mime_type, filename };
       }
     : undefined;
@@ -984,6 +1039,22 @@ export const composeExecuteDeps = (
     : undefined;
 
   const executeDeps: ExecuteHandlerDeps = {
+    // D-410 slice 1a — Pause AI (D-132) holds an AI automation's every action (§5, §15.3): read live, and only for a
+    // run inside one, when it starts and at each gate. The server pause stays a refusal of its own.
+    ...(deps.db ? {
+      aiAutomationPaused: (automation_id?: string): string | undefined => {
+        if (isAiPaused(deps.db!, Date.now())) return 'Pause AI is on';
+        // D-410 slice 4a — and the automation's own pause, on its dish (§15.3), read live like Pause AI.
+        return automation_id !== undefined && dishStore?.get(automation_id)?.ai_automation?.paused === true
+          ? 'its own pause is on' : undefined;
+      },
+    } : {}),
+    // D-410 slice 10, part 4 — and its Auto, read live from its dish like its pause (§1.1): once the owner turns it off,
+    // a turn that started with it on asks at its next action. A dish gone, or switched back to today's rules, is off.
+    ...(dishStore ? {
+      aiAutomationAutoOn: (automation_id?: string): boolean | undefined => automation_id === undefined ? undefined
+        : aiAutomationAutoOn(switchedOverAiAutomation(dishStore.get(automation_id) ?? {})),
+    } : {}),
     ...(deps.db && opAdmissionGate ? { kitchenDraftImport: createKitchenDraftImporter({
       store: createKitchenDraftStore(deps.db), gate: opAdmissionGate,
       ...(deps.auditLog ? { auditLog: deps.auditLog } : {}),
@@ -1112,6 +1183,44 @@ export const composeExecuteDeps = (
     ...(deps.writeRules ? { writeRules: deps.writeRules } : {}),
     ...(deps.chainEvidence ? { chainEvidence: deps.chainEvidence } : {}),
     ...(deps.chainRules ? { chainRules: deps.chainRules } : {}),
+    ...(deps.runRecordLedger ? { runRecordLedger: deps.runRecordLedger } : {}),
+    ...(deps.payoutLedger ? { payoutLedger: deps.payoutLedger } : {}),
+    ...(deps.opProofs ? { opProofs: deps.opProofs } : {}),
+    ...(deps.ownerCheckEvidence ? { ownerCheckEvidence: deps.ownerCheckEvidence } : {}),
+    ...(deps.readOwnerCheckSource ? { readOwnerCheckSource: deps.readOwnerCheckSource } : {}),
+    ...(deps.outreachStopListed ? { outreachStopListed: deps.outreachStopListed } : {}),
+    ...(deps.ownerCheckAiConfirm ? { ownerCheckAiConfirm: deps.ownerCheckAiConfirm } : {}),
+    ...(deps.ownerCheckTests ? { ownerCheckTests: deps.ownerCheckTests } : {}),
+    ...(deps.ownerWordLedger ? { ownerWordLedger: deps.ownerWordLedger } : {}),
+    ...(deps.runDecisions ? { runDecisions: deps.runDecisions } : {}),
+    ...(deps.workflows ? { workflows: deps.workflows } : {}),
+    ...(deps.workflowStates ? { workflowStates: deps.workflowStates } : {}),
+    ...(deps.ownerCheckPersonAsks ? { ownerCheckPersonAsks: deps.ownerCheckPersonAsks } : {}),
+    ...(deps.deliverOwnerCheckPersonAsk ? { deliverOwnerCheckPersonAsk: deps.deliverOwnerCheckPersonAsk } : {}),
+    ...(deps.remindOwnerCheckPersonAsk ? { remindOwnerCheckPersonAsk: deps.remindOwnerCheckPersonAsk } : {}),
+    // D-410 ruling 23, step 23f — and the word to them that a newer version replaced one.
+    ...(deps.tellOwnerCheckPersonReplaced ? { tellOwnerCheckPersonReplaced: deps.tellOwnerCheckPersonReplaced } : {}),
+    // D-410 ruling 22 — the getter, not the sink: chat publishes it later.
+    ...(deps.getRunSettledSink !== undefined ? { getRunSettledSink: deps.getRunSettledSink } : {}),
+    // D-410 slice 6 — read through the late binding every call, so the gate meets the live service.
+    ...(deps.getAiAutomation ? {
+      aiAutomationCaseSender: async (case_id: string): Promise<string | undefined> => deps.getAiAutomation?.()?.senderOf(case_id),
+      // D-410 slice 11 — a run a case's record started is held to that case's sender (ruling 17; §3.4, 11), read from
+      // the ledger of what runs nobody watched made; and a refusal of someone else's record moves the case (ruling 12).
+      ...(deps.runRecordLedger ? {
+        aiAutomationRunCase: async (run_id: string) => {
+          const case_id = aiAutomationCaseOfRun(deps.runRecordLedger!, run_id);
+          if (case_id === undefined) return undefined;
+          const sender = await deps.getAiAutomation?.()?.passedSenderOf(case_id);
+          return { case_id, ...(sender !== undefined ? { sender } : {}) };
+        },
+      } : {}),
+      aiAutomationCaseRefused: (case_id: string): void => { void deps.getAiAutomation?.()?.refusedAtRecord(case_id); },
+      // D-410 slice 4a — a case the owner holds only looks and drafts (ruling 15), read live like the pause.
+      aiAutomationCaseHeld: (case_id: string): string | undefined => deps.getAiAutomation?.()?.caseHeld(case_id),
+      mayResumeCommentReply: (source, connection, args) =>
+        deps.getAiAutomation?.()?.mayResumeCommentReply(source, connection, args) ?? Promise.resolve(false),
+    } : {}),
     ...(deps.browserPasses ? { browserPasses: deps.browserPasses } : {}),
     ...(deps.triggerPreapprovals ? { triggerPreapprovals: deps.triggerPreapprovals } : {}),
     ...(deps.bodyNumbers ? { bodyNumbers: deps.bodyNumbers } : {}),
@@ -1256,6 +1365,8 @@ export const composeExecuteDeps = (
     reconcileOpenBatch,
     preflightResumer,
     continueHeldRun,
+    withdrawHeldRun,
+    goUnstopped,
     settleDiedTryAgain,
     isResumingRun,
     inFlightRegistry,

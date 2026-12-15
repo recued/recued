@@ -47,10 +47,29 @@ export const noticeRuleLine = (vendor: string): string => vendor === 'slack'
   ? '— Sent by Recued. The chat sees it once you reply in its thread.'
   : '— Sent by Recued. The chat sees it once you reply to it.';
 
+/** D-410 slice 10 (§4.1) — the day messages whose "Waiting to go" lists Notify first's calls. */
+const WAITING_TO_GO_TITLE = /^(?:Your day|Close the day) · /u;
+/** What a quoted day message's "Waiting to go" becomes for the model (§4.1): a reply never stops what it lists (their
+ *  buttons do), and the turn a reply to it starts closes the day, which those calls are not part of. */
+export const WAITING_TO_GO_LEFT_OUT = '[Left out here: this message\'s “Waiting to go”, actions that go at their time unless '
+  + 'stopped. A reply does not stop them: each is stopped by its Stop button under this message, or in Today in Recued.]';
+/** `text` with its "Waiting to go" part (its heading, after a blank line or first, and the lines under it up to the next
+ *  blank line) as `WAITING_TO_GO_LEFT_OUT`. */
+const withoutWaitingToGo = (text: string): string => {
+  const lines = text.split('\n');
+  const start = lines.findIndex((line, index) => line === 'Waiting to go' && (index === 0 || lines[index - 1] === ''));
+  if (start < 0) return text;
+  const end = lines.findIndex((line, index) => index > start && line === '');
+  return [...lines.slice(0, start), WAITING_TO_GO_LEFT_OUT, ...end < 0 ? [] : lines.slice(end)].join('\n');
+};
+
 /** What a quoted notice gives the model: what the owner saw, without the two
- *  lines that only explain the rule. */
-export const noticeQuoteText = (message: Pick<ChatMessage, 'content' | 'notice'>): string =>
-  message.notice?.title ? `${message.notice.title}\n${message.content}` : message.content;
+ *  lines that only explain the rule. D-410 slice 10 (§4.1): a day message's "Waiting to go" left out. */
+export const noticeQuoteText = (message: Pick<ChatMessage, 'content' | 'notice'>): string => {
+  const title = message.notice?.title;
+  const content = title !== undefined && WAITING_TO_GO_TITLE.test(title) ? withoutWaitingToGo(message.content) : message.content;
+  return title ? `${title}\n${content}` : content;
+};
 
 /** Where each notice's messenger message id is kept. Created by the bridge (which
  *  reads it to resolve a quote) and by the recorder (which writes it), so either

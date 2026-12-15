@@ -12,6 +12,7 @@
  *  imap are baked into `composeMailStack` itself; the bundle only
  *  carries `accountStore` + `oauthConfig`). */
 
+import { mailboxSenderCheck } from '../../ai-automation/sender-check.js';
 import type Database from 'better-sqlite3';
 import type { WarehouseEventBus } from '@recued/warehouse-events';
 import type { AuditLogStore } from '@recued/storage';
@@ -39,6 +40,9 @@ import {
 import type { BlobStore } from '../../storage/index.js';
 
 export interface ComposeMailStackBootDeps {
+  /** D-410 ruling 28 — each IMAP mailbox's pinned checker: the email carrying a waiting pin's code settles it as it is
+   *  stored, and every IMAP sender's check reads the pin. Absent ⇒ none is pinned, and every IMAP pass reads unknown. */
+  checkerPins?: Pick<import('../../storage/mail-checker-pin-store.js').MailCheckerPinStore, 'arrived' | 'checkerOf'>;
   managedOAuth?: import('../../managed-oauth-consumers.js').ManagedOAuthConsumers;
   /** LAZY accessor for the shared `CollectionRegistry`, forwarded to the stack
    *  so a post-boot enroll registers immediately.
@@ -263,6 +267,9 @@ export const composeMailBoot = (
       // The conversation's mail in the owner's mailboxes is marked as it is
       // stored, so every reader of their stored mail can leave it out.
       ...(deps.isChatConversationMail ? { isChatConversation: deps.isChatConversationMail } : {}),
+      // D-410 slice 3 — every message's sender check, read while its headers are here, the checker pinned (§2). Ruling 28
+      // — an IMAP mailbox's by the checker the owner pinned; the pin's own email settles it first.
+      senderCheck: mailboxSenderCheck(deps.checkerPins),
       ...(factIngest
         ? {
             onRecordsRemoved: (slug: string, recordIds: readonly string[]) =>

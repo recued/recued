@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import type { ReminderView } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installReminderWorkspaceFixture, REMINDER_WORKSPACE_NOW } from './helpers/reminder-workspace-fixture.js';
@@ -7,7 +7,67 @@ installFullAppHooks();
 test.use({ timezoneId: 'Asia/Tokyo' });
 const row = (page: Page) => page.locator('.reminders-list[aria-label] .reminders-row[data-reminder-id="rem-edit"]');
 const field = (page: Page, name: string) => row(page).locator(`[data-recued-reminders-field="${name}"]`);
+const openReminder = (item: Locator) => item.getByRole('button', { name: /^Open reminder: / }).click();
+const detail = (page: Page) => page.locator('[data-recued-reminders] .reminders-detail');
 const savedAt = Date.parse('2030-11-03T06:30:12.345Z');
+
+for (const [layout, width] of [['desktop', 1280], ['phone', 390]] as const) {
+  test(`reaches the waiting queue, history, and reminder actions on a short ${layout} viewport`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 620 });
+    await page.clock.setFixedTime(new Date(REMINDER_WORKSPACE_NOW));
+    const fixture = await installReminderWorkspaceFixture(page, true);
+    const firstText = 'Collect the pharmacy order';
+    try {
+      fixture.seed({ text: firstText, timeZone: 'Asia/Tokyo' });
+      for (let i = 1; i < 12; i++) fixture.seed({
+        text: `Follow up ${i}`, at: REMINDER_WORKSPACE_NOW + 3_600_000 + i * 8 * 3_600_000,
+      });
+      fixture.seed({ text: 'Confirm the original order', state: 'delivered' });
+      fixture.seed({ text: 'Cancel the duplicate order', state: 'cancelled' });
+      await page.goto(`${HARNESS_URL}?journey=verification#data/reminder`);
+      await page.waitForFunction(() => window.__app?.ready === true);
+      const host = page.locator('[data-recued-reminders]');
+      const list = host.getByRole('list', { name: 'Reminders still to ring' });
+      const openFirst = list.getByRole('button', { name: `Open reminder: ${firstText}`, exact: true });
+      const recent = host.getByRole('button', { name: 'Recent history', exact: true });
+      const waiting = host.getByRole('button', { name: 'Waiting', exact: true });
+      const select = host.getByRole('button', { name: 'Select', exact: true });
+      const search = host.getByRole('searchbox', { name: 'Search reminders' });
+      await expect(list.getByRole('listitem')).toHaveCount(12);
+      await expect(list.getByRole('heading', { name: 'Today Sunday 1 November', exact: true })).toBeVisible();
+      await expect(list.getByRole('heading', { name: 'Monday 2 November', exact: true })).toBeVisible();
+      await expect(list.getByRole('listitem').first()).toContainText('11:00 AM EST');
+      await expect(openFirst).toBeInViewport({ ratio: 1 });
+      await expect(recent).toBeInViewport({ ratio: 1 });
+      await expect(list.getByRole('button', { name: 'Edit reminder', exact: true })).toHaveCount(0);
+      await expect(host.getByRole('region', { name: 'Bulk reminder actions' })).toHaveCount(0);
+
+      await openFirst.press('Enter');
+      await expect(detail(page)).toContainText('Asia/Tokyo');
+      await expect(detail(page).getByRole('button', { name: 'Edit reminder', exact: true })).toBeVisible();
+      await expect(detail(page).getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+      await host.getByRole('button', { name: layout === 'desktop' ? 'Close reminder' : 'Back to reminders', exact: true }).click();
+      await expect(openFirst).toBeFocused();
+
+      await search.fill('My unapplied search');
+      await select.press('Enter');
+      await expect(select).toHaveAttribute('aria-pressed', 'true');
+      await list.getByRole('checkbox', { name: `Select reminder: ${firstText}`, exact: true }).check();
+      await recent.press('Enter');
+      await expect(recent).toBeFocused();
+      const history = host.getByRole('list', { name: 'Recent history', exact: true });
+      await expect(history).toContainText('Confirm the original order');
+      await expect(history).toContainText('Rang');
+      await expect(history).toContainText('Cancelled');
+      await expect(list).toHaveCount(0);
+      await waiting.press('Enter');
+      await expect(search).toHaveValue('My unapplied search');
+      await expect(select).toHaveAttribute('aria-pressed', 'false');
+      await expect(list.getByRole('checkbox')).toHaveCount(0);
+      expect(fixture.triageWrites).toEqual([]);
+    } finally { fixture.dispose(); }
+  });
+}
 
 const boot = async (page: Page): Promise<void> => {
   await page.addInitScript(() => {
@@ -82,11 +142,13 @@ test('time presets preview without writing and save the chosen repeated-hour ins
 
 test('tomorrow uses the reminder’s calendar date and a manual edit replaces the preset preview', async ({ page }) => {
   await page.clock.setFixedTime(new Date(REMINDER_WORKSPACE_NOW));
+  await page.setViewportSize({ width: 390, height: 844 });
   const fixture = await installReminderWorkspaceFixture(page, true);
   const id = fixture.seed({ text: 'Call the pharmacy' });
   try {
     await page.goto(`${HARNESS_URL}?journey=verification#data/reminder`); await page.waitForFunction(() => window.__app?.ready === true);
-    const item = page.locator(`.reminders-row[data-reminder-id="${id}"]`);
+    await openReminder(page.locator(`.reminders-row[data-reminder-id="${id}"]`));
+    const item = detail(page);
     await item.getByRole('button', { name: 'Edit reminder', exact: true }).click();
     const at = item.locator('[data-recued-reminders-field="at"]'), preview = item.locator('[data-reminder-time-preview]');
     await item.getByRole('button', { name: 'Tomorrow at 9am', exact: true }).press('Enter');
@@ -108,6 +170,7 @@ test('tomorrow uses the reminder’s calendar date and a manual edit replaces th
 
 test('rescheduling out of a filtered page refills its loaded prefix and focuses a nearby reminder', async ({ page }) => {
   await page.clock.setFixedTime(new Date(REMINDER_WORKSPACE_NOW));
+  await page.setViewportSize({ width: 390, height: 844 });
   const fixture = await installReminderWorkspaceFixture(page, true);
   const ids = Array.from({ length: 125 }, (_, index) => fixture.seed({ text: `Follow up ${String(index).padStart(3, '0')}`,
     at: REMINDER_WORKSPACE_NOW + 3_600_000 + index * 60_000 }));
@@ -115,13 +178,15 @@ test('rescheduling out of a filtered page refills its loaded prefix and focuses 
     await page.goto(`${HARNESS_URL}?journey=verification#data/reminder`); await page.waitForFunction(() => window.__app?.ready === true);
     const host = page.locator('[data-recued-reminders]'), items = host.getByRole('list', { name: 'Reminders still to ring' }).getByRole('listitem');
     const query = host.getByRole('searchbox', { name: 'Search reminders', exact: true });
-    await query.fill('Follow up'); await host.getByRole('combobox', { name: 'Dates', exact: true }).selectOption('today');
+    await query.fill('Follow up'); await host.getByRole('button', { name: 'Filters', exact: true }).click();
+    await host.getByRole('combobox', { name: 'Dates', exact: true }).selectOption('today');
     await host.getByRole('button', { name: 'Apply filters', exact: true }).click(); await expect(items).toHaveCount(50);
     await host.getByRole('button', { name: 'Load more', exact: true }).press('Enter'); await expect(items).toHaveCount(100);
     const edited = host.locator(`.reminders-row[data-reminder-id="${ids[99]}"]`);
-    await edited.getByRole('button', { name: 'Edit reminder', exact: true }).click();
-    await edited.getByRole('button', { name: 'Tomorrow at 9am', exact: true }).click();
-    await edited.getByRole('button', { name: 'Save', exact: true }).press('Enter');
+    await openReminder(edited);
+    await detail(page).getByRole('button', { name: 'Edit reminder', exact: true }).click();
+    await detail(page).getByRole('button', { name: 'Tomorrow at 9am', exact: true }).click();
+    await host.getByRole('button', { name: 'Save', exact: true }).press('Enter');
     await expect(edited).toHaveCount(0); await expect(items).toHaveCount(100);
     await expect(items.last()).toContainText('Follow up 100');
     const nearby = host.locator(`[data-recued-reminders-focus="row:${ids[98]}"]`);
@@ -147,6 +212,7 @@ test('the desktop reminder pane keeps the latest row and returns focus when resc
     const query = host.getByRole('searchbox', { name: 'Search reminders' });
     const dates = host.getByRole('combobox', { name: 'Dates' });
     await query.fill('Follow up');
+    await host.getByRole('button', { name: 'Filters', exact: true }).click();
     await dates.selectOption('today');
     await host.getByRole('button', { name: 'Apply filters', exact: true }).click();
     await expect(items).toHaveCount(50);
@@ -252,7 +318,7 @@ test('keeps both fields on interruption, then reports a reminder that rang befor
   await row(page).getByRole('button', { name: 'Save', exact: true }).press('Enter');
   await expect(page.locator('[data-recued-reminders-focus="notice"]')).toContainText('already rung');
   await expect(row(page)).toHaveCount(0);
-  await page.locator('.reminders-history summary').click();
+  await page.getByRole('button', { name: 'Recent history', exact: true }).click();
   await expect(page.locator('.reminders-history .reminders-row[data-reminder-id="rem-edit"]')).toContainText('Rang');
   expect(await page.evaluate(() => window.__reminderEdit.saved().text)).toBe('Call the dentist');
 });
@@ -302,6 +368,7 @@ test('browses reminders past 200 and searches the complete waiting list with dat
     await expect(items.first()).toContainText('Meter check 220');
     await expect(items.first()).toContainText('Managed in Yours');
     await expect(items.first().getByRole('button', { name: 'Edit reminder', exact: true })).toHaveCount(0);
+    await host.getByRole('button', { name: 'Filters', exact: true }).click();
     await host.getByRole('combobox', { name: 'Dates', exact: true }).selectOption('today');
     await host.getByRole('button', { name: 'Apply filters', exact: true }).click();
     await expect(host).toContainText('No waiting reminders match these filters.');
@@ -330,15 +397,19 @@ test('browses reminders past 200 and searches the complete waiting list with dat
     await search.fill('Manual follow up 0');
     await search.press('Enter');
     await expect(items).toHaveCount(1);
-    await items.first().getByRole('button', { name: 'Edit reminder', exact: true }).click();
-    const text = items.first().locator('[data-recued-reminders-field="text"]');
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openReminder(items.first());
+    await detail(page).getByRole('button', { name: 'Edit reminder', exact: true }).click();
+    const text = detail(page).locator('[data-recued-reminders-field="text"]');
     await text.fill('Keep this pending draft');
     await host.getByRole('button', { name: 'Clear filters', exact: true }).click();
     await expect(text).toHaveValue('Keep this pending draft');
     await expect(host).toContainText('Save or discard your reminder changes');
-    await items.first().getByRole('button', { name: 'Discard changes', exact: true }).click();
+    await host.getByRole('button', { name: 'Discard changes', exact: true }).click();
+    await host.getByRole('button', { name: 'Close reminder', exact: true }).click();
     await host.getByRole('button', { name: 'Clear filters', exact: true }).click();
     await expect(items).toHaveCount(50);
+    await page.setViewportSize({ width: 390, height: 844 });
     await search.scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath('reminders-mobile.png') });
   } finally { fixture.dispose(); }
@@ -427,11 +498,12 @@ test('creates a reminder in Data, reconciles a lost reply and retains the result
     await host.getByRole('button', { name: 'Refresh', exact: true }).click();
     await expect(host.getByRole('alert')).toHaveCount(0);
     await expect(items).toHaveCount(1);
-    await items.first().getByRole('button', { name: 'Cancel', exact: true }).click();
-    await items.first().getByRole('button', { name: 'Cancel it', exact: true }).click();
+    await openReminder(items.first());
+    await detail(page).getByRole('button', { name: 'Cancel', exact: true }).click();
+    await detail(page).getByRole('button', { name: 'Cancel it', exact: true }).click();
     await expect(host).toContainText('Cancelled: it will not ring.');
     expect(fixture.pendingCount()).toBe(0);
-    await host.locator('.reminders-history summary').click();
+    await host.getByRole('button', { name: 'Recent history', exact: true }).click();
     await expect(host.locator('.reminders-history')).toContainText('Collect the pharmacy order');
     await expect(host.locator('.reminders-history')).toContainText('Cancelled');
     await host.getByRole('button', { name: 'New reminder', exact: true }).click();

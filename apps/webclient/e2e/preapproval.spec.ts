@@ -194,15 +194,39 @@ test('retrying a lost draft save retains one draft and does not prepare a send',
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(0);
 });
 test('manual recipe scheduling prepares one review before any activation or approval', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`${BASE}&recipes=installed#recipes`);
   await page.locator('[data-recued-recipes-card="autorun-live-1"]').click();
   await page.locator('[data-recued-recipes-run-button]').first().click();
   const dialog = page.getByRole('dialog', { name: 'Run a Recipe' });
   await dialog.getByRole('tab', { name: 'Schedule' }).click();
   await dialog.getByRole('checkbox', { name: 'Repeat' }).uncheck();
-  await dialog.getByRole('textbox', { name: 'Run once at' }).fill('2030-01-02T09:30');
-  await dialog.getByRole('button', { name: 'Review and pre-approve' }).click();
+  const runAt = dialog.getByRole('textbox', { name: 'Run once at' });
+  const scheduleOnce = dialog.getByRole('button', { name: 'Schedule once', exact: true });
+  const reviewButton = dialog.getByRole('button', { name: 'Review and pre-approve', exact: true });
+  const saveActions = dialog.getByRole('button', { name: /^(Schedule once|Review and pre-approve)$/ });
+  await runAt.fill('2030-01-02T09:30');
+  await scheduleOnce.focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(reviewButton).toBeFocused();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(saveActions).toHaveText(['Schedule once', 'Review and pre-approve']);
+  await expect(reviewButton).toBeFocused();
+  await expect(runAt).toHaveValue('2030-01-02T09:30');
+  await page.keyboard.press('Shift+Tab');
+  await expect(scheduleOnce).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(reviewButton).toBeFocused();
+
+  await page.setViewportSize({ width: 1120, height: 620 });
+  await expect(saveActions).toHaveText(['Review and pre-approve', 'Schedule once']);
+  await expect(reviewButton).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(scheduleOnce).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(reviewButton).toBeFocused();
+  await page.keyboard.press('Enter');
   const review = page.locator('[data-recued-preapproval-route]');
   await expect(review.getByRole('button', { name: 'Say yes and schedule it' })).toBeEnabled();
   await expect(dialog).toHaveCount(0);

@@ -1,9 +1,9 @@
-/** Owner-uploaded contacts are manual contributions. Preview and apply both parse
- * the original bytes; clients select dates, never supply replacement identities. */
+/** Owner-uploaded contacts are manual contributions. The server resolves
+ * identities from the file and verifies the owner's selected updates. */
 import { createHash } from 'node:crypto';
 import {
-  CONTACT_SOURCE_ID_MANUAL, canonicalizeEmail, normalizeAliasPattern,
-  type AssetRule, type ContactImportFileChange, type ContactImportFilePlan,
+  CONTACT_SOURCE_ID_MANUAL, RpcError, canonicalizeEmail, normalizeAliasPattern,
+  type AssetRule, type ContactImportFileApplyChanges, type ContactImportFileChange, type ContactImportFilePlan,
   type ContactImportOccasion, type ContactImportOccasionSelection,
   type ContactRecord, type MailingAddress, type Occasion,
 } from '@recued/contracts';
@@ -57,28 +57,52 @@ const describe = (v: unknown): string => {
   if (v == null) return '';
   if (typeof v === 'string') return v;
   const a = v as MailingAddress;
-  return [a.address1, a.city, a.zip, a.country].filter(Boolean).join(', ');
-};
-const changesFor = (store: ContactStore, contact: ContactRecord, entry: ParsedContactEntry): ContactImportFileChange['fields'] => {
-  const fields: { field: string; from: string; to: string }[] = [];
-  if (entry.email && isMentionOnlyEmail(contact.email)) fields.push({ field: 'email', from: '', to: entry.email });
-  for (const f of FIELD_READERS) {
-    const next = f.from(entry);
-    if (next == null || next === '' || sameValue(f.read(contact), next)) continue;
-    fields.push({ field: f.field, from: describe(f.read(contact)), to: describe(next) });
-  }
-  const aliases = contact.contact_id ? store.listResolvedContactAliases(contact.contact_id) : [];
-  for (const [kind, values, field] of [
-    ['email_alias', emailsOf(entry), 'additional emails'], ['phone_alias', phonesOf(entry), 'additional phones'],
-  ] as const) {
-    const known = new Set(aliases.filter(a => a.kind === kind).map(a => a.alias_pattern_normalized));
-    known.add(kind === 'email_alias' ? canonicalizeEmail(contact.email) : normalizeAliasPattern(contact.phone ?? ''));
-    const missing = values.filter(v => !known.has(kind === 'email_alias' ? canonicalizeEmail(v) : normalizeAliasPattern(v)));
-    if (missing.length) fields.push({ field, from: '', to: missing.join(', ') });
-  }
-  return fields;
+  return [a.address1, a.address2, a.city, a.state, a.zip, a.country].filter(Boolean).join(', ');
 };
 const hash = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const contactIdentity = (contact: ContactRecord) => [contact.contact_id, contact.email, contact.created_at];
+
+const contactUpdate = (store: ContactStore, contact: ContactRecord, entry: ParsedContactEntry) => {
+  const fields: Array<ContactImportFileChange['fields'][number]> = [];
+  const priorValues: unknown[] = [];
+  const patch: ParsedContactEntry = { line: entry.line };
+  if (entry.email && isMentionOnlyEmail(contact.email)) {
+    fields.push({ field: 'email', from: '', to: entry.email });
+    patch.email = entry.email;
+  }
+  for (const f of FIELD_READERS) {
+    const next = f.from(entry);
+    const prior = f.read(contact);
+    if (next == null || next === '' || sameValue(prior, next)) continue;
+    fields.push({ field: f.field, from: describe(prior), to: describe(next) });
+    priorValues.push(prior);
+    Object.assign(patch, { [f.field]: next });
+  }
+  const aliases = contact.contact_id ? store.listResolvedContactAliases(contact.contact_id) : [];
+  for (const [kind, values, field, key, normalize, primary] of [
+    ['email_alias', emailsOf(entry), 'additional emails', 'emails', canonicalizeEmail, contact.email],
+    ['phone_alias', phonesOf(entry), 'additional phones', 'phones', normalizeAliasPattern, contact.phone ?? ''],
+  ] as const) {
+    const known = new Set(aliases.filter(a => a.kind === kind).map(a => a.alias_pattern_normalized));
+    known.add(normalize(primary));
+    const missing = values.filter(value => !known.has(normalize(value)));
+    if (missing.length) {
+      fields.push({ field, from: '', to: missing.join(', ') });
+      patch[key] = missing;
+    }
+  }
+  if (patch.phone && !patch.phones?.includes(patch.phone)) patch.phones = [patch.phone, ...(patch.phones ?? [])];
+  if (!fields.length) return;
+  const members = contact.contact_id ? [...store.resolvedContactIds(contact.contact_id)].sort() : [];
+  const name = contact.name ?? contact.email;
+  const revision = hash([entry, contactIdentity(contact), name, members, fields, priorValues, patch]);
+  return { review: { email: contact.email, name, line: entry.line, fields, revision }, patch };
+};
+
+const resolveImportRows = (store: ContactStore, entries: readonly ParsedContactEntry[]) =>
+  entries.map(entry => ({ entry, ...resolveIdentity(store, entry) }));
+const importRevision = (text: string, rows: ReturnType<typeof resolveImportRows>): string =>
+  hash([text, rows.map(row => [row.entry.line, row.contact ? contactIdentity(row.contact) : null, row.ambiguous])]);
 const dateKey = (entry: ParsedContactEntry, date: { label: string; date: string }): string => hash([entry.line, date.label, date.date]);
 const occasionId = (contactId: string, label: string): string => `contact-import-${hash([contactId, normalizeAliasPattern(label)])}`;
 const importedOccasion = (deps: ContactImportFileDeps, contactId: string, label: string): { occasion: Occasion | null; conflict: boolean } => {
@@ -113,18 +137,18 @@ export const planContactFileImport = (deps: ContactImportFileDeps, text: string)
   const parsed = parseContactFile(text); const errors = [...parsed.errors];
   const changes: ContactImportFileChange[] = []; const occasions: ContactImportOccasion[] = [];
   let adds = 0; let unchanged = 0; let additional_emails = 0; let additional_phones = 0;
-  for (const entry of parsed.entries) {
-    const { contact, ambiguous } = resolveIdentity(deps.store, entry);
+  const rows = resolveImportRows(deps.store, parsed.entries);
+  for (const { entry, contact, ambiguous } of rows) {
     if (ambiguous) { errors.push(`line ${entry.line}: identifiers match more than one contact — resolve the duplicate first`); continue; }
     additional_emails += Math.max(0, emailsOf(entry).length - 1);
     additional_phones += Math.max(0, phonesOf(entry).length - 1);
     occasions.push(...datesFor(deps, entry, contact));
     if (!contact) { adds++; continue; }
-    const fields = changesFor(deps.store, contact, entry);
-    if (!fields.length) unchanged++;
-    else changes.push({ email: contact.email, name: contact.name ?? contact.email, line: entry.line, fields });
+    const update = contactUpdate(deps.store, contact, entry);
+    if (update) changes.push(update.review);
+    else unchanged++;
   }
-  return { format: parsed.format, adds, unchanged, changes, errors,
+  return { format: parsed.format, review_revision: importRevision(text, rows), adds, unchanged, changes, errors,
     ...(additional_emails ? { additional_emails } : {}), ...(additional_phones ? { additional_phones } : {}),
     ...(occasions.length ? { occasions } : {}), ...(parsed.date_notes.length ? { date_notes: parsed.date_notes } : {}) };
 };
@@ -134,11 +158,50 @@ const reminder = (title: string, days: ContactImportOccasionSelection['reminder_
   schedule: { before: days ? [{ amount: days, unit: 'days' }] : [], on_day: true },
 });
 
-export const applyContactFileImport = (
-  deps: ContactImportFileDeps, text: string, apply_changes: boolean, selections?: ReadonlyArray<ContactImportOccasionSelection>,
+const revisionPattern = /^[a-f0-9]{64}$/u;
+const changedReview = (line?: number) => new RpcError('resource_changed', line === undefined
+  ? 'The file or its contact matches changed. Review the import again.'
+  : `The contact update on line ${line} changed. Review that update again.`, 409);
+
+const reviewedUpdates = (
+  store: ContactStore, text: string, entries: readonly ParsedContactEntry[], choice: Exclude<ContactImportFileApplyChanges, boolean>,
+) => {
+  if (!choice || typeof choice.review_revision !== 'string' || !revisionPattern.test(choice.review_revision)
+    || !Array.isArray(choice.selected)
+    || choice.selected.length > entries.length) {
+    throw new RpcError('bad_request', 'Choose the contact updates from the import preview.', 400);
+  }
+  const rows = resolveImportRows(store, entries);
+  if (choice.review_revision !== importRevision(text, rows)) throw changedReview();
+  const byLine = new Map(rows.map(row => [row.entry.line, row]));
+  const selected = new Map<number, { revision: string; identity: string }>();
+  for (const candidate of choice.selected) {
+    if (!candidate || !Number.isSafeInteger(candidate.line) || selected.has(candidate.line)
+      || typeof candidate.revision !== 'string' || !revisionPattern.test(candidate.revision)) {
+      throw new RpcError('bad_request', 'Choose each contact update at most once.', 400);
+    }
+    const row = byLine.get(candidate.line);
+    if (!row?.contact || contactUpdate(store, row.contact, row.entry)?.review.revision !== candidate.revision) {
+      throw changedReview(candidate.line);
+    }
+    selected.set(candidate.line, { revision: candidate.revision, identity: hash(contactIdentity(row.contact)) });
+  }
+  return { selected, adds: new Set(rows.filter(row => !row.contact && !row.ambiguous).map(row => row.entry.line)) };
+};
+
+const notifyImport = (notifications: Array<() => void>): void => {
+  for (const notify of notifications) {
+    try { notify(); } catch { /* Notifications cannot undo an already committed import. */ }
+  }
+};
+
+const applyFile = (
+  deps: ContactImportFileDeps, text: string, apply_changes: ContactImportFileApplyChanges,
+  selections?: ReadonlyArray<ContactImportOccasionSelection>, afterBatchCommit?: Array<() => void>,
 ): { added: number; changed: number; skipped: number; failures: string[]; occasions_saved?: number } => {
   const now = deps.now?.() ?? Date.now(); const parsed = parseContactFile(text);
-  if (typeof apply_changes !== 'boolean') throw new Error('Choose whether to apply contact changes');
+  const reviewed = typeof apply_changes === 'boolean' ? undefined : reviewedUpdates(deps.store, text, parsed.entries, apply_changes);
+  const run = deps.transaction ?? (<T>(work: () => T): T => work());
   const selected = new Map<string, ContactImportOccasionSelection>();
   if (selections !== undefined) {
     if (!Array.isArray(selections) || selections.length > 10000) throw new Error('Invalid occasion selection');
@@ -155,16 +218,25 @@ export const applyContactFileImport = (
     }
   }
   let added = 0; let changed = 0; let skipped = 0; let occasions_saved = 0; const failures: string[] = [];
-  for (const entry of parsed.entries) {
-    const { contact, ambiguous } = resolveIdentity(deps.store, entry);
-    if (ambiguous) { skipped++; failures.push(`line ${entry.line}: identifiers match more than one contact`); continue; }
+  for (const inputEntry of parsed.entries) {
+    const { contact, ambiguous } = resolveIdentity(deps.store, inputEntry);
+    const expected = reviewed?.selected.get(inputEntry.line);
+    const update = contact && (expected !== undefined || apply_changes === true)
+      ? contactUpdate(deps.store, contact, inputEntry) : undefined;
+    // Earlier rows can change the match or values of a later row in this file.
+    // Abort the selective apply so a conflict cannot leave a partial decision.
+    if (expected && update?.review.revision !== expected.revision
+      && (update || !contact || hash(contactIdentity(contact)) !== expected.identity))
+      throw new RpcError('conflict', `Line ${inputEntry.line} conflicts with another row in this import. Review which update to use.`, 409);
+    if (ambiguous) { skipped++; failures.push(`line ${inputEntry.line}: identifiers match more than one contact`); continue; }
     const isNew = !contact;
-    const writeContact = isNew || apply_changes;
-    const dates = (entry.dates ?? []).filter(date => selected.has(dateKey(entry, date)));
+    const writeContact = reviewed ? expected !== undefined || (isNew && reviewed.adds.has(inputEntry.line))
+      : isNew || apply_changes === true;
+    const dates = (inputEntry.dates ?? []).filter(date => selected.has(dateKey(inputEntry, date)));
     if (!writeContact && !dates.length) { skipped++; continue; }
+    const entry = expected && update ? update.patch : inputEntry;
     try {
-      const run = deps.transaction ?? (<T>(work: () => T): T => work());
-      const didChange = contact ? changesFor(deps.store, contact, entry).length > 0 : true;
+      const didChange = isNew || update !== undefined;
       const afterCommit: Array<() => void> = [];
       const writeOptions = { deferNotifications: (notify: () => void) => { afterCommit.push(notify); } };
       run(() => {
@@ -210,7 +282,7 @@ export const applyContactFileImport = (
           if (resolved.conflict) throw new Error(MERGED_DATES);
           const old = resolved.occasion; const id = old?.id ?? occasionId(contact_id, date.label);
           if (selection.expected_version !== (old ? hash(old) : undefined)) throw new Error('An occasion changed since this review. Preview the file again.');
-          const title = old?.title ?? `${saved?.name ?? entry.name ?? entry.email ?? 'Contact'} · ${date.label}`.slice(0, 500);
+          const title = old?.title ?? `${saved?.name ?? inputEntry.name ?? inputEntry.email ?? 'Contact'} · ${date.label}`.slice(0, 500);
           // Keep owner-edited titles, people, mute settings and rules. A selected
           // date authorizes only the reviewed date/recurrence update.
           const { source_next_on: _previousDate, ...base } = old ?? {};
@@ -220,12 +292,23 @@ export const applyContactFileImport = (
             rules: old?.rules ?? [reminder(title, selection.reminder_days)] }, now);
         }
       });
-      for (const notify of afterCommit) {
-        try { notify(); } catch { /* Notifications cannot undo an already committed import. */ }
-      }
+      if (afterBatchCommit) afterBatchCommit.push(...afterCommit);
+      else notifyImport(afterCommit);
       if (!writeContact || !didChange) skipped++; else if (isNew) added++; else changed++;
       occasions_saved += dates.length;
     } catch (err) { failures.push(`line ${entry.line}: ${err instanceof Error ? err.message : String(err)}`); }
   }
   return { added, changed, skipped, failures, ...(selections !== undefined ? { occasions_saved } : {}) };
+};
+
+export const applyContactFileImport = (
+  deps: ContactImportFileDeps, text: string, apply_changes: ContactImportFileApplyChanges,
+  selections?: ReadonlyArray<ContactImportOccasionSelection>,
+) => {
+  if (typeof apply_changes === 'boolean') return applyFile(deps, text, apply_changes, selections);
+  const afterCommit: Array<() => void> = [];
+  const run = deps.transaction ?? (<T>(work: () => T): T => work());
+  const result = run(() => applyFile(deps, text, apply_changes, selections, afterCommit));
+  notifyImport(afterCommit);
+  return result;
 };

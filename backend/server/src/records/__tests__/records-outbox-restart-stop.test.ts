@@ -22,6 +22,7 @@ import type { BackgroundServiceRegistry } from '../../composition/bin/wire-backg
 import { deriveRecordsSubscriberBindings } from '../subscribers.js';
 import { createRecordsStore, type RecordsStore } from '../store.js';
 import { STOP_GRACE_MS } from '../../lifecycle/settle-within.js';
+import { stampExecuteResponseAuditRun, type ExecuteResponse } from '../../types.js';
 
 const run = vi.hoisted(() => ({
   impl: async (..._args: unknown[]): Promise<unknown> => ({ success: true, errors: [] }),
@@ -86,18 +87,10 @@ describe('records outbox during a restart drain', () => {
   let store: RecordsStore;
   let stops: Array<() => Promise<void> | void>;
 
-  beforeEach(async () => {
-    run.impl = async () => ({ success: true, errors: [] });
-    run.calls = 0;
-    stops = [];
-    db = new Database(':memory:');
-    db.pragma('foreign_keys = ON');
-    store = createRecordsStore(db, { now: (() => { let time = 1_000; return () => time++; })() });
-    const subscribers = deriveRecordsSubscriberBindings(OWNER, [{
-      recipe: watcher,
-      publisher_id: OWNER.publisher,
-      recipe_digest: await canonicalHash(watcher),
-    }], GRANT);
+  const installWatchers = async (recipes: readonly RecipeDefinition[]) => {
+    const subscribers = deriveRecordsSubscriberBindings(OWNER, await Promise.all(recipes.map(async recipe => ({
+      recipe, publisher_id: OWNER.publisher, recipe_digest: await canonicalHash(recipe),
+    }))), GRANT);
     store.installNamespace({
       owner: OWNER,
       version: 1,
@@ -108,7 +101,18 @@ describe('records outbox during a restart drain', () => {
       bindings: { create },
       subscriber_digest: subscribers.digest,
       subscribers: subscribers.bindings,
+      expected_state_generation: store.getNamespace(OWNER)?.state_generation,
     });
+  };
+
+  beforeEach(async () => {
+    run.impl = async () => ({ success: true, errors: [] });
+    run.calls = 0;
+    stops = [];
+    db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    store = createRecordsStore(db, { now: (() => { let time = 1_000; return () => time++; })() });
+    await installWatchers([watcher]);
   });
 
   afterEach(async () => {
@@ -117,18 +121,17 @@ describe('records outbox during a restart drain', () => {
   });
 
   const compose = async (extra: { isStopping?: () => boolean; isDraining?: () => boolean;
-    isServerPaused?: () => boolean; beforeGrantRead?: () => void } = {}) => {
+    isServerPaused?: () => boolean; beforeGrantRead?: () => void; recipes?: readonly RecipeDefinition[] } = {}) => {
     const packSlug = await recordsCatalogSlug(OWNER);
+    const recipes = new Map((extra.recipes ?? [watcher]).map(recipe => [recipe.recipe_id, recipe]));
     composeRecordsOutbox({
       recordsStore: store,
       recipeStore: {
-        getStored: () => ({
-          recipe_id: watcher.recipe_id,
-          publisher_id: OWNER.publisher,
-          recipe_json: JSON.stringify(watcher),
-          pack_slug: packSlug,
-        }),
-        get: () => watcher,
+        getStored: (recipe_id: string) => {
+          const recipe = recipes.get(recipe_id);
+          return recipe ? { recipe_id, publisher_id: OWNER.publisher, recipe_json: JSON.stringify(recipe), pack_slug: packSlug } : null;
+        },
+        get: (recipe_id: string) => recipes.get(recipe_id) ?? null,
       } as never,
       contractStore: {
         scan: () => {
@@ -154,6 +157,43 @@ describe('records outbox during a restart drain', () => {
   const job = (id: string): void => {
     store.execute({ binding: create, args: { id, values: { title: id } }, principal: 'owner' });
   };
+
+  it('records the exact successful and failed run IDs and an unlinked trigger skip for one Records change', async () => {
+    const skipped = { ...watcher, recipe_id: 'skip-job' };
+    const retried = { ...watcher, recipe_id: 'retry-job' };
+    const recipes = [watcher, skipped, retried];
+    await installWatchers(recipes);
+    let fail = true;
+    run.impl = async (_deps, raw) => {
+      const { recipe_id } = raw as { recipe_id: string };
+      const failed = recipe_id === retried.recipe_id && fail;
+      const response: ExecuteResponse = { recipe_id, recipe_hash: 'fixture', success: !failed,
+        output: { render: [], sidebar: [] }, steps: [], errors: failed ? [{ message: 'Temporary failure' }] : [], duration_ms: 1 };
+      if (recipe_id === skipped.recipe_id) return { ...response, trigger_skipped: true };
+      return stampExecuteResponseAuditRun(response, recipe_id === watcher.recipe_id ? 'run-original'
+        : failed ? 'run-failed' : 'run-retry');
+    };
+    job('a');
+    await compose({ recipes });
+    const outcomes = () => store.listChanges({ owner: OWNER }).changes[0]?.triggered_runs;
+    const firstPass = [
+      { recipe_id: watcher.recipe_id, status: 'delivered', last_attempt: { outcome: 'succeeded', run_id: 'run-original' } },
+      { recipe_id: skipped.recipe_id, status: 'delivered', last_attempt: { outcome: 'skipped' } },
+      { recipe_id: retried.recipe_id, status: 'pending', last_attempt: { outcome: 'failed', run_id: 'run-failed' } },
+    ];
+    await vi.waitFor(() => expect(outcomes()).toEqual(expect.arrayContaining(firstPass)));
+    expect(outcomes()).toHaveLength(3);
+    expect(store.getOutboxOverview(OWNER).events[0]?.deliveries).toEqual(expect.arrayContaining(firstPass.map(watcher =>
+      expect.objectContaining(watcher))));
+    await Promise.all(stops.splice(0).map(stop => stop()));
+    fail = false;
+    await compose({ recipes });
+    await vi.waitFor(() => expect(outcomes()).toEqual(expect.arrayContaining([
+      ...firstPass.slice(0, 2),
+      { recipe_id: retried.recipe_id, status: 'delivered', last_attempt: { outcome: 'succeeded', run_id: 'run-retry' } },
+    ])));
+    expect(run.calls).toBe(4);
+  });
 
   it('does not execute a queued watcher orphaned during the production grant lookup', async () => {
     job('a');

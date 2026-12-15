@@ -28,6 +28,7 @@ import {
   INTAKE_FORM_INSTRUCTIONS_MAX,
   INTAKE_FORM_RATE_LIMIT_PER_IP_MAX,
   INTAKE_FORM_RATE_LIMIT_PER_IP_MIN,
+  INTAKE_FORM_REQUESTED_ITEMS_MAX,
   INTAKE_FORM_SUBMISSION_PROCESSING_OUTCOMES,
   INTAKE_FORM_SUBMISSION_PROCESSING_OUTCOME_SET,
   INTAKE_FORM_SUBMIT_BUTTON_LABEL_MAX,
@@ -43,6 +44,7 @@ import {
   RECEPTION_RPC_ERROR_CODE_SET,
   validateIntakeFormConfig,
   validateIntakeFormSubmission,
+  evaluateFormFieldContract,
   type IntakeFormConfig,
   type IntakeFormSubmissionInput,
 } from '../index.js';
@@ -86,6 +88,89 @@ const goodConfig: IntakeFormConfig = {
 describe('D-149 P6 § A.5.3 — validateIntakeFormConfig', () => {
   it('accepts a minimal valid config', () => {
     expect(validateIntakeFormConfig(goodConfig)).toEqual([]);
+  });
+
+  it('requires and admits questions only for the selected request type', () => {
+    const config: IntakeFormConfig = { ...goodConfig, form_definition: {
+      ...goodConfig.form_definition,
+      request_type_field: 'service_interest',
+      fields: goodConfig.form_definition.fields.map(field => field.name === 'details'
+        ? { ...field, show_for_request_type: 'implementation' } : field),
+    } };
+    expect(validateIntakeFormConfig(config)).toEqual([]);
+    const submission = { visitor_email: 'visitor@example.test', fields: { your_name: 'Morgan', service_interest: 'training' } };
+    expect(validateIntakeFormSubmission(submission, config)).toEqual([]);
+    const active = { ...submission, fields: { ...submission.fields, service_interest: 'implementation' } };
+    expect(validateIntakeFormSubmission(active, config)).toMatchObject([{ code: 'field_required_missing' }]);
+    expect(validateIntakeFormSubmission({ ...active, fields: { ...active.fields, details: 'Install the service' } }, config)).toEqual([]);
+    expect(validateIntakeFormSubmission({ ...submission, fields: { ...submission.fields, details: 'Old answer' } }, config))
+      .toMatchObject([{ code: 'field_unknown' }]);
+    expect(evaluateFormFieldContract([{ name: 'details', type: 'textarea', required: true }], config.form_definition)
+      .blocking).toMatchObject([{ code: 'field_optional_in_form', field_name: 'details' }]);
+
+    const unknownChoice = { ...config, form_definition: { ...config.form_definition,
+      fields: config.form_definition.fields.map(field => field.name === 'details'
+        ? { ...field, show_for_request_type: 'removed-option' } : field),
+    } };
+    expect(validateIntakeFormConfig(unknownChoice)).toMatchObject([{ code: 'follow_up_choice_invalid' }]);
+  });
+
+  it('requires distinct routes to existing request choices', () => {
+    const config: IntakeFormConfig = {
+      ...goodConfig,
+      form_definition: { ...goodConfig.form_definition, request_type_field: 'service_interest' },
+      submission_processing_rule: {
+        ...goodConfig.submission_processing_rule,
+        request_type_targets: [
+          { request_type: 'training', target_kind: 'form_response' },
+          { request_type: 'training', target_kind: 'note' },
+          { request_type: 'removed', target_kind: 'task' },
+        ],
+      },
+    };
+    expect(validateIntakeFormConfig(config)).toMatchObject([
+      { code: 'request_type_target_invalid' }, { code: 'request_type_target_invalid' },
+    ]);
+  });
+
+  it('checks the questions and mappings used by each destination independently', () => {
+    const config: IntakeFormConfig = {
+      ...goodConfig,
+      form_definition: {
+        ...goodConfig.form_definition,
+        request_type_field: 'service_interest',
+        fields: [
+          ...goodConfig.form_definition.fields.map(field =>
+            field.name === 'details' ? { ...field, show_for_request_type: 'training' } : field),
+          { name: 'visit_day', type: 'date', label: 'Visit day', required: true, show_for_request_type: 'consulting' },
+        ],
+      },
+      submission_processing_rule: {
+        target_kind: 'form_response',
+        request_type_targets: [{ request_type: 'consulting', target_kind: 'calendar' }],
+        calendar_mapping: { start_field: 'visit_day', default_duration_minutes: 1440 },
+        fields_to_include_in_target: ['your_name', 'company', 'service_interest'],
+        fields_to_attach_as_metadata: [],
+      },
+    };
+    expect(validateIntakeFormConfig(config)).toEqual([]);
+    const withAnotherCalendarRoute = {
+      ...config,
+      submission_processing_rule: {
+        ...config.submission_processing_rule,
+        request_type_targets: [...config.submission_processing_rule.request_type_targets!,
+          { request_type: 'other', target_kind: 'calendar' }],
+      },
+    };
+    expect(validateIntakeFormConfig(withAnotherCalendarRoute)).toMatchObject([{ code: 'follow_up_choice_invalid' }]);
+    const withTaskRoute = {
+      ...config,
+      submission_processing_rule: {
+        ...config.submission_processing_rule,
+        request_type_targets: [{ request_type: 'consulting', target_kind: 'task' }],
+      },
+    };
+    expect(validateIntakeFormConfig(withTaskRoute)).toMatchObject([{ code: 'field_not_placed', detail: expect.stringContaining("'visit_day'") }]);
   });
 
   it('rejects non-object input', () => {
@@ -822,6 +907,34 @@ describe('D-149 P6 § A.5.3 — validateIntakeFormSubmission', () => {
       },
     };
     expect(validateIntakeFormSubmission(input, goodConfig)).toEqual([]);
+  });
+
+  it('validates optional item rows as descriptions with positive whole quantities', () => {
+    const config: IntakeFormConfig = {
+      ...goodConfig,
+      form_definition: {
+        ...goodConfig.form_definition,
+        fields: [
+          ...goodConfig.form_definition.fields,
+          { name: 'items', type: 'requested_items', label: 'Requested items', required: false },
+        ],
+      },
+    };
+    const submission = {
+      visitor_email: 'visitor@example.com',
+      fields: { your_name: 'Visitor', service_interest: 'consulting', details: 'Please quote these.' },
+    };
+    const validate = (items: IntakeFormSubmissionInput['fields'][string]) =>
+      validateIntakeFormSubmission({ ...submission, fields: { ...submission.fields, items } }, config);
+    const item = { description: 'Sign', quantity: 3 };
+    expect(validate([])).toEqual([]);
+    expect(validate([item])).toEqual([]);
+    expect(validate(Array.from({ length: INTAKE_FORM_REQUESTED_ITEMS_MAX + 1 }, () => item)))
+      .toMatchObject([{ code: 'field_array_too_many' }]);
+    for (const invalid of [{ ...item, description: ' ' }, { ...item, quantity: 0 }, { ...item, quantity: 1.5 }]) {
+      expect(validate([item, invalid])).toMatchObject([{ code: 'field_value_invalid', detail: expect.stringContaining('Item 2') }]);
+    }
+    expect(validate(['Sign'])).toMatchObject([{ code: 'field_value_invalid' }]);
   });
 
   it('rejects missing required field', () => {

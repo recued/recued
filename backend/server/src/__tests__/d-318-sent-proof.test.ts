@@ -384,6 +384,16 @@ describe('D-318 step 2 — proof (a), the owner’s Sent record', () => {
     expect(h.admit).not.toHaveBeenCalled();
   });
 
+  it('D-413 ruling 5 — takes a request its provider received after the chat mailbox\'s first sync began, while it runs', async () => {
+    const h = harness({ lookup: async () => sent() });
+    land(h, request(), stored({ backfill_complete: false, received_during_first_read: true }));
+    expect(h.proof.get(CHAT, ID)).toMatchObject({ state: 'pending' });
+    // Mail from before it began is still the sync's: never a request.
+    const before = harness({ lookup: async () => sent() });
+    land(before, request(), stored({ backfill_complete: false }));
+    expect(before.proof.get(CHAT, ID)).toBeNull();
+  });
+
   it('records nothing that cannot be a request', async () => {
     const h = harness({ lookup: async () => sent() });
     const cases: Array<[string, Partial<CanonicalMessage>, Partial<MailStoredContext>]> = [

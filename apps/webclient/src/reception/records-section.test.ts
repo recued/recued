@@ -28,6 +28,7 @@ import {
   formResponseFields,
   type ReceptionFormResponseLensMount,
 } from './form-response-lens.js';
+import { renderFormResponseValue } from './form-response-values.js';
 
 const NOW = 1_700_000_000_000;
 
@@ -353,5 +354,13 @@ describe('formResponseFields — the ported projection', () => {
       response({ definition_snapshot: { fields: 'not-an-array' } } as Partial<FormResponse>),
     );
     expect(fields.map((f) => f.name).sort()).toEqual(['full_name', 'stray_extra', 'topic']);
+  });
+
+  it('renders requested quantities and escaped descriptions in submitted order', () => {
+    const [field] = formResponseFields(response({
+      definition_snapshot: { fields: [{ name: 'items', label: 'Requested items', type: 'requested_items' }] },
+      values: { items: [{ description: 'Sign', quantity: 3 }, { description: '<Labels>', quantity: 20 }] },
+    }));
+    expect(renderFormResponseValue(field!)).toBe('<ol><li>3 × Sign</li><li>20 × &lt;Labels&gt;</li></ol>');
   });
 });

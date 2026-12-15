@@ -584,6 +584,10 @@ const resolvePath = (root: Record<string, unknown>, path: string): unknown => {
   return cursor;
 };
 
+export type TriggerDispatchRejection =
+  | { reason: 'changed_fields'; fields: readonly string[] }
+  | { reason: 'payload_filter'; field: string };
+
 /** Evaluate a row's dispatch filter against the event payload view
  *  (`TriggerEventPayload` shape: `record_id` / `platform` / `slug` /
  *  `entity_type` always present; `prev` / `record` / `changed_fields`
@@ -615,10 +619,10 @@ const resolvePath = (root: Record<string, unknown>, path: string): unknown => {
  *  `fields`) means a change of what the thing SAYS, so a carrier's daily
  *  "still in transit" wakes only the recipe that asked for every email.
  *  ⚠ The dispatcher calls this for every fact event, filter or not. */
-export const matchesTriggerDispatchFilter = (
+export const triggerDispatchRejection = (
   row: TriggerDispatchFilter,
   payload: Record<string, unknown>,
-): boolean => {
+): TriggerDispatchRejection | null => {
   const strict = payload.platform === MAIL_FACT_EVENT_PLATFORM;
   if (strict) {
     // An UPDATE whose only change is the time. A creation always counts: it
@@ -626,29 +630,36 @@ export const matchesTriggerDispatchFilter = (
     const changed = payload.changed_fields;
     const timeOnly = payload.prev !== undefined
       && Array.isArray(changed) && changed.length === 1 && changed[0] === MAIL_FACT_LAST_EMAIL_AT;
-    if (timeOnly && !(row.fields ?? []).includes(MAIL_FACT_LAST_EMAIL_AT)) return false;
+    if (timeOnly && !(row.fields ?? []).includes(MAIL_FACT_LAST_EMAIL_AT)) {
+      return { reason: 'changed_fields', fields: row.fields ?? [] };
+    }
   }
   if (row.fields !== undefined && row.fields.length > 0) {
     const changed = payload.changed_fields;
     if (Array.isArray(changed)) {
       const changedSet = new Set(changed.filter((c): c is string => typeof c === 'string'));
-      if (!row.fields.some((f) => changedSet.has(f))) return false;
+      if (!row.fields.some((f) => changedSet.has(f))) return { reason: 'changed_fields', fields: row.fields };
     } else if (strict) {
-      return false;
+      return { reason: 'changed_fields', fields: row.fields };
     }
   }
   if (row.filter !== undefined) {
     for (const [path, expected] of Object.entries(row.filter)) {
       const actual = resolvePath(payload, path);
       if (actual === undefined) {
-        if (strict) return false;
+        if (strict) return { reason: 'payload_filter', field: path };
         continue;
       }
-      if (actual !== expected) return false;
+      if (actual !== expected) return { reason: 'payload_filter', field: path };
     }
   }
-  return true;
+  return null;
 };
+
+export const matchesTriggerDispatchFilter = (
+  row: TriggerDispatchFilter,
+  payload: Record<string, unknown>,
+): boolean => triggerDispatchRejection(row, payload) === null;
 
 const isScalar = (v: unknown): v is string | number | boolean =>
   typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';

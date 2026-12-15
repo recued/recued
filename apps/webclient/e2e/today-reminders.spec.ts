@@ -119,6 +119,7 @@ test('rechecks a reminder that rang, protects a task draft, and serializes a mov
     second = f.seedReminder({ text: 'Another reminder', at: NOW + 120_000 });
   });
   try {
+    await page.getByRole('button', { name: 'Due date for Plan launch <img src=x>', exact: true }).click();
     await page.getByRole('button', { name: 'Reschedule Plan launch <img src=x>', exact: true }).click();
     await page.getByLabel('New due date and time', { exact: true }).fill('2026-11-04T09:30');
     const input = await page.getByLabel('New due date and time', { exact: true }).elementHandle();

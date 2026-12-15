@@ -13,7 +13,12 @@ const boot = async (page: Page) => {
   await expect(selection(page)).toBeVisible();
   await expect(selection(page).getByRole('button', { name: 'Select shown', exact: true })).toBeEnabled();
 };
+const linkSelected = (page: Page) => selection(page).getByRole('button', { name: 'Link selected', exact: true });
+const filters = (page: Page) => page.getByRole('button', { name: 'Note filters', exact: true });
 const choose = async (page: Page, kind: 'project' | 'contact') => {
+  if (await linkSelected(page).getAttribute('aria-expanded') === 'false') await linkSelected(page).press('Enter');
+  const type = selection(page).getByRole('button', { name: kind === 'project' ? 'Project' : 'Contact', exact: true });
+  if (await type.getAttribute('aria-pressed') === 'false') await type.press('Enter');
   const input = selection(page).getByRole('combobox', { name: kind === 'project' ? 'Project for selected notes' : 'Contact for selected notes', exact: true });
   await input.fill(kind === 'project' ? 'Target' : 'Riley');
   await selection(page).getByRole('option', { name: kind === 'project' ? /Target <img src=x> project/ : /Riley <img src=x>/ }).click();
@@ -45,8 +50,16 @@ test('selects only loaded filtered notes, preserves selection on Load more, and 
     await query(page).fill('Capture'); await expect(selection(page).getByRole('status')).toHaveText('0 notes selected');
     await selection(page).getByRole('button', { name: 'Select shown', exact: true }).press('Enter');
     await expect(selection(page).getByRole('status')).toHaveText('2 notes selected');
-    await page.getByRole('combobox', { name: 'Data sphere', exact: true }).selectOption('professional');
+    await filters(page).click();
+    const sphere = page.getByRole('combobox', { name: 'Data sphere', exact: true });
+    await sphere.selectOption('professional');
     await expect(selection(page).getByRole('status')).toHaveText('0 notes selected');
+    await expect(sphere).toBeFocused();
+    await sphere.press('Escape');
+    await expect(filters(page)).toBeFocused();
+    await expect(filters(page)).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.locator('.work-entity-note-active-filters')).toHaveText('Work');
+    await filters(page).press('Enter');
     await page.getByRole('combobox', { name: 'Data sphere', exact: true }).selectOption('all');
     await selection(page).getByRole('button', { name: 'Select shown', exact: true }).click();
     await page.locator('[data-action="select-source"]').selectOption('readonly.note');
@@ -58,6 +71,13 @@ test('reviews adding project links on a phone and preserves exact note content a
   await page.setViewportSize({ width: 390, height: 844 }); const f = await installNoteBulkFixture(page), original = f.read('a');
   try {
     await boot(page); await query(page).fill('Capture'); await selection(page).getByRole('button', { name: 'Select shown', exact: true }).click();
+    const picker = selection(page).getByRole('combobox', { name: 'Project for selected notes', exact: true });
+    await expect(picker).toBeHidden();
+    await linkSelected(page).press('Enter');
+    await expect(picker).toBeVisible();
+    await selection(page).getByRole('button', { name: 'Project', exact: true }).press('Escape');
+    await expect(linkSelected(page)).toBeFocused();
+    await expect(picker).toBeHidden();
     await preview(page, 'project'); await expect(review(page)).toContainText('2 will change'); await expect(review(page).locator('img')).toHaveCount(0);
     expect(f.writes).toEqual([]); expect(f.read('a')).toEqual(original);
     await page.screenshot({ path: testInfo.outputPath('note-link-review-phone.png'), fullPage: true });
@@ -99,6 +119,7 @@ test('retains partial failures and reconciles lost replies without repeating suc
   const f = await installNoteBulkFixture(page);
   try {
     await boot(page); await query(page).fill('Capture'); await selection(page).getByRole('button', { name: 'Select shown', exact: true }).click();
+    await filters(page).click();
     await preview(page, 'project'); f.fail('a', 'lost'); f.fail('b', 'before'); f.hold('work_entity.upsert', 'a');
     await review(page).getByRole('button', { name: 'Apply link changes', exact: true }).press('Enter'); await expect.poll(f.waiting).toBe(true);
     await expect(results(page).getByRole('button', { name: 'Clear selection', exact: true })).toBeDisabled();

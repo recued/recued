@@ -19,6 +19,7 @@ import {
   readsOnceAsked,
   roundAccepts,
   takeRoundGather,
+  tier1GatherOpKey,
   type RoundMember,
 } from '../chat-gather.js';
 
@@ -112,6 +113,31 @@ describe('D-177 §N.15.9 — the round gathers what it repeats', () => {
     expect(deferToRound(state, member(4, SEND, n))).toBe(false);
     expect(takeRoundGather(state).map((m) => m.run_id)).toEqual(['run-1', 'run-2']);
     expect(takeRoundGather(state)).toEqual([]);
+  });
+
+  // 2026-12-02 (the owner: "go ahead with 1 and 2") — a pursuit's ending is asked alone: live, an ending and a progress
+  //   update went out on one card, "Change 2 things you own".
+  it('gathers no pursuit\'s ending with another change, nor two endings together', () => {
+    const update = (args: Record<string, unknown>) => ({ tool: 'work.update', args: { kind: 'asset', ...args } });
+    const progress = update({ id: 'p1', readings: { progress: { value: 20, unit: 'units' } } });
+    const ending = update({ id: 'p1', ended_as: 'reached' });
+    const other = update({ id: 'p2', ended_as: 'let_go' });
+    const keys = [progress, ending, other].map((c) => tier1GatherOpKey(c.tool, c.args));
+    expect(new Set(keys).size).toBe(3);
+    // Two changes that end nothing still share one card.
+    expect(tier1GatherOpKey('work.update', { kind: 'asset', id: 'p2', attributes: { where_i_am: 'Unit 7' } })).toBe(keys[0]);
+    // In a round of both: the progress update's card takes no ending after it, which waits for that card's answer; an
+    // ending first takes nothing after it.
+    for (const [firstKey, nextKey] of [[keys[0]!, keys[1]!], [keys[1]!, keys[0]!], [keys[1]!, keys[2]!]]) {
+      const state = new Map<string, unknown>();
+      beginRoundGather(state, 0, [progress, ending, other]);
+      expect(gathersInRound(state, OWNER, 'work.update', ending.args)).toBe(true);
+      const { notifier: n } = notifier();
+      expect(roundAccepts(state, 'work.update', firstKey)).toBe(true);
+      expect(deferToRound(state, { ...member(1, firstKey, n), tool_name: 'work.update', call_key: 'work.update' })).toBe(true);
+      expect(roundAccepts(state, 'work.update', nextKey)).toBe(false);
+      expect(askAfterWaiting(OWNER, state)).toBe('work.update');
+    }
   });
 
   it('a call not asked closes the round; a call of an earlier round still waiting holds it shut', () => {

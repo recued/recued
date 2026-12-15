@@ -10,19 +10,22 @@ export interface ChatQueuedTurn {
   message: string;
   created_at: number;
   duplicate_count: number;
+  read_only?: true;
   failure_reason?: 'attachment_deleted';
   /** A restorable composer message. Absent on older servers and structured/native turns. */
   withdraw_to_edit_available?: boolean;
 }
 
 /** Returned only after the original is durably withdrawn from execution.
- * Resending uses ordinary chat.send with a fresh submission ID and current settings. */
+ * Resending uses a fresh submission ID, current settings and the saved read-only choice. */
 export interface ChatWithdrawnDraft {
   session_id: string;
   turn_id: string;
   message: string;
   attachments?: import('./chat.js').ChatMessageAttachment[];
   reply_to_message_id?: string;
+  read_only?: true;
+  revision_of_plan_id?: string;
 }
 
 export interface ChatTurnQueueSnapshot {

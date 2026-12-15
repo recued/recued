@@ -374,8 +374,10 @@ describe('§ 234.4 — the ENGINE pauses on a peer-ask step', () => {
   it('carries the ref and the spec the host needs to deliver', async () => {
     const result = await runEngine(createPeerAnswerStore(new Database(':memory:')));
     expect(result.awaiting_peer?.exchange_ref).toMatch(/^[0-9a-f]{64}$/);
-    expect(result.awaiting_peer?.spec.label).toBe('review:contract');
-    expect(result.awaiting_peer?.spec.connection).toBe('peer-bob');
+    // A peer's ask, not a colleague's yes (D-410 ruling 16, part 5c): the arm that carries a conversation.
+    expect(result.awaiting_peer?.person).toBeUndefined();
+    expect(result.awaiting_peer?.spec?.label).toBe('review:contract');
+    expect(result.awaiting_peer?.spec?.connection).toBe('peer-bob');
   });
 
   it('⛔ and RUNS TO COMPLETION once the answer is recorded', async () => {
@@ -385,7 +387,7 @@ describe('§ 234.4 — the ENGINE pauses on a peer-ask step', () => {
     const answers = createPeerAnswerStore(new Database(':memory:'));
     const paused = await runEngine(answers);
     answers.record({
-      exchange_ref: paused.awaiting_peer!.exchange_ref,
+      exchange_ref: paused.awaiting_peer!.exchange_ref!,
       peer_contract_id: 'ctr_bob', answered: true, option: 'approved', at: 5,
     });
 

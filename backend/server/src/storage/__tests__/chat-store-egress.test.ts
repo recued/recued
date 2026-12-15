@@ -59,6 +59,8 @@ const egressPackets: ChatEgressPacket[] = [
     call_index: 2,
     prompt: 'third model-bound prompt with AliasContact3',
     model_id: 'local/llama-3.2',
+    provider: 'Local model service',
+    answered_model_id: 'llama-3.2-instruct',
     ts: 1300,
   },
   {

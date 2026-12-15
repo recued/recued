@@ -169,6 +169,7 @@ import type {
   ExecutionCaseOfferLifecycle,
 } from './execution-case-offer-lifecycle.js';
 import { createSituationPrefetch } from './situations/prefetch.js';
+import { isMessengerOwnerVerified } from './messenger-owner-turn.js';
 import { situationPersonName } from './situations/model-projection.js';
 import { createSituationPickSettlement } from './situations/named-people.js';
 import type { SituationAccess } from './situations/access.js';
@@ -624,8 +625,20 @@ const createPromptCacheSource = (
     }
     const mw = findEnabledMiddleware(deps.registry, PROMPT_CACHE_MIDDLEWARE_ID);
     if (mw?.prompt === undefined) return; // disabled / unregistered → no prefetch
-    await mw.prompt(ctx);
+    await mw.prompt(ctx.surface === 'chat' || isMessengerOwnerVerified(ctx.state) ? ctx : withoutLookupParts(ctx));
   },
+});
+
+/** D-412 slice 2 — a messenger turn as the prompt-cache middleware sees it: the contacts its lookup found (its `entity`
+ *  parts) are not kept, and everything else is the turn's own, its answer gate's `resolve` included (D-164 P10, D-338:
+ *  a messenger question can still be answered without a model). A messenger turn is aliased now, so what the lookup
+ *  found would reach the model; the owner ruled the lookups go only to a message from the connection's enrolled owner
+ *  ("enrolled sender only for now"): since slice 3 such a turn keeps them (`isMessengerOwnerVerified`), and any other
+ *  messenger turn is seen this way. A messenger conversation's continuation runs under the `chat` surface and keeps its
+ *  lookup. */
+const withoutLookupParts = (ctx: TurnContext): TurnContext => ({
+  ...ctx,
+  prompt: { ...ctx.prompt, contribute: (part) => { if (part.role !== 'entity') ctx.prompt.contribute(part); } },
 });
 
 /** Build the chat stream's registered middlewares, in hook-execution order.

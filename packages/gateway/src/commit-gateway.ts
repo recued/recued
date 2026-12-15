@@ -67,6 +67,7 @@ import type {
   ChainRuleHooks,
   StepMeta,
   StepOptions,
+  GridDecision,
 } from '@recued/contracts';
 import type {
   CommitOutcome,
@@ -1038,6 +1039,9 @@ export const wrapWithCommitGateway = (
       ?? (deps.resourceReview ? deps.resolveArgsForHash?.(slug, authorityInput, { surfaceDispatch }) : undefined) ?? input;
     const retainedReview = reviewed?.resource_review ?? stepMeta?.resource_review;
     let localAutomationPermit: object | undefined;
+    // D-410 slice 1a — inside an AI automation, the grid decision the host's admission made: stamped on the
+    // commit the call writes, so the write keeps both ranks, its cell and why (§8).
+    let gridDecision: GridDecision | undefined;
     let resourceReview = !surfaceDispatch && retainedReview
       ? captureResourceReview(deps.resourceReview, slug, reviewInput(),
         retainedReview, stepMeta?.preflight_admitted === true) : undefined;
@@ -1222,6 +1226,7 @@ export const wrapWithCommitGateway = (
         stepMeta?.step_id,
       );
       if (decision !== null) {
+        gridDecision = decision.grid;
         if (decision.verdict === 'deny') {
           throw new PreflightDeniedError(slug, decision.code, decision.detail);
         }
@@ -1465,6 +1470,9 @@ export const wrapWithCommitGateway = (
                 decision.authorization_provenance.pre_lift_approval === 'never'
                 || decision.authorization_provenance.pre_lift_approval === 'ask'
               )
+              // D-410 — nothing a site pass stands in for asks each time: an AI automation's cell (slice 1a), a term
+              // that asks every time (slice 1b), or a review (§15.2).
+              && !reviewedEachTime(decision.authorization_provenance.lift_reason)
             ) {
               try {
                 browserPassAdmitted = await deps.browserPasses.admit({
@@ -1762,6 +1770,8 @@ export const wrapWithCommitGateway = (
         : {}),
       // D-348 — and the request's rule, so an undo of its change can end that rule.
       ...(chainAdmitted !== undefined ? { chain_rule: { id: chainAdmitted } } : {}),
+      // D-410 slice 1a — and, inside an AI automation, the grid decision that let it through.
+      ...(gridDecision !== undefined ? { grid: gridDecision } : {}),
     };
 
     // D-177 P2 proceed point — consume the matched session grant FIRST,

@@ -44,6 +44,14 @@ describe('the list of actions a pause refuses', () => {
     }
   });
 
+  it('refuses an approval of every ask of one kind: no held run is approved until Resume (D-410)', () => {
+    // Each card's Deny stays open (`notification.submitAnswer`); this only ever approves.
+    expect(pauseRefusesRpc('ai_automation.asks.approve', { ask_ids: ['ask-1', 'ask-2'] })).toBe(true);
+    expect(pauseRefusesRpc('ai_automation.case.take_over', { case_id: 'case_1' })).toBe(false);
+    // D-410 slice 12e, its fifth part — nor the owner's Done on a tenant's request: it only withdraws what waits.
+    expect(pauseRefusesRpc('ai_automation.case.done', { case_id: 'case_1' })).toBe(false);
+  });
+
   it('refuses a mostly local action only when its arguments reach outside', () => {
     expect(pauseRefusesRpc('data.file.read', { record_id: 'file:remote:abc:def' })).toBe(true);
     expect(pauseRefusesRpc('data.file.read', { record_id: 'a'.repeat(64) })).toBe(false);
@@ -57,6 +65,9 @@ describe('the list of actions a pause refuses', () => {
     expect(pauseRefusesRpc('server.archive.export', { recoveryKey: 'k' })).toBe(false);
     expect(pauseRefusesRpc('server.seller.issueManualCustomer', { send_claim_email: true })).toBe(true);
     expect(pauseRefusesRpc('server.seller.issueManualCustomer', {})).toBe(false);
+    // D-413 — a resume reads the mailbox again; a pause only marks it.
+    expect(pauseRefusesRpc('collection.mail.first_read.set', { slug: 'work', paused: false })).toBe(true);
+    expect(pauseRefusesRpc('collection.mail.first_read.set', { slug: 'work', paused: true })).toBe(false);
   });
 
   it('leaves open what a stop needs and what only reads or changes what is stored here', () => {

@@ -110,4 +110,25 @@ describe('D-343 slice 5 (D-342 §7) — a pursuit’s history', () => {
     expect(passport).not.toHaveProperty('pursuit_activity');
     expect(passport.episodes).toEqual([]);
   });
+
+  // 2026-12-05 (the owner: "go ahead with 1 and 2", of a teen's "Become a lawyer" set in grade 10) — work on a part is work
+  //   on the pursuit it is part of: one worked on only through its parts never had a Last worked on.
+  it('counts the days its parts were worked on as its own, a part marked private only for a pursuit marked private', async () => {
+    const f = await seeded();
+    const lawyer = await f.pursuit('Become a lawyer');
+    await f.command({ action: 'asset.link', id: f.spanish, parent_id: lawyer });
+    await f.command({ action: 'asset.link', id: f.guitar, parent_id: f.spanish });
+    f.at('2026-11-07T21:00Z'); f.close('2026-11-07', [{ title: 'Guitar scales', outcome: 'done', pursuit: f.guitar }]);
+    f.at('2026-11-08T12:00Z');
+    // Spanish's days and the guitar's under it; a day both were worked on, once.
+    expect((await f.service.snapshot({ asset_id: lawyer })).pursuit_activity).toEqual({ [lawyer]: { last_on: '2026-11-07', days_30: 3 } });
+    expect((await f.service.snapshot({ pursuits: 'only' })).pursuit_activity).toEqual({ [lawyer]: { last_on: '2026-11-07', days_30: 3 },
+      [f.spanish]: { last_on: '2026-11-07', days_30: 3 }, [f.guitar]: { last_on: '2026-11-07', days_30: 1 } });
+    f.at('2026-11-08T21:00Z'); f.close('2026-11-08', [{ title: 'Spanish podcast', outcome: 'done', pursuit: f.spanish }]);
+    expect((await f.service.snapshot({ asset_id: lawyer })).pursuit_activity).toEqual({ [lawyer]: { last_on: '2026-11-08', days_30: 4 } });
+    // Spanish marked private: its days no longer count for the lawyer, which is not private; the guitar's under it still do,
+    // by its own setting.
+    await f.command({ action: 'asset.update', id: f.spanish, patch: { settings: { sensitive: true } } });
+    expect((await f.service.snapshot({ asset_id: lawyer })).pursuit_activity).toEqual({ [lawyer]: { last_on: '2026-11-07', days_30: 1 } });
+  });
 });

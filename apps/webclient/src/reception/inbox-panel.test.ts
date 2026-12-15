@@ -415,6 +415,7 @@ const setup = (opts: {
       default: {
         const handled = opts.extra?.(op, payload, { get items() { return items; }, set: (next) => { items = next; } });
         if (handled !== undefined) return handled;
+        if (op === 'reception.intake_details.list') return Promise.resolve({ notes: [] });
         return Promise.reject(new Error(`unexpected op ${op}`));
       }
     }
@@ -1030,11 +1031,12 @@ describe('reception inbox panel — destination ref-picker', () => {
     h.mount.dispose();
   });
 
-  it('renders FormResponse answers as read-only review content', async () => {
+  it('renders the form response destination and read-only answers in review', async () => {
     const { root } = setup({
       items: [item({
         top_tier_kind: 'form_response',
         args: {
+          top_tier_kind: 'form_response',
           title: 'Client intake form submission',
           body: 'Project: Launch\nTimeline: Next month',
         },
@@ -1046,6 +1048,7 @@ describe('reception inbox panel — destination ref-picker', () => {
     const summary = allNodes(root).find(
       (node) => node.className === 'reception-inbox-response-summary',
     );
+    expect(allNodes(root).some(node => node.textContent === 'After approval · Form response')).toBe(true);
     expect(summary).toBeDefined();
     expect(summary?.children.map((node) => node.textContent)).toEqual([
       'Submitted answers',

@@ -20,6 +20,7 @@
  * compose import-graph guard covers this file).
  */
 import { wireFocusTrap, type FocusTrapHandle } from '@recued/ui-shared';
+import type { QuickTaskSaveCallers } from './quick-task-save.js';
 
 import {
   bootstrapComposeRoute,
@@ -137,6 +138,7 @@ export interface OpenCreateOverlayOptions {
   readonly portal?: HTMLElement;
   readonly contactUpsertCaller?: ComposeContactUpsertCaller;
   readonly workEntityUpsertCaller?: ComposeWorkEntityUpsertCaller;
+  readonly quickTaskSave?: QuickTaskSaveCallers;
   /** Fired exactly once when the overlay tears down (Close / Escape / backdrop
    *  / `close()`), so the caller can drop its handle reference. */
   readonly onClose?: () => void;
@@ -230,6 +232,7 @@ export const openCreateOverlay = (
     ...(opts.workEntityUpsertCaller !== undefined
       ? { workEntityUpsertCaller: opts.workEntityUpsertCaller }
       : {}),
+    ...(opts.quickTaskSave ? { quickTaskSave: opts.quickTaskSave } : {}),
     onStateChange: mirrorComposeState,
   });
 
@@ -299,8 +302,9 @@ export const openCreateOverlay = (
     guard.appendChild(guardTitle);
     const guardCopy = doc.createElement('p');
     guardCopy.id = `recued-create-discard-description-${overlayA11yId}`;
-    guardCopy.textContent =
-      'Everything you have typed will be lost.';
+    guardCopy.textContent = compose.hasUnconfirmedTaskSave()
+      ? 'Your draft will be discarded. Any task already saved to the server will stay there.'
+      : 'Everything you have typed will be lost.';
     guard.setAttribute('aria-describedby', guardCopy.id);
     guard.appendChild(guardCopy);
     const actions = doc.createElement('div');
@@ -315,7 +319,13 @@ export const openCreateOverlay = (
     discard.type = 'button';
     discard.setAttribute(CREATE_OVERLAY_DISCARD_COMMIT_ATTR, '');
     discard.textContent = 'Throw it away';
-    discard.addEventListener('click', () => { const after = afterUserClose; afterUserClose = undefined; teardown(); after?.(); });
+    discard.addEventListener('click', () => {
+      if (!compose.discardTaskRecovery()) { closeDiscardGuard(); return; }
+      const after = afterUserClose;
+      afterUserClose = undefined;
+      teardown();
+      after?.();
+    });
     actions.appendChild(discard);
     guard.appendChild(actions);
     panel.appendChild(guard);

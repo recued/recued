@@ -19,7 +19,16 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { RpcError } from '@recued/contracts';
+import { randomUUID } from 'node:crypto';
+import { RpcError, readContactInteraction, type ContactInteractionChange, type TimelineRequest } from '@recued/contracts';
+import { createAssetOccurrenceService } from '../situations/asset-occurrence-service.js';
+import { makeYoursHandlers } from '../situations/yours-handler.js';
+import { createYoursService } from '../situations/yours-service.js';
+import { createContactStore } from '../storage/contact-store.js';
+import { createSituationStore } from '../storage/situation-store.js';
+import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
+import { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
+import { createWorkEntityResolver } from '../work-entity-resolver.js';
 import {
   createAuditLogStore,
   type ActivityEntry,
@@ -188,4 +197,95 @@ describe('D-174 makeTimelineRpcHandlers slice', () => {
     expect(slice).toBeDefined();
     expect(slice!.methods).toEqual(['data.timeline']);
   });
+});
+
+const contactInteractionFixture = () => {
+  const now = 2_000_000;
+  const contacts = createContactStore(db);
+  const alice = contacts.upsertManual({ email: 'alice@example.com', name: 'Alice' }, now);
+  const bob = contacts.upsertManual({ email: 'bob@example.com', name: 'Bob' }, now);
+  ensureWorkEntitySchema(db);
+  const work = createWorkEntityStore(db);
+  const dispatchers = createWorkEntityDispatchers({ store: work, resolver: createWorkEntityResolver(work) });
+  const occurrences = createAssetOccurrenceService({ db, work, dispatchers, timeZone: () => 'UTC' });
+  const yours = createYoursService({ db, work, contacts, dispatchers, occurrences, situations: createSituationStore(db), now: () => now });
+  const owner: WsClient = { ...ctx('owner-web'), client_kind: 'webclient' };
+  const slice = makeTimelineRpcHandlers({ ...deps, loadContactInteractions: yours.contactInteractions })!;
+  const mutations = makeYoursHandlers(yours)!.handlers;
+  const change = (input: ContactInteractionChange) => mutations['yours.change'](input, owner);
+  const read = (options: Partial<TimelineRequest> = {}) => slice.handlers['data.timeline']({ entity_id: ENTITY, ...options }, owner);
+  const draft = (summary: string, occurred_at = 500_000): Extract<ContactInteractionChange, { action: 'contact_interaction.save' }> => ({
+    action: 'contact_interaction.save', episode_id: `episode-contact-${randomUUID()}`, contact_id: alice.contact_id!,
+    interaction: { kind: 'phone_call', occurred_at, summary },
+  });
+  const readHistory = () => mutations['yours.read']({
+    contact_id: alice.contact_id!, exclude_contact_interactions: true, limit: 1,
+  }, owner);
+  return { alice, bob, now, history: yours.history, contacts, change, slice, read, draft, readHistory };
+};
+
+it('merges backdated contact interactions into the private owner feed and pages every same-time entry', async () => {
+  const f = contactInteractionFixture();
+  const summaries = Array.from({ length: 12 }, (_, index) => `Delivery call ${index}`);
+  for (const summary of summaries) await f.change(f.draft(summary));
+  f.history.saveEpisode({ title: 'Earlier outing', when: { from: 10, to: 10 }, people: [f.alice.contact_id!],
+    subjects: [], evidence: [], sensitive: [], basis: 'declared', storage_reason: 'owner_record' }, f.now);
+  expect((await f.readHistory()).episodes.map(episode => episode.title)).toEqual(['Earlier outing']);
+  const found: string[] = [];
+  let cursor: string | undefined;
+  for (let index = 0; index < 8; index++) {
+    const page = await f.read({ limit: 2, ...(cursor ? { cursor } : {}) });
+    expect(page.can_log_contact_interaction).toBe(true);
+    if (index === 0) expect(page.entries.map(row => row.source)).toEqual(['annotation', 'annotation']);
+    found.push(...page.entries.flatMap(row => {
+      const interaction = readContactInteraction(row);
+      if (!interaction) return [];
+      expect(row.ts).toBe(500_000);
+      return [interaction.summary];
+    }));
+    cursor = page.next_cursor;
+    if (!cursor) break;
+  }
+  expect(cursor).toBeUndefined();
+  expect(found.sort()).toEqual(summaries.sort());
+  expect((await f.read({ since: 500_001 })).entries.every(row => row.source !== 'episode')).toBe(true);
+  expect((await f.read({ origin_actors: ['system'] })).entries.every(row => row.source !== 'episode')).toBe(true);
+  expect((await f.read({ axis: 'ingestion', limit: 1 })).entries[0]).toMatchObject({ source: 'episode', ts: f.now });
+  const otherClient = await f.slice.handlers['data.timeline']({ entity_id: ENTITY }, ctx('other-paired'));
+  expect(otherClient.can_log_contact_interaction).toBeUndefined();
+  expect(otherClient.entries.every(row => row.source !== 'episode')).toBe(true);
+});
+
+it('keeps retry, concurrent edits, contact merges and removal consistent with the stored episode', async () => {
+  const f = contactInteractionFixture();
+  const draft = f.draft('Delivery promised for Friday');
+  await expect(f.change(f.draft('Future call', f.now + 1))).rejects.toThrow(/time that has passed/);
+  await f.change(draft);
+  await f.change(draft);
+  const original = f.history.episode(draft.episode_id)!;
+  expect(original.people).toEqual([f.alice.contact_id]);
+  expect(f.history.listedEpisodes({ person: f.alice.contact_id! })).toHaveLength(1);
+  await expect(f.change({ ...draft, contact_id: f.bob.contact_id! })).rejects.toThrow(/unavailable for this contact/);
+
+  f.contacts.setMergedInto([f.alice], f.bob.email, f.now + 1);
+  expect((await f.read()).can_log_contact_interaction).toBeUndefined();
+  await expect(f.change(draft)).rejects.toThrow(/contact changed/);
+  const survivor = { ...draft, contact_id: f.bob.contact_id! };
+  const survivorFeed = () => f.read({ entity_id: `contact:${f.bob.email}` });
+  expect((await survivorFeed()).entries.map(readContactInteraction).filter(Boolean)).toEqual([
+    expect.objectContaining({ summary: draft.interaction.summary, occurred_at: draft.interaction.occurred_at }),
+  ]);
+  const edited = { ...survivor, interaction: { ...draft.interaction, summary: 'Shipment arrived',
+    kind: 'in_person_visit' as const }, expected_updated_at: original.updated_at };
+  await f.change(edited);
+  expect((await survivorFeed()).entries[0]?.payload).toMatchObject({ kind: 'in_person_visit', summary: 'Shipment arrived' });
+
+  const removal = { action: 'contact_interaction.remove' as const, contact_id: survivor.contact_id,
+    episode_id: draft.episode_id, expected_updated_at: original.updated_at };
+  await expect(f.change(removal)).rejects.toThrow(/interaction changed/);
+  const updated = f.history.episode(draft.episode_id)!;
+  await f.change({ ...removal, expected_updated_at: updated.updated_at });
+  await f.change({ ...removal, expected_updated_at: updated.updated_at });
+  await expect(f.change(survivor)).rejects.toThrow(/interaction changed/);
+  expect((await survivorFeed()).entries).toEqual([]);
 });

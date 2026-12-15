@@ -31,6 +31,21 @@ import {
 export interface WorkEntitySourceRpcDeps {
   resolver: WorkEntityResolver;
   taskRepeatAvailable?: boolean;
+  taskChecklistAvailable?: boolean;
+  taskTimeAvailable?: boolean;
+  taskDateBatchAvailable?: boolean;
+  projectDatePlanAvailable?: boolean;
+  taskPendingTitleReviewAvailable?: boolean;
+  taskCalendarBlocksAvailable?: boolean;
+  bookingCalendarConflictsAvailable?: boolean;
+  deletedWorkAvailable?: boolean;
+  noteVersionsAvailable?: boolean;
+  noteSharingAvailable?: boolean;
+  noteTaskTrackingAvailable?: boolean;
+  noteMarkdownImportAvailable?: boolean;
+  noteIdempotentCreateAvailable?: boolean;
+  noteSharedAppendAvailable?: boolean;
+  noteAppendAvailable?: boolean;
 }
 
 /** Convert a typed substrate error into the rpc surface's
@@ -63,9 +78,29 @@ const mapSourceError = (method: string, err: unknown): never => {
 
 export const handleWorkEntitySourceList = async (
   deps: WorkEntitySourceRpcDeps,
-): Promise<{ sources: ReadonlyArray<SourceRegistration>; task_repeat_available?: true }> => ({
+): Promise<{ sources: ReadonlyArray<SourceRegistration>; task_repeat_available?: true; task_checklist_available?: true;
+  task_calendar_blocks_available?: true; task_time_available?: true; project_time_available?: true; deleted_work_available?: true; note_versions_available?: true; note_sharing_available?: true; note_markdown_import_available?: true;
+  project_date_plan_available?: true; task_pending_title_review_available?: true; booking_calendar_conflicts_available?: true; note_idempotent_create_available?: true;
+  task_date_batch_available?: true;
+  note_task_tracking_available?: true; note_checklist_start_available?: true; note_shared_append_available?: true; note_append_available?: true; project_time_budget_available: true }> => ({
   sources: deps.resolver.listSources(),
+  project_time_budget_available: true,
   ...(deps.taskRepeatAvailable ? { task_repeat_available: true } : {}),
+  ...(deps.taskChecklistAvailable ? { task_checklist_available: true } : {}),
+  ...(deps.taskTimeAvailable ? { task_time_available: true, project_time_available: true } : {}),
+  ...(deps.taskDateBatchAvailable ? { task_date_batch_available: true } : {}),
+  ...(deps.projectDatePlanAvailable ? { project_date_plan_available: true } : {}),
+  ...(deps.taskPendingTitleReviewAvailable ? { task_pending_title_review_available: true } : {}),
+  ...(deps.taskCalendarBlocksAvailable ? { task_calendar_blocks_available: true } : {}),
+  ...(deps.bookingCalendarConflictsAvailable ? { booking_calendar_conflicts_available: true } : {}),
+  ...(deps.deletedWorkAvailable ? { deleted_work_available: true } : {}),
+  ...(deps.noteVersionsAvailable ? { note_versions_available: true } : {}),
+  ...(deps.noteSharingAvailable ? { note_sharing_available: true } : {}),
+  ...(deps.noteTaskTrackingAvailable ? { note_task_tracking_available: true, note_checklist_start_available: true } : {}),
+  ...(deps.noteMarkdownImportAvailable ? { note_markdown_import_available: true } : {}),
+  ...(deps.noteIdempotentCreateAvailable ? { note_idempotent_create_available: true } : {}),
+  ...(deps.noteSharedAppendAvailable ? { note_shared_append_available: true } : {}),
+  ...(deps.noteAppendAvailable ? { note_append_available: true } : {}),
 });
 
 type WorkEntitySourceMethods = 'work_entity.source.list';

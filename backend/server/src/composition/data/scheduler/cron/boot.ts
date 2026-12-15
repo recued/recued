@@ -54,6 +54,7 @@ export const bootCronScheduler = (
     handle.start();
   };
 
+  executeDeps.refreshReviewedScheduleWake = () => handle?.refreshReviewedWake?.();
   start();
 
   ctx.registry.register({

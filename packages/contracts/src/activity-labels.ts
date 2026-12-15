@@ -24,6 +24,7 @@ type PhaseGActionLabels = {
   vault_clear: string;
   approval_allow: string;
   approval_deny: string;
+  approval_hold: string;
   reminder_answer: string;
   schedule_create: string;
   schedule_update: string;
@@ -123,6 +124,7 @@ export const ACTIVITY_LABELS = {
   vault_clear: 'Vault key cleared',
   approval_allow: 'Approval allowed',
   approval_deny: 'Approval denied',
+  approval_hold: 'Approval held',
   reminder_answer: 'Reminder answered',
   schedule_create: 'Schedule created',
   schedule_update: 'Schedule updated',

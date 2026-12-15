@@ -16,7 +16,9 @@ import type {
   FreeWindow,
   SchedulingLinkConfig,
   SchedulingLinkExplicitWindow,
+  SchedulingLinkSpecialHours,
 } from '@recued/contracts';
+import { calendarWallClockCandidates, DAY_MS, localDayAsDateOnly, zonedWallClockToEpochMs } from '@recued/contracts';
 
 /** A renderable booking slot. The substrate enumerates these from the
  *  free windows + config; the renderer emits them as `<option>` items
@@ -36,11 +38,27 @@ const SLOT_STEP_FLOOR_MINUTES = 30;
 
 const MS_PER_MINUTE = 60 * 1000;
 
+const wallClockAtMinute = (day: number, minute: number): string =>
+  new Date(day + minute * MS_PER_MINUTE).toISOString().slice(0, 16);
+
+/** A specific date's clock boundaries must exist in its zone. When a clock
+ * repeats, choose its first occurrence for both boundaries. */
+export const schedulingSpecialHoursWindow = (
+  date: string,
+  hours: NonNullable<SchedulingLinkSpecialHours['hours']>,
+  zone: string,
+): FreeWindow | null => {
+  const day = Date.parse(`${date}T00:00:00Z`);
+  const [start_at] = calendarWallClockCandidates(wallClockAtMinute(day, hours.start_minute), zone);
+  const [end_at] = calendarWallClockCandidates(wallClockAtMinute(day, hours.end_minute), zone);
+  return start_at !== undefined && end_at !== undefined && end_at > start_at ? { start_at, end_at } : null;
+};
+
 /** Format a slot timestamp for the visitor-facing display. Uses the
  *  configured tz; the substrate falls back to UTC if `Intl.DateTimeFormat`
  *  rejects the tz string (e.g. typo in config). Pure function — the
  *  tz string is treated as opaque to `Intl`. */
-const formatSlotLabel = (
+export const formatSlotLabel = (
   start_at: number,
   end_at: number,
   tz: string,
@@ -86,6 +104,7 @@ export const enumerateSchedulingSlots = (input: {
   /** Cap on the number of candidate slots in the returned list.
    *  Defaults to 200; bounds the rendered `<select>` payload. */
   max_slots?: number;
+  allows_slot?: (slot: Pick<SchedulingSlotCandidate, 'start_at' | 'end_at'>) => boolean;
 }): ReadonlyArray<SchedulingSlotCandidate> => {
   const out: SchedulingSlotCandidate[] = [];
   const maxSlots = input.max_slots ?? 200;
@@ -113,12 +132,10 @@ export const enumerateSchedulingSlots = (input: {
         continue;
       }
       const endAt = cursor + durationMs;
-      out.push({
-        start_at: cursor,
-        end_at: endAt,
-        duration_minutes: input.duration_minutes,
-        display_label: formatSlotLabel(cursor, endAt, input.tz),
-      });
+      const slot = { start_at: cursor, end_at: endAt };
+      if (input.allows_slot?.(slot) !== false) {
+        out.push({ ...slot, duration_minutes: input.duration_minutes, display_label: formatSlotLabel(cursor, endAt, input.tz) });
+      }
       if (out.length >= maxSlots) break;
       cursor += stepMs;
     }
@@ -232,79 +249,47 @@ const snapUpToTzClockGrid = (at: number, stepMs: number, tz: string): number => 
   return phase === 0 ? at : at + (stepMs - phase);
 };
 
-/** Codex review fold (P1 #1) — intersect a free-window set with the
- *  configured per-day availability windows. The substrate's
- *  `computeFreeWindows` only subtracts calendar-busy events; without
- *  this intersection a link configured for "Mon 9-5" can render slots
- *  at any unbusy time in the look-ahead. The intersection happens at
- *  millisecond granularity in `tz`-local time so a window like
- *  `(day_of_week=1, start_minute=540, end_minute=1020)` becomes
- *  "Monday 09:00-17:00 in `tz`" on every Monday inside
- *  `[window_start, window_end)`.
- *
- *  Standing Instructions are NOT evaluated here — per spec § A.5.2
- *  line 654 the SI eval is engine-side at reactive-trigger time, NOT
- *  visitor-thread path.
- *
- *  D-173 P4.2 — empty `explicit_windows` FAILS CLOSED (returns []), not
- *  open. D-149 returned `free_windows` unchanged here, deferring all
- *  narrowing to an engine-side Standing-Instructions evaluation at
- *  confirmation time. But D-173 makes native scheduling live cold-start
- *  with the null calendar reader (no busy events → `computeFreeWindows`
- *  yields the entire look-ahead as free), and the engine-side SI path is
- *  out of v1 scope (PB10). Passing the full look-ahead through would let
- *  an `available_window_definition` with a `standing_instructions_ref`
- *  but no `explicit_windows[]` advertise EVERY time in the look-ahead as
- *  bookable. Per D7 the native availability source IS `explicit_windows`;
- *  none declared ⇒ no availability ⇒ zero slots. The config validator
- *  still accepts SI-only configs as a forward-compat shape — they simply
- *  surface no visitor slots until explicit windows (or a future real
- *  availability source) land.
- *
- *  Pure function — no I/O, no clock read. */
+/** Limit calendar-free intervals to the owner's weekly hours or the special
+ * hours for that date, in the link's zone. A date with no hours has no slots.
+ * Standing Instructions are evaluated downstream at reactive trigger time. */
 export const intersectWithAvailabilityWindows = (input: {
   free_windows: ReadonlyArray<FreeWindow>;
   explicit_windows: ReadonlyArray<SchedulingLinkExplicitWindow>;
+  special_hours?: ReadonlyArray<SchedulingLinkSpecialHours>;
+  closed_dates?: readonly string[];
   tz: string;
   window_start: number;
   window_end: number;
 }): ReadonlyArray<FreeWindow> => {
-  if (input.explicit_windows.length === 0) return [];
-  // Enumerate availability-allowed intervals across every day in the
-  // look-ahead range. For each day, for each explicit_window matching
-  // that day-of-week, emit `[startOfDay+start_minute, startOfDay+end_minute)`
-  // in `tz`-local time, converted back to unix-ms.
+  if (input.window_start >= input.window_end || input.free_windows.length === 0) return [];
+  const specialHours = new Map(input.special_hours?.map(row => [row.date, row.hours]));
+  const closed = new Set(input.closed_dates);
+  if (input.explicit_windows.length === 0 && specialHours.size === 0) return [];
+  // Walk calendar dates in the link's zone. Consecutive local midnights can
+  // be 23 or 25 hours apart, so the UTC date labels are the loop counter.
+  const first = localDayAsDateOnly(input.window_start, input.tz);
+  const last = localDayAsDateOnly(input.window_end - 1, input.tz);
   const allowed: Array<FreeWindow> = [];
-  // Use a single-day-of-day-walk: step from window_start in 24h chunks
-  // until we pass window_end. For each day, compute the day_of_week in
-  // `tz` and emit matching windows.
-  // Pull the tz-local midnight of `window_start` as the anchor.
-  const oneDayMs = 24 * 60 * MS_PER_MINUTE;
-  for (let cursor = input.window_start - oneDayMs; cursor < input.window_end + oneDayMs; cursor += oneDayMs) {
-    // Compute the tz-local Y/M/D at `cursor` so we can emit a window
-    // anchored at tz-local midnight.
-    const offsetMinutes = tzOffsetMinutes(cursor, input.tz);
-    const tzLocalCursor = cursor + offsetMinutes * MS_PER_MINUTE;
-    const d = new Date(tzLocalCursor);
-    // Use the UTC accessors because we shifted by the tz offset.
-    const tzYear = d.getUTCFullYear();
-    const tzMonth = d.getUTCMonth();
-    const tzDay = d.getUTCDate();
-    const tzDow = d.getUTCDay(); // 0=Sun..6=Sat in tz-local
-    for (const w of input.explicit_windows) {
-      if (w.day_of_week !== tzDow) continue;
-      const startTzLocalMs = Date.UTC(tzYear, tzMonth, tzDay, 0, 0, 0) + w.start_minute * MS_PER_MINUTE;
-      const endTzLocalMs = Date.UTC(tzYear, tzMonth, tzDay, 0, 0, 0) + w.end_minute * MS_PER_MINUTE;
-      // Convert back from tz-local to UTC ms using the offset at the
-      // window's actual start instant (DST-safe-ish — recompute offset
-      // at the candidate start so spring-forward / fall-back days
-      // intersect against the visitor-displayed wall clock).
-      const startUtc = startTzLocalMs - tzOffsetMinutes(startTzLocalMs - offsetMinutes * MS_PER_MINUTE, input.tz) * MS_PER_MINUTE;
-      const endUtc = endTzLocalMs - tzOffsetMinutes(endTzLocalMs - offsetMinutes * MS_PER_MINUTE, input.tz) * MS_PER_MINUTE;
-      // Clip to the look-ahead window.
-      const s = Math.max(startUtc, input.window_start);
-      const e = Math.min(endUtc, input.window_end);
-      if (e > s) allowed.push({ start_at: s, end_at: e });
+  const include = (range: FreeWindow) => {
+    const start_at = Math.max(range.start_at, input.window_start);
+    const end_at = Math.min(range.end_at, input.window_end);
+    if (end_at > start_at) allowed.push({ start_at, end_at });
+  };
+  const toInstant = (day: number, minute: number): number =>
+    zonedWallClockToEpochMs(wallClockAtMinute(day, minute), input.tz) ?? day + minute * MS_PER_MINUTE;
+  for (let day = first; day <= last; day += DAY_MS) {
+    const label = new Date(day);
+    const date = label.toISOString().slice(0, 10);
+    if (closed.has(date)) continue;
+    const hours = specialHours.get(date);
+    if (hours !== undefined) {
+      const range = hours && schedulingSpecialHoursWindow(date, hours, input.tz);
+      if (range) include(range);
+      continue;
+    }
+    for (const window of input.explicit_windows) {
+      if (window.day_of_week !== label.getUTCDay()) continue;
+      include({ start_at: toInstant(day, window.start_minute), end_at: toInstant(day, window.end_minute) });
     }
   }
   // Sort + merge adjacent allowed intervals (handles DST overlap).

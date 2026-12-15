@@ -1,4 +1,4 @@
-import { isMentionOnlyEmail, PURSUIT_CLASS_ID, type ContactRecord, type CollectionSearchGroup, type WorkEntitySearchRpcRequest, type WorkEntitySearchRpcResponse, type YoursReadRequest, type YoursSnapshot } from '@recued/contracts';
+import { isMentionOnlyEmail, PURSUIT_CLASS_ID, type ContactRecord, type CollectionSearchGroup, type WorkEntitySearchRpcRequest, type WorkEntitySearchRpcResponse, type NoteProceduresListRequest, type NoteProceduresPage, type YoursReadRequest, type YoursSnapshot } from '@recued/contracts';
 import { sourceRecordLinkDetails } from './source-record-link.js';
 import { serializeSourceRecordAddress, serializeShellRoute } from '../shell/route.js';
 import { recordLink } from '../shell/record-link.js';
@@ -8,20 +8,22 @@ import type { RecentWorkRecord } from './recent-work-records.js';
 import type { RecordLinkShortcutGroup } from './record-link-shortcuts.js';
 import type { WorkRecordLink } from './task-note-source.js';
 import type { RecordLinkTarget } from './work-link-preview.js';
+import { noteProcedureHref } from './note-procedure-route.js';
 
 export type LinkKind = RecordLinkTarget['tab'];
-export const LINK_KINDS = ['contact', 'task', 'note', 'commitment', 'booking', 'project', 'mail', 'calendar', 'asset'] as const;
+export const LINK_KINDS = ['contact', 'task', 'note', 'commitment', 'booking', 'project', 'mail', 'calendar', 'asset', 'procedure'] as const;
 const labels: Record<LinkKind, string> = {
   contact: 'Contacts', task: 'Tasks', note: 'Notes', commitment: 'Commitments', booking: 'Bookings',
-  project: 'Projects', mail: 'Mail', calendar: 'Calendar', asset: 'Yours assets',
+  project: 'Projects', mail: 'Mail', calendar: 'Calendar', asset: 'Yours assets', procedure: 'Approved procedures',
 };
 export const linkKindLabel = (kind: LinkKind): string => labels[kind];
 export interface LinkOption {
   key: string; target: RecordLinkTarget; title: string; detail: string; account?: string;
-  received_at?: number; expectedIdentity?: string; shortcut?: RecentWorkRecord; exact?: ExactRecordLinkMatch;
+  received_at?: number; expectedIdentity?: string; shortcut?: RecentWorkRecord; exact?: ExactRecordLinkMatch; reviewHref?: string;
 }
 export interface LinkPage { options: LinkOption[]; more: boolean; warnings?: string[] }
 export interface RecordLinkSearch {
+  procedures?: (args: NoteProceduresListRequest) => Promise<NoteProceduresPage>;
   assets?: (args: YoursReadRequest) => Promise<Pick<YoursSnapshot, 'assets' | 'total_assets' | 'classes'>>;
   collections?: (args: { query: string; per_group?: number; platforms?: Array<'mail' | 'calendar'> }) => Promise<{ groups: CollectionSearchGroup[]; unavailable_sources?: Array<{ platform: string; slug: string }> }>;
   contacts?: (args: { query: string; limit: number; offset: number }) => Promise<{ contacts: ContactRecord[]; total: number }>;
@@ -35,7 +37,19 @@ const option = (kind: WorkRecordLink['tab'], id: string, title: string, detail: 
  * An incomplete or failed page never becomes an empty successful search. */
 export const searchRecordLinks = async (kind: LinkKind, query: string, callers: RecordLinkSearch): Promise<LinkPage> => {
   const args = { query: query.trim(), offset: 0, limit: 20 };
-  if (!args.query) return { options: [], more: false };
+  if (!args.query && kind !== 'procedure') return { options: [], more: false };
+  if (kind === 'procedure') {
+    if (!callers.procedures) throw new Error('Procedure search is unavailable');
+    const result = await callers.procedures(args);
+    return { more: result.more, options: result.items.map(item => {
+      const target = { tab: 'procedure' as const, id: item.note_id, approval_id: item.approval_id,
+        hash: noteProcedureHref(item.note_id, item.approval_id) };
+      const reviewDue = item.state === 'review_due';
+      return { key: target.hash, target, title: item.title,
+        detail: reviewDue ? `Review due ${item.review_on}` : `Approved · Review by ${item.review_on}`,
+        ...(reviewDue ? { reviewHref: noteProcedureHref(item.note_id) } : {}) };
+    }) };
+  }
   if (kind === 'asset') {
     if (!callers.assets) throw new Error('Yours asset search is unavailable');
     const { assets, total_assets, classes } = await callers.assets({
@@ -142,7 +156,7 @@ export interface LinkSelection { id: string; hashes: string[]; option: LinkOptio
 export interface PreparedRecordLink { reference: ExactRecordLinkMatch; shortcut?: RecentWorkRecord }
 export interface LinkInsertState { owner: string; query: string; filter: LinkKind | 'all'; groups: LinkGroup[]; shortcuts?: RecordLinkShortcutGroup[]; exact?: ExactRecordLinkState; selecting?: string; error?: string; multiple: boolean; selections: LinkSelection[]; inserting?: boolean }
 export const linkInsertOptions = (view: LinkInsertState): LinkOption[] => view.exact?.state === 'ready' ? [{ ...view.exact.match, detail: view.exact.match.details.join(' · '), exact: view.exact.match }]
-  : view.query.trim() ? view.groups.flatMap(group => group.state === 'ready' ? group.page.options : []) : view.shortcuts?.flatMap(group => group.options) ?? [];
+  : view.query.trim() || view.filter === 'procedure' ? view.groups.flatMap(group => group.state === 'ready' ? group.page.options : []) : view.shortcuts?.flatMap(group => group.options) ?? [];
 export const linkInsertPreviewOptions = (view: LinkInsertState): LinkOption[] => [...linkInsertOptions(view), ...view.selections.filter(entry => entry.state === 'ready').map(entry => entry.option)];
 export const createRecordLinkInsert = (deps: {
   owner: () => string | null; kinds: readonly LinkKind[];
@@ -190,7 +204,7 @@ export const createRecordLinkInsert = (deps: {
     deps.changed();
   };
   const load = async (kind: LinkKind) => {
-    const current = state(); if (!current || !current.query.trim() || !deps.kinds.includes(kind)) return;
+    const current = state(); if (!current || (!current.query.trim() && kind !== 'procedure') || !deps.kinds.includes(kind)) return;
     const query = current.query, token: LinkGroup = { kind, state: 'loading' }, visit = generation;
     current.groups = current.groups.filter(group => group.kind !== kind).concat(token); deps.changed();
     try {
@@ -229,7 +243,7 @@ export const createRecordLinkInsert = (deps: {
     search: async () => {
       const current = state(); if (!current) return;
       generation++; stopBatch(current); current.groups = []; current.selecting = undefined; current.error = undefined;
-      if (!current.query.trim()) { if (deps.shortcuts) current.shortcuts = deps.shortcuts(current.filter); deps.changed(); return; }
+      if (!current.query.trim() && current.filter !== 'procedure') { if (deps.shortcuts) current.shortcuts = deps.shortcuts(current.filter); deps.changed(); return; }
       const parsed = deps.lookup?.parse(current.query);
       if (parsed && parsed.kind !== 'text') {
         const visit = generation;
@@ -246,7 +260,7 @@ export const createRecordLinkInsert = (deps: {
         deps.changed(); return;
       }
       current.exact = undefined;
-      await Promise.all((current.filter === 'all' ? deps.kinds : [current.filter]).map(load));
+      await Promise.all((current.filter === 'all' ? deps.kinds.filter(kind => kind !== 'procedure') : [current.filter]).map(load));
     },
     retry: load,
     setMultiple(enabled: boolean) {

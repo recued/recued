@@ -222,6 +222,13 @@ export {
   PREFLIGHT_GATHERED_HANDLER_KIND,
   buildGatheredPreflightAsk,
   createGatheredPreflightAnswerHandler,
+  // D-410 slice 10, part 3 — a held batch, answered Release or Hold.
+  HELD_BATCH_HOLD_OPTION_ID,
+  HELD_BATCH_HOLD_WORDS,
+  HELD_BATCH_RELEASE_OPTION_ID,
+  HELD_BATCH_WHY,
+  PREFLIGHT_HELD_BATCH_OPTIONS,
+  isHeldBatchAsk,
   isPreflightApprovalKind,
   preflightAskHolds,
   preflightAskHoldsCheckpoint,
@@ -229,6 +236,7 @@ export {
 } from './preflight-reconciliation.js';
 export type {
   GatheredHoldAsk,
+  HeldBatchHold,
   PreflightAsk,
   PreflightAskContext,
   PreflightOverrideDecision,

@@ -372,6 +372,8 @@ describe('D-163 Slice B — composeExecuteDeps threads Slice B fields', () => {
         continueHeldRun: vi.fn() as never,
         settleDiedTryAgain: vi.fn() as never,
         isResumingRun: vi.fn() as never,
+        withdrawHeldRun: vi.fn() as never,
+        goUnstopped: vi.fn() as never,
         batchApprovals: {
           registerHold: vi.fn(),
           hooks: { handleAnswer: vi.fn() },
@@ -439,6 +441,8 @@ describe('D-163 Slice B — composeExecuteDeps threads Slice B fields', () => {
         continueHeldRun: vi.fn() as never,
         settleDiedTryAgain: vi.fn() as never,
         isResumingRun: vi.fn() as never,
+        withdrawHeldRun: vi.fn() as never,
+        goUnstopped: vi.fn() as never,
         batchApprovals: {
           registerHold: vi.fn(),
           hooks: { handleAnswer: vi.fn() },

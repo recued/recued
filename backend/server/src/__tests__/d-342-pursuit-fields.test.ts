@@ -26,7 +26,8 @@ type Ok = { ok: true; result: Record<string, unknown> };
 type Refused = { ok: false; reason: string; detail: string };
 const NOW = Date.parse('2026-11-06T18:00:00Z');
 const DAY = 86_400_000;
-const WORDS = 'Type `pursuit` keeps its details under the attributes `horizon`, `why` and `where_i_am`';
+// 2026-12-02 — and the number it works toward (`target`).
+const WORDS = 'Type `pursuit` keeps its details under the attributes `horizon`, `why`, `where_i_am`, `target` and `target_kind`';
 
 let db: Database.Database;
 beforeEach(() => { db = new Database(':memory:'); });
@@ -67,7 +68,7 @@ describe('D-342 — a typed thing’s read names the attributes its type keeps',
   it('shows a pursuit’s unset why and Where I am as null in work.read, beside its null target date', async () => {
     const f = harness();
     expect(await f.read('Run a marathon')).toMatchObject({ class_id: 'pursuit', dates: { target_on: null }, readings: { progress: null },
-      attributes: { horizon: '2027', why: null, where_i_am: null } });
+      attributes: { horizon: '2027', why: null, where_i_am: null, target: null, target_kind: null } });
     // Nothing is written: the store still holds the horizon alone.
     expect(f.store.readAsset(f.marathon.id)!.attributes).toEqual({ horizon: '2027' });
   });
@@ -75,12 +76,15 @@ describe('D-342 — a typed thing’s read names the attributes its type keeps',
     const f = harness();
     f.owners({ name: 'Grandfather’s watch', class_id: 'heirloom', attributes: { maker: 'Omega' } });
     expect((await f.read('Grandfather’s watch')).attributes).toEqual({ maker: 'Omega' });
-    f.owners({ name: 'Learn Spanish', class_id: PURSUIT_CLASS_ID, attributes: { horizon: 'ongoing', why: 'Family', where_i_am: 'Unit 4' } });
-    expect((await f.read('Learn Spanish')).attributes).toEqual({ horizon: 'ongoing', why: 'Family', where_i_am: 'Unit 4' });
+    // 2026-12-11 (D-342 §56 slice 3) — and whether its target is a best.
+    f.owners({ name: 'Learn Spanish', class_id: PURSUIT_CLASS_ID, attributes: { horizon: 'ongoing', why: 'Family', where_i_am: 'Unit 4', target: '20 units',
+      target_kind: 'total' } });
+    expect((await f.read('Learn Spanish')).attributes).toEqual({ horizon: 'ongoing', why: 'Family', where_i_am: 'Unit 4', target: '20 units', target_kind: 'total' });
   });
   it('shows them as null in the details the chat’s context and the suggestions read, and a removed note of another thing not at all', () => {
     const f = harness();
-    expect(situationAssetDetails(f.marathon)).toMatchObject({ class_id: 'pursuit', attributes: { horizon: '2027', why: null, where_i_am: null } });
+    expect(situationAssetDetails(f.marathon)).toMatchObject({ class_id: 'pursuit', attributes: { horizon: '2027', why: null, where_i_am: null, target: null,
+      target_kind: null } });
     const bike = f.owners({ name: 'Bike', attributes: { colour: 'red', note: null as never } });
     expect(situationAssetDetails(bike).attributes).toEqual({ colour: 'red' });
   });

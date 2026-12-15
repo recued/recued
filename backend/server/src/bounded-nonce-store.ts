@@ -75,6 +75,9 @@ export interface BoundedNonceStoreOptions {
 export interface BoundedNonceStore<V> {
   /** Mint a single-use nonce bound to `scope`, carrying `value`. */
   issue(scope: string, now: number, value: V): string;
+  /** Read authority while a request stages bytes. A caller still consumes
+   * the nonce or commits its own durable, single-use receipt. */
+  peek(scope: string, nonce: string, now: number): { value: V } | null;
   /** Consume single-use. Returns the carried value iff the nonce was issued
    *  for `scope` AND is inside the TTL; null otherwise. */
   consume(scope: string, nonce: string, now: number): { value: V } | null;
@@ -148,6 +151,12 @@ export const createBoundedNonceStore = <V>(
       } while (inner.has(nonce));
       inner.set(nonce, { scope, issued_at: now, value });
       return nonce;
+    },
+    peek(scope, nonce, now) {
+      const entry = inner.get(nonce);
+      return entry?.scope === scope && now - entry.issued_at <= ttlMs
+        ? { value: entry.value }
+        : null;
     },
     consume(scope, nonce, now) {
       sweepExpired(now);

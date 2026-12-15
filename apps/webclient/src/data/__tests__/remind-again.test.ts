@@ -32,11 +32,12 @@ beforeEach(() => { form.active = false; form.busy = false; form.close = null; fo
 describe('remind again', () => {
   it('offers only retained terminal one-off reminders with creation and exact lookup available', async () => {
     const r = rig([row('a'), row('b', { state: 'cancelled' }), row('clock', { managed_by: 'clock' }), row('pending', { state: 'pending' })]);
-    await r.surface.refresh(); expect(r.surface.render().match(/data-act="reminders-again"/g)).toHaveLength(2);
+    await r.surface.refresh(); r.surface.handleAction('reminders-view-history', r.target());
+    expect(r.surface.render().match(/data-act="reminders-again"/g)).toHaveLength(2);
     r.surface.handleAction('reminders-again', r.target('clock')); r.surface.handleAction('reminders-again', r.target('pending'));
     r.surface.handleAction('reminders-again', r.target('unknown')); expect(r.get).not.toHaveBeenCalled();
     for (const options of [{ noGet: true }, { noCreate: true }]) {
-      const old = rig([row('a')], options); await old.surface.refresh();
+      const old = rig([row('a')], options); await old.surface.refresh(); old.surface.handleAction('reminders-view-history', old.target());
       expect(old.surface.render()).not.toContain('reminders-again'); old.surface.handleAction('reminders-again', old.target('a'));
       expect(old.get).not.toHaveBeenCalled(); expect(old.create).not.toHaveBeenCalled(); old.surface.dispose();
     }
@@ -103,8 +104,8 @@ describe('remind again', () => {
     expect(r.surface.render()).toContain('value="Keep my query"'); expect(r.doc.activeElement).toBe(query); r.surface.dispose();
   });
 
-  it('returns Cancel to its original action or closed history and starts the next normal draft without copied wording', async () => {
-    const r = rig(); await r.surface.refresh(); r.surface.handleAction('reminders-history-toggle', r.target());
+  it('returns Cancel to its history action and guards the draft when switching views', async () => {
+    const r = rig(); await r.surface.refresh(); r.surface.handleAction('reminders-view-history', r.target());
     r.surface.handleAction('reminders-again', r.target('a')); await r.surface.whenLoaded();
     r.doc.activeElement = r.target(); form.active = false; form.close!(); let focused = '';
     const root = { querySelector: (selector: string) => {
@@ -114,7 +115,12 @@ describe('remind again', () => {
     r.surface.restoreFocus(root, null); expect(focused).toBe('again:a');
     r.surface.handleAction('reminders-create', r.target()); expect(form.open.mock.calls.at(-1)).toEqual([undefined]);
     form.active = false; form.close!(); r.surface.handleAction('reminders-again', r.target('a')); await r.surface.whenLoaded();
-    r.surface.handleAction('reminders-history-toggle', r.target()); form.active = false; form.close!();
-    r.surface.restoreFocus(root, null); expect(focused).toBe('history'); r.surface.dispose();
+    r.surface.handleAction('reminders-view-waiting', r.target());
+    expect(r.surface.render()).toContain('Save or discard your reminder changes');
+    form.active = false; form.close!();
+    r.surface.restoreFocus(root, null); expect(focused).toBe('again:a');
+    r.surface.handleAction('reminders-view-waiting', r.target());
+    r.surface.restoreFocus(root, null); expect(focused).toBe('waiting');
+    r.surface.dispose();
   });
 });

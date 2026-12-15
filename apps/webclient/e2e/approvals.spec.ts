@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { browserApprovalReference } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { clickActionGlyph } from './helpers/action-glyph.js';
 
@@ -100,6 +101,20 @@ test('Approvals focuses an exact decision card and preserves it through a queue 
     listCalls,
   );
   await expect(card).toBeFocused();
+});
+
+test('a browser alert opens the matching approval and explains a stale alert', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 760 });
+  const reference = await browserApprovalReference('ask-attention-1');
+  await page.goto(`${HARNESS_URL}?attention=pending#approvals/browser/${reference}`);
+  const card = page.locator('[data-recued-approvals-focus="ask-attention-1"]');
+  await expect(card).toBeFocused();
+  await expect(card).toHaveAttribute('data-focused', 'true');
+
+  const stale = await browserApprovalReference('ask-already-answered');
+  await page.evaluate(hash => window.__app.setHash(hash), `#approvals/browser/${stale}`);
+  await expect(page.getByText('This approval is no longer pending.', { exact: true })).toBeVisible();
+  await expect(card).not.toHaveAttribute('data-focused', 'true');
 });
 
 test('Approvals keeps queue Refresh focused and single-flight', async ({ page }) => {

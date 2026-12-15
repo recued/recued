@@ -123,6 +123,7 @@ export interface MailFactTemplatesDeps {
   readonly callers: MailFactTemplateCallers;
   readonly actionAttr: string;
   readonly render: () => void;
+  readonly desktopWorkspace?: () => boolean;
   /** The editor opened or closed: the address changed. */
   readonly onAddressChange: () => void;
   /** Ask focus to land on a key after the next repaint. */
@@ -164,6 +165,8 @@ type Source =
   | { readonly kind: 'email'; readonly ref: MailFactEmailRef; readonly content: MailFactEmailContent | null; readonly error: string | null }
   | { readonly kind: 'sample'; readonly sample: MailTemplateSample; readonly applied: MailTemplateSample | null };
 
+type TemplateReference = 'email' | 'preview';
+
 interface Editor {
   readonly template_id: string | null;
   readonly loading: boolean;
@@ -172,15 +175,16 @@ interface Editor {
   readonly saving: boolean;
   readonly draft: Draft;
   readonly source: Source;
+  readonly reference: TemplateReference;
+  readonly sampleOpen: boolean;
   readonly pick: ValuePick | null;
   readonly pickTarget: { readonly variable: string; readonly data: string; readonly means: string; readonly normalize: string };
   readonly constant: { readonly variable: string; readonly value: string };
   readonly preview: {
     readonly loading: boolean;
     readonly result: MailTemplatePreviewResult | null;
-    readonly error: string | null;
-    /** The draft it was asked for (`snapshotOf`): changed since, what it shows
-     *  — or reads now — is another template's. */
+    readonly error: { readonly message: string; readonly problems: readonly string[] } | null;
+    /** The definition and source used for this preview. */
     readonly of: string | null;
   };
   /** The owner picked the kind of email (or it is a saved template's): a
@@ -262,8 +266,29 @@ interface List {
 /** The "A new kind of email…" choice in the Kind of email picker. */
 const NEW_TYPE = '__new__';
 
-/** The periods offered, cut at how far back mail is kept. */
-const BACKFILL_PERIODS = [7, 30, 90, 180, 365] as const;
+/** The periods offered, cut at how far back the stored mail reaches: years too, since D-403 keeps mail until it is
+ *  purged and D-413 lets a mailbox hold all of it. */
+const BACKFILL_PERIODS = [7, 30, 90, 180, 365, 730, 1825, 3650] as const;
+
+/** "30 days", "1 year", "5 years", or the days to the oldest email. */
+const backfillPeriodLabel = (days: number): string => days >= 365 && days % 365 === 0
+  ? `${days / 365} year${days === 365 ? '' : 's'}`
+  : `${days.toLocaleString('en-US')} day${days === 1 ? '' : 's'}`;
+
+/** D-413 slice 4 — how far back the stored mail reaches, as the backfill form says it. */
+const backfillReach = (state: { readonly max_days: number; readonly oldest_at?: number } | null | undefined): string => {
+  if (state?.oldest_at !== undefined) {
+    const day = new Date(state.oldest_at);
+    let text: string;
+    try {
+      text = new Intl.DateTimeFormat(undefined, { dateStyle: 'long' }).format(day);
+    } catch {
+      text = day.toISOString().slice(0, 10);
+    }
+    return `The mail Recued holds goes back to ${text}.`;
+  }
+  return `The mail Recued holds goes back up to ${backfillPeriodLabel(state?.max_days ?? 365)}.`;
+};
 
 const EMPTY_SAMPLE: MailTemplateSample = { from: '', subject: '', body: '' };
 
@@ -458,6 +483,7 @@ export interface MailFactTemplates {
   handleAction(action: string, target: HTMLElement): boolean;
   handleChange(target: HTMLElement): boolean;
   handleInput(target: HTMLElement): boolean;
+  workspaceChanged(active: Element | null): void;
   /** `[]` for the list; `[template_id]` or `['new']` for the editor. */
   addressSegments(): string[];
   openAddress(segments: readonly string[]): void;
@@ -482,6 +508,8 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
   const specOf = (type: string): MailFactTypeSpec | undefined =>
     getMailFactBuiltinType(type) ?? list.types.find((candidate) => candidate.id === type);
   const { effectiveVariables, narrowerThanDomain, definitionOf } = draftHelpers(specOf);
+  const hasWorkspace = (ed: Editor): boolean => ed.fromRecipe === null && specOf(ed.draft.type) !== undefined;
+  const splitEditor = (ed: Editor): boolean => hasWorkspace(ed) && deps.desktopWorkspace?.() === true;
   /** Where the type editor returns to: the template being edited, or the list. */
   let typeReturn: 'template' | 'list' = 'list';
   let editor: Editor | null = null;
@@ -507,6 +535,8 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     saving: false,
     draft,
     source,
+    reference: 'email',
+    sampleOpen: false,
     pick: null,
     pickTarget: { variable: '', data: '', means: '', normalize: '' },
     constant: { variable: '', value: '' },
@@ -763,7 +793,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       // Drafted for an editor the owner has left: this one is not its.
       if (!stillOpen(session)) return;
       if (snapshotOf(editor!.draft, editor!.source) !== asked) {
-        setEditor({ drafting: { ...DRAFT_IDLE, late: result } });
+        setEditor({ drafting: { ...DRAFT_IDLE, late: result }, reference: 'email' });
         deps.focus('ed:draft-late-keep');
         deps.render();
         return;
@@ -775,6 +805,16 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       deps.render();
     }
   };
+
+  const previewRequest = (draft: Draft, source: Source): MailTemplatePreviewRequest => ({
+    definition: definitionOf(draft, source),
+    ...(source.kind === 'email'
+      ? { source: { email: source.ref } }
+      : source.applied !== null ? { source: { sample: source.applied } } : {}),
+  });
+
+  const previewCurrent = (ed: Editor): boolean =>
+    ed.preview.of === null || ed.preview.of === stable(previewRequest(ed.draft, ed.source));
 
   /** A draft taken into the editor: what the template reads and from which
    *  emails, its name kept when the owner gave one. */
@@ -809,15 +849,10 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     if (editor === null || callers.previewTemplate === undefined) return;
     const { draft, source, session } = editor;
     const mine = ++previewSeq;
-    const asked = snapshotOf(draft, source);
-    const request: MailTemplatePreviewRequest = {
-      definition: definitionOf(draft, source),
-      ...(source.kind === 'email'
-        ? { source: { email: source.ref } }
-        : source.applied !== null ? { source: { sample: source.applied } } : {}),
-    };
-    setEditor({ preview: { loading: true, result: null, error: null, of: asked }, problems: [] });
-    deps.focus('ed:preview');
+    const request = previewRequest(draft, source);
+    const asked = stable(request);
+    setEditor({ reference: 'preview', preview: { loading: true, result: null, error: null, of: asked }, problems: [] });
+    deps.focus(splitEditor(editor) ? 'ed:reference:preview' : 'ed:preview');
     deps.render();
     try {
       const result = await callers.previewTemplate(request);
@@ -825,20 +860,13 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       setEditor({ preview: { loading: false, result, error: null, of: asked } });
     } catch (error) {
       if (!stillOpen(session) || mine !== previewSeq) return;
-      // The problems it names are the asked template's: shown only while the
-      // draft is still that one.
       setEditor({
-        preview: { loading: false, result: null, error: humanizeRpcError(error), of: asked },
-        ...(snapshotOf(editor!.draft, editor!.source) === asked ? { problems: problemsOf(error) } : {}),
+        preview: { loading: false, result: null,
+          error: { message: humanizeRpcError(error), problems: problemsOf(error) }, of: asked },
       });
     }
     deps.render();
   };
-
-  /** What the preview shows, or reads now, is this draft's: one asked for
-   *  before the owner changed the template read another template. */
-  const previewCurrent = (ed: Editor): boolean =>
-    ed.preview.of === null || ed.preview.of === snapshotOf(ed.draft, ed.source);
 
   const save = async (): Promise<void> => {
     if (editor === null || editor.saving || editor.missing) return;
@@ -879,7 +907,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     } catch (error) {
       if (!stillOpen(session)) return;
       setEditor({ saving: false, error: humanizeRpcError(error), problems: problemsOf(error) });
-      deps.focus('ed:save');
+      deps.focus(splitEditor(editor!) ? 'ed:errors' : 'ed:save');
       deps.render();
     }
   };
@@ -981,7 +1009,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       list = {
         ...list,
         backfillForm: list.backfillForm?.template_id === template_id ? null : list.backfillForm,
-        backfill: { job, max_days: list.backfill?.max_days ?? 365 },
+        backfill: { ...list.backfill, job, max_days: list.backfill?.max_days ?? 365 },
       };
       if (list.backfillForm === null) deps.focus(`bf:stop:${template_id}`);
     } catch (error) {
@@ -1062,7 +1090,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     try {
       const job = await callers.cancelBackfill({ job_id });
       if (disposed) return;
-      list = { ...list, backfill: { job, max_days: list.backfill?.max_days ?? 365 } };
+      list = { ...list, backfill: { ...list.backfill, job, max_days: list.backfill?.max_days ?? 365 } };
     } catch (error) {
       if (disposed) return;
       list = { ...list, error: humanizeRpcError(error) };
@@ -1152,11 +1180,11 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       return `
         <div class="mail-facts-backfill" role="group" aria-label="Read past mail with ${e(template.name)}">
           <label>Read the mail of the last <select ${MAIL_FACTS_FIELD_ATTR}="bf:days" ${FOCUS}="bf:days">
-            ${periods.map((days) => option(String(days), `${days} days`, days === form.days)).join('')}
+            ${periods.map((days) => option(String(days), backfillPeriodLabel(days), days === form.days)).join('')}
           </select></label>
           <label><input type="checkbox" ${MAIL_FACTS_FIELD_ATTR}="bf:run" ${FOCUS}="bf:run"${form.run_recipes ? ' checked' : ''}>
             Also run the recipes these facts trigger</label>
-          <p class="mail-facts-subtle">Recued keeps your mail for up to ${max} days, and a mailbox holds only the 30 days before it was added. Past mail stores facts and starts nothing unless you tick the box; runs it starts are marked as runs on past mail.</p>
+          <p class="mail-facts-subtle">${e(backfillReach(list.backfill))} Past mail stores facts and starts nothing unless you tick the box; runs it starts are marked as runs on past mail.</p>
           <div class="mail-facts-template-actions">
             <button type="button" class="data-button" ${actionAttr}="mail-facts-bf-start" data-template-id="${e(template.template_id)}"
               ${FOCUS}="bf:start:${e(template.template_id)}"${running ? ' aria-disabled="true"' : ''}>Start</button>
@@ -1395,38 +1423,44 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
 
   const renderSourceEmail = (ed: Editor): string => {
     const source = ed.source;
+    let body: string;
     if (source.kind === 'sample') {
       const applied = source.applied;
-      return `
-        <section class="mail-facts-editor-block" aria-labelledby="mail-facts-ed-email-title">
-          <h3 class="mail-facts-subheading" id="mail-facts-ed-email-title">The email</h3>
-          <p class="mail-facts-subtle">Paste an email of the kind this template reads, then click its values.</p>
-          <div class="mail-facts-sample">
-            <label>From <input type="text" ${MAIL_FACTS_FIELD_ATTR}="ed:sample-from" ${FOCUS}="ed:sample-from" value="${e(source.sample.from)}" placeholder="UPS &lt;pkginfo@ups.com&gt;"></label>
-            <label>Subject <input type="text" ${MAIL_FACTS_FIELD_ATTR}="ed:sample-subject" ${FOCUS}="ed:sample-subject" value="${e(source.sample.subject)}"></label>
-            <label>Text <textarea rows="8" ${MAIL_FACTS_FIELD_ATTR}="ed:sample-body" ${FOCUS}="ed:sample-body">${e(source.sample.body)}</textarea></label>
-            <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-sample-use" ${FOCUS}="ed:sample-use">${applied === null ? 'Use this email' : 'Use it again'}</button>
-          </div>
-          ${applied !== null ? `${renderDraft(ed)}${renderEmailBody(sampleSender(applied.from), applied.subject, applied.body, [])}` : ''}
-        </section>`;
-    }
-    if (source.error !== null) {
-      return `<section class="mail-facts-editor-block"><p class="mail-facts-error" role="alert">${e(source.error)}</p></section>`;
-    }
-    if (source.content === null) {
-      return '<section class="mail-facts-editor-block"><p class="mail-facts-subtle" aria-live="polite">Reading the email…</p></section>';
-    }
-    const content = source.content;
-    const sender = { name: content.from_name, address: content.email.from };
-    return `
-      <section class="mail-facts-editor-block" aria-labelledby="mail-facts-ed-email-title">
-        <h3 class="mail-facts-subheading" id="mail-facts-ed-email-title">The email</h3>
+      const split = splitEditor(ed);
+      const form = `<div class="mail-facts-sample">
+        <label>From <input type="text" ${MAIL_FACTS_FIELD_ATTR}="ed:sample-from" ${FOCUS}="ed:sample-from" value="${e(source.sample.from)}" placeholder="UPS &lt;pkginfo@ups.com&gt;"></label>
+        <label>Subject <input type="text" ${MAIL_FACTS_FIELD_ATTR}="ed:sample-subject" ${FOCUS}="ed:sample-subject" value="${e(source.sample.subject)}"></label>
+        <label>Text <textarea rows="${split ? 6 : 8}" ${MAIL_FACTS_FIELD_ATTR}="ed:sample-body" ${FOCUS}="ed:sample-body">${e(source.sample.body)}</textarea></label>
+        <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-sample-use" ${FOCUS}="ed:sample-use">${applied === null ? 'Use this email' : 'Use it again'}</button>
+      </div>`;
+      const values = applied === null ? '' : renderEmailBody(sampleSender(applied.from), applied.subject, applied.body, []);
+      const draft = applied === null ? '' : renderDraft(ed);
+      body = split && applied !== null
+        ? `${values}${draft}<details class="mail-facts-sample-editor"${ed.sampleOpen ? ' open' : ''}>
+            <summary ${actionAttr}="mail-facts-ed-sample-edit" ${FOCUS}="ed:sample-edit">Edit pasted email</summary>
+            ${form}
+          </details>`
+        : `<p class="mail-facts-subtle">Paste an email of the kind this template reads, then click its values.</p>
+          ${form}${draft}${values}`;
+    } else if (source.error !== null) {
+      body = `<p class="mail-facts-error" role="alert">${e(source.error)}</p>`;
+    } else if (source.content === null) {
+      body = '<p class="mail-facts-subtle" aria-live="polite">Reading the email…</p>';
+    } else {
+      const content = source.content;
+      const sender = { name: content.from_name, address: content.email.from };
+      body = `
         ${content.read === 'stored'
           ? '<p class="mail-facts-subtle">Recued could not read this email again from your mailbox, so this is the copy it keeps: its text only, without the sender’s name, the HTML or the attachments.</p>'
           : ''}
         ${content.truncated === true ? '<p class="mail-facts-subtle">This long email is shown in part; the template reads all of it.</p>' : ''}
         ${renderDraft(ed)}
-        ${renderEmailBody(sender, content.email.subject, content.body_text, content.attachments)}
+        ${renderEmailBody(sender, content.email.subject, content.body_text, content.attachments)}`;
+    }
+    return `
+      <section class="mail-facts-editor-block" aria-labelledby="mail-facts-ed-email-title">
+        <h3 class="mail-facts-subheading" id="mail-facts-ed-email-title" tabindex="-1" ${FOCUS}="ed:email-title">The email</h3>
+        ${body}
       </section>`;
   };
 
@@ -1450,14 +1484,18 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
               <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-draft-late-keep" ${FOCUS}="ed:draft-late-keep">Keep mine</button></p>`
           : ''}
         ${drafting.error !== null ? `<p class="mail-facts-error" role="alert">${e(drafting.error)}</p>` : ''}
-        ${drafting.done
-          ? `<p class="mail-facts-subtle" role="status">Drafted by AI from this email. Check it with Preview below before you save.</p>
-            ${drafting.dropped.length > 0
-              ? `<details class="mail-facts-dropped"${ed.droppedOpen ? ' open' : ''}><summary ${actionAttr}="mail-facts-ed-dropped" ${FOCUS}="ed:draft-dropped">Left out (${drafting.dropped.length})</summary>
-                  <ul role="list">${drafting.dropped.map((item) => `<li>${e(item)}</li>`).join('')}</ul></details>`
-              : ''}`
-          : ''}
+        ${splitEditor(ed) ? '' : renderDraftReview(ed)}
       </div>`;
+  };
+
+  const renderDraftReview = (ed: Editor): string => {
+    const { drafting } = ed;
+    if (!drafting.done) return '';
+    return `<p class="mail-facts-subtle" role="status">Drafted by AI from this email. Check it with Preview before you save.</p>
+      ${drafting.dropped.length > 0
+        ? `<details class="mail-facts-dropped"${ed.droppedOpen ? ' open' : ''}><summary ${actionAttr}="mail-facts-ed-dropped" ${FOCUS}="ed:draft-dropped">Left out (${drafting.dropped.length})</summary>
+            <ul role="list">${drafting.dropped.map((item) => `<li>${e(item)}</li>`).join('')}</ul></details>`
+        : ''}`;
   };
 
   const renderEmailBody = (
@@ -1466,7 +1504,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     body: string,
     attachments: readonly { readonly filename: string; readonly mime_type: string }[],
   ): string => `
-    <p class="mail-facts-subtle">Click a value to say what it is.</p>
+    <p class="mail-facts-subtle" tabindex="-1" ${FOCUS}="ed:email-values">Click a value to say what it is.</p>
     <dl class="mail-facts-email-head">
       <div><dt>From</dt><dd>${sender.name.length > 0 ? `${pickButton({ source: 'from_name', text: sender.name }, sender.name)} ` : ''}${sender.address.length > 0 ? pickButton({ source: 'from_address', text: sender.address }, sender.address) : ''}</dd></div>
       <div><dt>Subject</dt><dd>${subject.length > 0 ? pickButton({ source: 'subject', text: subject }, subject) : ''}</dd></div>
@@ -1691,31 +1729,70 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       </li>`;
   };
 
-  const renderPreview = (ed: Editor, spec: MailFactTypeSpec): string => {
+  const previewStatus = (ed: Editor, current: boolean): string => {
+    if (!current) return 'The template changed since this preview. Preview again to see what it reads now.';
+    return ed.preview.loading ? 'Reading your mail…' : '';
+  };
+
+  const renderPreviewBody = (ed: Editor, spec: MailFactTypeSpec, current: boolean): string => {
     const { preview } = ed;
+    if (!current || preview.loading) return '';
+    if (preview.error !== null) return `<div role="alert">
+      <p class="mail-facts-error">${e(preview.error.message)}</p>
+      ${preview.error.problems.length > 0
+        ? `<ul class="mail-facts-problems" role="list">${preview.error.problems.map((problem) => `<li>${e(problem)}</li>`).join('')}</ul>`
+        : ''}
+    </div>`;
+    if (preview.result === null) return '<p class="mail-facts-subtle">See what this template reads from this email and your latest mail like it, before you save it.</p>';
+    return `
+      ${preview.result.source !== undefined ? `<ul class="mail-facts-preview" role="list">${renderPreviewEmail(preview.result.source, spec, ed.draft.ai)}</ul>` : ''}
+      <h4 class="mail-facts-subheading">Your latest mail that meets its conditions</h4>
+      ${preview.result.recent.length === 0
+        ? `<p class="mail-facts-subtle">None among the ${preview.result.scanned} newest emails.</p>`
+        : `<ul class="mail-facts-preview" role="list">${preview.result.recent.map((item) => renderPreviewEmail(item, spec, ed.draft.ai)).join('')}</ul>`}`;
+  };
+
+  const renderPreviewButton = (ed: Editor, split: boolean): string => {
+    if (callers.previewTemplate === undefined) return '';
+    const loading = ed.preview.loading && previewCurrent(ed);
+    return `
+        <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-preview" ${FOCUS}="ed:preview"${loading ? ' aria-disabled="true" aria-busy="true"' : ''}
+          aria-controls="${split ? 'mail-facts-ed-reference' : 'mail-facts-ed-preview-panel'}">${split ? 'Run preview' : 'Preview'}</button>`;
+  };
+
+  const renderPreview = (ed: Editor, spec: MailFactTypeSpec, split: boolean): string => {
     if (callers.previewTemplate === undefined) return '';
     const current = previewCurrent(ed);
-    const loading = preview.loading && current;
-    const body = !current
-      ? '<p class="mail-facts-subtle">The template changed since this preview. Preview again to see what it reads now.</p>'
-      : loading
-      ? '<p class="mail-facts-subtle" aria-live="polite">Reading your mail…</p>'
-      : preview.error !== null
-        ? `<p class="mail-facts-error" role="alert">${e(preview.error)}</p>`
-        : preview.result === null
-          ? '<p class="mail-facts-subtle">See what this template reads from this email and your latest mail like it, before you save it.</p>'
-          : `
-            ${preview.result.source !== undefined ? `<ul class="mail-facts-preview" role="list">${renderPreviewEmail(preview.result.source, spec, ed.draft.ai)}</ul>` : ''}
-            <h4 class="mail-facts-subheading">Your latest mail that meets its conditions</h4>
-            ${preview.result.recent.length === 0
-              ? `<p class="mail-facts-subtle">None among the ${preview.result.scanned} newest emails.</p>`
-              : `<ul class="mail-facts-preview" role="list">${preview.result.recent.map((item) => renderPreviewEmail(item, spec, ed.draft.ai)).join('')}</ul>`}`;
     return `
-      <section class="mail-facts-editor-block" aria-labelledby="mail-facts-ed-preview-title" aria-busy="${loading ? 'true' : 'false'}">
-        <h3 class="mail-facts-subheading" id="mail-facts-ed-preview-title">Preview</h3>
-        <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-preview" ${FOCUS}="ed:preview"${loading ? ' aria-disabled="true" aria-busy="true"' : ''}>Preview</button>
-        ${body}
+      <section class="mail-facts-editor-block mail-facts-editor-preview" id="mail-facts-ed-preview-panel"
+        aria-labelledby="mail-facts-ed-preview-title" aria-busy="${ed.preview.loading && current}">
+        <h3 class="mail-facts-subheading" id="mail-facts-ed-preview-title" tabindex="-1" ${FOCUS}="ed:preview-title">Preview</h3>
+        ${split ? '' : renderPreviewButton(ed, false)}
+        <p class="mail-facts-subtle mail-facts-preview-status" role="status">${previewStatus(ed, current)}</p>
+        <div class="mail-facts-preview-body">${renderPreviewBody(ed, spec, current)}</div>
       </section>`;
+  };
+
+  /** Refresh just the preview: repainting the editor would replace the field being typed in. */
+  const refreshPreviewAfterInput = (target: HTMLElement, ed: Editor, wasCurrent: boolean): void => {
+    const current = previewCurrent(ed);
+    if (current === wasCurrent) return;
+    const root = target.closest?.('.mail-facts-editor');
+    if (root == null) return;
+    const loading = current && ed.preview.loading;
+    const button = root.querySelector(`[${FOCUS}="ed:preview"]`);
+    for (const attribute of ['aria-disabled', 'aria-busy']) {
+      if (loading) button?.setAttribute(attribute, 'true');
+      else button?.removeAttribute(attribute);
+    }
+    const panel = root.querySelector('.mail-facts-editor-preview');
+    if (panel === null) return;
+    panel.setAttribute('aria-busy', String(loading));
+    const status = panel.querySelector('.mail-facts-preview-status');
+    if (status !== null) status.textContent = previewStatus(ed, current);
+    const body = panel.querySelector('.mail-facts-preview-body');
+    const spec = specOf(ed.draft.type);
+    if (body !== null && spec !== undefined) body.innerHTML = renderPreviewBody(ed, spec, current);
   };
 
   /** Leaving with unsaved changes: the owner says whether they go. */
@@ -1744,6 +1821,29 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
         <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-type-cancel" ${FOCUS}="ed:type-cancel">Keep ${e(from)}</button></p>`;
   };
 
+  const renderEditorIdentity = (ed: Editor, spec: MailFactTypeSpec | undefined): string => `
+    <div class="mail-facts-editor-top">
+      <label>Name <input type="text" ${MAIL_FACTS_FIELD_ATTR}="ed:name" ${FOCUS}="ed:name" value="${e(ed.draft.name)}"
+        placeholder="${e(definitionOf(ed.draft, ed.source).name)}"></label>
+      <label>Kind of email <select ${MAIL_FACTS_FIELD_ATTR}="ed:type" ${FOCUS}="ed:type"${ed.template_id !== null || ed.saving ? ' disabled' : ''}>
+        ${MAIL_FACT_BUILTIN_TYPES.map((type) => option(type.id, type.name, type.id === ed.draft.type)).join('')}
+        ${list.types.length > 0
+          ? `<optgroup label="Kinds you made">${list.types.map((type) => option(type.id, type.name, type.id === ed.draft.type)).join('')}</optgroup>`
+          : ''}
+        ${callers.createType !== undefined && ed.template_id === null ? option(NEW_TYPE, 'A new kind of email…', false) : ''}
+      </select></label>
+    </div>
+    ${renderPendingType(ed)}
+    ${spec !== undefined ? `<p class="mail-facts-subtle">${e(spec.description)}</p>` : ''}`;
+
+  const renderReferenceSwitch = (current: TemplateReference): string => callers.previewTemplate === undefined ? '' : `
+    <div class="mail-facts-reference-switch" role="group" aria-label="Template reference">
+      <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-reference-email" ${FOCUS}="ed:reference:email"
+        aria-controls="mail-facts-ed-reference" aria-pressed="${current === 'email'}">Email</button>
+      <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-reference-preview" ${FOCUS}="ed:reference:preview"
+        aria-controls="mail-facts-ed-reference" aria-pressed="${current === 'preview'}">Preview</button>
+    </div>`;
+
   const renderEditor = (ed: Editor): string => {
     picks = [];
     const spec = specOf(ed.draft.type);
@@ -1762,10 +1862,34 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
           <p class="mail-facts-error" role="alert">This template no longer exists: it may have been deleted.</p>
         </section>`;
     }
+    const split = splitEditor(ed);
+    const identity = renderEditorIdentity(ed, spec);
+    const definition = spec === undefined ? '' : `${renderRules(ed, spec)}${renderEntrance(ed, spec)}${renderAi(ed, spec)}`;
+    const renderEmail = () => `<div class="mail-facts-editor-email">
+      ${renderSourceEmail(ed)}${spec !== undefined ? renderPickBox(ed, spec) : ''}
+    </div>`;
+    const previewVisible = ed.reference === 'preview' && callers.previewTemplate !== undefined;
+    const fields = split && spec !== undefined
+      ? `<div class="mail-facts-editor-workspace">
+          <div class="mail-facts-editor-definition">${identity}${renderDraftReview(ed)}${definition}</div>
+          <aside class="mail-facts-editor-reference" data-reference="${previewVisible ? 'preview' : 'email'}" aria-label="Template reference">
+            ${renderReferenceSwitch(ed.reference)}
+            <div id="mail-facts-ed-reference">${previewVisible ? renderPreview(ed, spec, true) : renderEmail()}</div>
+          </aside>
+        </div>`
+      : `${identity}${renderEmail()}${definition}${spec !== undefined ? renderPreview(ed, spec, false) : ''}`;
+    const saveButton = ed.fromRecipe === null
+      ? `<button type="button" class="data-button${split ? ' data-button--primary' : ''}" ${actionAttr}="mail-facts-ed-save"
+          ${FOCUS}="ed:save"${ed.saving ? ' aria-disabled="true" aria-busy="true"' : ''}>${ed.saving ? 'Saving…' : 'Save template'}</button>`
+      : '';
+    const closeButton = `<button type="button" class="data-button" ${actionAttr}="mail-facts-ed-back"
+      ${FOCUS}="ed:cancel">${ed.fromRecipe === null ? 'Cancel' : 'Close'}</button>`;
     return `
-      <section class="mail-facts-editor" aria-labelledby="mail-facts-editor-title">
-        <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-back" ${FOCUS}="ed:back">← Templates</button>
-        <h3 class="mail-facts-subheading" id="mail-facts-editor-title" tabindex="-1" ${FOCUS}="ed:title">${heading}</h3>
+      <section class="mail-facts-editor"${split ? ' data-layout="split"' : ''} aria-labelledby="mail-facts-editor-title">
+        <div class="mail-facts-editor-heading">
+          <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-back" ${FOCUS}="ed:back">← Templates</button>
+          <h3 class="mail-facts-subheading" id="mail-facts-editor-title" tabindex="-1" ${FOCUS}="ed:title">${heading}</h3>
+        </div>
         ${ed.fromRecipe !== null
           ? `<div class="mail-facts-notice" role="note">
               <p>This template comes with the recipe ${e(recipeNameOf(ed.fromRecipe))}: its rules update with the recipe, so they are not changed here.</p>
@@ -1776,34 +1900,15 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
             </div>`
           : ''}
         ${renderLeaving(ed)}
-        ${ed.error !== null ? `<p class="mail-facts-error" role="alert">${e(ed.error)}</p>` : ''}
-        ${ed.problems.length > 0 ? `<ul class="mail-facts-problems" role="list">${ed.problems.map((p) => `<li>${e(p)}</li>`).join('')}</ul>` : ''}
+        ${ed.error !== null || ed.problems.length > 0 ? `<div tabindex="-1" ${FOCUS}="ed:errors">
+          ${ed.error !== null ? `<p class="mail-facts-error" role="alert">${e(ed.error)}</p>` : ''}
+          ${ed.problems.length > 0 ? `<ul class="mail-facts-problems" role="list">${ed.problems.map((p) => `<li>${e(p)}</li>`).join('')}</ul>` : ''}
+        </div>` : ''}
         ${ed.fromRecipe !== null ? '<fieldset class="mail-facts-readonly" disabled>' : ''}
-        <div class="mail-facts-editor-top">
-          <label>Name <input type="text" ${MAIL_FACTS_FIELD_ATTR}="ed:name" ${FOCUS}="ed:name" value="${e(ed.draft.name)}"
-            placeholder="${e(definitionOf(ed.draft, ed.source).name)}"></label>
-          <label>Kind of email <select ${MAIL_FACTS_FIELD_ATTR}="ed:type" ${FOCUS}="ed:type"${ed.template_id !== null || ed.saving ? ' disabled' : ''}>
-            ${MAIL_FACT_BUILTIN_TYPES.map((type) => option(type.id, type.name, type.id === ed.draft.type)).join('')}
-            ${list.types.length > 0
-              ? `<optgroup label="Kinds you made">${list.types.map((type) => option(type.id, type.name, type.id === ed.draft.type)).join('')}</optgroup>`
-              : ''}
-            ${callers.createType !== undefined && ed.template_id === null ? option(NEW_TYPE, 'A new kind of email…', false) : ''}
-          </select></label>
-        </div>
-        ${renderPendingType(ed)}
-        ${spec !== undefined ? `<p class="mail-facts-subtle">${e(spec.description)}</p>` : ''}
-        ${renderSourceEmail(ed)}
-        ${spec !== undefined ? renderPickBox(ed, spec) : ''}
-        ${spec !== undefined ? renderRules(ed, spec) : ''}
-        ${spec !== undefined ? renderEntrance(ed, spec) : ''}
-        ${spec !== undefined ? renderAi(ed, spec) : ''}
-        ${spec !== undefined ? renderPreview(ed, spec) : ''}
+        ${fields}
         ${ed.fromRecipe !== null ? '</fieldset>' : ''}
-        <div class="mail-facts-editor-actions">
-          ${ed.fromRecipe === null
-            ? `<button type="button" class="data-button" ${actionAttr}="mail-facts-ed-save" ${FOCUS}="ed:save"${ed.saving ? ' aria-disabled="true" aria-busy="true"' : ''}>${ed.saving ? 'Saving…' : 'Save template'}</button>`
-            : ''}
-          <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-back" ${FOCUS}="ed:cancel">${ed.fromRecipe === null ? 'Cancel' : 'Close'}</button>
+        <div class="mail-facts-editor-actions"${split ? ' role="group" aria-label="Template actions"' : ''}>
+          ${split ? `${renderPreviewButton(ed, true)}${closeButton}${saveButton}` : `${saveButton}${closeButton}`}
         </div>
         ${ed.saved && unsaved(ed) ? '<p class="mail-facts-subtle" role="status">Saved. Your changes since are not saved yet.</p>' : ''}
         <p class="mail-facts-subtle">A saved template reads the mail that arrives from now on.</p>
@@ -2019,6 +2124,9 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
         case 'mail-facts-ed-dropped':
           if (editor !== null) setEditor({ droppedOpen: !editor.droppedOpen });
           return true;
+        case 'mail-facts-ed-sample-edit':
+          if (editor !== null) setEditor({ sampleOpen: !editor.sampleOpen });
+          return true;
         case 'mail-facts-ed-type-confirm':
           if (editor?.pendingType != null) {
             switchType(editor.pendingType.type);
@@ -2028,7 +2136,6 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
           return true;
         case 'mail-facts-ed-draft-late-use':
           if (editor?.drafting.late != null) applyDraft(editor.drafting.late);
-          deps.focus('ed:draft');
           return true;
         case 'mail-facts-ed-draft-late-keep':
           if (editor !== null) setEditor({ drafting: { ...editor.drafting, late: null } });
@@ -2048,11 +2155,12 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
             editor = {
               ...editor,
               source: { kind: 'sample', sample, applied: sample },
+              sampleOpen: false,
               draft: editor.draft.conditions.length === 0
                 ? { ...editor.draft, conditions: suggestConditions(from) }
                 : editor.draft,
             };
-            deps.focus('ed:sample-use');
+            deps.focus(splitEditor(editor) ? 'ed:email-values' : 'ed:sample-use');
             deps.render();
           }
           return true;
@@ -2096,6 +2204,17 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
             deps.render();
           }
           return true;
+        case 'mail-facts-ed-reference-email':
+        case 'mail-facts-ed-reference-preview': {
+          if (editor === null || !splitEditor(editor) || callers.previewTemplate === undefined) return true;
+          const reference = action === 'mail-facts-ed-reference-email' ? 'email' : 'preview';
+          if (editor.reference !== reference) {
+            setEditor({ reference });
+            deps.focus(`ed:reference:${reference}`);
+            deps.render();
+          }
+          return true;
+        }
         case 'mail-facts-ed-preview':
           // One at a time from the button; a Draft may start a newer one. One
           // still reading a template changed since is no longer this one's.
@@ -2295,6 +2414,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       if (typeEditor.isOpen()) return typeEditor.handleInput(target);
       const field = target.getAttribute(MAIL_FACTS_FIELD_ATTR);
       if (field === null || editor === null) return false;
+      const wasCurrent = previewCurrent(editor);
       const value = (target as HTMLInputElement).value ?? '';
       if (field === 'ed:name') setDraft({ name: value });
       else if (field === 'ed:ai-prompt') setDraft({ ai: { ...editor.draft.ai, prompt: value } });
@@ -2313,7 +2433,32 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       } else {
         return false;
       }
+      refreshPreviewAfterInput(target, editor, wasCurrent);
       return true;
+    },
+
+    workspaceChanged: (active) => {
+      if (typeEditor.isOpen() || editor === null || editor.loading || editor.missing || !hasWorkspace(editor)) return;
+      const key = active?.getAttribute(FOCUS);
+      const split = splitEditor(editor);
+      if (split) {
+        // A field in the stacked layout can be in either reference view.
+        if (active?.closest('.mail-facts-editor-email')) {
+          setEditor({ reference: 'email', sampleOpen: editor.sampleOpen || key?.startsWith('ed:sample-') === true });
+        } else if (active?.closest('.mail-facts-editor-preview')) {
+          setEditor({ reference: 'preview' });
+        }
+      }
+      if (key?.startsWith('ed:')) {
+        let focus = key;
+        if (!split) {
+          if (key === 'ed:reference:email') focus = 'ed:email-title';
+          if (key === 'ed:reference:preview') focus = 'ed:preview-title';
+          if (key === 'ed:sample-edit') focus = 'ed:sample-from';
+        }
+        deps.focus(focus);
+      }
+      deps.render();
     },
 
     addressSegments: () => (editor === null ? [] : [editor.template_id ?? 'new']),
@@ -2369,7 +2514,11 @@ export const MAIL_FACT_TEMPLATES_STYLES = (host: string): string => MAIL_FACT_TY
 [${host}] .mail-facts-backfill label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 [${host}] .mail-facts-backfill[role="status"] { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; }
 [${host}] .mail-facts-editor { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-[${host}] .mail-facts-editor > .data-button:first-child { align-self: flex-start; }
+[${host}] .mail-facts-editor-heading, [${host}] .mail-facts-editor-email {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+}
+[${host}] .mail-facts-editor > .data-button:first-child,
+[${host}] .mail-facts-editor-heading > .data-button { align-self: flex-start; }
 [${host}] .mail-facts-editor-top { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 [${host}] .mail-facts-editor-top label, [${host}] .mail-facts-sample label { display: grid; gap: 2px; font-size: 12px; color: var(--muted); min-width: 0; }
 [${host}] .mail-facts-editor-top input { width: 24em; }
@@ -2423,6 +2572,72 @@ export const MAIL_FACT_TEMPLATES_STYLES = (host: string): string => MAIL_FACT_TY
 [${host}] .mail-facts-ai-slots > .mail-facts-ai-data, [${host}] .mail-facts-ai-slots > p { flex: 1 1 100%; }
 [${host}] .mail-facts-ai-data { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 [${host}] .mail-facts-ai-data label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+[${host}] .mail-facts-editor[data-layout="split"] { gap: 12px; }
+[${host}] .mail-facts-editor[data-layout="split"] .mail-facts-editor-heading {
+  flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+}
+[${host}] .mail-facts-editor[data-layout="split"] .mail-facts-editor-heading h3 {
+  margin: 0; font-size: 18px; overflow-wrap: anywhere;
+}
+[${host}] .mail-facts-editor-workspace {
+  display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: start; gap: 16px;
+}
+[${host}] :is(.mail-facts-editor-definition, .mail-facts-editor-reference) {
+  display: grid; gap: 12px; min-width: 0; padding: 14px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+}
+[${host}] .mail-facts-editor-reference[data-reference="preview"] { position: sticky; inset-block-start: 8px; }
+[${host}] .mail-facts-reference-switch {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 4px;
+  border-radius: var(--wc-radius, 9px); background: var(--surface-subtle);
+}
+[${host}] .mail-facts-reference-switch .data-button {
+  min-width: 0; background: transparent; border-color: transparent; color: var(--muted);
+}
+[${host}] .mail-facts-reference-switch .data-button[aria-pressed="true"] {
+  background: var(--surface); border-color: var(--border); color: var(--fg);
+}
+[${host}] .mail-facts-editor-workspace .mail-facts-editor-top {
+  display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 8px;
+}
+[${host}] .mail-facts-editor-workspace :is(.mail-facts-editor-top, .mail-facts-constant) :is(input, select) { min-width: 0; width: 100%; }
+[${host}] .mail-facts-editor-workspace .mail-facts-editor-block { padding-top: 12px; }
+[${host}] .mail-facts-editor-workspace .mail-facts-subheading { margin: 0 0 8px; }
+[${host}] .mail-facts-editor-reference .mail-facts-editor-block { padding: 0; border: 0; }
+[${host}] .mail-facts-editor-reference .mail-facts-editor-block > h3 {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+[${host}] .mail-facts-editor-reference .mail-facts-sample { margin-block: 8px 12px; }
+[${host}] .mail-facts-editor-reference .mail-facts-sample > .data-button { justify-self: start; }
+[${host}] .mail-facts-sample-editor { margin-block-start: 8px; font-size: 13px; }
+[${host}] .mail-facts-sample-editor summary { cursor: pointer; }
+[${host}] .mail-facts-editor-reference .mail-facts-preview-body > h4 { margin-top: 12px; }
+[${host}] .mail-facts-editor-reference .mail-facts-preview-item { overflow-wrap: anywhere; }
+[${host}] .mail-facts-editor-definition .mail-facts-rules li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 8px;
+  padding: 8px; border-radius: var(--wc-radius, 9px); background: var(--surface-subtle);
+}
+[${host}] .mail-facts-editor-definition .mail-facts-rule-how { grid-column: 1; }
+[${host}] .mail-facts-editor-definition .mail-facts-rule-target { overflow-wrap: anywhere; }
+[${host}] .mail-facts-editor-definition .mail-facts-rules .data-button { grid-area: 1 / 2 / 3; }
+[${host}] .mail-facts-editor-definition .mail-facts-constant {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end;
+}
+[${host}] .mail-facts-editor-definition .mail-facts-constant label { display: grid; gap: 2px; min-width: 0; }
+[${host}] .mail-facts-editor-definition .mail-facts-conditions { margin-block: 6px 8px; }
+[${host}] .mail-facts-editor-definition .mail-facts-conditions li {
+  display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .9fr) minmax(0, .75fr) auto; gap: 6px;
+  padding: 8px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px);
+}
+[${host}] .mail-facts-editor-definition .mail-facts-conditions select { min-width: 0; width: 100%; }
+[${host}] .mail-facts-editor-definition .mail-facts-conditions select:nth-of-type(3) { grid-column: 3 / -1; }
+[${host}] .mail-facts-editor-definition .mail-facts-conditions input { grid-column: 1 / 4; width: 100%; }
+[${host}] .mail-facts-editor[data-layout="split"] .mail-facts-editor-actions {
+  position: sticky; inset-block-end: 0; z-index: 2;
+  padding: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+}
+[${host}] .mail-facts-editor[data-layout="split"] .mail-facts-editor-actions [${FOCUS}="ed:cancel"] { margin-inline-start: auto; }
+[${host}] .mail-facts-editor-workspace :is(button, input, textarea, select, summary) { scroll-margin-block: 8px 64px; }
 @media (max-width: 720px) {
   [${host}] .mail-facts-editor-top input { min-width: 0; width: 100%; }
   [${host}] .mail-facts-editor-top label { width: 100%; }

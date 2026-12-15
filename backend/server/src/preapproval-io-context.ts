@@ -8,6 +8,15 @@ import type { ResolvedCall } from '@recued/ingredients';
 import type { CliInvocationCall } from '@recued/engine';
 import type { LLMProviderInvocation, PinnedSlot } from '@recued/llm';
 import type { DispatchRequest, ReviewedBridgeDispatch } from './bridges/dispatcher.js';
+import type { ReviewedCalendarCreateProof } from './collections/calendar/provider.js';
+
+export interface ReviewedCalendarCreateDispatch {
+  calendar_id: string;
+  proof: ReviewedCalendarCreateProof;
+  assertCurrent(): void;
+  beforeSend(): void;
+  afterReturn(): void;
+}
 
 export interface PreapprovalIoContext {
   scheduledMailFollowUp?(input: Record<string, unknown>): {
@@ -19,17 +28,27 @@ export interface PreapprovalIoContext {
   } | undefined>;
   beforeCalendarProvider?(review: import('@recued/contracts').ResourceReview, external: boolean): Promise<void>;
   afterCalendarProvider?(): void;
+  prepareCalendarCreate?(input: Record<string, unknown>): Promise<ReviewedCalendarCreateDispatch>;
   prepareDomCommand(call: ResolvedCall, request: DispatchRequest, index: number): Promise<ReviewedBridgeDispatch>;
   aiSlot(): PinnedSlot;
   coversAiFileAsk(input: Record<string, unknown>, recordId: string): boolean;
   readAiFile(recordId: string): Promise<FileReadResponse>;
   readHttpFile(recordId: string): Promise<FileReadResponse>;
   beforeAiProvider(call: ResolvedCall, request: LLMProviderInvocation): Promise<void>;
+  /** D-261 — `beforeAiProvider`'s check once more, without awaiting, in the synchronous step that hands
+   *  the request to the provider: nothing can run between it and the send. Refuses unless that
+   *  handoff passed for this attempt. */
+  recheckAiProvider(): void;
+  markAiProviderEntered(): void;
   beforeCliProvider(call: CliInvocationCall): Promise<void>;
   validateProvider(family: PreapprovalBindingFamily, call: ResolvedCall,
     target?: { expected: string; actual: string }): Promise<void>;
   beforeProvider(family: PreapprovalBindingFamily, call: ResolvedCall,
     target?: { expected: string; actual: string }): Promise<void>;
+  /** D-261 — the check `beforeProvider` passed, once more, without awaiting, at each HTTP or MCP write
+   *  after it (the fetch, the stream send): nothing can run between it and the request leaving. Does
+   *  nothing before that handoff, or once the call has returned. */
+  recheckProvider(): void;
   coversMailAttachmentAsks(input: Record<string, unknown>): boolean;
   validateMail(instance: string, input: MailSendInput): void;
   readMailAttachment(recordId: string, index: number, deps: FileReadDeps): Promise<FileReadResponse>;

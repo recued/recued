@@ -23,9 +23,11 @@ import type {
   ProviderSyncCallback,
   ProviderSyncEvent,
 } from '../collections/mail/provider.js';
-import type { Collection } from '../collections/types.js';
+import { createInstanceStore } from '../collections/instance-store.js';
+import type { CollectionRecord, MailInboxListRequest } from '@recued/contracts';
 
 const BIG_QUOTA = 100 * 1024 * 1024;
+const OUTLOOK_INBOX = 'AAMk-outlook-inbox';
 
 const mkMessage = (overrides: Partial<CanonicalMessage> = {}): CanonicalMessage => ({
   source_id: 'msg-1',
@@ -49,6 +51,8 @@ const mkMessage = (overrides: Partial<CanonicalMessage> = {}): CanonicalMessage 
 // ────────────────────────────────────────────────────────────────
 
 interface StubProviderHooks {
+  kind?: 'gmail' | 'graph' | 'imap';
+  now?: () => number;
   /** Called on `connect` — lets tests inject failures. */
   onConnect?: () => Promise<void>;
   /** Messages fed through `initialScan`. */
@@ -76,11 +80,12 @@ const makeStubProvider = (slug: string, hooks: StubProviderHooks = {}): StubProv
   let connectCalls = 0;
   let closeCalls = 0;
   const provider: MailProvider = {
-    kind: 'imap',
+    kind: hooks.kind ?? 'imap',
     slug,
     sendCapable: false,
     mutationCapable: false,
     accountEmail: '',
+    ...(hooks.kind === 'graph' ? { inboxFolderId: async () => OUTLOOK_INBOX } : {}),
     async connect() {
       connectCalls++;
       if (hooks.onConnect) await hooks.onConnect();
@@ -128,7 +133,8 @@ interface Harness {
   bus: WarehouseEventBus;
   events: WarehouseEvent[];
   stub: StubProviderHandle;
-  collection: Collection;
+  collection: MailCollection;
+  instances?: ReturnType<typeof createInstanceStore>;
   close(): Promise<void>;
 }
 
@@ -144,19 +150,21 @@ const newHarness = (hooks: StubProviderHooks = {}, configOverrides: Partial<Mail
   const events: WarehouseEvent[] = [];
   bus.subscribe('**', (e) => { events.push(e); });
   const stub = makeStubProvider('work', hooks);
+  const instances = hooks.kind === 'gmail' || hooks.kind === 'graph' ? createInstanceStore({ db, now: hooks.now }) : undefined;
+  instances?.upsert({ platform: 'mail', slug: 'work', adapter_type: stub.provider.kind, config: {},
+    caps: { read: 'yes', write: 'no', delete: 'no', watch: 'realtime', mirror: 'required', auth: 'oauth', path_style: 'uri' },
+    auth_state: 'healthy', last_synced_at: null });
   const config: MailCollectionConfig = {
     backfill_days: 30,
-    retention_days: 365,
-    quota_bytes: BIG_QUOTA,
     ...configOverrides,
   };
   const collection = createMailCollection({
     db, blobs, gate, bus, slug: 'work',
     provider: stub.provider,
-    config: () => config,
+    config: () => config, instances, now: hooks.now,
   });
   return {
-    dir, db, gate, blobs, bus, events, stub, collection,
+    dir, db, gate, blobs, bus, events, stub, collection, instances,
     async close() {
       await collection.close();
       db.close();
@@ -167,6 +175,119 @@ const newHarness = (hooks: StubProviderHooks = {}, configOverrides: Partial<Mail
 
 let h: Harness;
 afterEach(async () => { await h?.close(); });
+
+const inboxQuery = { slug: 'work', view: 'inbox', status: 'all', direction: 'all', attachments: false, limit: 30 } as const;
+const snoozeFixture = async (kind: 'gmail' | 'graph' = 'gmail') => {
+  const now = { at: 1_700_000_010_000 };
+  const folder = kind === 'graph' ? OUTLOOK_INBOX : 'INBOX';
+  h = newHarness({ kind, now: () => now.at, scanMessages: [
+    mkMessage({ source_id: 'first', received_at: now.at - 300 }),
+    mkMessage({ source_id: 'latest', received_at: now.at - 200 }),
+    mkMessage({ source_id: 'other', thread_id: 'T-2', received_at: now.at - 100 }),
+  ].map(message => ({ ...message, folder_or_label: folder })) });
+  await h.collection.sync.start();
+  const inbox = h.collection.inboxSnooze!;
+  const anchor = h.collection.list({ platform: 'mail', slug: 'work', filters: { thread_id: 'T-1' } })[0]!;
+  const incarnation = h.instances!.getIncarnation!('mail', 'work')!;
+  const request = { slug: 'work', record_id: anchor.record_id, expected_incarnation: incarnation,
+    expected_thread_id: 'T-1', expected_revision: null };
+  const list = (query?: Partial<MailInboxListRequest>) => inbox.list({ ...inboxQuery, ...query }, folder);
+  return { now, inbox, anchor, request, list, folder };
+};
+
+describe('Gmail Inbox snooze', () => {
+  it('sets aside a whole thread and pages it back at its due time using the return order', async () => {
+    const f = await snoozeFixture();
+    const until = f.now.at + 1000;
+    const snooze = f.inbox.change({ ...f.request, action: 'snooze', until });
+    expect(f.list().records.map(row => row.source_id)).toEqual(['other']);
+    expect(f.list({ view: 'snoozed' }).records).toMatchObject([{ source_id: 'latest', snoozed_until: until,
+      snooze_scope: { expected_revision: snooze.revision, expected_incarnation: f.request.expected_incarnation } }]);
+    expect(f.list().next_wake_at).toBe(until);
+    expect(h.collection.get(f.anchor.record_id)).toEqual(f.anchor);
+    f.now.at = until;
+    const first = f.list({ limit: 1 }).records[0]!;
+    expect(first).toMatchObject({ source_id: 'latest', received_at: f.anchor.received_at, sort_at: until, returned_at: until });
+    expect(f.list({ before: { record_id: first.record_id, sort_at: first.sort_at } }).records.map(row => row.source_id))
+      .toEqual(['other', 'first']);
+    expect(f.list({ view: 'snoozed' }).records).toEqual([]);
+  });
+
+  it('returns on a new inbound provider arrival and refuses a stale or replaced mailbox snooze', async () => {
+    const f = await snoozeFixture();
+    const until = f.now.at + 10_000;
+    const saved = f.inbox.change({ ...f.request, action: 'snooze', until });
+    expect(() => f.inbox.change({ ...f.request, action: 'return' })).toThrow(expect.objectContaining({ code: 'resource_changed' }));
+    const deliver = (message: CanonicalMessage) => h.stub.push({ kind: 'created', source_id: message.source_id, message });
+    await deliver(mkMessage({ source_id: 'history', received_at: f.now.at + 50, provider_received_at: f.now.at - 1 }));
+    await deliver(mkMessage({ source_id: 'sent', direction: 'outbound', provider_received_at: f.now.at + 1 }));
+    expect(f.inbox.read('T-1')).toEqual(saved);
+    f.now.at += 100;
+    await deliver(mkMessage({ source_id: 'reply', received_at: f.now.at - 2000, provider_received_at: f.now.at }));
+    expect(f.list().records[0]).toMatchObject({ source_id: 'reply', returned_at: f.now.at });
+    expect(f.list({ view: 'snoozed' }).records).toHaveLength(0);
+    const reopened = f.inbox.read('T-1')!;
+    const snoozedAgain = f.inbox.change({ ...f.request, expected_revision: reopened.revision, action: 'snooze', until });
+    const returned = f.inbox.change({ ...f.request, expected_revision: snoozedAgain.revision, action: 'return' });
+    expect(returned.until).toBeNull();
+    expect(f.list({ view: 'snoozed' }).records).toHaveLength(0);
+    h.instances!.delete('mail', 'work');
+    expect(h.db.prepare('SELECT COUNT(*) FROM mail_inbox_snoozes').pluck().get()).toBe(0);
+    expect(() => f.inbox.change({ ...f.request, expected_revision: returned.revision, action: 'snooze', until }))
+      .toThrow(expect.objectContaining({ code: 'resource_changed' }));
+    expect(f.inbox.read('T-1')).toBeUndefined();
+  });
+});
+
+describe('Outlook Inbox snooze', () => {
+  it('returns for a newly synced Inbox reply to the exact conversation', async () => {
+    const f = await snoozeFixture('graph');
+    const until = f.now.at + 60_000;
+    expect(f.inbox.read('T-1')).toBeUndefined();
+    expect(() => f.inbox.change({ ...f.request, action: 'snooze', until }, 'Inbox'))
+      .toThrow(expect.objectContaining({ code: 'resource_changed' }));
+    const saved = f.inbox.change({ ...f.request, action: 'snooze', until }, f.folder);
+    const deliver = (sourceId: string, fields: Partial<CanonicalMessage> = {}) => h.stub.push({
+      kind: 'updated', source_id: sourceId,
+      message: mkMessage({ source_id: sourceId, folder_or_label: f.folder, received_at: f.now.at, provider_received_at: f.now.at, ...fields }),
+    });
+    f.now.at += 100;
+    await deliver('old', { provider_received_at: f.now.at - 200 });
+    await deliver('sent', { direction: 'outbound' });
+    await deliver('filed', { folder_or_label: 'opaque-archive' });
+    await deliver('different-thread', { thread_id: 'T-2' });
+    expect(f.inbox.read('T-1')).toEqual(saved);
+    expect(f.list().records.map(row => row.source_id)).toEqual(['different-thread', 'other']);
+    f.now.at += 100;
+    await deliver('reply');
+    expect(f.list().records[0]).toMatchObject({ source_id: 'reply', returned_at: f.now.at });
+    expect(f.list({ view: 'snoozed' }).records).toEqual([]);
+    expect(f.inbox.read('T-1', f.folder)).toMatchObject({ until: null });
+  });
+
+  it('uses current Inbox membership when a snoozed Outlook message moves to a new source ID', async () => {
+    const f = await snoozeFixture('graph');
+    const until = f.now.at + 60_000;
+    f.inbox.change({ ...f.request, action: 'snooze', until }, f.folder);
+    const other = f.list().records.find(row => row.source_id === 'other')!;
+    f.inbox.change({ ...f.request, record_id: other.record_id, expected_thread_id: 'T-2', action: 'snooze', until }, f.folder);
+    const file = async (message: CollectionRecord, source_id: string) => {
+      await h.stub.push({ kind: 'deleted', source_id: message.source_id });
+      await h.stub.push({ kind: 'updated', source_id, message: mkMessage({
+        source_id, thread_id: String(message.hot_fields.thread_id), folder_or_label: 'opaque-archive',
+        received_at: message.received_at, provider_received_at: message.received_at,
+      }) });
+    };
+    await file(f.anchor, 'moved-latest');
+    await file(other, 'moved-other');
+    expect(f.list().records).toEqual([]);
+    expect(f.inbox.list({ ...inboxQuery, view: 'snoozed' }).records.map(row => row.source_id).sort())
+      .toEqual(['moved-latest', 'moved-other']);
+    f.now.at = until;
+    expect(f.list().records).toMatchObject([{ source_id: 'first', received_at: until - 60_300, returned_at: until }]);
+    expect(f.inbox.read('T-2', f.folder)).toBeUndefined();
+  });
+});
 
 // ────────────────────────────────────────────────────────────────
 // Initial scan
@@ -412,10 +533,10 @@ describe('MailCollection — lifecycle', () => {
 // ────────────────────────────────────────────────────────────────
 
 describe('MailCollection — retention', () => {
-  it('delegates runRetention to the underlying pruner', async () => {
-    h = newHarness({}, { retention_days: 0 });
+  it('D-413 slice 5 — runRetention deletes nothing: retention is off for mail, whatever its row once held', async () => {
+    h = newHarness({}, { retention_days: 1 } as never);
     await h.collection.sync.start();
     const res = await h.collection.runRetention();
-    expect(res.skipped_reason).toBe('retention_disabled');
+    expect(res).toMatchObject({ pruned_count: 0, skipped_reason: 'retention_disabled' });
   });
 });

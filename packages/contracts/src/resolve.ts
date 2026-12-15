@@ -8,6 +8,7 @@ import type { RefHint } from './values.js';
 import { isRefHint, isRef, hasInterpolation } from './values.js';
 import { soqlLikeOperand, soqlQuotedLiteral } from './soql.js';
 import { toRecentMs } from './recent-date.js';
+import { parseBrowserJsonDecode, parseBrowserJsonLookup, parseBrowserRowExpression, parseBrowserRowLookup } from './browser-row-conditional.js';
 
 const PROTOTYPE_SENSITIVE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -224,6 +225,8 @@ export const formatHint = (value: unknown, hint: RefHint): string => {
  *  (config / step / …) still resolves. Default off — no behavior change. */
 export interface ResolveOpts {
   deferItem?: boolean;
+  /** Browser Act resolves row expressions and JSON assembly against its retained data. */
+  deferBrowserRowConditional?: boolean;
   /** D-177 P1b — leave `{{vault.*}}` refs intact (raw). The commit Gateway's
    *  action-identity hash basis is the RESOLVED-minus-vault payload (N.2):
    *  config / step / item / context resolve normally, but a vault ref must
@@ -354,6 +357,8 @@ export const resolveValue = (
 ): unknown => {
   if (!isRef(value)) return value;
   let str = value as string;
+  if (opts?.deferBrowserRowConditional && (parseBrowserRowExpression(str) || parseBrowserRowLookup(str)
+    || parseBrowserJsonLookup(str) || parseBrowserJsonDecode(str))) return str;
 
   if (hasNestedRef(str)) {
     // `deferItem` intentionally does NOT touch nested resolution: a `{{item.*}}`

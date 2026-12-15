@@ -94,7 +94,7 @@ export const handleSignoffList = (deps: ReceptionRpcDeps, input: QuoteSignoffLis
 
 export const handleSignoffPrepare = (deps: ReceptionRpcDeps, input: QuoteSignoffPrepareInput, caller: Caller) => run(async () => {
   const service = serviceFor(deps, caller);
-  shape(input, ['quote_id', 'scope', 'display_name', 'task_title', 'invoice_ref', 'vat_amount', 'issued_on', 'due_on', 'expiry_days']);
+  shape(input, ['quote_id', 'scope', 'display_name', 'task_title', 'invoice_ref', 'vat_amount', 'issued_on', 'due_on', 'expiry_days', 'billing']);
   const signoff = service.prepare(input);
   try {
     const draft = endpointDraft(deps, signoff.signoff_id);

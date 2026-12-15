@@ -14,6 +14,7 @@ import {
 import { hashRecipe } from '@recued/recipes';
 import { createManifestRegistry } from '../manifest-loader.js';
 import { createRecipeStore } from '../recipe-store.js';
+import { createChatTier2Dispatch, type ChatToolHandlerDeps } from '../chat-tool-handlers.js';
 
 /** D-222 Slice A — the wiring half of the declaration boundary.
  *
@@ -279,6 +280,30 @@ describe('D-222 Slice A — declaration check at the execute boundary', () => {
     const err = await refusalFor({ staus: 'closed' });
     expect(err.code).toBe(UNDECLARED_CONFIG_ARGUMENT);
     expect(err.status).toBe(400);
+  });
+
+  it('lets a chat recipe caller repair an undeclared argument using the public schema', async () => {
+    const deps = makeDeps();
+    deps.recipeStore.register({
+      ...buildRecipe(),
+      variables: { source: null, delimiter: ',', private_key: { type: 'secret', label: 'Private key' } },
+    });
+    const dispatch = createChatTier2Dispatch({
+      getRecipeStore: () => deps.recipeStore,
+      getExecuteRecipe: () => (request) => handleExecute(deps, request),
+    } as ChatToolHandlerDeps);
+    const tool = `test/${RECIPE_ID}`;
+    const context = { channel: 'internal_function_call', session_id: 'session', turn_id: 'turn' } as const;
+    const result = await dispatch(tool, { file_ref: 'file:observed' }, context);
+    expect(result).toMatchObject({ ok: false, reason: 'invalid_args', detail: expect.stringContaining('"file_ref"') });
+    if (result.ok) throw new Error('Expected a wire argument refusal');
+    expect(result.detail).toContain('Required arguments are "source"');
+    expect(result.detail).toContain('"delimiter"');
+    expect(result.detail).not.toContain('private_key');
+    expect(executeRecipeMock).not.toHaveBeenCalled();
+
+    expect((await dispatch(tool, { source: 'file:observed' }, context)).ok).toBe(true);
+    expect(executeRecipeMock).toHaveBeenCalledTimes(1);
   });
 
   it('carries the finding as typed details, not prose', async () => {

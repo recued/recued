@@ -38,7 +38,7 @@ const read = (over: Record<string, unknown> = {}) =>
 const write = { id: 'mark', ingredient: 'mark-write', input: { key: 'marks.meeting-1', value: true } } as unknown as RecipeStep;
 
 /** Run `recipe` twice on one cache; report each ingredient's calls and options. */
-const runTwice = async (recipe: RecipeDefinition, classify = true) => {
+const runTwice = async (recipe: RecipeDefinition, classify = true, extra: Partial<ExecutionContext> = {}) => {
   const store = createInMemoryStore();
   const calls: Array<{ slug: string; options: StepOptions | undefined }> = [];
   const executor: IngredientExecutor = vi.fn(async (slug, _input, _output, options) => {
@@ -56,6 +56,7 @@ const runTwice = async (recipe: RecipeDefinition, classify = true) => {
         : { cacheable: true, ttl_seconds: 60, category: slug === 'ai-summarize' ? 'ai' : 'data' },
     },
     ...(classify ? { stepEffect: (step: RecipeStep) => EFFECT[String((step as { ingredient?: unknown }).ingredient)] ?? 'other' } : {}),
+    ...extra,
   });
   const first = await executeRecipe(ctx());
   const second = await executeRecipe(ctx());
@@ -109,6 +110,22 @@ describe('read fresh before a write', () => {
   it('⛔ …even when the trigger step names its own cache', async () => {
     const gate = { id: 'gate', ingredient: 'mark-read', input: { key: 'marks.meeting-1' }, cache: 'any' };
     const { calls } = await runTwice(recipeOf({ trigger_steps: [gate as never], steps: [] }));
+    expect(calls('mark-read').every((c) => c.options?.cache === 'fresh')).toBe(true);
+  });
+
+  /** D-410 ruling 16, part 5 — a check's recipe only reads, so the rule above never makes it fresh; yet its reads decide
+   *  another call's write, and §3.8 says a check reads fresh, never from a cache. The host marks the whole run. */
+  it('⛔ a check\'s evidence run reads everything fresh, through both tiers, in a recipe that only reads', async () => {
+    const { calls } = await runTwice(recipeOf({ steps: [read()] }), true, { allReadsFresh: true });
+    expect(calls('mark-read')).toHaveLength(2);
+    expect(calls('mark-read').every((c) => c.options?.cache === 'fresh')).toBe(true);
+  });
+
+  it('⛔ …above a step that names its own cache, and in its prefetch', async () => {
+    const pre = { id: 'pre_seen', ingredient: 'mark-read', input: { key: 'marks.meeting-2' }, cache: 'any' };
+    const { calls } = await runTwice(recipeOf({ prefetch_steps: [pre as never], steps: [read({ cache: 'any' })] }), false,
+      { allReadsFresh: true });
+    expect(calls('mark-read')).toHaveLength(4);
     expect(calls('mark-read').every((c) => c.options?.cache === 'fresh')).toBe(true);
   });
 

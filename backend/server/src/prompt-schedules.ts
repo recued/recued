@@ -1,7 +1,8 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { isChatModelSourceId, type ChatModelHint, type ChatModelRoutingLayer, type ChatModelSourceId } from '@recued/contracts';
-import { RpcError, type PromptSchedule, type PromptScheduleInput,
+import { RpcError, readReminderEventReference, type CalendarFollowUpPromptAnchor, type CalendarFollowUpPromptIssue,
+  type PromptSchedule, type PromptScheduleInput,
   type PromptScheduleTarget, type PromptScheduleUpdate, type ScheduledPromptOrigin,
   type ChatTurnAcceptance, type ChatQueuedTurnStatus } from '@recued/contracts';
 import { nextCronMatch } from '@recued/scheduler';
@@ -18,13 +19,19 @@ import { createPromptScheduleSkipClock } from './prompt-schedule-skip.js';
 import { createPromptScheduleBulk, type PromptScheduleMutationHooks } from './prompt-schedule-bulk.js';
 import { createPromptSchedulePause } from './prompt-schedule-pause.js';
 import { createPromptScheduleRuns } from './prompt-schedule-runs.js';
+import type { CalendarReminderReader } from './reminders/calendar-event-reminders.js';
 
 /** D-338 slice 3 — what the feature that owns a schedule may do that the screens and tools may not:
  *  see it in a list, and change it. */
 export interface PromptScheduleOwnerAccess {
   readonly managed?: boolean;
 }
-const MANAGED_REFUSAL = 'This schedule belongs to the Agenda. Change it on the Agenda card in Settings → Approval & notifications.';
+/** 2026-12-01 — how many occurrences a missed recurring clock moves past in one tick (`currentOccurrence`): a daily one
+ *  missed four years, or an hourly one two months. */
+const CATCH_UP_STEPS = 1500;
+// 2026-12-05 (the owner: "lets continue on the still to do items") — where it is changed now: the streams took the Agenda
+//   over when the server started (D-340 §3.6), and Settings' Agenda card only points to Today. And the notes (§12).
+const MANAGED_REFUSAL = 'This schedule belongs to your daily or weekly stream. Its AI suggestions are changed in the stream\'s settings on Today, where you can also add your own notes for them.';
 
 /** D-338 — what a feature that owns schedules says of one run before it starts: run it, or skip it
  *  because there is nothing to do (the Agenda's suggestions on a day with nothing on). A gate that
@@ -35,6 +42,16 @@ type Row = { schedule_id: string; session_id: string; revision: number; enabled:
   next_run_at: number | null; payload: string; creation_hash: string };
 type Occurrence = { occurrence_id: string; schedule_id: string; session_id: string;
   revision: number; due_at: number; turn_id: string | null; payload: string };
+type CalendarRunState = CalendarFollowUpPromptIssue | 'started';
+const eventRunTime = (endAt: number | undefined, minutes: number): number | undefined => {
+  if (endAt === undefined) return undefined;
+  const at = endAt + minutes * 60_000;
+  return Number.isSafeInteger(at) && Number.isFinite(new Date(at).getTime()) ? at : undefined;
+};
+const calendarIssue = (issue: CalendarFollowUpPromptIssue): string =>
+  issue === 'event_cancelled' ? 'This event was cancelled.'
+    : issue === 'event_changed' ? 'This event no longer has a supported end time.'
+    : 'Recued could not verify this event. Check its calendar and try again.';
 const bad = (message: string): never => { throw new RpcError('bad_request', message, 400); };
 const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return bad('Expected an object.');
@@ -71,6 +88,12 @@ export const createPromptSchedules = (deps: {
       revision INTEGER NOT NULL, enabled INTEGER NOT NULL, next_run_at INTEGER, payload TEXT NOT NULL, creation_hash TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS chat_prompt_schedules_due ON chat_prompt_schedules(enabled, next_run_at);
+    CREATE TABLE IF NOT EXISTS chat_prompt_calendar_follow_up (
+      schedule_id TEXT PRIMARY KEY REFERENCES chat_prompt_schedules(schedule_id) ON DELETE CASCADE,
+      event_key TEXT NOT NULL,
+      state TEXT CHECK(state IN ('unconfirmed', 'event_cancelled', 'event_changed', 'started'))
+    );
+    CREATE INDEX IF NOT EXISTS chat_prompt_calendar_follow_up_event ON chat_prompt_calendar_follow_up(event_key);
     CREATE TABLE IF NOT EXISTS chat_prompt_occurrences (
       occurrence_id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL,
       session_id TEXT NOT NULL REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
@@ -90,6 +113,21 @@ export const createPromptSchedules = (deps: {
         (SELECT turn_id FROM chat_prompt_occurrences WHERE schedule_id=OLD.schedule_id);
     END;
   `);
+  let calendar: CalendarReminderReader | undefined;
+  const calendarState = db.prepare('SELECT state FROM chat_prompt_calendar_follow_up WHERE schedule_id=?');
+  const setCalendarState = db.prepare('UPDATE chat_prompt_calendar_follow_up SET state=? WHERE schedule_id=?');
+  const calendarStateOf = (id: string): CalendarRunState | null => {
+    const stored = calendarState.get(id) as { state: CalendarRunState | null } | undefined;
+    return stored?.state ?? null;
+  };
+  const calendarRun = async (anchor: CalendarFollowUpPromptAnchor, active?: () => boolean):
+  Promise<{ at: number; startAt: number; title?: string } | { issue: CalendarFollowUpPromptIssue }> => {
+    const timing = await calendar?.verify(anchor.event, active).catch(() => null);
+    if (!timing) return { issue: 'unconfirmed' };
+    if ('issue' in timing) return timing;
+    const at = eventRunTime(timing.endAt, anchor.minutes_after_end);
+    return at === undefined ? { issue: 'event_changed' } : { at, startAt: timing.startAt, title: timing.title };
+  };
   const health = createPromptScheduleHealthStore(db);
   const skipClock = createPromptScheduleSkipClock(db, now);
   ensurePromptScheduleDoneTables(db);
@@ -138,7 +176,8 @@ export const createPromptSchedules = (deps: {
     if (!found) throw new RpcError('not_found', 'Scheduled prompt no longer exists.', 404);
     const saved = await decode<PromptSchedule>(found.payload, found.session_id, id);
     const latest = db.prepare(`SELECT o.occurrence_id, o.turn_id, o.due_at, o.revision, q.status FROM chat_prompt_occurrences o
-      LEFT JOIN chat_turn_queue q ON q.turn_id=o.turn_id WHERE o.schedule_id=? ORDER BY o.due_at DESC, o.rowid DESC LIMIT 1`)
+      LEFT JOIN chat_turn_queue q ON q.turn_id=o.turn_id WHERE o.schedule_id=?
+      ORDER BY ${saved.calendar_follow_up ? 'o.rowid DESC' : 'o.due_at DESC, o.rowid DESC'} LIMIT 1`)
       .get(id) as { occurrence_id: string; turn_id: string | null; due_at: number; revision: number; status: PromptSchedule['last_status'] } | undefined;
     const schedule: PromptSchedule = { ...saved, notify_on_done: saved.notify_on_done === true,
       model_source_id: saved.model_source_id ?? null,
@@ -149,9 +188,15 @@ export const createPromptSchedules = (deps: {
     const blocked = ['queued', 'running', 'cancelling', 'needs_approval'].includes(outcome.last_outcome?.status ?? '')
       || ['awaiting_execution', 'action_held'].includes(outcome.last_outcome?.reason ?? '');
     const admitted = found.admitted_turn_id ?? (latest?.occurrence_id === `${id}:${found.revision}:${found.next_run_at}` ? latest.turn_id : null);
-    return { ...schedule, ...outcome, run_history_available: saved.managed_by === undefined ? true : undefined, bulk_control_available: saved.managed_by === undefined ? true : undefined,
+    const calendarState = saved.calendar_follow_up ? calendarStateOf(id) : null;
+    const calendarResume = saved.calendar_follow_up && !schedule.enabled && calendarState !== 'started'
+      && calendarState !== 'event_cancelled' && !hasPending(id, found.revision);
+    return { ...schedule, ...outcome, run_history_available: saved.managed_by === undefined ? true : undefined,
+      bulk_control_available: saved.managed_by === undefined && !saved.calendar_follow_up ? true : undefined,
       timed_pause: pauseClock.view(schedule), skip_state: skipClock.view(schedule), scheduling_issue: currentPromptQueueIssue({ ...found, admitted_turn_id: admitted }), run_request_scope: deps.instanceId,
-      run_now_available: !blocked && !outcome.pending_approvals && !outcome.pending_work && !hasPending(id, found.revision) };
+      run_now_available: saved.calendar_follow_up ? undefined : !blocked && !outcome.pending_approvals && !outcome.pending_work && !hasPending(id, found.revision),
+      ...(saved.calendar_follow_up ? { calendar_resume_available: Boolean(calendarResume),
+        calendar_issue: calendarState && calendarState !== 'started' ? calendarState : undefined } : {}) };
   };
   const runs = createPromptScheduleRuns({ db, get, decode, readPlans: deps.readPlans });
   // A managed schedule is its owner's to show: every list but the owner's leaves it out.
@@ -175,17 +220,22 @@ export const createPromptSchedules = (deps: {
   };
   const next = (input: PromptScheduleInput): number | null => input.mode === 'one_shot'
     ? Date.parse(input.run_at!) : nextCronMatch(input.cron_expression!.split(' '), Math.floor(now() / 60000) * 60000 + 60000, undefined, input.time_zone);
-  const create = async (raw: unknown, creationId: string, check = false,
-    owner: { readonly managed_by?: 'agenda' } = {}): Promise<PromptSchedule | null> => {
+  const creationRemoved = db.prepare('SELECT 1 FROM chat_prompt_schedule_tombstones WHERE schedule_id=?');
+  const creationKey = (creationId: string) => {
     text(creationId, 'Creation ID', 300);
     const id = `ps_${hash(creationId).slice(0, 32)}`;
-    const removed = () => !!db.prepare('SELECT 1 FROM chat_prompt_schedule_tombstones WHERE schedule_id=?').get(id);
-    if (removed()) throw new RpcError('conflict', 'This creation request was removed. Use a new creation ID for a new schedule.', 409);
+    if (creationRemoved.get(id)) {
+      throw new RpcError('conflict', 'This creation request was removed. Use a new creation ID for a new schedule.', 409);
+    }
+    return id;
+  };
+  type NewPrompt = Pick<PromptSchedule, 'title' | 'prompt' | 'mode' | 'time_zone' | 'run_at' | 'cron_expression'
+    | 'notify_on_done' | 'model_source_id' | 'managed_by' | 'calendar_follow_up' | 'next_run_at'>;
+  const persistNew = async (id: string, identity: string, check: boolean,
+    resolve: () => NewPrompt | Promise<NewPrompt>): Promise<PromptSchedule | null> => {
     const found = row(id);
-    const input = validate(raw, !!found);
     const key = deps.getKey ? await deps.getKey() : undefined;
     if (deps.getKey && !key) throw new Error('Chat vault is locked.');
-    const identity = JSON.stringify(owner.managed_by ? { ...input, managed_by: owner.managed_by } : input);
     const fingerprint = key ? createHmac('sha256', key).update(identity).digest('hex') : hash(identity);
     if (found) {
       if (found.creation_hash !== fingerprint) throw new RpcError('conflict', 'This creation ID already names another scheduled prompt.', 409);
@@ -194,18 +244,20 @@ export const createPromptSchedules = (deps: {
     if ((db.prepare('SELECT COUNT(*) AS n FROM chat_prompt_schedules').get() as { n: number }).n >= 200) return bad('At most 200 scheduled prompts can be saved.');
     if (check) return null;
     const session_id = `scheduled-${randomUUID()}`;
-    const { run_at, ...settings } = input;
-    const made: PromptSchedule = { ...settings, ...(run_at ? { run_at: Date.parse(run_at) } : {}),
-      notify_on_done: input.notify_on_done === true, ...(owner.managed_by ? { managed_by: owner.managed_by } : {}),
-      schedule_id: id, session_id, revision: 1, enabled: true, created_at: now(), next_run_at: next(input),
+    const settings = await resolve();
+    const made: PromptSchedule = { ...settings, schedule_id: id, session_id, revision: 1, enabled: true, created_at: now(),
       last_run_at: null, last_turn_id: null, last_status: null };
     const payload = await encode(made, session_id, id);
     const inserted = db.transaction(() => {
-      if (removed()) throw new RpcError('conflict', 'This creation request was removed.', 409);
+      if (creationRemoved.get(id)) throw new RpcError('conflict', 'This creation request was removed.', 409);
       if (row(id)) return false;
       if ((db.prepare('SELECT COUNT(*) AS n FROM chat_prompt_schedules').get() as { n: number }).n >= 200) return bad('At most 200 scheduled prompts can be saved.');
-      store.createSession({ id: session_id, title: input.title });
+      store.createSession({ id: session_id, title: made.title });
       db.prepare('INSERT INTO chat_prompt_schedules VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, session_id, 1, 1, made.next_run_at, payload, fingerprint);
+      if (made.calendar_follow_up) {
+        db.prepare('INSERT INTO chat_prompt_calendar_follow_up(schedule_id,event_key) VALUES(?,?)')
+          .run(id, hash(JSON.stringify(made.calendar_follow_up.event)));
+      }
       watchDone(id, made.notify_on_done === true, made.created_at);
       return true;
     }).immediate();
@@ -213,6 +265,47 @@ export const createPromptSchedules = (deps: {
     if (committed.creation_hash !== fingerprint) throw new RpcError('conflict', 'This creation ID already names another scheduled prompt.', 409);
     if (inserted) { recordChange('created', id, 1); announce(committed.session_id); }
     return get(id);
+  };
+  const create = async (raw: unknown, creationId: string, check = false,
+    owner: { readonly managed_by?: 'agenda' } = {}): Promise<PromptSchedule | null> => {
+    const id = creationKey(creationId);
+    const input = validate(raw, !!row(id));
+    const identity = JSON.stringify(owner.managed_by ? { ...input, managed_by: owner.managed_by } : input);
+    return persistNew(id, identity, check, () => {
+      const { run_at, ...settings } = input;
+      return { ...settings, ...owner, ...(run_at ? { run_at: Date.parse(run_at) } : {}),
+        notify_on_done: input.notify_on_done === true, next_run_at: next(input) };
+    });
+  };
+  const forEvent = async (raw: unknown): Promise<PromptSchedule[] | PromptSchedule> => {
+    const args = object(raw);
+    const event = readReminderEventReference(args.event);
+    if (!event) return bad('Choose the saved calendar event again.');
+    if (args.action === 'list') {
+      const ids = db.prepare(`SELECT s.schedule_id FROM chat_prompt_schedules s
+        JOIN chat_prompt_calendar_follow_up c ON c.schedule_id=s.schedule_id WHERE c.event_key=? ORDER BY s.rowid DESC`)
+        .all(hash(JSON.stringify(event))) as Array<{ schedule_id: string }>;
+      return Promise.all(ids.map(({ schedule_id }) => get(schedule_id)));
+    }
+    if (args.action !== 'create') return bad('Choose whether to view or schedule follow-up prompts.');
+    const minutes = args.minutes_after_end;
+    if (typeof minutes !== 'number' || !Number.isSafeInteger(minutes) || minutes < 1 || minutes > 10_080) {
+      return bad('Choose a delay between 1 minute and 7 days.');
+    }
+    if (args.notify_on_done !== undefined && typeof args.notify_on_done !== 'boolean') return bad('Notify when done must be true or false.');
+    const time_zone = text(args.time_zone, 'Timezone', 100);
+    try { new Intl.DateTimeFormat('en', { timeZone: time_zone }).format(0); } catch { return bad('Choose a valid IANA timezone.'); }
+    const calendar_follow_up = { event, minutes_after_end: minutes };
+    const settings = { title: text(args.title, 'Title', 160), prompt: text(args.prompt, 'Prompt', 32000),
+      time_zone, mode: 'one_shot' as const, notify_on_done: args.notify_on_done === true, calendar_follow_up };
+    const id = creationKey(text(args.creation_id, 'Creation ID', 300));
+    const saved = await persistNew(id, JSON.stringify(settings), false, async () => {
+      const confirmed = await calendarRun(calendar_follow_up);
+      if ('issue' in confirmed) throw new RpcError('resource_changed', calendarIssue(confirmed.issue), 409);
+      if (confirmed.at <= now()) return bad('Choose a delay that gives a future run time.');
+      return { ...settings, run_at: confirmed.at, next_run_at: confirmed.at };
+    });
+    return saved!;
   };
   const target = (raw: unknown): Row => {
     const args = object(raw), id = text(args.schedule_id, 'Schedule ID', 100);
@@ -238,8 +331,9 @@ export const createPromptSchedules = (deps: {
     if (!Number.isSafeInteger(args.expected_revision) || Number(args.expected_revision) < 1) return bad('An expected_revision is required to edit a schedule.');
     const before = target(args), old = await get(before.schedule_id);
     if (old.managed_by !== undefined && !access.managed) throw new RpcError('forbidden', MANAGED_REFUSAL, 403);
-    const keepPastTime = old.mode === 'one_shot' && !old.enabled
-      && (args.run_at === undefined || typeof args.run_at === 'string' && Date.parse(args.run_at) === old.run_at);
+    const sameInstant = args.run_at === undefined || typeof args.run_at === 'string' && Date.parse(args.run_at) === old.run_at;
+    if (old.calendar_follow_up && !sameInstant) return bad('This prompt runs after its calendar event.');
+    const keepPastTime = old.mode === 'one_shot' && (!old.enabled || Boolean(old.calendar_follow_up)) && sameInstant;
     const input = validate({ title: old.title, prompt: old.prompt, mode: old.mode, time_zone: old.time_zone,
       ...(old.run_at !== undefined ? { run_at: new Date(old.run_at).toISOString() } : {}),
       ...(old.cron_expression ? { cron_expression: old.cron_expression } : {}),
@@ -247,7 +341,8 @@ export const createPromptSchedules = (deps: {
       ...Object.fromEntries(Object.entries(args).filter(([key]) => ['title', 'prompt', 'time_zone', 'run_at', 'cron_expression', 'notify_on_done', 'model_source_id'].includes(key))) }, keepPastTime);
     if (check) return null;
     const { last_outcome: _outcome, pending_approvals: _approvals, pending_work: _work,
-      run_now_available: _available, run_request_scope: _scope, skip_state: _skip, run_history_available: _history, timed_pause: _pause, bulk_control_available: _bulk, ...definition } = old;
+      run_now_available: _available, run_request_scope: _scope, skip_state: _skip, run_history_available: _history, timed_pause: _pause, bulk_control_available: _bulk,
+      calendar_issue: _calendarIssue, calendar_resume_available: _calendarResume, ...definition } = old;
     const changed: PromptSchedule = { ...definition, title: input.title, prompt: input.prompt, time_zone: input.time_zone,
       notify_on_done: input.notify_on_done === true, model_source_id: input.model_source_id ?? null,
       ...(input.run_at ? { run_at: Date.parse(input.run_at) } : {}), ...(input.cron_expression ? { cron_expression: input.cron_expression } : {}),
@@ -257,7 +352,8 @@ export const createPromptSchedules = (deps: {
       const current = target({ schedule_id: old.schedule_id, expected_revision: before.revision });
       if (current.enabled !== before.enabled) throw new RpcError('conflict', 'This prompt resumed while its edit was being prepared. Refresh and review it.', 409);
       const sameTiming = old.time_zone === input.time_zone && old.cron_expression === input.cron_expression;
-      const nextAt = sameTiming && skipClock.keepsNext(old.schedule_id, current.next_run_at) ? current.next_run_at : changed.next_run_at;
+      const keepClock = old.calendar_follow_up || sameTiming && skipClock.keepsNext(old.schedule_id, current.next_run_at);
+      const nextAt = keepClock ? current.next_run_at : changed.next_run_at;
       if (!sameTiming) skipClock.invalidate(old.schedule_id);
       cancelQueued(old.schedule_id);
       db.prepare('UPDATE chat_prompt_schedules SET revision=?, next_run_at=CASE WHEN enabled=1 THEN ? ELSE NULL END, payload=? WHERE schedule_id=?')
@@ -274,14 +370,22 @@ export const createPromptSchedules = (deps: {
     if (saved.managed_by !== undefined && !access.managed) throw new RpcError('forbidden', MANAGED_REFUSAL, 403);
     if (action === 'resume' && before.enabled === 1) return check ? null : saved;
     let nextAt = before.next_run_at;
-    if (action === 'resume') {
+    if (action === 'resume' && saved.calendar_follow_up) {
+      if (!saved.calendar_resume_available) throw new RpcError('conflict', 'This event follow-up cannot be resumed.', 409);
+      const confirmed = await calendarRun(saved.calendar_follow_up);
+      if ('issue' in confirmed) throw new RpcError('resource_changed', calendarIssue(confirmed.issue), 409);
+      nextAt = confirmed.at;
+    } else if (action === 'resume') {
       if (saved.mode === 'one_shot' && (saved.run_at ?? 0) <= now()) return bad('Choose a new future time before resuming this one-off request.');
       nextAt = saved.mode === 'one_shot' ? saved.run_at! : nextCronMatch(saved.cron_expression!.split(' '), now() + 60000, undefined, saved.time_zone);
     }
     if (check) return null;
     db.transaction(() => {
       const current = target({ schedule_id: before.schedule_id, expected_revision: before.revision });
-      if (current.enabled !== before.enabled) throw new RpcError('conflict', 'This prompt resumed while its change was being prepared. Refresh and review it.', 409);
+      if (current.enabled !== before.enabled || action === 'resume' && saved.calendar_follow_up
+        && (calendarStateOf(saved.schedule_id) === 'started' || hasPending(saved.schedule_id, current.revision))) {
+        throw new RpcError('conflict', 'This prompt changed while its change was being prepared. Refresh and review it.', 409);
+      }
       hooks?.check();
       if (action === 'remove') db.prepare('DELETE FROM chat_prompt_schedules WHERE schedule_id=?').run(before.schedule_id);
       else if (action === 'pause' || before.enabled !== 1) {
@@ -290,6 +394,7 @@ export const createPromptSchedules = (deps: {
         cancelQueued(before.schedule_id);
         db.prepare('UPDATE chat_prompt_schedules SET enabled=?, revision=revision+1, next_run_at=? WHERE schedule_id=?')
           .run(action === 'resume' ? 1 : 0, action === 'resume' ? nextAt : null, before.schedule_id);
+        if (action === 'resume' && saved.calendar_follow_up) setCalendarState.run(null, saved.schedule_id);
         hooks?.committed();
       }
     }).immediate();
@@ -331,6 +436,7 @@ export const createPromptSchedules = (deps: {
     const before = target(args), workStamp = promptScheduleWorkStamp(db, before);
     const saved = await get(before.schedule_id);
     const admittedDuringRead = replay(); if (admittedDuringRead) return admittedDuringRead;
+    if (saved.calendar_follow_up) throw new RpcError('conflict', 'This prompt runs after its calendar event.', 409);
     if (!saved.run_now_available) throw new RpcError('conflict', 'This schedule has a run or action waiting. Review it before starting another run.', 409);
     const at = now(), payload = await encode(saved, saved.session_id, `occurrence:${id}`);
     const receipt = await queue.submit({ family: 'scheduled_prompt', session_id: saved.session_id,
@@ -361,8 +467,8 @@ export const createPromptSchedules = (deps: {
     if (!current || current.revision !== occurrence.revision) {
       await queue.cancel(command.session_id, turn); return { turn_id: turn };
     }
-    db.prepare('UPDATE chat_prompt_occurrences SET turn_id=? WHERE occurrence_id=?').run(turn, key);
     const saved = await decode<PromptSchedule>(occurrence.payload, occurrence.session_id, `occurrence:${key}`);
+    if (!saved.calendar_follow_up) db.prepare('UPDATE chat_prompt_occurrences SET turn_id=? WHERE occurrence_id=?').run(turn, key);
     assertActive();
     // D-341 slice B3 — the version of the text this occurrence runs, from its own snapshot: a
     // pre-approval for an edited prompt never covers a run of the old one, nor the other way round.
@@ -371,7 +477,39 @@ export const createPromptSchedules = (deps: {
       ...(manual ? { trigger: 'manual' as const } : {}), prompt_sha256: await promptVersionOf(saved.prompt) };
     // D-344 slice D — the schedule's model, as the chat's picker sends one; else the chat's default.
     const model_pref = saved.model_source_id && deps.modelPrefFor ? deps.modelPrefFor(saved.model_source_id) : undefined;
+    let calendarRefs: import('@recued/contracts').ChatCalendarRef[] | undefined;
+    if (saved.calendar_follow_up) {
+      const anchor = saved.calendar_follow_up;
+      const active = () => {
+        try { assertActive(); } catch { return false; }
+        return occurrence.turn_id === turn && row(saved.schedule_id)?.revision === occurrence.revision
+          && calendarStateOf(saved.schedule_id) === null;
+      };
+      if (!active()) { await queue.cancel(command.session_id, turn); return { turn_id: turn }; }
+      const verified = await calendarRun(anchor, active);
+      if (!active()) { await queue.cancel(command.session_id, turn); return { turn_id: turn }; }
+      // The queue may have waited while the event moved. Only this admitted
+      // turn can consume the clock. An unsafe or premature run stops here.
+      const movedLater = 'at' in verified && verified.at > now();
+      const started = !('issue' in verified) && !movedLater;
+      db.transaction(() => {
+        if (movedLater) {
+          db.prepare('UPDATE chat_prompt_schedules SET revision=revision+1, enabled=1, next_run_at=? WHERE schedule_id=?')
+            .run(verified.at, saved.schedule_id);
+        } else {
+          setCalendarState.run('issue' in verified ? verified.issue : 'started', saved.schedule_id);
+        }
+      }).immediate();
+      if (!started || 'issue' in verified) {
+        await queue.cancel(command.session_id, turn);
+        announce(saved.session_id);
+        return { turn_id: turn };
+      }
+      calendarRefs = [{ slug: anchor.event.slug, record_id: anchor.event.record_id,
+        start_at: verified.startAt, ...(verified.title ? { title: verified.title } : {}) }];
+    }
     return deps.runTurn({ session_id: saved.session_id, message: saved.prompt, picker_state: { current: 'self' },
+      ...(calendarRefs ? { calendar_refs: calendarRefs } : {}),
       model_routing_snapshot: queue.routing(saved.session_id), time_zone: saved.time_zone,
       ...(model_pref !== undefined ? { model_pref } : {}),
       scheduled_prompt: origin, queue_turn_id: turn, assert_active: assertActive, complete_turn: complete });
@@ -386,11 +524,50 @@ export const createPromptSchedules = (deps: {
   const readDue = (through: number): DueRow[] => (dueCursor === undefined
     ? dueFromStart.all(through)
     : dueAfterCursor.all(through, dueCursor.at, dueCursor.rowid)) as DueRow[];
+  /** 2026-12-01 — the occurrence a gated recurring clock stands for at `at`: its due one, or, when later occurrences have
+   *  passed too (the server was off, or a drive's clock jumped), the latest of them. Found by the year time-lapse: a
+   *  morning's suggestions due six days before were gated as that day's and skipped, and the next run, worked out from a
+   *  minute on, was tomorrow's: today's passed unrun and the stream went without them. The missed ones are not run; the
+   *  latest stands for them, as a pause's end keeps the current minute (`prompt-schedule-pause.ts`). Only a gated clock:
+   *  its owner decides by the occurrence's day, while an owner's own prompt runs once after downtime either way, its run
+   *  dated by the first one missed. At most `CATCH_UP_STEPS` occurrences a tick: one long missed goes on from there. */
+  const currentOccurrence = (schedule: PromptSchedule, due: number, at: number): number => {
+    const fields = schedule.cron_expression!.split(' ');
+    let current = due;
+    for (let step = 0; step < CATCH_UP_STEPS; step += 1) {
+      const later = nextCronMatch(fields, current + 60000, undefined, schedule.time_zone);
+      if (later === null || later > at) return current;
+      current = later;
+    }
+    return current;
+  };
+  const readCalendarClocks = db.prepare(`SELECT s.* FROM chat_prompt_schedules s
+    JOIN chat_prompt_calendar_follow_up c ON c.schedule_id=s.schedule_id
+    WHERE s.enabled=1 AND c.state IS NULL`);
+  const moveCalendarClock = db.prepare(`UPDATE chat_prompt_schedules SET next_run_at=?
+    WHERE schedule_id=? AND revision=? AND enabled=1 AND next_run_at=?`);
+  const refreshCalendarClocks = async (closed: () => boolean): Promise<void> => {
+    const reader = calendar;
+    if (!reader) return;
+    for (const before of readCalendarClocks.all() as Row[]) {
+      if (closed()) return;
+      try {
+        const anchor = (await decode<PromptSchedule>(before.payload, before.session_id, before.schedule_id)).calendar_follow_up;
+        if (closed() || !anchor) continue;
+        const timing = reader.saved(anchor.event);
+        if ('issue' in timing) continue;
+        const at = eventRunTime(timing.endAt, anchor.minutes_after_end);
+        if (at !== undefined && at !== before.next_run_at
+          && moveCalendarClock.run(at, before.schedule_id, before.revision, before.next_run_at).changes) announce(before.session_id);
+      } catch { /* A missing or unreadable mirror is checked at admission to Chat. */ }
+    }
+  };
   let ticking: Promise<void> | undefined;
   const tick = (closed: () => boolean = () => false): Promise<void> => {
     if (ticking) return ticking;
     ticking = (async () => {
       await pauseClock.wake(closed);
+      await refreshCalendarClocks(closed);
       const tickAt = now();
       // Finish the current pass before following newer recurrences. A moving
       // cutoff could otherwise keep earlier schedules behind the cursor forever.
@@ -401,7 +578,8 @@ export const createPromptSchedules = (deps: {
         through = tickAt;
         due = readDue(through);
       }
-      for (const before of due) {
+      for (let position = 0; position < due.length; position += 1) {
+        const before = due[position]!;
         if (closed()) break;
         // Advance even past busy or unavailable rows. Rowid breaks equal-time
         // ties in the existing due index; each tick still checks at most 100.
@@ -418,6 +596,21 @@ export const createPromptSchedules = (deps: {
         // D-338 — an owned run with nothing to do is not queued: no model call, nothing written in
         // its conversation. The clock moves on as if it had run. A run already admitted is kept.
         const gate = !admitted && saved.managed_by !== undefined && saved.mode === 'recurring' ? runGates.get(saved.managed_by) : undefined;
+        // 2026-12-01 — a gated clock later occurrences have passed too is gated as the latest of them
+        // (`currentOccurrence`), whose day its owner decides by: moved there, it is taken again in this pass.
+        if (gate) {
+          const current = currentOccurrence(saved, before.next_run_at!, tickAt);
+          if (current !== before.next_run_at) {
+            const moved = db.transaction(() => {
+              const row_ = row(before.schedule_id);
+              if (closed() || !row_ || row_.revision !== before.revision || row_.enabled !== 1 || row_.next_run_at !== before.next_run_at) return false;
+              db.prepare('UPDATE chat_prompt_schedules SET next_run_at=? WHERE schedule_id=?').run(current, before.schedule_id);
+              return true;
+            }).immediate();
+            if (moved) due.splice(position + 1, 0, { ...before, next_run_at: current });
+            continue;
+          }
+        }
         if (gate) {
           let verdict: 'run' | 'skip' = 'run';
           try { verdict = await gate(saved, before.next_run_at!); } catch { verdict = 'run'; }
@@ -434,6 +627,24 @@ export const createPromptSchedules = (deps: {
         const at = before.next_run_at!;
         const id = `${before.schedule_id}:${before.revision}:${at}`;
         const payload = await encode(saved, saved.session_id, `occurrence:${id}`);
+        if (saved.calendar_follow_up) {
+          // Store the occurrence and consume the clock in the turn's own
+          // admission transaction. A crash or lost receipt cannot queue it twice.
+          await queue.submit({ family: 'scheduled_prompt', session_id: saved.session_id,
+            message: saved.prompt, input: { occurrence_id: id } }, id, true, turn => {
+            const current = row(saved.schedule_id);
+            if (closed() || !current || current.revision !== before.revision || current.enabled !== 1
+              || current.next_run_at !== at || hasPending(saved.schedule_id, current.revision)) {
+              throw new RpcError('conflict', 'The event follow-up changed while it was being queued.', 409);
+            }
+            db.prepare('INSERT INTO chat_prompt_occurrences VALUES (?, ?, ?, ?, ?, ?, ?)')
+              .run(id, saved.schedule_id, saved.session_id, saved.revision, at, turn, payload);
+            db.prepare('UPDATE chat_prompt_schedules SET enabled=0, next_run_at=NULL WHERE schedule_id=?').run(saved.schedule_id);
+            return undefined;
+          });
+          announce(saved.session_id);
+          continue;
+        }
         const claimed = db.transaction(() => {
           const current = row(before.schedule_id);
           if (closed() || !current || current.revision !== before.revision || current.enabled !== 1 || current.next_run_at !== at) return false;
@@ -500,7 +711,8 @@ export const createPromptSchedules = (deps: {
     return { title: saved.title, prompt_sha256: await promptVersionOf(saved.prompt) };
   };
   return { list, get, create, update, control, bulk, runNow, previewSkip, changeSkip, runs, previewPause: pauseClock.preview, pauseUntil: pauseClock.change, tick, beforeDeleteSession, isFailureCurrent, recordFailure,
-    promptVersion,
+    promptVersion, forEvent,
+    setCalendarReader: (reader: CalendarReminderReader | undefined): void => { calendar = reader; },
     setRunGate: (owner: 'agenda', gate: PromptScheduleRunGate | undefined): void => {
       if (gate) runGates.set(owner, gate); else runGates.delete(owner);
     },

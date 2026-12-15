@@ -15,8 +15,8 @@ import {
 
 describe('R19 — reception sections vocabulary', () => {
   it('keeps customer work and setup in deliberate navigation groups', () => {
-    expect(RECEPTION_SECTIONS.map(s=>s.id)).toEqual(['inbox','jobs','records','signoffs','accounts','receivables','followups','abuse','endpoints']);
-    expect(RECEPTION_NAV_GROUPS.map(s=>s.label)).toEqual(['Inbox','Customer work','Records','Manage']);
+    expect(RECEPTION_SECTIONS.map(s=>s.id)).toEqual(['inbox','replies','jobs','records','signoffs','accounts','receivables','followups','polls','sessions','abuse','endpoints']);
+    expect(RECEPTION_NAV_GROUPS.map(s=>s.label)).toEqual(['Inbox','Replies due','Customer work','Records','Manage']);
     expect(RECEPTION_CUSTOMER_SECTIONS).toEqual(['jobs','signoffs','accounts','receivables','followups']);
   });
 

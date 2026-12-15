@@ -40,6 +40,7 @@
  *  contract is `packages/gateway/src/preflight-reconciliation.ts`.
  */
 
+import { endHeldCall, endHeldRun } from './knot-exits.js';
 import { randomUUID } from 'node:crypto';
 import { browserTrials } from './bridges/browser-trials.js';
 import {
@@ -66,6 +67,7 @@ import {
   readKindGrantOffer,
   RUN_QUESTION_EACH_STEP,
   type RunQuestionAnswer,
+  isHeldRunAnchorStatus,
 } from '@recued/contracts';
 import type { PreflightAskContext, PreflightResumer } from '@recued/gateway';
 import {
@@ -87,6 +89,7 @@ import { observeResumedChatToolCall } from './chat-tool-call-context.js';
 import { captureQualityDelegationSignal } from './quality-delegation-signal-capture.js';
 import {
   denyRawOp,
+  RAW_OP_NOT_WAITING_FOR_ITS_TIME,
   resumeRawOp,
   type RawOpResumeOutcome,
 } from './raw-op-dispatch.js';
@@ -102,6 +105,7 @@ import {
   type GatedActionStore,
 } from './gated-action-store.js';
 import { requiredResumeBearerToolNames } from './recipe-resume-authority.js';
+import { approvalRecoveryTarget } from './approval-recovery-target.js';
 import type { QualityDelegationSignalStore } from './storage/quality-delegation-signal-store.js';
 import type {
   ApprovedRunFailure,
@@ -1150,6 +1154,8 @@ type RawGatedActionStart =
 const markRawGatedActionDispatching = async (
   store: GatedActionStore | undefined,
   checkpoint: Checkpoint,
+  /** D-410 slice 10 — what the receipt says as it is claimed: an approval's, unless nobody's yes let it go. */
+  status_message = 'Approved; claiming the held raw operation for dispatch.',
 ): Promise<RawGatedActionStart> => {
   if (store === undefined) return { kind: 'legacy_without_receipt' };
   const action = await store.getByCheckpoint(checkpoint.checkpoint_id);
@@ -1168,7 +1174,7 @@ const markRawGatedActionDispatching = async (
   const claim = await store.claimDispatch(action.action_ref, {
     checkpoint_id: checkpoint.checkpoint_id,
     attempt_id: randomUUID(),
-    status_message: 'Approved; claiming the held raw operation for dispatch.',
+    status_message,
   });
   const marked = claim.record;
   if (marked === null) {
@@ -1194,6 +1200,8 @@ const settleRawGatedAction = async (
   action: GatedActionRecord | undefined,
   checkpoint: Checkpoint,
   outcome: RawOpResumeOutcome,
+  /** D-410 slice 10 — it went because nobody stopped it in its time, not on an approval. */
+  unstopped = false,
 ): Promise<void> => {
   if (store === undefined || action === undefined) return;
   if (outcome.kind === 'skipped' && outcome.reason === 'resume_already_in_flight') return;
@@ -1219,7 +1227,9 @@ const settleRawGatedAction = async (
           : handoff === undefined
             ? {
                 status: 'succeeded' as const,
-                status_message: 'The approved operation completed.',
+                status_message: unstopped
+                  ? 'Nobody stopped it in its time, so it went; it completed.'
+                  : 'The approved operation completed.',
                 result: outcome.result,
                 observed: { items: 1, succeeded: 1, failed: 0 },
               }
@@ -1678,6 +1688,20 @@ export interface ServerPreflightResumer extends PreflightResumer {
    *  record). The webhook reconcile leaves such a run waiting, so it never
    *  reads the run's own record as the end. */
   isResumingRun(runId: string): boolean;
+  /** D-410 ruling 23, step 23d — withdraw a held run that a newer version of its record replaced (§20.4). Never a
+   *  refusal, so none of a Deny's lessons are kept: its record fails saying why, its knot ends `replaced`, a
+   *  colleague's ask for it closes so a late answer counts for nothing, and its receipt is cancelled. The owner's ask
+   *  is the caller's to close first (`cancelAsk`), so an answer that got there first wins. `skipped` when it is no
+   *  longer held on this checkpoint. */
+  withdrawHeldRun(checkpoint: Checkpoint, by: { readonly replaced_by: string }): Promise<'withdrawn' | 'skipped'>;
+  /** D-410 slice 10 — let a held call Notify first held for its time go: the owner was told it goes unless they stop it,
+   *  nobody did, and its time has come (§4.1). `resumeRun`'s raw-op leg with nothing an owner's yes records: no write
+   *  rule, chain, trigger or kind pass learns from it, its receipt never says it was approved, and its settled result
+   *  carries `unstopped`, so its card, its conversation and its automation never read it as the owner's approval. The
+   *  caller decides first that it goes (`cancelAsk` on its item, so a Stop that came first wins). `skipped` when it does
+   *  not go: no hold for its time, gone, claimed by another answer, or asking instead (its receipt points at an ask, the
+   *  owner's to answer). Throws while the server starts or stops, the hold untouched. */
+  goUnstopped(checkpoint: Checkpoint): Promise<RawOpResumeOutcome['kind']>;
 }
 
 export const createPreflightResumer = (
@@ -1923,6 +1947,7 @@ export const createPreflightResumer = (
         ...(checkpoint.run_question !== undefined ? { run_question: runQuestionAnswer ?? RUN_QUESTION_EACH_STEP } : { resume_from: {
           ...(checkpoint.resource_review ? { resource_review: checkpoint.resource_review } : {}),
           gated_step_id: checkpoint.gated_step_id!,
+          ...(checkpoint.approval_recovery ? { approval_recovery: true as const } : {}),
           ...(checkpoint.execution_phase ? { execution_phase: checkpoint.execution_phase } : {}),
           ...(checkpoint.trigger_state ? { trigger_state: checkpoint.trigger_state } : {}),
           ...(checkpoint.prefetch_completed ? { prefetch_completed: checkpoint.prefetch_completed } : {}),
@@ -2412,6 +2437,13 @@ export const createPreflightResumer = (
             checkpoint,
             outcome,
           );
+          // D-410 ruling 23, step 23a — the held call's exit: it ran, or why not. One in doubt has none: nobody knows.
+          if (outcome.kind === 'completed' || outcome.kind === 'failed') {
+            endHeldCall(executeDeps?.runDecisions, {
+              chain_id: checkpoint.run_id, ran: outcome.kind === 'completed',
+              execution_source: checkpoint.raw_op.execution_source,
+            });
+          }
           try {
             runSettled({
               execution_source: checkpoint.raw_op.execution_source,
@@ -2596,6 +2628,15 @@ export const createPreflightResumer = (
                 + `approved source hash '${checkpoint.recipe_source_hash}'`,
             };
           }
+        }
+      }
+      if (checkpoint.approval_recovery !== undefined && integrityFailure === undefined) {
+        const target = approvalRecoveryTarget(executeDeps, checkpoint.approved_target);
+        if (requireFreshApproval || !target || target.fingerprint !== checkpoint.approval_recovery_fingerprint) {
+          integrityFailure = {
+            message: 'The recipe, operation, account, or its permissions changed after recovery was requested.',
+            diagnostic: 'The recovered approval no longer matches its saved target.',
+          };
         }
       }
       if (integrityFailure !== undefined) {
@@ -3745,6 +3786,11 @@ export const createPreflightResumer = (
             result: { denied: true },
           },
         );
+        // D-410 ruling 23, step 23a — the held call's exit: the owner refused it.
+        endHeldCall(deps.getExecuteDeps()?.runDecisions, {
+          chain_id: checkpoint.run_id, ran: false, reason: 'refused_by_owner',
+          execution_source: checkpoint.raw_op.execution_source,
+        });
         try {
           runSettled({
             execution_source: checkpoint.raw_op.execution_source,
@@ -3902,6 +3948,19 @@ export const createPreflightResumer = (
         anchor,
         recipe_hash,
         error: denyError,
+      });
+      // D-410 ruling 23, step 23a — the Deny ends the run where nothing published it: its run-outcome event says so,
+      // `failed` with whose refusal it was, and its exit is kept.
+      const endingDeps = deps.getExecuteDeps();
+      endHeldRun({
+        ...(endingDeps?.runDecisions !== undefined ? { runDecisions: endingDeps.runDecisions } : {}),
+        ...(endingDeps?.warehouseBus !== undefined ? { warehouseBus: endingDeps.warehouseBus } : {}),
+        ...(endingDeps?.workflows !== undefined ? { workflows: endingDeps.workflows } : {}),
+        ...(endingDeps?.workflowStates !== undefined ? { workflowStates: endingDeps.workflowStates } : {}),
+      }, {
+        run_id: checkpoint.run_id, recipe_id: anchor.recipe_id, dish_id: anchor.dish_id,
+        reason: 'refused_by_owner', error: denyError.message,
+        ...(anchor.run_mode !== undefined ? { run_mode: anchor.run_mode } : {}),
       });
       // D-201 Slice 10W (10V finding 15) — the kept row goes only once the
       // refusal is written: dropped first, a throw between left the next
@@ -4359,10 +4418,147 @@ export const createPreflightResumer = (
     return true;
   };
 
+  const withdrawHeldRun: ServerPreflightResumer['withdrawHeldRun'] = async (checkpoint, by) => {
+    if (checkpoint.raw_op !== undefined) return 'skipped';
+    const anchor = await deps.auditLog.get(checkpoint.run_id);
+    if (anchor === null || anchor === undefined || !isHeldRunAnchorStatus(anchor.commit_status)
+      || anchor.checkpoint_id !== checkpoint.checkpoint_id) return 'skipped';
+    const executeDeps = deps.getExecuteDeps();
+    const forColleague = anchor.commit_status === 'awaiting_peer';
+    // A colleague's ask closes first: an answer that comes after counts for nothing. Step 23f — closed naming what
+    // replaced it, so they are told, and told again if they answer it.
+    const personAsks = executeDeps?.ownerCheckPersonAsks;
+    const replacedAsks = !forColleague || personAsks === undefined ? []
+      : personAsks.replaceForCheckpoint !== undefined
+        ? personAsks.replaceForCheckpoint(checkpoint.checkpoint_id, by.replaced_by)
+        : (personAsks.cancelForCheckpoint(checkpoint.checkpoint_id), []);
+    executeDeps?.preapprovalRuntime?.cancelCheckpoint(checkpoint);
+    const continuations = executeDeps?.approvalRestartContinuations;
+    const kept = continuations?.get(checkpoint.checkpoint_id) ?? null;
+    const recipe = executeDeps?.recipeStore.get(anchor.recipe_id);
+    const recipe_hash = recipe ? hashRecipe(recipe as RecipeDefinition) : anchor.recipe_hash;
+    const message = `A newer version of its record replaced this run while '${checkpoint.gated_step_id}' waited for `
+      + `${forColleague ? 'a colleague\'s yes' : 'the owner\'s approval'}; the newer version asks again if it gets that far.`;
+    const error: RecipeError = {
+      error_id: `preflight-replaced-${Date.now().toString(36)}-${checkpoint.run_id}`,
+      code: 'RECIPE_POLICY_DENIED',
+      message,
+      severity: 'fatal',
+      source: { recipe_id: anchor.recipe_id, step_id: checkpoint.gated_step_id!, ingredient_slug: null },
+      details: { replaced_by: by.replaced_by, checkpoint_id: checkpoint.checkpoint_id },
+      timestamp: new Date().toISOString(),
+      retryable: false,
+    };
+    await appendFailedAnchor({ checkpoint, anchor, recipe_hash, error });
+    endHeldRun({
+      ...(executeDeps?.runDecisions !== undefined ? { runDecisions: executeDeps.runDecisions } : {}),
+      ...(executeDeps?.warehouseBus !== undefined ? { warehouseBus: executeDeps.warehouseBus } : {}),
+      ...(executeDeps?.workflows !== undefined ? { workflows: executeDeps.workflows } : {}),
+      ...(executeDeps?.workflowStates !== undefined ? { workflowStates: executeDeps.workflowStates } : {}),
+    }, {
+      run_id: checkpoint.run_id, recipe_id: anchor.recipe_id, dish_id: anchor.dish_id, reason: 'replaced', error: message,
+      ...(anchor.run_mode !== undefined ? { run_mode: anchor.run_mode } : {}),
+    });
+    if (kept !== null && kept.held === undefined) continuations!.delete(checkpoint.checkpoint_id);
+    if (executeDeps !== undefined) releaseUnkeptRun(executeDeps, checkpoint.run_id);
+    // Its receipt is cancelled, as a replaced held write's is (`chat-held-writes.ts`): never denied.
+    const actions = gatedActionStoreFor(executeDeps);
+    const action = actions === undefined ? null : await actions.getByCheckpoint(checkpoint.checkpoint_id);
+    if (actions !== undefined && action !== null && !isGatedActionTerminal(action.status)) {
+      await actions.finish(action.action_ref, {
+        status: 'cancelled',
+        status_message: 'A newer version replaced it before it was answered; its step did not run.',
+        result: { code: 'REPLACED', replaced: true, replaced_by: by.replaced_by },
+        observed: { items: 1, succeeded: 0, failed: 0 },
+      });
+    }
+    // D-410 ruling 23, step 23f — each colleague it reached is told, in its thread, that an answer to it won't count.
+    // Not awaited: the newer run's own ask waits on this withdrawal, never on a mailbox.
+    for (const ask of replacedAsks) {
+      void executeDeps?.tellOwnerCheckPersonReplaced?.(ask.ask_id).catch(() => undefined);
+    }
+    return 'withdrawn';
+  };
+
+  const goUnstopped: ServerPreflightResumer['goUnstopped'] = async (given) => {
+    const executeDeps = deps.getExecuteDeps();
+    if (!executeDeps) {
+      throw new Error(`[preflight-resumer] goUnstopped: executeDeps not yet published — run_id=${given.run_id} (transient)`);
+    }
+    // As it stands now: still held, and a hold for its time. One whose receipt points at an ask asks instead: it waits
+    // for that answer, and never goes on its own. Without a receipt that cannot be told, so it does not go.
+    const checkpoint = await executeDeps.checkpointStore?.get(given.checkpoint_id) ?? null;
+    const raw = checkpoint?.raw_op;
+    if (checkpoint === null || raw === undefined || raw.waiting_for !== 'notify_first' || raw.tier1_tool === undefined) {
+      return 'skipped';
+    }
+    const receipts = gatedActionStoreFor(executeDeps);
+    const receipt = await receipts?.getByCheckpoint(checkpoint.checkpoint_id) ?? null;
+    if (receipt === null || receipt.current_ask_id !== undefined) return 'skipped';
+    const scope: { release?: () => void } = {};
+    resumeHolds.set(checkpoint, scope);
+    resuming.set(checkpoint.run_id, (resuming.get(checkpoint.run_id) ?? 0) + 1);
+    try {
+      holdWhileResuming(checkpoint, executeDeps);
+      // Not started while the server stops: the hold still waits, and goes at the next start.
+      if (executeDeps.isDraining?.() === true) throw new ApprovedRunStoppedByRestartError(checkpoint.run_id);
+      await updateMcpAction(actionStoreFor(executeDeps), checkpoint.run_id, (actions) => actions.markRunning(checkpoint.run_id));
+      const rawGatedAction = await markRawGatedActionDispatching(receipts, checkpoint,
+        'Nobody stopped it in its time; claiming the held call to let it go.');
+      if (rawGatedAction.kind !== 'dispatch') return 'skipped';
+      // Its ask linked as it was claimed: it asks instead, and waits for that answer again.
+      if (rawGatedAction.action.current_ask_id !== undefined) {
+        await receipts?.markAwaiting(rawGatedAction.action.action_ref, checkpoint.checkpoint_id, 'Waiting for the owner\'s answer.');
+        await updateMcpAction(actionStoreFor(executeDeps), checkpoint.run_id,
+          (actions) => actions.markAwaiting(checkpoint.run_id, checkpoint.checkpoint_id));
+        return 'skipped';
+      }
+      let chatCall = observeResumedChatToolCall(executeDeps.db, raw.execution_source, checkpoint.run_id);
+      try {
+        const outcome = await resumeRawOp(executeDeps, checkpoint, { unstopped: true });
+        if (outcome.kind === 'skipped' && outcome.reason === 'resume_already_in_flight') return 'skipped';
+        // Not a hold for its time after all: nothing ran, and its receipt waits for its answer again.
+        if (outcome.kind === 'skipped' && outcome.reason === RAW_OP_NOT_WAITING_FOR_ITS_TIME) {
+          await receipts?.markAwaiting(rawGatedAction.action.action_ref, checkpoint.checkpoint_id, 'Waiting for the owner\'s answer.');
+          await updateMcpAction(actionStoreFor(executeDeps), checkpoint.run_id,
+            (actions) => actions.markAwaiting(checkpoint.run_id, checkpoint.checkpoint_id));
+          chatCall?.hold();
+          chatCall = undefined;
+          return 'skipped';
+        }
+        await settleRawMcpAction(actionStoreFor(executeDeps), checkpoint, outcome);
+        await settleRawGatedAction(receipts, rawGatedAction.action, checkpoint, outcome, true);
+        if (outcome.kind === 'completed' || outcome.kind === 'failed') {
+          endHeldCall(executeDeps.runDecisions, {
+            chain_id: checkpoint.run_id, ran: outcome.kind === 'completed', execution_source: raw.execution_source,
+          });
+        }
+        try {
+          runSettled({
+            execution_source: raw.execution_source,
+            run_id: checkpoint.run_id, tool_name: raw.op_id,
+            result: { success: outcome.kind === 'completed', ...outcome, unstopped: true },
+            ...(outcome.kind === 'in_doubt' || outcome.kind === 'skipped' ? { state: 'interrupted' as const } : {}),
+            ts: Date.now(),
+          });
+        } catch { /* The call is already settled; preserve its outcome. */ }
+        return outcome.kind;
+      } finally { chatCall?.interrupt(); }
+    } finally {
+      resumeHolds.delete(checkpoint);
+      const left = (resuming.get(checkpoint.run_id) ?? 1) - 1;
+      if (left > 0) resuming.set(checkpoint.run_id, left);
+      else resuming.delete(checkpoint.run_id);
+      scope.release?.();
+    }
+  };
+
   return {
     ...resumer,
     continueHeldRun,
     settleDiedTryAgain,
+    withdrawHeldRun,
+    goUnstopped,
     async resumeRun(checkpoint, context) {
       // D-201 Slice 10R (10Q finding 3) — what a resume writes after its run
       // ends (the receipt, the paused record put back, what a restart keeps,

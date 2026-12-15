@@ -11,10 +11,13 @@ const pursuit = (name: string, settings: Record<string, unknown>): Asset => ({ i
 const host = document.querySelector<HTMLFormElement>('#panel')!;
 let editor: ReturnType<typeof mountPursuitEditor> | undefined;
 const controls = {
-  /** Mount the form for a new pursuit (no `settings`) or to edit one with these settings. */
-  mount(settings?: Record<string, unknown>) {
+  /** Mount the form for a new pursuit (no `settings`) or to edit one with these settings. 2026-12-05 — `days: false` is a
+   *  server older than Days of week (`YoursSnapshot.pursuit_days` absent); 2026-12-08, `off: false` one older than How
+   *  often's Off and Milestone ideas (`YoursSnapshot.pursuit_off` absent); `anchors` the pursuit's (2026-12-08, D-342 §48). */
+  mount(settings?: Record<string, unknown>, options: { days?: boolean; off?: boolean; anchors?: unknown[] } = {}) {
     host.replaceChildren();
-    editor = mountPursuitEditor(host, settings ? pursuit('Learn Spanish', settings) : undefined, [], { changed: () => {} });
+    editor = mountPursuitEditor(host, settings ? { ...pursuit('Learn Spanish', settings), anchors: (options.anchors ?? []) as Asset['anchors'] } : undefined, [],
+      { changed: () => {}, days: options.days ?? true, off: options.off ?? true });
   },
   read: () => editor!.read(at),
 };

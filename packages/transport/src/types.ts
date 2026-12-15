@@ -246,6 +246,10 @@ export interface Transport {
    *  private chat ("Bots can delete incoming messages in private chats", within
    *  48 hours of its sending). Slack's bot token deletes only the bot's own. */
   deleteMessage?(ref: DeleteMessage): Promise<TransportSendResult>;
+  /** D-342 §69 (2026-12-12) — show the conversation that the bot is at work on an answer:
+   *  Telegram's "typing…", which lasts five seconds or until the bot's next message there. Only a
+   *  vendor whose bot can say so has it. */
+  sendTyping?(ref: TypingRef): Promise<TransportSendResult>;
 }
 
 /** A message in a conversation, for `deleteMessage`. */
@@ -256,6 +260,16 @@ export interface DeleteMessage {
   token: string;
   /** The message's own id (`ParsedInbound.vendor_message_id`). */
   vendor_message_id: string;
+}
+
+/** A conversation to show the bot typing in, for `sendTyping`. */
+export interface TypingRef {
+  /** The conversation: a Telegram chat id. */
+  recipient: string;
+  /** BYO bearer credential, already decrypted. */
+  token: string;
+  /** The topic of a forum chat the message came in (`ParsedInbound.thread_id`). */
+  thread_id?: string;
 }
 
 /** A `Transport` that also sends + resolves interactive prompts and

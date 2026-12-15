@@ -17,9 +17,16 @@
  *  (`connection-lines.ts`); the connection settings are left out of the form. */
 
 import {
+  AI_AUTOMATION_PLAYBOOK_PICKS,
+  aiAutomationCanBeSales,
   CRON_PRESETS,
   describeCron,
+  isChatModelSourceId,
+  newDishAiAutomation,
+  aiAutomationUsesModel, recipeAiAutomationWorks,
+  SALES_REQUIRED_DEFAULT,
   type Dish,
+  type DishListRow,
   type ServerRecipeListEntry,
 } from '@recued/contracts';
 import {
@@ -36,6 +43,17 @@ import {
   type RecordRefVariableSearch,
   RefPicker,
 } from '@recued/ui-shared';
+// D-410 slice 4a — where an AI automation's AI runs, asked as it is switched on; part 5a, and what it answers; part
+// 5b, and where its leads go and the largest discount it offers.
+import {
+  AI_AUTOMATION_ALIAS_NOTE, AI_AUTOMATION_COMMENT_MODEL_NOTE,
+  AI_AUTOMATION_LEAD_NEED_CHOICES,
+  AI_AUTOMATION_LEAD_NOTE,
+  AI_AUTOMATION_PLAYBOOK_CHOICES,
+  aiAutomationFormSales,
+  aiAutomationPlaybookSettings,
+  type AiAutomationModelChoice,
+} from '../automation/ai-automation-line.js';
 
 export type DishFormMode = 'switch-on' | 'save-settings' | 'add' | 'settings';
 
@@ -54,6 +72,8 @@ export interface DishFormCallers {
     config_overlay?: Record<string, unknown>;
     /** D-320 — the dish's choice of connection, by slot. */
     connections?: Record<string, string>;
+    /** D-410 slice 4a — a dish of a recipe that declares support, switched on where its AI runs. */
+    ai_automation?: Record<string, unknown>;
   }) => Promise<{ dish: Dish }>;
   readonly update?: (args: {
     dish_id: string;
@@ -77,7 +97,7 @@ export interface OpenDishFormArgs {
   /** This recipe's dishes. */
   readonly dishes: readonly Dish[];
   /** The dish whose Settings open (`settings`). */
-  readonly dish?: Dish;
+  readonly dish?: DishListRow;
   /** Where the fields start (`dishFormStart`). */
   readonly start: Record<string, unknown>;
   readonly callers: DishFormCallers;
@@ -95,6 +115,11 @@ export interface OpenDishFormArgs {
    *  (an older server, or the read failed) ⇒ no lines, and the dish's choice is
    *  left as it is. */
   readonly connectionSlots?: ReadonlyArray<ConnectionLineSlot>;
+  /** D-410 slice 4a — where an AI automation's AI may run, read by the host (`aiAutomationModelChoices`). For a recipe
+   *  that declares support, a dish being made asks it, and nothing is chosen for the owner (ruling 14). Absent (an
+   *  older server, or the read failed) ⇒ not asked: the dish starts with none and hands no email to an AI until the
+   *  owner chooses on the Automation page. */
+  readonly aiModels?: ReadonlyArray<AiAutomationModelChoice>;
   /** A dish was made; `scheduleError` when its schedule could not be added
    *  (the dish stands — saving again would make a second one). */
   readonly onCreated?: (dish: Dish, scheduleError: unknown) => void;
@@ -129,6 +154,8 @@ export const openDishForm = (args: OpenDishFormArgs): ConfigEditorOverlayHandle 
   const create = callers.create;
   if (mode === 'settings' ? dish === undefined || update === undefined : create === undefined) return null;
   const recipeName = recipeNameOf(entry);
+  const inherited = mode === 'settings' ? dish?.inherited_config : undefined;
+  const settings = inherited === undefined ? args.start : { ...inherited, ...args.start };
   // D-320 — a dish's Settings start from its choice; + Add another from the
   // main dish's, as its settings do.
   const slots = args.connectionSlots;
@@ -137,7 +164,33 @@ export const openDishForm = (args: OpenDishFormArgs): ConfigEditorOverlayHandle 
     : mode === 'add'
       ? (dishes.find((candidate) => candidate.is_default) ?? dishes[0])?.connections
       : undefined;
-  const lines = slots === undefined ? [] : connectionLines(slots, { chosen, settings: args.start });
+  const lines = slots === undefined ? [] : connectionLines(slots, { chosen, settings });
+  // D-410 slice 4a — a dish being made of a recipe that declares an AI automation asks where its AI runs.
+  const works = recipeAiAutomationWorks(entry.recipe);
+  const comments = works === 'comments' || works === 'discord';
+  const aiModel = mode !== 'settings' && args.aiModels !== undefined && aiAutomationUsesModel(works)
+    ? {
+      choices: args.aiModels.map((choice) => ({
+        value: choice.id, label: choice.label, goesTo: comments ? choice.commentsGoTo ?? choice.label : choice.goesTo,
+      })),
+      note: works === 'discord' ? `Use Automation to confirm the channel before background checks start. You review every reply. ${AI_AUTOMATION_COMMENT_MODEL_NOTE}`
+        : comments ? `You approve each public reply before it posts. ${AI_AUTOMATION_COMMENT_MODEL_NOTE}` : AI_AUTOMATION_ALIAS_NOTE,
+      empty: comments ? 'Set up a model in AI models and choose it on the Automation page. New comments wait until then.'
+        : 'No model is set up. You can switch it on now: it hands no email to an AI until you set one up in AI models and choose it on the Automation page.',
+    }
+    : undefined;
+  // D-410 part 5a — and what it answers: Support to start with, as every automation made before, the recommended
+  // readings ticked for a lead. Part 5b — and, once a case can be sales, where its leads go (a task in Recued to start
+  // with) and the largest discount it offers (none), as the Automation page asks them.
+  const aiPlaybook = aiModel === undefined || comments ? undefined : {
+    picks: AI_AUTOMATION_PLAYBOOK_CHOICES,
+    start: 'support',
+    // Part 5c — the picks that let a case be sales, as the Automation page reads them: never Booking.
+    leadPicks: AI_AUTOMATION_PLAYBOOK_PICKS.filter(aiAutomationCanBeSales),
+    leadNeeds: AI_AUTOMATION_LEAD_NEED_CHOICES.map((choice) => ({ ...choice, ticked: SALES_REQUIRED_DEFAULT.includes(choice.value) })),
+    leadNote: AI_AUTOMATION_LEAD_NOTE,
+    ...aiAutomationFormSales(),
+  };
   const name = mode === 'add'
     ? { value: '', required: true }
     : mode === 'settings' && (dishes.length > 1 || dish!.name !== '')
@@ -150,15 +203,18 @@ export const openDishForm = (args: OpenDishFormArgs): ConfigEditorOverlayHandle 
         : mode === 'add' ? `Add another “${recipeName}”`
           : `Settings of “${dish!.name !== '' ? dish!.name : recipeName}”`,
     ...(mode === 'settings'
-      ? { copy: 'Every run of this dish uses these settings, from its next run. Each run keeps the settings it ran with.' }
+      ? { copy: inherited === undefined
+        ? 'Every run of this dish uses these settings, from its next run. Each run keeps the settings it ran with.'
+        : 'Group values are prefilled. Edit one here to override it for this dish.' }
       : mode === 'save-settings'
         ? { copy: 'Every run and schedule of this recipe uses these settings. You can still change them for one run.' }
         : {}),
     confirmLabel: mode === 'switch-on' ? 'Switch on' : mode === 'add' ? 'Add' : 'Save',
+    compactDesktop: mode === 'save-settings',
     confirmingLabel: mode === 'switch-on' ? 'Switching on…' : 'Saving…',
     confirmFailureCopy: 'Recued could not save that. What you typed is still here. Try again.',
     variables: entry.recipe.variables ?? {},
-    currentOverlay: args.start,
+    currentOverlay: settings,
     ...(name !== undefined ? { name } : {}),
     ...(mode === 'settings' ? {} : { lead: whatStartsIt(entry.recipe) }),
     // A recipe on its own timer already runs every so often.
@@ -169,6 +225,8 @@ export const openDishForm = (args: OpenDishFormArgs): ConfigEditorOverlayHandle 
     ...(slots !== undefined && slots.length > 0
       ? { connections: { lines, hidden: connectionSettings(slots) } }
       : {}),
+    ...(aiModel !== undefined ? { aiModel } : {}),
+    ...(aiPlaybook !== undefined ? { aiPlaybook } : {}),
     ...(args.fileRefSearch !== undefined ? { fileRefSearch: args.fileRefSearch } : {}),
     ...(args.recordRefSearch !== undefined ? { recordRefSearch: args.recordRefSearch } : {}),
     ...(args.mailTemplates !== undefined ? { mailTemplates: args.mailTemplates } : {}),
@@ -183,7 +241,8 @@ export const openDishForm = (args: OpenDishFormArgs): ConfigEditorOverlayHandle 
       // the form did not show keeps the choice it had.
       const fromLines = dishChoiceFromLines(lines, extras.connections ?? {});
       const config = Object.fromEntries(Object.entries(rawConfig)
-        .filter(([key]) => !fromLines.dropSettings.includes(key)));
+        .filter(([key, value]) => !fromLines.dropSettings.includes(key)
+          && (inherited === undefined || !Object.hasOwn(inherited, key) || !Object.is(inherited[key], value))));
       const shown = new Set(lines.map((line) => line.slot));
       const connections = {
         ...Object.fromEntries(Object.entries(chosen ?? {}).filter(([slot]) => !shown.has(slot))),
@@ -198,12 +257,25 @@ export const openDishForm = (args: OpenDishFormArgs): ConfigEditorOverlayHandle 
           ...(slots !== undefined ? { connections: hasChoice ? connections : null } : {}),
         });
       } else {
+        // D-410 part 5a — only what is not the default: a dish left on Support sends no playbook. Part 5b — nor one
+        // whose leads go to a task in Recued, with no discount, any CRM or limit.
+        const playbook = aiPlaybook !== undefined
+          ? aiAutomationPlaybookSettings(extras.playbook, extras.lead_needs, {
+            crm: extras.lead_crm, discount_limit: extras.discount_limit,
+          })
+          : {};
+        const model = aiModel !== undefined && isChatModelSourceId(extras.ai_model) ? extras.ai_model : undefined;
         const { dish: made } = await create!({
           recipe_id: entry.recipe_id,
           publisher_id: entry.publisher_id,
           config_overlay: config,
           ...(extras.name !== undefined && extras.name !== '' ? { name: extras.name } : {}),
           ...(slots !== undefined && hasChoice ? { connections } : {}),
+          // D-410 slice 4a — where its AI runs, as the owner chose; with none chosen and nothing else, the server starts
+          // it with none.
+          ...(model !== undefined || Object.keys(playbook).length > 0
+            ? { ai_automation: { ...newDishAiAutomation(), ...(works === 'discord' ? { switched_over: false } : {}), ...(model !== undefined ? { model_source_id: model } : {}), ...playbook } }
+            : {}),
         });
         // The dish exists now. A schedule that fails must not fail the
         // form: saving again would switch on a second dish.

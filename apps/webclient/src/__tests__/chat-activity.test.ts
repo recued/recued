@@ -455,6 +455,44 @@ describe('a call that stopped to wait reads as what it is now', () => {
   });
 });
 
+describe('D-410 ruling 22 — a call that waited for a colleague reads as theirs, never the owner\'s', () => {
+  const tool = 'recued-core/control-device';
+  const boss = { name: 'The boss\'s yes' };
+  const record = (overrides: Partial<ChatToolCallRecord>): ChatToolCallRecord => ({
+    message_id: 'tool:x', session_id: 'sess_1', turn_id: 't', tool_name: tool, run_id: 'run-1',
+    state: 'held', started_at: 1, updated_at: 2, held_at: 2, colleague: boss, ...overrides,
+  });
+  const message = chatMessage({ tool_calls: [toolCall({ tool_name: tool, status: 'ok', run_id: 'run-1' })] });
+  const rowFor = (overrides: Partial<ChatToolCallRecord>) => projectMessageActivity(message, { 'run-1': record(overrides) })[0];
+  const notices = (overrides: Partial<ChatToolCallRecord>) => projectSettledCallNotices(message, { 'run-1': record(overrides) });
+
+  it('says whom it waits for, and why it did not run', () => {
+    expect(rowFor({})).toMatchObject({ text: `waiting for "The boss's yes": ${tool}`, status: 'started' });
+    expect(rowFor({ state: 'failed', denied: true, colleague: { ...boss, answer: 'no' } }))
+      .toMatchObject({ text: `didn't run ${tool}: the colleague asked for "The boss's yes" said no`, status: 'error' });
+    expect(rowFor({ state: 'failed', denied: true, colleague: { ...boss, answer: 'withdrawn' } }))
+      .toMatchObject({ text: `didn't run ${tool}: you stopped waiting for "The boss's yes"`, status: 'error' });
+    expect(rowFor({ state: 'failed', expired: true, colleague: { ...boss, answer: 'expired' } }))
+      .toMatchObject({ text: `didn't run ${tool}: no answer came in time for "The boss's yes"`, status: 'error' });
+    // Their yes and it ran, or it failed for another reason: as any call.
+    expect(rowFor({ state: 'succeeded', colleague: { ...boss, answer: 'yes' } })).toMatchObject({ status: 'ok' });
+    expect(rowFor({ state: 'failed', colleague: { ...boss, answer: 'yes' } }))
+      .toMatchObject({ text: `couldn't run ${tool}: it did not finish`, status: 'error' });
+  });
+
+  it('its update under the answer says whose no it was', () => {
+    expect(notices({})).toEqual([]);
+    expect(notices({ state: 'failed', denied: true, colleague: { ...boss, answer: 'no' } })).toEqual([{ run_id: 'run-1',
+      text: `Update: the colleague asked for "The boss's yes" said no, so ${tool} did not run.` }]);
+    expect(notices({ state: 'failed', denied: true, colleague: { ...boss, answer: 'withdrawn' } })).toEqual([{ run_id: 'run-1',
+      text: `Update: you stopped waiting for "The boss's yes", so ${tool} did not run.` }]);
+    expect(notices({ state: 'failed', expired: true, colleague: { ...boss, answer: 'expired' } })).toEqual([{ run_id: 'run-1',
+      text: `Update: no answer came in time for "The boss's yes", so ${tool} did not run.` }]);
+    expect(notices({ state: 'succeeded', colleague: { ...boss, answer: 'yes' } }))
+      .toEqual([{ run_id: 'run-1', text: `Update: ${tool} has now finished.` }]);
+  });
+});
+
 describe('D-348 §7.8 — a change a standing permission let a chat write make, undone from its line', () => {
   const receipt = { receipt_id: 'lmr_1', kind: 'local_calendar' as const, committed_at: 3 };
   // A chat's own write has no run: its line finds its record by the call's own row.
@@ -634,6 +672,25 @@ describe('a call that stopped for the owner\'s yes reads as its card does', () =
       .toBe('stopped part-way: change a calendar event. Recued does not know what happened');
     expect(line({ status: 'cancelled' })).toMatchObject({ text: "didn't change a calendar event: you cancelled it", status: 'error' });
     expect(line({ status: 'cancelled', lapsed: true }).text).toBe("didn't change a calendar event: no one answered in time");
+    // D-410 slice 4a — an AI automation withdrew it: no one said no, and no newer version took its place.
+    expect(line({ status: 'cancelled', replaced: true, withdrawn: 'owner_answered' }).text)
+      .toBe("didn't change a calendar event: withdrawn when you replied");
+    expect(line({ status: 'cancelled', replaced: true, withdrawn: 'newer_message' }).text)
+      .toBe("didn't change a calendar event: withdrawn when the customer wrote again");
+    expect(line({ status: 'cancelled', replaced: true, withdrawn: 'other' }).text)
+      .toBe("didn't change a calendar event: withdrawn by the automation");
+  });
+
+  // D-410 slice 10 — its AI automation held it for its time (Notify first): nobody is asked for a yes.
+  it('a call held for its time goes unless the owner stops it, and once its time came, it is going', () => {
+    expect(line({ waiting: { state: 'waiting' } }))
+      .toMatchObject({ text: 'goes unless you stop it: change a calendar event', status: 'started' });
+    expect(line({ waiting: { state: 'going' } }))
+      .toMatchObject({ text: 'changing a calendar event...', status: 'started' });
+    // Answered since (its card's Go ahead now, or Stop), the card says what became of it, whatever the case last listed.
+    expect(line({ status: 'approved', waiting: { state: 'waiting' } }).text).toBe('changing a calendar event...');
+    expect(line({ status: 'cancelled', waiting: { state: 'waiting' } }).text)
+      .toBe("didn't change a calendar event: you cancelled it");
   });
 
   it('a call an older server kept finds its card by the plan its detail names', () => {

@@ -15,9 +15,14 @@ import { createMailFollowUpTaskFixture } from '../../../../backend/server/src/__
 
 /** Real owner handlers, encrypted watches/drafts and retained collection tables.
  * Only transport faults and provider sync progress are controlled. */
-export const installMailFollowUpFixture = async (page: Page, options: { verifyMessages?: boolean; compose?: boolean; tasks?: boolean } = {}) => {
+export const installMailFollowUpFixture = async (page: Page, options: {
+  verifyMessages?: boolean; compose?: boolean; tasks?: boolean;
+  /** D-410 slice 12a, part 4 — the mailbox's AI automation that would follow a watch up, by name (ruling 29). */
+  automation?: string;
+} = {}) => {
   const taskFixture = options.tasks ? await createMailFollowUpTaskFixture() : undefined;
-  const f = taskFixture ?? createMailFollowUpFixture();
+  const f = taskFixture ?? createMailFollowUpFixture(undefined, undefined,
+    options.automation !== undefined ? { automationFor: () => ({ name: options.automation! }) } : {});
   const compose = options.compose ? createMailComposeFollowUpFixture(f) : undefined;
   const activities = createSQLiteCollection<ActivityEntry>(f.db, 'reply_alert_browser_activities');
   const auditLog = createAuditLogStore(createInMemoryCollection<AuditEntry>(), activities);

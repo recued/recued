@@ -9,7 +9,7 @@ import { QUOTE_SIGNOFF_SEARCH_MAX, QUOTE_SIGNOFF_STATES,
 import { canRecordSignoffPayment, createQuoteSignoffPayment,
   type QuoteSignoffPaymentOptions } from './quote-signoff-payment.js';
 import { mountQuoteSignoffReminders, type QuoteSignoffReminderOptions } from './quote-signoff-reminders.js';
-import { mountQuoteCompletionPanel } from './quote-completion-panel.js';
+import { mountQuoteCompletionPanel, type CompletionFileCallers } from './quote-completion-panel.js';
 import { mountCustomerPaymentHistory } from './customer-payment-history.js';
 import { mountQuoteSignoffReceipt } from './quote-signoff-receipt.js';
 import { readCustomerRequestBoardState } from './customer-request-board-state.js';
@@ -46,6 +46,7 @@ export const mountQuoteSignoffPanel = (opts: {
   initialSignoffId?: string;startNew?: boolean;
   payment?: QuoteSignoffPaymentOptions;
   reminders?: QuoteSignoffReminderOptions;
+  completionFiles?: CompletionFileCallers;
 }) => {
   const { document: doc, conn } = opts;
   const focusOwner = trackCustomerWorkspaceFocus(doc);
@@ -105,7 +106,7 @@ export const mountQuoteSignoffPanel = (opts: {
   };
   add('h2', 'Customer sign-offs');
   add('p', 'Share a saved quote and scope. Review the customer’s reply before releasing its task and invoice.').className = 'signoff-intro';
-  const setupHelp = add('p', 'Install Quote Pipeline and Invoice Book from Packs to get started. This creates a local invoice with the quoted total; sending it and collecting payment are separate steps.');
+  const setupHelp = add('p', 'Install Quote Pipeline and Invoice Book from Packs to get started. Approved sign-offs create local invoices. Send them and record payments from the job.');
   const message = add('p', 'Loading quotes…'); message.setAttribute('role', 'status'); message.setAttribute('aria-live', 'polite');
   const recoverPublish = doc.createElement('button'); recoverPublish.type = 'button'; recoverPublish.textContent = 'Resume saved sign-off preview';
   recoverPublish.hidden = true; root.appendChild(recoverPublish);
@@ -121,8 +122,10 @@ export const mountQuoteSignoffPanel = (opts: {
   quoteStatus.hidden = true;
   const fields: Record<string, HTMLInputElement | HTMLTextAreaElement> = {};
   const fieldHosts: Record<string, HTMLElement> = {};
+  const fieldLabels: Record<string, HTMLElement> = {};
   const field = (name: string, label: string, type = 'text', required = true, max?: number) => {
-    const wrap = add('label', label, form);
+    const wrap = add('label', '', form);
+    fieldLabels[name] = add('span', label, wrap);
     fieldHosts[name] = wrap;
     const control = type === 'textarea' ? doc.createElement('textarea') : doc.createElement('input');
     if (type !== 'textarea') (control as HTMLInputElement).type = type;
@@ -140,6 +143,16 @@ export const mountQuoteSignoffPanel = (opts: {
   field('vat_amount', 'VAT included in the quoted total (blank means zero)', 'text', false, 24);
   field('issued_on', 'Invoice date (blank uses today)', 'date', false);
   field('due_on', 'Invoice due date (blank uses 30 days after issue)', 'date', false);
+  const splitLabel = add('label', '', form);
+  const split = doc.createElement('input');
+  split.type = 'checkbox'; split.name = 'staged_billing'; splitLabel.appendChild(split);
+  add('span', 'Bill in two stages', splitLabel);
+  field('deposit_amount', 'Deposit including VAT', 'text', false, 24);
+  field('deposit_vat', 'VAT included in the deposit', 'text', false, 24);
+  field('balance_ref', 'Balance invoice reference', 'text', false, 100);
+  const balanceDays = field('balance_due_days', 'Balance due days after issue', 'number', false) as HTMLInputElement;
+  balanceDays.min = '0'; balanceDays.max = '365'; balanceDays.step = '1'; balanceDays.value = '30';
+  const splitFields = ['deposit_amount', 'deposit_vat', 'balance_ref', 'balance_due_days'] as const;
   const expiry = field('expiry_days', 'Link lifetime in days', 'number') as HTMLInputElement;
   expiry.min = '1'; expiry.max = '30'; expiry.step = '1'; expiry.value = '7';
   const replacementNotice = add('p', 'Preparing a preview saves this request and immediately replaces earlier active requests for the same quote, including an accepted request waiting for your review. Their links and queued releases will stop working.', form);
@@ -195,6 +208,7 @@ export const mountQuoteSignoffPanel = (opts: {
   let restoreBoard = !!restored; let interacted = false;
   let returnBoard = restored?.returnBoard;
   const completions = mountQuoteCompletionPanel({ document: doc,host: root,conn,reminders: !!opts.reminders,
+    ...(opts.completionFiles ? { fileCallers: opts.completionFiles } : {}),
     boardState: restored?.completion,restoreFocus: () => !interacted && returnBoard === 'completions',
     onBoardChange: interaction => { if (interaction) returnBoard = 'completions'; saveBoard(); },
     onChanged: () => { if (!disposed) void load(); } });
@@ -233,7 +247,7 @@ export const mountQuoteSignoffPanel = (opts: {
   let share: ReturnType<typeof mountCustomerLinkShare> | undefined;
   let sharedRequestId: string | undefined;
   let additionBase: QuoteSignoffSummary | null = null;
-  const formSnapshot = () => JSON.stringify([additionBase?.signoff_id, quote.value, ...Object.values(fields).map(control => control.value)]);
+  const formSnapshot = () => JSON.stringify([additionBase?.signoff_id, quote.value, split.checked, ...Object.values(fields).map(control => control.value)]);
   let savedForm = formSnapshot();
   let formDirty = false;
   let publish: HTMLButtonElement | undefined;
@@ -268,6 +282,7 @@ export const mountQuoteSignoffPanel = (opts: {
   const setBusy = (value: boolean) => {
     busy = value; quote.disabled = value; prepare.disabled = value; discard.disabled = value; refresh.disabled = value; newQuote.disabled = value;
     Object.values(fields).forEach((control) => { control.disabled = value; });
+    split.disabled = value;
     if (publish) publish.disabled = value || reviewFreshness?.isExpired() === true;
     reviewFreshness?.setBusy(value);
     historyButtons.forEach((button) => { button.disabled = value; });
@@ -275,18 +290,32 @@ export const mountQuoteSignoffPanel = (opts: {
   };
   const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'The request could not be completed. Try again.';
   const invalidate = () => { reviewFreshness?.dispose(); reviewFreshness = undefined; prepared = null; publish = undefined; previewHost.replaceChildren(); renderPublishRecovery(); };
+  const syncBilling = () => {
+    const staged = additionBase === null && split.checked;
+    splitLabel.hidden = additionBase !== null;
+    for (const name of splitFields) fieldHosts[name]!.hidden = !staged;
+    fields.deposit_amount!.required = fields.balance_ref!.required = staged;
+    fieldLabels.invoice_ref!.textContent = staged ? 'Deposit invoice reference' : 'Invoice reference';
+    fieldLabels.issued_on!.textContent = staged ? 'Deposit invoice date (blank uses today)' : 'Invoice date (blank uses today)';
+    fieldLabels.due_on!.textContent = staged ? 'Deposit due date (blank uses 30 days after issue)' : 'Invoice due date (blank uses 30 days after issue)';
+  };
+  const resetBilling = () => {
+    split.checked = false;
+    for (const field of splitFields) fields[field]!.value = '';
+    balanceDays.value = '30'; syncBilling();
+  };
   const selectAgreement = (base: QuoteSignoffSummary | null) => {
     if (formDirty) {
       message.textContent = 'Finish or discard the current sign-off draft before choosing another agreement.';
       creation.open = true; fields.scope!.focus(); return;
     }
-    setPublishRecovery(); additionBase = base; invalidate(); savedDraft = undefined;
+    setPublishRecovery(); additionBase = base; invalidate(); savedDraft = undefined; resetBilling();
     quoteLabel.hidden = base !== null; quote.required = base === null;
     fieldHosts.task_title!.hidden = base !== null; fields.task_title!.required = base === null;
     fieldHosts.amount!.hidden = base === null; fields.amount!.required = base !== null;
     newQuote.hidden = base === null; additionDescription.hidden = base === null;
-    fieldHosts.scope!.firstChild!.textContent = base ? 'Added scope shown to the customer' : 'Complete scope shown to the customer';
-    fieldHosts.vat_amount!.firstChild!.textContent = base ? 'VAT included in the added amount (blank means zero)' : 'VAT included in the quoted total (blank means zero)';
+    fieldLabels.scope!.textContent = base ? 'Added scope shown to the customer' : 'Complete scope shown to the customer';
+    fieldLabels.vat_amount!.textContent = base ? 'VAT included in the added amount (blank means zero)' : 'VAT included in the quoted total (blank means zero)';
     prepare.textContent = base ? 'Prepare added-work preview' : 'Prepare sign-off preview';
     replacementNotice.textContent = base
       ? 'Preparing a preview saves this added-work request and immediately replaces pending added-work requests for this agreement, including an accepted request waiting for your review. Their links and queued releases will stop working.'
@@ -306,7 +335,9 @@ export const mountQuoteSignoffPanel = (opts: {
     onMessage: text => { if (!disposed) message.textContent = text; },
   }) : null;
   const billingFields = add('fieldset','',form);add('legend','Invoice details',billingFields);billingFields.className='signoff-billing-fields';
-  for (const name of ['invoice_ref','vat_amount','issued_on','due_on','expiry_days']) billingFields.appendChild(fieldHosts[name]!);
+  billingFields.appendChild(splitLabel);
+  for (const name of ['invoice_ref','vat_amount','issued_on','due_on',...splitFields,'expiry_days']) billingFields.appendChild(fieldHosts[name]!);
+  syncBilling();
   const expiryHelp = add('p', 'Days are counted from preparation. Saved previews keep the deadline shown below.', billingFields);
   expiryHelp.className = 'signoff-expiry-help';
   form.insertBefore(billingFields,replacementNotice);
@@ -318,7 +349,7 @@ export const mountQuoteSignoffPanel = (opts: {
     selectAgreement(null); savedForm = formSnapshot(); quote.focus();
     message.textContent = 'Draft fields discarded. Any request already prepared remains in Requests and responses.';
   });
-  const edit = () => { formDirty = formSnapshot() !== savedForm; invalidate(); };
+  const edit = () => { syncBilling(); formDirty = formSnapshot() !== savedForm; invalidate(); };
   form.addEventListener('input', edit); form.addEventListener('change', edit);
   const resumeSaved = async (signoffId: string) => {
     if (busy || disposed) return;
@@ -339,6 +370,15 @@ export const mountQuoteSignoffPanel = (opts: {
       if (![...quote.options].some(option => option.value === saved.quote_id)) { const option = doc.createElement('option'); option.value = saved.quote_id; option.textContent = `${saved.quote_label} — ${saved.customer}`; quote.appendChild(option); }
       quote.value = saved.quote_id;
       for (const name of ['scope','task_title','invoice_ref','vat_amount','issued_on','due_on','amount'] as const) fields[name]!.value = saved[name];
+      const billing = saved.billing_schedule;
+      if (billing) {
+        split.checked = true;
+        fields.deposit_amount!.value = billing.deposit.amount;
+        fields.deposit_vat!.value = billing.deposit.vat_amount;
+        fields.balance_ref!.value = billing.balance.invoice_ref;
+        balanceDays.value = String(billing.balance.due_days);
+        syncBilling();
+      }
       fields.display_name!.value = result.display_name; expiry.value = String(result.expiry_days);
       savedForm = formSnapshot(); formDirty = false; showPrepared(result,rememberLink);
     } catch (error) { if (!disposed) { message.textContent = errorMessage(error); if (keepPreview) { refreshFailed = true; reviewFreshness?.failed(); } } }
@@ -420,6 +460,7 @@ export const mountQuoteSignoffPanel = (opts: {
         status.setAttribute('data-signoff-state', offer.state);
         if (offer.quote_reference) add('span', `Quote ${offer.quote_reference}`, statusLine);
         if (['draft', 'publishing', 'waiting', 'accepted'].includes(offer.state)) card.appendChild(customerRequestExpiry(doc, offer.expires_at,requestClocks.get(offer.signoff_id)));
+        if (offer.billing_schedule) add('p', `Deposit ${offer.billing_schedule.deposit.amount} ${offer.currency} · Balance ${offer.billing_schedule.balance.amount} ${offer.currency} after completion`, card);
         if (offer.addition) add('p', `Added work ${offer.addition.revision} · previously ${offer.addition.base_amount} · new agreed total ${offer.addition.total_amount} ${offer.currency}.`, card);
         if (offer.availability !== 'current') add('p', `This offer is ${offer.availability}. Prepare a new request before releasing work.`, card);
         if (reply?.decision === 'declined') {
@@ -654,7 +695,14 @@ export const mountQuoteSignoffPanel = (opts: {
       };
       const result = additionBase
         ? await conn('reception.signoff.prepare_addition', { ...common, parent_signoff_id: additionBase.signoff_id, amount: fields.amount!.value })
-        : await conn('reception.signoff.prepare', { ...common, quote_id: quote.value, task_title: fields.task_title!.value });
+        : await conn('reception.signoff.prepare', {
+          ...common, quote_id: quote.value, task_title: fields.task_title!.value,
+          ...(split.checked ? { billing: {
+            deposit_amount: fields.deposit_amount!.value, balance_invoice_ref: fields.balance_ref!.value,
+            ...(fields.deposit_vat!.value ? { deposit_vat_amount: fields.deposit_vat!.value } : {}),
+            ...(balanceDays.value ? { balance_due_days: Number(balanceDays.value) } : {}),
+          } } : {}),
+        });
       if (disposed) return; showPrepared(result);
       message.textContent = result.signoff.addition
         ? 'Preview prepared. Earlier pending added-work requests have been replaced. Review the saved added work and new total, then publish its link.'

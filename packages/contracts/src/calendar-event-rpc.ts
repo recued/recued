@@ -1,6 +1,9 @@
 import type { CollectionRecord } from './collections.js';
 import { parseAddress, splitAddressList } from './contact.js';
+import { calendarDayMs, localDayAsDateOnly } from './due-day.js';
 import { mailRecipientInvalidReason } from './mail.js';
+import { zonedWallClockToEpochMs } from './zoned-wall-clock.js';
+import type { Task } from './work-entities.js';
 
 export interface CalendarEventGuest {
   email: string;
@@ -37,20 +40,60 @@ export const normalizeCalendarEventGuests = (value: unknown): CalendarEventGuest
   return [...guests.values()];
 };
 
+export interface CalendarNeedsReplyCursor {
+  start_at: number;
+  record_id: string;
+}
+
+export interface CalendarNeedsReplyRequest {
+  time_zone: string;
+  after?: CalendarNeedsReplyCursor;
+}
+
+export interface CalendarNeedsReplyItem extends CalendarNeedsReplyCursor {
+  slug: string;
+  calendar_name: string;
+  title: string;
+  end_at: number;
+  is_all_day: boolean;
+  organizer: CalendarEventGuest;
+}
+
+export interface CalendarNeedsReplyResult {
+  /** Last synced candidates. Only opening the event can verify a response. */
+  items: CalendarNeedsReplyItem[];
+  sources: Array<{ slug: string; state: 'current' | 'stale' | 'unavailable' }>;
+  next?: CalendarNeedsReplyCursor;
+}
+
 /** Paired owner UI: create, inspect and edit events, and respond to invitations. */
 export interface CalendarEventRef {
   slug: string;
   source_id: string;
 }
 
-/** Owner-only preview of retained calendar data. Never reserves a time. */
+/** Owner-only preview of saved availability. Never reserves a time. */
 export interface CalendarOverlapRequest {
   start_at: number;
   end_at: number;
   is_all_day: boolean;
   timezone: string;
   exclude?: CalendarEventRef & { expected_incarnation: string };
+  include_bookings?: boolean;
 }
+export interface CalendarBookingOverlap {
+  id: string;
+  title: string;
+  start_at: number;
+  end_at: number;
+}
+export interface CalendarOverlapSource {
+  slug: string;
+  name: string;
+  status: 'local' | 'synced' | 'stale' | 'unavailable';
+  last_synced_at: number | null;
+}
+
 export interface CalendarOverlapResult {
   start_at: number;
   end_at: number;
@@ -64,13 +107,44 @@ export interface CalendarOverlapResult {
     is_all_day: boolean;
     calendars: string[];
   }>;
-  sources: Array<{
-    slug: string;
-    name: string;
-    status: 'local' | 'synced' | 'stale' | 'unavailable';
-    last_synced_at: number | null;
-  }>;
+  sources: CalendarOverlapSource[];
+  /** Present when requested on a server that can answer booking checks. */
+  bookings?: { status: 'checked'; overlaps: CalendarBookingOverlap[]; truncated: boolean }
+    | { status: 'unavailable' };
   /** More saved rows or distinct events exist than this bounded preview read. */
+  truncated: boolean;
+}
+
+/** Merged busy intervals, clipped to the checked window. No event payloads. */
+export interface CalendarAvailabilityResult extends Pick<CalendarOverlapResult,
+  'start_at' | 'end_at' | 'is_all_day' | 'timezone' | 'checked_at' | 'sources'> {
+  busy: Array<{ start_at: number; end_at: number }>;
+  /** The underlying calendar scan hit its row limit. */
+  truncated: boolean;
+  bookings?: { status: 'checked'; truncated: boolean } | { status: 'unavailable' };
+}
+
+export const CALENDAR_BOOKING_CONFLICT_DAYS = 14;
+
+export interface CalendarBookingConflictsRequest {
+  timezone: string;
+}
+
+export interface CalendarBookingConflictEvent {
+  slug: string;
+  record_id: string;
+  summary: string;
+  start_at: number;
+  end_at: number;
+  is_all_day: boolean;
+}
+
+export interface CalendarBookingConflictsResult {
+  checked_at: number;
+  timezone: string;
+  bookings_checked: number;
+  conflicts: Array<{ booking: CalendarBookingOverlap; events: CalendarBookingConflictEvent[] }>;
+  sources: CalendarOverlapSource[];
   truncated: boolean;
 }
 
@@ -121,8 +195,21 @@ export interface CalendarEventOccasion {
 
 export interface CalendarEventSnapshot {
   event: CalendarEventDetails;
+  time_blocks?: {
+    appointment: import('./calendar-time-block.js').CalendarTimeBlockAddress;
+    blocks: import('./calendar-time-block.js').CalendarTimeBlock[];
+  };
+  time_block_appointment?: { appointment: import('./calendar-time-block.js').CalendarTimeBlockAddress; available: boolean };
   /** D-407 slice 5 — the *Occasion* tick (`CalendarEventOccasion`); absent from an older server. */
   occasion?: CalendarEventOccasion;
+  /** One-off timed event eligible for a lead-time reminder in Recued. */
+  reminder_event?: import('./reminder.js').ReminderEventReference;
+  /** The eligible event can also supply the deadline of a Recued task. */
+  task_event_deadline_available?: true;
+  /** Exact timed event whose end can be checked before a follow-up prompt. */
+  follow_up_prompt_event?: import('./reminder.js').ReminderEventReference;
+  /** Verified recurring occurrence eligible to carry local follow-ups. */
+  calendar_follow_up?: import('./calendar-follow-up.js').CalendarFollowUpRef;
   /** Explicit saved Mail links from the full description, including a body
    * whose displayed preview is truncated. Discovery only, never authority. */
   mail_links?: string[];
@@ -131,7 +218,10 @@ export interface CalendarEventSnapshot {
   resource_version: string;
   /** Prevents an old draft from editing a replacement calendar with the same slug. */
   incarnation: string | null;
+  /** Unscoped event editing. Recurring instances use the explicit occurrence grant. */
   editable: boolean;
+  /** A live read verified a Google Calendar instance with its own provider ID. */
+  occurrence_edit?: 'allowed' | 'read_only';
   /** Present only when this server can delete this single local event. */
   deletable?: true;
   /** D-336 (spec §58) — present only when this server can delete this event from its connected
@@ -140,12 +230,27 @@ export interface CalendarEventSnapshot {
    *  older client reads that as a local delete and tells the owner "Guests will not be
    *  notified", while Outlook and Google tell an event's guests it is cancelled. */
   provider_delete?: { notice: string };
+  /** Fresh organizer authority for one Google occurrence. The series ID binds the review to that instance. */
+  occurrence_cancel?: { series_id: string; notify_attendees: boolean };
+  /** Owner controls for a future occurrence on a Recued calendar. */
+  local_weekly_series?: {
+    series_id: string;
+    revision: string;
+    remaining_count: number;
+    reschedule?: {
+      /** Upcoming, still-scheduled occurrences in series order. Week offsets include skipped dates. */
+      occurrences: Array<{ source_id: string; week_offset: number }>;
+      previous_start_at?: number;
+    };
+  };
   /** Omitted by older servers and local editors, which support every patch field. */
   editable_fields?: Array<keyof CalendarEventPatch>;
   edit_notice?: string;
   read_only_reason?: string;
   /** A provider read succeeded for this request; absent on cached/local reads. */
   provider_verified?: true;
+  /** Fresh authority to poll the guests of this one-off Google Calendar meeting. */
+  availability_poll?: { guests: CalendarEventGuest[] };
   /** Saved details remain available when a remote refresh fails. */
   refresh_error?: string;
   /** Only a live provider invitation may offer organizer-facing responses. */
@@ -163,22 +268,38 @@ export interface CalendarEventSnapshot {
      *  `can_respond`: a server may offer it on an invitation it cannot answer.
      *  An older server sends none, and no such action is offered. */
     can_decline_without_reply?: true;
+    /** A fresh provider read verified a one-off invitation that accepts a time proposal. */
+    can_propose_time?: true;
   };
 }
 
 export type CalendarInvitationResponse = 'accepted' | 'tentative' | 'declined';
-export interface CalendarEventRespondRequest extends CalendarEventRef {
+export const CALENDAR_TIME_PROPOSAL_NOTE_MAX = 1000;
+export interface CalendarEventTimeProposal {
+  start_at: number;
+  end_at: number;
+  note?: string;
+}
+
+export type CalendarEventRespondRequest = CalendarEventRef & {
   expected_version: string;
   expected_incarnation: string;
+} & ({
   response: CalendarInvitationResponse;
   /** `false`, with `declined` only, where the invitation offers
    *  `can_decline_without_reply`: decline without telling the organizer, and
    *  the invitation leaves the calendar. For an invite the owner does not want
    *  to answer, such as spam, where a reply would confirm the address. */
   send_reply?: false;
-}
+  proposal?: never;
+} | {
+  /** A distinct verb also makes older servers refuse the request before writing. */
+  response: 'propose_time';
+  proposal: CalendarEventTimeProposal;
+  send_reply?: never;
+});
 export type CalendarEventRespondResult =
-  | { removed: false; snapshot: CalendarEventSnapshot }
+  | { removed: false; snapshot: CalendarEventSnapshot; proposal_submitted?: true }
   | { removed: true; source_id: string; response: 'declined' };
 
 export interface CalendarEventPatch {
@@ -202,15 +323,42 @@ export const isCalendarEventAlertMinutes = (value: unknown): value is number =>
 export interface CalendarEventUpdateRequest extends CalendarEventRef {
   expected_version: string;
   expected_incarnation: string;
+  /** Required when editing a verified occurrence of a recurring event. */
+  scope?: 'occurrence';
   patch: CalendarEventPatch;
+}
+
+export interface CalendarEventOccurrenceTarget {
+  calendar_id: string;
+  series_id: string;
 }
 
 export interface CalendarEventDeletionCheckRequest extends CalendarEventRef {
   expected_incarnation: string;
+  /** Required for occurrence cancellation and its provider status check. */
+  occurrence?: CalendarEventOccurrenceTarget;
 }
 
 export interface CalendarEventDeleteRequest extends CalendarEventDeletionCheckRequest {
   expected_version: string;
+}
+
+export interface CalendarLocalSeriesDate {
+  source_id: string;
+  start_at: number;
+  end_at: number;
+}
+
+export type CalendarLocalSeriesChangeRequest = CalendarEventDeleteRequest & { series_id: string } & (
+  | { action: 'skip' }
+  | { action: 'end'; expected_series_revision: string }
+  | { action: 'reschedule'; expected_series_revision: string; dates: CalendarLocalSeriesDate[] }
+);
+
+export interface CalendarLocalSeriesChangeResult {
+  snapshot: CalendarEventSnapshot;
+  cancelled_record_ids: string[];
+  rescheduled_record_ids?: string[];
 }
 
 export interface CalendarEventDeleteResult extends CalendarEventRef {
@@ -229,17 +377,48 @@ export interface CalendarEventDestination {
   slug: string;
   calendar_id: string;
   name: string;
-  provider: 'local' | 'gcal' | 'graph' | 'caldav';
+  provider: 'local' | 'gcal' | 'graph' | 'caldav' | 'ics_feed';
   incarnation: string;
   /** Present only when this live destination can send and track invitations. */
   can_invite?: true;
   invitation_unavailable_reason?: string;
+  /** The verified destination can create a weekly series. */
+  can_repeat_weekly?: true;
 }
 
 export interface CalendarEventDestinations {
   destinations: CalendarEventDestination[];
   unavailable: Array<{ slug: string; reason: string }>;
+  task_blocks_available?: true;
 }
+
+/** Identity of the saved task that reserved the block. Task edits retain this key. */
+export interface CalendarTaskIdentity {
+  id: string;
+  source_id: string;
+  source_record_id: string | null;
+  created_at: number;
+}
+
+export const calendarTaskIdentity = (task: Pick<Task, 'id' | 'source_id' | 'source_record_id' | 'created_at'>): CalendarTaskIdentity => ({
+  id: task.id, source_id: task.source_id, source_record_id: task.source_record_id ?? null, created_at: task.created_at,
+});
+
+export const calendarTaskIdentityKey = (task: CalendarTaskIdentity): string =>
+  JSON.stringify([task.id, task.source_id, task.source_record_id, task.created_at]);
+
+export const readCalendarTaskIdentity = (value: unknown): CalendarTaskIdentity | null => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  const { id, source_id, source_record_id, created_at } = row;
+  const validId = (id: unknown): id is string => typeof id === 'string' && id.length > 0 && id.length <= 2048 && !/[\u0000-\u001f\u007f]/u.test(id);
+  if (Object.keys(row).length !== 4 || !validId(id) || !validId(source_id) || (source_record_id !== null && !validId(source_record_id))
+    || typeof created_at !== 'number' || !Number.isSafeInteger(created_at) || created_at < 0) return null;
+  return { id, source_id, source_record_id, created_at };
+};
+
+export const canScheduleTask = (task: Pick<Task, 'done' | 'sync_state' | 'deleted_at' | 'pending_write'>): boolean =>
+  !task.done && task.sync_state === 'live' && task.deleted_at == null && !task.pending_write;
 
 export interface CalendarEventCreateRequest {
   slug: string;
@@ -254,6 +433,9 @@ export interface CalendarEventCreateRequest {
   end_at: number;
   timezone: string;
   is_all_day: boolean;
+  /** Recued keeps this relationship for an explicitly scheduled, one-off timed block. */
+  task?: CalendarTaskIdentity;
+  repeat?: CalendarEventWeeklyRepeat;
   guests?: CalendarEventGuest[];
   /** Explicit owner intent; required together with a nonempty guest list. */
   send_invitations?: true;
@@ -263,12 +445,63 @@ export interface CalendarEventCreateRequest {
   alert_minutes?: number | null;
 }
 
-export interface CalendarEventCreateResult {
+export interface CalendarEventWeeklyRepeat {
+  frequency: 'weekly';
+  /** Inclusive date in the event's time zone. */
+  until_date?: string;
+}
+
+export const normalizeCalendarEventWeeklyRepeat = (value: unknown): CalendarEventWeeklyRepeat => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Choose a weekly repeat.');
+  const { frequency, until_date } = value as Record<string, unknown>;
+  if (frequency !== 'weekly') throw new Error('Choose a weekly repeat.');
+  if (until_date === undefined) return { frequency };
+  if (typeof until_date !== 'string' || calendarDayMs(until_date) === null) throw new Error('Choose a valid repeat end date.');
+  return { frequency, until_date };
+};
+
+/** Weekly repetition inherits the DTSTART weekday and local time. A timed
+ * RRULE uses a UTC cutoff, and a date-only DTSTART uses a date-only cutoff. */
+export const calendarEventWeeklyRule = (
+  repeat: CalendarEventWeeklyRepeat,
+  event: Pick<CalendarEventCreateRequest, 'start_at' | 'is_all_day' | 'timezone'>,
+): string => {
+  const rule = 'RRULE:FREQ=WEEKLY';
+  if (repeat.until_date === undefined) return rule;
+  const untilDay = calendarDayMs(repeat.until_date);
+  const firstDay = event.is_all_day ? event.start_at : localDayAsDateOnly(event.start_at, event.timezone);
+  if (untilDay === null || untilDay < firstDay) throw new Error('The repeat end date must be on or after the first event.');
+  if (event.is_all_day) return `${rule};UNTIL=${repeat.until_date.replaceAll('-', '')}`;
+  const until = zonedWallClockToEpochMs(`${repeat.until_date}T23:59:59`, event.timezone);
+  if (until === null) throw new Error('Choose a valid repeat end date.');
+  const utc = new Date(Math.max(until, event.start_at)).toISOString().slice(0, 19).replace(/[-:]/g, '');
+  return `${rule};UNTIL=${utc}Z`;
+};
+
+export interface CalendarEventCreated {
   slug: string;
   snapshot: CalendarEventSnapshot;
+  task_block?: true;
   /** Provider creation acknowledged the requested guests, not proof of email delivery. */
   invitations_requested?: true;
 }
+
+export interface CalendarEventSeriesCreated {
+  slug: string;
+  /** The series is confirmed. Connected calendars supply occurrences through sync. */
+  series: {
+    source_id: string;
+    calendar_id: string;
+    incarnation: string;
+    creation_id: string;
+    start_at: number;
+    is_all_day: boolean;
+    local?: true;
+  };
+  invitations_requested?: true;
+}
+
+export type CalendarEventCreateResult = CalendarEventCreated | CalendarEventSeriesCreated;
 
 export const CALENDAR_EVENT_EDIT_LIMITS = {
   summary: 4096,

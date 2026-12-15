@@ -41,6 +41,23 @@
 
 import { classifyAutomationFailure, type AutomationFailureBasis, type RunNeed } from '@recued/contracts';
 import type { NotificationBlock, NotificationMessage } from '@recued/notification';
+import type { ExecuteResponse } from './types.js';
+
+/** A continue-on-error loop still completes when every send was paused.
+ *  Only an exact, all-paused tally is a skip for the automation's breaker. */
+export const automatedMailSkipReason = (result: Pick<ExecuteResponse, 'success' | 'errors' | 'steps'>): string | undefined => {
+  if (!result.success) {
+    const first = result.errors[0] as { code?: string; message?: string } | undefined;
+    return first?.code === 'MAIL_AUTOMATION_PAUSED' ? first.message : undefined;
+  }
+  let found = false;
+  for (const { foreach } of result.steps) {
+    if (!foreach || foreach.items === 0) continue;
+    if (foreach.failed !== foreach.items || foreach.mail_paused !== foreach.items) return undefined;
+    found = true;
+  }
+  return found ? 'Email skipped. Automated email is paused for the recipients in Contacts.' : undefined;
+};
 
 /** Which automation kind failed. The three unattended dispatch paths. */
 export type AutomationUnitKind = 'schedule' | 'auto_run' | 'trigger';

@@ -87,7 +87,7 @@ export interface CompletedHeldActionState {
   readonly observed_at: number;
   readonly scope: 'recent_same_session_owner_held_actions';
   readonly incomplete: boolean;
-  readonly actions: readonly {
+  readonly actions: readonly ({
     readonly plan_id: string;
     readonly completed_for_request_id: string;
     readonly owner_request: RequestRecord;
@@ -96,20 +96,35 @@ export interface CompletedHeldActionState {
     readonly args_hash: string;
     readonly hold_run_id: string;
     readonly target_instance?: string;
-    readonly approval_status: 'approved';
     readonly execution_status: 'completed';
     readonly created_at: number;
-    readonly approved_at: number;
     readonly consumed_at: number;
     readonly receipt: Omit<Extract<ChatPlanExecutionReceipt, { status: 'completed' }>, 'status' | 'turn_id'> & {
       readonly recorded_at: number;
     };
-  }[];
+  } & HeldActionAnswer)[];
 }
+/** How a held action came to run: the owner's yes, or, D-410 slice 10, nobody stopping it in its time (Notify first,
+ *  §4.1), which is no one's approval (§3.6). ⚠ Model-facing — see `chat-prompt-optimization-log.md`. */
+export type HeldActionAnswer =
+  | { readonly approval_status: 'approved'; readonly approved_at: number }
+  | { readonly approval_status: 'went_unstopped'; readonly went_at: number };
+const heldActionAnswer = (plan: Pick<ChatPlanProposal, 'hold'>, resolvedAt: number): HeldActionAnswer =>
+  plan.hold?.unstopped_at !== undefined
+    ? { approval_status: 'went_unstopped', went_at: plan.hold.unstopped_at } : { approval_status: 'approved', approved_at: resolvedAt };
+/** 2026-12-11 (D-343 §10.47; the owner: "go ahead with the proposed approaches") — the request a plan's turn is part of.
+ *  A turn that carries an answered write on (a continuation, D-337) has no owner message of its own: its plans count under
+ *  the turn whose request began its chain (`requestOf`, the host's record of the chain), whose message is the owner's
+ *  authority, with their answer on the plan itself. Without it, a write such a turn proposed was in no record once it
+ *  ran: in the D-342 §36 season the turn after told the owner the day's record still waited for their approval, after it
+ *  had run (replayed, Qwen: 8 of 8; with the chain's two writes recorded, 0 of 8). */
+const requestTurnOf = (turn_id: string, requestOf?: (turn_id: string) => string): string => {
+  try { return requestOf?.(turn_id) ?? turn_id; } catch { return turn_id; }
+};
 export const COMPLETED_HELD_ACTION_LIMITS = { plans: 8, recordBytes: 65_536, storedBytes: 131_072 } as const;
 export const completedHeldActionState = (rows: CompletedHeldActionRows | undefined, sessionId: string,
   messages: readonly ChatMessage[], registry: Pick<InternalToolRegistry, 'getByName'>,
-  observedAt: number): CompletedHeldActionState => {
+  observedAt: number, requestOf?: (turn_id: string) => string): CompletedHeldActionState => {
   const state = { observation: rows ? 'available' as const : 'unavailable' as const,
     observed_at: rows?.observed_at ?? observedAt, scope: 'recent_same_session_owner_held_actions' as const,
     incomplete: rows?.incomplete ?? true, actions: [] as Array<CompletedHeldActionState['actions'][number]> };
@@ -117,8 +132,9 @@ export const completedHeldActionState = (rows: CompletedHeldActionRows | undefin
   const time = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
   for (const { plan, execution, recorded_at } of rows.records.slice(0, COMPLETED_HELD_ACTION_LIMITS.plans)) {
     if (plan.session_id !== sessionId || !registry.getByName(plan.tool)) continue;
+    const request = requestTurnOf(plan.turn_id, requestOf);
     const owner = messages.find(m => m.session_id === sessionId && m.target_server === 'self'
-      && m.role === 'user' && m.turn_id === plan.turn_id);
+      && m.role === 'user' && m.turn_id === request);
     if (!owner || plan.status !== 'approved' || !plan.hold?.run_id || plan.hold.lapsed_at !== undefined
       || plan.classification !== 'write' || plan.tier !== 1 || !object(plan.args)
       || execution.status !== 'completed' || execution.turn_id !== plan.turn_id
@@ -135,13 +151,12 @@ export const completedHeldActionState = (rows: CompletedHeldActionRows | undefin
     }
     const { status: _status, turn_id: _turn, ...receipt } = execution;
     const action: CompletedHeldActionState['actions'][number] = {
-      plan_id: plan.plan_id, completed_for_request_id: plan.turn_id,
-      owner_request: { request_id: plan.turn_id, message_id: owner.id, text: owner.content, received_at: owner.ts },
+      plan_id: plan.plan_id, completed_for_request_id: request,
+      owner_request: { request_id: request, message_id: owner.id, text: owner.content, received_at: owner.ts },
       tool_name: plan.tool, args: structuredClone(plan.args), args_hash: plan.args_hash,
       hold_run_id: plan.hold.run_id, ...(plan.target_instance ? { target_instance: plan.target_instance } : {}),
-      approval_status: 'approved', execution_status: 'completed', created_at: plan.created_at,
-      approved_at: plan.resolved_at, consumed_at: plan.consumed_at,
-      receipt: { ...receipt, recorded_at },
+      execution_status: 'completed', created_at: plan.created_at, ...heldActionAnswer(plan, plan.resolved_at),
+      consumed_at: plan.consumed_at, receipt: { ...receipt, recorded_at },
     };
     if (Buffer.byteLength(JSON.stringify(action), 'utf8') > COMPLETED_HELD_ACTION_LIMITS.recordBytes) {
       state.incomplete = true; continue;
@@ -160,7 +175,7 @@ export interface UnconfirmedHeldActionState {
   readonly observed_at: number;
   readonly scope: 'recent_same_session_owner_held_actions';
   readonly incomplete: boolean;
-  readonly actions: readonly {
+  readonly actions: readonly ({
     readonly plan_id: string;
     readonly attempted_for_request_id: string;
     readonly owner_request: RequestRecord;
@@ -168,7 +183,6 @@ export interface UnconfirmedHeldActionState {
     readonly args: unknown;
     readonly hold_run_id: string;
     readonly target_instance?: string;
-    readonly approval_status: 'approved';
     readonly execution_status: 'failed' | 'unknown';
     readonly effect_confirmation: 'not_established';
     /** The failure's reason code. Not its detail: that is the tool's message to the turn that handled the failure
@@ -176,15 +190,14 @@ export interface UnconfirmedHeldActionState {
      *  Measured: a detail ending "Read the current event before deciding what to do." rode every turn, and two of four
      *  runs then read the event 6 and 10 times in one turn. */
     readonly reason?: string;
-    readonly approved_at: number;
     readonly consumed_at: number;
     readonly recorded_at: number;
-  }[];
+  } & HeldActionAnswer)[];
 }
 export const UNCONFIRMED_HELD_ACTION_LIMITS = { plans: 8, recordBytes: 65_536 } as const;
 export const unconfirmedHeldActionState = (rows: CompletedHeldActionRows | undefined, sessionId: string,
   messages: readonly ChatMessage[], registry: Pick<InternalToolRegistry, 'getByName'>,
-  observedAt: number): UnconfirmedHeldActionState => {
+  observedAt: number, requestOf?: (turn_id: string) => string): UnconfirmedHeldActionState => {
   const listed = rows?.unconfirmed;
   const state = { observation: listed ? 'available' as const : 'unavailable' as const,
     observed_at: rows?.observed_at ?? observedAt, scope: 'recent_same_session_owner_held_actions' as const,
@@ -194,8 +207,9 @@ export const unconfirmedHeldActionState = (rows: CompletedHeldActionRows | undef
   const time = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
   for (const { plan, execution, recorded_at } of listed.slice(0, UNCONFIRMED_HELD_ACTION_LIMITS.plans)) {
     if (plan.session_id !== sessionId || !registry.getByName(plan.tool)) continue;
+    const request = requestTurnOf(plan.turn_id, requestOf);
     const owner = messages.find(m => m.session_id === sessionId && m.target_server === 'self'
-      && m.role === 'user' && m.turn_id === plan.turn_id);
+      && m.role === 'user' && m.turn_id === request);
     const run_id = execution.status === 'failed' ? execution.run_id : undefined;
     if (!owner || plan.status !== 'approved' || !plan.hold?.run_id || plan.hold.lapsed_at !== undefined
       || plan.classification !== 'write' || plan.tier !== 1 || !object(plan.args)
@@ -208,13 +222,13 @@ export const unconfirmedHeldActionState = (rows: CompletedHeldActionRows | undef
       state.incomplete = true; continue;
     }
     const action: UnconfirmedHeldActionState['actions'][number] = {
-      plan_id: plan.plan_id, attempted_for_request_id: plan.turn_id,
-      owner_request: { request_id: plan.turn_id, message_id: owner.id, text: owner.content, received_at: owner.ts },
+      plan_id: plan.plan_id, attempted_for_request_id: request,
+      owner_request: { request_id: request, message_id: owner.id, text: owner.content, received_at: owner.ts },
       tool_name: plan.tool, args: structuredClone(plan.args), hold_run_id: plan.hold.run_id,
       ...(plan.target_instance ? { target_instance: plan.target_instance } : {}),
-      approval_status: 'approved', execution_status: execution.status, effect_confirmation: 'not_established',
+      execution_status: execution.status, effect_confirmation: 'not_established',
       ...(execution.status === 'failed' ? { reason: execution.reason } : {}),
-      approved_at: plan.resolved_at, consumed_at: plan.consumed_at, recorded_at,
+      ...heldActionAnswer(plan, plan.resolved_at), consumed_at: plan.consumed_at, recorded_at,
     };
     if (Buffer.byteLength(JSON.stringify(action), 'utf8') > UNCONFIRMED_HELD_ACTION_LIMITS.recordBytes) {
       state.incomplete = true; continue;
@@ -263,7 +277,7 @@ export interface ApprovedActionState {
 }
 export const approvedActionState = (rows: PendingApprovalRows | undefined, sessionId: string,
   messages: readonly ChatMessage[], registry: Pick<InternalToolRegistry, 'getByName'>,
-  observedAt: number): ApprovedActionState => {
+  observedAt: number, requestOf?: (turn_id: string) => string): ApprovedActionState => {
   const plans = rows?.approved_plans;
   const state = { observation: plans ? 'available' as const : 'unavailable' as const,
     observed_at: rows?.observed_at ?? observedAt, scope: 'same_session_approved_not_dispatched' as const,
@@ -271,8 +285,11 @@ export const approvedActionState = (rows: PendingApprovalRows | undefined, sessi
   if (!plans) return state;
   for (const plan of plans.slice(0, PENDING_APPROVAL_LIMITS.plans)) {
     if (plan.session_id !== sessionId || !registry.getByName(plan.tool)) continue;
+    // D-410 slice 10 — one nobody stopped in its time is going: no one approved it, and it is not waiting to be run.
+    if (plan.hold?.unstopped_at !== undefined) continue;
+    const request = requestTurnOf(plan.turn_id, requestOf);
     const owner = messages.find(m => m.session_id === sessionId && m.target_server === 'self'
-      && m.role === 'user' && m.turn_id === plan.turn_id);
+      && m.role === 'user' && m.turn_id === request);
     if (!owner || plan.status !== 'approved' || plan.consumed_at !== undefined || plan.hold?.lapsed_at !== undefined
       || !object(plan.args) || plan.classification !== 'write' || plan.tier !== 1
       || !Number.isSafeInteger(owner.ts) || !Number.isSafeInteger(plan.created_at)
@@ -281,8 +298,8 @@ export const approvedActionState = (rows: PendingApprovalRows | undefined, sessi
       || plan.resolved_at! > state.observed_at
       || plan.resolved_at! < state.observed_at - planApproval.PLAN_APPROVAL_CONSUMPTION_TTL_MS) { state.incomplete = true; continue; }
     const action: ApprovedActionState['actions'][number] = {
-      plan_id: plan.plan_id, approved_for_request_id: plan.turn_id,
-      owner_request: { request_id: plan.turn_id, message_id: owner.id, text: owner.content, received_at: owner.ts },
+      plan_id: plan.plan_id, approved_for_request_id: request,
+      owner_request: { request_id: request, message_id: owner.id, text: owner.content, received_at: owner.ts },
       tool_name: plan.tool, args: structuredClone(plan.args), approval_status: 'approved', execution_status: 'not_dispatched',
       execution_on_continuation: plan.hold ? 'host_resume' : 'later_dispatch',
       effect_confirmation: 'not_established_by_approval', created_at: plan.created_at, approved_at: plan.resolved_at!,
@@ -297,7 +314,7 @@ export const approvedActionState = (rows: PendingApprovalRows | undefined, sessi
 };
 export const pendingApprovalState = (rows: PendingApprovalRows | undefined, sessionId: string,
   messages: readonly ChatMessage[], registry: Pick<InternalToolRegistry, 'getByName'>,
-  observedAt: number): PendingApprovalState => {
+  observedAt: number, requestOf?: (turn_id: string) => string): PendingApprovalState => {
   const state = {observation: rows ? 'available' as const : 'unavailable' as const,
     observed_at: rows?.observed_at ?? observedAt, scope: 'same_session_registered_tools' as const,
     incomplete: rows?.incomplete ?? true, plans: [] as Array<PendingApprovalState['plans'][number]>};
@@ -308,10 +325,11 @@ export const pendingApprovalState = (rows: PendingApprovalRows | undefined, sess
       || !object(plan.args) || !Number.isFinite(plan.created_at) || plan.created_at > state.observed_at) {
       state.incomplete = true; continue;
     }
+    const request = requestTurnOf(plan.turn_id, requestOf);
     const owner = messages.find(m => m.session_id === sessionId && m.target_server === 'self'
-      && m.role === 'user' && m.turn_id === plan.turn_id);
-    const row = {plan_id: plan.plan_id, proposed_for_request_id: plan.turn_id,
-      ...(owner ? {owner_request:{request_id:plan.turn_id,message_id:owner.id,text:owner.content,received_at:owner.ts}} : {}),
+      && m.role === 'user' && m.turn_id === request);
+    const row = {plan_id: plan.plan_id, proposed_for_request_id: request,
+      ...(owner ? {owner_request:{request_id:request,message_id:owner.id,text:owner.content,received_at:owner.ts}} : {}),
       tool_name:plan.tool, args:structuredClone(plan.args), approval_status:'awaiting_user_approval' as const,
       execution_on_approval:plan.hold ? 'host_resume' as const : 'later_dispatch' as const,
       effect_confirmation:'not_established_by_pending_approval' as const, created_at:plan.created_at};
@@ -345,7 +363,7 @@ export interface CancelledApprovalState {
 export const CANCELLED_APPROVAL_LIMITS = { plans: 8, recordBytes: 65_536, storedBytes: 131_072 } as const;
 export const cancelledApprovalState = (rows: CancelledApprovalRows | undefined, sessionId: string,
   messages: readonly ChatMessage[], registry: Pick<InternalToolRegistry, 'getByName'>,
-  observedAt: number): CancelledApprovalState => {
+  observedAt: number, requestOf?: (turn_id: string) => string): CancelledApprovalState => {
   const state = { observation: rows ? 'available' as const : 'unavailable' as const,
     observed_at: rows?.observed_at ?? observedAt, scope: 'recent_same_session_owner_proposals' as const,
     incomplete: rows?.incomplete ?? true, plans: [] as Array<CancelledApprovalState['plans'][number]> };
@@ -353,8 +371,9 @@ export const cancelledApprovalState = (rows: CancelledApprovalRows | undefined, 
   for (const plan of rows.plans.slice(0, CANCELLED_APPROVAL_LIMITS.plans)) {
     if (plan.session_id !== sessionId || !registry.getByName(plan.tool)) continue;
     // Owner rows come from the authorized history window, not from plan arguments.
+    const request = requestTurnOf(plan.turn_id, requestOf);
     const owner = messages.find(m => m.session_id === sessionId && m.target_server === 'self'
-      && m.role === 'user' && m.turn_id === plan.turn_id);
+      && m.role === 'user' && m.turn_id === request);
     if (!owner || plan.status !== 'cancelled' || plan.consumed_at !== undefined || !object(plan.args)
       || !Number.isFinite(owner.ts) || !Number.isFinite(plan.created_at) || !Number.isFinite(plan.resolved_at)
       || !Number.isFinite(state.observed_at) || owner.ts > plan.created_at
@@ -363,8 +382,8 @@ export const cancelledApprovalState = (rows: CancelledApprovalRows | undefined, 
       state.incomplete = true; continue;
     }
     const row: CancelledApprovalState['plans'][number] = {
-      plan_id: plan.plan_id, proposed_for_request_id: plan.turn_id,
-      owner_request: { request_id: plan.turn_id, message_id: owner.id, text: owner.content, received_at: owner.ts },
+      plan_id: plan.plan_id, proposed_for_request_id: request,
+      owner_request: { request_id: request, message_id: owner.id, text: owner.content, received_at: owner.ts },
       tool_name: plan.tool, args: structuredClone(plan.args), approval_status: 'cancelled',
       ...(plan.target_instance ? { target_instance: plan.target_instance } : {}),
       cancellation_reason: plan.hold?.lapsed_at === undefined ? 'cancelled' : 'expired_unanswered',
@@ -588,6 +607,31 @@ export const withoutBrowserPages = (evidence: RequestExecutionEvidence): Request
 });
 
 /** Drop whole records with explicit partial coverage; never truncate a clause into another claim. */
+/** 2026-12-02 (D-342 §27 item 4, the year time-lapse; the owner: "go ahead with all those still open items") — the records
+ *  of the requests received from `since` on: a close reads its own days' (`closingRecordsSince`). Each earlier close's
+ *  completed record rode into every later evening of the conversation, about 1.6k characters a check-in, until the
+ *  32-turn window held about 13k characters of days long recorded. Kept whatever its day: a write still waiting for the
+ *  owner (`pending_approvals`), one approved and not yet run (`approved_actions`), and one that ran with no confirmed
+ *  result (`unconfirmed_held_actions`). */
+export const requestEvidenceSince = (evidence: RequestExecutionEvidence, since: number): RequestExecutionEvidence => {
+  const kept = (request: RequestRecord): boolean => request.received_at >= since;
+  const earlier = evidence.earlier_requests.filter(kept);
+  const ids = new Set([evidence.current_request.request_id, ...earlier.map((request) => request.request_id)]);
+  const { completed_held_actions: completed, cancelled_approvals: cancelled, unsuccessful_action_attempts: attempts,
+    resolved_action_outcomes: outcomes } = evidence;
+  return {
+    ...evidence,
+    earlier_requests: earlier,
+    successful_actions_for_earlier_requests: evidence.successful_actions_for_earlier_requests
+      .filter((receipt) => ids.has(receipt.completed_for_request_id)),
+    recorded_assistant_replies: evidence.recorded_assistant_replies.filter((reply) => ids.has(reply.request_id)),
+    ...(attempts ? { unsuccessful_action_attempts: attempts.filter((attempt) => kept(attempt.owner_request)) } : {}),
+    ...(outcomes ? { resolved_action_outcomes: outcomes.filter((outcome) => kept(outcome.owner_request)) } : {}),
+    ...(completed ? { completed_held_actions: { ...completed, actions: completed.actions.filter((action) => kept(action.owner_request)) } } : {}),
+    ...(cancelled ? { cancelled_approvals: { ...cancelled, plans: cancelled.plans.filter((plan) => kept(plan.owner_request)) } } : {}),
+  };
+};
+
 export const boundRequestEvidence = (evidence: RequestExecutionEvidence, incomplete: boolean,
   maxBytes: number = REQUEST_EVIDENCE_LIMITS.packetBytes): RequestExecutionEvidence | undefined => {
   const output = { current_request: evidence.current_request, successful_calls_for_current_request: [] as InvocationReceipt[],
@@ -801,7 +845,8 @@ export const withoutUnsuccessfulAttemptEchoes = (body: string): string => {
     const values = state?.observation === 'available' && Array.isArray(state.actions)
       ? state.actions.flatMap((value: unknown) => {
         const action = object(value), receipt = object(action?.receipt);
-        return action?.execution_status === 'completed' && action.approval_status === 'approved'
+        return action?.execution_status === 'completed'
+          && (action.approval_status === 'approved' || action.approval_status === 'went_unstopped')
           && receipt && (receipt.run_id === action.hold_run_id && typeof receipt.run_id === 'string'
             || isLocalMutationReceiptSummary(receipt.local_receipt)) ? identifierArgumentValues(action.args) : [];
       }) : [];

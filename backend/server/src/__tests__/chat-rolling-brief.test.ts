@@ -1269,9 +1269,13 @@ describe('the pending/constraints boundary is stated to the model', () => {
     //   turn and so has nothing new to name. The union de-duplicates; the
     //   model's job is unchanged.
     expect(pending).toMatch(/EVERY action still outstanding/);
-    expect(pending).toMatch(/de-duplicated/);
-    // ⛔ And it must NOT claim replacement — that is what deleted by omission.
-    expect(pending).not.toMatch(/REPLACES/);
+    // ⚠ 2026-11-30 — this asserted /de-duplicated/ and NOT /REPLACES/, for the 09-06c union ("it must NOT
+    //   claim replacement — that is what deleted by omission"). Since `2974336a` (2026-09-07) the merge
+    //   itself REPLACES pending (the merge-asymmetry test below): what is left out is removed whatever
+    //   the words say, so the field says it. 09-06c measured saying it as no change in task loss
+    //   (15.3% vs 16.2%, p = 0.754); what this removes is a false promise of a merge that keeps it.
+    expect(pending).toMatch(/replaces the carried one/);
+    expect(pending).not.toMatch(/de-duplicated/);
     expect(pending).not.toMatch(/do not repeat it/);
   });
 
@@ -1313,16 +1317,22 @@ describe('the brief prompt does not contradict itself', () => {
 
   it('states pending\'s opposite rule in the SAME place', () => {
     expect(BRIEF_INSTRUCTION).toMatch(/`pending` WORKS DIFFERENTLY/);
-    expect(BRIEF_INSTRUCTION).toMatch(/repeating costs nothing/);
+    expect(BRIEF_INSTRUCTION).toMatch(/an item you leave out is removed/);
   });
 
-  it('system prompt and field description agree about repetition', () => {
+  it('system prompt and field description say what the merge does: pending is rebuilt from what is written', () => {
+    // ⛔ 2026-11-30 — both said "de-duplicated … omitting removes nothing", the 09-06c union, for two
+    //   and a half months after `2974336a` made the merge REPLACE pending (the merge test above). The
+    //   prompt promised a merge the code did not do: the bug class 09-06c itself was written about.
     const pending = (JSON.parse(buildBriefPrompt({
       userMessage: 'q', since: [], previous: null,
     })) as { emit: Record<string, string> }).emit['pending'] ?? '';
-    // Both must permit repetition; neither may forbid it.
-    expect(pending).toMatch(/repeat carried ones freely/);
-    expect(BRIEF_INSTRUCTION).toMatch(/repeats are de-duplicated/);
+    // Both ask for everything still outstanding, the carried items too: a carried one not restated is lost.
+    expect(pending).toMatch(/EVERY action still outstanding, carried ones included/);
+    expect(BRIEF_INSTRUCTION).toMatch(/EVERY action still outstanding now, carried ones included/);
+    // Both say an item left out goes, and neither claims a merge that keeps it.
+    expect(pending).toMatch(/replaces the carried one, so leave out what is done/);
+    for (const text of [pending, BRIEF_INSTRUCTION]) expect(text).not.toMatch(/de-duplicated|removes nothing|repeat carried ones freely/);
   });
 });
 

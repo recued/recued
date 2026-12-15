@@ -20,6 +20,13 @@ import {
   type OwnerOverridePolicy,
 } from './ingredient-catalog.js';
 import { isRiskTier, type IngredientManifest } from './ingredient.js';
+import { isActionRank, type ActionRank } from './ai-automation-grid.js';
+import {
+  OP_LIFT_BASES, OP_LIFT_LEVELS, isOpLiftBasis, isOpLiftLevel, opLiftChecksOf, opLiftUnavailable,
+  type OpLiftBasis, type OpLiftLevel,
+} from './op-lift.js';
+import type { OpTermDeclaration, SettlesRecord } from './op-terms.js';
+import type { PayoutLedgerTerm } from './payout-ledger.js';
 
 /** Actorless/global row key: `(ingredient_id, operation_id)`. */
 export const OWNER_OPERATION_SCOPE = 'owner_operation';
@@ -39,16 +46,43 @@ export const isOperationSpecHash = (value: unknown): value is string =>
 export interface OwnerOperationPolicyInput {
   risk?: OperationRiskTier;
   approval?: OperationApproval;
+  /** D-410 slice 1b — the owner's action rank for the op, 1 to 5, read only by an AI automation's grid (§3.4, 9). */
+  rank?: ActionRank;
+  /** D-410 slice 9 — the owner's lift for an op that asks every time (§3.4, 9): the first lift opens what is known, the
+   *  second what is new too, when the evidence vouches for it (`op-lift.ts`). */
+  lift?: OpLiftLevel;
+  /** D-410 slice 9 — what the lift is chosen on: evidence (the op's checks proven) or the owner's word. */
+  lift_on?: OpLiftBasis;
+  /** D-410 ruling 19 — Recued's AI advises on each ask of the op: a few points and a lean, on the ask's card. Only
+   *  `true` is kept; off is its absence. */
+  ask_advice?: boolean;
   confirm_risk_downgrade?: boolean;
+  /** D-410 slice 1b — the owner was told what a rank below Recued's proposal unlocks, and chose it (§3.4, 9). */
+  confirm_rank_below_proposal?: boolean;
+  /** D-410 slice 9 — the owner was told what the lift opens, past the strongest warning, and chose it (§3.4, 9). */
+  confirm_lift?: boolean;
 }
+
+/** The policy a row holds: what the owner chose, without the acknowledgements that let them choose it. */
+export type OwnerOperationStoredPolicy = Omit<OwnerOperationPolicyInput,
+  'confirm_risk_downgrade' | 'confirm_rank_below_proposal' | 'confirm_lift'>;
 
 /** Stored owner ruling projected for RPC and pack-detail UI. */
 export interface OwnerOperationView {
   ingredient_id: string;
   operation_id: string;
-  policy: Omit<OwnerOperationPolicyInput, 'confirm_risk_downgrade'>;
+  policy: OwnerOperationStoredPolicy;
   risk?: OperationRiskTier;
   approval?: OperationApproval;
+  rank?: ActionRank;
+  /** D-410 slice 9 — for a rank below Recued's proposal, what it unlocks, as the owner was told when they chose it. */
+  rank_words?: string;
+  /** D-410 slice 9 — the lift, what it was chosen on, and the words the owner confirmed (§8: the log keeps them). */
+  lift?: OpLiftLevel;
+  lift_on?: OpLiftBasis;
+  lift_words?: string;
+  /** D-410 ruling 19 — Recued's AI advises on each ask of the op: true when on, absent when off. */
+  ask_advice?: boolean;
   /** Hash of the author operation spec at the time of the ruling. */
   op_hash?: string;
   /** True when the currently loaded operation no longer matches `op_hash`. */
@@ -63,7 +97,7 @@ export interface OwnerOperationUpdateReviewItem {
   ingredient_id: string;
   operation_id: string;
   change: 'changed' | 'removed';
-  owner_policy: Omit<OwnerOperationPolicyInput, 'confirm_risk_downgrade'>;
+  owner_policy: OwnerOperationStoredPolicy;
   /** Incoming pack defaults, present only while the operation still exists. */
   incoming?: {
     risk: OperationRiskTier;
@@ -88,7 +122,7 @@ export interface PackOperationUpdateDiffItem {
   /** The incoming definition's risk and approval — absent for `removed`. */
   incoming?: { risk: OperationRiskTier; approval?: OperationApproval };
   /** The owner's own rule for this operation, when they set one. */
-  owner_policy?: Omit<OwnerOperationPolicyInput, 'confirm_risk_downgrade'>;
+  owner_policy?: OwnerOperationStoredPolicy;
 }
 
 /** What a pack update does to the pack's operations. `changed` is any change
@@ -111,7 +145,64 @@ export interface OwnerOperationSpecView {
   /** Explicit pack operation approval. Absent keeps the resolver's existing
    * provider/risk fallback. */
   approval?: OperationApproval;
+  /** D-410 slice 9 — Recued's proposal for the op's rank, and why, which the owner's own rank is compared with
+   *  (`proposedRankForOperation`). Absent from a server older than the rank's control. */
+  rank_proposal?: OwnerOperationRankProposalView;
+  /** D-410 slice 9, part 3 — for an op that asks every time, the lifts it can take, or why it takes none
+   *  (`ownerOperationLiftView`). Absent: it does not ask every time. */
+  lift?: OwnerOperationLiftView;
+  /** D-410 ruling 16, part 4 — for an op that declares a term and writes, which takes checks of the owner's own
+   *  (§3.8): Recued's own checks it makes on every call (`recuedRecordChecksOfTerms`), each of which the owner may turn
+   *  off or put a check of their own in place of; empty when it makes none, where the owner's checks only refuse more.
+   *  Absent: it takes none, a read (which moves nothing) or an op with no term (not yet: a check on one is refused). */
+  recued_checks?: readonly import('./op-term-checks.js').RecuedRecordCheck[];
+  /** D-410 slice 9, piece 3 — how many of its actions ran on the owner's word since `since` (the last 30 days), and
+   *  when the last did: a lift the owner chose on their word opened each, with no proof behind it (§3.4, 9; §8; §17:
+   *  "prove it, or keep it"). Absent: none did. */
+  owner_word?: { count: number; last_at: number; since: number };
 }
+
+/** D-410 slice 9 — Recued's proposed rank for an op (§3.1, §3.4 9): 1 look or draft to 5 pay or delete, and why. */
+export interface OwnerOperationRankProposalView {
+  rank: ActionRank;
+  because: string;
+}
+
+/** D-410 slice 9, part 3 — one lift an op can take: its level, on what. */
+export interface OwnerOperationLiftChoice {
+  level: OpLiftLevel;
+  on: OpLiftBasis;
+}
+
+/** D-410 slice 9, part 3 — what the pack's page offers for an op that asks every time: the lifts it can take, with
+ *  what its payouts settle and whether it reads that record (so its checks can be tested), or why it takes none. */
+export type OwnerOperationLiftView =
+  | {
+      term: PayoutLedgerTerm;
+      record: SettlesRecord;
+      reads_record: boolean;
+      choices: OwnerOperationLiftChoice[];
+    }
+  | { unavailable: string };
+
+/** D-410 slice 9, part 3 — an op's lift view from its terms as the gate reads them (`operationTermsOf`), or undefined
+ *  for an op that does not ask every time. */
+export const ownerOperationLiftView = (
+  terms: readonly OpTermDeclaration[] | undefined,
+): OwnerOperationLiftView | undefined => {
+  const found = opLiftChecksOf(terms);
+  if ('unavailable' in found) {
+    return found.unavailable.cause === 'nothing_asks' ? undefined : { unavailable: found.unavailable.words };
+  }
+  const choices = OP_LIFT_LEVELS.flatMap((level) => OP_LIFT_BASES
+    .filter((on) => opLiftUnavailable(terms, level, on) === undefined)
+    .map((on): OwnerOperationLiftChoice => ({ level, on })));
+  if (choices.length === 0) {
+    const why = opLiftUnavailable(terms, 'known', 'owner_word');
+    return { unavailable: why?.words ?? 'It cannot be lifted.' };
+  }
+  return { term: found.checks.term, record: found.checks.record, reads_record: found.checks.readsRecord, choices };
+};
 
 /** One loaded ingredient and every operation whose pack defaults the owner can
  * replace. */
@@ -168,7 +259,14 @@ export const ownerOperationIngredientViews = (
 
 const NEVER_FROM_WIRE_FIELDS: ReadonlySet<string> = new Set([
   'confirm_risk_downgrade',
+  'confirm_rank_below_proposal',
+  'confirm_lift',
   'op_hash',
+  // D-410 slice 9 — stamped by the server: the declaration a lift was chosen for, and what the owner was told.
+  'lift_terms_hash',
+  'lift_words',
+  // D-410 slice 9 — and what they were told when they chose a rank below Recued's proposal.
+  'rank_words',
 ]);
 
 /** Strip acknowledgements/server stamps and nullish values while preserving
@@ -188,6 +286,18 @@ export const isEmptyOwnerOperationPolicy = (
   input: Readonly<Record<string, unknown>>,
 ): boolean => Object.keys(ownerOperationRowValue(input)).length === 0;
 
+/** D-410 ruling 19 — whether the owner switched the AI's advice on for this op's asks. */
+export const ownerOperationAsksAdvice = (args: {
+  scan?: ScanFn;
+  ingredient_id: string;
+  operation_id: string;
+}): boolean => {
+  if (args.scan === undefined) return false;
+  const row = args.scan(OWNER_OPERATION_SCOPE, [args.ingredient_id, args.operation_id])
+    .find((candidate: ContractRowLike) => candidate.segments.length === 2);
+  return row?.value.ask_advice === true;
+};
+
 /** Read the global owner replacement for an exact operation. Invalid
  * hand-stored vocabulary is ignored so malformed local state cannot weaken an
  * admission decision. */
@@ -206,9 +316,17 @@ export const readOwnerOperationOverride = (args: {
   const approval = isOperationApproval(row.value.approval)
     ? row.value.approval
     : undefined;
-  if (risk === undefined && approval === undefined) return undefined;
+  // D-410 slice 1b — a rank only the grid reads; a malformed one is dropped, never read as a rank.
+  const rank = isActionRank(row.value.rank) ? row.value.rank : undefined;
+  // D-410 slice 9 — a lift only with all of its parts: one missing or malformed lifts nothing.
+  const lift = isOpLiftLevel(row.value.lift) && isOpLiftBasis(row.value.lift_on)
+    && typeof row.value.lift_terms_hash === 'string' && row.value.lift_terms_hash.length > 0
+    ? { level: row.value.lift, on: row.value.lift_on, terms_hash: row.value.lift_terms_hash } : undefined;
+  if (risk === undefined && approval === undefined && rank === undefined && lift === undefined) return undefined;
   return {
     ...(risk !== undefined ? { risk } : {}),
     ...(approval !== undefined ? { approval } : {}),
+    ...(rank !== undefined ? { rank } : {}),
+    ...(lift !== undefined ? { lift } : {}),
   };
 };

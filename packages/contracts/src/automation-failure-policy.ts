@@ -185,6 +185,11 @@ export const ENVIRONMENT_RETRY_POLICY: Readonly<Record<string, 'retry' | 'stop'>
   preapproval_unsupported: 'stop',
   preapproval_stale: 'stop',
   CLI_TOOL_FAILED: 'stop',
+  // D-410 slice 1c — the call contradicts the record it settles: refused again, identically, until the owner fixes
+  // the record. A refusal is fixed at the record, never by trying the call again.
+  REFUSED_BY_RECORD: 'stop',
+  // D-410 slice 6 — a read outside an AI automation's reach: refused again, identically, until the owner widens it.
+  OUTSIDE_AUTOMATION_REACH: 'stop',
 
   // ⛔⛔ NEVER `retry`, AND NOT BECAUSE RETRYING WOULD FAIL — BECAUSE IT MIGHT
   // SUCCEED TWICE. The ack was lost, so the effect may already have landed.

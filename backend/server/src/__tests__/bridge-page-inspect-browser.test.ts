@@ -20,6 +20,7 @@ import {
   BRIDGE_OPEN_OUTPUT_KEYS,
   BRIDGE_PAGE_CHANGED_MESSAGE,
   BRIDGE_PRESS_OUTPUT_KEYS,
+  BRIDGE_SUBMIT_OUTPUT_KEYS,
   BRIDGE_TABS_OUTPUT_KEYS,
   BRIDGE_NAVIGATE_OUTPUT_KEYS,
   BRIDGE_CLOSE_OUTPUT_KEYS,
@@ -28,6 +29,7 @@ import {
   BRIDGE_DRAG_OUTPUT_KEYS,
   BRIDGE_GENERATED_DOWNLOAD_KEY,
   BRIDGE_GENERATED_DOWNLOADS_KEY,
+  isBrowserInteractionTargets,
   type BridgeCommand,
   type BridgeDocumentIdentity,
   type BridgeIngredientRef,
@@ -36,7 +38,9 @@ import {
 } from '@recued/contracts';
 import { collectBrowserPages } from '../bridges/browser-collect.js';
 import { browserControlEvidence } from '../bridges/browser-control-evidence.js';
+import { browserInteractionTargets } from '../bridges/browser-interaction-targets.js';
 import { outlinePage, PAGE_COVER_NOTE_START, PAGE_COVER_NOTE_TAIL } from '../bridges/page-outline.js';
+import { readBrowserSitemap } from '../bridges/browser-sitemap.js';
 import { createReviewedBrowserFixture } from './d-261-browser-fixture.js';
 
 const STRUCTURE = `<!doctype html><html><head><title>Sibling positions</title></head><body>
@@ -138,6 +142,33 @@ document.getElementById('chat').addEventListener('keydown', (event) => {
 document.getElementById('shortcut').addEventListener('keydown', (event) => window.keys.push(
   [event.key, event.code, event.keyCode, event.ctrlKey, event.metaKey, event.shiftKey].join('|')));
 document.getElementById('open').addEventListener('click', () => document.getElementById('box').showModal());
+</script></body></html>`;
+
+const motionPathPage = (outer: string, path: string, rotation: string, buttonRules = '') => `<!doctype html><html lang="en"><title>Dispatch bays</title>
+<style>
+body{min-height:1400px}
+#outer{position:relative;width:490px;height:300px;${outer}}
+#wrap{position:relative;width:320px;height:210px;anchor-scope:all;
+  ${path};offset-anchor:0 0;offset-rotate:${rotation}}
+#scroller{display:flex;width:320px;height:144px;scrollbar-width:none;overflow-x:auto;scroll-snap-type:x mandatory}
+#scroller>article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}
+#scroller::scroll-button(inline-end){content:"Next bay";position:fixed;top:8px;right:8px;width:100px;height:32px}
+${buttonRules}
+</style><div id="outer"><div id="wrap"><section id="scroller" aria-label="Dispatch bays">
+<article>North</article><article>East</article><article>South</article></section></div></div>`;
+
+const GROUPED_POPOVERS = `<!doctype html><html><head><title>Transfer actions</title>
+<style>#parent{inset:100px auto auto 40px;margin:0}#child{inset:180px auto auto 270px;margin:0}</style></head><body>
+<button id="launch" popovertarget="parent">Transfer actions</button>
+<section id="parent" popover="auto"><button id="more" popovertarget="child">Route details</button></section>
+<section id="child" popover="auto"><button id="entry" autofocus>Inspect route</button></section><output></output>
+<script>
+const launch = document.getElementById('launch'), parentMenu = document.getElementById('parent');
+const more = document.getElementById('more'), child = document.getElementById('child');
+launch.focus();parentMenu.showPopover({source:launch});more.focus();child.showPopover({source:more});
+document.addEventListener('beforetoggle', event => {
+  if (event.newState === 'closed') document.querySelector('output').value += event.target.id + ' ';
+}, true);
 </script></body></html>`;
 
 // D-335 slice W — elements of every kind a selector finds one by: an id, a generated id, a test hook, a
@@ -334,15 +365,15 @@ const OWNER = '<!doctype html><html data-recued-owner-surface><body><p>pending r
 const PATHS = ['ordinary', 'reviewed'] as const;
 type Path = typeof PATHS[number];
 
-/** Each element with a ref, in order; every one in PAGE has an id, written right after its ref. */
-const refsIn = (html: string) => [...html.matchAll(/<\w+ ref="(e\d+)"(?: id="([^"]*)")?/g)]
-  .map(match => ({ ref: match[1]!, id: match[2] }));
+/** Each element with a ref, in the order it appears in the read. */
+const refsIn = (html: string) => [...html.matchAll(/<\w+\b[^>]*\sref="(e\d+)"[^>]*>/gu)]
+  .map(match => ({ ref: match[1]!, id: /\sid="([^"]*)"/u.exec(match[0])?.[1] }));
 const refFor = (html: string, id: string) => refsIn(html).find(row => row.id === id)?.ref;
 const htmlOf = (result: BridgeResult) => {
   expect(result, JSON.stringify(result.error)).toMatchObject({ status: 'ok' });
-  // Legacy content assertions describe the cleaned page; internal stability
-  // metadata has its own raw-snapshot test below.
-  return (result.outputs!.html as string).replace(/ data-recued-field-context="[^"]*"/g, '');
+  // Legacy content assertions describe the cleaned page without internal
+  // field evidence. Its consumers have their own assertions.
+  return (result.outputs!.html as string).replace(/ data-recued-(?:field-context|native-label)="[^"]*"/g, '');
 };
 const PAGE_CHANGED = { status: 'error', error: { code: 'selector_not_found',
   message: 'The page changed since it was inspected: inspect it again.' } };
@@ -373,9 +404,11 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
         response.end();
         return;
       }
-      response.writeHead(200, { 'content-type': 'text/html' });
       // A page's query is its own: `/frames?other=…` is `/frames`.
-      response.end(pages[path] ?? pages[path.split('?')[0]!] ?? PAGE);
+      const resource = path.split('?')[0]!;
+      const type = resource.endsWith('.svg') ? 'image/svg+xml' : resource.endsWith('.xml') ? 'application/xml' : 'text/html';
+      response.writeHead(200, { 'content-type': pages[resource] ? type : 'text/html' });
+      response.end(pages[path] ?? pages[resource] ?? PAGE);
     });
     await new Promise<void>(resolve => created.listen(0, '127.0.0.1', resolve));
     const address = created.address();
@@ -388,9 +421,33 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
   beforeAll(async () => {
     const main = await serve({ '/big': BIG, '/owner': OWNER, '/components': COMPONENTS, '/frames': FRAMES, '/frame-inner': FRAME_INNER,
       '/keys': KEYS, '/selectors': SELECTORS, '/menu': MENU, '/rotating': ROTATING, '/tooltips': TOOLTIPS, '/structure': STRUCTURE, '/cards': CARDS,
-      '/hidden-dialog': HIDDEN_DIALOG, '/hidden-behind': HIDDEN_BEHIND, '/hidden-page': HIDDEN_PAGE,
+      '/grouped-popovers': GROUPED_POPOVERS, '/hidden-dialog': HIDDEN_DIALOG, '/hidden-behind': HIDDEN_BEHIND, '/hidden-page': HIDDEN_PAGE,
+      '/relative-motion-path': motionPathPage('', 'offset-path:circle(60px at 50% 50%);offset-distance:24%', '10deg'),
+      '/inset-motion-path': motionPathPage('top:120px;left:100px',
+        'offset-path:inset(40px 240px 130px 45px round 12px);offset-position:0 0;offset-distance:21%', '10deg'),
+      '/box-motion-path': motionPathPage('top:120px;left:100px',
+        'offset-path:border-box;offset-position:0 0;offset-distance:15%', '10deg'),
+      '/farthest-side-motion-path': motionPathPage('top:120px;left:100px',
+        'offset-path:circle(farthest-side at 100px 77px);offset-position:0 0;offset-distance:24%', 'auto'),
+      '/ellipse-motion-path': motionPathPage('top:120px;left:100px',
+        'offset-path:ellipse(farthest-side closest-side at 100px 77px);offset-position:0 0;offset-distance:24%', '10deg'),
+      '/scoped-perspective': motionPathPage('top:120px;left:100px;transform:rotate(11deg) scale(.9)',
+        'transform:perspective(650px) rotateY(35deg);transform-origin:72px 48px', 'auto'),
+      '/box-motion-start': motionPathPage('top:120px;left:100px',
+        'offset-path:padding-box;offset-position:0 0;offset-distance:0%', 'auto 18deg'),
+      '/button-motion-start': motionPathPage('top:120px;left:100px',
+        'transform:translate(0);border-radius:24px', 'auto',
+        '#scroller::scroll-button(inline-end){offset-path:border-box;offset-distance:0px;offset-anchor:0 0}'),
+      '/paired-motion-path': motionPathPage('top:120px;left:100px',
+        'offset-path:circle(closest-side at 100px 77px);offset-position:0 0;offset-distance:24%', '10deg',
+        '#scroller::scroll-button(inline-start){content:"Previous bay";position:fixed;top:8px;left:8px;width:100px;height:32px}'),
       '/background-hidden': BACKGROUND_HIDDEN, '/hidden-in-component': HIDDEN_IN_COMPONENT, '/countdown-cover': COUNTDOWN_COVER,
-      '/hidden-corner': HIDDEN_CORNER, '/modal-aside': MODAL_ASIDE },
+      '/hidden-corner': HIDDEN_CORNER, '/modal-aside': MODAL_ASIDE,
+      '/frame-wheel-quirks': '<div id="surface" tabindex="0" style="height:60px">Preview surface</div>',
+      '/catalog.xml': '<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="urn:example:image">'
+        + '<url><loc>https://example.invalid/product?color=blue&amp;size=large</loc>'
+        + '<image:image><image:loc>https://example.invalid/photo</image:loc></image:image></url></urlset>',
+      '/drag-image.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"><rect width="100" height="60"/></svg>' },
       { '/away': () => `${other}/page` });
     server = main.created;
     base = main.origin;
@@ -418,8 +475,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
 
   /** A fresh page, granted, and a way to inspect it through one executor.
    *  `reset` clears grants too, so grant after it. */
-  const open = async (path: Path, at = '/page', pattern = target) => {
-    const fixture = browser!;
+  const open = async (path: Path, at = '/page', pattern = target, fixture = browser!) => {
     await fixture.reset(base + at);
     // A pattern other than this site's (slice R: both test sites, for a frame from the other).
     const granted: BridgeIngredientRef = pattern === target ? ingredient : { ...ingredient, domain_allowlist: [pattern] };
@@ -429,7 +485,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const found = at === '/owner' ? undefined : await fixture.discovered(base + at);
     const reviewed: BridgeDocumentIdentity | undefined = path === 'reviewed' ? found : undefined;
     if (path === 'reviewed' && !reviewed) throw new Error(`the bridge did not inventory ${at}`);
-    const send = async (action: 'inspect' | 'reread' | 'describe' | 'fill' | 'click' | 'press' | 'list_tabs' | 'open_tab'
+    const send = async (action: 'inspect' | 'reread' | 'describe' | 'fill' | 'click' | 'press' | 'submit' | 'list_tabs' | 'open_tab'
       | 'navigate' | 'go_back' | 'reload_page' | 'close_tab' | 'hover' | 'wheel' | 'drag' | 'wait_for_element',
       args: Record<string, unknown>, expects?: readonly string[]) => {
       const command: BridgeCommand = { command_id: randomUUID(), recipe_run_id: 'page-inspect', step_id: action,
@@ -446,6 +502,71 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const clicks = () => fixture.page.evaluate(() => (window as unknown as { clicks: string[] }).clicks);
     return { fixture, inspect, send, clicks, reviewed };
   };
+
+  it.each(PATHS)('%s: preserves the XML viewer text and reports folded or cut reads as partial', async path => {
+    const { fixture, inspect } = await open(path, '/catalog.xml');
+    const viewer = fixture.page.locator('body > div.pretty-print');
+    const expected = (await viewer.innerText()).split('\n').filter(Boolean);
+    const snapshot = await inspect({});
+    const capture = outlinePage(htmlOf(snapshot));
+    const xml = capture.lines.map(line => line.plain).filter(Boolean);
+    expect(snapshot.outputs?.truncated).toBe(false);
+    expect(xml).toEqual(expected);
+    expect(xml).toContain('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="urn:example:image">');
+    expect(xml).toContain('<loc>https://example.invalid/product?color=blue&size=large</loc>');
+    expect(xml).toContain('<image:loc>https://example.invalid/photo</image:loc>');
+    expect(capture.shown).toContain('<loc>https://example.invalid/product?color=blue&size=large</loc>');
+    expect(readBrowserSitemap(htmlOf(snapshot))).toEqual({ kind: 'urlset',
+      locations: ['https://example.invalid/product?color=blue&size=large'], locations_complete: true });
+    const bounded = await inspect({ max_chars: 220 });
+    expect(bounded.outputs?.truncated).toBe(true);
+    expect(htmlOf(bounded).length).toBeLessThanOrEqual(220);
+    expect(readBrowserSitemap(htmlOf(bounded))).toBeUndefined();
+    await viewer.locator('.folder-button').first().click();
+    const folded = await inspect({});
+    expect(folded.outputs?.truncated).toBe(true);
+    expect(outlinePage(htmlOf(folded)).lines.map(line => line.plain)).toContain('...');
+    expect(htmlOf(folded)).not.toContain('color=blue');
+    expect(readBrowserSitemap(htmlOf(folded))).toBeUndefined();
+  }, 60_000);
+
+  it('marks the exact visible textarea in a unique selector read', async () => {
+    const { fixture, inspect } = await open('ordinary');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="scope" style="display:contents"><textarea id="draft" class="rows"></textarea></div>'
+        + '<textarea class="rows" hidden></textarea>';
+    });
+    const whole = await inspect({});
+    const page = String(whole.outputs!.page);
+    const ref = refFor(htmlOf(whole), 'draft');
+    expect(ref).toMatch(/^e\d+$/u);
+    const field = await inspect({ page, selector: '#scope > textarea#draft' });
+    expect(field.outputs).toMatchObject({ page, selector_matches: 1, selected_index: 1 });
+    expect(htmlOf(field)).toMatch(new RegExp(`<textarea ref="${ref}"[^>]* data-recued-selector-root>`, 'u'));
+
+    const wrapper = await inspect({ page, selector: '#scope' });
+    expect(wrapper.outputs?.selector_matches).toBe(1);
+    expect(htmlOf(wrapper)).not.toContain('data-recued-selector-root');
+    const multiple = await inspect({ page, selector: 'textarea.rows' });
+    expect(multiple.outputs?.selector_matches).toBe(2);
+    expect(htmlOf(multiple)).not.toContain('data-recued-selector-root');
+  }, 60_000);
+
+  it('submits a native form whose field is named id and returns its receipt tab', async () => {
+    const { fixture, inspect, send } = await open('ordinary');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<form id="shipment" action="/structure" target="_blank">'
+        + '<label for="id">Reference</label><input id="id" name="reference" value="L-491">'
+        + '<button type="submit">Dispatch</button></form>';
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const sent = await send('submit', { page, selector: '#shipment', watch_ms: 400 }, BRIDGE_SUBMIT_OUTPUT_KEYS);
+    expect(sent).toMatchObject({ status: 'ok', outputs: {
+      submitted: true, moved: false, page, acted_on: { selector: '#shipment' },
+      opened_tabs: [{ page: expect.any(String), url: `${base}/structure?reference=L-491`, title: 'Sibling positions' }],
+    } });
+    expect(fixture.page.url()).toBe(`${base}/page`);
+  }, 120_000);
 
   it('preserves live choice semantics and popup ownership without exposing hidden options', async () => {
     const { fixture, inspect } = await open('ordinary');
@@ -557,6 +678,70 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
         target: { tag: 'button' }, blocker: { tag: 'iframe', label: 'Advertisement' }, waited_ms: expect.any(Number) } } });
     expect(await fixture.page.evaluate(() => (window as unknown as { underAdClicks: number }).underAdClicks)).toBe(0);
   }, 60_000);
+
+  it.each(['dismiss and click', 'no same-document predecessor', 'target replaced on dismissal', 'pointer interrupted'] as const)(
+    'recovers a vignette before a bound click only when safe (%s)', async scenario => {
+      const { fixture, inspect, send } = await open('ordinary');
+      await fixture.page.evaluate(() => {
+        document.body.innerHTML = '<input id="draft"><button id="save">Save</button><output></output>';
+        const draft = document.querySelector<HTMLInputElement>('#draft')!;
+        const output = document.querySelector('output')!;
+        draft.value = 'unsaved draft';
+        document.body.addEventListener('click', event => {
+          if ((event.target as Element).id === 'save') output.textContent += draft.value + '|';
+        });
+      });
+      const bound = await inspect({});
+      const page = bound.outputs!.page;
+      const ref = refFor(htmlOf(bound), 'save');
+      const original = fixture.page.url();
+      await fixture.page.evaluate(({ other, scenario }) => {
+        const cover = document.createElement('iframe');
+        cover.src = `${other}/frame-inner`;
+        cover.title = 'Advertisement';
+        cover.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;z-index:9999;border:0';
+        const show = () => {
+          document.body.prepend(cover);
+          if (scenario === 'no same-document predecessor') history.replaceState(null, '', '#google_vignette');
+          else history.pushState(null, '', '#google_vignette');
+        };
+        if (scenario === 'pointer interrupted') {
+          document.querySelector('#save')!.addEventListener('pointerdown', () => {
+            document.querySelector('output')!.textContent += 'pressed|';
+            show();
+          });
+        } else show();
+        window.addEventListener('popstate', () => {
+          if (scenario === 'target replaced on dismissal') {
+            const button = document.querySelector('#save')!;
+            button.replaceWith(button.cloneNode(true));
+          }
+          setTimeout(() => cover.remove(), 100);
+        }, { once: true });
+      }, { other, scenario });
+
+      expect(ref).toMatch(/^e\d+$/u);
+      const result = await send('click', { page, ref });
+      if (scenario === 'dismiss and click') {
+        expect(result).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+        expect(await fixture.page.locator('output').textContent()).toBe('unsaved draft|');
+        expect((await inspect({ page })).outputs).toMatchObject({ page, url: original });
+      } else if (scenario === 'pointer interrupted') {
+        expect(result).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+        expect(await fixture.page.locator('output').textContent()).toBe('pressed|');
+        expect((await inspect({ page })).outputs).toMatchObject({ page, url: original });
+      } else {
+        expect(result).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+        expect(await fixture.page.locator('output').textContent()).toBe('');
+        if (scenario === 'no same-document predecessor') {
+          expect(result.error?.obstruction).toMatchObject({ executed: false, reason: 'target_occluded' });
+          expect(result.error!.obstruction!.waited_ms).toBeLessThan(1_000);
+          expect(fixture.page.url()).toBe(`${original}#google_vignette`);
+        } else expect(fixture.page.url()).toBe(original);
+      }
+      expect(await fixture.page.locator('#draft').inputValue()).toBe('unsaved draft');
+    }, 60_000,
+  );
 
   it('refuses scoped field extraction inside a projected shadow tree', async () => {
     const { send } = await open('ordinary', '/components');
@@ -746,6 +931,40 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     await fixture.page.waitForURL(/\/second\?q=Ada$/);
   }, 120_000);
 
+  it('ordinary: Enter respects native button activation with switch semantics and allows keydown vetoes', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="button-switch" type="button" role="switch" aria-checked="false">Airflow</button>'
+        + '<input id="input-switch" type="button" role="switch" aria-checked="false" value="Power">'
+        + '<input id="checkbox-switch" type="checkbox" role="switch">'
+        + '<div id="custom-switch" role="switch" aria-checked="false" tabindex="0">Lights</div><output></output>';
+      const log = document.querySelector('output')!;
+      for (const element of document.querySelectorAll<HTMLElement>('[role="switch"]')) {
+        element.addEventListener('click', event => { log.value += `${element.id}:${event.detail}:${document.activeElement === element}\n`; });
+        element.addEventListener('keydown', event => { if (element.hasAttribute('data-veto')) event.preventDefault(); });
+      }
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const html = htmlOf(read);
+    const ids = ['button-switch', 'input-switch', 'checkbox-switch', 'custom-switch'];
+    for (const id of ids) {
+      await fixture.page.locator('#' + id).focus();
+      await fixture.page.keyboard.press('Enter');
+    }
+    const receipt = fixture.page.locator('output');
+    const native = await receipt.textContent();
+    expect(native).toBe('button-switch:0:true\ninput-switch:0:true\n');
+    await receipt.evaluate(element => { element.textContent = ''; });
+    for (const id of ids) {
+      expect(await send('press', { page, ref: refFor(html, id)!, key: 'Enter' })).toMatchObject({ status: 'ok' });
+    }
+    expect(await receipt.textContent()).toBe(native);
+    await fixture.page.locator('#button-switch').evaluate(element => { element.setAttribute('data-veto', ''); });
+    expect(await send('press', { page, ref: refFor(html, 'button-switch')!, key: 'Enter' })).toMatchObject({ status: 'ok' });
+    expect(await receipt.textContent()).toBe(native);
+  }, 120_000);
+
   it('ordinary: Shift+Enter starts a new line, Tab moves on, Space ticks, Escape closes a dialog, a shortcut is heard', async () => {
     const { inspect, send, fixture } = await open('ordinary', '/keys');
     const read = await inspect({});
@@ -814,6 +1033,131 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
       'reference:beforeinput:insertText:X', 'reference:input:insertText:X',
       'note:beforeinput:insertLineBreak:', 'note:beforeinput:insertLineBreak:', 'note:input:insertLineBreak:',
     ]);
+  }, 120_000);
+
+  it('ordinary: Enter commits an observed text edit once, respects vetoes, and preserves undo', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="gate" value="Gate 1"><button id="next">Next</button><output></output>';
+      const gate = document.querySelector<HTMLInputElement>('#gate')!, log = document.querySelector('output')!;
+      let veto = true;
+      gate.addEventListener('beforeinput', event => {
+        if ((event as InputEvent).inputType !== 'insertLineBreak') return;
+        log.append('line-break ');
+        if (veto) event.preventDefault();
+        veto = false;
+      });
+      gate.addEventListener('keyup', event => { if (event.key === 'Enter') log.append('release '); });
+      gate.addEventListener('focusout', () => log.append('left '));
+      document.addEventListener('change', event => {
+        if (event.target === gate) log.append('change:' + gate.value + ':' + document.activeElement?.id + ' ');
+      }, true);
+      gate.focus();
+      gate.setSelectionRange(6, 6);
+    });
+    const receipt = fixture.page.locator('output');
+    const undoKey = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Meta+z' : 'Control+z');
+    for (const undo of [false, true]) {
+      const keys = ['8', 'Enter', 'Enter', 'Enter', ...(undo ? [undoKey] : []), 'Tab'];
+      await setup();
+      for (const key of keys) await fixture.page.keyboard.press(key);
+      const native = await receipt.textContent();
+      expect(native).toBe('line-break release line-break change:Gate 18:gate release line-break release '
+        + (undo ? 'change:Gate 1: ' : '') + 'left ');
+
+      await setup();
+      const page = String((await inspect({})).outputs!.page);
+      for (const key of keys) {
+        expect(await send('press', { page, selector: '#gate', key })).toMatchObject({ status: 'ok' });
+      }
+      expect(await receipt.textContent()).toBe(native);
+      expect(await fixture.page.locator('#gate').inputValue()).toBe(undo ? 'Gate 1' : 'Gate 18');
+      expect(await fixture.page.locator('#next').evaluate(node => node.matches(':focus'))).toBe(true);
+    }
+  }, 120_000);
+
+  it('ordinary: Enter on a checked input activates the enabled submitter without toggling the input', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<form id="routing"><input id="priority" type="checkbox" checked>'
+        + '<button id="unavailable" disabled>Unavailable</button><button id="review">Review</button>'
+        + '</form><output></output>';
+      const control = document.querySelector<HTMLInputElement>('#priority')!;
+      const form = document.querySelector<HTMLFormElement>('#routing')!, log = document.querySelector('output')!;
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        log.append('submit:' + event.submitter?.id + ':' + control.checked + ' ');
+      });
+      form.addEventListener('click', event => log.append('click:' + (event.target as Element).id + ':' + event.detail + ' '));
+      control.addEventListener('change', () => log.append('checkbox changed '));
+      control.addEventListener('keypress', event => {
+        if (control.hasAttribute('data-veto')) event.preventDefault();
+      });
+      control.focus();
+    });
+    const receipt = fixture.page.locator('output');
+    await setup();
+    await fixture.page.keyboard.press('Enter');
+    const native = await receipt.textContent();
+    expect(native).toBe('click:review:0 submit:review:true ');
+
+    await setup();
+    const page = String((await inspect({})).outputs!.page);
+    const checkbox = fixture.page.locator('#priority');
+    const enter = () => send('press', { page, selector: '#priority', key: 'Enter' });
+    await checkbox.evaluate(node => node.setAttribute('data-veto', ''));
+    expect(await enter()).toMatchObject({ status: 'ok' });
+    expect(await receipt.textContent()).toBe('');
+    await checkbox.evaluate(node => node.removeAttribute('data-veto'));
+    const requested = await enter();
+    expect(requested).toMatchObject({ status: 'ok', outputs: { submit_attempted: true } });
+    expect(requested.outputs?.sent).toBeUndefined();
+    expect(await receipt.textContent()).toBe(native);
+    await fixture.page.locator('#review').evaluate(node => node.remove());
+    expect((await enter()).outputs?.sent).toBeUndefined();
+    expect(await receipt.textContent()).toBe(native);
+    expect(await checkbox.isChecked()).toBe(true);
+  }, 120_000);
+
+  it('ordinary: Enter on a focused listbox uses the enabled submitter and preserves selection', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<form><select id="routes" size="3"><option>North</option>'
+        + '<option selected>South</option><option>West</option></select>'
+        + '<button id="closed" disabled>Closed</button><button id="review">Review</button></form><output></output>';
+      const list = document.querySelector('select')!, log = document.querySelector('output')!;
+      list.addEventListener('keypress', event => {
+        if (list.hasAttribute('data-veto')) event.preventDefault();
+      });
+      list.addEventListener('change', () => log.append('changed '));
+      document.querySelector('form')!.addEventListener('submit', event => {
+        event.preventDefault();
+        log.append('submitted:' + event.submitter?.id + ':' + list.value + ' ');
+      });
+      list.focus();
+    });
+    const receipt = fixture.page.locator('output');
+    await setup();
+    await fixture.page.keyboard.press('Enter');
+    const native = await receipt.textContent();
+    expect(native).toBe('submitted:review:South ');
+
+    await setup();
+    const page = String((await inspect({})).outputs!.page);
+    const list = fixture.page.locator('#routes');
+    const enter = () => send('press', { page, selector: '#routes', key: 'Enter' });
+    await list.evaluate(node => node.setAttribute('data-veto', ''));
+    expect(await enter()).toMatchObject({ status: 'ok' });
+    expect(await receipt.textContent()).toBe('');
+    await list.evaluate(node => node.removeAttribute('data-veto'));
+    const requested = await enter();
+    expect(requested).toMatchObject({ status: 'ok', outputs: { submit_attempted: true } });
+    expect(requested.outputs?.sent).toBeUndefined();
+    expect(await receipt.textContent()).toBe(native);
+    expect(await list.inputValue()).toBe('South');
+    await fixture.page.locator('#review').evaluate(node => node.remove());
+    expect((await enter()).outputs?.sent).toBeUndefined();
+    expect(await receipt.textContent()).toBe(native);
   }, 120_000);
 
   it('ordinary: Escape respects a nonmodal dialog’s current close policy', async () => {
@@ -1004,7 +1348,510 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(JSON.parse(await receipt.textContent() ?? '[]')).toEqual([linkUrl, linkUrl, html]);
     await fixture.page.locator('#source').evaluate(source => { source.dataset.override = 'yes'; });
     expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
-    expect(JSON.parse(await receipt.textContent() ?? '[]')).toEqual([new URL('/override', linkUrl).href, linkUrl, html]);
+    const replacement = [new URL('/override', linkUrl).href, linkUrl, html];
+    expect(JSON.parse(await receipt.textContent() ?? '[]')).toEqual(replacement);
+    await fixture.page.locator('#source').evaluate(source => source.style.setProperty('-webkit-user-drag', 'none'));
+    expect(outlinePage(htmlOf(await inspect({}))).text).toContain('CSS disables native link dragging');
+    expect(await drag()).toMatchObject({ status: 'error' });
+    expect(JSON.parse(await receipt.textContent() ?? '[]')).toEqual(replacement);
+  }, 120_000);
+
+  it('ordinary: a positioned HTML drag previews intervening targets and revalidates its drop', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div style="display:flex"><div id="slip" draggable="true" style="width:120px;height:64px">Slip</div>'
+        + '<div id="preview" style="width:140px;height:64px">Preview</div><div id="tray" style="width:180px;height:64px">Tray</div>'
+        + '</div><output></output>';
+      const slip = document.querySelector('#slip')!, preview = document.querySelector('#preview')!;
+      const tray = document.querySelector('#tray')!, log = document.querySelector('output')!;
+      let previewed = false;
+      slip.addEventListener('dragstart', event => {
+        previewed = false;
+        log.value = 'start|';
+        (event as DragEvent).dataTransfer!.setData('text/plain', 'Manifest 42');
+      });
+      preview.addEventListener('dragenter', () => { log.value += 'enter|'; });
+      preview.addEventListener('dragover', event => {
+        event.preventDefault();
+        if (previewed) return;
+        previewed = true;
+        const data = (event as DragEvent).dataTransfer!;
+        log.value += `over:${data.types.includes('text/plain')}:${data.getData('text/plain')}|`;
+        data.setData('text/plain', 'preview edit');
+        if (slip.hasAttribute('data-cover')) {
+          const { left, top, width, height } = tray.getBoundingClientRect();
+          const cover = document.createElement('div');
+          cover.style.cssText = `position:fixed;z-index:1;left:${left}px;top:${top}px;width:${width}px;height:${height}px`;
+          document.body.append(cover);
+        }
+      });
+      preview.addEventListener('dragleave', () => { log.value += 'leave|'; });
+      tray.addEventListener('dragover', event => event.preventDefault());
+      tray.addEventListener('drop', event => {
+        event.preventDefault();
+        log.value += `drop:${(event as DragEvent).dataTransfer!.getData('text/plain')}|`;
+      });
+      slip.addEventListener('dragend', () => { log.value += 'end|'; });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#slip', point: { x: 30, y: 24 },
+      drop: { selector: '#tray', point: { x: 96, y: 24 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const log = fixture.page.locator('output');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await log.textContent()).toBe('start|enter|over:true:|leave|drop:Manifest 42|end|');
+    await fixture.page.locator('#slip').evaluate(node => node.setAttribute('data-cover', ''));
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+    expect(await log.textContent()).toBe('start|enter|over:true:|leave|end|');
+  }, 120_000);
+
+  it('ordinary: a responsive image has a drag ref and carries its loaded URL through the drop', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const loaded = await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<img id="diagram" alt="North relay diagram" src="/drag-image.svg?fallback" srcset="/drag-image.svg?chosen 1x">'
+        + '<img id="static" alt="Static diagram" src="/drag-image.svg" draggable="false">'
+        + '<button id="bin" style="display:block;margin:32px 0">Import image</button><output></output>';
+      const image = document.querySelector<HTMLImageElement>('#diagram')!;
+      await Promise.all([...document.images].map(asset => asset.decode()));
+      const bin = document.querySelector('#bin')!;
+      const log = document.querySelector('output')!;
+      const record = (event: Event) => {
+        const transfer = (event as DragEvent).dataTransfer!;
+        log.value += JSON.stringify([event.type, transfer.getData('text/uri-list'), transfer.getData('text/plain')]) + '\n';
+      };
+      image.addEventListener('dragstart', record);
+      bin.addEventListener('dragover', event => { event.preventDefault(); });
+      bin.addEventListener('drop', event => { record(event); event.preventDefault(); });
+      return image.currentSrc;
+    });
+    expect(loaded).toMatch(/\/drag-image\.svg\?chosen$/);
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const html = htmlOf(read);
+    const ref = refFor(html, 'diagram')!;
+    expect(ref).toMatch(/^e\d+$/);
+    expect(refFor(html, 'static')).toBeUndefined();
+    const outline = outlinePage(html);
+    expect(outline.text).toContain(`North relay diagram](${ref})`);
+    expect(outline.text).toContain('[source: /drag-image.svg?chosen]');
+    expect(browserInteractionTargets(html, { whole: true, truncated: false }).items).toContainEqual(expect.objectContaining({
+      ref, label: 'North relay diagram', actions: ['drag'], draggable: true,
+    }));
+    const drag = () => send('drag', { page, ref, drop: { ref: refFor(html, 'bin')! } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const receipt = fixture.page.locator('output');
+    const expected = ['dragstart', 'drop'].map(type => JSON.stringify([type, loaded, '']) + '\n').join('');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await receipt.textContent()).toBe(expected);
+    await fixture.page.locator('#diagram').evaluate(async (image: HTMLImageElement) => {
+      image.srcset = '/drag-image.svg?changed 1x';
+      await image.decode();
+    });
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
+    expect(await receipt.textContent()).toBe(expected);
+  }, 120_000);
+
+  it('ordinary: CSS can withdraw a native image drag affordance before delivery', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<img id="diagram" alt="Routing diagram" src="/drag-image.svg">'
+        + '<button id="bin" style="display:block;margin:32px 0">Import image</button><output></output>';
+      const image = document.querySelector<HTMLImageElement>('#diagram')!;
+      await image.decode();
+      image.addEventListener('dragstart', () => { document.querySelector('output')!.value = 'drag started'; });
+      document.querySelector('#bin')!.addEventListener('dragover', event => event.preventDefault());
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'diagram')!;
+    expect(ref).toMatch(/^e\d+$/);
+    await fixture.page.locator('#diagram').evaluate((image: HTMLImageElement) => {
+      image.style.setProperty('-webkit-user-drag', 'none');
+    });
+    expect(await send('drag', { page, ref, drop: { selector: '#bin' } }, BRIDGE_DRAG_OUTPUT_KEYS)).toMatchObject({
+      status: 'error', error: { code: 'selector_not_found' },
+    });
+    expect(await send('drag', { page, selector: '#diagram', drop: { selector: '#bin' } }, BRIDGE_DRAG_OUTPUT_KEYS)).toMatchObject({
+      status: 'error',
+    });
+    expect(await fixture.page.locator('output').textContent()).toBe('');
+    const blocked = htmlOf(await inspect({}));
+    expect(refFor(blocked, 'diagram')).toBeUndefined();
+    expect(outlinePage(blocked).text).toContain('CSS disables native image dragging');
+  }, 120_000);
+
+  it('ordinary: a draggable element can drop inside an observed same-origin frame and refuses a covered frame', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="slip" draggable="true" style="width:180px;padding:10px">Dispatch slip</div>'
+        + '<iframe id="dock" title="Dock review" style="display:block;width:300px;height:145px;margin-top:25px"></iframe>'
+        + '<output></output>';
+      const frame = document.querySelector('iframe')!;
+      const slip = document.querySelector('#slip')!;
+      const log = document.querySelector('output')!;
+      slip.addEventListener('dragstart', event => {
+        (event as DragEvent).dataTransfer!.setData('text/plain', 'HD-57');
+        log.value += 'start ';
+        if (slip.hasAttribute('data-remove-frame')) frame.remove();
+      });
+      slip.addEventListener('dragend', () => { log.value += 'end '; });
+      frame.srcdoc = '<section id="tray" tabindex="0" style="padding:20px">Staging tray</section>';
+      frame.addEventListener('load', () => {
+        const tray = frame.contentDocument!.querySelector('#tray')!;
+        tray.addEventListener('dragover', event => { event.preventDefault(); });
+        tray.addEventListener('drop', event => {
+          const drop = event as DragEvent;
+          log.value += `drop:${drop.dataTransfer!.getData('text/plain')}:${drop.view === frame.contentWindow} `;
+          event.preventDefault();
+        });
+      }, { once: true });
+    });
+    await fixture.page.frameLocator('#dock').locator('#tray').waitFor();
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'tray')!;
+    expect(ref).toMatch(/^e\d+$/);
+    const drag = (drop: { ref: string } | { selector: string }) =>
+      send('drag', { page, selector: '#slip', drop }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const receipt = fixture.page.locator('output');
+    expect(await drag({ selector: '#tray' })).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await receipt.textContent()).toBe('start drop:HD-57:true end ');
+    await fixture.page.locator('#dock').evaluate(frame => {
+      const rect = frame.getBoundingClientRect();
+      const cover = document.createElement('div');
+      cover.id = 'cover';
+      cover.style.cssText = `position:fixed;z-index:10;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px`;
+      document.body.append(cover);
+    });
+    expect(await drag({ ref })).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await receipt.textContent()).toBe('start drop:HD-57:true end ');
+    await fixture.page.locator('#cover').evaluate(element => { element.remove(); });
+    await fixture.page.locator('#slip').evaluate(element => { element.setAttribute('data-remove-frame', ''); });
+    expect(await drag({ ref })).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+    expect(await receipt.textContent()).toBe('start drop:HD-57:true end start end ');
+  }, 120_000);
+
+  it('ordinary: a draggable button takes pointer focus before HTML dragstart when the press is accepted', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="filter" aria-label="Filter"><button id="ticket" draggable="true">Ticket</button>'
+        + '<div id="tray" style="display:block;margin-top:24px;width:160px;height:80px">Tray</div><output></output>';
+      const filter = document.querySelector<HTMLInputElement>('#filter')!;
+      const ticket = document.querySelector<HTMLButtonElement>('#ticket')!;
+      const tray = document.querySelector('#tray')!, log = document.querySelector('output')!;
+      // `focusVisible` is a browser focus option this TypeScript's DOM types do not list yet.
+      filter.focus({ focusVisible: true } as FocusOptions);
+      ticket.addEventListener('mousedown', event => {
+        if (ticket.hasAttribute('data-veto')) event.preventDefault();
+      });
+      ticket.addEventListener('focusin', () => { log.value += 'focus|'; });
+      ticket.addEventListener('dragstart', event => {
+        log.value += `start:${document.activeElement?.id}:${ticket.matches(':focus-visible')}|`;
+        const drag = event as DragEvent;
+        drag.dataTransfer!.effectAllowed = 'copy';
+        drag.dataTransfer!.setData('text/plain', 'TK-248');
+      });
+      tray.addEventListener('dragover', event => {
+        (event as DragEvent).dataTransfer!.dropEffect = 'copy';
+        event.preventDefault();
+      });
+      tray.addEventListener('drop', event => {
+        event.preventDefault();
+        log.value += `drop:${(event as DragEvent).dataTransfer!.getData('text/plain')}:${document.activeElement?.id}|`;
+      });
+      ticket.dataset.veto = '';
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#ticket', point: { x: 18, y: 12 },
+      drop: { selector: '#tray', point: { x: 42, y: 30 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const log = fixture.page.locator('output');
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    await expect.poll(() => fixture.page.evaluate(() => document.activeElement?.id)).toBe('filter');
+    expect(await log.textContent()).toBe('');
+    await fixture.page.locator('#ticket').evaluate(node => { node.removeAttribute('data-veto'); });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await log.textContent()).toBe('focus|start:ticket:false|drop:TK-248:ticket|');
+  }, 120_000);
+
+  it('ordinary: one pointer drag crosses an observed same-origin frame in local coordinates', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div style="display:flex;gap:24px"><button id="grip" style="width:140px;height:40px">Move</button>'
+        + '<iframe id="dock" title="Dock" style="width:290px;height:120px;border:4px solid;transform:scale(.8);transform-origin:top left">'
+        + '</iframe></div><output></output>';
+      const grip = document.querySelector('#grip')!, frame = document.querySelector('iframe')!;
+      const log = document.querySelector('output')!;
+      let pointer: number, over = false;
+      grip.addEventListener('pointerdown', event => {
+        pointer = (event as PointerEvent).pointerId;
+        log.value += 'press|';
+      });
+      frame.addEventListener('load', () => {
+        const tray = frame.contentDocument!.querySelector('#tray')!;
+        tray.addEventListener('pointermove', event => {
+          const move = event as PointerEvent;
+          if (!over && move.pointerId === pointer && move.buttons === 1) {
+            over = true;
+            log.value += 'held|';
+          }
+        });
+        tray.addEventListener('pointerup', event => {
+          const up = event as PointerEvent, rect = tray.getBoundingClientRect();
+          log.value += `up:${up.pointerId === pointer}:${Math.round(up.clientX - rect.left)},${Math.round(up.clientY - rect.top)}|`;
+        });
+      }, { once: true });
+      frame.srcdoc = '<div id="tray" tabindex="0" style="width:240px;height:80px">Intake tray</div>';
+    });
+    await fixture.page.frameLocator('#dock').locator('#tray').waitFor();
+    const report = await inspect({});
+    const page = String(report.outputs!.page), html = htmlOf(report);
+    const ref = refFor(html, 'grip'), drop = refFor(html, 'tray');
+    expect(ref).toMatch(/^e\d+$/);
+    expect(drop).toMatch(/^e\d+$/);
+    const drag = () => send('drag', { page, ref, point: { x: 40, y: 20 },
+      drop: { ref: drop, point: { x: 100, y: 32 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    await fixture.page.locator('#dock').evaluate(frame => {
+      const { left, top, width, height } = frame.getBoundingClientRect();
+      const cover = document.createElement('div');
+      cover.id = 'cover';
+      cover.style.cssText = `position:fixed;z-index:2;left:${left}px;top:${top}px;width:${width}px;height:${height}px`;
+      document.body.append(cover);
+    });
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await fixture.page.locator('output').textContent()).toBe('');
+    await fixture.page.locator('#cover').evaluate(node => node.remove());
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await fixture.page.locator('output').textContent()).toBe('press|held|up:true:100,32|');
+  }, 120_000);
+
+  it('ordinary: a pointer drag visits an observed frame between two top-document controls', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div style="display:flex;align-items:flex-start;gap:12px">'
+        + '<button id="grip" style="width:90px;height:46px">Move</button>'
+        + '<iframe id="preview" title="Preview" style="width:250px;height:90px;border:4px solid"></iframe>'
+        + '<div id="board" role="region" aria-label="Board" style="width:160px;height:72px">Board</div></div><output></output>';
+      document.querySelector('iframe')!.srcdoc = '<body style="margin:0"><div id="lane" role="region" tabindex="0" '
+        + 'aria-label="Lane" style="width:250px;height:90px">Lane</div>';
+    });
+    const frame = fixture.page.frameLocator('#preview');
+    await frame.locator('#lane').waitFor();
+    const first = await inspect({});
+    const page = String(first.outputs!.page);
+    expect(htmlOf(first)).toContain('id="lane"');
+    await fixture.page.locator('#preview').evaluate(host => { host.replaceWith(host.cloneNode()); });
+    await frame.locator('#lane').waitFor();
+    await fixture.page.evaluate(() => {
+      const grip = document.querySelector('#grip')!, board = document.querySelector('#board')!;
+      const lane = document.querySelector('iframe')!.contentDocument!.querySelector('#lane')!;
+      const log = document.querySelector('output')!;
+      let id: number | undefined, crossed = false;
+      grip.addEventListener('pointerdown', event => {
+        id = (event as PointerEvent).pointerId;
+        log.value += 'press|';
+      });
+      lane.addEventListener('pointermove', event => {
+        const move = event as PointerEvent;
+        if (!crossed && move.pointerId === id && move.buttons === 1 && move.clientX >= 0 && move.clientX < 250) {
+          crossed = true;
+          log.value += `held:${move.clientY}|`;
+        }
+      });
+      board.addEventListener('pointerup', event => {
+        const up = event as PointerEvent;
+        log.value += `up:${up.pointerId === id}:${up.buttons}|`;
+      });
+    });
+    const drag = () => send('drag', { page, selector: '#grip', point: { x: 40, y: 22 },
+      drop: { selector: '#board', point: { x: 80, y: 22 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const log = fixture.page.locator('output');
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await log.textContent()).toBe('');
+    expect(htmlOf(await inspect({}))).toContain('id="lane"');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await log.textContent()).toBe('press|held:18|up:true:0|');
+  }, 120_000);
+
+  it('ordinary: a framed HTML drag previews before dropping on a bound passive region', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="board" style="display:flex;gap:24px">'
+        + '<iframe title="Dock" style="width:190px;height:90px;border:2px solid"></iframe>'
+        + '<div id="preview" style="width:125px;height:72px">Preview</div>'
+        + '<div id="tray" role="region" aria-label="Receiving tray" style="width:170px;height:72px">Receiving tray</div>'
+        + '</div><output></output>';
+      document.querySelector('iframe')!.srcdoc = '<div id="slip" draggable="true" style="width:150px;height:48px">Slip</div>';
+      const log = document.querySelector('output')!, board = document.querySelector('#board')!;
+      board.addEventListener('dragover', event => {
+        const drag = event as DragEvent;
+        if (!(drag.target instanceof HTMLElement) || !drag.target.matches('#preview, #tray')) return;
+        if (drag.target.id === 'preview' && !log.value.includes('preview:')) {
+          log.value += `preview:${drag.dataTransfer!.types.join(',')}:${drag.dataTransfer!.getData('text/plain')}|`;
+        }
+        drag.preventDefault();
+        drag.dataTransfer!.dropEffect = 'copy';
+      });
+      board.addEventListener('dragleave', event => {
+        if ((event.target as Element).id === 'preview') log.value += 'leave|';
+      });
+      board.addEventListener('drop', event => {
+        event.preventDefault();
+        if ((event.target as Element).id === 'tray') log.value += `drop:${(event as DragEvent).dataTransfer!.getData('text/plain')}|`;
+      });
+    });
+    await fixture.page.frameLocator('iframe').locator('#slip').evaluate(slip => {
+      slip.addEventListener('dragstart', event => {
+        parent.document.querySelector('output')!.value += 'lift|';
+        const data = (event as DragEvent).dataTransfer!;
+        data.effectAllowed = 'copyMove';
+        data.setData('text/plain', 'HD-57');
+      });
+    });
+    const opening = await inspect({});
+    expect(refFor(htmlOf(opening), 'tray')).toMatch(/^e\d+$/);
+    const page = String(opening.outputs!.page), log = fixture.page.locator('output');
+    const drag = () => send('drag', { page, selector: '#slip', point: { x: 30, y: 22 },
+      drop: { selector: '#tray', point: { x: 85, y: 33 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+
+    await fixture.page.locator('#tray').evaluate(tray => tray.replaceWith(tray.cloneNode(true)));
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await log.textContent()).toBe('');
+    await inspect({});
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await log.textContent()).toBe('lift|preview:text/plain:|leave|drop:HD-57|');
+    await fixture.page.locator('iframe').evaluate(frame => frame.remove());
+    expect(refFor(htmlOf(await inspect({})), 'tray')).toBeUndefined();
+  }, 120_000);
+
+  it('ordinary: a dragstart veto keeps one pointer held until the requested release', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div style="display:flex;gap:24px"><div id="slip" draggable="true"'
+        + ' style="width:140px;height:45px;user-select:none">Slip</div>'
+        + '<div id="tray" style="width:160px;height:65px">Tray</div></div><output></output>';
+      const log = document.querySelector('output')!, slip = document.querySelector('#slip')!, tray = document.querySelector('#tray')!;
+      let pointer: number, over = false;
+      slip.addEventListener('pointerdown', event => {
+        pointer = (event as PointerEvent).pointerId;
+        over = false;
+        log.value += 'press|';
+      });
+      slip.addEventListener('dragstart', event => {
+        event.preventDefault();
+        log.value += 'veto|';
+        if (slip.hasAttribute('data-hide-tray')) (tray as HTMLElement).hidden = true;
+      });
+      tray.addEventListener('pointermove', event => {
+        const move = event as PointerEvent;
+        if (!over && pointer === move.pointerId && move.buttons === 1) {
+          over = true;
+          log.value += 'held|';
+        }
+      });
+      tray.addEventListener('pointerup', event => {
+        const up = event as PointerEvent;
+        log.value += `up:${up.pointerId === pointer && up.buttons === 0}|`;
+      });
+      for (const kind of ['drop', 'dragend', 'pointercancel']) {
+        document.addEventListener(kind, () => { log.value += kind + '|'; });
+      }
+    });
+    const page = String((await inspect({})).outputs!.page), log = fixture.page.locator('output');
+    const drag = () => send('drag', { page, selector: '#slip', point: { x: 32, y: 20 },
+      drop: { selector: '#tray', point: { x: 80, y: 22 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const released = await drag();
+    expect(released, await log.textContent() ?? '').toMatchObject({ status: 'ok', outputs: { dragged: true, drag_start_cancelled: true } });
+    expect(await log.textContent()).toBe('press|veto|held|up:true|');
+    await fixture.page.locator('#slip').evaluate(slip => slip.setAttribute('data-hide-tray', ''));
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+    expect(await log.textContent()).toBe('press|veto|held|up:true|press|veto|pointercancel|');
+  }, 120_000);
+
+  it('ordinary: an unmodified HTML drag honors an explicit none drop effect', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="slip" draggable="true" style="width:140px;height:44px">Ticket</div>'
+        + '<div id="tray" style="margin-top:24px;width:240px;height:68px">Tray</div><output></output>';
+      const slip = document.querySelector('#slip')!, tray = document.querySelector('#tray')!;
+      const log = document.querySelector('output')!;
+      slip.addEventListener('dragstart', event => {
+        const data = (event as DragEvent).dataTransfer!;
+        data.effectAllowed = 'copyMove';
+        data.setData('text/plain', 'Dock D-18');
+        log.value = 'start|';
+      });
+      tray.addEventListener('dragover', event => {
+        event.preventDefault();
+        (event as DragEvent).dataTransfer!.dropEffect = tray.hasAttribute('data-open') ? 'copy' : 'none';
+      });
+      tray.addEventListener('dragleave', () => { log.value += 'leave|'; });
+      tray.addEventListener('drop', event => {
+        event.preventDefault();
+        log.value += `drop:${(event as DragEvent).dataTransfer!.getData('text/plain')}|`;
+      });
+      slip.addEventListener('dragend', event => {
+        log.value += `end:${(event as DragEvent).dataTransfer!.dropEffect}|`;
+      });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#slip', point: { x: 35, y: 20 },
+      drop: { selector: '#tray', point: { x: 90, y: 30 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const log = fixture.page.locator('output');
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await log.textContent()).toBe('start|leave|end:none|');
+    await fixture.page.locator('#tray').evaluate(node => node.setAttribute('data-open', ''));
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await log.textContent()).toBe('start|drop:Dock D-18|end:copy|');
+  }, 120_000);
+
+  it.each(['document', 'frame'] as const)('ordinary: a modified drag negotiates a copy into a %s drop area', async target => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(target => {
+      const area = '<div id="review" tabindex="0" style="height:70px;width:240px;background:#dce">Review tray</div>';
+      document.body.innerHTML = '<div id="ticket" draggable="true" style="width:180px;padding:12px">Dispatch ticket</div>'
+        + '<section style="margin:30px 0">' + (target === 'frame' ? '<iframe id="dock" title="Review"></iframe>' : area)
+        + '</section><output></output>';
+      const source = document.querySelector('#ticket')!;
+      const log = document.querySelector('output')!;
+      const frame = document.querySelector('iframe');
+      if (frame) frame.srcdoc = area;
+      source.addEventListener('dragstart', event => {
+        const drag = event as DragEvent;
+        drag.dataTransfer!.effectAllowed = source.hasAttribute('data-move-only') ? 'move' : 'copyMove';
+        drag.dataTransfer!.setData('text/plain', 'NB-42');
+        log.value += JSON.stringify([drag.type, drag.ctrlKey, drag.dataTransfer!.effectAllowed]) + '\n';
+      });
+      source.addEventListener('dragend', event => {
+        const drag = event as DragEvent;
+        log.value += JSON.stringify([drag.type, drag.dataTransfer!.dropEffect]) + '\n';
+      });
+    }, target);
+    const tray = target === 'frame'
+      ? fixture.page.frameLocator('#dock').locator('#review') : fixture.page.locator('#review');
+    await tray.evaluate(node => {
+      const owner = node.ownerDocument.defaultView!;
+      const log = (owner.frameElement ? owner.parent.document : owner.document).querySelector('output')!;
+      node.addEventListener('dragover', event => {
+        const drag = event as DragEvent;
+        drag.dataTransfer!.dropEffect = drag.ctrlKey ? 'copy' : 'move';
+        event.preventDefault();
+      });
+      node.addEventListener('drop', event => {
+        const drag = event as DragEvent;
+        log.value += JSON.stringify([drag.type, drag.ctrlKey, drag.dataTransfer!.dropEffect, drag.dataTransfer!.getData('text/plain')]) + '\n';
+        event.preventDefault();
+      });
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'review')!;
+    expect(ref).toMatch(/^e\d+$/);
+    const drag = () => send('drag', { page, selector: '#ticket', drop: { ref }, drag_modifiers: ['Control'] }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const receipt = fixture.page.locator('output');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await receipt.textContent()).toBe('["dragstart",true,"copyMove"]\n["drop",true,"copy","NB-42"]\n["dragend","copy"]\n');
+    await receipt.evaluate(element => { element.textContent = ''; });
+    await fixture.page.locator('#ticket').evaluate(node => node.setAttribute('data-move-only', ''));
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await receipt.textContent()).toBe('["dragstart",true,"move"]\n["dragend","none"]\n');
   }, 120_000);
 
   it('ordinary: a rich text drop inserts at the hit range and honors cancellation and undo', async () => {
@@ -1065,9 +1912,12 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(await range()).toEqual([6, 6]);
   }, 120_000);
 
-  it('ordinary: a positioned CSS scroll button gets a live ref and honors click veto and stale styles', async () => {
+  it.each([
+    { placement: 'automatic opposite insets', extraInsets: '' },
+    { placement: 'resolved opposite insets', extraInsets: ';left:212px;bottom:80px' },
+  ])('ordinary: a positioned CSS scroll button gets a live ref and honors click veto and stale styles ($placement)', async ({ extraInsets }) => {
     const { inspect, send, fixture } = await open('ordinary', '/keys');
-    await fixture.page.evaluate(() => {
+    await fixture.page.evaluate(insets => {
       document.body.innerHTML = '<div id="wrap"><section id="scroller" aria-label="Dispatch bays">'
         + '<article>North</article><article>East</article><article>South</article></section></div>';
       const style = document.createElement('style');
@@ -1075,9 +1925,10 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
       style.textContent = '#wrap{position:relative;width:320px}#scroller{display:flex;width:320px;height:120px;'
         + 'overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
         + '#scroller article{flex:0 0 320px;scroll-snap-align:start}'
-        + '#scroller::scroll-button(inline-end){content:"→" / "Next item";position:absolute;top:8px;right:8px;width:100px;height:32px}';
+        + '#scroller::scroll-button(inline-end){content:"→" / "Next item";position:absolute;top:8px;right:8px;width:100px;height:32px'
+        + insets + '}';
       document.head.append(style);
-    });
+    }, extraInsets);
     const opening = await inspect({});
     const page = String(opening.outputs!.page);
     const ref = /<button type="button" ref="(e\d+)">Next item<\/button>/.exec(htmlOf(opening))?.[1];
@@ -1086,7 +1937,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const scroller = fixture.page.locator('#scroller');
     const offset = () => scroller.evaluate(node => node.scrollLeft);
     const click = () => send('click', { page, ref }, ['clicked', BRIDGE_GENERATED_DOWNLOAD_KEY, BRIDGE_GENERATED_DOWNLOADS_KEY]);
-    expect(await send('click', { page, selector: '#scroller', point: { x: 50, y: 24 } })).toMatchObject({ status: 'ok' });
+    expect(await send('click', { page, selector: '#scroller', click_point: { x: 50, y: 24 } })).toMatchObject({ status: 'ok' });
     expect(await offset()).toBe(0);
     await scroller.evaluate(node => node.addEventListener('click', event => event.preventDefault(), { once: true }));
     expect(await click()).toMatchObject({ status: 'ok' });
@@ -1099,6 +1950,2718 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     });
     expect(await click()).toMatchObject({ status: 'error' });
     expect(await offset()).toBe(320);
+  }, 120_000);
+
+  it.each([
+    { overflow: 'auto', finishWith: 'click' },
+    { overflow: 'hidden', finishWith: 'Enter' },
+  ])('ordinary: an intrinsic scroll button supports pointer focus with overflow $overflow', async ({ overflow, finishWith }) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(overflow => {
+      document.body.innerHTML = '<button id="before">Search inventory</button>'
+        + '<div id="gallery"><section id="scroller"><article>North</article><article>West</article>'
+        + '<article>East <button id="edit">Edit bay</button></article></section></div>'
+        + '<button id="after">Details</button><output id="focus-log"></output>';
+      document.getElementById('scroll-button-style')?.remove();
+      const style = document.createElement('style');
+      style.id = 'scroll-button-style';
+      style.textContent = '#gallery{position:relative;width:500px;height:160px}#scroller{width:300px;height:90px;'
+        + 'overflow-x:' + overflow + ';display:flex;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:absolute;left:330px;top:10px;display:block}';
+      document.head.append(style);
+      document.getElementById('before')!.focus({ preventScroll: true });
+      const log = document.querySelector<HTMLOutputElement>('#focus-log')!;
+      for (const id of ['before', 'scroller', 'edit', 'after']) {
+        const node = document.getElementById(id)!;
+        for (const type of ['focusin', 'focusout']) node.addEventListener(type, event => {
+          if (event.target === node) log.value += type + ':' + id + ' ';
+        });
+      }
+    }, overflow);
+    const state = () => fixture.page.evaluate(() => ({
+      scroll: document.getElementById('scroller')!.scrollLeft,
+      focus: document.activeElement?.id || document.activeElement?.tagName,
+      log: document.querySelector<HTMLOutputElement>('#focus-log')!.value,
+    }));
+    await setup();
+    const box = (await fixture.page.locator('#gallery').boundingBox())!;
+    const nativeClick = () => fixture.page.mouse.click(box.x + 346, box.y + 20);
+    await nativeClick();
+    await expect.poll(state).toMatchObject({ scroll: 300, focus: 'scroller' });
+    const nativePartial = await state();
+    if (finishWith === 'click') await nativeClick();
+    else await fixture.page.keyboard.press(finishWith);
+    await expect.poll(state).toMatchObject({ scroll: 600, focus: 'BODY' });
+    const nativeEnd = await state();
+    await fixture.page.keyboard.press('Tab');
+    const nativeTab = await state();
+    expect(nativeTab.focus).toBe('edit');
+
+    await setup();
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const click = () => send('click', { page, ref });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual(nativePartial);
+    expect(await (finishWith === 'click' ? click() : send('press', { page, selector: ':focus', key: finishWith })))
+      .toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual(nativeEnd);
+    expect(await fixture.page.locator('#scroller').getAttribute('tabindex')).toBeNull();
+    expect(await send('press', { page, selector: 'body', key: 'Tab' })).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual(nativeTab);
+  }, 120_000);
+
+  it.each([
+    { mode: 'pointer', start: 300, tabIndex: 2, actions: [['click', 600]], next: 'before' },
+    { mode: 'keyboard', start: 300, tabIndex: 2, actions: [['Tab', 300], ['Enter', 600]], next: 'scroller' },
+    { mode: 'click followed by Enter', start: 0, tabIndex: 0, actions: [['click', 300], ['Enter', 600]], next: 'edit' },
+  ] as const)('ordinary: a hidden disabled scroll button preserves Tab after $mode', async ({ start, tabIndex, actions, next }) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(({ start, tabIndex }) => {
+      document.body.innerHTML = '<button id="before">Search inventory</button>'
+        + '<div id="gallery"><section id="scroller" tabindex="' + tabIndex + '">'
+        + '<article>North</article><article>West</article>'
+        + '<article>East <button id="edit">Edit bay</button></article></section></div>'
+        + '<button id="after">Details</button>';
+      document.getElementById('hidden-scroll-button-style')?.remove();
+      const style = document.createElement('style');
+      style.id = 'hidden-scroll-button-style';
+      style.textContent = '#gallery{position:relative;width:500px;height:160px}#scroller{width:300px;height:90px;'
+        + 'overflow-x:auto;display:flex;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:absolute;left:330px;top:10px;display:block}'
+        + '#scroller::scroll-button(inline-end):disabled{visibility:hidden}';
+      document.head.append(style);
+      document.getElementById('scroller')!.scrollLeft = start;
+      document.getElementById('before')!.focus({ preventScroll: true });
+    }, { start, tabIndex });
+    const state = () => fixture.page.evaluate(() => ({
+      scroll: document.getElementById('scroller')!.scrollLeft,
+      focus: document.activeElement?.id || document.activeElement?.tagName,
+    }));
+    await setup();
+    const box = (await fixture.page.locator('#gallery').boundingBox())!;
+    for (const [action, scroll] of actions) {
+      if (action === 'click') await fixture.page.mouse.click(box.x + 346, box.y + 20);
+      else await fixture.page.keyboard.press(action);
+      await expect.poll(state).toMatchObject({ scroll });
+    }
+    await expect.poll(state).toEqual({ scroll: 600, focus: 'BODY' });
+    await fixture.page.keyboard.press('Tab');
+    const native = await state();
+    expect(native.focus).toBe(next);
+
+    await setup();
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    for (const [action, scroll] of actions) {
+      const result = action === 'click' ? await send('click', { page, ref })
+        : await send('press', { page, selector: ':focus', key: action });
+      expect(result).toMatchObject({ status: 'ok' });
+      expect(await state()).toMatchObject({ scroll });
+    }
+    expect(await state()).toEqual({ scroll: 600, focus: 'BODY' });
+    expect(await send('press', { page, selector: 'body', key: 'Tab' })).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual(native);
+    expect(await fixture.page.locator('#scroller').getAttribute('tabindex')).toBe(String(tabIndex));
+  }, 120_000);
+
+  it.each([
+    { sizing: 'specified sizing', dimensions: 'width:108px;height:32px' },
+    { sizing: 'intrinsic sizing', dimensions: '' },
+  ])('ordinary: paired positioned scroll buttons keep separate pointer refs and reject ambiguous overlap ($sizing)', async ({ dimensions }) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(dimensions => {
+      document.body.innerHTML = '<div id="rack"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section>'
+        + '<div id="rack-cover" hidden></div></div>';
+      const style = document.createElement('style');
+      style.id = 'scroll-style';
+      style.textContent = '#rack{width:300px;position:relative}#scroller{display:flex;width:300px;height:100px;'
+        + 'overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 300px;scroll-snap-align:start;padding-top:50px}'
+        + '#rack-cover{position:absolute;top:0;width:136px;height:45px;z-index:10}'
+        + '#scroller::scroll-button(*){position:absolute;top:5px;' + dimensions + '}'
+        + '#scroller::scroll-button(inline-start){content:"Previous rack";left:10px}'
+        + '#scroller::scroll-button(inline-end){content:"Next rack";left:180px}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.scrollLeft = 300;
+    }, dimensions);
+    const offset = () => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft);
+    await expect.poll(offset).toBe(300);
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const refs = (html: string) => ['Previous rack', 'Next rack'].map(name =>
+      new RegExp('<button type="button" ref="(e\\d+)">' + name + '</button>').exec(html)?.[1]);
+    const [previous, next] = refs(htmlOf(opening));
+    expect(previous).toMatch(/^e\d+$/);
+    expect(next).toMatch(/^e\d+$/);
+    expect(previous).not.toBe(next);
+    expect(refs(htmlOf(await inspect({ page })))).toEqual([previous, next]);
+    expect(await send('click', { page, ref: next })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(600);
+    expect(await send('click', { page, selector: '#scroller', click_point: { x: 60, y: 20 } })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(300);
+    expect(await send('click', { page, ref: previous })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(0);
+
+    const cover = (left: number | null) => fixture.page.locator('#rack-cover').evaluate((node: HTMLElement, left) => {
+      node.hidden = left === null;
+      node.style.left = left === null ? '' : left + 'px';
+    }, left);
+    await fixture.page.locator('#scroller').evaluate(node => { node.scrollLeft = 300; });
+    await expect.poll(offset).toBe(300);
+    await cover(0);
+    expect(await send('click', { page, ref: previous })).toMatchObject({ status: 'error' });
+    expect(await offset()).toBe(300);
+    expect(await send('click', { page, ref: next })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(600);
+    await fixture.page.locator('#scroller').evaluate(node => { node.scrollLeft = 300; });
+    await expect.poll(offset).toBe(300);
+    await cover(164);
+    expect(await send('click', { page, ref: next })).toMatchObject({ status: 'error' });
+    expect(await offset()).toBe(300);
+    expect(await send('click', { page, ref: previous })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(0);
+    await cover(null);
+
+    await fixture.page.locator('#scroll-style').evaluate((node: HTMLStyleElement) => {
+      const sheet = node.sheet!;
+      (sheet.cssRules[sheet.cssRules.length - 1] as CSSStyleRule).style.left = '10px';
+    });
+    expect(await send('click', { page, ref: next })).toMatchObject({ status: 'error' });
+    expect(await offset()).toBe(0);
+    await fixture.page.locator('#scroller').evaluate(node => { node.scrollLeft = 300; });
+    await expect.poll(offset).toBe(300);
+    expect(refs(htmlOf(await inspect({ page })))).toEqual([undefined, undefined]);
+  }, 120_000);
+
+  it.each(['content: none !important', 'display: none'])(
+    'ordinary: scroll buttons retain the surviving ref after layout suppresses one direction (%s)',
+    async suppression => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      await fixture.page.evaluate(suppression => {
+        document.body.innerHTML = '<div id="rack"><section id="scroller">'
+          + '<article>West</article><article>Central</article><article>East</article></section></div>';
+        const style = document.createElement('style');
+        style.textContent = '#rack{width:300px;position:relative}#scroller{display:flex;width:300px;height:100px;'
+          + 'overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+          + '#scroller.previous-only::scroll-button(inline-end){' + suppression + '}'
+          + '#scroller.next-only::scroll-button(inline-start){' + suppression + '}'
+          + '#scroller article{flex:0 0 300px;scroll-snap-align:start;padding-top:50px}'
+          + '#scroller::scroll-button(*){display:block;position:absolute;top:5px;width:108px;height:32px}'
+          + '#rack #scroller::scroll-button(inline-start){content:"Previous rack";left:10px}'
+          + '#rack #scroller::scroll-button(inline-end){content:"Next rack";left:180px}';
+        document.head.append(style);
+        document.querySelector('#scroller')!.scrollLeft = 300;
+      }, suppression);
+      const scroller = fixture.page.locator('#scroller');
+      const offset = () => scroller.evaluate(node => node.scrollLeft);
+      await expect.poll(offset).toBe(300);
+      const opening = await inspect({});
+      const page = String(opening.outputs!.page);
+      const refs = (html: string) => ['Previous rack', 'Next rack'].map(name =>
+        new RegExp('<button[^>]*ref="(e\\d+)"[^>]*>' + name + '</button>').exec(html)?.[1]);
+      const [previous, next] = refs(htmlOf(opening));
+      expect(previous).toMatch(/^e\d+$/);
+      expect(next).toMatch(/^e\d+$/);
+      for (const { mode, removed, surviving, destination } of [
+        { mode: 'previous-only', removed: next, surviving: previous, destination: 0 },
+        { mode: 'next-only', removed: previous, surviving: next, destination: 600 },
+      ]) {
+        await scroller.evaluate((node, mode) => { node.setAttribute('class', mode); node.scrollLeft = 300; }, mode);
+        await expect.poll(offset).toBe(300);
+        expect(await send('click', { page, ref: removed })).toMatchObject({ status: 'error' });
+        expect(await offset()).toBe(300);
+        expect(await send('click', { page, ref: surviving })).toMatchObject({ status: 'ok' });
+        await expect.poll(offset).toBe(destination);
+        expect(refs(htmlOf(await inspect({ page })))).toEqual(mode === 'previous-only'
+          ? [surviving, undefined] : [undefined, surviving]);
+      }
+    },
+    120_000,
+  );
+
+  it('ordinary: scroll buttons keep the unchanged ref when a CSS rule renames its peer', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="rack"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div>';
+      const style = document.createElement('style');
+      style.textContent = '#rack{width:300px;position:relative}#scroller{display:flex;width:300px;height:100px;'
+        + 'overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller.expanded::scroll-button(inline-end){content:"Advance rack"!important}'
+        + '#scroller article{flex:0 0 300px;scroll-snap-align:start;padding-top:50px}'
+        + '#scroller::scroll-button(*){position:absolute;top:5px;width:108px;height:32px}'
+        + '#rack #scroller::scroll-button(inline-start){content:"Previous rack";left:10px}'
+        + '#rack #scroller::scroll-button(inline-end){content:"Next rack";left:180px}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.scrollLeft = 300;
+    });
+    const scroller = fixture.page.locator('#scroller');
+    const offset = () => scroller.evaluate(node => node.scrollLeft);
+    await expect.poll(offset).toBe(300);
+    const initial = await inspect({});
+    const page = String(initial.outputs!.page);
+    const ref = (html: string, name: string) =>
+      new RegExp('<button[^>]*ref="(e\\d+)"[^>]*>' + name + '</button>').exec(html)?.[1];
+    const previous = ref(htmlOf(initial), 'Previous rack');
+    const next = ref(htmlOf(initial), 'Next rack');
+    expect(previous).toMatch(/^e\d+$/);
+    expect(next).toMatch(/^e\d+$/);
+
+    await scroller.evaluate(node => node.classList.add('expanded'));
+    expect(await send('click', { page, ref: next })).toMatchObject({ status: 'error' });
+    expect(await offset()).toBe(300);
+    expect(await send('click', { page, ref: previous })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(0);
+    const updated = htmlOf(await inspect({ page }));
+    const advance = ref(updated, 'Advance rack');
+    expect(advance).toMatch(/^e\d+$/);
+    expect(advance).not.toBe(next);
+    expect(ref(updated, 'Next rack')).toBeUndefined();
+    expect(ref(updated, 'Previous rack')).toBe(previous);
+    expect(await send('click', { page, ref: advance })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(300);
+  }, 120_000);
+
+  it('ordinary: image CSS scroll buttons use alternative names and keep directional refs', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div>';
+      const style = document.createElement('style');
+      style.id = 'image-controls';
+      style.textContent = '#wrap{width:320px;position:relative}#scroller{display:flex;width:320px;height:144px;'
+        + 'overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(*){position:absolute;top:8px;width:100px;height:32px}'
+        + '#scroller::scroll-button(inline-start){content:url("./drag-image.svg?previous") / "Previous bay";left:12px}'
+        + '#scroller::scroll-button(inline-end){content:url("./drag-image.svg?next") / "Next /" " bay";left:194px}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.scrollLeft = 320;
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const find = (html: string, name: string) =>
+      new RegExp('<button type="button" ref="(e\\d+)">' + name + '</button>').exec(html)?.[1];
+    const previous = find(htmlOf(opening), 'Previous bay');
+    const next = find(htmlOf(opening), 'Next / bay');
+    expect(previous).toMatch(/^e\d+$/);
+    expect(next).toMatch(/^e\d+$/);
+    expect(previous).not.toBe(next);
+    const click = (ref: string | undefined) => send('click', { page, ref });
+    const offset = () => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft);
+    expect(await click(next)).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(640);
+    expect(await click(previous)).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+
+    await fixture.page.locator('#image-controls').evaluate((style: HTMLStyleElement) => {
+      const rules = style.sheet!.cssRules;
+      (rules[rules.length - 1] as CSSStyleRule).style.content = 'url("./drag-image.svg?next") / "Estimated bay"';
+    });
+    expect(await click(next)).toMatchObject({ status: 'error' });
+    expect(await offset()).toBe(320);
+    const renamed = find(htmlOf(await inspect({page})), 'Estimated bay');
+    expect(renamed).toMatch(/^e\d+$/);
+    expect(renamed).not.toBe(next);
+  }, 120_000);
+
+  it('ordinary: a scroll button counter name follows the live counter scope', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><div class="preceding"></div><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div>';
+      const style = document.createElement('style');
+      style.textContent = '#wrap{position:relative;width:320px;counter-reset:bay 2}'
+        + '.preceding::after{content:"";counter-increment:bay 3}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;'
+        + 'scrollbar-width:none;scroll-marker-group:before}'
+        + '#scroller::scroll-marker-group{position:absolute;top:45px;counter-increment:bay 1}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(inline-end){position:absolute;top:8px;right:8px;width:100px;height:32px;'
+        + 'content:url("./drag-image.svg") / "Bay " counter(bay, decimal-leading-zero)}';
+      document.head.append(style);
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const find = (html: string, ordinal: string) =>
+      new RegExp('<button type="button" ref="(e\\d+)">Bay ' + ordinal + '</button>').exec(html)?.[1];
+    const ref = find(htmlOf(opening), '06');
+    expect(ref).toMatch(/^e\d+$/);
+    const wrapper = fixture.page.locator('#wrap');
+    const scroller = fixture.page.locator('#scroller');
+    const offset = () => scroller.evaluate(node => node.scrollLeft);
+    await wrapper.evaluate(node => node.style.setProperty('counter-reset', 'bay 7'));
+    expect(await send('click', { page, ref })).toMatchObject({ status: 'error' });
+    expect(await offset()).toBe(0);
+
+    const current = find(htmlOf(await inspect({ page })), '11');
+    expect(current).toMatch(/^e\d+$/);
+    expect(current).not.toBe(ref);
+    expect(await send('click', { page, ref: current })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+
+    await scroller.evaluate(node => node.style.setProperty('counter-increment', 'bay 1'));
+    const changed = htmlOf(await inspect({ page }));
+    expect(changed).not.toMatch(/<button[^>]*>Bay (11|12)<\/button>/);
+  }, 120_000);
+
+  it('ordinary: identical unnamed CSS scroll buttons use their physical directions', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div class="wrap"><section class="strip" id="scroller" dir="rtl">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div>'
+        + '<div class="wrap"><section class="strip" id="decorative">'
+        + '<article>North</article><article>South</article></section></div>';
+      const style = document.createElement('style');
+      style.textContent = '.wrap{width:320px;position:relative}.strip{display:flex;width:320px;height:144px;'
+        + 'overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '.strip article{flex:0 0 320px;scroll-snap-align:start}'
+        + '.strip::scroll-button(*){position:absolute;top:8px;width:100px;height:32px}'
+        + '#scroller::scroll-button(inline-start){content:url("./drag-image.svg");right:12px}'
+        + '#scroller::scroll-button(inline-end){content:url("./drag-image.svg");left:12px}'
+        + '#decorative::scroll-button(inline-end){content:url("./drag-image.svg") / "";right:12px}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.scrollLeft = -320;
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const html = htmlOf(opening);
+    const left = /<button type="button" ref="(e\d+)">Scroll left<\/button>/.exec(html)?.[1];
+    const right = /<button type="button" ref="(e\d+)">Scroll right<\/button>/.exec(html)?.[1];
+    expect(left).toMatch(/^e\d+$/);
+    expect(right).toMatch(/^e\d+$/);
+    expect(left).not.toBe(right);
+    expect(html.match(/<button type="button" ref=/g)).toHaveLength(2);
+    const offset = () => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft);
+    expect(await send('click', { page, ref: left })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(-640);
+    expect(await send('click', { page, ref: right })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(-320);
+  }, 120_000);
+
+  it('ordinary: an anchored CSS scroll button keeps its real hit area and refuses a later cover', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const authored = await fixture.page.evaluateHandle(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>North</article><article>East</article><article>South</article></section></div><output></output>';
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync('#wrap{position:relative;width:320px}#scroller{display:flex;width:320px;height:120px;'
+        + 'overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none;anchor-name:--dispatch-bays}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:absolute;'
+        + 'position-anchor:--dispatch-bays;position-area:bottom;top:8px;right:8px;width:100px;height:32px}');
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+      document.querySelector('#scroller')!.addEventListener('click', event => {
+        const { clientX, clientY } = event as MouseEvent;
+        document.querySelector('output')!.value = JSON.stringify({ x: clientX, y: clientY });
+      });
+      return [...document.adoptedStyleSheets];
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await fixture.page.evaluate(sheets => sheets.length === document.adoptedStyleSheets.length
+      && sheets.every((sheet, index) => sheet === document.adoptedStyleSheets[index]), authored)).toBe(true);
+    const scroller = fixture.page.locator('#scroller');
+    const bounds = (await scroller.boundingBox())!;
+    const offset = () => scroller.evaluate(node => node.scrollLeft);
+    const click = () => send('click', { page, ref }, ['clicked', BRIDGE_GENERATED_DOWNLOAD_KEY, BRIDGE_GENERATED_DOWNLOADS_KEY]);
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+    const point = JSON.parse((await fixture.page.locator('output').textContent())!) as { x: number; y: number };
+    expect(point.y).toBeGreaterThan(bounds.y + bounds.height);
+
+    await fixture.page.evaluate(({ x, y }) => {
+      const cover = document.createElement('button');
+      cover.textContent = 'Cover';
+      cover.style.cssText = `position:fixed;z-index:10;left:${x - 18}px;top:${y - 18}px;width:36px;height:36px`;
+      document.body.append(cover);
+    }, point);
+    expect(await click()).toMatchObject({ status: 'error' });
+    expect(await offset()).toBe(320);
+  }, 120_000);
+
+  it('ordinary: a positioned scroll button keeps its ref inside size and style containment', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div>';
+      const style = document.createElement('style');
+      style.textContent = '#wrap{position:relative;width:320px;height:144px;contain:inline-size style}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:absolute;top:8px;right:8px;width:100px;height:32px}';
+      document.head.append(style);
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const click = () => send('click', { page, ref });
+    const offset = () => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft);
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+
+    await fixture.page.locator('#wrap').evaluate(node => node.style.contain = 'layout');
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(640);
+  }, 120_000);
+
+  it.each([
+    { owner: 'viewport', scope: '' },
+    { owner: 'local anchor scope', scope: 'anchor-scope:all;' },
+  ])('ordinary: a fixed scroll button inside scrolled paint containment uses its live hit area ($owner)', async ({ scope }) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(anchorScope => {
+      document.body.innerHTML = '<div id="wrap"><div style="width:510px;height:64px"></div><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section>'
+        + '<div style="height:250px"></div></div><output></output>';
+      const style = document.createElement('style');
+      style.textContent = 'body{margin:8px;min-height:1400px}'
+        + '#wrap{contain:paint;overflow:auto;scrollbar-width:none;width:370px;height:160px;'
+        + 'padding:19px;border:6px solid;margin-top:315px;' + anchorScope + '}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:fixed;right:24px;top:53px;width:100px;height:32px}';
+      document.head.append(style);
+      document.querySelector('#wrap')!.scrollTo(46, 37);
+      window.scrollTo(0, 239);
+      document.querySelector('#scroller')!.addEventListener('click', event => {
+        const { clientX, clientY } = event as MouseEvent;
+        document.querySelector('output')!.value = JSON.stringify([clientX, clientY]);
+      });
+    }, scope);
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const click = () => send('click', { page, ref });
+    const offset = () => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft);
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+    expect(await fixture.page.locator('output').textContent()).toBe('[302,114]');
+    expect(await fixture.page.locator('#wrap').evaluate(node => [node.scrollLeft, node.scrollTop, window.scrollY]))
+      .toEqual([46, 37, 239]);
+
+    await fixture.page.evaluate(() => {
+      const cover = document.createElement('button');
+      cover.textContent = 'Cover';
+      cover.style.cssText = 'position:fixed;z-index:10;left:284px;top:96px;width:36px;height:36px';
+      document.body.append(cover);
+    });
+    expect(await click()).toMatchObject({ status: 'error' });
+    expect(await offset()).toBe(320);
+  }, 120_000);
+
+  it('ordinary: a transformed scroll button in a local anchor scope clicks at its projected position', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="outer"><div id="wrap"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div></div><output></output>';
+      const style = document.createElement('style');
+      style.textContent = 'body{margin:8px;min-height:1400px}'
+        + '#outer{transform:scale(.92,1.15);transform-origin:0 0}'
+        + '#wrap{position:relative;width:320px;height:210px;anchor-scope:all;'
+        + 'transform:rotate(18deg) translate(26px,19px);transform-origin:20% 10%}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:fixed;right:8px;top:8px;width:100px;height:32px}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.addEventListener('click', event => {
+        const { clientX, clientY } = event as MouseEvent;
+        document.querySelector('output')!.value = JSON.stringify([clientX, clientY]);
+      });
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft)).toBe(320);
+    expect(await fixture.page.locator('output').textContent()).toBe('[256,135]');
+  }, 120_000);
+
+  it('ordinary: rotated scroll buttons resolve one rendered hit inside shared bounds', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div>';
+      const style = document.createElement('style');
+      style.textContent = 'body{margin:8px}#wrap{position:relative;width:320px;height:210px}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;pointer-events:none}'
+        + '#scroller::scroll-button(*){position:absolute;left:112px;width:100px;height:32px;transform:rotate(45deg)}'
+        + '#scroller::scroll-button(inline-start){content:"Previous bay";top:29px}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";top:var(--next-top,89px)}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.scrollLeft = 320;
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const findButton = (label: string) =>
+      new RegExp('<button type="button" ref="(e\\d+)">' + label + '</button>').exec(htmlOf(opening))?.[1];
+    const previous = findButton('Previous bay');
+    const next = findButton('Next bay');
+    expect(previous).toMatch(/^e\d+$/);
+    expect(next).toMatch(/^e\d+$/);
+    expect(previous).not.toBe(next);
+    const scroller = fixture.page.locator('#scroller');
+    const offset = () => scroller.evaluate(node => node.scrollLeft);
+    const at = (x: number, y: number) => send('click', { page, selector: '#scroller', click_point: { x, y } });
+
+    expect(await at(118, 65)).toMatchObject({ status: 'ok' });
+    expect(await offset()).toBe(320);
+    expect(await at(138, 62)).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(640);
+    expect(await send('click', { page, ref: previous })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+
+    await scroller.evaluate((node: HTMLElement) => node.style.setProperty('--next-top', '53px'));
+    expect(await at(138, 26)).toMatchObject({ status: 'ok' });
+    expect(await offset()).toBe(320);
+  }, 120_000);
+
+  it('ordinary: a fixed scroll button follows a will-change containing block switch', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div><output></output>';
+      const style = document.createElement('style');
+      style.textContent = 'body{margin:8px}#wrap{position:relative;width:320px;height:210px;margin-left:29px;will-change:opacity}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:fixed;right:8px;top:8px;width:100px;height:32px}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.addEventListener('click', event => {
+        const { clientX, clientY } = event as MouseEvent;
+        document.querySelector('output')!.value = JSON.stringify([clientX, clientY]);
+      });
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const click = () => send('click', { page, ref });
+    const offset = () => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft);
+    const point = () => fixture.page.locator('output').textContent();
+    const viewportPoint = await fixture.page.evaluate(() => JSON.stringify([innerWidth - 58, 24]));
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+    expect(await point()).toBe(viewportPoint);
+
+    await fixture.page.locator('#wrap').evaluate(node => node.style.willChange = 'transform');
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(640);
+    expect(await point()).toBe('[299,32]');
+  }, 120_000);
+
+  it('ordinary: a scoped zoomed scroll button uses the effective zoom of its probe and containing block', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="outer"><div id="wrap"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div></div><output></output>';
+      const style = document.createElement('style');
+      style.textContent = 'body{margin:8px;min-height:1400px}'
+        + '#outer{filter:blur(1px);zoom:1.2;width:410px;margin:24px 0 0 38px;padding:13px;border:4px solid}'
+        + '#wrap{position:relative;width:320px;height:210px;anchor-scope:all;zoom:.75;margin-left:56px}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:fixed;right:8px;top:8px;width:100px;height:32px}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.addEventListener('click', event => {
+        const { clientX, clientY } = event as MouseEvent;
+        document.querySelector('output')!.value = JSON.stringify([clientX, clientY]);
+      });
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft)).toBe(320);
+    expect(await fixture.page.locator('output').textContent()).toBe('[528,54]');
+  }, 120_000);
+
+  it('ordinary: a scroll button in visible auto content becomes stale when its contents are hidden', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div><output></output>';
+      const style = document.createElement('style');
+      style.textContent = '#wrap{position:relative;width:320px;height:210px;content-visibility:auto}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:fixed;right:8px;top:8px;width:100px;height:32px}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.addEventListener('click', () => {
+        const output = document.querySelector('output')!;
+        output.value = String(Number(output.value) + 1);
+      });
+    });
+    await expect.poll(() => fixture.page.locator('#scroller').evaluate(node =>
+      node.checkVisibility({ contentVisibilityAuto: true }))).toBe(true);
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const click = () => send('click', { page, ref });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft)).toBe(320);
+
+    await fixture.page.locator('#wrap').evaluate(node => node.style.contentVisibility = 'hidden');
+    expect(await click()).toMatchObject({ status: 'error' });
+    expect(await fixture.page.locator('output').textContent()).toBe('1');
+  }, 120_000);
+
+  it('ordinary: a scroll button in a scoped curved motion path clicks at its rendered position', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div><output></output>';
+      const style = document.createElement('style');
+      style.textContent = 'body{margin:8px;min-height:1400px}#wrap{position:relative;width:320px;height:210px;anchor-scope:all;'
+        + 'offset-path:path("M 42 80 C 110 15 180 26 220 110");offset-distance:calc(40% + 9px);'
+        + 'offset-anchor:0 0;offset-rotate:auto 12deg}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:fixed;right:8px;top:8px;width:100px;height:32px}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.addEventListener('click', event => {
+        const { clientX, clientY } = event as MouseEvent;
+        document.querySelector('output')!.value = JSON.stringify([clientX, clientY]);
+      });
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft)).toBe(320);
+    expect(await fixture.page.locator('output').textContent()).toBe('[387,121]');
+  }, 120_000);
+
+  it.each([
+    ['percentage', '/relative-motion-path'],
+    ['inset with pixel lengths', '/inset-motion-path'],
+    ['reference box', '/box-motion-path'],
+    ['farthest-side circle', '/farthest-side-motion-path'],
+  ])('ordinary: inspecting scroll buttons preserves the %s motion path', async (_name, route) => {
+    const { inspect, fixture } = await open('ordinary', route);
+    await fixture.page.bringToFront();
+    const position = () => fixture.page.locator('#wrap').evaluate(node => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return { x, y, width, height };
+    });
+    const frame = () => fixture.page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await frame();
+    await position();
+    await frame();
+    const before = await position();
+
+    expect(await inspect({})).toMatchObject({ status: 'ok' });
+    expect(await position()).toEqual(before);
+  }, 120_000);
+
+  it.each([
+    ['a live ellipse', '/ellipse-motion-path'],
+    ['a scoped perspective transform', '/scoped-perspective'],
+    ['the automatic rotation at a box path origin', '/box-motion-start'],
+    ['its own rounded box path origin', '/button-motion-start'],
+  ])('ordinary: a scroll button follows %s without moving the wrapper', async (_name, route) => {
+    const { inspect, send, fixture } = await open('ordinary', route);
+    await fixture.page.bringToFront();
+    const wrapper = fixture.page.locator('#wrap');
+    const before = await wrapper.boundingBox();
+    const opening = await inspect({});
+    expect(await wrapper.boundingBox()).toEqual(before);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft)).toBe(320);
+    expect(await wrapper.boundingBox()).toEqual(before);
+  }, 120_000);
+
+  it.each([
+    ['perspective supplied by its parent', 'perspective:600px;perspective-origin:35% 40%', 'transform:rotateY(32deg)', ''],
+    ['a small clip in perspective', '', 'transform:perspective(650px) rotateY(24deg)', 'clip-path:circle(2px at 19px 13px)'],
+    ['a nonzero box path distance', '', 'transform:translate(0)',
+      'offset-path:border-box;offset-distance:125px;offset-anchor:0 0;offset-rotate:auto'],
+    ['its own transform inside a live motion path', '',
+      'offset-path:circle(closest-side at 100px 77px);offset-position:0 0;offset-distance:24%;offset-anchor:0 0;offset-rotate:10deg',
+      'transform:translate(-30px,12px) rotate(-15deg)'],
+  ])('ordinary: a scroll button resolves %s without moving the wrapper', async (_name, outer, wrap, pseudo) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(({ outer, wrap, pseudo }) => {
+      document.body.innerHTML = '<div id="outer"><div id="wrap"><section id="scroller">'
+        + '<article>North</article><article>East</article><article>South</article></section></div></div>';
+      const style = document.createElement('style');
+      style.textContent = '#outer{position:relative;top:120px;left:100px;width:490px;height:300px;' + outer + '}'
+        + '#wrap{position:relative;width:320px;height:210px;anchor-scope:all;' + wrap + '}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:fixed;right:8px;top:8px;width:100px;height:32px;'
+        + pseudo + '}';
+      document.head.append(style);
+    }, { outer, wrap, pseudo });
+    const wrapper = fixture.page.locator('#wrap');
+    const before = await wrapper.boundingBox();
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await wrapper.boundingBox()).toEqual(before);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft)).toBe(320);
+    expect(await wrapper.boundingBox()).toEqual(before);
+  }, 120_000);
+
+  it.each([false, true])('ordinary: paired scroll buttons keep their directions in a motion path with mixed sizes %s', async mixedSizes => {
+    const { inspect, send, fixture } = await open('ordinary', '/paired-motion-path');
+    const scroller = fixture.page.locator('#scroller'), wrapper = fixture.page.locator('#wrap');
+    await scroller.evaluate(node => { node.scrollLeft = 320; });
+    if (mixedSizes) {
+      await fixture.page.evaluate(() => {
+        const rule = document.createElement('style');
+        rule.textContent = '#scroller::scroll-button(inline-start){width:64px!important;height:27px!important}';
+        document.head.append(rule);
+      });
+    }
+    await expect.poll(() => scroller.evaluate(node => node.scrollLeft)).toBe(320);
+    const before = await wrapper.boundingBox();
+    const opening = await inspect({});
+    const html = htmlOf(opening), page = opening.outputs!.page;
+    const next = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(html)?.[1];
+    const previous = /<button type="button" ref="(e\d+)">Previous bay<\/button>/.exec(html)?.[1];
+    expect(next).toMatch(/^e\d+$/);
+    expect(previous).toMatch(/^e\d+$/);
+    expect(await send('click', { page, ref: next })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => scroller.evaluate(node => node.scrollLeft)).toBe(640);
+    expect(await send('click', { page, ref: previous })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => scroller.evaluate(node => node.scrollLeft)).toBe(320);
+    expect(await wrapper.boundingBox()).toEqual(before);
+  }, 120_000);
+
+  it('ordinary: a scroll button uses the narrow opening between two overlays', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>North</article><article>East</article><article>South</article></section>'
+        + '<div id="left-overlay"></div><div id="right-overlay"></div></div>';
+      const style = document.createElement('style');
+      style.textContent = '#wrap{position:relative;width:320px;height:210px}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:absolute;top:8px;right:8px;width:100px;height:32px}'
+        + '#left-overlay,#right-overlay{position:absolute;top:8px;height:32px;z-index:10}'
+        + '#left-overlay{left:212px;width:46px}#right-overlay{left:262px;width:50px}';
+      document.head.append(style);
+    });
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft)).toBe(320);
+  }, 120_000);
+
+  it('ordinary: partially covered scroll buttons use the observed edge until its ref is refreshed', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>North</article><article>East</article><article>South</article></section>'
+        + '<button id="cover">Overlay</button></div><output></output>';
+      const style = document.createElement('style');
+      style.textContent = '#wrap{position:relative;width:320px;height:210px}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:absolute;top:8px;right:8px;width:100px;height:32px}'
+        + '#cover{position:absolute;z-index:10;top:8px;right:37px;width:42px;height:32px;box-sizing:border-box}';
+      document.head.append(style);
+      document.querySelector('#cover')!.addEventListener('click', () => { document.querySelector('output')!.value = 'cover'; });
+    });
+    const openPage = await inspect({});
+    const page = String(openPage.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(openPage))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const offset = () => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft);
+    expect(await send('click', { page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+    await fixture.page.locator('#cover').evaluate(node => {
+      (node as HTMLElement).style.cssText = 'right:auto;left:212px;width:44px';
+    });
+    expect(await send('click', { page, ref })).toMatchObject({ status: 'error' });
+    expect(await offset()).toBe(320);
+    expect(await fixture.page.locator('output').textContent()).toBe('');
+    const refreshed = await inspect({});
+    const newRef = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(refreshed))?.[1];
+    expect(newRef).toMatch(/^e\d+$/);
+    expect(await send('click', { page: refreshed.outputs!.page, ref: newRef })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(640);
+  }, 120_000);
+
+  it('ordinary: paired scroll buttons keep both refs with different narrow clips', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>North</article><article>East</article><article>South</article></section></div>';
+      const style = document.createElement('style');
+      style.textContent = '#wrap{position:relative;width:320px;height:210px}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(*){position:absolute;top:8px;width:100px;height:32px}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";right:8px;clip-path:circle(2px at 19px 13px)}'
+        + '#scroller::scroll-button(inline-start){content:"Previous bay";left:8px}'
+        + '#scroller::scroll-button(inline-start){clip-path:ellipse(45px 15px at center)}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.scrollLeft = 320;
+    });
+    const openPage = await inspect({});
+    const page = String(openPage.outputs!.page);
+    const html = htmlOf(openPage);
+    const next = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(html)?.[1];
+    const previous = /<button type="button" ref="(e\d+)">Previous bay<\/button>/.exec(html)?.[1];
+    expect(next).toMatch(/^e\d+$/);
+    expect(previous).toMatch(/^e\d+$/);
+    const offset = () => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft);
+    expect(await send('click', { page, ref: next })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(640);
+    expect(await send('click', { page, ref: previous })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+  }, 120_000);
+
+  it('ordinary: a clipped scroll button accepts its visible edge by ref and by point', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div><output></output>';
+      const style = document.createElement('style');
+      style.textContent = 'body{margin:8px}#wrap{position:relative;width:320px;height:210px}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;pointer-events:none}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:absolute;right:8px;top:8px;width:100px;height:32px;'
+        + 'clip-path:circle(12px at 18px 16px)}';
+      document.head.append(style);
+      document.querySelector('#scroller')!.addEventListener('click', event => {
+        const { clientX, clientY } = event as MouseEvent;
+        document.querySelector('output')!.value = JSON.stringify([clientX, clientY]);
+      });
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const offset = () => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft);
+    const at = (x: number) => send('click', { page, selector: '#scroller', click_point: { x, y: 24 } });
+
+    expect(await at(262)).toMatchObject({ status: 'ok' });
+    expect(await offset()).toBe(0);
+    expect(await send('click', { page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+    expect(await fixture.page.locator('output').textContent()).toBe('[245,32]');
+
+    expect(await at(230)).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(640);
+    expect(await fixture.page.locator('output').textContent()).toBe('[238,32]');
+  }, 120_000);
+
+  it.each([
+    ['small CSS circle', 'clip-path:circle(2px at 19px 13px)', ''],
+    ['narrow CSS inset', 'clip-path:inset(5px 77px 24px 11px)', ''],
+    ['local SVG clip', 'clip-path:url(#button-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<clipPath id="button-clip" clipPathUnits="objectBoundingBox">'
+      + '<ellipse cx=".19" cy=".40625" rx=".02" ry=".0625"/></clipPath></defs></svg>'],
+    ['small CSS polygon', 'clip-path:polygon(18px 11px,21px 11px,21px 15px,18px 15px)', ''],
+    ['rounded CSS polygon with a square fallback',
+      'clip-path:polygon(18px 11px,21px 11px,21px 15px,18px 15px);'
+      + 'clip-path:polygon(round 1px,18px 11px,21px 11px,21px 15px,18px 15px)', ''],
+    ['small CSS path', 'clip-path:path("M 18 11 L 21 11 L 21 15 L 18 15 Z")', ''],
+    ['content-box clip', 'box-sizing:border-box;border:4px solid;padding:3px;clip-path:circle(2px at 12px 6px) content-box', ''],
+    ['transformed SVG clip', 'clip-path:url(#button-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<clipPath id="button-clip" clipPathUnits="objectBoundingBox">'
+      + '<ellipse cx=".62" cy=".65" rx=".02" ry=".0625" transform="translate(-.43 -.24375)"/></clipPath></defs></svg>'],
+    ['viewport-scaled SVG clip', 'clip-path:url(#button-clip)',
+      '<svg width="180" height="120" viewBox="0 0 90 60" style="position:absolute;pointer-events:none"><defs>'
+      + '<clipPath id="button-clip" clipPathUnits="objectBoundingBox" transform="translate(.1 .2)">'
+      + '<ellipse cx=".31" cy=".42" rx=".03" ry=".02"'
+      + ' style="transform:translate(.08px,.04px) rotate(25deg);transform-origin:0 0"/></clipPath></defs></svg>'],
+    ['clip on an ancestor', '', '', 'clip-path:inset(20px 105px 184px 196px)'],
+    ['CSS shape clip', 'clip-path:shape(from 18px 11px,line to 21px 11px,line to 21px 15px,line to 18px 15px,close)', ''],
+    ['margin-box clip', 'box-sizing:border-box;margin:5px 3px 0 6px;clip-path:circle(2px at 25px 18px) margin-box', ''],
+    ['path with a hole', 'clip-path:path(evenodd,"M 13 6 h12 v20 h-12 Z M 14 7 h10 v18 h-10 Z")', ''],
+    ['SVG path with a hole', 'clip-path:url(#button-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<clipPath id="button-clip" clipPathUnits="objectBoundingBox">'
+      + '<path clip-rule="evenodd" transform="translate(.1 .125)" '
+      + 'd="M .03 .0625 H .15 V .6875 H .03 Z M .04 .09375 H .14 V .65625 H .04 Z"/>'
+      + '</clipPath></defs></svg>'],
+    ['SVG use of a path with a hole', 'clip-path:url(#button-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<path id="ring" d="M 11 5 H 23 V 25 H 11 Z M 12 6 H 22 V 24 H 12 Z"/>'
+      + '<clipPath id="button-clip"><use href="#ring" x="2" y="1" clip-rule="evenodd"/></clipPath></defs></svg>'],
+    ['an SVG clip with a nested reference', 'clip-path:url(#button-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<clipPath id="aperture" clipPathUnits="objectBoundingBox"><ellipse cx=".2" cy=".4" rx=".02" ry=".06"/></clipPath>'
+      + '<clipPath id="button-clip" clip-path="url(#aperture)"><rect x="10" y="5" width="60" height="24"/></clipPath></defs></svg>'],
+    ['a shape on an SVG path with a local fill box', 'clip-path:url(#button-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs><clipPath id="button-clip">'
+      + '<path transform="translate(1 1)" d="M 10 3 H 80 V 30 H 10 Z" '
+      + 'style="clip-path:circle(1.5px at 9px 9px) fill-box"/></clipPath></defs></svg>'],
+    ['a percentage shape on a normalized SVG clip child', 'clip-path:url(#button-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs><clipPath id="button-clip" clipPathUnits="objectBoundingBox">'
+      + '<rect width=".8" height=".8" style="clip-path:ellipse(2% 7% at 23% 47%) fill-box"/></clipPath></defs></svg>'],
+    ['a basic shape on an SVG clip resource', 'clip-path:url(#button-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<clipPath id="button-clip" style="clip-path:circle(2px at 19px 13px)">'
+      + '<rect width="100" height="32"/></clipPath></defs></svg>'],
+    ['visible edge inside ancestor overflow', '', '', '', 'position:relative;width:240px;height:144px;overflow:hidden'],
+    ['a narrow corner inside ancestor overflow', '', '', '', 'position:relative;width:216px;height:12px;overflow:hidden'],
+    ['an overflow clip margin', '', '', '', 'position:relative;width:214px;height:144px;overflow:clip;overflow-clip-margin:3px'],
+    ['a rotated overflow edge', '', '', '',
+      'position:relative;width:216px;height:144px;overflow:hidden;transform:translate(80px,10px) rotate(17deg);transform-origin:0 0'],
+    ['stack of ancestor clips', '', '', 'clip-path:inset(19px 76px 185px 227px)',
+      'position:relative;width:320px;height:210px;clip-path:inset(19px 91px 185px 211px)'],
+    ['partly offscreen wrapper', '', '', '', 'position:relative;width:320px;height:210px;top:-40px'],
+  ])('ordinary: a scroll button visible through %s can be clicked by ref', async (_name, buttonCss, svg, wrapperCss = '', outerCss = '') => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(({ buttonCss, svg, wrapperCss, outerCss }) => {
+      const wrapped = '<div id="wrap">' + svg + '<section id="scroller">'
+        + '<article>North</article><article>East</article><article>South</article></section></div>';
+      document.body.innerHTML = outerCss ? '<div id="outer">' + wrapped + '</div>' : wrapped;
+      const style = document.createElement('style');
+      style.textContent = '#outer{' + outerCss + '}#wrap{position:relative;width:320px;height:210px;' + wrapperCss + '}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:absolute;top:8px;right:8px;'
+        + 'width:100px;height:32px;' + buttonCss + '}';
+      document.head.append(style);
+    }, { buttonCss, svg, wrapperCss, outerCss });
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft)).toBe(320);
+  }, 120_000);
+
+  it.each([
+    ['a sharp path corner', 'offset-path:path("M 60 60 L 160 60 L 160 155");offset-distance:100px', '', ''],
+    ['a local SVG path', 'offset-path:url(#bay-rail);offset-distance:40%', '',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<path id="bay-rail" d="M 42 80 C 110 15 180 26 220 110"/></defs></svg>'],
+    ['a circular path', 'offset-path:circle(60px at 100px 77px);offset-position:0 0;offset-distance:24%',
+      'position:relative;left:320px;width:490px;height:300px', ''],
+    ['a polygon path', 'offset-path:polygon(42px 80px,120px 50px,180px 75px,222px 116px);offset-position:0 0;offset-distance:19%',
+      'position:relative;top:120px;width:490px;height:300px', ''],
+    ['a CSS shape path', 'offset-path:shape(from 42px 80px,line to 120px 50px,line to 180px 75px,line to 222px 116px,close);'
+      + 'offset-position:0 0;offset-distance:19%', 'position:relative;top:120px;width:490px;height:300px', ''],
+    ['a partly visible polygon path', 'offset-path:polygon(42px 80px,120px 50px,180px 75px,222px 116px);'
+      + 'offset-position:0 0;offset-distance:19%', '', ''],
+  ])('ordinary: a scoped scroll button follows auto rotation on %s', async (_name, path, outer, svg) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(({ path, outer, svg }) => {
+      document.body.innerHTML = '<div id="outer"><div id="wrap">' + svg + '<section id="scroller">'
+        + '<article>North</article><article>East</article><article>South</article></section></div></div>';
+      const style = document.createElement('style');
+      style.textContent = 'body{min-height:1400px}#outer{' + outer + '}'
+        + '#wrap{position:relative;width:320px;height:210px;offset-anchor:0 0;offset-rotate:auto;anchor-scope:all;' + path + '}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start;padding-top:54px;box-sizing:border-box}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:fixed;top:8px;right:8px;width:100px;height:32px}';
+      document.head.append(style);
+    }, { path, outer, svg });
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft)).toBe(320);
+  }, 120_000);
+
+  it('ordinary: a sticky in-flow scroll button keeps the viewport in place when clicked', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller">'
+        + '<article>West</article><article>Central</article><article>East</article></section></div>';
+      const style = document.createElement('style');
+      style.textContent = '#wrap{margin-top:480px;min-height:1100px;width:320px}'
+        + '#scroller{display:flex;width:320px;height:144px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(inline-end){content:"Next bay";position:sticky;top:0;width:100px;height:32px}';
+      document.head.append(style);
+      window.scrollTo(0, 695);
+    });
+    const scroller = fixture.page.locator('#scroller');
+    expect(await scroller.evaluate(node => node.getBoundingClientRect().bottom)).toBeLessThan(0);
+    expect(await fixture.page.evaluate(() => window.scrollY)).toBe(695);
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next bay<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const click = await send('click', { page, ref }, ['clicked', BRIDGE_GENERATED_DOWNLOAD_KEY, BRIDGE_GENERATED_DOWNLOADS_KEY]);
+    expect(click).toMatchObject({ status: 'ok' });
+    await expect.poll(() => scroller.evaluate(node => node.scrollLeft)).toBe(320);
+    expect(await fixture.page.evaluate(() => window.scrollY)).toBe(695);
+  }, 120_000);
+
+  it('ordinary: Tab reaches a CSS scroll button before its scroller links and Enter respects a veto', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="before">Review docks</button><section id="scroller">'
+        + '<article><a href="#west" id="west">West dock</a></article><article>East dock</article></section>';
+      const style = document.createElement('style');
+      style.textContent = '#scroller{display:flex;width:300px;overflow-x:auto;scroll-snap-type:x mandatory}'
+        + '#scroller>article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(inline-end){content:"Next dock"}';
+      document.head.append(style);
+      document.querySelector<HTMLElement>('#before')!.focus();
+      document.querySelector('#scroller')!.addEventListener('keydown', event => {
+        if ((event as KeyboardEvent).key === 'Enter') event.preventDefault();
+      }, { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const press = (key: string) => send('press', { page, selector: ':focus', key });
+    const focus = () => fixture.page.evaluate(() => document.activeElement?.id);
+    const scroller = fixture.page.locator('#scroller');
+    const offset = () => scroller.evaluate(node => node.scrollLeft);
+    expect(await press('Tab')).toMatchObject({ status: 'ok' });
+    expect(await focus()).toBe('scroller');
+    expect(await press('Enter')).toMatchObject({ status: 'ok' });
+    expect(await offset()).toBe(0);
+    expect(await press('Enter')).toMatchObject({ status: 'ok' });
+    expect(await offset()).toBe(300);
+    expect(await press('Tab')).toMatchObject({ status: 'ok' });
+    expect(await focus()).toBe('west');
+    expect(await scroller.getAttribute('tabindex')).toBeNull();
+  }, 120_000);
+
+  it('ordinary: a disabled scroll button releases focus and the next Tab reaches the other button in RTL', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="before">Review bays</button><section id="scroller" dir="rtl">'
+        + '<article>Start</article><article>Center</article><article>End</article></section><button id="after">Continue</button>';
+      const style = document.createElement('style');
+      style.textContent = '#scroller{display:flex;width:300px;overflow-x:auto;scroll-snap-type:x mandatory}'
+        + '#scroller>article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(inline-start){content:"Earlier bay"}'
+        + '#scroller::scroll-button(inline-end){content:"Later bay"}';
+      document.head.append(style);
+      document.querySelector<HTMLElement>('#scroller')!.scrollLeft = -300;
+      document.querySelector<HTMLElement>('#before')!.focus({ preventScroll: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const press = (key: string) => send('press', { page, selector: ':focus', key });
+    const focus = () => fixture.page.evaluate(() => document.activeElement?.id);
+    const offset = () => fixture.page.locator('#scroller').evaluate(node => node.scrollLeft);
+    expect(await press('Tab')).toMatchObject({ status: 'ok' });
+    expect(await focus()).toBe('scroller');
+    expect(await press('Enter')).toMatchObject({ status: 'ok' });
+    expect(await offset()).toBe(0);
+    expect(await focus()).toBe('');
+    expect(await press('Tab')).toMatchObject({ status: 'ok' });
+    expect(await focus()).toBe('scroller');
+    expect(await press('Space')).toMatchObject({ status: 'ok' });
+    expect(await offset()).toBe(-300);
+  }, 120_000);
+
+  it('ordinary: a modal backdrop respects cancel and dismisses only the topmost opted-in dialog', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<main style="min-height:100vh"><button id="behind">Behind</button></main>'
+        + '<dialog id="outer" closedby="any">Outer preview</dialog>'
+        + '<dialog id="preview" closedby="any"><label>Draft <input value="DK-219" autofocus></label></dialog>';
+      const outer = document.querySelector<HTMLDialogElement>('#outer')!;
+      const preview = document.querySelector<HTMLDialogElement>('#preview')!;
+      outer.showModal();
+      preview.showModal();
+      preview.addEventListener('cancel', event => event.preventDefault(), { once: true });
+      preview.addEventListener('cancel', () => { preview.dataset.cancel = String(Number(preview.dataset.cancel ?? '0') + 1); });
+      document.querySelector('#behind')!.addEventListener('click', () => { document.body.dataset.behindClicked = 'true'; });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const click = async () => {
+      const result = await send('click', { page, selector: 'html', click_point: { x: 20, y: 20 } });
+      expect(result.status, JSON.stringify(result.error)).toBe('ok');
+    };
+    const preview = fixture.page.locator('#preview');
+    const modalOpen = () => preview.evaluate((node: HTMLDialogElement) => node.open);
+    await click();
+    expect(await modalOpen()).toBe(true);
+    expect(await preview.getAttribute('data-cancel')).toBe('1');
+    await preview.evaluate(node => node.setAttribute('closedby', 'closerequest'));
+    await click();
+    expect(await modalOpen()).toBe(true);
+    expect(await preview.getAttribute('data-cancel')).toBe('1');
+    await preview.evaluate(node => node.setAttribute('closedby', 'any'));
+    await click();
+    expect(await modalOpen()).toBe(false);
+    expect(await preview.getAttribute('data-cancel')).toBe('2');
+    expect(await preview.locator('input').inputValue()).toBe('DK-219');
+    expect(await fixture.page.locator('#outer').evaluate((node: HTMLDialogElement) => node.open)).toBe(true);
+    expect(await fixture.page.locator('body').getAttribute('data-behind-clicked')).toBeNull();
+  }, 120_000);
+
+  it('ordinary: an observed CSS scroll marker jumps to its item after a live unvetoed click', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="pane"><div id="gallery"><div id="bays">'
+        + '<article data-bay="North">North bay</article><article data-bay="West">West bay</article>'
+        + '<article id="east" data-bay="East">East bay</article></div></div><p style="height:400px">Outside gallery</p></div>';
+      const style = document.createElement('style');
+      style.id = 'markers';
+      style.textContent = '#pane{height:190px;overflow:auto}#gallery{position:relative;width:300px;height:140px}'
+        + '#bays{display:flex;overflow-x:auto;scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after;width:300px;height:96px}'
+        + '#bays>article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#bays::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+        + '#bays>article::scroll-marker{content:attr(data-bay);display:block;width:72px;height:24px}'
+        + '#bays>#east::scroll-marker{content:url("./drag-image.svg") / attr(data-bay)}';
+      document.head.append(style);
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Scroll to East<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const east = fixture.page.locator('#east');
+    const position = () => east.evaluate(node => [node.parentElement!.scrollLeft, document.querySelector('#pane')!.scrollTop]);
+    const click = () => send('click', { page, ref });
+    const description = await send('describe', { page, ref });
+    expect(description, JSON.stringify(description.error)).toMatchObject({
+      status: 'ok', outputs: { label: 'Scroll to East', role: 'button' },
+    });
+    await east.evaluate(node => node.addEventListener('click', event => event.preventDefault(), { once: true }));
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await position()).toEqual([0, 0]);
+    const arrow = (key: string) => send('press', { page, selector: ':focus', key });
+    expect(await arrow('ArrowRight')).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toEqual([300, 0]);
+
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toEqual([600, 0]);
+    await east.evaluate(node => node.addEventListener('keydown', event => event.preventDefault(), { once: true }));
+    expect(await arrow('ArrowRight')).toMatchObject({ status: 'ok' });
+    expect(await position()).toEqual([600, 0]);
+    expect(await arrow('ArrowRight')).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toEqual([0, 0]);
+    expect(await arrow('ArrowLeft')).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toEqual([600, 0]);
+    await fixture.page.evaluate(() => {
+      const gallery = document.querySelector('#gallery')!;
+      const start = document.createElement('button');
+      start.id = 'marker-start';
+      start.textContent = 'Before carousel';
+      gallery.before(start);
+      document.querySelector('#bays')!.setAttribute('tabindex', '-1');
+      start.focus({ preventScroll: true });
+      document.querySelector('#east')!.addEventListener('keydown', event => event.preventDefault(), { once: true });
+    });
+    const opened = await inspect({});
+    const press = (selector: string, key: string) => send('press', { page: opened.outputs!.page, selector, key });
+    expect(await press('#marker-start', 'Tab')).toMatchObject({ status: 'ok' });
+    expect(await fixture.page.evaluate(() => document.activeElement?.id)).toBe('bays');
+    expect(await press(':focus', 'ArrowLeft')).toMatchObject({ status: 'ok' });
+    expect(await position()).toEqual([600, 0]);
+    expect(await press(':focus', 'ArrowLeft')).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toEqual([300, 0]);
+    await fixture.page.locator('#markers').evaluate(node => node.remove());
+    expect(await click()).toMatchObject({ status: 'error' });
+  }, 120_000);
+
+  it('ordinary: small CSS scroll markers outside the scroller wrapper use their rendered hit area', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<style>'
+        + '#wrapper{width:300px;height:115px}#slides{display:flex;width:300px;height:90px;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after}'
+        + '#slides article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:39px;position:fixed;top:165px;left:423px}'
+        + '#slides article::scroll-marker{content:attr(data-name);width:4px;height:4px;font-size:0}'
+        + '</style><div id="wrapper"><section id="slides">'
+        + '<article data-name="First">First slide</article><article data-name="Second">Second slide</article>'
+        + '<article data-name="Third">Third slide</article></section></div>';
+    });
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Scroll to Third<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    expect(await fixture.page.locator('#slides').evaluate(node => [node.scrollLeft, scrollX, scrollY])).toEqual([600, 0, 0]);
+  }, 120_000);
+
+  it.each([
+    ['while unobstructed', false],
+    ['through a cover opening', true],
+  ])('ordinary: clicking a decorated link’s CSS scroll marker %s preserves the link destination', async (_name, clipped) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(clipped => {
+      document.body.innerHTML = '<style>'
+        + '#wrapper{position:relative;width:300px;height:150px}'
+        + '#slides{display:flex;width:300px;height:90px;overflow-x:auto;scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after}'
+        + '#slides>*{flex:0 0 300px;scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+        + '#slides>*::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}'
+        + '#next::before{content:"Open ";display:inline-block}'
+        + '</style><div id="wrapper"><section id="slides"><article data-name="First">First slide</article>'
+        + '<a id="next" data-name="Second" href="#elsewhere">Second slide link</a></section></div>'
+        + '<p id="elsewhere">Link destination</p>';
+      if (clipped) {
+        const cover = document.createElement('button');
+        cover.id = 'cover';
+        cover.textContent = 'Cover';
+        cover.style.cssText = 'position:absolute;z-index:1;top:100px;left:80px;width:72px;height:24px;'
+          + 'clip-path:path(evenodd,"M 0 0 H 72 V 24 H 0 Z M 57 5 H 61 V 9 H 57 Z")';
+        document.querySelector('#wrapper')!.append(cover);
+      }
+      const link = document.querySelector('#next')!;
+      link.addEventListener('click', event => event.preventDefault(), { once: true });
+      link.addEventListener('click', event => event.stopImmediatePropagation());
+      const authored = new CSSStyleSheet();
+      authored.replaceSync('#next::scroll-marker{background:rgb(1, 2, 3)}');
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, authored];
+    }, clipped);
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Scroll to Second<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const click = () => send('click', { page: opening.outputs!.page, ref });
+    const position = () => fixture.page.locator('#slides').evaluate(node => [node.scrollLeft, location.hash]);
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await position()).toEqual([0, '']);
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await position()).toEqual([300, '']);
+    expect(await fixture.page.locator('#next').evaluate(node => [
+      document.adoptedStyleSheets.length, getComputedStyle(node, '::scroll-marker').backgroundColor,
+    ])).toEqual([1, 'rgb(1, 2, 3)']);
+    await fixture.page.evaluate(() => {
+      const cover = document.querySelector<HTMLButtonElement>('#cover') ?? document.createElement('button');
+      cover.textContent = 'Cover';
+      cover.style.cssText = 'position:absolute;z-index:1;top:100px;left:80px;width:72px;height:24px';
+      document.querySelector('#wrapper')!.append(cover);
+    });
+    expect(await click()).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
+    expect(await position()).toEqual([300, '']);
+    const covered = await inspect({});
+    expect(htmlOf(covered)).not.toContain('Scroll to Second</button>');
+  }, 120_000);
+
+  it.each([
+    ['with the middle marker exposed', false],
+    ['with the middle marker covered', true],
+  ])('ordinary: CSS scroll markers for columns keep distinct refs and arrow navigation %s', async (_name, covered) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async covered => {
+      document.body.innerHTML = '<style>'
+        + '#wrapper{position:relative;width:300px;height:150px}'
+        + '#slides{width:300px;height:90px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after}'
+        + '#slides article{height:90px;break-after:column}'
+        + '#slides::column{scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+        + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block}'
+        + '</style><button id="before">Before</button><div id="wrapper"><section id="slides" tabindex="-1">'
+        + '<article>First column</article><article>Second column</article><article>Third column</article></section></div>';
+      if (covered) {
+        const cover = document.createElement('button');
+        cover.textContent = 'Overlay';
+        cover.style.cssText = 'position:absolute;top:100px;left:80px;width:72px;height:24px;z-index:1';
+        document.querySelector('#wrapper')!.append(cover);
+      }
+      // Chrome selects the initial column marker on a rendering update.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, covered);
+    const opening = await inspect({});
+    const html = htmlOf(opening);
+    const first = /<button type="button" ref="(e\d+)">Scroll to column 1<\/button>/.exec(html)?.[1];
+    const third = /<button type="button" ref="(e\d+)">Scroll to column 3<\/button>/.exec(html)?.[1];
+    expect(first).toMatch(/^e\d+$/);
+    expect(third).toMatch(/^e\d+$/);
+    expect(third).not.toBe(first);
+    expect(html.includes('Scroll to column 2</button>')).toBe(!covered);
+    const page = opening.outputs!.page;
+    const position = () => fixture.page.locator('#slides').evaluate(node => node.scrollLeft);
+    expect(await send('click', { page, ref: third })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(600);
+    await fixture.page.locator('#before').focus();
+    expect(await send('press', { page, selector: '#before', key: 'Tab' })).toMatchObject({ status: 'ok' });
+    expect(await send('press', { page, selector: ':focus', key: 'ArrowLeft' })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(300);
+    expect(await send('press', { page, selector: ':focus', key: 'ArrowRight' })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(600);
+    expect(await send('click', { page, ref: first })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(0);
+  }, 120_000);
+
+  it.each([
+    ['in a column-only strip', false],
+    ['alongside element markers', true],
+  ])('ordinary: a point click activates its CSS column scroll marker %s', async (_name, mixed) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async mixed => {
+      document.body.innerHTML = '<style>'
+        + '#wrapper{position:relative;width:500px;height:150px}'
+        + '#slides{width:300px;height:90px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after}'
+        + '#slides article{height:90px;break-after:column}'
+        + '#slides::column{scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+        + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block}'
+        + (mixed ? '#slides article::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}' : '')
+        + '</style><div id="wrapper"><section id="slides" tabindex="-1">'
+        + '<article data-name="First">First column</article><article data-name="Second">Second column</article>'
+        + '<article data-name="Third">Third column</article></section></div>';
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, mixed);
+    const opening = await inspect({});
+    const page = opening.outputs!.page;
+    const prefix = mixed ? 240 : 0;
+    const slides = fixture.page.locator('#slides');
+    const position = () => slides.evaluate(element => element.scrollLeft);
+    const click = (x: number) => send('click', {
+      page, selector: '#wrapper', click_point: { x: prefix + x, y: 108 },
+    });
+    expect(await click(76)).toMatchObject({ status: 'ok' });
+    expect(await position()).toBe(0);
+    await slides.evaluate(element => element.addEventListener('click', event => event.preventDefault(), { once: true }));
+    expect(await click(137)).toMatchObject({ status: 'ok' });
+    expect(await position()).toBe(0);
+    expect(await click(137)).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(300);
+    expect(await send('press', { page, selector: ':focus', key: 'ArrowRight' })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(600);
+  }, 120_000);
+
+  it.each([
+    ['an earlier marker loses its box', 'before', 'display:none', 1, true],
+    ['the current marker is invisible', 'current', 'visibility:hidden', 2, false],
+  ] as const)('ordinary: mixed scroll marker refs keep their column ordinals when %s',
+    async (_name, state, declaration, absent, wrap) => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      await fixture.page.evaluate(async ({ state, declaration, wrap }) => {
+        document.body.innerHTML = '<style>'
+          + '#wrapper{position:relative;width:500px;height:160px}'
+          + '#slides{width:300px;height:90px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+          + 'scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after}'
+          + '#slides article{height:90px;break-after:column;scroll-snap-align:start}'
+          + '#slides::column{scroll-snap-align:start}'
+          + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0;'
+          + (wrap ? 'flex-wrap:wrap;width:232px}' : '}')
+          + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block}'
+          + '#slides::column::scroll-marker:target-' + state + '{' + declaration + '}'
+          + '#slides article::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}'
+          + '</style><div id="wrapper"><section id="slides" tabindex="-1">'
+          + '<article data-name="North">First column</article><article data-name="West">Second column</article>'
+          + '<article data-name="East">Third column</article></section></div>';
+        document.querySelector('#slides')!.scrollLeft = 300;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, { state, declaration, wrap });
+      const opening = await inspect({});
+      const html = htmlOf(opening);
+      expect(html).not.toContain('Scroll to column ' + absent + '</button>');
+      expect(html).toContain('Scroll to West</button>');
+      const third = new RegExp('<button type="button" ref="(e[0-9]+)">Scroll to column 3</button>').exec(html)?.[1];
+      expect(third).toBeDefined();
+      const page = opening.outputs!.page;
+      expect(await send('describe', { page, ref: third })).toMatchObject({
+        status: 'ok', outputs: { label: 'Scroll to column 3', role: 'button' },
+      });
+      expect(await send('click', { page, ref: third })).toMatchObject({ status: 'ok' });
+      await expect.poll(() => fixture.page.locator('#slides').evaluate(node => node.scrollLeft)).toBe(600);
+    }, 120_000);
+
+  it.each([
+    ['a column marker in a mixed group', false, 'Scroll to column 3', 'auto'],
+    ['an element marker', true, 'Scroll to East', 'auto'],
+    ['an element marker in a programmatic scroller', true, 'Scroll to East', 'hidden'],
+  ] as const)('ordinary: clicking %s releases focus if it becomes invisible after selection',
+    async (_name, elementsOnly, label, overflow) => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      await fixture.page.evaluate(async ({ elementsOnly, overflow }) => {
+        const selected = elementsOnly ? '#slides article' : '#slides::column';
+        document.body.innerHTML = '<style>'
+          + '#deck{position:relative;width:500px;height:160px}'
+          + '#slides{width:300px;height:90px;columns:1;column-gap:0;column-fill:auto;overflow-x:' + overflow + ';'
+          + 'scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after}'
+          + '#slides article{height:90px;break-after:column;scroll-snap-align:start}'
+          + '#slides::column{scroll-snap-align:start}'
+          + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+          + '#slides article::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}'
+          + (elementsOnly ? '' : '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block}')
+          + selected + '::scroll-marker:target-current{visibility:hidden}'
+          + '</style><div id="deck"><section id="slides" tabindex="-1">'
+          + '<article data-name="North">First column</article><article data-name="West">Second column</article>'
+          + '<article id="east" data-name="East">Third column</article></section></div>';
+        const slides = document.querySelector<HTMLElement>('#slides')!;
+        slides.scrollLeft = 300;
+        document.addEventListener('focusout', event => { slides.dataset.leftFocus = (event.target as Element).id; });
+        for (const type of ['keydown', 'keyup']) {
+          document.addEventListener(type, event => {
+            slides.dataset.keyTargets = (slides.dataset.keyTargets ?? '') + (event.target as Element).tagName + ' ';
+          });
+        }
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, { elementsOnly, overflow });
+      const opening = await inspect({});
+      const page = opening.outputs!.page;
+      const ref = new RegExp('<button type="button" ref="(e[0-9]+)">' + label + '</button>').exec(htmlOf(opening))?.[1];
+      expect(ref).toBeDefined();
+      expect(await send('click', { page, ref })).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+      expect(await fixture.page.locator('#slides').getAttribute('data-left-focus')).toBe(elementsOnly ? 'east' : 'slides');
+      const state = () => fixture.page.locator('#slides').evaluate(element =>
+        [element.scrollLeft, document.activeElement?.tagName, element.dataset.keyTargets ?? '']);
+      expect(await state()).toEqual([600, 'BODY', '']);
+      expect(await send('press', { page, selector: 'body', key: 'ArrowLeft' })).toMatchObject({ status: 'ok' });
+      await expect.poll(state).toEqual([300, 'BODY', 'BODY BODY ']);
+    }, 120_000);
+
+  it.each([
+    ['in the click handler', false, 'slides', 300],
+    ['on the next frame', true, 'after', 600],
+  ] as const)('ordinary: an element scroll marker saves on focusout when the page moves focus %s',
+    async (_timing, frame, focused, afterArrow) => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      await fixture.page.evaluate(async frame => {
+        document.body.innerHTML = '<style>'
+          + '#deck{position:relative;width:500px;height:160px}'
+          + '#slides{display:flex;width:300px;height:90px;overflow-x:auto;scrollbar-width:none;'
+          + 'scroll-snap-type:x mandatory;scroll-marker-group:after}'
+          + '#slides article{flex:0 0 300px;scroll-snap-align:start}'
+          + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+          + '#slides article::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}'
+          + '</style><div id="deck"><section id="slides" tabindex="-1">'
+          + '<article id="north" data-name="North">First</article><article id="west" data-name="West">Second</article>'
+          + '<article id="east" data-name="East">Third</article></section></div>'
+          + '<button id="after">Open inventory details</button><output id="saved">Pending</output>';
+        const slides = document.querySelector<HTMLElement>('#slides')!;
+        const east = document.querySelector<HTMLElement>('#east')!;
+        const after = document.querySelector<HTMLButtonElement>('#after')!;
+        const saved = document.querySelector<HTMLOutputElement>('#saved')!;
+        east.addEventListener('focusout', event => {
+          if (event.target === east && event.relatedTarget === after) saved.value = 'Saved';
+        });
+        slides.addEventListener('click', () => {
+          const showDetails = () => after.focus({ preventScroll: true });
+          if (frame) requestAnimationFrame(showDetails);
+          else showDetails();
+        }, { once: true });
+        slides.scrollLeft = 300;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, frame);
+      const opening = await inspect({});
+      const page = opening.outputs!.page;
+      const east = /<button type="button" ref="(e[0-9]+)">Scroll to East<\/button>/.exec(htmlOf(opening))?.[1];
+      expect(east).toBeDefined();
+      expect(await send('click', { page, ref: east })).toMatchObject({ status: 'ok' });
+      const state = () => fixture.page.locator('#slides').evaluate(slides =>
+        [slides.scrollLeft, document.activeElement?.id, document.querySelector<HTMLOutputElement>('#saved')!.value]);
+      await expect.poll(state).toEqual([600, focused, 'Saved']);
+      expect(await send('press', { page, selector: ':focus', key: 'ArrowLeft' })).toMatchObject({ status: 'ok' });
+      await expect.poll(state).toEqual([afterArrow, focused, 'Saved']);
+    }, 120_000);
+
+  it('ordinary: a scroll marker in a closed shadow root receives focusout when focus leaves the component', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<div id="mount"></div><button id="after">Open inventory details</button>'
+        + '<output id="saved">Pending</output>';
+      const mount = document.querySelector<HTMLElement>('#mount')!;
+      const root = mount.attachShadow({ mode: 'closed' });
+      root.innerHTML = '<style>#deck{position:relative;width:500px;height:160px}'
+        + '#slides{display:flex;width:300px;height:90px;overflow-x:auto;scrollbar-width:none;'
+        + 'scroll-snap-type:x mandatory;scroll-marker-group:after}'
+        + '#slides article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+        + '#slides article::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}'
+        + '</style><div id="deck"><section id="slides" tabindex="-1">'
+        + '<article id="north" data-name="North">First</article><article id="west" data-name="West">Second</article>'
+        + '<article id="east" data-name="East">Third</article></section></div>';
+      const slides = root.querySelector<HTMLElement>('#slides')!;
+      const east = root.querySelector<HTMLElement>('#east')!;
+      const after = document.querySelector<HTMLButtonElement>('#after')!;
+      const saved = document.querySelector<HTMLOutputElement>('#saved')!;
+      document.addEventListener('focus', event => {
+        if (event.target === mount) saved.dataset.hostFocus = (saved.dataset.hostFocus ?? '') + 'focus ';
+      }, true);
+      east.addEventListener('focusout', event => {
+        if (event.target === east && event.relatedTarget === after) saved.value = 'Saved';
+      });
+      slides.addEventListener('click', () => requestAnimationFrame(() => {
+        saved.dataset.scrollAtHandoff = String(slides.scrollLeft);
+        after.focus({ preventScroll: true });
+      }), { once: true });
+      slides.scrollLeft = 300;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const opening = await inspect({});
+    const page = opening.outputs!.page;
+    const east = /<button type="button" ref="(e[0-9]+)">Scroll to East<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(east).toBeDefined();
+    expect(await send('click', { page, ref: east })).toMatchObject({ status: 'ok' });
+    const state = () => fixture.page.locator('#saved').evaluate(saved =>
+      [saved.textContent, saved.dataset.hostFocus, saved.dataset.scrollAtHandoff, document.activeElement?.id]);
+    await expect.poll(state).toEqual(['Saved', 'focus ', '600', 'after']);
+  }, 120_000);
+
+  it.each([
+    ['an ordinary slide control', false, 'east-action', 600, 'east'],
+    ['a positive-tabindex slide control', true, 'after', 300, 'west'],
+  ] as const)('ordinary: Tab enters an after marker group before %s',
+    async (_name, priority, next, offset, selected) => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      await fixture.page.evaluate(async priority => {
+        document.body.innerHTML = '<style>#deck{position:relative;width:500px;height:160px}'
+          + '#slides{display:flex;width:300px;height:90px;overflow-x:auto;scrollbar-width:none;'
+          + 'scroll-snap-type:x mandatory;scroll-marker-group:after}'
+          + '#slides article{flex:0 0 300px;scroll-snap-align:start}'
+          + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+          + '#slides article::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}'
+          + '</style><button id="before">Search</button><div id="deck"><section id="slides" tabindex="-1">'
+          + '<article id="north" data-name="North">First</article><article id="west" data-name="West">Second</article>'
+          + '<article id="east" data-name="East">Third <button id="east-action"'
+          + (priority ? ' tabindex="2"' : '') + '>Edit slide</button></article></section></div><button id="after">Details</button>';
+        const slides = document.querySelector<HTMLElement>('#slides')!;
+        slides.scrollLeft = 300;
+        document.querySelector<HTMLButtonElement>('#before')!.focus({ preventScroll: true });
+        document.addEventListener('focusin', event => { slides.dataset.focusedOwner = (event.target as Element).id; });
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, priority);
+      const page = (await inspect({})).outputs!.page;
+      const press = (key: string) => send('press', { page, selector: ':focus', key });
+      const state = () => fixture.page.locator('#slides').evaluate(slides =>
+        [slides.scrollLeft, document.activeElement?.id, slides.dataset.focusedOwner]);
+      expect(await press('Tab')).toMatchObject({ status: 'ok' });
+      expect(await state()).toEqual([300, 'slides', 'west']);
+      expect(await press('Tab')).toMatchObject({ status: 'ok' });
+      await expect.poll(state).toEqual([offset, next, next]);
+      expect(await press('Shift+Tab')).toMatchObject({ status: 'ok' });
+      expect(await state()).toEqual([offset, 'slides', selected]);
+    }, 120_000);
+
+  it.each([
+    ['a focusable scroller', false],
+    ['a programmatic scroller', true],
+  ] as const)('ordinary: Tab transfers focus between carousel controls on %s',
+    async (_name, hidden) => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      await fixture.page.evaluate(async hidden => {
+        document.body.innerHTML = '<style>#deck{position:relative;width:500px;height:160px}'
+          + '#slides{display:flex;width:300px;height:90px;overflow-x:' + (hidden ? 'hidden' : 'auto') + ';'
+          + 'scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after}'
+          + '#slides article{flex:0 0 300px;scroll-snap-align:start}'
+          + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+          + '#slides article::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}'
+          + '#slides::scroll-button(inline-end){content:"Next bay";position:absolute;left:330px;top:10px;display:block}'
+          + '</style><button id="before">Search</button><div id="deck"><section id="slides"'
+          + (hidden ? '' : ' tabindex="0"') + '><article id="north" data-name="North">First</article>'
+          + '<article id="west" data-name="West">Second</article><article id="east" data-name="East">Third</article>'
+          + '</section></div><button id="after">Details</button><output id="focus-log" hidden></output>';
+        const log = document.querySelector<HTMLOutputElement>('#focus-log')!;
+        document.querySelector<HTMLElement>('#slides')!.scrollLeft = 300;
+        document.querySelector<HTMLButtonElement>('#before')!.focus({ preventScroll: true });
+        document.addEventListener('focusin', event => {
+          log.value += (event.target as Element).id + '/' + (event.relatedTarget as Element | null)?.id + ' ';
+        });
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, hidden);
+      const page = (await inspect({})).outputs!.page;
+      const press = async (key: string) =>
+        expect(await send('press', { page, selector: ':focus', key })).toMatchObject({ status: 'ok' });
+      await press('Tab');
+      await press('Tab');
+      if (!hidden) {
+        await press('Tab');
+        await press('Shift+Tab');
+      }
+      await press('Shift+Tab');
+      await fixture.page.locator('#after').focus();
+      expect(await fixture.page.locator('#focus-log').textContent()).toBe(
+        'west/before slides/west ' + (hidden ? '' : 'slides/slides slides/slides ') + 'west/slides after/west ');
+      expect(await fixture.page.locator('#slides').getAttribute('tabindex')).toBe(hidden ? null : '0');
+      expect(await fixture.page.locator('#slides').evaluate(slides => slides.scrollLeft)).toBe(300);
+    }, 120_000);
+
+  it('ordinary: forward Tab leaves an after marker group after selecting a slide with an arrow', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<style>#deck{position:relative;width:500px;height:160px}'
+        + '#slides{display:flex;width:300px;height:90px;overflow-x:auto;scrollbar-width:none;'
+        + 'scroll-snap-type:x mandatory;scroll-marker-group:after}'
+        + '#slides article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+        + '#slides article::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}'
+        + '</style><button id="before">Search</button><div id="deck"><section id="slides" tabindex="-1">'
+        + '<article data-name="North">First</article><article data-name="West">Second</article>'
+        + '<article data-name="East">Third</article></section></div><button id="after">Details</button>';
+      document.querySelector<HTMLElement>('#slides')!.scrollLeft = 300;
+      document.querySelector<HTMLButtonElement>('#before')!.focus();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const page = (await inspect({})).outputs!.page;
+    const press = (key: string) => send('press', { page, selector: ':focus', key });
+    const state = () => fixture.page.locator('#slides').evaluate(slides =>
+      [slides.scrollLeft, document.activeElement?.id]);
+    expect(await press('Tab')).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual([300, 'slides']);
+    expect(await press('ArrowRight')).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual([600, 'slides']);
+    expect(await press('Tab')).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual([600, 'after']);
+  }, 120_000);
+
+  it('ordinary: an arrow releases a newly selected scroll marker after its keyup', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<style>'
+        + '#deck{position:relative;width:500px;height:160px}'
+        + '#slides{display:flex;width:300px;height:90px;overflow-x:auto;scrollbar-width:none;'
+        + 'scroll-snap-type:x mandatory;scroll-marker-group:after}'
+        + '#slides article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+        + '#slides article::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}'
+        + '#west::scroll-marker:target-current{visibility:hidden}'
+        + '</style><div id="deck"><section id="slides" tabindex="-1">'
+        + '<article id="north" data-name="North">First</article><article id="west" data-name="West">Second</article>'
+        + '<article id="east" data-name="East">Third</article></section></div>';
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const opening = await inspect({});
+    const page = opening.outputs!.page;
+    const east = /<button type="button" ref="(e[0-9]+)">Scroll to East<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(east).toBeDefined();
+    expect(await send('click', { page, ref: east })).toMatchObject({ status: 'ok' });
+    await fixture.page.locator('#slides').evaluate(slides => {
+      for (const type of ['keydown', 'focusout', 'focusin', 'keyup']) {
+        document.addEventListener(type, event => {
+          const target = (event.target as HTMLElement).id;
+          slides.dataset.events = (slides.dataset.events ?? '') + type + ':' + target + ' ';
+        });
+      }
+    });
+    expect(await send('press', { page, selector: ':focus', key: 'ArrowLeft' })).toMatchObject({ status: 'ok' });
+    const state = await fixture.page.locator('#slides').evaluate(slides =>
+      [slides.scrollLeft, document.activeElement?.tagName, slides.dataset.events]);
+    expect(state).toEqual([300, 'BODY', 'keydown:east focusout:east focusin:west keyup:west focusout:west ']);
+  }, 120_000);
+
+  it('ordinary: mixed scroll marker inspection exposes column refs and refuses a newly covered marker', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<style>'
+        + '#wrapper{position:relative;width:500px;height:150px}'
+        + '#slides{width:300px;height:90px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after}'
+        + '#slides article{height:90px;break-after:column;scroll-snap-align:start}'
+        + '#slides::column{scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+        + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block}'
+        + '#slides article::scroll-marker{content:attr(data-name);width:72px;height:24px;display:block}'
+        + '</style><div id="wrapper"><section id="slides" tabindex="-1">'
+        + '<article data-name="North">First column</article><article data-name="West">Second column</article>'
+        + '<article data-name="East">Third column</article></section></div>';
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const refFor = (html: string, label: string) =>
+      new RegExp('<button type="button" ref="(e[0-9]+)">' + label + '</button>').exec(html)?.[1];
+    const opening = await inspect({});
+    const page = opening.outputs!.page;
+    const second = refFor(htmlOf(opening), 'Scroll to column 2');
+    expect(second).toBeDefined();
+    expect(refFor(htmlOf(opening), 'Scroll to West')).toBeDefined();
+    expect(await send('describe', { page, ref: second })).toMatchObject({
+      status: 'ok', outputs: { label: 'Scroll to column 2', role: 'button' },
+    });
+
+    await fixture.page.locator('#wrapper').evaluate(wrapper => {
+      const cover = document.createElement('button');
+      cover.textContent = 'Help';
+      cover.style.cssText = 'position:absolute;top:100px;left:320px;width:72px;height:24px;z-index:1';
+      wrapper.append(cover);
+    });
+    const position = () => fixture.page.locator('#slides').evaluate(node => node.scrollLeft);
+    expect(await send('click', { page, ref: second })).toMatchObject({ status: 'error' });
+    expect(await position()).toBe(0);
+
+    const refresh = await inspect({});
+    const current = refresh.outputs!.page;
+    expect(refFor(htmlOf(refresh), 'Scroll to column 2')).toBeUndefined();
+    const third = refFor(htmlOf(refresh), 'Scroll to column 3');
+    const west = refFor(htmlOf(refresh), 'Scroll to West');
+    expect(third).toBeDefined();
+    expect(west).toBeDefined();
+    expect(await send('click', { page: current, ref: third })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(600);
+    expect(await send('click', { page: current, ref: west })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(300);
+  }, 120_000);
+
+  it('ordinary: Tab and arrows move between element and column markers in the same group', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<style>'
+        + '#deck{position:relative;width:310px;height:130px}'
+        + '#slides{width:300px;height:90px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after}'
+        + '#slides article{height:90px;break-after:column;scroll-snap-align:start}'
+        + '#slides::column{scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:96px;left:0}'
+        + '#slides article::scroll-marker{content:attr(data-caption);width:72px;height:24px;display:block}'
+        + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block}'
+        + '</style><button id="before">Before</button><div id="deck"><section id="slides" tabindex="-1">'
+        + '<article id="first" data-caption="First">First</article><article id="second" data-caption="Second">Second</article>'
+        + '<article id="third" data-caption="Third">Third</article></section></div><button id="after">After</button>';
+      const scroller = document.querySelector<HTMLElement>('#slides')!;
+      document.addEventListener('keyup', event => { scroller.dataset.keyTarget = (event.target as Element).id; });
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    });
+    const opening = await inspect({});
+    const first = /<button type="button" ref="(e\d+)">Scroll to First<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(first).toBeDefined();
+    const page = opening.outputs!.page;
+    const press = (key: string) => send('press', { page, selector: ':focus', key });
+    const state = () => fixture.page.locator('#slides').evaluate(node => [node.scrollLeft, node.dataset.keyTarget]);
+    await fixture.page.locator('#before').focus();
+    expect(await press('Tab')).toMatchObject({ status: 'ok' });
+    expect(await press('ArrowRight')).toMatchObject({ status: 'ok' });
+    await expect.poll(state).toEqual([300, 'slides']);
+    expect(await send('click', { page, ref: first })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#slides').evaluate(node => node.scrollLeft)).toBe(0);
+    expect(await press('ArrowLeft')).toMatchObject({ status: 'ok' });
+    await expect.poll(state).toEqual([600, 'slides']);
+  }, 120_000);
+
+  it.each([
+    ['covered element markers', false, 'covered', 'slides', 300],
+    ['covered column markers', true, 'covered', 'slides', 300],
+    ['pointer-disabled markers', false, 'pointerless', 'slides', 300],
+    ['a hidden current element marker', false, 'hidden', 'after', 0],
+    ['a hidden current column marker', true, 'hidden', 'after', 0],
+  ] as const)('ordinary: Tab follows the selected scroll marker with %s', async (_name, columns, condition, focus, left) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async ({ columns, condition }) => {
+      const marker = columns ? '#slides::column::scroll-marker' : '#slides article::scroll-marker';
+      const restriction = condition === 'pointerless' ? marker + '{pointer-events:none}'
+        : condition === 'hidden' ? (columns ? marker + ':target-current' : '#first::scroll-marker') + '{visibility:hidden}' : '';
+      document.body.innerHTML = '<style>'
+        + '#deck{position:relative;width:300px;height:130px}'
+        + '#slides{width:300px;height:90px;overflow-x:auto;scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after;'
+        + (columns ? 'columns:1;column-gap:0;column-fill:auto}' : 'display:flex}')
+        + '#slides article{height:90px;scroll-snap-align:start;'
+        + (columns ? 'break-after:column}' : 'flex:0 0 300px}')
+        + '#slides::column{scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:96px;left:0}'
+        + marker + '{content:' + (columns ? '"Page"' : 'attr(data-caption)')
+        + ';width:72px;height:24px;display:block}'
+        + '#cover{position:absolute;top:96px;left:0;width:232px;height:24px;z-index:1}' + restriction
+        + '</style><button id="before">Before</button><div id="deck"><section id="slides" tabindex="-1">'
+        + '<article id="first" data-caption="First">First</article><article data-caption="Second">Second</article>'
+        + '<article data-caption="Third">Third</article></section>'
+        + (condition === 'covered' ? '<button id="cover" tabindex="-1">Cover</button>' : '')
+        + '</div><button id="after">After</button>';
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    }, { columns, condition });
+    const opening = await inspect({});
+    expect(htmlOf(opening)).not.toContain(columns ? 'Scroll to column 1</button>' : 'Scroll to First</button>');
+    if (condition === 'hidden') {
+      expect(htmlOf(opening)).toContain(columns ? 'Scroll to column 2</button>' : 'Scroll to Second</button>');
+    }
+    const page = opening.outputs!.page;
+    await fixture.page.locator('#before').focus();
+    expect(await send('press', { page, selector: ':focus', key: 'Tab' })).toMatchObject({ status: 'ok' });
+    expect(await fixture.page.evaluate(() => document.activeElement?.id)).toBe(focus);
+    expect(await send('press', { page, selector: ':focus', key: 'ArrowRight' })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#slides').evaluate(node => node.scrollLeft)).toBe(left);
+  }, 120_000);
+
+  it.each([
+    ['display:none', 600, 'slides', 600],
+    ['visibility:hidden', 0, '', 300],
+  ])('ordinary: column scroll marker keys follow layout and focus when earlier markers use %s',
+    async (rule, firstPosition, focus, nextPosition) => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      await fixture.page.evaluate(async rule => {
+        document.body.innerHTML = '<style>'
+          + '#wrapper{position:relative;width:300px;height:150px}'
+          + '#slides{width:300px;height:96px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+          + 'scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after}'
+          + '#slides article{height:96px;break-after:column}#slides::column{scroll-snap-align:start}'
+          + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+          + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block}'
+          + '#slides::column::scroll-marker:target-before{' + rule + '}'
+          + '</style><div id="wrapper"><section id="slides" tabindex="-1">'
+          + '<article>First</article><article>Second</article><article>Third</article></section></div>';
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, rule);
+      const opening = await inspect({});
+      const ref = /<button type="button" ref="(e\d+)">Scroll to column 3<\/button>/.exec(htmlOf(opening))?.[1];
+      expect(ref).toMatch(/^e\d+$/);
+      const page = opening.outputs!.page;
+      const state = () => fixture.page.locator('#slides').evaluate(node => [node.scrollLeft, document.activeElement?.id]);
+      const arrow = (key: string) => send('press', { page, selector: ':focus', key });
+      expect(await send('click', { page, ref })).toMatchObject({ status: 'ok' });
+      await expect.poll(state).toEqual([600, 'slides']);
+      expect(await arrow('ArrowRight')).toMatchObject({ status: 'ok' });
+      await expect.poll(state).toEqual([firstPosition, focus]);
+      expect(await arrow('ArrowLeft')).toMatchObject({ status: 'ok' });
+      await expect.poll(state).toEqual([firstPosition, focus]);
+      expect(await arrow('ArrowRight')).toMatchObject({ status: 'ok' });
+      await expect.poll(state).toEqual([nextPosition, focus]);
+    }, 120_000);
+
+  it('ordinary: a scroll marker over its own panel remains distinct from the panel', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<style>'
+        + '#wrapper{position:relative;width:300px;height:150px}'
+        + '#slides{display:flex;width:300px;height:96px;overflow-x:auto;scrollbar-width:none;'
+        + 'scroll-marker-group:after;scroll-snap-type:x mandatory}'
+        + '#slides article{flex:0 0 140px;scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{position:absolute;left:105px;top:25px;display:flex;gap:80px;pointer-events:none}'
+        + '#slides article::scroll-marker{content:attr(data-name);display:block;width:10px;height:12px;font-size:0;pointer-events:auto}'
+        + '#slides[data-foreground]{position:relative;z-index:2}'
+        + '</style><div id="wrapper"><section id="slides"><article data-name="First">First panel</article>'
+        + '<article data-name="Second">Second panel</article><article data-name="Third">Third panel</article></section></div>';
+    });
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Scroll to Third<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const click = () => send('click', { page: opening.outputs!.page, ref });
+    const slides = fixture.page.locator('#slides');
+    const position = () => slides.evaluate(node => node.scrollLeft);
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(120);
+    await slides.evaluate(node => { node.scrollLeft = 0; node.setAttribute('data-foreground', ''); });
+    await expect.poll(position).toBe(0);
+    expect(await click()).toMatchObject({ status: 'error' });
+    expect(await position()).toBe(0);
+  }, 120_000);
+
+  it('ordinary: scoped scroll markers use the viewport position inside a transformed containing block', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<style>'
+        + '#rack{position:relative;width:730px;height:210px;transform:translate(21px,10px) rotate(9deg);'
+        + 'transform-origin:0 0;anchor-scope:all;border:3px solid;padding:7px}'
+        + '#wrapper{position:relative;width:300px;height:150px}#slides{display:flex;width:300px;height:96px;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-marker-group:after;scroll-snap-type:x mandatory}'
+        + '#slides article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{position:fixed;left:432px;top:173px;display:flex;gap:8px}'
+        + '#slides article::scroll-marker{content:attr(data-name);display:block;width:72px;height:24px}'
+        + '</style><main id="rack"><div id="wrapper"><section id="slides"><article data-name="First">First panel</article>'
+        + '<article data-name="Second">Second panel</article><article data-name="Third">Third panel</article></section></div></main>';
+    });
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Scroll to Third<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#slides').evaluate(node => [node.scrollLeft, scrollX, scrollY])).toEqual([600, 0, 0]);
+  }, 120_000);
+
+  it('ordinary: unequal column scroll markers select their own padded destinations', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<style>'
+        + '#wrapper{position:relative;width:300px;height:150px}'
+        + '#slides{width:300px;height:90px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-snap-type:x mandatory;scroll-marker-group:after;scroll-padding-inline-start:calc(10% + 12px)}'
+        + '#slides article{height:90px;break-after:column}'
+        + '#slides::column{scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;gap:8px;position:absolute;top:100px;left:0}'
+        + '#slides::column::scroll-marker{content:"Page";width:36px;height:24px;display:block}'
+        + '#slides::column::scroll-marker:target-current{width:150px}'
+        + '#slides::column::scroll-marker:target-after{width:24px}'
+        + '</style><div id="wrapper"><section id="slides"><article>First column</article>'
+        + '<article>Second column</article><article>Third column</article></section></div>';
+      // Chrome selects the initial column marker on a rendering update.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const position = () => fixture.page.locator('#slides').evaluate(node => node.scrollLeft);
+    const opening = await inspect({});
+    const next = /<button type="button" ref="(e\d+)">Scroll to column 2<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(next).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref: next })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(258);
+    const current = await inspect({});
+    const last = /<button type="button" ref="(e\d+)">Scroll to column 3<\/button>/.exec(htmlOf(current))?.[1];
+    expect(last).toMatch(/^e\d+$/);
+    expect(await send('click', { page: current.outputs!.page, ref: last })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(558);
+  }, 120_000);
+
+
+  it('ordinary: CSS scroll markers in a grid count rows even between snap stops', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<style>'
+        + '#wrapper{position:relative;width:320px;height:210px}'
+        + '#slides{width:300px;height:90px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-marker-group:after}'
+        + '#slides article{height:90px;break-after:column}'
+        + '#slides::scroll-marker-group{display:grid;grid-template-columns:repeat(2,72px);gap:8px;position:absolute;top:100px;left:0}'
+        + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block}'
+        + '</style><div id="wrapper"><section id="slides"><article>First column</article>'
+        + '<article>Second column</article><article>Third column</article></section></div>';
+      document.querySelector<HTMLElement>('#slides')!.scrollLeft = 205;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const position = () => fixture.page.locator('#slides').evaluate(node => node.scrollLeft);
+    expect(await position()).toBe(205);
+    const opening = await inspect({});
+    const html = htmlOf(opening);
+    const ref = /<button type="button" ref="(e\d+)">Scroll to column 3<\/button>/.exec(html)?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(600);
+  }, 120_000);
+
+  it('ordinary: scoped scroll markers inside perspective can paint through a hidden group', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<style>'
+        + '#rack{position:relative;width:730px;height:210px;transform:perspective(680px) rotateY(32deg) rotateX(12deg);'
+        + 'transform-origin:45% 20%;anchor-scope:all;border:3px solid;padding:7px}'
+        + '#wrapper{position:relative;width:300px;height:145px}#slides{display:flex;width:300px;height:96px;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-marker-group:after;scroll-snap-type:x mandatory}'
+        + '#slides article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{position:fixed;left:430px;top:165px;display:flex;gap:8px;visibility:hidden}'
+        + '#slides article::scroll-marker{content:attr(data-name);display:block;width:72px;height:24px}'
+        + '#slides article[data-hidden]::scroll-marker{visibility:hidden}'
+        + '</style><main id="rack"><div id="wrapper"><section id="slides"><article data-name="First">First panel</article>'
+        + '<article data-name="Second" data-hidden>Second panel</article><article data-name="Third">Third panel</article>'
+        + '</section></div></main>';
+    });
+    const opening = await inspect({});
+    const html = htmlOf(opening);
+    expect(html).not.toContain('Scroll to Second');
+    const ref = /<button type="button" ref="(e\d+)">Scroll to Third<\/button>/.exec(html)?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#slides').evaluate(node => [node.scrollLeft, scrollX, scrollY])).toEqual([600, 0, 0]);
+  }, 120_000);
+
+
+  it('ordinary: CSS scroll markers on a wrapped line keep the same live column target', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<style>'
+        + '#gallery{position:relative;width:320px;height:200px}'
+        + '#slides{width:300px;height:96px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-marker-group:after;scroll-snap-type:x mandatory}'
+        + '#slides article{height:96px;break-after:column}'
+        + '#slides::column{scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;flex-wrap:wrap;width:152px;gap:8px;position:absolute;top:100px;left:0}'
+        + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block}'
+        + '#cover{position:absolute;top:132px;left:0;width:72px;height:24px;z-index:1}'
+        + '</style><div id="gallery"><section id="slides"><article>First column</article>'
+        + '<article>Second column</article><article>Third column</article></section></div>';
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const position = () => fixture.page.locator('#slides').evaluate(node => node.scrollLeft);
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Scroll to column 3<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    const click = () => send('click', { page: opening.outputs!.page, ref });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(600);
+    await fixture.page.evaluate(() => {
+      document.querySelector<HTMLElement>('#slides')!.scrollLeft = 0;
+      document.querySelector('#gallery')!.insertAdjacentHTML('beforeend', '<button id="cover">Cover</button>');
+    });
+    await expect.poll(position).toBe(0);
+    expect(await click()).toMatchObject({ status: 'error' });
+    expect(await position()).toBe(0);
+    const fresh = htmlOf(await inspect({}));
+    expect(fresh).toContain('Scroll to column 2</button>');
+    expect(fresh).not.toContain('Scroll to column 3</button>');
+
+    await fixture.page.locator('#cover').evaluate(node => node.style.width = '70px');
+    const exposed = await inspect({});
+    const edgeRef = /<button type="button" ref="(e\d+)">Scroll to column 3<\/button>/.exec(htmlOf(exposed))?.[1];
+    expect(edgeRef).toMatch(/^e\d+$/);
+    expect(await send('click', { page: exposed.outputs!.page, ref: edgeRef })).toMatchObject({ status: 'ok' });
+    await expect.poll(position).toBe(600);
+
+    const openings = [
+      'polygon(0 0,100% 0,100% 4px,calc(100% - 2px) 4px,calc(100% - 2px) 8px,100% 8px,100% 100%,0 100%)',
+      'path(evenodd,"M 0 0 H 72 V 24 H 0 Z M 57 5 H 61 V 9 H 57 Z")',
+    ];
+    for (const clipPath of openings) {
+      await fixture.page.locator('#slides').evaluate(node => { node.scrollLeft = 0; });
+      await expect.poll(position).toBe(0);
+      await fixture.page.locator('#cover').evaluate((node, clip) => {
+        node.style.width = '72px';
+        node.style.clipPath = clip;
+      }, clipPath);
+      const read = await inspect({});
+      const exposedRef = /<button type="button" ref="(e\d+)">Scroll to column 3<\/button>/.exec(htmlOf(read))?.[1];
+      expect(exposedRef).toMatch(/^e\d+$/);
+      await fixture.page.locator('#slides').evaluate(node => {
+        node.addEventListener('click', event => {
+          if (event instanceof MouseEvent) node.dataset.markerClick = [event.clientX, event.clientY].join(',');
+        }, { once: true });
+      });
+      expect(await send('click', { page: read.outputs!.page, ref: exposedRef })).toMatchObject({ status: 'ok' });
+      await expect.poll(position).toBe(600);
+      const point = await fixture.page.locator('#slides').getAttribute('data-marker-click');
+      expect(point).toMatch(/^\d+,\d+$/);
+      const [x, y] = point!.split(',').map(Number);
+      await fixture.page.locator('#slides').evaluate(node => { node.scrollLeft = 0; });
+      await expect.poll(position).toBe(0);
+      await fixture.page.mouse.click(x!, y!);
+      await expect.poll(position).toBe(600);
+    }
+  }, 120_000);
+
+  it.each([
+    ['extends below the viewport', 'left:0;top:calc(100vh - 36px)', 2, 3, ''],
+    ['is rotated', 'left:0;top:100px;transform:rotate(17deg);transform-origin:0 0', 3, undefined, ''],
+    ['has only a narrow strip in the viewport', 'left:calc(100vw - 95px);top:100px', 2, undefined, ''],
+    ['is clipped by its containing block', 'left:0;top:100px', 2, 3, 'height:127px;overflow:clip'],
+    ['is wider than the viewport', 'left:-24px;top:100px;display:block;width:calc(100vw + 80px);gap:0', 2, undefined, ''],
+    ['is reflected over the scroller', 'left:150px;top:100px;transform:rotate(-16deg) scaleX(-1)', 3, undefined, ''],
+    ['is projected in perspective', 'left:0;top:100px;transform:perspective(400px) rotateY(32deg);transform-origin:60% 30%', 3, undefined, ''],
+    ['has a transformed ancestor', 'left:30px;top:100px;transform:rotate(12deg);transform-origin:0 0', 3, undefined,
+      'transform:translate(30px,12px) skewX(15deg);transform-origin:0 0'],
+    ['has an ancestor with an inset clip path', 'left:0;top:100px', 2, 3, 'height:145px;clip-path:inset(0 0 18px)'],
+    ['has an ancestor with a slanted polygon clip', 'left:0;top:100px', 2, undefined,
+      'height:145px;clip-path:polygon(0 0,100% 0,100% 78%,0 94%)'],
+    ['has a transformed overflow clip', 'left:0;top:100px', 2, 3,
+      'height:127px;overflow:clip;transform:translate(70px,10px) rotate(13deg);transform-origin:0 0'],
+    ['has a concave ancestor clip', 'left:0;top:100px', 2, undefined,
+      'height:145px;clip-path:polygon(0 0,100% 0,100% 100%,60% 100%,60% 83%,40% 83%,40% 94%,0 83%)'],
+    ['has a rounded overflow clip', 'left:0;top:100px', 2, undefined,
+      'height:142px;overflow:clip;border-radius:0 0 80px 80px'],
+    ['has a local SVG ancestor clip', 'left:0;top:100px', 2, undefined, 'height:145px;clip-path:url(#marker-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs><clipPath id="marker-clip" clipPathUnits="objectBoundingBox">'
+        + '<polygon points="0,0 1,0 1,.82 0,.9"/></clipPath></defs></svg>'],
+    ['has an offset circular clip', 'left:0;top:100px', 2, undefined,
+      'height:145px;clip-path:circle(88px at 103px 71px)'],
+    ['has an offset elliptical clip', 'left:0;top:100px', 2, undefined,
+      'height:145px;clip-path:ellipse(104px 64px at 77px 70px)'],
+    ['fits only in the leading leg of a concave clip', 'left:0;top:100px', 2, undefined,
+      'width:300px;height:145px;clip-path:polygon(0 0,100% 0,100% 30%,55% 30%,55% 100%,0 100%)'],
+    ['fits inside the leading half of a local SVG clip', 'left:0;top:100px', 2, undefined, 'height:145px;clip-path:url(#leading-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs><clipPath id="leading-clip" clipPathUnits="objectBoundingBox">'
+        + '<rect width=".55" height=".92"/></clipPath></defs></svg>'],
+    ['is clipped by an absolute path outline', 'left:0;top:100px', 2, 3,
+      'height:145px;clip-path:path("M 0 0 H 300 V 128 L 0 120 Z")'],
+    ['is clipped by a rounded inset', 'left:0;top:100px', 2, undefined,
+      'height:145px;clip-path:inset(0 0 6px round 0 0 95px 65px)'],
+    ['has a perspective overflow clip', 'left:0;top:100px', 2, 3,
+      'height:127px;overflow:clip;transform:perspective(480px) rotateY(21deg);transform-origin:40% 35%'],
+    ['clips to the viewport during a color transition', 'left:0;top:calc(100vh - 36px);transition:color 160ms linear', 2, 3, ''],
+    ['clips to the viewport with a translate transition', 'left:0;top:calc(100vh - 36px);transition:translate 200ms linear', 2, 3, ''],
+    ['clips to the viewport with transitions on translate and transform',
+      'left:0;top:calc(100vh - 36px);transition:translate 200ms linear,transform 180ms ease', 2, 3, ''],
+    ['is centered in a vertical group taller than two viewports',
+      'left:0;top:calc(-100vh - 70px);height:calc(200vh + 80px);flex-flow:column wrap;justify-content:center', 3, 1, ''],
+    ['is centered across a group more than two viewports wide',
+      'left:calc(-100vw - 70px);top:100px;width:calc(200vw + 80px);justify-content:center', 3, 1, ''],
+    ['is oversized with trailing flex alignment', 'left:-90px;top:100px;width:calc(100vw + 80px);justify-content:flex-end',
+      2, undefined, ''],
+    ['is oversized and right aligned', 'left:-90px;top:100px;display:block;width:calc(100vw + 80px);direction:rtl', 2, undefined, ''],
+    ['is oversized in a vertical writing mode',
+      'left:30px;top:-18px;display:block;writing-mode:vertical-rl;width:auto;height:calc(100vh + 70px)', 2, undefined, ''],
+    ['rotates on an individual 3D axis', 'left:55px;top:100px;rotate:y 32deg;transform:perspective(400px);transform-origin:60% 30%',
+      3, undefined, ''],
+    ['uses fixed trailing insets with translate and transform transitions',
+      'position:fixed;left:auto;top:auto;right:-30px;bottom:-38px;transition:translate 200ms linear,transform 180ms ease',
+      2, 3, ''],
+    ['has a collapsed relative group with visible markers',
+      'position:relative;left:0;top:calc(100vh - 132px);transition:translate 200ms linear,transform 180ms ease',
+      2, 3, ''],
+    ['has a concave ancestor clip on an element with pointer events disabled', '', 2, undefined,
+      'height:145px;pointer-events:none;clip-path:polygon(0 0,100% 0,100% 30%,55% 30%,55% 100%,0 100%)',
+      '', 'pointer-events:auto'],
+    ['has an offset circle projected in perspective', '', 2, undefined,
+      'height:145px;clip-path:circle(88px at 103px 71px);transform:perspective(480px) rotateX(17deg);transform-origin:42% 30%'],
+    ['has a tall center-aligned group tilted across the viewport',
+      'height:calc(200vh + 80px);top:calc(-100vh - 70px);flex-flow:column wrap;justify-content:center;transform:rotate(5deg)',
+      3, undefined, ''],
+    ['has a tall group aligned to the trailing end',
+      'height:calc(200vh + 80px);top:calc(-200vh - 44px);flex-flow:column wrap;justify-content:flex-end', 3, undefined, ''],
+    ['centers narrow markers in a group three viewports wide',
+      'width:calc(300vw + 152px);left:calc(-150vw - 75px);justify-content:center', 3, undefined, '', '', 'width:36px'],
+    ['has a path clip extending beyond the ancestor border box', 'left:310px', 2, undefined,
+      'width:300px;height:145px;clip-path:path("M 306 0 H 480 V 145 H 306 Z")'],
+    ['uses both leading and trailing fixed insets', 'position:fixed;left:auto;right:-30px;top:calc(100vh - 37px);'
+      + 'transition:translate 200ms linear,transform 180ms ease', 2, undefined, ''],
+    ['has a collapsed relative group under rotation', 'position:relative;left:0;top:calc(100vh - 147px)',
+      2, undefined, 'transform:rotate(2deg);transform-origin:0 0'],
+    ['has a collapsed relative group with reversed wrapping', 'position:relative;left:0;top:calc(100vh - 90px);flex-wrap:wrap-reverse',
+      2, undefined, ''],
+    ['has a collapsed sticky group at an overflow clip', 'position:sticky;left:0;top:0', 2, undefined, 'height:136px;overflow:clip'],
+    ['has a non-targetable path clip with a narrow visible leg', '', 2, undefined,
+      'height:145px;pointer-events:none;clip-path:path("M 0 0 H 300 V 55 H 165 V 145 H 0 Z")', '', 'pointer-events:auto'],
+    ['has authored document pseudos before and after its contents', 'top:calc(100vh - 36px)', 2, 3, '',
+      '<style>html::before,html::after{content:"Page decoration";position:fixed;left:400px;top:340px}</style>'],
+    ['uses fixed insets while the document after pseudo is authored',
+      'position:fixed;left:auto;right:-30px;top:calc(100vh - 37px);transition:translate 200ms linear,transform 180ms ease',
+      2, undefined, '', '<style>html::after{content:"Page footer";position:fixed;left:400px;top:365px}</style>'],
+    ['has a rotated, non-targetable path clip', '', 2, undefined,
+      'height:145px;pointer-events:none;transform:rotate(4deg);transform-origin:0 0;'
+      + 'clip-path:path("M 0 0 H 300 V 55 H 165 V 145 H 0 Z")', '', 'pointer-events:auto'],
+    ['has a non-targetable concave percentage shape', '', 2, undefined,
+      'height:145px;pointer-events:none;'
+      + 'clip-path:shape(from 0% 0%,hline to 100%,vline to 30%,hline to 55%,vline to 100%,hline to 0%,close)',
+      '', 'pointer-events:auto'],
+    ['has authored document and body pseudos', 'top:calc(100vh - 36px)', 2, 3, '',
+      '<style>html::before,html::after,body::before,body::after'
+      + '{content:"Page decoration";position:fixed;left:400px;top:340px}</style>'],
+    ['has a non-targetable circle under perspective', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:circle(88px at 103px 71px);'
+      + 'transform:perspective(480px) rotateX(17deg);transform-origin:42% 30%', '', 'pointer-events:auto'],
+    ['has a non-targetable local SVG path clip', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs><clipPath id="route-clip">'
+      + '<path d="M 0 0 H 300 V 55 H 165 V 145 H 0 Z"/></clipPath></defs></svg>', 'pointer-events:auto'],
+    ['has an offset SVG path clip in object-bounding-box coordinates', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<clipPath id="route-clip" clipPathUnits="objectBoundingBox" transform="translate(.02 0)">'
+      + '<path d="M 0 0 H 1 V .38 H .55 V 1 H 0 Z"/></clipPath></defs></svg>', 'pointer-events:auto'],
+    ['uses a union of SVG rectangles with rounded corners', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs><clipPath id="route-clip">'
+      + '<rect width="300" height="56"/><rect width="165" height="145" rx="4" ry="7"/>'
+      + '</clipPath></defs></svg>', 'pointer-events:auto'],
+    ['uses a transformed SVG polygon clip', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<clipPath id="route-clip" transform="translate(2 2)">'
+      + '<polygon points="0,0 298,0 298,53 163,53 163,143 0,143"/></clipPath></defs></svg>', 'pointer-events:auto'],
+    ['uses a local referenced SVG path clip', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<path id="route-shape" d="M 0 0 H 300 V 55 H 165 V 145 H 0 Z"/>'
+      + '<clipPath id="route-clip"><use href="#route-shape" transform="translate(2 2)"/></clipPath></defs></svg>',
+      'pointer-events:auto'],
+    ['uses the intersection of two SVG clips', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<clipPath id="crop"><path d="M 0 0 H 300 V 55 H 165 V 145 H 0 Z"/></clipPath>'
+      + '<clipPath id="route-clip" clip-path="url(#crop)"><path d="M 0 0 H 300 V 145 H 0 Z"/></clipPath></defs></svg>',
+      'pointer-events:auto'],
+    ['uses an SVG clip beyond the ancestor border box', 'left:310px;top:100px', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs><clipPath id="route-clip">'
+      + '<path d="M 306 0 H 480 V 145 H 306 Z"/></clipPath></defs></svg>', 'pointer-events:auto'],
+    ['has a free later sibling when every ancestor pseudo is authored', 'top:calc(100vh - 36px)', 2, 3, '',
+      '<div></div><style>html::before,html::after,body::before,body::after,#gallery::before,#gallery::after'
+      + '{content:"Page decoration";position:fixed;left:400px;top:340px}</style>'],
+    ['uses referenced SVG rectangles with instance offsets', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<rect id="top-bar" width="300" height="56" rx="2"/><rect id="vertical-bar" width="165" height="145" rx="4"/>'
+      + '<clipPath id="route-clip"><use href="#top-bar" x="2" y="2"/><use href="#vertical-bar" x="2" y="2"/>'
+      + '</clipPath></defs></svg>', 'pointer-events:auto'],
+    ['uses a clip on a local SVG instance', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs><path id="instance-outline" d="M 0 0 H 300 V 145 H 0 Z"/>'
+      + '<clipPath id="instance-clip"><path d="M 0 0 H 300 V 55 H 165 V 145 H 0 Z"/></clipPath>'
+      + '<clipPath id="route-clip"><use href="#instance-outline" clip-path="url(#instance-clip)"/></clipPath></defs></svg>',
+      'pointer-events:auto'],
+    ['uses a CSS polygon clip on an SVG clip child', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs><clipPath id="route-clip">'
+      + '<path d="M 0 0 H 300 V 145 H 0 Z" '
+      + 'style="clip-path:polygon(0px 0px,300px 0px,300px 55px,165px 55px,165px 145px,0px 145px)"/>'
+      + '</clipPath></defs></svg>', 'pointer-events:auto'],
+    ...[
+      ['a CSS path', 'path(&quot;M 0 0 H 300 V 55 H 165 V 145 H 0 Z&quot;)'],
+      ['a CSS shape', 'shape(from 0px 0px,hline to 300px,vline to 55px,hline to 165px,vline to 145px,hline to 0px,close)'],
+      ['an offset CSS ellipse', 'ellipse(106px 66px at 110px 78px)'],
+    ].map(([name, clip]) => [
+      'uses ' + name + ' on an SVG clip child', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs><clipPath id="route-clip">'
+      + '<path d="M 0 0 H 300 V 145 H 0 Z" style="clip-path:' + clip + '"/>'
+      + '</clipPath></defs></svg>', 'pointer-events:auto',
+    ] as const),
+    ['uses a local clip attached to the source of an SVG instance', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<clipPath id="source-clip"><path d="M 0 0 H 300 V 55 H 165 V 145 H 0 Z"/></clipPath>'
+      + '<path id="outline" d="M 0 0 H 300 V 145 H 0 Z" clip-path="url(#source-clip)"/>'
+      + '<clipPath id="route-clip"><use href="#outline" transform="translate(2 2)"/></clipPath></defs></svg>',
+      'pointer-events:auto'],
+    ['uses a referenced SVG path with a different instance winding rule', '', 2, undefined,
+      'width:300px;height:145px;pointer-events:none;clip-path:url(#route-clip)',
+      '<svg width="0" height="0" style="position:absolute"><defs>'
+      + '<path id="route-outline" d="M 0 0 H 300 V 55 H 165 V 145 H 0 Z" clip-rule="nonzero"/>'
+      + '<clipPath id="route-clip"><use href="#route-outline" clip-rule="evenodd" transform="translate(2 2)"/>'
+      + '</clipPath></defs></svg>', 'pointer-events:auto'],
+    ['has a free sibling after a sibling with authored pseudos', 'top:calc(100vh - 36px)', 2, 3, '',
+      '<div id="authored-sibling"></div><div></div><style>'
+      + 'html::before,html::after,body::before,body::after,#gallery::before,#gallery::after,'
+      + '#authored-sibling::before,#authored-sibling::after'
+      + '{content:"Page decoration";position:fixed;left:400px;top:340px}</style>'],
+  ] as const)('ordinary: a wrapped column marker remains actionable when its group %s',
+    async (_name, style, column, hidden, container, definitions = '', marker: string = '') => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      await fixture.page.evaluate(async ({ placement, container, definitions, marker }) => {
+        document.body.innerHTML = '<style>#gallery{position:relative;width:320px;height:200px;' + container + '}'
+          + '#slides{width:300px;height:96px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+          + 'scrollbar-width:none;scroll-marker-group:after;scroll-snap-type:x mandatory}'
+          + '#slides article{height:96px;break-after:column}#slides::column{scroll-snap-align:start}'
+          + '#slides::scroll-marker-group{display:flex;flex-wrap:wrap;width:152px;gap:8px;position:absolute;' + placement + '}'
+          + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block;' + marker + '}'
+          + '</style><div id="gallery"><section id="slides"><article>First column</article>'
+          + '<article>Second column</article><article>Third column</article></section>' + definitions + '</div>';
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, { placement: style, container, definitions, marker });
+      const opening = await inspect({});
+      const html = htmlOf(opening);
+      if (hidden) expect(html).not.toContain('Scroll to column ' + hidden + '</button>');
+      const ref = new RegExp('<button type="button" ref="(e\\d+)">Scroll to column ' + column + '</button>').exec(html)?.[1];
+      expect(ref).toMatch(/^e\d+$/);
+      expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+      await expect.poll(() => fixture.page.locator('#slides').evaluate(node => [node.scrollLeft, scrollX, scrollY]))
+        .toEqual([(column - 1) * 300, 0, 0]);
+    }, 120_000);
+
+  it.each([
+    ['grid', 'display:grid;grid-template-columns:repeat(2,72px);grid-auto-rows:24px;width:152px', 'left:0;top:132px'],
+    ['nonwrapping flex', 'display:flex;flex-wrap:nowrap;width:232px', 'left:160px;top:100px'],
+    ['touching nonwrapping flex', 'display:flex;flex-wrap:nowrap;width:216px;gap:0', 'left:144px;top:100px'],
+  ])('ordinary: a %s scroll marker works through a narrow opening and stops working when covered',
+    async (_name, layout, coverPosition) => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      await fixture.page.evaluate(async ({ layout, coverPosition }) => {
+        document.body.innerHTML = '<style>'
+          + '#gallery{position:relative;width:320px;height:200px}'
+          + '#slides{width:300px;height:96px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+          + 'scrollbar-width:none;scroll-marker-group:after;scroll-snap-type:x mandatory}'
+          + '#slides article{height:96px;break-after:column}#slides::column{scroll-snap-align:start}'
+          + '#slides::scroll-marker-group{position:absolute;left:0;top:100px;gap:8px;' + layout + '}'
+          + '#slides::column::scroll-marker{content:"Page";display:block;width:72px;height:24px}'
+          + '#cover{position:absolute;z-index:1;width:72px;height:24px;' + coverPosition + ';'
+          + 'clip-path:path(evenodd,"M 0 0 H 72 V 24 H 0 Z M 57 5 H 61 V 9 H 57 Z")}'
+          + '</style><div id="gallery"><section id="slides"><article>First column</article>'
+          + '<article>Second column</article><article>Third column</article></section>'
+          + '<button id="cover">Cover</button></div><output></output>';
+        document.addEventListener('click', event =>
+          document.querySelector('output')!.append((event.target as Element).id + ' '));
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, { layout, coverPosition });
+      const opening = await inspect({});
+      const ref = /<button type="button" ref="(e\d+)">Scroll to column 3<\/button>/.exec(htmlOf(opening))?.[1];
+      expect(ref).toMatch(/^e\d+$/);
+      const slides = fixture.page.locator('#slides');
+      const cover = fixture.page.locator('#cover');
+      await cover.evaluate(button => button.style.clipPath = 'none');
+      const click = () => send('click', { page: opening.outputs!.page, ref });
+      expect(await click()).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
+      expect(await slides.evaluate(node => node.scrollLeft)).toBe(0);
+      expect(await fixture.page.locator('output').textContent()).toBe('');
+      const covered = await inspect({});
+      expect(htmlOf(covered)).not.toContain('Scroll to column 3</button>');
+      await cover.evaluate(button => button.style.removeProperty('clip-path'));
+      const reopened = await inspect({});
+      const newRef = /<button type="button" ref="(e\d+)">Scroll to column 3<\/button>/.exec(htmlOf(reopened))?.[1];
+      expect(newRef).toMatch(/^e\d+$/);
+      expect(await send('click', { page: reopened.outputs!.page, ref: newRef })).toMatchObject({ status: 'ok' });
+      await expect.poll(() => slides.evaluate(node => node.scrollLeft)).toBe(600);
+      expect(await fixture.page.locator('output').textContent()).toBe('slides ');
+    }, 120_000);
+
+  it.each([
+    ['all group properties can transition', 'all 30s linear'],
+    ['a later shorthand disables inset transitions', 'all 30s linear,inset 0s!important'],
+  ])('ordinary: inspecting wrapped column markers preserves the running transition when %s', async (_name, transitions) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async transitions => {
+      document.body.innerHTML = `<style>
+        #gallery { position:relative; width:320px; height:200px }
+        #slides { width:300px; height:96px; columns:1; column-gap:0; column-fill:auto; overflow-x:auto;
+          scrollbar-width:none; scroll-marker-group:after; scroll-snap-type:x mandatory }
+        #slides article { height:96px; break-after:column }
+        #slides::column { scroll-snap-align:start }
+        #slides::scroll-marker-group { display:flex; flex-wrap:wrap; width:152px; gap:8px; position:absolute;
+          left:0; top:calc(100vh - 36px); transition:${transitions} }
+        #slides.running::scroll-marker-group { opacity:.6 }
+        #slides::column::scroll-marker { content:"Page"; width:72px; height:24px; display:block }
+      </style><div id="gallery"><section id="slides"><article>First column</article><article>Second column</article>
+        <article>Third column</article></section></div>`;
+      const scroller = document.querySelector<HTMLElement>('#slides')!;
+      for (const type of ['transitionrun', 'transitioncancel']) {
+        scroller.addEventListener(type, event => {
+          if (!(event instanceof TransitionEvent) || event.pseudoElement !== '::scroll-marker-group') return;
+          scroller.dataset.transitions = (scroller.dataset.transitions ?? '') + event.type + ':' + event.propertyName + ',';
+        });
+      }
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, transitions);
+    const slides = fixture.page.locator('#slides');
+    const groupTransitions = () => slides.evaluate(scroller => scroller.getAnimations({ subtree: true }).flatMap(animation =>
+      animation instanceof CSSTransition && animation.effect instanceof KeyframeEffect
+        && animation.effect.pseudoElement === '::scroll-marker-group'
+        ? [{ property: animation.transitionProperty, start: animation.startTime, state: animation.playState }] : []));
+    const opening = await inspect({});
+    const html = htmlOf(opening);
+    expect(html).not.toContain('Scroll to column 3</button>');
+    const ref = /<button type="button" ref="(e\d+)">Scroll to column 2<\/button>/.exec(html)?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => slides.evaluate(scroller => scroller.scrollLeft)).toBe(300);
+    expect(await groupTransitions()).toEqual([]);
+    expect(await slides.getAttribute('data-transitions')).toBeNull();
+    await slides.evaluate(scroller => scroller.classList.add('running'));
+    await expect.poll(() => slides.getAttribute('data-transitions')).toBe('transitionrun:opacity,');
+    await expect.poll(groupTransitions).toEqual([{ property: 'opacity', start: expect.any(Number), state: 'running' }]);
+    const active = await groupTransitions();
+    const during = await inspect({});
+    const first = /<button type="button" ref="(e\d+)">Scroll to column 1<\/button>/.exec(htmlOf(during))?.[1];
+    expect(first).toMatch(/^e\d+$/);
+    expect(await send('click', { page: during.outputs!.page, ref: first })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => slides.evaluate(scroller => scroller.scrollLeft)).toBe(0);
+    expect(await groupTransitions()).toEqual(active);
+    expect(await slides.getAttribute('data-transitions')).toBe('transitionrun:opacity,');
+  }, 120_000);
+
+  it.each([
+    ['translation keeps the marker at the observed point', 'translate', 'running', 'unchanged', 0, 300, 'ok'],
+    ['a cover obscures the translating marker', 'translate', 'running', 'covered', 0, 0, 'error'],
+    ['reflow moves a different column under the translating marker point', 'translate', 'running', 'reflowed', 600, 600, 'error'],
+    ['translation finishes with the marker at the observed point', 'translate', 'finished', 'unchanged', 0, 300, 'ok'],
+    ['a cover obscures the marker after translation finishes', 'translate', 'finished', 'covered', 0, 0, 'error'],
+    ['reflow moves a different column under the point after translation finishes', 'translate', 'finished', 'reflowed', 600, 600, 'error'],
+    ['the transform transition advances', 'transform', 'advanced', 'unchanged', 0, 300, 'ok'],
+    ['the keyframe animation advances', 'keyframes', 'advanced', 'unchanged', 0, 300, 'ok'],
+    ['the top transition advances', 'top', 'advanced', 'unchanged', 0, 300, 'ok'],
+    ['the logical inset transition finishes', 'inset-block-start', 'finished', 'unchanged', 0, 300, 'ok'],
+    ['the motion path advances', 'offset-distance', 'advanced', 'unchanged', 0, 300, 'ok'],
+    ['a finished inset transition is followed by reflow', 'inset-block-start', 'finished', 'reflowed', 600, 600, 'error'],
+    ['a paused inset transition advances', 'top', 'advanced', 'unchanged', 0, 300, 'ok', true],
+    ['paused transform keyframes advance', 'transform-keyframes', 'advanced', 'unchanged', 0, 300, 'ok', true],
+    ['the transform origin moves', 'transform-origin', 'advanced', 'unchanged', 0, 300, 'ok'],
+    ['the column gap changes', 'column-gap', 'advanced', 'unchanged', 0, 300, 'ok'],
+    ['the group padding changes', 'padding-top', 'advanced', 'unchanged', 0, 300, 'ok'],
+    ['the gallery moves', 'gallery-translate', 'advanced', 'unchanged', 0, 300, 'ok'],
+    ['individual markers move', 'marker-translate', 'advanced', 'unchanged', 0, 300, 'ok'],
+    ['a grid group translates', 'translate', 'advanced', 'unchanged', 0, 300, 'ok', false, 'grid'],
+    ['a nonwrapping group moves vertically', 'top', 'advanced', 'unchanged', 0, 300, 'ok', false, 'nowrap'],
+    ['a nonwrapping group finishes translating', 'translate', 'finished', 'unchanged', 0, 300, 'ok', false, 'nowrap'],
+    ['a different grid marker replaces the original after translation', 'translate', 'finished', 'reflowed', 600, 600, 'error', false, 'grid'],
+    ['a paused inset finishes and reflow puts a different column under the point', 'top', 'finished', 'reflowed', 600, 600, 'error', true],
+  ] as const)('ordinary: a column scroll marker verifies the observed point when %s',
+    async (_name, motion, phase, change, startingScroll, finalScroll, status, paused = false, layout?) => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      await fixture.page.evaluate(async ({ motion, startingScroll, layout }) => {
+        const [initial, moved] = {
+          translate: ['', 'translate:0 9px'],
+          transform: ['', 'transform:translateY(9px)'],
+          keyframes: ['', 'animation:drift 60s linear'],
+          top: ['', layout ? 'top:109px' : 'top:calc(100vh - 27px)'],
+          'inset-block-start': ['top:auto;inset-block-start:calc(100vh - 36px)', 'inset-block-start:calc(100vh - 27px)'],
+          'offset-distance': ['offset-path:path("M 0 0 V 9");offset-anchor:0 0;offset-rotate:0deg', 'offset-distance:9px'],
+          'transform-keyframes': ['', 'animation:transform-drift 60s linear'],
+          'transform-origin': ['transform:rotate(6deg);transform-origin:0 0', 'transform-origin:40px 0'],
+          'column-gap': ['width:164px', 'column-gap:16px'],
+          'padding-top': ['', 'padding-top:12px'],
+          'gallery-translate': ['', ''],
+          'marker-translate': ['', ''],
+        }[motion];
+        const reflowTransition = motion === 'inset-block-start' ? 'top' : 'translate';
+        const placement = layout === 'grid'
+          ? 'display:grid;grid-template-columns:repeat(2,72px);grid-auto-rows:24px;width:152px;top:100px'
+          : layout === 'nowrap' ? 'display:flex;flex-wrap:nowrap;width:232px;top:100px'
+            : 'display:flex;flex-wrap:wrap;width:152px;top:calc(100vh - 36px)';
+        document.body.innerHTML = '<style>'
+          + '#gallery{position:relative;width:320px;height:200px}'
+          + '#slides{width:300px;height:96px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+          + 'scrollbar-width:none;scroll-marker-group:after;scroll-snap-type:x mandatory}'
+          + '#slides article{height:96px;break-after:column}#slides::column{scroll-snap-align:start}'
+          + '#slides::scroll-marker-group{gap:8px;position:absolute;left:0;transition:all 60s linear;'
+          + placement + ';' + initial + '}'
+          + '@keyframes drift{from{translate:0 0}to{translate:0 9px}}'
+          + '@keyframes transform-drift{from{transform:translateY(0)}to{transform:translateY(9px)}}'
+          + 'body.moving #slides::scroll-marker-group{' + moved + '}'
+          + 'body.reflowed #slides::scroll-marker-group{left:80px;transition-property:' + reflowTransition + '}'
+          + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block}'
+          + (motion === 'gallery-translate'
+            ? '#gallery{transition:translate 60s linear}body.moving #gallery{translate:0 9px}' : '')
+          + (motion === 'marker-translate' ? '#slides::column::scroll-marker{transition:translate 60s linear}'
+            + 'body.moving #slides::column::scroll-marker{translate:0 9px}' : '')
+          + '#cover{display:none;position:fixed;left:86px;top:' + (layout ? 100 : 688) + 'px;width:78px;height:32px;z-index:1}'
+          + 'body.covered #cover{display:block}'
+          + '</style><div id="gallery"><section id="slides"><article>First column</article>'
+          + '<article>Second column</article><article>Third column</article></section>'
+          + '<button id="cover" type="button">Cover</button></div><output></output>';
+        const slides = document.querySelector<HTMLElement>('#slides')!;
+        slides.scrollLeft = startingScroll;
+        const log = document.querySelector('output')!;
+        document.addEventListener('click', event => log.append((event.target as Element).id + ' '));
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        document.body.classList.add('moving');
+      }, { motion, startingScroll, layout });
+      const slides = fixture.page.locator('#slides');
+      const gallery = fixture.page.locator('#gallery');
+      const groupMotion = () => gallery.evaluate(node => node.getAnimations({ subtree: true }).map(animation =>
+        ({ start: animation.startTime, state: animation.playState })));
+      const running = Array.from({ length: motion === 'marker-translate' ? 3 : 1 },
+        () => ({ start: expect.any(Number), state: 'running' }));
+      await expect.poll(groupMotion).toEqual(running);
+      if (paused) {
+        await slides.evaluate(async scroller => {
+          const animations = scroller.getAnimations({ subtree: true }).filter(animation =>
+            animation.effect instanceof KeyframeEffect && animation.effect.target === scroller
+            && animation.effect.pseudoElement === '::scroll-marker-group');
+          for (const animation of animations) {
+            animation.pause();
+            animation.currentTime = 0;
+          }
+          await Promise.all(animations.map(animation => animation.ready));
+        });
+        await expect.poll(groupMotion).toEqual([{ start: null, state: 'paused' }]);
+      }
+      const initialMotion = await groupMotion();
+      const opening = await inspect({});
+      const ref = /<button type="button" ref="(e\d+)">Scroll to column 2<\/button>/.exec(htmlOf(opening))?.[1];
+      expect(ref).toMatch(/^e\d+$/);
+      expect(await groupMotion()).toEqual(initialMotion);
+      if (phase !== 'running') {
+        await gallery.evaluate((node, phase) => {
+          for (const animation of node.getAnimations({ subtree: true })) {
+            if (phase === 'finished') animation.finish();
+            else animation.currentTime = 12_000;
+          }
+        }, phase);
+      }
+      if (phase === 'finished') await expect.poll(groupMotion).toEqual([]);
+      else await expect.poll(groupMotion).toEqual(paused ? [{ start: null, state: 'paused' }] : running);
+      if (change !== 'unchanged') await fixture.page.evaluate(change => document.body.classList.add(change), change);
+      const atClick = await groupMotion();
+      expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject(
+        status === 'ok' ? { status } : { status, error: { code: 'selector_not_found' } });
+      await expect.poll(() => slides.evaluate(node => node.scrollLeft)).toBe(finalScroll);
+      expect(await fixture.page.locator('output').textContent()).toBe(status === 'ok' ? 'slides ' : '');
+      expect(await groupMotion()).toEqual(atClick);
+    }, 120_000);
+
+  it('ordinary: a wrapped column marker rejects the observed point after its SVG clip changes', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<style>'
+        + '#gallery{position:relative;width:300px;height:145px;pointer-events:none;clip-path:url(#open)}'
+        + '#gallery.closed{clip-path:url(#closed)}'
+        + '#slides{width:300px;height:96px;columns:1;column-gap:0;column-fill:auto;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-marker-group:after;scroll-snap-type:x mandatory}'
+        + '#slides article{height:96px;break-after:column}#slides::column{scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{display:flex;flex-wrap:wrap;width:152px;gap:8px;position:absolute;left:0;top:100px}'
+        + '#slides::column::scroll-marker{content:"Page";width:72px;height:24px;display:block;pointer-events:auto}'
+        + '</style><div id="gallery"><section id="slides"><article>First column</article>'
+        + '<article>Second column</article><article>Third column</article></section>'
+        + '<svg width="0" height="0" style="position:absolute"><defs>'
+        + '<clipPath id="open"><rect width="300" height="56"/><rect width="165" height="145" rx="4"/></clipPath>'
+        + '<clipPath id="closed"><rect width="75" height="145"/></clipPath></defs></svg></div><output></output>';
+      document.addEventListener('click', () => document.querySelector('output')!.append('click'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Scroll to column 2<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    await fixture.page.locator('#gallery').evaluate(node => node.classList.add('closed'));
+    const click = await send('click', { page: opening.outputs!.page, ref });
+    expect(click).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
+    expect(await fixture.page.locator('#slides').evaluate(node => node.scrollLeft)).toBe(0);
+    expect(await fixture.page.locator('output').textContent()).toBe('');
+  }, 120_000);
+
+  it.each([
+    ['parent applies perspective', 'body{perspective:600px;perspective-origin:35% 30%}',
+      'transform:rotateY(32deg) rotateX(12deg);transform-origin:45% 20%'],
+    ['wrapper moves along a CSS path', '',
+      'offset-path:path("M 40 25 L 250 95");offset-distance:30%;offset-rotate:auto'],
+    ['wrapper preserves 3D under perspective', 'body{perspective:600px;perspective-origin:35% 30%}',
+      'transform-style:preserve-3d;transform:rotateY(32deg) rotateX(12deg);transform-origin:45% 20%'],
+    ['perspective parent is translated', 'body{perspective:600px;perspective-origin:35% 30%;transform:translate(18px,5px)}',
+      'transform:rotateY(32deg) rotateX(12deg);transform-origin:45% 20%'],
+    ['wrapper follows a reference-box path', '', 'offset-path:border-box;offset-distance:3%;offset-rotate:auto'],
+    ['wrapper establishes perspective for planar markers', '', 'perspective:600px;perspective-origin:30% 45%'],
+    ['wrapper combines individual translation with a 3D transform', 'body{perspective:660px;perspective-origin:46% 35%}',
+      'translate:23px 17px;transform:rotateY(26deg)'],
+    ['wrapper shares a preserved 3D context with its child',
+      'body{perspective:650px;perspective-origin:40% 35%}#wrapper{anchor-scope:all;transform:rotateX(13deg)}',
+      'transform-style:preserve-3d;transform:rotateY(21deg)'],
+    ['wrapper combines a reference-box path with rotation', 'body{height:350px;width:950px;padding:28px;border:6px solid}',
+      'offset-path:border-box;offset-distance:13%;offset-rotate:auto;transform:rotate(17deg)'],
+    ['wrapper flattens its child through opacity',
+      'body{perspective:650px;perspective-origin:40% 35%}#wrapper{anchor-scope:all;transform:rotateX(13deg)}',
+      'opacity:.9;transform-style:preserve-3d;transform:rotateY(21deg)'],
+    ['wrapper projects through a display contents ancestor',
+      'body{perspective:650px;perspective-origin:40% 35%}#wrapper{anchor-scope:all;transform:rotateX(13deg)}',
+      'transform-style:preserve-3d;transform:rotateY(21deg)', true],
+    ['wrapper translates in depth', 'body{perspective:660px;perspective-origin:46% 35%}',
+      'translate:23px 17px 46px;transform:rotateY(26deg)'],
+    ['wrapper rotates on an individual 3D axis', 'body{perspective:660px;perspective-origin:46% 35%}', 'rotate:y 26deg'],
+    ['wrapper translates along a reference-box path', 'body{height:350px;width:950px;padding:28px;border:6px solid}',
+      'offset-path:border-box;offset-distance:13%;offset-rotate:auto;translate:24px 17px'],
+    ['wrapper has independent rotation on a reference-box path', 'body{height:350px;width:950px;padding:28px;border:6px solid}',
+      'offset-path:border-box;offset-distance:13%;offset-rotate:auto;rotate:17deg'],
+    ['wrapper rotates out of plane on a reference-box path', 'body{height:350px;width:950px;padding:28px;border:6px solid}',
+      'offset-path:border-box;offset-distance:13%;offset-rotate:auto;rotate:y 18deg'],
+    ['motion reference box differs from the CSSOM offset parent', 'body{height:350px;width:950px;padding:21px;border:5px solid}'
+      + '#wrapper{anchor-scope:all;offset-path:border-box;offset-distance:20%;offset-rotate:auto;rotate:13deg}',
+      'position:static;border:0;padding:0;anchor-scope:none'],
+  ] as const)('ordinary: scoped scroll markers remain actionable when the %s', async (_name, bodyStyle, placement, contents: boolean = false) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(({ bodyStyle, placement, contents }) => {
+      document.body.innerHTML = '<style>' + bodyStyle
+        + '#rack{position:relative;width:730px;height:210px;anchor-scope:all;border:3px solid;padding:7px;' + placement + '}'
+        + '#wrapper{position:relative;width:300px;height:145px}#slides{display:flex;width:300px;height:96px;overflow-x:auto;'
+        + 'scrollbar-width:none;scroll-marker-group:after;scroll-snap-type:x mandatory}'
+        + '#slides article{flex:0 0 300px;scroll-snap-align:start}'
+        + '#slides::scroll-marker-group{position:fixed;left:430px;top:165px;display:flex;gap:8px}'
+        + '#slides article::scroll-marker{content:attr(data-name);display:block;width:72px;height:24px}'
+        + '</style><main id="rack">' + (contents ? '<div style="display:contents">' : '')
+        + '<div id="wrapper"><section id="slides"><article data-name="First">First panel</article>'
+        + '<article data-name="Second">Second panel</article><article data-name="Third">Third panel</article>'
+        + '</section></div>' + (contents ? '</div>' : '') + '</main>';
+    }, { bodyStyle, placement, contents });
+    const opening = await inspect({});
+    const ref = /<button type="button" ref="(e\d+)">Scroll to Third<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page: opening.outputs!.page, ref })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => fixture.page.locator('#slides').evaluate(node => [node.scrollLeft, scrollX, scrollY])).toEqual([600, 0, 0]);
+  }, 120_000);
+
+  it('ordinary: a drag within a text field selects the live range and honors cancellation', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="draft" value="TR-819 ready" style="box-sizing:border-box;width:280px;height:36px;'
+        + 'padding:0 8px;border:2px solid;font:20px monospace"><output id="edits"></output>';
+      const field = document.querySelector<HTMLInputElement>('#draft')!;
+      field.focus();
+      field.setSelectionRange(0, 0);
+      field.addEventListener('mousedown', event => event.preventDefault(), { once: true });
+      field.addEventListener('input', () => document.querySelector('#edits')!.append('edit'));
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'draft')!;
+    expect(ref).toEqual(expect.stringMatching(/^e\d+$/));
+    const from = { x: 12, y: 18 }, to = { x: 82, y: 18 };
+    const drag = (start: typeof from, end: typeof to) =>
+      send('drag', { page, ref, point: start, drop: { ref, point: end } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const draft = fixture.page.locator('#draft');
+    const range = () => draft.evaluate((field: HTMLInputElement) => [field.selectionStart, field.selectionEnd, field.selectionDirection]);
+    expect(await drag(from, to)).toMatchObject({ status: 'error' });
+    expect((await range()).slice(0, 2)).toEqual([0, 0]);
+    const selected = await drag(from, to);
+    expect(selected, JSON.stringify(selected.error)).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await range()).toEqual([0, 6, 'forward']);
+    expect(await drag(to, from)).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await range()).toEqual([0, 6, 'backward']);
+    expect(await draft.inputValue()).toBe('TR-819 ready');
+    expect(await fixture.page.locator('#edits').textContent()).toBe('');
+  }, 120_000);
+
+  it('ordinary: a rich editor can veto selectstart before a point drag changes its range', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const points = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="note" contenteditable="true" style="font:20px/32px monospace">Dock <strong>west</strong> now.</div>'
+        + '<output></output>';
+      const note = document.querySelector<HTMLElement>('#note')!, log = document.querySelector('output')!;
+      const selection = document.getSelection()!, first = note.firstChild!, last = note.lastChild!;
+      note.focus();
+      selection.collapse(first, 2);
+      note.addEventListener('selectstart', event => {
+        log.value += `offered:${event.cancelable}:${selection.anchorOffset}|`;
+      });
+      note.addEventListener('selectstart', event => event.preventDefault(), { once: true });
+      note.addEventListener('pointerup', () => { log.value += `up:${selection.toString()}|`; });
+      note.addEventListener('input', () => { log.value += 'edit|'; });
+      const box = note.getBoundingClientRect(), range = document.createRange();
+      const at = (node: Node, offset: number) => {
+        range.setStart(node, offset);
+        range.collapse(true);
+        const rect = range.getBoundingClientRect();
+        return { x: rect.left - box.left + 0.1, y: rect.top - box.top + rect.height / 2 };
+      };
+      return { from: at(first, 0), to: at(last, 4) };
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = (shift = false) => send('drag', { page, selector: '#note', point: points.from,
+      ...(shift ? { drag_modifiers: ['Shift'] } : {}),
+      drop: { selector: '#note', point: points.to } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const log = fixture.page.locator('output');
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await fixture.page.evaluate(() => getSelection()!.anchorOffset)).toBe(2);
+    expect(await log.textContent()).toBe('offered:true:2|up:|');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await log.textContent()).toBe('offered:true:2|up:|offered:true:2|up:Dock west now|');
+    await fixture.page.locator('#note').evaluate(node => getSelection()!.collapse(node.firstChild!, 2));
+    expect(await drag(true)).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await fixture.page.evaluate(() => [getSelection()!.anchorOffset, getSelection()!.toString()])).toEqual([2, 'ck west now']);
+    expect(await fixture.page.locator('#note').innerHTML()).toBe('Dock <strong>west</strong> now.');
+  }, 120_000);
+
+  it('ordinary: a point drag moves selected text within a textarea with one Undo and Redo', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<textarea id="note" maxlength="15" style="box-sizing:border-box;width:380px;height:80px;'
+        + 'font:20px/32px monospace;border:2px solid;padding:8px">Dock: east west</textarea><output></output>';
+      const note = document.querySelector<HTMLTextAreaElement>('#note')!, log = document.querySelector('output')!;
+      note.focus();
+      note.setSelectionRange(5, 10);
+      note.addEventListener('beforeinput', event => {
+        if (note.hasAttribute('data-veto') && event.inputType === 'insertFromDrop') event.preventDefault();
+      });
+      note.addEventListener('input', event => { log.value += `${(event as InputEvent).inputType}:${note.value}|`; });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#note', point: { x: 106, y: 22 },
+      drop: { selector: '#note', point: { x: 191, y: 22 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const note = fixture.page.locator('#note'), log = fixture.page.locator('output');
+    const state = () => note.evaluate((field: HTMLTextAreaElement) => [field.value, field.selectionStart, field.selectionEnd]);
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await state()).toEqual(['Dock: west east', 10, 15]);
+    expect(await log.textContent()).toBe('deleteByDrag:Dock: west|insertFromDrop:Dock: west east|');
+    const modifier = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Meta' : 'Control');
+    const press = (key: string) => send('press', { page, selector: '#note', key });
+    expect(await press(`${modifier}+z`)).toMatchObject({ status: 'ok' });
+    expect(await note.inputValue()).toBe('Dock: east west');
+    expect(await press(`${modifier}+Shift+z`)).toMatchObject({ status: 'ok' });
+    expect(await note.inputValue()).toBe('Dock: west east');
+    expect(await log.textContent()).toBe('deleteByDrag:Dock: west|insertFromDrop:Dock: west east|'
+      + 'historyUndo:Dock: east west|historyRedo:Dock: west east|');
+    expect(await press(`${modifier}+z`)).toMatchObject({ status: 'ok' });
+    await note.evaluate((field: HTMLTextAreaElement) => {
+      field.setSelectionRange(5, 10);
+      field.setAttribute('data-veto', '');
+    });
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+    expect(await state()).toEqual(['Dock: east west', 5, 10]);
+  }, 120_000);
+
+  it('ordinary: Control-drag copies text from the live selection within one textarea', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<textarea id="draft" style="box-sizing:border-box;width:380px;height:80px;'
+        + 'font:20px/32px monospace;border:2px solid;padding:8px">Slot: north west</textarea><output></output>';
+      const draft = document.querySelector<HTMLTextAreaElement>('#draft')!, log = document.querySelector('output')!;
+      draft.focus();
+      draft.setSelectionRange(11, 16);
+      draft.addEventListener('pointerdown', () => { log.value += 'press|'; });
+      draft.addEventListener('input', event => { log.value += (event as InputEvent).inputType + '|'; });
+      draft.addEventListener('dragend', event => { log.value += (event as DragEvent).dataTransfer!.dropEffect + '|'; });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = (x: number) => send('drag', { page, selector: '#draft', point: { x, y: 22 }, drag_modifiers: ['Control'],
+      drop: { selector: '#draft', point: { x: 70, y: 22 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const draft = fixture.page.locator('#draft'), log = fixture.page.locator('output');
+    expect(await drag(30)).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await draft.evaluate((field: HTMLTextAreaElement) => [field.value, field.selectionStart, field.selectionEnd]))
+      .toEqual(['Slot: north west', 11, 16]);
+    expect(await log.textContent()).toBe('');
+    expect(await drag(178)).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await draft.inputValue()).toBe('Slot: west north west');
+    expect(await log.textContent()).toBe('press|insertFromDrop|copy|');
+    const undo = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Meta+z' : 'Control+z');
+    expect(await send('press', { page, selector: '#draft', key: undo })).toMatchObject({ status: 'ok' });
+    expect(await draft.inputValue()).toBe('Slot: north west');
   }, 120_000);
 
   it('ordinary: a plain-text drop uses the native editor and preserves cancellation and undo', async () => {
@@ -1132,6 +4695,435 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const key = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Meta+z' : 'Control+z');
     expect(await send('press', { page, selector: '#draft', key })).toMatchObject({ status: 'ok' });
     expect(await draft.inputValue()).toBe('Prior');
+  }, 120_000);
+
+  it('positioned pointer gestures use native scrollbar tracks and thumbs', async () => {
+    const visible = await createReviewedBrowserFixture('about:blank', { visibleScrollbars: true });
+    const mount = () => visible.page.evaluate(() => {
+      document.body.innerHTML = '<style>.pane{box-sizing:border-box;overflow:auto;width:300px;height:180px;border:2px solid}'
+        + '.pane::-webkit-scrollbar{width:16px;height:16px}.pane::-webkit-scrollbar-thumb{background:#345}'
+        + '#vertical>div{height:1056px}#horizontal>div{width:1200px}</style><button id="prior">Prior</button>'
+        + '<div id="vertical" class="pane" tabindex="0"><div>Queue</div></div>'
+        + '<div id="horizontal" class="pane" tabindex="0"><div>Timeline</div></div><output></output>';
+      const out = document.querySelector('output')!;
+      for (const id of ['vertical', 'horizontal']) {
+        const pane = document.getElementById(id)!;
+        let held = false;
+        pane.addEventListener('pointerdown', () => { held = true; });
+        pane.addEventListener('pointerup', () => { held = false; });
+        pane.addEventListener('click', () => { out.value += 'click '; });
+        pane.addEventListener('scroll', () => {
+          if (pane.scrollLeft > 0 && pane.scrollLeft < 600 && held && !out.value.includes('held ')) out.value += 'held ';
+        });
+        pane.addEventListener('scrollend', () => { out.value += `${id}:${pane.scrollTop},${pane.scrollLeft} `; });
+      }
+      document.getElementById('prior')!.focus();
+    });
+    try {
+      const reviewed = await open('reviewed', '/keys', target, visible);
+      await mount();
+      const handle = String((await reviewed.inspect({})).outputs!.page);
+      const click = await reviewed.send('click', { page: handle, selector: '#vertical', click_point: { x: 290, y: 140 } });
+      expect(click).toMatchObject({ status: 'ok' });
+      expect(await visible.page.locator('output').textContent()).toBe('vertical:154,0 ');
+      expect(await visible.page.evaluate(() => document.activeElement?.id)).toBe('vertical');
+
+      await mount();
+      const box = (await visible.page.locator('#vertical').boundingBox())!;
+      await visible.page.keyboard.down('Shift');
+      try { await visible.page.mouse.click(box.x + 290, box.y + 140); }
+      finally { await visible.page.keyboard.up('Shift'); }
+      const output = visible.page.locator('output');
+      // A native track click scrolls with its own animation: wait as the native offsets do below (5 s), not
+      // the poll's default second, which a loaded machine missed (26.12.14's step 5, while a VM ran).
+      await expect.poll(() => output.textContent(), { timeout: 5_000 }).toMatch(/^vertical:\d+,0 $/);
+      const native = await output.textContent();
+      await mount();
+      expect(await reviewed.send('click', { page: handle, selector: '#vertical', click_point: { x: 290, y: 140 },
+        click_modifiers: ['Shift'] })).toMatchObject({ status: 'ok' });
+      expect(await output.textContent()).toBe(native);
+
+      const ordinary = await open('ordinary', '/keys', target, visible);
+      await mount();
+      const page = String((await ordinary.inspect({})).outputs!.page);
+      const drag = await ordinary.send('drag', { page, selector: '#horizontal', point: { x: 36, y: 170 },
+        drop: { selector: '#horizontal', point: { x: 184, y: 170 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+      expect(drag).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+      expect(await visible.page.locator('output').textContent()).toBe('held horizontal:0,600 ');
+      expect(await visible.page.evaluate(() => document.activeElement?.id)).toBe('horizontal');
+    } finally {
+      await visible.close();
+    }
+  }, 120_000);
+
+  it('ordinary: Tab follows native visual reading flow when flex lines are reversed', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<style>#cards{display:flex;width:240px;gap:10px;reading-flow:flex-visual}'
+        + '#cards button{flex:0 0 100px;height:36px}</style><button id="begin">Begin</button>'
+        + '<div id="cards"><button id="one">One</button><button id="two">Two</button>'
+        + '<button id="three">Three</button><button id="four">Four</button></div>';
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const begin = fixture.page.locator('#begin');
+    const focused = () => fixture.page.evaluate(() => document.activeElement?.id);
+    for (const flow of ['row wrap-reverse', 'row-reverse wrap', 'row-reverse wrap-reverse']) {
+      await fixture.page.locator('#cards').evaluate((element, value) => { element.style.flexFlow = value; }, flow);
+      await begin.focus();
+      await fixture.page.keyboard.press('Tab');
+      const native = await focused();
+      expect(native).toBe(flow === 'row wrap-reverse' ? 'three' : flow === 'row-reverse wrap' ? 'two' : 'four');
+      await begin.focus();
+      expect(await send('press', { page, selector: '#begin', key: 'Tab' })).toMatchObject({ status: 'ok' });
+      expect(await focused()).toBe(native);
+    }
+  }, 120_000);
+
+  it('ordinary: Tab continues from a focus stop that is removed or disabled during keydown', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const mount = (disable: boolean) => fixture.page.evaluate(disable => {
+      document.body.innerHTML = '<button id="begin">Begin</button><button id="prior">Prior</button>'
+        + '<button id="temporary">Temporary</button><button id="next">Next</button><output></output>';
+      const origin = document.querySelector<HTMLButtonElement>('#temporary')!, out = document.querySelector('output')!;
+      origin.addEventListener('keydown', event => {
+        if (event.key !== 'Tab') return;
+        if (disable) origin.disabled = true;
+        else origin.remove();
+      });
+      document.addEventListener('keyup', event => {
+        out.value = (event.target as HTMLElement).id;
+      }, { once: true });
+      origin.focus();
+    }, disable);
+    for (const disable of [false, true]) {
+      for (const [key, expected] of [['Tab', 'next'], ['Shift+Tab', 'prior']]) {
+        await mount(disable);
+        const page = String((await inspect({})).outputs!.page);
+        expect(await send('press', { page, selector: '#temporary', key })).toMatchObject({ status: 'ok' });
+        expect(await fixture.page.evaluate(() => document.activeElement?.id)).toBe(expected);
+        expect(await fixture.page.locator('output').textContent()).toBe(expected);
+        if (disable) expect(await fixture.page.locator('#temporary').isDisabled()).toBe(true);
+        else expect(await fixture.page.locator('#temporary').count()).toBe(0);
+      }
+    }
+  }, 120_000);
+
+  it('ordinary: a native resize grip honors cancellation and preserves the field selection', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<textarea id="note" style="box-sizing:border-box;width:280px;height:120px;'
+        + 'min-height:60px;border:2px solid;resize:vertical">Keep tide notes</textarea>';
+      const note = document.querySelector<HTMLTextAreaElement>('#note')!;
+      const seen = document.createElement('output');
+      document.body.append(seen);
+      let held = false;
+      note.addEventListener('pointerdown', () => { held = true; });
+      note.addEventListener('pointerup', () => { held = false; });
+      new ResizeObserver(() => {
+        if (held) seen.value += `${note.offsetHeight} `;
+      }).observe(note);
+      note.focus({ preventScroll: true });
+      note.setSelectionRange(3, 3);
+      note.addEventListener('mousedown', event => event.preventDefault(), { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const note = fixture.page.locator('#note');
+    const layout = () => note.evaluate((field: HTMLTextAreaElement) =>
+      [field.offsetWidth, field.offsetHeight, field.selectionStart, field.selectionEnd, field.value]);
+    const drag = () => send('drag', { page, selector: '#note', point: { x: 276, y: 116 },
+      drop: { selector: '#note', point: { x: 276, y: 72 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await layout()).toEqual([280, 120, 3, 3, 'Keep tide notes']);
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { resized: true } });
+    expect(await layout()).toEqual([280, 76, 3, 3, 'Keep tide notes']);
+    const heldSizes = ((await fixture.page.locator('output').textContent()) ?? '').trim().split(' ').map(Number);
+    expect(heldSizes.some(height => height > 76 && height < 120)).toBe(true);
+    expect(heldSizes.at(-1)).toBe(76);
+  }, 120_000);
+
+  it('ordinary: a rejected rich-text move preserves the original nodes and undo history', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      const style = 'display:block;width:280px;height:44px;padding:0 8px;border:2px solid;font:20px/32px monospace';
+      document.body.innerHTML = '<div id="origin" contenteditable style="' + style + ';white-space:pre">'
+        + 'Ref <b>RK-</b>231 available</div><textarea id="destination" style="margin-top:30px;' + style + '">To </textarea>';
+      const origin = document.querySelector<HTMLElement>('#origin')!;
+      const bold = origin.querySelector('b')!;
+      // The listener must survive rollback along with the markup.
+      bold.addEventListener('click', () => { origin.dataset.restoredNode = 'true'; });
+      origin.focus({ preventScroll: true });
+      getSelection()!.collapse(origin.lastChild!, origin.lastChild!.textContent!.length);
+      document.execCommand('insertText', false, '!');
+      getSelection()!.setBaseAndExtent(bold.firstChild!, 0, bold.nextSibling!, 3);
+      document.querySelector('#destination')!.addEventListener('beforeinput', event => event.preventDefault(), { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const origin = fixture.page.locator('#origin');
+    const destination = fixture.page.locator('#destination');
+    const result = await send('drag', { page, selector: '#origin', drop: { selector: '#destination' } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(result).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+    expect(await origin.innerHTML()).toBe('Ref <b>RK-</b>231 available!');
+    expect(await destination.inputValue()).toBe('To ');
+    await origin.locator('b').evaluate(node => (node as HTMLElement).click());
+    expect(await origin.getAttribute('data-restored-node')).toBe('true');
+    await origin.evaluate(node => {
+      node.focus({ preventScroll: true });
+      document.execCommand('undo');
+    });
+    expect(await origin.innerHTML()).toBe('Ref <b>RK-</b>231 available');
+  }, 120_000);
+
+  it('ordinary: a point drag between distinct controls names the canvas and honors its endpoints', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="source" draggable="true" style="width:160px;height:44px">Dock label</div>'
+        + '<canvas id="board" width="280" height="120" aria-label="Dock grid" style="display:block;margin-top:24px"></canvas>'
+        + '<output></output>';
+      const source = document.querySelector('#source')!;
+      const board = document.querySelector('#board')!;
+      const output = document.querySelector('output')!;
+      source.addEventListener('pointerdown', event => {
+        const pointer = event as PointerEvent, rect = source.getBoundingClientRect();
+        output.value += 'start ' + [Math.round(pointer.clientX - rect.left), Math.round(pointer.clientY - rect.top)].join(',') + ' ';
+      });
+      source.addEventListener('dragstart', event => (event as DragEvent).dataTransfer!.setData('text/plain', 'DK-38'));
+      board.addEventListener('dragover', event => event.preventDefault());
+      board.addEventListener('drop', event => {
+        const drop = event as DragEvent, rect = board.getBoundingClientRect();
+        event.preventDefault();
+        output.value += 'drop ' + [Math.round(drop.clientX - rect.left), Math.round(drop.clientY - rect.top)].join(',')
+          + ' ' + drop.dataTransfer!.getData('text/plain');
+      });
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const outline = outlinePage(htmlOf(opening));
+    const ref = outline.controls.find(control => control.field === 'id:source')?.ref;
+    const dropRef = outline.controls.find(control => control.field === 'id:board')?.ref;
+    expect(ref).toMatch(/^e\d+$/);
+    expect(dropRef).toMatch(/^e\d+$/);
+    expect(outline.shown.some(line => line.includes('Dock grid') && line.includes(dropRef!))).toBe(true);
+    const drag = (x: number) => send('drag', {
+      page, ref, point: { x: 30, y: 15 }, drop: { ref: dropRef, point: { x, y: 83 } },
+    }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const trace = () => fixture.page.locator('output').textContent();
+    expect(await drag(281)).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await trace()).toBe('');
+    const applied = await drag(212);
+    expect(applied, (applied.error?.message ?? '') + ' Browser events ' + await trace()).toMatchObject({
+      status: 'ok', outputs: { dropped: true },
+    });
+    expect(await trace()).toBe('start 30,15 drop 212,83 DK-38');
+  }, 120_000);
+
+  it('ordinary: a read-only selection negotiates a copy into an editable field', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      const style = 'display:block;width:320px;height:44px;padding:0 8px;border:2px solid;font:20px/32px monospace';
+      document.body.innerHTML = '<input id="origin" readonly value="Permit RT-26 ready" style="' + style + '">'
+        + '<textarea id="destination" style="margin-top:24px;' + style + '">Review </textarea><output></output>';
+      const origin = document.querySelector<HTMLInputElement>('#origin')!;
+      const destination = document.querySelector('textarea')!;
+      const output = document.querySelector('output')!;
+      origin.focus();
+      origin.setSelectionRange(7, 12);
+      origin.addEventListener('dragstart', event => { event.dataTransfer!.effectAllowed = 'move'; }, { once: true });
+      destination.addEventListener('drop', event => { output.value += 'drop:' + event.dataTransfer!.dropEffect + ' '; });
+      destination.addEventListener('input', event => { output.value += (event as InputEvent).inputType + ' '; });
+      origin.addEventListener('dragend', event => { output.value += 'end:' + event.dataTransfer!.dropEffect + ' '; });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const origin = fixture.page.locator('#origin');
+    const destination = fixture.page.locator('#destination');
+    const output = fixture.page.locator('output');
+    const drag = () => send('drag', { page, selector: '#origin', drop: { selector: '#destination' } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await output.textContent()).toBe('end:none ');
+    expect(await destination.inputValue()).toBe('Review ');
+    const positioned = await send('drag', {
+      page, selector: '#origin', point: { x: 106, y: 20 }, drop: { selector: '#destination', point: { x: 160, y: 20 } },
+    }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(positioned, (positioned.error?.message ?? '') + ' Browser events ' + await output.textContent())
+      .toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await output.textContent()).toBe('end:none drop:copy insertFromDrop end:copy ');
+    expect(await destination.inputValue()).toBe('Review RT-26');
+    expect(await origin.inputValue()).toBe('Permit RT-26 ready');
+  }, 120_000);
+
+  it('ordinary: a rejected editable move preserves its source text', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      const style = 'display:block;width:280px;height:36px;padding:0 8px;border:2px solid;font:20px monospace';
+      document.body.innerHTML = '<input id="origin" value="Keep RN-231 end" style="' + style + '">'
+        + '<textarea id="destination" maxlength="4" style="margin-top:30px;' + style + '">To </textarea>';
+      const origin = document.querySelector<HTMLInputElement>('#origin')!;
+      origin.focus({ preventScroll: true });
+      origin.setSelectionRange(5, 11);
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const origin = fixture.page.locator('#origin');
+    const destination = fixture.page.locator('#destination');
+    const drag = () => send('drag', { page, selector: '#origin', drop: { selector: '#destination' } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(await drag()).toMatchObject({ status: 'error' });
+    expect(await origin.inputValue()).toBe('Keep RN-231 end');
+    expect(await destination.inputValue()).toBe('To ');
+    await destination.evaluate(node => {
+      node.removeAttribute('maxlength');
+      node.addEventListener('beforeinput', event => event.preventDefault(), { once: true });
+    });
+    expect(await drag()).toMatchObject({ status: 'error' });
+    expect(await origin.inputValue()).toBe('Keep RN-231 end');
+    expect(await destination.inputValue()).toBe('To ');
+    expect(await origin.evaluate((node: HTMLInputElement) => [node.selectionStart, node.selectionEnd])).toEqual([5, 11]);
+  }, 120_000);
+
+  it('ordinary: Undo and Redo pair a rich-text move with its native insertion until the source changes', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const modifier = await fixture.page.evaluate(() => {
+      const style = 'display:block;width:280px;height:44px;padding:0 8px;border:2px solid;font:20px/32px monospace';
+      document.body.innerHTML = '<div id="origin" contenteditable style="' + style + ';white-space:pre">'
+        + 'Ref <b>RK-</b>231 available</div><textarea id="destination" style="margin-top:30px;' + style + '">To </textarea>';
+      const origin = document.querySelector<HTMLElement>('#origin')!;
+      const bold = origin.querySelector('b')!;
+      bold.addEventListener('click', () => { document.body.dataset.originalNode = 'yes'; });
+      origin.focus({ preventScroll: true });
+      getSelection()!.setBaseAndExtent(bold.firstChild!, 0, bold.nextSibling!, 3);
+      return navigator.platform.startsWith('Mac') ? 'Meta+' : 'Control+';
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const targets = (capture: typeof opening) => browserInteractionTargets(htmlOf(capture), { whole: true, truncated: false });
+    const sourceRef = refFor(htmlOf(opening), 'origin');
+    const offered = targets(opening);
+    expect(isBrowserInteractionTargets(offered)).toBe(true);
+    expect(offered.items.find(item => item.ref === sourceRef)).toMatchObject({ actions: ['type', 'click', 'drag'], drag_selection: true });
+    const origin = fixture.page.locator('#origin');
+    const destination = fixture.page.locator('#destination');
+    const press = (key: string) => send('press', { page, selector: '#destination', key });
+    const drafts = async () => [await origin.innerHTML(), await destination.inputValue()];
+    const before = ['Ref <b>RK-</b>231 available', 'To '];
+    const moved = ['Ref  available', 'To RK-231'];
+
+    expect(await send('drag', { page, selector: '#origin', drop: { selector: '#destination' } }, BRIDGE_DRAG_OUTPUT_KEYS))
+      .toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await drafts()).toEqual(moved);
+    expect(targets(await inspect({})).items.find(item => item.ref === sourceRef)?.actions).toEqual(['type']);
+    await origin.evaluate(node => node.addEventListener('beforeinput', event => event.preventDefault(), { once: true }));
+    expect(await press(modifier + 'z')).toMatchObject({ status: 'ok' });
+    expect(await drafts()).toEqual(moved);
+    await fixture.page.keyboard.press(modifier + 'z');
+    expect(await drafts()).toEqual(before);
+    await origin.locator('b').evaluate(node => (node as HTMLElement).click());
+    expect(await fixture.page.locator('body').getAttribute('data-original-node')).toBe('yes');
+    expect(await press(modifier + 'Shift+z')).toMatchObject({ status: 'ok' });
+    expect(await drafts()).toEqual(moved);
+    await origin.evaluate(node => node.append(' revised'));
+    await press(modifier + 'z');
+    expect(await drafts()).toEqual(['Ref  available revised', 'To ']);
+  }, 120_000);
+
+  it('ordinary: a plain-field move shares one shortcut and preserves earlier native history', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const modifier = await fixture.page.evaluate(() => {
+      const style = 'display:block;width:280px;height:44px;padding:0 8px;border:2px solid;font:20px/32px monospace';
+      document.body.innerHTML = '<input id="origin" value="Ref UA-238" style="' + style
+        + '"><textarea id="destination" style="margin-top:30px;' + style + '">To </textarea>';
+      const origin = document.querySelector<HTMLInputElement>('#origin')!;
+      origin.focus();
+      origin.setSelectionRange(10, 10);
+      document.execCommand('insertText', false, ' ready');
+      origin.setSelectionRange(4, 10);
+      return navigator.platform.startsWith('Mac') ? 'Meta+' : 'Control+';
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const origin = fixture.page.locator('#origin');
+    const destination = fixture.page.locator('#destination');
+    const drafts = async () => [await origin.inputValue(), await destination.inputValue()];
+    expect(await send('drag', { page, selector: '#origin', drop: { selector: '#destination' } }, BRIDGE_DRAG_OUTPUT_KEYS))
+      .toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await drafts()).toEqual(['Ref  ready', 'To UA-238']);
+    await origin.evaluate(node => node.addEventListener('beforeinput', event => event.preventDefault(), { once: true }));
+    await fixture.page.keyboard.press(modifier + 'z');
+    expect(await drafts()).toEqual(['Ref  ready', 'To UA-238']);
+    await fixture.page.keyboard.press(modifier + 'z');
+    expect(await drafts()).toEqual(['Ref UA-238 ready', 'To ']);
+    expect(await send('press', { page, selector: '#origin', key: modifier + 'Shift+z' })).toMatchObject({ status: 'ok' });
+    expect(await drafts()).toEqual(['Ref  ready', 'To UA-238']);
+    await fixture.page.keyboard.press(modifier + 'z');
+    await fixture.page.keyboard.press(modifier + 'z');
+    expect(await drafts()).toEqual(['Ref UA-238', 'To ']);
+  }, 120_000);
+
+  it('ordinary: a formatted rich move rolls back on veto and supports one Undo', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const modifier = await fixture.page.evaluate(() => {
+      const style = 'display:block;width:280px;height:44px;padding:0 8px;border:2px solid;font:20px/32px monospace';
+      document.body.innerHTML = '<div id="origin" contenteditable style="' + style
+        + '">Ref <b data-local="original">HM-416</b> held</div><div id="destination" contenteditable style="margin-top:30px;'
+        + style + '">To </div><output></output>';
+      const origin = document.querySelector<HTMLElement>('#origin')!;
+      const destination = document.querySelector<HTMLElement>('#destination')!;
+      destination.addEventListener('beforeinput', event => event.preventDefault(), { once: true });
+      destination.addEventListener('drop', event => {
+        document.querySelector('output')!.value = event.dataTransfer!.getData('text/html');
+      });
+      origin.focus();
+      getSelection()!.selectAllChildren(origin.querySelector('b')!);
+      return navigator.platform.startsWith('Mac') ? 'Meta+' : 'Control+';
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const origin = fixture.page.locator('#origin');
+    const destination = fixture.page.locator('#destination');
+    const drag = () => send('drag', { page, selector: '#origin', drop: { selector: '#destination' } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+    const original = 'Ref <b data-local="original">HM-416</b> held';
+    expect(await origin.innerHTML()).toBe(original);
+    expect(await destination.innerHTML()).toBe('To ');
+    await origin.evaluate(node => {
+      node.focus();
+      getSelection()!.selectAllChildren(node.querySelector('b')!);
+    });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await fixture.page.locator('output').textContent()).toBe('<b>HM-416</b>');
+    expect(await origin.textContent()).toBe('Ref  held');
+    expect(await destination.locator('b').textContent()).toBe('HM-416');
+    expect(await send('press', { page, selector: '#destination', key: modifier + 'z' })).toMatchObject({ status: 'ok' });
+    expect(await origin.innerHTML()).toBe(original);
+    expect(await destination.innerHTML()).toBe('To ');
+  }, 120_000);
+
+  it('ordinary: a move inside one editor rebases the drop caret and pairs its undo and redo', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const modifier = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="editor" contenteditable style="width:320px;font:20px/32px monospace;white-space:pre-wrap">'
+        + '<span id="line" style="display:block">A7 cleared</span></div>';
+      const editor = document.querySelector<HTMLElement>('#editor')!;
+      editor.focus();
+      const text = editor.querySelector('#line')!.firstChild!;
+      getSelection()!.setBaseAndExtent(text, 0, text, 2);
+      const veto = (event: Event) => {
+        if ((event as InputEvent).inputType !== 'insertFromDrop') return;
+        event.preventDefault();
+        editor.removeEventListener('beforeinput', veto);
+      };
+      editor.addEventListener('beforeinput', veto);
+      return navigator.platform.startsWith('Mac') ? 'Meta+' : 'Control+';
+    });
+    // Use the same text node for both carets. The insertion offset changes
+    // when the selected prefix is removed, and must change again on Redo.
+    const page = String((await inspect({})).outputs!.page);
+    const editor = fixture.page.locator('#editor');
+    const drag = () => send('drag', { page, selector: '#line', drop: { selector: '#editor' } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+    expect(await editor.textContent()).toBe('A7 cleared');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await editor.textContent()).toBe(' clearedA7');
+    await fixture.page.keyboard.press(modifier + 'z');
+    expect(await editor.textContent()).toBe('A7 cleared');
+    expect(await send('press', { page, selector: '#editor', key: modifier + 'Shift+z' })).toMatchObject({ status: 'ok' });
+    expect(await editor.textContent()).toBe(' clearedA7');
+    await fixture.page.keyboard.press(modifier + 'z');
+    expect(await editor.textContent()).toBe('A7 cleared');
   }, 120_000);
 
   it('ordinary: a drag copies only the selection inside the named source to the page drop handler', async () => {
@@ -1172,6 +5164,86 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(await fixture.page.locator('#code').textContent()).toBe('SL-438');
     await fixture.page.evaluate(() => getSelection()!.removeAllRanges());
     expect(refFor(htmlOf(await inspect({})), 'intake')).toBeUndefined();
+  }, 120_000);
+
+  it('ordinary: visible pointer text exposes a click target as a custom menu opens', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<main><div id="choice" style="cursor:pointer"><span>Delivery choices</span></div>'
+        + '<div id="options" style="cursor:pointer" hidden><div>Spruce</div><div>Oak</div></div>'
+        + '<div style="cursor:pointer" aria-disabled="true"><span>Unavailable choice</span></div>'
+        + '<div style="cursor:pointer;pointer-events:none">Nonreceiving label</div>'
+        + '<button style="cursor:pointer"><span>Native button</span></button>'
+        + '<span>Plain text</span><output></output></main>';
+      const options = document.querySelector<HTMLElement>('#options')!;
+      const result = document.querySelector('output')!;
+      document.querySelector('#choice')!.addEventListener('click', () => { options.hidden = false; });
+      options.addEventListener('click', event => {
+        result.value = (event.target as Element).textContent ?? '';
+        options.hidden = true;
+      });
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const pointers = (capture: typeof opening) => {
+      const targets = browserInteractionTargets(htmlOf(capture), { whole: true, truncated: false });
+      expect(isBrowserInteractionTargets(targets)).toBe(true);
+      return targets.items.filter(item => item.pointer_hint);
+    };
+    const initial = pointers(opening);
+    expect(initial).toEqual([expect.objectContaining({ label: 'Delivery choices', actions: ['click'] })]);
+    expect(outlinePage(htmlOf(opening)).shown.join('\n')).toContain('[pointer target: Delivery choices](' + initial[0]!.ref + ')');
+    expect(await send('click', { page, ref: initial[0]!.ref })).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+
+    const expanded = pointers(await inspect({}));
+    expect(expanded.map(item => item.label)).toEqual(['Delivery choices', 'Spruce', 'Oak']);
+    const spruce = expanded.find(item => item.label === 'Spruce')!;
+    expect(await send('click', { page, ref: spruce.ref })).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    expect(await fixture.page.locator('output').textContent()).toBe('Spruce');
+    expect(pointers(await inspect({})).map(item => item.label)).toEqual(['Delivery choices']);
+  }, 120_000);
+
+  it('ordinary: a press on an unselected atomic phrase can copy it in the same drag', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<style>em {display:inline-block;font:20px/32px monospace;user-select:all}</style>'
+        + '<p>Copy <em id="phrase">West <b>quay</b></em></p>'
+        + '<div id="tray" style="width:250px;height:60px"></div><button id="save"><em>Save</em></button><output></output>';
+      const phrase = document.querySelector('#phrase')!, tray = document.querySelector('#tray')!;
+      const log = document.querySelector('output')!;
+      for (const name of ['pointerdown', 'selectstart', 'dragstart', 'pointercancel', 'pointerup', 'click', 'dragend']) {
+        phrase.addEventListener(name, event => {
+          log.value += name + (name === 'dragstart' ? ':' + getSelection()!.toString()
+            : name === 'dragend' ? ':' + (event as DragEvent).dataTransfer!.dropEffect : '') + '|';
+        });
+      }
+      tray.addEventListener('dragover', event => event.preventDefault());
+      tray.addEventListener('drop', event => {
+        event.preventDefault();
+        const transfer = (event as DragEvent).dataTransfer!;
+        log.value += 'drop:' + transfer.getData('text/plain') + ':' + transfer.dropEffect + '|';
+      });
+      phrase.addEventListener('selectstart', event => event.preventDefault(), { once: true });
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page), html = htmlOf(opening);
+    const ref = refFor(html, 'phrase')!;
+    const targets = browserInteractionTargets(html, { whole: true, truncated: false });
+    expect(isBrowserInteractionTargets(targets)).toBe(true);
+    expect(targets.items.filter(item => item.select_all_text)).toEqual([
+      expect.objectContaining({ ref, label: 'West quay', actions: ['drag'] }),
+    ]);
+    expect(outlinePage(html).shown.join('\n')).toContain(`[em: West quay](${ref} #phrase) [selects as a unit]`);
+    const drag = () => send('drag', { page, ref, point: { x: 28, y: 16 },
+      drop: { selector: '#tray', point: { x: 100, y: 20 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const log = fixture.page.locator('output');
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await log.textContent()).toBe('pointerdown|selectstart|pointerup|');
+    expect(await fixture.page.evaluate(() => getSelection()!.isCollapsed)).toBe(true);
+    await log.evaluate((node: HTMLOutputElement) => { node.value = ''; });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await log.textContent()).toBe('pointerdown|selectstart|dragstart:West quay|pointercancel|drop:West quay:copy|dragend:copy|');
+    expect(await fixture.page.locator('#phrase').innerHTML()).toBe('West <b>quay</b>');
   }, 120_000);
 
   it('ordinary: dragging the live textarea selection uses its visible glyphs and excludes protected fields', async () => {
@@ -1279,10 +5351,19 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     await input.evaluate(node => node.addEventListener('beforeinput', event => event.preventDefault(), { once: true }));
     expect(await click(152, 8)).toMatchObject({ status: 'ok' });
     expect(await input.inputValue()).toBe('4');
+    await input.evaluate((field: HTMLInputElement) => {
+      const panel = document.createElement('div');
+      panel.style.cssText = 'transform:scale(1.25);transform-origin:top left';
+      field.replaceWith(panel);
+      panel.append(field);
+    });
+    expect(await click(190, 10)).toMatchObject({ status: 'ok' });
+    expect(await input.inputValue()).toBe('4.2');
+    expect((await events.textContent())?.endsWith('mousedown:4 input:4.2 pointerup:4.2 mouseup:4.2 change:4.2 click:4.2 ')).toBe(true);
     await fixture.page.addStyleTag({ content: '#count::-webkit-inner-spin-button { display: none }' });
-    expect(await click(152, 8)).toMatchObject({ status: 'ok' });
-    expect(await input.inputValue()).toBe('4');
-    expect((await events.textContent())?.match(/change:/g)).toHaveLength(2);
+    expect(await click(190, 10)).toMatchObject({ status: 'ok' });
+    expect(await input.inputValue()).toBe('4.2');
+    expect((await events.textContent())?.match(/change:/g)).toHaveLength(3);
   }, 120_000);
 
   it('ordinary: outside clicks dismiss nested auto popovers and preserve manual popovers and invokers', async () => {
@@ -1336,6 +5417,104 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     } finally {
       await fixture.page.unroute(url);
     }
+  }, 120_000);
+
+  it('ordinary: Space on a conventional select respects the keypress veto and activation boundary', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const url = base + '/keys?space-picker';
+    await fixture.page.route(url, route => route.fulfill({ contentType: 'text/html', body: '<!doctype html>'
+      + '<select id="lane" aria-label="Lane" autofocus><option>North</option><option>South</option></select>'
+      + '<script>document.querySelector("select").addEventListener("keypress", event => event.preventDefault(), { once: true });</script>' }));
+    try {
+      await fixture.page.goto(url);
+      const page = String((await inspect({})).outputs!.page);
+      const lane = fixture.page.locator('#lane');
+      const space = () => send('press', { page, selector: '#lane', key: 'Space' });
+      expect(await space()).toMatchObject({ status: 'ok' });
+      expect(await space()).toMatchObject({ status: 'error', error: {
+        code: 'value_not_applied', message: 'Opening this native dropdown requires a user gesture in this tab.',
+      } });
+      expect(await lane.evaluate(node => node.matches(':open'))).toBe(false);
+      expect(await lane.inputValue()).toBe('North');
+    } finally {
+      await fixture.page.unroute(url);
+    }
+  }, 120_000);
+
+  it('ordinary: ArrowDown selects and reveals the next native multi-select option within the listbox', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<style>body{height:1200px}option{line-height:normal}</style>'
+        + '<div id="pane" style="height:120px;overflow:auto"><select id="routes" size="3" multiple>'
+        + ['One', 'Two', 'Three', 'Four', 'Five', 'Six'].map((name, index) => '<option'
+          + (index === 2 ? ' selected' : '') + '>' + name + '</option>').join('')
+        + '</select><div style="height:300px"></div></div><output></output>';
+      const list = document.querySelector('select')!, log = document.querySelector('output')!;
+      for (const kind of ['keydown', 'input', 'change', 'keyup', 'scrollend']) {
+        // The native scroll offset can change on either side of keyup.
+        list.addEventListener(kind, () => {
+          const offset = kind === 'scrollend' ? `:${list.scrollTop}` : '';
+          log.value += `${kind}:${list.value}${offset} `;
+        });
+      }
+      list.focus();
+      list.scrollTop = 0;
+    });
+    const output = fixture.page.locator('output');
+    await setup();
+    await fixture.page.keyboard.press('ArrowDown');
+    await expect.poll(() => output.textContent()).toMatch(/scrollend:Four:[1-9]\d*/);
+    const native = await output.textContent();
+    expect(native).toMatch(/^keydown:Three input:Four change:Four keyup:Four scrollend:Four:[1-9]\d* $/);
+    await setup();
+    const page = String((await inspect({})).outputs!.page);
+    expect(await send('press', { page, selector: '#routes', key: 'ArrowDown' })).toMatchObject({ status: 'ok' });
+    await expect.poll(() => output.textContent()).toBe(native);
+    expect(await fixture.page.locator('#pane').evaluate(node => [node.scrollTop, scrollY])).toEqual([0, 0]);
+  }, 120_000);
+
+  it('ordinary: Shift+Space toggles and reveals a noncontiguous listbox option after the native scroll', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<style>body{height:1200px}</style>'
+        + '<div id="pane" style="height:140px;overflow:auto"><select id="routes" size="3" multiple>'
+        + ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven'].map((name, index) => '<option'
+          + (index === 1 ? ' selected' : '') + '>' + name + '</option>').join('')
+        + '</select><div style="height:300px"></div></div><output></output>';
+      const list = document.querySelector('select')!, log = document.querySelector('output')!;
+      for (const kind of ['input', 'change']) {
+        list.addEventListener(kind, () => log.append(kind + ':' + [...list.selectedOptions].map(option => option.value).join(',') + ' '));
+      }
+      list.focus();
+      list.scrollTop = 0;
+    });
+    const list = fixture.page.locator('#routes'), receipt = fixture.page.locator('output');
+    const state = () => list.evaluate((control: HTMLSelectElement) => {
+      const option = control.options[4]!.getBoundingClientRect();
+      const start = control.getBoundingClientRect().top + control.clientTop;
+      return { visible: option.top >= start - 1 && option.bottom <= start + control.clientHeight + 1,
+        selected: [...control.selectedOptions].map(option => option.value),
+        outer: scrollY, pane: document.getElementById('pane')!.scrollTop };
+    });
+    const move = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Meta+ArrowDown' : 'Control+ArrowDown');
+    const keys = [move, move, move, 'Shift+Space'];
+    const expected = { visible: true, selected: ['Two', 'Five'], outer: 0, pane: 0 };
+    await setup();
+    for (const key of keys) await fixture.page.keyboard.press(key);
+    await expect.poll(state).toEqual(expected);
+    const native = await receipt.textContent();
+    expect(native).toBe('input:Two,Five change:Two,Five ');
+
+    await setup();
+    const page = String((await inspect({})).outputs!.page);
+    const press = (key: string) => send('press', { page, selector: '#routes', key });
+    for (const key of keys) expect(await press(key)).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual(expected);
+    expect(await receipt.textContent()).toBe(native);
+    await list.evaluate(node => node.addEventListener('keypress', event => event.preventDefault(), { once: true }));
+    expect(await press('Shift+Space')).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual(expected);
+    expect(await receipt.textContent()).toBe(native);
   }, 120_000);
 
   it('ordinary: Space on a link scrolls its panel and Enter follows it', async () => {
@@ -1492,6 +5671,58 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     }
   }, 120_000);
 
+  it('ordinary: a point and arrow edit the intended date segment and refuse an ambiguous layout', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="before">Review</button><input id="date" type="date" value="2026-04-17"'
+        + ' style="box-sizing:border-box;width:320px;height:40px;font:24px monospace;padding:0 18px;border:2px solid">';
+      document.querySelector<HTMLElement>('#before')!.focus();
+    });
+    const language = await fixture.browser.serviceWorkers()[0]!.evaluate(() =>
+      (globalThis as unknown as { chrome: { i18n: { getUILanguage(): string } } }).chrome.i18n.getUILanguage());
+    const first = new Intl.DateTimeFormat(language, { year: 'numeric', month: '2-digit', day: '2-digit' })
+      .formatToParts(new Date(2026, 3, 17))[0]?.type;
+    expect(['month', 'day']).toContain(first);
+    const point = { x: first === 'day' ? 35 : 79, y: 20 };
+    const date = fixture.page.locator('#date');
+    // Confirm the offset against the native field for this Chrome UI locale.
+    const box = (await date.boundingBox())!;
+    await fixture.page.mouse.click(box.x + point.x, box.y + point.y);
+    await fixture.page.keyboard.press('ArrowUp');
+    expect(await date.inputValue()).toBe('2026-04-18');
+    await date.evaluate((node: HTMLInputElement) => { node.blur(); node.value = '2026-04-17'; });
+    const page = String((await inspect({})).outputs!.page);
+    const click = () => send('click', { page, selector: '#date', click_point: point });
+    const up = () => send('press', { page, selector: ':focus', key: 'ArrowUp' });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await up()).toMatchObject({ status: 'ok' });
+    expect(await date.inputValue()).toBe('2026-04-18');
+    await fixture.page.addStyleTag({ content: '#date::-webkit-datetime-edit-day-field{padding-inline:20px}' });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await up()).toMatchObject({ status: 'error' });
+    expect(await date.inputValue()).toBe('2026-04-18');
+  }, 120_000);
+
+  it('ordinary: email-field selection extends through native editing and honors a deletion veto', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="email" type="email" value="alerts@dock.example">';
+      const email = document.querySelector<HTMLInputElement>('#email')!;
+      email.focus();
+      email.addEventListener('beforeinput', event => event.preventDefault(), { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const email = fixture.page.locator('#email');
+    const press = (key: string) => send('press', { page, selector: ':focus', key });
+    expect(await press('End')).toMatchObject({ status: 'ok' });
+    for (const key of ['Shift+ArrowLeft', 'Shift+ArrowLeft']) expect(await press(key)).toMatchObject({ status: 'ok' });
+    expect(await email.evaluate((node: HTMLInputElement) => [node.selectionStart, node.selectionEnd])).toEqual([null, null]);
+    expect(await press('Backspace')).toMatchObject({ status: 'ok' });
+    expect(await email.inputValue()).toBe('alerts@dock.example');
+    expect(await press('Backspace')).toMatchObject({ status: 'ok' });
+    expect(await email.inputValue()).toBe('alerts@dock.examp');
+  }, 120_000);
+
   it('ordinary: typed date digits preserve incomplete parts and advance to the next segment', async () => {
     const { inspect, send, fixture } = await open('ordinary', '/keys');
     await fixture.page.evaluate(() => {
@@ -1635,6 +5866,45 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(await field.evaluate((note: HTMLTextAreaElement) => [note.selectionStart, note.selectionEnd])).toEqual([7, 7]);
   }, 120_000);
 
+  it('ordinary: hover runs cancelable popover interest and closes the hint on departure', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="other">Other</button>'
+        + '<button id="help" type="button" interestfor="hint" style="interest-delay:0.05s"><span>Help</span></button>'
+        + '<button id="missing" type="button" interestfor="unknown">Missing hint</button>'
+        + '<aside id="hint" popover="hint" style="position:fixed;inset:150px auto auto 24px;margin:0">Loading note</aside>'
+        + '<output id="events"></output>';
+      const hint = document.querySelector<HTMLElement>('#hint')!;
+      const events = document.querySelector<HTMLOutputElement>('#events')!;
+      hint.addEventListener('interest', event => {
+        if (!events.value) event.preventDefault();
+        events.value += 'interest:' + (event as Event & { source: Element }).source.id + '|';
+      });
+      hint.addEventListener('loseinterest', () => { events.value += 'leave|'; });
+      document.querySelector<HTMLElement>('#other')!.focus();
+    });
+    const captured = await inspect({});
+    const opening = outlinePage(htmlOf(captured)).text;
+    expect(opening).toMatch(/\]\(e\d+ #help\) \[hover can open hint #hint\]/);
+    expect(opening.match(/\[hover can open [^\]]+\]/g)).toEqual(['[hover can open hint #hint]']);
+    const page = String(captured.outputs!.page);
+    const hover = async (selector: string) => {
+      expect(await send('hover', { page, selector }, BRIDGE_HOVER_OUTPUT_KEYS))
+        .toMatchObject({ status: 'ok', outputs: { hovered: true } });
+    };
+    const events = fixture.page.locator('#events');
+    const state = () => fixture.page.locator('#hint').evaluate(node => [node.matches(':popover-open'), document.activeElement?.id]);
+    await hover('#help');
+    await expect.poll(() => events.textContent()).toBe('interest:help|');
+    expect(await state()).toEqual([false, 'other']);
+    await hover('#other');
+    await hover('#help');
+    await expect.poll(state).toEqual([true, 'other']);
+    await hover('#other');
+    await expect.poll(state).toEqual([false, 'other']);
+    expect(await events.textContent()).toBe('interest:help|interest:help|leave|');
+  }, 120_000);
+
   it('ordinary: a scoped wheel gesture honors a canceled default and otherwise scrolls its pane', async () => {
     const { inspect, send, fixture } = await open('ordinary', '/keys');
     await fixture.page.evaluate(() => {
@@ -1658,6 +5928,269 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
       expect(await pane.evaluate(element => [element.scrollTop, window.scrollY])).toEqual([offset, 0]);
     }
     expect(await fixture.page.locator('output').textContent()).toBe('0,120,0,true\n0,120,0,false\n');
+  }, 120_000);
+
+  it('ordinary: hover transfers a shared hint before the old leave timer and Escape releases its new source', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="begin">Begin</button>'
+        + '<button id="east" interestfor="hint" style="interest-delay:0.05s 5s">East duty</button>'
+        + '<button id="west" interestfor="hint" style="interest-delay:0.05s">West duty</button>'
+        + '<aside id="hint" popover="hint" style="inset:160px auto auto 24px;margin:0">Duty note</aside><output></output>';
+      const hint = document.querySelector<HTMLElement>('#hint')!;
+      const log = document.querySelector<HTMLOutputElement>('output')!;
+      for (const kind of ['interest', 'loseinterest']) hint.addEventListener(kind, event => {
+        const source = (event as Event & { source: Element }).source.id;
+        log.value += `${kind}:${source}:${event.cancelable}|`;
+        if (kind === 'interest') hint.textContent = source;
+        if (kind === 'loseinterest' && source === 'west') event.preventDefault();
+      });
+      document.querySelector<HTMLElement>('#begin')!.focus();
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const state = () => fixture.page.locator('#hint').evaluate(node =>
+      [node.matches(':popover-open'), node.textContent, document.activeElement?.id]);
+    const hover = (selector: string) => send('hover', { page, selector }, BRIDGE_HOVER_OUTPUT_KEYS);
+    expect(await hover('#east')).toMatchObject({ status: 'ok' });
+    await expect.poll(state, { timeout: 2_000 }).toEqual([true, 'east', 'begin']);
+    expect(await hover('#west')).toMatchObject({ status: 'ok' });
+    await expect.poll(state, { timeout: 2_000 }).toEqual([true, 'west', 'begin']);
+    expect(await send('press', { page, selector: '#begin', key: 'Escape' })).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual([false, 'west', 'begin']);
+    expect(await fixture.page.locator('output').textContent())
+      .toBe('interest:east:true|loseinterest:east:true|interest:west:true|loseinterest:west:false|');
+  }, 120_000);
+
+  it('ordinary: a short wheel returning to its snap position reports one browser scroll completion', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<section id="tray" style="display:flex;flex-direction:column-reverse;width:420px;height:180px;'
+        + 'overflow:auto;scroll-snap-type:y mandatory !important">'
+        + ['Alpha', 'Beta', 'Cedar'].map((name, index) => '<div' + (index === 0 ? ' id="alpha"' : '')
+          + ' style="flex:0 0 180px;scroll-snap-align:start;scroll-snap-stop:always">' + name + '</div>').join('')
+        + '</section><output></output>';
+      const tray = document.querySelector('#tray')!;
+      const receipt = document.querySelector('output')!;
+      tray.addEventListener('scrollend', event => {
+        receipt.value += `${tray.scrollTop}:${event.isTrusted}|`;
+      });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    expect(await send('wheel', { page, selector: '#alpha', direction: 'up', pixels: 35,
+      wheel_point: { x: 22, y: 12 } }, BRIDGE_WHEEL_OUTPUT_KEYS)).toMatchObject({ status: 'ok' });
+    const receipt = fixture.page.locator('output');
+    await expect.poll(() => receipt.textContent()).toBe('0:true|');
+    const state = await fixture.page.locator('#tray').evaluate(node => [
+      node.scrollTop, node.style.getPropertyValue('scroll-snap-type'), node.style.getPropertyPriority('scroll-snap-type'),
+    ]);
+    expect(state).toEqual([0, 'y mandatory', 'important']);
+  }, 120_000);
+
+  it('ordinary: wheel over a fixed strip follows its containing block across zoom', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setLayout = (mode: 'viewport' | 'transformed' | 'zoomed') => fixture.page.evaluate(mode => {
+      document.body.style.minHeight = '1600px';
+      const effect = mode === 'transformed' ? 'transform:translate(0)' : mode === 'zoomed' ? 'zoom:1.25' : '';
+      document.body.innerHTML = '<div id="queue" style="height:160px;overflow:auto;' + effect + '">'
+        + '<div id="strip" style="position:fixed;left:32px;width:175px;height:35px;top:'
+        + (mode === 'transformed' ? '20px' : '340px') + '">Status strip</div><div style="height:800px"></div></div>';
+      scrollTo(0, 0);
+    }, mode);
+    const offsets = () => fixture.page.locator('#queue').evaluate(node => [node.scrollTop, scrollY]);
+    const strip = fixture.page.locator('#strip');
+    for (const mode of ['viewport', 'transformed', 'zoomed'] as const) {
+      await setLayout(mode);
+      const box = await strip.boundingBox();
+      expect(box).not.toBeNull();
+      await fixture.page.mouse.move(box!.x + 22, box!.y + 12);
+      await fixture.page.mouse.wheel(0, 120);
+      const native = mode === 'transformed' ? [120, 0] : [0, 120];
+      await expect.poll(offsets, { timeout: 5000 }).toEqual(native);
+
+      await setLayout(mode);
+      const page = String((await inspect({})).outputs!.page);
+      expect(await send('wheel', { page, selector: '#strip', direction: 'down', pixels: 120,
+        wheel_point: { x: 22, y: 12 } }, BRIDGE_WHEEL_OUTPUT_KEYS))
+        .toMatchObject({ status: 'ok', outputs: { wheel_dispatched: true, wheel_prevented: false } });
+      expect(await offsets()).toEqual(native);
+    }
+  }, 120_000);
+
+  it('ordinary: zero-range or hidden overflow can contain a wheel and clipped overflow chains', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="queue" style="width:300px;height:180px;overflow:auto">'
+        + '<div id="short" style="width:180px;height:55px;overflow:auto;overscroll-behavior:contain">Preview</div>'
+        + '<div style="height:550px"></div></div>';
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const short = fixture.page.locator('#short'), queue = fixture.page.locator('#queue');
+    for (const [overflow, expected] of [['auto', 0], ['hidden', 0], ['clip', 120]] as const) {
+      await short.evaluate((node, overflow) => {
+        node.style.overflow = overflow;
+        node.textContent = 'Preview';
+        if (overflow !== 'auto') {
+          const content = document.createElement('div');
+          content.style.height = '300px';
+          node.append(content);
+        }
+      }, overflow);
+      expect(await send('wheel', { page, selector: '#short', direction: 'down', pixels: 120,
+        wheel_point: { x: 22, y: 12 } }, BRIDGE_WHEEL_OUTPUT_KEYS))
+        .toMatchObject({ status: 'ok', outputs: { wheel_prevented: false } });
+      expect(await queue.evaluate(node => [node.scrollTop, scrollY])).toEqual([expected, 0]);
+      expect(await short.evaluate(node => node.scrollTop)).toBe(0);
+    }
+  }, 120_000);
+
+  it('ordinary: a horizontal wheel scrolls a single-line input without editing or focusing it', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const value = 'Dock dispatch entries | '.repeat(25);
+    await fixture.page.evaluate(value => {
+      document.body.innerHTML = '<button id="begin">Begin</button><div id="queue" style="height:180px;overflow:auto">'
+        + '<input id="manifest" style="width:125px"><div style="height:510px"></div></div>';
+      const field = document.querySelector<HTMLInputElement>('#manifest')!;
+      field.value = value;
+      document.getElementById('begin')!.focus();
+    }, value);
+    const page = String((await inspect({})).outputs!.page);
+    const field = fixture.page.locator('#manifest');
+    const wheel = (direction: 'right' | 'down') => send('wheel', { page, selector: '#manifest', direction, pixels: 120,
+      wheel_point: { x: 22, y: 12 } }, BRIDGE_WHEEL_OUTPUT_KEYS);
+    expect(await wheel('right')).toMatchObject({ status: 'ok', outputs: { wheel_prevented: false } });
+    expect(await field.evaluate(node => [node.scrollLeft, document.activeElement?.id, scrollY])).toEqual([120, 'begin', 0]);
+    expect(await field.inputValue()).toBe(value);
+    expect(await wheel('down')).toMatchObject({ status: 'ok', outputs: { wheel_prevented: false } });
+    expect(await fixture.page.locator('#queue').evaluate(node => [node.scrollTop, scrollY])).toEqual([120, 0]);
+    expect(await field.evaluate(node => node.scrollLeft)).toBe(120);
+  }, 120_000);
+
+  it('ordinary: a Shift wheel keeps its event delta and scrolls horizontally only when allowed', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="pane" tabindex="0" style="width:200px;height:140px;overflow:auto">'
+        + '<div style="width:600px;height:600px"></div></div><output></output>';
+      const pane = document.querySelector('#pane')!;
+      const log = document.querySelector('output')!;
+      pane.addEventListener('wheel', event => {
+        const wheel = event as WheelEvent;
+        log.value += JSON.stringify([wheel.shiftKey, wheel.ctrlKey, wheel.deltaX, wheel.deltaY]) + '\n';
+        if (log.value.split('\n').length === 2) event.preventDefault();
+      }, { passive: false });
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'pane')!;
+    const pane = fixture.page.locator('#pane');
+    for (const [prevented, offset] of [[true, 0], [false, 120]] as const) {
+      expect(await send('wheel', { page, ref, direction: 'down', pixels: 120, wheel_modifiers: ['Shift'] }, BRIDGE_WHEEL_OUTPUT_KEYS))
+        .toMatchObject({ status: 'ok', outputs: { wheel_dispatched: true, wheel_prevented: prevented } });
+      expect(await pane.evaluate(element => [element.scrollLeft, element.scrollTop])).toEqual([offset, 0]);
+    }
+    expect(await fixture.page.locator('output').textContent()).toBe('[true,false,0,120]\n[true,false,0,120]\n');
+  }, 120_000);
+
+  it('ordinary: a frame wheel chains to the visible parent pane with veto and overscroll boundaries honored', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<section id="pane" tabindex="0" style="width:360px;height:200px;overflow:auto">'
+        + '<iframe id="preview" title="Preview" style="display:block;width:250px;height:110px"></iframe>'
+        + '<div style="height:540px">Later entries</div></section><output></output>';
+      const frame = document.querySelector('iframe')!;
+      frame.srcdoc = '<div id="surface" tabindex="0" style="height:60px">Preview surface</div>';
+      document.addEventListener('wheel', () => { document.querySelector('output')!.value += 'parent wheel\n'; });
+    });
+    const surface = fixture.page.frameLocator('#preview').locator('#surface');
+    await surface.evaluate(node => {
+      node.setAttribute('data-veto', '');
+      node.addEventListener('wheel', event => {
+        if (node.hasAttribute('data-veto')) event.preventDefault();
+        window.parent.document.querySelector('output')!.value += `${(event as WheelEvent).deltaY}:${event.defaultPrevented}\n`;
+      }, { passive: false });
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'surface')!;
+    const wheel = () => send('wheel', { page, ref, direction: 'down', pixels: 120 }, BRIDGE_WHEEL_OUTPUT_KEYS);
+    const pane = fixture.page.locator('#pane');
+    const offset = () => pane.evaluate(node => node.scrollTop);
+    expect(await wheel()).toMatchObject({ status: 'ok', outputs: { wheel_prevented: true } });
+    expect(await offset()).toBe(0);
+    await surface.evaluate(node => {
+      node.removeAttribute('data-veto');
+      node.ownerDocument.documentElement.style.overscrollBehaviorY = 'contain';
+    });
+    expect(await wheel()).toMatchObject({ status: 'ok', outputs: { wheel_prevented: false } });
+    expect(await offset()).toBe(0);
+    await surface.evaluate(node => { node.ownerDocument.documentElement.style.overscrollBehaviorY = 'auto'; });
+    await fixture.page.locator('#preview').evaluate(frame => {
+      const rect = frame.getBoundingClientRect();
+      const cover = document.createElement('aside');
+      cover.id = 'wheel-cover';
+      cover.style.cssText = `position:fixed;z-index:100;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px`;
+      document.body.append(cover);
+    });
+    expect(await wheel()).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
+    expect(await offset()).toBe(0);
+    await fixture.page.locator('#wheel-cover').evaluate(cover => { cover.remove(); });
+    expect(await wheel()).toMatchObject({ status: 'ok', outputs: { wheel_dispatched: true, wheel_prevented: false } });
+    expect(await offset()).toBe(120);
+    expect(await fixture.page.locator('output').textContent()).toBe('120:true\n120:false\n120:false\n');
+  }, 120_000);
+
+  it('ordinary: a quirks-mode frame wheel uses root overscroll behavior with the body as scroller', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<section id="pane" style="width:360px;height:200px;overflow:auto">'
+        + '<iframe id="preview" title="Preview" src="/frame-wheel-quirks" style="display:block;width:250px;height:110px"></iframe>'
+        + '<div style="height:540px">Later entries</div></section>';
+    });
+    const surface = fixture.page.frameLocator('#preview').locator('#surface');
+    const documentMode = await surface.evaluate(node => {
+      const child = node.ownerDocument;
+      child.documentElement.style.overscrollBehaviorY = 'contain';
+      return [child.compatMode, child.scrollingElement?.localName];
+    });
+    expect(documentMode).toEqual(['BackCompat', 'body']);
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'surface')!;
+    const wheel = () => send('wheel', { page, ref, direction: 'down', pixels: 120 }, BRIDGE_WHEEL_OUTPUT_KEYS);
+    const offset = () => fixture.page.locator('#pane').evaluate(node => node.scrollTop);
+    expect(await wheel()).toMatchObject({ status: 'ok', outputs: { wheel_dispatched: true, wheel_prevented: false } });
+    expect(await offset()).toBe(0);
+    await surface.evaluate(node => {
+      node.ownerDocument.documentElement.style.overscrollBehaviorY = 'auto';
+      node.ownerDocument.body.style.overscrollBehaviorY = 'contain';
+    });
+    expect(await wheel()).toMatchObject({ status: 'ok', outputs: { wheel_dispatched: true, wheel_prevented: false } });
+    expect(await offset()).toBe(120);
+  }, 120_000);
+
+  it('ordinary: a wheel offset reaches the hit child and refuses a covered or out-of-bounds point', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<section id="canvas" tabindex="0" style="position:fixed;left:23px;top:31px;width:200px;height:100px">'
+        + '<span id="zone" style="display:block;width:70px;height:60px">Overview</span></section>'
+        + '<aside style="position:fixed;left:23px;top:31px;width:20px;height:20px">Cover</aside><output></output>';
+      const target = document.querySelector('#canvas')!;
+      target.addEventListener('wheel', event => {
+        const wheel = event as WheelEvent;
+        wheel.preventDefault();
+        document.querySelector('output')!.value += JSON.stringify([(wheel.target as Element).id, wheel.clientX, wheel.clientY,
+          wheel.deltaX, wheel.deltaY]) + '\n';
+      }, { passive: false });
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'canvas')!;
+    const wheel = (point: { x: number; y: number }) => send('wheel',
+      { page, ref, direction: 'down', pixels: 120, wheel_point: point }, BRIDGE_WHEEL_OUTPUT_KEYS);
+    expect(await wheel({ x: 32, y: 40 })).toMatchObject({ status: 'ok', outputs: { wheel_dispatched: true, wheel_prevented: true } });
+    for (const point of [{ x: 7, y: 10 }, { x: 200, y: 50 }]) {
+      expect(await wheel(point)).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
+    }
+    expect(await fixture.page.locator('output').textContent()).toBe('["zone",55,71,0,120]\n');
   }, 120_000);
 
   it('ordinary: moving from a hovered child to another control sends native pointer boundaries', async () => {
@@ -1802,6 +6335,333 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(await selected()).toEqual([' gate', 2, ' gate', 2, '']);
     expect(await shiftClick()).toMatchObject({ status: 'ok' });
     expect(await selected()).toEqual([' gate', 2, 'north', 2, 'rth g']);
+  }, 120_000);
+
+  it('ordinary: Shift-click extends selection to an atomic run in either direction and honors a veto', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="note" style="width:260px;font:16px/24px monospace">'
+        + 'at <em style="user-select:all">North quay</em> today.</p>';
+      const note = document.querySelector('#note')!;
+      document.getSelection()!.setBaseAndExtent(note.firstChild!, 0, note.firstChild!, 2);
+      note.addEventListener('selectstart', event => event.preventDefault(), { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const shift = () => send('click', { page, selector: '#note', click_point: { x: 58, y: 12 }, click_modifiers: ['Shift'] });
+    const selected = () => fixture.page.evaluate(() => {
+      const range = document.getSelection()!;
+      return [range.toString(), range.anchorNode?.textContent, range.anchorOffset, range.focusOffset];
+    });
+    expect(await shift()).toMatchObject({ status: 'ok' });
+    expect(await selected()).toEqual(['at', 'at ', 0, 2]);
+    expect(await shift()).toMatchObject({ status: 'ok' });
+    expect(await selected()).toEqual(['at North quay', 'at ', 0, 10]);
+    await fixture.page.locator('#note').evaluate(note => {
+      document.getSelection()!.setBaseAndExtent(note.lastChild!, 6, note.lastChild!, 1);
+    });
+    expect(await shift()).toMatchObject({ status: 'ok' });
+    expect(await selected()).toEqual(['North quay today', ' today.', 6, 0]);
+  }, 120_000);
+
+  it.each(PATHS)('%s: triple-click selects the paragraph and stops before a changed third target', async lane => {
+    const { inspect, send, fixture } = await open(lane, '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="note" style="width:260px;font:16px/24px monospace">Hold <em>west</em> for review.</p>'
+        + '<p>Next note</p><output></output>';
+      const note = document.querySelector('#note')!, log = document.querySelector('output')!;
+      for (const type of ['click', 'dblclick']) note.addEventListener(type, event => {
+        log.value += type + ':' + (event as MouseEvent).detail + ':' + document.getSelection()!.toString().trim() + '|';
+      });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const click = () => send('click', { page, selector: '#note', click_point: { x: 16, y: 12 }, click_count: 3 });
+    expect(await click()).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    const log = fixture.page.locator('output');
+    expect(await log.textContent()).toBe('click:1:|click:2:Hold|dblclick:2:Hold|click:3:Hold west for review.|');
+    await fixture.page.locator('#note').evaluate(node => {
+      document.getSelection()!.removeAllRanges();
+      document.querySelector('output')!.value = '';
+      node.addEventListener('dblclick', () => node.replaceWith(node.cloneNode(true)), { once: true });
+      document.addEventListener('click', event => {
+        if (event.detail === 3) document.querySelector('output')!.value += 'third|';
+      });
+    });
+    expect(await click()).toMatchObject({ status: 'error' });
+    expect(await log.textContent()).toBe('click:1:|click:2:Hold|dblclick:2:Hold|');
+  }, 120_000);
+
+  it('ordinary: a point drag selects read-only prose while held and honors selectstart cancellation', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const points = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="note" style="width:300px;font:16px/24px monospace">Dock <em>west</em> ready</p><output></output>';
+      const note = document.querySelector('#note')!, log = document.querySelector('output')!;
+      const box = note.getBoundingClientRect(), range = document.createRange();
+      const point = (node: Node, offset: number) => {
+        range.setStart(node, offset);
+        range.collapse();
+        const rect = range.getBoundingClientRect();
+        return { x: rect.left - box.left + 0.1, y: (rect.top + rect.height / 2) - box.top };
+      };
+      const from = point(note.firstChild!, 0), to = point(note.querySelector('em')!.firstChild!, 4);
+      note.addEventListener('pointermove', event => {
+        const selected = document.getSelection()!.toString();
+        if ((event as PointerEvent).buttons === 1 && selected && selected !== 'Dock west') log.dataset.preview = selected;
+      });
+      note.addEventListener('pointerup', () => { log.value = document.getSelection()!.toString(); });
+      return { from, to };
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#note', point: points.from,
+      drop: { selector: '#note', point: points.to } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const log = fixture.page.locator('output');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await log.textContent()).toBe('Dock west');
+    const preview = await log.getAttribute('data-preview');
+    expect(preview).toBeTruthy();
+    expect('Dock west'.startsWith(preview!)).toBe(true);
+    await fixture.page.locator('#note').evaluate(note => {
+      document.getSelection()!.removeAllRanges();
+      note.addEventListener('selectstart', event => event.preventDefault(), { once: true });
+    });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await log.textContent()).toBe('');
+    expect(await fixture.page.locator('#note em').textContent()).toBe('west');
+  }, 120_000);
+
+  it('ordinary: a point drag can select prose across two named blocks', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const { point, end } = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<article style="font:20px/32px monospace"><p id="start" style="margin:0">Dock west</p>'
+        + '<p id="end" style="margin:0"><em>ready tonight</em></p></article>';
+      const within = (selector: string, offset: number) => {
+        const box = document.querySelector(selector)!.getBoundingClientRect();
+        const range = document.createRange();
+        range.setStart(document.querySelector(selector + (selector === '#end' ? ' em' : ''))!.firstChild!, offset);
+        range.collapse(true);
+        const rect = range.getBoundingClientRect();
+        return { x: rect.left - box.left + 0.1, y: rect.top - box.top + rect.height / 2 };
+      };
+      return { point: within('#start', 5), end: within('#end', 5) };
+    });
+    const page = String((await inspect({})).outputs!.page);
+    expect(await send('drag', { page, selector: '#start', point, drop: { selector: '#end', point: end } }, BRIDGE_DRAG_OUTPUT_KEYS))
+      .toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await fixture.page.evaluate(() => {
+      const selection = getSelection()!;
+      return { text: selection.toString().replace(/\s+/gu, ' '), anchor: selection.anchorNode?.parentElement?.id,
+        focus: selection.focusNode?.parentElement?.closest('p')?.id };
+    })).toEqual({ text: 'west ready', anchor: 'start', focus: 'end' });
+  }, 120_000);
+
+  it('ordinary: an Alt-drag selects only text within the link without activating it', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const { point, end } = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p><a id="route" style="display:inline-block;font:20px/32px monospace" href="/next">Route to west</a></p>'
+        + '<output></output>';
+      const link = document.querySelector('#route')!, log = document.querySelector('output')!;
+      for (const name of ['click', 'dragstart']) link.addEventListener(name, event => {
+        event.preventDefault();
+        log.value = name;
+      });
+      const box = link.getBoundingClientRect();
+      const range = document.createRange();
+      const at = (offset: number) => {
+        range.setStart(link.firstChild!, offset);
+        range.collapse(true);
+        const rect = range.getBoundingClientRect();
+        return { x: rect.left - box.left + 0.1, y: rect.top - box.top + rect.height / 2 };
+      };
+      return { point: at(6), end: at(8) };
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = refFor(htmlOf(opening), 'route')!;
+    const drag = { page, ref, point, drop: { ref, point: end }, drag_modifiers: ['Alt'] };
+    expect(await send('drag', drag, BRIDGE_DRAG_OUTPUT_KEYS)).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await fixture.page.evaluate(() => getSelection()!.toString())).toBe('to');
+    expect(await fixture.page.locator('output').textContent()).toBe('');
+    expect(fixture.page.url()).toBe(`${base}/keys`);
+    expect(await send('drag', { ...drag, ref: 'e999999' }, BRIDGE_DRAG_OUTPUT_KEYS))
+      .toMatchObject({ status: 'error', error: { code: 'selector_not_found', message: expect.stringContaining('was not issued') } });
+    await fixture.page.locator('#route').evaluate(link => {
+      link.style.setProperty('-webkit-user-drag', 'none');
+      document.getSelection()?.removeAllRanges();
+    });
+    const cssDisabledDrag = await send(
+      'drag', { page, selector: '#route', point, drop: { selector: '#route', point: end }, drag_modifiers: ['Alt'] },
+      BRIDGE_DRAG_OUTPUT_KEYS,
+    );
+    expect(cssDisabledDrag.status, cssDisabledDrag.error?.message).toBe('ok');
+    expect(cssDisabledDrag.outputs).toMatchObject({ selected: true });
+    expect(await fixture.page.evaluate(() => getSelection()!.toString())).toBe('to');
+    expect(await fixture.page.locator('output').textContent()).toBe('');
+  }, 120_000);
+
+  it('ordinary: a prose drag can start beside a line and expand an atomic phrase while held', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const points = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="prose" style="width:360px;font:16px/28px monospace">First line.<br>'
+        + '<em style="user-select:all">Safe passage</em></p><output></output>';
+      const prose = document.querySelector('#prose')!, log = document.querySelector('output')!;
+      const box = prose.getBoundingClientRect(), range = document.createRange();
+      const focus = prose.querySelector('em')!.firstChild!;
+      range.setStart(focus, 4);
+      range.collapse(true);
+      const caret = range.getBoundingClientRect();
+      prose.addEventListener('pointermove', event => {
+        if ((event as PointerEvent).buttons === 1 && document.getSelection()!.toString().trim() === 'Safe passage') log.dataset.atomic = 'true';
+      });
+      prose.addEventListener('pointerup', () => { log.value = document.getSelection()!.toString().trim(); });
+      return { from: { x: box.width - 24, y: 14 }, to: { x: caret.left - box.left + 0.1, y: 42 } };
+    });
+    const page = String((await inspect({})).outputs!.page);
+    expect(await send('drag', { page, selector: '#prose', point: points.from,
+      drop: { selector: '#prose', point: points.to } }, BRIDGE_DRAG_OUTPUT_KEYS)).toMatchObject({
+      status: 'ok', outputs: { selected: true },
+    });
+    const log = fixture.page.locator('output');
+    expect(await log.getAttribute('data-atomic')).toBe('true');
+    expect(await log.textContent()).toBe('Safe');
+    expect(await fixture.page.evaluate(() => document.getSelection()!.anchorOffset)).toBe('First line.'.length);
+  }, 120_000);
+
+  it('ordinary: a prose drag replaces a highlight only from outside it and preserves a page-selected range', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const points = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="prose" style="font:16px/24px monospace">Draft: harbor ready</p><output></output>';
+      const prose = document.querySelector('#prose')!, log = document.querySelector('output')!;
+      const text = prose.firstChild!, selection = document.getSelection()!;
+      selection.setBaseAndExtent(text, 0, text, 6);
+      const box = prose.getBoundingClientRect(), range = document.createRange();
+      const point = (offset: number) => {
+        range.setStart(text, offset);
+        range.collapse(true);
+        return { x: range.getBoundingClientRect().left - box.left + 0.1, y: 12 };
+      };
+      prose.addEventListener('pointerdown', () => { log.value += selection.toString() + '\n'; });
+      return { inside: point(2), outside: point(7), end: point(13) };
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = (point: typeof points.inside) => send('drag', { page, selector: '#prose', point,
+      drop: { selector: '#prose', point: points.end } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const selection = () => fixture.page.evaluate(() => document.getSelection()!.toString());
+    const log = fixture.page.locator('output');
+    expect(await drag(points.inside)).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await log.textContent()).toBe('');
+    expect(await selection()).toBe('Draft:');
+    expect(await drag(points.outside)).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await log.textContent()).toBe('Draft:\n');
+    expect(await selection()).toBe('harbor');
+    await fixture.page.locator('#prose').evaluate(prose => {
+      const text = prose.firstChild!, selection = document.getSelection()!;
+      selection.setBaseAndExtent(text, 0, text, 6);
+      prose.addEventListener('selectstart', () => selection.setBaseAndExtent(text, 14, text, 19), { once: true });
+    });
+    expect(await drag(points.outside)).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await selection()).toBe('ready');
+  }, 120_000);
+
+  it('ordinary: a drag in a selectable override clicks the common prose element after mouseup', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const points = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<main style="user-select:none"><p id="prose" style="user-select:text;font:16px/24px monospace">'
+        + '<span id="lead">Hold </span><em id="tail">west today</em></p><output></output></main>';
+      const prose = document.querySelector('#prose')!, log = document.querySelector('output')!;
+      const box = prose.getBoundingClientRect(), range = document.createRange();
+      const point = (selector: string, offset: number) => {
+        range.setStart(document.querySelector(selector)!.firstChild!, offset);
+        range.collapse(true);
+        return { x: range.getBoundingClientRect().left - box.left + 0.1, y: 12 };
+      };
+      prose.addEventListener('mouseup', () => { log.value += 'up ' + document.getSelection()!.toString() + '|'; });
+      prose.addEventListener('click', event => {
+        log.value += 'click ' + (event.target as Element).id + ' ' + document.getSelection()!.toString() + '|';
+      });
+      return { from: point('#lead', 0), to: point('#tail', 4) };
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#prose', point: points.from,
+      drop: { selector: '#prose', point: points.to } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const receipt = fixture.page.locator('output');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await receipt.textContent()).toBe('up Hold west|click prose Hold west|');
+    await fixture.page.evaluate(() => {
+      document.getSelection()!.removeAllRanges();
+      document.querySelector('output')!.value = '';
+      document.querySelector<HTMLParagraphElement>('#prose')!.style.removeProperty('user-select');
+    });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await receipt.textContent()).toBe('up |');
+  }, 120_000);
+
+  it('ordinary: a prose drag ends at the excluded inline boundary in either direction', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const points = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="prose" style="font:16px/24px monospace;white-space:pre">'
+        + '<span id="lead">Exit before </span><span id="tag" style="user-select:none">Warning <em id="end">tag</em></span>'
+        + '<span id="tail"> after hours.</span></p><output></output>';
+      const prose = document.querySelector('#prose')!, log = document.querySelector('output')!;
+      const box = prose.getBoundingClientRect(), range = document.createRange();
+      const point = (selector: string, offset: number) => {
+        range.setStart(document.querySelector(selector)!.firstChild!, offset);
+        range.collapse(true);
+        return { x: range.getBoundingClientRect().left - box.left + 0.1, y: 12 };
+      };
+      prose.addEventListener('pointerup', () => {
+        const selection = document.getSelection()!;
+        log.value = JSON.stringify([selection.toString(), selection.focusNode?.parentElement?.id, selection.focusOffset]);
+      });
+      return { from: point('#lead', 5), to: point('#tag', 4), backward: point('#tail', 6) };
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = (point: typeof points.from) => send('drag', { page, selector: '#prose', point,
+      drop: { selector: '#prose', point: points.to } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const receipt = fixture.page.locator('output');
+    expect(await drag(points.from)).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(JSON.parse((await receipt.textContent())!)).toEqual(['before ', 'end', 3]);
+    await fixture.page.evaluate(() => document.getSelection()!.removeAllRanges());
+    expect(await drag(points.backward)).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(JSON.parse((await receipt.textContent())!)).toEqual([' after', 'tail', 0]);
+  }, 120_000);
+
+  it('ordinary: a Shift-drag preserves a backward anchor and honors the selection veto and scope', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const points = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="prose" style="font:16px/24px monospace">Draft: Dock gate ready.</p>'
+        + '<p id="other">Another note</p><output></output>';
+      const prose = document.querySelector('#prose')!, log = document.querySelector('output')!;
+      const text = prose.firstChild!, selection = document.getSelection()!;
+      selection.setBaseAndExtent(text, 16, text, 11);
+      const box = prose.getBoundingClientRect(), range = document.createRange();
+      const point = (offset: number) => {
+        range.setStart(text, offset);
+        range.collapse(true);
+        return { x: range.getBoundingClientRect().left - box.left + 0.1, y: 12 };
+      };
+      prose.addEventListener('selectstart', event => event.preventDefault(), { once: true });
+      prose.addEventListener('pointerdown', event => {
+        log.value += (event as PointerEvent).shiftKey ? 'Shift|' : 'plain|';
+      });
+      return { from: point(12), to: point(7) };
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#prose', point: points.from, drag_modifiers: ['Shift'],
+      drop: { selector: '#prose', point: points.to } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const range = () => fixture.page.evaluate(() => {
+      const selection = document.getSelection()!;
+      return [selection.toString(), selection.anchorOffset, selection.focusOffset];
+    });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await range()).toEqual([' gate', 16, 11]);
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await range()).toEqual(['Dock gate', 16, 7]);
+    await fixture.page.evaluate(() => {
+      const other = document.querySelector('#other')!.firstChild!;
+      document.getSelection()!.setBaseAndExtent(other, 0, other, 7);
+    });
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await range()).toEqual(['Another', 0, 7]);
+    expect(await fixture.page.locator('output').textContent()).toBe('Shift|Shift|');
   }, 120_000);
 
   it('ordinary: double-click selects the pointed word before dblclick and honors a canceled mousedown', async () => {
@@ -2008,6 +6868,314 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(await log.textContent()).toBe(native);
   }, 120_000);
 
+  it('ordinary: a positioned pointer drag sends held moves inside an observed app control in a same-origin frame', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      const frame = document.createElement('iframe');
+      frame.title = 'Trim preview';
+      frame.style.cssText = 'width:350px;height:180px';
+      frame.srcdoc = '<div id="track" role="slider" aria-label="Trim" aria-valuenow="0" tabindex="0"'
+        + ' style="width:250px;height:40px;background:gray;user-select:none">Trim</div><output></output>';
+      document.body.replaceChildren(frame);
+    });
+    const child = fixture.page.frameLocator('iframe'), track = child.locator('#track');
+    await track.evaluate(element => {
+      const log = element.ownerDocument.querySelector('output')!;
+      let count = 0, delta = 0;
+      element.addEventListener('pointermove', event => {
+        const pointer = event as PointerEvent;
+        if (pointer.buttons !== 1) return;
+        count++;
+        delta += pointer.movementX;
+        element.setAttribute('aria-valuenow', String(pointer.clientX - element.getBoundingClientRect().left));
+      });
+      element.addEventListener('pointerup', () => {
+        log.value = JSON.stringify({ count, delta, value: element.getAttribute('aria-valuenow') });
+      });
+      for (const name of ['click', 'dragstart', 'drop']) element.addEventListener(name, () => { log.value += name; });
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'track');
+    expect(ref).toEqual(expect.stringMatching(/^e\d+$/));
+    const drag = await send('drag', { page, ref, point: { x: 30, y: 20 },
+      drop: { ref, point: { x: 186, y: 20 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(drag, drag.error?.message).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    const result = JSON.parse((await child.locator('output').textContent())!);
+    expect(result.value).toBe('186');
+    expect(result.count).toBeGreaterThan(1);
+    expect(result.delta).toBeGreaterThan(0);
+  }, 120_000);
+
+  it('ordinary: a modified app drag delivers boundary events and pointer focus in Chromium order', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="filter">Current filter</button>'
+        + '<main style="display:flex;user-select:none"><section id="staging" style="width:180px;height:60px">'
+        + '<button id="grip" style="width:100%;height:100%">Move route</button></section>'
+        + '<section id="tray" tabindex="0" style="width:180px;height:60px">Review tray</section></main><output></output>';
+      document.querySelector<HTMLButtonElement>('#filter')!.focus({ focusVisible: true } as FocusOptions);
+      const log = document.querySelector('output')!;
+      const grip = document.querySelector('#grip')!, staging = document.querySelector('#staging')!;
+      const tray = document.querySelector('#tray')!;
+      const record = (element: Element, type: string, once = false) => element.addEventListener(type, event => {
+        const mouse = event as MouseEvent;
+        if (type === 'focusin') {
+          log.value += 'focus:' + grip.matches(':focus-visible') + ' ';
+          return;
+        }
+        if (type !== 'pointerup' && mouse.buttons !== 1) return;
+        log.value += [type, mouse.buttons, mouse.shiftKey, (mouse.relatedTarget as Element | null)?.id ?? '',
+          document.activeElement?.id].join(':') + ' ';
+      }, { once });
+      record(grip, 'pointerdown');
+      record(grip, 'mousedown');
+      record(grip, 'focusin');
+      record(staging, 'pointerleave');
+      record(tray, 'pointerenter');
+      record(tray, 'mouseenter');
+      tray.addEventListener('pointermove', event => event.preventDefault());
+      record(tray, 'pointermove', true);
+      record(tray, 'mousemove', true);
+      record(tray, 'pointerup');
+      for (const type of ['dragstart', 'drop']) document.querySelector('main')!.addEventListener(type, () => { log.value += type; });
+    });
+    await setup();
+    const from = await fixture.page.locator('#grip').boundingBox(), to = await fixture.page.locator('#tray').boundingBox();
+    if (!from || !to) throw new Error('Drag endpoints need visible boxes');
+    await fixture.page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await fixture.page.keyboard.down('Shift');
+    try {
+      await fixture.page.mouse.down();
+      await fixture.page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 12 });
+      await fixture.page.mouse.up();
+    } finally {
+      await fixture.page.keyboard.up('Shift');
+    }
+    const log = fixture.page.locator('output');
+    const native = await log.textContent();
+    expect(native).toBe('pointerdown:1:true::filter mousedown:1:true::filter focus:false '
+      + 'pointerleave:1:true:tray:grip pointerenter:1:true:grip:grip mouseenter:1:true:grip:grip '
+      + 'pointermove:1:true::grip mousemove:1:true::grip pointerup:0:true::grip ');
+    await fixture.page.mouse.move(710, 414);
+    await setup();
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const result = await send('drag', { page, selector: '#grip', drop: { selector: '#tray' },
+      drag_modifiers: ['Shift'] }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(result, result.error?.message).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await log.textContent()).toBe(native);
+    await fixture.page.evaluate(() => document.querySelector('#tray')!.addEventListener('pointerleave', event => {
+      document.querySelector('output')!.value += 'left tray for ' + ((event as PointerEvent).relatedTarget as Element)?.id;
+    }, { once: true }));
+    const hovered = await send('hover', { page, selector: '#filter' }, BRIDGE_HOVER_OUTPUT_KEYS);
+    expect(hovered, hovered.error?.message).toMatchObject({ status: 'ok', outputs: { hovered: true } });
+    expect(await log.textContent()).toBe(native + 'left tray for filter');
+  }, 120_000);
+
+  it('ordinary: app-controlled drag keeps pointer events after a press veto and cancels when release is obstructed', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="grip">Reorder</button>'
+        + '<section id="tray" tabindex="0" style="width:300px;height:85px;margin-top:35px">Review tray</section><output></output>';
+      const grip = document.querySelector('#grip')!, tray = document.querySelector('#tray')!;
+      const log = document.querySelector('output')!;
+      grip.addEventListener('pointerdown', event => { event.preventDefault(); log.value += 'start '; });
+      grip.addEventListener('pointercancel', () => { log.value += 'cancel '; });
+      tray.addEventListener('pointerenter', event => {
+        if ((event as PointerEvent).buttons !== 1 || !document.body.hasAttribute('data-block')) return;
+        const box = tray.getBoundingClientRect();
+        const cover = document.createElement('div');
+        cover.id = 'obstruction';
+        cover.style.cssText = 'position:fixed;z-index:1000;background:white;left:' + box.left + 'px;top:' + box.top
+          + 'px;width:' + box.width + 'px;height:' + box.height + 'px';
+        document.body.append(cover);
+        document.body.removeAttribute('data-block');
+      });
+      tray.addEventListener('mouseenter', event => {
+        if ((event as MouseEvent).buttons === 1) log.value += 'mouse entry ';
+      });
+      document.addEventListener('pointermove', event => {
+        if (event.buttons !== 1) return;
+        if (event.target === tray && !log.value.endsWith('preview ')) log.value += 'preview ';
+      });
+      tray.addEventListener('pointerup', () => { log.value += 'release '; });
+      for (const type of ['mousedown', 'mouseup', 'click', 'dragstart', 'drop']) {
+        document.addEventListener(type, () => { log.value += type + ' '; });
+      }
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const args = { page, selector: '#grip', drop: { selector: '#tray' } };
+    const log = fixture.page.locator('output');
+    const expected = BRIDGE_DRAG_OUTPUT_KEYS.filter(key => key !== 'dragged');
+    expect(await send('drag', args, expected)).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await send('drag', { ...args, drop: { ...args.drop, point: { x: 301, y: 42 } } }, BRIDGE_DRAG_OUTPUT_KEYS))
+      .toMatchObject({ status: 'error', error: { code: 'value_not_applied', message: expect.stringMatching(/^drop\.point is outside/) } });
+    expect(await log.textContent()).toBe('');
+    await fixture.page.evaluate(() => { document.body.setAttribute('data-block', ''); });
+    expect(await send('drag', args, BRIDGE_DRAG_OUTPUT_KEYS)).toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
+    expect(await log.textContent()).toBe('start cancel ');
+    await fixture.page.locator('#obstruction').evaluate(node => { node.remove(); });
+    await log.evaluate((node: HTMLOutputElement) => { node.value = ''; });
+    expect(await send('drag', args, BRIDGE_DRAG_OUTPUT_KEYS)).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await log.textContent()).toBe('start mouse entry preview release ');
+  }, 120_000);
+
+  it('ordinary: pointer capture routes held moves and release, and honors explicit release', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="grip" style="width:120px;height:32px">Move</button>'
+        + '<div id="tray" style="width:260px;height:60px;margin-top:40px">Tray</div><output></output>';
+      const grip = document.querySelector('#grip')!, tray = document.querySelector('#tray')!;
+      const log = document.querySelector('output')!;
+      const original = Element.prototype.setPointerCapture;
+      let id = 0, sawTray = false;
+      grip.addEventListener('pointerdown', event => {
+        const press = event as PointerEvent;
+        id = press.pointerId;
+        sawTray = false;
+        grip.setPointerCapture(id);
+        log.value += 'down:' + grip.hasPointerCapture(id) + '|';
+      });
+      grip.addEventListener('gotpointercapture', event => {
+        log.value += 'got:' + ((event as PointerEvent).pointerId === id) + '|';
+      });
+      grip.addEventListener('lostpointercapture', event => {
+        log.value += 'lost:' + ((event as PointerEvent).pointerId === id) + ':' + grip.hasPointerCapture(id) + '|';
+      });
+      grip.addEventListener('pointermove', event => {
+        const pointer = event as PointerEvent;
+        if (pointer.buttons !== 1 || sawTray || pointer.clientY < tray.getBoundingClientRect().top) return;
+        sawTray = true;
+        log.value += 'over:' + (pointer.pointerId === id && grip.hasPointerCapture(id)) + '|';
+        if (grip.hasAttribute('data-release')) grip.releasePointerCapture(id);
+      });
+      grip.addEventListener('pointerup', () => { log.value += 'grip:' + grip.hasPointerCapture(id) + '|'; });
+      tray.addEventListener('pointerup', () => { log.value += 'tray:' + grip.hasPointerCapture(id) + '|'; });
+      log.addEventListener('read-capture-method', () => {
+        log.dataset.restored = String(Element.prototype.setPointerCapture === original);
+      });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const args = { page, selector: '#grip', point: { x: 40, y: 16 }, drop: { selector: '#tray', point: { x: 100, y: 36 } } };
+    const log = fixture.page.locator('output');
+    expect(await send('drag', args, BRIDGE_DRAG_OUTPUT_KEYS)).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await log.textContent()).toBe('down:true|got:true|over:true|grip:true|lost:true:false|');
+    await log.dispatchEvent('read-capture-method');
+    expect(await log.getAttribute('data-restored')).toBe('true');
+    await fixture.page.locator('#grip').evaluate(node => { node.setAttribute('data-release', ''); });
+    await log.evaluate((node: HTMLOutputElement) => { node.value = ''; });
+    expect(await send('drag', args, BRIDGE_DRAG_OUTPUT_KEYS)).toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await log.textContent()).toBe('down:true|got:true|over:true|lost:true:false|tray:false|');
+  }, 120_000);
+
+  it('ordinary: delegated pointer capture restores stationary hover after a vetoed compatibility press', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<section id="rail" style="padding:8px;width:150px"><button id="grip">Move</button></section>'
+        + '<div id="tray" style="margin-top:28px;width:260px;height:60px">Tray</div><div id="other">Other</div><output></output>';
+      const rail = document.querySelector('#rail')!, other = document.querySelector('#other')!;
+      const tray = document.querySelector('#tray')!, log = document.querySelector('output')!;
+      let pointerId = 0, released = false;
+      rail.addEventListener('pointerdown', event => {
+        const press = event as PointerEvent;
+        pointerId = press.pointerId;
+        other.setPointerCapture(pointerId);
+        rail.setPointerCapture(pointerId);
+        log.value += `capture:${other.hasPointerCapture(pointerId)}:${rail.hasPointerCapture(pointerId)}|`;
+        event.preventDefault();
+      });
+      rail.addEventListener('pointerup', event => {
+        log.value += `up:${(event as PointerEvent).pointerId === pointerId}:${rail.hasPointerCapture(pointerId)}|`;
+      });
+      rail.addEventListener('lostpointercapture', () => {
+        released = true;
+        log.value += `lost:${rail.hasPointerCapture(pointerId)}|`;
+      });
+      tray.addEventListener('pointerenter', event => {
+        const pointer = event as PointerEvent;
+        log.value += `enter:${pointer.relatedTarget === rail}:${pointer.buttons}:${pointer.pointerId === pointerId}|`;
+      });
+      tray.addEventListener('pointermove', () => { if (released) log.value += 'extra move|'; });
+      document.addEventListener('mouseup', () => { log.value += 'mouseup|'; });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    expect(await send('drag', { page, selector: '#grip', point: { x: 16, y: 10 },
+      drop: { selector: '#tray', point: { x: 100, y: 36 } } }, BRIDGE_DRAG_OUTPUT_KEYS))
+      .toMatchObject({ status: 'ok', outputs: { dragged: true } });
+    expect(await fixture.page.locator('output').textContent()).toBe('capture:false:true|up:true:true|lost:false|enter:true:0:true|');
+  }, 120_000);
+
+  it('ordinary: a native multi-select point drag advances the held range and commits once on release', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<select multiple size="6" id="list" style="width:250px">'
+        + '<option id="old" selected>Old</option><option id="start">Start</option><option id="middle">Middle</option>'
+        + '<option id="hold" disabled selected>Hold</option><option id="end">End</option></select><output></output>';
+      const list = document.querySelector<HTMLSelectElement>('#list')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['pointerdown', 'pointermove', 'pointerup', 'mouseup', 'input', 'change']) {
+        list.addEventListener(type, event => {
+          const selected = [...list.selectedOptions].map(row => row.id).join(',');
+          if (type === 'pointermove') {
+            if ((event as PointerEvent).buttons === 1 && selected === 'start,middle') log.dataset.held = selected;
+          } else log.value += type + ':' + selected + ' ';
+        });
+      }
+    });
+    const select = fixture.page.locator('#list');
+    const trace = fixture.page.locator('output');
+    const selected = () => select.evaluate((element: HTMLSelectElement) => [...element.selectedOptions].map(row => row.id));
+    const points = await select.evaluate((element: HTMLSelectElement) => {
+      const bounds = element.getBoundingClientRect();
+      return ['#start', '#end'].map(selector => {
+        const row = element.querySelector(selector)!.getBoundingClientRect();
+        return { x: row.left + row.width / 2 - bounds.left, y: row.top + row.height / 2 - bounds.top };
+      });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#list', point: points[0],
+      drop: { selector: '#list', point: points[1] } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    await select.evaluate(element => element.addEventListener('mousedown', event => event.preventDefault(), { once: true }));
+    expect(await drag()).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await selected()).toEqual(['old', 'hold']);
+    expect(await trace.textContent()).toBe('pointerdown:old,hold pointerup:old,hold mouseup:old,hold ');
+    await trace.evaluate((element: HTMLOutputElement) => { element.value = ''; });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await selected()).toEqual(['start', 'middle', 'end']);
+    expect(await trace.getAttribute('data-held')).toBe('start,middle');
+    expect(await trace.textContent()).toBe('pointerdown:old,hold pointerup:start,middle,end mouseup:start,middle,end '
+      + 'input:start,middle,end change:start,middle,end ');
+    expect(await send('press', { page, selector: '#list', key: 'Shift+ArrowUp' })).toMatchObject({ status: 'ok' });
+    expect(await selected()).toEqual(['start', 'middle']);
+  }, 120_000);
+
+  it('ordinary: listbox drag accepts observed option endpoints in the same authorized frame', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      const frame = document.createElement('iframe');
+      frame.title = 'Checklist';
+      frame.style.cssText = 'width:350px;height:180px';
+      frame.srcdoc = '<label>Checklist<select multiple size="4" style="width:240px">'
+        + '<option id="first">First</option><option disabled>Hold</option><option id="last">Last</option>'
+        + '<option selected>Other</option></select></label>';
+      document.body.replaceChildren(frame);
+    });
+    const list = fixture.page.frameLocator('iframe').locator('select');
+    expect(await list.inputValue()).toBe('Other');
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const options = browserControlEvidence(htmlOf(read), { whole: true, truncated: false })?.items
+      .find(control => control.label === 'Checklist')?.options;
+    const from = options?.find(option => option.label === 'Last')?.ref, to = options?.find(option => option.label === 'First')?.ref;
+    expect(from).toMatch(/^e\d+$/);
+    expect(to).toMatch(/^e\d+$/);
+    const drag = await send('drag', { page, ref: from, drop: { ref: to } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(drag, drag.error?.message).toMatchObject({ status: 'ok', outputs: { selected: true } });
+    expect(await list.evaluate((element: HTMLSelectElement) => [...element.selectedOptions].map(row => row.value)))
+      .toEqual(['First', 'Last']);
+  }, 120_000);
+
   it('ordinary: a native listbox option ref supports a modified mouse toggle', async () => {
     const { inspect, send, fixture } = await open('ordinary', '/keys');
     const setup = () => fixture.page.evaluate(() => {
@@ -2101,6 +7269,71 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
       expect(await send('press', { page, ref, key })).toMatchObject({ status: 'ok' });
       expect(await control.inputValue()).toBe(expected[index]);
     }
+  }, 120_000);
+
+  it('ordinary: computed layout evidence omits policies that do not apply to the rendered element', async () => {
+    const { inspect, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<main><section aria-label="Queue" data-recued-grid-auto-flow="dense"'
+        + ' style="grid-auto-flow:dense;flex-wrap:wrap;resize:horizontal;overflow:clip;transform-origin:0 0">Updates</section>'
+        + '<ol aria-label="Steps"><li style="list-style-position:inside;list-style-type:none">Review</li><li>Save</li></ol>'
+        + '<style>#flat li::marker{content:none}</style>'
+        + '<ol id="flat" aria-label="Memos" style="list-style-position:inside"><li>Open</li></ol>'
+        + '<p><a href="#footer" style="box-decoration-break:clone">Footer</a></p>'
+        + '<label>Date <input type="date" step="any" value="2026-05-05"></label>'
+        + '<label>Date and time <input type="datetime-local" step="any" value="2026-11-19T08:10:30"></label>'
+        + '<section aria-label="Visible" style="overflow-clip-margin:18px;position-anchor:--menu;position-area:bottom">Triage</section>'
+        + '<table aria-label="Routes" style="border-collapse:collapse;empty-cells:hide;border-spacing:12px 5px">'
+        + '<tr><td></td><td>Route</td></tr></table>'
+        + '<button style="pointer-events:none;cursor:help">Review details</button>'
+        + '<section aria-label="Block" style="justify-content:space-between;backface-visibility:hidden;column-fill:auto;grid-auto-rows:72px;'
+        + 'shape-outside:circle();text-underline-offset:9px;background-origin:content-box;align-items:center;'
+        + 'text-combine-upright:all;background-blend-mode:multiply;ruby-align:start;column-rule:4px solid red;'
+        + 'align-content:center;text-decoration-skip-ink:none;text-decoration-thickness:6px;'
+        + 'break-before:column;contain-intrinsic-width:86px;background-clip:padding-box">Updates</section>'
+        + '<svg role="img" aria-label="Route"><path d="M0 20H80" stroke="black" marker-end="url(#missing)"/></svg>'
+        + '<svg role="img" aria-label="Spacing diagram"><text x="20" y="40" textLength="60"'
+        + ' lengthAdjust="spacingAndGlyphs" style="white-space:pre">    </text></svg>'
+        + '<div style="columns:2;column-fill:auto;width:260px;height:120px"><p>First column</p>'
+        + '<span role="region" aria-label="Inline panel" style="break-before:column">Inline panel</span></div>'
+        + '<button style="outline-offset:5px">Confirm</button>'
+        + '<section aria-label="Unparented" style="display:grid;grid-template-columns:subgrid">Packing</section>'
+        + '<h2 style="column-span:all">Routes</h2><table style="display:block;border-collapse:collapse"><tr><td>Receipt</td></tr></table>'
+        + '</main>';
+    });
+    const html = htmlOf(await inspect({}));
+    expect(html).toContain('Updates');
+    expect(html).toContain('Footer');
+    expect(html).not.toMatch(/data-recued-(?:grid-auto-flow|flex-wrap|resize-axis|transform-origin|list-marker-position|box-decoration-break|date-step-base)/);
+    expect(html).not.toMatch(/data-recued-(?:overflow-clip-margin|subgrid-axes|column-span|anchor-position-area|empty-cells|cursor-hint)/);
+    expect(html).toContain('data-recued-border-collapse="collapse"');
+    expect(html).not.toMatch(/data-recued-(?:justify-content|backface-visibility|focus-outline-offset)/);
+    expect(html).not.toMatch(/data-recued-(?:column-fill|grid-auto-rows|shape-outside|underline-offset|background-origin|svg-marker-placement)/);
+    expect(html).not.toMatch(/data-recued-(?:datetime-local-step-base|align-items|text-combine-upright|background-blend-mode|ruby-align)/);
+    expect(html).not.toMatch(/data-recued-(?:column-rule|align-content|skip-ink)/);
+    expect(html).toContain('data-recued-svg-length-adjust="spacingAndGlyphs" data-recued-svg-label="Spacing diagram"');
+    expect(html).toContain('Inline panel');
+    expect(html).not.toMatch(/data-recued-(?:table-border-spacing|decoration-thickness|break-before-column|contain-intrinsic-width|background-box-clip)/);
+  }, 120_000);
+
+  it('ordinary: reads customized range ticks without running the control constructor again', async () => {
+    const { inspect, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<main><input is="observed-range" type="range" aria-label="Pickup time" step="10" value="5" list="steps">'
+        + '<datalist id="steps"><option value="15"><option value="20"></datalist><output id="constructors">0</output></main>';
+      const counter = document.getElementById('constructors')!;
+      let observing = false;
+      customElements.define('observed-range', class extends HTMLInputElement {
+        constructor() {
+          super();
+          if (observing) counter.textContent = String(Number(counter.textContent) + 1);
+        }
+      }, { extends: 'input' });
+      observing = true;
+    });
+    const html = htmlOf(await inspect({}));
+    expect(html).toContain('data-recued-range-ticks="[&quot;15&quot;]"');
+    expect(await fixture.page.locator('#constructors').textContent()).toBe('0');
   }, 120_000);
 
   it('ordinary: time arrows commit a minute with the native event ordering', async () => {
@@ -2370,6 +7603,119 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     await level.evaluate(input => input.addEventListener('mousedown', event => event.preventDefault(), { once: true }));
     expect(await click()).toMatchObject({ status: 'ok' });
     expect(await log.textContent()).toBe('pointerdown:10|pointerup:10|click:10|');
+  }, 120_000);
+
+  it('ordinary: a native range thumb drag respects RTL and step increments, and a veto stops a track start', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="level" type="range" aria-label="Level" dir="rtl" min="10" max="90" step="5"'
+        + ' value="30" style="width:216px;height:28px;padding:0"><output></output>';
+      const level = document.querySelector<HTMLInputElement>('#level')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['pointerdown', 'input', 'pointerup', 'change']) {
+        level.addEventListener(type, () => { log.value += type + ':' + level.value + '|'; });
+      }
+    });
+    const level = fixture.page.locator('#level');
+    const log = fixture.page.locator('output');
+    const box = (await level.boundingBox())!;
+    const from = { x: 158, y: 14 }, to = { x: 58, y: 14 };
+    await fixture.page.mouse.move(box.x + from.x, box.y + from.y);
+    await fixture.page.mouse.down();
+    await fixture.page.mouse.move(box.x + to.x, box.y + to.y, { steps: 12 });
+    await fixture.page.mouse.up();
+    const native = await log.textContent();
+    expect(native).toMatch(/^pointerdown:30\|input:35\|.+input:70\|pointerup:70\|change:70\|$/);
+    await level.evaluate((input: HTMLInputElement) => {
+      input.value = '30';
+      document.querySelector('output')!.value = '';
+      input.addEventListener('mousedown', event => event.preventDefault(), { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = (point = from) => send('drag', { page, selector: '#level', point, drop: { selector: '#level', point: to } },
+      BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(await drag({ x: 108, y: 14 })).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await log.textContent()).toBe('pointerdown:30|pointerup:30|');
+    await log.evaluate(output => { output.textContent = ''; });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { adjusted: true } });
+    expect(await log.textContent()).toBe(native);
+  }, 120_000);
+
+  it('ordinary: a slider track click snaps to enabled ticks before focusing the input', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="level" type="range" min="0" max="100" value="25" list="ticks"'
+        + ' style="display:block;width:216px;height:28px;padding:0;border:0;margin:0">'
+        + '<datalist id="ticks"><option value="25"><option value="75"></datalist><output></output>';
+      const level = document.querySelector<HTMLInputElement>('#level')!, log = document.querySelector('output')!;
+      for (const type of ['input', 'focus', 'change']) {
+        level.addEventListener(type, () => { log.value += type + ':' + level.value + '|'; });
+      }
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const click = () => send('click', { page, selector: '#level', click_point: { x: 154, y: 14 } });
+    const log = fixture.page.locator('output');
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe('input:75|focus:75|change:75|');
+    await fixture.page.locator('#level').evaluate((level: HTMLInputElement) => {
+      level.blur();
+      level.value = '25';
+      level.list!.options[1]!.disabled = true;
+      document.querySelector('output')!.value = '';
+    });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe('input:73|focus:73|change:73|');
+  }, 120_000);
+
+  it('ordinary: a native range drag snaps to a nearby enabled datalist value', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="level" type="range" min="0" max="100" value="25" list="ticks"'
+        + ' style="display:block;width:216px;height:28px;padding:0;border:0;margin:0">'
+        + '<datalist id="ticks"><option value="25"><option value="75"></datalist><output></output>';
+      const level = document.querySelector<HTMLInputElement>('#level')!, log = document.querySelector('output')!;
+      for (const type of ['pointerup', 'change']) {
+        level.addEventListener(type, () => { log.value += type + ':' + level.value + '|'; });
+      }
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#level', point: { x: 58, y: 14 },
+      drop: { selector: '#level', point: { x: 154, y: 14 } } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const log = fixture.page.locator('output');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { adjusted: true } });
+    expect(await log.textContent()).toBe('pointerup:75|change:75|');
+    await fixture.page.locator('#level').evaluate((level: HTMLInputElement) => {
+      level.value = '25';
+      level.list!.options[1]!.disabled = true;
+      document.querySelector('output')!.value = '';
+    });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { adjusted: true } });
+    expect(await log.textContent()).toBe('pointerup:73|change:73|');
+  }, 120_000);
+
+  it('ordinary: a customizable select opens after activation and Bridge moves focus within its real picker', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<style>select,::picker(select){appearance:base-select}</style>'
+        + '<button id="activate">Open review</button><select id="berth" aria-label="Berth">'
+        + '<option id="dock">North dock</option><option disabled>Closed berth</option><option id="gate">North gate</option></select>';
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'berth')!;
+    const state = () => fixture.page.locator('#berth').evaluate((list: HTMLSelectElement) =>
+      [list.matches(':open'), list.value, list.ownerDocument.activeElement?.id]);
+    await fixture.page.locator('#activate').click();
+    const press = (key: string) => send('press', { page, ref, key });
+    expect(await press('Space')).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual([true, 'North dock', 'dock']);
+    expect(await press('ArrowDown')).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual([true, 'North dock', 'gate']);
+    expect(await press('Enter')).toMatchObject({ status: 'error', error: { code: 'value_not_applied',
+      message: 'Confirm the highlighted option with Enter in the browser tab.' } });
+    expect(await state()).toEqual([true, 'North dock', 'gate']);
+    await fixture.page.keyboard.press('Enter');
+    expect(await state()).toEqual([false, 'North gate', 'berth']);
   }, 120_000);
 
   it('ordinary: a word deletion shares browser history with Undo and Redo', async () => {
@@ -2724,6 +8070,22 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(await fixture.page.getAttribute('body', 'data-events')).toBe(events);
   }, 120_000);
 
+  it('ordinary: Escape dismisses startup-grouped auto popovers and follows observed invokers after separate clicks', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/grouped-popovers');
+    const page = String((await inspect({})).outputs!.page);
+    const escape = () => send('press', { page, selector: ':focus', key: 'Escape' });
+    const trace = () => fixture.page.locator('output').textContent();
+    expect(await escape()).toMatchObject({ status: 'ok' });
+    expect(await trace()).toBe('child parent ');
+    expect(await fixture.page.locator(':popover-open').count()).toBe(0);
+
+    await fixture.page.locator('#launch').click();
+    await fixture.page.locator('#more').click();
+    expect(await escape()).toMatchObject({ status: 'ok' });
+    expect(await trace()).toBe('child parent child ');
+    expect(await fixture.page.locator(':popover-open').evaluateAll(open => open.map(node => node.id))).toEqual(['parent']);
+  }, 120_000);
+
   it('ordinary: Escape clears search before dismissing its auto popover and keeps the manual panel', async () => {
     const { inspect, send, fixture } = await open('ordinary', '/keys');
     const setup = () => fixture.page.evaluate(() => {
@@ -2885,9 +8247,9 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
       expect(html, gone).not.toContain(gone);
     }
     // D-335 slice R — a frame from this site is read in place, as a person sees it; it was dropped.
-    expect(html).toContain('<iframe><body><p>frame text</p></body></iframe>');
+    expect(html).toContain('<iframe data-recued-frame-inline="true"><body><p>frame text</p></body></iframe>');
     // The drawing goes and the picture's label stays.
-    expect(html).toContain('<svg role="img" aria-label="Icon"></svg>');
+    expect(html).toMatch(/<svg[^>]* role="img" aria-label="Icon"><\/svg>/u);
     // `display: contents` draws no box of its own, but what is inside it is shown.
     expect(html).toContain('<div><span>inside display contents</span></div>');
     expect(html).toContain('<p>Visible text <b>bold</b></p>');
@@ -2897,10 +8259,11 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
   it.each(PATHS)('%s: only the listed attributes and three readable class names are kept', async path => {
     const { inspect } = await open(path);
     const html = htmlOf(await inspect({}));
-    expect(html.startsWith('<body class="layout-root page-body extra-name">')).toBe(true);
-    expect(html).toContain('<a ref="e1" id="next" href="/next" aria-label="Next page">Next</a>');
+    expect(html).toMatch(/^<body[^>]* class="layout-root page-body extra-name">/u);
+    // The link opens elsewhere: the read says where as Recued's own marker (83b2257718), never the page's `target`.
+    expect(html).toContain('<a ref="e1" id="next" href="/next" aria-label="Next page" data-recued-link-target="_blank" data-recued-link-opener="isolate">Next</a>');
     expect(html).toContain('<header><h1 title="Heading title">Inspect fixture</h1></header>');
-    for (const gone of ['data-tracking', 'onclick', 'target=', 'rel=', 'data-x', 'tabindex', 'autocomplete',
+    for (const gone of ['data-tracking', 'onclick', ' target=', 'rel=', 'data-x', 'autocomplete',
       'fourth-name', 'hover:bg', '[mask]', 'x1y2', '"ab']) {
       expect(html, gone).not.toContain(gone);
     }
@@ -2915,7 +8278,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(refs.map(row => row.id)).toEqual(['next', 'save', 'custom', 'focusable', 'name', 'agree', 'gold', 'pw',
       'code', 'card', 'notes', 'stage', 'editor', 'panel', 'panel-link', 'panel-button', 'long-value']);
     expect(refs.map(row => row.ref)).toEqual(refs.map((_, index) => `e${index + 1}`));
-    for (const plain of ['<a name="anchor-only">', '<span id="unfocusable">', '<div id="plain">', '<label for="name">']) {
+    for (const plain of ['<a name="anchor-only">', '<span id="unfocusable" tabindex="-1" data-recued-tab-order="index:-1">', '<div id="plain">', '<label for="name">']) {
       expect(html, plain).toContain(plain);
     }
     // An editor takes one ref; its own paragraphs are part of it.
@@ -2925,12 +8288,12 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
   it.each(PATHS)('%s: fields show what they hold now, and protected ones keep no value', async path => {
     const { inspect } = await open(path);
     const html = htmlOf(await inspect({}));
-    expect(html).toContain('<input ref="e5" id="name" name="name" placeholder="Your name" value="Ada">');
+    expect(html).toContain('<input ref="e5" id="name" name="name" placeholder="Your name" data-recued-placeholder-shown="false" value="Ada">');
     expect(html).toContain('<input ref="e6" id="agree" type="checkbox" checked>');
     expect(html).toContain('<input ref="e7" id="gold" name="tier" type="radio">');
     expect(html).toContain('<button ref="e2" id="save" type="submit" disabled>Save</button>');
     // What was typed after load, not the markup.
-    expect(html).toContain('<textarea ref="e11" id="notes">typed later</textarea>');
+    expect(html).toContain('<textarea ref="e11" id="notes" data-recued-resize-axis="both">typed later</textarea>');
     expect(html).toContain('<select ref="e12" id="stage"><option value="">Choose</option>'
       + '<option value="won" selected>Closed won</option><option>Lost</option></select>');
     expect(html).toContain('<input ref="e8" id="pw" type="password">');
@@ -2950,12 +8313,12 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
 
   it.each(PATHS)('%s: a page past the cap is cut at an element, still closed, and says so', async path => {
     const { inspect } = await open(path, '/big');
-    const result = await inspect({});
+    const result = await inspect({ max_chars: BRIDGE_INSPECT_MAX_CHARS });
     const html = htmlOf(result);
     expect(result.outputs!.truncated).toBe(true);
     expect(html.length).toBeLessThanOrEqual(BRIDGE_INSPECT_MAX_CHARS);
     expect(html.length).toBeGreaterThan(BRIDGE_INSPECT_MAX_CHARS - 100);
-    expect(html.startsWith('<body><main><p>Paragraph 1 of the long page.</p>')).toBe(true);
+    expect(html).toMatch(/^<body[^>]*><main><p>Paragraph 1 of the long page\.<\/p>/u);
     expect(html.endsWith('.</p></main></body>')).toBe(true);
     expect(html.match(/<p>/g)!.length).toBe(html.match(/<\/p>/g)!.length);
     expect(html).not.toContain('Paragraph 3000 ');
@@ -3098,16 +8461,17 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const read = await inspect({});
     const html = htmlOf(read);
     const page = read.outputs!.page as string;
-    expect(html).toContain(`<iframe src="${base}/frame-inner" title="Same site"><body><p>Inside the frame.</p>`);
-    const innerButton = new RegExp(`<iframe src="${base}/frame-inner" title="Same site">.*?<button ref="(e\\d+)"`).exec(html)?.[1];
+    const sameSiteCapture = new RegExp(`<iframe src="${base}/frame-inner" title="Same site"[^>]*>([\\s\\S]*?)</iframe>`).exec(html)?.[1];
+    expect(sameSiteCapture).toContain('<body><p>Inside the frame.</p>');
+    const innerButton = refFor(sameSiteCapture ?? '', 'inner-button');
     expect(innerButton).toBeDefined();
-    const editor = /<iframe title="Editor"><body ref="(e\d+)" contenteditable="true"><p>Draft text<\/p><\/body><\/iframe>/.exec(html)?.[1];
+    const editor = /<iframe title="Editor"[^>]*><body ref="(e\d+)" contenteditable="true"><p>Draft text<\/p><\/body><\/iframe>/.exec(html)?.[1];
     expect(editor).toBeDefined();
     const named = new RegExp(`<iframe src="${other}/frame-inner" title="Other site" page="(\\d+:[\\w-]+)"></iframe>`).exec(html);
     expect(named).not.toBeNull();
     const framePage = named![1]!;
     expect(framePage).not.toBe(page);
-    expect(html).not.toContain('data-recued-frame');
+    expect(html).not.toMatch(/\sdata-recued-frame=/);
 
     // In place: the same-site frame's button by the page's own handle, and the editor typed into.
     expect(await send('click', { page, ref: innerButton })).toMatchObject({ status: 'ok', outputs: { clicked: true } });
@@ -3147,7 +8511,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(panel).toBe('e14');
     const region = await inspect({ page, ref: panel });
     expect(region.outputs!.page).toBe(page);
-    expect(htmlOf(region)).toBe('<section ref="e14" id="panel"><a ref="e15" id="panel-link" href="/a">Panel link</a>'
+    expect(htmlOf(region)).toBe('<section ref="e14" id="panel" tabindex="0" data-recued-tab-order="index:0"><a ref="e15" id="panel-link" href="/a">Panel link</a>'
       + '<button ref="e16" id="panel-button">Go</button></section>');
     // A selector reads a region too, and a second whole read numbers nothing anew.
     expect(htmlOf(await inspect({ selector: '#stage' }))).toMatch(/^<select ref="e12" id="stage">/);
@@ -3159,7 +8523,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const page = (await inspect({})).outputs!.page;
     // The page marked another element `ref="e1"`; e1 is still the link.
     expect(htmlOf(await inspect({ page, ref: 'e1' }))).toBe(
-      '<a ref="e1" id="next" href="/next" aria-label="Next page">Next</a>');
+      '<a ref="e1" id="next" href="/next" aria-label="Next page" data-recued-link-target="_blank" data-recued-link-opener="isolate">Next</a>');
     // And the page's own scripts cannot see the map.
     expect(await fixture.page.evaluate(() => 'recuedPageRefs' in window)).toBe(false);
   }, 60_000);
@@ -3458,6 +8822,131 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
       .toMatchObject({ status: 'ok', outputs: { page: big.page, html: '<p>Paragraph 1 of the long page.</p>' } });
   }, 60_000);
 
+  it.each(PATHS)('%s: mouse focus changes button guidance and preserves the hint for a text field', async path => {
+    const { inspect, send, fixture } = await open(path, '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="origin">Filters</button><button id="sort" type="button">Sort</button>'
+        + '<input id="reference" value="LR-41"><output></output>';
+      const log = document.querySelector('output')!;
+      for (const id of ['sort', 'reference']) {
+        const control = document.getElementById(id)!;
+        control.addEventListener('focusin', () => { log.value += id + ':' + control.matches(':focus-visible') + ' '; });
+      }
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const keyboardFocus = () => fixture.page.locator('#origin').evaluate((node: HTMLElement) => {
+      const options: FocusOptions & { focusVisible: boolean } = { focusVisible: true };
+      node.focus(options);
+      return node.matches(':focus-visible');
+    });
+    expect(await keyboardFocus()).toBe(true);
+    expect(await send('click', { page, selector: '#sort' })).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    expect(await keyboardFocus()).toBe(true);
+    expect(await send('click', { page, selector: '#reference' })).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    expect(await fixture.page.locator('#reference').inputValue()).toBe('LR-41');
+    expect(await fixture.page.locator('output').textContent()).toBe('sort:false reference:true ');
+  }, 120_000);
+
+  it.each(PATHS)('%s: a right-click delivers the observed page context menu with the secondary button at the point', async path => {
+    const { inspect, send, fixture } = await open(path, '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<canvas id="yard" width="240" height="120" aria-label="Yard canvas"></canvas><output></output>';
+      const canvas = document.querySelector('#yard')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['pointerdown', 'mousedown', 'contextmenu', 'pointerup', 'mouseup', 'auxclick', 'click']) {
+        canvas.addEventListener(type, event => {
+          const mouse = event as MouseEvent;
+          if (type === 'contextmenu') event.preventDefault();
+          log.value += JSON.stringify([type, mouse.button, mouse.buttons, mouse.offsetX, mouse.offsetY, mouse.defaultPrevented]) + '\n';
+        });
+      }
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'yard')!;
+    const result = await send('click', { page, ref, click_button: 'right', click_point: { x: 30, y: 22 } });
+    expect(result).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    const expected = ['pointerdown', 'mousedown', 'contextmenu', 'pointerup', 'mouseup', 'auxclick'].map((type, index) =>
+      JSON.stringify([type, 2, index < 3 ? 2 : 0, 30, 22, type === 'contextmenu']));
+    expect(await fixture.page.locator('output').textContent()).toBe(expected.join('\n') + '\n');
+  }, 120_000);
+
+  it.each(PATHS)('%s: a right-click focuses an enabled control before its menu and honors press vetoes and disabled state', async path => {
+    const { inspect, send, fixture } = await open(path, '/keys');
+    const setup = (mode: string) => fixture.page.evaluate(mode => {
+      document.body.innerHTML = '<form><input id="reference" value="DX-917"><button id="action"'
+        + (mode === 'disabled' ? ' disabled' : '') + '>Release</button></form><output></output>'
+        + '<span id="unboxed" style="display:contents"><span>Inline target</span></span>';
+      const form = document.querySelector('form')!;
+      const reference = document.querySelector<HTMLInputElement>('#reference')!;
+      const log = document.querySelector('output')!;
+      reference.focus();
+      for (const type of ['pointerdown', 'mousedown', 'contextmenu', 'pointerup', 'mouseup', 'auxclick', 'click', 'submit']) {
+        form.addEventListener(type, event => {
+          if (type === 'submit' || type === 'contextmenu' || type === mode) event.preventDefault();
+          log.value += type + ':' + (document.activeElement?.id || 'page') + (event.defaultPrevented ? '!' : '') + ' ';
+        });
+      }
+      document.querySelector('#unboxed')!.addEventListener('click', () => { log.value += 'primary activation '; });
+    }, mode);
+    const traces = {
+      enabled: 'pointerdown:reference mousedown:reference contextmenu:action! pointerup:action mouseup:action auxclick:action ',
+      mousedown: 'pointerdown:reference mousedown:reference! contextmenu:reference! pointerup:reference mouseup:reference auxclick:reference ',
+      pointerdown: 'pointerdown:reference! contextmenu:reference! pointerup:reference auxclick:reference ',
+      disabled: 'pointerdown:reference contextmenu:page! pointerup:page auxclick:page ',
+    };
+    for (const [mode, expected] of Object.entries(traces)) {
+      await setup(mode);
+      const page = String((await inspect({})).outputs!.page);
+      const args = { page, selector: '#action' };
+      expect(await send('click', { ...args, click_button: 'right' })).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+      expect(await fixture.page.locator('#reference').inputValue()).toBe('DX-917');
+      if (mode === 'disabled') {
+        expect(await fixture.page.locator('#action').isDisabled()).toBe(true);
+        expect(await send('click', args)).toMatchObject({ status: 'error' });
+      }
+      expect(await send('click', { page, selector: '#unboxed', click_button: 'right' })).toMatchObject({ status: 'error' });
+      expect(await fixture.page.locator('output').textContent()).toBe(expected);
+    }
+  }, 120_000);
+
+  it.each(PATHS)('%s: a middle-click sends auxiliary events and opens a link unless the page cancels', async path => {
+    const { inspect, send, fixture } = await open(path, '/keys');
+    const original = fixture.page;
+    await original.evaluate(() => {
+      document.body.innerHTML = '<a id="briefing" href="/second?view=briefing">Open briefing</a><output></output>';
+      const link = document.querySelector('#briefing')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick']) {
+        link.addEventListener(type, event => {
+          const mouse = event as MouseEvent;
+          log.value += `${type}:${mouse.button}:${mouse.buttons} `;
+          if (type === 'auxclick' && link.hasAttribute('data-veto')) event.preventDefault();
+        });
+      }
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'briefing')!;
+    const context = original.context();
+    const previous = context.pages();
+    const click = () => send('click', { page, ref, click_button: 'middle' });
+    const sequence = 'pointerdown:1:4 mousedown:1:4 pointerup:1:0 mouseup:1:0 auxclick:1:0 ';
+    try {
+      expect(await click()).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+      expect(new URL(original.url()).pathname).toBe('/keys');
+      const opened = context.pages().filter(tab => !previous.includes(tab));
+      expect(opened.map(tab => new URL(tab.url()).search)).toEqual(['?view=briefing']);
+      expect(await original.locator('output').textContent()).toBe(sequence);
+      await original.locator('#briefing').evaluate(element => { element.setAttribute('data-veto', ''); });
+      expect(await click()).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+      expect(context.pages().filter(tab => !previous.includes(tab))).toEqual(opened);
+      expect(await original.locator('output').textContent()).toBe(sequence.repeat(2));
+    } finally {
+      for (const tab of context.pages()) if (!previous.includes(tab)) await tab.close();
+    }
+  }, 120_000);
+
   it('ordinary: a page opens in a new tab, leaves the open one alone, and answers its page', async () => {
     const { send, fixture } = await open('ordinary');
     const before = (await listed(send)).length;
@@ -3497,6 +8986,99 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
         .toBe('keydown:review|keypress:' + (moveOn === 'keydown' ? 'code' : 'review') + '|keyup:code|');
       expect(await fixture.page.locator('#code').evaluate(field => document.activeElement === field)).toBe(true);
     }
+  }, 120_000);
+
+  it('ordinary: SVG controls drawn as shapes remain actionable in a scoped outline', async () => {
+    const { fixture, inspect, send } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<section id="map"><svg width="320" height="96" aria-label="Facility map">'
+        + '<g id="harbor" role="button" tabindex="0" aria-label="Harbor marker">'
+        + '<rect width="100" height="70"></rect></g>'
+        + '<circle id="shore" role="button" tabindex="0" aria-label="Shore marker" cx="160" cy="30" r="22"></circle>'
+        + '<g role="button" tabindex="0" aria-label="Hidden marker" aria-hidden="true"><rect x="210" width="50" height="70"></rect></g>'
+        + '<path d="M270,15h22v50z"></path></svg></section><output></output>';
+      const output = document.querySelector('output')!;
+      for (const id of ['harbor', 'shore']) {
+        document.getElementById(id)!.addEventListener('click', () => { output.value += id + ' '; });
+      }
+    });
+    const capture = await inspect({ selector: '#map' });
+    const html = htmlOf(capture);
+    const outline = outlinePage(html).shown.join('\n');
+    const targets = browserInteractionTargets(html, { whole: false, truncated: false });
+    expect(targets).toMatchObject({ items_complete: true, source_complete: true, captured_clickable_controls: 2 });
+    expect(targets.items.map(({ tag, label, role, actions }) => ({ tag, label, role, actions }))).toEqual([
+      { tag: 'g', label: 'Harbor marker', role: 'button', actions: ['click'] },
+      { tag: 'circle', label: 'Shore marker', role: 'button', actions: ['click'] },
+    ]);
+    const page = String(capture.outputs!.page);
+    for (const { label, ref } of targets.items) {
+      expect(outline).toContain(label + '](' + ref);
+      expect(await send('click', { page, ref })).toMatchObject({ status: 'ok' });
+    }
+    expect(await fixture.page.locator('output').textContent()).toBe('harbor shore ');
+  }, 120_000);
+
+  it('ordinary: an SVG XLink pointer gesture lands on a painted shape away from its blank center', async () => {
+    const { fixture, inspect, send } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<svg width="320" height="88" xmlns:xlink="http://www.w3.org/1999/xlink">'
+        + '<a id="map-link" xlink:href="#depot" aria-label="Depot"><rect id="west" x="10" y="20" width="50" height="40"></rect>'
+        + '<rect x="250" y="20" width="50" height="40"></rect></a></svg>'
+        + '<output></output><section id="depot" tabindex="-1" style="margin-top:900px">Depot</section>';
+      const output = document.querySelector('output')!;
+      for (const type of ['pointerdown', 'pointerup', 'click']) document.addEventListener(type, event => {
+        const pointer = event as MouseEvent;
+        const hit = document.elementFromPoint(pointer.clientX, pointer.clientY);
+        output.value += type + ':' + (event.target as Element).id + '/' + hit?.id + ' ';
+      });
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<a\b[^>]* ref="(e\d+)"/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(await send('click', { page, ref })).toMatchObject({ status: 'ok' });
+    expect(await fixture.page.locator('output').textContent()).toBe('pointerdown:west/west pointerup:west/west click:west/west ');
+    expect(fixture.page.url()).toBe(base + '/keys#depot');
+  }, 120_000);
+
+  it('ordinary: an observed SVG XLink link activates by Enter and rejects a changed destination', async () => {
+    const { fixture, inspect, send } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="180" height="50">'
+        + '<a id="map-link" tabindex="0" xlink:href="#old"><rect width="180" height="50">'
+        + '</rect><title>Depot checkpoint</title></a></svg><output></output>'
+        + '<section tabindex="-1" id="current" style="margin-top:900px">Depot</section>';
+      const output = document.querySelector('output')!;
+      for (const type of ['keydown', 'click', 'keyup']) document.addEventListener(type, event => {
+        const id = (event.target as Element).id;
+        output.value += type + ':' + id + (type === 'click' ? ':' + (event as MouseEvent).detail : '') + ' ';
+      });
+      document.querySelector<SVGAElement>('#map-link')!.focus({ preventScroll: true });
+    });
+    const refOf = (html: string) => /<a\b[^>]* ref="(e\d+)"[^>]*>/.exec(html)?.[1];
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const old = refOf(htmlOf(opening));
+    expect(old).toMatch(/^e\d+$/);
+    expect(htmlOf(opening)).toContain('xlink:href="#old"');
+    await fixture.page.locator('#map-link').evaluate(node =>
+      node.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#current'));
+    expect(await send('press', { page, ref: old, key: 'Enter' })).toMatchObject({ status: 'error' });
+    const trace = () => fixture.page.locator('output').textContent();
+    expect(await trace()).toBe('');
+    const current = refOf(htmlOf(await inspect({ page })));
+    expect(current).toMatch(/^e\d+$/);
+    await fixture.page.locator('#map-link').evaluate(node =>
+      node.addEventListener('click', event => event.preventDefault(), { once: true }));
+    const enter = () => send('press', { page, ref: current, key: 'Enter' });
+    expect(await enter()).toMatchObject({ status: 'ok' });
+    expect(fixture.page.url()).toBe(base + '/keys');
+    expect(await trace()).toBe('keydown:map-link click:map-link:0 keyup:map-link ');
+    expect(await enter()).toMatchObject({ status: 'ok' });
+    expect(fixture.page.url()).toBe(base + '/keys#current');
+    expect(await trace()).toContain('keydown:map-link click:map-link:0 keyup:current ');
+    expect(await fixture.page.evaluate(() => document.activeElement?.id)).toBe('current');
   }, 120_000);
 
   it('ordinary: modified Enter opens the focused link and honors vetoes and a changed destination', async () => {

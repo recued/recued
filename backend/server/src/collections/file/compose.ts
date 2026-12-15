@@ -18,7 +18,8 @@
  */
 
 import type Database from 'better-sqlite3';
-import type { CollectionInstanceRow, FileCollectionCaps } from '@recued/contracts';
+import { RpcError, type CollectionInstanceRow, type FileCollectionCaps } from '@recued/contracts';
+import { resolve } from 'node:path';
 import type { KernelDispatchers } from '@recued/ingredients';
 import type { AuditLogStore } from '@recued/storage';
 import { createBackfillAuditRecorder } from '../../triggers/backfill-audit.js';
@@ -30,6 +31,7 @@ import {
 import {
   createAdapterRegistry,
   isMutationCapable,
+  probeAdapter,
   type FileAdapterEvent,
   type FileAdapterInstance,
   type FileAdapterRegistry,
@@ -51,6 +53,15 @@ import {
   type FileDispatcherDeps,
 } from './dispatcher.js';
 import type { EnrollDeps } from './enroll.js';
+import {
+  folderPathChanged,
+  folderPathDestination,
+  folderPathFiles,
+  folderPathSourceRevision,
+  indexedFolderRevision,
+  reviewFolderPath,
+  type FolderPathService,
+} from './folder-path.js';
 import {
   createWatchedFolders,
   type WatchedFolders,
@@ -149,6 +160,7 @@ export const composeFileStack = (
   const starting = new Map<string, FileAdapterInstance>();
   let watched: WatchedFolders | undefined;
   const lifecycleTails = new Map<string, Promise<void>>();
+  const changingPaths = new Set<string>();
   let closed = false;
   let disposePromise: Promise<void> | null = null;
 
@@ -205,9 +217,18 @@ export const composeFileStack = (
 
   const startLiveAdapterUnlocked = async (
     row: Pick<CollectionInstanceRow, 'slug'>,
+    replacement?: {
+      config: Record<string, unknown>;
+      caps: FileCollectionCaps;
+      verify(): Promise<void>;
+      commit(): Promise<void>;
+    },
   ): Promise<void> => {
-    if (closed) return;
-    if (liveAdapters.has(row.slug)) return;
+    if (closed) {
+      if (replacement) throw new RpcError('not_configured', 'The file service is stopping.', 503);
+      return;
+    }
+    if (!replacement && liveAdapters.has(row.slug)) return;
 
     // Lifecycle callbacks carry snapshots across awaits. Re-read the row so a
     // concurrent delete cannot start an orphan adapter and a config update
@@ -217,10 +238,14 @@ export const composeFileStack = (
       throw new Error(`file-stack: instance row missing for slug '${row.slug}'`);
     }
 
-    const config = stored.config;
+    const config = replacement?.config ?? stored.config;
+    // Keep the replacement isolated until it has completed its first walk
+    // and the owner's review has been checked against both folders.
+    let pending: FileAdapterEvent[] | undefined = replacement ? [] : undefined;
+    let replacementError: unknown;
 
     const markStartDegraded = (): void => {
-      if (closed) return;
+      if (closed || pending) return;
       try {
         instances.updateAuthState('file', row.slug, { auth_state: 'degraded' });
       } catch (err) {
@@ -235,7 +260,7 @@ export const composeFileStack = (
       // Fresh enroll/update/resync rows passed through probe already, but boot
       // rehydration reads persisted JSON directly. Re-assert the same closed
       // D-110 boundary so a legacy/corrupt OAuth row cannot start an adapter.
-      caps = validateD110FileCaps(stored.adapter_type, stored.caps);
+      caps = validateD110FileCaps(stored.adapter_type, replacement?.caps ?? stored.caps);
     } catch (err) {
       log('warn', `file-stack: invalid persisted caps for '${row.slug}'`, {
         err: err instanceof Error ? err.message : String(err),
@@ -258,25 +283,27 @@ export const composeFileStack = (
     // before the adapter starts, so the walk's `present` events land.
     const folder = stored.adapter_type === 'fs' ? watched?.open(row.slug) : undefined;
     let backfillRecorder: ReturnType<typeof createBackfillAuditRecorder> | undefined;
-    const deliver = async (event: FileAdapterEvent): Promise<void> => {
-      if (closed) return;
+    let instance: FileAdapterInstance;
+    const isActive = () => !closed && (starting.get(row.slug) === instance || liveAdapters.get(row.slug) === instance);
+    const deliver = async (event: FileAdapterEvent, refresh = false): Promise<void> => {
+      if (!isActive()) return;
+      if (pending) { pending.push(event); return; }
       if (folder) {
-        const result = await folder.ingest(event);
+        const result = await folder.ingest(event, isActive, refresh);
         // Counts the walk's files; the recorder ignores anything after it.
         if (result.outcome === 'stored') backfillRecorder?.recordImport(result.mtime);
         else if (result.outcome === 'failed') backfillRecorder?.recordFailure();
       }
-      await onEvent(row.slug, event);
+      if (isActive()) await onEvent(row.slug, event);
     };
-
-    let instance: FileAdapterInstance;
     try {
       instance = factory.create({
         slug: row.slug,
         config,
         caps,
         onDegraded: (err) => {
-          if (closed) return;
+          if (!isActive()) return;
+          if (pending) { replacementError = err; return; }
           log('error', `file-stack: adapter runtime degraded for '${row.slug}'`, {
             err: err instanceof Error ? err.message : String(err),
           });
@@ -308,12 +335,38 @@ export const composeFileStack = (
       log: (level, msg, data) => log(level, msg, data),
     });
     backfillRecorder = recorder;
-    folder?.beginWalk();
+    if (!replacement) folder?.beginWalk();
     // Reachable by `disposeAll` until this start ends (`startTrackedUnlocked`).
     starting.set(row.slug, instance);
+    let restartPrevious = false;
     try {
       await instance.start();
+      if (replacement) {
+        if (closed || replacementError || instance.walkErrors?.() !== 0)
+          throw new RpcError('probe_failed', 'The destination folder could not finish starting.', 422);
+        await replacement.verify();
+        const hadPrevious = liveAdapters.has(row.slug);
+        await stopLiveAdapterUnlocked(row.slug, true);
+        restartPrevious = hadPrevious;
+        if (closed || replacementError) throw folderPathChanged();
+        await replacement.commit();
+      }
     } catch (err) {
+      if (replacement) {
+        starting.delete(row.slug);
+        try { await instance.stop(); }
+        catch (stopError) { log('warn', 'Stopping the replacement folder failed', { slug: row.slug, err: stopError }); }
+        if (restartPrevious && !closed) {
+          try { await startLiveAdapterUnlocked(row); }
+          catch (restartError) {
+            log('warn', 'Restarting the original folder failed', { slug: row.slug, err: restartError });
+            throw new RpcError('adapter_start_failed', 'The path change failed. Re-sync the original folder connection.', 503);
+          }
+        }
+        if (err instanceof RpcError) throw err;
+        log('warn', 'Starting the replacement folder failed', { slug: row.slug, err });
+        throw new RpcError('adapter_start_failed', 'Recued could not start the destination folder.', 422);
+      }
       // A walk a stop cut short throws too: it is not complete, so nothing it
       // did not reach is taken for removed.
       await folder?.endWalk({ complete: false });
@@ -328,9 +381,20 @@ export const composeFileStack = (
       await recorder.finish('failed');
       throw err;
     }
+    if (pending) {
+      const initialEvents = pending;
+      pending = undefined;
+      if (!closed) liveAdapters.set(row.slug, instance);
+      folder?.beginWalk();
+      // Queue the complete initial walk in order before accepting subsequent
+      // watcher events. Refresh text even if the two files share metadata.
+      await Promise.all(initialEvents.map(event => deliver(event, true).catch(err => {
+        log('warn', 'Indexing the moved folder failed', { slug: row.slug, err });
+      })));
+    }
     // `start()` resolved after the adapter's walk: a stored file it did not
     // see is gone, unless the walk could not read part of the folder.
-    await folder?.endWalk({ complete: instance.walkErrors?.() === 0 });
+    await folder?.endWalk({ complete: !closed && instance.walkErrors?.() === 0 });
 
     if (closed) {
       // disposeAll may have closed admission while an initial scan was in
@@ -406,9 +470,10 @@ export const composeFileStack = (
    *  adapter alone. */
   const startTrackedUnlocked = async (
     row: Parameters<typeof startLiveAdapterUnlocked>[0],
+    replacement?: Parameters<typeof startLiveAdapterUnlocked>[1],
   ): Promise<void> => {
     try {
-      await startLiveAdapterUnlocked(row);
+      await startLiveAdapterUnlocked(row, replacement);
     } finally {
       starting.delete(row.slug);
     }
@@ -457,9 +522,75 @@ export const composeFileStack = (
     fileMove: (input) => handleFileMove(dispatchDeps, input),
   };
 
+  const folderPathSource = (slug: string) => {
+    if (!watched || closed) throw new RpcError('not_configured', 'Folder path changes are unavailable on this server.', 503);
+    const row = instances.get('file', slug);
+    if (!row) throw new RpcError('not_found', 'This file source was removed.', 404);
+    const path = row.config.path;
+    if (row.adapter_type !== 'fs' || typeof path !== 'string' || !path)
+      throw new RpcError('bad_request', 'Choose a local watched folder.', 400);
+    return { row, path, revision: folderPathSourceRevision(instances, row) };
+  };
+  const indexedFiles = (slug: string) => watched?.get(slug)?.indexedFiles() ?? [];
+  const folderPath: FolderPathService = {
+    async preview({ slug, path }) {
+      const source = folderPathSource(slug);
+      const destination = await folderPathDestination(path);
+      if (resolve(source.path) === destination.path)
+        throw new RpcError('conflict', 'This connection already uses that folder path.', 409);
+      const files = await folderPathFiles(destination, source.row.config);
+      if (folderPathSource(slug).revision !== source.revision) throw folderPathChanged();
+      return reviewFolderPath(source.path, source.revision, indexedFiles(slug), destination, files);
+    },
+    apply: ({ slug, path, revision }) => serializeLifecycle(slug, async () => {
+      if (isServerPausedIn(db)) throw new RpcError('server_paused', 'Resume the server to change the folder path.', 409);
+      changingPaths.add(slug);
+      try {
+        const source = folderPathSource(slug);
+        const destination = await folderPathDestination(path);
+        if (resolve(source.path) === destination.path)
+          throw new RpcError('conflict', 'This connection already uses that folder path.', 409);
+        const config = { ...source.row.config, path: destination.path };
+        const files = await folderPathFiles(destination, config);
+        const indexed = indexedFiles(slug);
+        const reviewedIndex = indexedFolderRevision(indexed);
+        if (reviewFolderPath(source.path, source.revision, indexed, destination, files).revision !== revision)
+          throw folderPathChanged();
+        let caps: FileCollectionCaps;
+        try {
+          caps = await probeAdapter(fsAdapterFactory, config);
+        } catch {
+          throw new RpcError('probe_failed', 'Recued could not open the destination folder.', 422);
+        }
+        await startTrackedUnlocked({ slug }, {
+          config, caps,
+          async verify() {
+            const checked = await folderPathFiles(destination, config);
+            if (reviewFolderPath(source.path, source.revision, indexedFiles(slug), destination, checked).revision !== revision)
+              throw folderPathChanged();
+          },
+          async commit() {
+            const location = await folderPathDestination(destination.path);
+            const current = folderPathSource(slug);
+            if (location.path !== destination.path || location.identity !== destination.identity
+              || current.revision !== source.revision
+              || indexedFolderRevision(indexedFiles(slug)) !== reviewedIndex) throw folderPathChanged();
+            if (isServerPausedIn(db)) throw new RpcError('server_paused', 'Resume the server to change the folder path.', 409);
+            instances.upsert({ ...current.row, config, caps });
+          },
+        });
+        return { path: destination.path };
+      } finally {
+        changingPaths.delete(slug);
+      }
+    }),
+  };
+
   const enrollDeps: EnrollDeps = {
     instances,
     adapters,
+    folderPath,
+    isChangingFolderPath: (slug) => changingPaths.has(slug),
     onEnrolled: (row) => closed ? Promise.resolve() : startLiveAdapter(row),
     onDeleted: (slug) => closed ? Promise.resolve() : deleteLiveAdapter(slug),
     onResync: (row) => closed ? Promise.resolve() : resyncLiveAdapter(row),

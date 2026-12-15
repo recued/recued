@@ -1,6 +1,7 @@
 /** D-405 slice 4 — the "Set up" page: each line from what the server says, the step on each, and a read
  *  that fails said on its own line, never read as "nothing to set up". A stub DOM, not a browser: the
  *  webclient suite has none (the route needs createElement, append/remove, attributes and clicks). */
+import { RpcError } from '@recued/contracts';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -60,6 +61,19 @@ const rows = (root: FakeNode): Array<{ key: string; state: string; text: string;
   });
 const summary = (root: FakeNode): string => all(root).find((n) => n.attributes.has(SETUP_SUMMARY_ATTR))!.textContent;
 
+/** D-410 slice 4b — AI automations' lines, as the server words them (`ai_automation.setup`). */
+const DESK_TODO = {
+  recipe_id: 'answer-customer-support-mail', automation_id: 'dsh_desk', name: 'Front desk', state: 'todo',
+  text: '“Front desk” is switched on, in rehearsal.',
+  gaps: [
+    { key: 'model', text: 'Where its AI runs is not chosen, so no email is handed to it.' },
+    { key: 'knowledge', text: 'Recued could not read its notes.', unreadable: true },
+  ],
+};
+const DESK_DONE = { ...DESK_TODO, state: 'done', gaps: [] };
+const SALES_DONE = { ...DESK_DONE, automation_id: 'dsh_sales', name: 'Sales desk', text: '“Sales desk” is switched on, in rehearsal.' };
+const RETURNS_OFF = { recipe_id: 'returns-desk', name: 'Returns desk', state: 'todo', text: '“Returns desk” is not switched on.', gaps: [] };
+
 const BODY_PACK = { slug: 'body-signals', name: 'Body signals', installed: true, missing_things: [{ type_id: 'body', type_name: 'Body' }] };
 const LEDGER = { slug: 'expense-ledger', name: 'Expense Ledger', installed: true };
 
@@ -92,6 +106,8 @@ describe('the Set up page', () => {
     expect(rows(root()).map((row) => `${row.key} ${row.state}`)).toEqual([
       'chat done', 'feature:mail done', 'feature:calendar done', 'feature:file done', 'packs done', 'recipes done',
     ]);
+    expect(all(root()).filter((node) => node.attributes.has('data-setup-section'))
+      .map((node) => node.attributes.get('data-setup-section'))).toEqual(['ready']);
     expect(rows(root()).find((row) => row.key === 'packs')?.text).toContain('The pack you installed has what it needs.');
   });
 
@@ -119,6 +135,8 @@ describe('the Set up page', () => {
     const { root } = mount({ features: async () => { throw new Error('offline'); } });
     await flush();
     expect(rows(root()).find((row) => row.key === 'features')).toMatchObject({ state: 'unknown' });
+    const checks = all(root()).find((node) => node.attributes.get('data-setup-section') === 'checks')!;
+    expect(rows(checks).map((row) => row.key)).toEqual(['features']);
     expect(text(root())).toContain('Recued could not check your mail, calendar and files.');
     expect(summary(root())).toBe('Nothing else to set up that Recued could check.');
   });
@@ -435,6 +453,38 @@ describe('the Set up page while it is open', () => {
     }
   });
 
+  it('D-410 slice 4b — a dish or a trigger changed, or a pack: the AI automations read again, quietly', async () => {
+    vi.useFakeTimers();
+    try {
+      let answer = { automations: [DESK_TODO] };
+      const aiAutomations = vi.fn(async () => answer as never);
+      const features = vi.fn(async () => ALL_THREE);
+      const { root, events } = live({ aiAutomations, features });
+      await flush();
+      expect(lineState(root(), 'automation:dsh_desk')).toBe('todo');
+      answer = { automations: [DESK_DONE] };
+      events.emit('automation_rule_changed', { mechanism: 'dish' });
+      events.emit('automation_rule_changed', { mechanism: 'event_trigger' });
+      vi.advanceTimersByTime(500);
+      // Read again, and meanwhile the line still says what it said.
+      expect(lineState(root(), 'automation:dsh_desk')).toBe('todo');
+      await flush();
+      expect(aiAutomations).toHaveBeenCalledTimes(2);
+      expect(lineState(root(), 'automation:dsh_desk')).toBe('done');
+      // A dish or a trigger cannot change the rest of the page, so nothing else is read again.
+      expect(features).toHaveBeenCalledTimes(1);
+      // A pack removed may take an automation with it, or the app one looks up.
+      answer = { automations: [] };
+      events.emit('pack_uninstalled', { slug: 'customer-support-reply-desk' });
+      vi.advanceTimersByTime(500);
+      await flush();
+      expect(aiAutomations).toHaveBeenCalledTimes(3);
+      expect(rows(root()).filter((row) => row.key.startsWith('automation'))).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('closed: it stops listening, and nothing reads again', async () => {
     vi.useFakeTimers();
     try {
@@ -452,5 +502,94 @@ describe('the Set up page while it is open', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('D-410 slice 4b — a line for each AI automation (§17.3)', () => {
+  const automationRows = (root: FakeNode) => rows(root).filter((row) => row.key.startsWith('automation'));
+
+  it('each in the server\'s words, its gaps under it, its step its own page or Switch on; one to set up is counted', async () => {
+    const { root } = mount({ aiAutomations: async () => ({ automations: [DESK_TODO, SALES_DONE, RETURNS_OFF] }) as never });
+    await flush();
+    expect(automationRows(root())).toEqual([
+      {
+        key: 'automation:dsh_desk', state: 'todo', href: '#automation/dishes/dsh_desk',
+        text: '○ “Front desk” is switched on, in rehearsal. Where its AI runs is not chosen, so no email is handed to it.'
+          + ' Recued could not read its notes. Open automation',
+      },
+      { key: 'automation:recipe:returns-desk', state: 'todo', href: '#automation/returns-desk', text: '○ “Returns desk” is not switched on. Switch on' },
+      { key: 'automation:dsh_sales', state: 'done', href: '#automation/dishes/dsh_sales', text: '✓ “Sales desk” is switched on, in rehearsal. Open automation' },
+    ]);
+    // Each step names the automation it opens.
+    expect(all(root()).filter((node) => node.tagName === 'A' && node.attributes.get('href')!.startsWith('#automation'))
+      .map((node) => node.attributes.get('aria-label'))).toEqual(['Open automation “Front desk”', 'Switch on “Returns desk”', 'Open automation “Sales desk”']);
+    const needs = all(root()).find((node) => node.attributes.get('data-setup-section') === 'needs-setup')!;
+    expect(automationRows(needs).map((row) => row.key)).toEqual(['automation:dsh_desk', 'automation:recipe:returns-desk']);
+    // The front desk's gaps and the returns desk, not yet on.
+    expect(summary(root())).toBe('2 things to set up.');
+  });
+
+  it('none: no heading and no line, and the page still says everything is set up', async () => {
+    const { root } = mount({ aiAutomations: async () => ({ automations: [] }) });
+    await flush();
+    expect(automationRows(root())).toEqual([]);
+    expect(text(root())).not.toContain('AI automations');
+    expect(summary(root())).toBe('Everything here is set up.');
+  });
+
+  it('a server without the call has no AI automation: no line, and nothing it could not check', async () => {
+    const { root } = mount({ aiAutomations: async () => { throw new RpcError('unknown_method', 'no such method', 404); } });
+    await flush();
+    expect(automationRows(root())).toEqual([]);
+    expect(summary(root())).toBe('Everything here is set up.');
+  });
+
+  it('⛔ a read that fails, or an answer it cannot show, says so on its own line, never "none"', async () => {
+    const answers: Array<() => Promise<unknown>> = [
+      async () => { throw new RpcError('internal', 'boom', 500); },
+      async () => ({}),
+      async () => ({ automations: [{ ...DESK_TODO, name: '' }] }),
+      async () => ({ automations: [{ ...DESK_TODO, gaps: [{ key: 'model' }] }] }),
+      async () => ({ automations: [{ ...DESK_TODO, automation_id: null }] }),
+    ];
+    for (const answer of answers) {
+      const { root } = mount({ aiAutomations: answer as never });
+      await flush();
+      expect(automationRows(root())).toEqual([{
+        key: 'automations', state: 'unknown', href: '#automation', text: '· Recued could not read your AI automations. Open Automation',
+      }]);
+      expect(summary(root())).toBe('Nothing else to set up that Recued could check.');
+    }
+  });
+
+  it('⛔ a line Recued could not read all of is unknown, never done, and not counted; so is a state this app does not know', async () => {
+    for (const state of ['unknown', 'paused']) {
+      const { root } = mount({ aiAutomations: async () => ({ automations: [{ ...DESK_DONE, state }] }) as never });
+      await flush();
+      expect(automationRows(root()).map((row) => row.state)).toEqual(['unknown']);
+      expect(summary(root())).toBe('Nothing else to set up that Recued could check.');
+    }
+  });
+
+  it('read again in full (Refresh): checking once more, no line meanwhile, then the new answer', async () => {
+    let answer: Promise<unknown> = Promise.resolve({ automations: [DESK_TODO] });
+    const { root, route } = mount({ aiAutomations: () => answer as never });
+    await flush();
+    expect(automationRows(root()).map((row) => row.key)).toEqual(['automation:dsh_desk']);
+    let land: (value: unknown) => void = () => undefined;
+    answer = new Promise((resolve) => { land = resolve; });
+    route.refresh();
+    await flush();
+    expect(summary(root())).toBe('Checking…');
+    expect(automationRows(root())).toEqual([]);
+    land({ automations: [DESK_DONE] });
+    await flush();
+    expect(automationRows(root()).map((row) => `${row.key} ${row.state}`)).toEqual(['automation:dsh_desk done']);
+  });
+
+  it('says it is checking until its AI automations are read, with no line meanwhile', () => {
+    const { root } = mount({ aiAutomations: () => new Promise(() => undefined) });
+    expect(summary(root())).toBe('Checking…');
+    expect(automationRows(root())).toEqual([]);
   });
 });

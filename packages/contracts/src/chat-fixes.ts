@@ -10,6 +10,7 @@
  *  read by a model: the model reads a result's `result`, not its side fields. */
 import { COLLECTION_GRANT_PREFIX, PRIMITIVE_GRANT_PREFIX, RECIPE_GRANT_PREFIX, TOPIC_GRANT_PREFIX } from './grant-entry.js';
 import type { RunNeed } from './run-needs.js';
+import { isOpTermRefusal } from './op-term-checks.js';
 
 /** D-405 slice 2 (2026-11-19) — the owner's core features a message can ask about with none connected:
  *  the Connections page's own lanes (a mailbox, a calendar, a file source), by their lane ids. */
@@ -162,7 +163,9 @@ const SWITCH_PREFIXES = [PRIMITIVE_GRANT_PREFIX, RECIPE_GRANT_PREFIX, COLLECTION
  *  dialog, not yet under a chat answer. */
 const isRunNeed = (value: unknown): value is Exclude<RunNeed, { kind: 'browser' }> => {
   if (value === null || typeof value !== 'object') return false;
-  const need = value as { kind?: unknown; step_id?: unknown };
+  const need = value as { kind?: unknown; step_id?: unknown; refusal?: unknown };
+  // D-410 slice 1c — a call refused at its record: well formed only with its refusal, which the fix links from.
+  if (need.kind === 'record') return typeof need.step_id === 'string' && isOpTermRefusal(need.refusal);
   return (need.kind === 'connection' || need.kind === 'program' || need.kind === 'switch')
     && typeof need.step_id === 'string';
 };
@@ -201,7 +204,9 @@ export const chatFixesOf = (value: unknown): ChatFix[] => {
         ? `switch:${need.ingredient_id}:${need.operation_id}`
         : need.kind === 'program'
           ? `program:${need.pack_slug ?? need.tool ?? need.step_id}:${need.problem}`
-          : `connection:${need.slot}:${need.connection_name ?? ''}:${need.problem}`;
+          : need.kind === 'record'
+            ? `record:${need.refusal.record.read_op}:${need.refusal.record.id ?? ''}:${need.refusal.cause}`
+            : `connection:${need.slot}:${need.connection_name ?? ''}:${need.problem}`;
       checked = { kind: 'run_need', need };
     } else if (fix.kind === 'switch' && typeof fix.entry_key === 'string' && typeof fix.label === 'string'
       && SWITCH_PREFIXES.some((prefix) => (fix.entry_key as string).startsWith(prefix))) {

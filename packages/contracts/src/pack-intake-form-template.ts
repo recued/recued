@@ -352,11 +352,17 @@ export const validatePackIntakeFormTemplate = (
     });
   }
   const rule = t.submission_processing_rule;
-  if (isRecord(rule) && typeof rule.target_kind === 'string'
-    && !(matrix.allowed_target_kinds as ReadonlyArray<string>).includes(rule.target_kind)) {
+  const targets = isRecord(rule) ? [
+    rule.target_kind,
+    ...(Array.isArray(rule.request_type_targets)
+      ? rule.request_type_targets.map(route => isRecord(route) ? route.target_kind : undefined) : []),
+  ] : [];
+  const disallowedTarget = targets.find(kind => typeof kind === 'string'
+    && !(matrix.allowed_target_kinds as ReadonlyArray<string>).includes(kind));
+  if (disallowedTarget !== undefined) {
     failures.push({
       code: 'pack_template_target_kind',
-      detail: `submission_processing_rule.target_kind '${rule.target_kind}' is not pack-shippable — a pack template may only target ${matrix.allowed_target_kinds.join('|')}; the destination is the owner's decision at "Use template"`,
+      detail: `Destination '${String(disallowedTarget)}' is outside the allowed destinations for pack templates (${matrix.allowed_target_kinds.join('|')}). The owner chooses a destination when using the template.`,
     });
   }
 

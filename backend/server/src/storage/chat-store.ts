@@ -25,6 +25,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { createFileAttachmentLifecycle } from './file-attachment-lifecycle.js';
+import { createChatSavedDraftStore, ensureChatSavedDraftSchema, type ChatSavedDraftStore } from './chat-saved-draft-store.js';
 import type Database from 'better-sqlite3';
 import { REQUEST_EVIDENCE_LIMITS, type RequestEvidenceWindow } from '../chat-request-evidence.js';
 import {
@@ -43,6 +44,7 @@ import {
   type ChatDataDiagnosisResolution,
   type ChatHistoryCursor,
   type ChatMessage,
+  type ChatEgressCall,
   type ChatEgressPacket,
   type ChatMessageAttachment,
   type ChatMessageRole,
@@ -53,7 +55,10 @@ import {
   type ChatPickerTarget,
   type ChatProvenanceRef,
   type ChatSession,
+  isOwnerQuestionSource,
+  type ChatQuestionRevisionDraft,
   type ChatSessionBranchRequest,
+  type ChatSessionBranchResult,
   type ChatSessionContributor,
   type ChatSessionSummary,
   type ChatSessionListCursor,
@@ -148,9 +153,14 @@ export const ensureChatSchema = (db: Database.Database): void => {
       creation_id TEXT PRIMARY KEY,
       session_id TEXT UNIQUE REFERENCES chat_sessions(session_id) ON DELETE SET NULL,
       source_session_id TEXT NOT NULL,
-      source_message_id TEXT NOT NULL
+      source_message_id TEXT NOT NULL,
+      source_kind TEXT NOT NULL DEFAULT 'answer' CHECK (source_kind IN ('answer','question'))
     );
   `);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('chat_session_branches') WHERE name='source_kind'").get()) {
+    db.exec("ALTER TABLE chat_session_branches ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'answer' CHECK (source_kind IN ('answer','question'))");
+  }
+  ensureChatSavedDraftSchema(db);
 
   // Replace the old partial recency index, rather than maintaining a third
   // index on every message. The tie-break key also covers archived histories.
@@ -324,22 +334,26 @@ export const ensureChatSchema = (db: Database.Database): void => {
       ON chat_messages (session_id, target_server, ts)
       WHERE target_server != 'self';
 
-    -- Per-message egress history: the aliased, model-bound prompt(s) actually
-    -- sent to the LLM for this assistant turn — one row per AI call (the tool
-    -- loop reinvokes), encrypted at rest under the same chat sub-DEK as message
-    -- content. The "what we sent" transparency surface; lazy-read on expand, not
-    -- loaded with the message list. FK CASCADE = retention follows its message
-    -- (delete the message / session and the egress copy goes with it).
+    -- Retain completed model calls' aliased Chat input, before provider
+    -- formatting, under the same chat sub-DEK as message content.
     CREATE TABLE IF NOT EXISTS chat_egress (
       message_id        TEXT    NOT NULL,
       call_index        INTEGER NOT NULL,
       prompt_encrypted  BLOB    NOT NULL,
       model_id          TEXT    NOT NULL,
+      provider          TEXT,
+      answered_model_id TEXT,
       ts                INTEGER NOT NULL,
       PRIMARY KEY (message_id, call_index),
       FOREIGN KEY (message_id) REFERENCES chat_messages (message_id) ON DELETE CASCADE
     );
   `);
+
+  const egressCols = new Set(
+    (db.prepare('PRAGMA table_info(chat_egress)').all() as { name: string }[]).map(column => column.name),
+  );
+  if (!egressCols.has('provider')) db.exec('ALTER TABLE chat_egress ADD COLUMN provider TEXT');
+  if (!egressCols.has('answered_model_id')) db.exec('ALTER TABLE chat_egress ADD COLUMN answered_model_id TEXT');
 
   // D-177 N.11 rule 5 (5.f) — server-stamped contributor on chat session
   // items. Guarded additive column for chat_messages tables created before
@@ -482,6 +496,7 @@ export const ensureChatSchema = (db: Database.Database): void => {
       tier                       INTEGER NOT NULL,
       classification             TEXT NOT NULL,
       args_encrypted             TEXT NOT NULL,
+      revision_note_encrypted    TEXT,
       resource_review_encrypted  TEXT,
       args_hash                  TEXT NOT NULL,
       target_instance            TEXT,
@@ -496,6 +511,8 @@ export const ensureChatSchema = (db: Database.Database): void => {
       hold_run_id                TEXT,
       hold_lapsed_at             INTEGER,
       hold_replaced_at           INTEGER,
+      hold_withdrawn             TEXT,
+      hold_unstopped_at          INTEGER,
       value_labels_encrypted     TEXT,
       memory_conflicts_encrypted TEXT,
       hold_always_allow          TEXT,
@@ -542,6 +559,7 @@ export const ensureChatSchema = (db: Database.Database): void => {
       .map((row) => row.name),
   );
   if (!planCols.has('resource_review_encrypted')) db.exec('ALTER TABLE chat_plans ADD COLUMN resource_review_encrypted TEXT');
+  if (!planCols.has('revision_note_encrypted')) db.exec('ALTER TABLE chat_plans ADD COLUMN revision_note_encrypted TEXT');
   if (!planCols.has('retry_of_plan_id')) {
     db.exec('ALTER TABLE chat_plans ADD COLUMN retry_of_plan_id TEXT');
   }
@@ -550,6 +568,10 @@ export const ensureChatSchema = (db: Database.Database): void => {
   if (!planCols.has('hold_lapsed_at')) db.exec('ALTER TABLE chat_plans ADD COLUMN hold_lapsed_at INTEGER');
   // D-343 — when a newer version of the same call replaced the hold (`hold.replaced_at`).
   if (!planCols.has('hold_replaced_at')) db.exec('ALTER TABLE chat_plans ADD COLUMN hold_replaced_at INTEGER');
+  // D-410 slice 4a — why an AI automation withdrew the hold, beside `hold_replaced_at` (`hold.withdrawn`).
+  if (!planCols.has('hold_withdrawn')) db.exec('ALTER TABLE chat_plans ADD COLUMN hold_withdrawn TEXT');
+  // D-410 slice 10 — when the hold went because nobody stopped it in its time (`hold.unstopped_at`).
+  if (!planCols.has('hold_unstopped_at')) db.exec('ALTER TABLE chat_plans ADD COLUMN hold_unstopped_at INTEGER');
   // D-329 — the names of the records a proposal's args name (`value_labels`).
   if (!planCols.has('value_labels_encrypted')) db.exec('ALTER TABLE chat_plans ADD COLUMN value_labels_encrypted TEXT');
   // D-336 slice G — the notes in memory a held save meets.
@@ -874,6 +896,7 @@ interface SessionRow {
   content_revision: number;
   branch_source_session_id?: string | null;
   branch_source_message_id?: string | null;
+  branch_source_kind?: string | null;
 }
 
 interface MessageRow {
@@ -913,13 +936,25 @@ const CHAT_CONTRIBUTOR_SET: ReadonlySet<ChatSessionContributor> = new Set([
   'tool_result',
 ]);
 
-interface EgressRow {
-  message_id: string;
+interface EgressCallRow {
   call_index: number;
-  prompt_encrypted: string;
   model_id: string;
+  provider: string | null;
+  answered_model_id: string | null;
   ts: number;
 }
+
+interface EgressRow extends EgressCallRow {
+  prompt_encrypted: string;
+}
+
+const egressCallFromRow = (row: EgressCallRow): ChatEgressCall => ({
+  call_index: row.call_index,
+  model_id: row.model_id,
+  ...(row.provider ? { provider: row.provider } : {}),
+  ...(row.provider && row.answered_model_id ? { answered_model_id: row.answered_model_id } : {}),
+  ts: row.ts,
+});
 
 /** D-174 R28 Slice A — per-pair global chat-model default config keys. The
  *  persisted value is a `source_id` (`slot_1` | `slot_2` | `free_pool`); the
@@ -1043,6 +1078,7 @@ const sessionFromRow = (
     ...(row.title ? { title: row.title } : {}),
     ...(row.branch_source_session_id && row.branch_source_message_id ? { branch_origin: {
       session_id: row.branch_source_session_id, message_id: row.branch_source_message_id,
+      ...(row.branch_source_kind === 'question' ? { kind: 'question' as const } : {}),
     } } : {}),
     picker_state: { current: row.picker_state_target as ChatPickerTarget },
     model_routing: {
@@ -1389,6 +1425,7 @@ const messageFromRow = async (
     ? answeredWithoutModelOf(parseMessageMetadataObject(row.metadata_blob).answered_without_model) : undefined;
   const reached_round_limit = role === 'assistant'
     && parseMessageMetadataObject(row.metadata_blob).reached_round_limit === true;
+  const readOnly = role === 'user' && parseMessageMetadataObject(row.metadata_blob).read_only === true;
   return {
     id: row.message_id,
     session_id: row.session_id,
@@ -1419,6 +1456,7 @@ const messageFromRow = async (
     ...(notice ? { notice } : {}),
     ...(answered_without_model ? { answered_without_model } : {}),
     ...(reached_round_limit ? { reached_round_limit: true as const } : {}),
+    ...(readOnly ? { read_only: true as const } : {}),
     contributor: CHAT_CONTRIBUTOR_SET.has(
       row.contributor as ChatSessionContributor,
     )
@@ -1472,6 +1510,11 @@ export interface AppendMessageInput {
    *  Optional only so an absent/unknown producer can be stamped ineligible
    *  rather than widening recall by default. */
   execution_source?: ExecutionSource;
+  /** 2026-12-01 (the owner, of D-412: "yes", to messages from their enrolled Telegram account counting as theirs for the
+   *  approval records only) — a messenger turn's own message from the connection's enrolled owner (the turn's
+   *  `owner_verified`, D-408 slice 7). Server-set; stamped `messenger:owner_verified`, which only the request records
+   *  read (`readRequestEvidenceWindow`), never recall. Ignored on any other row. */
+  sender_verified?: true;
   /** Defaults to `Date.now()`. */
   ts?: number;
   tool_calls?: ChatToolCall[];
@@ -1509,6 +1552,7 @@ export interface AppendMessageInput {
   answered_without_model?: { from?: ChatAnswerSource };
   /** 2026-11-21 — an assistant row whose turn ended at its round limit (`ChatMessage.reached_round_limit`). */
   reached_round_limit?: true;
+  read_only?: true;
   /** The turn writing this row. Optional so a caller outside a turn (or an
    *  older one not yet passing it) writes NULL rather than a fabricated id. */
   turn_id?: string;
@@ -1543,6 +1587,10 @@ export const CHAT_MESSAGE_RECALL_ELIGIBILITY = {
   OWNER_AUTHENTICATED_CHAT: 'chat:owner_authenticated',
   UNAUTHENTICATED_CHAT: 'chat:not_owner_authenticated',
   UNAUTHENTICATED_MESSENGER: 'messenger:not_owner_authenticated',
+  /** 2026-12-01 — a messenger turn's own message from the connection's enrolled owner (`AppendMessageInput.sender_verified`):
+   *  its turn counts for the owner's request records (what waits for their answer, what was approved, cancelled or done),
+   *  and for nothing else. Recall reads `chat:owner_authenticated` alone, so D-213 still holds it back. */
+  OWNER_VERIFIED_MESSENGER: 'messenger:owner_verified',
   INELIGIBLE: 'ineligible',
 } as const;
 
@@ -1703,13 +1751,15 @@ export interface ChatRecallSourcePage {
 }
 
 export interface ChatStore {
+  /** Available when the store has the server's Chat encryption key provider. */
+  savedDrafts?: ChatSavedDraftStore;
   /** Present on the production SQLite adapter; optional for older adapters. */
   toolCalls?: ChatToolCallStore;
   failToolCallSources?(session_id: string, turn_id: string): void;
   createSession(input: CreateSessionInput): ChatSession;
   getSession(session_id: string): ChatSession | null;
   canBranchFromSession?(session: ChatSession): boolean;
-  branchSession?(request: ChatSessionBranchRequest, now?: number): Promise<{ session_id: string; created: boolean }>;
+  branchSession?(request: ChatSessionBranchRequest, now?: number): Promise<ChatSessionBranchResult & { created: boolean }>;
   listSessions(): ChatSessionSummary[];
   /** Optional for older adapters. Counts only the batch and one lookahead row. */
   listSessionsPage?(input: {
@@ -1945,8 +1995,8 @@ export interface ChatStore {
     message_id: string,
     packets: ReadonlyArray<ChatEgressPacket>,
   ): Promise<void>;
-  /** Read back a message's egress packets (decrypted), ordered by call. */
-  getEgress(session_id: string, message_id: string): Promise<ChatEgressPacket[]>;
+  listEgress(session_id: string, message_id: string): ChatEgressCall[];
+  getEgress(session_id: string, message_id: string, call_index?: number): Promise<ChatEgressPacket[]>;
 }
 
 /** Build the chat store CRUD layer over the schema landed by
@@ -2002,7 +2052,8 @@ export const createChatStore = (
     )
   `);
   const getSessionStmt = db.prepare<{ session_id: string }>(
-    `SELECT s.*, b.source_session_id AS branch_source_session_id, b.source_message_id AS branch_source_message_id
+    `SELECT s.*, b.source_session_id AS branch_source_session_id, b.source_message_id AS branch_source_message_id,
+       b.source_kind AS branch_source_kind
        FROM chat_sessions s LEFT JOIN chat_session_branches b ON b.session_id = s.session_id
       WHERE s.session_id = @session_id`,
   );
@@ -2362,13 +2413,21 @@ export const createChatStore = (
      WHERE session_id = @session_id
        AND message_id = @message_id
   `);
+  const egressAnswer = `m.session_id = @session_id AND m.message_id = @message_id
+    AND m.role = 'assistant' AND m.target_server = 'self'`;
   const insertEgressStmt = db.prepare(`
-    INSERT INTO chat_egress (message_id, call_index, prompt_encrypted, model_id, ts)
-    VALUES (@message_id, @call_index, @prompt_encrypted, @model_id, @ts)
+    INSERT INTO chat_egress (message_id, call_index, prompt_encrypted, model_id, provider, answered_model_id, ts)
+    SELECT m.message_id, @call_index, @prompt_encrypted, @model_id, @provider, @answered_model_id, @ts
+    FROM chat_messages m WHERE ${egressAnswer}
   `);
-  const listEgressStmt = db.prepare<{ message_id: string }>(
-    `SELECT * FROM chat_egress WHERE message_id = @message_id ORDER BY call_index ASC`,
-  );
+  const egressRows = `FROM chat_egress e JOIN chat_messages m ON m.message_id = e.message_id WHERE ${egressAnswer}`;
+  const listEgressStmt = db.prepare<{ session_id: string; message_id: string }>(`
+    SELECT e.call_index, e.model_id, e.provider, e.answered_model_id, e.ts
+    ${egressRows} ORDER BY e.call_index ASC
+  `);
+  const getEgressStmt = db.prepare<{ session_id: string; message_id: string; call_index: number | null }>(`
+    SELECT e.* ${egressRows} AND (@call_index IS NULL OR e.call_index = @call_index) ORDER BY e.call_index ASC
+  `);
 
   // Pending ownership is process-local. Rows present when this store instance
   // starts have no surviving finalizer and are reconciled to the honest
@@ -2819,53 +2878,85 @@ export const createChatStore = (
   const branchPrefixStmt = db.prepare(`SELECT * FROM chat_messages
     WHERE session_id=? AND role IN ('user','assistant') AND (ts, message_id) <= (?, ?)
     ORDER BY ts, message_id`);
-  const getBranchReceiptStmt = db.prepare('SELECT session_id,source_session_id,source_message_id FROM chat_session_branches WHERE creation_id=?');
+  const getBranchReceiptStmt = db.prepare('SELECT session_id,source_session_id,source_message_id,source_kind FROM chat_session_branches WHERE creation_id=?');
   const insertBranchReceiptStmt = db.prepare(`INSERT INTO chat_session_branches
-    (creation_id, session_id, source_session_id, source_message_id) VALUES (?,?,?,?)`);
-  const readBranchPrefix = (request: ChatSessionBranchRequest): { source: ChatSession; rows: BranchRow[] } => {
+    (creation_id, session_id, source_session_id, source_message_id, source_kind) VALUES (?,?,?,?,?)`);
+  const readBranchPrefix = (request: ChatSessionBranchRequest, copyPrefix: boolean) => {
+    const question = request.kind === 'question';
+    const noun = question ? 'question' : 'answer';
     const source = getSession(request.session_id);
     if (!source) throw new RpcError('not_found', 'The original chat is unavailable.', 404);
-    if (!canBranchFromSession(source)) throw new RpcError('bad_request', 'Choose an answer in a local chat.', 400);
-    const anchor = replyRowStmt.get({ session_id: request.session_id, message_id: request.message_id }) as MessageRow | undefined;
-    if (!anchor || anchor.role !== 'assistant' || anchor.target_server !== 'self') {
-      throw new RpcError('not_found', 'Choose a saved answer in this chat.', 404);
+    if (!canBranchFromSession(source)) throw new RpcError('bad_request', `Choose a saved ${noun} in a local chat.`, 400);
+    const anchor = replyRowStmt.get({ session_id: request.session_id, message_id: request.message_id }) as BranchRow | undefined;
+    if (!anchor || anchor.role !== (question ? 'user' : 'assistant') || anchor.target_server !== 'self') {
+      throw new RpcError('not_found', `Choose a saved ${noun} in this chat.`, 404);
+    }
+    const origin = parseMessageMetadataObject(anchor.metadata_blob).execution_source;
+    if (question && ((anchor.contributor ?? 'user') !== 'user'
+      || (origin !== undefined && (!isExecutionSource(origin) || !isOwnerQuestionSource(origin))))) {
+      throw new RpcError('bad_request', 'Choose a question you sent in this chat.', 400);
     }
     if (anchor.turn_id && hasTable('chat_turn_queue') && db.prepare(`SELECT 1 FROM chat_turn_queue
       WHERE session_id=? AND turn_id=? AND status IN ('queued','running','cancelling')`).get(source.id, anchor.turn_id)) {
       throw new RpcError('conflict', 'Wait for this answer to finish before branching.', 409);
     }
-    const rows = branchPrefixStmt.all(source.id, anchor.ts, anchor.message_id) as BranchRow[];
+    const rows = copyPrefix ? branchPrefixStmt.all(source.id, anchor.ts, anchor.message_id) as BranchRow[] : [anchor];
     if (rows.some(row => row.target_server !== 'self' || row.recall_contract_id !== null
       || row.recall_eligibility === CHAT_MESSAGE_RECALL_ELIGIBILITY.UNAUTHENTICATED_MESSENGER)) {
-      throw new RpcError('bad_request', 'Choose an answer whose history is local to this server.', 400);
+      throw new RpcError('bad_request', `Choose a ${noun} whose history is local to this server.`, 400);
     }
     if (rows.some(row => row.source_lifecycle === 'pending')) {
       throw new RpcError('conflict', 'Wait for the conversation to finish saving before branching.', 409);
     }
-    return { source, rows };
+    const earlier = question ? rows.slice(0, -1).filter(row => !anchor.turn_id || row.turn_id !== anchor.turn_id) : rows;
+    return { source, anchor, rows: earlier };
+  };
+  const questionDraft = (anchor: BranchRow, content: string): ChatQuestionRevisionDraft => {
+    const originals = parseAttachments(anchor.attachments_blob) ?? [];
+    const attachments: ChatMessageAttachment[] = [];
+    for (const original of originals) {
+      const saved = attachmentLifecycle.describe(original);
+      if (saved.availability !== 'available' || saved.legacy_capture) continue;
+      try {
+        const { file_id, media_class, filename, selection_revision } = attachmentLifecycle.selection(saved.file_id);
+        attachments.push({ file_id, media_class, filename, selection_revision });
+      } catch (error) {
+        if (!(error instanceof RpcError) || !['file_not_found', 'bad_request'].includes(error.code)) throw error;
+      }
+    }
+    const unavailable = originals.length - attachments.length;
+    return { content, attachments, ...(unavailable ? { unavailable_attachments: unavailable } : {}),
+      ...(parseMessageMetadataObject(anchor.metadata_blob).read_only === true ? { read_only: true as const } : {}) };
   };
   const branchSession: NonNullable<ChatStore['branchSession']> = async (request, now = Date.now()) => {
+    const kind = request.kind ?? 'answer';
     const findReceipt = () => {
       const receipt = getBranchReceiptStmt.get(request.creation_id) as {
-        session_id: string | null; source_session_id: string; source_message_id: string;
+        session_id: string | null; source_session_id: string; source_message_id: string; source_kind: string;
       } | undefined;
       if (!receipt) return undefined;
-      if (receipt.source_session_id !== request.session_id || receipt.source_message_id !== request.message_id) {
-        throw new RpcError('conflict', 'This branch request already belongs to a different answer.', 409);
+      if (receipt.source_session_id !== request.session_id || receipt.source_message_id !== request.message_id || receipt.source_kind !== kind) {
+        throw new RpcError('conflict', 'This creation ID belongs to a different chat branch request.', 409);
       }
       if (!receipt.session_id) throw new RpcError('not_found', 'This branch was deleted.', 404);
       return { session_id: receipt.session_id, created: false };
     };
     const prior = findReceipt();
-    if (prior) return prior;
-    const { rows } = db.transaction(() => readBranchPrefix(request)).deferred();
-    const session_id = randomUUID();
+    if (prior && kind === 'answer') return prior;
+    const { anchor, rows } = db.transaction(() => readBranchPrefix(request, !prior)).deferred();
+    const session_id = prior?.session_id ?? randomUUID();
     // Equal timestamps must keep the source's (ts, id) order in both paging
     // and the prompt tail. Sort the newly minted IDs before assigning them.
     const ids = rows.map(() => randomUUID()).sort();
     const newId = new Map(rows.map((row, i) => [row.message_id, ids[i]!]));
     const key = getKey ? Buffer.from(requireChatKey(getKey, 'branch a chat')) : undefined;
     const branchKey: ChatKeyProvider | undefined = key ? () => key : undefined;
+    const contentBeforeRevision = kind === 'question' ? decodeStoredPromptParts(await decodeChatContentFromStorage(
+      anchor.content_encrypted, { session_id: anchor.session_id, message_id: anchor.message_id }, branchKey,
+    ), 'user').primary.text : undefined;
+    if (contentBeforeRevision !== undefined && !contentBeforeRevision.trim() && !parseAttachments(anchor.attachments_blob)?.length) {
+      throw new RpcError('bad_request', 'Choose a saved question with text or attachments.', 400);
+    }
     const copies: BranchRow[] = [];
     for (const row of rows) {
       const message_id = newId.get(row.message_id)!;
@@ -2905,6 +2996,7 @@ export const createChatStore = (
       }
       const fixedAnswer = answeredWithoutModelOf(priorMetadata.answered_without_model);
       if (fixedAnswer) metadata.answered_without_model = fixedAnswer;
+      if (row.role === 'user' && priorMetadata.read_only === true) metadata.read_only = true;
       copies.push({
         ...row, ...to, content_encrypted: await encodeChatContentForStorage(content, to, branchKey),
         candidates_encrypted: row.candidates_encrypted ? await encodeChatMessageFieldForStorage(
@@ -2916,14 +3008,18 @@ export const createChatStore = (
     }
     return db.transaction(() => {
       const replay = findReceipt();
-      if (replay) return replay;
+      if (replay && kind === 'answer') return replay;
+      if (prior && !replay) throw new RpcError('not_found', 'This branch is no longer available.', 404);
       if (getKey && key && !key.equals(Buffer.from(requireChatKey(getKey, 'branch a chat')))) {
         throw new ChatVaultLockedError('branch a chat after a key change');
       }
-      const fresh = readBranchPrefix(request);
-      if (fresh.rows.length !== rows.length || rows.some((row, i) => JSON.stringify(row) !== JSON.stringify(fresh.rows[i]))) {
-        throw new RpcError('conflict', 'The saved history changed. Reopen this answer and try again.', 409);
+      const fresh = readBranchPrefix(request, !replay);
+      if ((kind === 'question' && JSON.stringify(fresh.anchor) !== JSON.stringify(anchor))
+        || (!replay && (fresh.rows.length !== rows.length || rows.some((row, i) => JSON.stringify(row) !== JSON.stringify(fresh.rows[i]))))) {
+        throw new RpcError('conflict', 'The saved history changed. Reopen the message and try again.', 409);
       }
+      const seed = contentBeforeRevision === undefined ? {} : { question_draft: questionDraft(fresh.anchor, contentBeforeRevision) };
+      if (replay) return { ...replay, ...seed };
       const source = fresh.source;
       const title = `Branch of ${source.title ?? 'Untitled chat'}`.slice(0, CHAT_SESSION_TITLE_MAX_LENGTH);
       createSession({ id: session_id, title, now, ...(source.model_routing.overridden ? { model_routing: source.model_routing } : {}) });
@@ -2933,8 +3029,8 @@ export const createChatStore = (
       }
       bumpContentRevisionStmt.run({ session_id });
       markSessionSeenStmt.run({ session_id });
-      insertBranchReceiptStmt.run(request.creation_id, session_id, request.session_id, request.message_id);
-      return { session_id, created: true };
+      insertBranchReceiptStmt.run(request.creation_id, session_id, request.session_id, request.message_id, kind);
+      return { session_id, created: true, ...seed };
     }).immediate();
   };
   /** One level only, with one decryption per distinct target. A quoted message
@@ -3013,9 +3109,11 @@ export const createChatStore = (
     const scheduledSource = input.execution_source?.channel === 'schedule' && input.execution_source.prompt_schedule !== undefined
       ? input.execution_source : undefined;
     const contributor = scheduledSource && input.role === 'user' ? 'tool_result' : contributorForChatRole(input.role);
-    const recall_eligibility = deriveChatMessageRecallEligibility(
-      input.execution_source,
-    );
+    const derived_eligibility = deriveChatMessageRecallEligibility(input.execution_source);
+    // 2026-12-01 — the enrolled owner's own message on a messenger: its turn counts for their request records, not recall.
+    const recall_eligibility = derived_eligibility === CHAT_MESSAGE_RECALL_ELIGIBILITY.UNAUTHENTICATED_MESSENGER
+      && input.sender_verified === true && input.role === 'user'
+      ? CHAT_MESSAGE_RECALL_ELIGIBILITY.OWNER_VERIFIED_MESSENGER : derived_eligibility;
     // D-166 door corpus — WHICH contract wrote this row, stamped beside the
     // eligibility bucket and derived from the same server-held source.
     //
@@ -3136,6 +3234,7 @@ export const createChatStore = (
     const answered_without_model = input.role === 'assistant'
       ? answeredWithoutModelOf(input.answered_without_model) : undefined;
     const reached_round_limit = input.role === 'assistant' && input.reached_round_limit === true;
+    const readOnly = input.role === 'user' && input.read_only === true;
     const sources = input.role === 'assistant' ? chatSourceCitationsOf(input.source_citations) : [];
     const source_citations_encrypted = sources.length ? await encodeChatMessageFieldForStorage(
       JSON.stringify(sources), 'source_citations', identity, getKey,
@@ -3164,7 +3263,7 @@ export const createChatStore = (
         : null,
       metadata_blob: scheduledSource || input.data_diagnosis || input.tool_call || reply_to_encrypted || source_citations_encrypted || install_offers.length > 0
         || fixes.length > 0 || notice_encrypted || answered_without_model || reached_round_limit || mail_refs_encrypted
-        || calendar_refs_encrypted || mail_reply_draft_encrypted
+        || calendar_refs_encrypted || mail_reply_draft_encrypted || readOnly
         ? JSON.stringify({
             ...(scheduledSource ? { execution_source: scheduledSource } : {}),
             ...(input.data_diagnosis ? { data_diagnosis: input.data_diagnosis } : {}),
@@ -3179,6 +3278,7 @@ export const createChatStore = (
             ...(notice_encrypted ? { notice_encrypted } : {}),
             ...(answered_without_model ? { answered_without_model } : {}),
             ...(reached_round_limit ? { reached_round_limit: true } : {}),
+            ...(readOnly ? { read_only: true } : {}),
           })
         : null,
       contributor,
@@ -3249,6 +3349,7 @@ export const createChatStore = (
       ...(notice ? { notice } : {}),
       ...(answered_without_model ? { answered_without_model } : {}),
       ...(reached_round_limit ? { reached_round_limit: true as const } : {}),
+      ...(readOnly ? { read_only: true as const } : {}),
       contributor,
       ...(input.turn_id ? { turn_id: input.turn_id } : {}),
       ts,
@@ -3265,8 +3366,14 @@ export const createChatStore = (
     return withReplyPreviews(await Promise.all(rows.map((row) => messageFromRow(row, getKey))));
   };
 
+  // 2026-12-01 — and on a messenger, the turns whose own message came from the connection's enrolled owner
+  // (`messenger:owner_verified`): every row of such a turn, its tool calls included. Recall's own scope is unchanged.
   const evidenceScope = `session_id = @session_id AND target_server = 'self'
-    AND recall_eligibility = 'chat:owner_authenticated' AND recall_contract_id IS NULL
+    AND (recall_eligibility = 'chat:owner_authenticated'
+      OR (recall_eligibility IN ('messenger:owner_verified', 'messenger:not_owner_authenticated')
+        AND turn_id IN (SELECT verified.turn_id FROM chat_messages verified WHERE verified.session_id = @session_id
+          AND verified.role = 'user' AND verified.recall_eligibility = 'messenger:owner_verified')))
+    AND recall_contract_id IS NULL
     AND (source_lifecycle = 'finalized' OR (turn_id = @current_turn AND source_lifecycle = 'pending'))`;
   const evidenceOwner = db.prepare(`SELECT turn_id, ts, message_id FROM chat_messages
     WHERE ${evidenceScope} AND turn_id = @turn_id AND role = 'user' ORDER BY ts, message_id LIMIT 1`);
@@ -3989,10 +4096,13 @@ export const createChatStore = (
         getKey,
       );
       insertEgressStmt.run({
+        session_id,
         message_id,
         call_index: p.call_index,
         prompt_encrypted,
         model_id: p.model_id,
+        provider: p.provider ?? null,
+        answered_model_id: p.answered_model_id ?? null,
         ts: p.ts,
       });
     }
@@ -4001,22 +4111,22 @@ export const createChatStore = (
   const getEgress = async (
     session_id: string,
     message_id: string,
+    call_index?: number,
   ): Promise<ChatEgressPacket[]> => {
-    const rows = listEgressStmt.all({ message_id }) as EgressRow[];
+    const rows = getEgressStmt.all({ session_id, message_id, call_index: call_index ?? null }) as EgressRow[];
     return Promise.all(rows.map(async (row) => ({
-      call_index: row.call_index,
+      ...egressCallFromRow(row),
       prompt: await decodeChatContentFromStorage(
         row.prompt_encrypted,
         { session_id, message_id },
         getKey,
       ),
-      model_id: row.model_id,
-      ts: row.ts,
     })));
   };
 
   return {
     createSession,
+    ...(getKey ? { savedDrafts: createChatSavedDraftStore(db, getKey) } : {}),
     toolCalls: createChatToolCallStore(db, appendMessage),
     failToolCallSources: (session_id, turn_id) => {
       const pending = db.prepare(`SELECT message_id FROM chat_messages
@@ -4076,6 +4186,8 @@ export const createChatStore = (
     getRecallNeighbours,
     setDataDiagnosisResolution,
     appendEgress,
+    listEgress: (session_id, message_id) =>
+      (listEgressStmt.all({ session_id, message_id }) as EgressCallRow[]).map(egressCallFromRow),
     getEgress,
   };
 };

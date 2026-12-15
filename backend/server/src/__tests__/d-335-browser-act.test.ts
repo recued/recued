@@ -98,6 +98,34 @@ const SIGN_IN = [
   { do: 'type', ref: 'e5', value: 'hunter2', submit: true },
 ];
 
+it('reports the syntax of a confirmed JSON field fill and preserves the authored input', async () => {
+  const value = '{\n  "key": "kept""\n}';
+  const steps = [{ do: 'type', ref: 'e3', value }, { do: 'click', ref: 'e4' }];
+  const filled = (label: string, protectedField = false) => ok({ filled: true,
+    acted_on: { url: LOGIN_URL, title: 'Document', role: 'text field', label, protected: protectedField, selector: '#configuration' } });
+  const resultFor = (label: string, protectedField?: boolean) => act(steps,
+    { fill: filled(label, protectedField), click: ok({ clicked: true, page: PAGE }) });
+  const { result, requests } = await resultFor('Configuration JSON');
+  expect(requests.map(request => [request.action, request.args.value])).toEqual([['fill', value], ['click', undefined]]);
+  expect(result).toMatchObject({ done: 2,
+    steps: ['typed into e3. Typed text has invalid JSON syntax at line 2, column 16', 'clicked e4'],
+    json_input_issue: { step: 1, page: PAGE, label: 'Configuration JSON', ref: 'e3' } });
+  expect(JSON.stringify(result)).not.toContain('kept');
+  const css = await act([{ do: 'type', selector: '#configuration', value }],
+    { fill: filled('Configuration JSON') });
+  expect(css.result).toMatchObject({ json_input_issue: { step: 1, page: PAGE, label: 'Configuration JSON', selector: '#configuration' } });
+  const literal = await act([{ ...steps[0], value: '{"key":"kept"}' }, steps[1]],
+    { fill: filled('Configuration JSON'), click: ok({ clicked: true, page: PAGE }) });
+  expect(literal.result).toMatchObject({ steps: ['typed into e3', 'clicked e4'],
+    json_input_fill: { step: 1, page: PAGE, label: 'Configuration JSON', ref: 'e3' } });
+  expect(literal.result).not.toHaveProperty('json_input_issue');
+  expect(JSON.stringify(literal.result)).not.toContain('kept');
+  for (const control of [await resultFor('Plain text'), await resultFor('Configuration JSON', true)]) {
+    expect(control.result).toMatchObject({ done: 2, steps: ['typed into e3', 'clicked e4'] });
+    expect(control.result).not.toHaveProperty('json_input_issue');
+  }
+});
+
 describe('D-335 slice J — a sequence runs step by step, one approval for all of them', () => {
   it('a sign-in: types, then types and sends, and answers the page the tab lands on', async () => {
     const { result, requests, rereads } = await act(SIGN_IN, {
@@ -135,6 +163,68 @@ describe('D-335 slice J — a sequence runs step by step, one approval for all o
     expect(message(result.error)).toContain('scroll horizontally at step 2');
     expect(result.requests).toEqual([]);
     expect(result.rereads).toEqual([]);
+  });
+
+  it('requires triple-click support before acting and sends the exact click count', async () => {
+    const older = { supported_actions: ['click', 'describe', 'reread'], double_click: true };
+    const click = { do: 'click', ref: 'e2', count: 3 };
+    const blocked = await act([{ do: 'click', ref: 'e1', count: 2 }, click], {},
+      ({ action, args }) => bridgeRunsCommand(older, action, args));
+    expect(code(blocked.error)).toBe('ROLE_RESTRICTION');
+    expect(message(blocked.error)).toContain('triple-click at step 2');
+    expect(blocked.requests).toEqual([]);
+    const applied = await act([click], { click: ok({ clicked: true }) },
+      ({ action, args }) => bridgeRunsCommand({ ...older, triple_click: true }, action, args));
+    expect(applied.requests[0]).toMatchObject({ action: 'click', args: { page: PAGE, ref: 'e2', click_count: 3 } });
+    expect(applied.result).toMatchObject({ done: 1, steps: ['triple-clicked e2'] });
+  });
+
+  it('acknowledges a selection made by dragging between two option refs', async () => {
+    const { result, requests } = await act([
+      { do: 'drag', ref: 'e4', drop: { ref: 'e7' } },
+    ], { drag: ok({ selected: true }) });
+    expect(requests.map(request => [request.action, request.args])).toEqual([
+      ['drag', { page: PAGE, ref: 'e4', drop: { ref: 'e7' } }],
+    ]);
+    expect(result).toMatchObject({ done: 1, steps: ['selected a range from e4 to e7'] });
+  });
+
+  it('acknowledges a pointer drag independently of a native HTML drop', async () => {
+    const { result, requests } = await act([
+      { do: 'drag', ref: 'e4', drop: { ref: 'e7' } },
+    ], { drag: ok({ dragged: true }) });
+    expect(requests[0]?.expects_output_keys).toContain('dragged');
+    expect(result).toMatchObject({ done: 1, steps: ['dragged e4 to e7'] });
+  });
+
+  it('continues the batch when a positioned drag drops within the same control', async () => {
+    const moved = ok({ page: PAGE, url: LOGIN_URL, html: '<main><p>Moved selection</p></main>', truncated: false });
+    const { result, error, requests } = await act([
+      { do: 'drag', ref: 'e4', point: { x: 72, y: 12 }, drop: { ref: 'e4', point: { x: 120, y: 12 } } },
+      { do: 'read', form: 'text' },
+    ], { drag: ok({ dropped: true }), inspect: moved, reread: moved });
+    expect(error).toBeUndefined();
+    expect(result).toMatchObject({
+      done: 2,
+      steps: expect.arrayContaining(['dropped within e4']),
+      tabs: [expect.objectContaining({ reads: [expect.objectContaining({ step: 2, text: expect.stringContaining('Moved selection') })] })],
+    });
+    expect(requests.map(request => request.action)).toEqual(['drag', 'inspect']);
+  });
+
+  it('reports a canceled HTML drag with completed pointer release and reads the resulting page', async () => {
+    const released = ok({ page: PAGE, url: LOGIN_URL, html: '<main><p>Released in tray</p></main>', truncated: false });
+    const { result, error, requests } = await act([
+      { do: 'drag', ref: 'e4', point: { x: 32, y: 20 }, drop: { ref: 'e7', point: { x: 80, y: 22 } } },
+      { do: 'read', form: 'text' },
+    ], { drag: ok({ dragged: true, drag_start_cancelled: true }), inspect: released, reread: released });
+    expect(error).toBeUndefined();
+    expect(requests[0]?.expects_output_keys).toContain('drag_start_cancelled');
+    expect(result).toMatchObject({
+      done: 2,
+      steps: expect.arrayContaining(['released on e7 after the page canceled the HTML drag']),
+      tabs: [expect.objectContaining({ reads: [expect.objectContaining({ step: 2, text: expect.stringContaining('Released in tray') })] })],
+    });
   });
 
   it('a CAPTCHA stops the sequence where it shows, saying how far it got and where the tab is', async () => {
@@ -521,6 +611,29 @@ describe('D-335 slice X — one batch across tabs, reading as it goes', () => {
     return { ...settled, requests };
   };
 
+  it('settles the first table after a changed native choice even with an intervening wait', async () => {
+    const select = { do: 'type', selector: '#mode', value: 'localized' };
+    const table = { do: 'table', selector: '#quotes' };
+    const wait = { do: 'wait', selector: '#quotes', until: 'shown', seconds: 2 };
+    let fills = 0;
+    const { requests, error } = await batch({ page: PY.page, steps: [
+      select, wait, table, table, select, wait, table, { do: 'type', selector: '#filter', value: 'term' }, table,
+    ] }, request => {
+      if (request.action === 'fill') {
+        fills++;
+        return ok({ filled: true, ...(fills === 2 ? { selection_unchanged: true } : {}),
+          acted_on: { url: PY.url, title: PY.title, role: fills < 3 ? 'list' : 'text field',
+            label: fills < 3 ? 'Display mode' : 'Filter', protected: false, selector: request.args.selector } });
+      }
+      if (request.action === 'wait_for_element') return ok({ ...PY, found: true });
+      if (request.action === 'read_table') return ok({ ...PY, columns: ['Quote'], rows: [['1.00']], truncated: false });
+      return read(PY);
+    });
+    expect(error).toBeUndefined();
+    expect(requests.filter(request => request.action === 'read_table').map(request => request.settle_table))
+      .toEqual([true, undefined, undefined, undefined]);
+  });
+
   it('three tabs by address, read side by side in one call, answered one entry per tab', async () => {
     const RUST = { page: '14:RS1', url: 'https://en.wikipedia.org/wiki/Rust_(programming_language)', title: 'Rust' };
     const started: string[] = [];
@@ -576,6 +689,38 @@ describe('D-335 slice X — one batch across tabs, reading as it goes', () => {
     expect(message(error)).toContain(`Stopped at step 1 of 1: no open tab shows ${PY.url}, and this batch ran without an ask, `
       + 'which opens no tab');
     expect(requests.map((r) => r.action)).toEqual(['list_tabs']);
+  });
+
+  it.each([{ status: 403, opened: true }, { status: 200, opened: false }])(
+    'keeps the failed address-bound table step and the fresh HTTP $status page evidence', async ({ status, opened }) => {
+      const { error, requests } = await batch({ steps: [{ do: 'table', url: PY.url }] }, request => {
+        if (request.action === 'list_tabs') return opened ? tabs() : tabs(PY);
+        if (request.action === 'open_tab') return ok(PY);
+        expect(request.args.page).toBe(PY.page);
+        if (request.action === 'read_table') return failed('selector_not_found', 'No table on the page matches.');
+        return ok({ ...PY, html: html('Reached document'), loading: false, settled: true, truncated: false, document_response_status: status });
+      });
+      expect(code(error)).toBe('DOM_SELECTOR_NOT_FOUND');
+      const failure = readBrowserFailure(error);
+      expect(failure?.details.batch_progress).toMatchObject({ failed_step: 1, completed_steps: [],
+        effects: opened ? [{ step: 1, attempted: 1, acknowledged: 1 }] : [], current_page: PY.page, page_state: 'ready' });
+      expect(failure?.details.failure_observation).toMatchObject({ step: 1, current_page: PY.page, diagnostic_only: true,
+        view_status: 'fresh', view: { page: PY.page, url: PY.url, read_state: { document_response_status: status } } });
+      expect(requests.map(request => request.action)).toEqual(['list_tabs', ...(opened ? ['open_tab'] : []), 'read_table', 'reread']);
+    },
+  );
+
+  it('does not attach an HTTP status from a different document after an address-bound table miss', async () => {
+    const { error } = await batch({ steps: [{ do: 'table', url: PY.url }] }, request => {
+      if (request.action === 'list_tabs') return tabs(PY);
+      if (request.action === 'read_table') return failed('selector_not_found', 'No table on the page matches.');
+      return ok({ ...PY, page: '11:OTHER', html: html('Other document'), loading: false, settled: true,
+        truncated: false, document_response_status: 403 });
+    });
+    expect(code(error)).toBe('DOM_SELECTOR_NOT_FOUND');
+    const failure = readBrowserFailure(error);
+    expect(failure?.details.batch_progress).toMatchObject({ failed_step: 1, current_page: PY.page, page_state: 'unknown' });
+    expect(failure?.details.failure_observation).toBeUndefined();
   });
 
   it('a batch a pass let through opens a tab on the pass\'s site only', async () => {
@@ -695,6 +840,22 @@ describe('D-335 slice X — one batch across tabs, reading as it goes', () => {
     expect(failure?.details.failure_observation?.view?.outline).toContain('Aurora Freight');
   });
 
+  it('a missing read target after a confirmed key press directs recovery to the read alone', async () => {
+    const { error, requests } = await act([
+      { do: 'press', ref: 'e1', key: 'Shift+PageDown' }, { do: 'read', selector: '#missing', form: 'text' },
+    ], {
+      press: ok({ pressed: 'Shift+PageDown', page: PAGE, url: LOGIN_URL }),
+      inspect: failed('selector_not_found', 'No element on the page matches the selector'),
+      reread: ok({ page: PAGE, url: LOGIN_URL, html: '<main><h2>Selection</h2><p>Extended</p></main>' }),
+    });
+    expect(code(error)).toBe('DOM_SELECTOR_NOT_FOUND');
+    expect(requests.filter(command => command.action === 'press')).toHaveLength(1);
+    expect(message(error)).toContain('Retry just the read');
+    expect(readBrowserFailure(error)?.details.batch_progress).toMatchObject({
+      failed_step: 2, completed_steps: [1], effects: [{ step: 1, attempted: 1, acknowledged: 1 }],
+    });
+  });
+
   it.each([
     { scenario: 'scrolling and then waiting', scroll: true },
     { scenario: 'waiting without a preceding action', scroll: false },
@@ -800,24 +961,25 @@ describe('D-335 slice X — one batch across tabs, reading as it goes', () => {
 
   it('a batch that names no tab and passes no page is refused before anything is sent', async () => {
     const { error, requests } = await batch({ steps: [{ do: 'read' }] }, () => read(PY));
-    expect(message(error)).toBe('core.dom.act: pass the page handle, or name the first step\'s tab with "page" or "url"');
+    expect(message(error)).toBe('core.dom.act: pass the page handle, or name the first browser step\'s tab with "page" or "url"');
     expect(requests).toHaveLength(0);
   });
 });
 
 describe('D-335 slice X — the tabs showing one address (core.dom.tabs with address)', () => {
-  const list = async (address: unknown) => {
+  const defaultTabs = [
+    { page: '1:A', url: 'https://news.ycombinator.com/', title: 'Hacker News' },
+    { page: '2:B', url: 'https://news.ycombinator.com/newest', title: 'New' },
+    { page: '3:C', url: 'https://www.example.com/a/', title: 'A' },
+  ];
+  const list = async (address: unknown, tabs = defaultTabs, previous_page?: string) => {
     const adapter = createBridgeDomAdapter({
       manifests: { get: (slug) => KERNEL_MANIFESTS.find((manifest) => manifest.slug === slug) ?? null },
-      getDispatcher: () => ({ dispatch: async () => ok({ tabs: [
-        { page: '1:A', url: 'https://news.ycombinator.com/', title: 'Hacker News' },
-        { page: '2:B', url: 'https://news.ycombinator.com/newest', title: 'New' },
-        { page: '3:C', url: 'https://www.example.com/a/', title: 'A' },
-      ], truncated: false }), cancel: vi.fn(), canResolve: vi.fn(() => false) }),
+      getDispatcher: () => ({ dispatch: async () => ok({ tabs, truncated: false }), cancel: vi.fn(), canResolve: vi.fn(() => false) }),
     });
     const manifest = KERNEL_MANIFESTS.find((m) => m.slug === 'dom-tabs')!;
     const settled: { result?: unknown; error?: unknown } = await adapter({ slug: 'dom-tabs', risk_tier: 'read',
-      output: manifest.output, input: { target: '*://*/*', address },
+      output: manifest.output, input: { target: '*://*/*', address, previous_page },
       stepMeta: { recipe_id: 'open-web-page', step_id: 'found', run_id: 'run-t' } })
       .then((result) => ({ result }), (error: unknown) => ({ error }));
     return settled;
@@ -830,6 +992,17 @@ describe('D-335 slice X — the tabs showing one address (core.dom.tabs with add
     expect((await list('https://example.com/b')).result).toEqual({ tabs: [], truncated: false });
     expect(((await list('')).result as { tabs: unknown[] }).tabs).toHaveLength(3);
     expect(message((await list('mailto:me@example.com')).error)).toBe("core.dom.tabs: 'address' is an http or https address");
+  });
+
+  it('binds a landing to the exact new document of the originating tab', async () => {
+    const address = 'https://example.com/view?team=operations#results';
+    const previous = 'bridge:work:3:Before';
+    const current = { page: 'bridge:work:3:After', url: address, title: 'Results' };
+    const other = { page: 'bridge:work:4:After', url: address, title: 'Other results' };
+    expect((await list(address, [other, current], previous)).result).toMatchObject({ tabs: [current], matched_tab: current });
+    expect((await list(address, [other, { ...current, page: previous }], previous)).result).toEqual({ tabs: [], truncated: false });
+    expect((await list(address, [other, { ...current, url: address.replace('https:', 'http:') }], previous)).result)
+      .toEqual({ tabs: [], truncated: false });
   });
 });
 
@@ -1150,6 +1323,47 @@ describe('D-335 slice Y — an element named by its text', () => {
       expect(sent(requests)).toEqual([['inspect', null], ['inspect', null], ['click', 'e2']]);
     });
 
+    it('waits for one exact saved target using fresh reads of the same document', async () => {
+      const target = { page: SEARCH.page, steps: [
+        { do: 'type', text: 'Search Wikipedia', role: 'search box', exact: true, value: 'Ada Lovelace' },
+      ] };
+      const cached = new Map<string, DispatchOutcome>();
+      let reads = 0;
+      const { error, requests } = await run('dom-act', target, (request) => {
+        if (request.action !== 'inspect') return ok({ filled: true });
+        const prior = cached.get(request.idempotency_key);
+        if (prior) return prior;
+        const result = ++reads === 1 ? loading(MAIN_HTML) : page(SEARCH, MAIN_HTML);
+        cached.set(request.idempotency_key, result);
+        return result;
+      }, createPageReadStore(), { textLookupLoadingMs: 1_500 });
+      expect(error).toBeUndefined();
+      expect(sent(requests)).toEqual([['inspect', null], ['inspect', null], ['fill', 'e1']]);
+    });
+
+    it('binds an exact saved button when two full reads agree while resources load', async () => {
+      const { error, requests } = await run('dom-act', { page: SEARCH.page, steps: [
+        { do: 'click', text: 'Search', role: 'button', exact: true },
+      ] }, (request) => request.action === 'inspect' ? loading(MAIN_HTML) : ok({ clicked: 1, ...SEARCH }));
+      expect(error).toBeUndefined();
+      expect(sent(requests)).toEqual([['inspect', null], ['inspect', null], ['click', 'e2']]);
+    });
+
+    it.each([
+      ['a different address', { ...SEARCH, url: LOGIN.url }, MAIN_HTML, false],
+      ['a truncated view', SEARCH, MAIN_HTML, true],
+      ['an ambiguous exact label', SEARCH, MAIN_HTML.replace('</form>',
+        '<input type="search" ref="e19" aria-label="Search Wikipedia"></form>'), false],
+    ] as const)('refuses a saved target after a loading read followed by %s', async (_label, document, html, truncated) => {
+      let reads = 0;
+      const { error, requests } = await run('dom-act', { page: SEARCH.page, steps: [
+        { do: 'type', text: 'Search Wikipedia', role: 'search box', exact: true, value: 'Ada Lovelace' },
+      ] }, (request) => request.action !== 'inspect' ? ok({ filled: true })
+        : ++reads === 1 ? loading(MAIN_HTML) : page(document, html, truncated));
+      expect(code(error)).toBe('DOM_SELECTOR_NOT_FOUND');
+      expect(sent(requests)).toEqual([['inspect', null], ['inspect', null]]);
+    });
+
     it('a later read that had not held still is not enough: it reads on, and acts on one that had', async () => {
       let reads = 0;
       const { error, requests } = await run('dom-act', CLICK_SEARCH, (request) => request.action !== 'inspect'
@@ -1353,12 +1567,22 @@ describe('a check watched longer than 10 seconds after a click', () => {
       + 'Browser Bridge cannot watch (0.0.14 or later can). Nothing was done.' },
     { unsupported: [{ do: 'click', ref: 'e9', count: 2 }],
       refused: 'Update the Browser Bridge to double-click at step 2. Nothing was done.' },
+    { unsupported: [{ do: 'wheel', ref: 'e9', direction: 'up', point: { x: 2, y: 10 } }],
+      refused: 'Update the Browser Bridge to use the mouse wheel at step 2. Nothing was done.' },
+    { unsupported: [{ do: 'wheel', ref: 'e9', direction: 'up', modifiers: ['Shift'] }],
+      refused: 'Update the Browser Bridge to use the mouse wheel at step 2. Nothing was done.' },
+    { unsupported: [{ do: 'click', ref: 'e9', button: 'middle' }],
+      refused: 'Update the Browser Bridge to middle-click at step 2. Nothing was done.' },
+    { unsupported: [{ do: 'click', ref: 'e9', button: 'right' }],
+      refused: 'Update the Browser Bridge to right-click at step 2. Nothing was done.' },
+    { unsupported: [{ do: 'drag', ref: 'e9', modifiers: ['Control'], drop: { ref: 'e1' } }],
+      refused: 'Update the Browser Bridge to drag with modifiers at step 2. Nothing was done.' },
     { unsupported: [{ do: 'type', ref: 'e9', value: 'a\tb', delivery: 'paste' }],
       refused: 'Update the Browser Bridge to paste text at step 2. Nothing was done.' },
   ])('refuses a batch with an unsupported second step before any write ($refused)', async ({ unsupported, refused }) => {
     const requests: DispatchRequest[] = [];
     const older = { software_version: '0.0.13', chrome_version: '140', permissions_granted: ['tabs', 'scripting'], granted_origins: ['*://*/*'],
-      offscreen_supported: true, alarms_supported: true, supported_actions: ['click', 'fill', 'describe', 'inspect', 'reread'] } as unknown as BridgeCapabilityProfile;
+      offscreen_supported: true, alarms_supported: true, supported_actions: ['click', 'fill', 'describe', 'inspect', 'reread', 'wheel', 'drag'] } as unknown as BridgeCapabilityProfile;
     const adapter = createBridgeDomAdapter({
       manifests: { get: (slug) => KERNEL_MANIFESTS.find((manifest) => manifest.slug === slug) ?? null },
       getDispatcher: () => ({ dispatch: vi.fn(async (request: DispatchRequest) => { requests.push(request); return ok({ clicked: true, moved: true, ...HOME }); }),

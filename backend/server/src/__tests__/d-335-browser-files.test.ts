@@ -9,6 +9,7 @@ import { BRIDGE_ACTIONS, BRIDGE_FILE_MAX_BYTES, bridgeRunsCommand, readBrowserFa
 import type { ResolvedCall } from '@recued/ingredients';
 
 import { createBrowserFiles, type BrowserFilesCollection } from '../bridges/browser-files.js';
+import { withGeneratedFileObservation } from '../chat-browser-file-output.js';
 import type { BridgeDispatcher, DispatchOutcome, DispatchRequest } from '../bridges/dispatcher.js';
 import { createBridgeDomAdapter } from '../bridges/dom-adapter.js';
 import { createPageReadStore } from '../bridges/page-outline.js';
@@ -131,7 +132,8 @@ describe('D-335 slice AP — Save a file from a web page (`core.dom.download`)',
 describe('D-335 slice AP — a download step in Act on web pages', () => {
   it('keeps the file and lists it under its tab, by its ref, beside the step that saved it', async () => {
     const { kept, files } = ownerFiles();
-    const { adapter, requests } = adapterFor((request) => (request.action === 'download_file' ? answered()
+    const address = 'https://bank.example.com/statements/october.pdf?edition=2026&row=08';
+    const { adapter, requests } = adapterFor((request) => (request.action === 'download_file' ? answered(PDF, { address })
       : ok({ ...PAGE, html: '<main><a href="/statements/october.pdf">October</a></main>', truncated: false })), files);
     const manifest = KERNEL_MANIFESTS.find((m) => m.slug === 'dom-act')!;
     const out = await adapter({ slug: 'dom-act', risk_tier: 'write', output: manifest.output,
@@ -142,10 +144,69 @@ describe('D-335 slice AP — a download step in Act on web pages', () => {
     expect(kept).toHaveLength(1);
     expect(kept[0]!.source_id).toMatch(/^run-1:act#download1:[0-9a-f]{64}$/);
     const tab = (out.tabs as Array<Record<string, unknown>>)[0]!;
-    expect(tab.files).toEqual([{ step: 1, file_ref: expect.stringMatching(/^file:[0-9a-f]{32}$/), filename: 'october.pdf',
-      mime_type: 'application/pdf', size_bytes: PDF.length }]);
+    const receipt = { step: 1, file_ref: expect.stringMatching(/^file:[0-9a-f]{32}$/), filename: 'october.pdf',
+      mime_type: 'application/pdf', size_bytes: PDF.length, address,
+      source_page: PAGE.page, source_title: PAGE.title, source_url: PAGE.url };
+    expect(tab.files).toEqual([receipt]);
+    expect(out.files).toEqual([receipt]);
     expect(tab.steps).toEqual([expect.stringMatching(/^1\. on .+: saved the file e12 links to among your files as october\.pdf$/)]);
   });
+});
+
+it('keeps the confirmed file URL after a public download redirect without a tab', async () => {
+  const { files, kept } = ownerFiles();
+  const dispatch = vi.fn();
+  const address = 'https://cdn.example.org/report.pdf?revision=08&copy=raw';
+  const adapter = createBridgeDomAdapter({ files,
+    manifests: { get: slug => KERNEL_MANIFESTS.find(m => m.slug === slug) ?? null },
+    getDispatcher: () => ({ dispatch, cancel: vi.fn(), canResolve: () => false }),
+    fetchFile: async () => ({ kind: 'file', url: address, bytes: PDF, filename: 'report.pdf', mime_type: 'application/pdf' }),
+  });
+  const out = await adapter(call('dom-act', { steps: [{ do: 'download', address: 'https://example.org/current.pdf' }] }));
+  const fileRef = expect.stringMatching(/^file:/);
+  expect(out).toMatchObject({
+    files: [{ file_ref: fileRef, address, filename: 'report.pdf', size_bytes: PDF.length }],
+    file_artifacts: [{ record_id: fileRef, filename: 'report.pdf', size_bytes: PDF.length }],
+  });
+  expect(kept).toHaveLength(1);
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
+it('stops a same-document jump queued as a download after the observed file generation', async () => {
+  const { kept, files } = ownerFiles();
+  const before = '<main><button ref="e1">Build reports</button><a ref="e2" href="#amount">Quote</a></main>';
+  const output = '<a ref="e3" href="/files/quotes" download="quotes.csv">Download quotes</a>'
+    + '<a ref="e4" href="/files/rates" download="rates.csv">Download rates</a>';
+  let built = false;
+  const { adapter, requests } = adapterFor(request => {
+    if (request.action === 'click') {
+      built = true;
+      return ok({ ...PAGE, clicked: true, moved: false });
+    }
+    if (request.action === 'download_file') return answered();
+    return ok({ ...PAGE, html: built ? before + output : before, loading: false, truncated: false, settled: true });
+  }, files);
+  await adapter(call('dom-inspect', { page: PAGE.page, form: 'outline' }));
+  const prefix = [{ do: 'click', ref: 'e1' }, { do: 'wait', seconds: 0.1 }];
+  const error = await withGeneratedFileObservation(true, () => adapter(call('dom-act', {
+    page: PAGE.page, steps: [...prefix, { do: 'download', ref: 'e2' }],
+  }))).catch(caught => caught);
+  expect(error).toMatchObject({ code: 'DOM_CHECK_FAILED' });
+  expect(readBrowserFailure(error)?.details).toMatchObject({
+    batch_progress: { failed_step: 3, completed_steps: [1, 2], effects: [{ step: 1, attempted: 1, acknowledged: 1 }] },
+    post_action: { after_step: 1, current_page: PAGE.page, file_links_absent_before: true,
+      view: { extraction_targets: { files: [
+        { filename: 'quotes.csv', step: { do: 'download', ref: 'e3' } },
+        { filename: 'rates.csv', step: { do: 'download', ref: 'e4' } },
+      ] } } },
+  });
+  expect(requests.filter(request => request.action === 'click')).toHaveLength(1);
+  expect(requests.some(request => request.action === 'download_file')).toBe(false);
+  expect(kept).toHaveLength(0);
+
+  await adapter(call('dom-act', { page: PAGE.page, steps: [{ do: 'download', ref: 'e3' }] }));
+  expect(requests.filter(request => request.action === 'download_file').map(request => request.args.ref)).toEqual(['e3']);
+  expect(kept).toHaveLength(1);
 });
 
 // D-335 slice AQ — one of the owner's files into a page's file field, by its ref.

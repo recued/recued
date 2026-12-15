@@ -29,6 +29,8 @@
  *  Spec: D-128 §A.4 + Phase 5. */
 
 import {
+  contactInteractionLabel,
+  readContactInteraction,
   type ConnectionVendorEntity,
   type ConnectionVendorEntityMetaField,
   type EnrichmentMeta,
@@ -113,6 +115,8 @@ export interface EntityDetailPanelProps {
   timelineEntries: ReadonlyArray<TimelineEntry>;
   /** Trusted host-rendered timeline controls and feed; other sections retain their own data. */
   timelineHtml?: string;
+  /** Give hosts separate layout boxes for the context and the timeline. */
+  groupSections?: boolean;
   /** D-226 — per-pack standing aggregates from the same `data.timeline`
    *  response. Undefined ⇒ the section is omitted entirely (the collection has
    *  no declared roots); `[]` ⇒ it renders "nothing tracks this contact". */
@@ -467,6 +471,7 @@ const SOURCE_LABELS: Record<string, string> = {
   link: 'link',
   memory: 'memory',
   enrichment: 'enrichment',
+  episode: 'logged',
 };
 
 const renderTimelineEntry = (
@@ -474,8 +479,10 @@ const renderTimelineEntry = (
   now: number,
   runHref?: (entry: TimelineEntry) => string | null,
   summarizePayload?: (entry: TimelineEntry) => string | null,
+  actions?: (entry: TimelineEntry) => string,
 ): string => {
   const label = SOURCE_LABELS[entry.source] ?? entry.source;
+  const interaction = readContactInteraction(entry);
   const recipeBadge = entry.recipe_slug
     ? `<span class="memory-timeline-entry-recipe">${e(entry.recipe_slug)}</span>`
     : '';
@@ -486,7 +493,7 @@ const renderTimelineEntry = (
   // Host-supplied payload summary (e.g. a mail subject) — keeps the row
   // scannable beyond source/kind/time. Escaped here; the callback returns
   // a plain string.
-  const summary = summarizePayload?.(entry);
+  const summary = interaction?.summary ?? summarizePayload?.(entry);
   const summaryLine =
     summary !== undefined && summary !== null && summary.length > 0
       ? `<span class="memory-timeline-entry-summary">${e(summary)}</span>`
@@ -502,12 +509,13 @@ const renderTimelineEntry = (
         data-source="${e(entry.source)}"
         data-kind="${e(entry.kind)}">
       <span class="memory-timeline-entry-source">${e(label)}</span>
-      <span class="memory-timeline-entry-kind">${e(entry.kind)}</span>
-      <span class="memory-timeline-entry-time">${e(formatRelativeTime(entry.ts, now))}</span>
+      <span class="memory-timeline-entry-kind">${e(interaction ? contactInteractionLabel(interaction.kind) : entry.kind)}</span>
+      <span class="memory-timeline-entry-time">${e(interaction ? new Date(interaction.occurred_at).toLocaleString() : formatRelativeTime(entry.ts, now))}</span>
       ${recipeBadge}
       ${attribution}
       ${summaryLine}
       ${runLink}
+      ${actions?.(entry) ?? ''}
     </li>
   `;
 };
@@ -588,6 +596,7 @@ export const renderTimelineSection = (
   runHref?: (entry: TimelineEntry) => string | null,
   summarizePayload?: (entry: TimelineEntry) => string | null,
   headingLevel: EntityDetailSectionHeadingLevel = 3,
+  actions?: (entry: TimelineEntry) => string,
 ): string => {
   if (entries.length === 0) {
     return `
@@ -598,7 +607,7 @@ export const renderTimelineSection = (
     `;
   }
   const items = entries
-    .map((entry) => renderTimelineEntry(entry, now, runHref, summarizePayload))
+    .map((entry) => renderTimelineEntry(entry, now, runHref, summarizePayload, actions))
     .join('');
   return `
     <section class="memory-entity-detail-section memory-entity-detail-section--timeline">
@@ -616,33 +625,25 @@ export const renderEntityDetailPanel = (props: EntityDetailPanelProps): string =
   const headingLevel = props.headingLevel ?? 2;
   const sectionHeadingLevel = (headingLevel + 1) as EntityDetailSectionHeadingLevel;
   const cardHeadingLevel = (headingLevel + 2) as EntityDetailCardHeadingLevel;
+  const context = `
+    ${renderHeader(props.scope, props.target_id, props.vendorEntity, headingLevel, props.targetLabel)}
+    ${props.showMetaSection === false
+      ? ''
+      : renderMetaSection(props.scope, props.vendorEntity, props.metaSnapshot, sectionHeadingLevel)}
+    ${renderEnrichmentsSection(props.enrichments, props.now, sectionHeadingLevel, cardHeadingLevel)}
+    ${renderRollupsSection(props.rollups, sectionHeadingLevel, cardHeadingLevel)}
+  `;
+  const timeline = props.timelineHtml ?? renderTimelineSection(
+    props.timelineEntries, props.now, props.runHref, props.summarizePayload, sectionHeadingLevel,
+  );
   return `
     <article class="memory-entity-detail-panel"
              data-scope="${e(props.scope)}"
              data-target-id="${e(props.target_id)}">
-      ${renderHeader(props.scope, props.target_id, props.vendorEntity, headingLevel, props.targetLabel)}
-      ${props.showMetaSection === false
-        ? ''
-        : renderMetaSection(
-            props.scope,
-            props.vendorEntity,
-            props.metaSnapshot,
-            sectionHeadingLevel,
-          )}
-      ${renderEnrichmentsSection(
-        props.enrichments,
-        props.now,
-        sectionHeadingLevel,
-        cardHeadingLevel,
-      )}
-      ${renderRollupsSection(props.rollups, sectionHeadingLevel, cardHeadingLevel)}
-      ${props.timelineHtml ?? renderTimelineSection(
-        props.timelineEntries,
-        props.now,
-        props.runHref,
-        props.summarizePayload,
-        sectionHeadingLevel,
-      )}
+      ${props.groupSections
+        ? `<div class="memory-entity-detail-context">${context}</div>
+           <div class="memory-entity-detail-timeline">${timeline}</div>`
+        : context + timeline}
     </article>
   `;
 };
@@ -699,6 +700,7 @@ export const collapseToFreshestPerTopic = <T extends { topic: string; authored_a
  * `REFERENCE_PROVENANCE_STYLES`; the Data route owns that shared dependency. */
 export const ENTITY_DETAIL_PANEL_STYLES = `
 .memory-entity-detail-panel { min-width: 0; display: flex; flex-direction: column; gap: 18px; color: var(--fg); font-size: 13px; }
+.memory-entity-detail-panel > :is(.memory-entity-detail-context, .memory-entity-detail-timeline) { display: contents; }
 .memory-entity-detail-header { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .memory-entity-detail-title { margin: 0; overflow-wrap: anywhere; font-size: 16px; font-weight: 600; }
 .memory-entity-detail-subtitle { min-width: 0; margin: 0; color: var(--fg-muted); font-size: 12px; display: flex; gap: 6px; flex-wrap: wrap; }

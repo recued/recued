@@ -342,6 +342,25 @@ describe('mountRecipeInstallDialog', () => {
     expect(dialog.isOpen()).toBe(true);
   });
 
+  // D-410 ruling 17 — Cancel at the warning of what the recipe would let an AI automation's records start: it was never
+  // sent, so nothing failed.
+  it('a recipe cancelled at the warning shows no error and stays open; Install then installs it', async () => {
+    const answers = [{ ok: false, cancelled: true }, { ok: true }];
+    const installRecipe = vi.fn(async () => answers.shift()!);
+    const { dialog, onInstalled } = setup({ installRecipe });
+    dialog.open(recipe, deps);
+    await dialog.clickInstall();
+    expect(installRecipe).toHaveBeenCalledTimes(1);
+    expect(dialog.getError()).toBeNull();
+    expect(dialog.isOpen()).toBe(true);
+    expect(dialog.isBusy()).toBe(false);
+    expect(onInstalled).not.toHaveBeenCalled();
+    await dialog.clickInstall();
+    expect(installRecipe).toHaveBeenCalledTimes(2);
+    expect(onInstalled).toHaveBeenCalledWith('deal-risk');
+    expect(dialog.isOpen()).toBe(false);
+  });
+
   it('cancel closes without installing', async () => {
     const { dialog, installPack, installRecipe } = setup();
     dialog.open(recipe, deps);

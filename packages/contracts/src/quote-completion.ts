@@ -2,14 +2,30 @@
  * evidence; the owner separately approves closing or reopening its local task. */
 export const QUOTE_COMPLETION_RECIPE = 'reception-quote-completion-review';
 export const QUOTE_COMPLETION_SCOPE_MAX = 4_000;
+export const QUOTE_COMPLETION_DELIVERABLE_LIMIT = 10;
 export const QUOTE_COMPLETION_STATES = ['draft', 'publishing', 'waiting', 'accepted',
   'corrections_requested', 'superseded', 'cancelled', 'closed', 'reopened'] as const;
 export type QuoteCompletionState = (typeof QUOTE_COMPLETION_STATES)[number];
+
+export type QuoteCompletionDeliverableSelection =
+  | { file_id: string; selection_revision: string }
+  | { file_id: string; version_key: string; content_hash: string };
+
+/** Saved in the completion and receipt. The file identity carries no download authority. */
+export interface QuoteCompletionDeliverable {
+  file_id: string;
+  version_key: string;
+  content_hash: string;
+  filename: string;
+  version_saved_at: number;
+  size_bytes: number;
+}
 
 export interface QuoteCompletionPrepareInput {
   signoff_id: string;
   delivery_summary: string;
   expiry_days?: number;
+  deliverables?: QuoteCompletionDeliverableSelection[];
 }
 export interface QuoteCompletionResponse {
   decision: 'accepted' | 'corrections_requested' | 'not_recorded' | 'unavailable';
@@ -28,6 +44,7 @@ export interface QuoteCompletionSummary {
   agreed_scope: string;
   delivery_summary: string;
   customer_preview: string;
+  deliverables?: QuoteCompletionDeliverable[];
   state: QuoteCompletionState;
   availability: 'current' | 'expired' | 'superseded' | 'unavailable';
   created_at: number;
@@ -59,6 +76,7 @@ export interface QuoteCompletionListInput {
 }
 export interface QuoteCompletionListResult {
   completions: QuoteCompletionSummary[]; next_cursor?: string;
+  deliverables_supported?: true;
   /** Server time sampled for this response; absent on older servers. */
   server_now?: number;
 }
@@ -75,6 +93,7 @@ export interface QuoteCompletionReviewResult {
 }
 /** A receipt captures the request, canonical decision and recorded owner action.
  * It excludes contact identity, share links, task snapshots and reply comments. */
-export type QuoteCompletionReceiptEntry = Omit<QuoteCompletionSummary, 'availability' | 'review' | 'endpoint_id' | 'response'> & {
+export type QuoteCompletionReceiptEntry = Omit<QuoteCompletionSummary, 'availability' | 'review' | 'endpoint_id' | 'response' | 'deliverables'> & {
   response: Omit<QuoteCompletionResponse, 'corrections'>;
+  deliverables?: Array<Omit<QuoteCompletionDeliverable, 'file_id'>>;
 };

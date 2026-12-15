@@ -53,26 +53,29 @@ export const createMailFollowUpSendService = (deps: {
     await deps.store.put(next, value.intent.revision, guard); return next;
   };
   const requireIntent = async (id: string) => { const value = await deps.store.get(id); if (!value) throw new RpcError('not_found', 'This pending reply watch is unavailable.', 404); return value; };
-  const scheduledContent = (raw: unknown, token: string) => {
+  const scheduledContent = (raw: unknown, token: string, undoSend = false) => {
     const content = parseMailDraftContent(raw), preference = parseMailFollowUpPreference(content.follow_up);
-    if (preference.waiting_for) throw new RpcError('preapproval_unsupported', 'Waiting for a specific person is available with Send. Choose Anyone on To/Cc before scheduling.', 409);
+    if (preference.waiting_for && !undoSend) throw new RpcError('preapproval_unsupported', 'Waiting for a specific person is available with Send. Choose Anyone on To/Cc before scheduling.', 409);
     deps.validateOwner(token);
     const mailbox = content.sender_mail_instance, box = deps.mailbox(mailbox), incarnation = deps.incarnation(mailbox), account = email(box?.accountEmail ?? '');
     if (!box || !incarnation || !account) throw new RpcError('resource_changed', 'The sending mailbox could not be confirmed.', 409);
     const normalized = normalizeMailSend(content), reason = mailFollowUpRecipientReason(normalized.to, normalized.cc ?? [], account);
     if (reason) throw new RpcError('bad_request', reason, 400);
+    if (preference.waiting_for && !mailFollowUpWaitingForMatches(preference.waiting_for, mailFollowUpRecipients(normalized.to, normalized.cc ?? [], account))) {
+      throw new RpcError('resource_changed', 'The To or Cc recipients changed. Review Waiting for before sending.', 409);
+    }
     return { content, preference, mailbox, incarnation, account };
   };
   const scheduledIntent = async (input: Input, runId: string, scheduled: ScheduledSend): Promise<StoredFollowUpSend> => {
     const { plan, future_execution_ref: futureRef } = scheduled, token = plan.origin.credential_id;
+    const activation = plan.request.activation;
     if (!plan.mail_follow_up || !plan.draft_snapshot || plan.request.subject.kind !== 'mail_draft'
-      || plan.request.activation.kind !== 'one_shot' || plan.origin.mode !== 'owner' || plan.origin.entry !== 'owner_ui' || !token
+      || (activation.kind !== 'one_shot' && activation.kind !== 'mail_undo_send') || plan.origin.mode !== 'owner' || plan.origin.entry !== 'owner_ui' || !token
       || typeof futureRef !== 'string' || !futureRef)
       throw new RpcError('bad_request', 'This reply watch has no reviewed scheduled email.', 400);
-    const selected = scheduledContent(plan.draft_snapshot.content, token);
+    const selected = scheduledContent(plan.draft_snapshot.content, token, activation.kind === 'mail_undo_send');
     if (selected.preference.continue_task && selected.preference.continue_task.draft_id !== plan.request.subject.draft_id)
       throw new RpcError('resource_changed', 'Task tracking belongs to a different draft. Review the saved draft again.', 409);
-    const scheduledFor = plan.request.activation.run_at;
     if (followUpHash(selected.preference) !== followUpHash(plan.mail_follow_up) || contentHash(input) !== contentHash(selected.content))
       throw new RpcError('resource_changed', 'The scheduled reply watch does not match the reviewed email.', 409);
     const hex = followUpHash(['scheduled-reply-watch-v1', futureRef]).slice(0, 32);
@@ -98,7 +101,8 @@ export const createMailFollowUpSendService = (deps: {
         ...(continue_task ? { continue_task } : {}),
         intent: { id, revision: 1, subject: selected.content.subject, mailbox: selected.mailbox, ...publicPreference,
           state: 'awaiting_send', created_at: now(), updated_at: now(), run_id: runId, future_execution_ref: futureRef,
-          scheduled_for: scheduledFor, detail: 'Waiting for the reviewed scheduled send. The reply watch has not started yet.' } };
+          ...(activation.kind === 'one_shot' ? { scheduled_for: activation.run_at } : {}),
+          detail: 'Waiting for the reviewed scheduled send. The reply watch has not started yet.' } };
       await deps.store.put(value, null, () => sourceGuard(value!)); return value;
     });
   };
@@ -183,15 +187,15 @@ export const createMailFollowUpSendService = (deps: {
       return { ...checked, current() { deps.validateOwner(token); checked.current(); } };
     },
     scheduledConditionAtDispatch: deps.watches.scheduledConditionAtDispatch,
-    validateScheduled: (content: unknown, token: string) => scheduledContent(content, token).preference,
-    async validateScheduledTask(raw: unknown, token: string, draftId: string): Promise<{ title: string; current(): void } | undefined> {
-      const selected = scheduledContent(raw, token), choice = selected.preference.continue_task;
+    validateScheduled: (content: unknown, token: string, undoSend = false) => scheduledContent(content, token, undoSend).preference,
+    async validateScheduledTask(raw: unknown, token: string, draftId: string, undoSend = false): Promise<{ title: string; current(): void } | undefined> {
+      const selected = scheduledContent(raw, token, undoSend), choice = selected.preference.continue_task;
       if (!choice) return undefined;
       if (choice.draft_id !== draftId)
         throw new RpcError('resource_changed', 'Task tracking belongs to a different draft. Reopen the saved draft from its reply watch before scheduling.', 409);
       const guard = await deps.watches.validateContinuation(choice, selected.content);
       const current = () => {
-        scheduledContent(raw, token);
+        scheduledContent(raw, token, undoSend);
         return guard();
       };
       return { title: current(), current };
@@ -323,7 +327,8 @@ export const dispatchMailWithReplyWatch = async (
     if (watched) await followUp!.afterSend(watched.id, result);
     return result;
   } catch (error) {
-    const detail = conditional?.stoppedMessage();
+    const detail = error instanceof IngredientError && error.code === 'MAIL_AUTOMATION_PAUSED'
+      ? error.message : conditional?.stoppedMessage();
     if (watched && detail) {
       try { await followUp!.afterConditionalStop(watched.id, detail); }
       catch { /* The approval journal records the refusal independently. */ }

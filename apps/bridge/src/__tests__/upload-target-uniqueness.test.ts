@@ -55,7 +55,7 @@ const runUpload = async (binding: Binding, shown: boolean[]) => {
     hasAttribute: () => false, matches: () => false,
     checkVisibility: () => true, closest: () => null };
   const target = binding === 'wrapper' ? wrapper : binding === 'label' ? new Label(second) : binding === 'ref' ? second : first;
-  const doc = Object.assign(new EventTarget(), { title: 'Uploads', documentElement: { hasAttribute: () => false }, querySelector: () => candidates[0] ?? null,
+  const doc = Object.assign(new EventTarget(), { URL: url, title: 'Uploads', documentElement: { hasAttribute: () => false }, querySelector: () => candidates[0] ?? null,
     querySelectorAll: (selector: string) => selector === '.upload' ? candidates
       : selector === 'input[type="file"]' ? [first, second] : [], getElementById: () => null });
   class Transfer { files: NativeFile[] = []; items = { add: (file: NativeFile) => { this.files.push(file); } }; }

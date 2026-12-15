@@ -8,8 +8,16 @@ const recipe: RecipeDefinition = {
   steps: [{ id: 'count', transform: 'count', input: '{{config.items}}' }], output: { render: [] },
 };
 export const recipeSimulationDemoReply = (method: string, args: unknown): { result: unknown } | null => {
-  if (new URLSearchParams(location.search).get('recipe_simulation') !== '1') return null;
-  const entry = { recipe_id: recipe.recipe_id, publisher_id: 'owner', version: 1, source: 'inline', recipe };
+  const params = new URLSearchParams(location.search);
+  if (params.get('recipe_simulation') !== '1') return null;
+  const sampleRecipe: RecipeDefinition = params.get('sample_results') === 'multiple'
+    ? {
+      ...recipe,
+      steps: ['count', 'count_candidates', 'count_selected'].map(id =>
+        ({ id, transform: 'count', input: '{{config.items}}' })),
+    }
+    : recipe;
+  const entry = { recipe_id: recipe.recipe_id, publisher_id: 'owner', version: 1, source: 'inline', recipe: sampleRecipe };
   if (method === 'recipe.list') return { result: { recipes: [entry] } };
   // The editor's FIRST read since the list lost its step bodies (f95faec10);
   // unanswered, it never settled and the editor sat on "Loading recipe…".
@@ -25,9 +33,9 @@ export const recipeSimulationDemoReply = (method: string, args: unknown): { resu
   if (method !== 'recipe.simulate') return null;
   const request = args as RecipeSimulationRequest;
   const items = request.sample.config?.items;
-  const result: RecipeSimulationResult = { status: 'passed', steps: [{
-    id: request.recipe.steps[0]!.id, phase: 'sequential', operation: 'count', mocked: false,
+  const result: RecipeSimulationResult = { status: 'passed', steps: request.recipe.steps.map(step => ({
+    id: step.id, phase: 'sequential', operation: 'count', mocked: false,
     status: 'passed', input: items, output: Array.isArray(items) ? items.length : 0,
-  }] };
+  })) };
   return { result };
 };

@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { Agent } from 'undici';
 import {
   afterEach,
   beforeEach,
@@ -19,7 +20,13 @@ import type {
   ValidatedConnectionMcpAnnotationInput,
   WebChatTab,
 } from '@recued/contracts';
-import { CHAT_CATALOG_SMART_DEFAULT_BY_SOURCE, OWNER_CONTRACT_ID } from '@recued/contracts';
+import {
+  CHAT_CATALOG_SMART_DEFAULT_BY_SOURCE,
+  OWNER_CONTRACT_ID,
+  opGrantEntry,
+  primitiveGrantEntry,
+} from '@recued/contracts';
+import { createQuotaTracker, LLMError, type LLMAdapter, type LLMConfig } from '@recued/llm';
 import { TOOLS_SEARCH_TOOL_NAME } from '../chat-tools-search-name.js';
 import { handleSend } from '../chat-handler.js';
 import {
@@ -211,6 +218,9 @@ const expectedBundleKeys = [
   // held to the chat's standard outside a turn (ruling 30): the mail facts'
   // AI pass and Draft with AI. A ledger of its own per call, never a session's.
   'privateAiCall',
+  // D-410 slice 4a — the same call on a copy of one chat session's aliases, for an AI automation's pass over its
+  // turn's reply. The session's ledger is read, never written.
+  'privateAiCallForSession',
 ].sort();
 
 const expectedChatDepsKeys = [
@@ -296,6 +306,11 @@ const expectedChatDepsKeys = [
   // list still returns, every session still opens — so nothing else in the
   // suite would notice the registry had quietly stopped being passed.
   'sessionBusy',
+  // D-410 slice 4b — which Chats are AI automation cases, for the list's marks
+  // and its case filters. Listed for the same reason: without it every case
+  // filter keeps no chat while the list still answers, so nothing else would
+  // turn red.
+  'aiCases',
 ].sort();
 
 /** ⚠ D-228 slice 6 — the `tool` / `classification` parameters are GONE, and
@@ -1200,6 +1215,124 @@ describe('composeChatOrchestrator — Lever-2 per-slot catalog modes (Phase 2)',
   });
 });
 
+it('refreshes the model catalog when the owner revokes and restores chat tool grants', async () => {
+  const db = makeDb();
+  const contracts = createContractStore(db);
+  const grants = createContractGrantEntryStore(contracts);
+  const gate = createOpAdmissionGate({
+    grantEntryStore: grants,
+    definitionStore: createContractDefinitionStore(contracts),
+  });
+  const llmConfig: LLMConfig = {
+    slot_1: { provider: 'openai', model: 'test-model', api_key: 'test-key', speed: 'fast', supports_json: true },
+    catalog_modes: { slot_1: 'index' },
+  };
+  const catalogs: string[][] = [];
+  const adapter: LLMAdapter = {
+    provider: 'openai',
+    async complete(_slot, messages) {
+      const prompt = messages.find(({ role, content }) => role === 'user' && content.includes('"available_tools":'));
+      if (prompt) {
+        const packet = JSON.parse(prompt.content) as { available_tools: { recipe_slug: string }[] };
+        catalogs.push(packet.available_tools.map(({ recipe_slug }) => recipe_slug));
+      }
+      return {
+        text: JSON.stringify({ response: 'Ready.', events: [], tool_calls: [] }),
+        usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      };
+    },
+  };
+  const { bundle } = composeHarness({
+    db,
+    getContractStore: () => contracts,
+    llmConfig,
+    getLlmConfig: () => llmConfig,
+    llmAdapterRegistry: () => adapter,
+    llmQuota: createQuotaTracker(),
+  }, {
+    ...inertLateGetters(),
+    getExecuteDeps: () => ({ opAdmissionGate: gate }) as never,
+  });
+  cleanups.push(() => bundle.orchestrator.turnQueue?.close());
+  bundle.chatStore.setDefaultModelSourceId('slot_1', 1);
+  bundle.chatStore.setRollingBriefEnabled(false);
+
+  const ask = async () => {
+    const prior = catalogs.length;
+    const session_id = `catalog-grants-${prior}`;
+    bundle.chatStore.createSession({ id: session_id, now: 1 });
+    await bundle.orchestrator.runTurn({
+      session_id,
+      message: 'Reply ready.',
+      picker_state: { current: 'self' },
+    });
+    expect(catalogs).toHaveLength(prior + 1);
+    return catalogs[prior]!;
+  };
+
+  const before = await ask();
+  expect(before).toEqual(expect.arrayContaining(['contact.search', RECALL_SEARCH_TOOL_NAME, 'document.read', TOOLS_SEARCH_TOOL_NAME]));
+  grants.set(OWNER_CONTRACT_ID, primitiveGrantEntry('contact.search'), false, 2);
+  grants.set(OWNER_CONTRACT_ID, opGrantEntry('core.recall.search'), false, 2);
+
+  const after = await ask();
+  expect(after).toEqual(before.filter(name => name !== 'contact.search' && name !== RECALL_SEARCH_TOOL_NAME));
+
+  grants.set(OWNER_CONTRACT_ID, primitiveGrantEntry('contact.search'), true, 3);
+  grants.set(OWNER_CONTRACT_ID, opGrantEntry('core.recall.search'), true, 3);
+  expect(await ask()).toEqual(before);
+});
+
+it('retains each completed Chat input with its own model after a provider fallback', async () => {
+  const pool = (id: string, provider: 'openai' | 'anthropic' | 'google', model: string) => ({
+    id, type: 'api' as const, provider, model, api_key: 'key-never-in-capture', speed: 'fast' as const,
+    supports_json: true, enabled: true,
+  });
+  let llmConfig: LLMConfig = { free_pool: [
+    pool('limited', 'openai', 'limited-model'),
+    pool('fallback', 'anthropic', 'fallback-model'),
+  ] };
+  const attempts: string[] = [];
+  const { bundle } = composeHarness({
+    llmConfig,
+    getLlmConfig: () => llmConfig,
+    llmQuota: createQuotaTracker(),
+    llmAdapterRegistry: (provider) => ({
+      provider,
+      async complete(slot) {
+        attempts.push(slot.model);
+        if (slot.model === 'limited-model') {
+          throw new LLMError('AI_LLM_UNAVAILABLE', 'Fixture rate limit', { status: 429 }, true);
+        }
+        const first = slot.model === 'fallback-model';
+        if (first) llmConfig = { free_pool: [pool('next', 'google', 'next-round-model')] };
+        return {
+          text: JSON.stringify(first
+            ? { response: '', events: [], tool_calls: [{ tool: 'tools.search', args: { query: 'contacts' } }] }
+            : { response: 'Finished checking.', events: [], tool_calls: [] }),
+          usage: { input_tokens: 20, output_tokens: 8, total_tokens: 28, answered_model: `${slot.model}-snapshot` },
+        };
+      },
+    }),
+  });
+  cleanups.push(() => bundle.orchestrator.turnQueue?.close());
+  bundle.chatStore.setDefaultModelSourceId('free_pool', 1);
+  bundle.chatStore.setRollingBriefEnabled(false);
+  const session_id = 'model-input-destinations';
+  bundle.chatStore.createSession({ id: session_id });
+  await bundle.orchestrator.runTurn({ session_id, message: 'Find contact tools.', picker_state: { current: 'self' } });
+  expect(attempts).toEqual(['limited-model', 'fallback-model', 'next-round-model']);
+  const answer = (await bundle.chatStore.listMessages(session_id)).find(message => message.role === 'assistant');
+  expect(answer?.content).toBe('Finished checking.');
+  const packets = await bundle.chatStore.getEgress(session_id, answer!.id);
+  expect(packets).toMatchObject([
+    { call_index: 0, provider: 'anthropic', model_id: 'fallback-model', answered_model_id: 'fallback-model-snapshot' },
+    { call_index: 1, provider: 'google', model_id: 'next-round-model', answered_model_id: 'next-round-model-snapshot' },
+  ]);
+  expect(packets[1]!.prompt).toContain('prior_tool_calls');
+  expect(packets.every(packet => !packet.prompt.includes('key-never-in-capture'))).toBe(true);
+});
+
 // ⛔ A case that reads a pack from the community catalog goes in
 // `chat-installed-pack-actions-composition.test.ts`, not here. The public export
 // drops a test file that reaches the catalog WHOLE: the Home Assistant cases took
@@ -1639,4 +1772,42 @@ describe('D-402 slice H4 — the chat\'s "not asked yet" reads "Always" for the 
     dishStore.set({ ...dishStore.get('dsh_main')!, config_overlay: { browser: 'inst-work' } });
     expect(standing(recipe, source)).toBe(false);
   });
+});
+
+it("D-342 §70 — an owner's turn sends its model call on a connection with no timeout; a scheduled turn does not", async () => {
+  const llmConfig: LLMConfig = {
+    slot_1: { provider: 'openai', model: 'test-model', api_key: 'test-key', speed: 'fast', supports_json: true },
+  };
+  const connections: unknown[] = [];
+  const adapter: LLMAdapter = {
+    provider: 'openai',
+    async complete(_slot, _messages, options) {
+      connections.push(options.dispatcher);
+      return {
+        text: JSON.stringify({ response: 'Ready.', events: [], tool_calls: [] }),
+        usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      };
+    },
+  };
+  const { bundle } = composeHarness({
+    db: makeDb(),
+    llmConfig,
+    getLlmConfig: () => llmConfig,
+    llmAdapterRegistry: () => adapter,
+    llmQuota: createQuotaTracker(),
+  }, inertLateGetters());
+  cleanups.push(() => bundle.orchestrator.turnQueue?.close());
+  bundle.chatStore.setDefaultModelSourceId('slot_1', 1);
+  bundle.chatStore.setRollingBriefEnabled(false);
+
+  bundle.chatStore.createSession({ id: 'owner', now: 1 });
+  await bundle.orchestrator.runTurn({ session_id: 'owner', message: 'Reply ready.', picker_state: { current: 'self' } });
+  expect(connections).toHaveLength(1);
+  expect(connections[0]).toBeInstanceOf(Agent);
+
+  bundle.chatStore.createSession({ id: 'scheduled', now: 1 });
+  await bundle.orchestrator.runTurn({ session_id: 'scheduled', message: 'Reply ready.', picker_state: { current: 'self' },
+    scheduled_prompt: { schedule_id: 'sch', occurrence_id: 'occ', revision: 1, due_at: 1, cron: '0 7 * * *' } });
+  expect(connections).toHaveLength(2);
+  expect(connections[1]).toBeUndefined();
 });

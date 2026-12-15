@@ -1,4 +1,4 @@
-import type { CalendarEventRef, CalendarEventSnapshot } from '@recued/contracts';
+import type { CalendarEventRef, CalendarEventSnapshot, ReminderEventReference } from '@recued/contracts';
 import { serializeSourceRecordAddress } from '../shell/route.js';
 
 /** Exact saved identity with labels for the composer, without an event snapshot. */
@@ -38,3 +38,25 @@ export const selectedCalendarEventContext = (ref: CalendarEventRef, snapshot: Ca
 
 export const calendarEventContextHref = (context: Pick<SelectedCalendarEventContext, 'slug' | 'recordId'>): string =>
   serializeSourceRecordAddress({ tab: 'calendar', collectionSlug: context.slug, recordId: context.recordId });
+
+export const calendarFollowUpRef = (ref: CalendarEventRef, snapshot: CalendarEventSnapshot) => {
+  const expected = snapshot.calendar_follow_up;
+  if (!expected) return;
+  const context = selectedCalendarEventContext(ref, snapshot);
+  if (context && expected.slug === context.slug && expected.source_id === context.sourceId
+    && expected.record_id === context.recordId && expected.incarnation === context.incarnation
+    && expected.received_at === snapshot.record.received_at && typeof expected.series_key === 'string'
+    && snapshot.event.status !== 'cancelled') return expected;
+};
+
+export const confirmedReminderEventHref = async (
+  ref: ReminderEventReference, get: (ref: CalendarEventRef) => Promise<CalendarEventSnapshot>,
+): Promise<string> => {
+  const live = await get({ slug: ref.slug, source_id: ref.source_id });
+  const context = selectedCalendarEventContext(ref, live);
+  if (!context || context.recordId !== ref.record_id || context.incarnation !== ref.incarnation
+    || live.event.calendar_id !== ref.calendar_id) {
+    throw new Error('This event or calendar was replaced. Open Calendar to check the current event.');
+  }
+  return calendarEventContextHref(context);
+};

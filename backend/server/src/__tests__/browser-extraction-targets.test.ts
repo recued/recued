@@ -22,6 +22,42 @@ describe('observed extraction targets', () => {
     const partial = browserExtractionTargets('<table></table>'.repeat(4), { url, whole: true, complete: false });
     expect(partial).toMatchObject({ source_complete: false, tables_complete: false, tables: [{ step: { do: 'table' } }, {}, {}] });
   });
+  it('uses table references across roots and leaves other frame locators in the frame', () => {
+    const html = '<table id="ledger" aria-label="Local" data-recued-table-ref="e8"></table>'
+      + '<iframe><table id="ledger" aria-label="Embedded" data-recued-table-ref="e9"></table>'
+      + '<table id="legacy-frame-table" ref="e10"></table><a href="/frame.csv" ref="e11">Frame export</a></iframe>';
+    const targets = browserExtractionTargets(html, { url, whole: true, complete: true });
+    expect(targets.tables).toEqual([
+      { step: { do: 'table', ref: 'e8' }, label: 'Local' },
+      { step: { do: 'table', ref: 'e9' }, label: 'Embedded' },
+    ]);
+    expect(targets.files).toBeUndefined();
+    expect(isBrowserExtractionTargets(targets)).toBe(true);
+  });
+  it('preserves displayed file addresses as separate, ordered targets', () => {
+    const first = 'https://exports.example.test/stable?label=On%20hold&edition=08';
+    const second = 'https://files.example.test/pub/current';
+    const displayedText = [
+      'Held shipments file address: ' + first,
+      'Archive download URL: ' + second,
+      'Mirror file URL: ' + first,
+      'Site URL: https://example.test/help',
+      'Local path file URL: /relative',
+      'Private file address: https://user:pass@example.test/private',
+      'Cut download URL: https://example.test/file…',
+      '[link: In a link file URL: https://example.test/report](e12)',
+    ].join('\n');
+    const html = '<main><a ref="e4" href="/report.csv">Report link</a>'
+      + '<p>Omitted file address: https://example.test/omitted</p></main>';
+    const result = browserExtractionTargets(html, { url, whole: true, complete: true, displayedText });
+    expect(result.files).toEqual([{ step: { do: 'download', ref: 'e4' }, label: 'Report link' }]);
+    expect(result.file_addresses).toEqual([
+      { address: first, label: 'Held shipments' },
+      { address: second, label: 'Archive' },
+    ]);
+    expect(isBrowserExtractionTargets(result)).toBe(true);
+    expect(isBrowserExtractionTargets({ ...result, file_addresses: [{ address: first, ref: 'e4' }] })).toBe(false);
+  });
   it('distinguishes repeated cards from tables and points to the existing checked collection fields', () => {
     const html = '<main>' + ['Ada', 'Grace', 'Linus'].map(name => `<article class="quote"><b class="author">${name}</b><p class="text">Visible quote</p></article>`).join('') + '</main>';
     const hint = browserCollectHint(html, url)!;

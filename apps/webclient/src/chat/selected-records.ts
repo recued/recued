@@ -1,9 +1,10 @@
-import { CHAT_MAIL_REFS_MAX } from '@recued/contracts';
+import { CHAT_MAIL_REFS_MAX, isNoteProcedureApprovalId, isProcedureNoteId } from '@recued/contracts';
 
 import { serializeShellRoute, serializeSourceRecordAddress } from '../shell/route.js';
 import { RECORD_LINK_SELECTION_LIMIT, type PreparedRecordLink } from '../data/record-link-insert.js';
 import { cleanRecentWorkRecord } from '../data/recent-work-records.js';
-import { assetRecordIdentity, verifyExactRecordLink } from '../data/exact-record-link.js';
+import { assetRecordIdentity, procedureRecordIdentity, verifyExactRecordLink } from '../data/exact-record-link.js';
+import { noteProcedureHref } from '../data/note-procedure-route.js';
 import type { RecordLinkTarget } from '../data/work-link-preview.js';
 import { verifyRecordLinkShortcut, type RecordLinkShortcutReaders } from '../data/record-link-shortcuts.js';
 
@@ -42,7 +43,8 @@ export const selectedRecordsWire = (records: readonly PreparedRecordLink[]): str
     const ref = selection.reference, token: unknown = JSON.parse(ref.identity);
     if (!Array.isArray(token)) throw new Error('This selected record could not be confirmed. Choose it again.');
     const kind = ref.target.tab;
-    const record = kind === 'contact' || kind === 'asset' ? { kind, id: 'id' in ref.target ? ref.target.id : '', created_at: token[2] }
+    const record = ref.target.tab === 'procedure' ? { kind, id: ref.target.id, approval_id: ref.target.approval_id }
+      : kind === 'contact' || kind === 'asset' ? { kind, id: 'id' in ref.target ? ref.target.id : '', created_at: token[2] }
       : kind === 'task' || kind === 'note' || kind === 'commitment' || kind === 'booking' || kind === 'project' ? { kind, id: 'id' in ref.target ? ref.target.id : '', source_id: token[2], source_record_id: token[3], created_at: token[4] }
       : { kind, slug: 'collectionSlug' in ref.target ? ref.target.collectionSlug : '', record_id: 'recordId' in ref.target ? ref.target.recordId : '', source_id: token[3], received_at: token[4] };
     const shortcut = selection.shortcut ? cleanShortcut(selection.shortcut) : undefined;
@@ -66,7 +68,11 @@ export const readSelectedRecordsWire = (wire: unknown): PreparedRecordLink[] | n
       const row = object(raw), record = object(row?.record);
       if (!row || !record || typeof row.title !== 'string' || !row.title.trim() || row.title.length > 480) return null;
       let target: RecordLinkTarget, identity: string;
-      if (record.kind === 'asset') {
+      if (record.kind === 'procedure') {
+        if (!isProcedureNoteId(record.id) || !isNoteProcedureApprovalId(record.approval_id)) return null;
+        target = { tab: 'procedure', id: record.id, approval_id: record.approval_id, hash: noteProcedureHref(record.id, record.approval_id) };
+        identity = procedureRecordIdentity(record.id, record.approval_id);
+      } else if (record.kind === 'asset') {
         if (!id(record.id) || !time(record.created_at) || row.title !== ASSET_LABEL) return null;
         target = { tab: 'asset', id: record.id, hash: serializeShellRoute('yours', 'asset', record.id) };
         identity = assetRecordIdentity(record.id, record.created_at);

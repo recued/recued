@@ -128,6 +128,7 @@ test('keeps inbox filters and email Find across an incoming-note detour', async 
   const f = await boot(page, 'mail');
   try {
     await page.getByRole('region', { name: 'Record detail', exact: true }).getByRole('button', { name: '← Back', exact: true }).click();
+    await page.getByRole('button', { name: 'Mail filters', exact: true }).click();
     const direction = page.getByRole('combobox', { name: 'Mail direction', exact: true }); await direction.selectOption('received');
     await page.locator('[data-recued-data-action="collection-open-record"]').click();
     await page.getByRole('button', { name: 'Find in email', exact: true }).click();

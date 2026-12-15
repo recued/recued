@@ -68,6 +68,10 @@ export interface RecipeDialogRecipe {
 export interface DialogInstallOutcome {
   ok: boolean;
   message?: string;
+  /** D-410 ruling 17 — cancelled at the warning of what it would let an AI
+   *  automation's records start, before it was sent: nothing failed, so the
+   *  dialog says nothing and stays open for another try. */
+  cancelled?: boolean;
 }
 
 export interface MountRecipeInstallDialogOptions {
@@ -693,6 +697,13 @@ export const mountRecipeInstallDialog = (
           scope !== undefined
             ? await opts.installPack(dep.pack, dep.requires, scope)
             : await opts.installPack(dep.pack, dep.requires);
+        // D-410 ruling 17 — cancelled at the warning: this pack was not sent, and those before it are in. The dialog
+        // stays open for another try, saying nothing.
+        if (res.cancelled === true) {
+          busy = false;
+          if (!disposed) render();
+          return;
+        }
         if (!res.ok) {
           error = res.message ?? `Couldn't install ${dep.name}.`;
           busy = false;
@@ -701,6 +712,11 @@ export const mountRecipeInstallDialog = (
         }
       }
       const res = await opts.installRecipe(r.recipe_id);
+      if (res.cancelled === true) {
+        busy = false;
+        if (!disposed) render();
+        return;
+      }
       if (!res.ok) {
         error = res.message ?? "Recued could not install the Recipe.";
         busy = false;

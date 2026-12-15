@@ -86,6 +86,45 @@ const schedule = async (page: Page) => {
   await expect(review(page)).toContainText('48 hours after this email is actually sent');
 };
 
+test('can undo a reviewed send after reload and reopen the original draft', async ({ page }) => {
+  const f = await boot(page);
+  try {
+    await page.getByRole('button', { name: 'New mail', exact: true }).click();
+    const dialog = editor(page);
+    await dialog.getByRole('button', { name: 'Add To', exact: true }).click();
+    await dialog.locator('[data-form-array-item="to"]').first().fill('alex@example.test');
+    await dialog.locator('[data-form-field="subject"]').fill('Renewal check');
+    await dialog.getByRole('textbox', { name: 'Body', exact: true }).fill('Please confirm Tuesday.');
+    await openMailOptions(dialog);
+    const optIn = dialog.getByRole('checkbox', { name: 'Give me 20 seconds to undo sending', exact: true });
+    await expect(optIn).not.toBeChecked();
+    await optIn.check();
+    await dialog.getByRole('button', { name: 'Review send', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    const approvals = review(page);
+    const undo = approvals.getByRole('button', { name: 'Undo Send', exact: true });
+    await expect(undo).toHaveCount(0);
+    await approvals.getByRole('button', { name: 'Approve send', exact: true }).click();
+    await expect(undo).toBeVisible();
+    await page.reload();
+    await expect(approvals).toContainText('Sending in 20 seconds');
+    await expect(undo).toBeInViewport();
+    await undo.click();
+
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('[data-form-array-item="to"]').first()).toHaveValue('alex@example.test');
+    await expect(dialog.locator('[data-form-field="subject"]')).toHaveValue('Renewal check');
+    await expect(dialog.getByRole('textbox', { name: 'Body', exact: true })).toHaveValue('Please confirm Tuesday.');
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.activation).toEqual({ kind: 'mail_undo_send' });
+    expect((await f.drafts.list({}, f.principal)).drafts).toHaveLength(1);
+    f.time(f.now() + 25_000);
+    await f.tick();
+    expect(f.attempts).toHaveLength(0);
+    expect(f.deliveries).toHaveLength(0);
+  } finally { f.dispose(); }
+});
+
 test('the scheduled composer keeps its message, delivery choices and focus through desktop and phone layouts', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 800 });
   const f = await boot(page);
@@ -155,6 +194,78 @@ test('reviews a scheduled follow-up and counts from the delayed confirmed send t
     await expect(dialog.getByRole('status')).toHaveText('Waiting for a reply');
     const [watch] = (await f.service.list()).watches; expect(watch!.check_at).toBe(f.deliveries[0]!.result.sent_at + 172800000);
     await f.tick(); await f.send().sweep(); expect(f.deliveries).toHaveLength(1); expect((await f.service.list()).watches).toHaveLength(1);
+  } finally { f.dispose(); }
+});
+
+test('a scheduled edit keeps the reply and send time, and saves the edit if the original sends first', async ({ page }) => {
+  const f = await boot(page);
+  try {
+    const plannedAt = f.now() + 60_000;
+    const { prepared } = await f.prepare({
+      sender_mail_instance: 'work', to: ['alex@example.test'], subject: 'Estimate',
+      body: 'The estimate was $100.', body_format: 'text',
+      in_reply_to: '<estimate@example.test>', references: ['<estimate@example.test>'],
+      follow_up: { after_ms: 86_400_000, notify_on_reply: true },
+    }, plannedAt);
+    await f.decide(prepared.proposal_id);
+    await page.evaluate(id => { location.hash = '#approvals/preapproval/' + id; }, prepared.proposal_id);
+    await review(page).getByRole('button', { name: 'Edit scheduled email', exact: true }).click();
+    const edit = page.getByRole('dialog', { name: 'Edit scheduled email', exact: true });
+    await expect(edit.locator('textarea[data-form-field="body"]')).toHaveValue('The estimate was $100.');
+    await expect(edit.getByLabel('Send at', { exact: true })).toHaveValue(new Date(plannedAt).toISOString().slice(0, 16));
+    await expect(edit.getByRole('checkbox', { name: 'Watch for a reply', exact: true })).toBeChecked();
+    await expect(edit.getByRole('button', { name: 'Send', exact: true })).toHaveCount(0);
+    await edit.locator('textarea[data-form-field="body"]').fill('The estimate is $120.');
+    const editedAt = plannedAt + 3600_000;
+    await edit.getByLabel('Send at', { exact: true }).fill(new Date(editedAt).toISOString().slice(0, 16));
+    await edit.getByRole('button', { name: 'Review scheduled changes', exact: true }).click();
+    const approve = review(page).getByRole('button', { name: 'Approve and replace scheduled email', exact: true });
+    await expect(approve).toBeEnabled();
+    expect(f.requests.at(-1)?.subject).toMatchObject({ kind: 'mail_draft', replaces: { proposal_id: prepared.proposal_id } });
+    expect(f.deliveries).toEqual([]);
+
+    f.time(plannedAt);
+    await f.tick();
+    expect(f.deliveries).toHaveLength(1);
+    expect(f.deliveries[0]!.message).toMatchObject({ body_text: 'The estimate was $100.', in_reply_to: '<estimate@example.test>' });
+    await approve.click();
+    await expect(review(page)).toContainText('Original email: Sent. Your changes are saved in Drafts.');
+    await expect(approve).toHaveCount(0);
+    await review(page).getByRole('button', { name: 'Open saved draft', exact: true }).click();
+    await expect(replyEditor(page).locator('textarea[data-form-field="body"]')).toHaveValue('The estimate is $120.');
+    const replacementRequest = f.requests.at(-1)!.subject;
+    if (replacementRequest.kind !== 'mail_draft') throw new Error('Expected an edited mail draft');
+    expect((await f.drafts.get({ draft_id: replacementRequest.draft_id }, f.principal)).content.follow_up)
+      .toEqual({ after_ms: 86_400_000, notify_on_reply: true });
+    f.time(editedAt);
+    await f.tick();
+    expect(f.deliveries).toHaveLength(1);
+  } finally { f.dispose(); }
+});
+
+test('reviewing an edit after its original send time keeps the changed message as a draft', async ({ page }) => {
+  const f = await boot(page);
+  try {
+    const plannedAt = f.now() + 60_000;
+    const { prepared, draft } = await f.prepare({
+      sender_mail_instance: 'work', to: ['alex@example.test'], subject: 'Estimate', body: 'Original estimate.', body_format: 'text',
+    }, plannedAt);
+    await f.decide(prepared.proposal_id);
+    await page.evaluate(id => { location.hash = '#approvals/preapproval/' + id; }, prepared.proposal_id);
+    await review(page).getByRole('button', { name: 'Edit scheduled email', exact: true }).click();
+    const edit = page.getByRole('dialog', { name: 'Edit scheduled email', exact: true });
+    await edit.locator('textarea[data-form-field="body"]').fill('Corrected estimate.');
+    f.time(plannedAt);
+    await f.tick();
+    await page.clock.setFixedTime(new Date(plannedAt + 1));
+    await edit.getByRole('button', { name: 'Review scheduled changes', exact: true }).click();
+    await expect(edit.getByRole('alert')).toContainText('Your changes are saved in Drafts. The original email was sent.');
+    const { drafts } = await f.drafts.list({}, f.principal);
+    const saved = drafts.find(row => row.draft_id !== draft.draft_id);
+    expect(saved).toBeDefined();
+    const { content } = await f.drafts.get({ draft_id: saved!.draft_id }, f.principal);
+    expect(content.body).toBe('Corrected estimate.');
+    expect(f.deliveries).toHaveLength(1);
   } finally { f.dispose(); }
 });
 

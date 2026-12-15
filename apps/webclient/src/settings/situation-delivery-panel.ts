@@ -433,6 +433,11 @@ export const deliveryCardStyles = (attr: string, names: { message: string; retry
   border: 1px solid var(--border);
   border-radius: 4px;
 }
+/* What it sent links as its message did (a name, a digest's sentence): the page's accent, underlined in the text. */
+[${attr}] .sd-sent a {
+  color: var(--accent);
+  text-underline-offset: 2px;
+}
 `;
 export const SITUATION_DELIVERY_PANEL_STYLES = deliveryCardStyles(SITUATION_DELIVERY_PANEL_ATTR,
   { message: 'data-situation-delivery-message', retry: 'data-overview-retry', results: 'data-overview-results' });

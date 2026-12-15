@@ -223,6 +223,10 @@ export const handleMailMove = async (
     slug: string;
     record_id: string;
     destination: MailMoveDestination;
+    /** An opaque Outlook folder selected and checked in the owner’s mailbox. */
+    expected_folder?: string;
+    /** A Gmail label edit must confirm membership and keep the selected message ID. */
+    verify_labels?: true;
   },
 ): Promise<MailMutationOutcome & { rekeyed: boolean }> => {
   const { collection, record, source_id } = requireMutable(
@@ -244,6 +248,19 @@ export const handleMailMove = async (
   const priorFlagged = record.hot_fields.is_flagged === true;
   const result = await callMailAdapter(input.slug, 'mail-move', () =>
     move({ source_id, destination: input.destination }));
+  deps.assertCurrent?.();
+  if (input.expected_folder !== undefined && result?.folder_or_label !== input.expected_folder) {
+    throw new RpcError('upstream_error', 'Outlook did not confirm the selected destination. Check the mailbox before trying again.', 502);
+  }
+
+  if (input.verify_labels) {
+    const labels = result?.labels;
+    if (result?.source_id !== source_id || !Array.isArray(labels) || labels.some(label => typeof label !== 'string')
+      || input.destination.add_labels?.some(label => !labels.includes(label))
+      || input.destination.remove_labels?.some(label => labels.includes(label))) {
+      throw new RpcError('upstream_error', 'Gmail did not confirm the label changes.', 502);
+    }
+  }
 
   if (result === null) {
     // Verified moved, identity unnameable. The row must go — and it goes

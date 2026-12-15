@@ -13,7 +13,7 @@ import type {
   ScanFn,
   ToolEntry,
 } from '@recued/contracts';
-import { RpcError } from '@recued/contracts';
+import { RpcError, TIER1_TOOL_GUIDE } from '@recued/contracts';
 import { InFlightRegistry } from '../execution/in-flight-registry.js';
 import { LaneSemaphore } from '../execution/lane-semaphore.js';
 
@@ -188,6 +188,7 @@ import {
   buildIngredientTool,
   buildMcpGrantCatalogLegacyEntries,
   createMcpHttpDispatch,
+  mcpNativeToolTitle,
   type McpCustomerUsageAdmission,
   type McpDeps,
 } from '../mcp-server.js';
@@ -2948,34 +2949,42 @@ describe('D-232 § 21 — the exchange envelope rides through the MCP argument g
 
 /** ⛔ OpenClaw's prompting postures asked before EVERY Recued call, reads
  *  included, because no tool carried MCP annotations ("tools have no safety
- *  annotations", seen 2026-10-26 against the owner's door). A read now says
- *  `readOnlyHint: true`, taken from the classification the gates act on; a write
- *  or an unknown says nothing, so a client keeps the spec's cautious defaults. */
-describe('tools/list marks reads read-only, from the classification the gates use', () => {
-  type Listed = { tools: Array<{ name: string; annotations?: unknown }> };
+ *  annotations", seen 2026-10-26 against the owner's door). A read says
+ *  `readOnlyHint: true`, taken from the classification the gates act on.
+ *  2026-12-01 (the owner: "do ... MCP tool labels for the Claude directory") —
+ *  every tool says all three the directory's policy names (5.E): `title`,
+ *  `readOnlyHint` and `destructiveHint`. A write or an unknown says the spec's
+ *  cautious defaults out loud (`readOnlyHint: false`, `destructiveHint: true`), so
+ *  a client asks exactly as it did when the tool said nothing. */
+describe('tools/list labels every tool: its title, and whether it only reads, from the classification the gates use', () => {
+  type Annotations = { title: string; readOnlyHint: boolean; destructiveHint: boolean };
+  type Listed = { tools: Array<{ name: string; annotations?: Annotations }> };
   const listed = async (deps: McpDeps) => {
     const result = await _testing.handleToolsList(deps) as Listed;
     return new Map(result.tools.map((tool) => [tool.name, tool]));
   };
+  const READ = { readOnlyHint: true, destructiveHint: false } as const;
+  const WRITE = { readOnlyHint: false, destructiveHint: true } as const;
 
-  it('annotates a registry read, and leaves a registry write and an unknown bare', async () => {
+  it("labels an AI tool with its permission switch's title, and an installed recipe with its own name", async () => {
     const tools = await listed({
       ...makeDeps(),
       internalRegistry: registryStub([
         { ...registryTool('work.search', 1), classification: 'read' },
         { ...registryTool('work.create', 1), classification: 'write' },
-        { ...registryTool('recued-core/digest', 2), classification: 'unknown' },
+        { ...registryTool('recued-core/mcp-test-recipe', 2), classification: 'unknown' },
+        { ...registryTool('recued-core/not-installed', 2), classification: 'unknown' },
       ]),
     } as unknown as McpDeps);
-    expect(tools.get('work.search')?.annotations).toEqual({ readOnlyHint: true });
-    // Present, so a missing annotation means "not a read" and not "not listed".
-    expect(tools.has('work.create')).toBe(true);
-    expect(tools.get('work.create')).not.toHaveProperty('annotations');
-    expect(tools.has('recued-core/digest')).toBe(true);
-    expect(tools.get('recued-core/digest')).not.toHaveProperty('annotations');
+    expect(tools.get('work.search')?.annotations).toEqual({ title: TIER1_TOOL_GUIDE['work.search'].title, ...READ });
+    expect(tools.get('work.create')?.annotations).toEqual({ title: TIER1_TOOL_GUIDE['work.create'].title, ...WRITE });
+    // An installed recipe: its own name (SIMPLE_RECIPE's), and an unknown is held to a write's hints.
+    expect(tools.get('recued-core/mcp-test-recipe')?.annotations).toEqual({ title: 'MCP Test', ...WRITE });
+    // A recipe the store does not know keeps its name as its title, never an empty one.
+    expect(tools.get('recued-core/not-installed')?.annotations).toEqual({ title: 'recued-core/not-installed', ...WRITE });
   });
 
-  it('annotates the native reads and the action status; saveRecipe and stopRecipe stay bare', async () => {
+  it('labels the native tools with their own titles: the reads as reads, the rest as writes', async () => {
     const tools = await listed({
       ...makeDeps(),
       ownerAdmitAll: true,
@@ -2983,26 +2992,61 @@ describe('tools/list marks reads read-only, from the classification the gates us
       inFlightRegistry: {},
     } as unknown as McpDeps);
     for (const read of ['recued_listRecipes', 'recued_getRecipe', 'recued_actionStatus']) {
-      expect(tools.get(read)?.annotations, read).toEqual({ readOnlyHint: true });
+      expect(tools.get(read)?.annotations, read).toEqual({ title: mcpNativeToolTitle(read), ...READ });
     }
     for (const write of ['recued_saveRecipe', 'recued_stopRecipe', 'recued_runRecipe']) {
-      expect(tools.has(write), write).toBe(true);
-      expect(tools.get(write), write).not.toHaveProperty('annotations');
+      expect(tools.get(write)?.annotations, write).toEqual({ title: mcpNativeToolTitle(write), ...WRITE });
     }
+    // Where an AI tool does the same thing, the words of its permission switch.
+    expect(tools.get('recued_runRecipe')?.annotations?.title).toBe(TIER1_TOOL_GUIDE['recipe.run'].title);
+    expect(tools.get('recued_stopRecipe')?.annotations?.title).toBe(TIER1_TOOL_GUIDE['recipe.stop'].title);
   });
 
-  it("follows an ingredient's risk_tier: read is annotated, write is not", async () => {
+  it('has a title of its own for every native tool, and no two the same', () => {
+    const names = _testing.STATIC_TOOLS.map((tool) => tool.name);
+    expect(
+      names.filter((name) => mcpNativeToolTitle(name) === undefined),
+      'a native tool with no title would show its wire name',
+    ).toEqual([]);
+    const titles = names.map((name) => mcpNativeToolTitle(name));
+    expect(new Set(titles).size).toBe(titles.length);
+  });
+
+  it("labels an ingredient with its own name, and follows its risk_tier", async () => {
     const manifests = createManifestRegistry('/nonexistent');
-    const reads = registryHttpManifest('lookup-http');
-    const writes = { ...registryHttpManifest('post-http'), risk_tier: 'write' } as IngredientManifest;
+    const reads = { ...registryHttpManifest('lookup-http'), name: 'Look up a record' } as IngredientManifest;
+    const writes = { ...registryHttpManifest('post-http'), name: 'Post a record', risk_tier: 'write' } as IngredientManifest;
     manifests.register(reads);
     manifests.register(writes);
     const tools = await listed({
       ...makeDeps(),
       executorConfig: { manifests },
     } as unknown as McpDeps);
-    expect(tools.get(buildIngredientTool(reads).name)?.annotations).toEqual({ readOnlyHint: true });
-    expect(tools.has(buildIngredientTool(writes).name)).toBe(true);
-    expect(tools.get(buildIngredientTool(writes).name)).not.toHaveProperty('annotations');
+    expect(tools.get(buildIngredientTool(reads).name)?.annotations).toEqual({ title: 'Look up a record', ...READ });
+    expect(tools.get(buildIngredientTool(writes).name)?.annotations).toEqual({ title: 'Post a record', ...WRITE });
+  });
+
+  it('labels every tool an owner door lists with all three, and no title is empty', async () => {
+    const manifests = createManifestRegistry('/nonexistent');
+    manifests.register({ ...registryHttpManifest('lookup-http'), name: 'Look up a record' } as IngredientManifest);
+    const tools = await listed({
+      ...makeDeps(),
+      ownerAdmitAll: true,
+      mcpActionStore: {},
+      inFlightRegistry: {},
+      executorConfig: { manifests },
+      internalRegistry: registryStub([
+        { ...registryTool('work.search', 1), classification: 'read' },
+        { ...registryTool('work.create', 1), classification: 'write' },
+        { ...registryTool('recued-core/mcp-test-recipe', 2), classification: 'unknown' },
+      ]),
+    } as unknown as McpDeps);
+    // Every group is here: the native tools, an ingredient, the AI tools and a recipe.
+    expect(tools.size).toBeGreaterThanOrEqual(8);
+    for (const [name, tool] of tools) {
+      expect(Object.keys(tool.annotations ?? {}).sort(), name).toEqual(['destructiveHint', 'readOnlyHint', 'title']);
+      expect(tool.annotations!.title.trim(), name).not.toBe('');
+      expect(tool.annotations!.destructiveHint, name).toBe(!tool.annotations!.readOnlyHint);
+    }
   });
 });

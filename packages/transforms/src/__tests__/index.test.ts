@@ -12,7 +12,7 @@ describe('TRANSFORMS registry', () => {
   // D-325 P39 adds held, transitions, window_change and within_distance; D-339 adds
   // baseline (a value against its own usual, `series.ts`) and trend (which way a window goes).
   // D-402 slice D3 adds url_encode: a setting put into a web address's query.
-  it('has 103 transforms', () => expect(TRANSFORMS.size).toBe(103));
+  it('has 104 transforms', () => expect(TRANSFORMS.size).toBe(104));
 
   it('all values are functions', () => {
     for (const [name, fn] of TRANSFORMS) {
@@ -27,7 +27,7 @@ describe('TRANSFORMS registry', () => {
     'json_stringify', 'json_parse', 'utf8_byte_length', 'sha256',
     'lowercase', 'uppercase', 'trim', 'string_length', 'split', 'contains_any', 'concat', 'replace', 'template', 'truncate', 'strip_html',
     'round', 'clamp', 'to_number', 'math', 'decimal_math',
-    'date_diff', 'date_format', 'date_add', 'date_parse', 'is_past', 'is_future', 'date_period',
+    'date_diff', 'date_format', 'date_add', 'date_align', 'date_parse', 'is_past', 'is_future', 'date_period',
     'event_when', 'date_from_text',
     'compare', 'coalesce', 'switch', 'all', 'any', 'count', 'default', 'not', 'ternary', 'pluralize',
     'hash_replace', 'hash_restore', 'redact',

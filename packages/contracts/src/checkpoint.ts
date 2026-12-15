@@ -37,6 +37,7 @@ import { isOperationSpecHash } from './owner-operation-override.js';
 import type { GatedActionSettlementMode } from './gated-action.js';
 import type { ForeachCheckpointProgress } from './foreach-checkpoint.js';
 import { isResourceReview, type ResourceReview } from './resource-review.js';
+import { isEveryTimeLiftReason } from './op-terms.js';
 
 // ────────────────────────────────────────────────────────────────
 // Checkpoint — the resumable state of a preflight-gated run
@@ -87,6 +88,10 @@ export interface PreflightForeachCover {
 export interface PreflightCheckpointContext {
   /** See {@link PreflightForeachCover}. Absent on every single-call hold. */
   foreach_cover?: PreflightForeachCover;
+  /** D-410 ruling 23, step 23d — this run replaced the held run of the same automation for an earlier version of the
+   *  same record (spec §20.4): that one's approval is withdrawn, and this ask says so. `at` is when the earlier one
+   *  started. */
+  replaces?: { readonly at: number };
   tool_slug?: string;
   connection_name?: string;
   risk_tier?: string;
@@ -144,8 +149,16 @@ export interface PreflightCheckpointContext {
    *  ("Contact ID: Mia Whitfield (HubSpot Contact)"), a secret-named field's value hidden.
    *  Recorded when the run was held, so the ask every channel receives (Telegram, Slack, email,
    *  the top-bar tray) says it too, where a single hold's text named only the action. Display
-   *  only, like `value_labels`: not checked by the guard below, and read defensively. */
+   *  only, like `value_labels`: not checked by the guard below, and read defensively.
+   *  D-410 slice 4a, part 2 — a held AI tool call has them only from its host: an AI automation's
+   *  reply, its text whole, whom it goes to and its thread, listed in place of its arguments. */
   held_details?: ReadonlyArray<{ readonly label: string; readonly value: string; readonly ai_written?: true }>;
+  /** D-410 slice 4a, part 2 — an AI automation's held call: why it asks, as rows its host wrote when
+   *  it held the call (`aiAutomationAskRows`): the case's incident rank, the action's term and rank,
+   *  the cell, what made it ask beyond the cell, and what a Deny does (§15.5). Every channel's ask
+   *  lists them after what the call does. Display only, like `value_labels`: not checked by the
+   *  guard below, and read defensively. */
+  ai_automation_rows?: ReadonlyArray<{ readonly label: string; readonly value: string }>;
   /** D-336 slice G — the notes already in memory a held `memory.write` meets, found when it
    *  was held, so every channel's ask says what it contradicts. Display only, like
    *  `value_labels`: not checked by the guard below, and read defensively
@@ -156,6 +169,12 @@ export interface PreflightCheckpointContext {
    *  "To change it first, open the chat “…” in Recued." (the owner: "Name the chat, no link").
    *  Display only, like `value_labels`. */
   change_in_chat?: string;
+  /** D-410 slice 4b — an AI automation's held call: its automation and its case's Chat, by the names the owner knew
+   *  them by when the call was held, so an ask read in Telegram, Slack or email says whose call it is and which case
+   *  it is in ("Your AI automation “Front desk” wants to …"; "Its case is the chat “…” in Recued."). Named, never
+   *  linked, as `change_in_chat` is (D-336: "Name the chat, no link"). Display only, like `value_labels`: read
+   *  defensively. */
+  ai_automation_names?: { readonly automation?: string; readonly case_chat?: string };
   /** D-335 slice B — the element a held browser write or click acts on, as the
    *  paired Bridge read it (`describe`) while the run was held, so every
    *  channel's ask names it the way the page shows it, never the way a model
@@ -293,6 +312,15 @@ export interface RawOpCheckpoint {
    *  channel / actor / session axes at resume. Carries no decrypted
    *  credentials. */
   execution_source: ExecutionSource;
+  /** D-410 ruling 22 — held for a colleague's yes, not for the owner's: no owner's ask is raised for it, nothing that
+   *  resumes the owner's holds touches it, and the colleague's answer re-runs the call.
+   *
+   *  D-410 slice 10 — `notify_first`: an AI automation's Tier-1 call held for its time, Notify first's wait (§4.1). No
+   *  owner's ask is raised for it: the automation's own item tells the owner it goes unless they stop it, and when its
+   *  time comes it goes (`goUnstopped`), never as the owner's approval. A Stop refuses it. A checkpoint is written
+   *  once, so the mark stays for the hold's life: one that asks instead asks as any hold does, and its gated-action
+   *  receipt then points at its ask, so it never goes on its own. Only a Tier-1 hold carries it. */
+  waiting_for?: 'colleague' | 'notify_first';
   /** The per-token contract snapshot the hold was admitted under (the door's
    *  `buildMcpContractSnapshot`). Re-fed to the resume's admission re-check so
    *  a policy that tightened to a hard deny while the ask was outstanding fails
@@ -459,6 +487,17 @@ export interface Checkpoint {
    *  pause path always sets it. */
   resource_review?: ResourceReview;
   approved_target?: PreflightApprovedTarget;
+  /** Host fingerprint of the API operation, account and grants at the original hold. */
+  approval_recovery_fingerprint?: string;
+  /** A freshly staged checkpoint for recovering an expired owner approval.
+   * The checkpoint cannot resume until a new run anchor and ask are created. */
+  approval_recovery?: {
+    original_run_id: string;
+    expires_at: number;
+    ask_id: string;
+    context_snapshot?: Record<string, unknown>;
+    connection_revisions?: Record<string, string>;
+  };
   /** D-211 — presentation/action metadata used by boot-time ask recovery. */
   preflight_context?: PreflightCheckpointContext;
   /** Snapshot of the `step.*` namespace (`NamespaceStores['step']`) at
@@ -605,6 +644,8 @@ const isRawOpCheckpoint = (value: unknown): boolean => {
   if (v.contract_snapshot !== undefined && !plainObject(v.contract_snapshot)) {
     return false;
   }
+  if (v.waiting_for !== undefined && v.waiting_for !== 'colleague' && v.waiting_for !== 'notify_first') return false;
+  if (v.waiting_for === 'notify_first' && v.tier1_tool === undefined) return false;
   // D-329 — a Tier-1 hold names its tool everywhere, and only it carries the slug.
   if (v.tier1_tool !== undefined) {
     if (!nonEmpty(v.tier1_tool) || v.catalog_slug !== TIER1_HOLD_CATALOG_SLUG
@@ -644,6 +685,15 @@ export const isCheckpoint = (value: unknown): value is Checkpoint => {
   if (!nonEmpty(v.run_id)) return false;
   if (v.execution_phase !== undefined && (!['trigger', 'prefetch', 'sequential'].includes(v.execution_phase as string)
     || v.raw_op !== undefined)) return false;
+  if (v.approval_recovery_fingerprint !== undefined
+    && (!nonEmpty(v.approval_recovery_fingerprint) || v.raw_op !== undefined)) return false;
+  if (v.approval_recovery !== undefined) {
+    const recovery = v.approval_recovery as Record<string, unknown> | null;
+    if (recovery === null || typeof recovery !== 'object' || Array.isArray(recovery)
+      || !nonEmpty(recovery.original_run_id) || recovery.original_run_id === v.run_id || !nonEmpty(recovery.ask_id)
+      || !Number.isFinite(recovery.expires_at) || !nonEmpty(v.approval_recovery_fingerprint)
+      || v.raw_op !== undefined || v.run_question !== undefined) return false;
+  }
   if (v.trigger_state !== undefined && (!v.trigger_state || typeof v.trigger_state !== 'object'
     || Array.isArray(v.trigger_state) || v.raw_op !== undefined)) return false;
   if (v.prefetch_completed !== undefined && (!Array.isArray(v.prefetch_completed)
@@ -775,6 +825,8 @@ export const isCheckpoint = (value: unknown): value is Checkpoint => {
         && p.lift_reason !== 'review_approval_workflow'
         && p.lift_reason !== 'review_customer_payment'
         && p.lift_reason !== 'quality'
+        && p.lift_reason !== 'ai_automation_cell'
+        && !isEveryTimeLiftReason(p.lift_reason)
       ) return false;
     }
     if (c.owner_override_offer !== undefined) {

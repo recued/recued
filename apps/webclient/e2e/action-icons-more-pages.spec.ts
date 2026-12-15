@@ -43,6 +43,7 @@ test('Contracts glyphs open limits and submit one guarded update', async ({ page
   await page.goto(`${HARNESS_URL}?contracts=paged#contracts/door_paged_01`);
   await page.waitForFunction(() => window.__app?.ready === true);
   const route = page.locator('[data-recued-contracts-route]');
+  await route.locator('summary').filter({ hasText: /^Contract actions$/ }).press('Enter');
   await clickActionGlyph(page, route.getByRole('button', { name: 'Change limits', exact: true }));
   const form = route.getByRole('group', { name: 'Change limits', exact: true });
   await form.getByRole('spinbutton').fill('37');

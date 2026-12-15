@@ -60,6 +60,7 @@ import {
 import type { MailProvider } from './provider.js';
 import type { MailEnrollDeps } from './enroll.js';
 import { readImapPassword, readImapSmtpPassword, readSmtpPassword } from './enroll.js';
+import { DEFAULT_MAIL_BACKFILL_DAYS } from './history.js';
 import { createSmtpProvider } from './smtp-provider.js';
 import { verifySmtpCredentials } from './smtp.js';
 import {
@@ -93,12 +94,9 @@ export type MailStackLogger = (
   data?: unknown,
 ) => void;
 
-/** Default mail config knobs. Match the per-platform spec defaults
- *  (mail: 400 d first backfill / 365 d retention / 512 MB quota). Per-row
- *  config values override these. */
-const DEFAULT_MAIL_BACKFILL_DAYS = 400;
-const DEFAULT_MAIL_RETENTION_DAYS = 365;
-const DEFAULT_MAIL_QUOTA_BYTES = 512 * 1024 * 1024;
+/** Default mail config knobs: a 400-day first backfill for a mailbox enrolled before D-413 slice 3. Per-row config
+ *  values override these. No retention (D-413 slice 5) and no quota (ruling 7): a mailbox takes what the disk allows
+ *  above its floor (D-403), and nothing deletes mail by age. */
 const DEFAULT_GMAIL_POLL_SECONDS = 30;
 const DEFAULT_GRAPH_POLL_SECONDS = 30;
 
@@ -129,6 +127,9 @@ export interface MailStackStorageDeps {
   /** D-318 audit — forwarded to `createMailCollection.isChatConversation`: the
    *  email chat door's conversation is marked as it is stored. */
   isChatConversation?: CreateMailCollectionOptions['isChatConversation'];
+  /** D-410 slice 3 — forwarded to `createMailCollection.senderCheck`: the sender's authentication, read as each
+   *  message is stored, with the checker pinned. */
+  senderCheck?: CreateMailCollectionOptions['senderCheck'];
   /** D-172 P2 — lazy provider of the `file.read` deps for resolving
    *  outbound `attachments` refs. Forwarded verbatim to
    *  `createMailCollection.fileReadDeps`. Lazy because the collection
@@ -277,12 +278,9 @@ export const buildMailCollectionConfig = (
     backfill_days: typeof cfg.backfill_days === 'number'
       ? cfg.backfill_days
       : DEFAULT_MAIL_BACKFILL_DAYS,
-    retention_days: typeof cfg.retention_days === 'number'
-      ? cfg.retention_days
-      : DEFAULT_MAIL_RETENTION_DAYS,
-    quota_bytes: typeof cfg.quota_bytes === 'number'
-      ? cfg.quota_bytes
-      : DEFAULT_MAIL_QUOTA_BYTES,
+    // D-413 slice 3 — where the mailbox's history starts, when it was enrolled with one.
+    ...(cfg.history_from === 'all' || (typeof cfg.history_from === 'number' && cfg.history_from > 0)
+      ? { history_from: cfg.history_from } : {}),
   };
 };
 
@@ -503,6 +501,7 @@ export const composeMailStack = (
         ...(storage.isChatConversation
           ? { isChatConversation: storage.isChatConversation }
           : {}),
+        ...(storage.senderCheck ? { senderCheck: storage.senderCheck } : {}),
         ...(storage.onRecordsRemoved
           ? { onRecordsRemoved: storage.onRecordsRemoved }
           : {}),
@@ -585,7 +584,9 @@ export const composeMailStack = (
         err: err instanceof Error ? err.message : String(err),
       });
       // Collection still lives — its `send` rpc still works against the
-      // provider, and a future resync can restart the inbound loop.
+      // provider. A sign-in that failed is tried again by the collection itself
+      // (D-413 `retryStart`), unless the credential was refused; a resync can
+      // restart the inbound loop sooner.
     });
     scansInFlight.add(syncing);
     void syncing.finally(() => { scansInFlight.delete(syncing); });
@@ -677,6 +678,13 @@ export const composeMailStack = (
     // `undefined` and the row reports `draft_capable: false`.
     draftCapable: (slug) => live.get(slug)?.draftCapable,
     mailboxAccessVerified: (slug) => live.get(slug)?.mailboxAccessVerified,
+    firstRead: (slug) => live.get(slug)?.firstRead(),
+    setFirstReadPaused: async (slug, paused) => {
+      const mailbox = live.get(slug);
+      if (!mailbox) return false;
+      await mailbox.setFirstReadPaused(paused);
+      return true;
+    },
   };
 
   const startAll = async (firstSync: 'wait' | 'background' = 'wait'): Promise<void> => {

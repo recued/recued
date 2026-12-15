@@ -35,6 +35,7 @@ export type {
   ParsedInboundChoice,
   ClosePrompt,
   DeleteMessage,
+  TypingRef,
 } from './types.js';
 export { createSlackTransport, type SlackTransportOptions } from './slack.js';
 /** Bounded, timed vendor JSON requests; also used to verify bot identity. */

@@ -33,6 +33,7 @@ export const createRecordLinkInsertSurface = (deps: RecordLinkPickerServices & {
   let previewReturnKey: string | undefined, previewResultsTop = 0, showingPreview = false, selectionsExpanded = false;
   const kinds = LINK_KINDS.filter(kind => {
     if (kind === 'asset') return deps.picker && deps.search.assets && deps.readers.asset;
+    if (kind === 'procedure') return deps.picker && deps.search.procedures && deps.readers.procedure;
     if (kind === 'contact') return deps.search.contacts && deps.readers.contact;
     if (kind === 'mail' || kind === 'calendar') return deps.search.collections && deps.readers.source;
     return deps.search.work && deps.readers.work;
@@ -195,7 +196,7 @@ export const createRecordLinkInsertSurface = (deps: RecordLinkPickerServices & {
         options[next]?.focus(); return;
       }
       if (event.key === 'Tab') {
-        const controls = [...node.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),summary')].filter(control => !control.closest('[hidden]') && (!control.closest('details:not([open])') || control.tagName === 'SUMMARY'));
+        const controls = [...node.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),summary,a[href]')].filter(control => !control.closest('[hidden]') && (!control.closest('details:not([open])') || control.tagName === 'SUMMARY'));
         const at = controls.indexOf(deps.document.activeElement as HTMLElement);
         if (at < 0 || event.shiftKey && at === 0 || !event.shiftKey && at === controls.length - 1) {
           event.preventDefault(); (event.shiftKey ? controls.at(-1) : controls[0])?.focus({ preventScroll: true });
@@ -227,7 +228,9 @@ export const createRecordLinkInsertSurface = (deps: RecordLinkPickerServices & {
     dialog.querySelector<HTMLElement>('[data-link-insert-status]')!.textContent = view.inserting ? 'Checking all selected records…' : view.multiple ? view.selections.some(entry => entry.state === 'loading') ? 'Checking selections…' : 'Select up to ' + RECORD_LINK_SELECTION_LIMIT + ' records.' : view.selecting ? 'Checking selected record…' : !view.query.trim() ? view.shortcuts?.length ? 'Choose a pinned or recently opened record, or search.' : 'Search by name or title.' : '';
     const groups = LINK_KINDS.flatMap(kind => view.groups.filter(group => group.kind === kind));
     const busy = !!view.selecting || !!view.inserting || deps.blocked();
-    const optionHtml = (row: LinkOption) => '<div class="record-result-preview-row"><button type="button" class="record-link-insert-option" data-link-insert-option="' + e(row.key) + '" ' + FOCUS + '="record:' + e(row.key) + '"' + (view.multiple ? ' aria-pressed="' + view.selections.some(entry => entry.hashes.includes(row.target.hash)) + '"' : '') + ' aria-label="' + (view.multiple ? 'Select link to ' : 'Insert link to ') + e(row.title) + '"' + (busy ? ' disabled' : '') + '><strong>' + e(row.title) + '</strong>' + (row.detail ? '<span>' + e(row.detail) + '</span>' : '') + '</button><button type="button" class="record-result-preview-trigger" data-link-insert-preview="' + e(row.key) + '" ' + FOCUS + '="preview:' + e(row.key) + '" aria-label="Preview ' + e(row.title) + '" ' + (busy ? ' disabled' : '') + '>Preview</button></div>';
+    const optionHtml = (row: LinkOption) => row.reviewHref
+      ? `<a class="record-link-insert-option" ${FOCUS}="record:${e(row.key)}" href="${e(row.reviewHref)}"><strong>${e(row.title)}</strong><span>${e(row.detail)} · Review procedure</span></a>`
+      : '<div class="record-result-preview-row"><button type="button" class="record-link-insert-option" data-link-insert-option="' + e(row.key) + '" ' + FOCUS + '="record:' + e(row.key) + '"' + (view.multiple ? ' aria-pressed="' + view.selections.some(entry => entry.hashes.includes(row.target.hash)) + '"' : '') + ' aria-label="' + (view.multiple ? 'Select link to ' : 'Insert link to ') + e(row.title) + '"' + (busy ? ' disabled' : '') + '><strong>' + e(row.title) + '</strong>' + (row.detail ? '<span>' + e(row.detail) + '</span>' : '') + '</button><button type="button" class="record-result-preview-trigger" data-link-insert-preview="' + e(row.key) + '" ' + FOCUS + '="preview:' + e(row.key) + '" aria-label="Preview ' + e(row.title) + '" ' + (busy ? ' disabled' : '') + '>Preview</button></div>';
     const shortcuts = !view.query.trim() ? (view.shortcuts ?? []).map(group => '<section aria-label="' + group.label + '"><h3>' + group.label + '</h3>' + group.options.map(optionHtml).join('') + '</section>').join('') : '';
     const exact = view.exact;
     const exactHtml = !exact ? '' : '<section aria-label="Record link"><h3>Record link</h3>' + (exact.state === 'ready'

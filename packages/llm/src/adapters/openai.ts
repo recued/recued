@@ -79,6 +79,7 @@ export const createOpenAIAdapter = (provider: LLMProvider = 'openai'): LLMAdapte
       body,
       options.timeout_ms,
       options.signal,
+      options.dispatcher,
     );
 
     const finishReason = extractOpenAIFinishReason(response);

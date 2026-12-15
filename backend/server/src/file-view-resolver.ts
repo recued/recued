@@ -29,7 +29,7 @@
  *  base64url's alphabet carries no `:` / `/`, so the split is unambiguous, and
  *  `file:remote:` can never collide with the hex CAS pattern. */
 
-import { getFileVendorDeclaration, type CollectionSearchMatch, type TimelineEntry } from '@recued/contracts';
+import { getFileVendorDeclaration, parseRemoteFileRecordId, remoteFileRecordId, type CollectionSearchMatch, type TimelineEntry } from '@recued/contracts';
 
 import {
   isInboundFileRecordId,
@@ -90,43 +90,7 @@ export interface DataFileView {
   folder?: string;
 }
 
-const REMOTE_ID_PREFIX = 'file:remote:';
-
-const b64url = (s: string): string => Buffer.from(s, 'utf8').toString('base64url');
-
-/** STRICT base64url decode. Node's `Buffer.from(x, 'base64url')` is permissive
- *  — it silently ignores stray non-alphabet chars (`Zm9v!` → `foo`) and accepts
- *  padding — so a malformed id could otherwise decode to a real key. We reject
- *  anything outside the canonical unpadded alphabet, then re-encode + require
- *  exact equality (catches length / padding aliases). `null` = not canonical. */
-const unb64urlStrict = (enc: string): string | null => {
-  if (!/^[A-Za-z0-9_-]+$/.test(enc)) return null;
-  const decoded = Buffer.from(enc, 'base64url').toString('utf8');
-  return Buffer.from(decoded, 'utf8').toString('base64url') === enc ? decoded : null;
-};
-
-/** Mint the reversible `data.file` record id for a remote meta row keyed by
- *  `(scope, target_id)`. */
-export const remoteFileRecordId = (scope: string, target_id: string): string =>
-  `${REMOTE_ID_PREFIX}${b64url(scope)}:${b64url(target_id)}`;
-
-/** Parse a `file:remote:<enc scope>:<enc target>` id back to its meta-store
- *  key, or `null` when it is not a remote id (a CAS `file:<hex>` id, or junk).
- *  Fail-closed: a malformed encoding (wrong part count, empty decode) → null. */
-export const parseRemoteFileRecordId = (
-  record_id: string,
-): { scope: string; target_id: string } | null => {
-  if (!record_id.startsWith(REMOTE_ID_PREFIX)) return null;
-  // base64url has no ':' — exactly two parts, both non-empty.
-  const parts = record_id.slice(REMOTE_ID_PREFIX.length).split(':');
-  if (parts.length !== 2 || parts[0].length === 0 || parts[1].length === 0) return null;
-  const scope = unb64urlStrict(parts[0]);
-  const target_id = unb64urlStrict(parts[1]);
-  if (scope === null || target_id === null || scope.length === 0 || target_id.length === 0) {
-    return null;
-  }
-  return { scope, target_id };
-};
+export { parseRemoteFileRecordId, remoteFileRecordId } from '@recued/contracts';
 
 const projectCas = (rec: DataFileRecord): DataFileView => {
   const h = rec.hot_fields;

@@ -8,12 +8,14 @@
 import { readFileSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { WebChatTab } from '@recued/contracts';
-import { decomposeComposition } from '@recued/ingredient-authoring';
+import { GENERATED_PACK_PUBLISHER, type WebChatTab } from '@recued/contracts';
+import { decomposeComposition, generateMcpPackComposition, mcpToolOpSegment } from '@recued/ingredient-authoring';
 import { TOOLS_SEARCH_TOOL_NAME } from '../chat-tools-search-name.js';
 import type { ChatOrchestrator, ChatOrchestratorDeps } from '../chat-orchestrator.js';
 import type { ComposeChatOrchestratorDeps } from '../composition/bin/wire-chat-orchestrator.js';
 import type { EventBus } from '../events/bus.js';
+import { createConnectionCatalogBindingStore } from '../storage/connection-catalog-binding-store.js';
+import { createContractStore } from '../storage/contract-store.js';
 
 type TestEventBus = EventBus & { emit: ReturnType<typeof vi.fn> };
 type LateGetters = Pick<
@@ -128,7 +130,7 @@ describe('installed pack actions reach the chat (D-225 § 9.5.1)', () => {
   const composition = PACK_JSON.contents.find((c) => c.composition !== undefined)!.composition!;
   const catalog = decomposeComposition[composition.schema_version ?? 1]!(composition as never).catalog!;
   const SNAPSHOT = 'recued_op_recued-core.home-assistant.camera.snapshot';
-  const OWNER_SOURCE = { channel: 'chat', actor: 'user_self', chat_session_id: 'cs1', user_id: 'owner' };
+  const OWNER_SOURCE = { channel: 'chat', actor: 'user_self', chat_session_id: 'cs1', user_id: 'owner' } as const;
   const withHomeAssistant = (): ComposeChatOrchestratorDeps => buildDeps({}, {
     ...inertLateGetters(),
     getExecuteDeps: vi.fn(() => ({
@@ -158,5 +160,68 @@ describe('installed pack actions reach the chat (D-225 § 9.5.1)', () => {
       { channel: 'internal_function_call', execution_source: OWNER_SOURCE });
     const matches = (res as { result: { matches: Array<{ recipe_slug: string }> } }).result.matches;
     expect(matches.map((m) => m.recipe_slug)).toContain(SNAPSHOT);
+  });
+
+  it('resolves one generated MCP tool on the live, admitted connection', async () => {
+    const { compose, createChatOrchestratorMock } = await importComposerWithOrchestratorSpy();
+    const action = {
+      name: 'officeroutines_apply_recipe',
+      description: 'Apply a known recipe.',
+      input_schema: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' } }, required: ['name'] },
+    };
+    const pack = await generateMcpPackComposition({
+      connection: { kind: 'mcp', name: 'office' },
+      descriptors: [action, { name: 'officeroutines_read_recipe' }],
+    });
+    const catalog = decomposeComposition[pack.schema_version ?? 1]!(pack).catalog!;
+    const db = makeDb();
+    const contracts = createContractStore(db);
+    const bindings = createConnectionCatalogBindingStore(contracts);
+    bindings.bind('office', catalog.slug, pack.slug);
+    bindings.bind('other-office', catalog.slug, pack.slug);
+    compose(buildDeps({ db, getContractStore: () => contracts }, {
+      ...inertLateGetters(),
+      getExecuteDeps: () => ({
+        contractScan: (kind: string) => kind === 'installed_pack'
+          ? [{ segments: [pack.slug], value: { publisher: GENERATED_PACK_PUBLISHER, ingredient_ids: [catalog.slug] } }]
+          : [],
+        contractOverlay: { admitsConnection: (_source: unknown, connection: string) => connection === 'office' },
+      }) as never,
+      getExecutorConfig: () => ({
+        manifests: new Map([[catalog.slug, catalog]]),
+        connectionStore: { get: (kind: string, name: string) => kind === 'mcp' ? { kind, name } : null },
+      }) as never,
+    }));
+    const deps = createChatOrchestratorMock.mock.calls.at(-1)![0];
+    const ctx = { channel: 'internal_function_call', execution_source: OWNER_SOURCE } as const;
+    const lookup = (connection: string) =>
+      deps.registry.dispatch(TOOLS_SEARCH_TOOL_NAME, { query: action.name, connection }, ctx);
+    const slug = `recued_op_${GENERATED_PACK_PUBLISHER}.${pack.slug}.${await mcpToolOpSegment(action)}`;
+    await expect(lookup('office')).resolves.toEqual({
+      ok: true,
+      result: {
+        query: action.name, connection: 'office', match_count: 1,
+        matches: [{
+          recipe_slug: slug,
+          description: expect.stringContaining(action.description),
+          args_schema: expect.objectContaining({
+            additionalProperties: true,
+            required: ['connection', 'name'],
+            properties: {
+              connection: expect.objectContaining({ type: 'string' }),
+              name: { type: 'string' },
+            },
+          }),
+        }],
+        guidance: expect.any(String),
+      },
+    });
+    await expect(lookup('other-office')).resolves.toMatchObject({
+      ok: true, result: { match_count: 0, matches: [] },
+    });
+    bindings.unbind('office', catalog.slug);
+    await expect(lookup('office')).resolves.toMatchObject({
+      ok: true, result: { match_count: 0, matches: [] },
+    });
   });
 });

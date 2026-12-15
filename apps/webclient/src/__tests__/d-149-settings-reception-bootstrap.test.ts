@@ -38,6 +38,17 @@ import {
 } from '../reception/bootstrap.js';
 import { stashReceptionAuthoringSeed } from '../reception/authoring-section.js';
 import { TRIGGER_PREAPPROVAL_PANEL_STYLES } from '../contracts/trigger-preapproval-panel.js';
+import { mountCustomerJobCloseout } from '../reception/customer-job-closeout.js';
+
+// 2026-12-11 — the job closeout builds its markup as a template (`innerHTML`, then `querySelector`, since 65dd443dcf),
+//   which this file's fake Document cannot parse, so the Customer jobs section threw as it mounted. Here it mounts a
+//   closed closeout, and the route is checked to mount it with its own document; the closeout itself is driven in a real
+//   browser (`e2e/customer-job-closeout.spec.ts`, `e2e/reception-customer-work.spec.ts`).
+vi.mock('../reception/customer-job-closeout.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../reception/customer-job-closeout.js')>()),
+  mountCustomerJobCloseout: vi.fn(() => ({ open: async () => {}, isOpen: () => false, hasUnsavedChanges: () => false,
+    hasInFlightWork: () => false, dispose: () => {} })),
+}));
 import type {
   LaunchWizardRunResult,
   ReceptionPageShell,
@@ -60,6 +71,9 @@ interface FakeElement extends HTMLElement {
   /** Replay the registered listeners for an event (test-only). */
   fireEvent: (evt: string, target: unknown) => void;
 }
+
+/** A `dataset` key as its attribute: `agingBands` is `data-aging-bands`. */
+const dataAttr = (key: string): string => `data-${key.replace(/[A-Z]/gu, (letter) => `-${letter.toLowerCase()}`)}`;
 
 const makeFakeElement = (tag: string): FakeElement => {
   let html = '';
@@ -106,6 +120,13 @@ const makeFakeElement = (tag: string): FakeElement => {
     },
     getAttribute: (name: string): string | null => attrs.get(name) ?? null,
     hasAttribute: (name: string): boolean => attrs.has(name),
+    // Each key is its `data-` attribute, as on a real element: `dataset.agingBands` is `data-aging-bands`.
+    dataset: new Proxy({} as DOMStringMap, {
+      get: (_target, key) => (typeof key === 'string' ? attrs.get(dataAttr(key)) : undefined),
+      set: (_target, key, value) => { if (typeof key === 'string') attrs.set(dataAttr(key), String(value)); return true; },
+      has: (_target, key) => typeof key === 'string' && attrs.has(dataAttr(key)),
+      deleteProperty: (_target, key) => { if (typeof key === 'string') attrs.delete(dataAttr(key)); return true; },
+    }),
     removeAttribute: (name: string): void => {
       attrs.delete(name);
     },
@@ -197,7 +218,9 @@ const summary = (
   created_by_client_id: over.created_by_client_id ?? 'cli-test',
 });
 
-const makeFakeShell = () => {
+// `known` — what a shell that has loaded its page already knows (02de4a9608: whether this server books on the owner's
+// own calendar). Absent, as on a deep link before any load.
+const makeFakeShell = (known: Partial<ReceptionPageShellState> = {}) => {
   const endpoints: ReadonlyArray<EndpointSummary> = [
     summary({ endpoint_id: 'ep-sched', kind: 'scheduling_link' }),
   ];
@@ -221,6 +244,7 @@ const makeFakeShell = () => {
     },
     last_error: null,
     loading: false,
+    ...known,
   };
   const listeners = new Set<(s: ReceptionPageShellState) => void>();
   const noop = (): void => undefined;
@@ -364,15 +388,18 @@ describe('D-149 follow-on — bootstrapReceptionRoute: route chrome + sections (
     expect(tabBar.attrs.has('data-recued-reception-route-tabs')).toBe(true);
     expect(tabBar.attrs.get('aria-label')).toBe('Reception sections');
     // Sections in frequency order: inbox · records · abuse · endpoints (D-210 §4c added
-    // `records` second — see `r19-reception-sections.test.ts` for the vocabulary ratchet).
+    // `records` second — see `r19-reception-sections.test.ts` for the vocabulary ratchet). 969642586e put
+    // the intake forms' replies due right after the inbox.
     expect(tabBar.childList.map((a) => a.attrs.get('href'))).toEqual([
       '#reception/inbox',
+      '#reception/replies',
       '#reception/jobs',
       '#reception/records',
       '#reception/endpoints',
     ]);
     expect(tabBar.childList.map((a) => a.textContent)).toEqual([
       'Inbox',
+      'Replies due',
       'Customer work',
       'Records',
       'Manage',
@@ -409,7 +436,9 @@ describe('D-149 follow-on — bootstrapReceptionRoute: route chrome + sections (
     expect(route.activeSection()).toBe('jobs');await flush();
     expect(fc.calls).toContainEqual({ method: 'reception.jobs.list',payload: { limit: 50 } });
     expect(fc.calls.some(call => call.method === 'reception.inbox.list' || call.method === 'reception.page.get')).toBe(false);
-    expect(fns.loadPage).not.toHaveBeenCalled();expect(route.hasUnsavedChanges?.()).toBe(false);route.dispose();
+    expect(fns.loadPage).not.toHaveBeenCalled();expect(route.hasUnsavedChanges?.()).toBe(false);
+    expect(mountCustomerJobCloseout).toHaveBeenCalledWith(expect.objectContaining({ document: fakeDoc }));
+    route.dispose();
   });
   it('mounts the Endpoints spine (page main + modal + prompts slots) for #reception/endpoints', async () => {
     const fakeDoc = makeFakeDocument();
@@ -476,7 +505,7 @@ describe('R19 Slice 2 — bootstrapReceptionRoute: routed authoring', () => {
   it('mounts the authoring section (NOT the spine) for #reception/endpoints/new/<kind>', () => {
     const fakeDoc = makeFakeDocument();
     const root = makeFakeElement('div');
-    const { shell, fns } = makeFakeShell();
+    const { shell, fns } = makeFakeShell({ local_calendar_booking_supported: false });
     const fc = makeFakeConn();
     const route = bootstrapReceptionRoute({
       ...baseOpts(root, fakeDoc, shell, fc.conn),
@@ -654,10 +683,24 @@ describe('R19 Slice 2 — bootstrapReceptionRoute: routed authoring', () => {
 // ══════════════════════════════════════════════════════════════════
 
 describe('R19 Slice 3 — bootstrapReceptionRoute: routed wizard', () => {
+  it('a deep link that does not know yet whether this server books on the owner\'s calendar loads the page once (02de4a9608), and still mounts no spine', () => {
+    for (const subview of [{ initialSubview: 'new' as const, initialKind: 'scheduling_link' as const }, { initialSubview: 'setup' as const }]) {
+      const fakeDoc = makeFakeDocument();
+      const root = makeFakeElement('div');
+      const { shell, fns } = makeFakeShell();
+      const fc = makeFakeConn();
+      const route = bootstrapReceptionRoute({ ...baseOpts(root, fakeDoc, shell, fc.conn), initialSection: 'endpoints', ...subview });
+      const content = root.childList[0]!.childList.find(n=>n.attrs.has('data-recued-reception-route-content'))!;
+      expect(content.childList.some((c) => c.attrs.has('data-reception-shell-page-main'))).toBe(false);
+      expect(fns.loadPage).toHaveBeenCalledTimes(1);
+      route.dispose();
+    }
+  });
+
   it('mounts the wizard section (NOT the spine) for #reception/endpoints/setup', () => {
     const fakeDoc = makeFakeDocument();
     const root = makeFakeElement('div');
-    const { shell, fns } = makeFakeShell();
+    const { shell, fns } = makeFakeShell({ local_calendar_booking_supported: false });
     const fc = makeFakeConn();
     const route = bootstrapReceptionRoute({
       ...baseOpts(root, fakeDoc, shell, fc.conn),

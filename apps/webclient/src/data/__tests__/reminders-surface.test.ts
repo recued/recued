@@ -413,13 +413,15 @@ describe('retained reminder history search', () => {
       : { reminders: [view()], count: 1 });
     const get = vi.fn<NonNullable<ReminderCallers['get']>>(async () => ({ reminder: finished }));
     const { surface } = mount({ list, get }); await surface.refresh();
+    surface.handleAction('reminders-filter-options', target({}));
     surface.handleInput(target({ [REMINDERS_FIELD_ATTR]: 'query' }, 'clinic'));
     surface.handleChange(target({ [REMINDERS_FIELD_ATTR]: 'status' }, 'all'));
     surface.handleAction('reminders-apply', target({})); await surface.whenLoaded();
     expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ page: { state: 'all', query: 'clinic' } }));
-    expect(surface.render()).toContain('Matching reminders'); expect(surface.render()).toContain('America/New_York');
+    expect(surface.render()).toContain('Matching reminders');
     surface.handleAction('reminders-open', target({ 'data-reminder-id': 'rem_finished' })); await surface.whenLoaded();
     expect(get).toHaveBeenCalledExactlyOnceWith({ reminder_id: 'rem_finished' }); expect(surface.detailId()).toBe('rem_finished');
+    expect(surface.render()).toContain('America/New_York');
     surface.handleAction('reminders-back', target({})); await surface.whenLoaded();
     expect(surface.detailId()).toBeUndefined(); expect(surface.render()).toContain('value="clinic"');
     expect(surface.render()).toContain('value="all" selected'); expect(surface.render()).toContain('Clinic history');

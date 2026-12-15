@@ -38,6 +38,9 @@ export interface MailFollowUp {
   /** D-408 slice 4 — when a recipient replies, a read-only turn in the thread's Chat reads the reply and proposes an
    *  answer for the owner to review. Nothing is saved, sent or changed by it. */
   prepare_in_chat?: boolean;
+  /** D-410 slice 12a — the owner gave this watch to its mailbox's AI automation to follow up (ruling 29). While the
+   *  automation holds it, this watch makes no follow-up draft of its own; it still sees the reply. */
+  automation_follows_up?: boolean;
   draft_id?: string;
   task_ref?: import('./mail-follow-up-task.js').MailFollowUpTaskRef;
   task_link_version?: number;
@@ -63,13 +66,22 @@ export interface MailFollowUpStart {
   notify_on_reply?: boolean;
   /** D-408 slice 4 — see `MailFollowUp.prepare_in_chat`. */
   prepare_in_chat?: boolean;
+  /** D-410 slice 12a — see `MailFollowUp.automation_follows_up`. */
+  automation_follows_up?: boolean;
   waiting_for?: import('./mail-follow-up-recipient.js').MailFollowUpWaitingFor;
 }
 export interface MailFollowUpReplyTarget { watch: MailFollowUp; mail_ref: ReminderMailReference }
 export interface MailFollowUpReplyNotification { id: string; expected_revision: number; enabled: boolean }
 /** D-408 slice 4 — turn preparing a reply in the thread's Chat on or off for one watch. */
 export interface MailFollowUpReplyPreparation { id: string; expected_revision: number; enabled: boolean }
-export interface MailFollowUpGet { eligible: boolean; reason?: string; watch: MailFollowUp | null; recipients?: string[] }
+export interface MailFollowUpGet {
+  eligible: boolean; reason?: string; watch: MailFollowUp | null; recipients?: string[];
+  /** D-410 slice 12a — the mailbox's AI automation that follows up the watches given to it, by name (ruling 29): there
+   *  only while one takes this mailbox's mail with its follow-ups on. It follows up a watch that waits for one person. */
+  automation?: { name: string };
+}
+/** D-410 slice 12a — give one watch to its mailbox's AI automation to follow up, or take it back (ruling 29). */
+export interface MailFollowUpAutomationFollowUp { id: string; expected_revision: number; enabled: boolean }
 export interface MailFollowUpReschedule {
   id: string;
   expected_revision: number;

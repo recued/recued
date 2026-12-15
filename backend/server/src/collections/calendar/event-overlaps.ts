@@ -1,21 +1,66 @@
-/** Bounded owner read: retained events around a draft, with source freshness. */
+/** Bounded checks against saved calendar data for the owner. */
 import {
-  DAY_MS, RpcError, collectionSourceFreshnessOf, eventSpanIn,
-  type CalendarOverlapRequest, type CalendarOverlapResult, type CalendarRecordHotFields,
+  CALENDAR_BOOKING_CONFLICT_DAYS, DAY_MS, RpcError, collectionSourceFreshnessOf, eventSpanIn,
+  type CalendarAvailabilityResult, type CalendarBookingConflictsRequest, type CalendarBookingConflictsResult, type CalendarOverlapRequest,
+  type CalendarOverlapResult, type CalendarOverlapSource, type CalendarRecordHotFields,
 } from '@recued/contracts';
+import type { WorkEntityStore } from '../../storage/work-entity-store.js';
 import type { CalendarDispatcherDeps } from './calendar-dispatcher.js';
+import type { CalendarCollectionTable, CalendarListQuery, CalendarListRow } from './calendar-table.js';
 
 const ROW_LIMIT = 200;
 const PREVIEW_LIMIT = 12;
+const BOOKING_LIMIT = 200;
 const invalid = (): never => { throw new RpcError('invalid_args', 'Choose a valid time range of up to one year and a time zone to check other events.', 400); };
 const fingerprint = (event: Pick<CalendarRecordHotFields, 'ical_uid' | 'start_at' | 'end_at' | 'is_all_day'>): string | null => event.ical_uid?.trim()
   ? JSON.stringify([event.ical_uid, event.start_at, event.end_at, event.is_all_day]) : null;
 
-export const readCalendarOverlaps = (
+type CalendarWindow = { start: number; end: number };
+
+const readCalendarWindow = <Row extends CalendarListRow>(
+  deps: CalendarDispatcherDeps, window: CalendarWindow, timezone: string, now: number,
+  list: (table: CalendarCollectionTable, query: CalendarListQuery) => Row[],
+) => {
+  const sources: CalendarOverlapSource[] = [];
+  const events: Array<{ row: Row; source: CalendarOverlapSource; span: CalendarWindow }> = [];
+  let truncated = false;
+  for (const instance of deps.instances.list('calendar')) {
+    const local = instance.adapter_type === 'local';
+    const source: CalendarOverlapSource = { slug: instance.slug, name: local ? 'On this server' : instance.slug,
+      status: 'unavailable', last_synced_at: instance.last_synced_at };
+    sources.push(source);
+    try {
+      const collection = deps.getCollection(instance.slug);
+      if (!collection) continue;
+      const fresh = collectionSourceFreshnessOf(() => collection.health(), now);
+      const candidates = [false, true].flatMap(is_all_day => {
+        // All-day rows are stored as UTC dates and compared on the owner's clock.
+        const padding = is_all_day ? 2 * DAY_MS : 0;
+        const rows = list(collection.table, { end_after: window.start - padding, start_until: window.end + padding,
+          is_all_day, order_by: 'start_at', direction: 'asc', limit: ROW_LIMIT + 1 });
+        if (rows.length > ROW_LIMIT) truncated = true;
+        return rows.slice(0, ROW_LIMIT);
+      }).flatMap(row => {
+        if (row.status === 'cancelled') return [];
+        const span = eventSpanIn(row, timezone);
+        return span.start < window.end && span.end > window.start
+          ? [{ row, source, span }] : [];
+      });
+      source.status = local ? 'local' : fresh.stale || instance.auth_state !== 'healthy' || !instance.backfill_complete ? 'stale' : 'synced';
+      source.last_synced_at = local ? null : fresh.last_success_at ?? instance.last_synced_at;
+      events.push(...candidates);
+    } catch { source.status = 'unavailable'; }
+  }
+  return { sources, events, truncated };
+};
+
+const readEventWindow = <Row extends CalendarListRow>(
   deps: CalendarDispatcherDeps, input: CalendarOverlapRequest,
-): CalendarOverlapResult => {
+  list: (table: CalendarCollectionTable, query: CalendarListQuery) => Row[],
+) => {
   if (!input || typeof input.is_all_day !== 'boolean' || typeof input.timezone !== 'string'
     || !input.timezone || input.timezone.length > 256
+    || (input.include_bookings !== undefined && typeof input.include_bookings !== 'boolean')
     || ![input.start_at, input.end_at].every(value => Number.isSafeInteger(value) && Math.abs(value) < 8.64e15 - 2 * DAY_MS)
     || input.end_at <= input.start_at || input.end_at - input.start_at > 366 * DAY_MS
     || input.is_all_day && (input.start_at % DAY_MS !== 0 || input.end_at % DAY_MS !== 0)) invalid();
@@ -23,8 +68,6 @@ export const readCalendarOverlaps = (
   const window = eventSpanIn(input, input.timezone);
   if (!Number.isFinite(window.start) || !Number.isFinite(window.end) || window.end <= window.start) invalid();
   const now = (deps.now ?? Date.now)();
-  const result: CalendarOverlapResult = { start_at: input.start_at, end_at: input.end_at,
-    is_all_day: input.is_all_day, timezone: input.timezone, checked_at: now, events: [], sources: [], truncated: false };
   let self: string | null = null;
   if (input.exclude !== undefined) {
     const ref = input.exclude;
@@ -37,45 +80,122 @@ export const readCalendarOverlaps = (
     }
     self = fingerprint(row.event);
   }
-  const groups = new Map<string, CalendarOverlapResult['events'][number]>();
-  for (const instance of deps.instances.list('calendar')) {
-    const local = instance.adapter_type === 'local', name = local ? 'On this server' : instance.slug;
-    const source: CalendarOverlapResult['sources'][number] = { slug: instance.slug, name,
-      status: 'unavailable', last_synced_at: instance.last_synced_at };
-    result.sources.push(source);
+  const saved = readCalendarWindow(deps, window, input.timezone, now, list);
+  const events = saved.events.filter(({ row, source }) => {
+    if (source.slug === input.exclude?.slug && row.source_id === input.exclude.source_id) return false;
+    return self === null || fingerprint(row) !== self;
+  });
+  const coverage = { start_at: input.start_at, end_at: input.end_at, is_all_day: input.is_all_day, timezone: input.timezone,
+    checked_at: now, sources: saved.sources, truncated: saved.truncated };
+  return { window, coverage, events };
+};
+
+const readBookingWindow = (
+  readBookings: WorkEntityStore['listConfirmedBookingOverlaps'] | undefined, window: CalendarWindow, limit: number,
+): NonNullable<CalendarOverlapResult['bookings']> => {
+  if (readBookings) {
     try {
-      const collection = deps.getCollection(instance.slug);
-      if (!collection) continue;
-      const fresh = collectionSourceFreshnessOf(() => collection.health(), now);
-      const candidates = [false, true].flatMap(is_all_day => {
-        // Floating all-day dates can lie on the other side of UTC midnight.
-        // Read a padded date window, then compare real spans on the draft's clock.
-        const from = window.start - (is_all_day ? 2 * DAY_MS : 0);
-        const before = window.end + (is_all_day ? 2 * DAY_MS : 0);
-        const rows = collection.table.list({ end_after: from, start_until: before, is_all_day,
-          order_by: 'start_at', direction: 'asc', limit: ROW_LIMIT + 1 });
-        if (rows.length > ROW_LIMIT) result.truncated = true;
-        return rows.slice(0, ROW_LIMIT);
-      }).filter(event => {
-        if (event.status === 'cancelled' || instance.slug === input.exclude?.slug && event.source_id === input.exclude.source_id) return false;
-        if (self && fingerprint(event) === self) return false;
-        const span = eventSpanIn(event, input.timezone);
-        return span.start < window.end && span.end > window.start;
-      });
-      source.status = local ? 'local' : fresh.stale || instance.auth_state !== 'healthy' || !instance.backfill_complete ? 'stale' : 'synced';
-      source.last_synced_at = local ? null : fresh.last_success_at ?? instance.last_synced_at;
-      for (const event of candidates) {
-        const key = fingerprint(event) ?? JSON.stringify([instance.slug, event.source_id]);
-        const label = name;
-        const prior = groups.get(key);
-        if (prior) { if (!prior.calendars.includes(label)) prior.calendars.push(label); continue; }
-        groups.set(key, { summary: event.summary.trim().slice(0, 1024) || 'Untitled event', start_at: event.start_at,
-          end_at: event.end_at, is_all_day: event.is_all_day, calendars: [label.slice(0, 1024)] });
-      }
-    } catch { source.status = 'unavailable'; }
+      const bookings = readBookings(window.start, window.end, limit + 1);
+      return { status: 'checked', overlaps: bookings.slice(0, limit), truncated: bookings.length > limit };
+    } catch { /* The calendar sources remain readable when Bookings is unavailable. */ }
+  }
+  return { status: 'unavailable' };
+};
+
+export const readCalendarOverlaps = (
+  deps: CalendarDispatcherDeps, input: CalendarOverlapRequest,
+  readBookings?: WorkEntityStore['listConfirmedBookingOverlaps'],
+  omit?: (slug: string, sourceId: string) => boolean,
+): CalendarOverlapResult => {
+  const { window, coverage, events: saved } = readEventWindow(deps, input, (table, query) => table.list(query));
+  const groups = new Map<string, CalendarOverlapResult['events'][number]>();
+  for (const { row: event, source } of saved) {
+    if (omit?.(source.slug, event.source_id)) continue;
+    const uid = fingerprint(event);
+    const key = uid ?? JSON.stringify([source.slug, event.source_id]);
+    const prior = groups.get(key);
+    if (prior) { if (!prior.calendars.includes(source.name)) prior.calendars.push(source.name); continue; }
+    groups.set(key, { summary: event.summary.trim().slice(0, 1024) || 'Untitled event', start_at: event.start_at,
+      end_at: event.end_at, is_all_day: event.is_all_day, calendars: [source.name.slice(0, 1024)] });
   }
   const events = [...groups.values()].sort((a, b) => eventSpanIn(a, input.timezone).start - eventSpanIn(b, input.timezone).start || a.summary.localeCompare(b.summary));
-  if (events.length > PREVIEW_LIMIT) result.truncated = true;
-  result.events = events.slice(0, PREVIEW_LIMIT);
+  return { ...coverage, events: events.slice(0, PREVIEW_LIMIT), truncated: coverage.truncated || events.length > PREVIEW_LIMIT,
+    ...(input.include_bookings ? { bookings: readBookingWindow(readBookings, window, PREVIEW_LIMIT) } : {}) };
+};
+
+const mergeBusyIntervals = (window: CalendarWindow, spans: CalendarWindow[]): CalendarAvailabilityResult['busy'] => {
+  const sorted = spans.map(({ start, end }) => ({ start_at: Math.max(start, window.start), end_at: Math.min(end, window.end) }))
+    .filter(span => span.start_at < span.end_at)
+    .sort((a, b) => a.start_at - b.start_at || a.end_at - b.end_at);
+  const merged: CalendarAvailabilityResult['busy'] = [];
+  for (const span of sorted) {
+    const last = merged.at(-1);
+    if (last && span.start_at <= last.end_at) last.end_at = Math.max(last.end_at, span.end_at);
+    else merged.push(span);
+  }
+  return merged;
+};
+
+export const readCalendarAvailability = (
+  deps: CalendarDispatcherDeps, input: CalendarOverlapRequest,
+  readBookings?: WorkEntityStore['listConfirmedBookingOverlaps'],
+): CalendarAvailabilityResult => {
+  const { window, coverage, events } = readEventWindow(deps, input, (table, query) => table.listBusy(query));
+  const bookings = input.include_bookings ? readBookingWindow(readBookings, window, BOOKING_LIMIT) : undefined;
+  const booked = bookings?.status === 'checked' ? bookings.overlaps.map(row => ({ start: row.start_at, end: row.end_at })) : [];
+  const incomplete = coverage.truncated || bookings?.status === 'unavailable' || bookings?.truncated === true;
+  return {
+    ...coverage,
+    busy: incomplete ? [] : mergeBusyIntervals(window, [...events.map(event => event.span), ...booked]),
+    ...(bookings ? { bookings: bookings.status === 'checked' ? { status: 'checked', truncated: bookings.truncated } : bookings } : {}),
+  };
+};
+
+const CONFLICT_LIMIT = 100;
+
+export const readBookingCalendarConflicts = (
+  deps: CalendarDispatcherDeps, input: CalendarBookingConflictsRequest,
+  readBookings: WorkEntityStore['listConfirmedBookingOverlaps'] | undefined,
+): CalendarBookingConflictsResult => {
+  const timezone = input?.timezone;
+  if (typeof timezone !== 'string' || !timezone || timezone.length > 256) {
+    throw new RpcError('invalid_args', 'Choose a valid time zone to check booking conflicts.', 400);
+  }
+  try { new Intl.DateTimeFormat('en', { timeZone: timezone }); } catch {
+    throw new RpcError('invalid_args', 'Choose a valid time zone to check booking conflicts.', 400);
+  }
+  if (!readBookings) throw new RpcError('not_configured', 'Booking conflict checks are unavailable on this server.', 503);
+  const now = (deps.now ?? Date.now)();
+  const window = { start: now, end: now + CALENDAR_BOOKING_CONFLICT_DAYS * DAY_MS };
+  const bookings = readBookings(window.start, window.end, BOOKING_LIMIT + 1);
+  const saved = readCalendarWindow(deps, window, timezone, now, (table, query) => table.listBusy(query));
+  const result: CalendarBookingConflictsResult = {
+    checked_at: now, timezone, bookings_checked: Math.min(BOOKING_LIMIT, bookings.length),
+    conflicts: [], sources: saved.sources, truncated: saved.truncated || bookings.length > BOOKING_LIMIT,
+  };
+
+  // Copies of the same occurrence share a UID and span. Prefer a current copy
+  // so the result leads to a calendar the owner can trust for this check.
+  const distinct = new Map<string, (typeof saved.events)[number]>();
+  for (const item of saved.events) {
+    if (item.span.end <= item.span.start) continue;
+    const key = fingerprint(item.row) ?? JSON.stringify([item.source.slug, item.row.record_id]);
+    const prior = distinct.get(key);
+    if (!prior || (prior.source.status === 'stale' && item.source.status !== 'stale')) distinct.set(key, item);
+  }
+  const events = [...distinct.values()].sort((a, b) => a.span.start - b.span.start || a.row.summary.localeCompare(b.row.summary));
+  let remaining = CONFLICT_LIMIT;
+  for (const booking of bookings.slice(0, BOOKING_LIMIT).sort((a, b) => a.start_at - b.start_at)) {
+    const matches = events
+      .filter(event => event.span.start < booking.end_at && event.span.end > booking.start_at)
+      .slice(0, remaining + 1);
+    const shown = matches.slice(0, remaining).map(({ source, row }) => ({
+      slug: source.slug, record_id: row.record_id, summary: row.summary.trim().slice(0, 1024) || 'Untitled event',
+      start_at: row.start_at, end_at: row.end_at, is_all_day: row.is_all_day,
+    }));
+    if (shown.length) result.conflicts.push({ booking, events: shown });
+    if (matches.length > remaining) { result.truncated = true; break; }
+    remaining -= shown.length;
+  }
   return result;
 };

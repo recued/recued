@@ -94,7 +94,7 @@ const read = (mode: Mode) => {
     table.cssVisible = false;
   }
   vi.stubGlobal('document', { title: 'Fixture', documentElement: { hasAttribute: () => false },
-    querySelectorAll: () => tables, querySelector: () => table });
+    childNodes: tables, querySelector: () => table });
   vi.stubGlobal('location', { href: 'https://example.test/table' });
   vi.stubGlobal('Node', { ELEMENT_NODE: 1, TEXT_NODE: 3 });
   vi.stubGlobal('getComputedStyle', () => ({ display: 'table-cell' }));

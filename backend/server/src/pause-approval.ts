@@ -24,7 +24,7 @@
  *  inbox), plus the two paths that do not pass through it (a plain chat plan, the
  *  reception inbox's ask-less release), which refuse on the same rule. */
 import { RpcError } from '@recued/contracts';
-import { isPreflightApprovalKind } from '@recued/gateway';
+import { HELD_BATCH_HOLD_OPTION_ID, isPreflightApprovalKind } from '@recued/gateway';
 import type { PendingAsk } from '@recued/notification';
 
 /** What the owner reads when an approval waits for Resume. */
@@ -65,10 +65,11 @@ export interface PausedApprovalDeps {
   readonly isPaused: () => boolean;
 }
 
-/** The answers an approval takes while it waits for Resume: declining only. Every other
- *  option of a `gateway.preflight` ask lets the held action go ahead (approve, allow this
- *  session, a site pass, always allow, a standing override). */
-export const PAUSED_APPROVAL_ANSWERS: ReadonlySet<string> = new Set(['deny']);
+/** The answers an approval takes while it waits for Resume: declining, and a held batch's Hold (D-410 slice 10, part
+ *  3), which lets none of its calls go and gives each an approval of its own. Every other option of a
+ *  `gateway.preflight` ask lets the held action go ahead (approve, allow this session, a site pass, always allow, a
+ *  standing override, a held batch's Release). */
+export const PAUSED_APPROVAL_ANSWERS: ReadonlySet<string> = new Set(['deny', HELD_BATCH_HOLD_OPTION_ID]);
 
 /** Is this open ask an approval that waits for Resume? A `gateway.preflight` ask (one hold
  *  or a batch) or a round's gathered approval (D-177 §N.15.9), whoever started its run, while

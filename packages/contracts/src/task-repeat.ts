@@ -1,3 +1,5 @@
+import type { WorkEntity } from './work-entities.js';
+
 export type TaskRepeatFrequency = 'weekly' | 'monthly';
 export type TaskRepeatMode = 'on_schedule' | 'after_completion';
 
@@ -25,14 +27,42 @@ export interface TaskRepeatSnapshot extends TaskRepeatOptions {
   revision: number;
   paused: boolean;
   head_task_id: string;
+  can_reschedule?: true;
+  can_review_completion_undo?: true;
   occurrence: TaskRepeatOccurrence;
   occurrences: TaskRepeatOccurrence[];
 }
 
-export interface TaskRepeatChangeRequest {
+export type TaskRepeatChangeRequest = {
   id: string;
   expected_revision: number;
-  action: 'pause' | 'resume' | 'skip';
+} & (
+  | { action: 'pause' | 'resume' | 'skip' }
+  | { action: 'undo_completion'; review_revision?: string }
+  | {
+    action: 'reschedule';
+    due_at: number;
+    expected_due_at: number | null;
+    /** Omit for a preview. Apply only when the next due date still matches it. */
+    expected_next_due_at?: number;
+  }
+);
+
+export interface TaskRepeatReschedulePreview {
+  due_at: number;
+  next_due_at: number;
+}
+
+/** Preview with the two dates and the current reason or confirmation token. */
+export type TaskRepeatCompletionUndoPreview = {
+  due_at: number | null;
+  next: Pick<TaskRepeatOccurrence, 'task_id' | 'due_at'>;
+} & ({ review_revision: string } | { blocked_reason: string });
+
+export interface TaskRepeatChangeResult {
+  entity: Extract<WorkEntity, { _kind: 'task' }>;
+  reschedule_preview?: TaskRepeatReschedulePreview;
+  undo_preview?: TaskRepeatCompletionUndoPreview;
 }
 
 export const readTaskRepeatOptions = (value: unknown): TaskRepeatOptions | undefined => {

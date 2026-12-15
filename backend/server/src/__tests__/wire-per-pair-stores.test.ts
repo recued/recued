@@ -51,6 +51,8 @@ const perPairStoreMocks = vi.hoisted(() => {
     ensureEnrichmentSchema: mark('ensureEnrichmentSchema'),
     ensureTimeRelativeWatcherSchema: mark('ensureTimeRelativeWatcherSchema'),
     ensureWorkEntitySchema: mark('ensureWorkEntitySchema'),
+    // 1e60469873 (Limit Reception links to one booking at a time) — a backfill the composition runs on the db.
+    backfillReceptionBookingLinkAssociations: mark('backfillReceptionBookingLinkAssociations'),
     autoRegisterRecuedBuiltinSources: mark('autoRegisterRecuedBuiltinSources'),
     ensureReceptionSchema: mark('ensureReceptionSchema'),
     ensureUploadSessionSchema: mark('ensureUploadSessionSchema'),
@@ -147,6 +149,7 @@ vi.mock('../watchers/time-relative-watcher.js', () => ({
 vi.mock('../storage/work-entity-store.js', () => ({
   ensureWorkEntitySchema: perPairStoreMocks.ensureWorkEntitySchema,
   createWorkEntityStore: perPairStoreMocks.createWorkEntityStore,
+  backfillReceptionBookingLinkAssociations: perPairStoreMocks.backfillReceptionBookingLinkAssociations,
 }));
 
 vi.mock('../work-entity-source-boot.js', () => ({
@@ -279,6 +282,8 @@ const expectedCallOrder = [
   'createReceptionFormDefinitionStore',
   'createReceptionIntakeRecipePairStore',
   'createReceptionFormSubmissionStore',
+  // 1e60469873 — the booking links backfilled once the submission store is made, before the form responses.
+  'backfillReceptionBookingLinkAssociations',
   'createFormResponseStore',
   'createMailFactStore',
   'createInMemoryIntakeFormNonceStore',
@@ -348,6 +353,7 @@ const dynamicMocks = [
   perPairStoreMocks.createReceptionFormDefinitionStore,
   perPairStoreMocks.createReceptionIntakeRecipePairStore,
   perPairStoreMocks.createReceptionFormSubmissionStore,
+  perPairStoreMocks.backfillReceptionBookingLinkAssociations,
   perPairStoreMocks.createFormResponseStore,
   perPairStoreMocks.createMailFactStore,
   perPairStoreMocks.createInMemoryIntakeFormNonceStore,
@@ -434,6 +440,14 @@ describe('composePerPairStores schema and factory ordering', () => {
     await composePerPairStores({ db: makeDb() });
 
     expect(perPairStoreMocks.callLog).toEqual(expectedCallOrder);
+  });
+
+  it('backfills the reception booking links once, on this db', async () => {
+    const db = makeDb();
+    await composePerPairStores({ db });
+
+    expect(perPairStoreMocks.backfillReceptionBookingLinkAssociations).toHaveBeenCalledTimes(1);
+    expect(perPairStoreMocks.backfillReceptionBookingLinkAssociations.mock.calls[0][0]).toBe(db);
   });
 });
 

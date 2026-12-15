@@ -91,6 +91,8 @@ export interface IcsEvent {
   readonly recurrence_id: string | null;
   readonly sequence: number;
   readonly status: 'confirmed' | 'tentative' | 'cancelled' | null;
+  readonly marked_private?: true;
+  readonly availability?: 'free' | 'busy';
   readonly summary: string | null;
   readonly location: string | null;
   readonly description: string | null;
@@ -141,6 +143,8 @@ export interface IcsParseResult {
   readonly event: IcsEvent | null;
   /** Every `VEVENT`, including any past `ICS_MAX_EVENTS`. */
   readonly event_count: number;
+  /** Repeated event UIDs across the whole file, when requested. */
+  readonly duplicate_uids?: readonly string[];
   readonly truncated: boolean;
   readonly problems: readonly string[];
 }
@@ -151,6 +155,7 @@ export interface IcsParseOptions {
   readonly timeZone?: string;
   /** The owner's own addresses, for `you` and `others_count`. */
   readonly addresses?: readonly string[];
+  readonly collectDuplicateUids?: boolean;
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -992,6 +997,8 @@ const readEvent = (
     && a.email !== organizer?.email && !mine.has(a.email));
   const sequence = Number.parseInt(first(component, 'SEQUENCE')?.value.trim() ?? '0', 10);
   const status = (first(component, 'STATUS')?.value.trim() ?? '').toUpperCase();
+  const visibility = first(component, 'CLASS')?.value.trim().toUpperCase();
+  const transparency = first(component, 'TRANSP')?.value.trim().toUpperCase();
   const description = text(first(component, 'DESCRIPTION'), ICS_MAX_DESCRIPTION);
   const rrule = first(component, 'RRULE')?.value.trim() ?? null;
   const url = first(component, 'URL')?.value.trim() ?? '';
@@ -1000,6 +1007,9 @@ const readEvent = (
     recurrence_id: recurrenceId(component, ctx),
     sequence: Number.isFinite(sequence) && sequence >= 0 ? sequence : 0,
     status: status === 'CONFIRMED' ? 'confirmed' : status === 'TENTATIVE' ? 'tentative' : status === 'CANCELLED' ? 'cancelled' : null,
+    ...(visibility === 'PRIVATE' || visibility === 'CONFIDENTIAL' ? { marked_private: true as const } : {}),
+    ...(transparency === 'TRANSPARENT' ? { availability: 'free' as const }
+      : transparency === 'OPAQUE' ? { availability: 'busy' as const } : {}),
     summary: text(first(component, 'SUMMARY'), ICS_MAX_SHORT_TEXT).value,
     location: text(first(component, 'LOCATION'), ICS_MAX_SHORT_TEXT).value,
     description: description.value,
@@ -1033,6 +1043,8 @@ export const parseIcs = (input: string | Uint8Array, opts: IcsParseOptions = {})
   const methods = new Set<IcsMethod>();
   let prodid: string | null = null;
   const events: IcsEvent[] = [];
+  const seenUids = opts.collectDuplicateUids ? new Set<string>() : undefined;
+  const duplicateUids = new Set<string>();
   let eventCount = 0;
   for (const calendar of calendars) {
     const methodValue = first(calendar, 'METHOD')?.value.trim().toUpperCase();
@@ -1049,6 +1061,13 @@ export const parseIcs = (input: string | Uint8Array, opts: IcsParseOptions = {})
     for (const component of calendar.children) {
       if (component.name !== 'VEVENT') continue;
       eventCount += 1;
+      if (seenUids) {
+        const uid = first(component, 'UID')?.value.trim();
+        if (uid) {
+          if (seenUids.has(uid)) duplicateUids.add(uid);
+          seenUids.add(uid);
+        }
+      }
       if (events.length >= ICS_MAX_EVENTS) continue;
       const event = readEvent(component, ctx, mine, problems);
       if (event !== null) events.push(event);
@@ -1065,6 +1084,7 @@ export const parseIcs = (input: string | Uint8Array, opts: IcsParseOptions = {})
     events,
     event: events.find((e) => e.recurrence_id === null) ?? events[0] ?? null,
     event_count: eventCount,
+    ...(seenUids ? { duplicate_uids: [...duplicateUids] } : {}),
     truncated: eventCount > events.length,
     problems,
   };

@@ -86,6 +86,12 @@ export const RPC_REFUSAL_RECIPE_CODES: Readonly<Record<string, RecipeErrorCode>>
   locked: 'SERVER_LOCKED', // "Server is locked — unlock to …"
   owner_operation_below_floor: 'NOT_AUTHORIZED',
   owner_operation_risk_downgrade_confirm: 'NOT_AUTHORIZED',
+  owner_operation_rank_below_proposal_confirm: 'NOT_AUTHORIZED', // D-410 slice 1b
+  owner_operation_lift_confirm: 'NOT_AUTHORIZED', // D-410 slice 9: a lift is confirmed past its warning first
+  owner_operation_lift_unavailable: 'BAD_INPUT', // D-410 slice 9: an op no lift can open, or not that far
+  owner_check_invalid: 'BAD_INPUT', // D-410 ruling 16: a check of the owner's own that cannot be written as it is
+  owner_check_confirm: 'NOT_AUTHORIZED', // D-410 ruling 16: one in place of Recued's is confirmed past its warning first
+  owner_check_untestable: 'BAD_INPUT', // D-410 ruling 16, part 3: a check with no source, or none to test it on
   permission_denied: 'NOT_AUTHORIZED',
   storage_pressure: 'STORAGE_PRESSURE',
   unavailable: 'SERVER_ERROR',
@@ -122,6 +128,7 @@ export const RPC_REFUSAL_RECIPE_CODES: Readonly<Record<string, RecipeErrorCode>>
 export const RPC_CODES_LEFT_UNNAMED: Readonly<Record<string, string>> = {
   broker_unavailable: 'owner-only OAuth setup and consent-status transport; API dispatch uses its ingredient errors, never this control-plane code',
   cancelled: 'the Kitchen test run stopping itself (499); never a step\'s refusal',
+  rpc_overloaded: 'a client asking more than the server takes at once: the WebSocket server\'s in-flight cap and the Bridge\'s waiting note clips (`bridge.noteClip.stage`); neither is a recipe step\'s call',
 };
 
 /** The recipe code an rpc refusal's HTTP-like status means. */

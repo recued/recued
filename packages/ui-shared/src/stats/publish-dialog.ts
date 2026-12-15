@@ -187,10 +187,10 @@ export const renderPublishStart = (props: {
   }
   return `
     <form class="publish-start" data-recued-publish-start="${e(metric.metric_id)}">
-      <label>Publish ${e(metric.label)} to
+      <label>Board tag
         <input type="text" data-recued-publish-tag value="${e(props.draft?.tag ?? '')}" placeholder="tag" required>
       </label>
-      <label>season
+      <label>Season
         <input type="text" data-recued-publish-season value="${e(props.draft?.season_id ?? '1')}" required>
       </label>
       <button type="button" data-recued-publish-preview-action

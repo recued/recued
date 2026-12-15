@@ -421,4 +421,8 @@ export interface ChainRuleHooks {
   /** D-348 slice 6b — told what each call the commit gateway dispatched returned; the host keeps
    *  the records a read on its closed list found. Never fails the call. */
   returned?: (call: ChainRuleReturn) => void;
+  /** D-410 slice 1c — told of each call the gate refused because it contradicts the record it settles. A refusal
+   *  teaches nothing and resets the learning it was part of (§3.4, 12; Q4): the host starts the count of the request
+   *  or recipe again from now, ending no rule. Never fails the refusal. */
+  refused?: (call: { readonly slug: string; readonly operation_id?: string; readonly connection_name?: string }) => void;
 }

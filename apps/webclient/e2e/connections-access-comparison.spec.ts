@@ -11,6 +11,7 @@ const bulkPanel = (page: Page) => route(page).locator('[data-bulk-access]');
 const compare = (host: Locator) => host.locator('[data-access-compare]');
 const comparison = (host: Locator) => host.getByRole('region', { name: 'Original and recheck results', exact: true });
 const activate = async (control: Locator) => { await control.focus(); await expect(control).toBeFocused(); await control.press('Enter'); };
+const nextControl = (page: Page) => page.context().browser()?.browserType().name() === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
 const requests = (page: Page) => page.evaluate(() => window.__accessComparisonFixture.requests
   .filter(r => r.method === 'collection.connection.managedOAuth').map(r => r.args));
 const readPair = [{ action: 'authentication_access_status', id: ids.recheck }, { action: 'authentication_access_status', id: ids.original }];
@@ -37,7 +38,9 @@ const go = async (page: Page, view: View, stop = false): Promise<Locator> => {
       const choice = panel.locator('[data-bulk-access-account="' + ids.original + '"]');
       await expect(choice).toBeEnabled(); await choice.focus(); await choice.press('Space');
       await activate(panel.locator('[data-bulk-access-action="review"]'));
-      await expect(panel.locator('[data-bulk-access-action="run"]')).toBeFocused();
+      // Review leaves focus on its summary ("1 saved check ready, …"), not on Run, which is the next keyboard stop.
+      await expect(panel.locator('[data-bulk-access-action="summary"]')).toBeFocused();
+      await page.keyboard.press(nextControl(page)); await expect(panel.locator('[data-bulk-access-action="run"]')).toBeFocused();
       await panel.locator('[data-bulk-access-url="' + ids.api + '"]').fill('https://sheets.googleapis.com/v4/spreadsheets/comparison');
       if (stop) await page.evaluate(() => window.__accessComparisonFixture.holdReply('authentication_access_run'));
       await activate(panel.locator('[data-bulk-access-action="run"]'));

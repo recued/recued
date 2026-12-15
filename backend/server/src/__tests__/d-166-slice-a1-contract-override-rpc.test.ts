@@ -999,6 +999,8 @@ describe('D-211 global owner operation - operation inventory', () => {
       operation_id: GITHUB_OP_ID,
       operation_key: GITHUB_OP_KEY,
       risk_tier: 'read',
+      // D-410 slice 9 — Recued's proposed rank, which the owner's rank on the pack's page is compared with.
+      rank_proposal: { rank: 1, because: 'a read' },
     }]);
     expect(listed.ingredients.find(
       (ingredient) => ingredient.ingredient_id === SIMPLE_SLUG,
@@ -1006,6 +1008,7 @@ describe('D-211 global owner operation - operation inventory', () => {
       operation_id: SIMPLE_SLUG,
       operation_key: SIMPLE_SLUG,
       risk_tier: 'read',
+      rank_proposal: { rank: 1, because: 'a read' },
     }]);
   });
 

@@ -1,10 +1,8 @@
 /** D-149 P6 § A.5.3 — `intake_form` HTML renderer.
  *
- *  Server-rendered form — no SPA, no inline JS, no `script-src` CSP
- *  allowance. The visitor fills out a `<form>` with closed-list input
- *  types (`text` / `textarea` / `number` / `boolean` / `date` / `enum` /
- *  `array<text>` / `file`); submission round-trips to the same server
- *  via POST. Per spec § A.5.3 line 753-758 only the closed-list field
+ *  The visitor fills out a server-rendered form and submits it to the
+ *  same server via POST. An optional fixed script adds and removes item
+ *  rows on forms that use them. Per spec § A.5.3 line 753-758 only the closed-list field
  *  types are emitted; `password` / `signature` / `trusted_html` /
  *  `ref<T>` are structurally absent from the visitor-side type enum.
  *
@@ -35,11 +33,14 @@ import {
   INTAKE_FORM_VISITOR_TEXT_MAX,
   INTAKE_FORM_VISITOR_TEXTAREA_MAX,
   INTAKE_FORM_VISITOR_EMAIL_MAX,
+  DROP_LINK_ALLOWED_MIME_TYPES,
+  DROP_LINK_SIZE_CAP_DEFAULT_BYTES,
   intakeFormChoiceText,
   type IntakeFormConfigField,
   type IntakeFormVisitorFieldRequirement,
   type VisitorReceipt,
 } from '@recued/contracts';
+import type { IntakeDraftAnswers } from '../../../storage/reception-intake-drafts.js';
 import { RECEPTION_PAGE_STYLE_SRC } from '../static-assets.js';
 import {
   htmlEscape,
@@ -47,12 +48,30 @@ import {
   type ReceptionOutputBlock,
 } from './reception-page-render.js';
 import { renderVisitorReceiptBlock } from './visitor-receipt.js';
+import {
+  renderRequestedItemsField, REQUESTED_ITEMS_SCRIPT, REQUESTED_ITEMS_SCRIPT_SOURCE,
+} from './intake-requested-items.js';
+
+export const INTAKE_DRAFT_PARAM = 'intake_draft';
+export const SAVE_INTAKE_DRAFT_PARAM = 'save_draft';
+export const CHOOSE_INTAKE_REQUEST_TYPE_PARAM = 'choose_request_type';
+
+const intakeFormUrl = (endpointId: string, bearer: string, draftToken?: string, privatePath?: string): string => {
+  const query = new URLSearchParams(privatePath ? undefined : { t: bearer });
+  if (draftToken) query.set(INTAKE_DRAFT_PARAM, draftToken);
+  const path = privatePath ?? `/reception/intake/${encodeURIComponent(endpointId)}`;
+  return query.size ? `${path}?${query}` : path;
+};
 
 // ────────────────────────────────────────────────────────────────
 // Inputs
 // ────────────────────────────────────────────────────────────────
 
 export interface IntakeFormRenderInput {
+  readonly attachment_field?: string;
+  readonly draft?: { token?: string };
+  readonly answers?: IntakeDraftAnswers;
+  readonly request_type?: { field: IntakeFormConfigField; value?: string };
   /** Visitor-facing display name (typically Mary's first name or
    *  handle). Length-bounded at config-validate time. */
   readonly display_name: string;
@@ -75,6 +94,7 @@ export interface IntakeFormRenderInput {
    *  POST request carries the token (renderer pulls this from the
    *  request URL query string). */
   readonly bearer_secret: string;
+  readonly private_path?: string;
   /** Per-request form nonce — bound to the rendered page; POST
    *  validator requires it back verbatim. */
   readonly form_nonce: string;
@@ -106,12 +126,16 @@ export interface IntakeFormRenderInput {
 // Common shell
 // ────────────────────────────────────────────────────────────────
 
-const renderHead = (title: string, stylesheet = `${RECEPTION_PAGE_STATIC_PATH_PREFIX}style.css`): string => `<!DOCTYPE html>
+const renderHead = (
+  title: string,
+  stylesheet = `${RECEPTION_PAGE_STATIC_PATH_PREFIX}style.css`,
+  scriptSource = "'none'",
+): string => `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' http: https: data:; style-src 'self'; script-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' http: https: data:; style-src 'self'; script-src ${scriptSource}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'">
 <meta name="robots" content="noindex,nofollow">
 <title>${htmlEscape(title)}</title>
 <link rel="icon" href="${RECEPTION_PAGE_STATIC_PATH_PREFIX}favicon.ico">
@@ -154,49 +178,55 @@ const renderAiNotice = (uses_ai?: boolean): string =>
 const requireMark = (required: boolean): string =>
   required ? ' <span class="rcp-required">*</span>' : '';
 
-const renderTextField = (field: IntakeFormConfigField, description: string): string => {
+const valueAttr = (value?: string): string =>
+  value === undefined ? '' : ` value="${htmlEscape(value)}"`;
+// The HTML parser strips the first newline after a textarea's opening tag.
+const textareaValue = (value?: string): string =>
+  value ? `\n${htmlEscape(value)}` : '';
+
+const renderTextField = (field: IntakeFormConfigField, description: string, value?: string): string => {
   const requiredAttr = field.required ? ' required' : '';
   const ph = description.length > 0 ? ` placeholder="${htmlEscape(description)}"` : '';
   return `<div class="rcp-field">
 <label for="rcp-${htmlEscape(field.name)}">${htmlEscape(field.label)}${requireMark(field.required)}</label>
-<input id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" type="text" maxlength="${INTAKE_FORM_VISITOR_TEXT_MAX}"${requiredAttr}${ph}>
+<input id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" type="text" maxlength="${INTAKE_FORM_VISITOR_TEXT_MAX}"${requiredAttr}${ph}${valueAttr(value)}>
 </div>`;
 };
 
-const renderTextareaField = (field: IntakeFormConfigField, description: string): string => {
+const renderTextareaField = (field: IntakeFormConfigField, description: string, value?: string): string => {
   const requiredAttr = field.required ? ' required' : '';
   const ph = description.length > 0 ? ` placeholder="${htmlEscape(description)}"` : '';
   return `<div class="rcp-field">
 <label for="rcp-${htmlEscape(field.name)}">${htmlEscape(field.label)}${requireMark(field.required)}</label>
-<textarea id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" maxlength="${INTAKE_FORM_VISITOR_TEXTAREA_MAX}" rows="4"${requiredAttr}${ph}></textarea>
+<textarea id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" maxlength="${INTAKE_FORM_VISITOR_TEXTAREA_MAX}" rows="4"${requiredAttr}${ph}>${textareaValue(value)}</textarea>
 </div>`;
 };
 
-const renderNumberField = (field: IntakeFormConfigField, description: string): string => {
+const renderNumberField = (field: IntakeFormConfigField, description: string, value?: string): string => {
   const requiredAttr = field.required ? ' required' : '';
   const ph = description.length > 0 ? ` placeholder="${htmlEscape(description)}"` : '';
   return `<div class="rcp-field">
 <label for="rcp-${htmlEscape(field.name)}">${htmlEscape(field.label)}${requireMark(field.required)}</label>
-<input id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" type="number" step="any"${requiredAttr}${ph}>
+<input id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" type="number" step="any"${requiredAttr}${ph}${valueAttr(value)}>
 </div>`;
 };
 
-const renderBooleanField = (field: IntakeFormConfigField): string => {
+const renderBooleanField = (field: IntakeFormConfigField, value?: string): string => {
   // No native HTML "required" for a checkbox that must be checked when
   // the spec says required; render the label with the mark so the
   // visitor sees the intent. Browser-side validation tagged required.
   const requiredAttr = field.required ? ' required' : '';
   return `<div class="rcp-field rcp-field-check">
-<input id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" type="checkbox" value="true"${requiredAttr}>
+<input id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" type="checkbox" value="true"${requiredAttr}${value === 'true' ? ' checked' : ''}>
 <label for="rcp-${htmlEscape(field.name)}">${htmlEscape(field.label)}${requireMark(field.required)}</label>
 </div>`;
 };
 
-const renderDateField = (field: IntakeFormConfigField): string => {
+const renderDateField = (field: IntakeFormConfigField, value?: string): string => {
   const requiredAttr = field.required ? ' required' : '';
   return `<div class="rcp-field">
 <label for="rcp-${htmlEscape(field.name)}">${htmlEscape(field.label)}${requireMark(field.required)}</label>
-<input id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" type="date"${requiredAttr}>
+<input id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" type="date"${requiredAttr}${valueAttr(value)}>
 </div>`;
 };
 
@@ -206,22 +236,23 @@ const renderDateField = (field: IntakeFormConfigField): string => {
  *  that instant is interpreted in. Deliberately NOT `datetime` (no such input
  *  type) and NOT a UTC-offset control — asking a visitor to reason about zones
  *  is how a 7pm dinner booking becomes a 7pm-UTC one. */
-const renderDateTimeField = (field: IntakeFormConfigField): string => {
+const renderDateTimeField = (field: IntakeFormConfigField, value?: string): string => {
   const requiredAttr = field.required ? ' required' : '';
   return `<div class="rcp-field">
 <label for="rcp-${htmlEscape(field.name)}">${htmlEscape(field.label)}${requireMark(field.required)}</label>
-<input id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" type="datetime-local"${requiredAttr}>
+<input id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" type="datetime-local"${requiredAttr}${valueAttr(value)}>
 </div>`;
 };
 
-const renderEnumField = (field: IntakeFormConfigField): string => {
+const renderEnumField = (field: IntakeFormConfigField, value?: string): string => {
   const requiredAttr = field.required ? ' required' : '';
+  const hasSelection = value !== undefined && field.values?.includes(value);
   const placeholder = field.required
-    ? '<option value="" disabled selected>Select…</option>'
+    ? `<option value="" disabled${hasSelection ? '' : ' selected'}>Select…</option>`
     : '<option value="">—</option>';
   // The visitor reads a choice's label ("Under 10k"); the form sends its value.
   const opts = (field.values ?? [])
-    .map((v) => `<option value="${htmlEscape(v)}">${htmlEscape(intakeFormChoiceText(field, v))}</option>`)
+    .map((v) => `<option value="${htmlEscape(v)}"${v === value ? ' selected' : ''}>${htmlEscape(intakeFormChoiceText(field, v))}</option>`)
     .join('');
   return `<div class="rcp-field">
 <label for="rcp-${htmlEscape(field.name)}">${htmlEscape(field.label)}${requireMark(field.required)}</label>
@@ -229,7 +260,7 @@ const renderEnumField = (field: IntakeFormConfigField): string => {
 </div>`;
 };
 
-const renderArrayField = (field: IntakeFormConfigField): string => {
+const renderArrayField = (field: IntakeFormConfigField, value?: string): string => {
   // Render as a textarea with one-entry-per-line semantics. The
   // handler splits on newline + filters empties at parse time. Bound
   // the textarea size to the substrate cap so the input doesn't bloat
@@ -237,7 +268,7 @@ const renderArrayField = (field: IntakeFormConfigField): string => {
   const requiredAttr = field.required ? ' required' : '';
   return `<div class="rcp-field">
 <label for="rcp-${htmlEscape(field.name)}">${htmlEscape(field.label)}${requireMark(field.required)}</label>
-<textarea id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" rows="3" placeholder="One per line"${requiredAttr}></textarea>
+<textarea id="rcp-${htmlEscape(field.name)}" name="${htmlEscape(field.name)}" rows="3" placeholder="One per line"${requiredAttr}>${textareaValue(value)}</textarea>
 <p class="rcp-meta">One value per line.</p>
 </div>`;
 };
@@ -253,29 +284,50 @@ const renderFileField = (field: IntakeFormConfigField): string => {
 </div>`;
 };
 
+const renderAttachmentField = (field: IntakeFormConfigField, description: string, resumed: boolean): string => {
+  const name = htmlEscape(field.name);
+  const hintId = `intake-${name}-file-hint`;
+  const maxMiB = DROP_LINK_SIZE_CAP_DEFAULT_BYTES / (1024 * 1024);
+  const resumeHint = resumed
+    ? (field.required ? ' Choose the required file before sending.' : ' Attach a file again if you want to include one.')
+    : '';
+  return `<div class="rcp-field">
+<label for="field-${name}">${htmlEscape(field.label)}${requireMark(field.required)}</label>
+<input id="field-${name}" name="${name}" type="file" accept="${DROP_LINK_ALLOWED_MIME_TYPES.join(',')}" aria-describedby="${hintId}"${field.required ? ' required' : ''}>
+<p id="${hintId}" class="rcp-meta">PDF, image or text file up to ${maxMiB} MB.${description ? ` ${htmlEscape(description)}` : ''}${resumeHint}</p>
+</div>`;
+};
+
 const renderField = (
   field: IntakeFormConfigField,
   description: string,
+  input: IntakeFormRenderInput,
 ): string => {
+  const saved = input.answers?.fields[field.name];
+  const value = typeof saved === 'string' ? saved : undefined;
   switch (field.type) {
     case 'text':
-      return renderTextField(field, description);
+      return renderTextField(field, description, value);
     case 'textarea':
-      return renderTextareaField(field, description);
+      return renderTextareaField(field, description, value);
     case 'number':
-      return renderNumberField(field, description);
+      return renderNumberField(field, description, value);
     case 'boolean':
-      return renderBooleanField(field);
+      return renderBooleanField(field, value);
     case 'date':
-      return renderDateField(field);
+      return renderDateField(field, value);
     case 'datetime':
-      return renderDateTimeField(field);
+      return renderDateTimeField(field, value);
     case 'enum':
-      return renderEnumField(field);
+      return renderEnumField(field, value);
     case 'array<text>':
-      return renderArrayField(field);
+      return renderArrayField(field, value);
+    case 'requested_items':
+      return renderRequestedItemsField(field, description, input.answers?.item_rows?.[field.name]);
     case 'file':
-      return renderFileField(field);
+      return field.name === input.attachment_field
+        ? renderAttachmentField(field, description, input.draft?.token !== undefined)
+        : renderFileField(field);
   }
 };
 
@@ -283,13 +335,13 @@ const renderField = (
 // Visitor-email field
 // ────────────────────────────────────────────────────────────────
 
-const renderEmailField = (req: IntakeFormVisitorFieldRequirement): string => {
+const renderEmailField = (req: IntakeFormVisitorFieldRequirement, value?: string): string => {
   if (req === 'omit') return '';
   const required = req === 'required';
   const requiredAttr = required ? ' required' : '';
   return `<div class="rcp-field">
 <label for="rcp-visitor-email">Email${required ? ' <span class="rcp-required">*</span>' : ''}</label>
-<input id="rcp-visitor-email" name="visitor_email" type="email" maxlength="${INTAKE_FORM_VISITOR_EMAIL_MAX}"${requiredAttr}>
+<input id="rcp-visitor-email" name="visitor_email" type="email" maxlength="${INTAKE_FORM_VISITOR_EMAIL_MAX}"${requiredAttr}${valueAttr(value)}>
 </div>`;
 };
 
@@ -314,13 +366,13 @@ const singleLineFieldTypes = new Set<IntakeFormConfigField['type']>(['text', 'nu
 
 const renderFieldRows = (input: IntakeFormRenderInput): string => {
   const fields = input.fields
-    .filter(field => !input.honeypot_fields.includes(field.name))
+    .filter(field => !input.honeypot_fields.includes(field.name) && field.name !== input.request_type?.field.name)
     .map(field => ({
       singleLine: singleLineFieldTypes.has(field.type),
-      html: renderField(field, input.field_descriptions?.[field.name] ?? ''),
+      html: renderField(field, input.field_descriptions?.[field.name] ?? '', input),
     }));
   if (input.visitor_email_requirement !== 'omit') {
-    fields.unshift({ singleLine: true, html: renderEmailField(input.visitor_email_requirement) });
+    fields.unshift({ singleLine: true, html: renderEmailField(input.visitor_email_requirement, input.answers?.visitor_email) });
   }
 
   // Pair adjacent fields in source order. A long field ends the run.
@@ -366,7 +418,21 @@ export const renderIntakeFormHtml = (input: IntakeFormRenderInput): string => {
       : '';
   const aiNotice = renderAiNotice(input.uses_ai);
   const submitDescription = aiNotice ? ' aria-describedby="rcp-intake-ai-notice"' : '';
-  return `${renderHead(`Send ${input.display_name} a message`, RECEPTION_PAGE_STYLE_SRC)}
+  const url = intakeFormUrl(input.endpoint_id, input.bearer_secret, input.draft?.token, input.private_path);
+  const action = htmlEscape(url);
+  const actionWith = (param: string) => htmlEscape(`${url}${url.includes('?') ? '&' : '?'}${param}=1`);
+  const chooseAction = actionWith(CHOOSE_INTAKE_REQUEST_TYPE_PARAM);
+  const choosing = input.request_type !== undefined && input.request_type.value === undefined;
+  const items = !choosing && input.fields.some(field => field.type === 'requested_items'
+    && !input.honeypot_fields.includes(field.name));
+  const typeQuestion = input.request_type ? renderEnumField(input.request_type.field, input.request_type.value) : '';
+  const updateQuestions = input.request_type && !choosing
+    ? `<button type="submit" class="rcp-button" formnovalidate formenctype="application/x-www-form-urlencoded" formaction="${chooseAction}">Update questions</button>`
+    : '';
+  const saveDraft = input.draft
+    ? `<button type="submit" class="rcp-button rcp-intake-save" formnovalidate formenctype="application/x-www-form-urlencoded" formaction="${actionWith(SAVE_INTAKE_DRAFT_PARAM)}">Save for later</button>`
+    : '';
+  return `${renderHead(`Send ${input.display_name} a message`, RECEPTION_PAGE_STYLE_SRC, items ? REQUESTED_ITEMS_SCRIPT_SOURCE : undefined)}
 <body>
 <div class="rcp-shell rcp-intake-shell">
 <div class="rcp-card">
@@ -376,17 +442,19 @@ export const renderIntakeFormHtml = (input: IntakeFormRenderInput): string => {
 ${instructionsBlock}
 </div>
 </div>
-<form class="rcp-form rcp-intake-form" method="POST" action="/reception/intake/${htmlEscape(input.endpoint_id)}?t=${encodeURIComponent(input.bearer_secret)}">
+<form class="rcp-form rcp-intake-form" method="POST"${!choosing && input.attachment_field ? ' enctype="multipart/form-data"' : ''} action="${choosing ? chooseAction : action}">
 <input type="hidden" name="form_nonce" value="${htmlEscape(input.form_nonce)}">
 ${renderHoneypotFields(input.honeypot_fields)}
-${renderFieldRows(input)}
+${typeQuestion}
+${choosing ? '' : renderFieldRows(input)}
 <div class="rcp-intake-actions">
-${aiNotice}<button type="submit" class="rcp-button rcp-button-primary"${submitDescription}>${htmlEscape(input.submit_button_label)}</button>
+${aiNotice}<button type="submit" class="rcp-button rcp-button-primary"${submitDescription}>${choosing ? 'Continue' : htmlEscape(input.submit_button_label)}</button>${choosing ? '' : saveDraft + updateQuestions}
 </div>
 </form>
 ${renderFooter(input.trust_footer ?? null)}
 </div>
 </div>
+${items ? `<script>${REQUESTED_ITEMS_SCRIPT}</script>` : ''}
 </body>
 </html>
 `;
@@ -395,6 +463,33 @@ ${renderFooter(input.trust_footer ?? null)}
 // ────────────────────────────────────────────────────────────────
 // Success page
 // ────────────────────────────────────────────────────────────────
+
+export const renderIntakeDraftSavedHtml = (input: {
+  endpoint_id: string;
+  bearer_secret: string;
+  private_path?: string;
+  token: string;
+  expires_at: number;
+  has_attachment: boolean;
+}): string => {
+  const url = htmlEscape(intakeFormUrl(input.endpoint_id, input.bearer_secret, input.token, input.private_path));
+  const expires = new Date(input.expires_at).toISOString();
+  const time = `${expires.slice(0, 10)} at ${expires.slice(11, 16)} UTC`;
+  return `${renderHead('Draft saved', RECEPTION_PAGE_STYLE_SRC)}
+<body>
+<div class="rcp-shell">
+<div class="rcp-card">
+<h1 class="rcp-name">Draft saved</h1>
+<p>Keep this private link to continue your request. It expires <time datetime="${expires}">${time}</time>.</p>
+${input.has_attachment ? '<p>Choose any files you want to send when you return.</p>' : ''}
+<a class="rcp-button rcp-button-primary" href="${url}">Resume your form</a>
+${renderFooter()}
+</div>
+</div>
+</body>
+</html>
+`;
+};
 
 export const renderIntakeFormSuccessHtml = (input: {
   display_name: string;
@@ -406,6 +501,7 @@ export const renderIntakeFormSuccessHtml = (input: {
    *  outcomes so the substrate does not fingerprint honeypot / domain
    *  detection. */
   receipt?: VisitorReceipt | null;
+  additional_details_path?: string;
   /** D-207 slice 2 — the `render` response mode. Resolved `output.render`
    *  blocks from a paired recipe's run, rendered by the ONE shared block
    *  renderer through `RECEPTION_RENDER_CONTEXT` (public audience, no JS).
@@ -443,7 +539,7 @@ ${renderedBlocks}
 </div>
 </div>
 ${blocksSection}
-${renderVisitorReceiptBlock(input.receipt)}
+${renderVisitorReceiptBlock(input.receipt, input.additional_details_path)}
 ${renderFooter()}
 </div>
 </div>
@@ -459,14 +555,15 @@ ${renderFooter()}
 export const renderIntakeFormErrorHtml = (input: {
   display_name: string;
   message: string;
+  heading?: string;
 }): string => {
-  return `${renderHead(`Couldn’t submit — ${input.display_name}`)}
+  return `${renderHead(`${input.heading ?? 'Couldn’t submit'} — ${input.display_name}`)}
 <body>
 <div class="rcp-shell">
 <div class="rcp-card">
 <div class="rcp-header">
 <div>
-<h1 class="rcp-name">Couldn’t submit form</h1>
+<h1 class="rcp-name">${htmlEscape(input.heading ?? 'Couldn’t submit form')}</h1>
 <p class="rcp-tagline">${htmlEscape(input.message)}</p>
 </div>
 </div>

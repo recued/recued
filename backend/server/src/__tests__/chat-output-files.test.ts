@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AIOutput, InternalToolRegistry, ToolEntry } from '@recued/contracts';
-import { answerOutputAttachments, outputFilesFromResults } from '../chat-output-files.js';
+import { acknowledgedSavedOutputFile, answerOutputAttachments, outputFilePromptContext, outputFilesFromResults } from '../chat-output-files.js';
 import { runChatTurn } from '../chat-turn-executor.js';
 import { ungroundedArgumentsInCall } from '../tool-argument-grounding.js';
 
@@ -21,24 +21,73 @@ it('selects only the requested completed artifact and refuses invented, held and
   }
 });
 
-const runExport = async (replies: AIOutput[], repairFailure?: 'length' | 'provider') => {
+it('marks a completed file as read evidence only when the read identifies the saved version', () => {
+  const read = (file_ref: string, content_hash: string) => ({ tool_name: 'document.read', result: {
+    ok: true, result: { status: 'read', source_kind: 'file', file_ref, content_hash },
+  } });
+  expect(outputFilePromptContext([{ tool_name: 'make-export', result }, read(first, 'c'.repeat(64)), read(second, 'd'.repeat(64))]))
+    .toEqual({ output_file_candidates: [second], output_file_sources: [first] });
+});
+
+const runExport = async (replies: AIOutput[], repairFailure?: 'length' | 'provider', saveRequest?: string) => {
   const entry: ToolEntry = { name: 'make-export', tier: 2, description: 'Create CSV files', arg_schema: {},
     topic_tags: ['file'], classification: 'write', risk_tier: 'write', concurrency_safe: false };
+  const receipt = saveRequest ? { ...result, result: { ...result.result, output: { render: [{ type: 'file_artifact', data: artifact(second) }] } } } : result;
   const registry: InternalToolRegistry = { list: () => [entry], listByTier: () => [entry], getByName: () => entry,
-    dispatch: async () => result, subscribeRefresh: () => () => {} };
-  const dispatchTool = vi.fn(async () => result);
+    dispatch: async () => receipt, subscribeRefresh: () => () => {} };
+  const dispatchTool = vi.fn(async () => receipt);
   const outputs: AIOutput[] = [{ response: '', events: [], tool_calls: [{ tool: entry.name, args: {} }] }, ...replies];
-  const executeAiCall = vi.fn(async () => {
+  const executeAiCall = vi.fn(async (_manifest: unknown, _input: Record<string, unknown>) => {
     const body = outputs.shift();
     if (!outputs.length && repairFailure === 'provider') throw new Error('simulated repair provider failure');
     return !outputs.length && repairFailure === 'length' ? { body: { response: 42 }, finish_reason: 'length' as const } : { body };
   });
   const emit = vi.fn();
   const run = await runChatTurn({ session_id: 's', turn_id: 't', picker_target: 'self', dispatch_peer_name: null,
-    available_tools: [{ recipe_slug: entry.name, args_schema: {} }], content: { chat_tail: [], user_message: 'Make a CSV export.' },
+    available_tools: [{ recipe_slug: entry.name, args_schema: {} }], content: { chat_tail: [], user_message: saveRequest ?? 'Make a CSV export.' },
     correction_context: [], model_layer: 'byok' }, { registry, dispatchTool, executeAiCall, emit, now: () => 1 } as never);
   return { run, dispatchTool, executeAiCall, emit };
 };
+
+it('supplies verified references before the first final answer and accepts the selection in that answer', async () => {
+  const { run, executeAiCall } = await runExport([answer([second])]);
+  expect(executeAiCall).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(String(executeAiCall.mock.calls[0]![1]['llm.prompt'])).output_file_candidates).toBeUndefined();
+  const packet = JSON.parse(String(executeAiCall.mock.calls[1]![1]['llm.prompt']));
+  expect(packet.output_file_candidates).toEqual([first, second]);
+  expect(packet.output_file_sources).toEqual([]);
+  expect(packet.output_feedback).toBeUndefined();
+  expect(answerOutputAttachments('self', run.final_ai_output, run.tool_results))
+    .toEqual([{ file_id: second, media_class: 'document', content_hash: 'c'.repeat(64) }]);
+});
+
+it('uses an acknowledged sole saved receipt while honoring an explicit empty selection', async () => {
+  const request = 'Save the report among my files, then tell me its filename.';
+  const response = 'The report was saved as output.csv.';
+  const reply: AIOutput = { response, events: [], tool_calls: [] };
+  const inferred = await runExport([reply], undefined, request);
+  expect(inferred.executeAiCall).toHaveBeenCalledTimes(2);
+  expect(inferred.run.assistant_content).toBe(response);
+  expect(answerOutputAttachments('self', inferred.run.final_ai_output, inferred.run.tool_results))
+    .toEqual([{ file_id: second, media_class: 'document', content_hash: 'c'.repeat(64) }]);
+
+  const textOnly = await runExport([{ ...reply, output_files: [] }], undefined, request);
+  expect(textOnly.executeAiCall).toHaveBeenCalledTimes(2);
+  expect(answerOutputAttachments('self', textOnly.run.final_ai_output, textOnly.run.tool_results)).toEqual([]);
+});
+
+it('fills an omitted selection only for a confirmed non-source file within the requested reply scope', () => {
+  const [file] = outputFilesFromResults([{ result }]);
+  const request = 'Save the report to my files.';
+  const context = { output_file_candidates: [first], output_file_sources: [] };
+  expect(acknowledgedSavedOutputFile(request, 'Saved output.csv.', [file!], context)).toBe(first);
+  expect(acknowledgedSavedOutputFile(request, 'Saved output.csv.', [file!],
+    { output_file_candidates: [], output_file_sources: [first] })).toBeUndefined();
+  expect(acknowledgedSavedOutputFile(request, 'Saved output.csv.old.', [file!], context)).toBeUndefined();
+  expect(acknowledgedSavedOutputFile(request, 'It was not saved as output.csv.', [file!], context)).toBeUndefined();
+  expect(acknowledgedSavedOutputFile('Save the report to my files, but reply with only its name.', 'Saved output.csv.', [file!], context)).toBeUndefined();
+  expect(acknowledgedSavedOutputFile('Read the report and return only its name.', 'Saved output.csv.', [file!], context)).toBeUndefined();
+});
 
 it.each([true, false])('repairs a missing final selection once; valid repair: %s', async valid => {
   const { run, dispatchTool, executeAiCall } = await runExport([answer(), answer([valid ? second : 'file:' + 'd'.repeat(32)])]);

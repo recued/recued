@@ -287,6 +287,8 @@ export interface StepMeta {
    *  unreachable at the commit boundary. Absent on every non-catalog
    *  dispatch. */
   surface_operation_key?: string;
+  /** The MCP binding resolved by the catalog gateway for this dispatch. */
+  surface_mcp_binding?: import('./ingredient-catalog.js').McpExecutionBinding;
   /** Resolved operation risk, set only by the catalog gateway. Transport
    * adapters must classify uncertain delivery using the operation's risk,
    * including policy tightening, instead of the catalog wrapper's read tier.

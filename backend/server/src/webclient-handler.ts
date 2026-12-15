@@ -202,6 +202,8 @@ const SHORT_CACHE_PATHS = new Set([
   'manifest.webmanifest',
   'boot-shell.js',
   'sw.js',
+  'browser-reminder-worker.js',
+  'share-target-receiver.js',
   'webclient-main.js',
   'webclient-main.js.map',
   'tokens.css',

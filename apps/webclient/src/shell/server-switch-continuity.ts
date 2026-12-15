@@ -39,7 +39,8 @@ const SAFE_FIRST_SEGMENTS: Readonly<
     'form_response', 'mail_fact', 'reminder', 'mail', 'calendar', 'crm', 'files',
     'annotation', 'link', 'shared', 'memory',
   ]),
-  automation: new Set(['all', 'coming-up', 'auto-run', 'triggers', 'schedules', 'dishes']),
+  // D-410 ruling 23, step 23e — a workflow's id is its server's: a switch lands on the target's list of them.
+  automation: new Set(['all', 'coming-up', 'done', 'auto-run', 'triggers', 'schedules', 'dishes', 'workflows']),
   reception: new Set(['inbox', 'records', 'abuse', 'endpoints']),
 };
 
@@ -59,6 +60,7 @@ export const isRecoveryReturnContext = (
 
 export interface ServerSwitchArrival {
   readonly targetProfileId: string;
+  readonly projectCopy?: { readonly projectId: string; readonly pairing: string };
   /** Present only for a one-shot recovery return. Already canonical and free
    * of source-server record identities. */
   readonly recoveryReturnLandingHash?: string;
@@ -215,10 +217,12 @@ const SAFE_SUBVIEW_LABELS: Readonly<Record<string, string>> = {
   memory: 'Memory',
   all: 'By recipe',
   'coming-up': 'Coming up',
+  done: 'Done',
   'auto-run': 'Auto-run',
   triggers: 'Triggers',
   schedules: 'Schedules',
   dishes: 'Dishes',
+  workflows: 'Workflows',
   inbox: 'Inbox',
   records: 'Records',
   abuse: 'Abuse',
@@ -240,6 +244,8 @@ export const serverSwitchLandingAreaLabel = (hash: string): string => {
 
 export interface RequestServerSwitchReloadOptions {
   readonly targetProfileId: string;
+  /** A destination-created project is opened only by its matching paired boot. */
+  readonly projectCopy?: ServerSwitchArrival['projectCopy'];
   /** Marks this switch as a recovery return. Must be canonical scrubber output;
    * invalid detail-bearing hashes fail before reload and are never persisted. */
   readonly recoveryReturnLandingHash?: string;
@@ -276,12 +282,19 @@ export const requestServerSwitchReload = (
     throw new Error('Recued can no longer take you back there.');
   }
   const storage = resolveStorage(options.storage);
+  const projectCopy = options.projectCopy;
+  if (projectCopy && (!validProfileId(projectCopy.projectId) || !projectCopy.pairing
+    || options.recoveryReturnLandingHash !== undefined)) {
+    throw new Error('The copied project could not be opened.');
+  }
   let markerArmed = false;
   if (storage !== undefined) {
     try {
       storage.setItem(
         SERVER_SWITCH_CONTINUITY_SESSION_KEY,
-        JSON.stringify(options.recoveryReturnLandingHash === undefined
+        JSON.stringify(projectCopy
+          ? { v: 4, target_profile_id: options.targetProfileId, project_id: projectCopy.projectId, pairing: projectCopy.pairing }
+          : options.recoveryReturnLandingHash === undefined
           ? {
               v: 1,
               target_profile_id: options.targetProfileId,
@@ -306,6 +319,7 @@ export const requestServerSwitchReload = (
       /* continuity degrades to a normal switch reload */
     }
   }
+  if (projectCopy && !markerArmed) throw new Error('This tab could not remember the copied project for the switch.');
 
   const browserLocation = options.reload === undefined
     ? (globalThis as { location?: Location }).location
@@ -367,6 +381,16 @@ const parseServerSwitchArrival = (raw: string): ServerSwitchArrival | null => {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return null;
+    if (
+      hasExactKeys(parsed, ['v', 'target_profile_id', 'project_id', 'pairing'])
+      && parsed.v === 4 && validProfileId(parsed.target_profile_id) && validProfileId(parsed.project_id)
+      && typeof parsed.pairing === 'string' && parsed.pairing.length > 0
+    ) {
+      return {
+        targetProfileId: parsed.target_profile_id,
+        projectCopy: { projectId: parsed.project_id, pairing: parsed.pairing },
+      };
+    }
     if (
       hasExactKeys(parsed, ['v', 'target_profile_id'])
       && parsed.v === 1

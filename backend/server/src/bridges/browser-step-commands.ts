@@ -27,7 +27,9 @@ export interface BrowserCommand {
 const command = (action: BridgeAction, args: Record<string, unknown> = {}): BrowserCommand => ({ action, args });
 /** On a page handle, as every command a batch sends to a tab is. */
 const onPage = (action: BridgeAction, args: Record<string, unknown> = {}): BrowserCommand => command(action, { page: 'page', ...args });
-const scrollArgs = (to: unknown) => isHorizontalScrollDirection(to) ? { to } : {};
+const scrollArgs = (step: Readonly<Record<string, unknown>>) => step.percent !== undefined ? { percent: step.percent }
+  : step.viewports !== undefined ? { viewports: step.viewports, to: step.to ?? 'next' }
+    : isHorizontalScrollDirection(step.to) ? { to: step.to } : {};
 
 /** A single operation's commands: by a page handle (and a read of the page after a write), or by a
  *  selector alone. */
@@ -35,13 +37,15 @@ const SINGLE: Readonly<Record<string, (args: Readonly<Record<string, unknown>>) 
   'core.dom.read': () => [command('read_dom')],
   'core.dom.write': (args) => (args.page !== undefined || args.ref !== undefined ? [onPage('fill'), onPage('reread')] : [command('fill')]),
   'core.dom.click': (args) => (args.page !== undefined || args.ref !== undefined ? [onPage('click'), onPage('reread')] : [command('click')]),
-  'core.dom.inspect': () => [onPage('inspect')],
+  'core.dom.inspect': (args) => [onPage('inspect', args.frame_path !== undefined ? { bind_frames: true } : {})],
   'core.dom.tabs': () => [command('list_tabs')],
   'core.dom.open': () => [command('open_tab')],
   'core.dom.wait': () => [onPage('wait_for_element'), onPage('reread')],
   'core.dom.table': () => [onPage('read_table')],
-  'core.dom.screenshot': () => [onPage('screenshot_page')],
-  'core.dom.scroll': (args) => [onPage('scroll', scrollArgs(args.to)), onPage('reread')],
+  'core.dom.screenshot': args => [onPage(args.capture === 'video_frame_ocr' || args.capture === 'current_video_frame_ocr' ? 'capture_video_frame_ocr'
+    : args.capture === 'video_frame' ? 'capture_video_frame' : 'screenshot_page')],
+  'core.dom.read-image-line': () => [onPage('screenshot_page')],
+  'core.dom.scroll': (args) => [onPage('scroll', scrollArgs(args)), onPage('reread')],
   'core.dom.download': () => [onPage('download_file')],
   'core.dom.bridges': () => [],
 };
@@ -69,16 +73,24 @@ const actStepCommands = (step: Readonly<Record<string, unknown>>): BrowserComman
       break;
     }
     case 'click':
-      if (byText) commands.push(onPage('inspect'));
+      if (byText || step.value_from !== undefined) commands.push(onPage('inspect'));
       commands.push(onPage('click', { ...within,
-        ...(step.count === 2 ? { click_count: 2 } : {}),
+        ...(step.count === 2 || step.count === 3 ? { click_count: step.count } : {}),
+        ...(step.button !== undefined ? { click_button: step.button } : {}),
         ...(step.point !== undefined ? { click_point: step.point } : {}),
         ...(step.modifiers !== undefined ? { click_modifiers: step.modifiers } : {}),
         ...(typeof step.download_wait === 'number' ? { download_wait_ms: step.download_wait * 1000 } : {}) }));
       break;
-    case 'press': case 'submit': case 'hover': case 'wheel': case 'download':
+    case 'press': case 'submit': case 'hover': case 'download':
       if (byText) commands.push(onPage('inspect'));
       commands.push(onPage(step.do === 'download' ? 'download_file' : step.do));
+      break;
+    case 'wheel':
+      if (byText) commands.push(onPage('inspect'));
+      commands.push(onPage('wheel', {
+        ...(step.point !== undefined ? { wheel_point: step.point } : {}),
+        ...(step.modifiers !== undefined ? { wheel_modifiers: step.modifiers } : {}),
+      }));
       break;
     case 'upload':
       if (byText) commands.push(onPage('inspect'));
@@ -86,13 +98,17 @@ const actStepCommands = (step: Readonly<Record<string, unknown>>): BrowserComman
         step.delivery === 'drop' ? { delivery: 'drop' } : {}));
       break;
     case 'drag':
-      commands.push(onPage('drag'));
+      commands.push(onPage('drag', step.modifiers === undefined ? {} : { drag_modifiers: step.modifiers }));
       break;
     case 'seek':
       if (byText) commands.push(onPage('inspect'));
-      commands.push(onPage('seek_media'));
+      commands.push(onPage(step.then_capture === undefined ? 'seek_media' : 'seek_video_frame_ocr'));
       break;
     case 'wait':
+      if (step.playback_seconds !== undefined) {
+        commands.push(onPage('wait_for_playback'));
+        break;
+      }
       if (step.selector !== undefined) commands.push(onPage('wait_for_element'));
       if (step.url_includes !== undefined) commands.push(command('list_tabs'));
       // A wait for readiness reads the page; so does a plain wait of seconds, which a Bridge that can waits out in the page
@@ -110,10 +126,13 @@ const actStepCommands = (step: Readonly<Record<string, unknown>>): BrowserComman
       if (step.next !== undefined) commands.push(onPage('navigate'));
       break;
     }
-    case 'table': commands.push(onPage('read_table')); break;
+    case 'table':
+      if (Array.isArray(step.choices)) commands.push(onPage('reread'), onPage('fill'));
+      commands.push(onPage('read_table'));
+      break;
     case 'scroll':
       if (byText) commands.push(onPage('inspect'));
-      commands.push(onPage('scroll', scrollArgs(step.to)));
+      commands.push(onPage('scroll', scrollArgs(step)));
       break;
     case 'go': commands.push(onPage('navigate')); break;
     case 'back': commands.push(onPage('go_back')); break;
@@ -125,6 +144,7 @@ const actStepCommands = (step: Readonly<Record<string, unknown>>): BrowserComman
   if (typeof step.do === 'string' && READS_AFTER.has(step.do)) commands.push(onPage('reread'));
   // A check the step waits for, or the part it reads once done.
   if (step.success_when !== undefined || step.then_read !== undefined) commands.push(onPage('wait_for_element'));
+  if (step.then_read_controlled === true) commands.push(onPage('wait_for_element', { controlled_by: 'e1' }));
   return commands;
 };
 

@@ -40,19 +40,23 @@ import { subscriberContractSnapshot } from '../../situations/subscriber-snapshot
  *  `not_configured`, mirroring every other db-gated handler family. */
 
 import type Database from 'better-sqlite3';
-import { deriveRunYield, runYieldIsTotalRefusal } from '@recued/contracts';
+import { deriveRunYield, ledgerRecordOfEvent, runYieldIsTotalRefusal } from '@recued/contracts';
 import type { AuditLogStore } from '@recued/storage';
 import type { WarehouseEvent, WarehouseEventBus } from '@recued/warehouse-events';
+import { triggerEventRejection } from '../../automation-start-decisions.js';
 
 import type { LocalManifestStore } from '../../ingredient-authoring/local-manifest-store.js';
 import { liveVendorRegistry } from '../../recipe-runnability-handler.js';
 import { createInstanceStore } from '../../collections/instance-store.js';
 import type { EventBus } from '../../events/bus.js';
 import { emitAutomationRule, emitReactiveFire } from '../../events/emit-sites.js';
+import { automatedMailSkipReason } from '../../automation-failure-reporter.js';
 import { handleExecute, type ExecuteHandlerDeps } from '../../execute-handler.js';
 import type { ExecuteResponse, InternalExecuteOverrides } from '../../types.js';
 import type { TriggersRpcDeps } from '../../triggers/handler.js';
-import { createBackfillStateLookup } from '../../triggers/backfill-state.js';
+import { createBackfillStateLookup, triggerSourceReady } from '../../triggers/backfill-state.js';
+import { createAutomationTrace, type AutomationTrace } from '../../triggers/trace.js';
+import { createDealTriggerPauses, type DealTriggerPauses } from '../../triggers/deal-pauses.js';
 import { dishTriggerSettings, reconcileDeclarativeTriggers, type ReconcilerDish } from '../../triggers/declarative-reconciler.js';
 import {
   createEventTriggerDispatcher,
@@ -61,9 +65,11 @@ import {
   type TriggerRunOutcome,
 } from '../../triggers/dispatcher.js';
 import { createEventTriggersStore, type EventTriggersStore } from '../../triggers/store.js';
+import { joinWorkflow } from '../../workflow-knots.js';
 
 export interface ComposeEventTriggersInput {
   readContextForSubscriber?: EventTriggerDispatcherDeps['readContextForSubscriber'];
+  traceSources?: Pick<Parameters<typeof createAutomationTrace>[0], 'connections' | 'mirror'>;
   /** SQLite handle. Absent (dbless harness) → substrate stays unwired. */
   db: Database.Database | undefined;
   /** Warehouse-events bus the dispatcher subscribes patterns on. */
@@ -95,6 +101,11 @@ export interface ComposeEventTriggersInput {
   /** D-318 step 5 — is this stored message the conversation with the chat
    *  mailbox, in another mailbox? It starts no recipe either. Absent ⇒ none is. */
   isChatConversationRecord?: (slug: string, record_id: string) => boolean;
+  /** D-410 slice 3 — one worker per thread (§7, §15.4): the AI automation service's check for a rule and a mail event,
+   *  given the enabled rules that would take the event, oldest first. Absent ⇒ every rule works every thread. */
+  aiAutomationThreadWorker?: (
+    trigger_id: string, ref: { slug: string; record_id: string }, rulesTaking: () => readonly string[],
+  ) => boolean;
   /** D-268 — deliver one owner notice about a failed fire. Absent ⇒ failures
    *  reach the trigger row and nobody else. */
   onAutomationFailure?: EventTriggerDispatcherDeps['onAutomationFailure'];
@@ -108,6 +119,8 @@ export interface ComposeEventTriggersInput {
 
 export interface EventTriggersBundle {
   triggersDeps: TriggersRpcDeps;
+  trace?: AutomationTrace;
+  dealPauses?: DealTriggerPauses;
   /** Live dispatcher — the post-listener runtime registers its stop
    *  closure with the background-services registry. */
   dispatcher: EventTriggerDispatcher;
@@ -142,12 +155,52 @@ export type SettleRecoveredTrigger = (
   run: (observe: Pick<InternalExecuteOverrides, 'onRunMinted' | 'beforeRunStart'>) => Promise<ExecuteResponse | null>,
 ) => Promise<void>;
 
+/** D-410 slice 3 — the dispatcher's thread check over the store: the enabled rules that would take a mail event (its
+ *  pattern and the rule's own filter), oldest first, worked out once per event for every rule that receives it. */
+const threadWorkerOver = (
+  store: EventTriggersStore,
+  check: NonNullable<ComposeEventTriggersInput['aiAutomationThreadWorker']>,
+): ((trigger_id: string, event: WarehouseEvent) => boolean) => {
+  const rulesFor = new WeakMap<WarehouseEvent, readonly string[]>();
+  return (trigger_id, event) => {
+    if (typeof event.record_id !== 'string') return true;
+    const rulesTaking = (): readonly string[] => {
+      let rules = rulesFor.get(event);
+      if (rules === undefined) {
+        rules = store.listEnabled()
+          .filter((rule) => triggerEventRejection(rule, event) === null)
+          .sort((a, b) => a.created_at - b.created_at || (a.trigger_id < b.trigger_id ? -1 : 1))
+          .map((rule) => rule.trigger_id);
+        rulesFor.set(event, rules);
+      }
+      return rules;
+    };
+    return check(trigger_id, { slug: event.slug, record_id: event.record_id }, rulesTaking);
+  };
+};
+
+/** D-410 slice 4b — a rule's run keeps the work record whose event started it, as its id is made (§17.1): its page
+ *  names the record and, when an AI automation made it, the automation. Kept as the run starts, so a run still going
+ *  is named too, and one a stop cut off; kept only while its record is (the work schema's `keep_run_start_<kind>`),
+ *  since a fire can wait. A run is never touched by it. 9d — with the rule that fired: an automation's What it does
+ *  names the pre-approved recipes the records it made start (§17.3). */
+const keepRunStart = (
+  ledger: ExecuteHandlerDeps['runRecordLedger'],
+  run_id: string,
+  event: Parameters<typeof ledgerRecordOfEvent>[0],
+  trigger_id: string,
+): void => {
+  const record = ledgerRecordOfEvent(event);
+  if (record === undefined) return;
+  try { ledger?.keepStart(run_id, record, Date.now(), trigger_id); } catch { /* the ledger never touches a run */ }
+};
+
 export const composeEventTriggers = (
   input: ComposeEventTriggersInput,
 ): EventTriggersBundle | undefined => {
   const {
     db, warehouseBus, executeDeps, auditLog, eventBus, localManifestStore, isVaultUnlocked,
-    isChatOnlyMailbox, isChatConversationRecord, onAutomationFailure, onFired,
+    isChatOnlyMailbox, isChatConversationRecord, onAutomationFailure, onFired, aiAutomationThreadWorker,
   } = input;
   if (!db) return undefined;
 
@@ -155,6 +208,18 @@ export const composeEventTriggers = (
   const backfillState = createBackfillStateLookup({
     instances: createInstanceStore({ db }),
   });
+  const isDealPaused = (triggerId: string, event: WarehouseEvent): boolean =>
+    dealPauses?.blocks(triggerId, event) === true;
+  const trace = input.traceSources ? createAutomationTrace({
+    ...input.traceSources,
+    bus: warehouseBus,
+    triggers: store,
+    sourceReady: event => triggerSourceReady(event, backfillState),
+    isPaused: () => executeDeps.isServerPaused?.() === true,
+    isDealPaused,
+    ...(isVaultUnlocked ? { isVaultUnlocked } : {}),
+  }) : undefined;
+  const dealPauses = trace ? createDealTriggerPauses(db, store, trace) : undefined;
 
   /** What an executed fire came to, for the dispatcher's books: a failure is
    *  thrown with its code and run, as the dispatcher reads it. */
@@ -166,6 +231,7 @@ export const composeEventTriggers = (
     if (!result) return { skipped: true };
     emitReactiveFire(eventBus, recipe_id);
     const ran = run_id !== undefined ? { run_id } : {};
+    if (automatedMailSkipReason(result) !== undefined) return { mail_paused: true, ...ran };
     // A trigger-gate skip is a successful evaluation, not a
     // failure — only real execution errors feed the dispatcher's
     // 24h error cap.
@@ -203,6 +269,8 @@ export const composeEventTriggers = (
   const dispatcher = createEventTriggerDispatcher({
     bus: warehouseBus,
     store,
+    ...(trace ? { trace } : {}),
+    isDealPaused,
     getPreapprovalDriver: () => executeDeps.preapprovalDriver,
     // Read per event: the restart drain sets it after this composes.
     isDraining: () => executeDeps.isDraining?.() === true,
@@ -221,7 +289,8 @@ export const composeEventTriggers = (
         const driver = executeDeps.preapprovalDriver;
         // A queued legacy event cannot acquire a newly composed/accepted
         // reviewed execution. Live rows are reread even without the driver.
-        if ((driver && !candidate) || (!driver && !store.get(trigger_id)?.enabled)) return { skipped: true };
+        if (driver && !candidate) return { skipped: true, skip_reason: 'not_admitted' };
+        if (!driver && !store.get(trigger_id)?.enabled) return { skipped: true, skip_reason: 'rule_off' };
         // D-179 P2 — fire-time dish gate. A disabled (or vanished)
         // standing dish SKIPS the fire silently: the attachment stays
         // armed, the trigger records a clean fire, and no failed-run
@@ -234,7 +303,7 @@ export const composeEventTriggers = (
               `[event-triggers] skipping fire for recipe ${recipe_id}: dish ${dish_id} `
                 + (dish ? 'is disabled' : 'no longer exists'),
             );
-            return { skipped: true };
+            return { skipped: true, skip_reason: 'dish_off' };
           }
         }
         // The dispatcher built `context.event` with the canonical
@@ -242,7 +311,7 @@ export const composeEventTriggers = (
         // `event_kind` so audit rows say WHICH event fired the run,
         // not just "an event did".
         const event = (context as {
-          event?: { topic?: string[]; kind?: string };
+          event?: { topic?: string[]; kind?: string; payload?: Parameters<typeof ledgerRecordOfEvent>[0] };
         }).event;
         const event_kind =
           event?.topic?.join('.') ?? event?.kind ?? 'event_trigger';
@@ -277,8 +346,23 @@ export const composeEventTriggers = (
         }
         // D-315 §6.4 — learn the run's id the moment it exists, so the
         // dispatcher's `trigger_fired` names the run whatever becomes of it.
+        // D-410 slice 4b — and the run keeps the work record whose event started it.
+        // D-410 ruling 23, step 23b — and joins its workflow: the one of the run whose outcome started it, or of the
+        // record whose event did.
         let run_id: string | undefined;
-        const observe = { onRunMinted: (id: string) => { run_id = id; }, ...(beforeRunStart ? { beforeRunStart } : {}) };
+        const observe = {
+          onRunMinted: (id: string) => {
+            run_id = id; keepRunStart(executeDeps.runRecordLedger, id, event?.payload, trigger_id);
+            const knot = joinWorkflow({
+              ...(executeDeps.workflows !== undefined ? { workflows: executeDeps.workflows } : {}),
+              ...(executeDeps.dishStore !== undefined ? { dishes: executeDeps.dishStore } : {}),
+              ...(executeDeps.dishGroupStore !== undefined ? { groups: executeDeps.dishGroupStore } : {}),
+            }, { run_id: id, recipe_id, dish_id, event: event?.payload, given: event });
+            // D-410 ruling 23, step 23d — a newer version withdraws an earlier one's held run of the same automation.
+            if (knot !== undefined) void executeDeps.workflowStates?.knotJoined(knot);
+          },
+          ...(beforeRunStart ? { beforeRunStart } : {}),
+        };
         const result = driver
           ? await driver.executeTrigger(request, candidate!, observe)
           : await handleExecute(executeDeps, request, observe);
@@ -291,6 +375,7 @@ export const composeEventTriggers = (
     ...(isVaultUnlocked ? { isVaultUnlocked } : {}),
     ...(isChatOnlyMailbox ? { isChatOnlyMailbox } : {}),
     ...(isChatConversationRecord ? { isChatConversationRecord } : {}),
+    ...(aiAutomationThreadWorker ? { threadWorker: threadWorkerOver(store, aiAutomationThreadWorker) } : {}),
     ...(onAutomationFailure ? { onAutomationFailure } : {}),
     ...(onFired ? { onFired } : {}),
   });
@@ -339,6 +424,8 @@ export const composeEventTriggers = (
 
   return {
     getVendorEntities: reconcilerDeps.getVendorEntities,
+    ...(trace ? { trace } : {}),
+    ...(dealPauses ? { dealPauses } : {}),
     ...(executeDeps.dishStore
       ? { dishesOf: (recipe_id: string) => executeDeps.dishStore!.listByRecipe(recipe_id).map((dish) => dishTriggerSettings(dish, groupOverlay)) }
       : {}),
@@ -356,7 +443,10 @@ export const composeEventTriggers = (
     reconcile,
     settleRecovered: (trigger_id, event, run) => dispatcher.settleFire(trigger_id, event, async (trigger) => {
       let run_id: string | undefined;
-      const result = await run({ onRunMinted: (id) => { run_id = id; } });
+      const result = await run({ onRunMinted: (id) => {
+        run_id = id;
+        keepRunStart(executeDeps.runRecordLedger, id, event, trigger_id);
+      } });
       return trigger === null ? undefined : outcomeOf(trigger.recipe_id, result, run_id);
     }),
   };

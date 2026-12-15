@@ -89,6 +89,7 @@ export type RecipeErrorCode =
    *  against a different MCP instance. Re-probe the connection to
    *  refresh the cache, or fix the recipe. */
   | 'MCP_TOOL_NOT_FOUND'
+  | 'MCP_TOOL_CHANGED'
   /** D-232 § 21 — an MCP tool that WAS REACHED and reported a failure: a
    *  JSON-RPC error envelope, or a `tools/call` result carrying `isError: true`.
    *
@@ -161,6 +162,7 @@ export type RecipeErrorCode =
   | 'AI_OUTPUT_INVALID'
   | 'AI_TIMEOUT'
   | 'AI_TOKEN_BUDGET_EXCEEDED'
+  | 'AI_SCHEDULE_CALL_LIMIT_REACHED'
   | 'AI_RESPONSE_PARSE_FAILED'
   | 'AI_RESPONSE_VALIDATION_FAILED'
   // DOM
@@ -393,6 +395,7 @@ export type RecipeErrorCode =
    *  sending — a mailbox may do either, both or neither. */
   | 'MAIL_DRAFT_NOT_CAPABLE'
   | 'MAIL_FOLLOW_UP_CONDITION_STOPPED'
+  | 'MAIL_AUTOMATION_PAUSED'
   /** D-264 — IMAP only. The mailbox published no `\Drafts` special-use folder
    *  and none of the known fallback names exists. Nothing was written. */
   | 'MAIL_DRAFT_FOLDER_NOT_FOUND'
@@ -507,6 +510,14 @@ export type RecipeErrorCode =
   | 'NOT_CONFIGURED'
   /** The server refused the step: this run may not do it. */
   | 'NOT_AUTHORIZED'
+  /** D-410 slice 1c — the call contradicts the record it settles (the wrong payee, more than is due, settled
+   *  already, a condition the record fails), read fresh before any ask. Refused, never asked: it is fixed at the
+   *  record, never at the call. `details.refusal` carries the cause, the record and the fix (`OpTermRefusal`). */
+  | 'REFUSED_BY_RECORD'
+  /** D-410 slice 6 — inside an AI automation, a read outside the automation's reach: an op the owner did not allow, a
+   *  lookup Recued cannot point at the sender, or the sender's own records when their mail did not pass its sender
+   *  check (§6). Refused at the gate, never asked: only the owner widens a reach. */
+  | 'OUTSIDE_AUTOMATION_REACH'
   /** What the step changes was changed by something else first. */
   | 'CONFLICT'
   /** The server hit an error of its own while running the step. */
@@ -573,6 +584,7 @@ export const ERR: Record<RecipeErrorCode, ErrorSeverity> = {
   OAUTH_REVOKED: 'fatal',
   TOKEN_REFRESH_FAILED: 'error',
   MCP_TOOL_NOT_FOUND: 'error',
+  MCP_TOOL_CHANGED: 'error',
   MCP_TOOL_ERROR: 'error',
   MCP_TOOL_NOT_CLASSIFIED: 'error',
   MCP_TRANSPORT_NOT_IMPLEMENTED: 'error',
@@ -594,6 +606,7 @@ export const ERR: Record<RecipeErrorCode, ErrorSeverity> = {
   AI_OUTPUT_INVALID: 'warn',
   AI_TIMEOUT: 'error',
   AI_TOKEN_BUDGET_EXCEEDED: 'error',
+  AI_SCHEDULE_CALL_LIMIT_REACHED: 'error',
   AI_RESPONSE_PARSE_FAILED: 'warn',
   AI_RESPONSE_VALIDATION_FAILED: 'warn',
   DOM_SELECTOR_MISSING: 'warn',
@@ -654,6 +667,7 @@ export const ERR: Record<RecipeErrorCode, ErrorSeverity> = {
   MAIL_DRAFT_NOT_CAPABLE: 'error',
   // A conditional follow-up its condition stopped (a recipient replied): by design, like a guard (26.11.26 cut).
   MAIL_FOLLOW_UP_CONDITION_STOPPED: 'warn',
+  MAIL_AUTOMATION_PAUSED: 'warn',
   MAIL_DRAFT_FOLDER_NOT_FOUND: 'error',
   MAIL_DRAFT_WRITE_FAILED: 'error',
   MAIL_DRAFT_AUTH_FAILED: 'error',
@@ -683,6 +697,8 @@ export const ERR: Record<RecipeErrorCode, ErrorSeverity> = {
   NOT_FOUND: 'error',
   NOT_CONFIGURED: 'error',
   NOT_AUTHORIZED: 'error',
+  REFUSED_BY_RECORD: 'error',
+  OUTSIDE_AUTOMATION_REACH: 'error',
   CONFLICT: 'error',
   SERVER_ERROR: 'error',
   SERVER_LOCKED: 'error',
@@ -760,6 +776,7 @@ export const ERROR_MESSAGES: Record<RecipeErrorCode, string> = {
   OAUTH_REVOKED: 'The OAuth grant was revoked at the provider. Reconnect to restore access.',
   TOKEN_REFRESH_FAILED: 'A token refresh failed. Reconnect the account so the recipe can keep running.',
   MCP_TOOL_NOT_FOUND: 'The recipe asked for an MCP tool the server no longer exposes. Re-probe the connection or fix the recipe.',
+  MCP_TOOL_CHANGED: 'Review the changed tool in Settings → Connections and update this recipe step before running it again.',
   MCP_TOOL_ERROR: 'The other server was reached and reported an error. This is not a connection problem — retrying unchanged will not help.',
   MCP_TOOL_NOT_CLASSIFIED: 'This MCP tool is not enabled and classified for this connection at the dispatched tier. Review it under Settings → Connections → Tools.',
   MCP_TRANSPORT_NOT_IMPLEMENTED: 'This MCP transport is not wired in this runtime version yet. Use the sse transport, or wait for the upgrade.',
@@ -781,6 +798,7 @@ export const ERROR_MESSAGES: Record<RecipeErrorCode, string> = {
   AI_OUTPUT_INVALID: 'The model returned an output Recued could not use. The recipe will retry on the next run.',
   AI_TIMEOUT: 'The model took too long. Try a faster model or simplify the prompt.',
   AI_TOKEN_BUDGET_EXCEEDED: 'The recipe used its token budget for this run. Add a fresh free-pool key or upgrade.',
+  AI_SCHEDULE_CALL_LIMIT_REACHED: 'The schedule reached its daily AI call limit. The allowance resets at midnight UTC.',
   AI_RESPONSE_PARSE_FAILED: 'The model output could not be parsed. The recipe will retry once more.',
   AI_RESPONSE_VALIDATION_FAILED: 'The model output did not match the expected shape. The recipe will retry.',
   DOM_SELECTOR_MISSING: 'A DOM selector for this page was missing. The ingredient author needs to fix the recipe.',
@@ -837,6 +855,7 @@ export const ERROR_MESSAGES: Record<RecipeErrorCode, string> = {
   // D-264 — saved-draft taxonomy.
   MAIL_DRAFT_NOT_CAPABLE: 'This mail account cannot save drafts to your mailbox. Re-enroll it with write access from Settings → Connections, or keep the draft in Recued.',
   MAIL_FOLLOW_UP_CONDITION_STOPPED: 'Skipped because its condition stopped it, for example a recipient replied. No follow-up was sent.',
+  MAIL_AUTOMATION_PAUSED: 'Email skipped because a recipient has automated email paused in Contacts.',
   MAIL_DRAFT_FOLDER_NOT_FOUND: 'Recued could not find a Drafts folder in this mailbox, so nothing was saved there. Your draft is still safe in Recued.',
   MAIL_DRAFT_WRITE_FAILED: 'The mail provider refused to save this draft. Your draft is still safe in Recued.',
   MAIL_DRAFT_AUTH_FAILED: 'The mail account refused the draft save. Reconnect the account from Settings → Connections.',
@@ -863,6 +882,8 @@ export const ERROR_MESSAGES: Record<RecipeErrorCode, string> = {
   NOT_FOUND: 'A step named something that is not there, such as a record, a file or a message. It may have been removed.',
   NOT_CONFIGURED: 'Your server is not set up for something this step needs. The message says what is missing.',
   NOT_AUTHORIZED: 'Your server refused this step: this run is not allowed to do it.',
+  REFUSED_BY_RECORD: 'Refused: this would contradict the record it is for. Fix the record, then try again.',
+  OUTSIDE_AUTOMATION_REACH: 'Refused: this AI automation does not read that. The owner chooses what it may read.',
   CONFLICT: 'Something else changed what this step changes, first. Running it again reads the new state.',
   SERVER_ERROR: 'Your server hit an error running this step. The Logs detail has what it said.',
   SERVER_LOCKED: 'Your server is locked. Unlock it, then run this again.',
@@ -968,6 +989,7 @@ export const ERROR_ATTRIBUTION: Record<RecipeErrorCode, ErrorAttribution> = {
   OAUTH_REVOKED: 'environment',
   TOKEN_REFRESH_FAILED: 'environment',
   MCP_TOOL_NOT_FOUND: 'choice',
+  MCP_TOOL_CHANGED: 'choice',
   MCP_TOOL_ERROR: 'environment',
   MCP_TOOL_NOT_CLASSIFIED: 'owner',
   MCP_TRANSPORT_NOT_IMPLEMENTED: 'choice',
@@ -989,6 +1011,7 @@ export const ERROR_ATTRIBUTION: Record<RecipeErrorCode, ErrorAttribution> = {
   AI_OUTPUT_INVALID: 'environment',
   AI_TIMEOUT: 'environment',
   AI_TOKEN_BUDGET_EXCEEDED: 'environment',
+  AI_SCHEDULE_CALL_LIMIT_REACHED: 'conditional',
   AI_RESPONSE_PARSE_FAILED: 'environment',
   AI_RESPONSE_VALIDATION_FAILED: 'environment',
   DOM_SELECTOR_MISSING: 'choice',
@@ -1043,6 +1066,7 @@ export const ERROR_ATTRIBUTION: Record<RecipeErrorCode, ErrorAttribution> = {
   MAIL_DRAFT_NOT_CAPABLE: 'choice',
   // The recipe decided not to send, and was right to: never a lesson against it.
   MAIL_FOLLOW_UP_CONDITION_STOPPED: 'conditional',
+  MAIL_AUTOMATION_PAUSED: 'conditional',
   MAIL_DRAFT_FOLDER_NOT_FOUND: 'environment',
   MAIL_DRAFT_WRITE_FAILED: 'choice',
   MAIL_DRAFT_AUTH_FAILED: 'environment',
@@ -1072,6 +1096,10 @@ export const ERROR_ATTRIBUTION: Record<RecipeErrorCode, ErrorAttribution> = {
   NOT_FOUND: 'environment',
   NOT_CONFIGURED: 'environment',
   NOT_AUTHORIZED: 'owner',
+  // D-410 slice 1c — a refusal teaches nothing (§3.4, 12): the record decided it, not a choice to learn against.
+  REFUSED_BY_RECORD: 'environment',
+  // D-410 slice 6 — the owner's reach decided it, not a choice to learn against.
+  OUTSIDE_AUTOMATION_REACH: 'environment',
   CONFLICT: 'environment',
   SERVER_ERROR: 'environment',
   SERVER_LOCKED: 'environment',

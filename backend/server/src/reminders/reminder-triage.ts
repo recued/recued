@@ -16,10 +16,12 @@ const actionKey = (a: ReminderTriageAction) => a.kind === 'cancel' ? ['cancel'] 
 
 export const createReminderTriageDispatchers = (deps: ReminderServiceDeps, view: (r: Reminder, now: number) => ReminderView): ReminderTriageDispatchers => {
   const now = deps.now ?? Date.now;
-  const refusal = (r: Reminder | null): string | undefined => !r ? 'This reminder is no longer available.'
+  const refusal = (r: Reminder | null, action: ReminderTriageAction): string | undefined => !r ? 'This reminder is no longer available.'
     : r.clock ? 'This reminder is managed in Yours.'
     : r.state === 'delivered' ? 'This reminder has already rung.'
-    : r.state === 'cancelled' ? 'This reminder was cancelled.' : undefined;
+    : r.state === 'cancelled' ? 'This reminder was cancelled.'
+    : r.event_anchor && action.kind === 'move' ? 'Open this calendar reminder to change its lead time.'
+    : r.task_deadline_lead_minutes && action.kind === 'move' ? 'Open this deadline reminder to change its lead time.' : undefined;
   const review = (r: Reminder, action: ReminderTriageAction, current: number) => {
     if (action.kind === 'cancel') return { review_token: hash([reminderRevision(r), actionKey(action)]), message: 'Cancel this reminder. It will not ring.' };
     const zone = deps.timeZone(), policy = deps.quietHours();
@@ -39,7 +41,7 @@ export const createReminderTriageDispatchers = (deps: ReminderServiceDeps, view:
       if (input.action.kind === 'move' && (input.action.at <= now() || input.action.time_zone !== deps.timeZone()))
         throw new ReminderInputError('Choose a future time in the current server time zone. Refresh Reminders if the time zone changed.');
       return { action: input.action, items: input.reminder_ids.map(reminder_id => {
-        const reminder = deps.store.get(reminder_id), message = refusal(reminder);
+        const reminder = deps.store.get(reminder_id), message = refusal(reminder, input.action);
         return { reminder_id, ...(reminder ? { reminder: view(reminder, now()) } : {}),
           ...(message ? { message } : review(reminder!, input.action, now())) };
       }) };
@@ -47,7 +49,7 @@ export const createReminderTriageDispatchers = (deps: ReminderServiceDeps, view:
     reminderTriageApply: async input => ({ items: input.items.map(item => {
       try {
         const current = now(), r = deps.store.get(item.reminder_id);
-        const eligible = !refusal(r) && (input.action.kind === 'cancel'
+        const eligible = !refusal(r, input.action) && (input.action.kind === 'cancel'
           || input.action.at > current && input.action.time_zone === deps.timeZone());
         const checked = eligible ? review(r!, input.action, current) : undefined;
         const out = deps.store.applyReviewed({ request_id: input.request_id, reminder_id: item.reminder_id,
@@ -61,7 +63,7 @@ export const createReminderTriageDispatchers = (deps: ReminderServiceDeps, view:
           ...(out.replayed ? { replayed: true as const } : {}),
           message: out.applied ? (out.replayed ? 'Confirmed the earlier change. ' : '')
             + (input.action.kind === 'cancel' ? 'Cancelled: it will not ring.' : 'Moved to the reviewed time.')
-            : refusal(out.reminder) ?? 'The reminder, chosen time, or quiet hours changed since review. Review it again before applying.',
+            : refusal(out.reminder, input.action) ?? 'The reminder, chosen time, or quiet hours changed since review. Review it again before applying.',
         };
       } catch {
         return { reminder_id: item.reminder_id, status: 'failed' as const, message: 'This reminder could not be changed. Retry this item to confirm the result.' };

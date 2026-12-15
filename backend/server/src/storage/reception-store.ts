@@ -45,6 +45,7 @@ import {
   RECEPTION_TABLES,
   type ReceptionTableName,
 } from '@recued/contracts';
+import { ensureRecipientVerificationSchema } from '../reception-recipient-verification.js';
 
 import { ensureReceptionLookupRecipePairSchema } from './reception-lookup-recipe-pair-store.js';
 
@@ -116,6 +117,117 @@ export const ensureReceptionSchema = (db: Database.Database): void => {
     CREATE INDEX IF NOT EXISTS idx_access_accessed_at
       ON public_endpoint_access_log (accessed_at);
   `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS reception_file_download_link (
+      link_id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL UNIQUE,
+      input_hash TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      version_key TEXT NOT NULL,
+      blob_hash TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      version_saved_at INTEGER NOT NULL,
+      completed_count INTEGER NOT NULL DEFAULT 0,
+      last_completed_at INTEGER,
+      bearer_hmac BLOB NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      recipient_sealed TEXT,
+      recipient_verified_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_file_download_links_active
+      ON reception_file_download_link(record_id, expires_at) WHERE revoked_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_file_download_links_active_expiry
+      ON reception_file_download_link(expires_at, link_id) WHERE revoked_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS reception_calendar_busy_link (
+      link_id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL UNIQUE,
+      input_hash TEXT NOT NULL,
+      sources_json TEXT NOT NULL,
+      timezone TEXT NOT NULL,
+      bearer_hmac BLOB NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      revoked_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_calendar_busy_links_active
+      ON reception_calendar_busy_link(expires_at, link_id) WHERE revoked_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS reception_file_download_set (
+      link_id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL UNIQUE,
+      input_hash TEXT NOT NULL,
+      bearer_hmac BLOB NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      revoked_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_file_download_sets_active_expiry
+      ON reception_file_download_set(expires_at, link_id) WHERE revoked_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS reception_note_share (
+      link_id TEXT PRIMARY KEY REFERENCES reception_file_download_set(link_id) ON DELETE CASCADE,
+      note_id TEXT NOT NULL,
+      note_created_at INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_reception_note_share_note
+      ON reception_note_share(note_id, note_created_at);
+
+    CREATE TABLE IF NOT EXISTS reception_file_download_set_member (
+      link_id TEXT NOT NULL REFERENCES reception_file_download_set(link_id) ON DELETE CASCADE,
+      file_index INTEGER NOT NULL,
+      record_id TEXT NOT NULL,
+      version_key TEXT NOT NULL,
+      blob_hash TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      version_saved_at INTEGER NOT NULL,
+      revision TEXT NOT NULL DEFAULT '',
+      revision_at INTEGER,
+      PRIMARY KEY (link_id, file_index)
+    );
+    CREATE INDEX IF NOT EXISTS idx_file_download_set_member_version
+      ON reception_file_download_set_member(record_id, version_key);
+
+    CREATE TABLE IF NOT EXISTS reception_file_download_set_activity (
+      link_id TEXT NOT NULL,
+      file_index INTEGER NOT NULL,
+      version_key TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      version_saved_at INTEGER NOT NULL,
+      completed_count INTEGER NOT NULL,
+      last_completed_at INTEGER NOT NULL,
+      PRIMARY KEY (link_id, file_index, version_key),
+      FOREIGN KEY (link_id, file_index) REFERENCES reception_file_download_set_member(link_id, file_index) ON DELETE CASCADE
+    );
+  `);
+  ensureRecipientVerificationSchema(db, 'file-download');
+
+  const linkColumns = db.prepare('PRAGMA table_info(reception_file_download_link)').all() as { name: string }[];
+  if (!linkColumns.some(column => column.name === 'completed_count')) {
+    db.exec('ALTER TABLE reception_file_download_link ADD COLUMN completed_count INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!linkColumns.some(column => column.name === 'last_completed_at')) {
+    db.exec('ALTER TABLE reception_file_download_link ADD COLUMN last_completed_at INTEGER');
+  }
+  if (!linkColumns.some(column => column.name === 'recipient_sealed')) {
+    db.exec('ALTER TABLE reception_file_download_link ADD COLUMN recipient_sealed TEXT');
+  }
+  if (!linkColumns.some(column => column.name === 'recipient_verified_at')) {
+    db.exec('ALTER TABLE reception_file_download_link ADD COLUMN recipient_verified_at INTEGER');
+  }
+  const memberColumns = db.prepare('PRAGMA table_info(reception_file_download_set_member)').all() as { name: string }[];
+  // Download URLs issued before this field identify the original member revision.
+  if (!memberColumns.some(column => column.name === 'revision')) {
+    db.exec("ALTER TABLE reception_file_download_set_member ADD COLUMN revision TEXT NOT NULL DEFAULT ''");
+  }
+  if (!memberColumns.some(column => column.name === 'revision_at')) {
+    db.exec('ALTER TABLE reception_file_download_set_member ADD COLUMN revision_at INTEGER');
+  }
 
   // D-210 A.8 slice 4c — `reception_booking_request` (D-149 § A.5.2) is DROPPED.
   // A booking is a `reception_form_submission` row whose clear slot makes it a
@@ -376,7 +488,63 @@ export const ensureReceptionSchema = (db: Database.Database): void => {
     CREATE INDEX IF NOT EXISTS idx_drop_blob_pending
       ON reception_drop_blob_metadata (processing_outcome)
       WHERE processing_outcome = 'pending';
+
+    CREATE TABLE IF NOT EXISTS reception_document_requests (
+      endpoint_id TEXT PRIMARY KEY REFERENCES public_endpoint_registry(endpoint_id) ON DELETE CASCADE,
+      document_id TEXT NOT NULL,
+      document_incarnation TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      request_incarnation TEXT NOT NULL,
+      declined_at INTEGER,
+      checklist_endpoint_id TEXT,
+      replaces_revision INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_document_request_item
+      ON reception_document_requests(document_id, document_incarnation);
+
+    CREATE TABLE IF NOT EXISTS reception_document_validity (
+      document_incarnation TEXT PRIMARY KEY,
+      document_id TEXT NOT NULL,
+      request_incarnation TEXT NOT NULL,
+      file_id TEXT NOT NULL,
+      received_at TEXT NOT NULL,
+      valid_through TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_document_valid_through
+      ON reception_document_validity(valid_through, document_incarnation);
+
+    CREATE TABLE IF NOT EXISTS reception_document_checklists (
+      endpoint_id TEXT PRIMARY KEY REFERENCES public_endpoint_registry(endpoint_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
+      request_incarnation TEXT NOT NULL,
+      items_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_document_checklist_request
+      ON reception_document_checklists(request_id, request_incarnation);
+
+    CREATE TABLE IF NOT EXISTS reception_file_version_requests (
+      endpoint_id TEXT PRIMARY KEY REFERENCES public_endpoint_registry(endpoint_id) ON DELETE CASCADE,
+      record_id TEXT NOT NULL,
+      received_at INTEGER NOT NULL,
+      base_filename TEXT NOT NULL,
+      base_saved_at INTEGER NOT NULL,
+      base_version_key TEXT NOT NULL,
+      base_revision TEXT NOT NULL,
+      decision TEXT CHECK(decision IN ('accepted', 'declined')),
+      accepted_file_id TEXT,
+      accepted_selection_revision TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_file_version_request_target
+      ON reception_file_version_requests(record_id, received_at);
   `);
+  db.transaction(() => {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('reception_document_requests') WHERE name='checklist_endpoint_id'").get()) {
+      db.exec('ALTER TABLE reception_document_requests ADD COLUMN checklist_endpoint_id TEXT');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('reception_document_requests') WHERE name='replaces_revision'").get()) {
+      db.exec('ALTER TABLE reception_document_requests ADD COLUMN replaces_revision INTEGER');
+    }
+  }).immediate();
 
   // D-172 resumable uploads — the in-flight chunked-upload session table moved
   // OUT of the Reception schema into the SHARED `upload_session` store

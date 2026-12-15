@@ -37,6 +37,7 @@ let deferredMethod: string | undefined;
 let deferredKey: string | undefined;
 const deferredReads = new Map<string,() => void>();
 let savedInput: QuoteSignoffPrepareInput | QuoteSignoffAdditionPrepareInput | undefined;
+let savedBillingText = '';
 let completionExpiry = 7;
 let addition: QuoteSignoffSummary | undefined;
 const completions: QuoteCompletionSummary[] = [];
@@ -74,7 +75,7 @@ const conn = (async (method: string, payload?: unknown) => {
   if (method === 'reception.signoff.resume') {
     const saved = (payload as {signoff_id: string}).signoff_id === addition?.signoff_id ? addition! : signoff;
     return {signoff: structuredClone(saved),display_name: savedInput?.display_name ?? 'Studio',expiry_days: savedInput?.expiry_days ?? 7,
-      ...(saved.addition ? {parent: structuredClone(signoff)} : {}),preview_hash: 'e'.repeat(64),customer_preview: `Saved preview for Morgan\n\n${saved.scope}`,...previewClock()};
+      ...(saved.addition ? {parent: structuredClone(signoff)} : {}),preview_hash: 'e'.repeat(64),customer_preview: `Saved preview for Morgan\n${saved.billing_schedule ? savedBillingText : ''}\n${saved.scope}`,...previewClock()};
   }
   if (method === 'reception.signoff.quotes') {
     if (quoteRoster === 'error') throw new Error('Fixture quote roster unavailable.');
@@ -92,8 +93,23 @@ const conn = (async (method: string, payload?: unknown) => {
   if (method === 'reception.signoff.prepare') {
     const input = payload as QuoteSignoffPrepareInput; const createdAt = serverNow(); savedInput = structuredClone(input);
     Object.assign(signoff, { state: 'draft', scope: input.scope, task_title: input.task_title, invoice_ref: input.invoice_ref, created_at:createdAt, expires_at:createdAt+(input.expiry_days ?? 7)*86_400_000 }); listed = true;
+    if (input.billing) {
+      const deposit = Number(input.billing.deposit_amount);
+      const depositVat = Number(input.billing.deposit_vat_amount ?? '0');
+      const amount = 120 - deposit;
+      const vat = Number(input.vat_amount ?? '0') - depositVat;
+      signoff.billing_schedule = {
+        deposit: { invoice_ref: input.invoice_ref, amount: deposit.toFixed(4), net: (deposit - depositVat).toFixed(4), vat_amount: depositVat.toFixed(4) },
+        balance: { invoice_ref: input.billing.balance_invoice_ref, amount: amount.toFixed(4), net: (amount - vat).toFixed(4),
+          vat_amount: vat.toFixed(4), due_days: input.billing.balance_due_days ?? 30 },
+      };
+      savedBillingText = `Deposit: ${deposit.toFixed(4)} GBP\nBalance: ${amount.toFixed(4)} GBP after completion\n`;
+    } else {
+      delete signoff.billing_schedule;
+      savedBillingText = '';
+    }
     return { signoff: structuredClone(signoff), preview_hash: 'b'.repeat(64),...previewClock(),
-      customer_preview: `Quote Q-1 — Morgan\nRevision 3\n120.0000 GBP total\n\n${input.scope}` };
+      customer_preview: `Quote Q-1 — Morgan\nRevision 3\n120.0000 GBP total\n${savedBillingText}\n${input.scope}` };
   }
   if (method === 'reception.signoff.prepare_addition') {
     const input = payload as QuoteSignoffAdditionPrepareInput; const createdAt = serverNow(); savedInput = structuredClone(input);

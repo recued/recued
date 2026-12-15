@@ -96,8 +96,8 @@ export const renderSavedFileSearch = (state: SavedFileState, input: string, acti
     <button type="button" class="data-button" ${action}="file-saved-check"${state.loading ? ' aria-disabled="true" aria-busy="true"' : ''}>${state.loading ? 'Checking…' : 'Check again'}</button></p>`;
   const scope = `${state.archived ? 'archived saved file' : 'saved file'}${state.files.length === 1 ? '' : 's'}`;
   return `<div class="data-file-search" data-saved-file-search>
-    <label>Search file names <input class="data-input" type="search" maxlength="200"
-      aria-label="Search saved files" ${action}="file-saved-query" value="${e(input)}"${locked ? ' disabled' : ''} /></label>
+    <input class="data-input" type="search" maxlength="200" placeholder="Search file names"
+      aria-label="Search saved files" ${action}="file-saved-query" value="${e(input)}"${locked ? ' disabled' : ''} />
     <button type="button" class="data-button" ${action}="file-saved-search"${locked ? ' disabled' : ''}>Search files</button>
     <p role="status" data-saved-file-status>${state.pages > 0
       ? `${state.files.length} ${scope} shown${state.query ? ` for “${e(state.query)}”` : ''}.${state.loading ? ' Loading…' : ''}`

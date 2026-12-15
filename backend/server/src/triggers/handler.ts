@@ -107,8 +107,9 @@ const requirePatternValid = (pattern: string): void => {
  *  declared trigger is, so Automation's and Kitchen's "A mail fact" row make
  *  the row the reconciler would, strict filters included. It must compile to
  *  ONE subscription: a CRM alias fans out per vendor, which only a recipe's
- *  reconcile can keep in step. `null` when no `on` was given. */
-const compileShorthand = (args: {
+ *  reconcile can keep in step. `null` when no `on` was given. D-410 ruling 17 — the preview of a change compiles a
+ *  rule's `on` as the change would (`ai-automation/record-starts-preview.ts`). */
+export const compileShorthand = (args: {
   on?: unknown;
   fields?: unknown;
   where?: unknown;

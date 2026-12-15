@@ -18,6 +18,8 @@ describe('ACTIVITY_LABELS', () => {
       'vault_clear',
       'approval_allow',
       'approval_deny',
+      // D-410 slice 10, part 3 — a held batch answered Hold.
+      'approval_hold',
       'schedule_create',
       'schedule_update',
       'schedule_delete',

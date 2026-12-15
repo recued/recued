@@ -17,6 +17,7 @@ import { runSearchHref } from './logs/run-search.js';
 import { readRunSearchReview } from './logs/run-search-review.js';
 import { decisionSearchHref, readDecisionSearchKey } from './approvals/decision-search-record.js';
 import type { PendingDecisionSearchCallers } from './approvals/pending-decision-search.js';
+import type { PersonWaitsCallers } from './approvals/person-waits-section.js';
 import { SEARCH_OPEN_RECOVERY_DRAFT } from './data/recovery-draft-search.js';
 import { promptScheduleHref, promptScheduleIdentity, type PromptSelection } from './automation/prompt-search.js';
 import type { PromptListMemory } from './automation/bootstrap-automation-route.js';
@@ -26,6 +27,7 @@ import { mountKitchenWorkItemRoute } from './kitchen/work-item-route.js';
 import { mountKitchenHomeRoute } from './kitchen/kitchen-home-route.js';
 import { bootstrapRecipeEditorRoute as bootstrapImportedRecipeEditor } from './kitchen/recipe-editor/recipe-editor-route.js';
 import { parseRecordsRecordAddress } from './data/records-navigation.js';
+import type { RecordsRecipeBatchCallers } from './data/records-recipe-batch.js';
 import { createManagedOAuthCaller } from './settings/managed-oauth-panel.js';
 import { createConnectionReplacementCaller } from './connections/connection-replacement-caller.js';
 import { createAccountSetupContinuity } from './connections/account-setup-continuity.js';
@@ -185,6 +187,8 @@ import { createPackUpdateCaller } from './settings/pack-update-caller.js';
 import { createPackRemovalCaller } from './settings/pack-removal-caller.js';
 import { createPackRepairCaller } from './settings/pack-repair-caller.js';
 import type {
+  AiAutomationLearnedEndRequest,
+  AiAutomationLearnedRequest,
   InstancePrefs,
   Conn,
   DiagnosticResponse,
@@ -331,13 +335,16 @@ import {
   bootstrapReceptionRoute,
   type BootstrapReceptionRouteOptions,
 } from './reception/bootstrap.js';
-import { parseReceptionAddress } from './reception/navigation.js';
+import { parseReceptionAddress, receptionPollAddress } from './reception/navigation.js';
+import { calendarEventContextHref } from './calendar/event-context.js';
+import type { AvailabilityPollRescheduleSeed } from './reception/availability-poll-panel.js';
 import { createArchiveDownload } from './settings/archive-download.js';
 import { connectArchiveDownloadSocket } from './settings/archive-download-connection.js';
 import { createArchiveUpload } from './settings/archive-upload.js';
 import { createArchiveRebindStash } from './settings/archive-rebind-stash.js';
 import { prepareBrowserArchiveImportReceipt } from './settings/archive-import-receipt.js';
 import type { RemoteBackupsPorts } from './settings/remote-backups-panel.js';
+import type { ArchiveNoteRecoveryPorts } from './settings/archive-note-recovery-panel.js';
 import {
   bootstrapSettingsRoute,
   type SettingsRoute,
@@ -372,6 +379,8 @@ import { bootstrapMailRoute } from './mail/bootstrap-mail-route.js';
 import { createMailRecoveryStore, type MailRecoveryStorage } from './mail/compose-recovery.js';
 import { createNoteRecoveryStore, type NoteRecoveryStorage } from './data/note-draft-recovery.js';
 import { createWorkRecoveryStore, type WorkRecoveryStorage } from './data/work-draft-recovery.js';
+import type { QuickTaskSaveCallers } from './compose/quick-task-save.js';
+import { createQuickTaskRecovery } from './data/quick-task-recovery.js';
 import { createCalendarRecoveryStore, type CalendarRecoveryStorage } from './data/calendar-draft-recovery.js';
 import { createReminderRecoveryStore, type ReminderRecoveryStorage } from './reminders/reminder-draft-recovery.js';
 import { createPromptRecoveryStore, type PromptDraftEntry, type PromptRecoveryStorage } from './automation/prompt-draft-recovery.js';
@@ -386,13 +395,10 @@ import { readExactRecordLink } from './data/exact-record-link.js';
 import { replyDraftQuestion } from './chat/mail-reply-draft.js';
 import { openRecordChat } from './chat/record-chat-open.js';
 import { calendarEventChatRecord } from './chat/record-chat-continues.js';
-import { MAIL_WORK_REVIEW_TIMEOUT_MS } from '@recued/contracts';
+import { MAIL_WORK_REVIEW_TIMEOUT_MS, WORKFLOW_QUIET_SETTING } from '@recued/contracts';
 import { bootstrapPreapprovalRoute, preapprovalHref, removePreapproval } from './approvals/preapproval-route.js';
 import { bootstrapLocalChangesRoute } from './approvals/local-change-sets-route.js';
-import {
-  listComposeFiles,
-  openFilePickPanel,
-} from './mail/file-pick-panel.js';
+import { createMailComposeFileDeps } from './mail/file-pick-panel.js';
 import {
   createPendingChatPlansStore,
   type PendingChatPlansStore,
@@ -437,16 +443,26 @@ import {
 } from './packs/bootstrap-packs-route.js';
 import type { PackConnectionsCallers } from './settings/pack-connections-controls.js';
 import type { PackProgramsCallers } from './settings/pack-programs-controls.js';
-import { parsePacksAddress } from './packs/pack-app-navigation.js';
+import { packAppViewAddress, parsePacksAddress } from './packs/pack-app-navigation.js';
+import { openInvoiceHoursReview } from './packs/invoice-hours-review.js';
+import { openMonthlyRetainers, type MonthlyRetainerCallers } from './packs/monthly-retainers.js';
 import type {
   OwnerOperationDeleteCaller,
   OwnerOperationInventoryCaller,
   OwnerOperationListCaller,
+  OwnerOperationProofsCaller,
+  OwnerOperationProveCaller,
   OwnerOperationUpsertCaller,
 } from './settings/owner-operation-controls.js';
+import type { OwnerChecksRpc } from './settings/owner-check-controls.js';
+import type { OwnerSettingsCountCaller } from './packs/owner-settings-line.js';
+// D-410 slice 10 — what a digest counted of an automation's log, which its link opens the log at.
+import type { AiAutomationLogCounted } from '@recued/contracts';
 import {
   bootstrapRecipesRoute,
   type RecipeExecuteCaller,
+  type RecipeRunReviewSnapshot,
+  type RecipesRoute,
   type RecipesListCaller,
   type RecipesPiiCaller,
   type RecipesRunnabilityCaller,
@@ -466,7 +482,7 @@ import { mainDishSettings } from './recipes/main-dish-settings.js';
 import { openDishForm } from './recipes/dish-form.js';
 import type { PackInstalledListCaller, RosterPack } from './discover/pack-discovery.js';
 import { mountDiscoverySurface } from './discover/discovery-surface.js';
-import { mountRecipeDiscovery } from './discover/recipe-discovery.js';
+import { mountRecipeDiscovery, type RecipeDiscoveryBrowseState } from './discover/recipe-discovery.js';
 import {
   fetchPackCatalog,
   fetchPackSearch,
@@ -550,6 +566,23 @@ import type { ReminderCallers } from './data/reminders-surface.js';
 import { createMailTemplateVariableCallers } from './data/mail-template-choices.js';
 import { createMailboxVariableCallers } from './recipes/mailbox-choices.js';
 import { bootstrapSavedDataRoute } from './data/saved-data-route.js';
+import { createSavedViewDirectoryNavigation } from './data/saved-view-directory.js';
+import { ALL_INBOXES_HREF } from './data/mail-all-inboxes.js';
+import { browserPushSupported, createBrowserPushDevice } from './runtime/browser-reminder-device.js';
+import { browserPushFallbackHash, browserPushTarget, isBrowserPushLaunch, type BrowserPushClick } from './runtime/browser-reminder-routing.js';
+import { createProjectCopyDestinationClient, matchesProjectCopyDestination, type ProjectCopyDestination } from './data/project-copy-destination.js';
+import { createSharedFileStore, parseSharedFileLaunch } from './files/shared-file-draft.js';
+import { parseBridgeNoteClipHash, parseBrowserApprovalLink, type BrowserPushKind } from '@recued/contracts';
+import { createSharedFileActions } from './files/save-shared-file.js';
+import { createSharedNoteStore, parseSharedNoteLaunch } from './data/shared-note-draft.js';
+import { createSharedNoteActions } from './data/save-shared-note.js';
+import { createOfflineCalendarStore } from './data/offline-calendar-store.js';
+import { mountOfflineCalendar } from './data/offline-calendar-view.js';
+import { openOfflineCalendarSave } from './data/offline-calendar-save.js';
+import { OFFLINE_CALENDAR_SEGMENT, OFFLINE_FILES_SEGMENT, offlineCalendarHref, offlineFilesHref } from './data/offline-copy-view.js';
+import { openOfflineFileSave, type OfflineFileSaveOptions } from './data/offline-file-save.js';
+import { createOfflineFileStore } from './data/offline-file-store.js';
+import { mountOfflineFiles } from './data/offline-files-view.js';
 import {
   bootstrapLogsRoute,
   type RunsActiveCaller,
@@ -566,6 +599,10 @@ import { bootstrapStatsRoute } from './stats/bootstrap-stats-route.js';
 import { bootstrapSetupRoute } from './setup/bootstrap-setup-route.js';
 import { FOCUS_BLOCK_RECIPE_ID } from '@recued/contracts';
 import { isAnyAiSourceConfigured } from './settings/llm-availability.js';
+import { buildChatModelSourceOptions } from './chat/model-routing.js';
+// D-410 slice 4a — where an AI automation's AI may run.
+import { aiAutomationModelChoices, type AiAutomationModelChoice } from './automation/ai-automation-line.js';
+import { aiAutomationUsesModel, recipeAiAutomationWorks } from '@recued/contracts';
 import { hasAnyRecipe } from './shell/paged-lists.js';
 import {
   bootstrapAutomationRoute,
@@ -597,6 +634,8 @@ import {
   type ChatRouteConn,
 } from './chat/bootstrap-chat-route.js';
 import type { SituationCloseDaySettings, SituationStreamKind, SituationStreamSettings } from '@recued/contracts';
+// D-410 slice 10, part 4 — a message an AI automation's Notify first cells wait for, turned on from its settings.
+import type { AiAutomationDayMessageTiming } from '@recued/contracts';
 import { streamChannelsOf } from './today/stream-panel.js';
 import { noticeReplyDraft } from './chat/quoted-replies.js';
 import { requestRecipeOpenHash } from './chat/request-recipe.js';
@@ -658,13 +697,18 @@ import {
   parseChatAnswerAddress,
   serializeChatAnswerAddress,
   parseChatPlanAddress,
+  serializeChatPlanAddress,
   parseChatSessionAddress,
   serializeChatSessionAddress,
   parseChatCarryOnAddress,
+  parseChatCasesAddress,
+  // D-410 slice 10 — an automation's log, showing what a digest counted of it.
+  parseAiAutomationLogCounted,
   parseDataEntityVerificationAddress,
   parseFileSourceSlug,
   parseMailSourceSlug,
   parseLogsRunAddress,
+  serializeLogsRunAddress,
   parseRouteFromHash,
   parseShellRoute,
   parseSourceRecordAddress,
@@ -727,6 +771,7 @@ import {
   withWebhookDoorNotices,
   type WebhookDoorToast,
 } from './webhook-door-notices.js';
+import { withRecordStartsWarning } from './automation/record-starts-warning.js';
 import {
   ACTION_RECEIPT_DELIVERY_STORAGE_KEY,
   followActionReceipts,
@@ -751,10 +796,14 @@ import {
   type ApprovalAttentionPopoverMount,
 } from './attention/approval-attention-popover.js';
 import { bootstrapTodayRoute } from './today/bootstrap-today-route.js';
+import { mountNoteProcedure, noteProcedureHref, parseNoteProcedureAddress, type NoteProcedureCallers } from './data/note-procedure-route.js';
 import type { CustomerDecisionWatchCallers } from './data/customer-decision-watch.js';
+import type { TaskTimeCallers } from './data/task-time.js';
 import { createTodayReminderNavigation } from './today/reminder-navigation.js';
+import { createTodayRecordNavigation } from './today/record-navigation.js';
 import { createTaskBlockerNavigation } from './data/task-blocker-navigation.js';
 import { bootstrapYoursRoute } from './yours/bootstrap-yours-route.js';
+import { assetInventorySegment, mountAssetInventoryRoute } from './yours/asset-inventory-route.js';
 import {
   createBrowserInactiveProfileRecoveryDiscovery,
   createInactiveProfileRecoveryReviewContinuity,
@@ -823,6 +872,7 @@ import type {
   WebhooksTestDeliveryCaller,
   WebhooksRetentionPruneCaller,
   WebhooksDeliveryKeepCaller,
+  WebhooksDeliveryExpectationSetCaller,
   WebhooksDeadLetterListCaller,
   WebhooksDeadLetterRequeueCaller,
   WebhooksDeadLetterResolveCaller,
@@ -844,6 +894,7 @@ import type {
   ConnectionsProbeCaller,
   ConnectionsMcpPackPreviewCaller,
   ConnectionsMcpPackCommitCaller,
+  ConnectionsMcpPackStatusCaller,
   ConnectionsGetMatchPatternsCaller,
   ConnectionsSetMatchPatternsCaller,
   ConnectionsEngagementHealthCaller,
@@ -2455,6 +2506,7 @@ export interface BootstrapWebclientOptions {
    *  `WebclientProfileAwareStore`. Absent ⇒ no explicit profile restore and no
    *  switcher, which is the compatibility reading for a caller with no roster. */
   profileStore?: WebclientProfileStore;
+  browserPushClick?: BrowserPushClick;
   /** Bearer wrap/unwrap store — `crypto.subtle` AES-GCM backed in
    *  production; deterministic fake in tests. */
   tokenStore: WebclientTokenStore;
@@ -3437,6 +3489,7 @@ export const bootstrapWebclient = async (
   );
   let serverSwitchArrivalReceiptCopy: string | undefined;
   let serverSwitchArrivalProfileLabel: string | undefined;
+  let arrivedProjectId: string | undefined;
   if (
     serverSwitchArrival !== null
     && bootProfileId !== null
@@ -3453,6 +3506,9 @@ export const bootstrapWebclient = async (
           : bootProfileLabel;
         serverSwitchArrivalReceiptCopy =
           `Now using ${serverSwitchArrivalProfileLabel}.`;
+        if (serverSwitchArrival.projectCopy && matchesProjectCopyDestination(arrivedProfile, {
+          id: bootProfileId, label: serverSwitchArrivalProfileLabel, pairing: serverSwitchArrival.projectCopy.pairing,
+        })) arrivedProjectId = serverSwitchArrival.projectCopy.projectId;
       }
     } catch {
       // The target id was verified, but identity copy without the local roster
@@ -3576,11 +3632,14 @@ export const bootstrapWebclient = async (
   });
   // D-209 — every rpc that can move a recipe's webhook door announces it,
   // whichever screen called it (`webhook-door-notices.ts`). The toast stack
-  // mounts further down; it is read when a result arrives.
-  const rpcConn: WebclientRpcConn<ServerRpcRegistry> = withWebhookDoorNotices(
+  // mounts further down; it is read when a result arrives. D-410 ruling 17 —
+  // and a change that would let an AI automation's records start one of the
+  // owner's recipes names them first, whichever screen made it, with Continue
+  // or Cancel (`automation/record-starts-warning.ts`).
+  const rpcConn: WebclientRpcConn<ServerRpcRegistry> = withRecordStartsWarning(withWebhookDoorNotices(
     createWebclientRpcConn({ ws, connectionStatus, ...(options.rpcMaxInFlight !== undefined ? { max_in_flight: options.rpcMaxInFlight } : {}), nonReplayMethods: new Set(['server.archive.import', 'server.archive.export', 'server.archive.unattended.save', 'server.archive.drill.start', 'server.archive.drill.cancel', 'server.archive.drill.cleanup', 'server.archive.health.save', 'server.archive.integrity.save', 'server.archive.watchdog.save', 'server.archive.watchdog.drill.start', 'server.archive.watchdog.drill.update']) }),
     (toast) => presentWebhookDoor(toast),
-  );
+  ), () => options.document ?? (globalThis as { document?: Document }).document);
   // A self-`pair.revoke` intentionally closes this session. Keep that known
   // retirement out of the generic rejected-credential recovery funnel: the
   // Account action owns revoke → durable local removal → reload. If the
@@ -3670,6 +3729,39 @@ export const bootstrapWebclient = async (
       'bootstrapWebclient: no document available — pass `options.document` for non-browser environments',
     );
   }
+  const offlineBrowser = doc.defaultView;
+  const offlineScope = JSON.stringify([
+    bootProfileId ?? pair.serverUrl, pair.serverPublicKey, searchPair?.instance_id ?? null,
+    searchPair?.paired_at ?? pair.token.token_id,
+  ]);
+  let offlineApp: URL | undefined;
+  try {
+    offlineApp = offlineBrowser?.indexedDB && offlineBrowser.navigator?.serviceWorker
+      && offlineBrowser.crypto?.subtle && /^https?:$/.test(offlineBrowser.location.protocol)
+      ? new URL('./', offlineBrowser.location.href) : undefined;
+  } catch {
+    // Optional browser APIs can throw from property getters. A restricted
+    // browser starts without offline copies instead of stopping startup.
+  }
+  const offlineCalendar = offlineApp && offlineBrowser
+    ? createOfflineCalendarStore(offlineBrowser.indexedDB, offlineApp, offlineScope) : undefined;
+  const offlineFiles = offlineApp && offlineBrowser
+    ? createOfflineFileStore(offlineBrowser.indexedDB, offlineApp, offlineScope) : undefined;
+  const verifyOfflinePair = async (): Promise<void> => {
+    const [url, key, metadata, token] = await Promise.all([
+      localStore.get('server_url'), localStore.get('server_public_key'), localStore.get('pair_metadata'), localStore.get('webclient_token'),
+    ]);
+    if (!url || !token || !key || JSON.stringify([
+      bootProfileId ?? url, key, metadata?.instance_id ?? null, metadata?.paired_at ?? token.token_id,
+    ]) !== offlineScope) throw new Error('The saved server access changed. Reopen this workspace.');
+  };
+  const offlineFileSave: OfflineFileSaveOptions | undefined = offlineFiles ? {
+    document: doc, store: offlineFiles, verifyPair: verifyOfflinePair,
+    callers: {
+      preview: (args, signal) => rpcConn.call('data.file.attachments.preview', args, { signal, replay: false }),
+      read: (args, signal) => rpcConn.call('data.file.read', args, { signal, replay: false }),
+    },
+  } : undefined;
 
   // 3.9. Route-independent status toasts. `notification.notify` frames render
   //      directly; gated-action changes are invalidations that first read the
@@ -3793,13 +3885,15 @@ export const bootstrapWebclient = async (
     beginWizardWork: () => switchWorkTracker.begin({ label: 'Setting up Reception', returnHref: '#reception/endpoints/setup' }),
     call: new Proxy(rpcConn.call, {
       apply: (call, receiver, args) => {
-        const invoke = (): Promise<unknown> => Reflect.apply(call, receiver, args);
+        const invoke = () => Reflect.apply(call as (...values: unknown[]) => Promise<unknown>, receiver, args);
         // Reads can run during boot. These UI writes begin after the app work
         // tracker is installed; the proxy preserves all Conn overloads/options.
         return args[0] === 'reception.abuse_inbox.ban_ip' || args[0] === 'reception.abuse_inbox.unban_ip'
           || args[0] === 'reception.endpoint.enable' || args[0] === 'reception.endpoint.disable'
           || args[0] === 'reception.endpoint.extend' || args[0] === 'reception.endpoint.revoke'
           || args[0] === 'reception.endpoint.rotate_token' || args[0] === 'reception.emergency_disable_all'
+          || args[0] === 'reception.booking_waitlist.set_enabled' || args[0] === 'reception.booking_waitlist.offer'
+          || args[0] === 'reception.booking_cover.apply'
           || args[0] === 'reception.endpoint.create' || args[0] === 'reception.page.upsert'
           ? switchWorkTracker.track(invoke)()
           : invoke();
@@ -3821,6 +3915,38 @@ export const bootstrapWebclient = async (
 
   // 5. Route discriminator — read once + subscribe to hashchange.
   const hashSource = options.hashSource ?? resolveDefaultHashSource();
+  if (offlineFiles && offlineCalendar && options.hashSource === undefined
+    && offlineBrowser?.navigator.onLine === false && offlineBrowser.location.hash === '') {
+    try {
+      await verifyOfflinePair();
+      const [files, events] = await Promise.allSettled([offlineFiles.hasCopies(), offlineCalendar.hasCopies()]);
+      const href = files.status === 'fulfilled' && files.value ? offlineFilesHref()
+        : events.status === 'fulfilled' && events.value ? offlineCalendarHref() : undefined;
+      if (href !== undefined && offlineBrowser.location.hash === '') {
+        offlineBrowser.history.replaceState(offlineBrowser.history.state, '', href);
+      }
+    } catch { /* The normal shell remains available when offline storage cannot be opened. */ }
+  }
+  const pushClick = options.browserPushClick;
+  if (pushClick && hashSource?.getHash() === pushClick.launchHash) {
+    let hash = browserPushFallbackHash(pushClick.launchHash);
+    if (bootProfileId === pushClick.profileId) {
+      try {
+        const profile = (await options.profileStore?.listProfiles())?.find(row => row.id === bootProfileId);
+        const target = profile && await browserPushTarget(profile);
+        if (target?.stamp === pushClick.stamp) hash = pushClick.destinationHash;
+      } catch { /* Fall back to the list if the stored pairing cannot be verified. */ }
+    }
+    if (hashSource.getHash() === pushClick.launchHash) {
+      if (doc.defaultView?.history?.replaceState) doc.defaultView.history.replaceState(null, '', hash);
+      else hashSource.replaceHash?.(hash);
+    }
+  }
+  if (arrivedProjectId && hashSource?.getHash() === serializeShellRoute('data', 'project')) {
+    const hash = serializeShellRoute('data', 'project', arrivedProjectId);
+    if (doc.defaultView?.history?.replaceState) doc.defaultView.history.replaceState(null, '', hash);
+    else hashSource.replaceHash?.(hash);
+  }
   // Resolve a hash to the route that will ACTUALLY mount. `#approvals`
   // needs the pending-decisions callers wired; when the route is disabled
   // (`enableApprovalsRoute: false`) it degrades to the
@@ -3902,6 +4028,7 @@ export const bootstrapWebclient = async (
   /** A draft another surface hands to Chat, for the address it goes to: an asset's question, or
    *  D-343's reply to today's evening notice. Taken by the mount for that address only. */
   let pendingChatHandoff: { hash: string; draft: ChatRouteRecoveryDraft } | undefined;
+  let pendingChatRevision: { hash: string; planId: string } | undefined;
   /** D-408 — a passage question on its way to an email's thread Chat, for the address that opens it. */
   let pendingThreadChatQuestion: { hash: string; question: string; shortcut?: import('./data/record-link-insert.js').PreparedRecordLink['shortcut'] } | undefined;
   /** D-408 slice 3 — a record's lasting Chat, or a new Chat on a server without them. */
@@ -3940,6 +4067,8 @@ export const bootstrapWebclient = async (
     pendingThreadChatQuestion = { hash, question };
     navigateHash(hash);
   };
+  let pendingPollEvent: import('@recued/contracts').AvailabilityPollEventDraft | undefined;
+  let pendingReschedulePoll: AvailabilityPollRescheduleSeed | undefined;
   let pendingYoursFileAttachment: { assetId: string; assetName: string } | undefined;
   let pendingWorkPrompt: { hash: string; prompt: string; repeat?: boolean; mailWork?: import('@recued/contracts').MailWorkReadRequest } | undefined;
   let pendingPromptRecovery: { hash: string; entry: PromptDraftEntry } | undefined;
@@ -3962,6 +4091,8 @@ export const bootstrapWebclient = async (
   const packPermissionRepairs = createPackPermissionRepairContinuity();
   const taskBlockerNavigation = createTaskBlockerNavigation(navigateHash);
   const todayReminderNavigation = createTodayReminderNavigation(navigateHash);
+  const todayRecordNavigation = createTodayRecordNavigation();
+  const savedViewDirectoryNavigation = createSavedViewDirectoryNavigation();
   const reconnectWorklistRepairs = createReconnectWorklistContinuity();
   const accountSetupContinuity = createAccountSetupContinuity();
   /** Navigate from an address that only hands over to another route, so Back
@@ -3974,10 +4105,12 @@ export const bootstrapWebclient = async (
     create: args => rpcConn.call('mail.drafts.create', args),
     get: args => rpcConn.call('mail.drafts.get', args),
     readReplyOriginal: args => rpcConn.call('collection.mail.message.get', args),
+    readReplyConversation: args => rpcConn.call('collection.mail.conversation.get', args),
     list: args => rpcConn.call('mail.drafts.list', args),
     update: args => rpcConn.call('mail.drafts.update', args),
     delete: args => rpcConn.call('mail.drafts.delete', args),
     prepare: args => rpcConn.call('preapproval.prepare', args),
+    undoSendAvailable: async () => (await rpcConn.call('preapproval.capabilities')).activation_kinds.includes('mail_undo_send'),
     openReview: id => navigateHash(serializeShellRoute('approvals', 'preapproval', id)),
   };
 
@@ -5203,6 +5336,15 @@ export const bootstrapWebclient = async (
   let detachPendingServerSwitchSignal = (): void => undefined;
   let disposed = false;
   const profileStore = options.profileStore;
+  const projectCopyDestinationClient = profileStore && bootProfileId !== null
+    ? createProjectCopyDestinationClient(profileStore, options.tokenStore, bootProfileId)
+    : undefined;
+  let commitServerSwitch: ((
+    id: string,
+    reviewedWorkState: ServerSwitchWorkState,
+    reviewedActiveWork: ReadonlyArray<ServerSwitchActiveWork>,
+    projectCopy?: { destination: ProjectCopyDestination; projectId: string },
+  ) => Promise<void>) | undefined;
   const refreshRecoveryExcursionReturn = (
     profiles: ReadonlyArray<WebclientServerProfile>,
   ): void => {
@@ -5606,12 +5748,12 @@ export const bootstrapWebclient = async (
   const rawUntypedRpcCall = rpcConn.call as unknown as UntypedRpcCall;
   /** Lift only owner-started writes/actions into the boot-scoped tracker. Reads
    * stay quiet, while a route may still use its fully typed Conn facade. */
-  const trackSelectedRpcMethods = <T>(methods: ReadonlySet<string>): T => (
+  const trackSelectedRpcMethods = <T>(methods: ReadonlySet<string>, isWrite?: (method: string, payload: unknown) => boolean): T => (
     (method: string, payload?: unknown): Promise<unknown> => {
       const invoke = (): Promise<unknown> => payload === undefined
         ? rawUntypedRpcCall(method)
         : rawUntypedRpcCall(method, payload);
-      return methods.has(method)
+      return methods.has(method) || isWrite?.(method, payload)
         ? switchWorkTracker.track(invoke)()
         : invoke();
     }
@@ -6300,6 +6442,7 @@ export const bootstrapWebclient = async (
       // third step linked to Settings ▸ Server, every panel of which is rpc-
       // driven and therefore unreachable during the outage that raised it.
       onRecoveryAction: () => accountMenu?.open(),
+      ...(offlineFiles ? { offlineLink: { href: offlineFilesHref(), label: 'Saved offline' } } : {}),
       focusAfterActionRetires: () =>
         appShell.accountHost.querySelector<HTMLElement>(
           `[${ACCOUNT_MENU_TRIGGER_ATTR}]`,
@@ -6650,10 +6793,11 @@ export const bootstrapWebclient = async (
           onFinishServerUpdateReceiptClosure: () => {
             serverUpdateReceiptVerification?.finishClosure();
           },
-          onSwitch: async (
+          onSwitch: (commitServerSwitch = async (
             id,
             reviewedWorkState,
             reviewedActiveWork = [],
+            projectCopy?: { destination: ProjectCopyDestination; projectId: string },
           ) => {
             // Persist FIRST, verify the exact target, silently remove any
             // source-owned URL identity, then reload. The inline profile-list
@@ -6678,11 +6822,12 @@ export const bootstrapWebclient = async (
             }
             const sourceHash = activeHash;
             const recoveryReturn =
-              pendingRecoveryExcursionReturn?.sourceProfileId === id
+              projectCopy === undefined && pendingRecoveryExcursionReturn?.sourceProfileId === id
                 ? pendingRecoveryExcursionReturn
                 : null;
-            const landingHash = recoveryReturn?.returnHash
-              ?? serverSwitchLandingHash(sourceHash, id);
+            const landingHash = projectCopy
+              ? serializeShellRoute('data', 'project')
+              : recoveryReturn?.returnHash ?? serverSwitchLandingHash(sourceHash, id);
             if (
               landingHash !== sourceHash
               && replaceHashForServerSwitch === undefined
@@ -6720,8 +6865,6 @@ export const bootstrapWebclient = async (
                 throw new Error('source work changed before switch');
               }
 
-              failureStage = 'persist';
-              switchAttempted = true;
               // ⛔ A saved server this browser has no sign-in for is not made
               // active: its record holds only an address, which every start
               // reads as a pairing cut short ("another tab is saving", a
@@ -6731,7 +6874,12 @@ export const bootstrapWebclient = async (
               // record, name and all.
               const target = (await profileStore.listProfiles())
                 .find((profile) => profile.id === id);
+              if (projectCopy && !matchesProjectCopyDestination(target, projectCopy.destination)) {
+                throw new Error('project copy destination pairing changed');
+              }
               const pairsAgain = target !== undefined && needsPairingAgain(target);
+              failureStage = 'persist';
+              switchAttempted = true;
               if (pairsAgain) await profileStore.beginNewProfile();
               else await profileStore.switchProfile(id);
               failureStage = 'verify';
@@ -6741,6 +6889,11 @@ export const bootstrapWebclient = async (
                   profile.id === activeAfterSwitch && profile.server_url.length === 0);
               if (pairsAgain ? !startedPairing : activeAfterSwitch !== id) {
                 throw new Error('selected profile was not made active');
+              }
+              if (projectCopy && !matchesProjectCopyDestination(
+                (await profileStore.listProfiles()).find(profile => profile.id === id), projectCopy.destination,
+              )) {
+                throw new Error('project copy destination pairing changed during switch');
               }
               const workBeforeReload = currentServerSwitchWorkSnapshot();
               if (!serverSwitchReviewCoversWorkState(
@@ -6765,6 +6918,7 @@ export const bootstrapWebclient = async (
               const acceptedReloadSignalArmed = armAcceptedServerSwitchSignal();
               requestServerSwitchReload({
                 targetProfileId: id,
+                ...(projectCopy ? { projectCopy: { projectId: projectCopy.projectId, pairing: projectCopy.destination.pairing } } : {}),
                 ...(recoveryReturn !== null
                   ? { recoveryReturnLandingHash: landingHash }
                   : {}),
@@ -6880,7 +7034,7 @@ export const bootstrapWebclient = async (
                 'Couldn’t switch servers. Your work is still here; try again.',
               );
             }
-          },
+          }),
           ...(profileStore !== undefined
             ? {
               onRename: async (id: string, label: string) => {
@@ -7236,6 +7390,50 @@ export const bootstrapWebclient = async (
     if (current.server_url !== pair.serverUrl || current.server_public_key !== pair.serverPublicKey) {
       throw new Error('The selected server changed. Reload before starting or checking a remote backup.');
     }
+  };
+  const archiveNoteRecovery: ArchiveNoteRecoveryPorts | undefined = archiveBackupOff ? undefined : {
+    open: switchWorkTracker.track(async args => {
+      await assertArchivePair();
+      const result = await rpcConn.call('server.archive.notes.open', args, { timeout: 900_000, replay: false });
+      await assertArchivePair();
+      return result;
+    }),
+    search: async args => {
+      await assertArchivePair();
+      const result = await rpcConn.call('server.archive.notes.search', args, { replay: false });
+      await assertArchivePair();
+      return result;
+    },
+    files: {
+      search: async args => {
+        await assertArchivePair();
+        const result = await rpcConn.call('server.archive.files.search', args, { replay: false });
+        await assertArchivePair();
+        return result;
+      },
+      recover: switchWorkTracker.track(async args => {
+        await assertArchivePair();
+        const result = await rpcConn.call('server.archive.files.recover', args, { timeout: 900_000, replay: false });
+        await assertArchivePair();
+        return result;
+      }),
+    },
+    preview: async args => {
+      await assertArchivePair();
+      const result = await rpcConn.call('server.archive.notes.preview', args, { replay: false });
+      await assertArchivePair();
+      return result;
+    },
+    recover: switchWorkTracker.track(async args => {
+      await assertArchivePair();
+      const result = await rpcConn.call('server.archive.notes.recover', args, { replay: false });
+      await assertArchivePair();
+      return result;
+    }),
+    close: async args => {
+      await assertArchivePair();
+      return rpcConn.call('server.archive.notes.close', args, { replay: false });
+    },
   };
   const archiveImportReceipt = bindArchiveImportReceipt?.({
     verify: operation_id => rpcConn.call('server.archive.import_status', { operation_id }),
@@ -7653,6 +7851,22 @@ export const bootstrapWebclient = async (
     options.enableNotificationsPanel === false
       ? undefined
       : () => rpcConn.call('notifications.describe', undefined);
+  const makeBrowserPushDevice = (kind: BrowserPushKind) => {
+    const view = doc.defaultView;
+    if (!notificationsDescribeCaller || !profileStore || bootProfileId === null || !view || !browserPushSupported(view)) return;
+    const rpc = kind === 'approval' ? 'notifications.browser_approvals' : 'notifications.browser_reminders';
+    const device = createBrowserPushDevice({
+      kind, view,
+      profile: async () => (await profileStore.listProfiles()).find(row => row.id === bootProfileId),
+      status: () => rpcConn.call(`${rpc}.status`, undefined),
+      key: () => rpcConn.call(`${rpc}.key`, undefined),
+      enable: args => rpcConn.call(`${rpc}.enable`, args, { replay: false }),
+      disable: () => rpcConn.call(`${rpc}.disable`, undefined, { replay: false }),
+    });
+    return { status: device.status, enable: switchWorkTracker.track(device.enable), disable: switchWorkTracker.track(device.disable) };
+  };
+  const browserReminderDevice = makeBrowserPushDevice('reminder');
+  const browserApprovalDevice = makeBrowserPushDevice('approval');
   const notificationsSetChannelCaller: NotificationsSetChannelCaller | undefined =
     options.enableNotificationsPanel === false
       ? undefined
@@ -7920,6 +8134,13 @@ export const bootstrapWebclient = async (
     switchWorkTracker.track(
       (input: typeof args) => rpcConn.call('work_entity.upsert', input),
     )(args);
+  const quickTaskSave: QuickTaskSaveCallers = {
+    create: switchWorkTracker.track(input => rpcConn.call('work_entity.upsert', input, { replay: false })),
+    read: id => rpcConn.call('work_entity.get', { kind: 'task', id }, { replay: false }),
+    ...(options.workRecoveryStorage === null ? {} : {
+      recovery: createQuickTaskRecovery(workRecoveryScope, options.workRecoveryStorage),
+    }),
+  };
   const dataWorkEntityDeleteCaller: DataWorkEntityDeleteCaller = (args) =>
     switchWorkTracker.track(
       (input: typeof args) => rpcConn.call('work_entity.delete', input),
@@ -7928,6 +8149,16 @@ export const bootstrapWebclient = async (
     switchWorkTracker.track(
       (input: typeof args) => rpcConn.call('work_entity.task.mark_done', input),
     )(args);
+  const taskTimeCallers: TaskTimeCallers = {
+    read: args => rpcConn.call('work_entity.task.time.read', args),
+    engagements: args => rpcConn.call('work_entity.task.time.engagements', args),
+    move: {
+      list: dataWorkEntityListCaller,
+      review: args => rpcConn.call('work_entity.task.time.move_review', args),
+      splitReview: args => rpcConn.call('work_entity.task.time.split_review', args),
+    },
+    change: switchWorkTracker.track(args => rpcConn.call('work_entity.task.time.change', args, { replay: false })),
+  };
   const dataCommitmentCloseCaller: import('./data/bootstrap-data-route.js').DataCommitmentCloseCaller = (args) =>
     switchWorkTracker.track((input: typeof args) => input.outcome === 'fulfill'
       ? rpcConn.call('work_entity.commitment.fulfill', { id: input.id })
@@ -8091,13 +8322,24 @@ export const bootstrapWebclient = async (
     triageApply: (args) =>
       switchWorkTracker.track((input: typeof args) => rpcConn.call('reminder.triage.apply', input))(args),
     get: (args) => rpcConn.call('reminder.get', args),
+    createFollowUp: (args) =>
+      switchWorkTracker.track((input: typeof args) => rpcConn.call('reminder.follow_up.create', input, { replay: false }))(args),
+    getEvent: (args) => rpcConn.call('collection.calendar.event.get', args),
     list: (args) => rpcConn.call('reminder.list', args),
     create: (args) =>
-      switchWorkTracker.track((input: typeof args) => rpcConn.call('reminder.create', input))(args),
+      switchWorkTracker.track((input: typeof args) => input.only_if_task_open
+        ? rpcConn.call('reminder.create_if_task_open', input)
+        : rpcConn.call('reminder.create', input))(args),
+    createForTaskDeadline: (args) =>
+      switchWorkTracker.track((input: typeof args) => rpcConn.call('reminder.create_for_task_deadline', input))(args),
     update: (args) =>
       switchWorkTracker.track((input: typeof args) => rpcConn.call('reminder.update', input))(args),
     cancel: (args) =>
       switchWorkTracker.track((input: typeof args) => rpcConn.call('reminder.cancel', input))(args),
+    taskReady: {
+      get: args => rpcConn.call('reminder.task_ready.get', args),
+      set: args => switchWorkTracker.track((input: typeof args) => rpcConn.call('reminder.task_ready.set', input))(args),
+    },
   };
   // D-315 §5.2 — a recipe setting that is one of the owner's mail templates:
   // its Settings list them, open one, and duplicate a recipe's to edit it.
@@ -8131,6 +8373,7 @@ export const bootstrapWebclient = async (
       document: doc,
       contactUpsertCaller: dataContactUpsertCaller,
       workEntityUpsertCaller: dataWorkEntityUpsertCaller,
+      quickTaskSave,
       onClose: () => {
         drawerCreateOverlay = null;
       },
@@ -8140,6 +8383,11 @@ export const bootstrapWebclient = async (
     rpcConn.call('data.timeline', args);
   const dataMirrorSearchCaller: DataMirrorSearchCaller = (args) =>
     rpcConn.call('data.mirror.search', args);
+  const retainConversationAttachments = switchWorkTracker.track(
+    (args: import('@recued/contracts').MailConversationAttachmentsRequest) => rpcConn.call('collection.mail.conversation.attachments', args));
+  const composeFileDeps = createMailComposeFileDeps(doc, dataMirrorSearchCaller,
+    args => args.action === 'retain' ? retainConversationAttachments(args) : rpcConn.call('collection.mail.conversation.attachments', args),
+    record_id => rpcConn.call('data.file.attachments.get', { record_id }));
   const fileRefSearchCaller = async (query: string) => {
     const { results } = await dataMirrorSearchCaller({
       kind: 'files',
@@ -8241,6 +8489,8 @@ export const bootstrapWebclient = async (
     getDeliveryReport: args => rpcConn.call('mail.follow_up.delivery_report.get', args),
     setReplyNotification: switchWorkTracker.track(args => rpcConn.call('mail.follow_up.reply_notification.set', args)),
     setReplyPreparation: switchWorkTracker.track(args => rpcConn.call('mail.follow_up.reply_preparation.set', args)),
+    // D-410 slice 12a, part 4 — give a watch to its mailbox's AI automation, or take it back (ruling 29).
+    setAutomationFollowUp: switchWorkTracker.track(args => rpcConn.call('mail.follow_up.automation.set', args)),
     list: args => rpcConn.call('mail.follow_up.list', args),
   };
   const composeReplyWatch: NonNullable<import('./mail/mail-compose-host.js').MailComposeDeps['replyWatch']> = {
@@ -8248,6 +8498,26 @@ export const bootstrapWebclient = async (
     taskContext: args => rpcConn.call('mail.follow_up.task.context', args),
     prepared: intent => notifyToasts?.push({ title: intent.state === 'armed' ? 'Reply watch started' : 'Reply watch request',
       text: intent.detail ?? 'Open Reply watches to check its status.', link_url: mailFollowUpHref(intent.id), sticky: intent.state === 'needs_attention' || intent.state === 'not_sent' }),
+  };
+  const composeCalendarTimes: NonNullable<import('./mail/mail-compose-host.js').MailComposeDeps['calendarTimes']> = {
+    availability: args => rpcConn.call('collection.calendar.event.availability', args),
+    call: args => rpcConn.call('collection.calendar.event.overlaps', args),
+    ...(options.now ? { now: options.now } : {}),
+  };
+  const composeDraftModels: NonNullable<import('./mail/mail-compose-host.js').MailComposeDeps['draftModels']> = {
+    list: async () => {
+      const { config, supports } = await rpcConn.call('server.getLLMConfig', undefined);
+      if (supports?.mail_compose_model_slots !== true) return [];
+      const sources = buildChatModelSourceOptions(config);
+      if (sources.length < 2) return [];
+      return sources.flatMap(({ id, label }) => {
+        if (id === 'free_pool') return [];
+        const duplicate = sources.some(source => source.id !== id && source.label === label);
+        return [{ id, label: duplicate ? `${label} · ${id === 'slot_1' ? 'Slot 1' : 'Slot 2'}` : label }];
+      });
+    },
+    run: switchWorkTracker.track(args =>
+      rpcConn.call('mail.compose.draft', args, { timeout: WEBCLIENT_RUN_RPC_TIMEOUT_MS })),
   };
   const dataCollectionListInstancesCaller: DataCollectionListInstancesCaller = () =>
     rpcConn.call('collection.listInstances', {});
@@ -8304,6 +8574,28 @@ export const bootstrapWebclient = async (
     change: switchWorkTracker.track(input => rpcConn.call('records.decision_watch.change', input)),
     reviews: () => rpcConn.call('records.decision_watch.reviews', undefined),
   };
+  const documentUploadCallers: import('./data/document-upload-request.js').DocumentUploadCallers = {
+    get: target => rpcConn.call('reception.document_upload.get', target),
+    expiring: input => rpcConn.call('reception.document_upload.expiring', input),
+    change: switchWorkTracker.track(change => rpcConn.call('reception.document_upload.change', change, { replay: false })),
+  };
+  const documentChecklistCallers: import('./data/document-checklist.js').DocumentChecklistCallers = {
+    get: input => rpcConn.call('reception.document_checklist.get', input),
+    change: switchWorkTracker.track(input => rpcConn.call('reception.document_checklist.change', input, { replay: false })),
+  };
+  const purchaseRequestCallers: import('./reception/purchase-requests.js').PurchaseRequestCallers = {
+    list: args => rpcConn.call('reception.jobs.purchase.list', args),
+    change: switchWorkTracker.track(args => rpcConn.call('reception.jobs.purchase.change', args, { replay: false })),
+    comparisons: {
+      list: args => rpcConn.call('reception.jobs.purchase.comparisons.list', args),
+      change: switchWorkTracker.track(args => rpcConn.call('reception.jobs.purchase.comparisons.change', args, { replay: false })),
+    },
+    jobs: args => rpcConn.call('reception.jobs.list', { ...args, archive: 'active' }),
+  };
+  const monthlyDocumentCallers: import('./data/document-monthly.js').MonthlyDocumentCallers = {
+    get: input => rpcConn.call('reception.document_checklist.monthly_get', input),
+    change: switchWorkTracker.track(input => rpcConn.call('reception.document_checklist.monthly_change', input, { replay: false })),
+  };
   const dataRecordsNamespaceListCaller: DataRecordsNamespaceListCaller = () =>
     rpcConn.call('records.namespace.list', undefined);
   const dataRecordsKindListCaller: DataRecordsKindListCaller = (args) =>
@@ -8312,6 +8604,34 @@ export const bootstrapWebclient = async (
     rpcConn.call('records.search', args);
   const dataRecordsGetCaller: DataRecordsGetCaller = (args) =>
     rpcConn.call('records.get', args);
+  const recordsRecipeBatchCallers: RecordsRecipeBatchCallers = {
+    list: args => rpcConn.call('records.recipe_batch.list', args),
+    preview: args => rpcConn.call('records.recipe_batch.preview', args),
+    start: switchWorkTracker.track(args => rpcConn.call('records.recipe_batch.start', args, { replay: false })),
+    retry: switchWorkTracker.track(args => rpcConn.call('records.recipe_batch.retry', args, { replay: false })),
+    stop: switchWorkTracker.track(args => rpcConn.call('records.recipe_batch.stop', args, { replay: false })),
+  };
+  const recordsImportUndoCallers: import('./data/records-import-undo.js').RecordsImportUndoCallers = {
+    latest: args => rpcConn.call('records.import_undo.latest', args),
+    review: args => rpcConn.call('records.import_undo.review', args),
+    apply: switchWorkTracker.track(args => rpcConn.call('records.import_undo.apply', args, { replay: false })),
+  };
+  const recordsFieldEditCallers: import('./data/records-field-edit.js').RecordsFieldEditCallers = {
+    review: args => rpcConn.call('records.field_edit.review', args),
+    apply: switchWorkTracker.track(args => rpcConn.call('records.field_edit.apply', args, { replay: false })),
+  };
+  const recordsDuplicateCallers: import('./data/records-duplicates.js').RecordsDuplicateCallers = {
+    list: args => rpcConn.call('records.duplicates.list', args),
+    review: args => rpcConn.call('records.duplicates.review', args),
+    merge: switchWorkTracker.track(args => rpcConn.call('records.duplicates.merge', args, { replay: false })),
+    undo: switchWorkTracker.track(args => rpcConn.call('records.duplicates.undo', args, { replay: false })),
+  };
+  const recordsTrashCallers: import('./data/records-trash.js').RecordsTrashCallers = {
+    move: switchWorkTracker.track(args => rpcConn.call('records.trash.move', args, { replay: false })),
+    list: args => rpcConn.call('records.trash.list', args),
+    restore: switchWorkTracker.track(args => rpcConn.call('records.trash.restore', args, { replay: false })),
+    purge: switchWorkTracker.track(args => rpcConn.call('records.trash.purge', args, { replay: false })),
+  };
   const dataRecordsDeleteCaller: DataRecordsDeleteCaller = (args) =>
     switchWorkTracker.track(
       (input: typeof args) => rpcConn.call('records.delete', input),
@@ -8365,18 +8685,13 @@ export const bootstrapWebclient = async (
   // `binaryType='arraybuffer'` (the chunk frames are binary; acks are text
   // frames ON the same socket). The scheme (ws/wss) is baked into the stored
   // `server_url` — never derived from `location.protocol`.
-  const uploadConnectFactory: Upload.UploadConnectFactory = async () => {
-    const serverUrl =
-      (await localStore.get('server_url')) ?? pair.serverUrl;
-    const record =
-      (await localStore.get('webclient_token')) ?? pair.token;
+  const connectUploadSocket = async (serverUrl: string, record: WebclientTokenRecord): Promise<Upload.UploadSocket> => {
     const plaintext = await options.tokenStore.unwrap(record, {
       ...aad,
       token_id: record.token_id,
     });
     const bearer = `${record.token_id}.${plaintext}`;
     const base = serverUrl.replace(/\/ws(?=$|\?)/, '/ws/upload');
-    const separator = base.includes('?') ? '&' : '?';
     // Bearer in the SUBPROTOCOL, not the URL — same carrier as the rpc
     // socket (`realtime/browser-transport.ts` DD#1). Fixing only that one
     // left FOUR data sockets still writing the secret into a URL; the
@@ -8400,6 +8715,10 @@ export const bootstrapWebclient = async (
       );
     });
   };
+  const uploadConnectFactory: Upload.UploadConnectFactory = async () => connectUploadSocket(
+    (await localStore.get('server_url')) ?? pair.serverUrl,
+    (await localStore.get('webclient_token')) ?? pair.token,
+  );
   // D-292 — the guided spreadsheet import uploads through the SAME resumable
   // `upload.*` path + binary socket as Data → Files and the chat composer, so a
   // statement dropped into the import lands in the ONE `data.file` inventory.
@@ -8413,6 +8732,77 @@ export const bootstrapWebclient = async (
     },
     connect: uploadConnectFactory,
   });
+  const shareView = doc?.defaultView;
+  let shareLocks: LockManager | undefined;
+  try {
+    shareLocks = shareView?.navigator?.locks;
+  } catch {
+    // Optional browser APIs can throw from property getters. A restricted
+    // Navigator leaves share intake unavailable instead of stopping startup.
+  }
+  const sharedIntakePairToken = async (): Promise<WebclientTokenRecord> => {
+    const current = await localStore.inspect();
+    if (!current.webclient_token || current.server_url !== pair.serverUrl
+      || current.server_public_key !== pair.serverPublicKey
+      || current.pair_metadata?.instance_id !== searchPair?.instance_id
+      || current.pair_metadata?.paired_at !== searchPair?.paired_at) {
+      throw new Error('The server pairing changed. Reopen Recued to check the destination.');
+    }
+    return current.webclient_token;
+  };
+  const callSharedIntake = <Args extends unknown[], Result>(call: (...args: Args) => Promise<Result>) =>
+    async (...args: Args): Promise<Result> => {
+      if (ws.state() !== 'connected') throw new Error('Reconnect to the selected server and retry.');
+      return call(...args);
+    };
+  const sharedIntakeDestination = () => {
+    const host = defaultProfileLabel(pair.serverUrl);
+    return {
+      scope: workRecoveryScope,
+      label: bootProfileLabel === host ? host : `${bootProfileLabel} (${host})`,
+    };
+  };
+  const assertSharedIntakeDestination = async () => { await sharedIntakePairToken(); };
+  const sharedIntakeScope = shareLocks && shareView && typeof indexedDB !== 'undefined'
+    ? new URL('./', shareView.location.href) : undefined;
+  const sharedFileActions = shareLocks && sharedIntakeScope
+    ? createSharedFileActions({
+        store: createSharedFileStore(sharedIntakeScope),
+        locks: shareLocks,
+        destination: sharedIntakeDestination,
+        assertDestination: assertSharedIntakeDestination,
+        callers: {
+          create: callSharedIntake(dataUploadCreateCaller),
+          probe: callSharedIntake(dataUploadProbeCaller),
+          finalize: callSharedIntake(dataUploadFinalizeCaller),
+          delete: dataUploadDeleteCaller,
+        },
+        connect: async () => connectUploadSocket(pair.serverUrl, await sharedIntakePairToken()),
+      })
+    : undefined;
+  const trackedSharedFiles = sharedFileActions
+    ? { ...sharedFileActions, save: switchWorkTracker.track(sharedFileActions.save) }
+    : undefined;
+  const sharedNoteSources = callSharedIntake(() => rpcConn.call('work_entity.source.list', undefined, { replay: false }));
+  const sharedNoteActions = shareLocks && sharedIntakeScope
+    ? createSharedNoteActions({
+        store: createSharedNoteStore(sharedIntakeScope),
+        locks: shareLocks,
+        destination: sharedIntakeDestination,
+        assertDestination: assertSharedIntakeDestination,
+        supportsSave: async () => (await sharedNoteSources()).note_idempotent_create_available === true,
+        create: callSharedIntake(input => rpcConn.call('work_entity.upsert', input, { replay: false })),
+        notePicker: {
+          sources: sharedNoteSources,
+          search: callSharedIntake(input => rpcConn.call('work_entity.search', input, { replay: false })),
+          get: callSharedIntake(input => rpcConn.call('work_entity.get', input, { replay: false })),
+        },
+        append: callSharedIntake(input => rpcConn.call('work_entity.note.shared_append', input, { replay: false })),
+      })
+    : undefined;
+  const trackedSharedNotes = sharedNoteActions
+    ? { ...sharedNoteActions, save: switchWorkTracker.track(sharedNoteActions.save) }
+    : undefined;
   const runsListCaller: RunsListCaller = (args) =>
     rpcConn.call('execution.list', args);
   const runsGetCaller: RunsGetCaller = (args) =>
@@ -8467,6 +8857,8 @@ export const bootstrapWebclient = async (
   // when the server side surfaces `not_configured`.
   const automationSchedulesListCaller: AutomationSchedulesListCaller = () =>
     rpcConn.call('schedules.list', {});
+  const workingDaySchedulePreview: RunModal.RunModalWorkingDayPreviewCaller = args =>
+    rpcConn.call('schedules.working_days.preview', args);
   const automationSchedulesUpdateCaller: AutomationSchedulesUpdateCaller = (args) =>
     rpcConn.call('schedules.update', args);
   const automationSchedulesDeleteCaller: AutomationSchedulesDeleteCaller = (args) =>
@@ -8501,6 +8893,11 @@ export const bootstrapWebclient = async (
     rpcConn.call('dishes.create', args);
   const automationDishesHistoryCaller: AutomationDishesHistoryCaller = (args) =>
     rpcConn.call('dishes.history', args);
+  /** D-410 slice 4a — where an AI automation's AI may run, from the server's model settings: read when the Automation
+   *  page first shows a dish of one, again with its next read after a failure, and fresh each time one is switched on
+   *  (the owner may have just set a model up). */
+  const aiAutomationModels = async (): Promise<ReadonlyArray<AiAutomationModelChoice>> =>
+    aiAutomationModelChoices((await rpcConn.call('server.getLLMConfig', undefined)).config);
   const automationAutoRunUpdateCaller: AutomationAutoRunUpdateCaller = (args) =>
     rpcConn.call('auto_run.update', args);
   // One shell-owned Run palette — every route reaches this same inventory,
@@ -8556,6 +8953,7 @@ export const bootstrapWebclient = async (
       recipeConnections: (args) => rpcConn.call('packs.connections.recipe', args),
       mailboxes: mailboxVariableCallers,
       schedulesList: automationSchedulesListCaller,
+      workingDaySchedulePreview,
       schedulesCreate: trackGlobalRunWrite(
         'Scheduling a recipe',
         globalRunScheduleCreate,
@@ -8583,6 +8981,10 @@ export const bootstrapWebclient = async (
         // read opens it without them, as before.
         const connectionSlots = await rpcConn.call('packs.connections.recipe', { recipe_id: entry.recipe_id })
           .then((view) => view.slots, () => undefined);
+        // D-410 slice 4a — a recipe that declares an AI automation asks where its AI runs; a failed read asks none.
+        const aiModels = aiAutomationUsesModel(recipeAiAutomationWorks(entry.recipe))
+          ? await aiAutomationModels().then((choices) => choices, () => undefined)
+          : undefined;
         let notice: string | null = null;
         const recordRefSearch = bindRecordRefSearchToRecipe(recordRefSearchCaller, entry.recipe);
         return openDishForm({
@@ -8600,6 +9002,7 @@ export const bootstrapWebclient = async (
           mailTemplates: mailTemplateVariableCallers,
           mailboxes: mailboxVariableCallers,
           ...(connectionSlots !== undefined ? { connectionSlots } : {}),
+          ...(aiModels !== undefined ? { aiModels } : {}),
           onCreated: (_dish, scheduleError) => {
             if (scheduleError !== null) {
               notice = `Switched on, but Recued could not add the schedule: ${humanizeRpcError(scheduleError)}`;
@@ -8674,6 +9077,33 @@ export const bootstrapWebclient = async (
         (input: typeof args) => rpcConn.call('notification.giveSecret', input),
         { label: 'Providing a sign-in value', returnHref: serializeShellRoute('approvals'), returnLabel: 'View approvals' },
       )(args);
+  // D-410 slice 4a, part 2 — Take over, from an AI automation's ask card (ruling 15).
+  const aiAutomationTakeOverCaller = options.enableApprovalsRoute === false
+    ? undefined
+    : (args: { case_id: string }) => switchWorkTracker.track(
+      (input: typeof args) => rpcConn.call('ai_automation.case.take_over', input),
+      { label: 'Taking a case over', returnHref: serializeShellRoute('approvals'), returnLabel: 'View approvals' },
+    )(args);
+  // D-410 slice 4a, part 2's last step — every ask of one kind, approved at once from Approvals (§15.5). Each approval
+  // runs its held write before the next, so up to 50 sends wait in one call: the run's timeout, not the default 30 s,
+  // after which the page would say it failed while the server went on approving.
+  const aiAutomationApproveKindCaller = options.enableApprovalsRoute === false
+    ? undefined
+    : (args: { ask_ids: readonly string[] }) => switchWorkTracker.track(
+      (input: typeof args) => rpcConn.call('ai_automation.asks.approve', input, { timeout: WEBCLIENT_RUN_RPC_TIMEOUT_MS }),
+      { label: 'Approving asks of one kind', returnHref: serializeShellRoute('approvals'), returnLabel: 'View approvals' },
+    )(args);
+  // D-410 ruling 16, part 5c-3 — the runs waiting for a colleague's yes, and stopping one. Stopping continues its run to
+  // the gate's refusal, so it is given a run's time, as approving asks of one kind is.
+  const personWaitsCallers: PersonWaitsCallers | undefined = options.enableApprovalsRoute === false ? undefined : {
+    list: () => rpcConn.call('collection.operation.listPersonWaits', {}),
+    cancel: (args: { ask_id: string }) => switchWorkTracker.track(
+      (input: typeof args) => rpcConn.call('collection.operation.cancelPersonWait', input, { timeout: WEBCLIENT_RUN_RPC_TIMEOUT_MS }),
+      { label: 'Cancelling a colleague\'s wait', returnHref: serializeShellRoute('approvals'), returnLabel: 'View approvals' },
+    )(args),
+    // D-410 ruling 22, slice 1c — an email to them, from the owner's mailbox.
+    remind: (args: { ask_id: string }) => rpcConn.call('collection.operation.remindPersonWait', args),
+  };
   const notificationAsksSubmitAnswerCaller: AsksSubmitAnswerCaller | undefined =
     options.enableApprovalsRoute === false
       ? undefined
@@ -8810,6 +9240,7 @@ export const bootstrapWebclient = async (
           ...(chatPlanResolveCaller !== undefined
             ? { runChatPlanResolve: chatPlanResolveCaller }
             : {}),
+          ...(aiAutomationTakeOverCaller !== undefined ? { runTakeOverCase: aiAutomationTakeOverCaller } : {}),
           ...(recoveryIntentContinuation !== null
             ? {
                 initialRecoveryIntentContinuation:
@@ -8955,9 +9386,8 @@ export const bootstrapWebclient = async (
   }
 
   // Shell-frame Step 2 — the live-control bubble (D-181 RUNNING + D-186
-  // GRANTS), route-independent chrome mounted at the webclient root beside the
-  // bell, so it survives hash route swaps and stays live off the `execution`
-  // and `contract.contract_definition_changed` bus. Reuses the SAME
+  // GRANTS), route-independent chrome that survives hash route swaps and stays
+  // live off the `execution` and `contract.contract_definition_changed` bus. Reuses the same
   // `execution.*` + `session_grant.*` callers the Runs route wires. The chat
   // route no longer renders its own running bubble (lifted here). Ambient: the
   // bubble is invisible until something is running / a pass is active.
@@ -8966,6 +9396,7 @@ export const bootstrapWebclient = async (
       ? null
       : mountLiveControlBubble({
           host: appShell.root,
+          dockBefore: appShell.attentionHost,
           document: doc,
           activeCaller: runsActiveCaller,
           dismissToolCall: (args) => rpcConn.call('execution.tool_call.dismiss', args),
@@ -8999,6 +9430,13 @@ export const bootstrapWebclient = async (
       ? undefined
       : {
           list: () => rpcConn.call('collection.mail.list', undefined),
+          setSyncWatch: switchWorkTracker.track(args => rpcConn.call('collection.mail.sync_watch.set', args)),
+          setFirstReadPaused: switchWorkTracker.track(args => rpcConn.call('collection.mail.first_read.set', args)),
+          // D-413 slice 3 — moving a mailbox's start back changes the mailbox.
+          setHistory: switchWorkTracker.track(args => rpcConn.call('collection.mail.history.set', args)),
+          // D-410 ruling 28 — each IMAP mailbox's sender check, and pinning it.
+          checkerPins: () => rpcConn.call('collection.mail.checker_pin.get', undefined),
+          setCheckerPin: switchWorkTracker.track(args => rpcConn.call('collection.mail.checker_pin.set', args)),
           enrollSmtp: args => switchWorkTracker.track((input: typeof args) =>
             rpcConn.call('collection.mail.enrollSmtp', input as RpcRequest<ServerRpcRegistry, 'collection.mail.enrollSmtp'>, { timeout: 60_000 }))(args),
           updateCredentials: switchWorkTracker.track(args => rpcConn.call('collection.mail.updateCredentials', args, { timeout: 60_000 })),
@@ -9053,6 +9491,8 @@ export const bootstrapWebclient = async (
       : {
           updateCredentials: switchWorkTracker.track(args => rpcConn.call('collection.calendar.updateCredentials', { slug: args.slug, password: args.password ?? '' }, { timeout: 60_000 })),
           list: () => rpcConn.call('collection.calendar.list', undefined),
+          previewFeed: args => rpcConn.call('collection.calendar.feed.preview', args),
+          enrollFeed: switchWorkTracker.track(args => rpcConn.call('collection.calendar.feed.enroll', args, { timeout: 30_000 })),
           delete: (args) => switchWorkTracker.track(
             (input: typeof args) => rpcConn.call('collection.calendar.delete', input),
           )(args),
@@ -9089,6 +9529,11 @@ export const bootstrapWebclient = async (
       ? undefined
       : {
           list: () => rpcConn.call('collection.listInstances', { type: 'file' }),
+          folderPath: {
+            preview: args => rpcConn.call('collection.file.folder_path.preview', args, { timeout: 60_000 }),
+            apply: switchWorkTracker.track(args =>
+              rpcConn.call('collection.file.folder_path.apply', args, { timeout: 180_000, replay: false })),
+          },
           enroll: (args) =>
             switchWorkTracker.track((input: typeof args) =>
               rpcConn.call(
@@ -9604,6 +10049,10 @@ export const bootstrapWebclient = async (
     options.enableConnectionsEnrollPanel === false
       ? undefined
       : (args) => rpcConn.call('collection.connection.mcpPackCommit', args);
+  const connectionsMcpPackStatusCaller: ConnectionsMcpPackStatusCaller | undefined =
+    options.enableConnectionsEnrollPanel === false
+      ? undefined
+      : (args) => rpcConn.call('collection.connection.mcpPackStatus', args);
   const connectionsSuggestSetupCaller: ConnectionsSuggestSetupCaller | undefined =
     options.enableConnectionsEnrollPanel === false
       ? undefined
@@ -9752,6 +10201,8 @@ export const bootstrapWebclient = async (
     options.enableConnectionsEnrollPanel === false
       ? undefined
       : (args) => rpcConn.call('webhook.delivery.keep', args);
+  const webhooksDeliveryExpectationSetCaller: WebhooksDeliveryExpectationSetCaller | undefined =
+    options.enableConnectionsEnrollPanel === false ? undefined : (args) => rpcConn.call('webhook.delivery.expectation.set', args);
   // D-201 Slice 10C — change which events an existing webhook takes. A server
   // older than 10C projects no event catalog, so the card offers no editor.
   const webhooksUpdateCaller: WebhooksUpdateCaller | undefined =
@@ -9994,6 +10445,32 @@ export const bootstrapWebclient = async (
     options.enablePacksPanel === false
       ? undefined
       : (args) => rpcConn.call('collection.operation.deleteOwnerOverride', args);
+  // D-410 slice 9, part 3 — an op's checks: tested against one record, and the proofs kept.
+  const ownerOperationProveCaller: OwnerOperationProveCaller | undefined =
+    options.enablePacksPanel === false
+      ? undefined
+      : (args) => rpcConn.call('collection.operation.proveTerms', args);
+  const ownerOperationProofsCaller: OwnerOperationProofsCaller | undefined =
+    options.enablePacksPanel === false
+      ? undefined
+      : (args) => rpcConn.call('collection.operation.listProofs', args);
+  // D-410 ruling 16, part 4 — the owner's own checks on an op: listed, written, removed and tested.
+  const ownerChecksRpc: OwnerChecksRpc | undefined =
+    options.enablePacksPanel === false
+      ? undefined
+      : {
+          list: (args) => rpcConn.call('collection.operation.listOwnerChecks', args),
+          write: (args) => rpcConn.call('collection.operation.upsertOwnerCheck', args),
+          remove: (args) => rpcConn.call('collection.operation.deleteOwnerCheck', args),
+          test: (args) => rpcConn.call('collection.operation.testOwnerCheck', args),
+          // D-410 ruling 16, part 5b — the owner's recipes a check may take its evidence from.
+          recipes: (args) => rpcConn.call('collection.operation.ownerCheckRecipes', args),
+        };
+  // D-410 slice 10 — how many of the owner's own settings stand apart from Recued's proposals, first in the Packs list.
+  const ownerSettingsCountCaller: OwnerSettingsCountCaller | undefined =
+    options.enablePacksPanel === false
+      ? undefined
+      : () => rpcConn.call('collection.operation.countOwnerSettings', {});
   const grantRegistryDescribeCaller: GrantRegistryDescribeCaller | undefined =
     options.enableContractsPanel === false
       ? undefined
@@ -10864,6 +11341,13 @@ export const bootstrapWebclient = async (
     return parsed.surface === route ? parsed.segments[index] : undefined;
   };
 
+  // One completed result for the exact review detour, local to this shell.
+  let recipeResultInReview: RecipeRunReviewSnapshot | undefined;
+  let recipeDiscoveryHandoff: {
+    fromHash: string;
+    toHash: string;
+    browse: RecipeDiscoveryBrowseState;
+  } | undefined;
   const mountRoute = (
     route: WebclientRouteId,
     chatFile?: import('@recued/contracts').FileAttachmentSelection,
@@ -10871,10 +11355,13 @@ export const bootstrapWebclient = async (
     handoffDraft?: ChatRouteRecoveryDraft,
     promptDraft?: PromptDraftEntry,
     savedPrompt?: PromptSelection,
+    recipeReviewReturn?: RecipeRunReviewSnapshot,
+    recipeDiscoverReturn?: RecipeDiscoveryBrowseState,
   ): RecoveryContextProbe & RunPageContextProvider & {
     /** Child read boundary for a keyboard return, without claiming general
      * recovery freshness for a composition wrapper. */
     whenRunReviewReturnReady?: () => Promise<void>;
+    captureRecipeResultForReview?: RecipesRoute['captureRunReviewResult'];
     update?: () => void;
     dispose: () => void;
     /** Leave-guard seam — a route with unsaved work returns true and the
@@ -10908,6 +11395,8 @@ export const bootstrapWebclient = async (
     if (promptVisit && currentPromptHash !== promptVisit.returnHash && currentPromptHash !== promptVisit.destinationHash) promptListMemory.value = undefined;
     taskBlockerNavigation.route(hashSource?.getHash() ?? serializeShellRoute(route));
     todayReminderNavigation.route(hashSource?.getHash() ?? serializeShellRoute(route));
+    todayRecordNavigation.route(hashSource?.getHash() ?? serializeShellRoute(route));
+    savedViewDirectoryNavigation.route(hashSource?.getHash() ?? serializeShellRoute(route));
     // A file upload return belongs to its current owner task, not later routes.
     if (route !== 'data') pendingYoursFileAttachment = undefined;
     // A re-pair draft belongs to this first return, not every later Chat mount.
@@ -10916,6 +11405,15 @@ export const bootstrapWebclient = async (
     pendingChatRecovery = undefined;
     settledProfileRecoveryNeedsAddressCleanup = false;
     refreshActivePostSafeStopProfileContext = () => undefined;
+    const noteProcedureCallers: NoteProcedureCallers = {
+      read: args => rpcConn.call('work_entity.note.procedures.read', args),
+      list: args => rpcConn.call('work_entity.note.procedures.list', args),
+      approve: switchWorkTracker.track(args => rpcConn.call('work_entity.note.procedures.approve', args, { replay: false })),
+      acknowledgments: {
+        list: args => rpcConn.call('work_entity.note.procedures.acknowledgments.list', args),
+        send: switchWorkTracker.track(args => rpcConn.call('work_entity.note.procedures.acknowledgments.send', args, { replay: false })),
+      },
+    };
     const withTrackedServerSwitchWork = <T extends { dispose(): void }>(
       handle: T,
     ): T & {
@@ -11111,6 +11609,12 @@ export const bootstrapWebclient = async (
                 dismiss: switchWorkTracker.track(chainRulesCallers.dismiss),
                 revoke: switchWorkTracker.track(chainRulesCallers.revoke),
               },
+              // D-410 slice 7, part 3 — what the owner's AI automations have learned, beside the chains' rules.
+              aiAutomationLearned: {
+                list: (request: AiAutomationLearnedRequest) => rpcConn.call('ai_automation.learned.list', request),
+                end: switchWorkTracker.track((request: AiAutomationLearnedEndRequest) =>
+                  rpcConn.call('ai_automation.learned.end', request)),
+              },
             }
           : {}),
         ...(callerPreapprovalCallers !== undefined
@@ -11256,6 +11760,8 @@ export const bootstrapWebclient = async (
       }
       const connectionsRoute = bootstrapConnectionsRoute({
         root: appShell.contentRoot,
+        // D-269 — a new webhook delivery expectation starts in the owner's zone.
+        serverTimeZone: getServerTimeZone,
         sourceSpheres: { read: () => rpcConn.call('yours.read', {}), change: switchWorkTracker.track(input => rpcConn.call('yours.change', input)) },
         accountSetupContinuity,
         listCloudFiles: () => rpcConn.call('data.file.attachments.sources', undefined),
@@ -11462,6 +11968,9 @@ export const bootstrapWebclient = async (
                     ),
                   }
                 : {}),
+              ...(connectionsMcpPackStatusCaller !== undefined
+                ? { connectionsMcpPackStatusCaller }
+                : {}),
               ...(connectionsSuggestSetupCaller !== undefined
                 ? {
                     connectionsSuggestSetupCaller: switchWorkTracker.track(
@@ -11579,6 +12088,9 @@ export const bootstrapWebclient = async (
               ...(webhooksDeliveryKeepCaller !== undefined
                 ? { webhooksDeliveryKeepCaller: switchWorkTracker.track(webhooksDeliveryKeepCaller) }
                 : {}),
+              ...(webhooksDeliveryExpectationSetCaller !== undefined
+                ? { webhooksDeliveryExpectationSetCaller: switchWorkTracker.track(webhooksDeliveryExpectationSetCaller) }
+                : {}),
               ...(webhooksUpdateCaller !== undefined
                 ? { webhooksUpdateCaller: switchWorkTracker.track(webhooksUpdateCaller) }
                 : {}),
@@ -11666,6 +12178,12 @@ export const bootstrapWebclient = async (
         },
       };
     }
+    const retainerCallers: MonthlyRetainerCallers = {
+      engagements: args => rpcConn.call('records.retainers.engagements', args),
+      review: args => rpcConn.call('records.retainers.review', args),
+      save: switchWorkTracker.track(args => rpcConn.call('records.retainers.save', args, { replay: false })),
+      close: switchWorkTracker.track(args => rpcConn.call('records.retainers.close', args, { replay: false })),
+    };
     if (route === 'packs') {
       activeSettingsRoute = null;
       const initialPacksAddress = hashSource === null
@@ -11679,13 +12197,17 @@ export const bootstrapWebclient = async (
        *  for a recipe whose `spreadsheet_import` declaration holds. Shares the
        *  one-dialog-at-a-time rule with `packsRunModal`. */
       let packsSheetImport: SheetImportHandle | null = null;
+      const packsLifetime = new AbortController();
+      let packsHoursOpen = false;
+      let retainerDialog: ReturnType<typeof openMonthlyRetainers> | undefined;
+      let reviewHoursAvailable = true;
       // The unified `#packs` surface — one list → detail (the [Installed |
       // Discover] tab split is retired). `bootstrapPacksRoute` now composes the
       // browse list (discover panel over the catalog ∪ roster union) → the
       // `#packs/<slug>` detail (the packs panel in detail-only mode, resolving a
       // marketplace pack whose manifest isn't bundled) internally. This branch
       // just forwards the same packs.* + cli.reachability + grant callers.
-      return withTrackedServerSwitchWork(bootstrapPacksRoute({
+      const mountedPacks = bootstrapPacksRoute({
         root: appShell.contentRoot,
         // D-404 slice B2 — opened from a chat answer's install offer: the page offers the way back.
         ...(initialPacksAddress?.kind === 'pack' && initialPacksAddress.returnToChat !== undefined
@@ -11773,8 +12295,32 @@ export const bootstrapWebclient = async (
         // The pack's operations open the shared Run | Schedule modal. Owned at
         // the route so one-modal-at-a-time holds; `onRan` hands the returned
         // output back to Pack Use, where it becomes the current task result.
-        openRunModal: (entry, onRanHere, prefill) => {
-          if (packsRunModal !== null || packsSheetImport !== null) return;
+        openMonthlyRetainers(trigger) {
+          if (retainerDialog || packsRunModal || packsSheetImport || packsHoursOpen || packsLifetime.signal.aborted) return;
+          trigger.focus({ preventScroll: true });
+          const visit = openMonthlyRetainers(doc, retainerCallers, packsLifetime.signal);
+          retainerDialog = visit;
+          void visit.result.then(() => { if (retainerDialog === visit) retainerDialog = undefined; });
+        },
+        openRunModal: function openPackRunModal(entry, onRanHere, prefill, useRecipe = false) {
+          if (retainerDialog || packsRunModal || packsSheetImport || packsHoursOpen || packsLifetime.signal.aborted) return;
+          if (!useRecipe && reviewHoursAvailable && entry.recipe_id === 'pull-billable-hours'
+            && entry.pack_slug === 'invoice-book' && entry.publisher_id === 'recued-core' && !prefill?.config && !prefill?.context) {
+            packsHoursOpen = true;
+            void openInvoiceHoursReview(doc, {
+              engagements: args => rpcConn.call('records.invoice_hours.engagements', args),
+              review: args => rpcConn.call('records.invoice_hours.review', args),
+              apply: switchWorkTracker.track((args: import('@recued/contracts').InvoiceHoursApplyRequest) =>
+                rpcConn.call('records.invoice_hours.apply', args, { replay: false })),
+              pendingHref: packAppViewAddress('invoice-book', 'list-pending-items').hash,
+              signal: packsLifetime.signal,
+            }).then(result => {
+              packsHoursOpen = false;
+              if (result === 'legacy') reviewHoursAvailable = false;
+              if (result) openPackRunModal(entry, onRanHere, prefill, true);
+            });
+            return;
+          }
           // A held run's result replaces its "held" note once the owner
           // approves it — in the tray, on another device, anywhere.
           const onRan = onRanHere === undefined
@@ -11826,6 +12372,7 @@ export const bootstrapWebclient = async (
             ...(options.document !== undefined ? { document: options.document } : {}),
             initialTab: 'run',
             execute: switchWorkTracker.track(recipeExecuteCaller),
+            ...(prefill?.submit_label === undefined ? {} : { submitLabel: prefill.submit_label }),
             // D-320 — the Run tab's Connection lines (found missing here by a
             // visual pass: only the recipes and automation routes had them).
             connectionSlots: () => rpcConn.call('packs.connections.recipe', { recipe_id: entry.recipe_id }),
@@ -11931,6 +12478,24 @@ export const bootstrapWebclient = async (
               ),
             }
           : {}),
+        ...(ownerOperationProveCaller !== undefined
+          ? { ownerOperationProveCaller: switchWorkTracker.track(ownerOperationProveCaller) }
+          : {}),
+        ...(ownerOperationProofsCaller !== undefined ? { ownerOperationProofsCaller } : {}),
+        // Writing, removing and testing a check change the server, so a switch waits for them, as for the proof's test.
+        ...(ownerChecksRpc !== undefined
+          ? {
+              ownerChecksRpc: {
+                list: ownerChecksRpc.list,
+                write: switchWorkTracker.track(ownerChecksRpc.write),
+                remove: switchWorkTracker.track(ownerChecksRpc.remove),
+                test: switchWorkTracker.track(ownerChecksRpc.test),
+                recipes: ownerChecksRpc.recipes,
+              },
+            }
+          : {}),
+        // A read: a switch never waits for it.
+        ...(ownerSettingsCountCaller !== undefined ? { ownerSettingsCountCaller } : {}),
         // The Access panel's contract rows ride the SAME flag family as the
         // grant callers (enableContractsPanel) — the local-tools contracts
         // caller alone would strand the panel when local-tools is disabled.
@@ -11972,7 +12537,11 @@ export const bootstrapWebclient = async (
           activeHash = hash;
         },
         subscribe: subscriber.on,
-      }));
+      });
+      return withTrackedServerSwitchWork({ ...mountedPacks,
+        hasInFlightWork: () => retainerDialog?.writing() === true || mountedPacks.hasInFlightWork(),
+        dispose() { packsLifetime.abort(); mountedPacks.dispose(); },
+      });
     }
     if (route === 'recipes') {
       activeSettingsRoute = null;
@@ -12042,6 +12611,7 @@ export const bootstrapWebclient = async (
           // at #automation; bundled recipes also get a quick auto-run toggle.
           dishesListCaller: automationDishesListCaller,
           schedulesListCaller: automationSchedulesListCaller,
+          workingDaySchedulePreview,
           schedulesCreateCaller: switchWorkTracker.track(createRecipeSchedule),
           preapprovalPrepareCaller: switchWorkTracker.track(request => rpcConn.call('preapproval.prepare', request)),
           onPreapprovalPrepared: result => {
@@ -12069,6 +12639,7 @@ export const bootstrapWebclient = async (
           // starts from. Also the guided import's "remember these columns"
           // (the main dish's settings).
           dishesCreateCaller: switchWorkTracker.track(automationDishesCreateCaller),
+          aiAutomationModels,
           dishesUpdateCaller: switchWorkTracker.track(automationDishesUpdateCaller),
           dishesDeleteCaller: switchWorkTracker.track(automationDishesDeleteCaller),
           dishesDefaultsCaller: (args) => rpcConn.call('dishes.defaults', args),
@@ -12107,6 +12678,7 @@ export const bootstrapWebclient = async (
           ...(hashSource !== null && initialRecipeId !== undefined
             ? { initialRecipeId }
             : {}),
+          ...(recipeReviewReturn !== undefined ? { initialRunReviewReturn: recipeReviewReturn } : {}),
           // Recipe list/detail history writes must update the router cache
           // explicitly, just like Packs and Automation do.
           onHashSync: (hash) => {
@@ -12115,6 +12687,7 @@ export const bootstrapWebclient = async (
           subscribe: subscriber.on,
         }));
       let recipeDiscover: ReturnType<typeof mountRecipeDiscovery> | null = null;
+      const recipeBrowseHash = activeHash;
       const library = mountDiscoverySurface({
         root: appShell.contentRoot,
         ...(recipeInstallReturn !== undefined ? { backToChatHref: serializeChatAnswerAddress(recipeInstallReturn) } : {}),
@@ -12129,6 +12702,17 @@ export const bootstrapWebclient = async (
             ...(options.document !== undefined ? { document: options.document } : {}),
             installBySlug: switchWorkTracker.track(recipeInstallBySlugCaller),
             listInstalled: recipesListCaller,
+            openPack: (slug) => {
+              if (recipeDiscover === null || activeHash !== recipeBrowseHash) return;
+              const toHash = serializeShellRoute('packs', slug);
+              recipeDiscoveryHandoff = {
+                fromHash: recipeBrowseHash,
+                toHash,
+                browse: recipeDiscover.captureBrowseState(),
+              };
+              navigateHash(toHash);
+            },
+            ...(recipeDiscoverReturn === undefined ? {} : { initialBrowse: recipeDiscoverReturn }),
             // Deps box — resolve the recipe's depends_on against the pack roster
             // and co-install missing packs in the consent dialog. Both gate on
             // the packs feature (absent ⇒ one-click install).
@@ -12151,16 +12735,19 @@ export const bootstrapWebclient = async (
                   },
                 }
               : {}),
-            ...(recipeInstallIntent !== undefined
+            ...(recipeInstallIntent !== undefined && recipeDiscoverReturn === undefined
               ? { initialInstallRecipeId: recipeInstallIntent }
               : {}),
             subscribe: subscriber.on,
           });
           return recipeDiscover;
         },
-        ...(recipeInstallIntent !== undefined
+        ...(recipeInstallIntent !== undefined || recipeDiscoverReturn !== undefined
           ? { initialTab: 'discover' as const }
           : {}),
+        onTabChange: (tab) => {
+          if (tab === 'installed') recipeDiscover?.panel.closePreview();
+        },
         // "Parse the version regularly" — on each return to Discover, re-run the
         // current query AND re-read the installed roster's catalogue versions,
         // so upgrade badges reflect fresh upstream versions. (Server search +
@@ -12172,7 +12759,13 @@ export const bootstrapWebclient = async (
       });
       return withTrackedServerSwitchWork({
         ...library,
+        dispose: () => {
+          recipeDiscover = null;
+          library.dispose();
+        },
         whenRunReviewReturnReady: () => installedRecipes?.whenLoaded() ?? Promise.resolve(),
+        captureRecipeResultForReview: (recipeId, runId) => library.activeTab() === 'installed'
+          ? installedRecipes?.captureRunReviewResult(recipeId, runId) : undefined,
       });
     }
     // D-291 — ONE mount for both surfaces. `#views/<id>` renders the Data route
@@ -12180,11 +12773,38 @@ export const bootstrapWebclient = async (
     // give two compositions that must stay identical by hand.
     if (route === 'data' || route === 'views') {
       activeSettingsRoute = null;
+      if (route === 'data' && offlineFileSave && deepLinkSegment('data') === OFFLINE_FILES_SEGMENT) {
+        const id = deepLinkSegment('data', 1);
+        return mountOfflineFiles({
+          ...offlineFileSave, root: appShell.contentRoot,
+          ...(id !== undefined ? { id } : {}),
+          onRemove: () => navigateHash(offlineFilesHref()),
+        });
+      }
+      if (route === 'data' && offlineCalendar && deepLinkSegment('data') === OFFLINE_CALENDAR_SEGMENT) {
+        const id = deepLinkSegment('data', 1);
+        return mountOfflineCalendar({
+          root: appShell.contentRoot, store: offlineCalendar,
+          ...(id !== undefined ? { id } : {}),
+          verifyPair: verifyOfflinePair,
+          onRemove: () => navigateHash(offlineCalendarHref()),
+        });
+      }
+      const initialPollEvent = (hashSource?.getHash() ?? activeHash) === '#data/calendar' ? pendingPollEvent : undefined;
+      pendingPollEvent = undefined;
       const initialReplyMail = pendingReplyMail?.hash === (hashSource?.getHash() ?? activeHash) ? pendingReplyMail.ref : undefined;
       pendingReplyMail = undefined;
       const parsedDataRoute = hashSource === null
         ? null
         : parseShellRoute(hashSource.getHash());
+      const procedureAddress = parsedDataRoute ? parseNoteProcedureAddress(parsedDataRoute) : null;
+      if (procedureAddress) return withTrackedServerSwitchWork(mountNoteProcedure({
+        root: appShell.contentRoot, address: procedureAddress, callers: noteProcedureCallers, serverTimeZone: getServerTimeZone,
+      }));
+      const sharedFileLaunch = parseSharedFileLaunch(hashSource?.getHash() ?? activeHash);
+      const sharedNoteLaunch = parseSharedNoteLaunch(hashSource?.getHash() ?? activeHash);
+      const bridgeNoteClipId = parseBridgeNoteClipHash(hashSource?.getHash() ?? activeHash);
+      const allMailInboxes = (hashSource?.getHash() ?? activeHash) === ALL_INBOXES_HREF;
       const collectionSourceSlug = parsedDataRoute === null ? null
         : parseFileSourceSlug(parsedDataRoute) ?? parseMailSourceSlug(parsedDataRoute);
       const sourceRecordAddress = parsedDataRoute === null
@@ -12220,6 +12840,7 @@ export const bootstrapWebclient = async (
       return withTrackedServerSwitchWork(bootstrapSavedDataRoute({
         openReceivedReply,
         ...(initialReplyMail ? { initialMailReference: initialReplyMail } : {}),
+        ...(initialPollEvent ? { initialPollEvent } : {}),
         taskBlockerNavigation,
         todayReminderNavigation,
         // D-269 — the SERVER's zone for durable, server-evaluated stamps.
@@ -12241,6 +12862,7 @@ export const bootstrapWebclient = async (
           ? { savedViewId: parsedDataRoute.segments[0] }
           : {}),
         chrome: route === 'views' ? 'views' : 'data',
+        directoryNavigation: savedViewDirectoryNavigation,
         viewSearchReturn: readSavedViewSearchVisit(doc, rpcConn, hashSource?.getHash() ?? ''),
         savedViewSearchCallers: { list: savedViewsListCaller, get: savedViewsGetCaller,
           observe: changed => reconnect(() => changed()),
@@ -12305,6 +12927,8 @@ export const bootstrapWebclient = async (
             },
             observe: changed => {
               const offs = [subscriber.on('approval', () => changed()), subscriber.on('notification.ask', () => changed()),
+                // D-410 slice 10, part 3 — an ask listed with no notice anywhere.
+                subscriber.on('notification.ask_listed', () => changed()),
                 subscriber.on('notification.ask_closed', () => changed()), reconnect(() => changed())];
               if (onApprovalChanged) offs.push(onApprovalChanged(() => changed()));
               if (pendingChatPlansStore) offs.push(pendingChatPlansStore.subscribe(() => changed('plan')));
@@ -12322,15 +12946,124 @@ export const bootstrapWebclient = async (
           pendingPromptRecovery = { hash, entry: structuredClone(entry) }; navigateHash(hash); return true;
         },
         projectItemsCaller: dataProjectItemsCaller, projectAttentionCaller: dataProjectAttentionCaller, projectViewMemory,
+        projectReplanCallers: {
+          review: args => rpcConn.call('work_entity.project.replan.review', args),
+          apply: switchWorkTracker.track(args => rpcConn.call('work_entity.project.replan.apply', args, { replay: false })),
+        },
+        projectWorkHoldCallers: {
+          review: args => rpcConn.call('work_entity.project.work_hold.review', args),
+          apply: switchWorkTracker.track(args => rpcConn.call('work_entity.project.work_hold.apply', args, { replay: false })),
+        },
+        projectDatePlanCallers: {
+          read: args => rpcConn.call('work_entity.project.date_plan.read', args),
+          save: switchWorkTracker.track(args => rpcConn.call('work_entity.project.date_plan.save', args, { replay: false })),
+        },
+        projectCloseoutCallers: {
+          review: args => rpcConn.call('work_entity.project.closeout.review', args),
+          apply: switchWorkTracker.track(args => rpcConn.call('work_entity.project.closeout.apply', args, { replay: false })),
+          history: args => rpcConn.call('work_entity.project.closeout.history', args),
+        },
+        taskMailUpdateCaller: switchWorkTracker.track(args => rpcConn.call('work_entity.task.updates.add', args, { replay: false })),
+        projectConversationCallers: {
+          list: args => rpcConn.call('work_entity.project.conversations.list', args),
+          link: switchWorkTracker.track(args => rpcConn.call('work_entity.project.conversations.link', args, { replay: false })),
+          unlink: switchWorkTracker.track(args => rpcConn.call('work_entity.project.conversations.unlink', args, { replay: false })),
+        },
+        projectFilesCallers: {
+          list: args => rpcConn.call('work_entity.project.files.list', args),
+          attach: switchWorkTracker.track(args => rpcConn.call('work_entity.project.files.attach', args, { replay: false })),
+          detach: switchWorkTracker.track(args => rpcConn.call('work_entity.project.files.detach', args, { replay: false })),
+        },
+        noteFilesCallers: {
+          list: args => rpcConn.call('work_entity.note.files.list', args),
+          attach: switchWorkTracker.track(args => rpcConn.call('work_entity.note.files.attach', args, { replay: false })),
+          detach: switchWorkTracker.track(args => rpcConn.call('work_entity.note.files.detach', args, { replay: false })),
+        },
+        projectTimeCaller: args => rpcConn.call('work_entity.project.time.read', args),
+        projectTimeEstimateCaller: switchWorkTracker.track(args => rpcConn.call('work_entity.project.time.estimate', args, { replay: false })),
         projectCopyCallers: {
           source: args => rpcConn.call('work_entity.project.copy.source', args),
           create: switchWorkTracker.track(args => rpcConn.call('work_entity.project.copy.create', args)),
+          ...(projectCopyDestinationClient && commitServerSwitch ? {
+            transfer: {
+              destinations: projectCopyDestinationClient.destinations,
+              export: args => rpcConn.call('work_entity.project.copy.export', args),
+              create: switchWorkTracker.track(projectCopyDestinationClient.create),
+              open: async (destination, result) => {
+                if (currentServerSwitchWorkState() !== 'clean') {
+                  throw new Error('Finish the current work before opening the copy on the other server.');
+                }
+                await commitServerSwitch!(destination.id, 'clean', [], { destination, projectId: result.project_id });
+              },
+            },
+          } : {}),
         },
         workEntityGetCaller: dataWorkEntityGetCaller,
+        bookingIntakeResponseCaller: record_id => rpcConn.call('reception.record.open', { record_id }),
+        noteShareCallers: {
+          review: args => rpcConn.call('work_entity.note.share.review', args),
+          create: switchWorkTracker.track(args => rpcConn.call('work_entity.note.share.create', args, { replay: false })),
+          revoke: switchWorkTracker.track(args => rpcConn.call('work_entity.note.share.revoke', args, { replay: false })),
+        },
+        noteProcedureHref,
+        noteVersionCallers: {
+          list: args => rpcConn.call('work_entity.note.versions.list', args),
+          preview: args => rpcConn.call('work_entity.note.versions.preview', args),
+          restore: switchWorkTracker.track(args => rpcConn.call('work_entity.note.versions.restore', args)),
+        },
+        noteAppendCallers: {
+          review: args => rpcConn.call('work_entity.note.append.review', args),
+          apply: switchWorkTracker.track(args => rpcConn.call('work_entity.note.append.apply', args, { replay: false })),
+        },
+        noteTaskTrackingCallers: {
+          review: args => rpcConn.call('work_entity.note.task_tracking.review', args),
+          apply: switchWorkTracker.track(args => rpcConn.call('work_entity.note.task_tracking.apply', args, { replay: false })),
+        },
+        noteChecklistStartCaller: switchWorkTracker.track(args => rpcConn.call('work_entity.note.task_tracking.start', args, { replay: false })),
+        noteMarkdownImportCallers: {
+          preview: args => rpcConn.call('work_entity.note.markdown_import.preview', args),
+          apply: switchWorkTracker.track(args => rpcConn.call('work_entity.note.markdown_import.apply', args, { replay: false })),
+          relink: switchWorkTracker.track(args => rpcConn.call('work_entity.note.markdown_import.relink', args, { replay: false })),
+          upload: (file, markdown_import, progress, signal) => createSheetImportUploader({
+            callers: { create: dataUploadCreateCaller, probe: dataUploadProbeCaller, delete: dataUploadDeleteCaller,
+              finalize: args => dataUploadFinalizeCaller({ ...args, markdown_import }),
+            },
+            connect: uploadConnectFactory,
+          })(file, progress, signal),
+        },
         onOwnerRecordOpened: ref => { void rpcConn.call('yours.change', { action: 'navigation.open', ref }).catch(() => {}); },
         workEntityUpsertCaller: dataWorkEntityUpsertCaller,
         taskMarkDoneCaller: dataTaskMarkDoneCaller,
+        taskDeadlineCallers: {
+          review: args => rpcConn.call('work_entity.task.deadlines.review', args),
+          apply: switchWorkTracker.track(args => rpcConn.call('work_entity.task.deadlines.apply', args, { replay: false })),
+        },
+        taskDateBatchCallers: {
+          write: switchWorkTracker.track(args => rpcConn.call('work_entity.task.date_batch.write', args, { replay: false })),
+          review: args => rpcConn.call('work_entity.task.date_batch.review', args),
+          undo: switchWorkTracker.track(args => rpcConn.call('work_entity.task.date_batch.undo', args, { replay: false })),
+        },
         taskRepeatChangeCaller: switchWorkTracker.track(args => rpcConn.call('work_entity.task.repeat.change', args)),
+        taskChecklistSetCheckedCaller: switchWorkTracker.track(args => rpcConn.call('work_entity.task.checklist.set_checked', args, { replay: false })),
+        taskHandoffCallers: {
+          read: args => rpcConn.call('work_entity.task.handoff.read', args),
+          create: switchWorkTracker.track(args => rpcConn.call('work_entity.task.handoff.create', args)),
+          revoke: switchWorkTracker.track(args => rpcConn.call('work_entity.task.handoff.revoke', args)),
+          batch: {
+            review: args => rpcConn.call('work_entity.task.handoff.batch.review', args),
+            create: switchWorkTracker.track(args => rpcConn.call('work_entity.task.handoff.batch.create', args, { replay: false })),
+            revoke: switchWorkTracker.track(args => rpcConn.call('work_entity.task.handoff.batch.revoke', args, { replay: false })),
+          },
+        },
+        taskTimeCallers,
+        taskPendingTitleCallers: {
+          review: args => rpcConn.call('work_entity.task.pending_title.review', args),
+          useSource: switchWorkTracker.track(args => rpcConn.call('work_entity.task.pending_title.use_source', args, { replay: false })),
+        },
+        taskDuplicateCallers: {
+          review: args => rpcConn.call('work_entity.task.duplicates.review', args),
+          change: switchWorkTracker.track(args => rpcConn.call('work_entity.task.duplicates.change', args, { replay: false })),
+        },
         commitmentCloseCaller: dataCommitmentCloseCaller,
         refundCreditCallers: {
           read: args => rpcConn.call('work_entity.refund_credits.read', args),
@@ -12340,12 +13073,28 @@ export const bootstrapWebclient = async (
           readMany: async refs => (await rpcConn.call('yours.spheres', { refs })).placements,
           change: switchWorkTracker.track(input => rpcConn.call('yours.change', input)) },
         workEntityDeleteCaller: dataWorkEntityDeleteCaller,
+        deletedWorkCallers: {
+          list: args => rpcConn.call('work_entity.deleted.list', args),
+          restore: switchWorkTracker.track(args => rpcConn.call('work_entity.deleted.restore', args)),
+        },
         contactListCaller: dataContactListCaller,
+        contactRecipientGroupCallers: {
+          list: () => rpcConn.call('contact.recipient_groups.list', {}),
+          get: args => rpcConn.call('contact.recipient_groups.get', args),
+          save: switchWorkTracker.track(args => rpcConn.call('contact.recipient_groups.save', args, { replay: false })),
+          remove: switchWorkTracker.track(args => rpcConn.call('contact.recipient_groups.delete', args, { replay: false })),
+        },
         contactGetCaller: dataContactGetCaller,
-        contactHistoryCaller: id => rpcConn.call('yours.read', { contact_id: id }),
+        contactMailAutomationSetCaller: switchWorkTracker.track(args => rpcConn.call('contact.mail_automation.set', args)),
+        // D-410 slice 12a, step 1 — the owner's stop list, beside the pause.
+        contactStopListSetCaller: switchWorkTracker.track(args => rpcConn.call('contact.stop_list.set', args)),
+        contactHistoryCaller: (id, excludeInteractions) => rpcConn.call('yours.read', {
+          contact_id: id, ...(excludeInteractions ? { exclude_contact_interactions: true } : {}),
+        }),
         // D-336 slice D — the notes whose claim names this contact (a read).
         contactClaimsCaller: contact => rpcConn.call('memory.claims', { contact }),
         contactEpisodeHideCaller: switchWorkTracker.track(id => rpcConn.call('yours.change', { action: 'episode.hide', id })),
+        contactInteractionChangeCaller: switchWorkTracker.track(input => rpcConn.call('yours.change', input, { replay: false })),
         contactContributionsCaller: dataContactContributionsCaller,
         contactUpsertCaller: dataContactUpsertCaller,
         contactDeleteCaller: dataContactDeleteCaller,
@@ -12402,41 +13151,105 @@ export const bootstrapWebclient = async (
         collectionListInstancesCaller: dataCollectionListInstancesCaller,
         collectionListCaller: dataCollectionListCaller,
         collectionGetCaller: dataCollectionGetCaller,
+        bookingCalendarConflictsCaller: args => rpcConn.call('collection.calendar.booking.conflicts', args),
+        calendarNeedsReplyCaller: args => rpcConn.call('collection.calendar.event.needs_reply', args),
+        calendarLinkedTimeCallers: {
+          list: args => rpcConn.call('collection.calendar.event.linked_time.list', args),
+          review: args => rpcConn.call('collection.calendar.event.linked_time.review', args),
+          move: switchWorkTracker.track(args => rpcConn.call('collection.calendar.event.linked_time.move', args, { replay: false })),
+        },
+        calendarMeetingNoteCallers: {
+          get: args => rpcConn.call('work_entity.meeting_note.get', args),
+          change: switchWorkTracker.track(args => rpcConn.call('work_entity.meeting_note.change', args, { replay: false })),
+        },
+        onRescheduleCalendarWithPoll: (ref, snapshot) => {
+          if (!snapshot.availability_poll || !snapshot.incarnation) return;
+          const { event } = snapshot;
+          pendingReschedulePoll = {
+            target: {
+              calendar: { slug: ref.slug, calendar_id: event.calendar_id, incarnation: snapshot.incarnation },
+              source_id: ref.source_id, expected_version: snapshot.resource_version,
+            },
+            title: event.summary.trim().replace(/[\x00-\x1f\x7f]+/g, ' ') || 'Untitled meeting',
+            guests: snapshot.availability_poll.guests,
+            duration: (event.end_at - event.start_at) / 60_000,
+            eventHref: calendarEventContextHref({ slug: ref.slug, recordId: event.record_id }),
+          };
+          navigateHash(receptionPollAddress('reschedule'));
+        },
         calendarEventCallers: {
           overlaps: args => rpcConn.call('collection.calendar.event.overlaps', args),
+          availability: args => rpcConn.call('collection.calendar.event.availability', args),
           get: args => rpcConn.call('collection.calendar.event.get', args),
+          timeBlocks: {
+            review: args => rpcConn.call('collection.calendar.event.time_block.review', args),
+            save: switchWorkTracker.track(args => rpcConn.call('collection.calendar.event.time_block.save', args, { replay: false })),
+          },
+          remindBefore: switchWorkTracker.track(args => rpcConn.call('reminder.create_for_event', args)),
+          followUpPrompt: args => args.action === 'list'
+            ? rpcConn.call('chat.schedule.event_follow_up', args)
+            : switchWorkTracker.track(() => rpcConn.call('chat.schedule.event_follow_up', args, { replay: false }))(),
           update: switchWorkTracker.track(args => rpcConn.call('collection.calendar.event.update', args)),
           respond: switchWorkTracker.track(args => rpcConn.call('collection.calendar.event.respond', args)),
           delete: switchWorkTracker.track(args => rpcConn.call('collection.calendar.event.delete', args)),
           checkDeletion: args => rpcConn.call('collection.calendar.event.checkDeletion', args),
+          changeLocalSeries: switchWorkTracker.track(args => rpcConn.call('collection.calendar.event.series.change', args, { replay: false })),
           // D-407 slice 5 — the Occasion tick, as the owner's Yours change.
           occasion: switchWorkTracker.track(change => rpcConn.call('yours.change', change)),
         },
+        ...(offlineCalendar ? {
+          onSaveCalendarOffline: (ref, snapshot, signal) => openOfflineCalendarSave({
+            document: doc, store: offlineCalendar, verifyPair: verifyOfflinePair, ref, snapshot, signal,
+            callers: {
+              list: args => rpcConn.call('data.file.attachments.list', args),
+              preview: args => rpcConn.call('data.file.attachments.preview', args),
+              read: args => rpcConn.call('data.file.read', args, { timeout: 150_000 }),
+            },
+          }),
+        } : {}),
         calendarCreateCallers: {
           overlaps: args => rpcConn.call('collection.calendar.event.overlaps', args),
+          availability: args => rpcConn.call('collection.calendar.event.availability', args),
           destinations: () => rpcConn.call('collection.calendar.event.destinations', undefined),
           create: switchWorkTracker.track(args => rpcConn.call('collection.calendar.event.create', args)),
+        },
+        calendarBusyShareCallers: {
+          state: () => rpcConn.call('reception.calendar_busy.state'),
+          preview: args => rpcConn.call('reception.calendar_busy.preview', args),
+          create: switchWorkTracker.track(args => rpcConn.call('reception.calendar_busy.create', args, { replay: false })),
+          link: link_id => rpcConn.call('reception.calendar_busy.link', { link_id }),
+          revoke: switchWorkTracker.track(link_id => rpcConn.call('reception.calendar_busy.revoke', { link_id }, { replay: false })),
+        },
+        calendarImportCallers: {
+          review: args => rpcConn.call('collection.calendar.event.import.review', args, { replay: false }),
+          apply: switchWorkTracker.track(args => rpcConn.call('collection.calendar.event.import.apply', args, { replay: false })),
         },
         mailMessageCallers: {
           followUps: mailFollowUpCallers,
           attachments: args => rpcConn.call('collection.mail.message.attachments', args),
+          attachmentVersion: switchWorkTracker.track(args => rpcConn.call('collection.mail.message.attachment.version', args)),
           get: args => rpcConn.call('collection.mail.message.get', args),
           conversation: args => rpcConn.call('collection.mail.conversation.get', args),
           updateState: switchWorkTracker.track(args => rpcConn.call('collection.mail.message.updateState', args)),
+          labels: args => rpcConn.call('collection.mail.labels.list', args),
+          updateLabels: switchWorkTracker.track(args => rpcConn.call('collection.mail.message.updateLabels', args, { replay: false })),
+          move: args => args.action === 'move'
+            ? switchWorkTracker.track(() => rpcConn.call('collection.mail.message.move', args))()
+            : rpcConn.call('collection.mail.message.move', args),
+          allInboxes: args => rpcConn.call('collection.mail.inbox.all', args),
+          inboxList: args => rpcConn.call('collection.mail.inbox.list', args),
+          snooze: switchWorkTracker.track(args => rpcConn.call('collection.mail.conversation.snooze', args)),
         },
         mailCompose: {
           recovery: mailRecovery,
+          draftModels: composeDraftModels,
           askChatAboutDraft: composeAskChat,
+          calendarTimes: composeCalendarTimes,
           serverTimeZone: getServerTimeZone,
           drafts: mailDraftCallers, replyWatch: composeReplyWatch,
           listMailInstances: () => rpcConn.call('collection.mail.list', undefined),
           runExecute: args => rpcConn.call('execute', { ...args, trigger_source: 'manual' }, { timeout: WEBCLIENT_RUN_RPC_TIMEOUT_MS }),
-          listFiles: () => listComposeFiles(dataMirrorSearchCaller),
-          pickFiles: async (selected, signal) => {
-            const inventory = await listComposeFiles(dataMirrorSearchCaller);
-            if (signal?.aborted === true) return [];
-            return openFilePickPanel(doc, inventory, selected, signal);
-          },
+          ...composeFileDeps,
         },
         collectionSearchAllCaller: dataCollectionSearchAllCaller,
         documentSearchCallers: {
@@ -12451,9 +13264,32 @@ export const bootstrapWebclient = async (
         ...(hashSource ? {initialRecordsTarget:parseRecordsRecordAddress(parseShellRoute(hashSource.getHash())) ?? undefined} : {}),
         recordsNamespaceListCaller: dataRecordsNamespaceListCaller,
         customerDecisionWatches,
+        documentUploadCallers,
+        documentChecklistCallers,
+        monthlyDocumentCallers,
+        purchaseRequestCallers,
         recordsKindListCaller: dataRecordsKindListCaller,
         recordsSearchCaller: dataRecordsSearchCaller,
         recordsGetCaller: dataRecordsGetCaller,
+        recordsRecipeBatchCallers,
+        recordsFieldEditCallers,
+        recordsDuplicateCallers,
+        recordsImportUndoCallers,
+        recordsHistoryListCaller: args => rpcConn.call('records.changes.history', args),
+        recordsRelatedCallers: {
+          list: args => rpcConn.call('records.related.list', args),
+          link: switchWorkTracker.track(args => rpcConn.call('records.related.link', args, { replay: false })),
+          unlink: switchWorkTracker.track(args => rpcConn.call('records.related.unlink', args, { replay: false })),
+        },
+        recordsChangeReviewCallers: {
+          read: args => rpcConn.call('records.changes.review', args),
+          undo: {
+            get: args => rpcConn.call('local_undo.get', args),
+            review: args => rpcConn.call('local_undo.review', args),
+            decide: switchWorkTracker.track(args => rpcConn.call('local_undo.decide', args)),
+          },
+        },
+        recordsTrashCallers,
         recordsDeleteCaller: dataRecordsDeleteCaller,
         recordsRetentionListCaller: dataRecordsRetentionListCaller,
         recordsExportCaller: dataRecordsExportCaller,
@@ -12463,6 +13299,14 @@ export const bootstrapWebclient = async (
         recordsOutboxRetireCaller: dataRecordsOutboxRetireCaller,
         recordsPurgeCaller: dataRecordsPurgeCaller,
         uploadCreateCaller: dataUploadCreateCaller,
+        sharedFiles: trackedSharedFiles,
+        sharedFileLaunch,
+        sharedNotes: trackedSharedNotes,
+        sharedNoteLaunch,
+        ...(bridgeNoteClipId ? { initialBridgeNoteClip: {
+          id: bridgeNoteClipId,
+          take: (id: string) => rpcConn.call('bridge.noteClip.take', { id }, { timeout: 10_000 }),
+        } } : {}),
         fileAttachmentReturn: pendingYoursFileAttachment,
         uploadProbeCaller: dataUploadProbeCaller,
         uploadFinalizeCaller: dataUploadFinalizeCaller,
@@ -12470,9 +13314,16 @@ export const bootstrapWebclient = async (
         uploadConnectFactory,
         fileReadCaller: dataFileReadCaller,
         fileListCaller: args => rpcConn.call('data.file.attachments.list', args),
+        ...(offlineFileSave ? {
+          onKeepFileOffline: (selection, signal) => openOfflineFileSave(offlineFileSave, selection, signal),
+        } : {}),
         filePreviewCallers: {
           preview: args => rpcConn.call('data.file.attachments.preview', args, { timeout: 150_000 }),
           convert: args => rpcConn.call('data.file.attachments.convert', args, { timeout: 150_000 }),
+          ocr: args => {
+            const invoke = () => rpcConn.call('data.file.attachments.ocr', args, { timeout: 30_000, replay: false });
+            return args.action === 'start' || args.action === 'save' ? switchWorkTracker.track(invoke)() : invoke();
+          },
           read: args => rpcConn.call('data.file.read', args, { timeout: 150_000 }),
         },
         fileChatCallers: {
@@ -12489,6 +13340,10 @@ export const bootstrapWebclient = async (
             get: args => rpcConn.call('data.file.attachments.remote.get', args),
             importFile: args => rpcConn.call('data.file.attachments.import', args, { timeout: 150_000 }),
           },
+        },
+        onAskConnectedPdf: context => {
+          recordChatDeps.go(serializeShellRoute('chat', 'new'),
+            { text: '', protected: true, modelSourceId: null, connectedPdfContext: context });
         },
         onUseFileInChat: ({ file, sessionId }) => {
           const hash = sessionId === null ? serializeShellRoute('chat', 'new') : serializeShellRoute('chat', 'session', sessionId);
@@ -12529,6 +13384,36 @@ export const bootstrapWebclient = async (
         fileRenameCaller: args => switchWorkTracker.track((input: typeof args) => rpcConn.call('data.file.rename', input))(args),
         fileMutateCaller: args => switchWorkTracker.track((input: typeof args) => rpcConn.call('data.file.mutate', input))(args),
         fileRestoreVersionCaller: switchWorkTracker.track(args => rpcConn.call('data.file.versions.restore', args)),
+        cloudFileUpdateCaller: args => args.action === 'save'
+          ? switchWorkTracker.track((input: typeof args) => rpcConn.call('data.file.attachments.cloud_update', input, { replay: false }))(args)
+          : rpcConn.call('data.file.attachments.cloud_update', args, { timeout: 150_000, replay: false }),
+        fileVersionCompareCallers: {
+          read: args => rpcConn.call('data.file.versions.text', args, { timeout: 150_000 }),
+          convert: args => rpcConn.call('data.file.attachments.convert', args, { timeout: 150_000 }),
+        },
+        fileVersionRequestCallers: {
+          get: args => rpcConn.call('reception.file_version_request.get', args),
+          change: switchWorkTracker.track(args => rpcConn.call('reception.file_version_request.change', args)),
+        },
+        fileRecipeBatchCallers: {
+          list: args => rpcConn.call('data.file.recipe_batch.list', args),
+          preview: args => rpcConn.call('data.file.recipe_batch.preview', args),
+          start: switchWorkTracker.track(args => rpcConn.call('data.file.recipe_batch.start', args, { replay: false })),
+          stop: switchWorkTracker.track(args => rpcConn.call('data.file.recipe_batch.stop', args, { replay: false })),
+        },
+        fileDownloadLinkCallers: {
+          list: args => rpcConn.call('data.file.download_links.list', args),
+          listActive: args => rpcConn.call('data.file.download_links.list_active', args),
+          create: switchWorkTracker.track(args => rpcConn.call('data.file.download_links.create', args)),
+          createRecipient: switchWorkTracker.track(args => rpcConn.call('data.file.download_links.create_recipient', args)),
+          listRecipientSenders: async () => (await rpcConn.call('collection.mail.list', undefined)).instances
+            .filter(mailbox => mailbox.send_capable && mailbox.auth_state !== 'expired' && mailbox.auth_state !== 'unauthorized'),
+          revoke: switchWorkTracker.track(args => rpcConn.call('data.file.download_links.revoke', args)),
+          createSet: switchWorkTracker.track(args => rpcConn.call('data.file.download_links.create_set', args)),
+          revokeSet: switchWorkTracker.track(args => rpcConn.call('data.file.download_links.revoke_set', args)),
+          versions: async args => (await rpcConn.call('data.file.usage', args)).version_history,
+          replaceSetVersion: switchWorkTracker.track(args => rpcConn.call('data.file.download_links.replace_set_version', args, { replay: false })),
+        },
         // D-267 — Today's zero-state capture button. The SAME shared opener the
         // drawer seat and the chat composer chip use, so a capture made from
         // Today is indistinguishable from one made anywhere else.
@@ -12543,6 +13428,7 @@ export const bootstrapWebclient = async (
           : deepLinkSegment('data') !== undefined
             ? { initialTab: deepLinkSegment('data') }
             : {}),
+        ...(allMailInboxes ? { initialAllMailInboxes: true as const } : {}),
         ...(sourceRecordAddress !== null
           ? { initialCollectionSlug: sourceRecordAddress.collectionSlug }
           : collectionSourceSlug !== null ? { initialCollectionSlug: collectionSourceSlug } : {}),
@@ -12552,7 +13438,7 @@ export const bootstrapWebclient = async (
             ? { initialEntityId: sourceRecordVerificationAddress.recordId }
             : dataEntityVerificationAddress !== null
               ? { initialEntityId: dataEntityVerificationAddress.entityId }
-          : collectionSourceSlug === null && deepLinkSegment('data', 1) !== undefined
+          : !allMailInboxes && sharedFileLaunch === undefined && sharedNoteLaunch === undefined && bridgeNoteClipId === undefined && collectionSourceSlug === null && deepLinkSegment('data', 1) !== undefined
             ? { initialEntityId: deepLinkSegment('data', 1) }
             : {}),
         // D-315 §6 — the third level of a tab that has one (Mail facts).
@@ -12560,12 +13446,17 @@ export const bootstrapWebclient = async (
           && sourceRecordVerificationAddress === null
           && dataEntityVerificationAddress === null
           && collectionSourceSlug === null
+          && sharedFileLaunch === undefined
+          && sharedNoteLaunch === undefined
+          && bridgeNoteClipId === undefined
           && deepLinkSegment('data', 2) !== undefined
           ? { initialDetailId: deepLinkSegment('data', 2) }
           : {}),
         ...(sourceRecordAddress?.returnToChat !== undefined
           ? { chatReturn: sourceRecordAddress.returnToChat }
           : {}),
+        // D-410 part 5d, step 4a — a stored file opened to read it: its preview opens over its page.
+        ...(sourceRecordAddress?.preview === true ? { initialFilePreview: true as const } : {}),
         ...(sourceRecordAddress?.returnToRun !== undefined
           ? { logsReturn: sourceRecordAddress.returnToRun }
           : sourceRecordVerificationAddress !== null
@@ -12641,7 +13532,21 @@ export const bootstrapWebclient = async (
           () => rpcConn.call('preapproval.capabilities'),
         ),
         schedulesListCaller: automationSchedulesListCaller,
+        workingDaySchedulePreview,
+        closureCalendars: {
+          review: args => rpcConn.call('schedules.closure_calendars.review', args),
+          save: switchWorkTracker.track(args => rpcConn.call('schedules.closure_calendars.save', args, { replay: false })),
+        },
         schedulesRescheduleCaller: args => rpcConn.call('schedules.reschedule', args),
+        scheduleSkipCallers: {
+          preview: args => rpcConn.call('schedules.skip.preview', args),
+          change: switchWorkTracker.track(args => rpcConn.call('schedules.skip.change', args)),
+        },
+        schedulePauseCallers: {
+          preview: args => rpcConn.call('schedules.pause.preview', args),
+          change: switchWorkTracker.track(args => rpcConn.call('schedules.pause.change', args)),
+        },
+        scheduleFailureTestCaller: switchWorkTracker.track(args => rpcConn.call('recipe.capture.scheduled.set', args)),
         schedulesUpdateCaller: switchWorkTracker.track(
           automationSchedulesUpdateCaller,
         ),
@@ -12663,6 +13568,12 @@ export const bootstrapWebclient = async (
         dishesUpdateCaller: switchWorkTracker.track(
           automationDishesUpdateCaller,
         ),
+        dishGroups: {
+          list: (args) => rpcConn.call('dish_groups.list', args),
+          create: switchWorkTracker.track((args) => rpcConn.call('dish_groups.create', args)),
+          read: (args) => rpcConn.call('dish_groups.editor.get', args),
+          change: switchWorkTracker.track((args) => rpcConn.call('dish_groups.editor.change', args)),
+        },
         dishesDeleteCaller: switchWorkTracker.track(
           automationDishesDeleteCaller,
         ),
@@ -12670,6 +13581,69 @@ export const bootstrapWebclient = async (
           automationDishesCreateCaller,
         ),
         dishesHistoryCaller: automationDishesHistoryCaller,
+        // D-410 ruling 22, step 3c — Done, and the colleagues' waits the overview counts.
+        executionDoneListCaller: (args) => rpcConn.call('execution.done.list', args),
+        // D-410 ruling 23, step 23c — Needs you's stalled workflows, Close, and the quiet period's hours.
+        stalledWorkflowsCaller: () => rpcConn.call('execution.workflows.stalled', {}),
+        closeWorkflowCaller: (args) => rpcConn.call('execution.workflows.close', args),
+        setWorkflowQuietHoursCaller: (hours) => rpcConn.call('server.setConfigField',
+          { key: WORKFLOW_QUIET_SETTING, value: hours }),
+        // D-410 ruling 23, step 23e — a workflow's own page, the records' open ones, and a branch's replay.
+        workflowGetCaller: (args) => rpcConn.call('execution.workflows.get', args),
+        workflowListCaller: () => rpcConn.call('execution.workflows.list', {}),
+        replayWorkflowCaller: (args) => rpcConn.call('execution.workflows.replay', args),
+        ...(personWaitsCallers !== undefined ? { personWaitsListCaller: personWaitsCallers.list } : {}),
+        // D-410 slice 4b — an AI automation's log, on its dish's page.
+        aiAutomationCorrectionCaller: switchWorkTracker.track((request) => rpcConn.call('ai_automation.action.wrong_call', request)),
+        aiAutomationLogCaller: (request) => rpcConn.call('ai_automation.log.list', request),
+        // D-410 slice 4b — and its What it does: every piece of it, read where it is set.
+        aiAutomationWhatItDoesCaller: (request) => rpcConn.call('ai_automation.what_it_does', request),
+        // D-410 slice 9 (ruling 27) — and, beside its grid's choices, what each preset would have done.
+        aiAutomationRehearsalPresetsCaller: (request) => rpcConn.call('ai_automation.rehearsal.presets', request),
+        // D-410 slice 10, part 4 — and an email automation's busiest hour and day, which its limits follow.
+        aiAutomationLimitsHistoryCaller: (request) => rpcConn.call('ai_automation.limits.history', request),
+        // …and the messages its Notify first cells wait for, and turning one on, as Today's settings turn it on.
+        aiAutomationDayMessagesCaller: () => rpcConn.call('ai_automation.notify_first.messages', undefined),
+        aiAutomationDayMessageOnCaller: switchWorkTracker.track(async (timing: AiAutomationDayMessageTiming) => {
+          if (timing === 'your_day') await rpcConn.call('yours.change', { action: 'stream.update', stream: 'daily', settings: { enabled: true } });
+          else await rpcConn.call('yours.change', { action: 'close_day.update', settings: { enabled: true } });
+        }),
+        // D-410 slice 9, part 3 — and what it knows and reads: its notes, the owner's others, and its lookups.
+        aiAutomationKnowledgeReadCaller: (request) => rpcConn.call('ai_automation.knowledge.read', request),
+        // D-410 part 5d, step 4c — the seller's offers, for the orders a paid-documents automation works.
+        ...(sellerOverviewCaller !== undefined ? { aiAutomationOffersCaller: async () => (await sellerOverviewCaller()).offers ?? [] } : {}),
+        // D-410 part 5c, step 4a — and what a booking app can book, for where a Booking automation books.
+        aiAutomationBookingTypesCaller: (request) => rpcConn.call('ai_automation.booking.types', request),
+        // D-410 slice 12b, its fourth part — the mailboxes an automation's invoice reminders may go from.
+        aiAutomationReminderMailboxesCaller: (request) => rpcConn.call('ai_automation.invoice_reminders.mailboxes', request),
+        // D-410 slice 12e, its fifth part — what an email automation's tenants' setting offers.
+        aiAutomationTenantRequestsOffersCaller: (request) => rpcConn.call('ai_automation.tenant_requests.offers', request),
+        // D-410 slice 7, part 3 — and what it has learned, with End rule.
+        aiAutomationLearnedCallers: {
+          list: (request) => rpcConn.call('ai_automation.learned.list', request),
+          end: switchWorkTracker.track((request) => rpcConn.call('ai_automation.learned.end', request)),
+        },
+        // D-410 part 5e, step 1 — and its price recipe: the owner's recipes it may be, its try, and its keeping.
+        aiAutomationPriceCallers: {
+          recipes: () => rpcConn.call('collection.operation.ownerCheckRecipes', {}),
+          emails: async (query) => {
+            if (query) return rpcConn.call('mail.work.search', { query });
+            const inbox = await rpcConn.call('collection.mail.inbox.all', { unread: false });
+            return { emails: inbox.rows, warnings: inbox.sources.filter(source => source.status !== 'current')
+              .map(source => `${source.account} may be missing messages.`) };
+          },
+          tryIt: (request) => rpcConn.call('ai_automation.price_source.try', request),
+          keep: (request) => rpcConn.call('ai_automation.price_source.set', request),
+        },
+        // D-410 slice 10, part 4 — and Auto: its review, its switch, and Turn off Auto.
+        aiAutomationAutoCallers: {
+          review: (request) => rpcConn.call('ai_automation.auto.review', request),
+          switchOn: switchWorkTracker.track((request) => rpcConn.call('ai_automation.auto.switch_on', request)),
+          turnOff: switchWorkTracker.track((request) => rpcConn.call('ai_automation.auto.turn_off', request)),
+        },
+        // D-410 slice 4a — where an AI automation's AI may run, and what switching one back reopens.
+        aiAutomationModels,
+        preapprovalChoicesCaller: (args) => rpcConn.call('collection.contract.triggerPreapprovalChoices', args),
         // D-319 §5.4 — "Not switched on" → Switch on reads what a first dish
         // starts from; the Add dialog's Run tab runs.
         dishesDefaultsCaller: (args) => rpcConn.call('dishes.defaults', args),
@@ -12726,6 +13700,16 @@ export const bootstrapWebclient = async (
             ...(detail !== undefined && detail.length > 0
               ? { initialDetailId: detail }
               : {}),
+            // D-410 slice 4b — `#automation/dishes/<id>/log`: the dish's page, at its AI automation's log. Slice 9
+            // (ruling 27) — `…/settings`: at its settings.
+            ...(seg === 'dishes' && detail !== undefined && detail.length > 0 && (promptId === 'log' || promptId === 'settings')
+              ? { initialDetailPart: promptId }
+              : {}),
+            // D-410 slice 10 — `…/log/<kind>/<span>/<at>`: its log showing what a digest counted of it.
+            ...((): { initialLogCounted?: AiAutomationLogCounted } => {
+              const counted = hashSource !== null ? parseAiAutomationLogCounted(parseShellRoute(hashSource.getHash()).segments) : undefined;
+              return counted !== undefined ? { initialLogCounted: counted } : {};
+            })(),
           };
         })(),
         ...(options.now !== undefined ? { now: options.now } : {}),
@@ -12734,19 +13718,48 @@ export const bootstrapWebclient = async (
     }
     if (route === 'yours') {
       activeSettingsRoute = null;
+      const yoursSegments = hashSource ? parseShellRoute(hashSource.getHash()).segments : [];
+      const inventoryId = assetInventorySegment(yoursSegments);
+      if (inventoryId !== null) return withTrackedServerSwitchWork(mountAssetInventoryRoute({
+        root: appShell.contentRoot, id: inventoryId, navigate: navigateHash,
+        callers: {
+          list: offset => rpcConn.call('yours.inventory.list', { offset }),
+          read: id => rpcConn.call('yours.inventory.read', { id }),
+          start: switchWorkTracker.track(args => rpcConn.call('yours.inventory.start', args, { replay: false })),
+          mark: switchWorkTracker.track(args => rpcConn.call('yours.inventory.mark', args, { replay: false })),
+          finish: switchWorkTracker.track(args => rpcConn.call('yours.inventory.finish', args, { replay: false })),
+          readAssets: args => rpcConn.call('yours.read', args),
+        },
+      }));
       return withTrackedServerSwitchWork(bootstrapYoursRoute({
         container: appShell.contentRoot,
         continuityOwner: rpcConn,
         // D-407 slice 4 — the calendars an occasion's event can go in, for the choice made once.
         calendarDestinations: () => rpcConn.call('collection.calendar.event.destinations', undefined),
         context: input => rpcConn.call('yours.context', input),
+        reviewAssetReplacement: input => rpcConn.call('yours.asset.replace.review', input),
+        reviewServiceCorrection: input => rpcConn.call('yours.asset.service.review', input),
+        reviewLendingBlock: input => rpcConn.call('yours.asset.lending_block.review', input),
+        reviewLendingPause: input => rpcConn.call('yours.asset.lending_pause.review', input),
+        reviewKitReservation: input => rpcConn.call('yours.asset.kit_reservation.review', input),
+        reviewLoanTransfer: input => rpcConn.call('yours.asset.loan_transfer.review', input),
+        serviceAppointmentChoices: query => rpcConn.call('yours.asset.service.appointments', { query }),
+        // 2026-12-06 (D-342 §35) — a pursuit's tasks, added and ticked from its page.
+        pursuitTasks: {
+          add: input => rpcConn.call('work_entity.upsert', { kind: 'task', title: input.title, pursuit_ids: [input.pursuit_id] }, { replay: false }),
+          done: id => rpcConn.call('work_entity.task.mark_done', { id, done: true }, { replay: false }),
+        },
+        readingHistory: {
+          list: input => rpcConn.call('yours.asset.readings.history', input),
+          review: input => rpcConn.call('yours.asset.readings.review', input),
+        },
         writerSetup: {
           read: input => rpcConn.call('yours.writer.read', input),
           preview: input => rpcConn.call('yours.writer.preview', input),
           change: input => switchWorkTracker.track((args: typeof input) => rpcConn.call('yours.writer.change', args))(input),
         },
         subscribeReady: listener => ws.onState(state => { if (state === 'connected') listener(); }),
-        segments: hashSource ? parseShellRoute(hashSource.getHash()).segments : [],
+        segments: yoursSegments,
         read: input => rpcConn.call('yours.read', input),
         recordOpened: ref => { void rpcConn.call('yours.change', { action: 'navigation.open', ref }).catch(() => {}); },
         prepareFileUpload: asset => { pendingYoursFileAttachment = { assetId: asset.id, assetName: asset.name }; },
@@ -12772,9 +13785,11 @@ export const bootstrapWebclient = async (
         appleHealth: createAppleHealthConnect({ call: (method, params) => rpcConn.call(method, params as never) as Promise<unknown> }),
         // D-339 slice 12a — the owner's chats' switch for every Body's numbers, on a Body's page.
         bodyNumbers: { set: chats => rpcConn.call('contract.grant.body_numbers.write', { chats }) },
-        change: input => switchWorkTracker.track((args: typeof input) => rpcConn.call('yours.change', args))(input),
+        change: input => switchWorkTracker.track((args: typeof input) => rpcConn.call('yours.change', args,
+          args.action === 'asset.reservation.transfer' || args.action === 'asset.reservation.move' ? { replay: false } : undefined))(input),
         closeCommitment: dataCommitmentCloseCaller,
         contacts: async () => (await dataContactListCaller({ limit: 200 })).contacts,
+        searchContacts: dataContactListCaller,
         links: async id => (await rpcConn.call('link.forRecord', { collection: 'asset', id, direction: 'outbound' })).links,
         // D-336 slice D — the notes whose claim names this thing (a read).
         claims: asset => rpcConn.call('memory.claims', { asset }),
@@ -12799,14 +13814,29 @@ export const bootstrapWebclient = async (
       const todayViewSearchReturn = readSavedViewSearchVisit(doc, rpcConn, hashSource?.getHash() ?? '');
       const todayRoute = bootstrapTodayRoute({
         customerDecisionWatches,
+        // D-410 slice 10 — what waits to go, and Stop through each one's notice: the answer Approvals sends.
+        waiting: {
+          list: () => rpcConn.call('ai_automation.waiting.list', undefined),
+          answer: switchWorkTracker.track(args => rpcConn.call('notification.submitAnswer', args, { replay: false }),
+            { label: 'Stopping what waits to go', returnHref: serializeShellRoute('today'), returnLabel: 'View Today' }),
+        },
+        retainers: {
+          ...retainerCallers,
+          reminders: () => rpcConn.call('records.retainers.reminders', {}),
+          dismiss: switchWorkTracker.track(args => rpcConn.call('records.retainers.dismiss', args, { replay: false })),
+        },
+        taskTimeReview: { ...taskTimeCallers, pending: args => rpcConn.call('work_entity.task.time.pending', args) },
         ...(todayViewSearchReturn?.selection.definition.tab === 'today' ? { searchReturnHash: todayViewSearchReturn.hash } : {}),
         taskBlockerNavigation,
         reminderNavigation: todayReminderNavigation,
+        recordNavigation: todayRecordNavigation,
         container: appShell.contentRoot,
         callers: {
           followUpListCaller: mailFollowUpCallers.list,
           taskReplyWatchListCaller: mailFollowUpCallers.tasks?.list,
           proactiveTodayCaller: input => rpcConn.call('yours.today', input),
+          noteProceduresListCaller: noteProcedureCallers.list,
+          intakeRepliesListCaller: args => rpcConn.call('reception.intake_replies.list', args),
           reminderCallers: dataReminderCallers,
           spheres: { read: ref => rpcConn.call('yours.sphere', { ref }), readMany: async refs => (await rpcConn.call('yours.spheres', { refs })).placements,
             change: switchWorkTracker.track(input => rpcConn.call('yours.change', input)) },
@@ -12837,8 +13867,9 @@ export const bootstrapWebclient = async (
           // which names them on a server that keeps them, and Send to offers the channels set up.
           stream: {
             read: () => rpcConn.call('yours.agenda', undefined),
-            save: switchWorkTracker.track((stream: SituationStreamKind, settings: Partial<SituationStreamSettings>) =>
-              rpcConn.call('yours.change', { action: 'stream.update', stream, settings })),
+            // D-410 slice 10 — and whether its message holds what the AI automations did, only when the owner changed it.
+            save: switchWorkTracker.track((stream: SituationStreamKind, settings: Partial<SituationStreamSettings>, automations?: boolean) =>
+              rpcConn.call('yours.change', { action: 'stream.update', stream, settings, ...(automations !== undefined ? { automations } : {}) })),
             sendNow: switchWorkTracker.track((stream: SituationStreamKind) => rpcConn.call('yours.change', { action: 'stream.send_now', stream })),
             preview: async (stream: SituationStreamKind) => {
               const { preview } = await rpcConn.call('yours.change', { action: 'stream.preview', stream });
@@ -12876,6 +13907,8 @@ export const bootstrapWebclient = async (
           features: () => rpcConn.call('chat.setup.features', undefined),
           chatReady: async () => isAnyAiSourceConfigured((await rpcConn.call('server.getLLMConfig', undefined)).config),
           anyRecipe: () => hasAnyRecipe((request) => rpcConn.call('recipe.list', request)),
+          // D-410 slice 4b — a line for each AI automation, as the server words it from its What it does.
+          aiAutomations: () => rpcConn.call('ai_automation.setup', undefined),
           focusBlocks: {
             recipe: () => rpcConn.call('recipe.get', { recipe_id: FOCUS_BLOCK_RECIPE_ID }),
             calendars: () => rpcConn.call('collection.calendar.list', undefined),
@@ -12935,6 +13968,7 @@ export const bootstrapWebclient = async (
       const logsRecipeId = deepLinkSegment('logs', 1);
       return withTrackedServerSwitchWork(bootstrapLogsRoute({
         root: appShell.contentRoot,
+        ...(liveControlBubble === null ? {} : { onDesktopHistoryChange: liveControlBubble.setDocked }),
         ...(options.document !== undefined ? { document: options.document } : {}),
         listCaller: runsListCaller,
         ...(() => {
@@ -12948,10 +13982,58 @@ export const bootstrapWebclient = async (
           }) ?? {};
         })(),
         getCaller: runsGetCaller,
+        keepRunCaller: switchWorkTracker.track(args => rpcConn.call('execution.keep', args, { replay: false })),
+        runRetry: {
+          prepare: async args => {
+            const prepared = await rpcConn.call('execution.retry.prepare', args);
+            const recipeId = { recipe_id: prepared.recipe_id };
+            const [{ recipe }, listed] = await Promise.all([
+              rpcConn.call('recipe.get', recipeId),
+              prepared.dish_id === undefined ? undefined : rpcConn.call('dishes.list', recipeId),
+            ]);
+            if (!recipe || prepared.recipe_id !== recipe.recipe_id || prepared.recipe_hash !== recipe.recipe_hash) {
+              throw new Error('The installed recipe changed. Open the recipe to review its current inputs.');
+            }
+            const dish = listed?.dishes.find(row => row.dish_id === prepared.dish_id && row.recipe_id === recipe.recipe_id);
+            if (prepared.dish_id !== undefined && !dish) {
+              throw new Error('The saved recipe settings were removed. Open the recipe to review its current inputs.');
+            }
+            return { ...prepared, recipe, dish };
+          },
+          open: ({ recipe, recipe_hash, config, dish }, onClose) => {
+            const modal = wireRunModal({
+              recipe,
+              ...(options.document !== undefined ? { document: options.document } : {}),
+              initialTab: 'run',
+              ...(dish ? { dishes: [dish], dish_id: dish.dish_id } : {}),
+              prefillSource: dish?.name.trim() ? `the previous run of “${dish.name.trim()}”` : 'the previous run',
+              pagePrefill: { config, context: {} },
+              execute: switchWorkTracker.track((args: Parameters<RecipeExecuteCaller>[0]) =>
+                rpcConn.call('execute', { ...buildRecipeExecuteArgs(args), expected_recipe_hash: recipe_hash },
+                  { timeout: WEBCLIENT_RUN_RPC_TIMEOUT_MS })),
+              connectionSlots: () => rpcConn.call('packs.connections.recipe', { recipe_id: recipe.recipe_id }),
+              fileRefSearch: fileRefSearchCaller,
+              recordRefSearch: bindRecordRefSearchToRecipe(recordRefSearchCaller, recipe.recipe),
+              mailboxes: mailboxVariableCallers,
+              onClose,
+            });
+            ((doc as { body?: HTMLElement }).body ?? appShell.contentRoot).appendChild(modal.element);
+            return modal;
+          },
+        },
+        requestApprovalCaller: args => switchWorkTracker.track(
+          (input: typeof args) => rpcConn.call('execution.approval.request_again', input),
+          { label: 'Requesting approval again', returnHref: serializeLogsRunAddress({ runId: args.run_id }), returnLabel: 'View run' },
+        )(args),
         localUndo: {
           get: args => rpcConn.call('local_undo.get', args),
           review: args => rpcConn.call('local_undo.review', args),
           decide: switchWorkTracker.track(args => rpcConn.call('local_undo.decide', args)),
+        },
+        runRecordsUndo: {
+          status: args => rpcConn.call('local_changes.run_undo_status', args),
+          prepare: args => rpcConn.call('local_changes.prepare_run_undo', args),
+          openReview: navigateHash,
         },
         activeCaller: runsActiveCaller,
         killCaller: runsKillCaller,
@@ -12960,9 +14042,13 @@ export const bootstrapWebclient = async (
         // D-186 Slice C — the Runs "Active passes" (session-grant) section.
         grantsListCaller: runsGrantsListCaller,
         grantsRevokeCaller: runsGrantsRevokeCaller,
-        // D-402 slice F5 — "Stop allowing" on a run an "Always" let through.
+        // D-402 slice F5 — "Stop allowing" on a run an "Always" let through. D-410 slice 4b — and "Turn off Always
+        // allow" on a run its trigger's pre-approval let through, as Contracts turns it off.
         ...(callerPreapprovalCallers !== undefined
-          ? { stopAllowingCaller: switchWorkTracker.track(callerPreapprovalCallers.stopAllowing) }
+          ? {
+            stopAllowingCaller: switchWorkTracker.track(callerPreapprovalCallers.stopAllowing),
+            endTriggerPreapprovalCaller: switchWorkTracker.track(callerPreapprovalCallers.revokeTrigger),
+          }
           : {}),
         // ★ ref-picker — backs the Recipe filter combobox.
         recipeNamesCaller,
@@ -13018,9 +14104,15 @@ export const bootstrapWebclient = async (
       const chatPlanAddress = parsedChatRoute === null
         ? null
         : parseChatPlanAddress(parsedChatRoute);
+      const revisionPlanId = pendingChatRevision?.hash === hashSource?.getHash() ? pendingChatRevision?.planId : undefined;
+      pendingChatRevision = undefined;
       const chatSessionAddress = parsedChatRoute === null
         ? null
         : parseChatSessionAddress(parsedChatRoute);
+      // D-410 slice 4b — `#chat/cases/<automation_id>`, an AI automation's link to its cases: the list, showing them.
+      const chatCasesAddress = parsedChatRoute === null
+        ? null
+        : parseChatCasesAddress(parsedChatRoute);
       // D-402 slice E4b — `#chat/carry-on/<run_id>`, a hand-off's notice link. The server answers the
       // chat kept for that run and the message its composer starts with; this address hands over to
       // that chat in place, so Back never lands here to open it again. ⛔ Nothing is sent: the owner
@@ -13072,7 +14164,7 @@ export const bootstrapWebclient = async (
         const invoke = (): Promise<unknown> => payload === undefined
           ? rawChatConn(method)
           : rawChatConn(method, payload);
-        if (method !== 'chat.send') return invoke();
+        if (method !== 'chat.send' && method !== 'chat.send_read_only' && method !== 'chat.send_revision') return invoke();
         const release = switchWorkTracker.begin({
           label: 'Waiting for a Chat answer',
           returnHref: activeHash,
@@ -13152,9 +14244,9 @@ export const bootstrapWebclient = async (
         recordLinks: {
           recent: recentWorkRecords, pinned: pinnedRecords,
           search: { contacts: dataContactListCaller, work: dataWorkEntitySearchCaller, collections: dataCollectionSearchAllCaller,
-            assets: args => rpcConn.call('yours.read', args) },
+            assets: args => rpcConn.call('yours.read', args), procedures: noteProcedureCallers.list },
           readers: { contact: id => dataContactGetCaller({ email: id }), work: (kind, id) => dataWorkEntityGetCaller({ kind, id }),
-            source: dataCollectionGetCaller,
+            source: dataCollectionGetCaller, procedure: noteProcedureCallers.read,
             asset: async id => {
               const result = await rpcConn.call('yours.read', { asset_id: id, mark_shown: false });
               return result.assets.find(row => row.id === id) ?? null;
@@ -13196,6 +14288,7 @@ export const bootstrapWebclient = async (
         // compose route's local-write callers.
         contactUpsertCaller: dataContactUpsertCaller,
         workEntityUpsertCaller: dataWorkEntityUpsertCaller,
+        quickTaskSave,
         // Contextual entry into the one shell-owned Run palette. Chat owns
         // neither its callers nor its portal/lifecycle.
         openRunPalette: () => {
@@ -13211,17 +14304,14 @@ export const bootstrapWebclient = async (
         },
         mailCompose: {
           recovery: mailRecovery,
+          draftModels: composeDraftModels,
+          calendarTimes: composeCalendarTimes,
           drafts: mailDraftCallers, replyWatch: composeReplyWatch,
           listMailInstances: () =>
             rpcConn.call('collection.mail.list', undefined),
           runExecute: (args) =>
             rpcConn.call('execute', { ...args, trigger_source: 'manual' }, { timeout: WEBCLIENT_RUN_RPC_TIMEOUT_MS }),
-          listFiles: () => listComposeFiles(dataMirrorSearchCaller),
-          pickFiles: async (selected, signal) => {
-            const inventory = await listComposeFiles(dataMirrorSearchCaller);
-            if (signal?.aborted === true) return [];
-            return openFilePickPanel(doc, inventory, selected, signal);
-          },
+          ...composeFileDeps,
         },
         // The default landing owns the first-run activation surface. Embedded
         // chat mounts opt in explicitly so their established empty state stays
@@ -13239,7 +14329,10 @@ export const bootstrapWebclient = async (
         // links and `#chat/new` remain deliberate draft experiences; a
         // session/answer/plan link opens its exact durable thread below.
         initialLanding:
-          chatDeepLink === undefined ? 'history' : 'new',
+          chatDeepLink === undefined || chatCasesAddress !== null ? 'history' : 'new',
+        ...(chatCasesAddress !== null
+          ? { initialHistoryAutomation: chatCasesAddress.automationId }
+          : {}),
         onAddressChange: (hash, mode) => {
           chatHistory.navigate(chatHierarchicalAddress(hash), {
             intent: mode,
@@ -13259,6 +14352,7 @@ export const bootstrapWebclient = async (
         ...(chatPlanAddress !== null
           ? { initialPlanId: chatPlanAddress.planId }
           : {}),
+        ...(revisionPlanId !== undefined ? { initialRevisionPlanId: revisionPlanId } : {}),
         ...(chatPlanAddress?.dataVerification !== undefined
           ? {
               initialDataVerificationReturn:
@@ -13647,6 +14741,8 @@ export const bootstrapWebclient = async (
           && notificationsSetChannelCaller !== undefined
           ? {
               notificationsDescribeCaller,
+              browserReminderDevice,
+              browserApprovalDevice,
               notificationsSetChannelCaller: switchWorkTracker.track(
                 notificationsSetChannelCaller,
               ),
@@ -13781,6 +14877,12 @@ export const bootstrapWebclient = async (
               ),
             }
           : {}),
+        ...(options.enableAiModelsPage !== false ? { aiModelsModelComparison: {
+          catalog: () => rpcConn.call('recipe.modelComparison.catalog', undefined),
+          read: recipe_id => rpcConn.call('recipe.regression.get', { recipe_id }),
+          preview: args => rpcConn.call('recipe.modelComparison.preview', args),
+          run: switchWorkTracker.track(review_id => rpcConn.call('recipe.modelComparison.run', { review_id }, { timeout: 120_000, replay: false })),
+        } } : {}),
         ...(aiModelsProbeLlmSourceCaller !== undefined
           ? {
               aiModelsProbeLlmSourceCaller: switchWorkTracker.track(
@@ -14281,6 +15383,7 @@ export const bootstrapWebclient = async (
                 activeArchiveExport?.start ?? null,
               archiveExportSettled: settleActiveArchiveExport,
               archiveImportCaller: switchWorkTracker.track(archiveImportCaller),
+              ...(archiveNoteRecovery === undefined ? {} : { archiveNoteRecovery }),
               ...(archiveRemoteBackups === undefined ? {} : { archiveRemoteBackups }),
               ...(archiveImportReceipt === null ? {} : { archiveImportReceipt }),
               ...(passportExportCaller !== undefined
@@ -14353,12 +15456,23 @@ export const bootstrapWebclient = async (
       activeSettingsRoute = null;
       return withTrackedServerSwitchWork(bootstrapPreapprovalRoute({
         root: appShell.contentRoot,
+        historyOwner: rpcConn,
         call: trackSelectedRpcMethods<Conn<ServerRpcRegistry>>(new Set([
           'preapproval.select', 'preapproval.decide', 'preapproval.revoke', 'preapproval.reconcile',
           'preapproval.continue', 'local_changes.prepare', 'local_undo.decide',
         ])),
         serverTimeZone: getServerTimeZone,
         openReceivedReply,
+        mailCompose: {
+          drafts: mailDraftCallers,
+          draftModels: composeDraftModels,
+          calendarTimes: composeCalendarTimes,
+          replyWatch: composeReplyWatch,
+          serverTimeZone: getServerTimeZone,
+          listMailInstances: () => rpcConn.call('collection.mail.list', undefined),
+          runExecute: args => rpcConn.call('execute', { ...args, trigger_source: 'manual' }, { timeout: WEBCLIENT_RUN_RPC_TIMEOUT_MS }),
+          ...composeFileDeps,
+        },
         ...(options.document !== undefined ? { document: options.document } : {}),
         ...(deepLinkSegment('approvals', 1) !== undefined ? { proposalId: deepLinkSegment('approvals', 1) } : {}),
         ...(options.now !== undefined ? { now: options.now } : {}),
@@ -14379,6 +15493,7 @@ export const bootstrapWebclient = async (
       // already degrades a callers-absent `#approvals` to the default
       // route.
       activeSettingsRoute = null;
+      const browserApprovalRef = parseBrowserApprovalLink(hashSource?.getHash());
       return withTrackedServerSwitchWork(bootstrapApprovalsRoute({
         root: appShell.contentRoot,
         ...(options.document !== undefined ? { document: options.document } : {}),
@@ -14389,6 +15504,9 @@ export const bootstrapWebclient = async (
         runList: notificationAsksListCaller,
         runSubmitAnswer: notificationAsksSubmitAnswerCaller,
         ...(notificationGiveSecretCaller !== undefined ? { runGiveSecret: notificationGiveSecretCaller } : {}),
+        ...(aiAutomationTakeOverCaller !== undefined ? { runTakeOverCase: aiAutomationTakeOverCaller } : {}),
+        ...(aiAutomationApproveKindCaller !== undefined ? { runApproveAsksOfKind: aiAutomationApproveKindCaller } : {}),
+        ...(personWaitsCallers !== undefined ? { personWaits: personWaitsCallers } : {}),
         subscribe: subscriber.on,
         reconnect,
         // D-174 #4 — resolve recipe_id → name + initiator_instance → device
@@ -14403,11 +15521,18 @@ export const bootstrapWebclient = async (
         ...(chatPlanResolveCaller !== undefined
           ? { runChatPlanResolve: chatPlanResolveCaller }
           : {}),
+        runPlanRevision: switchWorkTracker.track(args => rpcConn.call('chat.plan.request_revision', args), {
+          label: 'Saving a Chat correction', returnHref: serializeShellRoute('approvals'), returnLabel: 'View approvals',
+        }),
+        openPlanRevision: record => {
+          const hash = serializeChatPlanAddress({ sessionId: record.plan.session_id, planId: record.plan.plan_id,
+            ...(record.message_id ? { messageId: record.message_id } : {}) });
+          pendingChatRevision = { hash, planId: record.plan.plan_id };
+          navigateHash(hash);
+        },
         // R17 — `#approvals/<id>` (e.g. from a Runs detail "Approval" link)
         // focuses + highlights that one card.
-        ...(deepLinkSegment('approvals') !== undefined
-          ? { initialFocusId: deepLinkSegment('approvals') }
-          : {}),
+        ...(browserApprovalRef ? { browserApprovalRef } : { initialFocusId: deepLinkSegment('approvals') }),
         ...(() => {
           if (!doc) return {};
           const visit = readSearchNavigationReturn<{ universalSearchQuery: string }>(doc, rpcConn);
@@ -14475,6 +15600,8 @@ export const bootstrapWebclient = async (
         openReceivedReply,
         recovery: mailRecovery,
         askChatAboutDraft: composeAskChat,
+        draftModels: composeDraftModels,
+        calendarTimes: composeCalendarTimes,
         // D-269 — the SERVER's zone for durable, server-evaluated stamps.
         serverTimeZone: getServerTimeZone,
         root: appShell.contentRoot,
@@ -14483,9 +15610,7 @@ export const bootstrapWebclient = async (
         listMailInstances: () => rpcConn.call('collection.mail.list', undefined),
         runExecute: (args) =>
           rpcConn.call('execute', { ...args, trigger_source: 'manual' }, { timeout: WEBCLIENT_RUN_RPC_TIMEOUT_MS }),
-        // The attachment chooser's inventory. Same read Data → Files browses,
-        // so an uploaded file is attachable without a second index.
-        searchFiles: (args) => rpcConn.call('data.mirror.search', args),
+        ...composeFileDeps,
       });
     }
     if (route === 'kitchen') {
@@ -14672,6 +15797,7 @@ export const bootstrapWebclient = async (
       const captures = createRecipeRunCaptureCaller(rpcConn.call);
       const captureCaller = { prepare: switchWorkTracker.track(captures.prepare),run: switchWorkTracker.track(captures.run),
         list: switchWorkTracker.track(captures.list),get: switchWorkTracker.track(captures.get),remove: switchWorkTracker.track(captures.remove),
+        openScheduled: switchWorkTracker.track(captures.openScheduled),
         import: switchWorkTracker.track(captures.import) };
       const releases = createRecipeReleaseCaller(rpcConn.call);
       const releaseCaller = { get: switchWorkTracker.track(releases.get),save: switchWorkTracker.track(releases.save),
@@ -14792,6 +15918,10 @@ export const bootstrapWebclient = async (
           recipeId: kitchenRecipeId,
           regressionCaller,
           captureCaller,
+          ...(parsedKitchenAddress.kind === 'recipe' && parsedKitchenAddress.failedRunId
+            ? { failedRunId: parsedKitchenAddress.failedRunId } : {}),
+          ...(parsedKitchenAddress.kind === 'recipe' && parsedKitchenAddress.stepId
+            ? { initialStepId: parsedKitchenAddress.stepId } : {}),
           releaseCaller,
           listCaller: recipesListCaller,
           getCaller: (args) => rpcConn.call('recipe.get', args),
@@ -14883,6 +16013,17 @@ export const bootstrapWebclient = async (
     }
     activeSettingsRoute = null;
     const receptionMutationMethods = new Set<string>([
+      'reception.availability_poll.create',
+      'reception.availability_poll.link',
+      'reception.availability_poll.close',
+      'reception.availability_poll.choose',
+      'reception.availability_poll.reschedule',
+      'reception.session_signup.create',
+      'reception.session_signup.release',
+      'reception.session_signup.move',
+      'reception.session_signup.set_attendance',
+      'reception.session_signup.offer_next',
+      'reception.session_signup.close',
       'reception.accounts.save',
       'reception.accounts.contact.set',
       'reception.accounts.statement.draft',
@@ -14911,6 +16052,8 @@ export const bootstrapWebclient = async (
       'reception.signoff.payment.reminders.draft',
       'reception.jobs.archive',
       'reception.jobs.restore',
+      'reception.jobs.project.start',
+      'reception.jobs.balance.issue',
       'reception.jobs.payment.statement.draft',
       'reception.signoff.reminders.set',
       'reception.signoff.reminders.draft',
@@ -14931,6 +16074,8 @@ export const bootstrapWebclient = async (
     const initialReceptionAddress = hashSource === null
       ? null
       : parseReceptionAddress(parseShellRoute(hashSource.getHash()));
+    const rescheduleFrom = (hashSource?.getHash() ?? activeHash) === receptionPollAddress('reschedule') ? pendingReschedulePoll : undefined;
+    pendingReschedulePoll = undefined;
     return withTrackedServerSwitchWork(bootstrapReceptionRoute({
       // D-269 — forwarded to this route's run modal.
       serverTimeZone: getServerTimeZone,
@@ -14939,7 +16084,43 @@ export const bootstrapWebclient = async (
         execute: switchWorkTracker.track(recipeExecuteCaller),
         serverTimeZone: getServerTimeZone,
       },
+      intakeReplies: {
+        callers: {
+          list: args => rpcConn.call('reception.intake_replies.list', args),
+          read: args => rpcConn.call('reception.intake_replies.read', args),
+          settings: args => rpcConn.call('reception.intake_replies.settings', args),
+          change: switchWorkTracker.track(args => rpcConn.call('reception.intake_replies.change', args, { replay: false })),
+          record: args => rpcConn.call('reception.record.open', args),
+        },
+        mail: {
+          draftModels: composeDraftModels,
+          drafts: { ...mailDraftCallers, create: switchWorkTracker.track(mailDraftCallers.create) },
+          listMailInstances: () => rpcConn.call('collection.mail.list', undefined),
+          runExecute: switchWorkTracker.track(recipeExecuteCaller),
+          serverTimeZone: getServerTimeZone,
+        },
+      },
+      purchaseRequests: {
+        callers: purchaseRequestCallers,
+        files: args => rpcConn.call('data.file.attachments.list', args),
+        preview: {
+          preview: args => rpcConn.call('data.file.attachments.preview', args, { timeout: 150_000 }),
+          read: args => rpcConn.call('data.file.read', args, { timeout: 150_000 }),
+        },
+        mail: {
+          drafts: mailDraftCallers, listMailInstances: () => rpcConn.call('collection.mail.list', undefined),
+          runExecute: switchWorkTracker.track(recipeExecuteCaller), serverTimeZone: getServerTimeZone,
+        },
+      },
+      signoffCompletionFiles: {
+        list: args => rpcConn.call('data.file.attachments.list', args),
+        preview: {
+          preview: args => rpcConn.call('data.file.attachments.preview', args, { timeout: 150_000 }),
+          read: args => rpcConn.call('data.file.read', args, { timeout: 150_000 }),
+        },
+      },
       signoffReminders: { mail: {
+        draftModels: composeDraftModels,
         serverTimeZone: getServerTimeZone, drafts: { ...mailDraftCallers,create: switchWorkTracker.track(mailDraftCallers.create) },
         listMailInstances: () => rpcConn.call('collection.mail.list', undefined),
         runExecute: switchWorkTracker.track(recipeExecuteCaller),
@@ -14950,6 +16131,16 @@ export const bootstrapWebclient = async (
         receptionMutationMethods,
       ),
       exposureProfile: options.exposureProfile,
+      availabilityPolls: {
+        conn: trackSelectedRpcMethods<NonNullable<BootstrapReceptionRouteOptions['availabilityPolls']>['conn']>(receptionMutationMethods),
+        openEvent: draft => { pendingPollEvent = draft; navigateHash('#data/calendar'); },
+        rescheduleFrom,
+      },
+      sessionSignups: trackSelectedRpcMethods<NonNullable<BootstrapReceptionRouteOptions['sessionSignups']>>(
+        receptionMutationMethods,
+        (method, payload) => method === 'reception.session_signup.pages' && typeof payload === 'object' && payload !== null
+          && 'action' in payload && (payload.action === 'save' || payload.action === 'unpublish'),
+      ),
       navigate: navigateHash,
       ...(initialReceptionAddress !== null
         ? { initialAddress: initialReceptionAddress }
@@ -14973,6 +16164,7 @@ export const bootstrapWebclient = async (
   }
   let mountedRouteHandle: RecoveryContextProbe & RunPageContextProvider & {
     whenRunReviewReturnReady?: () => Promise<void>;
+    captureRecipeResultForReview?: RecipesRoute['captureRunReviewResult'];
     update?: () => void;
     dispose: () => void;
     hasUnsavedChanges?: () => boolean;
@@ -16584,11 +17776,12 @@ export const bootstrapWebclient = async (
           interruptRecoveryIntentReviewVerification('navigation');
         }
         if (hash !== activeHash) recoveryIntentOrientation?.clear();
+        const pushLaunch = isBrowserPushLaunch(hash);
         const next = resolveRoute(hash);
         const remountForDeepLink =
-          next === activeRoute
+          !pushLaunch && next === activeRoute
           && shouldRemountForSameRoute(next, activeHash, hash);
-        if (next === activeRoute && !remountForDeepLink) {
+        if (!pushLaunch && next === activeRoute && !remountForDeepLink) {
           if (hash !== activeHash) {
             interruptRecoveryIntentExpiryReviewForNavigation(hash);
             markRecoveryReturnDeparted();
@@ -16667,6 +17860,13 @@ export const bootstrapWebclient = async (
             return;
           }
         }
+        // Some installed browsers reuse an existing window on an OS click.
+        // Run the leave guards first, then let boot verify the sending pairing.
+        if (pushLaunch && view) {
+          intentionalServerSwitchReload = true;
+          view.location.reload();
+          return;
+        }
         interruptRecoveryIntentExpiryReviewForNavigation(hash);
         markRecoveryReturnDeparted();
         // A command palette is transient chrome, not navigation history. It
@@ -16680,12 +17880,32 @@ export const bootstrapWebclient = async (
           return;
         }
         const previousHash = activeHash;
+        const recipeDiscoverReturn = recipeDiscoveryHandoff?.fromHash === hash
+          && recipeDiscoveryHandoff.toHash === previousHash
+          ? recipeDiscoveryHandoff.browse : undefined;
+        if (hash !== recipeDiscoveryHandoff?.toHash) recipeDiscoveryHandoff = undefined;
+        if (activeRoute === 'recipes') {
+          const review = parseLogsRunAddress(parseShellRoute(hash));
+          recipeResultInReview = review?.returnToWorkspace?.surface === 'recipes'
+            ? mountedRouteHandle.captureRecipeResultForReview?.(review.returnToWorkspace.recipeId, review.runId)
+            : undefined;
+        }
+        let recipeReviewReturn: RecipeRunReviewSnapshot | undefined;
+        if (next === 'recipes') {
+          const review = parseLogsRunAddress(parseShellRoute(previousHash));
+          if (review?.returnToWorkspace?.surface === 'recipes'
+            && recipeResultInReview?.panel.route_recipe_id === review.returnToWorkspace.recipeId
+            && recipeResultInReview.panel.result.run_id === review.runId) {
+            recipeReviewReturn = recipeResultInReview;
+          }
+          recipeResultInReview = undefined;
+        }
         cancelRunReviewReturnFocus();
         mountedRouteHandle.dispose();
         activeRoute = next;
         activeHash = hash;
         appShell.setActiveRoute(next, parseShellRoute(hash).segments);
-        mountedRouteHandle = mountRoute(next, chatFile, workPrompt, handoffDraft, promptDraft, savedPrompt);
+        mountedRouteHandle = mountRoute(next, chatFile, workPrompt, handoffDraft, promptDraft, savedPrompt, recipeReviewReturn, recipeDiscoverReturn);
         const arrivalHandle = mountedRouteHandle;
         cancelRunReviewReturnFocus = doc === undefined ? () => {} : focusRunReviewReturn({
           document: doc, root: appShell.contentRoot, fromHash: previousHash, toHash: hash,

@@ -17,7 +17,11 @@ import {
   handleContactList,
   handleContactGet,
   handleContactDelete,
+  handleContactChangeEmail,
+  makeContactHandlers,
 } from '../contact-handler.js';
+import { createContactMailAutomationStore } from '../storage/contact-mail-automation-store.js';
+import type { WsClient } from '../ws-server.js';
 
 let dir: string;
 let db: Database.Database;
@@ -33,6 +37,33 @@ beforeEach(() => {
 afterEach(() => {
   db.close();
   rmSync(dir, { recursive: true, force: true });
+});
+
+it('keeps the pause on the chosen address after it becomes a contact alias', async () => {
+  const mailAutomation = createContactMailAutomationStore(db);
+  const handlers = makeContactHandlers({ store, mailAutomation })!.handlers;
+  const owner = { instance_id: null, token_instance_id: 'owner-browser' } as WsClient;
+  const anonymous = { instance_id: null } as WsClient;
+  const { contact } = await handleContactUpsert({ store }, { email: 'alex@example.test', name: 'Alex' });
+  const change = { contact: contact.contact_id!, email: 'ALEX@example.test', paused: true, expected_revision: 0 };
+  await expect(handlers['contact.mail_automation.set'](change, anonymous))
+    .rejects.toMatchObject({ code: 'unauthorized' });
+  await expect(handlers['contact.mail_automation.set']({ ...change, email: 'unrelated@example.test' }, owner))
+    .rejects.toMatchObject({ code: 'not_found' });
+  await expect(handlers['contact.mail_automation.set'](change, owner))
+    .resolves.toEqual({ email: 'alex@example.test', paused: true, revision: 1 });
+  await handleContactChangeEmail({ store }, { contact_id: contact.contact_id!, email: 'alex@work.example.test' });
+  const read = { email: contact.contact_id!, include_mail_automation: true as const };
+  expect((await handlers['contact.get'](read, anonymous)).mail_automation).toBeUndefined();
+  const reopened = makeContactHandlers({ store, mailAutomation: createContactMailAutomationStore(db) })!.handlers;
+  expect((await reopened['contact.get'](read, owner)).mail_automation).toEqual([
+    { email: 'alex@work.example.test', paused: false, revision: 0 },
+    { email: 'alex@example.test', paused: true, revision: 1 },
+  ]);
+  await expect(reopened['contact.mail_automation.set']({ ...change, paused: false }, owner))
+    .rejects.toMatchObject({ code: 'conflict' });
+  await expect(reopened['contact.mail_automation.set']({ ...change, paused: false, expected_revision: 1 }, owner))
+    .resolves.toEqual({ email: 'alex@example.test', paused: false, revision: 2 });
 });
 
 describe('handleContactUpsert', () => {

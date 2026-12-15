@@ -11,10 +11,18 @@
 import {
   REMINDER_PAST_GRACE_MS,
   readReminderRecordReference,
+  isLocalTaskReminderReference,
   readReminderMailReference,
   sameReminderMailReference,
   type ReminderMailReference,
   type ReminderRecordReference,
+  type ReminderEventCreateRequest,
+  type ReminderEventAnchor,
+  isReminderEventLead,
+  isReminderLeadMinutes,
+  reminderEventIssueText,
+  reminderTaskDeadlineIssueText,
+  type ReminderTaskDeadlineCreateRequest,
   type WorkEntity,
   REMINDER_HISTORY_MS,
   REMINDER_TEXT_MAX,
@@ -22,6 +30,7 @@ import {
   resolveQuietHoursOccurrence,
   type QuietHoursPolicy,
   type Reminder,
+  type ReminderCreateResult,
   type ReminderCancelResult,
   type ReminderGetResult,
   type ReminderListResult,
@@ -33,6 +42,8 @@ import {
 
 import type { ReminderStore } from '../storage/reminder-store.js';
 import { createReminderTriageDispatchers, type ReminderTriageDispatchers } from './reminder-triage.js';
+import { refreshCalendarReminder, reminderTimeBeforeEvent, type CalendarReminderReader } from './calendar-event-reminders.js';
+import { readReminderTaskDeadline, refreshTaskDeadlineReminder, taskDeadlineReminderTime } from './task-deadline-reminders.js';
 
 /** A refusal the caller can act on: an empty text, a time that has passed. */
 export class ReminderInputError extends Error {
@@ -47,6 +58,7 @@ export interface ReminderServiceDeps {
   /** Synchronous saved-only owner lookup. Never reads a provider. */
   readRecord?: (kind: ReminderRecordReference['kind'], id: string) => WorkEntity | null;
   readMail?: (ref: ReminderMailReference) => ReminderMailReference | null;
+  calendar?: CalendarReminderReader;
   /** The owner's zone, read per call: it can change while the server runs. */
   timeZone: () => string;
   /** The quiet-hours window, read per call. */
@@ -55,10 +67,12 @@ export interface ReminderServiceDeps {
 }
 
 export interface ReminderDispatchers extends ReminderTriageDispatchers {
-  reminderCreate: (input: { text: string; at: number; origin?: ReminderOrigin; creation_id?: string; record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference }) => Promise<import('@recued/contracts').ReminderCreateResult>;
+  reminderCreate: (input: { text: string; at: number; origin?: ReminderOrigin; creation_id?: string; record_ref?: ReminderRecordReference; mail_ref?: ReminderMailReference; only_if_task_open?: true }) => Promise<ReminderCreateResult>;
+  reminderCreateForEvent?: (input: ReminderEventCreateRequest) => Promise<ReminderCreateResult>;
+  reminderCreateForTaskDeadline?: (input: ReminderTaskDeadlineCreateRequest) => Promise<ReminderCreateResult>;
   reminderGet: (input: { reminder_id: string }) => Promise<ReminderGetResult>;
   reminderList: (input: ReminderListRequest) => Promise<ReminderListResult>;
-  reminderUpdate: (input: { reminder_id: string; text?: string; at?: number }) => Promise<ReminderUpdateResult>;
+  reminderUpdate: (input: { reminder_id: string; text?: string; at?: number; lead_minutes?: number }) => Promise<ReminderUpdateResult>;
   reminderCancel: (input: { reminder_id: string }) => Promise<ReminderCancelResult>;
 }
 
@@ -66,7 +80,7 @@ const NOT_FOUND = 'No reminder has that id. My reminders lists the ones still to
 const notPending = (reminder: Reminder, verb: string): string =>
   reminder.state === 'delivered'
     ? `Not ${verb}: that reminder has already rung.`
-    : `Not ${verb}: that reminder was cancelled.`;
+    : `Not ${verb}: that reminder was ${reminder.state === 'skipped' ? 'skipped' : 'cancelled'}.`;
 
 const LIST_DEFAULT = 50;
 const LIST_MAX = 200;
@@ -80,6 +94,12 @@ export const createReminderDispatchers = (deps: ReminderServiceDeps): ReminderDi
       reminder_id: reminder.reminder_id,
       ...(reminder.record_ref ? { record_ref: reminder.record_ref } : {}),
       ...(reminder.mail_ref ? { mail_ref: reminder.mail_ref } : {}),
+      ...(reminder.event_anchor ? { event_anchor: reminder.event_anchor } : {}),
+      ...(reminder.event_issue ? { event_issue: reminder.event_issue } : {}),
+      ...(reminder.task_deadline_lead_minutes ? { task_deadline_lead_minutes: reminder.task_deadline_lead_minutes } : {}),
+      ...(reminder.task_deadline_issue ? { task_deadline_issue: reminder.task_deadline_issue } : {}),
+      ...(reminder.only_if_task_open ? { only_if_task_open: true as const } : {}),
+      ...(reminder.skip_reason ? { skip_reason: reminder.skip_reason } : {}),
       text: reminder.text,
       at: reminder.at,
       when: formatReminderWhen(reminder.at, zone, at),
@@ -112,12 +132,57 @@ export const createReminderDispatchers = (deps: ReminderServiceDeps): ReminderDi
 
   /** ⛔ The window holds a reminder (D-269 REV 15: one master silencer, no kind
    *  exempt), so the owner is told at once when it will come instead. */
-  const quietNote = (at: number, zone: string, current: number): string | undefined => {
+  const quietNote = (at: number, zone: string, current: number, anchor?: ReminderEventAnchor): string | undefined => {
     const policy = deps.quietHours();
     if (!policy.enabled || !policy.applies_to.includes('notification')) return undefined;
     const occurrence = resolveQuietHoursOccurrence(policy, zone, at);
     if (occurrence === null || !occurrence.active) return undefined;
+    if (anchor && occurrence.end >= at + anchor.lead_minutes * 60_000)
+      return 'Quiet hours cover this reminder time and the start of the event.';
     return `That's in your quiet hours, so it will come ${formatReminderWhen(occurrence.end, zone, current)}.`;
+  };
+
+  const created = (reminder: Reminder, current: number, zone: string): ReminderCreateResult => {
+    const shown = view(reminder, current);
+    const note = reminder.state === 'pending' && !reminder.task_deadline_issue
+      ? quietNote(reminder.at, reminder.time_zone ?? zone, current, reminder.event_anchor) : undefined;
+    return {
+      reminder: shown,
+      when: shown.when,
+      ...(note !== undefined ? { quiet_hours_note: note } : {}),
+      confirmation: reminder.state !== 'pending' ? `This alarm was already ${reminder.state}. It has not been scheduled again.`
+        : reminder.task_deadline_issue ? reminderTaskDeadlineIssueText(reminder.task_deadline_issue)
+        : note !== undefined ? `${shown.when}. ${note}` : shown.when,
+    };
+  };
+
+  const calendar = deps.calendar;
+  const eventTime = (anchor: ReminderEventAnchor, current: number): number => {
+    if (!calendar) throw new ReminderInputError('Calendar reminders are unavailable on this server.');
+    if (!isReminderEventLead(anchor.lead_minutes)) throw new ReminderInputError('Choose a positive number of minutes before the event.');
+    const saved = calendar.saved(anchor);
+    if ('issue' in saved) throw new ReminderInputError(reminderEventIssueText(saved.issue));
+    if (saved.startAt <= current) throw new ReminderInputError('This event has started. Choose a future event.');
+    const at = reminderTimeBeforeEvent(saved.startAt, anchor.lead_minutes);
+    if (at < current) throw new ReminderInputError('That reminder time has passed. Choose fewer minutes before the event.');
+    return at;
+  };
+
+  const readTask = deps.readRecord ? (id: string) => {
+    const record = deps.readRecord!('task', id);
+    return record?._kind === 'task' ? record : null;
+  } : undefined;
+  const deadlineTime = (ref: ReminderRecordReference | undefined, lead: number, current: number): number => {
+    if (!isReminderLeadMinutes(lead)) throw new ReminderInputError('Choose a positive number of minutes before the deadline.');
+    const saved = readReminderTaskDeadline(ref, readTask);
+    if ('issue' in saved) {
+      if (saved.issue === 'task_unavailable' || saved.issue === 'task_completed')
+        throw new ReminderInputError('Choose an open saved Recued task for this reminder.');
+      throw new ReminderInputError(reminderTaskDeadlineIssueText(saved.issue));
+    }
+    const at = taskDeadlineReminderTime(saved.dueAt, lead);
+    if (at < current) throw new ReminderInputError('That reminder time has passed. Choose fewer minutes before the deadline.');
+    return at;
   };
 
   return {
@@ -130,8 +195,12 @@ export const createReminderDispatchers = (deps: ReminderServiceDeps): ReminderDi
       if (input.record_ref !== undefined && !record_ref) throw new ReminderInputError('The linked record reference is invalid. Reopen the record.');
       const mail_ref = input.mail_ref === undefined ? undefined : readReminderMailReference(input.mail_ref);
       if (input.mail_ref !== undefined && !mail_ref || mail_ref && record_ref) throw new ReminderInputError('Choose one valid saved email or work record for this reminder.');
-      const previous = input.creation_id ? deps.store.findCreated(input.creation_id, { text, at: input.at,
-        ...(record_ref ? { record_ref } : {}), ...(mail_ref ? { mail_ref } : {}) }) : undefined;
+      if (input.only_if_task_open && !isLocalTaskReminderReference(record_ref)) {
+        throw new ReminderInputError('Choose a local task to set a reminder that checks whether it is still open.');
+      }
+      const details = { text, at: input.at, ...(record_ref ? { record_ref } : {}), ...(mail_ref ? { mail_ref } : {}),
+        ...(input.only_if_task_open ? { only_if_task_open: true as const } : {}) };
+      const previous = input.creation_id ? deps.store.findCreated(input.creation_id, details) : undefined;
       if (!previous) {
         checkTime(input.at, current, zone);
         if (record_ref) {
@@ -149,28 +218,60 @@ export const createReminderDispatchers = (deps: ReminderServiceDeps): ReminderDi
         }
       }
       const reminder = previous ?? deps.store.create(
-        { text, at: input.at, time_zone: zone, origin: input.origin ?? {}, ...(record_ref ? { record_ref } : {}), ...(mail_ref ? { mail_ref } : {}),
+        { ...details, time_zone: zone, origin: input.origin ?? {},
           ...(input.creation_id ? { creation_id: input.creation_id } : {}) },
         current,
       );
-      const shown = view(reminder, current);
-      const note = reminder.state === 'pending' ? quietNote(reminder.at, reminder.time_zone ?? zone, current) : undefined;
-      return {
-        reminder: shown,
-        when: shown.when,
-        ...(note !== undefined ? { quiet_hours_note: note } : {}),
-        confirmation: reminder.state !== 'pending' ? `This alarm was already ${reminder.state}. It has not been scheduled again.`
-          : note !== undefined ? `${shown.when}. ${note}` : shown.when,
-      };
+      return created(reminder, current, zone);
     },
+    ...(calendar ? { reminderCreateForEvent: async (input: ReminderEventCreateRequest) => {
+      const current = now();
+      const zone = deps.timeZone();
+      const text = cleanText(input.text);
+      const event_anchor = { ...input.event, lead_minutes: input.lead_minutes };
+      const previous = deps.store.findCreated(input.creation_id, { text, event_anchor });
+      const reminder = previous
+        ? refreshCalendarReminder(deps.store, calendar, previous, current) ?? previous
+        : deps.store.create({
+        text, at: eventTime(event_anchor, current), time_zone: zone, event_anchor,
+        origin: { channel: 'manual' }, creation_id: input.creation_id,
+      }, current);
+      return created(reminder, current, zone);
+    } } : {}),
+    ...(readTask ? { reminderCreateForTaskDeadline: async (input: ReminderTaskDeadlineCreateRequest) => {
+      const current = now();
+      const zone = deps.timeZone();
+      const text = cleanText(input.text);
+      const record_ref = readReminderRecordReference(input.record_ref);
+      if (!isLocalTaskReminderReference(record_ref) || !isReminderLeadMinutes(input.lead_minutes)) {
+        throw new ReminderInputError('Choose a saved Recued task and a positive number of minutes before its deadline.');
+      }
+      const details = { text, record_ref, task_deadline_lead_minutes: input.lead_minutes, only_if_task_open: true as const };
+      const previous = deps.store.findCreated(input.creation_id, details);
+      const saved = previous ?? deps.store.create({ ...details, at: deadlineTime(record_ref, input.lead_minutes, current), time_zone: zone,
+        origin: { channel: 'manual' }, creation_id: input.creation_id }, current);
+      const reminder = refreshTaskDeadlineReminder(deps.store, readTask, saved, current) ?? deps.store.get(saved.reminder_id) ?? saved;
+      return created(reminder, current, zone);
+    } } : {}),
 
     reminderGet: async (input) => {
-      const reminder = deps.store.get(input.reminder_id);
-      return { reminder: reminder === null ? null : view(reminder, now()) };
+      const current = now();
+      let reminder = deps.store.get(input.reminder_id);
+      if (calendar && reminder) reminder = refreshCalendarReminder(deps.store, calendar, reminder, current) ?? deps.store.get(input.reminder_id);
+      if (reminder?.task_deadline_lead_minutes) {
+        reminder = refreshTaskDeadlineReminder(deps.store, readTask, reminder, current) ?? deps.store.get(input.reminder_id);
+      }
+      return { reminder: reminder === null ? null : view(reminder, current) };
     },
 
     reminderList: async (input) => {
       const current = now();
+      if (calendar) {
+        for (const row of deps.store.pendingEvents()) refreshCalendarReminder(deps.store, calendar, row, current);
+      }
+      if (readTask) {
+        for (const row of deps.store.pendingTaskDeadlines()) refreshTaskDeadlineReminder(deps.store, readTask, row, current);
+      }
       const limit = Math.min(Math.max(Math.trunc(input.limit ?? LIST_DEFAULT), 1), LIST_MAX);
       const page = input.page === undefined ? undefined : input.page.state === undefined
         ? deps.store.pagePending({ ...input.page, limit })
@@ -184,7 +285,8 @@ export const createReminderDispatchers = (deps: ReminderServiceDeps): ReminderDi
         : deps.store.listHistory(limit) : undefined;
       return {
         reminders,
-        ...(deps.readRecord ? { record_links_supported: true as const } : {}),
+        ...(deps.readRecord ? { record_links_supported: true as const, task_open_condition_supported: true as const } : {}),
+        ...(readTask ? { task_deadline_supported: true as const } : {}),
         ...(deps.readMail ? { mail_links_supported: true as const } : {}),
         count: deps.store.countPending(),
         ...(page ? { page: { matched_count: page.matched_count, next_cursor: page.next_cursor,
@@ -213,12 +315,26 @@ export const createReminderDispatchers = (deps: ReminderServiceDeps): ReminderDi
       const patch: { text?: string; at?: number } = {};
       if (input.text !== undefined) patch.text = cleanText(input.text);
       if (input.at !== undefined) {
+        if (existing.event_anchor) throw new ReminderInputError('Change the lead time in minutes for this calendar reminder.');
+        if (existing.task_deadline_lead_minutes) throw new ReminderInputError('Change the lead time in minutes for this deadline reminder.');
         checkTime(input.at, current, zone);
         patch.at = input.at;
       }
-      const updated = deps.store.update(input.reminder_id, patch, current);
+      let updated: Reminder | null;
+      if (input.lead_minutes !== undefined) {
+        if (existing.event_anchor) {
+          const anchor = { ...existing.event_anchor, lead_minutes: input.lead_minutes };
+          updated = deps.store.updateEvent(existing, { ...patch, at: eventTime(anchor, current), lead_minutes: anchor.lead_minutes }, current);
+        } else if (existing.task_deadline_lead_minutes) {
+          const at = deadlineTime(existing.record_ref, input.lead_minutes, current);
+          updated = deps.store.updateTaskDeadline(existing, { ...patch, at, lead_minutes: input.lead_minutes }, current);
+        } else throw new ReminderInputError('Choose a date and time for this reminder.');
+      } else {
+        updated = deps.store.update(input.reminder_id, patch, current);
+      }
+      if (updated?.task_deadline_lead_minutes) updated = refreshTaskDeadlineReminder(deps.store, readTask, updated, current);
       if (updated === null) {
-        // Rung or cancelled between the read and the write.
+        // The reminder can become terminal between the read and the write.
         const now_ = deps.store.get(input.reminder_id);
         return {
           updated: false, reason: 'not_pending',
@@ -226,7 +342,8 @@ export const createReminderDispatchers = (deps: ReminderServiceDeps): ReminderDi
         };
       }
       const shown = view(updated, current);
-      const note = quietNote(updated.at, zone, current);
+      const note = updated.task_deadline_issue ? reminderTaskDeadlineIssueText(updated.task_deadline_issue)
+        : quietNote(updated.at, zone, current, updated.event_anchor);
       return {
         updated: true, reminder: shown, when: shown.when,
         ...(note !== undefined ? { quiet_hours_note: note } : {}),

@@ -74,6 +74,8 @@ it('keeps a whole-batch binding refusal factual and diagnostic, even when its ex
   expect(sent.browser_observation.view.read_state.loading).toBe(true);
   expect(sent.browser_check).toBeUndefined();
   const error = refused.errors[0]!;
+  expect(error.message).toContain(`To act on ${root}, open it again and inspect it for fresh element refs.`);
+  expect(error.message).toContain(`Use page 7:LOGIN with refs from the current view of ${login}.`);
   const original = readBrowserFailure({ code: error.code, browser_failure: { slug: 'dom-act', details: error.details } });
   expect(original).toBeDefined();
   const details = original!.details;

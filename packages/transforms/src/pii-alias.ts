@@ -853,6 +853,16 @@ export const isAlreadyAliased = (value: string): boolean => {
  * LLM-facing alias surface. Updates `counters` (field-level counts feed
  * the audit redaction_summary).
  */
+/** 2026-11-30 (the season drive) — the words an event's place takes when it is no place: a meeting held
+ *  online. Aliased as an address ("Online" → `pii.Address1`), it hid that the meeting was virtual, and the
+ *  AI suggestions planned travel "from Online to Office" on 7 of 28 mornings. Only these words, WHOLE and
+ *  ALONE (trimmed, spaces collapsed, any case), pass unaliased: a street, a room, a link or a place named
+ *  beside them ("Online / 12 High St") is aliased as before. */
+const VIRTUAL_PLACES: ReadonlySet<string> = new Set(['online', 'remote', 'virtual', 'video call', 'phone', 'phone call',
+  'zoom', 'zoom meeting', 'google meet', 'microsoft teams', 'microsoft teams meeting', 'teams meeting', 'webex', 'skype', 'facetime']);
+export const isVirtualPlace = (value: string): boolean =>
+  VIRTUAL_PLACES.has(value.trim().replace(/\s+/gu, ' ').toLowerCase());
+
 export const aliasIdentifierField = (
   ledger: Ledger,
   kind: Exclude<EntityFieldPrivacy, 'content'>,
@@ -861,6 +871,9 @@ export const aliasIdentifierField = (
   source_ref?: string,
 ): string => {
   if (typeof value !== 'string' || value.length === 0) return value;
+  // A meeting held online is no place to alias (`VIRTUAL_PLACES`); nor does its word enter the ledger,
+  // where it would be replaced in every other text that says "online".
+  if (kind === 'address' && isVirtualPlace(value)) return value;
   // P0 idempotence — a value already in alias form must not be re-allocated
   // (would yield an alias-of-an-alias when the entity-marker gather pass and the
   // wire seam both touch the same field). No counter bump: no NEW redaction.

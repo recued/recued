@@ -22,7 +22,7 @@ const runClick = async (mode: Mode) => {
     getBoundingClientRect: () => ({ width: 0, height: 0 }),
     click() { clicks++; },
   };
-  const doc = Object.assign(new EventTarget(), { title: 'Form', documentElement: { hasAttribute: () => false },
+  const doc = Object.assign(new EventTarget(), { URL: url, title: 'Form', documentElement: { hasAttribute: () => false },
     defaultView: { getComputedStyle: () => ({ getPropertyValue: () => '' }) },
     querySelectorAll: () => [], querySelector: () => button, getElementById: () => null });
   vi.stubGlobal('document', doc); vi.stubGlobal('location', { href: url });

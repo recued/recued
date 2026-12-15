@@ -87,8 +87,8 @@ const fixture = (overrides: Partial<DropLinkConfig> = {}, databasePath = ':memor
       write(value: string | Buffer) { this.body += String(value); },
       end(value?: string | Buffer) { if (value !== undefined) this.body += String(value); } };
     const pending = handler(req, res as unknown as ServerResponse);
-    await vi.waitFor(() => expect(req.listenerCount('data') > 0 || res.statusCode !== 200).toBe(true));
-    return { req, res, pending, formNonce, send: () => { req.emit('data', body); req.emit('end'); return pending; } };
+    await vi.waitFor(() => expect(req.listenerCount('data') > 0 || req.listenerCount('readable') > 0 || res.statusCode !== 200).toBe(true));
+    return { req, res, pending, formNonce, send: () => { req.push(body); req.push(null); return pending; } };
   };
   const change = (what: 'revoke' | 'disable' | 'rotate' | 'expire') => {
     if (what === 'revoke') registry.revoke({ endpoint_id: 'ep-drop', now, reason: 'Owner revoked' });

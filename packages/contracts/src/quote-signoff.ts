@@ -10,6 +10,25 @@ export const QUOTE_SIGNOFF_STATES = ['draft', 'publishing', 'waiting', 'accepted
 export type QuoteSignoffState = (typeof QUOTE_SIGNOFF_STATES)[number];
 export const QUOTE_SIGNOFF_SEARCH_MAX = 200;
 
+export interface QuoteSignoffBillingInput {
+  deposit_amount: string;
+  deposit_vat_amount?: string;
+  balance_invoice_ref: string;
+  balance_due_days?: number;
+}
+
+export interface QuoteInvoiceTerms {
+  invoice_ref: string;
+  amount: string;
+  net: string;
+  vat_amount: string;
+}
+
+export interface QuoteSignoffBillingSchedule {
+  deposit: QuoteInvoiceTerms;
+  balance: QuoteInvoiceTerms & { due_days: number };
+}
+
 export interface QuoteSignoffPrepareInput {
   quote_id: string;
   /** The complete customer-visible scope. Private quote notes are never copied. */
@@ -22,6 +41,7 @@ export interface QuoteSignoffPrepareInput {
   issued_on?: string;
   due_on?: string;
   expiry_days?: number;
+  billing?: QuoteSignoffBillingInput;
 }
 
 /** Added work starts from the latest released agreement. Its amount is an
@@ -115,6 +135,10 @@ export interface QuoteSignoffSummary {
   addition?: QuoteSignoffAdditionSummary;
   /** Present only for released requests returned by the owner's list. */
   follow_up?: QuoteSignoffFollowUp;
+  /** Frozen split for the original accepted quote. Amount above is still the agreement total. */
+  billing_schedule?: QuoteSignoffBillingSchedule;
+  /** Present on an invoice projection, where amount refers to this stage. */
+  billing_stage?: 'deposit' | 'balance';
   /** Owner-list eligibility, including amendments outside the current page. */
   can_add_work?: boolean;
   /** Latest released agreement, with a bound local task. */
@@ -210,6 +234,8 @@ export interface QuoteSignoffReceiptEntry {
     invoice_ref: string;
     issued_on: string;
     due_on: string;
+    /** Deposit amount when the agreed invoice is issued in stages. */
+    amount?: string;
   };
 }
 

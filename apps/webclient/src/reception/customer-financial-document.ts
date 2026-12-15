@@ -68,12 +68,17 @@ export const CUSTOMER_FINANCIAL_DOCUMENT_STYLES = `
 @media print{[data-customer-financial-document] .financial-table{overflow:visible}[data-customer-financial-document] details{break-before:auto}}
 `;
 /** Summary and ledger are projections of the same exact, customer-visible copy. */
-export const renderCustomerFinancialDocument = (doc: Document, host: HTMLElement, model: CustomerFinancialDocument, expandHistory = false) => {
+export const renderCustomerFinancialDocument = (
+    doc: Document, host: HTMLElement, model: CustomerFinancialDocument, expandHistory = false, balanceCompanion?: HTMLElement,
+) => {
     const add = (tag: string, text: string, parent: HTMLElement) => { const node = doc.createElement(tag); node.textContent = text; parent.appendChild(node); return node; };
     const root = add('div', '', host);
     root.setAttribute('data-customer-financial-document', '');
     add('p', model.identity, root);
-    const cards = add('div', '', root);
+    const overview = balanceCompanion ? add('div', '', root) : root;
+    if (balanceCompanion)
+        overview.className = 'financial-overview';
+    const cards = add('div', '', overview);
     cards.className = 'financial-balances';
     for (const balance of model.balances) {
         const card = add('section', '', cards);
@@ -85,6 +90,8 @@ export const renderCustomerFinancialDocument = (doc: Document, host: HTMLElement
             add('dd', value, dl);
         }
     }
+    if (balanceCompanion)
+        overview.appendChild(balanceCompanion);
     if (model.invoices.length) {
         const hint=add('p','Scroll horizontally to see all invoice columns.',root);hint.className='financial-ledger-hint';
         const wrap = add('div', '', root);

@@ -59,6 +59,7 @@ import { callLabel } from '../chat/activity.js';
 // ════════════════════════════════════════════════════════════════
 
 export const LIVE_CONTROL_BUBBLE_HOST_ATTR = 'data-recued-live-control-bubble';
+const LIVE_CONTROL_BUBBLE_DOCKED_ATTR = 'data-recued-live-control-docked';
 export const LIVE_CONTROL_BUBBLE_TOGGLE_ATTR =
   'data-recued-live-control-toggle';
 export const LIVE_CONTROL_BUBBLE_PANEL_ATTR = 'data-recued-live-control-panel';
@@ -135,6 +136,8 @@ export type LiveControlChainsRevokeCaller = (request: { rule_id: string }) => Pr
 
 export interface MountLiveControlBubbleOptions {
   host: HTMLElement;
+  /** The shell utility that follows the toggle in its docked position. */
+  dockBefore?: HTMLElement;
   document?: Document;
   /** RUNNING section (D-181). Absent `activeCaller` → no RUNNING section. */
   activeCaller?: LiveControlActiveCaller;
@@ -161,6 +164,7 @@ export interface LiveControlBubbleMount {
   getSessionGrants(): ReadonlyArray<SessionGrantView>;
   getChainRules(): ReadonlyArray<ChainRuleRow>;
   isOpen(): boolean;
+  setDocked(docked: boolean): void;
   refreshActive(): Promise<void>;
   refreshGrants(): Promise<void>;
   refreshChains(): Promise<void>;
@@ -348,6 +352,24 @@ const LIVE_CONTROL_BUBBLE_STYLES = `
   padding: 12px 14px;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.22);
 }
+[${LIVE_CONTROL_BUBBLE_HOST_ATTR}][${LIVE_CONTROL_BUBBLE_DOCKED_ATTR}] {
+  position: relative;
+  inset: auto;
+  align-self: center;
+  max-height: none;
+}
+[${LIVE_CONTROL_BUBBLE_DOCKED_ATTR}]:empty { display: none; }
+[${LIVE_CONTROL_BUBBLE_DOCKED_ATTR}] [${LIVE_CONTROL_BUBBLE_TOGGLE_ATTR}] {
+  box-sizing: border-box;
+  min-height: 36px;
+  padding: 6px 12px;
+  box-shadow: none;
+}
+[${LIVE_CONTROL_BUBBLE_DOCKED_ATTR}] [${LIVE_CONTROL_BUBBLE_PANEL_ATTR}] {
+  position: absolute;
+  inset-inline-end: 0;
+  inset-block-start: calc(100% + 10px);
+}
 [${LIVE_CONTROL_BUBBLE_PANEL_ATTR}] .lc-head {
   display: flex;
   align-items: center;
@@ -504,6 +526,7 @@ export const mountLiveControlBubble = (
   // ── State (closure-owned; no shared route state) ───────────────────
   let disposed = false;
   let expanded = false;
+  let dockHome: Comment | null = null;
   // running
   let activeEntries: ReadonlyArray<ActiveExecutionEntry> = [];
   let toolCalls: ReadonlyArray<ChatToolCallRecord> = [];
@@ -1330,12 +1353,29 @@ export const mountLiveControlBubble = (
   if (hasGrants) void loadGrants();
   if (hasChains) void loadChains();
 
+  const setDocked = (docked: boolean): void => {
+    const dockBefore = opts.dockBefore;
+    if (disposed || dockBefore === undefined
+      || bubbleRoot.hasAttribute(LIVE_CONTROL_BUBBLE_DOCKED_ATTR) === docked) return;
+    if (dockHome === null) {
+      dockHome = doc.createComment('Live control returns here');
+      bubbleRoot.after(dockHome);
+    }
+    const before = docked ? dockBefore : dockHome;
+    if (before.parentNode === null) return;
+    const focused = doc.activeElement as HTMLElement | null;
+    bubbleRoot.toggleAttribute(LIVE_CONTROL_BUBBLE_DOCKED_ATTR, docked);
+    before.parentNode.insertBefore(bubbleRoot, before);
+    if (focused !== null && bubbleRoot.contains(focused)) focused.focus({ preventScroll: true });
+  };
+
   return {
     getActiveEntries: () => activeEntries,
     getToolCalls: () => toolCalls,
     getSessionGrants: () => sessionGrants,
     getChainRules: () => chainRules,
     isOpen: () => expanded,
+    setDocked,
     refreshActive: loadActive,
     refreshGrants: loadGrants,
     refreshChains: loadChains,
@@ -1370,8 +1410,9 @@ export const mountLiveControlBubble = (
         }
       }
       unsubscribers.length = 0;
+      dockHome?.remove();
       try {
-        opts.host.removeChild(bubbleRoot);
+        (bubbleRoot.parentNode ?? opts.host).removeChild(bubbleRoot);
       } catch {
         try {
           bubbleRoot.remove();

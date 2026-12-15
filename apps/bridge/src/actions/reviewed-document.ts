@@ -1,19 +1,22 @@
 /** Chrome's document ID is the dispatch target, not a tab lookup hint.
  * Functions injected below are deliberately self-contained. They do not
  * capture extension variables across Chrome's serialization boundary. */
-import { BRIDGE_REVIEW_DOCUMENT_LIMIT, isBridgeDocumentIdentity, isBrowserClickRefusal, readBrowserClickPoint, readBrowserClickModifiers,
+import { BRIDGE_REVIEW_DOCUMENT_LIMIT, isBridgeDocumentIdentity, isBrowserClickRefusal, readBrowserClickPoint, readBrowserClickModifiers, readBrowserAuxiliaryButton,
   type BridgeAction, type BridgeDocumentIdentity } from '@recued/contracts';
 import type { ActionExecutorOutcome } from '../queue/dispatcher.js';
 import { clickPageElement, fillPageField, readNavigationGuard, readPageField } from './page-fields.js';
+import { preparePageScrollbars } from './page-scrollbars.js';
 import {
   describeOutcome,
   describePageElement,
   inspectOutcome,
   inspectPage,
+  isFormDestination,
   PAGE_CHANGED,
   readElementRequest,
   readInspectRequest,
   settleFrames,
+  transcriptOutcome,
 } from './page-inspect.js';
 
 export interface DocumentScripting {
@@ -25,6 +28,7 @@ export interface DocumentScripting {
     args: readonly unknown[];
     /** Run in a document still loading as soon as it can, not once it has loaded. */
     injectImmediately?: boolean;
+    world?: 'MAIN';
   }): Promise<Array<{ documentId?: string; frameId?: number; result: unknown }>>;
 }
 
@@ -108,7 +112,9 @@ export const executeReviewedBridgeDocument = async (
     if (action === 'inspect' && typeof answer?.outputs?.html === 'string') {
       answer.outputs.html = settleFrames(answer.outputs.html, document.tab_id, null, () => true);
     }
-    return (action === 'inspect' ? inspectOutcome : describeOutcome)(inspected[0].result, document,
+    const outcome = action === 'describe' ? describeOutcome
+      : request.scope.data_format === 'transcript' ? transcriptOutcome : inspectOutcome;
+    return outcome(inspected[0].result, document,
       { blockedMessage: 'The reviewed browser document is unavailable or changed.' });
   }
   if (!['read_dom', 'fill', 'click'].includes(action) || (action === 'fill' && typeof args.value !== 'string')) return blocked();
@@ -125,11 +131,23 @@ export const executeReviewedBridgeDocument = async (
   const navigationGuard = readNavigationGuard(args.navigation_guard);
   if (navigationGuard === null || navigationGuard && (action !== 'click' || !named.ref || navigationGuard.before_url !== document.url)) return blocked();
   const clickCount = args.click_count;
-  if (clickCount !== undefined && (action !== 'click' || clickCount !== 2 || navigationGuard)) return blocked();
+  if (clickCount !== undefined && (action !== 'click' || clickCount !== 2 && clickCount !== 3 || navigationGuard)) return blocked();
   const clickPoint = readBrowserClickPoint(args.click_point);
   if (args.click_point !== undefined && (action !== 'click' || clickPoint === undefined || navigationGuard)) return blocked();
   const clickModifiers = readBrowserClickModifiers(args.click_modifiers);
   if (args.click_modifiers !== undefined && (action !== 'click' || clickModifiers === undefined || navigationGuard)) return blocked();
+  const clickButton = readBrowserAuxiliaryButton(args.click_button);
+  if (args.click_button !== undefined && (!clickButton || action !== 'click' || navigationGuard
+    || clickCount !== undefined || clickModifiers !== undefined || args.download_wait_ms !== undefined)) return blocked();
+  const scrollbarModifiers = !clickModifiers?.length || clickModifiers.length === 1 && clickModifiers[0] === 'Shift';
+  if (clickPoint && !clickButton && clickCount === undefined && scrollbarModifiers) {
+    try {
+      const [prepared] = await scripting.executeScript({ target, func: preparePageScrollbars, args: [document.url] });
+      if (prepared?.documentId !== document.document_id || prepared.result !== true) return blocked();
+    } catch {
+      return blocked();
+    }
+  }
   let results: Awaited<ReturnType<DocumentScripting['executeScript']>>;
   // Read, fill and click run the field functions the ordinary executor runs,
   // with the reviewed address checked inside the same injection (`page-fields.ts`).
@@ -138,7 +156,8 @@ export const executeReviewedBridgeDocument = async (
     : action === 'fill'
       ? scripting.executeScript({ target, func: fillPageField, args: [named.selector ?? '', args.value, document.url, ...ref] })
       : scripting.executeScript({ target, func: clickPageElement, args: [named.selector ?? '', document.url,
-        ...(clickCount === 2 || clickPoint || clickModifiers ? [named.ref ?? null, null, null, null, null, null, null, null, clickCount ?? null,
+        ...(clickButton ? [named.ref ?? null, ...Array(8).fill(null), clickPoint ?? null, null, null, clickButton]
+          : clickCount !== undefined || clickPoint || clickModifiers ? [named.ref ?? null, null, null, null, null, null, null, null, clickCount ?? null,
           ...(clickModifiers ? [clickPoint ?? null, clickModifiers] : clickPoint ? [clickPoint] : [])]
           : [...ref, ...(navigationGuard ? [null, navigationGuard.after_url] : [])])] }));
   } catch {
@@ -150,10 +169,13 @@ export const executeReviewedBridgeDocument = async (
   if (result?.documentId !== document.document_id || !result.result || typeof result.result !== 'object'
     || Array.isArray(result.result)) return missingAcknowledgement();
   const value = result.result as { blocked?: boolean; missing?: boolean; stale?: boolean; protected?: boolean; uncertain?: boolean;
-    not_applied?: unknown; outputs?: Record<string, unknown>; several?: unknown; partial_clicks?: unknown };
+    not_applied?: unknown; outputs?: Record<string, unknown>; several?: unknown; partial_clicks?: unknown; auxiliary_link?: unknown };
   // Only one canonical branch can acknowledge the injected operation. Truthy
   // flags or conflicting success/refusal fields do not prove that it settled.
   if (Object.keys(value).length !== 1) return missingAcknowledgement();
+  if (clickButton === 'middle' && typeof value.auxiliary_link === 'string') {
+    return { status: 'ok', outputs: { auxiliary_link: value.auxiliary_link } };
+  }
   if (value.blocked === true) return blocked();
   if (value.uncertain === true || action === 'click' && (value.partial_clicks === 1 || value.partial_clicks === 2)) return unconfirmed();
   if (value.missing === true) return { status: 'error', error: { code: 'selector_not_found', message: 'The reviewed selector is missing.' } };
@@ -172,9 +194,24 @@ export const executeReviewedBridgeDocument = async (
   if (action === 'click' && isBrowserClickRefusal(value.not_applied)) return { status: 'error', error: {
     code: 'value_not_applied', message: value.not_applied.message, obstruction: value.not_applied.obstruction } };
   if (!value.outputs || typeof value.outputs !== 'object' || Array.isArray(value.outputs)) return missingAcknowledgement();
-  if (action === 'fill' || action === 'click') {
-    const key = action === 'fill' ? 'filled' : 'clicked';
-    if (Object.keys(value.outputs).length !== 1 || value.outputs[key] !== true) return missingAcknowledgement();
+  if (action === 'click') {
+    const { clicked, sent, submit_attempted: attempted, form_dialog_closed: closed, form_outcome_watch: watch, problem } = value.outputs;
+    const valid = clicked === true && !((sent === true || closed === true)
+      && (attempted !== undefined || problem !== undefined || sent === true && closed === true))
+      && Object.keys(value.outputs).every(key =>
+        key === 'clicked' || key === 'sent' && sent === true
+        || key === 'submit_attempted' && attempted === true
+        || key === 'form_dialog_closed' && closed === true
+        || key === 'form_outcome_watch' && sent === true && typeof watch === 'number' && Number.isSafeInteger(watch) && watch > 0
+        || key === 'form_destination' && sent === true && isFormDestination(value.outputs!.form_destination)
+        || key === 'problem' && typeof problem === 'string' && problem.trim() !== '');
+    return valid ? { status: 'ok', outputs: { clicked: true } } : missingAcknowledgement();
+  }
+  if (action === 'fill') {
+    const keys = Object.keys(value.outputs);
+    if (value.outputs.filled !== true || keys.length !== 1 && !(keys.length === 2 && value.outputs.selection_unchanged === true)) {
+      return missingAcknowledgement();
+    }
   }
   return { status: 'ok', outputs: value.outputs! };
 };

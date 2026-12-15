@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { InternalToolRegistry, ToolEntry } from '@recued/contracts';
 import { LLMError } from '@recued/llm';
 
+import { closingDayNote } from '../chat-closing-day.js';
 import { createChatOrchestrator } from '../chat-orchestrator.js';
 import { failureDetailForRecord, isFastNetworkFailure, NETWORK_RETRY_FAST_MS } from '../chat-turn-executor.js';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
@@ -149,6 +150,26 @@ describe('a failed model call, recorded beside the turn', () => {
     await orchestrator.runTurn({ session_id: 's1', message: 'Hello.', picker_state: { current: 'self' } } as never);
     expect(calls).toBe(1);
     expect(retryLines()).toEqual([]);
+  });
+
+  // 2026-11-30 (the season drive) — a turn that closes a day waits out a short pause of its source once
+  // (`sourcePauseWait`); a second pause later in the same turn ends it, as any turn's does.
+  it('a turn that closes a day waits out one pause, and ends on a second one later in the turn', async () => {
+    const paused = () => new LLMError('AI_LLM_UNAVAILABLE', 'LLM server error (503): busy', { status: 503, retry_at: Date.now() + 50 }, true);
+    let calls = 0;
+    const { store, orchestrator } = orchestratorWith(async () => {
+      calls += 1;
+      if (calls === 1 || calls === 3) throw paused();
+      if (calls === 2) return { body: { response: '', events: [], tool_calls: [{ tool: 'fixture.read', args: {} }] } };
+      return { body: { response: 'Recorded.', events: [], tool_calls: [] } };
+    });
+    const close = closingDayNote({ title: 'Close the day · Sat 7 Nov', from: '2026-11-07', to: '2026-11-07' });
+    await orchestrator.runTurn({ session_id: 's1', message: `Ran 5 km.${close}`, picker_state: { current: 'self' } } as never);
+    expect(calls).toBe(3);
+    expect(warnings.filter((w) => w.includes('waiting it out once'))).toHaveLength(1);
+    expect((await store.listMessages('s1')).find((m) => m.role === 'assistant')?.content)
+      .toMatch(/^The AI provider failed partway through this turn, after some tools had already run\./u);
+    expect(assistantRow().model_call_failed).toMatchObject({ reason: 'provider_failure', site: 'tool_loop' });
   });
 
   it('a network failure that took longer than a fast one is not tried again', () => {

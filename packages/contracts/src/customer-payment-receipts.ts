@@ -7,13 +7,16 @@ import { isCustomerAccountPaymentReference } from './customer-account-payments.j
 import { isCustomerAccountStatementReference } from './customer-account-statements.js';
 import { isCustomerJobPaymentStatementReference } from './customer-job-payment-statements.js';
 import { isCustomerReminderReference } from './quote-completion-reminders.js';
+import { isBookingWaitlistOfferMailReference } from './booking-waitlist.js';
+import { isIntakeReplyMailReference } from './intake-reply-deadline.js';
+export { BOOKING_WAITLIST_OFFER_MAIL_PREFIX, isBookingWaitlistOfferMailReference } from './booking-waitlist.js';
 
 export const CUSTOMER_PAYMENT_RECEIPT_REFERENCE_PREFIX = 'qpe_';
 export const isCustomerPaymentReceiptReference = (value: unknown): value is `qpe_${string}` =>
   typeof value === 'string' && value.startsWith(CUSTOMER_PAYMENT_RECEIPT_REFERENCE_PREFIX);
 /** Every customer reminder or payment copy needs the trusted final send guard. */
 export const isGuardedCustomerMailReference = (value: unknown): value is string =>
-  isCustomerAccountPaymentReminderReference(value) || isCustomerAccountPaymentReference(value) || isCustomerRefundReceiptReference(value) || isCustomerReminderReference(value) || isCustomerPaymentReceiptReference(value) || isCustomerJobPaymentStatementReference(value) || isCustomerAccountStatementReference(value);
+  isCustomerAccountPaymentReminderReference(value) || isCustomerAccountPaymentReference(value) || isCustomerRefundReceiptReference(value) || isCustomerReminderReference(value) || isCustomerPaymentReceiptReference(value) || isCustomerJobPaymentStatementReference(value) || isCustomerAccountStatementReference(value) || isBookingWaitlistOfferMailReference(value) || isIntakeReplyMailReference(value);
 
 export interface CustomerPaymentEntry {
   payment_id: string;

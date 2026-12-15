@@ -6,7 +6,8 @@ import type { NotificationChannelToggleView, ProactiveToday } from '@recued/cont
 import { describe, expect, it } from 'vitest';
 import { createTodayController, type TodayCallers } from '../today-controller.js';
 import { renderToday, TODAY_STREAM_ACTION } from '../../data/today-view.js';
-import { streamChannelsOf, streamCountsText } from '../stream-panel.js';
+import { STREAM_PANEL_STYLES, streamChannelsOf, streamCountsText } from '../stream-panel.js';
+import { AGENDA_PANEL_STYLES } from '../../settings/agenda-panel.js';
 
 const now = new Date(2026, 10, 7, 8).getTime();
 const proactive = (stream: boolean): ProactiveToday => ({ situations: { clusters: [], omitted: 0, ambiguous: [] }, occurrences: [],
@@ -32,6 +33,13 @@ describe('Today\'s "Daily stream"', () => {
 });
 
 describe('the streams\' settings', () => {
+  it('D-410 slice 10 — what it sent links in the page\'s accent, as the Agenda\'s does: one rule of the cards both are', () => {
+    // No rule of the app colours a link it does not name, so without one they would be the browser's blue and purple.
+    for (const styles of [STREAM_PANEL_STYLES, AGENDA_PANEL_STYLES]) {
+      expect(styles.replace(/\s+/gu, ' ')).toMatch(/\] \.sd-sent a \{ color: var\(--accent\); text-underline-offset: 2px; \}/u);
+    }
+  });
+
   const row = (channel: NotificationChannelToggleView['channel'], notification: boolean, ready: boolean) =>
     ({ channel, notification, ready, capability: 'inline', approval: false, notification_togglable: true, approval_togglable: true }) as NotificationChannelToggleView;
   it('offers Send to each channel set up with Notify on, the app\'s cards as "The app", and never the Browser Bridge', () => {
@@ -49,5 +57,10 @@ describe('the streams\' settings', () => {
     // D-340 slice 4 — the AI suggestions, under what holds, as the message has them.
     expect(streamCountsText({ states: 1, agenda: 2, due_today: 0, coming_up: 0, reminders: 0, suggestions: 1 })).toBe('1 that holds today, AI suggestions, 2 agenda items');
     expect(streamCountsText({ states: 0, agenda: 0, due_today: 0, coming_up: 0, suggestions: 1 })).toBe('AI suggestions');
+    // D-410 slice 10 — what waits to go, then what the AI automations did, before Coming up, as the message has them.
+    expect(streamCountsText({ states: 0, agenda: 1, due_today: 0, coming_up: 2, reminders: 1, waiting: 2, automations: 3 }))
+      .toBe('1 agenda item, 1 reminder, 2 waiting to go, what 3 AI automations did, 2 coming up');
+    expect(streamCountsText({ states: 0, agenda: 0, due_today: 0, coming_up: 0, waiting: 0, automations: 1 })).toBe('what 1 AI automation did');
+    expect(streamCountsText({ states: 0, agenda: 0, due_today: 0, coming_up: 0, waiting: 1, automations: 0 })).toBe('1 waiting to go');
   });
 });

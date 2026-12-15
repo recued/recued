@@ -35,6 +35,7 @@ afterEach(async () => {
 /** The site: `/report.pdf` public, `/statement.pdf` a sign-in page to a stranger, `/private.pdf` 401. */
 const site = async (): Promise<string> => {
   const server = http.createServer((req, res) => {
+    if (req.url === '/published/report') { res.writeHead(302, { location: '/report.pdf' }).end(); return; }
     if (req.url === '/report.pdf') {
       res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'attachment; filename="Annual report.pdf"' });
       res.end(REPORT);
@@ -132,11 +133,12 @@ describe('D-345 slice E — Save a file from a web page (`core.dom.download`), s
 
   it('a public file by its link\'s ref: the address from the page as it was read', async () => {
     const base = await site();
-    const { adapter, requests, kept } = adapterFor(base, { e4: '/report.pdf' });
+    const { adapter, requests, kept } = adapterFor(base, { e4: '/published/report' });
     await adapter(call('dom-inspect', { page: '7:DOC', form: 'outline' }));
-    await adapter(call('dom-download', { page: '7:DOC', ref: 'e4' }));
+    const saved = await adapter(call('dom-download', { page: '7:DOC', ref: 'e4' }));
     expect(actions(requests)).toEqual(['inspect']);
     expect(kept[0]).toMatchObject({ origin: 'http_download', filename: 'Annual report.pdf' });
+    expect(saved).toMatchObject({ page: '7:DOC', url: `${base}/files`, title: 'Files', address: `${base}/report.pdf` });
   });
 
   it('a file behind a sign-in (a page, or 401), and a ref the server knows no address for: the Bridge fetches it', async () => {
@@ -162,7 +164,9 @@ describe('D-345 slice E — a sequence\'s download step, server first', () => {
     const done = await adapter(act({ page: '7:DOC', steps: [{ do: 'download', address: `${base}/report.pdf` }] })) as {
       tabs: Array<{ files: Array<Record<string, unknown>>; steps: string[] }> };
     expect(actions(requests)).not.toContain('download_file');
-    expect(done.tabs[0]!.files[0]).toMatchObject({ filename: 'Annual report.pdf', mime_type: 'application/pdf' });
+    expect(done.tabs[0]!.files[0]).toMatchObject({ filename: 'Annual report.pdf', mime_type: 'application/pdf',
+      address: `${base}/report.pdf` });
+    expect(done.tabs[0]!.files[0]).not.toHaveProperty('source_page');
     expect(done.tabs[0]!.steps.join(' ')).toContain('among your files as Annual report.pdf');
   });
 
@@ -170,11 +174,12 @@ describe('D-345 slice E — a sequence\'s download step, server first', () => {
     + 'and the address it leads to fetched by the server; one it cannot fetch, by the Bridge from the link found', async () => {
     const base = await site();
     const labels = { e4: 'Annual report', e5: 'Your statement' };
-    const { adapter, requests } = adapterFor(base, { e4: '/report.pdf', e5: '/statement.pdf' }, labels);
+    const { adapter, requests } = adapterFor(base, { e4: '/published/report', e5: '/statement.pdf' }, labels);
     const done = await adapter(act({ page: '7:DOC', steps: [{ do: 'download', text: 'Annual report' }] })) as {
       tabs: Array<{ files: Array<Record<string, unknown>> }> };
     expect(actions(requests)).toEqual(['inspect']);
-    expect(done.tabs[0]!.files[0]).toMatchObject({ filename: 'Annual report.pdf', mime_type: 'application/pdf' });
+    expect(done.tabs[0]!.files[0]).toMatchObject({ filename: 'Annual report.pdf', mime_type: 'application/pdf',
+      source_page: '7:DOC', source_url: `${base}/files`, source_title: 'Files', address: `${base}/report.pdf` });
     const signedIn = adapterFor(base, { e4: '/report.pdf', e5: '/statement.pdf' }, labels);
     await signedIn.adapter(act({ page: '7:DOC', steps: [{ do: 'download', text: 'Your statement' }] }));
     expect(actions(signedIn.requests)).toEqual(['inspect', 'download_file']);

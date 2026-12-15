@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
+import { readNoteChecklist } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
+import { installTaskReaderFixture } from './helpers/task-reader-fixture.js';
 import { serializeShellRoute } from '../src/shell/route.js';
 
 installFullAppHooks();
@@ -36,6 +38,178 @@ const reload = async (page: Page) => {
   const accept = (dialog: import('@playwright/test').Dialog) => { void dialog.accept(); }; page.on('dialog', accept);
   try { await page.reload(); } finally { page.off('dialog', accept); } await page.waitForFunction(() => window.__app?.ready === true);
 };
+
+test('the desktop Notes reader shows the checklist beside its task actions and restores their focus', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  await page.setViewportSize(desktop);
+  const fixture = await installTaskReaderFixture(page, { noteTaskTracking: true, noteVersions: true });
+  fixture.seedNote('handover', { title: 'Launch handover', body:
+    '# Release checklist\n\n- [ ] Confirm the release date\n- [ ] Send the revised scope\n\n' + body });
+  fixture.seedNote('other', { title: 'Support handoff', body: 'Review the support queue.' });
+  try {
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/note`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    await page.locator('.work-entity-list-row-button[data-entity-id="handover"]').press('Enter');
+    const pane = page.getByRole('region', { name: 'Launch handover', exact: true });
+    await pane.getByRole('button', { name: 'Formatted', exact: true }).click();
+    const track = pane.getByRole('button', { name: 'Track as tasks', exact: true });
+    await expect(pane.locator('[data-note-body] li').filter({ hasText: 'Confirm the release date' })).toBeInViewport({ ratio: 1 });
+    await expect(track).toBeInViewport({ ratio: 1 });
+    await expect(trigger(page)).toBeInViewport({ ratio: 1 });
+
+    await track.press('Enter');
+    const checklist = page.getByRole('dialog', { name: 'Track checklist items as tasks', exact: true });
+    await expect(checklist.getByRole('checkbox', { name: 'Confirm the release date' })).toBeVisible();
+    await checklist.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(track).toBeFocused();
+    await create(page);
+    await cancel(page);
+    await expect(trigger(page)).toBeFocused();
+    expect(fixture.writes).toEqual([]);
+
+    const actions = pane.getByText('Note actions', { exact: true });
+    await actions.press('Enter');
+    const copy = note(page).getByRole('button', { name: 'Copy link', exact: true });
+    await copy.focus();
+    await expect(copy).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 780 });
+    await expect(page.getByRole('dialog', { name: 'Launch handover', exact: true })).toBeVisible();
+    await expect(copy).toBeFocused();
+    await page.setViewportSize(desktop);
+    await expect(pane).toBeVisible();
+    await expect(copy).toBeFocused();
+
+    await actions.press('Enter');
+    await page.setViewportSize({ width: 390, height: 780 });
+    await expect(page.getByRole('dialog', { name: 'Launch handover', exact: true })).toBeVisible();
+    const versions = note(page).getByRole('button', { name: 'Version history', exact: true });
+    await versions.press('Enter');
+    const history = page.getByRole('dialog', { name: 'Version history', exact: true });
+    await expect(history).toBeVisible();
+    await page.setViewportSize(desktop);
+    await expect(note(page)).toHaveClass(/work-entity-reader--inline/);
+    await history.getByRole('button', { name: 'Close', exact: true }).press('Enter');
+    await expect(versions).toBeFocused();
+  } finally { fixture.dispose(); }
+});
+
+test('tracks selected checklist items, retries a lost reply, and follows task progress from the reopened note', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 560 });
+  const fixture = await installTaskReaderFixture(page, { noteTaskTracking: true });
+  const source = '# Meeting\n\n- [ ] Send revised scope\n- [ ] Confirm launch date\n- [ ] Keep in the note\n- [x] Already discussed\n';
+  fixture.seedNote('meeting', { title: 'Meeting', body: source });
+  try {
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/note/meeting`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    const open = note(page).getByRole('button', { name: 'Track as tasks', exact: true });
+    await open.press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'Track checklist items as tasks' });
+    const createTasks = dialog.getByRole('button', { name: 'Create tasks' });
+    await expect(dialog.getByRole('checkbox', { name: 'Send revised scope' })).toBeVisible();
+    await expect(createTasks).toBeDisabled();
+    await expect(dialog.getByRole('checkbox', { name: 'Already discussed' })).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(open).toBeFocused();
+    expect(fixture.note('meeting').body).toBe(source);
+
+    await open.press('Enter');
+    await dialog.getByRole('checkbox', { name: 'Send revised scope' }).check();
+    await dialog.getByRole('checkbox', { name: 'Confirm launch date' }).check();
+    await expect(createTasks).toBeInViewport();
+    fixture.loseNoteTrackingReply();
+    await createTasks.click();
+    await expect(dialog.getByRole('alert')).toContainText('save reply was lost');
+    await createTasks.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(note(page).getByRole('link', { name: 'Task · Open', exact: true })).toHaveCount(2);
+    const requests = fixture.writes.filter(write => write.method === 'work_entity.note.task_tracking.apply');
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.args).toEqual(requests[1]!.args);
+    const linked = fixture.tasks().filter(row => row.id.startsWith('note-item-'));
+    expect(linked.map(row => row.title).sort()).toEqual(['Confirm launch date', 'Send revised scope']);
+
+    const scope = linked.find(row => row.title === 'Send revised scope')!;
+    await note(page).locator(`a[data-note-tracked-task="${scope.id}"]`).click();
+    await expect(task(page).getByRole('heading', { name: 'Send revised scope', exact: true })).toBeVisible();
+    expect(fixture.task(scope.id).body).toBe('Note: #data/note/meeting');
+    await fixture.rpc('work_entity.task.mark_done', { id: scope.id, done: true });
+    await task(page).getByRole('button', { name: 'Back to note', exact: true }).click();
+    await expect(note(page).locator(`a[data-note-tracked-task="${scope.id}"]`)).toHaveText('Task · Done');
+    await note(page).getByRole('button', { name: 'Formatted', exact: true }).click();
+    await expect(note(page).locator('li', { hasText: 'Send revised scope' }).getByRole('checkbox')).toBeChecked();
+    await reload(page);
+    await expect(note(page).getByRole('link', { name: 'Task · Done', exact: true })).toHaveCount(1);
+    expect(fixture.note('meeting').body).toContain('- [ ] Keep in the note');
+  } finally { fixture.dispose(); }
+});
+
+test('starts two fresh checklists from one saved note and resumes a lost save without copying progress', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 480 });
+  const fixture = await installTaskReaderFixture(page, { noteTaskTracking: true });
+  const firstStep = 'Open the site';
+  const oldTaskId = 'note-item-' + 'a'.repeat(64);
+  const source = ['# Past visit', 'Private notes from the previous visit.', '',
+    `- [ ] ${firstStep} [Task](#data/task/${oldTaskId})`, '- [x] Record the readings',
+    ...Array.from({ length: 12 }, (_, index) => `- [ ] Check station ${index + 1}`)].join('\n');
+  fixture.seedNote('inspection', { title: 'Site inspection', body: source });
+  fixture.seedTask(oldTaskId, { title: firstStep, done: true });
+  try {
+    await page.goto(`${HARNESS_URL}?journey=verification#data/note/inspection`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    const duplicate = note(page).getByRole('button', { name: 'Duplicate note', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Duplicate note', exact: true });
+    await duplicate.press('Enter');
+    await dialog.getByRole('button', { name: 'Continue to copy', exact: true }).click();
+    const normalCopy = page.getByRole('dialog', { name: 'New Note', exact: true });
+    await expect(normalCopy.getByRole('textbox', { name: 'Note text', exact: true })).toHaveValue(source);
+    await normalCopy.getByRole('button', { name: 'Back to original note', exact: true }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes', exact: true }).click();
+
+    const prepare = async (title: string) => {
+      await duplicate.press('Enter');
+      await dialog.getByRole('radio', { name: 'Start a fresh checklist', exact: true }).check();
+      await dialog.getByRole('textbox', { name: 'Checklist title', exact: true }).fill(title);
+      await expect(dialog.getByRole('checkbox', { name: 'Record the readings', exact: true })).not.toBeChecked();
+      await dialog.getByRole('checkbox', { name: firstStep, exact: true }).check();
+    };
+    const save = dialog.getByRole('button', { name: 'Create checklist', exact: true });
+    await prepare('November site check');
+    await expect(save).toBeInViewport();
+    expect(fixture.writes).toEqual([]);
+    fixture.loseNoteTrackingReply();
+    await save.click();
+    await expect(dialog.getByRole('alert')).toContainText('The save could not be confirmed.');
+    await dialog.getByRole('button', { name: 'Retry save', exact: true }).click();
+    await expect(note(page).getByRole('heading', { name: 'November site check', exact: true })).toBeVisible();
+    const one = fixture.notes().find(row => row.title === 'November site check')!;
+    const firstTask = readNoteChecklist(one.body)[0]!.task_id!;
+    expect(firstTask).not.toBe(oldTaskId);
+    expect(readNoteChecklist(one.body)[1]).toMatchObject({ text: 'Record the readings', checked: false });
+    expect(one.body).not.toContain('Private notes from the previous visit.');
+    await expect(note(page).locator('li', { hasText: 'Record the readings' }).getByRole('checkbox')).not.toBeChecked();
+    const origin = note(page).getByRole('link', { name: 'Source checklist', exact: true });
+    await expect(origin).toHaveAttribute('href', '#data/note/inspection');
+    await origin.click();
+    await expect(note(page)).toHaveAttribute('data-note-id', 'inspection');
+
+    await prepare('December site check');
+    await save.click();
+    await expect(note(page).getByRole('heading', { name: 'December site check', exact: true })).toBeVisible();
+    const two = fixture.notes().find(row => row.title === 'December site check')!;
+    const secondTask = readNoteChecklist(two.body)[0]!.task_id!;
+    expect(secondTask).not.toBe(firstTask);
+    await fixture.rpc('work_entity.task.mark_done', { id: firstTask, done: true });
+    await route(page, serializeShellRoute('data', 'note', one.id));
+    await expect(note(page).locator(`a[data-note-tracked-task="${firstTask}"]`)).toHaveText('Task · Done');
+    await route(page, serializeShellRoute('data', 'note', two.id));
+    await expect(note(page).locator(`a[data-note-tracked-task="${secondTask}"]`)).toHaveText('Task · Open');
+    expect(fixture.note('inspection').body).toBe(source);
+    const writes = fixture.writes.filter(write => write.method === 'work_entity.note.task_tracking.start');
+    expect(writes.map(write => write.args.title)).toEqual(['November site check', 'November site check', 'December site check']);
+    expect(writes[0]!.args).toEqual(writes[1]!.args);
+    expect(fixture.notes().map(row => row.title).sort()).toEqual(['December site check', 'November site check', 'Site inspection']);
+  } finally { fixture.dispose(); }
+});
 
 test('reviews a note follow-up, saves to the chosen task source, and restores Find and reading position with a fresh Open task shortcut', async ({ page }, info) => {
   const f = await boot(page), original = f.note();

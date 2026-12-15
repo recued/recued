@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MailAdapterError, type MailMessageStateChange } from '@recued/contracts';
+import { MailAdapterError, type MailMessageLabelsChange, type MailMessageStateChange } from '@recued/contracts';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import { createBlobStore } from '../../../storage/blob-store.js';
@@ -13,19 +13,20 @@ import { createInstanceStore } from '../../instance-store.js';
 import { makeCollectionHandlers } from '../../collection-handler.js';
 import { getMailMessage, MAIL_REPLY_PAUSED_REASON } from '../message-read.js';
 import { getMailConversation } from '../conversation-read.js';
-import { MAIL_STATE_PAUSED_REASON, readMailMessageState, updateMailMessageState } from '../message-state.js';
+import { listMailLabels, MAIL_STATE_PAUSED_REASON, readMailMessageState, updateMailMessageLabels, updateMailMessageState } from '../message-state.js';
 import type { CanonicalMessage, MailProvider } from '../provider.js';
 import type { WsClient } from '../../../ws-server.js';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const close of cleanups.splice(0)) close(); });
-const fixture = async (writable = true) => {
+const fixture = async (writable = true, kind: 'imap' | 'gmail' = 'imap') => {
   const dir = mkdtempSync(join(tmpdir(), 'mail-triage-')), db = new Database(':memory:');
   cleanups.push(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   const message: CanonicalMessage = { source_id: '7@INBOX', rfc_message_id: '<question@example.test>',
     from: 'sender@example.test', to: ['owner@example.test'], cc: [], subject: 'Friday delivery',
     thread_id: 'thread-1', folder_or_label: 'INBOX', direction: 'inbound', is_read: false, is_flagged: false,
-    has_attachments: false, received_at: 1_700_000_000_000, body_text: 'Please confirm the delivery date.' };
+    has_attachments: false, received_at: 1_700_000_000_000, body_text: 'Please confirm the delivery date.',
+    ...(kind === 'gmail' ? { labels: ['INBOX', 'UNREAD'] } : {}) };
   let incarnation = 'enrollment-1';
   let writeClock = Date.now() - 10_000;
   const result = () => ({ source_id: message.source_id, is_read: message.is_read,
@@ -33,12 +34,15 @@ const fixture = async (writable = true) => {
   const fetch = vi.fn(async () => structuredClone(message));
   const mark = vi.fn(async ({ read }: { source_id: string; read: boolean }) => { message.is_read = read; return result(); });
   const flag = vi.fn(async ({ flagged }: { source_id: string; flagged: boolean }) => { message.is_flagged = flagged; return result(); });
-  const provider: MailProvider = { kind: 'imap', slug: 'work', accountEmail: 'owner@example.test',
+  const listUserLabels = vi.fn(async () => [{ id: 'Label_42', name: 'Projects' }]);
+  const move = vi.fn(async () => ({ ...result(), labels: message.labels! }));
+  const provider: MailProvider = { kind, slug: 'work', accountEmail: 'owner@example.test',
     sendCapable: false, mutationCapable: writable,
     async connect() {}, async initialScan(options) { await options.onMessage(message); },
     async startSync() { return async () => {}; }, async close() {},
     health: () => ({ last_successful_sync_at: 0, error_count_24h: 0, pending_queue_size: 0 }),
-    fetchMessage: fetch, markMessage: mark, flagMessage: flag };
+    fetchMessage: fetch, markMessage: mark, flagMessage: flag,
+    ...(kind === 'gmail' ? { listUserLabels, moveMessage: move } : {}) };
   const collection = createMailCollection({ db, blobs: createBlobStore(join(dir, 'cas')),
     gate: createStorageGate({ quota: 1_000_000, reservePct: 0, surface: 'triage-test' }),
     bus: createWarehouseEventBus(), slug: 'work', provider, now: () => ++writeClock,
@@ -56,7 +60,10 @@ const fixture = async (writable = true) => {
   fetch.mockClear();
   const request = (kind: 'read' | 'star', value: boolean): MailMessageStateChange => ({
     ...ref, expected_identity: state.identity!, change: { kind, value } });
-  return { db, deps, ref, record, collection, message, provider, fetch, mark, flag, request,
+  const labelRequest = (add_labels: string[], remove_labels: string[] = []): MailMessageLabelsChange => ({
+    ...ref, expected_identity: state.identity!, add_labels, remove_labels,
+  });
+  return { db, deps, ref, record, collection, message, provider, fetch, mark, flag, request, move, listUserLabels, labelRequest,
     replace() { incarnation = 'enrollment-2'; } };
 };
 
@@ -182,6 +189,62 @@ describe('owner message state', () => {
     expect(checked.state).toMatchObject({ verified: true, is_flagged: true, can_flag: true });
     expect(f.collection.get(f.record.record_id)?.hot_fields.is_flagged).toBe(true);
     expect(f.flag).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires Gmail to confirm the label delta and reconciles a lost acknowledgement without writing again', async () => {
+    const f = await fixture(true, 'gmail');
+    const add = f.labelRequest(['Label_42']);
+    await expect(updateMailMessageLabels(f.deps, add)).rejects.toMatchObject({ code: 'upstream_error' });
+    expect(f.collection.get(f.record.record_id)?.hot_fields.labels).toEqual(['INBOX', 'UNREAD']);
+
+    f.move.mockImplementationOnce(async () => {
+      f.message.labels!.push('Label_42');
+      throw new MailAdapterError('io_error', 'Response was lost');
+    });
+    await expect(updateMailMessageLabels(f.deps, add)).rejects.toMatchObject({ code: 'upstream_error' });
+    expect(f.collection.get(f.record.record_id)?.hot_fields.labels).toEqual(['INBOX', 'UNREAD']);
+    const checked = await updateMailMessageLabels(f.deps, add);
+    expect(checked.state).toMatchObject({ verified: true, can_change_labels: true, folder: 'INBOX',
+      labels: ['INBOX', 'UNREAD', 'Label_42'] });
+    expect(checked.record.hot_fields.labels).toEqual(checked.state.labels);
+    expect(f.move).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps newer mirrored Gmail state when an older label write response arrives', async () => {
+    const f = await fixture(true, 'gmail');
+    f.move.mockImplementationOnce(async () => {
+      const labels = ['INBOX', 'UNREAD', 'Label_42'];
+      f.collection.applyVerifiedMutation(f.record.record_id, {
+        source_id: f.record.source_id, is_read: false, is_flagged: true, folder_or_label: 'INBOX', labels: [...labels, 'STARRED'],
+      });
+      return { source_id: f.record.source_id, is_read: false, is_flagged: false, folder_or_label: 'INBOX', labels };
+    });
+    await expect(updateMailMessageLabels(f.deps, f.labelRequest(['Label_42']))).rejects.toMatchObject({ code: 'resource_changed' });
+    expect(f.collection.get(f.record.record_id)?.hot_fields).toMatchObject({
+      is_flagged: true, labels: ['INBOX', 'UNREAD', 'Label_42', 'STARRED'],
+    });
+  });
+
+  it('lets read-only Gmail browse labels and refuses system labels or a replaced enrollment before writing', async () => {
+    const readOnly = await fixture(false, 'gmail');
+    expect(await listMailLabels(readOnly.deps, readOnly.ref.slug)).toMatchObject({
+      labels: [{ id: 'Label_42', name: 'Projects' }],
+    });
+    expect((await readMailMessageState(readOnly.deps, readOnly.ref)).state.can_change_labels).toBeUndefined();
+    await expect(updateMailMessageLabels(readOnly.deps, readOnly.labelRequest(['Label_42'])))
+      .rejects.toMatchObject({ code: 'forbidden' });
+    expect(readOnly.move).not.toHaveBeenCalled();
+
+    const f = await fixture(true, 'gmail');
+    await expect(updateMailMessageLabels(f.deps, f.labelRequest([], ['INBOX'])))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+    f.listUserLabels.mockImplementationOnce(async () => {
+      f.replace();
+      return [{ id: 'Label_42', name: 'Projects' }];
+    });
+    await expect(updateMailMessageLabels(f.deps, f.labelRequest(['Label_42'])))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+    expect(f.move).not.toHaveBeenCalled();
   });
 
   it('disables changes when the provider read fails or verifies a different message', async () => {

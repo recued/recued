@@ -20,7 +20,9 @@
  * §D.shell vocabulary for surfaces that prefer it.
  */
 
-import type { ChatDataDiagnosisRelationship } from '@recued/contracts';
+import { CHAT_HISTORY_AUTOMATION_PATTERN, type ChatDataDiagnosisRelationship } from '@recued/contracts';
+// D-410 slice 10 — an automation's log, showing what a digest counted of it.
+import { aiAutomationLogCountedFrom, type AiAutomationLogCounted } from '@recued/contracts';
 
 /** Closed-list of route ids the shell can mount. Adding a surface — a top
  *  route like `approvals` (D-169 P2) — is a single entry here + a single case
@@ -249,6 +251,12 @@ export interface ChatSessionAddress {
   readonly sessionId: string;
 }
 
+/** D-410 slice 4b — `#chat/cases/<dish id>`: the Chats list showing an AI automation's cases, which its row on the
+ *  Automation page links to; `#chat/cases/any` shows every automation's. */
+export interface ChatCasesAddress {
+  readonly automationId: string;
+}
+
 /** The strongest relationship the persisted execution provenance can truthfully
  * claim for an item. `involved` deliberately avoids claiming the exact record
  * changed when a legacy `execution.write` edge may describe a read input. */
@@ -311,11 +319,21 @@ export type SourceRecordAddress = SourceRecordAddressBase & (
   | {
       readonly returnToChat?: ChatAnswerAddress;
       readonly returnToRun?: never;
+      readonly preview?: never;
     }
   | {
       readonly returnToChat?: never;
       readonly returnToRun: LogsRunAddress;
       readonly verificationRelationship?: DataVerificationRelationship;
+      readonly preview?: never;
+    }
+  /** D-410 part 5d, step 4a — a stored file opened to read it: its page with its preview open (`…/<id>/preview`), as
+   *  an AI automation's ask to send it links it (the server's `aiAutomationFileLink`). Files only, with no way back. */
+  | {
+      readonly tab: 'files';
+      readonly preview: true;
+      readonly returnToChat?: never;
+      readonly returnToRun?: never;
     }
 );
 
@@ -405,6 +423,30 @@ export const parseChatCarryOnAddress = (
   ) return null;
   const runId = route.segments[1] ?? '';
   return runId.length > 0 ? { runId } : null;
+};
+
+export const serializeChatCasesAddress = (address: ChatCasesAddress): string =>
+  serializeShellRoute('chat', 'cases', address.automationId);
+
+/** D-410 slice 10, the digest's third step, its third part (§17.1) — `#automation/dishes/<dish id>/log/<kind>/<span>/<at>`:
+ *  an AI automation's log on its dish's page, showing what a digest counted of it, which the digest's sentences link to;
+ *  without `counted`, its whole log (`…/log`, slice 4b). */
+export const serializeAiAutomationLogAddress = (automationId: string, counted?: AiAutomationLogCounted): string =>
+  counted === undefined ? serializeShellRoute('automation', 'dishes', automationId, 'log')
+    : serializeShellRoute('automation', 'dishes', automationId, 'log', counted.kind, counted.span, String(counted.at));
+
+/** What an Automation address's segments after `dishes` say its log shows (`<dish id>/log/<kind>/<span>/<at>`), or
+ *  undefined for any other. */
+export const parseAiAutomationLogCounted = (segments: readonly string[]): AiAutomationLogCounted | undefined => {
+  if (segments.length !== 6 || segments[0] !== 'dishes' || segments[2] !== 'log') return undefined;
+  return aiAutomationLogCountedFrom(segments[3] ?? '', segments[4] ?? '', segments[5] ?? '') ?? undefined;
+};
+
+/** Null for any other address, and for an id the Chats filter would not take. */
+export const parseChatCasesAddress = (route: ShellRoute): ChatCasesAddress | null => {
+  if (route.surface !== 'chat' || route.segments.length !== 2 || route.segments[0] !== 'cases') return null;
+  const automationId = route.segments[1] ?? '';
+  return CHAT_HISTORY_AUTOMATION_PATTERN.test(automationId) ? { automationId } : null;
 };
 
 export const parseChatSessionAddress = (
@@ -642,7 +684,7 @@ export const serializeSourceRecordAddress = (
   'record',
   address.collectionSlug,
   address.recordId,
-  ...(address.returnToChat !== undefined
+  ...(address.preview === true ? ['preview'] : address.returnToChat !== undefined
     ? [
         'return',
         'chat',
@@ -679,6 +721,9 @@ export const parseSourceRecordAddress = (
       collectionSlug,
       recordId,
     };
+  }
+  if (route.segments.length === 5 && route.segments[0] === 'files' && route.segments[4] === 'preview') {
+    return { tab: 'files', collectionSlug, recordId, preview: true };
   }
   let cursor = 4;
   let verificationRelationship: DataVerificationRelationship | undefined;
@@ -904,7 +949,7 @@ export const shouldRemountForSameRoute = (
 ): boolean =>
   (WEBCLIENT_DEEP_LINK_ROUTES.has(route)
     || (route === 'approvals' && [previousHash, nextHash].some(hash =>
-      ['preapproval','local-changes'].includes(parseShellRoute(hash).segments[0] ?? '')))
+      ['preapproval', 'local-changes', 'browser'].includes(parseShellRoute(hash).segments[0] ?? '')))
     // D-340 slice 2 — `#today/stream` opens the streams' settings over Today, in place.
     || (route === 'today' && [previousHash, nextHash].some(hash => parseShellRoute(hash).segments[0] === 'stream')))
   && normalizeShellHash(previousHash) !== normalizeShellHash(nextHash);

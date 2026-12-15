@@ -1582,6 +1582,10 @@ export const renderPacksInstallDialog = (
         ...(item.owner_policy.approval !== undefined
           ? [`Owner approval: ${item.owner_policy.approval}`]
           : []),
+        // D-410 slice 1b — the owner's rank for an AI automation's grid, asked about again like the other two.
+        ...(item.owner_policy.rank !== undefined
+          ? [`Owner rank: ${item.owner_policy.rank}`]
+          : []),
       ];
       const incomingParts = item.incoming === undefined
         ? []

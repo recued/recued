@@ -1,6 +1,6 @@
 import { renderResourceReview, type Conn, type ServerRpcRegistry, type LocalChangeSetInspection,
   type LocalChangeSetDecision, type LocalChangeSetUndoPrepare } from '@recued/contracts';
-import { serializeShellRoute } from '../shell/route.js';
+import { serializeLogsRunAddress, serializeShellRoute } from '../shell/route.js';
 import { createApprovalReviewLayout } from './review-layout.js';
 
 export const localChangesHref = (id?: string): string => serializeShellRoute('approvals', 'local-changes', id);
@@ -59,7 +59,7 @@ export const bootstrapLocalChangesRoute = (opts: {
       if (parent.scrollTop || parent.scrollLeft) scroll.set(parent, [parent.scrollTop, parent.scrollLeft]);
     }
     const summary: Node[] = [], content: Node[] = [], actions: Node[] = [];
-    frame.heading.textContent = view?.review?.title ?? 'Atomic local changes';
+    frame.heading.textContent = view?.review?.title ?? (view?.source_run_id ? 'Records undo' : 'Atomic local changes');
     host.setAttribute('data-local-change-review', view?.review?.review_hash ?? '');
     host.setAttribute('aria-busy', String(busy));
     refreshControl.textContent = busy ? 'Loading…' : 'Refresh';
@@ -74,7 +74,8 @@ export const bootstrapLocalChangesRoute = (opts: {
       const list = node('ul'); list.className = 'approval-review-list';
       for (const entry of items) {
         const item = node('li');
-        const open = link(entry.review?.title ?? (entry.undo_of ? 'Grouped undo' : 'Local changes'), localChangesHref(entry.change_set_id));
+        const open = link(entry.review?.title ?? (entry.source_run_id ? 'Run Records undo' : entry.undo_of ? 'Grouped undo' : 'Local changes'),
+          localChangesHref(entry.change_set_id));
         open.setAttribute('data-local-change-entry', entry.change_set_id);
         item.append(open, node('p', `${entry.status.replaceAll('_', ' ')} · Requested ${new Date(entry.created_at).toLocaleString()}`)); list.append(item);
       }
@@ -84,9 +85,12 @@ export const bootstrapLocalChangesRoute = (opts: {
       if (view) {
         if (view.source_proposal_id) summary.push(link('Original run review', serializeShellRoute('approvals', 'preapproval', view.source_proposal_id)));
         if (view.undo_of) summary.push(link('Original change set', localChangesHref(view.undo_of)));
+        if (view.source_run_id) summary.push(link('Back to run', serializeLogsRunAddress({ runId: view.source_run_id })));
         const expired = view.status === 'pending' && !!view.review && view.review.expires_at <= now();
         renderedExpired = expired;
-        const state = node('p', view.status === 'completed' ? `All ${view.receipts.length} local changes are confirmed.`
+        const confirmed = view.source_run_id ? `All ${view.receipts.length} Records reversals are confirmed.`
+          : `All ${view.receipts.length} local changes are confirmed.`;
+        const state = node('p', view.status === 'completed' ? confirmed
           : view.status === 'unknown' ? 'The outcome is unknown. This decision will not run again.'
             : view.status === 'failed' ? 'The change set failed. No complete local transaction was confirmed.'
               : view.status === 'denied' ? 'Local changes declined. Nothing was applied.'
@@ -111,7 +115,8 @@ export const bootstrapLocalChangesRoute = (opts: {
             const notice = node('p', 'This review expired. Prepare a fresh review.'); notice.tabIndex = -1;
             notice.setAttribute('role', 'status'); notice.setAttribute('data-local-change-expiry', ''); actions.push(notice);
           }
-          const approve = button(view.undo_of ? 'Approve undo together' : 'Approve changes together', () => { void decide('approve'); }, expired || pendingDecision !== null, 'primary');
+          const approve = button(view.undo_of || view.source_run_id ? 'Approve undo together' : 'Approve changes together',
+            () => { void decide('approve'); }, expired || pendingDecision !== null, 'primary');
           const deny = button('Decline changes', () => { void decide('deny'); }, expired || pendingDecision !== null);
           approve.setAttribute('data-local-change-decision', 'approve'); deny.setAttribute('data-local-change-decision', 'deny');
           actions.push(approve, deny);

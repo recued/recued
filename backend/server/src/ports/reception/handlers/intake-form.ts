@@ -40,8 +40,8 @@
  *
  *  Spec: D-149 § A.5.3 + § Must Hold I-12 + I-12b + § N.6. */
 
-import { randomBytes, randomUUID } from 'node:crypto';
-import { readLiveReceptionEndpoint } from '../endpoint-authority.js';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { extractReceptionBearer as extractBearer, readLiveReceptionEndpoint } from '../endpoint-authority.js';
 import { verifyReceptionSameOrigin } from './same-origin.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createBoundedNonceStore } from '../../../bounded-nonce-store.js';
@@ -49,10 +49,16 @@ import type { ReceptionSaleRefusal } from '../../../reception-recipe-runner.js';
 import {
   validateIntakeFormSubmission,
   intakeFormChoiceText,
+  intakeFormFieldsForRequestType,
+  intakeFormRequestType,
+  intakeFormTargetForRequestType,
+  intakeRequestedItemLabels,
   isReceptionFormPairBinding,
   receptionPairBindingEquals,
   INTAKE_FORM_DEFAULT_SUBMIT_BUTTON_LABEL,
   INTAKE_FORM_DEFAULT_SUCCESS_MESSAGE,
+  INTAKE_FORM_REQUESTED_ITEMS_MAX,
+  type EndpointSummary,
   type IntakeFormConfigField,
   type IntakeFormSubmissionInput,
   type IntakeFormSubmissionProcessingOutcome,
@@ -66,6 +72,7 @@ import type { AuditLogStore } from '@recued/storage';
 import { buildReceptionPacket } from '../redacted-packet.js';
 import { resolveReceptionTrustFooter } from './trust-footer.js';
 import { resolveVisitorReceipt } from './visitor-receipt.js';
+import type { BookingIntakeAccess } from '../booking-intake.js';
 import { mintVisitorLookupPath } from './visitor-lookup-mint.js';
 import type { ReceptionManageCredentialStore }
   from '../../../storage/reception-manage-credential-store.js';
@@ -73,14 +80,29 @@ import {
   buildIntakeFormPacketRawInput,
   buildIntakeFormSourceView,
   parseIntakeFormConfig,
+  type IntakeFormReviewSnapshot,
 } from '../transformations/intake-form.js';
 import { sealFormSubmissionField } from '../form-pii.js';
+import { resolveIntakeCalendarSlots, visibleFieldTypeMap } from '../processors/intake-destination-mapping.js';
 import {
+  INTAKE_DRAFT_TTL_MS,
+  intakeDraftHash,
+  makeIntakeDraftToken,
+  type IntakeDraftAnswers,
+  type IntakeDraftItemRow,
+  type IntakeDraftRef,
+  type IntakeDraftStore,
+} from '../../../storage/reception-intake-drafts.js';
+import { requestedItemInputNames } from './intake-requested-items.js';
+import {
+  INTAKE_DRAFT_PARAM,
+  SAVE_INTAKE_DRAFT_PARAM,
+  CHOOSE_INTAKE_REQUEST_TYPE_PARAM,
+  renderIntakeDraftSavedHtml,
   renderIntakeFormHtml,
   renderIntakeFormPlaceholderHtml,
   renderIntakeFormErrorHtml,
   renderIntakeFormSuccessHtml,
-  type IntakeFormRenderInput,
 } from './intake-form-render.js';
 import type { ReceptionOutputBlock } from './reception-page-render.js';
 import type { ReceptionEndpointContext } from '../redacted-packet.js';
@@ -88,6 +110,12 @@ import type { ReceptionKindHandler } from './types.js';
 import type { PublicEndpointRegistryStore } from '../../../storage/public-endpoint-registry-store.js';
 import type { FormSubmissionStore } from '../../../storage/reception-form-store.js';
 import type { ReceptionIntakeRecipePairResolution } from '../intake-recipe-pair.js';
+import type { StoredFileIngestInput } from '../../../collections/file/inbound-file-collection.js';
+import {
+  commitIntakeAttachmentSubmission, intakeAttachmentField, intakeAttachmentFingerprint, intakeAttachmentIds, intakeSubmissionKey,
+  IntakeAttachmentError, prepareIntakeAttachment, readIntakeAttachmentBody,
+  type IntakeAttachmentInsertResult, type IntakeAttachmentStorage, type IntakeAttachmentUpload,
+} from './intake-form-attachment.js';
 
 /** Substrate-level submission schema version, stamped on the encrypted
  *  `reception_form_submission` row. Approval-time promotion derives the
@@ -104,7 +132,7 @@ const MAX_BODY_BYTES = 64 * 1024;
 // Response helpers
 // ────────────────────────────────────────────────────────────────
 
-const writeHtmlResponse = (res: ServerResponse, body: string, status = 200): void => {
+export const writeHtmlResponse = (res: ServerResponse, body: string, status = 200): void => {
   res.statusCode = status;
   res.setHeader('content-type', 'text/html; charset=utf-8');
   res.setHeader('cache-control', 'no-store');
@@ -120,10 +148,11 @@ const writeErrorPage = (
   display_name: string,
   message: string,
   status: number,
+  heading?: string,
 ): void => {
   writeHtmlResponse(
     res,
-    renderIntakeFormErrorHtml({ display_name, message }),
+    renderIntakeFormErrorHtml({ display_name, message, ...(heading ? { heading } : {}) }),
     status,
   );
 };
@@ -160,14 +189,24 @@ export interface IntakeFormNonceStore {
     endpoint_id: string,
     now: number,
     pair_binding?: ReceptionFormPairBinding | null,
+    attachment_config_hash?: string,
+    draft?: IntakeFormNonceStamp['draft'],
+    request_type?: IntakeFormNonceStamp['request_type'],
   ): string;
   /** Consume a nonce — returns its immutable render stamp on a single-use
    * match within the TTL, `null` otherwise. Generic forms carry a null pair. */
   consume(endpoint_id: string, nonce: string, now: number): IntakeFormNonceStamp | null;
+  peek(endpoint_id: string, nonce: string, now: number): IntakeFormNonceStamp | null;
 }
 
 export interface IntakeFormNonceStamp {
   readonly pair_binding: ReceptionFormPairBinding | null;
+  readonly attachment_config_hash?: string;
+  readonly draft?: {
+    readonly binding: string;
+    readonly ref?: Pick<IntakeDraftRef, 'draft_id' | 'revision'>;
+  };
+  readonly request_type?: { readonly config_hash: string; readonly value?: string };
 }
 
 /** Default TTL — visitors have 30 minutes to submit after loading. */
@@ -178,11 +217,18 @@ export const INTAKE_FORM_NONCE_TTL_MS = 30 * 60 * 1000;
  *  visitor to this form. A per-scope cap would let the Nth visitor evict the
  *  first visitor's nonce. See `bounded-nonce-store.ts`. */
 export const createInMemoryIntakeFormNonceStore = (): IntakeFormNonceStore => {
-  const store = createBoundedNonceStore<ReceptionFormPairBinding | null>({
+  const store = createBoundedNonceStore<IntakeFormNonceStamp>({
     ttlMs: INTAKE_FORM_NONCE_TTL_MS,
   });
+  const copy = (stamp: IntakeFormNonceStamp): IntakeFormNonceStamp => ({
+    ...stamp, pair_binding: stamp.pair_binding === null ? null : { ...stamp.pair_binding },
+    ...(stamp.draft ? { draft: {
+      ...stamp.draft, ...(stamp.draft.ref ? { ref: { ...stamp.draft.ref } } : {}),
+    } } : {}),
+    ...(stamp.request_type ? { request_type: { ...stamp.request_type } } : {}),
+  });
   return {
-    issue(endpoint_id, now, pair_binding = null) {
+    issue(endpoint_id, now, pair_binding = null, attachment_config_hash, draft, request_type) {
       if (pair_binding !== null
         && !isReceptionFormPairBinding(pair_binding)) {
         throw new Error('intake form nonce: invalid pair binding');
@@ -193,15 +239,18 @@ export const createInMemoryIntakeFormNonceStore = (): IntakeFormNonceStore => {
       return store.issue(
         endpoint_id,
         now,
-        pair_binding === null ? null : { ...pair_binding },
+        copy({ pair_binding, ...(attachment_config_hash !== undefined ? { attachment_config_hash } : {}),
+          ...(draft ? { draft } : {}), ...(request_type ? { request_type } : {}) }),
       );
     },
     consume(endpoint_id, nonce, now) {
       const hit = store.consume(endpoint_id, nonce, now);
       if (hit === null) return null;
-      return {
-        pair_binding: hit.value === null ? null : { ...hit.value },
-      };
+      return copy(hit.value);
+    },
+    peek(endpoint_id, nonce, now) {
+      const hit = store.peek(endpoint_id, nonce, now);
+      return hit === null ? null : copy(hit.value);
     },
   };
 };
@@ -366,23 +415,6 @@ const nonceMatchesCurrentPair = (
 };
 
 // ────────────────────────────────────────────────────────────────
-// Bearer extract (re-used for the hidden form field)
-// ────────────────────────────────────────────────────────────────
-
-const extractBearer = (req: IncomingMessage): string => {
-  const url = new URL(req.url ?? '/', 'http://x');
-  const q = url.searchParams.get('t');
-  if (q && q.length > 0) return q;
-  const headerToken = req.headers['x-recued-endpoint-token'];
-  if (typeof headerToken === 'string' && headerToken.length > 0) return headerToken;
-  const auth = req.headers.authorization;
-  if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
-    return auth.slice('Bearer '.length).trim();
-  }
-  return '';
-};
-
-// ────────────────────────────────────────────────────────────────
 // Origin / Referer verification (CSRF guard)
 // ────────────────────────────────────────────────────────────────
 
@@ -420,27 +452,27 @@ const readBody = async (req: IncomingMessage): Promise<string> => {
  *  time; an unknown key triggers a 400. */
 const RESERVED_FORM_KEYS = new Set<string>(['t', 'form_nonce', 'visitor_email']);
 
+const textInputNames = (field: IntakeFormConfigField): readonly string[] =>
+  field.type === 'requested_items' ? requestedItemInputNames(field.name) : [field.name];
+
 interface ParsedFormBody {
   /** Reserved fields (form_nonce, visitor_email) the substrate handles. */
   readonly form_nonce: string;
   readonly visitor_email: string;
   /** Per-field visitor values keyed by form_definition name. */
   readonly fields: Record<string, string | ReadonlyArray<string>>;
-  /** Closed-list field types from the spec — substrate keeps `string`
-   *  / `array<string>` at this layer; type coercion lives in the
-   *  validator. */
+  /** Raw item rows retain partial answers for Save for later. */
+  readonly itemRows: Record<string, readonly IntakeDraftItemRow[]>;
   readonly honeypotsTripped: ReadonlyArray<string>;
 }
 
 export const parseFormBody = (
-  raw: string,
+  raw: string | URLSearchParams,
   fields: ReadonlyArray<IntakeFormConfigField>,
   honeypotNames: ReadonlySet<string>,
 ): ParsedFormBody | { error: 'unknown_field' | 'malformed' } => {
-  const params = new URLSearchParams(raw);
-  const allowedKeys = new Set<string>(RESERVED_FORM_KEYS);
-  for (const f of fields) allowedKeys.add(f.name);
-  for (const n of honeypotNames) allowedKeys.add(n);
+  const params = typeof raw === 'string' ? new URLSearchParams(raw) : raw;
+  const allowedKeys = new Set([...RESERVED_FORM_KEYS, ...fields.flatMap(textInputNames), ...honeypotNames]);
 
   for (const [key] of params) {
     if (!allowedKeys.has(key)) {
@@ -448,13 +480,23 @@ export const parseFormBody = (
     }
   }
 
-  const fieldByName = new Map<string, IntakeFormConfigField>();
-  for (const f of fields) fieldByName.set(f.name, f);
-
   const out: Record<string, string | ReadonlyArray<string>> = {};
+  const itemRows: ParsedFormBody['itemRows'] = {};
   const honeypotsTripped: string[] = [];
   for (const f of fields) {
     if (honeypotNames.has(f.name)) continue;
+    if (f.type === 'requested_items') {
+      const [descriptionName, quantityName] = requestedItemInputNames(f.name);
+      const descriptions = params.getAll(descriptionName);
+      const quantities = params.getAll(quantityName);
+      if (descriptions.length !== quantities.length || descriptions.length > INTAKE_FORM_REQUESTED_ITEMS_MAX) {
+        return { error: 'malformed' };
+      }
+      if (descriptions.length) {
+        itemRows[f.name] = descriptions.map((description, index) => ({ description, quantity: quantities[index]! }));
+      }
+      continue;
+    }
     if (f.type === 'array<text>') {
       const raw = params.get(f.name);
       if (raw !== null) {
@@ -492,6 +534,7 @@ export const parseFormBody = (
     form_nonce: params.get('form_nonce') ?? '',
     visitor_email: params.get('visitor_email') ?? '',
     fields: out,
+    itemRows,
     honeypotsTripped,
   };
 };
@@ -503,10 +546,10 @@ export const parseFormBody = (
 const coerceSubmissionFields = (
   parsed: Record<string, string | ReadonlyArray<string>>,
   fieldDefs: ReadonlyArray<IntakeFormConfigField>,
-): Record<string, string | number | boolean | ReadonlyArray<string>> => {
+): Record<string, IntakeFormSubmissionInput['fields'][string]> => {
   const fieldByName = new Map<string, IntakeFormConfigField>();
   for (const f of fieldDefs) fieldByName.set(f.name, f);
-  const out: Record<string, string | number | boolean | ReadonlyArray<string>> = {};
+  const out: Record<string, IntakeFormSubmissionInput['fields'][string]> = {};
   for (const [name, raw] of Object.entries(parsed)) {
     const def = fieldByName.get(name);
     if (!def) {
@@ -536,10 +579,38 @@ const coerceSubmissionFields = (
 // GET handler
 // ────────────────────────────────────────────────────────────────
 
+const visibleIntakeFields = (config: IntakeFormConfig,
+  fields = config.form_definition.fields): ReadonlyArray<IntakeFormConfigField> =>
+  fields.filter(field => !config.form_definition.user_only_field_names?.includes(field.name)
+    && !config.anti_spam.honeypot_fields.includes(field.name));
+
+const attachmentConfigHash = (metadata: Readonly<Record<string, unknown>>): string =>
+  createHash('sha256').update(JSON.stringify(metadata)).digest('hex');
+
+const DRAFT_UNAVAILABLE = 'This draft is no longer available. Reopen the original form link to start again.';
+const DRAFT_STALE = 'This page is out of date. Reopen the form from your link and try again.';
+const DRAFT_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+const intakeDraftBinding = (
+  row: EndpointSummary, pair: ReceptionIntakeRecipePairResolution, bearer: string,
+): string | undefined => pair.kind === 'stale' ? undefined : intakeDraftHash(JSON.stringify([
+  row.metadata, pair.kind === 'ready' ? pair.binding : null, bearer,
+]));
+
+const currentDraftBinding = (
+  row: EndpointSummary | null, resolver: ResolveIntakeFormRecipePair | undefined, bearer: string,
+): string | undefined => {
+  if (!row) return undefined;
+  const config = parseIntakeFormConfig(row.metadata);
+  return config ? intakeDraftBinding(row, resolvePairOrUnpaired(resolver, row.endpoint_id, config), bearer) : undefined;
+};
+
 export interface IntakeFormPacketHandlerDeps {
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getFormNonceStore: () => IntakeFormNonceStore;
   readonly now: () => number;
+  readonly canReceiveAttachment?: boolean;
+  readonly draftAccess?: { store: IntakeDraftStore; getPepper: () => Buffer };
   readonly resolveRecipePair?: ResolveIntakeFormRecipePair;
   readonly emitAudit?: (event: RedactedPacketBuildAuditEvent) => string | undefined;
   /** D-149 P12 § A.20.7 — deployment mode for the Public Trust Footer.
@@ -548,19 +619,72 @@ export interface IntakeFormPacketHandlerDeps {
   readonly receptionDeploymentMode?: TrustFooterDeploymentMode;
 }
 
+/** A private form's nonce is scoped to the credential and the current form
+ * config. A nonce from the shared form or another booking cannot submit it. */
+const intakeNonceScope = (row: EndpointSummary, access?: BookingIntakeAccess): string =>
+  access ? JSON.stringify([row.endpoint_id, access.credential_id, attachmentConfigHash(row.metadata)]) : row.endpoint_id;
+
+const renderIntakePage = (
+  deps: Pick<IntakeFormPacketHandlerDeps, 'getStore' | 'getFormNonceStore' | 'now' | 'receptionDeploymentMode'>,
+  row: EndpointSummary,
+  config: IntakeFormConfig,
+  pair: ReceptionIntakeRecipePairResolution,
+  bearer: string,
+  options: {
+    attachment: boolean;
+    draft?: { binding: string; token?: string; ref?: IntakeDraftRef };
+    answers?: IntakeDraftAnswers;
+    access?: BookingIntakeAccess;
+  },
+): string => {
+  const field = intakeFormRequestType(config.form_definition);
+  const selected = field && options.answers?.fields[field.name];
+  const value = selected !== undefined && field?.values?.includes(selected) ? selected : undefined;
+  const attachment = options.attachment ? intakeAttachmentField(visibleIntakeFields(config)) : undefined;
+  const draft = options.draft;
+  const configHash = field || attachment ? attachmentConfigHash(row.metadata) : undefined;
+  const nonce = deps.getFormNonceStore().issue(
+    intakeNonceScope(row, options.access), deps.now(), pair.kind === 'ready' ? pair.binding : null,
+    attachment ? configHash : undefined,
+    draft ? { binding: draft.binding,
+      ...(draft.ref ? { ref: { draft_id: draft.ref.draft_id, revision: draft.ref.revision } } : {}),
+    } : undefined,
+    field ? { config_hash: configHash!, ...(value !== undefined ? { value } : {}) } : undefined,
+  );
+  return renderIntakeFormHtml({
+    display_name: config.display_name,
+    ...(config.instructions ? { instructions: config.instructions } : {}),
+    fields: visibleIntakeFields(config, intakeFormFieldsForRequestType(config.form_definition, value)),
+    ...(attachment ? { attachment_field: attachment.name } : {}),
+    ...(draft ? { draft: draft.token ? { token: draft.token } : {} } : {}),
+    ...(options.answers ? { answers: options.answers } : {}),
+    ...(field ? { request_type: { field, ...(value !== undefined ? { value } : {}) } } : {}),
+    honeypot_fields: config.anti_spam.honeypot_fields,
+    visitor_email_requirement: config.required_visitor_fields.email,
+    submit_button_label: config.submit_button_label ?? INTAKE_FORM_DEFAULT_SUBMIT_BUTTON_LABEL,
+    endpoint_id: row.endpoint_id,
+    bearer_secret: bearer,
+    ...(options.access ? { private_path: options.access.action_path } : {}),
+    form_nonce: nonce,
+    trust_footer: deps.receptionDeploymentMode !== undefined
+      ? resolveReceptionTrustFooter({ store: deps.getStore(), deployment_mode: deps.receptionDeploymentMode }) : null,
+    uses_ai: pair.kind === 'ready' && pair.uses_ai,
+  });
+};
+
 export const createIntakeFormPacketHandler = (
   deps: IntakeFormPacketHandlerDeps,
-): ReceptionKindHandler => {
-  return async (req: IncomingMessage, res: ServerResponse, endpoint: ReceptionEndpointContext) => {
+) => {
+  return async (req: IncomingMessage, res: ServerResponse, endpoint: ReceptionEndpointContext, access?: BookingIntakeAccess) => {
     const endpoint_id = endpoint.endpoint_id;
     if (!endpoint_id) {
       writeHtmlResponse(res, renderIntakeFormPlaceholderHtml(), 503);
       return;
     }
 
-    const row = deps.getStore().findById(endpoint_id);
+    const row = access ? access.readEndpoint() : deps.getStore().findById(endpoint_id);
     if (!row) {
-      writeHtmlResponse(res, renderIntakeFormPlaceholderHtml(), 503);
+      writeHtmlResponse(res, renderIntakeFormPlaceholderHtml(), access ? 410 : 503);
       return;
     }
     const config = parseIntakeFormConfig(row.metadata);
@@ -588,13 +712,7 @@ export const createIntakeFormPacketHandler = (
     // emit time so bots see + fill them. Visible fields are mirrored
     // from the config (closed shape) for type info; user-only fields
     // are gone by virtue of the source view's filter.
-    const visibleFieldDefs: ReadonlyArray<IntakeFormConfigField> = config.form_definition.fields.filter(
-      (f) => {
-        if (config.form_definition.user_only_field_names?.includes(f.name)) return false;
-        if (config.anti_spam.honeypot_fields.includes(f.name)) return false;
-        return true;
-      },
-    );
+    const visibleFieldDefs = visibleIntakeFields(config);
 
     const pairResolution = resolvePairOrUnpaired(
       deps.resolveRecipePair,
@@ -605,45 +723,35 @@ export const createIntakeFormPacketHandler = (
       writeHtmlResponse(res, renderIntakeFormPlaceholderHtml(), 503);
       return;
     }
-    const nonce = deps.getFormNonceStore().issue(
-      endpoint_id,
-      now,
-      pairResolution.kind === 'ready' ? pairResolution.binding : null,
-    );
-    const bearer = extractBearer(req);
-
-    // The redacted-packet build result is the source of truth for what
-    // the visitor sees — but the renderer needs richer per-field info
-    // (enum values; per-type details) than what `IntakeFormVisitorField`
-    // carries. Mirror from the config's visibleFieldDefs (which match
-    // the redacted-packet's visitor_visible_fields by name).
-    // D-149 P12 § A.20.7 — resolve the Public Trust Footer (reads the
-    // per-server toggle off the reception_page singleton).
-    const trust_footer =
-      deps.receptionDeploymentMode !== undefined
-        ? resolveReceptionTrustFooter({
-            store: deps.getStore(),
-            deployment_mode: deps.receptionDeploymentMode,
-          })
-        : null;
-
-    const renderInput: IntakeFormRenderInput = {
-      display_name: config.display_name,
-      ...(config.instructions ? { instructions: config.instructions } : {}),
-      fields: visibleFieldDefs,
-      honeypot_fields: config.anti_spam.honeypot_fields,
-      visitor_email_requirement: config.required_visitor_fields.email,
-      submit_button_label:
-        config.submit_button_label ?? INTAKE_FORM_DEFAULT_SUBMIT_BUTTON_LABEL,
-      endpoint_id,
-      bearer_secret: bearer,
-      form_nonce: nonce,
-      trust_footer,
-      // Only a `ready` pair can run: `unpaired` runs no recipe at all, and
-      // `stale` is refused before dispatch. Neither can put AI in front of this
-      // visitor, so neither earns a notice.
-      uses_ai: pairResolution.kind === 'ready' && pairResolution.uses_ai,
-    };
+    const bearer = access?.action_path ?? extractBearer(req);
+    const draftToken = new URL(req.url ?? '/', 'http://x').searchParams.get(INTAKE_DRAFT_PARAM);
+    const draftAccess = deps.draftAccess;
+    const binding = draftAccess ? intakeDraftBinding(row, pairResolution, bearer) : undefined;
+    let draftRef: IntakeDraftRef | null = null;
+    let answers: IntakeDraftAnswers | undefined;
+    if (draftToken !== null) {
+      if (draftAccess && binding && DRAFT_TOKEN_PATTERN.test(draftToken)) {
+        draftRef = draftAccess.store.find(intakeDraftHash(draftToken), endpoint_id, binding, now);
+      }
+      if (!draftRef || !draftAccess) {
+        writeErrorPage(res, config.display_name, DRAFT_UNAVAILABLE, 410, 'Draft unavailable');
+        return;
+      }
+      try {
+        answers = await draftAccess.store.load(draftRef, now) ?? undefined;
+      } catch {
+        writeErrorPage(res, config.display_name, 'This draft could not be opened. Try again later.', 503, 'Draft unavailable');
+        return;
+      }
+      const live = access ? access.readEndpoint() : readLiveReceptionEndpoint(req, endpoint_id, 'intake_form', {
+        ...deps, getPepper: draftAccess.getPepper,
+      });
+      if (!answers || !draftAccess.store.isCurrent(draftRef, deps.now())
+        || currentDraftBinding(live, deps.resolveRecipePair, bearer) !== binding) {
+        writeErrorPage(res, config.display_name, DRAFT_UNAVAILABLE, 410, 'Draft unavailable');
+        return;
+      }
+    }
 
     // Defense in depth — assert the substrate's redacted packet didn't
     // emit a field that's NOT in the renderer's visibleFieldDefs set.
@@ -660,7 +768,12 @@ export const createIntakeFormPacketHandler = (
       }
     }
 
-    writeHtmlResponse(res, renderIntakeFormHtml(renderInput));
+    writeHtmlResponse(res, renderIntakePage(deps, row, config, pairResolution, bearer, {
+      attachment: deps.canReceiveAttachment === true,
+      ...(binding ? { draft: { binding, ...(draftRef && draftToken !== null ? { token: draftToken, ref: draftRef } : {}) } } : {}),
+      ...(answers ? { answers } : {}),
+      ...(access ? { access } : {}),
+    }));
   };
 };
 
@@ -669,6 +782,7 @@ export const createIntakeFormPacketHandler = (
 // ────────────────────────────────────────────────────────────────
 
 export interface IntakeFormSubmitHandlerDeps {
+  readonly issueIntakeDetails?: (submissionId: string) => string | null;
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getPepper: () => Buffer;
   /** Trust the forwarded public scheme only behind the configured proxy. */
@@ -676,6 +790,8 @@ export interface IntakeFormSubmitHandlerDeps {
   readonly getSubmissionStore: () => FormSubmissionStore;
   readonly getFormNonceStore: () => IntakeFormNonceStore;
   readonly getFormSubmissionPiiKey: () => Uint8Array;
+  readonly attachmentStorage?: IntakeAttachmentStorage;
+  readonly drafts?: IntakeDraftStore;
   readonly auditLog: AuditLogStore;
   readonly now: () => number;
   readonly resolveRecipePair?: ResolveIntakeFormRecipePair;
@@ -695,6 +811,154 @@ export interface IntakeFormSubmitHandlerDeps {
   readonly getCredentialStore?: () => ReceptionManageCredentialStore;
 }
 
+const navigateIntakeForm = async (
+  req: IncomingMessage, res: ServerResponse, deps: IntakeFormSubmitHandlerDeps,
+  row: EndpointSummary, config: IntakeFormConfig, draftToken: string | null, choosing: boolean, access?: BookingIntakeAccess,
+): Promise<void> => {
+  const drafts = deps.drafts;
+  const endpointId = row.endpoint_id;
+  const nonceScope = intakeNonceScope(row, access);
+  const chooser = intakeFormRequestType(config.form_definition);
+  const fail = (message: string, status: number) =>
+    writeErrorPage(res, config.display_name, message, status, choosing ? 'Couldn’t open the questions' : 'Couldn’t save draft');
+  if (choosing && !chooser) {
+    req.resume();
+    fail('This form has no request type question.', 400);
+    return;
+  }
+  if (!drafts && (!choosing || draftToken !== null)) {
+    req.resume();
+    fail('Saving a draft is temporarily unavailable.', 503);
+    return;
+  }
+  if (req.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/x-www-form-urlencoded') {
+    req.resume();
+    fail('Reopen the form from its link and try again.', 415);
+    return;
+  }
+  let params: URLSearchParams;
+  try {
+    params = new URLSearchParams(await readBody(req));
+  } catch {
+    req.resume();
+    fail('These answers are too large.', 413);
+    return;
+  }
+  const fields = visibleIntakeFields(config);
+  const parsed = parseFormBody(params, fields, new Set(config.anti_spam.honeypot_fields));
+  if ('error' in parsed || parsed.honeypotsTripped.length || !/^[a-f0-9]{48}$/.test(parsed.form_nonce)) {
+    fail('Reopen the form from its link and try again.', 400);
+    return;
+  }
+  const bearer = access?.action_path ?? extractBearer(req);
+  const pair = resolvePairOrUnpaired(deps.resolveRecipePair, endpointId, config);
+  const binding = intakeDraftBinding(row, pair, bearer);
+  const authorize = () => currentDraftBinding(
+    (access ? access.readEndpoint() : readLiveReceptionEndpoint(req, endpointId, 'intake_form', deps)), deps.resolveRecipePair, bearer,
+  ) === binding;
+  if (!binding || !authorize()) {
+    fail(DRAFT_STALE, 409);
+    return;
+  }
+  const token = draftToken ?? makeIntakeDraftToken(deps.getPepper(), endpointId, parsed.form_nonce);
+  const draftId = intakeDraftHash(token);
+  const now = deps.now();
+  const previous = drafts?.find(draftId, endpointId, binding, now) ?? null;
+  const savedNonce = intakeDraftHash(parsed.form_nonce);
+  const nonces = deps.getFormNonceStore();
+  const stamp = nonces.peek(nonceScope, parsed.form_nonce, now);
+  const selected = chooser && params.get(chooser.name);
+  if (chooser && (selected === null || selected === undefined || !chooser.values?.includes(selected)
+    || params.getAll(chooser.name).length !== 1)) {
+    fail('Choose a request type to continue.', 400);
+    return;
+  }
+  const configHash = chooser ? attachmentConfigHash(row.metadata) : undefined;
+  const nonceCurrent = (): boolean => {
+    const current = nonces.peek(nonceScope, parsed.form_nonce, deps.now());
+    if (!current || current.request_type?.config_hash !== configHash || !nonceMatchesCurrentPair(current, pair)) return false;
+    return draftToken === null
+      ? current.draft?.ref === undefined && (!drafts || current.draft?.binding === binding)
+      : previous !== null && current.draft?.binding === binding
+        && current.draft.ref?.draft_id === draftId && current.draft.ref.revision === previous.revision;
+  };
+  const confirm = (ref: IntakeDraftRef) => {
+    nonces.consume(nonceScope, parsed.form_nonce, deps.now());
+    writeHtmlResponse(res, renderIntakeDraftSavedHtml({
+      endpoint_id: endpointId, bearer_secret: bearer,
+      ...(access ? { private_path: access.action_path } : {}), token, expires_at: ref.expires_at,
+      has_attachment: deps.attachmentStorage !== undefined && intakeAttachmentField(fields) !== undefined,
+    }));
+  };
+  const showQuestions = (answers: IntakeDraftAnswers, ref?: IntakeDraftRef) => {
+    if (!authorize()) {
+      fail(DRAFT_STALE, 409);
+      return;
+    }
+    nonces.consume(nonceScope, parsed.form_nonce, deps.now());
+    writeHtmlResponse(res, renderIntakePage(deps, row, config, pair, bearer, {
+      attachment: deps.attachmentStorage !== undefined,
+      ...(access ? { access } : {}),
+      ...(drafts ? { draft: { binding, ...(ref ? { ref, token } : {}) } } : {}),
+      answers,
+    }));
+  };
+  const showSavedQuestions = async (ref: IntakeDraftRef) => {
+    const answers = await drafts!.load(ref, deps.now());
+    if (answers && drafts!.isCurrent(ref, deps.now())) showQuestions(answers, ref);
+    else fail(DRAFT_STALE, 409);
+  };
+  // A retry of the same native POST can recover its link even after the nonce was consumed.
+  if (previous?.saved_nonce === savedNonce) {
+    if (!choosing) {
+      confirm(previous);
+    } else {
+      try {
+        await showSavedQuestions(previous);
+      } catch {
+        fail('Reopen the saved draft and try again.', 503);
+      }
+    }
+    return;
+  }
+  if (!nonceCurrent()) {
+    fail(DRAFT_STALE, 409);
+    return;
+  }
+  const draftFields = fields.filter(field => field.type !== 'file' && (field.show_for_request_type === undefined
+    || (field.show_for_request_type === selected && selected === stamp?.request_type?.value)));
+  const draftFieldNames = new Set(draftFields.map(field => field.name));
+  const itemRows = Object.entries(parsed.itemRows).filter(([name]) => draftFieldNames.has(name));
+  const answers: IntakeDraftAnswers = {
+    visitor_email: config.required_visitor_fields.email === 'omit' ? '' : parsed.visitor_email,
+    fields: Object.fromEntries(draftFields.flatMap(field => {
+      const value = params.get(field.name);
+      return value === null ? [] : [[field.name, value]];
+    })),
+    ...(itemRows.length ? { item_rows: Object.fromEntries(itemRows) } : {}),
+  };
+  if (choosing && draftToken === null) {
+    showQuestions(answers);
+    return;
+  }
+  try {
+    const result = await drafts!.save({
+      draft_id: draftId, endpoint_id: endpointId, binding, saved_nonce: savedNonce,
+      expires_at: Math.min(previous?.expires_at ?? now + INTAKE_DRAFT_TTL_MS, row.expires_at ?? Infinity),
+    }, previous?.revision, answers, deps.now, authorize, nonceCurrent);
+    if (result.kind === 'saved') {
+      if (choosing) await showSavedQuestions(result.ref);
+      else confirm(result.ref);
+    } else if (result.kind === 'stale') {
+      fail(DRAFT_STALE, 409);
+    } else {
+      fail('Draft storage is full. Try again later.', 503);
+    }
+  } catch {
+    fail('This draft could not be saved. Try again later.', 503);
+  }
+};
+
 export const createIntakeFormSubmitHandler = (
   deps: IntakeFormSubmitHandlerDeps,
 ): ((
@@ -702,8 +966,12 @@ export const createIntakeFormSubmitHandler = (
   res: ServerResponse,
   endpoint: ReceptionEndpointContext,
   sourceIpHash: string,
+  access?: BookingIntakeAccess,
 ) => Promise<void>) => {
-  return async (req, res, endpoint, sourceIpHash) => {
+  const submit = async (
+    req: IncomingMessage, res: ServerResponse, endpoint: ReceptionEndpointContext, sourceIpHash: string,
+    pendingFile: { upload?: IntakeAttachmentUpload; releaseLease?: () => void }, access?: BookingIntakeAccess,
+  ): Promise<void> => {
     const endpoint_id = endpoint.endpoint_id;
     if (!endpoint_id) {
       writeErrorPage(res, 'this form', 'Submission unavailable.', 503);
@@ -721,39 +989,119 @@ export const createIntakeFormSubmitHandler = (
       return;
     }
 
-    let bodyRaw: string;
-    try {
-      bodyRaw = await readBody(req);
-    } catch (err) {
-      const message =
-        err instanceof Error && err.message === 'body_too_large'
-          ? 'Submission was too large.'
-          : 'Submission could not be parsed.';
-      writeErrorPage(res, 'this form', message, 413);
-      return;
-    }
-
     if (!verifyOrigin(req, deps.trustForwardedProto === true)) {
+      req.resume();
       writeErrorPage(res, 'this form', 'Submission blocked by origin policy.', 403);
       return;
     }
 
-    // Dispatch preceded the body wait. Reauthorize before consuming its nonce.
-    const liveEndpoint = () => readLiveReceptionEndpoint(req, endpoint_id, 'intake_form', deps);
+    // Check live authority before reading a potentially large attachment.
+    const liveEndpoint = () => access ? access.readEndpoint() : readLiveReceptionEndpoint(req, endpoint_id, 'intake_form', deps);
     const row = liveEndpoint();
     if (!row) {
+      req.resume();
       writeErrorPage(res, 'this form', 'This form is no longer available. Ask for a new link.', 410);
       return;
     }
-    const config = parseIntakeFormConfig(row.metadata);
-    if (!config) {
+    const initialConfig = parseIntakeFormConfig(row.metadata);
+    if (!initialConfig) {
+      req.resume();
       writeErrorPage(res, 'this form', 'Submission unavailable.', 503);
       return;
     }
 
-    const display_name = config.display_name;
+    const display_name = initialConfig.display_name;
+    const nonceScope = intakeNonceScope(row, access);
+    const query = new URL(req.url ?? '/', 'http://x').searchParams;
+    const draftToken = query.get(INTAKE_DRAFT_PARAM);
+    const drafts = deps.drafts;
+    if (draftToken !== null && (!drafts || !DRAFT_TOKEN_PATTERN.test(draftToken))) {
+      req.resume();
+      writeErrorPage(res, display_name, DRAFT_UNAVAILABLE, 410);
+      return;
+    }
+    const choosing = query.get(CHOOSE_INTAKE_REQUEST_TYPE_PARAM) === '1';
+    if (choosing || query.get(SAVE_INTAKE_DRAFT_PARAM) === '1') {
+      await navigateIntakeForm(req, res, deps, row, initialConfig, draftToken, choosing, access);
+      return;
+    }
+    const draftId = draftToken === null ? undefined : intakeDraftHash(draftToken);
+    const draftSubmissionId = draftId === undefined ? undefined : intakeSubmissionKey(endpoint_id, `draft:${draftId}`);
+    const bearer = draftId === undefined ? '' : access?.action_path ?? extractBearer(req);
+    const visibleFields = visibleIntakeFields(initialConfig);
+    const attachmentField = deps.attachmentStorage ? intakeAttachmentField(visibleFields) : undefined;
+    const storage = attachmentField ? deps.attachmentStorage : undefined;
+    const configHash = storage ? attachmentConfigHash(row.metadata) : undefined;
+    const submissionStore = deps.getSubmissionStore();
+    const nonces = deps.getFormNonceStore();
+    const findCurrentDraft = (stamp: IntakeFormNonceStamp | null, live: EndpointSummary | null): IntakeDraftRef | null => {
+      const draftStamp = stamp?.draft;
+      if (!draftId || !drafts || !draftStamp?.ref || draftStamp.ref.draft_id !== draftId) return null;
+      const binding = currentDraftBinding(live, deps.resolveRecipePair, bearer);
+      if (!binding || binding !== draftStamp.binding) return null;
+      const ref = drafts.find(draftId, endpoint_id, binding, deps.now());
+      return ref?.revision === draftStamp.ref.revision ? ref : null;
+    };
+    let bodyRaw: string | URLSearchParams;
+    let requestHash: string | undefined;
+    try {
+      if (storage && attachmentField) {
+        const accepted = await readIntakeAttachmentBody({
+          req, fileField: attachmentField.name, maxTextBytes: MAX_BODY_BYTES, storage,
+          textFields: new Set([...RESERVED_FORM_KEYS, ...initialConfig.anti_spam.honeypot_fields,
+            ...visibleFields.filter(field => field.type !== 'file').flatMap(textInputNames)]),
+          authorizeFile: nonce => {
+            const live = liveEndpoint();
+            if (!nonce || !live) return false;
+            const stamp = nonces.peek(nonceScope, nonce, deps.now());
+            const attachmentAllowed = attachmentField.show_for_request_type === undefined
+              || attachmentField.show_for_request_type === stamp?.request_type?.value;
+            return (stamp !== null && attachmentAllowed && stamp.attachment_config_hash === configHash && (draftId
+              ? findCurrentDraft(stamp, live) !== null : stamp.draft?.ref === undefined))
+              || (!access && submissionStore.findById(draftSubmissionId ?? intakeSubmissionKey(endpoint_id, nonce)) !== null);
+          },
+        });
+        pendingFile.upload = accepted.upload;
+        bodyRaw = accepted.params;
+        requestHash = intakeAttachmentFingerprint(deps.getPepper(), accepted.params, accepted.upload);
+      } else {
+        bodyRaw = await readBody(req);
+        if (draftId) requestHash = intakeAttachmentFingerprint(deps.getPepper(), new URLSearchParams(bodyRaw), undefined);
+      }
+    } catch (error) {
+      req.resume();
+      if (error instanceof IntakeAttachmentError) {
+        writeErrorPage(res, display_name, error.message, error.status);
+      } else if (error instanceof Error && ['body_too_large', 'size_cap_exceeded', 'text_fields_too_large', 'prefile_buffer_overflow'].includes(error.message)) {
+        writeErrorPage(res, display_name, error.message === 'size_cap_exceeded'
+          ? 'The attachment exceeds the size limit.' : 'Submission was too large.', 413);
+      } else {
+        writeErrorPage(res, display_name, 'Submission could not be parsed.', storage ? 400 : 413);
+      }
+      return;
+    }
+
+    const currentRow = liveEndpoint();
+    if (!currentRow) {
+      writeErrorPage(res, display_name, 'This form is no longer available. Ask for a new link.', 410);
+      return;
+    }
+    if ((access && intakeNonceScope(currentRow, access) !== nonceScope)
+      || (configHash !== undefined && attachmentConfigHash(currentRow.metadata) !== configHash)) {
+      writeErrorPage(res, display_name, 'This form changed after it was opened. Please reload the page and try again.', 409);
+      return;
+    }
+    const config = storage ? initialConfig : parseIntakeFormConfig(currentRow.metadata);
+    if (!config) {
+      writeErrorPage(res, display_name, 'Submission unavailable.', 503);
+      return;
+    }
+    if (!storage && deps.attachmentStorage && intakeAttachmentField(visibleIntakeFields(config))) {
+      writeErrorPage(res, display_name, 'This form changed after it was opened. Please reload the page and try again.', 409);
+      return;
+    }
     const honeypotNames = new Set(config.anti_spam.honeypot_fields);
-    const parsed = parseFormBody(bodyRaw, config.form_definition.fields, honeypotNames);
+    const parsed = parseFormBody(bodyRaw, draftId ? visibleIntakeFields(config) : config.form_definition.fields, honeypotNames);
     if ('error' in parsed) {
       const msg =
         parsed.error === 'unknown_field'
@@ -763,11 +1111,54 @@ export const createIntakeFormSubmitHandler = (
       return;
     }
 
-    // Form-nonce single-use consume.
-    const nonceStamp = parsed.form_nonce.length === 0
-      ? null
-      : deps.getFormNonceStore().consume(endpoint_id, parsed.form_nonce, deps.now());
-    if (nonceStamp === null) {
+    const regularSubmissionId = draftSubmissionId ?? (storage && parsed.form_nonce
+      ? intakeSubmissionKey(endpoint_id, parsed.form_nonce) : randomUUID());
+    let submission_id = access?.submission_id ?? regularSubmissionId;
+    const requestHashKey = draftId ? 'draft_request_hash' : 'attachment_request_hash';
+    const receiptConfig = config.allow_additional_details === true
+      ? { ...config.visitor_receipt, enabled: true }
+      : config.visitor_receipt;
+    const issueDetails = (id: string, receipt: ReturnType<typeof resolveVisitorReceipt>) => {
+      if (!receipt || config.allow_additional_details !== true) return undefined;
+      // The original is already saved. Failure to issue a link leaves its receipt usable.
+      try { return deps.issueIntakeDetails?.(id) ?? undefined; } catch { return undefined; }
+    };
+    const respondToReplay = (saved: import('../../../storage/reception-form-store.js').FormSubmissionSummary): void => {
+      if (access && saved.submission_id === access.submission_id) {
+        if (saved.endpoint_id !== endpoint_id || saved.metadata.booking_intake_request_id !== access.booking_request_id) {
+          writeErrorPage(res, display_name, 'This intake link is unavailable.', 410);
+          return;
+        }
+      } else if (saved.endpoint_id !== endpoint_id || deps.now() - saved.submitted_at > INTAKE_FORM_NONCE_TTL_MS
+        || saved.metadata[requestHashKey] !== requestHash) {
+        writeErrorPage(res, display_name, 'This form was already submitted. Open a fresh form to send a new response.', 409);
+        return;
+      }
+      const receipt = resolveVisitorReceipt({
+        store: deps.getStore(), receptionDeploymentMode: deps.receptionDeploymentMode,
+        config: receiptConfig, reference_id: saved.submission_id, submitted_at: saved.submitted_at,
+        endpoint_kind: 'intake_form', fields_echo: [],
+      });
+      writeHtmlResponse(res, renderIntakeFormSuccessHtml({
+        display_name, success_message: 'We already received this submission.', receipt,
+        additional_details_path: issueDetails(saved.submission_id, receipt),
+      }));
+    };
+    if (access || draftSubmissionId || (storage && parsed.form_nonce)) {
+      const saved = submissionStore.findById(submission_id);
+      if (saved) {
+        respondToReplay(saved);
+        return;
+      }
+    }
+
+    const nonceStamp = parsed.form_nonce ? nonces.peek(nonceScope, parsed.form_nonce, deps.now()) : null;
+    const draftRef = draftId ? findCurrentDraft(nonceStamp, currentRow) : null;
+    if ((draftId && !draftRef) || (!draftId && nonceStamp?.draft?.ref)) {
+      writeErrorPage(res, display_name, DRAFT_STALE, 409);
+      return;
+    }
+    if (nonceStamp === null || (storage && nonceStamp.attachment_config_hash !== configHash)) {
       writeErrorPage(
         res,
         display_name,
@@ -776,6 +1167,22 @@ export const createIntakeFormSubmitHandler = (
       );
       return;
     }
+    const chooser = intakeFormRequestType(config.form_definition);
+    const selected = chooser && parsed.fields[chooser.name];
+    const requestTypeConfigHash = chooser ? attachmentConfigHash(currentRow.metadata) : undefined;
+    if (chooser || nonceStamp.request_type) {
+      if (!chooser || nonceStamp.request_type?.config_hash !== requestTypeConfigHash) {
+        writeErrorPage(res, display_name, DRAFT_STALE, 409);
+        return;
+      }
+      if (typeof selected !== 'string' || !chooser.values?.includes(selected)
+        || nonceStamp.request_type?.value !== selected) {
+        writeErrorPage(res, display_name, 'Open the questions for your selected request type before submitting.', 409);
+        return;
+      }
+    }
+    // Attachments and drafts hold their nonce until the durable insert.
+    if (!storage && !draftRef) nonces.consume(nonceScope, parsed.form_nonce, deps.now());
 
     // The page's pair state is immutable for this submit. A pair added,
     // removed, rebound, or source-drifted after render makes the page stale;
@@ -819,7 +1226,6 @@ export const createIntakeFormSubmitHandler = (
     const visitorEmail = omitEmail ? '' : parsed.visitor_email;
 
     const now = deps.now();
-    const submission_id = randomUUID();
 
     // The static pre-verification limiter protects HMAC work before the token
     // is trusted. This durable, form-local check enforces the owner's actual
@@ -828,7 +1234,6 @@ export const createIntakeFormSubmitHandler = (
     // a partially wired caller from collapsing visitors into one shared bucket.
     const RATE_WINDOW_MS = 60 * 60 * 1000;
     const windowStartAt = now - RATE_WINDOW_MS;
-    const submissionStore = deps.getSubmissionStore();
     const sourceWindowUsage = submissionStore.readSourceWindowUsage({
       endpoint_id,
       source_ip_hash: sourceIpHash,
@@ -846,7 +1251,26 @@ export const createIntakeFormSubmitHandler = (
     }
 
     // Build the typed input the validator consumes.
-    const fields = coerceSubmissionFields(parsed.fields, config.form_definition.fields);
+    const activeFields = intakeFormFieldsForRequestType(config.form_definition, selected);
+    const targetKind = intakeFormTargetForRequestType(config.submission_processing_rule, selected);
+    const activeNames = new Set(activeFields.map(field => field.name));
+    const activeAnswers = chooser ? Object.fromEntries(
+      Object.entries(parsed.fields).filter(([name]) => activeNames.has(name)),
+    ) : parsed.fields;
+    const fields = coerceSubmissionFields(activeAnswers, activeFields);
+    for (const [name, rawRows] of Object.entries(parsed.itemRows)) {
+      if (!activeNames.has(name)) continue;
+      const items = rawRows.flatMap(row => {
+        const description = row.description.trim();
+        const quantity = row.quantity.trim();
+        if (!description && !quantity) return [];
+        return [{ description, quantity: /^\d+$/.test(quantity) ? Number(quantity) : NaN }];
+      });
+      if (items.length) fields[name] = items;
+    }
+    const ids = pendingFile.upload ? intakeAttachmentIds(submission_id, pendingFile.upload, now) : undefined;
+    const fileId = ids?.fileId;
+    if (attachmentField && fileId && activeNames.has(attachmentField.name)) fields[attachmentField.name] = fileId;
     const input: IntakeFormSubmissionInput = {
       ...(visitorEmail.length > 0 ? { visitor_email: visitorEmail } : {}),
       fields,
@@ -874,14 +1298,62 @@ export const createIntakeFormSubmitHandler = (
       );
       return;
     }
+    // Record rejected submissions under their own ids so they cannot close
+    // the booking's private intake request.
+    if (access && outcome !== 'pending') submission_id = regularSubmissionId;
+    const rule = config.submission_processing_rule;
+    if (outcome === 'pending' && rule.request_type_targets?.length
+      && targetKind === 'calendar' && rule.calendar_mapping) {
+      const resolved = resolveIntakeCalendarSlots({
+        mapping: rule.calendar_mapping,
+        fields,
+        fieldTypes: visibleFieldTypeMap(config),
+      });
+      if (!resolved.ok) {
+        writeErrorPage(res, display_name, 'Enter a valid start and end or duration for the calendar event.', 400);
+        return;
+      }
+    }
+
+    let storedFile: StoredFileIngestInput | undefined;
+    const upload = pendingFile.upload;
+    if (storage && attachmentField && upload && ids) {
+      if (outcome === 'pending') {
+        if (!storage.files.gate.canWrite(upload.blob.size_bytes).ok) {
+          writeErrorPage(res, display_name, 'There is not enough storage for this attachment. Try again later.', 503);
+          return;
+        }
+        try {
+          pendingFile.releaseLease = storage.files.attachmentLifecycle?.leaseBlob(ids.libraryId, upload.blob.content_hash);
+          storedFile = await prepareIntakeAttachment(storage, submission_id, upload, now);
+        } catch {
+          writeErrorPage(res, display_name, 'The attachment could not be saved. Try again later.', 503);
+          return;
+        }
+      } else {
+        delete fields[attachmentField.name];
+      }
+    }
 
     // Encrypt PII. The submission_blob is JSON-serialized; the email
     // gets its own sealed ciphertext so the engine reactive path can
     // decrypt the email independently of the body.
     const key = deps.getFormSubmissionPiiKey();
+    const review: IntakeFormReviewSnapshot = {
+      display_name: config.display_name,
+      anti_spam: { honeypot_fields: config.anti_spam.honeypot_fields },
+      submission_processing_rule: {
+        target_kind: targetKind,
+        fields_to_include_in_target: rule.fields_to_include_in_target.filter(name => activeNames.has(name)),
+        fields_to_attach_as_metadata: rule.fields_to_attach_as_metadata.filter(name => activeNames.has(name)),
+        ...(targetKind === 'calendar' && rule.calendar_mapping ? { calendar_mapping: rule.calendar_mapping } : {}),
+        ...(targetKind === 'contact' && rule.contact_mapping ? { contact_mapping: rule.contact_mapping } : {}),
+      },
+    };
     const blobJson = JSON.stringify({
       ...(visitorEmail.length > 0 ? { visitor_email: visitorEmail } : {}),
       fields,
+      ...(outcome === 'pending' ? { review } : {}),
     });
     const [visitor_email_encrypted, submission_blob_encrypted] = await Promise.all([
       sealFormSubmissionField({
@@ -952,8 +1424,24 @@ export const createIntakeFormSubmitHandler = (
     // definition row is mutable, so looking it up only after owner approval
     // could reinterpret old answers using newer labels/types. This snapshot is
     // server-owned metadata and never comes from a visitor field.
+    // An accepted response has the schema these answers were collected under.
+    // Freeze the selected option so editing that response cannot change which
+    // questions it was asked.
+    const definition = config.form_definition;
+    const definitionSnapshot = chooser && typeof selected === 'string' ? {
+      form_definition_id: definition.form_definition_id,
+      ...(definition.user_only_field_names ? { user_only_field_names: definition.user_only_field_names } : {}),
+      fields: activeFields.map(({ show_for_request_type: _condition, ...field }) => field.name === chooser.name
+        ? { ...field, values: [selected], value_labels: { [selected]: intakeFormChoiceText(field, selected) } }
+        : field),
+    } : definition;
     const metadataPayload: Record<string, unknown> = {
-      definition_snapshot: config.form_definition,
+      definition_snapshot: definitionSnapshot,
+      ...(access && outcome === 'pending' ? { booking_intake_request_id: access.booking_request_id } : {}),
+      ...(requestHash !== undefined ? { [requestHashKey]: requestHash } : {}),
+      ...(storedFile && attachmentField && fileId ? { intake_attachment: {
+        field_name: attachmentField.name, file_id: fileId, content_hash: storedFile.content_hash,
+      } } : {}),
     };
     if (honeypotTripped) metadataPayload.honeypots_tripped = parsed.honeypotsTripped;
     if (config.template_ref) metadataPayload.template_ref = config.template_ref;
@@ -973,19 +1461,53 @@ export const createIntakeFormSubmitHandler = (
     } as const;
     // Encryption yielded above. Check both live endpoint authority and the
     // source cap under the insertion's write lock.
-    const inserted = submissionStore.insertIfSourceAvailable({
-      ...submissionInput,
-      max_submissions_per_window: config.anti_spam.rate_limit_per_ip,
-      window_start_at: windowStartAt,
-      now,
-    }, () => liveEndpoint() !== null);
+    const insert = (): IntakeAttachmentInsertResult => {
+      const saved = access || storage || draftRef ? submissionStore.findById(submission_id) : null;
+      if (saved) return { replay: saved };
+      return submissionStore.insertIfSourceAvailable({
+        ...submissionInput,
+        max_submissions_per_window: config.anti_spam.rate_limit_per_ip,
+        window_start_at: windowStartAt,
+        now,
+      }, () => {
+        const live = liveEndpoint();
+        if (!live || (access && intakeNonceScope(live, access) !== nonceScope)) return false;
+        if (requestTypeConfigHash !== undefined && attachmentConfigHash(live.metadata) !== requestTypeConfigHash) return false;
+        if (configHash !== undefined && (attachmentConfigHash(live.metadata) !== configHash
+          || nonces.peek(nonceScope, parsed.form_nonce, deps.now())?.attachment_config_hash !== configHash)) return false;
+        if (!draftRef) return true;
+        const stamp = nonces.peek(nonceScope, parsed.form_nonce, deps.now());
+        return findCurrentDraft(stamp, live)?.revision === draftRef.revision;
+      });
+    };
+    let inserted: IntakeAttachmentInsertResult;
+    try {
+      const commit = draftRef && drafts ? () => drafts.submit(draftRef, insert) : insert;
+      inserted = storage ? commitIntakeAttachmentSubmission(storage, storedFile, ids, commit) : commit();
+    } catch (error) {
+      if (!storage && !draftRef) throw error;
+      writeErrorPage(res, display_name, error instanceof IntakeAttachmentError
+        ? error.message : 'The submission could not be saved. Try again later.', 503);
+      return;
+    }
+    if ('replay' in inserted) {
+      respondToReplay(inserted.replay);
+      return;
+    }
     if ('conflict' in inserted) {
       if (inserted.conflict === 'not_authorized') {
-        writeErrorPage(res, display_name, 'This form is no longer available. Ask for a new link.', 410);
+        const changed = draftRef !== null || requestTypeConfigHash !== undefined;
+        writeErrorPage(res, display_name, changed ? DRAFT_STALE
+          : 'This form is no longer available. Ask for a new link.', changed ? 409 : 410);
         return;
       }
       writeSourceRateLimitPage(res, display_name, now, inserted.retry_after_at);
       return;
+    }
+    if (storage || draftRef) nonces.consume(nonceScope, parsed.form_nonce, deps.now());
+    if (pendingFile.upload) {
+      await pendingFile.upload.blob.dispose();
+      pendingFile.upload = undefined;
     }
 
     // D-210 audit finding 3a (2026-07-20) — THE `form_response` WRITE MOVED TO APPROVE.
@@ -1173,10 +1695,15 @@ export const createIntakeFormSubmitHandler = (
     // when the endpoint's `visitor_receipt` config is absent / disabled.
     const fieldsEcho: VisitorReceiptFieldEcho[] = [];
     if (visitorEmail.length > 0) fieldsEcho.push({ label: 'Email', value: visitorEmail });
-    for (const f of config.form_definition.fields) {
+    for (const f of activeFields) {
       if (config.anti_spam.honeypot_fields.includes(f.name)) continue;
       if (config.form_definition.user_only_field_names?.includes(f.name)) continue;
-      const raw = parsed.fields[f.name];
+      if (f.type === 'requested_items') {
+        const value = intakeRequestedItemLabels(fields[f.name]).join(', ');
+        if (value) fieldsEcho.push({ label: f.label, value });
+        continue;
+      }
+      const raw = f.name === attachmentField?.name ? upload?.filename : activeAnswers[f.name];
       if (raw === undefined) continue;
       const value = Array.isArray(raw)
         ? raw.join(', ')
@@ -1210,18 +1737,15 @@ export const createIntakeFormSubmitHandler = (
       endpoint_id,
       record_id: submission_id,
       now,
-      // D-240 slice 5 — the `after_field` anchor. ⚠ The visitor's OWN submitted
-      // values, which is exactly why the resolver parses them strictly and
-      // clamps the result: this is attacker-controlled input reaching an expiry
-      // computation. Passed whole so the anchor field name stays a config
-      // concern; only the named field is read, and only to compute a number.
-      field_values: parsed.fields,
+      // Only answers admitted for the selected request type can supply a
+      // receipt's expiry anchor. The resolver still checks the visitor's value.
+      field_values: activeAnswers,
     });
 
     const receipt = resolveVisitorReceipt({
       store: deps.getStore(),
       receptionDeploymentMode: deps.receptionDeploymentMode,
-      config: config.visitor_receipt,
+      config: receiptConfig,
       reference_id: submission_id,
       submitted_at: now,
       endpoint_kind: 'intake_form',
@@ -1235,6 +1759,7 @@ export const createIntakeFormSubmitHandler = (
         display_name: config.display_name,
         success_message: successMessage,
         receipt,
+        additional_details_path: issueDetails(submission_id, receipt),
         // D-207 slice 2 — `render` mode. Non-empty ONLY when a paired recipe ran
         // to completion; every other path (no pair, no door, held, spam,
         // rejected_domain) leaves this empty and the page byte-identical to what
@@ -1245,6 +1770,15 @@ export const createIntakeFormSubmitHandler = (
       }),
       200,
     );
+  };
+  return async (req, res, endpoint, sourceIpHash, access) => {
+    const pendingFile: { upload?: IntakeAttachmentUpload; releaseLease?: () => void } = {};
+    try {
+      await submit(req, res, endpoint, sourceIpHash, pendingFile, access);
+    } finally {
+      await pendingFile.upload?.blob.dispose();
+      pendingFile.releaseLease?.();
+    }
   };
 };
 

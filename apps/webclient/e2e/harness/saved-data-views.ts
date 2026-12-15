@@ -1,12 +1,17 @@
 /** Browser fixture only. Real database durability/authority is exercised by server tests. */
 import { parseSavedDataViewDefinition, parseSavedDataViewAlertSettings, savedDataViewSupportsAlerts, type SavedDataView } from '@recued/contracts';
 
+const viewsKey = 'recued-test-saved-data-views';
+const reviewKey = (id: string): string => `recued-test-records-reviews:${id}`;
+export const readSavedViewFixtures = (): SavedDataView[] => JSON.parse(sessionStorage.getItem(viewsKey) ?? '[]');
+export const readReviewedEventIds = (id: string): string[] => JSON.parse(sessionStorage.getItem(reviewKey(id)) ?? '[]');
+
 export const savedViewsDemoReply = (method: string, args: unknown): {
   result?: unknown; error?: { code: string; message: string };
 } | null => {
   if (!method.startsWith('data_views.')) return null;
-  const key = 'recued-test-saved-data-views';
-  const views: SavedDataView[] = JSON.parse(sessionStorage.getItem(key) ?? '[]');
+  const key = viewsKey;
+  const views = readSavedViewFixtures();
   const input = (args ?? {}) as Record<string, unknown>;
   const index = views.findIndex((view) => view.id === input.id);
   const view = views[index];
@@ -57,6 +62,10 @@ export const savedViewsDemoReply = (method: string, args: unknown): {
     const definition = Object.hasOwn(input, 'definition') ? parseSavedDataViewDefinition(input.definition) : view.definition;
     if (definition === null) return { error: { code: 'bad_request', message: 'Invalid saved view settings.' } };
     const updated: SavedDataView = { ...view, definition, revision: view.revision + 1, updated_at: Date.now() };
+    if (Array.isArray(input.review_event_ids)) {
+      const reviewed = new Set([...readReviewedEventIds(view.id), ...input.review_event_ids]);
+      sessionStorage.setItem(reviewKey(view.id), JSON.stringify([...reviewed]));
+    }
     if (Object.hasOwn(input, 'alert')) {
       const alert = parseSavedDataViewAlertSettings(input.alert);
       if (!alert || !savedDataViewSupportsAlerts(definition)) return { error: { code: 'bad_request', message: 'Invalid alert settings.' } };

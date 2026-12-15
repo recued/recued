@@ -211,6 +211,8 @@ export interface SavedDataViewUpdateRequest extends SavedDataViewDeleteRequest {
   /** P2/F2 — set the review mark to the cursor the reviewer actually saw, or
    *  `null` to clear it and re-surface the whole history. */
   review?: RecordsChangeCursor | null;
+  /** Review these exact events in the saved view without moving its review mark. */
+  review_event_ids?: readonly string[];
   /** D-289 — dismiss (or restore) a PACK view. Rides `data_views.update`
    *  rather than earning its own method for the same reason `review` does:
    *  it is owner-owned state ON a view, and the update path already CASes on
@@ -319,10 +321,12 @@ export const parseSavedDataViewDefinition = (value: unknown): SavedDataViewDefin
     const keys = ['tab', 'owner', 'entity'];
     if (Object.hasOwn(value, 'filters')) keys.push('filters');
     if (Object.hasOwn(value, 'sort')) keys.push('sort');
+    if (Object.hasOwn(value, 'group_by')) keys.push('group_by');
     if (!keysAre(value, keys) || !locator(value.entity)) return null;
     const settings = parseRecordsViewSettings({
       ...(Object.hasOwn(value, 'filters') ? { filters: value.filters } : {}),
       ...(Object.hasOwn(value, 'sort') ? { sort: value.sort } : {}),
+      ...(Object.hasOwn(value, 'group_by') ? { group_by: value.group_by } : {}),
     });
     if (settings === null || (value.entity === null && Object.keys(settings).length > 0)) return null;
     if (value.owner === null) return value.entity === null ? { tab, owner: null, entity: null } : null;

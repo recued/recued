@@ -1,8 +1,24 @@
 import { IngredientError } from '@recued/ingredients';
-import { browserAddressesMatch, browserDestinationKey } from '@recued/contracts';
+import { browserAddressesMatch, browserDestinationKey, type BrowserJsonRowGroup } from '@recued/contracts';
 import { browserPageOwner, browserTabKey } from './browser-routing.js';
 
-interface Binding { page: string; first_page: string; url: string; aliases: Set<string>; at: number; uncertain: boolean }
+interface TableRead {
+  url: string;
+  columns?: readonly string[];
+  named: ReadonlyMap<string, readonly string[]>;
+  at: number;
+}
+interface JsonRowRejection { ref: string; schema: string; groups: readonly string[] }
+interface Binding {
+  page: string;
+  first_page: string;
+  url: string;
+  aliases: Set<string>;
+  at: number;
+  uncertain: boolean;
+  tableReads?: Map<string, TableRead>;
+  jsonRowRejection?: JsonRowRejection;
+}
 
 /** Caller/turn-scoped navigation lineage. URLs bootstrap a flow; its unique
  * observed tab can continue after navigation. Never guesses between tabs or
@@ -17,6 +33,16 @@ export const createBrowserContinuations = (now: () => number = Date.now) => {
       }
       if (!tabs.size) scopes.delete(scope);
     }
+  };
+  const tableEvidence = (scope: string, page: string) => {
+    sweep();
+    const binding = scopes.get(scope)?.get(browserTabKey(page));
+    if (!binding || binding.uncertain) return;
+    const read = binding.tableReads?.get(page);
+    if (!read || now() - read.at >= 10 * 60_000) return;
+    // A replaced document at the same address needs its own observation.
+    if (binding.page === page ? binding.url !== read.url : binding.url === read.url) return;
+    return { binding, read };
   };
   return {
     observe(scope: string, output: unknown, alias?: unknown, confirmedRead = false) {
@@ -34,11 +60,54 @@ export const createBrowserContinuations = (now: () => number = Date.now) => {
       const origin = typeof alias === 'string' ? browserDestinationKey(alias) : undefined;
       if (origin !== undefined) aliases.add(origin);
       while (aliases.size > 32) aliases.delete(aliases.values().next().value!);
-      tabs.set(key, { page: out.page, first_page: existing?.first_page ?? out.page, url: out.url, aliases, at: now(), uncertain: existing?.uncertain === true && !confirmedRead });
+      const tableReads = existing?.tableReads;
+      if (existing?.page === out.page && existing.url !== out.url) tableReads?.delete(out.page);
+      tabs.set(key, { page: out.page, first_page: existing?.first_page ?? out.page, url: out.url, aliases, at: now(),
+        uncertain: existing?.uncertain === true && !confirmedRead, tableReads,
+        ...(existing?.page === out.page && existing.url === out.url && existing.jsonRowRejection
+          ? { jsonRowRejection: existing.jsonRowRejection } : {}) });
+    },
+    recordTableRead(scope: string, page: string, url: string, columns: readonly string[] | undefined,
+      named: ReadonlyMap<string, readonly string[]> = new Map()) {
+      const binding = scopes.get(scope)?.get(browserTabKey(page));
+      if (!binding || binding.uncertain || binding.page !== page || binding.url !== url) return;
+      binding.tableReads?.delete(page);
+      if (!columns && !named.size) return;
+      const reads = binding.tableReads ??= new Map();
+      reads.set(page, { url, ...(columns ? { columns: [...columns] } : {}),
+        named: new Map([...named].map(([selector, headings]) => [selector, [...headings]])), at: now() });
+      while (reads.size > 8) reads.delete(reads.keys().next().value!);
+    },
+    observedTable(scope: string, page: string, url: string) {
+      const observed = tableEvidence(scope, page);
+      if (observed?.read.url === url) return observed.read.columns;
+    },
+    retiredTable(scope: string, page: string, selector?: string) {
+      const observed = tableEvidence(scope, page);
+      if (!observed || observed.binding.page === page) return;
+      const { binding, read } = observed;
+      const columns = selector === undefined ? read.columns : read.named.get(selector);
+      if (columns) return { url: read.url, columns, currentPage: binding.page, currentUrl: binding.url };
+    },
+    recordJsonRowRejection(scope: string, page: string, url: string, ref: string,
+      arrays: readonly BrowserJsonRowGroup[], groups: readonly string[]) {
+      const binding = scopes.get(scope)?.get(browserTabKey(page));
+      if (!binding || binding.uncertain || binding.page !== page || binding.url !== url || !groups.length) return;
+      binding.jsonRowRejection = { ref, schema: JSON.stringify(arrays), groups: [...groups] };
+    },
+    rejectedJsonRowGroups(scope: string, page: string, url: string, ref: string, arrays: readonly BrowserJsonRowGroup[]) {
+      sweep();
+      const binding = scopes.get(scope)?.get(browserTabKey(page));
+      const rejection = binding?.jsonRowRejection;
+      if (binding?.page === page && binding.url === url && !binding.uncertain && rejection?.ref === ref
+        && rejection.schema === JSON.stringify(arrays)) return rejection.groups;
     },
     uncertain(scope: string, page: string) {
       const binding = scopes.get(scope)?.get(browserTabKey(page));
-      if (binding) binding.uncertain = true;
+      if (binding) {
+        binding.uncertain = true;
+        delete binding.jsonRowRejection;
+      }
     },
     resolve(scope: string, address: string, bridge?: string): { page: string; url: string; moved: boolean } | undefined {
       sweep();

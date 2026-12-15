@@ -54,11 +54,9 @@
  *  `rsvp` stays `'no'` — genuinely correct, not a deferral: a local calendar has
  *  no external invitations to respond to.
  *
- *  Series scopes (`this_and_future` / `series`) are refused with
- *  `rrule_unsupported`, matching gcal/graph's own posture. A local event has no
- *  RRULE — recurrence expands pre-warehouse (D-117) and nothing writes a
- *  recurring local event — so a series edit is meaningless here rather than
- *  merely unimplemented.
+ *  The owner calendar saves bounded local series as linked occurrences.
+ *  Series-wide changes use the owner handler. This adapter handles one
+ *  occurrence at a time.
  *
  *  Spec: D-173 § D7 (amended — scheduling materializes a
  *  local calendar event) + internal design notes;
@@ -146,15 +144,13 @@ export interface LocalCalendarProviderOptions {
   readonly log?: CalendarAdapterContext['log'];
 }
 
-/** Series scopes are meaningless on a local calendar — nothing writes a
- *  recurring local event and recurrence expands pre-warehouse (D-117). Refuse
- *  rather than silently treating a series edit as a single-instance one, which
- *  would quietly do less than the caller asked. Mirrors gcal/graph. */
+/** The adapter receives one occurrence. The owner series handler verifies and
+ *  commits the whole reviewed range for a series change. */
 const refuseSeriesScope = (scope: string | undefined, op: string): void => {
   if (scope !== undefined && scope !== 'this_instance') {
     throw new CalendarAdapterError(
       'rrule_unsupported',
-      `local calendar does not support ${op} with scope '${scope}' — a local event has no series`,
+      `local calendar does not support ${op} with scope '${scope}'. Use the Calendar series controls.`,
     );
   }
 };
@@ -169,7 +165,9 @@ export const createLocalCalendarProvider = (
   return {
     kind: 'local',
     slug,
-    async listWritableCalendars() { return [{ calendar_id: 'local', name: 'On this server', is_default: true as const }]; },
+    async listWritableCalendars() {
+      return [{ calendar_id: 'local', name: 'On this server', is_default: true as const, can_repeat_weekly: true as const }];
+    },
 
     // ── Lifecycle (all no-ops — nothing external) ───────────────────
     async connect(): Promise<void> {

@@ -22,6 +22,7 @@ export const customerJobCloseoutBlockers = (job: CustomerJob): string[] => {
     return blockers;
   }
   if (job.agreed_scope === null || job.agreed_total === null || !job.invoices.length) blockers.push('Review the complete released agreement in Records.');
+  if (job.billing && job.billing.unbilled_total !== '0.0000') blockers.push('Issue the agreed balance invoice.');
   if (job.work !== 'complete') blockers.push('Complete the released work and review its task.');
   if (job.payment.status === 'unavailable' || job.payment.outstanding === null) blockers.push('Review unavailable invoice balances in Records.');
   else if (job.payment.outstanding !== '0.0000') blockers.push('Record payment or reviewed credits for every unpaid invoice.');

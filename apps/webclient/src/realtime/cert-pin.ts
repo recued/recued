@@ -598,31 +598,8 @@ export const verifyPassportCertAttestation = async (
   now: number,
   options?: VerifyPassportCertAttestationOptions,
 ): Promise<PassportCertVerifyResult> => {
-  // Strip the signature, canonical-JSON the rest, encode as UTF-8.
-  // Mirrors the server's `signServerPassport` transcript exactly.
-  const transcript = new TextEncoder().encode(
-    canonicalPassportSigningPayload(passport),
-  );
-  const sigOk = await verifyEd25519(
-    pinnedServerPublicKey,
-    transcript,
-    passport.signature,
-  );
-  if (!sigOk) {
-    return { ok: false, reason: 'signature_invalid' };
-  }
-  const maxAgeMs = options?.maxAgeMs ?? DEFAULT_PASSPORT_VERIFY_MAX_AGE_MS;
-  const futureSkewMs =
-    options?.futureSkewMs ?? DEFAULT_PASSPORT_VERIFY_FUTURE_SKEW_MS;
-  if (
-    passport.exported_at > now + futureSkewMs ||
-    passport.exported_at < now - maxAgeMs
-  ) {
-    return { ok: false, reason: 'passport_stale' };
-  }
-  if (passport.identity.server_public_key !== pinnedServerPublicKey) {
-    return { ok: false, reason: 'identity_key_mismatch' };
-  }
+  const identityFailure = await verifyPassportIdentity(passport, pinnedServerPublicKey, now, options);
+  if (identityFailure) return { ok: false, reason: identityFailure };
   if (passport.network.cert_fingerprint.length === 0) {
     return { ok: false, reason: 'cert_fingerprint_missing' };
   }
@@ -634,6 +611,40 @@ export const verifyPassportCertAttestation = async (
     },
     now,
   );
+};
+
+/** Verify the same signed identity on paired connections without a certificate pin. */
+export const verifyPassportIdentity = async (
+  passport: ServerPassportProjection,
+  pinnedServerPublicKey: string,
+  now: number,
+  options?: VerifyPassportCertAttestationOptions,
+): Promise<'signature_invalid' | 'passport_stale' | 'identity_key_mismatch' | undefined> => {
+  // Strip the signature, canonical-JSON the rest, encode as UTF-8.
+  // Mirrors the server's `signServerPassport` transcript exactly.
+  const transcript = new TextEncoder().encode(
+    canonicalPassportSigningPayload(passport),
+  );
+  const sigOk = await verifyEd25519(
+    pinnedServerPublicKey,
+    transcript,
+    passport.signature,
+  );
+  if (!sigOk) {
+    return 'signature_invalid';
+  }
+  const maxAgeMs = options?.maxAgeMs ?? DEFAULT_PASSPORT_VERIFY_MAX_AGE_MS;
+  const futureSkewMs =
+    options?.futureSkewMs ?? DEFAULT_PASSPORT_VERIFY_FUTURE_SKEW_MS;
+  if (
+    !Number.isFinite(passport.exported_at) || passport.exported_at > now + futureSkewMs ||
+    passport.exported_at < now - maxAgeMs
+  ) {
+    return 'passport_stale';
+  }
+  if (passport.identity.server_public_key !== pinnedServerPublicKey) {
+    return 'identity_key_mismatch';
+  }
 };
 
 // ════════════════════════════════════════════════════════════════

@@ -37,10 +37,51 @@ const error = (raw: unknown): string => {
 };
 
 describe('D-335 slice J — parsing a sequence', () => {
-  it('preserves a double-click and normalizes the explicit single click', () => {
-    expect(parseBrowserActSteps([{ do: 'click', ref: 'e1', count: 2 }, { do: 'click', ref: 'e2', count: 1 }]))
-      .toEqual({ ok: true, steps: [{ do: 'click', ref: 'e1', count: 2 }, { do: 'click', ref: 'e2' }] });
-    expect(error([{ do: 'click', ref: 'e1', count: 3 }])).toBe('step 1: a click count must be 1 or 2');
+  it('accepts a retained click document with an exact label and rejects static tab and ref combinations', () => {
+    const click = { do: 'click', page_from: '$ranked', page_path: [0, 'Address'], role: 'link', text: 'Read details' };
+    expect(parseBrowserActSteps([click])).toMatchObject({ ok: true, steps: [{ ...click, exact: true }] });
+    for (const invalid of [{ page: 'bridge:owner:1:OLD' }, { url: 'https://example.test' }, { ref: 'e1' },
+      { page_path: [-1] }, { page_from: undefined }, { page_from: 'data:latest' }, { exact: false }]) {
+      expect(parseBrowserActSteps([{ ...click, ...invalid }]).ok).toBe(false);
+    }
+  });
+
+  it('preserves qualified operation bindings, including an unnamed single return', () => {
+    const click = { do: 'click', page_from: '$offer.Address', selector: 'a' };
+    const offer = { do: 'data', as: 'offer', pipeline: [{ id: 'Address', transform: 'trim', value: '/offers' }] };
+    expect(parseBrowserActSteps([offer, click])).toMatchObject({ ok: true, steps: [offer, click] });
+
+    const unnamed = { do: 'data', pipeline: [{ id: 'offer', transform: 'trim', value: '/offers' }], return: ['offer'] };
+    const comparison = { do: 'data', as: 'offer', pipeline: [{ transform: 'trim', value: '/another' }] };
+    const member = { ...click, page_from: '$offer.offer' };
+    expect(parseBrowserActSteps([unnamed, comparison, member])).toMatchObject({ ok: true, steps: [unnamed, comparison, member] });
+  });
+
+  it('resolves a data-backed click as one exact named control', () => {
+    const data = { do: 'data', as: 'choice', pipeline: [{ transform: 'trim', value: 'View offer' }] };
+    const click = { do: 'click', value_from: '$choice', role: 'link' };
+    expect(parseBrowserActSteps([data, click])).toMatchObject({ ok: true, steps: [data, { ...click, exact: true }] });
+    for (const invalid of [{ ref: 'e2' }, { role: '' }, { exact: false }, { value_from: '$input' }]) {
+      expect(parseBrowserActSteps([data, { ...click, ...invalid }]).ok).toBe(false);
+    }
+    expect(parseBrowserActSteps([{ ...click, value_from: 'data:latest' }]).ok).toBe(false);
+  });
+
+  it('accepts an exact computed click path with an array index and a literal column key', () => {
+    const click = { do: 'click', value_from: '$ranked', value_path: [0, 'View option.v2'], role: 'link' };
+    expect(parseBrowserActSteps([click])).toMatchObject({ ok: true, steps: [{ ...click, exact: true }] });
+    for (const value_path of [[], [null], [-1], [0.5], ['__proto__'], Array(33).fill(0)]) {
+      expect(parseBrowserActSteps([{ ...click, value_path }]).ok).toBe(false);
+    }
+    expect(parseBrowserActSteps([{ do: 'click', ref: 'e1', value_path: [0] }]).ok).toBe(false);
+  });
+
+  it('preserves multi-click gestures and normalizes the explicit single click', () => {
+    const clicks = [1, 2, 3].map(count => ({ do: 'click', ref: 'e1', count }));
+    expect(parseBrowserActSteps(clicks)).toEqual({ ok: true,
+      steps: [{ do: 'click', ref: 'e1' }, clicks[1], clicks[2]] });
+    expect(error([{ do: 'click', ref: 'e1', count: 4 }])).toBe('step 1: a click count must be 1, 2, or 3');
+    expect(parseBrowserActSteps([{ ...clicks[2], button: 'middle' }]).ok).toBe(false);
   });
   it('preserves a click point and rejects incomplete or invalid offsets', () => {
     const click = { do: 'click', ref: 'e1' };
@@ -109,12 +150,12 @@ describe('D-335 slice J — parsing a sequence', () => {
 
   it('refuses a key a step does not take, naming the step as the model counts it', () => {
     expect(error([LOGIN[0], { do: 'click', ref: 'e2', value: 'x' }]))
-      .toBe('step 2: a click step takes do, ref, selector, text, role, within, count, point, modifiers, download_wait, success_when, fail_when, then_read, then_read_form, page, url, not value');
+      .toBe('step 2: a click step takes do, ref, selector, text, role, exact, within, page_from, page_path, value_from, value_path, count, button, point, modifiers, download_wait, success_when, fail_when, then_read, then_read_controlled, then_read_form, page, url, not value');
     expect(error([{ do: 'type', ref: 'e1', value: 'x', enter: true }]))
-      .toBe('step 1: a type step takes do, ref, selector, text, role, within, value, secret, delivery, submit, pick, success_when, fail_when, then_read, then_read_form, page, url, not enter');
+      .toBe('step 1: a type step takes do, ref, selector, text, role, exact, within, value, value_from, value_path, secret, delivery, submit, pick, success_when, fail_when, then_read, then_read_form, page, url, not enter');
     // Slice K renamed `expect`; it was never released, so it is refused like any other key.
     expect(error([{ do: 'click', ref: 'e1', expect: { shows: '#x' } }]))
-      .toBe('step 1: a click step takes do, ref, selector, text, role, within, count, point, modifiers, download_wait, success_when, fail_when, then_read, then_read_form, page, url, not expect');
+      .toBe('step 1: a click step takes do, ref, selector, text, role, exact, within, page_from, page_path, value_from, value_path, count, button, point, modifiers, download_wait, success_when, fail_when, then_read, then_read_controlled, then_read_form, page, url, not expect');
     expect(error([{ do: 'click', ref: 'e1', success_when: { shows: '#x', waits: 3 } }]))
       .toBe('step 1: success_when takes page_changes, url_includes, shows, gone, text, seconds, not waits');
     // Slice U made press a kind, and slice X hover among others; a kind that is none is still
@@ -139,7 +180,7 @@ describe('D-335 slice J — parsing a sequence', () => {
       .toBe('step 1 says what it does twice, in "type" and "action": say it once, in "do"');
     // Beside "do", either is a key the step does not take.
     expect(error([{ do: 'click', ref: 'e1', type: 'button' }]))
-      .toBe('step 1: a click step takes do, ref, selector, text, role, within, count, point, modifiers, download_wait, success_when, fail_when, then_read, then_read_form, page, url, not type');
+      .toBe('step 1: a click step takes do, ref, selector, text, role, exact, within, page_from, page_path, value_from, value_path, count, button, point, modifiers, download_wait, success_when, fail_when, then_read, then_read_controlled, then_read_form, page, url, not type');
     // One that names no kind is no kind: the step has none (a live run keyed it by an address).
     expect(error([{ action: 'fill', ref: 'e1' }])).toBe(error([{ 'https://example.org/': 'type', ref: 'e1' }]));
     expect(error([{ action: 'fill', ref: 'e1' }]))
@@ -178,6 +219,28 @@ describe('D-335 slice J — parsing a sequence', () => {
     expect(error([{ do: 'wait', selector: '.x', until: 'hidden' }])).toBe('step 1: until is shown or gone');
     expect(error([{ do: 'wait', text: 'Received', url_includes: '/orders' }]))
       .toBe('step 1: url_includes cannot be combined with text');
+  });
+
+  it('keeps native playback as a scoped observable wait', () => {
+    const wait = { do: 'wait', ref: 'e3', playback_seconds: 25, seconds: 30 };
+    expect(parseBrowserActSteps([wait])).toMatchObject({ ok: true, steps: [wait] });
+    expect(error([{ ...wait, selector: 'video' }])).toContain('one observed player');
+    expect(error([{ ...wait, until: 'ready' }])).toContain('one observed player');
+    expect(error([{ ...wait, playback_seconds: 0 }])).toContain('finite number above 0');
+    expect(error([{ ...wait, playback_seconds: undefined }])).toContain('ref with playback_seconds');
+    expect(error([wait, { do: 'wait', seconds: 1 }])).toContain('the waits and checks add up to 31 seconds');
+  });
+
+  it('gives distinct players one playback timeout while keeping the serial wait limit', () => {
+    const players = ['e2', 'e3', 'e4', 'e5'].map(ref => ({ ref }));
+    const group = { do: 'wait', playback_players: players, playback_seconds: 25, seconds: 30 };
+    expect(parseBrowserActSteps([group])).toMatchObject({ ok: true, steps: [group] });
+    expect(error([group, { do: 'wait', seconds: 1 }])).toContain('the waits and checks add up to 31 seconds');
+    expect(error([{ ...group, ref: 'e3' }])).toContain('distinct players');
+    expect(error([{ ...group, playback_players: [players[0], players[0]] }])).toContain('distinct players');
+    const serial = players.map(player => ({ do: 'wait', ...player, playback_seconds: 25, seconds: 30 }));
+    expect(error(serial)).toContain('use one wait with playback_players');
+    expect(error([serial[0], { do: 'click', ref: 'e1' }, ...serial.slice(1)])).not.toContain('playback_players');
   });
 
   it('checks a step\'s success_when: one of shows and gone, at least one check, each of its type', () => {
@@ -317,7 +380,7 @@ describe('D-335 slice L — a typed field that picks its suggestion', () => {
     expect(error([{ do: 'type', ref: 'e3', value: ' ', pick: 'London, UK' }]))
       .toBe('step 1: pick needs something typed, which shows the suggestions');
     expect(error([{ do: 'click', ref: 'e3', pick: 'London, UK' }]))
-      .toBe('step 1: a click step takes do, ref, selector, text, role, within, count, point, modifiers, download_wait, success_when, fail_when, then_read, then_read_form, page, url, not pick');
+      .toBe('step 1: a click step takes do, ref, selector, text, role, exact, within, page_from, page_path, value_from, value_path, count, button, point, modifiers, download_wait, success_when, fail_when, then_read, then_read_controlled, then_read_form, page, url, not pick');
   });
 
   it('may load a new page, since a suggestion can be a link; typing alone and a wait cannot', () => {
@@ -397,7 +460,7 @@ describe('D-335 slice U — keys', () => {
       error: 'step 1: key is a key to press, such as Enter, Escape, Tab, ArrowDown, a letter or a digit, after any of Control, '
         + 'Meta, Alt and Shift joined with + (Control+Enter)' });
     expect(parseBrowserActSteps([{ do: 'press', ref: 'e3', key: 'Enter', value: 'x' }])).toEqual({ ok: false,
-      error: 'step 1: a press step takes do, ref, selector, text, role, key, success_when, fail_when, then_read, then_read_form, page, url, not value' });
+      error: 'step 1: a press step takes do, ref, selector, text, role, exact, key, success_when, fail_when, then_read, then_read_form, page, url, not value' });
     // A key may load a new page, as a click may.
     if (!parsed.ok) throw new Error(parsed.error);
     const step = parsed.steps[0]!;
@@ -449,6 +512,13 @@ describe('D-335 slice X — one batch across tabs, reading as it goes', () => {
     expect(error([{ do: 'read', selector: 'x'.repeat(1001) }])).toContain('observed CSS selector');
   });
 
+  it('accepts a batched transcript of an observed player and its cue offset', () => {
+    const read = { do: 'read', form: 'transcript', ref: 'e12', from: 0 };
+    expect(steps([read])).toEqual([read]);
+    expect(error([{ do: 'read', form: 'transcript' }])).toContain('one observed media player');
+    expect(error([{ ...read, data_format: 'entries' }])).toContain('Omit find and data_format');
+  });
+
   it('scrolls the page or a panel, goes to an http address only, and points at an element it names', () => {
     expect(steps([
       { do: 'scroll' }, { do: 'scroll', to: 'bottom', selector: '#feed' }, { do: 'scroll', screen: 3 },
@@ -494,6 +564,15 @@ describe('D-335 slice X — one batch across tabs, reading as it goes', () => {
     // Reading, moving and pointing cost the sequence's thirty seconds of waiting nothing; a click and a
     // key with no checks are counted as they always were (none), a sent form its watch.
     expect(all.map(browserActStepWaitSeconds)).toEqual([0, 0, 1, 0, 0, 0, 0, 5, 0, 0, 0, 0]);
+  });
+
+  it('charges optional read readiness against the same batch wait budget', () => {
+    const read = { do: 'read', find: '#receipt', ready_seconds: BROWSER_ACT_MAX_TOTAL_WAIT_SECONDS };
+    expect(parseBrowserActSteps([read])).toMatchObject({ ok: true, steps: [read] });
+    expect(parseBrowserActSteps([read, { do: 'wait', seconds: 1 }])).toMatchObject({
+      ok: false, error: expect.stringContaining('the waits and checks add up'),
+    });
+    expect(parseBrowserActSteps([{ do: 'read', urls: ['https://example.org/'], ready_seconds: 1 }]).ok).toBe(false);
   });
 
   it('a batch of twenty reads across tabs parses, and a batch that only waits does not', () => {
@@ -564,7 +643,7 @@ describe('D-335 slice Y — an element named by its text', () => {
     const parsed = parseBrowserActSteps([{ do: 'click', text: 'Save' }, { do: 'wait', selector: '#status', text: 'Saved' }]);
     expect(parsed.ok && parsed.steps[1]).toMatchObject({ do: 'wait', selector: '#status', text: 'Saved' });
     expect(error([{ do: 'click', text: 'Save' }, { do: 'wait', text: 'Saved', role: 'button' }]))
-      .toBe('step 2: a wait step takes do, seconds, selector, until, text, url_includes, fail_when, page, url, not role');
+      .toMatch(/^step 2: a wait step takes .* not role$/);
   });
 });
 
@@ -589,11 +668,21 @@ describe('D-335 slice Z — a secret the model never holds', () => {
     expect(error([{ do: 'type', ref: 'e3', secret: 3 }])).toBe(kinds);
     expect(error([{ do: 'type', ref: 'e3', secret: 'password', pick: 'x' }])).toBe('step 1: a secret is typed, never picked from suggestions');
     expect(error([{ do: 'click', ref: 'e3', secret: 'password' }]))
-      .toBe('step 1: a click step takes do, ref, selector, text, role, within, count, point, modifiers, download_wait, success_when, fail_when, then_read, then_read_form, page, url, not secret');
+      .toBe('step 1: a click step takes do, ref, selector, text, role, exact, within, page_from, page_path, value_from, value_path, count, button, point, modifiers, download_wait, success_when, fail_when, then_read, then_read_controlled, then_read_form, page, url, not secret');
   });
 });
 
 describe('D-335 slice AC — then_read: the part of the page an action\'s result shows in', () => {
+  it('charges a controlled-region read to the same wait budget and requires a primary click', () => {
+    const click = { do: 'click', ref: 'e1', then_read_controlled: true, then_read_form: 'text' };
+    expect(parseBrowserActSteps([{ ...click, count: 1 }])).toEqual({ ok: true, steps: [click] });
+    expect(parseBrowserActSteps(Array(6).fill(click)).ok).toBe(true);
+    expect(error(Array(7).fill(click))).toContain('up to 35 seconds');
+    for (const other of [{ count: 2 }, { button: 'right' }, { then_read: '#panel' }, { do: 'press', key: 'Enter' }]) {
+      expect(parseBrowserActSteps([{ ...click, ...other }]).ok).toBe(false);
+    }
+  });
+
   it('an action takes it, trimmed, and it costs the sequence a check\'s wait', () => {
     const parsed = parseBrowserActSteps([
       { do: 'click', text: 'Reviews', then_read: ' #reviews ' },
@@ -617,13 +706,23 @@ describe('D-335 slice AC — then_read: the part of the page an action\'s result
 
   it('a step that reads, waits, scrolls or closes the tab takes none, and it is a CSS selector', () => {
     const error = (steps: unknown[]) => (parseBrowserActSteps(steps) as { error?: string }).error;
-    expect(error([{ do: 'read', then_read: 'main' }])).toBe('step 1: a read step takes do, form, data_format, find, from, chars, ref, selector, page, url, not then_read');
+    expect(error([{ do: 'read', then_read: 'main' }])).toBe('step 1: a read step takes do, form, data_format, find, from, chars, ready_seconds, ref, selector, as, urls, urls_from, url_field, page, url, not then_read');
     expect(error([{ do: 'close', then_read: 'main' }])).toBe('step 1: a close step takes do, page, url, not then_read');
     expect(error([{ do: 'click', ref: 'e1', then_read: '' }]))
       .toContain('then_read is a CSS selector observed on the page');
     const refused = error([{ do: 'submit', ref: 'e1', then_read_form: 'text' }]);
     expect(refused).toContain('remove then_read_form and add a separate {"do":"read","form":"text"} step');
     expect(parseBrowserActSteps([{ do: 'submit', ref: 'e1' }, { do: 'read', form: 'text' }])).toMatchObject({ ok: true });
+  });
+
+  it('validates the addresses and shared browser-step budget before reading', () => {
+    const urls = ['https://example.org/first', 'https://example.org/second'];
+    const step = { do: 'read', urls, form: 'text' };
+    expect(parseBrowserActSteps([step], { page: 'https://example.org/' })).toEqual({ ok: true, steps: [step] });
+    expect(parseBrowserActSteps([{ ...step, ref: 'e1' }])).toMatchObject({ ok: false });
+    expect(parseBrowserActSteps([{ ...step, urls: [urls[0], urls[0]] }])).toMatchObject({ ok: false });
+    const full = { ...step, urls: Array.from({ length: BROWSER_ACT_MAX_STEPS }, (_, index) => `https://example.org/${index}`) };
+    expect(parseBrowserActSteps([full, { do: 'read' }])).toMatchObject({ ok: false, error: expect.stringContaining('expand this batch') });
   });
 });
 
@@ -678,6 +777,15 @@ describe('D-335 slice AE — the steps the model wrote in E that needed one more
       .toEqual([{ url: ADA, do: 'go', address: ADA }, { do: 'ask', question: 'What does the caption say?' }]);
     // A handle for the call: the go loads the address in that tab, as before.
     expect(steps([{ do: 'go', address: ADA }], { page: '7:DOC1' })).toEqual([{ do: 'go', address: ADA }]);
+    expect(steps([{ do: 'go', url: ADA }], { page: '7:DOC1' })).toEqual([{ do: 'go', address: ADA }]);
+    expect(steps([{ do: 'go', page: '7:DOC1', url: ADA }])).toEqual([{ do: 'go', page: '7:DOC1', address: ADA }]);
+    const other = 'https://example.org/';
+    expect(steps([{ do: 'go', url: other, address: ADA }])).toEqual([{ do: 'go', url: other, address: ADA }]);
+    expect(steps([{ do: 'read', url: other }, { do: 'go', url: ADA }, { do: 'read' }], { page: '7:DOC1' }))
+      .toEqual([{ do: 'read', url: other }, { do: 'go', address: ADA }, { do: 'read' }]);
+    expect(steps([{ do: 'read' }, { do: 'go', url: other, address: ADA }], { page: '7:DOC1' }))
+      .toEqual([{ do: 'read' }, { do: 'go', url: other, address: ADA }]);
+    expect(error([{ do: 'go', url: ADA }])).toContain('address is the http or https');
     // A caller that does not say what the call names reads the steps as before.
     expect(steps([{ do: 'go', address: ADA }])).toEqual([{ do: 'go', address: ADA }]);
     // An address for the call names the first step's tab.
@@ -704,6 +812,37 @@ describe('D-335 slice AE — the steps the model wrote in E that needed one more
       .toEqual([{ do: 'click', ref: 'e4' }, { do: 'press', selector: ':focus', key: 'Escape' }]);
   });
 
+  it('uses two points on one field for drag selection and keeps ordinary drops distinct', () => {
+    const selection = { do: 'drag', ref: 'e4', point: { x: 8, y: 12 }, drop: { ref: 'e4', point: { x: 31, y: 12 } } };
+    expect(steps([selection])).toEqual([selection]);
+    expect(browserActReadsOnly(steps([selection]))).toBe(false);
+    expect(error([{ ...selection, drop: { ref: 'e4' } }])).toContain('two different points');
+    expect(error([{ ...selection, drop: { ref: 'e4', point: selection.point } }])).toContain('two different points');
+    const drop = { do: 'drag', ref: 'e4', drop: { ref: 'e5' } };
+    expect(steps([drop])).toEqual([drop]);
+    expect(error([{ ...drop, drop: { ref: 'e4' } }])).toContain('different elements');
+  });
+
+  it('names the invalid ref fields and their CSS alternatives when preparing a point drag', () => {
+    const point = { x: 8, y: 12 }, destination = { x: 31, y: 12 };
+    const valid = { do: 'drag', selector: '#region', point, drop: { selector: '#region', point: destination } };
+    const misplacedDrop = { ref: '#region', point: destination };
+    expect(error([{ ...valid, drop: misplacedDrop }])).toContain('eN references such as e12 in drop.ref.');
+    expect(error([{ do: 'drag', ref: '#region', point, drop: misplacedDrop }])).toContain('eN references such as e12 in ref and drop.ref.');
+    expect(error([{ ...valid, drop: misplacedDrop }])).toContain('use selector at the source and drop.selector at the destination');
+    expect(steps([valid])).toEqual([valid]);
+  });
+
+  it('preserves optional coordinates on distinct drag endpoints', () => {
+    const start = { x: 8, y: 12 };
+    const end = { x: 100, y: 50 };
+    const base = { do: 'drag', ref: 'e4', drop: { selector: '#board' } };
+    const both = { ...base, point: start, drop: { ...base.drop, point: end } };
+    const startOnly = { ...base, point: start };
+    const endOnly = { ...base, drop: { ...base.drop, point: end } };
+    expect(steps([both, startOnly, endOnly])).toEqual([both, startOnly, endOnly]);
+  });
+
   it('requires a target and direction for a wheel gesture and treats it as an action', () => {
     const authored = { do: 'wheel', ref: 'e4', direction: 'down' };
     const wheel = steps([authored]);
@@ -712,6 +851,35 @@ describe('D-335 slice AE — the steps the model wrote in E that needed one more
     expect(error([{ do: 'wheel', direction: 'down' }])).toContain('name the element');
     expect(error([{ ...authored, direction: 'bottom' }])).toContain('wheel takes direction');
     expect(error([{ ...authored, pixels: -20 }])).toContain('optional pixels');
+    const point = { x: 4.5, y: 0 };
+    expect(steps([{ ...authored, point }])).toEqual([{ ...authored, pixels: 120, point }]);
+    expect(error([{ ...authored, point: { x: 2, y: -1 } }])).toContain('nonnegative CSS-pixel offsets');
+    const shifted = { ...authored, point, modifiers: ['Shift'] };
+    expect(steps([shifted])).toEqual([{ ...shifted, pixels: 120 }]);
+    expect(error([{ ...shifted, modifiers: ['Shift', 'Shift'] }])).toContain('distinct');
+  });
+
+  it.each(['middle', 'right'])('accepts one %s click with an optional position', button => {
+    const click = { do: 'click', ref: 'e4', button, point: { x: 4, y: 6 } };
+    expect(steps([click])).toEqual([click]);
+    for (const extra of [{ count: 2 }, { modifiers: ['Shift'] }, { download_wait: 3 }]) {
+      expect(error([{ ...click, ...extra }])).toContain('single unmodified click');
+    }
+  });
+
+  it('allows Control, Shift, or Alt alone for a same-element point drag with a nested endpoint', () => {
+    const drag = { do: 'drag', ref: 'e4', drop: { ref: 'e7' }, modifiers: ['Control'] };
+    expect(steps([drag])).toEqual([drag]);
+    expect(error([{ ...drag, modifiers: ['Shift', 'Shift'] }])).toContain('distinct');
+    const selection = { ...drag, point: { x: 4, y: 6 }, drop: { ref: 'e4', point: { x: 24, y: 6 } } };
+    expect(error([{ ...selection, modifiers: ['Meta'] }])).toContain('separate drop target');
+    for (const modifier of ['Control', 'Shift', 'Alt']) {
+      const modified = { ...selection, modifiers: [modifier] };
+      expect(steps([modified])).toEqual([modified]);
+      expect(error([{ ...modified, drop: { ref: 'e4' } }])).toContain('two different points');
+    }
+    expect(error([{ ...selection, modifiers: ['Alt', 'Shift'] }])).toContain('separate drop target');
+    expect(error([{ ...selection, drop_point: selection.drop.point }])).toContain('inside the drop object');
   });
 
   it('can page at current focus before reading the same page', () => {
@@ -727,6 +895,13 @@ describe('D-335 slice AE — the steps the model wrote in E that needed one more
       .toEqual([{ do: 'press', selector: ':focus', key: 'ArrowDown' },
         { do: 'press', selector: ':focus', key: 'Shift+ArrowRight' },
         { do: 'press', ref: 'e4', key: 'ArrowUp' }]);
+  });
+
+  it('uses live focus for Tab after moving within a widget', () => {
+    expect(steps([{ do: 'press', ref: 'e4', key: 'Tab' }, { do: 'press', key: 'ArrowRight' },
+      { do: 'press', key: 'Tab' }, { do: 'press', key: 'Shift+Tab' }]))
+      .toEqual([{ do: 'press', ref: 'e4', key: 'Tab' }, { do: 'press', selector: ':focus', key: 'ArrowRight' },
+        { do: 'press', selector: ':focus', key: 'Tab' }, { do: 'press', selector: ':focus', key: 'Shift+Tab' }]);
   });
 });
 
@@ -758,7 +933,7 @@ describe('D-335 slice AP — a download step', () => {
     expect(at({ do: 'download', address: 'ftp://example.com/a.pdf' })).toEqual({ ok: false,
       error: 'step 1: address is the http or https address of the file to save' });
     expect(at({ do: 'download', ref: 'e12', then_read: '#x' })).toMatchObject({ ok: false,
-      error: expect.stringMatching(/^step 1: a download step takes do, ref, selector, text, role, address, page, url, not then_read$/) });
+      error: expect.stringMatching(/^step 1: a download step takes do, ref, selector, text, role, exact, address, page, url, not then_read$/) });
   });
 });
 

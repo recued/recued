@@ -1968,6 +1968,8 @@ export interface WebhookIngressView {
   active_credential_versions: readonly WebhookCredentialVersionView[];
   readiness: WebhookIngressReadinessView;
   health: WebhookIngressHealthView;
+  /** Null when supported but unset. Absent on older servers and test webhooks. */
+  delivery_expectation?: import('./webhook-delivery-expectation.js').WebhookDeliveryExpectation | null;
   /** D-201 Slice 10B — this ingress's unresolved dead letters. Absent from a
    * server that cannot count them. */
   dead_letters_unresolved?: number;

@@ -18,6 +18,9 @@ import { stampExecuteResponseAuditRun, type ExecuteResponse, type ExecuteRequest
 import type { WsClient } from '../ws-server.js';
 import { watchedFileRecordId } from '../collections/file/watched-folder-collection.js';
 import { startWatchedFolder } from './helpers/watched-folder.js';
+import { createCliInvocationExecutor } from '../cli-invocation-executor.js';
+import { cleanupRunScratch } from '../execution/run-scratch.js';
+import { PDF_OCR_OPERATION } from '../file-searchable-pdf.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
@@ -202,6 +205,96 @@ const conversionHold = (run: string): ExecuteResponse => stampExecuteResponseAud
   output: { render: [], sidebar: [] }, steps: [], errors: [], duration_ms: 1,
 }, run);
 const reader = { converter: 'markitdown' as const, fingerprint: 'installed-reader-v1' };
+
+describe('searchable PDF versions', () => {
+  it('reviews confined output from the pinned PDF, then saves exactly one version and preserves the scan', async () => {
+    const owner: WsClient = { ...client, client_kind: 'webclient' };
+    const source = '%PDF-original scan';
+    const output = '%PDF-searchable text layer';
+    const content_hash = createHash('sha256').update(output).digest('hex');
+    let installed = false;
+    const run = randomUUID();
+    const execute = vi.fn(async (request: Pick<ExecuteRequest, 'recipe' | 'config'>) => {
+      expect(request.recipe).toMatchObject({ steps: [{ op: 'recued-core.ocrmypdf.pdf.ocr_searchable' }] });
+      const recipe = request.recipe;
+      if (!recipe || typeof recipe !== 'object' || !('recipe_id' in recipe) || typeof recipe.recipe_id !== 'string') {
+        throw new Error('Expected an inline OCR recipe');
+      }
+      const invoke = createCliInvocationExecutor({ readFileBytes: async (id, maxBytes) => {
+        expect(maxBytes).toBe(FILE_PREVIEW_MAX_BYTES);
+        const read = await f.handlers['data.file.read']({ record_id: id }, owner);
+        return { ...read, bytes: Buffer.from(read.bytes_b64, 'base64') };
+      } });
+      try {
+        await invoke({ slug: 'ocrmypdf', operation_key: PDF_OCR_OPERATION, operation_id: PDF_OCR_OPERATION,
+          args: request.config ?? {}, timeout_ms: 5000, stepMeta: { recipe_id: recipe.recipe_id, run_id: run, step_id: 'ocr' },
+          binding: { kind: 'cli_invocation', shape: 'ref', exit_code_handling: 'zero_is_success',
+            argv_template: [process.execPath, '-e',
+              'const fs = require("node:fs"); if (fs.readFileSync(process.argv[1], "utf8") !== process.argv[3]) process.exit(1); fs.writeFileSync(process.argv[2], process.argv[4]);',
+              '{source}', '{out_dir}/ocr.pdf', source, output],
+            input_materialize: { kind: 'file_ref', arg: 'source' }, output_capture: { dir_arg: 'out_dir', mime_type: 'application/pdf' },
+          } });
+        return conversionResponse('ocr.pdf', run);
+      } finally { cleanupRunScratch(run); }
+    });
+    const f = fixture({ readers: () => [], ocrReader: () => installed ? 'local-ocr-v1' : undefined, execute });
+    const file = await f.ingest(source, 'application/pdf', 'Intake.pdf'), record_id = file.record_id;
+    const preview = () => f.handlers['data.file.attachments.preview']({ record_id }, owner);
+    const original = await preview();
+    expect(original.can_make_searchable).toBeUndefined();
+    const ocr = f.handlers['data.file.attachments.ocr'];
+    const request = { action: 'start' as const, record_id, selection_revision: original.selection_revision!,
+      request_id: randomUUID(), language: 'eng' };
+    await expect(ocr(request, owner)).rejects.toMatchObject({ code: 'not_configured' });
+    installed = true;
+    expect((await preview()).can_make_searchable).toBe(true);
+    await expect(ocr(request, { ...owner, client_kind: 'bridge' })).rejects.toMatchObject({ code: 'unauthorized' });
+    const { job_id } = await ocr(request, owner);
+    expect((await ocr(request, owner)).job_id).toBe(job_id);
+    await expect(ocr({ action: 'preview', job_id }, { ...owner, instance_id: 'other' })).rejects.toMatchObject({ code: 'not_found' });
+    await expect.poll(() => ocr({ action: 'status', job_id }, owner)).toMatchObject({ state: 'ready' });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect((await ocr({ action: 'preview', job_id }, owner)).preview).toMatchObject({
+      content_hash, bytes_b64: Buffer.from(output).toString('base64'),
+    });
+    expect(await f.blobs.has(content_hash)).toBe(false);
+    expect((await preview()).content_hash).toBe(original.content_hash);
+    await expect(ocr({ action: 'save', job_id, content_hash: 'a'.repeat(64) }, owner))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+    const save = () => ocr({ action: 'save', job_id, content_hash }, owner);
+    const [first, second] = await Promise.all([save(), save()]);
+    expect(first).toMatchObject({ state: 'saved', saved: { file_id: record_id, filename: 'Intake.pdf' } });
+    expect(second).toEqual(first);
+    expect((await preview()).content_hash).toBe(content_hash);
+    const older = f.lifecycle.preview(record_id).version_history!.older;
+    expect(older).toHaveLength(1);
+    expect(await f.preview(older[0]!.file_id)).toMatchObject({ content_hash: original.content_hash, content: original.content });
+    expect(f.files.get(record_id)?.hot_fields.origin).toBe('tool_output');
+    await ocr({ action: 'discard', job_id }, owner);
+  });
+
+  it('uses the approval continuation, then refuses a save after the PDF has been changed', async () => {
+    const owner: WsClient = { ...client, client_kind: 'webclient' };
+    const run = randomUUID();
+    const execute = vi.fn(async () => conversionHold(run));
+    const f = fixture({ readers: () => [], ocrReader: () => 'ocr', execute, runStatus: async () => 'awaiting_approval' });
+    const { record_id } = await f.ingest('%PDF-scan', 'application/pdf', 'Intake.pdf');
+    const selection_revision = f.lifecycle.selection(record_id).selection_revision;
+    const ocr = f.handlers['data.file.attachments.ocr'];
+    const { job_id } = await ocr({ action: 'start', record_id, selection_revision, request_id: randomUUID(), language: 'eng' }, owner);
+    await expect.poll(() => ocr({ action: 'status', job_id }, owner)).toMatchObject({ state: 'awaiting_approval' });
+    await expect(ocr({ action: 'preview', job_id }, owner)).resolves.not.toHaveProperty('preview');
+    const finisher = takeResumedRunFinisher(run);
+    expect(finisher).toBeDefined();
+    const changed = await f.ingest('%PDF-new scan', 'application/pdf', 'Intake.pdf');
+    await finisher!.finish(conversionResponse('ocr.pdf', run));
+    const save = await ocr({ action: 'save', job_id, content_hash: 'a'.repeat(64) }, owner);
+    expect(save).toMatchObject({ state: 'failed', message: expect.stringContaining('changed') });
+    expect((await f.preview(record_id)).content_hash).toBe(changed.hot_fields.content_hash);
+    expect(f.lifecycle.preview(record_id).version_history?.older).toEqual([]);
+    await ocr({ action: 'discard', job_id }, owner);
+  });
+});
 
 describe('explicit paired preview conversions', () => {
   it('offers readers without reading bytes and requires a paired web app and an installed reader to start', async () => {

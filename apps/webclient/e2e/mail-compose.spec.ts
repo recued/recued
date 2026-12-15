@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { openMailActions, openMailAi, openMailOptions } from './helpers/mail-compose.js';
-import type { CollectionListQuery, MailDraft, MailMessageSnapshot, MailMessageStateChange, MailMessageAttachmentsSnapshot } from '@recued/contracts';
+import type { CalendarAvailabilityResult, CalendarOverlapRequest, CollectionListQuery, MailAttachmentVersionRequest, MailConversationAttachmentsRequest, MailDraft,
+  MailMessageSnapshot, MailMessageStateChange, MailMessageAttachmentsSnapshot } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installSearchEverywhereFixture } from './helpers/search-everywhere-fixture.js';
 import type { MailRecoveryEntry } from '../src/mail/compose-recovery.js';
@@ -9,10 +10,11 @@ installFullAppHooks();
 const field = (page: Page, name: string) => page.locator(`[data-form-field="${name}"]`);
 const brief = (page: Page) => page.locator('[data-mail-compose-ai-brief]');
 const dialog = (page: Page) => page.getByRole('dialog', { name: /Reply|Forward|New mail/ });
+const mailFilters = (page: Page) => page.getByRole('button', { name: 'Mail filters', exact: true });
 
-const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; historyFails?: boolean; messageCount?: number; group?: boolean; forwarding?: boolean; triage?: 'writable' | 'read_only'; attachments?: boolean; durableProfile?: boolean; inbox?: boolean; draftDiscovery?: boolean } = {}): Promise<void> => {
+const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; historyFails?: boolean; messageCount?: number; group?: boolean; forwarding?: boolean; triage?: 'writable' | 'read_only'; attachments?: boolean; attachmentVersions?: boolean; conversationFiles?: boolean; durableProfile?: boolean; inbox?: boolean; archive?: boolean; draftDiscovery?: boolean; draftModels?: 'available' | 'legacy' } = {}): Promise<void> => {
   const { sending = true, thread = false, historyFails = false, messageCount = 3, group = false, forwarding = true, attachments = false } = opts;
-  await page.addInitScript(({ sending, thread, historyFails, messageCount, group, forwarding, triage, attachments, inbox, draftDiscovery }) => {
+  await page.addInitScript(({ sending, thread, historyFails, messageCount, group, forwarding, triage, attachments, attachmentVersions, conversationFiles, inbox, archive, draftDiscovery, draftModels }) => {
     let canSend = sending, held = false, fail = false, sendHeld = false;
     let groupReply = group, copyRecipient = 'copy@example.test', replyMailbox = 'owner@example.test';
     let senderMailbox = 'owner@example.test';
@@ -38,12 +40,15 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       seedDraft(4, 'Other mailbox draft', 'other', '<mail-64@example.test>'),
     ] : [];
     const executions: Array<{ recipe_id: string; config: Record<string, unknown> }> = [];
+    const modelDrafts: Array<{ model_slot: string; config: Record<string, unknown> }> = [];
     const stateChanges: MailMessageStateChange[] = [];
-    const remoteFlags = new Map<string, { is_read: boolean; is_flagged: boolean }>();
-    const confirmedFlags = new Map<string, { is_read: boolean; is_flagged: boolean }>();
+    type MessageFlags = { is_read: boolean; is_flagged: boolean; folder?: string };
+    const remoteFlags = new Map<string, MessageFlags>();
+    const confirmedFlags = new Map<string, MessageFlags>();
     const messageAccess = new Map<string, { mark: boolean; star: boolean }>();
     const messageIdentities = new Map<string, string>();
-    let stateReadFails = false, loseStateResponse = false, holdState = false;
+    let stateReadFails = false, holdState = false;
+    let loseStateResponse: boolean | string = false;
     let releaseState: (() => void) | undefined;
     const flags = (id: string) => remoteFlags.get(id) ?? { is_read: false, is_flagged: false };
     const messageState = (id: string) => {
@@ -51,6 +56,7 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       return { identity: messageIdentities.get(id) ?? 'a'.repeat(64), ...(confirmedFlags.get(id) ?? { is_read: false, is_flagged: false }),
         verified: !stateReadFails, can_mark: triage === 'writable' && !stateReadFails && (messageAccess.get(id)?.mark ?? true),
         can_flag: triage === 'writable' && !stateReadFails && (messageAccess.get(id)?.star ?? true),
+        ...(archive ? { can_change_inbox: triage === 'writable' && !stateReadFails } : {}),
         ...(triage === 'read_only' ? { unavailable_reason: 'This mailbox is read-only. Mail editing access can be changed in Connections.' }
           : stateReadFails ? { unavailable_reason: 'Email status could not be checked. Refresh this email before changing it.' } : {}) };
     };
@@ -94,21 +100,22 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       modified_at: 1_700_000_000_000, size_bytes: 80, body_inline: snapshot().body,
       hot_fields: { subject: 'Delivery date', from: 'lead@example.test', to: ['owner@example.test'], cc: [],
         direction: 'inbound', folder: 'INBOX', is_read: true, has_attachments: attachments, message_id: 'provider-mail-1', rfc_message_id: 'request@example.test' } };
-    const records = inbox ? Array.from({ length: 65 }, (_, index) => {
-      const n = index + 1, id = `mail-${n}`;
-      const flags = { is_read: n % 3 === 0, is_flagged: n % 7 === 0 };
-      remoteFlags.set(id, flags); confirmedFlags.set(id, flags);
-      return { ...record, record_id: id, source_id: `provider-${id}`,
-        received_at: record.received_at + Math.floor(n / 4), hot_fields: { ...record.hot_fields, ...flags,
-          subject: `Inbox message ${n}`, direction: n % 5 === 0 ? 'outbound' : 'inbound', has_attachments: n % 4 === 0,
-          ...(draftDiscovery ? { rfc_message_id: `${id}@example.test` } : {}) } };
-    }) : [record, ...(thread ? [...Array.from({ length: messageCount - 1 }, (_, index) => `mail-${index + 2}`), 'mail-0'].map(id => {
+    const threadRecord = (id: string) => {
       const message = snapshot(id);
       return { ...record, record_id: id, source_id: `provider-${id}`, received_at: message.received_at,
         body_inline: message.body, hot_fields: { ...record.hot_fields, from: message.from, to: message.to, subject: message.subject,
           direction: id === 'mail-2' ? 'outbound' : 'inbound', folder: id === 'mail-2' ? 'Sent' : 'INBOX',
           thread_id: 'delivery-thread', is_read: id !== 'mail-3', rfc_message_id: `${id}@example.test` } };
-    }) : [])];
+    };
+    const records = inbox ? Array.from({ length: 65 }, (_, index) => {
+      const n = index + 1, id = `mail-${n}`;
+      const flags = { is_read: n % 3 === 0, is_flagged: n % 7 === 0, ...(archive ? { folder: 'INBOX' } : {}) };
+      remoteFlags.set(id, flags); confirmedFlags.set(id, flags);
+      return { ...record, record_id: id, source_id: `provider-${id}`,
+        received_at: record.received_at + Math.floor(n / 4), hot_fields: { ...record.hot_fields, ...flags,
+          subject: `Inbox message ${n}`, direction: n % 5 === 0 ? 'outbound' : 'inbound', has_attachments: n % 4 === 0,
+          ...(draftDiscovery ? { rfc_message_id: `${id}@example.test` } : {}) } };
+    }) : [record, ...(thread ? [...Array.from({ length: messageCount - 1 }, (_, index) => `mail-${index + 2}`), 'mail-0'].map(threadRecord) : [])];
     const listRequests: CollectionListQuery[] = [];
     let listFail = false, listHold = false, ignoredPaging = false;
     let releaseList: (() => void) | undefined;
@@ -130,22 +137,42 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
     const primaryFile = 'file:' + '1'.repeat(32), officeFile = 'file:' + '2'.repeat(32), missingFile = 'file:' + '3'.repeat(32), laterFile = 'file:' + '4'.repeat(32);
     const content = (id: string) => id === officeFile ? 'Office document.' : id === laterFile ? 'Later message attachment.' : 'Invoice INV-42\nTotal: 25 EUR';
     const digest = async (value: string) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    const destinationId = 'file:' + '5'.repeat(32);
+    const versionRequests: MailAttachmentVersionRequest[] = [];
+    const conversationFileRequests: MailConversationAttachmentsRequest[] = [];
+    const proposal = (earlier: boolean) => ({
+      record_id: earlier ? 'mail-0' : 'mail-1', file_id: earlier ? laterFile : primaryFile,
+      filename: 'proposal.pdf', mime_type: 'application/pdf', size: 26,
+      selection_revision: (earlier ? 'a' : 'b').repeat(64), content_hash: (earlier ? 'c' : 'd').repeat(64),
+      version_id: 'file:' + (earlier ? '6' : '7').repeat(32),
+      from: earlier ? 'first@example.test' : 'lead@example.test',
+      received_at: earlier ? 1_695_000_000_000 : record.received_at,
+    });
+    let destinationRenamed = false, loseVersionReply = false, savedVersion: string | undefined;
+    const destinationRevision = () => (destinationRenamed ? 'e' : 'd').repeat(64);
+    const attachmentSelection = (id: string, filename: string, selection_revision: string, size: number) =>
+      ({ file_id: id, filename, selection_revision, size, mime_type: 'text/plain', media_class: 'document' });
+    const destination = () => attachmentSelection(destinationId,
+      destinationRenamed ? 'Agreement renamed.txt' : 'Agreement.txt', destinationRevision(), 25);
     const attachmentControls = { reads: attachmentReads, previewReads,
       holdNext() { attachmentHold = true; }, pending() { return attachmentRelease !== undefined; },
       release() { if (!attachmentRelease) throw new Error('No attachment read is waiting.'); const done = attachmentRelease; attachmentRelease = undefined; done(); },
       fail(value: boolean) { attachmentFailure = value; }, rename() { attachmentName = 'Revised.txt'; }, replaceMailbox() { attachmentIncarnation = 'work-v2'; },
+      versionRequests, conversationFileRequests, renameDestination() { destinationRenamed = true; }, loseVersionReply() { loseVersionReply = true; },
     };
-    Object.assign(window, { __mailAttachments: attachmentControls, __mailCompose: { executions, reads, stateChanges,
+    Object.assign(window, { __mailAttachments: attachmentControls, __mailCompose: { executions, modelDrafts, reads, stateChanges,
       failStateRead(value: boolean) { stateReadFails = value; },
       setMessageAccess(id: string, value: { mark: boolean; star: boolean }) { messageAccess.set(id, value); },
       setMessageIdentity(id: string, value: string) { messageIdentities.set(id, value); },
       setRemoteFlags(id: string, value: { is_read: boolean; is_flagged: boolean }) { remoteFlags.set(id, value); },
-      loseStateResponse() { loseStateResponse = true; },
+      loseStateResponse(id?: string) { loseStateResponse = id ?? true; },
       holdState() { holdState = true; },
       releaseState() { if (!releaseState) throw new Error('No email change is waiting.'); const done = releaseState; releaseState = undefined; done(); },
       holdMessage(id: string) { heldReads.add(id); },
       releaseMessage(id: string) { const done = releases.get(id); if (!done) throw new Error('No email read is waiting.'); releases.delete(id); done(); },
       failOlder() { failOlder = true; },
+      receiveReply(id: string) { records.push(threadRecord(id)); },
+      failHistory() { historyFailure = true; },
       recoverHistory() { historyFailure = false; },
       holdConversation() { holdConversation = true; },
       releaseConversation() { if (!releaseConversation) throw new Error('No conversation read is waiting.'); const done = releaseConversation; releaseConversation = undefined; done(); },
@@ -197,6 +224,7 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
           size: new TextEncoder().encode(content(file_id)).length, content_hash: await digest(content(file_id)),
           selection_revision: (filename === 'Revised.txt' ? 'c' : 'b').repeat(64) });
         const value: MailMessageAttachmentsSnapshot = { slug: 'work', record_id: id, incarnation: attachmentIncarnation, warnings: [], truncated: false,
+          ...(attachmentVersions ? { can_save_as_version: true } : {}),
           items: !attachments ? [] : id === 'mail-1' ? [await item(primaryFile, attachmentName, 'text/plain'),
             await item(officeFile, 'Terms.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'),
             { file_id: missingFile, filename: 'Missing.pdf', mime_type: 'application/pdf', size: null, unavailable_reason: 'This linked attachment is no longer retained.' }]
@@ -204,6 +232,46 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
         if (attachmentHold) { attachmentHold = false; await new Promise<void>(done => { attachmentRelease = done; }); }
         if (attachmentFailure) return { error: { code: 'unavailable', message: 'Saved attachments are temporarily unavailable.' } };
         return { result: value };
+      }
+      if (conversationFiles && method === 'collection.mail.conversation.attachments') {
+        const input = raw as MailConversationAttachmentsRequest;
+        conversationFileRequests.push(structuredClone(input));
+        const scope = { thread_id: 'delivery-thread', incarnation: 'work-v1' };
+        if (input.action === 'list') return { result: { action: 'list', scope, incomplete: false, items: [proposal(!!input.before)],
+          ...(!input.before ? { next_before: { received_at: record.received_at, record_id: 'mail-1' } } : {}) } };
+        return { result: { action: 'retain', files: input.selections.map(source => {
+          const item = proposal(source.record_id === 'mail-0');
+          return { ...attachmentSelection(item.version_id, item.filename, item.selection_revision, item.size), mime_type: item.mime_type };
+        }) } };
+      }
+      if (conversationFiles && method === 'data.file.attachments.get' && args?.record_id === proposal(true).version_id) {
+        const item = proposal(true);
+        return { result: { ...attachmentSelection(item.version_id, item.filename, item.selection_revision, item.size), mime_type: item.mime_type } };
+      }
+      if (attachmentVersions && method === 'data.file.attachments.list' && args?.version_destinations === true) {
+        const choice = destination(), query = typeof args.query === 'string' ? args.query.toLowerCase() : '';
+        return { result: { files: choice.filename.toLowerCase().includes(query) ? [choice] : [] } };
+      }
+      if (attachmentVersions && method === 'collection.mail.message.attachment.version') {
+        const input = raw as MailAttachmentVersionRequest;
+        versionRequests.push(structuredClone(input));
+        const error = { error: { code: 'resource_changed', message: 'One of the selected files changed.' } };
+        if (input.source.file_id !== primaryFile || input.source.record_id !== 'mail-1'
+          || input.source.content_hash !== await digest(content(primaryFile))
+          || input.source.expected_incarnation !== attachmentIncarnation
+          || input.destination.record_id !== destinationId) return error;
+        if (input.action === 'review') {
+          if (input.destination.selection_revision !== destinationRevision()) return error;
+          return { result: { action: 'review', destination: destination(), revision: destinationRevision(),
+            attachment: attachmentSelection(primaryFile, attachmentName, input.source.selection_revision, content(primaryFile).length) } };
+        }
+        const request = JSON.stringify(input);
+        if (savedVersion !== request) {
+          if (input.destination.revision !== destinationRevision()) return error;
+          savedVersion = request;
+          if (loseVersionReply) return { error: { code: 'unavailable', message: 'The save reply was interrupted.' } };
+        }
+        return { result: { action: 'save', record_id: destinationId, version_key: 'f'.repeat(64) } };
       }
       if (method === 'data.file.attachments.preview' || method === 'data.file.read') {
         const id = String(args?.record_id); previewReads.push(id);
@@ -218,10 +286,17 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
         const input = structuredClone(args) as unknown as MailMessageStateChange;
         stateChanges.push(input);
         if (input.expected_identity !== (messageIdentities.get(input.record_id) ?? 'a'.repeat(64))) return { error: { code: 'resource_changed', message: 'This mailbox changed.' } };
-        if (triage !== 'writable' || !(input.change.kind === 'read' ? messageAccess.get(input.record_id)?.mark ?? true : messageAccess.get(input.record_id)?.star ?? true)) return { error: { code: 'forbidden', message: 'This mailbox is read-only.' } };
+        const allowed = input.change.kind === 'inbox' ? archive
+          : input.change.kind === 'read' ? messageAccess.get(input.record_id)?.mark ?? true : messageAccess.get(input.record_id)?.star ?? true;
+        if (triage !== 'writable' || !allowed) return { error: { code: 'forbidden', message: 'This mailbox is read-only.' } };
         if (holdState) { holdState = false; await new Promise<void>(done => { releaseState = done; }); }
-        remoteFlags.set(input.record_id, { ...flags(input.record_id), [input.change.kind === 'read' ? 'is_read' : 'is_flagged']: input.change.value });
-        if (loseStateResponse) { loseStateResponse = false; return { error: { code: 'upstream_error', message: 'The response was lost. The change may have been applied.' } }; }
+        const update = input.change.kind === 'inbox' ? { folder: input.change.value ? 'INBOX' : '' }
+          : { [input.change.kind === 'read' ? 'is_read' : 'is_flagged']: input.change.value };
+        remoteFlags.set(input.record_id, { ...flags(input.record_id), ...update });
+        if (loseStateResponse === true || loseStateResponse === input.record_id) {
+          loseStateResponse = false;
+          return { error: { code: 'upstream_error', message: 'The response was lost. The change may have been applied.' } };
+        }
         confirmedFlags.set(input.record_id, { ...flags(input.record_id) });
         const row = records.find(row => row.record_id === input.record_id)!;
         return { result: { slug: input.slug, record_id: input.record_id, state: messageState(input.record_id), record: recordWithFlags(row) } };
@@ -277,6 +352,19 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
         return { result: structuredClone(saved) };
       }
       if (method === 'mail.drafts.get') return { result: structuredClone(seeded.find(draft => draft.draft_id === args?.draft_id) ?? saved) };
+      if (method === 'server.getLLMConfig' && draftModels) return { result: {
+        config: {
+          slot_1: { provider: 'openai', model: 'everyday', speed: 'fast', has_key: true },
+          slot_2: { provider: 'openai-compatible', model: 'deliberate', speed: 'thinking', has_key: true },
+        },
+        ...(draftModels === 'available' ? { supports: { mail_compose_model_slots: true } } : {}),
+      } };
+      if (method === 'mail.compose.draft' && draftModels === 'available') {
+        const request = structuredClone(args) as typeof modelDrafts[number];
+        modelDrafts.push(request);
+        if (fail) { fail = false; return { result: { success: false } }; }
+        return { result: { success: true, output: { render: [{ type: 'text', data: 'Draft from ' + request.model_slot }] } } };
+      }
       if (method === 'data.mirror.search' && args?.kind === 'files') return { result: { results: [
         { entity_id: 'file:file:' + '1'.repeat(32), label: 'Scope notes.txt' },
       ] } };
@@ -297,8 +385,9 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       }
       return undefined;
     } });
-  }, { sending, thread, historyFails, messageCount, group, forwarding, triage: opts.triage, attachments, inbox: opts.inbox,
-    draftDiscovery: opts.draftDiscovery });
+  }, { sending, thread, historyFails, messageCount, group, forwarding, triage: opts.triage, attachments,
+    attachmentVersions: opts.attachmentVersions, conversationFiles: opts.conversationFiles, inbox: opts.inbox, archive: opts.archive,
+    draftDiscovery: opts.draftDiscovery, draftModels: opts.draftModels });
   await page.goto(`${HARNESS_URL}?connection=source-answer&recipes=installed${opts.durableProfile ? '&server_profiles=multiple' : ''}`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/mail'));
@@ -309,6 +398,246 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
   await page.locator('[data-collection-record="mail-1"]').click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Can you confirm the delivery date?');
 };
+
+const openThreadMessages = async (page: Page) => {
+  const picker = page.getByRole('button', { name: /^Messages \(\d+\)$/u });
+  if (await picker.count() && await picker.getAttribute('aria-expanded') !== 'true') await picker.click();
+  return page.getByRole('navigation', { name: 'Messages in this conversation', exact: true });
+};
+
+test.describe('available times in replies', () => {
+  test.use({ timezoneId: 'America/Los_Angeles', locale: 'en-US' });
+
+  const installAvailability = (page: Page, options: { holdFirst?: boolean; free?: boolean } = {}) => page.evaluate(({ holdFirst, free }) => {
+    const original = window.__connectionsFixture!;
+    const reads: CalendarOverlapRequest[] = [];
+    let release: (() => void) | undefined;
+    Object.assign(window, { __replyAvailability: { reads, release: () => release?.() } });
+    window.__connectionsFixture = async (method, raw) => {
+      if (method !== 'collection.calendar.event.availability') return original(method, raw);
+      const request = raw as CalendarOverlapRequest;
+      reads.push(request);
+      if (holdFirst && reads.length === 1) await new Promise<void>(resolve => { release = resolve; });
+      const minute = 60_000;
+      // The first hour is busy and the half hour after the first opening is booked.
+      const result: CalendarAvailabilityResult = {
+        ...request,
+        checked_at: Date.now(),
+        busy: free ? [] : [
+          { start_at: request.start_at, end_at: request.start_at + 60 * minute },
+          { start_at: request.start_at + 90 * minute, end_at: request.start_at + 120 * minute },
+        ],
+        sources: [
+          { slug: 'local', name: 'Recued Calendar', status: 'local', last_synced_at: null },
+          { slug: 'work', name: 'Work calendar', status: 'stale', last_synced_at: null },
+          { slug: 'other', name: 'Other calendar', status: 'unavailable', last_synced_at: null },
+        ],
+        truncated: false,
+        ...(request.include_bookings ? { bookings: { status: 'checked', truncated: false } } : {}),
+      };
+      return { result };
+    };
+  }, options);
+  const picker = (page: Page) => page.getByRole('dialog', { name: 'Insert available times', exact: true });
+  const chooseDate = async (page: Page, date: string) => {
+    await picker(page).getByLabel('From date').fill(date);
+    await picker(page).getByLabel('Through date').fill(date);
+  };
+
+  test('inserts available times at the caret and saves the original reply target', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 620 });
+    await boot(page, { thread: true });
+    await installAvailability(page);
+    await page.getByRole('button', { name: 'Reply', exact: true }).click();
+    const body = field(page, 'body');
+    const before = 'Hi Sam,\n', after = '\nThank you,\nTaylor';
+    await body.fill(before + after);
+    await body.evaluate((area, caret) => (area as HTMLTextAreaElement).setSelectionRange(caret, caret), before.length);
+    await dialog(page).getByRole('button', { name: 'Insert available times…', exact: true }).press('Enter');
+    const modal = picker(page);
+    await expect(modal.getByLabel('Duration (minutes)')).toBeFocused();
+    await chooseDate(page, '2032-06-08');
+    await modal.getByRole('button', { name: 'Find times', exact: true }).click();
+    const warnings = modal.getByRole('list', { name: 'Calendar source warnings' });
+    await expect(warnings).toContainText('Work calendar: sync is incomplete or out of date');
+    await expect(warnings).toContainText('Other calendar: could not be checked');
+    const slots = modal.getByRole('group', { name: 'Suggested times' }).getByRole('checkbox');
+    await expect(slots).toHaveCount(3);
+    await expect(slots.nth(0)).toHaveAccessibleName(/10:00.*10:30/);
+    await expect(slots.nth(1)).toHaveAccessibleName(/11:00.*11:30/);
+    await slots.nth(0).check();
+    await slots.nth(1).check();
+    const insert = modal.getByRole('button', { name: 'Insert 2 times', exact: true });
+    await expect(insert).toBeInViewport();
+    await expect(modal.getByRole('button', { name: 'Cancel', exact: true })).toBeInViewport();
+    await insert.click();
+    await expect(modal).toHaveCount(0);
+    await expect(body).toBeFocused();
+    const draft = await body.inputValue();
+    expect(draft.startsWith(before + 'Times in America/Los_Angeles\n')).toBe(true);
+    expect(draft.endsWith(after)).toBe(true);
+    const choices = draft.split('\n').filter(line => line.startsWith('- '));
+    expect(choices).toHaveLength(2);
+    expect(choices[0]).toMatch(/10:00.*10:30/);
+    expect(choices[1]).toMatch(/11:00.*11:30/);
+    expect(await body.evaluate(area => (area as HTMLTextAreaElement).selectionEnd)).toBe(draft.length - after.length);
+    const calendar = await page.evaluate(() => (window as Window & { __replyAvailability?: { reads: CalendarOverlapRequest[] } }).__replyAvailability?.reads);
+    expect(calendar).toEqual([{ start_at: Date.parse('2032-06-08T09:00:00-07:00'), end_at: Date.parse('2032-06-08T17:00:00-07:00'),
+      is_all_day: false, timezone: 'America/Los_Angeles', include_bookings: true }]);
+    await dialog(page).getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(dialog(page).locator('[data-mail-draft-status]')).toHaveText('Draft saved.');
+    const saved = await page.evaluate(() => window.__mailCompose.saved()?.content);
+    expect(saved).toMatchObject({ sender_mail_instance: 'work', in_reply_to: '<request@example.test>',
+      references: ['<root@example.test>', '<request@example.test>'], body: draft });
+    expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
+  });
+
+  test('ignores late available times after changing dates and leaves the reply open on Escape', async ({ page }) => {
+    await boot(page);
+    await installAvailability(page, { holdFirst: true });
+    await page.getByRole('button', { name: 'Reply', exact: true }).click();
+    const body = field(page, 'body');
+    await body.fill('Checking my calendar.');
+    const opener = dialog(page).getByRole('button', { name: 'Insert available times…', exact: true });
+    await opener.press('Enter');
+    const modal = picker(page);
+    const find = modal.getByRole('button', { name: 'Find times', exact: true });
+    const group = modal.getByRole('group', { name: 'Suggested times' });
+    await chooseDate(page, '2032-06-08');
+    await find.click();
+    await expect(modal.getByRole('status')).toHaveText('Checking saved calendars…');
+    await chooseDate(page, '2032-06-09');
+    await find.click();
+    await expect(group.getByRole('checkbox').first()).toHaveAccessibleName(/Jun 9/);
+    await page.evaluate(async () => {
+      (window as Window & { __replyAvailability?: { release(): void } }).__replyAvailability?.release();
+      await new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+    });
+    await expect(group.getByRole('checkbox').first()).toHaveAccessibleName(/Jun 9/);
+    await modal.getByRole('checkbox', { name: /Jun 9/ }).first().press('Escape');
+    await expect(modal).toHaveCount(0);
+    await expect(opener).toBeFocused();
+    await expect(body).toHaveValue('Checking my calendar.');
+  });
+
+  test('includes both offsets when an available time spans a clock change', async ({ page }) => {
+    await boot(page);
+    await installAvailability(page, { free: true });
+    await page.getByRole('button', { name: 'Reply', exact: true }).click();
+    await dialog(page).getByRole('button', { name: 'Insert available times…', exact: true }).click();
+    const modal = picker(page);
+    await chooseDate(page, '2032-11-07');
+    await modal.getByLabel('Duration (minutes)').fill('60');
+    await modal.getByText('Working hours', { exact: true }).click();
+    await modal.getByLabel('Working day starts').fill('01:30');
+    await modal.getByLabel('Working day ends').fill('03:00');
+    await modal.getByLabel('Weekdays only').uncheck();
+    await modal.getByRole('button', { name: 'Find times', exact: true }).click();
+    const slot = modal.getByRole('group', { name: 'Suggested times' }).getByRole('checkbox').first();
+    const offsets = /1:30.*GMT.?7.*1:30.*GMT.?8/;
+    await expect(slot).toHaveAccessibleName(offsets);
+    await slot.check();
+    await modal.getByRole('button', { name: 'Insert 1 time', exact: true }).click();
+    await expect(field(page, 'body')).toHaveValue(/Times in America\/Los_Angeles\n- .*1:30.*GMT.?7.*1:30.*GMT.?8/);
+  });
+});
+
+for (const mode of ['Reply', 'Forward'] as const) {
+  test(`${mode} attaches the earlier proposal from the conversation and keeps its version in a saved draft`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 720 });
+    await boot(page, { thread: true, conversationFiles: true, group: true });
+    if (mode === 'Forward') await openMailActions(page);
+    await page.getByRole('button', { name: mode, exact: true }).click();
+    const composer = page.getByRole('dialog', { name: mode, exact: true });
+    if (mode === 'Forward') {
+      await composer.locator('[data-form-array-add="to"]').click();
+      await composer.locator('[data-form-array-item="to"]').fill('reviewer@example.test');
+    }
+    await field(page, 'body').fill('The earlier proposal is attached.');
+    const attachButton = composer.getByRole('button', { name: 'Attach a file', exact: true });
+    const chooser = page.getByRole('dialog', { name: 'Attach files', exact: true });
+    await attachButton.click();
+    await chooser.getByRole('combobox', { name: 'File source' }).selectOption({ label: 'This conversation' });
+    const first = chooser.getByRole('checkbox', { name: /proposal\.pdf.*first@example\.test/ });
+    const later = chooser.getByRole('checkbox', { name: /proposal\.pdf.*lead@example\.test/ });
+    await expect(later).toBeVisible();
+    await chooser.getByRole('button', { name: 'Load earlier attachments' }).click();
+    await expect(first).toBeVisible();
+    await expect(chooser.locator('label').filter({ hasText: 'first@example.test' })).toContainText('2023');
+    await first.check();
+    await expect(later).not.toBeChecked();
+    await chooser.getByRole('button', { name: 'Attach', exact: true }).click();
+    await expect(chooser).toHaveCount(0);
+    await expect(composer).toContainText('proposal.pdf');
+    await expect(attachButton).toBeFocused();
+    const requests = await page.evaluate(() => window.__mailAttachments.conversationFileRequests);
+    expect(requests.at(-1)).toEqual({ action: 'retain', anchor: { slug: 'work', record_id: 'mail-1',
+      conversation: { incarnation: 'work-v1', thread_id: 'delivery-thread' } }, selections: [
+      { record_id: 'mail-0', file_id: 'file:' + '4'.repeat(32), content_hash: 'c'.repeat(64), selection_revision: 'a'.repeat(64) },
+    ] });
+    const exact = 'file:' + '6'.repeat(32);
+    await composer.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(page.locator('[data-mail-draft-status]')).toContainText('Draft saved.');
+    const saved = await page.evaluate(() => window.__mailCompose.saved()?.content);
+    expect(saved?.attachments).toEqual([exact]);
+    expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
+    await page.evaluate(() => window.__app.setHash('#mail'));
+    await page.getByRole('button', { name: saved!.subject, exact: true }).click();
+    await expect(dialog(page)).toContainText('proposal.pdf');
+    await dialog(page).getByRole('button', { name: 'Send', exact: true }).click();
+    if (mode === 'Reply') {
+      await expect(dialog(page).getByRole('region', { name: 'New replies in this conversation' })).toContainText('The revised date is Friday.');
+      expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
+      await dialog(page).getByRole('button', { name: 'Send this draft', exact: true }).click();
+    }
+    await expect.poll(() => page.evaluate(() => window.__mailCompose.executions.at(-1))).toMatchObject({
+      recipe_id: 'send-composed-mail', config: { attachments: [exact] },
+    });
+  });
+}
+
+test('reviews new replies again before queuing an edited reply to the original email', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 720 });
+  await boot(page, { thread: true });
+  await page.getByRole('button', { name: 'Reply', exact: true }).click();
+  const composer = dialog(page);
+  const review = composer.getByRole('region', { name: 'New replies in this conversation' });
+  const confirm = composer.getByRole('button', { name: 'Send this draft', exact: true });
+  await field(page, 'body').fill('I can deliver on Thursday.');
+  await composer.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(review).toBeFocused();
+  await expect(review.getByRole('listitem')).toHaveCount(1);
+  await expect(review).toContainText('lead@example.test');
+  await expect(review).toContainText('The revised date is Friday.');
+  await expect(review.locator('time')).toHaveAttribute('datetime', '2023-11-14T22:13:20.003Z');
+  await expect(field(page, 'body')).toHaveValue('I can deliver on Thursday.');
+  expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
+
+  await page.evaluate(() => {
+    window.__mailCompose.receiveReply('mail-4');
+    window.__mailCompose.failHistory();
+  });
+  await confirm.click();
+  await expect(composer.getByRole('alert')).toContainText('Conversation history is temporarily unavailable.');
+  expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
+  await page.evaluate(() => window.__mailCompose.recoverHistory());
+  await confirm.click();
+  await expect(review).toBeFocused();
+  await expect(review.getByRole('listitem')).toHaveCount(2);
+  await expect(review).toContainText('Update from message 4.');
+  await expect(field(page, 'body')).toHaveValue('I can deliver on Thursday.');
+  expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
+
+  await field(page, 'body').fill('Friday works. Thanks for the update.');
+  await confirm.click();
+  await expect(composer).toHaveCount(0);
+  await expect(page.getByRole('article', { name: 'Email message' })).toContainText('waiting for approval');
+  const sent = await page.evaluate(() => window.__mailCompose.executions);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ recipe_id: 'send-composed-mail', config: {
+    sender_mail_instance: 'work', in_reply_to: '<request@example.test>', body: 'Friday works. Thanks for the update.',
+  } });
+});
 
 test('mailbox Drafts and the exact email open the same saved replies', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -359,15 +688,25 @@ test('mailbox Drafts and the exact email open the same saved replies', async ({ 
 test.describe('Bulk inbox triage', () => {
   const selection = (page: Page) => page.getByRole('region', { name: 'Email selection', exact: true });
   const results = (page: Page) => page.getByRole('region', { name: 'Email batch results', exact: true });
+  const select = (page: Page) => page.getByRole('button', { name: 'Select', exact: true });
   const choose = async (page: Page, ids: string[]) => {
+    await select(page).click();
     for (const id of ids) await page.locator(`[data-mail-bulk-id="${id}"]`).check();
     await expect(selection(page).getByRole('button', { name: 'Mark read', exact: true })).toBeEnabled();
   };
 
   test('Select shown marks only the displayed unread page and keeps results after those rows leave the filter', async ({ page }, testInfo) => {
     await page.setViewportSize({ width: 390, height: 844 }); await boot(page, { inbox: true, triage: 'writable' });
-    await page.getByLabel('Message status', { exact: true }).selectOption('unread');
+    await expect(page.locator('[data-mail-bulk-id]')).toHaveCount(0);
+    await mailFilters(page).click();
+    const statusFilter = page.getByLabel('Message status', { exact: true });
+    await statusFilter.selectOption('unread');
     await expect(page.locator('[data-mail-inbox-status]')).toContainText('30 saved messages');
+    await statusFilter.press('Escape');
+    await expect(mailFilters(page)).toBeFocused();
+    await expect(mailFilters(page)).toHaveAttribute('aria-expanded', 'false');
+    await select(page).press('Enter');
+    await expect(select(page)).toHaveAttribute('aria-pressed', 'true');
     await selection(page).getByRole('button', { name: 'Select shown', exact: true }).click();
     await expect(selection(page).getByRole('button', { name: 'Mark read', exact: true })).toBeEnabled();
     await page.screenshot({ path: testInfo.outputPath('bulk-triage-phone.png'), animations: 'disabled' });
@@ -378,6 +717,8 @@ test.describe('Bulk inbox triage', () => {
     await expect(page.locator('[data-collection-record]')).toHaveCount(0);
     expect(await page.evaluate(() => window.__mailCompose.stateChanges.map(input => input.record_id))).toEqual(chosen);
     expect(await page.evaluate(() => window.__mailCompose.stateChanges.every(input => input.change.kind === 'read' && input.change.value === true))).toBe(true);
+    await results(page).getByRole('button', { name: 'Back to inbox', exact: true }).click();
+    await expect(page.getByLabel('Message status', { exact: true })).toHaveValue('unread');
     await page.getByRole('button', { name: 'Refresh messages', exact: true }).click();
     await expect(page.locator('[data-mail-inbox-status]')).toContainText('14 saved messages');
     await expect(page.locator('[data-mail-bulk-id]:checked')).toHaveCount(0);
@@ -391,7 +732,7 @@ test.describe('Bulk inbox triage', () => {
       if (action === 'Mark read') await page.screenshot({ path: testInfo.outputPath('bulk-triage-desktop.png'), animations: 'disabled' });
       await selection(page).getByRole('button', { name: action, exact: true }).click();
       await expect(results(page).getByRole('status')).toHaveText('2 confirmed · 0 failed · 0 unconfirmed');
-      await results(page).getByRole('button', { name: 'Start another selection' }).click();
+      await results(page).getByRole('button', { name: 'Back to inbox', exact: true }).click();
     }
     expect(await page.evaluate(() => window.__mailCompose.stateChanges.map(input => ({ id: input.record_id, ...input.change })))).toEqual([
       ...ids.map(id => ({ id, kind: 'read', value: true })), ...ids.map(id => ({ id, kind: 'read', value: false })),
@@ -410,7 +751,79 @@ test.describe('Bulk inbox triage', () => {
     await expect(results(page).getByRole('status')).toHaveText('2 confirmed · 0 failed · 0 unconfirmed');
     expect(await page.evaluate(() => window.__mailCompose.stateChanges.map(input => input.record_id))).toEqual(['mail-65', 'mail-64']);
     await expect(results(page)).toBeFocused();
+    await results(page).getByRole('button', { name: 'Back to inbox', exact: true }).click();
+    await expect(page.locator('[data-collection-record="mail-65"]')).toBeVisible();
     await expect(page.locator('[data-collection-record="mail-65"]')).toContainText('Starred');
+  });
+
+  test('puts both exceptions and their actions in reach, then returns to the same unread inbox', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 620 });
+    await boot(page, { inbox: true, triage: 'writable' });
+    await mailFilters(page).click();
+    const statusFilter = page.getByLabel('Message status', { exact: true });
+    await statusFilter.selectOption('unread');
+    await select(page).click();
+    await selection(page).getByRole('button', { name: 'Select shown', exact: true }).click();
+    const mark = selection(page).getByRole('button', { name: 'Mark read', exact: true });
+    await expect(mark).toBeEnabled();
+    const selected = await page.locator('[data-mail-bulk-id]:checked').evaluateAll(nodes => nodes.map(
+      node => node.getAttribute('data-mail-bulk-id')!,
+    ));
+    expect(selected).toHaveLength(30);
+    const failed = selected.at(-2)!;
+    const unconfirmed = selected.at(-1)!;
+    const inboxAddress = new URL(page.url()).hash;
+    await page.evaluate(({ failed, unconfirmed }) => {
+      window.__mailCompose.setMessageAccess(failed, { mark: false, star: true });
+      window.__mailCompose.loseStateResponse(unconfirmed);
+    }, { failed, unconfirmed });
+    await mark.click();
+
+    const batch = results(page);
+    await expect(batch.getByRole('status')).toHaveText('28 confirmed · 1 failed · 1 unconfirmed');
+    await expect(batch).toBeFocused();
+    await expect(statusFilter).toBeHidden();
+    await expect(page.getByRole('button', { name: 'Load more messages', exact: true })).toBeHidden();
+    const failedGroup = batch.getByRole('region', { name: 'Failed emails', exact: true });
+    const unconfirmedGroup = batch.getByRole('region', { name: 'Unconfirmed emails', exact: true });
+    const retry = failedGroup.getByRole('button', { name: 'Retry failed', exact: true });
+    const check = unconfirmedGroup.getByRole('button', { name: 'Check unconfirmed', exact: true });
+    await expect(failedGroup.getByRole('listitem')).toContainText(`Inbox message ${failed.slice(5)}`);
+    await expect(unconfirmedGroup.getByRole('listitem')).toContainText(`Inbox message ${unconfirmed.slice(5)}`);
+    await expect(unconfirmedGroup.getByRole('listitem')).toContainText('The response was lost.');
+    await expect(failedGroup.getByRole('listitem')).toBeInViewport({ ratio: 0.98 });
+    await expect(unconfirmedGroup.getByRole('listitem')).toBeInViewport({ ratio: 0.98 });
+    await expect(retry).toBeInViewport({ ratio: 0.98 });
+    await expect(check).toBeInViewport({ ratio: 0.98 });
+
+    const confirmed = batch.getByRole('button', { name: /^Confirmed emails/ });
+    await expect(confirmed).toHaveAttribute('aria-expanded', 'false');
+    await expect(batch.getByRole('listitem')).toHaveCount(2);
+    await confirmed.press('Enter');
+    await expect(confirmed).toHaveAttribute('aria-expanded', 'true');
+    await expect(confirmed).toBeFocused();
+    await expect(batch.getByRole('listitem')).toHaveCount(30);
+
+    const writes = () => page.evaluate(() => window.__mailCompose.stateChanges.map(input => input.record_id));
+    expect(await writes()).toEqual(selected.filter(id => id !== failed));
+    await check.click();
+    await expect(batch.getByRole('status')).toHaveText('29 confirmed · 1 failed · 0 unconfirmed');
+    await expect(unconfirmedGroup).toHaveCount(0);
+    await expect(confirmed).toHaveAttribute('aria-expanded', 'true');
+    expect(await writes()).toEqual(selected.filter(id => id !== failed));
+    await page.evaluate(id => window.__mailCompose.setMessageAccess(id, { mark: true, star: true }), failed);
+    await retry.click();
+    await expect(batch.getByRole('status')).toHaveText('30 confirmed · 0 failed · 0 unconfirmed');
+    expect(await writes()).toEqual([...selected.filter(id => id !== failed), failed]);
+
+    const inboxReads = await page.evaluate(() => window.__mailInbox.requests.length);
+    await batch.getByRole('button', { name: 'Back to inbox', exact: true }).press('Enter');
+    await expect(batch).toHaveCount(0);
+    await expect(page.locator('[data-mail-inbox-status]')).toBeFocused();
+    await expect(statusFilter).toHaveValue('unread');
+    await expect(page.locator('[data-collection-record]')).toHaveCount(0);
+    expect(new URL(page.url()).hash).toBe(inboxAddress);
+    expect(await page.evaluate(() => window.__mailInbox.requests.length)).toBe(inboxReads);
   });
 
   test('rechecks withdrawn permission and retries only the failed email', async ({ page }) => {
@@ -450,7 +863,7 @@ test.describe('Bulk inbox triage', () => {
     await results(page).getByRole('button', { name: 'Retry failed' }).click();
     await expect(results(page).getByRole('status')).toHaveText('0 confirmed · 1 failed · 0 unconfirmed');
     expect(await page.evaluate(() => window.__mailCompose.stateChanges.length)).toBe(0);
-    await results(page).getByRole('button', { name: 'Start another selection' }).click();
+    await results(page).getByRole('button', { name: 'Back to inbox', exact: true }).click();
     await choose(page, ['mail-65']); await selection(page).getByRole('button', { name: 'Mark read', exact: true }).click();
     await expect(results(page).getByRole('status')).toHaveText('1 confirmed · 0 failed · 0 unconfirmed');
     expect(await page.evaluate(() => window.__mailCompose.stateChanges[0]?.expected_identity)).toBe('b'.repeat(64));
@@ -459,17 +872,20 @@ test.describe('Bulk inbox triage', () => {
   test('retires a late readiness check when the mailbox changes', async ({ page }) => {
     await boot(page, { inbox: true, triage: 'writable' });
     await page.evaluate(() => window.__mailCompose.holdMessage('mail-65'));
+    await select(page).click();
     await page.locator('[data-mail-bulk-id="mail-65"]').check();
     await expect(selection(page).getByRole('status')).toContainText('1 checking');
     await page.locator('[data-collection-slug="other"]').click();
     await page.evaluate(() => window.__mailCompose.releaseMessage('mail-65'));
-    await expect(selection(page).getByRole('status')).toHaveText('Tidy mail together');
+    await expect(select(page)).toHaveAttribute('aria-pressed', 'false');
+    await expect(selection(page)).toHaveCount(0);
     await expect(page.locator('[data-mail-bulk-id]:checked')).toHaveCount(0);
     expect(await page.evaluate(() => window.__mailCompose.stateChanges.length)).toBe(0);
   });
 
   test('explains read-only email access and disables unsupported actions', async ({ page }) => {
     await boot(page, { inbox: true, triage: 'read_only' });
+    await select(page).click();
     await page.locator('[data-mail-bulk-id="mail-65"]').check();
     await expect(selection(page).getByRole('status')).toContainText('1 unavailable');
     for (const action of ['Mark read', 'Mark unread', 'Star', 'Remove stars']) await expect(selection(page).getByRole('button', { name: action, exact: true })).toBeDisabled();
@@ -535,9 +951,9 @@ test.describe('Find in the Mail reader', () => {
     await expect(query(page)).toBeFocused(); expect(await query(page).evaluate((element: HTMLInputElement) => [element.selectionStart, element.selectionEnd, element.selectionDirection])).toEqual([1, 4, 'backward']);
     await expect(status(page)).toHaveText('2 of 3 matches.'); await refreshBody(page, 'needle refreshed');
     await expect(query(page)).toHaveValue('needle'); await expect(status(page)).toHaveText('1 of 1 matches.');
-    const index = page.getByRole('navigation', { name: 'Messages in this conversation', exact: true });
     await page.evaluate(() => window.__mailCompose.holdMessage('mail-3'));
-    await index.locator('[data-mail-record="mail-3"]').click(); await index.locator('[data-mail-record="mail-2"]').click();
+    await (await openThreadMessages(page)).locator('[data-mail-record="mail-3"]').click();
+    await (await openThreadMessages(page)).locator('[data-mail-record="mail-2"]').click();
     await expect(text(page)).toContainText('I have reviewed the scope'); await expect(finder(page)).toHaveCount(0);
     await email(page).getByRole('button', { name: 'Find in email', exact: true }).click(); await expect(query(page)).toHaveValue('');
     await query(page).fill('proposed date'); await expect(status(page)).toHaveText('1 of 1 matches.');
@@ -590,6 +1006,7 @@ test('opens and downloads retained attachments from the email and explains missi
   const panel = page.getByRole('region', { name: 'Email attachments', exact: true });
   await expect(panel).toContainText('Invoice.txt');
   await expect(panel).toContainText('no longer retained');
+  await expect(panel.getByRole('button', { name: 'Save as new version', exact: true })).toHaveCount(0);
   const invoice = panel.locator('li').filter({ hasText: 'Invoice.txt' });
   await invoice.getByRole('button', { name: 'Open', exact: true }).click();
   const viewer = page.getByRole('dialog', { name: 'File preview', exact: true });
@@ -627,22 +1044,67 @@ test('keeps email and a reply draft usable while attachment metadata loads or fa
   expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
 });
 
+test('reviews an email attachment as a library version, requires a fresh review after a change, and safely checks a lost reply', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 650 });
+  await boot(page, { attachments: true, attachmentVersions: true });
+  const panel = page.getByRole('region', { name: 'Email attachments', exact: true });
+  const trigger = panel.locator('li').filter({ hasText: 'Invoice.txt' })
+    .getByRole('button', { name: 'Save as new version', exact: true });
+  await expect(panel.locator('li').filter({ hasText: 'Missing.pdf' })
+    .getByRole('button', { name: 'Save as new version', exact: true })).toHaveCount(0);
+  const review = page.getByRole('dialog', { name: 'Review new version', exact: true });
+  const requestReview = async (filename: string) => {
+    await trigger.press('Enter');
+    const picker = page.getByRole('dialog', { name: 'Choose a library file', exact: true });
+    await picker.getByRole('searchbox', { name: 'Search file names' }).fill('Agreement');
+    await picker.getByRole('radio', { name: new RegExp(filename) }).check();
+    await picker.getByRole('button', { name: 'Use this file', exact: true }).click();
+    await expect(review).toContainText(filename);
+    await expect(review).toContainText('Invoice.txt');
+    await expect(review.getByRole('button', { name: 'Save new version', exact: true })).toBeInViewport();
+  };
+  await requestReview('Agreement.txt');
+  expect(await page.evaluate(() => window.__mailAttachments.versionRequests.map(args => args.action))).toEqual(['review']);
+  await page.evaluate(() => window.__mailAttachments.renameDestination());
+  const save = review.getByRole('button', { name: 'Save new version', exact: true });
+  await save.click();
+  await expect(review.getByRole('alert')).toContainText('choose the current files again');
+  await expect(save).toHaveAttribute('aria-disabled', 'true');
+  await review.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(trigger).toBeFocused();
+
+  await requestReview('Agreement renamed.txt');
+  await page.evaluate(() => window.__mailAttachments.loseVersionReply());
+  await save.click();
+  await expect(review.getByRole('alert')).toContainText('The save reply was interrupted.');
+  await review.getByRole('button', { name: 'Try again', exact: true }).click();
+  await expect(review).toHaveCount(0);
+  await expect(panel.getByText('New version saved.')).toBeVisible();
+  await expect(panel.getByRole('link', { name: 'Open file', exact: true }))
+    .toHaveAttribute('href', /#data\/files\/record\/received\/file%3A5{32}$/);
+  const requests = await page.evaluate(() => window.__mailAttachments.versionRequests);
+  expect(requests.map(args => args.action)).toEqual(['review', 'save', 'review', 'save', 'save']);
+  expect(requests[4]).toEqual(requests[3]);
+  expect(await page.evaluate(() => [
+    window.__app.rpcCallCount('upload.create'), window.__app.rpcCallCount('data.file.read'),
+  ])).toEqual([0, 0]);
+});
+
 test('retires attachment lists and pending opens after selecting another message', async ({ page }) => {
   await boot(page, { attachments: true, thread: true });
   const panel = page.getByRole('region', { name: 'Email attachments', exact: true });
-  const index = page.getByRole('navigation', { name: 'Messages in this conversation' });
   await expect(panel).toContainText('Invoice.txt');
   await page.evaluate(() => window.__mailAttachments.holdNext());
   await panel.getByRole('button', { name: 'Refresh attachments', exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__mailAttachments.pending())).toBe(true);
-  await index.locator('[data-mail-record="mail-2"]').click();
+  await (await openThreadMessages(page)).locator('[data-mail-record="mail-2"]').click();
   await expect(panel).toContainText('Later.txt');
   await page.evaluate(() => window.__mailAttachments.release());
   await expect(panel).not.toContainText('Invoice.txt');
   await page.evaluate(() => window.__mailAttachments.holdNext());
   await panel.locator('li').filter({ hasText: 'Later.txt' }).getByRole('button', { name: 'Open', exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__mailAttachments.pending())).toBe(true);
-  await index.locator('[data-mail-record="mail-1"]').click();
+  await (await openThreadMessages(page)).locator('[data-mail-record="mail-1"]').click();
   await expect(panel).toContainText('Invoice.txt');
   await page.evaluate(() => window.__mailAttachments.release());
   await expect(page.getByRole('dialog', { name: 'File preview', exact: true })).toHaveCount(0);
@@ -826,7 +1288,7 @@ test('Forward quotes fresh original text, keeps recipients empty and carries rev
 test('Forward uses the selected sent email and lets the owner explicitly choose another sender', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await boot(page, { thread: true });
-  await page.getByRole('navigation', { name: 'Messages in this conversation' }).locator('[data-mail-record="mail-2"]').click();
+  await (await openThreadMessages(page)).locator('[data-mail-record="mail-2"]').click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('sent a proposed date');
   await expect(page.getByRole('button', { name: 'Reply', exact: true })).toHaveCount(0);
   await openMailActions(page); await page.getByRole('button', { name: 'Forward', exact: true }).click();
@@ -954,8 +1416,44 @@ test('Mail action glyphs keep their names and native clicks on SVG paths reach t
   expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
 });
 
+test('chooses a model for drafting and revising this reply and starts the next draft on Automatic', async ({ page }) => {
+  await boot(page, { draftModels: 'available' });
+  await page.getByRole('button', { name: 'Reply', exact: true }).click();
+  const model = dialog(page).getByRole('combobox', { name: 'Model', exact: true });
+  await openMailAi(dialog(page));
+  await expect(model).toHaveValue('');
+  await model.selectOption({ label: 'Thinking · openai-compatible' });
+  await brief(page).fill('Say I will review the scope.');
+  await dialog(page).getByRole('button', { name: 'Draft with AI', exact: true }).click();
+  await expect(field(page, 'body')).toHaveValue('Draft from slot_2');
+  await expect(model).toHaveValue('slot_2');
+
+  await page.evaluate(() => window.__mailCompose.failAI());
+  await openMailAi(dialog(page));
+  const revise = dialog(page).getByRole('button', { name: 'Revise with AI', exact: true });
+  await revise.click();
+  await expect(dialog(page).getByRole('alert')).toContainText('Choose another model or Automatic');
+  await expect(field(page, 'body')).toHaveValue('Draft from slot_2');
+  await expect(model).toHaveValue('slot_2');
+  await model.selectOption({ label: 'Fast · openai' });
+  await revise.click();
+  await expect(field(page, 'body')).toHaveValue('Draft from slot_1');
+  expect(await page.evaluate(() => window.__mailCompose.modelDrafts.map(call => call.model_slot))).toEqual(['slot_2', 'slot_2', 'slot_1']);
+  expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
+
+  await dialog(page).getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: 'Discard draft', exact: true }).click();
+  await page.getByRole('button', { name: 'Reply', exact: true }).click();
+  await openMailAi(dialog(page));
+  await expect(model).toHaveValue('');
+  await brief(page).fill('Say I will review the scope.');
+  await dialog(page).getByRole('button', { name: 'Draft with AI', exact: true }).click();
+  await expect(field(page, 'body')).toHaveValue('I will review the revised scope before confirming a delivery date.');
+  expect(await page.evaluate(() => window.__mailCompose.executions.map(call => call.recipe_id))).toEqual(['draft-composed-mail']);
+});
+
 test('drafts and refines a reply, preserves its mailbox and RFC headers in storage and approval, then returns to the email', async ({ page }) => {
-  await boot(page);
+  await boot(page, { draftModels: 'legacy' });
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await expect(dialog(page)).toBeVisible();
   await expect(field(page, 'body')).toBeFocused();
@@ -989,6 +1487,7 @@ test('drafts and refines a reply, preserves its mailbox and RFC headers in stora
   await copies.locator('[data-form-array-item="bcc"]').fill('private@example.test');
   await copies.locator('summary').click();
   await openMailAi(dialog(page)); await brief(page).fill('Say I will review the scope before confirming the date.');
+  await expect(dialog(page).getByRole('combobox', { name: 'Model', exact: true })).toHaveCount(0);
   await draftWithAi.click();
   await expect(field(page, 'body')).toHaveValue('I will review the revised scope before confirming a delivery date.');
   expect(await page.evaluate(() => window.__mailCompose.executions.map(call => call.recipe_id))).toEqual(['draft-composed-mail']);
@@ -1180,15 +1679,14 @@ test('browses received and sent conversation messages on desktop and replies to 
   await page.setViewportSize({ width: 1280, height: 900 });
   await boot(page, { thread: true });
   const conversation = page.getByRole('region', { name: 'Email conversation', exact: true });
-  const index = page.getByRole('navigation', { name: 'Messages in this conversation' });
   await expect(conversation).toContainText('3 loaded messages');
   expect(await page.evaluate(() => window.__mailCompose.reads.map(read => read.record_id))).toEqual(['mail-1']);
-  await index.locator('[data-mail-record="mail-2"]').click();
+  await (await openThreadMessages(page)).locator('[data-mail-record="mail-2"]').click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('sent a proposed date');
   await expect(page.getByRole('button', { name: 'Reply', exact: true })).toHaveCount(0);
   await openMailActions(page);
   await expect(page.getByRole('link', { name: 'Follow this work' })).toHaveAttribute('href', /mail-2/);
-  await index.locator('[data-mail-record="mail-3"]').click();
+  await (await openThreadMessages(page)).locator('[data-mail-record="mail-3"]').click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('revised date is Friday');
   await openMailActions(page);
   await expect(page.getByRole('link', { name: 'Follow this work' })).toHaveAttribute('href', /mail-3/);
@@ -1203,6 +1701,47 @@ test('browses received and sent conversation messages on desktop and replies to 
     sender_mail_instance: 'work', in_reply_to: '<mail-3@example.test>', references: ['<request@example.test>', '<mail-3@example.test>'],
   });
   expect(await page.evaluate(() => window.__mailCompose.reads.at(-1)?.conversation)).toEqual({ thread_id: 'delivery-thread', incarnation: 'work-v1' });
+});
+
+test('keeps the selected email in view when desktop actions open and the reader stacks on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await boot(page, { thread: true, messageCount: 6, group: true, attachments: true, triage: 'writable' });
+  await page.locator('[data-recued-webclient-content]').evaluate(node => { node.scrollTop = 0; });
+  const email = page.getByRole('article', { name: 'Email message', exact: true });
+  const body = email.getByLabel('Email text', { exact: true });
+  const more = email.getByRole('button', { name: 'More', exact: true });
+  const actions = email.getByRole('group', { name: 'Email actions', exact: true });
+  const details = email.getByRole('button', { name: 'Message details', exact: true });
+  const picker = page.getByRole('button', { name: 'Messages (6)', exact: true });
+
+  await expect(picker).toHaveAttribute('aria-expanded', 'false');
+  await expect(email.getByRole('button', { name: 'Reply', exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(email.getByRole('button', { name: 'Find in email', exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(body).toBeInViewport({ ratio: 1 });
+  const start = (await body.boundingBox())!.y;
+  await more.click();
+  await expect(actions.getByRole('button', { name: 'Make a template from this email', exact: true })).toBeVisible();
+  await expect(body).toBeInViewport({ ratio: 1 });
+  expect((await body.boundingBox())!.y).toBeCloseTo(start, 0);
+  await actions.getByRole('button', { name: 'Forward', exact: true }).press('Escape');
+  await expect(actions).toHaveCount(0);
+  await expect(more).toBeFocused();
+  await details.click();
+  await expect(email.getByText('Cc', { exact: true })).toBeVisible();
+  await details.click();
+
+  await (await openThreadMessages(page)).locator('[data-mail-record="mail-2"]').click();
+  await expect(body).toContainText('sent a proposed date');
+  await expect(picker).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('[data-mail-focus="card:mail-2"]')).toBeFocused();
+
+  await more.click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(picker).toHaveCount(0);
+  await expect(details).toHaveCount(0);
+  await expect(actions.getByRole('button', { name: 'Refresh email', exact: true })).toBeVisible();
+  await expect(body).toContainText('sent a proposed date');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
 
 test('keeps phone conversation selection correct through delayed reads and retrying older messages', async ({ page }, testInfo) => {
@@ -1263,15 +1802,17 @@ test('keeps the email readable and replyable when conversation history fails, th
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Can you confirm the delivery date?');
 });
 
-test('keeps the current message visible in a long conversation index while reading and refreshing', async ({ page }) => {
+test('reveals the selected message in the desktop picker and preserves its position through refresh', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await boot(page, { thread: true, messageCount: 30 });
-  const index = page.getByRole('navigation', { name: 'Messages in this conversation' });
+  const index = await openThreadMessages(page);
   const current = index.locator('[data-mail-record="mail-30"]');
   await current.focus();
   await current.press('Enter');
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Update from message 30.');
-  await expect(current).toBeFocused();
+  await expect(page.getByRole('button', { name: 'Messages (30)', exact: true })).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('[data-mail-focus="card:mail-30"]')).toBeFocused();
+  await openThreadMessages(page);
   await expect(current).toBeInViewport();
   await page.evaluate(() => window.__mailCompose.holdMessage('mail-30'));
   await openMailActions(page);
@@ -1279,14 +1820,16 @@ test('keeps the current message visible in a long conversation index while readi
   await refresh.focus();
   await refresh.press('Enter');
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Reading email');
-  await expect(current).toBeInViewport();
+  const indexPosition = await index.evaluate(node => node.scrollTop);
   await page.evaluate(() => window.__mailCompose.releaseMessage('mail-30'));
   await expect(page.getByRole('article', { name: 'Email message' })).not.toContainText('Reading email');
   await expect(refresh).toBeFocused();
-  await expect(current).toBeInViewport();
+  await expect(current).toHaveAttribute('aria-current', 'true');
+  expect(await index.evaluate(node => node.scrollTop)).toBeCloseTo(indexPosition, 0);
   await page.getByRole('button', { name: '← Back', exact: true }).click();
   await page.locator('[data-collection-record="mail-1"]').click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Can you confirm the delivery date?');
+  await openThreadMessages(page);
   await expect(index.locator('[data-mail-record="mail-1"]')).toBeInViewport();
 });
 
@@ -1301,6 +1844,7 @@ test('mail triage changes read and star status without sending access, on deskto
   await more.click();
   await article.screenshot({ path: testInfo.outputPath('mail-actions-desktop.png') });
   await article.getByRole('button', { name: 'Mark as read', exact: true }).click();
+  await openThreadMessages(page);
   await expect(status).toHaveText('Read'); await expect(index).not.toContainText('Unread');
   await more.click(); await article.getByRole('button', { name: 'Mark as unread', exact: true }).click();
   await expect(status).toHaveText('Unread'); await expect(index).toContainText('Unread');
@@ -1352,6 +1896,7 @@ test('mail triage requires a successful check after a lost response and reconcil
   await page.evaluate(() => window.__mailCompose.failStateRead(false));
   await openMailActions(page); await article.getByRole('button', { name: 'Refresh email', exact: true }).click();
   await expect(article.getByRole('button', { name: 'Remove star', exact: true })).toBeEnabled();
+  await openThreadMessages(page);
   await expect(page.getByRole('navigation', { name: 'Messages in this conversation' }).locator('[data-mail-record="mail-1"]')).toContainText('Starred');
   expect(await page.evaluate(() => window.__mailCompose.stateChanges.length)).toBe(1);
 });
@@ -1622,8 +2167,47 @@ test('recovery binds a new message to its chosen account and permits an explicit
 const inboxRows = (page: Page) => page.locator('.col-explorer-mail-row');
 const inboxIds = (page: Page) => inboxRows(page).evaluateAll(nodes => nodes.map(node => node.getAttribute('data-collection-record')));
 
+test('Gmail Archive clears Inbox and Move to Inbox restores the same linked message', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await boot(page, { inbox: true, triage: 'writable', archive: true });
+  const view = page.getByRole('combobox', { name: 'Mailbox view', exact: true });
+  const row = page.locator('[data-collection-record="mail-65"]');
+  const back = page.getByRole('button', { name: '← Back', exact: true });
+  const article = page.getByRole('article', { name: 'Email message' });
+  const more = article.getByRole('button', { name: 'More', exact: true });
+  await view.selectOption({ label: 'Inbox' });
+  await row.click();
+  await expect(article).toContainText('Update from message 65.');
+  await expect(page).toHaveURL(/mail-65/);
+  const link = await page.evaluate(() => location.hash);
+  await more.click();
+  await article.getByRole('button', { name: 'Archive', exact: true }).click();
+  await expect(article.getByRole('status').filter({ hasText: /^Archived\.$/ })).toBeVisible();
+  expect(await page.evaluate(() => location.hash)).toBe(link);
+  await back.click();
+  await expect(view).toHaveValue('INBOX');
+  await expect(row).toHaveCount(0);
+  await view.selectOption({ label: 'All saved mail' });
+  await expect(row).toBeVisible();
+
+  await page.evaluate(hash => window.__app.setHash(hash), link);
+  await expect(article).toContainText('Update from message 65.');
+  await more.click();
+  await article.getByRole('button', { name: 'Move to Inbox', exact: true }).click();
+  await expect(article.getByRole('status').filter({ hasText: /^Moved to Inbox\.$/ })).toBeVisible();
+  await back.click();
+  await view.selectOption({ label: 'Inbox' });
+  await expect(row).toBeVisible();
+  expect(await page.evaluate(() => window.__mailCompose.stateChanges.map(({ record_id, change }) => ({ record_id, change })))).toEqual([
+    { record_id: 'mail-65', change: { kind: 'inbox', value: false } },
+    { record_id: 'mail-65', change: { kind: 'inbox', value: true } },
+  ]);
+});
+
 test('inbox filters combine on the server, show stars, and reset to all saved messages on a phone', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 }); await boot(page, { inbox: true, triage: 'writable' });
+  await page.setViewportSize({ width: 390, height: 620 }); await boot(page, { inbox: true, triage: 'writable' });
+  await expect(inboxRows(page).nth(1)).toBeInViewport({ ratio: 1 });
+  await mailFilters(page).click();
   await page.getByLabel('Message status', { exact: true }).selectOption('unread');
   await page.getByLabel('Mail direction', { exact: true }).selectOption('received');
   await page.getByRole('checkbox', { name: 'Has attachments', exact: true }).check();
@@ -1664,8 +2248,10 @@ test('inbox paging crosses timestamp ties, retries the same failed page and bloc
 });
 
 test('inbox return keeps filters, loaded pages, scroll and focus through Back and browser history', async ({ page }) => {
-  await boot(page, { inbox: true, triage: 'writable' });
+  await page.setViewportSize({ width: 390, height: 620 }); await boot(page, { inbox: true, triage: 'writable' });
+  await mailFilters(page).click();
   await page.getByLabel('Message status', { exact: true }).selectOption('unread');
+  await mailFilters(page).click();
   await expect(inboxRows(page)).toHaveCount(30); await page.getByRole('button', { name: 'Load more messages', exact: true }).click();
   await expect(inboxRows(page)).toHaveCount(44);
   const row = page.locator('[data-collection-record="mail-7"]'), scroll = page.locator('[data-recued-webclient-content]');
@@ -1673,6 +2259,8 @@ test('inbox return keeps filters, loaded pages, scroll and focus through Back an
   await row.click(); await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Update from message 7');
   await page.getByRole('button', { name: '← Back', exact: true }).click();
   await expect(row).toBeFocused(); await expect(inboxRows(page)).toHaveCount(44);
+  await expect(mailFilters(page)).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('.mail-inbox-applied')).toHaveText('Unread');
   await expect(page.getByLabel('Message status', { exact: true })).toHaveValue('unread');
   expect(await scroll.evaluate(node => node.scrollTop)).toBe(position);
   await row.click(); await expect(page.getByRole('article', { name: 'Email message' })).toBeVisible();
@@ -1686,6 +2274,7 @@ test('inbox return keeps filters, loaded pages, scroll and focus through Back an
 
 test('inbox returning after marking a message read removes it from Unread and focuses the next result', async ({ page }) => {
   await boot(page, { inbox: true, triage: 'writable' });
+  await mailFilters(page).click();
   await page.getByLabel('Message status', { exact: true }).selectOption('unread');
   await page.getByLabel('Mail direction', { exact: true }).selectOption('received');
   await page.getByRole('checkbox', { name: 'Has attachments', exact: true }).check(); await expect(inboxRows(page)).toHaveCount(9);
@@ -1703,6 +2292,7 @@ test('inbox returning after marking a message read removes it from Unread and fo
 
 test('inbox retires old filter and mailbox reads while keeping each mailbox’s own filters', async ({ page }) => {
   await boot(page, { inbox: true }); await page.evaluate(() => window.__mailInbox.holdNext());
+  await mailFilters(page).click();
   await page.getByLabel('Message status', { exact: true }).selectOption('unread');
   await expect.poll(() => page.evaluate(() => window.__mailInbox.pending())).toBe(true);
   await page.getByLabel('Message status', { exact: true }).selectOption('starred'); await expect(inboxRows(page)).toHaveCount(9);
@@ -1737,6 +2327,7 @@ test.describe('Mail reader navigation', () => {
     await expect(page.getByRole('article', { name: 'Email message', exact: true })).toHaveAttribute('aria-busy', 'false');
   };
   const filtered = async (page: Page) => {
+    await mailFilters(page).click();
     await page.getByLabel('Message status', { exact: true }).selectOption('unread');
     await page.getByLabel('Mail direction', { exact: true }).selectOption('received');
     await page.getByRole('checkbox', { name: 'Has attachments', exact: true }).check();
@@ -1889,8 +2480,9 @@ test.describe('Mail reader navigation', () => {
   test('respects the sphere filter over loaded rows and leaves direct email links outside an inbox visit', async ({ page }) => {
     await boot(page, { inbox: true });
     await page.evaluate(() => {
-      const original = window.__connectionsFixture;
-      window.__connectionsFixture = async (method, raw) => {
+      const fixture = window as Window & { __connectionsFixture?: (method: string, args: unknown) => Promise<unknown> };
+      const original = fixture.__connectionsFixture;
+      fixture.__connectionsFixture = async (method, raw) => {
         if (method === 'yours.spheres') {
           const refs = (raw as { refs: { collection: string; id: string }[] }).refs;
           return { result: { placements: refs.map(ref => ({ ref, sphere: Number(ref.id.split('mail-')[1]) % 2 ? 'professional' : 'personal', origin: 'manual' })) } };
@@ -1898,8 +2490,13 @@ test.describe('Mail reader navigation', () => {
         return original?.(method, raw);
       };
     });
-    await page.getByLabel('Data sphere', { exact: true }).selectOption('professional');
+    await mailFilters(page).click();
+    const sphere = page.getByLabel('Data sphere', { exact: true });
+    await sphere.selectOption('professional');
     await expect(inboxRows(page)).toHaveCount(15);
+    await sphere.press('Escape');
+    await expect(mailFilters(page)).toBeFocused();
+    await expect(page.locator('.mail-inbox-applied')).toHaveText('Work');
     await page.locator('[data-collection-record="mail-37"]').click(); await opened(page, 'mail-37');
     await expect(next(page)).toBeDisabled();
     await previous(page).click(); await opened(page, 'mail-39');
@@ -1915,6 +2512,7 @@ declare global { interface Window { __mailInbox: {
 
 declare global { interface Window { __mailCompose: {
   executions: Array<{ recipe_id: string; config: Record<string, unknown> }>;
+  modelDrafts: Array<{ model_slot: string; config: Record<string, unknown> }>;
   setSending(value: boolean): void; holdAI(): void; releaseAI(): void; failAI(): void; saved(): MailDraft | null;
   setGroup(value: boolean): void; setCopyRecipient(value: string): void; setReplyMailbox(value: string): void;
   setSenderMailbox(value: string): void;
@@ -1928,14 +2526,16 @@ declare global { interface Window { __mailCompose: {
   setMessageAccess(id: string, value: { mark: boolean; star: boolean }): void;
   setMessageIdentity(id: string, value: string): void;
   setRemoteFlags(id: string, value: { is_read: boolean; is_flagged: boolean }): void;
-  failStateRead(value: boolean): void; loseStateResponse(): void; holdState(): void; releaseState(): void;
+  failStateRead(value: boolean): void; loseStateResponse(id?: string): void; holdState(): void; releaseState(): void;
   holdMessage(id: string): void; releaseMessage(id: string): void; failOlder(): void;
-  recoverHistory(): void; holdConversation(): void; releaseConversation(): void;
+  receiveReply(id: string): void; failHistory(): void; recoverHistory(): void; holdConversation(): void; releaseConversation(): void;
 } } }
 
 declare global { interface Window { __mailAttachments: {
   reads: string[]; previewReads: string[]; holdNext(): void; pending(): boolean; release(): void;
   fail(value: boolean): void; rename(): void; replaceMailbox(): void;
+  versionRequests: MailAttachmentVersionRequest[]; renameDestination(): void; loseVersionReply(): void;
+  conversationFileRequests: MailConversationAttachmentsRequest[];
 } } }
 
 test.describe('Keep and find unfinished mail', () => {

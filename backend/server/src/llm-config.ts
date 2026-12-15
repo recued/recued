@@ -9,6 +9,7 @@
 
 import type Database from 'better-sqlite3';
 import { initializePreapprovalLifecycle, synchronizePreapprovalIdentity } from './storage/preapproval-lifecycle.js';
+import { createLlmWorkUsageStore, type LlmBudgetOrigin } from './storage/llm-work-usage.js';
 import { llmSourceMaterial } from './preapproval-ai-description.js';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import type {
@@ -25,6 +26,7 @@ import {
   isChatCatalogDeliveryMode, isChatModelSourceId, suggestFreePoolEntryId,
   type BudgetThresholds, type BudgetStatus,
   type ChatCatalogDeliveryMode, type ChatModelSourceId,
+  type ServerLlmUsageByWork,
 } from '@recued/contracts';
 
 /** THE list of prompt-bearing surfaces. It keys BOTH the SQLite rows
@@ -221,8 +223,9 @@ export interface LLMConfigManager {
   setBudget(tokens: number): void;
   /** Get today's token usage. */
   getUsage(): number;
+  getUsageByWork(day: string): { total: number; by_work: ServerLlmUsageByWork };
   /** Add tokens to today's usage. Returns new total. */
-  addUsage(tokens: number): number;
+  addUsage(tokens: number, origin?: LlmBudgetOrigin): number;
   /** Check budget status against thresholds. */
   getStatus(expectedTokens?: number): { status: BudgetStatus; percent: number };
   /** Check if hard limit exceeded (blocks all AI). */
@@ -317,6 +320,8 @@ export const createLLMConfigManager = (
     const row = db.prepare('SELECT value FROM llm_config WHERE key = ?').get(key) as { value: string } | undefined;
     return row?.value;
   };
+  const usageByWork = createLlmWorkUsageStore(db);
+  const readUsage = (day: string) => parseInt(get(`usage.${day}`) ?? '0', 10);
 
   /** Read a value that may be encrypted at rest. When the raw value is
    *  prefixed with ENC_PREFIX, decrypt with the current sub-DEK. When no
@@ -1109,9 +1114,13 @@ export const createLLMConfigManager = (
     },
 
     getUsage() {
-      const key = `usage.${today()}`;
-      return parseInt(get(key) ?? '0', 10);
+      return readUsage(today());
     },
+
+    getUsageByWork: db.transaction((day: string) => {
+      const total = readUsage(day);
+      return { total, by_work: usageByWork.breakdown(day, total) };
+    }),
 
     getQuotaSnapshot() {
       const raw = get(QUOTA_SNAPSHOT_KEY);
@@ -1130,13 +1139,13 @@ export const createLLMConfigManager = (
       set(QUOTA_SNAPSHOT_KEY, JSON.stringify(snapshot));
     },
 
-    addUsage(tokens) {
-      const key = `usage.${today()}`;
-      const current = parseInt(get(key) ?? '0', 10);
-      const next = current + tokens;
-      set(key, String(next));
+    addUsage: db.transaction((tokens: number, origin?: LlmBudgetOrigin) => {
+      const day = today();
+      const next = readUsage(day) + tokens;
+      set(`usage.${day}`, String(next));
+      if (origin) usageByWork.record(day, tokens, origin);
       return next;
-    },
+    }).immediate,
 
     getStatus(expectedTokens = 0) {
       return checkBudgetStatus(this.getUsage() + expectedTokens, this.getBudget(), this.getThresholds());
@@ -1182,7 +1191,9 @@ export const createLLMConfigManager = (
       // counters clear themselves in `QuotaTracker.maybeReset` at UTC
       // midnight, chat / embeddings / transcription buckets alike. Nothing
       // here resets a budget.
-      const todayKey = `usage.${today()}`;
+      const day = today();
+      const todayKey = `usage.${day}`;
+      usageByWork.deleteOlderDays(day);
       const rows = db.prepare(
         `SELECT key FROM llm_config WHERE key LIKE 'usage.%'`,
       ).all() as { key: string }[];

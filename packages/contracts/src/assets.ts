@@ -23,6 +23,8 @@ export interface AssetEvidence {
   id: string;
   field?: string;
   value?: string | number | boolean | null;
+  /** For a confirmed document, id names retained bytes and this identifies its library version. */
+  file_version?: { source_id: string; key: string };
 }
 export interface AssetReading {
   value: number;
@@ -64,9 +66,18 @@ export interface AssetReminderSchedule {
   /** An occurrence with an action can repeat after its date; a notice cannot. */
   after?: AssetRuleOffset;
 }
+export type AssetOdometerUnit = 'mi' | 'km';
+export interface AssetOdometer { value: number; unit: AssetOdometerUnit }
+export interface AssetMileageInterval {
+  every: number;
+  unit: AssetOdometerUnit;
+  /** The actual odometer at the dated service that starts the interval. */
+  last_service?: { on: string; value: number };
+}
+
 export type AssetRuleWhen =
   | { kind: 'expiry'; field: string; offset?: AssetRuleOffset }
-  | { kind: 'interval'; field: string; every: AssetRuleOffset }
+  | { kind: 'interval'; field: string; every: AssetRuleOffset; mileage?: AssetMileageInterval }
   | { kind: 'objective'; field: string; target: number; unit: string; direction: 'rising' | 'falling'; mode: 'usage' | 'condition'; lead_days: number; lead_value?: number; every?: number }
   | { kind: 'condition'; field: string; certainty: 'confirmed' | 'conditional' };
 export interface AssetRule {
@@ -197,6 +208,22 @@ export const isAssetDate = (value: unknown): value is string => {
   const date = new Date(`${value}T00:00:00.000Z`);
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 };
+export const assetOdometerUnit = (raw: string | undefined): AssetOdometerUnit | undefined => {
+  const unit = raw?.trim().toLowerCase();
+  if (unit === 'mi' || unit === 'mile' || unit === 'miles') return 'mi';
+  if (unit === 'km' || unit === 'kilometer' || unit === 'kilometers' || unit === 'kilometre' || unit === 'kilometres') return 'km';
+  return undefined;
+};
+export const isAssetOdometer = (value: unknown): value is AssetOdometer =>
+  record(value) && finite(value.value) && value.value >= 0 && value.value <= Number.MAX_SAFE_INTEGER
+    && (value.unit === 'mi' || value.unit === 'km');
+
+export const assetOdometerValue = (reading: { value: number; unit: string }, unit: AssetOdometerUnit): number | undefined => {
+  const from = assetOdometerUnit(reading.unit);
+  if (!from || !isAssetOdometer({ value: reading.value, unit: from })) return undefined;
+  return from === unit ? reading.value : from === 'mi' ? reading.value * 1.609344 : reading.value / 1.609344;
+};
+
 const offset = (value: unknown, field: string, positive: boolean): void => {
   if (!record(value) || !finite(value.amount) || !Number.isInteger(value.amount)
     || value.amount < (positive ? 1 : 0) || value.amount > 36_500
@@ -212,6 +239,8 @@ const evidence = (value: unknown, field: string): void => {
     if (!record(item) || !text(item.collection, 200) || !text(item.id, 2000)
       || (item.field !== undefined && !text(item.field, 200))
       || (item.value !== undefined && item.value !== null && typeof item.value !== 'string' && typeof item.value !== 'boolean' && !finite(item.value))) fail(field, 'invalid evidence reference');
+    if (item.file_version !== undefined && (item.collection !== 'file' || !record(item.file_version)
+      || !text(item.file_version.source_id, 2000) || !text(item.file_version.key, 200))) fail(field, 'invalid evidence version');
   }
 };
 const json = (value: unknown, field: string): void => {
@@ -227,7 +256,7 @@ const json = (value: unknown, field: string): void => {
   if (JSON.stringify(value).length > 128_000) fail(field, 'too large');
 };
 
-export const validateAssetRule = (rule: AssetRule, asset: Pick<Asset, 'dates' | 'readings' | 'observations'>): void => {
+export const validateAssetRule = (rule: AssetRule, asset: Pick<Asset, 'class_id' | 'dates' | 'readings' | 'observations'>): void => {
   if (!record(rule) || !key(rule.id)) fail('rules.id', 'use a stable field-style identifier');
   if (!text(rule.title, 500)) fail('rules.title', 'a title is required');
   for (const field of ['enabled', 'muted', 'pinned'] as const) if (typeof rule[field] !== 'boolean') fail(`rules.${field}`, 'must be boolean');
@@ -239,7 +268,23 @@ export const validateAssetRule = (rule: AssetRule, asset: Pick<Asset, 'dates' | 
     case 'expiry': case 'interval':
       if (!Object.hasOwn(asset.dates, when.field)) fail('rules.when.field', 'no such date field');
       if (when.kind === 'expiry' && when.offset !== undefined) offset(when.offset, 'rules.when.offset', false);
-      if (when.kind === 'interval') offset(when.every, 'rules.when.every', true);
+      if (when.kind === 'interval') {
+        offset(when.every, 'rules.when.every', true);
+        const mileage = when.mileage;
+        if (mileage !== undefined) {
+          if (asset.class_id !== 'vehicle' || when.field !== 'last_serviced_on')
+            fail('rules.when.mileage', 'choose the last service date of a vehicle');
+          if (!record(mileage) || !finite(mileage.every) || mileage.every <= 0 || mileage.every > Number.MAX_SAFE_INTEGER
+            || (mileage.unit !== 'mi' && mileage.unit !== 'km'))
+            fail('rules.when.mileage', 'enter a positive interval in miles or kilometers');
+          if (mileage.last_service !== undefined) {
+            const last = mileage.last_service;
+            if (!record(last) || !isAssetDate(last.on) || !isAssetOdometer({ value: last.value, unit: mileage.unit })
+              || last.value + mileage.every > Number.MAX_SAFE_INTEGER)
+              fail('rules.when.mileage.last_service', 'enter a dated odometer reading with a valid next target');
+          }
+        }
+      }
       break;
     case 'objective':
       if (!Object.hasOwn(asset.readings, when.field)) fail('rules.when.field', 'no such reading');

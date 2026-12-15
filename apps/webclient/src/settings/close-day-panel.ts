@@ -20,6 +20,7 @@ export interface CloseDayPanelOptions {
   /** D-340 slice 2 — on Today, under the streams' tabs. In Settings (the default) the card leaves on a
    *  server whose streams took over, since Today holds it then. */
   onToday?: boolean;
+  onAvailabilityChange?: (available: boolean) => void;
 }
 
 const LEDE = 'A plain message each evening that lists your day and asks what you did, sent where your Agenda goes. '
@@ -43,6 +44,7 @@ export const mountCloseDayPanel = (opts: CloseDayPanelOptions) => {
   const doc = opts.document ?? document;
   const root = doc.createElement('section');
   root.setAttribute(CLOSE_DAY_PANEL_ATTR, '');
+  if (opts.onToday) root.setAttribute('data-close-day-in-stream', '');
   // Shown once a server names Close the day, so an older one shows nothing at all.
   root.hidden = true;
   opts.host.appendChild(root);
@@ -54,7 +56,7 @@ export const mountCloseDayPanel = (opts: CloseDayPanelOptions) => {
     return element;
   };
   // "Close the day" is the word its messages arrive under ("Close the day · Sat 7 Nov").
-  node('h3', 'Close the day');
+  node('h3', opts.onToday ? 'Evening schedule' : 'Close the day');
   const lede = node('p', LEDE, root, 'sd-lede');
   const form = node('form');
   const enabledLabel = node('label', undefined, form, 'sd-check');
@@ -71,17 +73,16 @@ export const mountCloseDayPanel = (opts: CloseDayPanelOptions) => {
   time.name = 'time';
   time.required = true;
   time.setAttribute('aria-label', 'Time');
-  node('p', 'The time is when it is sent, not a cutoff: a reply closes the day whenever it comes, even days later. '
+  const scheduleHint = node('p', 'The time is when it is sent, not a cutoff: a reply closes the day whenever it comes, even days later. '
     + 'A day with nothing on still asks, for what you did that was not planned.', form, 'sd-hint');
   const zone = node('p', 'Times use your ', form, 'sd-hint');
   node('a', 'server timezone', zone).href = '#settings/server/timezone';
-  node('span', '. A time inside quiet hours waits until they end. Send now goes at once.', zone);
+  node('span', opts.onToday ? '. A time inside quiet hours waits until they end.'
+    : '. A time inside quiet hours waits until they end. Send now goes at once.', zone);
   const actions = node('div', undefined, form, 'sd-actions');
-  const saveButton = node('button', 'Save', actions, 'rx-btn rx-btn-secondary rx-btn-sm');
+  const saveButton = node('button', opts.onToday ? 'Save schedule' : 'Save', actions, 'rx-btn rx-btn-secondary rx-btn-sm');
   saveButton.type = 'submit';
-  const sendButton = node('button', 'Send now', actions, 'rx-btn rx-btn-secondary rx-btn-sm');
-  sendButton.type = 'button';
-  sendButton.setAttribute('data-close-day-send-now', '');
+  if (opts.onToday) form.insertBefore(actions, scheduleHint);
   const notice = node('p');
   notice.setAttribute('data-close-day-message', '');
   notice.setAttribute('role', 'status');
@@ -90,9 +91,17 @@ export const mountCloseDayPanel = (opts: CloseDayPanelOptions) => {
   retry.type = 'button';
   retry.setAttribute('data-close-day-retry', '');
   retry.hidden = true;
-  const results = node('div');
+  const workspace = opts.onToday ? node('div', undefined, root, 'close-day-workspace') : root;
+  const delivery = opts.onToday ? node('section', undefined, workspace, 'close-day-delivery') : root;
+  const deliveryActions = opts.onToday ? node('div', undefined, delivery, 'close-day-delivery-heading') : actions;
+  if (opts.onToday) node('h3', 'Delivery', deliveryActions);
+  const sendButton = node('button', 'Send now', deliveryActions, 'rx-btn rx-btn-secondary rx-btn-sm');
+  sendButton.type = 'button';
+  sendButton.setAttribute('data-close-day-send-now', '');
+  if (opts.onToday) node('p', 'Send now goes at once, including during quiet hours.', delivery, 'sd-hint');
+  const results = node('div', undefined, delivery);
   results.setAttribute('data-close-day-results', '');
-  const emailReplies = node('div');
+  const emailReplies = node('div', undefined, workspace);
   emailReplies.setAttribute('data-close-day-email-replies', '');
   let replyButtons: HTMLButtonElement[] = [];
   const controls = [enabled, time, saveButton, sendButton];
@@ -113,10 +122,19 @@ export const mountCloseDayPanel = (opts: CloseDayPanelOptions) => {
     if (disposed || busy || !status) return;
     dirty = time.validity.badInput || !same(settings(), status.settings);
   };
-  const leave = () => { disposed = true; generation += 1; root.remove(); };
+  const reveal = () => {
+    if (!root.hidden) return;
+    root.hidden = false;
+    opts.onAvailabilityChange?.(true);
+  };
+  const leave = () => {
+    disposed = true; generation += 1;
+    opts.onAvailabilityChange?.(false);
+    root.remove();
+  };
   const paint = () => {
     if (!status || disposed) return;
-    root.hidden = false;
+    reveal();
     // A read that matches the draft retires it; one that does not leaves the owner's edits.
     if (dirty && same(settings(), status.settings)) dirty = false;
     if (!dirty) {
@@ -224,7 +242,7 @@ export const mountCloseDayPanel = (opts: CloseDayPanelOptions) => {
     } catch (error) {
       if (disposed || own !== generation) return;
       if (!status && classifyRpcError(error).code === 'unknown_method') { leave(); return; }
-      root.hidden = false;
+      reveal();
       message(error instanceof Error ? error.message : String(error), true);
       retry.hidden = false;
     }
@@ -246,5 +264,53 @@ export const CLOSE_DAY_PANEL_STYLES = `${deliveryCardStyles(CLOSE_DAY_PANEL_ATTR
   message: 'data-close-day-message', retry: 'data-close-day-retry', results: 'data-close-day-results' })}
 [${CLOSE_DAY_PANEL_ATTR}][hidden] {
   display: none !important;
+}
+[data-close-day-in-stream] { border:0; padding:0; gap:12px; }
+[data-close-day-in-stream] :is(.sd-lede, .sd-hint) { max-width:none; }
+[data-close-day-in-stream] form {
+  display:grid; grid-template-columns:auto minmax(0,1fr); align-items:end; gap:8px 12px;
+}
+[data-close-day-in-stream] form > :is(.sd-check, .sd-hint) { grid-column:1/-1; }
+[data-close-day-in-stream] :is(.rx-input, .rx-btn) {
+  box-sizing:border-box; min-height:var(--wc-control-h,40px); padding:8px 11px;
+  font:inherit; color:var(--fg); background:var(--surface); border:1px solid var(--border-strong);
+  border-radius:var(--wc-radius,9px);
+}
+[data-close-day-in-stream] .rx-btn { font-weight:600; cursor:pointer; }
+[data-close-day-in-stream] .rx-btn:hover:enabled { background:var(--surface-sunk); }
+[data-close-day-in-stream] :is(.rx-input, .rx-btn, a, summary):focus-visible {
+  outline:2px solid var(--accent); outline-offset:2px;
+}
+[data-close-day-in-stream] :is(.rx-input, .rx-btn):disabled { opacity:.6; cursor:not-allowed; }
+[data-close-day-in-stream] .close-day-workspace { display:grid; align-items:start; gap:12px; min-width:0; }
+[data-close-day-in-stream] :is(.close-day-delivery, [data-close-day-email-replies]) {
+  display:grid; align-content:start; min-width:0; gap:8px; padding:12px;
+  border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface);
+}
+[data-close-day-in-stream] :is([data-close-day-email-replies], [data-close-day-message]):empty { display:none; }
+[data-close-day-in-stream] [data-close-day-email-replies] h4 { font-size:14px; margin:0; }
+[data-close-day-in-stream] [data-close-day-email-replies] > div {
+  display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; overflow-wrap:anywhere;
+}
+[data-close-day-in-stream] [data-close-day-email-replies] > div + div {
+  border-top:1px solid var(--border); padding-top:8px;
+}
+[data-close-day-in-stream] [data-close-day-email-replies] > div > p { flex-basis:100%; }
+[data-close-day-in-stream] [data-close-day-email-replies] a { color:var(--accent); text-underline-offset:2px; }
+[data-close-day-in-stream] .close-day-delivery-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
+[data-close-day-in-stream] .sd-actions button[type=submit] {
+  background:var(--accent); border-color:var(--accent); color:var(--on-accent);
+}
+[data-close-day-in-stream] .sd-actions button[type=submit]:hover:enabled {
+  background:var(--accent-dim, var(--accent));
+}
+@media (min-width:1280px) and (min-height:560px) and (hover:hover) and (pointer:fine) {
+  [data-close-day-in-stream] form {
+    grid-template-columns:minmax(0,1fr) auto auto;
+  }
+  [data-close-day-in-stream] form > .sd-check { grid-column:auto; min-height:var(--wc-control-h,40px); }
+  [data-close-day-in-stream] .close-day-workspace:has([data-close-day-email-replies]:not(:empty)) {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
 }
 `;

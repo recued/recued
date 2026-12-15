@@ -21,7 +21,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type {
   HttpFetcher,
@@ -916,6 +916,47 @@ describe('GraphCalProvider — initialScan', () => {
 // ────────────────────────────────────────────────────────────────
 
 describe('GraphCalProvider — startSync', () => {
+  it('preserves Outlook availability and publishes coverage only after an acknowledged sync', async () => {
+    const now = Date.now();
+    const config = mkConfig();
+    const event = (id: string, showAs: GraphCalEvent['showAs']): GraphCalEvent => ({
+      id, showAs, start: { dateTime: '2026-12-03T10:00:00', timeZone: 'UTC' },
+      end: { dateTime: '2026-12-03T10:30:00', timeZone: 'UTC' },
+    });
+    const watermark = 'https://graph.microsoft.com/v1.0/me/calendars/cal-1/calendarView/delta?$deltatoken=after';
+    const delta = { status: 200, body: { value: [event('became-busy', 'busy')], '@odata.deltaLink': watermark } };
+    const { fetcher } = makeRouter([
+      calendarsListRoute([{ id: 'cal-1', name: 'Work calendar' }]),
+      initialDeltaRoute('cal-1'),
+      { match: url => url.includes('deltatoken'), response: delta },
+      { match: url => url.includes('/calendarView?'), response: { status: 200, body: {
+        value: [event('marked-free', 'free'), event('working-elsewhere', 'workingElsewhere'), event('tentative', 'tentative')],
+      } } },
+    ]);
+    let poll!: () => Promise<void>;
+    const provider = createGraphCalProvider({
+      slug: 'work', config, accountStore: seedStore(), providerConfig, fetcher, now: () => now,
+      scheduler: tick => { poll = () => tick(); return () => undefined; },
+    });
+    cleanup.push(() => provider.close());
+    const seen: Array<GraphCalEvent['id'] | 'free' | 'busy' | undefined> = [];
+    await provider.initialScan({
+      ...config, backfill_days: 14,
+      onEvent: async payload => { seen.push(payload.event.source_id, payload.event.availability); return true; },
+    });
+    expect(provider.bookingAvailability!()).toEqual([]);
+    const stop = await provider.startSync(async change => { seen.push(change.source_id, change.payload?.event.availability); });
+    expect(seen).toEqual(['marked-free', 'free', 'working-elsewhere', 'free', 'tentative', 'busy', 'became-busy', 'busy']);
+    expect(provider.bookingAvailability!()).toEqual([{
+      calendar_id: 'cal-1', name: 'Work calendar',
+      synced: { start: now - 6 * 86_400_000, end: now + 29 * 86_400_000, stale_at: now + 120_000 },
+    }]);
+
+    delta.status = 500;
+    await expect(poll()).rejects.toThrow();
+    expect(provider.bookingAvailability!()).toEqual([{ calendar_id: 'cal-1', name: 'Work calendar' }]);
+    await stop();
+  });
   it('seeds deltaLink on first tick without emitting, then uses it on the next', async () => {
     const store = seedStore();
     const seededLink =
@@ -1797,6 +1838,50 @@ describe('GraphCalProvider — deleteEvent', () => {
 });
 
 describe('GraphCalProvider — rsvpEvent', () => {
+  it('qualifies Outlook proposals using the live meeting and account, then submits the alternate UTC times', async () => {
+    let userType: string | undefined;
+    let allowNewTimeProposals = true;
+    let type = 'singleInstance';
+    const submissions: unknown[] = [];
+    const provider = createGraphCalProvider({ slug: 'work', config: mkConfig(), accountStore: seedStore(), providerConfig,
+      fetcher: async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path === '/v1.0/me/calendars') return mkJson(200, { value: [{ id: 'cal-1', isDefaultCalendar: true, canEdit: true,
+          owner: { address: 'me@x.com' } }] });
+        if (path === '/v1.0/me') return mkJson(200, { userType });
+        if (path === '/v1.0/me/calendars/cal-1/events/meeting/tentativelyAccept' && init?.method === 'POST') {
+          submissions.push(JSON.parse(init.body as string));
+          return mkJson(202, '');
+        }
+        if (path !== '/v1.0/me/calendars/cal-1/events/meeting') return mkJson(404, {});
+        return mkJson(200, { id: 'meeting', '@odata.etag': 'version-1', isOrganizer: false, allowNewTimeProposals, type,
+          start: { dateTime: '2026-10-28T16:00:00', timeZone: 'UTC' }, end: { dateTime: '2026-10-28T17:00:00', timeZone: 'UTC' } });
+      } });
+    cleanup.push(() => provider.close());
+    const read = () => provider.readEventForEdit!('cal-1', 'meeting');
+    expect(await read()).toMatchObject({ notification_supported: true });
+    expect(await read()).not.toHaveProperty('time_proposal_supported');
+    userType = 'Member';
+    type = 'occurrence';
+    expect(await read()).not.toHaveProperty('time_proposal_supported');
+    type = 'singleInstance';
+    expect(await read()).toMatchObject({ time_proposal_supported: true });
+    const request = { calendar_id: 'cal-1', source_id: 'meeting', expected_etag: 'version-1',
+      proposal: { start_at: Date.parse('2026-10-29T17:30:00Z'), end_at: Date.parse('2026-10-29T18:30:00Z'), note: 'Could we move this?' },
+      before_send: vi.fn(),
+    };
+    allowNewTimeProposals = false;
+    await expect(provider.proposeEventTime!(request)).rejects.toMatchObject({ code: 'version_conflict' });
+    expect(submissions).toHaveLength(0);
+    allowNewTimeProposals = true;
+    await provider.proposeEventTime!(request);
+    expect(request.before_send).toHaveBeenCalledOnce();
+    expect(submissions).toEqual([{ sendResponse: true, comment: 'Could we move this?', proposedNewTime: {
+      start: { dateTime: '2026-10-29T17:30:00.000', timeZone: 'UTC' },
+      end: { dateTime: '2026-10-29T18:30:00.000', timeZone: 'UTC' },
+    } }]);
+  });
+
   it('uses the connected account and its live response when qualifying an invitation', async () => {
     let organizer = false;
     let canEdit = true;

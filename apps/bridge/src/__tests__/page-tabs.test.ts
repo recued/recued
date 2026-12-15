@@ -8,7 +8,7 @@ import { BRIDGE_TABS_MAX } from '@recued/contracts';
 import { pageChallenge } from '../actions/page-challenge.js';
 import { PAGE_MESSAGE_RULES, pageProblem } from '../actions/page-problems.js';
 import { checkPageElement } from '../actions/page-wait.js';
-import { chromePageTabs, documentState, pageGoBack, pageIdentity, type PageTabsChrome } from '../actions/page-tabs.js';
+import { chromePageTabs, documentState, pageGoBack, pageIdentity, type PageTabsChrome, type PopupMessageEvent } from '../actions/page-tabs.js';
 import type { DocumentScripting } from '../actions/reviewed-document.js';
 
 const PATTERN = 'https://app.example.com/*';
@@ -31,6 +31,178 @@ const bind = (overrides: Partial<PageTabsChrome> = {}) => {
 };
 
 describe('the tab list', () => {
+  it('keeps new tabs attributed to the action tab and omits a blocked popup', async () => {
+    let callback: ((tab: { id?: number; openerTabId?: number }) => void) | undefined;
+    const native = bind({ onCreated: {
+      addListener: listener => { callback = listener; },
+      removeListener: listener => { if (callback === listener) callback = undefined; },
+    } });
+    const result = await native.withOpenedTabs(1, PATTERN, url => url === URL_OF(4), async () => {
+      callback?.({ openerTabId: 1, id: 2 });
+      callback?.({ openerTabId: 9, id: 3 });
+      callback?.({ openerTabId: 1, id: 4 });
+      return { status: 'ok', outputs: { clicked: true } };
+    }, { signalled: false });
+    expect(result.outputs).toEqual({ clicked: true, opened_tabs: [
+      { page: '2:DOC2', url: URL_OF(2), title: 'Tab 2' },
+    ] });
+    expect(callback).toBeUndefined();
+  });
+
+  it('keeps the openerless fallback apart from tabs known to belong to another opener', async () => {
+    let callback: ((tab: { id?: number; openerTabId?: number }) => void) | undefined;
+    let queries = 0;
+    const native = bind({
+      query: async () => ++queries === 1 ? [{ id: 1 }, { id: 9 }]
+        : [{ id: 1 }, { id: 9 }, { id: 2 }, { id: 3, openerTabId: 9 }, { id: 4 }],
+      onCreated: {
+        addListener: listener => { callback = listener; },
+        removeListener: listener => { if (callback === listener) callback = undefined; },
+      },
+    });
+    const result = await native.withOpenedTabs(1, PATTERN, () => false, async () => {
+      // Chrome saw the opener at creation. The later tab inventory no longer holds it.
+      callback?.({ id: 2, openerTabId: 9 });
+      return { status: 'ok', outputs: { pressed: 'Enter' } };
+    }, { signalled: false });
+    expect(result.outputs).toEqual({ pressed: 'Enter', opened_tabs: [
+      { page: '4:DOC4', url: URL_OF(4), title: 'Tab 4' },
+    ] });
+    expect(callback).toBeUndefined();
+  });
+
+  it('can list an openerless tab without attributing its document to a form', async () => {
+    let receive: Parameters<PopupMessageEvent['addListener']>[0] | undefined;
+    let queries = 0;
+    const confirm = vi.fn();
+    const tabs: PageTabsChrome = {
+      query: async () => ++queries === 1 ? [{ id: 1 }] : [{ id: 1 }, { id: 2 }],
+      onCreated: { addListener: () => {}, removeListener: () => {} },
+      create: async () => ({}),
+      remove: async () => {},
+      get: async id => {
+        const startedAt = performance.timeOrigin + performance.now();
+        receive?.({ kind: 'recued-popup-document', url: URL_OF(id), referrer: URL_OF(1),
+          startedAt, requestStartedAt: startedAt, redirected: false },
+        { tab: { id }, url: URL_OF(id), frameId: 0, documentId: 'DOC2' });
+        return { id, url: URL_OF(id) };
+      },
+    };
+    const native = chromePageTabs(tabs, {
+      executeScript: async () => [{ documentId: 'DOC2', result: { url: URL_OF(2), title: 'Popup' } }],
+    }, async () => {}, {
+      addListener: listener => { receive = listener; },
+      removeListener: () => { receive = undefined; },
+    });
+    const result = await native.withOpenedTabs(1, PATTERN, () => false, async begin => {
+      begin?.();
+      return { status: 'ok', outputs: { pressed: 'Enter' } };
+    }, { signalled: false }, {
+      popup: { sourceUrl: URL_OF(1), requestDeadline: () => performance.timeOrigin + performance.now() },
+      matches: (tab, url) => tab === 2 && url === URL_OF(2),
+      confirm,
+      confirmPopup: vi.fn(),
+    });
+    expect(result.outputs?.opened_tabs).toEqual([{ page: '2:DOC2', url: URL_OF(2), title: 'Popup' }]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(receive).toBeUndefined();
+  });
+
+  it.each([
+    { state: 'closed', closes: true, document: true, expected: true },
+    { state: 'closed during the read', closesDuringRead: true, document: true, expected: true },
+    { state: 'closed before a matching document', closes: true, document: false, expected: false },
+    { state: 'tab read failed', document: true, expected: false },
+  ])('only carries a form receipt for a witnessed closed popup ($state)', async ({ closes, closesDuringRead, document, expected }) => {
+    let created: Parameters<NonNullable<PageTabsChrome['onCreated']>['addListener']>[0] | undefined;
+    let removed: Parameters<NonNullable<PageTabsChrome['onRemoved']>['addListener']>[0] | undefined;
+    let receive: Parameters<PopupMessageEvent['addListener']>[0] | undefined;
+    const confirmPopup = vi.fn();
+    const tabs: PageTabsChrome = {
+      query: async () => [{ id: 1 }],
+      onCreated: { addListener: listener => { created = listener; }, removeListener: () => { created = undefined; } },
+      onRemoved: { addListener: listener => { removed = listener; }, removeListener: () => { removed = undefined; } },
+      create: async () => ({}),
+      remove: async () => {},
+      get: async id => {
+        if (!closesDuringRead) throw new Error('Tab could not be read');
+        return { id, url: URL_OF(id) };
+      },
+    };
+    const native = chromePageTabs(tabs, {
+      executeScript: async () => {
+        removed?.(2);
+        return [{ documentId: 'DOC2', result: { url: URL_OF(2), title: 'Popup' } }];
+      },
+    }, async () => {}, {
+      addListener: listener => { receive = listener; },
+      removeListener: () => { receive = undefined; },
+    });
+    const result = await native.withOpenedTabs(1, PATTERN, () => false, async begin => {
+      begin?.();
+      const startedAt = performance.timeOrigin + performance.now();
+      created?.({ id: 2, openerTabId: 1, pendingUrl: URL_OF(2) });
+      if (closes) removed?.(2);
+      if (document) receive?.({ kind: 'recued-popup-document', url: URL_OF(2), referrer: URL_OF(1),
+        startedAt, requestStartedAt: startedAt, redirected: false },
+      { tab: { id: 2 }, url: URL_OF(2), frameId: 0, documentId: 'DOC2' });
+      return { status: 'ok', outputs: { pressed: 'Enter' } };
+    }, { signalled: false }, {
+      popup: { sourceUrl: URL_OF(1), requestDeadline: () => performance.timeOrigin + performance.now() },
+      matches: (tab, url) => tab === 2 && url === URL_OF(2),
+      confirm: vi.fn(),
+      confirmPopup,
+    });
+    expect(result.outputs).toEqual({ pressed: 'Enter' });
+    if (expected) expect(confirmPopup).toHaveBeenCalledExactlyOnceWith(2);
+    else expect(confirmPopup).not.toHaveBeenCalled();
+    expect(removed).toBeUndefined();
+  });
+
+  it('drops a reused popup receipt invalidated while the final document is being read', async () => {
+    let receive: Parameters<PopupMessageEvent['addListener']>[0] | undefined;
+    const prior = { tab: { id: 2 }, url: URL_OF(2), frameId: 0, documentId: 'OLD' };
+    const token = 'activation';
+    let invalidated = false;
+    const confirmPopup = vi.fn();
+    const native = chromePageTabs({
+      query: async () => [{ id: 1, url: URL_OF(1) }, { id: 2, url: URL_OF(2), openerTabId: 1 }],
+      onCreated: { addListener: () => {}, removeListener: () => {} },
+      create: async () => ({}),
+      get: async id => ({ id, url: URL_OF(3) }),
+      remove: async () => {},
+    }, {
+      registerContentScripts: async () => {},
+      unregisterContentScripts: async () => {},
+      executeScript: async request => {
+        if (request.args?.[0] === URL_OF(2)) return [{ documentId: 'OLD', result: true }];
+        if (request.target.documentIds) return [];
+        invalidated = true;
+        receive?.({ kind: 'recued-popup-navigation', token, sequence: 2, navigation: null }, prior);
+        return [{ documentId: 'NEW', result: { url: URL_OF(3), title: 'Receipt' } }];
+      },
+    }, async () => {}, {
+      addListener: listener => { receive = listener; },
+      removeListener: () => { receive = undefined; },
+    });
+    await native.withOpenedTabs(1, PATTERN, () => false, async begin => {
+      begin?.();
+      const at = performance.timeOrigin + performance.now();
+      receive?.({ kind: 'recued-popup-navigation', token, sequence: 1, navigation: { url: URL_OF(3), observedAt: at } }, prior);
+      receive?.({ kind: 'recued-popup-document', url: URL_OF(3), referrer: URL_OF(1),
+        startedAt: at, requestStartedAt: at, redirected: false }, { ...prior, url: URL_OF(3), documentId: 'NEW' });
+      return { status: 'ok', outputs: { pressed: 'Enter' } };
+    }, { signalled: false }, {
+      popup: { sourceUrl: URL_OF(1), token, requestDeadline: () => performance.timeOrigin + performance.now() },
+      matches: (tab, url, reused) => tab === 2 && url === URL_OF(3) && reused === true,
+      confirm: vi.fn(),
+      confirmPopup,
+    });
+    expect(invalidated).toBe(true);
+    expect(confirmPopup).not.toHaveBeenCalled();
+    expect(receive).toBeUndefined();
+  });
+
   it('asks for metadata immediately, preserving loading and a real document handle', async () => {
     const scripted: number[] = [];
     const tabs: PageTabsChrome = { query: async () => [1, 2, 3, 4].map(id => ({ id })),
@@ -103,6 +275,18 @@ describe('a newly opened tab, once the address has been asked for', () => {
     expect(await bind({ create }).openPage(URL_OF(1), PATTERN, 5_000))
       .toMatchObject({ status: 'error', error: { code: 'delivery_uncertain' } });
     expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes a tab that lands at the recorded hostname on a different port', async () => {
+    const remove = vi.fn(async (_id: number) => {});
+    const executeScript = vi.fn(async () => []);
+    const tabs: PageTabsChrome = { query: async () => [], create: async () => ({ id: 9 }),
+      get: async id => ({ id, status: 'complete', url: 'https://publication.example:9444/latest' }), remove };
+    const { openPage } = chromePageTabs(tabs, { executeScript });
+    expect(await openPage(URL_OF(1), PATTERN, 5_000, undefined, { landingOrigin: 'https://publication.example:9443' }))
+      .toMatchObject({ status: 'error', error: { code: 'tab_navigation_blocked' } });
+    expect(remove).toHaveBeenCalledWith(9);
+    expect(executeScript).not.toHaveBeenCalled();
   });
 });
 
@@ -376,6 +560,34 @@ describe('D-335 slice R — a click in a frame, watched in that frame', () => {
     return { read, pageAfterClick: chromePageTabs(tabs, scripting, async () => undefined).pageAfterClick };
   };
   const before = { url: FORM, page: '1:F1', frame_id: 4 };
+
+  it.each([0, 50])('returns the top commit when an inline owner disappears during the frame read (settle %d)', async settleMs => {
+    const destination = 'https://app.example.com/receipt';
+    let left = false;
+    const note = vi.fn();
+    const tabs: PageTabsChrome = {
+      query: async () => [], create: async () => ({ id: 9 }), remove: async () => undefined,
+      get: async id => ({ id, status: 'complete', url: left ? destination : TAB }),
+    };
+    const scripting: DocumentScripting = {
+      executeScript: async ({ target }) => {
+        if (target.documentIds?.[0] === 'TOP1') {
+          left = true;
+          return [];
+        }
+        if (target.frameIds?.[0] === 4) {
+          return left ? [] : [{ documentId: 'F1', frameId: 4, result: { url: 'about:srcdoc', loaded: true } }];
+        }
+        return [{ documentId: 'TOP2', frameId: 0, result: { url: destination, title: 'Receipt' } }];
+      },
+    };
+    const t = chromePageTabs(tabs, scripting, async () => undefined);
+    const result = await t.pageAfterClick(1, {
+      ...before, url: 'about:srcdoc', inline_owner: { document_id: 'TOP1', url: TAB }, noteFormCommit: note,
+    }, SITES, { ...WAITS, settleMs });
+    expect(result).toEqual({ moved: true, page: '1:TOP2', url: destination, title: 'Receipt' });
+    expect(note).toHaveBeenCalledExactlyOnceWith(destination, 0, 'TOP2');
+  });
 
   it('a click that loads nothing there answers the frame\'s page as it is, though the tab shows another address', async () => {
     const t = framed([{ doc: 'F1', url: FORM }]);

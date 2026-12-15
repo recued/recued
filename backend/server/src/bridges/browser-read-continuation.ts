@@ -13,17 +13,19 @@ export const withBrowserReadContinuation = (read: Record<string, unknown>, form:
   const target = scope?.ref ? { ref: scope.ref } : scope?.selector ? { selector: scope.selector } : {};
   const size = scope && typeof input.chars === 'number' && Number.isSafeInteger(input.chars) && input.chars > 0
     ? { chars: input.chars } : {};
+  const search = !scope && typeof input.find === 'string' && input.find.trim() !== '' && input.find.length <= 200
+    ? { find: input.find } : {};
   const usableControls = isBrowserInteractionTargets(read.interaction_targets)
     && read.interaction_targets.items.some(item => item.actions.length > 0);
   return { ...read, complete,
     ...(loading && page !== undefined ? { loading_recovery: {
-      when: 'Only when evidence needed for the requested next action or answer is missing from this capture.',
+      when: 'The task needs missing evidence or a complete capture of this scope.',
       observed_controls_usable: usableControls,
       ...(usableControls ? {
-        note: 'Observed controls can be used with their current document refs when sufficient for the requested action, even while resources load. This does not establish full coverage or application success. If needed content is missing, wait for an observed relevant condition or read its observed region; document readiness alone does not prove AJAX completion. No follow-up is required solely because loading is true.',
+        note: 'Observed controls are usable by current ref when they suffice. For a required complete read, read this scope again and confirm completeness before dependent actions. Wait for an observed condition when required content is missing. Application success requires result evidence.',
       } : {
-        steps: [{ do: 'wait', page, until: 'ready', seconds: 10 }, { do: 'read', form, ...target, ...size }],
-        note: `Optional only when the missing evidence requires document readiness: wait up to 10 seconds, then read ${scope ? 'the same element' : 'the current page'}. A timeout or unknown readiness fails. Ready does not prove delayed AJAX content or application success. This performs no click, submission, reload or navigation. Continue remaining read parts when needed.`,
+        steps: [{ do: 'read', page, form, ...target, ...search, ...size, ready_seconds: 10 }],
+        note: 'Observe readiness for up to 10 seconds, then read the requested scope. Use the returned coverage and content to decide whether more evidence is needed.',
       }),
     } } : {}),
     ...(page !== undefined && next !== undefined ? {

@@ -2,7 +2,7 @@ import { RpcError, selectSearchPassage, type WorkEntityProjectItemsRpcRequest, t
 import type { WorkEntityCrudRpcDeps } from './work-entity-crud-handler.js';
 import type { WorkEntityListQuery } from './storage/work-entity-store.js';
 import { readThroughSourceIds } from './work-entity-read-resolution.js';
-import { commitmentCounterparties } from './work-entity-contact-labels.js';
+import { workEntityCounterpartyLabels } from './work-entity-contact-labels.js';
 
 const preview = (value: string, size: number) => {
   const text = value.replace(/\s+/g, ' ').trim();
@@ -52,7 +52,7 @@ export const handleWorkEntityProjectItems = (
         : { blocks_project_id: args.project_id, commitment_filter: { direction: 'all', status: commitmentStatus } }) };
   const entities = deps.resolver.listByKind(args.kind, { ...filter, limit, offset });
   const total = deps.store.countByKind(args.kind, filter);
-  const contacts = args.kind === 'commitment' ? commitmentCounterparties(entities, deps.contactDisplay) : {};
+  const contacts = args.kind === 'commitment' ? workEntityCounterpartyLabels('commitment', entities, deps.contactDisplay) : {};
   const freshness = new Map((deps.resolver.sourceFreshness(args.kind) ?? []).map(row => [row.source_id, row]));
   const providerOnly = sources.filter(source => source.top_tier_kind === args.kind && excluded.has(source.id)).map(source => source.source_label);
   return { project_id: args.project_id, kind: args.kind, offset, total, query,

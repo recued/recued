@@ -301,6 +301,53 @@ describe('reading past mail (§6.3)', () => {
     await vi.waitFor(() => expect(h.html()).toContain('Reading past mail: 12 of 40 emails · 9 facts'));
   });
 
+  it('D-413 slice 4 — offers years back to the oldest stored email, and says how far back that is', async () => {
+    const oldest = Date.UTC(2023, 7, 20, 12);
+    const h = harness({
+      listTemplates: async () => ({ templates: [template()] }),
+      getBackfill: async () => ({ job: null, max_days: 1_200, oldest_at: oldest }),
+      startBackfill: vi.fn(async () => job()),
+    });
+    await h.view.refresh();
+    h.act('mail-facts-bf-open', { 'data-template-id': 'mtpl_1' });
+    const html = h.html();
+    expect(html).toContain('<option value="365">1 year</option>');
+    expect(html).toContain('<option value="730">2 years</option>');
+    expect(html).toContain('<option value="1200">1,200 days</option>');
+    expect(html).not.toContain('5 years');
+    expect(html).toContain(`The mail Recued holds goes back to ${new Intl.DateTimeFormat(undefined, { dateStyle: 'long' }).format(new Date(oldest))}.`);
+    expect(html).not.toContain('keeps your mail for up to');
+    // An older server names no date: its reach in days.
+    const older = harness({
+      listTemplates: async () => ({ templates: [template()] }),
+      getBackfill: async () => ({ job: null, max_days: 90 }),
+      startBackfill: vi.fn(async () => job()),
+    });
+    await older.view.refresh();
+    older.act('mail-facts-bf-open', { 'data-template-id': 'mtpl_1' });
+    expect(older.html()).toContain('The mail Recued holds goes back up to 90 days.');
+  });
+
+  it('D-413 slice 4 — still says how far back the mail goes once a job is stopped', async () => {
+    const oldest = Date.UTC(2023, 7, 20, 12);
+    let state = { job: job(), max_days: 1_200, oldest_at: oldest };
+    const cancelBackfill = vi.fn(async () => {
+      state = { ...state, job: job({ status: 'cancelled', read: 12 }) };
+      return state.job;
+    });
+    const h = harness({
+      listTemplates: async () => ({ templates: [template()] }),
+      getBackfill: async () => state,
+      startBackfill: vi.fn(async () => job()),
+      cancelBackfill,
+    });
+    await h.view.refresh();
+    h.act('mail-facts-bf-stop', { 'data-job-id': 'mbf_1' });
+    await vi.waitFor(() => expect(h.html()).toContain('Stopped after reading 12'));
+    h.act('mail-facts-bf-open', { 'data-template-id': 'mtpl_1' });
+    expect(h.html()).toContain(`The mail Recued holds goes back to ${new Intl.DateTimeFormat(undefined, { dateStyle: 'long' }).format(new Date(oldest))}.`);
+  });
+
   it('stops a running job, and tells what a finished one did', async () => {
     let state = { job: job(), max_days: 365 } as { job: ReturnType<typeof job>; max_days: number };
     const cancelBackfill = vi.fn(async () => {

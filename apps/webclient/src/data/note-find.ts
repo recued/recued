@@ -137,7 +137,11 @@ export const createNoteFind = (deps: { root: HTMLElement; render: () => void; on
       search();
       const field = input();
       if (requestFocus === 'input') { field?.focus({ preventScroll: true }); field?.select(); }
-      else if (requestFocus === 'trigger') reader()?.querySelector<HTMLElement>(`[data-${kind}-focus="find-open"]`)?.focus({ preventScroll: true });
+      else if (requestFocus === 'trigger') {
+        const trigger = reader()?.querySelector<HTMLElement>(`[data-${kind}-focus="find-open"]`);
+        const summary = trigger?.closest('details[data-task-section="tools"]:not([open])')?.querySelector<HTMLElement>('summary');
+        (summary ?? trigger)?.focus({ preventScroll: true });
+      }
       else if (field && selection) { field.focus({ preventScroll: true }); if (selection.start !== null && selection.end !== null) field.setSelectionRange(selection.start, selection.end, selection.direction ?? undefined); }
       requestFocus = null; selection = null;
     },

@@ -1479,6 +1479,18 @@ export interface KernelDispatchers {
   // the row — a recipe chaining two steps on one message must read the id
   // back rather than reuse the one it passed in.
 
+  /** D-410 slice 3 — backs `mail-hand-to-ai-automation`: hands one message to the AI automation the run's dish is. The host
+   *  reads the dish from the trigger that fired the run (`origin_execution_source.trigger_id`), never from the recipe:
+   *  the adapter forwards the run's own source, recipe and trigger source from StepMeta only. */
+  aiAutomationHand?: (input: {
+    slug: string;
+    record_id: string;
+    origin_execution_source?: ExecutionSource;
+    recipe_id?: string;
+    trigger_source?: string;
+    run_id?: string;
+  }) => Promise<{ handed: boolean; outcome: string; case_id: string | null; reason: string | null; words: string }>;
+
   /** Backs `mail-mark`. Sets or clears the read/seen state. */
   mailMark?: (input: { slug: string; record_id: string; read: boolean }) =>
     Promise<{ record_id: string; is_read: boolean; is_flagged: boolean; folder: string }>;
@@ -4188,6 +4200,26 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
       // is factored out. The per-verb argument is validated inline
       // because each one differs, and a shared "validate the rest"
       // helper would have to know every shape anyway.
+
+      // D-410 slice 3 — an AI automation's step. The message is named by the recipe; WHICH automation is the run's
+      // own, read by the host from the trigger that fired it, so the identity fields come from StepMeta only.
+      case 'mail-hand-to-ai-automation': {
+        if (!dispatchers.aiAutomationHand) {
+          throw new IngredientError(
+            'SERVER_NOT_REACHABLE',
+            `mail-hand-to-ai-automation unavailable — no paired server or AI automation dispatcher`,
+            { slug },
+          );
+        }
+        const target = requireMailTarget(call.input, 'mail-hand-to-ai-automation', slug);
+        return dispatchers.aiAutomationHand({
+          ...target,
+          ...(call.stepMeta?.execution_source !== undefined ? { origin_execution_source: call.stepMeta.execution_source } : {}),
+          ...(typeof call.stepMeta?.recipe_id === 'string' ? { recipe_id: call.stepMeta.recipe_id } : {}),
+          ...(typeof call.stepMeta?.trigger_source === 'string' ? { trigger_source: call.stepMeta.trigger_source } : {}),
+          ...(typeof call.stepMeta?.run_id === 'string' ? { run_id: call.stepMeta.run_id } : {}),
+        });
+      }
 
       case 'mail-mark': {
         if (!dispatchers.mailMark) {

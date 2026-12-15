@@ -1,5 +1,6 @@
 import { canonicalizeEmail, isContactAnnualDate, isMailboxAddress, isMentionOnlyEmail,
-  type ContactAdditionalIdentifiers, type ContactRecord, type MailingAddress } from '@recued/contracts';
+  type ContactAdditionalIdentifiers, type ContactMailAutomationAddress, type ContactRecord, type ContactStopListAddress,
+  type ContactStopListEntry, type MailingAddress } from '@recued/contracts';
 import { e } from '@recued/ui-shared';
 
 export interface ContactQuickValue { key: string; kind: 'email' | 'phone' | 'address'; value: string }
@@ -7,7 +8,34 @@ export interface ContactQuickActionState {
   copy_blocked?: boolean;
   copy?: { key: string; busy: boolean; error?: boolean; text?: string };
   download?: { error: boolean; text: string };
+  mailAutomation?: {
+    addresses: readonly ContactMailAutomationAddress[];
+    pending?: string;
+    feedback?: { email: string; text: string };
+  };
+  /** D-410 slice 12a, step 1 — each address's place on the owner's stop list, beside its pause. */
+  stopList?: {
+    addresses: readonly ContactStopListAddress[];
+    pending?: string;
+    feedback?: { email: string; text: string };
+  };
 }
+
+/** D-410 slice 12a, step 1 — the stop list on a contact's page (Purpose, §3.2): an address on it gets no message
+ *  nobody asked for, whoever would send it, and only the owner takes one off. */
+export const CONTACT_STOP_LIST_WORDS = {
+  add: 'Add to stop list',
+  take_off: 'Take off stop list',
+  add_label: (address: string): string => `Add ${address} to your stop list`,
+  take_off_label: (address: string): string => `Take ${address} off your stop list`,
+} as const;
+
+/** Why an address is on the stop list, as its contact's page says it: the person asked, in the message that did, or
+ *  the owner put them there. */
+export const contactStopListNote = (entry: ContactStopListEntry): string =>
+  entry.added_by === 'automation'
+    ? `On your stop list: they asked not to get messages nobody asked for${entry.message?.subject ? `, in “${entry.message.subject}”` : ''}.`
+    : 'On your stop list: no message nobody asked for goes to them.';
 
 export const formatContactMailingAddress = (address: MailingAddress): string =>
   [address.address1, address.address2, address.city, address.state, address.zip, address.country]
@@ -54,11 +82,28 @@ export const renderContactValueActions = (
   const copying = state?.copy?.busy && state.copy.key === value.key;
   const href = value.kind === 'phone' ? contactPhoneHref(value.value) : null;
   const feedback = state?.copy?.key === value.key && state.copy.text ? state.copy : null;
+  const automation = state?.mailAutomation;
+  const setting = value.kind === 'email' ? automation?.addresses.find(row => row.email === canonicalizeEmail(value.value)) : undefined;
+  const automationLabel = setting?.paused ? 'Resume automated email' : 'Pause automated email';
+  const saving = setting && automation?.pending === setting.email;
+  const automationFeedback = setting && automation?.feedback?.email === setting.email ? automation.feedback : undefined;
+  const stopList = state?.stopList;
+  const listing = value.kind === 'email' ? stopList?.addresses.find(row => row.email === canonicalizeEmail(value.value)) : undefined;
+  const listingSaving = listing && stopList?.pending === listing.email;
+  const listingFeedback = listing && stopList?.feedback?.email === listing.email ? stopList.feedback : undefined;
+  const listingLabel = listing?.entry ? CONTACT_STOP_LIST_WORDS.take_off_label(value.value) : CONTACT_STOP_LIST_WORDS.add_label(value.value);
   return `<span class="data-contact-quick-actions">
     <button type="button" class="data-button" ${actionAttribute}="copy-contact-value" data-contact-quick-key="${e(value.key)}"
       data-contact-quick-focus="copy-${e(value.key)}" aria-label="${e(`Copy ${label}: ${value.value}`)}"${state?.copy?.busy || state?.copy_blocked ? ' aria-disabled="true"' : ''}${copying ? ' aria-busy="true"' : ''}>${copying ? 'Copying…' : 'Copy'}</button>
     ${href ? `<a class="data-button" href="${e(href)}" data-contact-quick-focus="call-${e(value.key)}" aria-label="${e(`Call ${value.value}`)}">Call</a>` : ''}
+    ${setting ? `<button type="button" class="data-button" ${actionAttribute}="change-contact-mail-automation" data-contact-quick-key="${e(value.key)}"
+      data-contact-quick-focus="automation-${e(value.key)}" aria-label="${e(`${automationLabel} for ${value.value}`)}"${automation?.pending ? ' aria-disabled="true"' : ''}${saving ? ' aria-busy="true"' : ''}>${saving ? 'Saving…' : automationLabel}</button>` : ''}
     ${feedback ? `<span class="data-contact-quick-feedback" role="${feedback.error ? 'alert' : 'status'}">${e(feedback.text!)}</span>` : ''}
+    ${automationFeedback ? `<span class="data-contact-quick-feedback" role="alert">${e(automationFeedback.text)}</span>` : ''}
+    ${listing ? `<button type="button" class="data-button" ${actionAttribute}="change-contact-stop-list" data-contact-quick-key="${e(value.key)}"
+      data-contact-quick-focus="stop-list-${e(value.key)}" aria-label="${e(listingLabel)}"${stopList?.pending ? ' aria-disabled="true"' : ''}${listingSaving ? ' aria-busy="true"' : ''}>${listingSaving ? 'Saving…' : listing.entry ? CONTACT_STOP_LIST_WORDS.take_off : CONTACT_STOP_LIST_WORDS.add}</button>` : ''}
+    ${listing?.entry ? `<span class="data-contact-quick-note">${e(contactStopListNote(listing.entry))}</span>` : ''}
+    ${listingFeedback ? `<span class="data-contact-quick-feedback" role="alert">${e(listingFeedback.text)}</span>` : ''}
   </span>`;
 };
 
@@ -162,6 +207,7 @@ export const CONTACT_QUICK_ACTION_STYLES = `
 .data-contact-quick-actions .data-button { min-height:44px; padding:6px 10px; font-size:12px; text-decoration:none; }
 .data-contact-quick-actions [aria-disabled="true"] { opacity:.65; cursor:default; }
 .data-contact-quick-feedback { font-size:12px; color:var(--fg-muted); }
+.data-contact-quick-note { flex-basis:100%; font-size:12px; color:var(--fg-muted); overflow-wrap:anywhere; }
 .data-contact-quick-feedback[role="alert"] { color:var(--danger,var(--fg)); }
 .data-contact-identifier { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; font-size:14px; overflow-wrap:anywhere; }
 .data-contact-value.data-contact-identifiers { display:grid; gap:8px; margin:0; }

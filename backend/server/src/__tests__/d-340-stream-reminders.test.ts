@@ -10,7 +10,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AssetRule, SituationAgendaStatus, SituationFact, YoursCommandResult } from '@recued/contracts';
 import {
-  createAskDeliveryStore, createAskStore, createNotificationBlock, createNotificationSettingsStore, createUiChannel,
+  createAskDeliveryStore, createAskStore, createNotificationBlock, createNotificationSettingsStore, createUiChannel, mintAskId,
   type AskDeliveryEnvelope, type AskDeliveryRecord, type Channel, type NotificationSettings, type PendingAsk,
 } from '@recued/notification';
 import type { WsClient } from '../ws-server.js';
@@ -21,6 +21,7 @@ import { createScheduledSituations } from '../situations/scheduled-situations.js
 import { createYoursService } from '../situations/yours-service.js';
 import { makeYoursHandlers } from '../situations/yours-handler.js';
 import { createSituationStore } from '../storage/situation-store.js';
+import { createOccurrenceReminderStore } from '../storage/occurrence-reminder-store.js';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
 import { createContractStore } from '../storage/contract-store.js';
 import { autoRegisterRecuedBuiltinSources } from '../work-entity-source-boot.js';
@@ -139,12 +140,12 @@ describe('D-340 slice 3 — the day\'s reminders wait for the daily stream and g
     const quote = quotedClosingDay(quoting(`${lead!.title}\n${lead!.text}`), '2026-10-19')!;
     expect(quote).toEqual({ title: 'Your day · Mon 19 Oct', from: '2026-10-19', to: '2026-10-19', reminders: true });
     expect(closingDayNote(quote, items)).toContain('\n1. If they did not mention every item above (not the notice\'s Reminders, which they answer separately), '
-      + 'first ask about each one they left out');
+      + 'ask once about the ones they left out');
     // A stream with none, and a day's item called "Reminders", as before.
     for (const text of ['Agenda\n07:00 Run 5 km', 'Agenda\n07:00 Reminders']) {
       const plain = quotedClosingDay(quoting(`${lead!.title}\n${text}`), '2026-10-19')!;
       expect(plain).toEqual({ title: 'Your day · Mon 19 Oct', from: '2026-10-19', to: '2026-10-19' });
-      expect(closingDayNote(plain, items)).toContain('\n1. If they did not mention every item above, first ask about each one they left out');
+      expect(closingDayNote(plain, items)).toContain('\n1. If they did not mention every item above, ask once about the ones they left out');
     }
   });
 
@@ -268,5 +269,71 @@ describe('D-340 slice 3 — the day\'s reminders wait for the daily stream and g
     f.store.writeSetting('situations.streams', { daily: { day: 'tomorrow', reminders: true }, weekly: { reminders: true } });
     expect((await f.agenda()).streams!.daily.settings.reminders).toBe(false);
     expect((await f.agenda()).streams!.weekly.settings.reminders).toBe(false);
+  });
+});
+
+describe('D-410 slice 10 — the daily stream\'s one delivery carries its other parts\' asks, after the reminders\'', () => {
+  /** A Notify first notice, as that part of the stream hands it on (§4.1). */
+  const notice = (n: number) => ({ ask_id: mintAskId(), message: { title: `Goes in 1 hour: Reply ${n}`, text: `Reply ${n}.` },
+    options: [{ id: 'stop', label: 'Stop' }, { id: 'stop_all', label: 'Stop all' }],
+    handler: { kind: 'ai_automation.notify_first', payload: { hold_run_id: `run-${n}` } } });
+  const lead = { title: 'Your day · Mon 19 Oct', text: 'Reminders\n1. Boiler\n\nWaiting to go\n2. Reply 1\n3. Reply 2' };
+  const asks = (f: ReturnType<typeof fixture>) => createAskStore(createSQLiteCollection<PendingAsk>(f.db, 'pending_asks'));
+  const toMessenger = (f: ReturnType<typeof fixture>) => f.envelopes.filter(envelope => envelope.destination.id === 'owner-telegram');
+
+  it('carries them after the reminders, numbered after them, in its one envelope, each answered by its own part', async () => {
+    const f = fixture();
+    await f.put('Boiler');
+    await f.stream();
+    const reminders = f.reminders.streamReminders();
+    expect(reminders).toHaveLength(1);
+    const carried = [notice(1), notice(2)];
+    expect(await f.reminders.sendWithStream({ reminders, carried, lead, channels: null }))
+      .toMatchObject({ lead_channels: ['telegram'], delivered: ['telegram'] });
+    expect(f.titles()).toEqual([['Boiler', 'Goes in 1 hour: Reply 1', 'Goes in 1 hour: Reply 2']]);
+    expect(toMessenger(f)[0]!.lead).toEqual(lead);
+    // Each is its own part's ask, answered through its own handler, never a reminder's.
+    expect(await asks(f).get(carried[0]!.ask_id)).toMatchObject({ status: 'open', handler_kind: 'ai_automation.notify_first' });
+    expect(createOccurrenceReminderStore(f.db).occurrenceForAsk(carried[0]!.ask_id)).toBeNull();
+    // The reminder went with them: it does not go again on its own.
+    await f.reminders.tick();
+    expect(toMessenger(f)).toHaveLength(1);
+  });
+
+  it('with no reminders, carries them alone under its lead, keeping nothing of the reminders\'; with neither, carries '
+    + 'nothing', async () => {
+    const f = fixture();
+    await f.stream();
+    expect(await f.reminders.sendWithStream({ reminders: [], lead, channels: null })).toBeNull();
+    expect(await f.reminders.sendWithStream({ reminders: [], carried: [], lead, channels: null })).toBeNull();
+    expect(f.envelopes).toEqual([]);
+    expect(await f.reminders.sendWithStream({ reminders: [], carried: [notice(1)], lead, channels: null }))
+      .toMatchObject({ lead_channels: ['telegram'], delivered: ['telegram'] });
+    expect(f.titles()).toEqual([['Goes in 1 hour: Reply 1']]);
+    expect(toMessenger(f)[0]!.lead).toEqual(lead);
+    expect(createOccurrenceReminderStore(f.db).pending()).toEqual([]);
+  });
+
+  it('a restart that replays its delivery closes what it carried, never sends it open: that part carries it again', async () => {
+    const f = fixture();
+    await f.put('Boiler');
+    await f.stream();
+    const [reminder] = f.reminders.streamReminders();
+    const carried = notice(1);
+    // Reserved, as the stream does just before it sends, and the server stopped there.
+    createOccurrenceReminderStore(f.db).reserve({
+      delivery: { group_id: 'stream-cut-short', asks: [reminder!.ask, carried], destinations: [{ id: 'owner-ui', channel: 'ui' }, telegram], lead },
+      points: [{ occurrence_id: reminder!.occurrence_id, point_key: reminder!.point_key, on: '2026-10-19', ask_id: reminder!.ask.ask_id,
+        skipped_keys: reminder!.skipped_keys }],
+      carried: [carried.ask_id],
+    }, at('07:30'));
+    f.setClock(at('07:31'));
+    await f.reminders.tick();
+    const [envelope] = toMessenger(f);
+    expect(envelope!.asks.map(ask => ask.ask_id)).toEqual([reminder!.ask.ask_id, carried.ask_id]);
+    expect(envelope!.closed_ask_ids).toEqual([carried.ask_id]);
+    expect(await asks(f).get(carried.ask_id)).toMatchObject({ status: 'handled' });
+    expect((await asks(f).get(carried.ask_id))!.answer).toBeUndefined();
+    expect(await asks(f).get(reminder!.ask.ask_id)).toMatchObject({ status: 'open' });
   });
 });

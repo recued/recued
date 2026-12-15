@@ -21,6 +21,14 @@ const nowAt = (iso: string): TransformContext => ctx({ now: () => new Date(iso),
 const period = (p: Record<string, unknown>, c: TransformContext) => date_period(p, c) as { start: string; end: string } | null;
 
 describe('date_format — time_zone', () => {
+  it('formats the weekday of a calendar day or of an instant on the selected clock', () => {
+    expect(date_format({ date: '2027-06-12', format: 'dddd', time_zone: LA }, ctx())).toBe('Saturday');
+    const instant = '2027-06-12T01:00:00Z';
+    expect(date_format({ date: instant, format: 'dddd YYYY-MM-DD HH:mm', time_zone: LA }, ctx()))
+      .toBe('Friday 2027-06-11 18:00');
+    expect(date_format({ date: instant, format: 'dddd', time_zone: TOKYO }, ctx())).toBe('Saturday');
+  });
+
   it('prints the instant on the clock of the zone it names', () => {
     expect(date_format({ date: '2026-10-07T16:00:00Z', format: 'YYYY-MM-DD HH:mm', time_zone: LA }, ctx())).toBe('2026-10-07 09:00');
     expect(date_format({ date: at('2026-10-07T16:00:00Z'), format: 'YYYY-MM-DD HH:mm', time_zone: TOKYO }, ctx())).toBe('2026-10-08 01:00');

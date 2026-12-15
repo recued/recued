@@ -483,11 +483,17 @@ const endpoint: ReceptionEndpointContext = {
   kind: 'intake_form_packet',
 };
 
+// Rows carry `endpoint_id` because the real store's always do. The GET scopes
+// the form nonce to the row's id, so a row without one mints a nonce that the
+// POST, redeeming under the routed id, can never find.
 const registry = (config: IntakeFormConfig) => ({
   findById: (endpointId: string) => endpointId === ENDPOINT_ID
-    ? { metadata: config }
+    ? { endpoint_id: ENDPOINT_ID, metadata: config }
     : null,
-  verifyBearer: () => ({ kind: 'ok', endpoint: { kind: 'intake_form', metadata: config } }),
+  verifyBearer: () => ({
+    kind: 'ok',
+    endpoint: { endpoint_id: ENDPOINT_ID, kind: 'intake_form', metadata: config },
+  }),
 });
 
 describe('D-200 Slice 6g.2 public intake pair identity', () => {

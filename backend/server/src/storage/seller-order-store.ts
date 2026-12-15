@@ -250,6 +250,9 @@ export interface SellerOrderStore {
   getOrder(order_key: string): SellerOrder | null;
   /** The visitor's confirm leg (§6.3a) carries ONLY the handle. */
   getOrderByHandle(order_handle: string): SellerOrder | null;
+  /** D-410 ruling 33 — the order a provider's payment paid (its `provider_payment_id`, Stripe's payment intent), the
+   *  newest when several name it; null when none does. A dispute names the payment it disputes. */
+  getOrderByPayment(provider: string, provider_payment_id: string): SellerOrder | null;
   listOrders(query?: SellerOrderListQuery): SellerOrder[];
   /** D-309 — when a customer's PAID orders for one package were paid, first and
    *  last; null when there are none. The key is the order's own snapshot of what
@@ -261,6 +264,13 @@ export interface SellerOrderStore {
   quoteOrder(input: SellerOrderQuoteInput): SellerOrderMutationResult;
   attachOrderPayment(input: SellerOrderAttachPaymentInput): SellerOrderMutationResult;
   confirmOrderPayment(input: SellerOrderConfirmPaymentInput): SellerOrderMutationResult;
+  /** D-410 part 5d — told of each order {@link confirmOrderPayment} moves to `paid`, once, after the move commits: a
+   *  replay that changes nothing tells nobody. Every path that confirms a payment passes here, so a listener hears all
+   *  of them. A listener's failure is its own: the payment stands. Returns the way to stop listening. */
+  onPaid(listener: (order: SellerOrder) => void): () => void;
+  /** D-410 part 5d, step 3b — told of each order a mutation changed, as it stands after the change commits: a phase
+   *  moved, an artifact pinned, a payment confirmed. A no-op tells nobody, and a listener's failure is its own. */
+  onChanged(listener: (order: SellerOrder) => void): () => void;
   /** D-196 renewal — the ONLY way a `provider_invoice`-keyed order reaches
    *  `paid`. The session-shaped {@link confirmOrderPayment} cannot serve it
    *  honestly: its correlation fence compares a provider-read
@@ -390,12 +400,18 @@ export const createSellerOrderStore = (
 ): SellerOrderStore => {
   ensureSellerSchema(db);
   const newHandle = opts.newHandle ?? defaultSellerOrderHandleFactory;
+  /** D-410 part 5d — who is told of an order confirmed paid (`onPaid`), and of every change to one (`onChanged`). */
+  const paidListeners = new Set<(order: SellerOrder) => void>();
+  const changedListeners = new Set<(order: SellerOrder) => void>();
 
   const getOrderStmt = db.prepare(
     `SELECT * FROM ${SELLER_ORDERS_TABLE} WHERE order_key = ?`,
   );
   const getOrderByHandleStmt = db.prepare(
     `SELECT * FROM ${SELLER_ORDERS_TABLE} WHERE order_handle = ?`,
+  );
+  const getOrderByPaymentStmt = db.prepare(
+    `SELECT * FROM ${SELLER_ORDERS_TABLE} WHERE provider = ? AND provider_payment_id = ? ORDER BY created_at DESC LIMIT 1`,
   );
   const paidOrderSpanStmt = db.prepare(`
     SELECT MIN(paid_at) AS first_paid_at, MAX(paid_at) AS last_paid_at
@@ -433,7 +449,7 @@ export const createSellerOrderStore = (
     requireWholeNumber(expected_revision, 'expected_revision');
     requireWholeNumber(now, 'now');
 
-    return db.transaction((): SellerOrderMutationResult => {
+    const mutated = db.transaction((): SellerOrderMutationResult => {
       const order = readOrder(key);
       if (order === null) {
         throw new SellerStoreValidationError(`order '${key}' does not exist`);
@@ -457,6 +473,13 @@ export const createSellerOrderStore = (
 
       return { result: 'updated', order: readOrder(key)! };
     })();
+    // D-410 part 5d, step 3b — told after the change commits, and only for a change.
+    if (mutated.result === 'updated') {
+      for (const listener of [...changedListeners]) {
+        try { listener(mutated.order); } catch { /* a listener's failure is its own: the change stands */ }
+      }
+    }
+    return mutated;
   };
 
   /** The ONE place a correlation is built. It takes the ORDER because
@@ -596,6 +619,12 @@ export const createSellerOrderStore = (
       return row === undefined ? null : orderFromRow(row);
     },
 
+    getOrderByPayment(provider, provider_payment_id) {
+      if (provider === '' || provider_payment_id === '') return null;
+      const row = getOrderByPaymentStmt.get(provider, provider_payment_id) as OrderRow | undefined;
+      return row === undefined ? null : orderFromRow(row);
+    },
+
     paidOrderSpan(input) {
       const row = paidOrderSpanStmt.get(input.customer_id, input.entitlement_key) as
         { first_paid_at: number | null; last_paid_at: number | null };
@@ -717,7 +746,7 @@ export const createSellerOrderStore = (
     confirmOrderPayment(input) {
       const evidence = input.evidence;
 
-      return mutate(input.order_key, input.expected_revision, input.now, (order) => {
+      const confirmed = mutate(input.order_key, input.expected_revision, input.now, (order) => {
         if (order.phase === 'paid') return null;
 
         // ⛔ F5. Reaching `paid` requires ALL of the following, checked HERE and
@@ -779,6 +808,20 @@ export const createSellerOrderStore = (
           expires_at: null,
         };
       });
+      if (confirmed.result === 'updated' && confirmed.order.phase === 'paid') {
+        for (const listener of [...paidListeners]) {
+          try { listener(confirmed.order); } catch { /* a listener's failure is its own: the payment stands */ }
+        }
+      }
+      return confirmed;
+    },
+    onPaid(listener) {
+      paidListeners.add(listener);
+      return () => { paidListeners.delete(listener); };
+    },
+    onChanged(listener) {
+      changedListeners.add(listener);
+      return () => { changedListeners.delete(listener); };
     },
 
     confirmOrderRenewalPayment(input) {

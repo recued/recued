@@ -1,4 +1,4 @@
-import { RECORDS_MAX_CAUSAL_DEPTH } from '@recued/contracts';
+import { RECORDS_MAX_CAUSAL_DEPTH, type RecordsWatcherAttempt } from '@recued/contracts';
 
 import type { RecordsStore } from './store.js';
 import type { RecordsSubscriberBinding } from './subscribers.js';
@@ -17,7 +17,7 @@ export interface RecordsOutboxRuntime {
   /** Re-check recipe body, trigger registration, grants/config and revocation
    * against the exact installed binding before crossing a side-effect seam. */
   admit(subscriber: RecordsSubscriberBinding): boolean | Promise<boolean>;
-  deliver(dispatch: RecordsWatcherDispatch): Promise<void>;
+  deliver(dispatch: RecordsWatcherDispatch): Promise<void | { attempt: RecordsWatcherAttempt; error?: string }>;
 }
 
 export interface RecordsOutboxDrainResult {
@@ -78,8 +78,10 @@ export const drainRecordsOutboxOnce = async (
       }
       continue;
     }
+    let attempt: RecordsWatcherAttempt | undefined;
+    let failure: string | undefined;
     try {
-      await runtime.deliver({
+      const response = await runtime.deliver({
         event,
         subscriber,
         mutation_context: {
@@ -88,19 +90,22 @@ export const drainRecordsOutboxOnce = async (
           watcher_digest: subscriber.binding_digest,
         },
       });
-      if (store.acknowledgeDelivery(event.event_id, subscriber.binding_digest)) {
-        result.delivered += 1;
-      }
+      attempt = response?.attempt;
+      failure = response?.error;
     } catch (error) {
       // ⛔ NOT RUN IS NOT FAILED. Counted as a retry, ten restarts at the wrong
       // moment dead-lettered a watcher event.
       if (error instanceof RecordsOutboxStopping) throw error;
-      const reason = error instanceof Error ? error.message : String(error);
-      const maxRetries = options.max_retries ?? 10;
-      if (store.failDelivery(event.event_id, subscriber.binding_digest, reason, maxRetries)) {
-        if (delivery.retry_count + 1 >= maxRetries) result.dead_lettered += 1;
-        else result.retried += 1;
-      }
+      failure = error instanceof Error ? error.message : String(error);
+    }
+    if (failure === undefined) {
+      if (store.acknowledgeDelivery(event.event_id, subscriber.binding_digest, attempt)) result.delivered += 1;
+      continue;
+    }
+    const maxRetries = options.max_retries ?? 10;
+    if (store.failDelivery(event.event_id, subscriber.binding_digest, failure, maxRetries, attempt)) {
+      if (delivery.retry_count + 1 >= maxRetries) result.dead_lettered += 1;
+      else result.retried += 1;
     }
   }
   return result;

@@ -6,12 +6,15 @@
  *  for the closed system-channel set (`schedule`, `reactive`).
  */
 
+import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { createInternalToolRegistry } from '@recued/middleware/internal-tool-registry/index.js';
 
 import {
   type Checkpoint,
+  type Commit,
   type ContractSnapshot,
+  type Dish,
   type ExecutionSource,
   type IngredientManifest,
   type RecipeDefinition,
@@ -20,6 +23,7 @@ import {
 import {
   createAuditLogStore,
   createCheckpointStore,
+  createCommitStore,
   createInMemoryCollection,
   type ActivityEntry,
   type AuditEntry,
@@ -28,12 +32,16 @@ import {
 
 import { createEventBus } from '../events/bus.js';
 import { buildChatToolRegistryInputs } from '../chat-tool-handlers.js';
+import { createDishStore } from '../dish-store.js';
 import {
   _testing as executeHandlerTesting,
   handleExecute,
+  handleRpcExecute,
   type ExecuteHandlerDeps,
 } from '../execute-handler.js';
+import { makeExecutionFeedHandlers } from '../execution-feed-handler.js';
 import { createManifestRegistry, type ManifestRegistry } from '../manifest-loader.js';
+import { ensureMemorySchema } from '../memory-schema.js';
 import { _testing } from '../mcp-server.js';
 import {
   gateRecipeAgainstPolicy,
@@ -1332,6 +1340,92 @@ describe('D-153 P2.C handleExecute — user policy gate wiring', () => {
 });
 
 describe('D-153 P2.C rpc execute handler — user execution_source wiring', () => {
+  it('prepares a fresh owner run from a recorded entry refusal and checks the recipe again at dispatch', async () => {
+    const ingredient = 'retry-fixture-http';
+    const recipe = buildRecipe({
+      recipe_id: 'retry-fixture',
+      variables: {
+        query: { type: 'text', label: 'Query' },
+        limit: { type: 'number', label: 'Limit' },
+        include_done: { type: 'boolean', label: 'Include done' },
+        group: { type: 'enum', label: 'Group', options: ['open', 'closed'] },
+        access_token: { type: 'text', label: 'Access token' },
+        signing_value: { type: 'secret', label: 'Signer' },
+      },
+      steps: [ingredientStep('read', ingredient)],
+      output: { render: [] },
+    });
+    const config = { query: 'renewal', limit: 12, include_done: false };
+    const auditLog = mkAuditLog();
+    const checkpointStore = createCheckpointStore(createInMemoryCollection<Checkpoint>());
+    const commitStore = createCommitStore(createInMemoryCollection<Commit>());
+    const owner = buildWsClient({ client_kind: 'webclient', user_id: 'retry-owner' });
+    const db = new Database(':memory:');
+    try {
+      db.exec('CREATE TABLE audit_entries (key TEXT PRIMARY KEY, data TEXT NOT NULL)');
+      ensureMemorySchema(db);
+      const dishStore = createDishStore(db);
+      const dish: Dish = {
+        dish_id: 'dsh_retry_fixture', recipe_id: recipe.recipe_id, publisher_id: 'local',
+        name: 'Weekly renewals', is_default: true, enabled: true, config_overlay: {}, created_at: 1000,
+      };
+      dishStore.set(dish);
+      const deps = makeDeps(recipe, [], { auditLog, checkpointStore, commitStore, dishStore });
+      const feed = makeExecutionFeedHandlers({
+        db, auditLog, checkpointStore, commitStore, serverInstanceId: 'server-test-1',
+        retryRecipeOf: (id, dishId) => dishId === dish.dish_id && dishStore.get(dishId)
+          ? deps.recipeStore.get(id) : null,
+      })!.handlers;
+      const blocked = await handleRpcExecute(deps, {
+        recipe_id: recipe.recipe_id,
+        dish_id: dish.dish_id,
+        trigger_source: 'manual',
+        config: { ...config, group: 'removed', access_token: 'old-token', signing_value: 'old-secret' },
+      }, owner);
+      expect(blocked).toMatchObject({ success: false, steps: [], errors: [{ code: 'RECIPE_POLICY_DENIED' }] });
+      const args = { run_id: blocked.run_id! };
+      const original = (await auditLog.get(args.run_id))!;
+      const detail = await feed['execution.get'](args, owner);
+      expect(detail.run.prepare_retry_available).toBe(true);
+      expect(JSON.stringify(detail)).not.toMatch(/old-token|old-secret/u);
+
+      const prepare = feed['execution.retry.prepare'];
+      const other = { ...owner, user_id: 'another-user' };
+      expect((await feed['execution.get'](args, other)).run.prepare_retry_available).toBeUndefined();
+      await expect(prepare(args, other)).rejects.toMatchObject({ code: 'run_retry_unavailable' });
+      await expect(prepare(args, { ...owner, instance_id: null })).rejects.toMatchObject({ code: 'unauthorized' });
+      await expect(prepare(args, { ...owner, client_kind: 'bridge' })).rejects.toMatchObject({ code: 'unauthorized' });
+      const [error] = original.errors!;
+      await auditLog.append({ ...original, run_id: 'mid-run', errors: [{ ...error!, error_id: 'gateway-refusal' }] });
+      await expect(prepare({ run_id: 'mid-run' }, owner)).rejects.toMatchObject({ code: 'run_retry_unavailable' });
+
+      deps.executorConfig.manifests.register(buildHttpManifest(ingredient));
+      const prepared = await prepare(args, owner);
+      expect(prepared).toEqual({ recipe_id: recipe.recipe_id, recipe_hash: original.recipe_hash, dish_id: dish.dish_id, config });
+      expect(await auditLog.listRecent(10)).toHaveLength(2);
+      const retryArgs = {
+        recipe_id: prepared.recipe_id, expected_recipe_hash: prepared.recipe_hash,
+        dish_id: prepared.dish_id, config: prepared.config, trigger_source: 'manual',
+      };
+      deps.recipeStore.register({ ...recipe, version: recipe.version + 1 });
+      await expect(prepare(args, owner)).rejects.toMatchObject({ code: 'run_retry_unavailable' });
+      await expect(handleRpcExecute(deps, retryArgs, owner)).rejects.toMatchObject({ code: 'recipe_changed' });
+      deps.recipeStore.register(recipe);
+      dishStore.delete(dish.dish_id);
+      await expect(prepare(args, owner)).rejects.toMatchObject({ code: 'run_retry_unavailable' });
+      dishStore.set(dish);
+
+      const retried = await withJsonFetch({ body: 'retry succeeded' }, () => handleRpcExecute(deps, retryArgs, owner));
+      expect(retried.success).toBe(true);
+      expect(retried.run_id).toBeDefined();
+      expect(retried.run_id).not.toBe(args.run_id);
+      expect(await auditLog.get(retried.run_id!)).toMatchObject({ dish_id: dish.dish_id });
+      expect(await auditLog.get(args.run_id)).toMatchObject({ commit_status: 'failed' });
+    } finally {
+      db.close();
+    }
+  });
+
   it('threads client user_id and client_token_id into the ExecuteRequest execution_source', () => {
     const req = executeHandlerTesting.buildRpcExecuteRequest(
       { recipe_id: 'rpc-source' },

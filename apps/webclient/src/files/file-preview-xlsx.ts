@@ -4,12 +4,19 @@ import { XlsxPreviewError, type XlsxParts } from './xlsx-model.js';
 import { mountSpreadsheetFinder, spreadsheetAddress } from './spreadsheet-finder.js';
 
 const PAGE_ROWS = 50;
+export type XlsxPreviewPosition = { kind: 'xlsx'; sheet: number };
 
-export const renderXlsxPreview = async (doc: Document, host: HTMLElement, bytes: Uint8Array, signal: AbortSignal): Promise<void> => {
+export const renderXlsxPreview = async (
+  doc: Document, host: HTMLElement, bytes: Uint8Array, signal: AbortSignal,
+  options: { compact?: boolean; initialPosition?: XlsxPreviewPosition; onPosition?: (read: () => XlsxPreviewPosition) => void } = {},
+): Promise<void> => {
   const parts = await readPreviewWorker<XlsxParts>(doc, 'xlsx', bytes, signal);
   if (!parts || signal.aborted) return;
   const workbook = parseXlsxWorkbook(doc, parts);
-  let selected = Math.max(0, workbook.sheets.findIndex(sheet => !sheet.hidden)), page = 0;
+  const initialSheet = options.initialPosition?.sheet;
+  let selected = initialSheet !== undefined && workbook.sheets[initialSheet]
+    ? initialSheet : Math.max(0, workbook.sheets.findIndex(sheet => !sheet.hidden));
+  let page = 0;
   let data: XlsxSheetData | undefined;
   const positions = new Map<number, { page: number; top: number; left: number }>();
   const root = doc.createElement('section'); root.className = 'xlsx-preview'; root.setAttribute('aria-label', 'Spreadsheet preview');
@@ -22,6 +29,14 @@ export const renderXlsxPreview = async (doc: Document, host: HTMLElement, bytes:
   });
   const choice = doc.createElement('span'); choice.className = 'xlsx-preview-choice'; choice.append(select);
   select.value = String(selected); label.append(choice); controls.append(label);
+  const tools = options.compact ? doc.createElement('details') : undefined;
+  const toolbar = tools ? doc.createElement('div') : controls;
+  if (tools) {
+    tools.className = 'file-preview-tools';
+    const summary = doc.createElement('summary'); summary.textContent = 'Find and go to cell';
+    tools.append(summary);
+    toolbar.className = 'file-preview-toolbar'; toolbar.append(controls, tools);
+  }
   const range = doc.createElement('p'); range.className = 'xlsx-preview-range'; range.setAttribute('role', 'status');
   const error = doc.createElement('p'); error.className = 'xlsx-preview-error'; error.setAttribute('role', 'alert'); error.hidden = true;
   const grid = doc.createElement('div'); grid.className = 'xlsx-preview-grid'; grid.tabIndex = 0;
@@ -32,7 +47,7 @@ export const renderXlsxPreview = async (doc: Document, host: HTMLElement, bytes:
   const button = (text: string) => { const control = doc.createElement('button'); control.type = 'button'; control.textContent = text; return control; };
   const previous = button('Previous rows'), next = button('Next rows'); navigation.append(previous, next);
   const note = doc.createElement('p'); note.className = 'xlsx-preview-note';
-  root.append(style, controls, range, error, grid, navigation, note); host.append(root);
+  root.append(style, toolbar, range, error, grid, navigation, note); host.append(root);
 
   const drawPage = () => {
     if (!data || signal.aborted) return;
@@ -87,7 +102,7 @@ export const renderXlsxPreview = async (doc: Document, host: HTMLElement, bytes:
   }, { signal });
   previous.addEventListener('click', () => { if (!signal.aborted && data && page > 0) { finder.manualNavigation(); page--; drawPage(); } }, { signal });
   next.addEventListener('click', () => { if (!signal.aborted && data && (page + 1) * PAGE_ROWS < data.rowCount) { finder.manualNavigation(); page++; drawPage(); } }, { signal });
-  const finder = mountSpreadsheetFinder({ doc, root, table, grid, signal,
+  const finder = mountSpreadsheetFinder({ doc, root, table, grid, signal, disclosure: tools,
     sheets: workbook.sheets.map(sheet => sheet.name + (sheet.hidden ? ' (hidden)' : '')), currentSheet: () => selected,
     read: sheet => {
       const values = sheet === selected && data ? data : parseXlsxSheet(doc, workbook, workbook.sheets[sheet]!);
@@ -106,7 +121,9 @@ export const renderXlsxPreview = async (doc: Document, host: HTMLElement, bytes:
       page = Math.floor((cell.row - 1) / PAGE_ROWS); drawPage();
     },
   });
-  controls.after(finder.element);
+  if (tools) tools.append(finder.element);
+  else controls.after(finder.element);
+  options.onPosition?.(() => ({ kind: 'xlsx', sheet: selected }));
   drawSheet();
 };
 

@@ -8,6 +8,7 @@
  */
 
 import type { EntityFieldPrivacy } from './pii-alias.js';
+import type { SavedDataView } from './saved-data-views.js';
 
 export const RECORDS_DECIMAL_SCALE = 4;
 export const RECORDS_DEFAULT_PAGE_SIZE = 50;
@@ -533,10 +534,14 @@ export const recordsPrincipalFromExecutionSource = (source: {
   channel?: string;
   actor?: string;
   contract_id?: string;
+  ai_automation?: unknown;
 }): string | null => {
   if (typeof source.contract_id === 'string' && source.contract_id.length > 0) {
     return source.contract_id;
   }
+  // D-410 slice 3 (§15.1) — an AI automation's turn is never the owner's: a customer's case does not write the
+  // owner's Records as the owner. Any `ai_automation` on the source counts, a malformed one too: fail closed.
+  if (source.ai_automation !== undefined) return null;
   if (source.actor === 'user_self') return 'user_self';
   if (source.actor === 'system'
     && ['schedule', 'reactive', 'housekeeping'].includes(source.channel ?? '')) {
@@ -564,6 +569,8 @@ export interface RecordsFieldSnapshot {
   description?: string;
   privacy?: EntityFieldPrivacy;
   source_operation?: string;
+  /** Opt-in retained from a verified Records declaration. */
+  owner_editable?: true;
 }
 
 export interface RecordsEntitySnapshot {
@@ -682,11 +689,16 @@ export interface RecordsSearchResult {
 
 export type RecordsMutationCause =
   | 'recipe'
+  | 'owner_field_edit'
   | 'owner_delete'
   | 'migration'
   | 'retention'
   | 'uninstall_purge'
-  | 'owner_bulk_delete';
+  | 'owner_bulk_delete'
+  | 'owner_trash'
+  | 'owner_import_undo'
+  | 'owner_duplicate_merge'
+  | 'owner_retainer_close';
 
 export interface RecordsEventPointer {
   event_id: string;
@@ -723,22 +735,46 @@ export interface RecordsChangeCursor {
  *  whenever a watcher was failing — the moment the owner most needs to see them. */
 export interface RecordsChangeQuery {
   owner: RecordsPackRef;
-  /** Exclusive keyset lower bound — the reviewer's stored watermark. Omitted
-   *  reads from the oldest retained event. */
+  /** Exclusive keyset lower bound for an unbound feed. Omit to start at the oldest retained event. */
   after?: RecordsChangeCursor;
   /** Restrict to one entity. */
   entity?: string;
+  /** Read pending changes for this saved Records view, starting at its stored review mark. */
+  review_view_id?: string;
   /** 1..500; defaults to 100. */
   limit?: number;
 }
 
+export interface RecordsChange extends RecordsEventPointer {
+  /** Retained delivery evidence for this exact event. */
+  triggered_runs?: RecordsTriggeredRun[];
+  /** The exact update has a retained, owner-only review. */
+  review_available?: true;
+}
+
+export interface RecordsChangeReviewRequest {
+  owner: RecordsPackRef;
+  event_id: string;
+}
+
+export interface RecordsChangeReview {
+  event_id: string;
+  entity: string;
+  id: string;
+  revision: number;
+  fields: Array<{ field: string; before: unknown; after: unknown }>;
+  undo: { receipt_id: string; check_result?: true } | { unavailable: string };
+}
+
 export interface RecordsChangeFeed {
-  changes: RecordsEventPointer[];
+  changes: RecordsChange[];
+  /** The saved view revision used to read pending changes. Present when selective review is supported. */
+  review_view?: Pick<SavedDataView, 'id' | 'revision' | 'review'>;
   /** Where to resume. ⚠ ABSENT ON AN EMPTY PAGE, and the caller must then KEEP
    *  its existing watermark — treating absent as "reset" would re-show the
    *  whole history the next time anything changed. */
   next?: RecordsChangeCursor;
-  /** The limit truncated this page; call again with `next`. Derived by reading
+  /** The limit truncated this page. Derived by reading
    *  one row past the limit, so it is exact rather than "the page came back full". */
   has_more: boolean;
 }
@@ -748,6 +784,8 @@ export interface RecordsExecutionCall {
   args: Record<string, unknown>;
   principal: string;
   recipe_digest?: string;
+  /** Host execution identity used to find an exact import receipt from its run. */
+  import_run_id?: string;
   /** Host-minted run lease. The Records store validates this against its
    * process-local namespace admission registry when an update/uninstall fence
    * is active; recipe/config/context data can never mint a useful value. */
@@ -802,6 +840,7 @@ export interface RecordsKindSummary {
   kind: string;
   rows: number;
   payload_bytes: number;
+  can_review_duplicates?: true;
 }
 
 export interface RecordsRetentionPolicy {
@@ -930,14 +969,32 @@ export interface RecordsOwnerRecordDiagnostics {
 export interface RecordsOwnerGetResponse {
   record: RecordsFriendlyRecord | null;
   diagnostics: RecordsOwnerRecordDiagnostics | null;
+  /** D-410 slice 2 — which runs nobody watched made or changed this record, newest first, each with its run (§8, §17).
+   *  Absent when none did. */
+  made_or_changed?: import('./run-record-ledger.js').RunLedgerEntry[];
+  /** Identity of the returned row, including after an incarnation-guarded read. */
+  verified_incarnation?: string;
+  /** This paired client can open the inspected record's change history. */
+  history_available?: true;
+  related_records_available?: true;
 }
 
 export type RecordsOutboxStatus = 'pending' | 'delivered' | 'dead_letter';
 
-export interface RecordsOutboxDeliveryDiagnostic {
-  binding_digest: string;
+export interface RecordsWatcherAttempt {
+  outcome: 'succeeded' | 'skipped' | 'failed' | 'awaiting_approval' | 'awaiting_peer';
+  /** Only when execution saved an audit entry. */
+  run_id?: string;
+}
+
+export interface RecordsTriggeredRun {
   recipe_id: string;
   status: RecordsOutboxStatus;
+  last_attempt?: RecordsWatcherAttempt;
+}
+
+export interface RecordsOutboxDeliveryDiagnostic extends RecordsTriggeredRun {
+  binding_digest: string;
   retry_count: number;
   error?: string;
 }
@@ -987,12 +1044,46 @@ export interface RecordsOwnerSearchRequest {
   cursor?: string;
   limit?: number;
   include_orphaned?: boolean;
+  /** Count groups across all matching rows, before applying the page cursor. */
+  group_by?: string;
+  /** Narrow the returned rows to one group. Null selects the missing/empty value group. */
+  group_key?: RecordsGroupKey;
+}
+
+export type RecordsGroupKey = string | boolean | null;
+
+export interface RecordsGroupCounts {
+  group_by: string;
+  groups: Array<{ key: RecordsGroupKey; count: number }>;
+  /** False if the group limit omitted keys. The displayed counts remain exact. */
+  complete: boolean;
+}
+
+export interface RecordsOwnerSearchResult extends RecordsSearchResult {
+  group_counts?: RecordsGroupCounts;
 }
 
 export interface RecordsOwnerGetRequest {
   owner: RecordsPackRef;
   entity: string;
   id: string;
+  expected_incarnation?: string;
+}
+
+export const isRecordsRowIncarnation = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
+
+export interface RecordsHistoryRequest extends RecordsOwnerGetRequest {
+  expected_incarnation: string;
+  /** Exclusive upper revision bound within this record's lifetime. Omit for the newest page. */
+  before_revision?: number;
+  limit?: number;
+}
+
+export interface RecordsHistoryPage {
+  changes: RecordsChange[];
+  /** Present when an older page is available. */
+  next_before_revision?: number;
 }
 
 export interface RecordsOwnerDeleteRequest extends RecordsOwnerGetRequest {

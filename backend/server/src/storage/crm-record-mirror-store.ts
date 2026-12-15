@@ -67,6 +67,9 @@ export interface MirrorMetaRange {
 }
 
 export interface MirrorListOptions {
+  /** Exact or connection-qualified target identity, applied before the limit. */
+  target_id?: string;
+  target_prefix?: string;
   /** case-insensitive substring on `json_extract(meta, '$.name')`. */
   name_contains?: string;
   /** lowercased exact match on `json_extract(meta, '$.email')`. */
@@ -313,6 +316,14 @@ export const createCrmRecordMirrorStore = (db: Database.Database): CrmRecordMirr
     const limit = Math.min(Math.max(opts.limit ?? MIRROR_DEFAULT_LIMIT, 1), MIRROR_MAX_LIMIT);
     const where: string[] = ['scope = ?'];
     const args: unknown[] = [scope];
+    if (opts.target_id !== undefined) {
+      where.push('target_id = ?');
+      args.push(opts.target_id);
+    }
+    if (opts.target_prefix !== undefined) {
+      where.push("target_id LIKE ? ESCAPE '\\'");
+      args.push(`${escapeLikeWildcards(opts.target_prefix)}%`);
+    }
     if (opts.name_contains !== undefined && opts.name_contains.length > 0) {
       where.push("LOWER(json_extract(meta, '$.name')) LIKE ? ESCAPE '\\'");
       args.push(`%${escapeLikeWildcards(opts.name_contains.toLowerCase())}%`);

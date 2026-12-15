@@ -1,11 +1,16 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
-  assetDateAt, calendarDayMs, COMMITMENT_STATEMENT_MAX, evaluateAssetRuleClock,
-  type Asset, type AssetRule, type AssetRuleClock, type Commitment,
+  asCurrencyCode, assetDateAt, assetIntervalAnchor, assetOdometerValue, assetServiceDueReason, ASSET_SERVICE_CORRECTION_SOURCE_PREFIX, ASSET_SERVICE_VISIT_SOURCE_PREFIX,
+  calendarDayMs, COMMITMENT_STATEMENT_MAX, evaluateAssetRuleClock, isAssetDate, isAssetOdometer, YOURS_SERVICE_COST_MAX_MINOR_DIGITS,
+  type Asset, type AssetOdometer, type AssetRule, type AssetRuleClock, type Commitment,
+  type YoursAssetServiceCorrection, type YoursAssetServiceCorrectionInput, type YoursAssetServiceCorrectionReview, type YoursAssetServiceCost,
+  type YoursAssetServiceLog, type YoursAssetServiceVisit, type YoursServiceAppointmentChange, type YoursServiceAppointmentChoices,
+  type YoursServiceDue, type YoursSnapshot,
 } from '@recued/contracts';
 import type { WorkEntityStore } from '../storage/work-entity-store.js';
 import { createAssetOccurrenceStore, type AssetOccurrence } from '../storage/asset-occurrence-store.js';
+import { createAssetServiceVisitStore } from '../storage/asset-service-visit-store.js';
 import { createWorkEntityEdgeStore, ensureWorkEntityEdgeSchema } from '../storage/work-entity-edge-store.js';
 import { createWorkEntityResolver } from '../work-entity-resolver.js';
 import { handleWorkEntityCommitmentClose } from '../work-entity-crud-handler.js';
@@ -13,15 +18,44 @@ import { classifyCommitmentDueStatus } from '../work-entity-due-status-sweep.js'
 import type { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
 import { assetIntervalCycle, assetObjectiveCycle, assetOccurrenceClock, objectiveCycleNumber } from './asset-interval-cycle.js';
 import { createAssetClockStore } from '../storage/asset-clock-store.js';
-import { assetClockRows, assetPlaceLabels, assetRenewal, assetRuleTimings, isTravelDocument } from './asset-rule-timing.js';
+import { assetClockRows, assetPlaceLabels, assetRenewal, assetRuleReadings, assetRuleTimings, isTravelDocument } from './asset-rule-timing.js';
+import { readServiceAppointmentRef, type createServiceAppointmentCalendar } from '../collections/calendar/service-appointments.js';
 
 const occurrenceId = (asset: string, rule: string, cycle: string): string =>
   `occurrence-${createHash('sha256').update(JSON.stringify([asset, rule, cycle])).digest('hex')}`;
 const live = (asset: Asset | null): asset is Asset & { status: 'active' | 'lent' } => asset !== null && asset.deleted_at == null && ['active', 'lent'].includes(asset.status);
+const SERVICE_DATE = 'last_serviced_on';
+const SERVICE_DATE_PATH = `dates.${SERVICE_DATE}`;
+const serviceRules = (asset: Asset) => asset.rules.filter(rule =>
+  rule.enabled && rule.when.kind === 'interval' && rule.when.field === SERVICE_DATE);
+const serviceOdometer = (value: unknown): AssetOdometer => {
+  if (!isAssetOdometer(value)) throw new Error('Enter the actual service odometer in miles or kilometers.');
+  return { value: value.value, unit: value.unit };
+};
+
+const serviceMileageRules = (rules: AssetRule[], on: string, odometer: AssetOdometer | null): AssetRule[] =>
+  rules.map(rule => {
+    if (rule.when.kind !== 'interval' || !rule.when.mileage) return rule;
+    const { last_service: _prior, ...interval } = rule.when.mileage;
+    const value = odometer ? assetOdometerValue(odometer, interval.unit) : undefined;
+    if (value !== undefined && value + interval.every > Number.MAX_SAFE_INTEGER)
+      throw new Error('The next mileage target is out of range.');
+    const mileage = { ...interval, ...(value !== undefined ? { last_service: { on, value } } : {}) };
+    return { ...rule, when: { ...rule.when, mileage } };
+  });
+
+const serviceCost = (cost: YoursAssetServiceCost): YoursAssetServiceCost => {
+  const currency = asCurrencyCode(cost?.currency), amount_minor = cost?.amount_minor;
+  if (!currency || typeof amount_minor !== 'string' || amount_minor.length > YOURS_SERVICE_COST_MAX_MINOR_DIGITS
+    || !/^(0|[1-9]\d*)$/u.test(amount_minor)) throw new Error('Enter a non-negative service cost and its three-letter currency code.');
+  return { amount_minor, currency };
+};
 /** A long rule title and asset name are shortened to the commitment's limit
  * rather than failing the clock: a statement the store refuses stops nothing else. */
-const statementFor = (rule: AssetRule, asset: Asset, question: boolean): string => {
-  const text = question ? `Last done date needed: ${rule.title} · ${asset.name}` : `${rule.title} · ${asset.name}`;
+const statementFor = (rule: AssetRule, asset: Asset, clock: AssetRuleClock): string => {
+  const reason = assetServiceDueReason(clock.mileage);
+  const text = clock.question ? `Last done date needed: ${rule.title} · ${asset.name}`
+    : `${rule.title} · ${asset.name}${reason ? ` · ${reason}` : ''}`;
   return text.length <= COMMITMENT_STATEMENT_MAX ? text : `${text.slice(0, COMMITMENT_STATEMENT_MAX - 1)}…`;
 };
 export interface AssetOccurrenceServiceDeps {
@@ -31,6 +65,7 @@ export interface AssetOccurrenceServiceDeps {
   timeZone: () => string;
   now?: () => number;
   isVaultUnlocked?: () => boolean;
+  serviceCalendar?: ReturnType<typeof createServiceAppointmentCalendar>;
   withdraw?: (occurrence_id: string) => Promise<void>;
   /** Idempotent downstream rule-event sink, keyed by occurrence id. */
   emitRule?: (input: { occurrence: AssetOccurrence; asset: Asset; rule: AssetRule; clock: AssetRuleClock }) => Promise<void>;
@@ -53,11 +88,20 @@ export interface AssetOccurrenceService {
   /** Confirmed evidence records its REAL date, including after strict lapse. */
   recordLastDone(input: { asset_id: string; rule_id: string; on: string; evidence_ref: string; confirmed: boolean }): Promise<void>;
   recordRenewal(input: { asset_id: string; rule_id: string; on: string; evidence_ref: string; confirmed: boolean }): Promise<void>;
+  serviceVisits(asset: Asset, offset: number, canAttachReceipt: boolean): YoursSnapshot['asset_service_visits'];
+  serviceAppointmentChoices(query: string): YoursServiceAppointmentChoices;
+  setServiceAppointment(input: YoursServiceAppointmentChange): void;
+  reviewServiceCorrection(input: YoursAssetServiceCorrectionInput): YoursAssetServiceCorrectionReview;
+  correctServiceVisit(input: YoursAssetServiceCorrection): Promise<void>;
+  logServiceVisit(input: YoursAssetServiceLog, retainReceipt?: (
+    selection: NonNullable<YoursAssetServiceLog['receipt']>,
+  ) => NonNullable<YoursAssetServiceVisit['receipt']>): Promise<{ advanced: boolean }>;
 }
 
 export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): AssetOccurrenceService => {
   const now = deps.now ?? Date.now;
   const rows = createAssetOccurrenceStore(deps.db);
+  const visits = createAssetServiceVisitStore(deps.db);
   const clockIndex = createAssetClockStore(deps.db);
   ensureWorkEntityEdgeSchema(deps.db);
   const edges = createWorkEntityEdgeStore(deps.db);
@@ -69,6 +113,103 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
       ? `${base}-${rule.reaction.occurrence === 'action' ? 'action' : 'notice'}` : base;
   };
   const log = deps.log ?? (error => console.warn('[asset-occurrences] an asset’s clocks will retry', error));
+  const serviceClass = (asset: Asset) => asset.class_id === 'vehicle' || asset.class_id === 'boiler';
+  const canCorrectService = (asset: Asset) => {
+    if (asset.deleted_at != null || asset.sync_state !== 'live') return false;
+    const source = deps.work.getSource(asset.source_id);
+    return source?.source_kind === 'builtin' && source.write_capable;
+  };
+  const canLogService = (asset: Asset) => live(asset) && serviceClass(asset) && canCorrectService(asset);
+  const serviceClock = (asset: Asset, rule: AssetRule, occurrences: AssetOccurrence[], at: number, timeZone: string) => {
+    const cycle = assetIntervalCycle({ asset, rule, occurrences, readCommitment: deps.work.readCommitment, now: at, timeZone });
+    return evaluateAssetRuleClock(asset, rule, { now: at, timeZone, readings: assetRuleReadings(deps.work, asset.id, rule), ...(cycle ? { cycle } : {}) });
+  };
+  const correctionInput = (input: YoursAssetServiceCorrectionInput): YoursAssetServiceCorrectionInput => {
+    if (!input || typeof input.asset_id !== 'string' || !input.asset_id.trim() || typeof input.visit_id !== 'string'
+      || !/^[a-zA-Z0-9:_-]{16,160}$/u.test(input.visit_id)
+      || typeof input.request_id !== 'string' || !/^[a-zA-Z0-9:_-]{16,160}$/u.test(input.request_id)
+      || !Number.isSafeInteger(input.expected_revision) || input.expected_revision < 1) throw new Error('Choose a saved service visit to correct.');
+    const work_performed = typeof input.work_performed === 'string' ? input.work_performed.trim() : '';
+    if (!work_performed || work_performed.length > 2000) throw new Error('Describe the work performed in 2,000 characters or fewer.');
+    const { asset_id, visit_id, request_id, expected_revision, serviced_on, cost, odometer } = input;
+    return { asset_id, visit_id, request_id, expected_revision, serviced_on, work_performed,
+      ...(cost !== undefined ? { cost: cost === null ? null : serviceCost(cost) } : {}),
+      ...(odometer !== undefined ? { odometer: odometer === null ? null : serviceOdometer(odometer) } : {}) };
+  };
+  const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const appointmentSlot = (asset: Asset, rule: AssetRule, clock: AssetRuleClock) => {
+    const anchor = asset.field_sources[SERVICE_DATE_PATH];
+    const cycle = digest([asset.id, asset.created_at, rule.id, clock.cycle, anchor?.ref, anchor?.at]);
+    const saved = visits.appointment(asset.id, rule.id, cycle);
+    return { cycle, saved, revision: digest([cycle, clock.due_on, saved?.revision]) };
+  };
+  const planServiceCorrection = (input: YoursAssetServiceCorrectionInput) => {
+    const { asset_id, visit_id, serviced_on } = input;
+    const at = now(), timeZone = deps.timeZone();
+    if (!isAssetDate(serviced_on) || serviced_on > assetDateAt(at, timeZone)) throw new Error('Choose the actual service date, today or earlier.');
+    const asset = deps.work.readAsset(asset_id);
+    const visit = visits.get(asset_id, visit_id);
+    if (!asset || !canCorrectService(asset) || !visit) throw new Error('This service visit is unavailable.');
+    if (visit.revision !== input.expected_revision) throw new Error('The service visit changed. Refresh its history and try again.');
+    const dateChanged = serviced_on !== visit.serviced_on;
+    const cost = input.cost === undefined ? visit.cost : input.cost;
+    const costChanged = cost?.amount_minor !== visit.cost?.amount_minor || cost?.currency !== visit.cost?.currency;
+    const odometer = input.odometer === undefined ? visit.odometer : input.odometer;
+    const odometerChanged = odometer?.value !== visit.odometer?.value || odometer?.unit !== visit.odometer?.unit;
+    if (odometer && asset.class_id !== 'vehicle') throw new Error('Odometer readings belong to vehicles.');
+    if (!dateChanged && input.work_performed === visit.work_performed && !costChanged && !odometerChanged) {
+      throw new Error('Change the service date, work performed, cost, or odometer.');
+    }
+
+    const previous = asset.field_sources[SERVICE_DATE_PATH];
+    const currentDate = asset.dates[SERVICE_DATE];
+    const previousRef = previous?.kind === 'owner' ? previous.ref : '';
+    const fromCorrection = previousRef.startsWith(ASSET_SERVICE_CORRECTION_SOURCE_PREFIX);
+    const anchorId = fromCorrection
+      ? visits.correction(asset_id, previousRef.slice(ASSET_SERVICE_CORRECTION_SOURCE_PREFIX.length).split('|')[0]!)?.anchor_visit_id
+      : previousRef.startsWith(ASSET_SERVICE_VISIT_SOURCE_PREFIX) ? previousRef.slice(ASSET_SERVICE_VISIT_SOURCE_PREFIX.length).split('|')[0] : undefined;
+    const currentVisit = anchorId ? visits.get(asset_id, anchorId) : undefined;
+    // An independently entered service date belongs to its own evidence.
+    let anchor: { id: string; serviced_on: string } | null = null;
+    if (dateChanged && currentDate && currentVisit?.serviced_on === currentDate && (currentVisit.id === visit_id || serviced_on > currentDate)) {
+      const other = visits.latestOther(asset_id, visit_id);
+      const latest = other && other.serviced_on > serviced_on ? other : { id: visit_id, serviced_on };
+      if (latest.id !== currentVisit.id || latest.serviced_on !== currentDate) anchor = latest;
+    }
+    if (!anchor && odometerChanged && currentVisit?.id === visit_id && currentVisit.serviced_on === currentDate)
+      anchor = { id: visit_id, serviced_on };
+    const clockChanged = anchor !== null && anchor.serviced_on !== currentDate;
+    // Moving ownership between visits on the same date keeps the same clock.
+    const clockRevision = clockChanged ? digest(['service.correct', input.request_id]) : previousRef.split('|')[1] ?? '';
+    const sourceRef = `${ASSET_SERVICE_CORRECTION_SOURCE_PREFIX}${input.request_id}|${clockRevision}`;
+    const rules = serviceRules(asset);
+    const dueDates: YoursAssetServiceCorrectionReview['due_dates'] = [];
+    const mileageTargets: NonNullable<YoursAssetServiceCorrectionReview['mileage_targets']> = [];
+    let nextRules: AssetRule[] | undefined;
+    if (anchor) {
+      const anchorOdometer = anchor.id === visit_id ? odometer : visits.get(asset_id, anchor.id)?.odometer ?? null;
+      if (asset.rules.some(rule => rule.when.kind === 'interval' && rule.when.mileage)) {
+        nextRules = serviceMileageRules(asset.rules, anchor.serviced_on, anchorOdometer);
+      }
+      const occurrences = rows.byAsset(asset_id);
+      const next: Asset = { ...asset, rules: nextRules ?? asset.rules, dates: { ...asset.dates, [SERVICE_DATE]: anchor.serviced_on },
+        field_sources: { ...asset.field_sources, [SERVICE_DATE_PATH]: { kind: 'owner', ref: sourceRef, at } } };
+      for (const rule of rules) {
+        const before = serviceClock(asset, rule, occurrences, at, timeZone);
+        const after = serviceClock(next, next.rules.find(item => item.id === rule.id)!, occurrences, at, timeZone);
+        if (before.due_on !== after.due_on)
+          dueDates.push({ rule_id: rule.id, title: rule.title, before: before.due_on, after: after.due_on });
+        if (after.mileage && before.mileage?.target !== after.mileage.target)
+          mileageTargets.push({ rule_id: rule.id, title: rule.title, unit: after.mileage.unit,
+            before: before.mileage?.target ?? null, after: after.mileage.target });
+      }
+    }
+    const revision = digest([input, asset.source_id, asset.status, currentDate, previous, rules, anchor, timeZone, dueDates,
+      ...(nextRules ? [nextRules, mileageTargets] : [])]);
+    return { asset, visit, anchor, sourceRef, dateChanged, nextRules, review: { revision, due_dates: dueDates,
+      ...(mileageTargets.length ? { mileage_targets: mileageTargets } : {}),
+      ...(costChanged ? { cost_change: { before: visit.cost, after: cost } } : {}) } };
+  };
   let ticking = false;
   const close = async (row: AssetOccurrence, to: 'fulfilled' | 'cancelled'): Promise<void> => {
     if (!row.commitment_id) { await deps.withdraw?.(row.id); return; }
@@ -107,7 +248,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
       let commitment_id: string | null = null;
       if (rule.reaction.occurrence === 'action') {
         const result = deps.work.ensureCommitment({ id: `commitment-${id}`, source_id: 'recued.commitment', direction: 'outbound',
-          statement: statementFor(rule, asset, clock.question),
+          statement: statementFor(rule, asset, clock),
           derivation: 'rule_emitted', expiry_policy: rule.expiry_policy,
           ...(clock.due_on ? { promised_for_at: calendarDayMs(clock.due_on)! } : {}),
           ...(asset.holder_contact ? { counterparty_contact_id: asset.holder_contact } : {}),
@@ -143,7 +284,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
         const completion = rows.completion(row.id);
         const answeredAt = completion?.answered_at ?? commitment.lifecycle_changed_at;
         const when = rule.when;
-        if (when.kind === 'interval') {
+        if (when.kind === 'interval' && !when.mileage) {
           const on = completion?.confirmed_on ?? assetDateAt(answeredAt, deps.timeZone());
           // Preserve a more recent confirmed last-done (late evidence may have
           // already advanced it). The owner's tap authorizes this fact update.
@@ -213,7 +354,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
       desired: asset.belongs_to ? [{ local_field: 'belongs_to', target_kind: 'asset', target_local_id: asset.belongs_to,
         target_scoped_key: `work:asset:local:${asset.belongs_to}` }] : [] }, at);
     for (const rule of enabled.values()) {
-      const history = rule.when.kind === 'objective' ? deps.work.assetReadingHistory(asset.id, rule.when.field) : [];
+      const history = assetRuleReadings(deps.work, asset.id, rule);
       const priorRows = previous.filter(row => row.rule_id === rule.id && row.trigger_kind === 'rule');
       const objectiveCycle = assetObjectiveCycle({ rule, occurrences: priorRows, readCommitment: deps.work.readCommitment });
       let clock = evaluateAssetRuleClock(asset, rule, { now: at, timeZone: deps.timeZone(), readings: history,
@@ -236,7 +377,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
       }
       if (rule.when.kind === 'interval' && asset.dates[rule.when.field]) {
         const cycle = assetIntervalCycle({ asset, rule, occurrences: priorRows, readCommitment: deps.work.readCommitment, now: at, timeZone: deps.timeZone() });
-        clock = evaluateAssetRuleClock(asset, rule, { now: at, timeZone: deps.timeZone(), cycle });
+        clock = evaluateAssetRuleClock(asset, rule, { now: at, timeZone: deps.timeZone(), readings: history, cycle });
       }
       const targetId = identity(asset.id, rule, clock.cycle);
       // §5.1 — a later expiry with no reminder due yet renewed the open obligation,
@@ -258,7 +399,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
             const reading = asset.readings[rule.when.field]; const sign = rule.when.direction === 'rising' ? 1 : -1;
             if (reading && (reading.value - rule.when.target) * sign >= 0 && existing.promised_for_at !== undefined && due !== undefined) due = Math.min(due, existing.promised_for_at);
           }
-          const statement = statementFor(rule, asset, clock.question);
+          const statement = statementFor(rule, asset, clock);
           if (existing.promised_for_at !== due || existing.statement !== statement || existing.expiry_policy !== rule.expiry_policy) {
             const due_status = classifyCommitmentDueStatus({ ...existing, promised_for_at: due }, at, undefined, deps.timeZone());
             const updated = deps.work.writeCommitment({ ...existing, promised_for_at: due, statement, expiry_policy: rule.expiry_policy, due_status,
@@ -282,8 +423,11 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
     const parent = deps.work.readAsset(id);
     if (!parent || parent.deleted_at != null) { edges.deleteForTarget('asset', id); edges.tombstoneForRecord('recued.asset', id, now()); return; }
     if (live(parent)) return;
-    for (const child of deps.work.listAssetChildren(id)) {
-      if (!live(child)) continue;
+    for (const item of deps.work.listAssetChildren(id)) {
+      // Earlier children may have awaited a reconcile. Confirm this link before
+      // applying retirement, including while assets are being replaced.
+      const child = deps.work.readAsset(item.id);
+      if (!live(child) || child.belongs_to !== id || child.created_at !== item.created_at) continue;
       if (child.retirement === 'part') {
         const retired = deps.work.writeAsset({ id: child.id, source_id: child.source_id, source: { kind: 'owner', ref: `retirement:${id}` }, status: parent.status }, now());
         deps.dispatchers.ruleAssetWritten(retired, child);
@@ -317,6 +461,163 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
   };
   return {
     reconcileAsset, retireAsset,
+    serviceVisits(asset, offset, canAttachReceipt) {
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid service history page');
+      const can_log = canLogService(asset);
+      if (!can_log && visits.latestDate(asset.id) === null) return undefined;
+      const at = now(); const timeZone = deps.timeZone();
+      const occurrences = can_log ? rows.byAsset(asset.id) : [];
+      const next_due = can_log ? serviceRules(asset).flatMap((rule): YoursServiceDue[] => {
+        try {
+          const clock = serviceClock(asset, rule, occurrences, at, timeZone);
+          if (isAssetDate(clock.due_on)) {
+            const due = { rule_id: rule.id, title: rule.title, due_on: clock.due_on, ...(clock.mileage ? { mileage: clock.mileage } : {}) };
+            if (!deps.serviceCalendar) return [due];
+            const { saved, revision } = appointmentSlot(asset, rule, clock);
+            return [{ ...due, appointment_revision: revision,
+              ...(saved?.event ? { appointment: deps.serviceCalendar.read(saved.event) } : {}) }];
+          }
+        } catch (error) { log(error); }
+        return [];
+      }) : [];
+      const history = deps.db.transaction(() => ({ ...visits.page(asset.id, offset), cost_summary: visits.costSummary(asset.id) }))();
+      return { asset_id: asset.id, can_log, can_attach_receipt: can_log && canAttachReceipt,
+        ...(canCorrectService(asset) ? { can_correct: true as const } : {}), today: assetDateAt(at, timeZone),
+        next_due, ...history };
+    },
+    serviceAppointmentChoices(query) {
+      if (typeof query !== 'string' || query.length > 256) throw new Error('Enter a Calendar search up to 256 characters.');
+      if (!deps.serviceCalendar) throw new Error('Calendar appointments are unavailable.');
+      return deps.serviceCalendar.choices(query.trim());
+    },
+    setServiceAppointment(input) {
+      const calendar = deps.serviceCalendar;
+      if (!calendar) throw new Error('Calendar appointments are unavailable.');
+      const { asset_id, rule_id, expected_revision } = input;
+      const event = input.event === null ? null : readServiceAppointmentRef(input.event);
+      if (typeof asset_id !== 'string' || !asset_id || typeof rule_id !== 'string' || !rule_id
+        || typeof expected_revision !== 'string' || !/^[0-9a-f]{64}$/u.test(expected_revision) || event === undefined) {
+        throw new Error('Choose a service and a saved Calendar event.');
+      }
+      deps.db.transaction(() => {
+        const asset = deps.work.readAsset(asset_id);
+        const rule = asset && serviceRules(asset).find(rule => rule.id === rule_id);
+        if (!asset || !canLogService(asset) || !rule) throw new Error('This service is unavailable.');
+        const clock = serviceClock(asset, rule, rows.byAsset(asset_id), now(), deps.timeZone());
+        if (!isAssetDate(clock.due_on)) throw new Error('This service needs a due date before you can link an appointment.');
+        const { cycle, saved, revision } = appointmentSlot(asset, rule, clock);
+        if (JSON.stringify(saved?.event ?? null) === JSON.stringify(event)) return;
+        if (revision !== expected_revision) throw new Error('This service or appointment changed. Reopen it to continue.');
+        if (event && calendar.read(event).state !== 'booked') throw new Error('This event is unavailable. Choose a current Calendar event.');
+        visits.setAppointment(asset_id, rule_id, cycle, randomUUID(), event);
+      }).immediate();
+    },
+    reviewServiceCorrection(input) {
+      return deps.db.transaction(() => planServiceCorrection(correctionInput(input)).review)();
+    },
+    async correctServiceVisit(raw) {
+      const input = correctionInput(raw), { asset_id, request_id, visit_id, serviced_on } = input;
+      if (typeof raw.review_revision !== 'string' || !/^[a-f0-9]{64}$/u.test(raw.review_revision)) throw new Error('Review the service correction first.');
+      const requestDigest = digest([input, raw.review_revision]);
+      const outcome = deps.db.transaction(() => {
+        const replay = visits.correction(asset_id, request_id);
+        if (replay) {
+          if (replay.request_digest !== requestDigest) throw new Error('This request already saved a different correction.');
+          return { reconcile: replay.anchor_visit_id !== null };
+        }
+        const plan = planServiceCorrection(input);
+        if (plan.review.revision !== raw.review_revision) throw new Error('The service schedule changed. Review the correction again.');
+        const at = now();
+        visits.correct(asset_id, plan.visit, input, requestDigest, plan.anchor?.id ?? null, at);
+        if (plan.dateChanged) rows.correctServiceDate(asset_id, ASSET_SERVICE_VISIT_SOURCE_PREFIX + visit_id, serviced_on);
+        if (!plan.anchor) return { reconcile: false };
+        const updated = deps.work.writeAsset({ id: asset_id, source_id: plan.asset.source_id,
+          source: { kind: 'owner', ref: plan.sourceRef }, dates: { [SERVICE_DATE]: plan.anchor.serviced_on },
+          ...(plan.nextRules ? { rules: plan.nextRules } : {}) }, at);
+        return { reconcile: true, before: plan.asset, updated };
+      }).immediate();
+      if (outcome.updated) deps.dispatchers.ruleAssetWritten(outcome.updated, outcome.before);
+      if (outcome.reconcile) await reconcileAsset(asset_id);
+    },
+    async logServiceVisit(input, retainReceipt) {
+      const { asset_id, request_id, serviced_on, receipt } = input;
+      const at = now(); const timeZone = deps.timeZone();
+      if (typeof asset_id !== 'string' || !asset_id.trim()) throw new Error('Choose a vehicle or boiler.');
+      if (typeof request_id !== 'string' || !/^[a-zA-Z0-9:_-]{16,160}$/u.test(request_id)) throw new Error('A stable service request is required.');
+      if (!isAssetDate(serviced_on)) throw new Error('Choose the actual service date, today or earlier.');
+      const work_performed = typeof input.work_performed === 'string' ? input.work_performed.trim() : '';
+      if (!work_performed || work_performed.length > 2000) throw new Error('Describe the work performed in 2,000 characters or fewer.');
+      if (receipt !== undefined && (!receipt || typeof receipt.file_id !== 'string' || !receipt.file_id || receipt.file_id.length > 256
+        || typeof receipt.selection_revision !== 'string' || !receipt.selection_revision || receipt.selection_revision.length > 256)) {
+        throw new Error('Choose a receipt from Files.');
+      }
+      const cost = input.cost === undefined ? undefined : serviceCost(input.cost);
+      const odometer = input.odometer === undefined ? undefined : serviceOdometer(input.odometer);
+      const requestDigest = digest([serviced_on, work_performed, receipt?.file_id, receipt?.selection_revision,
+        ...(cost ? [cost] : []), ...(odometer ? [{ odometer }] : [])]);
+      const saved = deps.db.transaction(() => {
+        const replay = visits.get(asset_id, request_id);
+        if (replay) {
+          if (replay.request_digest !== requestDigest) throw new Error('This request already logged different service details. Open a new service log.');
+          return { advanced: replay.advanced === 1 };
+        }
+        if (serviced_on > assetDateAt(at, timeZone)) throw new Error('Choose the actual service date, today or earlier.');
+        const asset = deps.work.readAsset(asset_id);
+        if (!asset || !canLogService(asset)) throw new Error('Choose an active local vehicle or boiler.');
+        if (odometer && asset.class_id !== 'vehicle') throw new Error('Odometer readings belong to vehicles.');
+        const advanced = serviced_on > (asset.dates[SERVICE_DATE] ?? '') && serviced_on > (visits.latestDate(asset_id) ?? '');
+        const rules = serviceRules(asset);
+        if (advanced && !odometer && rules.some(rule => rule.when.kind === 'interval' && rule.when.mileage))
+          throw new Error('Enter the odometer at service to start the next mileage interval.');
+        if (receipt && !retainReceipt) throw new Error('Saved receipts are unavailable.');
+        const retained = receipt && retainReceipt?.(receipt);
+        visits.insert(asset_id, { id: request_id, serviced_on, work_performed,
+          ...(retained ? { receipt: retained } : {}), ...(cost ? { cost } : {}), ...(odometer ? { odometer } : {}) }, requestDigest, advanced, at);
+        if (!advanced) return { advanced };
+
+        visits.clearAppointments(asset_id);
+        const occurrences = rows.byAsset(asset_id);
+        const nextRules = asset.rules.some(rule => rule.when.kind === 'interval' && rule.when.mileage)
+          ? serviceMileageRules(asset.rules, serviced_on, odometer ?? null) : undefined;
+        const evidence_ref = ASSET_SERVICE_VISIT_SOURCE_PREFIX + request_id;
+        const ref = occurrences.some(row => row.cycle.startsWith(`${serviced_on}:`))
+          ? `${evidence_ref}|${digest(['service.log', request_id])}` : evidence_ref;
+        const updated = deps.work.writeAsset({ id: asset_id, source_id: asset.source_id, source: { kind: 'owner', ref },
+          dates: { [SERVICE_DATE]: serviced_on }, ...(nextRules ? { rules: nextRules } : {}) }, at);
+        const settled: Array<{ before: Commitment; after: Commitment }> = [];
+        for (const rule of rules) {
+          const id = identity(asset_id, rule, serviceClock(asset, rule, occurrences, at, timeZone).cycle);
+          const row = occurrences.find(occurrence => occurrence.id === id);
+          const before = row?.commitment_id ? deps.work.readCommitment(row.commitment_id) : null;
+          if (row && odometer && rule.when.kind === 'interval' && rule.when.mileage && before?.lifecycle_state === 'fulfilled'
+            && rows.completion(row.id)?.known === false) {
+            rows.confirmCompletion(row.id, serviced_on, { ...odometer, as_of: calendarDayMs(serviced_on)!, evidence: [{ collection: 'asset', id: asset_id }] });
+          }
+          if (row && before?.lifecycle_state === 'pending' && before.deleted_at == null && before.sync_state === 'live'
+            && before.derivation === 'rule_emitted' && before.source_id === 'recued.commitment') {
+            // A real service fulfills the due item. A request for the missing date
+            // has been answered and can be retired.
+            const after = deps.work.writeCommitment({ ...before, lifecycle_state: row.question ? 'cancelled' : 'fulfilled',
+              lifecycle_changed_at: at, state_changed_at: at, updated_at: at }, at);
+            if (!row.question) rows.recordServiceCompletion(row.id, serviced_on, at, evidence_ref);
+            rows.queueCloseOutcome({ occurrence: row, commitment: after, asset: updated, rule });
+            rows.markCloseProcessed(row.id, at);
+            settled.push({ before, after });
+            if (!row.question) continue;
+          }
+          const evidenceId = createHash('sha256').update(JSON.stringify([asset_id, rule.id, evidence_ref])).digest('hex');
+          rows.recordService({ id: evidenceId, asset_id, rule_id: rule.id, on: serviced_on, evidence_ref, at });
+        }
+        return { advanced, changes: { asset, updated, settled } };
+      }).immediate();
+      if (saved.changes) {
+        const { asset, updated, settled } = saved.changes;
+        deps.dispatchers.ruleAssetWritten(updated, asset);
+        for (const { before, after } of settled) deps.dispatchers.ruleCommitmentWritten(after, before);
+        try { await reconcileAsset(asset_id); } catch (error) { log(error); }
+      }
+      return { advanced: saved.advanced };
+    },
     async completeOccurrence(input) {
       if (!Number.isFinite(input.answered_at) || input.answered_at > now()) throw new Error('Invalid completion time');
       const row = rows.get(input.occurrence_id);
@@ -326,7 +627,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
       // D-325 §15.7 (2026-10-24) — Done on a reminder sent before Done was dropped does not
       // renew a passport: only its new date does. The press settles that reminder; the task
       // stays open, and its next reminder still comes.
-      if (assetRenewal(asset, rule)) return;
+      if (assetRenewal(asset, rule) || (rule.when.kind === 'interval' && rule.when.mileage)) return;
       const commitment = deps.work.readCommitment(row.commitment_id);
       if (!commitment || !['pending', 'fulfilled'].includes(commitment.lifecycle_state)) return;
       const usage = rule.when.kind === 'objective' && rule.when.mode === 'usage';
@@ -348,8 +649,10 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
       let next: Asset = asset;
       deps.db.transaction(() => {
         if (rule.when.kind === 'interval') {
+          const odometer = rule.when.mileage ? serviceOdometer(input.reading) : undefined;
           if (!asset.dates[rule.when.field] || asset.dates[rule.when.field]! < input.on) next = deps.work.writeAsset({ id: asset.id, source_id: asset.source_id,
-            source: { kind: 'owner', ref: `confirmed-completion:${row.id}` }, dates: { [rule.when.field]: input.on } }, now());
+            source: { kind: 'owner', ref: `confirmed-completion:${row.id}` }, dates: { [rule.when.field]: input.on },
+            ...(odometer ? { rules: serviceMileageRules(asset.rules, input.on, odometer) } : {}) }, now());
         } else if (rule.when.kind === 'objective' && rule.when.mode === 'usage' && rule.when.every) {
           const when = rule.when; const reading = input.reading;
           if (!reading || !Number.isFinite(reading.value) || reading.unit !== when.unit || objectiveCycleNumber(rule, row.cycle) === undefined) throw new Error('Confirm the actual service reading in the rule’s unit; a changed rule needs separate review');
@@ -384,7 +687,7 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
           const rule = asset?.rules.find(rule => rule.id === occurrence.rule_id);
           if (!live(asset) || !rule?.enabled || !rule.reaction.emit) { rows.acknowledgeRuleEvent(occurrence.id); continue; }
           const clock = evaluateAssetRuleClock(asset, rule, { now: now(), timeZone: deps.timeZone(),
-            ...(rule.when.kind === 'objective' ? { readings: deps.work.assetReadingHistory(asset.id, rule.when.field) } : {}) });
+            readings: assetRuleReadings(deps.work, asset.id, rule) });
           await deps.emitRule({ occurrence, asset, rule, clock }); rows.acknowledgeRuleEvent(occurrence.id);
         }
         for (const outcome of rows.pendingCloseOutcomes()) {
@@ -405,7 +708,8 @@ export const createAssetOccurrenceService = (deps: AssetOccurrenceServiceDeps): 
       // Approval is an owner action; retain the evidence identity in provenance.
       const updated = deps.work.writeAsset({ id: asset.id, source_id: asset.source_id, source: { kind: 'owner', ref: input.evidence_ref }, dates: { [rule.when.field]: input.on } }, now());
       deps.dispatchers.ruleAssetWritten(updated, asset);
-      for (const row of rows.byAsset(asset.id).filter(row => row.rule_id === rule.id && !row.cycle.startsWith(`${input.on}:`))) {
+      const anchor = assetIntervalAnchor(updated, rule.when.field);
+      for (const row of rows.byAsset(asset.id).filter(row => row.rule_id === rule.id && !row.cycle.startsWith(`${anchor}:`))) {
         if (row.commitment_id && deps.work.readCommitment(row.commitment_id)?.lifecycle_state === 'pending') await close(row, row.question ? 'cancelled' : 'fulfilled');
         const closed = row.commitment_id ? deps.work.readCommitment(row.commitment_id) : null;
         if (closed && closed.lifecycle_state !== 'pending' && row.close_processed_at === null) {

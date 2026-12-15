@@ -1,5 +1,5 @@
-import { ASSET_DOCUMENT_DETAILS_ATTRIBUTE, type Asset, type AssetClassPreset, type AssetRule, type Commitment, type ContactRecord, type Episode, type EpisodeInput, type FileAttachmentSelection, type Link, type Occasion, type ProactiveProposal, type ProactiveSuppression, type ProactiveToday, type SituationAgendaStatus, type SituationCluster, type SituationDeliveryStatus, type YoursAssetSummary, type YoursCommand, type YoursReadRequest, type YoursSnapshot } from '@recued/contracts';
-import type { ChatQueuedTurn } from '@recued/contracts';
+import { ASSET_DOCUMENT_DETAILS_ATTRIBUTE, assetDateAt, evaluateAssetRuleClock, shiftAssetDate, type Asset, type AssetClassPreset, type AssetRule, type Commitment, type ContactRecord, type Episode, type EpisodeInput, type FileAttachmentSelection, type Link, type Occasion, type ProactiveProposal, type ProactiveSuppression, type ProactiveToday, type SituationAgendaStatus, type SituationCluster, type SituationDeliveryStatus, type YoursAssetSummary, type YoursCommand, type YoursReadRequest, type YoursSnapshot } from '@recued/contracts';
+import type { CalendarEventDestinations, ChatQueuedTurn, OccasionCalendarChoice, Task, YoursPursuitHistoryEntry, YoursPursuitMilestone, YoursAssetServiceCorrectionInput, YoursServiceAppointmentEvent } from '@recued/contracts';
 import { compareSavedAssetReading } from '../../../../backend/server/src/asset-reading-comparison.js';
 
 /** UI fixture only. The independent server drive uses the real SQLite stores. */
@@ -13,6 +13,7 @@ export const createYoursFixture = () => {
   (globalThis as { __occurrenceRenewals?: YoursCommand[] }).__occurrenceRenewals = renewals;
   const laterReminders = new Map<string, number>();
   let failRenewal = new URLSearchParams(location.search).has('yours_fail_renewal_once');
+  let failEpisodeSave = new URLSearchParams(location.search).has('yours_episode_fail_save');
   // §15.7 (2026-10-24) — Today's Done on the passport acknowledges its latest reminder.
   let acknowledged = false;
   const factWrites: YoursCommand[] = [];
@@ -42,6 +43,69 @@ export const createYoursFixture = () => {
   const time = Date.parse('2026-10-17T12:00Z');
   const ana: ContactRecord = { _id: 'ana@example.test', _collection: 'contact', email: 'ana@example.test', contact_id: 'ana', name: 'Ana',
     first_seen: time, last_interaction: time, interaction_count: 0, source: 'manual', created_at: time, updated_at: time };
+  const mira: ContactRecord = { ...ana, _id: 'mira@example.test', email: 'mira@example.test', contact_id: 'mira', name: 'Mira' };
+  const lendingDemo = new URLSearchParams(location.search).has('yours_lending');
+  const lending: NonNullable<YoursSnapshot['asset_loans']> = { asset_id: 'projector', can_lend: true, current: null, history: [] };
+  const appointmentDemo = new URLSearchParams(location.search).has('yours_service_appointments');
+  const mileageDemo = new URLSearchParams(location.search).has('yours_service_mileage');
+  const serviceDemo = appointmentDemo || mileageDemo || new URLSearchParams(location.search).has('yours_service_visits');
+  let appointmentLinked = false;
+  // 2026-12-06 (D-342 §35) — the tasks for the demo's reading pursuit, and what the page asked to write.
+  const pursuitTask = (id: string, title: string, completed_at?: number): Task => ({ id, title, done: completed_at !== undefined,
+    ...(completed_at !== undefined ? { completed_at } : {}), pursuit_ids: ['read-books'], created_at: 0, updated_at: 0, blocks_task_ids: [],
+    source_id: 'recued.task', last_seen_at: 0, sync_state: 'live', conflict_policy: 'recued_wins' });
+  const pursuitTasks: Task[] = [pursuitTask('task-done', 'Finish The Trial', Date.parse('2026-10-14T20:00:00'))];
+  const pursuitTaskWrites: Array<Record<string, unknown>> = [];
+  (globalThis as { __pursuitTaskWrites?: typeof pursuitTaskWrites }).__pursuitTaskWrites = pursuitTaskWrites;
+  const calendarAppointment = (): YoursServiceAppointmentEvent | undefined => {
+    const saved = window.__calendarEvent?.saved();
+    if (!saved?.incarnation || saved.event.status === 'cancelled') return;
+    const { source_id, record_id, calendar_id, summary, start_at, is_all_day } = saved.event;
+    return { ref: { slug: 'local', source_id, record_id, calendar_id, received_at: saved.record.received_at,
+      incarnation: saved.incarnation }, title: summary, calendar_name: 'Planning', start_at, is_all_day };
+  };
+  const serviceHistory: NonNullable<YoursSnapshot['asset_service_visits']> = {
+    asset_id: mileageDemo ? 'service-van' : 'kitchen-boiler', can_log: true, can_attach_receipt: true, can_correct: true, today: '2026-10-17', visits: [],
+    next_due: appointmentDemo ? [{ rule_id: 'service', title: 'Service boiler', due_on: '2026-10-21', appointment_revision: 'first' }] : [],
+  };
+  const serviceSnapshot = () => {
+    const history = structuredClone(serviceHistory);
+    if (mileageDemo) {
+      const van = assets.get(serviceHistory.asset_id)!;
+      const rule = van.rules.find(rule => rule.id === 'service')!;
+      const clock = evaluateAssetRuleClock(van, rule, { now: time, timeZone: 'UTC' });
+      history.next_due = clock.due_on ? [{ rule_id: rule.id, title: rule.title, due_on: clock.due_on,
+        ...(clock.mileage ? { mileage: clock.mileage } : {}) }] : [];
+    }
+    const costTotals = new Map<string, bigint>();
+    let missing_count = 0;
+    for (const { cost } of history.visits) {
+      if (cost) costTotals.set(cost.currency, (costTotals.get(cost.currency) ?? 0n) + BigInt(cost.amount_minor));
+      else missing_count++;
+    }
+    history.cost_summary = { totals: Array.from(costTotals, ([currency, amount]) => ({ currency, amount_minor: String(amount) })), missing_count };
+    const due = history.next_due[0];
+    if (due && appointmentLinked) {
+      const event = calendarAppointment();
+      due.appointment = event ? { state: 'booked', event } : { state: 'cancelled' };
+    }
+    return history;
+  };
+  const reviewService = (input: YoursAssetServiceCorrectionInput) => {
+    const visit = serviceHistory.visits.find(row => row.id === input.visit_id);
+    if (!serviceDemo || input.asset_id !== serviceHistory.asset_id || !visit || visit.revision !== input.expected_revision) {
+      return { error: { code: 'bad_request', message: 'The service visit changed.' } };
+    }
+    const due = serviceHistory.next_due[0]!;
+    const after = shiftAssetDate(input.serviced_on, { amount: 12, unit: 'months' });
+    const revision = JSON.stringify([input.asset_id, input.visit_id, input.expected_revision, input.request_id, input.serviced_on, input.work_performed, input.cost]);
+    const beforeCost = visit.cost ?? null;
+    const afterCost = input.cost === undefined ? beforeCost : input.cost;
+    const cost_change = beforeCost?.currency === afterCost?.currency && beforeCost?.amount_minor === afterCost?.amount_minor
+      ? undefined : { before: beforeCost, after: afterCost };
+    return { result: { revision, due_dates: due.due_on === after ? [] : [{ rule_id: due.rule_id, title: due.title, before: due.due_on, after }],
+      ...(cost_change ? { cost_change } : {}) } };
+  };
   const rule: AssetRule = { id: 'renew', title: 'Renew', enabled: true, muted: false, pinned: false, consequence: 'floor',
     expiry_policy: 'escalate_overdue', when: { kind: 'expiry', field: 'expires_on' }, reaction: { notify: true, occurrence: 'action', emit: false },
     schedule: { before: [{ amount: 6, unit: 'months' }, { amount: 3, unit: 'months' }, { amount: 1, unit: 'months' }], on_day: true, after: { amount: 1, unit: 'months' } } };
@@ -62,6 +126,16 @@ export const createYoursFixture = () => {
     status: input.status ?? 'active', dates: input.dates ?? {}, readings: {}, observations: {}, values: [], anchors: [], attributes: {}, settings: {}, rules: [],
     retirement: 'part', created_at: time, updated_at: time, last_seen_at: time, sync_state: 'live', conflict_policy: 'recued_wins', field_sources: {}, ...input });
   const assets = new Map<string, Asset>();
+  if (lendingDemo) assets.set(lending.asset_id, make(lending.asset_id, { name: 'Projector' }));
+  if (mileageDemo) {
+    assets.set(serviceHistory.asset_id, make(serviceHistory.asset_id, { name: 'Service van', class_id: 'vehicle',
+      dates: { last_serviced_on: '2026-01-03' },
+      readings: { odometer: { value: 11_050, unit: 'mi', as_of: time - 3_600_000, evidence: [] } },
+      rules: [{ id: 'service', title: 'Service', when: { kind: 'interval', field: 'last_serviced_on', every: { amount: 12, unit: 'months' } },
+        enabled: true, muted: false, pinned: false, consequence: 'routine', expiry_policy: 'escalate_overdue',
+        reaction: { notify: true, occurrence: 'action', emit: false }, schedule: { before: [], on_day: true } }],
+    }));
+  } else if (serviceDemo) assets.set(serviceHistory.asset_id, make(serviceHistory.asset_id, { name: 'Kitchen boiler', class_id: 'boiler' }));
   // Authoritative UI responses only; native projection tests exercise the clocks.
   const summaryRows: YoursAssetSummary[] = [];
   (globalThis as { __assetSummaries?: YoursAssetSummary[] }).__assetSummaries = summaryRows;
@@ -165,13 +239,42 @@ export const createYoursFixture = () => {
     record('books-15', 'No reading', day(10, 15), 'skipped', time - 2 * 86_400_000, 'read-books');
     record('books-10', 'Read 30 pages', day(10, 10), 'done', time - 7 * 86_400_000, 'read-books');
     record('books-01', 'Read a chapter', day(9, 1), 'done', time - 46 * 86_400_000, 'read-books');
-    assets.set('read-books', make('read-books', { name: 'Read more books', class_id: 'pursuit', attributes: { horizon: 'this year', where_i_am: 'Halfway through the second book' } }));
+    // 2026-12-06 (`&pursuit_history=1`, D-342 §37) — the reading pursuit has a part, "Read the classics", with a record.
+    if (new URLSearchParams(location.search).has('pursuit_history')) {
+      record('classics-14', 'Read 20 pages of Middlemarch', day(10, 14), 'done', time - 3 * 86_400_000, 'read-classics');
+    }
+    // 2026-12-06 (`&said_no=1`, D-342 §36) — a step the owner said no to, and why.
+    if (new URLSearchParams(location.search).has('said_no')) {
+      record('books-13', 'A poetry collection', day(10, 13), 'skipped', time - 4 * 86_400_000, 'read-books');
+      Object.assign(episodes.get('books-13')!, { declined: true, reason: 'I hated the last one' });
+      // 2026-12-08 (`&said_no_until=1`, D-342 §51) — a no until a day.
+      if (new URLSearchParams(location.search).has('said_no_until')) Object.assign(episodes.get('books-13')!, { until: '2027-01-04' });
+    }
+    assets.set('read-books', make('read-books', { name: 'Read more books', class_id: 'pursuit', attributes: { horizon: 'this year', where_i_am: 'Halfway through the second book',
+      // 2026-12-07 (`&pursuit_pace=1`) — a number to reach by a day.
+      ...(new URLSearchParams(location.search).has('pursuit_pace') ? { target: '12 books' } : {}) },
+      ...(new URLSearchParams(location.search).has('pursuit_pace') ? { dates: { target_on: '2026-12-31' } } : {}),
+      // 2026-12-08 (`&pursuit_off=1`, D-342 §47) — taken off: How often Off, and no milestone ideas.
+      ...(new URLSearchParams(location.search).has('pursuit_off') ? { settings: { how_often: 'off', milestone_ideas: false } } : {}),
+      // 2026-12-08 (`&pursuit_place=1`, D-342 §48) — where it is done.
+      ...(new URLSearchParams(location.search).has('pursuit_place') ? { anchors: [{ kind: 'place' as const, name: 'The library on Main Street' }] } : {}) }));
+    if (new URLSearchParams(location.search).has('pursuit_history')) {
+      assets.set('read-classics', make('read-classics', { name: 'Read the classics', class_id: 'pursuit', belongs_to: 'read-books' }));
+    }
+    // 2026-12-06 (`&milestones=1`, D-342 §39) — two milestones on the reading pursuit's path: one reached, one ahead.
+    if (new URLSearchParams(location.search).has('milestones')) {
+      assets.set('m-series', make('m-series', { name: 'Finish the Earthsea series', class_id: 'pursuit', belongs_to: 'read-books', status: 'retired',
+        settings: { milestone: true }, dates: { target_on: '2026-09-30' }, attributes: { ended_as: 'reached' } }));
+      assets.set('m-club', make('m-club', { name: 'Join a book club', class_id: 'pursuit', belongs_to: 'read-books',
+        settings: { milestone: true }, dates: { target_on: '2026-11-20' } }));
+    }
     assets.set('guitar', make('guitar', { name: 'Learn guitar', class_id: 'pursuit' }));
   }
   if (demo) assets.set('passport', make('passport', { name: 'Ana’s passport', class_id: 'passport', holder_contact: 'ana', dates: { expires_on: '2027-04-17' }, rules: [structuredClone(rule)] }));
   const bodyReview = new URLSearchParams(location.search).has('yours_body_review');
   const bodyMissingReading = new URLSearchParams(location.search).has('yours_body_missing_reading');
-  const bodyReviewAt = Date.now() - (bodyMissingReading ? 3 * 86_400_000 : 0);
+  const staleWeight = new URLSearchParams(location.search).has('yours_body_stale_weight');
+  const bodyReviewAt = Date.now() - (staleWeight ? 35 : bodyMissingReading ? 3 : 0) * 86_400_000;
   if (bodyReview) assets.set('sample-body', make('sample-body', {
     name: 'Sample Body', class_id: 'body', audience: 'owner', dates: { birth_date: '1994-02-03' },
     readings: { height: { value: 169, unit: 'cm', as_of: bodyReviewAt, evidence: [] },
@@ -250,6 +353,11 @@ export const createYoursFixture = () => {
       { ...dueItem('birthday-notice', 'Birthday reminder', '2026-11-24'), asset_id: 'ana-birthday', subject_kind: 'occasion' },
       { ...dueItem('boiler-date', 'When was the boiler serviced?', null), question: true },
     );
+    if (new URLSearchParams(location.search).has('yours_due_queue_extended')) {
+      for (let index = 1; index <= 10; index++) {
+        dueOccurrences.push(dueTask(`work-demo-${index}`, `Workshop check ${index}`, '2026-12-01', 'not_due'));
+      }
+    }
   }
   const proposals = new Map<string, ProactiveProposal>();
   // `&occasion_history=1` (with contact_history) — Ana's birthday has a history of two
@@ -283,6 +391,15 @@ export const createYoursFixture = () => {
       title: 'Review passport', explanation: 'Check this proposed passport update.', merchant: undefined, sources: [],
       subject: { collection: 'asset', id: 'passport' }, payload: { asset: { name: 'Ana’s passport', class_id: 'passport' } } });
   }
+  if (demo && new URLSearchParams(location.search).has('yours_proposal_pages')) {
+    const receipt = proposals.get('receipt')!;
+    for (let n = 1; n <= 59; n++) {
+      const id = `receipt-${String(n).padStart(2, '0')}`;
+      const title = `Workshop purchase ${String(n).padStart(2, '0')}`;
+      proposals.set(id, { ...receipt, id, key: id, title,
+        payload: { ...receipt.payload, asset: { name: title, class_id: 'warranty_purchase' } } });
+    }
+  }
   if (demo && new URLSearchParams(location.search).has('yours_proposal_service')) {
     const id = 'service-review';
     proposals.set(id, { id, key: id, kind: 'completion', title: 'Review service details', explanation: 'Confirm when the service happened.',
@@ -306,15 +423,26 @@ export const createYoursFixture = () => {
   const fileLinks: Link[] = [];
   const identityLinks = new Map<string, Set<string>>();
   let assetSearchFailures = new URLSearchParams(location.search).has('yours_asset_search_fail_once') ? 1 : 0;
-  const receipt: FileAttachmentSelection = { file_id: 'file:received:receipt', filename: 'Passport receipt.txt', mime_type: 'text/plain', media_class: 'document', size: 16, selection_revision: 'fixture-v1' };
+  const receipt: FileAttachmentSelection = { file_id: 'file:received:receipt', source_file_id: 'file:received:receipt',
+    filename: 'Passport receipt.txt', mime_type: 'text/plain', media_class: 'document', size: 16, selection_revision: 'fixture-v1', library_version_key: 'receipt-v1' };
+  let currentReceipt = receipt;
+  const citedFiles = new Map<string, FileAttachmentSelection>();
+  (globalThis as { __assetReplaceEvidenceFile?: () => void }).__assetReplaceEvidenceFile = () => {
+    currentReceipt = { ...receipt, filename: 'Updated passport receipt.txt', selection_revision: 'fixture-v2', library_version_key: 'receipt-v2' };
+  };
   const pagedFiles = new URLSearchParams(location.search).has('yours_file_pages');
-  const retainedFiles = [receipt, ...(pagedFiles ? [{ ...receipt, file_id: 'file:received:certificate', filename: 'Boiler certificate.txt' }] : [])];
+  const retainedFiles = () => [currentReceipt, ...(pagedFiles ? [{ ...receipt, file_id: 'file:received:certificate',
+    source_file_id: 'file:received:certificate', filename: 'Boiler certificate.txt' }] : [])];
+  const selectedFile = (id: string) => citedFiles.get(id) ?? retainedFiles().find(file => file.file_id === id);
   const fileDetailsMode = new URLSearchParams(location.search).get('yours_file_details');
   let metadataFailures = fileDetailsMode === 'retry' ? 1 : 0;
   if (fileDetailsMode) fileLinks.push({ _id: 'existing-file', _collection: 'link', from_collection: 'asset', from_id: 'passport', to_collection: 'file', to_id: receipt.file_id, role: 'attachment', authored_by_recipe_id: 'owner', created_at: time });
+  if (fileDetailsMode === 'unconfirmed') assets.get('passport')!.readings.odometer!.evidence.push({ collection: 'file', id: receipt.file_id });
   const spherePlacements = new Map<string, { sphere?: 'personal' | 'professional'; reason: string; pinned: boolean; source?: string }>();
   const occasionWorkspace = new URLSearchParams(location.search).has('yours_occasion_workspace');
-  const occasionCalendar = { slug: 'work', calendar_id: 'appointments', name: 'Appointments' };
+  const appointments = { slug: 'work', calendar_id: 'appointments', name: 'Appointments' };
+  let occasionCalendar: OccasionCalendarChoice | null = appointments;
+  let failNextDate = new URLSearchParams(location.search).has('yours_occasion_fail_next');
   if (occasionWorkspace) {
     const add = (id: string, title: string, on: string, options: Partial<Occasion> = {}) => {
       occasions.set(id, { id, title, month_day: on.slice(5), source_next_on: on, people: [], rules: [], muted: false,
@@ -345,7 +473,8 @@ export const createYoursFixture = () => {
     };
     for (let index = 1; index <= 65; index++) {
       const number = String(index).padStart(2, '0');
-      add(`daily-entry-${number}`, index === 1 ? 'Design review' : `Daily entry ${number}`, Date.UTC(2026, 10, 23 - index, 18));
+      add(`daily-entry-${number}`, index === 1 ? 'Design review' : `Daily entry ${number}`, Date.UTC(2026, 10, 23 - index, 18),
+        index === 61 ? { evidence: [{ collection: 'asset', id: 'passport' }] } : {});
     }
     add('personal-check-in', 'Personal check-in', Date.UTC(2026, 10, 23, 18), { sphere: 'personal' });
     add('design-review', 'Design review', Date.UTC(2026, 9, 17, 20), {
@@ -353,8 +482,11 @@ export const createYoursFixture = () => {
       evidence: [{ collection: 'mail', id: 'personal:flowers' }],
     });
   }
-  if (dueOccurrences.length) for (const id of [commitment.id, 'gate-commitment']) {
-    spherePlacements.set(JSON.stringify(['commitment', id]), { sphere: 'professional', reason: 'placed by you', pinned: true });
+  if (dueOccurrences.length) {
+    const workTasks = dueOccurrences.flatMap(item => item.id.startsWith('work-demo-') && item.commitment ? [item.commitment.id] : []);
+    for (const id of [commitment.id, 'gate-commitment', ...workTasks]) {
+      spherePlacements.set(JSON.stringify(['commitment', id]), { sphere: 'professional', reason: 'placed by you', pinned: true });
+    }
   }
   if (new URLSearchParams(location.search).has('yours_asset_spheres')) for (const asset of assets.values()) {
     const sphere = asset.id.startsWith('filter-missing-') ? 'professional' : asset.id.startsWith('filter-overdue-') ? 'personal' : undefined;
@@ -412,6 +544,7 @@ export const createYoursFixture = () => {
   const snapshot = (input: YoursReadRequest): YoursSnapshot => {
     const term = input.search?.trim().toLowerCase() ?? '';
     const legacyFilters = new URLSearchParams(location.search).has('yours_without_asset_filters');
+    const onLoan = input.asset_filter === 'on_loan' && !legacyFilters;
     const legacySpheres = new URLSearchParams(location.search).has('yours_without_asset_sphere');
     const unavailable = new URLSearchParams(location.search).has('yours_asset_filter_unavailable') ? 1 : 0;
     const summaryFor = (asset: Asset): YoursAssetSummary => summaryRows.find(row => row.asset_id === asset.id) ?? {
@@ -422,13 +555,19 @@ export const createYoursFixture = () => {
     };
     const matching = [...assets.values()].filter(asset => !asset.deleted_at && (!term || asset.name.toLowerCase().includes(term) || asset.class_id?.toLowerCase().includes(term)))
       .filter(asset => !input.asset_sphere || legacySpheres || (placementFor({ collection: 'asset', id: asset.id }).sphere ?? 'unsorted') === input.asset_sphere)
-      .filter(asset => !input.asset_filter || legacyFilters || (input.asset_filter === 'missing_facts' ? summaryFor(asset).missing.length > 0 : summaryFor(asset).next_due?.state === 'overdue'));
+      .filter(asset => !input.asset_filter || legacyFilters || (onLoan ? asset.id === lending.asset_id && !!lending.current
+        : input.asset_filter === 'missing_facts' ? summaryFor(asset).missing.length > 0 : summaryFor(asset).next_due?.state === 'overdue'));
     // D-342 — the Pursuits tab reads pursuits alone, and the Assets tab every asset but them.
     const pursuitsListed = input.pursuits === undefined ? matching
       : matching.filter(asset => (asset.class_id === 'pursuit') === (input.pursuits === 'only'));
     const ordered = pursuitsListed.sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id));
     const selected = (input.asset_id ? [...assets.values()].filter(asset => input.asset_id === asset.id && !asset.deleted_at)
       : ordered.slice(input.offset ?? 0, (input.offset ?? 0) + (input.limit ?? 50))).map(effective);
+    const current = lending.current;
+    const today = assetDateAt(time, 'UTC');
+    const asset_open_loans: YoursSnapshot['asset_open_loans'] = current && selected.some(asset => asset.id === lending.asset_id)
+      ? [{ ...current, asset_id: lending.asset_id,
+          due_state: !current.due_on ? 'undated' : current.due_on < today ? 'overdue' : current.due_on === today ? 'today' : 'upcoming' }] : [];
     const parent = input.asset_id && selected[0]?.belongs_to ? assets.get(selected[0].belongs_to) : undefined;
     const related = new Map<string, Asset>(parent ? [[parent.id, effective(parent)]] : []);
     const queue = input.asset_id ? [...assets.values()].filter(asset => asset.belongs_to === input.asset_id) : [];
@@ -462,6 +601,69 @@ export const createYoursFixture = () => {
       const first = localDay(time - 29 * 86_400_000);
       return days.length ? [[id, { last_on: days.at(-1)!, days_30: days.filter(on => on >= first).length }]] : [];
     })) : undefined;
+    // 2026-12-06 (`&pursuit_tasks=1`, D-342 §35) — a pursuit's own page lists its tasks, open first, then done.
+    const pursuit_tasks = new URLSearchParams(location.search).has('pursuit_tasks') && input.asset_id && selected[0]?.class_id === 'pursuit'
+      ? [...pursuitTasks.filter(row => row.pursuit_ids?.includes(selected[0]!.id) && !row.done), ...pursuitTasks.filter(row => row.pursuit_ids?.includes(selected[0]!.id) && row.done)
+        .sort((a, b) => (b.completed_at ?? 0) - (a.completed_at ?? 0))] : undefined;
+    // 2026-12-06 (`&pursuit_history=1`, D-342 §37) — a pursuit's own page gets its History: the records of it and of its
+    // part, and its tasks done, newest first; `&history_page=N` reads N lines until the page asks for more.
+    let pursuit_history: YoursPursuitHistoryEntry[] | undefined; let pursuit_history_more = false;
+    if (new URLSearchParams(location.search).has('pursuit_history') && input.asset_id && selected[0]?.class_id === 'pursuit') {
+      const own = selected[0].id; const parts = own === 'read-books' ? [{ id: 'read-classics', name: 'Read the classics' }] : [];
+      const lines: YoursPursuitHistoryEntry[] = [
+        ...[...episodes.values()].filter(row => !hidden(row.id) && (cites(row, own) || parts.some(part => cites(row, part.id)))).map((row): YoursPursuitHistoryEntry => {
+          const via = cites(row, own) ? undefined : parts.find(part => cites(row, part.id));
+          return { kind: 'record', at: row.when.from, episode: row, ...(via ? { through: via } : {}) };
+        }),
+        ...pursuitTasks.filter(row => row.done && row.completed_at !== undefined && row.pursuit_ids?.includes(own))
+          .map((row): YoursPursuitHistoryEntry => ({ kind: 'task', at: row.completed_at!, task: row })),
+      ].sort((a, b) => b.at - a.at);
+      const limit = input.history_limit ?? Number(new URLSearchParams(location.search).get('history_page') ?? 50);
+      pursuit_history = lines.slice(0, limit); pursuit_history_more = lines.length > limit;
+    }
+    // 2026-12-06 (`&milestones=1`, D-342 §39) — a pursuit's page gets its path, and says this server keeps milestones.
+    const milestonesOn = new URLSearchParams(location.search).has('milestones');
+    let pursuit_path: YoursPursuitMilestone[] | undefined;
+    if (milestonesOn && input.asset_id && selected[0]?.class_id === 'pursuit') {
+      const own = selected[0]; const found: YoursPursuitMilestone[] = []; const walk = [own];
+      while (walk.length > 0) {
+        const parent = walk.shift()!;
+        for (const child of [...assets.values()].filter(row => row.belongs_to === parent.id && row.class_id === 'pursuit')) {
+          walk.push(child);
+          if (child.settings.milestone !== true) continue;
+          const on = typeof child.dates.target_on === 'string' ? child.dates.target_on : undefined;
+          const status = child.status === 'active' || child.status === 'lent' ? 'ahead' as const : child.attributes.ended_as === 'reached' ? 'reached' as const : 'let_go' as const;
+          found.push({ id: child.id, name: child.name, ...(on ? { on } : {}), status, ...(parent.id !== own.id ? { through: { id: parent.id, name: parent.name } } : {}) });
+        }
+      }
+      found.sort((a, b) => (a.on ?? '9999-12-31').localeCompare(b.on ?? '9999-12-31'));
+      const next = found.find(row => row.status === 'ahead'); if (next) next.next = true;
+      pursuit_path = found;
+    }
+    // 2026-11-30 (`&pursuit_schedule=1`) — a pursuit's own page says when it next comes up.
+    // 2026-12-07 (`&pursuit_pace=1`, D-342 §42 slice 3) — and where it stands against 12 books by the year's end, as the
+    //   server works it out for the morning (`YoursPursuitSchedule.pace`).
+    const pacePage = new URLSearchParams(location.search).has('pursuit_pace');
+    const offPage = new URLSearchParams(location.search).has('pursuit_off');
+    // 2026-12-11 (D-342 §53) — paused as the server reads it (`pursuitPausedUntil`): until the day the latest no that names one
+    //   gives (`&said_no_until=1`'s, or one paused from its page), unless the owner ended the pause after that no (§52).
+    const pausingNo = listedEpisodes.find(row => row.declined === true && typeof row.until === 'string');
+    const liftedAt = selected[0]?.settings?.pause_lifted_at;
+    const pausedUntil = pausingNo && pausingNo.until! > localDay(time) && !(typeof liftedAt === 'number' && pausingNo.updated_at <= liftedAt)
+      ? pausingNo.until : undefined;
+    const pursuit_schedule = new URLSearchParams(location.search).has('pursuit_schedule') && input.asset_id && selected[0]?.class_id === 'pursuit'
+      ? { pursuit_id: selected[0].id, today: localDay(time), last_done_on: '2026-10-16',
+        // 2026-12-08 (`&pursuit_off=1`) — none while it is Off, and no milestone idea with its ideas off.
+        ...(offPage ? { step: { off: 'how_often_off' as const }, evening: { off: 'how_often_off' as const } }
+          // 2026-12-08 (`&said_no_until=1`) — paused until the day the no names; 2026-12-11 (D-342 §52) — until the owner ends it.
+          : pausedUntil !== undefined
+            ? { step: { from: pausedUntil, paused_until: pausedUntil },
+            evening: { from: pausedUntil, paused_until: pausedUntil } }
+          : { step: { from: '2026-10-23' }, evening: { from: localDay(time), last_on: '2026-10-09' }, milestone: { from: '2027-01-14', once_moved: true as const } }),
+        ...(pacePage ? { pace: { unit: 'books', by: '2026-12-31', days_left: 75, state: 'behind' as const, to_go: 10,
+          needed: { value: 0.93, per: 'week' as const }, so_far: { value: 0.5, per: 'week' as const, since: '2026-09-01' } } } : {}),
+        // 2026-12-11 (`&pursuit_reached=1`, D-342 §56) — its target reached, as the server reads it: the pursuit stays on.
+        ...(new URLSearchParams(location.search).has('pursuit_reached') ? { target_reached: true as const } : {}) } : undefined;
     const occurrences = input.asset_id || input.occasion_id ? [] : [...dueOccurrences];
     if (demo && (!input.asset_id || input.asset_id === 'passport') && commitment.lifecycle_state === 'pending') {
       occurrences.push({ id: 'passport-occurrence', asset_id: 'passport', rule_id: 'renew', title: commitment.statement,
@@ -474,14 +676,21 @@ export const createYoursFixture = () => {
       asset_id: comparisonAsset.id, rules: [{ rule_id: comparisonRule.id,
         comparison: compareSavedAssetReading(comparisonAsset.readings[comparisonRule.when.field], comparisonRule.when, Date.now()) }],
     } : undefined;
+    const matchingProposals = [...proposals.values()].filter(row => !input.proposal_kind || row.kind === input.proposal_kind);
+    const proposalOffset = input.proposal_offset ?? 0;
     return { assets: selected, related_assets: [...related.values()], total_assets: ordered.length, classes,
       proposals: input.asset_id ? [] : input.occasion_id ? [...proposals.values()].filter(row => row.subject?.collection === 'occasion' && row.subject.id === input.occasion_id)
-        : [...proposals.values()].filter(row => !input.proposal_kind || row.kind === input.proposal_kind), total_proposals: proposals.size, matching_proposals: [...proposals.values()].filter(row => !input.proposal_kind || row.kind === input.proposal_kind).length,
+        : matchingProposals.slice(proposalOffset, proposalOffset + (input.limit ?? 50)),
+      total_proposals: proposals.size, matching_proposals: matchingProposals.length,
       ...(input.asset_filter && !legacyFilters ? { asset_filter: { kind: input.asset_filter, unavailable } } : {}),
+      ...(onLoan ? { asset_open_loans } : {}),
       ...(input.asset_sphere && !legacySpheres ? { asset_sphere: input.asset_sphere } : {}),
       ...(input.include_asset_summaries === true && !new URLSearchParams(location.search).has('yours_without_asset_summaries') ? { asset_summaries: selected.map(summaryFor) } : {}),
       ...(comparison ? { reading_comparisons: comparison } : {}),
       ...(bodyReview && input.asset_id === 'sample-body' && input.include_reading_trends ? {
+        ...(staleWeight ? { reading_staleness: { asset_id: input.asset_id, readings: [
+          { field: 'weight', reason: 'too_old' as const, day: new Date(bodyReviewAt).toISOString().slice(0, 10), days_old: 35 },
+        ] } } : {}),
         reading_trends: { asset_id: input.asset_id, readings: [{ field: 'weight', unit: 'kg', points: [
           { at: bodyReviewAt - 86_400_000, value: 64 }, { at: bodyReviewAt, value: 65 },
         ] }] },
@@ -491,11 +700,22 @@ export const createYoursFixture = () => {
       ...(new URLSearchParams(location.search).has('yours_proof') ? { proof_addresses: ['ana+done@example.test'] } : {}),
       occasions: occasionPage,
       ...(occasionWorkspace ? { occasion_next: true as const, occasion_alert: true as const, occasion_privacy: true as const, occasion_calendar_events: true as const,
-        occasion_events: (occasions.get('clinic-follow-up')?.source_next_on ?? '') >= '2026-11-24'
+        occasion_events: occasionCalendar && (occasions.get('clinic-follow-up')?.source_next_on ?? '') >= '2026-11-24'
           ? { 'clinic-follow-up': { name: occasionCalendar.name } } : {} } : {}),
       episodes: episodePage,
       ...(episodeOffset !== requestedOffset ? { episode_page_offset: episodeOffset } : {}),
       ...(input.pursuits ? { pursuits: input.pursuits } : {}), ...(pursuit_activity ? { pursuit_activity } : {}),
+      ...(pursuit_schedule ? { pursuit_schedule } : {}),
+      // 2026-12-07 (`&pursuit_outline=1`, D-342 §43) — how the demo pursuit has gone, as the server counts it.
+      ...(new URLSearchParams(location.search).has('pursuit_outline') && input.asset_id && selected[0]?.class_id === 'pursuit'
+        ? { pursuit_outline: { pursuit_id: selected[0].id, sessions: 15, since: '2026-09-01', recent: 4, declined: 5, skipped: 3 } } : {}),
+      ...(pursuit_tasks ? { pursuit_tasks } : {}),
+      ...(milestonesOn ? { pursuit_milestones: true as const, ...(pursuit_path?.length ? { pursuit_path } : {}) } : {}),
+      // 2026-12-08 (`&pursuit_off=1`, D-342 §47) — a server that reads How often's Off and Milestone ideas.
+      ...(new URLSearchParams(location.search).has('pursuit_off') ? { pursuit_off: true as const } : {}),
+      // 2026-12-11 (`&pursuit_kinds=1`, D-342 §56) — a server that reads a target as a total or a best.
+      ...(new URLSearchParams(location.search).has('pursuit_kinds') ? { pursuit_target_kinds: true as const } : {}),
+      ...(pursuit_history ? { pursuit_history, ...(pursuit_history_more ? { pursuit_history_more: true as const } : {}) } : {}),
       ...(input.include_derived && demo && (!input.episode_id || input.episode_id === derived.id)
         && !suppressions.some(row => row.kind === 'episode' && row.value === derived.id) ? { derived_episodes: [derived] } : {}),
       recall_rates: recallRates,
@@ -510,6 +730,9 @@ export const createYoursFixture = () => {
         observation_bindings: [{ id: 'porch', asset_id: 'passport', actor_ref: 'recipe:porch', source_ref: 'recipe:fixture/porch#hash', fields: ['observations.flickering'], enabled: true, available: true }],
       } : {}),
       ...(enrolledWriters.length ? { observation_bindings: enrolledWriters } : {}),
+      ...(lendingDemo && input.asset_id === lending.asset_id ? { asset_loans: { ...structuredClone(lending),
+        ...(current ? { can_change_return_date: true as const } : {}) } } : {}),
+      ...(serviceDemo && input.asset_id === serviceHistory.asset_id ? { asset_service_visits: serviceSnapshot() } : {}),
       // D-404 slice E — `&yours_thing_recipes=1`: on the passport's page, the installed recipes that work on a passport.
       ...(input.asset_id === 'passport' && new URLSearchParams(location.search).has('yours_thing_recipes')
         ? { thing_recipes: [{ id: 'check-passport-for-trip', name: 'Check a passport for a trip' }, { id: 'renew-passport', name: 'Renew a passport' }] } : {}),
@@ -530,6 +753,78 @@ export const createYoursFixture = () => {
       ...(input.asset_id ? { retirement_impact: { parts: 0, contracts: 0, open_occurrences: commitment.lifecycle_state === 'pending' ? 1 : 0 } } : {}) };
   };
   const change = (input: YoursCommand): { result?: unknown; error?: { code: string; message: string } } => {
+    if (appointmentDemo && input.action === 'asset.service.appointment.set') {
+      const due = serviceHistory.next_due[0];
+      if (input.asset_id !== serviceHistory.asset_id || due?.rule_id !== input.rule_id || due.appointment_revision !== input.expected_revision
+        || input.event && JSON.stringify(input.event) !== JSON.stringify(calendarAppointment()?.ref)) {
+        return { error: { code: 'resource_changed', message: 'Choose a current Calendar event.' } };
+      }
+      appointmentLinked = input.event !== null;
+      due.appointment_revision += '-changed';
+      return { result: { id: input.asset_id, message: appointmentLinked ? 'Appointment linked.' : 'Appointment link removed.' } };
+    }
+    if (serviceDemo && input.action === 'asset.service.log' && input.asset_id === serviceHistory.asset_id) {
+      const receipt = input.receipt && selectedFile(input.receipt.file_id);
+      if (input.receipt && receipt?.selection_revision !== input.receipt.selection_revision) {
+        return { error: { code: 'resource_changed', message: 'Review the receipt and try again.' } };
+      }
+      const retained = receipt ? { ...receipt, file_id: 'file:received:retained-service-receipt' } : undefined;
+      if (retained) citedFiles.set(retained.file_id, retained);
+      serviceHistory.visits.unshift({ id: input.request_id, revision: 1, serviced_on: input.serviced_on, work_performed: input.work_performed,
+        ...(retained ? { receipt: { file_id: retained.file_id, filename: retained.filename } } : {}), ...(input.cost ? { cost: input.cost } : {}),
+        ...(input.odometer ? { odometer: input.odometer } : {}) });
+      if (mileageDemo) {
+        const van = assets.get(input.asset_id)!;
+        const odometer = input.odometer;
+        assets.set(van.id, { ...van, dates: { ...van.dates, last_serviced_on: input.serviced_on },
+          rules: van.rules.map(rule => !odometer || rule.when.kind !== 'interval' || !rule.when.mileage ? rule
+            : { ...rule, when: { ...rule.when, mileage: { ...rule.when.mileage,
+              last_service: { on: input.serviced_on, value: odometer.value } } } }) });
+      }
+      serviceHistory.next_due = [{ rule_id: 'service', title: 'Service boiler',
+        due_on: shiftAssetDate(input.serviced_on, { amount: 12, unit: 'months' }),
+        ...(appointmentDemo ? { appointment_revision: 'next-service' } : {}) }];
+      appointmentLinked = false;
+      return { result: { id: input.asset_id, message: 'Service recorded.' } };
+    }
+    if (serviceDemo && input.action === 'asset.service.correct') {
+      const checked = reviewService(input);
+      if (checked.error) return checked;
+      if (checked.result.revision !== input.review_revision) return { error: { code: 'bad_request', message: 'Review the correction again.' } };
+      const visit = serviceHistory.visits.find(row => row.id === input.visit_id)!;
+      visit.last_correction = { corrected_at: time, serviced_on: visit.serviced_on, work_performed: visit.work_performed,
+        ...(visit.cost ? { cost: visit.cost } : {}) };
+      visit.revision = input.expected_revision + 1;
+      visit.serviced_on = input.serviced_on;
+      visit.work_performed = input.work_performed;
+      if (input.cost === null) delete visit.cost;
+      else if (input.cost) visit.cost = input.cost;
+      const date = checked.result.due_dates[0]?.after;
+      if (date) serviceHistory.next_due[0]!.due_on = date;
+      return { result: { id: input.asset_id, message: 'Service visit corrected.' } };
+    }
+    if (lendingDemo && input.action === 'asset.lend' && input.id === lending.asset_id) {
+      const contact = [ana, mira].find(person => person.contact_id === input.borrower_id);
+      if (!contact || !lending.can_lend) return { error: { code: 'bad_request', message: 'This loan cannot be recorded.' } };
+      lending.current = { id: input.request_id, borrower: { contact_id: contact.contact_id!, name: contact.name! }, lent_at: time, due_on: input.due_on ?? null };
+      lending.can_lend = false;
+      assets.get(input.id)!.status = 'lent';
+      return { result: { message: 'Loan recorded.' } };
+    }
+    if (lendingDemo && input.action === 'asset.return' && input.id === lending.asset_id) {
+      if (!lending.current || lending.current.id !== input.loan_id) return { error: { code: 'bad_request', message: 'This loan is no longer open.' } };
+      lending.history.unshift({ ...lending.current, outcome: 'returned', closed_at: time + 60_000 });
+      lending.can_lend = true;
+      lending.current = null;
+      assets.get(input.id)!.status = 'active';
+      return { result: { message: 'Return recorded.' } };
+    }
+    if (lendingDemo && input.action === 'asset.change_return_date' && input.id === lending.asset_id) {
+      if (lending.current?.id !== input.loan_id || lending.current.due_on !== input.expected_due_on)
+        return { error: { code: 'bad_request', message: 'The loan changed.' } };
+      lending.current = { ...lending.current, due_on: input.due_on };
+      return { result: { message: 'Return date updated.' } };
+    }
     // §15.7 (2026-10-24) — as the server: the passport's renewal is done by its new date.
     if (input.action === 'occurrence.acknowledge') {
       renewals.push(structuredClone(input)); acknowledged = true;
@@ -573,10 +868,20 @@ export const createYoursFixture = () => {
       return { result: { message: 'Writer enrolled for the reviewed fields.' } };
     }
     if (input.action === 'asset.add_evidence') {
+      const selected = selectedFile(input.evidence.id);
+      if (!selected?.library_version_key || selected.selection_revision !== input.selection_revision) {
+        return { error: { code: 'resource_changed', message: 'The file changed. Review it again.' } };
+      }
       relationshipWrites.push(structuredClone(input));
       const [group, field] = input.path.split('.') as ['readings' | 'observations', string];
-      assets.get(input.id)![group][field]!.evidence.push(input.evidence);
-      return { result: { message: 'Evidence added. The observation and its writer keep their existing authority.' } };
+      const observation = assets.get(input.id)![group][field]!;
+      const versionId = `file:cited:${selected.library_version_key}`;
+      citedFiles.set(versionId, { ...selected, file_id: versionId, selection_revision: `cited-${selected.selection_revision}` });
+      const citation = { ...input.replace_evidence, collection: 'file', id: versionId,
+        file_version: { source_id: selected.file_id, key: selected.library_version_key } };
+      if (input.replace_evidence) observation.evidence = observation.evidence.map(item => item.id === input.replace_evidence!.id ? citation : item);
+      else observation.evidence.push(citation);
+      return { result: { message: input.replace_evidence ? 'Document evidence confirmed.' : 'Document evidence added.' } };
     }
     if (input.action === 'asset.record_attribute_reading') {
       factWrites.push(structuredClone(input));
@@ -605,6 +910,10 @@ export const createYoursFixture = () => {
       occasions.set(id, { ...input.occasion, id, created_at: old?.created_at ?? time, updated_at: time, rules: input.occasion.rules.length || old ? input.occasion.rules : [{ ...rule, id: 'date', title: input.occasion.title,
         when: { kind: 'expiry', field: 'next_on' }, consequence: 'routine', expiry_policy: 'strict_expire', reaction: { notify: true, occurrence: 'notice', emit: false }, schedule: { before: [{ amount: 1, unit: 'weeks' }], on_day: true } }] }); }
     if (input.action === 'occasion.next' && occasionWorkspace) {
+      if (failNextDate) {
+        failNextDate = false;
+        return { error: { code: 'unavailable', message: 'The next date could not be saved. Try again.' } };
+      }
       const occasion = occasions.get(input.id);
       if (!occasion?.after_each) return { error: { code: 'bad_request', message: 'This occasion does not ask for its next date.' } };
       const updated = { ...occasion, updated_at: Date.now() };
@@ -620,10 +929,27 @@ export const createYoursFixture = () => {
     }
     if (input.action === 'occasion.delete') occasions.delete(input.id);
     if (input.action === 'episode.save') {
+      if (failEpisodeSave) {
+        failEpisodeSave = false;
+        return { error: { code: 'unavailable', message: 'The episode could not be saved. Try again.' } };
+      }
       const id = input.episode.id ?? `episode-${++number}`;
       episodes.set(id, { ...input.episode, id, basis: 'declared', storage_reason: input.episode.id ? 'owner_correction' : 'owner_record',
         created_at: episodes.get(id)?.created_at ?? time, updated_at: Date.now() });
       return { result: { id, message: 'Episode saved from your record.' } };
+    }
+    // 2026-12-11 (D-342 §53) — a pause started on a pursuit's page: the server keeps the chat's no until a day, on today's
+    //   record in the pursuit's name, one record a day (paused again that day, the same record).
+    if (input.action === 'pursuit.pause') {
+      const pursuit = assets.get(input.id);
+      if (!pursuit) return { error: { code: 'bad_request', message: 'Asset not found' } };
+      const from = new Date(time); from.setHours(0, 0, 0, 0);
+      const id = `pause-${input.id}-${from.getTime()}`; const at = Date.now();
+      episodes.set(id, { id, title: pursuit.name, when: { from: from.getTime(), to: time }, people: [], subjects: [{ collection: 'asset', id: input.id }],
+        evidence: [{ collection: 'asset', id: input.id }], basis: 'declared', assembly_rule: 'owner_record.v1', sensitive: [], storage_reason: 'owner_record',
+        outcome: 'skipped', declined: true, until: input.until, ...(input.reason ? { reason: input.reason } : {}),
+        created_at: episodes.get(id)?.created_at ?? at, updated_at: at });
+      return { result: { id: input.id, message: `${pursuit.name} is paused until ${input.until}.` } };
     }
     if (input.action === 'episode.delete') { episodes.delete(input.id); suppressions.push({ id: `suppression-${++number}`, kind: 'episode', value: input.id, created_at: time }); }
     if (input.action === 'suppression.save') suppressions.push({ ...input.suppression, id: `suppression-${++number}`, created_at: time });
@@ -636,7 +962,10 @@ export const createYoursFixture = () => {
       for (const ref of episode.evidence) suppressions.push({ id: `suppression-${++number}`, kind: 'episode', value: `episode-evidence-${ref.id}`, of: input.id, created_at: time });
       return { result: { message: 'Hidden. Recued will not show it again or suggest anything from it. Undo it under Memory exclusions in Episodes.' } };
     }
-    if (input.action === 'settings.update' && input.last_time) lastTime = input.last_time;
+    if (input.action === 'settings.update') {
+      if (input.last_time) lastTime = input.last_time;
+      if (input.occasion_calendar !== undefined) occasionCalendar = input.occasion_calendar;
+    }
     if (input.action === 'place.save') return { result: { id: 'place-las-vegas', message: 'Place names saved.' } };
     if (input.action === 'delivery.send_now') { const row = { at: time, mode: 'manual', state: 'sent', text: 'Lisbon trip · Passport expiry', delivered_to: ['in_app'] }; delivery = { ...delivery, last_run: row, last_sent: row }; }
     if (input.action === 'asset.update' && failures-- > 0) return { error: { code: 'UNAVAILABLE', message: 'The fixture write is unavailable. Try again.' } };
@@ -645,7 +974,8 @@ export const createYoursFixture = () => {
       // The wire patch uses null to clear optional top-level facts. A stored
       // Asset omits those fields; null values inside its date map stay unknown.
       const facts = { ...Object.fromEntries(Object.entries(input.input).filter(([, value]) => value !== null)), name: input.input.name } as Partial<Asset> & { name: string };
-      assets.set(id, make(id, { ...(preset ? { dates: preset.fields.dates, rules: structuredClone(preset.rules), class_id: preset.id, audience: preset.audience } : {}), ...facts }));
+      assets.set(id, make(id, { ...(preset ? { dates: preset.fields.dates, rules: structuredClone(preset.rules), class_id: preset.id, audience: preset.audience }
+        : input.class_id === 'pursuit' ? { class_id: 'pursuit' } : {}), ...facts }));
       return { result: { id, message: 'Asset created.' } };
     }
     if (input.action === 'asset.update') {
@@ -800,7 +1130,32 @@ export const createYoursFixture = () => {
       }
       return { result: snapshot(raw as YoursReadRequest) };
     }
+    if (method === 'yours.asset.service.review') return reviewService(raw as YoursAssetServiceCorrectionInput);
+    if (appointmentDemo && method === 'yours.asset.service.appointments') {
+      const { query } = raw as { query: string };
+      const event = calendarAppointment();
+      return { result: { events: event && event.title.toLowerCase().includes(query.trim().toLowerCase()) ? [event] : [] } };
+    }
+    if (method === 'collection.calendar.event.destinations' && occasionWorkspace) return { result: {
+      destinations: [
+        { ...appointments, provider: 'local', incarnation: 'fixture-appointments' },
+        { slug: 'personal', calendar_id: 'personal-dates', name: 'Personal dates', provider: 'local', incarnation: 'fixture-personal' },
+      ],
+      unavailable: [],
+    } satisfies CalendarEventDestinations };
     if (method === 'yours.change') return change(raw as YoursCommand);
+    // 2026-12-06 (D-342 §35) — a task for a pursuit, added and ticked done from its page.
+    if (method === 'work_entity.upsert' && (raw as { kind?: string }).kind === 'task' && (raw as { pursuit_ids?: string[] }).pursuit_ids?.length) {
+      const input = raw as { title: string; pursuit_ids: string[] };
+      const task = { ...pursuitTask(`task-${String(pursuitTasks.length + 1)}`, input.title), pursuit_ids: input.pursuit_ids };
+      pursuitTasks.push(task); pursuitTaskWrites.push({ method, ...input });
+      return { result: { entity: { _kind: 'task', ...task } } };
+    }
+    if (method === 'work_entity.task.mark_done') {
+      const { id } = raw as { id: string; done: boolean };
+      const task = pursuitTasks.find(row => row.id === id);
+      if (task) { Object.assign(task, { done: true, completed_at: time }); pursuitTaskWrites.push({ method, id }); return { result: { task } }; }
+    }
     if (method === 'yours.sphere') { const ref = (raw as { ref: { collection: string; id: string } }).ref; return { result: spherePlacements.get(JSON.stringify([ref.collection, ref.id])) ?? { reason: 'unsorted', pinned: false, source: 'mail:personal' } }; }
     if (method === 'yours.spheres') return { result: { placements: (raw as { refs: Array<{ collection: string; id: string }> }).refs.map(ref => ({ ref,
       ...(spherePlacements.get(JSON.stringify([ref.collection, ref.id])) ?? { sphere: 'personal', reason: 'from: personal source', pinned: false }) })) } };
@@ -812,6 +1167,11 @@ export const createYoursFixture = () => {
     }
     if (demo && method === 'work_entity.source.list') return { result: { sources: [{ id: 'recued.commitment', top_tier_kind: 'commitment', source_kind: 'builtin', source_label: 'My commitments', write_capable: true, registered_at: time }] } };
     if (method === 'contact.list') return { result: { contacts: [ana], total: 1 } };
+    if (lendingDemo && method === 'contact.search.local') {
+      const query = (raw as { query?: string } | undefined)?.query?.toLowerCase();
+      const contacts = query ? [ana, mira].filter(person => person.name!.toLowerCase().includes(query) || person.email.includes(query)) : [];
+      return { result: { contacts, total: contacts.length } };
+    }
     if (demo && method === 'contact.get') return { result: { contact: ana } };
     if (method === 'link.forRecord') return { result: { links: fileLinks.filter(row => row.from_id === (raw as { id: string }).id) } };
     // D-336 slice D — a thing's Relationships section: under `yours_claims`, two notes
@@ -857,17 +1217,27 @@ export const createYoursFixture = () => {
     }
     if (method === 'data.file.attachments.list') {
       const args = raw as { query?: string; cursor?: string }; const query = args.query?.trim().toLowerCase() ?? '';
-      const matching = retainedFiles.filter(file => file.filename.toLowerCase().includes(query));
+      const matching = retainedFiles().filter(file => file.filename.toLowerCase().includes(query));
       const offset = args.cursor === 'fixture-next' ? 1 : 0;
       return { result: { files: pagedFiles ? matching.slice(offset, offset + 1) : matching,
         ...(pagedFiles && matching.length > offset + 1 ? { next_cursor: 'fixture-next' } : {}) } };
     }
     if (method === 'data.file.attachments.get') {
       if (fileDetailsMode === 'missing' || metadataFailures-- > 0) return { error: { code: 'file_not_found', message: 'File is unavailable' } };
-      const selected = retainedFiles.find(file => file.file_id === (raw as { record_id: string }).record_id) ?? receipt;
+      const selected = selectedFile((raw as { record_id: string }).record_id) ?? receipt;
       return { result: { ...selected, ...(fileDetailsMode === 'mismatch' ? { file_id: 'file:received:wrong', filename: 'Unrelated private file.txt' } : {}) } };
     }
-    if (method === 'data.file.attachments.preview') return { result: { record_id: 'file:received:receipt', filename: 'Passport receipt.txt', mime_type: 'text/plain', size_bytes: 16, transient: false, can_download: false, content: { kind: 'text', bytes_b64: btoa('Passport receipt') } } };
+    if (method === 'data.file.attachments.preview') {
+      const args = raw as { record_id: string; selection_revision?: string; metadata_only?: boolean };
+      const selected = selectedFile(args.record_id) ?? receipt;
+      if (args.selection_revision && args.selection_revision !== selected.selection_revision) {
+        return { error: { code: 'resource_changed', message: 'The file changed. Review it again.' } };
+      }
+      const content = selected.library_version_key === 'receipt-v2' ? 'Updated passport receipt' : 'Passport receipt';
+      return { result: { record_id: selected.file_id, filename: selected.filename, mime_type: selected.mime_type, size_bytes: content.length,
+        transient: false, can_download: false, selection_revision: selected.selection_revision,
+        ...(args.metadata_only ? {} : { content: { kind: 'text', bytes_b64: btoa(content) } }) } };
+    }
     if (method === 'data.timeline') return { result: { entries: [] } };
     if (method === 'work_entity.commitment.fulfill' || method === 'work_entity.commitment.cancel') {
       // §15.7 (2026-10-24) — as the server: Done alone does not renew the passport.

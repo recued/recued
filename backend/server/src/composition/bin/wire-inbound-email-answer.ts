@@ -61,7 +61,9 @@
  *  leaf: `channels/email.ts` (`extractAskId` / `parseEmailReply`); outbound
  *  peer: `wire-email-channel.ts`. */
 
-import { isMailReconciliationId, type ConnectionRow } from '@recued/contracts';
+import {
+  OWNER_CHECK_PERSON_OPTIONS, isMailReconciliationId, isOwnerCheckPersonAskId, type ConnectionRow,
+} from '@recued/contracts';
 import {
   extractAskId,
   emailReplyText,
@@ -71,11 +73,18 @@ import {
 
 import { dmarcPassFor } from '../../collections/mail/authentication-results.js';
 import type { MailUpsertContext } from '../../collections/mail/mail-collection.js';
-import type { CanonicalMessage } from '../../collections/mail/provider.js';
+import { normalizeRfcMessageId, type CanonicalMessage } from '../../collections/mail/provider.js';
 import { settleWithin, STOP_GRACE_MS } from '../../lifecycle/settle-within.js';
 import { mailMayTrigger } from '../../mail-facts/mail-ingest.js';
 import { repliedClosingTitle } from '../../chat-closing-day.js';
 import { emailQuotedLines, type EmailClosingReply, type EmailCloseDayOutcome } from '../../email-close-day.js';
+import { mailChatHtmlOwnText } from '../../mail-chat-door/html-text.js';
+
+/** What the person typed in their reply to an ask, read as the email chat reads a request (D-318): from the HTML when
+ *  the email had one (it marks signatures and quotes, and some mail apps' plain text is one line), else from its text,
+ *  then the answer's own reading of it (`emailReplyText`). A closing reply is read from its text alone (below). */
+const repliedText = (msg: CanonicalMessage): string => emailReplyText(
+  msg.body_html !== undefined && msg.body_html.trim() !== '' ? mailChatHtmlOwnText(msg.body_html).text : msg.body_text);
 
 /** Who sends asks and who answers them, read from the
  *  `connection.notification.email` record at each message. */
@@ -160,7 +169,58 @@ export const emailAnswerProof = (
   return dmarcPassFor(msg.headers?.['authentication-results'], domainOf(recipient)) ? 'dmarc_pass' : null;
 };
 
+/** D-410 ruling 16, part 5c-2 — why a reply to a colleague's ask answers nothing. */
+export type PersonAnswerRefusal = 'own_mail' | 'not_inbound' | 'not_notification_mailbox' | 'not_named' | 'owner'
+  | 'counterparty' | 'not_authenticated';
+
+/** D-410 ruling 16, part 5c-2 — A COLLEAGUE'S OWN REPLY to the ask a check put to them (§3.8), proven as D-318 P23's
+ *  (b) proves the owner's, for the colleague's address: it arrived in a notification mailbox the ask went out from, its
+ *  From is one of the people the check names, and the receiving provider's own `Authentication-Results` stamp (the
+ *  first, read only when it parses cleanly) says `dmarc=pass` for that address's domain. A colleague's mail is in no
+ *  record of the owner's, so (a)'s Sent-record proof cannot apply; a domain that publishes no DMARC cannot answer.
+ *  ⛔ Never the owner's own address (any mailbox Recued reads as theirs, or a notification recipient: the owner cannot
+ *  answer in their place), never one the action is for, never Recued's own mail, never a draft or a Sent copy. */
+export const personAnswerProof = (
+  msg: CanonicalMessage,
+  ctx: Pick<MailUpsertContext, 'slug'>,
+  input: {
+    readonly accounts: readonly EmailAnswerAccounts[];
+    readonly ask: { readonly from: readonly string[]; readonly counterparty: readonly string[] };
+    readonly ownerAddresses: readonly string[];
+  },
+): { readonly by: string } | { readonly refused: PersonAnswerRefusal } => {
+  if (isMailReconciliationId(msg.reconciliation_id) || msg.direction === 'draft') return { refused: 'own_mail' };
+  if (msg.direction === 'outbound') return { refused: 'not_inbound' };
+  if (!input.accounts.some((account) => account.sender_slug === ctx.slug)) return { refused: 'not_notification_mailbox' };
+  const from = bareAddress(msg.from);
+  if (from === '' || !input.ask.from.some((address) => bareAddress(address) === from)) return { refused: 'not_named' };
+  const owners = [...input.ownerAddresses,
+    ...input.accounts.flatMap((account) => [account.sender_address, account.recipient_address])];
+  if (owners.some((address) => bareAddress(address) === from)) return { refused: 'owner' };
+  if (input.ask.counterparty.some((party) => bareAddress(party) === from)) return { refused: 'counterparty' };
+  if (!dmarcPassFor(msg.headers?.['authentication-results'], domainOf(from))) return { refused: 'not_authenticated' };
+  return { by: from };
+};
+
 export interface ComposeInboundEmailAnswerDeps {
+  /** D-410 ruling 16, part 5c-2 — a colleague's reply to a check's ask: the ask (who may answer, whom its action is
+   *  for, whether it is still open) and its answer, which continues the run. Absent ⇒ such a reply is ignored, and the
+   *  ask lapses at its time. */
+  personAsks?: {
+    readonly get: (ask_id: string) => {
+      readonly from: readonly string[]; readonly counterparty: readonly string[]; readonly state: string;
+      /** D-410 ruling 23, step 23f — a newer version replaced its hold. */
+      readonly replaced_by?: string;
+    } | undefined;
+    readonly answer: (input: { readonly ask_id: string; readonly by: string; readonly answer: 'yes' | 'no' })
+      => Promise<{ readonly outcome: { readonly kind: string } }>;
+    /** A proven reply that named no answer, kept for the owner to see (2026-12-05). */
+    readonly unread?: (input: { readonly ask_id: string; readonly by: string; readonly text: string }) => unknown;
+    /** D-410 ruling 23, step 23f — a proven reply to an ask a newer version replaced: they are told so, once. */
+    readonly replaced?: (input: { readonly ask_id: string; readonly to: string; readonly in_reply_to?: string }) => Promise<unknown>;
+  };
+  /** The owner's own addresses: every mailbox Recued reads as theirs. None of them answers a colleague's ask. */
+  ownerAddresses?: () => readonly string[];
   /** D-158 notification block — `getAsk(ask_id)` supplies the ask's options,
    *  `submitAnswer(reply)` is the funnel target. Absent ⇒ inert. */
   block?: NotificationBlock;
@@ -213,6 +273,8 @@ export const composeInboundEmailAnswer = (
   /** D-343 — the owner's reply to a closing notice, handed on to close its day. Nothing when it
    *  says nothing of its own. */
   const closeDayFrom = async (msg: CanonicalMessage, title: string, ctx: MailUpsertContext): Promise<void> => {
+    // ⛔ From the text, not the HTML: a closing reply's handoff is pinned to a hash of this text, and its recovery reads
+    // it again from the stored email, which keeps the text alone (`readReply`).
     const text = emailReplyText(msg.body_text).trim();
     const rfc_message_id = msg.rfc_message_id?.trim() ?? '';
     if (deps.closeDay === undefined || text === '' || rfc_message_id === '') return;
@@ -243,8 +305,8 @@ export const composeInboundEmailAnswer = (
       // is known; a day report is not an unmatched reminder answer. Valid reminder answers still
       // pass the original delivery's authentication and first-answer checks below.
       reply = ask.delivery_group_id
-        ? await block!.parseAskBundleReply(ask.delivery_group_id, emailReplyText(msg.body_text), 'email', { record_unmatched: false })
-        : parseEmailReply({ subject: msg.subject, body_text: msg.body_text }, ask.options);
+        ? await block!.parseAskBundleReply(ask.delivery_group_id, repliedText(msg), 'email', { record_unmatched: false })
+        : parseEmailReply({ subject: msg.subject, body_text: repliedText(msg) }, ask.options);
       if (reply === null) { await closeDayFrom(msg, closing, ctx); return; }
     }
     if (!ask.delivery_group_id && ask.status !== 'open') return;
@@ -267,8 +329,8 @@ export const composeInboundEmailAnswer = (
     }
     const { proof, destination } = authorized;
     if (reply === undefined) reply = ask.delivery_group_id
-      ? await block!.parseAskBundleReply(ask.delivery_group_id, emailReplyText(msg.body_text), 'email')
-      : parseEmailReply({ subject: msg.subject, body_text: msg.body_text }, ask.options);
+      ? await block!.parseAskBundleReply(ask.delivery_group_id, repliedText(msg), 'email')
+      : parseEmailReply({ subject: msg.subject, body_text: repliedText(msg) }, ask.options);
     if (reply === null) return;
     const outcome = await block!.submitAnswer({ ...reply, via: 'email', ...(destination ? { origin: {
       connection_name: destination.connection_name!, connection_enrolled_at: destination.connection_enrolled_at!,
@@ -276,14 +338,66 @@ export const composeInboundEmailAnswer = (
     } } : {}) });
     // D-325 §5.1 — a reminder answered after it closed changed nothing. Email
     // cannot say so in place, so the reply joins the unmatched ones in Today and Yours.
-    if (outcome === 'closed') await block!.recordLateAskReply(reply.ask_id, 'email', emailReplyText(msg.body_text));
+    if (outcome === 'closed') await block!.recordLateAskReply(reply.ask_id, 'email', repliedText(msg));
     log?.('info', 'inbound email reply recorded', { ask_id: reply.ask_id, option: reply.option, proof });
+  };
+
+  /** An answer under way, awaited by `dispose`; it never rejects. */
+  const track = (work: Promise<void>): void => {
+    let tracked!: Promise<void>;
+    tracked = work.catch((error) => {
+      log?.('warn', 'inbound email answer funnel — answer failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }).finally(() => {
+      inFlight.delete(tracked);
+    });
+    inFlight.add(tracked);
+  };
+
+  /** D-410 ruling 16, part 5c-2 — a colleague's reply: proven theirs, an option matched exactly, then their answer,
+   *  which continues the run. News only, as an owner's reply is. */
+  const answerPerson = async (msg: CanonicalMessage, ask_id: string, ctx: MailUpsertContext): Promise<void> => {
+    if (!mailMayTrigger(msg, ctx, now())) return;
+    const ask = deps.personAsks!.get(ask_id);
+    // A reply to an ask that is not open changes nothing: its first answer, or its time, decided it. D-410 ruling 23,
+    // step 23f — one a newer version replaced is answered, once, saying so: their answer to it won't count.
+    if (ask !== undefined && ask.state !== 'pending' && ask.replaced_by !== undefined && deps.personAsks!.replaced !== undefined) {
+      const proof = personAnswerProof(msg, ctx, { accounts: accountCandidates(), ask, ownerAddresses: deps.ownerAddresses?.() ?? [] });
+      if ('refused' in proof) return;
+      const in_reply_to = normalizeRfcMessageId(msg.rfc_message_id) ?? undefined;
+      await deps.personAsks!.replaced({ ask_id, to: proof.by, ...(in_reply_to !== undefined ? { in_reply_to } : {}) });
+      log?.('info', 'inbound email reply to a replaced colleague\'s ask answered', { ask_id });
+      return;
+    }
+    if (ask === undefined || ask.state !== 'pending') return;
+    const proof = personAnswerProof(msg, ctx, { accounts: accountCandidates(), ask, ownerAddresses: deps.ownerAddresses?.() ?? [] });
+    if ('refused' in proof) {
+      log?.('warn', 'inbound email reply to a colleague\'s ask ignored', { ask_id, why: proof.refused });
+      return;
+    }
+    const reply = parseEmailReply({ subject: msg.subject, body_text: repliedText(msg) }, OWNER_CHECK_PERSON_OPTIONS);
+    if (reply === null) {
+      // Their answer could not be read: the owner sees it on the wait, instead of the ask lapsing with no word.
+      deps.personAsks!.unread?.({ ask_id, by: proof.by, text: repliedText(msg) });
+      log?.('info', 'inbound email reply to a colleague\'s ask names no answer', { ask_id });
+      return;
+    }
+    const answered = await deps.personAsks!.answer({ ask_id, by: proof.by, answer: reply.option === 'approve' ? 'yes' : 'no' });
+    log?.('info', 'inbound email reply to a colleague\'s ask recorded', { ask_id, option: reply.option, outcome: answered.outcome.kind });
   };
 
   return {
     onMessageUpserted(msg, ctx): void {
-      if (disposed || block === undefined || resolveAccounts === undefined) return;
+      if (disposed) return;
       const ask_id = extractAskId(msg.subject);
+      // D-410 ruling 16, part 5c-2 — a reply to a colleague's ask is theirs to give: it takes its own proof, and never
+      // reaches the owner's asks below, whose proof it would fail and whose answer it is not.
+      if (ask_id !== null && isOwnerCheckPersonAskId(ask_id)) {
+        if (deps.personAsks !== undefined && resolveAccounts !== undefined) track(answerPerson(msg, ask_id, ctx));
+        return;
+      }
+      if (block === undefined || resolveAccounts === undefined) return;
       // D-343 — a reply to an Agenda, evening notice or stream email, with or without an ask's tag.
       const closing = deps.closeDay !== undefined ? repliedClosingTitle(msg.subject) : undefined;
       if (ask_id === null && closing === undefined) return;
@@ -303,15 +417,7 @@ export const composeInboundEmailAnswer = (
         }
         return;
       }
-      let tracked!: Promise<void>;
-      tracked = (ask_id !== null ? answer(msg, ask_id, ctx, closing) : closeDayFrom(msg, closing!, ctx)).catch((error) => {
-        log?.('warn', 'inbound email answer funnel — answer failed', {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }).finally(() => {
-        inFlight.delete(tracked);
-      });
-      inFlight.add(tracked);
+      track(ask_id !== null ? answer(msg, ask_id, ctx, closing) : closeDayFrom(msg, closing!, ctx));
     },
     /** ⛔ BOUNDED: a drain step awaits this, with 5 s, and the process exits
      *  right after the drain anyway. An answer is the notification block's

@@ -22,6 +22,26 @@ describe('bounded browser collection contract', () => {
     expect(behindClick.ok && browserActReadsOnly(behindClick.steps)).toBe(false);
   });
 
+  it('accepts separate single-page captures in one read-only batch and keeps the navigation boundary', () => {
+    const single = (url: string) => ({ do: 'collect', url, items: 'main',
+      fields: { name: 'h1', term: { selector: 'td:nth-child(4)', required: false } }, max_pages: 1 });
+    const first = single('https://example.test/detail/first');
+    const second = single('https://example.test/detail/second');
+    const data = { do: 'data', pipeline: [{ transform: 'count' }] };
+    const parsed = parseBrowserActSteps([first, second, data]);
+    if (!parsed.ok) throw Error(parsed.error);
+    expect(browserActReadsOnly(parsed.steps)).toBe(true);
+    expect(parsed.steps).toMatchObject([
+      { ...first, fields: { name: { selector: 'h1' }, term: first.fields.term } },
+      { ...second, fields: { name: { selector: 'h1' }, term: second.fields.term } },
+      data,
+    ]);
+    for (const steps of [
+      [collect, second, data], [first, collect, data],
+      [{ ...first, next: { text: 'Next' } }, second], [first, second, { do: 'click', ref: 'e1' }],
+    ]) expect(parseBrowserActSteps(steps)).toMatchObject({ ok: false, error: expect.stringContaining('last browser step') });
+  });
+
   it('refuses actions after collection and malformed or unbounded requests before dispatch', () => {
     expect(parseBrowserActSteps([collect, { do: 'click', text: 'Buy' }])).toMatchObject({ ok: false, error: expect.stringContaining('last browser step') });
     for (const change of [{ max_pages: 0 }, { max_pages: undefined }, { max_items: 0 }, { max_seconds: 1.5 },
@@ -64,6 +84,16 @@ describe('bounded browser collection contract', () => {
     }
     expect(parseBrowserActSteps([{ ...collect, fields: { name: 'td:hover' } }])).toMatchObject({ ok: false,
       violations: [{ path: 'steps[0].fields.name.selector', message: expect.stringContaining('unsupported selector') }] });
+  });
+
+  it('reports the actual number of selector alternatives and ignores commas inside attributes', () => {
+    const alternatives = '[data-title="one,two"], .title, h2, td:nth-child(3)';
+    expect(parseBrowserCollectSelector(alternatives)).toHaveLength(4);
+    const attempted = parseBrowserActSteps([{ ...collect, fields: { name: alternatives + ', h3' } }]);
+    expect(attempted).toMatchObject({ ok: false, violations: [
+      { path: 'steps[0].fields.name.selector', message: expect.stringMatching(/5 comma-separated alternatives.*at most 4/u) },
+    ] });
+    expect(parseBrowserActSteps([{ ...collect, fields: { name: alternatives } }]).ok).toBe(true);
   });
 
   it('keeps legacy then_read and validates opt-in text results', () => {

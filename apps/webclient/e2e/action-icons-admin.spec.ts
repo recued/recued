@@ -102,7 +102,7 @@ const openRules = async (page: Page) => {
     window.__app.setHash('#contracts/view/others');
   });
   const rules = page.locator('[data-recued-contracts-rules]');
-  await rules.locator('summary').click();
+  await page.locator('[data-recued-contracts-rules-open]').click();
   await expect(rules.locator('[data-recued-permissions-row]')).toHaveCount(1);
   return rules;
 };

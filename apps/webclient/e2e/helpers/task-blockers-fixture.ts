@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import type { Page } from '@playwright/test';
-import { RECUED_BUILTIN_SOURCE_ID, WORK_ENTITY_KINDS, type Task, type WorkEntityGetRpcResponse, type WorkEntityListRpcResponse, type WorkEntitySourceFreshness } from '@recued/contracts';
+import { RECUED_BUILTIN_SOURCE_ID, WORK_ENTITY_KINDS, type CommitmentLifecycleState, type Task, type WorkEntityGetRpcResponse, type WorkEntityListRpcResponse, type WorkEntitySourceFreshness } from '@recued/contracts';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../../../../backend/server/src/storage/work-entity-store.js';
 import { createWorkEntityResolver } from '../../../../backend/server/src/work-entity-resolver.js';
@@ -54,6 +54,10 @@ export const installTaskBlockersFixture = async (page: Page) => {
   await page.addInitScript(() => Object.assign(window, { __connectionsFixture: (method: string, args: unknown) =>
     (window as unknown as { __taskBlockersRpc(method: string, args: unknown): Promise<unknown> }).__taskBlockersRpc(method, args) }));
   return { reads, mutations, task: (id = 'owner-one') => store.readTask(id)!,
+    saveArtworkCommitment: (lifecycle_state: CommitmentLifecycleState) => store.writeCommitment({
+      id: 'artwork/1', source_id: 'recued.commitment', direction: 'inbound', statement: 'Deliver final artwork',
+      derivation: 'user_declared', lifecycle_state, blocks_task_ids: ['owner-one', 'owner-one'],
+    }, now + 1000),
     update: (id: string, patch: Partial<Task>) => store.writeTask({ ...store.readTask(id)!, ...patch }, now + 1000),
     remove: (id: string) => store.deleteTask(id, { tombstone: true }),
     fail: (id: string, value: boolean) => { if (value) failed.add(id); else failed.delete(id); },

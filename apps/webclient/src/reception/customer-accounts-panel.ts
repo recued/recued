@@ -9,9 +9,10 @@ import type { MailComposeDeps } from '../mail/mail-compose-host.js';
 import { mountCustomerAccountPayments,type CustomerAccountPaymentsConn } from './customer-account-payments.js';
 import type { QuoteSignoffPaymentOptions } from './quote-signoff-payment.js';
 import { customerStatementHtml,mountCustomerStatementView } from './customer-statement-view.js';
+import { receptionCustomerAccountWorkAddress } from './navigation.js';
 
 export type CustomerAccountsConn = CustomerAccountContactDefaultsConn & CustomerAccountPaymentReminderConn & CustomerAccountPaymentsConn & Conn<Pick<ServerRpcRegistry,'reception.accounts.list' | 'reception.accounts.get' |
-  'reception.accounts.save' | 'reception.accounts.statement' | 'reception.accounts.statement.draft' | 'reception.jobs.list'>>;
+  'reception.accounts.save' | 'reception.accounts.statement' | 'reception.accounts.statement.draft' | 'reception.accounts.work' | 'reception.jobs.list'>>;
 export const customerAccountStatementHtml = (statement: CustomerAccountStatement) =>
   customerStatementHtml('Customer account statement',customerAccountStatementLines(statement),accountStatementDocument(statement));
 
@@ -184,6 +185,12 @@ export const mountCustomerAccountsPanel = (opts: {
       for (const account of result.accounts) {
         const card = add('article','',list);card.setAttribute('data-account-id',account.account_id);
         add('h4',account.customer,card);add('p',`${account.job_ids.length} linked jobs`,card);const tools = add('details','',card);add('summary','Account actions',tools);
+        const work = add('a','Open work',tools);
+        work.href = receptionCustomerAccountWorkAddress(account.account_id).hash;
+        work.setAttribute('aria-label',`Open work for ${account.customer}`);
+        work.addEventListener('click', event => {
+          if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && !canReplace()) event.preventDefault();
+        });
         button(`Edit account ${account.customer}`,tools,() => { openEditor(account.account_id); });
         const contact = button(`Edit contact defaults for ${account.customer}`,tools,() => {
           if (!canReplace()) return;editor.hidden = true;void contacts?.open(account,() => {

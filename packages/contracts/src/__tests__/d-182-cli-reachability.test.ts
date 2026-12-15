@@ -16,6 +16,7 @@ import {
   CLI_REACHABILITY_OWNER_PRINCIPAL,
   cliPrincipalFromExecutionSource,
 } from '../cli-reachability.js';
+import { aiAutomationTurnSource } from '../ai-automation.js';
 
 describe('D-182 §7.2 cliPrincipalFromExecutionSource — contract-first principal mapping', () => {
   it('the UNRESTRICTED owner (user_self, no contract) → the owner principal', () => {
@@ -89,5 +90,26 @@ describe('D-182 §7.2 cliPrincipalFromExecutionSource — contract-first princip
       CLI_REACHABILITY_OWNER_PRINCIPAL,
     );
     expect(cliPrincipalFromExecutionSource({ actor: 'contracted_user', contract_id: '' })).toBeNull();
+  });
+
+  // D-410 slice 11 — a run an AI automation decided at its case is D-200's own recipe on the owner's yes or the grid's:
+  // it reaches the owner's own switch for a program, as a schedule does. A case's turn, which carries no decision, does
+  // not, and neither does one whose decision is not one.
+  it('a run an AI automation decided at its case → the owner principal; its turn, or a decision that is none → null', () => {
+    const turn = aiAutomationTurnSource({
+      dish_id: 'dsh_docs', recipe_id: 'generate-paid-document', case_id: 'case_1', incident_rank: 'routine',
+      settings: { switched_over: true, grid: { preset: 'balanced' }, model_source_id: 'free_pool' },
+    });
+    const decided = (value: unknown) => ({ ...turn, ai_automation: { ...turn.ai_automation, decided: value } });
+    expect(cliPrincipalFromExecutionSource(turn)).toBeNull();
+    expect(cliPrincipalFromExecutionSource(decided({ action: 'paid_document.generate', order_key: 'ord:brief:sub_1' })))
+      .toBe(CLI_REACHABILITY_OWNER_PRINCIPAL);
+    expect(cliPrincipalFromExecutionSource(decided({ action: 'paid_document.generate', order_key: 'not-an-order' }))).toBeNull();
+    expect(cliPrincipalFromExecutionSource(decided({ action: 'refund', order_key: 'ord:brief:sub_1' }))).toBeNull();
+    expect(cliPrincipalFromExecutionSource(decided('paid_document.generate'))).toBeNull();
+    // The shape alone is not the automation's: a decision on a source that is not a reactive system one is none.
+    expect(cliPrincipalFromExecutionSource({
+      ...decided({ action: 'paid_document.generate', order_key: 'ord:brief:sub_1' }), channel: 'mcp', actor: 'contracted_user',
+    })).toBeNull();
   });
 });

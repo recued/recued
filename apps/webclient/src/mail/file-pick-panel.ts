@@ -1,156 +1,206 @@
-/** D-172 P2 — the compose route's file chooser.
- *
- *  The attachment picker in the dialog renders what is ALREADY attached and
- *  fires `mail-compose-attachment-add`; it deliberately owns no browser,
- *  because a shared UI package must not know how this host reads the owner's
- *  files. This is that browser, for the `#mail` route.
- *
- *  ⛔ THE ID PROJECTION IS NOT REDONE HERE. `data.mirror.search(kind:'files')`
- *  returns a collection-QUALIFIED entity id, so a CAS hit arrives as
- *  `file:file:<id>` — the outer `file:` is the qualifier, the inner one is
- *  part of every durable `data.file` record id. Stripping the wrong one hands
- *  a recipe an id that resolves to nothing. `fileRefOptionsFromMirrorResults`
- *  (D-200) already encodes that rule and is reused verbatim rather than
- *  reimplemented — a second copy is how the two drift.
- *
- *  ⚠ Size is NOT available from mirror search. The chips therefore render
- *  "size unknown" rather than a guessed number, and the over-cap mark cannot
- *  fire for a file chosen here. That is a real limitation, not an oversight:
- *  the server still drops + warns on an over-cap attachment, so the outcome is
- *  correct, just discovered later than it would be with a size-bearing read. */
-
+import {
+  MAIL_COMPOSE_MAX_ATTACHMENTS, type FileAttachmentSelection, type MailComposeAttachment,
+  type MailConversationAttachment, type MailConversationAttachmentsRequest, type MailConversationAttachmentsResult,
+  type MailConversationAttachmentSelection, type MailConversationCursor, type MailConversationScope, type MailMessageRef,
+} from '@recued/contracts';
+import { formatClientDateTime } from '@recued/ui-shared';
+import { createFilePickerDialog } from '../chat/existing-file-picker.js';
 import { fileRefOptionsFromMirrorResults } from '../recipes/file-ref-picker.js';
-import type { MailComposeAttachment } from '@recued/contracts';
+import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import type { MailComposeDeps } from './mail-compose-host.js';
 
-export const FILE_PICK_PANEL_ATTR = 'data-recued-mail-file-pick';
-export const FILE_PICK_OPTION_ATTR = 'data-recued-mail-file-option';
-export const FILE_PICK_CONFIRM_ATTR = 'data-recued-mail-file-confirm';
-export const FILE_PICK_CANCEL_ATTR = 'data-recued-mail-file-cancel';
-export const FILE_PICK_SEARCH_ATTR = 'data-recued-mail-file-search';
+type MirrorFileSearchCaller = (args: { kind: 'files'; query: string; limit: number }) => Promise<{ results?: ReadonlyArray<unknown> }>;
+type ConversationFilesCaller = (args: MailConversationAttachmentsRequest) => Promise<MailConversationAttachmentsResult>;
+type Choice = { saved: MailComposeAttachment } | { message: MailConversationAttachmentSelection };
 
-/** `data.mirror.search` narrowed to the one kind this panel reads. */
-export type MirrorFileSearchCaller = (args: {
-  kind: 'files';
-  query: string;
-  limit?: number;
-}) => Promise<{ results?: ReadonlyArray<unknown> }>;
+const composeAttachment = (file: FileAttachmentSelection): MailComposeAttachment => ({
+  id: file.file_id, filename: file.filename, mime_type: file.mime_type, size_bytes: file.size,
+});
 
-const esc = (s: string): string =>
-  s.replace(/[&<>"']/gu, (c) =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
-
-/** Read the owner's file inventory as compose-attachment display metadata. */
-export const listComposeFiles = async (
-  search: MirrorFileSearchCaller,
-  query = '',
-): Promise<MailComposeAttachment[]> => {
-  const res = await search({ kind: 'files', query, limit: 50 });
-  return fileRefOptionsFromMirrorResults(res.results ?? []).map((o) => ({
-    id: o.id,
-    filename: o.label,
-  }));
+export const createMailComposeFileDeps = (
+  doc: Document, search: MirrorFileSearchCaller,
+  conversationFiles: ConversationFilesCaller,
+  getFile: (record_id: string) => Promise<FileAttachmentSelection>,
+): Pick<MailComposeDeps, 'pickFiles' | 'getFiles'> => {
+  const list = async (): Promise<MailComposeAttachment[]> => {
+    const results = await search({ kind: 'files', query: '', limit: 50 });
+    return fileRefOptionsFromMirrorResults(results.results ?? []).map(file => ({ id: file.id, filename: file.label }));
+  };
+  return {
+    async getFiles(ids) {
+      const inventory = await list().catch(() => []);
+      const found = inventory.filter(file => ids.includes(file.id));
+      const missing = ids.filter(id => !found.some(file => file.id === id));
+      // Retained versions are absent from the library index. Look them up
+      // by their exact IDs after resolving familiar library files.
+      const results = await Promise.allSettled(missing.map(id => getFile(id)));
+      return [...found, ...results.flatMap((result, index) =>
+        result.status === 'fulfilled' && result.value?.file_id === missing[index] ? [composeAttachment(result.value)] : [])];
+    },
+    pickFiles: (attached, signal, anchor) =>
+      openFilePickPanel(doc, list, attached, signal, anchor && { anchor, call: conversationFiles }),
+  };
 };
 
-export const FILE_PICK_STYLES = `
-[${FILE_PICK_PANEL_ATTR}] {
-  position: fixed; inset: 0; z-index: 1200;
-  display: flex; align-items: center; justify-content: center;
-  background: rgba(0,0,0,0.45);
-}
-[${FILE_PICK_PANEL_ATTR}] .file-pick-dialog {
-  background: var(--rx-bg, var(--surface)); color: var(--rx-fg, var(--fg));
-  border-radius: 8px; padding: 16px; width: min(520px, 90vw);
-  max-height: 80vh; display: flex; flex-direction: column; gap: 10px;
-}
-[${FILE_PICK_PANEL_ATTR}] .file-pick-list {
-  list-style: none; margin: 0; padding: 0; overflow: auto;
-  display: flex; flex-direction: column; gap: 4px;
-}
-[${FILE_PICK_PANEL_ATTR}] .file-pick-row { display: flex; align-items: center; gap: 8px; }
-[${FILE_PICK_PANEL_ATTR}] .file-pick-actions {
-  display: flex; justify-content: flex-end; gap: 8px;
-}
-[${FILE_PICK_PANEL_ATTR}] .file-pick-empty { margin: 0; color: var(--rx-muted, var(--fg-muted)); }
-`;
-
-/** Open the chooser. Resolves with the selected `data.file` record ids, or an
- *  empty array if the owner cancelled — the caller treats both the same, which
- *  is why cancel is not an error. Aborting retires the body-level panel and
- *  resolves empty when the owning compose route closes. */
-export const openFilePickPanel = (
+const openFilePickPanel = async (
   doc: Document,
-  files: ReadonlyArray<MailComposeAttachment>,
-  alreadyAttached: ReadonlyArray<string>,
+  listFiles: () => Promise<MailComposeAttachment[]>,
+  alreadyAttached: readonly string[],
   signal?: AbortSignal,
-): Promise<readonly string[]> =>
-  new Promise((resolve) => {
-    const host = doc.createElement('div');
-    host.setAttribute(FILE_PICK_PANEL_ATTR, '');
+  conversation?: { anchor: MailMessageRef; call: ConversationFilesCaller },
+): Promise<readonly MailComposeAttachment[]> => {
+  const ui = createFilePickerDialog<MailComposeAttachment[]>(doc, 'Attach files', signal);
+  const select = doc.createElement('select'); select.setAttribute('aria-label', 'File source');
+  select.add(new Option('Saved files', 'saved'));
+  if (conversation) select.add(new Option('This conversation', 'conversation'));
+  select.hidden = !conversation;
 
-    const attached = new Set(alreadyAttached);
-    const selectable = files.filter((f) => !attached.has(f.id));
+  const feedback = doc.createElement('p'); feedback.setAttribute('role', 'status'); feedback.tabIndex = -1;
+  const error = doc.createElement('p'); error.setAttribute('role', 'alert'); error.hidden = true;
+  const rows = doc.createElement('div'); rows.className = 'file-options';
+  const count = doc.createElement('p'); count.setAttribute('aria-live', 'polite');
+  const button = (label: string): HTMLButtonElement => {
+    const control = doc.createElement('button'); control.type = 'button'; control.textContent = label; return control;
+  };
+  const more = button('Load earlier attachments'), retry = button('Retry'), attach = button('Attach');
+  ui.body.append(select, feedback, error, rows, more, retry, count);
 
-    host.innerHTML = `
-      <div class="file-pick-dialog" role="dialog" aria-modal="true" aria-label="Attach files">
-        ${selectable.length === 0
-          ? `<p class="file-pick-empty">${files.length === 0
-            ? 'No files in your warehouse yet. Upload one from Data → Files.'
-            : 'Every file in your warehouse is already attached.'}</p>`
-          : `<ul class="file-pick-list">${selectable
-            .map((f) => `<li class="file-pick-row">
-              <label>
-                <input type="checkbox" ${FILE_PICK_OPTION_ATTR}="${esc(f.id)}" />
-                <span>${esc(f.filename)}</span>
-              </label>
-            </li>`)
-            .join('')}</ul>`}
-        <div class="file-pick-actions">
-          <button type="button" ${FILE_PICK_CANCEL_ATTR}>Cancel</button>
-          <button type="button" ${FILE_PICK_CONFIRM_ATTR}${selectable.length === 0 ? ' disabled' : ''}>Attach</button>
-        </div>
-      </div>
-    `;
-
-    let settled = false;
-    const close = (ids: readonly string[]): void => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
-      host.remove();
-      resolve(ids);
-    };
-    const onAbort = (): void => close([]);
-
-    // A route can retire while its inventory read is still resolving. Its
-    // already-aborted signal must prevent this body-level portal from being
-    // appended after the owning compose surface is gone.
-    if (signal?.aborted === true) {
-      close([]);
-      return;
+  const attached = new Set(alreadyAttached);
+  const selections = new Map<string, Choice>();
+  const threadRows = new Map<string, MailConversationAttachment>();
+  let saved: MailComposeAttachment[] | undefined;
+  let scope: MailConversationScope | undefined, cursor: MailConversationCursor | undefined;
+  let savedLoading = false, threadLoading = false, incomplete = false, submitting = false;
+  let savedError = '', threadError = '', attachError = '';
+  const showingThread = (): boolean => select.value === 'conversation';
+  const controls = (): void => {
+    const atLimit = attached.size + selections.size >= MAIL_COMPOSE_MAX_ATTACHMENTS;
+    attach.disabled = submitting || !selections.size;
+    attach.textContent = submitting ? 'Attaching…' : 'Attach';
+    select.disabled = submitting;
+    more.disabled = retry.disabled = submitting || (showingThread() ? threadLoading : savedLoading);
+    count.textContent = selections.size
+      ? selections.size + ' selected' : atLimit ? 'This email already has the maximum number of attachments.' : '';
+    count.hidden = !count.textContent;
+    for (const input of rows.querySelectorAll('input')) {
+      if (input.value) input.checked = selections.has(input.value);
+      input.disabled = submitting || !input.value || atLimit && !selections.has(input.value);
     }
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    host.addEventListener('click', (event) => {
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      if (target.closest(`[${FILE_PICK_CANCEL_ATTR}]`) !== null) {
-        close([]);
-        return;
-      }
-      if (target.closest(`[${FILE_PICK_CONFIRM_ATTR}]`) !== null) {
-        const ids = Array.from(
-          host.querySelectorAll<HTMLInputElement>(`[${FILE_PICK_OPTION_ATTR}]`),
-        )
-          .filter((el) => el.checked)
-          .map((el) => el.getAttribute(FILE_PICK_OPTION_ATTR) ?? '')
-          .filter((id) => id.length > 0);
-        close(ids);
-        return;
-      }
-      // Backdrop dismiss — same `target === currentTarget` discipline the
-      // compose dialog uses, so a click on a checkbox does not close the panel.
-      if (target === host) close([]);
+  };
+  const option = (filename: string, description: string, id?: string, choice?: Choice, reason?: string): void => {
+    const label = doc.createElement('label');
+    const input = doc.createElement('input'); input.type = 'checkbox';
+    input.value = choice && id ? id : '';
+    input.checked = !!id && (attached.has(id) || selections.has(id));
+    input.addEventListener('change', () => {
+      if (!id || !choice) return;
+      if (input.checked) selections.set(id, choice); else selections.delete(id);
+      attachError = '';
+      const visibleError = showingThread() ? threadError : savedError;
+      error.textContent = visibleError; error.hidden = !visibleError;
+      controls();
     });
+    const text = doc.createElement('span'); text.textContent = filename;
+    if (description || reason) {
+      const detail = doc.createElement('small'); detail.style.display = 'block';
+      detail.textContent = [description, reason].filter(Boolean).join(' · '); text.append(detail);
+    }
+    label.append(input, text); rows.append(label);
+  };
+  const paint = (): void => {
+    if (!ui.alive()) return;
+    rows.replaceChildren();
+    const thread = showingThread();
+    if (thread) {
+      for (const item of threadRows.values()) {
+        const { version_id, file_id, content_hash, selection_revision, record_id } = item;
+        const already = !!version_id && attached.has(version_id);
+        const choice = !already && version_id && content_hash && selection_revision
+          ? { message: { record_id, file_id, content_hash, selection_revision } } : undefined;
+        const description = (item.from || 'Unknown sender') + ' · ' + formatClientDateTime(item.received_at);
+        option(item.filename, description, version_id, choice, already ? 'Already attached' : item.unavailable_reason);
+      }
+      feedback.textContent = threadLoading ? 'Checking saved attachments…' : threadError ? ''
+        : threadRows.size ? incomplete ? 'Some attachments could not be listed.' : ''
+          : incomplete ? 'Some saved attachments are unavailable.'
+            : cursor ? 'No saved attachments in these messages.' : 'No saved attachments found in this conversation.';
+    } else {
+      const available = saved?.filter(file => !attached.has(file.id));
+      for (const file of available ?? []) option(file.filename, '', file.id, { saved: file });
+      feedback.textContent = savedLoading ? 'Loading saved files…'
+        : !saved || available?.length ? '' : saved.length ? 'These saved files are already attached.' : 'No saved files found.';
+    }
+    feedback.hidden = !feedback.textContent;
+    error.textContent = attachError || (thread ? threadError : savedError); error.hidden = !error.textContent;
+    retry.hidden = thread ? !threadError && !attachError : !savedError;
+    more.hidden = !thread || !cursor || !!threadError;
+    controls();
+  };
 
-    doc.body.appendChild(host);
+  const loadSaved = async (): Promise<void> => {
+    savedLoading = true; savedError = ''; paint();
+    try { saved = await listFiles(); }
+    catch (err) { savedError = humanizeRpcError(err); }
+    finally { savedLoading = false; if (!showingThread()) paint(); }
+  };
+  const loadThread = async (before?: MailConversationCursor): Promise<void> => {
+    if (!conversation || threadLoading) return;
+    threadLoading = true; threadError = ''; paint();
+    try {
+      const anchor = scope ? { ...conversation.anchor, conversation: scope } : conversation.anchor;
+      const result = await conversation.call({ action: 'list', anchor, ...(before ? { before } : {}) });
+      if (!ui.alive()) return;
+      if (result.action !== 'list') throw new Error('The conversation attachments could not be confirmed.');
+      if (!before) { threadRows.clear(); incomplete = false; }
+      scope = result.scope; cursor = result.next_before;
+      incomplete ||= result.incomplete;
+      for (const item of result.items) threadRows.set(JSON.stringify([item.record_id, item.file_id]), item);
+    } catch (err) { threadError = humanizeRpcError(err); }
+    finally { threadLoading = false; if (showingThread()) paint(); }
+  };
+  select.addEventListener('change', () => {
+    if (showingThread() && !scope && !threadLoading && !threadError) void loadThread();
+    else if (!showingThread() && !saved && !savedLoading && !savedError) void loadSaved();
+    else paint();
   });
+  more.addEventListener('click', () => {
+    if (!cursor) return;
+    void loadThread(cursor).then(() => {
+      if (ui.alive() && showingThread() && !cursor) (rows.querySelector<HTMLInputElement>('input:enabled') ?? select).focus();
+    });
+  });
+  retry.addEventListener('click', () => {
+    if (!showingThread()) { void loadSaved(); return; }
+    if (attachError) {
+      for (const [id, choice] of selections) if ('message' in choice) selections.delete(id);
+      attachError = '';
+      void loadThread();
+    } else void loadThread(scope ? cursor : undefined);
+  });
+  attach.addEventListener('click', async () => {
+    const picked = [...selections];
+    const files = picked.flatMap(([, choice]) => 'saved' in choice ? [choice.saved] : []);
+    const fromThread = picked.flatMap(([id, choice]) => 'message' in choice ? [{ id, selection: choice.message }] : []);
+    if (!fromThread.length) { ui.close(files); return; }
+    if (!conversation || !scope) return;
+    submitting = true; attachError = ''; paint();
+    try {
+      const result = await conversation.call({ action: 'retain', anchor: { ...conversation.anchor, conversation: scope },
+        selections: fromThread.map(row => row.selection) });
+      if (!ui.alive()) return;
+      if (result.action !== 'retain' || result.files.length !== fromThread.length
+        || result.files.some((file, index) => file.file_id !== fromThread[index].id)) {
+        throw new Error('The selected attachment versions could not be confirmed.');
+      }
+      ui.close([...files, ...result.files.map(composeAttachment)]);
+    } catch (err) {
+      attachError = humanizeRpcError(err);
+      select.value = 'conversation';
+    } finally { submitting = false; paint(); }
+  });
+
+  ui.show();
+  ui.actions.append(attach);
+  if (ui.alive()) void loadSaved();
+  return await ui.result ?? [];
+};

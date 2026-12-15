@@ -35,6 +35,7 @@ import { createHash } from 'node:crypto';
 import {
   CalendarAdapterError,
   GOOGLE_TOKEN_URL,
+  safeGoogleCalendarEventUrl,
   type CanonicalEvent,
 } from '@recued/contracts';
 import {
@@ -53,7 +54,10 @@ import type {
   DeleteEventInput,
   InitialScanOptions,
   ProbedCalendarCaps,
+  ProviderEventEditContext,
   ProviderEventPayload,
+  ProviderOccurrenceTarget,
+  ReviewedCalendarCreateProof,
   RsvpEventInput,
   UpdateEventInput,
 } from './provider.js';
@@ -136,6 +140,7 @@ export interface GcalEventAttendee {
   responseStatus?: 'accepted' | 'declined' | 'tentative' | 'needsAction';
   self?: boolean;
   organizer?: boolean;
+  resource?: boolean;
   /** Free-form note attached to the attendee entry — surfaced by
    *  gcal clients when the user RSVPs with a comment. */
   comment?: string;
@@ -159,6 +164,8 @@ export interface GcalEvent {
   etag?: string;
   id: string;
   iCalUID?: string;
+  htmlLink?: string;
+  extendedProperties?: { private?: Record<string, string> };
   status?: 'confirmed' | 'cancelled' | 'tentative';
   /** D-407 Q8 — absent means `default` (the calendar's own setting); `private` and `confidential`
    *  (an older name for private) hide the event's details from those the calendar is shared with. */
@@ -168,8 +175,10 @@ export interface GcalEvent {
   location?: string;
   start?: GcalEventDateTime;
   end?: GcalEventDateTime;
+  endTimeUnspecified?: boolean;
   organizer?: { email?: string; displayName?: string; self?: boolean };
   attendees?: GcalEventAttendee[];
+  attendeesOmitted?: boolean;
   recurrence?: string[];
   recurringEventId?: string;
   hangoutLink?: string;
@@ -230,6 +239,9 @@ const parseGcalStartEnd = (
   }
   return { at: 0, timezone: dt.timeZone ?? 'UTC', allDay: false };
 };
+
+const hasOccurrenceDates = (event: GcalEvent): boolean => [event.start, event.end]
+  .every(time => Number.isFinite(Date.parse(time?.dateTime ?? time?.date ?? '')));
 
 const mapAttendeeResponse = (
   v: GcalEventAttendee['responseStatus'],
@@ -496,9 +508,12 @@ export const createGcalProvider = (
     url: string,
     operation: string,
     signal?: AbortSignal,
+    beforeSend?: () => void,
   ): Promise<T> => {
     throwIfStopped(signal);
     let token = await ensureToken(false);
+    throwIfStopped(signal);
+    beforeSend?.();
     let res = await fetcher(url, {
       method: 'GET',
       headers: { ...oauthAuthorizationHeaders(token) },
@@ -507,6 +522,8 @@ export const createGcalProvider = (
     if (res.status === 401 && !opts.managedFetcher) {
       throwIfStopped(signal);
       token = await ensureToken(true);
+      throwIfStopped(signal);
+      beforeSend?.();
       res = await fetcher(url, {
         method: 'GET',
         headers: { ...oauthAuthorizationHeaders(token) },
@@ -1013,6 +1030,70 @@ export const createGcalProvider = (
     return data;
   };
 
+  const checkedOccurrence = (event: GcalEvent | null, target: ProviderOccurrenceTarget): GcalEvent => {
+    if (!event || target.source_id === target.series_id || event.id !== target.source_id
+      || event.recurringEventId !== target.series_id || event.recurrence?.length) {
+      throw new CalendarAdapterError('io_error', 'Google returned a different calendar occurrence.');
+    }
+    return event;
+  };
+
+  const eventEditContext = async (calendar_id: string, current: GcalEvent, calendar?: GcalCalendarListEntry): Promise<ProviderEventEditContext> => {
+    const writable = calendar?.accessRole === 'owner' || calendar?.accessRole === 'writer'
+      || calendar?.accessRole === 'writerWithoutPrivateAccess';
+    const reason = !writable ? 'This Google calendar does not allow event changes.'
+      : current.locked ? 'Google has locked this event’s details.'
+      : current.eventType && current.eventType !== 'default' ? 'Edit this type of event in Google Calendar.'
+      : current.organizer?.self !== true && current.guestsCanModify !== true ? 'The organizer has not allowed changes to this event.' : undefined;
+    const notify_attendees = Boolean(current.attendees?.length) && current.privateCopy !== true;
+    const ownsInvitation = !reason && current.status !== 'cancelled' && current.privateCopy !== true
+      && current.organizer?.self === true && Boolean(accountEmail)
+      && current.organizer.email?.trim().toLowerCase() === accountEmail.trim().toLowerCase();
+    const canCancel = ownsInvitation
+      && Boolean(current.recurringEventId?.trim()) && current.recurringEventId !== current.id && !current.recurrence?.length
+      && hasOccurrenceDates(current);
+    const canPoll = ownsInvitation && notify_attendees && !current.attendeesOmitted
+      && !current.recurringEventId && !current.recurrence?.length && !current.endTimeUnspecified;
+    const pollGuests = canPoll ? current.attendees?.flatMap(guest =>
+      guest.email && !guest.self && !guest.organizer && !guest.resource ? [guest.email] : []) : undefined;
+    return { payload: await payloadOf(current, calendar_id, calendar?.summary),
+      editable_fields: reason ? [] : ['summary', 'description', 'location', 'start_at', 'end_at', 'marked_private', 'alert_minutes'],
+      ...(reason ? { read_only_reason: reason } : {}),
+      ...(canCancel ? { can_cancel_occurrence: true as const } : {}),
+      ...(pollGuests?.length ? { poll_guest_emails: pollGuests } : {}), notify_attendees,
+      edit_notice: current.privateCopy ? 'Changes are saved to this private event copy.'
+        : 'Changes are saved to this Google calendar.' + (notify_attendees ? ' Google is asked to notify existing guests.' : ''),
+      notification_supported: Boolean(accountEmail) && writable && current.organizer?.self !== true,
+      decline_without_reply: Boolean(accountEmail) && writable && isOutsideInvitation(current) };
+  };
+
+  const proofProperty = 'recuedReviewedCreate';
+  const matchesCreateProof = (data: GcalEvent | null, proof: ReviewedCalendarCreateProof): data is GcalEvent =>
+    data?.id === proof.event_id && data.extendedProperties?.private?.[proofProperty] === proof.marker
+    && (data.status === 'confirmed' || data.status === 'tentative') && !data.recurringEventId && !data.recurrence?.length;
+
+  const createEventAtGoogle = async (calendarId: string, event: CreateEventInput, beforeSend?: () => void,
+    proof?: ReviewedCalendarCreateProof): Promise<ProviderEventPayload> => {
+    requireCalendarId(calendarId, 'events.insert');
+    // An imported invitation names its original iCalUID. Ordinary inserts
+    // let Google assign it, including reviewed inserts that pin a Google ID.
+    const imported = event.ical_uid !== undefined && event.ical_uid.length > 0;
+    const url = `${GCAL_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events${imported ? '/import'
+      : event.send_invitations && event.attendees?.length ? '?sendUpdates=all' : ''}`;
+    const body = fromCreateInput(event);
+    if (imported) body.iCalUID = event.ical_uid;
+    if (proof) {
+      body.id = proof.event_id;
+      body.extendedProperties = { private: { [proofProperty]: proof.marker } };
+    }
+    const data = await gcalMutate<GcalEvent>(url, 'POST', body, imported ? 'events.import' : 'events.insert', undefined, beforeSend);
+    if (!data || proof && !matchesCreateProof(data, proof)) {
+      throw new CalendarAdapterError('io_error', proof
+        ? 'Google did not confirm the reviewed calendar creation.' : 'gcal events.insert: empty response');
+    }
+    return payloadOf(data, calendarId);
+  };
+
   // ── CalendarProvider surface ────────────────────────────────
   return {
     kind: 'gcal',
@@ -1021,7 +1102,7 @@ export const createGcalProvider = (
     async listWritableCalendars() {
       return (await selectedCalendars()).filter(cal => cal.accessRole === 'owner' || cal.accessRole === 'writer'
         || cal.accessRole === 'writerWithoutPrivateAccess')
-        .map(cal => ({ calendar_id: cal.id, name: cal.summary || cal.id, can_invite: true as const,
+        .map(cal => ({ calendar_id: cal.id, name: cal.summary || cal.id, can_invite: true as const, can_repeat_weekly: true as const,
           ...(cal.primary === true ? { is_default: true as const } : {}) }));
     },
 
@@ -1088,30 +1169,27 @@ export const createGcalProvider = (
       };
     },
 
-    async createEvent(calendarId, event, beforeSend) {
-      requireCalendarId(calendarId, 'events.insert');
-      // D-315 slice 7 — an event that keeps a given UID (an emailed invite's
-      // own) is IMPORTED: `events.insert` always assigns its own iCalUID, and
-      // `events.import` is Google's way to add a copy of someone else's event.
-      const imported = event.ical_uid !== undefined && event.ical_uid.length > 0;
-      const url = `${GCAL_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events${imported ? '/import'
-        : event.send_invitations && event.attendees?.length ? '?sendUpdates=all' : ''}`;
-      const data = await gcalMutate<GcalEvent>(
-        url,
-        'POST',
-        imported ? { ...fromCreateInput(event), iCalUID: event.ical_uid } : fromCreateInput(event),
-        imported ? 'events.import' : 'events.insert',
-        undefined,
-        beforeSend,
-      );
-      if (!data) {
-        throw new CalendarAdapterError(
-          'io_error',
-          'gcal events.insert: empty response',
-        );
-      }
-      return payloadOf(data, calendarId);
-    },
+    createEvent(calendarId, event, beforeSend) { return createEventAtGoogle(calendarId, event, beforeSend); },
+    // The direct transport can recheck the original grant synchronously
+    // after acquiring its token. The broker owns its later send boundary.
+    ...(!opts.managedFetcher ? {
+      createReviewedEvent(calendarId: string, event: CreateEventInput, proof: ReviewedCalendarCreateProof, beforeSend: () => void) {
+        return createEventAtGoogle(calendarId, event, beforeSend, proof);
+      },
+      async readReviewedCreatedEvent(calendarId: string, proof: ReviewedCalendarCreateProof, beforeRead: () => void, signal: AbortSignal) {
+        requireCalendarId(calendarId, 'events.get');
+        const data = await gcalGet<GcalEvent>(eventUrl(calendarId, proof.event_id), 'events.get', signal, () => {
+          throwIfStopped(lifecycle.signal);
+          beforeRead();
+        }).catch(error => {
+          if (error instanceof CalendarAdapterError && error.code === 'event_not_found') return null;
+          throw error;
+        });
+        if (!matchesCreateProof(data, proof)) return null;
+        const event_url = safeGoogleCalendarEventUrl(data.htmlLink);
+        return event_url ? { event_url } : {};
+      },
+    } : {}),
 
     async updateEvent(input) {
       requireCalendarId(input.calendar_id, 'events.patch');
@@ -1163,25 +1241,32 @@ export const createGcalProvider = (
       );
     },
 
+    async cancelOccurrence(input) {
+      requireCalendarId(input.calendar_id, 'events.patch');
+      if (input.source_id === input.series_id) throw new CalendarAdapterError('rrule_unsupported', 'Choose a single Google occurrence.');
+      const url = eventUrl(input.calendar_id, input.source_id) + (input.notify_attendees ? '?sendUpdates=all' : '?sendUpdates=none');
+      const cancelled = checkedOccurrence(await gcalMutate<GcalEvent>(
+        url, 'PATCH', { status: 'cancelled' }, 'events.patch', input.expected_etag, input.before_send,
+      ), input);
+      if (cancelled.status !== 'cancelled') throw new CalendarAdapterError('io_error', 'Google did not confirm the calendar cancellation.');
+    },
+
+    async readOccurrenceForCancellation(target) {
+      const calendars = await selectedCalendars();
+      const calendar = calendars.find(cal => cal.id === target.calendar_id || target.calendar_id === 'primary' && cal.primary);
+      if (!calendar || calendar.accessRole === 'freeBusyReader') throw new CalendarAdapterError('permission_denied', 'This Google calendar cannot verify the occurrence.');
+      const current = checkedOccurrence(await fetchEvent(target.calendar_id, target.source_id), target);
+      // A cancelled exception can have only its ID, series and original start.
+      if (current.status === 'cancelled') return null;
+      if (!hasOccurrenceDates(current)) throw new CalendarAdapterError('io_error', 'Google returned incomplete occurrence details.');
+      return eventEditContext(target.calendar_id, current, calendar);
+    },
+
     async readEventForEdit(calendar_id, source_id) {
       const calendars = await selectedCalendars();
       const calendar = calendars.find(cal => cal.id === calendar_id || calendar_id === 'primary' && cal.primary);
       const current = await fetchEvent(calendar_id, source_id);
-      const writable = calendar?.accessRole === 'owner' || calendar?.accessRole === 'writer'
-        || calendar?.accessRole === 'writerWithoutPrivateAccess';
-      const reason = !writable ? 'This Google calendar does not allow event changes.'
-        : current.locked ? 'Google has locked this event’s details.'
-        : current.eventType && current.eventType !== 'default' ? 'Edit this type of event in Google Calendar.'
-        : current.organizer?.self !== true && current.guestsCanModify !== true ? 'The organizer has not allowed changes to this event.' : undefined;
-      const notify_attendees = Boolean(current.attendees?.length) && current.privateCopy !== true;
-      return { payload: await payloadOf(current, calendar_id, calendar?.summary),
-        editable_fields: reason ? [] : ['summary', 'description', 'location', 'start_at', 'end_at', 'marked_private', 'alert_minutes'],
-        ...(reason ? { read_only_reason: reason } : {}),
-        notify_attendees,
-        edit_notice: current.privateCopy ? 'Changes are saved to this private event copy.'
-          : 'Changes are saved to this Google calendar.' + (notify_attendees ? ' Google is asked to notify existing guests.' : ''),
-        notification_supported: Boolean(accountEmail) && writable && current.organizer?.self !== true,
-        decline_without_reply: Boolean(accountEmail) && writable && isOutsideInvitation(current) };
+      return eventEditContext(calendar_id, current, calendar);
     },
 
     async readInvitation(calendar_id, source_id) {

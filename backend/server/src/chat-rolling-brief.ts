@@ -31,7 +31,7 @@
  *  few results since it is ~19,374 — which fits with room. The recurrence is a
  *  feasibility constraint, not a preference. */
 
-import { TIER1_CLASSIFICATIONS } from '@recued/contracts';
+import { allDayEventDays, TIER1_CLASSIFICATIONS } from '@recued/contracts';
 import type { ChatPriorToolCall } from '@recued/contracts';
 import { isNonTerminalToolResult } from './chat-tool-call-context.js';
 import { MISSING_OBSERVATION_TIME_GUIDANCE } from './chat-source-citations.js';
@@ -524,9 +524,12 @@ export const BRIEF_INSTRUCTION =
   + 'not repeat them, do not re-rank them, do not drop them — they are merged '
   + 'for you and cannot be lost. Report only what is NEW in '
   + '`tool_results_since`.\n\n'
-  + '⛔⛔ `pending` WORKS DIFFERENTLY. Restate EVERY action still outstanding, '
-  + 'carried ones included — repeats are de-duplicated, so repeating costs '
-  + 'nothing, and omitting removes nothing either.\n\n'
+  // ⛔⛔ 2026-11-30 — this said "repeats are de-duplicated … omitting removes nothing", the union of
+  //   2026-09-06c. `2974336a` (2026-09-07) made `pending` a derived view the merge REPLACES and left
+  //   these words, so the prompt again promised a merge the code does not do (09-06c's own bug class).
+  + '⛔⛔ `pending` WORKS DIFFERENTLY: it is rebuilt from what you write each time. '
+  + 'List EVERY action still outstanding now, carried ones included, and leave '
+  + 'out any that is done or no longer wanted: an item you leave out is removed.\n\n'
   + 'Anything the USER stated — amounts, rules, names, preferences — no tool '
   + 'can return these. Losing one is unrecoverable; copy them EXACTLY, digits '
   + 'and all, never paraphrased or rounded.\n\n'
@@ -617,12 +620,16 @@ export const buildBriefPrompt = (input: {
       //   🔑 THE UNION ALREADY MAKES REPETITION FREE. The model should report
       //   everything outstanding, exactly as it did before, and the code
       //   de-duplicates — the same division of labour `findings` uses.
+      //   ⚠ 2026-11-30: no longer — since `2974336a` (2026-09-07) the merge REPLACES
+      //   `pending`, nothing de-duplicates it, and an item left out is removed. The
+      //   field still asks for everything outstanding, carried ones included, and
+      //   now says why: the list it writes is the list.
       pending: 'string[] — ACTIONS still to perform. Every entry must be '
         + 'something that can be FINISHED, like "Report ring 05 cost". If it '
         + 'can never be finished — a standing rule such as "do not sum yet" — '
-        + 'it is NOT pending: put it in constraints, where it is kept. Include '
-        + 'EVERY action still outstanding; repeat carried ones freely, they are '
-        + 'de-duplicated for you.',
+        + 'it is NOT pending: put it in constraints, where it is kept. List '
+        + 'EVERY action still outstanding, carried ones included: this list '
+        + 'replaces the carried one, so leave out what is done.',
       // A_minimal. Five instruction variants were measured and NONE beat any
       // other (all paired contrasts p=1.0), so the simplest is used: elaborate
       // framing — stating the deletion consequence, demanding evidence, hedging
@@ -1314,17 +1321,79 @@ export const __clearSessionBriefs = (): void => { SESSION_BRIEFS.clear(); };
 /** The longest the arguments of a declined action run in the note, in characters. */
 const DECLINED_ARGS_CHARS = 240;
 
+/** An argument that carries a time as epoch milliseconds: `at`, `as_of`, `until`, `since`, or a key ending in `_at`,
+ *  `_until` or `_since` (`start_at`, `due_at`, a patch's `start_at`). Only a number from 2000 to 2100 is read as one, so a
+ *  count under such a key stays a count. */
+const TIME_ARGUMENT = /^(?:at|as_of|until|since)$|_(?:at|until|since)$/u;
+const TIME_FROM_MS = Date.UTC(2000, 0, 1);
+const TIME_TO_MS = Date.UTC(2100, 0, 1);
+const TIME_WORDS_DEPTH = 4;
+const INSTANT_WORDS: Intl.DateTimeFormatOptions = {
+  weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  timeZoneName: 'short',
+};
+const ALL_DAY_WORDS = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+/** 2026-12-06 (the owner: "yes do it", to times in words; then "may need to care for the sever & user timezone difference
+ *  for this?") — an instant as the owner reads it: on their clock, the server's time zone setting
+ *  (`resolveServerTimeZone`), which need not be the server process's own (UTC on a VPS), with the zone named as the
+ *  approval card names it ("Sat 12 Dec 2026 16:00 GMT"; the same instant is "Sat 12 Dec 2026 11:00 GMT-5" in New York).
+ *  No commas: the words list arguments with them. An unknown zone, or none, reads in UTC, named. */
+const instantWords = (ms: number, timeZone: string | undefined): string => {
+  let text: string;
+  try {
+    text = new Intl.DateTimeFormat('en-GB', { ...INSTANT_WORDS, timeZone: timeZone ?? 'UTC' }).format(new Date(ms));
+  } catch {
+    text = new Intl.DateTimeFormat('en-GB', { ...INSTANT_WORDS, timeZone: 'UTC' }).format(new Date(ms));
+  }
+  return text.replace(/,/gu, '');
+};
+/** 2026-12-07 (the owner: "go ahead with A") — when an event is, in words on the owner's clock (`instantWords`): "starts
+ *  Fri 18 Dec 2026 16:00 GMT and ends Fri 18 Dec 2026 17:00 GMT"; an all-day event as the days it covers ("is all day on
+ *  Thu 24 Dec 2026", "is all day from Thu 24 Dec 2026 to Fri 25 Dec 2026"). */
+export const eventWhenWords = (event: { readonly start_at: number; readonly end_at: number; readonly is_all_day?: boolean },
+  timeZone: string | undefined): string => {
+  if (event.is_all_day === true) {
+    const days = allDayEventDays({ start_at: event.start_at, end_at: event.end_at });
+    const day = (iso: string): string => ALL_DAY_WORDS.format(new Date(`${iso}T00:00:00Z`)).replace(/,/gu, '');
+    return days.first === days.last ? `is all day on ${day(days.first)}` : `is all day from ${day(days.first)} to ${day(days.last)}`;
+  }
+  return `starts ${instantWords(event.start_at, timeZone)} and ends ${instantWords(event.end_at, timeZone)}`;
+};
+/** The arguments with each time in words (`instantWords`), at any depth up to `TIME_WORDS_DEPTH`. An all-day event's
+ *  `start_at` and `end_at` are days, not instants (`calendar-days.ts`): they read as the days the event covers, the end as
+ *  its last day ("Thu 24 Dec 2026 (all day)"), as the approval card shows them; on the owner's clock a 24 December
+ *  holiday read "23 Dec 2026, 16:00 PST" there. */
+const withTimesInWords = (value: unknown, timeZone: string | undefined, depth = 0): unknown => {
+  if (depth > TIME_WORDS_DEPTH || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => withTimesInWords(item, timeZone, depth + 1));
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(Object.entries(record).map(([key, item]) => {
+    if (typeof item !== 'number' || !TIME_ARGUMENT.test(key) || !(item >= TIME_FROM_MS && item < TIME_TO_MS)) {
+      return [key, withTimesInWords(item, timeZone, depth + 1)];
+    }
+    if (record.is_all_day === true && (key === 'start_at' || key === 'end_at')) {
+      const start = typeof record.start_at === 'number' ? record.start_at : item;
+      const days = allDayEventDays({ start_at: start, end_at: typeof record.end_at === 'number' ? record.end_at : start + 86_400_000 });
+      return [key, `${ALL_DAY_WORDS.format(new Date(`${key === 'start_at' ? days.first : days.last}T00:00:00Z`)).replace(/,/gu, '')} (all day)`];
+    }
+    return [key, instantWords(item, timeZone)];
+  }));
+};
+
 /** How the note names a declined held action: its tool, the card's title when it has one, and its arguments. The
  *  title alone ("Add a task") or the tool alone would cover every later action of the kind; the arguments make the
  *  line this action's. A mail's body is cut at `DECLINED_ARGS_CHARS`. The note is encrypted at rest as the plan
- *  is, and its text leaves the server aliased like the rest of the packet. */
-export const declinedActionWords = (tool: string, title: string | undefined, args: unknown): string => {
-  const listed = args !== null && typeof args === 'object' && !Array.isArray(args)
-    ? Object.entries(args as Record<string, unknown>)
+ *  is, and its text leaves the server aliased like the rest of the packet. 2026-12-06 — a time it carries reads on the
+ *  owner's clock (`timeZone`), the zone named (`withTimesInWords`): "start_at: 1797091200000" read as nothing to the
+ *  owner in their note's "From you", and the model had to work it out. */
+export const declinedActionWords = (tool: string, title: string | undefined, args: unknown, timeZone?: string): string => {
+  const shown = withTimesInWords(args, timeZone);
+  const listed = shown !== null && typeof shown === 'object' && !Array.isArray(shown)
+    ? Object.entries(shown as Record<string, unknown>)
       .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value) ?? ''}`).join(', ')
-    : args === undefined ? '' : JSON.stringify(args) ?? '';
-  const shown = listed.replace(/\s+/g, ' ').trim();
-  const bounded = shown.length > DECLINED_ARGS_CHARS ? `${shown.slice(0, DECLINED_ARGS_CHARS - 1)}…` : shown;
+    : shown === undefined ? '' : JSON.stringify(shown) ?? '';
+  const flat = listed.replace(/\s+/g, ' ').trim();
+  const bounded = flat.length > DECLINED_ARGS_CHARS ? `${flat.slice(0, DECLINED_ARGS_CHARS - 1)}…` : flat;
   return `${tool}${title !== undefined ? ` (${title})` : ''}${bounded.length > 0 ? ` with ${bounded}` : ''}`;
 };
 
@@ -1404,15 +1473,55 @@ export const briefAfterWait = (brief: RollingBrief): RollingBrief => {
  *  ring-buffer instinct, and deliberately so: the NEWEST messages are still in
  *  `chat_tail`, so dropping them loses nothing the fold cannot still see. The
  *  oldest are the ones the tail has already forgotten. */
+/** 2026-12-06 (the owner: "give the "acted on" entry what was actually done"; D-343 §10.42) — one write a statement's
+ *  own turn made for it (`actedOnActions`, `chat-turn-carry.ts`): in words (its tool, the card's title, its arguments,
+ *  `declinedActionWords`), and how it ended in that turn: it ran (`done`), it ran and failed (`failed`), or it was held
+ *  for the owner's yes (`held`), with the approval it waits on when the turn knows it (`plan_id`). What came of a held
+ *  one is read from that approval whenever a packet is made, so it is never stale. */
+export interface ActedOnAction {
+  readonly words: string;
+  /** 2026-12-13 (D-342 §77) — `not_asked`: sent back as not asked yet (another write of its turn waited for the owner's
+   *  answer), so never put to the owner. */
+  readonly ended: 'done' | 'failed' | 'held' | 'not_asked';
+  readonly plan_id?: string;
+  /** 2026-12-13 (D-342 §77) — the turn whose plans hold `plan_id`, when it is not the statement's own: a turn carrying its
+   *  request on that made a write the statement's turn had sent back (`remadeActedOnActions`). */
+  readonly plan_turn_id?: string;
+  /** 2026-12-13 (D-342 §77) — a write sent back (`not_asked`): its tool, and its arguments as the model sent them, hashed
+   *  (`computePlanArgsHash`): the call that makes it later in its request's chain is the same tool with the same hash. */
+  readonly sent_back?: { readonly tool: string; readonly args_hash: string };
+}
+/** 2026-12-06 (D-343 §10.42) — a statement its own turn acted on, with that turn and what it did. */
+export interface ActedOnStatement {
+  readonly text: string;
+  readonly turn_id?: string;
+  readonly actions: readonly ActedOnAction[];
+}
+
 interface PendingStatement {
   readonly text: string;
+  /** 2026-12-11 (D-343 §10.47; the owner: "go ahead with the proposed approaches") — when the owner said it, on the
+   *  server's clock: an evening close's record, made, takes what was said before its days ended
+   *  ({@link dropStatementsSaidBefore}). Absent for one appended without it: only a close's mark takes that one. */
+  readonly at?: number;
   /** The append ordinal when this was recorded. Age is measured in APPENDS —
    *  i.e. user turns — not wall time, which is the same axis `chat_tail` uses
    *  and the reason the tail degrades gracefully across a resumed session. */
   readonly seq: number;
+  /** 2026-12-06 (the owner: "yes take it"; D-343 §10.41) — its own turn acted on it: a write that ran, or was held for
+   *  the owner's yes (`turnActedOn`). It stays for the fold to record, and the main packet gives it apart from the
+   *  pending ones ({@link peekActedOnUserMessages}). */
+  acted_on?: true;
+  /** 2026-12-06 (D-343 §10.42) — the turn that acted on it, and the writes it made for it. */
+  turn_id?: string;
+  actions?: readonly ActedOnAction[];
 }
 const SESSION_UNFOLDED_MESSAGES = new Map<string, PendingStatement[]>();
 const SESSION_STATEMENT_SEQ = new Map<string, number>();
+/** 2026-12-05 — which numbering a session's list is in: set from a counter that only goes up whenever a rebuild numbers
+ *  statements anew, so a mark from before it never matches after ({@link StatementMark}). */
+const SESSION_STATEMENT_GEN = new Map<string, number>();
+let statementGenerations = 0;
 /** D-347 follow-up 3 — the sessions whose list this process holds or has rebuilt. One it does not (a
  *  restarted server, or a session the bound below let go) is rebuilt from the conversation's saved
  *  messages before its next statement joins (`restoreUnfoldedUserMessages`). */
@@ -1455,12 +1564,14 @@ export const UNFOLDED_MESSAGE_BYTES = 4096;
 export const appendUnfoldedUserMessage = (
   session_id: string,
   message: string,
+  /** 2026-12-11 (D-343 §10.47) — when it was said ({@link PendingStatement.at}). */
+  at?: number,
 ): void => {
   if (message.trim().length === 0) return;
   const seq = (SESSION_STATEMENT_SEQ.get(session_id) ?? 0) + 1;
   SESSION_STATEMENT_SEQ.set(session_id, seq);
   const list = SESSION_UNFOLDED_MESSAGES.get(session_id) ?? [];
-  list.push({ text: message, seq });
+  list.push({ text: message, seq, ...(at !== undefined && Number.isFinite(at) ? { at } : {}) });
   // Keep the OLDEST — see the note above; the tail still holds the newest.
   while (
     list.length > UNFOLDED_MESSAGE_LIMIT
@@ -1488,9 +1599,54 @@ export const appendUnfoldedUserMessage = (
     if (oldest.done === true) break;
     SESSION_UNFOLDED_MESSAGES.delete(oldest.value);
     SESSION_STATEMENT_SEQ.delete(oldest.value);
+    SESSION_STATEMENT_GEN.delete(oldest.value);
     // Let go here, so its next turn rebuilds it from the saved conversation.
     SESSION_STATEMENTS_RESTORED.delete(oldest.value);
   }
+};
+
+/** 2026-12-06 (the owner: "yes take it"; D-343 §10.41) — the backlog the MAIN model is handed as `pending_user_statements`,
+ *  oldest first: the un-folded statements less those their own turn acted on. Named pending and explained nowhere, a
+ *  morning's "Please add a task …", made, stayed on it for days: the evening's close made the task a second time, a
+ *  session a day-old reply had asked to move was moved again, and a milestone already kept was offered again (D-342 §36,
+ *  §40 live). The fold still reads them all ({@link peekUnfoldedUserMessages}). */
+export const peekOpenUserMessages = (session_id: string): readonly string[] =>
+  (SESSION_UNFOLDED_MESSAGES.get(session_id) ?? []).filter((e) => e.acted_on !== true).map((e) => e.text);
+/** 2026-12-06 (D-343 §10.41) — those their own turn acted on, for the main packet's `acted_on_user_statements`: what the
+ *  owner said there still holds (a fact, a wish), and what they asked was done or put to them. */
+export const peekActedOnUserMessages = (session_id: string): readonly string[] =>
+  (SESSION_UNFOLDED_MESSAGES.get(session_id) ?? []).filter((e) => e.acted_on === true).map((e) => e.text);
+/** 2026-12-06 (the owner: "give the "acted on" entry what was actually done"; D-343 §10.42) — the same, each with the
+ *  turn that acted on it and the writes it made ({@link ActedOnAction}), for the main packet to say what was done. */
+export const peekActedOnUserStatements = (session_id: string): readonly ActedOnStatement[] =>
+  (SESSION_UNFOLDED_MESSAGES.get(session_id) ?? []).filter((e) => e.acted_on === true)
+    .map((e) => ({ text: e.text, ...(e.turn_id !== undefined ? { turn_id: e.turn_id } : {}), actions: e.actions ?? [] }));
+/** 2026-12-06 (D-343 §10.41) — mark acted on the statement at `mark`, in the list's own numbering (a mark from before a
+ *  rebuild names nothing; one a fold has taken is gone). Returns whether it marked one. §10.42: with the turn that acted
+ *  and what it did, when given. */
+export const markStatementActedOn = (
+  session_id: string, mark: StatementMark, acted?: { readonly turn_id: string; readonly actions: readonly ActedOnAction[] },
+): boolean => {
+  if ((SESSION_STATEMENT_GEN.get(session_id) ?? 0) !== mark.gen) return false;
+  const entry = (SESSION_UNFOLDED_MESSAGES.get(session_id) ?? []).find((e) => e.seq === mark.seq);
+  if (entry === undefined || entry.acted_on === true) return false;
+  entry.acted_on = true;
+  if (acted !== undefined) { entry.turn_id = acted.turn_id; entry.actions = acted.actions; }
+  return true;
+};
+
+/** 2026-12-13 (D-342 §77; the owner: "do #3 then #2") — change the writes of the statement whose turn is `turn_id` (the
+ *  root of a chain of turns carrying its request on), as `remake` returns them: a write its turn sent back as not asked
+ *  yet, made by a later turn of the chain, is that turn's call now. `remake` returns `undefined` for no change. Returns
+ *  whether it changed one. */
+export const remakeStatementActions = (session_id: string, turn_id: string,
+  remake: (actions: readonly ActedOnAction[]) => readonly ActedOnAction[] | undefined): boolean => {
+  const entry = (SESSION_UNFOLDED_MESSAGES.get(session_id) ?? []).find((e) => e.acted_on === true && e.turn_id === turn_id);
+  if (entry === undefined || entry.actions === undefined) return false;
+  const remade = remake(entry.actions);
+  if (remade === undefined) return false;
+  entry.actions = remade;
+  return true;
 };
 
 /** The un-folded backlog, oldest first. Does NOT clear — a fold that fails must
@@ -1499,6 +1655,46 @@ export const peekUnfoldedUserMessages = (
   session_id: string,
 ): readonly string[] =>
   (SESSION_UNFOLDED_MESSAGES.get(session_id) ?? []).map((e) => e.text);
+
+/** 2026-12-05 (the owner: "build together", the year on all fixes) — where a session's list stood: the ordinal of the
+ *  last statement appended (0 before any), and which numbering it was (`gen`: a rebuild after a restart numbers the list
+ *  anew, {@link restoreUnfoldedUserMessages}). A close's first turn marks it just before its own statement joins
+ *  (`OpenClosing.statements_from`), so the statements after the mark are the close's ({@link dropStatementsAfter}). */
+export interface StatementMark { readonly gen: number; readonly seq: number }
+export const statementMark = (session_id: string): StatementMark =>
+  ({ gen: SESSION_STATEMENT_GEN.get(session_id) ?? 0, seq: SESSION_STATEMENT_SEQ.get(session_id) ?? 0 });
+
+/** 2026-12-05 — take off the list the statements appended after `mark`, which a close's record now holds: the reply to its
+ *  notice and the answers to its questions. The year's "Your day" kept its first eight evenings' replies waiting all year
+ *  (no fold of it was ever stored), and its 48th evening recorded five of those days again. A mark from before the list
+ *  was rebuilt takes nothing: its ordinals name other statements now. Returns how many it took and how many are left.
+ *  A list left empty goes with its counters, as a fold's clear does (bounded as the lists are). */
+export const dropStatementsAfter = (session_id: string, mark: StatementMark): { readonly dropped: number; readonly left: number } => {
+  const list = SESSION_UNFOLDED_MESSAGES.get(session_id) ?? [];
+  if ((SESSION_STATEMENT_GEN.get(session_id) ?? 0) !== mark.gen) return { dropped: 0, left: list.length };
+  const keep = list.filter((e) => e.seq <= mark.seq);
+  if (keep.length === list.length) return { dropped: 0, left: list.length };
+  if (keep.length === 0) clearUnfoldedUserMessages(session_id);
+  else SESSION_UNFOLDED_MESSAGES.set(session_id, keep);
+  return { dropped: list.length - keep.length, left: keep.length };
+};
+
+/** 2026-12-11 (D-343 §10.47; the owner: "go ahead with the proposed approaches") — take off the list what was said before
+ *  `until` ({@link PendingStatement.at}): an evening close's record, made, ends its days' requests, served or not. A
+ *  request said before the close's mark ({@link dropStatementsAfter}) waited for a fold "Your day" never stores: in both
+ *  runs of the D-342 §36 season, Thursday morning's move rode as pending into every later evening; where it had been made,
+ *  later evenings made it again, and where it never had been, they moved Friday's session twice and, on Monday,
+ *  Thursday's session four days after its day. Replayed (Qwen) with the request off the list: 0 of 16, from 8 of 16. A
+ *  statement with no time stays. Returns how many it took and how many are left; a list left empty goes with its
+ *  counters, as {@link dropStatementsAfter}'s does. */
+export const dropStatementsSaidBefore = (session_id: string, until: number): { readonly dropped: number; readonly left: number } => {
+  const list = SESSION_UNFOLDED_MESSAGES.get(session_id) ?? [];
+  const keep = list.filter((e) => e.at === undefined || e.at >= until);
+  if (keep.length === list.length) return { dropped: 0, left: list.length };
+  if (keep.length === 0) clearUnfoldedUserMessages(session_id);
+  else SESSION_UNFOLDED_MESSAGES.set(session_id, keep);
+  return { dropped: list.length - keep.length, left: keep.length };
+};
 
 /** How many user turns the OLDEST unclassified statement has been waiting, or 0
  *  when the pen is empty. (A diagnostic since the deadline was lifted; nothing
@@ -1533,6 +1729,7 @@ export const pendingStatementsFull = (session_id: string): boolean => {
 export const clearUnfoldedUserMessages = (session_id: string): void => {
   SESSION_UNFOLDED_MESSAGES.delete(session_id);
   SESSION_STATEMENT_SEQ.delete(session_id);
+  SESSION_STATEMENT_GEN.delete(session_id);
 };
 
 /** A user-stated FIGURE the brief does not carry. Three digits or more.
@@ -1591,6 +1788,7 @@ export const clearIngestedUserMessages = (
   if (keep.length === 0) {
     SESSION_UNFOLDED_MESSAGES.delete(session_id);
     SESSION_STATEMENT_SEQ.delete(session_id);
+    SESSION_STATEMENT_GEN.delete(session_id);
   } else {
     SESSION_UNFOLDED_MESSAGES.set(session_id, keep);
   }
@@ -1615,7 +1813,8 @@ export const statementsRestoreNeeded = (session_id: string): boolean =>
  *  are the conversation's own rows. Returns how many it holds. */
 export const restoreUnfoldedUserMessages = (
   session_id: string,
-  saved: ReadonlyArray<{ readonly text: string; readonly ts: number }>,
+  saved: ReadonlyArray<{ readonly text: string; readonly ts: number; readonly acted_on?: true; readonly turn_id?: string;
+    readonly actions?: readonly ActedOnAction[] }>,
   folded_at: number | null,
   brief: RollingBrief | null,
 ): number => {
@@ -1628,15 +1827,22 @@ export const restoreUnfoldedUserMessages = (
   let bytes = 0;
   for (const m of waiting) {
     if (list.length >= UNFOLDED_MESSAGE_LIMIT || (list.length > 0 && bytes + m.text.length > UNFOLDED_MESSAGE_BYTES)) break;
-    list.push({ text: m.text, seq: list.length + 1 });
+    // 2026-12-06 (D-343 §10.41) — one its own turn acted on stays so after a restart, read from the saved conversation;
+    //   §10.42: with that turn and what it did, read from the calls saved with its answer.
+    // 2026-12-11 (D-343 §10.47) — with when it was said, so an evening close's record takes it after a restart too.
+    list.push({ text: m.text, seq: list.length + 1, ...(Number.isFinite(m.ts) ? { at: m.ts } : {}),
+      ...(m.acted_on === true ? { acted_on: true as const,
+      ...(m.turn_id !== undefined ? { turn_id: m.turn_id } : {}), ...(m.actions !== undefined ? { actions: m.actions } : {}) } : {}) });
     bytes += m.text.length;
   }
   if (list.length > 0) {
     SESSION_UNFOLDED_MESSAGES.set(session_id, list);
     SESSION_STATEMENT_SEQ.set(session_id, list.length);
+    SESSION_STATEMENT_GEN.set(session_id, statementGenerations += 1);
   } else {
     SESSION_UNFOLDED_MESSAGES.delete(session_id);
     SESSION_STATEMENT_SEQ.delete(session_id);
+    SESSION_STATEMENT_GEN.delete(session_id);
   }
   SESSION_STATEMENTS_RESTORED.delete(session_id);
   SESSION_STATEMENTS_RESTORED.add(session_id);
@@ -1652,5 +1858,6 @@ export const restoreUnfoldedUserMessages = (
 export const __clearUnfoldedUserMessages = (): void => {
   SESSION_UNFOLDED_MESSAGES.clear();
   SESSION_STATEMENT_SEQ.clear();
+  SESSION_STATEMENT_GEN.clear();
   SESSION_STATEMENTS_RESTORED.clear();
 };

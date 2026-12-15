@@ -164,7 +164,7 @@ test('browser Back protects an email reply draft before restoring the task', asy
 test('calendar edits are protected on both the local return and browser Back', async ({ page }) => {
   const f = await boot(page, f => f.editableCalendar()), prompts: string[] = [];
   try {
-    await link(page, 'calendar').click(); await event(page).getByRole('button', { name: 'Edit event', exact: true }).click();
+    await link(page, 'calendar').click(); await event(page).getByRole('button', { name: 'Edit this occurrence', exact: true }).click();
     const title = event(page).locator('[data-calendar-event-field="summary"]'); await title.fill('Keep this event edit');
     await back(page).click(); await page.getByRole('button', { name: 'Keep editing', exact: true }).click(); await expect(title).toHaveValue('Keep this event edit');
     page.once('dialog', dialog => { prompts.push(dialog.message()); void dialog.dismiss(); }); await page.goBack();

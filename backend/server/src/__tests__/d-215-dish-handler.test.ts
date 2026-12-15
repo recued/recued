@@ -11,7 +11,7 @@
 
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { Dish } from '@recued/contracts';
+import { AI_AUTOMATION_AUTO_SET_BY_SWITCH, type Dish } from '@recued/contracts';
 import {
   createAuditLogStore,
   createInMemoryCollection,
@@ -22,9 +22,12 @@ import {
 import { createDishStore, type DishStore } from '../dish-store.js';
 import { createDishContextStore } from '../dish-context-store.js';
 import {
+  createDish,
   deleteDish,
   dishHistory,
   listDishes,
+  setDishAuto,
+  setDishPriceSource,
   updateDish,
   type DishHandlerDeps,
 } from '../dish-handler.js';
@@ -90,6 +93,141 @@ describe('D-319 — every dish is the owner’s: no dish is guarded', () => {
     deps.store.set(dish());
     deps.store.set(dish({ dish_id: 'dsh_guard2', name: 'assigned' }));
     expect((await listDishes(deps, { recipe_id: 'recipe-a' })).dishes).toHaveLength(2);
+  });
+});
+
+describe('D-410 slice 3 — a dish is an AI automation only for a recipe that declares support', () => {
+  const desk = <T extends DishHandlerDeps>(deps: T): T & Pick<DishHandlerDeps, 'recipeAiAutomation'> =>
+    Object.assign(deps, { recipeAiAutomation: (recipe_id: string) => recipe_id === 'front-desk' });
+  const balanced = { switched_over: true, grid: { preset: 'balanced' } } as const;
+
+  it('a new dish of a declaring recipe starts switched over with no model chosen, so it hands nothing yet (ruling 15)', () => {
+    const deps = desk(makeDeps());
+    const { dish: created } = createDish(deps, { recipe_id: 'front-desk', publisher_id: 'local', name: 'Desk' });
+    expect(created.ai_automation).toEqual(balanced);
+    expect(deps.store.get(created.dish_id)!.ai_automation).toEqual(balanced);
+    // Any other recipe's dish keeps today's rules.
+    expect(createDish(deps, { recipe_id: 'recipe-a', publisher_id: 'local', name: 'Plain' }).dish).not.toHaveProperty('ai_automation');
+  });
+
+  it('refuses settings for a recipe that does not declare support, and a setting the contract does not know', () => {
+    const deps = desk(makeDeps());
+    expect(() => createDish(deps, { recipe_id: 'recipe-a', publisher_id: 'local', name: 'Plain', ai_automation: balanced }))
+      .toThrow(/does not support an AI automation/);
+    deps.store.set(dish());
+    expect(() => updateDish(deps, 'dsh_guard1', { ai_automation: balanced })).toThrow(/does not support an AI automation/);
+    expect(deps.store.get('dsh_guard1')).not.toHaveProperty('ai_automation');
+    const { dish: created } = createDish(deps, { recipe_id: 'front-desk', publisher_id: 'local', name: 'Desk' });
+    expect(() => updateDish(deps, created.dish_id, { ai_automation: { ...balanced, autopilot: true } })).toThrow(/no setting 'autopilot'/);
+    expect(deps.store.get(created.dish_id)!.ai_automation).toEqual(balanced);
+  });
+
+  it('made by the switch-on form, it keeps where its leads go and its discount limit, as the page saves them (D-410 part 5b)', () => {
+    const deps = desk(makeDeps());
+    const crm = { create: 'recued-core/zoho-crm-sales.lead.create', emails_new_leads: true };
+    const settings = { ...balanced, model_source_id: 'slot_1', playbook: 'sales', sales: { crm, discount_limit: 12.5 } };
+    const { dish: created } = createDish(deps, { recipe_id: 'front-desk', publisher_id: 'local', name: 'Desk', ai_automation: settings });
+    expect(created.ai_automation).toEqual(settings);
+    expect(deps.store.get(created.dish_id)!.ai_automation).toEqual(settings);
+    // A CRM without the owner's answer, or a limit that is not one, makes no dish.
+    const made = (sales: Record<string, unknown>) => () => createDish(deps, {
+      recipe_id: 'front-desk', publisher_id: 'local', name: 'Desk 2', ai_automation: { ...settings, sales },
+    });
+    expect(made({ crm: { create: crm.create } })).toThrow(/emails_new_leads/);
+    expect(made({ discount_limit: 100 })).toThrow(/discount_limit/);
+    expect(deps.store.list().map((row) => row.name)).toEqual(['Desk']);
+  });
+
+  it('D-410 part 5e — a price source is set only by its own write: a save keeps it, and refuses another', () => {
+    const deps = desk(makeDeps());
+    const source = { recipe_id: 'quote-shop', config: { email: 'sender' as const }, section: 'Price', recipe_hash: 'd'.repeat(64) };
+    const sales = { discount_limit: 5, largest_total: { currency: 'GBP', amount: '2000.00' } };
+    const settings = { ...balanced, playbook: 'sales', sales };
+    // Made with one: refused, as nothing has tried it.
+    expect(() => createDish(deps, {
+      recipe_id: 'front-desk', publisher_id: 'local', name: 'Desk', ai_automation: { ...settings, sales: { ...sales, price_source: source } },
+    })).toThrow('A price source is kept from its own form, which tries it on an email first (ai_automation.price_source.set).');
+    const { dish: created } = createDish(deps, { recipe_id: 'front-desk', publisher_id: 'local', name: 'Desk', ai_automation: settings });
+    expect(created.ai_automation).toEqual(settings);
+    // Its own write keeps it, beside the other Sales settings.
+    expect(setDishPriceSource(deps, created.dish_id, source)?.ai_automation).toEqual({ ...settings, sales: { ...sales, price_source: source } });
+    expect(setDishPriceSource(deps, 'dsh_gone', source)).toBeNull();
+    // A save that leaves it out keeps it; one that names it as kept keeps it; one that names another is refused.
+    const limit = { ...settings, sales: { ...sales, discount_limit: 8 } };
+    expect(updateDish(deps, created.dish_id, { ai_automation: limit }).dish.ai_automation)
+      .toEqual({ ...limit, sales: { ...limit.sales, price_source: source } });
+    const same = { ...limit, sales: { ...limit.sales, price_source: source } };
+    expect(updateDish(deps, created.dish_id, { ai_automation: same }).dish.ai_automation).toEqual(same);
+    const other = { ...limit, sales: { ...limit.sales, price_source: { ...source, recipe_hash: 'e'.repeat(64) } } };
+    expect(() => updateDish(deps, created.dish_id, { ai_automation: other })).toThrow(/kept from its own form/);
+    // Switched to Support with no Sales settings sent, it is still kept for a sales case to come.
+    expect(updateDish(deps, created.dish_id, { ai_automation: balanced }).dish.ai_automation)
+      .toEqual({ ...balanced, sales: { price_source: source } });
+    // Taken away by its own write: an emptied Sales setting goes.
+    expect(setDishPriceSource(deps, created.dish_id, null)?.ai_automation).toEqual(balanced);
+    expect(deps.store.get(created.dish_id)!.ai_automation).toEqual(balanced);
+    // A dish with no AI automation has no price source to keep.
+    deps.store.set(dish());
+    expect(setDishPriceSource(deps, 'dsh_guard1', source)).toBeNull();
+  });
+
+  it('D-410 slice 10, part 4 — Auto is set only by its switch: a save keeps it and refuses another; switched back, it goes, '
+    + 'and the automation hears so', () => {
+    const ended: string[] = [];
+    const deps = Object.assign(desk(makeDeps()), { aiAutomationAutoEnded: (dish_id: string) => { ended.push(dish_id); } });
+    const auto = { on_at: 4_000 };
+    // Made with Auto on: refused, as nobody reviewed it.
+    expect(() => createDish(deps, { recipe_id: 'front-desk', publisher_id: 'local', name: 'Desk', ai_automation: { ...balanced, auto } }))
+      .toThrow(AI_AUTOMATION_AUTO_SET_BY_SWITCH);
+    const { dish: created } = createDish(deps, { recipe_id: 'front-desk', publisher_id: 'local', name: 'Desk' });
+    // Nor does a save switch it on.
+    expect(() => updateDish(deps, created.dish_id, { ai_automation: { ...balanced, auto } })).toThrow(AI_AUTOMATION_AUTO_SET_BY_SWITCH);
+    expect(deps.store.get(created.dish_id)!.ai_automation).toEqual(balanced);
+    // Its own write keeps it.
+    expect(setDishAuto(deps, created.dish_id, auto)?.ai_automation).toEqual({ ...balanced, auto });
+    expect(deps.store.get(created.dish_id)!.ai_automation).toEqual({ ...balanced, auto });
+    expect(setDishAuto(deps, 'dsh_gone', auto)).toBeNull();
+    // A save that leaves it out keeps it (a page read before the switch); one that names it as kept keeps it; one that
+    // names another is refused, and keeps it.
+    const handsOff = { ...balanced, grid: { preset: 'hands_off' } };
+    expect(updateDish(deps, created.dish_id, { ai_automation: handsOff }).dish.ai_automation).toEqual({ ...handsOff, auto });
+    expect(updateDish(deps, created.dish_id, { ai_automation: { ...handsOff, auto } }).dish.ai_automation).toEqual({ ...handsOff, auto });
+    expect(() => updateDish(deps, created.dish_id, { ai_automation: { ...handsOff, auto: { on_at: 4_001 } } }))
+      .toThrow(AI_AUTOMATION_AUTO_SET_BY_SWITCH);
+    expect(deps.store.get(created.dish_id)!.ai_automation).toEqual({ ...handsOff, auto });
+    // Its dish switched off keeps it, as a pause does: switched on again, it picks up where it was.
+    expect(updateDish(deps, created.dish_id, { enabled: false }).dish.ai_automation).toEqual({ ...handsOff, auto });
+    expect(updateDish(deps, created.dish_id, { ai_automation: { ...handsOff, paused: true } }).dish.ai_automation)
+      .toEqual({ ...handsOff, paused: true, auto });
+    expect(ended).toEqual([]);
+    // Switched back to today's rules, it goes, and the automation hears so, to end its learned rules.
+    expect(updateDish(deps, created.dish_id, { ai_automation: { ...handsOff, switched_over: false } }).dish.ai_automation)
+      .toEqual({ ...handsOff, switched_over: false });
+    expect(deps.store.get(created.dish_id)!.ai_automation).toEqual({ ...handsOff, switched_over: false });
+    expect(ended).toEqual([created.dish_id]);
+    // Switched over again, it rehearses until its switch: nothing is told.
+    expect(updateDish(deps, created.dish_id, { ai_automation: handsOff }).dish.ai_automation).toEqual(handsOff);
+    expect(ended).toEqual([created.dish_id]);
+    // Taken away by its own write (Turn off Auto), which ends its rules itself: the save path tells nobody.
+    setDishAuto(deps, created.dish_id, auto);
+    expect(setDishAuto(deps, created.dish_id, null)?.ai_automation).toEqual(handsOff);
+    expect(deps.store.get(created.dish_id)!.ai_automation).toEqual(handsOff);
+    expect(ended).toEqual([created.dish_id]);
+    // A dish with no AI automation has no Auto to keep.
+    deps.store.set(dish());
+    expect(setDishAuto(deps, 'dsh_guard1', auto)).toBeNull();
+    expect(deps.store.get('dsh_guard1')).not.toHaveProperty('ai_automation');
+  });
+
+  it('switched back, it keeps its settings; deleted, its cases go with it', () => {
+    const forgotten: string[] = [];
+    const deps = Object.assign(desk(makeDeps()), { forgetAiAutomation: (dish_id: string) => { forgotten.push(dish_id); } });
+    const { dish: created } = createDish(deps, { recipe_id: 'front-desk', publisher_id: 'local', name: 'Desk' });
+    const settings = { switched_over: false, grid: { preset: 'balanced' }, model_source_id: 'slot_1', new_sender_floor: true, important: ['@bank.example'] };
+    expect(updateDish(deps, created.dish_id, { ai_automation: settings }).dish.ai_automation).toEqual(settings);
+    expect(deps.store.get(created.dish_id)!.ai_automation).toEqual(settings);
+    expect(deleteDish(deps, created.dish_id)).toEqual({ deleted: true });
+    expect(forgotten).toEqual([created.dish_id]);
   });
 });
 

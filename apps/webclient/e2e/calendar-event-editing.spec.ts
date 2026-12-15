@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { clickActionGlyph } from './helpers/action-glyph.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installCalendarEventFixture, type CalendarEventFixtureMode } from './helpers/calendar-event-fixture.js';
@@ -8,6 +8,12 @@ installFullAppHooks();
 // The browser is away from the event's zone: every edit must still use LA.
 test.use({ timezoneId: 'Asia/Tokyo' });
 const field = (page: Page, name: string) => page.locator(`[data-calendar-event-field="${name}"]`);
+const refreshCalendar = async (agenda: Locator) => {
+  const more = agenda.getByRole('button', { name: 'More calendar actions', exact: true });
+  await more.click();
+  await agenda.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await more.press('Escape');
+};
 const boot = async (page: Page, mode: CalendarEventFixtureMode = 'timed') => {
   await page.clock.setFixedTime(new Date('2026-10-28T12:00:00Z'));
   await installCalendarEventFixture(page, mode);
@@ -17,6 +23,145 @@ const boot = async (page: Page, mode: CalendarEventFixtureMode = 'timed') => {
   await page.locator('[data-collection-record]').first().click();
   await expect(page.locator('.calendar-event')).toContainText(mode === 'all-day' ? 'All day' : 'America/Los_Angeles');
 };
+
+test('creates a calendar reminder and reopens the exact event after its start moves', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await boot(page, 'event-reminder');
+  await page.locator('.calendar-event-more summary').click();
+  await page.getByRole('button', { name: 'Remind me before', exact: true }).click();
+  const editor = page.getByRole('region', { name: 'Remind me before this event' });
+  const message = editor.getByRole('textbox', { name: 'Reminder', exact: true });
+  await expect(message).toBeFocused();
+  await message.fill('Review the proposal');
+  await editor.getByRole('spinbutton', { name: 'Minutes before the event' }).fill('60');
+  await editor.getByRole('button', { name: 'Set reminder', exact: true }).click();
+  await page.getByRole('link', { name: 'Open reminder', exact: true }).click();
+  const linked = page.getByRole('region', { name: 'Linked event', exact: true });
+  await expect(linked.getByText('1 hour before the event', { exact: true })).toBeVisible();
+  await expect(page.getByText('Review the proposal', { exact: true })).toBeVisible();
+  await linked.getByRole('button', { name: 'Open calendar event', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Customer planning', exact: true })).toBeVisible();
+
+  await page.evaluate(() => {
+    window.__calendarEvent.moveSavedEvent(Date.parse('2026-10-28T18:00:12.345Z'));
+    window.__app.setHash('#today');
+  });
+  const reminder = page.locator('[data-today-reminder-row="rem-calendar-fixture"]');
+  await expect(reminder.locator('time')).toHaveAttribute('datetime', '2026-10-28T17:00:12.345Z');
+  await expect(reminder.getByRole('link', { name: 'Review the proposal' })).toHaveAttribute('href', '#data/reminder/rem-calendar-fixture');
+  await reminder.getByRole('button', { name: 'Open calendar event', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Customer planning', exact: true })).toBeVisible();
+});
+
+test('reschedules only the opened Google occurrence and checks a lost save reply', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await boot(page, 'editable-google-occurrence');
+  await page.getByRole('button', { name: 'Edit this occurrence', exact: true }).click();
+  const editor = page.locator('.calendar-event-editor');
+  await expect(editor.getByText('This occurrence', { exact: true })).toBeVisible();
+  await expect(editor.getByText('Google will be asked to notify existing guests.', { exact: true })).toBeVisible();
+  await field(page, 'start').fill('2026-10-29T09:00');
+  await field(page, 'end').fill('2026-10-29T10:00');
+  const start_at = Date.parse('2026-10-29T16:00:00Z');
+  const end_at = Date.parse('2026-10-29T17:00:00Z');
+  await expect.poll(() => page.evaluate(() => window.__calendarOverlap.requests.at(-1))).toMatchObject({
+    start_at, end_at, exclude: { slug: 'work', source_id: 'event-1', expected_incarnation: 'local-calendar-1' },
+  });
+  await page.evaluate(() => window.__calendarEvent.loseNextReply());
+  const save = editor.getByRole('button', { name: 'Save this occurrence', exact: true });
+  await save.scrollIntoViewIfNeeded();
+  await expect(editor.getByText('Google will be asked to notify existing guests.', { exact: true })).toBeInViewport();
+  await save.click();
+  await editor.getByRole('button', { name: 'Check saved event', exact: true }).click();
+  await expect(page.locator('.calendar-event-notice')).toHaveText('Your changes are saved.');
+  await expect(page.getByRole('button', { name: 'Edit this occurrence', exact: true })).toBeVisible();
+  const writes = await page.evaluate(() => window.__calendarEvent.writes);
+  expect(writes).toEqual([{ slug: 'work', source_id: 'event-1', scope: 'occurrence', expected_version: 'v1',
+    expected_incarnation: 'local-calendar-1', patch: { start_at, end_at } }]);
+});
+
+test('reviews and cancels one Google occurrence and checks a lost reply without repeating the cancellation', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await boot(page, 'cancellable-google-occurrence');
+  const openReview = async () => {
+    await page.locator('.calendar-event-more summary').click();
+    await clickActionGlyph(page, page.getByRole('button', { name: 'Cancel this occurrence', exact: true }));
+    return page.getByRole('region', { name: 'Cancel this occurrence', exact: true });
+  };
+  let review = await openReview();
+  await expect(review).toContainText('Customer planning');
+  await expect(review).toContainText(/Oct 28, 2026/);
+  await expect(review).toContainText('America/Los_Angeles');
+  await expect(review).toContainText('Google will be asked to notify guests of this cancellation.');
+  const keep = review.getByRole('button', { name: 'Keep occurrence', exact: true });
+  await expect(keep).toBeFocused();
+  await keep.click();
+  await expect(review).toHaveCount(0);
+  expect(await page.evaluate(() => window.__calendarEvent.deletes)).toEqual([]);
+
+  review = await openReview();
+  await page.evaluate(() => window.__calendarEvent.loseNextReply());
+  await clickActionGlyph(page, review.getByRole('button', { name: 'Cancel this occurrence', exact: true }));
+  const check = review.getByRole('button', { name: 'Check cancellation', exact: true });
+  await expect(check).toBeFocused();
+  await expect(review.getByRole('button', { name: 'Cancel this occurrence', exact: true })).toHaveCount(0);
+  await clickActionGlyph(page, check);
+  const agenda = page.getByRole('region', { name: 'Calendar agenda', exact: true });
+  await expect(page.locator('[data-calendar-deletion-notice]')).toHaveText('Occurrence cancelled.');
+  await expect(agenda.getByRole('button', { name: /Customer planning/ })).toHaveCount(0);
+  await agenda.getByRole('button', { name: 'Next week', exact: true }).click();
+  await expect(agenda.getByRole('button', { name: /Next customer planning/ })).toBeVisible();
+  const target = { slug: 'work', source_id: 'event-1', expected_incarnation: 'local-calendar-1',
+    occurrence: { calendar_id: 'work', series_id: 'weekly-planning' } };
+  expect(await page.evaluate(() => window.__calendarEvent.deletes)).toEqual([{ ...target, expected_version: 'v1' }]);
+  expect(await page.evaluate(() => window.__calendarEvent.deletionChecks)).toEqual([target]);
+});
+
+test('keeps the desktop edit and recovery actions visible through a resize and a lost save reply', async ({ page, browserName }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await boot(page, 'editable-google');
+  await page.getByRole('button', { name: 'Edit event', exact: true }).press('Enter');
+  const editor = page.locator('.calendar-event-editor');
+  const footer = editor.locator('.calendar-event-edit-footer');
+  const save = footer.getByRole('button', { name: 'Save changes', exact: true });
+  const cancel = footer.getByRole('button', { name: 'Cancel', exact: true });
+  const description = field(page, 'description');
+  await expect(save).toBeInViewport({ ratio: 0.95 });
+  await expect(cancel).toBeInViewport({ ratio: 0.95 });
+  await expect(editor.getByText('Google is asked to notify existing guests.', { exact: false }))
+    .toBeInViewport({ ratio: 0.95 });
+  await field(page, 'location').fill('Room 7');
+  await description.fill('Bring the revised delivery plan.');
+  await description.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(10, 17));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(description).toBeFocused();
+  await expect(description).toHaveValue('Bring the revised delivery plan.');
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(description).toBeFocused();
+  expect(await description.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([10, 17]);
+  await expect(field(page, 'location')).toHaveValue('Room 7');
+  await expect.poll(() => description.evaluate(el => {
+    const bar = el.closest('.calendar-event-editor')!.querySelector('.calendar-event-edit-footer')!.getBoundingClientRect();
+    const host = el.closest('[data-recued-webclient-content]')!.getBoundingClientRect();
+    const bounds = el.getBoundingClientRect();
+    return bounds.top >= host.top && bounds.bottom <= bar.top;
+  })).toBe(true);
+  await page.evaluate(() => window.__calendarEvent.loseNextReply());
+  const nextControl = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+  await page.keyboard.press(nextControl);
+  await expect(save).toBeFocused();
+  await page.keyboard.press('Enter');
+  const check = footer.getByRole('button', { name: 'Check saved event', exact: true });
+  await expect(check).toBeFocused();
+  await expect(check).toBeInViewport({ ratio: 0.95 });
+  await expect(save).toBeDisabled();
+  await expect(description).toHaveValue('Bring the revised delivery plan.');
+  await check.click();
+  await expect(page.locator('.calendar-event-notice')).toHaveText('Your changes are saved.');
+  const writes = await page.evaluate(() => window.__calendarEvent.writes);
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({ patch: { location: 'Room 7', description: 'Bring the revised delivery plan.' } });
+});
 
 test('previews overlaps while editing without replacing the focused time input or blocking Save', async ({ page }, testInfo) => {
   await boot(page);
@@ -279,17 +424,37 @@ test('keeps a phone event draft through navigation and recovers a lost all-day s
 });
 
 test('responds to a remote invitation once and checks a lost reply without resending', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await boot(page, 'invitation');
   const invitation = page.getByRole('region', { name: 'Invitation response' });
+  const heading = page.getByRole('heading', { name: 'Customer planning', exact: true });
+  const accept = invitation.getByRole('button', { name: 'Accept', exact: true });
   await expect(invitation).toContainText('Customer host <host@example.com>');
   await expect(invitation).toContainText('Awaiting response');
+  await expect(invitation.getByRole('button', { name: 'Propose a new time' })).toHaveCount(0);
+  await expect(page.locator('.calendar-event-description')).toBeInViewport({ ratio: 0.95 });
+  await expect(accept).toBeInViewport({ ratio: 0.95 });
+  await expect(invitation.getByRole('button', { name: 'Maybe', exact: true })).toBeInViewport({ ratio: 0.95 });
+  await expect(invitation.getByRole('button', { name: 'Decline', exact: true })).toBeInViewport({ ratio: 0.95 });
+  await page.evaluate(() => window.__calendarOverlap.fail(true));
+  await accept.press('Enter');
+  const review = page.getByRole('dialog', { name: 'Review before accepting', exact: true });
+  await expect(review.getByRole('status')).toHaveText('Could not read calendar data.');
+  await expect(review.getByRole('button', { name: 'Accept anyway', exact: true })).toBeEnabled();
+  expect(await page.evaluate(() => window.__calendarEvent.responses.length)).toBe(0);
+  await page.evaluate(() => window.__calendarOverlap.fail(false));
+  await review.getByRole('button', { name: 'Retry check', exact: true }).click();
+  const confirm = review.getByRole('button', { name: 'Accept invitation', exact: true });
+  await expect(confirm).toBeEnabled();
+  expect(await page.evaluate(() => window.__calendarEvent.responses.length)).toBe(0);
   await page.evaluate(() => window.__calendarEvent.holdNextSave());
-  await invitation.getByRole('button', { name: 'Accept', exact: true }).click();
+  await confirm.click();
   await expect(invitation.getByRole('button', { name: 'Sending…' })).toBeDisabled();
   await expect(invitation.getByRole('button', { name: 'Decline', exact: true })).toBeDisabled();
   expect(await page.evaluate(() => window.__calendarEvent.responses.length)).toBe(1);
   await page.evaluate(() => window.__calendarEvent.releaseSave());
-  await expect(invitation.getByRole('button', { name: 'Accept', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(accept).toHaveAttribute('aria-pressed', 'true');
+  await expect(heading).toBeFocused();
   await expect(page.locator('.calendar-event')).toContainText('Response submitted');
   await page.evaluate(() => window.__calendarEvent.loseNextReply());
   await invitation.getByRole('button', { name: 'Maybe', exact: true }).click();
@@ -303,14 +468,81 @@ test('responds to a remote invitation once and checks a lost reply without resen
   await expect(invitation.getByRole('button', { name: 'Decline', exact: true })).toHaveCount(0);
   await expect(page.locator('.calendar-event')).not.toContainText('Your calendar currently shows');
   await page.evaluate(() => window.__calendarEvent.setReadAvailable(true));
-  await page.getByRole('button', { name: 'Check response', exact: true }).click();
+  await page.getByRole('button', { name: 'Check response', exact: true }).press('Enter');
   await expect(invitation.getByRole('button', { name: 'Maybe', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(heading).toBeFocused();
   await expect(page.locator('.calendar-event')).toContainText('No response was sent again');
   expect(await page.evaluate(() => window.__calendarEvent.responses.map(r => [r.slug, r.source_id, r.response])))
     .toEqual([['work', 'event-1', 'accepted'], ['work', 'event-1', 'tentative']]);
+  await page.getByRole('button', { name: '← Back', exact: true }).press('Enter');
+  await expect(page.locator('[data-collection-record="cal:work:event-1"]')).toBeFocused();
+});
+
+test('reviews an Outlook time proposal in the meeting’s zone and submits it once', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await boot(page, 'outlook-proposal');
+  const invitation = page.getByRole('region', { name: 'Invitation response' });
+  const open = invitation.getByRole('button', { name: 'Propose a new time', exact: true });
+  const dialog = page.getByRole('dialog', { name: 'Propose a new time' });
+  const start = dialog.getByLabel('Proposed start');
+  await open.press('Enter');
+  await expect(start).toBeFocused();
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(open).toBeFocused();
+  expect(await page.evaluate(() => window.__calendarEvent.responses)).toHaveLength(0);
+
+  await open.click();
+  await expect(dialog).toContainText('from me@example.com to Customer host <host@example.com>');
+  await expect(dialog).toContainText('Times use America/Los_Angeles');
+  await dialog.getByRole('button', { name: 'Find a time', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Find times', exact: true }).click();
+  const times = dialog.getByRole('region', { name: 'Suggested times' });
+  await times.getByRole('button').first().click();
+  await expect(start).toHaveValue('2026-10-28T10:15');
+  await expect(dialog.getByRole('status')).toContainText('11:15:00');
+  await dialog.getByLabel('Note to organizer (optional)', { exact: true }).fill('Could we meet at 10:15?');
+  expect(await page.evaluate(() => window.__calendarEvent.responses)).toHaveLength(0);
+  const send = dialog.getByRole('button', { name: 'Send proposal', exact: true });
+  await expect(send).toBeInViewport();
+  await send.click();
+  await expect(page.locator('.calendar-event')).toContainText('Time proposal submitted to Outlook.');
+  expect(await page.evaluate(() => window.__calendarEvent.responses)).toEqual([{
+    slug: 'work', source_id: 'event-1', expected_version: 'v1', expected_incarnation: 'local-calendar-1',
+    response: 'propose_time', proposal: {
+      start_at: Date.parse('2026-10-28T17:15:00Z'), end_at: Date.parse('2026-10-28T18:15:00Z'), note: 'Could we meet at 10:15?',
+    },
+  }]);
+  expect(await page.evaluate(() => window.__calendarEvent.writes)).toHaveLength(0);
+});
+
+test('drops an invitation availability check when the event is closed', async ({ page }) => {
+  await boot(page, 'invitation');
+  await page.evaluate(() => window.__calendarOverlap.holdNext());
+  await page.getByRole('button', { name: 'Accept', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.__calendarOverlap.pending())).toBe(true);
+  await page.getByRole('button', { name: '← Back', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Invitation response' })).toHaveCount(0);
+  await page.evaluate(() => window.__calendarOverlap.release());
+  await page.locator('[data-collection-record]').first().click();
+  await expect(page.getByRole('region', { name: 'Invitation response' })).toContainText('Awaiting response');
+  await expect(page.getByRole('dialog', { name: 'Review before accepting', exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => window.__calendarEvent.responses.length)).toBe(0);
+});
+
+test('checking a lost Outlook proposal reply does not infer delivery from Maybe or resend', async ({ page }) => {
+  await boot(page, 'outlook-proposal');
+  await page.getByRole('button', { name: 'Propose a new time', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Propose a new time' });
+  await dialog.getByLabel('Proposed start').fill('2026-10-29T11:00');
+  await page.evaluate(() => window.__calendarEvent.loseNextReply());
+  await dialog.getByRole('button', { name: 'Send proposal', exact: true }).click();
+  await page.getByRole('button', { name: 'Check response', exact: true }).click();
+  await expect(page.locator('.calendar-event')).toContainText('delivery of the earlier time proposal is unconfirmed');
+  expect(await page.evaluate(() => window.__calendarEvent.responses)).toHaveLength(1);
 });
 
 test('keeps saved event details readable during an outage and refreshes before offering responses', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await boot(page, 'invitation');
   await page.evaluate(() => window.__calendarEvent.setReadAvailable(false));
   await page.getByRole('button', { name: '← Back', exact: true }).click();
@@ -319,8 +551,14 @@ test('keeps saved event details readable during an outage and refreshes before o
   await expect(page.locator('.calendar-event')).toContainText('America/Los_Angeles');
   await expect(page.locator('.calendar-event')).toContainText('Last synced response');
   await expect(page.getByRole('button', { name: 'Accept', exact: true })).toHaveCount(0);
+  const invitation = page.getByRole('region', { name: 'Invitation response' });
+  const retry = invitation.getByRole('button', { name: 'Retry refresh', exact: true });
+  await expect(invitation.getByRole('alert').getByText('Showing the last synced details.', { exact: false }))
+    .toBeInViewport({ ratio: 0.95 });
+  await expect(retry).toBeInViewport({ ratio: 0.95 });
   await page.evaluate(() => window.__calendarEvent.setReadAvailable(true));
-  await page.getByRole('button', { name: 'Retry refresh', exact: true }).click();
+  await retry.press('Enter');
+  await expect(invitation.getByRole('button', { name: 'Refresh response', exact: true })).toBeFocused();
   await expect(page.getByRole('button', { name: 'Accept', exact: true })).toBeEnabled();
   await expect(page.locator('.calendar-event')).toContainText('Response refreshed from your calendar');
   expect(await page.evaluate(() => window.__calendarEvent.responses.length)).toBe(0);
@@ -532,7 +770,7 @@ test.describe('Seven-day agenda', () => {
     const agenda = page.getByRole('region', { name: 'Calendar agenda', exact: true });
     if (mode === 'month') await agenda.getByRole('button', { name: 'Month', exact: true }).click();
     const search = agenda.getByRole('searchbox', { name: `Search this ${mode}`, exact: true });
-    const everywhere = agenda.getByRole('button', { name: 'Search everywhere', exact: true }); await expect(everywhere).toBeDisabled();
+    await expect(agenda.getByRole('button', { name: /^Search everywhere/ })).toHaveCount(0);
     await agenda.getByLabel(mode === 'month' ? 'Selected date' : 'Agenda start date', { exact: true }).fill('2026-10-25');
     await agenda.locator('summary').click(); await agenda.getByRole('checkbox', { name: 'work', exact: true }).uncheck();
     await search.fill('first fragment'); await search.fill('Customer');
@@ -605,15 +843,28 @@ test.describe('Seven-day agenda', () => {
     await openAgenda(page); await page.evaluate(() => window.__app.setHash('#data/calendar'));
     const agenda = page.getByRole('region', { name: 'Calendar agenda', exact: true });
     await expect(agenda.getByRole('button', { name: /Customer planning/ })).toBeVisible();
-    const previousAllDay = await page.evaluate(() => window.__calendarAgenda.reads.filter(read => read.slug === 'work' && read.allDay).length);
-    await page.evaluate(() => window.__calendarAgenda.holdNext('work'));
-    await agenda.getByRole('button', { name: 'Refresh', exact: true }).click();
-    await expect.poll(() => page.evaluate(() => window.__calendarAgenda.pending())).toBe(true);
     const search = agenda.getByRole('searchbox', { name: 'Search this week', exact: true });
-    await search.fill('Customer'); await search.evaluate((element: HTMLInputElement) => element.setSelectionRange(2, 6, 'backward'));
-    await expect(agenda.locator('#calendar-search-status')).toContainText('Results may be incomplete.');
+    const status = agenda.locator('#calendar-search-status');
+    const holdRefresh = async () => {
+      await page.evaluate(() => window.__calendarAgenda.holdNext('work'));
+      await refreshCalendar(agenda);
+      await expect.poll(() => page.evaluate(() => window.__calendarAgenda.pending())).toBe(true);
+      await expect(status).toContainText('Results may be incomplete.');
+      await search.focus();
+    };
+    await search.fill('Customer');
+    await expect(status).toHaveText('1 matching saved event in this week.');
+    await holdRefresh();
+    await search.evaluate((element: HTMLInputElement) => {
+      element.setSelectionRange(2, 6, 'backward');
+      window.__calendarAgenda.release();
+    });
+    await expect(status).toHaveText('1 matching saved event in this week.');
     await expect(search).toBeFocused();
     expect(await search.evaluate((element: HTMLInputElement) => [element.selectionStart, element.selectionEnd, element.selectionDirection])).toEqual([2, 6, 'backward']);
+
+    const previousAllDay = await page.evaluate(() => window.__calendarAgenda.reads.filter(read => read.slug === 'work' && read.allDay).length);
+    await holdRefresh();
     const input = await search.elementHandle();
     await search.dispatchEvent('compositionstart', { data: 'planning' }); await search.fill('Customer planning');
     await page.evaluate(() => window.__calendarAgenda.release());
@@ -649,8 +900,11 @@ test.describe('Seven-day agenda', () => {
     expect(await page.evaluate(() => window.__calendarEvent.writes)).toHaveLength(1);
   });
 
-  test('browses a paged week, filters calendars and returns from editing to the same date and event', async ({ page }, testInfo) => {
+  test('browses a paged week, filters calendars and returns from editing to the same date and event', async ({ page, browserName }, testInfo) => {
+    await page.setViewportSize({ width: 1536, height: 620 });
     await openAgenda(page);
+    await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
+    await page.getByRole('button', { name: 'Pin navigation', exact: true }).click();
     await page.evaluate(() => window.__app.setHash('#data/calendar'));
     const agenda = page.getByRole('region', { name: 'Calendar agenda', exact: true });
     await expect(agenda.getByRole('button', { name: /Planning slot/ })).toHaveCount(103);
@@ -660,13 +914,27 @@ test.describe('Seven-day agenda', () => {
     expect(await page.evaluate(() => window.__calendarAgenda.reads.some(read => read.offset === 100))).toBe(true);
     await page.screenshot({ path: testInfo.outputPath('agenda-desktop.png') });
 
-    await clickActionGlyph(page, agenda.getByRole('button', { name: 'Next week', exact: true }));
+    const busyDay = agenda.getByRole('region', { name: 'Thursday, October 29', exact: true });
+    const laterEvent = busyDay.getByRole('button', { name: /Planning slot 40\b/ });
+    const nextEvent = busyDay.getByRole('button', { name: /Planning slot 41\b/ });
+    const nextControl = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+    await laterEvent.scrollIntoViewIfNeeded();
+    await laterEvent.press(nextControl);
+    await expect(nextEvent).toBeFocused();
+    await expect(nextEvent).toBeInViewport();
+    await expect(busyDay.getByRole('heading')).toBeInViewport();
+
+    const nextWeek = agenda.getByRole('button', { name: 'Next week', exact: true });
+    const startDate = agenda.getByLabel('Agenda start date', { exact: true });
+    await nextWeek.press('Enter');
     await expect(agenda.getByRole('button', { name: /Remote planning/ })).toBeVisible();
-    await expect(agenda.getByLabel('Agenda start date')).toHaveValue('2026-11-04');
+    await expect(startDate).toHaveValue('2026-11-04');
+    await expect(nextWeek).toBeFocused();
     await clickActionGlyph(page, agenda.getByRole('button', { name: 'Previous week', exact: true }));
     await expect(agenda.getByRole('button', { name: /Customer planning/ })).toBeVisible();
-    await agenda.getByLabel('Agenda start date').fill('2026-10-25');
+    await startDate.fill('2026-10-25');
     await expect(agenda.getByRole('button', { name: /Team retreat/ })).toHaveCount(1);
+    await expect(startDate).toBeFocused();
     await agenda.locator('summary').click();
     await agenda.getByRole('checkbox', { name: 'work', exact: true }).uncheck();
     await agenda.getByRole('button', { name: /Customer planning/ }).click();
@@ -679,8 +947,14 @@ test.describe('Seven-day agenda', () => {
     await expect(agenda.getByRole('checkbox', { name: 'work', exact: true })).not.toBeChecked();
     await expect(agenda.getByRole('button', { name: /Customer launch review/ })).toBeFocused();
 
-    await page.setViewportSize({ width: 390, height: 844 });
+    // Leave room for the effective width of a 390px phone with a visible scrollbar.
+    await page.setViewportSize({ width: 375, height: 620 });
     await agenda.getByRole('button', { name: 'Show all calendars', exact: true }).click();
+    await agenda.locator('.calendar-agenda-sources summary').press('Enter');
+    await startDate.fill('2026-10-29');
+    await page.locator('[data-recued-webclient-content]').evaluate(node => { node.scrollTop = 0; });
+    await expect(busyDay.getByRole('button', { name: /Planning slot 1\b/ })).toBeInViewport({ ratio: 1 });
+    await expect(busyDay.getByRole('button', { name: /Planning slot 2\b/ })).toBeInViewport({ ratio: 1 });
     await agenda.getByRole('button', { name: 'Next week', exact: true }).click();
     await expect(agenda.getByRole('button', { name: /Remote planning/ })).toBeVisible();
     await agenda.getByRole('button', { name: 'Today', exact: true }).click();
@@ -707,27 +981,40 @@ test.describe('Seven-day agenda', () => {
   });
 
   test('shows ready calendars during a source failure, retries it and ignores an old date response', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 620 });
     await openAgenda(page);
     await page.evaluate(() => { window.__calendarAgenda.holdNext('work'); window.__app.setHash('#data/calendar'); });
     const agenda = page.getByRole('region', { name: 'Calendar agenda', exact: true });
     await expect(agenda.getByRole('button', { name: /Customer planning/ })).toBeVisible();
     await expect.poll(() => page.evaluate(() => window.__calendarAgenda.pending())).toBe(true);
     await expect(agenda).not.toContainText('No saved events in this date range');
+    const sources = agenda.locator('details[data-calendar-agenda-sources]');
+    await sources.locator('summary').press('Enter');
     await page.evaluate(() => { window.__calendarAgenda.fail('work'); window.__calendarAgenda.release(); });
     await expect(agenda.getByRole('alert')).toContainText('unavailable');
-    await expect(agenda.getByRole('button', { name: /Customer planning/ })).toBeVisible();
+    await expect(sources.getByRole('checkbox', { name: 'work', exact: true })).toBeInViewport({ ratio: 0.95 });
+    await expect(agenda.getByText('Some calendars could not be loaded. Events shown may be incomplete.')).toBeInViewport({ ratio: 0.95 });
+    await expect(agenda.getByRole('button', { name: /Customer planning/ })).toBeInViewport({ ratio: 0.95 });
     await page.evaluate(() => window.__calendarAgenda.fail(null));
     await page.evaluate(() => window.__calendarAgenda.holdNext('work'));
     const reload = agenda.getByRole('button', { name: 'Reload calendar', exact: true });
-    await reload.focus(); await reload.press('Enter');
+    await expect(reload).toBeInViewport({ ratio: 0.95 });
+    const scroll = page.locator('[data-recued-webclient-content]');
+    await reload.focus();
+    const readingPosition = await scroll.evaluate(node => { node.scrollTop = 96; return node.scrollTop; });
+    expect(readingPosition).toBeGreaterThan(0);
+    await page.keyboard.press('Enter');
     const retry = agenda.getByRole('button', { name: 'Reloading…', exact: true });
     await expect(retry).toBeFocused();
     await expect(retry).toHaveAttribute('aria-disabled', 'true');
+    expect(await scroll.evaluate(node => node.scrollTop)).toBe(readingPosition);
     await page.evaluate(() => window.__calendarAgenda.release());
     await expect(agenda.getByRole('alert')).toHaveCount(0);
+    await expect(sources.getByRole('checkbox', { name: 'work', exact: true })).toBeFocused();
+    expect(await scroll.evaluate(node => node.scrollTop)).toBe(readingPosition);
 
     await page.evaluate(() => window.__calendarAgenda.holdNext('work'));
-    await agenda.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await refreshCalendar(agenda);
     await expect.poll(() => page.evaluate(() => window.__calendarAgenda.pending())).toBe(true);
     await agenda.getByRole('button', { name: 'Next week', exact: true }).click();
     await expect(agenda.getByRole('button', { name: /Remote planning/ })).toBeVisible();
@@ -779,7 +1066,7 @@ test.describe('Calendar month', () => {
 
   test('keeps partial-search counts honest, retains search across month navigation and ignores older range replies', async ({ page }) => {
     await openMonth(page); await page.evaluate(() => window.__calendarAgenda.fail('work'));
-    await calendar(page).getByRole('button', { name: 'Refresh', exact: true }).click(); await expect(calendar(page).getByRole('alert')).toContainText('unavailable');
+    await refreshCalendar(calendar(page)); await expect(calendar(page).getByRole('alert')).toContainText('unavailable');
     const search = calendar(page).getByRole('searchbox', { name: 'Search this month', exact: true }); await search.fill('Remote');
     await expect(calendar(page).locator('#calendar-search-status')).toContainText('0 matching saved events in this month so far. Results may be incomplete.');
     await expect(calendar(page)).not.toContainText('No matching saved events in this month.');
@@ -866,15 +1153,24 @@ test.describe('Calendar month', () => {
   test('restores the month, calendar selection, event focus and scroll through Back and Forward', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 }); await openMonth(page);
     const sources = calendar(page).locator('details[data-calendar-agenda-sources]');
-    await sources.locator('summary').click(); await sources.getByRole('checkbox', { name: 'work', exact: true }).uncheck();
+    const scroll = page.locator('[data-recued-webclient-content]');
+    const workCalendar = sources.getByRole('checkbox', { name: 'work', exact: true });
+    await sources.locator('summary').press('Enter');
+    await workCalendar.focus();
+    const readingPosition = await scroll.evaluate(node => { node.scrollTop = 120; return node.scrollTop; });
+    expect(readingPosition).toBeGreaterThan(0);
+    await page.keyboard.press('Space');
+    await expect(workCalendar).not.toBeChecked();
+    await expect(workCalendar).toBeFocused();
+    expect(await scroll.evaluate(node => node.scrollTop)).toBe(readingPosition);
     const event = cell(page, '2026-10-28').getByRole('button', { name: /Customer planning/ });
     await event.scrollIntoViewIfNeeded();
-    const scroll = page.locator('[data-recued-webclient-content]'), position = await scroll.evaluate(node => node.scrollTop);
+    const position = await scroll.evaluate(node => node.scrollTop);
     expect(position).toBeGreaterThan(0); await event.click(); await expect(page.locator('.calendar-event')).toContainText('Customer planning');
     await page.getByRole('button', { name: '← Back', exact: true }).click();
     await expect(event).toBeFocused(); await expect(calendar(page).getByRole('button', { name: 'Month', exact: true })).toHaveAttribute('aria-pressed', 'true');
     await expect(sources.getByRole('checkbox', { name: 'work', exact: true })).not.toBeChecked();
-    await expect(calendar(page).getByRole('button', { name: 'Refresh', exact: true })).toBeVisible();
+    await expect(calendar(page).getByLabel('Selected date', { exact: true })).toHaveValue('2026-10-28');
     expect(await scroll.evaluate(node => node.scrollTop)).toBe(position);
     await event.click(); await expect(page.locator('.calendar-event')).toBeVisible();
     await page.goBack(); await expect(event).toBeFocused();
@@ -892,13 +1188,13 @@ test.describe('Calendar month', () => {
     await sources.getByRole('checkbox', { name: 'work', exact: true }).uncheck();
     await sources.locator('summary').click();
     await page.evaluate(() => window.__calendarEvent.moveSavedEvent(Date.parse('2026-10-29T19:00:00Z')));
-    await calendar(page).getByRole('button', { name: 'Refresh', exact: true }).click();
+    await refreshCalendar(calendar(page));
     const chosen = date(page, '2026-10-29');
     await expect(chosen).toHaveAttribute('aria-label', /104 saved events$/);
     await chosen.press('Enter');
     await expect(selected(page).getByRole('heading')).toBeFocused();
     const event = selected(page).getByRole('button', { name: /Customer planning/ });
-    const dayScroll = selected(page).locator('[data-calendar-month-day-scroll]');
+    const dayScroll = selected(page).locator('[data-calendar-month-pane-scroll]');
     const content = page.locator('[data-recued-webclient-content]');
     await event.scrollIntoViewIfNeeded();
     const dayPosition = await dayScroll.evaluate(node => node.scrollTop);
@@ -924,9 +1220,63 @@ test.describe('Calendar month', () => {
     await expect(sources.getByRole('checkbox', { name: 'work', exact: true })).not.toBeChecked();
   });
 
+  test('jumps to matching dates on desktop and restores the exact search result and scroll on Back', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await openMonth(page);
+    await page.evaluate(() => window.__calendarEvent.moveSavedEvent(Date.parse('2026-10-31T19:00:00Z')));
+    await refreshCalendar(calendar(page));
+    const chosen = date(page, '2026-10-31');
+    await expect(chosen).toHaveAttribute('aria-label', /3 saved events$/);
+    const search = calendar(page).getByRole('searchbox', { name: 'Search this month', exact: true });
+    await search.fill('a');
+    const results = calendar(page).getByRole('region', { name: 'Matching events', exact: true });
+    await expect(results.getByRole('button', { name: /Planning slot/ })).toHaveCount(103);
+    await expect(date(page, '2026-10-01')).toBeInViewport();
+
+    const content = page.locator('[data-recued-webclient-content]');
+    const resultScroll = results.locator('[data-calendar-month-pane-scroll]');
+    await chosen.scrollIntoViewIfNeeded();
+    const gridPosition = await content.evaluate(node => node.scrollTop);
+    await chosen.press('Enter');
+    const heading = results.getByRole('heading', { name: 'Saturday, Oct 31', exact: true });
+    await expect(heading).toBeFocused();
+    await expect(heading).toBeInViewport();
+    expect(await content.evaluate(node => node.scrollTop)).toBe(gridPosition);
+    await expect(chosen).toHaveAttribute('aria-pressed', 'true');
+
+    const event = results.getByRole('button', { name: /Customer planning/ });
+    await event.scrollIntoViewIfNeeded();
+    const resultPosition = await resultScroll.evaluate(node => node.scrollTop);
+    const pagePosition = await content.evaluate(node => node.scrollTop);
+    expect(resultPosition).toBeGreaterThan(0);
+    await event.click();
+    await expect(page.locator('.calendar-event')).toContainText('Customer planning');
+    await page.goBack();
+    await expect(calendar(page).locator('#calendar-search-status')).toHaveText('106 matching saved events in this month.');
+    await expect(event).toBeFocused();
+    await expect(event).toBeInViewport();
+    await expect(search).toHaveValue('a');
+    await expect(chosen).toHaveAttribute('aria-pressed', 'true');
+    expect(await resultScroll.evaluate(node => node.scrollTop)).toBe(resultPosition);
+    expect(await content.evaluate(node => node.scrollTop)).toBe(pagePosition);
+
+    const exactMatch = calendar(page).locator('.calendar-agenda-event').filter({ hasText: 'Customer planning' });
+    await page.setViewportSize({ width: 1279, height: 620 });
+    await expect(results).toHaveCount(0);
+    await expect(exactMatch).toBeFocused();
+    await expect(exactMatch).toBeInViewport();
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await expect(event).toBeFocused();
+    await expect(event).toBeInViewport();
+    await search.press('Escape');
+    await expect(search).toHaveValue('');
+    await expect(selected(page)).toContainText('Customer planning');
+    await expect(chosen).toHaveAttribute('aria-pressed', 'true');
+  });
+
   test('marks partial counts, keeps ready events usable and drops late replies from an older month', async ({ page }) => {
     await openMonth(page); await page.evaluate(() => window.__calendarAgenda.fail('work'));
-    await calendar(page).getByRole('button', { name: 'Refresh', exact: true }).click();
+    await refreshCalendar(calendar(page));
     await expect(calendar(page).getByRole('alert')).toContainText('unavailable');
     await expect(date(page, '2026-10-29')).toHaveAttribute('aria-label', /103 saved events so far; count incomplete$/);
     await expect(cell(page, '2026-10-30').locator('.calendar-month-count')).toHaveText('?');
@@ -1064,7 +1414,10 @@ test.describe('Local event deletion', () => {
         await page.getByRole('region', { name: 'Calendar agenda', exact: true }).getByRole('button', { name: /Customer planning/ }).click();
       }
       await expect(page.locator('.calendar-event h2')).toHaveText('Customer planning');
-      await expect(page.locator('.calendar-event-more')).toHaveCount(0);
+      const more = page.locator('.calendar-event-more summary');
+      if (await more.isVisible()) await more.click();
+      await expect(page.getByRole('button', { name: 'Delete event', exact: true })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Cancel this occurrence', exact: true })).toHaveCount(0);
       expect(await page.evaluate(() => window.__calendarEvent.deletes.length)).toBe(0);
     });
   }

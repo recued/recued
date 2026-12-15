@@ -31,6 +31,7 @@
  *  Spec: D-179 (RATIFIED 2026-06-12), D-319.
  */
 
+import type { RunDecision } from './run-decisions.js';
 import type { RecipeDefinition } from './recipe.js';
 
 /** Prefix for standing dish ids. */
@@ -111,7 +112,22 @@ export interface Dish {
    *  own choice wins over it, and it wins over the pack's default. Absent ⇒
    *  the dish takes the default. */
   connections?: Record<string, string>;
+  /** D-410 slice 3 — the dish as an AI automation (ruling 10): its grid, model, voice, knowledge set, floors and
+   *  lists, and whether the owner switched it over (ruling 15). Set only on a dish of a recipe that declares D-410
+   *  support: a new one starts switched over; one made before its recipe declared support has none and keeps today's
+   *  rules. Stored beside the settings, not among them: the recipe cannot read it. */
+  ai_automation?: import('./ai-automation.js').DishAiAutomation;
+  /** D-410 ruling 23, step 23b — the entry of the workflow this dish is on its own (§20.1): `record`, a record's event
+   *  continues that record's workflow; `occurrence`, each start is a workflow of its own. Absent: it follows the
+   *  trigger. A dish in a group takes its group's. */
+  workflow_entry?: import('./workflows.js').WorkflowEntry;
   created_at: number; // epoch ms
+}
+
+/** A list row includes group values that this dish inherits. The stored dish
+ *  overlay still contains only its own settings. */
+export interface DishListRow extends Dish {
+  inherited_config?: Record<string, unknown>;
 }
 
 /** D-209 — every rpc whose result can carry `webhook_doors`: each one can make
@@ -123,6 +139,7 @@ export const DISH_WEBHOOK_DOOR_RPCS = [
   'dishes.create',
   'dishes.update',
   'dishes.delete',
+  'dish_groups.editor.change',
   'schedules.create',
   'triggers.create',
   'auto_run.update',
@@ -234,6 +251,9 @@ export interface DishRunRow {
    *  settings are edited in place, so this — not the dish — is what a past
    *  run used. `null` when the audit row recorded none. */
   config: Record<string, unknown> | null;
+  /** D-410 ruling 22, step 3b — who let each of the run's held actions through, oldest first (`RunDecision`). Absent
+   *  when none was kept, or from a server before step 3b. */
+  decisions?: RunDecision[];
 }
 
 /** Prefix for dish-group ids. */
@@ -255,5 +275,50 @@ export interface DishGroup {
   /** Shared overlay inherited by member dishes; each dish's own
    *  overlay wins key-by-key. */
   config_overlay: Record<string, unknown>;
+  /** D-410 ruling 23, step 23b — the group's workflow entry (§20.1), as a dish on its own has it. Absent: it follows
+   *  the trigger of the recipes in it. */
+  workflow_entry?: import('./workflows.js').WorkflowEntry;
   created_at: number; // epoch ms
+}
+
+/** Settings shared by the recipes in a group, as shown by the owner editor. */
+export type DishGroupValue = string | number | boolean;
+export interface DishGroupSetting {
+  key: string;
+  label: string;
+  type: 'text' | 'number' | 'boolean' | 'enum';
+  options?: string[];
+  value?: DishGroupValue;
+  overrides: Array<{ dish_id: string; value?: DishGroupValue }>;
+}
+export interface DishGroupMember {
+  dish_id: string;
+  name: string;
+  recipe_name: string;
+  enabled: boolean;
+  is_main: boolean;
+}
+export interface DishGroupEditorState {
+  group_id: string;
+  name: string;
+  revision: string;
+  members: DishGroupMember[];
+  candidates: Array<DishGroupMember & { unavailable_reason?: string }>;
+  settings: DishGroupSetting[];
+  /** D-410 ruling 23, step 23b — where the group's workflow starts: the owner's choice, and what holds without one.
+   *  Absent from a server before 23b. */
+  workflow?: {
+    entry?: import('./workflows.js').WorkflowEntry;
+    default_entry: import('./workflows.js').WorkflowEntry;
+  };
+}
+export interface DishGroupEditorChangeRequest {
+  group_id: string;
+  expected_revision: string;
+  change:
+    | { kind: 'membership'; dish_id: string; include: boolean }
+    | { kind: 'setting'; key: string; value: DishGroupValue | null }
+    | { kind: 'inherit'; key: string; dish_id: string }
+    /** D-410 ruling 23, step 23b — the group's workflow entry; `null` goes back to what the trigger makes it. */
+    | { kind: 'workflow'; entry: import('./workflows.js').WorkflowEntry | null };
 }

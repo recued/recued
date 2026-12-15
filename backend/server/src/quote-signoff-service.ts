@@ -22,6 +22,12 @@ import {
   type ApprovalLinkConfig,
   type IngredientManifest,
   type QuoteSignoffPrepareInput,
+  type QuoteSignoffBillingSchedule,
+  type QuoteInvoiceTerms,
+  type CustomerJobBalanceRequest,
+  type CustomerJobBalanceIssue,
+  type CustomerJobBalanceIssued,
+  type CustomerJobBalancePreview,
   type QuoteSignoffAdditionPrepareInput,
   type QuoteSignoffAdditionSummary,
   type QuoteSignoffFollowUp,
@@ -39,11 +45,13 @@ import {
   type CustomerPaymentEntry,
   type CustomerJobPaymentStatement,
   type CustomerJobPaymentStatementInvoice,
+  type CustomerJobProject,
 } from '@recued/contracts';
 import { recordsCatalogSlug } from '@recued/ingredient-authoring';
 import type { RecordsStore } from './records/store.js';
 import type { WorkEntityStore } from './storage/work-entity-store.js';
 import { createServerTimeZoneStore } from './storage/server-timezone-store.js';
+import { commitLocalTransaction } from './local-transaction.js';
 
 const QUOTES = { publisher: 'recued-core', pack_slug: 'quote-pipeline' };
 const INVOICES = { publisher: 'recued-core', pack_slug: 'invoice-book' };
@@ -60,6 +68,7 @@ export const QUOTE_SIGNOFF_PACK_VERSIONS: Readonly<Record<string, readonly numbe
   'invoice-book': [4, 5, 6, 7, 8, 9],
 };
 const TABLE = 'quote_signoffs';
+const BALANCES = 'quote_signoff_balance_invoices';
 const DAY = 86_400_000;
 
 export class QuoteSignoffError extends Error {
@@ -87,6 +96,7 @@ interface Plan {
   invoice_schema_hash: string;
   invoice_declaration_hash: string;
   expiry_days: number;
+  billing?: QuoteSignoffBillingSchedule;
   addition?: QuoteSignoffAdditionSummary & { task: Task; task_revision: number };
 }
 interface Row {
@@ -103,6 +113,18 @@ interface Row {
   released_at: number | null;
   intent_id: string | null;
 }
+
+type InvoiceTerms = QuoteInvoiceTerms & { issued_on: string; due_on: string };
+type BalanceReceipt = {
+  job_id: string;
+  target_id: string;
+  completion_id: string;
+  revision: string;
+  issued_on: string;
+  due_on: string;
+  issued_at: number;
+};
+type ReadBillingCompletion = (jobId: string, completionId: string) => string;
 
 export interface QuoteSignoffServiceDeps {
   db: Database.Database;
@@ -176,14 +198,14 @@ const money = (value: unknown): string => {
 };
 const units = (value: string): bigint => BigInt(value.replace('.', ''));
 const decimal = (value: bigint): string => `${value / 10_000n}.${String(value % 10_000n).padStart(4, '0')}`;
-const additionalMoney = (value: unknown): string => {
+const additionalMoney = (value: unknown, label = 'Added amount'): string => {
   if (typeof value !== 'string' || !/^\d+(?:\.\d{1,4})?$/.test(value) || value.length > 24) {
-    throw new QuoteSignoffError('quote_signoff_invalid', 'Added amount must be a positive decimal with up to four places.', 400);
+    throw new QuoteSignoffError('quote_signoff_invalid', label + ' must be a positive decimal with up to four places.', 400);
   }
   const [whole, fraction = ''] = value.split('.');
   const scaled = BigInt(whole!) * 10_000n + BigInt(fraction.padEnd(4, '0'));
   if (scaled <= 0n || scaled > 9_223_372_036_854_775_807n) {
-    throw new QuoteSignoffError('quote_signoff_invalid', 'Added amount is outside Invoice Book’s positive exact money range.', 400);
+    throw new QuoteSignoffError('quote_signoff_invalid', label + ' is outside Invoice Book’s positive exact money range.', 400);
   }
   return decimal(scaled);
 };
@@ -206,6 +228,50 @@ const recordedMoney = (value: unknown, total: string): string => {
   return decimal(scaled);
 };
 
+const billingSchedule = (
+  input: QuoteSignoffPrepareInput['billing'], plan: Pick<Plan, 'amount' | 'vat_amount' | 'invoice_ref'>,
+): QuoteSignoffBillingSchedule | undefined => {
+  if (input === undefined) return undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+    || Object.keys(input).some(key => !['deposit_amount', 'deposit_vat_amount', 'balance_invoice_ref', 'balance_due_days'].includes(key))) {
+    throw new QuoteSignoffError('quote_signoff_invalid', 'Enter a deposit and balance invoice reference.', 400);
+  }
+  const deposit = additionalMoney(input.deposit_amount, 'Deposit amount');
+  const balance = units(plan.amount) - units(deposit);
+  if (balance <= 0n) throw new QuoteSignoffError('quote_signoff_invalid', 'The deposit must be smaller than the quote total.', 400);
+  const depositVat = tax(input.deposit_vat_amount ?? '0', deposit);
+  const balanceVat = units(plan.vat_amount) - units(depositVat);
+  if (balanceVat < 0n || balanceVat > balance) {
+    throw new QuoteSignoffError('quote_signoff_invalid', 'Allocate the quote VAT between the deposit and balance.', 400);
+  }
+  const reference = text(input.balance_invoice_ref, 'Balance invoice reference', 100);
+  if (reference === plan.invoice_ref) {
+    throw new QuoteSignoffError('quote_signoff_invalid', 'Enter different references for the deposit and balance invoices.', 400);
+  }
+  const days = input.balance_due_days ?? 30;
+  if (!Number.isSafeInteger(days) || days < 0 || days > 365) {
+    throw new QuoteSignoffError('quote_signoff_invalid', 'Balance payment terms must be 0–365 days from issue.', 400);
+  }
+  return {
+    deposit: { invoice_ref: plan.invoice_ref, amount: deposit, net: decimal(units(deposit) - units(depositVat)), vat_amount: depositVat },
+    balance: { invoice_ref: reference, amount: decimal(balance), net: decimal(balance - balanceVat), vat_amount: decimal(balanceVat), due_days: days },
+  };
+};
+
+const initialInvoiceTerms = (plan: Plan): InvoiceTerms => {
+  const { amount, invoice_ref, net, vat_amount } = plan.billing?.deposit ?? plan;
+  return { amount, invoice_ref, net, vat_amount, issued_on: plan.issued_on, due_on: plan.due_on };
+};
+const balanceInvoiceTerms = (plan: Plan, receipt: Pick<BalanceReceipt, 'issued_on' | 'due_on'>): InvoiceTerms => {
+  if (!plan.billing) throw new QuoteSignoffError('customer_balance_unavailable', 'The balance no longer matches its saved agreement.');
+  const { invoice_ref, amount, net, vat_amount } = plan.billing.balance;
+  return { invoice_ref, amount, net, vat_amount, issued_on: receipt.issued_on, due_on: receipt.due_on };
+};
+const invoiceId = (target: string) => 'quote_signoff_' + target;
+const invoiceMatches = (invoice: RecordsFriendlyRecord | null, quote: RecordsFriendlyRecord, terms: QuoteInvoiceTerms): invoice is RecordsFriendlyRecord =>
+  !!invoice && invoice.client_name === quote.customer && invoice.currency === quote.currency
+    && invoice.ref === terms.invoice_ref && invoice.total === terms.amount && invoice.net === terms.net && invoice.vat_amount === terms.vat_amount;
+
 export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
   // Each statement is prepared once per service: `db.prepare` re-parsed the same SQL on
   // every call, and with `today` below half the cost of preparing and cancelling a
@@ -224,6 +290,20 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
     endpoint_id TEXT UNIQUE, responded_at INTEGER, released_at INTEGER, intent_id TEXT UNIQUE
   ); CREATE INDEX IF NOT EXISTS quote_signoffs_quote ON ${TABLE}(quote_id, created_at);
   CREATE INDEX IF NOT EXISTS quote_signoffs_created ON ${TABLE}(created_at DESC, signoff_id);`);
+
+  deps.db.exec(`CREATE TABLE IF NOT EXISTS ${BALANCES} (
+    job_id TEXT PRIMARY KEY REFERENCES ${TABLE}(signoff_id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL UNIQUE,
+    completion_id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    issued_on TEXT NOT NULL,
+    due_on TEXT NOT NULL,
+    issued_at INTEGER NOT NULL
+  )`);
+  const balanceForJob = (id: string) =>
+    statement(`SELECT * FROM ${BALANCES} WHERE job_id=?`).get(id) as BalanceReceipt | undefined;
+  const balanceForTarget = (id: string) =>
+    statement(`SELECT * FROM ${BALANCES} WHERE target_id=?`).get(id) as BalanceReceipt | undefined;
 
   deps.db.exec('CREATE INDEX IF NOT EXISTS quote_signoffs_state_created ON quote_signoffs(state, created_at DESC, signoff_id)');
   deps.db.function('quote_signoff_search_text', { deterministic: true }, (value: unknown) =>
@@ -428,11 +508,12 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
       throw new QuoteSignoffError('quote_signoff_superseded', 'The original accepted quote has changed. Restore its terms before adding work.');
     }
     binding(INVOICES, 'get', 'invoice');
-    for (const row of [root, ...additions]) {
-      const plan = planOf(row);
-      const invoice = deps.records.ownerGet(INVOICES, 'invoice', `quote_signoff_${row.signoff_id}`);
-      if (!invoice || invoice.client_name !== acceptedQuote.customer || invoice.currency !== acceptedQuote.currency
-        || invoice.ref !== plan.invoice_ref || invoice.total !== plan.amount || invoice.net !== plan.net || invoice.vat_amount !== plan.vat_amount) {
+    const invoiceTargets = [root, ...additions].map(row => ({ id: row.signoff_id, terms: initialInvoiceTerms(planOf(row)) }));
+    const balance = rootPlan.billing ? balanceForJob(root.signoff_id) : undefined;
+    if (balance) invoiceTargets.push({ id: balance.target_id, terms: balanceInvoiceTerms(rootPlan, balance) });
+    for (const { id, terms } of invoiceTargets) {
+      const invoice = deps.records.ownerGet(INVOICES, 'invoice', invoiceId(id));
+      if (!invoiceMatches(invoice, acceptedQuote, terms)) {
         throw new QuoteSignoffError('quote_signoff_base_unavailable', 'An invoice for the accepted agreement is missing or its terms have changed.');
       }
     }
@@ -491,13 +572,15 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
       responded_at: row.responded_at, released_at: row.released_at,
       task_id: row.state === 'released' ? plan.addition?.task.id ?? `quote_signoff_${row.signoff_id}` : null,
       invoice_id: row.state === 'released' ? `quote_signoff_${row.signoff_id}` : null,
+      ...(plan.billing ? { billing_schedule: plan.billing } : {}),
       ...(plan.addition ? { addition: { parent_signoff_id: plan.addition.parent_signoff_id,
         root_signoff_id: plan.addition.root_signoff_id, revision: plan.addition.revision,
         base_scope: plan.addition.base_scope, base_amount: plan.addition.base_amount, total_amount: plan.addition.total_amount } } : {}),
     };
   };
-  const followUp = (row: Row): QuoteSignoffFollowUp => {
+  const followUp = (row: Row, balance?: BalanceReceipt): QuoteSignoffFollowUp => {
     const plan = planOf(row); const quote = quoteOf(row);
+    const terms = balance ? balanceInvoiceTerms(plan, balance) : initialInvoiceTerms(plan);
     const result: QuoteSignoffFollowUp = { checked_at: deps.now(),
       task: { availability: 'unavailable' }, invoice: { availability: 'unavailable' } };
     if (deps.work) {
@@ -516,21 +599,19 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
     }
     try {
       binding(INVOICES, 'get', 'invoice');
-      const invoice = deps.records.ownerGet(INVOICES, 'invoice', `quote_signoff_${row.signoff_id}`);
+      const invoice = deps.records.ownerGet(INVOICES, 'invoice', invoiceId(balance?.target_id ?? row.signoff_id));
       if (!invoice) result.invoice = { availability: 'missing' };
       else {
         result.invoice = { availability: 'changed' };
-        if (invoice.client_name === quote.customer && invoice.currency === quote.currency
-          && invoice.ref === plan.invoice_ref && invoice.total === plan.amount
-          && invoice.net === plan.net && invoice.vat_amount === plan.vat_amount) {
+        if (invoiceMatches(invoice, quote, terms)) {
           // Check exact arithmetic and state as well as the commercial terms.
           // A carried balance still needs follow-up even when its task is done.
-          const paid = recordedMoney(invoice.amount_paid, plan.amount);
-          const outstanding = recordedMoney(invoice.outstanding, plan.amount);
+          const paid = recordedMoney(invoice.amount_paid, terms.amount);
+          const outstanding = recordedMoney(invoice.outstanding, terms.amount);
           const credits = invoiceCredits(invoice);
           const due = date(invoice.due_on, 'Invoice due date');
           const status = invoice.status;
-          if (units(paid) + units(credits.credited) + units(outstanding) === units(plan.amount)
+          if (units(paid) + units(credits.credited) + units(outstanding) === units(terms.amount)
             && (status === 'carried_forward' || !invoice.carried_to)
             && (status === 'open' && units(outstanding) > 0n
               || status === 'settled' && units(outstanding) === 0n && units(credits.credited) === 0n
@@ -561,6 +642,21 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
     }
     return result;
   };
+  const invoiceSummary = (row: Row, balance?: BalanceReceipt): QuoteSignoffSummary => {
+    const main = ownerSummary(row);
+    const plan = planOf(row);
+    if (!plan.billing) return main;
+    return balance ? {
+      ...main, ...balanceInvoiceTerms(plan, balance), billing_stage: 'balance',
+      signoff_id: balance.target_id, invoice_id: invoiceId(balance.target_id), released_at: balance.issued_at,
+      follow_up: followUp(row, balance), can_add_work: false, can_request_completion: false,
+    } : { ...main, ...initialInvoiceTerms(plan), billing_stage: 'deposit' };
+  };
+  const issuedBalanceSummary = (root: Row): QuoteSignoffSummary[] => {
+    if (root.state !== 'released' || !planOf(root).billing) return [];
+    const balance = balanceForJob(root.signoff_id);
+    return balance ? [invoiceSummary(root, balance)] : [];
+  };
   const customerPreview = (row: Row): string => {
     const quote = quoteOf(row); const plan = planOf(row);
     if (plan.customer_preview !== undefined) return plan.customer_preview;
@@ -573,6 +669,11 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
     return `Quote ${String(quote.reference || quote.label)} — ${String(quote.customer)}\n`
       + `Revision ${quote._record.revision}\n${plan.amount} ${String(quote.currency)} total\n`
       + `Net: ${plan.net}; VAT included: ${plan.vat_amount} ${String(quote.currency)}\n`
+      + (plan.billing
+        ? `Deposit: ${plan.billing.deposit.amount} ${String(quote.currency)}, due ${plan.due_on}.\n`
+          + `Balance: ${plan.billing.balance.amount} ${String(quote.currency)}, issued after completion review. `
+          + (plan.billing.balance.due_days === 0 ? 'Due on issue.\n' : `Due ${plan.billing.balance.due_days} days after issue.\n`)
+        : '')
       + `Valid through ${String(quote.valid_until)}\n\n${plan.scope}`;
   };
   const freezeCustomerPreview = (row: Row): void => {
@@ -600,12 +701,12 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
     return config;
   };
   const releaseInput = (row: Row): QuoteSignoffReleaseInput => {
-    const plan = planOf(row);
+    const plan = planOf(row); const invoice = initialInvoiceTerms(plan);
     return {
       signoff_id: row.signoff_id, expected_plan_hash: row.plan_hash,
       summary: `${customerPreview(row)}\n\n${plan.addition ? `Append the added scope to existing task ${plan.addition.task.id}: ${plan.task_title}` : `Create task: ${plan.task_title}`}\n`
-        + `Issue invoice ${plan.invoice_ref}: ${plan.amount} ${String(quoteOf(row).currency)} total; `
-        + `dated ${plan.issued_on}, due ${plan.due_on}. No email or payment is sent.`,
+        + `Issue ${plan.billing ? 'deposit invoice' : 'invoice'} ${invoice.invoice_ref}: ${invoice.amount} ${String(quoteOf(row).currency)} total; `
+        + `dated ${invoice.issued_on}, due ${invoice.due_on}. No email or payment is sent.`,
     };
   };
   const receipt = <T,C = undefined>(id: string, readResponse: (endpointId: string | null) => T,
@@ -674,6 +775,7 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
                 received_at: null, recorded_at: item.responded_at },
               release: item.state === 'released' && item.released_at !== null ? {
                 recorded_at: item.released_at, invoice_ref: plan.invoice_ref, issued_on: plan.issued_on, due_on: plan.due_on,
+                ...(plan.billing ? { amount: plan.billing.deposit.amount } : {}),
               } : null };
           }),
         };
@@ -682,18 +784,64 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
       })();
     };
 
+  const requireFreeInvoiceRef = (ref: string) => {
+    const existing = deps.records.ownerSearch({ owner: INVOICES, entity: 'invoice', filters: { ref }, limit: 1 });
+    if (existing.records.length) throw new QuoteSignoffError('quote_signoff_invoice_ref_exists', 'That invoice reference already exists. Nothing was released.');
+  };
+  const writeInvoice = (target: string, quote: RecordsFriendlyRecord, terms: InvoiceTerms, note: string,
+    description: string, create: RecordsExecutionBinding, leaseId: string): void => {
+    deps.records.execute({ binding: create, principal: 'owner-approved:quote-signoff', execution_lease_id: leaseId,
+      args: { id: invoiceId(target), values: { client_name: quote.customer, client_contact: quote.customer_contact ?? '',
+        ref: terms.invoice_ref, currency: quote.currency, status: 'open', note,
+        lines_json: JSON.stringify([{ item_id: quote.id, date: terms.issued_on, description, amount: terms.net }]),
+        line_count: 1, total: terms.amount, net: terms.net, vat_amount: terms.vat_amount,
+        amount_paid: '0.0000', outstanding: terms.amount, issued_on: terms.issued_on, due_on: terms.due_on } } });
+  };
+  const balancePlan = (input: CustomerJobBalanceRequest, readCompletion: ReadBillingCompletion) => {
+    if (!isSignoffId(input?.job_id) || !isSignoffId(input?.completion_id)) {
+      throw new QuoteSignoffError('customer_balance_invalid', 'Choose a customer job and its reviewed completion.', 400);
+    }
+    const row = load(input.job_id);
+    const plan = planOf(row);
+    if (row.state !== 'released' || !plan.billing || plan.addition) {
+      throw new QuoteSignoffError('customer_balance_unavailable', 'This job has no agreed balance invoice.');
+    }
+    if (isCustomerJobArchived(deps.db, row.signoff_id))
+      throw new QuoteSignoffError('customer_job_archived', 'Restore the customer job before issuing the balance.');
+    if (balanceForJob(row.signoff_id))
+      throw new QuoteSignoffError('customer_balance_issued', 'This balance invoice has already been issued. Refresh Billing.');
+    const evidence = readCompletion(row.signoff_id, input.completion_id);
+    const deposit = followUp(row).invoice;
+    if (deposit.availability !== 'current' || deposit.status === 'carried_forward') {
+      throw new QuoteSignoffError('customer_balance_unavailable', 'Review the deposit invoice in Records before issuing the balance.');
+    }
+    requireFreeInvoiceRef(plan.billing.balance.invoice_ref);
+    const quote = quoteOf(row);
+    const create = binding(INVOICES, 'create', 'invoice');
+    const issued_on = today();
+    const due_on = new Date(Date.parse(issued_on + 'T00:00:00Z') + plan.billing.balance.due_days * DAY).toISOString().slice(0,10);
+    const terms = balanceInvoiceTerms(plan, { issued_on, due_on });
+    const namespace = deps.records.getNamespace(INVOICES);
+    const review: CustomerJobBalancePreview = {
+      job_id: row.signoff_id, completion_id: input.completion_id, ...terms, currency: String(quote.currency),
+      revision: hash({ plan_hash: row.plan_hash, evidence, terms, create, activation: namespace?.activation_generation }),
+    };
+    return { review, create, quote, scope: plan.scope };
+  };
+
   /** Freeze each invoice and its complete linked ledger in one read transaction. */
   const paymentHistorySnapshot = (id: string): CustomerPaymentHistory => {
     return deps.db.transaction(() => {
-      const row = load(id);
+      const balance = balanceForTarget(id);
+      const row = load(balance?.job_id ?? id);
       if (row.state !== 'released') throw new QuoteSignoffError('customer_payment_not_released', 'Payment history needs a released customer invoice.');
-      const saved = receipt(id, () => null).receipt.requests.find(entry => entry.signoff_id === id)!;
-      const signoff = ownerSummary(row);
+      const saved = receipt(row.signoff_id, () => null).receipt.requests.at(-1)!;
+      const signoff = invoiceSummary(row, balance);
       const result: CustomerPaymentHistory = {
-        signoff_id: id,invoice_id: `quote_signoff_${id}`,invoice_ref: saved.release!.invoice_ref,
+        signoff_id: id,invoice_id: invoiceId(id),invoice_ref: signoff.invoice_ref,
         business_name: saved.business_name,customer: saved.customer,quote_label: saved.quote_label,
         ...(saved.quote_reference ? { quote_reference: saved.quote_reference } : {}),
-        currency: saved.currency,total: saved.amount,captured_at: deps.now(),
+        currency: saved.currency,total: signoff.amount,captured_at: deps.now(),
         invoice: signoff.follow_up?.invoice ?? { availability: 'unavailable' },
         consistency: 'unavailable',payments: [],snapshot_hash: null,
       };
@@ -745,7 +893,7 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
           result.issue = 'Payment entries do not match the invoice’s recorded paid amount. Review the payment posting in Records before copying a receipt.';
         } else {
           result.consistency = 'matched';
-          result.snapshot_hash = hash({ id,terms: saved,invoice: deps.records.ownerGet(INVOICES,'invoice',result.invoice_id),
+          result.snapshot_hash = hash({ id,terms: saved,...(balance ? { balance } : {}),invoice: deps.records.ownerGet(INVOICES,'invoice',result.invoice_id),
             invoiceChanges: lifecycle.get(INVOICES.publisher,INVOICES.pack_slug,'invoice',result.invoice_id),
             namespace: namespace?.activation_generation,invoiceBinding,getBinding,searchBinding,evidence,creditEvidence });
         }
@@ -795,6 +943,8 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
           invoice_version: invoice.pack_version, invoice_schema_hash: invoice.storage_schema_hash,
           invoice_declaration_hash: invoice.declaration_hash,
         };
+        const schedule = billingSchedule(input.billing, plan);
+        if (schedule) plan.billing = schedule;
         const row: Row = {
           signoff_id: randomUUID(), quote_id: quoteId, quote_json: JSON.stringify(quote),
           plan_json: JSON.stringify(plan), plan_hash: hash({ quote, plan }), state: 'draft',
@@ -852,6 +1002,41 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
       }).immediate();
     },
     get: (id: string): QuoteSignoffSummary => summary(load(id)),
+    issuedBalanceTarget: (jobId: string): string | undefined => balanceForJob(jobId)?.target_id,
+    previewBalance(input: CustomerJobBalanceRequest, readCompletion: ReadBillingCompletion): CustomerJobBalancePreview {
+      return deps.db.transaction(() => balancePlan(input, readCompletion).review)();
+    },
+    issueBalance(input: CustomerJobBalanceIssue, readCompletion: ReadBillingCompletion): CustomerJobBalanceIssued {
+      if (!isSignoffId(input?.job_id) || !isSignoffId(input?.completion_id)
+        || typeof input.revision !== 'string' || !/^[a-f0-9]{64}$/.test(input.revision)) {
+        throw new QuoteSignoffError('customer_balance_invalid', 'Review the balance invoice before issuing it.', 400);
+      }
+      return commitLocalTransaction(deps.db, () => {
+        const prior = balanceForJob(input.job_id);
+        if (prior) {
+          if (prior.revision !== input.revision || prior.completion_id !== input.completion_id) {
+            throw new QuoteSignoffError('customer_balance_issued', 'This balance invoice has already been issued. Refresh Billing.');
+          }
+          return { invoice_id: invoiceId(prior.target_id), invoice_ref: balanceInvoiceTerms(planOf(load(input.job_id)), prior).invoice_ref };
+        }
+        const { review, quote, create, scope } = balancePlan(input, readCompletion);
+        if (input.revision !== review.revision) {
+          throw new QuoteSignoffError('customer_balance_changed', 'The balance invoice review changed. Preview it again before issuing it.');
+        }
+        const target = randomUUID();
+        const lease = deps.records.acquireExecutionLease({
+          lease_id: `quote-signoff-balance:${input.job_id}`, recipe_id: QUOTE_SIGNOFF_RELEASE_RECIPE,
+          caller_pack: 'core.quote-signoff', targets: [{ binding: create }],
+        });
+        try {
+          writeInvoice(target, quote, review, `Balance for accepted quote ${String(quote.reference || quote.label)}. ${scope}`,
+            'Balance for agreed work', create, lease.lease_id);
+          statement(`INSERT INTO ${BALANCES} (job_id,target_id,completion_id,revision,issued_on,due_on,issued_at)
+            VALUES (?,?,?,?,?,?,?)`).run(input.job_id, target, input.completion_id, input.revision, review.issued_on, review.due_on, deps.now());
+          return { invoice_id: invoiceId(target), invoice_ref: review.invoice_ref };
+        } finally { lease.release(); }
+      });
+    },
     paymentHistorySnapshot,
     /** Exact current ledger and installed bindings for an account payment allocation. */
     paymentPostingSnapshot(id: string) {
@@ -960,7 +1145,10 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
           || terms.some((entry,index) => entry.signoff_id !== released[index]?.signoff_id)) {
           throw new QuoteSignoffError('customer_statement_unavailable', 'The released invoices do not form one complete job agreement. Review its saved requests.');
         }
-        const histories = released.map(row => paymentHistorySnapshot(row.signoff_id));
+        const targets = terms.map(term => ({ id: term.signoff_id, revision: term.revision }));
+        const balance = balanceForJob(id);
+        if (balance) targets.push({ id: balance.target_id, revision: 0 });
+        const histories = targets.map(target => paymentHistorySnapshot(target.id));
         if (histories.reduce((count,history) => count + history.payments.length,0) > 1000) {
           throw new QuoteSignoffError('customer_statement_limit', 'This job has over 1,000 recorded payments. Review its complete history in Records.');
         }
@@ -978,7 +1166,7 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
           try { issued_on = date(record?.issued_on,'Invoice issue date'); }
           catch { throw new QuoteSignoffError('customer_statement_unavailable', `Invoice ${history.invoice_ref} has an invalid issue date. Review it in Records before preparing a statement.`); }
           return { signoff_id: history.signoff_id,invoice_id: history.invoice_id,invoice_ref: history.invoice_ref,
-            revision: terms[index]!.revision,issued_on,due_on: history.invoice.due_on,
+            revision: targets[index]!.revision,issued_on,due_on: history.invoice.due_on,
             total: history.total,amount_paid: history.invoice.amount_paid,outstanding: history.invoice.outstanding,payments: history.payments,
             ...(history.invoice.amount_credited ? { amount_credited: history.invoice.amount_credited,credits: history.credit_notes } : {}),
             ...customerRefundBalanceFields(history.invoice),...(history.paid_credits?.length ? { paid_credits: history.paid_credits,refunds: history.refunds } : {}) };
@@ -1001,7 +1189,8 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
      * Approval-link expiry and task completion do not settle an invoice. */
     paymentReminderSnapshot(id: string) {
       return deps.db.transaction(() => {
-        const row = load(id);const signoff = ownerSummary(row);const invoice = signoff.follow_up?.invoice;
+        const balance = balanceForTarget(id);
+        const row = load(balance?.job_id ?? id);const signoff = invoiceSummary(row, balance);const invoice = signoff.follow_up?.invoice;
         let fingerprint: string | null = null;
         if (row.state === 'released' && invoice?.availability === 'current') {
           const record = deps.records.ownerGet(INVOICES,'invoice',signoff.invoice_id!);
@@ -1023,9 +1212,28 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
       const taskId = `quote_signoff_${id}`;
       if (root.state === 'released') statement('INSERT OR IGNORE INTO quote_signoff_task_versions (task_id,revision) VALUES (?,0)').run(taskId);
       const rows = statement(`SELECT * FROM ${TABLE} WHERE ${customerJobRootSql()}=? ORDER BY signoff_id`).all(id);
-      return hash({ rows,task: deps.work?.readTask(taskId) ?? null,task_revision: taskRevision(taskId) });
+      const balance = balanceForJob(id);
+      return hash({ rows,task: deps.work?.readTask(taskId) ?? null,task_revision: taskRevision(taskId),
+        ...(balance ? { balance } : {}) });
     },
     customerJobCandidates: (input: Parameters<typeof readCustomerJobCandidates>[1]) => ({ ...readCustomerJobCandidates(deps.db,input),captured_at: deps.now() }),
+    customerJobProjectTarget(jobId: string, projects: Pick<WorkEntityStore, 'readProject'>):
+      { task: Task; project: CustomerJobProject } | undefined {
+      const root = load(jobId);
+      if (root.state !== 'released' || planOf(root).addition || !deps.work) return undefined;
+      const task = deps.work.readTask(`quote_signoff_${jobId}`);
+      if (!task || task.source_id !== RECUED_BUILTIN_SOURCE_ID('task') || task.deleted_at != null
+        || task.sync_state !== 'live' || task.pending_write || task.source_extension_blob?.quote_signoff_id !== jobId
+        || task.source_extension_blob.quote_id !== root.quote_id) return undefined;
+      if (task.parent_project_id) {
+        const project = projects.readProject(task.parent_project_id);
+        return { task, project: project && project.sync_state === 'live' && project.deleted_at == null && !project.pending_write
+          ? { state: 'linked', project_id: project.id, title: project.title } : { state: 'unavailable' } };
+      }
+      if (isCustomerJobArchived(deps.db, jobId)) return undefined;
+      return { task, project: { state: 'ready', task_title: task.title,
+        revision: hash([root.plan_hash, task, taskRevision(task.id)]) } };
+    },
     customerJobsSnapshot<T,C>(readIntent: (endpoint: string | null) => T, readCompletion: (root: string) => C,jobId?: string) {
       return deps.db.transaction(() => {
         const captured_at = deps.now();
@@ -1075,11 +1283,15 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
           }
           return { job_id: root.signoff_id,created_at: root.created_at,agreement_available,agreed_scope,
             offer: ownerSummary(offer),agreement: latest ? ownerSummary(latest) : null,
-            invoices: released.map(row => {
-              // Payment needs the invoice target, not every cumulative scope
-              // copied into its amendment metadata. Keep the full scope once.
-              const { addition: _addition,...invoice } = ownerSummary(row);return invoice;
-            }),offer_intent: readIntent(offer.endpoint_id),completion: readCompletion(root.signoff_id) };
+            ...(planOf(root).billing && root.state === 'released'
+              ? { unbilled_balance: balanceForJob(root.signoff_id) ? '0.0000' : planOf(root).billing!.balance.amount } : {}),
+            invoices: [
+              ...released.map(row => {
+                const { addition: _addition, ...invoice } = invoiceSummary(row);
+                return invoice;
+              }),
+              ...issuedBalanceSummary(root),
+            ],offer_intent: readIntent(offer.endpoint_id),completion: readCompletion(root.signoff_id) };
         }) };
       })();
     },
@@ -1260,20 +1472,14 @@ export const createQuoteSignoffService = (deps: QuoteSignoffServiceDeps) => {
           caller_pack: 'core.quote-signoff', targets: [...(plan.addition ? [] : [{ binding: update }]), { binding: create }],
         });
         try {
-          // Fail on a duplicate invoice reference before creating anything.
-          const existing = deps.records.ownerSearch({ owner: INVOICES, entity: 'invoice',
-            filters: { ref: plan.invoice_ref }, limit: 1 });
-          if (existing.records.length) throw new QuoteSignoffError('quote_signoff_invoice_ref_exists', 'That invoice reference already exists. Nothing was released.');
+          requireFreeInvoiceRef(plan.invoice_ref);
+          if (plan.billing) requireFreeInvoiceRef(plan.billing.balance.invoice_ref);
           if (!plan.addition) deps.records.execute({ binding: update, principal: 'owner-approved:quote-signoff', execution_lease_id: lease.lease_id,
             args: { id: row.quote_id, expected_version: quote._record.version,
               expected_revision: quote._record.revision, set: { status: 'won', decided_on: today() }, unset: [] } });
-          deps.records.execute({ binding: create, principal: 'owner-approved:quote-signoff', execution_lease_id: lease.lease_id,
-            args: { id, values: { client_name: quote.customer, client_contact: quote.customer_contact ?? '',
-              ref: plan.invoice_ref, currency: quote.currency, status: 'open',
-              note: `${plan.addition ? `Added work ${plan.addition.revision} for` : 'Accepted'} quote ${String(quote.reference || quote.label)}. ${plan.scope}`,
-              lines_json: JSON.stringify([{ item_id: row.quote_id, date: plan.issued_on, description: plan.scope, amount: plan.net }]),
-              line_count: 1, total: plan.amount, net: plan.net, vat_amount: plan.vat_amount,
-              amount_paid: '0.0000', outstanding: plan.amount, issued_on: plan.issued_on, due_on: plan.due_on } } });
+          writeInvoice(row.signoff_id, quote, initialInvoiceTerms(plan),
+            `${plan.addition ? `Added work ${plan.addition.revision} for` : plan.billing ? 'Deposit for accepted' : 'Accepted'} quote ${String(quote.reference || quote.label)}. ${plan.scope}`,
+            plan.billing ? 'Deposit for agreed work' : plan.scope, create, lease.lease_id);
           if (plan.addition) {
             const task = plan.addition.task;
             deps.work.writeTask({ ...task, updated_at: deps.now(),

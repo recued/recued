@@ -76,6 +76,10 @@ import {
   QualifiedWorkEntityIdError,
   isTaskIdempotencyKey,
   type TaskRepeatChangeRequest, type TaskRepeatOptions,
+  reminderEventIssueText, type TaskEventDeadline, type TaskEventDeadlineInput,
+  RpcError, type CalendarFollowUpRef,
+  type DeletedWorkKind, type DeletedWorkRestoreRequest, type DeletedWorkRestoreResult, type WorkEntityDeleteRpcRequest,
+  type NoteVersionRestoreRequest, type NoteVersionRestoreResult,
   RECUED_BUILTIN_SOURCE_ID,
   taskIdFromIdempotencyKey,
   workEntityIdFromIdempotencyKey,
@@ -97,6 +101,12 @@ import {
   type Task,
   type WorkEntity,
   type WorkEntityKind,
+  PURSUIT_CLASS_ID,
+  TASK_PURSUITS_MAX,
+  PURSUIT_ENDINGS,
+  PURSUIT_HOW_OFTEN,
+  PURSUIT_HOW_OFTEN_CHOICES,
+  isPursuitDays,
 } from '@recued/contracts';
 import type { WarehouseEventBus, WarehouseEventKind } from '@recued/warehouse-events';
 
@@ -113,6 +123,7 @@ import {
   type WorkEntityStore,
 } from './storage/work-entity-store.js';
 import { classifyCommitmentDueStatus } from './work-entity-due-status-sweep.js';
+import { taskDueBeforeEvent } from './work-entity-task-event-deadlines.js';
 import { readThroughSourceIds } from './work-entity-read-resolution.js';
 import { changedAssetFields } from './situations/event-visibility.js';
 import { AssetTypeError, assetTypeApplication, assetTypeIssues, typedAssetFacts, type AssetTypes } from './situations/asset-types.js';
@@ -482,7 +493,7 @@ const resolveReadThroughWriteTarget = (
 /** Resolve an AI-facing qualified id back to the local mirror row used by
  * kernel CRUD. Legacy local ids remain valid for existing recipe/RPC callers. */
 const resolveWorkEntityInputId = (
-  deps: WorkEntityIngredientDeps,
+  deps: Pick<WorkEntityIngredientDeps, 'store'>,
   kind: WorkEntityKind,
   rawId: string,
 ): string => {
@@ -571,6 +582,8 @@ const readWorkEntityInput = (
 export interface WorkEntityIngredientDeps {
   store: WorkEntityStore;
   resolver: WorkEntityResolver;
+  calendarTaskTiming?: Pick<import('./reminders/calendar-event-reminders.js').CalendarReminderReader, 'saved'>;
+  calendarFollowUp?: (ref: CalendarFollowUpRef) => import('./collections/calendar/meeting-follow-ups.js').StoredCalendarFollowUp | undefined;
   /** The owner's zone, for judging a DATE-ONLY deadline by its day when an
    *  update moves it (`due-day.ts`). Absent ⇒ UTC. */
   timeZone?: () => string | undefined;
@@ -1259,6 +1272,21 @@ const dispatchReadThroughCreateWrite = async (
  *  from the vendor patch by construction), and a read-through Source has no
  *  local row — so accepting them would drop the caller's data silently while
  *  reporting success. Mirrors the read-through update path's `localOnly` guard. */
+/** 2026-12-06 (the owner: "a completed tasks contribute to the pursuit", then "or pursuits if benefit more than one"; D-342
+ *  §35, §37) — the pursuits a task is for: each a pursuit still worked toward, by its id, each once, at most
+ *  {@link TASK_PURSUITS_MAX}. An ended one would gather tasks no morning brings up and no page shows as current. */
+const taskPursuitIds = (deps: Pick<WorkEntityIngredientDeps, 'store'>, ids: readonly unknown[]): string[] => {
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > TASK_PURSUITS_MAX) {
+    throw new WorkEntityValidationError(`pursuit_ids lists 1 to ${String(TASK_PURSUITS_MAX)} pursuits.`, 'pursuit_ids');
+  }
+  return [...new Set(ids.map((id) => {
+    const asset = typeof id === 'string' ? deps.store.readAsset(id) : null;
+    if (!asset || asset.deleted_at != null || asset.class_id !== PURSUIT_CLASS_ID || (asset.status !== 'active' && asset.status !== 'lent'))
+      throw new WorkEntityValidationError('pursuit_ids must name pursuits still worked toward.', 'pursuit_ids');
+    return asset.id;
+  }))];
+};
+
 const refuseUnroutableReadThroughCreateFields = (
   source: SourceRegistration,
   kind: WorkEntityKind,
@@ -1429,6 +1457,7 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
     title: string;
     idempotency_key?: string;
     repeat?: TaskRepeatOptions;
+    checklist_edit?: import('@recued/contracts').TaskChecklistEdit;
     body?: string;
     due_at?: number;
     priority?: import('@recued/contracts').TaskPriority;
@@ -1440,13 +1469,14 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
     parent_calendar_event_id?: string;
     linked_mail_thread_id?: string;
     parent_project_id?: string;
+    pursuit_ids?: readonly string[];
     blocks_task_ids?: readonly string[];
     source_id?: string;
     source_extension_blob?: Record<string, unknown>;
     /** D-192 6c.2c — caller-named vendor containers by dependency ref
      *  (`{ project: 'Roadmap' }`); a granted no-match plans the container create. */
     container_names?: Record<string, string>;
-  } & WorkEntityCreateOrigin): Promise<{ task: Task }> => {
+  } & WorkEntityCreateOrigin, eventDeadline?: TaskEventDeadlineInput, followUp?: CalendarFollowUpRef): Promise<{ task: Task }> => {
     input = withDateInputs(input, ['due_at', 'completed_at']);
     const rawIdempotencyKey = input.idempotency_key as unknown;
     if (rawIdempotencyKey != null && !isTaskIdempotencyKey(rawIdempotencyKey)) {
@@ -1477,6 +1507,13 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
     );
     if (input.repeat !== undefined && source.id !== localTaskSource)
       throw new WorkEntityValidationError('Repeat is available for Recued tasks.', 'repeat');
+    if (input.checklist_edit !== undefined && source.id !== localTaskSource)
+      throw new WorkEntityValidationError('Checklists are available for Recued tasks.', 'checklist_edit');
+    if (followUp && source.id !== localTaskSource)
+      throw new WorkEntityValidationError('Meeting follow-ups are available for Recued tasks.', 'calendar_follow_up');
+    if (eventDeadline && (source.id !== localTaskSource || input.done || input.repeat !== undefined || input.due_at != null)) {
+      throw new WorkEntityValidationError('Choose an open, nonrepeating Recued task and an event-relative deadline.', 'event_deadline');
+    }
     // The vendor patch carries only the projection-lane candidates —
     // the executor intersects with the declared writable fields (FK /
     // relationship fields never push; origin fields steer Source
@@ -1506,6 +1543,7 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
         parent_calendar_event_id: input.parent_calendar_event_id,
         linked_mail_thread_id: input.linked_mail_thread_id,
         parent_project_id: input.parent_project_id,
+        pursuit_ids: input.pursuit_ids,
         blocks_task_ids: input.blocks_task_ids,
         source_extension_blob: input.source_extension_blob,
       });
@@ -1556,7 +1594,22 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
     // throw at commit time. Keep `false` / `0` / `""` valid values.
     if (input.body != null) writeInput.body = input.body;
     if (input.due_at != null) writeInput.due_at = input.due_at;
+    if (eventDeadline) {
+      const timing = deps.calendarTaskTiming?.saved(eventDeadline.event);
+      if (!timing) throw new WorkEntityValidationError('Event deadlines are unavailable on this server.', 'event_deadline');
+      if ('issue' in timing) throw new WorkEntityValidationError(reminderEventIssueText(timing.issue), 'event_deadline');
+      const dueAt = taskDueBeforeEvent(timing.startAt, eventDeadline.lead_minutes);
+      if (dueAt === undefined) throw new WorkEntityValidationError('Choose a valid number of minutes before the event.', 'event_deadline');
+      writeInput.due_at = dueAt;
+      writeInput.eventDeadline = { ...eventDeadline, status: 'following' };
+    }
+    if (followUp) {
+      const meeting = deps.calendarFollowUp?.(followUp);
+      if (!meeting) throw new RpcError('meeting_changed', 'This meeting or its series changed. Reopen it to create a linked task.', 409);
+      writeInput.calendarFollowUp = meeting;
+    }
     if (input.repeat !== undefined) writeInput.repeat = input.repeat;
+    if (input.checklist_edit !== undefined) writeInput.checklist_edit = input.checklist_edit;
     if (input.priority != null) writeInput.priority = input.priority;
     if (input.state != null) writeInput.state = input.state;
     if (input.progress != null) writeInput.progress = input.progress;
@@ -1574,6 +1627,7 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
         input.parent_project_id,
       );
     }
+    if (input.pursuit_ids != null) writeInput.pursuitIds = taskPursuitIds(deps, input.pursuit_ids);
     if (input.blocks_task_ids != null) {
       writeInput.blocks_task_ids = input.blocks_task_ids.map((id) =>
         resolveWorkEntityInputId(deps, 'task', id));
@@ -1627,41 +1681,150 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
     return { task };
   };
 
+type TaskUpdatePatch = import('@recued/contracts').TaskUpdateInput & { repeat?: TaskRepeatOptions };
+
+// A local task writer must not yield between its read and write. A reviewed
+// deadline change uses the same rows and may commit while a writer is waiting.
+const writableBuiltinTaskSource = (source: SourceRegistration): boolean => {
+  if (source.id !== RECUED_BUILTIN_SOURCE_ID('task')) return false;
+  if (!source.write_capable) throw new WorkEntityWriteCapabilityError(source.id, 'task');
+  return true;
+};
+
+const taskUpdateClears = (input: TaskUpdatePatch) => {
+  const clearDue = input.clear_due_at === true;
+  const clearProject = input.clear_parent_project === true;
+  const clearContact = input.clear_assigned_contact === true;
+  const clearPursuit = input.clear_pursuits === true;
+  if (clearContact && input.assigned_contact_id != null) {
+    throw new WorkEntityValidationError('send assigned_contact_id or clear_assigned_contact, not both', 'clear_assigned_contact');
+  }
+  if (clearPursuit && input.pursuit_ids != null) {
+    throw new WorkEntityValidationError('send pursuit_ids or clear_pursuits, not both', 'clear_pursuits');
+  }
+  if (clearProject && input.parent_project_id != null) {
+    throw new WorkEntityValidationError('send parent_project_id or clear_parent_project, not both', 'clear_parent_project');
+  }
+  if (clearDue && input.due_at != null) {
+    throw new WorkEntityValidationError('send due_at or clear_due_at, not both', 'clear_due_at');
+  }
+  return { clearDue, clearProject, clearContact, clearPursuit };
+};
+
+export const taskUpdateWriteInput = (
+  deps: Pick<WorkEntityIngredientDeps, 'store'>,
+  existing: Task,
+  input: TaskUpdatePatch,
+  clears = taskUpdateClears(input),
+): TaskWriteInput => {
+  const { clearDue, clearProject, clearContact, clearPursuit } = clears;
+  // Update inherits Source identity from the row. The store's
+  // `writeTask` is upsert-by-id so we re-supply every required
+  // Source-row-identity field plus the patched user fields.
+  const writeInput: TaskWriteInput = {
+    id: existing.id,
+    title: input.title ?? existing.title,
+    source_id: existing.source_id,
+    created_at: existing.created_at,
+    // updated_at re-stamps to now via the store default.
+  };
+  // Patch-or-preserve. `!= null` treats both `null` and `undefined` as
+  // "absent" so the supplied field falls through to the existing value —
+  // matching the create path's `!= null` guards + the `state`/`progress`
+  // fork (a) below. Recipes routinely surface `null` for an unset optional
+  // input (a `skip_when`-collapsed branch, or the engine filling an
+  // ingredient's declared-but-unset input with its `null` manifest default);
+  // routing that `null` through with `!== undefined` made an ad-hoc
+  // `task-update` of one field either reject (`due_at must be a finite
+  // number` / `unknown priority 'null'`) or silently CLEAR every other
+  // field. `false` / `0` / `""` stay valid values.
+  if (input.body != null) writeInput.body = input.body;
+  else if (existing.body !== undefined) writeInput.body = existing.body;
+  // A cleared due date is left out of the rewritten row, which removes it.
+  if (!clearDue) {
+    if (input.due_at != null) writeInput.due_at = input.due_at;
+    else if (existing.due_at !== undefined) writeInput.due_at = existing.due_at;
+  }
+  if (existing.event_deadline && (clearDue || input.due_at != null || input.repeat !== undefined)) writeInput.eventDeadline = null;
+  if (input.priority != null) writeInput.priority = input.priority;
+  else if (existing.priority !== undefined) writeInput.priority = existing.priority;
+  // D-179 fork (a) — `state` / `progress` patch-or-preserve (the posture the
+  // fields above are now aligned to).
+  if (input.state != null) writeInput.state = input.state;
+  else if (existing.state !== undefined) writeInput.state = existing.state;
+  if (input.progress != null) writeInput.progress = input.progress;
+  else if (existing.progress !== undefined) writeInput.progress = existing.progress;
+  writeInput.done = existing.done;
+  if (input.repeat !== undefined) writeInput.repeat = input.repeat;
+  if (input.checklist_edit !== undefined) writeInput.checklist_edit = input.checklist_edit;
+  if (existing.completed_at !== undefined) writeInput.completed_at = existing.completed_at;
+  if (!clearContact) {
+    if (input.assigned_contact_id != null) writeInput.assigned_contact_id = input.assigned_contact_id;
+    else if (existing.assigned_contact_id !== undefined) writeInput.assigned_contact_id = existing.assigned_contact_id;
+  }
+  if (input.parent_calendar_event_id != null) writeInput.parent_calendar_event_id = input.parent_calendar_event_id;
+  else if (existing.parent_calendar_event_id !== undefined) writeInput.parent_calendar_event_id = existing.parent_calendar_event_id;
+  if (input.linked_mail_thread_id != null) writeInput.linked_mail_thread_id = input.linked_mail_thread_id;
+  else if (existing.linked_mail_thread_id !== undefined) writeInput.linked_mail_thread_id = existing.linked_mail_thread_id;
+  if (!clearProject && input.parent_project_id != null) {
+    writeInput.parent_project_id = resolveWorkEntityInputId(
+      deps,
+      'project',
+      input.parent_project_id,
+    );
+  } else if (!clearProject && existing.parent_project_id !== undefined) {
+    writeInput.parent_project_id = existing.parent_project_id;
+  }
+  // 2026-12-06 (D-342 §35, §37) — the pursuits it is for: set, cleared, or (not named) kept by the store.
+  if (clearPursuit) writeInput.pursuitIds = null;
+  else if (input.pursuit_ids != null) writeInput.pursuitIds = taskPursuitIds(deps, input.pursuit_ids);
+  writeInput.blocks_task_ids = input.blocks_task_ids?.map((id) =>
+    resolveWorkEntityInputId(deps, 'task', id)
+  ) ?? existing.blocks_task_ids;
+  if (existing.source_record_id !== undefined) writeInput.source_record_id = existing.source_record_id;
+  if (existing.connection_id !== undefined) writeInput.connection_id = existing.connection_id;
+  if (existing.source_record_hash !== undefined) writeInput.source_record_hash = existing.source_record_hash;
+  if (existing.source_version_token !== undefined) writeInput.source_version_token = existing.source_version_token;
+  if (existing.source_updated_at !== undefined) writeInput.source_updated_at = existing.source_updated_at;
+  const nextSourceExtensionBlob =
+    input.source_extension_blob ?? existing.source_extension_blob;
+  if (nextSourceExtensionBlob !== undefined) {
+    writeInput.source_extension_blob = nextSourceExtensionBlob;
+  }
+  writeInput.sync_state = existing.sync_state;
+  writeInput.conflict_policy = existing.conflict_policy;
+  return writeInput;
+};
+
+const publishTaskUpdate = (deps: WorkEntityIngredientDeps, existing: Task, task: Task): void => {
+  emitWorkEntityEvent(
+    deps,
+    'task',
+    'updated',
+    tagWorkEntity('task', task),
+    tagWorkEntity('task', existing),
+  );
+  // D-179 fork (a) — a genuine `state` transition ALSO fires
+  // `state_changed`, mirroring commitment / project, so recipes can
+  // subscribe to `data.work.task.item.state_changed` without
+  // filtering every `updated`.
+  if (task.state !== existing.state) {
+    emitWorkEntityEvent(
+      deps,
+      'task',
+      'state_changed',
+      tagWorkEntity('task', task),
+      tagWorkEntity('task', existing),
+    );
+  }
+  cascadeOnWrite(deps, 'task', task.id, 'update');
+};
+
 const taskUpdate = (deps: WorkEntityIngredientDeps) =>
-  async (input: {
-    id: string;
-    title?: string;
-    body?: string;
-    due_at?: number;
-    repeat?: TaskRepeatOptions;
-    priority?: import('@recued/contracts').TaskPriority;
-    state?: string;
-    progress?: number;
-    assigned_contact_id?: string;
-    parent_calendar_event_id?: string;
-    linked_mail_thread_id?: string;
-    parent_project_id?: string;
-    blocks_task_ids?: readonly string[];
-    source_extension_blob?: Record<string, unknown>;
-    /** Remove the due date. `due_at: null` cannot say it — for a task, `null`
-     *  means "not given" (see the patch-or-preserve note below). */
-    clear_due_at?: boolean;
-    clear_parent_project?: boolean;
-    clear_assigned_contact?: boolean;
-  }): Promise<{ task: Task }> => {
+  async (input: TaskUpdatePatch): Promise<{ task: Task }> => {
     input = withDateInputs(input, ['due_at', 'completed_at']);
-    const clearDue = input.clear_due_at === true;
-    const clearProject = input.clear_parent_project === true;
-    const clearContact = input.clear_assigned_contact === true;
-    if (clearContact && input.assigned_contact_id != null) {
-      throw new WorkEntityValidationError('send assigned_contact_id or clear_assigned_contact, not both', 'clear_assigned_contact');
-    }
-    if (clearProject && input.parent_project_id != null) {
-      throw new WorkEntityValidationError('send parent_project_id or clear_parent_project, not both', 'clear_parent_project');
-    }
-    if (clearDue && input.due_at != null) {
-      throw new WorkEntityValidationError('send due_at or clear_due_at, not both', 'clear_due_at');
-    }
+    const clears = taskUpdateClears(input);
+    const { clearDue, clearProject, clearContact } = clears;
     // ⛔ What a Source is told about the due date. `null` is a Source's "remove"
     // (`clear_args`), so a task's own `null` — "not given" — must never reach
     // one: a recipe's unset input would remove a partner's deadline.
@@ -1669,11 +1832,16 @@ const taskUpdate = (deps: WorkEntityIngredientDeps) =>
     const readThrough = resolveReadThroughWriteTarget(deps, 'task', input.id);
     if (readThrough !== null && input.repeat !== undefined)
       throw new WorkEntityValidationError('Repeat is available for Recued tasks.', 'repeat');
+    if (readThrough !== null && input.checklist_edit !== undefined)
+      throw new WorkEntityValidationError('Checklists are available for Recued tasks.', 'checklist_edit');
     if (readThrough !== null && clearContact) {
       throw new WorkEntityValidationError('An assigned contact cannot be removed from a read-through task.', 'clear_assigned_contact');
     }
     if (readThrough !== null && clearProject) {
       throw new WorkEntityValidationError('A project link cannot be removed from a read-through task.', 'clear_parent_project');
+    }
+    if (readThrough !== null && (input.pursuit_ids != null || input.clear_pursuits === true)) {
+      throw new WorkEntityValidationError('A pursuit is available for Recued tasks.', 'pursuit_ids');
     }
     if (readThrough !== null) {
       const projected = await dispatchReadThroughVendorWrite(
@@ -1718,11 +1886,13 @@ const taskUpdate = (deps: WorkEntityIngredientDeps) =>
     if (!existing) throw new WorkEntityNotFoundError('task', input.id);
     if (input.repeat !== undefined && existing.source_id !== RECUED_BUILTIN_SOURCE_ID('task'))
       throw new WorkEntityValidationError('Repeat is available for Recued tasks.', 'repeat');
+    if (input.checklist_edit !== undefined && existing.source_id !== RECUED_BUILTIN_SOURCE_ID('task'))
+      throw new WorkEntityValidationError('Checklists are available for Recued tasks.', 'checklist_edit');
     const sourceReg = deps.store.getSource(existing.source_id);
     // Phase 1 BEFORE the local write — a structurally-unpushable
     // Source refuses here (no silent local edit); a vendor-relevant
     // patch dispatches AFTER the local write + events (local-first).
-    const route = sourceReg !== null
+    const route = sourceReg !== null && !writableBuiltinTaskSource(sourceReg)
       ? await prepareVendorWrite(deps, sourceReg, 'task', 'update', {
           title: input.title,
           body: input.body,
@@ -1732,98 +1902,9 @@ const taskUpdate = (deps: WorkEntityIngredientDeps) =>
           progress: input.progress,
         })
       : null;
-    // Update inherits Source identity from the row. The store's
-    // `writeTask` is upsert-by-id so we re-supply every required
-    // Source-row-identity field plus the patched user fields.
-    const writeInput: TaskWriteInput = {
-      id: existing.id,
-      title: input.title ?? existing.title,
-      source_id: existing.source_id,
-      created_at: existing.created_at,
-      // updated_at re-stamps to now via the store default.
-    };
-    // Patch-or-preserve. `!= null` treats both `null` and `undefined` as
-    // "absent" so the supplied field falls through to the existing value —
-    // matching the create path's `!= null` guards + the `state`/`progress`
-    // fork (a) below. Recipes routinely surface `null` for an unset optional
-    // input (a `skip_when`-collapsed branch, or the engine filling an
-    // ingredient's declared-but-unset input with its `null` manifest default);
-    // routing that `null` through with `!== undefined` made an ad-hoc
-    // `task-update` of one field either reject (`due_at must be a finite
-    // number` / `unknown priority 'null'`) or silently CLEAR every other
-    // field. `false` / `0` / `""` stay valid values.
-    if (input.body != null) writeInput.body = input.body;
-    else if (existing.body !== undefined) writeInput.body = existing.body;
-    // A cleared due date is left out of the rewritten row, which removes it.
-    if (!clearDue) {
-      if (input.due_at != null) writeInput.due_at = input.due_at;
-      else if (existing.due_at !== undefined) writeInput.due_at = existing.due_at;
-    }
-    if (input.priority != null) writeInput.priority = input.priority;
-    else if (existing.priority !== undefined) writeInput.priority = existing.priority;
-    // D-179 fork (a) — `state` / `progress` patch-or-preserve (the posture the
-    // fields above are now aligned to).
-    if (input.state != null) writeInput.state = input.state;
-    else if (existing.state !== undefined) writeInput.state = existing.state;
-    if (input.progress != null) writeInput.progress = input.progress;
-    else if (existing.progress !== undefined) writeInput.progress = existing.progress;
-    writeInput.done = existing.done;
-    if (input.repeat !== undefined) writeInput.repeat = input.repeat;
-    if (existing.completed_at !== undefined) writeInput.completed_at = existing.completed_at;
-    if (!clearContact) {
-      if (input.assigned_contact_id != null) writeInput.assigned_contact_id = input.assigned_contact_id;
-      else if (existing.assigned_contact_id !== undefined) writeInput.assigned_contact_id = existing.assigned_contact_id;
-    }
-    if (input.parent_calendar_event_id != null) writeInput.parent_calendar_event_id = input.parent_calendar_event_id;
-    else if (existing.parent_calendar_event_id !== undefined) writeInput.parent_calendar_event_id = existing.parent_calendar_event_id;
-    if (input.linked_mail_thread_id != null) writeInput.linked_mail_thread_id = input.linked_mail_thread_id;
-    else if (existing.linked_mail_thread_id !== undefined) writeInput.linked_mail_thread_id = existing.linked_mail_thread_id;
-    if (!clearProject && input.parent_project_id != null) {
-      writeInput.parent_project_id = resolveWorkEntityInputId(
-        deps,
-        'project',
-        input.parent_project_id,
-      );
-    } else if (!clearProject && existing.parent_project_id !== undefined) {
-      writeInput.parent_project_id = existing.parent_project_id;
-    }
-    writeInput.blocks_task_ids = input.blocks_task_ids?.map((id) =>
-      resolveWorkEntityInputId(deps, 'task', id)
-    ) ?? existing.blocks_task_ids;
-    if (existing.source_record_id !== undefined) writeInput.source_record_id = existing.source_record_id;
-    if (existing.connection_id !== undefined) writeInput.connection_id = existing.connection_id;
-    if (existing.source_record_hash !== undefined) writeInput.source_record_hash = existing.source_record_hash;
-    if (existing.source_version_token !== undefined) writeInput.source_version_token = existing.source_version_token;
-    if (existing.source_updated_at !== undefined) writeInput.source_updated_at = existing.source_updated_at;
-    const nextSourceExtensionBlob =
-      input.source_extension_blob ?? existing.source_extension_blob;
-    if (nextSourceExtensionBlob !== undefined) {
-      writeInput.source_extension_blob = nextSourceExtensionBlob;
-    }
-    writeInput.sync_state = existing.sync_state;
-    writeInput.conflict_policy = existing.conflict_policy;
+    const writeInput = taskUpdateWriteInput(deps, existing, input, clears);
     const task = deps.store.writeTask(writeInput, deps.now?.());
-    emitWorkEntityEvent(
-      deps,
-      'task',
-      'updated',
-      tagWorkEntity('task', task),
-      tagWorkEntity('task', existing),
-    );
-    // D-179 fork (a) — a genuine `state` transition ALSO fires
-    // `state_changed`, mirroring commitment / project, so recipes can
-    // subscribe to `data.work.task.item.state_changed` without
-    // filtering every `updated`.
-    if (task.state !== existing.state) {
-      emitWorkEntityEvent(
-        deps,
-        'task',
-        'state_changed',
-        tagWorkEntity('task', task),
-        tagWorkEntity('task', existing),
-      );
-    }
-    cascadeOnWrite(deps, 'task', task.id, 'update');
+    publishTaskUpdate(deps, existing, task);
     if (route !== null && sourceReg !== null) {
       // Vendor push: stage → read-before-write → narrow patch →
       // verify → mirror-refresh. A failure throws (typed) but the
@@ -1914,7 +1995,10 @@ const taskMarkReminderFired = (deps: WorkEntityIngredientDeps) =>
   };
 
 const taskMarkDone = (deps: WorkEntityIngredientDeps) =>
-  async (input: { id: string; done?: boolean; completed_at?: number }): Promise<{ task: Task }> => {
+  async (
+    input: { id: string; done?: boolean; completed_at?: number },
+    writeCompletion?: WorkEntityStore['taskRepeats']['complete'],
+  ): Promise<{ task: Task }> => {
     input = withDateInputs(input, ['completed_at']);
     const readThrough = resolveReadThroughWriteTarget(deps, 'task', input.id);
     if (readThrough !== null) {
@@ -1958,7 +2042,7 @@ const taskMarkDone = (deps: WorkEntityIngredientDeps) =>
     // derivation set doesn't invert yet) resolves vendor-irrelevant:
     // the completion lands locally only, until a vendor change
     // rewrites the row (the documented mirrored-row posture).
-    const route = sourceReg !== null
+    const route = sourceReg !== null && !writableBuiltinTaskSource(sourceReg)
       ? await prepareVendorWrite(deps, sourceReg, 'task', 'complete', {
           done,
           completed_at: input.completed_at,
@@ -1995,7 +2079,7 @@ const taskMarkDone = (deps: WorkEntityIngredientDeps) =>
     if (existing.source_version_token !== undefined) writeInput.source_version_token = existing.source_version_token;
     if (existing.source_updated_at !== undefined) writeInput.source_updated_at = existing.source_updated_at;
     if (existing.source_extension_blob !== undefined) writeInput.source_extension_blob = existing.source_extension_blob;
-    const { task, next } = deps.store.taskRepeats.complete({ ...writeInput, id: existing.id, done }, now);
+    const { task, next } = (writeCompletion ?? deps.store.taskRepeats.complete)({ ...writeInput, id: existing.id, done }, now);
     // PA4 — emission discipline:
     //  - `updated` always fires (callers diff via prev.prior).
     //  - `completed` fires only on the false → true transition so
@@ -2604,7 +2688,11 @@ const commitmentLifecycleMove = (
   const existing = commitmentByInput(deps, input.id);
   commitmentLifecycleChecks(deps, existing, to);
   const sourceReg = deps.store.getSource(existing.source_id);
-  if (sourceReg) {
+  // A local clock can also close during an asset write. Keep the built-in
+  // read and transition synchronous so this move cannot reuse a stale state.
+  if (sourceReg?.id === RECUED_BUILTIN_SOURCE_ID('commitment')) {
+    if (!sourceReg.write_capable) throw new WorkEntityWriteCapabilityError(sourceReg.id, 'commitment');
+  } else if (sourceReg) {
     await prepareVendorWrite(deps, sourceReg, 'commitment', 'update', {});
   }
   const now = deps.now?.() ?? Date.now();
@@ -2939,7 +3027,9 @@ export interface AssetAiWrite {
 /** The facts an AI's tools write (`work.create`, `work.update`; its conditions since D-343 slice 1),
  *  which a write the owner approved takes at their rank. The rest of a thing (its rules, who may see it, its status, settings
  *  and exact address) stays the owner's own controls, as a contact's relationship and address
- *  do (D-336 §3.7), so an approved write that names one is refused rather than ranked. */
+ *  do (D-336 §3.7), so an approved write that names one is refused rather than ranked: all but a
+ *  pursuit's ending, which the owner asks for in the chat as in Yours (`endsPursuit`, 2026-11-30), and
+ *  its How often, Ask me in the evening and Private (`setsPursuitSettings`, 2026-12-01 and 2026-12-02). */
 const AI_WRITTEN_FACTS: ReadonlySet<string> = new Set(['name', 'class_id', 'holder_contact', 'belongs_to', 'dates', 'readings',
   'observations', 'attributes', 'anchors']);
 /** D-343 ruling 16 (2026-11-06) — an AI write the owner approved is theirs, at their rank, so
@@ -2950,15 +3040,59 @@ const AI_WRITTEN_FACTS: ReadonlySet<string> = new Set(['name', 'class_id', 'hold
  *  exception (D-342 rulings 7 and 11). A write the owner did not approve keeps the AI's rank.
  *  ⛔ A value it re-sends unchanged keeps its source (`owner_approved_ai`): at the owner's
  *  rank it would lock out the document or device that gave it. */
-const aiWriteSource = (input: AssetCreateInput | AssetUpdateInput, factSource: AssetWriteSource, ai: AssetAiWrite | undefined) => {
+const aiWriteSource = (input: AssetCreateInput | AssetUpdateInput, factSource: AssetWriteSource, ai: AssetAiWrite | undefined, prior?: Asset) => {
+  // An AI's tools name a status only to end a pursuit, and only with the owner's yes: at the AI's rank it
+  // would fill a status nobody set, retiring the thing (found by its test, 2026-11-30).
+  if (ai !== undefined && ai.owner_approved !== true && input.status !== undefined) throw new AssetValidationError('`status` is the owner\'s to change', 'status');
+  // 2026-12-01 — and a setting only to set a pursuit's How often, with the owner's yes: at the AI's rank it would fill a
+  // setting nobody set.
+  if (ai !== undefined && ai.owner_approved !== true && input.settings !== undefined) throw new AssetValidationError('`settings` are the owner\'s to change', 'settings');
   if (ai?.owner_approved !== true || factSource.kind !== 'extracted') return { source: factSource };
-  const control = assetPatchFields.find((name) => !AI_WRITTEN_FACTS.has(name) && input[name] !== undefined);
+  const control = endsPursuit(input, prior) ? undefined
+    : assetPatchFields.find((name) => !AI_WRITTEN_FACTS.has(name) && input[name] !== undefined
+      && !(name === 'settings' && setsPursuitSettings(input, prior)));
   if (control) throw new AssetValidationError(`\`${control}\` is the owner's to change`, control);
   return { source: { kind: 'owner' as const, ref: factSource.ref }, owner_approved_ai: true };
 };
+/** 2026-11-30 (the owner: "allow the pursuit to be ended on owner's request in chat too") — the one owner
+ *  control an approved write may name: a pursuit still worked toward, ended as Yours's Reached and Let go end
+ *  one (D-342 ruling 8), `status: 'retired'` with `attributes.ended_as` and nothing else. "Let Spanish go for
+ *  now" could only be pointed to Yours (the season drive). Its parts end with it, as there (`retireAsset`). */
+const endsPursuit = (input: AssetCreateInput | AssetUpdateInput, prior: Asset | undefined): boolean =>
+  prior !== undefined && prior.class_id === PURSUIT_CLASS_ID && (prior.status === 'active' || prior.status === 'lent')
+  && input.status === 'retired' && input.attributes != null && Object.keys(input.attributes).length === 1
+  && (PURSUIT_ENDINGS as readonly unknown[]).includes(input.attributes.ended_as)
+  && assetPatchFields.every((name) => name === 'status' || name === 'attributes' || input[name] === undefined);
+/** 2026-12-01 (the owner: "can pursuits be created via chat? if it can then the how often should be able to change") —
+ *  the other owner controls an approved write may name: a pursuit's How often (`settings.how_often`, one of Yours's
+ *  choices), and 2026-12-02 (the owner: "go ahead with all those still open items") its Ask me in the evening
+ *  (`settings.evening`) and Private (`settings.sensitive`), each true or false; no other setting, on a pursuit it changes
+ *  or the one it creates. 2026-12-05 — and its Days of week (`settings.days`): one or more days of the week, or none
+ *  (`null`), which is every day. */
+const PURSUIT_OWNER_SETTINGS: Readonly<Record<string, (value: unknown) => boolean>> = {
+  // 2026-12-08 (D-342 §50) — Off among them, and Milestone ideas, true or false (§47).
+  how_often: (value) => (PURSUIT_HOW_OFTEN_CHOICES as readonly unknown[]).includes(value),
+  days: (value) => value === null || isPursuitDays(value),
+  evening: (value) => typeof value === 'boolean',
+  sensitive: (value) => typeof value === 'boolean',
+  // 2026-12-06 (D-342 §39; the owner: "yes go ahead", to milestones as dated parts) — and Milestone, true or false.
+  milestone: (value) => typeof value === 'boolean',
+  milestone_ideas: (value) => typeof value === 'boolean',
+  // 2026-12-11 (D-342 §52) — and a pause ended: when, as the time it was approved.
+  pause_lifted_at: (value) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0,
+};
+const setsPursuitSettings = (input: AssetCreateInput | AssetUpdateInput, prior: Asset | undefined): boolean =>
+  (prior !== undefined ? prior.class_id : input.class_id) === PURSUIT_CLASS_ID
+  && input.settings != null && typeof input.settings === 'object' && !Array.isArray(input.settings)
+  && Object.keys(input.settings).length > 0
+  && Object.entries(input.settings).every(([name, value]) => Object.hasOwn(PURSUIT_OWNER_SETTINGS, name) && PURSUIT_OWNER_SETTINGS[name]!(value));
 const assetCreate = (deps: WorkEntityIngredientDeps) => async (input: AssetCreateInput & WorkEntityCreateOrigin, ai?: AssetAiWrite): Promise<{ asset: Asset }> => {
   const factSource = checkedAssetFactSource(input);
-  const type = createdAssetType(deps, input, factSource);
+  // 2026-12-01 — a pursuit's How often is the owner's, never its type's: a write they approved that sets it is not refused
+  // as a setting its type gives (`assetTypeIssues`).
+  const typed = ai?.owner_approved === true && factSource.kind === 'extracted' && setsPursuitSettings(input, undefined)
+    ? { ...input, settings: undefined } : input;
+  const type = createdAssetType(deps, typed, factSource);
   const source = resolveCreateSource(deps, 'asset', input.source_id, input);
   if (source.source_kind !== 'builtin' || !source.write_capable) throw new WorkEntityWriteCapabilityError(source.id, 'asset', 'create');
   const keyed = idempotentCreateKey('asset', input.idempotency_key, source.id);
@@ -3008,7 +3142,7 @@ const assetUpdate = (deps: WorkEntityIngredientDeps) => async (input: AssetUpdat
   const prior = assetToUpdate(deps)(input.id);
   const id = prior.id;
   if (ai) deps.aiAssetDateGuard?.(prior, input.dates);
-  const write = { ...assetPatchOf(input), id, source_id: prior.source_id, ...aiWriteSource(input, factSource, ai) };
+  const write = { ...assetPatchOf(input), id, source_id: prior.source_id, ...aiWriteSource(input, factSource, ai, prior) };
   if (ai?.check) return { asset: deps.store.dryRun(() => deps.store.writeAsset(write, deps.now?.(), { strict: true })) };
   const asset = deps.store.writeAsset(write, deps.now?.(), { strict: ai !== undefined });
   if (JSON.stringify(asset) !== JSON.stringify(prior)) {
@@ -3053,6 +3187,7 @@ const projectCreate = (deps: WorkEntityIngredientDeps) =>
     description?: string;
     state?: import('@recued/contracts').ProjectState;
     target_completion_at?: number;
+    time_budget_minutes?: number;
     related_contact_ids?: readonly string[];
     parent_project_id?: string;
     source_id?: string;
@@ -3068,6 +3203,9 @@ const projectCreate = (deps: WorkEntityIngredientDeps) =>
       idempotent === null ? input.source_id : RECUED_BUILTIN_SOURCE_ID('project'),
       input,
     );
+    if (input.time_budget_minutes !== undefined && source.id !== RECUED_BUILTIN_SOURCE_ID('project')) {
+      throw new WorkEntityValidationError('Time budgets are available for Recued projects.', 'time_budget_minutes');
+    }
     const route = await prepareVendorWrite(deps, source, 'project', 'create', {
       title: input.title,
       description: input.description,
@@ -3122,6 +3260,7 @@ const projectCreate = (deps: WorkEntityIngredientDeps) =>
     if (input.description !== undefined) writeInput.description = input.description;
     if (input.state !== undefined) writeInput.state = input.state;
     if (input.target_completion_at !== undefined) writeInput.target_completion_at = input.target_completion_at;
+    if (input.time_budget_minutes !== undefined) writeInput.time_budget_minutes = input.time_budget_minutes;
     if (input.related_contact_ids !== undefined) writeInput.related_contact_ids = input.related_contact_ids;
     if (input.parent_project_id !== undefined) {
       writeInput.parent_project_id = resolveWorkEntityInputId(
@@ -3162,6 +3301,9 @@ const projectUpdate = (deps: WorkEntityIngredientDeps) =>
     }
     const readThrough = resolveReadThroughWriteTarget(deps, 'project', input.id);
     if (readThrough !== null) {
+      if (input.time_budget_minutes !== undefined) {
+        throw new WorkEntityValidationError('Time budgets are available for Recued projects.', 'time_budget_minutes');
+      }
       if (clearParent) {
         throw new WorkEntityValidationError('Removing a parent is unavailable for read-through projects.', 'clear_parent_project');
       }
@@ -3200,6 +3342,9 @@ const projectUpdate = (deps: WorkEntityIngredientDeps) =>
     const localId = resolveWorkEntityInputId(deps, 'project', input.id);
     const existing = deps.store.readProject(localId);
     if (!existing) throw new WorkEntityNotFoundError('project', input.id);
+    if (input.time_budget_minutes !== undefined && existing.source_id !== RECUED_BUILTIN_SOURCE_ID('project')) {
+      throw new WorkEntityValidationError('Time budgets are available for Recued projects.', 'time_budget_minutes');
+    }
     const sourceReg = deps.store.getSource(existing.source_id);
     const route = sourceReg !== null
       ? await prepareVendorWrite(deps, sourceReg, 'project', 'update', {
@@ -3224,6 +3369,7 @@ const projectUpdate = (deps: WorkEntityIngredientDeps) =>
     else if (existing.description !== undefined) writeInput.description = existing.description;
     if (input.target_completion_at !== undefined) writeInput.target_completion_at = input.target_completion_at;
     else if (existing.target_completion_at !== undefined) writeInput.target_completion_at = existing.target_completion_at;
+    if (input.time_budget_minutes !== undefined) writeInput.time_budget_minutes = input.time_budget_minutes;
     if (!clearParent) {
       if (input.parent_project_id !== undefined) {
         writeInput.parent_project_id = resolveWorkEntityInputId(deps, 'project', input.parent_project_id);
@@ -3427,17 +3573,52 @@ const projectDelete = (deps: WorkEntityIngredientDeps) =>
  *  the task/note deletes use (one place owns warehouse-event emission).
  */
 export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => ({
+  moveWorkToDeleted: (kind: DeletedWorkKind, id: string, version: NonNullable<WorkEntityDeleteRpcRequest['recoverable']>) => {
+    const prior = deps.store.moveWorkToDeleted(kind, id, version, deps.now?.());
+    if (prior) {
+      emitWorkEntityEvent(deps, kind, 'deleted', prior, prior);
+      cascadeOnWrite(deps, kind, id, 'delete');
+    }
+    return { ok: true as const, id, tombstoned: true };
+  },
+  restoreDeletedWork: (request: DeletedWorkRestoreRequest): DeletedWorkRestoreResult => {
+    const restored = deps.store.restoreDeletedWork(request, deps.now?.());
+    if (!restored) return { state: 'already_restored' };
+    emitWorkEntityEvent(deps, request.kind, 'updated', restored.entity, restored.prior);
+    cascadeOnWrite(deps, request.kind, request.id, 'update');
+    return { state: 'restored' };
+  },
+  restoreNoteVersion: (request: NoteVersionRestoreRequest): NoteVersionRestoreResult => {
+    const { note, prior, restored } = deps.store.restoreNoteVersion(request, deps.now?.());
+    const entity = { _kind: 'note', ...note } satisfies WorkEntity;
+    if (restored) {
+      emitWorkEntityEvent(deps, 'note', 'updated', entity, tagWorkEntity('note', prior));
+      cascadeOnWrite(deps, 'note', note.id, 'update');
+    }
+    return { entity, restored };
+  },
+  /** An owner import publishes only after the entire folder is saved. */
+  ownerNoteWritten: (note: Note, prior?: Note): void => {
+    emitWorkEntityEvent(deps, 'note', prior ? 'updated' : 'created', tagWorkEntity('note', note),
+      prior ? tagWorkEntity('note', prior) : undefined);
+    if (prior) cascadeOnWrite(deps, 'note', note.id, 'update');
+  },
   /** Owner services call only after their shared canonical-row transaction. */
-  ownerTaskWritten: (after: Task): void => {
+  ownerTaskWritten: (after: Task, before?: Task): void => {
     if (after.source_id !== RECUED_BUILTIN_SOURCE_ID('task') || after.sync_state !== 'live' || after.deleted_at != null)
       throw new WorkEntityValidationError('Not a current local task');
-    emitWorkEntityEvent(deps, 'task', 'created', tagWorkEntity('task', after));
+    if (before) publishTaskUpdate(deps, before, after);
+    else emitWorkEntityEvent(deps, 'task', 'created', tagWorkEntity('task', after));
   },
-  /** Project copies publish after the project and every task are committed. */
-  ownerProjectWritten: (after: Project): void => {
+  /** An owner-confirmed source title publishes after the pending edit is settled. */
+  taskSourceVersionAccepted: (before: Task, task: Task): void => publishTaskUpdate(deps, before, task),
+  /** Project workflows publish after the project and every task are committed. */
+  ownerProjectWritten: (after: Project, before?: Project): void => {
     if (after.source_id !== RECUED_BUILTIN_SOURCE_ID('project') || after.sync_state !== 'live' || after.deleted_at != null)
       throw new WorkEntityValidationError('Not a current local project');
-    emitWorkEntityEvent(deps, 'project', 'created', tagWorkEntity('project', after));
+    emitWorkEntityEvent(deps, 'project', before ? 'updated' : 'created', tagWorkEntity('project', after),
+      before ? tagWorkEntity('project', before) : undefined);
+    if (before) cascadeOnWrite(deps, 'project', after.id, 'update');
   },
   /** A paired owner's accepted recall is a declared task, not a clock rule. */
   ownerCommitmentWritten: (after: Commitment, owner: import('@recued/contracts').ExecutionSource): void => {
@@ -3529,18 +3710,28 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
     cascadeOnWrite(deps, kind, after.id, 'update');
   },
   taskCreate: taskCreate(deps),
+  reconcileTaskEventDeadline: (expected: Task, status: TaskEventDeadline['status'], dueAt?: number) => {
+    const result = deps.store.reconcileTaskEventDeadline(expected, status, dueAt, deps.now?.());
+    if (result) publishTaskUpdate(deps, result.before, result.task);
+  },
   taskUpdate: taskUpdate(deps),
   taskDelete: taskDelete(deps),
   taskMarkDone: taskMarkDone(deps),
+  taskChecklistSetChecked: (input: import('@recued/contracts').TaskChecklistSetCheckedRequest): Task => {
+    const { before, task } = deps.store.setTaskChecklistChecked(input, deps.now?.());
+    if (task !== before) publishTaskUpdate(deps, before, task);
+    return task;
+  },
   taskRepeatChange: (input: TaskRepeatChangeRequest) => {
     const change = deps.store.taskRepeats.change(input, deps.now?.() ?? Date.now());
-    if (change.skipped) {
-      const task = tagWorkEntity('task', change.skipped);
+    if (change.removed) {
+      const task = tagWorkEntity('task', change.removed);
       emitWorkEntityEvent(deps, 'task', 'deleted', task, task);
       cascadeOnWrite(deps, 'task', task.id, 'delete');
     }
     emitRepeatTask(deps, change.next);
-    return change.repeat;
+    if (change.updated) publishTaskUpdate(deps, change.updated.before, change.updated.task);
+    return { repeat_series: change.repeat, reschedule_preview: change.reschedule_preview, undo_preview: change.undo_preview };
   },
   taskRepeatTick: () => {
     for (const task of deps.store.taskRepeats.tick(deps.now?.() ?? Date.now())) emitRepeatTask(deps, task);
@@ -3582,11 +3773,11 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
   assetUpdate: assetUpdate(deps),
   assetById: assetById(deps),
   assetToUpdate: assetToUpdate(deps),
-  assetAddEvidence: async (input: Parameters<WorkEntityStore['addAssetEvidence']>[0], actor: ExecutionSource, verifyAttachment: () => void) => {
+  assetAddEvidence: async (input: Parameters<WorkEntityStore['addAssetEvidence']>[0], actor: ExecutionSource, retainAttachment: Parameters<WorkEntityStore['addAssetEvidence']>[1]) => {
     if (actor?.channel !== 'user' || actor.actor !== 'user_self') throw new AssetValidationError('Adding evidence requires the owner');
     const id = resolveWorkEntityInputId(deps, 'asset', input.id); const prior = deps.store.readAsset(id);
     if (!prior || prior.deleted_at != null) throw new WorkEntityNotFoundError('asset', input.id);
-    const asset = deps.store.addAssetEvidence({ ...input, id }, verifyAttachment, deps.now?.());
+    const asset = deps.store.addAssetEvidence({ ...input, id }, retainAttachment, deps.now?.());
     if (JSON.stringify(asset) !== JSON.stringify(prior)) {
       emitWorkEntityEvent(deps, 'asset', 'updated', tagWorkEntity('asset', asset), tagWorkEntity('asset', prior)); cascadeOnWrite(deps, 'asset', id, 'update');
     }

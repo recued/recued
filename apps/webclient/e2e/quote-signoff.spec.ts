@@ -73,3 +73,28 @@ test('distinguishes a waiting owner review from a closed one and cancels the exa
   expect(await page.evaluate(() => window.__quoteSignoff.calls.filter((call) => call.method === 'reception.signoff.cancel')))
     .toEqual([{ method: 'reception.signoff.cancel', payload: { signoff_id: 'a1fecd4e-42ce-42a2-b7e7-731ce51a01b2' } }]);
 });
+
+test('offers a staged invoice plan and requires a new preview after its terms change', async ({ page }) => {
+  await page.goto(BASE);
+  await fill(page, 'Three drawings.');
+  const split = page.getByRole('checkbox', { name: 'Bill in two stages', exact: true });
+  await expect(page.getByLabel('Deposit including VAT', { exact: true })).toBeHidden();
+  await split.check();
+  await expect(page.getByLabel('Deposit invoice reference', { exact: true })).toHaveValue('INV-101');
+  await page.getByLabel('Deposit including VAT', { exact: true }).fill('40');
+  await page.getByLabel('VAT included in the deposit', { exact: true }).fill('5');
+  await page.getByLabel('Balance invoice reference', { exact: true }).fill('INV-BALANCE');
+  await page.getByLabel('Balance due days after issue', { exact: true }).fill('7');
+  const prepare = page.getByRole('button', { name: 'Prepare sign-off preview', exact: true });
+  const preview = page.locator('[data-signoff-preview]');
+  await prepare.click();
+  await expect(preview).toContainText('Deposit: 40.0000 GBP');
+  await expect(preview).toContainText('Balance: 80.0000 GBP after completion');
+  expect(await page.evaluate(() => window.__quoteSignoff.calls.find(call => call.method === 'reception.signoff.prepare')?.payload))
+    .toMatchObject({ invoice_ref: 'INV-101', billing: { deposit_amount: '40', deposit_vat_amount: '5',
+      balance_invoice_ref: 'INV-BALANCE', balance_due_days: 7 } });
+  await page.getByLabel('Deposit including VAT', { exact: true }).fill('50');
+  await expect(preview).toBeEmpty();
+  await prepare.click();
+  await expect(preview).toContainText('Balance: 70.0000 GBP after completion');
+});

@@ -42,6 +42,8 @@ describe('D-335 slice H — waits, tables and screenshots ride the shipped actio
 describe('D-148 P1 — BRIDGE_ACTIONS closed list', () => {
   it('matches spec § A.3.1', () => {
     expect([...BRIDGE_ACTIONS].sort()).toEqual([
+      'capture_video_frame',
+      'capture_video_frame_ocr',
       'click',
       // D-335 slice X — a tab closed by its page handle.
       'close_tab',
@@ -81,6 +83,7 @@ describe('D-148 P1 — BRIDGE_ACTIONS closed list', () => {
       'scroll',
       // v40 (Bridge 0.0.15) — a position within a native media player the page shows.
       'seek_media',
+    'seek_video_frame_ocr',
       // D-335 slice J — sends the form an element is in.
       'submit',
       // D-335 slice AQ — one of the owner's files into a page's file field.
@@ -88,6 +91,7 @@ describe('D-148 P1 — BRIDGE_ACTIONS closed list', () => {
       // v40 (Bridge 0.0.15) — one file field's whole selection in a single action.
       'upload_files',
       'wait_for_element',
+      'wait_for_playback',
       'wait_for_selector',
       // V115 (Bridge 0.0.16) — one wheel gesture over an observed element in a bound document.
       'wheel',
@@ -138,6 +142,7 @@ describe('D-148 P1 — BRIDGE_ALLOWED_CHROME_PERMISSIONS', () => {
     // D-169 P1.5 regression sweep.
     expect([...BRIDGE_ALLOWED_CHROME_PERMISSIONS].sort()).toEqual([
       'alarms',
+      'contextMenus',
       'notifications',
       'offscreen',
       'scripting',

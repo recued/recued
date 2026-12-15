@@ -60,6 +60,16 @@ test('keeps copy options in reach and retries the same selected tasks after a lo
     expect(writes).toEqual([]);
 
     await page.setViewportSize(desktop);
+    const actions = page.getByText('Project actions', { exact: true });
+    await expect(start).toBeFocused();
+    await start.press('Escape');
+    await expect(actions).toBeFocused();
+    await expect(start).toHaveCount(0);
+
+    await actions.press('Enter');
+    await start.press('Enter');
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(start).toBeFocused();
     await start.click();
     const name = dialog.getByRole('textbox', { name: 'Project name' });
     const target = dialog.getByLabel('Target date');

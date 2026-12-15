@@ -1,15 +1,20 @@
 import type { PDFDocumentLoadingTask, PDFPageProxy, RenderTask, TextLayer } from 'pdfjs-dist';
-import pdfjsPackage from 'pdfjs-dist/package.json';
+import { renderActionIcon } from '@recued/ui-shared';
 import { buildPdfText, createPdfSearch, type PdfSearchState, type PdfTextRun } from './pdf-search.js';
 
 type TextItem = Extract<Awaited<ReturnType<PDFPageProxy['getTextContent']>>['items'][number], { str: string }>;
+export type PdfPreviewPosition = { kind: 'pdf'; page: number; query: string };
 
 /** PDF.js renders pixels and text only. Its packaged worker/assets stay on the
  * app's origin; document scripts, forms and link actions are never mounted. */
 export const renderPdfPreview = async (
   doc: Document, host: HTMLElement, bytes: Uint8Array, signal: AbortSignal,
   fail: (error: unknown) => void,
+  options: { compact?: boolean; initialPosition?: PdfPreviewPosition; onPosition?: (read: () => PdfPreviewPosition) => void } = {},
 ): Promise<void> => {
+  const { compact, initialPosition, onPosition } = options;
+  const { default: pdfjsPackage } = await import('pdfjs-dist/package.json');
+  if (signal.aborted) return;
   const assets = new URL(`file-preview/${pdfjsPackage.version}/`, doc.baseURI);
   const pdfjs = await import(new URL('pdf.mjs', assets).href) as typeof import('pdfjs-dist');
   if (signal.aborted) return;
@@ -31,10 +36,12 @@ export const renderPdfPreview = async (
   });
   const pdf = await task.promise;
   if (signal.aborted) return;
+  pageNumber = Math.max(1, Math.min(pdf.numPages, initialPosition?.page ?? 1));
   const root = doc.createElement('section'); root.className = 'pdf-preview';
   const style = doc.createElement('style'); style.textContent = PDF_PREVIEW_STYLES;
   const toolbar = doc.createElement('div'); toolbar.className = 'file-preview-controls pdf-page-controls';
   const pageLabel = doc.createElement('span'); pageLabel.setAttribute('role', 'status');
+  if (compact) pageLabel.className = 'pdf-page-announcement';
   const surface = doc.createElement('div'); surface.className = 'file-preview-pdf-page';
   const text = doc.createElement('pre'); text.hidden = true; text.setAttribute('aria-label', 'PDF page text');
   const button = (parent: HTMLElement, label: string, action: () => void) => {
@@ -54,9 +61,9 @@ export const renderPdfPreview = async (
   const previous = button(toolbar, 'Previous page', () => goTo(Math.max(1, pageNumber - 1)));
   toolbar.append(pageLabel);
   const next = button(toolbar, 'Next page', () => goTo(Math.min(pdf.numPages, pageNumber + 1)));
-  const pageField = doc.createElement('label'); pageField.textContent = 'Go to page ';
+  const pageField = doc.createElement('label'); pageField.textContent = compact ? 'Page ' : 'Go to page ';
   const pageInput = doc.createElement('input'); pageInput.type = 'number'; pageInput.min = '1'; pageInput.max = String(pdf.numPages);
-  pageInput.step = '1'; pageInput.value = '1'; pageInput.inputMode = 'numeric'; pageInput.setAttribute('aria-label', 'Page number');
+  pageInput.step = '1'; pageInput.value = String(pageNumber); pageInput.inputMode = 'numeric'; pageInput.setAttribute('aria-label', 'Page number');
   pageField.append(pageInput); toolbar.append(pageField);
   const pageError = doc.createElement('p'); pageError.setAttribute('role', 'alert'); pageError.hidden = true;
   const jump = () => {
@@ -66,17 +73,32 @@ export const renderPdfPreview = async (
     }
     goTo(number);
   };
-  button(toolbar, 'Go to page', jump);
+  const go = button(toolbar, 'Go to page', jump);
   pageInput.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); jump(); } }, { signal });
-  const smaller = button(toolbar, 'Zoom out', () => { navigation++; automatic = null; zoom = Math.max(.5, zoom - .25); redraw(); });
-  const larger = button(toolbar, 'Zoom in', () => { navigation++; automatic = null; zoom = Math.min(2, zoom + .25); redraw(); });
-  const showText = button(toolbar, 'Show page text', () => {
+  if (compact) {
+    pageField.append(doc.createTextNode(` of ${pdf.numPages}`));
+    toolbar.append(next);
+    go.textContent = 'Go'; go.setAttribute('aria-label', 'Go to page');
+    for (const [control, icon] of [[previous, 'chevron-left'], [next, 'chevron-right']] as const) {
+      const label = control.textContent ?? '';
+      control.title = label;
+      control.setAttribute('aria-label', label);
+      control.innerHTML = renderActionIcon(icon);
+      control.className = 'file-preview-icon-button';
+    }
+  }
+  const viewTools = compact ? doc.createElement('div') : toolbar;
+  if (compact) viewTools.className = 'file-preview-controls';
+  const smaller = button(viewTools, 'Zoom out', () => { navigation++; automatic = null; zoom = Math.max(.5, zoom - .25); redraw(); });
+  const larger = button(viewTools, 'Zoom in', () => { navigation++; automatic = null; zoom = Math.min(2, zoom + .25); redraw(); });
+  const showText = button(viewTools, 'Show page text', () => {
     text.hidden = !text.hidden; showText.textContent = text.hidden ? 'Show page text' : 'Hide page text';
     showText.setAttribute('aria-pressed', String(!text.hidden));
   });
   showText.setAttribute('aria-pressed', 'false');
 
   const findBar = doc.createElement('div'); findBar.className = 'file-preview-controls pdf-find';
+  const tools = compact ? doc.createElement('details') : undefined;
   const findLabel = doc.createElement('label'); findLabel.textContent = 'Find in PDF ';
   const findInput = doc.createElement('input'); findInput.type = 'search'; findInput.maxLength = 512;
   findInput.autocomplete = 'off'; findInput.setAttribute('aria-label', 'Find in PDF'); findLabel.append(findInput); findBar.append(findLabel);
@@ -172,10 +194,13 @@ export const renderPdfPreview = async (
       event.preventDefault(); event.stopPropagation(); clearTimeout(timer); automatic = null; findInput.value = ''; search!.setQuery('');
     }
   }, { signal });
-  const keyboardOwner = host.closest('[data-file-preview]') ?? host;
+  const keyboardOwner = host.closest(compact ? '.saved-file-preview' : '[data-file-preview]') ?? host;
   keyboardOwner.addEventListener('keydown', event => {
     if (event instanceof KeyboardEvent && (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f') {
-      event.preventDefault(); findInput.focus(); findInput.select();
+      if (compact && host.closest('[hidden],[aria-hidden="true"]')) return;
+      event.preventDefault();
+      if (tools) tools.open = true;
+      findInput.focus(); findInput.select();
     }
   }, { signal });
 
@@ -216,8 +241,23 @@ export const renderPdfPreview = async (
     displayed = { page: number, model, layer }; paintMatches();
     canvas.setAttribute('data-file-preview-rendered', ''); page.cleanup();
   };
-  updateSearch(search.state());
-  root.append(style, toolbar, pageError, findBar, status, surface, text); host.replaceChildren(root);
+  if (tools) {
+    tools.className = 'file-preview-tools';
+    const summary = doc.createElement('summary'); summary.textContent = 'Find and page tools';
+    tools.append(summary, findBar, status, viewTools);
+    const controls = doc.createElement('div'); controls.className = 'file-preview-toolbar';
+    controls.append(toolbar, tools, pageError);
+    root.append(style, controls, surface, text);
+  } else root.append(style, toolbar, pageError, findBar, status, surface, text);
+  host.replaceChildren(root);
+  const query = initialPosition?.query ?? '';
+  if (query) {
+    findInput.value = query;
+    search.setQuery(query);
+    // Restore the search without selecting its first hit over the carried page.
+    void search.start();
+  } else updateSearch(search.state());
+  onPosition?.(() => ({ kind: 'pdf', page: pageNumber, query: findInput.value }));
   await render();
 };
 

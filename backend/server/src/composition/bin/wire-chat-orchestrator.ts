@@ -1,5 +1,19 @@
 import { createPromptSchedules, type PromptSchedules } from '../../prompt-schedules.js';
-import { BODY_NUMBERS_RECIPE, BODY_NUMBERS_TURN_ON_UNDER, chatCalendarRefsOf, chatMailRefsOf, isChatSetupFeature, preapprovalCallerOf, type ChatSetupFeature } from '@recued/contracts';
+import { Agent } from 'undici';
+import { createChatModelCallWatch } from '../../chat-model-call-watch.js';
+import { startMessengerTyping } from './messenger-typing.js';
+import { aiAutomationModelPref } from '../../ai-automation/ai-automation-service.js';
+import { wrapRegistryWithAiAutomationTools } from '../../ai-automation/case-reply.js';
+// D-410 slice 6 — the case's lookup of its sender's own records, decided at the catalog gate.
+import { runCaseLookup } from '../../ai-automation/case-lookup.js';
+// D-410 part 5c, step 3a — a booking case's free times, decided at the catalog gate.
+import { runCaseFreeTimes, type CaseFreeTimesDeps } from '../../ai-automation/case-free-times.js';
+// D-410 part 5c, step 3b — a booking case's booking, decided by its automation's grid.
+import { runCaseBook } from '../../ai-automation/case-book.js';
+// D-410 slice 12g, its second part, its third step — a comment's case's own tools (ruling 35).
+import { readCaseComment, runCaseCommentReply } from '../../ai-automation/case-comment.js';
+import { AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_COMMENT_TOOL } from '@recued/contracts';
+import { AI_AUTOMATION_BOOK_TOOL, AI_AUTOMATION_FREE_TIMES_TOOL, AI_AUTOMATION_LOOKUP_TOOL, AI_AUTOMATION_NOTES_TOOL, AI_AUTOMATION_REPLY_TOOL, BODY_NUMBERS_RECIPE, BODY_NUMBERS_TURN_ON_UNDER, chatCalendarRefsOf, chatMailRefsOf, isChatSetupFeature, preapprovalCallerOf, type ChatSetupFeature } from '@recued/contracts';
 import type { CalendarCollection } from '../../collections/calendar/calendar-collection.js';
 import { runBrowsersOf } from '../../browser-step-check.js';
 import { holdsStandingPreapproval } from '../../run-question.js';
@@ -88,6 +102,7 @@ import type { ExecutionSource, RecipeDefinition, ToolEntry } from '@recued/contr
 import { isExecutionSource, opGrantEntry, recipeGrantEntry, primitiveGrantEntry,
   isGrantableKernelOp,
   isRegisteredKernelOp,
+  isTier1ToolName,
   RAW_OP_TOOL_PREFIX,
 } from '@recued/contracts';
 import { deriveResolvedRecipeCapability } from '../../derive-recipe-capability.js';
@@ -132,7 +147,7 @@ import type { MarketplaceCatalogue } from '../../install-offers/catalogue.js';
 import { FIRST_CATALOGUE_WAIT_MS, createInstallOfferSource } from '../../install-offers/source.js';
 import { createNeededPackOffers, wrapRegistryWithNeededPackOffers } from '../../install-offers/needed-packs.js';
 import { createThingTypeQueries, typeIdsNamedLike, wrapRegistryWithThingSteps } from '../../next-steps/thing-steps.js';
-import { promptSetupStep } from '../../next-steps/prompt-steps.js';
+import { promptSetupStep, REPLY_DESK_PACK } from '../../next-steps/prompt-steps.js';
 import { searchedFeatureStep } from '../../next-steps/searched-features.js';
 import { createCarriedHintKeys } from '../../next-steps/carried-hints.js';
 import { createChatHintStore } from '../../storage/chat-hint-store.js';
@@ -242,7 +257,7 @@ import {
   registerVisibleInteractionItemIds,
 } from '../../chat-recall-search-tool.js';
 import type { ChatDispatchContext } from '../../chat-tool-handlers.js';
-import { createPrivateAiCall } from '../../private-ai-call.js';
+import { createPrivateAiCall, createSessionPrivateAiCall } from '../../private-ai-call.js';
 import { LINK_TABLE } from '../../storage/annotation-store.js';
 import { localAssetReadVersion } from '../../chat-asset-read-reuse.js';
 import {
@@ -253,6 +268,7 @@ import {
   type ChatOrchestrator,
   type ChatBroadcastEmitter,
   type ExecuteChatAiCall,
+  type ChatAiCallOptions,
 } from '../../chat-orchestrator.js';
 import {
   createChatSessionBusyRegistry,
@@ -330,6 +346,12 @@ import { readableNamedPages } from '../../chat-named-pages.js';
 import { createScheduledPromptPreapprovalUse, scheduledPromptHoldAlwaysAllow } from '../../scheduled-prompt-preapproval.js';
 
 /** D-405 slice 1 — the search a setup hint probes with: the model's own search of the owner's things. */
+/** D-342 §70 (2026-12-12) — the connection an owner's turn's model call goes out on (`unbounded_wait`): no header or
+ *  body timeout, so an answer that takes longer than Node's 300 s still comes; the turn's watch stops a call someone
+ *  waits on (`chat-model-call-watch.ts`). Made on first use. */
+let unboundedModelCalls: Agent | undefined;
+const unboundedModelConnection = (): Agent => (unboundedModelCalls ??= new Agent({ headersTimeout: 0, bodyTimeout: 0 }));
+
 const SETUP_HINT_SEARCH_TOOL = 'work.search';
 /** D-405 slice 2 — the read a core feature's hint must be admitted to, as the chat index's probes are:
  *  a feature chat may not read is never said to have none connected (ruling P5). */
@@ -379,7 +401,7 @@ export interface ComposeChatOrchestratorDeps {
    *  ⚠ SEPARATE FROM the `chat_message_sent` audit row, which is the RECORD.
    *  This is the GATE. Both are fed from the same provider result and neither
    *  substitutes for the other. */
-  addOwnerTokenUsage?: (tokens: number) => void;
+  addOwnerTokenUsage?: (tokens: number, kind?: ChatAiCallOptions['budget_kind']) => void;
   llmQuota: QuotaTracker;
   llmAdapterRegistry: LLMAdapterRegistry;
   emptyTabProbe: () => Promise<Set<WebChatTab>>;
@@ -396,6 +418,7 @@ export interface ComposeChatOrchestratorDeps {
    *  built; absent ⇒ the tool falls back to the single-collection read, which is
    *  the pre-existing behaviour. */
   getFileViewResolver?: () => FileViewResolver | undefined;
+  selectConnectedPdf?: ChatToolHandlerDeps['selectConnectedPdf'];
   getEnrichmentStore: () => EnrichmentStore | undefined;
   /** D-198 Slice 4 — the `user_memory` store the `memory.write` chat tool writes
    *  to + the widened `memory.search` unions. Late-bound like the other store
@@ -428,6 +451,9 @@ export interface ComposeChatOrchestratorDeps {
    *  unavailable" while every test that hands the tool its scheduler stays green.
    *  A profile with no scheduler says so: `() => undefined`. */
   getScheduleDeps: () => ScheduleHandlerDeps | undefined;
+  /** D-410 slice 3 — the AI automation service, late-bound (it composes with the mail work, after the chat): an AI
+   *  automation's case goes on after an ask with the model its dish chose. Absent ⇒ the session's own routing. */
+  getAiAutomation?: () => import('../../ai-automation/ai-automation-service.js').AiAutomationService | undefined;
   /** D-177 N.11 rule 5 (5.c, slice C) — the contract store, for the
    *  scoped-grant parse hook's suggestion store + binding store. Late-bound
    *  (the contract store bootstraps after the chat surface in
@@ -527,6 +553,10 @@ export interface ChatOrchestratorBundle {
    *  warehouse's contacts — on a ledger of its own; no call when aliasing
    *  fails; the answer mapped back. The mail facts' AI pass and Draft with AI. */
   readonly privateAiCall: ExecuteChatAiCall;
+  /** D-410 slice 4a — the same call on a copy of one chat session's aliases, for a pass over text that session's model
+   *  wrote (an AI automation's reply, which comes back with the real values restored); undefined when the session has
+   *  none in this process. */
+  readonly privateAiCallForSession: (session_id: string) => ExecuteChatAiCall | undefined;
 }
 
 /** Compose the chat substrate. Synchronous — no I/O at compose time;
@@ -902,6 +932,7 @@ export const composeChatOrchestrator = (
     bodyNumbers: () => getExecuteDeps()?.bodyNumbers,
     aiAppContractOf: (name) => getExecuteDeps()?.aiAppContractOf?.(name),
     getDocumentSearchIndex: () => documentSearchIndex ??= createDocumentSearchIndex(deps.db),
+    ...(deps.selectConnectedPdf ? { selectConnectedPdf: deps.selectConnectedPdf } : {}),
     getPromptSchedules: () => promptSchedules,
     getContactStore,
     getCollectionRegistry,
@@ -1121,6 +1152,9 @@ export const composeChatOrchestrator = (
     ...(getWorkEntityResolver ? { getWorkEntityResolver } : {}),
     ...(getWorkEntityTargetedReadDeps ? { getWorkEntityTargetedReadDeps } : {}),
     ...(deps.getSituationAccess ? { getSituationAccess: deps.getSituationAccess } : {}),
+    // D-410 slice 4a — an AI automation's turn reads its case's own email past the sphere fence (late-bound: the
+    // automation is composed after the chat).
+    aiAutomationCaseHolds: (automation, ref) => deps.getAiAutomation?.()?.caseHolds(automation, ref) === true,
     ...(deps.getOccasions ? { getOccasions: deps.getOccasions } : {}),
     ...(deps.getMailFacts ? { getMailFacts: deps.getMailFacts } : {}),
     ...(deps.getClosingRecords ? { getClosingRecords: deps.getClosingRecords } : {}),
@@ -1144,6 +1178,18 @@ export const composeChatOrchestrator = (
     getContractOverlay: () => getExecuteDeps()?.contractOverlay,
   };
   const chatToolRegistryInputs = buildChatToolRegistryInputs(chatToolHandlerDeps);
+  /** D-410 part 5c, step 3 — what a booking case's free times and its booking read through: the installed catalogs, the
+   *  pack connections, the raw-op dispatch, and the owner's zone, each read per call. */
+  const caseFreeTimesDeps = (): CaseFreeTimesDeps => ({
+    manifestOf: (slug) => getExecutorConfig()?.manifests.get(slug) ?? undefined,
+    contractScan: () => getExecuteDeps()?.contractScan,
+    enrolled: () => {
+      const profiles = getExecuteDeps()?.connectionOperationProfiles;
+      return profiles === undefined ? undefined : new Set(profiles.list().map(([name]) => name));
+    },
+    rawOpDispatch: chatToolRegistryInputs.rawOpDispatch,
+    timeZone: () => ownerTimeZone(),
+  });
   let assetVersionProbe: ReturnType<typeof buildChatTier1Handlers>['work.read'] | undefined;
 
   // D-182 F2 — op-aware `requires_kinds`. Kernel closed-kind ops resolve inline in
@@ -1228,15 +1274,17 @@ export const composeChatOrchestrator = (
     return [...recipes, ...actions];
   };
 
-  // ⛔ ONE RULE, ONE DEFINITION. The registry gates Tier-1 dispatch with this,
-  // and the pre-seed index probes the SAME handlers — so the index must consult
-  // the SAME predicate, not a second copy of it. A duplicated gate is the shape
-  // where one door tightens and the other quietly keeps admitting.
-  const admitTier1 = (name: string, ctx: ChatDispatchContext): boolean => {
+  // Use the same live grant for the chat catalog, dispatch and index probes.
+  // Recall is a chat wrapper with its own kernel op. Other chat plumbing, such
+  // as tools.search, has no primitive grant.
+  const tier1GrantFilter = (name: string, source?: ExecutionSource): boolean => {
     const gate = getExecuteDeps()?.opAdmissionGate;
-    if (gate === undefined || ctx.execution_source === undefined) return true;
-    return gate.isOpGranted(ctx.execution_source, primitiveGrantEntry(name));
+    if (gate === undefined || source === undefined) return true;
+    if (name === RECALL_SEARCH_TOOL_NAME) return gate.isOpGranted(source, opGrantEntry('core.recall.search'));
+    return !isTier1ToolName(name) || gate.isOpGranted(source, primitiveGrantEntry(name));
   };
+  const admitTier1 = (name: string, ctx: ChatDispatchContext): boolean =>
+    tier1GrantFilter(name, ctx.execution_source);
 
   // D-188 — every built-in tool call is refused while the owner's pause holds (a lockdown):
   // a turn already running when the owner paused, and an AI app's calls over MCP, in the words
@@ -1246,7 +1294,9 @@ export const composeChatOrchestrator = (
       ? registry
       : wrapRegistryWithPause(registry, (name) => (deps.isServerPaused!() ? pausedCallRefusal(name) : undefined)));
 
-  const internalRegistry = withServerPause(createInternalToolRegistry({
+  // D-410 slice 4a — the automation's own tools (`case.reply`) are answered by name here, under the server's pause and
+  // every view of the registry, so a held reply resumes once the owner approves it; no list shows them.
+  const internalRegistry = withServerPause(wrapRegistryWithAiAutomationTools(createInternalToolRegistry({
     tier1Handlers: chatToolRegistryInputs.tier1Handlers,
     // D-329 — a write's own refusal, asked before the owner is: the chat's proposals and
     // the MCP door's holds both call `checkBeforeAsking`.
@@ -1298,6 +1348,81 @@ export const composeChatOrchestrator = (
     // ⛔ D-228 slice 4 — no `tier3Dispatch` / `tier3Source`. The tier-3 catalog
     // projects empty since `tool_overrides` was deleted; wiring a source into a
     // producer that returns `[]` would only suggest it still does something.
+  }), {
+    [AI_AUTOMATION_REPLY_TOOL]: async (args, ctx) => {
+      const automation = deps.getAiAutomation?.();
+      if (automation === undefined || ctx.execution_source === undefined) {
+        return { ok: false, reason: 'connection_unavailable', detail: 'The AI automation is not running, so the reply was not sent.' };
+      }
+      // Slice 4a — what the owner changed on the ask: a text they rewrote is theirs, not the draft the pass read. And
+      // the Chat it was made in, where a reply the owner's hold keeps from going is kept as a draft (ruling 15).
+      return automation.sendReply({
+        source: ctx.execution_source, args, ...(ctx.owner_edits !== undefined ? { owner_edits: ctx.owner_edits } : {}),
+        ...(ctx.session_id !== undefined ? { session_id: ctx.session_id } : {}),
+        // D-410 slice 10 — a reply its cell let go is marked automatic (§5).
+        ...(ctx.ai_automation_unreviewed === true ? { unreviewed: true } : {}),
+      });
+    },
+    // D-410 slice 6 — the case's lookup: the op its reach names, on its pack's connection, through the raw-op dispatch
+    // under the turn's own source, so the catalog gate writes the query and keeps only the sender's records (§6).
+    [AI_AUTOMATION_LOOKUP_TOOL]: async (args, ctx) => runCaseLookup({
+      manifestOf: (slug) => getExecutorConfig()?.manifests.get(slug) ?? undefined,
+      contractScan: () => getExecuteDeps()?.contractScan,
+      enrolled: () => {
+        const profiles = getExecuteDeps()?.connectionOperationProfiles;
+        return profiles === undefined ? undefined : new Set(profiles.list().map(([name]) => name));
+      },
+      rawOpDispatch: chatToolRegistryInputs.rawOpDispatch,
+      // D-410 slice 7, part 2 — a lookup that ran is kept for its turn by its name: its reply is learned by it (ruling 26).
+      noteRead: (lookup, at) => {
+        if (at.execution_source === undefined) return;
+        deps.getAiAutomation?.()?.noteLookupRead({
+          source: at.execution_source, lookup, ...(at.turn_id !== undefined ? { turn_id: at.turn_id } : {}),
+        });
+      },
+    }, args, ctx),
+    // D-410 slice 7, part 2 — the owner's notes, which the case's turn reads by number (ruling 26).
+    // D-410 part 5c, step 3a — a booking case's free times: its app's read, on the app's connection, through the raw-op
+    // dispatch under the turn's own source, kept to the day's free start times in the owner's zone.
+    [AI_AUTOMATION_FREE_TIMES_TOOL]: async (args, ctx) => runCaseFreeTimes(caseFreeTimesDeps(), args, ctx),
+    // D-410 part 5c, step 3b — a booking case's booking, as its automation's grid decided it: the app's call, marked for
+    // that call, through the raw-op dispatch under the turn's own source; what the app answered moves the case.
+    [AI_AUTOMATION_BOOK_TOOL]: async (args, ctx) => {
+      const automation = deps.getAiAutomation?.();
+      if (automation === undefined || ctx.execution_source === undefined) {
+        return { ok: false, reason: 'connection_unavailable', detail: 'The AI automation is not running, so nothing was booked.' };
+      }
+      const { timeZone: _zone, ...lookup } = caseFreeTimesDeps();
+      return runCaseBook({ ...lookup, case: automation.bookingCase, step: automation.stepBooking }, args, ctx);
+    },
+    [AI_AUTOMATION_NOTES_TOOL]: async (args, ctx) => {
+      const automation = deps.getAiAutomation?.();
+      if (automation === undefined || ctx.execution_source === undefined) {
+        return { ok: false, reason: 'connection_unavailable', detail: 'The AI automation is not running, so its notes were not read.' };
+      }
+      return automation.readNotes({ source: ctx.execution_source, args, ...(ctx.turn_id !== undefined ? { turn_id: ctx.turn_id } : {}) });
+    },
+    // D-410 slice 12g, its second part, its third step — a comment's case: its thread as Recued keeps it; its reply,
+    // posted under it through YouTube's pack, on the case's connection, marked for the call its case decided, so the
+    // pack's gate does not ask the owner twice (`case-comment.ts`; ruling 35).
+    [AI_AUTOMATION_COMMENT_TOOL]: async (_args, ctx) => {
+      const automation = deps.getAiAutomation?.();
+      if (automation === undefined || ctx.execution_source === undefined) {
+        return { ok: false, reason: 'connection_unavailable', detail: 'The AI automation is not running, so the thread was not read.' };
+      }
+      return readCaseComment(automation.commentCase, ctx.execution_source);
+    },
+    [AI_AUTOMATION_COMMENT_REPLY_TOOL]: async (args, ctx) => {
+      const automation = deps.getAiAutomation?.();
+      if (automation === undefined || ctx.execution_source === undefined) {
+        return { ok: false, reason: 'connection_unavailable', detail: 'The AI automation is not running, so nothing was posted.' };
+      }
+      return runCaseCommentReply({
+        manifestOf: (slug) => getExecutorConfig()?.manifests.get(slug) ?? undefined,
+        rawOpDispatch: chatToolRegistryInputs.rawOpDispatch,
+        case: automation.commentCase,
+      }, args, ctx);
+    },
   }));
 
   // D-164 per-topic enrichment entries — CHAT-ONLY registry view. The
@@ -1444,6 +1569,14 @@ export const composeChatOrchestrator = (
   // D-405 slice 8 — the hint keys earlier answers of a call's conversation carried, read once a turn: the
   // steps and offers the model's own searches make leave them out, never twice in one conversation (P3).
   const carriedHintKeys = createCarriedHintKeys(chatStore);
+  // D-410 slice 4b — the Reply Desk's offer for its hint ("Get Reply Desk"), made as a pack a call needed is offered:
+  // the owner's switch, certified publishers, never one installed, "Not now".
+  const replyDeskOffers = deps.installOfferCatalogue === undefined ? undefined : createNeededPackOffers({
+    catalogue: deps.installOfferCatalogue,
+    enabled: installOffersEnabled,
+    installedPackSlugs,
+    hidden: hintHidden,
+  });
   // D-405 slices 2 and 6 — whether the feature has any connected, for a hint: said only on the owner's
   // own turn (the guard D-404's steps use), while their "Suggest packs" switch is on (D-323 P7, shared
   // by ruling P3), and when chat may read that feature. One gate for a feature the owner's words name
@@ -1490,6 +1623,13 @@ export const composeChatOrchestrator = (
           }),
       // D-346 follow-up — what the owner switched off, so search says "turn it on".
       ownerTurnedOff,
+      (connection, source) => {
+        const store = getContractStore?.();
+        const overlay = getExecuteDeps()?.contractOverlay;
+        if (!store || !getExecutorConfig()?.connectionStore?.get('mcp', connection)
+          || (source !== undefined && overlay?.admitsConnection(source, connection) === false)) return new Set();
+        return new Set(createConnectionCatalogBindingStore(store).catalogsForConnection(connection));
+      },
     ),
     {
       backend: createRecallSearchBackend(chatStore),
@@ -1499,15 +1639,8 @@ export const composeChatOrchestrator = (
         const store = getContractStore?.();
         return store ? createContractDefinitionStore(store) : undefined;
       },
-      // ⛔ THE OWNER'S REVOKE OF `core.recall.search`. Same gate + same shape as
-      // `admitTier1` above — ONE RULE, ONE DEFINITION: `isOpGranted` applies its own
-      // contract-free semantics (a source with no governing contract is admitted), so
-      // this must CALL it rather than re-derive "is it granted" from a row.
-      isRecallGranted: (source) => {
-        const gate = getExecuteDeps()?.opAdmissionGate;
-        if (gate === undefined || !isExecutionSource(source)) return true;
-        return gate.isOpGranted(source, opGrantEntry('core.recall.search'));
-      },
+      isRecallGranted: (source) =>
+        !isExecutionSource(source) || tier1GrantFilter(RECALL_SEARCH_TOOL_NAME, source),
       // D-198 §13 — a past `memory.*` row recalled says where its notes stand now
       // (removed, or replaced and by what). Late-bound like the stores themselves.
       describeMemoryNow: async (ids) => {
@@ -1657,11 +1790,12 @@ export const composeChatOrchestrator = (
     // successful call per invocation.
     let captured: TokenUsage | undefined;
     let finishReason: LLMFinishReason | undefined;
+    let destination: { provider: string; model_id: string } | undefined;
     const captureUsage = (u: TokenUsage) => {
       captured = u;
       // D-250 § D — the same provider result also advances the owner's daily
       // counter, so the budget finally sees chat. See `addOwnerTokenUsage`.
-      deps.addOwnerTokenUsage?.(u.total_tokens);
+      deps.addOwnerTokenUsage?.(u.total_tokens, opts?.budget_kind);
     };
     // The privacy wrapper has already prepared this instruction text. Select
     // its off variant inside @recued/llm, after the actual source is resolved.
@@ -1677,6 +1811,12 @@ export const composeChatOrchestrator = (
       tabProbe: emptyTabProbe,
       webChatSupported: false,
       onTokenUsage: captureUsage,
+      onMatchResolved: ({ winner }) => {
+        // executeLLM resolves a new winner on each fallback. On success the
+        // last match is the destination of this call, even without usage.
+        const slot = winner.slot;
+        destination = { provider: slot.provider_name?.trim() || slot.provider, model_id: slot.model };
+      },
       onFinishReason: reason => { finishReason = reason; },
       ...(process.env.RECUED_CHAT_OUTPUT_DIAGNOSTICS === '1' ? {
         onOutputDiagnostics: diagnostics => console.info(`[chat] output diagnostics ${JSON.stringify({
@@ -1687,10 +1827,17 @@ export const composeChatOrchestrator = (
       ...(opts?.timeout_ms !== undefined ? { timeout_ms: opts.timeout_ms } : {}),
       // D-343 — a newer turn took this brief over: its request ends now.
       ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
+      // D-342 §70 — an owner's turn waits for its answer however long.
+      ...(opts?.unbounded_wait === true ? { dispatcher: unboundedModelConnection() } : {}),
     });
     return {
       body,
       ...(captured ? { usage: tokenUsageToReport(captured) } : {}),
+      ...(destination ? { egress_model: {
+        ...destination,
+        ...(captured?.answered_model && captured.answered_model !== destination.model_id
+          ? { answered_model_id: captured.answered_model } : {}),
+      } } : {}),
       ...(finishReason !== undefined ? { finish_reason: finishReason } : {}),
     };
   };
@@ -1766,6 +1913,12 @@ export const composeChatOrchestrator = (
   // storage context, because this module is also the one a db-less harness
   // skips: no db, no store, no dep, unchanged behaviour.
   const serverTimeZoneStore = createServerTimeZoneStore(db);
+  /** The owner's time zone: the server's setting, or the host clock's under `follows_host`. ⚠ Resolved PER CALL, not
+   *  captured: under `follows_host` a laptop that flew overnight anchors on where it woke up. */
+  const ownerTimeZone = (): string => resolveServerTimeZone(
+    serverTimeZoneStore.read(),
+    Intl.DateTimeFormat().resolvedOptions().timeZone,
+  );
   // D-337 — runs held in the owner's messenger and email chats, which keep no tool-call rows.
   const heldRunWatchStore = createHeldRunWatchStore(db);
   // D-337 — each continuation's turn: the email door owes its answer by it, and a chat's next
@@ -1777,8 +1930,14 @@ export const composeChatOrchestrator = (
   // D-337 §7.10 — bound once the queue exists: the orchestrator's next turns carry untold calls.
   let carryHeldResults: ReturnType<typeof createCarriedHeldResults> | undefined;
 
+  const readChatProcedure: import('../../chat-procedure-context.js').ReadChatProcedure = (ref, now) =>
+    getWorkEntityCrudDeps?.()?.store.noteProcedures.use(ref, now) ?? null;
+  // D-342 §70 — one watch for the owner's model calls: the turns start them, the queue says who waits on them.
+  const modelCallWatch = createChatModelCallWatch();
   const executionOrchestrator = withChatSessionBusy(createChatOrchestrator({
     chatStore,
+    readChatProcedure,
+    modelCallWatch,
     ...(deps.resolveLinkedMailThreads ? { resolveLinkedMailThreads: deps.resolveLinkedMailThreads } : {}),
     ...(deps.mailboxIncarnation ? { mailboxIncarnation: deps.mailboxIncarnation } : {}),
     recipeTitle: (recipe_ref) => recipeToolTitle(recipeStore, recipe_ref),
@@ -1815,10 +1974,7 @@ export const composeChatOrchestrator = (
     },
     // ⚠ Resolved PER TURN, not captured. Under `follows_host` the answer is the
     // host clock, so a laptop that flew overnight anchors on where it woke up.
-    serverTimeZone: (): string => resolveServerTimeZone(
-      serverTimeZoneStore.read(),
-      Intl.DateTimeFormat().resolvedOptions().timeZone,
-    ),
+    serverTimeZone: ownerTimeZone,
     // D-259 §7.4.2 — read the singleton registry at TURN time. The source is
     // host-minted; deriving the same channel-session key used at registration
     // keeps a concurrent chat/messenger turn scoped to its own live work.
@@ -2024,6 +2180,18 @@ export const composeChatOrchestrator = (
           .some((message) => (message.attachments?.length ?? 0) > 0),
       // D-405 slice 3 — a feature the owner said "Not now" to (a thing's or a pack's is left out by the search).
       hidden: hintHidden,
+      // D-410 slice 4b — "Get Reply Desk", for a message about answering the owner's customers: on the owner's own
+      // turn only, by the guard D-404's steps and D-323's offers use.
+      ...(replyDeskOffers === undefined ? {} : {
+        replyDeskOffer: async () => {
+          try {
+            chatToolRegistryInputs.ownerCatalogGuard(ctx.execution_source);
+          } catch {
+            return null;
+          }
+          return (await replyDeskOffers([REPLY_DESK_PACK]))[0] ?? null;
+        },
+      }),
     }),
     // D-405 slice 6 — a feature the model's own search found none of the owner's in: the same gate and
     // fact as the words' (above), "Not now" left out.
@@ -2116,6 +2284,7 @@ export const composeChatOrchestrator = (
     // dispatch got above; see its definition for why that matters.
     connectionMcpPackCoverage,
     rawOpSource: chatToolRegistryInputs.rawOpSource,
+    tier1GrantFilter,
     // D-247 D9 — the Tier-2 reachability predicate, shared by `tools.search`
     // and the dispatch re-check.
     tier2GrantFilter: chatToolRegistryInputs.tier2GrantFilter,
@@ -2178,6 +2347,10 @@ export const composeChatOrchestrator = (
     readPendingApprovalRows: (sessionId) => planApprovalStoreShared.readPendingEvidenceRows(sessionId),
     readCancelledApprovalRows: (sessionId) => planApprovalStoreShared.readCancelledEvidenceRows(sessionId),
     readCompletedHeldActionRows: (sessionId) => planApprovalStoreShared.readCompletedHeldEvidenceRows(sessionId),
+    // 2026-12-11 (D-343 §10.47) — the turn whose request a continuation's chain began with, for its records.
+    requestRootTurnOf: (turn_id) => heldResultTurnStore.rootTurnOf?.(turn_id),
+    // 2026-12-06 (D-343 §10.42) — what came of the writes a turn held, said beside the message it acted on.
+    readTurnPlans: (sessionId, turnId) => planApprovalStoreShared.listForTurn(sessionId, turnId),
     // D-329 — a Tier-1 write is held as a write raw op is: its checkpoint, the receipt, and
     // the ask every approval channel shows, under the run id its proposal was stored with.
     holdTier1Write: createHoldTier1Write(getExecuteDeps),
@@ -2207,6 +2380,38 @@ export const composeChatOrchestrator = (
     // N.15) the kind grant the owner's own chat's ask offers ("Allow in this chat").
     holdAlwaysAllow: (source, tool, args) => scheduledPromptHoldAlwaysAllow(getExecuteDeps() ?? {}, source, tool, args)
       ?? tier1KindGrantHoldAnswer(getExecuteDeps()?.sessionGrantResolver, source, tool, args),
+    // D-410 slice 1a — Pause AI, for the cell decision on a Tier-1 write inside an AI automation.
+    aiAutomationPaused: (automation_id) => getExecuteDeps()?.aiAutomationPaused?.(automation_id),
+    // D-410 slice 10, part 4 — and its Auto, read live from its dish as the pause is.
+    aiAutomationAutoOn: (automation_id) => getExecuteDeps()?.aiAutomationAutoOn?.(automation_id),
+    // D-410 slice 4a — a case the owner holds only looks and drafts (ruling 15), read live from the service.
+    aiAutomationCaseHeld: (case_id) => deps.getAiAutomation?.()?.caseHeld(case_id),
+    // D-410 slice 4a — each Tier-1 write a case's turn asks for, into its automation's log.
+    aiAutomationActionLog: (entry) => {
+      void deps.getAiAutomation?.()?.logAction(entry)
+        .catch((error: unknown) => console.warn('[ai-automation] an action was not logged', error));
+    },
+    // D-410 slice 4a — a case's call, filled in from the case before the gate (a reply's recipient and its email).
+    aiAutomationPrepareCall: async (input) => deps.getAiAutomation?.()?.prepareCall({
+      ...input,
+      // D-410 part 5c, step 3b — a booking's time is read against its case's free times before anything is asked.
+      freeTimesOf: (day) => runCaseFreeTimes(caseFreeTimesDeps(), { day }, {
+        channel: 'internal_function_call', execution_source: input.source,
+      }),
+    }),
+    // D-410 slice 7 — what the automation has learned of a call its case's turn makes (ruling 24), read live.
+    aiAutomationLearning: (input) => deps.getAiAutomation?.()?.learningFor(input),
+    // D-410 slice 10 — whether the automation is past one of its limits, read as its call would go (§4, §5).
+    aiAutomationPastLimit: (input) => deps.getAiAutomation?.()?.pastLimit(input),
+    // D-410 slice 10 — and keep what waits past them for the automation's batch, one ask an hour.
+    aiAutomationKeepPastLimit: (automation_id, call) => deps.getAiAutomation?.()?.keepPastLimit(automation_id, call) ?? false,
+    // D-410 slice 10 — and keep a call its Notify first cell lets go at its time as the automation's item (§4.1).
+    aiAutomationKeepNotifyFirst: (decision, call) => deps.getAiAutomation?.()?.keepForItsTime(decision, call) ?? false,
+    // D-410 slice 10, step 2d — and one timed for "Your day" or Close the day only while that message reaches the owner
+    // beyond the app.
+    aiAutomationMessageOn: async (timing) => await deps.getAiAutomation?.()?.messageOn(timing) ?? false,
+    // D-410 slice 4b — an automation's name, for its asks ("Your AI automation “Front desk” wants to …").
+    aiAutomationName: (automation_id) => deps.getAiAutomation?.()?.automationNameOf(automation_id),
     // D-341 slice B3 — and, for a scheduled prompt, the prompt's own standing pre-approval.
     useTriggerPreapproval: (source, tool, args) => {
       const executeDeps = getExecuteDeps();
@@ -2264,8 +2469,18 @@ export const composeChatOrchestrator = (
     resolver: fieldPrivacyResolver,
     getContactKnownValueIndex: contactKnownValueIndex,
   });
+  // D-410 slice 4a — on a copy of the live session ledger, read and never written (`createSessionPrivateAiCall`; the
+  // drafting note below says why never the live one).
+  const privateAiCallForSession = createSessionPrivateAiCall({
+    execute: executeChatAiCall,
+    resolver: fieldPrivacyResolver,
+    getContactKnownValueIndex: contactKnownValueIndex,
+    sessionLedgers: sessionLedgerStore,
+  });
 
   const messengerBridge = createChatMessengerBridge({
+    // D-342 §72 — "typing…" in a messenger conversation while the turn after an approval answers there.
+    startTyping: startMessengerTyping,
     db, store: chatStore, getKey: chatKeyProvider, broadcast,
     // D-188 — no reply leaves for a messenger while the owner's pause holds.
     ...(deps.isServerPaused !== undefined ? { isPaused: deps.isServerPaused } : {}),
@@ -2273,7 +2488,8 @@ export const composeChatOrchestrator = (
     ...(deps.mailboxTakesDrafts !== undefined ? { mailboxTakesDrafts: deps.mailboxTakesDrafts } : {}),
   });
   // D-188 — no chat turn starts while the owner's pause holds (a lockdown); it waits for Resume.
-  const orchestrator = withQueuedChatTurns(executionOrchestrator, { db, store: chatStore, getKey: chatKeyProvider, broadcast, messengerBridge,
+  const orchestrator = withQueuedChatTurns(executionOrchestrator, { db, store: chatStore, getKey: chatKeyProvider, broadcast, messengerBridge, readChatProcedure,
+    modelCallWatch,
     ...(deps.isServerPaused !== undefined ? { isPaused: deps.isServerPaused } : {}) });
   // D-338 — after the bridge, which owns the bindings a notice is matched against.
   const chatNotices = createChatNotices({
@@ -2311,6 +2527,12 @@ export const composeChatOrchestrator = (
   const runCarryOnStore = createRunCarryOnStore(db);
   const chatDeps: ChatRpcDeps = {
     store: chatStore,
+    // D-410 slice 4b — the Chats that are AI automation cases, from the automation the listeners bind: until it is,
+    // and on a server with none, no Chat is a case.
+    aiCases: {
+      of: (ids) => deps.getAiAutomation?.()?.chatCases(ids) ?? new Map(),
+      automations: () => deps.getAiAutomation?.()?.caseAutomations() ?? [],
+    },
     // D-405 slice 3 — "Not now" on a hint under an answer.
     hints: chatHintStore,
     // D-405 slice 4 — the Set up page: mail, a calendar, files, connected or not.
@@ -2956,8 +3178,9 @@ export const composeChatOrchestrator = (
       // an inbound token; every tool still defaults deny per-token, and a door
       // reaches a recipe only once the owner ticks it. Showing a choice is not
       // making it.
-      // Tier 3, chat's `recipe.stop` and the owner's `recipe.stop_allowing` stay off the door
-      // (`isMcpWireRegistryTool`): the wire lists none of them, so a grant for one would save a no-op.
+      // Tier 3 and the registry tools the wire hides (chat's `recipe.stop`, the owner's `recipe.stop_allowing` and
+      // `recipe.schedule`) stay off the door (`isMcpWireRegistryTool`): the wire lists none of them, so a grant for
+      // one would save a no-op.
       const registryEntries = [
         ...internalRegistry.list().filter((entry) => entry.tier !== 2 && isMcpWireRegistryTool(entry)),
         ...buildTier2Catalog(
@@ -3011,6 +3234,11 @@ export const composeChatOrchestrator = (
     ? createHeldResultContinuations({
         queue: orchestrator.turnQueue,
         runTurn: (input) => executionOrchestrator.runTurn(input),
+        // D-410 slice 3 — an AI automation's case goes on with the model its dish chose (§15.1).
+        aiAutomationModelPref: (source) => {
+          const model = deps.getAiAutomation?.()?.modelOf(source);
+          return model === undefined ? undefined : aiAutomationModelPref(model);
+        },
         turns: heldResultTurnStore,
         // D-337 §7.9 — a continuation the server stopped in after it began acting is not run again:
         // a messenger or email chat is told what became of each call, once.
@@ -3018,6 +3246,8 @@ export const composeChatOrchestrator = (
           run_id: `interrupted:${note.turn_id}`, session_id: note.session_id, turn_id: note.turn_id,
           tool_name: HELD_RESULT_QUEUE_FAMILY, called_at: 0,
         }, note.content, note.source),
+        // D-342 §72 — the bot types in the conversation's messenger while the continuation answers there.
+        typing: (session_id) => messengerBridge.typing(session_id),
         // The email door sends a continuation's answer as soon as its turn ends, as after its own.
         afterTurn: (ended) => {
           for (const listener of heldResultTurnListeners) {
@@ -3060,7 +3290,17 @@ export const composeChatOrchestrator = (
   });
   const settleRun = settleChatRun(createHeldChatWrites({
     plans: planApprovalStoreShared, chatStore, broadcast, signature: selfSignature,
+    // 2026-12-06 — a declined write's times in the note, on the owner's clock.
+    timeZone: ownerTimeZone,
     ...(continueUnlessAnswered !== undefined ? { continueConversation: continueUnlessAnswered } : {}),
+    // D-410 slice 4a — what became of an AI automation's ask: its log, and its case's move on a no.
+    observeSettlement: (settled) => {
+      void deps.getAiAutomation?.()?.holdSettled({
+        hold_run_id: settled.run_id, outcome: settled.outcome, args_hash: settled.plan.args_hash,
+        // D-410 slice 10 — it went because nobody stopped it: logged as `went`, never as approved.
+        ...(settled.unstopped === true ? { unstopped: true as const } : {}),
+      }).catch((error: unknown) => console.warn('[ai-automation] a held write\'s outcome was not logged', error));
+    },
   }), chatRunSettledSink, watchedRunSettlement);
   const runSettledListeners = new Set<(settled: PreflightRunSettled) => void>();
   const ownerDocumentSearch = createOwnerDocumentSearch({
@@ -3121,5 +3361,6 @@ export const composeChatOrchestrator = (
     executionCaseSourcePruner: executionCases.compiler,
     forwardedSenderIndex,
     privateAiCall,
+    privateAiCallForSession,
   };
 };

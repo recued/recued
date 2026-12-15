@@ -31,6 +31,7 @@ import { renderVisitorReceiptBlock } from './visitor-receipt.js';
 
 export interface DropLinkRenderInput {
   readonly display_name: string;
+  readonly document_request?: boolean;
   readonly instructions?: string;
   /** Visitor-side field requirements per § A.5.4 line 783-787. */
   readonly visitor_name_requirement: DropLinkVisitorFieldRequirement;
@@ -144,14 +145,42 @@ const formatBytes = (n: number): string => {
 const renderFileField = (
   size_cap_bytes: number,
   allowed_mime_types: ReadonlyArray<DropLinkAllowedMimeType>,
+  id = 'rcp-blob',
+  label = 'File',
+  details = 'rcp-file-requirements',
 ): string => {
   const accept = allowed_mime_types.map((m) => htmlEscape(m)).join(',');
   return `<div class="rcp-field rcp-drop-file">
-<label for="rcp-blob">File <span class="rcp-required">*</span></label>
-<input id="rcp-blob" name="blob" type="file" accept="${accept}" aria-describedby="rcp-file-requirements" required>
-<p class="rcp-meta" id="rcp-file-requirements">Up to ${htmlEscape(formatBytes(size_cap_bytes))}. Accepted types: ${htmlEscape(allowed_mime_types.join(', '))}.</p>
+<label for="${htmlEscape(id)}">${htmlEscape(label)} <span class="rcp-required">*</span></label>
+<input id="${htmlEscape(id)}" name="blob" type="file" accept="${accept}" aria-describedby="${htmlEscape(details)}" required>
+<p class="rcp-meta" id="${htmlEscape(details)}">Up to ${htmlEscape(formatBytes(size_cap_bytes))}. Accepted types: ${htmlEscape(allowed_mime_types.join(', '))}.</p>
 </div>`;
 };
+
+export const renderDocumentChecklistHtml = (input: {
+  display_name?: string;
+  items: Array<{
+    label: string;
+    status: string;
+    upload?: { action: string; nonce: string };
+  }>;
+  size_cap_bytes: number;
+  allowed_mime_types: ReadonlyArray<DropLinkAllowedMimeType>;
+}): string => `${renderHead(input.display_name ?? 'Document checklist', RECEPTION_PAGE_STYLE_SRC)}
+<body><main class="rcp-shell"><div class="rcp-card">
+<h1 class="rcp-name">${htmlEscape(input.display_name ?? 'Document checklist')}</h1>
+${input.items.map(({ label, status, upload }, index) => `
+<section class="rcp-reschedule-current" aria-labelledby="checklist-item-${index}">
+<h2 id="checklist-item-${index}">${htmlEscape(label)}</h2>
+<p>${htmlEscape(status)}</p>
+${upload ? `<form class="rcp-form" method="POST" enctype="multipart/form-data" action="${htmlEscape(upload.action)}">
+<input type="hidden" name="form_nonce" value="${htmlEscape(upload.nonce)}">
+${renderFileField(input.size_cap_bytes, input.allowed_mime_types, `checklist-file-${index}`, `File for ${label}`, `checklist-requirements-${index}`)}
+<button type="submit" class="rcp-button rcp-button-primary">Upload</button>
+</form>` : ''}
+</section>`).join('')}
+${renderFooter()}
+</div></main></body></html>`;
 
 // ────────────────────────────────────────────────────────────────
 // Main render
@@ -179,7 +208,7 @@ export const renderDropLinkHtml = (input: DropLinkRenderInput): string => {
     input.instructions && input.instructions.length > 0
       ? `<p class="rcp-tagline">${htmlEscape(input.instructions)}</p>`
       : '';
-  const visitorFields = [
+  const visitorFields = input.document_request ? '' : [
     renderVisitorNameField(input.visitor_name_requirement),
     renderVisitorEmailField(input.visitor_email_requirement),
     renderVisitorDescriptionField(input.visitor_description_requirement),
@@ -193,13 +222,14 @@ export const renderDropLinkHtml = (input: DropLinkRenderInput): string => {
   const uploaderScriptBlock = us
     ? `<script nonce="${htmlEscape(us.nonce)}" integrity="${htmlEscape(us.integrity)}" src="${htmlEscape(us.src)}"></script>`
     : '';
-  return `${renderHead(`Send a file to ${input.display_name}`, RECEPTION_PAGE_STYLE_SRC)}
+  const heading = input.document_request ? `Upload ${input.display_name}` : `Send a file to ${input.display_name}`;
+  return `${renderHead(heading, RECEPTION_PAGE_STYLE_SRC)}
 <body>
 <div class="rcp-shell${visitorDetails ? ' rcp-drop-shell' : ''}">
 <div class="rcp-card">
 <div class="rcp-header">
 <div>
-<h1 class="rcp-name">Send a file to ${htmlEscape(input.display_name)}</h1>
+<h1 class="rcp-name">${htmlEscape(heading)}</h1>
 ${instructionsBlock}
 </div>
 </div>
@@ -260,6 +290,7 @@ ${renderFooter()}
 export const renderDropLinkErrorHtml = (input: {
   display_name: string;
   message: string;
+  return_href?: string;
 }): string => {
   return `${renderHead(`Couldn’t upload — ${input.display_name}`)}
 <body>
@@ -271,6 +302,7 @@ export const renderDropLinkErrorHtml = (input: {
 <p class="rcp-tagline">${htmlEscape(input.message)}</p>
 </div>
 </div>
+${input.return_href ? `<p><a href="${htmlEscape(input.return_href)}">Back to checklist</a></p>` : ''}
 ${renderFooter()}
 </div>
 </div>

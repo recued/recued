@@ -72,6 +72,8 @@ test('Saved view updates replace Overdue with Next seven days at the same task b
   await page.clock.setFixedTime(new Date('2026-09-07T14:00:00-07:00'));
   await boot(page, { tab: 'task', query: 'Task', source_id: null, booking_lifecycle: 'all',
     task_filters: { completion: 'open', due: 'overdue', sort: 'due_asc' } });
+  const filters = page.getByRole('button', { name: 'Task filters', exact: true });
+  await filters.click();
   const due = page.getByLabel('Due date', { exact: true });
   await expect(due).toHaveValue('overdue');
   await due.selectOption('next_7_days');
@@ -79,6 +81,9 @@ test('Saved view updates replace Overdue with Next seven days at the same task b
   await tools(page).getByRole('button', { name: 'Update view', exact: true }).click();
   await expect(tools(page).locator('[data-view-notice]')).toContainText('Updated');
   await page.reload();
+  await expect(filters).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('.work-entity-task-active-filters')).toContainText('Open tasks · Next seven days · Sorted by due date');
+  await filters.click();
   await expect(due).toHaveValue('next_7_days');
   await expect(page.getByLabel('Task status', { exact: true })).toHaveValue('open');
   await expect(page.getByLabel('Sort tasks', { exact: true })).toHaveValue('due_asc');

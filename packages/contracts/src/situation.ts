@@ -83,10 +83,69 @@ export interface SituationGoalDetails {
   looks_reached?: true;
 }
 /** D-343 slice 5 (§5) — the days of the last week, on the owner's clock, that they recorded doing or
- *  skipping a pursuit in Close the day, newest first, each as its weekday and date ("Thu
- *  2026-11-05"). A day listed in neither is one they did not record: unknown, never a day they
- *  missed (§3.5). Absent when they recorded none. */
-export interface SituationRecordedDays { done: string[]; skipped: string[] }
+ *  skipping a pursuit in Close the day, newest first, each as its weekday and date, then what they
+ *  recorded in their own words ("Thu 2026-11-05: Ran 5 km"; amended 2026-11-30: the date alone let a
+ *  model take the pursuit's Where I am for what was done). A day listed in neither is one they did not
+ *  record: unknown, never a day they missed (§3.5). Absent when they recorded none. */
+export interface SituationRecordedDays {
+  done: string[];
+  skipped: string[];
+  /** 2026-12-06 (D-342 §36) — what the owner said no to in the last year, newest first, each "Wed 2026-12-09: Study a case
+   *  (I hated it, too dry)": their words and, in brackets, their reason when they gave one. Absent when none. */
+  said_no?: string[];
+  /** 2026-12-06 (D-342 §36) — the step a morning last gave the pursuit, in the line that gave it, when nothing was recorded
+   *  or finished for it from that day. Absent when none. */
+  no_answer?: string[];
+}
+/** 2026-11-30 — a pursuit's first progress on file (`on`, YYYY-MM-DD on the owner's clock), beside its progress now
+ *  in `details`, so a model reads how far the owner has come and how fast ("100 lessons since 2024-12-01"). Absent
+ *  when the progress on file is the only one. */
+export interface SituationProgressSince { value: number; unit: string; on: string }
+/** 2026-12-07 (D-342 §42; the owner: "a two hour out of 30 hour piano practice with 10 more days to Xmas, it is logical
+ *  to push more right?") — where a pursuit offered a step this morning stands against a number to reach by a day:
+ *  worked out when read from its target (a number that adds up, in its progress's unit), its target date and the owner's
+ *  own progress numbers, never stored. Only for a pursuit with all three, its progress below the target and its date
+ *  still to come. `not_current` gives no numbers: the progress on file is older than the owner's last sessions. */
+export interface SituationPursuitPace {
+  /** What the target counts, the target date (YYYY-MM-DD) and the days left to it on the owner's clock (1 at least). */
+  unit: string; by: string; days_left: number;
+  /** `on_track`: the pace so far meets what the days left need; `behind`: what they need is at most twice it;
+   *  `far_behind`: more than twice it, none so far included; `unknown`: no pace so far to judge from; `not_current`:
+   *  the progress on file is too old to judge from. 2026-12-11 (D-342 §56 decision 4) — on a pursuit's page, `unknown`
+   *  is also a best's, which no state judges; the morning reads none. */
+  state: SituationPursuitPaceState;
+  /** The target less the progress now; what that needs over the days left, a day when two weeks or fewer are left,
+   *  else a week. Absent when `not_current`. */
+  to_go?: number;
+  needed?: { value: number; per: 'day' | 'week' };
+  /** The pace the owner's progress numbers show (per `needed`'s `per`), counted from the day (`since`) of the latest
+   *  number on or before four weeks ago, else the first on file. Absent when there is none to count from. */
+  so_far?: { value: number; per: 'day' | 'week'; since: string };
+  /** On a `far_behind` pursuit, the host offers a smaller goal or a later date this morning: once for each target and
+   *  date (2026-12-11, D-342 §55: was again each week), so the owner's answer stands until they change one. */
+  offer_smaller?: true;
+  /** 2026-12-11 (D-342 §56 slice 4, decision 4) — a best's: how far its best is from its target (`to_go`) and the days
+   *  left, no more (`unknown`, no `needed`, no `so_far`, never an offer): a 100 m time moves by hundredths over months. */
+  best?: true;
+}
+export type SituationPursuitPaceState = 'on_track' | 'behind' | 'far_behind' | 'unknown' | 'not_current';
+/** 2026-11-30 (the owner, of a step offered with no word of when it was last done: "or should there be a spanish (last
+ *  lesson 1d ago)?") — the pursuit the host offers a step this morning (`pursuit-steps.ts`), and why it is due: the How
+ *  often the owner chose, and the day they last did it (a session recorded done, or a progress entered) on their clock
+ *  ("Sat 2026-11-28") with how many days ago that was. Neither for one never done. 2026-12-05 (the owner: "go ahead add
+ *  and after item 5") — a morning offers up to two (`STEPS_A_MORNING`). They carried an `order` (which was left longer:
+ *  the one to give when the day had room for only one) until 2026-12-12 (D-342 §57): which of them fits the day, or
+ *  none, is the model's to choose, and with an order it gave the one marked 1 whatever the day. */
+export interface SituationStepDue { how_often: 'daily' | 'weekly' | 'monthly'; last_done?: string; days_since?: number }
+/** 2026-12-02 (the year time-lapse: the piano given the same exam idea at four reviews a season apart) — the pursuit the
+ *  host offers for a milestone review this morning, with the idea its last review gave (`last_idea`, "Look into a Grade 2
+ *  piano exam") and the day (`last_on`, on the owner's clock), so a different one is given. `true` when it has none. */
+export interface SituationMilestoneReview {
+  last_idea?: string; last_on?: string;
+  /** 2026-12-06 (D-342 §40) — the milestones on its path already reached, each "Join the debate team (2026-09-01)", the
+   *  latest first, so the next idea follows from them. */
+  reached?: string[];
+}
 export interface SituationQuery {
   time: number | SituationWindow;
   place?: SituationPlace;
@@ -98,8 +157,13 @@ export interface SituationQuery {
   /** Last-time is available only to the opted-in digest caller. */
   include_last_time?: boolean;
   /** D-342 §5 — host-only: the read lists the owner's active pursuits beside the window, each a
-   *  `pursuit` item with the reason `pursuing`. Only the Agenda suggestions' own run sets it. */
+   *  `pursuit` item with the reason `pursuing`. Only the Agenda suggestions' own run sets it.
+   *  2026-12-12 (D-342 §68) — on a morning that offers one of them a step or a milestone idea; on one that offers
+   *  none anything, it lists none (listed then, an unmarked one drew a step). */
   include_pursuits?: boolean;
+  /** 2026-11-30 — host-only, with `include_pursuits`: the run names private items (its stream's Include private
+   *  items), so a private pursuit may be offered a step or a milestone too. */
+  pursuits_name_private?: boolean;
   limit_clusters?: number;
   limit_items?: number;
 }
@@ -141,6 +205,22 @@ export interface SituationFact {
   /** D-343 slice 5 (§5) — a pursuit's closing records over the last week, for the read that lists
    *  pursuits (`include_pursuits`). Read-time context, like `details`. */
   recorded?: SituationRecordedDays;
+  /** 2026-11-30 — for the read that lists pursuits: its first progress on file, and whether the host offers it for a
+   *  milestone review this morning (at most one pursuit a week, `pursuit-milestones.ts`). Read-time context. */
+  progress_since?: SituationProgressSince;
+  review_milestone?: true | SituationMilestoneReview;
+  /** 2026-11-30 — the host offers this pursuit a step this morning: its How often after the later of its last session
+   *  and its last offer, one a run (`pursuit-steps.ts`), and why it is due. Read-time context. */
+  suggest_step?: SituationStepDue;
+  /** 2026-12-07 (D-342 §42) — on a pursuit offered a step: where it stands against a number to reach by a day
+   *  (`pursuit-pace.ts`). Read-time context. */
+  pace?: SituationPursuitPace;
+  /** 2026-12-05 — for the read that lists pursuits: the bigger pursuits this one is part of (`belongs_to`), by name, the
+   *  nearest first, as far as the run may name them, so a step on it can say which one it serves. Read-time context. */
+  part_of?: readonly string[];
+  /** 2026-12-06 (D-342 §39) — on a milestone (`pursuitIsMilestone`): its date and the days left to it on the owner's clock
+   *  (negative once past), so a step toward it can say how near it is. Read-time context. */
+  milestone?: { on: string; days_left: number };
   /** Native request for this rule's graph; identity only, no relationship read. */
   context?: AssetFactContextRequest;
 }
@@ -178,6 +258,17 @@ export interface SituationItem {
   details?: SituationAssetDetails;
   /** Read-time context: the days of the last week the owner recorded a pursuit (D-343 slice 5). */
   recorded?: SituationRecordedDays;
+  /** Read-time context (2026-11-30): a pursuit's first progress on file, and the host's offers of a milestone review
+   *  and of a step this morning. */
+  progress_since?: SituationProgressSince;
+  review_milestone?: true | SituationMilestoneReview;
+  suggest_step?: SituationStepDue;
+  /** Read-time context (2026-12-07, D-342 §42): a pursuit offered a step, against a number to reach by a day. */
+  pace?: SituationPursuitPace;
+  /** Read-time context (2026-12-05): the bigger pursuits a pursuit is part of, the nearest first. */
+  part_of?: readonly string[];
+  /** Read-time context (2026-12-06, D-342 §39): a milestone's date and the days left to it. */
+  milestone?: { on: string; days_left: number };
   /** Read-time native request, copied to situation.query to inspect this rule. */
   context?: AssetFactContextRequest;
   /** Where a trip goes and its days of entry and exit, as its booking or the owner
@@ -208,7 +299,7 @@ export interface SituationResult {
 /** The public tool and recipe input. Surface, owner, spheres and recall opt-in
  * are supplied by the host and cannot be requested through this shape. Parsed, its `time`
  * is instants: a day the caller named is resolved to its whole span (`parseSituationQueryInput`). */
-export type SituationQueryInput = Omit<SituationQuery, 'surface' | 'include_last_time' | 'include_pursuits'>;
+export type SituationQueryInput = Omit<SituationQuery, 'surface' | 'include_last_time' | 'include_pursuits' | 'pursuits_name_private'>;
 /** D-338 — a whole day, `YYYY-MM-DD`, read on the owner's clock.
  *  ⛔ Not under `from` / `to`: the chat's argument check reads a field named `from` or `to` as an
  *  identifier the model must have read (`tool-argument-grounding.ts`, for mail's addresses), and
@@ -388,6 +479,11 @@ export interface SituationStreamSettings {
   /** D-338 slice 3 — after it goes, the AI looks its Agenda over and sends suggestions, as a
    *  scheduled prompt the stream keeps in step. Only with the Agenda. */
   suggestions: boolean;
+  /** 2026-12-05 (the owner: "add the notes box and read-only view to the list", then "go ahead with item 7") — the
+   *  owner's own notes for this stream's AI suggestions, at most `SITUATION_SUGGESTIONS_NOTES_MAX` characters: added
+   *  after the request's rules, which hold where the two differ (what stays private, which pursuits get a step). A
+   *  server before it names none and drops it from a save, so a client offers the box only to a server that named it. */
+  suggestions_notes?: string;
   /** Daily only: what is due that day, on a day it lists no Agenda ("Due today", §3.2). */
   due_today: boolean;
   /** D-340 slice 5 (§3.4) — every part names a private item (an asset the owner marked sensitive,
@@ -417,16 +513,28 @@ export interface SituationStreamStatus {
   time_zone?: string;
   /** The conversation its AI suggestions run in, once they have one. */
   suggestions_session_id?: string;
+  /** 2026-12-05 — the request its AI suggestions run with, as it stands, the owner's notes in it: for the owner to read,
+   *  never to edit, since the stream's settings write it. A server before it sends none. */
+  suggestions_prompt?: string;
 }
-export interface SituationStreamsStatus { daily: SituationStreamStatus; weekly: SituationStreamStatus }
+/** 2026-12-05 — the most characters a stream's notes for its AI suggestions hold (`suggestions_notes`). */
+export const SITUATION_SUGGESTIONS_NOTES_MAX = 500;
+export interface SituationStreamsStatus { daily: SituationStreamStatus; weekly: SituationStreamStatus;
+  /** D-410 slice 10 (§8, §11 Q3, §17.1) — where the digest of what the AI automations did goes: in "Your day", in "Your
+   *  week" (each, while its stream is off, in a message of its own at that stream's time) or nowhere. Named only while
+   *  the server has an AI automation, so a client offers the choice only then; a server before it names none. */
+  ai_automation_digest?: import('./ai-automation-settings.js').AiAutomationDigestChoice;
+}
 /** D-340 §3.7 (ruling 10) — the next message of a stream, as it would go now: its title, how many
  *  lines each part holds, and its text on request. Nothing is sent or marked by it, and no model is
  *  asked: Coming up's groups read without their summaries. */
 export interface SituationStreamPreview {
   title: string;
   /** `reminders` (D-340 slice 3) and `suggestions` (slice 4, 1 when they finished before it goes):
-   *  absent from a server before them. */
-  counts: { states: number; agenda: number; due_today: number; coming_up: number; reminders?: number; suggestions?: number };
+   *  absent from a server before them. D-410 slice 10: `waiting`, the calls listed under "Waiting to go", and
+   *  `automations`, the AI automations with a line in the digest; absent from a server before them. */
+  counts: { states: number; agenda: number; due_today: number; coming_up: number; reminders?: number; suggestions?: number;
+    waiting?: number; automations?: number };
   /** Empty when there is nothing to send now. */
   text: string;
   next_at?: number;

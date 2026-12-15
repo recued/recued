@@ -5,6 +5,7 @@
  *  up the whole composition — and it carries two authority decisions (which
  *  corpus, whose session) that must not rest on review alone. */
 
+import { heldCallColleagueOf } from './held-call-colleague.js';
 import { isExecutionSource, type ExecutionSource, type RecuedServerSignature } from '@recued/contracts';
 import type { PreflightRunSettled } from './preflight-resumer.js';
 import { isNonTerminalToolResult } from './chat-tool-call-context.js';
@@ -112,6 +113,7 @@ export const createChatRunSettledSink = (
     const expired = !succeeded && !denied && plan.result !== null && typeof plan.result === 'object'
       && (plan.result as { expired?: unknown }).expired === true;
     const state = settled.state ?? (succeeded ? 'succeeded' as const : 'failed' as const);
+    const colleague = heldCallColleagueOf(plan.result);
     await store.appendMessage({
       id: `settle:${plan.pair_id}`, session_id: plan.session_id, role: 'tool',
       content: renderToolRow(plan.tool_name, undefined, plan.result),
@@ -125,7 +127,9 @@ export const createChatRunSettledSink = (
       ...(callIds.length > 0 ? { source_lifecycle: 'failed' as const } : {}),
       tool_call_settlements: callIds.map(message_id => ({ message_id, state,
         ...(denied && state === 'failed' ? { denied: true as const } : {}),
-        ...(expired && state === 'failed' ? { expired: true as const } : {}) })),
+        ...(expired && state === 'failed' ? { expired: true as const } : {}),
+        // D-410 ruling 22 — the colleague it waited for, and how their wait ended.
+        ...(colleague !== undefined ? { colleague: { name: colleague.name, answer: colleague.answer } } : {}) })),
     });
     for (const message_id of callIds) {
       broadcast.emit({ kind: 'chat.session_changed', session_id: plan.session_id,
@@ -162,6 +166,8 @@ export const createChatRunSettledSink = (
         outcome,
         ...(outcome === 'ran' || outcome === 'failed' ? { result: plan.result } : {}),
         ...(title !== undefined ? { title } : {}),
+        // D-410 ruling 22 — a colleague's answer ended its wait: the conversation says whose.
+        ...(colleague !== undefined ? { colleague } : {}),
         called_at: recorded?.started_at ?? plan.ts,
         settled_at: plan.ts,
       }).catch(() => false);

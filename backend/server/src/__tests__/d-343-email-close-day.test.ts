@@ -143,6 +143,14 @@ describe('a reply to the day\'s email closes it', () => {
       reply_to_message_id: expect.stringMatching(/^notice:/u), picker_state: { current: 'self' } })]);
   });
 
+  it('reads the owner\'s lines from the reply\'s text even when it has HTML: its recovery reads that text again', async () => {
+    // Answers to an ask read the HTML first (2026-12-05); a closing reply does not, since its handoff is pinned to a
+    // hash of this text and the stored email keeps the text alone.
+    const h = harness();
+    await h.deliver(reply({ body_html: '<div>Something else entirely.</div>' }));
+    expect(h.turns).toEqual([expect.objectContaining({ message: 'Did the call with Ana, skipped Spanish.' })]);
+  });
+
   it('opens each email once, however often it is seen', async () => {
     const h = harness();
     await h.deliver(reply());

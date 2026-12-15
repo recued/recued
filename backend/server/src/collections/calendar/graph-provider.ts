@@ -54,6 +54,7 @@ import {
 import { inviteUidFromExchangeId } from './exchange-invite-uid.js';
 import { calendarSyncFailureOf, listedWindow } from './provider.js';
 import type {
+  CalendarBookingAvailability,
   CalendarProvider,
   CalendarProviderHealth,
   CalendarSyncCallback,
@@ -187,6 +188,7 @@ export interface GraphCalEvent {
   isOnlineMeeting?: boolean;
   locations?: Array<{ displayName?: string }>;
   '@odata.etag'?: string;
+  allowNewTimeProposals?: boolean;
   isOrganizer?: boolean;
   responseStatus?: GraphCalAttendee['status'];
   id: string;
@@ -376,6 +378,9 @@ export const canonicalizeGraphEvent = (
   const reminders = mapReminders(event);
 
   const recurrenceRule = graphRecurrenceRule(event.recurrence);
+  // Outlook's free/busy view also treats "Working elsewhere" as available.
+  const availability = event.showAs === 'free' || event.showAs === 'workingElsewhere' ? 'free'
+    : event.showAs && event.showAs !== 'unknown' ? 'busy' : undefined;
 
   const canonical: CanonicalEvent = {
     source_id: event.id,
@@ -394,6 +399,7 @@ export const canonicalizeGraphEvent = (
     ...(organizer ? { organizer } : {}),
     ...(attendees && attendees.length > 0 ? { attendees } : {}),
     status: mapStatus(event),
+    ...(availability ? { availability } : {}),
     ...(event.sensitivity === 'private' || event.sensitivity === 'confidential' ? { marked_private: true as const } : {}),
     ...(recurrenceRule ? { recurrence_rule: recurrenceRule } : {}),
     ...(event.seriesMasterId
@@ -485,6 +491,13 @@ export const createGraphCalProvider = (
   let pendingQueueSize = 0;
   let accessToken = '';
   let pollStop: ProviderPollStop | null = null;
+  type Window = { start: number; end: number };
+  const bookingBaselines = new Map<string, Window>();
+  let bookingScanAttempted = false;
+  let bookingAvailability: CalendarBookingAvailability[] = [];
+  const forgetBookingCoverage = () => {
+    bookingAvailability = bookingAvailability.map(({ calendar_id, name }) => ({ calendar_id, name }));
+  };
   /** Aborted by `close()`, armed again by `connect()`: the first scan and the
    *  poll `startSync` runs at once go by it, and each scheduled poll by its
    *  loop's own signal. A scan or poll captures the signal when it begins, so
@@ -515,12 +528,14 @@ export const createGraphCalProvider = (
    *  but through a restart's scan, and none deleted was removed. Due again once
    *  half the forward horizon (at least a day) has passed, or when the window
    *  is not on record: a link seeded before this rule. */
-  const deltaWindowDue = async (calendarId: string, now: number): Promise<boolean> => {
+  const readDeltaWindow = async (calendarId: string): Promise<{ start?: string; end?: string; seeded_at?: unknown } | null> => {
     const raw = await opts.accountStore.get(deltaWindowKey(calendarId));
-    if (!raw) return true;
-    let seededAt: unknown;
-    try { seededAt = (JSON.parse(raw) as { seeded_at?: unknown }).seeded_at; }
-    catch { return true; }
+    if (!raw) return null;
+    try { return JSON.parse(raw) as { start?: string; end?: string; seeded_at?: unknown } | null; }
+    catch { return null; }
+  };
+  const deltaWindowDue = async (calendarId: string, now: number): Promise<boolean> => {
+    const seededAt = (await readDeltaWindow(calendarId))?.seeded_at;
     if (typeof seededAt !== 'number' || !Number.isFinite(seededAt)) return true;
     const reseedAfterMs = Math.max(86_400_000, (opts.config.expansion_future_days * 86_400_000) / 2);
     return now - seededAt >= reseedAfterMs;
@@ -690,7 +705,7 @@ export const createGraphCalProvider = (
     scanOpts: InitialScanOptions,
     calendars: GraphCalListEntry[],
     signal: AbortSignal,
-  ): Promise<void> => {
+  ): Promise<Window | null> => {
     seriesRules = new Map();
     const now = nowOf();
     const startDateTime = new Date(now - scanOpts.backfill_days * 86_400_000)
@@ -747,6 +762,7 @@ export const createGraphCalProvider = (
     if (!aborted && failures.length > 0) {
       throw new AggregateError(failures, 'Graph calendar initial scan was incomplete');
     }
+    return aborted ? null : { start: Date.parse(startDateTime), end: Date.parse(endDateTime) };
   };
 
   // ── incremental sync tick ───────────────────────────────────
@@ -863,6 +879,8 @@ export const createGraphCalProvider = (
       start: startDateTime,
       end: endDateTime,
     }));
+    throwIfStopped(signal);
+    if (recoveryCallback) bookingBaselines.set(calendar.id, { start: Date.parse(startDateTime), end: Date.parse(endDateTime) });
     return terminalDeltaLink;
   };
 
@@ -874,6 +892,9 @@ export const createGraphCalProvider = (
     let clean = true;
     seriesRules = new Map();
     const calendars = await selectedCalendars(signal);
+    throwIfStopped(signal);
+    bookingAvailability = calendars.map(cal => ({ calendar_id: cal.id, name: cal.name || cal.id }));
+    const verified = new Set<string>();
     const now = nowOf();
     const startDateTime = new Date(
       now - opts.config.expansion_past_days * 86_400_000,
@@ -894,11 +915,10 @@ export const createGraphCalProvider = (
         if (link) {
           url = link;
         } else {
-          // No cached link — seed from the current window without
-          // emitting (same as mail graph's seed behaviour).
-          const seeded = await seedDeltaLink(cal, startDateTime, endDateTime, signal);
+          // A calendar added since the backfill also needs its initial rows.
+          const seeded = await seedDeltaLink(cal, startDateTime, endDateTime, signal, bookingScanAttempted ? cb : undefined);
           if (!seeded) { clean = false; break; }
-          link = seeded;
+          if (bookingScanAttempted) verified.add(cal.id);
           break;
         }
 
@@ -939,6 +959,7 @@ export const createGraphCalProvider = (
                   throw new Error('replacement delta sync returned no watermark');
                 }
                 link = seeded;
+                verified.add(cal.id);
               } catch (recoveryErr) {
                 // A stop leaves the rejected link for the next poll to recover.
                 if (signal.aborted) throw recoveryErr;
@@ -982,17 +1003,19 @@ export const createGraphCalProvider = (
           throwIfStopped(signal);
           await opts.accountStore.set(deltaLinkKey(cal.id), terminalDeltaLink);
           link = terminalDeltaLink;
+          verified.add(cal.id);
         }
         // Moving the window: the old link has just reported every change up to
         // now, so a new one seeded over today's window takes over with no gap.
         // Its first walk is the window's current state, replayed as the 410
         // recovery does, which brings in the events past the old window's end.
         // A failed seed keeps the old link, and the next tick tries again.
-        if (!deliveryFailed && await deltaWindowDue(cal.id, now)) {
+        if (!deliveryFailed && ((bookingScanAttempted && !bookingBaselines.has(cal.id)) || await deltaWindowDue(cal.id, now))) {
           try {
             const seeded = await seedDeltaLink(cal, startDateTime, endDateTime, signal, cb);
             if (seeded === null) throw new Error('re-seeded delta sync returned no watermark');
             link = seeded;
+            verified.add(cal.id);
           } catch (err) {
             if (signal.aborted) throw err;
             markError(`graph delta window re-seed failed calendar=${cal.id}`, err);
@@ -1002,13 +1025,31 @@ export const createGraphCalProvider = (
         break;
       }
     }
-    if (clean) markSynced();
-    else reportOutcome({ ok: false, failure: 'transient', at: nowOf() });
+    if (!clean) {
+      reportOutcome({ ok: false, failure: 'transient', at: nowOf() });
+      return;
+    }
+    const stale_at = nowOf() + 2 * Math.max(1, opts.config.poll_seconds) * 1000;
+    const coverage = await Promise.all(bookingAvailability.map(async choice => {
+      const baseline = bookingBaselines.get(choice.calendar_id);
+      if (!baseline || !verified.has(choice.calendar_id)) return choice;
+      const delta = await readDeltaWindow(choice.calendar_id);
+      const from = typeof delta?.start === 'string' ? Date.parse(delta.start) : NaN;
+      const until = typeof delta?.end === 'string' ? Date.parse(delta.end) : NaN;
+      if (!Number.isFinite(from) || !Number.isFinite(until)) return choice;
+      const window = listedWindow(Math.max(baseline.start, from), Math.min(baseline.end, until));
+      return window.end > window.start ? { ...choice, synced: { ...window, stale_at } } : choice;
+    }));
+    throwIfStopped(signal);
+    bookingAvailability = coverage;
+    markSynced();
   };
 
   /** A poll tick that reports a thrown failure too: `auth` for a rejected
    *  credential, else `transient`. Rethrows, so it is logged as before. */
   const runReportedTick = async (cb: CalendarSyncCallback, signal: AbortSignal): Promise<void> => {
+    throwIfStopped(signal);
+    forgetBookingCoverage();
     try {
       await runSyncTick(cb, signal);
     } catch (err) {
@@ -1153,10 +1194,26 @@ export const createGraphCalProvider = (
   const fetchEvent = async (eventId: string, calendarId?: string): Promise<GraphCalEvent> =>
     graphGet<GraphCalEvent>(eventUrl(eventId, calendarId), 'events.get');
 
+  const allowsProposal = (event: GraphCalEvent): boolean =>
+    event.allowNewTimeProposals === true && event.type === 'singleInstance'
+    && event.isOrganizer === false && event.isAllDay !== true && event.isCancelled !== true;
+
+  const timeProposalCapability = async (event: GraphCalEvent, canRespond: boolean) => {
+    if (!canRespond || !allowsProposal(event) || !event['@odata.etag']) return {};
+    // A directory profile confirms a work or school account through the same
+    // live grant. The profile is also available when the broker holds the token.
+    try {
+      const { userType } = await graphGet<{ userType?: string }>(`${GRAPH_API_BASE}/me?$select=userType`, 'me.get');
+      if (userType === 'Member' || userType === 'Guest') return { time_proposal_supported: true as const };
+    } catch { /* Ordinary RSVP remains available when the profile cannot be verified. */ }
+    return {};
+  };
+
   return {
     kind: 'graph',
     slug: opts.slug,
     get accountEmail() { return accountEmail; },
+    bookingAvailability: () => bookingAvailability,
     async listWritableCalendars() {
       return (await selectedCalendars()).filter(cal => cal.canEdit === true)
         .map(cal => ({ calendar_id: cal.id, name: cal.name || cal.id,
@@ -1187,6 +1244,9 @@ export const createGraphCalProvider = (
 
     async initialScan(scanOpts) {
       const signal = lifecycle.signal;
+      forgetBookingCoverage();
+      bookingBaselines.clear();
+      bookingScanAttempted = true;
       const calendars = await selectedCalendars(signal);
       // Capture the delta boundary before walking the backfill. A message/event
       // created or deleted during a long initial list must remain visible to the
@@ -1208,7 +1268,9 @@ export const createGraphCalProvider = (
           }
         }
       }
-      await runInitialScan(scanOpts, calendars, signal);
+      const window = await runInitialScan(scanOpts, calendars, signal);
+      throwIfStopped(signal);
+      if (window) for (const calendar of calendars) bookingBaselines.set(calendar.id, window);
     },
 
     async startSync(cb) {
@@ -1233,6 +1295,9 @@ export const createGraphCalProvider = (
       // Close admission and abort the scan, delta walk or poll in flight; the
       // poll loop's stop then waits for its pass at most `STOP_GRACE_MS`.
       lifecycle.abort(new CollectionStoppedError('the graph calendar provider was closed'));
+      forgetBookingCoverage();
+      bookingBaselines.clear();
+      bookingScanAttempted = false;
       const stop = pollStop;
       pollStop = null;
       await stop?.();
@@ -1347,9 +1412,12 @@ export const createGraphCalProvider = (
         current.attendees?.length ? 'Outlook handles attendee updates.' : '',
         richNotes ? 'Edit rich notes and online-meeting details in Outlook; they are kept when saving other fields.' : '',
         multipleLocations ? 'Edit this event’s multiple locations in Outlook.' : ''].filter(Boolean);
+      const notificationSupported = Boolean(accountEmail) && calendar?.canEdit === true
+        && current.isOrganizer === false && current.responseStatus?.response !== 'organizer';
       return { payload: await payloadOf(current, calendar_id, calendar?.name), editable_fields,
         ...(reason ? { read_only_reason: reason } : {}), edit_notice: notices.join(' '),
-        notification_supported: Boolean(accountEmail) && calendar?.canEdit === true && current.isOrganizer === false && current.responseStatus?.response !== 'organizer' };
+        notification_supported: notificationSupported,
+        ...await timeProposalCapability(current, notificationSupported) };
     },
 
     async readInvitation(calendar_id, source_id) {
@@ -1357,9 +1425,29 @@ export const createGraphCalProvider = (
       const calendar = calendars.find(cal => cal.id === calendar_id);
       const account = calendars.find(cal => cal.isDefaultCalendar)?.owner?.address;
       const current = await fetchEvent(source_id, calendar_id);
+      const notificationSupported = Boolean(account?.includes('@')) && calendar?.canEdit === true
+        && current.isOrganizer === false && current.responseStatus?.response !== 'organizer';
       return { payload: await payloadOf(current, calendar_id),
-        notification_supported: Boolean(account?.includes('@')) && calendar?.canEdit === true
-          && current.isOrganizer === false && current.responseStatus?.response !== 'organizer' };
+        notification_supported: notificationSupported,
+        ...await timeProposalCapability(current, notificationSupported) };
+    },
+
+    async proposeEventTime(input) {
+      requireCalendarId(input.calendar_id, 'events.tentativelyAccept');
+      const current = await fetchEvent(input.source_id, input.calendar_id);
+      if (!input.expected_etag || current['@odata.etag'] !== input.expected_etag || !allowsProposal(current)) {
+        throw new CalendarAdapterError('version_conflict', 'The invitation changed before proposing a new time.');
+      }
+      const utc = (at: number) => ({ dateTime: new Date(at).toISOString().slice(0, -1), timeZone: 'UTC' });
+      await graphMutate<void>(
+        `${eventUrl(input.source_id, input.calendar_id)}/tentativelyAccept`,
+        'POST',
+        { sendResponse: true, ...(input.proposal.note ? { comment: input.proposal.note } : {}),
+          proposedNewTime: { start: utc(input.proposal.start_at), end: utc(input.proposal.end_at) } },
+        'events.tentativelyAccept',
+        false,
+        input.before_send,
+      );
     },
 
     async rsvpEvent(input: RsvpEventInput): Promise<ProviderRsvpResult> {

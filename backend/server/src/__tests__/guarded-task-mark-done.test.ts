@@ -15,6 +15,7 @@
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -33,9 +34,11 @@ import { createWorkEntityResolver } from '../work-entity-resolver.js';
 import { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
 import {
   guardTaskMarkDone,
+  handleWorkEntityGet,
   handleWorkEntityTaskMarkDone,
   withGuardedTaskMarkDone,
 } from '../work-entity-crud-handler.js';
+import { createTaskCompletionEvidence } from '../work-entity-task-completion.js';
 
 const NOW = 1_700_000_000_000;
 
@@ -83,6 +86,65 @@ afterEach(() => {
 const seedOpenTask = (id: string): void => {
   store.writeTask({ id, title: 'x', source_id: TASK_SOURCE }, NOW);
 };
+
+describe('task completion evidence', () => {
+  it('replays a saved completion without writing again after the task is reopened', async () => {
+    seedOpenTask('inspection');
+    const local = { ...crud, taskCompletionEvidence: createTaskCompletionEvidence({ db, store }) };
+    const input = { id: 'inspection', done: true, evidence: {
+      request_id: randomUUID(), task_created_at: NOW, expected_updated_at: NOW, note: 'Replaced the left bulb.',
+    } };
+    clock = NOW + 5_000;
+    const [first, retry] = await Promise.all([
+      handleWorkEntityTaskMarkDone(local, input), handleWorkEntityTaskMarkDone(local, input),
+    ]);
+    expect(retry).toEqual(first);
+    expect(first.entity.completion_evidence?.entries).toEqual([{
+      id: input.evidence.request_id, note: input.evidence.note, completed_at: clock,
+    }]);
+    clock += 1_000;
+    await handleWorkEntityTaskMarkDone(local, { id: input.id, done: false });
+    const replay = await handleWorkEntityTaskMarkDone(local, input);
+    expect(replay).toMatchObject({ completion_evidence_id: input.evidence.request_id, entity: { done: false } });
+    expect(replay.entity.completion_evidence).toEqual(first.entity.completion_evidence);
+    await expect(handleWorkEntityTaskMarkDone(local, { ...input, evidence: { ...input.evidence, note: 'Edited' } }))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+    expect(store.readTask(input.id)?.done).toBe(false);
+    store.deleteTask(input.id, { tombstone: false });
+    seedOpenTask(input.id);
+    expect((await handleWorkEntityGet(local, { kind: 'task', id: input.id })).entity)
+      .toMatchObject({ completion_evidence: { entries: [] } });
+  });
+
+  it('rolls back a repeat completion and its successor when recording evidence fails', async () => {
+    const { task } = await crud.dispatchers.taskCreate({
+      title: 'Inspection', due_at: NOW + 86_400_000, repeat: {
+        frequency: 'weekly', mode: 'after_completion', time_zone: 'UTC',
+      },
+    });
+    const local = { ...crud, taskCompletionEvidence: createTaskCompletionEvidence({ db, store }) };
+    const input = { id: task.id, done: true, evidence: {
+      request_id: randomUUID(), task_created_at: task.created_at, expected_updated_at: task.updated_at, note: 'All lights work.',
+    } };
+    clock += 3_000;
+    db.exec(`CREATE TRIGGER fail_evidence_record BEFORE INSERT ON task_completion_evidence
+      BEGIN SELECT RAISE(ABORT, 'Evidence storage failed'); END;`);
+    await expect(handleWorkEntityTaskMarkDone(local, input)).rejects.toThrow('Evidence storage failed');
+    expect(store.readTask(task.id)?.done).toBe(false);
+    const restored = store.taskRepeats.read(task.id)!;
+    expect(restored.head_task_id).toBe(task.id);
+    expect(restored.occurrences).toHaveLength(1);
+
+    db.exec('DROP TRIGGER fail_evidence_record');
+    const result = await handleWorkEntityTaskMarkDone(local, input);
+    const successor = result.entity.repeat_series?.head_task_id;
+    expect(result).toMatchObject({ completion_evidence_id: input.evidence.request_id, entity: { done: true } });
+    expect(successor).toBeDefined();
+    expect(successor).not.toBe(task.id);
+    expect((await handleWorkEntityGet(local, { kind: 'task', id: successor! })).entity)
+      .toMatchObject({ done: false, completion_evidence: { entries: [] } });
+  });
+});
 
 describe('a repeat completion must not move the completion time', () => {
   it('the RAW dispatcher re-stamps `completed_at` — the defect', async () => {

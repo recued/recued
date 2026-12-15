@@ -1,0 +1,394 @@
+{
+  "recipe_id": "read-video-frame-text",
+  "version": 1,
+  "ttl": 0,
+  "chat_exposed": true,
+  "metadata": {
+    "name": "Read video frame text",
+    "author": "recued-core",
+    "supported_platforms": [],
+    "min_recued_version": "26.12.14",
+    "budget_ms": 120000,
+    "tags": [
+      "browser",
+      "video",
+      "ocr"
+    ],
+    "description": "Use “Read video frame text” in Recued. Read words, labels or codes drawn in frames of one paused video. Give its page and observed ref or selector, plus the exact caption text or sample timestamps. Returns times and local OCR text for up to ten frames. Requires Tesseract and Allow screenshots."
+  },
+  "requires": [],
+  "depends_on": [
+    "recued-core.tesseract"
+  ],
+  "variables": {
+    "page": {
+      "label": "Page",
+      "type": "string",
+      "help": "HTTP/S page URL (opens a tab if needed, subject to approval), or an exact returned page handle. If the URL returns browser_tab_choices, inspect the candidate handles and use the intended tab. Use bridge_id to choose among browsers when passing a URL."
+    },
+    "ref": {
+      "label": "Video reference",
+      "type": "string",
+      "help": "Observed eN reference of the video on this page. Use either ref or selector.",
+      "default": ""
+    },
+    "selector": {
+      "label": "Video selector",
+      "type": "string",
+      "help": "Observed CSS selector for exactly one native video. Use either selector or ref.",
+      "default": ""
+    },
+    "caption": {
+      "label": "Exact caption text",
+      "type": "string",
+      "help": "Find matching loaded caption cues and read the video frame midway through each interval.",
+      "default": ""
+    },
+    "at_seconds": {
+      "type": "array",
+      "label": "Sample times",
+      "default": [],
+      "help": "Times in seconds. Supply either sample times or the caption text."
+    },
+    "bridge_id": {
+      "label": "Browser",
+      "type": "string",
+      "help": "Optional paired browser ID for a page given by URL.",
+      "default": ""
+    }
+  },
+  "steps": [
+    {
+      "id": "has_caption",
+      "transform": "compare",
+      "left": "{{config.caption}}",
+      "operator": "is_not_empty"
+    },
+    {
+      "id": "has_times",
+      "transform": "compare",
+      "left": "{{config.at_seconds}}",
+      "operator": "is_not_empty"
+    },
+    {
+      "id": "sample_selection",
+      "guard": "{{step.has_caption}} equal {{step.has_times}}",
+      "fail_reason": "Choose one source of sample times, an exact caption or timestamps."
+    },
+    {
+      "id": "has_selector",
+      "transform": "compare",
+      "left": "{{config.selector}}",
+      "operator": "is_not_empty"
+    },
+    {
+      "id": "has_ref",
+      "transform": "compare",
+      "left": "{{config.ref}}",
+      "operator": "is_not_empty"
+    },
+    {
+      "id": "video_selection",
+      "guard": "{{step.has_selector}} equal {{step.has_ref}}",
+      "fail_reason": "Choose one observed video selector or reference."
+    },
+    {
+      "id": "found",
+      "op": "core.dom.tabs",
+      "args": {
+        "target": "*://*/*",
+        "address": "{{config.page}}",
+        "bridge_id": "{{config.bridge_id}}"
+      },
+      "skip_when": "{{config.page}} not_contains ://"
+    },
+    {
+      "id": "shown",
+      "transform": "any",
+      "conditions": [
+        "{{config.page}} not_contains ://",
+        "{{step.found.tabs}} is_not_empty"
+      ]
+    },
+    {
+      "id": "opened",
+      "op": "core.dom.open",
+      "args": {
+        "target": "*://*/*",
+        "address": "{{config.page}}",
+        "bridge_id": "{{config.bridge_id}}"
+      },
+      "skip_when": "{{step.shown}} equal true"
+    },
+    {
+      "id": "tab",
+      "transform": "coalesce",
+      "values": [
+        "{{step.found.matched_tab.page}}",
+        "{{step.opened.page}}",
+        "{{config.page}}"
+      ]
+    },
+    {
+      "id": "track",
+      "op": "core.dom.inspect",
+      "args": {
+        "target": "*://*/*",
+        "page": "{{step.tab}}",
+        "bridge_id": "{{config.bridge_id}}",
+        "ref": "{{config.ref}}",
+        "selector": "{{config.selector}}",
+        "form": "transcript",
+        "chars": 60000
+      }
+    },
+    {
+      "id": "caption_cues",
+      "transform": "filter",
+      "array": "{{step.track.transcript.cues}}",
+      "field": "text",
+      "operator": "equal",
+      "value": "{{config.caption}}"
+    },
+    {
+      "id": "timed_cues",
+      "transform": "filter",
+      "array": "{{step.caption_cues}}",
+      "field": "end_seconds",
+      "operator": "is_not_null"
+    },
+    {
+      "id": "windows",
+      "transform": "map",
+      "array": "{{step.timed_cues}}",
+      "expression": {
+        "start_seconds": "{{item.start_seconds}}",
+        "end_seconds": "{{item.end_seconds}}",
+        "at_seconds": "({{item.start_seconds}} + {{item.end_seconds}}) / 2",
+        "duration": "{{item.end_seconds}} - {{item.start_seconds}}",
+        "capture": {
+          "source_url": "{{step.track.transcript.source}}",
+          "start_seconds": "{{item.start_seconds}}",
+          "end_seconds": "{{item.end_seconds}}"
+        }
+      }
+    },
+    {
+      "id": "bounded_windows",
+      "transform": "filter",
+      "array": "{{step.windows}}",
+      "field": "duration",
+      "operator": "greater",
+      "value": 0
+    },
+    {
+      "id": "caption_samples",
+      "transform": "unique",
+      "array": "{{step.bounded_windows}}",
+      "keys": [
+        "start_seconds",
+        "end_seconds"
+      ]
+    },
+    {
+      "id": "ordered_samples",
+      "transform": "sort",
+      "array": "{{step.caption_samples}}",
+      "fields": [
+        {
+          "field": "start_seconds",
+          "direction": "asc"
+        },
+        {
+          "field": "end_seconds",
+          "direction": "asc"
+        }
+      ]
+    },
+    {
+      "id": "explicit_samples",
+      "transform": "map",
+      "array": "{{config.at_seconds}}",
+      "expression": {
+        "at_seconds": "{{item}}",
+        "capture": {
+          "source_url": "{{step.track.transcript.source}}"
+        }
+      }
+    },
+    {
+      "id": "requested",
+      "transform": "ternary",
+      "if": "{{step.has_times}}",
+      "then": "{{step.explicit_samples}}",
+      "else": "{{step.ordered_samples}}"
+    },
+    {
+      "id": "requested_count",
+      "transform": "count",
+      "input": "{{step.requested}}"
+    },
+    {
+      "id": "bounded",
+      "transform": "slice",
+      "array": "{{step.requested}}",
+      "end": 10
+    },
+    {
+      "id": "commands",
+      "transform": "map",
+      "array": "{{step.bounded}}",
+      "expression": {
+        "$ternary": {
+          "if": "{{step.has_selector}}",
+          "then": {
+            "do": "seek",
+            "at_seconds": "{{item.at_seconds}}",
+            "then_capture": "{{item.capture}}",
+            "selector": "{{config.selector}}"
+          },
+          "else": {
+            "do": "seek",
+            "at_seconds": "{{item.at_seconds}}",
+            "then_capture": "{{item.capture}}",
+            "ref": "{{config.ref}}"
+          }
+        }
+      }
+    },
+    {
+      "id": "capture",
+      "op": "core.dom.act",
+      "skip_when": "{{step.commands}} is_empty",
+      "args": {
+        "target": "*://*/*",
+        "page": "{{step.track.page}}",
+        "bridge_id": "{{config.bridge_id}}",
+        "steps": "{{step.commands}}"
+      }
+    },
+    {
+      "id": "frames",
+      "transform": "default",
+      "value": "{{step.capture.video_frames}}",
+      "fallback": []
+    },
+    {
+      "id": "ocr",
+      "foreach": "{{step.frames}}",
+      "op": "recued-core.tesseract.image.ocr",
+      "args": {
+        "source": "{{item.file_ref}}",
+        "language": "eng"
+      }
+    },
+    {
+      "id": "local_text",
+      "foreach": "{{step.ocr}}",
+      "op": "core.storage.file.read-temp",
+      "skip_when": "{{item.ok}} equal false",
+      "args": {
+        "ref": "{{item.result.file_ref}}"
+      }
+    },
+    {
+      "id": "decoded",
+      "foreach": "{{step.local_text}}",
+      "transform": "decode_base64",
+      "skip_when": "{{item.result.bytes_b64}} is_null",
+      "input": "{{item.result.bytes_b64}}"
+    },
+    {
+      "id": "samples",
+      "transform": "map",
+      "array": "{{step.decoded}}",
+      "expression": {
+        "time_seconds": "{{item.item.item.item.time_seconds}}",
+        "start_seconds": "{{item.item.item.item.start_seconds}}",
+        "end_seconds": "{{item.item.item.item.end_seconds}}",
+        "ocr_regions": "{{item.item.item.item.ocr_regions}}",
+        "frame_sha256": "{{item.item.item.item.sha256}}",
+        "text": "{{item.result}}"
+      }
+    },
+    {
+      "id": "readable",
+      "transform": "filter",
+      "array": "{{step.samples}}",
+      "field": "text",
+      "operator": "is_not_null"
+    },
+    {
+      "id": "read_count",
+      "transform": "count",
+      "input": "{{step.readable}}"
+    },
+    {
+      "id": "read_all",
+      "transform": "compare",
+      "left": "{{step.read_count}}",
+      "operator": "equal",
+      "right": "{{step.requested_count}}"
+    },
+    {
+      "id": "cue_count",
+      "transform": "count",
+      "input": "{{step.caption_cues}}"
+    },
+    {
+      "id": "bounded_count",
+      "transform": "count",
+      "input": "{{step.bounded_windows}}"
+    },
+    {
+      "id": "usable_intervals",
+      "transform": "compare",
+      "left": "{{step.bounded_count}}",
+      "operator": "equal",
+      "right": "{{step.cue_count}}"
+    },
+    {
+      "id": "all_captions",
+      "transform": "all",
+      "conditions": [
+        "{{step.track.transcript.complete}} equal true",
+        "{{step.usable_intervals}} equal true"
+      ]
+    },
+    {
+      "id": "coverage",
+      "transform": "ternary",
+      "if": "{{step.has_times}}",
+      "then": true,
+      "else": "{{step.all_captions}}"
+    },
+    {
+      "id": "complete",
+      "transform": "all",
+      "conditions": [
+        "{{step.coverage}} equal true",
+        "{{step.read_all}} equal true"
+      ]
+    },
+    {
+      "id": "rows",
+      "transform": "default",
+      "value": {
+        "recording": "{{step.track.transcript.label}}",
+        "source_url": "{{step.track.transcript.source}}",
+        "samples": "{{step.samples}}",
+        "requested_count": "{{step.requested_count}}",
+        "complete": "{{step.complete}}"
+      }
+    }
+  ],
+  "output": {
+    "render": [
+      {
+        "type": "json",
+        "label": "Video frame text",
+        "source": "step.rows"
+      }
+    ]
+  }
+}

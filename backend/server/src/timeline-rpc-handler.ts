@@ -35,6 +35,7 @@ export interface TimelineRpcDeps {
    *  enrichmentStore). Constructed at boot WITHOUT `gateMcpPrivate` so
    *  the paired-client read sees private rows. */
   timelineDeps: TimelineDeps;
+  loadContactInteractions?: TimelineDeps['loadContactInteractions'];
 }
 
 /** Require a registered paired client. The paired read intentionally
@@ -57,6 +58,7 @@ const requireRegisteredClient = (client: WsClient): void => {
 export const handleDataTimeline = async (
   deps: TimelineRpcDeps,
   args: TimelineRequest,
+  ownerWebclient = false,
 ): Promise<TimelineResponse> => {
   if (typeof args.entity_id !== 'string' || args.entity_id.length === 0) {
     throw new RpcError(
@@ -74,16 +76,10 @@ export const handleDataTimeline = async (
   if (typeof args.cursor === 'string') request.cursor = args.cursor;
   if (Array.isArray(args.origin_actors)) request.origin_actors = args.origin_actors;
 
-  const response = await handleTimelineRequest(deps.timelineDeps, request);
-  // Preserve the declared output (drop an explicit `undefined`
-  // next_cursor slot from the wire frame).
-  // ⚠ ENUMERATING PROJECTION — a field not named here never reaches the wire.
-  // D-226's `rollups` was invisible on this path until it was added; anything
-  // new on `TimelineResponse` has to be listed in the same commit.
-  const base = response.next_cursor !== undefined
-    ? { entries: response.entries, next_cursor: response.next_cursor }
-    : { entries: response.entries };
-  return response.rollups === undefined ? base : { ...base, rollups: response.rollups };
+  const timelineDeps = ownerWebclient && deps.loadContactInteractions
+    ? { ...deps.timelineDeps, loadContactInteractions: deps.loadContactInteractions }
+    : deps.timelineDeps;
+  return handleTimelineRequest(timelineDeps, request);
 };
 
 type TimelineRpcMethods = 'data.timeline';
@@ -101,7 +97,7 @@ export const makeTimelineRpcHandlers = (
       // private-row-visibility boundary the no-gate read relies on).
       'data.timeline': async (args, client) => {
         requireRegisteredClient(client);
-        return handleDataTimeline(deps, args as TimelineRequest);
+        return handleDataTimeline(deps, args as TimelineRequest, client.client_kind === 'webclient');
       },
     },
   };

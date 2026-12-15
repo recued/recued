@@ -4,7 +4,7 @@
  * fixture does not claim to exercise the complete extension boot/pairing UI. */
 import { build } from 'esbuild';
 import { chromium, type Worker } from '@playwright/test';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +29,7 @@ interface BrowserFixtureApi {
   scriptMetrics(): Promise<Array<{ script: string; duration_ms: number }>>;
   armWaitCapture(selector: string, afterReadText: string): Promise<void>;
   waitCaptureProbe(): Promise<{ hidden_reads: number; captures: number } | null>;
+  sawPending(url: string): boolean;
   documents(patterns?: string[]): Promise<BridgeDocumentIdentity[]>;
   openBackground(url: string, deadlineMs: number): Promise<void>;
   tabs(): Promise<Array<{ url: string; active: boolean; window_id: number }>>;
@@ -80,6 +81,8 @@ export interface ReviewedBrowserFixtureOptions {
   /** Qualification only: compare an immutable source snapshot with this tree. */
   sourceRoot?: string;
   observeScripts?: boolean;
+  visibleScrollbars?: boolean;
+  executablePath?: string;
 }
 
 export const createReviewedBrowserFixture = async (url: string, options: ReviewedBrowserFixtureOptions = {}) => {
@@ -90,6 +93,8 @@ export const createReviewedBrowserFixture = async (url: string, options: Reviewe
     version: '1.0', permissions: ['tabs', 'scripting', 'storage'], host_permissions: options.hostPermissions ?? ['http://127.0.0.1/*'],
     background: { service_worker: 'worker.js', type: 'module' } }));
   try {
+    const receiptScript = resolve(root, 'apps/bridge/public/page-form-receipt.js');
+    if (existsSync(receiptScript)) copyFileSync(receiptScript, join(extension, 'page-form-receipt.js'));
     await build({ stdin: { resolveDir: root, contents: `
 import { buildActionExecutor } from './apps/bridge/src/actions/executor.ts';
 import { describeOpenBridgeDocuments, executeReviewedBridgeDocument } from './apps/bridge/src/actions/reviewed-document.ts';
@@ -108,6 +113,9 @@ const idempotency = createInMemoryIdempotencyCache();
 const scriptMetrics = [];
 let waitCapture = null;
 const scripting = {
+  getRegisteredContentScripts: () => chrome.scripting.getRegisteredContentScripts(),
+  registerContentScripts: scripts => chrome.scripting.registerContentScripts(scripts),
+  unregisterContentScripts: filter => chrome.scripting.unregisterContentScripts(filter),
   executeScript: async details => {
     const begun = performance.now();
     try {
@@ -148,9 +156,20 @@ const scripting = {
 };
 const executor = buildActionExecutor({
   executeReviewedDocument: (document, action, args) => executeReviewedBridgeDocument(scripting, document, action, args),
+  openPage: chromePageTabs(chrome.tabs, scripting).openPage,
   findTabByUrlPattern: async () => { throw new Error('Reviewed calls must not select another tab'); },
   executeScript: async () => { throw new Error('Reviewed calls require Chrome documentIds'); },
   captureVisibleTab: async () => null, showNotification: async () => '',
+});
+// The redirect fixture can wait for the actual pending address from Chrome.
+const pendingReads = new Set();
+const notePending = tab => {
+  if (tab.pendingUrl) pendingReads.add(tab.pendingUrl);
+  return tab;
+};
+chrome.tabs.onCreated.addListener(notePending);
+const observedTabs = Object.create(chrome.tabs, {
+  get: { value: async id => notePending(await chrome.tabs.get(id)) },
 });
 const ordinaryExecutor = buildActionExecutor({
   findTabByUrlPattern: async pattern => {
@@ -163,7 +182,7 @@ const ordinaryExecutor = buildActionExecutor({
   executeInDocument: executeInChromeDocument(scripting),
   // D-335 slice R — as the extension binds it: a tab's frames, read where the Bridge may.
   listFrames: listChromeFrames(scripting),
-  ...chromePageTabs(chrome.tabs, scripting),
+  ...chromePageTabs(observedTabs, scripting, undefined, chrome.runtime.onMessage),
   // As \`service-worker-entry.ts\` binds them (slice G).
   blockedSites: () => readBlockedSites(chrome.storage.local),
   tabUrl: async tabId => { try { return (await chrome.tabs.get(tabId)).url || null; } catch { return null; } },
@@ -173,6 +192,7 @@ const ordinaryExecutor = buildActionExecutor({
 });
 globalThis.d261 = {
   scriptMetrics: async () => scriptMetrics.splice(0),
+  sawPending: url => pendingReads.has(url),
   armWaitCapture: async (selector, afterReadText) => { waitCapture = { selector, afterReadText, hidden_reads: 0, captures: 0 }; },
   waitCaptureProbe: async () => waitCapture && ({ hidden_reads: waitCapture.hidden_reads, captures: waitCapture.captures }),
   // The inventory is scoped to granted origins (D-261 finding 7), so the
@@ -199,12 +219,14 @@ globalThis.d261 = {
   grant: ingredient => grants.put(buildGrant(ingredient, ingredient.domain_allowlist, Date.now())),
   block: sites => chrome.storage.local.set({ [BLOCKED_SITES_KEY]: sites }),
   // D-269 REV 32 — clear stores and capture probes between scenarios.
-  reset: async () => { waitCapture = null; await grants.clear(); await idempotency.clear(); await chrome.storage.local.remove(BLOCKED_SITES_KEY); },
+  reset: async () => { pendingReads.clear(); waitCapture = null; await grants.clear(); await idempotency.clear(); await chrome.storage.local.remove(BLOCKED_SITES_KEY); },
   command: command => dispatchBridgeCommand(command, { bridge_version: '1', now: Date.now, grants, idempotency, executor }),
   ordinaryCommand: command => dispatchBridgeCommand(command, { bridge_version: '1', now: Date.now, grants, idempotency, executor: ordinaryExecutor }),
 };` }, outfile: join(extension, 'worker.js'), bundle: true, format: 'esm', platform: 'browser', target: 'chrome120',
       resolveExtensions: ['.ts', '.tsx', '.mjs', '.js', '.json'], tsconfig: resolve(root, 'apps/bridge/tsconfig.json'), logLevel: 'silent' });
     const browser = await chromium.launchPersistentContext(join(dir, 'profile'), { channel: 'chromium', headless: true,
+      ...(options.executablePath ? { executablePath: options.executablePath } : {}),
+      ...(options.visibleScrollbars ? { ignoreDefaultArgs: ['--hide-scrollbars'] } : {}),
       args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] });
     try {
       const worker: Worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
@@ -256,6 +278,7 @@ globalThis.d261 = {
         // a captured reference would go stale the moment the browser is reused.
         get page() { return page; },
         scriptMetrics: () => worker.evaluate(() => (globalThis as typeof globalThis & { d261: BrowserFixtureApi }).d261.scriptMetrics()),
+        sawPending: (url: string) => worker.evaluate(address => (globalThis as typeof globalThis & { d261: BrowserFixtureApi }).d261.sawPending(address), url),
         /** Reveal only after the real fused wait/read reports a hidden region. Once it
          *  captures, append text before returning so a second read cannot pass as atomic. */
         armWaitCapture: (selector: string, afterReadText: string) => worker.evaluate(input =>

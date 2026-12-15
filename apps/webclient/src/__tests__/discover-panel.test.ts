@@ -276,7 +276,7 @@ describe('mountDiscoverPanel', () => {
       listener({ stopPropagation: () => {} });
     }
     expect(onSelect, 'clicking an installed card must open its detail')
-      .toHaveBeenCalledWith('installed-pack');
+      .toHaveBeenCalledWith('installed-pack', action);
   });
 
   it('uses pointer/Space for preview while Enter and the action open detail', async () => {
@@ -297,15 +297,15 @@ describe('mountDiscoverPanel', () => {
     expect(onSelect).not.toHaveBeenCalled();
 
     for (const listener of card.listeners.get('keydown') ?? []) {
-      listener({ key: ' ', preventDefault });
+      listener({ key: ' ', target: card, preventDefault });
     }
     expect(onPreview).toHaveBeenCalledTimes(2);
     expect(preventDefault).toHaveBeenCalled();
 
     for (const listener of card.listeners.get('keydown') ?? []) {
-      listener({ key: 'Enter', preventDefault });
+      listener({ key: 'Enter', target: card, preventDefault });
     }
-    expect(onSelect).toHaveBeenCalledWith('mail-pack');
+    expect(onSelect).toHaveBeenCalledWith('mail-pack', card);
 
     panel.clickPreview('mail-pack');
     expect(onPreview).toHaveBeenCalledTimes(3);

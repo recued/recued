@@ -27,9 +27,10 @@ const stop = async (page: Page) => {
   await expect(panel(page)).toBeFocused(); await expect(action(page, 'close')).toBeEnabled();
   await expect(action(page, 'stop')).toHaveCount(0); await expect(row(page, ids.files)).toContainText('Stopped before starting.');
 };
-const open = async (page: Page) => {
-  await page.goto(origin + '/full-app-harness.html?settle_reads=1&oauth=ready&connection=webhooks#connections/others');
+const open = async (page: Page, extraAccounts = 0) => {
+  await page.goto(origin + '/full-app-harness.html?settle_reads=1&oauth=ready&connection=webhooks#connections/others', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.__app?.ready === true);
+  if (extraAccounts) await page.evaluate(count => window.__bulkAccessFixture.addMailboxAccounts(count), extraAccounts);
   const summary = page.locator('[data-authentication-repairs-summary]');
   await expect(summary).not.toHaveText('Reading authentication status…');
   await activate(summary);
@@ -47,12 +48,13 @@ const reviewBoth = async (page: Page, browserName: string) => {
   }
   await page.keyboard.press(next); await expect(action(page, 'review')).toBeFocused();
   await page.keyboard.press('Enter'); await expect(panel(page)).toHaveAttribute('data-bulk-access', 'review');
-  await expect(action(page, 'run')).toBeFocused();
+  await expect(action(page, 'summary')).toBeFocused();
 };
 
 for (const viewport of [{ name: 'desktop', width: 1280, height: 900 }, { name: 'mobile', width: 390, height: 844 }]) {
   test.describe(viewport.name, () => {
-    test.use({ viewport: { width: viewport.width, height: viewport.height } });
+    test.use({ viewport: { width: viewport.width, height: viewport.height },
+      isMobile: viewport.name === 'mobile', hasTouch: viewport.name === 'mobile' });
     test.beforeEach(async ({ page }) => {
       await page.addInitScript(installBulkAccessFixture, ids);
     });
@@ -93,19 +95,26 @@ for (const viewport of [{ name: 'desktop', width: 1280, height: 900 }, { name: '
       await expect(panel(page)).toHaveAttribute('data-bulk-access-mode', 'rechecks');
       await expect(action(page, 'search')).toBeFocused();
       await expect(panel(page).locator('[data-bulk-access-account]:checked')).toHaveCount(2);
-      await activate(action(page, 'review')); await expect(action(page, 'run')).toBeFocused();
+      await activate(action(page, 'review')); await expect(action(page, 'summary')).toBeFocused();
       expect((await previews(page)).slice(2).map(r => r.selection)).toEqual(original.map(job => ({ kind: 'verification', id: job.id })));
       await expect(apiUrl(page)).toHaveValue('');
       await expect(panel(page).locator('h5')).toHaveText(['Work spreadsheets', 'Work Drive']);
-      await expect(action(page, 'file-' + ids.file)).toHaveText('Choose a file');
       await apiUrl(page).fill('https://sheets.googleapis.com/v4/spreadsheets/recheck');
+      const savedFileRow = row(page, original[1]!.id);
+      await activate(action(page, 'details-' + original[1]!.id));
+      await expect(savedFileRow).toBeVisible();
+      await expect(apiUrl(page)).toBeHidden();
+      await expect(action(page, 'file-' + ids.file)).toHaveText('Choose a file');
       await activate(action(page, 'file-' + ids.file));
-      const picker = panel(page).locator('[data-file-download-picker]');
+      const picker = savedFileRow.locator('[data-file-download-picker]');
       await expect(picker.getByRole('searchbox')).toBeFocused();
       const file = picker.locator('[data-file-download-picker-choice="chosen-report"]');
       await toggle(file);
       await activate(picker.locator('[data-file-download-picker-action="verify"]'));
       await expect(action(page, 'file-' + ids.file)).toBeFocused();
+      await activate(action(page, 'details-' + original[0]!.id));
+      await expect(apiUrl(page)).toBeVisible();
+      await expect(apiUrl(page)).toHaveValue('https://sheets.googleapis.com/v4/spreadsheets/recheck');
       await activate(action(page, 'run'));
       await expect(panel(page)).toHaveAttribute('data-bulk-access', 'finished');
       const requests = await runs(page);
@@ -116,14 +125,64 @@ for (const viewport of [{ name: 'desktop', width: 1280, height: 900 }, { name: '
       ]);
       expect(new Set(requests.map(r => r.attempt_id)).size).toBe(4);
       expect(await page.evaluate(() => window.__bulkAccessFixture.receipts().slice(0, 2))).toEqual(original);
-      await expect(panel(page).locator('[data-authentication-access-result]').filter({ visible: true })).toContainText([
-        'Protected API read: Passed', 'Chosen file download/export: Passed',
-      ]);
+      await expect(row(page, original[0]!.id)).toBeVisible();
+      await expect(row(page, original[0]!.id)).toContainText('Protected API read: Passed');
+      await activate(action(page, 'details-' + original[1]!.id));
+      await expect(savedFileRow).toBeVisible();
+      await expect(savedFileRow).toContainText('Chosen file download/export: Passed');
       await expect(action(page, 'recheck-results')).toHaveCount(0);
       expect(await panel(page).evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
       await activate(action(page, 'close'));
       await expect(panel(page)).toHaveCount(0);
       await expect(page.locator('[data-reconnect-worklist-action="bulk-access"]')).toBeFocused();
+    });
+
+    test('keeps batch actions reachable from the account list and review start', async ({ page, browserName }) => {
+      await page.setViewportSize({ width: viewport.width, height: 620 });
+      await open(page, 6);
+      const accounts = panel(page).locator('[data-bulk-access-account]');
+      await expect(accounts).toHaveCount(8);
+      for (const choice of await accounts.all()) await toggle(choice);
+      const heading = panel(page).getByRole('heading', { name: 'Verify multiple accounts' });
+      const scrollToHeading = async () => heading.evaluate(node => node.scrollIntoView({ block: 'start', behavior: 'instant' }));
+      const reachable = async (name: string) => {
+        const control = action(page, name);
+        await expect(control).toBeEnabled();
+        await expect(control).toBeInViewport({ ratio: 1 });
+        await expect.poll(() => control.evaluate(node => {
+          const rect = node.getBoundingClientRect();
+          return node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        })).toBe(true);
+      };
+
+      await scrollToHeading();
+      await reachable('review');
+      await activate(action(page, 'review'));
+      await expect(action(page, 'summary')).toBeFocused();
+      await expect(action(page, 'summary')).toContainText('8 accounts ready, 9 unique resources');
+      await reachable('url-' + ids.api);
+      if (viewport.name === 'mobile') {
+        await page.setViewportSize({ width: 320, height: 520 });
+        await scrollToHeading();
+        await action(page, 'details-' + ids.google).focus();
+        await page.keyboard.press(browserName === 'webkit' ? 'Alt+Tab' : 'Tab');
+        await expect(apiUrl(page)).toBeFocused();
+        await reachable('url-' + ids.api);
+      }
+      await scrollToHeading();
+      await reachable('run');
+      expect(await runs(page)).toHaveLength(0);
+
+      await page.evaluate(() => window.__bulkAccessFixture.hold('authentication_access_run'));
+      await activate(action(page, 'run'));
+      await expect(action(page, 'summary')).toHaveText('1 checking · 7 waiting · 0 finished');
+      await scrollToHeading();
+      await reachable('stop');
+      await stop(page);
+      await page.evaluate(() => window.__bulkAccessFixture.release('authentication_access_run'));
+      await expect(panel(page)).toHaveAttribute('aria-busy', 'false');
+      expect(await runs(page)).toHaveLength(1);
+      await close(page);
     });
 
     test('changed latest results retain eligible selections and require a fresh explicit review', async ({ page }) => {
@@ -139,7 +198,7 @@ for (const viewport of [{ name: 'desktop', width: 1280, height: 900 }, { name: '
       await expect(account(page, originals[1]!.id)).toBeChecked();
       await expect(action(page, 'review')).toBeFocused();
       expect(await previews(page)).toHaveLength(0); expect(await runs(page)).toHaveLength(0);
-      await activate(action(page, 'review')); await expect(action(page, 'run')).toBeFocused();
+      await activate(action(page, 'review')); await expect(action(page, 'summary')).toBeFocused();
       expect((await previews(page)).map(r => r.selection)).toEqual([{ kind: 'verification', id: originals[1]!.id }]);
       await expect(apiUrl(page)).toHaveCount(0);
       await expect(panel(page).locator('h5')).toHaveText(['Work Drive']);
@@ -163,11 +222,11 @@ for (const viewport of [{ name: 'desktop', width: 1280, height: 900 }, { name: '
       await expect(outside).toBeFocused(); await expect(action(page, 'search')).toHaveValue('Work Google');
       await action(page, 'search').fill('');
       await expect(account(page, ids.google)).toBeChecked(); await expect(account(page, ids.files)).toBeChecked();
-      await activate(action(page, 'review')); await expect(action(page, 'run')).toBeFocused();
+      await activate(action(page, 'review')); await expect(action(page, 'summary')).toBeFocused();
       await apiUrl(page).fill('https://sheets.googleapis.com/v4/spreadsheets/discarded');
       await activate(action(page, 'again')); await expect(action(page, 'search')).toBeFocused();
       await expect(account(page, ids.google)).toBeChecked(); await expect(account(page, ids.files)).toBeChecked();
-      await activate(action(page, 'review')); await expect(action(page, 'run')).toBeFocused();
+      await activate(action(page, 'review')); await expect(action(page, 'summary')).toBeFocused();
       await expect(apiUrl(page)).toHaveValue('');
       expect(await runs(page)).toHaveLength(0);
     });

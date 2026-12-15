@@ -72,6 +72,8 @@ export const createMailFollowUpReplyAlertRuntime = (deps: {
   auditLog: Pick<AuditLogStore, 'logActivity'>;
   notifier: Pick<NotificationBlock, 'notify'>;
   update(message: NotificationMessage, activityId: string, hash: string): void;
+  /** D-410 slice 3 — an AI automation works the reply's thread: its alert stands down (§7, §15.4). Absent ⇒ none does. */
+  threadHeld?(reply: { slug: string; record_id: string }): boolean;
   canRun?: () => boolean; isQuiet(at: number): boolean;
   getPublicBaseUrl?: () => string | null; now?: () => number; intervalMs?: number;
 }) => {
@@ -112,6 +114,7 @@ export const createMailFollowUpReplyAlertRuntime = (deps: {
             continue;
           }
           if (!watch.notify_on_reply || !available() || deps.isQuiet(now())) continue;
+          if (deps.threadHeld?.(guard().mail_ref) === true) continue;
           notice = notice ?? deps.store.ensure(watch, now()); if (!notice) continue;
           if ((notice.history_revision !== watch.revision || notice.history_state !== 'ready') && !await record(watch, notice, 'ready')) continue;
           if (notice.claimed_at !== null || !available() || deps.isQuiet(now())) continue;

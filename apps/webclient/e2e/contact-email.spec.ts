@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { openMailOptions } from './helpers/mail-compose.js';
-import type { MailDraft, TimelineEntry, TimelineRequest } from '@recued/contracts';
+import type { ContactMailAutomationAddress, ContactStopListAddress, MailDraft, TimelineEntry, TimelineRequest } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { openChatHistory } from './helpers/chat-history.js';
 
@@ -21,8 +21,8 @@ const discard = async (page: Page) => {
   await expect(dialog(page)).toHaveCount(0);
 };
 
-const boot = async (page: Page, mode: MailMode = 'ready', queued = false, activity = false): Promise<void> => {
-  await page.addInitScript(({ mode, selectedAddress, activity }) => {
+const boot = async (page: Page, mode: MailMode = 'ready', queued = false, activity = false, automatedMail = false): Promise<void> => {
+  await page.addInitScript(({ mode, selectedAddress, activity, automatedMail }) => {
     let currentMode = mode, holdNext = false, reads = 0, completed = 0;
     let releaseRead: (() => void) | undefined;
     let saved: MailDraft | null = null;
@@ -44,6 +44,18 @@ const boot = async (page: Page, mode: MailMode = 'ready', queued = false, activi
     const contact = (address: string) => address === selectedAddress || address === alex.email || address === alex.contact_id ? alex
       : address === 'blair@example.test' ? { ...alex, contact_id: 'contact-blair', email: address, name: 'Blair Chen' }
         : address === 'merged@example.test' ? { ...alex, email: address, merged_into: alex.email } : null;
+    const automationSettings = (): ContactMailAutomationAddress[] =>
+      JSON.parse(sessionStorage.getItem('contact-mail-automation-fixture') ?? 'null') ?? [
+        { email: alex.email, paused: false, revision: 0 },
+        { email: selectedAddress, paused: false, revision: 0 },
+      ];
+    // D-410 slice 12a — the second address is on the stop list: its person asked, in a case's email.
+    const stopListSettings = (): ContactStopListAddress[] =>
+      JSON.parse(sessionStorage.getItem('contact-stop-list-fixture') ?? 'null') ?? [
+        { email: alex.email, revision: 0 },
+        { email: selectedAddress, revision: 1, entry: { added_at: 1_700_000_000_000, added_by: 'automation', dish_id: 'dsh_desk',
+          case_id: 'case-1', message: { record_id: 'mail-1', subject: 'Re: your quote' } } },
+      ];
     Object.assign(window, { __contactMail: {
       executions, chatSends, saved: () => structuredClone(saved), reads: () => reads, completed: () => completed,
       setMode(value: MailMode) { currentMode = value; },
@@ -54,8 +66,33 @@ const boot = async (page: Page, mode: MailMode = 'ready', queued = false, activi
       if (method === 'chat.send') chatSends.push(structuredClone(args!));
       if (method === 'contact.list') return { result: { contacts: [alex], total: 1, rollups: {} } };
       if (method === 'contact.get') return { result: { contact: contact(args?.email as string), identifiers: {
-        emails: ['alex@example.test'], phones: [],
-      } } };
+        emails: [automatedMail ? selectedAddress : 'alex@example.test'], phones: [],
+      }, ...(automatedMail && args?.include_mail_automation === true
+        ? { mail_automation: automationSettings(), stop_list: stopListSettings() } : {}) } };
+      if (method === 'contact.stop_list.set' && automatedMail) {
+        const settings = stopListSettings();
+        const row = settings.find(item => item.email === args?.email);
+        if (!row || args?.contact !== alex.contact_id || row.revision !== args?.expected_revision || typeof args?.listed !== 'boolean') {
+          return { error: { code: 'conflict', message: 'The stop list changed for this address.' } };
+        }
+        if (args.listed) row.entry = { added_at: 1_700_000_000_100, added_by: 'owner' };
+        else delete row.entry;
+        row.revision++;
+        sessionStorage.setItem('contact-stop-list-fixture', JSON.stringify(settings));
+        return { result: row };
+      }
+      if (method === 'contact.mail_automation.set' && automatedMail) {
+        const settings = automationSettings();
+        const row = settings.find(item => item.email === args?.email);
+        if (!row || args?.contact !== alex.contact_id || row.revision !== args?.expected_revision
+          || typeof args?.paused !== 'boolean') {
+          return { error: { code: 'conflict', message: 'The address setting changed.' } };
+        }
+        row.paused = args.paused;
+        row.revision++;
+        sessionStorage.setItem('contact-mail-automation-fixture', JSON.stringify(settings));
+        return { result: row };
+      }
       // An address with no contact of its own asks whose second address it is.
       if (method === 'contact.resolve') return { result: { contact: contact(args?.email as string) } };
       if (method === 'contact.search.local') return { result: { contacts: [
@@ -114,10 +151,45 @@ const boot = async (page: Page, mode: MailMode = 'ready', queued = false, activi
       }
       return undefined;
     } });
-  }, { mode, selectedAddress, activity });
+  }, { mode, selectedAddress, activity, automatedMail });
   await page.goto(`${HARNESS_URL}?data=contacts&settle_reads=1&connection=source-answer${queued ? '&yours=demo&yours_asset_queue=1' : ''}#data/search`);
   await page.waitForFunction(() => window.__app?.ready === true);
 };
+
+test('pausing automated email stays with the exact address across contact reloads', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await boot(page, 'ready', false, false, true);
+  await openContact(page, 'alex@example.test');
+  const pause = (address: string) => detail(page).getByRole('button', { name: `Pause automated email for ${address}`, exact: true });
+  const resume = detail(page).getByRole('button', { name: `Resume automated email for ${selectedAddress}`, exact: true });
+  await pause(selectedAddress).click();
+  await expect(resume).toBeFocused();
+  await expect(pause('alex@example.test')).toBeVisible();
+  await page.reload();
+  await expect(resume).toBeVisible();
+  await resume.click();
+  await expect(pause(selectedAddress)).toBeVisible();
+});
+
+test('an address on the stop list says why, and the owner takes it off and puts it back', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await boot(page, 'ready', false, false, true);
+  await openContact(page, 'alex@example.test');
+  const asked = detail(page).getByText('On your stop list: they asked not to get messages nobody asked for, in “Re: your quote”.', { exact: true });
+  const takeOff = detail(page).getByRole('button', { name: `Take ${selectedAddress} off your stop list`, exact: true });
+  const add = detail(page).getByRole('button', { name: `Add ${selectedAddress} to your stop list`, exact: true });
+  await expect(asked).toBeVisible();
+  await expect(detail(page).getByRole('button', { name: 'Add alex@example.test to your stop list', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await takeOff.click();
+  await expect(add).toBeFocused();
+  await expect(asked).toHaveCount(0);
+  await page.reload();
+  await expect(add).toBeVisible();
+  await add.click();
+  await expect(takeOff).toBeFocused();
+  await expect(detail(page).getByText('On your stop list: no message nobody asked for goes to them.', { exact: true })).toBeVisible();
+});
 
 test.describe('Contact activity browsing', () => {
   test.use({ timezoneId: 'America/Los_Angeles' });
@@ -145,15 +217,29 @@ test.describe('Contact activity browsing', () => {
     await expect(rows(page).nth(50)).toBeFocused();
   });
 
-  test('filters on the server by local dates and actor while preserving enrichment and standing aggregates', async ({ page }, testInfo) => {
-    await page.setViewportSize({ width: 390, height: 844 }); await begin(page);
+  test('preserves draft activity filters through resize and filters by local dates and actor', async ({ page }, testInfo) => {
+    await page.setViewportSize({ width: 1280, height: 620 }); await begin(page);
     await expect(detail(page).getByText('Sponsor of the launch', { exact: true })).toBeVisible();
-    await feed(page).getByRole('combobox', { name: 'Date range', exact: true }).selectOption('custom');
-    await feed(page).getByLabel('From', { exact: true }).fill('2023-11-13');
-    await feed(page).getByLabel('Through', { exact: true }).fill('2023-11-13');
-    await feed(page).getByRole('combobox', { name: 'Who acted', exact: true }).selectOption('anonymous');
+    const range = feed(page).getByRole('combobox', { name: 'Date range', exact: true });
+    const actor = feed(page).getByRole('combobox', { name: 'Who acted', exact: true });
+    const from = feed(page).getByLabel('From', { exact: true });
+    const through = feed(page).getByLabel('Through', { exact: true });
+    const apply = feed(page).getByRole('button', { name: 'Apply filters', exact: true });
+    await expect(range).toBeInViewport({ ratio: 0.95 });
+    await expect(apply).toBeInViewport({ ratio: 0.95 });
+    await range.selectOption('custom');
+    await from.fill('2023-11-13');
+    await through.fill('2023-11-13');
+    await actor.selectOption('anonymous');
+    await through.focus();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(through).toBeFocused();
+    await expect(range).toHaveValue('custom');
+    await expect(actor).toHaveValue('anonymous');
+    await expect(from).toHaveValue('2023-11-13');
+    await expect(through).toHaveValue('2023-11-13');
     await expect(rows(page)).toHaveCount(50);
-    await feed(page).getByRole('button', { name: 'Apply filters', exact: true }).click();
+    await apply.click();
     await expect(status(page)).toHaveText('6 events shown.');
     expect(await page.evaluate(() => window.__contactActivity.reads.at(-1))).toEqual({ entity_id: 'contact:alex@example.test', limit: 50,
       since: Date.parse('2023-11-13T08:00:00Z'), until: Date.parse('2023-11-14T08:00:00Z'), origin_actors: ['anonymous'] });

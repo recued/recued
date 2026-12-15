@@ -211,6 +211,7 @@ const composeIngest = (deps: {
   log?: LogFn;
   fileCollection?: ComposeMessengerTurnIngestDeps['fileCollection'];
   beforeQueuedExecution?: () => Promise<void>;
+  typingTimes?: ComposeMessengerTurnIngestDeps['typingTimes'];
 } = {}): {
   ingest: MessengerTurnIngest;
   runMessengerTurn: RunMessengerTurnMock;
@@ -230,6 +231,7 @@ const composeIngest = (deps: {
     now: () => NOW,
     ...(deps.log ? { log: deps.log } : {}),
     ...(deps.fileCollection ? { fileCollection: deps.fileCollection } : {}),
+    ...(deps.typingTimes ? { typingTimes: deps.typingTimes } : {}),
   });
   if (ingest === undefined) throw new Error('expected messenger ingest to compose');
   return { ingest, runMessengerTurn, sessionStore, fetchImpl };
@@ -1189,5 +1191,64 @@ describe('D-160 messenger turn dispatcher seam', () => {
       'telegram-prod',
       payload,
     );
+  });
+});
+
+describe('D-342 §69 — the bot shows typing while a messenger turn works on its answer', () => {
+  const typingCalls = (fetchImpl: FetchMock): Array<Record<string, unknown>> => fetchImpl.mock.calls
+    .filter(([input]) => String(input).endsWith('/sendChatAction'))
+    .map(([, init]) => requestJsonBody(init ?? {}));
+  const pause = (ms: number): Promise<void> => new Promise((done) => { setTimeout(done, ms); });
+
+  it('shows typing while the model works, and stops once the answer is saved', async () => {
+    const fetchImpl = telegramFetch();
+    const thought = deferred<void>();
+    let atCommit = -1;
+    const { ingest } = composeIngest({
+      row: telegramRow({ chat_id: 99 }), fetchImpl, typingTimes: { first_ms: 20, every_ms: 30 },
+      runMessengerTurnImpl: async (input) => {
+        await thought.promise;
+        input.complete_turn?.();
+        atCommit = typingCalls(fetchImpl).length;
+        await pause(150); // what a turn does after its answer is saved
+        return { turn_id: 't1' };
+      },
+    });
+    await expect(ingest('telegram', 'telegram', telegramMessagePayload({ chatId: 99 }))).resolves.toBe(true);
+    await vi.waitFor(() => expect(typingCalls(fetchImpl).length).toBeGreaterThanOrEqual(3));
+    expect(typingCalls(fetchImpl)[0]).toEqual({ chat_id: '99', action: 'typing' });
+    thought.resolve();
+    await vi.waitFor(() => expect(atCommit).toBeGreaterThanOrEqual(3));
+    await pause(200);
+    expect(typingCalls(fetchImpl)).toHaveLength(atCommit);
+  });
+
+  it('stops when the turn ends without an answer', async () => {
+    const fetchImpl = telegramFetch();
+    let ended = false;
+    const { ingest } = composeIngest({
+      row: telegramRow({ chat_id: 99 }), fetchImpl, typingTimes: { first_ms: 20, every_ms: 30 },
+      runMessengerTurnImpl: async () => {
+        await pause(120);
+        ended = true;
+        throw new Error('the model call failed');
+      },
+    });
+    await expect(ingest('telegram', 'telegram', telegramMessagePayload({ chatId: 99 }))).resolves.toBe(true);
+    await vi.waitFor(() => expect(ended).toBe(true));
+    await pause(20);
+    const atEnd = typingCalls(fetchImpl).length;
+    expect(atEnd).toBeGreaterThanOrEqual(2);
+    await pause(150);
+    expect(typingCalls(fetchImpl)).toHaveLength(atEnd);
+  });
+
+  it('shows nothing for an answer that comes at once (2 s in, as served)', async () => {
+    const fetchImpl = telegramFetch();
+    const { ingest, sessionStore } = composeIngest({ row: telegramRow({ chat_id: 99 }), fetchImpl });
+    await expect(ingest('telegram', 'telegram', telegramMessagePayload({ chatId: 99 }))).resolves.toBe(true);
+    await vi.waitFor(() => expect(sessionStore.history('messenger:telegram:99')).toHaveLength(2));
+    await pause(50);
+    expect(typingCalls(fetchImpl)).toEqual([]);
   });
 });

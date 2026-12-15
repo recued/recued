@@ -23,6 +23,7 @@
  *    — breaks the accidental direct self-loop while leaving staged
  *    chains (kickoff → handler → next) intact. */
 
+import type { KnotWorkflowRef, RunExitReason } from '@recued/contracts';
 import {
   RUN_OUTCOME_PLATFORM,
   type WarehouseEventBus,
@@ -45,6 +46,12 @@ export interface RunOutcomeInput {
   /** The trigger that dispatched this run, when trigger-dispatched —
    *  the dispatcher's direct-self-loop guard key. */
   origin_trigger_id?: string;
+  /** D-410 ruling 23, step 23a — why it ended (`{{context.event.payload.record.reason}}`): a refusal stays `failed`,
+   *  for listeners on servers not yet updated, and says here whose it was. */
+  reason?: RunExitReason;
+  /** D-410 ruling 23, step 23b — the workflow the run is a knot of, and its branch (`record.workflow_id`,
+   *  `record.branch_id`), so the knot its end starts joins it (`workflow-knots.ts`). */
+  workflow?: KnotWorkflowRef;
 }
 
 /** Emit a run-outcome event. Best-effort — never throws into the
@@ -75,6 +82,10 @@ export const emitRunOutcome = (
         ...(input.error !== undefined ? { error: input.error } : {}),
         ...(input.origin_trigger_id !== undefined
           ? { origin_trigger_id: input.origin_trigger_id }
+          : {}),
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+        ...(input.workflow !== undefined
+          ? { workflow_id: input.workflow.workflow_id, branch_id: input.workflow.branch_id }
           : {}),
       },
     });

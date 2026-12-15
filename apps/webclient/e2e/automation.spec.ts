@@ -1,5 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
-import type { AutoRunStatusEntry, EventTrigger, PromptSchedule, PromptScheduleInput, ServerSchedule } from '@recued/contracts';
+import type {
+  AutoRunStatusEntry, Dish, DishGroup, DishGroupEditorChangeRequest, DishGroupEditorState, DoneChain, DonePage,
+  EventTrigger, PromptSchedule, PromptScheduleInput, ScheduleSkipChange, ServerSchedule, WorkflowKnotView, WorkflowView,
+} from '@recued/contracts';
 import { FIXED_NOW, HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 
 /**
@@ -15,11 +18,845 @@ const AUTOMATION_ROW = 'data-recued-automation-row';
 const AUTOMATION_RETRY = 'data-recued-automation-retry';
 const AUTOMATION_ADD_ERROR = 'data-recued-automation-add-error';
 const AUTOMATION_ADD_RETRY = 'data-recued-automation-add-retry';
+const AUTOMATION_OVERVIEW_MENU = 'data-recued-automation-overview-menu';
 const AUTOMATION_DISH_HISTORY = 'data-recued-dish-history';
 const AUTOMATION_DISH_HISTORY_ERROR = 'data-recued-dish-history-error';
 const AUTOMATION_DISH_HISTORY_RETRY = 'data-recued-dish-history-retry';
 
 installFullAppHooks();
+
+test('Dish groups review a repository change and keep the dish override on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  const dishes: Dish[] = ['Intake', 'Triage', 'Exceptions'].map((name, index) => ({
+    dish_id: `dsh_${index}`,
+    recipe_id: 'issue-board',
+    publisher_id: 'owner',
+    name,
+    is_default: index === 0,
+    config_overlay: index === 2 ? { repository: 'owner/exceptions' } : {},
+    enabled: true,
+    created_at: FIXED_NOW,
+  }));
+  let group: DishGroup | undefined;
+  let revision = 0;
+  const changes: DishGroupEditorChangeRequest[] = [];
+  const editorState = (): DishGroupEditorState => {
+    if (!group) throw new Error('Expected a group');
+    const describe = (dish: Dish) => ({
+      dish_id: dish.dish_id, name: dish.name, recipe_name: 'Issue board', enabled: dish.enabled, is_main: dish.is_default,
+    });
+    const members = dishes.filter(dish => dish.group_id === group?.group_id);
+    return {
+      group_id: group.group_id, name: group.name, revision: String(revision),
+      members: members.map(describe), candidates: dishes.filter(dish => !dish.group_id).map(describe),
+      settings: members.length ? [{
+        key: 'repository', label: 'Repository', type: 'text', value: group.config_overlay.repository as string | undefined,
+        overrides: members.filter(dish => dish.config_overlay.repository).map(dish => ({
+          dish_id: dish.dish_id, value: dish.config_overlay.repository as string,
+        })),
+      }] : [],
+    };
+  };
+  await page.exposeFunction('__dishGroupFixture', (method: string, raw: unknown) => {
+    switch (method) {
+      case 'dishes.list': return { result: { dishes, last_runs: {} } };
+      case 'dish_groups.list': return { result: {
+        editor_available: true,
+        groups: group ? [{ group, member_dish_ids: editorState().members.map(dish => dish.dish_id) }] : [],
+      } };
+      case 'dish_groups.create': {
+        const request = raw as { name: string; request_id: string };
+        expect(request.request_id).toBeTruthy();
+        group = { group_id: 'dgrp_pipeline', name: request.name, config_overlay: {}, created_at: FIXED_NOW };
+        return { result: { group } };
+      }
+      case 'dish_groups.editor.get': return { result: editorState() };
+      case 'dish_groups.editor.change': {
+        const request = raw as DishGroupEditorChangeRequest;
+        expect(request.group_id).toBe(group?.group_id);
+        expect(request.expected_revision).toBe(String(revision));
+        changes.push(request);
+        const change = request.change;
+        if (change.kind === 'membership') {
+          dishes.find(dish => dish.dish_id === change.dish_id)!.group_id = group!.group_id;
+        } else if (change.kind === 'setting') {
+          group!.config_overlay[change.key] = change.value;
+        }
+        revision++;
+        return { result: editorState() };
+      }
+      default: return undefined;
+    }
+  });
+  await page.addInitScript(() => {
+    const fixture = (window as unknown as { __dishGroupFixture: NonNullable<Window['__connectionsFixture']> }).__dishGroupFixture;
+    window.__connectionsFixture = (method, args) => fixture(method, args);
+  });
+  await page.goto(`${HARNESS_URL}?automation=dishes#automation/dishes`);
+  const open = page.getByRole('button', { name: 'Dish groups', exact: true });
+  await open.click();
+  const dialog = page.getByRole('dialog', { name: 'Dish groups', exact: true });
+  await dialog.getByLabel('Group name').fill('Issue pipeline');
+  await dialog.getByRole('button', { name: 'Create group' }).click();
+  for (const dish of dishes) {
+    await dialog.getByLabel('Add existing dish').selectOption(dish.dish_id);
+    await dialog.getByRole('button', { name: 'Add dish to group' }).click();
+    await expect(dialog.getByRole('region', { name: 'Member dishes' }).getByText(dish.name, { exact: true })).toBeVisible();
+  }
+  await dialog.getByLabel('Group value', { exact: true }).fill('owner/next-repo');
+  await dialog.getByRole('button', { name: 'Review change' }).click();
+  const review = dialog.getByRole('region', { name: 'Review setting' });
+  await expect(review.getByRole('heading', { name: 'Review Repository' })).toBeFocused();
+  for (const name of ['Intake', 'Triage']) {
+    const row = review.getByRole('listitem').filter({ hasText: name });
+    await expect(row).toContainText('Uses group value');
+    await expect(row).toContainText('owner/next-repo');
+  }
+  const override = review.getByRole('listitem').filter({ hasText: 'Exceptions' });
+  await expect(override).toContainText('Dish override');
+  await expect(override).toContainText('owner/exceptions');
+  expect(changes.filter(request => request.change.kind === 'setting')).toEqual([]);
+  const save = dialog.getByRole('button', { name: 'Save shared setting' });
+  await expect(save).toBeInViewport();
+  await expect(dialog.getByRole('button', { name: 'Close' })).toBeInViewport();
+  await save.click();
+  await expect(dialog.getByRole('status')).toHaveText('Shared setting saved.');
+  expect(group?.config_overlay.repository).toBe('owner/next-repo');
+  expect(dishes[2]?.config_overlay.repository).toBe('owner/exceptions');
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await expect(open).toBeFocused();
+  await open.click();
+  await expect(dialog.getByLabel('Group value', { exact: true })).toHaveValue('owner/next-repo');
+});
+
+test('Dish groups: what one workflow follows, the triggers\' or the owner\'s choice, on a phone', async ({ page }) => {
+  // D-410 ruling 23, step 23b — a group's workflow entry (§20.1), saved as chosen.
+  await page.setViewportSize({ width: 390, height: 620 });
+  const dishes: Dish[] = [{ dish_id: 'dsh_record', recipe_id: 'record-bill', publisher_id: 'owner', name: 'Record the bill',
+    is_default: true, config_overlay: {}, enabled: true, created_at: FIXED_NOW, group_id: 'dgrp_bills' }];
+  const group: DishGroup = { group_id: 'dgrp_bills', name: 'Bills', config_overlay: {}, created_at: FIXED_NOW };
+  let revision = 0;
+  let olderServer = false;
+  const changes: DishGroupEditorChangeRequest[] = [];
+  const editorState = (): DishGroupEditorState => ({
+    group_id: group.group_id, name: group.name, revision: String(revision),
+    members: [{ dish_id: 'dsh_record', name: 'Record the bill', recipe_name: 'Record the bill', enabled: true, is_main: true }],
+    candidates: [], settings: [],
+    ...(olderServer ? {} : { workflow: { ...(group.workflow_entry ? { entry: group.workflow_entry } : {}), default_entry: 'record' as const } }),
+  });
+  await page.exposeFunction('__dishGroupFixture', (method: string, raw: unknown) => {
+    switch (method) {
+      case 'dishes.list': return { result: { dishes, last_runs: {} } };
+      case 'dish_groups.list': return { result: { editor_available: true, groups: [{ group, member_dish_ids: ['dsh_record'] }] } };
+      case 'dish_groups.editor.get': return { result: editorState() };
+      case 'dish_groups.editor.change': {
+        const request = raw as DishGroupEditorChangeRequest;
+        expect(request.expected_revision).toBe(String(revision));
+        changes.push(request);
+        if (request.change.kind === 'workflow') {
+          if (request.change.entry === null) delete group.workflow_entry;
+          else group.workflow_entry = request.change.entry;
+        }
+        revision++;
+        return { result: editorState() };
+      }
+      default: return undefined;
+    }
+  });
+  await page.addInitScript(() => {
+    const fixture = (window as unknown as { __dishGroupFixture: NonNullable<Window['__connectionsFixture']> }).__dishGroupFixture;
+    window.__connectionsFixture = (method, args) => fixture(method, args);
+  });
+  await page.goto(`${HARNESS_URL}?automation=dishes#automation/dishes`);
+  const open = page.getByRole('button', { name: 'Dish groups', exact: true });
+  await open.click();
+  const dialog = page.getByRole('dialog', { name: 'Dish groups', exact: true });
+  const choice = dialog.getByRole('region', { name: 'Workflow' }).getByLabel('What one workflow follows');
+  // Both choices named, and what holds without one: "Record the bill" starts on a record's event.
+  await expect(choice).toHaveValue('');
+  await expect(choice.locator('option')).toHaveText([
+    'As the triggers start it: each record, across its changes', 'Each record, across its changes', 'Each start, on its own',
+  ]);
+  await choice.selectOption('occurrence');
+  await expect(dialog.getByRole('status')).toHaveText('Workflow choice saved.');
+  await expect(choice).toHaveValue('occurrence');
+  await expect(choice).toBeFocused();
+  expect(changes).toEqual([{ group_id: 'dgrp_bills', expected_revision: '0', change: { kind: 'workflow', entry: 'occurrence' } }]);
+  // Nothing in the dialog is wider than the phone.
+  expect(await dialog.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
+  await expect(choice).toBeInViewport();
+  // Back to the triggers' choice.
+  await choice.selectOption('');
+  await expect(choice).toHaveValue('');
+  expect(changes.at(-1)?.change).toEqual({ kind: 'workflow', entry: null });
+  expect(group.workflow_entry).toBeUndefined();
+  // A server from before workflows says nothing of them.
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  olderServer = true;
+  await open.click();
+  await expect(dialog.getByRole('region', { name: 'Member dishes' })).toBeVisible();
+  await expect(dialog.getByRole('region', { name: 'Workflow' })).toHaveCount(0);
+});
+
+test('Needs you: stalled workflows head the overview on a phone; Close and the quiet period reach the server', async ({ page }) => {
+  // D-410 ruling 23, step 23c — a record's workflow with nothing moving or waiting (§20.2, §20.8).
+  await page.setViewportSize({ width: 390, height: 844 });
+  const calls: Array<{ method: string; args: unknown }> = [];
+  let workflows = [
+    { workflow_id: 'wf_rent', record: { kind: 'work', entity: 'task', id: 't-1' }, title: 'Pay the rent',
+      stall: { at: FIXED_NOW - 3_600_000, reason: 'refused_by_owner', chain_id: 'run-rent', recipe_id: 'pay-bills' } },
+    { workflow_id: 'wf_deal', record: { kind: 'vendor', vendor: 'hubspot', entity: 'deal', connection: 'acme', id: 'd-1' },
+      title: 'Acme renewal with a name long enough to wrap on a phone',
+      stall: { at: FIXED_NOW - 30 * 3_600_000, reason: 'done', chain_id: 'run-deal', recipe_id: 'follow-up-deal' } },
+  ];
+  await page.exposeFunction('__stalledFixture', (method: string, args: unknown) => {
+    calls.push({ method, args });
+    switch (method) {
+      case 'dishes.list': return { result: { dishes: [], last_runs: {} } };
+      case 'execution.workflows.stalled': return { result: { workflows, quiet_after_hours: 24 } };
+      case 'execution.workflows.close': {
+        const { workflow_id } = args as { workflow_id: string };
+        workflows = workflows.filter((workflow) => workflow.workflow_id !== workflow_id);
+        return { result: { workflow: { workflow_id, state: 'ended' } } };
+      }
+      case 'server.setConfigField': return { result: { ok: true } };
+      default: return undefined;
+    }
+  });
+  await page.addInitScript(() => {
+    const fixture = (window as unknown as { __stalledFixture: NonNullable<Window['__connectionsFixture']> }).__stalledFixture;
+    window.__connectionsFixture = (method, args) => fixture(method, args);
+  });
+  await page.goto(`${HARNESS_URL}?automation=dishes#automation`);
+  const card = page.locator('[data-recued-automation-stalled]');
+  await expect(card).toBeVisible();
+  await expect(card.getByText('Task: Pay the rent')).toBeVisible();
+  await expect(card.getByText(/^You declined .+ on /)).toBeVisible();
+  await expect(card.getByText(/^Nothing since .+ on /)).toBeVisible();
+  // Nothing in it is wider than the phone.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await card.getByRole('button', { name: 'Close Task: Pay the rent' }).click();
+  await expect(card.getByText('Task: Pay the rent')).toHaveCount(0);
+  expect(calls.filter((call) => call.method === 'execution.workflows.close')).toEqual([
+    { method: 'execution.workflows.close', args: { workflow_id: 'wf_rent' } }]);
+  const hours = card.locator('[data-recued-stalled-quiet]');
+  await hours.fill('6');
+  await card.locator('[data-recued-stalled-quiet-save]').click();
+  await expect.poll(() => calls.filter((call) => call.method === 'server.setConfigField').map((call) => call.args))
+    .toEqual([{ key: 'workflows.quiet_after_hours', value: 6 }]);
+});
+
+test('a workflow\'s own page: opened from Needs you on a phone, a branch replayed, back to the open ones', async ({ page }) => {
+  // D-410 ruling 23, step 23e — a record's workflow, its branches in order, and "Use this version" (§20.5, §20.7).
+  await page.setViewportSize({ width: 390, height: 844 });
+  const calls: Array<{ method: string; args: unknown }> = [];
+  const knot = (chain_id: string, over: Record<string, unknown> = {}) => ({ chain_id, workflow_id: 'wf_rent', branch_id: 'run-1',
+    recipe_id: 'pay-bills', at: FIXED_NOW - 7_200_000, ended_at: FIXED_NOW - 7_000_000, reason: 'done', decisions: [], ...over });
+  const workflow = { workflow_id: 'wf_rent', entry: 'record', container: 'dish:dsh_pay',
+    record: { kind: 'work', entity: 'task', id: 't-1' }, opened_at: FIXED_NOW - 7_200_000, last_at: FIXED_NOW - 3_600_000,
+    state: 'stalled', state_at: FIXED_NOW - 3_600_000,
+    stall: { at: FIXED_NOW - 3_600_000, reason: 'refused_by_owner', chain_id: 'run-2', recipe_id: 'pay-bills' } };
+  const refused = knot('run-2', { started_by: 'run-1', reason: 'refused_by_owner' });
+  let releaseWorkflow!: () => void;
+  const workflowReady = new Promise<void>(resolve => { releaseWorkflow = resolve; });
+  await page.exposeFunction('__workflowFixture', async (method: string, args: unknown) => {
+    calls.push({ method, args });
+    switch (method) {
+      case 'dishes.list': return { result: { dishes: [], last_runs: {} } };
+      case 'execution.workflows.stalled': return { result: { workflows: [{ workflow_id: 'wf_rent', record: workflow.record,
+        title: 'Pay the rent', stall: workflow.stall }], quiet_after_hours: 24 } };
+      case 'execution.workflows.get':
+        await workflowReady;
+        return { result: { workflow: { workflow, title: 'Pay the rent', branches: [
+        { branch_id: 'run-1', replayable: true, knots: [knot('run-1', { recipe_id: 'record-bill' }), refused] }] } } };
+      case 'execution.workflows.replay': return { result: { run_id: 'run-9' } };
+      case 'execution.workflows.list': return { result: { workflows: [{ workflow, title: 'Pay the rent', last: refused }] } };
+      default: return undefined;
+    }
+  });
+  await page.addInitScript(() => {
+    const fixture = (window as unknown as { __workflowFixture: NonNullable<Window['__connectionsFixture']> }).__workflowFixture;
+    window.__connectionsFixture = (method, args) => fixture(method, args);
+  });
+  await page.goto(`${HARNESS_URL}?automation=dishes#automation`);
+  try {
+    await page.locator('[data-recued-automation-stalled]').getByRole('link', { name: 'Open the workflow' }).click();
+    await expect(page).toHaveURL(/#automation\/workflows\/wf_rent$/);
+    // During the read the shell can hand focus to its main content region.
+    await page.locator('[data-recued-webclient-content]').focus();
+  } finally {
+    releaseWorkflow();
+  }
+  const heading = page.getByRole('heading', { name: 'Task: Pay the rent' });
+  await expect(heading).toBeVisible();
+  // Opened at its address, its heading has the focus.
+  await expect(heading).toBeFocused();
+  await expect(page.locator('[data-recued-workflow-knot="run-2"]').getByText('You declined it')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  const replay = page.locator('[data-recued-workflow-replay="run-1"]');
+  await replay.press('Enter');
+  await expect(page.getByText('Started again.')).toBeVisible();
+  await expect(replay).toBeFocused();
+  expect(calls.filter((call) => call.method === 'execution.workflows.replay')).toEqual([
+    { method: 'execution.workflows.replay', args: { workflow_id: 'wf_rent', branch_id: 'run-1' } }]);
+  await page.getByRole('button', { name: 'Back to Workflows' }).click();
+  await expect(page.locator('[data-recued-workflow-entry="wf_rent"]').getByRole('link', { name: 'Task: Pay the rent' })).toBeVisible();
+  await expect(page).toHaveURL(/#automation\/workflows$/);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+const workflowVersionsFixture = (now: number): void => {
+  const hour = 3_600_000;
+  let workflow: WorkflowView['workflow'] = {
+    workflow_id: 'wf-northwind', entry: 'record', container: 'dish:renewals',
+    record: { kind: 'work', entity: 'task', id: 'northwind' },
+    opened_at: now - 32 * hour, last_at: now - 2 * hour, state: 'stalled',
+    stall: { at: now - hour, reason: 'refused_by_colleague', chain_id: 'renewal-approve', recipe_id: 'weekly-report' },
+  };
+  const knot = (chain_id: string, branch_id: string, hoursAgo: number, recipe_id: string,
+    extras: Partial<WorkflowKnotView> = {}): WorkflowKnotView => ({
+    chain_id, branch_id, workflow_id: workflow.workflow_id, recipe_id, at: now - hoursAgo * hour,
+    ended_at: now - hoursAgo * hour + 900_000, reason: 'done',
+    decisions: [{ decision_id: 'allow-' + chain_id, chain_id, by: 'owner', verdict: 'let_through',
+      at: now - hoursAgo * hour + 120_000 }],
+    ...extras,
+  });
+  const last = knot('renewal-approve', 'renewal-current', 2, 'weekly-report', {
+    reason: 'refused_by_colleague', started_by: 'renewal-current',
+    decisions: [{ decision_id: 'refused-renewal', chain_id: 'renewal-approve', at: now - hour,
+      by: 'colleague', verdict: 'refused',
+      colleague: { name: 'Approve the renewal', answer: 'no', by: 'reviewer@example.test' } }],
+  });
+  const branches: WorkflowView['branches'] = [
+    { branch_id: 'renewal-intake', replayable: true, knots: [
+      knot('renewal-intake', 'renewal-intake', 32, 'daily-brief'),
+      knot('renewal-check', 'renewal-intake', 29, 'weekly-report', { started_by: 'renewal-intake' }),
+      knot('renewal-copy', 'renewal-intake', 25, 'daily-brief', { started_by: 'renewal-check' }),
+    ] },
+    { branch_id: 'renewal-replay', replay_of: 'renewal-intake', replayable: true, knots: [
+      knot('renewal-replay', 'renewal-replay', 22, 'daily-brief'),
+      knot('renewal-replaced', 'renewal-replay', 20, 'weekly-report', {
+        reason: 'replaced', replaced_by: 'renewal-current', decisions: [], started_by: 'renewal-replay',
+      }),
+    ] },
+    { branch_id: 'renewal-current', replayable: true, knots: [knot('renewal-current', 'renewal-current', 3, 'daily-brief'), last] },
+  ];
+  const title = 'Review the Northwind renewal';
+  const others = Array.from({ length: 17 }, (_, index) => {
+    const workflow_id = `wf-open-${index}`;
+    const at = now - (index + 1) * 60_000;
+    const held = index === 10 ? 'owner' : index === 0 ? 'colleague' : undefined;
+    const recipe_id = held || index === 1 ? 'daily-brief' : 'closeout-check';
+    const current: WorkflowView['workflow'] = {
+      workflow_id, entry: 'record', container: `dish:${recipe_id}`,
+      record: { kind: 'work', entity: 'task', id: `other-${index}` },
+      opened_at: now - 48 * hour, last_at: at, state: held || index === 2 ? 'waiting' : 'moving',
+    };
+    const step: WorkflowKnotView = {
+      workflow_id, chain_id: `step-${index}`, branch_id: `version-${index}`, at, recipe_id, decisions: [],
+      ...(held ? { held } : {}),
+      ...(held === 'colleague' ? { waiting_on: 'Logistics' } : {}),
+    };
+    return { workflow: current, title: held === 'owner' ? 'Approve the Oak Street purchase' : `Review renewal ${index + 1}`, last: step };
+  });
+  window.__connectionsFixture = async (method, raw) => {
+    const args = raw as { workflow_id?: string; branch_id?: string };
+    if (method === 'execution.workflows.list') {
+      return { result: { workflows: workflow.state === 'ended' ? others : [...others, { workflow, title, last }] } };
+    }
+    if (method === 'execution.workflows.get') {
+      if (args.workflow_id === workflow.workflow_id) return { result: { workflow: { workflow, title, branches } } };
+      const selected = others.find(row => row.workflow.workflow_id === args.workflow_id);
+      return { result: { workflow: selected ? {
+        workflow: selected.workflow, title: selected.title,
+        branches: [{ branch_id: selected.last.branch_id, replayable: false, knots: [selected.last] }],
+      } : null } };
+    }
+    if (method === 'execution.workflows.replay') {
+      if (args.workflow_id !== workflow.workflow_id || args.branch_id !== 'renewal-intake') {
+        return { error: { code: 'INVALID_PARAMS', message: 'Expected the renewal intake version.' } };
+      }
+      await new Promise<void>(resolve => window.addEventListener('finish-renewal-replay', () => resolve(), { once: true }));
+      return { result: { run_id: 'renewal-restarted' } };
+    }
+    if (method === 'execution.workflows.close') {
+      if (args.workflow_id !== workflow.workflow_id) {
+        return { error: { code: 'INVALID_PARAMS', message: 'Expected the Northwind workflow.' } };
+      }
+      workflow = { ...workflow, state: 'ended', end: { at: now, by: 'owner' } };
+      return { result: { workflow } };
+    }
+    return undefined;
+  };
+};
+
+for (const width of [360, 1280]) {
+  test(`Workflows shows attention first and restores both filters and the exact row on Back at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 620 });
+    await page.clock.setFixedTime(FIXED_NOW);
+    await page.addInitScript(workflowVersionsFixture, FIXED_NOW);
+    await page.goto(`${HARNESS_URL}?automation=delete&settle_reads=1#automation/workflows`);
+
+    const list = page.getByRole('region', { name: 'Workflows', exact: true });
+    const attention = list.getByRole('list', { name: 'Needs attention', exact: true });
+    const owner = attention.getByRole('listitem').filter({ hasText: 'Approve the Oak Street purchase' });
+    const stalled = attention.getByRole('listitem').filter({ hasText: 'Review the Northwind renewal' });
+    await expect(list.getByRole('link')).toHaveCount(18);
+    await expect(owner).toBeInViewport({ ratio: 1 });
+    await expect(stalled).toBeInViewport({ ratio: 1 });
+    await expect(stalled).toContainText('A colleague said no');
+
+    const status = list.getByLabel('Status', { exact: true });
+    await status.focus();
+    await status.selectOption({ label: 'Waiting on you' });
+    await expect(list.getByRole('link')).toHaveText(['Task: Approve the Oak Street purchase']);
+    await expect(status).toBeFocused();
+    await status.selectOption({ label: 'Waiting on a colleague' });
+    await expect(list.getByRole('link')).toHaveText(['Task: Review renewal 1']);
+    await expect(list).toContainText('Logistics');
+    await status.selectOption({ label: 'Waiting' });
+    await expect(list.getByRole('link')).toHaveText([
+      'Task: Approve the Oak Street purchase', 'Task: Review renewal 1', 'Task: Review renewal 3',
+    ]);
+    await status.selectOption({ label: 'Stalled' });
+    await expect(list.getByRole('link')).toHaveText(['Task: Review the Northwind renewal']);
+
+    const recipe = list.getByRole('combobox', { name: 'Show only one Recipe', exact: true });
+    await recipe.fill('closeout');
+    await page.getByRole('option', { name: 'closeout-check', exact: true }).click();
+    await expect(list.getByText('No workflows match these filters.', { exact: true })).toBeVisible();
+    await status.selectOption({ label: 'Running' });
+    await expect(list.getByRole('link')).toHaveCount(13);
+
+    const target = list.getByRole('link', { name: 'Task: Review renewal 17', exact: true });
+    const scroll = () => page.locator('[data-recued-webclient-content]').evaluate(el => el.scrollTop);
+    await target.scrollIntoViewIfNeeded();
+    const top = await scroll();
+    expect(top).toBeGreaterThan(0);
+    const expectReturn = async () => {
+      await expect(page).toHaveURL(/#automation\/workflows$/);
+      await expect(target).toBeFocused();
+      await expect(status).toHaveValue('moving');
+      await expect(recipe).toHaveValue('closeout-check');
+      await expect(list.getByRole('link')).toHaveCount(13);
+      await expect.poll(scroll).toBe(top);
+    };
+    await target.press('Enter');
+    await expect(page.getByRole('heading', { name: 'Task: Review renewal 17', exact: true })).toBeFocused();
+    await page.goBack();
+    await expectReturn();
+    await page.goForward();
+    await page.getByRole('button', { name: 'Back to Workflows', exact: true }).press('Enter');
+    await expectReturn();
+  });
+
+  test(`Workflow detail shows the stalled run, replays the selected version, and restores list focus at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 620 });
+    await page.clock.setFixedTime(FIXED_NOW);
+    await page.addInitScript(workflowVersionsFixture, FIXED_NOW);
+    await page.goto(`${HARNESS_URL}?automation=delete&settle_reads=1#automation/workflows`);
+
+    const workflow = page.getByRole('link', { name: 'Task: Review the Northwind renewal', exact: true });
+    await expect(workflow).toBeInViewport({ ratio: 1 });
+    const scroll = () => page.locator('[data-recued-webclient-content]').evaluate(el => el.scrollTop);
+    const listTop = await scroll();
+    await workflow.press('Enter');
+
+    const stalledRun = page.locator('[data-recued-workflow-stalled-run]');
+    await expect(stalledRun).toHaveAttribute('href', '#logs/renewal-approve');
+    await expect(stalledRun).toBeInViewport({ ratio: 1 });
+    const current = page.getByRole('radio', { name: /^Version 3/ });
+    const intake = page.getByRole('radio', { name: /^Version 1/ });
+    await expect(current).toBeChecked();
+    await expect(page.locator('[data-recued-workflow-knot="renewal-approve"]')).toBeVisible();
+    await expect(page.locator('[data-recued-workflow-knot="renewal-copy"]')).toBeHidden();
+
+    await intake.press('Space');
+    await expect(intake).toBeChecked();
+    await expect(intake).toBeFocused();
+    const replay = page.getByRole('button', { name: /^Use this version:/ });
+    await replay.press('Enter');
+    await expect(replay).toHaveAttribute('aria-busy', 'true');
+    await current.press('Space');
+    await expect(replay).toHaveAttribute('aria-disabled', 'true');
+    await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('execution.workflows.replay'))).toBe(1);
+    await page.evaluate(() => window.dispatchEvent(new Event('finish-renewal-replay')));
+    await expect(replay).not.toHaveAttribute('aria-disabled', 'true');
+    await expect(current).toBeChecked();
+    await expect(stalledRun).toHaveAttribute('href', '#logs/renewal-approve');
+    await intake.press('Space');
+    await expect(page.getByRole('status').filter({ hasText: 'Started again.' }).getByRole('link'))
+      .toHaveAttribute('href', '#logs/renewal-restarted');
+    expect(await page.evaluate(() => window.__app.rpcCallCount('execution.workflows.replay'))).toBe(1);
+
+    await page.goBack();
+    await expect(page).toHaveURL(/#automation\/workflows$/);
+    await expect(workflow).toBeFocused();
+    await expect.poll(scroll).toBe(listTop);
+
+    await workflow.press('Enter');
+    const close = page.getByRole('button', { name: 'Close workflow', exact: true });
+    await expect(close).toBeInViewport({ ratio: 1 });
+    await close.press('Enter');
+    await expect(page.getByText(/You closed it on/)).toBeVisible();
+    await expect(close).toHaveCount(0);
+    await page.getByRole('button', { name: 'Back to Workflows', exact: true }).press('Enter');
+    await expect(workflow).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Workflows', exact: true })).toBeFocused();
+    expect(await page.evaluate(() => window.__app.rpcCallCount('execution.workflows.close'))).toBe(1);
+  });
+}
+
+const doneReviewFixture = (now: number): void => {
+  const hour = 3_600_000;
+  const week = 168 * hour;
+  const workflow = {
+    workflow_id: 'wf-intake', entry: 'record',
+    record: { kind: 'work', entity: 'task', id: 'intake-1' },
+    title: 'Review the Northwind intake', opened_at: now - 9 * 24 * hour, first_recipe_id: 'daily-brief',
+  } satisfies NonNullable<DoneChain['workflow']>;
+  const run = (id: string, hoursAgo: number, recipe: string, extras: Partial<DoneChain> = {}): DoneChain => ({
+    chain_id: id, finished_at: now - hoursAgo * hour, outcome: 'done',
+    run: { recipe_id: recipe, commit_status: 'succeeded' },
+    decisions: [{ decision_id: id + '-decision', chain_id: id,
+      at: now - hoursAgo * hour - 120_000, by: 'owner', verdict: 'let_through' }],
+    ...extras,
+  });
+  const linked = [
+    run('intake-decision', 1, 'daily-brief', { workflow, outcome: 'refused', reason: 'refused_by_colleague',
+      decisions: [{ decision_id: 'veto', chain_id: 'intake-decision', at: now - hour,
+        by: 'colleague', verdict: 'refused', colleague: { name: 'Project approval', answer: 'no', by: 'reviewer@example.test' } }] }),
+    run('intake-check', 5, 'weekly-report', { workflow }),
+    run('intake-verify', 7, 'daily-brief', { workflow }),
+    run('intake-request', 10, 'weekly-report', { workflow }),
+  ];
+  const first: DoneChain[] = [
+    linked[0]!, run('unlinked-run', 3, 'weekly-report'), ...linked.slice(1),
+    { chain_id: 'chat-review', finished_at: now - 12 * hour, outcome: 'refused', reason: 'nobody_answered',
+      conversation: { channel: 'chat', session_id: 'chat_1' }, decisions: [] },
+    run('previous-digest', 30, 'daily-brief'),
+  ];
+  const second = [run('older-digest', 190, 'daily-brief'), run('intake-old', 200, 'daily-brief', { workflow })];
+  window.__connectionsFixture = async (method, raw) => {
+    if (method === 'execution.done.list') {
+      const before = (raw as { before?: number }).before;
+      if (before !== undefined && before !== now - week) {
+        return { error: { code: 'INVALID_PARAMS', message: 'Expected the oldest loaded week as the cursor.' } };
+      }
+      const chains = before === undefined ? first : second;
+      const result: DonePage = {
+        chains, total: chains.length, older: before === undefined,
+        from: (before ?? now) - week, before: before ?? now,
+      };
+      return { result };
+    }
+    if (method === 'execution.workflows.get') return { result: { workflow: {
+      workflow: { ...workflow, container: 'dish:intake', last_at: now - hour, state: 'ended' },
+      title: workflow.title,
+      branches: [{ branch_id: 'intake-branch', replayable: false,
+        knots: [...linked].reverse().map(chain => ({
+          chain_id: chain.chain_id, workflow_id: workflow.workflow_id, branch_id: 'intake-branch',
+          recipe_id: chain.run?.recipe_id, at: chain.finished_at - 900_000, ended_at: chain.finished_at,
+          reason: chain.reason ?? 'done', decisions: chain.decisions,
+        })) }],
+    } } };
+    return undefined;
+  };
+};
+
+for (const width of [360, 1280]) {
+  test(`Automation Done brings review into view and restores weeks, steps and focus at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 620 });
+    await page.clock.setFixedTime(FIXED_NOW);
+    await page.addInitScript(doneReviewFixture, FIXED_NOW);
+    await page.goto(`${HARNESS_URL}?automation=delete&settle_reads=1#automation/done`);
+
+    const workflow = page.locator('[data-recued-done-workflow="wf-intake"]');
+    const open = workflow.getByRole('link', { name: 'Open the workflow', exact: true });
+    await expect(open).toBeInViewport({ ratio: 1 });
+    await expect(page.locator('[data-recued-done-chain="unlinked-run"]')).toBeInViewport({ ratio: 1 });
+    await expect(workflow.getByRole('paragraph').filter({ hasText: /^reviewer@example\.test said no$/ })).toBeVisible();
+    await expect(workflow.getByRole('button', { name: 'Show 4 steps' })).toHaveAttribute('aria-expanded', 'false');
+    await expect(workflow.locator('[data-recued-done-step="intake-request"]')).toBeHidden();
+
+    const recipe = page.getByRole('combobox', { name: 'Show only one Recipe' });
+    await recipe.fill('daily');
+    await page.getByRole('option', { name: 'daily-brief', exact: true }).click();
+    await expect(page.locator('[data-recued-done-chain="unlinked-run"]')).toHaveCount(0);
+    await workflow.getByRole('button', { name: 'Show 2 steps' }).press('Enter');
+
+    await page.getByRole('button', { name: 'Show the 7 days before' }).press('Enter');
+    const older = page.locator('[data-recued-done-chain="older-digest"]');
+    await expect(older).toBeFocused();
+    await expect(older).toBeInViewport();
+    await expect(workflow.getByRole('button', { name: 'Hide 3 steps' })).toHaveAttribute('aria-expanded', 'true');
+    await expect(workflow.locator('[data-recued-done-step]').first()).toHaveAttribute('data-recued-done-step', 'intake-old');
+
+    const scroll = () => page.locator('[data-recued-webclient-content]').evaluate(el => el.scrollTop);
+    const expectReturn = async (link: typeof open, top: number) => {
+      await expect(page).toHaveURL(/#automation\/done$/);
+      await expect(link).toBeFocused();
+      await expect(recipe).toHaveValue('daily-brief');
+      await expect(older).toBeVisible();
+      await expect(workflow.getByRole('button', { name: 'Hide 3 steps' })).toHaveAttribute('aria-expanded', 'true');
+      await expect.poll(scroll).toBe(top);
+      expect(await page.evaluate(() => window.__app.rpcCallCount('execution.done.list'))).toBe(2);
+    };
+
+    const stepLink = workflow.locator('[data-recued-done-step="intake-decision"]').getByRole('link', { name: 'Look at the run' });
+    await stepLink.evaluate(link => link.scrollIntoView({ block: 'start' }));
+    const stepTop = await scroll();
+    expect(stepTop).toBeGreaterThan(0);
+    await stepLink.press('Enter');
+    await expect(page).toHaveURL(/#logs\/intake-decision$/);
+    await page.goBack();
+    await expectReturn(stepLink, stepTop);
+
+    await open.evaluate(link => link.scrollIntoView({ block: 'start' }));
+    const workflowTop = await scroll();
+    await open.press('Enter');
+    await expect(page.getByRole('heading', { name: 'Task: Review the Northwind intake' })).toBeFocused();
+    await page.getByRole('button', { name: 'Back to Done', exact: true }).press('Enter');
+    await expectReturn(open, workflowTop);
+  });
+}
+
+test('a deep-linked schedule opens the assigned dish’s settings', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(now => {
+    const recipeId = 'daily-brief';
+    const schedule: ServerSchedule = {
+      schedule_id: 'monday-client-digest', recipe_id: recipeId, publisher_id: 'owner', dish_id: 'assigned-digest',
+      enabled: true, cron_expression: '30 8 * * 1', created_at: now, last_run_at: null,
+      next_run_at: now + 3_600_000, last_status: null, last_error: null,
+    };
+    window.__connectionsFixture = async (method) => {
+      if (method === 'schedules.list') return { result: { schedules: [schedule] } };
+      if (method === 'schedules.ai_calls.get') return { result: { limit: null, used: 0, resets_at: now + 86_400_000 } };
+      if (method === 'packs.connections.recipe') return { result: { slots: [] } };
+      if (method === 'dishes.list') return { result: { last_runs: {}, dishes: [
+        { dish_id: 'main-digest', recipe_id: recipeId, publisher_id: 'owner', name: 'Main',
+          is_default: true, config_overlay: { board: 'main-board' }, enabled: true, created_at: now },
+        { dish_id: 'assigned-digest', recipe_id: recipeId, publisher_id: 'owner', name: 'Client digest',
+          is_default: false, config_overlay: { board: 'assigned-board' }, enabled: true, created_at: now },
+      ] } };
+      if (method === 'recipe.list') return { result: { recipes: [{
+        recipe_id: recipeId, publisher_id: 'owner', version: 1, recipe_hash: 'digest',
+        recipe: { recipe_id: recipeId, version: 1, ttl: 0,
+          metadata: { name: 'Daily brief', description: '', author: 'owner', supported_platforms: [] },
+          variables: { board: { type: 'text', label: 'Board' } }, output: { render: [] } },
+      }] } };
+      return undefined;
+    };
+  }, FIXED_NOW);
+  await page.goto(`${HARNESS_URL}?automation=rules#automation/schedules/monday-client-digest`);
+  const schedule = page.locator('[data-recued-automation-detail="monday-client-digest"]');
+  const openSettings = schedule.getByRole('button', { name: 'Recipe settings', exact: true });
+  await expect(openSettings).toBeVisible();
+  await openSettings.click();
+  const settings = page.getByRole('dialog', { name: 'Edit config', exact: true });
+  await expect(settings.getByRole('heading', { name: 'Settings of “Client digest”' })).toBeVisible();
+  await expect(settings.getByLabel('Board')).toHaveValue('assigned-board');
+  await settings.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(schedule.getByRole('button', { name: 'Pause', exact: true })).toBeVisible();
+});
+
+test('a recurring recipe skips just the reviewed run and can undo it', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    const run = Date.UTC(2030, 0, 4, 1);
+    const following = Date.UTC(2030, 0, 11, 1);
+    const schedule: ServerSchedule = {
+      schedule_id: 'weekly-report', recipe_id: 'daily-brief', publisher_id: 'recued-core', enabled: true,
+      mode: 'recurring', cron_expression: '0 9 * * 5', time_zone: 'Asia/Hong_Kong',
+      created_at: run - 2 * (following - run), last_run_at: run - (following - run),
+      next_run_at: run, last_status: 'success', last_error: null, occurrence_skip: { can_skip: true },
+    };
+    let firstRequest: ScheduleSkipChange | undefined;
+    window.__connectionsFixture = async (method, raw) => {
+      if (method === 'schedules.list') return { result: { schedules: [structuredClone(schedule)] } };
+      if (method === 'schedules.skip.preview') return { result: {
+        run_at: run, following_run_at: following, time_zone: 'Asia/Hong_Kong', revision: 'previewed-friday',
+      } };
+      if (method !== 'schedules.skip.change') return undefined;
+      const request = raw as ScheduleSkipChange;
+      if (request.schedule_id !== schedule.schedule_id || request.run_at !== run) {
+        return { error: { code: 'conflict', message: 'The reviewed run changed.' } };
+      }
+      if (request.action === 'skip' && request.expected_revision === 'previewed-friday') {
+        if (firstRequest && JSON.stringify(request) !== JSON.stringify(firstRequest)) {
+          return { error: { code: 'conflict', message: 'Retry the original request.' } };
+        }
+        schedule.next_run_at = following;
+        schedule.occurrence_skip = { can_skip: false, pending: { run_at: run, time_zone: 'Asia/Hong_Kong', undo_revision: 'skipped-friday' } };
+        if (!firstRequest) {
+          firstRequest = request;
+          return { error: { code: 'connection_lost', message: 'The reply was lost.' } };
+        }
+      } else if (request.action === 'undo' && request.expected_revision === 'skipped-friday') {
+        schedule.next_run_at = run;
+        schedule.occurrence_skip = { can_skip: true };
+      } else {
+        return { error: { code: 'conflict', message: 'The reviewed run changed.' } };
+      }
+      return { result: { schedule: structuredClone(schedule) } };
+    };
+  });
+  await page.goto(`${HARNESS_URL}?automation=rules#automation/schedules/weekly-report`);
+  const timing = page.getByRole('region', { name: 'Timing', exact: true });
+  const skip = timing.getByRole('button', { name: 'Skip next run', exact: true });
+  await skip.click();
+  const review = timing.getByRole('region', { name: 'Skip this run?', exact: true });
+  await expect(review.getByRole('heading')).toBeFocused();
+  await expect(review).toContainText(/Skip .*Jan 4.*9:00.*Asia\/Hong_Kong/);
+  await expect(review).toContainText(/Following run .*Jan 11.*9:00.*Asia\/Hong_Kong/);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('schedules.skip.change'))).toBe(0);
+  const confirm = review.getByRole('button', { name: 'Skip this run', exact: true });
+  await confirm.click();
+  await expect(timing.getByRole('alert')).toBeVisible();
+  await confirm.click();
+  await expect(timing.getByText(/Skipping .*Jan 4/)).toBeVisible();
+  const undo = timing.getByRole('button', { name: 'Undo skip', exact: true });
+  await expect(undo).toBeFocused();
+  await undo.press('Enter');
+  await expect(skip).toBeFocused();
+  await expect(timing.getByText(/Skipping .*Jan 4/)).toHaveCount(0);
+});
+
+test('Automation saves a mailbox sync requirement on new and existing recurring schedules', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 660 });
+  await page.addInitScript(now => {
+    const recipeId = 'daily-brief';
+    let schedules: ServerSchedule[] = [{
+      schedule_id: 'support-digest', recipe_id: recipeId, publisher_id: 'owner', enabled: true,
+      cron_expression: '0 9 * * *', created_at: now, last_run_at: now - 86_400_000,
+      next_run_at: now + 60_000, last_status: 'skipped', last_error: null,
+      mailbox_sync_skip: { at: now, slug: 'support', reason: 'sync_too_old', last_synced_at: now - 7_200_000 },
+    }];
+    window.__connectionsFixture = async (method, raw) => {
+      if (method === 'schedules.list') return { result: { schedules, mailbox_sync_available: true } };
+      if (method === 'collection.mail.list') return { result: { instances: [
+        { slug: 'support', account_email: 'support@example.test', receive_capable: true, receive_incarnation: 'support-v1', send_capable: false },
+        { slug: 'outbound', account_email: 'outbound@example.test', receive_capable: false, send_capable: true },
+      ] } };
+      if (method === 'recipe.list') return { result: { recipes: [{
+        recipe_id: recipeId, publisher_id: 'owner', version: 1, recipe_hash: 'digest',
+        recipe: { recipe_id: recipeId, version: 1, ttl: 0, variables: {}, output: { render: [] },
+          metadata: { name: 'Daily brief', description: '', author: 'owner', supported_platforms: [] } },
+      }] } };
+      if (method === 'schedules.update') {
+        const input = raw as { schedule_id: string; mailbox_sync?: ServerSchedule['mailbox_sync'] | null };
+        const current = schedules.find(row => row.schedule_id === input.schedule_id)!;
+        const schedule = { ...current, mailbox_sync: input.mailbox_sync ?? undefined };
+        schedules = schedules.map(row => row.schedule_id === schedule.schedule_id ? schedule : row);
+        return { result: { schedule } };
+      }
+      if (method === 'schedules.create') {
+        const input = raw as { cron_expression: string; mailbox_sync?: ServerSchedule['mailbox_sync'] };
+        const schedule: ServerSchedule = { ...schedules[0]!, schedule_id: 'new-support-digest',
+          cron_expression: input.cron_expression, mailbox_sync: input.mailbox_sync, mailbox_sync_skip: undefined,
+          last_status: null, last_run_at: null };
+        if (input.mailbox_sync?.slug !== 'support' || input.mailbox_sync.incarnation !== 'support-v1'
+          || input.mailbox_sync.max_age_minutes !== 55) {
+          return { error: { code: 'bad_request', message: 'The mailbox requirement did not reach the new schedule.' } };
+        }
+        schedules = [...schedules, schedule];
+        return { result: { schedule } };
+      }
+      return undefined;
+    };
+  }, FIXED_NOW);
+  const detail = page.locator('[data-recued-automation-detail]');
+  const requirement = page.getByRole('dialog', { name: 'Mailbox sync requirement' });
+  const choose = (dialog: typeof requirement) => dialog.getByLabel('Require recent mailbox sync');
+  const age = (dialog: typeof requirement) => dialog.getByLabel('Maximum sync age (minutes)');
+  await page.goto(HARNESS_URL + '?automation=rules#automation/schedules/support-digest');
+  await expect(detail.getByText('The most recent mailbox sync was too old.', { exact: false })).toBeVisible();
+  await detail.getByRole('button', { name: 'Set mailbox requirement' }).click();
+  await expect(choose(requirement).getByRole('option', { name: /outbound/ })).toHaveCount(0);
+  await choose(requirement).selectOption('support-v1');
+  await age(requirement).fill('45');
+  await requirement.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(detail.getByText('support · within 45 minutes')).toBeVisible();
+
+  await detail.getByRole('button', { name: 'Edit mailbox requirement' }).click();
+  await expect(choose(requirement)).toHaveValue('support-v1');
+  await expect(age(requirement)).toHaveValue('45');
+  await choose(requirement).selectOption('');
+  await requirement.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(detail.getByRole('button', { name: 'Set mailbox requirement' })).toBeVisible();
+
+  await page.evaluate(() => window.__app.setHash('#automation/schedules'));
+  await page.getByRole('button', { name: 'Add schedule', exact: true }).click();
+  await page.getByLabel('Schedule type', { exact: true }).selectOption('recipe');
+  await page.getByRole('combobox', { name: 'Choose a recipe to automate' }).fill('Daily brief');
+  await page.getByRole('option', { name: /Daily brief/ }).click();
+  const create = page.getByRole('dialog', { name: 'Run a Recipe' });
+  await choose(create).selectOption('support-v1');
+  await age(create).fill('55');
+  await create.getByRole('button', { name: 'Add schedule', exact: true }).click();
+  await expect(page.locator('[data-recued-run-modal-rule-id="new-support-digest"]').first()).toBeVisible();
+});
+
+test('a recurring schedule saves its daily AI call limit and links to the stopped run', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(now => {
+    const schedule: ServerSchedule = {
+      schedule_id: 'budgeted-triage', recipe_id: 'daily-brief', publisher_id: 'recued-core',
+      cron_expression: '0 * * * *', enabled: true, created_at: now,
+      last_run_at: null, next_run_at: now + 3_600_000, last_status: null, last_error: null,
+    };
+    const resets_at = (Math.floor(now / 86_400_000) + 1) * 86_400_000;
+    let limit: number | null = null;
+    let stopped = false;
+    window.addEventListener('fixture-ai-limit-reached', () => { stopped = true; });
+    const allowance = () => ({
+      limit, used: stopped ? 100 : 17, resets_at,
+      ...(stopped ? { last_stop: {
+        run_id: 'budget-stopped-run', stopped_at: now + 60_000, used: 100, limit: 100, resets_at,
+      } } : {}),
+    });
+    window.__connectionsFixture = async (method, raw) => {
+      if (method === 'schedules.list') return { result: { schedules: [schedule] } };
+      if (method === 'schedules.ai_calls.get') return { result: allowance() };
+      if (method === 'schedules.ai_calls.set_limit') {
+        const args = raw as { schedule_id: string; expected_limit: number | null; limit: number | null };
+        if (args.schedule_id !== schedule.schedule_id || args.expected_limit !== limit) {
+          return { error: { code: 'conflict', message: 'Schedule or limit changed.' } };
+        }
+        limit = args.limit;
+        return { result: allowance() };
+      }
+      return undefined;
+    };
+  }, FIXED_NOW);
+  await page.goto(`${HARNESS_URL}?automation=rules#automation/schedules/budgeted-triage`);
+  const panel = page.getByRole('region', { name: 'Daily AI call limit' });
+  await expect(panel).toContainText('17 calls used');
+  await panel.getByRole('button', { name: 'Set limit' }).click();
+  const input = panel.getByRole('spinbutton', { name: 'Maximum AI calls per day' });
+  await input.fill('100');
+
+  await page.evaluate(() => window.__app.fireMessage({ type: 'server_event', event: {
+    kind: 'schedule', op: 'updated', cursor: 9000,
+  } }));
+  await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('schedules.ai_calls.get'))).toBeGreaterThan(1);
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue('100');
+  await panel.getByRole('button', { name: 'Save limit' }).click();
+  await expect(panel).toContainText('17 of 100 calls used');
+  await expect(panel).toContainText(/Resets .* UTC/);
+
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('fixture-ai-limit-reached'));
+    window.__app.fireMessage({ type: 'server_event', event: {
+      kind: 'execution', op: 'error', recipe_id: 'daily-brief', run_id: 'budget-stopped-run', cursor: 9001,
+    } });
+  });
+  await expect(panel).toContainText('100 of 100 calls used');
+  await panel.getByRole('link', { name: 'View stopped run' }).click();
+  await expect(page).toHaveURL(/#logs\/budget-stopped-run$/);
+});
 
 const openTriggerWorkspaceFixture = async (page: Page, mode: 'review' | 'saved' | 'refused'): Promise<void> => {
   await page.addInitScript((scenario) => {
@@ -56,6 +893,7 @@ const openTriggerWorkspaceFixture = async (page: Page, mode: 'review' | 'saved' 
 test('Automation desktop trigger review restores the filters, scroll and last row on Back', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await openTriggerWorkspaceFixture(page, 'review');
+  await page.locator(`[${AUTOMATION_OVERVIEW_MENU}="review"] > summary`).click();
   await page.getByRole('link', { name: 'Review triggers', exact: true }).click();
   await expect(page).toHaveURL(/#automation\/triggers$/);
   const workspace = page.locator('[data-recued-trigger-workspace]');
@@ -158,7 +996,11 @@ for (const result of ['saved', 'refused'] as const) {
   });
 }
 
-const openScheduleWorkspaceFixture = async (page: Page, mode: 'review' | 'saved' | 'refused'): Promise<void> => {
+const openScheduleWorkspaceFixture = async (
+  page: Page,
+  mode: 'review' | 'saved' | 'refused',
+  reviewSection: 'all' | 'schedules' = 'all',
+): Promise<void> => {
   await page.addInitScript(({ mode, now }) => {
     const size = mode === 'review' ? 36 : 2;
     let schedules: ServerSchedule[] = Array.from({ length: size }, (_, index) => ({
@@ -188,7 +1030,7 @@ const openScheduleWorkspaceFixture = async (page: Page, mode: 'review' | 'saved'
       return { result: { schedule } };
     };
   }, { mode, now: FIXED_NOW });
-  const address = mode === 'review' ? '#automation/all' : '&hold_rpc=schedules.update#automation/schedules';
+  const address = mode === 'review' ? `#automation/${reviewSection}` : '&hold_rpc=schedules.update#automation/schedules';
   await page.goto(`${HARNESS_URL}?automation=rules${address}`);
   await page.waitForFunction(() => window.__app?.ready === true);
 };
@@ -327,6 +1169,7 @@ test('Automation keeps new prompt actions in reach through resize, delayed timin
 test('Automation desktop schedule review keeps the filtered list and exact selected row through switching and Back', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await openScheduleWorkspaceFixture(page, 'review');
+  await page.locator(`[${AUTOMATION_OVERVIEW_MENU}="review"] > summary`).click();
   await page.getByRole('link', { name: 'Review schedules', exact: true }).click();
   await expect(page).toHaveURL(/#automation\/schedules$/);
   const workspace = scheduleWorkspace(page);
@@ -382,6 +1225,40 @@ test('Automation desktop schedule review keeps the filtered list and exact selec
   await expect(phoneRow).toBeFocused();
   await expect(phoneRow).toBeInViewport();
   await expect(status).toHaveValue('on');
+});
+
+test('Automation short-phone schedule review brings Pause into view and restores the filtered list on Back', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 620 });
+  await openScheduleWorkspaceFixture(page, 'review', 'schedules');
+  await expect(page.getByRole('button', { name: 'Add schedule', exact: true })).toBeInViewport({ ratio: 1 });
+
+  const recipe = page.getByRole('combobox', { name: 'Show only one Recipe' });
+  const status = page.getByLabel('Status', { exact: true });
+  await recipe.fill('daily');
+  await page.getByRole('option', { name: 'daily-brief', exact: true }).click();
+  await status.selectOption('on');
+
+  const details = page.getByRole('button', { name: 'Details daily-brief (desk-schedule-25)', exact: true });
+  const scrollTop = () => page.locator('[data-recued-webclient-content]').evaluate(root => root.scrollTop);
+  await details.scrollIntoViewIfNeeded();
+  const listScroll = await scrollTop();
+  expect(listScroll).toBeGreaterThan(0);
+
+  const back = page.getByRole('button', { name: 'Back to Schedules', exact: true });
+  for (const returnToList of [() => page.goBack(), () => back.press('Enter')]) {
+    await details.press('Enter');
+    const heading = page.getByRole('heading', { name: 'daily-brief', exact: true });
+    await expect(heading).toBeFocused();
+    await expect(heading).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeInViewport({ ratio: 1 });
+
+    await returnToList();
+    await expect(page).toHaveURL(/#automation\/schedules$/);
+    await expect(details).toBeFocused();
+    await expect(recipe).toHaveValue('daily-brief');
+    await expect(status).toHaveValue('on');
+    await expect.poll(scrollTop).toBe(listScroll);
+  }
 });
 
 for (const result of ['saved', 'refused'] as const) {
@@ -472,6 +1349,7 @@ const autoRunInspector = (page: Page) => autoRunWorkspace(page).getByRole('regio
 test('Automation desktop Auto-run restores the filters, exact timer, focus and scroll on Back', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await openAutoRunWorkspaceFixture(page, 'review');
+  await page.locator(`[${AUTOMATION_OVERVIEW_MENU}="review"] > summary`).click();
   await page.getByRole('link', { name: 'Review auto-run', exact: true }).click();
   const workspace = autoRunWorkspace(page);
   const index = workspace.locator('[data-recued-automation-section="auto_run"]');
@@ -645,8 +1523,8 @@ test('Automation contains narrow navigation, the one list and long rule text', a
   )).toBe(true);
 });
 
-test('Automation is one list by recipe and dish, with filters and a way back from Details', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+test('Automation Overview shows both rules on a phone and returns to the filtered group from Details', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
   await page.goto(`${HARNESS_URL}?automation=dishes`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#automation'));
@@ -654,12 +1532,29 @@ test('Automation is one list by recipe and dish, with filters and a way back fro
   const route = page.locator('[data-recued-automation-route]');
   const group = route.locator('[data-recued-automation-recipe="daily-brief"]');
   const line = group.locator('li[data-recued-automation-dish="dish-e2e-1"]');
-  await expect(line).toBeVisible();
   // A schedule made before D-319 belongs to no dish: it sits under its recipe.
-  await expect(group.locator('[data-recued-automation-row="schedule:schedule-e2e-1"]')).toBeVisible();
+  const schedule = group.locator('[data-recued-automation-row="schedule:schedule-e2e-1"]');
+  const details = line.getByRole('button', { name: /^Details / });
+  const scheduleDetails = schedule.getByRole('button', { name: /^Details / });
+  // Reserve the width taken by a classic scrollbar on a 360px viewport.
+  for (const width of [390, 345, 360]) {
+    await page.setViewportSize({ width, height: 620 });
+    for (const item of [line, schedule, details, scheduleDetails,
+      route.getByRole('button', { name: /^Needs you\b/ }),
+      route.getByRole('button', { name: /^Failing\b/ })]) {
+      await expect(item).toBeInViewport({ ratio: 0.99 });
+    }
+    const tabs = route.getByRole('tablist', { name: 'Automation sections' });
+    expect(await tabs.evaluate(nav => nav.scrollWidth <= nav.clientWidth + 1)).toBe(true);
+  }
   expect(await route.evaluate(
     (element) => element.scrollWidth <= element.clientWidth,
   )).toBe(true);
+  const rowMenu = schedule.locator(`[${AUTOMATION_OVERVIEW_MENU}] > summary`);
+  await rowMenu.press('Enter');
+  await expect(schedule.getByRole('button', { name: /^Remove / })).toBeInViewport({ ratio: 1 });
+  await rowMenu.press('Escape');
+  await expect(rowMenu).toBeFocused();
 
   const off = route.locator('[data-recued-automation-chip="off"]');
   await off.click();
@@ -670,34 +1565,85 @@ test('Automation is one list by recipe and dish, with filters and a way back fro
   await expect(off).toHaveAttribute('aria-pressed', 'false');
   await expect(line).toBeVisible();
 
-  const details = line.locator('[data-recued-automation-action="detail:dish"]');
-  await details.click();
+  const recipe = route.getByRole('combobox', { name: 'Show only one Recipe' });
+  await recipe.fill('daily');
+  await route.getByRole('option', { name: 'daily-brief', exact: true }).click();
+  const on = route.locator('[data-recued-automation-chip="on"]');
+  await on.press('Enter');
+  await details.press('Enter');
   const back = route.locator('[data-recued-automation-back]');
   await expect(back).toHaveText('Back to Overview');
   await expect(page).toHaveURL(/#automation\/dishes\/dish-e2e-1$/);
   await back.click();
   await expect(page).toHaveURL(/#automation\/all$/);
   await expect(details).toBeFocused();
+  await expect(recipe).toHaveValue('daily-brief');
+  await expect(on).toHaveAttribute('aria-pressed', 'true');
+  await details.press('Enter');
+  await page.goBack();
+  await expect(details).toBeFocused();
+  await expect(recipe).toHaveValue('daily-brief');
+  await expect(on).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('Automation Overview keeps its Add trigger through inventory retry and dialog dismissal', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto(`${HARNESS_URL}?automation=rules&automation_recipe_list_response=fail-once-slow-retry#automation/all`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const menu = page.locator(`[${AUTOMATION_OVERVIEW_MENU}="add"]`);
+  const opener = menu.locator('summary');
+  const schedule = menu.getByRole('button', { name: 'Add schedule', exact: true });
+  const trigger = menu.getByRole('button', { name: 'Add trigger', exact: true });
+  await expect(opener).toBeInViewport();
+  await expect(schedule).toBeHidden();
+  await opener.press('Enter');
+  await schedule.press('Enter');
+  const kind = page.getByLabel('Schedule type', { exact: true });
+  await expect(kind).toBeFocused();
+  await kind.selectOption('recipe');
+  const retry = page.locator(`[${AUTOMATION_ADD_RETRY}="schedules"]`);
+  await expect(retry).toBeVisible();
+  await retry.press('Enter');
+  const picker = page.getByRole('combobox', { name: 'Choose a recipe to automate' });
+  await expect(picker).toBeFocused();
+  await picker.fill('Watch pipeline');
+  await page.getByRole('option', { name: /Watch pipeline/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'Run a Recipe' });
+  await expect(dialog.getByRole('tab', { name: 'Schedule' })).toHaveAttribute('aria-selected', 'true');
+  await dialog.getByRole('button', { name: 'Close', exact: true }).press('Enter');
+  await expect(opener).toBeFocused();
+  await expect(schedule).toBeHidden();
+
+  await opener.press('Enter');
+  await trigger.press('Enter');
+  await expect(picker).toBeFocused();
+  await page.getByRole('button', { name: 'Close', exact: true }).press('Enter');
+  await expect(picker).toHaveCount(0);
+  await expect(opener).toBeFocused();
+  await expect(trigger).toBeHidden();
 });
 
 test('Schedule Details returns to the filtered Overview and its exact keyboard stop on desktop', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto(`${HARNESS_URL}?automation=rules#automation/all`);
-  await page.waitForFunction(() => window.__app?.ready === true);
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await openScheduleWorkspaceFixture(page, 'review');
 
   const overview = page.getByRole('tab', { name: /^Overview/ });
   const recipe = page.getByRole('combobox', { name: 'Show only one Recipe' });
   const on = page.locator('[data-recued-automation-chip="on"]');
-  const opener = page.locator('[data-recued-automation-action="detail:schedule"][data-rule-id="schedule-e2e-1"]');
+  const opener = page.locator('[data-recued-automation-action="detail:schedule"][data-rule-id="desk-schedule-25"]');
   const back = page.getByRole('button', { name: 'Back to Overview', exact: true });
+  const content = page.locator('[data-recued-webclient-content]');
   await expect(opener).toBeVisible();
   await recipe.fill('daily');
   await page.getByRole('option', { name: 'daily-brief', exact: true }).click();
   await on.press('Enter');
+  await opener.evaluate(button => button.scrollIntoView({ block: 'center' }));
+  const overviewTop = await content.evaluate(scroller => scroller.scrollTop);
+  expect(overviewTop).toBeGreaterThan(0);
 
   const openSchedule = async () => {
     await opener.press('Enter');
-    await expect(page).toHaveURL(/#automation\/schedules\/schedule-e2e-1$/);
+    await expect(page).toHaveURL(/#automation\/schedules\/desk-schedule-25$/);
     await expect(back).toBeVisible();
   };
   const expectOverview = async () => {
@@ -707,6 +1653,7 @@ test('Schedule Details returns to the filtered Overview and its exact keyboard s
     await expect(on).toHaveAttribute('aria-pressed', 'true');
     await expect(opener).toBeFocused();
     await expect(opener).toBeInViewport();
+    await expect.poll(() => content.evaluate(scroller => scroller.scrollTop)).toBe(overviewTop);
   };
 
   await openSchedule();
@@ -861,12 +1808,13 @@ test('Automation view tabs form one arrow-key keyboard stop', async ({ page }) =
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => window.__app.setHash('#automation'));
 
-  // Two views: Overview and Coming up.
+  // Three views: Overview, Coming up and Done (D-410 ruling 22, step 3c).
   const tabs = page.locator(`[${AUTOMATION_SUBNAV}]`);
   const all = page.locator(`[${AUTOMATION_SUBNAV}="all"]`);
   const comingUp = page.locator(`[${AUTOMATION_SUBNAV}="coming-up"]`);
+  const done = page.locator(`[${AUTOMATION_SUBNAV}="done"]`);
   const panel = page.locator(`[${AUTOMATION_SECTION_PANEL}]`);
-  await expect(tabs).toHaveCount(2);
+  await expect(tabs).toHaveCount(3);
   const tabHeights = await tabs.evaluateAll((nodes) => nodes.map(
     (node) => node.getBoundingClientRect().height,
   ));
@@ -898,10 +1846,15 @@ test('Automation view tabs form one arrow-key keyboard stop', async ({ page }) =
   await expect(all).toHaveAttribute('aria-selected', 'true');
   await expect(all).toBeFocused();
   await page.keyboard.press('End');
-  await expect(comingUp).toBeFocused();
+  await expect(done).toBeFocused();
+  await expect(done).toHaveAttribute('aria-selected', 'true');
   await page.keyboard.press('ArrowRight');
   await expect(all).toHaveAttribute('aria-selected', 'true');
   await expect(all).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(done).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(comingUp).toBeFocused();
 
   // A list by kind (a rule's Details, an older link) has no tab of its own:
   // the nav keeps its one keyboard stop.
@@ -1110,7 +2063,7 @@ test('Automation recovers a failed dish history read without losing focus', asyn
 test('Automation keeps dish rename focus through cancel and save reconciliation', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(
-    `${HARNESS_URL}?automation=dishes&automation_dish_response=slow`,
+    `${HARNESS_URL}?automation=dishes&hold_rpc=dishes.update`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#automation/dishes'));
@@ -1144,9 +2097,10 @@ test('Automation keeps dish rename focus through cancel and save reconciliation'
     name: 'Save name for Morning digest (dish-e2e-1)',
     exact: true,
   });
-  const updatesBefore = await page.evaluate(
-    () => window.__app.rpcCallCount('dishes.update'),
-  );
+  const updatesBefore = await page.evaluate(() => {
+    window.__app.fireMessage({ type: 'server_heartbeat', ts: Date.now() });
+    return window.__app.rpcCallCount('dishes.update');
+  });
   await save.focus();
   await page.keyboard.press('Enter');
 
@@ -1164,6 +2118,7 @@ test('Automation keeps dish rename focus through cancel and save reconciliation'
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('dishes.update')),
   ).toBe(updatesBefore + 1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses!('dishes.update'))).toBe(1);
 
   const renamed = page.getByRole('button', {
     name: 'Rename Evening digest (dish-e2e-1)',
@@ -1270,6 +2225,45 @@ test('Automation preserves a recipe query and caret through live refresh', async
     (input as HTMLInputElement).selectionStart)).toBe(2);
 });
 
+test('Automation keeps a row\'s own buttons and a filter chip focused through live refresh', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?automation=rules`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  await page.evaluate(() => window.__app.setHash('#automation/schedules'));
+  let cursor = 60;
+  const refresh = async (): Promise<void> => {
+    const listCalls = await page.evaluate(() => window.__app.rpcCallCount('schedules.list'));
+    cursor += 1;
+    await page.evaluate((at) => {
+      window.__app.fireMessage({ type: 'server_event', event: { kind: 'automation_rule_changed', cursor: at } });
+    }, cursor);
+    await page.waitForFunction(
+      (before) => window.__app.rpcCallCount('schedules.list') > before,
+      listCalls,
+    );
+  };
+
+  // Every read draws the list again, each server event's among them: a row's
+  // toggle or Remove lost the focus unless it was the one pressed (2026-12-06).
+  for (const action of ['toggle:schedule:off', 'delete:schedule']) {
+    const button = page.locator(
+      `[data-recued-automation-action="${action}"][data-rule-id="schedule-e2e-1"]`,
+    );
+    await button.focus();
+    await expect(button).toBeFocused();
+    await refresh();
+    await expect(button).toBeFocused();
+  }
+
+  // D-319 §5.4 — the one list's filter chips too.
+  await page.evaluate(() => window.__app.setHash('#automation'));
+  const chip = page.locator('[data-recued-automation-chip="on"]');
+  await expect(chip).toBeVisible();
+  await chip.focus();
+  await refresh();
+  await expect(chip).toBeFocused();
+});
+
 test('Automation moves focus into and back from its Add picker', async ({ page, browserName }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => window.__app.setHash('#automation/schedules'));
@@ -1324,20 +2318,24 @@ test('Automation Add inventory retry stays explicit, single-flight, and focus-ow
     name: 'Choose a recipe to automate',
   })).toHaveCount(0);
 
-  const callsBeforeRetry = await page.evaluate(
-    () => window.__app.rpcCallCount('recipe.list'),
-  );
   const retry = page.locator(`[${AUTOMATION_ADD_RETRY}="schedules"]`);
   await retry.focus();
+  const callsBeforeRetry = await page.evaluate(() => {
+    window.__app.holdRpcResponses!('recipe.list');
+    return window.__app.rpcCallCount('recipe.list');
+  });
   await page.keyboard.press('Enter');
   await expect(retry).toHaveText('Retrying…');
   await expect(retry).toHaveAttribute('aria-busy', 'true');
   await expect(retry).toBeFocused();
   await retry.dispatchEvent('click');
   await retry.dispatchEvent('click');
+  await expect.poll(
+    () => page.evaluate(() => window.__app.rpcCallCount('recipe.list')),
+  ).toBe(callsBeforeRetry + 1);
   expect(await page.evaluate(
-    () => window.__app.rpcCallCount('recipe.list'),
-  )).toBe(callsBeforeRetry + 1);
+    () => window.__app.releaseRpcResponses!('recipe.list'),
+  )).toBe(1);
 
   const picker = page.getByRole('combobox', {
     name: 'Choose a recipe to automate',
@@ -1442,13 +2440,17 @@ test('Automation keeps its create modal owned until the command settles', async 
   await expect(html).toHaveAttribute('data-audit-confirm-count', '1');
 });
 
-test('Automation restores the exact schedule toggle after mutation re-list', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+test('Automation Overview restores the exact schedule action through a mutation re-list', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 620 });
   await page.goto(
-    `${HARNESS_URL}?automation=rules&automation_schedule_response=slow`,
+    `${HARNESS_URL}?automation=rules&hold_rpc=schedules.update`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.evaluate(() => window.__app.setHash('#automation/schedules'));
+  await page.evaluate(() => window.__app.setHash('#automation/all'));
+
+  const row = page.locator(`[${AUTOMATION_ROW}="schedule:schedule-e2e-1"]`);
+  const opener = row.locator(`[${AUTOMATION_OVERVIEW_MENU}] > summary`);
+  await opener.press('Enter');
 
   const pause = page.locator(
     '[data-recued-automation-action="toggle:schedule:off"]'
@@ -1471,6 +2473,7 @@ test('Automation restores the exact schedule toggle after mutation re-list', asy
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('schedules.update')),
   ).toBe(before + 1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses!('schedules.update'))).toBe(1);
 
   const resume = page.locator(
     '[data-recued-automation-action="toggle:schedule:on"]'
@@ -1478,18 +2481,32 @@ test('Automation restores the exact schedule toggle after mutation re-list', asy
   );
   await expect(resume).toBeVisible();
   await expect(resume).toBeFocused();
-  await expect(page.locator('[data-recued-automation-state]')).toHaveText('Paused');
+  await expect(row.locator('[data-recued-automation-state]')).toHaveText('Paused');
 
   await page.keyboard.press('Enter');
+  await expect.poll(
+    () => page.evaluate(() => window.__app.rpcCallCount('schedules.update')),
+  ).toBe(before + 2);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses!('schedules.update'))).toBe(1);
   await expect(pause).toBeVisible();
   await expect(pause).toBeFocused();
-  await expect(page.locator('[data-recued-automation-state]')).toHaveText('On');
+  await expect(row.locator('[data-recued-automation-state]')).toHaveText('On');
+  const remove = row.getByRole('button', { name: /^Remove / });
+  await remove.press('Enter');
+  await expect(row.getByRole('button', { name: /^Confirm remove / })).toBeFocused();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('schedules.delete'))).toBe(0);
+  await row.getByRole('button', { name: /^Cancel / }).press('Enter');
+  await expect(remove).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(opener).toBeFocused();
+  await expect(pause).toBeHidden();
+  await expect(row.getByRole('button', { name: /^Details / })).toBeInViewport({ ratio: 0.99 });
 });
 
 test('Automation restores failed schedule mutation focus', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(
-    `${HARNESS_URL}?automation=rules&automation_schedule_response=fail-slow`,
+    `${HARNESS_URL}?automation=rules&automation_schedule_response=fail-slow&hold_rpc=schedules.update`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#automation/schedules'));
@@ -1499,29 +2516,27 @@ test('Automation restores failed schedule mutation focus', async ({ page }) => {
     + '[data-rule-id="schedule-e2e-1"]',
   );
   await pause.focus();
+  await page.evaluate(() => window.__app.fireMessage({ type: 'server_heartbeat', ts: Date.now() }));
   await page.keyboard.press('Enter');
 
   await expect(pause).toHaveText('Pausing…');
   await expect(pause).toBeFocused();
+  await expect.poll(
+    () => page.evaluate(() => window.__app.rpcCallCount('schedules.update')),
+  ).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses!('schedules.update'))).toBe(1);
   await expect(page.getByRole('alert')).toHaveText(
     'Schedule update unavailable.',
   );
   await expect(pause).toHaveText('Pause');
   await expect(pause).toBeFocused();
   await expect(page.locator('[data-recued-automation-state]')).toHaveText('On');
-  await expect.poll(
-    () => page.evaluate(() => window.__app.rpcCallCount('schedules.update')),
-  ).toBe(1);
 });
 
 test('Automation keeps manual watch runs owned through reconciliation', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(
-    `${HARNESS_URL}?automation=rules&automation_watch_response=slow`
-    + '&automation_watch_relist_response=slow',
-  );
+  await page.goto(`${HARNESS_URL}?automation=rules&automation_watch_response=success#automation/triggers`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.evaluate(() => window.__app.setHash('#automation/triggers'));
 
   const row = page.locator(
     `[${AUTOMATION_ROW}="watch:hubspot/deal/main-crm"]`,
@@ -1551,6 +2566,12 @@ test('Automation keeps manual watch runs owned through reconciliation', async ({
     };
   });
   await runNow.focus();
+  const listCallsBefore = await page.evaluate(() => {
+    window.__app.fireMessage({ type: 'server_heartbeat', ts: Date.now() });
+    window.__app.holdRpcResponses!('watch.run_now');
+    window.__app.holdRpcResponses!('watch.list');
+    return window.__app.rpcCallCount('watch.list');
+  });
   await page.keyboard.press('Enter');
 
   await expect(runNow).toHaveText('Running…');
@@ -1580,14 +2601,16 @@ test('Automation keeps manual watch runs owned through reconciliation', async ({
     () => page.evaluate(() => window.__app.rpcCallCount('watch.run_now')),
   ).toBe(1);
 
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses!('watch.run_now'))).toBe(1);
   // The RPC has landed, but the authoritative watch re-list is deliberately
   // still pending. Progress ownership must span that reconciliation gap.
   await expect.poll(
     () => page.evaluate(() => window.__app.rpcCallCount('watch.list')),
-  ).toBeGreaterThan(1);
+  ).toBe(listCallsBefore + 1);
   await expect(runNow).toHaveText('Running…');
   await expect(runNow).toBeFocused();
 
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses!('watch.list'))).toBe(1);
   await expect(runNow).toHaveText('Run now');
   await expect(runNow).not.toHaveAttribute('aria-busy');
   await expect(runNow).toBeFocused();

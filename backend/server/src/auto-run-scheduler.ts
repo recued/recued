@@ -61,6 +61,7 @@ import {
 import { settleWithin, STOP_GRACE_MS } from './lifecycle/settle-within.js';
 import { presentAutomationFailure } from './automation-failure.js';
 import {
+  automatedMailSkipReason,
   decideAutomationFailure,
   type AutomationUnitRef,
 } from './automation-failure-reporter.js';
@@ -694,6 +695,9 @@ export const createServerAutoRunScheduler = (
           outcome = 'skipped';
         } else if (heldForAnswer) {
           outcome = 'held';
+        } else if (automatedMailSkipReason(result) !== undefined) {
+          outcome = 'skipped';
+          notAFailure = true;
         } else if (result.success) {
           // D-268 — a `foreach` is continue-on-error, so a run whose every item
           // was refused reports `success: true` and writes no error. D-237's

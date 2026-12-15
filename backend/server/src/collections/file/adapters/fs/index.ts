@@ -53,7 +53,7 @@ export interface FsAdapterConfig extends FsProbeConfig {
   debounceMs?: number;
 }
 
-const asConfig = (raw: Record<string, unknown>): FsAdapterConfig => {
+export const parseFsAdapterConfig = (raw: Record<string, unknown>): FsAdapterConfig => {
   const path = raw.path;
   if (typeof path !== 'string' || path.length === 0) {
     throw new Error('fs adapter: config.path is required');
@@ -102,11 +102,11 @@ const ensureInsideRoot = (root: string, requested: string): string => {
 export const fsAdapterFactory: FileAdapterFactory = {
   type: 'fs',
   async probeCaps(config) {
-    const parsed = asConfig(config);
+    const parsed = parseFsAdapterConfig(config);
     return probeFsCaps(parsed);
   },
   create(ctx: FileAdapterContext): FileMutationCapable {
-    const config = asConfig(ctx.config);
+    const config = parseFsAdapterConfig(ctx.config);
     const root = resolve(config.path);
     let watcher: FsWatcher | undefined;
     let started = false;

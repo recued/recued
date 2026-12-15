@@ -745,6 +745,17 @@ export interface ExecutionContext {
    *  refused here, in the words it would read at dispatch, rather than held for an
    *  approval that could only end in that refusal. */
   operationRefusal?: (slug: string, operation_key: string) => OperationRefusal | undefined;
+  /** D-410 slice 1a — Pause AI (D-132), or the automation's own pause (§15.3), in words, while it holds every action
+   *  of the AI automation `automation_id` names (§5); undefined while none does. The catalog gateway reads it only for
+   *  a call inside an AI automation, for that automation. Absent: never paused. */
+  aiAutomationPaused?: (automation_id?: string) => string | undefined;
+  /** D-410 slice 10, part 4 — whether the AI automation `automation_id` names has its Auto on now, read live from its
+   *  dish (§1.1): off, a call of a turn that started with it on asks, as in rehearsal. Read where the pause is read.
+   *  Absent: as the call's source says. */
+  aiAutomationAutoOn?: (automation_id?: string) => boolean | undefined;
+  /** D-410 slice 4a — the case a call inside an AI automation works, handed over to the owner, in words (ruling 15);
+   *  undefined while it is not. Read where the pause is read. Absent: never held. */
+  aiAutomationCaseHeld?: (case_id: string) => string | undefined;
   /** Resolve the enrolled API connection's concrete base URL for REST
    *  continuation safety checks. Used by operation-local `link_header`
    *  pagination so GitHub Enterprise / Salesforce instance URLs compare
@@ -805,6 +816,60 @@ export interface ExecutionContext {
    *  op on it goes ahead without asking, under the same conditions as `triggerPreapprovals`. The
    *  host spends a use when it admits. Absent ⇒ these ops ask, as before. */
   chainRules?: import('@recued/contracts').ChainRuleHooks;
+  /** D-410 slice 2 — told, after each call that succeeded in a run nobody watches, which records it made or changed
+   *  (`ledgerStampsFor`). The host stamps them with the run and keeps them while each record exists (§8, §15.6).
+   *  Absent: nothing is kept. Its throw changes no call. */
+  recordLedger?: (stamps: readonly import('@recued/contracts').LedgerStamp[]) => void;
+  /** D-410 slice 9 — did a run nobody watched make or change this record (the ledger `recordLedger` keeps)? Read by the
+   *  owner's lift before it opens a payout for it (§3.6: "a bill a run nobody watched made or changed" asks). Absent,
+   *  or a throw: taken as yes, so a lift opens nothing for a record it cannot clear. */
+  recordFromUnwatchedRun?: (record: import('@recued/contracts').LedgerRecordRef) => boolean;
+  /** D-410 slice 9, part 2 — does the op's proof stand for its terms as they are now (`opProofStands`)? A lift chosen
+   *  on evidence holds only while it does, and an action runs on evidence only then (§3.4, 9 and 10). Absent, or a
+   *  throw: not proven. */
+  opProven?: (ingredient_id: string, operation_id: string, terms_hash: string) => boolean;
+  /** D-410 ruling 16 — the ledger of the evidence the owner's own checks vouched with, so each piece vouches once
+   *  (§3.8): asked before the owner is, and bound just before the action runs. Absent: a check that vouches once refuses,
+   *  since it cannot keep its word. */
+  ownerCheckEvidence?: import('@recued/contracts').OwnerCheckEvidenceHooks;
+  /** D-410 ruling 16, part 2 — the host's reader of a check's evidence that is not a pack's read: mail facts, each with
+   *  why it cannot vouch if it cannot. Absent: such a check refuses, since nothing can vouch. */
+  readOwnerCheckSource?: import('@recued/contracts').OwnerCheckSourceReader;
+  /** D-410 slice 12a, step 1 — the owner's stop list (Purpose, §3.2): one address's entry, or undefined when it is not
+   *  on the list. Absent, or a throw: the list cannot be read, so every message an op declares outreach is refused. */
+  outreachStopListed?: (email: string) => import('@recued/contracts').ContactStopListEntry | undefined;
+  /** D-410 ruling 18 — the AI's second confirmation on a check that vouched, asked for a call the owner's lift would
+   *  open. Absent: no answer, so the lift stays closed for a check the owner asked it to confirm (the owner's choice). */
+  ownerCheckAiConfirm?: import('@recued/contracts').OwnerCheckAiConfirm;
+  /** D-410 ruling 16, part 3 — does this check of the owner's own have a standing test for its definition as it is now
+   *  (`ownerCheckTestStands`)? Only a tested check vouches: what an untested one lets through runs on the owner's word.
+   *  Absent, or a throw: untested. */
+  ownerCheckTested?: (ingredient_id: string, operation_id: string, check_id: string, definition_hash: string) => boolean;
+  /** D-410 ruling 16, part 5c — the host's record of colleagues' answers to a check whose evidence is a person's yes
+   *  (§3.8). Absent, or outside a run: such a check refuses, since the call cannot wait for an answer. A throw refuses,
+   *  as a source that cannot be read does. */
+  ownerCheckPersons?: import('@recued/contracts').OwnerCheckPersonHooks;
+  /** D-410 ruling 22 — a call outside a run that may be held for a colleague's yes (the owner's own chat call): its
+   *  hold's id, the same at every try, so the gate finds the colleague's answer for this very action
+   *  (`ownerCheckAction`). Never a run id: nothing run-scoped reads it. Absent: such a call cannot wait for anyone. */
+  ownerCheckHoldId?: string;
+  /** D-410 slice 8 — Recued's own ledger of payouts (§3.6): read before a Pay out that names a record its vendor
+   *  cannot show, so one record is paid once, and told of each Pay out and Refund that went through, read back from the
+   *  vendor. Absent: nothing is kept, and no record is checked against it. Its throw changes no call that went out. */
+  payoutLedger?: import('@recued/contracts').PayoutLedgerHooks;
+  /** D-410 slice 6 — the address of an AI automation case's sender, as the host keeps it sealed: what a lookup of the
+   *  sender's own records is pointed at (§6). The gate asks only for a turn whose sender passed the sender check.
+   *  Absent, or a throw: no lookup is read. */
+  aiAutomationCaseSender?: (case_id: string) => string | undefined | Promise<string | undefined>;
+  /** D-410 slice 11 — the case behind a run that is no case's turn: one a record an AI automation's case made started
+   *  (ruling 17), followed back through records that rules' runs made in turn. Its `sender`, bare, only while the case's
+   *  mail passed its sender check (§2). The run's calls that act on a record for a person are then held to that sender,
+   *  as the case's own are (§3.4, 11): someone else's order is refused before any ask. Undefined, or a throw: no case
+   *  started the run, or the host cannot say, and the run is checked as before. */
+  aiAutomationRunCase?: (run_id: string) => Promise<{ readonly case_id: string; readonly sender?: string } | undefined>;
+  /** D-410 slice 11 — a call held to a case's sender, refused because its record is not that sender's: the host moves
+   *  the case on the no (ruling 12: it surfaces and is handed over). A throw changes nothing: the refusal stands. */
+  aiAutomationCaseRefused?: (case_id: string, refusal: import('@recued/contracts').OpTermRefusal) => void;
   /** D-339 slice 12a — a read held at its own `always` (a Body's numbers) that the owner lets this
    *  run's caller make without asking: their chats' "Allow" on a Body's page. Asked in the ask branch
    *  only, after the stand-ins above (none covers an `always` hold). Absent ⇒ every such read asks. */
@@ -943,6 +1008,9 @@ export interface ExecutionContext {
   /** Engine-internal — the step ids `stepEffect` made fresh for this run,
    *  computed once at `executeRecipe` start. */
   readFreshSteps?: ReadonlySet<string>;
+  /** D-410 ruling 16, part 5 — every read of this run is fresh, whatever a step's own `cache` says: the run is a check's
+   *  evidence (§3.8: "read fresh, never from a cache"), and its reads decide another call's write. Set by the host. */
+  allReadsFresh?: true;
   stepCache?: {
     store: import('@recued/cache').CacheStore;
     /** Per-slug policy resolver. Typical wiring: a thunk over
@@ -991,6 +1059,8 @@ export interface ExecutionContext {
    *
    *  Spec: D-157 § A.2 + I-6 / I-7. */
   resumeFrom?: {
+    /** The fresh decision after expiry binds the saved call's target and arguments. */
+    approval_recovery?: true;
     /** Exact paused phase. Legacy checkpoints resume sequential steps. */
     execution_phase?: 'trigger' | 'prefetch' | 'sequential';
     trigger_state?: Record<string, unknown>;
@@ -1151,6 +1221,12 @@ export interface StepLog {
     items: number;
     /** Iterations whose inner step reported an error. */
     failed: number;
+    /** Iterations whose mail was skipped because a recipient is paused. */
+    mail_paused?: number;
+    /** D-410 slice 1c — iterations refused because the call contradicted the record it settles. */
+    refused?: number;
+    /** D-410 slice 1c — those refusals, by item, at most `RUN_REFUSALS_MAX`: each one's cause and record. */
+    refusals?: Array<{ index: number; refusal: import('@recued/contracts').OpTermRefusal }>;
   };
 }
 
@@ -1386,10 +1462,23 @@ export interface ExecutionResult {
     /** Run-local PII alias ledger snapshot. The host persists this verbatim on
      * the peer checkpoint so a later answer can restore aliases safely. */
     pii_ledgers?: PiiLedgerStoreSnapshot;
-    /** The conversation id the answer will correlate on. Deterministic, minted
-     *  by the op so a re-run of the same step in the same run reproduces it. */
-    exchange_ref: string;
-    /** What to send, verbatim from the authored step — the host owns delivery. */
-    spec: PeerAskSpec;
-  };
+  } & (
+    | {
+        /** The conversation id the answer will correlate on. Deterministic, minted
+         *  by the op so a re-run of the same step in the same run reproduces it. */
+        exchange_ref: string;
+        /** What to send, verbatim from the authored step — the host owns delivery. */
+        spec: PeerAskSpec;
+        person?: undefined;
+      }
+    | {
+        /** D-410 ruling 16, part 5c — a call the gate held for a colleague's yes (an owner's check whose evidence
+         *  is a person, §3.8). The same hold as a peer's: the owner cannot answer it, only cancel or wait, and on
+         *  their answer the step re-runs and the gate reads it. No conversation, no delivery plan: the host keeps
+         *  the ask. ⇒ A reader of `exchange_ref` / `spec` narrows on this first. */
+        person: import('@recued/contracts').OwnerCheckPersonHold;
+        exchange_ref?: undefined;
+        spec?: undefined;
+      }
+  );
 }

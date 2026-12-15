@@ -4,7 +4,7 @@ import { DAY_MS, RpcError, localDayAsDateOnly, zonedWallClockToEpochMs,
 import type { WorkEntityCrudRpcDeps } from './work-entity-crud-handler.js';
 import type { WorkEntityListQuery } from './storage/work-entity-store.js';
 import { readThroughSourceIds } from './work-entity-read-resolution.js';
-import { commitmentCounterparties } from './work-entity-contact-labels.js';
+import { workEntityCounterpartyLabels } from './work-entity-contact-labels.js';
 
 const scopes: readonly ProjectAttentionScope[] = ['overdue_tasks', 'due_soon_tasks', 'blocking_commitments'];
 const brief = (value: string, size = 200) => { const text = value.replace(/\s+/gu, ' ').trim(); return text.slice(0, size) + (text.length > size ? '…' : ''); };
@@ -67,7 +67,7 @@ export const handleWorkEntityProjectAttention = (
     const query = args.scope === 'overdue_tasks' ? overdue : args.scope === 'due_soon_tasks' ? upcoming : blocking;
     const total = args.scope ? counts[args.scope] : 0;
     const entities: WorkEntity[] = args.scope ? deps.resolver.listByKind(kind, { ...query, limit, offset }) : [];
-    const contacts = kind === 'commitment' ? commitmentCounterparties(entities, deps.contactDisplay) : {};
+    const contacts = kind === 'commitment' ? workEntityCounterpartyLabels('commitment', entities, deps.contactDisplay) : {};
     const items = entities.map(entity => {
       if (entity._kind !== kind || entity._kind !== 'task' && entity._kind !== 'commitment') throw new Error('The attention page returned an unexpected record kind.');
       const source = sources.find(s => s.id === entity.source_id), state = freshness.get(entity.source_id);

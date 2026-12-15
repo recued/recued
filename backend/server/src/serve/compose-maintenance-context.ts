@@ -127,6 +127,8 @@ export type MaintenanceStorageContext = Omit<
   'db'
 > & {
   readonly db: StorageContext['db'] | undefined;
+  /** D-410 ruling 22, step 3b — a dish's History reads who decided each run's held actions. */
+  readonly runDecisionStore?: StorageContext['runDecisionStore'];
 };
 
 export interface ComposeMaintenanceContextOptions {
@@ -198,6 +200,9 @@ export const composeMaintenanceContext = (
         ...(dishGroupStore ? { groupStore: dishGroupStore } : {}),
         ...(dishContextStore ? { contextStore: dishContextStore } : {}),
         auditLog,
+        // D-410 ruling 22, step 3b — the SAME store the gate, the owner's answers and colleagues' write who decided
+        // into: a dish's History reads each run's.
+        ...(storage.runDecisionStore !== undefined ? { runDecisions: storage.runDecisionStore } : {}),
       }
     : undefined;
 

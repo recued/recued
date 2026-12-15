@@ -49,12 +49,15 @@
  *  gap it covers. */
 export const RECEPTION_SECTIONS = [
   { id: 'inbox', label: 'Inbox' },
+  { id: 'replies', label: 'Replies due' },
   { id: 'jobs', label: 'Customer jobs' },
   { id: 'records', label: 'Records' },
   { id: 'signoffs', label: 'Customer sign-offs' },
   { id: 'accounts', label: 'Accounts' },
   { id: 'receivables', label: 'Receivables' },
   { id: 'followups', label: 'Follow-ups' },
+  { id: 'polls', label: 'Availability polls' },
+  { id: 'sessions', label: 'Session sign-ups' },
   { id: 'abuse', label: 'Abuse' },
   { id: 'endpoints', label: 'Endpoints' },
 ] as const;
@@ -63,11 +66,13 @@ export type ReceptionSection = (typeof RECEPTION_SECTIONS)[number]['id'];
 
 export const RECEPTION_CUSTOMER_SECTIONS: readonly ReceptionSection[] = ['jobs','signoffs','accounts','receivables','followups'];
 export const RECEPTION_NAV_GROUPS = [
-  { section: 'inbox',label: 'Inbox' },{ section: 'jobs',label: 'Customer work' },
+  { section: 'inbox',label: 'Inbox' },{ section: 'replies',label: 'Replies due' },
+  { section: 'jobs',label: 'Customer work' },
   { section: 'records',label: 'Records' },{ section: 'endpoints',label: 'Manage' },
 ] as const;
 export const receptionNavGroup = (section: ReceptionSection): ReceptionSection =>
-  RECEPTION_CUSTOMER_SECTIONS.includes(section) ? 'jobs' : section === 'abuse' ? 'endpoints' : section;
+  RECEPTION_CUSTOMER_SECTIONS.includes(section) ? 'jobs'
+    : (section === 'abuse' || section === 'polls' || section === 'sessions') ? 'endpoints' : section;
 
 /** The section a bare `#reception` (or an unknown segment) lands on. */
 export const RECEPTION_DEFAULT_SECTION: ReceptionSection = 'inbox';

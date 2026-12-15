@@ -7,7 +7,7 @@
  *  rows. Leaving them behind would have left the Data route testing behaviour
  *  it no longer hosts, and the new route testing nothing.
  */
-import type { WorkEntity } from '@recued/contracts';
+import type { AiAutomationWaitingItem, WorkEntity } from '@recued/contracts';
 import { describe, expect, it, vi } from 'vitest';
 
 import { bootstrapTodayRoute } from '../bootstrap-today-route.js';
@@ -59,6 +59,8 @@ const makeSubscribe = () => {
 const mount = (
   callers: Partial<TodayCallers>,
   subscribe?: ReturnType<typeof makeSubscribe>['subscribe'],
+  /** Route options beside the callers: D-410's `waiting`. */
+  extra: Partial<Pick<Parameters<typeof bootstrapTodayRoute>[0], 'waiting'>> = {},
 ) => {
   const container = makeFakeEl('div');
   /** A hand-driven clock + visibility surface. The route optional-chains all
@@ -99,6 +101,7 @@ const mount = (
       ...callers,
     } as TodayCallers,
     ...(subscribe ? { subscribe } : {}),
+    ...extra,
   });
   return {
     container, route,
@@ -373,5 +376,93 @@ describe('#today re-reads when the clock moves', () => {
     rig.tick();
     rig.fireVisibility();
     expect(rig.reads()).toBe(1);
+  });
+});
+
+describe('#today waiting to go (D-410 slice 10)', () => {
+  const waitingItem = (over: Partial<AiAutomationWaitingItem> = {}): AiAutomationWaitingItem => ({
+    hold_run_id: 'run-1', state: 'waiting', goes_at: NOW + 10 * 60_000, automation_id: 'dsh_desk', automation_name: 'Front desk',
+    case_id: 'case-1', chat_session_id: 'chat-1', case_name: 'Ana asks about Saturday', what: 'Reply to an email',
+    notice_ask_id: 'ask-1', ...over,
+  });
+  const empty = { workEntityListCaller: async () => ({ entities: [], total: 0 }) };
+  /** Press a button the view drew, found by its action and the notice it answers. */
+  const press = (rig: ReturnType<typeof mount>, action: string, askId: string): void => {
+    expect(rig.html()).toMatch(new RegExp(`<button type="button"\\s+data-recued-today-action="${action}"\\s+data-ask-id="${askId}"`, 'u'));
+    const attrs: Record<string, string> = { 'data-recued-today-action': action, 'data-ask-id': askId };
+    const control = { tagName: 'BUTTON', getAttribute: (k: string) => attrs[k] ?? null };
+    const root = (rig.container.children as Array<Record<string, unknown>>)[0]!;
+    for (const fn of ((root.listeners as Map<string, Array<(e: unknown) => void>>).get('click') ?? [])) {
+      fn({ target: { closest: (sel: string) => sel === '[data-recued-today-action]' ? control : null } });
+    }
+  };
+
+  it('shows what waits to go, read with Today; Stop answers its notice, and the list is read again', async () => {
+    const list = vi.fn().mockResolvedValueOnce({ items: [waitingItem()] }).mockResolvedValue({ items: [] });
+    const answer = vi.fn(async () => ({ ok: true }));
+    const rig = mount(empty, undefined, { waiting: { list, answer } });
+    await rig.route.whenLoaded();
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(rig.html()).toContain('aria-label="Waiting to go"');
+    expect(rig.html()).toContain('<a href="#chat/session/chat-1">Ana asks about Saturday</a>');
+    press(rig, 'today-waiting-stop', 'ask-1');
+    expect(answer).toHaveBeenCalledWith({ ask_id: 'ask-1', option_id: 'stop' });
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(rig.html()).not.toContain('Waiting to go'));
+    rig.route.dispose();
+  });
+
+  it('Stop all answers its notice with Stop all; while a Stop is out the route holds its work, and another press '
+    + 'waits', async () => {
+    let release!: () => void;
+    const answer = vi.fn(() => new Promise<unknown>((resolve) => { release = () => resolve({ ok: true }); }));
+    const list = vi.fn(async () => ({
+      items: [waitingItem(), waitingItem({ hold_run_id: 'run-2', case_id: 'case-2', notice_ask_id: 'ask-2' })],
+    }));
+    const rig = mount(empty, undefined, { waiting: { list, answer } });
+    await rig.route.whenLoaded();
+    expect(rig.route.hasInFlightWork()).toBe(false);
+    press(rig, 'today-waiting-stop-all', 'ask-1');
+    expect(answer).toHaveBeenCalledWith({ ask_id: 'ask-1', option_id: 'stop_all' });
+    expect(rig.route.hasInFlightWork()).toBe(true);
+    press(rig, 'today-waiting-stop', 'ask-2');
+    expect(answer).toHaveBeenCalledTimes(1);
+    release();
+    await vi.waitFor(() => expect(rig.route.hasInFlightWork()).toBe(false));
+    rig.route.dispose();
+  });
+
+  it('reads only its list again when the server says what waits moved, and listens no more once gone', async () => {
+    const { subscribe, listeners } = makeSubscribe();
+    const list = vi.fn(async () => ({ items: [waitingItem()] }));
+    const workEntityListCaller = vi.fn(async () => ({ entities: [], total: 0 }));
+    const rig = mount({ workEntityListCaller }, subscribe, { waiting: { list, answer: vi.fn() } });
+    await rig.route.whenLoaded();
+    const reads = workEntityListCaller.mock.calls.length;
+    expect(list).toHaveBeenCalledTimes(1);
+    listeners.get('ai_automation.waiting_changed')!();
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    expect(workEntityListCaller).toHaveBeenCalledTimes(reads);
+    rig.route.dispose();
+    expect(listeners.has('ai_automation.waiting_changed')).toBe(false);
+  });
+
+  it('what waits keeps Today from saying it is empty; an older server, without the list, does not', async () => {
+    const withItem = mount({ ...empty, openCreateOverlay: vi.fn() }, undefined,
+      { waiting: { list: async () => ({ items: [waitingItem()] }), answer: vi.fn() } });
+    await withItem.route.whenLoaded();
+    expect(withItem.html()).toContain('Waiting to go');
+    expect(withItem.html()).not.toContain('data-today-empty');
+    withItem.route.dispose();
+    const older = mount({ ...empty, openCreateOverlay: vi.fn() }, undefined, {
+      waiting: {
+        list: async () => { throw Object.assign(new Error('Unknown rpc method: ai_automation.waiting.list'), { code: 'unknown_method' }); },
+        answer: vi.fn(),
+      },
+    });
+    await older.route.whenLoaded();
+    expect(older.html()).not.toContain('Waiting to go');
+    expect(older.html()).toContain('data-today-empty');
+    older.route.dispose();
   });
 });

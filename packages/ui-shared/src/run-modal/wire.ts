@@ -10,12 +10,22 @@
  */
 
 import {
+  readScheduleMailboxSyncFields, scheduleMailboxes,
+  SCHEDULE_MAILBOX_AGE_ATTR, SCHEDULE_MAILBOX_ATTR,
+} from '../schedule-mailbox-sync.js';
+import {
   buildTargetRequiredMessage,
   canonicalJSONStringify,
   CRON_PRESETS,
   DEFAULT_MISSED_SCHEDULE_POLICY,
   isMissedSchedulePolicy,
   parsePreparePreapproval,
+  readMonthlyWorkingDay,
+  readWorkingDayClosedDates,
+  workingDayCron,
+  WORKING_DAY_CRON_PRESETS,
+  type ScheduleWorkingDayPreviewRequest,
+  type ServerSchedule,
   PREAPPROVAL_LIMITS,
   type MissedSchedulePolicy,
   type PreparePreapproval,
@@ -58,6 +68,7 @@ import { runChoiceFromLines } from '../connection-lines.js';
 import {
   renderRunModal,
   RUN_MODAL_ACTION_ATTR,
+  RUN_MODAL_ADVANCED_CONFIG_ATTR,
   RUN_MODAL_CONFIG_ATTR,
   RUN_MODAL_CONNECTION_ATTR,
   RUN_MODAL_DISH_ATTR,
@@ -69,16 +80,19 @@ import {
   RUN_MODAL_NEXT_STEP_ATTR,
   RUN_MODAL_PANEL_CLASS,
   RUN_MODAL_REPEAT_ATTR,
+  RUN_MODAL_RESULT_SHORTCUT_ATTR,
   RUN_MODAL_RUN_AT_ATTR,
   RUN_MODAL_RULE_ID_ATTR,
   RUN_MODAL_SCHEDULE_ERROR_ATTR,
+  RUN_MODAL_SCHEDULE_SECONDARY_ATTR,
   RUN_MODAL_TAB_ATTR,
   RUN_MODAL_TARGET_ATTR,
   RUN_MODAL_TARGET_WARNING_ATTR,
   RUN_MODAL_TRIGGER_ERROR_ATTR,
   type RunModalCaps,
+  renderWorkingDayPreview,
 } from './render.js';
-import { RUN_MODAL_STYLES } from './styles.js';
+import { DESKTOP_RULE_EDITOR_MEDIA, RUN_MODAL_STYLES } from './styles.js';
 import { wireFocusTrap, type FocusTrapHandle } from '../focus-trap.js';
 import type {
   RunModalHandle,
@@ -105,6 +119,8 @@ const parseLocalDateTime = (value: string): number | null => {
 };
 
 const RUN_MODAL_STYLES_MARKER = 'data-recued-run-modal-styles';
+const FEEDBACK_ACTIONS = ['view-result', 'view-error', 'view-before-run'];
+const FEEDBACK_ACTION_SELECTOR = FEEDBACK_ACTIONS.map((action) => `[${RUN_MODAL_ACTION_ATTR}="${action}"]`).join(', ');
 
 const errMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
@@ -145,6 +161,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
 
   const caps: RunModalCaps = {
     ...(opts.prefillSource === undefined ? {} : { prefillSource: opts.prefillSource }),
+    ...(opts.submitLabel === undefined ? {} : { submitLabel: opts.submitLabel }),
     desktopFieldGrid: opts.desktopFieldGrid === true,
     canExecute: opts.execute !== undefined,
     canSchedule: opts.schedulesList !== undefined,
@@ -182,7 +199,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
    *  settings, what the owner changed on top. Only the changes are sent. */
   const shownConfigText = (): string => configTextAsDish(
     state.config_text,
-    opts.dishes?.find((dish) => dish.dish_id === state.dish_id)?.config_overlay,
+    opts.dishes?.find((dish) => dish.dish_id === state.dish_id),
   );
   // D-269 — resolved once at open. The server's zone does not change mid-dialog,
   // and re-reading per keystroke would be a thunk call inside a render loop.
@@ -191,6 +208,9 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     if (zone !== undefined && zone.length > 0) state = { ...state, server_time_zone: zone };
   }
   let destroyed = false;
+  let previewGeneration = 0;
+  let previewTimer: ReturnType<typeof setTimeout> | undefined;
+  let initialWorkingDayId = opts.initialWorkingDayScheduleId;
   // Assigned after the first paint (the panel must exist to focus into); the
   // trap traps Tab within the overlay + restores focus to the opener on detach.
   let trap: FocusTrapHandle | null = null;
@@ -200,6 +220,13 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
 
   const overlay = doc.createElement('div');
   overlay.className = 'run-modal-overlay-root';
+  const desktopRuleEditor = doc.defaultView?.matchMedia?.(DESKTOP_RULE_EDITOR_MEDIA);
+  const ruleTabScroll = new Map<RunModalTab, number>();
+  const advancedConfigSelector = `[${RUN_MODAL_ADVANCED_CONFIG_ATTR}]`;
+  let advancedConfigOpen: boolean | undefined;
+  const primaryActionByTab = { run: 'confirm-run', schedule: 'add-schedule', trigger: 'add-trigger' };
+  let unwatchFeedback: (() => void) | undefined;
+  let ruleEditorObserver: ResizeObserver | undefined;
 
   type RunModalFocusIdentity =
     | { kind: 'panel' }
@@ -230,6 +257,12 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       const exact = candidates.find(
         (element) => element.getAttribute(RUN_MODAL_ACTION_ATTR) === identity.value,
       );
+      if (FEEDBACK_ACTIONS.includes(identity.value) && (!exact || exact.closest('[hidden]'))) {
+        const primary = focusIdentityElement({ kind: 'action', value: primaryActionByTab[state.tab] });
+        return primary && !primary.hasAttribute('disabled')
+          ? primary
+          : focusIdentityElement({ kind: 'action', value: 'cancel' });
+      }
       if (exact !== undefined) return exact;
       const toggleFamily = /^(toggle-(?:schedule|trigger)):(?:on|off)$/.exec(
         identity.value,
@@ -295,20 +328,130 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     });
   };
 
+  const watchFeedback = (body: HTMLElement): void => {
+    if (!desktopRuleEditor || typeof IntersectionObserver === 'undefined') return;
+    const button = overlay.querySelector<HTMLElement>(FEEDBACK_ACTION_SELECTOR);
+    if (!button) return;
+    const action = button.getAttribute(RUN_MODAL_ACTION_ATTR);
+    const targetId = button.getAttribute('aria-controls');
+    const feedback = targetId === null ? null : body.querySelector<HTMLElement>(`#${targetId}`);
+    if (action === null || !feedback) return;
+    const shortcut = button.closest<HTMLElement>(`[${RUN_MODAL_RESULT_SHORTCUT_ATTR}]`) ?? button;
+
+    const update = (): void => {
+      if (!shortcut.isConnected) return;
+      const card = feedback.getBoundingClientRect();
+      const scrollport = body.getBoundingClientRect();
+      const hide = !desktopRuleEditor.matches || !feedback.isConnected
+        || (card.top >= scrollport.top && card.bottom <= scrollport.bottom);
+      const restoreFocus = hide && shortcut.contains(doc.activeElement);
+      shortcut.hidden = hide;
+      if (restoreFocus) {
+        focusIdentityElement({ kind: 'action', value: action })?.focus({ preventScroll: true });
+      }
+    };
+    // Check now for focus restoration, then follow scroll and layout changes.
+    update();
+    const observer = new IntersectionObserver(update, { root: body, threshold: 1 });
+    observer.observe(feedback);
+    // Draft edits clear rule errors in place, including when already outside the scrollport.
+    const removals = state.tab !== 'run' && typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(update) : undefined;
+    removals?.observe(body, { childList: true });
+    desktopRuleEditor.addEventListener('change', update);
+    unwatchFeedback = () => {
+      observer.disconnect();
+      removals?.disconnect();
+      desktopRuleEditor.removeEventListener('change', update);
+    };
+  };
+
+  const watchRuleEditor = (body: HTMLElement): void => {
+    const view = doc.defaultView;
+    if (!view || !desktopRuleEditor || typeof ResizeObserver === 'undefined') return;
+    const editor = body.querySelector<HTMLElement>('.run-modal-rule-editor');
+    if (!editor) return;
+
+    const stickyClass = 'run-modal-rule-editor--sticky';
+    const update = (): void => {
+      if (!editor.isConnected) return;
+      const style = view.getComputedStyle(body);
+      const padding = Number.parseFloat(style.scrollPaddingBlockStart)
+        + Number.parseFloat(style.paddingBlockEnd);
+      const fits = desktopRuleEditor.matches
+        && editor.getBoundingClientRect().height <= body.clientHeight - padding;
+      const wasSticky = editor.classList.contains(stickyClass);
+      editor.classList.toggle(stickyClass, fits);
+      const active = doc.activeElement;
+      if (wasSticky && !fits && active && editor.contains(active)) {
+        active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    };
+    // Set the editor position before the repaint restores keyboard focus.
+    update();
+    ruleEditorObserver = new ResizeObserver(update);
+    ruleEditorObserver.observe(body);
+    ruleEditorObserver.observe(editor);
+  };
+
+  const syncScheduleFooter = (): void => {
+    if (state.tab !== 'schedule' || !desktopRuleEditor) return;
+    const secondary = overlay.querySelector?.(`[${RUN_MODAL_SCHEDULE_SECONDARY_ATTR}]`);
+    const footer = secondary?.parentElement;
+    if (!secondary || !footer) return;
+
+    // Move the existing buttons so tab order follows the layout and the draft stays mounted.
+    const before = desktopRuleEditor.matches
+      ? footer.querySelector(`[${RUN_MODAL_ACTION_ATTR}="view-error"], [${RUN_MODAL_ACTION_ATTR}="add-schedule"]`)
+      : null;
+    if (secondary.nextElementSibling === before) return;
+    const focused = secondary.querySelector<HTMLButtonElement>('button:focus');
+    footer.insertBefore(secondary, before);
+    focused?.focus({ preventScroll: true });
+  };
+
   const paint = (restoreFocus: RunModalFocusIdentity | null = null): void => {
     if (destroyed) return;
+    unwatchFeedback?.();
+    unwatchFeedback = undefined;
+    ruleEditorObserver?.disconnect();
+    ruleEditorObserver = undefined;
     for (const picker of refPickers) picker.destroy();
     refPickers = [];
     for (const list of fileRefArrays) list.destroy();
     fileRefArrays = [];
     mailboxLists?.destroy();
     mailboxLists = null;
+    const desktop = desktopRuleEditor?.matches === true;
     const body = overlay.querySelector?.<HTMLElement>('.run-modal-scroll');
-    const scroll = body?.getAttribute('data-run-modal-scroll-tab') === state.tab ? body.scrollTop : 0;
+    const previousTab = body?.getAttribute('data-run-modal-scroll-tab');
+    let scroll = 0;
+    if (body && previousTab === state.tab) {
+      scroll = body.scrollTop;
+    } else if (desktop) {
+      if (body && (previousTab === 'schedule' || previousTab === 'trigger')) {
+        ruleTabScroll.set(previousTab, body.scrollTop);
+      }
+      scroll = ruleTabScroll.get(state.tab) ?? 0;
+    }
+    // Hosts can prefill the dialog before its first visible render.
+    if (desktop && overlay.isConnected) {
+      const previousAdvanced = overlay.querySelector?.<HTMLDetailsElement>(advancedConfigSelector);
+      if (previousAdvanced) advancedConfigOpen = previousAdvanced.open;
+    }
     overlay.innerHTML = renderRunModal(state, opts.recipe, caps, opts.dishes ?? []);
+    if (desktop && advancedConfigOpen !== undefined) {
+      const advanced = overlay.querySelector?.<HTMLDetailsElement>(advancedConfigSelector);
+      if (advanced) advanced.open = advancedConfigOpen;
+    }
+    syncScheduleFooter();
     mountVariablePickers();
     const nextBody = overlay.querySelector?.<HTMLElement>('.run-modal-scroll');
-    if (nextBody) nextBody.scrollTop = scroll;
+    if (nextBody) {
+      nextBody.scrollTop = scroll;
+      watchRuleEditor(nextBody);
+      watchFeedback(nextBody);
+    }
     if (restoreFocus !== null) {
       const target = focusIdentityElement(restoreFocus);
       target?.focus?.({ preventScroll: true });
@@ -376,6 +519,11 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
   const detach = (): void => {
     if (destroyed) return;
     destroyed = true;
+    unwatchFeedback?.();
+    unwatchFeedback = undefined;
+    ruleEditorObserver?.disconnect();
+    ruleEditorObserver = undefined;
+    clearTimeout(previewTimer);
     for (const picker of refPickers) picker.destroy();
     refPickers = [];
     for (const list of fileRefArrays) list.destroy();
@@ -385,6 +533,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     overlay.removeEventListener('click', onClick);
     overlay.removeEventListener('input', onInput);
     overlay.removeEventListener('change', onInput);
+    desktopRuleEditor?.removeEventListener('change', syncScheduleFooter);
     doc.removeEventListener('keydown', onKeydown);
     overlay.remove();
     // Detach the Tab-trap's keydown + restore focus to the opener.
@@ -521,6 +670,8 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       };
       paint(completionFocus);
       opts.onRan?.(result);
+      if (opts.submitLabel !== undefined && opts.onRan !== undefined && result.success
+        && result.awaiting_approval !== true && result.run_terminated === undefined) close();
     } catch (err) {
       if (destroyed) return;
       const completionFocus = captureFocusIdentity();
@@ -544,13 +695,33 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
   ): Promise<void> => {
     if (opts.schedulesList === undefined) return;
     try {
-      const { schedules } = await opts.schedulesList();
+      const { schedules, mailbox_sync_available, working_day_schedules_available, working_day_calendars } = await opts.schedulesList();
       if (destroyed) return;
       state = {
         ...state,
         schedules: recipeSchedules(schedules, opts.recipe.recipe_id),
+        working_day_available: working_day_schedules_available === true && opts.workingDaySchedulePreview !== undefined,
+        can_edit_working_day: opts.schedulesUpdate !== undefined,
+        working_day_calendars,
+        ...(mailbox_sync_available ? {} : { schedule_mailboxes: undefined, schedule_mailbox: undefined }),
       };
       paint(restoreFocus === undefined ? captureFocusIdentity() : restoreFocus);
+      if (initialWorkingDayId !== undefined) {
+        const original = state.schedules?.find(row => row.schedule_id === initialWorkingDayId);
+        initialWorkingDayId = undefined;
+        if (original) editWorkingDay(original);
+      }
+      if (mailbox_sync_available && mailboxCallers && state.schedule_mailboxes === undefined) {
+        try {
+          const mailboxes = scheduleMailboxes(await mailboxCallers.list('mail'));
+          if (!destroyed) {
+            state = { ...state, schedule_mailboxes: mailboxes };
+            paint(captureFocusIdentity());
+          }
+        } catch {
+          // Mailbox choices are optional. The schedule can still be created.
+        }
+      }
     } catch (err) {
       if (destroyed) return;
       state = { ...state, schedules: [], schedule_error: errMessage(err) };
@@ -589,11 +760,99 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     return Promise.resolve();
   };
 
+  const workingDayTiming = (): ScheduleWorkingDayPreviewRequest | null => {
+    if (!state.repeat || !state.working_day_available) return null;
+    const rule = readMonthlyWorkingDay(state.preset_expression.trim().split(/\s+/));
+    if (!rule) return null;
+    const calendar = state.working_day_calendars?.find(row => row.calendar_id === state.working_day_calendar_id);
+    if (state.working_day_calendar_id && !calendar) throw new Error('This closure calendar is unavailable. Reload the schedule.');
+    return {
+      ...(calendar ? { working_day_calendar: { calendar_id: calendar.calendar_id, revision: calendar.revision } }
+        : state.editing_working_day && state.working_day_calendars ? { working_day_calendar: null } : {}),
+      cron_expression: workingDayCron(rule.position, state.working_day_time ?? rule.time),
+      working_day_closed_dates: readWorkingDayClosedDates((state.working_day_dates ?? '').split(/[\s,]+/).filter(Boolean)),
+      ...(state.editing_working_day ? { schedule_id: state.editing_working_day } : {}),
+    };
+  };
+
+  const previewWorkingDay = (): void => {
+    const generation = ++previewGeneration;
+    clearTimeout(previewTimer);
+    const show = (value: RunModalState['working_day_preview']): void => {
+      state = { ...state, working_day_preview: value };
+      const preview = overlay.querySelector('[data-working-day-preview]');
+      if (!preview) return;
+      preview.innerHTML = renderWorkingDayPreview(value);
+      const save = overlay.querySelector<HTMLElement>(`[${RUN_MODAL_ACTION_ATTR}="add-schedule"]`);
+      const ready = typeof value === 'object' && 'next_runs' in value && value.next_runs.length > 0;
+      if (ready && !state.mutating) save?.removeAttribute('aria-disabled');
+      else save?.setAttribute('aria-disabled', 'true');
+    };
+    try {
+      const timing = workingDayTiming();
+      const read = opts.workingDaySchedulePreview;
+      if (!timing || !read) { show(undefined); return; }
+      show('loading');
+      previewTimer = setTimeout(() => {
+        void read(timing).then(result => {
+          if (!destroyed && generation === previewGeneration) show(result);
+        }, err => {
+          if (!destroyed && generation === previewGeneration) show({ error: errMessage(err) });
+        });
+      }, 200);
+    } catch (err) {
+      show({ error: errMessage(err) });
+    }
+  };
+
+  const clearWorkingDayEdit = (): void => {
+    state = { ...state, editing_working_day: undefined, preset_expression: firstPreset, working_day_time: undefined,
+      working_day_dates: undefined, working_day_calendar_id: undefined, working_day_preview: undefined, schedule_error: null };
+    previewGeneration++;
+    clearTimeout(previewTimer);
+  };
+
+  const editWorkingDay = (schedule: ServerSchedule): void => {
+    if (!state.working_day_available || state.mutating || !opts.schedulesUpdate) return;
+    const rule = readMonthlyWorkingDay(schedule.cron_expression.trim().split(/\s+/));
+    if (!rule || schedule.mode === 'one_shot') return;
+    const preset = WORKING_DAY_CRON_PRESETS.find(row => row.position === rule.position)!;
+    state = { ...state, repeat: true, editing_working_day: schedule.schedule_id, preset_expression: preset.expression,
+      working_day_time: rule.time, working_day_dates: schedule.working_day_closed_dates?.join('\n') ?? '',
+      working_day_calendar_id: schedule.working_day_calendar?.calendar_id,
+      working_day_preview: undefined, schedule_error: null };
+    if (desktopRuleEditor?.matches) {
+      const body = overlay.querySelector<HTMLElement>('.run-modal-scroll');
+      if (body) body.scrollTop = 0;
+    }
+    paint({ kind: 'id', value: 'run-modal-preset', selectionStart: null, selectionEnd: null });
+    overlay.querySelector('#run-modal-preset')?.scrollIntoView?.({ block: 'nearest' });
+    previewWorkingDay();
+  };
+
   const addSchedule = (): Promise<void> => {
     if (state.mutating) return Promise.resolve();
+    const addFocus = captureFocusIdentity();
+    let timing: ScheduleWorkingDayPreviewRequest | null;
+    try { timing = workingDayTiming(); }
+    catch (err) {
+      state = { ...state, schedule_error: errMessage(err) };
+      paint(addFocus);
+      return Promise.resolve();
+    }
+    const preview = state.working_day_preview;
+    if (timing && (typeof preview !== 'object' || !('next_runs' in preview) || preview.next_runs.length === 0)) return Promise.resolve();
+    const update = opts.schedulesUpdate;
+    if (timing?.schedule_id) {
+      if (!update) return scheduleNotWired();
+      const id = timing.schedule_id;
+      return runScheduleMutation(async () => {
+        await update({ ...timing, schedule_id: id });
+        clearWorkingDayEdit();
+      }, { kind: 'action', value: 'edit-working-day', ruleId: id });
+    }
     const create = opts.schedulesCreate;
     if (create === undefined) return scheduleNotWired();
-    const addFocus = captureFocusIdentity();
     // D-215 slice 5 — Repeat off ⇒ a ONE-SHOT. The two arms are mutually
     // exclusive at the caller, which is what keeps "one-shot" from being a
     // second concept: it is this toggle, not a second entry point.
@@ -606,9 +865,21 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       paint(addFocus);
       return Promise.resolve();
     }
+    let mailboxSync: ReturnType<typeof readScheduleMailboxSyncFields> = null;
+    if (state.repeat && state.schedule_mailbox) {
+      try {
+        mailboxSync = readScheduleMailboxSyncFields(state.schedule_mailboxes ?? [], state.schedule_mailbox,
+          state.schedule_mailbox_age ?? '30');
+      } catch (error) {
+        state = { ...state, schedule_error: errMessage(error) };
+        paint(addFocus);
+        return Promise.resolve();
+      }
+    }
     return runScheduleMutation(() =>
       create({
         recipe_id: opts.recipe.recipe_id,
+        ...(mailboxSync ? { mailbox_sync: mailboxSync } : {}),
         // Default to the installed recipe's publisher (recipes-route
         // parity); `opts.publisherId` overrides when a host needs it.
         publisher_id: opts.publisherId ?? opts.recipe.publisher_id,
@@ -616,7 +887,9 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
           // `mode` is OMITTED for recurring, not sent as 'recurring': the
           // contract reads absent as recurring, so every pre-slice-5 host
           // and payload stays byte-identical.
-          ? { cron_expression: state.preset_expression }
+          ? { cron_expression: timing?.cron_expression ?? state.preset_expression,
+              ...(timing ? { working_day_closed_dates: timing.working_day_closed_dates } : {}),
+              ...(timing?.working_day_calendar ? { working_day_calendar: timing.working_day_calendar } : {}) }
           // The server SYNTHESIZES `cron_expression` from `run_at`, so the
           // caller never supplies one for a one-shot.
           : { mode: 'one_shot' as const, run_at: runAt! }),
@@ -902,8 +1175,32 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       void confirmRun();
       return;
     }
+    if (FEEDBACK_ACTIONS.includes(action)) {
+      const targetId = actor.getAttribute('aria-controls');
+      const feedback = targetId === null ? null : overlay.querySelector<HTMLElement>(`#${targetId}`);
+      if (feedback) {
+        feedback.focus({ preventScroll: true });
+        feedback.scrollIntoView({ block: 'start', inline: 'nearest' });
+      }
+      return;
+    }
     if (action === 'add-schedule') {
       void addSchedule();
+      return;
+    }
+    if (action === 'edit-working-day') {
+      const schedule = state.schedules?.find(row => row.schedule_id === actor.getAttribute(RUN_MODAL_RULE_ID_ATTR));
+      if (schedule) editWorkingDay(schedule);
+      return;
+    }
+    if (action === 'cancel-working-day' && !state.mutating) {
+      const id = state.editing_working_day;
+      clearWorkingDayEdit();
+      paint({ kind: 'action', value: 'edit-working-day', ...(id ? { ruleId: id } : {}) });
+      return;
+    }
+    if (action === 'preview-working-day') {
+      previewWorkingDay();
       return;
     }
     if (action === 'review-schedule') {
@@ -956,6 +1253,17 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       | (HTMLElement & { value?: string; dataset?: DOMStringMap })
       | null;
     if (target === null || typeof target.hasAttribute !== 'function') return;
+    if (target.hasAttribute(SCHEDULE_MAILBOX_ATTR)) {
+      const value = target.value ?? '';
+      state = { ...state, schedule_mailbox: value };
+      const age = overlay.querySelector<HTMLElement>('[data-schedule-sync-age-field]');
+      if (age) age.hidden = !value;
+      return;
+    }
+    if (target.hasAttribute(SCHEDULE_MAILBOX_AGE_ATTR)) {
+      state = { ...state, schedule_mailbox_age: target.value ?? '' };
+      return;
+    }
     // D-319 — which dish: the fields repaint with its settings.
     if (target.hasAttribute(RUN_MODAL_DISH_ATTR)) {
       const next = target.value ?? '';
@@ -987,12 +1295,34 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       return;
     }
     if (target.hasAttribute(RUN_MODAL_PRESET_ATTR)) {
-      state = {
-        ...state,
-        preset_expression: target.value ?? '',
-        schedule_error: null,
-      };
+      const expression = target.value ?? '';
+      if (expression === state.preset_expression || state.mutating) return;
+      const useWorkingDay = readMonthlyWorkingDay(expression.trim().split(/\s+/)) !== null;
+      const hadWorkingDay = readMonthlyWorkingDay(state.preset_expression.trim().split(/\s+/)) !== null;
+      state = { ...state, preset_expression: expression, schedule_error: null, working_day_preview: undefined };
+      if (useWorkingDay || hadWorkingDay) {
+        const focus = captureFocusIdentity();
+        previewWorkingDay();
+        paint(focus);
+      } else overlay.querySelector?.(`[${RUN_MODAL_SCHEDULE_ERROR_ATTR}]`)?.remove();
+      return;
+    }
+    if (target.hasAttribute('data-working-day-calendar')) {
+      if (state.mutating) return;
+      state = { ...state, working_day_calendar_id: target.value || undefined, schedule_error: null };
       overlay.querySelector?.(`[${RUN_MODAL_SCHEDULE_ERROR_ATTR}]`)?.remove();
+      previewWorkingDay();
+      return;
+    }
+    if (target.hasAttribute('data-working-day-time') || target.hasAttribute('data-working-day-dates')) {
+      if (state.mutating) return;
+      const key = target.hasAttribute('data-working-day-time') ? 'working_day_time' : 'working_day_dates';
+      const value = target.value ?? '';
+      if (state[key] !== value) {
+        state = { ...state, [key]: value, schedule_error: null };
+        overlay.querySelector?.(`[${RUN_MODAL_SCHEDULE_ERROR_ATTR}]`)?.remove();
+        previewWorkingDay();
+      }
       return;
     }
     // D-215 slice 5 — the Repeat toggle repaints (it swaps the control),
@@ -1004,6 +1334,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
         repeat: (target as unknown as { checked?: boolean }).checked === true,
         schedule_error: null,
       };
+      previewWorkingDay();
       paint(repeatFocus);
       return;
     }
@@ -1336,6 +1667,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
   };
   const setPreset = (expression: string): void => {
     state = { ...state, preset_expression: expression };
+    previewWorkingDay();
     paint();
   };
   const setPatternText = (text: string): void => {
@@ -1347,6 +1679,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
    *  Repaints, because it swaps which control is shown. */
   const setRepeat = (repeat: boolean): void => {
     state = { ...state, repeat, schedule_error: null };
+    previewWorkingDay();
     paint();
   };
 
@@ -1360,6 +1693,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
   overlay.addEventListener('click', onClick);
   overlay.addEventListener('input', onInput);
   overlay.addEventListener('change', onInput);
+  desktopRuleEditor?.addEventListener('change', syncScheduleFooter);
   doc.addEventListener('keydown', onKeydown);
 
   paint();

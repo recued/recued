@@ -115,6 +115,7 @@ export const APPROVAL_LINK_ON_APPROVE_ACTIONS = [
   'fire_recipe',
   'quote_signoff',
   'quote_completion',
+  'purchase_request',
 ] as const;
 
 export type ApprovalLinkOnApproveAction =
@@ -131,12 +132,13 @@ export const APPROVAL_LINK_SUPPORTED_ON_APPROVE_ACTIONS = [
   'fire_recipe',
   'quote_signoff',
   'quote_completion',
+  'purchase_request',
 ] as const satisfies readonly ApprovalLinkOnApproveAction[];
 
 /** Quote sign-offs are minted from a frozen quote by the dedicated owner
  * surface. A generic approval form cannot choose or retarget that effect. */
 export const APPROVAL_LINK_AUTHORABLE_ON_APPROVE_ACTIONS =
-  APPROVAL_LINK_SUPPORTED_ON_APPROVE_ACTIONS.filter((action) => action !== 'quote_signoff' && action !== 'quote_completion');
+  APPROVAL_LINK_SUPPORTED_ON_APPROVE_ACTIONS.filter((action) => action !== 'quote_signoff' && action !== 'quote_completion' && action !== 'purchase_request');
 
 export type ApprovalLinkSupportedOnApproveAction =
   (typeof APPROVAL_LINK_SUPPORTED_ON_APPROVE_ACTIONS)[number];
@@ -443,7 +445,7 @@ export const validateApprovalLinkConfig = (
         detail: 'context_raw.summary must be non-empty',
       });
     } else if ((ctx.summary as string).length > (
-      ['quote_signoff','quote_completion'].includes(String((c.on_action as { on_approve_action?: unknown } | undefined)?.on_approve_action))
+      ['quote_signoff','quote_completion','purchase_request'].includes(String((c.on_action as { on_approve_action?: unknown } | undefined)?.on_approve_action))
         ? QUOTE_SIGNOFF_CONTEXT_MAX : APPROVAL_LINK_CONTEXT_SUMMARY_MAX
     )) {
       failures.push({
@@ -628,8 +630,8 @@ export const validateApprovalLinkConfig = (
         detail: `on_action.on_approve_action must be one of ${[...APPROVAL_LINK_ON_APPROVE_ACTION_SET].join(' | ')}`,
       });
     }
-    if ((oa.on_approve_action === 'quote_signoff' || oa.on_approve_action === 'quote_completion') && actionKind !== 'approve_wording') {
-      failures.push({ code: 'on_action_invalid', detail: 'Quote sign-off requires approve_wording (accept or reject).' });
+    if ((oa.on_approve_action === 'quote_signoff' || oa.on_approve_action === 'quote_completion' || oa.on_approve_action === 'purchase_request') && actionKind !== 'approve_wording') {
+      failures.push({ code: 'on_action_invalid', detail: 'This review requires approve_wording (accept or reject).' });
     }
     if (oa.target_kind !== undefined
       && !APPROVAL_WORKFLOW_TARGET_KINDS.includes(oa.target_kind as ApprovalWorkflowTargetKind)) {

@@ -1,0 +1,159 @@
+{
+  "recipe_id": "read-current-video-frame-text",
+  "version": 1,
+  "ttl": 0,
+  "chat_exposed": true,
+  "metadata": {
+    "name": "Read current video frame text",
+    "author": "recued-core",
+    "supported_platforms": [],
+    "min_recued_version": "26.12.14",
+    "budget_ms": 120000,
+    "tags": [
+      "browser",
+      "video",
+      "ocr"
+    ],
+    "description": "Use “Read current video frame text” in Recued. Read text drawn in the current decoded frame of a same-origin video. Give its page and observed video ref or selector. Returns local OCR text, the loaded source, and the playhead position at capture. Playback continues normally. Requires Tesseract and Allow screenshots."
+  },
+  "requires": [],
+  "depends_on": [
+    "recued-core.tesseract"
+  ],
+  "variables": {
+    "page": {
+      "label": "Page",
+      "type": "string",
+      "help": "HTTP/S page URL (opens a tab if needed, subject to approval), or an exact returned page handle. If the URL returns browser_tab_choices, inspect the candidate handles and use the intended tab. Use bridge_id to choose among browsers when passing a URL."
+    },
+    "ref": {
+      "label": "Video reference",
+      "type": "string",
+      "help": "Observed eN reference of the video on this page. Use either ref or selector.",
+      "default": ""
+    },
+    "selector": {
+      "label": "Video selector",
+      "type": "string",
+      "help": "Observed CSS selector for exactly one native video. Use either selector or ref.",
+      "default": ""
+    },
+    "bridge_id": {
+      "label": "Browser",
+      "type": "string",
+      "help": "Optional paired browser ID for a page given by URL.",
+      "default": ""
+    }
+  },
+  "steps": [
+    {
+      "id": "has_selector",
+      "transform": "compare",
+      "left": "{{config.selector}}",
+      "operator": "is_not_empty"
+    },
+    {
+      "id": "has_ref",
+      "transform": "compare",
+      "left": "{{config.ref}}",
+      "operator": "is_not_empty"
+    },
+    {
+      "id": "video_selection",
+      "guard": "{{step.has_selector}} equal {{step.has_ref}}",
+      "fail_reason": "Choose one observed video selector or reference."
+    },
+    {
+      "id": "found",
+      "op": "core.dom.tabs",
+      "args": {
+        "target": "*://*/*",
+        "address": "{{config.page}}",
+        "bridge_id": "{{config.bridge_id}}"
+      },
+      "skip_when": "{{config.page}} not_contains ://"
+    },
+    {
+      "id": "shown",
+      "transform": "any",
+      "conditions": [
+        "{{config.page}} not_contains ://",
+        "{{step.found.tabs}} is_not_empty"
+      ]
+    },
+    {
+      "id": "opened",
+      "op": "core.dom.open",
+      "args": {
+        "target": "*://*/*",
+        "address": "{{config.page}}",
+        "bridge_id": "{{config.bridge_id}}"
+      },
+      "skip_when": "{{step.shown}} equal true"
+    },
+    {
+      "id": "tab",
+      "transform": "coalesce",
+      "values": [
+        "{{step.found.matched_tab.page}}",
+        "{{step.opened.page}}",
+        "{{config.page}}"
+      ]
+    },
+    {
+      "id": "capture",
+      "op": "core.dom.screenshot",
+      "args": {
+        "target": "*://*/*",
+        "page": "{{step.tab}}",
+        "bridge_id": "{{config.bridge_id}}",
+        "ref": "{{config.ref}}",
+        "selector": "{{config.selector}}",
+        "capture": "current_video_frame_ocr"
+      }
+    },
+    {
+      "id": "ocr",
+      "op": "recued-core.tesseract.image.ocr",
+      "args": {
+        "source": "{{step.capture.frame.file_ref}}",
+        "language": "eng"
+      }
+    },
+    {
+      "id": "local_text",
+      "op": "core.storage.file.read-temp",
+      "args": {
+        "ref": "{{step.ocr.file_ref}}"
+      }
+    },
+    {
+      "id": "decoded",
+      "transform": "decode_base64",
+      "input": "{{step.local_text.bytes_b64}}"
+    },
+    {
+      "id": "rows",
+      "transform": "default",
+      "value": {
+        "page": "{{step.capture.page}}",
+        "url": "{{step.capture.url}}",
+        "source_url": "{{step.capture.frame.source_url}}",
+        "time_seconds": "{{step.capture.frame.time_seconds}}",
+        "playback_state": "{{step.capture.playback_state}}",
+        "ocr_regions": "{{step.capture.frame.ocr_regions}}",
+        "frame_sha256": "{{step.capture.frame.sha256}}",
+        "text": "{{step.decoded}}"
+      }
+    }
+  ],
+  "output": {
+    "render": [
+      {
+        "type": "json",
+        "label": "Current video frame text",
+        "source": "step.rows"
+      }
+    ]
+  }
+}

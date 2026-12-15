@@ -440,6 +440,6 @@ export const computeInitialUsage = (
     // The other surfaces keep their scans: they are read ONCE at boot, and
     // `shared_store` / `cache` already read a maintained `size_bytes` column.
     audit: readAuditUsageBytes(db),
-    schedules: tableDataBytes(db, 'schedules'),
+    schedules: tableDataBytes(db, 'schedules') + tableDataBytes(db, 'schedule_closure_calendars'),
   };
 };

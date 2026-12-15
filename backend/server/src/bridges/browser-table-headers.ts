@@ -1,33 +1,110 @@
 import { isBridgeTableSort, type BridgeTableSort } from '@recued/contracts';
+import { displayedChildrenOf } from './browser-data-entries.js';
 import type { OutlineElement } from './page-outline.js';
 
-const role = (node: OutlineElement) => String(node.attrs.role ?? '').trim().split(/\s+/)[0];
-const table = (node: OutlineElement) => node.tag === 'table' || ['table', 'grid', 'treegrid'].includes(role(node) ?? '');
+const role = (node: OutlineElement) => typeof node.attrs.role === 'string' ? node.attrs.role.trim().split(/\s+/)[0] : undefined;
+export const isBrowserTable = (node: OutlineElement) => {
+  const kind = role(node) ?? '';
+  return node.tag === 'table' ? !['presentation', 'none'].includes(kind) : ['table', 'grid', 'treegrid'].includes(kind);
+};
+// Row discovery also stops at native layout tables.
+const table = (node: OutlineElement) => node.tag === 'table' || isBrowserTable(node);
+
+export const declaredCellName = (node: OutlineElement): string => {
+  if (role(node) === 'presentation' || role(node) === 'none') return '';
+  const name = node.attrs['data-recued-labelledby-name'] ?? node.attrs['aria-label'];
+  return typeof name === 'string' ? name.replace(/\s+/g, ' ').trim() : '';
+};
+
+export const displayedTableCells = (row: OutlineElement, cells: OutlineElement[], allowPhysicalOrder = false):
+  OutlineElement[] | undefined => {
+  const order = displayedChildrenOf(row);
+  const columns = order?.axis === 'columns'
+    || allowPhysicalOrder && order?.axis === undefined && order?.direction === 'left-to-right';
+  if (!order || !columns || order.children.length !== cells.length
+    || row.attrs['aria-colindex'] !== undefined || row.attrs['aria-rowindex'] !== undefined
+    || order.children.some(({ child }) => !cells.includes(child)
+      || child.attrs['aria-colindex'] !== undefined || child.attrs['aria-rowindex'] !== undefined)) return undefined;
+  return order.children.map(({ child }) => child);
+};
+
+const span = (cell: OutlineElement, name: 'colspan' | 'rowspan', max: number) => {
+  const raw = cell.attrs[name] ?? cell.attrs['aria-' + name];
+  if (name === 'rowspan' && typeof raw === 'string' && /^\s*\+?0+\s*$/.test(raw)) return Infinity;
+  const value = Number(raw ?? 1);
+  return Number.isInteger(value) && value >= 1 ? Math.min(max, value) : 1;
+};
+
 const text = (node: OutlineElement): string => {
   const pending = [...node.children].reverse(), parts: string[] = [];
   while (pending.length) {
     const child = pending.pop()!;
     if (child.kind === 'text') parts.push(child.text);
-    else if (child.tag === 'br' || child.tag === 'hr') parts.push(' ');
-    else if (!child.structuralOnly && !['iframe', 'frame', 'input', 'select', 'textarea'].includes(child.tag)) pending.push(...[...child.children].reverse());
+    else if (child.tag === 'br' || child.tag === 'hr' || isBrowserTable(child)) parts.push(' ');
+    else if (!child.structuralOnly && !['iframe', 'frame', 'input', 'select', 'textarea'].includes(child.tag)) {
+      const imageName = child.tag === 'svg' ? child.attrs['data-recued-svg-label'] : child.tag === 'img' ? child.attrs.alt : undefined;
+      if (typeof imageName === 'string' && imageName) parts.push(' ' + imageName + ' ');
+      else pending.push(...[...child.children].reverse());
+    }
   }
   return parts.join('').replace(/\s+/g, ' ').trim();
 };
 
+/** Bind the native header IDs Bridge resolved to the visible cells of that table. */
+export const declaredTableCellHeaders = (
+  allowed: ReadonlySet<OutlineElement>, parents: WeakMap<OutlineElement, OutlineElement>,
+) => {
+  const tableOf = (cell: OutlineElement): OutlineElement | undefined => {
+    for (let parent = parents.get(cell); parent !== undefined; parent = parents.get(parent)) {
+      if (parent.tag === 'table') return parent;
+    }
+  };
+  const byTable = new WeakMap<OutlineElement, Map<string, string | null>>();
+  for (const header of allowed) {
+    if (header.tag !== 'th' || typeof header.attrs.id !== 'string') continue;
+    const table = tableOf(header);
+    if (!table || !isBrowserTable(table)) continue;
+    let names = byTable.get(table);
+    if (!names) { names = new Map(); byTable.set(table, names); }
+    names.set(header.attrs.id, names.has(header.attrs.id) ? null : text(header) || declaredCellName(header));
+  }
+  const bound = new WeakMap<OutlineElement, string[]>();
+  for (const cell of allowed) {
+    const refs = cell.attrs.headers;
+    if (!['td', 'th'].includes(cell.tag) || typeof refs !== 'string' || !refs.trim()) continue;
+    const table = tableOf(cell);
+    const names = table ? byTable.get(table) : undefined;
+    if (!names) continue;
+    const labels = [...new Set(refs.trim().split(/[\t\n\f\r ]+/))].slice(0, 16)
+      .flatMap(id => {
+        const label = id === cell.attrs.id ? undefined : names.get(id);
+        return label ? [label] : [];
+      });
+    if (labels.length) bound.set(cell, labels);
+  }
+  return bound;
+};
+
 /** Summarize only observed headers. The host marker proves span metadata was
  * preserved; older captures supply header texts without claiming alignment. */
-export const browserTableHeaders = (root: OutlineElement, sourceComplete: boolean): {
-  headers?: string[]; columns?: string[]; columns_complete?: boolean; sort?: BridgeTableSort;
+export const browserTableHeaders = (root: OutlineElement, sourceComplete: boolean, forOutline = false): {
+  headers?: string[]; columns?: string[]; columns_complete?: boolean; sort?: BridgeTableSort; spansRows?: true; ownsMembers?: true;
 } => {
   const nativeTable = root.tag === 'table';
   const rows: Array<{ node: OutlineElement; inHead: boolean; group: OutlineElement }> = [];
   const pending = [{ node: root, inHead: false, group: root }];
-  let visited = 0, bounded = true;
+  let visited = 0, bounded = true, spansRows = false, ownsMembers = false;
   while (pending.length) {
     const { node, inHead, group } = pending.pop()!;
     if (++visited > 5_000) { bounded = false; break; }
     if (node.structuralOnly || node !== root && table(node)) continue;
     if (node.structuralIncomplete || ['iframe', 'frame', 'input', 'select', 'textarea'].includes(node.tag)) bounded = false;
+    const owns = node.attrs['aria-owns'];
+    if (!nativeTable && typeof owns === 'string' && owns.trim()
+      && (node === root || role(node) === 'row' || role(node) === 'rowgroup')) ownsMembers = true;
+    if (!nativeTable && !spansRows && ['columnheader', 'rowheader', 'cell', 'gridcell'].includes(role(node) ?? '')) {
+      spansRows = span(node, 'rowspan', 5_000) > 1;
+    }
     if (nativeTable ? node.tag === 'tr' : role(node) === 'row') rows.push({ node, inHead, group });
     const section = nativeTable ? ['thead', 'tbody', 'tfoot'].includes(node.tag) : role(node) === 'rowgroup';
     for (const child of [...node.children].reverse()) if (child.kind === 'element') {
@@ -60,6 +137,9 @@ export const browserTableHeaders = (root: OutlineElement, sourceComplete: boolea
       else nodes.push(...[...child.children].reverse());
     }
     const header = !body && cells.length > 0 && (inHead || cells.every(cell => cell.tag === 'th' || role(cell) === 'columnheader'));
+    const displayed = header && !nativeTable && root.attrs['aria-rowcount'] === undefined
+      ? displayedTableCells(node, cells, spansRows) : undefined;
+    const ordered = displayed ?? cells;
     if (!header) body = true;
     if (header && layout.length >= 8) bounded = false;
     const row = new Map<number, string>();
@@ -69,13 +149,7 @@ export const browserTableHeaders = (root: OutlineElement, sourceComplete: boolea
     }
     let column = 0;
     let rowStart = columnNumber(node.attrs['aria-colindex']);
-    const span = (cell: OutlineElement, name: string, max: number) => {
-      const raw = cell.attrs[name] ?? cell.attrs['aria-' + name];
-      if (name === 'rowspan' && typeof raw === 'string' && /^\s*\+?0+\s*$/.test(raw)) return Infinity;
-      const value = Number(raw ?? 1);
-      return Number.isInteger(value) && value >= 1 ? Math.min(max, value) : 1;
-    };
-    for (const cell of cells) {
+    for (const cell of ordered) {
       const across = span(cell, 'colspan', 100);
       const position = columnNumber(cell.attrs['aria-colindex']) ?? rowStart;
       rowStart = undefined;
@@ -100,12 +174,12 @@ export const browserTableHeaders = (root: OutlineElement, sourceComplete: boolea
         bounded = false;
         break;
       }
-      const value = header ? text(cell) : '';
+      const value = header ? text(cell) || declaredCellName(cell) : '';
       if (header) { if (headers.length < 8 && value.length <= 80) headers.push(value); else bounded = false; }
       const direction = typeof cell.attrs['aria-sort'] === 'string' ? cell.attrs['aria-sort'].trim().toLowerCase() : undefined;
       if (sortHeaders.length < 2 && (direction === 'ascending' || direction === 'descending' || direction === 'other')
         && (cell.tag === 'th' || role(cell) === 'columnheader' || role(cell) === 'rowheader')) {
-        const label = (header ? value : text(cell)) || String(cell.attrs['aria-label'] ?? '').trim();
+        const label = (header ? value : text(cell)) || declaredCellName(cell);
         sortHeaders.push({ header: label, direction });
       }
       const down = span(cell, 'rowspan', 5_000);
@@ -119,7 +193,9 @@ export const browserTableHeaders = (root: OutlineElement, sourceComplete: boolea
     for (const position of row.keys()) observed.add(position);
     if (header && layout.length < 8) layout.push(row);
   }
-  const aligned = root.attrs['data-recued-table-layout'] === '1';
+  // The DOM capture alone cannot prove the full column alignment when
+  // authors declare members outside the captured table.
+  const aligned = root.attrs['data-recued-table-layout'] === '1' && !ownsMembers;
   const columns: string[] = [];
   if (aligned && layout.length) {
     const positions = [...observed].sort((a, b) => a - b);
@@ -134,7 +210,11 @@ export const browserTableHeaders = (root: OutlineElement, sourceComplete: boolea
     }
   }
   const sort = sortHeaders.length === 1 && isBridgeTableSort(sortHeaders[0]) ? sortHeaders[0] : undefined;
-  if (!headers.length && !columns.length) return sort ? { sort } : {};
+  const spanNote = forOutline && spansRows;
+  const ownershipNote = forOutline && ownsMembers;
+  if (!headers.length && !columns.length && !spanNote && !ownershipNote) return sort ? { sort } : {};
   return { ...(headers.length ? { headers } : {}), ...(columns.length ? { columns } : {}),
-    columns_complete: aligned && layout.length > 0 && bounded && sourceComplete, ...(sort ? { sort } : {}) };
+    columns_complete: aligned && layout.length > 0 && bounded && sourceComplete,
+    ...(sort ? { sort } : {}), ...(spanNote ? { spansRows: true as const } : {}),
+    ...(ownershipNote ? { ownsMembers: true as const } : {}) };
 };

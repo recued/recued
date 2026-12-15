@@ -8,6 +8,20 @@
   "orientation": "any",
   "background_color": "#FBF4EE",
   "theme_color": "#2A1F1A",
-  "icons": [],
+  "icons": [
+    { "src": "./icons/recued-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "./icons/recued-512.png", "sizes": "512x512", "type": "image/png" }
+  ],
+  "share_target": {
+    "action": "./share-file",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [{ "name": "file", "accept": ["image/*", "application/pdf", ".pdf"] }]
+    }
+  },
   "categories": ["productivity", "utilities"]
 }

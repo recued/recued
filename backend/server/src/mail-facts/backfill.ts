@@ -2,7 +2,9 @@
  * D-315 §6.3 — Backfill: a template's mail that already arrived, read by the
  * same passes as new mail (ruling 13).
  *
- *   - **The owner picks the period**, as far back as mail is still stored.
+ *   - **The owner picks the period**, as far back as mail is still stored:
+ *     to the oldest email a mailbox holds (D-413 slice 4; nothing ages out
+ *     since D-403). A longer period reads what there is.
  *     Stored mail in it is walked across every mailbox; a condition of the
  *     template the stored copy can decide is tested first, and only an email
  *     that may match is read again from its provider (§4.4) and written by the
@@ -26,7 +28,9 @@
  *     email and template did not change stays as it was, the AI's answers
  *     included, so a second backfill over the same period costs the fetches
  *     and changes nothing.
- *   - One job at a time: each email read again is a provider call. One that
+ *   - One job at a time: each email read again is a provider call — on one
+ *     connection kept for the job where the provider keeps one (D-413, IMAP:
+ *     one sign-in, where a read each signed in once per email). One that
  *     runs recipes tells each email as it came: an email whose facts wait on
  *     the AI is told when the AI answers, and the job waits for that before
  *     the next email.
@@ -44,6 +48,7 @@ import type {
 } from '@recued/contracts';
 
 import type { MailCollection } from '../collections/mail/mail-collection.js';
+import type { MailMessageReader } from '../collections/mail/provider.js';
 import type { MailFactStore } from '../storage/mail-fact-store.js';
 import { mailFactEmailDate, type MailFactWriter } from './fact-writer.js';
 import { contentFingerprint, mailFactEmailAt } from './mail-ingest.js';
@@ -56,8 +61,6 @@ const PAGE = 500;
 /** The moves one email is followed through while it is read: each is another
  *  fetch, and the move ledger never leads back to an id it left. */
 const MAX_MOVES = 3;
-/** When no mailbox says, a mailbox keeps a year (`DEFAULT_MAIL_RETENTION_DAYS`). */
-const DEFAULT_MAX_DAYS = 365;
 
 export interface MailFactBackfillDeps extends StoredEmailDeps {
   readonly store: Pick<MailFactStore, 'getTemplate' | 'factsForEmail' | 'getEmailLedger' | 'factRecordsForEmail' | 'emailsWithTemplateFacts' | 'emailMovedTo'>;
@@ -67,7 +70,6 @@ export interface MailFactBackfillDeps extends StoredEmailDeps {
    *  own and drafts: the conversation with the email chat door, in the owner's
    *  mailboxes. Absent ⇒ none. */
   readonly skip?: (record: CollectionRecord) => boolean;
-  readonly retentionDays?: (slug: string) => number | null;
   readonly now: () => number;
   readonly mintId?: () => string;
   /** The job moved; the screens refresh (coalesced by the caller). */
@@ -118,11 +120,14 @@ export const createMailFactBackfill = (deps: MailFactBackfillDeps): MailFactBack
     }
   };
 
-  const maxDays = (): number => {
-    const days = deps.mailboxes()
-      .map((mailbox) => deps.retentionDays?.(mailbox.slug) ?? null)
-      .filter((value): value is number => value !== null && value > 0);
-    return days.length > 0 ? Math.max(...days) : DEFAULT_MAX_DAYS;
+  /** D-413 slice 4 — how far back a backfill reaches: to the oldest email any mailbox holds, a day at least. */
+  const reach = (): { max_days: number; oldest_at?: number } => {
+    const oldest = deps.mailboxes()
+      .map((mailbox) => mailbox.oldestStoredAt())
+      .filter((at): at is number => at !== null);
+    if (oldest.length === 0) return { max_days: 1 };
+    const at = Math.min(...oldest);
+    return { max_days: Math.max(1, Math.ceil((deps.now() - at) / DAY_MS)), oldest_at: at };
   };
 
   /** The stored emails of the period that may meet the template's conditions —
@@ -191,13 +196,22 @@ export const createMailFactBackfill = (deps: MailFactBackfillDeps): MailFactBack
     mailbox: MailCollection,
     record_id: string,
     first: boolean,
+    reader?: MailMessageReader,
   ): Promise<{ readonly moved: string } | null> => {
     const ref = { slug: mailbox.slug, record_id };
     const movedOn = (): { readonly moved: string } | null => {
       const moved = deps.store.emailMovedTo(ref);
       return moved === null ? null : { moved: moved.record_id };
     };
-    const stored = await readStoredEmail(deps, mailbox, record_id);
+    // D-413 slice 4 — a read again is a read like any other: paced, so years of mail keep to the share of the provider's
+    // limit a first read keeps (Gmail: 60 of 4,000 units a minute), and new mail keeps coming. A stop ends the wait.
+    const paceRead = mailbox.provider.paceRead;
+    if (paceRead !== undefined) {
+      await Promise.race([paceRead.call(mailbox.provider), new Promise<void>((resolve) => { endWait = resolve; })]);
+      endWait = null;
+      if (cancelled) return null;
+    }
+    const stored = await readStoredEmail(deps, mailbox, record_id, reader);
     if (first) current.read += 1;
     // Stopped while it fetched: no wait below would hear it.
     if (cancelled) return null;
@@ -272,13 +286,23 @@ export const createMailFactBackfill = (deps: MailFactBackfillDeps): MailFactBack
     const emails = await candidates(template, since);
     current.total = emails.length;
     progress();
-    for (const { mailbox, record_id } of emails) {
-      if (cancelled) break;
-      // A move leads on once each time; the ledger never leads back.
-      let at: string | null = record_id;
-      for (let moves = 0; at !== null && moves <= MAX_MOVES && !cancelled; moves += 1) {
-        at = (await readOne(current, template, mailbox, at, moves === 0))?.moved ?? null;
+    // D-413 — one reader per mailbox for the job, where its provider keeps one; closed however the job ends.
+    const readers = new Map<MailCollection, MailMessageReader | undefined>();
+    const readerOf = (mailbox: MailCollection): MailMessageReader | undefined => {
+      if (!readers.has(mailbox)) readers.set(mailbox, mailbox.provider.openMessageReader?.());
+      return readers.get(mailbox);
+    };
+    try {
+      for (const { mailbox, record_id } of emails) {
+        if (cancelled) break;
+        // A move leads on once each time; the ledger never leads back.
+        let at: string | null = record_id;
+        for (let moves = 0; at !== null && moves <= MAX_MOVES && !cancelled; moves += 1) {
+          at = (await readOne(current, template, mailbox, at, moves === 0, readerOf(mailbox)))?.moved ?? null;
+        }
       }
+    } finally {
+      await Promise.allSettled([...readers.values()].map((reader) => reader?.close()));
     }
   };
 
@@ -292,9 +316,8 @@ export const createMailFactBackfill = (deps: MailFactBackfillDeps): MailFactBack
       if (!template.active) {
         throw new MailFactBackfillError('bad_request', 'Switch the template on first: a backfill reads with the templates that are on.');
       }
-      const limit = maxDays();
-      if (!Number.isInteger(request.days) || request.days < 1 || request.days > limit) {
-        throw new MailFactBackfillError('bad_request', `days must be a whole number from 1 to ${limit}`);
+      if (!Number.isSafeInteger(request.days) || request.days < 1) {
+        throw new MailFactBackfillError('bad_request', 'days must be a whole number of days, 1 or more');
       }
       cancelled = false;
       const current: MutableJob = {
@@ -328,7 +351,7 @@ export const createMailFactBackfill = (deps: MailFactBackfillDeps): MailFactBack
       return snapshot(current);
     },
 
-    state: () => ({ job: job === null ? null : snapshot(job), max_days: maxDays() }),
+    state: () => ({ job: job === null ? null : snapshot(job), ...reach() }),
 
     cancel: (job_id) => {
       if (job === null || job.job_id !== job_id) return null;

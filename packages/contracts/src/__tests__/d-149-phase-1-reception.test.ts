@@ -82,6 +82,9 @@ describe('D-149 P1 — RECEPTION_HIGH_ASSURANCE_AUDIT_KINDS closed list (§ N.3)
       'endpoint.disabled',
       'endpoint.revoked',
       'endpoint.extended',
+      'endpoint.calendar_check_updated',
+      'endpoint.intake_details_updated',
+      'endpoint.file_version_replaced',
       'endpoint.expired',
       'endpoint.token_rotated',
       'form_submission.received',
@@ -136,19 +139,39 @@ describe('D-149 P1 — RECEPTION_TABLES inventory', () => {
   const expected: ReadonlyArray<ReceptionTableName> = [
     'public_endpoint_registry',
     'public_endpoint_access_log',
+    'reception_file_download_link',
+    'reception_file_download_set',
+    // 9e5a949857 — a reviewed copy of a note, shared through a download link (created at boot, so the schema
+    // test's both directions hold).
+    'reception_note_share',
+    'reception_file_download_set_member',
+    'reception_file_download_set_activity',
+    // 3a5f53c034 — a named recipient's emailed code and browser session for a download link (created at boot, so
+    // the schema test's both directions hold).
+    'reception_file_download_code',
+    'reception_file_download_session',
+    'reception_calendar_busy_link',
     'reception_form_definition',
     'reception_intake_recipe_pair',
     'reception_form_submission',
     'reception_drop_blob_metadata',
+    'reception_document_requests',
+    'reception_document_validity',
+    // dc408f285e — a document request's shared checklist, one per checklist link (created at boot, so the schema test's
+    // both directions hold).
+    'reception_document_checklists',
     'reception_approval_intent',
     'reception_status_projection',
     'reception_rate_limiter',
     'reception_ip_block_list',
     // D-240 slice 3b — the endpoint → LOOKUP-recipe binding.
     'reception_lookup_recipe_pair',
+    // 09f285c548 — a new version of a received file, requested through Reception (created at boot, so the schema
+    // test's both directions hold).
+    'reception_file_version_requests',
   ];
 
-  it('lists exactly eleven tables in spec order (D-210 A.8 slice 4c drops the booking table)', () => {
+  it('lists every Reception table in schema order', () => {
     expect(RECEPTION_TABLES).toEqual(expected);
   });
 

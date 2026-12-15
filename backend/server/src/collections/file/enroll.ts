@@ -27,6 +27,7 @@ import type {
 import type { CollectionInstanceStore } from '../instance-store.js';
 import type { FileAdapterRegistry } from './adapter-registry.js';
 import { probeAdapter } from './adapter-registry.js';
+import type { FolderPathService } from './folder-path.js';
 import { RECEIVED_FILE_SLUG } from './watched-folders.js';
 
 const ADAPTER_TYPES: readonly FileAdapterType[] = [
@@ -40,6 +41,8 @@ const SLUG_RE = /^[a-z0-9][a-z0-9\-_]{0,63}$/;
 export interface EnrollDeps {
   instances: CollectionInstanceStore;
   adapters: FileAdapterRegistry;
+  folderPath?: FolderPathService;
+  isChangingFolderPath?: (slug: string) => boolean;
   /** Called after a successful enroll — gives the composition root
    *  a chance to start the adapter on the live Collection registry.
    *  Optional so unit tests don't need live wiring. */
@@ -73,6 +76,30 @@ const requireSlug = (value: unknown): string => {
     );
   }
   return slug;
+};
+
+const checkFolderPathIdle = (deps: EnrollDeps, slug: string): void => {
+  if (deps.isChangingFolderPath?.(slug))
+    throw new RpcError('conflict', 'A folder path change is in progress.', 409);
+};
+
+const folderPathRequest = (deps: EnrollDeps, args: unknown) => {
+  const service = deps.folderPath;
+  if (!service) throw new RpcError('not_configured', 'Folder path changes are unavailable on this server.', 503);
+  const request = requireConfig(args);
+  return { service, slug: requireSlug(request.slug), path: requireString(request.path, 'path'), revision: request.revision };
+};
+
+export const handleFileFolderPathPreview = (deps: EnrollDeps, args: unknown) => {
+  const { service, slug, path } = folderPathRequest(deps, args);
+  return service.preview({ slug, path });
+};
+
+export const handleFileFolderPathApply = (deps: EnrollDeps, args: unknown) => {
+  const { service, slug, path, revision } = folderPathRequest(deps, args);
+  if (typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision))
+    throw new RpcError('bad_request', 'Preview the folder before changing its path.', 400);
+  return service.apply({ slug, path, revision });
 };
 
 const requireAdapterType = (value: unknown): FileAdapterType => {
@@ -111,7 +138,7 @@ const toRow = (
 
 /** Map adapter probe failures to a 422 so the caller can render a
  *  specific error rather than a generic 500. Config-shape errors
- *  (from the asConfig call inside the factory) surface as 400. */
+ *  from the adapter factory surface as 400. */
 const classifyProbeError = (err: unknown): RpcError => {
   const msg = err instanceof Error ? err.message : String(err);
   // Adapter-specific probe guards throw with "adapter: field required".
@@ -129,6 +156,7 @@ export const handleFileEnroll = async (
   probe_result: FileCollectionCaps;
 }> => {
   const slug = requireSlug(args.slug);
+  checkFolderPathIdle(deps, slug);
   const adapter_type = requireAdapterType(args.adapter_type);
   const config = requireConfig(args.config);
   // A folder's records are the collection `('file', <slug>)`, and the files
@@ -166,6 +194,8 @@ export const handleFileEnroll = async (
     throw classifyProbeError(err);
   }
 
+  checkFolderPathIdle(deps, slug);
+  if (deps.instances.get('file', slug)) throw new RpcError('conflict', 'This file source was already connected.', 409);
   const stored = deps.instances.upsert({
     platform: 'file',
     slug,
@@ -210,6 +240,7 @@ export const handleFileUpdate = async (
   },
 ): Promise<{ instance: CollectionInstanceRow; re_probed: boolean }> => {
   const slug = requireSlug(args.slug);
+  checkFolderPathIdle(deps, slug);
   const patch = requireConfig(args.config_patch);
   const reprobe = Boolean(args.reprobe);
 
@@ -222,6 +253,7 @@ export const handleFileUpdate = async (
     );
   }
 
+  const incarnation = deps.instances.getIncarnation?.('file', slug);
   const nextConfig = { ...existing.config, ...patch };
   let caps: FileCollectionCaps = existing.caps as FileCollectionCaps;
   let re_probed = false;
@@ -243,14 +275,21 @@ export const handleFileUpdate = async (
     }
   }
 
+  checkFolderPathIdle(deps, slug);
+  const current = deps.instances.get('file', slug);
+  if (!current || current.created_at !== existing.created_at || current.adapter_type !== existing.adapter_type
+    || deps.instances.getIncarnation?.('file', slug) !== incarnation
+    || JSON.stringify(current.config) !== JSON.stringify(existing.config)) {
+    throw new RpcError('conflict', 'This file source changed. Refresh it and try again.', 409);
+  }
   const stored = deps.instances.upsert({
     platform: 'file',
     slug,
     adapter_type: existing.adapter_type,
     config: nextConfig,
-    caps,
-    auth_state: existing.auth_state,
-    last_synced_at: existing.last_synced_at,
+    caps: re_probed ? caps : current.caps,
+    auth_state: current.auth_state,
+    last_synced_at: current.last_synced_at,
   });
 
   return {
@@ -271,6 +310,7 @@ export const handleFileDelete = async (
   args: { slug?: unknown },
 ): Promise<{ ok: true }> => {
   const slug = requireSlug(args.slug);
+  checkFolderPathIdle(deps, slug);
   const existing = deps.instances.get('file', slug);
   if (!existing) {
     throw new RpcError(
@@ -293,6 +333,7 @@ export const handleFileResync = async (
   auth_state: CollectionAuthState;
 }> => {
   const slug = requireSlug(args.slug);
+  checkFolderPathIdle(deps, slug);
   const deletedDuringResync = (): RpcError => new RpcError(
     'not_found',
     `collection.file.resync: instance '${slug}' was deleted during resync`,
@@ -323,6 +364,7 @@ export const handleFileResync = async (
     probeError = err;
   }
 
+  checkFolderPathIdle(deps, slug);
   // The probe is awaited external work. Re-read before writing so a delete
   // cannot be undone and an update cannot be overwritten with stale config.
   const current = deps.instances.get('file', slug);

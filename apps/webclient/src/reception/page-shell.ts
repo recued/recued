@@ -55,11 +55,15 @@ import {
   buildShareCards,
   type Conn,
   type EndpointSummary,
+  type OutlookBookingCalendarOption,
+  type OutlookBookingCalendarRef,
   type ReceptionEndpointCreateResult,
   type ReceptionEndpointKind,
   type ReceptionEndpointPreviewResult,
   type ReceptionEndpointRotateReason,
   type ReceptionEndpointRotateResult,
+  type ReceptionEndpointSetCalendarCheckInput,
+  type ReceptionEndpointsListResult,
   type ReceptionRpcMethodName,
   type ServerEvent,
   type ServerRpcRegistry,
@@ -169,6 +173,16 @@ export interface LaunchWizardRunOptions {
  *  satellite projection (or `null` until first loaded) — the shell never
  *  synthesises display state, it only holds the builders' output. */
 export interface ReceptionPageShellState {
+  readonly intake_details_supported?: boolean;
+  readonly local_calendar_booking_supported?: boolean;
+  readonly one_booking_at_a_time_supported?: boolean;
+  readonly special_hours_supported?: boolean;
+  readonly booking_closure_calendars?: ReceptionEndpointsListResult['booking_closure_calendars'];
+  readonly booking_waitlist_supported?: boolean;
+  readonly booking_intake_forms?: ReadonlyArray<{ endpoint_id: string; name: string }>;
+  readonly outlook_booking_calendars?: readonly OutlookBookingCalendarOption[];
+  readonly booking_team_mailboxes?: ReceptionEndpointsListResult['booking_team_mailboxes'];
+  readonly booking_cover_supported?: boolean;
   /** § A.9 management spine — `null` until `loadPage()`. */
   readonly page: ReceptionPageModel | null;
   /** Open per-endpoint detail view — `null` when closed. */
@@ -235,6 +249,23 @@ export interface ReceptionPageShell {
   setStatus(status: ReceptionStatusInput): void;
   enableEndpoint(endpoint_id: string): Promise<void>;
   disableEndpoint(endpoint_id: string): Promise<void>;
+  setIntakeDetailsEnabled?(endpoint_id: string, enabled: boolean): Promise<void>;
+  setSchedulingCalendarCheck?(endpoint_id: string, checked: boolean): Promise<void>;
+  setOneBookingAtATime?(endpoint_id: string, checked: boolean): Promise<void>;
+  setBookingIntakeForm?(endpoint_id: string, form: NonNullable<ReceptionEndpointSetCalendarCheckInput['pre_appointment_form']>): Promise<void>;
+  setSchedulingSpecialHours?(endpoint_id: string, input: Pick<ReceptionEndpointSetCalendarCheckInput, 'special_hours' | 'closure_calendar'>): Promise<void>;
+  setSchedulingTeam?(endpoint_id: string, team: NonNullable<ReceptionEndpointSetCalendarCheckInput['team']>): Promise<void>;
+  bookingCover?: {
+    review(input: import('@recued/contracts').BookingCoverScope): Promise<import('@recued/contracts').BookingCoverReview>;
+    apply(input: import('@recued/contracts').BookingCoverApplyRequest): Promise<import('@recued/contracts').BookingCoverApplyResult>;
+  };
+  bookingWaitlist?: {
+    view(endpointId: string, date?: string): Promise<import('@recued/contracts').BookingWaitlistView>;
+    setEnabled(endpointId: string, enabled: boolean): Promise<{ ok: true }>;
+    offer(endpointId: string, slot: import('@recued/contracts').BookingWaitlistSlot): Promise<import('@recued/contracts').BookingWaitlistOffer>;
+    draftEmail?(input: ServerRpcRegistry['reception.booking_waitlist.draft_email']['request']): Promise<ServerRpcRegistry['reception.booking_waitlist.draft_email']['response']>;
+  };
+  setSchedulingOutlookCalendar?(endpoint_id: string, calendar: OutlookBookingCalendarRef | null): Promise<void>;
   revokeEndpoint(endpoint_id: string, reason?: string): Promise<void>;
   extendEndpoint(endpoint_id: string, new_expires_at: number | null): Promise<void>;
   /** Fire `reception.endpoint.rotate_token` + refetch the list. Returns
@@ -281,7 +312,7 @@ export interface ReceptionPageShell {
    *  endpoint (the detail-view "View as visitor" button) — looks the
    *  `EndpointSummary` up in the loaded list, projects it via
    *  `previewDispatchArgsFromSummary`. */
-  previewEndpointAsVisitor(endpoint_id: string): Promise<void>;
+  previewEndpointAsVisitor(endpoint_id: string, intakeRequestType?: string): Promise<void>;
   closeViewAsVisitor(): void;
 
   // ── Satellite: Abuse Inbox ──────────────────────────────────────
@@ -410,6 +441,19 @@ export const createReceptionPageShell = (
   const refetchEndpoints = async (): Promise<void> => {
     const result = await deps.call('reception.endpoints.list');
     endpoints = result.endpoints;
+    state = { ...state, local_calendar_booking_supported: result.local_calendar_booking_supported === true,
+      intake_details_supported: result.intake_details_supported === true,
+      one_booking_at_a_time_supported: result.one_booking_at_a_time_supported === true,
+      special_hours_supported: result.special_hours_supported === true,
+      booking_closure_calendars: result.booking_closure_calendars,
+      booking_waitlist_supported: result.booking_waitlist_supported === true,
+      booking_cover_supported: result.booking_cover_supported === true,
+      booking_intake_forms: result.booking_intake_supported ? endpoints.flatMap(row =>
+        row.kind === 'intake_form' && row.enabled && row.revoked_at === null
+          && (row.expires_at === null || row.expires_at > deps.now())
+          ? [{ endpoint_id: row.endpoint_id,
+              name: typeof row.metadata.display_name === 'string' ? row.metadata.display_name : 'Intake form' }] : []) : undefined,
+      outlook_booking_calendars: result.outlook_booking_calendars, booking_team_mailboxes: result.booking_team_mailboxes };
     const id = state.detail_endpoint_id;
     const summary = endpoints.find(row => row.endpoint_id === id);
     // Re-project lifecycle changes without another access-log read. A failed
@@ -580,6 +624,81 @@ export const createReceptionPageShell = (
         await refetchEndpoints();
       }),
 
+    setSchedulingCalendarCheck: (endpoint_id, check_local_calendar) =>
+      run(async () => {
+        await deps.call('reception.endpoint.set_calendar_check', { endpoint_id, check_local_calendar });
+        await refetchEndpoints();
+      }),
+
+    setIntakeDetailsEnabled: (endpoint_id, allow_additional_details) =>
+      run(async () => {
+        await deps.call('reception.endpoint.set_intake_details', { endpoint_id, allow_additional_details });
+        await refetchEndpoints();
+      }),
+
+    setOneBookingAtATime: (endpoint_id, one_booking_at_a_time) =>
+      run(async () => {
+        await deps.call('reception.endpoint.set_calendar_check', { endpoint_id, one_booking_at_a_time });
+        await refetchEndpoints();
+      }),
+
+    setBookingIntakeForm: (endpoint_id, pre_appointment_form) =>
+      run(async () => {
+        try {
+          await deps.call('reception.endpoint.set_calendar_check', { endpoint_id, pre_appointment_form });
+        } catch (error) {
+          if (error instanceof RpcError && error.code === 'booking_intake_changed') {
+            await refetchEndpoints().catch(() => undefined);
+          }
+          throw error;
+        }
+        await refetchEndpoints();
+      }),
+
+    setSchedulingSpecialHours: (endpoint_id, availability) =>
+      run(async () => {
+        try {
+          await deps.call('reception.endpoint.set_calendar_check', { endpoint_id, ...availability });
+        } catch (error) {
+          if (error instanceof RpcError && (error.code === 'special_hours_changed' || error.code === 'closure_calendar_changed')) {
+            await refetchEndpoints().catch(() => undefined);
+          }
+          throw error;
+        }
+        await refetchEndpoints();
+      }),
+
+    setSchedulingTeam: (endpoint_id, team) =>
+      run(async () => {
+        try {
+          await deps.call('reception.endpoint.set_calendar_check', { endpoint_id, team });
+        } catch (error) {
+          if (error instanceof RpcError && error.code === 'booking_team_changed') {
+            await refetchEndpoints().catch(() => undefined);
+          }
+          throw error;
+        }
+        await refetchEndpoints();
+      }),
+
+    bookingCover: {
+      review: input => deps.call('reception.booking_cover.review', input),
+      apply: input => deps.call('reception.booking_cover.apply', input),
+    },
+    bookingWaitlist: {
+      view: (endpoint_id, date) => deps.call('reception.booking_waitlist.get', { endpoint_id, ...(date ? { date } : {}) }),
+      setEnabled: (endpoint_id, enabled) => deps.call('reception.booking_waitlist.set_enabled', { endpoint_id, enabled }),
+      offer: (endpoint_id, { start_at, duration_minutes, waitlist_id }) =>
+        deps.call('reception.booking_waitlist.offer', { endpoint_id, start_at, duration_minutes, waitlist_id }),
+      draftEmail: input => deps.call('reception.booking_waitlist.draft_email', input),
+    },
+
+    setSchedulingOutlookCalendar: (endpoint_id, outlook_calendar) =>
+      run(async () => {
+        await deps.call('reception.endpoint.set_calendar_check', { endpoint_id, outlook_calendar });
+        await refetchEndpoints();
+      }),
+
     revokeEndpoint: (endpoint_id, reason) =>
       run(async () => {
         const { op, ...payload } = buildReceptionRevokeDispatch({
@@ -684,7 +803,7 @@ export const createReceptionPageShell = (
       }),
 
     // ── Satellite: View-As-Visitor ────────────────────────────────
-    previewEndpointAsVisitor: (endpoint_id) => {
+    previewEndpointAsVisitor: (endpoint_id, intakeRequestType) => {
       // The shell outlives the Endpoints mount. A retired read cannot replace the next view.
       const seq = ++previewRequestSeq;
       const current = () => !disposed && seq === previewRequestSeq;
@@ -701,7 +820,10 @@ export const createReceptionPageShell = (
               'reception.endpoint.preview_draft',
             );
           }
-          const dispatch = buildEndpointPreviewDispatch(previewDispatchArgsFromSummary(summary));
+          const dispatch = buildEndpointPreviewDispatch({
+            ...previewDispatchArgsFromSummary(summary),
+            ...(intakeRequestType !== undefined ? { intake_request_type: intakeRequestType } : {}),
+          });
           const result = await runPreviewDraft(dispatch);
           if (current()) setState({ view_as_visitor: buildViewAsVisitorModel({ result, now: deps.now() }) });
         } catch (error) {

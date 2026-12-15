@@ -31,12 +31,14 @@ import {
   BRIDGE_SCREENSHOT_MAX_EDGE,
   isPatternWithinGrantedOrigins,
   type BridgeErrorCode,
+  type BrowserScreenshotCrop,
 } from '@recued/contracts';
 
 import { BLOCKED_SITE_MESSAGE, SCREENSHOTS_GRANT } from '../permissions/site-grants.js';
 import type { ActionExecutorOutcome } from '../queue/dispatcher.js';
 import { formatPageHandle, PAGE_CHANGED, PAGE_GONE, type PageInspectScope } from './page-inspect.js';
 import { pageIdentity } from './page-tabs.js';
+import type { BridgeScrollAmount } from '@recued/contracts';
 
 /** How long a screenshot over Chrome's two-a-second quota waits before its one retry. */
 export const PAGE_CAPTURE_QUOTA_WAIT_MS = 1_000;
@@ -44,10 +46,13 @@ export const PAGE_CAPTURE_QUOTA_WAIT_MS = 1_000;
 /** Where the picture is cut from, in the page's CSS pixels within its viewport. */
 export interface PageArea { x: number; y: number; width: number; height: number }
 
+type ScrollPosition = { offset: number; range: number; viewport: number };
+
 export type PageMeasureAnswer =
   | { outputs: { url: string; title: string; area: PageArea; viewport: { width: number; height: number };
     /** D-335 slice S — the screen of the page, or of the element, the picture shows, of how many. */
     screen: number; screens: number;
+    scroll_position?: ScrollPosition;
     /** Slice S — it scrolled something, which `restorePageScroll` puts back once the picture is taken. */
     scrolled?: true } }
   | { missing: true }
@@ -55,7 +60,8 @@ export type PageMeasureAnswer =
   | { stale: true }
   | { unseen: true }
   | { blocked: true }
-  | { framed: true };
+  | { framed: true }
+  | { scroll_frame_urls: string[] };
 
 /** D-335 slice R — what a screenshot of a frame's own page answers: a frame from another site is a
  *  page of its own, but Chrome pictures a whole tab, and inside the frame there is no telling where
@@ -82,14 +88,15 @@ export type ElementScrollPhase = 'focus' | 'move' | 'observe';
  *  page may take, since scrolling it needs no picture of the tab. */
 export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | null, screen?: number | null,
   token?: string | null, step = 0.875, picture = true,
-  elementScroll?: { command_id: string; phase: ElementScrollPhase; direction?: 'left' | 'right' }): PageMeasureAnswer => {
+  elementScroll?: { command_id: string; phase: ElementScrollPhase; direction?: 'left' | 'right';
+    amount?: BridgeScrollAmount; frame_urls?: readonly string[] }): PageMeasureAnswer => {
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
   if (document.documentElement.hasAttribute('data-recued-owner-surface')
     || (expectedUrl != null && location.href !== expectedUrl)) return { blocked: true };
   if (picture && window !== window.top) return { framed: true };
-  const viewport = { width: window.innerWidth, height: window.innerHeight };
   const title = document.title.length > 200 ? `${document.title.slice(0, 200)}…` : document.title;
   const horizontal = !picture && elementScroll?.direction !== undefined;
+  const amount = !picture ? elementScroll?.amount : undefined;
   type ScrollBinding = { command_id: string; element: Element | null; port: Element | null; extent: 'panel' | 'section' | 'anchor' };
   const scrollWorld = globalThis as typeof globalThis & { recuedElementScroll?: ScrollBinding };
   const observed = elementScroll && elementScroll.phase !== 'focus';
@@ -109,6 +116,29 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
     if (!element) return { missing: true };
   }
 
+  const scopeDocument = !picture && elementScroll && element ? element.ownerDocument : document;
+  const scopeWindow = scopeDocument.defaultView;
+  if (!scopeWindow) return { stale: true };
+
+  // A ref in an inline frame belongs to that document's scrolling element.
+  // Confirm each live document in the chain before any measurement can move it.
+  if (scopeDocument !== document) {
+    const urls = [location.href];
+    for (let child = scopeDocument; child !== document;) {
+      const host = child.defaultView?.frameElement as HTMLIFrameElement | null | undefined;
+      if (!host?.isConnected || host.contentDocument !== child || urls.length >= 32
+        || !child.documentElement || child.documentElement.hasAttribute('data-recued-owner-surface')) return { stale: true };
+      const url = child.URL;
+      if (url !== 'about:blank' && url !== 'about:srcdoc' && new URL(url).origin !== location.origin) return { blocked: true };
+      urls.push(url);
+      child = host.ownerDocument;
+    }
+    const checked = elementScroll?.frame_urls;
+    if (!checked) return { scroll_frame_urls: urls };
+    if (urls.length !== checked.length || urls.some((url, index) => url !== checked[index])) return { stale: true };
+  } else if (elementScroll?.frame_urls !== undefined) return { stale: true };
+
+  const viewport = { width: scopeWindow.innerWidth, height: scopeWindow.innerHeight };
   // Slice S — what is scrolled is noted before it moves, once per screenshot (two measures share a
   // token), so it can all be put back.
   type Kept = { at: Element | Window; x: number; y: number };
@@ -155,11 +185,11 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
   const scrolls = (box: Element) => clientSize(box) > 0 && contentSize(box) > clientSize(box) + 1
     && /^(auto|scroll|overlay)$/.test(overflow(box));
   const pace = (shown: number) => Math.max(1, Math.floor(shown * step));
-  const root = document.scrollingElement ?? document.documentElement;
+  const root = scopeDocument.scrollingElement ?? scopeDocument.documentElement;
   const hidden = (box: Element | null, across: boolean) => box !== null && /^(hidden|clip)$/.test(overflow(box, across));
   const rootScrolls = (across = horizontal) => clientSize(root, across) > 0
     && contentSize(root, across) > clientSize(root, across) + 1
-    && !hidden(document.documentElement, across) && !hidden(document.body, across);
+    && !hidden(scopeDocument.documentElement, across) && !hidden(scopeDocument.body, across);
   // An inferred port should move by at least the overlap between screens.
   // Preserve explicitly named ports and fall back to a small port if it is all the page has.
   const substantial = (box: Element) => {
@@ -180,8 +210,8 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
     at.scrollTo({ top, behavior: 'instant' });
   };
   const verticalPosition = (port: Element) => {
-    const target = port === root ? window : port;
-    const offset = () => port === root ? window.scrollY : port.scrollTop;
+    const target = port === root ? scopeWindow : port;
+    const offset = () => port === root ? scopeWindow.scrollY : port.scrollTop;
     const style = styleOf(port);
     const inlineVertical = style.writingMode !== 'horizontal-tb';
     const inlineUp = (style.writingMode === 'sideways-lr') !== (style.direction === 'rtl');
@@ -192,18 +222,32 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
     const top = offset() < 0 || fromBottom ? Math.min(0, port.clientHeight - port.scrollHeight) : 0;
     return { position: () => offset() - top, move: (position: number) => to(target, top + position) };
   };
-  const answer = (area: PageArea, at: { screen: number; screens: number }): PageMeasureAnswer =>
-    ({ outputs: { url: location.href, title, area, viewport, screen: at.screen, screens: at.screens, ...(scrolled ? { scrolled: true as const } : {}) } });
+  const answer = (area: PageArea, at: { screen: number; screens: number; scroll_position?: ScrollPosition }): PageMeasureAnswer =>
+    ({ outputs: { url: location.href, title, area, viewport, ...at, ...(scrolled ? { scrolled: true as const } : {}) } });
 
   const whole = { x: 0, y: 0, ...viewport };
+  const positionArea = (port: Element, distance: BridgeScrollAmount): PageMeasureAnswer => {
+    const shown = port.clientHeight;
+    const range = port === root && !rootScrolls() ? 0 : Math.max(0, port.scrollHeight - shown);
+    const { position, move } = verticalPosition(port);
+    const clamp = (offset: number) => Math.max(0, Math.min(range, offset));
+    if (elementScroll?.phase === 'move' && range > 0 && shown > 0) {
+      const target = distance.percent !== undefined ? range * (distance.percent / 100)
+        : position() + (distance.to === 'previous' ? -1 : 1) * distance.viewports * shown;
+      move(clamp(target));
+    }
+    const offset = clamp(position());
+    return answer(whole, { screen: which(offset, range + shown, shown), screens: count(range + shown, shown),
+      scroll_position: { offset, range, viewport: shown } });
+  };
   const horizontalPosition = (port: Element): PageMeasureAnswer => {
     const page = port === root;
     const shown = Math.min(port.clientWidth, viewport.width);
     if (shown <= 0 || !(page ? rootScrolls(true) : scrolls(port))) return answer(whole, { screen: 1, screens: 1 });
-    const offset = () => page ? window.scrollX : port.scrollLeft;
+    const offset = () => page ? scopeWindow.scrollX : port.scrollLeft;
     const before = offset();
     if (elementScroll?.phase === 'move') {
-      const target = page ? window : port;
+      const target = page ? scopeWindow : port;
       target.scrollBy({ left: (elementScroll.direction === 'left' ? -1 : 1) * pace(shown), behavior: 'instant' });
     }
     const after = offset();
@@ -243,9 +287,9 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
     const explicit = element === root || scrolls(element);
     const port = binding?.port ?? (explicit ? element : ports.find(substantial) ?? ports[0] ?? root);
     const shown = port.clientHeight;
-    const extent = binding?.extent ?? (horizontal || explicit ? 'panel'
+    const extent = binding?.extent ?? (horizontal || explicit || amount ? 'panel'
       : box.height > shown + 1 ? 'section' : port === root ? 'anchor' : 'panel');
-    if (elementScroll.phase === 'focus') {
+    if (elementScroll.phase === 'focus' && amount === undefined) {
       // Reveal the anchor within its own document, including inside clips
       // that are already within the browser viewport. Keyboard focus stays put.
       const nearest = (start: number, end: number, min: number, max: number): number => {
@@ -266,14 +310,17 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
           : clip.scrollWidth > clip.clientWidth && mayReveal.test(style.overflowX))
           ? nearest(target.left, target.right, left, left + clip.clientWidth) : 0;
         if (Math.abs(dy) < 1 && Math.abs(dx) < 1) continue;
-        const view = page ? window : clip;
+        const view = page ? scopeWindow : clip;
         noteScroll();
-        view.scrollTo({ top: (page ? window.scrollY : clip.scrollTop) + dy,
-          left: (page ? window.scrollX : clip.scrollLeft) + dx, behavior: 'instant' });
+        view.scrollTo({ top: (page ? scopeWindow.scrollY : clip.scrollTop) + dy,
+          left: (page ? scopeWindow.scrollX : clip.scrollLeft) + dx, behavior: 'instant' });
       }
+    }
+    if (elementScroll.phase === 'focus') {
       scrollWorld.recuedElementScroll = { command_id: elementScroll.command_id, element, port, extent };
     }
     if (elementScroll.phase === 'observe') delete scrollWorld.recuedElementScroll;
+    if (amount) return positionArea(port, amount);
     if (horizontal) return horizontalPosition(port);
     // Large elements keep their own screen range. A small anchor in the
     // document itself is revealed, and a small anchor inside a panel scopes it.
@@ -345,6 +392,7 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
       scrollWorld.recuedElementScroll = { command_id: elementScroll.command_id, element: null, port: scroller, extent: 'panel' };
     }
     if (elementScroll?.phase === 'observe') delete scrollWorld.recuedElementScroll;
+    if (amount) return positionArea(scroller ?? root, amount);
     if (scroller === null) return answer(whole, { screen: 1, screens: 1 });
     if (horizontal) return horizontalPosition(scroller);
     const page = scroller === root;
@@ -485,14 +533,19 @@ export const restorePageScroll = (token: string): boolean => {
 /** D-335 slice S — resolves once the pictures the window shows have loaded, so a screen scrolled to
  *  is pictured with them, not their empty boxes; a second at most. Answers whether any was still
  *  loading when it began. Injected, so self-contained. */
-export const waitForPictures = (): Promise<boolean> => new Promise(resolve => {
+export const waitForPictures = (area?: PageArea): Promise<boolean> => new Promise(resolve => {
+  const left = area?.x ?? 0;
+  const top = area?.y ?? 0;
+  const right = area ? area.x + area.width : window.innerWidth;
+  const bottom = area ? area.y + area.height : window.innerHeight;
   const until = Date.now() + 1_000;
   let waited = false;
   const check = () => {
     const loading = [...document.images].some((picture) => {
       if (picture.complete) return false;
       const box = picture.getBoundingClientRect();
-      return box.bottom > 0 && box.top < window.innerHeight && box.right > 0 && box.left < window.innerWidth;
+      return box.width > 0 && box.height > 0 && box.bottom > top && box.top < bottom
+        && box.right > left && box.left < right;
     });
     if (!loading || Date.now() >= until) {
       resolve(waited);
@@ -529,8 +582,8 @@ export interface PageCaptureChrome {
   executeInDocument(target: { tab_id: number; document_id?: string },
     func: (...args: any[]) => unknown, args: readonly unknown[]): Promise<{ document_id: string; result: unknown } | null>;
   /** Cut, scale and encode a captured PNG data URL (`encodeScreenshot`). */
-  encode(dataUrl: string, area: PageArea, viewport: { width: number; height: number }):
-    Promise<{ image: string; mime_type: 'image/jpeg'; width: number; height: number } | null>;
+  encode(dataUrl: string, area: PageArea, viewport: { width: number; height: number }, format?: 'png', crop?: BrowserScreenshotCrop):
+    Promise<{ image: string; mime_type: 'image/jpeg' | 'image/png'; width: number; height: number } | null>;
 }
 
 const failure = (code: BridgeErrorCode, message: string): ActionExecutorOutcome =>
@@ -541,7 +594,7 @@ const cancelled = (): ActionExecutorOutcome => ({ status: 'cancelled',
 
 export const measured = (answer: unknown):
   | { url: string; title: string; area: PageArea; viewport: { width: number; height: number };
-    screen?: number; screens?: number; scrolled: boolean }
+    screen?: number; screens?: number; scrolled: boolean; scroll_position?: ScrollPosition }
   | { error: ActionExecutorOutcome } => {
   const unproven = { error: failure('unknown', 'bridge: no readable answer from the page') };
   if (!answer || typeof answer !== 'object' || Array.isArray(answer) || Object.keys(answer).length !== 1) return unproven;
@@ -572,12 +625,16 @@ export const measured = (answer: unknown):
     area: area as unknown as PageArea,
     viewport: viewport as unknown as { width: number; height: number },
     ...screens,
+    ...(numbers(outputs.scroll_position, ['offset', 'range', 'viewport'])
+      ? { scroll_position: outputs.scroll_position as ScrollPosition } : {}),
     scrolled: outputs.scrolled === true,
   };
 };
 
 type CaptureRequest = { page: { tab_id: number; document_id: string }; scope: PageInspectScope; pattern: string;
-  blocked: (url: string) => boolean; screen?: number; screens?: boolean; cancel?: { readonly signalled: boolean } };
+  blocked: (url: string) => boolean; screen?: number; screens?: boolean; format?: 'png'; includeViewport?: boolean;
+  crop?: BrowserScreenshotCrop;
+  cancel?: { readonly signalled: boolean } };
 
 /** One `screenshot_page`, on the document `page` names. `pattern` is the grant
  *  the command runs under; `blocked` is the owner's list.
@@ -677,20 +734,22 @@ const capture = async (chrome: PageCaptureChrome, request: CaptureRequest, token
     if (request.cancel?.signalled) return { error: cancelled() };
     if ('error' in now) return now;
     let at = now;
-    // An element scrolled into view, or a screen scrolled to, needs the frame that shows it; and
-    // (slice S) the pictures it brought into view, measured again once they have loaded.
-    if (scope.ref !== undefined || scope.selector !== undefined || request.screen !== undefined) {
+    // An element or screen can intersect an image whose box is visible before it has painted.
+    const scoped = scope.ref !== undefined || scope.selector !== undefined || request.screen !== undefined;
+    if (scoped) {
       await chrome.executeInDocument(page, waitForPaint, []).catch(() => null);
       if (request.cancel?.signalled) return { error: cancelled() };
     }
-    if (moved.scrolled) {
-      const loaded = await chrome.executeInDocument(page, waitForPictures, []).catch(() => null);
+    if (scoped || moved.scrolled) {
+      const loaded = await chrome.executeInDocument(page, waitForPictures, [now.area]).catch(() => null);
       if (request.cancel?.signalled) return { error: cancelled() };
       if (loaded?.result === true) {
         const again = await measure();
         if (request.cancel?.signalled) return { error: cancelled() };
         if ('error' in again) return again;
         at = again;
+        await chrome.executeInDocument(page, waitForPaint, []).catch(() => null);
+        if (request.cancel?.signalled) return { error: cancelled() };
       }
     }
     const front = await chrome.activeTab(tab.window_id);
@@ -735,18 +794,21 @@ const capture = async (chrome: PageCaptureChrome, request: CaptureRequest, token
   }
 
   // 5. Encode the confirmed read even if cancellation arrived during capture.
-  const encoded = await chrome.encode(shot, at.area, at.viewport).catch(() => null);
+  const { crop } = request;
+  const encoded = await chrome.encode(shot, at.area, at.viewport, request.format, crop).catch(() => null);
   if (!encoded) return failure('unknown', 'bridge: the picture could not be encoded');
   return {
     status: 'ok',
     outputs: { page: formatPageHandle(page), url: at.url, title: at.title, ...encoded,
+      ...(crop ? { crop } : {}),
+      ...(request.includeViewport === true ? { viewport: at.viewport } : {}),
       ...(request.screens === true && at.screen !== undefined ? { screen: at.screen, screens: at.screens } : {}) },
   };
 };
 
 /** Cut the area out of a captured PNG data URL, scale it to at most `maxEdge`
- *  on its longer side, and encode it as a JPEG of at most `maxBase64`
- *  characters, lowering the quality and then the size until it fits. The
+ *  on its longer side, and fit it within `maxBase64` characters. JPEG tries
+ *  lower quality before resizing. PNG resizes while preserving its format. The
  *  viewport-to-pixel scale is read from the capture itself, not from
  *  `devicePixelRatio`, so a zoomed page is cut where it is drawn. */
 export const encodeScreenshot = async (
@@ -754,7 +816,9 @@ export const encodeScreenshot = async (
   area: PageArea,
   viewport: { width: number; height: number },
   limits: { maxEdge: number; maxBase64: number } = { maxEdge: BRIDGE_SCREENSHOT_MAX_EDGE, maxBase64: BRIDGE_SCREENSHOT_MAX_BASE64 },
-): Promise<{ image: string; mime_type: 'image/jpeg'; width: number; height: number }> => {
+  format?: 'png',
+  crop?: BrowserScreenshotCrop,
+): Promise<{ image: string; mime_type: 'image/jpeg' | 'image/png'; width: number; height: number }> => {
   // Decoded here, not with `fetch`: each request the package makes is one more the Chrome Web
   // Store's privacy answers must name.
   const binary = atob(dataUrl.slice(dataUrl.indexOf(',') + 1));
@@ -763,10 +827,21 @@ export const encodeScreenshot = async (
   const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }));
   try {
     const scale = viewport.width > 0 ? bitmap.width / viewport.width : 1;
-    const sx = Math.max(0, Math.floor(area.x * scale));
-    const sy = Math.max(0, Math.floor(area.y * scale));
-    const sw = Math.max(1, Math.min(bitmap.width - sx, Math.ceil(area.width * scale)));
-    const sh = Math.max(1, Math.min(bitmap.height - sy, Math.ceil(area.height * scale)));
+    let sx = Math.max(0, Math.floor(area.x * scale));
+    let sy = Math.max(0, Math.floor(area.y * scale));
+    let sw = Math.max(1, Math.min(bitmap.width - sx, Math.ceil(area.width * scale)));
+    let sh = Math.max(1, Math.min(bitmap.height - sy, Math.ceil(area.height * scale)));
+    if (crop) {
+      // Round both edges within the measured pixels before resizing or encoding the image.
+      const left = Math.min(sw - 1, Math.round(sw * crop.x));
+      const top = Math.min(sh - 1, Math.round(sh * crop.y));
+      sw = Math.max(1, Math.round(sw * (crop.x + crop.width)) - left);
+      sh = Math.max(1, Math.round(sh * (crop.y + crop.height)) - top);
+      sx += left;
+      sy += top;
+    }
+    const mime_type = format === 'png' ? 'image/png' : 'image/jpeg';
+    const qualities = format === 'png' ? [undefined] : [0.85, 0.7, 0.55];
     let fit = Math.min(1, limits.maxEdge / Math.max(sw, sh));
     for (let attempt = 0; attempt < 8; attempt++) {
       const width = Math.max(1, Math.round(sw * fit));
@@ -775,12 +850,14 @@ export const encodeScreenshot = async (
       const context = canvas.getContext('2d');
       if (!context) throw new Error('no 2d context');
       context.drawImage(bitmap, sx, sy, sw, sh, 0, 0, width, height);
-      for (const quality of [0.85, 0.7, 0.55]) {
-        const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/jpeg', quality })).arrayBuffer());
+      for (const quality of qualities) {
+        const blob = await canvas.convertToBlob({ type: mime_type, ...(quality !== undefined ? { quality } : {}) });
+        if (blob.type !== mime_type) throw new Error('the requested picture format is unavailable');
+        const bytes = new Uint8Array(await blob.arrayBuffer());
         let binary = '';
         for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
         const image = btoa(binary);
-        if (image.length <= limits.maxBase64) return { image, mime_type: 'image/jpeg', width, height };
+        if (image.length <= limits.maxBase64) return { image, mime_type, width, height };
       }
       fit *= 0.75;
     }
@@ -828,5 +905,5 @@ export const chromePageCapture = (
   activate: async tab_id => { await chromeApi.tabs.update(tab_id, { active: true }); },
   captureVisible: window_id => chromeApi.tabs.captureVisibleTab(window_id, { format: 'png' }),
   executeInDocument,
-  encode: (dataUrl, area, viewport) => encodeScreenshot(dataUrl, area, viewport),
+  encode: (dataUrl, area, viewport, format, crop) => encodeScreenshot(dataUrl, area, viewport, undefined, format, crop),
 });

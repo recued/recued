@@ -726,10 +726,20 @@ export const deriveTier2ArgSchema = (
     const { op, args } = browser;
     const bindingKeys = 'op' in step ? ['id', 'op', 'args'] : ['id', 'ingredient', 'input'];
     const bareStep = Object.keys(step).every(key => bindingKeys.includes(key));
-    if (op === 'core.dom.inspect' && bareStep) {
+    if (op === 'core.dom.inspect') {
       const binding = (value: unknown) => typeof value === 'string' ? /^\{\{config\.([A-Za-z0-9_]+)\}\}$/.exec(value)?.[1] : undefined;
+      const framePath = binding(args.frame_path);
+      if (framePath && properties[framePath]?.type === 'array') {
+        const frameName = { type: 'string', minLength: 1, maxLength: 160 };
+        const frameSource = { type: 'string', minLength: 1, maxLength: 2_048 };
+        properties[framePath] = {
+          ...properties[framePath], maxItems: 8, items: { anyOf: [frameName, {
+            type: 'object', additionalProperties: false, minProperties: 1, properties: { name: frameName, src: frameSource },
+          }] },
+        };
+      }
       const find = binding(args.find), from = binding(args.from), block = binding(args.block);
-      if (find && from && browserKinds.get(find) === 'text' && properties[from]?.type === 'number') {
+      if (bareStep && find && from && browserKinds.get(find) === 'text' && properties[from]?.type === 'number') {
         const emptyScope = { [find]: { const: '' }, ...(block && properties[block] ? { [block]: { const: '' } } : {}) };
         browserConstraints.push({ anyOf: [{ properties: { [from]: { const: 0 } } }, { properties: emptyScope }] });
         if (block && properties[block]) browserConstraints.push({ anyOf: [find, block].map(key => ({ properties: { [key]: { const: '' } } })) });
@@ -752,6 +762,8 @@ export const deriveTier2ArgSchema = (
         { required: [page], properties: { [page]: { type: 'string', minLength: 1 } } },
         { properties: { [name]: { items: { properties: { do: { const: 'data' } } } } } },
         { properties: { [name]: { items: [{ anyOf: ['page', 'url'].map(key => ({ required: [key], properties: { [key]: { type: 'string', minLength: 1 } } })) }] } } },
+        { properties: { [name]: { contains: { properties: { do: { const: 'read' } }, required: ['do'],
+          anyOf: [{ required: ['urls'] }, { required: ['urls_from'] }] } } } },
       ] });
     }
   }

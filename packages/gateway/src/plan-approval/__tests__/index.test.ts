@@ -321,3 +321,42 @@ describe('D-137 P3 § A.11 — PlanApprovalStore lifecycle', () => {
     expect(store.editHeld('p1', 'r2', args)).toBeUndefined();
   });
 });
+
+describe('D-410 slice 10 — goUnstopped: a held call that went because nobody stopped it in its time (§3.6, §4.1)', () => {
+  const held = (plan_id: string, run_id: string): ChatPlanProposal => ({
+    ...buildPlanProposal({ session_id: 's', turn_id: 't', tool: 'case.reply', tier: 1, classification: 'write',
+      args: { body: 'We open at 9.' }, mintId: () => plan_id, now: () => 100 }),
+    hold: { run_id },
+  });
+
+  it('approves a still-proposed plan, since it ran, and stamps it as no one\'s approval', () => {
+    const store = createPlanApprovalStore();
+    store.put(held('p1', 'r1'));
+    expect(store.goUnstopped('p1', 'r1', 500)).toMatchObject({ status: 'approved', resolved_at: 500, hold: { run_id: 'r1', unstopped_at: 500 } });
+    expect(store.get('p1')).toMatchObject({ status: 'approved', hold: { unstopped_at: 500 } });
+    // Once: a second go leaves the first stamp.
+    expect(store.goUnstopped('p1', 'r1', 900)?.hold?.unstopped_at).toBe(500);
+  });
+
+  it('stamps alone a plan its dispatch approved first, keeping when it was resolved', () => {
+    const store = createPlanApprovalStore();
+    store.put(held('p1', 'r1'));
+    store.resolve('p1', 'approved', 300);
+    expect(store.goUnstopped('p1', 'r1', 500)).toMatchObject({ status: 'approved', resolved_at: 300, hold: { unstopped_at: 500 } });
+  });
+
+  it('leaves a cancelled plan, another run\'s, and one with no hold as they are', () => {
+    const store = createPlanApprovalStore();
+    store.put(held('p1', 'r1'));
+    store.resolve('p1', 'cancelled', 300);
+    expect(store.goUnstopped('p1', 'r1', 500)).toMatchObject({ status: 'cancelled', hold: { run_id: 'r1' } });
+    expect(store.get('p1')?.hold).not.toHaveProperty('unstopped_at');
+    store.put(held('p2', 'r2'));
+    expect(store.goUnstopped('p2', 'other', 500)).toMatchObject({ status: 'proposed' });
+    expect(store.get('p2')?.hold).not.toHaveProperty('unstopped_at');
+    const { hold: _hold, ...unheld } = held('p3', 'r3');
+    store.put(unheld);
+    expect(store.goUnstopped('p3', 'r3', 500)).toMatchObject({ status: 'proposed' });
+    expect(store.goUnstopped('missing', 'r1', 500)).toBeUndefined();
+  });
+});

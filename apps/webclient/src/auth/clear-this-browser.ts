@@ -13,6 +13,10 @@
 
 import type { WebclientLocalStore } from '../storage/local-store.js';
 import { WEBCLIENT_SHELL_CACHE_NAME } from '../runtime/service-worker.js';
+import { createSharedFileStore } from '../files/shared-file-draft.js';
+import { createSharedNoteStore } from '../data/shared-note-draft.js';
+import { clearOfflineCopies } from '../storage/offline-copy-store.js';
+import { clearBrowserPushDevice } from '../runtime/browser-reminder-device.js';
 import {
   resolveBrowserPairFinalizeLockProvider,
   withPairFinalizeLock,
@@ -151,6 +155,18 @@ export const clearThisBrowser = async (
       }
     },
   );
+
+  if (typeof indexedDB !== 'undefined' && typeof location !== 'undefined'
+    && (location.protocol === 'https:' || location.protocol === 'http:')) {
+    const app = new URL('./', location.href);
+    await Promise.all([
+      clearOfflineCopies(indexedDB, app, 'calendar'),
+      clearOfflineCopies(indexedDB, app, 'files'),
+    ]);
+    await Promise.all([createSharedFileStore(app).clear(), createSharedNoteStore(app).clear()]);
+    const serviceWorker = globalThis.navigator?.serviceWorker;
+    if (serviceWorker) await clearBrowserPushDevice(app, serviceWorker);
+  }
 
   // 3. sessionStorage (ephemeral_session_state per § A.4.1).
   const ss = resolveSessionStorage(options.session_storage);

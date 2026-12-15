@@ -23,6 +23,151 @@ const AI_MODELS_SLOT_CLEAR_CONFIRM = 'data-recued-ai-models-slot-clear-confirm';
 
 installFullAppHooks();
 
+const MODEL_COMPARISON_TITLE = 'Compare models on a saved recipe case';
+
+async function installComparisonFixture(page: Page, staleOnce = false): Promise<void> {
+  await page.addInitScript(withStaleReview => {
+    const models = [
+      { id: 'slot_1', model: 'model-one', provider: 'Provider A', label: 'Slot 1' },
+      { id: 'pool:second', model: 'model-two', provider: 'Provider B', label: 'Free pool' },
+    ];
+    let revision = 1, count = 0, reviewId: string | undefined;
+    const orderNumber = () => revision === 1 ? 'PO-12' : 'PO-23';
+    const checks = () => [{ kind: 'value', path: ['order_number'], expected: orderNumber() }];
+    Object.assign(window, { __connectionsFixture: async (method: string, raw: unknown) => {
+      if (method === 'recipe.modelComparison.catalog') return { result: {
+        recipes: [{ recipe_id: 'orders', title: 'Extract order details' }], models,
+      } };
+      if (method === 'recipe.regression.get') return { result: { head_revision: revision, versions: [], version: { revision,
+        suite: { baseline: { steps: [{ op: 'core.ai.extract', id: 'extract-details' }] },
+          cases: [{ id: 'sample', name: 'Tuesday order', assertions: checks().map(check => ({ ...check, phase: 'sequential',
+            step_id: 'extract-details', field: 'output' })) }] } } } };
+      if (method === 'recipe.modelComparison.preview') {
+        const input = raw as { recipe_id: string; revision: number; case_id: string; step_id: string; models: string[] };
+        if (input.revision !== revision) return { error: { code: 'resource_changed', message: 'Load the latest saved case.' } };
+        if (input.recipe_id !== 'orders' || input.case_id !== 'sample'
+          || input.step_id !== 'extract-details' || input.models.join(',') !== 'slot_1,pool:second') {
+          return { error: { code: 'bad_request', message: 'Unexpected comparison selection.' } };
+        }
+        reviewId = `review-${++count}`;
+        return { result: { review_id: reviewId, models, checks: checks(),
+          instructions: Array.from({ length: 26 }, (_, index) => `Rule ${index + 1} for extracting order numbers.`).join('\n'),
+          sample: `Please deliver ${orderNumber()} Tuesday.\n` + 'Order details.\n'.repeat(44) } };
+      }
+      if (method === 'recipe.modelComparison.run') {
+        if (!reviewId || (raw as { review_id: string }).review_id !== reviewId) {
+          return { error: { code: 'bad_request', message: 'Fresh review required.' } };
+        }
+        reviewId = undefined;
+        if (withStaleReview && revision === 1) {
+          revision++;
+          return { error: { code: 'resource_changed', message: 'The saved case or model configuration changed. Review it again.' } };
+        }
+        return { result: { sides: [
+          { source: models[0], elapsed_ms: 210, usage: { input_tokens: 29, output_tokens: 8, total_tokens: 37 },
+            output: { order_number: orderNumber() }, checks: [true], validation_errors: [] },
+          withStaleReview ? { source: models[1], elapsed_ms: 33, error: 'The model request timed out.' }
+            : { source: models[1], elapsed_ms: 33, output: {}, checks: [false], validation_errors: ['Missing field order_number'] },
+        ] } };
+      }
+    } });
+  }, staleOnce);
+}
+
+async function openSavedCaseComparison(page: Page) {
+  await page.goto(`${HARNESS_URL}?ai=two#settings/ai-models/providers`);
+  const launcher = page.getByRole('button', { name: MODEL_COMPARISON_TITLE, exact: true });
+  await launcher.click();
+  const panel = page.getByRole('dialog', { name: MODEL_COMPARISON_TITLE, exact: true });
+  const recipe = panel.getByRole('combobox', { name: 'Recipe', exact: true });
+  await recipe.selectOption('orders');
+  await expect(panel.getByRole('combobox', { name: 'Saved case', exact: true })).toHaveValue('sample');
+  await expect(panel.getByRole('combobox', { name: 'Extraction step', exact: true })).toHaveValue('extract-details');
+  return { panel, recipe, launcher };
+}
+
+test('AI Models reviews a saved extraction sample before comparing two models', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await installComparisonFixture(page);
+  const { panel, recipe, launcher } = await openSavedCaseComparison(page);
+  await panel.getByRole('button', { name: 'Review sample', exact: true }).click();
+  await expect(panel.getByRole('heading', { name: 'Review the model requests' })).toBeFocused();
+  await expect(panel.getByLabel('Sample sent to both models')).toContainText('Please deliver PO-12 Tuesday.');
+  await expect(recipe).toBeInViewport();
+  await panel.getByText('Instructions and output fields', { exact: true }).click();
+  await expect(panel.getByText('Rule 26 for extracting order numbers.', { exact: false })).toBeVisible();
+  const run = panel.getByRole('button', { name: 'Run comparison', exact: true });
+  await expect(run).toBeInViewport();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('recipe.modelComparison.run'))).toBe(0);
+
+  await run.click();
+  await expect(panel.getByRole('heading', { name: 'Comparison results' })).toBeFocused();
+  const match = panel.getByRole('table', { name: 'Saved checks', exact: true }).getByRole('row').filter({ hasText: 'order_number' });
+  await expect(match).toHaveCount(1);
+  const cells = match.getByRole('cell');
+  await expect(cells).toHaveCount(3);
+  await expect(cells.nth(0)).toContainText('"PO-12"');
+  await expect(cells.nth(1)).toHaveAccessibleName('Passed');
+  await expect(cells.nth(2)).toHaveAccessibleName('Failed');
+  await expect(panel.getByRole('article', { name: /model-one/ })).toContainText('37 tokens');
+  await panel.getByText('model-two validation details', { exact: true }).click();
+  await expect(panel.getByLabel('Validation errors')).toContainText('Missing field order_number');
+  await panel.getByText('model-one output', { exact: true }).click();
+  await expect(panel.getByText('"order_number": "PO-12"', { exact: false })).toBeVisible();
+  await expect(run).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(launcher).toBeFocused();
+});
+
+test.describe('AI Models saved-case comparison on touch', () => {
+  test.use({ viewport: { width: 390, height: 620 }, hasTouch: true, isMobile: true });
+
+  test('reloads a stale saved case and requires a fresh run while preserving choices', async ({ page }) => {
+    await installComparisonFixture(page, true);
+    const { panel, recipe, launcher } = await openSavedCaseComparison(page);
+    const reviewHeading = panel.getByRole('heading', { name: 'Review the model requests' });
+    const run = panel.getByRole('button', { name: 'Run comparison', exact: true });
+    await panel.getByRole('button', { name: 'Review sample', exact: true }).click();
+    await expect(reviewHeading).toBeFocused();
+    await expect(recipe).toBeHidden();
+    await expect(run).toBeInViewport();
+    await run.click();
+    const again = panel.getByRole('button', { name: 'Review again', exact: true });
+    await expect(again).toBeFocused();
+    await expect(again).toBeInViewport();
+    await expect(panel.getByRole('alert')).toBeInViewport();
+    await expect(run).toHaveCount(0);
+
+    await again.click();
+    await expect(reviewHeading).toBeFocused();
+    await expect(panel.getByLabel('Sample sent to both models')).toContainText('Please deliver PO-23 Tuesday.');
+    expect(await page.evaluate(() => window.__app.rpcCallCount('recipe.modelComparison.run'))).toBe(1);
+    await run.click();
+    const heading = panel.getByRole('heading', { name: 'Comparison results' });
+    await expect(heading).toBeFocused();
+    const match = panel.getByRole('table', { name: 'Saved checks', exact: true }).getByRole('row').filter({ hasText: 'order_number' });
+    await expect(match.getByRole('cell', { name: 'Passed', exact: true })).toBeInViewport();
+    await expect(match.getByRole('cell', { name: 'Not checked', exact: true })).toBeInViewport();
+    await expect(panel.getByRole('article', { name: /model-two/ })).toContainText('The model request timed out.');
+    await panel.getByRole('button', { name: 'Back to setup', exact: true }).click();
+    await expect(recipe).toBeFocused();
+    await expect(recipe).toHaveValue('orders');
+    await expect(panel.getByRole('combobox', { name: 'Saved case', exact: true })).toHaveValue('sample');
+    await expect(panel.getByRole('combobox', { name: 'Extraction step', exact: true })).toHaveValue('extract-details');
+    await expect(panel.getByRole('combobox', { name: 'First model', exact: true })).toHaveValue('slot_1');
+    await expect(panel.getByRole('combobox', { name: 'Second model', exact: true })).toHaveValue('pool:second');
+    await panel.getByRole('button', { name: 'View results', exact: true }).click();
+    await expect(heading).toBeFocused();
+    await panel.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(launcher).toBeFocused();
+    await launcher.click();
+    await expect(heading).toBeFocused();
+    await page.evaluate(() => { window.location.hash = '#settings/privacy'; });
+    await expect(panel).toBeHidden();
+  });
+});
+
 for (const method of ['chat.rolling_brief.get', 'chat.install_offers.get']) {
   test(`Settings AI Models waits for ${method} before completing initialization`, async ({ page }) => {
     await page.goto(
@@ -780,6 +925,21 @@ test('Settings AI Models catalog mode failures return to the exact select', asyn
   expect(await page.evaluate(
     () => window.__app.rpcCallCount('server.setChatCatalogMode'),
   )).toBe(1);
+});
+
+test('AI budget ranks scheduled work and opens the selected schedule', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?ai_usage=ready&ai_budget_breakdown&automation=delete#settings/ai-models/usage`);
+  const usage = page.getByRole('region', { name: 'What used my AI budget?' });
+  await expect(usage.getByText(/400 of 5,000 tokens used/)).toBeVisible();
+  await expect(usage.getByLabel('Recorded tokens by work')).toContainText(/Unattributed\s*20/);
+  const ranked = usage.getByRole('list', { name: 'Scheduled recipe usage' }).getByRole('listitem');
+  await expect(ranked).toHaveText([/Weekly report.*270 tokens/, /Daily brief.*35 tokens/]);
+  await ranked.first().getByRole('link').click();
+  await expect(page).toHaveURL(/#automation\/schedules\/schedule-e2e-2$/);
+  await expect(page.getByRole('heading', { name: 'weekly-report', exact: true })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Daily AI call limit' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Controls' }).getByRole('button', { name: 'Pause', exact: true })).toBeVisible();
 });
 
 test('Settings AI Models usage actions preserve the budget draft and focus', async ({ page }) => {

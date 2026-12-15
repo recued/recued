@@ -120,6 +120,7 @@ import {
   MERGED_SOURCE_EMAILS_SQL,
   contactAddressSet,
 } from './contact-merge-graph.js';
+import { createContactRecipientGroupStore, type ContactRecipientGroupStore } from './contact-recipient-group-store.js';
 
 const CONTACT_PLATFORM = 'contact';
 const DEFAULT_CONTACT_SLUG = 'default';
@@ -1299,6 +1300,7 @@ export type ProjectionContribution = ContactContribution<unknown> & {
 };
 
 export interface ContactStore {
+  recipientGroups: ContactRecipientGroupStore;
   observe(obs: ContactObservation, now?: number, opts?: ContactWriteOptions): ContactRecord;
   observeBatch(obs: readonly ContactObservation[], now?: number, opts?: ContactWriteOptions): number;
   upsertManual(input: ManualUpsertInput, now?: number, opts?: ManualContactWriteOptions): ContactRecord;
@@ -5773,7 +5775,15 @@ export const createContactStore = (
 
   runContributionCutover();
 
+  const recipientGroups = createContactRecipientGroupStore(db, member => {
+    const contact = getByContactIdResolved(member.contact_id);
+    if (!contact || contact.merged_into !== undefined) return { ...member, status: 'contact_missing' };
+    const linked = resolveCanonicalEmail(member.email).canonical_email === contact.email;
+    return { ...member, name: contact.name, status: linked ? 'ready' : 'address_unlinked' };
+  });
+
   return {
+    recipientGroups,
     observe,
     observeBatch,
     upsertManual,

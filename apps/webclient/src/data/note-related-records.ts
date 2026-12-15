@@ -1,5 +1,5 @@
 import { isMentionOnlyEmail, type ContactRecord, type ContactAdditionalIdentifiers, type Note, type SourceRegistration,
-  type WorkEntity, type WorkEntityGetRpcResponse, type WorkEntitySourceFreshness } from '@recued/contracts';
+  type TaskCommitmentBlocker, type WorkEntity, type WorkEntityGetRpcResponse, type WorkEntitySourceFreshness } from '@recued/contracts';
 import type { NoteRelatedRecordView } from '@recued/ui-shared/work-entity-page';
 import { dependencySummary, taskDependency, taskSourceStatus, type TaskDependency } from './task-blockers.js';
 
@@ -150,9 +150,9 @@ export const createNoteRelatedRecords = (deps: {
       return { ...view, can_open: target?.kind === 'task' && view.state !== 'missing' && view.state !== 'unavailable',
         ...(value.state === 'ready' ? { task: { source: value.source, done: value.done === true, current: value.current === true, pending: value.pending === true } } : {}) };
     }), more: shown().length < rows.length }),
-    dependencies() {
+    dependencies(commitments?: readonly TaskCommitmentBlocker[]) {
       const uncertain = ownerUnconfirmed || !!owner && (owner.sync_state !== 'live' || !!owner.pending_write || ownerStatus()?.current !== true);
-      return { summary: dependencySummary(rows.filter(row => row.kind === 'task').map(currentTask), uncertain), uncertain };
+      return { summary: dependencySummary(rows.filter(row => row.kind === 'task').map(currentTask), uncertain, commitments), uncertain };
     },
     load,
     inspect(key: string): NoteRelatedTarget | undefined {

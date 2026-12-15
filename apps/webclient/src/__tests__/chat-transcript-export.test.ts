@@ -90,6 +90,24 @@ describe('readable conversation export', () => {
     expect(result).toContain('Action: send-mail · not approved');
   });
 
+  it('D-410 ruling 22 — records a call that waited for a colleague by their check, never as the owner\'s approval', () => {
+    const call = (id: string, extra: Record<string, unknown>) => message(id, 'The payout waited.', {
+      role: 'tool', tool_call: { message_id: id, session_id: 'chat-1', turn_id: 'turn-1', tool_name: 'send-mail',
+        started_at: at, updated_at: at, ...extra },
+    });
+    const boss = { name: 'The boss\'s yes' };
+    const result = formatChatMarkdownExport(bundle([
+      call('tool-1', { state: 'held', colleague: boss }),
+      call('tool-2', { state: 'failed', denied: true, colleague: { ...boss, answer: 'no' } }),
+      call('tool-3', { state: 'failed', expired: true, colleague: { ...boss, answer: 'expired' } }),
+    ]), options);
+    expect(result).toContain('Action: send-mail · waiting for "The boss\'s yes"');
+    expect(result).toContain('Action: send-mail · the colleague asked for "The boss\'s yes" said no');
+    expect(result).toContain('Action: send-mail · no answer came in time for "The boss\'s yes"');
+    expect(result).not.toContain('waiting for your approval');
+    expect(result).not.toContain('not approved');
+  });
+
   it('refuses malformed or mixed-session snapshots instead of returning a partial transcript', () => {
     const valid = message('a', 'Valid message');
     for (const invalid of [

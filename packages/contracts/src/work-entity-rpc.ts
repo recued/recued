@@ -46,6 +46,7 @@ import type { WorkEntitySourceFreshness } from './work-entity-sources.js';
 import type { WorkEntityEdgeView } from './work-entity-edges.js';
 import type { TaskListFilter } from './task-data-view.js';
 import type { CommitmentViewFilters } from './commitment-data-view.js';
+import type { CalendarTaskIdentity } from './calendar-event-rpc.js';
 
 export const WORK_ENTITY_SEARCH_KINDS = ['task', 'note', 'project', 'commitment', 'booking'] as const;
 export type WorkEntitySearchKind = typeof WORK_ENTITY_SEARCH_KINDS[number];
@@ -87,8 +88,12 @@ export interface WorkEntitySearchRpcResponse {
 /** Incoming links in saved Notes and task notes, scoped to one webclient URL. */
 export interface WorkEntityLinkedFromRpcRequest {
   url: string; limit?: number; offset?: number;
-  /** Independently paged saved calendar events explicitly linking this email. */
+  /** Independently paged calendar links or scheduled time. */
   calendar_offset?: number;
+  /** Read only the scheduled time of the task at this exact link. */
+  scheduled_task?: CalendarTaskIdentity;
+  /** Read only open local follow-ups from earlier occurrences of this meeting. */
+  meeting_follow_ups?: import('./calendar-follow-up.js').CalendarFollowUpRef;
   /** Refuse a Contact page whose identity changed while it was open. */
   contact_identity?: { id: string; created_at: number };
   /** Bind a source reader to the current account and stored record. */
@@ -117,8 +122,9 @@ export interface WorkEntityLinkedFromRpcResponse {
   more: boolean;
   /** These sources retain no saved bodies locally and cannot be indexed. */
   provider_only_sources?: string[];
-  /** Present only when saved calendar-link discovery is supported for Mail. */
+  /** Mail's saved calendar links, or a task's upcoming blocks when scheduled_task is present. */
   calendar?: LinkedCalendarPage;
+  meeting_follow_ups?: import('./calendar-follow-up.js').CalendarFollowUpPage;
 }
 
 export type ProjectWorkKind = 'task' | 'note' | 'commitment';
@@ -213,13 +219,15 @@ export interface WorkEntityListRpcRequest {
   search?: string;
   /** Task-only completion, resolved date window, and ordering. */
   task_filter?: TaskListFilter;
+  /** In a combined task list, represent an owner-confirmed pair by its chosen record. */
+  collapse_task_duplicates?: true;
   commitment_filter?: CommitmentViewFilters;
   /** Booking-only business lifecycle filter. */
   booking_lifecycle_states?: readonly BookingLifecycleState[];
 }
 
 export interface WorkEntityListRpcResponse {
-  /** Owner display only, keyed by the stored counterparty id and forward-resolved after contact merges. */
+  /** Bookings and commitments. Owner display labels for this page, keyed by the stored counterparty id and resolved through contact merges. */
   counterparty_labels?: Record<string, string>;
   /** Tagged records (`_kind` discriminator on each) so the caller can
    *  render a mixed list without re-deriving the kind. */
@@ -244,6 +252,16 @@ export interface WorkEntityGetRpcRequest {
   id: string;
   /** Allow a retired local occurrence to open for repeat schedule management. */
   include_task_repeat_history?: true;
+  /** Read the next page of a local task's completion evidence. */
+  task_completion_before?: number;
+  /** Read the next page of a local task's updates. */
+  task_updates_before?: number;
+}
+
+export interface BookingIntakeSummary {
+  form_name: string;
+  state: 'awaiting_response' | 'received' | 'closed' | 'unavailable';
+  response_id?: string;
 }
 
 export interface WorkEntityGetRpcResponse {
@@ -267,6 +285,7 @@ export interface WorkEntityGetRpcResponse {
   /** Owner-only prior completed/no-show history for a booking's opaque
    *  counterparty. Absent for every other kind and for unlinked bookings. */
   booking_history?: BookingHistorySummary;
+  booking_intake?: BookingIntakeSummary;
 }
 
 /** Create (no `id`) or update (`id` present) one entity. The per-kind
@@ -279,7 +298,11 @@ export interface WorkEntityGetRpcResponse {
  *  hold). */
 export type WorkEntityUpsertRpcRequest =
   | ({ kind: 'asset' } & (import('./assets.js').AssetCreateInput | import('./assets.js').AssetUpdateInput))
-  | ({ kind: 'task'; repeat?: import('./task-repeat.js').TaskRepeatOptions } & (TaskCreateInput | TaskUpdateInput))
+  | ({ kind: 'task'; repeat?: import('./task-repeat.js').TaskRepeatOptions } & (
+    (TaskCreateInput & {
+      event_deadline?: import('./task-event-deadline.js').TaskEventDeadlineInput;
+      calendar_follow_up?: import('./calendar-follow-up.js').CalendarFollowUpRef;
+    }) | TaskUpdateInput))
   | ({ kind: 'note' } & (NoteCreateInput | NoteUpdateInput))
   | ({ kind: 'commitment' } & (CommitmentCreateInput | CommitmentUpdateInput))
   | ({ kind: 'project' } & (ProjectCreateInput | ProjectUpdateInput))
@@ -295,9 +318,11 @@ export interface WorkEntityUpsertRpcResponse {
 export interface WorkEntityTaskMarkDoneRpcRequest {
   id: string;
   done: boolean;
+  evidence?: import('./task-completion-evidence.js').TaskCompletionEvidenceInput;
 }
 export interface WorkEntityTaskMarkDoneRpcResponse {
   entity: Extract<WorkEntity, { _kind: 'task' }>;
+  completion_evidence_id?: string;
 }
 
 /** Delete one entity by `(kind, id)`. Default tombstone (`sync_state:
@@ -307,7 +332,39 @@ export interface WorkEntityDeleteRpcRequest {
   kind: WorkEntityKind;
   id: string;
   tombstone?: boolean;
+  /** Move the reviewed built-in task or note to Recently deleted. */
+  recoverable?: { created_at: number; updated_at: number };
 }
 
 /** Reuses the canonical `{ ok, id, tombstoned }` write-delete shape. */
 export type WorkEntityDeleteRpcResponse = WorkEntityDeleteOutput;
+
+export type DeletedWorkKind = 'task' | 'note';
+
+export interface DeletedWorkCursor {
+  kind: DeletedWorkKind;
+  id: string;
+  deleted_at: number;
+}
+
+export interface DeletedWorkEntry extends DeletedWorkCursor {
+  title: string | null;
+  /** Identifies this deletion even when the same record is deleted again. */
+  deletion_id: string;
+}
+
+export interface DeletedWorkListRequest {
+  before?: DeletedWorkCursor;
+  limit?: number;
+}
+
+export interface DeletedWorkPage {
+  items: DeletedWorkEntry[];
+  next: DeletedWorkCursor | null;
+}
+
+export type DeletedWorkRestoreRequest = Pick<DeletedWorkEntry, 'kind' | 'id' | 'deletion_id'>;
+
+export interface DeletedWorkRestoreResult {
+  state: 'restored' | 'already_restored';
+}

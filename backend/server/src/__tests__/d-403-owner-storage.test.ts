@@ -10,6 +10,7 @@ import { createSQLiteCollection } from '../sqlite-collection.js';
 import { ensureAuditIndexes } from '../audit-indexes.js';
 import { ensureAuditUsageCounter, readAuditUsageBytes } from '../audit-usage-counter.js';
 import { ensureCommitSchema, ensureMemorySchema, getOrCreateRecipeInsight } from '../memory-schema.js';
+import { createKeptRuns } from '../storage/kept-runs.js';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
 import { autoRegisterRecuedBuiltinSources } from '../work-entity-source-boot.js';
 import { PAUSE_LOCAL_METHODS } from '../pause-rpc-local-methods.js';
@@ -379,6 +380,23 @@ describe('D-403 slice 4 — a mailbox\'s copies', () => {
     expect(storage.read().kinds.find((kind) => kind.kind === 'mail:gmail')).toMatchObject({ items: 1, kept_from: before });
     const recorded = await w.auditLog.listActivities(10);
     expect(recorded.find((activity) => activity.action === 'source_data_purged')).toMatchObject({ target: 'storage:mail:gmail' });
+  });
+
+  it('D-413 slice 3 — a mailbox can move its start date back as far as its year setting: its date, or any for all mail', () => {
+    const caps = { read: 'yes', write: 'no', delete: 'no', watch: 'realtime', mirror: 'required', auth: 'oauth', path_style: 'uri' } as const;
+    const refetchFor = (slug: string, history_from: number | 'all') => {
+      const instances = createInstanceStore({ db: w.db });
+      instances.upsert({ platform: 'mail', slug, adapter_type: 'gmail', config: { backfill_days: 400, history_from }, caps,
+        auth_state: 'healthy', last_synced_at: null });
+      instances.updateSyncFrom!('mail', slug, NOW - 100 * DAY);
+      const storage = createOwnerStorage({ db: w.db, now: () => NOW, gates: () => [{ surface: `collection:mail:${slug}`, used: 1_000 }],
+        copies: { state: () => 'live', purge: async () => ({ deleted: 0, bytes_freed: 0 }), canKeepFrom: () => true,
+          keepFrom: async () => { throw new Error('not moved here'); } } });
+      return storage.read().kinds.find((kind) => kind.kind === `mail:${slug}`)?.refetch;
+    };
+    // Its year setting, not the 400 days its window used to count back.
+    expect(refetchFor('ten', NOW - 3650 * DAY)).toEqual({ earliest_at: NOW - 3650 * DAY });
+    expect(refetchFor('everything', 'all')).toEqual({});
   });
 
   it('a mailbox kept from a date can move it back: the row says how far, and the move goes through the collection', async () => {
@@ -770,6 +788,25 @@ describe('D-403 slice 5 — a run\'s commits go with it', () => {
   let w: World;
   beforeEach(() => { w = world(); });
   afterEach(() => w.db.close());
+
+  it('requires a new preview when the same number of runs is kept but the protected run changes', async () => {
+    const before = NOW - 30 * DAY;
+    await w.run('customer-update', before - 1);
+    await w.run('routine-sync', before - 2);
+    const keeps = createKeptRuns(w.db, () => NOW);
+    keeps.change('customer-update', true);
+    const first = await w.storage.preview('runs', before);
+    expect(first).toMatchObject({ items: 1, kept: 1 });
+    keeps.change('routine-sync', true);
+    keeps.change('customer-update', false);
+    await expect(w.storage.run('runs', before, first.token)).rejects.toMatchObject({ code: 'stale_preview' });
+    expect(await w.auditLog.get('customer-update')).not.toBeNull();
+    expect(await w.auditLog.get('routine-sync')).not.toBeNull();
+    const updated = await w.storage.preview('runs', before);
+    expect(await w.storage.run('runs', before, updated.token)).toMatchObject({ deleted: 1, kept: 1 });
+    expect(await w.auditLog.get('customer-update')).toBeNull();
+    expect(await w.auditLog.get('routine-sync')).not.toBeNull();
+  });
 
   it('the purge counts and takes a run\'s finished commits; one in doubt, a failed run\'s and a run held for a peer stay', async () => {
     createSQLiteCollection(w.db, 'commits');

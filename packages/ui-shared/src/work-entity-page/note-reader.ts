@@ -1,4 +1,4 @@
-import type { Note } from '@recued/contracts';
+import { readNoteChecklist, type Note, type NoteTaskStatus } from '@recued/contracts';
 import { e } from '../template.js';
 import { renderNoteMarkdown } from './note-markdown.js';
 import { renderTaskNotes } from './task-notes.js';
@@ -15,13 +15,20 @@ export interface WorkEntityNoteView {
   entity: Note;
   mode: 'read' | 'edit';
   can_edit: boolean;
+  can_append?: boolean;
+  version_history?: boolean;
+  procedure_href?: string;
+  can_share_copy?: boolean;
+  can_open_files?: boolean;
   copying?: boolean;
   opening?: boolean;
   format?: 'plain' | 'formatted';
   find?: { open: boolean; query: string; can_search_everywhere?: boolean };
   navigation_html?: string;
+  delete_html?: string;
   copy?: WorkReaderCopyView;
   task?: { can_create: boolean; disabled?: boolean; busy?: 'create' | 'open'; created?: { title: string } };
+  task_tracking?: { can_create: boolean; tracked: Readonly<Record<string, NoteTaskStatus>>; failed?: boolean };
   notice?: { kind: 'ok' | 'error'; text: string };
   duplicate?: WorkEntityDuplicateView;
   related?: { records: readonly NoteRelatedRecordView[]; more: boolean };
@@ -39,7 +46,20 @@ export const renderNoteReader = (
   const note = view.entity;
   const title = note.title?.trim() || 'Note';
   const formatted = view.format === 'formatted';
-  const markdown = formatted ? renderNoteMarkdown(note.body) : null;
+  const tracked = view.task_tracking?.tracked;
+  let formattedBody = note.body;
+  if (formatted && tracked && Object.keys(tracked).length) {
+    const lines = note.body.split(/(\r\n|\n|\r)/u);
+    for (const item of readNoteChecklist(note.body)) {
+      const status = item.task_id ? tracked[item.task_id] : undefined;
+      if (status === 'open' || status === 'done') {
+        const index = item.line * 2;
+        lines[index] = lines[index]!.replace(/\[[ xX]\]/u, status === 'done' ? '[x]' : '[ ]');
+      }
+    }
+    formattedBody = lines.join('');
+  }
+  const markdown = formatted ? renderNoteMarkdown(formattedBody, tracked) : null;
   const related = [
     [note.related_contact_ids.length, 'contact', 'contacts'],
     [note.related_calendar_event_ids.length, 'calendar event', 'calendar events'],
@@ -55,18 +75,44 @@ export const renderNoteReader = (
     <nav aria-label="Note headings"><ol>${markdown.headings.map(heading => `<li data-level="${heading.level}"><button type="button" data-action="go-note-heading" data-note-heading-target="${e(heading.id)}" data-note-focus="outline-${e(heading.id)}">${e(heading.text || 'Untitled section')}</button></li>`).join('')}</ol></nav></details>` : '';
   const edit = view.can_edit ? `<button type="button" class="work-entity-dialog-submit" data-action="edit-note"${view.opening ? ' aria-disabled="true" aria-busy="true"' : ''}>${view.opening ? 'Opening…' : 'Edit'}</button>` : '';
   const close = '<button type="button" class="work-entity-dialog-close" data-action="close-work-entity-dialog" aria-label="Close">×</button>';
+  const createTask = view.task?.can_create ? `<button type="button" class="work-entity-dialog-cancel" data-action="create-note-task" data-note-focus="create-task"${view.task.busy || view.task.disabled ? ' aria-disabled="true"' : ''}${view.task.busy === 'create' ? ' aria-busy="true"' : ''}>${view.task.busy === 'create' ? 'Preparing task…' : 'Create task'}</button>` : '';
+  const trackTasks = view.task_tracking?.can_create
+    ? '<button type="button" class="work-entity-dialog-cancel" data-action="track-note-tasks" data-note-focus="track-tasks">Track as tasks</button>'
+    : '';
+  const copyLink = view.copy ? `<button type="button" data-action="work-copy-link" data-note-focus="copy-link"${view.copy.disabled ? ' aria-disabled="true"' : ''}${view.copy.can_link ? '' : ' disabled'}>${view.copy.busy === 'link' ? 'Copying…' : 'Copy link'}</button>` : '';
+  const copyText = `<button type="button" class="work-entity-dialog-cancel" data-action="copy-note-text"${view.copying || view.copy?.disabled ? ' aria-disabled="true"' : ''}${view.copying ? ' aria-busy="true"' : ''}>${view.copying ? 'Copying…' : inline ? 'Copy text' : 'Copy'}</button>`;
+  const share = view.can_share_copy ? '<button type="button" data-action="share-note-copy" data-note-focus="share-copy">Share a copy</button>' : '';
+  const duplicate = view.duplicate?.can_duplicate ? `<button type="button" class="work-entity-dialog-cancel" data-action="duplicate-work-entity"${view.duplicate.busy ? ' disabled aria-busy="true"' : ''}>${view.duplicate.busy ? 'Opening copy…' : 'Duplicate note'}</button>` : '';
+  const append = view.can_append ? '<button type="button" class="work-entity-dialog-cancel" data-action="append-note-to-note" data-note-focus="append-note">Append to another note</button>' : '';
+  const versions = view.version_history ? '<button type="button" class="work-entity-dialog-cancel" data-action="open-note-versions" data-note-focus="version-history">Version history</button>' : '';
+  const procedure = view.procedure_href ? `<a class="work-entity-dialog-cancel" data-note-focus="procedure-review" href="${e(view.procedure_href)}">Procedure review</a>` : '';
+  const files = view.can_open_files ? '<button type="button" class="work-entity-dialog-cancel" data-action="note-files-open" data-note-focus="files">Files</button>' : '';
+  const startTop = '<button type="button" data-action="reader-start-top" data-note-focus="start-top">Start from top</button>';
+  const format = `
+    <button type="button" data-action="set-note-format" data-note-format="plain" data-note-focus="format-plain" aria-pressed="${!formatted}">Plain text</button>
+    <button type="button" data-action="set-note-format" data-note-format="formatted" data-note-focus="format-formatted" aria-pressed="${formatted}">Formatted</button>`;
+  const find = view.find ? `<button type="button" data-action="note-find-open" data-note-focus="find-open" aria-expanded="${view.find.open}">Find in note</button>` : '';
+  const navigation = view.navigation_html ?? '';
+  const deleteAction = view.delete_html ?? '';
+  // The host mounts Pin in the note display group. Desktop puts that group inside Note actions.
+  const noteActions = `<details class="work-entity-note-actions" data-note-section="actions">
+    <summary>Note actions</summary>
+    <div class="work-entity-note-display">${copyText}${copyLink}${share}${duplicate}${append}${startTop}${versions}${procedure}${deleteAction}</div>
+  </details>`;
+  const notices = `
+    ${view.task?.created ? `<p class="work-entity-note-notice" data-note-created-task role="status">Task created: ${e(view.task.created.title)} <button type="button" class="work-entity-dialog-cancel" data-action="open-note-created-task" data-note-focus="open-created-task"${view.task.busy || view.task.disabled ? ' aria-disabled="true"' : ''}>${view.task.busy === 'open' ? 'Opening…' : 'Open task'}</button></p>` : ''}
+    ${view.notice ? `<p data-note-notice class="work-entity-note-notice" role="${view.notice.kind === 'error' ? 'alert' : 'status'}" tabindex="-1">${e(view.notice.text)}</p>` : ''}`;
   const body = `
       <header class="work-entity-dialog-header">
         <h2 class="work-entity-dialog-title" id="work-entity-dialog-title" tabindex="-1">${e(title)}</h2>
-        ${inline && edit ? `<div class="work-entity-note-heading-actions">${edit}${close}</div>` : close}
+        ${inline ? `<div class="work-entity-note-heading-actions">${edit}${createTask}${trackTasks}${close}</div>` : close}
       </header>
-      <div class="work-entity-note-display" role="group" aria-label="Note display">
-        <button type="button" data-action="set-note-format" data-note-format="plain" data-note-focus="format-plain" aria-pressed="${!formatted}">Plain text</button>
-        <button type="button" data-action="set-note-format" data-note-format="formatted" data-note-focus="format-formatted" aria-pressed="${formatted}">Formatted</button>
-        <button type="button" data-action="reader-start-top" data-note-focus="start-top">Start from top</button>
-        ${view.find ? `<button type="button" data-action="note-find-open" data-note-focus="find-open" aria-expanded="${view.find.open}">Find in note</button>` : ''}
-        ${view.copy ? `<button type="button" data-action="work-copy-link" data-note-focus="copy-link"${view.copy.disabled ? ' aria-disabled="true"' : ''}${view.copy.can_link ? '' : ' disabled'}>${view.copy.busy === 'link' ? 'Copying…' : 'Copy link'}</button>` : ''}
-      </div>
+      ${inline ? `<div class="work-entity-note-reading">
+        <div class="work-entity-note-reading-tools" role="group" aria-label="Note display">${format}${find}</div>
+        ${navigation}
+      </div>` : `<div class="work-entity-note-display" role="group" aria-label="Note display">
+        ${format}${startTop}${find}${copyLink}${share}
+      </div>`}
       ${view.find?.open ? `<div class="work-entity-note-find" role="search" aria-label="Find in this note">
         <input type="search" data-note-find-input data-note-focus="find-input" aria-label="Find in this note" aria-describedby="work-note-find-status" placeholder="Find in this note" value="${e(view.find.query)}" maxlength="512" autocomplete="off" autocapitalize="off" spellcheck="false">
         <div class="work-entity-note-find-controls">
@@ -77,16 +123,19 @@ export const renderNoteReader = (
         </div>
         ${view.find.can_search_everywhere ? `<button type="button" class="work-entity-note-find-everywhere" data-action="note-find-everywhere" data-note-focus="find-everywhere" data-note-find-everywhere${view.find.query.trim() ? '' : ' disabled'}>Search everywhere</button>` : ''}
       </div>` : ''}
-      ${view.navigation_html ?? ''}
+      ${inline ? '' : navigation}
       ${inline ? outline : ''}
       <div class="work-entity-note-content">
         <div class="work-entity-note-meta"><span>${e(sourceLabel)}</span>
-          <span>Updated <time datetime="${e(new Date(note.updated_at).toISOString())}">${e(new Date(note.updated_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))}</time></span></div>
+          <span>Updated <time datetime="${e(new Date(note.updated_at).toISOString())}">${e(new Date(note.updated_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))}</time></span>
+          ${inline ? files + noteActions : versions + procedure + files}</div>
+        ${inline ? notices : ''}
         ${warning ? `<p class="work-entity-note-warning" role="status">${e(warning)}</p>` : ''}
         ${renderReaderCopyFallback(view.copy, 'note')}
         ${view.duplicate?.from ? `<p class="work-entity-note-meta">Copied from ${e(view.duplicate.from)}.</p>` : ''}
         ${inline ? '' : outline}
-        <article class="work-entity-note-body${formatted ? ' work-entity-note-markdown' : ''}" data-note-body>${markdown?.html ?? renderTaskNotes(note.body, 'note')}</article>
+        <article class="work-entity-note-body${formatted ? ' work-entity-note-markdown' : ''}" data-note-body>${markdown?.html ?? renderTaskNotes(note.body, 'note', tracked)}</article>
+        ${view.task_tracking?.failed ? '<p class="work-entity-note-warning" role="status">Could not check linked tasks. <button type="button" data-action="refresh-note-task-status" data-note-focus="refresh-task-status">Try again</button></p>' : ''}
         ${links.length ? `<details class="work-entity-note-secondary" data-note-section="related"><summary>Related records</summary>
           <p>${e(links.map(([count, singular, plural]) => `${count} ${count === 1 ? singular : plural}`).join(' · '))}</p>
           ${view.related?.records.length ? `<ul class="work-entity-note-related">${view.related.records.map(record => `<li>
@@ -100,15 +149,11 @@ export const renderNoteReader = (
           ${view.can_edit ? '<button type="button" class="work-entity-dialog-cancel" data-action="edit-note-details">Manage related records</button>' : ''}</details>` : ''}
         ${historyHtml ? `<details class="work-entity-note-secondary" data-note-section="activity"><summary>Activity timeline</summary>${historyHtml}</details>` : ''}
       </div>
-      <footer class="work-entity-dialog-actions">
-        ${view.task?.created ? `<p class="work-entity-note-notice" data-note-created-task role="status">Task created: ${e(view.task.created.title)} <button type="button" class="work-entity-dialog-cancel" data-action="open-note-created-task" data-note-focus="open-created-task"${view.task.busy || view.task.disabled ? ' aria-disabled="true"' : ''}>${view.task.busy === 'open' ? 'Opening…' : 'Open task'}</button></p>` : ''}
-        ${view.notice ? `<p data-note-notice class="work-entity-note-notice" role="${view.notice.kind === 'error' ? 'alert' : 'status'}" tabindex="-1">${e(view.notice.text)}</p>` : ''}
-        <button type="button" class="work-entity-dialog-cancel" data-action="close-work-entity-dialog">${e(closeLabel ?? (inline ? 'Close note' : 'Back to notes'))}</button>
-        <button type="button" class="work-entity-dialog-cancel" data-action="copy-note-text"${view.copying || view.copy?.disabled ? ' aria-disabled="true"' : ''}${view.copying ? ' aria-busy="true"' : ''}>${view.copying ? 'Copying…' : 'Copy'}</button>
-        ${view.task?.can_create ? `<button type="button" class="work-entity-dialog-cancel" data-action="create-note-task" data-note-focus="create-task"${view.task.busy || view.task.disabled ? ' aria-disabled="true"' : ''}${view.task.busy === 'create' ? ' aria-busy="true"' : ''}>${view.task.busy === 'create' ? 'Preparing task…' : 'Create task'}</button>` : ''}
-        ${view.duplicate?.can_duplicate ? `<button type="button" class="work-entity-dialog-cancel" data-action="duplicate-work-entity"${view.duplicate.busy ? ' disabled aria-busy="true"' : ''}>${view.duplicate.busy ? 'Opening copy…' : 'Duplicate note'}</button>` : ''}
-        ${inline ? '' : edit}
-      </footer>
+      ${inline ? '' : `<footer class="work-entity-dialog-actions">
+        ${notices}
+        <button type="button" class="work-entity-dialog-cancel" data-action="close-work-entity-dialog">${e(closeLabel ?? 'Back to notes')}</button>
+        ${copyText}${createTask}${trackTasks}${duplicate}${append}${deleteAction}${edit}
+      </footer>`}
   `;
   const identity = `aria-labelledby="work-entity-dialog-title" data-kind="note" data-mode="read" data-note-id="${e(note.id)}" data-note-format="${formatted ? 'formatted' : 'plain'}"`;
   if (inline) {

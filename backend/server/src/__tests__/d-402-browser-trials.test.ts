@@ -123,6 +123,38 @@ describe('D-402 slice C — a trial asks before each change in a web page', () =
 // 2026-11-23 (the owner: "make the go read no ask default too", "ditch that ask for try it") — a trial asks before each
 //   change: going to an address, like opening a page and a collect turning pages, is a read, and asks nothing.
 describe('a trial of a draft asks before changes only', () => {
+  it('shows Shift and both points before dispatching a same-element drag', async () => {
+    const order: string[] = [];
+    const from = { x: 8, y: 12 }, to = { x: 36, y: 12 };
+    const url = 'https://shop.example.com/note';
+    const adapter = createBridgeDomAdapter({
+      manifests: { get: slug => KERNEL_MANIFESTS.find(m => m.slug === slug) ?? null },
+      getDispatcher: () => ({ cancel: vi.fn(), canResolve: vi.fn(() => true), dispatch: async request => {
+        order.push(request.action);
+        if (request.action === 'drag') {
+          expect(request.args).toMatchObject({ selector: '#note', point: from,
+            drop: { selector: '#note', point: to }, drag_modifiers: ['Shift'] });
+        }
+        return { kind: 'completed' as const, bridge_client_token_id: 'bridge', attempts: 1,
+          result: { command_id: 'command', duration_ms: 1, bridge_version: '0.0.16', idempotency_key_seen: false, status: 'ok',
+            outputs: { page: '7:DOC1', url, title: 'Note', html: '<p id="note">Current note</p>', truncated: false,
+              ...(request.action === 'describe' ? { role: 'paragraph', label: 'Current note' } : {}),
+              ...(request.action === 'drag' ? { selected: true } : {}) } } as BridgeResult };
+      } }),
+      trials: { isTrial: () => true, ask: async ({ prompt }) => {
+        order.push('ask');
+        expect(prompt).toMatchObject({ drag_selection: { from, to }, drag_modifiers: ['Shift'] });
+        expect(browserTrialSentence({ ...prompt, site: 'shop.example.com', expires_at: 0 }))
+          .toBe('Drag within the paragraph “Current note” from (8, 12) to (36, 12) on https://shop.example.com/note while holding Shift.');
+        return { done: true };
+      } },
+    });
+    await adapter({ slug: 'dom-act', risk_tier: 'write', output: {}, input: { target: '*://*/*', page: '7:DOC1',
+      steps: [{ do: 'drag', selector: '#note', point: from, drop: { selector: '#note', point: to }, modifiers: ['Shift'] }] },
+    stepMeta: { recipe_id: 'draft', step_id: 'act', run_id: 'trial-run' } });
+    expect(order.filter(event => ['describe', 'ask', 'drag'].includes(event))).toEqual(['describe', 'ask', 'drag']);
+  });
+
   it('going to an address asks nothing; going back, a change, asks with the page it leaves', async () => {
     const requests: DispatchRequest[] = [];
     let url = 'https://shop.example.com/start';

@@ -55,7 +55,9 @@ const STYLES = `
 
 /** Opening the preview never grants permission. Result checks are read-only,
  * including after a lost response or page reload. */
-export const localUpdateUndoControl = (doc: Document, callers: LocalUpdateUndoCallers, receiptId: string): HTMLElement => {
+export const localUpdateUndoControl = (
+  doc: Document, callers: LocalUpdateUndoCallers, receiptId: string, checkResultOnly = false,
+): HTMLElement => {
   if (doc.head && !doc.head.querySelector('[data-local-update-undo-styles]')) {
     const style = doc.createElement('style'); style.setAttribute('data-local-update-undo-styles', ''); style.textContent = STYLES; doc.head.append(style);
   }
@@ -151,5 +153,6 @@ export const localUpdateUndoControl = (doc: Document, callers: LocalUpdateUndoCa
     } catch (error) { if (host.isConnected) showError(error); }
     finally { finish(); }
   };
+  if (checkResultOnly) retryResult();
   host.append(open, message, panel); return host;
 };

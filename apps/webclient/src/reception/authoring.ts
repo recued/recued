@@ -71,6 +71,10 @@ import {
   SCHEDULING_LINK_SUCCESS_MESSAGE_MAX,
   SCHEDULING_LINK_TZ_MAX,
   validateSchedulingLinkConfig,
+  isOutlookBookingCalendarRef,
+  outlookBookingCalendarKey,
+  type OutlookBookingCalendarOption,
+  type OutlookBookingCalendarRef,
   // intake_form (§ A.5.3)
   INTAKE_FORM_DISPLAY_NAME_MAX,
   INTAKE_FORM_DOMAIN_ALLOWLIST_MAX,
@@ -88,6 +92,9 @@ import {
   INTAKE_FORM_SUCCESS_MESSAGE_MAX,
   INTAKE_FORM_TARGET_KINDS,
   INTAKE_FORM_VISITOR_FIELD_TYPES,
+  intakeFormChoiceText,
+  intakeFormRequestType,
+  intakeFormTargetForRequestType,
   validateIntakeFormConfig,
   // drop_link (§ A.5.4)
   DROP_LINK_ALLOWED_MIME_TYPES,
@@ -369,6 +376,7 @@ export interface ReceptionEndpointPreviewDispatch {
   readonly packet_declaration: PacketDeclaration;
   readonly metadata: Readonly<Record<string, unknown>>;
   readonly expires_at?: number;
+  readonly intake_request_type?: string;
 }
 
 /** Payload for `reception.endpoint.create`. Requires the `preview_hash`
@@ -404,12 +412,14 @@ export const buildEndpointPreviewDispatch = (args: {
   packet_declaration: PacketDeclaration;
   metadata: Readonly<Record<string, unknown>>;
   expires_at?: number;
+  intake_request_type?: string;
 }): ReceptionEndpointPreviewDispatch => ({
   op: 'reception.endpoint.preview_draft',
   kind: args.kind,
   packet_declaration: args.packet_declaration,
   metadata: args.metadata,
   ...(args.expires_at !== undefined ? { expires_at: args.expires_at } : {}),
+  ...(args.intake_request_type !== undefined ? { intake_request_type: args.intake_request_type } : {}),
 });
 
 export const buildEndpointCreateDispatch = (args: {
@@ -836,6 +846,12 @@ export const SCHEDULING_LINK_CONFIG_ERROR_COPY: Readonly<
     'Say when you are free. Add at least one time.',
   explicit_window_invalid:
     'Recued could not read one of your free times. Check the day, and check the start comes before the end.',
+  special_hours_invalid: 'Choose one entry per date and set the end time after the start time.',
+  closure_calendar_invalid: 'Choose a saved closure calendar.',
+  local_calendar_check_invalid: 'Choose whether to check your Recued calendar.',
+  one_booking_at_a_time_invalid: 'Choose whether to allow overlapping bookings.',
+  outlook_calendar_invalid: 'Choose a connected Outlook calendar.',
+  booking_team_invalid: 'Choose distinct teammates and a booking mailbox.',
   visitor_fields_invalid:
     'Those settings do not work. A name is always needed. A phone number and notes can never be made compulsory.',
   min_advance_notice_out_of_range: `Notice has to be between 0 and ${SCHEDULING_LINK_MIN_ADVANCE_NOTICE_HOURS_MAX} hours.`,
@@ -850,6 +866,7 @@ export const SCHEDULING_LINK_CONFIG_ERROR_COPY: Readonly<
   // widened `SchedulingLinkConfigValidationCode` with this code and updated the
   // INTAKE map only, so `tsc -b` has been failing on this file since. Copy mirrors
   // the intake one, retargeted at the slot picker.
+  pre_appointment_form_invalid: 'Choose an existing Reception intake form.',
   visitor_lookup_invalid:
     'People cannot check back on what they sent. Make sure the receipt '
     + 'is switched on, because that is what gives them their link, and that the '
@@ -892,6 +909,37 @@ const SCHEDULING_LINK_VISITOR_FIELD_COPY: Readonly<
   notes: { label: 'Notes', help: 'A box for anything else. You cannot make this compulsory.' },
 };
 
+export const parseOutlookBookingCalendarValue = (value: string): OutlookBookingCalendarRef | null => {
+  if (!value) return null;
+  try {
+    const ref: unknown = JSON.parse(value);
+    return isOutlookBookingCalendarRef(ref) ? ref : null;
+  } catch {
+    return null;
+  }
+};
+
+export const buildOutlookBookingCalendarField = (
+  calendars: readonly OutlookBookingCalendarOption[] | undefined,
+  selected: OutlookBookingCalendarRef | undefined,
+): AuthoringSelectField<string> | null => {
+  if (!calendars || (!calendars.length && !selected)) return null;
+  const value = selected ? outlookBookingCalendarKey(selected) : '';
+  const options = [
+    { value: '', label: 'No Outlook calendar', help: '' },
+    ...calendars.map(calendar => ({
+      value: outlookBookingCalendarKey(calendar),
+      label: `${calendar.name} · ${calendar.slug}${calendar.available ? '' : ' · Unavailable'}`,
+      help: '',
+    })),
+  ];
+  if (value && !options.some(option => option.value === value)) {
+    options.push({ value, label: 'Previously selected Outlook calendar · Unavailable', help: '' });
+  }
+  return { control: 'select', key: 'outlook_calendar', label: 'Outlook calendar',
+    help: 'Show guests times within the selected calendar’s latest synced availability.', value, options };
+};
+
 /** Full scheduling_link authoring form model. */
 export interface SchedulingLinkFormModel {
   readonly is_new: boolean;
@@ -901,6 +949,9 @@ export interface SchedulingLinkFormModel {
   readonly duration_options_minutes: AuthoringMultiSelectField<number>;
   readonly tz: AuthoringTextField;
   readonly explicit_windows: AuthoringRepeaterField<SchedulingLinkExplicitWindowRow>;
+  readonly check_local_calendar: AuthoringToggleField;
+  readonly one_booking_at_a_time: AuthoringToggleField;
+  readonly outlook_calendar?: OutlookBookingCalendarRef;
   readonly required_visitor_fields: ReadonlyArray<
     AuthoringSelectField<ReceptionVisitorFieldRequirement>
   >;
@@ -927,6 +978,21 @@ export const buildSchedulingLinkFormModel = (
   const ob = config?.on_booking;
   return {
     is_new: config === null,
+    outlook_calendar: config?.outlook_calendar,
+    check_local_calendar: {
+      control: 'toggle',
+      key: 'check_local_calendar',
+      label: 'Check my Recued calendar',
+      help: 'Hide times that overlap events in your local Recued calendar. Guests see only the available times.',
+      value: config?.check_local_calendar === true,
+    },
+    one_booking_at_a_time: {
+      control: 'toggle',
+      key: 'one_booking_at_a_time',
+      label: 'One booking at a time',
+      help: 'Confirmed bookings from this link block overlapping appointments.',
+      value: config?.one_booking_at_a_time === true,
+    },
     display_name: {
       control: 'text',
       key: 'display_name',
@@ -1077,6 +1143,7 @@ export const INTAKE_FORM_CONFIG_ERROR_COPY: Readonly<
   field_name_invalid: 'Each box name must be lower case and start with a letter. You can use a to z, 0 to 9, and underscores.',
   field_name_reserved: 'Recued keeps that name for itself: form_nonce, visitor_email and t. Pick another.',
   field_name_duplicate: 'Two boxes have the same name. Every box needs its own.',
+  attachment_fields_too_many: 'Use one file attachment field per form.',
   field_label_too_long: 'One box name is too long.',
   field_type_unknown: 'That kind of box is not one you can use.',
   field_enum_values_empty: 'A choice box has no choices. Add at least one.',
@@ -1084,6 +1151,10 @@ export const INTAKE_FORM_CONFIG_ERROR_COPY: Readonly<
   field_enum_value_too_long: 'One choice is empty, or too long.',
   field_enum_value_labels_invalid: 'Recued could not read the text of the choices in a choice box. Load the page again and try once more.',
   field_enum_choice_text_duplicate: 'Two choices in one choice box read the same. Give each its own text.',
+  request_type_invalid: 'Set a required choice box with distinct choices as the request type question.',
+  follow_up_choice_invalid: 'Check which request type each follow-up question uses.',
+  request_type_target_invalid: 'Choose a destination for a current request type or clear the destination for the removed choice.',
+  request_type_contact_email_required: 'Set Visitor email to Required when a request type creates a contact.',
   user_only_field_unknown: 'Recued could not read one of your own box names.',
   user_only_field_overlaps_visible: 'One of your own boxes has the same name as a box visitors see. They have to be different.',
   submission_processing_rule_invalid: 'Recued could not read that rule. Load the page again and try once more.',
@@ -1121,6 +1192,7 @@ export const INTAKE_FORM_CONFIG_ERROR_COPY: Readonly<
   domain_allowlist_entry_too_long: 'One allowed email domain is empty, or too long.',
   visitor_fields_invalid: 'The email setting has to be Needed, Optional or Hidden.',
   visitor_receipt_invalid: 'Recued could not read the receipt settings. Check how the receipt is sent.',
+  additional_details_invalid: 'Check whether visitors can add details after submitting.',
   // D-240 — the viewback config failed its own validator. The detail the
   // parent forwards names WHICH rule, so the copy points at the two an owner
   // can actually act on rather than restating the code.
@@ -1195,6 +1267,18 @@ export type IntakeFormCalendarEndMode = (typeof INTAKE_FORM_CALENDAR_END_MODES)[
 export const INTAKE_FORM_CALENDAR_END_MODE_KEY =
   'submission_processing_rule.calendar_mapping.__end_mode';
 
+export const INTAKE_FORM_REQUEST_TYPE_TARGET_KEY = 'submission_processing_rule.request_type_targets';
+
+export const intakeFormRouteChoices = (config: IntakeFormConfig | null): ReadonlyArray<string> => {
+  if (!config?.form_definition) return [];
+  const choices = intakeFormRequestType(config.form_definition)?.values ?? [];
+  // Keep removed values editable so changing the choices can never silently erase a route.
+  return [...new Set([
+    ...choices,
+    ...(config.submission_processing_rule?.request_type_targets ?? []).map(route => route.request_type),
+  ])];
+};
+
 export const INTAKE_FORM_CALENDAR_END_MODE_COPY: Readonly<
   Record<IntakeFormCalendarEndMode, { label: string; help: string }>
 > = {
@@ -1239,7 +1323,8 @@ export const INTAKE_FORM_FIELD_TYPE_COPY: Readonly<
   },
   enum: { label: 'Choice', help: 'One choice from a list you write.' },
   'array<text>': { label: 'Text list', help: 'A list they can keep adding short lines to.' },
-  file: { label: 'File', help: 'A file. This needs a file-drop link as well, and you have to turn it on.' },
+  requested_items: { label: 'Requested items', help: 'A list of items, each with a description and a whole quantity.' },
+  file: { label: 'File', help: 'Let visitors attach one PDF, image or text file when they submit the form.' },
 };
 
 /** Full intake_form authoring form model. */
@@ -1249,9 +1334,11 @@ export interface IntakeFormFormModel {
   readonly instructions: AuthoringTextField;
   readonly success_message: AuthoringTextField;
   readonly submit_button_label: AuthoringTextField;
+  readonly allow_additional_details: AuthoringToggleField;
   readonly template_ref: AuthoringTextField;
   readonly form_definition_id: AuthoringTextField;
   readonly fields: AuthoringRepeaterField<IntakeFormFieldRow>;
+  readonly request_type_field?: AuthoringSelectField<string>;
   /** D-220 Slice B (follow-up) — `form_definition.user_only_field_names`: names
    *  the OWNER fills in after a submission, never shown to visitors. Editable
    *  here because a template can ship them and a recipe's field contract tells
@@ -1260,6 +1347,8 @@ export interface IntakeFormFormModel {
   /** D-210 A.8 slice 2b step 3 — every option is a real destination; there is
    *  no empty choice, because there is no absent `target_kind`. */
   readonly target_kind: AuthoringSelectField<IntakeFormTargetKind>;
+  readonly request_type_targets: ReadonlyArray<AuthoringSelectField<IntakeFormTargetKind | ''>>;
+  readonly has_entity_destination: boolean;
   readonly fields_to_include_in_target: AuthoringMultiSelectField<string>;
   readonly fields_to_attach_as_metadata: AuthoringMultiSelectField<string>;
   /** D-210 WS3 — the `calendar` destination's field→slot mapping.
@@ -1299,6 +1388,7 @@ export interface IntakeFormFieldRow {
   readonly label: string;
   readonly required: boolean;
   readonly values: ReadonlyArray<string>;
+  readonly show_for_request_type?: string;
   /** A choice box's text per value, as a template ships it. The choices cell
    *  shows it and an edit there keeps it (`authoring-mount.ts`). */
   readonly value_labels?: Readonly<Record<string, string>>;
@@ -1341,14 +1431,35 @@ export const buildIntakeFormFormModel = (
   const spam = config?.anti_spam;
   const fieldNames = (fd?.fields ?? []).map((f) => f.name);
   const fieldNameOptions = buildFieldNameOptions(fieldNames);
+  const requestTypeCandidates = (fd?.fields ?? []).filter(field => field.type === 'enum' && field.values?.length
+    && !spam?.honeypot_fields?.includes(field.name));
+  const requestTypeName = fd?.request_type_field;
+  const chooser = requestTypeCandidates.find(field => field.name === requestTypeName);
+  const choices = chooser?.values ?? [];
+  const defaultTarget = rule?.target_kind ?? 'form_response';
+  const destinationOptions = INTAKE_FORM_TARGET_KINDS.map(kind => ({
+    value: kind, ...INTAKE_FORM_TARGET_KIND_COPY[kind],
+  }));
+  const effectiveTargets = choices.length > 0 && rule
+    ? choices.map(choice => intakeFormTargetForRequestType(rule, choice)) : [defaultTarget];
+  const calendarChoices = choices.filter((_, index) => effectiveTargets[index] === 'calendar');
+  const requestTypeOptions = requestTypeCandidates.map(field => ({
+    value: field.name, label: field.label, help: 'Ask this first.',
+  }));
+  if (requestTypeName && !requestTypeOptions.some(option => option.value === requestTypeName)) {
+    requestTypeOptions.push({ value: requestTypeName, label: `${requestTypeName} (unavailable)`, help: 'Choose another field.' });
+  }
   // D-210 WS3 — the calendar mapping may only name fields that can actually
   // carry what it asks for. Offering every field would let an owner point a
   // start at a textarea and only learn at save time; worse, an end-mode with
   // no eligible field would be a choice that cannot stick.
-  const instantFieldNames = (fd?.fields ?? [])
+  const calendarFields = (fd?.fields ?? []).filter(field =>
+    !spam?.honeypot_fields?.includes(field.name) && (field.show_for_request_type === undefined
+      || calendarChoices.every(choice => field.show_for_request_type === choice)));
+  const instantFieldNames = calendarFields
     .filter((f) => f.type === 'date' || f.type === 'datetime')
     .map((f) => f.name);
-  const numberFieldNames = (fd?.fields ?? [])
+  const numberFieldNames = calendarFields
     .filter((f) => f.type === 'number')
     .map((f) => f.name);
   const calendarMapping = rule?.calendar_mapping;
@@ -1368,6 +1479,13 @@ export const buildIntakeFormFormModel = (
     }));
   return {
     is_new: config === null,
+    allow_additional_details: {
+      control: 'toggle',
+      key: 'allow_additional_details',
+      label: 'Let visitors add details after submitting',
+      help: 'The receipt includes a private link for one text update within seven days.',
+      value: config?.allow_additional_details === true,
+    },
     display_name: {
       control: 'text',
       key: 'display_name',
@@ -1438,6 +1556,7 @@ export const buildIntakeFormFormModel = (
         type: f.type,
         label: f.label,
         required: f.required,
+        ...(f.show_for_request_type !== undefined ? { show_for_request_type: f.show_for_request_type } : {}),
         // Defensive: a seed (a template, Foundation or pack) may carry `values`
         // on a non-enum field, which the endpoint validator never inspects;
         // the row renderer joins this, so it must be an array.
@@ -1452,6 +1571,14 @@ export const buildIntakeFormFormModel = (
       min_rows: 1,
       max_rows: INTAKE_FORM_FIELDS_COUNT_MAX,
     },
+    ...(requestTypeOptions.length > 0 ? { request_type_field: {
+      control: 'select' as const,
+      key: 'form_definition.request_type_field',
+      label: 'Request type question',
+      help: 'Choose a question to ask first. Set when each follow-up question appears.',
+      value: requestTypeName ?? '',
+      options: withEmptyOption(requestTypeOptions, 'Show all questions together'),
+    } } : {}),
     user_only_field_names: {
       control: 'repeater',
       key: 'form_definition.user_only_field_names',
@@ -1464,22 +1591,27 @@ export const buildIntakeFormFormModel = (
     target_kind: {
       control: 'select',
       key: 'submission_processing_rule.target_kind',
-      label: 'After approval',
-      // ⚠ Was "The response itself is always recorded" — that stopped being
-      // true in 2b. A response row is written only when `form_response` IS the
-      // destination; otherwise the record is the entity this creates.
-      help: 'What saying yes makes.',
-      // D-210 A.8 slice 2b step 3 — `form_response` is the default: it is what
-      // an unconfigured form used to mean by an absent target_kind.
-      value: rule?.target_kind ?? 'form_response',
-      options: [
-        ...INTAKE_FORM_TARGET_KINDS.map((k) => ({
-          value: k,
-          label: INTAKE_FORM_TARGET_KIND_COPY[k].label,
-          help: INTAKE_FORM_TARGET_KIND_COPY[k].help,
-        })),
-      ],
+      label: choices.length > 0 ? 'Default after approval' : 'After approval',
+      help: choices.length > 0 ? 'Used when a request type uses the default destination.' : 'What saying yes makes.',
+      value: defaultTarget,
+      options: destinationOptions,
     },
+    request_type_targets: intakeFormRouteChoices(config).map((choice, index) => {
+      const available = chooser !== undefined && choices.includes(choice);
+      const value = rule?.request_type_targets?.find(route => route.request_type === choice)?.target_kind ?? '';
+      return {
+        control: 'select',
+        key: `${INTAKE_FORM_REQUEST_TYPE_TARGET_KEY}.${index}`,
+        label: available ? intakeFormChoiceText(chooser, choice) : `${choice} (removed)`,
+        help: '',
+        value,
+        options: available
+          ? [{ value: '', label: `Use default (${INTAKE_FORM_TARGET_KIND_COPY[defaultTarget].label})`, help: '' }, ...destinationOptions]
+          : [{ value: '', label: 'Clear destination', help: '' },
+              ...destinationOptions.filter(option => option.value === value)],
+      };
+    }),
+    has_entity_destination: effectiveTargets.some(kind => kind !== 'form_response'),
     fields_to_include_in_target: {
       control: 'multiselect',
       key: 'submission_processing_rule.fields_to_include_in_target',
@@ -1500,7 +1632,7 @@ export const buildIntakeFormFormModel = (
       min_selected: 0,
       max_selected: fieldNames.length,
     },
-    ...(rule?.target_kind === 'calendar' ? {
+    ...(effectiveTargets.includes('calendar') ? {
     calendar_start_field: {
       control: 'select',
       key: 'submission_processing_rule.calendar_mapping.start_field',
@@ -1561,7 +1693,7 @@ export const buildIntakeFormFormModel = (
       multiline: false,
     },
     } : {}),
-    ...(rule?.target_kind === 'contact' ? {
+    ...(effectiveTargets.includes('contact') ? {
     contact_name_field: {
       control: 'select',
       key: 'submission_processing_rule.contact_mapping.contact_name_field',
@@ -1629,9 +1761,35 @@ export const validateIntakeFormFormConfig = (
   config: unknown,
 ): AuthoringValidationSummary<IntakeFormConfigValidationCode> =>
   summarizeConfigValidation(
-    validateIntakeFormConfig(config),
+    validateIntakeFormConfig(config, { authoring: true }),
     INTAKE_FORM_CONFIG_ERROR_COPY,
   );
+
+/** Read the settings that can seed a new form from an existing endpoint. */
+export const readIntakeFormCopySource = (
+  metadata: Readonly<Record<string, unknown>>,
+): IntakeFormConfig | null => {
+  const {
+    display_name, instructions, success_message, submit_button_label,
+    form_definition, anti_spam, required_visitor_fields,
+  } = metadata;
+  const config = {
+    display_name,
+    instructions,
+    success_message,
+    submit_button_label,
+    form_definition,
+    anti_spam,
+    required_visitor_fields,
+    submission_processing_rule: {
+      target_kind: 'form_response',
+      fields_to_include_in_target: [],
+      fields_to_attach_as_metadata: [],
+    },
+  };
+  // Validate the projected config so legacy routing does not prevent copying its questions.
+  return validateIntakeFormConfig(config).length === 0 ? config as IntakeFormConfig : null;
+};
 
 // ════════════════════════════════════════════════════════════════
 // drop_link (§ A.5.4)
@@ -1985,6 +2143,7 @@ export const APPROVAL_LINK_ON_APPROVE_ACTION_COPY: Readonly<
     help: 'After they accept, review the saved recipe and its main-dish settings before starting it.',
   },
   quote_completion: { label: 'Customer completion', help: 'Prepare completion from a released agreement in Customer sign-offs.' },
+  purchase_request: { label: 'Purchase approval', help: 'Request approval from the job’s purchase request.' },
   quote_signoff: {
     label: 'Customer quote sign-off',
     help: 'Review an exact quote revision and release work through Customer sign-offs.',

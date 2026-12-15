@@ -1,20 +1,21 @@
 /** A read-time projection of existing records; Today owns no stored entities. */
 import type {
   CollectionInstanceRow, CollectionSourceFreshness, SourceRegistration,
-  WorkEntity, WorkEntityListRpcRequest, WorkEntitySourceFreshness,
+  TaskCommitmentBlocker, WorkEntity, WorkEntityListRpcRequest, WorkEntitySourceFreshness,
   ProactiveToday, SituationBasis, SituationCluster, SituationItem, SituationReason, SituationRef, SituationWindow, Sphere,
 } from '@recued/contracts';
-import { isDateOnlyDue, resolveTaskListFilter, mailFollowUpTaskRef, type MailFollowUpTaskRef } from '@recued/contracts';
+import { intakeReplyHref, isDateOnlyDue, resolveTaskListFilter, mailFollowUpTaskRef, taskEventDeadlineIssue, type MailFollowUpTaskRef } from '@recued/contracts';
 import { taskReplyWatchSlot } from '../mail/task-reply-watch.js';
 import { e, renderActionLabel, renderTaskDueActions, renderTaskBlockers, TASK_DUE_STYLES } from '@recued/ui-shared';
 import { serializeShellRoute, serializeSourceRecordAddress } from '../shell/route.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { situationRefHref } from './situation-ref-href.js';
 import type { BootstrapDataRouteOptions } from './bootstrap-data-route.js';
+import { noteProcedureHref } from './note-procedure-route.js';
 
-type TodayKind = 'task' | 'commitment' | 'calendar' | 'situation';
+type TodayKind = 'task' | 'commitment' | 'calendar' | 'situation' | 'procedure' | 'intake_reply';
 /** `holds` (D-340 §4): states, shown at the top of Today while they hold. */
-type TodayGroup = 'holds' | 'overdue' | 'today' | 'next' | 'coming_up';
+type TodayGroup = 'holds' | 'overdue' | 'today' | 'next' | 'coming_up' | 'on_hold';
 interface Freshness { label: string; detail: string; warning: boolean }
 export interface TodaySource {
   key: string;
@@ -39,8 +40,11 @@ export interface TodayItem {
   direction?: string;
   unreachable?: boolean;
   taskId?: string;
+  taskDeadlineIssue?: string;
+  heldProject?: { project_id: string; title: string };
   taskRef?: MailFollowUpTaskRef;
   taskDependencyIds?: readonly string[];
+  taskCommitmentBlockers?: readonly TaskCommitmentBlocker[];
   taskDependenciesUncertain?: boolean;
   commitmentId?: string;
   /** D-325 §15.7 (2026-10-24) — the occurrence of a renewal: Done acknowledges it. */
@@ -68,9 +72,12 @@ export interface TodayTaskEdit {
 export interface TodayTaskActions {
   canComplete: boolean;
   canReschedule: boolean;
+  dueChoicesOpen?: ReadonlySet<string>;
+  onHoldOpen?: boolean;
   edit: TodayTaskEdit | null;
   notice: string | null;
   canCloseCommitment?: boolean;
+  canAcknowledgeRenewal?: boolean;
   commitmentBusy?: boolean;
   error?: string | null;
   /** §15.4 — the coded answers on what Recued put in a cluster. */
@@ -110,7 +117,7 @@ export interface TodaySnapshot {
 
 const PAGE_SIZE = 100;
 const MAX_PAGES = 100;
-const kindLabel = { task: 'Task', commitment: 'Commitment', calendar: 'Calendar event', situation: 'On file' };
+const kindLabel = { task: 'Task', commitment: 'Commitment', calendar: 'Calendar event', situation: 'On file', procedure: 'Procedure review', intake_reply: 'Reply due' };
 const unknownFreshness = (): Freshness => ({ label: 'Recued does not know how old this is', detail: 'This source did not say how old its information is.', warning: true });
 const localFreshness = (): Freshness => ({ label: 'Local', detail: 'Kept in Recued itself, so there is nothing to bring in.', warning: false });
 const validDate = (value: unknown): value is number =>
@@ -189,15 +196,19 @@ const workItem = (entity: WorkEntity, window: ReturnType<typeof todayWindow>): T
   const todayStart = new Date(window.now);
   todayStart.setHours(0, 0, 0, 0);
   const overdue = allDay ? when < todayStart.getTime() : when < window.now;
+  const heldProject = entity._kind === 'task' ? entity.project_work_hold : undefined;
   return {
     key: `${entity._kind}:${entity.id}`, title: entity._kind === 'task' ? entity.title : entity.statement,
     ref: { collection: entity._kind, id: entity.id },
-    when, group: overdue ? 'overdue' : when < window.tomorrow ? 'today' : 'next',
+    when, group: heldProject ? 'on_hold' : overdue ? 'overdue' : when < window.tomorrow ? 'today' : 'next',
+    ...(heldProject ? { heldProject } : {}),
     ...(allDay ? { allDay: true } : {}),
     kind: entity._kind, sourceKey: `work:${entity.source_id}`,
     href: serializeShellRoute('data', entity._kind, entity.id),
     ...(entity._kind === 'task' ? { taskId: entity.id, taskRef: mailFollowUpTaskRef(entity) ?? undefined } : {}),
-    ...(entity._kind === 'task' && entity.blocks_task_ids.length ? { taskDependencyIds: entity.blocks_task_ids,
+    ...(entity._kind === 'task' && entity.event_deadline ? { taskDeadlineIssue: taskEventDeadlineIssue(entity.event_deadline) } : {}),
+    ...(entity._kind === 'task' && (entity.blocks_task_ids.length || entity.commitment_blockers?.length) ? {
+      taskDependencyIds: entity.blocks_task_ids, taskCommitmentBlockers: entity.commitment_blockers,
       taskDependenciesUncertain: entity.sync_state !== 'live' || entity.pending_write !== undefined } : {}),
     ...(entity._kind === 'commitment' ? { commitmentId: entity.id } : {}),
     ...(entity._kind === 'commitment' ? { direction: { outbound: 'You promised', inbound: 'Promised to you', internal: 'Personal commitment' }[entity.direction] } : {}),
@@ -216,7 +227,7 @@ export const replaceTodayTask = (snapshot: TodaySnapshot, entity: Extract<WorkEn
 /** Read independently so a failed source cannot erase the other sources' results.
  * Limits are explicit and visible; every page reuses the same date window. */
 export const loadToday = async (
-  opts: Pick<BootstrapDataRouteOptions, 'spheres' | 'proactiveTodayCaller' | 'workEntitySourceListCaller' | 'workEntityListCaller' | 'collectionListInstancesCaller' | 'collectionListCaller'>,
+  opts: Pick<BootstrapDataRouteOptions, 'spheres' | 'proactiveTodayCaller' | 'noteProceduresListCaller' | 'intakeRepliesListCaller' | 'workEntitySourceListCaller' | 'workEntityListCaller' | 'collectionListInstancesCaller' | 'collectionListCaller'>,
   now: number,
   isCurrent: () => boolean = () => true,
   /** ⛔⛔ CALLED AS EACH READ SETTLES, because the four are independent and
@@ -243,6 +254,8 @@ export const loadToday = async (
    *  copy here would freeze the first page's staleness label forever. */
   const project = (complete: boolean): TodaySnapshot => {
     const sources: TodaySource[] = [...calendarSources];
+    if (items.some(item => item.kind === 'procedure')) sources.push({ key: 'procedure', label: 'Notes', kind: 'procedure', freshness: localFreshness() });
+    if (items.some(item => item.kind === 'intake_reply')) sources.push({ key: 'intake_reply', label: 'Reception', kind: 'intake_reply', freshness: localFreshness() });
     for (const source of registrations) {
       if ((source.top_tier_kind === 'task' || source.top_tier_kind === 'commitment') && !workSources.has(source.id)) {
         workSources.set(source.id, { kind: source.top_tier_kind });
@@ -315,9 +328,10 @@ export const loadToday = async (
     try {
       for (let page = 0; page < MAX_PAGES && isCurrent(); page++) {
         const args: WorkEntityListRpcRequest = { kind, limit: PAGE_SIZE, offset };
-        if (kind === 'task') args.task_filter = {
-          completion: 'open', sort: 'due_asc', due: { kind: 'range', from: -8.64e15, before: span.before },
-        };
+        if (kind === 'task') {
+          args.collapse_task_duplicates = true;
+          args.task_filter = { completion: 'open', sort: 'due_asc', due: { kind: 'range', from: -8.64e15, before: span.before } };
+        }
         const result = await opts.workEntityListCaller(args);
         if (!isCurrent()) return;
         initialTotal ??= result.total;
@@ -419,6 +433,57 @@ export const loadToday = async (
     // An older server has no Yours: Today leaves the section out rather than report it.
     } catch (error) { if (classifyRpcError(error).code !== 'unknown_method') fail('Yours and situations', error); }
   };
+  const readProcedures = async (): Promise<void> => {
+    if (!opts.noteProceduresListCaller) return;
+    const review_before = new Date(localDayAsUtc(span.before)).toISOString().slice(0, 10);
+    try {
+      let offset = 0;
+      const seen = new Set<string>();
+      for (let page = 0; page < MAX_PAGES && isCurrent(); page++) {
+        const result = await opts.noteProceduresListCaller({ review_before, offset, limit: PAGE_SIZE });
+        if (!isCurrent()) return;
+        for (const row of result.items) {
+          if (seen.has(row.note_id)) continue;
+          seen.add(row.note_id);
+          const when = utcDayAsLocal(Date.parse(row.review_on));
+          if (!validDate(when) || row.state === 'superseded') continue;
+          items.push({ key: 'procedure:' + row.note_id, title: row.title, when, allDay: true,
+            group: row.state === 'review_due' ? 'overdue' : when < span.tomorrow ? 'today' : 'next',
+            kind: 'procedure', sourceKey: 'procedure', href: noteProcedureHref(row.note_id) });
+        }
+        if (!result.more) return;
+        if (!result.items.length) break;
+        offset += result.items.length;
+      }
+      if (isCurrent()) fail('Procedure reviews', new Error('Some procedure reviews could not be loaded. Refresh to check the rest.'));
+    } catch (cause) {
+      if (classifyRpcError(cause).code !== 'unknown_method') fail('Procedure reviews', cause);
+    }
+  };
+  const readIntakeReplies = async (): Promise<void> => {
+    if (!opts.intakeRepliesListCaller) return;
+    try {
+      let offset = 0;
+      const seen = new Set<string>();
+      for (let page = 0; page < MAX_PAGES && isCurrent(); page++) {
+        const result = await opts.intakeRepliesListCaller({ overdue_only: true, offset });
+        if (!isCurrent()) return;
+        for (const row of result.replies) {
+          if (seen.has(row.submission_id)) continue;
+          seen.add(row.submission_id);
+          items.push({
+            key: 'intake_reply:' + row.submission_id, title: row.form_name, when: row.due_at, group: 'overdue',
+            kind: 'intake_reply', sourceKey: 'intake_reply', href: intakeReplyHref(row.submission_id),
+          });
+        }
+        if (result.next_offset === undefined) return;
+        offset = result.next_offset;
+      }
+      if (isCurrent()) fail('Reception replies', new Error('Some replies could not be loaded. Refresh to check the rest.'));
+    } catch (cause) {
+      if (classifyRpcError(cause).code !== 'unknown_method') fail('Reception replies', cause);
+    }
+  };
   // ⛔ `.then(emit)` per reader, NOT `await` in sequence: the four stay
   // concurrent (serialising them would make every load pay all four latencies)
   // and each paints the moment it lands. `readSources` emits too — it supplies
@@ -429,6 +494,8 @@ export const loadToday = async (
     readWork('commitment').then(emit),
     readCalendars().then(emit),
     ...(opts.proactiveTodayCaller ? [readProactive().then(emit)] : []),
+    ...(opts.noteProceduresListCaller ? [readProcedures().then(emit)] : []),
+    ...(opts.intakeRepliesListCaller ? [readIntakeReplies().then(emit)] : []),
   ]);
   const result = project(true);
   if (opts.spheres?.readMany) {
@@ -513,7 +580,12 @@ const renderCluster = (cluster: SituationCluster | undefined, summary?: string, 
     ${answers && item.basis !== 'declared' ? renderDismissals(cluster, index, answers.actionAttr, answers.busy) : ''}</li>`).join('')}
   ${cluster.omitted ? `<li>${cluster.omitted} more related items</li>` : ''}</ul>`;
 
-export const TODAY_DESKTOP_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
+export const TODAY_DESKTOP_MEDIA = '(width > 1100px) and (hover: hover) and (pointer: fine)';
+export const TODAY_TASK_DUE_DISCLOSURE_ACTION = 'today-task-toggle-due';
+const TODAY_AGENDA_ROW = '.today-layout .today-row[data-today-item]';
+
+const TODAY_BUTTON_STYLES = `min-height:var(--wc-control-h, 38px); padding:6px 12px; font:inherit; font-size:13px; color:var(--fg);
+  background:var(--surface); border:1px solid var(--border); border-radius:var(--wc-radius, 9px); cursor:pointer;`;
 
 export const TODAY_VIEW_STYLES = `
 ${TASK_DUE_STYLES}
@@ -523,26 +595,29 @@ ${TASK_DUE_STYLES}
 .today-reminder-summary h2 { font-size:16px; }
 .today-reminder-summary > div { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px; }
 .today-reminder-summary p { font-size:12px; }
-.today-header { display:flex; justify-content:space-between; align-items:start; gap:16px; margin-bottom:12px; }
-.today-header h2 { margin:0 0 8px; font-size:var(--wc-font-title, 28px); font-weight:600; line-height:1.15; letter-spacing:-.025em; }
-.today-header-actions { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+.today-header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px 12px; }
+.today-header h2 { margin:0; font-size:var(--wc-font-title, 28px); font-weight:600; line-height:1.15; letter-spacing:-.025em; }
+.today-header-actions { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
+[data-today-view] > .today-header .today-header-actions > button { ${TODAY_BUTTON_STYLES} }
+[data-today-view] > .today-header .today-header-actions > button[aria-disabled="true"] { opacity:.6; cursor:wait; }
 .today-suggestions { margin:12px 0 16px; padding:12px 16px; border:1px solid var(--border); border-radius:10px; background:var(--surface); }
 .today-suggestions h3 { margin:0 0 6px; font-size:15px; }
 .today-view .today-suggestions-text { margin:0 0 8px; color:var(--fg); white-space:pre-wrap; }
 .today-view p { color:var(--muted); line-height:1.5; }
 .today-header p { margin:0; }
-.today-toolbar { display:flex; flex-wrap:wrap; align-items:start; justify-content:space-between; gap:8px 16px; margin:12px 0; }
+.today-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 12px; margin:6px 0; }
 .today-status-cluster { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; }
 .today-status-cluster p { margin:0; font-size:var(--wc-font-small,12px); }
-.today-scope-controls { display:grid; grid-template-columns:minmax(0,10rem) minmax(0,1fr); align-items:end; gap:8px 16px; min-width:0; }
-.today-scope-controls > label { display:grid; gap:4px; min-width:0; font-size:var(--wc-font-small,12px); }
-.today-scope-controls select { min-width:0; width:100%; height:var(--wc-control-h,40px); }
+.today-scope-controls { display:flex; flex-wrap:wrap; align-items:start; gap:4px 10px; min-width:0; max-width:100%; }
+.today-scope-controls > label { display:flex; align-items:center; gap:6px; min-width:0; font-size:var(--wc-font-small,12px); }
+.today-scope-controls select { min-width:0; width:auto; height:var(--wc-control-h,40px); }
 .today-scope-controls .today-sources { min-width:0; margin:0; }
-.today-scope-controls .today-sources summary { min-height:var(--wc-control-h,40px); align-content:center; }
-@media(max-width:380px) { .today-scope-controls { grid-template-columns:minmax(0,1fr); width:100%; } }
+.today-scope-controls .today-sources summary { min-height:var(--wc-control-h,40px); align-content:center; padding-inline:8px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface); }
+.today-sources[data-warning] > summary { color:var(--fg); background:var(--warn-soft); font-weight:600; }
+.today-scope-controls .today-sources[open] { flex-basis:100%; }
 .today-header p + p, .today-updated { font-size:var(--wc-font-small, 12px); }
 .today-view > label { display:inline-flex; align-items:center; flex-wrap:wrap; gap:var(--wc-space-sm, 8px); font-size:var(--wc-font-small, 12px); }
-.today-refresh { min-height:var(--wc-control-h, 38px); flex-shrink:0; padding:6px 12px; font:inherit; font-size:13px; color:var(--fg); background:var(--surface); border:1px solid var(--border); border-radius:var(--wc-radius, 9px); cursor:pointer; }
+.today-refresh { flex-shrink:0; ${TODAY_BUTTON_STYLES} }
 .today-refresh[aria-disabled="true"] { opacity:.6; cursor:wait; }
 .today-sources { margin:var(--wc-space-md, 16px) 0; font-size:var(--wc-font-small, 12px); }
 .today-sources summary { cursor:pointer; color:var(--fg-muted); }
@@ -565,7 +640,9 @@ ${TASK_DUE_STYLES}
 .today-meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-top:6px; font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
 .today-freshness { font-size:12px; padding:2px 6px; border:1px solid var(--border, #303642); border-radius:4px; }
 .today-freshness[data-warning] { color:var(--fg); background:var(--warn-soft); font-weight:600; }
-.today-notice { margin:12px 0; padding:10px 12px; border-left:3px solid var(--warn); background:var(--surface-sunk); }
+.today-notice { margin:6px 0; padding:8px 10px; border-left:3px solid var(--warn); background:var(--surface-sunk); }
+.today-notice p { margin:0; }
+.today-notice p + p { margin-block-start:var(--wc-space-sm, 8px); }
 .today-empty { display:grid; justify-items:start; gap:var(--wc-space-sm, 8px); margin:24px 0 4px; padding:16px 0; }
 .today-empty-lead { margin:0; font-size:15px; color:var(--fg); }
 .today-empty-sub { margin:0; font-size:13px; }
@@ -589,14 +666,107 @@ ${TASK_DUE_STYLES}
 .today-view [data-today-task-notice] { border-inline-start:3px solid var(--accent); padding:10px 12px; background:var(--surface-subtle, var(--surface)); color:var(--fg); overflow-wrap:anywhere; }
 .today-task-editor [role=alert] { color:var(--danger, var(--fg)); }
 @media (max-width:540px) { .today-row { grid-template-columns:minmax(0,1fr); gap:6px; } }
-/* A finger's height on a phone. ⛔ Refresh was 36px, and the Sources row only as tall as its text. */
-@media (max-width:640px) { .today-refresh { min-height:44px; } .today-sources summary { box-sizing:border-box; min-height:44px; padding-block:12px; } }
+@media (max-width:640px), (pointer:coarse) {
+  .today-refresh, [data-today-view] > .today-header .today-header-actions > button { min-height:44px; }
+  .today-scope-controls select { height:44px; }
+  .today-scope-controls .today-sources summary { box-sizing:border-box; min-height:44px; }
+}
 
 /* Keep the stacked reading order and the same native fields across resizes. */
-.today-layout, .today-priority, .today-later, .today-attention { display:contents; }
+.today-overview, .today-feedback, .today-layout, .today-priority, .today-later, .today-attention { display:contents; }
+.today-attention-summary { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; margin-block:4px 6px; }
+.today-attention-summary h3 { margin:0; font-size:13px; font-weight:650; }
+.today-attention-summary > :is(a,button) { ${TODAY_BUTTON_STYLES} min-height:44px; padding-inline:8px; text-decoration:none; }
+.today-attention-summary > :is(a,button):hover { border-color:var(--accent); }
+.today-later[data-today-upcoming-lead] > :is([data-today-group="overdue"],[data-today-group="today"]) { display:none; }
+.today-upcoming-header {
+  display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:4px 12px; margin:8px 0 4px;
+}
+.today-upcoming-header > h3 { margin:0; }
+.today-upcoming-header > .today-upcoming-status { margin:0; font-size:var(--wc-font-small,12px); line-height:1.35; }
+.today-task-due-toggle { display:inline-flex; align-items:center; gap:5px; }
+.today-task-due-toggle::before {
+  content:""; width:0; height:0; border-block:4px solid transparent; border-inline-start:6px solid currentColor;
+}
+.today-task-due-toggle[aria-expanded="true"]::before { transform:rotate(90deg); }
+.today-task-due-toggle[aria-expanded="false"] + .task-due-actions { display:none; }
+.today-task-due-toggle[aria-expanded="true"] + .task-due-actions { flex-basis:100%; }
+
+.today-layout :is(.today-priority,.today-later) > .today-group { margin-block-start:8px; }
+.today-layout :is(.today-priority,.today-later) > .today-group > h3 { margin-block:8px 4px; }
+.today-layout :is(.today-priority,.today-later) > .today-group > .today-list { margin:0; }
+${TODAY_AGENDA_ROW}:last-child { border-block-end:0; }
+${TODAY_AGENDA_ROW} {
+  grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:2px 8px; padding-block:7px;
+}
+${TODAY_AGENDA_ROW} .today-item-content { display:contents; }
+${TODAY_AGENDA_ROW} .today-item-content > * { grid-column:1 / -1; min-width:0; }
+${TODAY_AGENDA_ROW} .today-item-content > a:first-child {
+  grid-area:1 / 1; align-self:end; font-weight:600; line-height:1.35;
+}
+${TODAY_AGENDA_ROW} > :is(time,span) { grid-area:2 / 1; align-self:start; font-size:12px; }
+${TODAY_AGENDA_ROW} .today-item-content > .today-meta { grid-area:3 / 1; gap:2px 6px; margin:0; }
+${TODAY_AGENDA_ROW} .today-item-content > :is(.today-task-actions,.today-commitment-actions) {
+  grid-area:1 / 2 / 4; justify-content:flex-end; max-inline-size:min(19rem, 45vw); margin:0; gap:4px;
+}
+${TODAY_AGENDA_ROW} .today-item-content > .today-task-actions:has(.today-task-due-toggle[aria-expanded="true"]) {
+  grid-area:auto / 1 / auto / -1; justify-content:flex-start; max-inline-size:none;
+}
+${TODAY_AGENDA_ROW} .today-item-content > :is(.today-task-actions,.today-commitment-actions) > button { padding-inline:7px; }
+.today-commitment-actions .today-commitment-cancel { border-color:transparent; color:var(--fg-muted); }
+.today-commitment-actions .today-commitment-cancel:not([disabled]):hover { color:var(--fg); }
+.today-attention .today-phone-status { font-size:var(--wc-font-small,12px); }
+@media (max-width:335px) {
+  ${TODAY_AGENDA_ROW} { grid-template-columns:minmax(0,1fr); }
+  ${TODAY_AGENDA_ROW} .today-item-content > :is(.today-task-actions,.today-commitment-actions) {
+    grid-area:auto / 1; justify-content:flex-start; max-inline-size:none;
+  }
+}
+
 @media ${TODAY_DESKTOP_MEDIA} {
-  .today-notice p { margin:0; }
-  .today-notice p + p { margin-block-start:var(--wc-space-sm, 8px); }
+  .today-attention-summary { display:none; }
+
+  .today-overview:has(> .today-toolbar) {
+    display:grid;
+    grid-template:
+      "status scope" max-content
+      "phone  scope" max-content
+      ".      scope" 1fr / minmax(0,1fr) auto;
+    column-gap:var(--wc-space-md, 16px);
+    margin-block:var(--wc-space-sm, 8px);
+  }
+  /* Keep task feedback and any detached editor ahead of the filter in reading and tab order. */
+  .today-overview:has(> .today-feedback) {
+    grid-template-areas:"phone phone" "feedback feedback" "status scope";
+    grid-template-rows:auto auto auto;
+  }
+  .today-overview > .today-toolbar { display:contents; }
+  .today-overview > .today-feedback { display:block; grid-area:feedback; min-width:0; }
+  .today-overview > .today-phone-status { grid-area:phone; margin:0; font-size:var(--wc-font-small, 12px); }
+  .today-overview .today-status-cluster { grid-area:status; align-content:center; }
+  .today-overview:not(:has(> .today-phone-status)) .today-status-cluster { min-height:var(--wc-control-h, 40px); }
+  .today-overview .today-scope-controls { display:grid; grid-area:scope; grid-template-columns:auto auto; align-items:start; }
+  .today-scope-controls > label { display:flex; align-items:center; gap:8px; }
+  .today-scope-controls select { inline-size:10rem; }
+  .today-scope-controls .today-sources { max-inline-size:16rem; overflow-wrap:anywhere; }
+  .today-scope-controls .today-sources[open] { max-inline-size:none; inline-size:min(32rem, 40vw); }
+  .today-priority > .today-group { margin-block-start:12px; }
+  .today-priority > .today-group > h3 { margin-block:10px 4px; }
+  .today-priority > .today-group > .today-list { margin:0; }
+  ${TODAY_AGENDA_ROW} {
+    grid-template-columns:max-content minmax(0,1fr) fit-content(21rem);
+    align-items:center; gap:4px 12px; padding-block:8px;
+  }
+  ${TODAY_AGENDA_ROW} .today-item-content > a:first-child { grid-area:1 / 1 / 2 / 3; }
+  ${TODAY_AGENDA_ROW} > :is(time,span) { font-size:13px; }
+  ${TODAY_AGENDA_ROW} .today-item-content > .today-meta { grid-area:2 / 2; margin:0; }
+  ${TODAY_AGENDA_ROW} .today-item-content > :is(.today-task-actions,.today-commitment-actions) {
+    grid-area:1 / 3 / 3; justify-content:flex-end; max-inline-size:21rem; margin:0;
+  }
+  ${TODAY_AGENDA_ROW} .today-item-content > .today-task-actions:has(.today-task-due-toggle[aria-expanded="true"]) {
+    grid-area:1 / 3 / 3; justify-content:flex-end; max-inline-size:21rem;
+  }
+  .today-task-due-toggle[aria-expanded="true"] + .task-due-actions { justify-content:flex-end; }
   .today-layout:has(> .today-attention) {
     display:grid;
     /* Extra height from the side panels goes to the second row. */
@@ -610,6 +780,7 @@ ${TASK_DUE_STYLES}
   .today-layout:has(> .today-attention) > .today-priority { display:block; grid-area:priority; min-width:0; }
   .today-layout:has(> .today-attention) > .today-later { display:block; grid-area:later; min-width:0; }
   .today-layout:has(> .today-attention) > .today-priority > .today-group:first-child { margin-block-start:0; }
+  .today-later[data-today-upcoming-lead] > [data-today-group="next"] { margin-block-start:0; }
   .today-attention { display:grid; grid-area:attention; gap:var(--wc-space-md, 16px); min-width:0; }
   .today-attention > .today-reminders {
     margin:0;
@@ -631,6 +802,14 @@ ${TASK_DUE_STYLES}
   .today-attention h2 { margin:0; font-size:var(--wc-font-title); font-weight:600; line-height:1.25; }
   .today-attention > .today-reminders > header p { margin:4px 0 0; font-size:var(--wc-font-small, 12px); line-height:1.35; }
   .today-attention > .today-reminders > p:last-child { margin-block-end:0; }
+  .today-attention > .today-reminders > .today-phone-status {
+    margin:var(--wc-space-sm, 8px) 0 0; padding-block-start:var(--wc-space-sm, 8px);
+    border-block-start:1px solid var(--border); font-size:var(--wc-font-small, 12px);
+  }
+  .today-attention > .today-reminders.today-panel-empty { padding-block:var(--wc-space-sm, 8px); }
+  .today-attention > .today-panel-empty > header { align-items:center; }
+  .today-attention .today-panel-refresh { display:grid; place-items:center; width:40px; min-height:40px; padding:0; }
+  .today-attention .today-panel-refresh > svg { width:16px; height:16px; }
   .today-attention .today-list { margin:0; }
   .today-attention .today-row { grid-template-columns:minmax(0, 1fr); gap:2px; padding-block:8px; }
   .today-attention .today-row:last-child { padding-block-end:0; border-bottom:0; }
@@ -640,6 +819,19 @@ ${TASK_DUE_STYLES}
   .today-attention .today-task-actions { margin-block-start:6px; }
   .today-attention .today-group { margin-block-start:var(--wc-space-sm, 8px); }
   .today-attention .today-group h3 { margin-block:12px 0; }
+
+  .today-attention > .today-follow-ups-compact { padding-block:12px; }
+  .today-attention > .today-follow-ups-compact > header { align-items:center; }
+  .today-attention .today-follow-ups-compact .today-row {
+    grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:4px 10px; padding-block:6px;
+  }
+  .today-attention .today-follow-ups-compact .today-row:last-child { padding-block-end:0; }
+  .today-follow-up-summary > a { display:block; font-weight:600; line-height:1.35; }
+  .today-follow-up-summary > .today-meta { margin-top:2px; }
+  .today-follow-ups-compact .today-row > a { display:inline-flex; min-height:40px; align-items:center; padding-inline:6px; font-size:13px; color:var(--accent); }
+  .today-follow-ups-compact .today-row > :is(details,p) { grid-column:1 / -1; min-width:0; }
+  .today-follow-ups-compact summary { min-height:28px; align-content:center; font-size:12px; color:var(--fg-muted); cursor:pointer; }
+  .today-follow-ups-compact .today-follow-up-reason { color:var(--fg); font-size:13px; }
 }
 
 .today-reminder-action-panel, [data-today-reminders-compact] .today-reminder-row-content { display:contents; }
@@ -681,6 +873,19 @@ const renderFreshness = (freshness: Freshness): string => `<span class="today-fr
 export const writableTodayTask = (snapshot: TodaySnapshot | null, key: string): TodayItem | undefined =>
   snapshot?.items.find(item => item.key === key && item.kind === 'task' && item.taskId !== undefined
     && !item.unreachable && snapshot.sources.some(source => source.key === item.sourceKey && source.writeCapable === true));
+
+const renderTodayTaskActions = (item: TodayItem, actionAttr: string, actions: TodayTaskActions): string => {
+  if (!actions.canComplete && !actions.canReschedule) return '';
+  const disclosure = actions.dueChoicesOpen !== undefined && actions.canReschedule
+    ? `<button type="button" class="today-task-due-toggle" ${actionAttr}="${TODAY_TASK_DUE_DISCLOSURE_ACTION}"
+        data-today-task="${e(item.key)}" aria-label="Due date for ${e(item.title)}" aria-expanded="${actions.dueChoicesOpen.has(item.key)}">Due date</button>` : '';
+  return `<div class="today-task-actions">
+    ${actions.canComplete ? `<button type="button" ${actionAttr}="today-task-complete" data-today-task="${e(item.key)}" aria-label="Complete ${e(item.title)}"${actions.edit ? ' aria-disabled="true"' : ''}>${actions.edit?.key === item.key && actions.edit.busy && actions.edit.action === 'complete' ? 'Completing…' : 'Complete'}</button>` : ''}
+    ${disclosure}${actions.canReschedule ? renderTaskDueActions({ actionAttr, prefix: 'today-task-due',
+      taskKey: item.key, title: item.title, hasDue: true, disabled: actions.edit !== null,
+      pickAction: 'today-task-reschedule', pickExpanded: actions.edit?.key === item.key && actions.edit.action === 'reschedule' }) : ''}
+  </div>`;
+};
 
 const renderTaskEditor = (actions: TodayTaskActions | undefined, actionAttr: string): string => {
   const edit = actions?.edit;
@@ -730,8 +935,57 @@ const renderStates = (states: readonly TodayItem[]): string => states.length ===
     `<li class="today-row" data-today-item="${e(state.key)}"><div><a href="${e(state.href)}">${e(state.title)}</a>${state.until === undefined ? ''
       : ` <span class="today-meta">until <time datetime="${e(new Date(state.until).toISOString())}">${e(new Date(state.until).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }))}</time></span>`}</div></li>`).join('')}</ul></section>`;
 
+const renderTodayCommitmentActions = (item: TodayItem, actionAttr: string, actions: TodayTaskActions): string => {
+  const fulfill = item.renewalOccurrenceId && actions.canAcknowledgeRenewal ? 'Acknowledge' : 'Mark fulfilled';
+  const disabled = actions.commitmentBusy ? ' disabled' : '';
+  return `<div class="today-commitment-actions">
+    <button type="button" ${actionAttr}="today-commitment-fulfill" data-today-task="${e(item.key)}"
+      aria-label="${fulfill} ${e(item.title)}"${disabled}>${fulfill}</button>
+    <button type="button" class="today-commitment-cancel" ${actionAttr}="today-commitment-cancel"
+      data-today-task="${e(item.key)}" aria-label="Cancel commitment ${e(item.title)}"${disabled}>Cancel</button>
+  </div>`;
+};
+
+const renderAgendaRow = (item: TodayItem, options: {
+  actionAttr: string;
+  actions?: TodayTaskActions;
+  source?: TodaySource;
+  people?: ReadonlyMap<string, string>;
+  summary?: string;
+}): string => {
+  const { actionAttr, actions, source, people, summary } = options;
+  const time = item.allDay ? 'All day' : new Date(item.when).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  const when = item.dateUnknown
+    ? '<span>Date unknown</span>'
+    : `<time datetime="${e(new Date(item.when).toISOString())}">${e(dateLabel(item.when))} · ${e(time)}${item.ongoing ? ' · In progress' : ''}</time>`;
+  const freshness = item.unreachable
+    ? { label: 'Recued cannot reach this source', detail: 'This may be out of date.', warning: true }
+    : source?.freshness ?? unknownFreshness();
+  let controls = '';
+  if (actions && !item.unreachable && source?.writeCapable) {
+    if (item.taskId !== undefined) controls = renderTodayTaskActions(item, actionAttr, actions);
+    else if (item.commitmentId && actions.canCloseCommitment) controls = renderTodayCommitmentActions(item, actionAttr, actions);
+  }
+  const answers = actions?.canDismissSituation ? { actionAttr, busy: actions.commitmentBusy === true } : undefined;
+  return `<li class="today-row" data-today-item="${e(item.key)}">${when}<div class="today-item-content">
+    <a href="${e(item.href)}"${answers ? rowOpenAttrs(item, actionAttr) : ''}>${e(item.title)}</a>
+    <div class="today-meta"><span>${e(kindLabel[item.kind])}</span><span>${e(source?.label ?? item.sourceKey)}</span>
+      ${item.heldProject ? `<a href="${e(serializeShellRoute('data', 'project', item.heldProject.project_id))}">${e(item.heldProject.title)}</a>` : ''}
+      ${item.sphereReason === undefined ? '' : `<span data-item-sphere title="${e(item.sphereReason)}">${item.sphere === 'personal' ? 'Personal' : item.sphere === 'professional' ? 'Work' : 'Unsorted'}</span>`}
+      ${item.direction === undefined ? '' : `<span>${e(item.direction)}</span>`}
+      ${item.kind === 'situation' ? '' : renderFreshness(freshness)}
+    </div>
+    ${item.taskDeadlineIssue ? `<p>${e(item.taskDeadlineIssue)}</p>` : ''}
+    ${taskReplyWatchSlot(item.taskRef)}
+    ${item.taskId && item.taskDependencyIds ? renderTaskBlockers(item.taskId, item.taskDependencyIds,
+      item.taskDependenciesUncertain || source?.freshness.warning === true, item.taskCommitmentBlockers) : ''}
+    ${renderCluster(item.cluster, summary, answers, people)}
+    ${controls}${actions?.edit?.key === item.key ? renderTaskEditor(actions, actionAttr) : ''}
+  </div></li>`;
+};
+
 export type TodaySphereFilter = 'all' | 'personal' | 'professional' | 'unsorted';
-export const renderToday = (snapshot: TodaySnapshot | null, loading: boolean, actionAttr: string, sourcesOpen?: boolean, canCreate?: boolean, actions?: TodayTaskActions, sphereFilter: TodaySphereFilter = 'all', attentionHtml = ''): string => {
+export const renderToday = (snapshot: TodaySnapshot | null, loading: boolean, actionAttr: string, sourcesOpen?: boolean, canCreate?: boolean, actions?: TodayTaskActions, sphereFilter: TodaySphereFilter = 'all', attentionHtml = '', attentionSummary = ''): string => {
   if (snapshot && sphereFilter !== 'all') snapshot = { ...snapshot, items: snapshot.items.filter(item => sphereFilter === 'unsorted' ? item.sphere === undefined && item.sphereReason !== undefined : item.sphere === sphereFilter) };
   const warning = snapshot !== null && (snapshot.issues.length > 0 || snapshot.sources.some((source) => source.freshness.warning)
     || snapshot.items.some((item) => item.unreachable));
@@ -744,64 +998,69 @@ export const renderToday = (snapshot: TodaySnapshot | null, loading: boolean, ac
     { id: 'next', label: 'Next seven days', empty: 'Nothing else in the next seven days.' },
     { id: 'coming_up', label: 'Coming up', empty: 'No later items have started reminding.' },
   ];
+  if (snapshot?.items.some(item => item.group === 'on_hold')) groups.push({ id: 'on_hold', label: 'On hold', empty: '' });
   const urgent = groups.filter(group => (group.id === 'overdue' || group.id === 'today') && snapshot?.items.some(item => item.group === group.id));
+  const leadWithUpcoming = snapshot?.complete === true && !loading && urgent.length === 0
+    && snapshot.items.some(item => item.group === 'next');
+  const upcomingLead = leadWithUpcoming ? groups.filter(group => group.id === 'next') : [];
+  const priorityStatus = warning
+    ? 'No overdue or due-today agenda items in the available results.'
+    : 'No overdue or due-today items in the agenda.';
   const renderGroups = (selected: typeof groups): string => {
     if (!snapshot) return '';
     return selected.map(group => {
         const items = snapshot.items.filter((item) => item.group === group.id);
-        return `<section class="today-group" data-today-group="${group.id}" aria-labelledby="today-group-${group.id}">
-          <h3 id="today-group-${group.id}">${group.label}<span class="today-count">${items.length}</span></h3>
-          ${items.length === 0 ? `<p>${snapshot.complete === false ? 'Still loading…' : warning ? 'Recued found nothing.' : group.empty}</p>` : `<ul class="today-list">${items.map((item) => {
-            const source = sources.get(item.sourceKey);
-            const when = item.dateUnknown ? 'Date unknown' : `${dateLabel(item.when)} · ${item.allDay ? 'All day' : new Date(item.when).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
-            const whenMarkup = item.dateUnknown ? '<span>Date unknown</span>' : `<time datetime="${e(new Date(item.when).toISOString())}">${e(when)}${item.ongoing ? ' · In progress' : ''}</time>`;
-            return `<li class="today-row" data-today-item="${e(item.key)}">${whenMarkup}<div>
-              <a href="${e(item.href)}"${actions?.canDismissSituation ? rowOpenAttrs(item, actionAttr) : ''}>${e(item.title)}</a><div class="today-meta"><span>${e(kindLabel[item.kind])}</span><span>${e(source?.label ?? item.sourceKey)}</span>
-              ${item.sphereReason === undefined ? '' : `<span data-item-sphere title="${e(item.sphereReason)}">${item.sphere === 'personal' ? 'Personal' : item.sphere === 'professional' ? 'Work' : 'Unsorted'} · ${e(item.sphereReason)}</span>`}
-              ${item.direction === undefined ? '' : `<span>${e(item.direction)}</span>`}${item.kind === 'situation' ? '' : renderFreshness(item.unreachable ? { label: 'Recued cannot reach this source', detail: 'This may be out of date.', warning: true } : source?.freshness ?? unknownFreshness())}
-              </div>${taskReplyWatchSlot(item.taskRef)}${item.taskId && item.taskDependencyIds ? renderTaskBlockers(item.taskId, item.taskDependencyIds, item.taskDependenciesUncertain || source?.freshness.warning === true) : ''}${renderCluster(item.cluster, item.cluster ? snapshot.proactive?.summaries?.[item.cluster.id] : undefined,
-                actions?.canDismissSituation ? { actionAttr, busy: actions.commitmentBusy === true } : undefined, people)}${actions && item.taskId !== undefined && !item.unreachable && source?.writeCapable ? `<div class="today-task-actions">
-                ${actions.canComplete ? `<button type="button" ${actionAttr}="today-task-complete" data-today-task="${e(item.key)}" aria-label="Complete ${e(item.title)}"${actions.edit ? ' aria-disabled="true"' : ''}>${actions.edit?.key === item.key && actions.edit.busy && actions.edit.action === 'complete' ? 'Completing…' : 'Complete'}</button>` : ''}
-                <a ${actions.edit ? 'aria-disabled="true"' : `href="${e(item.href)}"`} aria-label="Open task: ${e(item.title)}">Open task</a>
-                ${actions.canReschedule ? renderTaskDueActions({ actionAttr, prefix: 'today-task-due',
-                  taskKey: item.key, title: item.title, hasDue: true, disabled: actions.edit !== null,
-                  pickAction: 'today-task-reschedule', pickExpanded: actions.edit?.key === item.key && actions.edit.action === 'reschedule' }) : ''}
-              </div>` : ''}${actions?.canCloseCommitment && item.commitmentId && !item.unreachable && source?.writeCapable ? `<div class="today-commitment-actions">
-                <button type="button" ${actionAttr}="today-commitment-fulfill" data-today-task="${e(item.key)}" aria-label="Done: ${e(item.title)}"${actions.commitmentBusy ? ' disabled' : ''}>Done</button>
-                <button type="button" ${actionAttr}="today-commitment-cancel" data-today-task="${e(item.key)}" aria-label="Cancel: ${e(item.title)}"${actions.commitmentBusy ? ' disabled' : ''}>Cancel</button>
-              </div>` : ''}${actions?.edit?.key === item.key ? renderTaskEditor(actions, actionAttr) : ''}</div></li>`;
-          }).join('')}</ul>`}</section>`;
+        const title = `<h3 id="today-group-${group.id}">${group.label}<span class="today-count">${items.length}</span></h3>`;
+        const heading = leadWithUpcoming && group.id === 'next'
+          ? `<header class="today-upcoming-header">${title}<p class="today-upcoming-status">${priorityStatus}</p></header>`
+          : title;
+        const rows = items.length === 0
+          ? `<p>${snapshot.complete === false ? 'Still loading…' : warning ? 'Recued found nothing.' : group.empty}</p>`
+          : `<ul class="today-list">${items.map(item => renderAgendaRow(item, {
+              actionAttr, actions, people, source: sources.get(item.sourceKey),
+              summary: item.cluster ? snapshot.proactive?.summaries?.[item.cluster.id] : undefined,
+            })).join('')}</ul>`;
+        return group.id === 'on_hold'
+          ? `<details class="today-group" data-today-group="on_hold"${actions?.onHoldOpen ? ' open' : ''}><summary>On hold <span class="today-count">${items.length}</span></summary>${rows}</details>`
+          : `<section class="today-group" data-today-group="${group.id}" aria-labelledby="today-group-${group.id}">${heading}${rows}</section>`;
 
     }).join('');
   };
-  return `<section class="today-view" data-today-view aria-busy="${loading}">
-    <header class="today-header"><div><h2>Today</h2>
-      <p>Tasks, commitments, and calendar events in one place.</p>
-    </div><div class="today-header-actions">${actions?.canOpenStream === true && snapshot?.proactive?.stream === true
-      ? `<button type="button" class="today-action" ${actionAttr}="${TODAY_STREAM_ACTION}" data-today-stream-open aria-haspopup="dialog">Daily stream</button>` : ''}${actions?.canCloseDay === true && snapshot?.proactive?.close_day === true
-      ? `<button type="button" class="today-action" ${actionAttr}="${TODAY_CLOSE_DAY_ACTION}" data-today-close-day aria-disabled="${actions.closingDay === true}">${actions.closingDay === true ? 'Opening…' : 'Close the day'}</button>` : ''}<button type="button" class="today-refresh today-action" ${actionAttr}="refresh-today" aria-disabled="${loading}">${renderActionLabel('refresh', 'Refresh')}</button></div></header>
-    ${snapshot?.proactive?.phone_ready === false ? '<p role="status">Reminders currently reach only the app. <a href="#connections">Connect a phone channel</a>.</p>' : ''}
-    ${actions?.notice ? `<p role="status" tabindex="-1" data-today-task-notice>${e(actions.notice)}${actions.undoDismissal
+  const feedback = `${actions?.notice ? `<p role="status" tabindex="-1" data-today-task-notice>${e(actions.notice)}${actions.undoDismissal
       ? ` <button type="button" class="today-action" ${actionAttr}="today-situation-restore" data-today-dismissal="${e(actions.undoDismissal)}">${renderActionLabel('undo', 'Undo')}</button>` : ''}</p>` : ''}
     ${actions?.error ? `<p role="alert" tabindex="-1" data-today-task-error>${e(actions.error)}</p>` : ''}
-    ${actions?.edit && !snapshot?.items.some(item => item.key === actions.edit?.key) ? renderTaskEditor(actions, actionAttr) : ''}
-    ${snapshot === null ? `<p role="status">Loading Today…</p>${attentionHtml}` : `
+    ${actions?.edit && !snapshot?.items.some(item => item.key === actions.edit?.key) ? renderTaskEditor(actions, actionAttr) : ''}`.trim();
+  const toolbar = snapshot === null ? '' : `
       <div class="today-toolbar"><div class="today-status-cluster">
-      <p class="today-window">Seven-day window: ${e(dateLabel(snapshot.now))}–${e(dateLabel(snapshot.before - 1))} · Your local time</p>
+      <p class="today-window">${e(dateLabel(snapshot.now))}–${e(dateLabel(snapshot.before - 1))} · Local time</p>
       <p class="today-updated" role="status">${snapshot.complete === false
         ? 'Still reading your sources. Here is what has come in so far.'
         : loading ? 'Loading again. These are the old results.'
         : `Checked ${e(new Date(snapshot.now).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }))}`}</p>
       </div><div class="today-scope-controls">
       <label>Sphere <select data-today-sphere aria-label="Today sphere">${[['all', 'All spheres'], ['personal', 'Personal'], ['professional', 'Work'], ['unsorted', 'Unsorted']].map(([value, title]) => `<option value="${value}"${value === sphereFilter ? ' selected' : ''}>${title}</option>`).join('')}</select></label>
-      <details class="today-sources"${sourcesOpen ? ' open' : ''}><summary>Sources · ${snapshot.sources.length}${sourceWarnings > 0 ? ` · ${sourceWarnings} need attention` : ''}</summary><ul>
+      <details class="today-sources"${sourcesOpen ? ' open' : ''}${warning ? ' data-warning' : ''}>
+      <summary>Sources · ${sourceWarnings > 0 ? `${sourceWarnings} issue${sourceWarnings === 1 ? '' : 's'}` : warning ? 'Check status' : snapshot.sources.length}</summary>
+      ${warning ? `<div class="today-notice" role="status"><p>Some sources may be missing or out of date. Results below may be incomplete.</p>${snapshot.issues.map((issue) => `<p>${e(issue)}</p>`).join('')}</div>` : ''}<ul>
       ${snapshot.sources.map((source) => `<li><span>${e(source.label)} · ${e(kindLabel[source.kind])}</span>${renderFreshness(source.freshness)}<span>${e(source.freshness.detail)}</span></li>`).join('')}
-      </ul></details></div></div>
-      ${warning ? `<div class="today-notice" role="status"><p>Some sources may be missing or out of date. Results below may be incomplete.</p>${snapshot.issues.map((issue) => `<p>${e(issue)}</p>`).join('')}</div>` : ''}
+      </ul></details></div></div>`;
+  return `<section class="today-view" data-today-view aria-busy="${loading}">
+    <header class="today-header"><h2>Today</h2><div class="today-header-actions">${actions?.canOpenStream === true && snapshot?.proactive?.stream === true
+      ? `<button type="button" class="today-action" ${actionAttr}="${TODAY_STREAM_ACTION}" data-today-stream-open aria-haspopup="dialog">Daily stream</button>` : ''}${actions?.canCloseDay === true && snapshot?.proactive?.close_day === true
+      ? `<button type="button" class="today-action" ${actionAttr}="${TODAY_CLOSE_DAY_ACTION}" data-today-close-day aria-disabled="${actions.closingDay === true}">${actions.closingDay === true ? 'Opening…' : 'Close the day'}</button>` : ''}<button type="button" class="today-refresh today-action" ${actionAttr}="refresh-today" aria-disabled="${loading}">${renderActionLabel('refresh', 'Refresh')}</button></div></header>
+    <div class="today-overview">
+      ${snapshot?.proactive?.phone_ready === false ? '<p class="today-phone-status" role="status">Reminders currently reach only the app. <a href="#connections">Connect a phone channel</a>.</p>' : ''}
+      ${feedback ? `<div class="today-feedback">${feedback}</div>` : ''}
+      ${toolbar}
+    </div>
+    ${snapshot === null ? `<p role="status">Loading Today…</p>${attentionHtml}` : `
+      ${renderSuggestions(snapshot.proactive?.suggestions)}
+      ${attentionSummary}
       <div class="today-layout">
         <div class="today-priority">${renderGroups(urgent)}</div>
-        ${attentionHtml ? `<div class="today-attention">${attentionHtml}</div>` : ''}
-        <div class="today-later">
+        ${attentionHtml ? `<aside class="today-attention" aria-label="Attention">${attentionHtml}</aside>` : ''}
+        <div class="today-later"${leadWithUpcoming ? ' data-today-upcoming-lead' : ''}>
+          ${renderGroups(upcomingLead)}
           ${snapshot.items.length === 0 && snapshot.complete && canCreate === true ? `<div class="today-empty" data-today-empty>
             <p class="today-empty-lead">${warning
               ? 'The sources that answered had nothing to show.'
@@ -809,11 +1068,10 @@ export const renderToday = (snapshot: TodaySnapshot | null, loading: boolean, ac
             <button type="button" class="today-empty-create" ${actionAttr}="${TODAY_CREATE_ACTION}">Capture something</button>
             <p class="today-empty-sub">A task, a note, a contact, or something you promised. No setup needed — it stays on this server.</p>
           </div>` : ''}
-          ${renderSuggestions(snapshot.proactive?.suggestions)}
           ${actions?.canAnswerOccasionNext === true
             ? renderOccasionsWaiting(snapshot.proactive?.occasions_waiting, actionAttr, actions.commitmentBusy === true, localIsoDay(snapshot.now), actions.occasionDrafts) : ''}
           ${renderStates(snapshot.items.filter((item) => item.group === 'holds'))}
-          ${renderGroups(groups.filter(group => !urgent.includes(group)))}
+          ${renderGroups(groups.filter(group => !urgent.includes(group) && !upcomingLead.includes(group)))}
           ${snapshot.proactive?.proposal_count ? `<p data-today-proposals><a href="#yours/proposals">${snapshot.proactive.proposal_count} proposals and questions wait</a>${snapshot.proactive.newest_proposal ? ` · ${e(snapshot.proactive.newest_proposal.title)}` : ''}</p>` : ''}
           ${snapshot.proactive?.unmatched_replies.length ? `<section data-today-unmatched><h3>Unmatched replies</h3><p>These replies changed nothing. <a href="#yours/proposals">Review in Yours</a>.</p><ul>${snapshot.proactive.unmatched_replies.map(reply => `<li><p>${e(reply.text)}</p><p>${e(reply.reason.replaceAll('_', ' '))}</p></li>`).join('')}</ul></section>` : ''}
         </div>

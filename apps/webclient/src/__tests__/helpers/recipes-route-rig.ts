@@ -364,6 +364,8 @@ export const mountRoute = (overrides: {
   dishesUpdateCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['dishesUpdateCaller'];
   dishesDeleteCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['dishesDeleteCaller'];
   dishesDefaultsCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['dishesDefaultsCaller'];
+  /** D-410 slice 4a — where an AI automation's AI may run, for the switch-on form. */
+  aiAutomationModels?: Parameters<typeof bootstrapRecipesRoute>[0]['aiAutomationModels'];
   sheetImportUploadCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['sheetImportUploadCaller'];
   recipeCatalogCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['recipeCatalogCaller'];
   packCatalogCaller?: Parameters<typeof bootstrapRecipesRoute>[0]['packCatalogCaller'];
@@ -471,6 +473,9 @@ export const mountRoute = (overrides: {
       : {}),
     ...(overrides.dishesDefaultsCaller !== undefined
       ? { dishesDefaultsCaller: overrides.dishesDefaultsCaller }
+      : {}),
+    ...(overrides.aiAutomationModels !== undefined
+      ? { aiAutomationModels: overrides.aiAutomationModels }
       : {}),
     ...(overrides.sheetImportUploadCaller !== undefined
       ? { sheetImportUploadCaller: overrides.sheetImportUploadCaller }

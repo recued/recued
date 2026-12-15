@@ -16,6 +16,7 @@ import type {
   MailFactTypeSpec,
   MailTemplate,
   MailTemplateDefinition,
+  RecipeRegressionStepChange,
   RecipeRunCaptureSummary,
   ServerExecuteResponse,
   VariableDefault,
@@ -38,9 +39,17 @@ import {
   WEBHOOK_PROFILE_REGISTRY,
 } from '@recued/contracts';
 import { TRANSFORM_SCHEMAS, type ParamDef } from '@recued/transforms';
-import { createValueEditor, parseEditorValue, type FieldDraft } from './value-editor.js';
+import {
+  createValueEditor, parseEditorValue, REFERENCE_PICKER_LABEL, type FieldDraft, type ReferenceGroup,
+} from './value-editor.js';
 import { createEditorHistory, readEditorDraft, writeEditorDraft, type DraftRecovery, type EditorSnapshot } from './editor-history.js';
-import { renderRecipeSettings, EDITOR_WORKBENCH_STYLES } from './editor-panels.js';
+import {
+  createRecipeTestMenu, observeRecipeOutlineLayout, observeRecipeSampleLayout, observeRecipeSaveReviewLayout, observeRecipeStepsToolbar,
+  revealRecipeEditorControl, revealRecipeOutlineSection, renderRecipeSettings,
+  scrollBelowRecipeEditorTopbar, EDITOR_WORKBENCH_STYLES, RECIPE_EDITOR_DESKTOP_MEDIA, RECIPE_EDITOR_SHORT_DESKTOP_MEDIA,
+  RECIPE_ARGUMENT_EDITOR_SELECTOR, RECIPE_ARGUMENT_HEIGHT_PROPERTY,
+  RECIPE_STEPS_TOOLBAR_PINNED_ATTR, RECIPE_STEPS_TOOLBAR_GAP,
+} from './editor-panels.js';
 import type { RecipeSimulationResult } from '@recued/contracts';
 import type { RecipeSimulationCaller } from './recipe-simulation-caller.js';
 import type { RecipeTryCaller, RecipeTryResult } from './recipe-try-caller.js';
@@ -49,7 +58,8 @@ import { createRecipeRegressionPanel } from './recipe-regression-panel.js';
 import { createRecipeRunCapturePanel } from './recipe-run-capture-panel.js';
 import type { RecipeRunCaptureCaller } from './recipe-run-capture-caller.js';
 import { createRecipeReleasePanel } from './recipe-release-panel.js';
-import { adoptRecipe, sameAdoptedRecipe } from './recipe-adopt.js';
+import { adoptRecipe, canonicalJson, sameAdoptedRecipe } from './recipe-adopt.js';
+import { selectRecordedTrialSelector, type TrialStepError } from './trial-selector.js';
 import type { RecipeReleaseCaller } from './recipe-release-caller.js';
 import type { RecipeReleaseView } from '@recued/contracts';
 import { PRIMITIVE_STYLES } from '@recued/ui-shared/primitives';
@@ -116,6 +126,7 @@ export const RECIPE_EDITOR_REMOVE_ATTR = 'data-recued-recipe-editor-remove';
 /** Per-step "move up" / "move down" reorder buttons — value is the step id. */
 export const RECIPE_EDITOR_MOVE_UP_ATTR = 'data-recued-recipe-editor-move-up';
 export const RECIPE_EDITOR_MOVE_DOWN_ATTR = 'data-recued-recipe-editor-move-down';
+const RECIPE_EDITOR_MOVE_TO_ATTR = 'data-recued-recipe-editor-move-to';
 /** The "+ Skip when" / "+ Fail on" / "+ Stop when" reveal buttons on a step
  *  card with no condition set — value is `<step_id>:<field>`. */
 export const RECIPE_EDITOR_COND_ADD_ATTR = 'data-recued-recipe-editor-cond-add';
@@ -142,6 +153,16 @@ const TRIAL_CAPTURE_LINES = {
 export const RECIPE_EDITOR_SAVE_ATTR = 'data-recued-recipe-editor-save';
 export const RECIPE_EDITOR_RECIPE_ID_ATTR = 'data-recued-recipe-editor-recipe-id';
 export const RECIPE_EDITOR_RECIPE_NAME_ATTR = 'data-recued-recipe-editor-recipe-name';
+let recipePickerSerial = 0;
+let recipeValidationReportSerial = 0;
+const RECIPE_EDITOR_UNSAVED_STATUS = 'You have changes. Check them, or save.';
+const RECIPE_EDITOR_HISTORY_STATUS = {
+  undo: 'Undid last edit',
+  redo: 'Redid edit',
+} as const;
+const RECIPE_EDITOR_INVALID_FIELDS_STATUS = 'Fill in the boxes marked before you check or save.';
+const failedRecipeCheckStatus = (count: number): string => `Check failed: ${plural(count, 'issue')}`;
+const savedRecipeStatus = (id: string, version: number): string => `Saved ${id} v${version}`;
 /** D-333 — switches a pack the recipe needs to its copy, or back (value = the pack it names now). */
 export const RECIPE_EDITOR_PACK_SWITCH_ATTR = 'data-recued-recipe-editor-pack-switch';
 export const RECIPE_EDITOR_STATUS_ATTR = 'data-recued-recipe-editor-status';
@@ -180,6 +201,7 @@ export const RECIPE_EDITOR_MAIL_TEMPLATE_SOURCE_ATTR = 'data-recued-recipe-edito
 export const RECIPE_EDITOR_MAIL_TEMPLATE_COPY_ATTR = 'data-recued-recipe-editor-mail-template-copy';
 export const RECIPE_EDITOR_MAIL_TEMPLATE_NAME_ATTR = 'data-recued-recipe-editor-mail-template-name';
 export const RECIPE_EDITOR_MAIL_TEMPLATE_ADD_ATTR = 'data-recued-recipe-editor-mail-template-add';
+const RECIPE_EDITOR_MAIL_TEMPLATE_ADD_MIN_WIDTH = 730;
 /** Recipe-level warehouse-event subscriptions. */
 export const RECIPE_EDITOR_TRIGGERS_ATTR = 'data-recued-recipe-editor-triggers';
 /** One event-trigger row — value is its array index. */
@@ -206,6 +228,10 @@ export const RECIPE_EDITOR_TRIGGER_ADD_FACT_TYPE_ATTR =
   'data-recued-recipe-editor-trigger-add-fact-type';
 /** Add-trigger action. */
 export const RECIPE_EDITOR_TRIGGER_ADD_ATTR = 'data-recued-recipe-editor-trigger-add';
+const RECIPE_EDITOR_TRIGGER_ADD_FORM_ID = 'recipe-editor-trigger-add-form';
+const RECIPE_EDITOR_TRIGGER_DESKTOP_MIN_WIDTH = 700;
+const RECIPE_EDITOR_FILTERED_EVENT_MIN_WIDTH = 864;
+const RECIPE_EDITOR_OP_CONDITIONS_MIN_WIDTH = 720;
 /** Accepted-response event → full-record reader bridge (`missing` /
  *  `needs-binding` / `ready`). */
 export const RECIPE_EDITOR_FORM_RESPONSE_READER_ATTR =
@@ -311,6 +337,8 @@ export interface BootstrapRecipeEditorRouteOptions {
   };
   regressionCaller?: RecipeRegressionCaller;
   captureCaller?: RecipeRunCaptureCaller;
+  failedRunId?: string;
+  initialStepId?: string;
   releaseCaller?: RecipeReleaseCaller;
   releaseInitial?: RecipeReleaseView;
   saveCaller: (args: {
@@ -425,6 +453,7 @@ const ADD_STEP_KINDS: ReadonlyArray<AddStepKind> = [
 ];
 
 const TRANSFORM_NAMES: readonly string[] = Object.keys(TRANSFORM_SCHEMAS).sort();
+const DEFAULT_ADD_TRANSFORM = TRANSFORM_NAMES.includes('filter') ? 'filter' : (TRANSFORM_NAMES[0] ?? '');
 
 /** Connection-variable kinds (the `connection_kind` facet — an unlisted
  *  ValueHint field accepted by design; see value-hint.ts CONTRACT_GAP).
@@ -566,9 +595,51 @@ const errorMessage = (error: unknown): string =>
 const plural = (count: number, singular: string): string =>
   `${count} ${singular}${count === 1 ? '' : 's'}`;
 
+const stepSearchText = (step: RecipeStep): string => `${step.id} ${getStepDiscriminator(step)}`.toLowerCase();
+
 // ────────────────────────────────────────────────────────────────
 // Styles — token-only, sibling of the pack editor sheet
 // ────────────────────────────────────────────────────────────────
+
+const inlineOpArgField = '.recipe-editor-field:has(> .recipe-editor-arg-row > input)';
+const singleFormAnswerTriggerRow = `.recipe-editor-trigger-row:has(
+  > .recipe-editor-trigger-body > .recipe-editor-trigger-fields
+  > .recipe-editor-field:only-child > [${RECIPE_EDITOR_TRIGGER_FORM_ID_ATTR}]
+)`;
+const filteredEventTriggerRow = '.recipe-editor-trigger-row--filtered-event';
+const mailFactTriggerHeaderRow = `.recipe-editor-trigger-row:has(
+  [${RECIPE_EDITOR_TRIGGER_FACT_ATTR}$=":type"]
+):not(:has([${RECIPE_EDITOR_TRIGGER_FACT_ATTR}$=":template"]))`;
+const mailFactTemplateTriggerRow = '.recipe-editor-trigger-row:has(.recipe-editor-fact-source)';
+const mailFactField = (part: string): string =>
+  `.recipe-editor-field:has(> [${RECIPE_EDITOR_TRIGGER_FACT_ATTR}$=":${part}"])`;
+
+const compactStepToolbarStyles = (section: string): string => {
+  const scope = `[${RECIPE_EDITOR_ROUTE_ATTR}] ${section}`;
+  return `
+    ${scope} > .recipe-editor-section-header {
+      column-gap: 12px;
+    }
+    ${scope} > .recipe-editor-section-header > .recipe-editor-section-meta {
+      margin-right: 0;
+    }
+    ${scope} .recipe-editor-add--step {
+      flex: 1 1 390px;
+      min-width: 0;
+      grid-template-columns: minmax(115px, 0.75fr) minmax(162px, 1.25fr) auto;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      background: transparent;
+    }
+    ${scope} .recipe-editor-add--step > .recipe-editor-add-copy {
+      display: none;
+    }
+    ${scope} .recipe-editor-add--step > .recipe-editor-field {
+      min-width: 0;
+    }
+  `;
+};
 
 export const RECIPE_EDITOR_STYLES = `
 [${RECIPE_EDITOR_ROUTE_ATTR}] {
@@ -688,6 +759,13 @@ export const RECIPE_EDITOR_STYLES = `
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   line-height: 1.35;
 }
+[${RECIPE_EDITOR_ROUTE_ATTR}] textarea[${RECIPE_EDITOR_FIELD_ATTR}="depends_on"] {
+  field-sizing: content;
+  min-height: 38px;
+  max-height: calc(4lh + 18px);
+  font-family: inherit;
+  resize: none;
+}
 [${RECIPE_EDITOR_ROUTE_ATTR}] [readonly],
 [${RECIPE_EDITOR_ROUTE_ATTR}] [disabled] {
   background: var(--surface-sunk);
@@ -723,6 +801,31 @@ export const RECIPE_EDITOR_STYLES = `
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
+}
+[${RECIPE_EDITOR_WEBHOOKS_ATTR}] .recipe-editor-webhook-review,
+[${RECIPE_EDITOR_WEBHOOKS_ATTR}] .recipe-editor-webhook-bindings {
+  display: contents;
+}
+@media ${RECIPE_EDITOR_DESKTOP_MEDIA} {
+  [${RECIPE_EDITOR_WEBHOOKS_ATTR}]:has(> .recipe-editor-webhook-review) {
+    container: recipe-webhooks / inline-size;
+  }
+  @container recipe-webhooks (min-width: 800px) {
+    [${RECIPE_EDITOR_WEBHOOKS_ATTR}] .recipe-editor-webhook-review {
+      display: grid;
+      grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr);
+      align-items: start;
+      gap: 14px;
+    }
+    [${RECIPE_EDITOR_WEBHOOKS_ATTR}] .recipe-editor-webhook-bindings {
+      display: grid;
+      gap: 14px;
+      min-width: 0;
+    }
+    [${RECIPE_EDITOR_WEBHOOKS_ATTR}] .recipe-editor-webhook-bindings > .recipe-editor-webhook-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
 }
 [${RECIPE_EDITOR_WEBHOOK_STATUS_ATTR}] { color: var(--fg-muted); font-size: 12px; }
 [${RECIPE_EDITOR_WEBHOOK_DOOR_ATTR}] {
@@ -767,6 +870,20 @@ export const RECIPE_EDITOR_STYLES = `
 [${RECIPE_EDITOR_SAVE_QUESTION_ATTR}] ul { margin: 0; padding-left: 18px; display: grid; gap: 2px; }
 [${RECIPE_EDITOR_SAVE_QUESTION_ATTR}] code { overflow-wrap: anywhere; }
 [${RECIPE_EDITOR_SAVE_QUESTION_ATTR}] .recipe-editor-save-question-help { color: var(--fg-muted); font-size: 12px; }
+[${RECIPE_EDITOR_SAVE_QUESTION_ATTR}] .recipe-editor-save-question-details {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  min-width: 0;
+}
+[${RECIPE_EDITOR_SAVE_QUESTION_ATTR}] .recipe-editor-save-question-details[tabindex="0"] {
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+[${RECIPE_EDITOR_SAVE_QUESTION_ATTR}] .recipe-editor-save-question-details:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 [${RECIPE_EDITOR_SAVE_QUESTION_ATTR}] .recipe-editor-save-question-actions {
   display: flex;
   flex-wrap: wrap;
@@ -815,11 +932,53 @@ export const RECIPE_EDITOR_STYLES = `
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add--step {
   grid-template-columns: minmax(150px, 0.8fr) minmax(150px, 0.8fr) minmax(220px, 1fr) auto;
 }
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add-position[hidden] {
+  display: none;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add-position-trigger {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  justify-content: space-between;
+  gap: 8px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add-position-trigger > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add-position-trigger::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: translateY(-2px) rotate(45deg);
+}
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add--compact {
   grid-template-columns: minmax(180px, 0.8fr) minmax(260px, 1.2fr) auto;
 }
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add--compact > .rx-btn {
   min-height: 38px;
+}
+[${RECIPE_EDITOR_MAIL_TEMPLATES_ATTR}] > .recipe-editor-section-header > .recipe-editor-mail-template-add {
+  flex: 0 1 510px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+[${RECIPE_EDITOR_MAIL_TEMPLATES_ATTR}] > .recipe-editor-section-header > .recipe-editor-mail-template-add > .recipe-editor-field {
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  column-gap: 8px;
+  min-width: 0;
 }
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add-copy {
   display: grid;
@@ -835,6 +994,18 @@ export const RECIPE_EDITOR_STYLES = `
   color: var(--fg-muted);
   font-size: 11px;
   line-height: 1.35;
+}
+@media ${RECIPE_EDITOR_DESKTOP_MEDIA} {
+  ${compactStepToolbarStyles('.recipe-editor-section--steps')}
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add--step:has(> .recipe-editor-add-position:not([hidden])) {
+    grid-template-columns: minmax(86px, 0.7fr) minmax(0, 1fr) minmax(0, 1.15fr) auto;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-section--trigger-steps {
+    container: recipe-trigger-steps / inline-size;
+  }
+  @container recipe-trigger-steps (min-width: 680px) {
+    ${compactStepToolbarStyles('.recipe-editor-section--trigger-steps')}
+  }
 }
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-card {
   border: 1px solid var(--border);
@@ -896,12 +1067,162 @@ export const RECIPE_EDITOR_STYLES = `
   min-width: 36px;
   min-height: 36px;
 }
+[${RECIPE_EDITOR_ROUTE_ATTR}] [${RECIPE_EDITOR_MOVE_TO_ATTR}][hidden] {
+  display: none;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] button.recipe-editor-reference-picker {
+  justify-content: flex-start;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-dialog {
+  box-sizing: border-box;
+  width: min(440px, calc(100vw - 32px));
+  padding: 20px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--fg);
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-dialog::backdrop {
+  background: rgb(0 0 0 / 0.4);
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc(100vh - 24px);
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-dialog header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-dialog h2 {
+  margin: 0;
+  font-size: 18px;
+  overflow-wrap: anywhere;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add-step-dialog {
+  width: min(640px, calc(100vw - 32px));
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add-step-dialog > .recipe-editor-add {
+  display: flex;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add-step-dialog > .recipe-editor-add > .recipe-editor-field {
+  flex: 1 1 0;
+  min-width: 0;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add-step-dialog > .recipe-editor-add > .recipe-editor-field:first-child {
+  flex: 0 1 112px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-add-step-dialog > .recipe-editor-add > .recipe-editor-add-position {
+  flex-grow: 1.3;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-position-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-search {
+  display: grid;
+  gap: 8px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-results {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-results[hidden] {
+  display: none;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-dialog .recipe-editor-outline-list {
+  max-height: none;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-dialog .recipe-editor-outline-number {
+  flex: 0 0 auto;
+  min-width: 3ch;
+  white-space: nowrap;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-dialog :is(
+  .recipe-editor-outline-list [aria-selected="true"],
+  .recipe-editor-step-positions > [data-active],
+  .recipe-editor-reference-results [data-active]
+) {
+  background: var(--accent-weak);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] :is(.recipe-editor-picker-results, .recipe-editor-reference-choices) > .rx-btn {
+  flex: none;
+  justify-content: flex-start;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-reference-choices {
+  flex: none;
+  display: grid;
+  gap: 4px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-reference-choices h3 {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-reference-results > .recipe-editor-reference-exact {
+  justify-content: space-between;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-reference-source {
+  flex: none;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-positions > [aria-selected="true"] {
+  border-color: var(--accent);
+}
+@media (max-height: 300px) {
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-dialog {
+    padding: 12px;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-dialog h2 {
+    font-size: 16px;
+    line-height: 1.25;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-picker-search {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-identity {
+  display: contents;
+}
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-id {
   flex: 0 1 200px;
   min-width: 140px;
 }
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-id input {
   min-height: 28px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-id:has(> .recipe-editor-sample-return:not([hidden])) {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-sample-return {
+  align-self: flex-end;
 }
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-disc {
   flex: 1 1 auto;
@@ -922,6 +1243,56 @@ export const RECIPE_EDITOR_STYLES = `
   font-size: 11px;
   font-weight: 650;
   letter-spacing: 0.02em;
+}
+@media ${RECIPE_EDITOR_DESKTOP_MEDIA} {
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-card {
+    container: recipe-step / inline-size;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-actions:has(> [${RECIPE_EDITOR_MOVE_TO_ATTR}]) {
+    gap: 2px;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-actions:has(> [${RECIPE_EDITOR_MOVE_TO_ATTR}]) > .rx-btn {
+    padding-inline: 4px;
+  }
+  @container recipe-step (min-width: 680px) {
+    [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-summary {
+      display: grid;
+      grid-template-columns: max-content minmax(92px, max-content) minmax(0, 1fr) max-content;
+      column-gap: 6px;
+      padding-inline: 12px;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-kind-pill {
+      justify-self: start;
+      white-space: nowrap;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-identity {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 8px;
+      min-width: 0;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-id {
+      flex: 1 1 auto;
+      min-width: min(100%, 140px);
+      max-width: 100%;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-id input {
+      field-sizing: content;
+      width: auto;
+      min-width: 100%;
+      max-width: 100%;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-disc {
+      flex: 0 1 auto;
+      max-width: min(100%, 15rem);
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-actions {
+      margin-inline-start: 0;
+    }
+  }
 }
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-step-body {
   display: grid;
@@ -979,6 +1350,87 @@ export const RECIPE_EDITOR_STYLES = `
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-arg-add .recipe-editor-field {
   min-width: 200px;
 }
+@media ${RECIPE_EDITOR_DESKTOP_MEDIA} {
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-condition-row:has(> select:last-child) {
+    grid-template-columns: minmax(0, 2.8fr) minmax(0, 0.9fr);
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] ${RECIPE_ARGUMENT_EDITOR_SELECTOR} {
+    min-height: clamp(38px, var(${RECIPE_ARGUMENT_HEIGHT_PROPERTY}, 58px), 58px);
+    max-block-size: var(${RECIPE_ARGUMENT_HEIGHT_PROPERTY}, none);
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-arg-row:has(> .recipe-editor-trial-return:not([hidden])) {
+    grid-template-columns: minmax(0, 1fr) max-content max-content;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-args-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-width: 0;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] [data-step-kind="op"] > .recipe-editor-step-body > .recipe-editor-field-grid {
+    container: recipe-op-fields / inline-size;
+  }
+  @container recipe-op-fields (min-width: 610px) {
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${inlineOpArgField} {
+      grid-template-columns: clamp(148px, 26%, 208px) minmax(0, 1fr);
+      column-gap: 12px;
+      align-items: center;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${inlineOpArgField} > label {
+      overflow-wrap: anywhere;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${inlineOpArgField} > .recipe-editor-arg-row {
+      align-items: center;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${inlineOpArgField} > .recipe-editor-field-error {
+      grid-column: 2;
+    }
+  }
+  [${RECIPE_EDITOR_CONN_VAR_ROW_ATTR}] {
+    container: recipe-connection-input / inline-size;
+  }
+  @container recipe-connection-input (min-width: 710px) {
+    [${RECIPE_EDITOR_ROUTE_ATTR}] [${RECIPE_EDITOR_CONN_VAR_ROW_ATTR}] > .recipe-editor-field-grid {
+      grid-template-columns: minmax(252px, 1.1fr) minmax(180px, 1.3fr) 136px max-content;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] [${RECIPE_EDITOR_CONN_VAR_ROW_ATTR}] > .recipe-editor-field-grid > .recipe-editor-field {
+      min-width: 0;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] [${RECIPE_EDITOR_CONN_VAR_ROW_ATTR}] > .recipe-editor-field-grid > .span-full {
+      grid-column: auto;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] [${RECIPE_EDITOR_CONN_VAR_ROW_ATTR}] > .recipe-editor-field-grid .recipe-editor-readonly {
+      min-height: 40px;
+      box-sizing: border-box;
+      align-content: center;
+    }
+  }
+  [${RECIPE_EDITOR_MAIL_TEMPLATE_ROW_ATTR}] {
+    container: recipe-mail-template / inline-size;
+  }
+  @container recipe-mail-template (min-width: 700px) {
+    [${RECIPE_EDITOR_MAIL_TEMPLATE_ROW_ATTR}] > .recipe-editor-field-grid {
+      grid-template-columns: minmax(260px, 0.9fr) minmax(0, 1.1fr);
+    }
+    [${RECIPE_EDITOR_MAIL_TEMPLATE_ROW_ATTR}] > .recipe-editor-field-grid > .span-full {
+      grid-column: auto;
+    }
+    [${RECIPE_EDITOR_MAIL_TEMPLATE_ROW_ATTR}] > .recipe-editor-field-grid .recipe-editor-readonly {
+      min-height: 40px;
+      box-sizing: border-box;
+      align-content: center;
+      overflow-wrap: anywhere;
+    }
+    [${RECIPE_EDITOR_MAIL_TEMPLATE_ROW_ATTR}] > .recipe-editor-add--compact {
+      grid-template-columns: minmax(0, 1fr) max-content;
+    }
+    [${RECIPE_EDITOR_MAIL_TEMPLATE_ROW_ATTR}] > .recipe-editor-add--compact > .recipe-editor-field {
+      min-width: 0;
+    }
+  }
+}
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-conn-var-row {
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1022,6 +1474,162 @@ export const RECIPE_EDITOR_STYLES = `
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-fact-source {
+  display: contents;
+}
+[${RECIPE_EDITOR_TRIGGERS_ATTR}] > #${RECIPE_EDITOR_TRIGGER_ADD_FORM_ID}[hidden] {
+  display: none;
+}
+[${RECIPE_EDITOR_TRIGGERS_ATTR}] > #${RECIPE_EDITOR_TRIGGER_ADD_FORM_ID} > .recipe-editor-hint {
+  grid-column: 1 / -1;
+}
+@media ${RECIPE_EDITOR_DESKTOP_MEDIA} {
+  [${RECIPE_EDITOR_TRIGGERS_ATTR}] {
+    container: recipe-triggers / inline-size;
+  }
+  @container recipe-triggers (min-width: ${RECIPE_EDITOR_TRIGGER_DESKTOP_MIN_WIDTH}px) {
+    [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-trigger-body:has(
+      > .recipe-editor-trigger-fields > .recipe-editor-field:only-child > [${RECIPE_EDITOR_TRIGGER_EVENT_ATTR}]
+    ) {
+      grid-template-columns: 200px minmax(0, 1fr);
+      column-gap: 12px;
+      align-items: end;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-trigger-body:has(
+      > .recipe-editor-trigger-fields > .recipe-editor-field:only-child > [${RECIPE_EDITOR_TRIGGER_EVENT_ATTR}]
+    ) > .recipe-editor-trigger-title {
+      min-height: 40px;
+      align-content: center;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${singleFormAnswerTriggerRow} {
+      grid-template-columns: minmax(200px, 0.65fr) minmax(0, 1fr) max-content;
+      row-gap: 8px;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] :is(${singleFormAnswerTriggerRow}, ${mailFactTriggerHeaderRow}, ${mailFactTemplateTriggerRow}) > .recipe-editor-trigger-body,
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} .recipe-editor-trigger-fields {
+      display: contents;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${singleFormAnswerTriggerRow} .recipe-editor-trigger-title {
+      grid-area: 1 / 1;
+      min-height: 40px;
+      align-content: center;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${singleFormAnswerTriggerRow} .recipe-editor-trigger-fields {
+      grid-area: 1 / 2;
+      grid-template-columns: minmax(0, 1fr);
+      min-width: 0;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${singleFormAnswerTriggerRow} > [${RECIPE_EDITOR_TRIGGER_REMOVE_ATTR}] {
+      grid-area: 1 / 3;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${singleFormAnswerTriggerRow} > .recipe-editor-trigger-body > .recipe-editor-hint {
+      grid-column: 1 / -1;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} {
+      grid-template-columns: repeat(6, minmax(0, 1fr)) max-content;
+      grid-template-areas:
+        "title title kind kind kind kind remove"
+        "watched watched watched watched watched watched watched"
+        "watch watch watch filter filter filter filter";
+      row-gap: 8px;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow}:has([${RECIPE_EDITOR_TRIGGER_FACT_ATTR}$=":value"]) {
+      grid-template-areas:
+        "title title kind kind kind kind remove"
+        "watched watched watched watched watched watched watched"
+        "watch watch filter filter value value value";
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} .recipe-editor-trigger-title {
+      grid-area: title;
+      min-height: 40px;
+      align-content: center;
+      overflow-wrap: anywhere;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} ${mailFactField('type')} {
+      grid-area: kind;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} > [${RECIPE_EDITOR_TRIGGER_REMOVE_ATTR}] {
+      grid-area: remove;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} .recipe-editor-fact-fields {
+      grid-area: watched;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} ${mailFactField('field-add')} {
+      grid-area: watch;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} ${mailFactField('where')} {
+      grid-area: filter;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} ${mailFactField('value')} {
+      grid-area: value;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} .recipe-editor-trigger-fields > .span-full,
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTriggerHeaderRow} > .recipe-editor-trigger-body > :is(.recipe-editor-hint, .recipe-editor-field-error) {
+      grid-column: 1 / -1;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTemplateTriggerRow} {
+      grid-template-columns: minmax(0, 1fr) max-content;
+      grid-template-areas:
+        "title title"
+        "fields fields"
+        "guidance remove";
+      row-gap: 8px;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTemplateTriggerRow} .recipe-editor-trigger-title {
+      grid-area: title;
+      overflow-wrap: anywhere;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTemplateTriggerRow} .recipe-editor-trigger-fields {
+      grid-area: fields;
+      min-width: 0;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTemplateTriggerRow} .recipe-editor-fact-source {
+      display: grid;
+      grid-template-columns: minmax(244px, 29%) minmax(0, 1fr);
+      grid-column: 1 / -1;
+      align-items: end;
+      gap: 8px;
+      min-width: 0;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTemplateTriggerRow} .recipe-editor-fact-guidance {
+      grid-area: guidance;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTemplateTriggerRow} > [${RECIPE_EDITOR_TRIGGER_REMOVE_ATTR}] {
+      grid-area: remove;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${mailFactTemplateTriggerRow} > .recipe-editor-trigger-body > [${RECIPE_EDITOR_TRIGGER_FACT_ATTR}] {
+      grid-column: 1 / -1;
+    }
+  }
+  @container recipe-triggers (min-width: ${RECIPE_EDITOR_FILTERED_EVENT_MIN_WIDTH}px) {
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${filteredEventTriggerRow} {
+      grid-template-columns: minmax(170px, 0.65fr) minmax(0, 0.9fr) minmax(0, 1.1fr) max-content;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${filteredEventTriggerRow} :is(.recipe-editor-trigger-body, .recipe-editor-trigger-fields) {
+      display: contents;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${filteredEventTriggerRow} .recipe-editor-trigger-title {
+      min-height: 40px;
+      align-content: center;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${filteredEventTriggerRow} .recipe-editor-trigger-fields > .recipe-editor-field {
+      min-width: 0;
+    }
+    [${RECIPE_EDITOR_ROUTE_ATTR}] ${filteredEventTriggerRow} .recipe-editor-readonly {
+      box-sizing: border-box;
+      min-height: 40px;
+      align-content: center;
+      overflow-wrap: anywhere;
+    }
+  }
+  @container recipe-triggers (min-width: 804px) {
+    [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-trigger-bridge[${RECIPE_EDITOR_FORM_RESPONSE_READER_ATTR}="needs-binding"] {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) max-content max-content;
+      overflow-wrap: anywhere;
+    }
+  }
 }
 [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-fact-fields {
   grid-column: 1 / -1;
@@ -1147,6 +1755,14 @@ export const RECIPE_EDITOR_STYLES = `
   gap: 8px;
   align-items: center;
 }
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-op-arguments,
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-op-conditions {
+  display: contents;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-op-arguments + .recipe-editor-op-conditions > * {
+  /* Keep the stacked step body's 16px gap within the 12px field grid. */
+  margin-block-start: 4px;
+}
 [${RECIPE_EDITOR_STATUS_ATTR}] {
   min-width: 0;
   max-width: 100%;
@@ -1157,6 +1773,30 @@ export const RECIPE_EDITOR_STYLES = `
 [${RECIPE_EDITOR_STATUS_ATTR}][data-state="error"] {
   color: var(--danger);
 }
+.recipe-editor-view-issues,
+.recipe-editor-issue-toggle,
+.recipe-editor-sample-return,
+.recipe-editor-trial-return {
+  min-height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.recipe-editor-view-issues:focus-visible,
+.recipe-editor-issue-toggle:focus-visible,
+.recipe-editor-sample-return:focus-visible,
+.recipe-editor-trial-return:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.recipe-editor-trial-return { white-space: nowrap; }
 [${RECIPE_EDITOR_VALID_CHIP_ATTR}] {
   display: inline-flex;
   align-items: center;
@@ -1168,6 +1808,106 @@ export const RECIPE_EDITOR_STYLES = `
   background: var(--surface);
   font-size: 12px;
   font-weight: 600;
+}
+@media ${RECIPE_EDITOR_DESKTOP_MEDIA} {
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-heading:has(> .recipe-editor-statusbar) > .recipe-editor-subtitle,
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-heading [${RECIPE_EDITOR_VALID_CHIP_ATTR}] {
+    display: none;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-heading > .recipe-editor-statusbar {
+    padding: 0;
+    border: 0;
+  }
+  [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-heading [${RECIPE_EDITOR_STATUS_ATTR}] {
+    font-size: 12px;
+    line-height: 1.35;
+    font-weight: 600;
+  }
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar.recipe-editor-topbar--compact {
+  gap: 8px 12px;
+  margin-block-end: 12px;
+  padding: 8px 12px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar--compact > .recipe-editor-header {
+  flex-basis: 320px;
+  align-items: center;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar--compact .recipe-editor-heading {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar--compact .recipe-editor-heading > .recipe-editor-statusbar {
+  flex-basis: auto;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar--compact .recipe-editor-eyebrow,
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar--compact .recipe-editor-subtitle {
+  display: none;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar--compact h1 {
+  font-size: 17px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-current-context {
+  position: relative;
+  min-width: 0;
+  max-inline-size: 28ch;
+  font-size: 13px;
+  font-weight: 600;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-current-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-current-context:has(> .recipe-editor-current-step:not([hidden])) {
+  flex-grow: 1;
+  min-inline-size: 16ch;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-current-context:has(> .recipe-editor-current-step:not([hidden])) > .recipe-editor-current-name {
+  visibility: hidden;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-current-step {
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+  box-sizing: border-box;
+  inline-size: 100%;
+  block-size: 24px;
+  padding: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-current-step:hover {
+  background: var(--accent-weak);
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-current-step:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-identity-fields:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 320px));
+  gap: 12px;
+  padding-inline: 13px;
+  margin-block-end: 16px;
+}
+[${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-identity-fields > .recipe-editor-field {
+  min-width: 0;
 }
 [${RECIPE_EDITOR_ISSUES_ATTR}] {
   min-width: 0;
@@ -1210,6 +1950,72 @@ export const RECIPE_EDITOR_STYLES = `
 [${RECIPE_EDITOR_ISSUE_ATTR}] .recipe-editor-issue-path {
   color: var(--fg-subtle);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+[${RECIPE_EDITOR_ISSUES_ATTR}] .recipe-editor-issue-counts {
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+[${RECIPE_EDITOR_ISSUES_ATTR}] .recipe-editor-more-issues {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.recipe-editor-more-issues > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  color: var(--fg-strong);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  list-style: none;
+}
+.recipe-editor-more-issues > summary::-webkit-details-marker { display: none; }
+.recipe-editor-more-issues > summary::before { content: '▸'; color: var(--fg-muted); }
+.recipe-editor-more-issues[open] > summary::before { transform: rotate(90deg); }
+.recipe-editor-more-issues .recipe-editor-issue-counts { margin-inline-start: auto; }
+.recipe-editor-more-issue-list { display: grid; gap: 6px; padding: 0 6px 6px; }
+[${RECIPE_EDITOR_ISSUES_ATTR}].recipe-editor-issues--compact,
+.recipe-editor-issues--compact .recipe-editor-more-issue-list {
+  gap: 4px;
+}
+.recipe-editor-issue-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.recipe-editor-issue-controls > .recipe-editor-issue-toggle {
+  min-height: 26px;
+  padding: 2px 4px;
+}
+.recipe-editor-issues--compact [${RECIPE_EDITOR_ISSUE_ATTR}] {
+  align-items: center;
+  padding-block: 2px;
+}
+.recipe-editor-issues--compact .recipe-editor-issue-path {
+  --wc-control-h: 26px;
+  min-height: var(--wc-control-h);
+  padding-block: 2px;
+}
+.recipe-editor-issues--compact > .recipe-editor-more-issues {
+  border: 0;
+  background: transparent;
+}
+.recipe-editor-issues--compact > .recipe-editor-more-issues:not([open]),
+.recipe-editor-issues--compact > .recipe-editor-more-issues > summary {
+  display: none;
+}
+.recipe-editor-issues--compact .recipe-editor-more-issue-list {
+  padding: 0;
 }
 @media (max-width: 980px) {
   [${RECIPE_EDITOR_ROUTE_ATTR}] .recipe-editor-topbar {
@@ -1394,6 +2200,71 @@ const makeTextInput = (
   return input;
 };
 
+const revealPickerOption = (results: HTMLElement, option: HTMLElement): void => {
+  // Scroll the results independently of the dialog and the editor behind it.
+  const viewport = results.getBoundingClientRect();
+  const row = option.getBoundingClientRect();
+  if (row.top < viewport.top || row.height > viewport.height) {
+    results.scrollTop += Math.floor(row.top - viewport.top);
+  } else if (row.bottom > viewport.bottom) {
+    results.scrollTop += Math.ceil(row.bottom - viewport.bottom);
+  }
+};
+
+const attachPickerNavigation = (search: HTMLInputElement, results: HTMLElement, label: string) => {
+  results.id = `recipe-picker-results-${++recipePickerSerial}`;
+  results.tabIndex = -1;
+  results.setAttribute('role', 'listbox');
+  results.setAttribute('aria-label', label);
+  search.setAttribute('role', 'combobox');
+  search.setAttribute('aria-autocomplete', 'list');
+  search.setAttribute('autocomplete', 'off');
+  search.setAttribute('aria-controls', results.id);
+
+  let options: HTMLButtonElement[] = [];
+  let activeIndex = -1;
+  let defaultOption: HTMLButtonElement | undefined;
+  const highlight = (index: number): void => {
+    options[activeIndex]?.removeAttribute('data-active');
+    activeIndex = index;
+    const option = options[index];
+    if (!option) {
+      search.removeAttribute('aria-activedescendant');
+      return;
+    }
+    option.setAttribute('data-active', '');
+    search.setAttribute('aria-activedescendant', option.id);
+    revealPickerOption(results, option);
+  };
+
+  search.addEventListener('keydown', event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (!event.repeat) (options[activeIndex] ?? defaultOption)?.click();
+    } else if (options.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      event.preventDefault();
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      highlight(Math.max(0, Math.min(activeIndex + delta, options.length - 1)));
+    }
+  });
+
+  const setOptions = (next: HTMLButtonElement[], preferred?: HTMLButtonElement): void => {
+    highlight(-1);
+    options = next;
+    defaultOption = preferred;
+    for (const [index, option] of options.entries()) {
+      option.id = `${results.id}-${index}`;
+      option.tabIndex = -1;
+      option.setAttribute('role', 'option');
+    }
+    results.hidden = options.length === 0;
+    search.setAttribute('aria-expanded', String(!results.hidden));
+    results.scrollTop = 0;
+  };
+  return { highlight, setOptions };
+};
+
 /** A monospace multi-line editor for structured values (JSON objects/arrays,
  *  long templates) that would be unreadable in a one-line input. Rows scale
  *  with content, bounded so a huge blob doesn't own the page. */
@@ -1537,6 +2408,8 @@ export const bootstrapRecipeEditorRoute = (
     );
   }
   injectStyles(doc);
+  const desktopLayout = doc.defaultView?.matchMedia?.(RECIPE_EDITOR_DESKTOP_MEDIA);
+  const shortDesktopLayout = doc.defaultView?.matchMedia?.(RECIPE_EDITOR_SHORT_DESKTOP_MEDIA);
 
   const focusDocument = doc as Partial<Pick<Document, 'activeElement' | 'body'>>;
   const activeBeforeMount = focusDocument.activeElement ?? null;
@@ -1599,7 +2472,10 @@ export const bootstrapRecipeEditorRoute = (
       ? { base: savedRecipe, snapshot: snapshot() } : null);
     if (recoveryFailed) {
       const status = host.querySelector?.<HTMLElement>(`[${RECIPE_EDITOR_STATUS_ATTR}]`);
-      if (status) status.textContent = 'This browser cannot keep a backup copy. Save to keep your work.';
+      if (status) {
+        status.textContent = 'This browser cannot keep a backup copy. Save to keep your work.';
+        placeStatusLine();
+      }
       announce('This browser cannot keep a backup copy. Save to keep your work.');
     }
   };
@@ -1612,8 +2488,17 @@ export const bootstrapRecipeEditorRoute = (
   const panelOpen = new Set<string>();
   if ((doc.defaultView?.innerWidth ?? 1440) > 1100) panelOpen.add('outline');
   let outlineQuery = '';
-  let refreshOutline: (() => void) | undefined;
+  let refreshOutline: ((resetScroll?: boolean) => void) | undefined;
   let activeOutlineStep: string | undefined;
+  let outline: ReturnType<typeof renderOutline> | undefined;
+  let findStepBtn: HTMLButtonElement | undefined;
+  let recipeSettings: ReturnType<typeof renderRecipeSettings> | undefined;
+  let selectedRecipeInput: string | undefined;
+  let disposeOutlineLayout: (() => void) | undefined;
+  let disposeBindingsLayout: (() => void) | undefined;
+  let disposeMailTemplatesLayout: (() => void) | undefined;
+  let disposeSampleLayout: (() => void) | undefined;
+  let stepsToolbarLayout: ReturnType<typeof observeRecipeStepsToolbar>;
   let undoBtn: HTMLButtonElement | undefined;
   let redoBtn: HTMLButtonElement | undefined;
   let testText = JSON.stringify({ config: {}, context: { event: {} }, mocks: {} }, null, 2);
@@ -1625,6 +2510,28 @@ export const bootstrapRecipeEditorRoute = (
   let testStatusEl: HTMLElement | undefined;
   let testRunBtn: HTMLButtonElement | undefined;
   let testCancelBtn: HTMLButtonElement | undefined;
+  let testViewResultsBtn: HTMLButtonElement | undefined;
+  type SampleResultView = {
+    section: HTMLDetailsElement;
+    detail: HTMLDetailsElement;
+    heading: HTMLElement;
+    values: HTMLElement;
+    payloads: Array<{ element: HTMLElement; label: string }>;
+    goToStep?: HTMLButtonElement;
+  };
+  let sampleResultReturn: {
+    result: RecipeSimulationResult['steps'][number];
+    stepId: string;
+    view: SampleResultView;
+    focusedPayload: number | undefined;
+    scrollPositions: number[];
+  } | undefined;
+  let sampleResultReturnButton: HTMLButtonElement | undefined;
+  const renderedTestStepActions: Array<{
+    detail: HTMLDetailsElement;
+    heading: HTMLElement;
+    button: HTMLButtonElement;
+  }> = [];
   let testAbort: AbortController | undefined;
   let testGeneration = 0;
   // D-402 slice C — the trial ("Try it"): whether one is going, and what the last one did.
@@ -1633,6 +2540,14 @@ export const bootstrapRecipeEditorRoute = (
   let trialError = '';
   let trialEpoch = 0;
   let trialGeneration = 0;
+  const trialBrowserActions = new Map<string, string>();
+  let trialErrorReturn: {
+    error: TrialStepError;
+    stepId: string;
+    panel: HTMLDetailsElement;
+    repair: HTMLButtonElement;
+    link?: { editor: HTMLElement; button: HTMLButtonElement };
+  } | undefined;
   // D-402 slice C5 — the settings the last trial ran with, where the next one starts; the form asking
   // for them; a held trial followed to its end; and its saved test, read again once it ended.
   let trialConfig: Record<string, unknown> = {};
@@ -1642,6 +2557,7 @@ export const bootstrapRecipeEditorRoute = (
   let trialCaptureLine: 'checking' | 'gone' | 'unknown' | undefined;
   let trialCaptureTimer: ReturnType<typeof setTimeout> | undefined;
   let regressionPanel: ReturnType<typeof createRecipeRegressionPanel> | undefined;
+  let stepComparisonReturn: { change: RecipeRegressionStepChange; button: HTMLButtonElement } | undefined;
   let capturePanel: ReturnType<typeof createRecipeRunCapturePanel> | undefined;
   let regressionRecipeEpoch = state.editEpoch;
   let releasePanel: ReturnType<typeof createRecipeReleasePanel> | undefined;
@@ -1663,6 +2579,7 @@ export const bootstrapRecipeEditorRoute = (
   /** D-315 §5.2 — the author's mail templates (null until loaded), the one each
    *  setting copies from when the author picked it, and what a copy refused. */
   let authorTemplates: readonly MailTemplate[] | null = null;
+  let mailTemplateNameDraft = '';
   const starterPicks = new Map<string, string>();
   const starterProblems = new Map<string, readonly string[]>();
   let starterCopying: string | null = null;
@@ -1710,6 +2627,7 @@ export const bootstrapRecipeEditorRoute = (
     occurrence: number;
     selectionStart: number | null;
     selectionEnd: number | null;
+    selectionDirection?: HTMLInputElement['selectionDirection'];
     reveal?: boolean;
   };
 
@@ -1741,6 +2659,7 @@ export const bootstrapRecipeEditorRoute = (
     const selection = element as unknown as {
       selectionStart?: number | null;
       selectionEnd?: number | null;
+      selectionDirection?: HTMLInputElement['selectionDirection'];
     };
     return {
       fieldKey,
@@ -1751,11 +2670,12 @@ export const bootstrapRecipeEditorRoute = (
       selectionEnd: typeof selection.selectionEnd === 'number'
         ? selection.selectionEnd
         : null,
+      selectionDirection: selection.selectionDirection,
     };
   };
 
   const restoreFieldFocus = (focus: RecipeEditorFieldFocus): boolean => {
-    const target = editorFields(focus.fieldKey)[focus.occurrence];
+    const target = recipeSettings?.revealInputField(focus.fieldKey) ?? editorFields(focus.fieldKey)[focus.occurrence];
     if (target === undefined || (target as HTMLInputElement).disabled === true) {
       return false;
     }
@@ -1768,6 +2688,7 @@ export const bootstrapRecipeEditorRoute = (
         (target as HTMLInputElement | HTMLTextAreaElement).setSelectionRange?.(
           focus.selectionStart,
           focus.selectionEnd,
+          focus.selectionDirection ?? undefined,
         );
       } catch {
         // Selects and non-text inputs have no caret to restore.
@@ -1789,16 +2710,19 @@ export const bootstrapRecipeEditorRoute = (
     closeSaveQuestion();
     const hadIssues = state.issues.length > 0;
     state.issues = [];
-    if (!rpcInFlight && !webhookBusy) state.status = 'You have changes. Check them, or save.';
+    if (!rpcInFlight && !webhookBusy) state.status = RECIPE_EDITOR_UNSAVED_STATUS;
     state.editEpoch += 1;
     for (const [field, key] of validationFields) {
       if (!fieldDrafts[key]) field.removeAttribute('aria-invalid');
     }
     validationFields.clear();
     for (const message of Array.from(host.querySelectorAll?.('[data-recued-recipe-validation-message]') ?? [])) message.remove();
+    recipeSettings?.refreshInputErrors();
     issuesPanel?.remove(); issuesPanel = undefined;
+    placeValidationIssues = undefined;
+    expandedValidationIssues = undefined;
     statusbarEl?.remove();
-    if (topbarEl) renderStatusLine(topbarEl);
+    if (topbarEl) renderStatusLine();
     if (hadIssues || outlineQuery.trim()) refreshOutline?.();
     const active = doc.activeElement as HTMLElement | null;
     const group = active?.getAttribute?.(RECIPE_EDITOR_FIELD_ATTR) ?? undefined;
@@ -1834,7 +2758,7 @@ export const bootstrapRecipeEditorRoute = (
     state.dirty = true;
     state.saveStage = 'idle';
     state.issues = [];
-    if (!rpcInFlight && !webhookBusy) state.status = 'You have changes. Check them, or save.';
+    if (!rpcInFlight && !webhookBusy) state.status = RECIPE_EDITOR_UNSAVED_STATUS;
     state.editEpoch += 1;
     history.record(snapshot());
     queueDraft();
@@ -1861,7 +2785,21 @@ export const bootstrapRecipeEditorRoute = (
   let validateBtn: HTMLButtonElement | undefined;
   let dirtyCue: HTMLElement | undefined;
   let issuesPanel: HTMLElement | undefined;
+  let viewIssuesButton: HTMLButtonElement | undefined;
+  let placeValidationIssues: (() => HTMLElement | undefined) | undefined;
+  let expandedValidationIssues: readonly RecipeValidateIssue[] | undefined;
   let topbarEl: HTMLElement | undefined;
+  let lastFocusedStepCard: HTMLElement | undefined;
+  content.addEventListener('focusin', event => {
+    const target = event.target as HTMLElement | null;
+    if (!topbarEl?.contains(target)) {
+      lastFocusedStepCard = target?.closest?.<HTMLElement>(
+        `[${RECIPE_EDITOR_ROW_ATTR}][data-recued-recipe-editor-step-list="steps"]`,
+      ) ?? undefined;
+    }
+    stepsToolbarLayout?.scheduleShortcuts();
+  });
+  let placeHeaderFields: (() => HTMLElement | undefined) | undefined;
   let statusbarEl: HTMLElement | undefined;
   let routeHeading: HTMLElement | undefined;
   let webhookAuthorityBtn: HTMLButtonElement | undefined;
@@ -1891,6 +2829,7 @@ export const bootstrapRecipeEditorRoute = (
     error: string | null;
   } | null = null;
   let saveQuestionBlock: HTMLElement | undefined;
+  let disposeSaveQuestionLayout: (() => void) | undefined;
   let saveQuestionIds = 0;
   /** Set as Save asks: the question the owner just asked for takes the focus
    *  from wherever it is (⌘S leaves it in a field). Its later repaint, once
@@ -1901,6 +2840,8 @@ export const bootstrapRecipeEditorRoute = (
   const closeSaveQuestion = (): void => {
     if (saveQuestion === null) return;
     saveQuestion = null;
+    disposeSaveQuestionLayout?.();
+    disposeSaveQuestionLayout = undefined;
     saveQuestionBlock?.remove();
     saveQuestionBlock = undefined;
   };
@@ -1923,6 +2864,7 @@ export const bootstrapRecipeEditorRoute = (
   const syncActionLabels = (): void => {
     if (releaseRecipeEpoch !== state.editEpoch) { releaseRecipeEpoch = state.editEpoch; releasePanel?.recipeChanged(); }
     if (regressionRecipeEpoch !== state.editEpoch) { regressionRecipeEpoch = state.editEpoch; regressionPanel?.recipeChanged(); }
+    if (stepComparisonReturn && !stepComparisonReturn.button.parentElement) stepComparisonReturn = undefined;
     if (testResult && testStatusEl && testEpoch !== state.editEpoch) {
       testStatusEl.textContent = `Test ${testResult.status} — recipe changed since this test`;
       testStatusEl.setAttribute('data-state', 'stale');
@@ -1975,8 +2917,13 @@ export const bootstrapRecipeEditorRoute = (
    *  ('nearest' would no-op while the panel sits occluded UNDER the bar).
    *  No-op in non-browser docs (the fake-DOM harness has neither offsetHeight
    *  nor scrollIntoView). */
-  const revealIssues = (): void => {
+  const revealIssues = (focusReport = false): void => {
     if (state.issues.length === 0 || issuesPanel === undefined) return;
+    if (focusReport) {
+      issuesPanel.focus({ preventScroll: true });
+      scrollBelowRecipeEditorTopbar(topbarEl, issuesPanel, 'start');
+      return;
+    }
     const barHeight = topbarEl?.offsetHeight;
     if (typeof barHeight === 'number' && barHeight > 0) {
       issuesPanel.style?.setProperty?.('scroll-margin-top', `${barHeight + 12}px`);
@@ -1988,7 +2935,7 @@ export const bootstrapRecipeEditorRoute = (
     if (disposed || rpcInFlight || webhookBusy || blockInvalidFields()) return;
     state.saveStage = 'validating';
     state.status = 'Validating…';
-    rerender();
+    rerenderKeepingPosition();
     rpcInFlight = true;
     // Fields remain editable while validation runs. A response only describes
     // the snapshot dispatched at this epoch, never edits made afterward.
@@ -2005,9 +2952,9 @@ export const bootstrapRecipeEditorRoute = (
           ? 'Checked, but you have changed things since'
           : result.ok
             ? 'Valid'
-            : `Check failed: ${plural(result.issues.length, 'issue')}`;
+            : failedRecipeCheckStatus(result.issues.length);
         // Validating never clears `dirty` — the edits are still unsaved.
-        rerender();
+        rerenderKeepingPosition(state.issues.length === 0);
         announce(state.status);
         revealIssues();
       })
@@ -2016,7 +2963,7 @@ export const bootstrapRecipeEditorRoute = (
         if (disposed) return;
         state.saveStage = 'error';
         state.status = errorMessage(error);
-        rerender();
+        rerenderKeepingPosition();
         announce(state.status);
       });
   };
@@ -2066,6 +3013,33 @@ export const bootstrapRecipeEditorRoute = (
     }
     // D-201 Slice 10M — kept on, the save carries what the owner was shown.
     runSave(keepOn, keepOn ? question.door?.consent : undefined);
+  };
+
+  const rerenderKeepingPosition = (preservePosition = true, section?: HTMLElement): void => {
+    const scrollport = preservePosition && desktopLayout?.matches
+      ? host.closest('[data-recued-webclient-content]') ?? doc.scrollingElement
+      : null;
+    if (!scrollport) {
+      rerender();
+      return;
+    }
+
+    // Each repaint uses the current position, including scroll changes while the request was pending.
+    const scrollTop = scrollport.scrollTop;
+    const workspaceSelector = '.recipe-editor-workspace';
+    const headerBottom = topbarEl?.getBoundingClientRect().bottom;
+    // The tests panel survives a repaint, so it can hold the reading position
+    // when a history change affects the height of fields or steps above it.
+    const sectionBounds = section?.getBoundingClientRect();
+    const keepSection = sectionBounds !== undefined && headerBottom !== undefined
+      && sectionBounds.top < headerBottom && sectionBounds.bottom > headerBottom;
+    const anchorTop = keepSection ? sectionBounds.top : content.querySelector(workspaceSelector)?.getBoundingClientRect().top;
+    rerender();
+    const anchor = keepSection ? section : content.querySelector(workspaceSelector);
+    // The header and any feedback above the workspace can change height.
+    scrollport.scrollTop = anchor && anchorTop !== undefined && headerBottom !== undefined && anchorTop < headerBottom
+      ? scrollport.scrollTop + anchor.getBoundingClientRect().top - anchorTop
+      : scrollTop;
   };
 
   const runSave = (answer?: boolean, answeredConsent?: string): void => {
@@ -2130,9 +3104,14 @@ export const bootstrapRecipeEditorRoute = (
       }
     }
     saveQuestion = null;
+    // D-410 ruling 17 — what the editor said before Save, for a save the owner cancels at the warning of what it would
+    // let an AI automation's records start: nothing was saved, so it says it again.
+    const stageBefore = state.saveStage;
+    const statusBefore = state.status;
     state.saveStage = 'saving';
     state.status = 'Saving…';
-    rerender();
+    const preservePosition = webhookOn === undefined && state.recipe.recipe_id === persistedRecipeId;
+    rerenderKeepingPosition(preservePosition);
     rpcInFlight = true;
     // Edits landing while the save is in flight are NOT in the saved body —
     // the completion checks the epoch so it never reports them clean.
@@ -2152,7 +3131,7 @@ export const bootstrapRecipeEditorRoute = (
         const warnings = result.op_warnings ?? [];
         const staleEdits = state.editEpoch !== epochAtSave;
         state.saveStage = staleEdits ? 'idle' : 'saved';
-        const savedNote = `Saved ${result.recipe_id} v${result.version}`;
+        const savedNote = savedRecipeStatus(result.recipe_id, result.version);
         // A save kept on whose door could not be made switches it off.
         const keptOff = webhookOn === true && result.webhook !== undefined && !result.webhook.armed;
         state.status =
@@ -2206,7 +3185,7 @@ export const bootstrapRecipeEditorRoute = (
           }
         }
         persistDraft();
-        rerender();
+        rerenderKeepingPosition(preservePosition && result.recipe_id === recipeAtSave.recipe_id && !keptOff && warnings.length === 0);
         announce(state.status);
         revealIssues();
         if (options.onSaved !== undefined) {
@@ -2241,6 +3220,14 @@ export const bootstrapRecipeEditorRoute = (
           askToKeepWebhookOn(webhookBindings);
           return;
         }
+        // D-410 ruling 17 — cancelled at that warning (the save is called with no signal of its own, so nothing else
+        // ends it so): nothing was saved and nothing failed, so the editor is as it was before Save, and says nothing.
+        if ((error as { code?: unknown } | null)?.code === 'aborted') {
+          state.saveStage = stageBefore;
+          state.status = statusBefore;
+          rerenderKeepingPosition(preservePosition);
+          return;
+        }
         // The save rpc throws on rejection (e.g. an inline op-step). Surface it.
         state.saveStage = 'error';
         state.status = errorMessage(error);
@@ -2265,6 +3252,7 @@ export const bootstrapRecipeEditorRoute = (
     const suffix = key.replace(/^param:/, '').replace(/^input:/, 'input.').replace(/^arg:/, 'args.');
     return location ? `${location.key}[${location.index}].${suffix}` : key;
   };
+  const renderedReferencePickers = new Map<string, { trigger: HTMLButtonElement; select: HTMLSelectElement }>();
   const valueField = (
     label: string, key: string, value: unknown, schema: ParamDef | undefined,
     apply: (next: unknown) => void, stepId?: string,
@@ -2274,37 +3262,61 @@ export const bootstrapRecipeEditorRoute = (
     const compact = stepId !== undefined && ['string', 'number', 'boolean'].includes(schema?.type ?? '');
     field.className = compact ? 'recipe-editor-field' : 'recipe-editor-field span-full';
     appendText(doc, field, 'label', label + (schema?.required ? ' *' : ''));
+    const fieldLabel = stepId ? `${label} for step ${stepId}` : label;
     const patch = (next: unknown, draft?: FieldDraft): void => {
       if (draft) fieldDrafts[draftKey] = draft;
       else { delete fieldDrafts[draftKey]; apply(next); }
       markDirty();
     };
-    field.appendChild(createValueEditor({
-      document: doc, fieldAttribute: RECIPE_EDITOR_FIELD_ATTR, fieldKey: key,
-      label: stepId ? `${label} for step ${stepId}` : label, value, schema,
-      draft: fieldDrafts[draftKey],
-      references: stepId ? () => {
-        const ids = allStepIds(state.recipe);
-        const phase = locateStep(stepId)?.key;
-        const earlier = ids.slice(0, ids.indexOf(stepId)).filter(id =>
-          phase !== 'prefetch_steps' || locateStep(id)?.key !== 'prefetch_steps');
-        return [
-          ...earlier.map(id => {
+    const references = stepId ? (): ReferenceGroup[] => {
+      const ids = allStepIds(state.recipe);
+      const phase = locateStep(stepId)?.key;
+      const earlier = ids.slice(0, ids.indexOf(stepId)).filter(id =>
+        phase !== 'prefetch_steps' || locateStep(id)?.key !== 'prefetch_steps');
+      return [
+        {
+          label: 'Step outputs',
+          optionPrefix: 'Output: ',
+          choices: earlier.map(id => {
             const ns = locateStep(id)?.key === 'trigger_steps' ? 'trigger' : 'step';
-            return { value: `{{${ns}.${id}}}`, label: `Output: ${id}` };
+            return { value: `{{${ns}.${id}}}`, label: id };
           }),
-          ...Object.keys(state.recipe.variables ?? {}).map(name => ({ value: `{{config.${name}}}`, label: `Variable: ${name}` })),
-          { value: '{{context.event}}', label: 'Trigger event' },
-        ];
-      } : undefined,
+        },
+        {
+          label: 'Recipe variables',
+          optionPrefix: 'Variable: ',
+          choices: Object.keys(state.recipe.variables ?? {}).map(name => ({ value: `{{config.${name}}}`, label: name })),
+        },
+        { label: 'Trigger', choices: [{ value: '{{context.event}}', label: 'Trigger event' }] },
+      ];
+    } : undefined;
+    const chooseReference = (next: string): void => {
+      patch(next);
+      pendingFieldFocus = { fieldKey: key, occurrence: 0, selectionStart: null, selectionEnd: null };
+      rerender();
+      revealIssue(fieldPath(key, stepId));
+    };
+    const { element, referenceSelect } = createValueEditor({
+      document: doc, fieldAttribute: RECIPE_EDITOR_FIELD_ATTR, fieldKey: key,
+      label: fieldLabel, value, schema,
+      draft: fieldDrafts[draftKey],
+      references,
       change: patch,
-      chooseReference: next => {
-        patch(next);
-        pendingFieldFocus = { fieldKey: key, occurrence: 0, selectionStart: null, selectionEnd: null };
-        rerender();
-        revealIssue(fieldPath(key, stepId));
-      },
-    }));
+      chooseReference,
+    });
+    if (references && referenceSelect && desktopLayout) {
+      const trigger = makeButton(doc, REFERENCE_PICKER_LABEL, 'secondary', 'sm', () => {
+        openReferencePicker(draftKey, fieldLabel, references, chooseReference);
+      });
+      trigger.classList.add('recipe-editor-reference-picker');
+      trigger.setAttribute('aria-label', `${REFERENCE_PICKER_LABEL} ${fieldLabel}`);
+      trigger.setAttribute('aria-haspopup', 'dialog');
+      trigger.hidden = !desktopLayout.matches;
+      referenceSelect.hidden = desktopLayout.matches;
+      renderedReferencePickers.set(draftKey, { trigger, select: referenceSelect });
+      element.appendChild(trigger);
+    }
+    field.appendChild(element);
     return field;
   };
   const blockInvalidFields = (): boolean => {
@@ -2314,7 +3326,7 @@ export const bootstrapRecipeEditorRoute = (
     });
     if (!local.length) return false;
     state.issues = local;
-    state.status = 'Fill in the boxes marked before you check or save.';
+    state.status = RECIPE_EDITOR_INVALID_FIELDS_STATUS;
     state.saveStage = 'error';
     rerender(); revealIssues();
     return true;
@@ -2329,10 +3341,15 @@ export const bootstrapRecipeEditorRoute = (
     fieldDrafts = next.fields;
     state.dirty = neverSaved || JSON.stringify(state.recipe) !== JSON.stringify(savedRecipe) || Object.keys(fieldDrafts).length > 0;
     state.editEpoch += 1; state.issues = []; state.saveStage = 'idle';
-    state.status = direction === 'undo' ? 'Undid last edit' : 'Redid edit';
+    state.status = RECIPE_EDITOR_HISTORY_STATUS[direction];
     pendingFieldFocus = focus;
-    queueDraft(); rerender(); announce(state.status);
-    if (!focus) (direction === 'undo' ? undoBtn : redoBtn)?.focus();
+    queueDraft();
+    rerenderKeepingPosition(true, regressionPanel?.element);
+    announce(state.status);
+    if (!focus) {
+      const action = direction === 'undo' ? undoBtn : redoBtn;
+      action?.focus({ preventScroll: desktopLayout?.matches === true });
+    }
   };
   const issueDestination = (path: string): { stepId?: string; field: string } => {
     const normalized = path.replace(/^recipe\./, '');
@@ -2359,14 +3376,19 @@ export const bootstrapRecipeEditorRoute = (
       : `variables.${variable}` };
     return { field: normalized === 'metadata.name' ? 'recipe_name' : normalized };
   };
+  const openStepCard = (stepId: string, listKey?: string): HTMLDetailsElement | undefined => {
+    const cards = host.querySelectorAll?.<HTMLDetailsElement>(`[${RECIPE_EDITOR_ROW_ATTR}]`);
+    const card = cards ? Array.from(cards).find(el => el.getAttribute(RECIPE_EDITOR_ROW_ATTR) === stepId
+      && (listKey === undefined || el.getAttribute('data-recued-recipe-editor-step-list') === listKey)) : undefined;
+    if (card) {
+      card.setAttribute('open', '');
+      state.collapsed.delete(stepId);
+    }
+    return card;
+  };
   const revealIssue = (path: string): void => {
     const destination = issueDestination(path);
-    let scope: HTMLElement = host;
-    if (destination.stepId) {
-      const cards = host.querySelectorAll?.<HTMLElement>(`[${RECIPE_EDITOR_ROW_ATTR}]`);
-      const card = cards ? Array.from(cards).find(el => el.getAttribute(RECIPE_EDITOR_ROW_ATTR) === destination.stepId) : undefined;
-      if (card) { card.setAttribute('open', ''); state.collapsed.delete(destination.stepId); scope = card; }
-    }
+    const scope = destination.stepId ? openStepCard(destination.stepId) ?? host : host;
     const fields = scope.querySelectorAll?.<HTMLElement>(`[${RECIPE_EDITOR_FIELD_ATTR}]`);
     const target = fields ? Array.from(fields).find(el => el.getAttribute(RECIPE_EDITOR_FIELD_ATTR) === destination.field)
       ?? Array.from(fields).find(el => destination.field.startsWith(`${el.getAttribute(RECIPE_EDITOR_FIELD_ATTR)}.`)) : undefined;
@@ -2376,50 +3398,154 @@ export const bootstrapRecipeEditorRoute = (
       if (ancestor.tagName === 'DETAILS') ancestor.setAttribute('open', '');
       ancestor = ancestor.parentElement;
     }
+    if (target && scope === host) recipeSettings?.revealInputField(target.getAttribute(RECIPE_EDITOR_FIELD_ATTR) ?? '');
     fallback?.focus?.({ preventScroll: true });
+    if (target && destination.field === 'output' && recipeSettings?.revealOutputField()) return;
     fallback?.scrollIntoView?.({ block: 'center' });
+    const stepSection = desktopLayout?.matches && scope !== host ? scope.closest('.recipe-editor-section') : null;
+    if (stepSection && fallback) {
+      const summary = scope.querySelector<HTMLElement>(':scope > summary') ?? fallback;
+      revealStepControl(stepSection, summary, fallback);
+    }
   };
-  const renderOutline = (): HTMLElement => {
+  const workingStepLists = { trigger: 'trigger_steps', prefetch: 'prefetch_steps', sequential: 'steps' } as const;
+  const hasWorkingStep = (change: RecipeRegressionStepChange): boolean =>
+    state.recipe[workingStepLists[change.phase]]?.some(step => step.id === change.step_id) ?? false;
+  const revealWorkingStep = (change: RecipeRegressionStepChange, back: HTMLButtonElement): boolean => {
+    if (!hasWorkingStep(change)) return false;
+    const card = openStepCard(change.step_id, workingStepLists[change.phase]);
+    const body = card?.querySelector<HTMLElement>(':scope > .recipe-editor-step-body');
+    if (!card || !body) return false;
+    back.setAttribute(RECIPE_EDITOR_FIELD_ATTR, `back_to_step_comparison:${change.step_id}`);
+    body.prepend(back);
+    stepComparisonReturn = { change, button: back };
+
+    const fields = change.fields.includes('input') || change.kind === 'added'
+      ? Array.from(body.querySelectorAll<HTMLElement>(`:is(input, select, textarea)[${RECIPE_EDITOR_FIELD_ATTR}]:enabled:not([readonly])`))
+      : [];
+    const field = fields.find(control => control.getAttribute(RECIPE_EDITOR_FIELD_ATTR) === 'param:input')
+      ?? fields.find(control => /^(param:|input:|arg:)/.test(control.getAttribute(RECIPE_EDITOR_FIELD_ATTR) ?? ''));
+    const target = field ?? card.querySelector<HTMLElement>(':scope > summary') ?? back;
+    const anchor = field ? back : target;
+    target.focus({ preventScroll: true });
+    doc.defaultView?.requestAnimationFrame(() => {
+      if (disposed || doc.activeElement !== target) return;
+      const toolbar = card.parentElement?.querySelector<HTMLElement>(`:scope > [${RECIPE_STEPS_TOOLBAR_PINNED_ATTR}]`);
+      const clearance = toolbar ? toolbar.offsetHeight + RECIPE_STEPS_TOOLBAR_GAP : 0;
+      scrollBelowRecipeEditorTopbar(topbarEl, anchor, 'start', clearance);
+      if (target !== anchor) scrollBelowRecipeEditorTopbar(topbarEl, target, 'nearest', clearance);
+    });
+    return true;
+  };
+  const renderOutlineResults = (list: HTMLElement, countLabel: HTMLElement, beforeJump?: () => void): void => {
+    clearChildren(list);
+    const query = outlineQuery.toLowerCase().trim();
+    const exactId = query && desktopLayout?.matches ? query : undefined;
+    const exactMatches: HTMLButtonElement[] = [];
+    let count = 0;
+    for (const [key, label] of [['trigger_steps', 'Trigger steps'], ['prefetch_steps', 'Prefetch'], ['steps', 'Steps']] as const) {
+      const group = doc.createElement('div'); group.className = 'recipe-editor-outline-group';
+      appendText(doc, group, 'span', label).className = 'recipe-editor-outline-group-title';
+      for (const [index, step] of (state.recipe[key] ?? []).entries()) {
+        const exact = step.id.toLowerCase() === exactId;
+        if (query && !exact && !JSON.stringify(step).toLowerCase().includes(query)) continue;
+        count += 1;
+        const issues = state.issues.filter(issue => issue.path && issueDestination(issue.path).stepId === step.id);
+        const link = makeButton(doc, '', 'secondary', 'sm', () => {
+          beforeJump?.();
+          activeOutlineStep = step.id;
+          for (const item of Array.from(outline?.list.querySelectorAll('[data-recued-recipe-outline-step]') ?? [])) {
+            if (item.getAttribute('data-recued-recipe-outline-step') === step.id) item.setAttribute('aria-current', 'step');
+            else item.removeAttribute('aria-current');
+          }
+          revealIssue(`${key}[${index}].id`);
+        });
+        appendText(doc, link, 'span', String(index + 1)).className = 'recipe-editor-outline-number';
+        const copy = doc.createElement('span'); copy.className = 'recipe-editor-outline-copy';
+        appendText(doc, copy, 'strong', step.id);
+        appendText(doc, copy, 'span', getStepDiscriminator(step as RecipeStep)); link.appendChild(copy);
+        if (issues.length) appendText(doc, link, 'span', `⚠ ${issues.length}`);
+        link.setAttribute('data-recued-recipe-outline-step', step.id);
+        link.setAttribute(RECIPE_EDITOR_FIELD_ATTR, `outline_step:${step.id}`);
+        if (issues.length) link.setAttribute('data-has-error', '');
+        if (activeOutlineStep === step.id) link.setAttribute('aria-current', 'step');
+        if (exact) exactMatches.push(link);
+        else group.appendChild(link);
+      }
+      if (group.children.length > 1) list.appendChild(group);
+    }
+    if (exactMatches.length) {
+      const group = doc.createElement('div');
+      group.className = 'recipe-editor-outline-group';
+      appendText(doc, group, 'span', 'Exact match').className = 'recipe-editor-outline-group-title';
+      group.append(...exactMatches);
+      list.prepend(group);
+    }
+    countLabel.textContent = query ? `${count} of ${plural(allStepIds(state.recipe).length, 'step')}` : '';
+    if (!count) appendText(doc, list, 'span', query ? 'No steps match. Try a name, something it does, or an input.' : 'Add a step to begin.').className = 'recipe-editor-outline-empty';
+  };
+  const changeOutlineQuery = (value: string): void => {
+    outlineQuery = value;
+    refreshOutline?.(true);
+  };
+  const outlineFocusTarget = (): HTMLElement | undefined =>
+    outline?.disclosure.open ? outline.search : outline?.summary;
+
+  const renderOutline = (topbar: HTMLElement, findStep: HTMLButtonElement) => {
     const nav = doc.createElement('nav'); nav.className = 'recipe-editor-outline';
     nav.setAttribute('aria-label', 'The steps in this Recipe');
     const disclosure = doc.createElement('details');
     disclosure.setAttribute('data-recued-recipe-outline', '');
     const summary = appendText(doc, disclosure, 'summary', '');
+    summary.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'outline_summary');
     appendText(doc, summary, 'span', 'The steps');
     appendText(doc, summary, 'span', plural(allStepIds(state.recipe).length, 'step')).className = 'recipe-editor-panel-hint';
     rememberPanel(disclosure, 'outline'); nav.appendChild(disclosure);
     const body = doc.createElement('div'); body.className = 'recipe-editor-panel-body'; disclosure.appendChild(body);
+    const controls = doc.createElement('div'); controls.className = 'recipe-editor-outline-controls'; body.appendChild(controls);
     const shortcuts = doc.createElement('div'); shortcuts.className = 'recipe-editor-outline-shortcuts';
+    const sectionShortcut = (label: string, selector: string, panel?: string): HTMLButtonElement => {
+      const link = makeButton(doc, label, 'secondary', 'sm', () => {
+        const target = host.querySelector<HTMLElement>(selector);
+        if (!target) return;
+        if (panel) panelOpen.add(panel);
+        if (target.tagName === 'DETAILS') target.setAttribute('open', '');
+        revealRecipeOutlineSection(topbar, target);
+      });
+      link.setAttribute(RECIPE_EDITOR_FIELD_ATTR, `outline_shortcut:${label}`);
+      return link;
+    };
     for (const [label, selector, panel] of [
       ['Settings', '[data-recued-recipe-settings]', 'settings'],
       ['Runs when', `[${RECIPE_EDITOR_TRIGGERS_ATTR}]`, ''],
       ['Connections', `[${RECIPE_EDITOR_BINDINGS_ATTR}]`, ''],
-      ['Sample test', '[data-recued-recipe-test]', 'test'],
     ] as const) {
-      const link = makeButton(doc, label, 'secondary', 'sm', () => {
-        const target = host.querySelector<HTMLElement>(selector);
-        if (!target) return;
-        if (panel) { target.setAttribute('open', ''); panelOpen.add(panel); }
-        const heading = target.querySelector<HTMLElement>('summary, h2');
-        if (heading) {
-          if (heading.tagName !== 'SUMMARY') heading.tabIndex = -1;
-          heading.focus({ preventScroll: true });
-        }
-        target.scrollIntoView({ block: 'center' });
-      });
-      shortcuts.appendChild(link);
+      shortcuts.appendChild(sectionShortcut(label, selector, panel));
     }
-    body.appendChild(shortcuts);
+    const sample = sectionShortcut('Sample test', '[data-recued-recipe-test]', 'test');
+    const testChoices = [sectionShortcut('Sample test', '[data-recued-recipe-test]', 'test')];
+    if (options.tryCaller) testChoices.push(sectionShortcut('Try it for real', `[${RECIPE_EDITOR_TRIAL_ATTR}]`, 'trial'));
+    if (regressionPanel) testChoices.push(sectionShortcut('Saved recipe tests', '[data-recipe-regression]'));
+    if (capturePanel) testChoices.push(sectionShortcut('Capture a run', '[data-recipe-run-capture]'));
+    if (releasePanel) testChoices.push(sectionShortcut('Reviewed releases', '[data-recipe-release]'));
+    const testMenu = createRecipeTestMenu(doc, nav, disclosure, sample, testChoices, desktopLayout, findStep);
+    shortcuts.appendChild(sample);
+    if (testMenu) {
+      testMenu.trigger.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'outline_shortcut:Tests & releases');
+      shortcuts.append(testMenu.trigger, testMenu.element);
+    }
+    controls.appendChild(shortcuts);
     const toolbar = doc.createElement('div'); toolbar.className = 'recipe-editor-search';
-    const search = makeTextInput(doc, outlineQuery, 'outline_search', next => { outlineQuery = next; paint(); });
+    const search = makeTextInput(doc, outlineQuery, 'outline_search', changeOutlineQuery);
     search.type = 'search'; search.setAttribute('aria-label', 'Search the steps');
     search.placeholder = 'Find a step…'; toolbar.appendChild(search);
     const clear = makeButton(doc, 'Clear', 'secondary', 'sm', () => {
-      outlineQuery = ''; search.value = ''; paint(); search.focus();
+      changeOutlineQuery(''); search.focus();
     });
+    clear.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'outline_clear');
     clear.setAttribute('aria-label', 'Clear the step search'); toolbar.appendChild(clear);
-    body.appendChild(toolbar);
-    const countLabel = appendText(doc, body, 'span', '');
+    controls.appendChild(toolbar);
+    const countLabel = appendText(doc, controls, 'span', '');
     countLabel.className = 'recipe-editor-search-count'; countLabel.setAttribute('role', 'status');
     const list = doc.createElement('div'); list.className = 'recipe-editor-outline-list'; body.appendChild(list);
     search.addEventListener('keydown', event => {
@@ -2427,44 +3553,44 @@ export const bootstrapRecipeEditorRoute = (
       if (event.key === 'Escape' && outlineQuery) { event.preventDefault(); event.stopPropagation(); clear.click(); }
       if (event.key === 'Enter') { event.preventDefault(); list.querySelector<HTMLButtonElement>('button')?.click(); }
     });
-    const paint = (): void => {
-      clearChildren(list);
-      const query = outlineQuery.toLowerCase().trim();
+    let layout: ReturnType<typeof observeRecipeOutlineLayout>;
+    const paint = (resetScroll = false): void => {
+      const scroll = resetScroll ? 0 : list.scrollTop;
+      if (search.value !== outlineQuery) search.value = outlineQuery;
       clear.hidden = outlineQuery.length === 0;
-      let count = 0;
-      for (const key of ['trigger_steps', 'prefetch_steps', 'steps'] as const) {
-        const group = doc.createElement('div'); group.className = 'recipe-editor-outline-group';
-        appendText(doc, group, 'span', key === 'trigger_steps' ? 'Trigger steps' : key === 'prefetch_steps' ? 'Prefetch' : 'Steps')
-          .className = 'recipe-editor-outline-group-title';
-        for (const [index, step] of (state.recipe[key] ?? []).entries()) {
-          if (query && !JSON.stringify(step).toLowerCase().includes(query)) continue;
-          count += 1;
-          const issues = state.issues.filter(issue => issue.path && issueDestination(issue.path).stepId === step.id);
-          const link = makeButton(doc, '', 'secondary', 'sm', () => {
-            activeOutlineStep = step.id;
-            for (const item of Array.from(list.querySelectorAll<HTMLElement>('[data-recued-recipe-outline-step]'))) {
-              if (item.getAttribute('data-recued-recipe-outline-step') === step.id) item.setAttribute('aria-current', 'step');
-              else item.removeAttribute('aria-current');
-            }
-            revealIssue(`${key}[${index}].id`);
-          });
-          appendText(doc, link, 'span', String(index + 1)).className = 'recipe-editor-outline-number';
-          const copy = doc.createElement('span'); copy.className = 'recipe-editor-outline-copy';
-          appendText(doc, copy, 'strong', step.id);
-          appendText(doc, copy, 'span', getStepDiscriminator(step as RecipeStep)); link.appendChild(copy);
-          if (issues.length) appendText(doc, link, 'span', `⚠ ${issues.length}`);
-          link.setAttribute('data-recued-recipe-outline-step', step.id);
-          if (issues.length) link.setAttribute('data-has-error', '');
-          if (activeOutlineStep === step.id) link.setAttribute('aria-current', 'step');
-          group.appendChild(link);
-        }
-        if (group.children.length > 1) list.appendChild(group);
-      }
-      countLabel.textContent = query ? `${count} of ${plural(allStepIds(state.recipe).length, 'step')}` : '';
-      if (!count) appendText(doc, list, 'span', query ? 'No steps match. Try a name, something it does, or an input.' : 'Add a step to begin.').className = 'recipe-editor-outline-empty';
+      renderOutlineResults(list, countLabel);
+      layout?.update();
+      list.scrollTop = scroll;
+      pickerDialog?.refresh?.(resetScroll);
     };
     refreshOutline = paint; paint();
-    return nav;
+    return {
+      nav, disclosure, summary, search, list, testMenu,
+      observeLayout() {
+        layout = observeRecipeOutlineLayout({
+          nav, topbar, disclosure, summary, controls, list,
+          showHeaderShortcuts(visible) {
+            const restoreFocus = !visible && doc.activeElement === findStep;
+            findStep.hidden = !visible;
+            testMenu?.update(visible);
+            if (!restoreFocus) return;
+            const target = disclosure.open ? search : summary;
+            target.focus({ preventScroll: true });
+            scrollBelowRecipeEditorTopbar(topbar, target, 'nearest');
+          },
+        });
+        if (!testMenu) return layout?.dispose;
+        const view = doc.defaultView;
+        const scrollport = nav.closest('[data-recued-webclient-content]') ?? view;
+        view?.addEventListener('resize', testMenu.position);
+        scrollport?.addEventListener('scroll', testMenu.position, { passive: true });
+        return () => {
+          layout?.dispose();
+          view?.removeEventListener('resize', testMenu.position);
+          scrollport?.removeEventListener('scroll', testMenu.position);
+        };
+      },
+    };
   };
   const rememberPanel = (panel: HTMLElement, key: string): void => {
     if (panelOpen.has(key)) panel.setAttribute('open', '');
@@ -2494,6 +3620,19 @@ export const bootstrapRecipeEditorRoute = (
     }
     return row;
   };
+  const focusTrialStatus = (reveal: boolean): void => {
+    const panel = content.querySelector?.<HTMLDetailsElement>(`[${RECIPE_EDITOR_TRIAL_ATTR}][open]`);
+    if (!panel) return;
+    const status = panel.querySelector<HTMLElement>(`[${RECIPE_EDITOR_TRIAL_STATUS_ATTR}]`);
+    if (!status) return;
+    status.focus({ preventScroll: true });
+    if (!reveal) return;
+
+    scrollBelowRecipeEditorTopbar(topbarEl, panel.querySelector('summary') ?? status, 'start');
+    if (status.getBoundingClientRect().bottom > (doc.defaultView?.innerHeight ?? 0)) {
+      scrollBelowRecipeEditorTopbar(topbarEl, status, 'start');
+    }
+  };
   /** D-402 slice C — "Try it": the recipe as it is here, run once for real in the owner's browser, each
    *  change asked about first in their approvals (`recipe.try`). Recued never saves it: Save does.
    *  C5: a recipe with settings asks first for this trial's (`openTrialSettings`). */
@@ -2502,15 +3641,24 @@ export const bootstrapRecipeEditorRoute = (
     if (Object.keys(state.recipe.variables ?? {}).length === 0) startTrial({});
     else openTrialSettings();
   };
-  const startTrial = (config: Record<string, unknown>): void => {
-    if (trialRunning || !options.tryCaller) return;
+  const startTrial = (config: Record<string, unknown>): boolean => {
+    if (trialRunning || !options.tryCaller) return false;
     stopFollowingTrial();
     const generation = ++trialGeneration; trialEpoch = state.editEpoch;
     const recipe = JSON.parse(JSON.stringify(state.recipe)) as RecipeDefinition;
+    trialBrowserActions.clear();
+    for (const step of [...(recipe.trigger_steps ?? []), ...(recipe.prefetch_steps ?? []), ...recipe.steps]) {
+      if (!('op' in step) || step.op !== 'core.dom.act') continue;
+      const args = step.args;
+      if (typeof args === 'object' && args !== null && 'steps' in args && Array.isArray(args.steps)) {
+        trialBrowserActions.set(step.id, canonicalJson(args.steps));
+      }
+    }
     // Only what the recipe declares: a run refuses a setting it does not (`undeclared_config_argument`).
     const declared = recipe.variables ?? {};
     const settings = Object.fromEntries(Object.entries(config).filter(([key]) => Object.hasOwn(declared, key)));
     trialRunning = true; trialError = ''; trialResult = undefined; panelOpen.add('trial'); rerender();
+    if (desktopLayout?.matches && trialSettingsForm === undefined) focusTrialStatus(true);
     void options.tryCaller({ recipe, config: settings }).then((result) => {
       if (disposed || generation !== trialGeneration) return;
       trialResult = result;
@@ -2521,6 +3669,7 @@ export const bootstrapRecipeEditorRoute = (
       if (disposed || generation !== trialGeneration) return;
       trialRunning = false; rerender();
     });
+    return true;
   };
   /** D-402 slice C5 — the settings this trial runs with: the shared settings form, each setting where the
    *  last trial left it, else at its default. A setting that names one of the owner's browsers or mailboxes
@@ -2532,11 +3681,13 @@ export const bootstrapRecipeEditorRoute = (
     const browsers = recipeBrowserSettings(recipe);
     const mailboxes = recipeMailboxSettings(recipe);
     const callers = options.trialSettingsCallers;
+    let started = false;
     trialSettingsForm = wireConfigEditorOverlay({
       document: doc,
       title: `Try “${recipe.metadata?.name?.trim() || recipe.recipe_id}”`,
       copy: 'Settings for this trial only. They do not change the recipe.',
       confirmLabel: 'Try it',
+      compactDesktop: true,
       variables,
       currentOverlay: { ...trialConfig },
       requireSettings: true,
@@ -2546,11 +3697,13 @@ export const bootstrapRecipeEditorRoute = (
         ? { mailboxes: { settings: mailboxes, callers: callers.mailboxes } } : {}),
       onConfirm: (config) => {
         trialConfig = { ...config };
-        startTrial(config);
+        started = startTrial(config);
       },
       onClose: () => {
         trialSettingsForm = undefined;
-        if (!disposed) host.querySelector?.<HTMLElement>(`[${RECIPE_EDITOR_TRY_ATTR}]`)?.focus?.();
+        if (disposed) return;
+        if (started && desktopLayout?.matches) focusTrialStatus(true);
+        else host.querySelector?.<HTMLElement>(`[${RECIPE_EDITOR_TRY_ATTR}]`)?.focus?.();
       },
     });
   };
@@ -2634,11 +3787,48 @@ export const bootstrapRecipeEditorRoute = (
     if (capture.state === 'unavailable') return `No saved test from this run: ${capture.reason ?? 'it could not be kept.'}`;
     return 'Kept for its saved test as it goes, while it waits for you.';
   };
+
+  const clearTrialErrorReturn = (): void => {
+    trialErrorReturn?.link?.button.remove();
+    trialErrorReturn = undefined;
+  };
+
+  const attachTrialErrorReturn = (editor: HTMLElement): void => {
+    const origin = trialErrorReturn;
+    if (!origin) return;
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'recipe-editor-trial-return';
+    button.textContent = 'Back to trial error';
+    button.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'back_to_trial_error');
+    button.hidden = desktopLayout?.matches !== true;
+    button.addEventListener('click', () => {
+      if (trialErrorReturn !== origin || !origin.repair.isConnected) return;
+      clearTrialErrorReturn();
+      origin.panel.open = true;
+      panelOpen.add('trial');
+      origin.repair.focus({ preventScroll: true });
+      revealRecipeEditorControl(origin.repair, topbarEl);
+    });
+    button.addEventListener('focus', () => {
+      doc.defaultView?.requestAnimationFrame(() => {
+        if (disposed || doc.activeElement !== button || button.hidden) return;
+        const toolbar = editor.closest('.recipe-editor-section')
+          ?.querySelector<HTMLElement>(`:scope > [${RECIPE_STEPS_TOOLBAR_PINNED_ATTR}]`) ?? undefined;
+        revealRecipeEditorControl(editor.parentElement ?? button, topbarEl, toolbar);
+        revealRecipeEditorControl(button, topbarEl, toolbar);
+      });
+    });
+    editor.after(button);
+    origin.link = { editor, button };
+  };
+
   const renderTrialPanel = (): HTMLElement => {
     const section = doc.createElement('details'); section.className = 'recipe-editor-section recipe-editor-trial';
     section.setAttribute(RECIPE_EDITOR_TRIAL_ATTR, '');
     const summary = appendText(doc, section, 'summary', '');
     appendText(doc, summary, 'span', 'Try it for real');
+    summary.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'trial_heading');
     appendText(doc, summary, 'span', 'In your browser, asking first').className = 'recipe-editor-panel-hint';
     rememberPanel(section, 'trial');
     const body = doc.createElement('div'); body.className = 'recipe-editor-panel-body'; section.appendChild(body);
@@ -2647,19 +3837,68 @@ export const bootstrapRecipeEditorRoute = (
     const { text, state: shown } = trialStatus();
     const status = appendText(doc, body, 'p', text);
     status.setAttribute('role', 'status'); status.setAttribute(RECIPE_EDITOR_TRIAL_STATUS_ATTR, ''); status.setAttribute('data-state', shown);
+    status.tabIndex = -1;
     if (trialResult !== undefined && !trialRunning) {
-      const errors = (trialResult.errors ?? []) as Array<{ code?: string; message?: string; source?: { step_id?: string } }>;
+      const errors = (trialResult.errors ?? []) as TrialStepError[];
       if (errors.length > 0) {
         const list = doc.createElement('ul'); list.className = 'recipe-editor-trial-errors';
         for (const error of errors) {
           const message = typeof error.message === 'string' ? error.message : 'This step failed.';
           const stepId = error.source?.step_id;
-          const item = appendText(doc, list, 'li', `${stepId !== undefined ? `Step ${stepId}: ` : ''}${message}`);
-          item.setAttribute(RECIPE_EDITOR_TRIAL_ERROR_ATTR, error.code ?? '');
-          const fix = trialFix({ ...(error.code !== undefined ? { code: error.code } : {}), message });
-          if (fix !== undefined) appendText(doc, item, 'p', fix).className = 'recipe-editor-trial-fix';
           const location = stepId !== undefined ? locateStep(stepId) : undefined;
-          if (location) item.appendChild(makeButton(doc, 'Go to step', 'secondary', 'sm', () => revealIssue(`${location.key}[${location.index}].id`)));
+          const item = doc.createElement('li');
+          item.setAttribute(RECIPE_EDITOR_TRIAL_ERROR_ATTR, error.code ?? '');
+          const copy = location ? doc.createElement('div') : item;
+          copy.textContent = `${stepId !== undefined ? `Step ${stepId}: ` : ''}${message}`;
+          const fix = trialFix({ ...(error.code !== undefined ? { code: error.code } : {}), message });
+          if (fix !== undefined) appendText(doc, copy, 'p', fix).className = 'recipe-editor-trial-fix';
+          if (location) {
+            const row = doc.createElement('div');
+            row.className = 'recipe-editor-trial-error-row';
+            copy.className = 'recipe-editor-trial-error-copy';
+            const repair = makeButton(doc, 'Go to step', 'secondary', 'sm', () => {
+              const step = state.recipe[location.key]?.[location.index];
+              const selectorFailure = error.code === 'DOM_SELECTOR_NOT_FOUND' || error.code === 'DOM_SELECTOR_MISSING';
+              const actions = desktopLayout?.matches && selectorFailure && step && 'op' in step && step.op === 'core.dom.act'
+                ? renderedOpArgFocusTargets.get(`${step.id}\u0000steps`)
+                : undefined;
+              const editableActions = actions?.matches(':enabled:not([readonly])') ? actions : undefined;
+              clearTrialErrorReturn();
+              if (editableActions && step) {
+                trialErrorReturn = { error, stepId: step.id, panel: section, repair };
+                attachTrialErrorReturn(editableActions);
+              }
+              revealIssue(`${location.key}[${location.index}].${editableActions ? 'args.steps' : 'id'}`);
+              if (editableActions?.tagName !== 'TEXTAREA') return;
+              const editor = editableActions as HTMLTextAreaElement;
+              const value = editor.value;
+              const recorded = step && error.source?.recipe_id === trialResult?.recipe_id
+                ? trialBrowserActions.get(step.id)
+                : undefined;
+              doc.defaultView?.requestAnimationFrame(() => {
+                if (!disposed && doc.activeElement === editor && editor.value === value) {
+                  selectRecordedTrialSelector(editor, error, recorded);
+                }
+              });
+            });
+            repair.addEventListener('focus', () => {
+              if (!shortDesktopLayout?.matches) return;
+              // Reveal the action after the browser's native focus scroll.
+              doc.defaultView?.requestAnimationFrame(() => {
+                if (shortDesktopLayout.matches && doc.activeElement === repair) {
+                  revealRecipeEditorControl(repair, topbarEl);
+                }
+              });
+            });
+            row.appendChild(copy);
+            row.appendChild(repair);
+            item.appendChild(row);
+            if (trialErrorReturn?.error === error) {
+              trialErrorReturn.panel = section;
+              trialErrorReturn.repair = repair;
+            }
+          }
+          list.appendChild(item);
         }
         body.appendChild(list);
       }
@@ -2672,22 +3911,135 @@ export const bootstrapRecipeEditorRoute = (
     return section;
   };
 
-  const renderTestPanel = (): HTMLElement => {
+  const rerenderSampleTest = (): void => {
+    const view = doc.defaultView;
+    const scrollport = desktopLayout?.matches
+      ? host.closest('[data-recued-webclient-content]') ?? doc.scrollingElement
+      : null;
+    const selector = '[data-recued-recipe-test]';
+    const panel = scrollport && content.querySelector(selector);
+    if (!view || !scrollport || !panel) {
+      rerender();
+      return;
+    }
+
+    // A reply can arrive after the user has moved elsewhere in the editor.
+    const scrollTop = scrollport.scrollTop;
+    const bounds = panel.getBoundingClientRect();
+    const viewport = scrollport === doc.scrollingElement ? undefined : scrollport.getBoundingClientRect();
+    const visibleTop = Math.max(viewport?.top ?? 0, topbarEl?.getBoundingClientRect().bottom ?? 0);
+    const visibleBottom = Math.min(view.innerHeight, viewport?.bottom ?? view.innerHeight);
+    const focus = doc.activeElement;
+    const focusedBounds = focus?.getBoundingClientRect();
+    const focusInView = focusedBounds !== undefined && focusedBounds.height > 0
+      && focusedBounds.top >= visibleTop && focusedBounds.bottom <= visibleBottom;
+    let edge: 'top' | 'bottom' | undefined;
+    if (focusInView && (focus === testRunBtn || focus === testCancelBtn)) {
+      edge = 'top';
+    } else if (bounds.bottom <= visibleTop
+      || (focusInView && panel.parentElement?.contains(focus) && focusedBounds.top >= bounds.bottom)) {
+      // Result rows can change the position of every panel below this one.
+      edge = 'bottom';
+    }
+
+    rerender();
+    const nextPanel = edge && content.querySelector(selector);
+    scrollport.scrollTop = edge && nextPanel
+      ? scrollport.scrollTop + nextPanel.getBoundingClientRect()[edge] - bounds[edge]
+      : scrollTop;
+  };
+
+  const syncSampleResultsLayout = (): void => {
+    if (!testViewResultsBtn || !testRunBtn) return;
+    const setup = testViewResultsBtn.closest('.recipe-editor-test-setup');
+    const paired = desktopLayout?.matches === true && setup !== null
+      && doc.defaultView?.getComputedStyle(setup).display === 'grid';
+    if (!paired && doc.activeElement === testViewResultsBtn) {
+      testRunBtn.focus({ preventScroll: true });
+      scrollBelowRecipeEditorTopbar(topbarEl, testRunBtn, 'nearest');
+    }
+    testViewResultsBtn.hidden = !paired;
+  };
+  const sampleResultsResize = desktopLayout && typeof ResizeObserver === 'function'
+    ? new ResizeObserver(syncSampleResultsLayout)
+    : undefined;
+
+  const clearSampleResultReturn = (): void => {
+    sampleResultReturnButton?.remove();
+    sampleResultReturnButton = undefined;
+    sampleResultReturn = undefined;
+  };
+
+  const returnToSampleResult = (): void => {
+    const source = sampleResultReturn;
+    if (!source?.view.detail.isConnected) return;
+    const { section, detail, heading, values, payloads, goToStep } = source.view;
+    clearSampleResultReturn();
+    section.open = true;
+    panelOpen.add('test');
+    detail.open = true;
+    payloads.forEach(({ element }, index) => { element.scrollTop = source.scrollPositions[index] ?? 0; });
+    const payload = source.focusedPayload === undefined ? undefined : payloads[source.focusedPayload];
+    if (payload && !payload.element.hasAttribute('tabindex')) {
+      payload.element.tabIndex = -1;
+      payload.element.setAttribute('role', 'region');
+      payload.element.setAttribute('aria-label', payload.label);
+    }
+    const target = payload?.element ?? goToStep ?? heading;
+    target.focus({ preventScroll: true });
+    revealRecipeEditorControl(payload ? values : target, topbarEl);
+  };
+
+  const attachSampleResultReturn = (input: HTMLInputElement): void => {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'recipe-editor-sample-return';
+    button.textContent = 'Back to sample result';
+    button.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'back_to_sample_result');
+    button.hidden = desktopLayout?.matches !== true;
+    // Keep the step id from committing a rename and repainting the row before click.
+    button.addEventListener('mousedown', event => {
+      if (event.button === 0 && doc.activeElement === input) event.preventDefault();
+    });
+    button.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (doc.activeElement === input) input.blur();
+      returnToSampleResult();
+    });
+    input.before(button);
+    sampleResultReturnButton = button;
+  };
+
+  const renderTestPanel = () => {
     const section = doc.createElement('details'); section.className = 'recipe-editor-section recipe-editor-test';
     section.setAttribute('data-recued-recipe-test', '');
     const summary = appendText(doc, section, 'summary', '');
     appendText(doc, summary, 'span', 'Test with sample data');
+    summary.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'sample_test_heading');
     appendText(doc, summary, 'span', 'Sample preview').className = 'recipe-editor-panel-hint';
     rememberPanel(section, 'test');
     const body = doc.createElement('div'); body.className = 'recipe-editor-panel-body'; section.appendChild(body);
     appendText(doc, body, 'p', 'Try it out with made-up inputs and pretend results. Nothing real is called.').className = 'recipe-editor-test-intro';
+
+    const setup = doc.createElement('div');
+    setup.className = 'recipe-editor-test-setup';
+    body.appendChild(setup);
+    const sampleFields = doc.createElement('div');
+    sampleFields.className = 'recipe-editor-test-sample';
+    setup.appendChild(sampleFields);
+    const controls = doc.createElement('div');
+    controls.className = 'recipe-editor-test-controls';
+    setup.appendChild(controls);
+
     const help = doc.createElement('details'); help.className = 'recipe-editor-test-help';
     appendText(doc, help, 'summary', 'How to write sample data');
     appendText(doc, help, 'p', 'Use config to change settings, context for event details, and mocks to pretend what a step sent back. Key them by step id.');
     appendText(doc, help, 'pre', JSON.stringify({ config: {}, context: { event: {} }, mocks: { read: { result: [] } } }, null, 2));
     appendText(doc, help, 'p', 'For different outputs in a loop, use {"iterations": [...]}. To test a failed call, use {"error": "message"}.');
-    rememberPanel(help, 'test-help'); body.appendChild(help);
-    const sampleLabel = appendText(doc, body, 'label', 'Sample data (JSON)');
+    rememberPanel(help, 'test-help');
+    sampleFields.appendChild(help);
+    const sampleLabel = appendText(doc, sampleFields, 'label', 'Sample data (JSON)');
     sampleLabel.className = 'recipe-editor-sample-label';
     const sample = makeTextArea(doc, testText, 'test_sample', next => {
       testText = next; sampleEpoch += 1; testError = '';
@@ -2697,26 +4049,28 @@ export const bootstrapRecipeEditorRoute = (
       }
     });
     sample.setAttribute('aria-label', 'Sample settings, event details, data and pretend results (JSON)'); sample.rows = 8;
-    body.appendChild(sample);
-    const status = appendText(doc, body, 'p', testAbort ? 'Testing…' : testError || (testResult
+    sampleFields.appendChild(sample);
+    const status = appendText(doc, controls, 'p', testAbort ? 'Testing…' : testError || (testResult
       ? `Test ${testResult.status}${testEpoch !== state.editEpoch ? ' — recipe changed since this test' : testedSampleEpoch !== sampleEpoch ? ' — sample changed since this test' : ''}` : 'Ready to test'));
     status.setAttribute('role', 'status'); status.setAttribute('data-recued-recipe-test-status', '');
     status.setAttribute('data-state', testAbort ? 'running' : testError ? 'failed'
       : testResult && (testEpoch !== state.editEpoch || testedSampleEpoch !== sampleEpoch) ? 'stale' : testResult?.status ?? 'ready');
     testStatusEl = status;
-    const actions = doc.createElement('div'); actions.className = 'recipe-editor-actions'; body.appendChild(actions);
+    const actions = doc.createElement('div');
+    actions.className = 'recipe-editor-actions';
+    controls.appendChild(actions);
     const run = makeButton(doc, testAbort ? 'Testing…' : 'Test recipe', 'primary', 'sm', () => {
       if (testAbort || blockInvalidFields()) return;
-      if (!options.simulateCaller) { testError = 'This server cannot try Recipes out.'; rerender(); return; }
+      if (!options.simulateCaller) { testError = 'This server cannot try Recipes out.'; rerenderSampleTest(); return; }
       let sampleInput: unknown;
       try {
         sampleInput = JSON.parse(testText);
         if (!sampleInput || typeof sampleInput !== 'object' || Array.isArray(sampleInput)) throw new Error('Sample data must be a JSON object.');
-      } catch (error) { testError = errorMessage(error); rerender(); return; }
+      } catch (error) { testError = errorMessage(error); rerenderSampleTest(); return; }
       const controller = new AbortController(); testAbort = controller;
       const generation = ++testGeneration; testEpoch = state.editEpoch; testedSampleEpoch = sampleEpoch;
       const recipe = JSON.parse(JSON.stringify(state.recipe)) as RecipeDefinition;
-      testError = ''; testResult = undefined; panelOpen.add('test'); rerender();
+      testError = ''; testResult = undefined; panelOpen.add('test'); rerenderSampleTest();
       void options.simulateCaller({ recipe, sample: sampleInput }, controller.signal).then(result => {
         controller.signal.throwIfAborted();
         if (!disposed && generation === testGeneration) testResult = result;
@@ -2724,41 +4078,97 @@ export const bootstrapRecipeEditorRoute = (
         if (!disposed && generation === testGeneration) testError = controller.signal.aborted ? 'Test cancelled' : errorMessage(error);
       }).finally(() => {
         if (disposed || generation !== testGeneration) return;
-        testAbort = undefined; rerender();
+        testAbort = undefined; rerenderSampleTest();
       });
     });
     run.setAttribute('data-recued-recipe-test-run', ''); run.setAttribute('aria-disabled', String(testAbort !== undefined)); run.setAttribute('aria-busy', String(testAbort !== undefined)); testRunBtn = run; actions.appendChild(run);
     testCancelBtn = undefined;
+    testViewResultsBtn = undefined;
     if (testAbort) {
       testCancelBtn = makeButton(doc, 'Cancel test', 'secondary', 'sm', () => testAbort?.abort());
       actions.appendChild(testCancelBtn);
     }
+    const payloads = new Map<HTMLElement, string>();
     if (testResult) {
       const results = doc.createElement('div'); results.className = 'recipe-editor-test-results';
       const counts = new Map<string, number>();
       for (const step of testResult.steps) counts.set(step.status, (counts.get(step.status) ?? 0) + 1);
       const totals = appendText(doc, results, 'p', Array.from(counts, ([key, count]) => `${count} ${key}`).join(' · '));
       totals.className = 'recipe-editor-test-totals';
+      let firstResult: HTMLElement | undefined;
       for (const step of testResult.steps) {
         const detail = doc.createElement('details');
         detail.setAttribute('data-state', step.status);
         const summary = appendText(doc, detail, 'summary', `${step.id} · ${step.status}${step.mocked ? ' · mocked' : ''}`);
         summary.setAttribute('data-recued-recipe-test-step', step.id);
+        summary.setAttribute(RECIPE_EDITOR_FIELD_ATTR, `sample_test_result:${step.id}`);
+        firstResult ??= summary;
         if (step.message) appendText(doc, detail, 'p', step.message);
         const values = doc.createElement('div'); values.className = 'recipe-editor-test-values';
+        const resultView: SampleResultView = { section, detail, heading: summary, values, payloads: [] };
+        let focusedPayload: number | undefined;
         for (const [label, value] of [['Input', step.input], ['Output', step.output]] as const) {
           const valueHost = doc.createElement('div');
-          appendText(doc, valueHost, 'strong', label); appendText(doc, valueHost, 'pre', JSON.stringify(value, null, 2) ?? `No ${label.toLowerCase()}`);
+          appendText(doc, valueHost, 'strong', label);
+          const payload = appendText(doc, valueHost, 'pre', JSON.stringify(value, null, 2) ?? `No ${label.toLowerCase()}`);
+          const name = `${label} for ${step.id}`;
+          const index = resultView.payloads.length;
+          payload.addEventListener('focus', () => { focusedPayload = index; });
+          resultView.payloads.push({ element: payload, label: name });
+          payloads.set(payload, name);
           values.appendChild(valueHost);
         }
         detail.appendChild(values);
         const location = locateStep(step.id);
-        if (location) detail.appendChild(makeButton(doc, 'Go to step', 'secondary', 'sm', () => revealIssue(`${location.key}[${location.index}].id`)));
+        if (location) {
+          const button = makeButton(doc, 'Go to step', 'secondary', 'sm', () => {
+            clearSampleResultReturn();
+            const input = desktopLayout?.matches ? renderedStepFocusTargets.get(step.id)?.idInput : undefined;
+            if (input) {
+              sampleResultReturn = {
+                result: step, stepId: step.id, view: resultView, focusedPayload,
+                scrollPositions: resultView.payloads.map(({ element }) => element.scrollTop),
+              };
+              attachSampleResultReturn(input);
+            }
+            revealIssue(`${location.key}[${location.index}].id`);
+            if (input?.parentElement) {
+              const toolbar = input.closest('.recipe-editor-section')
+                ?.querySelector<HTMLElement>(`:scope > [${RECIPE_STEPS_TOOLBAR_PINNED_ATTR}]`);
+              revealRecipeEditorControl(input.parentElement, topbarEl, toolbar ?? undefined);
+            }
+          });
+          resultView.goToStep = button;
+          button.className += ' recipe-editor-test-step-action';
+          if (desktopLayout?.matches) summary.after(button);
+          else detail.appendChild(button);
+          renderedTestStepActions.push({ detail, heading: summary, button });
+          detail.addEventListener('toggle', () => {
+            const active = doc.activeElement;
+            if (detail.open && detail.isConnected && desktopLayout?.matches
+              && (active === summary || !detail.contains(active))) {
+              scrollBelowRecipeEditorTopbar(topbarEl, summary, 'nearest');
+            }
+          });
+        }
+        if (sampleResultReturn?.result === step) sampleResultReturn.view = resultView;
         results.appendChild(detail);
+      }
+      if (desktopLayout && firstResult) {
+        const target = firstResult;
+        const viewResults = makeButton(doc, 'View results', 'secondary', 'sm', () => {
+          target.focus({ preventScroll: true });
+          scrollBelowRecipeEditorTopbar(topbarEl, target, 'start');
+        });
+        viewResults.className += ' recipe-editor-test-view-results';
+        viewResults.hidden = true;
+        testViewResultsBtn = viewResults;
+        actions.appendChild(viewResults);
+        sampleResultsResize?.observe(setup);
       }
       body.appendChild(results);
     }
-    return section;
+    return { section, setup, editor: sample, actions, payloads };
   };
 
   const renderConditionField = (
@@ -2948,7 +4358,7 @@ export const bootstrapRecipeEditorRoute = (
     step: RecipeStep,
     listKey: 'trigger_steps' | 'prefetch_steps' | 'steps',
     grid: HTMLElement,
-  ): void => {
+  ): { argumentsGroup: HTMLElement; hasConnection: boolean } => {
     const opStep = step as { op?: unknown; connection?: unknown; foreach?: unknown };
 
     // Patch a top-level op-step field on this step. For `connection` / `foreach`
@@ -2987,7 +4397,8 @@ export const bootstrapRecipeEditorRoute = (
     const connVars = connectionVarNames(state.recipe);
     const connValue = String(opStep.connection ?? '');
     const apiVars = apiConnectionVarNames(state.recipe);
-    if (connValue === '' && apiVars.length === 0) {
+    const hasConnection = connValue !== '' || apiVars.length > 0;
+    if (!hasConnection) {
       // Nothing to show: the run settles the connection.
     } else if (connVars.length > 0) {
       const refs = connVars.map((name) => `{{config.${name}}}`);
@@ -3024,10 +4435,14 @@ export const bootstrapRecipeEditorRoute = (
     // Args — vendor-neutral key/value pairs (add / edit / remove). No schema,
     // so values are always editable free text and smart-parsed on commit (refs
     // stay strings; JSON literals become their typed value).
-    const argsLabel = doc.createElement('div');
-    argsLabel.className = 'recipe-editor-subsection-label span-full';
-    argsLabel.textContent = 'Args';
-    grid.appendChild(argsLabel);
+    const argumentsGroup = doc.createElement('div');
+    argumentsGroup.className = 'recipe-editor-op-arguments';
+    grid.appendChild(argumentsGroup);
+    const argsHeader = doc.createElement('div');
+    argsHeader.className = 'recipe-editor-args-header span-full';
+    appendText(doc, argsHeader, 'div', 'Args').className = 'recipe-editor-subsection-label';
+    argumentsGroup.appendChild(argsHeader);
+    let afterArguments: HTMLElement = argsHeader;
 
     for (const { name, value } of enumerateOpArgs(step)) {
       const wrap = doc.createElement('div');
@@ -3111,10 +4526,14 @@ export const bootstrapRecipeEditorRoute = (
         `${step.id}\u0000${name}`,
         valueInput,
       );
+      if (name === 'steps' && opStep.op === 'core.dom.act' && trialErrorReturn?.stepId === step.id) {
+        attachTrialErrorReturn(valueInput);
+      }
 
       wrap.appendChild(row);
       wrap.appendChild(error);
-      grid.appendChild(wrap);
+      argumentsGroup.appendChild(wrap);
+      afterArguments = wrap;
     }
 
     // Add-arg control — a name input + button (mints args.<name> = '').
@@ -3155,7 +4574,8 @@ export const bootstrapRecipeEditorRoute = (
     addArg.setAttribute(RECIPE_EDITOR_OP_ARG_ADD_ATTR, '');
     addArg.setAttribute('aria-label', `Add argument to step ${step.id}`);
     addWrap.appendChild(addArg);
-    grid.appendChild(addWrap);
+    (desktopLayout?.matches ? argsHeader : argumentsGroup).appendChild(addWrap);
+    renderedOpArgForms.push({ header: argsHeader, afterArguments, form: addWrap, input: nameInput });
 
     // Guidance — only while it's actionable: THIS card names an API connection
     // setting, which a recipe no longer does (D-320 phase 3). A card that names
@@ -3169,7 +4589,399 @@ export const bootstrapRecipeEditorRoute = (
       notice.textContent =
         'This step names a connection. Leave Connection slot empty, and the step '
         + 'uses the connection chosen for the pack it calls.';
-      grid.appendChild(notice);
+      argumentsGroup.appendChild(notice);
+    }
+    return { argumentsGroup, hasConnection };
+  };
+
+  type PickerKind = 'add-position' | 'add-step' | 'move' | 'reference' | 'find-step';
+  let pickerDialog: {
+    element: HTMLDialogElement;
+    kind: PickerKind;
+    returnFocus(): HTMLElement | undefined;
+    refresh?(resetScroll?: boolean): void;
+  } | undefined;
+  const closeRecipePicker = (): void => {
+    const dialog = pickerDialog?.element;
+    if (!dialog) return;
+    pickerDialog = undefined;
+    if (dialog.open) dialog.close();
+    dialog.remove();
+  };
+
+  const dismissRecipePicker = (dialog: HTMLDialogElement): void => {
+    const current = pickerDialog;
+    if (current?.element !== dialog) return;
+    closeRecipePicker();
+    current.returnFocus()?.focus({ preventScroll: true });
+  };
+
+  const showRecipeDialog = (
+    dialog: HTMLDialogElement,
+    initialFocus: HTMLElement,
+    kind: PickerKind,
+    returnFocus: () => HTMLElement | undefined,
+    refresh?: (resetScroll?: boolean) => void,
+  ): void => {
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.addEventListener('close', () => dismissRecipePicker(dialog), { once: true });
+    pickerDialog = { element: dialog, kind, returnFocus, refresh };
+    host.appendChild(dialog);
+    dialog.showModal();
+    initialFocus.focus({ preventScroll: true });
+  };
+
+  const showRecipePicker = (
+    dialog: HTMLDialogElement,
+    search: HTMLInputElement,
+    kind: PickerKind,
+    returnFocus: () => HTMLElement | undefined,
+    refresh?: (resetScroll?: boolean) => void,
+  ): void => {
+    search.type = 'search';
+    search.placeholder ||= kind === 'reference' ? 'Step output, variable, or event' : 'Step ID or operation';
+    search.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismissRecipePicker(dialog);
+    });
+    showRecipeDialog(dialog, search, kind, returnFocus, refresh);
+  };
+
+  const openFindStepPicker = (): void => {
+    if (disposed || pickerDialog || !desktopLayout?.matches || findStepBtn?.hidden !== false) return;
+    const dialog = doc.createElement('dialog');
+    dialog.className = 'recipe-editor-picker-dialog';
+    dialog.setAttribute('aria-label', 'Find step');
+    const heading = doc.createElement('header');
+    appendText(doc, heading, 'h2', 'Find step');
+    heading.appendChild(makeButton(doc, 'Cancel', 'secondary', 'sm', () => dismissRecipePicker(dialog)));
+
+    const search = makeTextInput(doc, outlineQuery, 'find_step_search', changeOutlineQuery);
+    search.setAttribute('role', 'combobox');
+    search.setAttribute('aria-label', 'Search the steps');
+    search.setAttribute('aria-autocomplete', 'list');
+    search.setAttribute('autocomplete', 'off');
+    search.placeholder = 'Find a step…';
+    const countLabel = doc.createElement('span');
+    countLabel.className = 'recipe-editor-search-count';
+    countLabel.setAttribute('role', 'status');
+    const searchRow = doc.createElement('div');
+    searchRow.className = 'recipe-editor-picker-search';
+    searchRow.append(search, countLabel);
+    const results = doc.createElement('div');
+    results.className = 'recipe-editor-picker-results recipe-editor-outline-list';
+    results.id = `recipe-find-step-results-${++recipePickerSerial}`;
+    results.tabIndex = -1;
+    results.setAttribute('role', 'listbox');
+    results.setAttribute('aria-label', 'Matching steps');
+    search.setAttribute('aria-controls', results.id);
+    const emptyState = doc.createElement('div');
+
+    let options: HTMLButtonElement[] = [];
+    let activeIndex = -1;
+    const highlight = (index: number, reveal = false): void => {
+      options[activeIndex]?.setAttribute('aria-selected', 'false');
+      activeIndex = index;
+      const option = options[activeIndex];
+      if (!option) {
+        search.removeAttribute('aria-activedescendant');
+        return;
+      }
+      option.setAttribute('aria-selected', 'true');
+      search.setAttribute('aria-activedescendant', option.id);
+      if (reveal) revealPickerOption(results, option);
+    };
+
+    search.addEventListener('keydown', event => {
+      if (event.isComposing) return;
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        (options[activeIndex] ?? options[0])?.click();
+        return;
+      }
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      if (!options.length || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      highlight(Math.max(0, Math.min(activeIndex + delta, options.length - 1)), true);
+    });
+    const refresh = (resetScroll = false): void => {
+      const scroll = resetScroll ? 0 : results.scrollTop;
+      const step = resetScroll ? undefined : options[activeIndex]?.getAttribute('data-recued-recipe-outline-step');
+      if (search.value !== outlineQuery) search.value = outlineQuery;
+      renderOutlineResults(results, countLabel, closeRecipePicker);
+      for (const title of results.querySelectorAll<HTMLElement>('.recipe-editor-outline-group-title')) {
+        title.parentElement?.setAttribute('role', 'group');
+        title.parentElement?.setAttribute('aria-label', title.textContent ?? '');
+        title.setAttribute('aria-hidden', 'true');
+      }
+      options = Array.from(results.querySelectorAll<HTMLButtonElement>('[data-recued-recipe-outline-step]'));
+      for (const [index, option] of options.entries()) {
+        option.id = `${results.id}-${index}`;
+        option.tabIndex = -1;
+        option.setAttribute('role', 'option');
+        option.setAttribute('aria-selected', 'false');
+      }
+      const empty = results.querySelector('.recipe-editor-outline-empty');
+      emptyState.replaceChildren();
+      if (empty) emptyState.appendChild(empty);
+      emptyState.hidden = !empty;
+      results.hidden = options.length === 0;
+      search.setAttribute('aria-expanded', String(!results.hidden));
+      activeIndex = -1;
+      highlight(options.findIndex(option => option.getAttribute('data-recued-recipe-outline-step') === step));
+      results.scrollTop = scroll;
+    };
+    dialog.append(heading, searchRow, results, emptyState);
+    refresh();
+    showRecipePicker(dialog, search, 'find-step',
+      () => findStepBtn?.hidden === false ? findStepBtn : outlineFocusTarget(), refresh);
+  };
+
+  const openReferencePicker = (
+    key: string, label: string, references: () => ReferenceGroup[], chooseReference: (value: string) => void,
+  ): void => {
+    if (disposed || pickerDialog || !desktopLayout?.matches) return;
+    const groups = references();
+    const dialog = doc.createElement('dialog');
+    dialog.className = 'recipe-editor-picker-dialog';
+    dialog.setAttribute('aria-label', `Choose a reference for ${label}`);
+    const heading = doc.createElement('header');
+    appendText(doc, heading, 'h2', 'Choose a reference');
+    heading.appendChild(makeButton(doc, 'Cancel', 'secondary', 'sm', () => dismissRecipePicker(dialog)));
+
+    const results = doc.createElement('div');
+    results.className = 'recipe-editor-picker-results recipe-editor-reference-results';
+    const status = doc.createElement('p');
+    status.className = 'recipe-editor-hint';
+    status.setAttribute('role', 'status');
+    const paint = (value: string): void => {
+      const query = value.trim().toLowerCase();
+      const exactOptions: HTMLButtonElement[] = [];
+      const partialOptions: HTMLButtonElement[] = [];
+      const sections: HTMLElement[] = [];
+      for (const group of groups) {
+        const groupOptions: HTMLButtonElement[] = [];
+        for (const choice of group.choices) {
+          const name = choice.label.toLowerCase();
+          const token = choice.value.toLowerCase();
+          if (!name.includes(query) && !token.includes(query)) continue;
+          const option = makeButton(doc, choice.label, 'secondary', 'sm', () => {
+            if (pickerDialog?.element !== dialog || !dialog.open) return;
+            if (!renderedReferencePickers.has(key)) {
+              dismissRecipePicker(dialog);
+              return;
+            }
+            closeRecipePicker();
+            chooseReference(choice.value);
+          });
+          option.setAttribute('aria-selected', 'false');
+          if (query && (name === query || token === query)) {
+            option.classList.add('recipe-editor-reference-exact');
+            option.setAttribute('aria-label', `${choice.label}, ${group.label}`);
+            appendText(doc, option, 'span', group.label).className = 'recipe-editor-reference-source';
+            exactOptions.push(option);
+          } else {
+            groupOptions.push(option);
+          }
+        }
+        if (!groupOptions.length) continue;
+        const section = doc.createElement('div');
+        section.className = 'recipe-editor-reference-choices';
+        section.setAttribute('role', 'group');
+        section.setAttribute('aria-label', group.label);
+        appendText(doc, section, 'h3', group.label).setAttribute('aria-hidden', 'true');
+        section.append(...groupOptions);
+        sections.push(section);
+        partialOptions.push(...groupOptions);
+      }
+      results.replaceChildren(...exactOptions, ...sections);
+      const options = [...exactOptions, ...partialOptions];
+      navigation.setOptions(options, exactOptions.length === 1 ? exactOptions[0] : undefined);
+      const matches = options.length;
+      status.textContent = query ? (matches ? plural(matches, 'matching reference') : 'No matching references.') : '';
+    };
+
+    const search = makeTextInput(doc, '', 'reference_search', paint);
+    search.setAttribute('aria-label', 'Search references');
+    const navigation = attachPickerNavigation(search, results, 'Matching references');
+    const searchRow = doc.createElement('div');
+    searchRow.className = 'recipe-editor-picker-search';
+    searchRow.append(search, status);
+    dialog.append(heading, searchRow, results);
+    paint('');
+    showRecipePicker(dialog, search, 'reference', () => {
+      const controls = renderedReferencePickers.get(key);
+      return desktopLayout?.matches ? controls?.trigger : controls?.select;
+    });
+  };
+
+  const positionLabel = (index: number, id: string): string =>
+    index < 0 ? 'At end' : `After ${index + 1} · ${id}`;
+
+  const createStepPositionPicker = ({
+    edgeLabel, listLabel, searchLabel, searchKey, initialAfter, movingStep, onSelectionChange,
+  }: {
+    edgeLabel: string;
+    listLabel: string;
+    searchLabel: string;
+    searchKey: string;
+    initialAfter: string;
+    movingStep?: string;
+    onSelectionChange: (afterId: string | null) => void;
+  }) => {
+    const results = doc.createElement('div');
+    results.className = 'recipe-editor-picker-results recipe-editor-step-positions';
+    const status = doc.createElement('p');
+    status.className = 'recipe-editor-hint';
+    status.setAttribute('role', 'status');
+    const edge = { id: '', label: edgeLabel };
+    let selectedAfter: string | null = initialAfter;
+
+    const paint = (value: string): void => {
+      const query = value.trim().toLowerCase();
+      const matches: { id: string; label: string }[] = [];
+      for (const [index, step] of state.recipe.steps.entries()) {
+        if (step.id === movingStep || !stepSearchText(step).includes(query)) continue;
+        matches.push({ id: step.id, label: positionLabel(index, step.id) });
+      }
+      const exact = matches.findIndex(match => match.id.toLowerCase() === query);
+      if (exact > 0) matches.unshift(...matches.splice(exact, 1));
+
+      const choices = query ? [...matches, edge] : [edge, ...matches];
+      if (movingStep !== undefined && selectedAfter !== null && !choices.some(choice => choice.id === selectedAfter)) {
+        selectedAfter = null;
+        onSelectionChange(null);
+      }
+      const options = choices.map(({ id, label }, index) => {
+        const option = makeButton(doc, label, 'secondary', 'sm', () => {
+          search.focus({ preventScroll: true });
+          if (id && !state.recipe.steps.some(step => step.id === id)) {
+            paint(search.value);
+            return;
+          }
+          navigation.highlight(index);
+          selectedAfter = id;
+          results.querySelector('[aria-selected="true"]')?.setAttribute('aria-selected', 'false');
+          option.setAttribute('aria-selected', 'true');
+          onSelectionChange(id);
+        });
+        option.setAttribute('aria-selected', String(id === selectedAfter));
+        return option;
+      });
+      results.replaceChildren(...options);
+      // A search with no matches still offers the edge as an explicit choice.
+      navigation.setOptions(options, query && !matches.length ? undefined : options[0]);
+      status.textContent = query ? (matches.length ? plural(matches.length, 'matching step') : 'No matching steps.') : '';
+    };
+
+    const search = makeTextInput(doc, '', searchKey, paint);
+    search.type = 'search';
+    search.placeholder = 'Step ID or operation';
+    search.setAttribute('aria-label', searchLabel);
+    const navigation = attachPickerNavigation(search, results, listLabel);
+    paint('');
+    return { search, results, status, get selectedAfter() { return selectedAfter; } };
+  };
+
+  const openStepMoveDialog = (stepId: string): void => {
+    if (disposed || pickerDialog || !desktopLayout?.matches) return;
+    const steps = state.recipe.steps;
+    const index = steps.findIndex(step => step.id === stepId);
+    if (index < 0 || steps.length < 2) return;
+
+    const dialog = doc.createElement('dialog');
+    dialog.className = 'recipe-editor-picker-dialog';
+    dialog.setAttribute('aria-label', `Move step ${stepId}`);
+    const heading = doc.createElement('header');
+    appendText(doc, heading, 'h2', `Move step ${stepId}`);
+    const currentAfter = steps[index - 1]?.id ?? '';
+
+    const actions = doc.createElement('div');
+    actions.className = 'recipe-editor-step-position-actions';
+    const cancel = makeButton(doc, 'Cancel', 'secondary', 'sm', () => dismissRecipePicker(dialog));
+    const confirm = makeButton(doc, 'Move', 'primary', 'sm', () => {
+      const afterId = positionPicker.selectedAfter;
+      if (pickerDialog?.element !== dialog || !dialog.open || afterId === null) return;
+      const fresh = state.recipe.steps;
+      const from = fresh.findIndex(step => step.id === stepId);
+      // Measure the destination in the list with the moved step removed.
+      const after = afterId ? fresh.filter(step => step.id !== stepId).findIndex(step => step.id === afterId) : -1;
+      if (afterId && after < 0) {
+        dismissRecipePicker(dialog);
+        return;
+      }
+      const reordered = reorderSteps(fresh, from, after + 1);
+      if (reordered === fresh) {
+        dismissRecipePicker(dialog);
+        return;
+      }
+
+      closeRecipePicker();
+      mutateAndRerender({ ...state.recipe, steps: reordered });
+      const summary = renderedStepFocusTargets.get(stepId)?.summary;
+      if (summary?.isConnected) {
+        summary.focus({ preventScroll: true });
+        const toolbar = summary.closest('.recipe-editor-section--steps')
+          ?.querySelector<HTMLElement>(`:scope > [${RECIPE_STEPS_TOOLBAR_PINNED_ATTR}]`);
+        const clearance = toolbar ? toolbar.offsetHeight + RECIPE_STEPS_TOOLBAR_GAP : 0;
+        scrollBelowRecipeEditorTopbar(topbarEl, summary, 'start', clearance);
+      }
+    });
+    confirm.disabled = true;
+    const positionPicker = createStepPositionPicker({
+      edgeLabel: 'At start',
+      listLabel: 'Step destinations',
+      searchLabel: 'Find a destination',
+      searchKey: 'move_step_search',
+      initialAfter: currentAfter,
+      movingStep: stepId,
+      onSelectionChange: afterId => { confirm.disabled = afterId === null || afterId === currentAfter; },
+    });
+    const { search, status, results } = positionPicker;
+    const searchRow = doc.createElement('div');
+    searchRow.className = 'recipe-editor-picker-search';
+    searchRow.append(search, status);
+    actions.append(cancel, confirm);
+    heading.appendChild(actions);
+    dialog.append(heading, searchRow, results);
+
+    showRecipePicker(dialog, search, 'move', () => {
+      const targets = renderedStepFocusTargets.get(stepId);
+      return targets?.moveTo?.hidden === false ? targets.moveTo : targets?.summary;
+    });
+  };
+
+  const revealStepControl = (section: Element | null, anchor: HTMLElement, focusTarget = anchor): void => {
+    const view = doc.defaultView;
+    if (!section || !view || !anchor.scrollIntoView) return;
+
+    const pinnedToolbar = section.querySelector<HTMLElement>(`:scope > [${RECIPE_STEPS_TOOLBAR_PINNED_ATTR}]`);
+    const toolbar = pinnedToolbar?.contains(focusTarget) ? undefined : pinnedToolbar;
+    const scrollport = section.closest('[data-recued-webclient-content]') ?? doc.scrollingElement;
+    const viewport = scrollport?.getBoundingClientRect();
+    const visibleTop = () => Math.max(
+      viewport?.top ?? 0,
+      topbarEl?.getBoundingClientRect().bottom ?? 0,
+      toolbar?.getBoundingClientRect().bottom ?? 0,
+    );
+    const visibleBottom = Math.min(view.innerHeight, viewport?.bottom ?? view.innerHeight);
+    const bounds = focusTarget.getBoundingClientRect();
+    if (bounds.top >= visibleTop() && bounds.bottom <= visibleBottom) return;
+
+    const clearance = toolbar ? toolbar.offsetHeight + RECIPE_STEPS_TOOLBAR_GAP : 0;
+    scrollBelowRecipeEditorTopbar(topbarEl, anchor, 'start', clearance);
+    if (focusTarget === anchor || !scrollport) return;
+
+    // A wrapped summary can leave its focused control below a short viewport.
+    const focused = focusTarget.getBoundingClientRect();
+    const overflow = focused.bottom - visibleBottom;
+    if (overflow > 0) {
+      const roomAbove = Math.max(0, focused.top - visibleTop());
+      // Round up so WebKit's scroll rounding does not leave the control clipped.
+      scrollport.scrollTop += Math.min(roomAbove, Math.ceil(overflow) + 1);
     }
   };
 
@@ -3186,6 +4998,7 @@ export const bootstrapRecipeEditorRoute = (
     const card = doc.createElement('details');
     card.className = 'recipe-editor-step-card';
     card.setAttribute(RECIPE_EDITOR_ROW_ATTR, step.id);
+    card.setAttribute('data-recued-recipe-editor-step-list', listKey);
     card.setAttribute('data-step-kind', kind);
     card.setAttribute('aria-label', `Step ${step.id}`);
     // Open unless the user collapsed this card — the summary (kind + id +
@@ -3199,8 +5012,8 @@ export const bootstrapRecipeEditorRoute = (
       } else {
         state.collapsed.add(step.id);
       }
-      // Manual toggles don't rerender — keep the header toggle's label honest.
-      syncCollapseAllLabel();
+      // Manual toggles update both toolbar actions in place.
+      syncStepCollapseLabels();
     });
 
     const summary = doc.createElement('summary');
@@ -3217,6 +5030,8 @@ export const bootstrapRecipeEditorRoute = (
     const idInput = doc.createElement('input');
     idInput.type = 'text';
     idInput.value = step.id;
+    // Provide an intrinsic width on browsers without field-sizing.
+    idInput.size = Math.max(1, step.id.length);
     idInput.setAttribute('data-recued-recipe-deferred-value', step.id);
     idInput.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'step_id');
     idInput.setAttribute('aria-label', `Step id (${step.id})`);
@@ -3246,6 +5061,7 @@ export const bootstrapRecipeEditorRoute = (
           state.openConditions.add(`${proposed}:${field}`);
         }
       }
+      if (sampleResultReturn?.stepId === step.id) sampleResultReturn.stepId = proposed;
       pendingRenamedStepFocus = { stepId: proposed, target: renameFocusTarget };
       mutateAndRerender(renameStepIdInRecipe(state.recipe, step.id, proposed));
     };
@@ -3256,12 +5072,18 @@ export const bootstrapRecipeEditorRoute = (
     });
     idInput.addEventListener('change', commitRename);
     idWrap.appendChild(idInput);
-    summary.appendChild(idWrap);
+    if (sampleResultReturn?.stepId === step.id) {
+      attachSampleResultReturn(idInput);
+    }
 
     const disc = doc.createElement('span');
     disc.className = 'recipe-editor-step-disc';
     disc.textContent = getStepDiscriminator(step);
-    summary.appendChild(disc);
+    const identity = doc.createElement('div');
+    identity.className = 'recipe-editor-step-identity';
+    identity.appendChild(idWrap);
+    identity.appendChild(disc);
+    summary.appendChild(identity);
 
     // Reorder — step order IS execution order, so every card can move. The
     // handler re-reads the CURRENT list at click time: focused field edits
@@ -3349,6 +5171,16 @@ export const bootstrapRecipeEditorRoute = (
     actions.setAttribute('aria-label', `Step ${step.id} actions`);
     actions.appendChild(moveUp);
     actions.appendChild(moveDown);
+    let moveToButton: HTMLButtonElement | undefined;
+    if (listKey === 'steps' && listLength > 1) {
+      moveToButton = makeButton(doc, 'Move…', 'secondary', 'xs', () => openStepMoveDialog(step.id));
+      moveToButton.setAttribute(RECIPE_EDITOR_MOVE_TO_ATTR, '');
+      moveToButton.setAttribute('aria-label', `Move to position for step ${step.id}`);
+      moveToButton.setAttribute('aria-haspopup', 'dialog');
+      moveToButton.setAttribute('title', 'Move to…');
+      moveToButton.hidden = desktopLayout?.matches !== true;
+      actions.appendChild(moveToButton);
+    }
     const duplicate = makeButton(doc, 'Duplicate', 'secondary', 'xs', () => {
       const id = generateStepId(allStepIds(state.recipe), `${step.id}_copy`);
       const renamed = renameStepIdInRecipe(state.recipe, step.id, id);
@@ -3362,7 +5194,7 @@ export const bootstrapRecipeEditorRoute = (
       }
       pendingAddedStepFocusId = id;
       mutateAndRerender({ ...state.recipe, [listKey]: list } as RecipeDefinition);
-      revealStep(id);
+      revealStep(id, listKey === 'steps');
     });
     duplicate.setAttribute('aria-label', `Duplicate step ${step.id}`);
     duplicate.setAttribute('data-recued-recipe-duplicate', step.id);
@@ -3375,6 +5207,7 @@ export const bootstrapRecipeEditorRoute = (
       idInput,
       moveUp,
       moveDown,
+      moveTo: moveToButton,
       remove,
     });
 
@@ -3386,10 +5219,11 @@ export const bootstrapRecipeEditorRoute = (
     const grid = doc.createElement('div');
     grid.className = 'recipe-editor-field-grid';
 
+    let operation: ReturnType<typeof renderOpBody> | undefined;
     if (kind === 'transform') renderTransformBody(step, listKey, grid);
     else if (kind === 'ingredient') renderIngredientBody(step, listKey, grid);
     else if (kind === 'guard') renderGuardBody(step, listKey, grid);
-    else renderOpBody(step, listKey, grid);
+    else operation = renderOpBody(step, listKey, grid);
 
     body.appendChild(grid);
 
@@ -3438,9 +5272,27 @@ export const bootstrapRecipeEditorRoute = (
         condControls.appendChild(reveal);
       }
     }
-    body.appendChild(condControls);
-    if (builtAny) body.appendChild(condGrid);
+    if (operation) {
+      const conditions = doc.createElement('div');
+      conditions.className = 'recipe-editor-op-conditions';
+      condControls.className += ' span-full';
+      conditions.appendChild(condControls);
+      if (builtAny) {
+        condGrid.className += ' span-full';
+        conditions.appendChild(condGrid);
+      }
+      grid.appendChild(conditions);
+      renderedOpConditions.set(grid, { ...operation, conditions, controls: condControls });
+      opConditionsResize?.observe(grid);
+    } else {
+      body.appendChild(condControls);
+      if (builtAny) body.appendChild(condGrid);
+    }
 
+    const back = stepComparisonReturn;
+    if (back?.change.step_id === step.id && workingStepLists[back.change.phase] === listKey && back.button.parentElement) {
+      body.prepend(back.button);
+    }
     card.appendChild(body);
     return card;
   };
@@ -3448,12 +5300,9 @@ export const bootstrapRecipeEditorRoute = (
   // ────────────────────────────────────────────────────────────
   // A steps section (Prefetch or Steps)
   // ────────────────────────────────────────────────────────────
-  /** Collapse-all / Expand-all — one toggle over every card (prefetch +
-   *  steps). Collapsed cards read as a step list (kind + id + discriminator),
-   *  the overview + reorder view. Both the branch and the label re-derive from
-   *  CURRENT state (manual summary toggles update state.collapsed without a
-   *  rerender, so anything captured at render time goes stale). */
+  /** Bulk and individual toggles share the collapsed step state. */
   let collapseAllBtn: HTMLButtonElement | undefined;
+  let collapsePrefetchBtn: HTMLButtonElement | undefined;
   let pendingStepActionFocus: {
     stepId: string;
     action: 'move-up' | 'move-down';
@@ -3474,11 +5323,14 @@ export const bootstrapRecipeEditorRoute = (
     argName: string | null;
   } | null = null;
   let addStepBtn: HTMLButtonElement | undefined;
+  let addStepShortcut: HTMLButtonElement | undefined;
+  let addStepPositionTrigger: HTMLButtonElement | undefined;
   let renderedStepFocusTargets = new Map<string, {
     summary: HTMLElement;
     idInput: HTMLInputElement;
     moveUp: HTMLButtonElement;
     moveDown: HTMLButtonElement;
+    moveTo?: HTMLButtonElement;
     remove: HTMLButtonElement;
   }>();
   let renderedConditionFocusTargets = new Map<string, {
@@ -3487,18 +5339,88 @@ export const bootstrapRecipeEditorRoute = (
   }>();
   let renderedOpArgFocusTargets = new Map<string, HTMLElement>();
   let renderedOpArgDraftTargets = new Map<string, HTMLInputElement>();
+  const renderedOpArgForms: Array<{
+    header: HTMLElement;
+    afterArguments: HTMLElement;
+    form: HTMLElement;
+    input: HTMLInputElement;
+  }> = [];
+  const renderedOpConditions = new Map<Element, {
+    argumentsGroup: HTMLElement;
+    conditions: HTMLElement;
+    controls: HTMLElement;
+    hasConnection: boolean;
+  }>();
+  const placeOpConditions = (grid: Element, width: number): void => {
+    const layout = renderedOpConditions.get(grid);
+    if (!layout) return;
+    const { argumentsGroup, conditions, controls, hasConnection } = layout;
+    const beforeArgs = desktopLayout?.matches === true && width >= RECIPE_EDITOR_OP_CONDITIONS_MIN_WIDTH;
+    if ((conditions.nextElementSibling === argumentsGroup) === beforeArgs) return;
+
+    const focused = doc.activeElement as HTMLElement | null;
+    // Move the sibling of a focused group so a deferred edit keeps its focus.
+    if (focused && conditions.contains(focused)) {
+      if (beforeArgs) conditions.after(argumentsGroup);
+      else conditions.before(argumentsGroup);
+    } else if (beforeArgs) argumentsGroup.before(conditions);
+    else argumentsGroup.after(conditions);
+    controls.classList.toggle('span-full', !beforeArgs || hasConnection);
+    if (focused && (conditions.contains(focused) || argumentsGroup.contains(focused))) {
+      scrollBelowRecipeEditorTopbar(topbarEl, focused, 'nearest');
+      stepsToolbarLayout?.revealFocused();
+    }
+  };
+  const syncOpConditions = (): void => {
+    const widths = Array.from(renderedOpConditions.keys(), grid =>
+      [grid, desktopLayout?.matches ? grid.getBoundingClientRect().width : 0] as const);
+    for (const [grid, width] of widths) placeOpConditions(grid, width);
+  };
+  let opConditionsFrame: number | undefined;
+  const opConditionsResize = desktopLayout && typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => {
+      // Reordering the groups can change the grid height.
+      opConditionsFrame ??= doc.defaultView?.requestAnimationFrame(() => {
+        opConditionsFrame = undefined;
+        syncOpConditions();
+      });
+    })
+    : undefined;
+  const stopOpConditionsLayout = (): void => {
+    opConditionsResize?.disconnect();
+    if (opConditionsFrame !== undefined) {
+      doc.defaultView?.cancelAnimationFrame(opConditionsFrame);
+      opConditionsFrame = undefined;
+    }
+    renderedOpConditions.clear();
+  };
   let pendingTriggerFocus: { index: number | null } | null = null;
   let renderedTriggerFocusTargets = new Map<number, HTMLElement>();
-  let triggerAddKindSelect: HTMLSelectElement | undefined;
+  let triggerAddFocusTarget: HTMLElement | undefined;
+  let placeTriggerAddForm: (() => void) | undefined;
+  const triggerAddResize = desktopLayout && typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => placeTriggerAddForm?.())
+    : undefined;
 
-  const everyCardCollapsed = (): boolean => {
-    const ids = allStepIds(state.recipe);
-    return ids.length > 0 && ids.every((id) => state.collapsed.has(id));
+  const focusTriggerControl = (target: HTMLElement): void => {
+    target.focus({ preventScroll: true });
+    if (desktopLayout?.matches === true) scrollBelowRecipeEditorTopbar(topbarEl, target, 'nearest');
+    else target.scrollIntoView?.({ block: 'nearest' });
   };
 
-  const syncCollapseAllLabel = (): void => {
+  const prefetchStepIds = (): string[] =>
+    (state.recipe.prefetch_steps ?? []).map((step) => step.id);
+  const everyCardCollapsed = (ids: readonly string[]): boolean =>
+    ids.length > 0 && ids.every((id) => state.collapsed.has(id));
+
+  const syncStepCollapseLabels = (): void => {
     if (collapseAllBtn !== undefined) {
-      collapseAllBtn.textContent = everyCardCollapsed() ? 'Expand all' : 'Collapse all';
+      collapseAllBtn.textContent = everyCardCollapsed(allStepIds(state.recipe))
+        ? 'Expand all' : 'Collapse all';
+    }
+    if (collapsePrefetchBtn !== undefined) {
+      collapsePrefetchBtn.textContent = everyCardCollapsed(prefetchStepIds())
+        ? 'Expand prefetch' : 'Collapse prefetch';
     }
   };
 
@@ -3508,16 +5430,59 @@ export const bootstrapRecipeEditorRoute = (
       return undefined;
     }
     const toggle = makeButton(doc, '', 'secondary', 'xs', () => {
-      if (everyCardCollapsed()) {
+      const toolbarSelector = `[${RECIPE_STEPS_TOOLBAR_PINNED_ATTR}]`;
+      const toolbar = toggle.closest?.<HTMLElement>(toolbarSelector);
+      let anchorId: string | null = null;
+      if (toolbar && doc.defaultView) {
+        const scrollport = toolbar.closest('[data-recued-webclient-content]') ?? doc.scrollingElement;
+        const viewportBottom = Math.min(doc.defaultView.innerHeight, scrollport?.getBoundingClientRect().bottom ?? Infinity);
+        const readingTop = Math.max(toolbar.getBoundingClientRect().bottom, topbarEl?.getBoundingClientRect().bottom ?? 0) + 4;
+        if (readingTop < viewportBottom) {
+          const cards = toolbar.parentElement?.querySelectorAll<HTMLElement>(`:scope > [${RECIPE_EDITOR_ROW_ATTR}]`);
+          const visibleCard = Array.from(cards ?? []).find(card => {
+            const bounds = card.getBoundingClientRect();
+            return bounds.bottom > readingTop && bounds.top < viewportBottom;
+          });
+          anchorId = visibleCard?.getAttribute(RECIPE_EDITOR_ROW_ATTR) ?? null;
+        }
+      }
+      const ids = allStepIds(state.recipe);
+      if (everyCardCollapsed(ids)) {
         state.collapsed.clear();
       } else {
-        for (const id of allStepIds(state.recipe)) state.collapsed.add(id);
+        for (const id of ids) state.collapsed.add(id);
       }
       rerender();
+
+      // The cards changed height, so restore the visible step by identity.
+      if (anchorId === null) return;
+      const summary = renderedStepFocusTargets.get(anchorId)?.summary;
+      if (summary) {
+        const nextToolbar = collapseAllBtn?.closest<HTMLElement>(toolbarSelector);
+        const clearance = nextToolbar ? nextToolbar.offsetHeight + RECIPE_STEPS_TOOLBAR_GAP : 0;
+        scrollBelowRecipeEditorTopbar(topbarEl, summary, 'start', clearance);
+      }
     });
     toggle.setAttribute(RECIPE_EDITOR_COLLAPSE_ALL_ATTR, '');
     collapseAllBtn = toggle;
-    syncCollapseAllLabel();
+    return toggle;
+  };
+
+  const buildCollapsePrefetchControl = (section: HTMLElement): HTMLButtonElement | undefined => {
+    if ((state.recipe.prefetch_steps?.length ?? 0) < 2) return undefined;
+    const toggle = makeButton(doc, '', 'secondary', 'xs', () => {
+      const ids = prefetchStepIds();
+      const expand = everyCardCollapsed(ids);
+      for (const id of ids) {
+        if (expand) state.collapsed.delete(id);
+        else state.collapsed.add(id);
+      }
+      // Keep the heading and focus anchored while the cards change height.
+      const cards = section.querySelectorAll<HTMLDetailsElement>(`:scope > [${RECIPE_EDITOR_ROW_ATTR}]`);
+      for (const card of cards) card.open = expand;
+      syncStepCollapseLabels();
+    });
+    toggle.hidden = desktopLayout?.matches !== true;
     return toggle;
   };
 
@@ -3526,10 +5491,15 @@ export const bootstrapRecipeEditorRoute = (
     title: string,
     listKey: 'trigger_steps' | 'prefetch_steps' | 'steps',
     controls: ReadonlyArray<HTMLElement | undefined>,
-  ): void => {
+  ): { section: HTMLElement; toolbar: HTMLElement } => {
     const list = state.recipe[listKey] ?? [];
     const section = doc.createElement('section');
     section.className = 'recipe-editor-section';
+    if (listKey === 'steps') {
+      section.className += ' recipe-editor-section--steps';
+    } else if (listKey === 'trigger_steps') {
+      section.className += ' recipe-editor-section--trigger-steps';
+    }
 
     const header = doc.createElement('div');
     header.className = 'recipe-editor-section-header';
@@ -3563,15 +5533,21 @@ export const bootstrapRecipeEditorRoute = (
     }
 
     host2.appendChild(section);
+    return { section, toolbar: header };
   };
 
   // ────────────────────────────────────────────────────────────
   // Add-step control (transform / ingredient / guard / op)
   // ────────────────────────────────────────────────────────────
-  /** Scroll a (freshly added) step card into view — the list can be long and
-   *  the new card lands at the bottom. No-op outside a real browser DOM
-   *  (same optional-call guard as revealIssues). */
-  const revealStep = (id: string): void => {
+  const revealStep = (id: string, insertedInSteps = false): void => {
+    // A tall card can scroll its focused ID under the sticky header on short desktops.
+    const summary = insertedInSteps && shortDesktopLayout?.matches
+      ? renderedStepFocusTargets.get(id)?.summary
+      : undefined;
+    if (summary?.scrollIntoView) {
+      scrollBelowRecipeEditorTopbar(topbarEl, summary, 'start');
+      return;
+    }
     const card = host.querySelector?.(`[${RECIPE_EDITOR_ROW_ATTR}="${id}"]`) as
       | { scrollIntoView?: (opts?: unknown) => void }
       | null
@@ -3579,18 +5555,117 @@ export const bootstrapRecipeEditorRoute = (
     card?.scrollIntoView?.({ block: 'nearest' });
   };
 
-  const buildAddStepControl = (listKey: 'trigger_steps' | 'prefetch_steps' | 'steps' = 'steps'): HTMLElement => {
+  type AddStepDraft = {
+    kind: AddStepKind;
+    name: string;
+    // An empty ID is an explicit choice of At end.
+    afterStepId?: string;
+  };
+  const createAddStepDraft = (): AddStepDraft => ({ kind: 'transform', name: DEFAULT_ADD_TRANSFORM });
+  let stepsAddDraft = createAddStepDraft();
+
+  const visibleFocusedStep = (): { card: HTMLElement; top: number } | undefined => {
+    const card = lastFocusedStepCard;
+    const view = doc.defaultView;
+    if (!card?.isConnected || !view) return undefined;
+
+    const scrollport = card.closest('[data-recued-webclient-content]') ?? doc.scrollingElement;
+    const viewport = scrollport?.getBoundingClientRect();
+    const toolbar = card.parentElement?.querySelector<HTMLElement>(`:scope > [${RECIPE_STEPS_TOOLBAR_PINNED_ATTR}]`);
+    const top = Math.max(
+      viewport?.top ?? 0,
+      topbarEl?.getBoundingClientRect().bottom ?? 0,
+      toolbar?.getBoundingClientRect().bottom ?? 0,
+    );
+    const bottom = Math.min(view.innerHeight, viewport?.bottom ?? view.innerHeight);
+    const bounds = card.getBoundingClientRect();
+    if (top >= bottom || bounds.bottom <= top || bounds.top >= bottom) return undefined;
+    return { card, top };
+  };
+
+  const visibleStepForAdd = (): string | undefined =>
+    visibleFocusedStep()?.card.getAttribute(RECIPE_EDITOR_ROW_ATTR) ?? undefined;
+
+  const openAddStepPositionDialog = (
+    draft: AddStepDraft,
+    trigger: HTMLButtonElement,
+    updatePosition: () => void,
+    formDialog?: HTMLDialogElement,
+  ): void => {
+    if (disposed || !desktopLayout?.matches || !state.recipe.steps.length) return;
+    if (formDialog ? pickerDialog?.element !== formDialog || !formDialog.open : pickerDialog !== undefined) return;
+    const dialog = formDialog ?? doc.createElement('dialog');
+    if (!formDialog) dialog.className = 'recipe-editor-picker-dialog';
+    const form = formDialog ? Array.from(formDialog.childNodes) : [];
+    const finish = (): void => {
+      if (!formDialog) {
+        dismissRecipePicker(dialog);
+        return;
+      }
+      dialog.removeEventListener('cancel', backToForm);
+      dialog.replaceChildren(...form);
+      dialog.setAttribute('aria-label', 'Add step');
+      trigger.focus({ preventScroll: true });
+    };
+    const backToForm = (event: Event): void => {
+      event.preventDefault();
+      finish();
+    };
+    dialog.setAttribute('aria-label', 'Choose step position');
+    const heading = doc.createElement('header');
+    appendText(doc, heading, 'h2', 'Choose step position');
+    heading.appendChild(makeButton(doc, formDialog ? 'Back' : 'Cancel', 'secondary', 'sm', finish));
+
+    const { search, status, results } = createStepPositionPicker({
+      edgeLabel: 'At end',
+      listLabel: 'Positions',
+      searchLabel: 'Find a position',
+      searchKey: 'add_position_search',
+      initialAfter: draft.afterStepId ?? '',
+      onSelectionChange: afterId => {
+        if (afterId === null || pickerDialog?.element !== dialog || !dialog.open) return;
+        draft.afterStepId = afterId;
+        updatePosition();
+        finish();
+      },
+    });
+    dialog.replaceChildren(heading, search, status, results);
+    if (formDialog) {
+      search.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || event.isComposing) return;
+        event.stopPropagation();
+        backToForm(event);
+      });
+      dialog.addEventListener('cancel', backToForm);
+      search.focus({ preventScroll: true });
+    } else {
+      showRecipePicker(dialog, search, 'add-position', () => addStepPositionTrigger ?? addStepBtn);
+    }
+  };
+
+  const buildAddStepControl = (
+    listKey: 'trigger_steps' | 'prefetch_steps' | 'steps' = 'steps',
+    dialog?: HTMLDialogElement,
+  ): { element: HTMLElement; kind: HTMLSelectElement } => {
     const wrap = doc.createElement('div');
     wrap.className = 'recipe-editor-add recipe-editor-add--step';
 
-    const copy = doc.createElement('div');
-    copy.className = 'recipe-editor-add-copy';
-    appendText(doc, copy, 'strong', 'Add a step');
-    appendText(doc, copy, 'span', 'Steps run in order, from top to bottom.');
-    wrap.appendChild(copy);
+    if (!dialog) {
+      const copy = doc.createElement('div');
+      copy.className = 'recipe-editor-add-copy';
+      appendText(doc, copy, 'strong', 'Add a step');
+      appendText(doc, copy, 'span', 'Steps run in order, from top to bottom.');
+      wrap.appendChild(copy);
+    }
 
-    // Local picker state lives on the control until Add fires.
-    const draft = { kind: 'transform' as AddStepKind, name: '' };
+    // A canceled dialog leaves the toolbar's draft available for later use.
+    const toolbarDraft = listKey === 'steps' ? stepsAddDraft : createAddStepDraft();
+    if (toolbarDraft.afterStepId && !state.recipe.steps.some(step => step.id === toolbarDraft.afterStepId)) {
+      toolbarDraft.afterStepId = undefined;
+    }
+    const draft = dialog
+      ? { ...toolbarDraft, afterStepId: toolbarDraft.afterStepId ?? visibleStepForAdd() }
+      : toolbarDraft;
 
     const kindField = doc.createElement('div');
     kindField.className = 'recipe-editor-field';
@@ -3599,10 +5674,11 @@ export const bootstrapRecipeEditorRoute = (
     kindField.appendChild(kindLabel);
     const kindSelect = makeSelect(doc, draft.kind, ADD_STEP_KINDS, 'add_kind', (next) => {
       draft.kind = next as AddStepKind;
+      draft.name = draft.kind === 'transform' ? DEFAULT_ADD_TRANSFORM : '';
       // Transform offers a known-name picker; the others a free text input.
       rebuildNameControl();
     });
-    kindSelect.setAttribute(listKey === 'steps' ? RECIPE_EDITOR_ADD_KIND_ATTR : 'data-recued-recipe-trigger-add-kind', '');
+    if (!dialog) kindSelect.setAttribute(listKey === 'steps' ? RECIPE_EDITOR_ADD_KIND_ATTR : 'data-recued-recipe-trigger-add-kind', '');
     kindSelect.setAttribute('aria-label', 'Step kind');
     kindField.appendChild(kindSelect);
     wrap.appendChild(kindField);
@@ -3619,26 +5695,18 @@ export const bootstrapRecipeEditorRoute = (
       while (nameField.children.length > 1) {
         nameField.removeChild(nameField.children[nameField.children.length - 1]!);
       }
-      // Default to a representative transform, not the alphabetical first
-      // ('all' reads like an accident); fall back if the schema set changes.
-      draft.name =
-        draft.kind === 'transform'
-          ? TRANSFORM_NAMES.includes('filter')
-            ? 'filter'
-            : (TRANSFORM_NAMES[0] ?? '')
-          : '';
       if (draft.kind === 'transform') {
         const sel = makeSelect(doc, draft.name, TRANSFORM_NAMES, 'add_name', (next) => {
           draft.name = next;
         });
-        sel.setAttribute(listKey === 'steps' ? RECIPE_EDITOR_ADD_NAME_ATTR : 'data-recued-recipe-trigger-add-name', '');
+        if (!dialog) sel.setAttribute(listKey === 'steps' ? RECIPE_EDITOR_ADD_NAME_ATTR : 'data-recued-recipe-trigger-add-name', '');
         sel.setAttribute('aria-label', 'Step name');
         nameField.appendChild(sel);
       } else {
         const inp = makeTextInput(doc, draft.name, 'add_name', (next) => {
           draft.name = next;
         });
-        inp.setAttribute(listKey === 'steps' ? RECIPE_EDITOR_ADD_NAME_ATTR : 'data-recued-recipe-trigger-add-name', '');
+        if (!dialog) inp.setAttribute(listKey === 'steps' ? RECIPE_EDITOR_ADD_NAME_ATTR : 'data-recued-recipe-trigger-add-name', '');
         inp.setAttribute('aria-label', 'Step name');
         const placeholder =
           draft.kind === 'ingredient'
@@ -3652,36 +5720,81 @@ export const bootstrapRecipeEditorRoute = (
     };
     rebuildNameControl();
 
-    const add = makeButton(doc, 'Add step', 'secondary', 'sm', () => {
-      const kind = draft.kind;
-      if (kind === 'op') {
-        const opName = draft.name.trim();
-        // Seed the step id from the op's last segment (`deal.search` → `search`).
-        const base = opName.split('.').pop() || 'op';
-        const id = generateStepId(allStepIds(state.recipe), base);
-        pendingAddedStepFocusId = id;
-        mutateAndRerender({
-          ...state.recipe,
-          [listKey]: [...(state.recipe[listKey] ?? []), createBlankOpStep(opName, id)],
+    if (listKey === 'steps') {
+      if (!dialog) addStepPositionTrigger = undefined;
+      if (state.recipe.steps.length > 0) {
+        const field = doc.createElement('div');
+        field.className = 'recipe-editor-field recipe-editor-add-position';
+        field.hidden = desktopLayout?.matches !== true;
+        appendText(doc, field, 'label', 'Position');
+        const trigger = makeButton(doc, '', 'secondary', 'sm', () => {
+          openAddStepPositionDialog(draft, trigger, updatePosition, dialog);
         });
-        revealStep(id);
-        return;
+        trigger.className += ' recipe-editor-add-position-trigger';
+        trigger.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'add_position');
+        trigger.setAttribute('aria-haspopup', 'dialog');
+        if (!dialog) addStepPositionTrigger = trigger;
+        const caption = appendText(doc, trigger, 'span', '');
+        const updatePosition = (): void => {
+          const afterStepId = draft.afterStepId ?? '';
+          const index = state.recipe.steps.findIndex(step => step.id === afterStepId);
+          const label = positionLabel(index, afterStepId);
+          caption.textContent = label;
+          trigger.setAttribute('aria-label', `Step position, ${label}`);
+          trigger.title = label;
+        };
+        updatePosition();
+        field.appendChild(trigger);
+        wrap.appendChild(field);
       }
-      const base = kind === 'transform' ? draft.name || 'transform' : kind;
+    }
+
+    const add = makeButton(doc, 'Add step', dialog ? 'primary' : 'secondary', 'sm', () => {
+      if (dialog && (pickerDialog?.element !== dialog || !dialog.open)) return;
+      const list = [...(state.recipe[listKey] ?? [])];
+      const afterStepId = desktopLayout?.matches ? draft.afterStepId : '';
+      const afterIndex = afterStepId ? list.findIndex(step => step.id === afterStepId) : list.length - 1;
+      if (afterStepId && afterIndex < 0) return;
+
+      const kind = draft.kind;
+      const name = kind === 'op' ? draft.name.trim() : draft.name;
+      let base: string = kind;
+      if (kind === 'op') {
+        // Seed the step id from the op's last segment (`deal.search` → `search`).
+        base = name.split('.').pop() || kind;
+      } else if (kind === 'transform') {
+        base = name || kind;
+      }
       const id = generateStepId(allStepIds(state.recipe), base);
-      const step = createBlankStep(kind, draft.name, id);
+      const step = kind === 'op' ? createBlankOpStep(name, id) : createBlankStep(kind, name, id);
+      list.splice(afterIndex + 1, 0, step);
       pendingAddedStepFocusId = id;
-      mutateAndRerender({
-        ...state.recipe,
-        [listKey]: [...(state.recipe[listKey] ?? []), step],
-      });
-      revealStep(id);
+      if (dialog) closeRecipePicker();
+      if (listKey === 'steps') stepsAddDraft = createAddStepDraft();
+      mutateAndRerender({ ...state.recipe, [listKey]: list });
+      revealStep(id, listKey === 'steps');
     });
-    add.setAttribute(listKey === 'steps' ? RECIPE_EDITOR_ADD_ATTR : 'data-recued-recipe-trigger-add', '');
-    if (listKey === 'steps') addStepBtn = add;
+    if (!dialog) {
+      add.setAttribute(listKey === 'steps' ? RECIPE_EDITOR_ADD_ATTR : 'data-recued-recipe-trigger-add', '');
+      if (listKey === 'steps') addStepBtn = add;
+    }
     wrap.appendChild(add);
 
-    return wrap;
+    return { element: wrap, kind: kindSelect };
+  };
+
+  const openAddStepDialog = (): void => {
+    if (disposed || pickerDialog || !desktopLayout?.matches || addStepShortcut?.hidden !== false) return;
+    const dialog = doc.createElement('dialog');
+    dialog.className = 'recipe-editor-picker-dialog recipe-editor-add-step-dialog';
+    dialog.setAttribute('aria-label', 'Add step');
+    const heading = doc.createElement('header');
+    appendText(doc, heading, 'h2', 'Add step');
+    heading.appendChild(makeButton(doc, 'Cancel', 'secondary', 'sm', () => dismissRecipePicker(dialog)));
+    const form = buildAddStepControl('steps', dialog);
+    dialog.append(heading, form.element);
+    showRecipeDialog(dialog, form.kind, 'add-step',
+      () => addStepShortcut?.hidden === false ? addStepShortcut : addStepBtn);
   };
 
   // ────────────────────────────────────────────────────────────
@@ -4034,6 +6147,8 @@ export const bootstrapRecipeEditorRoute = (
     // per-delivery approval (two-sided enrollment IS the standing approval),
     // so the list must be visible before the owner arms.
     const door = webhookStatus?.door;
+    const review = door && requirements.length > 0 ? doc.createElement('div') : undefined;
+    const bindings = review ? doc.createElement('div') : section;
     if (door) {
       const block = doc.createElement('div');
       block.className = 'recipe-editor-webhook-door';
@@ -4183,7 +6298,7 @@ export const bootstrapRecipeEditorRoute = (
           block.appendChild(diff);
         }
       }
-      section.appendChild(block);
+      (review ?? section).appendChild(block);
     }
 
     for (const requirement of requirements) {
@@ -4254,7 +6369,13 @@ export const bootstrapRecipeEditorRoute = (
       });
       field.appendChild(select);
       row.appendChild(field);
-      section.appendChild(row);
+      bindings.appendChild(row);
+    }
+    if (review) {
+      review.className = 'recipe-editor-webhook-review';
+      bindings.className = 'recipe-editor-webhook-bindings';
+      review.appendChild(bindings);
+      section.appendChild(review);
     }
 
     const actions = doc.createElement('div');
@@ -4412,6 +6533,15 @@ export const bootstrapRecipeEditorRoute = (
       else delete next.where;
       return next;
     };
+    // D-315 §5.1 — a recipe can narrow the facts to the template its setting
+    // holds on the owner's server.
+    const settings = mailTemplateVariableNames(state.recipe);
+    const hasTemplateSelector = settings.length > 0 || current.template_variable !== undefined;
+    const sourceFields = hasTemplateSelector ? doc.createElement('div') : fields;
+    if (hasTemplateSelector) {
+      sourceFields.className = 'recipe-editor-fact-source';
+      fields.appendChild(sourceFields);
+    }
     const type = mailFactTriggerType(current) ?? null;
     const kindSelect = makeLabelledSelect(
       doc,
@@ -4427,11 +6557,8 @@ export const bootstrapRecipeEditorRoute = (
       },
     );
     kindSelect.setAttribute(RECIPE_EDITOR_TRIGGER_FACT_ATTR, part('type'));
-    addField(doc, fields, 'Kind of email', kindSelect);
-    // D-315 §5.1 — only the facts the recipe's own template reads: the one its
-    // setting holds on the owner's server.
-    const settings = mailTemplateVariableNames(state.recipe);
-    if (settings.length > 0 || current.template_variable !== undefined) {
+    addField(doc, sourceFields, 'Kind of email', kindSelect);
+    if (hasTemplateSelector) {
       const readBy = makeLabelledSelect(
         doc,
         current.template_variable ?? '',
@@ -4454,7 +6581,7 @@ export const bootstrapRecipeEditorRoute = (
         },
       );
       readBy.setAttribute(RECIPE_EDITOR_TRIGGER_FACT_ATTR, part('template'));
-      addField(doc, fields, 'Read by', readBy);
+      addField(doc, sourceFields, 'Read by', readBy);
     }
     const vocabulary = RunModal.mailFactVocabulary(ownedMailFactKinds, type);
     const labelOf = (name: string): string => {
@@ -4574,7 +6701,7 @@ export const bootstrapRecipeEditorRoute = (
     if (Object.keys(others).length > 0) addReadonlyField(doc, fields, 'Other filters', JSON.stringify(others));
 
     const hint = doc.createElement('span');
-    hint.className = 'recipe-editor-hint';
+    hint.className = 'recipe-editor-hint recipe-editor-fact-guidance';
     const typeSpec = type === null ? undefined : RunModal.mailFactTypeOf(type, ownedMailFactKinds);
     hint.textContent = (type === null
       ? 'Starts when a fact read from mail is new or changes, whatever kind of email it came from, if it has what this watches'
@@ -4595,7 +6722,7 @@ export const bootstrapRecipeEditorRoute = (
     return kindSelect;
   };
 
-  const renderTriggersSection = (host2: HTMLElement): void => {
+  const renderTriggersSection = (host2: HTMLElement, showsMailTemplates: boolean): void => {
     const triggers = state.recipe.event_triggers ?? [];
     const section = doc.createElement('section');
     section.className = 'recipe-editor-section';
@@ -4710,6 +6837,7 @@ export const bootstrapRecipeEditorRoute = (
         triggerFocusTarget = input;
         addField(doc, fields, 'Event name pattern', input, true);
         if (trigger.filter !== undefined) {
+          row.className += ' recipe-editor-trigger-row--filtered-event';
           addReadonlyField(doc, fields, 'Only when', JSON.stringify(trigger.filter));
         }
       } else {
@@ -4813,6 +6941,8 @@ export const bootstrapRecipeEditorRoute = (
     };
     const addWrap = doc.createElement('div');
     addWrap.className = 'recipe-editor-add recipe-editor-add--compact';
+    addWrap.id = RECIPE_EDITOR_TRIGGER_ADD_FORM_ID;
+    let desktop = false;
 
     const kindField = doc.createElement('div');
     kindField.className = 'recipe-editor-field';
@@ -4830,7 +6960,7 @@ export const bootstrapRecipeEditorRoute = (
     );
     kindSelect.setAttribute(RECIPE_EDITOR_TRIGGER_ADD_KIND_ATTR, '');
     kindSelect.setAttribute('aria-label', 'Trigger type');
-    triggerAddKindSelect = kindSelect;
+    triggerAddFocusTarget = kindSelect;
     kindField.appendChild(kindSelect);
     addWrap.appendChild(kindField);
 
@@ -4838,6 +6968,18 @@ export const bootstrapRecipeEditorRoute = (
     eventField.className = 'recipe-editor-field';
     const eventLabel = appendText(doc, eventField, 'label', 'Event pattern');
     addWrap.appendChild(eventField);
+
+    const patternHint = doc.createElement('span');
+    patternHint.className = 'recipe-editor-hint';
+    patternHint.id = `${RECIPE_EDITOR_TRIGGER_ADD_FORM_ID}-pattern-help`;
+    patternHint.textContent = "Events about your own records start with 'data.' or 'run.'. Use '*' for one part of the name, and '**' for any number of parts.";
+    const placePatternHint = (): void => {
+      if (draft.kind === 'Your own event pattern') {
+        (desktop ? addWrap : eventField).appendChild(patternHint);
+      } else {
+        patternHint.remove();
+      }
+    };
 
     let addTrigger: HTMLButtonElement | undefined;
     const canAddCustomEvent = (): boolean => {
@@ -4869,21 +7011,16 @@ export const bootstrapRecipeEditorRoute = (
         });
         input.setAttribute(RECIPE_EDITOR_TRIGGER_ADD_EVENT_ATTR, '');
         input.setAttribute('aria-label', 'Event pattern');
+        input.setAttribute('aria-describedby', patternHint.id);
         input.setAttribute('placeholder', 'data.platform.slug.entity.created or run.recipe.*.completed');
         eventField.appendChild(input);
-        const patternHint = appendText(
-          doc,
-          eventField,
-          'span',
-          "Events about your own records start with 'data.' or 'run.'. Use '*' for one part of the name, and '**' for any number of parts.",
-        );
-        patternHint.className = 'recipe-editor-hint';
       } else {
         const fixed = doc.createElement('code');
         fixed.className = 'recipe-editor-readonly';
         fixed.textContent = 'After you accept it';
         eventField.appendChild(fixed);
       }
+      placePatternHint();
     };
     rebuildEventControl();
 
@@ -4909,13 +7046,70 @@ export const bootstrapRecipeEditorRoute = (
     syncAddTrigger();
     section.appendChild(addWrap);
 
+    let expanded = false;
+    const newTrigger = makeButton(doc, 'New trigger', 'secondary', 'xs', () => {
+      expanded = !expanded;
+      updateDisclosure();
+      focusTriggerControl(expanded ? kindSelect : newTrigger);
+    });
+    newTrigger.setAttribute('aria-controls', addWrap.id);
+    const mailTemplates = showsMailTemplates ? makeButton(doc, 'Mail templates', 'secondary', 'xs', () => {
+      const target = host.querySelector<HTMLElement>(`[${RECIPE_EDITOR_MAIL_TEMPLATES_ATTR}]`);
+      if (target && topbarEl) revealRecipeOutlineSection(topbarEl, target);
+    }) : undefined;
+    mailTemplates?.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'mail_templates_shortcut');
+    const updateDisclosure = (): void => {
+      newTrigger.setAttribute('aria-expanded', String(expanded));
+      addWrap.hidden = desktop && !expanded;
+      triggerAddFocusTarget = addWrap.hidden ? newTrigger : kindSelect;
+    };
+
+    placeTriggerAddForm = (): void => {
+      const style = desktopLayout?.matches === true ? doc.defaultView?.getComputedStyle(section) : undefined;
+      const nextDesktop = style !== undefined
+        && section.clientWidth - parseFloat(style.paddingInlineStart) - parseFloat(style.paddingInlineEnd)
+          >= RECIPE_EDITOR_TRIGGER_DESKTOP_MIN_WIDTH;
+      if (nextDesktop === desktop) return;
+
+      const focused = doc.activeElement as HTMLElement | null;
+      const formHasFocus = focused !== null && addWrap.contains(focused);
+      const input = addWrap.querySelector<HTMLInputElement>(`[${RECIPE_EDITOR_TRIGGER_ADD_EVENT_ATTR}]`);
+      const selection = input !== null && input === focused
+        ? { start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection }
+        : null;
+
+      desktop = nextDesktop;
+      if (desktop) {
+        if (formHasFocus) expanded = true;
+        header.appendChild(newTrigger);
+        if (mailTemplates) header.appendChild(mailTemplates);
+        hint.after(addWrap);
+      } else {
+        newTrigger.remove();
+        mailTemplates?.remove();
+        section.appendChild(addWrap);
+      }
+      placePatternHint();
+      updateDisclosure();
+      if (formHasFocus) {
+        focusTriggerControl(focused);
+        if (selection && selection.start !== null && selection.end !== null) {
+          input?.setSelectionRange(selection.start, selection.end, selection.direction ?? undefined);
+        }
+      } else if (focused === newTrigger || (mailTemplates && focused === mailTemplates)) {
+        focusTriggerControl(kindSelect);
+      }
+    };
+
     host2.appendChild(section);
+    placeTriggerAddForm();
+    triggerAddResize?.observe(section);
   };
 
   // ────────────────────────────────────────────────────────────
   // Recipe-level bindings: connection variables + depends_on
   // ────────────────────────────────────────────────────────────
-  const renderBindingsSection = (host2: HTMLElement): void => {
+  const renderBindingsSection = (host2: HTMLElement): (() => void) | undefined => {
     const connVars = connectionVarNames(state.recipe);
     const section = doc.createElement('section');
     section.className = 'recipe-editor-section';
@@ -5083,19 +7277,15 @@ export const bootstrapRecipeEditorRoute = (
 
     const depGrid = doc.createElement('div');
     depGrid.className = 'recipe-editor-field-grid';
-    const depInput = makeTextInput(
-      doc,
-      formatCSV(state.recipe.depends_on ?? []),
-      'depends_on',
-      (raw) => {
-        const arr = parseCSV(raw);
-        const next = { ...state.recipe };
-        if (arr.length > 0) next.depends_on = arr;
-        else delete next.depends_on;
-        state.recipe = next;
-        markDirty();
-      },
-    );
+    const updateDependencies = (raw: string): void => {
+      const arr = parseCSV(raw);
+      const next = { ...state.recipe };
+      if (arr.length > 0) next.depends_on = arr;
+      else delete next.depends_on;
+      state.recipe = next;
+      markDirty();
+    };
+    const depInput = makeTextInput(doc, formatCSV(state.recipe.depends_on ?? []), 'depends_on', updateDependencies);
     depInput.setAttribute('placeholder', 'recued-core.hubspot, recued-core.salesforce');
     addField(doc, depGrid, 'Packs it needs', depInput, true);
     const depHint = appendText(
@@ -5125,6 +7315,82 @@ export const bootstrapRecipeEditorRoute = (
     section.appendChild(depGrid);
 
     host2.appendChild(section);
+    const view = doc.defaultView;
+    if (!view || !desktopLayout) return undefined;
+
+    const depArea = makeTextArea(doc, depInput.value, 'depends_on', raw => {
+      // Soft wrapping keeps the same comma-separated value as the text input.
+      // A multiline paste follows the text input's line-break sanitization.
+      const singleLine = raw.replace(/\n/g, '');
+      if (singleLine !== raw) {
+        const { selectionStart, selectionEnd, selectionDirection } = depArea;
+        const offset = (position: number): number => raw.slice(0, position).replace(/\n/g, '').length;
+        depArea.value = singleLine;
+        depArea.setSelectionRange(offset(selectionStart), offset(selectionEnd), selectionDirection);
+      }
+      updateDependencies(singleLine);
+    });
+    depArea.rows = 2;
+    depArea.placeholder = depInput.placeholder;
+    depArea.setAttribute('aria-label', 'Packs it needs');
+    depArea.addEventListener('beforeinput', event => {
+      if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') event.preventDefault();
+    });
+
+    let control: HTMLInputElement | HTMLTextAreaElement = depInput;
+    const placeBindingControls = (): void => {
+      const wide = desktopLayout.matches && depGrid.getBoundingClientRect().width >= 760;
+      const next = wide ? depArea : depInput;
+      if (next === control) return;
+
+      const moveConnectionForm = connVars.length > 0;
+      const active = doc.activeElement as HTMLElement | null;
+      const movedFocus = active && (depGrid.contains(active) || (moveConnectionForm && addWrap.contains(active)))
+        ? active : null;
+      const focusTarget = movedFocus === control ? next : movedFocus;
+      const fieldFocus = movedFocus === null ? null : captureFieldFocus(movedFocus);
+      next.value = control.value;
+      const invalid = control.getAttribute('aria-invalid');
+      if (invalid === null) next.removeAttribute('aria-invalid');
+      else next.setAttribute('aria-invalid', invalid);
+      const validationKey = validationFields.get(control);
+      if (validationKey !== undefined) {
+        validationFields.delete(control);
+        validationFields.set(next, validationKey);
+      }
+
+      control.replaceWith(next);
+      control = next;
+      if (wide) {
+        header.after(depLabel, depGrid);
+        if (moveConnectionForm) hint.after(addWrap);
+      } else {
+        section.append(depLabel, depGrid);
+        if (moveConnectionForm) depLabel.before(addWrap);
+      }
+
+      if (focusTarget !== null) {
+        if (fieldFocus === null || !restoreFieldFocus(fieldFocus)) focusTarget.focus({ preventScroll: true });
+        scrollBelowRecipeEditorTopbar(topbarEl, focusTarget, 'nearest');
+      }
+    };
+
+    let frame: number | undefined;
+    const schedule = (): void => {
+      frame ??= view.requestAnimationFrame(() => {
+        frame = undefined;
+        placeBindingControls();
+      });
+    };
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : undefined;
+    observer?.observe(depGrid);
+    desktopLayout.addEventListener('change', schedule);
+    placeBindingControls();
+    return () => {
+      observer?.disconnect();
+      desktopLayout.removeEventListener('change', schedule);
+      if (frame !== undefined) view.cancelAnimationFrame(frame);
+    };
   };
 
   /** D-315 §5.2 — the recipe's mail template settings. Each may bring the
@@ -5163,17 +7429,15 @@ export const bootstrapRecipeEditorRoute = (
     }
   };
 
-  const renderMailTemplatesSection = (host2: HTMLElement): void => {
-    const names = mailTemplateVariableNames(state.recipe);
-    // Shown where it can matter: a recipe with a template setting, or one that
-    // starts on mail facts — not on every recipe.
-    if (names.length === 0 && !(state.recipe.event_triggers ?? []).some(isMailFactTrigger)) return;
+  const renderMailTemplatesSection = (host2: HTMLElement, names: readonly string[]): (() => void) | undefined => {
     const section = doc.createElement('section');
     section.className = 'recipe-editor-section';
     section.setAttribute(RECIPE_EDITOR_MAIL_TEMPLATES_ATTR, '');
     const header = doc.createElement('div');
     header.className = 'recipe-editor-section-header';
-    appendText(doc, header, 'h2', 'Mail templates');
+    const heading = appendText(doc, header, 'h2', 'Mail templates');
+    heading.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'mail_templates_heading');
+    heading.tabIndex = -1;
     const meta = appendText(doc, header, 'span', plural(names.length, 'setting'));
     meta.className = 'recipe-editor-section-meta';
     section.appendChild(header);
@@ -5285,21 +7549,25 @@ export const bootstrapRecipeEditorRoute = (
     }
 
     // Add a template setting.
-    const draft = { name: '' };
     const addWrap = doc.createElement('div');
-    addWrap.className = 'recipe-editor-add recipe-editor-add--compact';
+    addWrap.className = 'recipe-editor-add recipe-editor-add--compact recipe-editor-mail-template-add';
     const nameField = doc.createElement('div');
     nameField.className = 'recipe-editor-field';
     appendText(doc, nameField, 'label', 'New template setting');
-    const nameInput = makeTextInput(doc, '', 'mail_template_new_name', (next) => { draft.name = next; });
+    const nameInput = makeTextInput(doc, mailTemplateNameDraft, 'mail_template_new_name', (next) => {
+      mailTemplateNameDraft = next;
+    });
     nameInput.setAttribute(RECIPE_EDITOR_MAIL_TEMPLATE_NAME_ATTR, '');
     nameInput.setAttribute('aria-label', 'New template setting');
     nameInput.setAttribute('placeholder', 'template');
     nameField.appendChild(nameInput);
     addWrap.appendChild(nameField);
     const add = makeButton(doc, 'Add template setting', 'secondary', 'sm', () => {
-      const name = draft.name.trim();
+      const name = mailTemplateNameDraft.trim();
       if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name) || name in (state.recipe.variables ?? {})) return;
+      mailTemplateNameDraft = '';
+      const active = doc.activeElement as HTMLElement | null;
+      if (active && addWrap.contains(active)) active.blur();
       pendingFieldFocus = {
         fieldKey: `mail_template_label:${name}`,
         occurrence: 0,
@@ -5316,9 +7584,42 @@ export const bootstrapRecipeEditorRoute = (
       });
     });
     add.setAttribute(RECIPE_EDITOR_MAIL_TEMPLATE_ADD_ATTR, '');
+    add.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'mail_template_add');
     addWrap.appendChild(add);
     section.appendChild(addWrap);
     host2.appendChild(section);
+
+    const view = doc.defaultView;
+    if (!view || !desktopLayout) return undefined;
+
+    const placeAddForm = (): void => {
+      const inline = desktopLayout.matches && header.clientWidth >= RECIPE_EDITOR_MAIL_TEMPLATE_ADD_MIN_WIDTH;
+      if ((addWrap.parentNode === header) === inline) return;
+
+      const active = doc.activeElement as HTMLElement | null;
+      const focus = active && addWrap.contains(active) ? captureFieldFocus(active) : null;
+      (inline ? header : section).appendChild(addWrap);
+      if (active && focus && restoreFieldFocus(focus)) {
+        scrollBelowRecipeEditorTopbar(topbarEl, active, 'nearest');
+      }
+    };
+
+    let frame: number | undefined;
+    const schedule = (): void => {
+      frame ??= view.requestAnimationFrame(() => {
+        frame = undefined;
+        placeAddForm();
+      });
+    };
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : undefined;
+    observer?.observe(header);
+    desktopLayout.addEventListener('change', schedule);
+    placeAddForm();
+    return () => {
+      observer?.disconnect();
+      desktopLayout.removeEventListener('change', schedule);
+      if (frame !== undefined) view.cancelAnimationFrame(frame);
+    };
   };
 
   // ────────────────────────────────────────────────────────────
@@ -5326,7 +7627,7 @@ export const bootstrapRecipeEditorRoute = (
   // ────────────────────────────────────────────────────────────
 
   /** D-201 Slice 10I — the save's question, next to the Save it asks for. */
-  const renderSaveQuestion = (topbar: HTMLElement): void => {
+  const renderSaveQuestion = (topbar: HTMLElement) => {
     saveQuestionBlock = undefined;
     const question = saveQuestion;
     if (question === null) return;
@@ -5356,17 +7657,20 @@ export const bootstrapRecipeEditorRoute = (
     lede.className = 'recipe-editor-save-question-lede';
     lede.setAttribute('id', ledeId);
     block.setAttribute('aria-labelledby', ledeId);
+    const details = doc.createElement('div');
+    details.className = 'recipe-editor-save-question-details';
+    block.appendChild(details);
     const warningId = `${ledeId}-warning`;
     const listId = `${ledeId}-list`;
     const consentId = `${ledeId}-consent`;
     let described = warningId;
     let warned = false;
     if (question.checking) {
-      appendText(doc, block, 'p', 'Checking what this version could do…').setAttribute('id', warningId);
+      appendText(doc, details, 'p', 'Checking what this version could do…').setAttribute('id', warningId);
     } else if (question.error !== null) {
       const text = appendText(
         doc,
-        block,
+        details,
         'p',
         `Recued could not check what this version could do (${question.error}), so it cannot keep it on with this save. `
           + 'Save and switch it off, then switch it on again to see what it may do.',
@@ -5376,14 +7680,14 @@ export const bootstrapRecipeEditorRoute = (
     } else if (switchedOffSince) {
       // D-201 Slice 10M — switched off since (another tab): nothing to keep on,
       // whatever this version could do.
-      appendText(doc, block, 'p', 'Saving now leaves it off.').setAttribute('id', warningId);
+      appendText(doc, details, 'p', 'Saving now leaves it off.').setAttribute('id', warningId);
       warned = true;
     } else if (question.door?.state === 'refused') {
       const reason = question.door.refusal?.reason;
       const detail = question.door.refusal?.detail ?? 'it cannot have a webhook door';
       const text = appendText(
         doc,
-        block,
+        details,
         'p',
         // D-201 Slice 10AC (10AA finding 16) — the remedy that keeps what is
         // waiting: open the door, then save. Saving switched off closed that.
@@ -5413,7 +7717,7 @@ export const bootstrapRecipeEditorRoute = (
       if (operations.length + connections.length + ingredients.length + widened.length > 0) {
         const intro = appendText(
           doc,
-          block,
+          details,
           'p',
           'This version can also do these when a message comes in, which the saved one cannot:',
         );
@@ -5439,13 +7743,13 @@ export const bootstrapRecipeEditorRoute = (
             listItem('read what ', slot, ' messages say');
           }
         }
-        block.appendChild(list);
-        appendText(doc, block, 'p', 'Keeping it on says yes to them. They run without asking you each time.')
+        details.appendChild(list);
+        appendText(doc, details, 'p', 'Keeping it on says yes to them. They run without asking you each time.')
           .setAttribute('id', consentId);
         described = `${warningId} ${listId} ${consentId}`;
         warned = true;
       } else {
-        appendText(doc, block, 'p', 'This version can do nothing a message could start that the saved one cannot.')
+        appendText(doc, details, 'p', 'This version can do nothing a message could start that the saved one cannot.')
           .setAttribute('id', warningId);
       }
       // The owner's call: what they switched off under Contracts stays off.
@@ -5456,7 +7760,7 @@ export const bootstrapRecipeEditorRoute = (
         .filter((entry) => doorOperations === undefined || doorOperations.includes(entry));
       if (keptOff.length > 0) {
         const offId = `${ledeId}-kept-off`;
-        const stays = appendText(doc, block, 'p', 'These stay off, as you switched them off under Contracts:');
+        const stays = appendText(doc, details, 'p', 'These stay off, as you switched them off under Contracts:');
         stays.setAttribute('id', offId);
         const list = doc.createElement('ul');
         for (const entry of keptOff) {
@@ -5464,7 +7768,7 @@ export const bootstrapRecipeEditorRoute = (
           appendText(doc, item, 'code', entry);
           list.appendChild(item);
         }
-        block.appendChild(list);
+        details.appendChild(list);
         described = `${described} ${offId}`;
       }
     }
@@ -5497,7 +7801,7 @@ export const bootstrapRecipeEditorRoute = (
       const partlyKept = keepable && history === 'closed' && closing.length > 0 && keeping.length > 0;
       const help = appendText(
         doc,
-        block,
+        details,
         'p',
         !keepable
           ? 'Switching it off closes the messages that did not reach it and cancels the ones waiting.'
@@ -5519,13 +7823,13 @@ export const bootstrapRecipeEditorRoute = (
       if (partlyKept) {
         const closingList = triggerList(closing);
         closingList.setAttribute('id', `${ledeId}-closing`);
-        block.appendChild(closingList);
-        const keeps = appendText(doc, block, 'p', 'Keeping it on keeps these for this version. Switching it off closes them too:');
+        details.appendChild(closingList);
+        const keeps = appendText(doc, details, 'p', 'Keeping it on keeps these for this version. Switching it off closes them too:');
         keeps.className = 'recipe-editor-save-question-help';
         keeps.setAttribute('id', `${ledeId}-keeps`);
         const keepingList = triggerList(keeping);
         keepingList.setAttribute('id', `${ledeId}-keeping`);
-        block.appendChild(keepingList);
+        details.appendChild(keepingList);
         described = `${described} ${ledeId}-closing ${ledeId}-keeps ${ledeId}-keeping`;
       }
     }
@@ -5550,13 +7854,191 @@ export const bootstrapRecipeEditorRoute = (
     block.appendChild(actions);
     saveQuestionBlock = block;
     topbar.appendChild(block);
+    return { block, details, actions, topbar };
   };
 
-  /** The one-line outcome readout. Lives INSIDE the sticky topbar so the
-   *  result of Validate / Save appears next to the buttons that ran them —
-   *  never below the fold. Announced politely to screen readers. */
-  const renderStatusLine = (topbar: HTMLElement): void => {
+  const placeStatusLine = (): void => {
+    if (!statusbarEl || !topbarEl) return;
+    const desktop = desktopLayout?.matches === true;
+    const status = statusbarEl.querySelector?.<HTMLElement>(`[${RECIPE_EDITOR_STATUS_ATTR}]`);
+    const shortDesktop = shortDesktopLayout?.matches === true;
+    const text = status?.textContent;
+    const fullStatus = state.status;
+    const shortReceipt = state.saveStage === 'saved' && fullStatus === savedRecipeStatus(persistedRecipeId, savedRecipe.version)
+      ? `Saved v${savedRecipe.version}`
+      : undefined;
+    let shortIssueStatus: string | undefined;
+    if (viewIssuesButton) {
+      const count = state.issues.length;
+      if (state.saveStage === 'idle' && fullStatus === 'Valid') {
+        shortIssueStatus = `Valid · ${plural(count, 'issue')}`;
+      } else if (fullStatus === RECIPE_EDITOR_INVALID_FIELDS_STATUS || fullStatus === failedRecipeCheckStatus(count)) {
+        shortIssueStatus = plural(count, 'issue');
+      }
+    }
+    const abbreviated = shortIssueStatus ?? shortReceipt;
+    // Recovery can replace the visible status with a backup warning in place.
+    const canAbbreviate = abbreviated !== undefined && (text === fullStatus || text === abbreviated);
+    const showAbbreviated = shortDesktop && canAbbreviate;
+    if (status) {
+      if (canAbbreviate) {
+        const label = showAbbreviated ? abbreviated : fullStatus;
+        if (text !== label) status.textContent = label;
+      }
+      if (showAbbreviated) status.title = fullStatus;
+      else status.removeAttribute('title');
+    }
+    const shortStatus = showAbbreviated || (shortDesktop && (
+      text === RECIPE_EDITOR_UNSAVED_STATUS
+      || text === 'Saving…'
+      || text === RECIPE_EDITOR_HISTORY_STATUS.undo
+      || text === RECIPE_EDITOR_HISTORY_STATUS.redo
+    ));
+    const compactIssues = showAbbreviated && shortIssueStatus !== undefined;
+    const fitsHeading = compactIssues || (!viewIssuesButton && status?.getAttribute('data-state') !== 'error'
+      && (shortStatus || text === 'Validating…' || text === 'Valid'));
+    let destination = topbarEl;
+    if (desktop && fitsHeading) {
+      destination = topbarEl.querySelector<HTMLElement>('.recipe-editor-heading') ?? topbarEl;
+    }
+
+    const focused = [status, viewIssuesButton].find(control => control === doc.activeElement);
+    const moved = statusbarEl.parentNode !== destination;
+    if (moved) destination.appendChild(statusbarEl);
+    if (viewIssuesButton) viewIssuesButton.hidden = !desktop;
+    if (!desktop && viewIssuesButton && focused === viewIssuesButton) status?.focus();
+    else if (moved) focused?.focus({ preventScroll: true });
+  };
+
+  const revealActiveStepId = (): void => {
+    const active = doc.activeElement as HTMLElement | null;
+    if (active?.getAttribute(RECIPE_EDITOR_FIELD_ATTR) === 'step_id' && host.contains(active)) {
+      doc.defaultView?.requestAnimationFrame(() => {
+        if (!disposed && doc.activeElement === active) {
+          revealStepControl(active.closest('.recipe-editor-section'), active);
+        }
+      });
+    }
+  };
+
+  const syncShortDesktopHeader = (): void => {
+    const focused = placeHeaderFields?.();
+    placeStatusLine();
+    const target = placeValidationIssues?.() ?? (shortDesktopLayout?.matches ? focused : undefined);
+    if (target) scrollBelowRecipeEditorTopbar(topbarEl, target, 'nearest');
+    revealActiveStepId();
+  };
+
+  const syncDesktopLayout = (): void => {
+    placeStatusLine();
+    outline?.testMenu?.update();
+    syncSampleResultsLayout();
+    const desktop = desktopLayout?.matches === true;
+    const dismissAdd = !desktop && (pickerDialog?.kind === 'add-position' || pickerDialog?.kind === 'add-step');
+    const dismissFindStep = !desktop && pickerDialog?.kind === 'find-step';
+    const restoreReferenceFocus = !desktop && pickerDialog?.kind === 'reference' ? pickerDialog.returnFocus : undefined;
+    if (dismissAdd || dismissFindStep || restoreReferenceFocus) closeRecipePicker();
+    const focused = doc.activeElement as HTMLElement | null;
+    if (outlineQuery.trim()) {
+      const resultFocus = focused && outline?.list.contains(focused) ? captureFieldFocus(focused) : null;
+      refreshOutline?.();
+      if (resultFocus) restoreFieldFocus({ ...resultFocus, reveal: true });
+    }
+    let movedFocus: HTMLElement | undefined;
+    if (sampleResultReturnButton && sampleResultReturn) {
+      if (!desktop && focused === sampleResultReturnButton) {
+        const input = renderedStepFocusTargets.get(sampleResultReturn.stepId)?.idInput;
+        input?.focus({ preventScroll: true });
+        movedFocus = input;
+      }
+      sampleResultReturnButton.hidden = !desktop;
+    }
+    const trialLink = trialErrorReturn?.link;
+    if (trialLink) {
+      if (!desktop && focused === trialLink.button) {
+        trialLink.editor.focus({ preventScroll: true });
+        movedFocus = trialLink.editor;
+      }
+      trialLink.button.hidden = !desktop;
+    }
+    for (const { trigger, select } of renderedReferencePickers.values()) {
+      const visible = desktop ? trigger : select;
+      const hidden = desktop ? select : trigger;
+      visible.hidden = false;
+      if (focused === hidden) {
+        visible.focus({ preventScroll: true });
+        movedFocus = visible;
+      }
+      hidden.hidden = true;
+    }
+    const pickerTarget = dismissFindStep ? outlineFocusTarget() : restoreReferenceFocus?.();
+    if (pickerTarget) {
+      pickerTarget.focus({ preventScroll: true });
+      movedFocus = pickerTarget;
+    }
+    for (const { moveTo, summary } of renderedStepFocusTargets.values()) {
+      if (!moveTo) continue;
+      if (!desktop && focused === moveTo) {
+        summary.focus({ preventScroll: true });
+        movedFocus = summary;
+      }
+      moveTo.hidden = !desktop;
+    }
+    const positionTrigger = addStepPositionTrigger;
+    if (!desktop && (dismissAdd || focused === positionTrigger)) {
+      movedFocus = addStepBtn;
+      movedFocus?.focus({ preventScroll: true });
+    }
+    const positionField = positionTrigger?.parentElement;
+    if (positionField) positionField.hidden = !desktop;
+    if (collapsePrefetchBtn !== undefined) {
+      if (!desktop && focused === collapsePrefetchBtn) {
+        const firstPrefetch = state.recipe.prefetch_steps?.[0];
+        if (firstPrefetch !== undefined) {
+          movedFocus = renderedStepFocusTargets.get(firstPrefetch.id)?.summary;
+          movedFocus?.focus({ preventScroll: true });
+        }
+      }
+      collapsePrefetchBtn.hidden = !desktop;
+    }
+    for (const { header, afterArguments, form, input } of renderedOpArgForms) {
+      if ((form.parentNode === header) === desktop) continue;
+      const hadFocus = focused !== null && form.contains(focused);
+      const selection = focused === input
+        ? { start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection }
+        : null;
+      if (desktop) header.appendChild(form);
+      else afterArguments.after(form);
+      if (hadFocus) {
+        focused.focus({ preventScroll: true });
+        if (selection && selection.start !== null && selection.end !== null) {
+          input.setSelectionRange(selection.start, selection.end, selection.direction ?? undefined);
+        }
+        movedFocus = focused;
+      }
+    }
+    for (const { detail, heading, button } of renderedTestStepActions) {
+      if ((heading.nextElementSibling === button) === desktop) continue;
+      if (desktop) heading.after(button);
+      else detail.appendChild(button);
+      if (focused === button) {
+        button.focus({ preventScroll: true });
+        movedFocus = button;
+      }
+    }
+    movedFocus = recipeSettings?.placeDesktopControls(desktop) ?? movedFocus;
+    movedFocus = placeValidationIssues?.() ?? movedFocus;
+    if (movedFocus) scrollBelowRecipeEditorTopbar(topbarEl, movedFocus, 'nearest');
+    placeTriggerAddForm?.();
+    syncOpConditions();
+    revealActiveStepId();
+  };
+
+  /** Keep outcomes in the sticky topbar. Routine desktop validation uses
+   *  the title slot, and the live region announces the outcome. */
+  const renderStatusLine = (): void => {
     statusbarEl = undefined;
+    viewIssuesButton = undefined;
     const hasChip = state.saveStage === 'idle' && state.status === 'Valid';
     if (state.status.length === 0 && !hasChip) return;
 
@@ -5576,16 +8058,30 @@ export const bootstrapRecipeEditorRoute = (
     if (state.saveStage === 'error') status.setAttribute('data-state', 'error');
     status.textContent = state.status;
     bar.appendChild(status);
+    if (desktopLayout && state.issues.length > 0) {
+      const button = doc.createElement('button');
+      button.type = 'button';
+      button.className = 'recipe-editor-view-issues';
+      button.textContent = 'View issues';
+      button.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'view_issues');
+      button.addEventListener('click', () => revealIssues(true));
+      status.tabIndex = -1;
+      viewIssuesButton = button;
+      bar.appendChild(button);
+    }
 
-    topbar.appendChild(bar);
+    placeStatusLine();
   };
 
   const renderIssues = (host2: HTMLElement): void => {
     issuesPanel = undefined;
-    if (state.issues.length === 0) return;
+    placeValidationIssues = undefined;
+    const report = state.issues;
+    if (expandedValidationIssues !== report) expandedValidationIssues = undefined;
+    if (report.length === 0) return;
     const issues = doc.createElement('div');
     issues.setAttribute(RECIPE_EDITOR_ISSUES_ATTR, '');
-    for (const issue of state.issues) {
+    const rows = report.map(issue => {
       const row = doc.createElement('div');
       row.setAttribute(RECIPE_EDITOR_ISSUE_ATTR, '');
       row.setAttribute('data-severity', issue.severity);
@@ -5602,9 +8098,119 @@ export const bootstrapRecipeEditorRoute = (
       }
       appendText(doc, row, 'span', issue.message);
       issues.appendChild(row);
-    }
+      return row;
+    });
     host2.appendChild(issues);
     issuesPanel = issues;
+    if (!desktopLayout) return;
+
+    issues.setAttribute('role', 'region');
+    issues.setAttribute('aria-label', 'Validation issues');
+    issues.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'validation_report');
+    issues.tabIndex = -1;
+    issues.addEventListener('focusin', (event) => {
+      if (!shortDesktopLayout?.matches || event.target === issues) return;
+      const target = event.target as HTMLElement;
+      // Wait for the browser's own focus scroll before clearing the sticky toolbar.
+      doc.defaultView?.requestAnimationFrame(() => {
+        if (!disposed && issuesPanel === issues && shortDesktopLayout.matches && doc.activeElement === target) {
+          scrollBelowRecipeEditorTopbar(topbarEl, target, 'nearest');
+        }
+      });
+    });
+    const errors = rows.filter(row => row.getAttribute('data-severity') === 'error');
+    const others = rows.filter(row => row.getAttribute('data-severity') !== 'error');
+    const warnings = report.filter(issue => issue.severity === 'warn').length;
+    const ordered = [...errors, ...others];
+    const counts = doc.createElement('span');
+    counts.className = 'recipe-editor-issue-counts';
+    counts.textContent = `${plural(errors.length, 'error')} · ${plural(warnings, 'warning')}`;
+    const compactControls = doc.createElement('div');
+    compactControls.className = 'recipe-editor-issue-controls';
+
+    const previewCount = 2;
+    const remaining = ordered.length - previewCount;
+    let more: {
+      panel: HTMLDetailsElement;
+      summary: HTMLElement;
+      body: HTMLElement;
+      toggle: HTMLButtonElement;
+      syncDisclosure: () => void;
+    } | undefined;
+    if (remaining > 0) {
+      const panel = doc.createElement('details');
+      panel.className = 'recipe-editor-more-issues';
+      panel.open = expandedValidationIssues === report;
+      const summary = doc.createElement('summary');
+      const caption = (open: boolean): string => open
+        ? `Hide ${plural(remaining, 'issue')}`
+        : `Show ${plural(remaining, 'more issue')}`;
+      const label = appendText(doc, summary, 'span', '');
+      const body = doc.createElement('div');
+      body.className = 'recipe-editor-more-issue-list';
+      body.id = `recipe-validation-more-${++recipeValidationReportSerial}`;
+      panel.append(summary, body);
+      const toggle = doc.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'recipe-editor-issue-toggle';
+      toggle.setAttribute('aria-controls', body.id);
+      compactControls.appendChild(toggle);
+      const syncDisclosure = (): void => {
+        expandedValidationIssues = panel.open ? report : undefined;
+        const text = caption(panel.open);
+        label.textContent = text;
+        toggle.textContent = text;
+        toggle.setAttribute('aria-expanded', String(panel.open));
+      };
+      toggle.addEventListener('click', () => {
+        panel.open = !panel.open;
+        syncDisclosure();
+      });
+      // Capture the choice even when a repaint precedes the native toggle event.
+      summary.addEventListener('click', () => { expandedValidationIssues = panel.open ? undefined : report; });
+      panel.addEventListener('toggle', () => {
+        if (panel.isConnected) syncDisclosure();
+      });
+      syncDisclosure();
+      more = { panel, summary, body, toggle, syncDisclosure };
+    }
+
+    let placedLayout: 'stacked' | 'desktop' | 'compact' = 'stacked';
+    placeValidationIssues = () => {
+      const desktop = desktopLayout.matches;
+      const compact = desktop && shortDesktopLayout?.matches === true;
+      const layout = compact ? 'compact' : desktop ? 'desktop' : 'stacked';
+      if (placedLayout === layout) return undefined;
+      const active = doc.activeElement as HTMLElement | null;
+      const focused = active && issues.contains(active) ? active : null;
+      placedLayout = layout;
+      issues.classList.toggle('recipe-editor-issues--compact', compact);
+      if (desktop) {
+        more?.body.replaceChildren(...ordered.slice(previewCount));
+        const preview = ordered.slice(0, previewCount);
+        if (compact) {
+          compactControls.prepend(counts);
+          issues.replaceChildren(compactControls, ...preview, ...(more ? [more.panel] : []));
+        } else {
+          more?.summary.appendChild(counts);
+          issues.replaceChildren(...preview, more?.panel ?? counts);
+        }
+      } else {
+        issues.replaceChildren(...rows);
+      }
+      if (!focused) return undefined;
+      if (desktop && more?.body.contains(focused) && !more.panel.open) {
+        more.panel.open = true;
+        more.syncDisclosure();
+      }
+      let target = focused;
+      if (more && (focused === more.summary || focused === more.toggle)) {
+        target = compact ? more.toggle : desktop ? more.summary : issues;
+      }
+      target.focus({ preventScroll: true });
+      return target;
+    };
+    placeValidationIssues();
   };
 
   // ────────────────────────────────────────────────────────────
@@ -5622,11 +8228,31 @@ export const bootstrapRecipeEditorRoute = (
     let restoreActiveField = pendingFieldFocus;
     pendingFieldFocus = null;
     if (activeBeforeRender !== null) {
-      const capturedField = captureFieldFocus(activeBeforeRender);
-      if (capturedField !== null) restoreActiveField = capturedField;
+      const testMenu = outline?.testMenu;
+      const focusTarget = testMenu?.element.contains(activeBeforeRender) ? testMenu.trigger : activeBeforeRender;
+      const capturedField = captureFieldFocus(focusTarget);
+      if (capturedField !== null) {
+        if (
+          outline?.nav.contains?.(activeBeforeRender)
+          || activeBeforeRender.hasAttribute(RECIPE_EDITOR_MAIL_TEMPLATE_NAME_ATTR)
+          || activeBeforeRender.hasAttribute(RECIPE_EDITOR_MAIL_TEMPLATE_ADD_ATTR)
+        ) capturedField.reveal = true;
+        restoreActiveField = capturedField;
+      }
     }
+    const restoreStepShortcut = restoreActiveField?.fieldKey === 'current_step_shortcut';
+    const restoreStepId = restoreStepShortcut ? lastFocusedStepCard?.getAttribute(RECIPE_EDITOR_ROW_ATTR) : undefined;
     const restoreTestFocus = (testRunBtn !== undefined && activeBeforeRender === testRunBtn)
       || (testCancelBtn !== undefined && activeBeforeRender === testCancelBtn);
+    const restoreViewResultsFocus = testViewResultsBtn !== undefined && activeBeforeRender === testViewResultsBtn;
+    const restorePrefetchFocus = collapsePrefetchBtn !== undefined && activeBeforeRender === collapsePrefetchBtn;
+    const restoreTrialFocus = activeBeforeRender?.hasAttribute?.(RECIPE_EDITOR_TRIAL_STATUS_ATTR) === true;
+    const previousTrialStatus = restoreTrialFocus && desktopLayout?.matches
+      ? activeBeforeRender?.getBoundingClientRect()
+      : undefined;
+    const revealFocusedTrialStatus = previousTrialStatus !== undefined
+      && previousTrialStatus.top >= (topbarEl?.getBoundingClientRect().bottom ?? 0)
+      && previousTrialStatus.bottom <= (doc.defaultView?.innerHeight ?? 0);
     const inSaveQuestion = saveQuestionBlock !== undefined
       && activeBeforeRender !== null
       && saveQuestionBlock.contains?.(activeBeforeRender) === true;
@@ -5662,14 +8288,47 @@ export const bootstrapRecipeEditorRoute = (
     ) {
       pendingActionFocus = null;
     }
+    const outlineScroll = outline?.list.scrollTop ?? 0;
+    const outlineRailScroll = outline?.nav.scrollTop ?? 0;
+    if (outline) {
+      if (outline.disclosure.hasAttribute('open')) panelOpen.add('outline');
+      else panelOpen.delete('outline');
+    }
+    disposeOutlineLayout?.();
+    disposeBindingsLayout?.();
+    disposeMailTemplatesLayout?.();
+    disposeSaveQuestionLayout?.();
+    disposeSaveQuestionLayout = undefined;
+    stepsToolbarLayout?.dispose();
+    stepsToolbarLayout = undefined;
+    triggerAddResize?.disconnect();
+    sampleResultsResize?.disconnect();
+    disposeSampleLayout?.();
+    if (sampleResultReturn && (!testResult?.steps.includes(sampleResultReturn.result)
+      || !locateStep(sampleResultReturn.stepId))) {
+      clearSampleResultReturn();
+    }
+    sampleResultReturnButton = undefined;
+    if (trialErrorReturn && trialResult?.errors?.includes(trialErrorReturn.error)) {
+      trialErrorReturn.link = undefined;
+    } else {
+      trialErrorReturn = undefined;
+    }
+    stopOpConditionsLayout();
+    recipeSettings?.dispose();
     clearChildren(content);
+    renderedReferencePickers.clear();
     validationFields.clear();
     renderedStepFocusTargets = new Map();
     renderedConditionFocusTargets = new Map();
     renderedOpArgFocusTargets = new Map();
     renderedOpArgDraftTargets = new Map();
+    renderedOpArgForms.length = 0;
+    renderedTestStepActions.length = 0;
     renderedTriggerFocusTargets = new Map();
-    triggerAddKindSelect = undefined;
+    triggerAddFocusTarget = undefined;
+    placeTriggerAddForm = undefined;
+    collapsePrefetchBtn = undefined;
     webhookAuthorityBtn = undefined;
     webhookAuthorityBtns.clear();
 
@@ -5688,6 +8347,60 @@ export const bootstrapRecipeEditorRoute = (
     routeHeading = appendText(doc, heading, 'h1', 'Recipe editor');
     routeHeading.setAttribute(RECIPE_EDITOR_HEADING_ATTR, '');
     routeHeading.tabIndex = -1;
+    const currentContext = doc.createElement('span');
+    currentContext.className = 'recipe-editor-current-context';
+    currentContext.hidden = true;
+    heading.appendChild(currentContext);
+    const currentName = appendText(doc, currentContext, 'span', '');
+    currentName.className = 'recipe-editor-current-name';
+    let stepShortcutTarget: HTMLElement | undefined;
+    const focusStepHeader = (target: HTMLElement): void => {
+      target.focus({ preventScroll: true });
+      revealStepControl(target.closest('.recipe-editor-section--steps'), target);
+    };
+    const stepShortcut = doc.createElement('button');
+    stepShortcut.type = 'button';
+    stepShortcut.className = 'recipe-editor-current-step';
+    stepShortcut.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'current_step_shortcut');
+    stepShortcut.hidden = true;
+    stepShortcut.addEventListener('click', () => {
+      const target = stepShortcutTarget;
+      if (target?.isConnected) focusStepHeader(target);
+      updateStepContext();
+    });
+    stepShortcut.addEventListener('focusout', () => stepsToolbarLayout?.scheduleShortcuts());
+    currentContext.appendChild(stepShortcut);
+    const updateStepContext = (restoreShortcutFocus = false): void => {
+      const shortcutFocused = restoreShortcutFocus || doc.activeElement === stepShortcut;
+      const visible = currentContext.hidden ? undefined : visibleFocusedStep();
+      const card = shortcutFocused ? lastFocusedStepCard : visible?.card;
+      const summary = card?.isConnected ? card.querySelector<HTMLElement>(':scope > summary') : null;
+      const id = card?.getAttribute(RECIPE_EDITOR_ROW_ATTR);
+      if (!currentContext.hidden && summary && id && card?.hasAttribute('open')
+        && (shortcutFocused || (visible && summary.getBoundingClientRect().top < visible.top))) {
+        stepShortcutTarget = summary;
+        const label = `Step: ${id}`;
+        if (stepShortcut.textContent !== label) {
+          stepShortcut.textContent = label;
+          stepShortcut.title = `Go to the header for ${id}`;
+        }
+        stepShortcut.hidden = false;
+        if (restoreShortcutFocus) stepShortcut.focus({ preventScroll: true });
+        return;
+      }
+      if (shortcutFocused) {
+        if (summary) focusStepHeader(summary);
+        else routeHeading?.focus({ preventScroll: true });
+      }
+      stepShortcutTarget = undefined;
+      stepShortcut.hidden = true;
+    };
+    const updateCurrentName = (): void => {
+      const name = state.recipe.metadata.name.trim() || state.recipe.recipe_id;
+      currentName.textContent = name;
+      currentName.setAttribute('title', name);
+    };
+    updateCurrentName();
     const subtitle = appendText(
       doc,
       heading,
@@ -5702,6 +8415,7 @@ export const bootstrapRecipeEditorRoute = (
     appendText(doc, idField, 'label', 'Recipe id');
     const idInput = makeTextInput(doc, state.recipe.recipe_id, 'recipe_id', (next) => {
       state.recipe = { ...state.recipe, recipe_id: next };
+      updateCurrentName();
       markDirty();
     });
     idInput.setAttribute(RECIPE_EDITOR_RECIPE_ID_ATTR, '');
@@ -5717,6 +8431,7 @@ export const bootstrapRecipeEditorRoute = (
         ...state.recipe,
         metadata: { ...state.recipe.metadata, name: next },
       };
+      updateCurrentName();
       markDirty();
     });
     nameInput.setAttribute(RECIPE_EDITOR_RECIPE_NAME_ATTR, '');
@@ -5734,6 +8449,18 @@ export const bootstrapRecipeEditorRoute = (
     dirtyCue.className = 'recipe-editor-dirty-dot';
     dirtyCue.setAttribute(RECIPE_EDITOR_DIRTY_ATTR, '');
     actions.appendChild(dirtyCue);
+    const findStep = makeButton(doc, 'Find step', 'secondary', 'sm', openFindStepPicker);
+    findStep.setAttribute('aria-haspopup', 'dialog');
+    findStep.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'find_step');
+    findStep.hidden = true;
+    findStepBtn = findStep;
+    actions.appendChild(findStep);
+    const addShortcut = makeButton(doc, 'Add step…', 'secondary', 'sm', openAddStepDialog);
+    addShortcut.setAttribute('aria-haspopup', 'dialog');
+    addShortcut.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'add_step_shortcut');
+    addShortcut.hidden = true;
+    addStepShortcut = addShortcut;
+    actions.appendChild(addShortcut);
     undoBtn = makeButton(doc, 'Undo', 'secondary', 'sm', () => changeHistory('undo'));
     undoBtn.setAttribute('title', 'Undo (⌘Z or Ctrl+Z)');
     undoBtn.setAttribute('data-recued-recipe-undo', ''); actions.appendChild(undoBtn);
@@ -5760,10 +8487,30 @@ export const bootstrapRecipeEditorRoute = (
     actions.appendChild(saveBtn);
 
     topbar.appendChild(actions);
-    renderSaveQuestion(topbar);
-    renderStatusLine(topbar);
-    content.appendChild(topbar);
+    const review = renderSaveQuestion(topbar);
+    const identityFields = doc.createElement('div');
+    identityFields.className = 'recipe-editor-identity-fields';
+    identityFields.hidden = true;
     topbarEl = topbar;
+    content.appendChild(topbar);
+    content.appendChild(identityFields);
+    placeHeaderFields = () => {
+      const compact = shortDesktopLayout?.matches === true;
+      const destination = compact ? identityFields : header;
+      if (idField.parentNode === destination) return undefined;
+      const active = doc.activeElement;
+      const movingInput = [idInput, nameInput].find(input => input === active);
+      const focus = movingInput ? captureFieldFocus(movingInput) : null;
+      topbar.className = compact ? 'recipe-editor-topbar recipe-editor-topbar--compact' : 'recipe-editor-topbar';
+      currentContext.hidden = !compact;
+      destination.appendChild(idField);
+      destination.appendChild(nameField);
+      identityFields.hidden = !compact;
+      updateStepContext(active === stepShortcut);
+      return focus && restoreFieldFocus(focus) ? movingInput : undefined;
+    };
+    placeHeaderFields();
+    renderStatusLine();
 
     syncActionLabels();
 
@@ -5773,12 +8520,16 @@ export const bootstrapRecipeEditorRoute = (
 
     const recovery = renderRecovery(); if (recovery) content.appendChild(recovery);
     const workspace = doc.createElement('div'); workspace.className = 'recipe-editor-workspace';
-    workspace.appendChild(renderOutline());
+    outline = renderOutline(topbar, findStep);
+    workspace.appendChild(outline.nav);
     const body = doc.createElement('div'); workspace.appendChild(body); content.appendChild(workspace);
-    const settings = renderRecipeSettings({
+    recipeSettings = renderRecipeSettings({
       document: doc,
       get recipe() { return state.recipe; },
-      change(recipe, rebuild) {
+      selectedInput: selectedRecipeInput,
+      selectInput(name) { selectedRecipeInput = name; },
+      revealField(target) { scrollBelowRecipeEditorTopbar(topbarEl, target, 'nearest'); },
+      change(recipe, rebuild, focusInput) {
         if (rebuild) {
           for (const key of Object.keys(fieldDrafts)) {
             const [owner, field] = JSON.parse(key) as [string, string];
@@ -5787,8 +8538,10 @@ export const bootstrapRecipeEditorRoute = (
               || (field.startsWith('auto_run.') && !recipe.auto_run)) delete fieldDrafts[key];
           }
           const added = Object.keys(recipe.variables ?? {}).find(key => !Object.hasOwn(state.recipe.variables ?? {}, key));
+          const nextInput = added ?? focusInput;
+          if (nextInput !== undefined) selectedRecipeInput = nextInput;
           const intervalChanged = Boolean(state.recipe.auto_run) !== Boolean(recipe.auto_run);
-          pendingFieldFocus = { fieldKey: added ? `variables.${added}` : intervalChanged
+          pendingFieldFocus = { fieldKey: nextInput !== undefined ? `variables.${nextInput}` : intervalChanged
             ? recipe.auto_run ? 'auto_run.interval_ms' : 'auto_run_enabled' : 'variable_new_name',
             occurrence: 0, selectionStart: null, selectionEnd: null, reveal: true };
           panelOpen.add('settings'); mutateAndRerender(recipe);
@@ -5797,24 +8550,49 @@ export const bootstrapRecipeEditorRoute = (
       },
       value: valueField,
     });
-    rememberPanel(settings, 'settings'); body.appendChild(settings);
+    rememberPanel(recipeSettings.section, 'settings');
+    body.appendChild(recipeSettings.section);
+    recipeSettings.placeDesktopControls(desktopLayout?.matches === true);
     renderWebhooksSection(body);
-    renderTriggersSection(body);
+    const mailTemplateNames = mailTemplateVariableNames(state.recipe);
+    const showsMailTemplates = mailTemplateNames.length > 0
+      || (state.recipe.event_triggers ?? []).some(isMailFactTrigger);
+    renderTriggersSection(body, showsMailTemplates);
     if (state.recipe.auto_run || state.recipe.trigger_steps?.length) {
-      renderStepsSection(body, 'Trigger steps', 'trigger_steps', [buildAddStepControl('trigger_steps')]);
+      renderStepsSection(body, 'Trigger steps', 'trigger_steps', [buildAddStepControl('trigger_steps').element]);
     }
     if ((state.recipe.prefetch_steps?.length ?? 0) > 0) {
-      renderStepsSection(body, 'Prefetch', 'prefetch_steps', []);
+      const prefetch = renderStepsSection(body, 'Prefetch', 'prefetch_steps', []);
+      collapsePrefetchBtn = buildCollapsePrefetchControl(prefetch.section);
+      if (collapsePrefetchBtn !== undefined) prefetch.toolbar.appendChild(collapsePrefetchBtn);
     }
-    renderStepsSection(body, 'Steps', 'steps', [buildCollapseAllControl(), buildAddStepControl()]);
-    renderBindingsSection(body);
-    renderMailTemplatesSection(body);
-    body.appendChild(renderTestPanel());
+    const steps = renderStepsSection(body, 'Steps', 'steps', [buildCollapseAllControl(), buildAddStepControl().element]);
+    syncStepCollapseLabels();
+    disposeBindingsLayout = renderBindingsSection(body);
+    disposeMailTemplatesLayout = showsMailTemplates ? renderMailTemplatesSection(body, mailTemplateNames) : undefined;
+    const sampleTest = renderTestPanel();
+    body.appendChild(sampleTest.section);
     if (options.tryCaller) body.appendChild(renderTrialPanel());
-    if (regressionPanel) body.appendChild(regressionPanel.element);
+    if (trialErrorReturn && (!trialErrorReturn.link || !trialErrorReturn.repair.isConnected)) {
+      clearTrialErrorReturn();
+    }
+    if (regressionPanel) {
+      body.appendChild(regressionPanel.element);
+      regressionPanel.setTopbar(topbar);
+    }
     if (capturePanel) body.appendChild(capturePanel.element);
-    if (releasePanel) body.appendChild(releasePanel.element);
-    if (restoreTestFocus) testRunBtn?.focus?.({ preventScroll: true });
+    if (releasePanel) {
+      releasePanel.element.querySelector?.('summary')?.setAttribute(RECIPE_EDITOR_FIELD_ATTR, 'release_heading');
+      body.appendChild(releasePanel.element);
+      releasePanel.setTopbar(topbar);
+    }
+    syncOpConditions();
+    syncSampleResultsLayout();
+    if (restoreTestFocus || restoreViewResultsFocus) {
+      const target = restoreViewResultsFocus && testViewResultsBtn?.hidden === false ? testViewResultsBtn : testRunBtn;
+      target?.focus?.({ preventScroll: true });
+    }
+    if (restoreTrialFocus) focusTrialStatus(revealFocusedTrialStatus);
     for (const issue of state.issues) {
       if (!issue.path) continue;
       const destination = issueDestination(issue.path);
@@ -5836,7 +8614,14 @@ export const bootstrapRecipeEditorRoute = (
         message.setAttribute('data-recued-recipe-validation-message', '');
       }
     }
+    recipeSettings.refreshInputErrors();
+    recipeSettings.observeOutputLayout(topbar, desktopLayout);
+    if (review) disposeSaveQuestionLayout = observeRecipeSaveReviewLayout(review, desktopLayout);
 
+    disposeOutlineLayout = outline.observeLayout();
+    stepsToolbarLayout = observeRecipeStepsToolbar(steps.section, steps.toolbar, topbar, addStepBtn, addShortcut, updateStepContext);
+    outline.list.scrollTop = outlineScroll;
+    outline.nav.scrollTop = outlineRailScroll;
     const ownedAction: HTMLElement | undefined = pendingActionFocus === 'validate'
       ? validateBtn
       : pendingActionFocus === 'save'
@@ -5854,8 +8639,17 @@ export const bootstrapRecipeEditorRoute = (
     if (ownedAction !== undefined && (ownedAction as { disabled?: boolean }).disabled !== true) {
       pendingActionFocus = null;
       ownedAction.focus({ preventScroll: true });
+    } else if (restorePrefetchFocus && collapsePrefetchBtn?.hidden === false) {
+      collapsePrefetchBtn.focus({ preventScroll: true });
     }
-    if (restoreActiveField !== null) restoreFieldFocus(restoreActiveField);
+    if (restoreStepShortcut) {
+      lastFocusedStepCard = restoreStepId
+        ? renderedStepFocusTargets.get(restoreStepId)?.summary.parentElement ?? undefined
+        : undefined;
+      updateStepContext(true);
+    } else if (restoreActiveField !== null) {
+      restoreFieldFocus(restoreActiveField);
+    }
     if (pendingAddedOpArgFocus !== null) {
       const pending = pendingAddedOpArgFocus;
       pendingAddedOpArgFocus = null;
@@ -5886,6 +8680,9 @@ export const bootstrapRecipeEditorRoute = (
           : targets.moveDown;
         const target = action.disabled ? targets.summary : action;
         target.focus({ preventScroll: true });
+        if (desktopLayout?.matches) {
+          revealStepControl(targets.summary.closest('.recipe-editor-section--steps'), targets.summary, target);
+        }
       }
     }
     if (pendingAddedStepFocusId !== null) {
@@ -5902,6 +8699,9 @@ export const bootstrapRecipeEditorRoute = (
         ? addStepBtn
         : renderedStepFocusTargets.get(pending.stepId)?.summary;
       target?.focus({ preventScroll: true });
+      if (target && desktopLayout?.matches) {
+        revealStepControl(target.closest('.recipe-editor-section'), target);
+      }
     }
     if (pendingRenamedStepFocus !== null) {
       const pending = pendingRenamedStepFocus;
@@ -5909,12 +8709,17 @@ export const bootstrapRecipeEditorRoute = (
       const targets = renderedStepFocusTargets.get(pending.stepId);
       if (targets !== undefined) {
         const target = pending.target === 'previous'
-          ? targets.summary
+          ? targets.idInput.parentElement?.querySelector<HTMLButtonElement>(
+            '.recipe-editor-sample-return:not([hidden])',
+          ) ?? targets.summary
           : pending.target === 'next'
             ? [targets.moveUp, targets.moveDown, targets.remove]
               .find((action) => !action.disabled)
             : targets.idInput;
         target?.focus({ preventScroll: true });
+        if (target && desktopLayout?.matches) {
+          revealStepControl(targets.summary.closest('.recipe-editor-section'), targets.summary, target);
+        }
       }
     }
     if (pendingConditionFocus !== null) {
@@ -5928,15 +8733,19 @@ export const bootstrapRecipeEditorRoute = (
       const pending = pendingTriggerFocus;
       pendingTriggerFocus = null;
       const target = pending.index === null
-        ? triggerAddKindSelect
+        ? triggerAddFocusTarget
         : renderedTriggerFocusTargets.get(pending.index);
-      target?.focus({ preventScroll: true });
-      target?.scrollIntoView?.({ block: 'nearest' });
+      if (target) focusTriggerControl(target);
     }
+    // Install after restoring focus so a sample reply can't scroll back to the test.
+    disposeSampleLayout = observeRecipeSampleLayout({ ...sampleTest, topbar }, desktopLayout, shortDesktopLayout);
   };
 
   if (options.regressionCaller && options.initialRecipe) regressionPanel = createRecipeRegressionPanel({
     document: doc,recipeId: options.initialRecipe.recipe_id,caller: options.regressionCaller,
+    announce,
+    revealResult: (target, block) => scrollBelowRecipeEditorTopbar(topbarEl, target, block),
+    workingStep: { exists: hasWorkingStep, reveal: revealWorkingStep },
     changed: () => { capturePanel?.refreshAvailability(); syncActionLabels(); },
     getRecipe: () => {
       if (blockInvalidFields()) throw new Error('Fix unfinished recipe fields before running saved tests.');
@@ -5945,8 +8754,19 @@ export const bootstrapRecipeEditorRoute = (
   });
   if (options.captureCaller && options.regressionCaller && options.initialRecipe) capturePanel = createRecipeRunCapturePanel({
     document: doc,recipeId: options.initialRecipe.recipe_id,caller: options.captureCaller,regressionCaller: options.regressionCaller,
+    failedRunId: options.failedRunId,
+    reveal: (target) => scrollBelowRecipeEditorTopbar(topbarEl, target, 'start'),
     testsBusy: () => !!regressionPanel && (regressionPanel.hasUnsavedChanges() || regressionPanel.hasInFlightWork()),
-    imported: () => { void regressionPanel?.load(); },changed: syncActionLabels,
+    savedTest: {
+      canOpen: (caseId, minimumRevision) => regressionPanel?.canOpenSavedCase(caseId, minimumRevision) === true,
+      open: (caseId, minimumRevision) => regressionPanel?.openSavedCase(caseId, minimumRevision),
+    },
+    imported: () => {
+      if (regressionPanel && !regressionPanel.hasUnsavedChanges() && !regressionPanel.hasInFlightWork()) {
+        void regressionPanel.load(undefined, desktopLayout?.matches);
+      }
+    },
+    changed: syncActionLabels,
   });
   if (options.releaseCaller && options.initialRecipe) releasePanel = createRecipeReleasePanel({
     document: doc,recipeId: options.initialRecipe.recipe_id,caller: options.releaseCaller,
@@ -5961,6 +8781,7 @@ export const bootstrapRecipeEditorRoute = (
     // draft recovery, which needs them, dropped the edits made after it.
     loadRecipe(recipe) {
       const adopted = adoptRecipe(recipe)!;
+      mailTemplateNameDraft = '';
       for (const key of Object.keys(fieldDrafts)) delete fieldDrafts[key];
       state.recipe = structuredClone(adopted); state.editEpoch++; state.dirty = false;
       savedRecipe = structuredClone(adopted); history.record({ recipe: state.recipe,fields: {} }); history.breakGroup();
@@ -5982,8 +8803,14 @@ export const bootstrapRecipeEditorRoute = (
     activated(sequence) { state.status = `Activated release ${sequence}.`; rerender(); },
     changed: syncActionLabels,
   });
+  const initialStep = options.initialStepId ? locateStep(options.initialStepId) : undefined;
+  if (options.initialStepId && !initialStep) {
+    state.status = 'That step is no longer in this recipe.';
+  }
   rerender();
-  if (focusHeadingOnMount) {
+  if (initialStep) {
+    revealIssue(`${initialStep.key}[${initialStep.index}].op`);
+  } else if (focusHeadingOnMount) {
     routeHeading?.focus?.({ preventScroll: true });
   }
   void options.mailTemplatesCaller?.().then(({ templates }) => {
@@ -6024,7 +8851,7 @@ export const bootstrapRecipeEditorRoute = (
   // clean reflex-save must be a no-op, not a version bump.
   const onKeydown = (event: KeyboardEvent): void => {
     if (regressionPanel?.element.contains(event.target as Node) || capturePanel?.element.contains(event.target as Node) || releasePanel?.element.contains(event.target as Node)) return;
-    if (event.isComposing) return;
+    if (event.isComposing || pickerDialog?.element.open) return;
     if (!(event.metaKey || event.ctrlKey)) return;
     if (!['s', 'z', 'y'].includes(event.key.toLowerCase())) return;
     const target = event.target as Node | null;
@@ -6082,11 +8909,26 @@ export const bootstrapRecipeEditorRoute = (
     docEvents.addEventListener('keydown', onKeydown as EventListener);
     doc.defaultView?.addEventListener('pagehide', persistDraft);
   }
+  desktopLayout?.addEventListener('change', syncDesktopLayout);
+  shortDesktopLayout?.addEventListener('change', syncShortDesktopHeader);
 
   return {
     dispose() {
       if (disposed) return;
       disposed = true;
+      closeRecipePicker();
+      desktopLayout?.removeEventListener('change', syncDesktopLayout);
+      shortDesktopLayout?.removeEventListener('change', syncShortDesktopHeader);
+      disposeOutlineLayout?.();
+      disposeBindingsLayout?.();
+      disposeMailTemplatesLayout?.();
+      disposeSaveQuestionLayout?.();
+      stepsToolbarLayout?.dispose();
+      triggerAddResize?.disconnect();
+      sampleResultsResize?.disconnect();
+      disposeSampleLayout?.();
+      stopOpConditionsLayout();
+      recipeSettings?.dispose();
       testGeneration += 1; testAbort?.abort();
       stopFollowingTrial(); trialSettingsForm?.destroy();
       regressionPanel?.dispose();

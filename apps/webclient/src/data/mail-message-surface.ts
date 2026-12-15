@@ -1,9 +1,13 @@
 import { createMailAttachmentsSurface, MAIL_ATTACHMENTS_STYLES, type MailAttachmentsCaller } from './mail-attachments-surface.js';
+import type { MailAttachmentVersionCaller } from './mail-attachment-version-review.js';
+import type { ChatFileListCaller } from '../chat/existing-file-picker.js';
 import { createMailFind, MAIL_FIND_STYLES } from './mail-find.js';
 import type { FilePreviewCallers } from '../files/file-preview.js';
 import type {
   CollectionRecord, MailConversationItem, MailConversationRequest, MailConversationSnapshot,
   MailMessageRef, MailMessageSnapshot, MailMessageState, MailMessageStateChange, MailMessageStateResult, MailDraft, MailDraftSummary,
+  MailAllInboxesRequest, MailAllInboxesResult, MailInboxListRequest, MailInboxListResult, MailSnoozeChangeRequest, MailSnoozeState,
+  ProjectConversationMailRef, MailMessageMoveRequest, MailMessageMoveResult, MailLabelCatalog, MailMessageLabelsChange,
 } from '@recued/contracts';
 import { deriveReplyAllValues, deriveForwardValues, normalizeMailReplyMessageId } from '@recued/contracts';
 import { e, formatClientDateTime, MAIL_COMPOSE_STYLES, renderActionIcon } from '@recued/ui-shared';
@@ -11,18 +15,29 @@ import { mountMailCompose, type MailComposeDeps, type MailComposeMount, type Mai
 import type { MailRecoveryEntry } from '../mail/compose-recovery.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { COLLECTION_DETAIL_HEADING_ATTR } from './collection-explorer.js';
+import { MAIL_READING_PANE_MEDIA } from './mail-reader-navigation.js';
 import type { SelectedContactContext } from '../contacts/contact-context.js';
 import { checkDraftOrigin, mailDraftOrigin } from './draft-origin.js';
-import { sameReminderMailReference } from '@recued/contracts';
+import { sameReminderMailReference, type ReminderMailReference } from '@recued/contracts';
 import { createMailFollowUpSurface, type MailFollowUpCallers } from '../mail/mail-follow-up-surface.js';
 import { mailDraftRecipients, readMailDraftPage } from '../mail/mail-draft-search.js';
+import { openMailSnoozeDialog } from '../mail/mail-snooze-dialog.js';
+import { openMailMoveFolderDialog } from '../mail/mail-move-folder-dialog.js';
+import { openMailLabelsDialog } from '../mail/mail-labels-dialog.js';
 
 export interface MailMessageCallers {
   followUps?: MailFollowUpCallers;
   attachments?: MailAttachmentsCaller;
+  attachmentVersion?: MailAttachmentVersionCaller;
   get?: (ref: MailMessageRef) => Promise<MailMessageSnapshot>;
   conversation?: (ref: MailConversationRequest) => Promise<MailConversationSnapshot>;
   updateState?: (input: MailMessageStateChange) => Promise<MailMessageStateResult>;
+  labels?: (input: { slug: string }) => Promise<MailLabelCatalog>;
+  updateLabels?: (input: MailMessageLabelsChange) => Promise<MailMessageStateResult>;
+  move?: (input: MailMessageMoveRequest) => Promise<MailMessageMoveResult>;
+  allInboxes?: (input: MailAllInboxesRequest) => Promise<MailAllInboxesResult>;
+  inboxList?: (input: MailInboxListRequest) => Promise<MailInboxListResult>;
+  snooze?: (input: MailSnoozeChangeRequest) => Promise<MailSnoozeState>;
 }
 interface MailConversationScroll {
   slug: string;
@@ -72,6 +87,56 @@ export const MAIL_MESSAGE_STYLES = MAIL_ATTACHMENTS_STYLES + MAIL_FIND_STYLES + 
 .data-mail-message-drafts small { color: var(--fg-muted); }
 .data-mail-message-body-tools { display: grid; justify-items: start; gap: 8px; }
 .data-mail-conversation-older { justify-self: start; }
+.data-mail-conversation--desktop { gap: 10px; }
+.data-mail-conversation--desktop .data-mail-conversation-head { gap: 4px; }
+.data-mail-conversation--desktop .data-mail-conversation-heading { align-items: center; }
+.data-mail-conversation--desktop .data-mail-conversation-toggle { padding: 10px 14px; gap: 3px 10px; }
+.data-mail-conversation--desktop .data-mail-conversation-layout { grid-template-columns: minmax(0, 1fr); }
+.data-mail-conversation--desktop .data-mail-message { gap: 8px; padding: 5px 14px 14px; }
+.data-mail-conversation--desktop .data-mail-conversation-messages { gap: 8px; }
+.data-mail-thread-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.data-mail-conversation--desktop .data-mail-conversation-index {
+  position: static; max-height: min(11rem, 35dvh); padding: 4px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); background: var(--surface);
+}
+.data-mail-conversation--desktop [hidden] { display: none !important; }
+.data-mail-conversation--desktop .data-mail-message-actions { gap: 6px; }
+.data-mail-conversation--desktop .data-mail-message-actions > .data-button {
+  min-height: 36px; padding: 6px 9px;
+}
+.data-mail-conversation--desktop .data-mail-message-actions > :is([data-mail-focus="reply"], [data-mail-focus="drafts"], [data-mail-focus="forward"]):not([aria-disabled="true"]) {
+  border-color: var(--accent); background: var(--accent); color: var(--on-accent, #fff);
+}
+.data-mail-conversation--desktop .data-mail-message-actions > [data-mail-focus="more"][aria-expanded="true"] {
+  border-color: var(--border-strong, var(--border)); background: var(--surface-sunk);
+}
+.data-mail-message-envelope { min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; }
+.data-mail-message-envelope > dl { flex: 0 0 100%; }
+.data-mail-message-envelope-button {
+  padding: 2px 0; border: 0; background: transparent; color: var(--accent); cursor: pointer; font: inherit; font-weight: 650;
+}
+.data-mail-message-envelope-button > span, .data-mail-thread-picker > span { display: inline-block; margin-inline-end: 5px; }
+:is(.data-mail-message-envelope-button, .data-mail-thread-picker)[aria-expanded="true"] > span { rotate: 90deg; }
+.data-mail-message-content { display: grid; align-items: start; gap: 12px; min-width: 0; }
+.data-mail-message-reading { display: grid; gap: 12px; min-width: 0; }
+.data-mail-message-reading > pre { padding-block: 10px 4px; }
+.data-mail-message-content:has(> .data-mail-message-secondary) { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); }
+.data-mail-message-reading, .data-mail-message-secondary { grid-row: 1; }
+.data-mail-message-reading { grid-column: 1; }
+.data-mail-conversation--desktop .data-mail-message-secondary {
+  grid-column: 2; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 8px; background: var(--surface-sunk);
+}
+.data-mail-message-action-group { display: grid; gap: 2px; min-width: 0; }
+.data-mail-message-action-group + .data-mail-message-action-group { padding-top: 6px; border-top: 1px solid var(--border); }
+.data-mail-message-action-group > h3 { margin: 0; padding: 3px 6px; font-size: 12px; color: var(--fg-muted); }
+.data-mail-conversation--desktop .data-mail-message-action-group > .data-button {
+  display: inline-flex; justify-content: flex-start; align-items: center; gap: 6px;
+  min-height: 32px; padding: 4px 6px; border-color: transparent; background: transparent;
+}
+.data-mail-conversation--desktop .data-mail-message-action-group > .data-button:hover:not(:disabled, [aria-disabled="true"]) {
+  border-color: var(--border); background: var(--surface);
+}
 @media (max-width: 720px) {
   .data-mail-conversation-layout { grid-template-columns: minmax(0, 1fr); }
   .data-mail-conversation-index { display: none; }
@@ -90,8 +155,11 @@ export const createMailMessageSurface = (opts: {
   callers: MailMessageCallers;
   onSearchEverywhere?(query: string): void;
   onCreateTask?(message: MailMessageSnapshot, isCurrent: () => boolean): Promise<void>;
+  onPurchaseRequest?(message: MailMessageSnapshot, attachments: ReturnType<ReturnType<typeof createMailAttachmentsSurface>['savedItems']>, isCurrent: () => boolean): void;
   onCreateNote?(message: MailMessageSnapshot, isCurrent: () => boolean): Promise<void>;
   onCreateEvent?(message: MailMessageSnapshot, isCurrent: () => boolean): void;
+  onAddTaskUpdate?(email: ReminderMailReference, subject: string, isCurrent: () => boolean): Promise<string | null>;
+  onLinkProject?(email: ProjectConversationMailRef, isCurrent: () => boolean): Promise<string | null>;
   onRemind?(message: MailMessageSnapshot, isCurrent: () => boolean): Promise<void>;
   reminderHtml?(message: MailMessageSnapshot): string;
   reminderLifecycle?: { beforeLeave(): boolean; hasDraft(): boolean; pending(): boolean; reset(): void };
@@ -103,12 +171,14 @@ export const createMailMessageSurface = (opts: {
   openReceivedReply?(ref: import('@recued/contracts').ReminderMailReference): void;
   onExistingEvent?(): boolean;
   files?: FilePreviewCallers;
+  listFiles?: ChatFileListCaller;
   compose?: MailComposeDeps;
   now?: () => number;
   timeZone?: () => string | undefined;
   actionAttr: string;
   onSelectedRecord?(slug: string, record: CollectionRecord): void;
-  onStateChanged?(slug: string, record: CollectionRecord): void;
+  onStateChanged?(slug: string, record: CollectionRecord, previousId?: string): void;
+  onSnoozeChanged?(slug: string): void;
   onStateChecked?(ref: MailMessageRef, state: MailMessageState): void;
   render(): void;
 }) => {
@@ -123,9 +193,12 @@ export const createMailMessageSurface = (opts: {
   let error: string | null = null, conversationError: string | null = null;
   let notice = '';
   let moreOpen = false, mutating = false, stateNeedsCheck = false;
+  let threadPickerOpen = false, messageDetailsOpen = false;
+  let snoozeDialog: AbortController | undefined;
+  let filingDialog: AbortController | undefined;
   let draftsOpen = false, checkingDrafts = false, draftCheckFailed = false, draftCheck = 0;
   let replyDrafts: MailDraftSummary[] = [];
-  let workOpening: 'task' | 'note' | 'event' | 'chat' | 'reminder' | null = null;
+  let workOpening: 'task' | 'note' | 'event' | 'chat' | 'reminder' | 'project' | 'task-update' | null = null;
   const chatContinuation = new Map<string, boolean | 'pending'>();
   let uncertainIdentity: string | null = null;
   let generation = 0, readGeneration = 0;
@@ -137,6 +210,7 @@ export const createMailMessageSurface = (opts: {
   let createGeneration = 0, createOpening = false;
   let createClosed: ((outcome: MailComposeSubmitOutcome | null, keptId?: string) => void) | null = null;
   let keptRecoveryId: string | undefined;
+  const desktopReader = opts.document.defaultView?.matchMedia?.(MAIL_READING_PANE_MEDIA);
   const action = (name: string): string => `${opts.actionAttr}="mail-message-${name}"`;
   const busy = (pending: boolean): string => pending ? ' aria-disabled="true" aria-busy="true"' : '';
   const paint = (): void => opts.render();
@@ -196,6 +270,7 @@ export const createMailMessageSurface = (opts: {
   };
   const find = createMailFind({ document: opts.document, root: opts.root, actionAttr: opts.actionAttr, render: paint, onSearchEverywhere: opts.onSearchEverywhere });
   const attachments = createMailAttachmentsSurface({ document: opts.document, get: opts.callers.attachments, files: opts.files,
+    version: opts.callers.attachmentVersion, listFiles: opts.listFiles,
     actionAttr: opts.actionAttr, render: paint });
   const focusComposeAction = (): void => {
     (opts.document.querySelector<HTMLButtonElement>(`[${opts.actionAttr}="mail-message-${composeTarget}"]`)
@@ -304,7 +379,8 @@ export const createMailMessageSurface = (opts: {
   }) : null;
   const scoped = (id: string): MailMessageRef => ({ slug: anchor!.slug, record_id: id,
     ...(expectedRead?.record_id === id && expectedRead.reminder_ref ? { expected_reminder_ref: expectedRead.reminder_ref } : {}),
-    ...(conversation?.incarnation ? { conversation: { thread_id: conversation.thread_id, incarnation: conversation.incarnation } } : {}),
+    ...(anchor?.conversation && id === anchor.record_id ? { conversation: anchor.conversation }
+      : conversation?.incarnation ? { conversation: { thread_id: conversation.thread_id, incarnation: conversation.incarnation } } : {}),
   });
   const syncSelectedRecord = (): void => {
     const selected = messages.find(message => message.record_id === ref?.record_id);
@@ -332,15 +408,17 @@ export const createMailMessageSurface = (opts: {
     snapshot = result;
     if (result.state?.verified) {
       messages = messages.map(message => message.record_id === current.record_id
-        ? { ...message, is_read: result.state!.is_read, is_flagged: result.state!.is_flagged } : message);
+        ? { ...message, is_read: result.state!.is_read, is_flagged: result.state!.is_flagged,
+          folder: result.state!.folder ?? message.folder } : message);
       syncSelectedRecord();
       opts.onStateChecked?.(current, result.state);
     }
   };
-  const read = async (): Promise<void> => {
+  const read = async (keepNotice = false): Promise<void> => {
     if (!ref || !opts.callers.get) return;
     const current = ref, root = generation, request = ++readGeneration;
-    loading = true; error = null; notice = '';
+    loading = true; error = null;
+    if (!keepNotice) notice = '';
     attachments.open(current, messages.find(message => message.record_id === current.record_id)?.has_attachments === true
       || snapshot?.forward?.original_message.has_attachments === true); paint();
     try {
@@ -358,8 +436,8 @@ export const createMailMessageSurface = (opts: {
   };
   const loadConversation = async (older = false): Promise<void> => {
     if (!anchor || !opts.callers.conversation || refreshing || olderLoading || mutating) return;
-    const current = !older && conversation && ref ? { slug: ref.slug, record_id: ref.record_id } : anchor, root = generation;
-    const prior = conversation;
+    const current = !older && conversation && ref ? scoped(ref.record_id) : anchor, root = generation;
+    const prior = conversation, binding = anchor.conversation, single = binding?.single_message;
     if (older) olderLoading = true; else refreshing = true;
     // Keep the retry control mounted while its request is pending.
     if (prior) conversationError = null;
@@ -367,12 +445,15 @@ export const createMailMessageSurface = (opts: {
     try {
       const result = await opts.callers.conversation({ ...current,
         ...(!prior && anchor.expected_reminder_ref ? { expected_incarnation: anchor.expected_reminder_ref.incarnation } : {}),
-        ...(prior ? { expected_thread_id: prior.thread_id, ...(prior.incarnation ? { expected_incarnation: prior.incarnation } : {}) } : {}),
+        ...(prior ? { expected_thread_id: prior.thread_id, ...(prior.incarnation ? { expected_incarnation: prior.incarnation } : {}) }
+          : binding ? { expected_incarnation: binding.incarnation, expected_thread_id: binding.thread_id } : {}),
         ...(older && prior?.next_before ? { before: prior.next_before } : {}),
       });
       if (disposed || root !== generation) return;
       if (result.slug !== current.slug || result.anchor.record_id !== current.record_id
         || prior && (result.thread_id !== prior.thread_id || result.incarnation !== prior.incarnation)
+        || binding && (result.thread_id !== binding.thread_id || result.incarnation !== binding.incarnation)
+        || single && (result.anchor.source_id !== single.source_id || result.anchor.received_at !== single.received_at)
         || anchor.expected_reminder_ref && (result.incarnation !== anchor.expected_reminder_ref.incarnation
           || result.anchor.record_id !== anchor.expected_reminder_ref.record_id || result.anchor.source_id !== anchor.expected_reminder_ref.source_id
           || result.anchor.received_at !== anchor.expected_reminder_ref.received_at)) {
@@ -384,6 +465,7 @@ export const createMailMessageSurface = (opts: {
       const retainedSelection = !older ? messages.find(message => message.record_id === ref?.record_id
         && message.record_id !== current.record_id) : undefined;
       anchor = current; conversation = result; olderLoaded = older; conversationError = null;
+      if (older && desktopReader?.matches) threadPickerOpen = true;
       if (!older) messages = [];
       merge([...(retainedSelection ? [retainedSelection] : []), ...result.messages, result.anchor]);
       if (!messages.some(message => message.record_id === ref?.record_id)) ref = scoped(current.record_id);
@@ -407,19 +489,24 @@ export const createMailMessageSurface = (opts: {
       ...(expected.reminder_ref ? { reminder_ref: expected.reminder_ref } : {}) } : null;
     generation++; readGeneration++; attachments.reset(); find.reset(); clearReplyDrafts();
     anchor = { slug: next.slug, record_id: next.record_id,
+      ...(next.conversation ? { conversation: next.conversation } : {}),
       ...(next.expected_reminder_ref ? { expected_reminder_ref: next.expected_reminder_ref } : {}) }; ref = anchor;
     conversation = null; messages = []; snapshot = null; expanded = true; olderLoaded = false;
     loading = false; opening = false; refreshing = false; olderLoading = false;
     error = null; conversationError = null; notice = '';
     moreOpen = false; mutating = false; stateNeedsCheck = false; uncertainIdentity = null;
+    threadPickerOpen = messageDetailsOpen = false;
     if (opts.callers.conversation) await loadConversation(); else await read();
   };
-  const select = (id: string, toggle: boolean): void => {
-    if (!anchor || !messages.some(message => message.record_id === id) || !beforeLeave() || opening) return;
-    if (ref?.record_id === id) { expanded = toggle ? !expanded : true; if (!expanded) { attachments.closePreview(); find.reset(); } paint(); return; }
+  const select = (id: string, toggle: boolean): boolean => {
+    if (!anchor || !messages.some(message => message.record_id === id) || !beforeLeave() || opening) return false;
+    threadPickerOpen = false;
+    if (ref?.record_id === id) { expanded = toggle ? !expanded : true; if (!expanded) { attachments.closePreview(); find.reset(); } paint(); return true; }
     attachments.closePreview(); find.reset(); clearReplyDrafts(); ref = scoped(id); snapshot = null; notice = ''; expanded = true;
     moreOpen = false; stateNeedsCheck = false; uncertainIdentity = null;
+    messageDetailsOpen = false;
     syncSelectedRecord(); void read();
+    return true;
   };
   const composeMessage = async (target: 'reply' | 'reply-all' | 'forward'): Promise<void> => {
     if (!ref || !snapshot || !opts.callers.get || opening || loading || refreshing || mutating || createOpening
@@ -434,39 +521,59 @@ export const createMailMessageSurface = (opts: {
       const [fresh] = await Promise.all([opts.callers.get(current), host.refresh()]);
       if (disposed || root !== generation || request !== readGeneration) return;
       acceptMessage(fresh, current);
+      const attachmentAnchor = { ...current, ...(fresh.reminder_ref ? { expected_reminder_ref: fresh.reminder_ref } : {}) };
       // A different sending mailbox cannot lend its capability to this action.
       if (target === 'forward') {
         if (!fresh.forward || !deriveForwardValues(fresh.forward)) error = fresh.forward_unavailable_reason ?? 'Forward is no longer available for this email. Refresh the email to try again.';
-        else if (fresh.forward.original_source_id !== current.slug || !host.openForward(fresh.forward)) error = 'Sending is unavailable for this mailbox. Check its connection before forwarding.';
+        else if (fresh.forward.original_source_id !== current.slug || !host.openForward(fresh.forward, attachmentAnchor)) error = 'Sending is unavailable for this mailbox. Check its connection before forwarding.';
       } else if (!fresh.reply) error = fresh.reply_unavailable_reason ?? 'Reply is unavailable for this email.';
       else if (target === 'reply-all' && !deriveReplyAllValues(fresh.reply)) error = 'Reply all is no longer available for this email. Review the recipients or use Reply.';
-      else if (fresh.reply.original_source_id !== current.slug || !host.openReply(fresh.reply, target === 'reply-all' ? 'all' : 'sender')) error = 'Sending is unavailable for this mailbox. Check its connection before replying.';
+      else if (fresh.reply.original_source_id !== current.slug
+        || !host.openReply(fresh.reply, target === 'reply-all' ? 'all' : 'sender', {
+          ref: { ...attachmentAnchor, ...(fresh.conversation ? { conversation: fresh.conversation } : {}) },
+          received_at: fresh.received_at,
+        })) {
+        error = 'Sending is unavailable for this mailbox. Check its connection before replying.';
+      }
     } catch (err) { if (!disposed && root === generation && request === readGeneration) error = humanizeRpcError(err); }
     finally { if (!disposed && root === generation && request === readGeneration) { opening = false; paint(); } }
   };
-  const changeState = async (kind: 'read' | 'star'): Promise<void> => {
+  type StateChangeKind = MailMessageStateChange['change']['kind'];
+  const stateValue = (state: MailMessageState, kind: StateChangeKind): boolean | undefined => {
+    if (kind === 'inbox') return state.folder === undefined ? undefined : state.folder === 'INBOX';
+    return kind === 'read' ? state.is_read : state.is_flagged;
+  };
+  const reflectsMessage = (result: MailMessageStateResult, ref: MailMessageRef, identity: string): boolean =>
+    result.slug === ref.slug && result.record_id === ref.record_id && result.record?.record_id === ref.record_id
+    && result.state?.verified === true && result.state.identity === identity
+    && (result.state.folder === undefined || result.record.hot_fields.folder === result.state.folder)
+    && result.record.hot_fields.is_read === result.state.is_read && result.record.hot_fields.is_flagged === result.state.is_flagged;
+  const reflectStateChange = (result: MailMessageStateResult): void => {
+    if (snapshot) snapshot = { ...snapshot, state: result.state };
+    messages = messages.map(message => message.record_id === result.record_id ? { ...message,
+      is_read: result.state.is_read, is_flagged: result.state.is_flagged,
+      modified_at: result.record.modified_at ?? message.modified_at,
+      folder: typeof result.record.hot_fields.folder === 'string' ? result.record.hot_fields.folder : message.folder } : message);
+    syncSelectedRecord(); opts.onStateChanged?.(result.slug, result.record);
+  };
+  const changeState = async (kind: StateChangeKind): Promise<void> => {
     const state = snapshot?.state;
     if (!ref || !state?.identity || !state.verified || !opts.callers.updateState || stateNeedsCheck
-      || mutating || loading || opening || refreshing || olderLoading || compose?.state().dialog
-      || !(kind === 'read' ? state.can_mark : state.can_flag)) return;
-    const current = ref, root = generation, value = !(kind === 'read' ? state.is_read : state.is_flagged);
+      || mutating || loading || opening || refreshing || olderLoading || compose?.state().dialog) return;
+    const allowed = kind === 'inbox' ? state.can_change_inbox : kind === 'read' ? state.can_mark : state.can_flag;
+    const previous = stateValue(state, kind);
+    if (!allowed || previous === undefined) return;
+    const current = ref, root = generation, value = !previous;
     mutating = true; moreOpen = false; error = null; notice = ''; readGeneration++; paint();
     try {
       const result = await opts.callers.updateState({ ...current, expected_identity: state.identity, change: { kind, value } });
       if (disposed || root !== generation) return;
-      if (result.slug !== current.slug || result.record_id !== current.record_id || result.record?.record_id !== current.record_id
-        || !result.state?.verified || result.state.identity !== state.identity
-        || (kind === 'read' ? result.state.is_read : result.state.is_flagged) !== value
-        || result.record.hot_fields.is_read !== result.state.is_read || result.record.hot_fields.is_flagged !== result.state.is_flagged) {
+      if (!reflectsMessage(result, current, state.identity) || stateValue(result.state, kind) !== value) {
         throw new Error('The email change could not be confirmed.');
       }
-      if (snapshot) snapshot = { ...snapshot, state: result.state };
-      messages = messages.map(message => message.record_id === current.record_id ? { ...message,
-        is_read: result.state.is_read, is_flagged: result.state.is_flagged,
-        modified_at: result.record.modified_at ?? message.modified_at,
-        folder: typeof result.record.hot_fields.folder === 'string' ? result.record.hot_fields.folder : message.folder } : message);
-      syncSelectedRecord(); opts.onStateChanged?.(current.slug, result.record);
-      notice = kind === 'read' ? value ? 'Marked as read.' : 'Marked as unread.' : value ? 'Email starred.' : 'Star removed.';
+      reflectStateChange(result);
+      notice = kind === 'inbox' ? value ? 'Moved to Inbox.' : 'Archived.'
+        : kind === 'read' ? value ? 'Marked as read.' : 'Marked as unread.' : value ? 'Email starred.' : 'Star removed.';
     } catch (err) {
       if (disposed || root !== generation) return;
       stateNeedsCheck = true; uncertainIdentity = state.identity;
@@ -475,6 +582,99 @@ export const createMailMessageSurface = (opts: {
       if (!disposed && root === generation) { mutating = false; paint(); }
     }
   };
+  const openLabels = async (opener?: HTMLElement): Promise<void> => {
+    const selected = ref, state = snapshot?.state, { labels, updateLabels } = opts.callers, visit = generation;
+    if (!selected || !state?.identity || !state.verified || !state.can_change_labels || !state.labels || !labels || !updateLabels
+      || stateNeedsCheck || filingDialog || loading || opening || refreshing || olderLoading || !beforeLeave()) return;
+    const identity = state.identity;
+    const current = () => !disposed && visit === generation && selected === ref;
+    const controller = new AbortController();
+    filingDialog = controller;
+    opener?.focus({ preventScroll: true });
+    const result = await openMailLabelsDialog({
+      doc: opts.document, signal: controller.signal, initial: state.labels,
+      list: async () => {
+        const catalog = await labels({ slug: selected.slug });
+        if (catalog.slug !== selected.slug || selected.conversation && catalog.incarnation !== selected.conversation.incarnation) {
+          throw new Error('This mailbox changed. Reopen the email to check its labels.');
+        }
+        return catalog;
+      },
+      save: async delta => {
+        mutating = true; readGeneration++;
+        const saved = await updateLabels({ ...selected, expected_identity: identity, ...delta });
+        const labelIds = saved.state?.labels;
+        const recordLabels = saved.record?.hot_fields.labels;
+        const reflected = Array.isArray(recordLabels) ? recordLabels : [];
+        if (!reflectsMessage(saved, selected, identity) || !labelIds || labelIds.length !== reflected.length
+          || labelIds.some(id => !reflected.includes(id)) || delta.add_labels.some(id => !labelIds.includes(id))
+          || delta.remove_labels.some(id => labelIds.includes(id))) {
+          throw new Error('Gmail did not confirm the label changes.');
+        }
+        return saved;
+      },
+    });
+    if (filingDialog === controller) filingDialog = undefined;
+    if (!current() || !result) return;
+    mutating = false; moreOpen = false; error = null; notice = '';
+    if ('saved' in result) {
+      reflectStateChange(result.saved);
+      notice = 'Labels updated.';
+    } else {
+      stateNeedsCheck = true; uncertainIdentity = identity;
+      error = `${result.error} Refresh this email to check its labels.`;
+    }
+    paint();
+    opts.root?.querySelector<HTMLElement>('[data-mail-focus="more"]')?.focus({ preventScroll: true });
+  };
+  const openMoveFolder = async (opener?: HTMLElement): Promise<void> => {
+    const selected = ref, state = snapshot?.state, call = opts.callers.move, visit = generation;
+    if (!selected || !state?.identity || !state.can_move_to_folder || !state.verified || !call || stateNeedsCheck
+      || filingDialog || loading || opening || refreshing || olderLoading || !beforeLeave()) return;
+    const current = () => !disposed && visit === generation && selected === ref;
+    const controller = new AbortController();
+    filingDialog = controller;
+    opener?.focus({ preventScroll: true });
+    const result = await openMailMoveFolderDialog({
+      doc: opts.document, ref: selected, identity: state.identity, call, signal: controller.signal,
+      onMoving: value => { if (current()) mutating = value; },
+    });
+    if (filingDialog === controller) filingDialog = undefined;
+    if (!current()) return;
+    if (!result) {
+      if (!opener?.isConnected) opts.root?.querySelector<HTMLElement>('[data-mail-focus="move-folder"]')?.focus({ preventScroll: true });
+      return;
+    }
+
+    const { record, destination } = result;
+    const item = messages.find(message => message.record_id === selected.record_id);
+    if (item) {
+      const moved = { ...item, record_id: record.record_id, source_id: record.source_id, folder: destination.id,
+        modified_at: record.modified_at ?? item.modified_at,
+        is_read: record.hot_fields.is_read === true, is_flagged: record.hot_fields.is_flagged === true };
+      messages = messages.filter(message => message.record_id !== item.record_id && message.record_id !== moved.record_id);
+      merge([moved]);
+      if (conversation) conversation = { ...conversation, messages,
+        anchor: conversation.anchor.record_id === item.record_id ? moved : conversation.anchor,
+        ...(conversation.next_before?.record_id === item.record_id
+          ? { next_before: { ...conversation.next_before, record_id: moved.record_id } } : {}) };
+    }
+
+    const scope = selected.conversation;
+    anchor = { slug: selected.slug, record_id: record.record_id, ...(scope ? {
+      conversation: scope.thread_id === null ? { ...scope, single_message: {
+        source_id: record.source_id, received_at: record.received_at,
+      } } : scope,
+    } : {}) };
+    ref = anchor; expectedRead = null;
+    snapshot = null; moreOpen = false; stateNeedsCheck = false; uncertainIdentity = null;
+    notice = `Moved to ${destination.name}.`;
+    attachments.reset(); find.reset(); clearReplyDrafts();
+    opts.onStateChanged?.(selected.slug, record, selected.record_id);
+    void read(true);
+    opts.root?.querySelector<HTMLElement>('[data-mail-focus="more"]')?.focus({ preventScroll: true });
+  };
+
   const createWork = async (kind: 'task' | 'note'): Promise<void> => {
     const create = kind === 'task' ? opts.onCreateTask : opts.onCreateNote;
     if (!snapshot || !create || workOpening || loading || opening || refreshing || olderLoading || mutating || !beforeLeave()) return;
@@ -484,6 +684,49 @@ export const createMailMessageSurface = (opts: {
     try { await create(message, isCurrent); }
     catch (cause) { if (isCurrent()) error = humanizeRpcError(cause); }
     finally { if (!disposed && root === generation) { workOpening = null; paint(); } }
+  };
+  const addTaskUpdate = async (): Promise<void> => {
+    const update = opts.onAddTaskUpdate, message = snapshot, email = message?.reminder_ref;
+    if (!update || !ref || !message?.task_update_available || !email || workOpening || loading
+      || opening || refreshing || olderLoading || mutating || !beforeLeave()) return;
+    const root = generation;
+    const current = () => !disposed && root === generation && ref?.slug === email.slug && ref.record_id === email.record_id
+      && !!snapshot?.reminder_ref && sameReminderMailReference(snapshot.reminder_ref, email);
+    workOpening = 'task-update'; moreOpen = false; error = null; notice = ''; paint();
+    try {
+      const task = await update(email, message.subject, current);
+      if (task && current()) notice = `Update saved to ${task}.`;
+    } catch (cause) {
+      if (current()) error = humanizeRpcError(cause);
+    } finally {
+      if (!disposed && root === generation) {
+        workOpening = null; paint();
+        if (current()) (opts.root ?? opts.document).querySelector<HTMLElement>('[data-mail-focus="more"]')?.focus({ preventScroll: true });
+      }
+    }
+  };
+  const linkToProject = async (): Promise<void> => {
+    const link = opts.onLinkProject, scope = conversation;
+    if (!link || !ref || !snapshot || !scope?.incarnation || workOpening || loading
+      || opening || refreshing || olderLoading || mutating || !beforeLeave()) return;
+    const current = ref, root = generation;
+    const isCurrent = () => !disposed && root === generation && ref?.slug === current.slug && ref.record_id === current.record_id
+      && conversation?.incarnation === scope.incarnation && conversation.thread_id === scope.thread_id;
+    const email: ProjectConversationMailRef = { slug: current.slug, record_id: current.record_id,
+      conversation: { thread_id: scope.thread_id, incarnation: scope.incarnation,
+        ...(scope.thread_id === null ? { single_message: { source_id: scope.anchor.source_id, received_at: scope.anchor.received_at } } : {}) } };
+    workOpening = 'project'; moreOpen = false; error = null; notice = ''; paint();
+    try {
+      const title = await link(email, isCurrent);
+      if (title && isCurrent()) notice = `Conversation linked to ${title}.`;
+    } catch (cause) {
+      if (isCurrent()) error = humanizeRpcError(cause);
+    } finally {
+      if (!disposed && root === generation) {
+        workOpening = null; paint();
+        if (isCurrent()) (opts.root ?? opts.document).querySelector<HTMLElement>('[data-mail-focus="more"]')?.focus({ preventScroll: true });
+      }
+    }
   };
   const chatAbout = async (): Promise<void> => {
     if (!ref || !snapshot || !opts.onChat || workOpening || loading || opening || refreshing || olderLoading || mutating || !beforeLeave()) return;
@@ -509,7 +752,52 @@ export const createMailMessageSurface = (opts: {
     } catch (cause) { if (owns()) error = humanizeRpcError(cause); }
     finally { if (!disposed && root === generation) { workOpening = null; paint(); } }
   };
-  const renderMessage = (): string => {
+  const changeSnooze = async (returnNow: boolean, opener?: HTMLElement): Promise<void> => {
+    const thread = conversation, selected = ref, call = opts.callers.snooze, root = generation;
+    if (!thread?.thread_id || !thread.incarnation || !thread.snooze || !selected || !call || !beforeLeave()
+      || loading || opening || refreshing || olderLoading || workOpening || snoozeDialog
+      || returnNow !== (thread.snooze.until !== null)) return;
+    const identity = { slug: selected.slug, record_id: selected.record_id, expected_thread_id: thread.thread_id,
+      expected_incarnation: thread.incarnation, expected_revision: thread.snooze.revision };
+    const isCurrent = () => !disposed && root === generation && ref === selected;
+    const save = async (choice: { action: 'return' } | { action: 'snooze'; until: number }) => {
+      if (!isCurrent()) throw new Error('The conversation changed. Open it again from Mail.');
+      mutating = true; error = null; notice = ''; paint();
+      try {
+        const result = await call({ ...identity, ...choice });
+        if (!isCurrent()) return;
+        if (!result?.revision || result.revision === identity.expected_revision
+          || result.until !== (choice.action === 'snooze' ? choice.until : null)) {
+          throw new Error('The snooze could not be confirmed. Refresh the conversation to check its status.');
+        }
+        conversation = { ...thread, snooze: result };
+        notice = choice.action === 'return' ? 'Snooze cleared.' : 'Conversation snoozed.';
+        moreOpen = false;
+        opts.onSnoozeChanged?.(selected.slug);
+      } finally {
+        if (isCurrent()) { mutating = false; paint(); }
+      }
+    };
+    if (returnNow) {
+      try { await save({ action: 'return' }); }
+      catch (cause) { if (isCurrent()) { error = humanizeRpcError(cause); paint(); } }
+      return;
+    }
+    opener?.focus({ preventScroll: true });
+    const visit = new AbortController();
+    snoozeDialog = visit;
+    try {
+      await openMailSnoozeDialog({ doc: opts.document, now: opts.now ?? Date.now, signal: visit.signal,
+        save: until => save({ action: 'snooze', until }) });
+    } finally {
+      if (snoozeDialog === visit) snoozeDialog = undefined;
+      if (isCurrent() && !opener?.isConnected) {
+        opts.root?.querySelector<HTMLElement>(`[${opts.actionAttr}="mail-message-${moreOpen ? 'snooze' : 'more'}"]`)
+          ?.focus({ preventScroll: true });
+      }
+    }
+  };
+  const renderMessage = (desktop: boolean, readerActions: string): string => {
     const state = snapshot?.state;
     const pending = loading || opening || refreshing || olderLoading || mutating || createOpening || workOpening !== null;
     const button = (name: string, label: string, icon?: Parameters<typeof renderActionIcon>[0], disabled = pending): string =>
@@ -528,65 +816,108 @@ export const createMailMessageSurface = (opts: {
       </button>`).join('')}
     </div>` : '';
     const primary = draftAction || reply || forward;
-    const menuActions = [
+    const responseActions = [
       draftAction && canReply ? button('reply', 'Start another reply', 'reply', pending || checkingDrafts) : '',
       canReply && snapshot?.reply && deriveReplyAllValues(snapshot.reply)
         ? button('reply-all', opening && composeTarget === 'reply-all' ? 'Checking reply…' : 'Reply all', 'reply-all') : '',
       primary !== forward ? forward : '',
+    ].join('');
+    const workActions = [
       snapshot && ref && opts.followWorkHref ? `<a class="data-button" data-mail-focus="follow-work" href="${e(opts.followWorkHref(ref))}">Follow this work</a>` : '',
       snapshot?.reminder_ref && followUps && messages.find(item => item.record_id === snapshot!.record_id)?.direction === 'outbound'
         ? button('follow-up', 'Follow up if no reply') : '',
       snapshot?.reminder_ref && opts.onRemind ? button('remind', workOpening === 'reminder' ? 'Checking reminders…' : 'Remind me') : '',
+    ].join('');
+    const snooze = conversation?.snooze && opts.callers.snooze
+      ? conversation.snooze.until === null ? button('snooze', 'Snooze until…') : button('snooze-return', 'Return now') : '';
+    const linkedWorkActions = [
+      snapshot?.task_update_available && snapshot.reminder_ref && opts.onAddTaskUpdate ? button('task-update', 'Add task update') : '',
       snapshot && opts.onCreateTask ? button('create-task', workOpening === 'task' ? 'Opening task…' : 'Create task') : '',
       snapshot && opts.onCreateNote ? button('create-note', workOpening === 'note' ? 'Opening note…' : 'Add note') : '',
+      snapshot && opts.onPurchaseRequest ? button('purchase-request', 'Request a purchase…') : '',
+      snapshot && conversation?.incarnation && opts.onLinkProject ? button('link-project', 'Link to project') : '',
       snapshot && opts.onCreateEvent && opts.callers.get ? button('create-event', workOpening === 'event' ? 'Checking email…' : 'Create event', 'booking') : '',
+    ].join('');
+    const mailboxActions = [
+      state?.can_change_labels && opts.callers.labels && opts.callers.updateLabels
+        ? button('labels', 'Labels', undefined, pending || stateNeedsCheck) : '',
+      state?.can_move_to_folder && opts.callers.move ? button('move-folder', 'Move to folder', undefined, pending || stateNeedsCheck) : '',
       state && opts.callers.updateState ? `<button type="button" class="data-button" data-mail-focus="mark" ${action('mark')}${pending || stateNeedsCheck || !state.can_mark ? ' disabled' : ''}>${state.is_read ? 'Mark as unread' : 'Mark as read'}</button>
         <button type="button" class="data-button" data-mail-focus="star" ${action('star')}${pending || stateNeedsCheck || !state.can_flag ? ' disabled' : ''}>${state.is_flagged ? 'Remove star' : 'Star email'}</button>
+        ${state.can_change_inbox && state.folder !== undefined
+          ? `<button type="button" class="data-button" data-mail-focus="inbox" ${action('inbox')}${pending || stateNeedsCheck ? ' disabled' : ''}>${state.folder === 'INBOX' ? 'Archive' : 'Move to Inbox'}</button>` : ''}
         ${stateNeedsCheck ? '<p class="data-mail-message-note">Refresh this email to check whether the change was applied.</p>' : state.unavailable_reason ? `<p class="data-mail-message-note">${e(state.unavailable_reason)}</p>` : ''}` : '',
+    ].join('');
+    const refreshActions = [
       snapshot ? button('refresh', 'Refresh email', 'refresh') : '',
       draftCheckFailed ? button('retry-drafts', 'Retry saved drafts') : '',
     ].join('');
-    const more = menuActions ? `<div class="data-mail-message-more">
-      <button type="button" class="data-button" data-mail-focus="more" ${action('more')} aria-expanded="${moreOpen}"${busy(pending)}>${renderActionIcon('more')}<span>More</span></button>
-      ${moreOpen ? `<div class="data-mail-message-menu" role="group" aria-label="Email actions">${menuActions}</div>` : ''}</div>` : '';
+    const groups = [
+      ['Reply and forward', responseActions],
+      ['Follow-up and work', workActions + linkedWorkActions + readerActions],
+      ['Mailbox', snooze + mailboxActions],
+      ['Refresh', refreshActions],
+    ].filter(([, html]) => html);
+    const menuActions = desktop
+      ? groups.map(([label, html]) => `<section class="data-mail-message-action-group"><h3>${label}</h3>${html}</section>`).join('')
+      : responseActions + workActions + snooze + linkedWorkActions + mailboxActions + refreshActions;
+    const menu = moreOpen && menuActions ? `<div id="mail-email-actions" class="data-mail-message-menu${desktop ? ' data-mail-message-secondary' : ''}"
+      role="group" aria-label="Email actions">${menuActions}</div>` : '';
+    const moreButton = menuActions ? `<button type="button" class="data-button" data-mail-focus="more" ${action('more')} aria-expanded="${moreOpen}"
+      ${menu ? 'aria-controls="mail-email-actions"' : ''}${busy(pending)}>${renderActionIcon('more')}<span>More</span></button>` : '';
     const controls = `<div class="data-mail-message-actions">${primary}
       ${snapshot && ref && opts.onChat ? button('chat', workOpening === 'chat' ? 'Opening chat…' : chatLabel(ref)) : ''}
-      ${more}${draftChoices}${snapshot ? '' : button('refresh', 'Refresh email', 'refresh')}</div>`;
+      ${desktop ? moreButton : moreButton ? `<div class="data-mail-message-more">${moreButton}${menu}</div>` : ''}
+      ${desktop && snapshot?.body != null ? find.renderTrigger() : ''}
+      ${draftChoices}${snapshot ? '' : button('refresh', 'Refresh email', 'refresh')}</div>`;
+    const readStatus = state ? `<p class="data-mail-message-note" aria-label="Email status">${stateNeedsCheck ? 'Last confirmed: ' : state.verified ? '' : 'Last synced: '}${state.is_read ? 'Read' : 'Unread'}${state.is_flagged ? ' · Starred' : ''}</p>` : '';
+    const envelope = snapshot ? `<dl${desktop ? ` id="mail-envelope"${messageDetailsOpen ? '' : ' hidden'}` : ''}><dt>From</dt><dd>${e(snapshot.from)}</dd><dt>To</dt><dd>${e(snapshot.to.join(', '))}</dd>
+      ${snapshot.cc.length ? `<dt>Cc</dt><dd>${e(snapshot.cc.join(', '))}</dd>` : ''}</dl>` : '';
+    const messageDetails = desktop && snapshot ? `<div class="data-mail-message-envelope">
+      <button type="button" class="data-mail-message-envelope-button" ${action('details')} data-mail-focus="message-details"
+        aria-expanded="${messageDetailsOpen}" aria-controls="mail-envelope"><span aria-hidden="true">▸</span>Message details</button>
+      ${readStatus}${envelope}</div>` : readStatus + envelope;
+    const reading = `${!snapshot ? '' : snapshot.body === null ? '<p role="status">The email body is unavailable.</p>' : `
+      ${desktop ? '' : `<div class="data-mail-message-body-tools">${find.renderTrigger()}</div>`}
+      <pre data-mail-message-body tabindex="0" aria-label="Email text">\n${find.renderBody()}</pre>`}
+      ${snapshot ? opts.reminderHtml?.(snapshot) ?? '' : ''}
+      ${attachments.render()}`;
     return `<article class="data-mail-message" aria-label="Email message" aria-busy="${loading}">
       ${controls}${loading ? '<p role="status">Reading email…</p>' : ''}${error ? `<p role="alert" tabindex="-1" data-mail-focus="error">${e(error)}</p>` : ''}
       ${notice ? `<p role="status">${e(notice)}</p>` : ''}
+      ${conversation?.snooze?.until != null ? `<p class="data-mail-message-note">Snoozed until ${e(formatClientDateTime(conversation.snooze.until, { includeSeconds: false }))}</p>` : ''}
       ${draftCheckFailed ? '<p class="data-mail-message-note" role="status">Saved replies could not be checked. Retry from More.</p>' : ''}
       ${mutating ? '<p role="status">Updating email…</p>' : ''}
-      ${state ? `<p class="data-mail-message-note" aria-label="Email status">${stateNeedsCheck ? 'Last confirmed: ' : state.verified ? '' : 'Last synced: '}${state.is_read ? 'Read' : 'Unread'}${state.is_flagged ? ' · Starred' : ''}</p>` : ''}
-      ${snapshot ? `<dl><dt>From</dt><dd>${e(snapshot.from)}</dd><dt>To</dt><dd>${e(snapshot.to.join(', '))}</dd>
-        ${snapshot.cc.length ? `<dt>Cc</dt><dd>${e(snapshot.cc.join(', '))}</dd>` : ''}</dl>
-      ${snapshot.reply_unavailable_reason ? `<p class="data-mail-message-note">${e(snapshot.reply_unavailable_reason)}</p>` : ''}
-      ${snapshot.forward_unavailable_reason && snapshot.forward_unavailable_reason !== snapshot.reply_unavailable_reason ? `<p class="data-mail-message-note">${e(snapshot.forward_unavailable_reason)}</p>` : ''}
-      ${snapshot.read === 'stored' ? '<p class="data-mail-message-note">Showing the stored copy.</p>' : ''}
-      ${snapshot.body_truncated ? '<p role="status" class="data-mail-message-note">Showing the beginning of this long email. AI reply drafting is unavailable for a partial message.</p>' : ''}
-      ${snapshot.body === null ? '<p role="status">The email body is unavailable.</p>' : `<div class="data-mail-message-body-tools">${find.renderTrigger()}</div><pre data-mail-message-body tabindex="0" aria-label="Email text">
-${find.renderBody()}</pre>`}` : ''}
-      ${snapshot ? opts.reminderHtml?.(snapshot) ?? '' : ''}
-      ${attachments.render()}
+      ${messageDetails}
+      ${snapshot?.reply_unavailable_reason ? `<p class="data-mail-message-note">${e(snapshot.reply_unavailable_reason)}</p>` : ''}
+      ${snapshot?.forward_unavailable_reason && snapshot.forward_unavailable_reason !== snapshot.reply_unavailable_reason ? `<p class="data-mail-message-note">${e(snapshot.forward_unavailable_reason)}</p>` : ''}
+      ${snapshot?.read === 'stored' ? '<p class="data-mail-message-note">Showing the stored copy.</p>' : ''}
+      ${snapshot?.body_truncated ? '<p role="status" class="data-mail-message-note">Showing the beginning of this long email. AI reply drafting is unavailable for a partial message.</p>' : ''}
+      ${desktop ? `<div class="data-mail-message-content">${menu}<div class="data-mail-message-reading">${reading}</div></div>` : reading}
     </article>`;
   };
   const reset = (): void => {
+    snoozeDialog?.abort(); snoozeDialog = undefined;
+    filingDialog?.abort(); filingDialog = undefined;
     opts.reminderLifecycle?.reset(); followUps?.reset();
     attachments.reset(); find.reset(); clearReplyDrafts(); generation++; readGeneration++; anchor = null; ref = null; conversation = null; messages = []; snapshot = null; expectedRead = null;
     chatContinuation.clear();
     cancelCreateOpen();
     loading = false; opening = false; refreshing = false; olderLoading = false; olderLoaded = false; error = null; conversationError = null; notice = '';
     moreOpen = false; mutating = false; workOpening = null; stateNeedsCheck = false; uncertainIdentity = null;
+    threadPickerOpen = messageDetailsOpen = false;
     if (!compose?.state().dialog) { composeTarget = 'reply'; createClosed = null; }
   };
   const snapshotReading = () => {
     if (!anchor || !ref || !snapshot || loading || opening || refreshing || olderLoading || mutating) return null;
-    return { anchor, ref, conversation, messages: [...messages], expanded, olderLoaded, moreOpen, snapshot };
+    return { anchor, ref, conversation, messages: [...messages], expanded, olderLoaded, moreOpen,
+      threadPickerOpen, messageDetailsOpen, snapshot };
   };
   const resumeReading = async (saved: NonNullable<ReturnType<typeof snapshotReading>>): Promise<void> => {
       if (disposed) return;
       reset(); anchor = saved.anchor; ref = saved.ref; conversation = saved.conversation; messages = saved.messages;
       expanded = saved.expanded; olderLoaded = saved.olderLoaded; moreOpen = saved.moreOpen;
+      threadPickerOpen = saved.threadPickerOpen; messageDetailsOpen = saved.messageDetailsOpen;
       expectedRead = { record_id: saved.snapshot.record_id, received_at: saved.snapshot.received_at, state: saved.snapshot.state,
         ...(saved.snapshot.reminder_ref ? { reminder_ref: saved.snapshot.reminder_ref } : {}) };
       // The retained index is reading context. Re-read the selected body using
@@ -686,20 +1017,34 @@ ${find.renderBody()}</pre>`}` : ''}
     hasSnapshot: () => ref !== null,
     linkedFromIncarnation: () => conversation?.incarnation ?? null,
     recentSnapshot: () => !loading && !opening && !refreshing && !olderLoading ? snapshot : null,
-    render: (): string => {
+    render: (readerActions = ''): string => {
       if (!opts.callers.get || !ref) return '';
+      const desktop = desktopReader?.matches === true;
+      const conversationClass = desktop ? 'data-mail-conversation data-mail-conversation--desktop' : 'data-mail-conversation';
       find.setMessage(JSON.stringify([ref.slug, ref.record_id, conversation?.incarnation ?? snapshot?.state?.identity ?? null]),
         expanded ? snapshot?.body ?? null : null, snapshot?.body_truncated);
-      if (!conversation) return `<section class="data-mail-conversation">
+      if (!conversation) return `<section class="${conversationClass}">
         ${snapshot ? `<h2 ${COLLECTION_DETAIL_HEADING_ATTR} tabindex="-1">${e(snapshot.subject || '(No subject)')}</h2>` : ''}
         ${refreshing ? '<p role="status">Loading conversation…</p>' : ''}
         ${conversationError ? `<p role="alert">${e(conversationError)}</p><button type="button" class="data-button" data-mail-focus="conversation-refresh" ${action('conversation-refresh')}${busy(refreshing)}>Retry conversation</button>` : ''}
-        ${find.renderBar()}${renderMessage()}
+        ${find.renderBar()}${renderMessage(desktop, readerActions)}
       </section>`;
       const subject = conversation.anchor.subject;
       const label = (message: MailConversationItem): string => message.direction === 'outbound' ? 'Sent' : message.direction === 'inbound' ? 'Received' : 'Email';
       const sender = (message: MailConversationItem): string => message.direction === 'outbound' ? `You${message.to.length ? ` → ${message.to.slice(0, 2).join(', ')}${message.to.length > 2 ? ` +${message.to.length - 2} more` : ''}` : ''}` : message.from || 'Unknown sender';
-      return `<section class="data-mail-conversation" aria-label="Email conversation">
+      const older = conversation.next_before
+        ? `<button type="button" class="data-button data-mail-conversation-older" data-mail-focus="older" ${action('older')}${busy(olderLoading || refreshing || opening || mutating)}>${olderLoading ? 'Loading older messages…' : 'Load older messages'}</button>`
+        : olderLoaded ? '<p class="data-mail-message-note" role="status" tabindex="-1" data-mail-focus="older">All available synced messages are loaded.</p>' : '';
+      const index = `<nav id="mail-conversation-index" class="data-mail-conversation-index" aria-label="Messages in this conversation"${desktop && !threadPickerOpen ? ' hidden' : ''}>
+        ${messages.map(message => `<button type="button" ${action('select')} data-mail-record="${e(message.record_id)}" data-mail-focus="index:${e(message.record_id)}" aria-current="${ref!.record_id === message.record_id}"><strong>${e(sender(message))}</strong><span>${label(message)}${!message.is_read ? ' · Unread' : ''}${message.is_flagged ? ' · Starred' : ''} · ${e(formatClientDateTime(message.received_at))}</span></button>`).join('')}
+      </nav>`;
+      const picker = messages.length > 1 ? `<button type="button" class="data-button data-mail-thread-picker" data-mail-focus="thread-picker"
+        ${action('thread-picker')} aria-expanded="${threadPickerOpen}" aria-controls="mail-conversation-index"><span aria-hidden="true">▸</span>Messages (${messages.length})</button>` : '';
+      const threadControls = desktop && (picker || older)
+        ? `<div class="data-mail-thread-tools">${picker}${older}</div>${picker ? index : ''}` : older;
+      const currentMessage = desktop ? messages.find(message => message.record_id === ref!.record_id) : undefined;
+      const cards = currentMessage ? [currentMessage, ...messages.filter(message => message !== currentMessage)] : messages;
+      return `<section class="${conversationClass}" aria-label="Email conversation">
         <header class="data-mail-conversation-head">
           <div class="data-mail-conversation-heading"><h2 ${COLLECTION_DETAIL_HEADING_ATTR} tabindex="-1">${e(conversation.anchor.subject || '(No subject)')}</h2>
           <button type="button" class="data-button" data-mail-focus="conversation-refresh" ${action('conversation-refresh')}${busy(refreshing || olderLoading || opening || mutating)}>${refreshing ? 'Refreshing…' : 'Refresh conversation'}</button></div>
@@ -708,10 +1053,10 @@ ${find.renderBody()}</pre>`}` : ''}
         </header>
         ${find.renderBar()}
         ${conversationError ? `<p role="alert">${e(conversationError)}</p>` : ''}
-        ${conversation.next_before ? `<button type="button" class="data-button data-mail-conversation-older" data-mail-focus="older" ${action('older')}${busy(olderLoading || refreshing || opening || mutating)}>${olderLoading ? 'Loading older messages…' : 'Load older messages'}</button>` : olderLoaded ? '<p class="data-mail-message-note" role="status" tabindex="-1" data-mail-focus="older">All available synced messages are loaded.</p>' : ''}
+        ${threadControls}
         <div class="data-mail-conversation-layout">
-          <nav class="data-mail-conversation-index" aria-label="Messages in this conversation">${messages.map(message => `<button type="button" ${action('select')} data-mail-record="${e(message.record_id)}" data-mail-focus="index:${e(message.record_id)}" aria-current="${ref!.record_id === message.record_id}"><strong>${e(sender(message))}</strong><span>${label(message)}${!message.is_read ? ' · Unread' : ''}${message.is_flagged ? ' · Starred' : ''} · ${e(formatClientDateTime(message.received_at))}</span></button>`).join('')}</nav>
-          <div class="data-mail-conversation-messages">${messages.map((message, index) => {
+          ${desktop ? '' : index}
+          <div class="data-mail-conversation-messages">${cards.map((message, index) => {
             const selected = message.record_id === ref!.record_id, isOpen = selected && expanded;
             return `<section class="data-mail-conversation-card${selected ? ' is-selected' : ''}">
               <button type="button" class="data-mail-conversation-toggle" ${action('toggle')} data-mail-record="${e(message.record_id)}" data-mail-focus="card:${e(message.record_id)}" aria-expanded="${isOpen}" aria-controls="mail-message-panel-${index}">
@@ -719,7 +1064,7 @@ ${find.renderBody()}</pre>`}` : ''}
                 ${message.subject && message.subject !== subject ? `<span class="data-mail-conversation-subject">${e(message.subject)}</span>` : ''}
                 <span class="data-mail-conversation-labels">${label(message)}${message.folder && message.folder.toLowerCase() !== label(message).toLowerCase() ? ` · ${e(message.folder)}` : ''}${message.direction !== 'outbound' && !message.is_read ? ' · Unread' : ''}${message.is_flagged ? ' · Starred' : ''}${message.has_attachments ? ' · Attachments' : ''} · ${isOpen ? 'Collapse' : 'Read email'}</span>
                 ${!isOpen && message.snippet ? `<span class="data-mail-conversation-preview">${e(message.snippet)}</span>` : ''}
-              </button><div id="mail-message-panel-${index}"${isOpen ? '' : ' hidden'}>${isOpen ? renderMessage() : ''}</div>
+              </button><div id="mail-message-panel-${index}"${isOpen ? '' : ' hidden'}>${isOpen ? renderMessage(desktop, readerActions) : ''}</div>
             </section>`;
           }).join('')}</div>
         </div>
@@ -727,6 +1072,27 @@ ${find.renderBody()}</pre>`}` : ''}
     },
     handleAction: (name: string, target?: HTMLElement): void => {
       if (find.handleAction(name, target)) return;
+      if (name === 'mail-message-thread-picker') {
+        threadPickerOpen = !threadPickerOpen;
+        paint();
+        opts.root?.querySelector<HTMLElement>('[data-mail-focus="thread-picker"]')?.focus({ preventScroll: true });
+        if (threadPickerOpen) {
+          const index = opts.root?.querySelector<HTMLElement>('.data-mail-conversation-index');
+          const selected = index?.querySelector<HTMLElement>('[aria-current="true"]');
+          if (index && selected) {
+            const bounds = index.getBoundingClientRect(), row = selected.getBoundingClientRect();
+            if (row.top < bounds.top) index.scrollTop += row.top - bounds.top;
+            else if (row.bottom > bounds.bottom) index.scrollTop += row.bottom - bounds.bottom;
+          }
+        }
+        return;
+      }
+      if (name === 'mail-message-details') {
+        messageDetailsOpen = !messageDetailsOpen;
+        paint();
+        opts.root?.querySelector<HTMLElement>('[data-mail-focus="message-details"]')?.focus({ preventScroll: true });
+        return;
+      }
       if (opts.reminderLifecycle?.beforeLeave() === false) return;
       if (mutating) return;
       if (name === 'mail-message-watches' && beforeLeave()) followUps?.open(null);
@@ -744,6 +1110,12 @@ ${find.renderBody()}</pre>`}` : ''}
       }
       if (name === 'mail-message-mark') void changeState('read');
       if (name === 'mail-message-star') void changeState('star');
+      if (name === 'mail-message-inbox') void changeState('inbox');
+      if (name === 'mail-message-labels') void openLabels(target);
+      if (name === 'mail-message-move-folder') void openMoveFolder(target);
+      if (name === 'mail-message-snooze' || name === 'mail-message-snooze-return') {
+        void changeSnooze(name === 'mail-message-snooze-return', target);
+      }
       if (name === 'mail-message-refresh' && ref && !opening && !loading && !refreshing && beforeLeave()) void read();
       if (name === 'mail-message-conversation-refresh' && !opening && beforeLeave()) void loadConversation();
       if (name === 'mail-message-older' && conversation?.next_before && !opening && beforeLeave()) void loadConversation(true);
@@ -752,6 +1124,12 @@ ${find.renderBody()}</pre>`}` : ''}
       if (name === 'mail-message-forward') void composeMessage('forward');
       if (name === 'mail-message-create-task') void createWork('task');
       if (name === 'mail-message-create-note') void createWork('note');
+      if (name === 'mail-message-purchase-request' && snapshot && ref && opts.onPurchaseRequest && beforeLeave()) {
+        const selected = ref, visit = generation;
+        opts.onPurchaseRequest(snapshot, attachments.savedItems(), () => !disposed && generation === visit && ref === selected);
+      }
+      if (name === 'mail-message-task-update') void addTaskUpdate();
+      if (name === 'mail-message-link-project') void linkToProject();
       if (name === 'mail-message-create-event') void createEvent();
       if (name === 'mail-message-remind' && snapshot && ref && opts.onRemind && !workOpening && beforeLeave()) {
         const message = snapshot, selected = ref, visit = generation;
@@ -762,13 +1140,14 @@ ${find.renderBody()}</pre>`}` : ''}
       }
       if (name === 'mail-message-chat') void chatAbout();
       if (name === 'mail-message-select' || name === 'mail-message-toggle') {
-        const id = target?.getAttribute('data-mail-record'); if (id) {
-          select(id, name === 'mail-message-toggle');
-          if (name === 'mail-message-select') {
-            const card = opts.document.querySelector<HTMLElement>('.data-mail-conversation-card.is-selected');
-            const index = card?.closest('[data-mail-reading-pane]')?.querySelector<HTMLElement>('.data-mail-conversation-index');
-            // The desktop index sits above the cards and stays visible while reading.
-            if (card && index?.offsetHeight) card.style.scrollMarginTop = `${index.offsetHeight + 28}px`;
+        const id = target?.getAttribute('data-mail-record');
+        if (id && select(id, name === 'mail-message-toggle')) {
+          const card = (opts.root ?? opts.document).querySelector<HTMLElement>('.data-mail-conversation-card.is-selected');
+          if (desktopReader?.matches) {
+            const header = card?.querySelector<HTMLElement>('.data-mail-conversation-toggle');
+            header?.focus({ preventScroll: true });
+            header?.scrollIntoView({ block: 'nearest' });
+          } else if (name === 'mail-message-select') {
             card?.scrollIntoView({ block: 'start' });
           }
         }
@@ -778,10 +1157,15 @@ ${find.renderBody()}</pre>`}` : ''}
     handleKeyDown: (event: KeyboardEvent): boolean => {
       if (find.handleKeyDown(event)) return true;
       const active = opts.document.activeElement;
-      if (event.key !== 'Escape' || (!moreOpen && !draftsOpen)
-        || !active?.closest('.data-mail-message-actions') || !opts.root?.contains(active)) return false;
-      const focus = draftsOpen ? 'drafts' : 'more';
-      moreOpen = draftsOpen = false;
+      if (event.key !== 'Escape' || !active || !opts.root?.contains(active)) return false;
+      let focus: string;
+      if (threadPickerOpen && desktopReader?.matches && active.closest('.data-mail-thread-picker, .data-mail-conversation-index')) {
+        threadPickerOpen = false;
+        focus = 'thread-picker';
+      } else if ((moreOpen || draftsOpen) && active.closest('.data-mail-message-actions, .data-mail-message-menu')) {
+        focus = draftsOpen ? 'drafts' : 'more';
+        moreOpen = draftsOpen = false;
+      } else return false;
       paint();
       opts.root.querySelector<HTMLElement>(`[data-mail-focus="${focus}"]`)?.focus();
       event.preventDefault();
@@ -830,10 +1214,13 @@ ${find.renderBody()}</pre>`}` : ''}
     restoreFocus: (root: HTMLElement, previous: { slug: string; record_id: string; key: string } | null): void => {
       if (!previous || previous.slug !== ref?.slug || previous.record_id !== ref.record_id) return;
       const target = Array.from(root.querySelectorAll<HTMLElement>('[data-mail-focus]'))
-        .find(node => node.getAttribute('data-mail-focus') === previous.key)
+        .find(node => node.getAttribute('data-mail-focus') === previous.key && node.getClientRects().length !== 0)
+        ?? (previous.key.startsWith('index:') ? root.querySelector<HTMLElement>('[data-mail-focus="thread-picker"]') : null)
+        ?? (previous.key.startsWith('index:') || ['thread-picker', 'message-details'].includes(previous.key)
+          ? root.querySelector<HTMLElement>('.data-mail-conversation-card.is-selected > .data-mail-conversation-toggle') : null)
         ?? (previous.key.startsWith('draft:') ? root.querySelector<HTMLElement>('[data-mail-focus="drafts"]') : null)
         ?? (previous.key === 'drafts' || previous.key === 'reply' ? root.querySelector<HTMLElement>('[data-mail-focus="reply"], [data-mail-focus="drafts"]') : null)
-        ?? (previous.key === 'mark' || previous.key === 'star' ? root.querySelector<HTMLElement>('[data-mail-focus="more"]') : null)
+        ?? (['mark', 'star', 'inbox', 'snooze-return'].includes(previous.key) ? root.querySelector<HTMLElement>('[data-mail-focus="more"]') : null)
         ?? (previous.key === 'reply' || previous.key === 'reply-all' || previous.key === 'forward' ? root.querySelector<HTMLElement>('[data-mail-focus="error"]') : null);
       target?.focus({ preventScroll: true });
     },
@@ -843,6 +1230,8 @@ ${find.renderBody()}</pre>`}` : ''}
      * reading return does not need to destroy the whole Data route. */
     releaseComposeAfterLeave: (): boolean => {
       if (mutating || compose?.hasInFlightWork() || followUps?.hasInFlightWork() || opts.reminderLifecycle?.pending()) return false;
+      snoozeDialog?.abort(); snoozeDialog = undefined;
+      filingDialog?.abort(); filingDialog = undefined;
       opts.reminderLifecycle?.reset(); followUps?.reset();
       cancelCreateOpen(); compose?.destroy(); compose = null; portal?.remove(); portal = null;
       composeWasOpen = false; createClosed = null; composeTarget = 'reply';
@@ -853,6 +1242,6 @@ ${find.renderBody()}</pre>`}` : ''}
     hasUnsavedChanges: (): boolean => compose?.hasUnsavedChanges() === true || followUps?.hasUnsavedChanges() === true || opts.reminderLifecycle?.hasDraft() === true,
     hasInFlightWork: (): boolean => opening || mutating || compose?.hasInFlightWork() === true || followUps?.hasInFlightWork() === true || opts.reminderLifecycle?.pending() === true,
     isReading: (): boolean => loading || opening || refreshing || olderLoading,
-    dispose: (): void => { opts.reminderLifecycle?.reset(); followUps?.dispose(); attachments.dispose(); find.reset(); disposed = true; generation++; readGeneration++; compose?.destroy(); portal?.remove(); },
+    dispose: (): void => { snoozeDialog?.abort(); filingDialog?.abort(); opts.reminderLifecycle?.reset(); followUps?.dispose(); attachments.dispose(); find.reset(); disposed = true; generation++; readGeneration++; compose?.destroy(); portal?.remove(); },
   };
 };

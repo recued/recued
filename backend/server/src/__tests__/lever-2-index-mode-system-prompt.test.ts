@@ -132,8 +132,8 @@ describe('CHAT_INDEX_MODE_CATALOG_GUIDANCE copy invariants', () => {
     expect(G).toContain('do not just describe');
   });
 
-  it('tells the model the core tools are already callable (no wasted searches)', () => {
-    expect(G).toContain('recipe.run');
+  it('tells the model to call the listed core tools directly', () => {
+    expect(G).toContain('Core tools listed in "available_tools"');
     expect(G).toContain('never search for them');
   });
 
@@ -237,26 +237,10 @@ describe('CHAT_LEAN_CORE_MODE_CATALOG_GUIDANCE copy invariants', () => {
     expect(G).toContain('do not reword');
   });
 
-  it('tells the model the core tools are already callable (no wasted searches)', () => {
-    expect(G).toContain('recipe.run');
+  it('tells the model to call core search directly when it is listed', () => {
+    expect(G).toContain('"available_tools" lists the core tools available for this turn');
+    expect(G).toContain('call the core search tool directly when it is listed');
     expect(G).toContain('never search for them');
-  });
-
-  it('names the always-listed core search tools (kept in sync with the Tier-1 set + tools.search entry)', () => {
-    for (const core of [
-      'contact',
-      'mail',
-      'calendar',
-      'memory',
-      'enrichment',
-      'deal',
-      'account',
-      // work.read is ALSO a Tier-1 core tool (chat.ts) — name both so the model
-      // does not waste a tools.search trying to "find" a read it already has.
-      'work search and read',
-    ]) {
-      expect(G).toContain(core);
-    }
   });
 });
 

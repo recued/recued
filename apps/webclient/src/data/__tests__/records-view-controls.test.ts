@@ -23,14 +23,14 @@ describe('Records schema-based controls', () => {
     expect(recordsSortFields(entity).map(field => field.key)).toEqual(['id', '_record.created_at', '_record.updated_at', 'amount', 'count', 'paid', 'due', 'when']);
   });
   it('retains decimal precision, false, zero, empty strings and lists through a saved-view roundtrip', () => {
-    const view = parseRecordsViewDraft({ sort: '-amount', filters: [
+    const view = parseRecordsViewDraft({ sort: '-amount', groupBy: 'title', filters: [
       { field: 'amount', op: 'gte', value: '900719925.1234' },
       { field: 'count', op: 'eq', value: '0' },
       { field: 'paid', op: 'eq', value: 'false' },
       { field: 'title', op: 'in', value: '["", "<Open>", null]' },
       { field: 'body', op: 'is_not_null', value: '' },
     ] }, entity);
-    expect(view).toMatchObject({ filters: { amount: { value: '900719925.1234' }, count: { value: 0 }, paid: { value: false }, body: { op: 'is_null', value: false } } });
+    expect(view).toMatchObject({ group_by: 'title', filters: { amount: { value: '900719925.1234' }, count: { value: 0 }, paid: { value: false }, body: { op: 'is_null', value: false } } });
     expect(parseRecordsViewDraft(recordsViewDraft(view), entity)).toEqual(view);
   });
   it.each([
@@ -38,11 +38,12 @@ describe('Records schema-based controls', () => {
     ['paid', 'eq', ''], ['due', 'eq', '2026-02-30'], ['when', 'eq', '2026-09-11T09:00'],
     ['body', 'eq', 'text'], ['title', 'gte', 'a'], ['removed', 'eq', 'x'], ['title', 'in', '[]'],
   ])('rejects invalid %s %s %s without broadening the query', (field, op, value) => {
-    expect(() => parseRecordsViewDraft({ sort: 'id', filters: [{ field, op, value }] }, entity)).toThrow();
+    expect(() => parseRecordsViewDraft({ sort: 'id', groupBy: '', filters: [{ field, op, value }] }, entity)).toThrow();
   });
   it('rejects duplicate filters and missing or unsupported sort fields', () => {
-    expect(() => parseRecordsViewDraft({ sort: 'id', filters: Array(2).fill({ field: 'count', op: 'eq', value: '0' }) }, entity)).toThrow(/one filter/);
-    for (const sort of ['title', 'body', 'removed', '--count']) expect(() => parseRecordsViewDraft({ sort, filters: [] }, entity)).toThrow();
+    expect(() => parseRecordsViewDraft({ sort: 'id', groupBy: '', filters: Array(2).fill({ field: 'count', op: 'eq', value: '0' }) }, entity)).toThrow(/one filter/);
+    for (const sort of ['title', 'body', 'removed', '--count']) expect(() => parseRecordsViewDraft({ sort, groupBy: '', filters: [] }, entity)).toThrow();
+    expect(() => parseRecordsViewDraft({ sort: 'id', groupBy: 'body', filters: [] }, entity)).toThrow(/grouping field/);
   });
 
   it('summarizes applied settings independently of drafts without losing typed values or escaping', () => {
@@ -54,7 +55,7 @@ describe('Records schema-based controls', () => {
     const labelled = { ...entity, fields: entity.fields.map(field => field.key === 'amount'
       ? { ...field, label: 'Quote <total>' } : field) };
     const html = renderRecordsViewControls({ ...applied,
-      viewDraft: { filters: [{ field: 'title', op: 'eq', value: 'unfinished draft' }], sort: 'amount' },
+      viewDraft: { filters: [{ field: 'title', op: 'eq', value: 'unfinished draft' }], sort: 'amount', groupBy: '' },
     }, labelled, false);
     const summary = html.slice(html.indexOf('data-records-applied-view'));
     expect(summary).toContain('<strong>Quote &lt;total&gt;</strong> at least &quot;900719925.1234&quot;');

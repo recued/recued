@@ -19,6 +19,9 @@ import { commitLocalTransaction } from '../../local-transaction.js';
 import { prepareLocalCalendarUpdate, prepareLocalCalendarDelete, type CalendarDispatcherDeps } from './calendar-dispatcher.js';
 import { captureCalendarResource } from './resource-review.js';
 import { snapshotToCollectionRecord } from './calendar-collection.js';
+import { calendarFollowUpPromptReference, reminderEventReference } from '../../reminders/calendar-event-reminders.js';
+import { localWeeklySeriesReview } from './local-weekly-series.js';
+import { storedCalendarFollowUp } from './meeting-follow-ups.js';
 
 const invalid = (message: string): never => { throw new RpcError('invalid_args', message, 400); };
 export const refOf = (input: CalendarEventRef): CalendarEventRef => {
@@ -45,7 +48,8 @@ export const getCalendarEvent = (deps: CalendarDispatcherDeps, input: CalendarEv
   const is_recurring = Boolean(event.recurrence_rule || event.recurring_event_id);
   const oversized = (Object.keys(CALENDAR_EVENT_EDIT_LIMITS) as Array<keyof typeof CALENDAR_EVENT_EDIT_LIMITS>)
     .some(key => byteLength(event[key] ?? '') > CALENDAR_EVENT_EDIT_LIMITS[key]);
-  const reason = collection.provider.kind !== 'local' || instance.adapter_type !== 'local'
+  const reason = collection.provider.kind === 'ics_feed' ? 'This event comes from a read-only calendar feed.'
+    : collection.provider.kind !== 'local' || instance.adapter_type !== 'local'
     ? 'Edit this event in its connected calendar.'
     : event.status === 'cancelled' ? 'Cancelled events cannot be edited.'
     : is_recurring ? 'Edit recurring events with a calendar recipe.'
@@ -57,7 +61,16 @@ export const getCalendarEvent = (deps: CalendarDispatcherDeps, input: CalendarEv
     : undefined;
   const description = event.description ?? '';
   const truncated = byteLength(description) > CALENDAR_EVENT_EDIT_LIMITS.description;
+  const reminderEvent = instance.auth_state === 'healthy'
+    ? reminderEventReference(slug, collection, event, row.record_id, incarnation) : undefined;
+  const promptEvent = calendarFollowUpPromptReference(slug, collection, event, row.record_id, incarnation);
+  const weekly = incarnation && row.resource_version ? localWeeklySeriesReview(deps, slug, collection, row) : undefined;
+  const followUp = !collection.stopped ? storedCalendarFollowUp(slug, row, incarnation) : undefined;
   return {
+    ...(reminderEvent ? { reminder_event: reminderEvent, task_event_deadline_available: true as const } : {}),
+    ...(promptEvent ? { follow_up_prompt_event: promptEvent } : {}),
+    ...(weekly ? { local_weekly_series: weekly } : {}),
+    ...(followUp ? { calendar_follow_up: followUp.event } : {}),
     mail_links: [...new Set(savedWorkLinks(description).filter(link => link.kind === 'mail').map(link => link.href))].slice(0, 100),
     event: {
       record_id: row.record_id, source_id, calendar_id: event.calendar_id,
@@ -142,6 +155,7 @@ export const updateCalendarEvent = async (
 
 const boundLocalCalendar = (deps: CalendarDispatcherDeps, input: CalendarEventDeletionCheckRequest) => {
   const ref = refOf(input);
+  if (input.occurrence !== undefined) return invalid('Choose a verified Google Calendar occurrence.');
   if (typeof input.expected_incarnation !== 'string' || !input.expected_incarnation) {
     return invalid('The local calendar identity is required.');
   }

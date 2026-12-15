@@ -1,4 +1,8 @@
 import { localUpdateUndoControl, type LocalUpdateUndoCallers } from '../approvals/local-update-undo.js';
+import { quotedReply } from '../approvals/person-waits-section.js';
+import { runRecordsUndoControl, type RunRecordsUndoCallers } from './run-records-undo.js';
+import { recordsRecordAddress } from '../data/records-navigation.js';
+import { activeBlockingModal } from '../shell/blocking-modal.js';
 /** D-174 P5 - top-level Logs/Audit route.
  *
  *  Consumes the local-UI `execution.list` + `execution.get` RPC seam.
@@ -19,17 +23,21 @@ import type {
   Actor,
   CliFailureDetail,
   CliFailureReason,
+  DishListRow,
   ExecutionActiveRequest,
   ExecutionActiveResponse,
   ExecutionCancelRequest,
   ExecutionCancelResponse,
   ExecutionGetRequest,
   ExecutionGetResponse,
+  ExecutionKeepRequest,
+  ExecutionKeepResponse,
   ExecutionKillRequest,
   ExecutionKillResponse,
   ExecutionListCursor,
   ExecutionListQuery,
   ExecutionListResponse,
+  ExecutionPrepareRetryResponse,
   ExecutionPromoteRequest,
   ExecutionPromoteResponse,
   HeavyOpErrorCategory,
@@ -46,12 +54,14 @@ import type {
   RunProvenanceLink,
   RunUntestedTool,
   RunYield,
+  ServerRecipeFullEntry,
   SessionGrantListRequest,
   SessionGrantListResponse,
   SessionGrantRevokeRequest,
   SessionGrantView,
 } from '@recued/contracts';
 import { passActionNames, shownPassPermits, stopAllowingSummary } from '@recued/contracts';
+import type { RunModal } from '@recued/ui-shared';
 import type { PreapprovalCaller, RunPreapprovedWrite, StopAllowingResult } from '@recued/contracts';
 import { callerPreapprovalGroupKey } from '../contracts/caller-preapproval-panel.js';
 import {
@@ -66,10 +76,17 @@ import {
   isCliFailureDetail,
   parseTimelineEntityId,
   runYieldIsTotalRefusal,
+  TRIGGER_PREAPPROVAL_KINDS,
   TRIGGER_PREAPPROVAL_TRIGGER_WORDS,
+  TRIGGER_PREAPPROVAL_TURN_OFF,
+  triggerPreapprovalTurnedOff,
+  triggerPreapprovalTurnOffConfirm,
+  type TriggerPreapprovalKind,
 } from '@recued/contracts';
 import { activeWorkGroups, historyOutcome, validRunYield, ERROR_CATEGORY_LABELS, CLI_FAILURE_LABELS } from './run-management.js';
 import { checkRunSearchSelection } from './run-search.js';
+import { canCompareRun } from './run-comparison.js';
+import { createRunComparisonDialog } from './run-comparison-dialog.js';
 import { NEXT_SEARCH_RUN, PREVIOUS_SEARCH_RUN, MORE_SEARCH_RUNS, RUN_SEARCH_REVIEW_HOST, renderRunSearchReview, type RunSearchReview } from './run-search-review.js';
 import { programDisplayName } from '../settings/pack-programs-controls.js';
 import {
@@ -125,6 +142,10 @@ import {
 } from '../shell/list-preview-continuity.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { runPageObject, type RunPageContext } from '../shell/run-page-context.js';
+// D-410 slice 1c — a refused item's way back, as its need's.
+import { recordNeedStep } from '../shell/run-needs-offer.js';
+// D-410 slice 2 — what a run nobody watched made or changed.
+import { ledgerEntryOnRun, ledgerRecordHref, runStartedByWords } from '../data/run-ledger-words.js';
 
 export const LOGS_ROUTE_STYLES_MARKER = 'data-recued-logs-route-styles';
 export const LOGS_ROUTE_HOST_ATTR = 'data-recued-logs-route';
@@ -148,6 +169,8 @@ export const LOGS_ROUTE_DEGRADED_ATTR = 'data-recued-logs-degraded';
  *  inspecting the DOM) can tell an all-refused run from a partial one without
  *  parsing the sentence. */
 export const LOGS_ROUTE_YIELD_ATTR = 'data-recued-logs-yield';
+/** D-410 slice 1c — marks the list of a run's items refused at their record. */
+export const LOGS_ROUTE_REFUSALS_ATTR = 'data-recued-logs-refusals';
 /** D-321 — on each "ran under Warn at an untested version" note: the program. */
 export const LOGS_ROUTE_UNTESTED_TOOL_ATTR = 'data-recued-logs-untested-tool';
 export const LOGS_ROUTE_REDACTED_IO_ATTR = 'data-recued-logs-redacted-io';
@@ -174,6 +197,7 @@ export const LOGS_ROUTE_CLI_FAILURE_ATTR = 'data-recued-logs-cli-failure';
 const LOGS_ROUTE_ACTION_ATTR = 'data-recued-logs-action';
 const LOGS_ROUTE_RUN_ID_ATTR = 'data-run-id';
 const LOGS_DESKTOP_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
+const LOGS_COMPACT_HISTORY_MEDIA = '(max-width: 860px)';
 const LOGS_HISTORY_PREVIEW_ATTR = 'data-recued-logs-history-preview';
 const LOGS_HISTORY_PREVIEW_HEADING = 'data-recued-logs-history-preview-heading';
 const PREVIEW_RUN_ACTION = 'preview-run';
@@ -182,10 +206,9 @@ const LOGS_ROUTE_QUEUED_CALL_ID_ATTR = 'data-queued-call-id';
 const LOGS_ROUTE_GRANT_ID_ATTR = 'data-grant-id';
 const LOGS_ROUTE_FILTER_KIND_ATTR = 'data-filter-kind';
 const DEFAULT_LIMIT = 25;
-// R17 — at most this many live runs show as inline glance rows in the default
-// view's Active peek-strip; beyond it the strip collapses to "N running ▸
-// manage" so a busy server never buries the History table.
-const ACTIVE_PEEK_CAP = 3;
+type ActiveLogsPane = 'work' | 'passes';
+const ACTIVE_PANE_IDS = { work: 'logs-active-work', passes: 'logs-active-passes' } as const;
+const QUEUED_WORK_HEADING_ID = 'logs-queued-work-heading';
 
 export type RunsListCaller = (
   query: ExecutionListQuery,
@@ -194,6 +217,8 @@ export type RunsListCaller = (
 export type RunsGetCaller = (
   request: ExecutionGetRequest,
 ) => Promise<ExecutionGetResponse>;
+
+export type RunsRequestApprovalCaller = (request: { run_id: string }) => Promise<{ run_id: string; ask_id?: string }>;
 
 // D-181 slice 5b — the live-control rpc seam. All four are optional in the
 // route; when `activeCaller` is absent the Active section is not rendered (a
@@ -251,6 +276,7 @@ export interface RunsFilters {
   origin: Actor | 'all';
   recipe_id: string;
   time_range: RunsTimeRange;
+  kept_only?: boolean;
 }
 
 const defaultRunsFilters = (): RunsFilters => ({
@@ -261,6 +287,7 @@ interface RunHistoryState {
   readonly draft: RunsFilters;
   readonly applied: RunsFilters;
   readonly recipeScope: string;
+  readonly advancedFiltersOpen?: boolean;
 }
 
 // The caller belongs to one shell/server connection. A new connection cannot
@@ -278,12 +305,22 @@ const historyNamespace = (owner: object): string => {
   return key;
 };
 
+type PreparedRunRetry = ExecutionPrepareRetryResponse & { recipe: ServerRecipeFullEntry; dish?: DishListRow };
+type RetryModal = Pick<RunModal.RunModalHandle, 'destroy' | 'hasInFlightWork'>;
+
 export interface BootstrapLogsRouteOptions {
   root: HTMLElement;
   document?: Document;
   listCaller?: RunsListCaller;
   getCaller?: RunsGetCaller;
+  keepRunCaller?: (args: ExecutionKeepRequest) => Promise<ExecutionKeepResponse>;
+  requestApprovalCaller?: RunsRequestApprovalCaller;
+  runRetry?: {
+    prepare(args: ExecutionGetRequest): Promise<PreparedRunRetry>;
+    open(prepared: PreparedRunRetry, onClose: () => void): RetryModal;
+  };
   localUndo?: LocalUpdateUndoCallers;
+  runRecordsUndo?: RunRecordsUndoCallers;
   /** D-181 slice 5b — the live Active section. Wired together: when
    *  `activeCaller` is present the section renders and the three mutators
    *  drive its kill / cancel / promote buttons (absent mutators leave the
@@ -314,12 +351,17 @@ export interface BootstrapLogsRouteOptions {
    *  everything that caller may do with the recipe (`collection.contract.stopAllowing`). Absent ⇒ the
    *  run's page says where to end it instead. */
   stopAllowingCaller?: (args: { caller: PreapprovalCaller; recipe_id: string }) => Promise<{ ended: StopAllowingResult }>;
+  /** D-410 slice 4b (§17.1) — "Turn off Always allow" on a run that ran without asking under its trigger's
+   *  pre-approval: ends it now (`collection.contract.revokeTriggerPreapproval`), as the Contracts page's does. Absent ⇒
+   *  the run's page says where to end it instead. */
+  endTriggerPreapprovalCaller?: (args: { id: string }) => Promise<unknown>;
   /** Backs the Recipe filter combobox (★ ref-picker). */
   recipeNamesCaller?: RunsRecipeNamesCaller;
   initialRunId?: string;
   /** Keep the shell router's cached hash aligned with successful in-page
    *  history writes, which do not emit hashchange. */
   onHashSync?: (hash: string) => void;
+  onDesktopHistoryChange?: (visible: boolean) => void;
   /** Originating reviewed Chat action for an exact-run drill-down. Bound to
    * `initialRunId`; selecting another run intentionally drops this context. */
   chatReturn?: ChatPlanAddress;
@@ -388,7 +430,27 @@ export type RunYieldNoticeKind = 'all-refused' | 'partial-failure' | 'stopped';
 export interface RunYieldNotice {
   readonly kind: RunYieldNoticeKind;
   readonly message: string;
+  /** D-410 slice 1c — each item refused at its record, at most `REFUSED_ITEMS_SHOWN`: what is wrong, its fix, and the
+   *  record to open when it is one of Recued's own Records (§17.1). */
+  readonly refused?: readonly RunRefusedItem[];
 }
+
+/** D-410 slice 1c — one refused item, as the run's page lists it: the need's own words and link
+ *  (`recordNeedStep`), so the run's page, its dialog and the chat cannot disagree on where a record is fixed. */
+export interface RunRefusedItem {
+  readonly words: string;
+  readonly fix: string;
+  readonly link?: { readonly text: string; readonly href: string };
+}
+
+/** D-410 slice 1c — how many refused items the run's page lists one by one. */
+const REFUSED_ITEMS_SHOWN = 10;
+
+/** D-410 slice 1c — "the payee is not the bill's": a refusal's words as the run's line quotes them. */
+const quotedRefusal = (words: string): string => {
+  const trimmed = words.trim().replace(/\.$/u, '');
+  return trimmed.length > 0 ? `${trimmed[0]!.toLowerCase()}${trimmed.slice(1)}` : trimmed;
+};
 
 export type RunAffectedItemRelationship =
   | 'involved'
@@ -447,6 +509,12 @@ export interface RunsRoute {
   dispose(): void;
 }
 
+const LOGS_RUN_CONTEXT_GRID_SELECTOR =
+  `[${LOGS_ROUTE_DETAIL_ATTR}]:has(> .logs-run-header):not(:has(.logs-run-summary details[open]))`;
+const REVIEW_RECORDED_ITEMS_ACTION = 'review-recorded-items';
+const RECORDED_ITEMS_ID = 'logs-recorded-items';
+const RECORDED_ITEMS_TITLE_ID = 'logs-affected-title';
+
 const LOGS_ROUTE_STYLES = `
 [${LOGS_ROUTE_HOST_ATTR}] {
   /* Inherit the shell's light/dark tokens instead of hard-pinning light
@@ -457,7 +525,6 @@ const LOGS_ROUTE_STYLES = `
   padding: 16px;
   color: var(--fg);
 }
-/* Keep the individual header blocks in the route flow at compact widths. */
 [${LOGS_ROUTE_HOST_ATTR}] .logs-page-header { display: contents; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-header {
   display: flex;
@@ -483,6 +550,12 @@ const LOGS_ROUTE_STYLES = `
   min-width: 0;
   max-width: 100%;
 }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-review-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 16px;
+}
 [${LOGS_ROUTE_HOST_ATTR}] .logs-review-heading .logs-title {
   font-size: 24px;
   line-height: 1.3;
@@ -490,6 +563,7 @@ const LOGS_ROUTE_STYLES = `
 [${LOGS_ROUTE_HOST_ATTR}] .logs-review-source {
   margin-left: auto;
 }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-review-source:not(:has(> *)) { display: none; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-search-review {
   min-width: 0; margin-bottom: 18px; padding: 14px; border: 1px solid var(--border); border-radius: 10px;
 }
@@ -558,7 +632,6 @@ const LOGS_ROUTE_STYLES = `
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-intro,
 [${LOGS_ROUTE_HOST_ATTR}] .logs-section-note {
   color: var(--muted);
   font-size: 13px;
@@ -596,25 +669,59 @@ const LOGS_ROUTE_STYLES = `
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-overview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
+  margin-block-end: 12px;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-overview > .logs-page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  min-width: 0;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-overview :is(.logs-header, .logs-view-nav) {
+  margin: 0;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-overview .logs-title { font-size: 24px; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-history-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin: 18px 0 12px;
+  margin: 0 0 8px;
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-history-head h2 { margin: 0; font-size: 16px; }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-history-count { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-count { margin: 0; color: var(--muted); font-size: 12px; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  margin-inline-start: auto;
+}
 [${LOGS_ROUTE_HOST_ATTR}] .logs-filter-panel {
   border: 1px solid var(--border);
   border-radius: var(--wc-radius-lg, 8px);
   background: var(--surface);
-  padding: 14px;
-  margin-bottom: 14px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
 }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-panel .logs-filters { margin-bottom: 0; }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-draft { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-draft { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-cell-outcome-note {
   display: block;
   margin-top: 5px;
@@ -623,22 +730,72 @@ const LOGS_ROUTE_STYLES = `
   font-size: 12px;
   line-height: 1.45;
 }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-active-overview > .logs-page-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-block-end: 12px;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-active-overview :is(.logs-header, .logs-view-nav) { margin: 0; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-active-views {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  margin-block-end: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--wc-radius-lg, 8px);
+  background: var(--surface-sunk);
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-active-views .logs-button {
+  min-height: 44px;
+  justify-content: center;
+  border-color: transparent;
+  background: transparent;
+  font-weight: 650;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-active-views .logs-button[aria-pressed="true"] {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--fg);
+}
+.logs-active-layout[data-recued-logs-active-pane="work"] > [${LOGS_ROUTE_PASSES_ATTR}],
+.logs-active-layout[data-recued-logs-active-pane="passes"] > [${LOGS_ROUTE_ACTIVE_ATTR}] {
+  display: none;
+}
 [${LOGS_ROUTE_HOST_ATTR}] .logs-active-summary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-  margin: 12px 0 18px;
-}
-[${LOGS_ROUTE_HOST_ATTR}] .logs-active-summary > div {
-  min-width: 0;
-  padding: 12px;
+  align-items: center;
+  gap: 4px;
   border: 1px solid var(--border);
   border-radius: var(--wc-radius, 6px);
+  background: var(--surface-sunk);
+  padding: 3px;
+  margin: 0 0 8px;
 }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-active-summary dt { color: var(--muted); font-size: 12px; }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-active-summary dd { margin: 5px 0 0; font-size: 20px; font-weight: 650; }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-work-group { margin-top: 18px; }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-work-group h3 { margin: 0 0 10px; font-size: 14px; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-active-summary > :is(span, button) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 6px;
+  min-width: 0;
+  padding-inline: 4px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-active-summary strong { font-size: 13px; color: var(--fg); }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-active-summary .logs-button {
+  color: var(--accent);
+  min-height: 44px;
+  font-weight: 650;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-active-summary .logs-button strong { color: inherit; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-work-group { margin-top: 12px; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-work-group h3 { margin: 0 0 7px; font-size: 14px; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-work-state {
   display: inline-flex;
   min-height: 24px;
@@ -651,12 +808,12 @@ const LOGS_ROUTE_STYLES = `
   min-height: 44px;
 }
 @media (max-width: 860px) {
-  [${LOGS_ROUTE_HOST_ATTR}] [${LOGS_ROUTE_ACTIVE_ROW_ATTR}],
-  [${LOGS_ROUTE_HOST_ATTR}] [${LOGS_ROUTE_PASS_ROW_ATTR}] {
+  [${LOGS_ROUTE_HOST_ATTR}] [${LOGS_ROUTE_ACTIVE_ROW_ATTR}][data-entry-kind="queued-call"] {
     grid-template-columns: minmax(0, 1fr);
   }
-  [${LOGS_ROUTE_HOST_ATTR}] [${LOGS_ROUTE_ACTIVE_ROW_ATTR}] .logs-active-controls,
-  [${LOGS_ROUTE_HOST_ATTR}] [${LOGS_ROUTE_PASS_ROW_ATTR}] .logs-active-controls { justify-content: flex-start; }
+  [${LOGS_ROUTE_HOST_ATTR}] [${LOGS_ROUTE_ACTIVE_ROW_ATTR}][data-entry-kind="queued-call"] .logs-active-controls {
+    justify-content: flex-start;
+  }
   [${LOGS_ROUTE_HOST_ATTR}] .logs-active-head .logs-button,
   [${LOGS_ROUTE_HOST_ATTR}] .logs-history-head .logs-button,
   [${LOGS_ROUTE_HOST_ATTR}] .logs-panel > .logs-button { min-height: 44px; }
@@ -668,16 +825,11 @@ const LOGS_ROUTE_STYLES = `
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
-@media (max-width: 560px) {
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-active-summary { gap: 6px; }
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-active-summary > div { padding: 9px; }
-}
-@media (max-width: 860px) {
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-filter-panel .logs-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-filter-panel .logs-filter-actions { grid-column: 1 / -1; }
-}
-@media (max-width: 360px) {
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-filter-panel .logs-filters { grid-template-columns: minmax(0, 1fr); }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-active-control-note {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-layout {
   display: grid;
@@ -688,14 +840,24 @@ const LOGS_ROUTE_STYLES = `
 [${LOGS_ROUTE_HOST_ATTR}] .logs-panel {
   min-width: 0;
 }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-results,
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-list { display: contents; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-history-layout--preview {
-  grid-template-columns:minmax(0,1fr) clamp(312px,33%,372px); gap:20px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(312px, 33%, 372px);
+  align-items: start;
+  gap: 20px;
+  margin-block-start: 18px;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-layout--preview > .logs-history-list {
+  display: block;
+  min-width: 0;
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-row-actions { display:inline-flex; align-items:center; gap:6px; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-preview-trigger { min-height:36px; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-preview-trigger[aria-current="true"] { color:var(--accent); background:var(--accent-weak); }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-history-layout--preview .logs-table { table-layout:fixed; }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-history-layout--preview th:nth-child(2) { width:24%; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-layout--preview th:nth-child(2) { width:8rem; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-history-layout--preview th:nth-child(3) { width:27%; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-history-layout--preview th:last-child { width:136px; }
 [${LOGS_HISTORY_PREVIEW_ATTR}] {
@@ -703,20 +865,33 @@ const LOGS_ROUTE_STYLES = `
   display:flex; flex-direction:column; max-block-size:clamp(220px,calc(100dvh - 104px),620px);
   border:1px solid var(--border); border-radius:var(--wc-radius-lg,12px); background:var(--surface);
 }
-[${LOGS_HISTORY_PREVIEW_ATTR}] > :is(header,footer) {
-  display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 14px;
+[${LOGS_HISTORY_PREVIEW_ATTR}] > header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    "title title close"
+    "identity review review";
+  align-items: center;
+  gap: 2px 8px;
+  padding: 10px 14px 6px;
+  border-bottom: 1px solid var(--border);
 }
-[${LOGS_HISTORY_PREVIEW_ATTR}] > header { border-bottom:1px solid var(--border); }
-[${LOGS_HISTORY_PREVIEW_ATTR}] > footer { border-top:1px solid var(--border); justify-content:flex-end; }
-[${LOGS_HISTORY_PREVIEW_ATTR}] header > div { min-width:0; }
 [${LOGS_HISTORY_PREVIEW_ATTR}] h2 {
+  grid-area: title;
+  min-width: 0;
   margin:0; font-size:16px; line-height:1.3; overflow-wrap:anywhere; overflow:hidden;
   display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2;
 }
 [${LOGS_HISTORY_PREVIEW_ATTR}] .logs-preview-id {
-  margin:3px 0 0; color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  grid-area: identity;
+  min-width: 0;
+  margin:0; color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
 }
-[${LOGS_HISTORY_PREVIEW_ATTR}] .logs-preview-close { flex:none; display:grid; place-items:center; width:36px; min-height:36px; padding:0; }
+[${LOGS_HISTORY_PREVIEW_ATTR}] .logs-preview-close {
+  grid-area: close;
+  justify-self: end;
+  display:grid; place-items:center; width:36px; min-height:36px; padding:0;
+}
 [${LOGS_HISTORY_PREVIEW_ATTR}] .logs-preview-close svg { width:16px; height:16px; }
 [${LOGS_HISTORY_PREVIEW_ATTR}] .logs-preview-body {
   min-height:0; overflow:auto; padding:14px; scrollbar-width:thin; font-size:13px; line-height:1.5; overflow-wrap:anywhere;
@@ -732,14 +907,54 @@ const LOGS_ROUTE_STYLES = `
 [${LOGS_HISTORY_PREVIEW_ATTR}] .logs-preview-reason p { margin:4px 0 0; color:var(--fg-muted); white-space:pre-wrap; }
 [${LOGS_HISTORY_PREVIEW_ATTR}] :is(h2,.logs-preview-body):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 [${LOGS_HISTORY_PREVIEW_ATTR}] .logs-preview-full {
+  grid-area: review;
+  justify-self: end;
   display:inline-flex; align-items:center; min-height:36px; text-decoration:none; color:var(--accent); font-weight:650;
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-filters {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(140px, 1fr)) auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
   gap: 8px;
-  align-items: end;
-  margin-bottom: 12px;
+}
+[${LOGS_ROUTE_HOST_ATTR}] :is(.logs-filter-fields, .logs-filter-advanced-fields) {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-fields {
+  flex: 1 0 min(300px, 100%);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-advanced-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+  padding-block-start: 8px;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-more[open] { flex: 1 0 100%; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-panel .logs-button { min-height: 40px; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-more summary {
+  box-sizing: border-box;
+  width: fit-content;
+  list-style: none;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-more summary::-webkit-details-marker { display: none; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-more summary::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-more[open] summary::after {
+  transform: translateY(1px) rotate(225deg);
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-filter-count {
+  padding: 0 5px;
+  border-radius: 10px;
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-size: 11px;
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-filter-actions {
   display: flex;
@@ -747,25 +962,36 @@ const LOGS_ROUTE_STYLES = `
   gap: 8px;
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-run-summary {
-  display: grid;
-  gap: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 6px 8px;
   min-width: 0;
-  margin: 12px 0;
+  max-width: 100%;
   font-size: 12px;
 }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-run-summary > button {
-  justify-self: start;
+[${LOGS_ROUTE_HOST_ATTR}] .logs-run-summary > details {
+  min-width: 0;
   max-width: 100%;
 }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-run-summary:has(> details[open]) { flex-basis: 100%; }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-run-summary > details[open] { flex: 1 1 min(250px, 100%); }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-run-summary > p {
+  flex-basis: 100%;
+  order: 1;
   margin: 0;
   overflow-wrap: anywhere;
 }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-run-summary > p:empty { position: absolute; }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-run-summary summary {
   cursor: pointer;
-  min-height: 36px;
+  min-height: 44px;
   box-sizing: border-box;
-  padding: 8px 0;
+  padding: 12px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--wc-radius, 6px);
+  background: var(--surface);
+  font-size: 13px;
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-run-summary textarea {
   display: block;
@@ -795,6 +1021,7 @@ const LOGS_ROUTE_STYLES = `
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-select {
   min-width: 0;
+  min-height: 36px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--surface);
@@ -952,12 +1179,16 @@ const LOGS_ROUTE_STYLES = `
   text-align: center;
 }
 [${LOGS_ROUTE_DETAIL_ATTR}] {
+  --logs-review-columns: minmax(0, 1.5fr) minmax(260px, 1fr);
+  --logs-review-gap: 20px;
   min-width: 0;
   border: 1px solid var(--border);
   border-radius: var(--wc-radius-lg, 8px);
   background: var(--surface);
   padding: clamp(12px, 2vw, 24px);
 }
+[${LOGS_ROUTE_DETAIL_ATTR}] .logs-run-header,
+[${LOGS_ROUTE_DETAIL_ATTR}] .logs-run-header-title { display: contents; }
 [${LOGS_ROUTE_DETAIL_ATTR}] h2,
 [${LOGS_ROUTE_DETAIL_ATTR}] h3 {
   margin: 0 0 8px;
@@ -1048,37 +1279,40 @@ const LOGS_ROUTE_STYLES = `
   margin: 0;
   padding: 16px;
 }
-[${LOGS_ROUTE_DETAIL_ATTR}] > .logs-run-summary {
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
-  gap: 6px 16px;
-  margin: 20px 0 0;
-  padding-top: 16px;
-  border-top: 1px solid var(--border);
-}
-[${LOGS_ROUTE_DETAIL_ATTR}] > .logs-run-summary > button {
-  grid-column: 1;
-  grid-row: 1;
-  min-height: 44px;
-}
-[${LOGS_ROUTE_DETAIL_ATTR}] > .logs-run-summary > details {
-  grid-column: 2;
-  grid-row: 1;
+[${LOGS_ROUTE_DETAIL_ATTR}] > .logs-review-grid { margin-block-start: 16px; }
+[${LOGS_ROUTE_DETAIL_ATTR}] .logs-run-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
   min-width: 0;
 }
-[${LOGS_ROUTE_DETAIL_ATTR}] > .logs-run-summary summary {
-  min-height: 44px;
-  padding-block: 12px;
+[${LOGS_ROUTE_DETAIL_ATTR}] > .logs-run-actions {
+  margin-block-start: 16px;
+  padding-block-start: 12px;
+  border-top: 1px solid var(--border);
 }
-[${LOGS_ROUTE_DETAIL_ATTR}] > .logs-run-summary > p {
-  grid-column: 1 / -1;
-  grid-row: 2;
+[${LOGS_ROUTE_DETAIL_ATTR}] .logs-run-actions .logs-button {
+  box-sizing: border-box;
+  min-height: 44px;
+  max-width: 100%;
+}
+[${LOGS_ROUTE_DETAIL_ATTR}] .logs-run-actions > [${LOGS_ROUTE_ERROR_ATTR}] {
+  flex-basis: 100%;
+  order: 1;
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 @media (min-width: 960px) {
   [${LOGS_ROUTE_HOST_ATTR}] .logs-review-grid-with-items {
-    grid-template-columns: minmax(0, 1.8fr) minmax(260px, 1fr);
+    grid-template-columns: var(--logs-review-columns);
     align-items: start;
-    gap: 20px;
+    gap: var(--logs-review-gap);
+  }
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-review-grid:not(.logs-review-grid-with-items) > .logs-review-evidence {
+    grid-template-columns: var(--logs-review-columns);
+    align-items: start;
+    gap: var(--logs-review-gap);
   }
 }
 @media (max-width: 700px) {
@@ -1095,18 +1329,6 @@ const LOGS_ROUTE_STYLES = `
     justify-content: space-between;
   }
 }
-@media (max-width: 420px) {
-  [${LOGS_ROUTE_DETAIL_ATTR}] > .logs-run-summary {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  [${LOGS_ROUTE_DETAIL_ATTR}] > .logs-run-summary > details {
-    grid-column: 1;
-    grid-row: 2;
-  }
-  [${LOGS_ROUTE_DETAIL_ATTR}] > .logs-run-summary > p {
-    grid-row: 3;
-  }
-}
 [${LOGS_ROUTE_HOST_ATTR}] .logs-technical {
   margin-top: 24px;
   border-top: 1px solid var(--border);
@@ -1119,6 +1341,9 @@ const LOGS_ROUTE_STYLES = `
   cursor: pointer;
   font-weight: 650;
   font-size: 14px;
+}
+[${LOGS_ROUTE_HOST_ATTR}] :is(.logs-technical-overview, .logs-technical-run, .logs-technical-gateway) {
+  display: contents;
 }
 [${LOGS_ROUTE_HOST_ATTR}] a.logs-affected-action,
 [${LOGS_ROUTE_HOST_ATTR}] .logs-row-links a {
@@ -1243,6 +1468,13 @@ const LOGS_ROUTE_STYLES = `
   margin: 0;
   font-size: 14px;
 }
+#${RECORDED_ITEMS_TITLE_ID} {
+  scroll-margin-block-start: 8px;
+}
+#${RECORDED_ITEMS_TITLE_ID}:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
 [${LOGS_ROUTE_AFFECTED_ITEMS_ATTR}] .logs-affected-intro,
 [${LOGS_ROUTE_AFFECTED_ITEMS_ATTR}] .logs-affected-empty {
   margin: 4px 0 0;
@@ -1309,6 +1541,27 @@ const LOGS_ROUTE_STYLES = `
   border-color: var(--accent);
   background: var(--accent-weak);
 }
+[${LOGS_ROUTE_OUTCOME_ATTR}] > [${LOGS_ROUTE_AFFECTED_ITEMS_ATTR}] {
+  margin: 9px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+[${LOGS_ROUTE_OUTCOME_ATTR}] .logs-affected-list { margin: 0; }
+[${LOGS_ROUTE_OUTCOME_ATTR}]:not(:has(> .logs-outcome-action)) :is(.logs-affected-action, .logs-review-recorded-items) {
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+[${LOGS_ROUTE_OUTCOME_ATTR}]:not(:has(> .logs-outcome-action)) :is(.logs-affected-action, .logs-review-recorded-items):is(:hover, :focus-visible) {
+  color: var(--accent);
+  background: var(--surface);
+}
+[${LOGS_ROUTE_OUTCOME_ATTR}] .logs-review-recorded-items {
+  box-sizing: border-box;
+  min-height: 44px;
+  margin-block-start: 9px;
+}
 [${LOGS_ROUTE_HOST_ATTR}] .logs-detail-list {
   display: grid;
   gap: 8px;
@@ -1373,6 +1626,7 @@ const LOGS_ROUTE_STYLES = `
   gap: 6px;
   align-items: center;
 }
+[${LOGS_ROUTE_HOST_ATTR}] .logs-gateway-columns { display: none; }
 [${LOGS_ROUTE_ACTIVE_ATTR}],
 [${LOGS_ROUTE_PASSES_ATTR}] {
   border: 1px solid var(--border);
@@ -1381,7 +1635,185 @@ const LOGS_ROUTE_STYLES = `
   padding: 12px;
   margin-bottom: 14px;
 }
+[data-recued-webclient-content]:has(> [${LOGS_ROUTE_HOST_ATTR}] .logs-history-list--sticky) {
+  overflow-anchor: none;
+}
+[data-recued-webclient-content]:has(> [${LOGS_ROUTE_HOST_ATTR}] .logs-history-list--sticky [${LOGS_ROUTE_ROW_ATTR}] :focus) {
+  scroll-padding-block-start: calc(var(--logs-history-toolbar-block-size, 44px) + var(--logs-history-columns-block-size, 0px) + 8px);
+  /* A row revealed at the bottom clears the edge as one at the top clears the header: flush with it, the scroll's
+     whole pixel cut up to half a pixel off a row whose edge the fonts made fractional (the M1 Max's, 2026-12-13). */
+  scroll-padding-block-end: 8px;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-list--sticky {
+  display: block;
+  min-width: 0;
+}
+.logs-history-list--sticky > .logs-history-head {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 3;
+  box-sizing: border-box;
+  min-height: 44px;
+  gap: 4px 8px;
+  padding-block: 3px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface);
+}
+.logs-history-actions > button { flex-shrink: 0; }
+.logs-history-refresh-error {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-history-refresh-error p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+}
 @media ${LOGS_DESKTOP_MEDIA} {
+  .logs-history-list--sticky .logs-table thead {
+    position: sticky;
+    inset-block-start: var(--logs-history-toolbar-block-size, 44px);
+    z-index: 2;
+    background: var(--surface);
+    box-shadow: 0 1px 0 var(--border);
+  }
+  [data-recued-webclient-content]:has(> [${LOGS_ROUTE_HOST_ATTR}] > .logs-review-header--sticky) {
+    scroll-padding-block-start: calc(var(--logs-review-header-block-size, 62px) + 8px);
+  }
+  [${LOGS_ROUTE_HOST_ATTR}] > .logs-review-header--sticky {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    padding-block: 6px;
+    background: var(--surface);
+    box-shadow: 0 1px 0 var(--border);
+  }
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-review-header--sticky .logs-back {
+    margin-block-end: 0;
+  }
+  [${LOGS_ROUTE_DETAIL_ATTR}] .logs-run-header:has(> .logs-run-actions details[open]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    column-gap: var(--wc-space-lg, 24px);
+  }
+  .logs-run-header > .logs-run-header-title {
+    display: block;
+    min-width: 0;
+    grid-area: 1 / 1;
+  }
+  .logs-run-header h2 { margin-block-end: 4px; }
+  .logs-run-header > [${LOGS_ROUTE_OUTCOME_ATTR}] {
+    grid-area: 2 / 1;
+    min-width: 0;
+  }
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-run-header > .logs-run-actions {
+    grid-area: 1 / 2;
+    justify-content: flex-end;
+  }
+  .logs-run-header:has(> .logs-run-actions details[open]) > .logs-run-actions {
+    grid-area: 1 / 2 / span 2;
+    inline-size: min(26rem, 34vw);
+  }
+
+  ${LOGS_RUN_CONTEXT_GRID_SELECTOR} {
+    display: grid;
+    grid-template-columns: var(--logs-review-columns);
+    align-items: start;
+    column-gap: var(--logs-review-gap);
+  }
+  ${LOGS_RUN_CONTEXT_GRID_SELECTOR} > :not(.logs-run-header, .logs-run-context) { grid-column: 1 / -1; }
+  ${LOGS_RUN_CONTEXT_GRID_SELECTOR} .logs-run-header > [${LOGS_ROUTE_OUTCOME_ATTR}] { margin-block-end: 0; }
+  ${LOGS_RUN_CONTEXT_GRID_SELECTOR} > .logs-run-context {
+    grid-area: 2 / 2;
+    grid-template-columns: max-content minmax(0, 1fr);
+    align-items: baseline;
+    gap: 7px 14px;
+    margin: 10px 0 24px;
+    padding: 12px 14px;
+  }
+  ${LOGS_RUN_CONTEXT_GRID_SELECTOR} > .logs-run-context > div { display: contents; }
+  ${LOGS_RUN_CONTEXT_GRID_SELECTOR} > .logs-run-context dt { margin: 0; }
+
+  .logs-technical[open] .logs-technical-overview {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: max-content 1fr;
+    grid-template-areas: "note run" "gateway run";
+    align-items: start;
+    gap: 10px var(--logs-review-gap);
+    margin: 5px 0 14px;
+    min-width: 0;
+  }
+  .logs-technical[open] .logs-technical-note {
+    grid-area: note;
+    margin: 0;
+  }
+  .logs-technical[open] .logs-technical-gateway {
+    display: block;
+    grid-area: gateway;
+    min-width: 0;
+  }
+  .logs-technical[open] .logs-technical-gateway > h3 { margin: 0 0 5px; }
+  .logs-technical[open] .logs-technical-run {
+    display: grid;
+    grid-area: run;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 6px 12px;
+    min-width: 0;
+    padding: 10px 12px;
+    border-radius: var(--wc-radius, 6px);
+    background: var(--surface-subtle);
+  }
+  .logs-technical[open] .logs-technical-run > :is(.logs-detail-meta, .logs-detail-row) { grid-column: 1 / -1; }
+  .logs-technical[open] .logs-technical-run > :is(div, p),
+  .logs-technical[open] .logs-technical-gateway > p { margin: 0; }
+  .logs-technical[open] :is(.logs-technical-run, .logs-technical-gateway) > .logs-detail-row {
+    border: 0;
+    padding: 0;
+  }
+
+  .logs-technical[open] :is(.logs-gateway-columns, [${LOGS_ROUTE_GATEWAY_TRACE_ATTR}] > .logs-detail-row) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 7rem minmax(0, 1.4fr);
+    align-items: baseline;
+    gap: 3px 16px;
+  }
+  .logs-technical[open] .logs-gateway-columns {
+    padding-block: 6px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+  }
+  [${LOGS_ROUTE_HOST_ATTR}]:has(> .logs-review-header--sticky) .logs-gateway-trace > .logs-gateway-columns {
+    position: sticky;
+    inset-block-start: var(--logs-review-header-block-size);
+    z-index: 1;
+    background: var(--surface);
+    box-shadow: 0 1px 0 var(--border);
+  }
+  .logs-technical[open] [${LOGS_ROUTE_GATEWAY_TRACE_ATTR}] { gap: 0; }
+  .logs-technical[open] [${LOGS_ROUTE_GATEWAY_TRACE_ATTR}] > .logs-detail-row {
+    box-sizing: border-box;
+    min-height: 34px;
+    padding-block: 7px;
+  }
+  .logs-technical[open] [${LOGS_ROUTE_GATEWAY_TRACE_ATTR}] .logs-trace-title { display: contents; }
+  .logs-technical[open] [${LOGS_ROUTE_GATEWAY_TRACE_ATTR}] .logs-detail-meta {
+    gap: 4px 10px;
+    margin: 0;
+  }
+  .logs-technical[open] [${LOGS_ROUTE_GATEWAY_TRACE_ATTR}] :is(.logs-trace-title > strong, .logs-detail-meta > span) {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .logs-technical[open] [${LOGS_ROUTE_GATEWAY_TRACE_ATTR}] > li > :is([data-local-mutation-receipt], [data-trigger-preapproval]) {
+    grid-column: 1 / -1;
+  }
+
   [${LOGS_ROUTE_HOST_ATTR}] > .logs-active-layout {
     display: grid;
     grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
@@ -1400,7 +1832,7 @@ const LOGS_ROUTE_STYLES = `
 [${LOGS_ROUTE_ACTIVE_ATTR}] .logs-active-head,
 [${LOGS_ROUTE_PASSES_ATTR}] .logs-active-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
   margin-bottom: 8px;
@@ -1415,7 +1847,7 @@ const LOGS_ROUTE_STYLES = `
   display: flex;
   flex-wrap: wrap;
   gap: 6px 12px;
-  margin-bottom: 8px;
+  margin-bottom: 4px;
   color: var(--muted);
   font-size: 12px;
 }
@@ -1494,53 +1926,46 @@ const LOGS_ROUTE_STYLES = `
   border-color: var(--danger);
   color: var(--danger);
 }
-/* R17 — the default-view Active peek-strip: a glance, not the console box. */
 [${LOGS_ROUTE_PEEK_ATTR}] {
-  margin-bottom: 14px;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--wc-radius-lg, 8px);
+  background: var(--surface);
+}
+[${LOGS_ROUTE_PEEK_ATTR}] > [${LOGS_ROUTE_ERROR_ATTR}] {
+  margin: 8px 0;
+  overflow-wrap: anywhere;
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-peek-idle {
-  margin: 0;
+  margin: 10px 0;
   color: var(--muted);
   font-size: 13px;
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-peek-head {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 12px;
+}
+[${LOGS_ROUTE_HOST_ATTR}] .logs-peek-totals {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding-block: 6px;
 }
 [${LOGS_ROUTE_HOST_ATTR}] .logs-peek-count {
   font-size: 13px;
   font-weight: 650;
 }
-[${LOGS_ROUTE_HOST_ATTR}] .logs-peek-feed {
-  display: grid;
-  gap: 4px;
-  margin: 8px 0 0;
-  padding: 0;
-  list-style: none;
-}
-[${LOGS_ROUTE_HOST_ATTR}] .logs-peek-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  align-items: baseline;
-  font-size: 13px;
-}
-[${LOGS_ROUTE_HOST_ATTR}] .logs-peek-title {
-  min-width: 0;
-  max-width: 100%;
-  font-weight: 650;
-  overflow-wrap: anywhere;
-}
-[${LOGS_ROUTE_HOST_ATTR}] .logs-peek-sub {
-  min-width: 0;
-  max-width: 100%;
-  color: var(--muted);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-[${LOGS_ROUTE_HOST_ATTR}] .logs-peek-row[data-stalled="true"] .logs-peek-sub {
+[${LOGS_ROUTE_HOST_ATTR}] .logs-peek-stalled {
   color: var(--danger);
+  font-size: 12px;
+  font-weight: 650;
 }
 [${LOGS_ROUTE_ERROR_CATEGORY_ATTR}],
 [${LOGS_ROUTE_CLI_FAILURE_ATTR}] {
@@ -1584,87 +2009,68 @@ const LOGS_ROUTE_STYLES = `
   white-space: pre-wrap;
   word-break: break-word;
 }
-@media (max-width: 860px) {
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-layout,
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-filters {
-    grid-template-columns: 1fr;
-  }
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-filter-actions .logs-button {
-    min-height: 44px;
-  }
+@media ${LOGS_COMPACT_HISTORY_MEDIA} {
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-filter-panel :is(.logs-button, .logs-select),
+  [${LOGS_ROUTE_PEEK_ATTR}] .logs-inline-link,
   [${LOGS_ROUTE_HOST_ATTR}] .logs-run-summary :is(button, summary) {
     min-height: 44px;
   }
-  /* R17 — the History table collapses to label-prefixed cards. */
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table,
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table tbody,
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table tr,
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td {
-    display: block;
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-history-actions .logs-button svg { display: none; }
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-history-cards {
+    display: grid;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
   }
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table thead {
-    display: none;
-  }
-  [${LOGS_ROUTE_ROW_ATTR}] {
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-history-card {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 8px;
+    min-width: 0;
+    padding: 0 10px 8px;
     border: 1px solid var(--border);
-    border-radius: 8px;
-    margin-bottom: 8px;
-    padding: 4px 2px;
+    border-radius: var(--wc-radius-lg, 8px);
     background: var(--surface);
   }
-  [${LOGS_ROUTE_ROW_ATTR}][data-risk="blocked"] {
-    border-left: 2px solid var(--danger);
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-history-card[data-risk="blocked"] {
+    border-inline-start: 2px solid var(--danger);
   }
-  [${LOGS_ROUTE_ROW_ATTR}][data-risk="blocked"] td:first-child {
-    box-shadow: none;
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-row-title-action {
+    flex: 1 0 min(8ch, 100%);
+    justify-content: flex-start;
+    min-height: 44px;
+    padding: 4px 1px;
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    text-align: start;
   }
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td {
-    border-bottom: 0;
-    padding: 4px 10px;
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-row-title-action:is(:hover, :focus-visible) {
+    text-decoration: underline;
   }
-  /* The block-table rule above is more specific than the base Status / Policy
-     flex rule. Reassert flex here so their generated label and value keep the
-     intended gap instead of collapsing into strings such as "Policyreleased". */
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td.logs-cell-status,
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td.logs-cell-policy {
-    display: flex;
-  }
-  /* Simple cells: label left, value right. Status / Policy keep their own
-     left-flowing chip layout (set above) — only the label is prefixed. */
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td[data-label]:not(.logs-cell-status):not(.logs-cell-policy) {
-    display: flex;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td[data-label="Run"]:not(.logs-cell-status):not(.logs-cell-policy) {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 2px 12px;
-    justify-content: stretch;
-  }
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td[data-label="Run"]::before {
-    grid-row: 1 / span 2;
-    align-self: start;
-  }
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td[data-label="Run"] .logs-cell-title,
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td[data-label="Run"] .logs-cell-sub {
-    grid-column: 2;
-    margin-top: 0;
-    text-align: right;
-  }
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td[data-label]::before {
-    content: attr(data-label);
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-card-time {
     color: var(--muted);
-    font-size: 11px;
-    font-weight: 650;
+    font-size: 12px;
+    overflow-wrap: anywhere;
   }
-  /* Hide an empty Policy cell (allowed runs) so it shows no lone label. */
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td.logs-cell-policy:empty {
-    display: none;
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-card-outcome {
+    display: flex;
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    min-width: 0;
   }
-  [${LOGS_ROUTE_HOST_ATTR}] .logs-table td.logs-cell-open {
-    text-align: right;
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-card-outcome .logs-cell-outcome-note {
+    max-width: none;
+    overflow-wrap: anywhere;
   }
+}
+@media (max-width: 560px) {
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-history-overview > [${LOGS_ROUTE_PEEK_ATTR}],
+  [${LOGS_ROUTE_HOST_ATTR}] .logs-filter-fields { flex-basis: 100%; }
 }
 `;
 
@@ -1921,10 +2327,23 @@ const firstCliFailureReason = (
 };
 
 const failedOutcome = (detail: RunDetail): RunOutcomeCore => {
+  const errors = detailErrors(detail);
+  const first = errors[0];
+  if (first?.code === 'MAIL_AUTOMATION_PAUSED') {
+    return { tone: 'neutral', title: 'Automated email skipped', detail: first.message };
+  }
   const category = detail.audit.error_category;
   if (category !== undefined) return FAILED_CATEGORY_OUTCOMES[category];
 
-  const errors = detailErrors(detail);
+  if (errors.some(error => error.code === 'RECIPE_APPROVAL_TIMEOUT')) {
+    return {
+      tone: 'attention',
+      title: 'Approval expired',
+      detail: 'The run stopped while waiting for approval.',
+      ...(detail.approval_recovery === undefined
+        ? { nextStep: 'Check any changes made by earlier steps before you start another run.' } : {}),
+    };
+  }
   // Someone said no to the step's approval.
   if (detail.approvals.outcome === 'deny') {
     return {
@@ -2052,13 +2471,30 @@ const runOutcomeCore = (detail: RunDetail): RunOutcomeCore => {
           ? {
               action: {
                 href: serializeShellRoute('approvals', askId),
-                label: 'Look at this run',
+                label: detail.recovered_from_run_id ? 'Review approval' : 'Look at this run',
               },
             }
           : {}),
       };
     }
-    case 'awaiting_peer':
+    case 'awaiting_peer': {
+      // D-410 ruling 16, part 5c-3 — a colleague's yes, asked by email: the same hold, but the owner can stop waiting for
+      // it in Approvals, which lists it. Still no review: the owner never answers in the colleague's place.
+      const waits = detail.waiting_for;
+      if (waits !== undefined) {
+        const until = new Date(waits.expires_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+        return {
+          tone: 'attention',
+          title: 'Waiting for a colleague\'s yes',
+          detail: `The run stopped to ask ${waits.from.join(' or ')} to approve its next action ("${waits.name}"). `
+            + 'Nothing else has run.'
+            + (waits.unread_reply !== undefined ? ` The reply from ${waits.unread_reply.by} could not be read as an answer`
+              + `${quotedReply(waits.unread_reply.text)}; they can reply again with just Approve or Do not approve.` : ''),
+          nextStep: `It carries on by itself when they answer, until ${until}; no answer by then refuses the action. `
+            + 'To stop waiting, cancel it in Approvals. You cannot answer in their place.',
+          action: { href: serializeShellRoute('approvals'), label: 'Open Approvals' },
+        };
+      }
       // D-234 § 234.4 — ⛔ NO ACTION LINK, DELIBERATELY. The `awaiting_approval`
       // arm above offers "Look at this run" because the owner CAN answer it. This
       // hold is answerable only by another server's owner; the affordances here
@@ -2075,6 +2511,7 @@ const runOutcomeCore = (detail: RunDetail): RunOutcomeCore => {
           'There is nothing to do. The run carries on by itself when they answer. '
           + 'If you no longer need it, stop it from the run.',
       };
+    }
     default: {
       const exhaustiveStatus: never = status;
       return exhaustiveStatus;
@@ -2196,22 +2633,51 @@ const projectRefusalNotice = (runYield: RunYield, status: RunAnchorStatus): RunY
   // place that knew what "all refused" meant; the reactive predicate and the
   // execution-case compiler now ask the same question, and a second inline
   // `failed === total` here would be the seam they eventually disagree across.
-  if (runYieldIsTotalRefusal(runYield)) {
-    return {
+  const allRefused = runYieldIsTotalRefusal(runYield);
+  const paused = runYield.items_mail_paused ?? 0;
+  const pauseReason = Number.isSafeInteger(paused) && paused > 0 && paused <= failed
+    ? `${paused === 1 ? 'One email was' : `${paused} emails were`} skipped because a recipient has automated email paused in Contacts.`
+    : undefined;
+  if (pauseReason && paused === failed) {
+    return { kind: allRefused ? 'all-refused' : 'partial-failure', message: pauseReason };
+  }
+  const pauseDetail = pauseReason ? ` ${pauseReason}` : '';
+  // D-410 slice 1c — refused at their record, counted apart and said why ("2 of 40 refused: the payee is not the
+  // bill's"), each one's record listed to open (§8, §17.1).
+  const refusedCount = runYield.items_refused ?? 0;
+  const refusals = runYield.refusals ?? [];
+  const refusedWhy = [...new Set(refusals.map((one) => quotedRefusal(one.refusal.words)))];
+  const refusedReason = Number.isSafeInteger(refusedCount) && refusedCount > 0 && refusedCount <= failed
+    ? `${refusedCount} of ${total} refused: ${refusedWhy.length > 0 ? refusedWhy.join('; ') : 'each contradicted the record it was for'}.`
+    : undefined;
+  const refused: RunRefusedItem[] = refusals.slice(0, REFUSED_ITEMS_SHOWN).map(({ refusal }) => {
+    const { link } = recordNeedStep({ refusal });
+    return { words: refusal.words, fix: refusal.fix, ...(link !== null ? { link } : {}) };
+  });
+  const withRefused = (notice: RunYieldNotice): RunYieldNotice => (refusedReason === undefined ? notice : {
+    ...notice,
+    message: refusedCount === failed && !pauseReason
+      ? refusedReason + (status === 'succeeded' && notice.kind === 'partial-failure'
+        ? ' The rest went through, which is why the run still finished without an error.' : '')
+      : `${notice.message} ${refusedReason}`,
+    ...(refused.length > 0 ? { refused } : {}),
+  });
+  if (allRefused) {
+    return withRefused({
       kind: 'all-refused',
       message: (total === 1
         ? 'The one thing this run touched failed.'
         : `All ${total} things this run touched failed.`)
         + (status === 'succeeded'
-          ? ' It finished without an error, but none of those items succeeded.' : ''),
-    };
+          ? ' It finished without an error, but none of those items succeeded.' : '') + pauseDetail,
+    });
   }
-  return {
+  return withRefused({
     kind: 'partial-failure',
     message: `${failed} of ${total} failed.`
       + (status === 'succeeded'
-        ? ' The rest went through, which is why the run still finished without an error.' : ''),
-  };
+        ? ' The rest went through, which is why the run still finished without an error.' : '') + pauseDetail,
+  });
 };
 
 const originLabel = (origin: RunOrigin): string => {
@@ -2681,10 +3147,13 @@ const renderFilterOptions = <T extends string>(
 
 const renderFilters = (
   filters: RunsFilters,
+  applied: RunsFilters,
   recipePickerHtml: string,
   feedBusy: boolean,
   applyingFilters: boolean,
   clearingFilters: boolean,
+  canKeepRuns: boolean,
+  advancedOpen: boolean,
 ): string => {
   const applyStateAttrs = feedBusy
     ? ' aria-disabled="true" aria-busy="true"'
@@ -2694,32 +3163,50 @@ const renderFilters = (
     : feedBusy
       ? 'Loading…'
       : 'Apply';
+  const advancedCount = Number(applied.origin !== 'all') + Number(applied.time_range !== 'all')
+    + Number(canKeepRuns && applied.kept_only === true);
   return `
   <div class="logs-filters">
-    <label class="logs-field">
-      <span>Status</span>
-      <select class="logs-select" ${LOGS_ROUTE_FILTER_ATTR}="status" ${LOGS_ROUTE_FILTER_KIND_ATTR}="status">
-        ${renderFilterOptions(RUN_ANCHOR_STATUSES, filters.status, STATUS_LABELS)}
-      </select>
-    </label>
-    <label class="logs-field">
-      <span>Origin</span>
-      <select class="logs-select" ${LOGS_ROUTE_FILTER_ATTR}="origin" ${LOGS_ROUTE_FILTER_KIND_ATTR}="origin">
-        ${renderFilterOptions(ACTORS, filters.origin, ACTOR_LABELS)}
-      </select>
-    </label>
-    <div class="logs-field">
-      <span>Recipe</span>
-      ${recipePickerHtml}
+    <div class="logs-filter-fields">
+      <label class="logs-field">
+        <span>Status</span>
+        <select class="logs-select" ${LOGS_ROUTE_FILTER_ATTR}="status" ${LOGS_ROUTE_FILTER_KIND_ATTR}="status">
+          ${renderFilterOptions(RUN_ANCHOR_STATUSES, filters.status, STATUS_LABELS)}
+        </select>
+      </label>
+      <div class="logs-field">
+        <span>Recipe</span>
+        ${recipePickerHtml}
+      </div>
     </div>
-    <label class="logs-field">
-      <span>Time range</span>
-      <select class="logs-select" ${LOGS_ROUTE_FILTER_ATTR}="time_range" ${LOGS_ROUTE_FILTER_KIND_ATTR}="time_range">
-        ${Object.entries(TIME_RANGE_LABELS).map(([value, label]) =>
-          `<option value="${e(value)}"${filters.time_range === value ? ' selected' : ''}>${e(label)}</option>`,
-        ).join('')}
-      </select>
-    </label>
+    <details class="logs-filter-more"${advancedOpen ? ' open' : ''}>
+      <summary class="logs-button">Filters${advancedCount === 0 ? ''
+        : ` <span class="logs-filter-count">${advancedCount}<span class="logs-sr-only"> applied</span></span>`}</summary>
+      <div class="logs-filter-advanced-fields">
+        <label class="logs-field">
+          <span>Origin</span>
+          <select class="logs-select" ${LOGS_ROUTE_FILTER_ATTR}="origin" ${LOGS_ROUTE_FILTER_KIND_ATTR}="origin">
+            ${renderFilterOptions(ACTORS, filters.origin, ACTOR_LABELS)}
+          </select>
+        </label>
+        <label class="logs-field">
+          <span>Time range</span>
+          <select class="logs-select" ${LOGS_ROUTE_FILTER_ATTR}="time_range" ${LOGS_ROUTE_FILTER_KIND_ATTR}="time_range">
+            ${Object.entries(TIME_RANGE_LABELS).map(([value, label]) =>
+              `<option value="${e(value)}"${filters.time_range === value ? ' selected' : ''}>${e(label)}</option>`,
+            ).join('')}
+          </select>
+        </label>
+        ${canKeepRuns ? `<label class="logs-field">
+          <span>Retention</span>
+          <select class="logs-select" ${LOGS_ROUTE_FILTER_ATTR}="kept_only" ${LOGS_ROUTE_FILTER_KIND_ATTR}="kept_only">
+            <option value="all"${filters.kept_only ? '' : ' selected'}>All runs</option>
+            <option value="kept"${filters.kept_only ? ' selected' : ''}>Kept</option>
+          </select>
+        </label>` : ''}
+      </div>
+      <p class="logs-filter-draft">Status filters use the recorded run state. Outcomes also show item results.</p>
+    </details>
     <div class="logs-filter-actions">
       <button type="button" class="logs-button logs-button--primary"
         ${LOGS_ROUTE_ACTION_ATTR}="apply-filters"${applyStateAttrs}>${applyLabel}</button>
@@ -2742,75 +3229,90 @@ const renderHistoryStatusCell = (row: RunFeedRow): string => `
   ${row.error_category === undefined && row.cli_failure_reason !== undefined ? renderCliFailureChip(row.cli_failure_reason) : ''}
 `;
 
-// R17 — one History row. The row background and the arrow navigate to the
-// `#logs/<run_id>` detail (the ▸ button is the keyboard-reachable affordance;
-// the row carries the same `open-detail` action so a mouse click anywhere on it
-// opens the run too). The separate Preview button keeps the history in view.
+const shortRunTime = new Intl.DateTimeFormat(undefined, {
+  month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+});
+
 const renderHistoryRow = (
   row: RunFeedRow,
   selected: boolean,
-  opening: boolean,
+  card: boolean,
   allowPreview: boolean,
   previewedRunId: string | undefined,
 ): string => {
   const compact = previewedRunId !== undefined;
   const previewed = row.run_id === previewedRunId;
   const subject = row.name || row.recipe_id;
-  const actionLabel = `${opening ? 'Opening' : 'Open'} run detail for ${subject} (${row.run_id})`;
+  const openAction = `${LOGS_ROUTE_ACTION_ATTR}="open-detail" ${LOGS_ROUTE_RUN_ID_ATTR}="${e(row.run_id)}"`;
+  const openLabel = e(`Open run detail for ${subject} (${row.run_id})`);
+  const rowAttrs = `${LOGS_ROUTE_ROW_ATTR}="${e(row.run_id)}" data-risk="${rowRisk(row)}"${selected ? ' data-selected="true"' : ''} ${openAction}`;
+  const policy = row.policy_result === 'allowed' ? '' : renderPolicy(row.policy_result);
+  if (card) {
+    const timestamp = new Date(row.started_at);
+    const timeHtml = Number.isNaN(timestamp.getTime())
+      ? '<span class="logs-card-time">Unknown start time</span>'
+      : `<time class="logs-card-time" datetime="${timestamp.toISOString()}" title="${e(formatDateTime(row.started_at))}">${e(shortRunTime.format(timestamp))}</time>`;
+    return `
+      <li class="logs-history-card" ${rowAttrs}>
+        <button type="button" class="logs-button logs-row-open logs-row-title-action" ${openAction}
+          aria-label="${openLabel}"><span class="logs-cell-title">${e(subject)}</span></button>
+        ${timeHtml}
+        <div class="logs-card-outcome">${renderHistoryStatusCell(row)}${policy}</div>
+      </li>
+    `;
+  }
   return `
-    <tr ${LOGS_ROUTE_ROW_ATTR}="${e(row.run_id)}" data-risk="${rowRisk(row)}"${selected ? ' data-selected="true"' : ''}
-      ${LOGS_ROUTE_ACTION_ATTR}="open-detail" ${LOGS_ROUTE_RUN_ID_ATTR}="${e(row.run_id)}">
-      <td data-label="Run">
+    <tr ${rowAttrs}>
+      <td>
         <span class="logs-cell-title">${e(subject)}</span>
         <span class="logs-cell-sub">${e(row.recipe_id)}</span>
       </td>
-      ${compact ? '' : `<td data-label="Origin">${renderOrigin(row.origin)}</td>`}
-      <td data-label="Started">${e(formatDateTime(row.started_at))}</td>
-      ${compact ? '' : `<td data-label="Duration">${e(formatDuration(row.duration_ms))}</td>`}
-      <td data-label="Outcome" class="logs-cell-status">${renderHistoryStatusCell(row)}</td>
-      ${compact ? '' : `<td data-label="Policy" class="logs-cell-policy">${row.policy_result !== 'allowed' ? renderPolicy(row.policy_result) : ''}</td>`}
+      ${compact ? '' : `<td>${renderOrigin(row.origin)}</td>`}
+      <td>${e(formatDateTime(row.started_at))}</td>
+      ${compact ? '' : `<td>${e(formatDuration(row.duration_ms))}</td>`}
+      <td class="logs-cell-status">${renderHistoryStatusCell(row)}</td>
+      ${compact ? '' : `<td class="logs-cell-policy">${policy}</td>`}
       <td class="logs-cell-open">${allowPreview ? `<div class="logs-row-actions">
         <button type="button" class="logs-button logs-preview-trigger"
           ${LOGS_ROUTE_ACTION_ATTR}="${PREVIEW_RUN_ACTION}" ${LOGS_ROUTE_RUN_ID_ATTR}="${e(row.run_id)}"
           aria-label="${e(`Preview ${subject} (${row.run_id})`)}"${previewed
             ? ' aria-current="true" aria-keyshortcuts="ArrowRight Escape"'
             : ''}>Preview</button>` : ''}
-        <button type="button" class="logs-button logs-row-open"
-          ${LOGS_ROUTE_ACTION_ATTR}="open-detail" ${LOGS_ROUTE_RUN_ID_ATTR}="${e(row.run_id)}"
-          aria-label="${e(actionLabel)}"${opening
-            ? ' aria-disabled="true" aria-busy="true"'
-            : ''}>${opening ? '…' : '▸'}</button>${allowPreview ? '</div>' : ''}
+        <button type="button" class="logs-button logs-row-open" ${openAction}
+          aria-label="${openLabel}">▸</button>${allowPreview ? '</div>' : ''}
       </td>
     </tr>
   `;
 };
 
+const renderHistoryError = (error: string): string =>
+  `<p ${LOGS_ROUTE_ERROR_ATTR} role="alert">${e(error)}</p>`;
+const LAST_LOADED_RUNS_NOTICE = '<p class="logs-section-note">Showing the last loaded runs.</p>';
+
 const renderFeed = (
   runs: ReadonlyArray<RunFeedRow>,
   loading: boolean,
-  loadingMore: boolean,
-  nextCursor: ExecutionListCursor | null,
   error: string | undefined,
   selectedRunId: string | null,
-  openingRunId: string | null,
+  cards: boolean,
   allowPreview = false,
   previewedRunId?: string,
 ): string => {
-  const errorHtml = error === undefined ? '' : `<p ${LOGS_ROUTE_ERROR_ATTR} role="alert">${e(error)}</p><button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="refresh-history">Retry history</button>`;
-  if (error !== undefined && runs.length === 0) return errorHtml;
+  if (error !== undefined && runs.length === 0) {
+    return `${renderHistoryError(error)}<button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="refresh-history">Retry history</button>`;
+  }
   if (loading && runs.length === 0) {
     return `<p ${LOGS_ROUTE_EMPTY_ATTR}>Loading runs...</p>`;
   }
   if (runs.length === 0) {
     return `<p ${LOGS_ROUTE_EMPTY_ATTR}>No runs match these filters.</p>`;
   }
+  const rows = runs.map(row => renderHistoryRow(
+    row, row.run_id === selectedRunId, cards, allowPreview, previewedRunId,
+  )).join('');
+  if (cards) return `<ul class="logs-history-cards" aria-label="Run history" role="list">${rows}</ul>`;
   const compact = previewedRunId !== undefined;
-  // Desktop: a columnar table (Run · Origin · Started · Duration · Status ·
-  // Policy · ▸). Mobile (≤860px): the same rows collapse to label-prefixed
-  // cards via CSS (`td::before { content: attr(data-label) }`).
   return `
-    ${errorHtml}
-    ${error === undefined ? '' : '<p class="logs-section-note">Showing the last loaded runs.</p>'}
     <table class="logs-table">
       <caption class="logs-sr-only">Run history</caption>
       <thead>
@@ -2824,19 +3326,8 @@ const renderFeed = (
           <th scope="col"><span class="logs-sr-only">${allowPreview ? 'Run actions' : 'Open'}</span></th>
         </tr>
       </thead>
-      <tbody>
-        ${runs.map((row) => renderHistoryRow(
-          row,
-          row.run_id === selectedRunId,
-          row.run_id === openingRunId,
-          allowPreview,
-          previewedRunId,
-        )).join('')}
-      </tbody>
+      <tbody>${rows}</tbody>
     </table>
-    ${nextCursor !== null
-      ? `<button type="button" class="logs-button" ${LOGS_ROUTE_LOAD_MORE_ATTR} ${LOGS_ROUTE_ACTION_ATTR}="load-more" aria-disabled="${loadingMore || loading}">${loadingMore ? 'Loading...' : 'Load more'}</button>`
-      : ''}
   `;
 };
 
@@ -2868,6 +3359,7 @@ type LogsActiveControlAction = 'kill-run' | 'cancel-call' | 'promote-call';
 const renderActiveControls = (
   entry: ActiveExecutionEntry,
   pendingAction: LogsActiveControlAction | undefined,
+  providerWaitNoteId: string | undefined,
 ): string => {
   const pendingAttrs = (action: LogsActiveControlAction): string =>
     pendingAction === undefined
@@ -2879,9 +3371,10 @@ const renderActiveControls = (
     if (entry.queued_call_id === undefined || entry.queued_call_id.length === 0) return '';
     const id = e(entry.queued_call_id);
     const subject = e(activeEntryTitle(entry));
+    const moveLabel = pendingAction === 'promote-call' ? 'Moving…' : 'Move to front';
     return `
       <div class="logs-active-controls">
-        <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="promote-call" ${LOGS_ROUTE_QUEUED_CALL_ID_ATTR}="${id}" aria-label="${pendingAction === 'promote-call' ? 'Promoting…' : 'Promote'} ${subject} (${id})"${pendingAttrs('promote-call')}>${pendingAction === 'promote-call' ? 'Promoting…' : 'Promote'}</button>
+        <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="promote-call" ${LOGS_ROUTE_QUEUED_CALL_ID_ATTR}="${id}" aria-label="${moveLabel} ${subject} (${id})"${pendingAttrs('promote-call')}>${moveLabel}</button>
         <button type="button" class="logs-button logs-button--danger" ${LOGS_ROUTE_ACTION_ATTR}="cancel-call" ${LOGS_ROUTE_QUEUED_CALL_ID_ATTR}="${id}" aria-label="${pendingAction === 'cancel-call' ? 'Cancelling…' : 'Cancel'} ${subject} (${id})"${pendingAttrs('cancel-call')}>${pendingAction === 'cancel-call' ? 'Cancelling…' : 'Cancel'}</button>
       </div>
     `;
@@ -2889,10 +3382,13 @@ const renderActiveControls = (
   // Only run and detached-job entries can be killed by run_id. A queued call
   // without its call identity stays read-only; its parent run is not a fallback.
   if (entry.run_id !== undefined && entry.run_id.length > 0) {
-    const label = pendingAction === 'kill-run' ? 'Killing…' : 'Kill';
+    const waiting = providerWaitNoteId !== undefined;
+    const [readyLabel, pendingLabel] = waiting ? ['Stop waiting', 'Stopping wait…'] : ['Stop run', 'Stopping…'];
+    const label = pendingAction === 'kill-run' ? pendingLabel : readyLabel;
+    const describedBy = waiting ? ` aria-describedby="${e(providerWaitNoteId)}"` : '';
     return `
       <div class="logs-active-controls">
-        <button type="button" class="logs-button logs-button--danger" ${LOGS_ROUTE_ACTION_ATTR}="kill-run" ${LOGS_ROUTE_RUN_ID_ATTR}="${e(entry.run_id)}" aria-label="${e(`${label} ${activeEntryTitle(entry)} (${entry.run_id})`)}"${pendingAttrs('kill-run')}>${label}</button>
+        <button type="button" class="logs-button logs-button--danger" ${LOGS_ROUTE_ACTION_ATTR}="kill-run" ${LOGS_ROUTE_RUN_ID_ATTR}="${e(entry.run_id)}" aria-label="${e(`${label} ${activeEntryTitle(entry)} (${entry.run_id})`)}"${describedBy}${pendingAttrs('kill-run')}>${label}</button>
       </div>
     `;
   }
@@ -2917,6 +3413,8 @@ const renderActiveEntry = (
   const laneMeta = entry.lane !== undefined ? `<span>${e(executionLaneWords(entry.lane))}</span>` : '';
   const origin = activeEntryOriginWords(entry.origin);
   const id = activeEntryId(entry);
+  const providerWaitNoteId = entry.entry_kind !== 'queued-call' && id !== '' && entry.kill?.mechanism === 'abandon_await'
+    ? `logs-active-wait-${encodeURIComponent(id)}` : undefined;
   return `
     <li ${LOGS_ROUTE_ACTIVE_ROW_ATTR}="${e(id)}" data-stalled="${stalled}" data-entry-kind="${e(entry.entry_kind)}">
       <div>
@@ -2929,23 +3427,17 @@ const renderActiveEntry = (
           ${stalled ? '<span>No recent progress (stalled)</span>' : ''}
         </div>
         ${entry.intent === undefined ? '' : `<p class="logs-active-intent">${e(entry.intent)}</p>`}
+        ${providerWaitNoteId === undefined ? '' : `<p class="logs-active-control-note" id="${e(providerWaitNoteId)}">The provider may still finish the call.</p>`}
       </div>
-      ${renderActiveControls(entry, pendingControls.get(id))}
+      ${renderActiveControls(entry, pendingControls.get(id), providerWaitNoteId)}
     </li>
   `;
 };
 
-// R17 — the default (#logs) view's Active peek-strip: a deferential glance at
-// what is running now, capped so it never buries History. Glance-only — acting
-// on a run (kill / cancel / promote) happens in the `#logs/active` console (the
-// owner's framing: #logs shows what *was* run, not what is executing). Three
-// shapes: 0 → a thin "Nothing running" line; 1..cap → inline rows (title ·
-// state · elapsed · stalled?); > cap → just "N running ▸ manage".
 const renderActivePeek = (
   entries: ReadonlyArray<ActiveExecutionEntry>,
   loading: boolean,
   error: string | undefined,
-  now: number,
 ): string => {
   const consoleHref = e(serializeShellRoute('logs', 'active'));
   const manageLink = `<a class="logs-inline-link" ${LOGS_ROUTE_LINK_ATTR}="manage-active" href="${consoleHref}">Manage active work</a>`;
@@ -2961,30 +3453,16 @@ const renderActivePeek = (
   if (entries.length === 0) {
     return shell('<p class="logs-peek-idle">Nothing running.</p>');
   }
-  const head = `
+  const stalled = entries.filter(entry => entry.progress.stalled === true).length;
+  return shell(`${errorLine}
     <div class="logs-peek-head">
-      <span class="logs-peek-count">${e(String(entries.length))} active ${entries.length === 1 ? 'entry' : 'entries'}</span>
+      <div class="logs-peek-totals">
+        <span class="logs-peek-count">${entries.length} active ${entries.length === 1 ? 'entry' : 'entries'}</span>
+        ${stalled > 0 ? `<span class="logs-peek-stalled">${stalled} stalled</span>` : ''}
+      </div>
       ${manageLink}
     </div>
-  `;
-  if (entries.length > ACTIVE_PEEK_CAP) {
-    // Long: the count + the manage link only — no rows, History stays in view.
-    return shell(`${errorLine}${head}`);
-  }
-  const rows = entries.map((entry) => {
-    const sinceTs = entry.slot_acquired_at ?? entry.started_at;
-    const elapsed = Number.isFinite(now) && now >= sinceTs
-      ? ` · ${e(formatDuration(now - sinceTs))}`
-      : '';
-    const stalled = entry.progress.stalled === true ? ' · stalled' : '';
-    return `
-      <li class="logs-peek-row" data-stalled="${entry.progress.stalled === true}">
-        <span class="logs-peek-title">${e(activeEntryTitle(entry))}</span>
-        <span class="logs-peek-sub">${e(ACTIVE_STATE_LABELS[entry.state])}${elapsed}${stalled}</span>
-      </li>
-    `;
-  }).join('');
-  return shell(`${errorLine}${head}<ul class="logs-peek-feed" role="list">${rows}</ul>`);
+  `);
 };
 
 const renderActive = (
@@ -3003,28 +3481,40 @@ const renderActive = (
   const errorLine = error !== undefined
     ? `<p ${LOGS_ROUTE_ERROR_ATTR}>${e(error)}</p>`
     : '';
+  const groups = activeWorkGroups(entries);
+  const group = (key: 'in-progress' | 'queued', title: string, rows: ReadonlyArray<ActiveExecutionEntry>): string => {
+    if (rows.length === 0) return '';
+    const headingAttrs = key === 'queued' ? ` id="${QUEUED_WORK_HEADING_ID}" tabindex="-1"` : '';
+    return `<section class="logs-work-group" data-recued-logs-work-group="${key}" aria-label="${title}">
+      <h3${headingAttrs}>${title} (${rows.length})</h3>
+      <ul class="logs-active-feed" role="list">${rows.map(entry => renderActiveEntry(entry, now, pendingControls)).join('')}</ul>
+    </section>`;
+  };
+  const count = groups.queued.length;
+  const queuedCount = count === 0 ? '<span>Queued <strong>0</strong></span>'
+    : `<button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="jump-queued"
+        aria-label="Show queued work (${count})">Queued <strong>${count}</strong></button>`;
+  const summary = entries.length === 0 ? '' : `<div class="logs-active-summary" role="group" aria-label="Loaded active work">
+    <span>In progress <strong>${groups.inProgress.length}</strong></span>
+    ${queuedCount}
+    <span>Stalled <strong>${groups.stalled}</strong></span>
+  </div>`;
   const body = error !== undefined && entries.length === 0
     ? ''
     : loading && entries.length === 0 && lanes.length === 0
       ? `<p ${LOGS_ROUTE_EMPTY_ATTR}>Loading active executions...</p>`
       : entries.length === 0
         ? `<p ${LOGS_ROUTE_EMPTY_ATTR}>No active executions.</p>`
-        : (() => {
-            const groups = activeWorkGroups(entries);
-            const group = (key: string, title: string, rows: ReadonlyArray<ActiveExecutionEntry>): string =>
-              rows.length === 0 ? '' : `<section class="logs-work-group" data-recued-logs-work-group="${key}" aria-label="${title}"><h3>${title} (${rows.length})</h3><ul class="logs-active-feed" role="list">${rows.map(entry => renderActiveEntry(entry, now, pendingControls)).join('')}</ul></section>`;
-            return `<dl class="logs-active-summary" aria-label="Loaded active work"><div><dt>In progress</dt><dd>${groups.inProgress.length}</dd></div><div><dt>Queued</dt><dd>${groups.queued.length}</dd></div><div><dt>Stalled</dt><dd>${groups.stalled}</dd></div></dl>`
-              + group('in-progress', 'In progress', groups.inProgress)
-              + group('queued', 'Waiting for a slot', groups.queued);
-          })();
+        : group('in-progress', 'In progress', groups.inProgress) + group('queued', 'Waiting for a slot', groups.queued);
+  const id = ACTIVE_PANE_IDS.work;
   return `
-    <section ${LOGS_ROUTE_ACTIVE_ATTR}>
+    <section ${LOGS_ROUTE_ACTIVE_ATTR} id="${id}" aria-labelledby="${id}-heading">
       <div class="logs-active-head">
-        <h2>Active work</h2>
+        <h2 id="${id}-heading" tabindex="-1">Active work</h2>
         <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="refresh-active" aria-label="${refreshLabel} active runs"${refreshAttrs}>${renderActionLabel('refresh', refreshLabel)}</button>
       </div>
-      <p class="logs-section-note">Current work and queued calls on this server.</p>
       ${error !== undefined && entries.length > 0 ? '<p class="logs-section-note">Showing the last loaded snapshot.</p>' : ''}
+      ${summary}
       ${renderLanes(lanes)}
       ${notice !== undefined ? `<p ${LOGS_ROUTE_DEGRADED_ATTR}>${e(notice)}</p>` : ''}
       ${errorLine}${body}
@@ -3140,10 +3630,11 @@ const renderPasses = (
       : grants.length === 0
         ? `<p ${LOGS_ROUTE_EMPTY_ATTR}>No active passes.</p>`
         : `<ul class="logs-active-feed" role="list">${grants.map((grant) => renderPassEntry(grant, now, busyIds)).join('')}</ul>`;
+  const id = ACTIVE_PANE_IDS.passes;
   return `
-    <section ${LOGS_ROUTE_PASSES_ATTR}>
+    <section ${LOGS_ROUTE_PASSES_ATTR} id="${id}" aria-labelledby="${id}-heading">
       <div class="logs-active-head">
-        <h2>Active passes</h2>
+        <h2 id="${id}-heading" tabindex="-1">Active passes</h2>
         <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="refresh-passes" aria-label="${refreshLabel} active passes"${refreshAttrs}>${renderActionLabel('refresh', refreshLabel)}</button>
       </div>
       <p class="logs-section-note">Temporary session permissions. Revoking a pass changes future authorization.</p>
@@ -3228,9 +3719,47 @@ const renderGatewayTraceRow = (trace: RunGatewayCallTraceEntry): string => `
 // The kinds' own words, so a kind added there is named here too (B4's form was missing from a copy).
 const PREAPPROVED_TRIGGER_WORDS: Readonly<Record<string, string>> = TRIGGER_PREAPPROVAL_TRIGGER_WORDS;
 
-const renderTriggerPreapproved = (writes: ReadonlyArray<RunPreapprovedWrite>): string => {
+/** D-410 slice 4b — a trigger's pre-approval on the run's page takes a key beside the callers' ("owner_chat|…",
+ *  "ai_app:…|…"), so one confirm, one busy state and one focus serve both. */
+const triggerPreapprovalKey = (preapproval_id: string): string => `trigger:${preapproval_id}`;
+
+/** A trigger kind this client has words for: one from a newer server keeps the way to Contracts. */
+const knownTriggerKind = (kind: string): TriggerPreapprovalKind | undefined =>
+  (TRIGGER_PREAPPROVAL_KINDS as readonly string[]).includes(kind) ? kind as TriggerPreapprovalKind : undefined;
+
+const renderTriggerPreapproved = (
+  writes: ReadonlyArray<RunPreapprovedWrite>,
+  stop: { readonly view: RunStopAllowingView | null; readonly canEnd: boolean } = { view: null, canEnd: false },
+): string => {
   if (writes.length === 0) return '';
-  const trigger = PREAPPROVED_TRIGGER_WORDS[writes[0]!.trigger_kind];
+  const first = writes[0]!;
+  const trigger = PREAPPROVED_TRIGGER_WORDS[first.trigger_kind];
+  const kind = knownTriggerKind(first.trigger_kind);
+  const key = triggerPreapprovalKey(first.preapproval_id);
+  const view = stop.view?.key === key ? stop.view : null;
+  const keyAttr = `${LOGS_STOP_ALLOWING_KEY_ATTR}="${e(key)}"`;
+  // D-410 slice 4b (§17.1) — turned off from here, in the Contracts page's words.
+  const confirm = (confirmKind: TriggerPreapprovalKind, busy: boolean): string => `<p class="logs-detail-row">
+        <span>${e(triggerPreapprovalTurnOffConfirm(confirmKind))}</span>
+        <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="stop-allowing-confirm" ${keyAttr}${
+          busy ? ' aria-disabled="true" aria-busy="true"' : ''}>${busy ? 'Working…' : e(TRIGGER_PREAPPROVAL_TURN_OFF)}</button>
+        <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="stop-allowing-cancel" ${keyAttr}${
+          busy ? ' aria-disabled="true"' : ''}>Cancel</button></p>`;
+  // Turned off since: said so, with nothing to press. Turned off from here only when the server says it is still on:
+  // an older one does not say, and turning off goes by id (`RunPreapprovedWrite.ended`).
+  const controls = first.ended === true
+    ? '<p class="logs-detail-row" data-trigger-preapproved-ended>You have turned it off since.</p>'
+    : !stop.canEnd || kind === undefined || first.ended !== false
+      ? `<p class="logs-detail-row">It stays on until you end it:
+        <a class="logs-inline-link" data-trigger-preapproved-end href="${e(serializeShellRoute('contracts'))}">End it under Contracts</a></p>`
+      : view?.phase === 'done'
+        ? `<p class="logs-detail-row" role="status" tabindex="-1" ${LOGS_STOP_ALLOWING_NOTE_ATTR}="${e(key)}">${e(view.message ?? '')}</p>`
+        : view?.phase === 'confirm' || view?.phase === 'busy'
+          ? confirm(kind, view.phase === 'busy')
+          : `${view?.phase === 'error' ? `<p class="logs-detail-row" role="alert">${e(view.message ?? '')}</p>` : ''}
+      <p class="logs-detail-row">It stays on until you end it.
+        <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="stop-allowing" ${keyAttr}>${
+          e(TRIGGER_PREAPPROVAL_TURN_OFF)}</button></p>`;
   return `
     <div data-trigger-preapproved>
       <p class="logs-detail-row">Ran without asking, as you allowed ${trigger !== undefined ? `for ${trigger}` : 'ahead'}:</p>
@@ -3238,10 +3767,22 @@ const renderTriggerPreapproved = (writes: ReadonlyArray<RunPreapprovedWrite>): s
         ${writes.map((write) => `<li class="logs-detail-row" data-trigger-preapproved-write="${e(write.preapproval_id)}">${e(write.op)} · ${
           write.writes === 1 ? 'once' : `${String(write.writes)} times`}</li>`).join('')}
       </ul>
-      <p class="logs-detail-row">It stays on until you end it:
-        <a class="logs-inline-link" data-trigger-preapproved-end href="${e(serializeShellRoute('contracts'))}">End it under Contracts</a></p>
+      ${controls}
     </div>
   `;
+};
+
+/** D-410 slice 4b — what started the run, when an AI automation's record did (§17.1, §17.3): the record and the
+ *  automation that made it, then a link to each. Its pre-approval follows, with the way to end it. */
+const renderStartedBy = (detail: RunDetail): string => {
+  if (detail.started_by === undefined) return '';
+  const { sentence, links } = runStartedByWords(detail.started_by);
+  return `
+    <div data-run-started-by>
+      <p class="logs-detail-row">${e(sentence)}</p>${links.length > 0 ? `
+      <p class="logs-detail-row">${links.map((link) => `<a class="logs-inline-link" href="${e(link.href)}"${
+        link.label !== undefined ? ` aria-label="${e(link.label)}"` : ''}>${e(link.text)}</a>`).join(' ')}</p>` : ''}
+    </div>`;
 };
 
 /** D-402 slice F5 — where "Stop allowing" stands on the run's page: the card it is on (a caller and a
@@ -3297,6 +3838,24 @@ const renderAlwaysPreapproved = (
   }).join('');
 };
 
+/** D-410 slice 2 — which records the run made or changed, when nobody watched it (spec §8, §17): each linking to its
+ *  record's page, which lists the run back. */
+const renderMadeOrChanged = (detail: RunDetail): string => {
+  const entries = detail.made_or_changed ?? [];
+  if (entries.length === 0) return '';
+  return `
+    <div data-run-made-or-changed>
+      <p class="logs-detail-row">Records it made or changed while nobody watched:</p>
+      <ul class="logs-detail-list" role="list">
+        ${entries.map((entry) => {
+          const href = ledgerRecordHref(entry);
+          return `<li class="logs-detail-row">${e(ledgerEntryOnRun(entry))}${href !== undefined
+            ? ` <a class="logs-inline-link" href="${e(href)}">Open it</a>` : ''}</li>`;
+        }).join('')}
+      </ul>
+    </div>`;
+};
+
 /** D-341 slice B1 — what the run made without asking, under its trigger's standing pre-approval:
  *  each op and how many times. A Records write has no gateway row, so this is its only line.
  *  Ruling 10 — it has no end date, so where it shows acting, it says where to end it.
@@ -3304,13 +3863,15 @@ const renderAlwaysPreapproved = (
  *  an "Always", which "Stop allowing" ends from here. */
 const renderPreapproved = (
   detail: RunDetail,
-  stop: { readonly view: RunStopAllowingView | null; readonly canStop: boolean } = { view: null, canStop: false },
+  stop: { readonly view: RunStopAllowingView | null; readonly canStop: boolean; readonly canEnd?: boolean } =
+    { view: null, canStop: false },
 ): string => {
   const writes = detail.preapproved ?? [];
   if (writes.length === 0) return '';
   const thisRun = writes.filter((write) => write.caller !== undefined && write.this_run === true);
   return [
-    renderTriggerPreapproved(writes.filter((write) => write.caller === undefined)),
+    renderTriggerPreapproved(writes.filter((write) => write.caller === undefined),
+      { view: stop.view, canEnd: stop.canEnd === true }),
     thisRun.length === 0 ? '' : `
     <div data-run-preapproved-this-run>
       <p class="logs-detail-row">Ran without asking, as you approved this run before it started:</p>
@@ -3320,17 +3881,19 @@ const renderPreapproved = (
   ].join('');
 };
 
-const renderGateway = (detail: RunDetail): string => {
-  const trace = detail.gateway.per_call_trace;
-  return `
-    <p class="logs-detail-row">Recorded result: ${renderPolicy(detail.gateway.policy_result)}</p>
-    ${trace.length === 0
-      ? '<p class="logs-detail-row">No per-step gateway activity was recorded for this run.</p>'
-      : `<ul class="logs-detail-list" ${LOGS_ROUTE_GATEWAY_TRACE_ATTR} role="list">
+const renderGatewayTrace = (trace: ReadonlyArray<RunGatewayCallTraceEntry>): string =>
+  trace.length === 0
+    ? '<p class="logs-detail-row">No per-step gateway activity was recorded for this run.</p>'
+    : `<div class="logs-gateway-trace">
+        <div class="logs-gateway-columns" aria-hidden="true">
+          <span>Call</span>
+          <span>Result</span>
+          <span>Details</span>
+        </div>
+        <ul class="logs-detail-list" ${LOGS_ROUTE_GATEWAY_TRACE_ATTR} role="list">
           ${trace.map(renderGatewayTraceRow).join('')}
-        </ul>`}
-  `;
-};
+        </ul>
+      </div>`;
 
 const renderRecordWarnings = (
   warnings: ReadonlyArray<RunRecordWarning>,
@@ -3362,7 +3925,7 @@ const renderUntestedTools = (tools: ReadonlyArray<RunUntestedTool> | undefined):
     }</p>`;
   }).join('');
 
-const renderOutcome = (detail: RunDetail): string => {
+const renderOutcome = (detail: RunDetail, recordedAction: string): string => {
   const summary = projectRunOutcomeSummary(detail);
   return `
     <section ${LOGS_ROUTE_OUTCOME_ATTR}="${e(detail.audit.status)}" data-tone="${e(summary.tone)}" aria-label="Run outcome" tabindex="-1">
@@ -3375,13 +3938,35 @@ const renderOutcome = (detail: RunDetail): string => {
       ${summary.action !== undefined
         ? `<a class="logs-outcome-action" href="${e(summary.action.href)}">${e(summary.action.label)}</a>`
         : ''}
+      ${recordedAction}
       ${summary.yieldNotice !== undefined
         ? `<p class="logs-outcome-yield" ${LOGS_ROUTE_YIELD_ATTR}="${e(summary.yieldNotice.kind)}" role="note">${e(summary.yieldNotice.message)}</p>`
+        : ''}
+      ${summary.yieldNotice?.refused !== undefined && summary.yieldNotice.refused.length > 0
+        ? `<ul class="logs-outcome-refusals" ${LOGS_ROUTE_REFUSALS_ATTR}>${summary.yieldNotice.refused.map((item) => `<li>${e(item.words)} ${e(item.fix)}${item.link !== undefined
+          ? ` <a href="${e(item.link.href)}">${e(item.link.text)}</a>` : ''}</li>`).join('')}</ul>`
         : ''}
       ${renderUntestedTools(detail.audit.untested_tools)}
       ${renderRecordWarnings(summary.recordWarnings)}
     </section>
   `;
+};
+
+type ApprovalRequestView = { busy: boolean; error?: string };
+
+const renderApprovalRecovery = (detail: RunDetail, request: ApprovalRequestView | undefined, canRequest: boolean): string => {
+  const recovery = detail.approval_recovery;
+  if (recovery?.state === 'available' && canRequest) {
+    return `<div aria-label="Recover expired approval">
+      <p>Continue from the held step using the results of steps that finished.${recovery.expires_at === undefined ? '' : ` Request approval by ${e(formatDateTime(recovery.expires_at))}.`}</p>
+      <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="request-approval-again" ${LOGS_ROUTE_RUN_ID_ATTR}="${e(detail.audit.run_id)}"${request?.busy ? ' aria-disabled="true" aria-busy="true"' : ''}>${request?.busy ? 'Requesting approval…' : 'Request approval again'}</button>
+      ${request?.error ? `<p role="alert" ${LOGS_ROUTE_ERROR_ATTR}>${e(request.error)}</p>` : ''}
+    </div>`;
+  }
+  if (recovery?.state === 'requested') {
+    return `<a class="logs-button" href="${e(runHref(recovery.run_id))}">Open continuation</a>`;
+  }
+  return '';
 };
 
 interface HistoryRunPreview {
@@ -3398,7 +3983,8 @@ const sameHistoryRun = (a: HistoryRunIdentity, b: HistoryRunIdentity): boolean =
 
 const previewVersion = (row: RunFeedRow): string => JSON.stringify([
   row.status, row.policy_result, row.duration_ms, row.finished_at, row.error_category, row.cli_failure_reason,
-  row.run_yield?.items_total, row.run_yield?.items_failed, row.run_yield?.stopped_at,
+  row.run_yield?.items_total, row.run_yield?.items_failed, row.run_yield?.items_mail_paused, row.run_yield?.stopped_at,
+  row.run_yield?.items_refused,
 ]);
 
 const renderHistoryPreviewOutcome = (detail: RunDetail): string => {
@@ -3427,10 +4013,12 @@ const renderHistoryPreview = ({ row, result }: HistoryRunPreview): string => {
   return `
     <aside ${LOGS_HISTORY_PREVIEW_ATTR}="${e(row.run_id)}" role="region" aria-label="Run preview">
       <header>
-        <div><h2 ${LOGS_HISTORY_PREVIEW_HEADING} tabindex="-1" title="${title}">${title}</h2>
-          <p class="logs-preview-id" title="${e(row.run_id)}">Run ${e(row.run_id)}</p></div>
+        <h2 ${LOGS_HISTORY_PREVIEW_HEADING} tabindex="-1" title="${title}">${title}</h2>
+        <p class="logs-preview-id" title="${e(row.run_id)}">Run ${e(row.run_id)}</p>
         <button type="button" class="logs-button logs-preview-close" ${LOGS_ROUTE_ACTION_ATTR}="close-preview"
           aria-label="Close preview" title="Close preview">${renderActionIcon('close')}</button>
+        <a class="logs-button logs-preview-full" href="${e(runHref(row.run_id))}"
+          ${LOGS_ROUTE_ACTION_ATTR}="open-preview-review">Open full review</a>
       </header>
       <div class="logs-preview-body" role="group" aria-label="Preview content" tabindex="0">
         ${result.phase === 'loading' ? '<p role="status">Loading run preview…</p>' : ''}
@@ -3439,8 +4027,6 @@ const renderHistoryPreview = ({ row, result }: HistoryRunPreview): string => {
         ${result.phase === 'error' || retrying ? `<button type="button" class="logs-button"
           ${LOGS_ROUTE_ACTION_ATTR}="retry-preview"${retrying ? ' aria-disabled="true" aria-busy="true"' : ''}>Retry preview</button>` : ''}
       </div>
-      <footer><a class="logs-button logs-preview-full" href="${e(runHref(row.run_id))}"
-        ${LOGS_ROUTE_ACTION_ATTR}="open-preview-review">Open full review</a></footer>
     </aside>
   `;
 };
@@ -3462,22 +4048,11 @@ const affectedItemsIntro = (status: RunAnchorStatus): string => {
 };
 
 const renderAffectedItems = (
-  detail: RunDetail,
-  returnToChat?: ChatPlanAddress,
-  returnToReception?: string,
-  returnToWorkspace?: RunReviewWorkspace,
+  items: ReadonlyArray<RunAffectedItem>,
+  status: RunAnchorStatus,
+  inOutcome: boolean,
 ): string => {
-  const items = projectRunAffectedItems(
-    detail.links,
-    {
-      run_id: detail.audit.run_id,
-      status: detail.audit.status,
-    },
-    returnToChat,
-    returnToReception,
-    returnToWorkspace,
-  );
-  if (items.length === 0 && !runNeedsAffectedItemVerification(detail.audit.status)) {
+  if (items.length === 0 && !runNeedsAffectedItemVerification(status)) {
     return '';
   }
   const rows = items.map((item, idx) => `
@@ -3508,14 +4083,45 @@ const renderAffectedItems = (
     </li>
   `).join('');
   return `
-    <section ${LOGS_ROUTE_AFFECTED_ITEMS_ATTR} aria-labelledby="logs-affected-title">
-      <h3 id="logs-affected-title">Recorded items</h3>
-      <p class="logs-affected-intro">${e(affectedItemsIntro(detail.audit.status))}</p>
+    <section ${LOGS_ROUTE_AFFECTED_ITEMS_ATTR}${inOutcome
+      ? ' aria-label="Recorded item"'
+      : ` id="${RECORDED_ITEMS_ID}" aria-labelledby="${RECORDED_ITEMS_TITLE_ID}"`}>
+      ${inOutcome ? '' : `
+        <h3 id="${RECORDED_ITEMS_TITLE_ID}" tabindex="-1">Recorded items</h3>
+        <p class="logs-affected-intro">${e(affectedItemsIntro(status))}</p>
+      `}
       ${rows.length > 0
         ? `<ul class="logs-affected-list" role="list">${rows}</ul>`
         : '<p class="logs-affected-empty">No item links were recorded. Check the destination app directly before retrying.</p>'}
     </section>
   `;
+};
+
+const renderConfirmedChanges = (traces: readonly RunGatewayCallTraceEntry[]): string => {
+  const changes = [...new Map(traces.flatMap(({ local_receipt: receipt, records_update: update }) =>
+    receipt ? [[receipt.receipt_id, { receipt, update: receipt.kind === 'records' ? update : undefined }] as const] : [],
+  )).values()];
+  const linked = changes.flatMap(({ receipt, update }) => update === undefined ? [] : [`
+    <li class="logs-affected-row logs-confirmed-change" data-local-mutation-receipt="${e(receipt.receipt_id)}">
+      <div class="logs-affected-copy">
+        <div class="logs-affected-title"><strong>${e(update.id)}</strong></div>
+        <span class="logs-affected-reference">${e(update.owner.publisher)}/${e(update.owner.pack_slug)} · ${e(update.entity)}</span>
+        <span class="logs-affected-reference">Changed ${e(update.changed_fields.join(', '))} · ${e(formatDateTime(receipt.committed_at))}</span>
+      </div>
+      <a class="logs-affected-action" ${LOGS_ROUTE_LINK_ATTR}="records-update:${e(receipt.receipt_id)}"
+        aria-label="Open record ${e(update.id)}"
+        href="${e(recordsRecordAddress({ owner: update.owner, entity: update.entity, id: update.id, expected_incarnation: update.incarnation }))}">Open record</a>
+    </li>`]);
+  const other = changes.flatMap(({ receipt, update }) => update !== undefined ? [] : [`
+    <div class="logs-confirmed-change" data-local-mutation-receipt="${e(receipt.receipt_id)}">
+      <h3>${receipt.kind === 'records' ? 'Records' : 'Calendar'} change confirmed</h3>
+    </div>`]);
+  return `
+    ${linked.length === 0 ? '' : `<section ${LOGS_ROUTE_AFFECTED_ITEMS_ATTR} aria-labelledby="logs-confirmed-records-title">
+      <h3 id="logs-confirmed-records-title">Confirmed record changes</h3>
+      <ul class="logs-affected-list" role="list">${linked.join('')}</ul>
+    </section>`}
+    ${other.join('')}`;
 };
 
 const renderChatReturn = (
@@ -3540,13 +4146,23 @@ const renderWorkspaceReturn = (address: RunReviewWorkspace | undefined): string 
 const renderLogNavigation = (view: 'logs' | 'active', historyHash: string): string => `
   <div class="logs-page-header">
     <header class="logs-header"><h1 class="logs-title" ${LOGS_ROUTE_HEADING_ATTR}>Logs</h1></header>
-    <p class="logs-intro">Review recorded runs or manage work happening now.</p>
     <nav class="logs-view-nav" aria-label="Log views">
       <a href="${e(historyHash)}" ${LOGS_ROUTE_LINK_ATTR}="view-history"${view === 'logs' ? ' aria-current="page"' : ''}>History</a>
       <a href="${e(serializeShellRoute('logs', 'active'))}" ${LOGS_ROUTE_LINK_ATTR}="view-active"${view === 'active' ? ' aria-current="page"' : ''}>Active</a>
     </nav>
   </div>
 `;
+
+const renderActiveViews = (pane: ActiveLogsPane): string => `
+  <div class="logs-active-views" role="group" aria-label="Active Logs views">
+    <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="show-active-work"
+      aria-controls="${ACTIVE_PANE_IDS.work}" aria-pressed="${pane === 'work'}">Work</button>
+    <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="show-active-passes"
+      aria-controls="${ACTIVE_PANE_IDS.passes}" aria-pressed="${pane === 'passes'}">Active passes</button>
+  </div>
+`;
+
+const KEEP_RUN_ACTION = 'keep-run';
 
 const renderDetail = (
   detail: RunDetail | null,
@@ -3561,8 +4177,13 @@ const renderDetail = (
   technicalOpen = false,
   returnToWorkspace?: RunReviewWorkspace,
   /** D-402 slice F5 — "Stop allowing" on the run's page. An object, last: a shifted argument is a
-   *  type error, never a silent swap. */
-  stopAllowing: { readonly view: RunStopAllowingView | null; readonly canStop: boolean } = { view: null, canStop: false },
+   *  type error, never a silent swap. D-410 slice 4b — and turning off its trigger's pre-approval (`canEnd`). */
+  stopAllowing: { readonly view: RunStopAllowingView | null; readonly canStop: boolean; readonly canEnd?: boolean } =
+    { view: null, canStop: false },
+  approvalRequest?: { readonly view: ApprovalRequestView | undefined; readonly canRequest: boolean },
+  canCompare = false,
+  retry?: { busy: boolean; error?: string },
+  keepRun?: { busy: boolean; error?: string },
 ): string => {
   if (error !== undefined) {
     return `<section ${LOGS_ROUTE_DETAIL_ATTR} aria-label="Run detail"><h2 ${LOGS_ROUTE_DETAIL_HEADING_ATTR}="${e(selectedRunId ?? '')}" tabindex="-1">Run detail</h2><p ${LOGS_ROUTE_ERROR_ATTR} role="alert">${e(error)}</p>${selectedRunId === null
@@ -3577,23 +4198,43 @@ const renderDetail = (
 
   const audit = detail.audit;
   const askId = detail.approvals.ask_id ?? audit.ask_id;
+  const affectedItems = projectRunAffectedItems(
+    detail.links, audit, returnToChat, returnToReception, returnToWorkspace,
+  );
+  const [record] = affectedItems;
+  // A source lookup still addresses the recorded item by ID.
+  const inlineRecord = affectedItems.length === 1 && record !== undefined && record.resolution !== 'fallback';
+  const recordedItems = renderAffectedItems(affectedItems, audit.status, inlineRecord);
+  const recordedAction = inlineRecord ? recordedItems : affectedItems.length === 0 ? ''
+    : `<button type="button" class="logs-button logs-review-recorded-items"
+        ${LOGS_ROUTE_ACTION_ATTR}="${REVIEW_RECORDED_ITEMS_ACTION}" aria-controls="${RECORDED_ITEMS_ID}">Review recorded items</button>`;
   const itemReview = `
-    ${renderAffectedItems(detail, returnToChat, returnToReception, returnToWorkspace)}
-    ${Array.from(new Map(detail.gateway.per_call_trace.flatMap(trace =>
-      trace.local_receipt ? [[trace.local_receipt.receipt_id, trace.local_receipt] as const] : [],
-    )).values()).map(receipt => `<div class="logs-confirmed-change" data-local-mutation-receipt="${e(receipt.receipt_id)}"><h3>${receipt.kind === 'records' ? 'Records' : 'Calendar'} change confirmed</h3></div>`).join('')}
+    ${renderConfirmedChanges(detail.gateway.per_call_trace)}
+    ${inlineRecord ? '' : recordedItems}
   `.trim();
+  const compareAction = canCompare && canCompareRun(audit)
+    ? `<button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="compare-runs">Compare runs</button>` : '';
+  const keepAction = keepRun && detail.kept_at !== undefined
+    ? `<button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="${KEEP_RUN_ACTION}"
+          ${keepRun.busy ? 'aria-disabled="true" aria-busy="true"' : ''}>${
+            keepRun.busy ? 'Saving…' : detail.kept_at === null ? 'Keep run' : 'Stop keeping'
+          }</button>
+       ${keepRun.error ? `<p role="alert" ${LOGS_ROUTE_ERROR_ATTR}>${e(keepRun.error)}</p>` : ''}` : '';
   return `
     <section ${LOGS_ROUTE_DETAIL_ATTR}="${e(audit.run_id)}" aria-label="Run detail">
-      <h2 ${LOGS_ROUTE_DETAIL_HEADING_ATTR}="${e(audit.run_id)}" tabindex="-1">${e(recipeName?.trim() || audit.recipe_id)}</h2>
-      <p class="logs-run-id">${recipeName !== undefined && recipeName !== audit.recipe_id ? `${e(audit.recipe_id)} · ` : ''}Run ${e(audit.run_id)}</p>
-      ${renderOutcome(detail)}
-      <dl class="logs-run-context">
-        <div><dt>Initiated by</dt><dd>${renderOrigin(audit.origin)}</dd></div>
-        <div><dt>Started</dt><dd>${e(formatDateTime(audit.started_at))}</dd></div>
-        <div><dt>Duration</dt><dd>${e(formatDuration(audit.duration_ms))}</dd></div>
-        <div><dt>Trigger source</dt><dd>${e(audit.trigger_source ?? 'Not recorded')}</dd></div>
-      </dl>
+      <div class="logs-run-header">
+        <div class="logs-run-header-title">
+          <h2 ${LOGS_ROUTE_DETAIL_HEADING_ATTR}="${e(audit.run_id)}" tabindex="-1">${e(recipeName?.trim() || audit.recipe_id)}</h2>
+          <p class="logs-run-id">${recipeName !== undefined && recipeName !== audit.recipe_id ? `${e(audit.recipe_id)} · ` : ''}Run ${e(audit.run_id)}</p>
+        </div>
+        ${renderOutcome(detail, recordedAction)}
+      </div>
+      ${detail.recovered_from_run_id ? `<p>Continued from an expired approval. <a href="${e(runHref(detail.recovered_from_run_id))}">Open original run</a></p>` : ''}
+      ${renderApprovalRecovery(detail, approvalRequest?.view, approvalRequest?.canRequest === true)}
+      ${detail.prepare_retry_available && retry ? `<p><button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="prepare-retry"${retry.busy ? ' aria-disabled="true" aria-busy="true"' : ''}>${retry.busy ? 'Preparing retry…' : 'Prepare retry'}</button></p>
+      ${retry.error ? `<p ${LOGS_ROUTE_ERROR_ATTR} role="alert">${e(retry.error)}</p>` : ''}` : ''}
+      <div data-run-records-undo></div>
+      ${detail.failed_run_test_available ? `<p><a class="logs-button" href="${e(serializeShellRoute('kitchen', 'recipe', audit.recipe_id, 'failed-run', audit.run_id))}">Use failed run as a test</a></p>` : ''}
       <div class="logs-review-grid${itemReview.length > 0 ? ' logs-review-grid-with-items' : ''}">
         ${itemReview.length > 0 ? `<div class="logs-review-primary">${itemReview}</div>` : ''}
         <aside class="logs-review-evidence" aria-label="Run evidence">
@@ -3601,7 +4242,9 @@ const renderDetail = (
             <h3 id="logs-decisions-title">Approvals and decisions</h3>
             <p class="logs-detail-row">Permission decision: ${renderPolicy(detail.gateway.policy_result)}</p>
             ${renderApprovals(detail)}
+            ${renderStartedBy(detail)}
             ${renderPreapproved(detail, stopAllowing)}
+            ${renderMadeOrChanged(detail)}
             ${renderRunLinks({
               run_id: audit.run_id,
               recipe_id: audit.recipe_id,
@@ -3617,27 +4260,41 @@ const renderDetail = (
           </section>
         </aside>
       </div>
-      ${summaryHtml}
+      <dl class="logs-run-context">
+        <div><dt>Initiated by</dt><dd>${renderOrigin(audit.origin)}</dd></div>
+        <div><dt>Started</dt><dd>${e(formatDateTime(audit.started_at))}</dd></div>
+        <div><dt>Duration</dt><dd>${e(formatDuration(audit.duration_ms))}</dd></div>
+        <div><dt>Trigger source</dt><dd>${e(audit.trigger_source ?? 'Not recorded')}</dd></div>
+      </dl>
+      ${compareAction || keepAction || summaryHtml
+        ? `<section class="logs-run-actions" aria-label="Run actions">${compareAction}${keepAction}${summaryHtml}</section>` : ''}
       <details class="logs-technical" data-recued-logs-technical="${e(audit.run_id)}"${technicalOpen ? ' open' : ''}>
         <summary data-recued-logs-technical-toggle>Technical evidence</summary>
-        <p class="logs-technical-note">Recorded gateway calls, permission checks and local change receipts.</p>
-        <div class="logs-detail-meta">
-          <span>run ${e(audit.run_id)}</span>
-          <span>hash ${e(audit.recipe_hash)}</span>
-          ${renderStatus(audit.status)}
-          ${audit.error_category !== undefined ? renderErrorCategory(audit.error_category) : ''}
+        <div class="logs-technical-overview">
+          <p class="logs-technical-note">Recorded gateway calls, permission checks and local change receipts.</p>
+          <div class="logs-technical-run">
+            <div class="logs-detail-meta">
+              <span>run ${e(audit.run_id)}</span>
+              <span>hash ${e(audit.recipe_hash)}</span>
+              ${renderStatus(audit.status)}
+              ${audit.error_category !== undefined ? renderErrorCategory(audit.error_category) : ''}
+            </div>
+            ${audit.instance_id !== null ? `<p class="logs-detail-row">Instance: ${e(audit.instance_id)}</p>` : ''}
+            ${audit.output_string !== undefined
+              ? `<p ${LOGS_ROUTE_REDACTED_IO_ATTR}>Redacted output is recorded for this run.</p>`
+              : `<p ${LOGS_ROUTE_REDACTED_IO_ATTR}>No redacted output summary recorded.</p>`}
+            <div class="logs-row-links">${renderReferenceLink({
+              label: 'Run link', referenceId: audit.run_id,
+              href: runHref(audit.run_id, returnToChat, returnToReception, returnToWorkspace),
+              attributes: { [LOGS_ROUTE_LINK_ATTR]: 'audit' },
+            })}</div>
+          </div>
+          <div class="logs-technical-gateway">
+            <h3>Gateway</h3>
+            <p class="logs-detail-row">Recorded result: ${renderPolicy(detail.gateway.policy_result)}</p>
+          </div>
         </div>
-        ${audit.instance_id !== null ? `<p class="logs-detail-row">Instance: ${e(audit.instance_id)}</p>` : ''}
-        ${audit.output_string !== undefined
-          ? `<p ${LOGS_ROUTE_REDACTED_IO_ATTR}>Redacted output is recorded for this run.</p>`
-          : `<p ${LOGS_ROUTE_REDACTED_IO_ATTR}>No redacted output summary recorded.</p>`}
-        <div class="logs-row-links">${renderReferenceLink({
-          label: 'Run link', referenceId: audit.run_id,
-          href: runHref(audit.run_id, returnToChat, returnToReception, returnToWorkspace),
-          attributes: { [LOGS_ROUTE_LINK_ATTR]: 'audit' },
-        })}</div>
-        <h3>Gateway</h3>
-        ${renderGateway(detail)}
+        ${renderGatewayTrace(detail.gateway.per_call_trace)}
       </details>
     </section>
   `;
@@ -3656,6 +4313,7 @@ const buildQuery = (
   now: number,
 ): ExecutionListQuery => {
   const query: ExecutionListQuery = { limit: DEFAULT_LIMIT };
+  if (filters.kept_only) query.kept_only = true;
   if (filters.status !== 'all') query.status = [filters.status];
   if (filters.origin !== 'all') query.origin = [filters.origin];
   const recipeId = filters.recipe_id.trim();
@@ -3700,11 +4358,16 @@ export const bootstrapLogsRoute = (
   const routeRoot = doc.createElement('div');
   routeRoot.setAttribute(LOGS_ROUTE_HOST_ATTR, '');
   opts.root.appendChild(routeRoot);
+  const runComparison = createRunComparisonDialog(doc, opts.listCaller && opts.getCaller ? {
+    list: opts.listCaller, get: opts.getCaller,
+    labels: { status: STATUS_LABELS, policy: POLICY_LABELS, approval: APPROVAL_OUTCOME_LABELS },
+  } : undefined);
   const previewBreakpoint = doc.defaultView?.matchMedia?.(LOGS_DESKTOP_MEDIA);
+  const compactHistoryBreakpoint = doc.defaultView?.matchMedia?.(LOGS_COMPACT_HISTORY_MEDIA);
 
   // R17 — fixed for this mount; the shell remounts the route on a
   // #logs ↔ #logs/active hash change. 'active' = the full operator console;
-  // 'logs' = the default History table + capped Active peek-strip.
+  // 'logs' = the default History view with an Active summary.
   const view: 'logs' | 'active' = opts.initialView ?? 'logs';
 
   const continuityNamespace = historyNamespace(opts.listCaller ?? opts.root);
@@ -3727,6 +4390,7 @@ export const bootstrapLogsRoute = (
     : { ...rememberedHistory.filter.draft };
   let appliedFilters: RunsFilters = rememberedHistory?.filter === undefined
     ? { ...filters } : { ...rememberedHistory.filter.applied };
+  let advancedFiltersOpen = rememberedHistory?.filter?.advancedFiltersOpen ?? false;
   let loadedPages = 0;
   const pagesToRestore = rememberedHistory?.page ?? 1;
   let historyLoaded = false;
@@ -3737,6 +4401,9 @@ export const bootstrapLogsRoute = (
   let historyPreview: HistoryRunPreview | null = null;
   let nextCursor: ExecutionListCursor | null = null;
   let selectedRunId: string | null = opts.initialRunId ?? null;
+  let canKeepRuns = false;
+  const pendingKeeps = new Set<string>();
+  const keepErrors = new Map<string, string>();
   let searchReview = opts.searchReview, searchReturnHash = opts.searchReturnHash;
   // D-402 slice F5 — "Stop allowing" on the open run's page, and where focus goes once it repaints.
   let stopAllowingView: (RunStopAllowingView & { readonly run_id: string }) | null = null;
@@ -3813,7 +4480,9 @@ export const bootstrapLogsRoute = (
   let errors: RunsLoadErrors = {};
   let disposed = false;
   const localUndoControls = new Map<string, HTMLElement>();
+  let runUndoControl: { run: RunDetail; node: HTMLElement } | undefined;
   const pendingUndoIds = new Set<string>();
+  const approvalRequests = new Map<string, ApprovalRequestView>();
   const localUndo = opts.localUndo === undefined ? undefined : {
     ...opts.localUndo,
     decide: async (args: Parameters<LocalUpdateUndoCallers['decide']>[0]) => {
@@ -3833,6 +4502,16 @@ export const bootstrapLogsRoute = (
   };
   let feedSeq = 0;
   let detailSeq = 0;
+  let retryBusy = false;
+  let retryError: string | undefined;
+  let retryModal: RetryModal | null = null;
+  const retryButton = () => routeRoot.querySelector<HTMLElement>(`[${LOGS_ROUTE_ACTION_ATTR}="prepare-retry"]`);
+  const resetRunRetry = (): void => {
+    retryModal?.destroy();
+    retryModal = null;
+    retryBusy = false;
+    retryError = undefined;
+  };
   // D-181 slice 5b — the live Active section.
   let activeEntries: ReadonlyArray<ActiveExecutionEntry> = [];
   let lanes: ReadonlyArray<LaneStatus> = [];
@@ -3859,6 +4538,10 @@ export const bootstrapLogsRoute = (
   const locallyRevokedGrantIds = new Set<string>();
   const hasPassesSection = opts.grantsListCaller !== undefined;
   let grantsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let activePane: ActiveLogsPane = hasActiveSection ? 'work' : 'passes';
+  const useActiveViews = (): boolean => hasActiveSection && hasPassesSection && previewBreakpoint?.matches === false;
+  const activePaneHeading = () => routeRoot.querySelector?.<HTMLElement>(`#${ACTIVE_PANE_IDS[activePane]}-heading`);
+  const queuedWorkHeading = () => routeRoot.querySelector?.<HTMLElement>(`#${QUEUED_WORK_HEADING_ID}`);
 
   // Recipe filter combobox (★ ref-picker). `recipeNameOptions` loads once
   // from `recipe.list`; the picker filters them client-side. The single
@@ -3885,7 +4568,7 @@ export const bootstrapLogsRoute = (
   const hasFilterDraft = (): boolean =>
     filters.status !== appliedFilters.status || filters.origin !== appliedFilters.origin
     || filters.recipe_id.trim() !== appliedFilters.recipe_id.trim()
-    || filters.time_range !== appliedFilters.time_range;
+    || filters.time_range !== appliedFilters.time_range || Boolean(filters.kept_only) !== Boolean(appliedFilters.kept_only);
   const paintFilterDraft = (): void => {
     const notice = routeRoot.querySelector?.<HTMLElement>('[data-recued-logs-filter-draft]');
     if (notice) notice.hidden = !hasFilterDraft();
@@ -3910,8 +4593,9 @@ export const bootstrapLogsRoute = (
     }
   };
 
-  const canPreviewHistory = (): boolean =>
-    view === 'logs' && selectedRunId === null && previewBreakpoint?.matches === true && opts.getCaller !== undefined;
+  const isDesktopHistory = (): boolean =>
+    view === 'logs' && selectedRunId === null && previewBreakpoint?.matches === true;
+  const canPreviewHistory = (): boolean => isDesktopHistory() && opts.getCaller !== undefined;
   const historyRunButton = (id: string | null | undefined, action = 'open-detail'): HTMLElement | undefined =>
     id == null ? undefined : Array.from(routeRoot.querySelectorAll?.<HTMLElement>(
       `button[${LOGS_ROUTE_ACTION_ATTR}="${action}"]`,
@@ -3949,6 +4633,7 @@ export const bootstrapLogsRoute = (
       filter: {
         draft: { ...filters }, applied: { ...appliedFilters },
         recipeScope: listRecipeScope,
+        advancedFiltersOpen: historyFiltersDisclosure()?.open ?? advancedFiltersOpen,
       },
       page: Math.max(1, loadedPages),
       ...(rowId === undefined ? {} : { focusedId: rowId }),
@@ -3963,19 +4648,85 @@ export const bootstrapLogsRoute = (
     }
   };
 
+  const placeRunActions = (): void => {
+    const actions = routeRoot.querySelector?.<HTMLElement>('.logs-run-actions');
+    const detail = actions?.closest?.(`[${LOGS_ROUTE_DETAIL_ATTR}]`);
+    const header = detail?.querySelector(':scope > .logs-run-header');
+    if (!actions || !detail || !header) return;
+    const desktop = previewBreakpoint?.matches === true;
+    if ((actions.parentElement === header) === desktop) return;
+    const anchor = desktop ? header.querySelector(`[${LOGS_ROUTE_OUTCOME_ATTR}]`)
+      : detail.querySelector(':scope > .logs-technical');
+    if (!anchor) return;
+
+    // Move the same controls when crossing the breakpoint so other run
+    // controls and a pending clipboard request keep their ownership.
+    const active = doc.activeElement as HTMLElement | null;
+    const focused = actions.contains(active) ? active : null;
+    const field = actions.querySelector('textarea');
+    const scrollTop = field?.scrollTop;
+    const selection = field && focused === field
+      ? [field.selectionStart, field.selectionEnd, field.selectionDirection] as const : null;
+    anchor.before(actions);
+    if (focused) {
+      focused.focus({ preventScroll: true });
+      if (selection && field) field.setSelectionRange(...selection);
+      focused.scrollIntoView?.({ block: 'nearest' });
+    }
+    if (field && scrollTop !== undefined) field.scrollTop = scrollTop;
+  };
+
+  // The columns start below the header's measured height, including wrapped text.
+  const measureStickyHeaders = (): HTMLElement[] => {
+    const reviewHeader = routeRoot.querySelector?.<HTMLElement>(':scope > .logs-review-header--sticky');
+    if (reviewHeader) {
+      const height = `${reviewHeader.getBoundingClientRect().height}px`;
+      routeRoot.style.setProperty('--logs-review-header-block-size', height);
+      opts.root.style.setProperty('--logs-review-header-block-size', height);
+      return [reviewHeader];
+    }
+    const toolbar = routeRoot.querySelector?.<HTMLElement>('.logs-history-list--sticky > .logs-history-head');
+    if (!toolbar) return [];
+    const columns = isDesktopHistory()
+      ? routeRoot.querySelector?.<HTMLElement>('.logs-history-list--sticky .logs-table thead') : null;
+    const toolbarHeight = Math.ceil(toolbar.getBoundingClientRect().height);
+    const columnsHeight = Math.ceil(columns?.getBoundingClientRect().height ?? 0);
+    opts.root.style.setProperty('--logs-history-toolbar-block-size', `${toolbarHeight}px`);
+    opts.root.style.setProperty('--logs-history-columns-block-size', `${columnsHeight}px`);
+    return columns ? [toolbar, columns] : [toolbar];
+  };
+  const stickyHeaderObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(measureStickyHeaders) : undefined;
+  const historyFiltersDisclosure = (): HTMLDetailsElement | undefined =>
+    routeRoot.querySelector?.<HTMLDetailsElement>('.logs-filter-more') ?? undefined;
+  const recordedItemsHeading = (): HTMLElement | null | undefined =>
+    routeRoot.querySelector?.<HTMLElement>(`#${RECORDED_ITEMS_TITLE_ID}`);
+
   const render = (): void => {
+    runComparison.sync();
+    opts.onDesktopHistoryChange?.(isDesktopHistory());
+    stickyHeaderObserver?.disconnect();
+    const historyVisible = view === 'logs' && selectedRunId === null;
+    const compactHistory = compactHistoryBreakpoint?.matches === true;
+    const stickyHistory = historyVisible && runs.length > 0;
+    const toolbarError = stickyHistory ? errors.feed : undefined;
     routeRoot.setAttribute('data-recued-logs-history-loading', String(loadingFeed || loadingMore));
     const activeElement = doc.activeElement as HTMLElement | null | undefined;
+    const filtersDisclosure = historyFiltersDisclosure();
+    const focusedFiltersDisclosure = activeElement != null
+      && activeElement === filtersDisclosure?.querySelector('summary');
+    advancedFiltersOpen = filtersDisclosure?.open ?? advancedFiltersOpen;
     const previewEnabled = canPreviewHistory();
     const selection = historyPreview?.row;
-    if (selection && (!previewEnabled || !runs.some(row => sameHistoryRun(row, selection)))) {
+    if (selection && !runs.some(row => sameHistoryRun(row, selection))) {
       historyPreview = null;
     }
+    // A compact viewport hides the pane while the same run remains selected.
+    const visiblePreview = previewEnabled ? historyPreview : null;
     const previousPreview = historyPreviewElement();
     const previousPreviewId = previousPreview?.getAttribute(LOGS_HISTORY_PREVIEW_ATTR);
-    const previewScroll = selectedRunId === null && view === 'logs' && (previousPreview || historyPreview)
+    const previewScroll = selectedRunId === null && view === 'logs' && (previousPreview || visiblePreview)
       ? readListScroll(opts.root) : undefined;
-    const anchor = previewScroll && previewScroll.top > 0 && Boolean(previousPreview) !== Boolean(historyPreview)
+    const anchor = previewScroll && previewScroll.top > 0 && Boolean(previousPreview) !== Boolean(visiblePreview)
       ? historyListAnchor() : undefined;
     const previewBodySelector = '.logs-preview-body';
     const previewBodyTop = previousPreviewId === historyPreview?.row.run_id
@@ -3994,6 +4745,8 @@ export const bootstrapLogsRoute = (
     const focusedSummaryTag = sameSummary && activeElement != null
       && oldSummary?.contains(activeElement)
       ? activeElement.tagName.toLowerCase() : null;
+    const focusedKeepRun = activeElement?.getAttribute?.(LOGS_ROUTE_ACTION_ATTR) === KEEP_RUN_ACTION
+      && routeRoot.contains(activeElement) ? selectedRunId : null;
     const summaryOpen = sameSummary
       && oldSummary?.querySelector('details')?.open === true;
     const summaryField = sameSummary ? oldSummary?.querySelector('textarea') : null;
@@ -4019,7 +4772,8 @@ export const bootstrapLogsRoute = (
       'data-recued-logs-technical-toggle',
     ) === true;
     const focusedUndo = activeElement != null
-      && Array.from(localUndoControls.values()).some(control => control.contains(activeElement))
+      && (runUndoControl?.node.contains(activeElement)
+        || Array.from(localUndoControls.values()).some(control => control.contains(activeElement)))
       ? activeElement : null;
     const focusedOutcome = activeElement?.hasAttribute?.(LOGS_ROUTE_OUTCOME_ATTR) === true;
     const focusedBack = activeElement?.getAttribute?.(LOGS_ROUTE_ACTION_ATTR)
@@ -4029,9 +4783,19 @@ export const bootstrapLogsRoute = (
       LOGS_ROUTE_DETAIL_HEADING_ATTR,
     ) ?? null;
     const focusedView = activeElement?.getAttribute?.(LOGS_ROUTE_LINK_ATTR);
+    const sameReview = summaryRunId !== null && activeElement?.closest?.(`[${LOGS_ROUTE_DETAIL_ATTR}]`)
+      ?.getAttribute(LOGS_ROUTE_DETAIL_ATTR) === summaryRunId;
+    const focusedRecordedHeading = sameReview && activeElement === recordedItemsHeading();
+    const focusedReviewAction = sameReview && (focusedSearchNavigation === REVIEW_RECORDED_ITEMS_ACTION
+      || focusedSearchNavigation === 'compare-runs') ? focusedSearchNavigation : undefined;
+    const focusedRecordedHref = sameReview && focusedView?.startsWith('affected:')
+      ? activeElement?.getAttribute('href') : undefined;
     const restoreViewFocus = (): void => {
-      if (focusedView !== 'view-history' && focusedView !== 'view-active') return;
-      focusListTarget(routeRoot.querySelector?.<HTMLElement>(`[${LOGS_ROUTE_LINK_ATTR}="${focusedView}"]`));
+      if (focusedView !== 'view-history' && focusedView !== 'view-active' && focusedView !== 'manage-active') return;
+      const link = routeRoot.querySelector?.<HTMLElement>(`[${LOGS_ROUTE_LINK_ATTR}="${focusedView}"]`);
+      focusListTarget(link ?? (focusedView === 'manage-active'
+        ? routeRoot.querySelector?.<HTMLElement>(`[${LOGS_ROUTE_LINK_ATTR}="view-active"]`)
+        : null));
     };
     const focusedHistoryRefresh = activeElement?.getAttribute?.(LOGS_ROUTE_ACTION_ATTR) === 'refresh-history';
     const focusedApply = activeElement?.getAttribute?.(
@@ -4053,12 +4817,15 @@ export const bootstrapLogsRoute = (
     ) === 'retry-detail'
       ? activeElement.getAttribute(LOGS_ROUTE_RUN_ID_ATTR)
       : null;
+    const focusedApprovalRequest = activeElement?.getAttribute?.(LOGS_ROUTE_ACTION_ATTR) === 'request-approval-again';
+    const focusedRetryPreparation = activeElement?.getAttribute?.(LOGS_ROUTE_ACTION_ATTR) === 'prepare-retry';
     const focusedFilterKindRaw = activeElement?.getAttribute?.(
       LOGS_ROUTE_FILTER_KIND_ATTR,
     );
     const focusedFilterKind = focusedFilterKindRaw === 'status'
       || focusedFilterKindRaw === 'origin'
       || focusedFilterKindRaw === 'time_range'
+      || focusedFilterKindRaw === 'kept_only'
         ? focusedFilterKindRaw
         : null;
     const focusedRecipePickerShell = activeElement?.closest?.(
@@ -4110,14 +4877,26 @@ export const bootstrapLogsRoute = (
     if (view === 'active') {
       // Console — the cross-session operator surface: the uncapped Active list
       // (+ lanes + controls) and the Active passes. No feed, no Recipe picker.
+      const focusInWork = activeElement?.closest?.(`[${LOGS_ROUTE_ACTIVE_ATTR}]`);
+      const focusInPasses = activeElement?.closest?.(`[${LOGS_ROUTE_PASSES_ATTR}]`);
+      if (focusInWork) activePane = 'work';
+      else if (focusInPasses) activePane = 'passes';
+      const useViews = useActiveViews();
+      const focusedActiveNav = focusedActiveActionRaw === 'show-active-work'
+        || focusedActiveActionRaw === 'show-active-passes' || focusedActiveActionRaw === 'jump-queued';
+      const focusedQueueHeading = activeElement?.id === QUEUED_WORK_HEADING_ID;
+      const focusedPaneHeading = activeElement?.id === `${ACTIVE_PANE_IDS[activePane]}-heading`;
       const focusedGrantRow = focusedGrantControlId === null
         ? null
         : activeElement?.closest?.(`[${LOGS_ROUTE_PASS_ROW_ATTR}]`);
       const nextGrantId = focusedGrantRow?.nextElementSibling?.getAttribute(LOGS_ROUTE_PASS_ROW_ATTR);
       const previousGrantId = focusedGrantRow?.previousElementSibling?.getAttribute(LOGS_ROUTE_PASS_ROW_ATTR);
       routeRoot.innerHTML = `
-        ${renderLogNavigation(view, historyListAddress().hash)}
-        <div class="logs-active-layout">
+        <div class="logs-active-overview">
+          ${renderLogNavigation(view, historyListAddress().hash)}
+          ${useViews ? renderActiveViews(activePane) : ''}
+        </div>
+        <div class="logs-active-layout"${useViews ? ` data-recued-logs-active-pane="${activePane}"` : ''}>
           ${hasActiveSection
             ? renderActive(
                 activeEntries,
@@ -4142,6 +4921,12 @@ export const bootstrapLogsRoute = (
         </div>
       `;
       restoreViewFocus();
+      if (focusedActiveNav || focusedQueueHeading || focusedPaneHeading) {
+        const replacement = focusedActiveNav
+          ? routeRoot.querySelector?.<HTMLElement>(`[${LOGS_ROUTE_ACTION_ATTR}="${focusedActiveActionRaw}"]`)
+          : focusedQueueHeading ? queuedWorkHeading() : activePaneHeading();
+        focusListTarget(replacement ?? activePaneHeading());
+      }
       if (
         focusedActiveControl !== null
         || focusedGrantControlId !== null
@@ -4196,14 +4981,15 @@ export const bootstrapLogsRoute = (
           : focusedActiveControl === null
             ? grantControlFor(nextGrantId) ?? grantControlFor(previousGrantId) ?? grantControls[0]
             : activeControls[0];
-        const focusTarget = exact ?? fallback ?? heading;
+        const focusTarget = exact ?? fallback ?? activePaneHeading() ?? heading;
         if (focusTarget === heading) heading?.setAttribute('tabindex', '-1');
-        focusTarget?.focus?.({ preventScroll: true });
+        focusListTarget(focusTarget);
+        if (!exact) focusTarget?.scrollIntoView?.({ block: 'nearest' });
       }
       return;
     }
     routeRoot.innerHTML = selectedRunId !== null ? `
-      <header class="logs-review-header">
+      <header class="logs-review-header${searchReview === undefined && !searchReturnHash ? ' logs-review-header--sticky' : ''}">
         <div class="logs-review-heading">
           <a class="logs-back" href="${e(logsListAddress().hash)}" ${LOGS_ROUTE_ACTION_ATTR}="back-to-history">← Back to history</a>
           <h1 class="logs-title" ${LOGS_ROUTE_HEADING_ATTR}>Run review</h1>
@@ -4230,37 +5016,61 @@ export const bootstrapLogsRoute = (
         {
           view: stopAllowingView !== null && stopAllowingView.run_id === selectedRunId ? stopAllowingView : null,
           canStop: opts.stopAllowingCaller !== undefined,
+          canEnd: opts.endTriggerPreapprovalCaller !== undefined,
         },
+        { view: approvalRequests.get(selectedRunId), canRequest: opts.requestApprovalCaller !== undefined },
+        runComparison.available(),
+        opts.runRetry ? { busy: retryBusy, error: retryError } : undefined,
+        opts.keepRunCaller ? { busy: pendingKeeps.has(selectedRunId), error: keepErrors.get(selectedRunId) } : undefined,
       )}
     ` : `
-      ${renderLogNavigation(view, historyListAddress().hash)}
-      ${hasActiveSection
-        ? renderActivePeek(activeEntries, loadingActive, errors.active, nowMs)
-        : ''}
+      <div class="logs-history-overview">
+        ${renderLogNavigation(view, historyListAddress().hash)}
+        ${hasActiveSection
+          ? renderActivePeek(activeEntries, loadingActive, errors.active)
+          : ''}
+      </div>
       <section class="logs-filter-panel" aria-label="Filter run history">
       ${renderFilters(
-        filters,
+        filters, appliedFilters,
         RefPicker.renderRefPicker(
           RefPicker.initialRefPickerState(resolveRecipeSelection()),
           RECIPE_PICKER_CONFIG,
         ),
-        loadingFeed || loadingMore, applyingFilters, clearingFilters,
+        loadingFeed || loadingMore, applyingFilters, clearingFilters, canKeepRuns, advancedFiltersOpen,
       )}
-      <p class="logs-filter-draft">Status filters use the recorded run state. Outcomes also show item results.</p>
       <p class="logs-filter-draft" data-recued-logs-filter-draft${hasFilterDraft() ? '' : ' hidden'}>Filter edits are not applied. Choose Apply to update history.</p>
       </section>
-      <div class="logs-history-head"><div><h2>Run history</h2><p class="logs-history-count">${loadingFeed && runs.length === 0 ? 'Loading recorded runs…' : `${runs.length} loaded ${runs.length === 1 ? 'run' : 'runs'} · newest first${nextCursor === null ? '' : ' · more available'}`}</p></div><button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="refresh-history" aria-label="${refreshingHistory ? 'Refreshing' : 'Refresh'} history"${loadingFeed || loadingMore ? ' aria-disabled="true"' : ''}${refreshingHistory ? ' aria-busy="true"' : ''}>${renderActionLabel('refresh', refreshingHistory ? 'Refreshing…' : 'Refresh')}</button></div>
-      <div class="logs-layout${historyPreview ? ' logs-history-layout--preview' : ''}">
-        <section class="logs-panel">
-          ${renderFeed(
-            runs, loadingFeed, loadingMore, nextCursor, errors.feed,
-            historyPreview?.row.run_id ?? returnHistory?.focusedId ?? null, null,
-            previewEnabled, historyPreview?.row.run_id,
-          )}
-        </section>
-        ${historyPreview ? renderHistoryPreview(historyPreview) : ''}
+      <div class="logs-history-results${visiblePreview ? ' logs-history-layout--preview' : ''}">
+        <div class="logs-history-list${stickyHistory ? ' logs-history-list--sticky' : ''}">
+          <div class="logs-history-head">
+            <div class="logs-history-caption">
+              <h2${compactHistory ? ' class="logs-sr-only"' : ''}>Run history</h2>
+              <p class="logs-history-count">${loadingFeed && runs.length === 0 ? 'Loading recorded runs…' : `${runs.length} loaded ${runs.length === 1 ? 'run' : 'runs'}${compactHistory ? '' : ' · newest first'}`}</p>
+            </div>
+            <div class="logs-history-actions">
+              ${toolbarError === undefined ? '' : `<div class="logs-history-refresh-error">${renderHistoryError(toolbarError)}${LAST_LOADED_RUNS_NOTICE}</div>`}
+              <button type="button" class="logs-button" ${LOGS_ROUTE_ACTION_ATTR}="refresh-history"
+                aria-label="${toolbarError === undefined ? (refreshingHistory ? 'Refreshing history' : 'Refresh history') : 'Retry history'}"${loadingFeed || loadingMore ? ' aria-disabled="true"' : ''}${refreshingHistory ? ' aria-busy="true"' : ''}>${toolbarError === undefined ? renderActionLabel('refresh', refreshingHistory ? 'Refreshing…' : 'Refresh') : 'Retry history'}</button>
+              ${nextCursor === null ? '' : `<button type="button" class="logs-button" ${LOGS_ROUTE_LOAD_MORE_ATTR}
+                ${LOGS_ROUTE_ACTION_ATTR}="load-more" aria-disabled="${loadingMore || loadingFeed}">${loadingMore ? 'Loading...' : 'Load more'}</button>`}
+            </div>
+          </div>
+          <div class="logs-layout">
+            <section class="logs-panel">
+              ${renderFeed(
+                runs, loadingFeed, stickyHistory ? undefined : errors.feed,
+                visiblePreview?.row.run_id ?? returnHistory?.focusedId ?? null, compactHistory,
+                previewEnabled, visiblePreview?.row.run_id,
+              )}
+            </section>
+          </div>
+        </div>
+        ${visiblePreview ? renderHistoryPreview(visiblePreview) : ''}
       </div>
     `;
+    for (const header of measureStickyHeaders()) stickyHeaderObserver?.observe(header);
+    placeRunActions();
     // (Re-)attach the Recipe combobox to the freshly-painted shell.
     if (localUndo && selectedRun) {
       for (const trace of selectedRun.gateway.per_call_trace) {
@@ -4277,6 +5087,20 @@ export const bootstrapLogsRoute = (
           slot.appendChild(control);
         }
       }
+    }
+    const runUndoSlot = opts.runRecordsUndo ? routeRoot.querySelector?.<HTMLElement>('[data-run-records-undo]') : undefined;
+    const undoRun = selectedRun;
+    if (runUndoSlot && opts.runRecordsUndo && undoRun?.audit.status === 'succeeded'
+      && !loadingDetail && !errors.detail) {
+      if (runUndoControl?.run !== undoRun && new Set(undoRun.gateway.per_call_trace.flatMap(trace =>
+        trace.local_receipt?.kind === 'records' ? [trace.local_receipt.receipt_id] : [],
+      )).size >= 2) {
+        runUndoControl = {
+          run: undoRun,
+          node: runRecordsUndoControl(doc, undoRun.audit.run_id, opts.runRecordsUndo, () => !disposed && selectedRun === undoRun),
+        };
+      }
+      if (runUndoControl?.run === undoRun) runUndoSlot.appendChild(runUndoControl.node);
     }
     if (selectedRunId === null) mountRecipePicker();
     restoreViewFocus();
@@ -4328,7 +5152,9 @@ export const bootstrapLogsRoute = (
     if (replacementSummaryField !== null && summaryViewport !== null) {
       replacementSummaryField.scrollTop = summaryViewport.scrollTop;
     }
-    if (focusedFilterKind !== null) {
+    if (focusedFiltersDisclosure) {
+      focusListTarget(historyFiltersDisclosure()?.querySelector('summary'));
+    } else if (focusedFilterKind !== null) {
       const replacement = routeRoot.querySelector?.(
         `[${LOGS_ROUTE_FILTER_KIND_ATTR}="${focusedFilterKind}"]`,
       ) as HTMLElement | null | undefined;
@@ -4365,35 +5191,15 @@ export const bootstrapLogsRoute = (
     }
     const shouldRestoreLoadMoreFocus = focusedLoadMore || pendingLoadMoreFocus;
     pendingLoadMoreFocus = false;
+    const appendedRun = shouldRestoreLoadMoreFocus ? historyRunButton(pendingLoadedRunFocusId) : undefined;
     if (shouldRestoreLoadMoreFocus) {
-      const replacement = routeRoot.querySelector?.(
+      const replacement = routeRoot.querySelector?.<HTMLElement>(
         `[${LOGS_ROUTE_ACTION_ATTR}="load-more"]`,
-      ) as HTMLElement | null | undefined;
-      if (replacement !== null && replacement !== undefined) {
-        replacement.focus?.({ preventScroll: true });
-      } else {
-        const queryable = routeRoot as unknown as {
-          querySelectorAll?: (selectors: string) => Iterable<HTMLElement>;
-        };
-        const openers = queryable.querySelectorAll?.(
-          `button[${LOGS_ROUTE_ACTION_ATTR}="open-detail"]`,
-        );
-        const appended = openers === undefined
-          ? undefined
-          : Array.from(openers).find(
-              (candidate) =>
-                candidate.getAttribute?.(LOGS_ROUTE_RUN_ID_ATTR)
-                === pendingLoadedRunFocusId,
-            );
-        if (appended !== undefined) {
-          appended.focus?.({ preventScroll: true });
-        } else {
-          const heading = routeRoot.querySelector?.(
-            `[${LOGS_ROUTE_HEADING_ATTR}]`,
-          ) as HTMLElement | null | undefined;
-          heading?.setAttribute?.('tabindex', '-1');
-          heading?.focus?.({ preventScroll: true });
-        }
+      );
+      if (!focusListTarget(appendedRun ?? replacement)) {
+        const heading = historyHeading();
+        heading?.setAttribute('tabindex', '-1');
+        focusListTarget(heading);
       }
     }
     pendingLoadedRunFocusId = null;
@@ -4422,6 +5228,22 @@ export const bootstrapLogsRoute = (
         + `[${LOGS_ROUTE_RUN_ID_ATTR}="${CSS.escape(focusedDetailRetryRunId)}"]`,
       ) as HTMLElement | null | undefined;
       retry?.focus?.({ preventScroll: true });
+    }
+    if (focusedApprovalRequest) {
+      focusListTarget(routeRoot.querySelector<HTMLElement>(`[${LOGS_ROUTE_ACTION_ATTR}="request-approval-again"]`));
+    }
+    if (focusedRetryPreparation) focusListTarget(retryButton());
+    if (focusedKeepRun !== null && focusedKeepRun === selectedRunId) {
+      focusListTarget(routeRoot.querySelector<HTMLElement>(`[${LOGS_ROUTE_ACTION_ATTR}="${KEEP_RUN_ACTION}"]`));
+    }
+    if (focusedRecordedHeading) {
+      focusListTarget(recordedItemsHeading());
+    } else if (focusedReviewAction !== undefined) {
+      focusListTarget(routeRoot.querySelector<HTMLElement>(`[${LOGS_ROUTE_ACTION_ATTR}="${focusedReviewAction}"]`));
+    } else if (focusedRecordedHref) {
+      const actions = routeRoot.querySelectorAll<HTMLElement>(`[${LOGS_ROUTE_LINK_ATTR}^="affected:"]`);
+      focusListTarget(Array.from(actions).find(node => node.getAttribute(LOGS_ROUTE_LINK_ATTR) === focusedView
+        && node.getAttribute('href') === focusedRecordedHref));
     }
     const detailFocusRunId = pendingDetailFocusRunId ?? focusedDetailRunId;
     if (
@@ -4469,6 +5291,8 @@ export const bootstrapLogsRoute = (
         const row = historyRunButton(anchor.id)?.closest<HTMLElement>(`[${LOGS_ROUTE_ROW_ATTR}]`);
         if (row) opts.root.scrollTop += row.getBoundingClientRect().top - anchor.top;
       }
+      appendedRun?.closest?.<HTMLElement>(`[${LOGS_ROUTE_ROW_ATTR}]`)
+        ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     }
   };
 
@@ -4579,7 +5403,7 @@ export const bootstrapLogsRoute = (
 
   const readHistoryPreview = async (row: RunFeedRow, retrying = false): Promise<void> => {
     const caller = opts.getCaller;
-    if (disposed || !canPreviewHistory() || caller === undefined) return;
+    if (disposed || caller === undefined) return;
     const request: HistoryRunPreview = { row, result: { phase: 'loading', retrying } };
     historyPreview = request;
     render();
@@ -4640,11 +5464,13 @@ export const bootstrapLogsRoute = (
         queryFilters, mode === 'append' ? nextCursor : null, queryTime,
       ));
       if (disposed || seq !== feedSeq) return;
+      if (queryFilters.kept_only && response.can_keep_runs !== true) throw new Error('This server could not filter for kept runs.');
       let pageCount = 1;
       let restoredRuns: ReadonlyArray<RunFeedRow> = response.runs;
       while (mode === 'replace' && pageCount < requestedPages && response.next_cursor !== undefined) {
         response = await opts.listCaller(buildQuery(queryFilters, response.next_cursor, queryTime));
         if (disposed || seq !== feedSeq) return;
+        if (queryFilters.kept_only && response.can_keep_runs !== true) throw new Error('This server could not filter for kept runs.');
         restoredRuns = dedupeRuns([...restoredRuns, ...response.runs]);
         pageCount += 1;
       }
@@ -4660,6 +5486,7 @@ export const bootstrapLogsRoute = (
         loadedPages = pageCount;
       }
       appliedFilters = queryFilters;
+      canKeepRuns = response.can_keep_runs === true;
       historyLoaded = true;
       nextCursor = response.next_cursor ?? null;
       const { feed: _feed, ...rest } = errors;
@@ -4677,7 +5504,7 @@ export const bootstrapLogsRoute = (
         refreshingHistory = false;
         const previousPreview = historyPreview?.row;
         const refreshed = previousPreview && runs.find(row => sameHistoryRun(row, previousPreview));
-        if (previousPreview && refreshed && canPreviewHistory() && previewVersion(previousPreview) !== previewVersion(refreshed)) {
+        if (previousPreview && refreshed && previewVersion(previousPreview) !== previewVersion(refreshed)) {
           void readHistoryPreview(refreshed);
         } else {
           render();
@@ -4719,10 +5546,12 @@ export const bootstrapLogsRoute = (
       disposed
       || (loadingDetail && selectedRunId === run_id)
     ) return;
+    resetRunRetry();
     const openingFromList = selectedRunId === null;
     if (openingFromList) rememberHistory(run_id);
     historyPreview = null;
     localUndoControls.clear();
+    runUndoControl = undefined;
     resetRunSummaryCopy();
     pendingDetailFocusRunId = focusDetail ? run_id : null;
     if (run_id !== initialFocusRunId) pendingInitialRunFocus = false;
@@ -4794,8 +5623,10 @@ export const bootstrapLogsRoute = (
       } catch { /* Fall back to in-page navigation in restricted hosts. */ }
     }
     detailSeq += 1;
+    resetRunRetry();
     searchReview?.end(); searchReview = undefined; searchReturnHash = undefined;
     localUndoControls.clear();
+    runUndoControl = undefined;
     resetRunSummaryCopy();
     pendingInitialRunFocus = false;
     pendingDetailFocusRunId = null;
@@ -4924,7 +5755,7 @@ export const bootstrapLogsRoute = (
       if (status === 'cancelled_before_dispatch') return { retired: true };
       return {
         noticed: status === 'already_dispatched'
-          ? 'That has already started. Use Stop instead.'
+          ? 'That has already started. Check In progress.'
           : 'That is no longer waiting.',
       };
     });
@@ -5029,18 +5860,40 @@ export const bootstrapLogsRoute = (
     }
   };
 
-  const stopAllowingFromRun = async (run_id: string, key: string): Promise<void> => {
-    const held = (selectedRun?.preapproved ?? []).find((write) => write.caller !== undefined && write.this_run !== true
+  /** What ends the standing allowance a key names on the open run's page, and what it says once ended: a caller's
+   *  "Always" (D-402 slice F5), or (D-410 slice 4b) its trigger's pre-approval, in the Contracts page's words. */
+  const endingOnRun = (key: string): (() => Promise<string>) | undefined => {
+    const writes = selectedRun?.preapproved ?? [];
+    const trigger = writes.find((write) => write.caller === undefined && triggerPreapprovalKey(write.preapproval_id) === key);
+    if (trigger !== undefined) {
+      const endTrigger = opts.endTriggerPreapprovalCaller;
+      const kind = knownTriggerKind(trigger.trigger_kind);
+      if (endTrigger === undefined || kind === undefined || trigger.ended !== false) return undefined;
+      return async () => {
+        await endTrigger({ id: trigger.preapproval_id });
+        return triggerPreapprovalTurnedOff(kind);
+      };
+    }
+    const held = writes.find((write) => write.caller !== undefined && write.this_run !== true
       && callerPreapprovalGroupKey(write.caller, write.recipe_id ?? '') === key);
-    if (opts.stopAllowingCaller === undefined || held?.caller === undefined || held.recipe_id === undefined) return;
+    const stop = opts.stopAllowingCaller;
+    if (stop === undefined || held?.caller === undefined || held.recipe_id === undefined) return undefined;
+    const { caller, recipe_id } = held;
+    return async () => {
+      const { ended } = await stop({ caller, recipe_id });
+      const summary = stopAllowingSummary(ended);
+      return summary !== '' ? `Ended ${summary}. It asks again from now on.` : 'Nothing was left to end.';
+    };
+  };
+
+  const stopAllowingFromRun = async (run_id: string, key: string): Promise<void> => {
+    const ending = endingOnRun(key);
+    if (ending === undefined) return;
     stopAllowingView = { run_id, key, phase: 'busy' };
     pendingStopAllowingFocus = { key, target: 'confirm' };
     render();
     try {
-      const { ended } = await opts.stopAllowingCaller({ caller: held.caller, recipe_id: held.recipe_id });
-      const summary = stopAllowingSummary(ended);
-      stopAllowingView = { run_id, key, phase: 'done',
-        message: summary !== '' ? `Ended ${summary}. It asks again from now on.` : 'Nothing was left to end.' };
+      stopAllowingView = { run_id, key, phase: 'done', message: await ending() };
       pendingStopAllowingFocus = { key, target: 'note' };
     } catch (error) {
       stopAllowingView = { run_id, key, phase: 'error',
@@ -5050,10 +5903,106 @@ export const bootstrapLogsRoute = (
     if (selectedRunId === run_id) render();
   };
 
+  const changeRunKeep = async (target: HTMLElement): Promise<void> => {
+    const run = selectedRun, call = opts.keepRunCaller;
+    if (!call || run?.kept_at === undefined || run.audit.run_id !== selectedRunId || loadingDetail) return;
+    const run_id = run.audit.run_id;
+    if (pendingKeeps.has(run_id)) return;
+    const keep = run.kept_at === null;
+    focusListTarget(target);
+    pendingKeeps.add(run_id);
+    keepErrors.delete(run_id);
+    render();
+    try {
+      const result = await call({ run_id, keep });
+      if (disposed) return;
+      if (result.run_id !== run_id || (keep ? !Number.isSafeInteger(result.kept_at) : result.kept_at !== null)) {
+        throw new Error('The keep decision could not be confirmed. Try again.');
+      }
+      if (selectedRun?.audit.run_id === run_id) selectedRun = { ...selectedRun, kept_at: result.kept_at };
+      if (appliedFilters.kept_only) {
+        if (!keep) runs = runs.filter(row => row.run_id !== run_id);
+        void loadFeed('replace');
+      }
+    } catch (error) {
+      if (!disposed) keepErrors.set(run_id, messageForError(error));
+    } finally {
+      pendingKeeps.delete(run_id);
+      if (!disposed && selectedRunId === run_id) render();
+    }
+  };
+
+  const prepareRetry = async (target: HTMLElement): Promise<void> => {
+    const run = selectedRun;
+    const retry = opts.runRetry;
+    if (!retry || !run?.prepare_retry_available || run.audit.run_id !== selectedRunId
+      || loadingDetail || retryBusy || retryModal || activeBlockingModal(doc)) return;
+    const isCurrent = () => !disposed && selectedRun === run && selectedRunId === run.audit.run_id;
+    focusListTarget(target);
+    retryBusy = true;
+    retryError = undefined;
+    render();
+    try {
+      const prepared = await retry.prepare({ run_id: run.audit.run_id });
+      if (!isCurrent() || activeBlockingModal(doc)) return;
+      retryBusy = false;
+      render();
+      retryModal = retry.open(prepared, () => {
+        retryModal = null;
+        if (isCurrent()) focusListTarget(retryButton());
+      });
+    } catch (error) {
+      if (isCurrent()) retryError = messageForError(error);
+    } finally {
+      if (isCurrent() && retryModal === null) {
+        retryBusy = false;
+        render();
+      }
+    }
+  };
+
   const onClick = (ev: Event): void => {
     const target = targetWithAction(ev);
     if (target === null) return;
     const action = target.getAttribute(LOGS_ROUTE_ACTION_ATTR);
+    if (action === REVIEW_RECORDED_ITEMS_ACTION) {
+      const heading = recordedItemsHeading();
+      focusListTarget(heading);
+      heading?.scrollIntoView({ block: 'start' });
+      return;
+    }
+    if (action === 'prepare-retry') {
+      void prepareRetry(target);
+      return;
+    }
+    if (action === 'compare-runs') {
+      const run = selectedRun;
+      if (!run || run.audit.run_id !== selectedRunId || loadingDetail) return;
+      const title = recipeNameOptions.find(option => option.id === run.audit.recipe_id)?.label || run.audit.recipe_id;
+      runComparison.open(run, title, runHref(run.audit.run_id, chatReturn, receptionReturn, workspaceReturn),
+        () => !disposed && selectedRun === run && selectedRunId === run.audit.run_id,
+        () => routeRoot.querySelector<HTMLElement>(`[${LOGS_ROUTE_ACTION_ATTR}="compare-runs"]`)?.focus());
+      return;
+    }
+    if (action === 'request-approval-again') {
+      const runId = target.getAttribute(LOGS_ROUTE_RUN_ID_ATTR);
+      if (runId === null || runId !== selectedRunId || selectedRun?.approval_recovery?.state !== 'available'
+        || !opts.requestApprovalCaller || approvalRequests.get(runId)?.busy) return;
+      const requestApproval = opts.requestApprovalCaller;
+      approvalRequests.set(runId, { busy: true });
+      render();
+      void (async () => {
+        try {
+          const continued = await requestApproval({ run_id: runId });
+          approvalRequests.delete(runId);
+          if (!disposed && selectedRunId === runId) await openRun(continued.run_id, true);
+        } catch (error) {
+          approvalRequests.set(runId, { busy: false, error: messageForError(error) });
+          if (!disposed && selectedRunId === runId) render();
+        }
+      })();
+      return;
+    }
     if (action === PREVIEW_RUN_ACTION && canPreviewHistory()) {
       const row = runs.find(run => run.run_id === target.getAttribute(LOGS_ROUTE_RUN_ID_ATTR));
       if (row) {
@@ -5131,6 +6080,10 @@ export const bootstrapLogsRoute = (
       void copyRunSummary();
       return;
     }
+    if (action === KEEP_RUN_ACTION) {
+      void changeRunKeep(target);
+      return;
+    }
     if (action === 'apply-filters') {
       if (!loadingFeed && !loadingMore) void loadFeed('replace', 'filters');
       return;
@@ -5166,6 +6119,22 @@ export const bootstrapLogsRoute = (
     if (action === 'retry-detail') {
       const runId = target.getAttribute(LOGS_ROUTE_RUN_ID_ATTR);
       if (runId !== null && runId.length > 0) void openRun(runId, true, true);
+      return;
+    }
+    if (action === 'show-active-work' || action === 'show-active-passes') {
+      const pane = action === 'show-active-work' ? 'work' : 'passes';
+      if (pane !== activePane) {
+        focusListTarget(target);
+        activePane = pane;
+        render();
+        restoreListScroll(opts.root, { top: 0, left: 0 });
+      }
+      return;
+    }
+    if (action === 'jump-queued') {
+      const heading = queuedWorkHeading();
+      focusListTarget(heading);
+      heading?.scrollIntoView?.({ block: 'start' });
       return;
     }
     if (action === 'refresh-active') {
@@ -5207,12 +6176,14 @@ export const bootstrapLogsRoute = (
       filters = { ...filters, origin: target.value as RunsFilters['origin'] };
     } else if (kind === 'time_range') {
       filters = { ...filters, time_range: target.value as RunsTimeRange };
+    } else if (kind === 'kept_only') {
+      filters = { ...filters, kept_only: target.value === 'kept' };
     }
     paintFilterDraft();
   };
 
   const onPreviewKeyDown = (event: KeyboardEvent): void => {
-    if (!historyPreview || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (!canPreviewHistory() || !historyPreview || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
     const id = historyPreview.row.run_id;
     const opener = historyRunButton(id, PREVIEW_RUN_ACTION);
     const target = event.target as HTMLElement | null;
@@ -5222,7 +6193,7 @@ export const bootstrapLogsRoute = (
       closeHistoryPreview();
     } else if (event.key === 'ArrowRight' && target === opener) {
       focusListTarget(historyPreviewHeading());
-    } else if (event.key === 'ArrowLeft' && inPreview && target?.closest('header, footer')) {
+    } else if (event.key === 'ArrowLeft' && inPreview && target?.closest('header')) {
       focusHistoryRun(id);
     } else {
       return;
@@ -5230,13 +6201,21 @@ export const bootstrapLogsRoute = (
     event.preventDefault();
     event.stopPropagation();
   };
-  const onPreviewBreakpointChange = (): void => {
-    if (!disposed && view === 'logs' && selectedRunId === null) render();
+  const onHistoryBreakpointChange = (): void => {
+    if (disposed || view !== 'logs') return;
+    if (selectedRunId === null) render();
+    else placeRunActions();
+  };
+  const onDesktopBreakpointChange = (): void => {
+    if (disposed) return;
+    if (view === 'active') render();
+    else onHistoryBreakpointChange();
   };
   routeRoot.addEventListener('click', onClick);
   routeRoot.addEventListener('change', onChange);
   routeRoot.addEventListener('keydown', onPreviewKeyDown);
-  previewBreakpoint?.addEventListener?.('change', onPreviewBreakpointChange);
+  previewBreakpoint?.addEventListener?.('change', onDesktopBreakpointChange);
+  compactHistoryBreakpoint?.addEventListener?.('change', onHistoryBreakpointChange);
 
   const unsubscribers: Array<() => void> = [];
   if (searchReview) unsubscribers.push(searchReview.onChange(paintSearchReview));
@@ -5316,7 +6295,9 @@ export const bootstrapLogsRoute = (
   });
 
   const hasLogsInFlightWork = (): boolean =>
-    pendingControls.size > 0 || busyGrantIds.size > 0 || pendingUndoIds.size > 0;
+    pendingControls.size > 0 || busyGrantIds.size > 0 || pendingUndoIds.size > 0
+    || pendingKeeps.size > 0
+    || retryModal?.hasInFlightWork() === true;
 
   return {
     getRuns: () => runs,
@@ -5368,9 +6349,16 @@ export const bootstrapLogsRoute = (
       if (disposed) return;
       if (view === 'logs' && selectedRunId === null) rememberHistory();
       disposed = true;
+      runComparison.dispose();
+      resetRunRetry();
+      stickyHeaderObserver?.disconnect();
+      opts.root.style?.removeProperty?.('--logs-history-toolbar-block-size');
+      opts.root.style?.removeProperty?.('--logs-history-columns-block-size');
+      opts.onDesktopHistoryChange?.(false);
       historyPreview = null;
       searchReview?.dispose();
       localUndoControls.clear();
+      runUndoControl = undefined;
       resetRunSummaryCopy();
       if (activeRefreshTimer !== null) {
         clearTimeout(activeRefreshTimer);
@@ -5386,7 +6374,8 @@ export const bootstrapLogsRoute = (
       routeRoot.removeEventListener('click', onClick);
       routeRoot.removeEventListener('change', onChange);
       routeRoot.removeEventListener('keydown', onPreviewKeyDown);
-      previewBreakpoint?.removeEventListener?.('change', onPreviewBreakpointChange);
+      previewBreakpoint?.removeEventListener?.('change', onDesktopBreakpointChange);
+      compactHistoryBreakpoint?.removeEventListener?.('change', onHistoryBreakpointChange);
       try {
         removeChildren(routeRoot);
         opts.root.removeChild(routeRoot);

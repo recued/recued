@@ -1,5 +1,9 @@
 /** Persistable owner browse settings. Page handles belong only to the reader. */
-import { RECORDS_MAX_IN_ITEMS, RECORDS_MAX_PREDICATES, RECORDS_PREDICATES, type RecordsPredicate } from './records.js';
+import {
+  RECORDS_MAX_IN_ITEMS, RECORDS_MAX_PREDICATES, RECORDS_PREDICATES,
+  type RecordsFieldKind, type RecordsFieldSnapshot, type RecordsPredicate,
+} from './records.js';
+import { RECORDS_GROUP_BY_KINDS } from './records-aggregate.js';
 
 type Scalar = string | number | boolean | null;
 export type RecordsViewFilter =
@@ -10,7 +14,12 @@ export interface RecordsViewSettings {
   filters?: Record<string, RecordsViewFilter>;
   /** A friendly field, optionally prefixed with '-' for descending order. */
   sort?: string;
+  group_by?: string;
 }
+
+/** Group labels use fields whose values are visible in the Records list. */
+export const isRecordsViewGroupField = (field: RecordsFieldSnapshot): field is RecordsFieldSnapshot & { kind: RecordsFieldKind } =>
+  field.privacy === undefined && field.kind !== 'id' && RECORDS_GROUP_BY_KINDS.includes(field.kind);
 
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -26,7 +35,7 @@ const scalar = (value: unknown): value is Scalar => value === null || typeof val
 /** Validate shape without requiring the pack to remain installed. Sort keys so
  * field insertion order cannot make an unchanged saved view look modified. */
 export const parseRecordsViewSettings = (value: unknown): RecordsViewSettings | null => {
-  if (!object(value) || Object.keys(value).some(key => key !== 'filters' && key !== 'sort')) return null;
+  if (!object(value) || Object.keys(value).some(key => key !== 'filters' && key !== 'sort' && key !== 'group_by')) return null;
   const result: RecordsViewSettings = {};
   if (Object.hasOwn(value, 'filters')) {
     if (!object(value.filters) || Object.keys(value.filters).length > RECORDS_MAX_PREDICATES) return null;
@@ -58,6 +67,10 @@ export const parseRecordsViewSettings = (value: unknown): RecordsViewSettings | 
     const field = value.sort.startsWith('-') ? value.sort.slice(1) : value.sort;
     if (!fieldName(field) || field.includes('-')) return null;
     if (value.sort !== 'id') result.sort = value.sort;
+  }
+  if (Object.hasOwn(value, 'group_by')) {
+    if (!fieldName(value.group_by) || value.group_by === 'id') return null;
+    result.group_by = value.group_by;
   }
   return result;
 };

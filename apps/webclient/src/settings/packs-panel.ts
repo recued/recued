@@ -505,8 +505,11 @@ import {
   type OwnerOperationDeleteCaller,
   type OwnerOperationInventoryCaller,
   type OwnerOperationListCaller,
+  type OwnerOperationProofsCaller,
+  type OwnerOperationProveCaller,
   type OwnerOperationUpsertCaller,
 } from './owner-operation-controls.js';
+import type { OwnerChecksRpc } from './owner-check-controls.js';
 import type {
   GrantCatalogOperationsCaller,
   GrantCliReachabilityListCaller,
@@ -958,6 +961,7 @@ export interface MountPacksPanelOptions {
   /** Opens the shared Run | Schedule modal for an operation. Owned by the HOST
    *  so the one-modal-at-a-time rule holds across the whole route rather than
    *  per panel. Absent ⇒ the actions bar is omitted. */
+  openMonthlyRetainers?: (trigger: HTMLElement) => void;
   openRunModal?: (
     entry: ServerRecipeListEntry,
     onRan?: (result: import('@recued/contracts').ServerExecuteResponse) => void,
@@ -1055,6 +1059,11 @@ export interface MountPacksPanelOptions {
   runOwnerOperationList?: OwnerOperationListCaller;
   runOwnerOperationUpsert?: OwnerOperationUpsertCaller;
   runOwnerOperationDelete?: OwnerOperationDeleteCaller;
+  /** D-410 slice 9, part 3 — an op's checks: tested against one record, and the proofs kept. */
+  runOwnerOperationProve?: OwnerOperationProveCaller;
+  runOwnerOperationProofs?: OwnerOperationProofsCaller;
+  /** D-410 ruling 16, part 4 — the owner's own checks on an op: listed, written, removed and tested. */
+  runOwnerChecks?: OwnerChecksRpc;
   /** `cli.reachability.list` — cli-op effective state (global; split per
    *  principal client-side). */
   runCliReachabilityList?: GrantCliReachabilityListCaller;
@@ -2099,6 +2108,9 @@ export const mountPacksPanel = (
     ...(opts.runOwnerOperationDelete
       ? { runDeleteOverride: opts.runOwnerOperationDelete }
       : {}),
+    ...(opts.runOwnerOperationProve ? { runProveTerms: opts.runOwnerOperationProve } : {}),
+    ...(opts.runOwnerOperationProofs ? { runListProofs: opts.runOwnerOperationProofs } : {}),
+    ...(opts.runOwnerChecks ? { runOwnerChecks: opts.runOwnerChecks } : {}),
     onChange: () => transitionTo(state, true),
   });
 
@@ -3279,6 +3291,7 @@ export const mountPacksPanel = (
     pendingInstallDialogFocus = { kind: 'submit', slug: submittingSlug };
     // Slice K — a new action invalidates the previous action's notice
     // (DD#15: the notice describes the LAST COMPLETED action).
+    const priorDisclosure = disclosure;
     disclosure = null;
     render();
     const promise = (async () => {
@@ -3392,6 +3405,13 @@ export const mountPacksPanel = (
         installedNow = submittingSlug;
       } catch (err) {
         if (disposed) return;
+        // D-410 ruling 17 — Cancel at the warning of what this install would let an AI automation's records start:
+        // nothing was sent, so the dialog stays as the owner left it (a tested update's review too), and nothing is
+        // said. Only the warning ends this call so: no signal is passed that could abort it.
+        if ((err as { code?: unknown } | null)?.code === 'aborted') {
+          disclosure = priorDisclosure;
+          return;
+        }
         updateReview?.invalidate();
         dialogError = { text: humanizeRpcError(err), missingPacks: [] };
       } finally {
@@ -4813,6 +4833,14 @@ export const mountPacksPanel = (
     tabPanel.className = 'packs-detail-tab-panel';
 
     if (shownTab === 'use') {
+      if (pack.installed && pack.publisher === 'recued-core' && pack.slug === 'billable-hours' && opts.openMonthlyRetainers) {
+        const retainers = doc.createElement('button');
+        retainers.type = 'button';
+        retainers.className = 'rx-btn rx-btn-outline';
+        retainers.textContent = 'Monthly retainers';
+        retainers.addEventListener('click', () => opts.openMonthlyRetainers?.(retainers));
+        tabPanel.appendChild(retainers);
+      }
       // The app view owns its own DOM + run lifecycle, so it is MOUNTED rather
       // than re-rendered with the panel: a whole-panel repaint mid-run would
       // otherwise discard the result the person is reading. Remounted only when

@@ -11,6 +11,7 @@ import {
   deriveRecipeTargeting,
   DEFAULT_MISSED_SCHEDULE_POLICY,
   type Dish,
+  type DishListRow,
   type EventTrigger,
   type ServerRecipeListEntry,
   type ServerSchedule,
@@ -53,12 +54,16 @@ export const initialDishId = (
   return all.find((dish) => dish.is_default)?.dish_id ?? all[0]?.dish_id ?? null;
 };
 
+const dishRunSettings = (dish: DishListRow | undefined): Readonly<Record<string, unknown>> | undefined =>
+  dish?.inherited_config === undefined ? dish?.config_overlay : { ...dish.inherited_config, ...dish.config_overlay };
+
 /** D-319 — a run as a dish sends only what the owner changed; the dish holds
  *  the rest. What the dialog shows and checks is both, the changes on top. */
 export const configTextAsDish = (
   configText: string,
-  dishOverlay: Readonly<Record<string, unknown>> | undefined,
+  dish: DishListRow | undefined,
 ): string => {
+  const dishOverlay = dishRunSettings(dish);
   if (dishOverlay === undefined || Object.keys(dishOverlay).length === 0) return configText;
   try {
     return JSON.stringify({ ...dishOverlay, ...parseRunConfig(configText) });
@@ -107,12 +112,12 @@ export const runTargetGate = (
  *  as: its choice, else an old connection setting it holds, else the default. */
 export const runConnectionLines = (
   state: Pick<RunModalState, 'connection_slots' | 'dish_id'>,
-  dishes: readonly Dish[] | undefined,
+  dishes: readonly DishListRow[] | undefined,
 ): ConnectionLine[] => {
   const dish = (dishes ?? []).find((candidate) => candidate.dish_id === state.dish_id);
   return connectionLines(state.connection_slots ?? [], {
     chosen: dish?.connections,
-    settings: dish?.config_overlay,
+    settings: dishRunSettings(dish),
   });
 };
 

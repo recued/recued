@@ -229,7 +229,7 @@ export const resolveIntakeContactName = (input: {
  *  reads it to decide day-scoped vs timed. Derived from the config rather than
  *  re-listed so it cannot disagree with what the validator checked. */
 export const visibleFieldTypeMap = (
-  config: IntakeFormConfig,
+  config: Pick<IntakeFormConfig, 'form_definition'>,
 ): ReadonlyMap<string, string> =>
   new Map(config.form_definition.fields.map((f) => [f.name, f.type] as const));
 

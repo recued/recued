@@ -19,6 +19,9 @@ import {
 
 import { createRecordsStore, type RecordsStore } from '../store.js';
 import { createSavedDataViewStore } from '../../saved-data-view-store.js';
+import { makeRecordsRpcHandlers } from '../../records-rpc-handler.js';
+import { makeSavedDataViewHandlers } from '../../saved-data-view-handler.js';
+import type { WsClient } from '../../ws-server.js';
 
 const OWNER = { publisher: 'publisher-a', pack_slug: 'change-feed' } as const;
 const STORAGE_HASH = 'a'.repeat(64);
@@ -243,6 +246,115 @@ describe('records change feed (P2/F2)', () => {
     clock = 3_000; create('c3');
     const since = store.listChanges({ owner: OWNER, after: marked.review!.reviewed_through });
     expect(since.changes.map((c) => c.created_at)).toEqual([3_000]);
+  });
+
+  it('reviews one exact change per saved view and fills the pending page around it', async () => {
+    const views = createSavedDataViewStore(db);
+    const definition = { tab: 'records' as const, owner: OWNER, entity: 'job' };
+    const view = views.create({ name: 'Orders', definition });
+    const other = views.create({ name: 'All orders', definition });
+    const paired = { instance_id: 'owner-device', client_kind: 'webclient', client_token_id: 'owner-token' } as WsClient;
+    const handlers = makeRecordsRpcHandlers({ store }, views)!.handlers;
+    const list = handlers['records.changes.list'];
+    const update = makeSavedDataViewHandlers(views)!.handlers['data_views.update'];
+    const pending = (id = view.id) => list({ owner: OWNER, review_view_id: id, limit: 2 }, paired);
+    clock = 1_000; const first = create('c1');
+    clock = 2_000; const middle = create('c2');
+    clock = 3_000; const last = create('c3');
+    const shown = await pending();
+    expect(shown.changes.map(change => change.id)).toEqual([first, middle]);
+    expect(shown.has_more).toBe(true);
+
+    const { view: reviewed } = await update({
+      id: view.id, expected_revision: view.revision, review_event_ids: [shown.changes[1]!.event_id],
+    }, paired);
+    const reopened = await pending();
+    expect(reopened.review_view?.revision).toBe(reviewed.revision);
+    expect(reopened.changes.map(change => change.id)).toEqual([first, last]);
+    expect(reopened.has_more).toBe(false);
+    expect((await pending(other.id)).changes.map(change => change.id)).toEqual([first, middle]);
+    const address = { owner: OWNER, entity: 'job', id: middle };
+    const inspected = await handlers['records.get'](address, paired);
+    const history = await handlers['records.changes.history']({ ...address, expected_incarnation: inspected.verified_incarnation! }, paired);
+    expect(history.changes).toEqual([shown.changes[1]]);
+    expect(await pending()).toEqual(reopened);
+
+    const record = store.ownerGet(OWNER, 'job', middle)!;
+    clock = 4_000;
+    store.execute({
+      binding: bindings.update, principal: 'owner',
+      args: { id: middle, expected_version: record._record.version, expected_revision: record._record.revision, set: { status: 'closed' } },
+    });
+    const withUpdate = await list({ owner: OWNER, review_view_id: view.id, limit: 3 }, paired);
+    expect(withUpdate.changes.map(change => change.id)).toEqual([first, last, middle]);
+    // The page mark was captured before this later update arrived.
+    const markedPage = await update({ id: view.id, expected_revision: reviewed.revision, review: reopened.next }, paired);
+    expect((await pending()).changes).toEqual([
+      expect.objectContaining({ id: middle, type: 'record.updated', revision: record._record.revision + 1 }),
+    ]);
+
+    await update({ id: view.id, expected_revision: markedPage.view.revision, review: null }, paired);
+    expect((await pending()).changes.map(change => change.id)).toEqual([first, middle]);
+  });
+
+  it('rejects a mixed selection atomically and clears reviews when the saved view changes scope', async () => {
+    const views = createSavedDataViewStore(db);
+    const view = views.create({ name: 'Orders', definition: { tab: 'records', owner: OWNER, entity: 'job' } });
+    const paired = { instance_id: 'owner-device' } as WsClient;
+    const list = makeRecordsRpcHandlers({ store }, views)!.handlers['records.changes.list'];
+    const pending = () => list({ owner: OWNER, review_view_id: view.id }, paired);
+    const first = create('c1');
+    store.execute({ binding: bindings.draftCreate, principal: 'owner', args: { id: 'draft-1', values: values('c2') } });
+    const [job] = (await pending()).changes;
+    const [draft] = store.listChanges({ owner: OWNER, entity: 'draft' }).changes;
+    const request = { id: view.id, expected_revision: view.revision };
+    expect(() => views.update({ ...request, review_event_ids: [job!.event_id, draft!.event_id] }))
+      .toThrow(expect.objectContaining({ code: 'conflict' }));
+    expect((await pending()).changes.map(change => change.id)).toEqual([first]);
+    const reviewed = views.update({ ...request, review_event_ids: [job!.event_id] });
+    expect((await pending()).changes).toEqual([]);
+
+    const draftView = views.update({ id: view.id, expected_revision: reviewed.revision,
+      definition: { tab: 'records', owner: OWNER, entity: 'draft' } });
+    await expect(list({ owner: OWNER, review_view_id: view.id, entity: 'job' }, paired))
+      .rejects.toMatchObject({ code: 'conflict' });
+    views.update({ id: view.id, expected_revision: draftView.revision, definition: view.definition });
+    expect((await pending()).changes.map(change => change.id)).toEqual([first]);
+  });
+
+
+  it('pages one record by revision at a tied clock and rejects a replaced identity', async () => {
+    const id = create('reused');
+    create('neighbor');
+    const update = (revision: number, status: string) => store.execute({
+      binding: bindings.update, principal: 'owner',
+      args: { id, expected_version: 1, expected_revision: revision, set: { status } },
+    });
+    update(0, 'ready');
+    update(1, 'sent');
+    const handlers = makeRecordsRpcHandlers({ store })!.handlers;
+    const client = { instance_id: 'browser', client_kind: 'webclient', client_token_id: 'owner-token' } as WsClient;
+    const address = { owner: OWNER, entity: 'job', id };
+    const record = await handlers['records.get'](address, client);
+    expect(record.history_available).toBe(true);
+    const request = { ...address, expected_incarnation: record.verified_incarnation! };
+    const history = handlers['records.changes.history'];
+    await expect(history(request, { ...client, client_kind: 'bridge' })).rejects.toMatchObject({ code: 'unauthorized' });
+    const newest = await history({ ...request, limit: 1 }, client);
+    expect(newest.changes).toMatchObject([{ id, revision: 2, changed_fields: ['status'] }]);
+    expect(newest.next_before_revision).toBe(2);
+    update(2, 'paid');
+    const older = await history({ ...request, before_revision: newest.next_before_revision! }, client);
+    expect(older.changes.map(change => [change.id, change.revision])).toEqual([[id, 1], [id, 0]]);
+    expect(older.next_before_revision).toBeUndefined();
+
+    store.ownerDelete({ ...request, expected_version: 1, expected_revision: 3, principal: 'owner' });
+    expect(create('reused')).toBe(id);
+    await expect(history(request, client)).rejects.toMatchObject({ code: 'records_conflict' });
+    const replacement = await handlers['records.get'](address, client);
+    expect(replacement.verified_incarnation).not.toBe(record.verified_incarnation);
+    const current = await history({ ...address, expected_incarnation: replacement.verified_incarnation! }, client);
+    expect(current.changes).toMatchObject([{ id, type: 'record.created', revision: 0 }]);
   });
 
   it('refuses a limit outside 1..500 and a malformed cursor', () => {

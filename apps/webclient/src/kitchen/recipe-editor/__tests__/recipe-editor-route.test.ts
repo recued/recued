@@ -9,6 +9,7 @@ import {
   type RecipeDefinition,
   type RecipeRunCaptureSummary,
   type ServerExecuteResponse,
+  RpcError,
 } from '@recued/contracts';
 import type { BrowserVariableCallers, ConfigEditorOverlayOptions, MailboxVariableCallers } from '@recued/ui-shared';
 import type { HeldRunDelivery } from '../../../held-run-follow.js';
@@ -127,6 +128,10 @@ interface FakeElement {
   children: FakeElement[];
   listeners: Map<string, Array<() => void>>;
   readonly firstChild: FakeElement | null;
+  // As the DOM's: the settings panel reads where its controls sit before it moves them (`placeDesktopControls`).
+  readonly parentNode: FakeElement | null;
+  readonly nextElementSibling: FakeElement | null;
+  contains(node: FakeElement | null): boolean;
   setAttribute(k: string, v: string): void;
   removeAttribute(k: string): void;
   getAttribute(k: string): string | null;
@@ -169,6 +174,17 @@ const makeFakeElement = (
     listeners: new Map(),
     get firstChild() {
       return el.children[0] ?? null;
+    },
+    get parentNode() {
+      return el.parent;
+    },
+    get nextElementSibling() {
+      const siblings = el.parent?.children ?? [];
+      return siblings[siblings.indexOf(el) + 1] ?? null;
+    },
+    contains(node) {
+      for (let at = node; at !== null; at = at.parent) if (at === el) return true;
+      return false;
     },
     setAttribute(k, v) {
       el.attrs.set(k, v);
@@ -861,6 +877,49 @@ describe('recipe-editor step inspector route', () => {
     expect(findByAttr(root, RECIPE_EDITOR_SAVE_ATTR)?.getAttribute('aria-disabled')).toBe('false');
     expect(findByAttr(root, RECIPE_EDITOR_SAVE_ATTR)?.getAttribute('aria-busy')).toBe('false');
     expect(doc.activeElement).toBe(findByAttr(root, RECIPE_EDITOR_SAVE_ATTR));
+  });
+
+  // D-410 ruling 17 — Cancel at the warning of what a save would let an AI automation's records start ends the save as
+  // the caller's own abort, before it is sent: nothing was saved, and nothing failed.
+  it('a save cancelled at the warning leaves the editor as it was before Save, and says nothing; Save then saves', async () => {
+    const saveCalls: RecipeDefinition[] = [];
+    const answers: Array<'cancel' | 'save'> = ['cancel', 'save'];
+    const saveCaller: BootstrapSave = async (args) => {
+      saveCalls.push(args.recipe);
+      if (answers.shift() === 'cancel') throw new RpcError('aborted', 'Nothing was changed.', undefined, 'recipe.save');
+      return { saved: true, recipe_id: args.recipe.recipe_id, version: 3, name: args.recipe.metadata.name };
+    };
+    const { root, route } = mount({ saveCaller });
+    setValue(findByAttrValue(root, RECIPE_EDITOR_FIELD_ATTR, 'recipe_name')!, 'Edited before Save');
+    const before = {
+      status: findByAttr(root, RECIPE_EDITOR_STATUS_ATTR)?.textContent,
+      save: findByAttr(root, RECIPE_EDITOR_SAVE_ATTR)?.textContent,
+      text: textOf(root),
+    };
+    findByAttr(root, RECIPE_EDITOR_SAVE_ATTR)!.click();
+    await tick();
+    expect(saveCalls).toHaveLength(1);
+    expect(findByAttr(root, RECIPE_EDITOR_STATUS_ATTR)?.textContent).toBe(before.status);
+    expect(findByAttr(root, RECIPE_EDITOR_SAVE_ATTR)?.textContent).toBe(before.save);
+    expect(findByAttr(root, RECIPE_EDITOR_SAVE_ATTR)?.getAttribute('aria-busy')).toBe('false');
+    expect(route.hasUnsavedChanges()).toBe(true);
+    expect(findByAttr(root, RECIPE_EDITOR_DIRTY_ATTR)?.textContent).toBe('Unsaved');
+    // Nothing shown or announced: no failure, no "Cancelled.", the page as it was.
+    expect(textOf(root)).toBe(before.text);
+    findByAttr(root, RECIPE_EDITOR_SAVE_ATTR)!.click();
+    await tick();
+    expect(saveCalls.map((recipe) => recipe.metadata.name)).toEqual(['Edited before Save', 'Edited before Save']);
+    expect(findByAttr(root, RECIPE_EDITOR_STATUS_ATTR)?.textContent).toContain('Saved');
+    expect(route.hasUnsavedChanges()).toBe(false);
+  });
+
+  it('a save that fails for any other reason still says so', async () => {
+    const { root } = mount({
+      saveCaller: async () => { throw new RpcError('bad_request', 'recipe.save: that op is not one Recued runs', 400, 'recipe.save'); },
+    });
+    findByAttr(root, RECIPE_EDITOR_SAVE_ATTR)!.click();
+    await tick();
+    expect(findByAttr(root, RECIPE_EDITOR_STATUS_ATTR)?.textContent).toContain('that op is not one Recued runs');
   });
 
   it('preserves an active recipe field through save repaints', async () => {

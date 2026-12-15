@@ -1,6 +1,6 @@
 /** D-325 — rule arithmetic, with the owner's clock passed in. These functions
  * decide dates and thresholds; they never write or choose a reminder cadence. */
-import { AssetValidationError, assetConditionHolds, isAssetDate, type Asset, type AssetEvidence, type AssetReading, type AssetRule, type AssetRuleOffset } from './assets.js';
+import { AssetValidationError, assetConditionHolds, assetOdometerValue, isAssetDate, type Asset, type AssetEvidence, type AssetOdometerUnit, type AssetReading, type AssetRule, type AssetRuleOffset } from './assets.js';
 import { createZonedDateTimeFormatter } from './zoned-date-time-formatter.js';
 
 const DAY = 86_400_000;
@@ -33,6 +33,20 @@ export const shiftAssetDate = (date: string, offset: AssetRuleOffset, direction:
   return result;
 };
 
+export interface AssetServiceMileageStatus {
+  unit: AssetOdometerUnit;
+  target: number | null;
+  remaining: number | null;
+  reached: boolean;
+  calendar_due_on: string;
+  calendar_reached: boolean;
+}
+
+export const assetServiceDueReason = (mileage: AssetServiceMileageStatus | undefined): string | undefined => {
+  if (mileage?.reached) return mileage.calendar_reached ? 'Date and mileage limits reached' : 'Mileage limit reached';
+  return mileage?.calendar_reached ? 'Date limit reached' : undefined;
+};
+
 export interface AssetRuleClock {
   cycle: string;
   due_on: string | null;
@@ -46,6 +60,7 @@ export interface AssetRuleClock {
   /** The condition is present in a state the owner marked as expected. */
   expected?: true;
   evidence: AssetEvidence[];
+  mileage?: AssetServiceMileageStatus;
 }
 export const assetRuleActBy = (due: string, rule: AssetRule): string =>
   [due, ...rule.schedule.before.map(point => shiftAssetDate(due, point, -1))].sort()[0]!;
@@ -61,7 +76,20 @@ export const assetConditionExpected = (asset: { settings?: Asset['settings'] }, 
 };
 
 /** Occasions use these same typed clocks without becoming asset records. */
-export type RuleClockSubject = Pick<Asset, 'status' | 'dates' | 'readings' | 'observations'> & { settings?: Asset['settings'] };
+export type RuleClockSubject = Pick<Asset, 'status' | 'dates' | 'readings' | 'observations'> & Partial<Pick<Asset, 'settings' | 'field_sources'>>;
+export const ASSET_SERVICE_VISIT_SOURCE_PREFIX = 'service-visit:';
+export const ASSET_SERVICE_CORRECTION_SOURCE_PREFIX = 'service-visit-correction:';
+
+/** A service date can be revisited after a correction. Its new clock must not
+ * inherit a cancelled occurrence from the earlier use of that date. */
+export const assetIntervalAnchor = (asset: Pick<RuleClockSubject, 'dates' | 'field_sources'>, field: string): string | undefined => {
+  const date = asset.dates[field];
+  const source = asset.field_sources?.[`dates.${field}`];
+  const revision = field === 'last_serviced_on' && source?.kind === 'owner'
+    && (source.ref.startsWith(ASSET_SERVICE_CORRECTION_SOURCE_PREFIX) || source.ref.startsWith(ASSET_SERVICE_VISIT_SOURCE_PREFIX))
+    ? source.ref.split('|')[1] : undefined;
+  return date && revision ? `${date}:${revision}` : date ?? undefined;
+};
 export const evaluateAssetRuleClock = (asset: RuleClockSubject, rule: AssetRule, context: {
   now: number;
   timeZone: string;
@@ -81,15 +109,39 @@ export const evaluateAssetRuleClock = (asset: RuleClockSubject, rule: AssetRule,
     if (!value) return { ...empty, question: when.kind === 'interval' };
     let due = value;
     let cycle = value;
+    let interval = 1;
     if (when.kind === 'expiry' && when.offset) due = shiftAssetDate(value, when.offset, -1);
     if (when.kind === 'interval') {
-      const n = context.cycle ?? 1;
-      if (!Number.isSafeInteger(n) || n < 1) throw new AssetValidationError('Invalid interval cycle');
-      due = shiftAssetDate(value, { ...when.every, amount: when.every.amount * n });
-      cycle = `${value}:${n}`;
+      interval = context.cycle ?? 1;
+      if (!Number.isSafeInteger(interval) || interval < 1) throw new AssetValidationError('Invalid interval cycle');
+      due = shiftAssetDate(value, { ...when.every, amount: when.every.amount * interval });
+      cycle = `${assetIntervalAnchor(asset, when.field)}:${interval}`;
     }
     const act_by = assetRuleActBy(due, rule);
-    return { ...empty, cycle, due_on: due, act_by, active: today >= act_by };
+    const dateClock = { ...empty, cycle, due_on: due, act_by, active: today >= act_by };
+    const mileage = when.kind === 'interval' ? when.mileage : undefined;
+    if (!mileage) return dateClock;
+    const last = mileage.last_service;
+    const next = last?.on === value ? last.value + mileage.every * interval : null;
+    const target = next !== null && next <= Number.MAX_SAFE_INTEGER ? next : null;
+    const reading = asset.readings.odometer;
+    const onCycle = (sample: AssetReading) =>
+      sample.as_of <= context.now && assetDateAt(sample.as_of, context.timeZone) >= value;
+    const odometer = reading && onCycle(reading) ? assetOdometerValue(reading, mileage.unit) : undefined;
+    const current = last?.on === value && odometer !== undefined && odometer >= last.value ? odometer : undefined;
+    const reached = current !== undefined && target !== null && current >= target;
+    const status: AssetServiceMileageStatus = { unit: mileage.unit, target,
+      remaining: current !== undefined && target !== null ? Math.max(0, target - current) : null,
+      reached, calendar_due_on: due, calendar_reached: today >= due };
+    if (!reached || !reading) return { ...dateClock, mileage: status };
+    let crossing = reading;
+    for (const sample of context.readings ?? []) {
+      const distance = assetOdometerValue(sample, mileage.unit);
+      if (sample.as_of < crossing.as_of && distance !== undefined && distance >= target && onCycle(sample)) crossing = sample;
+    }
+    const mileageDay = assetDateAt(crossing.as_of, context.timeZone);
+    return { ...dateClock, due_on: mileageDay < due ? mileageDay : due,
+      act_by: mileageDay < act_by ? mileageDay : act_by, active: true, evidence: crossing.evidence, mileage: status };
   }
   if (when.kind === 'condition') {
     const condition = asset.observations[when.field];

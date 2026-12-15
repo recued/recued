@@ -1,9 +1,13 @@
-import { TASK_PRIORITIES, type ContactRecord, type TaskPriority, type SourceRegistration, type WorkEntity } from '@recued/contracts';
+import {
+  RECUED_BUILTIN_SOURCE_ID, TASK_DATE_BATCH_LIMIT, TASK_HANDOFF_BATCH_MAX, TASK_PRIORITIES,
+  type ContactRecord, type TaskDateBatchReview, type TaskPriority, type SourceRegistration, type WorkEntity,
+} from '@recued/contracts';
 import { e, type RefPicker } from '@recued/ui-shared';
 import type { DataContactGetCaller, DataContactListCaller, DataTaskMarkDoneCaller, DataWorkEntityGetCaller, DataWorkEntitySearchCaller, DataWorkEntityUpsertCaller, WorkEntitySourceListCaller } from './bootstrap-data-route.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { createTaskBulkProjectPicker, loadTaskProjectPreview, sameTaskProject, type BulkTaskProject, type TaskProjectChange } from './task-bulk-projects.js';
 import { createTaskBulkContactPicker, loadTaskContactPreview, sameTaskContact, taskHasContact, type TaskContactChange } from './task-bulk-contacts.js';
+import { openTaskDateBatchUndo, type TaskDateBatchCallers } from './task-date-batch-undo.js';
 
 type Task = Extract<WorkEntity, { _kind: 'task' }>;
 type WriteAction = { kind: 'complete' } | { kind: 'reopen' } | { kind: 'date'; due: number } | { kind: 'clear' } | { kind: 'priority'; priority: TaskPriority }
@@ -14,7 +18,7 @@ type ShiftPreview = { kind: 'shift'; days: number; rows: Result[] };
 type ProjectPreview = { kind: 'project'; remove: boolean; loading: boolean; target: BulkTaskProject | null; rows: Result[]; error?: string };
 type ContactPreview = { kind: 'contact'; remove: boolean; loading: boolean; target: ContactRecord | null; rows: Result[]; error?: string };
 export const TASK_BULK_FOCUS = 'data-task-bulk-focus';
-export const TASK_BULK_LIMIT = 100;
+export const TASK_BULK_LIMIT = TASK_DATE_BATCH_LIMIT;
 
 const unavailable = (task: Task, sources: readonly SourceRegistration[]): string | undefined => {
   const source = sources.find(row => row.id === task.source_id);
@@ -57,6 +61,8 @@ export const createTaskBulkActions = (deps: {
   listSources?: WorkEntitySourceListCaller;
   complete?: DataTaskMarkDoneCaller;
   update?: DataWorkEntityUpsertCaller;
+  dateBatches?: { doc: Document; callers: TaskDateBatchCallers; available(): boolean };
+  handoff?: (tasks: readonly Task[], signal: AbortSignal) => Promise<unknown>;
   render: () => void;
   selectionStarted?: () => void;
   begin: () => void;
@@ -72,12 +78,33 @@ export const createTaskBulkActions = (deps: {
   let date = '', priority = '', shiftDays = '1', error = '';
   let moreOpen = false;
   let pending: Promise<void> = Promise.resolve();
+  let handoff: AbortController | undefined;
   let focusRequest: string | null = null;
+  let dateBatchId: string | undefined;
+  let dateReceipt: TaskDateBatchReview | null = null;
+  let receiptError = false;
+  let receiptLoad = 0;
+  let dateUndo: ReturnType<typeof openTaskDateBatchUndo> | undefined;
   const enabled = (): boolean => !!deps.get && !!deps.listSources && (!!deps.complete || !!deps.update);
   const ready = (): boolean => deps.ready?.() ?? true;
   const rows = (): Task[] => deps.rows().filter((row): row is Task => row._kind === 'task');
   const reason = (task: Task): string | undefined => unavailable(task, deps.sources());
   const paint = (): void => { if (!disposed) deps.render(); };
+  const refreshDateReceipt = async () => {
+    const options = deps.dateBatches;
+    if (disposed || !options?.available()) return;
+    const load = ++receiptLoad;
+    try {
+      const fresh = await options.callers.review(dateBatchId ? { batch_id: dateBatchId } : {});
+      if (disposed || load !== receiptLoad || !options.available()) return;
+      dateReceipt = fresh;
+      receiptError = false;
+    } catch {
+      if (disposed || load !== receiptLoad || !options.available()) return;
+      receiptError = true;
+    }
+    paint();
+  };
   const setProject = (value: RefPicker.RefPickerSelection | null): void => {
     if (disposed || busy || preview || results.length || !selected.size) return;
     projectChoice = value ? { ...value } : null; error = ''; paint();
@@ -89,7 +116,12 @@ export const createTaskBulkActions = (deps: {
   };
   const contactPicker = createTaskBulkContactPicker({ search: deps.contactList, choose: setContact });
   const reset = (): void => {
-    if (busy) return;
+    if (busy || dateUndo?.writing()) return;
+    dateUndo?.close(); dateUndo = undefined;
+    const refreshReceipt = dateBatchId !== undefined;
+    dateBatchId = undefined;
+    if (refreshReceipt) void refreshDateReceipt();
+    handoff?.abort(); handoff = undefined;
     selected.clear(); results = []; action = null; preview = null; date = ''; priority = ''; shiftDays = '1'; error = ''; focusRequest = null; moreOpen = false;
     projectPreviewSequence++; projectChoice = null; projectPicker.reset();
     contactPreviewSequence++; contactChoice = null; contactPicker.reset();
@@ -171,8 +203,14 @@ export const createTaskBulkActions = (deps: {
         }
         if (entity.done && (chosen.kind === 'date' || chosen.kind === 'clear')) throw new Error('This task was completed before this change. Its due date was left alone.');
         result.writeAttempted = true;
+        const dateBatches = entity.source_id === RECUED_BUILTIN_SOURCE_ID('task') ? deps.dateBatches : undefined;
         const out = requested.kind === 'complete' || requested.kind === 'reopen'
           ? await deps.complete!({ id: entity.id, done: requested.kind === 'complete' })
+          : dateBatches?.available() && (requested.kind === 'date' || requested.kind === 'clear') ? await dateBatches.callers.write({
+            batch_id: dateBatchId ??= dateBatches.doc.defaultView!.crypto.randomUUID(),
+            task_id: entity.id, task_created_at: entity.created_at, expected_due_at: entity.due_at ?? null,
+            due_at: requested.kind === 'date' ? requested.due : null,
+          })
           : await deps.update!({ kind: 'task', id: entity.id, ...(requested.kind === 'priority' ? { priority: requested.priority }
             : requested.kind === 'clear' ? { clear_due_at: true } : requested.kind === 'project'
               ? requested.target ? { parent_project_id: requested.target.id } : { clear_parent_project: true }
@@ -291,6 +329,13 @@ export const createTaskBulkActions = (deps: {
   };
   const focusAttr = (key: string): string => `${TASK_BULK_FOCUS}="${e(key)}"`;
   const button = (key: string, label: string, disabled = false, primary = false): string => `<button type="button" class="data-button${primary ? ' data-button--primary' : ''}" data-action="task-bulk-${key}" ${focusAttr(key)}${disabled ? ' disabled' : ''}>${e(label)}</button>`;
+  const dateUndoButton = (): string => {
+    if (!deps.dateBatches?.available() || (results.length > 0 && !dateBatchId)) return '';
+    if (receiptError) return button('date-receipt-reload', 'Reload date changes');
+    if (!dateReceipt || (dateBatchId && dateReceipt.batch_id !== dateBatchId)) return '';
+    return button('date-undo', dateReceipt.rows.some(row => row.status === 'restorable')
+      ? 'Undo date changes' : 'Review date changes');
+  };
   const render = (): string => {
     if (!enabled()) return '';
     const count = selected.size;
@@ -309,7 +354,7 @@ export const createTaskBulkActions = (deps: {
         <ul>${results.map(result => `<li><div class="task-bulk-result-task"><strong>${e(result.task.title)}</strong><span>${e(deps.sources().find(source => source.id === result.task.source_id)?.source_label ?? 'Source unavailable')}</span></div>
           <div class="task-bulk-result-outcome">${result.targetDue !== undefined ? `<p>${e(deadlineLabel(result.task.due_at))} → ${e(deadlineLabel(result.targetDue))}</p>` : ''}${result.projectChange ? `<p>${e(result.projectChange.from)} → ${e(result.projectChange.to)}</p>` : ''}${result.contactChange ? `<p>${e(result.contactChange.from)} → ${e(result.contactChange.to)}</p>` : ''}<span class="task-bulk-state" data-state="${result.state}">${result.state === 'confirmed' ? 'Confirmed' : result.state === 'running' ? 'Changing…' : result.state === 'waiting' ? 'Waiting' : result.state === 'failed' ? 'Failed' : result.state === 'skipped' ? 'Skipped' : 'Not confirmed'}</span>${result.message ? `<p>${e(result.message)}</p>` : ''}</div></li>`).join('')}</ul>
         <div class="task-bulk-buttons">${busy ? button('stop', stopping ? 'Stopping after this task…' : 'Stop after current task', stopping)
-          : `${failed ? button('retry', 'Retry failed', false, true) : ''}${unconfirmed ? button('check', 'Check unconfirmed') : ''}${button('reset', 'Start another selection')}`}</div>
+          : `${failed ? button('retry', 'Retry failed', false, true) : ''}${unconfirmed ? button('check', 'Check unconfirmed') : ''}${dateUndoButton()}${button('reset', 'Start another selection')}`}</div>
       </section>`;
     }
     if (preview?.kind === 'project') {
@@ -351,7 +396,7 @@ export const createTaskBulkActions = (deps: {
     const hasOpen = [...selected.values()].some(task => !task.done), hasDone = [...selected.values()].some(task => task.done);
     return `<section class="task-bulk${count ? '' : ' task-bulk--idle'}" aria-label="Task selection" tabindex="-1" ${focusAttr('selection')}>
       <div class="task-bulk-heading"><strong role="status" aria-live="polite">${count ? `${count} task${count === 1 ? '' : 's'} selected` : 'Change tasks together'}</strong>
-        <div class="task-bulk-buttons">${button('all', 'Select shown', !ready() || !rows().some(row => !reason(row)))}${count ? button('reset', 'Clear selection') : ''}</div></div>
+        <div class="task-bulk-buttons">${button('all', 'Select shown', !ready() || !rows().some(row => !reason(row)))}${count ? button('reset', 'Clear selection') : dateUndoButton()}</div></div>
       <p>Available tasks shown here are included, including completed tasks. Up to ${TASK_BULK_LIMIT} per batch.</p>
       ${count ? `<div class="task-bulk-commands">${deps.complete && hasOpen ? button('complete', 'Complete selected', !ready(), true) : ''}${deps.complete && hasDone ? button('reopen', 'Reopen selected', !ready()) : ''}
         ${deps.update ? `<details class="task-bulk-more" data-task-bulk-more${moreOpen ? ' open' : ''}><summary ${focusAttr('more')}>More changes</summary>
@@ -367,6 +412,7 @@ export const createTaskBulkActions = (deps: {
           ${deps.search ? projectPicker.render(projectChoice) : '<p>Project search is unavailable on this server.</p>'}
           <div class="task-bulk-buttons">${button('project-preview', 'Preview project assignment', !ready() || !projectChoice || !deps.search)}${button('project-remove', 'Preview removing project links', !ready())}</div>
         </fieldset>
+        ${deps.handoff && count > 1 && hasOpen ? button('handoff', 'Hand off selected', !ready()) : ''}
         ${deps.contactGet ? `<fieldset class="task-bulk-project-actions"${ready() ? '' : ' disabled'}><legend>Assign selected tasks</legend>
           ${deps.contactList ? contactPicker.render(contactChoice) : '<p>Contact search is unavailable on this server.</p>'}
           <div class="task-bulk-buttons">${button('contact-preview', 'Preview contact assignment', !ready() || !contactChoice || !deps.contactList)}${button('contact-remove', 'Preview clearing assignments', !ready())}</div>
@@ -377,14 +423,35 @@ export const createTaskBulkActions = (deps: {
   return {
     enabled, selection, render, toggle, submit, retry, previewShift, previewProjects, setProject, previewContacts, setContact,
     mountProjectPicker: (root: ParentNode) => { projectPicker.mount(root, projectChoice); contactPicker.mount(root, contactChoice); },
-    busy: () => busy,
+    busy: () => busy || handoff !== undefined || !!dateUndo?.writing(),
     holdsList: () => selected.size > 0 || results.length > 0,
     snapshot: () => results.map(row => ({ ...row })),
-    whenSettled: () => pending,
+    whenSettled: async () => { await Promise.all([pending, dateUndo?.writing()]); },
+    refreshDateReceipt,
     reset,
     handleAction(key: string): boolean {
       if (!key.startsWith('task-bulk-')) return false;
       const command = key.slice('task-bulk-'.length);
+      if (command === 'date-receipt-reload') {
+        focusRequest = 'date-undo'; void refreshDateReceipt(); return true;
+      }
+      if (command === 'date-undo') {
+        const options = deps.dateBatches;
+        if (busy || dateUndo || !options?.available() || !dateReceipt) return true;
+        const dialog = openTaskDateBatchUndo({
+          doc: options.doc, callers: options.callers, batchId: dateReceipt.batch_id,
+          applied: review => { dateReceipt = review; deps.settled(); },
+        });
+        dateUndo = dialog;
+        void dialog.result.finally(() => {
+          if (dateUndo !== dialog) return;
+          dateUndo = undefined;
+          if (options.doc.activeElement === options.doc.body) {
+            deps.root?.querySelector<HTMLElement>(`[${TASK_BULK_FOCUS}="date-undo"]`)?.focus();
+          }
+        });
+        return true;
+      }
       if (command === 'all' && !busy && !preview && !results.length && ready()) {
         const wasEmpty = selected.size === 0;
         for (const task of rows()) if (!reason(task) && selected.size < TASK_BULK_LIMIT) selected.set(task.id, { ...task });
@@ -392,6 +459,15 @@ export const createTaskBulkActions = (deps: {
         paint();
       } else if (command === 'reset' && !busy) { reset(); focusRequest = 'all'; paint(); }
       else if (command === 'stop' && busy) { stopping = true; paint(); }
+      else if (command === 'handoff' && deps.handoff && selected.size > 1 && !busy && !handoff && !preview && !results.length && ready()) {
+        if (selected.size > TASK_HANDOFF_BATCH_MAX) { error = `Choose up to ${TASK_HANDOFF_BATCH_MAX} tasks for one handoff.`; paint(); }
+        else {
+          const visit = new AbortController(); handoff = visit;
+          void deps.handoff([...selected.values()], visit.signal).catch(cause => {
+            if (handoff === visit) { error = humanizeRpcError(cause); paint(); }
+          }).finally(() => { if (handoff === visit) handoff = undefined; });
+        }
+      }
       else if (command === 'complete') void submit('complete');
       else if (command === 'reopen') void submit('reopen');
       else if (command === 'priority-save') void submit('priority');
@@ -454,13 +530,14 @@ export const createTaskBulkActions = (deps: {
         ?? (key !== null ? root.querySelector<HTMLElement>(`[${TASK_BULK_FOCUS}="results"], [${TASK_BULK_FOCUS}="selection"]`) : null);
       control?.focus({ preventScroll: !owned || wanted === key });
     },
-    dispose() { disposed = true; projectPreviewSequence++; contactPreviewSequence++; projectPicker.reset(); contactPicker.reset(); selected.clear(); },
+    dispose() { disposed = true; handoff?.abort(); dateUndo?.close(); projectPreviewSequence++; contactPreviewSequence++; projectPicker.reset(); contactPicker.reset(); selected.clear(); },
   };
 };
 export type TaskBulkActions = ReturnType<typeof createTaskBulkActions>;
 
 export const TASK_BULK_STYLES = `
 .task-bulk { display:grid; gap:.75rem; padding:1rem; margin:1rem 0; border:1px solid var(--border); border-radius:.65rem; background:var(--surface); }
+#work-entity-task-selection > .task-bulk { margin:0; padding:8px 12px; }
 .task-bulk--idle { gap:.4rem; }
 .task-bulk h3,.task-bulk p { margin:0; }
 .task-bulk p { color:var(--muted); font-size:.85rem; }

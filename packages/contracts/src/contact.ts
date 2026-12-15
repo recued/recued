@@ -40,6 +40,53 @@ export const contactExcludedFromProactive = (contact: Pick<ContactRecord, 'priva
 /** Known identifiers beyond the contact's displayed primary values. */
 export interface ContactAdditionalIdentifiers { emails: string[]; phones: string[] }
 
+export interface ContactMailAutomationAddress {
+  email: string;
+  paused: boolean;
+  revision: number;
+}
+
+export interface ContactMailAutomationSet {
+  contact: string;
+  email: string;
+  paused: boolean;
+  expected_revision: number;
+}
+
+/** D-410 slice 12a, step 1 — who put an address on the owner's stop list (Purpose, §3.2): the owner, or an AI automation
+ *  whose case read its person asking to stop. */
+export const CONTACT_STOP_LIST_ADDERS = ['owner', 'automation'] as const;
+export type ContactStopListAdder = typeof CONTACT_STOP_LIST_ADDERS[number];
+
+/** D-410 slice 12a, step 1 — one address on the owner's stop list: no message nobody asked for (outreach) goes to it,
+ *  whoever sends it (`outreach-stop-list.ts`). An AI automation adds one on its own; only the owner takes one off. Kept
+ *  beside the Contacts pause, which stops every unattended email, and never purged (D-403's `once`): deleting an entry
+ *  would let the outreach it holds back go. */
+export interface ContactStopListEntry {
+  readonly added_at: number;
+  readonly added_by: ContactStopListAdder;
+  /** For one an automation added: its dish, its case, and the message that asked to stop. */
+  readonly dish_id?: string;
+  readonly case_id?: string;
+  readonly message?: { readonly record_id: string; readonly subject?: string; readonly at?: number };
+}
+
+/** An address's place on the stop list, as the contact's page reads and changes it: its entry while it is on the
+ *  list, and a revision each change moves on. */
+export interface ContactStopListAddress {
+  email: string;
+  entry?: ContactStopListEntry;
+  revision: number;
+}
+
+/** The owner puts an address of a contact on the stop list, or takes it off. */
+export interface ContactStopListSet {
+  contact: string;
+  email: string;
+  listed: boolean;
+  expected_revision: number;
+}
+
 /** Canonical contact record. Adapters preserve the system pair via
  *  `stampCanonicalFields` at the dispatch boundary so transforms see
  *  the `_id` / `_collection` keys consistently with the other warehouse

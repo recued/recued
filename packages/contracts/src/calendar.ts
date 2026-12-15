@@ -88,6 +88,8 @@ export interface CanonicalEvent {
   }>;
 
   status: 'confirmed' | 'cancelled' | 'tentative';
+  /** Availability read from the source calendar. Missing when the source did not establish it. */
+  availability?: 'free' | 'busy';
 
   /** D-407 Q8 — the event's own calendar marks it private: Google's `visibility` `private` or
    *  `confidential`, Outlook's `sensitivity` `private` or `confidential`, CalDAV's `CLASS` `PRIVATE`

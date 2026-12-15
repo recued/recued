@@ -89,6 +89,10 @@ const directExecuteDepKeys = [
 ] as const;
 
 const conditionalExecuteDepKeys = [
+  // D-410 slice 1a — Pause AI for a run inside an AI automation, read off the same db.
+  'aiAutomationPaused',
+  // D-410 slice 10, part 4 — and its Auto, read live from its dish, in the dish store over the same db.
+  'aiAutomationAutoOn',
   // D-177 P5a — the batch-approval coordinator, composed with the
   // notification block (rides the same prereq gate).
   'batchApprovals',
@@ -325,6 +329,9 @@ const importComposerWithNotificationSpy = async () => {
     settleDiedTryAgain: vi.fn(),
     // D-201 Slice 10AP — and the answers' resumes under way, for the reconcile.
     isResumingRun: vi.fn(),
+    withdrawHeldRun: vi.fn(),
+    // D-410 slice 10, part 2 — and the go of a call held for its time that nobody stopped.
+    goUnstopped: vi.fn(),
     // D-177 P5a — the bundle carries the batch-approval coordinator.
     batchApprovals: {
       registerHold: vi.fn(async () => ({ kind: 'fallback' as const })),
@@ -384,6 +391,9 @@ describe('composeExecuteDeps bundle shape', () => {
       // way — a composition that cannot count a batch's members must fail
       // closed at the resolver, not silently omit the seam here.
       'getBatch',
+      // D-410 slice 10, part 2 — the go of a call held for its time that nobody stopped, for an automation's Notify
+      // first. Undefined on the dbless path.
+      'goUnstopped',
       'grantEntryStore',
       // D-181 slice 4 — the bundle also surfaces the in-flight registry (the
       // live active-list + kill authority) for the boot composer to wire.
@@ -402,6 +412,8 @@ describe('composeExecuteDeps bundle shape', () => {
       // D-201 Slice 10AB — the settle of a try again the process went during,
       // for the webhook runner. Undefined on the dbless path.
       'settleDiedTryAgain',
+      // D-410 ruling 23, step 23d — the withdrawal of a held run a newer version replaced.
+      'withdrawHeldRun',
     ]);
     expect('executeDeps' in bundle).toBe(true);
     expect('notificationBlock' in bundle).toBe(true);
@@ -432,6 +444,9 @@ describe('composeExecuteDeps bundle shape', () => {
       // way — a composition that cannot count a batch's members must fail
       // closed at the resolver, not silently omit the seam here.
       'getBatch',
+      // D-410 slice 10, part 2 — the go of a call held for its time that nobody stopped, for an automation's Notify
+      // first. Undefined on the dbless path.
+      'goUnstopped',
       'grantEntryStore',
       // D-181 slice 4 — the bundle also surfaces the in-flight registry (the
       // live active-list + kill authority) for the boot composer to wire.
@@ -450,6 +465,8 @@ describe('composeExecuteDeps bundle shape', () => {
       // D-201 Slice 10AB — the settle of a try again the process went during,
       // for the webhook runner. Undefined on the dbless path.
       'settleDiedTryAgain',
+      // D-410 ruling 23, step 23d — the withdrawal of a held run a newer version replaced.
+      'withdrawHeldRun',
     ]);
     expect(bundle.notificationBlock).toEqual(
       expect.objectContaining(notificationBlockShape()),

@@ -463,11 +463,20 @@ type InternalInstallOutcome = {
   recipeKeys: ReadonlySet<string>;
 };
 
+/** D-410 ruling 17 — a recipe an install would write, as its writer saves it: lowered, under its publisher. */
+export interface PackInstallWrite {
+  readonly publisher_id: string;
+  readonly recipe: RecipeDefinition;
+}
+
 type InternalInstallContext = {
   visiting: Set<string>;
   installed: Set<string>;
   recipeKeysByPack: Map<string, ReadonlySet<string>>;
   checkVendorPermissions?: (manifest: BulkPackManifest) => Promise<boolean>;
+  /** D-410 ruling 17 — set, the walk is a plan (`packInstallWrites`): each pack lists what it would write, here, and
+   *  writes nothing. */
+  planned?: PackInstallWrite[];
 };
 
 const assertVendorPermissionConsent = (method: string, value: unknown): void => {
@@ -1441,6 +1450,7 @@ const installSinglePack = async (
     verifiedPublisher?: string;
     recordsReviewFence?: RecordsUpdateReviewFence;
     checkVendorPermissions?: (manifest: BulkPackManifest) => Promise<boolean>;
+    planned?: PackInstallWrite[];
   } = {},
 ): Promise<{ result: BulkPackInstallResultLike }> => {
   const { manifest } = parsePacksInstallArgs(requestArgs);
@@ -1717,6 +1727,17 @@ const installSinglePack = async (
     // INERT on the current corpus (no two-tier op ids until the Slice-4 rewrite).
     const resolvedDefs = lowerPackRecipes(deps,manifest,plan,resolved,composition,canProvisionComposition);
     if (!resolvedDefs.ok) return { result: dependencyPreflightFailure('validator_rejected',`packs.install: ${resolvedDefs.message}`) };
+  }
+
+  // D-410 ruling 17 — a plan stops where the writer would start: each recipe as it would save it (lowered, without
+  // the Records canary and migrations), under its publisher. A pack the writer refuses whole, a recipe unresolved,
+  // is refused here too, so the walk stops where the install would.
+  if (options.planned !== undefined) {
+    if (!ready) {
+      return { result: dependencyPreflightFailure('unresolved', 'packs.install: one or more pack recipes failed exact resolution') };
+    }
+    for (const entry of resolved) options.planned.push({ publisher_id: entry.recipe!.publisher_id, recipe: entry.recipe!.recipe });
+    return { result: emptySuccess() };
   }
 
   const input: BulkPackInstallInput = {
@@ -2447,6 +2468,7 @@ const handlePacksInstallInternal = async (
 
   const ownInstall = await installSinglePack(deps, args, {
     omitRecipeKeys: dependencyRecipeKeys,
+    ...(context.planned !== undefined ? { planned: context.planned } : {}),
     ...(verifiedPublisher !== undefined ? { verifiedPublisher } : {}),
     ...(recordsReviewFence !== undefined ? { recordsReviewFence } : {}),
     ...(context.checkVendorPermissions ? { checkVendorPermissions: context.checkVendorPermissions } : {}),
@@ -2836,6 +2858,7 @@ export const handlePacksInstall = async (
   prevalidatedRecordsReview?: {
     fence?: RecordsUpdateReviewFence;
   },
+  planned?: PackInstallWrite[],
 ): Promise<{ result: BulkPackInstallResultLike }> => {
   const { manifest } = parsePacksInstallArgs(requestArgs);
   if (requestArgs.regression_review_id !== undefined && (typeof requestArgs.regression_review_id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestArgs.regression_review_id))) throw new RpcError('bad_request','Invalid passing pack review identifier.',400);
@@ -2851,14 +2874,17 @@ export const handlePacksInstall = async (
       `packs.install: ${JSON.stringify(manifest.slug)} is a core feature the server installs itself`,
     );
   }
-  const protectedPacks = (installTouchedManifests(deps,manifest) ?? [manifest]).filter(pack => deps.packUpdateStore?.managed(pack.slug));
+  // D-410 ruling 17 — a protected pack's review is checked by the install, for the client that asks: a plan
+  // (`packInstallWrites`) passes it, so a warning can name an install that then fails, never miss one that goes.
+  const protectedPacks = planned !== undefined ? []
+    : (installTouchedManifests(deps,manifest) ?? [manifest]).filter(pack => deps.packUpdateStore?.managed(pack.slug));
   if (protectedPacks.length && (protectedPacks.length !== 1 || protectedPacks[0]!.slug !== manifest.slug
     || !args.regression_review_id || !deps.packUpdateClient)) {
     throw new RpcError('pack_update_required','Stage this protected pack in its own update, run saved tests, then review Update in Packs.',409);
   }
   // Validate the complete review before dependency recursion or any pack writes.
   // The final authorization below additionally checks the resolved recipe bodies.
-  const reviewedUpdate = await checkProtectedPackReview(deps,manifest,args.regression_review_id);
+  const reviewedUpdate = planned !== undefined ? undefined : await checkProtectedPackReview(deps,manifest,args.regression_review_id);
   const checkReviewedUpdate = (): void => {
     if (!reviewedUpdate) return;
     reviewedUpdate();
@@ -2963,7 +2989,7 @@ export const handlePacksInstall = async (
   const { result } = await handlePacksInstallInternal(
     deps,
     args,
-    { visiting: new Set(), installed: new Set(), recipeKeysByPack: new Map(),
+    { visiting: new Set(), installed: new Set(), recipeKeysByPack: new Map(), ...(planned !== undefined ? { planned } : {}),
       ...(preparedVendorPermissions ? { checkVendorPermissions: preparedVendorPermissions.checkBeforeWrite } : {}) },
     effectiveVerifiedPublisher,
     recordsReviewFence,
@@ -2971,7 +2997,8 @@ export const handlePacksInstall = async (
   // D-225 amendment — a curated pack on an MCP connection replaces that
   // connection's generated pack. Not for a generated pack's own install, which
   // binds the same connection and would otherwise retire itself.
-  if (result.ok && effectiveVerifiedPublisher !== GENERATED_PACK_PUBLISHER && deps.retireSupersededGeneratedPacks) {
+  if (result.ok && planned === undefined && effectiveVerifiedPublisher !== GENERATED_PACK_PUBLISHER
+    && deps.retireSupersededGeneratedPacks) {
     try {
       await deps.retireSupersededGeneratedPacks(manifest, args.chosen_connection);
     } catch {
@@ -3495,7 +3522,10 @@ export const preparePackRestore = (deps: PackInstallRpcDeps, frozen: PreparedPac
 export const installPackBySlug = async (
   deps: PackInstallRpcDeps,
   args: PacksInstallBySlugArgs,
+  planned?: PackInstallWrite[],
 ): Promise<{ result: BulkPackInstallResultLike }> => {
+  // D-410 ruling 17 — a plan (`packInstallWrites`) installs nothing: it reads as a preview reads, unmarked.
+  const install = planned === undefined;
   if (args == null || typeof args !== 'object') {
     throw new RpcError('bad_request', 'packs.installBySlug: args required');
   }
@@ -3550,9 +3580,14 @@ export const installPackBySlug = async (
   try {
     // Marked as an install — this is the post-consent path. Its twin in
     // `resolvePackBySlug` fires on merely opening the detail and stays unmarked.
-    manifest = await fetchBulkPackBySlug(args.slug, fetchFn, { install: true });
+    // A plan (`packInstallWrites`) is no install, and stays unmarked too.
+    manifest = await fetchBulkPackBySlug(args.slug, fetchFn, { install });
   } catch (e) {
-    return { result: bulkFetchErrorToResult(args.slug, e) };
+    const refused = bulkFetchErrorToResult(args.slug, e);
+    // A plan that could not read the pack cannot say the install would write nothing. One the install refuses (its
+    // checks, its version) writes nothing.
+    if (!install && refused.failure?.code === 'unexpected') throw e;
+    return { result: refused };
   }
   if (manifest === null) {
     return {
@@ -3573,12 +3608,14 @@ export const installPackBySlug = async (
       deps,
       manifest,
       async (slug) => {
-        const row = await fetchRecipeBySlug(slug, fetchFn, { install: true });
+        const row = await fetchRecipeBySlug(slug, fetchFn, { install });
         if (row === null || row.recipe_id !== slug || row.recipe.recipe_id !== slug) return null;
         return { recipe: row.recipe, publisher_id: row.publisher_id, version: row.version };
       },
     );
   } catch (error) {
+    // A plan that could not stage the review cannot say what the install would write.
+    if (!install) throw error;
     return {
       result: {
         ok: false,
@@ -3624,12 +3661,15 @@ export const installPackBySlug = async (
     return { result: staleManifestReviewResult(args.slug) };
   }
 
-  await checkProtectedPackReview(deps,manifest,args.regression_review_id);
+  // D-410 ruling 17 — a plan passes a protected pack's review, as `handlePacksInstall` does.
+  if (install) await checkProtectedPackReview(deps,manifest,args.regression_review_id);
 
   // D-311 — the packs it brings in: the server's bundled copy, else the
   // marketplace's, fetched now (marked, for each one this install will write).
-  const dependencies = await fetchMarketplaceDependencies(deps, manifest, fetchFn, 'install');
+  const dependencies = await fetchMarketplaceDependencies(deps, manifest, fetchFn, install ? 'install' : 'preview');
   if (!dependencies.ok) {
+    // A pack it brings in, as the pack itself: unread, the plan cannot say; refused or not there, nothing is written.
+    if (!install && dependencies.failure.code === 'unexpected') throw new Error(dependencies.failure.message);
     return { result: { ok: false, installed: [], rolled_back: [], failure: dependencies.failure } };
   }
 
@@ -3660,7 +3700,7 @@ export const installPackBySlug = async (
     // is a real recipe install. One N-recipe pack install therefore contributes
     // 1 to the pack and 1 to each of its N recipes — intended, not double
     // counting. This closure exists only on the install-by-slug path.
-    const row = await fetchRecipeBySlug(slug, fetchFn, { install: true });
+    const row = await fetchRecipeBySlug(slug, fetchFn, { install });
     if (row == null) return null;
     // Slug-confusion guard — the install txn keys on `recipe.recipe_id`, so a
     // marketplace row whose identity disagrees with the requested slug must NOT
@@ -3712,13 +3752,14 @@ export const installPackBySlug = async (
           ? { fence: preparedRecords.transition.fence }
           : {}),
       },
+      planned,
     );
   } catch (e) {
     // Arg-shape / manifest-validator failures stay on the rpc error channel (the
     // manifest was already validated by `fetchBulkPackBySlug`, so re-parse here
     // is belt-and-suspenders). A thrown recipe-resolution fetch error becomes a
     // result-body `unexpected` so the dialog renders it rather than erroring.
-    if (e instanceof RpcError) throw e;
+    if (e instanceof RpcError || !install) throw e;
     return {
       result: {
         ok: false,
@@ -3731,6 +3772,32 @@ export const installPackBySlug = async (
       },
     };
   }
+};
+
+/** D-410 ruling 17 — the recipes a `packs.install` or `packs.installBySlug` of `raw` would write, each as its writer
+ *  saves it (lowered, without the Records canary and migrations) under the publisher it saves it as: the install's
+ *  own walk run as a plan, which writes nothing and reads the marketplace as a preview does, never counted as an
+ *  install. A pack the install brings in is written even when the pack after it fails, so it is listed. Undefined
+ *  when the install refuses before it writes anything; a read that fails throws, since nothing then says the install
+ *  would write nothing. The checks a protected pack's review makes are the install's alone: a plan passes them, so a
+ *  warning can name an install that then fails, never miss one that goes. */
+export const packInstallWrites = async (
+  deps: PackInstallRpcDeps,
+  method: 'packs.install' | 'packs.installBySlug',
+  raw: unknown,
+): Promise<PackInstallWrite[] | undefined> => {
+  const planned: PackInstallWrite[] = [];
+  try {
+    if (method === 'packs.install') await handlePacksInstall(deps, raw as PacksInstallArgs, undefined, undefined, planned);
+    else await installPackBySlug(deps, raw as PacksInstallBySlugArgs, planned);
+  } catch (error) {
+    // A refusal comes before the walk lists anything: the walk's own (a protected pack's client) is past where a plan
+    // stops, and a Records migration read that fails is a result. Were one to come later, what was listed would
+    // already be written, so it is no answer.
+    if (error instanceof RpcError && planned.length === 0) return undefined;
+    throw error;
+  }
+  return planned;
 };
 
 /** Map a `BulkPackFetchError` onto a `PacksResolveResult.failure`, so the Add-a-pack
@@ -4003,6 +4070,135 @@ type RecipeInstallBySlugResult =
       };
     };
 
+/** D-410 ruling 17 — the recipe `recipe.installBySlug` would save, as the marketplace serves it, or the failure the
+ *  install answers instead, with nothing written: the install's own reading and checks, which the warning before it
+ *  reads too (`ai_automation.record_starts.preview`). The install's read is marked as an install started
+ *  (`install: true`); a preview's is not. */
+export const recipeInstallBySlugRow = async (
+  deps: Pick<PackInstallRpcDeps, 'marketplaceFetch' | 'recipeStore'>,
+  slug: string,
+  opts: { readonly install: boolean },
+): Promise<{ ok: true; row: MarketplaceRecipeResult } | Extract<RecipeInstallBySlugResult, { ok: false }>> => {
+  const fetchFn = deps.marketplaceFetch ?? defaultMarketplaceFetch;
+  let row: MarketplaceRecipeResult | null;
+  try {
+    // Marked on the install's own read — the standalone recipe install path. Note it can still refuse downstream
+    // with `bundle_pack_required`, so this counts installs STARTED. A preview's read is unmarked.
+    row = await fetchRecipeBySlug(slug, fetchFn, { install: opts.install });
+  } catch (e) {
+    return {
+      ok: false,
+      failure: {
+        code: 'fetch_error',
+        message: `recipe.installBySlug: could not fetch recipe ${JSON.stringify(slug)} — ${(e as Error).message ?? String(e)}`,
+      },
+    };
+  }
+  if (row === null) {
+    return {
+      ok: false,
+      failure: {
+        code: 'not_found',
+        message: `recipe.installBySlug: recipe ${JSON.stringify(slug)} was not found on the marketplace`,
+      },
+    };
+  }
+
+  // Slug-confusion guard — `RecipeStore.save` keys on `recipe.recipe_id` and the
+  // result reports `row.recipe_id`; reject unless the requested slug, the
+  // marketplace row id, and the recipe body id all agree, so a corrupt / mismatched
+  // marketplace response can never persist or report a different identity than asked.
+  if (row.recipe_id !== slug || row.recipe.recipe_id !== slug) {
+    return {
+      ok: false,
+      failure: {
+        code: 'validator_rejected',
+        message: `recipe.installBySlug: marketplace returned a recipe whose id does not match the requested slug ${JSON.stringify(slug)}`,
+      },
+    };
+  }
+
+  // Validate before persisting (defensive — published recipes should already be
+  // valid; never persist an invalid def). Same path `recipe.save` runs
+  // (`parseRecipe` + the inline op-step checks).
+  const validation = validateRecipeInline(row.recipe);
+  if (!validation.ok) {
+    const errs = validation.issues
+      .filter((i) => i.severity === 'error')
+      .map((i) => `${i.path !== undefined && i.path !== '' ? i.path : '<root>'}: ${i.message}`);
+    return {
+      ok: false,
+      failure: {
+        code: 'validator_rejected',
+        message: `recipe.installBySlug: ${errs.join('; ')}`,
+      },
+    };
+  }
+  const bundleIssues = validateRecipeBundlePublisher(
+    row.recipe as unknown as Record<string, unknown>,
+    row.publisher_id,
+  );
+  if (bundleIssues.length > 0) {
+    return {
+      ok: false,
+      failure: {
+        code: 'validator_rejected',
+        message: `recipe.installBySlug: ${bundleIssues[0]?.message ?? 'Recipe bundle publisher mismatch'}`,
+      },
+    };
+  }
+
+  // A declared recipe_bundle is an install-routing contract, not an optional
+  // sibling hint. Direct recipe installation would bypass the pack's complete
+  // contents, consent, grants, and atomic transaction, so reject it even when a
+  // client misses the catalog handoff. The result reports the validated
+  // declared slug for targeted copy; the UI still uses the public catalogs to
+  // reject any cross-publisher slug ambiguity before opening pack detail.
+  const bundleKey = row.recipe.metadata?.recipe_bundle;
+  if (typeof bundleKey === 'string') {
+    const packSlug = parseRecipeBundleKey(bundleKey)?.bundle_slug;
+    return {
+      ok: false,
+      failure: {
+        code: 'bundle_pack_required',
+        message: packSlug === undefined
+          ? 'recipe.installBySlug: bundled recipes must be installed through their pack'
+          : `recipe.installBySlug: recipe ${JSON.stringify(slug)} must be installed through pack ${JSON.stringify(packSlug)}`,
+        ...(packSlug !== undefined ? { pack_slug: packSlug } : {}),
+      },
+    };
+  }
+
+  // D-320 ruling 19 — a recipe that names a newer Recued than this one. An update
+  // takes this path too, so the owner's installed copy is left as it is.
+  const floorRefusal = standaloneRecipeFloorRefusal(row.recipe);
+  if (floorRefusal !== null) {
+    return { ok: false, failure: { code: 'version_mismatch', message: floorRefusal } };
+  }
+
+  if (hasNonEmptyWebhookDeclarations(row.recipe)) {
+    return {
+      ok: false,
+      failure: {
+        code: 'validator_rejected',
+        message: `recipe.installBySlug: ${D201_WEBHOOK_RUNTIME_UNAVAILABLE}`,
+      },
+    };
+  }
+  const existingRecipe = deps.recipeStore.get(row.recipe_id);
+  if (existingRecipe !== null && hasNonEmptyWebhookDeclarations(existingRecipe)) {
+    return {
+      ok: false,
+      failure: {
+        code: 'validator_rejected',
+        message: `recipe.installBySlug: ${D201_WEBHOOK_RUNTIME_UNAVAILABLE}`,
+      },
+    };
+  }
+
+  return { ok: true, row };
+};
+
 /** Install seam 5c — install a standalone marketplace recipe by slug. Fetch →
  *  validate → persist with the marketplace-authoritative `publisher_id`. Mirrors
  *  `recipe.save`'s validate-then-save shape (the same `validateRecipeInline`
@@ -4018,138 +4214,9 @@ export const installRecipeBySlug = async (
   }
   assertMailTemplateChoices('recipe.installBySlug', args.mail_template_choices);
 
-  const fetchFn = deps.marketplaceFetch ?? defaultMarketplaceFetch;
-  let row: MarketplaceRecipeResult | null;
-  try {
-    // Marked — the standalone recipe install path. Note it can still refuse
-    // downstream with `bundle_pack_required`, so this counts installs STARTED.
-    row = await fetchRecipeBySlug(args.slug, fetchFn, { install: true });
-  } catch (e) {
-    return {
-      result: {
-        ok: false,
-        failure: {
-          code: 'fetch_error',
-          message: `recipe.installBySlug: could not fetch recipe ${JSON.stringify(args.slug)} — ${(e as Error).message ?? String(e)}`,
-        },
-      },
-    };
-  }
-  if (row === null) {
-    return {
-      result: {
-        ok: false,
-        failure: {
-          code: 'not_found',
-          message: `recipe.installBySlug: recipe ${JSON.stringify(args.slug)} was not found on the marketplace`,
-        },
-      },
-    };
-  }
-
-  // Slug-confusion guard — `RecipeStore.save` keys on `recipe.recipe_id` and the
-  // result reports `row.recipe_id`; reject unless the requested slug, the
-  // marketplace row id, and the recipe body id all agree, so a corrupt / mismatched
-  // marketplace response can never persist or report a different identity than asked.
-  if (row.recipe_id !== args.slug || row.recipe.recipe_id !== args.slug) {
-    return {
-      result: {
-        ok: false,
-        failure: {
-          code: 'validator_rejected',
-          message: `recipe.installBySlug: marketplace returned a recipe whose id does not match the requested slug ${JSON.stringify(args.slug)}`,
-        },
-      },
-    };
-  }
-
-  // Validate before persisting (defensive — published recipes should already be
-  // valid; never persist an invalid def). Same path `recipe.save` runs
-  // (`parseRecipe` + the inline op-step checks).
-  const validation = validateRecipeInline(row.recipe);
-  if (!validation.ok) {
-    const errs = validation.issues
-      .filter((i) => i.severity === 'error')
-      .map((i) => `${i.path !== undefined && i.path !== '' ? i.path : '<root>'}: ${i.message}`);
-    return {
-      result: {
-        ok: false,
-        failure: {
-          code: 'validator_rejected',
-          message: `recipe.installBySlug: ${errs.join('; ')}`,
-        },
-      },
-    };
-  }
-  const bundleIssues = validateRecipeBundlePublisher(
-    row.recipe as unknown as Record<string, unknown>,
-    row.publisher_id,
-  );
-  if (bundleIssues.length > 0) {
-    return {
-      result: {
-        ok: false,
-        failure: {
-          code: 'validator_rejected',
-          message: `recipe.installBySlug: ${bundleIssues[0]?.message ?? 'Recipe bundle publisher mismatch'}`,
-        },
-      },
-    };
-  }
-
-  // A declared recipe_bundle is an install-routing contract, not an optional
-  // sibling hint. Direct recipe installation would bypass the pack's complete
-  // contents, consent, grants, and atomic transaction, so reject it even when a
-  // client misses the catalog handoff. The result reports the validated
-  // declared slug for targeted copy; the UI still uses the public catalogs to
-  // reject any cross-publisher slug ambiguity before opening pack detail.
-  const bundleKey = row.recipe.metadata?.recipe_bundle;
-  if (typeof bundleKey === 'string') {
-    const packSlug = parseRecipeBundleKey(bundleKey)?.bundle_slug;
-    return {
-      result: {
-        ok: false,
-        failure: {
-          code: 'bundle_pack_required',
-          message: packSlug === undefined
-            ? 'recipe.installBySlug: bundled recipes must be installed through their pack'
-            : `recipe.installBySlug: recipe ${JSON.stringify(args.slug)} must be installed through pack ${JSON.stringify(packSlug)}`,
-          ...(packSlug !== undefined ? { pack_slug: packSlug } : {}),
-        },
-      },
-    };
-  }
-
-  // D-320 ruling 19 — a recipe that names a newer Recued than this one. An update
-  // takes this path too, so the owner's installed copy is left as it is.
-  const floorRefusal = standaloneRecipeFloorRefusal(row.recipe);
-  if (floorRefusal !== null) {
-    return { result: { ok: false, failure: { code: 'version_mismatch', message: floorRefusal } } };
-  }
-
-  if (hasNonEmptyWebhookDeclarations(row.recipe)) {
-    return {
-      result: {
-        ok: false,
-        failure: {
-          code: 'validator_rejected',
-          message: `recipe.installBySlug: ${D201_WEBHOOK_RUNTIME_UNAVAILABLE}`,
-        },
-      },
-    };
-  }
-  const existingRecipe = deps.recipeStore.get(row.recipe_id);
-  if (existingRecipe !== null && hasNonEmptyWebhookDeclarations(existingRecipe)) {
-    return {
-      result: {
-        ok: false,
-        failure: {
-          code: 'validator_rejected',
-          message: `recipe.installBySlug: ${D201_WEBHOOK_RUNTIME_UNAVAILABLE}`,
-        },
-      },
-    };
-  }
+  const read = await recipeInstallBySlugRow(deps, args.slug, { install: true });
+  if (!read.ok) return { result: read };
+  const { row } = read;
 
   const now = deps.now?.() ?? Date.now();
   // Persist with the MARKETPLACE-authoritative `publisher_id` (vault scope is

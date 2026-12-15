@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { type BridgeCommand } from '@recued/contracts';
+import { type BridgeCommand, type BrowserScreenshotCrop } from '@recued/contracts';
 import { buildActionExecutor, type BridgeBrowserApi } from '../actions/executor.js';
 import { pageIdentity } from '../actions/page-tabs.js';
-import { chromePageCapture, measurePageArea, restorePageScroll, waitForPaint, waitForPictures,
+import { chromePageCapture, encodeScreenshot, measurePageArea, restorePageScroll, waitForPaint, waitForPictures,
   PAGE_CAPTURE_QUOTA_WAIT_MS, type PageArea, type PageCaptureChrome } from '../actions/page-capture.js';
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -12,13 +12,13 @@ type Mode = 'normal' | 'quota-unchanged' | 'different-front' | 'replaced-documen
 // Real executor, capture adapter, measurement, paint, image-wait and scroll
 // restoration functions. DOM, Chrome APIs, encoding and clock are controlled;
 // no real browser or image capture occurs.
-const runCapture = async (mode: Mode) => {
+const runCapture = async (mode: Mode, crop?: BrowserScreenshotCrop) => {
   vi.useFakeTimers(); vi.setSystemTime(0);
   const initialUrl = 'https://app.example.com/allowed/page';
   const state = {
     front: 3, document: 'DOC7', url: initialUrl, title: 'Target', owner: false,
     captures: [] as Array<{ tab: number; document: string }>,
-    encodings: [] as Array<{ area: PageArea; viewport: { width: number; height: number } }>,
+    encodings: [] as Array<{ area: PageArea; viewport: { width: number; height: number }; crop?: BrowserScreenshotCrop }>,
     restoreAttempts: 0, restored: 0, events: [] as string[],
   };
   const view = {
@@ -72,8 +72,8 @@ const runCapture = async (mode: Mode) => {
       },
     },
   }, execute);
-  const capture: PageCaptureChrome = { ...native, async encode(_image, area, viewport) {
-    state.encodings.push({ area: { ...area }, viewport: { ...viewport } });
+  const capture: PageCaptureChrome = { ...native, async encode(_image, area, viewport, _format, crop) {
+    state.encodings.push({ area: { ...area }, viewport: { ...viewport }, ...(crop ? { crop } : {}) });
     return { image: 'FIXTURE_JPEG', mime_type: 'image/jpeg', width: area.width, height: area.height };
   } };
   const api: BridgeBrowserApi = {
@@ -85,8 +85,9 @@ const runCapture = async (mode: Mode) => {
     command_id: 'capture', recipe_run_id: 'run', step_id: 'step',
     ingredient: { publisher_id: 'fixture', slug: 'fixture', version: '1', surface_kind: 'authoring',
       domain_allowlist: ['https://app.example.com/*'], domain_allowlist_signature: 'fixture' },
-    action: 'screenshot_page', target_domain_pattern: 'https://app.example.com/allowed/*', args: { page: '7:DOC7', screen: 2 },
-    expects_output_keys: ['page', 'url', 'title', 'image', 'mime_type', 'width', 'height', 'screen', 'screens'],
+    action: 'screenshot_page', target_domain_pattern: 'https://app.example.com/allowed/*',
+    args: { page: '7:DOC7', screen: 2, ...(crop ? { crop } : {}) },
+    expects_output_keys: ['page', 'url', 'title', 'image', 'mime_type', 'width', 'height', 'screen', 'screens', 'crop'],
     timeout_ms: 10_000, idempotency_key: 'capture',
   };
   const pending = buildActionExecutor(api).execute({ action: 'screenshot_page', command, cancel: { signalled: false } });
@@ -136,5 +137,29 @@ describe('screenshot quota retry eligibility', () => {
     expect(t.state.encodings).toEqual([{ area: { x: 0, y: 0, width: 600, height: 600 }, viewport: { width: 600, height: 600 } }]);
     expect(t.outcome).toEqual({ status: 'ok', outputs: { page: '7:DOC7', url: 'https://app.example.com/allowed/updated',
       title: 'Updated Target', image: 'FIXTURE_JPEG', mime_type: 'image/jpeg', width: 600, height: 600, screen: 2, screens: 4 } });
+  });
+
+  it('uses the confirmed fresh area when a cropped screenshot retries', async () => {
+    const crop = { x: 0.25, y: 0.5, width: 0.5, height: 0.25 };
+    const t = await runCapture('updated-measurement', crop);
+    expect(t.state.encodings).toEqual([
+      { area: { x: 0, y: 0, width: 600, height: 600 }, viewport: { width: 600, height: 600 }, crop },
+    ]);
+    expect(t.outcome).toMatchObject({ status: 'ok', outputs: { crop } });
+  });
+
+  it('rounds the crop edges within the captured element on a scaled display', async () => {
+    const bitmap = { width: 1600, height: 1200, close: vi.fn() };
+    const drawImage = vi.fn();
+    vi.stubGlobal('createImageBitmap', async () => bitmap);
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() { return { drawImage }; }
+      async convertToBlob() { return new Blob(['image'], { type: 'image/png' }); }
+    });
+    const crop = { x: 126 / 720, y: 174 / 420, width: 373 / 720, height: 94 / 420 };
+    const encoded = await encodeScreenshot('data:image/png;base64,QQ==', { x: 15, y: 20, width: 720, height: 420 },
+      { width: 800, height: 600 }, undefined, 'png', crop);
+    expect(drawImage).toHaveBeenCalledWith(bitmap, 282, 388, 746, 188, 0, 0, 746, 188);
+    expect(encoded).toMatchObject({ width: 746, height: 188, mime_type: 'image/png' });
   });
 });

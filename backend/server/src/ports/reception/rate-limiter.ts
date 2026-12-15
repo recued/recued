@@ -69,6 +69,8 @@ export interface ReceptionRateLimiter {
   consumePreVerify(input: {
     source_ip_hash: string | null;
     endpoint_kind: ReceptionEndpointKind;
+    /** Several file requests may share a single visitor link. */
+    fileTransfer?: 'checklist' | 'completion-files';
     now: number;
   }): ReceptionRateLimitDecision;
   /** Consume one token from the per-endpoint-daily-cap bucket. Called
@@ -92,6 +94,8 @@ export interface ReceptionRateLimiter {
    *  snapshot; tests pair this with a fresh `:memory:` db. */
   reset(): void;
 }
+
+const FILE_TRANSFER_RATE_LIMIT = { window_ms: 3_600_000, max_requests: 60 };
 
 export const createReceptionRateLimiter = (input: {
   db: Database.Database;
@@ -207,7 +211,7 @@ export const createReceptionRateLimiter = (input: {
   };
 
   return {
-    consumePreVerify({ source_ip_hash, endpoint_kind, now }) {
+    consumePreVerify({ source_ip_hash, endpoint_kind, fileTransfer, now }) {
       // Global bucket first — broader gate; deny here protects every
       // endpoint kind in one go.
       const globalKey = buildBucketKey({
@@ -228,9 +232,9 @@ export const createReceptionRateLimiter = (input: {
         source_ip_hash,
         endpoint_kind,
       });
-      const perKind = config.per_endpoint_kind[endpoint_kind];
+      const perKind = fileTransfer ? FILE_TRANSFER_RATE_LIMIT : config.per_endpoint_kind[endpoint_kind];
       return tickBucket({
-        bucket_key: perKindKey,
+        bucket_key: fileTransfer ? `${perKindKey}:${fileTransfer}` : perKindKey,
         bucket_kind: 'per_ip_per_endpoint',
         window_ms: perKind.window_ms,
         max_requests: perKind.max_requests,

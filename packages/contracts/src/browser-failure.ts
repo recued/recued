@@ -1,12 +1,15 @@
 import type { BrowserCollectViolation } from './browser-collect.js';
+import { BRIDGE_TABLE_NAVIGATION_LIMITS, isBridgeTableNavigationLinks, type BridgeTableNavigationLink } from './bridge.js';
 import { BROWSER_COLLECT_MAX_VIOLATIONS } from './browser-collect.js';
 import { isBrowserControlEvidence, type BrowserControlEvidence } from './browser-controls.js';
-import { isBrowserDataFailure, type BrowserDataFailure } from './browser-data-failure.js';
-import { isBrowserDataSchemaStep, type BrowserDataSchemaStep } from './browser-data.js';
+import { isBrowserComparisonIssues, isBrowserDataFailure, type BrowserComparisonIssue, type BrowserDataFailure } from './browser-data-failure.js';
+import { BROWSER_DATA_REF, isBrowserDataSchemaStep, type BrowserDataSchemaStep } from './browser-data.js';
+import { browserItemReferences } from './browser-item-path.js';
 import { isBrowserExtractionTargets, type BrowserExtractionTargets } from './browser-extraction.js';
 import { BROWSER_COMPLETED_DATA_CHARS, isBrowserCompletedData, type BrowserCompletedData } from './browser-retained-data.js';
 import { isBrowserPostActionState, isBrowserConditionFailure, isBrowserReadinessFailure, isBrowserFailureObservation, type BrowserReadinessFailure, type BrowserConditionFailure, type BrowserFailureObservation, type BrowserPostActionState } from './browser-post-action.js';
 import { isBrowserFieldEvidence, type BrowserFieldEvidence } from './browser-field-evidence.js';
+import { isBrowserJsonColumnOrder, isBrowserJsonRowKey } from './browser-interactions.js';
 import { BROWSER_COMPLETED_FILES_CHARS, isBrowserCompletedFile, type BrowserCompletedFile } from './browser-file-receipts.js';
 export { isBrowserFieldEvidence } from './browser-field-evidence.js';
 export type { BrowserEvidenceValue, BrowserEvidenceItem, BrowserFieldEvidence } from './browser-field-evidence.js';
@@ -46,6 +49,84 @@ export interface BrowserBatchProgress {
   /** Legacy advice, accepted for stored receipts and omitted from agent projections. */
   recovery?: 'inspect_before_repeating_actions';
 }
+/** The sole text field in an accessible retained object rejected by a fill. */
+export interface BrowserPreparedTextRecovery {
+  failed_step: number;
+  source: string;
+  expression: string;
+}
+export type BrowserJsonRowConcatenation =
+  | { first?: 'array' | 'input'; flatten?: true }
+  | { parts: Array<string | { path: string; columns: string[] }> };
+export type BrowserJsonRowsRecoveryGroup =
+  | { key?: string; columns: string[]; omitted_columns?: string[] }
+  | { key: string; columns: string[]; preserve: true }
+  | { key: string; columns: string[]; positional_source: string }
+  | { key: string; columns: string[]; retained_rows: string[] }
+  | { key: string; columns: string[]; concatenate: BrowserJsonRowConcatenation };
+
+/** Paths in the exact JSON text prepared for an observed form. A projection
+ * lists the original keys in the form's column order. Positional groups
+ * preserve or join cell arrays that were checked against the form, or
+ * project cells using the exact retained column positions. */
+export interface BrowserJsonRowsRecovery {
+  page: string;
+  ref: string;
+  fill_step: number;
+  source: string;
+  source_kind?: 'object';
+  groups: BrowserJsonRowsRecoveryGroup[];
+  ordered_data_ref?: string;
+  /** Fingerprint of an acknowledged literal, for checked recipe lowering. */
+  literal_sha256?: string;
+  comparison_issues?: BrowserComparisonIssue[];
+  stage?: 'before_fill' | 'after_schema_rejection';
+}
+const JSON_ROW_PROBLEMS = ['not_array', 'object_rows', 'row_not_array', 'wrong_width', 'non_text_cell'] as const;
+export interface BrowserJsonRowIssue {
+  key: string;
+  expected_cells: number;
+  problem: (typeof JSON_ROW_PROBLEMS)[number];
+  rows?: Array<{ row: number; cells: number }>;
+  missing_columns?: string[];
+  missing_concat_inputs?: number;
+}
+export interface BrowserJsonNestedRowGroup {
+  key: string;
+  columns: string[];
+  row_count: number;
+}
+export interface BrowserJsonNamedGroupMismatch {
+  required: string[];
+  missing: string[];
+  extra_group_count: number;
+  non_object?: true;
+}
+export interface BrowserJsonDecisionCoverage {
+  group: string;
+  key_columns: string[];
+  expected_keys: number;
+  missing_keys: string[][];
+  unexpected_key_count?: number;
+  repeated_key_count?: number;
+  source_counts?: Array<{ url: string; expected: number; actual: number }>;
+  source_replacement?: string;
+  verified_replacement?: { group: string; expected: number };
+  reason_replacement?: number;
+}
+/** The form's observed named row shape differs from retained text and the fill did not run. */
+export interface BrowserJsonRowMismatch {
+  page: string;
+  ref: string;
+  fill_step: number;
+  source: string;
+  source_kind?: 'object';
+  groups: BrowserJsonRowIssue[];
+  named_groups?: BrowserJsonNamedGroupMismatch;
+  coverage?: BrowserJsonDecisionCoverage;
+  nested_groups?: BrowserJsonNestedRowGroup[];
+  retained_groups?: Array<{ key: string; data_ref: string; columns?: string[] }>;
+}
 export interface BrowserFailureDetails {
   executed?: false;
   violations?: readonly BrowserCollectViolation[];
@@ -70,6 +151,13 @@ export interface BrowserFailureDetails {
   click_obstruction?: BrowserClickObstruction;
   data_failure?: BrowserDataFailure;
   data_schema_step?: BrowserDataSchemaStep;
+  linked_read_recovery?: {
+    failed_step: number; source: string; requested_field: string; link_field: string; rows: number;
+    table_navigation?: { url: string; links: BridgeTableNavigationLink[] };
+  };
+  prepared_text_recovery?: BrowserPreparedTextRecovery;
+  json_rows_recovery?: BrowserJsonRowsRecovery;
+  json_row_mismatch?: BrowserJsonRowMismatch;
 }
 export interface BrowserDocumentBindingMismatch {
   kind: 'document_binding_mismatch';
@@ -139,8 +227,173 @@ const count = (value: unknown): value is number => typeof value === 'number' && 
 const optional = (value: unknown, check: (value: unknown) => boolean) => value === undefined || check(value);
 const oneOf = <T extends string>(value: unknown, allowed: readonly T[]): value is T => typeof value === 'string' && allowed.some(item => item === value);
 const strings = (value: unknown, max: number, allowed: readonly string[]) => Array.isArray(value) && value.length <= max && value.every(item => oneOf(item, allowed));
+export const isBrowserJsonRowsRecovery = (value: unknown): value is BrowserJsonRowsRecovery => {
+  if (!record(value) || !keys(value, ['page', 'ref', 'fill_step', 'source', 'source_kind', 'groups', 'ordered_data_ref', 'literal_sha256', 'comparison_issues', 'stage'])
+    || !text(value.page, 512) || value.page.length === 0 || /^https?:/i.test(value.page)
+    || typeof value.ref !== 'string' || !/^e[1-9]\d{0,8}$/.test(value.ref)
+    || !count(value.fill_step) || value.fill_step < 1 || value.fill_step > 20
+    || typeof value.source !== 'string' || !BROWSER_DATA_REF.test(value.source)
+    || !optional(value.source_kind, kind => kind === 'object')
+    || !optional(value.ordered_data_ref, ref => typeof ref === 'string' && ref !== value.source && BROWSER_DATA_REF.test(ref))
+    || !optional(value.literal_sha256, digest => value.stage === 'after_schema_rejection' && value.ordered_data_ref !== undefined
+      && typeof digest === 'string' && /^[a-f0-9]{64}$/u.test(digest))
+    || !optional(value.comparison_issues, issues => value.stage === 'after_schema_rejection' && value.ordered_data_ref !== undefined
+      && isBrowserComparisonIssues(issues))
+    || !optional(value.stage, stage => stage === 'before_fill' ? value.ordered_data_ref === undefined
+      : stage === 'after_schema_rejection' && value.source_kind === undefined)
+    || !Array.isArray(value.groups) || value.groups.length === 0 || value.groups.length > 4) return false;
+  const groups = value.groups;
+  const retained = groups.flatMap(group => record(group) && Array.isArray(group.retained_rows) ? group.retained_rows : []);
+  const serializers = value.fill_step - 1 - retained.length;
+  if (retained.length && (value.source_kind !== undefined || value.stage !== 'before_fill'
+    || serializers !== 1 && serializers !== groups.length || new Set(retained).size !== retained.length
+    || groups.some(group => !record(group) || group.retained_rows === undefined))) return false;
+  return groups.every(group => {
+    if (!record(group) || !keys(group, ['key', 'columns', 'omitted_columns', 'preserve', 'concatenate', 'positional_source', 'retained_rows'])
+      || (group.key === undefined ? groups.length !== 1 : !isBrowserJsonRowKey(group.key))) return false;
+    if (value.stage === 'after_schema_rejection' && (group.key === undefined || group.omitted_columns !== undefined
+      || group.concatenate !== undefined || group.positional_source !== undefined)) return false;
+    const columns = group.columns;
+    const ordered = isBrowserJsonColumnOrder(columns);
+    if (group.retained_rows !== undefined) return value.stage === 'before_fill' && group.key !== undefined
+      && keys(group, ['key', 'columns', 'retained_rows']) && ordered && Array.isArray(group.retained_rows)
+      && group.retained_rows.length >= (serializers === 1 ? 2 : 1)
+      && group.retained_rows.every(ref => typeof ref === 'string' && ref !== value.source && BROWSER_DATA_REF.test(ref));
+    if (group.positional_source !== undefined) return value.stage === 'before_fill'
+      && group.key !== undefined && ordered && typeof group.positional_source === 'string'
+      && group.positional_source !== value.source && BROWSER_DATA_REF.test(group.positional_source)
+      && group.omitted_columns === undefined && group.preserve === undefined && group.concatenate === undefined;
+    if (group.preserve !== undefined || group.concatenate !== undefined) {
+      if (group.key === undefined || !ordered || group.omitted_columns !== undefined) return false;
+      if (group.preserve !== undefined) return group.preserve === true && group.concatenate === undefined;
+      const concat = group.concatenate;
+      if (!record(concat)) return false;
+      if (concat.parts !== undefined) {
+        if (!keys(concat, ['parts']) || !Array.isArray(concat.parts) || concat.parts.length === 0) return false;
+        const paths = concat.parts.map(part => {
+          if (typeof part === 'string') return part;
+          if (record(part) && keys(part, ['path', 'columns']) && isBrowserJsonColumnOrder(part.columns)
+            && part.columns.length === columns.length) return part.path;
+        });
+        return new Set(paths).size === paths.length && paths.every(part =>
+          typeof part === 'string' && /^(?:\.(?:array|input|other))+(?:\[(?:0|[1-9]\d*)\])?$/u.test(part));
+      }
+      return keys(concat, ['first', 'flatten'])
+        && optional(concat.first, first => first === 'array' || first === 'input')
+        && optional(concat.flatten, flatten => flatten === true);
+    }
+    const omitted = group.omitted_columns;
+    if (omitted !== undefined) return group.key !== undefined && ordered && Array.isArray(omitted)
+      && omitted.length > 0 && omitted.length <= 12 && new Set(omitted).size === omitted.length
+      && omitted.every(column => isBrowserJsonRowKey(column) && !columns.includes(column));
+    return ordered || Array.isArray(columns) && columns.length === 0;
+  })
+    && groups.some(group => group.preserve !== true && group.columns.length > 0)
+    && new Set(groups.map(group => group.key)).size === groups.length
+    && JSON.stringify(value).length <= 1_800;
+};
+export const isBrowserJsonRowIssues = (value: unknown): value is BrowserJsonRowIssue[] => Array.isArray(value)
+  && value.length > 0 && value.length <= 4
+  && value.every(group => record(group) && keys(group, ['key', 'expected_cells', 'problem', 'rows', 'missing_columns', 'missing_concat_inputs'])
+    && isBrowserJsonRowKey(group.key) && count(group.expected_cells) && group.expected_cells >= 2 && group.expected_cells <= 12
+    && oneOf(group.problem, JSON_ROW_PROBLEMS)
+    && (group.missing_concat_inputs === undefined || group.problem === 'not_array' && count(group.missing_concat_inputs)
+      && group.missing_concat_inputs > 0 && group.missing_concat_inputs <= 18)
+    && (group.missing_columns === undefined || group.problem === 'wrong_width' && Array.isArray(group.missing_columns)
+      && group.missing_columns.length > 0 && group.missing_columns.length <= group.expected_cells
+      && new Set(group.missing_columns).size === group.missing_columns.length && group.missing_columns.every(isBrowserJsonRowKey))
+    && (group.rows === undefined || group.problem === 'wrong_width' && Array.isArray(group.rows)
+      && group.rows.length > 0 && group.rows.length <= 4
+      && group.rows.every((row, index, rows) => record(row) && keys(row, ['row', 'cells'])
+        && count(row.row) && row.row >= 1 && (index === 0 || row.row > rows[index - 1].row)
+        && count(row.cells) && row.cells !== group.expected_cells)))
+  && new Set(value.map(group => group.key)).size === value.length;
+export const isBrowserJsonNamedGroupMismatch = (value: unknown): value is BrowserJsonNamedGroupMismatch => {
+  if (!record(value) || !keys(value, ['required', 'missing', 'extra_group_count', 'non_object'])
+    || !Array.isArray(value.required) || !Array.isArray(value.missing) || value.required.length < 1 || value.required.length > 4
+    || new Set(value.required).size !== value.required.length || !value.required.every(isBrowserJsonRowKey)
+    || new Set(value.missing).size !== value.missing.length || value.missing.some(group => !(value.required as unknown[]).includes(group))
+    || !count(value.extra_group_count) || value.extra_group_count > 9_999) return false;
+  return value.non_object === true ? value.missing.length === value.required.length && value.extra_group_count === 0
+    : value.non_object === undefined && (value.missing.length > 0 || value.extra_group_count > 0);
+};
+const jsonDecisionCoverage = (value: unknown): value is BrowserJsonDecisionCoverage => record(value)
+  && keys(value, ['group', 'key_columns', 'expected_keys', 'missing_keys', 'unexpected_key_count', 'repeated_key_count',
+    'source_counts', 'source_replacement', 'verified_replacement', 'reason_replacement'])
+  && isBrowserJsonRowKey(value.group) && isBrowserJsonColumnOrder(value.key_columns) && value.key_columns.length <= 4
+  && count(value.expected_keys) && value.expected_keys > 0 && value.expected_keys <= 64
+  && Array.isArray(value.missing_keys) && value.missing_keys.length <= 6 && value.missing_keys.length <= value.expected_keys
+  && value.missing_keys.every(key => Array.isArray(key) && key.length === (value.key_columns as string[]).length
+    && key.every(cell => text(cell, 160) && cell.trim().length > 0))
+  && [value.unexpected_key_count, value.repeated_key_count].every(total => total === undefined || count(total) && total > 0 && total <= 1_000)
+  && (value.source_counts === undefined || Array.isArray(value.source_counts) && value.source_counts.length > 0
+    && value.source_counts.length <= 6 && value.source_counts.every(entry => record(entry) && keys(entry, ['url', 'expected', 'actual'])
+      && text(entry.url, 240) && /^https?:\/\/[^\s<>]+$/u.test(entry.url) && count(entry.expected) && count(entry.actual)
+      && entry.expected > 0 && entry.expected <= 16 && entry.actual <= 1_000 && entry.expected !== entry.actual))
+  && (value.source_replacement === undefined || isBrowserJsonRowKey(value.source_replacement) && value.source_replacement !== value.group
+    && value.source_counts !== undefined && value.missing_keys.length === 0
+    && value.unexpected_key_count === undefined && value.repeated_key_count === undefined)
+  && (value.verified_replacement === undefined || record(value.verified_replacement) && keys(value.verified_replacement, ['group', 'expected'])
+    && isBrowserJsonRowKey(value.verified_replacement.group) && value.verified_replacement.group !== value.group
+    && count(value.verified_replacement.expected) && value.verified_replacement.expected <= value.expected_keys
+    && value.missing_keys.length === 0 && value.unexpected_key_count === undefined && value.repeated_key_count === undefined
+    && value.source_counts === undefined && value.source_replacement === undefined)
+  && (value.reason_replacement === undefined || count(value.reason_replacement) && value.reason_replacement > 0
+    && value.reason_replacement <= value.expected_keys && value.missing_keys.length === 0
+    && value.unexpected_key_count === undefined && value.repeated_key_count === undefined
+    && value.source_counts === undefined)
+  && (value.missing_keys.length > 0 || value.unexpected_key_count !== undefined
+    || value.repeated_key_count !== undefined || value.source_counts !== undefined || value.verified_replacement !== undefined
+    || value.reason_replacement !== undefined);
+const retainedJsonGroups = (parts: unknown, source: string, named: BrowserJsonNamedGroupMismatch): boolean =>
+  Array.isArray(parts) && !named.non_object && named.extra_group_count === 0 && named.missing.length > 0
+  && parts.length === named.required.length
+  && parts.every((part, index) => record(part) && keys(part, ['key', 'data_ref', 'columns'])
+    && part.key === named.required[index] && typeof part.data_ref === 'string' && BROWSER_DATA_REF.test(part.data_ref)
+    && optional(part.columns, isBrowserJsonColumnOrder))
+  && new Set(parts.map(part => part.data_ref)).size === parts.length && parts.some(part => part.data_ref === source);
+
+export const isBrowserJsonRowMismatch = (value: unknown): value is BrowserJsonRowMismatch => record(value)
+  && keys(value, ['page', 'ref', 'fill_step', 'source', 'source_kind', 'groups', 'named_groups', 'coverage', 'nested_groups', 'retained_groups'])
+  && text(value.page, 512) && value.page.length > 0 && !/^https?:/i.test(value.page)
+  && typeof value.ref === 'string' && /^e[1-9]\d{0,8}$/.test(value.ref)
+  && count(value.fill_step) && value.fill_step >= 1 && value.fill_step <= 20
+  && typeof value.source === 'string' && BROWSER_DATA_REF.test(value.source)
+  && optional(value.source_kind, kind => kind === 'object')
+  && (value.named_groups === undefined || isBrowserJsonNamedGroupMismatch(value.named_groups))
+  && (value.coverage === undefined || jsonDecisionCoverage(value.coverage))
+  && (value.retained_groups === undefined || value.source_kind === undefined && value.coverage === undefined
+    && value.nested_groups === undefined && isBrowserJsonNamedGroupMismatch(value.named_groups)
+    && retainedJsonGroups(value.retained_groups, value.source, value.named_groups))
+  && (value.nested_groups === undefined || Array.isArray(value.nested_groups) && value.nested_groups.length > 0
+    && isBrowserJsonRowIssues(value.groups) && value.nested_groups.length <= value.groups.length
+    && new Set(value.nested_groups.map(group => record(group) ? group.key : undefined)).size === value.nested_groups.length
+    && value.nested_groups.every(group => record(group) && keys(group, ['key', 'columns', 'row_count'])
+      && isBrowserJsonRowKey(group.key) && isBrowserJsonColumnOrder(group.columns) && count(group.row_count) && group.row_count > 0
+      && (value.groups as BrowserJsonRowIssue[]).some(issue => issue.key === group.key
+        && issue.expected_cells === (group.columns as string[]).length)))
+  && (isBrowserJsonRowIssues(value.groups) || (value.named_groups !== undefined || value.coverage !== undefined)
+    && Array.isArray(value.groups) && value.groups.length === 0);
+export const isBrowserPreparedTextRecovery = (value: unknown): value is BrowserPreparedTextRecovery => {
+  if (!record(value) || !keys(value, ['failed_step', 'source', 'expression'])
+    || !count(value.failed_step) || value.failed_step < 1 || value.failed_step > 20
+    || typeof value.source !== 'string' || !BROWSER_DATA_REF.test(value.source) || !text(value.expression, 512)) return false;
+  const [reference, other] = browserItemReferences(value.expression) ?? [];
+  return reference !== undefined && other === undefined && reference.start === 0
+    && reference.end === value.expression.length && reference.path.length > 0;
+};
 const flag = (value: unknown) => value === true;
 const bool = (value: unknown) => typeof value === 'boolean';
+const linkedReadRecovery = (value: unknown): value is NonNullable<BrowserFailureDetails['linked_read_recovery']> =>
+  record(value) && keys(value, ['failed_step', 'source', 'requested_field', 'link_field', 'rows', 'table_navigation'])
+  && count(value.failed_step) && value.failed_step >= 1 && value.failed_step <= 20
+  && typeof value.source === 'string' && BROWSER_DATA_REF.test(value.source)
+  && text(value.requested_field, 160) && value.requested_field.length > 0
+  && text(value.link_field, 160) && value.link_field.length > 0 && value.requested_field !== value.link_field
+  && count(value.rows) && value.rows >= 1 && value.rows <= 20
+  && optional(value.table_navigation, nav => record(nav) && keys(nav, ['url', 'links'])
+    && text(nav.url, BRIDGE_TABLE_NAVIGATION_LIMITS.url_chars) && /^https?:\/\//iu.test(nav.url)
+    && isBridgeTableNavigationLinks(nav.links));
 export const isBrowserDocumentBindingMismatch = (v: unknown): v is BrowserDocumentBindingMismatch => record(v)
   && keys(v, ['kind', 'source', 'executed', 'requested_page', 'page', 'url', 'refs_scope', 'ref_step'])
   && v.kind === 'document_binding_mismatch' && v.source === 'host_navigation_lineage' && v.executed === false
@@ -268,7 +521,7 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
   const value = error.browser_failure;
   if (!record(value) || !keys(value, ['slug', 'details']) || !oneOf(value.slug, ['dom-act', 'dom-write', 'dom-click', 'dom-wait', 'dom-scroll'])) return undefined;
   const details = value.details;
-  if (!record(details) || !keys(details, ['executed', 'violations', 'violations_truncated', 'page_observation', 'batch_progress', 'post_action', 'check_failure', 'ready_failure', 'failure_observation', 'binding_mismatch', 'navigation_boundary', 'completed_reads', 'completed_reads_truncated', 'completed_data', 'completed_data_truncated', 'completed_files', 'completed_files_truncated', 'control_correction', 'control_blocked', 'control_lookup', 'click_obstruction', 'data_failure', 'data_schema_step'])
+  if (!record(details) || !keys(details, ['executed', 'violations', 'violations_truncated', 'page_observation', 'batch_progress', 'post_action', 'check_failure', 'ready_failure', 'failure_observation', 'binding_mismatch', 'navigation_boundary', 'completed_reads', 'completed_reads_truncated', 'completed_data', 'completed_data_truncated', 'completed_files', 'completed_files_truncated', 'control_correction', 'control_blocked', 'control_lookup', 'click_obstruction', 'data_failure', 'data_schema_step', 'linked_read_recovery', 'prepared_text_recovery', 'json_rows_recovery', 'json_row_mismatch'])
     || !optional(details.executed, value => value === false)
     || !optional(details.violations_truncated, flag) || !optional(details.violations, violations)
     || !optional(details.page_observation, isBrowserPageObservation) || !optional(details.batch_progress, progress)
@@ -278,20 +531,27 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
     || !optional(details.completed_reads_truncated, flag) || !optional(details.completed_data_truncated, flag) || !optional(details.control_correction, isBrowserControlCorrection)
     || !optional(details.control_blocked, isBrowserControlBlocked)
     || !optional(details.control_lookup, isBrowserControlLookup) || !optional(details.click_obstruction, isBrowserClickObstruction)
-    || !optional(details.data_failure, isBrowserDataFailure) || !optional(details.data_schema_step, isBrowserDataSchemaStep)) return undefined;
+    || !optional(details.data_failure, isBrowserDataFailure) || !optional(details.data_schema_step, isBrowserDataSchemaStep)
+    || !optional(details.prepared_text_recovery, isBrowserPreparedTextRecovery)
+    || !optional(details.json_rows_recovery, isBrowserJsonRowsRecovery)
+    || !optional(details.json_row_mismatch, isBrowserJsonRowMismatch)) return undefined;
   if (details.check_failure !== undefined && (!isBrowserConditionFailure(details.check_failure) || value.slug !== 'dom-act'
     || error.code !== 'DOM_CHECK_FAILED' || !progress(details.batch_progress) || details.check_failure.step !== details.batch_progress.failed_step)) return undefined;
   if (details.ready_failure !== undefined && (!isBrowserReadinessFailure(details.ready_failure) || value.slug !== 'dom-act'
     || error.code !== 'DOM_CHECK_FAILED' || !progress(details.batch_progress) || details.ready_failure.step !== details.batch_progress.failed_step
     || details.check_failure !== undefined || details.binding_mismatch !== undefined || details.navigation_boundary !== undefined)) return undefined;
-  // A selector miss after a completed step can carry a diagnostic view if
-  // every earlier effect has a receipt and the page is still identified.
+  const failureObservation = isBrowserFailureObservation(details.failure_observation) ? details.failure_observation : undefined;
+  const lookupView = failureObservation?.view;
+  // Address-bound lookups can fail in their first step. A settled whole-page
+  // diagnostic can report that reached document even with no completed step.
   const selectorMiss = error.code === 'DOM_SELECTOR_NOT_FOUND' && progress(details.batch_progress)
-    && details.batch_progress.completed_steps.length > 0
+    && (details.batch_progress.completed_steps.length > 0 || details.batch_progress.page_state === 'ready'
+      && lookupView?.url !== undefined && lookupView.read_state.scope.kind === 'page'
+      && lookupView.read_state.loading === false && lookupView.read_state.settled === true)
     && details.batch_progress.effects.every(effect => effect.attempted === effect.acknowledged);
-  if (details.failure_observation !== undefined && (!isBrowserFailureObservation(details.failure_observation) || value.slug !== 'dom-act'
-    || !progress(details.batch_progress) || details.failure_observation.step !== details.batch_progress.failed_step
-    || details.batch_progress.current_page !== details.failure_observation.current_page
+  if (details.failure_observation !== undefined && (!failureObservation || value.slug !== 'dom-act'
+    || !progress(details.batch_progress) || failureObservation.step !== details.batch_progress.failed_step
+    || details.batch_progress.current_page !== failureObservation.current_page
     || !isBrowserConditionFailure(details.check_failure) && !isBrowserReadinessFailure(details.ready_failure) && !isBrowserDocumentBindingMismatch(details.binding_mismatch)
       && !selectorMiss
     || details.post_action !== undefined)) return undefined;
@@ -310,13 +570,49 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
     || details.check_failure !== undefined)) return undefined;
   if (details.data_schema_step !== undefined && (details.executed !== false || value.slug !== 'dom-act' || error.code !== 'DOM_SELECTOR_MISSING')) return undefined;
   if (details.data_failure !== undefined && (value.slug !== 'dom-act' || error.code !== 'DOM_CHECK_FAILED')) return undefined;
+  const linkedRead = details.linked_read_recovery;
+  if (linkedRead !== undefined && (!linkedReadRecovery(linkedRead) || value.slug !== 'dom-act' || error.code !== 'DOM_CHECK_FAILED'
+    || progress(details.batch_progress) && (details.batch_progress.failed_step !== linkedRead.failed_step
+      || details.batch_progress.effects.some(effect => effect.step === linkedRead.failed_step)))) return undefined;
+  const preparedText = details.prepared_text_recovery;
+  if (isBrowserPreparedTextRecovery(preparedText) && (value.slug !== 'dom-act' || error.code !== 'DOM_CHECK_FAILED'
+    || progress(details.batch_progress) && (details.batch_progress.failed_step !== preparedText.failed_step
+      || details.batch_progress.effects.some(effect => effect.step === preparedText.failed_step && effect.attempted > 0)))) return undefined;
   if (details.post_action !== undefined && (!isBrowserPostActionState(details.post_action) || !progress(details.batch_progress) || value.slug !== 'dom-act'
     || details.post_action.after_step > details.batch_progress.failed_step)) return undefined;
+  const rows = details.json_rows_recovery;
+  if (isBrowserJsonRowsRecovery(rows)) {
+    if (value.slug !== 'dom-act') return undefined;
+    if (rows.stage === 'before_fill') {
+      const batch = details.batch_progress;
+      if (error.code !== 'DOM_CHECK_FAILED' || !progress(batch) || batch.failed_step !== rows.fill_step
+        || batch.current_page !== rows.page || details.post_action !== undefined
+        || batch.effects.some(effect => effect.step >= rows.fill_step)) return undefined;
+    } else if (!isBrowserPostActionState(details.post_action)
+      || (rows.stage === 'after_schema_rejection'
+        ? error.code !== 'DOM_CHECK_FAILED' || !progress(details.batch_progress)
+          || details.batch_progress.failed_step !== details.post_action.after_step
+        : error.code !== 'DOM_CHECK_FAILED' && error.code !== 'INGREDIENT_ADAPTER_ALL_FAILED')) return undefined;
+  }
+  const mismatch = details.json_row_mismatch;
+  if (isBrowserJsonRowMismatch(mismatch)) {
+    const batch = details.batch_progress;
+    if (value.slug !== 'dom-act' || error.code !== 'DOM_CHECK_FAILED' || !progress(batch)
+      || batch.failed_step !== mismatch.fill_step || batch.current_page !== mismatch.page
+      || details.post_action !== undefined || rows !== undefined
+      || batch.effects.some(effect => effect.step >= mismatch.fill_step)) return undefined;
+  }
   if (isBrowserPostActionState(details.post_action) && progress(details.batch_progress)) {
     const post = details.post_action;
     const effect = details.batch_progress.effects.find(effect => effect.step === post.after_step);
     if (!effect || post.action_status === 'acknowledged' && effect.attempted !== effect.acknowledged
       || post.action_status !== 'acknowledged' && effect.attempted === effect.acknowledged) return undefined;
+    if (post.reason === 'document_unavailable'
+      && (error.code !== 'DOM_SELECTOR_NOT_FOUND' || post.after_step !== details.batch_progress.failed_step)) return undefined;
+    if (isBrowserJsonRowsRecovery(rows) && (post.action_status !== 'acknowledged' || post.view_status !== 'fresh'
+      || post.transition !== 'same_document' || post.current_page !== rows.page || rows.fill_step >= post.after_step
+      || !details.batch_progress.completed_steps.includes(rows.fill_step)
+      || !details.batch_progress.effects.some(fill => fill.step === rows.fill_step && fill.attempted > 0 && fill.attempted === fill.acknowledged))) return undefined;
   }
   if (record(details.batch_progress) && details.batch_progress.next_step !== undefined
     && ['ACTION_DELIVERY_UNCERTAIN', 'DOM_PAGE_NOT_MATCHING'].includes(String(error.code))) return undefined;
@@ -330,6 +626,12 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
   if (details.completed_data !== undefined) {
     if (!progress(details.batch_progress) || !dataReceipts(details.completed_data, details.batch_progress.completed_steps)) return undefined;
   } else if (details.completed_data_truncated !== undefined) return undefined;
+  const repair = isBrowserDataFailure(details.data_failure) ? details.data_failure.source_repair : undefined;
+  if (repair?.capture_step !== undefined && (details.completed_data_truncated === true || !Array.isArray(details.completed_data)
+    || !details.completed_data.some(capture => isBrowserCompletedData(capture) && capture.from === 'table'
+      && capture.step === repair.capture_step && capture.data_ref === repair.step.source
+      && capture.kind === 'array' && capture.source_complete && capture.fields_complete
+      && repair.missing_fields.every(field => capture.fields.some(column => column.field === field))))) return undefined;
   if (details.completed_files !== undefined) {
     const files = details.completed_files, batch = details.batch_progress;
     if (!progress(batch) || !Array.isArray(files) || files.length > 8
@@ -344,7 +646,8 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
     || details.violations_truncated !== undefined && details.violations === undefined
     || details.batch_progress !== undefined && (value.slug !== 'dom-act' || details.executed !== undefined)
     || details.executed === undefined && details.page_observation === undefined && details.batch_progress === undefined && details.control_correction === undefined
-      && details.control_lookup === undefined && details.click_obstruction === undefined && details.data_failure === undefined) return undefined;
+      && details.control_lookup === undefined && details.click_obstruction === undefined && details.data_failure === undefined && linkedRead === undefined
+      && preparedText === undefined) return undefined;
   if (JSON.stringify(details).length > BROWSER_FAILURE_DETAILS_CHARS) return undefined;
   return { slug: value.slug, details: {
     ...(details.executed === false ? { executed: false as const } : {}),
@@ -370,5 +673,9 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
     ...(isBrowserClickObstruction(details.click_obstruction) ? { click_obstruction: details.click_obstruction } : {}),
     ...(isBrowserDataFailure(details.data_failure) ? { data_failure: details.data_failure } : {}),
     ...(isBrowserDataSchemaStep(details.data_schema_step) ? { data_schema_step: details.data_schema_step } : {}),
+    ...(linkedReadRecovery(linkedRead) ? { linked_read_recovery: linkedRead } : {}),
+    ...(isBrowserPreparedTextRecovery(preparedText) ? { prepared_text_recovery: preparedText } : {}),
+    ...(isBrowserJsonRowsRecovery(details.json_rows_recovery) ? { json_rows_recovery: details.json_rows_recovery } : {}),
+    ...(isBrowserJsonRowMismatch(mismatch) ? { json_row_mismatch: mismatch } : {}),
   } };
 };

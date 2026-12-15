@@ -1,5 +1,6 @@
 import type { ConditionOp, Condition } from '@recued/contracts';
 import { CANONICAL_SYSTEM_FIELDS, formatHint, interpolationText } from '@recued/contracts';
+import { canonicalJSONStringifyStrict } from '@recued/crypto/canonical-json';
 import type { TransformFn, SortField, ReduceOp } from './types.js';
 import { getField, evaluateOp } from './evaluate.js';
 import { evaluateMathExpression } from './numeric.js';
@@ -517,6 +518,32 @@ export function applyReduce(arr: unknown[], field: string, op: ReduceOp, initial
 export const unique: TransformFn = (p) => {
   const arr = p.array as unknown[];
   if (!Array.isArray(arr)) return [];
+  if (p.keys !== undefined) {
+    const keys = p.keys;
+    if (p.field !== undefined || !Array.isArray(keys) || keys.length < 1 || keys.length > 32
+      || !keys.every(key => typeof key === 'string' && key.length > 0 && key.length <= 160 && !DANGEROUS_KEYS.has(key))
+      || new Set(keys).size !== keys.length) {
+      throw new Error('unique keys need 1-32 distinct record field names and cannot be combined with field');
+    }
+    // Across distinct captures, equal keys may identify a changed record.
+    // Keep the first equal row and surface conflicting payloads.
+    const seen = new Map<string, string>();
+    return arr.filter(row => {
+      if (row === null || typeof row !== 'object' || Array.isArray(row) || !keys.every(key => Object.hasOwn(row, key))) {
+        throw new Error('unique keys must be present on each record');
+      }
+      const values = row as Record<string, unknown>;
+      const key = canonicalJSONStringifyStrict(keys.map(name => values[name]));
+      const serialized = canonicalJSONStringifyStrict(row);
+      const previous = seen.get(key);
+      if (previous !== undefined) {
+        if (previous !== serialized) throw new Error('unique found conflicting records for the same keys');
+        return false;
+      }
+      seen.set(key, serialized);
+      return true;
+    });
+  }
   if (!p.field) return [...new Set(arr)];
   const seen = new Set<unknown>();
   return arr.filter(item => {
@@ -536,7 +563,7 @@ export const flatten: TransformFn = (p) => {
 export const slice: TransformFn = (p) => {
   const arr = p.array as unknown[];
   if (!Array.isArray(arr)) return [];
-  return arr.slice(Number(p.start ?? 0), Number(p.end));
+  return arr.slice(Number(p.start ?? 0), p.end === undefined ? undefined : Number(p.end));
 };
 
 /** Split an array into fixed-size runs — the missing half of the D-226 records
@@ -579,6 +606,33 @@ export const chunk: TransformFn = (p) => {
   return out;
 };
 
+export const GROUP_BY_AGGREGATE_OPERATORS = [
+  'count', 'sum', 'avg', 'min', 'max', 'first', 'last', 'values', 'distinct', 'count_distinct',
+] as const;
+
+type GroupAggregate = { operator: typeof GROUP_BY_AGGREGATE_OPERATORS[number]; field?: string };
+
+const aggregateGroup = (rows: unknown[], { operator, field }: GroupAggregate): unknown => {
+  if (operator !== 'values' && operator !== 'distinct' && operator !== 'count_distinct') {
+    return applyReduce(rows, field ?? '', operator);
+  }
+  if (operator === 'values' && field === undefined) return rows;
+  if (typeof field !== 'string' || !field.trim()) throw new Error(`group_by.${operator} requires a field`);
+  const values = rows.map(row => {
+    const value = getField(row, field);
+    if (value === undefined) throw new Error(`group_by.${operator} field ${JSON.stringify(field)} is absent on an input row`);
+    return value;
+  });
+  if (operator === 'values') return values;
+  if (values.some(value => value !== null
+    && typeof value !== 'string' && typeof value !== 'boolean'
+    && (typeof value !== 'number' || !Number.isFinite(value)))) {
+    throw new Error(`group_by.${operator} requires scalar JSON values in ${JSON.stringify(field)}`);
+  }
+  const distinct = new Set(values);
+  return operator === 'count_distinct' ? distinct.size : [...distinct];
+};
+
 export const group_by: TransformFn = (p) => {
   const arr = p.array as unknown[];
   if (!Array.isArray(arr)) return {};
@@ -597,12 +651,12 @@ export const group_by: TransformFn = (p) => {
     (groups[key] ??= []).push(item);
   }
   if (!p.aggregate) return groups;
-  const agg = p.aggregate as Record<string, { operator: ReduceOp; field?: string }>;
+  const agg = p.aggregate as Record<string, GroupAggregate>;
   return Object.entries(groups).map(([key, items]) => {
     const row: Record<string, unknown> = {};
     setSafe(row, keyAs, key);
     for (const [name, spec] of Object.entries(agg)) {
-      setSafe(row, name, applyReduce(items, spec.field ?? '', spec.operator));
+      setSafe(row, name, aggregateGroup(items, spec));
     }
     return row;
   });
@@ -655,11 +709,9 @@ export const partition: TransformFn = (p) => {
  *  inside `map`. So the only alternatives were N per-row op reads, or storing a
  *  denormalised copy on the left-hand record.
  *
- *  ⚠ FIRST match wins, and the right-hand array is indexed in its given order,
- *  so the result is deterministic for duplicate keys rather than
- *  last-one-seen. Keys are compared as STRINGS: a numeric id on one side and its
- *  string form on the other still match, which is what mixed warehouse / provider
- *  ids need.
+ *  By default, the first right-hand row for a key wins. Keys are compared as
+ *  strings to support mixed warehouse and provider IDs. Match "unique" uses
+ *  typed scalar keys and requires one right-hand row per key.
  *
  *  ⚠ An unmatched item gets each declared field as `null`, never a missing key —
  *  a renderer that reads `row.description` must not see `undefined` for "no
@@ -670,24 +722,50 @@ export const enrich_by: TransformFn = (p) => {
   const right = Array.isArray(p.with) ? (p.with as unknown[]) : [];
   const leftKey = String(p.key ?? '');
   const rightKey = String(p.with_key ?? p.key ?? '');
+  const uniqueMatch = p.match === 'unique';
   const fields = (typeof p.fields === 'object' && p.fields !== null
     ? p.fields
     : {}) as Record<string, unknown>;
 
-  const index = new Map<string, unknown>();
+  const read = (row: unknown, field: string): unknown => uniqueMatch && row !== null
+    && typeof row === 'object' && !Array.isArray(row) && !DANGEROUS_KEYS.has(field) && Object.hasOwn(row, field)
+    ? (row as Record<string, unknown>)[field] : getField(row, field);
+  const inputError = (operand: 'array' | 'with', message: string): Error =>
+    Object.assign(new Error(message), { transformOperand: operand });
+  const keyOf = (row: unknown, field: string, operand: 'array' | 'with'): string | number | boolean | undefined => {
+    const value = read(row, field);
+    if (value == null) return undefined;
+    if (!uniqueMatch) return String(value);
+    if (typeof value === 'string' || typeof value === 'boolean'
+      || (typeof value === 'number' && Number.isFinite(value))) return value;
+    throw inputError(operand, `enrich_by requires a scalar key in ${JSON.stringify(field)}`);
+  };
+
+  const index = new Map<string | number | boolean, unknown>();
   for (const row of right) {
-    const raw = getField(row, rightKey);
-    if (raw === undefined || raw === null) continue;
-    const key = String(raw);
-    if (!index.has(key)) index.set(key, row);
+    const key = keyOf(row, rightKey, 'with');
+    if (key === undefined) {
+      if (uniqueMatch) throw inputError('with', `enrich_by needs ${JSON.stringify(rightKey)} on each right row`);
+      continue;
+    }
+    if (index.has(key)) {
+      if (uniqueMatch) throw Object.assign(inputError('with', `enrich_by found duplicate right keys in ${JSON.stringify(rightKey)}`),
+        { transformDuplicateRightKey: true });
+      continue;
+    }
+    index.set(key, row);
   }
 
   return left.map((item) => {
-    const raw = getField(item, leftKey);
-    const match = raw === undefined || raw === null ? undefined : index.get(String(raw));
+    const key = keyOf(item, leftKey, 'array');
+    const match = key === undefined ? undefined : index.get(key);
     const out = { ...(item as Record<string, unknown>) };
     for (const [outName, path] of Object.entries(fields)) {
-      const value = match === undefined ? null : getField(match, String(path));
+      const value = match === undefined ? null : read(match, String(path));
+      if (uniqueMatch && value === undefined) {
+        throw Object.assign(inputError('with', `enrich_by right field ${JSON.stringify(path)} is absent on a matched row`),
+          { transformMissingRightField: String(path) });
+      }
       // setSafe: `fields` keys are recipe-authored, so the prototype filter is
       // load-bearing here exactly as it is for `map`'s `output_field`.
       setSafe(out, outName, value === undefined ? null : value);

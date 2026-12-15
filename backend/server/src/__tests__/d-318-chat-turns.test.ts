@@ -131,10 +131,11 @@ const harness = (options: { holdFirstAnswer?: boolean } = {}) => {
   const orchestrator = withQueuedChatTurns(raw, { db, store, getKey: key, pollMs: 5 });
   // What each turn is run AS: its surface and its source, as the orchestrator
   // receives them.
-  const runAs: Array<{ surface: string; source: unknown; dispatch_depth: number }> = [];
+  const runAs: Array<{ surface: string; source: unknown; dispatch_depth: number; owner_verified?: true }> = [];
   const runMessengerTurn = orchestrator.runMessengerTurn;
   orchestrator.runMessengerTurn = (input) => {
-    runAs.push({ surface: input.inbound.surface, source: input.inbound.source, dispatch_depth: input.inbound.dispatch_depth });
+    runAs.push({ surface: input.inbound.surface, source: input.inbound.source, dispatch_depth: input.inbound.dispatch_depth,
+      ...(input.owner_verified === true ? { owner_verified: true as const } : {}) });
     return runMessengerTurn(input);
   };
   cleanup.push(async () => {
@@ -274,12 +275,16 @@ describe('D-318 step 3 — an email request runs as a chat turn', () => {
     expect(h.prompts).toHaveLength(1);
     expect(h.prompts[0]).toContain('What is on my calendar today?');
     expect(h.store.getSession(session)?.title).toBe('what is on today?');
-    // The owner's words and the answer, both stamped as a messenger turn.
-    expect(h.recallOf(session)).toEqual(['messenger:not_owner_authenticated', 'messenger:not_owner_authenticated']);
+    // The owner's words and the answer, both stamped as a messenger turn: the words as the enrolled owner's, which only
+    // the request records read (2026-12-01, D-412 ruling 9), and neither anything recall reads.
+    expect(h.recallOf(session)).toEqual(['messenger:owner_verified', 'messenger:not_owner_authenticated']);
+    // D-412 (the owner: "Email door lookups: yes and reply draft too") — the request was proven the owner's, so its turn
+    //   runs as the enrolled owner's: the lookups, and a reply draft. Its recall stamp above stays the channel's.
     expect(h.runAs).toEqual([{
       surface: 'messenger-email',
       source: { channel: 'messenger', actor: 'user_self', vendor: 'email', from: OWNER_ADDRESS },
       dispatch_depth: 0,
+      owner_verified: true,
     }]);
     expect(h.proof.get(CHAT, 'req-1@owner.example')).toMatchObject({ admit_state: 'admitted' });
   });

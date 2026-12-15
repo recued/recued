@@ -11,8 +11,10 @@ import type {
   PreflightApprovedTarget,
   ForeachCheckpointProgress,
   ForeachCheckpointResult,
+  OpTermRefusal,
 } from '@recued/contracts';
 import {
+  canonicalJSONStringify,
   cliFailureErrorCode,
   copyResolvedInputFields,
   collectRefs,
@@ -21,6 +23,9 @@ import {
   isCatalogForm,
   isCliFailureDetail,
   isProgramSwitchDetail,
+  // D-410 slice 1c — a call refused at the record it settles.
+  isOpTermRefusal,
+  RUN_REFUSALS_MAX,
   readBrowserFailure,
   isContainerPickDetail,
   isCreatePlanDetail,
@@ -205,6 +210,10 @@ export const runStep = async (step: RecipeStep, ctx: ExecutionContext): Promise<
   // read again over what had changed since, it skipped a plain approved step
   // that ran, and the steps after it read null in place of the value it kept.
   if (step.skip_when && replayed === undefined && evaluateCondition(step.skip_when, ctx.stores)) {
+    if (gatedHere && ctx.resumeFrom?.approval_recovery) {
+      return { id, type, skipped: false, result: null, duration_ms: Date.now() - start,
+        error: makeError(ctx, id, 'RECIPE_VALIDATION_FAILED', 'The held step no longer meets its condition.') };
+    }
     setNamespaceValue(ctx.stores.step as Record<string, unknown>, id, null);
     return {
       id, type, skipped: true,
@@ -343,6 +352,13 @@ export const runStep = async (step: RecipeStep, ctx: ExecutionContext): Promise<
     const programSwitch: ProgramSwitchDetail | undefined = isProgramSwitchDetail(programSwitchRaw)
       ? programSwitchRaw
       : undefined;
+    // D-410 slice 1c — a call refused at the record it settles: the gateway's refusal (cause, record, fix) is kept so
+    // the run's needs and the chat's fixes link to the record, and a `foreach` counts it apart.
+    const termRefusalRaw =
+      e !== null && typeof e === 'object' && 'op_term_refusal' in e
+        ? (e as { op_term_refusal?: unknown }).op_term_refusal
+        : undefined;
+    const termRefusal = isOpTermRefusal(termRefusalRaw) ? termRefusalRaw : undefined;
     // D-192 Slice 6b — a work-entity CREATE whose vendor container dependency is
     // ambiguous rejects with a `container_pick` carrier (same carrier pattern as
     // `cli_failure`). Preserve it into `details.container_pick` and code the step
@@ -457,6 +473,7 @@ export const runStep = async (step: RecipeStep, ctx: ExecutionContext): Promise<
       ...(slotCancelled ? { slot_cancelled: true } : {}),
       ...(cliFailure ? { cli_failure: cliFailure } : {}),
       ...(programSwitch ? { program_switch: programSwitch } : {}),
+      ...(termRefusal ? { refusal: termRefusal } : {}),
       ...(containerPick ? { container_pick: containerPick } : {}),
       ...(createPlan ? { create_plan: createPlan } : {}),
       ...(modelRefused ? {
@@ -727,6 +744,20 @@ const runForeach = async (
   // (`history-handler.ts` reads `errors[0].code` unconditionally) and print it
   // in console output — turning a silence bug into a noise bug. `success` and
   // `errors[]` keep meaning exactly what they meant.
+  const failures = results.filter(result => !result.ok);
+  const paused = failures.filter(({ error }) => typeof error === 'object'
+    && error !== null && 'code' in error && error.code === 'MAIL_AUTOMATION_PAUSED').length;
+  // D-410 slice 1c — refused at their record, counted apart and kept by item for the run's page (§8, §17.1).
+  const refusals: Array<{ index: number; refusal: OpTermRefusal }> = [];
+  let refused = 0;
+  results.forEach((result, index) => {
+    const error = result.ok ? undefined : result.error as { code?: unknown; details?: { refusal?: unknown } } | undefined;
+    if (error === undefined || error === null || error.code !== 'REFUSED_BY_RECORD') return;
+    refused += 1;
+    if (refusals.length < RUN_REFUSALS_MAX && isOpTermRefusal(error.details?.refusal)) {
+      refusals.push({ index, refusal: error.details.refusal });
+    }
+  });
   return {
     id,
     type,
@@ -734,7 +765,12 @@ const runForeach = async (
     result: results,
     error: null,
     duration_ms: Date.now() - start,
-    foreach: { items: results.length, failed: results.filter((r) => !r.ok).length },
+    foreach: {
+      items: results.length,
+      failed: failures.length,
+      ...(paused > 0 ? { mail_paused: paused } : {}),
+      ...(refused > 0 ? { refused, ...(refusals.length > 0 ? { refusals } : {}) } : {}),
+    },
   };
 };
 
@@ -1078,7 +1114,7 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
   const output = s.output as Record<string, string> | undefined;
   const piiFields = s.pii_fields as string[] | undefined;
   const stepOptions: StepOptions | undefined = ((): StepOptions | undefined => {
-    const options: StepOptions = ctx.preapprovalAddressing ? { cache: 'fresh' }
+    const options: StepOptions = ctx.preapprovalAddressing || ctx.allReadsFresh === true ? { cache: 'fresh' }
       // ⛔ The trigger phase decides whether to run NOW, so it never reads a
       // cached answer. Its watchers read the clock and the state they keep
       // server-side (a firing ledger, a cursor, the events already returned, a
@@ -1138,6 +1174,10 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
       `Ingredient '${ingredientSlug}' version ${requestedVersion} not found in registry`,
     );
   }
+  const recovered = resumeFrom?.approval_recovery === true && s.id === resumeFrom.gated_step_id;
+  if (recovered && !isCatalogForm(manifest)) {
+    throw new Error('The held step no longer resolves to the reviewed operation.');
+  }
   if (isCatalogForm(manifest) && manifest) {
     // D-173 capstone — resolve the catalog op's `args` payload BEFORE the
     // gateway reads it. The N.18 decomposer compiles the gated step as
@@ -1168,6 +1208,15 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
       input.args !== undefined
         ? { ...input, args: resolveDeep(input.args, ctx.stores) }
         : input;
+    const resolvedArgs = resolvedInput.args && typeof resolvedInput.args === 'object' && !Array.isArray(resolvedInput.args)
+      ? resolvedInput.args as Record<string, unknown> : {};
+    if (recovered) {
+      const held = (ctx.stores.step as Record<string, { input?: unknown }>)[s.id as string];
+      if (held?.input === undefined || canonicalJSONStringify(held.input) !== canonicalJSONStringify(resolvedArgs)) {
+        throw Object.assign(new Error('The held action’s arguments changed after approval was requested.'),
+          { code: 'RECIPE_VALIDATION_FAILED' });
+      }
+    }
     const connectionName = connectionForRecord(s, manifest, resolvedInput, resolveCatalogConnection(s, resolvedInput, ctx));
     // D-173 capstone — capture the resolved projection `args` into the gated
     // step's `step.*` snapshot so a HOLD's checkpoint carries the prefill. The
@@ -1186,11 +1235,6 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
       ), connectionName);
     } catch (e) {
       if (isPreflightRequiredSignal(e) && typeof s.id === 'string') {
-        const resolvedArgs =
-          resolvedInput.args && typeof resolvedInput.args === 'object'
-            && !Array.isArray(resolvedInput.args)
-            ? (resolvedInput.args as Record<string, unknown>)
-            : {};
         setNamespaceValue(
           ctx.stores.step as Record<string, unknown>,
           s.id,

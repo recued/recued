@@ -22,7 +22,7 @@ const setup = () => {
   const listeners = new Map<string, EventListener>();
   const root = { innerHTML: '', ownerDocument: { activeElement: null, visibilityState: 'visible' },
     addEventListener: (name: string, listener: EventListener) => listeners.set(name, listener),
-    removeEventListener: (name: string) => listeners.delete(name), replaceChildren() {}, querySelector: () => null,
+    removeEventListener: (name: string) => listeners.delete(name), replaceChildren() {}, querySelector: () => null, querySelectorAll: () => [],
   };
   const callers: MailWorkCallers = {
     list: args => fixture.service.list(args), get: args => fixture.service.get(args.id), create: args => fixture.service.create(args),

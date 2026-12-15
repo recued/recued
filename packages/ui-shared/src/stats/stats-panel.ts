@@ -19,10 +19,8 @@
  *  oversight: *"pick a day"* and own-history percentile both need retained daily history,
  *  which amendment 16 ruled OUT (one snapshot, replaced).
  *
- *  ✅ THE PUBLISH SECTION LANDED once § D4's grant existed. ⛔ It renders ONLY for tags
- *  the owner has already opted into — there is no "publish this" affordance here, because
- *  choosing a tag is a distinct act and § D4's whole point is that publishing starts from
- *  an owner gesture, not from a button sitting next to a number.
+ *  Publishing begins with one measured, eligible score. The owner chooses a tag and
+ *  reviews the payload before enabling it. Active publications always have a way to stop.
  */
 
 import type { MetricReadOutput, MetricSubmitSkipReason } from '@recued/contracts';
@@ -39,6 +37,8 @@ import { e } from '../template.js';
 
 export interface StatsPanelProps {
   readonly data: MetricReadOutput;
+  readonly selectedScoreId?: string;
+  readonly expandedReadings?: ReadonlySet<string>;
   /** § D7 — the metric whose publish preview is open, and the tag typed for it. Held by
    *  the caller so this render stays pure. */
   readonly pendingPublish?: { readonly metric_id: string; readonly tag: string; readonly season_id: string };
@@ -164,20 +164,8 @@ const renderPublications = (data: MetricReadOutput): string => {
 
 export const renderStatsPanel = (props: StatsPanelProps): string => {
   const { data, now } = props;
-
-  if (data.snapshot === null) {
-    // ⛔ NOT AN EMPTY GRID OF ZEROS. "Nothing has computed yet" is a different fact from
-    // "everything measured zero", and a new server would otherwise read as a failing one.
-    return `
-      <section class="stats-panel stats-panel--empty">
-        <h2>Your stats</h2>
-        <p class="stats-empty">Nothing measured yet. These fill in after the next
-        housekeeping cycle — no setup needed.</p>
-        ${renderPublications(data)}
-        ${renderSubmitNow({ publications: data.publications.length,
-          ...(props.submitOutcome !== undefined ? { outcome: props.submitOutcome } : {}) })}
-      </section>`;
-  }
+  const snapshot = data.snapshot;
+  const metrics = snapshot?.metrics ?? [];
 
   // ⛔ NO VERSION ON THE ROW. `metric_version` stays on the wire and is still rendered
   // where it decides something — the publish dialog's payload preview — because § D3.1a
@@ -189,16 +177,26 @@ export const renderStatsPanel = (props: StatsPanelProps): string => {
   // and on an absent reading it explained how to rank a number that was not there.
   // ⚠ The direction is appended to the MEANING rather than standing alone, and only
   // when there is a value to rank.
-  const cards = data.snapshot.metrics
+  const readings = metrics
     .map((m) => {
       const ranked = m.reading.kind === 'absent'
         ? ''
         : ` ${m.direction === 'higher' ? 'Higher is better.' : 'Lower is better.'}`;
+      const meaning = e(((m.description ?? '') + ranked).trim());
+      const id = e(m.metric_id);
+      const label = e(m.label);
       return `
-      <tr data-metric="${e(m.metric_id)}">
-        <th scope="row" class="stats-table__name">${e(m.label)}</th>
+      <tr data-metric="${id}">
+        <th scope="row" class="stats-table__name">
+          ${meaning ? `
+          <span class="stats-reading-label">${label}</span>
+          <details data-recued-stats-reading="${id}"${props.expandedReadings?.has(m.metric_id) ? ' open' : ''}>
+            <summary data-recued-stats-reading-summary="${id}">${label}</summary>
+            <p>${meaning}</p>
+          </details>` : `<span class="stats-reading-name">${label}</span>`}
+        </th>
         <td class="stats-table__value">${e(formatReading(m.reading, m.shape))}</td>
-        <td class="stats-table__meaning">${e((m.description ?? '') + ranked).trim()}</td>
+        <td class="stats-table__meaning">${meaning}</td>
       </tr>`;
     })
     .join('');
@@ -270,77 +268,101 @@ export const renderStatsPanel = (props: StatsPanelProps): string => {
   // ⛔ COVERAGE IS SHOWN, NOT ASSUMED (§ D7). An absent reading is ambiguous — no AI ran,
   // or the rows predate instrumentation — so a page that hides its window silently
   // averages over rows that could not have carried a value.
-  const diag = data.snapshot.diagnostics ?? {};
+  const diag = snapshot?.diagnostics ?? {};
   const diagRows = Object.entries(diag)
     .filter(([, v]) => typeof v === 'number' || typeof v === 'boolean')
     .map(([k, v]) => `<tr><th>${e(k.replace(/_/g, ' '))}</th><td>${e(String(v))}</td></tr>`)
     .join('');
 
+  const eligible = metrics.filter(m => m.publishable && m.reading.kind === 'value');
+  const selected = eligible.find(m => m.metric_id === (props.pendingPublish?.metric_id ?? props.selectedScoreId)) ?? eligible[0];
+  const pending = props.pendingPublish?.metric_id === selected?.metric_id ? props.pendingPublish : undefined;
+  const draft = selected && props.publishDrafts?.[selected.metric_id];
+  const publishEditor = selected ? `
+        <p class="stats-note">Publishing shares the score. The figures used to calculate it stay on this server.</p>
+        ${eligible.length > 1 ? `
+        <label class="stats-score">Score
+          <select data-recued-stats-score${pending ? ' disabled' : ''}>
+            ${eligible.map(m => `<option value="${e(m.metric_id)}"${m === selected ? ' selected' : ''}>
+              ${e(m.label)} · ${e(formatReading(m.reading, m.shape))}
+            </option>`).join('')}
+          </select>
+        </label>` : `<p class="stats-score-value">${e(selected.label)} · ${e(formatReading(selected.reading, selected.shape))}</p>`}
+        ${renderPublishStart({ metric: selected, ...(draft ? { draft } : {}), ...(pending ? { pending } : {}) })}`
+    : '<p class="stats-note">There are no measured scores available to publish.</p>';
+
   return `
-    <section class="stats-panel">
-      <h2>Your stats</h2>
-      <p class="stats-asof">Measured over the current UTC day · computed ${e(ago(data.snapshot.computed_at, now))}</p>
+    <section class="stats-panel${snapshot === null ? ' stats-panel--empty' : ''}">
+      <header class="stats-context">
+        <p class="stats-asof"><strong>Current UTC day</strong>
+          ${snapshot ? `<span>Computed ${e(ago(snapshot.computed_at, now))}</span>` : ''}
+        </p>
+        ${snapshot ? `<button type="button" data-recued-stats-coverage-toggle
+          aria-controls="recued-stats-coverage" aria-expanded="false">Coverage</button>` : ''}
+      </header>
+      <nav class="stats-views" aria-label="Stats views">
+        <button type="button" data-recued-stats-view-button="readings" aria-controls="recued-stats-readings" aria-pressed="true">Readings</button>
+        <button type="button" data-recued-stats-view-button="milestones" aria-controls="recued-stats-milestones" aria-pressed="false">Milestones</button>
+        <button type="button" data-recued-stats-view-button="publishing" aria-controls="recued-stats-publishing" aria-pressed="false">Publishing</button>
+      </nav>
 
-      <div class="stats-readings">
-        ${cards === '' ? `
-        <p class="stats-note">No metric in this snapshot is one this build still knows how
-        to display.</p>` : table('Today', cards)}
-      </div>
+      <div class="stats-content">
+        <section class="stats-readings" id="recued-stats-readings" aria-label="Readings">
+          ${snapshot === null ? `<p class="stats-empty">Nothing measured yet. These fill in after the next
+            housekeeping cycle — no setup needed.</p>` : readings === '' ? `
+          <p class="stats-note">No metric in this snapshot is one this build still knows how
+          to display.</p>` : table('Today', readings)}
+        </section>
 
-      ${streaks === '' ? '' : `
-      <section class="stats-streaks">
-        <h3>Streaks</h3>
-        <p class="stats-note">Counted in whole days, and only days Recued actually ran —
-        a day off ends the run.</p>
-        ${table('Now', streaks)}
-      </section>`}
+        <div class="stats-secondary">
+          ${snapshot ? `
+          <section class="stats-coverage" id="recued-stats-coverage" aria-labelledby="recued-stats-coverage-title" hidden>
+            <h2 id="recued-stats-coverage-title">Coverage and diagnostics</h2>
+            <p class="stats-note">A dash means nothing was measured in this window. A measured zero appears as a number.</p>
+            ${diagRows === '' ? '<p class="stats-note">No coverage gaps recorded.</p>'
+              : `<table class="stats-diag"><tbody>${diagRows}</tbody></table>`}
+          </section>` : ''}
 
-      ${records === '' ? '' : `
-      <section class="stats-records">
-        <h3>Records</h3>
-        <p class="stats-note">These only ever go up — a quiet day never takes one away.</p>
-        ${table('Best', records)}
-      </section>`}
+          <section class="stats-achievements" id="recued-stats-milestones" aria-labelledby="recued-stats-milestones-title">
+            <div class="stats-milestones-section">
+              <h2 id="recued-stats-milestones-title">Milestones</h2>
+              ${milestones ? `
+              <div class="stats-table-wrap">
+                <table class="stats-table stats-milestones">
+                  <thead><tr>
+                    <th scope="col">Milestone</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">What it takes</th>
+                  </tr></thead>
+                  <tbody>${milestones}</tbody>
+                </table>
+              </div>` : '<p class="stats-note">No milestones are available yet.</p>'}
+            </div>
+            ${streaks === '' ? '' : `
+            <section class="stats-streaks">
+              <h3>Streaks</h3>
+              <p class="stats-note">Counted in whole days, and only days Recued actually ran —
+              a day off ends the run.</p>
+              ${table('Now', streaks)}
+            </section>`}
+            ${records === '' ? '' : `
+            <section class="stats-records">
+              <h3>Records</h3>
+              <p class="stats-note">These only ever go up — a quiet day never takes one away.</p>
+              ${table('Best', records)}
+            </section>`}
+          </section>
 
-      ${renderPublications(data)}
-
-      <h3>Publish a score</h3>
-      <p class="stats-note">Nothing leaves this server until you publish it, and only the
-      ratio leaves — never the figures it came from.</p>
-      ${data.snapshot.metrics
-        .filter((m) => m.publishable)
-        .map((m) => renderPublishStart({
-          metric: m,
-          ...(props.publishDrafts?.[m.metric_id] !== undefined ? { draft: props.publishDrafts[m.metric_id] } : {}),
-          ...(props.pendingPublish?.metric_id === m.metric_id
-            ? { pending: { tag: props.pendingPublish.tag, season_id: props.pendingPublish.season_id } }
-            : {}),
-        }))
-        .join('')}
-      ${renderSubmitNow({
-        publications: data.publications.length,
-        ...(props.submitOutcome !== undefined ? { outcome: props.submitOutcome } : {}),
-      })}
-
-      <section class="stats-milestones-section">
-        <h3>Milestones</h3>
-        <div class="stats-table-wrap">
-          <table class="stats-table stats-milestones">
-            <thead><tr>
-              <th scope="col">Milestone</th>
-              <th scope="col">Status</th>
-              <th scope="col">What it takes</th>
-            </tr></thead>
-            <tbody>${milestones}</tbody>
-          </table>
+          <section class="stats-publishing" id="recued-stats-publishing" aria-labelledby="recued-stats-publishing-title">
+            <h2 id="recued-stats-publishing-title">Publish a score</h2>
+            ${publishEditor}
+            ${renderPublications(data)}
+            ${renderSubmitNow({
+              publications: data.publications.length,
+              ...(props.submitOutcome !== undefined ? { outcome: props.submitOutcome } : {}),
+            })}
+          </section>
         </div>
-      </section>
-
-      <details class="stats-coverage">
-        <summary>Coverage and diagnostics</summary>
-        <p class="stats-note">A dash means nothing was measured in this window — not zero.</p>
-        ${diagRows === '' ? '<p class="stats-note">No coverage gaps recorded.</p>'
-          : `<table class="stats-diag"><tbody>${diagRows}</tbody></table>`}
-      </details>
+      </div>
     </section>`;
 };

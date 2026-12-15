@@ -1692,6 +1692,11 @@ describe('the rolling brief packet is on the alias boundary', () => {
       ? [{ tool_name: 'work.read', result: { note: 'filed by Dana Reyes' } }] : [],
     pending_user_statements: field === 'pending_user_statements'
       ? ['Dana Reyes set the levy'] : [],
+    // 2026-12-06 (D-343 §10.41) — the main packet's statements their own turn acted on; §10.42: each with what its turn
+    //   did, the contact in the action's words too (its arguments).
+    acted_on_user_statements: field === 'acted_on_user_statements'
+      ? [{ said: 'Please add a task for the levy', actions: [{ action: 'work.create (Add a task) with kind: task, title: Ask Dana Reyes for the levy',
+        outcome: 'done, on the owner\'s yes' }] }, { said: 'Dana Reyes asked for the levy task' }] : [],
   });
 
   const planWithContact = () => {
@@ -1763,7 +1768,7 @@ describe('the rolling brief packet is on the alias boundary', () => {
   });
 
   for (const field of [
-    'user_request', 'carried_forward', 'tool_results_since', 'pending_user_statements',
+    'user_request', 'carried_forward', 'tool_results_since', 'pending_user_statements', 'acted_on_user_statements',
   ]) {
     it(`aliases the contact in \`${field}\``, async () => {
       const plan = planWithContact();

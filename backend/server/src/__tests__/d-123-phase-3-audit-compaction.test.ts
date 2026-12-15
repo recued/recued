@@ -22,6 +22,7 @@ import type {
   HousekeepingTaskInstance,
 } from '../housekeeping/registry.js';
 import type { HousekeepingCursor } from '@recued/contracts';
+import { createKeptRuns } from '../storage/kept-runs.js';
 
 let dir: string;
 let db: Database.Database;
@@ -107,6 +108,15 @@ describe('auditCompactionTask metadata', () => {
 });
 
 describe('auditCompactionTask.step — dedup behaviour', () => {
+  it('preserves a kept run that would otherwise be compacted', async () => {
+    insertAudit('anchor', 'recipe-a', 'h1', 1_000_000);
+    insertAudit('kept', 'recipe-a', 'h1', 1_010_000);
+    insertAudit('repeat', 'recipe-a', 'h1', 1_020_000);
+    createKeptRuns(db, () => now).change('kept', true);
+    await stepWith(auditCompactionTask, { kind: 'complete' });
+    expect(db.prepare('SELECT key FROM audit_entries ORDER BY key').pluck().all()).toEqual(['anchor', 'kept']);
+  });
+
   it('collapses 5 rapid same-hash runs to a single anchor row', async () => {
     const base = 1_000_000;
     insertAudit('r1', 'recipe-a', 'h1', base);

@@ -29,7 +29,7 @@ export const scrollTarget = (now: { screen: number; screens: number }, to: Bridg
 /** Resolves once the page has changed and then nothing has for `quietMs`, when nothing changed for
  *  `firstMs`, or after `maxMs`: a feed that loads more as it is scrolled draws it then. Answers
  *  whether anything changed. Injected, so self-contained. */
-export const waitForQuiet = (quietMs: number, maxMs: number, firstMs = quietMs): Promise<boolean> => new Promise(resolve => {
+export const waitForQuiet = (quietMs: number, maxMs: number, firstMs = quietMs, commandId?: string): Promise<boolean> => new Promise(resolve => {
   let changed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const observer = new MutationObserver(() => {
@@ -44,6 +44,8 @@ export const waitForQuiet = (quietMs: number, maxMs: number, firstMs = quietMs):
     clearTimeout(limit);
     resolve(changed);
   }
-  observer.observe(document, { childList: true, subtree: true, characterData: true });
+  const binding = (globalThis as typeof globalThis & { recuedElementScroll?: { command_id: string; port: Element | null } }).recuedElementScroll;
+  const target = binding?.command_id === commandId ? binding?.port?.ownerDocument : undefined;
+  observer.observe(target ?? document, { childList: true, subtree: true, characterData: true });
   timer = setTimeout(done, firstMs);
 });

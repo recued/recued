@@ -176,6 +176,24 @@ beforeEach(() => {
 });
 
 describe('D-137 P1.4 — main-turn executor wired', () => {
+  it('keeps scheduled prompts separate from owner Chat at the provider boundary', async () => {
+    const origins: Array<string | undefined> = [];
+    const orchestrator = createChatOrchestrator({
+      chatStore: store, registry: mkRegistry([]), broadcast, selfSignature, mintId: mintCounter(),
+      executeAiCall: async (_manifest, _input, options) => {
+        origins.push(options?.budget_kind);
+        return { body: { response: 'Ready.', events: [], tool_calls: [] } };
+      },
+    });
+    store.createSession({ id: 'owner-chat', now: 1000 });
+    store.createSession({ id: 'scheduled-chat', now: 1000 });
+    await orchestrator.runTurn({ session_id: 'owner-chat', message: 'Hello', picker_state: { current: 'self' } });
+    await orchestrator.runTurn({ session_id: 'scheduled-chat', message: 'Daily briefing', picker_state: { current: 'self' },
+      scheduled_prompt: { schedule_id: 'daily-brief', occurrence_id: 'daily-brief:1', revision: 1, due_at: 1000, cron: '0 9 * * *' },
+    });
+    expect(origins).toEqual(['chat', 'scheduled_prompt']);
+  });
+
   it('persists AIOutput.response as assistant content + emits one token_streamed delta', async () => {
     const catalog = [mkTool('mail.search', 1, ['mail'])];
     const aiOutput: AIOutput = {

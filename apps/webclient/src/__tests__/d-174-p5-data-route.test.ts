@@ -1,4 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
+
+// D-410 part 5d, step 4a — the file preview a deep link opens, observed: every export as it is, the opener calling
+// through (its dialog needs more of a DOM than this file's fake one has, so the test that needs it stubs one call).
+vi.mock('../files/file-preview.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../files/file-preview.js')>();
+  return { ...original, openFilePreview: vi.fn(original.openFilePreview) };
+});
 import type {
   CloudFileListRequest,
   CloudFileListResult,
@@ -23,6 +30,7 @@ import type {
 import { FILE_VENDOR_DECLARATIONS, WORK_ENTITY_KINDS } from '@recued/contracts';
 import * as mailMessageSurface from '../data/mail-message-surface.js';
 import { bootstrapSavedDataRoute } from '../data/saved-data-route.js';
+import { openFilePreview } from '../files/file-preview.js';
 import { MAIL_FACTS_FILTER_ATTR } from '../data/mail-facts-surface.js';
 import { REMINDERS_FIELD_ATTR } from '../data/reminders-surface.js';
 import type { MemoryClaimsEntry, ReminderView } from '@recued/contracts';
@@ -680,6 +688,8 @@ const mountRoute = (overrides: {
   collectionListCaller?: BootstrapDataRouteOptions['collectionListCaller'];
   collectionGetCaller?: BootstrapDataRouteOptions['collectionGetCaller'];
   fileChatCallers?: BootstrapDataRouteOptions['fileChatCallers'];
+  filePreviewCallers?: BootstrapDataRouteOptions['filePreviewCallers'];
+  initialFilePreview?: true;
   onUseFileInChat?: BootstrapDataRouteOptions['onUseFileInChat'];
   onAskContact?: BootstrapDataRouteOptions['onAskContact'];
   onAskBooking?: BootstrapDataRouteOptions['onAskBooking'];
@@ -764,6 +774,12 @@ const mountRoute = (overrides: {
         const { kind: _kind, ...input } = args;
         const clearDue = 'clear_due_at' in input && input.clear_due_at === true;
         if ('clear_due_at' in input) delete input.clear_due_at;
+        if (!('id' in input)) {
+          // A new task's event deadline is only a request: the saved task's carries the
+          // server's status, which this echo does not invent.
+          const { event_deadline: _eventDeadline, ...fields } = input;
+          return { entity: taskEntity(fields) };
+        }
         return { entity: taskEntity({ ...input, ...(clearDue ? { due_at: undefined } : {}) }) };
       }
       return { entity: taskEntity() };
@@ -971,6 +987,8 @@ const mountRoute = (overrides: {
     ...(overrides.collectionGetCaller !== undefined
       ? { collectionGetCaller: overrides.collectionGetCaller }
       : {}),
+    ...(overrides.filePreviewCallers !== undefined ? { filePreviewCallers: overrides.filePreviewCallers } : {}),
+    ...(overrides.initialFilePreview !== undefined ? { initialFilePreview: overrides.initialFilePreview } : {}),
     ...(overrides.annotationListCaller !== undefined
       ? { annotationListCaller: overrides.annotationListCaller }
       : {}),
@@ -1569,7 +1587,8 @@ describe('saved Data view hydration', () => {
     const current = { ...definition, task_filters: { completion: 'open', due: 'overdue', sort: 'due_asc' } };
     expect(rig.route.currentView()).toEqual(current);
     expect(rig.workEntityListCaller).toHaveBeenLastCalledWith({ kind: 'task', limit: 100,
-      task_filter: { completion: 'open', sort: 'due_asc', due: { kind: 'overdue', before: 1000 } } });
+      task_filter: { completion: 'open', sort: 'due_asc', due: { kind: 'overdue', before: 1000 } },
+      collapse_task_duplicates: true });
     emitChange(rig.root.children[0]!, { value: 'future',
       getAttribute: (attr) => attr === 'data-action' ? 'filter-task-due' : null });
     expect(rig.route.currentView()).toEqual(current);
@@ -1927,8 +1946,8 @@ describe('D-174 P5 Data route', () => {
     });
     await rig.route.whenLoaded();
     const listHtml = rig.root.children[0]?.innerHTML ?? '';
-    expect(listHtml).toContain('<span class="data-row-meta">No email address</span>');
-    expect(listHtml).not.toContain('<span class="data-row-meta">mention-only-');
+    expect(listHtml).toMatch(/<span class="data-row-meta"[^>]*>No email address<\/span>/u);
+    expect(listHtml).not.toMatch(/<span class="data-(?:row-title|row-meta)"[^>]*>mention-only-/u);
     await rig.route.openContactDetail(mia.email);
     const pageHtml = rig.root.children[0]?.innerHTML ?? '';
     expect(pageHtml).toMatch(/<h2 class="data-section-title"[^>]*>Mia<\/h2>\s*<span class="data-contact-primary-email"><span class="data-row-meta">No email address<\/span>/u);
@@ -2816,7 +2835,7 @@ describe('D-174 P5 Data route', () => {
     await rig.route.whenLoaded();
     for (let i = 0; i < 6; i += 1) await Promise.resolve();
     expect(memoryGetCaller).toHaveBeenCalledWith({ memory_id: 'umem_2' });
-    expect(rig.root.children[0]!.innerHTML).toContain('<p class="memory-detail-summary">Mia is Sam Rivera&#39;s daughter</p>');
+    expect(rig.root.children[0]!.innerHTML).toMatch(/<h3[^>]*data-recued-memory-detail-heading[^>]*>Mia is Sam Rivera&#39;s daughter<\/h3>/);
     rig.route.dispose();
   });
 
@@ -3050,7 +3069,10 @@ describe('D-174 P5 Data route', () => {
       const rig = mountRoute({
         initialTab: 'memory',
         memoryListCaller,
-        memoryGetCaller: vi.fn(async ({ memory_id }) => ({ memory_id, origin_actor: 'contracted_user' as const, kind: 'chat_memory', ts: NOW })),
+        memoryGetCaller: vi.fn(async ({ memory_id }) => ({
+          memory_id, origin_actor: 'contracted_user' as const, kind: 'chat_memory', ts: NOW,
+          ...(revokedAt !== undefined ? { revoked_at: revokedAt } : {}),
+        })),
         memoryCreateCaller: vi.fn(async () => ({ memory_id: 'x', provenance_edges_written: 0 })),
         memoryUpdateCaller: vi.fn(async ({ memory_id }) => ({ memory_id, provenance_edges_written: 0 })),
         memoryDeleteCaller: vi.fn(async ({ memory_id }) => ({ memory_id, deleted: true, redacted: false })),
@@ -3059,6 +3081,8 @@ describe('D-174 P5 Data route', () => {
       });
       await rig.route.whenLoaded();
       const routeRoot = rig.root.children[0]!;
+      emitClick(routeRoot, MEMORY_OPEN_ACTION, { 'data-memory-id': 'umem_agent' });
+      await vi.waitFor(() => expect(routeRoot.innerHTML).toContain('>Revoke<'));
 
       emitClick(routeRoot, MEMORY_REVOKE_ACTION, { 'data-memory-id': 'umem_agent' });
       for (let i = 0; i < 6; i += 1) await Promise.resolve();
@@ -3076,7 +3100,7 @@ describe('D-174 P5 Data route', () => {
       rig.route.dispose();
     });
 
-    it('⛔ an older server without memory.revoke: says it needs an update, on the row', async () => {
+    it('⛔ an older server without memory.revoke: says it needs an update, in the reader', async () => {
       const memoryRevokeCaller = vi.fn<NonNullable<BootstrapDataRouteOptions['memoryRevokeCaller']>>(async () => {
         throw Object.assign(new Error('unknown method memory.revoke'), { code: 'unknown_method' });
       });
@@ -3093,6 +3117,8 @@ describe('D-174 P5 Data route', () => {
       });
       await rig.route.whenLoaded();
       const routeRoot = rig.root.children[0]!;
+      emitClick(routeRoot, MEMORY_OPEN_ACTION, { 'data-memory-id': 'umem_agent' });
+      await vi.waitFor(() => expect(routeRoot.innerHTML).toContain('>Revoke<'));
       emitClick(routeRoot, MEMORY_REVOKE_ACTION, { 'data-memory-id': 'umem_agent' });
       for (let i = 0; i < 6; i += 1) await Promise.resolve();
       expect(memoryRevokeCaller).toHaveBeenCalledTimes(1);
@@ -3131,7 +3157,12 @@ describe('D-174 P5 Data route', () => {
             ...entry,
           }],
         })),
-        memoryGetCaller: vi.fn(async ({ memory_id }) => ({ memory_id, origin_actor: 'contracted_user' as const, kind: 'chat_memory', ts: NOW })),
+        memoryGetCaller: vi.fn(async ({ memory_id }) => ({
+          memory_id, origin_actor: 'contracted_user' as const, kind: 'chat_memory', ts: NOW,
+          summary: "Dana Whitfield's daughter is called Mia",
+          ...(revokedAt !== undefined ? { revoked_at: revokedAt } : {}),
+          ...entry,
+        })),
         memoryCreateCaller: vi.fn(async () => ({ memory_id: 'x', provenance_edges_written: 0 })),
         memoryUpdateCaller: vi.fn(async ({ memory_id }) => ({ memory_id, provenance_edges_written: 0 })),
         memoryDeleteCaller,
@@ -3149,6 +3180,8 @@ describe('D-174 P5 Data route', () => {
       const { rig, memoryRevokeCaller, memoryDeleteCaller } = mountCount(memorySavesCaller);
       await rig.route.whenLoaded();
       const routeRoot = rig.root.children[0]!;
+      emitClick(routeRoot, MEMORY_OPEN_ACTION, row);
+      await flush();
 
       emitClick(routeRoot, MEMORY_DELETE_ACTION, row);
       expect(memorySavesCaller).toHaveBeenCalledWith({ memory_id: 'umem_agent' });
@@ -3188,7 +3221,9 @@ describe('D-174 P5 Data route', () => {
           ],
         })),
         memoryGetCaller: vi.fn(async ({ memory_id }) => ({
-          memory_id, origin_actor: 'contracted_user' as const, kind: 'chat_memory', summary: 'Mia', ts: NOW, body: 'full',
+          memory_id,
+          origin_actor: memory_id === 'umem_mine' ? 'user_self' as const : 'contracted_user' as const,
+          kind: 'chat_memory', summary: memory_id === 'umem_mine' ? 'mine' : 'Mia', ts: NOW, body: 'full',
         })),
         memoryCreateCaller: vi.fn(async () => ({ memory_id: 'x', provenance_edges_written: 0 })),
         memoryUpdateCaller: vi.fn(async ({ memory_id }) => ({ memory_id, provenance_edges_written: 0 })),
@@ -3197,8 +3232,12 @@ describe('D-174 P5 Data route', () => {
       });
       await rig.route.whenLoaded();
       const routeRoot = rig.root.children[0]!;
-      // Delete on the agent's note, then on your own before the answer comes.
+      emitClick(routeRoot, MEMORY_OPEN_ACTION, row);
+      await flush();
+      // Move from the agent's pending review to your own entry.
       emitClick(routeRoot, MEMORY_DELETE_ACTION, row);
+      emitClick(routeRoot, MEMORY_OPEN_ACTION, { 'data-memory-id': 'umem_mine' });
+      await flush();
       emitClick(routeRoot, MEMORY_DELETE_ACTION, { 'data-memory-id': 'umem_mine' });
       answers[0]!({ memory_id: 'umem_agent', saves: 3, agents: 1 });
       await flush();
@@ -3216,7 +3255,7 @@ describe('D-174 P5 Data route', () => {
       await flush();
       expect(memorySavesCaller).toHaveBeenCalledTimes(2);
       expect(routeRoot.innerHTML).not.toContain(MEMORY_DELETE_CONFIRM_ACTION);
-      expect(routeRoot.innerHTML).toMatch(new RegExp(`"${MEMORY_DELETE_ACTION}"[^>]*data-memory-id="umem_agent"[^>]*>Delete<`));
+      expect(routeRoot.innerHTML).toMatch(new RegExp(`"${MEMORY_OPEN_ACTION}"[^>]*data-memory-id="umem_agent"`));
       rig.route.dispose();
     });
 
@@ -3226,6 +3265,8 @@ describe('D-174 P5 Data route', () => {
       );
       await rig.route.whenLoaded();
       const routeRoot = rig.root.children[0]!;
+      emitClick(routeRoot, MEMORY_OPEN_ACTION, row);
+      await flush();
       emitClick(routeRoot, MEMORY_DELETE_ACTION, row);
       await flush();
       expect(routeRoot.innerHTML).toContain('Agents have saved this 3 times. Mark it wrong so they ask you first?');
@@ -3251,6 +3292,8 @@ describe('D-174 P5 Data route', () => {
         const { rig } = mountCount(memorySavesCaller);
         await rig.route.whenLoaded();
         const routeRoot = rig.root.children[0]!;
+        emitClick(routeRoot, MEMORY_OPEN_ACTION, row);
+        await flush();
         emitClick(routeRoot, MEMORY_DELETE_ACTION, row);
         await flush();
         expect(routeRoot.innerHTML).toContain(PLAIN);
@@ -3265,6 +3308,8 @@ describe('D-174 P5 Data route', () => {
       const { rig } = mountCount(memorySavesCaller);
       await rig.route.whenLoaded();
       const routeRoot = rig.root.children[0]!;
+      emitClick(routeRoot, MEMORY_OPEN_ACTION, row);
+      await flush();
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
         emitClick(routeRoot, MEMORY_DELETE_ACTION, row);
@@ -3288,6 +3333,8 @@ describe('D-174 P5 Data route', () => {
         const { rig } = mountCount(memorySavesCaller, entry);
         await rig.route.whenLoaded();
         const routeRoot = rig.root.children[0]!;
+        emitClick(routeRoot, MEMORY_OPEN_ACTION, row);
+        await flush();
         emitClick(routeRoot, MEMORY_DELETE_ACTION, row);
         await flush();
         expect(memorySavesCaller).not.toHaveBeenCalled();
@@ -3584,6 +3631,8 @@ describe('D-174 P5 Data route', () => {
     const routeRoot = rig.root.children[0]!;
     const rowAttrs = { 'data-memory-id': 'memory-1' };
 
+    emitClick(routeRoot, MEMORY_OPEN_ACTION, rowAttrs);
+    await vi.waitFor(() => expect(routeRoot.innerHTML).toContain('>Delete</button>'));
     emitClick(routeRoot, MEMORY_DELETE_ACTION, rowAttrs);
     expect(routeRoot.innerHTML).toContain('Delete this memory?');
     emitClick(routeRoot, MEMORY_DELETE_CANCEL_ACTION, rowAttrs);
@@ -3725,7 +3774,7 @@ describe('D-174 P5 Data route', () => {
 
     await rig.route.selectTab('form_response');
 
-    expect(rig.formResponseListCaller).toHaveBeenCalledWith({ limit: 100 });
+    expect(rig.formResponseListCaller).toHaveBeenCalledWith({ limit: 100, include_form_choices: true });
     expect(rig.route.formResponses()).toHaveLength(1);
     const html = rig.root.children[0]?.innerHTML ?? '';
     expect(html).toContain(DATA_ROUTE_FORM_RESPONSE_ROW_ATTR);
@@ -3744,7 +3793,7 @@ describe('D-174 P5 Data route', () => {
     await rig.route.whenLoaded();
 
     expect(sourceListCaller).not.toHaveBeenCalled();
-    expect(rig.formResponseListCaller).toHaveBeenCalledWith({ limit: 100 });
+    expect(rig.formResponseListCaller).toHaveBeenCalledWith({ limit: 100, include_form_choices: true });
     expect(rig.route.getLoadErrors()).toEqual({});
     expect(rig.root.children[0]?.innerHTML).toContain('visitor@example.test');
     rig.route.dispose();
@@ -3775,7 +3824,7 @@ describe('D-174 P5 Data route', () => {
     expect(html).toContain('Extra Context');
     expect(html).toContain('&lt;script&gt;not markup&lt;/script&gt;');
     expect(html).not.toContain('<script>not markup</script>');
-    expect(html).toContain('Accepted');
+    expect(html).toContain('<dt>Added</dt>');
     expect(html).toContain('submission-1');
     expect(html).toContain('endpoint-1');
     expect(html).toContain(
@@ -4690,6 +4739,7 @@ describe('D-174 P5 Data route', () => {
       kind: 'task',
       limit: 100,
       task_filter: { completion: 'all', sort: 'default', due: { kind: 'all' } },
+      collapse_task_duplicates: true,
     });
     expect(rig.root.children[0]?.innerHTML).toContain('work-entity-page');
     expect(rig.root.children[0]?.innerHTML).toContain('Call Sam');
@@ -5195,7 +5245,7 @@ describe('D-174 P5 Data route', () => {
     expect(rig.route.workEntityState().search_query).toBe('budget');
     await rig.route.whenLoaded();
     expect(workEntityListCaller).toHaveBeenLastCalledWith({ kind: 'task', limit: 100, search: 'budget',
-      task_filter: { completion: 'all', sort: 'default', due: { kind: 'all' } } });
+      task_filter: { completion: 'all', sort: 'default', due: { kind: 'all' } }, collapse_task_duplicates: true });
     expect(rig.root.children[0]?.innerHTML).not.toContain('Call Sam');
     expect(rig.root.children[0]?.innerHTML).toContain('Draft budget');
 
@@ -6425,6 +6475,52 @@ describe('D-174 P5 Data route', () => {
     expect(html).not.toContain('data-recued-data-timeline-entity');
     expect(html).not.toContain('data-ref-picker="data-mirror-search"');
     rig.route.dispose();
+  });
+
+  it('D-410 part 5d, step 4a — a stored file opened to read it: its page in Saved files, then its preview', async () => {
+    const FILE = `file:${'a'.repeat(32)}`;
+    const through = vi.mocked(openFilePreview).getMockImplementation()!;
+    const open = async (initialFilePreview: boolean) => {
+      const get = vi.fn(async () => ({ record: {
+        record_id: FILE, received_at: 1, modified_at: 1, size_bytes: 2048, source_id: FILE,
+        hot_fields: { filename: 'brief.pdf', mime_type: 'application/pdf', content_hash: 'b'.repeat(64), size: 2048 },
+      } }));
+      const preview = vi.fn(async () => ({
+        record_id: FILE, filename: 'brief.pdf', mime_type: 'application/pdf', transient: false, can_download: true,
+      }));
+      vi.mocked(openFilePreview).mockClear();
+      vi.mocked(openFilePreview).mockImplementation(async () => undefined);
+      const rig = mountRoute({
+        initialTab: 'files', initialCollectionSlug: 'received', initialEntityId: FILE,
+        ...(initialFilePreview ? { initialFilePreview: true as const } : {}),
+        // Saved files, every stored file's collection, as the server lists it.
+        collectionListInstancesCaller: vi.fn(async () => ({ instances: [
+          { slug: 'received', platform: 'file', adapter_type: 'received', caps: {}, auth_state: 'ok', last_synced_at: null },
+        ] })) as never,
+        collectionListCaller: vi.fn(async () => ({ records: [] })) as never,
+        collectionGetCaller: get as never,
+        filePreviewCallers: { preview, read: vi.fn() } as never,
+      });
+      await rig.route.whenLoaded();
+      for (let i = 0; i < 8; i += 1) await new Promise((r) => setTimeout(r, 0));
+      return { rig, get, preview };
+    };
+    try {
+      const read = await open(true);
+      expect(read.get).toHaveBeenCalledWith({ platform: 'file', slug: 'received', record_id: FILE });
+      expect(openFilePreview).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(openFilePreview).mock.calls[0]![1]).toEqual({ record_id: FILE });
+      read.rig.route.dispose();
+      // Control: the same page, not opened to read it, opens no preview.
+      const plain = await open(false);
+      expect(plain.get).toHaveBeenCalled();
+      expect(openFilePreview).not.toHaveBeenCalled();
+      plain.rig.route.dispose();
+    } finally {
+      // Calling through again, for whatever runs after.
+      vi.mocked(openFilePreview).mockClear();
+      vi.mocked(openFilePreview).mockImplementation(through);
+    }
   });
 
   it('opens an explicitly addressed calendar event when the calendar roster is unavailable', async () => {
@@ -7841,6 +7937,8 @@ describe('R18 — Data live-update (warehouse / memory broadcasts)', () => {
       'merge_scan_progress',
       // D-324 — a reminder ringing: the Reminders tab reads its list again.
       'notification.notify',
+      // Project time forecasts refresh when a billable-hours entry changes.
+      'records',
       'warehouse',
     ]);
 
@@ -8372,7 +8470,7 @@ describe('D-174 P5 Data route — R18 work-entity load-more pagination', () => {
     await rig.route.whenLoaded();
     const html = rig.root.children[0]?.innerHTML ?? '';
     expect(workEntityListCaller).toHaveBeenLastCalledWith({ kind: 'task', limit: 100, search: 'Task 3',
-      task_filter: { completion: 'all', sort: 'default', due: { kind: 'all' } } });
+      task_filter: { completion: 'all', sort: 'default', due: { kind: 'all' } }, collapse_task_duplicates: true });
     expect(html).not.toContain(DATA_ROUTE_WORK_ENTITY_LOAD_MORE_ATTR);
     expect(html).toContain('data-entity-id="task-3"');
 
@@ -10114,12 +10212,16 @@ describe('D-324 — Data → Owned → Reminders', () => {
     const rig = mountRoute({ reminderCallers: { list } });
     await rig.route.whenLoaded();
     await rig.route.selectTab('reminder');
-    const html = rig.root.children[0]?.innerHTML ?? '';
+    const host = rig.root.children[0]!;
     expect(list).toHaveBeenCalledWith({ include_delivered: true, limit: 50, page: {} });
-    expect(html).toContain('Friday 16 October at 3:00 PM');
-    expect(html).toContain('Call the dentist');
-    expect(html).toContain('Rung or cancelled in the last 30 days (1)');
-    expect(html).toContain('Stretch');
+    expect(host.innerHTML).toContain('Reminders still to ring');
+    expect(host.innerHTML).toContain('Call the dentist');
+    expect(host.innerHTML).not.toContain('Stretch');
+    emitClick(host, 'reminders-view-history');
+    expect(host.innerHTML).toContain('Stretch');
+    expect(host.innerHTML).toContain('Rang');
+    expect(host.innerHTML).not.toContain('Call the dentist');
+    expect(list).toHaveBeenCalledTimes(1);
     rig.route.dispose();
   });
 
@@ -10549,7 +10651,8 @@ describe('contact task confirmation without draft recovery', () => {
       const person = contactRecord({ contact_id: 'contact-sam' });
       const upsert = vi.fn<DataWorkEntityUpsertCaller>(async args => {
         if (args.kind !== 'task' || !('source_id' in args)) throw new Error('Expected a new task with an explicit Source.');
-        const { kind: _kind, source_id, ...fields } = args;
+        // As in the default fake: a requested event deadline is not the saved task's.
+        const { kind: _kind, source_id, event_deadline: _eventDeadline, ...fields } = args;
         return { entity: taskEntity({ ...fields, id: 'created-follow-up', source_id: source_id!,
           ...(reply === 'pending' ? { pending_write: { staged_at: 3, operation: 'update', dirty_fields: ['title'], state: 'awaiting_verify' } } : {}),
           ...(reply === 'wrong-source' ? { source_id: 'different.task' } : {}),

@@ -371,7 +371,57 @@ const pdfFixture = (texts = ['First retained PDF page', 'Second retained PDF pag
   return Buffer.from(pdf + `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n` + xref + '\n%%EOF\n');
 };
 
-test('desktop Saved files previews PDF and XLSX inline and releases the retired reader', async ({ browser }, testInfo) => {
+test('review searchable PDF inline, then save a new version from the phone viewer', async ({ browser }) => {
+  const original = pdfFixture(['']);
+  const searchable = pdfFixture(['Renewal confirmation 48362']);
+  let id = '';
+  const f = await setup(browser, async fixture => {
+    fixture.previewConversion.ocrPdf = searchable;
+    id = (await fixture.files!.ingest({ filename: 'Scanned renewal.pdf', bytes: original, mime_type: 'application/pdf',
+      origin: 'webclient_upload', source_id: 'saved-ocr-pdf', scan_status: 'clean' })).record_id;
+  });
+  try {
+    await f.page.setViewportSize({ width: 1280, height: 900 });
+    await f.page.evaluate(() => { location.hash = '#data/files'; });
+    await f.page.getByRole('button', { name: /^Saved files/ }).click();
+    const row = f.page.locator('[data-recued-data-action="file-open-preview"]').filter({ hasText: 'Scanned renewal.pdf' });
+    const pane = f.page.getByRole('region', { name: 'File preview', exact: true });
+    const tryOcr = async (viewer: typeof pane) => {
+      await viewer.getByRole('button', { name: 'Make searchable', exact: true }).click();
+      await viewer.getByRole('button', { name: 'Preview searchable PDF', exact: true }).click();
+      await expect(viewer.getByRole('button', { name: 'Save as new version', exact: true })).toBeVisible();
+      const find = viewer.getByRole('searchbox', { name: 'Find in PDF', exact: true });
+      await find.fill('Renewal confirmation');
+      await find.press('Enter');
+      await expect(viewer.locator('[data-pdf-find-status]').filter({ visible: true })).toContainText('Match 1 of 1');
+    };
+    await row.click();
+    await tryOcr(pane);
+    expect(f.fixture.files!.attachmentLifecycle!.preview(id).version_history?.older).toEqual([]);
+    expect(f.fixture.files!.get(id)?.size_bytes).toBe(original.length);
+    await pane.getByRole('button', { name: 'Back to original', exact: true }).click();
+    await expect(pane.getByRole('button', { name: 'Make searchable', exact: true })).toBeFocused();
+
+    await f.page.setViewportSize({ width: 390, height: 720 });
+    await expect(pane).toHaveCount(0);
+    await row.click();
+    await tryOcr(f.viewer);
+    await expect(f.viewer.getByRole('button', { name: 'Download original PDF', exact: true })).toBeVisible();
+    await f.viewer.getByRole('button', { name: 'Save as new version', exact: true }).click();
+    await expect(f.viewer.getByText('Searchable PDF saved as a new version.', { exact: true })).toBeVisible();
+    await expect(f.viewer.getByRole('button', { name: 'Download file', exact: true })).toBeVisible();
+    await expect(f.viewer.locator('canvas[data-file-preview-rendered]')).toBeVisible();
+    const find = f.viewer.getByRole('searchbox', { name: 'Find in PDF', exact: true });
+    await find.fill('48362'); await find.press('Enter');
+    await expect(f.viewer.locator('[data-pdf-find-status]')).toContainText('Match 1 of 1');
+    const older = f.fixture.files!.attachmentLifecycle!.preview(id).version_history!.older;
+    expect(older).toHaveLength(1);
+    expect(await f.fixture.rpc(previewMethod, { record_id: older[0]!.file_id }))
+      .toMatchObject({ content: { bytes_b64: original.toString('base64') } });
+  } finally { await f.close(); }
+});
+
+test('desktop Saved files shows document content and carries PDF and workbook position into full size', async ({ browser }, testInfo) => {
   const f = await setup(browser, async fixture => {
     await fixture.files!.ingest({ filename: 'Review packet.pdf', bytes: pdfFixture(), mime_type: 'application/pdf',
       origin: 'webclient_upload', source_id: 'saved-preview-pdf', scan_status: 'clean' });
@@ -379,29 +429,63 @@ test('desktop Saved files previews PDF and XLSX inline and releases the retired 
       origin: 'webclient_upload', source_id: 'saved-preview-xlsx', scan_status: 'clean' });
   });
   try {
-    await f.page.setViewportSize({ width: 1280, height: 900 });
+    await f.page.setViewportSize({ width: 1280, height: 620 });
     await f.page.evaluate(() => { location.hash = '#data/files'; });
     await f.page.getByRole('button', { name: /^Saved files/ }).click();
     const rows = f.page.locator('[data-recued-data-action="file-open-preview"]');
     const pdf = rows.filter({ hasText: 'Review packet.pdf' }), workbook = rows.filter({ hasText: 'Prices.xlsx' });
     const pane = f.page.getByRole('region', { name: 'File preview', exact: true });
     await pdf.click();
-    await expect(pane.locator('canvas[data-file-preview-rendered]')).toBeInViewport();
-    await pane.getByRole('button', { name: 'Next page', exact: true }).click();
-    await expect(pane.locator('canvas[data-file-preview-rendered][aria-label="PDF page 2 of 2"]')).toBeInViewport();
+    await expect(pane.locator('.pdf-text-layer').getByText('First retained PDF page', { exact: true })).toBeInViewport({ ratio: 0.99 });
     await f.page.screenshot({ path: testInfo.outputPath('saved-file-pane-pdf.png') });
+    const expand = pane.getByRole('button', { name: 'Open full size', exact: true });
+    const pdfFind = pane.getByRole('searchbox', { name: 'Find in PDF', exact: true });
+    const pdfPage = (reader: typeof pane, number: number) =>
+      reader.locator(`canvas[data-file-preview-rendered][aria-label="PDF page ${number} of 2"]`);
+    await expect(pdfFind).toBeHidden();
+    await pane.getByRole('button', { name: 'Next page', exact: true }).click();
+    await expect(pdfPage(pane, 2)).toBeInViewport();
+    await expand.press('Control+f');
+    await expect(pdfFind).toBeFocused();
+    await pdfFind.fill('retained PDF page');
+    await pdfFind.press('Enter');
+    await expect(pane.locator('[data-pdf-find-status]')).toContainText('Match 1 of 2');
+    await pane.getByRole('button', { name: 'Next match', exact: true }).click();
+    await expect(pdfPage(pane, 2)).toBeVisible();
+    await expand.click();
+    await expect(f.viewer.getByRole('searchbox', { name: 'Find in PDF', exact: true })).toHaveValue('retained PDF page');
+    await expect(f.viewer.locator('[data-pdf-find-status]')).toHaveText('2 matches');
+    await expect(pdfPage(f.viewer, 2)).toBeVisible();
+    await f.viewer.getByRole('button', { name: 'Close preview', exact: true }).click();
+    await expect(expand).toBeFocused();
+    await expect(pdfPage(pane, 2)).toBeVisible();
+    await expect(pdfFind).toHaveValue('retained PDF page');
 
+    await f.page.evaluate(() => {
+      const host = document.querySelector('[data-recued-webclient-content]');
+      if (host) host.scrollTop = 0;
+    });
     await workbook.click();
     const sheet = pane.getByRole('combobox', { name: 'Worksheet', exact: true });
+    await expect(pane.getByRole('cell', { name: 'Amount', exact: true })).toBeInViewport({ ratio: 1 });
+    const cellAddress = pane.getByRole('textbox', { name: 'Cell address', exact: true });
+    await expect(cellAddress).toBeHidden();
+    await sheet.press('Control+f');
+    await expect(pane.getByRole('searchbox', { name: 'Find in workbook', exact: true })).toBeFocused();
+    await cellAddress.fill('B2');
+    await cellAddress.press('Enter');
+    await expect(pane.locator('[data-spreadsheet-active-cell]')).toHaveText('00125.50');
+    await cellAddress.press('Escape');
+    await expect(pane.getByText('Find and go to cell', { exact: true })).toBeFocused();
+    await expect(cellAddress).toBeHidden();
     await sheet.selectOption({ label: 'Summary' });
     await expect(pane.getByRole('cell', { name: '2500.50', exact: true })).toBeVisible();
-    // The XLSX parser also terminates as soon as it has decoded the workbook.
-    await expect.poll(() => f.resources().then(value => value.terminated)).toBe(2);
+    // Both retired PDF readers and the short-lived XLSX parser release their workers.
+    await expect.poll(() => f.resources().then(value => value.terminated)).toBe(3);
     await expect(f.viewer).toHaveCount(0);
-    const expand = pane.getByRole('button', { name: 'Open full size', exact: true });
     await expand.click();
     await expect(f.viewer.getByRole('heading', { name: 'Prices.xlsx', exact: true })).toBeVisible();
-    await expect(f.viewer.getByRole('combobox', { name: 'Worksheet', exact: true })).toBeVisible();
+    await expect(f.viewer.getByRole('table', { name: 'Worksheet: Summary', exact: true })).toContainText('2500.50');
     await f.viewer.getByRole('button', { name: 'Close preview', exact: true }).click();
     await expect(expand).toBeFocused();
     await expect(pane.getByRole('cell', { name: '2500.50', exact: true })).toBeVisible();

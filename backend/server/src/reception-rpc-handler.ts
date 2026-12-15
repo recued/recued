@@ -1,3 +1,4 @@
+import { findBookingIntakeForm } from './ports/reception/booking-intake.js';
 import { handleCustomerRefundCorrectionPrepare,handleCustomerRefundCorrectionHistory,handleCustomerRefundPrepare,handleCustomerRefundHistory,handleCustomerRefundCopy,handleCustomerRefundDraft } from './customer-refund-rpc-handler.js';
 import { handleCustomerCreditCorrectionPrepare,handleCustomerCreditCorrectionHistory,handleCustomerInvoiceCreditPrepare,handleCustomerInvoiceCreditHistory,handleCustomerInvoiceCreditCopy } from './customer-invoice-credit-rpc-handler.js';
 import { handleCustomerAccountPaymentCorrectionPrepare,handleCustomerAccountPaymentCorrectionHistory } from './customer-account-payment-correction-rpc-handler.js';
@@ -43,6 +44,9 @@ import {
   COMPOSE_TEMPLATE_CATALOG,
   DROP_LINK_DEFAULT_SUBMIT_BUTTON_LABEL,
   INTAKE_FORM_DEFAULT_SUBMIT_BUTTON_LABEL,
+  intakeFormChoiceText,
+  intakeFormFieldsForRequestType,
+  intakeFormRequestType,
   RECEPTION_PAIR_RECIPE_ID_MAX_LENGTH,
   PAID_DOCUMENT_DIRECT_CHECKOUT_CONFIGURATION_METADATA_KEY,
   PACKET_FIELDS_VISIBLE,
@@ -73,8 +77,14 @@ import {
   validateIntakeFormConfig,
   validateReceptionPageConfig,
   validateSchedulingLinkConfig,
+  parseSchedulingLinkSpecialHours,
+  isOutlookBookingCalendarRef,
+  isSchedulingLinkTeam,
+  isWorkingDayCalendarId,
+  outlookBookingCalendarKey,
   validateStatusLinkConfig,
   type AccessLogEntry,
+  type SchedulingLinkAvailableWindowDefinition,
   type AIComposeTraceRedacted,
   type CompileError,
   type ComposeEndpointKind,
@@ -194,6 +204,7 @@ import {
   computeSchedulingLookAheadWindow,
   enumerateSchedulingSlots,
   intersectWithAvailabilityWindows,
+  schedulingSpecialHoursWindow,
   type SchedulingSlotCandidate,
 } from './ports/reception/transformations/scheduling-link-slots.js';
 import {
@@ -222,10 +233,18 @@ import {
   type ReceptionPageRenderInput,
 } from './ports/reception/handlers/reception-page-render.js';
 import {
+  renderSchedulingLinkErrorHtml,
   renderSchedulingLinkHtml,
   renderSchedulingLinkPlaceholderHtml,
   type SchedulingSlot,
 } from './ports/reception/handlers/scheduling-link-render.js';
+import {
+  readSchedulingAvailability,
+  teamCanTakeSlot,
+  SCHEDULING_AVAILABILITY_UNAVAILABLE,
+  UNAVAILABLE_SCHEDULING_CALENDAR_READER,
+  type SchedulingCalendarEventsReader,
+} from './ports/reception/scheduling-calendar-reader.js';
 import {
   renderIntakeFormHtml,
   renderIntakeFormPlaceholderHtml,
@@ -293,6 +312,22 @@ import {
 // ────────────────────────────────────────────────────────────────
 
 export interface ReceptionRpcDeps {
+  readonly schedulingCalendarReader?: SchedulingCalendarEventsReader;
+  readonly jobProjects?: import('./work-entity-project-copy.js').ProjectCopyDeps;
+  readonly documentUploads?: import('./reception-document-uploads.js').ReceptionDocumentUploads;
+  readonly fileVersionRequests?: import('./reception-file-version-requests.js').FileVersionRequests;
+  readonly calendarBusyShares?: import('./calendar-busy-share.js').CalendarBusyShares;
+  readonly fileDownloadLinks?: Pick<import('./file-download-links.js').FileDownloadLinks, 'revokeAll'>;
+  readonly taskHandoffs?: Pick<import('./task-handoffs.js').TaskHandoffs, 'revokeAll'>;
+  readonly availabilityPolls?: import('./reception-availability-poll.js').ReceptionAvailabilityPolls;
+  readonly sessionSignups?: import('./reception-session-signup.js').ReceptionSessionSignups;
+  readonly bookingWaitlist?: import('./reception-booking-waitlist.js').ReceptionBookingWaitlist;
+  readonly bookingCover?: import('./reception-booking-cover.js').ReceptionBookingCover;
+  readonly formCorrections?: import('./form-response-corrections.js').FormResponseCorrections;
+  readonly intakeDetails?: import('./reception-intake-details.js').IntakeDetails;
+  readonly bookingIntakeSupported?: true;
+  readonly reschedulePollCalendar?: import('./collections/calendar/availability-poll-calendar.js').AvailabilityPollRescheduleCalendar;
+  readonly checkAvailabilityPollCalendar?: (event: import('@recued/contracts').AvailabilityPollEventDraft) => Promise<void>;
   readonly getCustomerAccountContactDefaultsService?: () => import('./customer-account-contact-defaults-service.js').CustomerAccountContactDefaultsService;
   readonly getCustomerReceivablesAgingService?: () => import('./customer-receivables-aging-service.js').CustomerReceivablesAgingService;
   readonly getCustomerJobTimelineService?: () => import('./customer-job-timeline-service.js').CustomerJobTimelineService;
@@ -301,6 +336,8 @@ export interface ReceptionRpcDeps {
   readonly getQuoteCompletionService?: () => import('./quote-completion-service.js').QuoteCompletionService;
   readonly getQuoteSignoffService?: () => import('./quote-signoff-service.js').QuoteSignoffService;
   readonly getQuoteSignoffReminderService?: () => import('./quote-signoff-reminder-service.js').QuoteSignoffReminderService;
+  readonly purchaseRequests?: import('./purchase-requests.js').PurchaseRequests;
+  readonly intakeReplies?: import('./intake-reply-deadlines.js').IntakeReplyDeadlines;
   readonly getCustomerJobPaymentStatementService?: () => import('./customer-job-payment-statement-service.js').CustomerJobPaymentStatementService;
   readonly getCustomerAccountStatementService?: () => import('./customer-account-statement-service.js').CustomerAccountStatementService;
   readonly getCustomerAccountPaymentService?: () => import('./customer-account-payment-service.js').CustomerAccountPaymentService;
@@ -454,6 +491,43 @@ export interface ReceptionPreflightEnableResult {
 }
 
 type ReceptionMethods =
+  | 'reception.document_upload.get'
+  | 'reception.document_upload.expiring'
+  | 'reception.document_upload.change'
+  | 'reception.file_version_request.get'
+  | 'reception.file_version_request.change'
+  | 'reception.document_checklist.get'
+  | 'reception.document_checklist.change'
+  | 'reception.document_checklist.monthly_get' | 'reception.document_checklist.monthly_change'
+  | 'reception.calendar_busy.state'
+  | 'reception.calendar_busy.preview'
+  | 'reception.calendar_busy.create'
+  | 'reception.calendar_busy.link'
+  | 'reception.calendar_busy.revoke'
+  | 'reception.availability_poll.get'
+  | 'reception.availability_poll.list'
+  | 'reception.availability_poll.create'
+  | 'reception.availability_poll.link'
+  | 'reception.availability_poll.close'
+  | 'reception.availability_poll.choose'
+  | 'reception.availability_poll.draft'
+  | 'reception.availability_poll.reschedule'
+  | 'reception.session_signup.events'
+  | 'reception.session_signup.list'
+  | 'reception.session_signup.get'
+  | 'reception.session_signup.create'
+  | 'reception.session_signup.release'
+  | 'reception.session_signup.move'
+  | 'reception.session_signup.set_attendance'
+  | 'reception.session_signup.offer_next'
+  | 'reception.session_signup.close'
+  | 'reception.session_signup.pages'
+  | 'reception.booking_waitlist.get'
+  | 'reception.booking_waitlist.set_enabled'
+  | 'reception.booking_waitlist.offer'
+  | 'reception.booking_waitlist.draft_email'
+  | import('@recued/contracts').FormCorrectionRpcMethod
+  | import('@recued/contracts').IntakeDetailsRpcMethod
   | 'reception.approval.targets'
   | 'reception.signoff.quotes'
   | 'reception.signoff.resume'
@@ -469,8 +543,18 @@ type ReceptionMethods =
   | 'reception.jobs.archive'
   | 'reception.jobs.restore'
   | 'reception.jobs.list'
+  | 'reception.jobs.project.start'
+  | 'reception.intake_replies.list' | 'reception.intake_replies.read'
+  | 'reception.intake_replies.settings' | 'reception.intake_replies.change'
+  | 'reception.jobs.purchase.list'
+  | 'reception.jobs.purchase.change'
+  | 'reception.jobs.purchase.comparisons.list'
+  | 'reception.jobs.purchase.comparisons.change'
+  | 'reception.jobs.balance.preview'
+  | 'reception.jobs.balance.issue'
   | 'reception.accounts.list'
   | 'reception.accounts.get'
+  | 'reception.accounts.work'
   | 'reception.accounts.save'
   | 'reception.accounts.contact.get'
   | 'reception.accounts.contact.set'
@@ -531,6 +615,10 @@ type ReceptionMethods =
   | 'reception.endpoint.disable'
   | 'reception.endpoint.revoke'
   | 'reception.endpoint.extend'
+  | 'reception.endpoint.set_calendar_check'
+  | 'reception.booking_cover.review'
+  | 'reception.booking_cover.apply'
+  | 'reception.endpoint.set_intake_details'
   | 'reception.endpoint.access_log'
   | 'reception.intake_recipe_pair.get'
   | 'reception.intake_recipe_pair.bind'
@@ -752,6 +840,9 @@ const validateKindMetadataConfig = (
   kind: ReceptionEndpointKind,
   metadata: Readonly<Record<string, unknown>>,
   method: string,
+  schedulingCalendarReader: SchedulingCalendarEventsReader | undefined,
+  verifyOutlook = true,
+  verifyTeam = true,
 ): void => {
   if (kind === 'scheduling_link') {
     // The scheduling_link rpc surface stores the config inside the
@@ -765,12 +856,49 @@ const validateKindMetadataConfig = (
         `${method}: scheduling_link metadata is not a valid config: ${failures[0]!.code} — ${failures[0]!.detail}`,
       );
     }
+    const availability = metadata.available_window_definition as SchedulingLinkAvailableWindowDefinition;
+    for (const { date, hours } of availability.special_hours ?? []) {
+      if (hours && schedulingSpecialHoursWindow(date, hours, availability.tz) === null) {
+        throw badRequest('scheduling_link_config_invalid', `Choose start and end times that occur on ${date} in ${availability.tz}.`);
+      }
+    }
+    if (metadata.check_local_calendar === true && !schedulingCalendarReader) {
+      throw new RpcError('not_configured', 'Checking the local calendar is unavailable on this server.', 503);
+    }
+    if (metadata.one_booking_at_a_time === true && !schedulingCalendarReader?.listLinkBookings) {
+      throw new RpcError('not_configured', 'Checking confirmed bookings is unavailable on this server.', 503);
+    }
+    if (isWorkingDayCalendarId(metadata.closure_calendar_id)
+      && !schedulingCalendarReader?.readClosureCalendar?.(metadata.closure_calendar_id)) {
+      throw new RpcError('closure_calendar_changed', 'The closure calendar is unavailable. Reopen Special hours and choose a saved calendar.', 409);
+    }
+    if (verifyTeam && isSchedulingLinkTeam(metadata.team)) {
+      const team = metadata.team;
+      const mailboxes = schedulingCalendarReader?.teamMailboxes?.();
+      if (!mailboxes || !schedulingCalendarReader?.listHostBookings || !schedulingCalendarReader.listUnassignedLinkBookings) {
+        throw new RpcError('not_configured', 'Team bookings are unavailable on this server.', 503);
+      }
+      if (!mailboxes.includes(team.sender_mail_instance)) {
+        throw new RpcError('resource_changed', 'Choose a connected mailbox that can send booking notices.', 409);
+      }
+      const calendars = new Set(schedulingCalendarReader.outlookCalendars?.().filter(calendar => calendar.available).map(outlookBookingCalendarKey) ?? []);
+      if (team.hosts.some(host => !calendars.has(outlookBookingCalendarKey(host.calendar)))) {
+        throw new RpcError('resource_changed', 'A teammate’s calendar is unavailable. Choose a connected Outlook calendar.', 409);
+      }
+    }
+    if (verifyOutlook && isOutlookBookingCalendarRef(metadata.outlook_calendar)) {
+      const key = outlookBookingCalendarKey(metadata.outlook_calendar);
+      const options = schedulingCalendarReader?.outlookCalendars?.();
+      if (!options?.some(option => outlookBookingCalendarKey(option) === key)) {
+        throw new RpcError('resource_changed', 'That Outlook calendar is unavailable. Refresh and choose a connected calendar.', 409);
+      }
+    }
   }
   if (kind === 'intake_form') {
     // D-149 P6 § A.5.3 — mirror the scheduling_link guard. The
     // intake_form rpc surface stores the config inside metadata_blob;
     // a corrupt config never reaches the visitor render path.
-    const failures = validateIntakeFormConfig(metadata);
+    const failures = validateIntakeFormConfig(metadata, { authoring: true });
     if (failures.length > 0) {
       throw badRequest(
         'intake_form_config_invalid',
@@ -1000,6 +1128,8 @@ const renderDraftPreviewHtml = (input: {
   expires_at: number | null;
   metadata: Readonly<Record<string, unknown>>;
   now: number;
+  schedulingCalendarReader?: SchedulingCalendarEventsReader;
+  intake_request_type?: string;
 }): string => {
   switch (input.kind) {
     case 'reception_page': {
@@ -1039,8 +1169,20 @@ const renderDraftPreviewHtml = (input: {
         config,
         now: input.now,
       });
+      const availability = readSchedulingAvailability(
+        () => input.schedulingCalendarReader ?? UNAVAILABLE_SCHEDULING_CALENDAR_READER,
+        config,
+        { endpoint_id: null, window_start, window_end },
+      );
+      if (availability === null) {
+        return renderSchedulingLinkErrorHtml({
+          display_name: config.display_name,
+          tz_label: config.available_window_definition.tz,
+          message: SCHEDULING_AVAILABILITY_UNAVAILABLE,
+        });
+      }
       const raw = buildSchedulingLinkPacketRawInput({
-        calendar_events: [],
+        calendar_events: availability.busy,
         window_start,
         window_end,
         tz: config.available_window_definition.tz,
@@ -1060,6 +1202,8 @@ const renderDraftPreviewHtml = (input: {
       const freeWindows = intersectWithAvailabilityWindows({
         free_windows: built.payload.free_windows,
         explicit_windows: config.available_window_definition.explicit_windows ?? [],
+        special_hours: config.available_window_definition.special_hours,
+        closed_dates: availability.closed_dates,
         tz: built.payload.tz,
         window_start,
         window_end,
@@ -1071,6 +1215,7 @@ const renderDraftPreviewHtml = (input: {
         min_advance_notice_hours: built.payload.min_advance_notice_hours,
         max_lead_time_days: built.payload.max_lead_time_days,
         now: input.now,
+        allows_slot: slot => teamCanTakeSlot(availability, slot),
       });
       return renderSchedulingLinkHtml({
         display_name: config.display_name,
@@ -1105,10 +1250,17 @@ const renderDraftPreviewHtml = (input: {
       const visibleNames = new Set(
         built.payload.form_definition.visitor_visible_fields.map((f) => f.name),
       );
+      const fields = intakeFormFieldsForRequestType(config.form_definition, input.intake_request_type)
+        .filter((f) => visibleNames.has(f.name));
+      const attachments = config.form_definition.fields.filter(field => field.type === 'file' && visibleNames.has(field.name));
+      const chooser = intakeFormRequestType(config.form_definition);
       return renderIntakeFormHtml({
         display_name: config.display_name,
         ...(config.instructions ? { instructions: config.instructions } : {}),
-        fields: config.form_definition.fields.filter((f) => visibleNames.has(f.name)),
+        fields,
+        ...(chooser ? { request_type: { field: chooser, ...(input.intake_request_type !== undefined
+          ? { value: input.intake_request_type } : {}) } } : {}),
+        ...(attachments.length === 1 ? { attachment_field: attachments[0]!.name } : {}),
         honeypot_fields: config.anti_spam.honeypot_fields,
         visitor_email_requirement: config.required_visitor_fields.email,
         submit_button_label:
@@ -1263,6 +1415,8 @@ const bumpAuditAndEmit = async (
       | 'disable'
       | 'revoke'
       | 'extend'
+      | 'calendar_check'
+      | 'intake_details'
       | 'rotate_token'
       | 'pair_bind'
       | 'pair_configure'
@@ -1323,13 +1477,41 @@ export const handleReceptionEndpointsList = async (
     filter.include_revoked = args.include_revoked;
   }
   const endpoints = deps.getStore().list(filter);
-  return { endpoints };
+  const outlook = deps.schedulingCalendarReader?.outlookCalendars?.();
+  const teamMailboxes = deps.schedulingCalendarReader?.teamMailboxes?.();
+  const closures = deps.schedulingCalendarReader?.listClosureCalendars?.().map(({ calendar_id, revision, name }) => ({ calendar_id, revision, name }));
+  return {
+    endpoints,
+    special_hours_supported: true,
+    ...(deps.intakeDetails ? { intake_details_supported: true } : {}),
+    ...(deps.bookingIntakeSupported ? { booking_intake_supported: true } : {}),
+    ...(deps.bookingWaitlist ? { booking_waitlist_supported: true } : {}),
+    ...(deps.bookingCover ? { booking_cover_supported: true } : {}),
+    ...(deps.schedulingCalendarReader ? { local_calendar_booking_supported: true } : {}),
+    ...(deps.schedulingCalendarReader?.listLinkBookings ? { one_booking_at_a_time_supported: true } : {}),
+    ...(outlook !== undefined ? { outlook_booking_calendars: outlook } : {}),
+    ...(teamMailboxes !== undefined ? { booking_team_mailboxes: teamMailboxes } : {}),
+    ...(closures !== undefined ? { booking_closure_calendars: closures } : {}),
+  };
+};
+
+const requireBookingIntakeForm = (deps: ReceptionRpcDeps, formId: unknown): void => {
+  if (formId === undefined || formId === null) return;
+  if (typeof formId !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(formId))
+    throw badRequest('bad_request', 'Choose an existing Reception intake form.');
+  if (!deps.bookingIntakeSupported)
+    throw new RpcError('not_configured', 'Pre-appointment intake is unavailable on this server.', 503);
+  if (!findBookingIntakeForm(deps.getStore(), formId, deps.now()))
+    throw new RpcError('resource_changed', 'That intake form is unavailable. Choose an active Reception form.', 409);
 };
 
 /** Add the live target digest to the preview hash; create recomputes it. */
 const prepareApprovalWorkflow = (deps: ReceptionRpcDeps, kind: ReceptionEndpointKind,
   metadata: Readonly<Record<string, unknown>>) => {
   const config = kind === 'approval_link' ? parseApprovalLinkConfig(metadata) : null;
+  if (config?.on_action.on_approve_action === 'purchase_request') {
+    throw new RpcError('bad_request', 'Create purchase reviews from a job’s purchase request.', 400);
+  }
   if (!config || !['mark_resolved', 'fire_recipe'].includes(config.on_action.on_approve_action)) return null;
   if (!deps.getApprovalWorkflowService) throw new RpcError('not_configured', 'Workflow approvals are unavailable on this server.', 503);
   const plan = deps.getApprovalWorkflowService().inspect(config);
@@ -1355,10 +1537,18 @@ export const handleReceptionEndpointPreviewDraft = async (
   const now = deps.now();
   const expires_at = validateExpiresAt(args.expires_at, kind, now, method);
   let metadata = validateMetadata(args.metadata, method);
-  validateKindMetadataConfig(kind, metadata, method);
+  validateKindMetadataConfig(kind, metadata, method, deps.schedulingCalendarReader);
+  if (kind === 'scheduling_link') requireBookingIntakeForm(deps, metadata.pre_appointment_form_id);
   const approvalWorkflow = prepareApprovalWorkflow(deps, kind, metadata);
   if (approvalWorkflow) metadata = approvalWorkflow.metadata;
   crossCheckStatusLinkSources(kind, decl.source_query_ref, metadata, method);
+
+  const intakeConfig = kind === 'intake_form' ? parseIntakeFormConfig(metadata) : null;
+  const chooser = intakeConfig ? intakeFormRequestType(intakeConfig.form_definition) : undefined;
+  const selectedType = args.intake_request_type;
+  if (selectedType !== undefined && (typeof selectedType !== 'string' || !chooser?.values?.includes(selectedType))) {
+    throw badRequest('bad_request', 'Choose a request type from this form.');
+  }
 
   // The substrate-side `visible_fields` projection comes from D-145's
   // closed `PACKET_FIELDS_VISIBLE` registry. The rendered preview is built
@@ -1426,7 +1616,13 @@ export const handleReceptionEndpointPreviewDraft = async (
       expires_at,
       metadata,
       now,
+      ...(deps.schedulingCalendarReader ? { schedulingCalendarReader: deps.schedulingCalendarReader } : {}),
+      ...(selectedType !== undefined ? { intake_request_type: selectedType } : {}),
     }),
+    ...(chooser ? { intake_request_types: {
+      values: (chooser.values ?? []).map(value => ({ value, label: intakeFormChoiceText(chooser, value) })),
+      ...(selectedType !== undefined ? { selected: selectedType } : {}),
+    } } : {}),
     visible_fields,
     preview_hash: hash,
     expires_at: stamp.expires_at,
@@ -1571,7 +1767,8 @@ export const handleReceptionEndpointCreate = async (
   const now = deps.now();
   const expires_at = validateExpiresAt(args.expires_at, kind, now, method);
   let metadata = validateMetadata(args.metadata, method);
-  validateKindMetadataConfig(kind, metadata, method);
+  validateKindMetadataConfig(kind, metadata, method, deps.schedulingCalendarReader);
+  if (kind === 'scheduling_link') requireBookingIntakeForm(deps, metadata.pre_appointment_form_id);
   const approvalWorkflow = prepareApprovalWorkflow(deps, kind, metadata);
   if (approvalWorkflow) metadata = approvalWorkflow.metadata;
   crossCheckStatusLinkSources(kind, decl.source_query_ref, metadata, method);
@@ -1809,6 +2006,7 @@ export const handleReceptionEndpointRotateToken = async (
       409,
     );
   }
+  if (summary.kind === 'scheduling_link') deps.bookingWaitlist?.invalidateOffers(endpoint_id);
   await bumpAuditAndEmit(deps, {
     action: 'endpoint.token_rotated',
     endpoint_id,
@@ -1951,6 +2149,110 @@ export const handleReceptionEndpointExtend = async (
     actor_instance_id: actor,
     broadcast_op: 'extend',
   });
+  return { ok: true };
+};
+
+export const handleReceptionEndpointSetCalendarCheck = async (
+  deps: ReceptionRpcDeps,
+  args: ServerRpcRegistry['reception.endpoint.set_calendar_check']['request'],
+  caller: { instance_id: string | null | undefined } | undefined,
+): Promise<{ ok: true }> => {
+  const method = 'reception.endpoint.set_calendar_check';
+  const actor = requireCallerInstance(caller, method);
+  const endpoint_id = validateEndpointId(args?.endpoint_id, method);
+  const check = args?.check_local_calendar;
+  const outlook = args?.outlook_calendar;
+  const team = args?.team;
+  const oneAtATime = args?.one_booking_at_a_time;
+  const hours = args?.special_hours;
+  const intake = args?.pre_appointment_form;
+  const closure = args?.closure_calendar;
+  if (closure !== undefined && (!closure || closure.expected_calendar_id !== null && !isWorkingDayCalendarId(closure.expected_calendar_id)
+    || closure.calendar !== null && (!closure.calendar || !isWorkingDayCalendarId(closure.calendar.calendar_id)
+      || !Number.isSafeInteger(closure.calendar.revision) || closure.calendar.revision < 1))) {
+    throw badRequest('bad_request', 'Choose a saved closure calendar.');
+  }
+  if (intake !== undefined) {
+    if (!intake || ![intake.form_id, intake.expected_form_id].every(
+      id => id === null || typeof id === 'string' && /^[a-zA-Z0-9_-]{1,160}$/.test(id),
+    )) throw badRequest('bad_request', 'Choose an existing Reception intake form.');
+    requireBookingIntakeForm(deps, intake.form_id);
+  }
+  if (team !== undefined && (!team || team.value !== null && !isSchedulingLinkTeam(team.value)
+    || team.expected !== null && !isSchedulingLinkTeam(team.expected))) {
+    throw badRequest('bad_request', 'Choose a booking team and a mailbox that can send.');
+  }
+  if (check !== undefined && typeof check !== 'boolean'
+    || outlook !== undefined && outlook !== null && !isOutlookBookingCalendarRef(outlook)
+    || oneAtATime !== undefined && typeof oneAtATime !== 'boolean'
+    || check === undefined && outlook === undefined && oneAtATime === undefined && hours === undefined
+      && intake === undefined && closure === undefined && team === undefined) {
+    throw badRequest('bad_request', 'Choose an availability setting for this booking link.');
+  }
+  const dates = hours === undefined ? undefined : parseSchedulingLinkSpecialHours(hours?.dates);
+  const expected = hours === undefined ? undefined : parseSchedulingLinkSpecialHours(hours?.expected_dates);
+  if (dates === null || expected === null) {
+    throw badRequest('bad_request', 'Choose one entry per date and set the end time after the start time.');
+  }
+  const specialHours = dates !== undefined && expected !== undefined ? { dates, expected_dates: expected } : undefined;
+  const store = deps.getStore();
+  const summary = store.findById(endpoint_id);
+  if (summary?.kind !== 'scheduling_link') throw notFound(method, endpoint_id);
+  const metadata: Record<string, unknown> = { ...summary.metadata, ...(check !== undefined ? { check_local_calendar: check } : {}) };
+  if (intake?.form_id === null) delete metadata.pre_appointment_form_id;
+  else if (intake) metadata.pre_appointment_form_id = intake.form_id;
+  if (oneAtATime !== undefined) metadata.one_booking_at_a_time = oneAtATime;
+  if (outlook === null) delete metadata.outlook_calendar;
+  else if (outlook !== undefined) metadata.outlook_calendar = outlook;
+  if (team?.value === null) delete metadata.team;
+  else if (team) metadata.team = team.value;
+  if (closure?.calendar === null) delete metadata.closure_calendar_id;
+  else if (closure) metadata.closure_calendar_id = closure.calendar.calendar_id;
+  if (specialHours) {
+    metadata.available_window_definition = {
+      ...(summary.metadata.available_window_definition as SchedulingLinkAvailableWindowDefinition),
+      special_hours: specialHours.dates,
+    };
+  }
+  validateKindMetadataConfig(summary.kind, metadata, method, deps.schedulingCalendarReader, outlook !== undefined, team !== undefined);
+
+  const result = store.setSchedulingAvailability({ endpoint_id, check_local_calendar: check,
+    outlook_calendar: outlook, one_booking_at_a_time: oneAtATime, special_hours: specialHours, pre_appointment_form: intake,
+    closure_calendar: closure, team });
+  if (result === 'not_found') throw notFound(method, endpoint_id);
+  if (result === 'already_revoked') {
+    throw new RpcError('endpoint_already_revoked', 'This scheduling link has been revoked.', 409);
+  }
+  if (result === 'booking_intake_changed') {
+    throw new RpcError('booking_intake_changed', 'The pre-appointment form changed. Review the saved selection.', 409);
+  }
+  if (result === 'booking_team_changed') {
+    throw new RpcError('booking_team_changed', 'The booking team changed. Reopen the editor to review the saved teammates.', 409);
+  }
+  if (result === 'special_hours_changed') {
+    throw new RpcError('special_hours_changed', 'Special hours changed. Reopen the editor to review the saved dates.', 409);
+  }
+  if (result === 'closure_calendar_changed') {
+    throw new RpcError('closure_calendar_changed', 'The closure calendar changed. Reopen Special hours to review the saved selection.', 409);
+  }
+  if (result === 'updated') {
+    await bumpAuditAndEmit(deps, {
+      action: 'endpoint.calendar_check_updated',
+      endpoint_id,
+      detail: [
+        ...(check !== undefined ? [`check_local_calendar=${check}`] : []),
+        ...(outlook !== undefined ? [outlook === null ? 'Outlook calendar cleared' : 'Outlook calendar selected'] : []),
+        ...(oneAtATime !== undefined ? [`one_booking_at_a_time=${oneAtATime}`] : []),
+        ...(specialHours ? ['Special hours updated'] : []),
+        ...(team ? ['Booking team updated'] : []),
+        ...(closure ? [closure.calendar === null ? 'Closure calendar cleared' : 'Closure calendar selected'] : []),
+        ...(intake ? [intake.form_id === null ? 'Pre-appointment form cleared' : 'Pre-appointment form selected'] : []),
+      ].join(', '),
+      actor_instance_id: actor,
+      audit_id_suffix: randomUUID(),
+      broadcast_op: 'calendar_check',
+    });
+  }
   return { ok: true };
 };
 
@@ -2834,9 +3136,13 @@ export const handleReceptionIntakeRecipePairBind = async (
     );
   }
   if (derived.kind === 'pair_incompatible') {
+    const usesRequestTypeDestinations = endpoint.kind === 'intake_form'
+      && (intakePairConfigFor(endpoint)?.submission_processing_rule.request_type_targets?.length ?? 0) > 0;
     throw new RpcError(
       'intake_recipe_pair_incompatible',
-      `${method}: current ${endpoint.kind === 'intake_form' ? 'form' : 'booking page'} and recipe cannot form a pair`,
+      usesRequestTypeDestinations
+        ? 'This form uses destinations by request type. Choose an intake form with one response list to pair a recipe.'
+        : `${method}: current ${endpoint.kind === 'intake_form' ? 'form' : 'booking page'} and recipe cannot form a pair`,
       422,
     );
   }
@@ -3483,7 +3789,13 @@ export const handleReceptionEmergencyDisableAll = async (
   const method = 'reception.emergency_disable_all';
   const actor = requireCallerInstance(caller, method);
   const reason = typeof args?.reason === 'string' ? args.reason : null;
-  const disabled_count = deps.getStore().emergencyDisableAll(deps.now());
+  const disabled_count = deps.getStore().emergencyDisableAll(deps.now())
+    + (deps.availabilityPolls?.closeAll() ?? 0)
+    + (deps.sessionSignups?.closeAll() ?? 0)
+    + (deps.formCorrections?.cancelAll() ?? 0)
+    + (deps.calendarBusyShares?.revokeAll() ?? 0)
+    + (deps.fileDownloadLinks?.revokeAll() ?? 0)
+    + (deps.taskHandoffs?.revokeAll() ?? 0);
   await emitAuditRow(deps, {
     action: 'reception.emergency_disabled',
     target: 'reception',
@@ -4426,6 +4738,75 @@ export const handleReceptionComposePropose = async (
 // Slice factory
 // ────────────────────────────────────────────────────────────────
 
+const calendarBusySharesFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
+  requireCallerInstance(client, method);
+  if (!deps.calendarBusyShares) throw new RpcError('not_configured', 'Calendar sharing is unavailable on this server.', 503);
+  return deps.calendarBusyShares;
+};
+
+const availabilityPollsFor = (
+  deps: ReceptionRpcDeps, client: WsClient, method: string,
+): NonNullable<ReceptionRpcDeps['availabilityPolls']> => {
+  requireCallerInstance(client, method);
+  if (!deps.availabilityPolls) throw new RpcError('not_configured', 'Availability polls are unavailable on this server.', 503);
+  return deps.availabilityPolls;
+};
+
+const sessionSignupsFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
+  requireCallerInstance(client, method);
+  if (!deps.sessionSignups) throw new RpcError('not_configured', 'Session sign-ups are unavailable on this server.', 503);
+  return deps.sessionSignups;
+};
+
+const bookingWaitlistFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
+  requireCallerInstance(client, method);
+  if (!deps.bookingWaitlist) throw new RpcError('not_configured', 'Appointment waitlists are unavailable on this server.', 503);
+  return deps.bookingWaitlist;
+};
+
+const formCorrectionsFor = (
+  deps: ReceptionRpcDeps, client: WsClient, method: string,
+): NonNullable<ReceptionRpcDeps['formCorrections']> => {
+  requireCallerInstance(client, method);
+  if (!deps.formCorrections) throw new RpcError('not_configured', 'Correction requests are unavailable on this server.', 503);
+  return deps.formCorrections;
+};
+
+const intakeDetailsFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
+  requireCallerInstance(client, method);
+  if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+  if (!deps.intakeDetails) throw new RpcError('not_configured', 'Intake updates are unavailable on this server.', 503);
+  return deps.intakeDetails;
+};
+
+const intakeRepliesFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
+  requireCallerInstance(client, method);
+  if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+  if (!deps.intakeReplies) throw new RpcError('not_configured', 'Intake reply deadlines are unavailable on this server.', 503);
+  return deps.intakeReplies;
+};
+
+const purchaseRequestsFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
+  requireCallerInstance(client, method);
+  if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+  if (!deps.purchaseRequests) throw new RpcError('not_configured', 'Purchase requests are unavailable on this server.', 503);
+  return deps.purchaseRequests;
+};
+
+const documentUploadsFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
+  requireCallerInstance(client, method);
+  if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+  if (!deps.documentUploads) throw new RpcError('not_configured', 'Checklist upload links are unavailable on this server.', 503);
+  return deps.documentUploads;
+};
+
+const fileVersionRequestsFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
+  requireCallerInstance(client, method);
+  if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+  if (!deps.fileVersionRequests) throw new RpcError('not_configured', 'File version requests are unavailable on this server.', 503);
+  return deps.fileVersionRequests;
+};
+
 export const makeReceptionHandlers = (
   deps: ReceptionRpcDeps | undefined,
 ): HandlerSlice<ServerRpcRegistry, ReceptionMethods, WsClient> | undefined => {
@@ -4446,8 +4827,20 @@ export const makeReceptionHandlers = (
       'reception.jobs.archive',
       'reception.jobs.restore',
       'reception.jobs.list',
+      'reception.jobs.project.start',
+      'reception.intake_replies.list',
+      'reception.intake_replies.read',
+      'reception.intake_replies.settings',
+      'reception.intake_replies.change',
+      'reception.jobs.purchase.list',
+      'reception.jobs.purchase.change',
+      'reception.jobs.purchase.comparisons.list',
+      'reception.jobs.purchase.comparisons.change',
+      'reception.jobs.balance.preview',
+      'reception.jobs.balance.issue',
       'reception.accounts.list',
       'reception.accounts.get',
+      'reception.accounts.work',
       'reception.accounts.save',
       'reception.accounts.contact.get',
       'reception.accounts.contact.set',
@@ -4503,16 +4896,63 @@ export const makeReceptionHandlers = (
       'reception.endpoints.list',
       'reception.endpoint.preview_draft',
       'reception.endpoint.create',
+      'reception.document_upload.get',
+      'reception.document_upload.expiring',
+      'reception.document_upload.change',
+      'reception.file_version_request.get',
+      'reception.file_version_request.change',
+      'reception.document_checklist.get',
+      'reception.document_checklist.change',
+      'reception.document_checklist.monthly_get', 'reception.document_checklist.monthly_change',
       'reception.endpoint.rotate_token',
       'reception.endpoint.enable',
       'reception.endpoint.disable',
       'reception.endpoint.revoke',
       'reception.endpoint.extend',
+      'reception.endpoint.set_calendar_check',
+      'reception.booking_cover.review',
+      'reception.booking_cover.apply',
+      'reception.endpoint.set_intake_details',
       'reception.endpoint.access_log',
       'reception.intake_recipe_pair.get',
       'reception.intake_recipe_pair.bind',
       'reception.intake_recipe_pair.configure',
       'reception.intake_recipe_pair.clear',
+      'reception.calendar_busy.state',
+      'reception.calendar_busy.preview',
+      'reception.calendar_busy.create',
+      'reception.calendar_busy.link',
+      'reception.calendar_busy.revoke',
+      'reception.availability_poll.get',
+      'reception.availability_poll.list',
+      'reception.availability_poll.create',
+      'reception.availability_poll.link',
+      'reception.availability_poll.close',
+      'reception.availability_poll.choose',
+      'reception.availability_poll.draft',
+      'reception.availability_poll.reschedule',
+      'reception.session_signup.events',
+      'reception.session_signup.list',
+      'reception.session_signup.get',
+      'reception.session_signup.create',
+      'reception.session_signup.release',
+      'reception.session_signup.move',
+      'reception.session_signup.set_attendance',
+      'reception.session_signup.offer_next',
+      'reception.session_signup.close',
+      'reception.session_signup.pages',
+      'reception.booking_waitlist.get',
+      'reception.booking_waitlist.set_enabled',
+      'reception.booking_waitlist.offer',
+      'reception.booking_waitlist.draft_email',
+      'reception.form_correction.list',
+      'reception.form_correction.get',
+      'reception.form_correction.create',
+      'reception.form_correction.apply',
+      'reception.form_correction.cancel',
+      'reception.intake_details.list',
+      'reception.intake_details.get',
+      'reception.intake_details.review',
       'reception.emergency_disable_all',
       'reception.page.get',
       'reception.page.upsert',
@@ -4543,6 +4983,18 @@ export const makeReceptionHandlers = (
         const { handleCustomerJobsList } = await import('./customer-jobs-rpc-handler.js');
         return handleCustomerJobsList(deps, args, client);
       },
+      'reception.jobs.balance.preview': async (args, client) => {
+        const { handleCustomerJobBalancePreview } = await import('./customer-jobs-rpc-handler.js');
+        return handleCustomerJobBalancePreview(deps, args, client);
+      },
+      'reception.jobs.balance.issue': async (args, client) => {
+        const { handleCustomerJobBalanceIssue } = await import('./customer-jobs-rpc-handler.js');
+        return handleCustomerJobBalanceIssue(deps, args, client);
+      },
+      'reception.jobs.project.start': async (args, client) => {
+        const { handleCustomerJobProjectStart } = await import('./customer-job-project-rpc-handler.js');
+        return handleCustomerJobProjectStart(deps, args, client);
+      },
       'reception.accounts.list': async (args,client) => {
         const { handleCustomerAccountsList } = await import('./customer-account-rpc-handler.js');
         return handleCustomerAccountsList(deps,args,client);
@@ -4556,6 +5008,10 @@ export const makeReceptionHandlers = (
       'reception.accounts.get': async (args,client) => {
         const { handleCustomerAccountGet } = await import('./customer-account-rpc-handler.js');
         return handleCustomerAccountGet(deps,args,client);
+      },
+      'reception.accounts.work': async (args,client) => {
+        const { handleCustomerAccountWork } = await import('./customer-account-rpc-handler.js');
+        return handleCustomerAccountWork(deps,args,client);
       },
       'reception.accounts.save': async (args,client) => {
         const { handleCustomerAccountSave } = await import('./customer-account-rpc-handler.js');
@@ -4753,6 +5209,164 @@ export const makeReceptionHandlers = (
           args as ReceptionEndpointRotateInput,
           client ? { instance_id: client.instance_id ?? null } : undefined,
         ),
+      'reception.file_version_request.get': async (args, client) =>
+        fileVersionRequestsFor(deps, client, 'reception.file_version_request.get').get(args?.record_id),
+      'reception.file_version_request.change': async (args, client) => {
+        const method = 'reception.file_version_request.change';
+        const requests = fileVersionRequestsFor(deps, client, method);
+        const actor = requireCallerInstance(client, method);
+        switch (args?.action) {
+          case 'create': {
+            const { endpoint_id, share_url_once } = requests.mint(args.record_id, args.revision, {
+              actor, pepper: deps.getPepper(), baseUrl: requirePublicShareBaseUrl(deps, method),
+              checkEnable: (endpoint, at) => runPreflightEnable(deps, endpoint, at, method),
+            });
+            await bumpAuditAndEmit(deps, { action: 'endpoint.created', endpoint_id, actor_instance_id: actor,
+              detail: 'kind=drop_link, purpose=file_version_request', broadcast_op: 'create' });
+            await bumpAuditAndEmit(deps, { action: 'endpoint.enabled', endpoint_id, actor_instance_id: actor,
+              detail: 'enabled by operator for a file version request', broadcast_op: 'enable' });
+            return { view: requests.get(args.record_id), share_url_once };
+          }
+          case 'revoke': {
+            const request = requests.get(args.record_id).request;
+            if (request?.state !== 'waiting' || request.endpoint_id !== args.endpoint_id)
+              throw new RpcError('resource_changed', 'This link changed. Refresh the version request.', 409);
+            await handleReceptionEndpointRevoke(deps, { endpoint_id: args.endpoint_id, reason: 'file_version_request_revoked' }, client);
+            break;
+          }
+          case 'decline': requests.decline(args.record_id, args.endpoint_id); break;
+          case 'accept': await requests.accept(args); break;
+          default: throw new RpcError('bad_request', 'Choose a file version request action.', 400);
+        }
+        return { view: requests.get(args.record_id) };
+      },
+      'reception.intake_replies.list': async (args, client) =>
+        intakeRepliesFor(deps, client, 'reception.intake_replies.list').list(args ?? {}),
+      'reception.intake_replies.read': async (args, client) =>
+        intakeRepliesFor(deps, client, 'reception.intake_replies.read').read(args?.submission_id),
+      'reception.intake_replies.settings': async (args, client) =>
+        intakeRepliesFor(deps, client, 'reception.intake_replies.settings').settings(args?.endpoint_id),
+      'reception.intake_replies.change': async (args, client) =>
+        intakeRepliesFor(deps, client, 'reception.intake_replies.change').change(args),
+      'reception.jobs.purchase.list': async (args, client) => {
+        const service = purchaseRequestsFor(deps, client, 'reception.jobs.purchase.list');
+        return service.read(args);
+      },
+      'reception.jobs.purchase.change': async (args, client) => {
+        const method = 'reception.jobs.purchase.change';
+        const service = purchaseRequestsFor(deps, client, method);
+        const actor = requireCallerInstance(client, method);
+        const result = service.change(args, () => ({
+          actor, pepper: deps.getPepper(), baseUrl: requirePublicShareBaseUrl(deps, method),
+          checkEnable: (endpoint, at) => runPreflightEnable(deps, endpoint, at, method),
+        }));
+        if (result.share_url_once && result.request.review) {
+          const endpoint_id = result.request.review.endpoint_id;
+          await bumpAuditAndEmit(deps, { action: 'endpoint.created', endpoint_id, actor_instance_id: actor,
+            detail: 'kind=approval_link, purpose=purchase_request', broadcast_op: 'create' });
+          await bumpAuditAndEmit(deps, { action: 'endpoint.enabled', endpoint_id, actor_instance_id: actor,
+            detail: 'enabled by operator for a purchase request', broadcast_op: 'enable' });
+        }
+        return result;
+      },
+      'reception.jobs.purchase.comparisons.list': async (args, client) =>
+        purchaseRequestsFor(deps, client, 'reception.jobs.purchase.comparisons.list').readComparisons(args),
+      'reception.jobs.purchase.comparisons.change': async (args, client) =>
+        purchaseRequestsFor(deps, client, 'reception.jobs.purchase.comparisons.change').changeComparison(args),
+      'reception.document_upload.get': async (args, client) =>
+        documentUploadsFor(deps, client, 'reception.document_upload.get').get(args),
+      'reception.document_upload.expiring': async (args, client) =>
+        documentUploadsFor(deps, client, 'reception.document_upload.expiring').listExpiring(args),
+      'reception.document_upload.change': async (args, client) => {
+        const method = 'reception.document_upload.change';
+        const uploads = documentUploadsFor(deps, client, method);
+        switch (args?.action) {
+          case 'create':
+          case 'request_replacement': {
+            const { endpoint_id, share_url_once } = uploads.mint(args.target, {
+              actor: requireCallerInstance(client, method),
+              baseUrl: requirePublicShareBaseUrl(deps, method),
+              pepper: deps.getPepper(),
+              checkEnable: (endpoint, now) => runPreflightEnable(deps, endpoint, now, method),
+            }, args.action === 'request_replacement' ? args : undefined);
+            const actor_instance_id = requireCallerInstance(client, method);
+            await bumpAuditAndEmit(deps, { action: 'endpoint.created', endpoint_id, actor_instance_id,
+              detail: 'kind=drop_link, purpose=document_request', broadcast_op: 'create' });
+            await bumpAuditAndEmit(deps, { action: 'endpoint.enabled', endpoint_id, actor_instance_id,
+              detail: 'enabled by operator for a checklist item', broadcast_op: 'enable' });
+            return { view: uploads.get(args.target), share_url_once };
+          }
+          case 'revoke': {
+            const view = uploads.get(args.target);
+            const pending = view.state === 'received' ? view.replacement : view;
+            if (pending?.state !== 'waiting' || pending.endpoint_id !== args.endpoint_id) {
+              throw new RpcError('document_request_changed', 'This link changed. Refresh the checklist item.', 409);
+            }
+            await handleReceptionEndpointRevoke(deps, { endpoint_id: args.endpoint_id, reason: 'checklist_upload_revoked' }, client);
+            break;
+          }
+          case 'confirm':
+          case 'decline':
+            uploads.review(args);
+            break;
+          case 'confirm_saved_file':
+            uploads.confirmSavedFile(args);
+            break;
+          case 'set_valid_through':
+            uploads.setValidThrough(args);
+            break;
+          default:
+            throw new RpcError('bad_request', 'Choose a checklist upload action.', 400);
+        }
+        return { view: uploads.get(args.target) };
+      },
+      'reception.document_checklist.get': async (args, client) =>
+        documentUploadsFor(deps, client, 'reception.document_checklist.get').readChecklist(args),
+      'reception.document_checklist.monthly_get': async (args, client) =>
+        documentUploadsFor(deps, client, 'reception.document_checklist.monthly_get').readMonthly(args),
+      'reception.document_checklist.monthly_change': async (args, client) => {
+        const method = 'reception.document_checklist.monthly_change';
+        const uploads = documentUploadsFor(deps, client, method);
+        if (args?.action === 'save') return uploads.saveMonthly(args);
+        if (args?.action !== 'publish') throw new RpcError('bad_request', 'Choose a monthly document request action.', 400);
+        const actor = requireCallerInstance(client, method);
+        const { result, endpoint_id } = uploads.publishMonthly(args, () => ({
+          actor, baseUrl: requirePublicShareBaseUrl(deps, method), pepper: deps.getPepper(),
+          checkEnable: (endpoint, now) => runPreflightEnable(deps, endpoint, now, method),
+        }));
+        if (endpoint_id) {
+          await bumpAuditAndEmit(deps, { action: 'endpoint.created', endpoint_id, actor_instance_id: actor,
+            detail: 'kind=drop_link, purpose=monthly_document_checklist', broadcast_op: 'create' });
+          await bumpAuditAndEmit(deps, { action: 'endpoint.enabled', endpoint_id, actor_instance_id: actor,
+            detail: 'enabled by operator for a monthly document checklist', broadcast_op: 'enable' });
+        }
+        return result;
+      },
+      'reception.document_checklist.change': async (args, client) => {
+        const method = 'reception.document_checklist.change';
+        const uploads = documentUploadsFor(deps, client, method);
+        const actor = requireCallerInstance(client, method);
+        if (args?.action === 'create') {
+          const { endpoint_id, share_url_once } = uploads.shareChecklist(args.target, args.items, {
+            actor, baseUrl: requirePublicShareBaseUrl(deps, method), pepper: deps.getPepper(),
+            checkEnable: (endpoint, now) => runPreflightEnable(deps, endpoint, now, method),
+          });
+          await bumpAuditAndEmit(deps, { action: 'endpoint.created', endpoint_id, actor_instance_id: actor,
+            detail: 'kind=drop_link, purpose=document_checklist', broadcast_op: 'create' });
+          await bumpAuditAndEmit(deps, { action: 'endpoint.enabled', endpoint_id, actor_instance_id: actor,
+            detail: 'enabled by operator for a document checklist', broadcast_op: 'enable' });
+          return { view: uploads.readChecklist({ target: args.target }), share_url_once };
+        }
+        if (args?.action === 'revoke') {
+          const view = uploads.readChecklist({ target: args.target });
+          if (!view.active || view.active.endpoint_id !== args.endpoint_id) {
+            throw new RpcError('document_request_changed', 'This link changed. Refresh the checklist.', 409);
+          }
+          await handleReceptionEndpointRevoke(deps, { endpoint_id: args.endpoint_id, reason: 'document_checklist_revoked' }, client);
+          return { view: uploads.readChecklist({ target: args.target }) };
+        }
+        throw new RpcError('bad_request', 'Choose a shared checklist action.', 400);
+      },
       'reception.endpoint.enable': async (args, client) =>
         handleReceptionEndpointEnable(
           deps,
@@ -4783,6 +5397,42 @@ export const makeReceptionHandlers = (
           args as ReceptionEndpointAccessLogInput,
           client ? { instance_id: client.instance_id ?? null } : undefined,
         ),
+      'reception.endpoint.set_calendar_check': async (args, client) =>
+        handleReceptionEndpointSetCalendarCheck(
+          deps,
+          args,
+          client ? { instance_id: client.instance_id ?? null } : undefined,
+        ),
+      'reception.booking_cover.review': async (args, client) => {
+        requireCallerInstance(client, 'reception.booking_cover.review');
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        if (!deps.bookingCover) throw new RpcError('not_configured', 'Booking coverage is unavailable.', 503);
+        return deps.bookingCover.review(args);
+      },
+      'reception.booking_cover.apply': async (args, client) => {
+        const actor = requireCallerInstance(client, 'reception.booking_cover.apply');
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        if (!deps.bookingCover) throw new RpcError('not_configured', 'Booking coverage is unavailable.', 503);
+        return deps.bookingCover.apply(args, actor);
+      },
+      'reception.endpoint.set_intake_details': async (args, client) => {
+        const method = 'reception.endpoint.set_intake_details';
+        intakeDetailsFor(deps, client, method);
+        const endpoint_id = validateEndpointId(args?.endpoint_id, method);
+        const enabled = args?.allow_additional_details;
+        if (typeof enabled !== 'boolean') throw badRequest('bad_request', 'Choose whether visitors can add details.');
+        const result = deps.getStore().setIntakeDetailsEnabled(endpoint_id, enabled);
+        if (result === 'not_found') throw notFound(method, endpoint_id);
+        if (result === 'already_revoked') throw new RpcError('endpoint_already_revoked', 'This intake form has been revoked.', 409);
+        if (result === 'updated') {
+          await bumpAuditAndEmit(deps, {
+            action: 'endpoint.intake_details_updated', endpoint_id, actor_instance_id: client.instance_id!,
+            detail: enabled ? 'Visitor updates enabled' : 'Visitor updates disabled',
+            audit_id_suffix: randomUUID(), broadcast_op: 'intake_details',
+          });
+        }
+        return { ok: true };
+      },
       'reception.intake_recipe_pair.get': async (args, client) =>
         handleReceptionIntakeRecipePairGet(
           deps,
@@ -4807,6 +5457,84 @@ export const makeReceptionHandlers = (
           args as ReceptionIntakeRecipePairClearInput,
           client ? { instance_id: client.instance_id ?? null } : undefined,
         ),
+      'reception.calendar_busy.state': async (_args, client) =>
+        calendarBusySharesFor(deps, client, 'reception.calendar_busy.state').state(),
+      'reception.calendar_busy.preview': async (args, client) =>
+        calendarBusySharesFor(deps, client, 'reception.calendar_busy.preview').preview(args),
+      'reception.calendar_busy.create': async (args, client) =>
+        calendarBusySharesFor(deps, client, 'reception.calendar_busy.create').create(args),
+      'reception.calendar_busy.link': async (args, client) =>
+        calendarBusySharesFor(deps, client, 'reception.calendar_busy.link').link(args?.link_id),
+      'reception.calendar_busy.revoke': async (args, client) =>
+        calendarBusySharesFor(deps, client, 'reception.calendar_busy.revoke').revoke(args?.link_id),
+      'reception.availability_poll.get': async (args, client) =>
+        availabilityPollsFor(deps, client, 'reception.availability_poll.get').get(args?.poll_id),
+      'reception.availability_poll.list': async (args, client) =>
+        availabilityPollsFor(deps, client, 'reception.availability_poll.list').list(args?.cursor),
+      'reception.availability_poll.create': async (args, client) =>
+        availabilityPollsFor(deps, client, 'reception.availability_poll.create').create(args, deps.reschedulePollCalendar),
+      'reception.availability_poll.link': async (args, client) =>
+        availabilityPollsFor(deps, client, 'reception.availability_poll.link').link(args?.poll_id, args?.invite_id),
+      'reception.availability_poll.close': async (args, client) =>
+        availabilityPollsFor(deps, client, 'reception.availability_poll.close').close(args?.poll_id),
+      'reception.availability_poll.choose': async (args, client) => {
+        const polls = availabilityPollsFor(deps, client, 'reception.availability_poll.choose');
+        if (!deps.checkAvailabilityPollCalendar) throw new RpcError('not_configured', 'Connect a calendar that can send invitations.', 503);
+        return polls.choose(args, deps.checkAvailabilityPollCalendar, deps.reschedulePollCalendar);
+      },
+      'reception.availability_poll.draft': async (args, client) =>
+        availabilityPollsFor(deps, client, 'reception.availability_poll.draft').reopenDraft(args?.poll_id, deps.reschedulePollCalendar),
+      'reception.availability_poll.reschedule': async (args, client) =>
+        availabilityPollsFor(deps, client, 'reception.availability_poll.reschedule').reschedule(args, deps.reschedulePollCalendar),
+      'reception.session_signup.events': async (args, client) =>
+        sessionSignupsFor(deps, client, 'reception.session_signup.events').events(args || undefined),
+      'reception.session_signup.list': async (args, client) =>
+        sessionSignupsFor(deps, client, 'reception.session_signup.list').list(args?.cursor),
+      'reception.session_signup.get': async (args, client) =>
+        sessionSignupsFor(deps, client, 'reception.session_signup.get').get(args?.signup_id),
+      'reception.session_signup.create': async (args, client) =>
+        sessionSignupsFor(deps, client, 'reception.session_signup.create').create(args),
+      'reception.session_signup.release': async (args, client) =>
+        sessionSignupsFor(deps, client, 'reception.session_signup.release').release(args?.signup_id, args?.reservation_id),
+      'reception.session_signup.move': async (args, client) =>
+        sessionSignupsFor(deps, client, 'reception.session_signup.move').move(args),
+      'reception.session_signup.set_attendance': async (args, client) =>
+        sessionSignupsFor(deps, client, 'reception.session_signup.set_attendance').setAttendance(args),
+      'reception.session_signup.offer_next': async (args, client) =>
+        sessionSignupsFor(deps, client, 'reception.session_signup.offer_next').offerNext(args?.signup_id, args?.waitlist_id),
+      'reception.session_signup.close': async (args, client) =>
+        sessionSignupsFor(deps, client, 'reception.session_signup.close').close(args?.signup_id),
+      'reception.session_signup.pages': async (args, client) => {
+        const service = sessionSignupsFor(deps, client, 'reception.session_signup.pages');
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return service.pages(args);
+      },
+      'reception.booking_waitlist.get': async (args, client) =>
+        bookingWaitlistFor(deps, client, 'reception.booking_waitlist.get').view(args?.endpoint_id, args?.date),
+      'reception.booking_waitlist.set_enabled': async (args, client) => {
+        bookingWaitlistFor(deps, client, 'reception.booking_waitlist.set_enabled').setEnabled(args?.endpoint_id, args?.enabled);
+        return { ok: true };
+      },
+      'reception.booking_waitlist.offer': async (args, client) =>
+        bookingWaitlistFor(deps, client, 'reception.booking_waitlist.offer').offer(args?.endpoint_id, args ?? {}),
+      'reception.booking_waitlist.draft_email': async (args, client) =>
+        bookingWaitlistFor(deps, client, 'reception.booking_waitlist.draft_email').draftEmail(args),
+      'reception.form_correction.list': async (args, client) =>
+        formCorrectionsFor(deps, client, 'reception.form_correction.list').list(args),
+      'reception.form_correction.get': async (args, client) =>
+        formCorrectionsFor(deps, client, 'reception.form_correction.get').get(args),
+      'reception.form_correction.create': async (args, client) =>
+        formCorrectionsFor(deps, client, 'reception.form_correction.create').create(args),
+      'reception.form_correction.apply': async (args, client) =>
+        formCorrectionsFor(deps, client, 'reception.form_correction.apply').apply(args),
+      'reception.form_correction.cancel': async (args, client) =>
+        formCorrectionsFor(deps, client, 'reception.form_correction.cancel').cancel(args),
+      'reception.intake_details.list': async (args, client) =>
+        intakeDetailsFor(deps, client, 'reception.intake_details.list').list(args),
+      'reception.intake_details.get': async (args, client) =>
+        ({ note: await intakeDetailsFor(deps, client, 'reception.intake_details.get').get(args) }),
+      'reception.intake_details.review': async (args, client) =>
+        intakeDetailsFor(deps, client, 'reception.intake_details.review').review(args),
       'reception.emergency_disable_all': async (args, client) =>
         handleReceptionEmergencyDisableAll(
           deps,

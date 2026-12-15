@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { date_diff, date_format, date_add, date_parse, is_past, is_future, date_period } from '../date.js';
+import { date_diff, date_format, date_add, date_align, date_parse, is_past, is_future, date_period } from '../date.js';
 import { ctx } from './helpers.js';
 
 // now = 2026-04-08T12:00:00Z
@@ -28,6 +28,22 @@ describe('date_add', () => {
   it('subtracts with negative amount', () => {
     const r = date_add({ date: '2026-04-08T12:00:00Z', amount: -2, unit: 'days' }, c) as string;
     expect(r).toContain('2026-04-06');
+  });
+});
+
+describe('date_align', () => {
+  const bounds = { min: '2027-05-01', max: '2027-05-31', interval_days: 7 };
+  it('aligns a civil day in either direction and preserves exact in-range dates', () => {
+    expect(date_align({ ...bounds, date: '2027-07-14' }, c)).toBe('2027-05-26');
+    expect(date_align({ ...bounds, date: '2027-04-28' }, c)).toBe('2027-05-05');
+    expect(date_align({ ...bounds, date: '2027-05-01' }, c)).toBe('2027-05-01');
+    expect(date_align({ date: '2027-07-14', max: bounds.max, interval_days: 7 }, c)).toBe('2027-05-26');
+  });
+  it('returns null for impossible windows and invalid calendar operands', () => {
+    expect(date_align({ ...bounds, date: '2027-07-14', min: '2027-05-27' }, c)).toBeNull();
+    expect(date_align({ ...bounds, date: '2027-07-14', min: '2027-06-01' }, c)).toBeNull();
+    expect(date_align({ ...bounds, date: '2027-07-14', interval_days: 0 }, c)).toBeNull();
+    expect(date_align({ ...bounds, date: '2027-02-29' }, c)).toBeNull();
   });
 });
 

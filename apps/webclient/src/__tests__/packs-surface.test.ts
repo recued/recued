@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   PACKS_SURFACE_ADD_ERROR_ATTR,
+  PACKS_SURFACE_ALL_PACKS_ATTR,
   PACKS_SURFACE_DETAIL_ATTR,
   PACKS_SURFACE_INSTALLED_ONLY_ERROR_ATTR,
   PACKS_SURFACE_LIST_ATTR,
@@ -536,8 +537,8 @@ describe('mountPacksSurface — Add by slug / URL header', () => {
   });
 });
 
-describe('the installed-only filter — what replaced the retired Installed tab', () => {
-  it('toggles the list source and reflects pressed state', async () => {
+describe('Packs catalogue scope', () => {
+  it('switches between the installed and all packs sources', async () => {
     const h = setup({ installedOnly: true });
     const btn = findByAttr(h.root, PACKS_SURFACE_INSTALLED_ONLY_ATTR);
     expect(btn).not.toBeNull();
@@ -550,13 +551,13 @@ describe('the installed-only filter — what replaced the retired Installed tab'
     expect(h.installedOnlyCalls).toEqual([true]);
     expect(btn!.getAttribute('aria-pressed')).toBe('true');
 
-    (btn as unknown as FakeEl).click();
+    const all = findByAttr(h.root, PACKS_SURFACE_ALL_PACKS_ATTR)!;
+    all.click();
     await vi.waitFor(() => {
-      expect(btn!.getAttribute('aria-busy')).toBeNull();
+      expect(all.getAttribute('aria-busy')).toBeNull();
     });
-    // Toggles BACK — a one-way filter would strand the user in their own packs
-    // with no route back to the catalogue.
     expect(h.installedOnlyCalls).toEqual([true, false]);
+    expect(all.getAttribute('aria-pressed')).toBe('true');
     expect(btn!.getAttribute('aria-pressed')).toBe('false');
   });
 
@@ -629,10 +630,7 @@ describe('packs surface — the toggle reflects the list-chosen default', () => 
     fire!(true);
     expect(toggle.getAttribute('aria-pressed')).toBe('true');
 
-    // 🔑 And the control is now coherent: pressing it turns the filter OFF.
-    // Before the mirror this press sent `true` — re-asserting a filter that was
-    // already on, which is why it looked like the button did nothing.
-    toggle.click();
+    findByAttr(h.root, PACKS_SURFACE_ALL_PACKS_ATTR)!.click();
     expect(h.installedOnlyCalls).toEqual([false]);
     h.surface.dispose();
   });

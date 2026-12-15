@@ -140,6 +140,32 @@ await build({
   logLevel: 'info',
 });
 
+// The classic service worker imports the same IndexedDB draft adapter as the page.
+await build({
+  entryPoints: [join(SRC, 'runtime/share-target-receiver.ts')],
+  outfile: join(OUT, 'share-target-receiver.js'),
+  bundle: true,
+  format: 'iife',
+  globalName: 'RecuedShareTarget',
+  platform: 'browser',
+  target: 'chrome120',
+  // Read the note title limit without pulling the contracts index into the worker.
+  alias: { '@recued/contracts': join(REPO_ROOT, 'packages/contracts/src/work-entities.ts') },
+  tsconfig: join(PKG_ROOT, 'tsconfig.json'),
+  sourcemap,
+  minify,
+  logLevel: 'info',
+});
+
+// Each paired server has scoped notification workers and subscriptions for the alerts it enables.
+await build({
+  entryPoints: [join(SRC, 'runtime/browser-reminder-worker.ts')],
+  outfile: join(OUT, 'browser-reminder-worker.js'),
+  bundle: true, format: 'iife', platform: 'browser', target: 'chrome120',
+  alias: { '@recued/contracts': join(REPO_ROOT, 'packages/contracts/src/browser-reminders.ts') },
+  tsconfig: join(PKG_ROOT, 'tsconfig.json'), sourcemap, minify, logLevel: 'info',
+});
+
 // D-152 § A.16 — emit the integrity manifest. Walk every file now in
 // build/ (recursive; the tree is flat today but a future asset folder
 // stays covered), hash it, and write the sorted manifest LAST so it

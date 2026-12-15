@@ -25,6 +25,7 @@ import {
 } from './discover-model.js';
 import {
   DISCOVER_PANEL_ACTION_ATTR,
+  DISCOVER_PANEL_FILTER_TRIGGER_ATTR,
   DISCOVER_PANEL_CARD_ATTR,
   DISCOVER_PANEL_PAGE_ATTR,
   DISCOVER_PANEL_SEARCH_ATTR,
@@ -71,6 +72,7 @@ export const PACK_BROWSE_CONTINUITY_KEY = 'packs:browse';
 interface PackBrowseContinuityFilter {
   readonly query: DiscoverQuery;
   readonly installedOnly: boolean;
+  readonly filtersOpen?: boolean;
 }
 
 /** One roster pack the union corpus + install-state join read. Only the display
@@ -130,7 +132,7 @@ export interface MountPackDiscoveryOptions {
   /** Open a pack's `#packs/<slug>` detail — every card (body + action) opens the
    *  detail, which owns install / uninstall / grants (a pack install carries
    *  permissions so it can't be one-click). Navigate mode: no inline install. */
-  onSelect: (slug: string) => void;
+  onSelect: (slug: string, opener?: HTMLElement) => void;
   /** Read-only card preview owned by the unified Packs surface. */
   onPreview?: (content: ListPreviewContent, opener: HTMLElement) => void;
   listInstalled: PackInstalledListCaller;
@@ -554,6 +556,9 @@ export const mountPackDiscovery = (
     if (active?.hasAttribute?.(DISCOVER_PANEL_SEARCH_ATTR) === true) {
       return { focusKind: 'search' };
     }
+    if (active?.hasAttribute?.(DISCOVER_PANEL_FILTER_TRIGGER_ATTR) === true) {
+      return { focusKind: 'filters' };
+    }
     if (active?.hasAttribute?.(DISCOVER_PANEL_SORT_ATTR) === true) {
       return { focusKind: 'sort' };
     }
@@ -804,6 +809,7 @@ export const mountPackDiscovery = (
    *  this server has installed. So the toggle swaps the SOURCE instead — the
    *  roster `packs.list` already loads for the badges, searched by the same local
    *  engine the pinned strip uses, so search / sort / facets keep working over it. */
+  let filtersOpen = hasRememberedFilter && rememberedFilter.filtersOpen === true;
   let installedOnly = hasRememberedFilter
     ? rememberedFilter.installedOnly
     : false;
@@ -832,7 +838,7 @@ export const mountPackDiscovery = (
     const query = panelRef?.getQuery();
     if (query !== undefined) {
       updateListContinuity(doc, PACK_BROWSE_CONTINUITY_KEY, {
-        filter: { query, installedOnly },
+        filter: { query, installedOnly, filtersOpen },
       });
     }
   };
@@ -1005,7 +1011,7 @@ export const mountPackDiscovery = (
     ...(hasRememberedFilter ? { initialQuery: rememberedFilter.query } : {}),
     onQueryChange: (query) => {
       updateListContinuity(doc, PACK_BROWSE_CONTINUITY_KEY, {
-        filter: { query, installedOnly },
+        filter: { query, installedOnly, filtersOpen },
         ...browseFocusPatch(),
       });
     },
@@ -1013,6 +1019,15 @@ export const mountPackDiscovery = (
     description: (r) => r.description,
     badges: (r) => packBadges(r, preInstallSlugs(), unrunnableSlugs, programsBySlug, connectionNeedsBySlug, usesMissingBySlug, thingsMissingBySlug),
     metaLine: packMeta,
+    compactFilters: true,
+    initialFiltersOpen: filtersOpen,
+    onFiltersOpenChange: (open) => {
+      filtersOpen = open;
+      updateListContinuity(doc, PACK_BROWSE_CONTINUITY_KEY, {
+        filter: { query: panel.getQuery(), installedOnly, filtersOpen },
+        focusKind: 'filters',
+      });
+    },
     filterGroups: [
       { key: 'service_kind', label: 'Kind' },
       { key: 'pack_kind', label: 'Type' },
@@ -1051,11 +1066,16 @@ export const mountPackDiscovery = (
       await panel.whenIdle();
       if (ownsRestore?.() === false) return;
       const focusKind = remembered?.focusKind;
+      if (focusKind === 'add-pack' || focusKind === 'installed-toggle') return;
       const focusedId = remembered?.focusedId;
       let target: HTMLElement | null = null;
       if (focusKind === 'search') {
         target = opts.host.querySelector?.(
           `[${DISCOVER_PANEL_SEARCH_ATTR}]`,
+        ) as HTMLElement | null;
+      } else if (focusKind === 'filters') {
+        target = opts.host.querySelector?.(
+          `[${DISCOVER_PANEL_FILTER_TRIGGER_ATTR}]`,
         ) as HTMLElement | null;
       } else if (focusKind === 'sort') {
         target = opts.host.querySelector?.(
@@ -1078,6 +1098,7 @@ export const mountPackDiscovery = (
       const fallback = opts.host.querySelector?.(
         `[${DISCOVER_PANEL_SEARCH_ATTR}]`,
       ) as HTMLElement | null | undefined;
+      if (target && !filtersOpen && (focusKind === 'sort' || focusKind === 'filter')) panel.revealFilters();
       (target ?? fallback)?.focus?.({ preventScroll: true });
     },
     /** Register for state the LIST decides on its own — today only the
@@ -1093,7 +1114,7 @@ export const mountPackDiscovery = (
       installedOnlyUserSet = true;
       if (installedOnly === on) {
         updateListContinuity(doc, PACK_BROWSE_CONTINUITY_KEY, {
-          filter: { query: panel.getQuery(), installedOnly },
+          filter: { query: panel.getQuery(), installedOnly, filtersOpen },
         });
         return;
       }
@@ -1106,7 +1127,7 @@ export const mountPackDiscovery = (
         await ensureRoster();
         await panel.refresh();
         updateListContinuity(doc, PACK_BROWSE_CONTINUITY_KEY, {
-          filter: { query: panel.getQuery(), installedOnly },
+          filter: { query: panel.getQuery(), installedOnly, filtersOpen },
         });
       } catch (error) {
         installedOnly = previous;

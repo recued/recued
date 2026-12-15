@@ -5,9 +5,11 @@ import {
   createAuditLogStore,
   createInMemoryCollection,
 } from '@recued/storage';
-import { WEBHOOK_PROFILE_REGISTRY } from '@recued/contracts';
+import { WEBHOOK_PROFILE_REGISTRY, type WebhookEnvironment } from '@recued/contracts';
 import { handleAuditExportPage } from '../audit-export-handler.js';
 import { ensureMemorySchema } from '../memory-schema.js';
+import { createWebhookDeliveryExpectationAlerts } from '../webhook-delivery-expectation-alerts.js';
+import { handleWebhookDeliveryExpectationSet } from '../webhook-ingress-handler.js';
 import {
   DEFAULT_WEBHOOK_DEDUP_RETENTION_MS,
   WebhookDeliveryStoreError,
@@ -44,6 +46,8 @@ interface Harness {
 }
 
 const makeHarness = async (input: {
+  environment?: WebhookEnvironment;
+  initialNow?: number;
   payloadRetentionMs?: number;
   dedupRetentionMs?: number;
   rejectionRetentionMs?: number;
@@ -55,7 +59,7 @@ const makeHarness = async (input: {
 } = {}): Promise<Harness> => {
   const db = new Database(':memory:');
   databases.push(db);
-  let stamp = 2_000_000_000_000;
+  let stamp = input.initialNow ?? 2_000_000_000_000;
   let payloadUnlocked = true;
   let deliverySequence = 0;
   let eventSequence = 0;
@@ -74,7 +78,7 @@ const makeHarness = async (input: {
   const ingress = ingressStore.create({
     display_name: 'Generic delivery test',
     profile_id: 'generic.static-header-token.v1',
-    environment: 'test',
+    environment: input.environment ?? 'test',
     paired_connection_id: null,
     registration_mode: 'manual',
     selected_event_types: ['delivery'],
@@ -140,6 +144,7 @@ const makeHarness = async (input: {
 const acceptedInput = (
   harness: Harness,
   input: {
+    environment?: WebhookEnvironment;
     deliveryKey?: string;
     eventKey?: string;
     eventType?: string;
@@ -152,7 +157,7 @@ const acceptedInput = (
 ): WebhookAcceptedDeliveryInput => ({
   ingress_id: input.ingressId ?? harness.ingressId,
   profile_id: 'generic.static-header-token.v1',
-  environment: 'test',
+  environment: input.environment ?? 'test',
   received_at: input.receivedAt ?? 2_000_000_000_000,
   delivery_dedup_key: input.deliveryKey ?? 'delivery-1',
   raw_body_sha256: 'a'.repeat(64),
@@ -184,6 +189,101 @@ const acceptedInput = (
 
 const tableCount = (db: Database.Database, table: string): number =>
   (db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count;
+
+describe('Expected webhook deliveries', () => {
+  const settings = { event_type: 'delivery', weekdays: [1, 2, 3, 4], cutoff: '17:00', time_zone: 'America/Los_Angeles' };
+  const owner = { instance_id: 'owner-webclient' };
+
+  it('tracks accepted events across local days and alerts once while a deadline is missing', async () => {
+    let at = Date.parse('2026-12-07T15:00:00Z');
+    let failAccept = false;
+    const harness = await makeHarness({
+      environment: 'custom', initialNow: at,
+      beforeAcceptCommit: () => { if (failAccept) throw new Error('fixture rollback'); },
+    });
+    const { db, deliveryStore, ingressStore, ingressId } = harness;
+    const store = deliveryStore.deliveryExpectations!;
+    const deps = { store: ingressStore, deliveryExpectations: store };
+    const time = (iso: string) => { at = Date.parse(iso); harness.setNow(at); };
+    const accept = (deliveryKey: string, eventKey: string, eventType?: string) => deliveryStore.accept(acceptedInput(harness, {
+      environment: 'custom', receivedAt: at, deliveryKey, eventKey, ...(eventType ? { eventType } : {}),
+    }));
+    const mondayCutoff = Date.parse('2026-12-08T01:00:00Z');
+    const tuesdayCutoff = Date.parse('2026-12-09T01:00:00Z');
+    const { ingress } = await handleWebhookDeliveryExpectationSet(deps, { ingress_id: ingressId, expected_revision: null, settings }, owner);
+    expect(ingress.delivery_expectation).toMatchObject({ status: 'waiting', cutoff_at: mondayCutoff });
+
+    await accept('wrong-type', 'other', 'other');
+    expect(store.read(ingressId)?.receipt).toBeUndefined();
+    const onTime = await accept('monday', 'event-monday');
+    expect(store.read(ingressId)).toMatchObject({ status: 'received', receipt: { delivery_id: onTime.delivery.delivery_id, received_at: at } });
+
+    time('2026-12-08T15:00:00Z');
+    expect((await accept('monday', 'event-monday')).duplicate_delivery).toBe(true);
+    expect((await accept('tuesday-envelope', 'event-monday')).fresh_events).toEqual([]);
+    failAccept = true;
+    await expect(accept('uncommitted', 'uncommitted')).rejects.toThrow('fixture rollback');
+    expect(store.read(ingressId)).toMatchObject({ status: 'waiting', cutoff_at: tuesdayCutoff });
+    expect(store.read(ingressId)?.receipt).toBeUndefined();
+    failAccept = false;
+
+    const auditLog = createAuditLogStore(createInMemoryCollection(), createInMemoryCollection());
+    const notify = vi.fn(async () => {});
+    let quiet = true;
+    const runtime = (activeStore = store) => createWebhookDeliveryExpectationAlerts({
+      store: activeStore, auditLog, notifier: { notify }, canRun: () => true,
+      isQuiet: () => quiet, getPublicBaseUrl: () => 'https://recued.example', now: () => at,
+    });
+    time('2026-12-09T01:00:00Z');
+    const alerts = runtime();
+    await alerts.tick();
+    expect(notify).not.toHaveBeenCalled();
+    quiet = false;
+    await alerts.tick();
+    const reopenedStore = createWebhookDeliveryStore(db, { now: () => at }).deliveryExpectations!;
+    await runtime(reopenedStore).tick();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Expected webhook delivery missing',
+      link_url: `https://recued.example/#connections/webhooks/webhook/${ingressId}`,
+    }), undefined, expect.objectContaining({ persisted_activity_id: expect.any(String) }));
+    expect(await auditLog.listActivities()).toHaveLength(1);
+    expect(store.read(ingressId)).toMatchObject({ status: 'missing', cutoff_at: tuesdayCutoff });
+
+    time('2026-12-09T02:00:00Z');
+    const late = await accept('late', 'event-late');
+    expect(store.read(ingressId)).toMatchObject({ status: 'received_late', cutoff_at: tuesdayCutoff,
+      receipt: { delivery_id: late.delivery.delivery_id, received_at: at } });
+
+    time('2026-12-09T15:00:00Z');
+    ingressStore.disable(ingressId);
+    time('2026-12-10T03:00:00Z');
+    expect(store.read(ingressId)).toMatchObject({ status: 'paused', pause_reason: 'webhook_unavailable' });
+    await alerts.tick();
+    ingressStore.enable(ingressId);
+    expect(store.read(ingressId)).toMatchObject({ status: 'waiting', next_cutoff_at: Date.parse('2026-12-11T01:00:00Z') });
+    await alerts.tick();
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks owner authority, event selection, and revision before changing the expectation', async () => {
+    const { deliveryStore, ingressStore, ingressId } = await makeHarness({ environment: 'live' });
+    const deps = { store: ingressStore, deliveryExpectations: deliveryStore.deliveryExpectations! };
+    const request = { ingress_id: ingressId, expected_revision: null, settings };
+    await expect(handleWebhookDeliveryExpectationSet(deps, request, undefined)).rejects.toMatchObject({ code: 'permission_denied' });
+    await expect(handleWebhookDeliveryExpectationSet(deps, { ...request, settings: { ...settings, event_type: 'other' } }, owner))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+    const created = await handleWebhookDeliveryExpectationSet(deps, request, owner);
+    await expect(handleWebhookDeliveryExpectationSet(deps, request, owner)).resolves.toMatchObject({
+      ingress: { delivery_expectation: { revision: created.ingress.delivery_expectation!.revision } },
+    });
+    await expect(handleWebhookDeliveryExpectationSet(deps, { ...request, settings: null }, owner))
+      .rejects.toMatchObject({ code: 'resource_changed' });
+    await expect(handleWebhookDeliveryExpectationSet(deps, {
+      ...request, settings: null, expected_revision: created.ingress.delivery_expectation!.revision,
+    }, owner)).resolves.toMatchObject({ ingress: { delivery_expectation: null } });
+  });
+});
 
 describe('D-201 Slices 2 / 5B2B durable webhook delivery store', () => {
   it('fails construction when actual retention cannot honor every registered profile horizon', () => {

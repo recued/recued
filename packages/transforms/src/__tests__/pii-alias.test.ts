@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   createLedger,
+  isVirtualPlace,
   createCounters,
   getOrAllocate,
   aliasIdentifierField,
@@ -280,6 +281,25 @@ describe('aliasIdentifierField — phone suffix composition', () => {
 });
 
 /* ──────────────── Address — structured input + parse-fail fallback ──────────────── */
+
+describe('aliasIdentifierField — a meeting held online is no place (2026-11-30, the season drive)', () => {
+  it('passes the virtual-place words whole and alone, in any case, and keeps them out of the ledger', () => {
+    for (const word of ['Online', 'online', '  ONLINE ', 'Remote', 'Zoom', 'Google  Meet', 'Microsoft Teams Meeting', 'Phone call']) {
+      const l = createLedger('s1');
+      expect(aliasIdentifierField(l, 'address', word)).toBe(word);
+      expect(l.byKindRealValue.size).toBe(0);
+    }
+  });
+
+  it('aliases a place beside them, a link, a near word, and the same words in any other field kind', () => {
+    for (const place of ['Online / 12 High St, Dublin', 'Zoom room 4, Office', 'https://zoom.us/j/123456789', 'Onlinestraße 4', 'Office, Grand Canal Dock']) {
+      expect(aliasIdentifierField(createLedger('s1'), 'address', place)).toMatch(/^pii\.(?:Address|Url)\d/);
+    }
+    expect(aliasIdentifierField(createLedger('s1'), 'name', 'Online')).toBe('pii.Person1');
+    expect(isVirtualPlace('Online')).toBe(true);
+    expect(isVirtualPlace('Online meeting room')).toBe(false);
+  });
+});
 
 describe('aliasIdentifierField — address suffix composition', () => {
   it('structured US address → pii.Address1.san-francisco.ca.usa', () => {

@@ -2,22 +2,33 @@ import { createTripDetailsStore, tripFromSource } from '../storage/trip-details-
 import { createHash } from 'node:crypto';
 import { canonicalRecipeDefinition, canonicalJsonString } from '@recued/recipes';
 import type Database from 'better-sqlite3';
-import { OCCASION_TIME, occasionIsPrivate, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, assetConditionHolds, normalizeAssetDocumentDetails, isAssetDate, assetDateAt, calendarDayMs, kernelOpForBackingSlug, occasionNextDate, PROACTIVE_PROPOSAL_KINDS, PURSUIT_CLASS_ID, shiftAssetDate, zonedWallClockToEpochMs, type Asset, type AssetCreateInput, type AssetPatch, type AssetReading, type AssetRule, type ExecutionSource,
-  type ProactiveProposal, type SituationRef, type YoursAssetSummary, type YoursCommand, type YoursCommandResult, type YoursReadRequest, type YoursSnapshot,
+import { OCCASION_TIME, occasionIsPrivate, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, assetConditionHolds, normalizeAssetDocumentDetails, isAssetDate, assetDateAt, calendarDayMs, kernelOpForBackingSlug, occasionNextDate, PROACTIVE_PROPOSAL_KINDS, PURSUIT_CLASS_ID, PURSUIT_OFF, pursuitHowOften, pursuitIsMilestone, YOURS_PURSUIT_HISTORY_DEFAULT, YOURS_PURSUIT_HISTORY_MAX, YOURS_PURSUIT_TASKS_MAX, shiftAssetDate, zonedWallClockToEpochMs, type Asset, type AssetCreateInput, type AssetPatch, type AssetReading, type AssetRule, type ExecutionSource,
+  type ProactiveProposal, type SituationRef, type YoursAssetLendingAvailability, type YoursAssetLendingSearch, type YoursAssetSummary, type YoursCommand, type YoursCommandResult, type YoursReadRequest, type YoursSnapshot,
   BODY_CLASS_ID, WEARABLE_CLASS_ID, BODY_GOAL_SETTING, BODY_RANGES_SETTING, bodyGoalWay, isBodyGoalField, readBodyGoal, readBodyRanges, type BodyGoal, type BodyGoalField,
   type BodyGoalProgress, type BodyRange } from '@recued/contracts';
 import type { ConnectionRow } from '@recued/contracts';
+import type { AssetReadingCorrectionReviewRequest, AssetReadingHistoryRequest } from '@recued/contracts';
+import type { Episode } from '@recued/contracts';
+import { pursuitOutline, PURSUIT_OUTLINE_READ } from './pursuit-outline.js';
 import type { NotificationBlock } from '@recued/notification';
 import { assetSummaryHistoryFields, type WorkEntityStore } from '../storage/work-entity-store.js';
+import { createAssetLoanStore, openAssetLoan, validateAssetReservationDates } from '../storage/asset-loan-store.js';
+import { createAssetReplacementStore } from '../storage/asset-replacement-store.js';
+import { createAssetContentsCheckStore } from '../storage/asset-contents-check-store.js';
+import { createAssetInventoryStore } from '../storage/asset-inventory-store.js';
 import { createAssetOccurrenceStore, type AssetOccurrence } from '../storage/asset-occurrence-store.js';
 import { createSituationDismissalStore, situationItemKey, situationKindKey } from '../storage/situation-dismissal-store.js';
 import { createOccurrenceReminderStore } from '../storage/occurrence-reminder-store.js';
 import { createProactiveProposalStore } from '../storage/proactive-proposal-store.js';
-import { createProactiveHistoryStore } from '../storage/proactive-history-store.js';
+import { createProactiveHistoryStore, EPISODE_REASON_MAX, type ContactInteractionPage } from '../storage/proactive-history-store.js';
+import type { ClosingRecords } from './closing-records.js';
+import { pauseUntilFits } from './pursuit-pause.js';
+import { createContactInteractions } from './contact-interactions.js';
 import { createSphereStore, type SphereStore } from '../storage/sphere-store.js';
 import type { SituationStore } from '../storage/situation-store.js';
 import type { MailFactStore } from '../storage/mail-fact-store.js';
 import { LINK_TABLE, type AnnotationStore } from '../storage/annotation-store.js';
+import type { FileAttachmentLifecycle } from '../storage/file-attachment-lifecycle.js';
 import type { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
 import { createAssetClassStore, assetClassPatch } from './asset-classes.js';
 import { typeIdsNamedLike, typesARecipeActsOn } from '../next-steps/thing-steps.js';
@@ -47,6 +58,7 @@ import { assetContextWriters, createAssetFactContextReader } from './asset-fact-
 import { createAssetWriterSetup, type AssetWriterSetup, type AssetWriterRuntime } from './asset-writer-setup.js';
 import { createBodySummarySetup, type BodySummarySetup } from './body-summary-setup.js';
 import { createWearableCheckSetup, type WearableCheckSetup } from './wearable-check-setup.js';
+import { pursuitPartsCounted } from './pursuit-schedule.js';
 import { compareSavedAssetReading } from '../asset-reading-comparison.js';
 
 /** "Never this kind" names what stops, in the owner's words; a mail fact kind as the learner names it. */
@@ -81,7 +93,9 @@ export interface YoursServiceDeps {
   spheres?: SphereStore;
   mailFacts?: MailFactStore;
   annotations?: AnnotationStore;
+  fileEvidence?: Pick<FileAttachmentLifecycle, 'retainEvidence' | 'rootId' | 'configured' | 'selection'>;
   episodeRuntime?: EpisodeRuntime;
+  contacts?: ContactStore;
   connections?(): readonly ConnectionRow[];
   homeAssistant?: import('./household-home-assistant.js').HouseholdHomeAssistant;
   /** D-407 slice 4 — each occasion's own calendar event as last written. Absent: this server writes none, and the
@@ -104,6 +118,10 @@ export interface YoursServiceDeps {
   /** D-343 slice 4 (ruling 20) — opens a conversation in the app holding a notice (`chat-notices.ts`
    *  `openNoticeConversation`), for Today's "Close the day". Absent ⇒ Today offers no button. */
   openNoticeConversation?(notice: { title: string; text: string }): Promise<{ session_id: string; message_id: string }>;
+  /** 2026-12-11 (D-342 §53) — the owner's days as the chat records them (`createClosingRecords`): a pause started on a
+   *  pursuit's page is kept there, as the chat's no until a day is. Read when used, as the composition makes them after this
+   *  service. Absent ⇒ a pursuit's page cannot pause it. */
+  closingRecords?(): ClosingRecords | undefined;
 }
 /** Where the owner forwards proof: the address with `+done` of each mailbox whose
  * mail can propose (`mail:<slug>` on). An address already carrying a tag cannot
@@ -118,6 +136,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
   const now = deps.now ?? Date.now;
   const proposals = createProactiveProposalStore(deps.db);
   const history = createProactiveHistoryStore(deps.db, proposals);
+  const contactInteractions = deps.contacts && createContactInteractions(deps.db, history, deps.contacts, now);
   const classes = createAssetClassStore(deps.db);
   const trips = createTripDetailsStore(deps.db);
   const household = createHouseholdDeliveryStore(deps.db);
@@ -152,16 +171,37 @@ export const createYoursService = (deps: YoursServiceDeps) => {
   // §15.3 — the asset page names its holder. The picker stores a contact id, or an
   // email for a contact without one, as mail-proof reads it.
   let contactStore: ContactStore | undefined;
+  const savedContact = (id: string) =>
+    (contactStore ??= createContactStore(deps.db)).getByContactIdResolved(id) ?? contactStore.get(id);
   const holderOf = (id: string): NonNullable<YoursSnapshot['holder']> => {
-    const contact = (contactStore ??= createContactStore(deps.db)).getByContactIdResolved(id) ?? contactStore.get(id);
+    const contact = savedContact(id);
     return { contact_id: id, name: contact ? contact.name ?? contact.email : null };
   };
+  const assetDay = (at: number) => assetDateAt(at, deps.timeZone?.() ?? 'UTC');
+  const contentsChecks = createAssetContentsCheckStore(deps.db, deps.work);
+  const loans = createAssetLoanStore(deps.db, deps.work, id => {
+    const contact = savedContact(id);
+    return contact && !contact.merged_into ? { contact_id: contact.contact_id ?? contact.email, name: contact.name ?? contact.email } : null;
+  }, assetDay, contentsChecks, deps.fileEvidence);
+  const inventory = createAssetInventoryStore(deps.db, deps.work, loans.inventoryCustody);
+  const publishLoanChange = async (changed: ReturnType<typeof loans.recordReturn>) => {
+    if (!changed) return;
+    deps.dispatchers.ruleAssetWritten(changed.after, changed.before);
+    await deps.occurrences.reconcileAsset(changed.after.id);
+  };
+  const replacements = createAssetReplacementStore(deps.db, deps.work);
   const ownerArgs = (owner: ExecutionSource) => ({ origin_execution_source: owner, source: { kind: 'owner' as const, ref: 'paired-owner' } });
   const silencesClock = (rule: AssetRule | undefined): boolean => !rule?.enabled || rule.muted || !rule.reaction.notify || rule.consequence !== 'floor'
     || rule.when.kind !== 'condition' && !rule.schedule.before.length && !rule.schedule.on_day;
   const update = (id: string, patch: AssetPatch, owner: ExecutionSource) => deps.dispatchers.assetUpdate({ ...patch, id, ...ownerArgs(owner) });
-  const saveRule = async (asset_id: string, rule: AssetRule, owner: ExecutionSource, confirmFloor = false) => {
+  const saveRule = async (asset_id: string, rule: AssetRule, owner: ExecutionSource, confirmFloor = false,
+    expectedMileage?: Extract<YoursCommand, { action: 'rule.save' }>['expected_mileage_service']) => {
     const current = asset(asset_id); const previous = current.rules.find(row => row.id === rule.id);
+    const mileage = (previous?.when.kind === 'interval' ? previous.when.mileage : undefined) ?? null;
+    if (expectedMileage && ((current.dates.last_serviced_on ?? null) !== expectedMileage.serviced_on
+      || JSON.stringify(mileage) !== JSON.stringify(expectedMileage.mileage)))
+      throw new Error('The service schedule changed. Reopen this rule and review the odometer.');
+
     if (previous?.consequence === 'floor' && previous.enabled && !previous.muted
       && silencesClock(rule) && !confirmFloor) {
       throw new Error('Confirm stopping this safety, legal or travel clock');
@@ -398,7 +438,8 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         explanation: 'Done closed the original task. Confirm the actual service date and, for a usage clock, its service reading before the clock advances.',
         confidence: 'high', origin: 'owner', subject: { collection: 'asset', id: completedAsset.id }, sources: [{ collection: 'asset', id: completedAsset.id }],
         payload: { occurrence_id: row.id, asset_id: completedAsset.id, rule_id: row.rule_id,
-          ...(completedRule.when.kind === 'objective' ? { unit: completedRule.when.unit } : {}) } }, now());
+          ...(completedRule.when.kind === 'objective' ? { unit: completedRule.when.unit }
+            : completedRule.when.kind === 'interval' && completedRule.when.mileage ? { unit: completedRule.when.mileage.unit } : {}) } }, now());
       else { const old = proposals.byKey(keyCompletion); if (old?.state === 'proposed') proposals.outcome(old.id, 'retracted', now()); }
       if (!row.question) continue;
       const commitment = row.commitment_id ? deps.work.readCommitment(row.commitment_id) : null;
@@ -593,6 +634,9 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     if (id === other_id) throw new Error('Choose two different assets');
     const current = asset(id); const other = asset(other_id);
     if (merge) {
+      if (openAssetLoan(deps.db, other.id) || loans.hasOpenKitLoan(other)) throw new Error('Record the return on the duplicate asset before merging it.');
+      if (loans.hasUpcomingReservations(other, assetDay(now())))
+        throw new Error('Cancel the duplicate asset’s upcoming reservations before merging it.');
       const hasLinks = !!deps.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='link'").get();
       if (hasLinks && !deps.annotations) throw new Error('The attachment store is unavailable; retry the merge when it is ready');
       // Re-point references, keeping both source rows and their history. The
@@ -856,22 +900,156 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       }
       case 'goal.set': return setGoal(input, owner);
       case 'range.set': return setRange(input, owner);
+      case 'asset.change_return_date':
+        loans.changeReturnDate(input, now());
+        return { id: input.id, message: input.due_on ? 'Return date updated.' : 'Return date cleared.' };
+      case 'asset.lending_block.save':
+        loans.saveBlock(input, now());
+        return { id: input.asset_id, message: input.block ? 'Blocked dates updated.' : 'Lending dates blocked.' };
+      case 'asset.lending_block.clear':
+        loans.clearBlock(input);
+        return { id: input.asset_id, message: 'Blocked dates cleared.' };
+      case 'asset.lending.pause':
+        loans.savePause(input, now());
+        return { id: input.asset_id, message: 'Lending paused.' };
+      case 'asset.lending.resume':
+        loans.resume(input, now());
+        return { id: input.asset_id, message: 'Lending resumed.' };
+      case 'asset.repair.report':
+        loans.reportRepair(input, now());
+        return { id: input.asset_id, message: 'Damage recorded. Lending is paused for repair.' };
+      case 'asset.repair.recheck':
+        loans.recheckRepair(input, now());
+        return { id: input.asset_id, message: 'Recheck recorded. Repair hold cleared.' };
+      case 'asset.reserve':
+        loans.reserve(input, now());
+        return { id: input.id, message: 'Reservation saved.' };
+      case 'asset.reservation.edit':
+        loans.editReservation(input, now());
+        return { id: input.id, message: 'Reservation updated.' };
+      case 'asset.reservation.move':
+        loans.moveReservation(input, now());
+        return { id: input.target_asset_id, message: 'Reservation moved.' };
+      case 'asset.reservation.cancel':
+        loans.cancelReservation(input);
+        return { id: input.id, message: 'Reservation cancelled.' };
+      case 'asset.reservation.transfer': {
+        const change = loans.transferReservation(input, ownerArgs(owner).source, now());
+        await publishLoanChange(change);
+        return { id: input.id, message: 'Loan transferred.' };
+      }
+      case 'asset.return_with_check': {
+        const result = loans.recordCheckedReturn(input, ownerArgs(owner).source, now());
+        await publishLoanChange(result.change);
+        return { id: input.id, message: input.repair ? 'Return and damage recorded. A repair hold was saved.'
+          : result.paused ? 'Return and contents check recorded. Lending is paused.' : 'Return and contents check recorded.' };
+      }
+      case 'asset.lend':
+      case 'asset.return':
+      case 'asset.reservation.checkout': {
+        const source = ownerArgs(owner).source;
+        const at = now();
+        const changed = input.action === 'asset.lend' ? loans.lend(input, source, at)
+          : input.action === 'asset.return' ? loans.recordReturn(input, source, at) : loans.checkoutReservation(input, source, at);
+        await publishLoanChange(changed);
+        return { id: input.id, message: input.action === 'asset.return'
+          ? input.repair ? 'Return and damage recorded. Lending is paused for repair.' : 'Return recorded.'
+          : 'Loan recorded.' };
+      }
+      case 'asset.check_contents':
+        contentsChecks.save(input, now());
+        return { id: input.asset_id, message: 'Contents check saved.' };
+      case 'asset.service.log': {
+        const files = deps.fileEvidence;
+        const saved = await deps.occurrences.logServiceVisit(input, files?.configured() ? selection => {
+          const { file_id, selection_revision } = selection;
+          const { filename } = files.selection(file_id);
+          const retained = files.retainEvidence(input.asset_id, file_id, selection_revision);
+          return { file_id: retained.id, filename };
+        } : undefined);
+        return { id: input.asset_id, message: saved.advanced ? 'Service recorded.' : 'Service added to history.' };
+      }
+      case 'asset.service.correct': {
+        await deps.occurrences.correctServiceVisit(input);
+        await deps.reminders?.reconcileClosedAsks();
+        return { id: input.asset_id, message: 'Service visit corrected.' };
+      }
+      case 'asset.service.appointment.set':
+        deps.occurrences.setServiceAppointment(input);
+        return { id: input.asset_id, message: input.event ? 'Appointment linked.' : 'Appointment link removed.' };
       case 'asset.update': {
         const previous = asset(input.id);
         if (input.patch.status && ['sold', 'lost', 'retired'].includes(input.patch.status) && input.patch.status !== previous.status && !input.confirm_retirement) throw new Error('Review the parts, contracts and open occurrences before retiring this asset');
-        await update(input.id, input.patch, owner); return { id: input.id, message: 'Asset updated.' };
+        // 2026-12-11 (D-342 §52) — a pause ended from Yours is ended at this server's time at the latest: a device clock ahead
+        //   of it would hold off a no the owner gives just after.
+        const lifted = input.patch.settings?.pause_lifted_at;
+        const patch = typeof lifted === 'number' && lifted > now() ? { ...input.patch, settings: { ...input.patch.settings, pause_lifted_at: now() } } : input.patch;
+        await update(input.id, patch, owner); return { id: input.id, message: 'Asset updated.' };
+      }
+      // 2026-12-11 (D-342 §53; the owner: "yes go ahead with 1") — a pause started on a pursuit's page: the no until a day the
+      //   chat records (`episode.record`'s `until`, §51), kept through the same closing records on today's record in the
+      //   pursuit's name. So the morning, the evening and the page read it as the chat's, it ends as the chat's does (on its
+      //   day, a session after it, its deletion, End the pause), and the chat's no of it in the same words that day is the
+      //   same record.
+      case 'pursuit.pause': {
+        const closing = deps.closingRecords?.();
+        if (closing === undefined) throw new Error('Pausing a pursuit is not available on this server');
+        const pursuit = asset(input.id);
+        if (pursuit.class_id !== PURSUIT_CLASS_ID) throw new Error(`${pursuit.name} is not a pursuit`);
+        if (pursuit.status !== 'active' && pursuit.status !== 'lent') throw new Error(`${pursuit.name} has ended: bring it back first`);
+        if (pursuitIsMilestone(pursuit)) throw new Error(`${pursuit.name} is a milestone, which has no steps of its own to pause`);
+        if (pursuitHowOften(pursuit.settings) === PURSUIT_OFF) throw new Error(`${pursuit.name}'s How often is Off, so nothing suggests it now`);
+        const day = closing.today();
+        if (!pauseUntilFits(day, input.until)) throw new Error('Pause it until a day after today, within a year. For longer, set How often to Off.');
+        const reason = typeof input.reason === 'string' ? input.reason.trim().replace(/\s+/gu, ' ') : '';
+        if (reason.length > EPISODE_REASON_MAX) throw new Error(`Say why in at most ${String(EPISODE_REASON_MAX)} characters`);
+        const served = closing.pursuit({ collection: 'asset', id: pursuit.id }, day);
+        if (served === null) throw new Error(`${pursuit.name} has ended: bring it back first`);
+        closing.record({ day, records: [{ title: pursuit.name, outcome: 'skipped', declined: true, until: input.until, pursuit: served,
+          ...(reason ? { reason } : { keepReason: true as const }) }] });
+        return { id: pursuit.id, message: `${pursuit.name} is paused until ${input.until}.` };
+      }
+      case 'asset.replace': {
+        const changes = replacements.apply(input, ownerArgs(owner).source, now());
+        for (const { before, after } of changes) deps.dispatchers.ruleAssetWritten(after, before);
+        for (const { after } of changes) {
+          try {
+            if (after.id === input.asset_id) await deps.occurrences.retireAsset(after.id);
+            else await deps.occurrences.reconcileAsset(after.id);
+          } catch (error) { console.warn('[assets] replacement clock reconcile failed; the minute service will retry', error); }
+        }
+        return { id: input.asset_id, message: 'Asset replaced.' };
       }
       case 'asset.record_attribute_reading': {
         await deps.dispatchers.assetRecordAttributeReading(input, owner);
         return { id: input.id, message: 'Reading recorded. The original text is unchanged.' };
       }
+      case 'asset.reading.correct': {
+        const written = deps.work.readingCorrections.apply(input, now());
+        if (written) {
+          deps.dispatchers.ruleAssetWritten(written.after, written.before);
+          try { await deps.occurrences.reconcileAsset(written.after.id); }
+          catch (error) { console.warn('[assets] reading correction clock reconcile failed; the minute service will retry', error); }
+        }
+        return { id: input.asset_id, message: 'correction_id' in input.target ? 'Reading restored.' : 'Reading marked incorrect.' };
+      }
       case 'asset.add_evidence': {
         if (!deps.annotations) throw new Error('File links are unavailable');
-        await deps.dispatchers.assetAddEvidence(input, owner, () => {
-          if (!deps.db.prepare(`SELECT 1 FROM ${LINK_TABLE} WHERE id=? AND from_collection='asset' AND from_id=? AND to_collection='file' AND to_id=? AND role='attachment'`)
-            .get(input.attachment_id, input.id, input.evidence.id)) throw new Error('This file is no longer attached. Refresh and choose supporting evidence again.');
+        const files = deps.fileEvidence;
+        if (!files) throw new Error('File versions are unavailable');
+        await deps.dispatchers.assetAddEvidence(input, owner, assetId => {
+          const attachment = deps.db.prepare(`SELECT to_id FROM ${LINK_TABLE} WHERE id=? AND from_collection='asset' AND from_id=? AND to_collection='file' AND role='attachment'`)
+            .get(input.attachment_id, assetId) as { to_id: string } | undefined;
+          const selected = input.evidence.id;
+          if (!attachment || (input.replace_evidence ? files.rootId(attachment.to_id) : attachment.to_id) !== selected) {
+            throw new Error('This file is no longer attached. Refresh and choose supporting evidence again.');
+          }
+          if (input.replace_evidence && files.rootId(input.replace_evidence.id) !== selected) {
+            throw new Error('Choose the current version of the same supporting file.');
+          }
+          return files.retainEvidence(assetId, selected, input.selection_revision);
         });
-        return { id: input.id, message: 'Evidence added. The observation and its writer keep their existing authority.' };
+        return { id: input.id, message: input.replace_evidence ? 'Document evidence confirmed.' : 'Document evidence added.' };
       }
       case 'asset.delete': if (!input.confirmed) throw new Error('Confirm removing the asset and its open clocks');
         await deps.dispatchers.assetDelete({ id: input.id }); return { message: 'Asset removed.' };
@@ -937,7 +1115,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       case 'occurrence.renewed': await renewed(input.id, input.on); return { message: 'New date saved. This task is done, and the next reminders follow the new date.' };
       case 'occurrence.acknowledge': acknowledge(input.id);
         return { message: 'Noted. It stays open until its new date is entered under Yours → Due, and Today shows it again at its next reminder.' };
-      case 'rule.save': await saveRule(input.asset_id, input.rule, owner, input.confirm_floor_mute); return { message: 'Rule saved.' };
+      case 'rule.save': await saveRule(input.asset_id, input.rule, owner, input.confirm_floor_mute, input.expected_mileage_service); return { message: 'Rule saved.' };
       case 'rule.delete': {
         const current = asset(input.asset_id); const rule = current.rules.find(rule => rule.id === input.rule_id);
         if (rule?.consequence === 'floor' && !input.confirm_floor_delete) throw new Error('Confirm removing this safety, legal or travel clock');
@@ -1011,6 +1189,10 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       case 'occasion.delete':
         if (!input.confirm_floor_delete && history.occasion(input.id)?.rules.some(rule => rule.enabled && rule.consequence === 'floor')) throw new Error('Confirm removing this safety, legal or travel clock');
         history.deleteOccasion(input.id); await deps.reminders?.tick(); return { message: 'Occasion removed; its open clocks will be withdrawn.' };
+      case 'contact_interaction.save':
+      case 'contact_interaction.remove':
+        if (!contactInteractions) throw new Error('Contact interactions are unavailable');
+        return contactInteractions.change(input);
       case 'episode.save': {
         const previous = input.episode.id ? history.episode(input.episode.id) ?? (await deps.episodeRuntime?.ownerEpisodes())?.find(row => row.id === input.episode.id) : null;
         const episode = history.saveEpisode({ ...input.episode, ...(input.episode.where ? { where: history.place(input.episode.where.name) } : {}),
@@ -1134,7 +1316,8 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       // A save keeps its AI suggestions in step, as the Agenda's did.
       case 'stream.update': {
         if (!scheduled) throw new Error('The overview service is unavailable');
-        scheduled.setStream(input.stream, input.settings);
+        // D-410 slice 10 (§8) — and whether its message holds what the AI automations did, from Today.
+        scheduled.setStream(input.stream, input.settings, input.automations);
         const name = input.stream === 'weekly' ? 'Weekly stream' : 'Daily stream';
         try { await scheduled.syncStreamSuggestions(input.stream); }
         catch (error) { throw new Error(`${name} saved, but its AI suggestions could not be set up: ${error instanceof Error ? error.message : String(error)}`); }
@@ -1265,7 +1448,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid Yours page');
     if (input.episode_anchor !== undefined && (typeof input.episode_anchor !== 'string' || !input.episode_anchor.trim() || input.episode_anchor.length > 2000
       || input.asset_id || input.occasion_id || input.episode_id || input.contact_id || input.trace_id || input.include_derived)) throw new Error('An episode anchor applies to the Episodes list');
-    if (input.asset_filter !== undefined && !['missing_facts', 'overdue'].includes(input.asset_filter)) throw new Error('Unknown asset filter');
+    if (input.asset_filter !== undefined && !['missing_facts', 'overdue', 'on_loan'].includes(input.asset_filter)) throw new Error('Unknown asset filter');
     if (input.asset_sphere !== undefined && !['personal', 'professional', 'unsorted'].includes(input.asset_sphere)) throw new Error('Unknown asset sphere');
     if (input.pursuits !== undefined && input.pursuits !== 'only' && input.pursuits !== 'exclude') throw new Error('Unknown pursuits filter');
     if (input.asset_id && (input.asset_filter || input.asset_sphere || input.pursuits)) throw new Error('Asset filters apply to the asset list');
@@ -1274,12 +1457,21 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     const searchQuery = { ...(input.search ? { search: input.search } : {}),
       ...(input.pursuits ? { asset_class: { id: PURSUIT_CLASS_ID, match: input.pursuits === 'only' ? 'only' as const : 'except' as const } } : {}) };
     const summaryAt = now(); const summaryZone = deps.timeZone?.() ?? 'UTC';
+    const lendingToday = assetDateAt(summaryAt, summaryZone);
+    const lendingDates = input.asset_lending_dates;
+    if (lendingDates !== undefined) {
+      if (input.asset_filter || input.asset_id || input.occasion_id || input.episode_id || input.contact_id || input.trace_id || input.pursuits === 'only')
+        throw new Error('Check lending dates from the Assets list.');
+      validateAssetReservationDates(lendingDates, lendingToday);
+    }
+    let lendingSearch: YoursAssetLendingSearch | undefined;
+    const onLoan = input.asset_filter === 'on_loan';
     let assets: Asset[]; let total_assets: number; let unavailable = 0;
     const asset_summaries: YoursAssetSummary[] | undefined = input.include_asset_summaries === true ? [] : undefined;
     const assetPlacements = new Map<string, ReturnType<typeof spheres.resolve>>();
     let occurrenceRows: AssetOccurrence[] | undefined;
     let occurrencesByAsset: Map<string, AssetOccurrence[]> | undefined;
-    if (input.asset_filter || asset_summaries) {
+    if ((input.asset_filter && !onLoan) || asset_summaries) {
       try {
         const all = rows.all(); const grouped = new Map<string, AssetOccurrence[]>();
         // Reuse the list needed below in this synchronous phase. Reversing its
@@ -1313,7 +1505,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       try { return deps.work.readAssetsEffective(ids); }
       catch { return undefined; /* Preserve individual projection and its error behavior if the batch fails. */ }
     };
-    const spherePage = input.asset_sphere && !input.asset_filter ? (() => {
+    const spherePage = input.asset_sphere && !input.asset_filter && !lendingDates ? (() => {
       let page: ReturnType<typeof spheres.assetPage>;
       try { page = spheres.assetPage(input.asset_sphere!, { ...searchQuery, limit, offset }); }
       catch { return undefined; /* Keep the original scan and its error behavior if selection fails. */ }
@@ -1324,7 +1516,51 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       if (assets.some(asset => !asset)) return undefined;
       return { ...page, assets: assets as Asset[] };
     })() : undefined;
-    if (spherePage) {
+    if (lendingDates) {
+      const ranked = deps.work.readSnapshot(() => {
+        const buckets: Record<YoursAssetLendingAvailability['status'], YoursAssetLendingAvailability[]> =
+          { available: [], due_back: [], blocked: [] };
+        const batchSize = 200;
+        for (let scanOffset = 0; ; scanOffset += batchSize) {
+          const batch = deps.work.listAssets({ ...searchQuery, limit: batchSize, offset: scanOffset });
+          const placements = input.asset_sphere ? spheres.resolveAssets(batch.map(asset => asset.id), batch) : undefined;
+          for (const asset of batch) {
+            if (placements && (placements.get(asset.id)?.sphere ?? 'unsorted') !== input.asset_sphere) continue;
+            const entry = loans.reservationAvailability(asset, lendingDates, lendingToday);
+            if (entry) buckets[entry.status].push(entry);
+          }
+          if (batch.length < batchSize) break;
+        }
+        const counts = { available: buckets.available.length, due_back: buckets.due_back.length, blocked: buckets.blocked.length };
+        const matches = [...buckets.available, ...buckets.due_back, ...buckets.blocked];
+        const entries = matches.slice(offset, offset + limit);
+        const projected = projectAssets(entries.map(entry => entry.asset_id));
+        const assets = entries.map(({ asset_id }) => {
+          const asset = projected?.get(asset_id) ?? deps.work.readAssetEffective(asset_id);
+          if (!asset) throw new Error('An asset changed. Refresh to check lending dates again.');
+          return asset;
+        });
+        const dates = { pickup_on: lendingDates.pickup_on, due_on: lendingDates.due_on };
+        return { assets, total: matches.length, search: { dates, entries, counts } };
+      });
+      assets = ranked.assets;
+      total_assets = ranked.total;
+      lendingSearch = ranked.search;
+    } else if (onLoan) {
+      const ids = deps.work.listAssetIdsOnLoan(searchQuery);
+      const placements = input.asset_sphere ? spheres.resolveAssets(ids) : undefined;
+      const matches = placements ? ids.filter(id => (placements.get(id)?.sphere ?? 'unsorted') === input.asset_sphere) : ids;
+      const page = matches.slice(offset, offset + limit);
+      const projected = projectAssets(page);
+      assets = page.flatMap(id => {
+        const asset = projected?.get(id) ?? deps.work.readAssetEffective(id);
+        if (!asset) { unavailable++; return []; }
+        const placement = placements?.get(id);
+        if (placement) assetPlacements.set(id, placement);
+        return [asset];
+      });
+      total_assets = matches.length;
+    } else if (spherePage) {
       assets = spherePage.assets; total_assets = spherePage.total;
       for (const [id, placement] of spherePage.placements) assetPlacements.set(id, placement);
     } else if (input.asset_filter || input.asset_sphere) {
@@ -1440,7 +1676,16 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       }
       total_assets = deps.work.countByKind('asset', searchQuery);
     }
-    if (asset_summaries && !input.asset_filter) {
+    const opened = input.asset_id ? assets.find(row => row.id === input.asset_id) : undefined;
+    const assetLoans = opened ? loans.snapshot(opened, lendingToday) : undefined;
+    const assetRepairs = opened ? loans.repairSnapshot(opened, lendingToday, input.repair_offset ?? 0) : undefined;
+    const assetOpenLoans = onLoan ? loans.openForAssets(assets.map(asset => asset.id), lendingToday) : undefined;
+    const assetServiceVisits = opened ? deps.occurrences.serviceVisits(opened, input.service_visit_offset ?? 0,
+      deps.fileEvidence?.configured() === true) : undefined;
+    const assetReplacement = opened ? replacements.status(opened) : undefined;
+    const assetContentsChecks = opened ? contentsChecks.snapshot(opened.id, input.contents_check_offset ?? 0) : undefined;
+    const assetContentsCheck = opened && input.contents_check_id ? contentsChecks.get(opened, input.contents_check_id) : undefined;
+    if (asset_summaries && (!input.asset_filter || onLoan)) {
       const summaryWork = summaryWorkFor(assets);
       for (const asset of assets) { const summary = summarize(asset, undefined, summaryWork); if (summary) asset_summaries.push(summary); }
     }
@@ -1502,9 +1747,10 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     // P44 — an occasion's page lists its own history, and no list shows an episode the
     // owner hid; at its own address it still opens. D-343 slice 5 — an asset's page lists the
     // episodes that cite it: a pursuit's history.
+    const excludeContactInteractions = !!input.contact_id && input.exclude_contact_interactions === true;
     let episodes = input.episode_id ? [history.episode(input.episode_id)].filter((value): value is NonNullable<typeof value> => !!value)
       : history.listedEpisodes({ ...(input.contact_id ? { person: input.contact_id } : {}), ...(input.occasion_id ? { occasion: input.occasion_id } : {}),
-        ...(input.asset_id ? { subject: { collection: 'asset', id: input.asset_id } } : {}) }, limit, offset);
+        ...(input.asset_id ? { subject: { collection: 'asset', id: input.asset_id } } : {}), excludeContactInteractions }, limit, offset);
     let episodePageOffset = offset;
     if (input.episode_anchor && !episodes.some(episode => episode.id === input.episode_anchor)) {
       const position = history.listedEpisodeOffset(input.episode_anchor);
@@ -1516,24 +1762,110 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     // D-343 slice 5 (D-342 §7) — a pursuit's activity, from the owner's closing records: the day they
     // last did it, and on how many of the last 30 days, on the server's clock. For the Pursuits tab
     // and a pursuit's own page.
-    const pursuitIds = input.pursuits === 'only' ? assets.map(row => row.id)
-      : input.asset_id && assets[0]?.class_id === PURSUIT_CLASS_ID ? [assets[0].id] : undefined;
+    // 2026-12-05 (the owner: "go ahead with 1 and 2") — with the days of the parts counted in it (`pursuitPartsCounted`):
+    // work on "Debate club" is work on "Become a lawyer", which before never had a Last worked on.
+    const pursuitRows = input.pursuits === 'only' ? assets
+      : input.asset_id && assets[0]?.class_id === PURSUIT_CLASS_ID ? [assets[0]] : undefined;
     let pursuit_activity: YoursSnapshot['pursuit_activity'];
-    if (pursuitIds) {
+    if (pursuitRows) {
       const zone = deps.timeZone?.() ?? 'UTC'; const first = shiftAssetDate(assetDateAt(now(), zone), { amount: 29, unit: 'days' }, -1);
+      const counted = new Map(pursuitRows.map(row => [row.id, pursuitPartsCounted(row, id => deps.work.listAssetChildren(id)).map(part => part.id)]));
       const days = new Map<string, Set<string>>();
-      for (const row of history.doneFor('asset', pursuitIds)) {
+      const ids = [...new Set([...counted.keys(), ...[...counted.values()].flat()])];
+      for (const row of history.doneFor('asset', ids)) {
         const seen = days.get(row.id) ?? new Set<string>(); seen.add(assetDateAt(row.from, zone)); days.set(row.id, seen);
       }
-      pursuit_activity = Object.fromEntries([...days].map(([id, seen]) => {
-        const sorted = [...seen].sort(); return [id, { last_on: sorted.at(-1)!, days_30: sorted.filter(day => day >= first).length }];
+      // 2026-12-06 (D-342 §35) — and the days a task for it, or for a part counted in it, was marked done.
+      for (const task of deps.work.listPursuitTasks(ids)) {
+        if (!task.done || task.completed_at === undefined) continue;
+        // 2026-12-06 (D-342 §37) — a day for each of its pursuits this read counts.
+        for (const id of task.pursuit_ids ?? []) {
+          if (!ids.includes(id)) continue;
+          const seen = days.get(id) ?? new Set<string>(); seen.add(assetDateAt(task.completed_at, zone)); days.set(id, seen);
+        }
+      }
+      pursuit_activity = Object.fromEntries([...counted].flatMap(([id, parts]) => {
+        const sorted = [...new Set([id, ...parts].flatMap(each => [...days.get(each) ?? []]))].sort();
+        return sorted.length > 0 ? [[id, { last_on: sorted.at(-1)!, days_30: sorted.filter(day => day >= first).length }]] : [];
       }));
+    }
+    // 2026-11-30 (the owner: "it is a better way for user to see what to expect from model") — on a pursuit's own page,
+    // when it next comes up, by the rules the morning suggestions and Close the day go by. One that cannot be worked out
+    // leaves the page saying How often alone.
+    let pursuit_schedule: YoursSnapshot['pursuit_schedule'];
+    let pursuit_tasks: YoursSnapshot['pursuit_tasks'];
+    let pursuit_history: YoursSnapshot['pursuit_history']; let pursuit_history_more = false;
+    let pursuit_outline: YoursSnapshot['pursuit_outline'];
+    let pursuit_path: YoursSnapshot['pursuit_path'];
+    if (input.asset_id && assets[0]?.class_id === PURSUIT_CLASS_ID) {
+      try { pursuit_schedule = scheduled?.pursuitSchedule(assets[0]); } catch (error) { console.warn('[yours] Pursuit schedule unavailable', error); }
+      // 2026-12-06 (D-342 §35) — its tasks: the open ones first, the soonest due first; then the done ones, the latest first.
+      const tasks = deps.work.listPursuitTasks([assets[0].id]);
+      const open = tasks.filter(task => !task.done)
+        .sort((a, b) => (a.due_at ?? Infinity) - (b.due_at ?? Infinity) || b.updated_at - a.updated_at);
+      const done = tasks.filter(task => task.done).sort((a, b) => (b.completed_at ?? b.updated_at) - (a.completed_at ?? a.updated_at));
+      pursuit_tasks = [...open, ...done].slice(0, YOURS_PURSUIT_TASKS_MAX);
+      // 2026-12-06 (the owner: "or pursuits if benefit more than one), and the history shows that?"; D-342 §37) — its
+      // History: what Close the day recorded of it or of a part counted in it, and the tasks for any of them that were
+      // done, newest first, each once, with the part it came through. The parts are those whose work counts in it (§34).
+      const own = assets[0];
+      const limit = Math.min(Math.max(1, Math.floor(Number(input.history_limit ?? YOURS_PURSUIT_HISTORY_DEFAULT)) || YOURS_PURSUIT_HISTORY_DEFAULT), YOURS_PURSUIT_HISTORY_MAX);
+      const counted = [own, ...pursuitPartsCounted(own, id => deps.work.listAssetChildren(id))];
+      const names = new Map(counted.map(row => [row.id, row.name]));
+      const through = (ids: readonly string[]): { id: string; name: string } | undefined => {
+        if (ids.includes(own.id)) return undefined;
+        const id = ids.find(each => names.has(each));
+        return id === undefined ? undefined : { id, name: names.get(id)! };
+      };
+      const lines: NonNullable<YoursSnapshot['pursuit_history']> = []; const seen = new Set<string>();
+      for (const row of counted) {
+        for (const episode of history.listedEpisodes({ subject: { collection: 'asset', id: row.id } }, limit + 1)) {
+          if (seen.has(episode.id)) continue; seen.add(episode.id);
+          const via = through(episode.subjects.filter(ref => ref.collection === 'asset').map(ref => ref.id));
+          lines.push({ kind: 'record', at: episode.when.from, episode, ...(via ? { through: via } : {}) });
+        }
+      }
+      for (const task of deps.work.listPursuitTasks(counted.map(row => row.id))) {
+        if (!task.done || task.completed_at === undefined) continue;
+        const via = through(task.pursuit_ids ?? []);
+        lines.push({ kind: 'task', at: task.completed_at, task, ...(via ? { through: via } : {}) });
+      }
+      lines.sort((a, b) => b.at - a.at);
+      pursuit_history = lines.slice(0, limit); pursuit_history_more = lines.length > limit;
+      // 2026-12-07 (D-342 §43; the owner: "go") — how it has gone so far, for this page alone: counted from all the History
+      //   is made of, not only the lines this read gives.
+      const everything: Episode[] = []; const counted_ids = new Set<string>();
+      for (const row of counted) {
+        for (const episode of history.listedEpisodes({ subject: { collection: 'asset', id: row.id } }, PURSUIT_OUTLINE_READ)) {
+          if (!counted_ids.has(episode.id)) { counted_ids.add(episode.id); everything.push(episode); }
+        }
+      }
+      pursuit_outline = pursuitOutline({ pursuit_id: own.id, episodes: everything, tasks: deps.work.listPursuitTasks(counted.map(row => row.id)), now: now(), timeZone: goalZone() });
+      // 2026-12-06 (the owner: "yes go ahead", to milestones as dated parts; D-342 §39) — its path: the milestones under
+      // it at any depth, each once, by date (undated last), reached, let go or ahead; the nearest ahead is next.
+      const path: NonNullable<YoursSnapshot['pursuit_path']> = []; const walk = [own]; const visited = new Set([own.id]);
+      while (walk.length > 0) {
+        const parent = walk.shift()!;
+        for (const child of deps.work.listAssetChildren(parent.id)) {
+          if (child.class_id !== PURSUIT_CLASS_ID || child.deleted_at != null || visited.has(child.id)) continue;
+          visited.add(child.id); walk.push(child);
+          if (!pursuitIsMilestone(child)) continue;
+          const on = typeof child.dates.target_on === 'string' && isAssetDate(child.dates.target_on) ? child.dates.target_on : undefined;
+          const status = child.status === 'active' || child.status === 'lent' ? 'ahead' as const
+            : child.attributes.ended_as === 'reached' ? 'reached' as const : 'let_go' as const;
+          path.push({ id: child.id, name: child.name, ...(on ? { on } : {}), status, ...(parent.id !== own.id ? { through: { id: parent.id, name: parent.name } } : {}) });
+        }
+      }
+      path.sort((a, b) => (a.on ?? '9999-12-31').localeCompare(b.on ?? '9999-12-31') || a.name.localeCompare(b.name));
+      const next = path.find(milestone => milestone.status === 'ahead');
+      if (next) next.next = true;
+      if (path.length > 0) pursuit_path = path;
     }
     // D-339 slice 15 — the body goals this read shows, each worked out from its Body: the Pursuits tab, a goal's
     // own page, and a Body's page (the goals on it). A Body that cannot be read leaves them out, not the read.
     let goal_progress: YoursSnapshot['goal_progress'];
     try {
-      const shown = (pursuitIds ? assets.filter(row => pursuitIds.includes(row.id)) : []).flatMap(pursuit => {
+      const shown = (pursuitRows ?? []).flatMap(pursuit => {
         const goal = ['active', 'lent'].includes(pursuit.status) ? readBodyGoal(pursuit.settings) : undefined;
         return goal ? [{ pursuit, goal }] : [];
       });
@@ -1547,7 +1879,7 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       if (input.episode_id) { const value = history.episode(input.episode_id); if (value) kept.set(value.id, value); }
       else for (let skip = 0; ;) { const page = history.episodes(500, skip); if (!page.length) break; for (const row of page) kept.set(row.id, row); skip += page.length; }
       const combined = new Map(computed.filter(row => row.id && (!input.episode_id || row.id === input.episode_id)).map(row => [row.id!, row]));
-      for (const [id, row] of kept) combined.set(id, row);
+      for (const [id, row] of kept) if (!excludeContactInteractions || !row.contact_interaction) combined.set(id, row);
       const page = [...combined.values()].sort((a, b) => b.when.from - a.when.from || a.id!.localeCompare(b.id!)).slice(offset, offset + limit);
       episodes = page.flatMap(row => kept.has(row.id!) ? [kept.get(row.id!)!] : []); derived = page.filter(row => !kept.has(row.id!));
     }
@@ -1636,7 +1968,6 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       } catch (error) { console.warn('[yours] Reading staleness unavailable', open.id, error); }
     }
     // D-404 slice E — on a thing's page, the installed recipes that work on things of its type.
-    const opened = input.asset_id ? assets.find(row => row.id === input.asset_id) : undefined;
     const thingRecipes = opened?.class_id && recipes ? (() => {
       const all = classes.list(); const named = new Set(typeIdsNamedLike(opened.class_id!, all));
       return recipes!.listStored().flatMap(row => { const recipe = recipes!.get(row.recipe_id);
@@ -1648,6 +1979,14 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       ...(reading_staleness ? { reading_staleness } : {}),
       ...(input.asset_id && assets[0]?.class_id === BODY_CLASS_ID ? bodyNumbersOnPage() : {}),
       ...(input.asset_id && assets[0]?.holder_contact ? { holder: holderOf(assets[0].holder_contact) } : {}),
+      ...(assetLoans ? { asset_loans: assetLoans } : {}),
+      ...(assetRepairs ? { asset_repairs: assetRepairs } : {}),
+      ...(assetOpenLoans ? { asset_open_loans: assetOpenLoans } : {}),
+      asset_lending_availability: { today: lendingToday, ...(lendingSearch ? { search: lendingSearch } : {}) },
+      ...(assetServiceVisits ? { asset_service_visits: assetServiceVisits } : {}),
+      ...(assetReplacement ? { asset_replacement: assetReplacement } : {}),
+      ...(assetContentsChecks ? { asset_contents_checks: assetContentsChecks } : {}),
+      ...(assetContentsCheck ? { asset_contents_check: assetContentsCheck } : {}),
       related_assets: [...new Map([...(parent ? [parent] : []), ...descendants, ...linked].map(asset => [asset.id, asset])).values()], total_assets,
       ...(input.asset_filter ? { asset_filter: { kind: input.asset_filter, unavailable } } : {}), classes: classes.list(), proposals: shown,
       ...(input.asset_sphere ? { asset_sphere: input.asset_sphere } : {}), ...(input.pursuits ? { pursuits: input.pursuits } : {}),
@@ -1671,6 +2010,19 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       // D-407 slice 4 — and an occasion's own calendar event, in the calendar chosen once.
       ...(deps.occasionEvents ? { occasion_calendar_events: true as const, occasion_events: deps.occasionEvents() } : {}),
       episodes,
+      ...(pursuit_schedule ? { pursuit_schedule } : {}),
+      ...(pursuit_tasks ? { pursuit_tasks } : {}),
+      ...(pursuit_history ? { pursuit_history } : {}), ...(pursuit_history_more ? { pursuit_history_more: true as const } : {}),
+      ...(pursuit_outline ? { pursuit_outline } : {}),
+      ...(pursuit_path ? { pursuit_path } : {}),
+      // 2026-12-06 (D-342 §39) — said so an app offers milestones only to a server that keeps them as dates.
+      pursuit_milestones: true,
+      // 2026-12-05 — said so an app offers a pursuit's Days of week only to a server that goes by them.
+      pursuit_days: true,
+      // 2026-12-08 (D-342 §47) — said so an app offers How often's Off and Milestone ideas only to a server that reads them.
+      pursuit_off: true,
+      // 2026-12-11 (D-342 §56) — said so an app offers a target's total or best only to a server that reads it.
+      pursuit_target_kinds: true,
       ...(episodePageOffset !== offset ? { episode_page_offset: episodePageOffset } : {}),
       ...(deps.episodeRuntime ? { recall_rates: deps.episodeRuntime.rates(), history_receipts: deps.episodeRuntime.receipts(),
         history_evidence: input.trace_id ? [deps.episodeRuntime.trace(input.trace_id)].filter((value): value is NonNullable<typeof value> => !!value) : [],
@@ -1701,11 +2053,60 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     proposals, classes, spheres, history, intake, command: (input: YoursCommand, owner: ExecutionSource) => runOne('yours-command', async () => {
       const result = await command(input, owner); deps.learning?.refreshPending(); publishProposalEvents(proposals, deps.situations, spheres); return result;
     }), snapshot,
+    replacementReview(input: import('@recued/contracts').AssetReplacementReviewRequest) {
+      requireOpen();
+      return replacements.review(input);
+    },
+    readingHistory(input: AssetReadingHistoryRequest) {
+      requireOpen();
+      return deps.db.transaction(() => deps.work.readingCorrections.list(input))();
+    },
+    readingCorrectionReview(input: AssetReadingCorrectionReviewRequest) {
+      requireOpen();
+      return deps.db.transaction(() => deps.work.readingCorrections.review(input))();
+    },
+    serviceCorrectionReview(input: import('@recued/contracts').YoursAssetServiceCorrectionInput) {
+      requireOpen();
+      return deps.occurrences.reviewServiceCorrection(input);
+    },
+    lendingBlockReview(input: import('@recued/contracts').YoursAssetLendingBlockReviewRequest) {
+      requireOpen();
+      return loans.reviewBlock(input, now());
+    },
+    lendingPauseReview(input: import('@recued/contracts').YoursAssetLendingPauseReviewRequest) {
+      requireOpen();
+      return loans.reviewPause(input, now());
+    },
+    loanTransferReview(input: import('@recued/contracts').YoursAssetLoanTransferReviewRequest) {
+      requireOpen();
+      return loans.reviewTransfer(input, now());
+    },
+    kitReservationReview(input: import('@recued/contracts').YoursKitReservationReviewRequest) {
+      requireOpen();
+      return loans.reviewKitReservation(input, now());
+    },
+    listInventory(offset?: number) { requireOpen(); return inventory.list(offset); },
+    readInventory(id: string) { requireOpen(); return inventory.read(id); },
+    startInventory(input: import('@recued/contracts').AssetInventoryStart) { requireOpen(); return inventory.start(input, now()); },
+    markInventory(input: import('@recued/contracts').AssetInventoryMark) { requireOpen(); return inventory.mark(input, now()); },
+    finishInventory(input: import('@recued/contracts').AssetInventoryFinish) {
+      requireOpen();
+      const { count, tasks } = inventory.finish(input, now());
+      for (const task of tasks) deps.dispatchers.ownerTaskWritten(task);
+      return count;
+    },
+    serviceAppointmentChoices(query: string) {
+      requireOpen();
+      return deps.occurrences.serviceAppointmentChoices(query);
+    },
     context(input: import('@recued/contracts').AssetFactContextRequest) {
       requireOpen();
       return createAssetFactContextReader({ work: deps.work, now, snapshot: read => deps.db.transaction(read)(), referenceSphere: ref => spheres.resolve(ref).sphere,
         writers: assetContextWriters(deps.db, actor => recipes?.get(actor.replace(/^recipe:/u, ''))?.metadata.name ?? actor),
       })(input, { owner: true, all_spheres: true, grants: { isVerbOpGranted: () => true, isCollectionReadGranted: () => true, isTopicReadGranted: () => true } });
+    },
+    contactInteractions(id: string, page: ContactInteractionPage) {
+      return deps.isVaultUnlocked?.() === false ? undefined : contactInteractions?.read(id, page);
     },
     placement(ref: SituationRef) {
       requireOpen();

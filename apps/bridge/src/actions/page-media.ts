@@ -3,7 +3,7 @@ import type { PageInteractionWorld } from './page-inspect.js';
 
 /** Runs in the bound page's isolated world. Only the native timeline is changed. */
 export const seekPageMedia = async (selector: string, atSeconds: number, expectedUrl: string,
-  ref: string | null): Promise<PageFieldAnswer> => {
+  ref: string | null, captureSource?: string): Promise<PageFieldAnswer> => {
   const ownerSurface = (doc: Document) => doc.documentElement.hasAttribute('data-recued-owner-surface');
   if (location.href !== expectedUrl || ownerSurface(document)) return { blocked: true };
   const world = globalThis as typeof globalThis & PageInteractionWorld & { recuedPageRefs?: { byRef: Map<string, Element> } };
@@ -53,13 +53,23 @@ export const seekPageMedia = async (selector: string, atSeconds: number, expecte
   }
   if (!currentDocument() || !sameSource()) return { stale: true };
   if (!available()) return { not_applied: 'The media element became unavailable before seeking.' };
+  if (captureSource !== undefined && (!(media instanceof win.HTMLVideoElement) || !media.paused
+    || media.mediaKeys || media.currentSrc !== captureSource || new URL(captureSource).origin !== location.origin)) {
+    return { not_applied: 'Frame capture needs the same observed, paused, unprotected video from this document’s origin.' };
+  }
   if (!seekable()) return { not_applied: 'The requested timestamp is outside the media’s current seekable ranges.' };
   const receipt = (): PageFieldAnswer => ({ outputs: { seeked_to: media.currentTime, paused: media.paused } });
-  if (!media.seeking && media.currentTime === atSeconds) return receipt();
+  const readyAtPosition = (tolerance: number) => !media.seeking && media.error === null
+    && media.readyState >= media.HAVE_CURRENT_DATA && Math.abs(media.currentTime - atSeconds) <= tolerance;
+  if (readyAtPosition(0)) return receipt();
   const source = media.currentSrc;
   return new Promise(resolve => {
+    const confirmed = (tolerance: number) => readyAtPosition(tolerance) && media.currentSrc === source && available()
+      && (captureSource === undefined || media.paused);
+    const confirmedPausedPosition = () => media.paused && confirmed(0.01);
     const finish = (answer: PageFieldAnswer) => {
       clearTimeout(timer);
+      clearInterval(readback);
       media.removeEventListener('seeked', onSeeked);
       resolve(answer);
     };
@@ -67,10 +77,14 @@ export const seekPageMedia = async (selector: string, atSeconds: number, expecte
       if (!event.isTrusted || media.seeking) return;
       // An already-playing clock can advance while the event is dispatched.
       const tolerance = media.paused ? 0.01 : 0.1;
-      finish(currentDocument() && source === media.currentSrc && Math.abs(media.currentTime - atSeconds) <= tolerance
-        ? receipt() : { uncertain: true });
+      finish(confirmed(tolerance) ? receipt() : { uncertain: true });
     };
-    const timer = setTimeout(() => finish({ uncertain: true }), 3_000);
+    // Page handlers can consume seeked. A decoded, settled position on the
+    // same paused media also confirms the seek, even without that event.
+    const readback = setInterval(() => {
+      if (confirmedPausedPosition()) finish(receipt());
+    }, 100);
+    const timer = setTimeout(() => finish(confirmedPausedPosition() ? receipt() : { uncertain: true }), 3_000);
     media.addEventListener('seeked', onSeeked);
     try { media.currentTime = atSeconds; }
     catch { finish({ uncertain: true }); }

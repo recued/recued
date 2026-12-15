@@ -37,6 +37,7 @@ import {
   renderTransparencyTemplate,
   tier1CallTitle,
   validateTransparencyEvent,
+  type AiAutomationCaseWaiting,
   type ChatDispatchReason,
   type ChatMessage,
   type ChatToolCall,
@@ -66,6 +67,9 @@ export type ChatActivityRow =
       /** D-402 slice F5 — the recipe a standing permission of the owner's chats ran some of
        * this call's writes for without asking: its line offers "Stop allowing". */
       stop_allowing_recipe_id?: string;
+      /** D-410 ruling 22 — it waits for a colleague's yes, which only they can give: its line links to Approvals,
+       * where the owner can stop waiting. */
+      waits_for_colleague?: true;
     };
 
 /** Both the ephemeral `InFlightToolCall` and the authoritative
@@ -226,11 +230,17 @@ const toolCallText = (call: ToolCallLike): string => {
 const waitedCallRow = (
   call: ToolCallLike,
   record: ChatToolCallRecord | undefined,
-): Pick<ChatActivityRow & { kind: 'tool' }, 'text' | 'status'> | null => {
+): Pick<ChatActivityRow & { kind: 'tool' }, 'text' | 'status' | 'waits_for_colleague'> | null => {
   if (record === undefined || (record.held_at === undefined && record.state !== 'held')) return null;
   const words = callWords(call);
   const base = words ? words.base : call.tool_name;
   const ran = words ? words.base : `run ${call.tool_name}`;
+  // D-410 ruling 22 — a colleague's wait, their no, the owner stopping, or no answer: theirs, never "you said no".
+  const colleague = colleagueCallWords(record);
+  if (colleague !== undefined) {
+    return record.state === 'held' ? { text: `${colleague}: ${base}`, status: 'started', waits_for_colleague: true }
+      : { text: `didn't ${ran}: ${colleague}`, status: 'error' };
+  }
   switch (record.state) {
     case 'held': return { text: `waiting to hear back: ${base}`, status: 'started' };
     case 'running': return { text: words ? `${words.doing} again...` : `running ${call.tool_name} again...`, status: 'started' };
@@ -247,6 +257,22 @@ const waitedCallRow = (
   }
 };
 
+/** D-410 ruling 22 — a call held for a colleague's yes, in words: whom it waits for, or why it did not run (their no,
+ *  the owner stopping, no answer in time). `undefined` for any other call, which reads as it did. */
+export const colleagueCallWords = (
+  record: Pick<ChatToolCallRecord, 'state' | 'denied' | 'expired' | 'colleague'>,
+): string | undefined => {
+  const colleague = record.colleague;
+  if (colleague === undefined) return undefined;
+  const check = `"${colleague.name}"`;
+  if (record.state === 'held') return `waiting for ${check}`;
+  if (record.state === 'failed' && record.denied === true) {
+    return colleague.answer === 'withdrawn' ? `you stopped waiting for ${check}` : `the colleague asked for ${check} said no`;
+  }
+  if (record.state === 'failed' && record.expired === true) return `no answer came in time for ${check}`;
+  return undefined;
+};
+
 /** D-337 slice K — a call not asked because a call before it in the turn waited for the owner's
  *  approval. Nothing failed, ran or waits on it: the conversation makes it once they answer, so it
  *  is neither an error ("Needs attention") nor ongoing. */
@@ -255,8 +281,18 @@ const notAskedRow = (call: ToolCallLike): Pick<ChatActivityRow & { kind: 'tool' 
     ? { text: `left until you answer the approval before it: ${callWords(call)?.base ?? call.tool_name}`, status: 'ok' }
     : null;
 
-/** A plan-approval card, as a call waiting on it reads it. */
-type PlanCardLike = Pick<PlanApprovalCard, 'plan_id' | 'status' | 'lapsed' | 'replaced' | 'execution'>;
+/** A plan-approval card, as a call waiting on it reads it. `waiting` — D-410 slice 10: its call is held for its time
+ *  (Notify first), as its case's view says (`AiAutomationCaseView.waiting`), which the Chat adds to its card. */
+type PlanCardLike = Pick<PlanApprovalCard, 'plan_id' | 'status' | 'lapsed' | 'replaced' | 'withdrawn' | 'execution'>
+  & { readonly waiting?: Pick<AiAutomationCaseWaiting, 'state'> };
+
+/** D-410 slice 4a — an ask an AI automation withdrew, as the activity line says it: no one said no. */
+const WITHDRAWN_WORDS: Record<NonNullable<PlanApprovalCard['withdrawn']>, string> = {
+  owner_answered: 'withdrawn when you replied',
+  taken_over: 'withdrawn when you took the case over',
+  newer_message: 'withdrawn when the customer wrote again',
+  other: 'withdrawn by the automation',
+};
 
 /** The card a call that stopped for the owner's yes waits on: its own link, or, for a call an
  *  older server recorded, the `plan_id=<id>` its detail begins with (`chat-orchestrator.ts`). */
@@ -277,7 +313,9 @@ const awaitedPlanRow = (
   const id = awaitedPlanId(call);
   const card = id === undefined ? undefined : plans?.find((plan) => plan.plan_id === id);
   if (card?.status === 'cancelled') {
-    return { text: `didn't ${ran}: ${card.replaced === true ? 'replaced by a newer version' : card.lapsed === true ? 'no one answered in time' : REASON_WORDS.plan_cancelled}`,
+    const why = card.withdrawn !== undefined ? WITHDRAWN_WORDS[card.withdrawn]
+      : card.replaced === true ? 'replaced by a newer version' : card.lapsed === true ? 'no one answered in time' : REASON_WORDS.plan_cancelled;
+    return { text: `didn't ${ran}: ${why}`,
       status: 'error' };
   }
   const receipt = card?.execution;
@@ -291,6 +329,12 @@ const awaitedPlanRow = (
     case 'unknown': return { text: `stopped part-way: ${base}. Recued does not know what happened`, status: 'error' };
     case undefined: break;
   }
+  // D-410 slice 10 — held for its time: it goes unless the owner stops it, and nobody is asked for a yes (§4.1).
+  if (card?.status === 'proposed' && card.waiting !== undefined) {
+    return card.waiting.state === 'going'
+      ? { text: words ? `${words.doing}...` : `running ${call.tool_name}...`, status: 'started' }
+      : { text: `goes unless you stop it: ${base}`, status: 'started' };
+  }
   // Approved and not yet run, or still waiting (a card not loaded yet waits too): nothing failed.
   return card?.status === 'approved'
     ? { text: words ? `${words.doing}...` : `running ${call.tool_name}...`, status: 'started' }
@@ -302,7 +346,8 @@ const toolCallRow = (
   record?: ChatToolCallRecord,
   plans?: ReadonlyArray<PlanCardLike>,
 ): ChatActivityRow => {
-  const waited = waitedCallRow(call, record) ?? notAskedRow(call) ?? awaitedPlanRow(call, plans);
+  const fromRecord = waitedCallRow(call, record);
+  const waited = fromRecord ?? notAskedRow(call) ?? awaitedPlanRow(call, plans);
   const progress = call.status === 'started' && record?.state === 'running' && record.progress
     ? ` · ${formatToolProgress(record.progress)}` : '';
   return {
@@ -314,6 +359,7 @@ const toolCallRow = (
     ...(record?.state === 'succeeded' && record.local_receipt !== undefined
       ? { local_receipt_id: record.local_receipt.receipt_id } : {}),
     ...(call.stop_allowing_recipe_id !== undefined ? { stop_allowing_recipe_id: call.stop_allowing_recipe_id } : {}),
+    ...(fromRecord?.waits_for_colleague === true ? { waits_for_colleague: true as const } : {}),
   };
 };
 
@@ -431,6 +477,9 @@ export const projectSettledCallNotices = (
     if (call.run_id === undefined || record === undefined || record.held_at === undefined) return [];
     // A sentence of its own, so the call is named, by its title where it has one.
     const name = callName(call);
+    // D-410 ruling 22 — a call a colleague's no, the owner stopping, or no answer kept from running.
+    const colleague = record.state === 'failed' ? colleagueCallWords(record) : undefined;
+    if (colleague !== undefined) return [{ run_id: call.run_id, text: `Update: ${colleague}, so ${name} did not run.` }];
     const text = record.state === 'succeeded' ? `Update: ${name} has now finished.`
       : record.state === 'failed'
         ? record.denied === true

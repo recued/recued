@@ -4,14 +4,13 @@ import { IngredientError } from '@recued/ingredients';
 import { parsePreapprovalReconcile, opGrantEntry, READABLE_COLLECTIONS, collectionGrantEntry, type MailSentReconciliationResult } from '@recued/contracts';
 import type { PreapprovalOrigin } from '../preapproval-model.js';
 import type { MailProvider } from '../collections/mail/provider.js';
-import { resourceFixture, resourceFixtureDisposers, recordStep } from './preapproval-resources-fixture.js';
+import { CRASH_CASE_TIMEOUT_MS, CRASH_WRITER_LIMIT_MS, resourceFixture, resourceFixtureDisposers, recordStep, runCrashWriter } from './preapproval-resources-fixture.js';
 import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
 import { PREAPPROVAL_MAIL_PREFIX } from '../preapproval-mail-attempt.js';
 import { makePreapprovalHandlers } from '../preapproval-handler.js';
-import { spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { ReconciliationCrash } from './preapproval-reconciliation-crash-writer.js';
 
 afterEach(async () => { for (const dispose of resourceFixtureDisposers.splice(0).reverse()) await dispose(); });
 const mailStep = () => ({ id: 'send', ingredient: 'mail-send', input: { sender_mail_instance: 'work', to: ['recipient@example.com'],
@@ -143,29 +142,20 @@ it('leaves a timed-out check uncertain and ignores its later positive response',
 
 for (const point of ['before-evidence', 'after-evidence'] as const) it(`recovers after actual process death ${point} without another send`, async () => {
   const f = await fixture(), { request } = await f.prepare();
-  const root = fileURLToPath(new URL('../../../../', import.meta.url)), child = join(f.dir, 'verify-child.mts');
-  const fixtureUrl = pathToFileURL(join(root, 'backend/server/src/__tests__/preapproval-resources-fixture.ts')).href;
-  writeFileSync(child, [
-    `import {resourceFixture} from ${JSON.stringify(fixtureUrl)};`,
-    `const provider={kind:'imap',slug:'work',sendCapable:true,mutationCapable:false,accountEmail:'sender@example.com',connect:async()=>{},initialScan:async()=>{},startSync:async()=>async()=>{},close:async()=>{},health:()=>({last_successful_sync_at:0,error_count_24h:0,pending_queue_size:0}),send:async()=>{throw new Error('A verification must not send');},lookupSentByReconciliationId:async query=>({status:'matched',match:{proof_kind:'envelope',source_id:'record',provider_message_id:'<crash@provider>',sent_at:query.sent_after},scanned_candidates:1})};`,
-    // Only fixture counters are replaced in the child; the host, authority,
-    // crypto, provider boundary and SQLite repository are the real modules.
-    `const spies={fn:()=>Object.assign(()=>{},{mockClear(){}}),spyOn:(object,key)=>object[key].bind(object)};`,
-    `const f=await resourceFixture(${JSON.stringify({ dir: f.dir, clock: f.clock, token: f.token })},{mailProvider:provider,spies});`,
-    ...(point === 'before-evidence' ? ['f.storage.repository.recordReconciliation=async()=>process.exit(86);'] : []),
-    `await f.composed.handlers.reconcile(${JSON.stringify(request)},${JSON.stringify(f.responder)});process.exit(87);`,
-  ].join('\n'));
+  const output = join(f.dir, 'evidence-boundary');
+  const input: ReconciliationCrash = { point, output, request, previous: { dir: f.dir, clock: f.clock, token: f.token } };
   await f.close();
-  const result = spawnSync(process.execPath, ['--import', pathToFileURL(join(root, 'node_modules/tsx/dist/loader.mjs')).href, child],
-    { cwd: root, encoding: 'utf8', timeout: 30_000, env: { ...process.env, TSX_TSCONFIG_PATH: join(root, 'tsconfig.test.json') } });
-  expect(result.status, result.stdout + result.stderr).toBe(point === 'before-evidence' ? 86 : 87);
+  const { stopped, signal, trace } = await runCrashWriter(new URL('./preapproval-reconciliation-crash-writer.ts', import.meta.url), f.dir, input);
+  expect(stopped, `The evidence writer was still running after ${CRASH_WRITER_LIMIT_MS / 1000} s`).toBe(false);
+  expect(signal, trace.slice(-3000)).toBe('SIGKILL');
+  expect(readFileSync(output, 'utf8')).toBe(point);
   const reopened = await f.reopen();
   const prior = await reopened.storage.repository.inspect(request.proposal_id);
   expect(prior.members[0]?.reconciled_outcome).toBe(point === 'before-evidence' ? null : 'succeeded');
   expect((await reopened.composed.handlers.reconcile!(request, reopened.responder)).status).toBe('verified');
   expect(reopened.db.prepare('SELECT count(*) FROM preapproval_reconciliations').pluck().get()).toBe(1);
   expect(f.send).toHaveBeenCalledTimes(1);expect(f.lookup).toHaveBeenCalledTimes(point === 'before-evidence' ? 1 : 0);
-}, 45_000);
+}, CRASH_CASE_TIMEOUT_MS);
 
 for (const result of [
   { status: 'not_found', scanned_candidates: 0 },

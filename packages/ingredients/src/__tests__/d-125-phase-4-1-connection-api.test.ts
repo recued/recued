@@ -1563,4 +1563,24 @@ describe('connection.api handler — a +json response is JSON, not text', () => 
       details: { response_body_failure: 'malformed_json' },
     });
   });
+
+  it('a 204 or 205 has no content, whatever its content type says: its result is empty, never malformed JSON', async () => {
+    // RFC 9110 §15.3.5 / §15.3.6. ⛔ Parsed, a 204 naming JSON failed as malformed JSON: Zoho CRM answers a read of a
+    // record it no longer holds with 204, and that record could never be read as gone.
+    const answer = async (status: number, headers: Record<string, string>): Promise<unknown> => {
+      const { deps } = mkDeps({ type: 'none' }, () => new Response(null, { status, headers }));
+      return createConnectionApiHandler(deps)(mkRow(), { method: 'GET', path: '/x' }, mkCall());
+    };
+    for (const status of [204, 205]) {
+      for (const contentType of ['application/json;charset=UTF-8', 'application/vnd.api+json', 'text/plain']) {
+        expect(await answer(status, { 'content-type': contentType })).toMatchObject({ status, result: '' });
+      }
+      expect(await answer(status, {})).toMatchObject({ status, result: '' });
+    }
+    // ⛔ Only a status that carries none: a 200 naming JSON owes a body, and an empty one is still malformed.
+    await expect(dispatch('application/json', '')).rejects.toMatchObject({
+      code: 'NETWORK_ERROR',
+      details: { response_body_failure: 'malformed_json' },
+    });
+  });
 });

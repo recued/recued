@@ -89,7 +89,8 @@ export const mountAssetContextInspector = (host: HTMLElement, request: AssetFact
           const delivery = item.delivery;
           if (delivery?.status === 'recorded') {
             const words = { accepted: 'Observation accepted', confirmed: 'Fresh observation confirmed', unchanged: 'No newer observation accepted',
-              manual_priority: 'Kept your manual entry', protected_source: 'Kept the higher-priority source', before_handoff: 'Observation predates permission', older_observation: 'Older observation ignored' };
+              manual_priority: 'Kept your manual entry', protected_source: 'Kept the higher-priority source', before_handoff: 'Observation predates permission', older_observation: 'Older observation ignored',
+              marked_incorrect: 'Reading marked incorrect' };
             node(row, 'p', `Last submission · ${yoursDateTime(delivery.last_submission.at)} · ${words[delivery.last_submission.outcome]}`);
             node(row, 'small', `Submitted observation dated ${yoursDateTime(delivery.last_submission.observation_at)}`);
             node(row, 'p', delivery.last_accepted ? `Last accepted · ${yoursDateTime(delivery.last_accepted.at)} · Observation dated ${yoursDateTime(delivery.last_accepted.observation_at)}` : 'No accepted submission receipt on file.');

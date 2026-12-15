@@ -3,12 +3,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { consumeScheduledLocalAuthority } from './scheduled-local-authority-context.js';
 import type Database from 'better-sqlite3';
-import { RpcError, type LocalMutationReceiptSummary, type ResourceReview } from '@recued/contracts';
+import { RpcError, type LocalMutationReceiptSummary, type ResourceReview, type RunRecordsUpdate } from '@recued/contracts';
 import { currentRunAbortContext } from './execution/run-abort-context.js';
 import { withLocalUpdateInverse, type LocalUpdateInverse } from './local-update-undo-context.js';
 
 export interface LocalMutationScope {
-  record(db: Database.Database, kind: LocalMutationReceiptSummary['kind'], review: ResourceReview): void;
+  record(db: Database.Database, kind: LocalMutationReceiptSummary['kind'], review: ResourceReview,
+    recordsUpdate?: RunRecordsUpdate): void;
 }
 const scopes = new AsyncLocalStorage<LocalMutationScope | undefined>();
 export const withLocalMutationScope = <T>(scope: LocalMutationScope | undefined, run: () => T): T => scopes.run(scope, run);
@@ -16,7 +17,7 @@ export const withLocalMutationScope = <T>(scope: LocalMutationScope | undefined,
 /** The built-in store calls this once, after all its writes and validators,
  * before committing. Receipt failure must roll back the entire mutation. */
 export const recordLocalMutation = (db: Database.Database, kind: LocalMutationReceiptSummary['kind'], review: ResourceReview,
-  inverse?: LocalUpdateInverse): void => {
+  inverse?: LocalUpdateInverse, recordsUpdate?: RunRecordsUpdate): void => {
   consumeScheduledLocalAuthority(db);
   const scope = scopes.getStore();
   if (!scope) return;
@@ -27,6 +28,6 @@ export const recordLocalMutation = (db: Database.Database, kind: LocalMutationRe
     throw new RpcError('run_killed', 'The run stopped before its local write.', 409);
   }
   // Neither validators nor observers may borrow this invocation's participant.
-  const completed = withLocalUpdateInverse(inverse, () => scopes.run(undefined, () => scope.record(db, kind, review)));
+  const completed = withLocalUpdateInverse(inverse, () => scopes.run(undefined, () => scope.record(db, kind, review, recordsUpdate)));
   if (completed !== undefined) throw new Error('Local mutation participants must finish synchronously.');
 };

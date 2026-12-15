@@ -102,6 +102,7 @@ export interface ReceptionInboxFieldModel {
 
 export interface ReceptionInboxAttachmentModel {
   file_id: string;
+  selection_revision?: string;
   filename: string;
   mime_type: string;
   size: number;
@@ -119,6 +120,7 @@ export interface ReceptionInboxAttachmentModel {
 }
 
 export interface ReceptionInboxRowModel {
+  source_kind: InboxItem['source']['kind'];
   hold_id: string;
   operation_id: string;
   top_tier_kind: ReceptionInboxTopTierKind;
@@ -159,6 +161,7 @@ export interface ReceptionInboxGroupModel {
 
 export interface ReceptionInboxDetailModel {
   item: ReceptionInboxRowModel;
+  destination_label: string | null;
   fields: ReadonlyArray<ReceptionInboxFieldModel>;
   /** Read-only submitted-answer summary for a store-only FormResponse. The
    *  server supplies it as the held operation's immutable `body`; it is never
@@ -290,6 +293,7 @@ export const buildReceptionInboxAttachmentModel = (
   if (attachment === undefined) return null;
   return {
     file_id: attachment.file_id,
+    ...(attachment.selection_revision ? { selection_revision: attachment.selection_revision } : {}),
     filename: attachment.filename,
     mime_type: attachment.mime_type,
     size: attachment.size,
@@ -315,6 +319,7 @@ export const buildReceptionInboxRowModel = (
   item: InboxItem,
   now: number,
 ): ReceptionInboxRowModel => ({
+  source_kind: item.source.kind,
   hold_id: item.hold_id,
   operation_id: item.operation_id,
   top_tier_kind: item.top_tier_kind,
@@ -537,6 +542,8 @@ export const buildReceptionInboxDetailModel = (
       : null;
   return {
     item: buildReceptionInboxRowModel(item, now),
+    destination_label: item.source.kind === 'intake_form' && item.args.top_tier_kind === item.top_tier_kind
+      && !editable.has('top_tier_kind') ? DESTINATION_KIND_COPY[item.top_tier_kind] : null,
     fields: item.arg_schema.fields.map((field) =>
       buildReceptionInboxFieldModel(field, item.args),
     ),

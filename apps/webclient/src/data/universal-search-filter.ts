@@ -14,45 +14,48 @@ const count = (loaded = 0, more = false, pending = false, unavailable = false): 
 
 /** Counts describe materialized rows, never an invented cross-store total. */
 export const searchTypeCounts = (props: UniversalSearchProps): Record<UniversalSearchResultType, SearchTypeCount> => {
-  const result = {} as Record<UniversalSearchResultType, SearchTypeCount>;
-  for (const type of ['mail', 'calendar', 'file'] as const) {
+  const records = (type: 'mail' | 'calendar' | 'file') => {
     const groups = props.groups?.filter(group => group.platform === type) ?? [];
-    result[type] = count(groups.reduce((total, group) => total + group.matches.length, 0), groups.some(group => group.more),
+    return count(groups.reduce((total, group) => total + group.matches.length, 0), groups.some(group => group.more),
       props.recordSearchAvailable !== false && (props.loading === true || props.groups === undefined && !props.error),
       props.recordSearchAvailable === false || props.error !== undefined);
-  }
-  for (const type of ['task', 'note', 'project', 'commitment', 'booking'] as const) {
+  };
+  const work = (type: 'task' | 'note' | 'project' | 'commitment' | 'booking') => {
     const group = props.workGroups?.find(group => group.kind === type);
-    result[type] = count(group?.matches.length ?? 0, group?.more === true,
+    return count(group?.matches.length ?? 0, group?.more === true,
       props.workSearchAvailable !== false && !props.workUnsupported && (props.workLoading === true || props.workLoadingKinds?.has(type) === true || props.workGroups === undefined && !props.workError),
       props.workSearchAvailable === false || props.workUnsupported === true || props.workError !== undefined || group?.error !== undefined);
-  }
-  result.chat = count(props.chatSearch?.matches.length ?? 0, !!props.chatSearch?.next_cursor || props.chatSearch?.incomplete === true,
-    props.chatSearch?.loading === true, !props.chatSearch || props.chatSearch.unsupported === true || props.chatSearch.error !== undefined);
-  result.reminder = count(props.reminderSearch?.matches.length ?? 0, !!props.reminderSearch?.next_cursor,
-    props.reminderSearch?.loading === true, !props.reminderSearch || props.reminderSearch.unsupported === true || props.reminderSearch.error !== undefined);
-  result.scheduled_prompt = count(props.promptSearch?.matches.length ?? 0, false, props.promptSearch?.loading === true,
-    !props.promptSearch || props.promptSearch.unsupported === true || props.promptSearch.error !== undefined);
-  result.follow_up = count(props.followUpSearch?.matches.length ?? 0, !!props.followUpSearch?.next_cursor, props.followUpSearch?.loading === true,
-    !props.followUpSearch || props.followUpSearch.unsupported === true || props.followUpSearch.error !== undefined);
-  result.decision = count(props.decisionSearch?.matches.length ?? 0, false, props.decisionSearch?.loading === true,
-    !props.decisionSearch || props.decisionSearch.incomplete === true);
-  result.setting = count(props.settingsSearch?.matches.length ?? 0, false, false, !props.settingsSearch);
-  result.saved_view = count(props.savedViewSearch?.matches.length ?? 0, false, props.savedViewSearch?.loading === true,
-    !props.savedViewSearch || props.savedViewSearch.unsupported === true || !!props.savedViewSearch.error);
-  result.connection = count(props.connectionSearch?.matches.length ?? 0, false, props.connectionSearch?.loading === true,
-    !props.connectionSearch || props.connectionSearch.sources.some(source => source.unavailable || !!source.error));
-  result.run = count(props.runSearch?.matches.length ?? 0, !!props.runSearch?.next_cursor,
-    props.runSearch?.loading === true, !props.runSearch || props.runSearch.unsupported === true || !!props.runSearch.error);
-  result.draft = count((props.draftSearch?.matches.length ?? 0) + (props.recoveryDraftSearch?.matches.length ?? 0), !!props.draftSearch?.next_cursor,
-    props.draftSearch?.loading === true || props.recoveryDraftSearch?.loading === true,
-    (!props.draftSearch && !props.recoveryDraftSearch?.available) || props.draftSearch?.unsupported === true || props.draftSearch?.error !== undefined || !!props.recoveryDraftSearch?.issues.length);
-  result.asset = count(props.assetSearch?.matches.length ?? 0, props.assetSearch?.more === true,
-    props.assetSearch?.loading === true, !props.assetSearch || props.assetSearch.unsupported === true || props.assetSearch.error !== undefined);
-  result.contact = count(props.contactSearch?.contacts.length ?? 0, props.contactSearch?.more === true,
-    props.contactSearch?.loading === true, !props.contactSearch || props.contactSearch.unsupported === true || props.contactSearch.error !== undefined);
-  result.capability = count((props.recipes?.length ?? 0) + (props.packs?.length ?? 0), false,
-    props.capabilitiesLoading === true, props.capabilitiesError !== undefined);
+  };
+  const result = {
+    mail: records('mail'), calendar: records('calendar'), file: records('file'),
+    task: work('task'), note: work('note'), project: work('project'), commitment: work('commitment'), booking: work('booking'),
+    chat: count(props.chatSearch?.matches.length ?? 0, !!props.chatSearch?.next_cursor || props.chatSearch?.incomplete === true,
+      props.chatSearch?.loading === true, !props.chatSearch || props.chatSearch.unsupported === true || props.chatSearch.error !== undefined),
+    reminder: count(props.reminderSearch?.matches.length ?? 0, !!props.reminderSearch?.next_cursor,
+      props.reminderSearch?.loading === true, !props.reminderSearch || props.reminderSearch.unsupported === true || props.reminderSearch.error !== undefined),
+    scheduled_prompt: count(props.promptSearch?.matches.length ?? 0, false, props.promptSearch?.loading === true,
+      !props.promptSearch || props.promptSearch.unsupported === true || props.promptSearch.error !== undefined),
+    follow_up: count(props.followUpSearch?.matches.length ?? 0, !!props.followUpSearch?.next_cursor, props.followUpSearch?.loading === true,
+      !props.followUpSearch || props.followUpSearch.unsupported === true || props.followUpSearch.error !== undefined),
+    decision: count(props.decisionSearch?.matches.length ?? 0, false, props.decisionSearch?.loading === true,
+      !props.decisionSearch || props.decisionSearch.incomplete === true),
+    setting: count(props.settingsSearch?.matches.length ?? 0, false, false, !props.settingsSearch),
+    saved_view: count(props.savedViewSearch?.matches.length ?? 0, false, props.savedViewSearch?.loading === true,
+      !props.savedViewSearch || props.savedViewSearch.unsupported === true || !!props.savedViewSearch.error),
+    connection: count(props.connectionSearch?.matches.length ?? 0, false, props.connectionSearch?.loading === true,
+      !props.connectionSearch || props.connectionSearch.sources.some(source => source.unavailable || !!source.error)),
+    run: count(props.runSearch?.matches.length ?? 0, !!props.runSearch?.next_cursor,
+      props.runSearch?.loading === true, !props.runSearch || props.runSearch.unsupported === true || !!props.runSearch.error),
+    draft: count((props.draftSearch?.matches.length ?? 0) + (props.recoveryDraftSearch?.matches.length ?? 0), !!props.draftSearch?.next_cursor,
+      props.draftSearch?.loading === true || props.recoveryDraftSearch?.loading === true,
+      (!props.draftSearch && !props.recoveryDraftSearch?.available) || props.draftSearch?.unsupported === true || props.draftSearch?.error !== undefined || !!props.recoveryDraftSearch?.issues.length),
+    asset: count(props.assetSearch?.matches.length ?? 0, props.assetSearch?.more === true,
+      props.assetSearch?.loading === true, !props.assetSearch || props.assetSearch.unsupported === true || props.assetSearch.error !== undefined),
+    contact: count(props.contactSearch?.contacts.length ?? 0, props.contactSearch?.more === true,
+      props.contactSearch?.loading === true, !props.contactSearch || props.contactSearch.unsupported === true || props.contactSearch.error !== undefined),
+    capability: count((props.recipes?.length ?? 0) + (props.packs?.length ?? 0), false,
+      props.capabilitiesLoading === true, props.capabilitiesError !== undefined),
+  };
   const document = props.documentSearch;
   if (document && document.phase !== 'idle') {
     result.file.loaded += document.matches.length;
@@ -62,9 +65,9 @@ export const searchTypeCounts = (props: UniversalSearchProps): Record<UniversalS
   }
   if (props.debouncing) for (const value of Object.values(result)) { value.loaded = 0; value.more = false; value.pending = !value.unavailable; }
   const values = Object.values(result);
-  result.all = count(values.reduce((total, value) => total + value.loaded, 0), values.some(value => value.more),
+  const all = count(values.reduce((total, value) => total + value.loaded, 0), values.some(value => value.more),
     values.some(value => value.pending), values.some(value => value.unavailable));
-  return result;
+  return { ...result, all };
 };
 
 /** A type choice changes presentation. Existing queries and page cursors keep

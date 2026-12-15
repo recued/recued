@@ -47,6 +47,49 @@ describe('date_from_text — days', () => {
     expect(at('next week')).toBe(ny('2026-10-19', '09:00'));
   });
 
+  it('uses an explicit calendar day in the selected zone and refuses invalid anchors', () => {
+    const fridayAfter = (reference_date: unknown) => date_from_text({
+      input: 'coming Friday', time_zone: NY, reference_date,
+    }, ctx());
+    expect(fridayAfter('2026-12-10')).toMatchObject({ at: Date.parse(ny('2026-12-11', '09:00', '-05:00')) });
+    expect(fridayAfter('2026-12-11')).toMatchObject({ at: Date.parse(ny('2026-12-18', '09:00', '-05:00')) });
+    expect(fridayAfter('2026-02-30')).toBeNull();
+    expect(fridayAfter(null)).toBeNull();
+  });
+
+  it('resolves the whole ordinal weekday phrase in the named month', () => {
+    const from = (input: string, reference_date: string) =>
+      date_from_text({ input, time_zone: NY, reference_date }, ctx());
+    expect(from('Check in on the first Friday of next month at 3pm', '2027-05-18')).toEqual({
+      at: Date.parse(ny('2027-06-04', '15:00')),
+      text: 'Check in',
+      phrase: 'on the first Friday of next month at 3pm',
+    });
+    expect(from('the last Sunday of next month', '2026-12-31')).toMatchObject({
+      at: Date.parse(ny('2027-01-31', '09:00', '-05:00')),
+    });
+    expect(from('2nd Monday of the month after next', '2026-12-31')).toMatchObject({
+      at: Date.parse(ny('2027-02-08', '09:00', '-05:00')),
+    });
+    expect(from('fifth Friday of this month', '2027-02-01')).toEqual({
+      at: null, text: 'fifth Friday of this month', phrase: null,
+    });
+  });
+
+  it('counts the requested weekday strictly after the reference day', () => {
+    const from = (input: string, reference_date: string) =>
+      date_from_text({ input, time_zone: NY, reference_date }, ctx());
+    expect(from('Sail on the second Sunday after today at 3pm', '2027-05-16')).toEqual({
+      at: Date.parse(ny('2027-05-30', '15:00')), text: 'Sail', phrase: 'on the second Sunday after today at 3pm',
+    });
+    expect(from('2nd Friday after today', '2027-05-18')).toMatchObject({
+      at: Date.parse(ny('2027-05-28', '09:00')), phrase: '2nd Friday after today',
+    });
+    expect(from('the second Friday after today', '2027-05-14')).toMatchObject({
+      at: Date.parse(ny('2027-05-28', '09:00')), phrase: 'the second Friday after today',
+    });
+  });
+
   it('reads a bare hour next to a day the way people say one', () => {
     expect(at('friday at 5')).toBe(ny('2026-10-16', '17:00'));
     expect(at('friday at 8')).toBe(ny('2026-10-16', '08:00'));

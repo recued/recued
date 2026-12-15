@@ -28,6 +28,7 @@
 
 import {
   type Conn,
+  type FormCorrectionFile,
   type FormResponse,
   type FormResponseListCursor,
   type FormResponseListItem,
@@ -45,6 +46,13 @@ import {
 import { WEBCLIENT_RUN_RPC_TIMEOUT_MS } from '../realtime/rpc-conn.js';
 import { listAllRecipes } from '../shell/paged-lists.js';
 import { serializeShellRoute } from '../shell/route.js';
+import { BATCH_HISTORY, createFormResponseBatchPanel, type FormResponseBatchMethods } from './form-response-batch-panel.js';
+import { createFormCorrectionDialog } from './form-correction-dialog.js';
+import { formResponseFields, humanizeFieldName, renderFormResponseValue, renderFormResponseVisitorDetails } from './form-response-values.js';
+import type { FormCorrectionRpcMethod } from '@recued/contracts';
+import { openFilePreview, type FilePreviewCallers } from '../files/file-preview.js';
+
+export { formResponseFields } from './form-response-values.js';
 
 /** ⛔ `execute` is taken from the CONN, not plumbed as a caller from
  *  `webclient-bootstrap.ts`. The host injects a full `Conn<ServerRpcRegistry>`, so the wider
@@ -54,6 +62,7 @@ export type ReceptionFormResponseConn = Conn<
     ServerRpcRegistry,
     // D-320 — `packs.connections.recipe`: the Run tab's Connection lines.
     'form_response.list' | 'form_response.get' | 'recipe.list' | 'execute' | 'packs.connections.recipe'
+      | 'data.file.attachments.get' | 'data.file.attachments.preview' | 'data.file.read' | FormResponseBatchMethods | FormCorrectionRpcMethod
   >
 >;
 
@@ -79,12 +88,6 @@ export const FR_LENS_EMPTY_COPY =
 // Pure projection (ported)
 // ════════════════════════════════════════════════════════════════
 
-interface FormResponseFieldView {
-  readonly name: string;
-  readonly label: string;
-  readonly value: unknown;
-}
-
 type PickerState =
   | { readonly status: 'idle' }
   | { readonly status: 'loading' }
@@ -97,45 +100,6 @@ const e = (value: string): string =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-
-const humanizeFieldName = (name: string): string =>
-  name
-    .replace(/[_-]+/g, ' ')
-    .replace(/\b\w/g, (character) => character.toUpperCase());
-
-/** Rebuild the accepted response in the exact field order/labels frozen with the submission.
- *  ⚠ Ported unchanged INCLUDING its tail behaviour: a value absent from a legacy/malformed
- *  snapshot stays visible under a humanized key rather than being silently dropped — on a record
- *  surface a missing answer and an unanswered question are different facts. */
-export const formResponseFields = (
-  response: FormResponse,
-): readonly FormResponseFieldView[] => {
-  const fields = response.definition_snapshot.fields;
-  const declared = Array.isArray(fields) ? fields : [];
-  const seen = new Set<string>();
-  const out: FormResponseFieldView[] = [];
-  for (const field of declared) {
-    if (field === null || typeof field !== 'object' || Array.isArray(field)) continue;
-    const record = field as Record<string, unknown>;
-    if (typeof record.name !== 'string' || record.name.trim().length === 0) continue;
-    const name = record.name;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    out.push({
-      name,
-      label:
-        typeof record.label === 'string' && record.label.trim().length > 0
-          ? record.label
-          : humanizeFieldName(name),
-      value: response.values[name],
-    });
-  }
-  for (const key of Object.keys(response.values)) {
-    if (seen.has(key)) continue;
-    out.push({ name: key, label: humanizeFieldName(key), value: response.values[key] });
-  }
-  return out;
-};
 
 export const formResponseVisitorLabel = (
   response: Pick<FormResponseListItem, 'visitor'>,
@@ -161,19 +125,6 @@ const renderTime = (timestamp: number): string => {
   const date = new Date(timestamp);
   if (Number.isNaN(date.getTime())) return e(String(timestamp));
   return `<time datetime="${e(date.toISOString())}">${e(date.toLocaleString())}</time>`;
-};
-
-const renderValue = (value: unknown): string => {
-  if (value === undefined || value === null || value === '') {
-    return '<span aria-label="No answer">—</span>';
-  }
-  if (typeof value === 'boolean') return e(value ? 'Yes' : 'No');
-  if (typeof value === 'string' || typeof value === 'number') return e(String(value));
-  try {
-    return `<pre>${e(JSON.stringify(value, null, 2))}</pre>`;
-  } catch {
-    return e(String(value));
-  }
 };
 
 // ════════════════════════════════════════════════════════════════
@@ -218,12 +169,23 @@ const renderPicker = (state: PickerState): string => {
   </section>`;
 };
 
+type AttachmentView = Pick<FormCorrectionFile, 'file_id' | 'filename' | 'selection_revision'>;
+
+const attachmentAnswer = (response: FormResponse): { name: string; fileId: string } | null => {
+  const stamp = response.metadata.intake_attachment;
+  if (!stamp || typeof stamp !== 'object' || !('field_name' in stamp) || typeof stamp.field_name !== 'string') return null;
+  const fileId = response.values[stamp.field_name];
+  return typeof fileId === 'string' && /^file:[a-f0-9]{32}$/u.test(fileId) ? { name: stamp.field_name, fileId } : null;
+};
+
 const renderDetail = (
   response: FormResponse,
   picker: PickerState,
   canRun: boolean,
+  attachment: AttachmentView | null,
 ): string => {
   const fields = formResponseFields(response);
+  const fileField = attachmentAnswer(response)?.name;
   const discovering = picker.status === 'loading';
   return `
     <section ${FR_LENS_DETAIL_ATTR}="${e(response.submission_id)}">
@@ -254,6 +216,7 @@ const renderDetail = (
             : ''}
         </div>
       </div>
+      <button type="button" ${FR_LENS_ACTION_ATTR}="corrections">Corrections</button>
       ${renderPicker(picker)}
       <h3>Answers</h3>
       ${fields.length === 0
@@ -261,8 +224,13 @@ const renderDetail = (
         : `<dl class="reception-responses-fields">${fields.map((field) => `
             <div data-form-response-field="${e(field.name)}">
               <dt>${e(field.label)}</dt>
-              <dd>${renderValue(field.value)}</dd>
+              <dd>${field.name === fileField
+                ? attachment
+                  ? `<span>${e(attachment.filename)}</span> <button type="button" ${FR_LENS_ACTION_ATTR}="preview-attachment">Preview attachment</button>`
+                  : 'Attachment unavailable'
+                : renderFormResponseValue(field)}</dd>
             </div>`).join('')}</dl>`}
+      ${renderFormResponseVisitorDetails(response.visitor_details)}
     </section>
   `;
 };
@@ -271,13 +239,17 @@ const renderList = (
   responses: readonly FormResponseListItem[],
   hasMore: boolean,
   loadingMore: boolean,
+  batches: ReturnType<typeof createFormResponseBatchPanel>,
 ): string => `
   <section>
     <h2 tabindex="-1">Form responses <span class="reception-responses-pill">read-only</span></h2>
+    ${batches.toolbar(responses.length > 0)}
+    <div ${BATCH_HISTORY}>${batches.history()}</div>
     ${responses.length === 0
       ? `<p ${FR_LENS_EMPTY_ATTR}>${e(FR_LENS_EMPTY_COPY)}</p>`
       : `<ul class="reception-responses-list" role="list">${responses.map((response) => `
           <li ${FR_LENS_ROW_ATTR}="${e(response.submission_id)}">
+            ${batches.row(response)}
             <button type="button" ${FR_LENS_ACTION_ATTR}="open"
               ${FR_LENS_RECIPE_ATTR}="${e(response.submission_id)}">
               <strong>${e(formResponseVisitorLabel(response))}</strong>
@@ -354,6 +326,18 @@ export const RECEPTION_RESPONSES_STYLES = `
 .reception-responses-automation { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: var(--surface-sunk); }
 .reception-responses-automation span { display: block; color: var(--fg-muted); font-size: 12px; }
 .reception-responses-automation-actions { display: flex; max-width: 100%; flex-wrap: wrap; gap: 8px; align-items: center; }
+.reception-batch-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.reception-batch-panel { display: grid; min-width: 0; gap: 8px; margin-block: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 11px; }
+.reception-batch-panel h3, .reception-batch-panel p { margin: 0; }
+.reception-batch-panel label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.reception-batch-panel select { max-width: 100%; min-width: 0; }
+.reception-batch-controls button, .reception-batch-panel button { min-height: 36px; font: inherit; }
+.reception-batch-controls button[aria-disabled="true"], .reception-batch-panel button[aria-disabled="true"] { opacity: .6; }
+.reception-responses-list li:has(> input[data-response-batch-action]) { display: flex; align-items: center; gap: 4px; }
+.reception-responses-list input[data-response-batch-action] { flex-shrink: 0; margin-inline-start: 12px; }
+.reception-batch-results { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.reception-batch-results li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding-block: 8px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.reception-batch-results small { flex-basis: 100%; color: var(--fg-muted); }
 [${FR_LENS_ROOT_ATTR}] pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
 `;
 
@@ -408,6 +392,9 @@ export const mountReceptionFormResponseLens = (
   let loadingMore = false;
   let detailId: string | null = null;
   let detail: FormResponse | null = null;
+  let attachment: AttachmentView | null = null;
+  let attachmentPreview: AbortController | undefined;
+  let detailRead = 0;
   let loadingDetail = false;
   let retryingDetail = false;
   let picker: PickerState = { status: 'idle' };
@@ -417,6 +404,31 @@ export const mountReceptionFormResponseLens = (
   let disposed = false;
   let generation = 0;
   let runModal: RunModal.RunModalHandle | null = null;
+  const filePreview: FilePreviewCallers = {
+    preview: args => opts.conn('data.file.attachments.preview', args),
+    read: args => opts.conn('data.file.read', args),
+  };
+  const readAttachment = async (response: FormResponse | null): Promise<AttachmentView | null> => {
+    const fileId = response && attachmentAnswer(response)?.fileId;
+    if (!fileId) return null;
+    const file = await opts.conn('data.file.attachments.get', { record_id: fileId }).catch(() => null);
+    return file?.file_id === fileId ? file : null;
+  };
+  const corrections = createFormCorrectionDialog(doc, opts.conn, filePreview);
+  const batches = createFormResponseBatchPanel({
+    conn: opts.conn, window: doc.defaultView, currentRows: () => responses, responseLabel: formResponseVisitorLabel,
+    openResponse: id => { void open(id, true); },
+    repaint(scope, focus) {
+      if (disposed || loading || detailId !== null) return;
+      const key = focus ?? batches.captureFocus(root);
+      if (scope === 'all') render(activePaginationFocus());
+      else {
+        const host = queryOne(`[${BATCH_HISTORY}]`);
+        if (host) host.innerHTML = batches.history();
+      }
+      batches.restoreFocus(root, key);
+    },
+  });
 
   type ResponseFocusTarget =
     | { kind: 'discover' }
@@ -514,6 +526,7 @@ export const mountReceptionFormResponseLens = (
   };
 
   const render = (focus: ResponseFocusTarget | null = null): void => {
+    corrections.sync();
     if (disposed) return;
     const listLoadFailed = error !== null
       && detailId === null
@@ -550,16 +563,18 @@ export const mountReceptionFormResponseLens = (
                  : 'Recued could not open this answer. Try again, or go back to the list.'}</p>
                ${error === null ? '' : detailRetry}
              </section>`
-          : renderDetail(detail, picker, canRun);
+          : renderDetail(detail, picker, canRun, attachment);
     } else if (error !== null && responses.length === 0) {
       // ⛔ Never the empty copy on a failed load — "no responses yet" and "I could not ask" are
       // opposite claims (the same defect the records panel's test forbids).
       body = '';
     } else {
-      body = renderList(responses, cursor !== null, loadingMore);
+      body = renderList(responses, cursor !== null, loadingMore, batches);
     }
+    const batchFocus = batches.captureFocus(root);
     root.innerHTML = `<style>${RECEPTION_RESPONSES_STYLES}</style>${errorBlock}${body}`;
     restoreResponseFocus(focus);
+    if (!focus) batches.restoreFocus(root, batchFocus);
   };
 
   const load = async (retryFocus = false): Promise<void> => {
@@ -641,8 +656,12 @@ export const mountReceptionFormResponseLens = (
       : focusDetail
         ? { kind: 'detail-back' }
         : null;
+    attachmentPreview?.abort();
+    const request = ++detailRead;
+    const current = () => !disposed && detailId === submissionId && detailRead === request;
     detailId = submissionId;
     detail = null;
+    attachment = null;
     picker = { status: 'idle' };
     loadingDetail = true;
     retryingDetail = retryFocus;
@@ -650,14 +669,17 @@ export const mountReceptionFormResponseLens = (
     render(pendingFocus);
     try {
       const result = await opts.conn('form_response.get', { submission_id: submissionId });
-      if (disposed || detailId !== submissionId) return;
+      if (!current()) return;
+      const file = await readAttachment(result.response);
+      if (!current()) return;
       detail = result.response ?? null;
+      attachment = file;
       error = null;
     } catch (err) {
-      if (disposed || detailId !== submissionId) return;
+      if (!current()) return;
       error = errMessage(err);
     } finally {
-      if (!disposed && detailId === submissionId) {
+      if (current()) {
         const shouldAdvanceFocus = pendingFocus !== null
           && ownsResponseFocus(pendingFocus);
         loadingDetail = false;
@@ -677,8 +699,10 @@ export const mountReceptionFormResponseLens = (
 
   const close = (): void => {
     const returnId = detailId;
+    attachmentPreview?.abort();
     detailId = null;
     detail = null;
+    attachment = null;
     loadingDetail = false;
     retryingDetail = false;
     picker = { status: 'idle' };
@@ -753,6 +777,7 @@ export const mountReceptionFormResponseLens = (
   const onClick = (ev: Event): void => {
     const target = ev.target as HTMLElement | null;
     if (target === null || typeof target.getAttribute !== 'function') return;
+    if (batches.click(target)) return;
     const actionTarget = target.getAttribute(FR_LENS_ACTION_ATTR) !== null
       ? target
       : typeof target.closest === 'function'
@@ -767,6 +792,40 @@ export const mountReceptionFormResponseLens = (
       return;
     }
     if (action === 'close') return close();
+    if (action === 'preview-attachment' && attachment) {
+      attachmentPreview?.abort();
+      attachmentPreview = new AbortController();
+      actionTarget.focus({ preventScroll: true });
+      void openFilePreview(doc, {
+        record_id: attachment.file_id, filename: attachment.filename, selection_revision: attachment.selection_revision,
+      }, filePreview, attachmentPreview.signal);
+      return;
+    }
+    if (action === 'corrections' && detail && detailId === detail.submission_id) {
+      const id = detail.submission_id;
+      const current = () => !disposed && detailId === id && detail?.submission_id === id;
+      corrections.open({
+        submissionId: id,
+        current,
+        restoreFocus: () => queryOne(`[${FR_LENS_ACTION_ATTR}="corrections"]`)?.focus(),
+        onApplied(response, replacement) {
+          if (!current() || response.submission_id !== id) return;
+          detail = response;
+          const fileId = attachmentAnswer(response)?.fileId;
+          if (replacement && replacement.file_id === fileId) attachment = replacement;
+          else if (attachment?.file_id !== fileId) {
+            attachment = null;
+            void readAttachment(response).then(file => {
+              if (!file || !current() || detail !== response) return;
+              attachment = file;
+              render();
+            });
+          }
+          render();
+        },
+      });
+      return;
+    }
     if (action === 'retry-detail') {
       if (loadingDetail || detailId === null) return;
       return void open(detailId, false, true);
@@ -782,8 +841,14 @@ export const mountReceptionFormResponseLens = (
       if (recipeId !== null) review(recipeId);
     }
   };
+  const onChange = (ev: Event): void => {
+    const target = ev.target as HTMLInputElement | HTMLSelectElement | null;
+    if (target && typeof target.getAttribute === 'function') batches.change(target);
+  };
 
   root.addEventListener('click', onClick);
+  root.addEventListener('change', onChange);
+  if (canRun) batches.mount();
   void load();
 
   return {
@@ -793,7 +858,11 @@ export const mountReceptionFormResponseLens = (
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      attachmentPreview?.abort();
       root.removeEventListener('click', onClick);
+      root.removeEventListener('change', onChange);
+      batches.dispose();
+      corrections.dispose();
       runModal?.destroy();
       root.remove();
     },

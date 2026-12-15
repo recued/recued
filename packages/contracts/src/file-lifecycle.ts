@@ -1,3 +1,6 @@
+import type { DropLinkScanStatus } from './drop-link-config.js';
+import type { EndpointSummary } from './reception-registry.js';
+
 /** Download lifecycle: ordinary remote reads are transient. Explicit cloud
  * import retains the current download at import time, before Send. Remote edits,
  * deletion and disconnection never rewrite or erase that copy; local file
@@ -45,6 +48,22 @@ export interface FilePreviewResult {
   unavailable_reason?: string;
   /** Availability only. Opening a preview never starts a converter. */
   conversion?: FilePreviewConversionAvailability;
+  /** The installed OCR operation can prepare a new version of this saved PDF. */
+  can_make_searchable?: true;
+}
+
+export type FilePdfOcrRequest =
+  | { action: 'start'; record_id: string; selection_revision: string; request_id: string; language: string }
+  | { action: 'status' | 'preview' | 'discard'; job_id: string }
+  | { action: 'save'; job_id: string; content_hash: string };
+
+export interface FilePdfOcrResult {
+  job_id: string;
+  record_id: string;
+  state: 'running' | 'awaiting_approval' | 'ready' | 'saved' | 'failed' | 'discarded';
+  message: string;
+  preview?: { bytes_b64: string; size_bytes: number; content_hash: string };
+  saved?: FileAttachmentSelection;
 }
 
 export type FilePreviewConverter = 'markitdown' | 'docling';
@@ -134,9 +153,11 @@ export interface FileUsage {
  *  approval. */
 export interface FileHeldBy {
   kind: 'dish' | 'mail_draft' | 'mail_send' | 'mail_fact' | 'linked' | 'asset' | 'suggestion' | 'record' | 'recipe'
-    | 'download_link' | 'paused_run';
+    | 'download_link' | 'paused_run' | 'note_attachment';
   /** In the owner's words: `Dish "Weekly invoice"`, `Mail draft "Quote for May"`. */
   label: string;
+  /** An available note that owns this exact attachment. */
+  note_id?: string;
   /** Work in flight that deleting the file would fail: the delete waits until it is done. A check that
    *  could not run blocks too, so "nothing else uses it" is never a guess. */
   blocks?: true;
@@ -153,6 +174,8 @@ export interface FileLifecyclePreview {
   can_restore?: boolean;
   /** Only the saved-library record can be renamed; retained attachment versions stay immutable. */
   can_rename?: boolean;
+  can_request_version?: true;
+  can_check_original?: true;
   /** Authoritative library metadata time, when the saved record still exists. */
   modified_at?: number;
   message_count: number;
@@ -164,14 +187,63 @@ export interface FileLifecyclePreview {
   usages_truncated: boolean;
   /** D-403 — what else uses the whole file, besides conversations. Shown before a delete; the delete is
    *  refused while one `blocks`, and `in_use` is then true. Absent from older servers and for a delete
-   *  of older versions only. */
+   *  of older versions only, except for exact note attachments. */
   held_by?: FileHeldBy[];
+  /** The affected versions include a copy retained for document evidence in Yours. */
+  retained_as_evidence?: true;
+  retained_for_mail?: true;
+  /** Project attachments whose exact versions are in this deletion scope. */
+  project_attachment_count?: number;
+  /** Note attachments whose exact versions are in this deletion scope. */
+  note_attachment_count?: number;
+  /** Task completions whose exact file versions are in this deletion scope. */
+  task_completion_attachment_count?: number;
+  /** Document checklist items whose saved versions are in this deletion scope. */
+  document_checklist_attachment_count?: number;
   cloud_capture?: FileCloudCapture;
   /** Omitted by servers that only support the whole-file lifecycle. */
   version_history?: FileLibraryVersionHistory;
   delete_scope?: FileOlderVersionScope;
   delete_version_keys?: string[];
   version_count?: number;
+}
+
+export const FILE_VERSION_REQUEST_DROP_CONFIG = 'file_version_request';
+export const isFileVersionRequestEndpoint = (endpoint: EndpointSummary | null): boolean => {
+  const ref = endpoint?.packet_declaration.source_query_ref;
+  return endpoint?.kind === 'drop_link' && ref?.kind === 'reception_drop_config'
+    && ref.drop_config_id === FILE_VERSION_REQUEST_DROP_CONFIG;
+};
+
+interface FileVersionRequestVersion {
+  filename: string;
+  saved_at: number;
+  version_key: string;
+}
+
+export interface FileVersionRequestView {
+  current?: FileVersionRequestVersion & { revision: string; selection_revision: string };
+  request?: {
+    endpoint_id: string;
+    expires_at: number;
+    base: FileVersionRequestVersion;
+    base_changed: boolean;
+  } & (
+    | { state: 'waiting'; enabled: boolean }
+    | { state: 'processing' | 'unavailable' | 'accepted' | 'declined' }
+    | { state: 'ready'; upload: FileAttachmentSelection & { content_hash: string; scan_status: DropLinkScanStatus } }
+  );
+}
+
+export type FileVersionRequestChange = { record_id: string } & (
+  | { action: 'create'; revision: string }
+  | { action: 'revoke' | 'decline'; endpoint_id: string }
+  | { action: 'accept'; endpoint_id: string; revision: string; file_id: string; selection_revision: string }
+);
+
+export interface FileVersionRequestResult {
+  view: FileVersionRequestView;
+  share_url_once?: string;
 }
 
 export type FileOlderVersionScope = { kind: 'older' } | { kind: 'version'; version_id: string };
@@ -191,6 +263,8 @@ export interface FileLifecycleMutation {
 export interface FileLibraryVersion extends FileAttachmentSelection {
   /** Groups immutable attachment captures of the same library version. */
   version_key: string;
+  /** Present on servers that support reading exact versions for comparison. */
+  content_hash?: string;
   saved_at: number;
   can_restore: boolean;
 }
@@ -202,6 +276,7 @@ export interface FileLibraryVersionHistory {
   current: FileAttachmentSelection;
   current_content_hash: string;
   older: FileLibraryVersion[];
+  recipient_links_supported?: true;
 }
 
 export interface FileVersionUpdateTarget {
@@ -215,6 +290,18 @@ export interface FileRestoreVersionRequest {
   version_id: string;
   revision: string;
 }
+
+export interface FileVersionTextRequest {
+  record_id: string;
+  version_key: string;
+  content_hash: string;
+  request_id: string;
+}
+
+export type FileVersionTextResult = Pick<FileVersionTextRequest, 'version_key' | 'content_hash'> & (
+  | { kind: 'text'; text: string; truncated: boolean }
+  | { kind: 'conversion'; conversion: FilePreviewConversionResult }
+);
 
 export const isFileOlderVersionScope = (value: unknown): value is FileOlderVersionScope => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -248,6 +335,11 @@ export interface FileAttachmentSelection {
   mime_type: string;
   size: number;
   selection_revision: string;
+  /** The library family and version, when returned by a retained file lookup. */
+  source_file_id?: string;
+  library_version_key?: string;
+  /** Saved time of the selected library version. */
+  version_saved_at?: number;
 }
 
 export interface FileAttachmentListRequest {
@@ -255,6 +347,8 @@ export interface FileAttachmentListRequest {
   archived?: boolean;
   limit?: number;
   cursor?: string;
+  /** Active library files suitable as a destination for a saved attachment. */
+  version_destinations?: true;
 }
 
 export interface FileAttachmentListResult {
@@ -274,6 +368,8 @@ export interface CloudFileSource {
 }
 
 export interface CloudFileSelection {
+  /** The paired owner can select this PDF for temporary reading in Chat. */
+  can_ask_in_chat?: true;
   record_id: string;
   source_id?: string;
   filename: string;
@@ -305,6 +401,17 @@ export interface CloudFileImportRequest {
   /** Stable across retries of this import, independent of chat.send. */
   import_id: string;
 }
+
+export type CloudFileUpdateRequest =
+  | { action: 'check'; record_id: string; revision: string }
+  | { action: 'preview' | 'save' | 'discard'; review_id: string };
+
+export type CloudFileUpdateResult =
+  | { state: 'current'; record_id: string }
+  | { state: 'review'; review_id: string; record_id: string; filename: string; size_bytes: number; capture: FileCloudCapture }
+  | { state: 'preview'; preview: FilePreviewResult }
+  | { state: 'saved'; record_id: string; version_key: string }
+  | { state: 'discarded' };
 
 /** One retained version, grouped across its messages in this conversation. */
 export interface ConversationFile {

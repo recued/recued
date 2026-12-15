@@ -38,6 +38,8 @@ describe('D-261 closed public protocol', () => {
     expect(() => parsePreapprovalSelection({ proposal_id, expected_revision: 1, member_ids: ['mail.send'] })).toThrow();
     expect(() => parsePreapprovalList({ limit: 1000 })).toThrow();
     expect(() => parsePreapprovalList({ cursor: 'arbitrary-sql' })).toThrow();
+    expect(parsePreapprovalList({ history: 'needs_checking', limit: 2 })).toEqual({ cursor: '', limit: 2, history: 'needs_checking' });
+    expect(() => parsePreapprovalList({ history: 'unknown' })).toThrow();
   });
   it('reserves every owner method, including future verbs, from MCP', () => {
     for (const verb of ['prepare', 'review', 'decide', 'select', 'revoke', 'list', 'get', 'capabilities', 'future_verb']) {

@@ -374,6 +374,7 @@ export interface ViewAsVisitorModel {
   preview_freshness_label: string;
   /** Owner-only continuation plan, outside the anonymous visitor iframe. */
   approval_workflow_summary?: string;
+  intake_request_types?: ReceptionEndpointPreviewResult['intake_request_types'];
 }
 
 /** Build the renderable View-As-Visitor model from the
@@ -397,7 +398,19 @@ export const buildViewAsVisitorModel = (args: {
     preview_is_fresh: result.expires_at - now > 0,
     preview_freshness_label: computePreviewFreshnessLabel(result.expires_at, now),
     ...(result.approval_workflow_summary ? { approval_workflow_summary: result.approval_workflow_summary } : {}),
+    ...(result.intake_request_types ? { intake_request_types: result.intake_request_types } : {}),
   };
+};
+
+export const INTAKE_PREVIEW_REQUEST_TYPE_FIELD = 'intake-preview-request-type';
+
+export const attachIntakePreviewChooser = (root: HTMLElement, choose: (value?: string) => void): (() => void) => {
+  const change = (event: Event) => {
+    const target = event.target as HTMLSelectElement | null;
+    if (target?.dataset?.fieldKey === INTAKE_PREVIEW_REQUEST_TYPE_FIELD) choose(target.value || undefined);
+  };
+  root.addEventListener('change', change);
+  return () => root.removeEventListener('change', change);
 };
 
 // ════════════════════════════════════════════════════════════════

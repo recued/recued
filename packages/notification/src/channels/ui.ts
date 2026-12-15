@@ -36,7 +36,11 @@ import type { AskOption, NotificationMessage } from '../types.js';
  *                                  response buttons and posts the chosen
  *                                  option back as an inbound reply.
  *   - `notification.ask_closed`  — resolves a card once the ask is
- *                                  answered or closed on another channel. */
+ *                                  answered or closed on another channel.
+ *   - `notification.ask_listed`  — D-410 slice 10, part 3: an ask that is
+ *                                  listed and sent nowhere (`listed_only`);
+ *                                  the app's lists read again, and nothing
+ *                                  shows a notice of it. */
 export type UiNotificationEvent =
   | { kind: 'notification.notify'; message: NotificationMessage; persisted_activity_id?: string }
   | {
@@ -53,7 +57,10 @@ export type UiNotificationEvent =
       body?: string;
       resource_review?: import('@recued/contracts').ResourceReview;
     }
-  | { kind: 'notification.ask_closed'; ask_id: string };
+  /** D-410 ruling 23, step 23f — `note`: why it closed, when the owner is to be told (`ChannelClose.tell`). */
+  | { kind: 'notification.ask_closed'; ask_id: string; note?: string }
+  /** D-410 slice 10, part 3 — a listed ask (`AskExtras.listed_only`): only its id, for the lists to read again. */
+  | { kind: 'notification.ask_listed'; ask_id: string };
 
 /** Emits a `ui` event onto the D-121 broadcast bus. `backend/server/`
  *  supplies a sink that adapts each event to a `ServerEvent` and fans
@@ -91,6 +98,12 @@ export const createUiChannel = (opts: UiChannelOptions): Channel => {
     },
 
     async deliverAsk(ask_id, message, options, extras) {
+      // D-410 slice 10, part 3 — a listed ask is no card on any surface until a list reads it: never `notification.ask`,
+      // which a Bridge shows as a notice.
+      if (extras?.listed_only === true) {
+        opts.busSink({ kind: 'notification.ask_listed', ask_id });
+        return;
+      }
       opts.busSink({
         kind: 'notification.ask', ask_id, message, options,
         ...(extras?.note_prompt !== undefined
@@ -102,8 +115,10 @@ export const createUiChannel = (opts: UiChannelOptions): Channel => {
       });
     },
 
-    async closeAsk(ask_id) {
-      opts.busSink({ kind: 'notification.ask_closed', ask_id });
+    async closeAsk(ask_id, note, close) {
+      // D-410 ruling 23, step 23f — with why, when the owner is to be told: the card says it where the ask was.
+      const told = close?.tell === true && typeof note === 'string' && note.trim() !== '' ? note.trim() : undefined;
+      opts.busSink({ kind: 'notification.ask_closed', ask_id, ...(told !== undefined ? { note: told } : {}) });
     },
   };
 };

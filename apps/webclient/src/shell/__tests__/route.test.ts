@@ -17,17 +17,21 @@ import {
   normalizeShellHash,
   parseChatAnswerAddress,
   parseChatCarryOnAddress,
+  parseChatCasesAddress,
   parseChatPlanAddress,
   parseChatSessionAddress,
   parseDataEntityVerificationAddress,
   parseFileSourceSlug,
+  parseAiAutomationLogCounted,
   parseLogsRunAddress,
   parseRouteFromHash,
   parseShellRoute,
   parseSourceRecordAddress,
   parseSourceRecordVerificationAddress,
+  serializeAiAutomationLogAddress,
   serializeChatAnswerAddress,
   serializeChatCarryOnAddress,
+  serializeChatCasesAddress,
   serializeChatPlanAddress,
   serializeChatSessionAddress,
   serializeDataEntityVerificationAddress,
@@ -331,6 +335,20 @@ describe('§D.shell — Chat citation round-trip routes', () => {
       parseShellRoute('#chat/session/chat-1/answer/message-1'),
     )).toBeNull();
     expect(parseChatSessionAddress(parseShellRoute('#chat/session'))).toBeNull();
+  });
+
+  it('D-410 slice 4b — round-trips an AI automation\'s link to its cases, which names an automation and nothing else', () => {
+    const href = serializeChatCasesAddress({ automationId: 'dsh_desk' });
+    expect(href).toBe('#chat/cases/dsh_desk');
+    expect(parseChatCasesAddress(parseShellRoute(href))).toEqual({ automationId: 'dsh_desk' });
+    // Every automation's cases, as the Chats filter names them.
+    expect(parseChatCasesAddress(parseShellRoute('#chat/cases/any'))).toEqual({ automationId: 'any' });
+    for (const hash of ['#chat/cases', '#chat/cases/dsh_desk/more', '#chat/session/dsh_desk', '#chat/cases/all',
+      `#chat/cases/${encodeURIComponent('dsh_desk; x')}`, '#chat/cases/desk']) {
+      expect(parseChatCasesAddress(parseShellRoute(hash))).toBeNull();
+    }
+    // It names an automation, never a chat.
+    expect(parseChatSessionAddress(parseShellRoute(href))).toBeNull();
   });
 
   it('D-402 slice E4b — round-trips a run carried on in Chat, the address the server links', () => {
@@ -647,5 +665,50 @@ describe('§D.shell — registry invariants', () => {
     for (const route of WEBCLIENT_DEEP_LINK_ROUTES) {
       expect(WEBCLIENT_ROUTE_IDS).toContain(route);
     }
+  });
+});
+
+describe('D-410 part 5d, step 4a — a stored file opened to read it', () => {
+  const FILE = `file:${'a'.repeat(32)}`;
+  it('round-trips a Saved files record with its preview open, exactly as the server links it', () => {
+    const href = serializeSourceRecordAddress({ tab: 'files', collectionSlug: 'received', recordId: FILE, preview: true });
+    // The server's `aiAutomationFileLink` writes this string, and the composed server's test pins it there.
+    expect(href).toBe(`#data/files/record/received/file%3A${'a'.repeat(32)}/preview`);
+    expect(parseSourceRecordAddress(parseShellRoute(href))).toEqual({ tab: 'files', collectionSlug: 'received', recordId: FILE, preview: true });
+  });
+
+  it('only a file opens with its preview: another tab\'s, or anything after it, is no address; a source named so is a source', () => {
+    expect(parseSourceRecordAddress(parseShellRoute('#data/mail/record/gmail/mail%3A1/preview'))).toBeNull();
+    expect(parseSourceRecordAddress(parseShellRoute('#data/files/record/received/file%3A1/preview/more'))).toBeNull();
+    expect(parseSourceRecordAddress(parseShellRoute('#data/files/record/received/file%3A1'))).toEqual({
+      tab: 'files', collectionSlug: 'received', recordId: 'file:1',
+    });
+    expect(parseFileSourceSlug(parseShellRoute('#data/files/source/preview'))).toBe('preview');
+  });
+});
+
+describe('D-410 slice 10 — an AI automation\'s log, showing what a digest counted (§17.1)', () => {
+  it('its address names what it counted, its span and when; it is read back as written, and the whole log is `…/log`', () => {
+    for (const counted of [{ kind: 'on_its_own', span: 'day', at: 0 }, { kind: 'refused', span: 'week', at: 1_800_000_000_000 }] as const) {
+      const href = serializeAiAutomationLogAddress('dsh_desk', counted);
+      expect(href).toBe(`#automation/dishes/dsh_desk/log/${counted.kind}/${counted.span}/${String(counted.at)}`);
+      expect(parseRouteFromHash(href)).toBe('automation');
+      expect(parseAiAutomationLogCounted(parseShellRoute(href).segments)).toEqual(counted);
+    }
+    expect(serializeAiAutomationLogAddress('dsh_desk')).toBe('#automation/dishes/dsh_desk/log');
+    expect(parseAiAutomationLogCounted(parseShellRoute('#automation/dishes/dsh_desk/log').segments)).toBeUndefined();
+    // Each is its own page: from one to the whole log, the page is made again.
+    expect(shouldRemountForSameRoute('automation', serializeAiAutomationLogAddress('dsh_desk', { kind: 'refused', span: 'week', at: 5 }),
+      '#automation/dishes/dsh_desk/log')).toBe(true);
+  });
+
+  it('nothing else is read as one', () => {
+    for (const hash of [
+      '#automation/dishes/dsh_desk/settings/refused/week/5', '#automation/schedules/dsh_desk/log/refused/week/5',
+      '#automation/dishes/dsh_desk/log/refused/week', '#automation/dishes/dsh_desk/log/refused/week/5/more',
+      '#automation/dishes/dsh_desk/log/resolved/week/5', '#automation/dishes/dsh_desk/log/refused/month/5',
+      '#automation/dishes/dsh_desk/log/refused/week/-5', '#automation/dishes/dsh_desk/log/refused/week/5.5',
+      '#automation/dishes/dsh_desk/log/refused/week/9007199254740992',
+    ]) expect(parseAiAutomationLogCounted(parseShellRoute(hash).segments)).toBeUndefined();
   });
 });

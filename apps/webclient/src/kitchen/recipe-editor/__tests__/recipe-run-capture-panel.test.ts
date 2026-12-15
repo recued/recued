@@ -60,7 +60,7 @@ const panel = (captures: RecipeRunCaptureSummary[]) => {
   const caller = { list: vi.fn(async () => ({ captures })), get, prepare: vi.fn(), run: vi.fn(), delete: vi.fn(), import: vi.fn() } as unknown as RecipeRunCaptureCaller;
   const regressionCaller = { get: vi.fn(async () => ({ head_revision: 0 })) } as unknown as RecipeRegressionCaller;
   const created = createRecipeRunCapturePanel({ document: fakeDocument as unknown as Document, recipeId: 'browser-plan-shop', caller,
-    regressionCaller, testsBusy: () => false, imported: () => undefined, changed: () => undefined });
+    regressionCaller, reveal: () => undefined, testsBusy: () => false, imported: () => undefined, changed: () => undefined });
   return { root: created.element as unknown as FakeNode, get, caller };
 };
 

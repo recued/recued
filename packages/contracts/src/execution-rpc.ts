@@ -16,6 +16,7 @@ import type {
   RunDegradation,
 } from './commits.js';
 import type { HeavyOpErrorCategory } from './execution-control.js';
+import { isOpTermRefusal, type OpTermRefusal } from './op-term-checks.js';
 import type { CliFailureReason } from './cli-failure.js';
 import type { RunUntestedTool } from './cli-tool-version.js';
 import type { PreflightApprovedTarget } from './checkpoint.js';
@@ -97,6 +98,7 @@ export interface ExecutionListQuery {
   origin?: ReadonlyArray<Actor>;
   recipe_id?: string;
   trigger_source?: string;
+  kept_only?: boolean;
   since?: number;
   until?: number;
   limit?: number;
@@ -106,6 +108,7 @@ export interface ExecutionListQuery {
 export interface ExecutionListResponse {
   runs: RunFeedRow[];
   next_cursor?: ExecutionListCursor;
+  can_keep_runs?: true;
 }
 
 /** Bounded reads over the complete audit history, not a recent-run window.
@@ -169,6 +172,16 @@ export interface RunYield {
    *  items_total > 0` is the all-refused run that reports `success: true`,
    *  because a `foreach` is continue-on-error by design. */
   items_failed: number;
+  /** Mail refusals counted in items_failed that came from a Contacts pause. */
+  items_mail_paused?: number;
+  /** D-410 slice 1c — items counted in items_failed that were refused because the call contradicted its record
+   *  (`REFUSED_BY_RECORD`): "2 of 40 refused: the payee is not the bill's". Apart from the other failures, as the
+   *  Contacts pause's are, since a `foreach` goes on past them and a run whose every item was refused still reports
+   *  success (§8). */
+  items_refused?: number;
+  /** D-410 slice 1c — each refused item's refusal, in the order they came, at most `RUN_REFUSALS_MAX`: its cause and
+   *  the record it is about, for the run's page to link to (§17.1). */
+  refusals?: readonly RunRefusal[];
   /** D-276 — WHICH steps skipped, not just how many.
    *
    *  🔑 `steps_skipped` above is a COUNT, and a count cannot answer the
@@ -209,18 +222,34 @@ export interface RunYield {
  *
  *  Pure, and structurally typed rather than importing the engine's `StepLog`,
  *  which would invert this package's dependency direction. */
+/** D-410 slice 1c — one refused item in a run: the step, the item's index, and its refusal (`OpTermRefusal`). */
+export interface RunRefusal {
+  readonly step_id: string;
+  readonly index: number;
+  readonly refusal: OpTermRefusal;
+}
+
+/** The most refusals a run keeps one by one; past it, only the count grows. */
+export const RUN_REFUSALS_MAX = 50;
+
 export const deriveRunYield = (
   steps: ReadonlyArray<{
     id?: string;
     skipped?: boolean;
     stopped?: boolean;
-    foreach?: { items: number; failed: number };
+    foreach?: {
+      items: number; failed: number; mail_paused?: number; refused?: number;
+      refusals?: ReadonlyArray<{ readonly index: number; readonly refusal: unknown }>;
+    };
   }>,
 ): RunYield => {
   let steps_run = 0;
   let steps_skipped = 0;
   let items_total = 0;
   let items_failed = 0;
+  let items_mail_paused = 0;
+  let items_refused = 0;
+  const refusals: RunRefusal[] = [];
   const skipped_step_ids: string[] = [];
   let stopped_at: string | null = null;
   for (const s of steps) {
@@ -240,9 +269,23 @@ export const deriveRunYield = (
     if (f !== undefined && Number.isFinite(f.items) && Number.isFinite(f.failed)) {
       items_total += f.items;
       items_failed += f.failed;
+      if (f.mail_paused !== undefined && Number.isSafeInteger(f.mail_paused) && f.mail_paused > 0
+        && f.mail_paused <= f.failed) items_mail_paused += f.mail_paused;
+      if (f.refused !== undefined && Number.isSafeInteger(f.refused) && f.refused > 0 && f.refused <= f.failed) {
+        items_refused += f.refused;
+        for (const one of f.refusals ?? []) {
+          if (refusals.length >= RUN_REFUSALS_MAX) break;
+          if (typeof s.id === 'string' && s.id !== '' && Number.isSafeInteger(one.index) && isOpTermRefusal(one.refusal)) {
+            refusals.push({ step_id: s.id, index: one.index, refusal: one.refusal });
+          }
+        }
+      }
     }
   }
-  return { steps_run, steps_skipped, items_total, items_failed, skipped_step_ids, stopped_at };
+  return { steps_run, steps_skipped, items_total, items_failed,
+    ...(items_mail_paused > 0 ? { items_mail_paused } : {}),
+    ...(items_refused > 0 ? { items_refused, ...(refusals.length > 0 ? { refusals } : {}) } : {}),
+    skipped_step_ids, stopped_at };
 };
 
 /** True iff the yield PROVES the run produced nothing — every `foreach` item it
@@ -343,6 +386,15 @@ export interface RunApprovalSummary {
 
 export type RunGatewayCallDecision = 'allowed' | 'blocked';
 
+/** The row and field names confirmed by a reviewed Records update. */
+export interface RunRecordsUpdate {
+  owner: import('./records.js').RecordsPackRef;
+  entity: string;
+  id: string;
+  incarnation: string;
+  changed_fields: string[];
+}
+
 export interface RunGatewayCallTraceEntry {
   commit_id: string;
   kind: CommitKind;
@@ -355,6 +407,8 @@ export interface RunGatewayCallTraceEntry {
   duration_ms?: number;
   cached?: true;
   local_receipt?: import('./resource-review.js').LocalMutationReceiptSummary;
+  /** Projected from the same transaction's receipt for this call. */
+  records_update?: RunRecordsUpdate;
   /** D-341 slice B1 — the trigger pre-approval this write ran under without asking, by its id
    *  (`collection.contract.listTriggerPreapprovals`). Absent on every other call. */
   trigger_preapproval?: { id: string };
@@ -383,10 +437,27 @@ export interface RunPreapprovedWrite {
   caller_name?: string;
   recipe_id?: string;
   this_run?: boolean;
+  /** D-410 slice 4b — a trigger's: whether the owner has turned it off since. The run's page turns off only one still
+   *  on: turning off is by its id, so one ended and since replaced would be reported off while its successor is on.
+   *  Absent from an older server, and when its row is gone: the page then points to Contracts instead. */
+  ended?: boolean;
 }
 
 export interface RunDetail {
   audit: RunAuditSummary;
+  /** Null for a keepable run with no keep. Absent when the control is unavailable. */
+  kept_at?: number | null;
+  /** D-410 slice 2 — which records the run made or changed, when nobody watched it (spec §8, §17). Absent when it
+   *  touched none, or someone watched it. */
+  made_or_changed?: import('./run-record-ledger.js').RunLedgerEntry[];
+  /** D-410 slice 4b — the record whose event started the run, when an AI automation made it (§17.1). Absent for any
+   *  other run, once the record is deleted, and from a server older than the field. */
+  started_by?: import('./run-record-ledger.js').RunStartedBy;
+  approval_recovery?: RunApprovalRecovery;
+  recovered_from_run_id?: string;
+  failed_run_test_available?: true;
+  /** The paired owner can prepare ordinary input fields for a fresh run. */
+  prepare_retry_available?: true;
   approvals: RunApprovalSummary;
   errors: RecipeError[];
   links: RunProvenanceLink[];
@@ -394,6 +465,20 @@ export interface RunDetail {
   /** D-341 slice B1 — what ran without asking, under a trigger's pre-approval. Absent when nothing
    *  did, and from a server older than the field. */
   preapproved?: RunPreapprovedWrite[];
+  /** D-410 ruling 16, part 5c-3 — the colleague a held run waits for: its check, whom it asked, and until when. Absent
+   *  for any other run (a peer server's question among them), and from a server older than the field. */
+  waiting_for?: import('./owner-checks.js').OwnerCheckPersonWait;
+}
+
+export type RunApprovalRecovery =
+  | { state: 'available'; step_id: string; expires_at?: number }
+  | { state: 'requested'; run_id: string; ask_id?: string };
+
+export interface ExecutionPrepareRetryResponse {
+  recipe_id: string;
+  recipe_hash: string;
+  dish_id?: string;
+  config: Record<string, string | number | boolean>;
 }
 
 export interface ExecutionGetResponse {
@@ -406,4 +491,12 @@ export interface ExecutionGetResponse {
    *  once that lapses, after a restart, for a denied run (its record says why),
    *  for any run that never paused, and from a server older than the field. */
   result?: ServerExecuteResponse;
+}
+
+export interface ExecutionKeepRequest extends ExecutionGetRequest {
+  keep: boolean;
+}
+
+export interface ExecutionKeepResponse extends ExecutionGetRequest {
+  kept_at: number | null;
 }

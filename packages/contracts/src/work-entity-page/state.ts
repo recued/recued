@@ -20,6 +20,7 @@
  */
 
 import type { CanonicalSchema } from '../canonical-schemas/shape.js';
+import { taskChecklistDefinitions } from '../task-checklist.js';
 import type { WorkEntity, WorkEntityKind } from '../work-entities.js';
 import {
   SOURCE_DROPDOWN_ALL_VALUE,
@@ -286,5 +287,6 @@ export const entityToFormValues = (
       if (row[key] !== undefined) out[r.name] = row[key];
     }
   }
+  if (entity._kind === 'task' && entity.checklist) out.checklist_steps = taskChecklistDefinitions(entity.checklist);
   return out;
 };

@@ -124,6 +124,7 @@ export interface DropBlobStore {
    * one-time upload in one synchronous write transaction. */
   insertIfAvailable(input: DropBlobInsertInput, admission: DropBlobAdmission): DropBlobInsertResult;
   findById(blob_id: string): DropBlobSummary | null;
+  findAcceptedForEndpoint(endpoint_id: string): DropBlobSummary | null;
   /** Count uploads accepted for an endpoint within a rolling window —
    *  substrate uses this for the per-day cap enforcement. */
   countWithinWindow(input: {
@@ -259,6 +260,11 @@ export const createReceptionDropBlobStore = (
      ORDER BY uploaded_at ASC
      LIMIT @limit
   `);
+  const findAcceptedStmt = db.prepare(`
+    SELECT * FROM reception_drop_blob_metadata
+      WHERE endpoint_id = ? AND processing_outcome IN ('pending', 'processed', 'failed')
+      ORDER BY uploaded_at DESC, blob_id DESC LIMIT 1
+  `);
 
   const deleteRecordStmt = db.prepare(
     `DELETE FROM reception_drop_blob_metadata WHERE blob_id = ? AND processing_outcome <> 'pending'`,
@@ -319,6 +325,10 @@ export const createReceptionDropBlobStore = (
 
     findById(blob_id) {
       const row = findByIdStmt.get({ blob_id }) as DropBlobRow | undefined;
+      return row ? rowToSummary(row) : null;
+    },
+    findAcceptedForEndpoint(endpoint_id) {
+      const row = findAcceptedStmt.get(endpoint_id) as DropBlobRow | undefined;
       return row ? rowToSummary(row) : null;
     },
 

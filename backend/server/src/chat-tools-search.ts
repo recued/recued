@@ -48,6 +48,7 @@ import {
 } from './chat-doc-search.js';
 import { TOOLS_SEARCH_TOOL_NAME } from './chat-tools-search-name.js';
 import type { InstalledMatchText } from './install-offers/match.js';
+import { rawOpLookupInputSchema, type RawOpToolEntry } from './raw-op-tool-catalog.js';
 import { forwardedRegistryHooks } from './registry-forwarding.js';
 
 /** D-323 — the marketplace offers for one search: its query, and what it found
@@ -77,18 +78,22 @@ export const TOOLS_SEARCH_TOOL_ENTRY: ToolEntry = {
   name: TOOLS_SEARCH_TOOL_NAME,
   tier: 1,
   description:
-    "Find installed recipe tools and pack actions by capability. Recipe tools and actions that \"available_tools\" does not fully show — listed with only a one-line summary and no argument schema (index mode), or not listed at all (lean-core mode) — are recovered here: pass a short `query` of KEYWORDS describing the capability — the nouns and verbs that name it, not the user's sentence (\"follow-up email draft\", \"summarize PDF\", \"overdue invoices\", \"buildings properties\") and it returns every matching tool, each with the `args_schema` you then call directly by `recipe_slug` (pass `limit` only if you want fewer). The always-listed core tools (contact / mail / calendar / memory / enrichment / deal / account / work search + read, recipe.run) are ALREADY fully defined — never search for those. This ALSO searches the documentation for THIS server and returns any matching sections as `doc_matches` — use it for \"how does X work\" / \"where do I set X up\" questions, which nothing in your own knowledge can answer about this product — but still search it by KEYWORDS (\"connection enrol\", \"pack version pin\"), not by typing the question in. If a search returns no match at all, do NOT retry with reworded queries: satisfy the request with the core tools, or tell the user that no matching recipe or action is installed and the documentation does not cover it.",
+    "Find installed recipe tools and pack actions. For a known tool, use its exact recipe_slug or native MCP tool name alone as query. Use connection to scope the search to an enrolled MCP connection. Recipe tools and actions that \"available_tools\" does not fully show — listed with only a one-line summary and no argument schema (index mode), or not listed at all (lean-core mode) — are also found by a short `query` of KEYWORDS describing the capability — the nouns and verbs that name it, not the user's sentence (\"follow-up email draft\", \"summarize PDF\", \"overdue invoices\", \"buildings properties\"). Call the matching tool directly by `recipe_slug` using its `args_schema` (pass `limit` to bound keyword matches). The always-listed core tools (contact / mail / calendar / memory / enrichment / deal / account / work search + read, recipe.run) are ALREADY fully defined — never search for those. Keyword search without a connection ALSO searches the documentation for THIS server and returns any matching sections as `doc_matches` — use it for \"how does X work\" / \"where do I set X up\" questions, which nothing in your own knowledge can answer about this product — but still search it by KEYWORDS (\"connection enrol\", \"pack version pin\"), not by typing the question in. If a search returns no match at all, do NOT retry with reworded queries: satisfy the request with the core tools, or tell the user that no matching recipe or action is installed and the documentation does not cover it.",
   arg_schema: {
     type: 'object',
     properties: {
       query: {
         type: 'string',
         description:
-          'Short natural-language description of the capability you need (e.g. "draft a follow-up email", "summarize a PDF").',
+          'Exact recipe_slug or native MCP tool name, or short keywords describing the capability you need.',
+      },
+      connection: {
+        type: 'string',
+        description: 'Optional enrolled MCP connection name to scope an exact or keyword search.',
       },
       limit: {
         type: 'number',
-        description: 'Optional: bound the number of tools returned. Default: all matches.',
+        description: 'Optional bound on keyword matches. Default: all matches.',
       },
     },
     required: ['query'],
@@ -106,6 +111,10 @@ export const TOOLS_SEARCH_TOOL_ENTRY: ToolEntry = {
 // the found recipe to the user instead.
 const TOOLS_SEARCH_MATCHES_GUIDANCE =
   'These are invocable tool definitions. Call the one you need NOW by its `recipe_slug` with args matching its `args_schema` — EMIT that tool call; do not describe or summarize the recipe to the user instead of running it. You already have everything required; do not search again for it.';
+const TOOLS_SEARCH_EXACT_GUIDANCE =
+  'Call this tool by its recipe_slug with args matching args_schema. You have its definition.';
+const TOOLS_SEARCH_EXACT_AMBIGUOUS_GUIDANCE =
+  'Several actions share this exact tool name. Identify the intended connection and action before calling. Use the intended recipe_slug or ask if the target is unclear.';
 /** No recipe does it, but the manual explains it. Deliberately does NOT repeat
  *  the "answer from your own knowledge" clause: the model has no prior
  *  knowledge of this product, so improvising here is how a plausible, wrong set
@@ -197,6 +206,8 @@ export interface ToolsSearchWrapOptions {
   installOffers?: ToolsSearchInstallOffers;
   /** D-346 follow-up — see `ToolsSearchTurnedOffSource`. */
   ownerTurnedOff?: ToolsSearchTurnedOffSource;
+  /** Live catalogs served by the named, in-scope MCP connection. */
+  mcpCatalogsForConnection?: ToolsSearchMcpCatalogs;
 }
 
 /** D-346 follow-up — what is installed but switched off for the OWNER, with the tab of their
@@ -209,6 +220,9 @@ export interface ToolsSearchTurnedOffEntry {
   turn_on_under?: string;
 }
 export type ToolsSearchTurnedOffSource = (source?: ExecutionSource) => ReadonlyArray<ToolsSearchTurnedOffEntry>;
+export type ToolsSearchMcpCatalogs = (connection: string, source?: ExecutionSource) => ReadonlySet<string>;
+
+type SearchableToolEntry = ToolEntry & Pick<RawOpToolEntry, 'mcpBinding'>;
 
 /** Dispatch the search over the registry's OWN exposed Tier-2 set (so the
  *  corpus is identical to the main-turn projection — same exposure filter,
@@ -246,6 +260,7 @@ const dispatchToolsSearch = (
   installOffers?: ToolsSearchInstallOffers,
   /** D-346 follow-up — see `ToolsSearchTurnedOffSource`. */
   ownerTurnedOff?: ToolsSearchTurnedOffSource,
+  mcpCatalogsForConnection?: ToolsSearchMcpCatalogs,
 ): ((raw: unknown, ctx: ChatDispatchContext) => Promise<ChatDispatchResult>) =>
   async (raw, ctx) => {
     // ⛔ FIRST, before the query is even parsed — a door must not learn what a
@@ -262,6 +277,11 @@ const dispatchToolsSearch = (
         detail: 'query is required — a short description of the capability you need',
       };
     }
+    const rawQuery = args.query;
+    if (args.connection !== undefined && (typeof args.connection !== 'string' || args.connection.trim() === '')) {
+      return { ok: false, reason: 'invalid_args', detail: 'connection must be an enrolled MCP connection name' };
+    }
+    const connection = typeof args.connection === 'string' ? args.connection.trim() : undefined;
     const limit = resolveToolsSearchLimit(args.limit);
     // D-247 D8 — for an OWNER-governed turn the Tier-2 corpus is REPLACED by
     // the grant-decided projection (which sees hidden recipes, so a grant can
@@ -278,32 +298,47 @@ const dispatchToolsSearch = (
     const reachable = ownerTier2 !== null ? undefined : tier2GrantFilter?.(ctx?.execution_source);
     const visible = reachable === undefined ? tier2 : tier2.filter((entry) => reachable(entry.name));
     const rawOps = rawOpSource?.(ctx?.execution_source) ?? [];
-    const matches = searchToolCatalog([...visible, ...rawOps], args.query, limit);
+    const catalog = [...visible, ...rawOps];
     // D-346 follow-up — for the owner, what is installed but switched off for them, so the
     // answer is "turn it on", not "nothing installed does it". The source answers nothing for
     // any other caller, and a door never reaches here (`ownerCatalogGuard`).
     const turnedOff = ownerTurnedOff?.(ctx?.execution_source) ?? [];
+    const offCatalog = turnedOff.map(({ entry }) => entry);
+    const query = rawQuery.trim();
+    const hasSlug = catalog.some((entry) => entry.name === query) || offCatalog.some((entry) => entry.name === query);
+    const boundCatalogs = connection === undefined ? undefined : mcpCatalogsForConnection?.(connection, ctx?.execution_source);
+    // Exact lookup uses the granted and owner-only switched-off projections.
+    // A canonical slug takes precedence over native aliases, including on a scoped miss.
+    const matchesExact = (entry: SearchableToolEntry): boolean =>
+      hasSlug ? entry.name === query : entry.mcpBinding?.tool === query;
+    const exact = catalog.some(matchesExact) || offCatalog.some(matchesExact);
+    const search = (entries: readonly SearchableToolEntry[]) => {
+      const scoped = connection === undefined ? entries : entries.filter((entry) =>
+        entry.mcpBinding !== undefined && boundCatalogs?.has(entry.mcpBinding.catalogSlug) === true);
+      return exact ? scoped.filter(matchesExact) : searchToolCatalog(scoped, rawQuery, limit);
+    };
+    const matches = search(catalog);
+    const offMatches = search(offCatalog);
+    const discover = !exact && connection === undefined;
+    const connectionGuidance = connection === undefined ? '' : ' Pass the returned connection as the tool’s connection argument.';
     const tabOf = new Map(turnedOff.map(({ entry, tab }) => [entry.name, tab] as const));
     const placeOf = new Map(turnedOff.flatMap(({ entry, turn_on_under }) => turn_on_under !== undefined ? [[entry.name, turn_on_under] as const] : []));
-    const offMatches = turnedOff.length > 0
-      ? searchToolCatalog(turnedOff.map(({ entry }) => entry), args.query, limit)
-      : [];
-    // ⛔ SEARCHED ALWAYS, RETURNED SECOND. The docs answer "how does this work"
+    // Unscoped keyword searches also include the manual. The docs answer "how does this work"
     // where the catalog answers "what can I run", and a question often wants
     // both — but a tool is a thing the model can DO, so it leads. Doc hits are
     // capped hard (`DOC_MATCH_LIMIT`) so they can never crowd the matches that
     // let the turn actually accomplish something.
-    const docs = searchDocIndex(args.query);
-    // D-323 — asked on every search, with what it found installed: the source
+    const docs = discover ? searchDocIndex(rawQuery) : [];
+    // D-323 — asked on unscoped keyword searches, with what it found installed: the source
     // offers nothing when something installed does it (ruling P2), and decides
     // that by the request's subject. ⛔ NOT by `matches.length`: the search
     // above counts any word found as letters ("rent" in "current"), and gated
     // on it, four of six requests only the marketplace serves were offered
     // nothing (spec §3a). A failing source offers nothing.
-    const offers = installOffers !== undefined
+    const offers = discover && installOffers !== undefined
       // Something installed and switched off does it too: the owner turns it on, and is not
       // offered a pack for what they already have.
-      ? await installOffers(args.query, [...matches, ...offMatches].map((entry) => ({
+      ? await installOffers(rawQuery, [...matches, ...offMatches].map((entry) => ({
         name: entry.name,
         ...(entry.description !== undefined ? { description: entry.description } : {}),
         tags: entry.topic_tags,
@@ -312,12 +347,13 @@ const dispatchToolsSearch = (
     return {
       ok: true,
       result: {
-        query: args.query,
+        query: rawQuery,
+        ...(connection !== undefined ? { connection } : {}),
         match_count: matches.length,
         matches: matches.map((entry) => ({
           recipe_slug: entry.name,
           description: entry.description,
-          args_schema: entry.arg_schema,
+          args_schema: discover ? entry.arg_schema : rawOpLookupInputSchema(entry),
         })),
         // ⚠ Omitted entirely when empty rather than sent as `[]`. An empty key
         // still costs packet budget on every no-doc search, and an absent one
@@ -349,11 +385,18 @@ const dispatchToolsSearch = (
             }
           : {}),
         guidance:
-          matches.length > 0
+          exact && matches.length > 0
+            ? (matches.length + offMatches.length > 1 ? TOOLS_SEARCH_EXACT_AMBIGUOUS_GUIDANCE : TOOLS_SEARCH_EXACT_GUIDANCE)
+              + connectionGuidance
+              + (offMatches.length > 0 ? TOOLS_SEARCH_TURNED_OFF_ADDENDUM : '')
+          : matches.length > 0
             ? (offers.length > 0 ? TOOLS_SEARCH_PARTIAL_MATCHES_GUIDANCE : TOOLS_SEARCH_MATCHES_GUIDANCE)
+              + connectionGuidance
               + (offMatches.length > 0 ? TOOLS_SEARCH_TURNED_OFF_ADDENDUM : '')
             : offMatches.length > 0
               ? TOOLS_SEARCH_TURNED_OFF_GUIDANCE
+            : connection !== undefined
+              ? 'No callable tool matching this query was found on the requested connection.'
             : docs.length > 0
               // ⛔ NOT the no-match copy. That copy tells the model to fall back
               // on "your own knowledge", which for a private product is the
@@ -441,6 +484,7 @@ export const wrapChatRegistryForCatalogModes = (
   installOffers?: ToolsSearchInstallOffers,
   /** D-346 follow-up — what is switched off for the owner. POSITIONAL, for the same reason. */
   ownerTurnedOff?: ToolsSearchTurnedOffSource,
+  mcpCatalogsForConnection?: ToolsSearchMcpCatalogs,
 ): InternalToolRegistry =>
   wrapRegistryWithToolsSearch(inner, {
     ...(ownerTurnedOff ? { ownerTurnedOff } : {}),
@@ -450,6 +494,7 @@ export const wrapChatRegistryForCatalogModes = (
     ...(ownerCatalogGuard ? { ownerCatalogGuard } : {}),
     ...(rawOpSource ? { rawOpSource } : {}),
     ...(installOffers ? { installOffers } : {}),
+    ...(mcpCatalogsForConnection ? { mcpCatalogsForConnection } : {}),
   });
 
 export const wrapRegistryWithToolsSearch = (
@@ -460,7 +505,7 @@ export const wrapRegistryWithToolsSearch = (
   const entry = TOOLS_SEARCH_TOOL_ENTRY;
   const dispatchSearch = dispatchToolsSearch(
     inner, opts.tier2GrantFilter, opts.tier2OwnerCatalog, opts.ownerCatalogGuard, opts.rawOpSource,
-    opts.installOffers, opts.ownerTurnedOff,
+    opts.installOffers, opts.ownerTurnedOff, opts.mcpCatalogsForConnection,
   );
   return {
     list: () => insertToolEntryAfterTier1(inner.list(), entry),

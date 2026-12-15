@@ -34,11 +34,12 @@ import { Socket } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import type {
   CalendarCollectionCaps,
+  Checkpoint,
   IntakeFormCalendarMapping,
   IntakeFormConfig,
 } from '@recued/contracts';
 import type { ProviderEventPayload } from '../collections/calendar/provider.js';
-import type { AuditLogStore } from '@recued/storage';
+import type { AuditEntry, AuditLogStore } from '@recued/storage';
 
 import {
   createInMemoryIntakeFormNonceStore,
@@ -46,6 +47,8 @@ import {
   createIntakeFormSubmitHandler,
 } from '../ports/reception/handlers/intake-form.js';
 import { createIntakeFormSubmissionProcessor } from '../ports/reception/processors/intake-form-processor.js';
+import { CHOOSE_INTAKE_REQUEST_TYPE_PARAM } from '../ports/reception/handlers/intake-form-render.js';
+import { createFormResponsePromotion } from '../ports/reception/form-response-promotion.js';
 import { runReceptionProjection } from '../ports/reception/projection/reception-projection.js';
 import { createReceptionCalendarEventSeam } from '../ports/reception/projection/reception-calendar-event.js';
 import { createReceptionSealedVisitorEmailSeam } from '../ports/reception/projection/reception-sealed-visitor-email.js';
@@ -56,6 +59,8 @@ import { createReceptionFormSubmissionStore } from '../storage/reception-form-st
 import { createFormResponseStore } from '../storage/form-response-store.js';
 import { createContactStore } from '../storage/contact-store.js';
 import { ensureReceptionSchema } from '../storage/reception-store.js';
+import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
+import { autoRegisterRecuedBuiltinSources } from '../work-entity-source-boot.js';
 import { createCalendarTable } from '../collections/calendar/calendar-table.js';
 import {
   createLocalCalendarProvider,
@@ -175,31 +180,25 @@ const buildWorld = (config: IntakeFormConfig) => {
 
 type World = ReturnType<typeof buildWorld>;
 
-/** Submit through the real POST handler, drain through the real processor, and
- *  return the payload the review workflow was handed (i.e. what the Reception
- *  Inbox holds for approval). */
-const submitAndDrain = async (
+const submit = async (
   world: World,
-  config: IntakeFormConfig,
   fields: Record<string, string>,
   visitorEmail: string,
-): Promise<Record<string, unknown>> => {
+  requestTypeField?: string,
+): Promise<void> => {
   const nonceStore = createInMemoryIntakeFormNonceStore();
-  const registryView = {
-    findById: (id: string) => (id === ENDPOINT_ID ? { metadata: config } : null),
-  };
-
   const getRes = fakeRes();
   await createIntakeFormPacketHandler({
-    getStore: () => registryView as never,
+    getStore: () => world.registry,
     getFormNonceStore: () => nonceStore,
     now: () => NOW,
   })(fakeReq('GET'), getRes, endpoint);
-  const nonce = /name="form_nonce" value="([^"]+)"/.exec(getRes.body)?.[1];
-  expect(nonce).toBeTruthy();
-
-  const postRes = fakeRes();
-  await createIntakeFormSubmitHandler({
+  const nonceFrom = (html: string): string => {
+    const nonce = /name="form_nonce" value="([^"]+)"/.exec(html)?.[1];
+    expect(nonce).toBeTruthy();
+    return nonce!;
+  };
+  const post = createIntakeFormSubmitHandler({
     getStore: () => world.registry,
     getPepper: () => PEPPER,
     getSubmissionStore: () => world.submissionStore,
@@ -207,16 +206,33 @@ const submitAndDrain = async (
     getFormSubmissionPiiKey: () => PII_KEY,
     auditLog: { logActivity: async () => undefined } as unknown as AuditLogStore,
     now: () => NOW,
-  })(
+  });
+  let nonce = nonceFrom(getRes.body);
+  if (requestTypeField !== undefined) {
+    const pick = fakeReq('POST', new URLSearchParams({
+      form_nonce: nonce,
+      [requestTypeField]: fields[requestTypeField]!,
+    }).toString());
+    pick.url += `&${CHOOSE_INTAKE_REQUEST_TYPE_PARAM}=1`;
+    const questions = fakeRes();
+    await post(pick, questions, endpoint, SOURCE_IP_HASH);
+    expect(questions.statusCode).toBe(200);
+    nonce = nonceFrom(questions.body);
+  }
+
+  const postRes = fakeRes();
+  await post(
     fakeReq('POST', new URLSearchParams({
-      form_nonce: nonce!, visitor_email: visitorEmail, ...fields,
+      form_nonce: nonce, visitor_email: visitorEmail, ...fields,
     }).toString()),
     postRes,
     endpoint,
     SOURCE_IP_HASH,
   );
   expect(postRes.statusCode).toBe(200);
+};
 
+const drainToReview = async (world: World): Promise<Record<string, unknown>[]> => {
   const held: Record<string, unknown>[] = [];
   const processor = createIntakeFormSubmissionProcessor({
     registryStore: world.registry,
@@ -230,6 +246,16 @@ const submitAndDrain = async (
     },
   });
   await processor.drainOnce({ limit: 10, now: NOW });
+  return held;
+};
+
+const submitAndDrain = async (
+  world: World,
+  fields: Record<string, string>,
+  visitorEmail: string,
+): Promise<Record<string, unknown>> => {
+  await submit(world, fields, visitorEmail);
+  const held = await drainToReview(world);
   expect(held).toHaveLength(1);
   return held[0]!;
 };
@@ -291,7 +317,7 @@ describe('D-210 WS3 CAPSTONE — an intake lands on the real local calendar', ()
     });
     const world = buildWorld(config);
 
-    const payload = await submitAndDrain(world, config, {
+    const payload = await submitAndDrain(world, {
       arrives_at: '2026-07-20T19:30', hours: '2', guest_name: 'Dana Okafor',
     }, 'dana@example.com');
 
@@ -343,7 +369,7 @@ describe('D-210 WS3 CAPSTONE — an intake lands on the real local calendar', ()
     });
     const world = buildWorld(config);
 
-    const payload = await submitAndDrain(world, config, {
+    const payload = await submitAndDrain(world, {
       check_in: '2026-07-20', check_out: '2026-07-23', guest_name: 'Dana Okafor',
     }, 'dana@example.com');
     const result = await approve(world, payload);
@@ -390,7 +416,7 @@ describe('D-210 WS3 CAPSTONE — an intake lands on a real contact', () => {
     const config = contactConfig();
     const world = buildWorld(config);
 
-    const payload = await submitAndDrain(world, config, {
+    const payload = await submitAndDrain(world, {
       full_name: 'Dana Okafor', message: 'Loved the talk.',
     }, 'dana@example.com');
 
@@ -421,7 +447,7 @@ describe('D-210 WS3 CAPSTONE — an intake lands on a real contact', () => {
     // that does not hold the submission.
     const config = contactConfig();
     const world = buildWorld(config);
-    const payload = await submitAndDrain(world, config, {
+    const payload = await submitAndDrain(world, {
       full_name: 'Dana Okafor', message: 'Hi.',
     }, 'dana@example.com');
 
@@ -438,4 +464,95 @@ describe('D-210 WS3 CAPSTONE — an intake lands on a real contact', () => {
     expect(world.contactStore.get('dana@example.com')).toBeFalsy();
     world.db.close();
   });
+});
+
+it('keeps each request type bound to its submitted destination through approval', async () => {
+  const config: IntakeFormConfig = {
+    display_name: 'Service desk',
+    form_definition: {
+      form_definition_id: 'service-desk',
+      request_type_field: 'request_type',
+      fields: [
+        { name: 'request_type', type: 'enum', label: 'Request type', required: true,
+          values: ['repair', 'feedback'], value_labels: { repair: 'Repair request', feedback: 'Share feedback' } },
+        { name: 'repair_details', type: 'text', label: 'What needs repair?', required: true, show_for_request_type: 'repair' },
+        { name: 'feedback', type: 'text', label: 'Feedback', required: true, show_for_request_type: 'feedback' },
+      ],
+    },
+    submission_processing_rule: {
+      target_kind: 'form_response',
+      request_type_targets: [{ request_type: 'repair', target_kind: 'task' }],
+      fields_to_include_in_target: ['repair_details', 'request_type'],
+      fields_to_attach_as_metadata: [],
+    },
+    anti_spam: {
+      honeypot_fields: [], rate_limit_per_ip: 10, require_proof_of_work: false, require_captcha: false,
+    },
+    required_visitor_fields: { email: 'required' },
+  };
+  const world = buildWorld(config);
+  try {
+    ensureWorkEntitySchema(world.db);
+    const tasks = createWorkEntityStore(world.db);
+    autoRegisterRecuedBuiltinSources(tasks, NOW);
+    await submit(world, { request_type: 'repair', repair_details: 'Replace the pump' }, 'a@example.test', 'request_type');
+    await submit(world, { request_type: 'feedback', feedback: 'Easy to use' }, 'b@example.test', 'request_type');
+    expect(world.formResponseStore.list()).toEqual([]);
+
+    // Reverse the destinations and change a label before the drain sees either row.
+    const edited = {
+      ...config,
+      form_definition: {
+        ...config.form_definition,
+        fields: config.form_definition.fields.map(field =>
+          field.name === 'repair_details' ? { ...field, label: 'New question' } : field),
+      },
+      submission_processing_rule: {
+        ...config.submission_processing_rule,
+        request_type_targets: [{ request_type: 'feedback', target_kind: 'task' }],
+        fields_to_include_in_target: ['feedback', 'request_type'],
+      },
+    };
+    world.db.prepare('UPDATE public_endpoint_registry SET metadata_blob = ? WHERE endpoint_id = ?')
+      .run(JSON.stringify(edited), ENDPOINT_ID);
+
+    const held = await drainToReview(world);
+    expect(held).toHaveLength(2);
+    const task = held.find(payload => payload.top_tier_kind === 'task')!;
+    const response = held.find(payload => payload.top_tier_kind === 'form_response')!;
+    expect(task).toMatchObject({ title: 'Replace the pump', body: 'What needs repair?: Replace the pump\nRequest type: Repair request' });
+    expect(response).toMatchObject({ body: 'Request type: Share feedback\nFeedback: Easy to use' });
+    expect(tasks.readTask(task.id as string)).toBeNull();
+    expect(world.formResponseStore.list()).toEqual([]);
+
+    const recipeId = 'recued-core/reception-intake-review-then-approve-intake-materialize-1';
+    const promote = createFormResponsePromotion({
+      auditLog: { get: async (run_id): Promise<AuditEntry> => ({
+        run_id, recipe_id: recipeId, recipe_hash: 'fixture',
+        started_at: NOW, finished_at: NOW, duration_ms: 0, commit_status: 'awaiting_approval',
+        config_snapshot: {}, errors: [], trigger_url: null, trigger_source: 'reactive', instance_id: null,
+        execution_source: { channel: 'reactive', actor: 'system',
+          event_kind: 'composition.reception_form_submission', source_recipe: recipeId },
+      }) },
+      submissionStore: world.submissionStore,
+      formResponseStore: world.formResponseStore,
+      getFormSubmissionPiiKey: () => PII_KEY,
+    });
+    for (const payload of held) {
+      const checkpoint: Checkpoint = {
+        checkpoint_id: `hold-${String(payload.id)}`, run_id: `run-${String(payload.id)}`, recipe_id: recipeId,
+        gated_step_id: 'materialize', created_at: NOW, step_state: { materialize: { input: payload } },
+      };
+      await promote(checkpoint, { approved_at: NOW + 1 });
+      await runReceptionProjection({
+        workEntityStore: tasks, formResponseStore: world.formResponseStore, now: () => NOW + 1,
+      }, payload as never);
+    }
+    expect(tasks.readTask(task.id as string)).toMatchObject({ title: 'Replace the pump' });
+    expect(world.formResponseStore.list()).toMatchObject([{
+      submission_id: response.id, values: { request_type: 'feedback', feedback: 'Easy to use' },
+    }]);
+  } finally {
+    world.db.close();
+  }
 });

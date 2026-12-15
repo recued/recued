@@ -1732,7 +1732,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
     "publisher": "recued-core",
     "name": "Mail — Compose",
     "description": "Use Mail — Compose in Recued. Draft, rewrite, and polish a message in the compose window, then carry the reviewed message to your enrolled mail account. Sending stops at the approval gate first, and the approval names the recipients, the subject, and every attached file.",
-    "version": 4,
+    "version": 5,
     "pre_install": true,
     "recipes": [],
     "requires": [
@@ -1768,7 +1768,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "draft-composed-mail",
-        "version": 1,
+        "version": 2,
         "visible": false
       }
     ]
@@ -6247,7 +6247,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "draft-composed-mail": {
     "recipe_id": "draft-composed-mail",
     "chat_exposed": false,
-    "version": 1,
+    "version": 2,
     "ttl": 0,
     "metadata": {
       "name": "Draft a composed email",
@@ -6264,6 +6264,16 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
       ]
     },
     "variables": {
+      "model_slot": {
+        "label": "Model",
+        "type": "enum",
+        "options": [
+          "automatic",
+          "slot_1",
+          "slot_2"
+        ],
+        "default": "automatic"
+      },
       "sender_email": {
         "label": "Sender email",
         "type": "text",

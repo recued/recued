@@ -169,9 +169,17 @@ describe('D-338 a schedule the Agenda owns', () => {
   it('refuses changes from the screens and tools, and takes them from its owner', async () => {
     const f = fixture(); const owned = await managed(f);
     await expect(f.service.update({ schedule_id: owned.schedule_id, expected_revision: owned.revision, prompt: 'Something else.' }))
-      .rejects.toThrow('belongs to the Agenda');
+      .rejects.toThrow('belongs to your daily or weekly stream');
     await expect(f.service.control('pause', { schedule_id: owned.schedule_id, expected_revision: owned.revision }))
-      .rejects.toThrow('belongs to the Agenda');
+      .rejects.toThrow('belongs to your daily or weekly stream');
+    // 2026-12-05 — each refusal says where it is changed now: the stream's settings on Today (D-340 §3.6), the notes too (§12).
+    await expect(f.service.update({ schedule_id: owned.schedule_id, expected_revision: owned.revision, prompt: 'Something else.' }))
+      .rejects.toThrow('This schedule belongs to your daily or weekly stream. Its AI suggestions are changed in the stream\'s settings on Today, where you can also add your own notes for them.');
+    await expect(f.service.runs({ schedule_id: owned.schedule_id })).rejects.toThrow('Review its AI suggestions in the stream\'s settings on Today.');
+    await expect(f.service.pauseUntil({ schedule_id: owned.schedule_id, expected_revision: owned.revision, until_at: Date.now() + 86_400_000 }))
+      .rejects.toThrow('This schedule belongs to your daily or weekly stream. Its AI suggestions are changed in the stream\'s settings on Today.');
+    expect((await f.service.bulk.preview({ schedule_ids: [owned.schedule_id], action: { kind: 'pause' } })).items[0])
+      .toMatchObject({ status: 'unavailable', message: 'This prompt belongs to your daily or weekly stream. Its AI suggestions are changed in the stream\'s settings on Today.' });
     const paused = await f.service.control('pause', { schedule_id: owned.schedule_id, expected_revision: owned.revision }, false, { managed: true });
     expect(paused?.enabled).toBe(false);
   });

@@ -39,6 +39,7 @@ import type {
   ParsedInbound,
   ParsedInboundChoice,
   TransportSendResult,
+  TypingRef,
 } from './types.js';
 
 /** Telegram caps `callback_data` at 64 bytes. An encoded option payload
@@ -377,6 +378,16 @@ export const createTelegramTransport = (
       ref.token,
     ));
 
+  // D-342 §69 — "typing…" for five seconds, or until the bot's next message in the chat.
+  const sendTyping = async (ref: TypingRef): Promise<TransportSendResult> =>
+    ref.thread_id !== undefined && (!/^\d+$/.test(ref.thread_id) || !Number.isSafeInteger(Number(ref.thread_id)))
+      ? { ok: false, error: { kind: 'invalid_request', detail: 'Invalid Telegram thread identifier.' } }
+      : handleTelegramOutcome(await post('sendChatAction', {
+        chat_id: ref.recipient,
+        action: 'typing',
+        ...(ref.thread_id !== undefined ? { message_thread_id: Number(ref.thread_id) } : {}),
+      }, ref.token));
+
   const fetchMedia = async (ref: MediaRef, token: string): Promise<FetchedMedia> => {
     if (ref.remote_id === undefined) {
       throw new Error('Telegram media reference is missing file_id');
@@ -527,5 +538,6 @@ export const createTelegramTransport = (
     parseCallbackConversationId,
     closePrompt,
     deleteMessage,
+    sendTyping,
   };
 };

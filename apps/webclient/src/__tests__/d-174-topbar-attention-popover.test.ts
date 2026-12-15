@@ -1,7 +1,10 @@
 /** D-174 - global top-bar approval attention popover. */
 
 import { describe, expect, it, vi } from 'vitest';
+import { RpcError } from '@recued/contracts';
+import { formatGoesAt } from '@recued/ui-shared/approval-card';
 import type {
+  AiAutomationTakeOverResult,
   ConnectionCredentialPostSafeStopVerificationSummary,
   ConnectionView,
   ServerPendingApproval,
@@ -18,11 +21,18 @@ import {
   ATTENTION_CONNECTIONS_LINK_ATTR,
   ATTENTION_DIALOG_ATTR,
   ATTENTION_ERROR_ANNOUNCER_ATTR,
+  ATTENTION_GATEWAY_ASK_CASE_ATTR,
+  ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR,
   ATTENTION_GATEWAY_ASK_CHAT_LINK_ATTR,
   ATTENTION_GATEWAY_ASK_DETAILS_ATTR,
+  ATTENTION_GATEWAY_ASK_GOES_ATTR,
   ATTENTION_GATEWAY_ASK_PAUSED_ATTR,
   ATTENTION_GATEWAY_ASK_PAUSED_OPTION_ATTR,
+  ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR,
   ATTENTION_GATEWAY_ASK_ROW_ATTR,
+  ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR,
+  ATTENTION_GATEWAY_ASK_WHY_ATTR,
+  ATTENTION_CASE_TAKEN_ATTR,
   ATTENTION_INACTIVE_PROFILE_RECOVERY_ATTR,
   ATTENTION_RECOVERY_EXCURSION_RETURN_ATTR,
   ATTENTION_RECOVERY_EXCURSION_RETURN_ANNOUNCER_ATTR,
@@ -400,6 +410,7 @@ const mountFor = (
       plan_id: string;
       decision: 'approve' | 'reject';
     }) => Promise<unknown>;
+    runTakeOverCase?: (args: { case_id: string }) => Promise<AiAutomationTakeOverResult>;
     reconnect?: ReturnType<typeof makeFakeReconnect>;
   } = {},
 ): {
@@ -452,6 +463,7 @@ const mountFor = (
     ...(opts.runChatPlanResolve
       ? { runChatPlanResolve: opts.runChatPlanResolve }
       : {}),
+    ...(opts.runTakeOverCase ? { runTakeOverCase: opts.runTakeOverCase } : {}),
     ...(opts.reconnect ? { reconnect: opts.reconnect.subscribe } : {}),
     ...(opts.runConnectionRecoveryList
       ? {
@@ -3128,6 +3140,37 @@ describe('D-174 - approval attention top-bar adapter', () => {
     handle.dispose();
   });
 
+  it('D-410 ruling 17 — an Always allow cancelled in the warning before it keeps its row, saying nothing', async () => {
+    const runPendingAskSubmitAnswer = vi.fn<AsksSubmitAnswerCaller>()
+      .mockRejectedValueOnce(new RpcError('aborted', 'Nothing was changed.', undefined, 'notification.submitAnswer'))
+      .mockRejectedValueOnce(new Error('offline'));
+    const always = ask('gw-always', { options: [{ id: 'approve', label: 'Approve' },
+      { id: 'allow_trigger', label: 'Always allow for this trigger' }, { id: 'reject', label: 'Reject' }] });
+    const { topbar, handle } = mountFor({
+      rows: () => [],
+      runPendingAsksList: vi.fn(async () => ({ asks: [always] })),
+      runPendingAskSubmitAnswer,
+    });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const answer = { 'data-action': 'gateway-ask-answer', 'data-ask-id': 'gw-always', 'data-option-id': 'allow_trigger' };
+    topbar.fireAction(answer);
+    await tick();
+    expect(runPendingAskSubmitAnswer).toHaveBeenCalledWith({ ask_id: 'gw-always', option_id: 'allow_trigger' });
+    // The row stays, answerable, and nothing says it failed: a cancel is the caller's own abort, which the tray never
+    // shows (`resolveSurfaceErrorDisplay`).
+    expect(handle.getAsks().map((each) => each.ask_id)).toEqual(['gw-always']);
+    expect(topbar.innerHTML).toContain(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="gw-always"`);
+    expect(topbar.innerHTML).not.toContain('aria-busy="true"');
+    expect(topbar.innerHTML).not.toContain('Couldn&#39;t answer gateway ask');
+    expect(topbar.innerHTML).not.toContain('Cancelled.');
+    // Answered again and failing for another reason: said so.
+    topbar.fireAction(answer);
+    await tick();
+    expect(topbar.innerHTML).toContain('Couldn&#39;t answer gateway ask');
+    handle.dispose();
+  });
+
   // D-188 — the owner's ruling of 2026-11-08: an approval the server's pause holds back says
   // so in its row and its held answers send nothing; declining still works.
   it('D-188 — says why a held approval waits, and sends only the answers that still work', async () => {
@@ -3250,6 +3293,8 @@ describe('D-174 - approval attention top-bar adapter', () => {
     expect(sub.count('approval')).toBe(1);
     expect(sub.count('notification.ask')).toBe(1);
     expect(sub.count('notification.ask_closed')).toBe(1);
+    // D-410 slice 10, part 3 — and an ask listed with no notice anywhere, which counts here too.
+    expect(sub.count('notification.ask_listed')).toBe(1);
 
     rows = [approval('ap-2')];
     approvalChanged.fire(2, 1);
@@ -3296,7 +3341,8 @@ describe('D-174 - approval attention top-bar adapter', () => {
 
     expect(root.childList).toHaveLength(0);
     expect(approvalChanged.unsubCount()).toBe(1);
-    expect(sub.unsubCount()).toBe(3);
+    // Approvals, the asks raised, listed (D-410 slice 10, part 3) and closed, and D-410 part 5b's case change.
+    expect(sub.unsubCount()).toBe(5);
     expect(doc.listeners.get('click')?.size ?? 0).toBe(0);
     expect(doc.listeners.get('keydown')?.size ?? 0).toBe(0);
   });
@@ -3859,5 +3905,392 @@ describe('D-174 - attention row: the action bar cannot squeeze the body', () => 
     );
     expect(narrow).toMatch(/\.attention-row-body\s*\{[^}]*flex-basis:\s*100%/s);
     expect(narrow).not.toMatch(/\.attention-row\s*\{[^}]*flex-direction:\s*column/s);
+  });
+});
+
+describe('D-410 slice 4a, part 2 — an AI automation\'s ask in the tray (ruling 15)', () => {
+  const automationAsk = (id: string, over: Partial<ServerPendingAsk> = {}): ServerPendingAsk => ask(id, {
+    title: 'Approve: Reply to an email',
+    text: [
+      'Your AI automation wants to reply to an email.',
+      'Write actions change data outside Recued, so Recued held it for you.',
+      'Technical: tool case.reply.',
+      '',
+      '- Reply: Hello Ana, We open at 9.',
+      '- To: ana@shop.example',
+      '',
+      '- Case: Routine',
+      '- Action: Reply, rank 4 of 5',
+      '',
+      'Approve?',
+    ].join('\n'),
+    details: [{ label: 'Reply', value: 'Hello Ana,\n\nWe open at 9.' }, { label: 'To', value: 'ana@shop.example' }],
+    ai_automation: { case_id: 'case_1', chat_session_id: 'chat 1', why: [
+      { label: 'Case', value: 'Routine' }, { label: 'Action', value: 'Reply, rank 4 of 5' },
+    ] },
+    ...over,
+  });
+  const TAKEN = {
+    case: { case_id: 'case_1' } as never, withdrawn: 2, drafts: 1, dropped: 0,
+  } satisfies AiAutomationTakeOverResult;
+
+  it('its row says why it asks behind a disclosure, keeps the reply\'s line breaks, and lists nothing twice', async () => {
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => [automationAsk('gw-reply')],
+      runTakeOverCase: vi.fn(async () => TAKEN) });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const html = topbar.innerHTML;
+    const at = html.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="gw-reply"`);
+    const row = html.slice(at, html.indexOf('</li>', at));
+    expect(row).toContain(`${ATTENTION_GATEWAY_ASK_WHY_ATTR}="gw-reply"`);
+    expect(row).toContain('<summary>Why it asks (2)</summary>');
+    expect(row).toContain('<dt>Case</dt>');
+    expect(row).toContain('<dd>Routine</dd>');
+    // The reply whole from the server, with its line breaks (the tray keeps them, as the card does).
+    expect(row).toContain('<dd>Hello Ana,\n\nWe open at 9.</dd>');
+    expect(ATTENTION_TOPBAR_STYLES).toMatch(/\.attention-row-detail dd \{[^}]*white-space: pre-wrap;/su);
+    // The text's clipped copies of those rows are not listed again behind Details: only its Technical line is.
+    expect(row).toContain('<summary>Details (1)</summary>');
+    expect(row).not.toContain('- Reply:');
+    expect(row).not.toContain('- Case:');
+    // Take over, with what it does, among the row's actions; and its Chat, by the case's Chat.
+    expect(row).toContain('Take over to answer the case yourself: its asks are withdrawn, and a reply stays in its Chat as a draft.');
+    expect(row).toContain(`${ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR}="gw-reply"`);
+    expect(row).toContain('aria-label="Take over: Approve: Reply to an email"');
+    expect(row).toContain('href="#chat/session/chat%201"');
+    handle.dispose();
+  });
+
+  it('Take over withdraws the case\'s asks from the tray and says so, with its Chat', async () => {
+    let asks: ReadonlyArray<ServerPendingAsk> = [automationAsk('gw-reply'), automationAsk('gw-task'), ask('gw-other')];
+    const runPendingAsksList = vi.fn(async () => ({ asks }));
+    const runTakeOverCase = vi.fn(async () => {
+      asks = [ask('gw-other')];
+      return TAKEN;
+    });
+    const { root, topbar, handle } = mountFor({ rows: () => [], runPendingAsksList, runTakeOverCase });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    expect(topbar.innerHTML).not.toContain(`${ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR}="gw-other"`);
+
+    topbar.fireAction({ 'data-action': 'gateway-ask-take-over', 'data-ask-id': 'gw-reply' });
+    await tick();
+    expect(runTakeOverCase).toHaveBeenCalledWith({ case_id: 'case_1' });
+    expect(handle.getAsks().map((each) => each.ask_id)).toEqual(['gw-other']);
+    expect(runPendingAsksList).toHaveBeenCalledTimes(2);
+    const html = topbar.innerHTML;
+    expect(html).toContain(`${ATTENTION_CASE_TAKEN_ATTR}=""`);
+    expect(html).toContain('Taken over: 2 asks withdrawn, and the reply among them is kept in its Chat as a draft.');
+    expect(html).toContain('href="#chat/session/chat%201"');
+    expect(firstByAttr(root, ATTENTION_CHAT_PLAN_RESOLUTION_ANNOUNCER_ATTR)!.textContent)
+      .toBe('Taken over: 2 asks withdrawn, and the reply among them is kept in its Chat as a draft.');
+    // Opened again, the tray starts without them.
+    topbar.fireAction({ 'data-action': 'open-chat-plan' });
+    await tick();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    expect(topbar.innerHTML).not.toContain(ATTENTION_CASE_TAKEN_ATTR);
+    handle.dispose();
+  });
+
+  it('when it could not, the tray says so and keeps the ask; a case already the owner\'s offers to withdraw it', async () => {
+    const runTakeOverCase = vi.fn(async () => { throw new Error('offline'); });
+    const { topbar, handle } = mountFor({ rows: () => [],
+      asks: () => [automationAsk('gw-reply', { ai_automation: { case_id: 'case_1', handed_over: true, why: [] } })],
+      runTakeOverCase });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    expect(topbar.innerHTML).toContain('aria-label="Withdraw it: Approve: Reply to an email"');
+    expect(topbar.innerHTML).toContain('The case is yours already. Withdrawn, a reply stays in its Chat as a draft.');
+    expect(topbar.innerHTML).not.toContain(ATTENTION_GATEWAY_ASK_WHY_ATTR);
+    topbar.fireAction({ 'data-action': 'gateway-ask-take-over', 'data-ask-id': 'gw-reply' });
+    await tick();
+    expect(topbar.innerHTML).toContain('Couldn&#39;t withdraw it');
+    expect(handle.getAsks().map((each) => each.ask_id)).toEqual(['gw-reply']);
+    expect(topbar.innerHTML).not.toContain(ATTENTION_CASE_TAKEN_ATTR);
+    handle.dispose();
+  });
+
+  it('the case\'s asks leave the tray even when the list read after Take over fails', async () => {
+    let reads = 0;
+    const runPendingAsksList = vi.fn(async () => {
+      reads += 1;
+      if (reads > 1) throw new Error('offline');
+      return { asks: [automationAsk('gw-reply'), automationAsk('gw-task'), ask('gw-other')] };
+    });
+    const { topbar, handle } = mountFor({ rows: () => [], runPendingAsksList, runTakeOverCase: vi.fn(async () => TAKEN) });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    topbar.fireAction({ 'data-action': 'gateway-ask-take-over', 'data-ask-id': 'gw-reply' });
+    await tick();
+    expect(runPendingAsksList).toHaveBeenCalledTimes(2);
+    expect(handle.getAsks().map((each) => each.ask_id)).toEqual(['gw-other']);
+    const html = topbar.innerHTML;
+    expect(html).not.toContain(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="gw-reply"`);
+    expect(html).not.toContain(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="gw-task"`);
+    // It was taken over all the same; the list says it could not be read.
+    expect(html).toContain('Taken over: 2 asks withdrawn, and the reply among them is kept in its Chat as a draft.');
+    expect(html).toContain('Couldn&#39;t load gateway asks');
+    expect(html).not.toContain('Couldn&#39;t take it over');
+    handle.dispose();
+  });
+
+  // D-410 part 5b, step 4 — a lead's ask, as the list gives it: the case it asks about, and no call held.
+  const LEAD_TEXT = [
+    '“Oak desks” is a lead: oak desks, 20 units.',
+    'Read from mail that passed its sender check. The automation keeps answering from your notes; take the case over in'
+      + ' its Chat to answer it yourself.',
+    'Create the lead makes a task in Recued for them.',
+  ].join('\n');
+  const leadAsk = (id: string, over: Partial<NonNullable<ServerPendingAsk['ai_automation']>> = {}): ServerPendingAsk => ask(id, {
+    title: 'AI automation: a new lead',
+    text: LEAD_TEXT,
+    options: [{ id: 'create_lead', label: 'Create the lead' }, { id: 'not_a_lead', label: 'Not a lead' }],
+    ai_automation: { case_id: 'case_1', chat_session_id: 'chat 1', lead: true, why: [], case_title: 'Oak desks', ...over },
+  });
+  const rowOf = (html: string, id: string): string => {
+    const at = html.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="${id}"`);
+    return at < 0 ? '' : html.slice(at, html.indexOf('</li>', at));
+  };
+
+  it('D-410 part 5b, step 4 — a lead\'s ask names its case and offers Take over, which leaves it, the case the owner\'s',
+    async () => {
+      // The list read after Take over fails, so what the tray shows is what it kept itself.
+      let reads = 0;
+      const runPendingAsksList = vi.fn(async () => {
+        reads += 1;
+        if (reads > 1) throw new Error('offline');
+        return { asks: [automationAsk('gw-reply'), leadAsk('gw-lead'), ask('gw-other')] };
+      });
+      const runTakeOverCase = vi.fn(async () => ({ ...TAKEN, withdrawn: 1 }));
+      const { topbar, handle } = mountFor({ rows: () => [], runPendingAsksList, runTakeOverCase });
+      await handle.whenLoaded();
+      topbar.fireAction({ 'data-action': 'open-attention' });
+      let row = rowOf(topbar.innerHTML, 'gw-lead');
+      expect(row).toContain(`${ATTENTION_GATEWAY_ASK_CASE_ATTR}="gw-lead"`);
+      expect(row).toContain('Its case: “Oak desks”');
+      expect(row).toContain('href="#chat/session/chat%201"');
+      expect(row).toContain('Take over to answer the case yourself: its other asks are withdrawn, and a reply stays in its'
+        + ' Chat as a draft. This ask stays until you answer it.');
+      expect(row).toContain(`${ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR}="gw-lead"`);
+      expect(row).toContain('aria-label="Take over: AI automation: a new lead"');
+      // It holds no call: no reasons, and its text whole, its sentences as the server wrote them.
+      expect(row).not.toContain(ATTENTION_GATEWAY_ASK_WHY_ATTR);
+      expect(row).toContain('Create the lead makes a task in Recued for them.');
+      expect(row).not.toContain(ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR);
+
+      topbar.fireAction({ 'data-action': 'gateway-ask-take-over', 'data-ask-id': 'gw-lead' });
+      await tick();
+      expect(runTakeOverCase).toHaveBeenCalledWith({ case_id: 'case_1' });
+      // The held reply in its case left; the lead's ask stayed, its case the owner's now.
+      expect(handle.getAsks().map((each) => each.ask_id)).toEqual(['gw-lead', 'gw-other']);
+      expect(handle.getAsks()[0]!.ai_automation).toMatchObject({ case_id: 'case_1', lead: true, handed_over: true });
+      const html = topbar.innerHTML;
+      expect(html).toContain('Taken over: 1 ask withdrawn, and the reply among them is kept in its Chat as a draft.');
+      row = rowOf(html, 'gw-lead');
+      expect(row).toContain(`${ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR}="gw-lead"`);
+      expect(row).toContain('The case is yours: the automation only drafts in it.');
+      expect(row).not.toContain(ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR);
+      expect(row).not.toContain('Withdraw it');
+      expect(row).toContain('Create the lead');
+      expect(row).toContain('Not a lead');
+      handle.dispose();
+    });
+
+  it('D-410 part 5b, step 4 — a lead\'s ask in a case the owner holds offers no Take over and says so, in any tray',
+    async () => {
+      for (const runTakeOverCase of [vi.fn(async () => TAKEN), undefined]) {
+        const { topbar, handle } = mountFor({ rows: () => [], asks: () => [leadAsk('gw-held', { handed_over: true }), leadAsk('gw-lead')],
+          ...(runTakeOverCase !== undefined ? { runTakeOverCase } : {}) });
+        await handle.whenLoaded();
+        topbar.fireAction({ 'data-action': 'open-attention' });
+        const held = rowOf(topbar.innerHTML, 'gw-held');
+        expect(held).toContain(`${ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR}="gw-held"`);
+        expect(held).toContain('The case is yours: the automation only drafts in it.');
+        expect(held).not.toContain(ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR);
+        expect(held).toContain('Its case: “Oak desks”');
+        // Not held: Take over only where the tray has it.
+        const open = rowOf(topbar.innerHTML, 'gw-lead');
+        expect(open.includes(`${ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR}="gw-lead"`)).toBe(runTakeOverCase !== undefined);
+        expect(open).not.toContain(ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR);
+        handle.dispose();
+      }
+    });
+
+  it('D-410 part 5b — a lead\'s case taken over in its Chat, which closes no ask, re-reads the asks: its card stops offering'
+    + ' Take over; another case\'s change reads nothing', async () => {
+    let held = false;
+    const runPendingAsksList = vi.fn(async () => ({
+      asks: [leadAsk('gw-lead', held ? { handed_over: true } : {}), ask('gw-other')],
+    }));
+    const { topbar, handle, sub } = mountFor({ rows: () => [], runPendingAsksList, runTakeOverCase: vi.fn(async () => TAKEN) });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    expect(sub.count('ai_automation.case_changed')).toBe(1);
+    expect(rowOf(topbar.innerHTML, 'gw-lead')).toContain(`${ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR}="gw-lead"`);
+    const reads = runPendingAsksList.mock.calls.length;
+
+    // Another case changed, as on every email an automation answers: no ask listed is in it.
+    sub.fire('ai_automation.case_changed', { kind: 'ai_automation.case_changed', case_id: 'case_2', automation_id: 'dsh_1', cursor: 4 });
+    await tick();
+    expect(runPendingAsksList).toHaveBeenCalledTimes(reads);
+
+    // The lead's case, taken over in its Chat with nothing waiting in it: the list read again says it is the owner's.
+    held = true;
+    sub.fire('ai_automation.case_changed', {
+      kind: 'ai_automation.case_changed', case_id: 'case_1', automation_id: 'dsh_1', chat_session_id: 'chat 1', cursor: 5,
+    });
+    await tick();
+    expect(runPendingAsksList).toHaveBeenCalledTimes(reads + 1);
+    const row = rowOf(topbar.innerHTML, 'gw-lead');
+    expect(row).toContain(`${ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR}="gw-lead"`);
+    expect(row).toContain('The case is yours: the automation only drafts in it.');
+    expect(row).not.toContain(ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR);
+    handle.dispose();
+
+    // Disposed: a change reads nothing.
+    sub.fire('ai_automation.case_changed', { kind: 'ai_automation.case_changed', case_id: 'case_1', automation_id: 'dsh_1', cursor: 6 });
+    await tick();
+    expect(runPendingAsksList).toHaveBeenCalledTimes(reads + 1);
+  });
+
+  it('D-410 part 5d, step 4a — an order\'s ask to send its document links the document, and offers no Take over', async () => {
+    const FILE = `file:${'a'.repeat(32)}`;
+    const { topbar, handle } = mountFor({ rows: () => [], runTakeOverCase: vi.fn(async () => TAKEN), asks: () => [
+      automationAsk('gw-send', {
+        title: 'Send the document for One research brief?', text: 'To: hannah@mailbox.example\nOrder: One research brief',
+        details: undefined, options: [{ id: 'yes', label: 'Send it' }, { id: 'no', label: 'Not this one' }],
+        ai_automation: { case_id: 'case_9', order: true, why: [], record: { kind: 'file', record_id: FILE } },
+      }),
+    ] });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const html = topbar.innerHTML;
+    const at = html.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="gw-send"`);
+    const row = html.slice(at, html.indexOf('</li>', at));
+    expect(row).toContain(`href="#data/files/record/received/file%3A${'a'.repeat(32)}/preview"`);
+    expect(row).toMatch(/>\s*Read the document\s*</u);
+    expect(row).toContain('aria-label="Read the document it would send: Send the document for One research brief?"');
+    expect(row).not.toContain(ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR);
+    expect(row).not.toContain('Take over to answer');
+    handle.dispose();
+  });
+
+  it('a tray with no Take over offers none', async () => {
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => [automationAsk('gw-reply')] });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    expect(topbar.innerHTML).not.toContain(ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR);
+    expect(topbar.innerHTML).not.toContain('Take over to answer');
+    expect(topbar.innerHTML).toContain(`${ATTENTION_GATEWAY_ASK_WHY_ATTR}="gw-reply"`);
+    handle.dispose();
+  });
+
+  it('D-410 slice 4b — its row names its case, linked to the case\'s Chat, and links the email its reply answers', async () => {
+    const why = [{ label: 'Case', value: 'Routine' }, { label: 'Action', value: 'Create inside, rank 2 of 5' }];
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => [
+      // Its Chat's title as the owner wrote it, on one line, escaped; its card in Chat, which the row links.
+      automationAsk('gw-reply', {
+        text: automationAsk('x').text.replace('\n\nApprove?', '\n\nTo change it first, open the chat “Ana asks” in Recued.\n\nApprove?'),
+        chat_plan: { session_id: 'chat 1', plan_id: 'plan-1', changeable: true },
+        ai_automation: { case_id: 'case_1', chat_session_id: 'chat 1', why, case_title: '  Ana\n <asks> ',
+          record: { kind: 'email', slug: 'work', record_id: 'mail:abc' } },
+      }),
+      // A record of a kind a newer server names, which this app does not know: not linked.
+      automationAsk('gw-deal', { ai_automation: { case_id: 'case_4', chat_session_id: 'chat 4', why,
+        record: { kind: 'deal', slug: 'crm', record_id: 'deal_1' } as never } }),
+      // A task, in a case with no Chat to open: named, not linked; its text's sentence naming the case is not said again.
+      automationAsk('gw-task', {
+        title: 'Approve: Add a task', details: undefined,
+        text: 'Your AI automation “Front desk” wants to add a task.\nWrite actions change your data in Recued, so Recued held'
+          + ' it for you.\nTechnical: tool work.create.\n\n  title: Call Ana back\n\n- Case: Routine\n- Action: Create inside,'
+          + ' rank 2 of 5\n\nIts case is the chat “Call Ana” in Recued.\n\nApprove?',
+        ai_automation: { case_id: 'case_2', why, case_title: 'Call Ana' },
+      }),
+      // Unnamed (a server that sends no title): its text's sentence stays.
+      automationAsk('gw-old', {
+        text: 'Your AI automation wants to add a task.\nWrite actions change your data in Recued, so Recued held it for you.'
+          + '\nTechnical: tool work.create.\n\nIts case is the chat “Call Ana” in Recued.\n\nApprove?',
+        details: undefined, ai_automation: { case_id: 'case_3', chat_session_id: 'chat 3', why },
+      }),
+    ] });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const html = topbar.innerHTML;
+    const rowOf = (id: string) => {
+      const at = html.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="${id}"`);
+      return html.slice(at, html.indexOf('</li>', at));
+    };
+    const reply = rowOf('gw-reply');
+    expect(reply).toMatch(new RegExp(`<a class="attention-row-case" href="#chat/session/chat%201" data-action="open-chat-plan"\\s+`
+      + `${ATTENTION_GATEWAY_ASK_CASE_ATTR}="gw-reply">Its case: “Ana &lt;asks&gt;”</a>`, 'u'));
+    // Its Chat is named by the case's line and linked by "Change it in Chat": the text's sentence is not said again.
+    expect(reply).toContain('aria-label="Change it in Chat: Approve: Reply to an email"');
+    expect(reply).not.toContain('To change it first');
+    expect(rowOf('gw-deal')).not.toContain(ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR);
+    expect(rowOf('gw-deal')).not.toContain('#data/');
+    expect(reply).toContain(`${ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR}="gw-reply"`);
+    expect(reply).toContain('href="#data/mail/record/work/mail%3Aabc"');
+    expect(reply).toContain('data-action="open-ask-record"');
+    expect(reply).toContain('aria-label="Open the email it answers: Approve: Reply to an email"');
+    // Under the row's title, before why it asks; the email among the row's actions.
+    expect(reply.indexOf(ATTENTION_GATEWAY_ASK_CASE_ATTR)).toBeLessThan(reply.indexOf(ATTENTION_GATEWAY_ASK_WHY_ATTR));
+    expect(reply.indexOf(ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR)).toBeGreaterThan(reply.indexOf('attention-row-actions'));
+    const task = rowOf('gw-task');
+    expect(task).toContain(`<span class="attention-row-case" ${ATTENTION_GATEWAY_ASK_CASE_ATTR}="gw-task">Its case: “Call Ana”</span>`);
+    expect(task).not.toContain('Its case is the chat');
+    expect(task).not.toContain(ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR);
+    const old = rowOf('gw-old');
+    expect(old).not.toContain(ATTENTION_GATEWAY_ASK_CASE_ATTR);
+    expect(old).toContain('Its case is the chat “Call Ana” in Recued.');
+    expect(ATTENTION_TOPBAR_STYLES).toMatch(/\.attention-row-case \{[^}]*min-height: 36px;[^}]*overflow-wrap: anywhere;/su);
+
+    // Following the email closes the tray, as the Chat's link does; the link itself navigates.
+    topbar.fireAction({ 'data-action': 'open-ask-record' });
+    await tick();
+    expect(topbar.innerHTML).not.toContain('role="dialog"');
+    handle.dispose();
+  });
+
+  it('D-410 slice 10 — a notice of a call held for its time says when it goes unless you stop it, never "Answer to '
+    + 'continue", leads to its call\'s card, and its Take over says the call does not go', async () => {
+    const NOW = new Date(2026, 11, 8, 14, 0).getTime();
+    const GOES = new Date(2026, 11, 8, 14, 5).getTime();
+    const notice = (id: string, goes_at?: number): ServerPendingAsk => automationAsk(id, {
+      title: 'Goes in 10 minutes: Reply to an email',
+      created_at: NOW - 3 * 60_000,
+      options: [{ id: 'stop', label: 'Stop' }, { id: 'stop_all', label: 'Stop all' }],
+      chat_plan: { session_id: 'chat 1', plan_id: 'plan_1', changeable: true },
+      ai_automation: { case_id: 'case_1', chat_session_id: 'chat 1', why: [], case_title: 'Quick question',
+        notify_first: goes_at === undefined ? {} : { goes_at } },
+    });
+    const { topbar, handle } = mountFor({ rows: () => [], asks: () => [notice('gw-notice', GOES), notice('gw-untimed'),
+      automationAsk('gw-reply', { created_at: NOW - 3 * 60_000 })], now: () => NOW, runTakeOverCase: vi.fn(async () => TAKEN) });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const html = topbar.innerHTML;
+    const rowOf = (id: string) => {
+      const at = html.indexOf(`${ATTENTION_GATEWAY_ASK_ROW_ATTR}="${id}"`);
+      return html.slice(at, html.indexOf('</li>', at));
+    };
+    const row = rowOf('gw-notice');
+    expect(row).toContain(`<span class="attention-row-meta" ${ATTENTION_GATEWAY_ASK_GOES_ATTR}="gw-notice">Goes `
+      + `${formatGoesAt(GOES, NOW)} unless you stop it</span>`);
+    expect(row).not.toContain('Answer to continue');
+    expect(row).not.toContain('Waiting 3m');
+    expect(rowOf('gw-untimed')).toContain(`${ATTENTION_GATEWAY_ASK_GOES_ATTR}="gw-untimed">Goes unless you stop it</span>`);
+    // Its own answers, its case, and its call's card, where it can be changed before it goes.
+    expect(row).toContain('data-option-id="stop"');
+    expect(row).toContain('data-option-id="stop_all"');
+    expect(row).toContain('Its case: “Quick question”');
+    expect(row).toContain('aria-label="Change it in Chat: Goes in 10 minutes: Reply to an email"');
+    expect(row).toContain('Take over to answer the case yourself: it does not go, its other asks are withdrawn, and a reply'
+      + ' stays in its Chat as a draft.');
+    expect(row).not.toContain(ATTENTION_GATEWAY_ASK_WHY_ATTR);
+    // A held call's row is as it was.
+    const reply = rowOf('gw-reply');
+    expect(reply).toContain('Waiting 3m &middot; Answer to continue');
+    expect(reply).not.toContain(ATTENTION_GATEWAY_ASK_GOES_ATTR);
+    expect(reply).toContain('Take over to answer the case yourself: its asks are withdrawn, and a reply stays in its Chat as a draft.');
+    handle.dispose();
   });
 });

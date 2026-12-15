@@ -41,6 +41,15 @@ describe('quoted history', () => {
       'ann@example.com> wrote:',
       '> hello',
     ].join('\n'), continuing).text).toBe('Fine.');
+    // As Gmail writes it: a blank line between the attribution and its quote (2026-12-05).
+    expect(mailChatOwnLines([
+      'Fine.',
+      '',
+      'On Tue, Oct 14, 2026 at 9:00 AM Ann Smith <',
+      'ann@example.com> wrote:',
+      '',
+      '> hello',
+    ].join('\n'), continuing).text).toBe('Fine.');
   });
 
   it('keeps the owner’s lines between quoted ones', () => {

@@ -12,6 +12,32 @@ const stores: NamespaceStores = {
 };
 
 describe('resolver deferItem option', () => {
+  it('leaves Browser Act row conditions for the capture even with an outer recipe item', () => {
+    const condition = '{{if(item.state !== item.registered, "{{config.x}}", "")}}';
+    const withItem: NamespaceStores = { ...stores, item: { state: 'old', registered: 'old' } };
+    const args = { expression: condition, source: '{{step.x}}', input: '{{item.state}}' };
+    expect(resolveDeep(args, withItem, { deferBrowserRowConditional: true }))
+      .toEqual({ expression: condition, source: 'STEP', input: 'old' });
+    expect(resolveValue(condition, withItem)).toBeUndefined();
+  });
+
+  it('defers an explicit scalar fallback only for the Browser Act row context', () => {
+    const fallback = '{{item.state ?? "{{config.x}}"}}';
+    const withItem: NamespaceStores = { ...stores, item: { state: 'outer item' } };
+    expect(resolveDeep({ fallback, normal: '{{config.x}}' }, withItem, { deferBrowserRowConditional: true }))
+      .toEqual({ fallback, normal: 'CONFIG' });
+    expect(resolveValue(fallback, withItem)).toBeUndefined();
+  });
+
+  it('preserves a Browser Act JSON decode while resolving its saved data reference', () => {
+    const decode = '{{JSON.parse(@0)}}';
+    const args = { object: { rows: decode }, lookup_sources: [{ data_ref: '{{step.x}}' }] };
+    expect(resolveDeep(args, stores, { deferBrowserRowConditional: true })).toEqual({
+      object: { rows: decode }, lookup_sources: [{ data_ref: 'STEP' }],
+    });
+    expect(resolveValue(decode, stores)).toBeUndefined();
+  });
+
   it('keeps default item resolution byte-identical when deferItem is off', () => {
     const withEmptyItem: NamespaceStores = { ...stores, item: {} };
 

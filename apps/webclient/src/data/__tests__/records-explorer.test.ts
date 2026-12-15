@@ -106,6 +106,7 @@ const state = (overrides: Partial<RecordsExplorerState> = {}): RecordsExplorerSt
   outboxOpen: false,
   outboxRefreshing: false,
   changes: null,
+  selectedReviewEventIds: [],
   changesOpen: false,
   changesRefreshing: false,
   reviewMark: null,
@@ -235,14 +236,8 @@ describe('D-221 #data Records explorer', () => {
       kinds: [{ kind: 'customer_invoice', rows: 2, payload_bytes: 84 }],
       selectedKind: null,
     }));
-    const nav = html.slice(html.indexOf('<nav class="records-namespace-nav"'), html.indexOf('</nav>'));
-    expect(nav).toContain('<strong>Job Board</strong>');
-    // Two packs with one name: the publisher line tells them apart.
-    expect(nav).toContain('<span>by publisher-a</span>');
-    expect(nav).toContain('<span>by publisher-b</span>');
-    expect(nav).not.toContain('<strong>same-board</strong>');
-    // The full ref is still what a click selects.
-    expect(nav).toContain('data-records-namespace="publisher-a/same-board"');
+    expect(html).toContain('<option value="publisher-a/same-board" selected>Job Board · publisher-a · ready · v3</option>');
+    expect(html).toContain('<option value="publisher-b/same-board">Job Board · publisher-b · ready · v3</option>');
     expect(html).toContain('<h3>Job Board</h3><p>by publisher-a · ready · v3</p>');
     // A record kind reads as words too.
     expect(html).toMatch(/data-records-kind="customer_invoice"[^>]*>\s*Customer invoice <span>2<\/span>/);
@@ -250,7 +245,7 @@ describe('D-221 #data Records explorer', () => {
 
   it('falls back to the pack’s slug made readable when the server does not name it', () => {
     const html = renderRecordsExplorer(state());
-    expect(html).toContain('<strong>Same board</strong>');
+    expect(html).toContain('>Same board · publisher-a · ready · v3</option>');
     expect(html).toContain('<h3>Same board</h3>');
   });
 
@@ -263,16 +258,6 @@ describe('D-221 #data Records explorer', () => {
     );
     expect(RECORDS_EXPLORER_STYLES).toContain(
       '.records-explorer input{box-sizing:border-box;min-height:38px',
-    );
-    expect(RECORDS_EXPLORER_STYLES).toContain(
-      'grid-template-columns:minmax(190px,260px) minmax(0,1fr)',
-    );
-    expect(RECORDS_EXPLORER_STYLES).toContain(
-      '.records-layout>.records-content{min-width:0}',
-    );
-    expect(RECORDS_EXPLORER_STYLES).toContain(
-      '.records-namespace strong,.records-namespace span,'
-        + '.records-namespace small{overflow-wrap:anywhere}',
     );
     expect(RECORDS_EXPLORER_STYLES).toContain(
       '.records-detail pre{box-sizing:border-box;max-width:100%;min-width:0;overflow:auto',
@@ -379,9 +364,7 @@ describe('D-221 #data Records explorer', () => {
     }));
     expect(html).toContain('alice@example.test');
     expect(html).toContain('id="records-detail-title" tabindex="-1"');
-    expect(html).toContain(
-      'data-action="records-confirm-delete" aria-disabled="true" aria-busy="true"',
-    );
+    expect(html).toMatch(/data-action="records-confirm-delete"\s+aria-disabled="true"\s+aria-busy="true"/);
     expect(html).toContain(
       'data-action="records-cancel-delete" aria-disabled="true"',
     );
@@ -431,23 +414,11 @@ describe('D-221 #data Records explorer', () => {
     const namespaceHtml = renderRecordsExplorer(state({
       loadingNamespaceKey: 'publisher-b/same-board',
     }));
-    const namespaceMarker = 'data-records-namespace="publisher-b/same-board"';
-    const namespaceMarkerIndex = namespaceHtml.indexOf(namespaceMarker);
-    const pendingNamespace = namespaceHtml.slice(
-      namespaceHtml.lastIndexOf('<button', namespaceMarkerIndex),
-      namespaceHtml.indexOf('</button>', namespaceMarkerIndex),
-    );
-    const selectedNamespaceMarker = 'data-records-namespace="publisher-a/same-board"';
-    const selectedNamespaceMarkerIndex = namespaceHtml.indexOf(selectedNamespaceMarker);
-    const selectedNamespace = namespaceHtml.slice(
-      namespaceHtml.lastIndexOf('<button', selectedNamespaceMarkerIndex),
-      namespaceHtml.indexOf('</button>', selectedNamespaceMarkerIndex),
-    );
-    expect(pendingNamespace).toContain('aria-disabled="true"');
-    expect(pendingNamespace).toContain('aria-busy="true"');
-    expect(pendingNamespace).not.toContain(' disabled');
-    expect(selectedNamespace).toContain('aria-disabled="true"');
-    expect(selectedNamespace).not.toContain('aria-busy');
+    const picker = namespaceHtml.slice(namespaceHtml.indexOf('<select'), namespaceHtml.indexOf('</select>'));
+    expect(picker).toContain('aria-disabled="true"');
+    expect(picker).toContain('aria-busy="true"');
+    expect(picker).not.toMatch(/\sdisabled(?:=|\s|>)/);
+    expect(picker).toContain('<option value="publisher-a/same-board" selected>');
 
     const kindHtml = renderRecordsExplorer(state({ loadingKind: 'job' }));
     const kindMarker = 'data-records-kind="job"';
@@ -978,5 +949,31 @@ describe('Exact Records handoffs from customer work',()=>{
   });
   it('does not replace a missing record with a search result',async()=>{
     const h=mount('record');await h.route.whenLoaded();expect(h.get).toHaveBeenCalledTimes(1);expect(h.root.children[0]!.innerHTML).toContain('This record no longer exists');h.route.dispose();
+  });
+});
+
+// D-410 slice 2 — a record's page lists which runs nobody watched made or changed it, each linking to its run, and
+// says nothing when none did (spec §8, §17).
+describe('what runs nobody watched made or changed', () => {
+  const entry = (over: Record<string, unknown> = {}) => ({
+    action: 'made', record: { kind: 'records', publisher: 'publisher-a', pack_slug: 'pack-a', entity: 'job', id: 'job-1' },
+    operation_id: 'publisher-a.pack-a.job.create', run_id: 'run-1', run_kind: 'schedule', at: Date.UTC(2026, 10, 3, 9, 0),
+    recipe_id: 'job-intake', recipe_name: 'Job intake', ...over,
+  });
+
+  it('lists each entry with its recipe and how it ran, linking to the run', () => {
+    const html = renderRecordsExplorer(state({ detail: record, madeOrChanged: [
+      entry({ action: 'changed', run_id: 'run-2', run_kind: 'rule', recipe_name: undefined, recipe_id: 'job-fix' }), entry(),
+    ] as never }));
+    expect(html).toContain('data-records-made-or-changed');
+    expect(html).toContain('Changed by job-fix, by a rule, ');
+    expect(html).toContain('Made by Job intake, on a schedule, ');
+    expect(html).toContain('href="#logs/run-2"');
+    expect(html).toContain('href="#logs/run-1"');
+  });
+
+  it('says nothing for a record no such run touched', () => {
+    expect(renderRecordsExplorer(state({ detail: record }))).not.toContain('data-records-made-or-changed');
+    expect(renderRecordsExplorer(state({ detail: record, madeOrChanged: [] }))).not.toContain('data-records-made-or-changed');
   });
 });
